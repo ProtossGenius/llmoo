@@ -3,28 +3,59 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <string>
 #include <vector>
 
 int main(int argc, char* argv[]) {
-    if (argc < 2) {
-        std::fprintf(stderr, "Usage: %s <model.gguf> [n_prompt=128] [n_gen=64] [runs=3]\n", argv[0]);
+    bool use_mtp      = false;
+    bool cont_decode  = false; // 在真实自然语言 Prefill 之后连续解码（评估真实 MTP 接受率与速度）
+    int  n_drafts     = 0;     // 0 = 自适应 [1..3]，>=1 = 固定草案步数
+    std::vector<const char*> pos;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--mtp") == 0) {
+            use_mtp = true;
+        } else if (std::strcmp(argv[i], "--drafts") == 0 && i + 1 < argc) {
+            n_drafts = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--continue") == 0) {
+            cont_decode = true;
+        } else {
+            pos.push_back(argv[i]);
+        }
+    }
+    if (pos.empty()) {
+        std::fprintf(stderr, "Usage: %s [--mtp] [--drafts K] [--continue] <model> [n_prompt=128] [n_gen=64] [runs=3]\n", argv[0]);
         return 1;
     }
 
-    const char* model_path = argv[1];
-    const int   n_prompt   = (argc >= 3) ? std::atoi(argv[2]) : 128;
-    const int   n_gen      = (argc >= 4) ? std::atoi(argv[3]) : 64;
-    const int   runs       = (argc >= 5) ? std::atoi(argv[4]) : 3;
+    const char* model_path = pos[0];
+    const int   n_prompt   = (pos.size() >= 2) ? std::atoi(pos[1]) : 128;
+    const int   n_gen      = (pos.size() >= 3) ? std::atoi(pos[2]) : 64;
+    const int   runs       = (pos.size() >= 4) ? std::atoi(pos[3]) : 3;
 
-    const int max_ctx = n_prompt + n_gen + 32;
+    const int max_ctx = n_prompt + n_gen + 64;
 
     llmoo::Model model;
+    if (use_mtp) model.set_mtp_enabled(true, n_drafts);
     if (!model.init(model_path, max_ctx)) {
         std::fprintf(stderr, "[bench_llmoo] Failed to init model: %s\n", model_path);
         return 1;
     }
 
-    std::vector<int32_t> seed = model.encode(llmoo::String("The quick brown fox jumps over the lazy dog. "));
+    const char* realistic_prompt =
+        "Write a detailed, well-structured technical explanation of how modern Apple Silicon unified memory "
+        "architecture accelerates sparse Mixture-of-Experts (MoE) large language model inference, covering "
+        "memory bandwidth bottlenecks, quantized matrix-vector multiplication, speculative Multi-Token Prediction, "
+        "and Metal GPU command buffer pipelining. Begin with an architectural overview:\n\n"
+        "1. Unified Memory and Bandwidth Constraints:\n"
+        "Modern large language models with tens of billions of parameters are fundamentally memory-bandwidth bound "
+        "during autoregressive decoding because each generated token must stream all active weights from DRAM into "
+        "the compute units. On Apple Silicon, CPU and GPU share a single high-bandwidth LPDDR5X memory pool, "
+        "eliminating PCIe copy overhead and enabling zero-copy handoff between host-side N-gram lookups and GPU "
+        "kernels. Let us analyze each subsystem in detail:\n\n";
+
+    std::vector<int32_t> seed = model.encode(llmoo::String(
+        cont_decode ? realistic_prompt : "The quick brown fox jumps over the lazy dog. "));
     if (seed.empty()) seed.push_back(1);
     std::vector<int32_t> prompt_ids(static_cast<size_t>(n_prompt));
     for (int i = 0; i < n_prompt; ++i) {
@@ -34,19 +65,20 @@ int main(int argc, char* argv[]) {
     int32_t next_id = 0;
     std::vector<int32_t> gen_tokens;
 
-    // 完整预热：同时预热 Prefill（n_prompt）与 Decode（n_tokens=1 流水线）
+    // 完整预热：同时预热 Prefill（n_prompt）与 Decode 流水线（含 MTP 草案与验证路径）
     model.reset_caches();
     if (!model.forward_tokens_greedy(prompt_ids, 0, next_id)) {
         std::fprintf(stderr, "[bench_llmoo] Prefill warmup failed\n");
         return 1;
     }
-    if (!model.decode_greedy_steps(next_id, n_prompt, 4, false, gen_tokens)) {
+    if (!model.decode_greedy_steps(next_id, n_prompt, 8, false, gen_tokens)) {
         std::fprintf(stderr, "[bench_llmoo] Decode warmup failed\n");
         return 1;
     }
 
     double total_prefill_ms = 0.0;
     double total_decode_ms  = 0.0;
+    model.reset_mtp_stats();
 
     for (int r = 0; r < runs; ++r) {
         model.reset_caches();
@@ -57,12 +89,21 @@ int main(int argc, char* argv[]) {
         auto t1 = std::chrono::steady_clock::now();
         total_prefill_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-        // 2. Decode 计时（利用 KV Cache，从 n_past = 0 连续生成 n_gen 步，与 llama-bench -n N 对齐）
-        model.reset_caches();
-        auto t2 = std::chrono::steady_clock::now();
-        model.decode_greedy_steps(prompt_ids[0], 0, n_gen, false, gen_tokens);
-        auto t3 = std::chrono::steady_clock::now();
-        total_decode_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
+        // 2. Decode 计时
+        if (cont_decode) {
+            // 在真实 Prefill 上下文后连续解码 n_gen 步（避免 reset_caches 后单 token 人工循环失真）
+            auto t2 = std::chrono::steady_clock::now();
+            model.decode_greedy_steps(next_id, n_prompt, n_gen, false, gen_tokens);
+            auto t3 = std::chrono::steady_clock::now();
+            total_decode_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
+        } else {
+            // 与 llama-bench -n N 对齐：从 n_past = 0 连续生成 n_gen 步
+            model.reset_caches();
+            auto t2 = std::chrono::steady_clock::now();
+            model.decode_greedy_steps(prompt_ids[0], 0, n_gen, false, gen_tokens);
+            auto t3 = std::chrono::steady_clock::now();
+            total_decode_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
+        }
     }
 
     double avg_prefill_ms = total_prefill_ms / runs;
@@ -71,8 +112,20 @@ int main(int argc, char* argv[]) {
     double decode_tps     = (n_gen * 1000.0) / avg_decode_ms;
 
     std::printf("BACKEND=%s\n", model.backend_name());
+    std::printf("MTP=%s\n", model.has_mtp() ? "ON" : "OFF");
     std::printf("CACHE_BYTES=%zu\n", model.compiled_ir().total_cache_bytes);
     std::printf("PREFILL_TOKENS=%d PREFILL_MS=%.2f PREFILL_TPS=%.2f\n", n_prompt, avg_prefill_ms, prefill_tps);
     std::printf("DECODE_TOKENS=%d DECODE_MS=%.2f DECODE_TPS=%.2f\n", n_gen, avg_decode_ms, decode_tps);
+    if (model.has_mtp()) {
+        auto st = model.mtp_stats();
+        double ar = (st.total_drafts > 0)
+                        ? (100.0 * static_cast<double>(st.total_accepted) / static_cast<double>(st.total_drafts))
+                        : 0.0;
+        double tps_r = (st.total_rounds > 0)
+                           ? (static_cast<double>(st.total_emitted) / static_cast<double>(st.total_rounds))
+                           : 0.0;
+        std::printf("MTP_ROUNDS=%d MTP_ACCEPT_RATE=%.1f%% MTP_AVG_TOK_PER_ROUND=%.2f\n",
+                    st.total_rounds, ar, tps_r);
+    }
     return 0;
 }

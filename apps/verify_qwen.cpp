@@ -8,6 +8,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -213,16 +214,29 @@ struct NativeGgmlQwen {
 #endif
 
 int main(int argc, char* argv[]) {
-    if (argc < 2) {
-        std::fprintf(stderr, "Usage: %s <qwen2.5-0.5b.gguf> [prompt] [max_new_tokens]\n", argv[0]);
+    bool use_mtp   = false;
+    int  n_drafts  = 0; // 0 = 自适应 [1..3], >=1 = 固定草案步数
+    std::vector<const char*> pos_args;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--mtp") == 0) {
+            use_mtp = true;
+        } else if (std::strcmp(argv[i], "--drafts") == 0 && i + 1 < argc) {
+            n_drafts = std::atoi(argv[++i]);
+        } else {
+            pos_args.push_back(argv[i]);
+        }
+    }
+    if (pos_args.empty()) {
+        std::fprintf(stderr, "Usage: %s [--mtp] [--drafts K] <model> [prompt] [max_new_tokens]\n", argv[0]);
         return 1;
     }
-    const char* gguf_path = argv[1];
-    const char* prompt    = (argc >= 3) ? argv[2] : "The capital of France is";
-    int         max_new   = (argc >= 4) ? std::atoi(argv[3]) : 128;
+    const char* gguf_path = pos_args[0];
+    const char* prompt    = (pos_args.size() >= 2) ? pos_args[1] : "The capital of France is";
+    int         max_new   = (pos_args.size() >= 3) ? std::atoi(pos_args[2]) : 128;
 
     llmoo::Model model;
-    if (!model.init(gguf_path, 512)) {
+    if (use_mtp) model.set_mtp_enabled(true, n_drafts);
+    if (!model.init(gguf_path, std::max(512, max_new + 256))) {
         std::fprintf(stderr, "Failed to init llmoo::Model\n");
         return 1;
     }
@@ -256,9 +270,28 @@ int main(int argc, char* argv[]) {
     std::printf("[Prefill] Top-3 logits: %d(%.4f), %d(%.4f), %d(%.4f)\n",
                 idx[0], logits_llmoo[idx[0]], idx[1], logits_llmoo[idx[1]], idx[2], logits_llmoo[idx[2]]);
 
+    model.reset_mtp_stats();
     llmoo::String out_llmoo;
-    prompt_str >> model >> out_llmoo;
-    std::printf("\n--- llmoo output ---\n%s\n", out_llmoo.c_str());
+    std::vector<int32_t> out_toks;
+    auto t0 = std::chrono::steady_clock::now();
+    model.generate(prompt_str, out_llmoo, &out_toks);
+    auto t1 = std::chrono::steady_clock::now();
+    double gen_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    std::printf("\n--- llmoo output (%zu tokens, %.2f ms, %.2f tok/s) ---\n%s\n",
+                out_toks.size(), gen_ms,
+                (gen_ms > 0.0) ? (static_cast<double>(out_toks.size()) * 1000.0 / gen_ms) : 0.0,
+                out_llmoo.c_str());
+    if (model.has_mtp()) {
+        auto st = model.mtp_stats();
+        double accept_rate = (st.total_drafts > 0)
+                                 ? (100.0 * static_cast<double>(st.total_accepted) / static_cast<double>(st.total_drafts))
+                                 : 0.0;
+        double avg_tok = (st.total_rounds > 0)
+                             ? (static_cast<double>(st.total_emitted) / static_cast<double>(st.total_rounds))
+                             : 0.0;
+        std::printf("[MTP] rounds=%d drafts=%d accepted=%d (%.1f%%) avg_tok/round=%.2f\n",
+                    st.total_rounds, st.total_drafts, st.total_accepted, accept_rate, avg_tok);
+    }
 
 #ifdef LLMOO_BACKEND_GGML
     NativeGgmlQwen native;

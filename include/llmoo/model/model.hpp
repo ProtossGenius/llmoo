@@ -33,10 +33,14 @@ public:
     bool save_gguf(const char* gguf_path) const;
 
     void set_generation_params(float temperature, int max_new_tokens);
+    void set_mtp_enabled(bool enabled, int n_drafts = 0);
 
     const ModelConfig& config() const noexcept { return cfg_; }
     const CompiledIR&  compiled_ir() const noexcept { return compiled_; }
     const char*        backend_name() const noexcept { return backend_ ? backend_->name() : "NONE"; }
+    bool               has_mtp() const noexcept { return backend_ && backend_->has_mtp(); }
+    Backend::MtpStats  mtp_stats() const noexcept { return backend_ ? backend_->mtp_stats() : Backend::MtpStats{}; }
+    void               reset_mtp_stats() noexcept { if (backend_) backend_->reset_mtp_stats(); }
 
     // 词表编解码（支持英文、数字、标点与 UTF-8 中文）
     std::vector<int32_t> encode(const String& text) const;

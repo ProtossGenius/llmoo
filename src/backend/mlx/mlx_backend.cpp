@@ -5,6 +5,7 @@
 #include <mlx/mlx.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -212,6 +213,7 @@ public:
         int       dilation  = 3;
         int       state_len = 9;
         mx::array conv_state;      // [1, state_len, hc_hidden] bf16
+        std::optional<mx::array> verify_conv_in; // MTP 验证回滚用 [1, state_len + L, hc_hidden]
     };
 
     struct GatedDeltaPlan {
@@ -226,6 +228,8 @@ public:
         int       state_len = 3;
         mx::array conv_state;      // [1, 3, conv_dim] bf16
         mx::array ssm_state;       // [1, Hv, Dv, Dk] f32
+        std::optional<mx::array> verify_conv_in;    // MTP 验证回滚用 [1, 3 + L, conv_dim]
+        std::optional<mx::array> verify_ssm_states; // MTP 验证回滚用 [L, 1, Hv, Dv, Dk] f32
     };
 
     struct CacheBank;
@@ -267,6 +271,27 @@ public:
         std::vector<int>       layer_capacity;
     };
 
+    struct MtpPlan {
+        bool                         ready                 = false;
+        mx::array                    pre_fc_norm_emb_w1    = mx::array(0.0f); // [D] f32
+        mx::array                    pre_fc_norm_hidden_w1 = mx::array(0.0f); // [hc*D] f32（全局 8192 RMSNorm）
+        LinearRef                    fc_embedding;
+        LinearRef                    fc_hidden;
+        std::optional<HcPreMixPlan>  attn_hc;
+        std::optional<QsaAttnPlan>   qsa;
+        std::optional<HcPreMixPlan>  mlp_hc;
+        std::optional<SparseMoePlan> moe;
+        std::optional<HcPreMixPlan>  final_hc;
+        CacheBank                    k_cache;
+        CacheBank                    v_cache;
+        CacheBank                    idx_k_cache;
+        int                          next_pos       = 0;
+        int                          round_appended = 0;
+        bool                         seeded         = false;
+        std::optional<mx::array>     seed_tok;    // [1] int32
+        std::optional<mx::array>     seed_hidden; // [1, 1, hc*D] bf16
+    };
+
     enum class StepKind : uint8_t {
         Op,
         FusedLinear,
@@ -275,21 +300,27 @@ public:
     };
 
     struct CompiledStep {
-        StepKind           kind        = StepKind::Op;
-        size_t             orig_op_idx = 0;
-        OpType             op          = OpType::LINEAR;
-        int                layer_idx   = -1;
-        int                in0         = -1;
-        int                in1         = -1;
-        int                in2         = -1;
-        int                out         = -1;
-        int                out2        = -1;
-        int                out3        = -1; // FusedHcInjectPreMix 写回更新后的 hyper 槽位
-        const QuantWeight* qw          = nullptr;
-        const mx::array*   dw          = nullptr;
-        const mx::array*   dbias       = nullptr;
-        CacheBank*         cache       = nullptr;
-        size_t             fused_idx   = 0;
+        StepKind           kind             = StepKind::Op;
+        size_t             orig_op_idx      = 0;
+        OpType             op               = OpType::LINEAR;
+        int                layer_idx        = -1;
+        int                in0              = -1;
+        int                in1              = -1;
+        int                in2              = -1;
+        int                out              = -1;
+        int                out2             = -1;
+        int                out3             = -1; // FusedHcInjectPreMix 写回更新后的 hyper 槽位
+        // Decode 跨模块尾融合：将后继 HC_INJECT (+ partial sum_sq) 融合进 GDN out_proj / QSA o_proj / MoE down_combine
+        bool               hc_inject_next   = false;
+        bool               hc_from_part_sq  = false;
+        int                hc_hyper_in      = -1;
+        int                hc_inj_w_in      = -1;
+        int                hc_hyper_out     = -1;
+        const QuantWeight* qw               = nullptr;
+        const mx::array*   dw               = nullptr;
+        const mx::array*   dbias            = nullptr;
+        CacheBank*         cache            = nullptr;
+        size_t             fused_idx        = 0;
     };
 
     struct ExecCtx {
@@ -317,10 +348,27 @@ public:
         }
         if (device_name_.empty()) device_name_ = "MLX_GPU";
 
+        if (const char* env = std::getenv("LLMOO_MTP")) {
+            mtp_requested_ = (std::strcmp(env, "0") != 0);
+        }
+        if (const char* env = std::getenv("LLMOO_MTP_DRAFTS")) {
+            const int v = std::atoi(env);
+            mtp_n_drafts_ = (v <= 0) ? 0 : std::clamp(v, 1, 8);
+        }
+
         init_compiled_kernels();
     }
 
     const char* name() const override { return device_name_.c_str(); }
+
+    void set_mtp_config(bool enabled, int n_drafts) override {
+        mtp_requested_ = enabled;
+        mtp_n_drafts_  = (n_drafts <= 0) ? 0 : std::clamp(n_drafts, 1, 8);
+    }
+
+    bool     has_mtp() const noexcept override { return mtp_.ready; }
+    MtpStats mtp_stats() const noexcept override { return mtp_stats_; }
+    void     reset_mtp_stats() noexcept override { mtp_stats_ = {}; }
 
     bool load_gguf(const char*     path,
                    int             max_ctx,
@@ -529,16 +577,22 @@ public:
         for (auto& tbl : ple_tables_) tbl.reset();
         for (auto& p : ple_plans_) {
             p.conv_state = mx::zeros({1, p.state_len, cfg_.n_embd * std::max(1, cfg_.hc_count)}, mx::bfloat16);
+            p.verify_conv_in.reset();
             to_eval.push_back(p.conv_state);
         }
         for (auto& g : gdn_plans_) {
             g.conv_state = mx::zeros({1, g.state_len, g.conv_dim}, mx::bfloat16);
             g.ssm_state  = mx::zeros({1, cfg_.linear_num_value_heads, cfg_.linear_value_head_dim, cfg_.linear_key_head_dim}, mx::float32);
+            g.verify_conv_in.reset();
+            g.verify_ssm_states.reset();
             to_eval.push_back(g.conv_state);
             to_eval.push_back(g.ssm_state);
         }
         for (auto& q : qsa_plans_) {
             q.cached_block_keys.reset();
+        }
+        if (mtp_.ready) {
+            reset_mtp_state();
         }
         if (!to_eval.empty()) mx::eval(to_eval);
     }
@@ -564,7 +618,37 @@ public:
                         int                         n_past,
                         int32_t&                    out_next_token) override {
         if (tokens.empty()) return false;
+        if (!plan_built_) build_exec_plan(compiled);
+
         mx::array ids(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32);
+
+        // 启用 MTP 时：在 Prefill (n_past==0) 同步保留全部 P 个位置的目标 hyper_final 并完成 MTP KV 预填充
+        if (mtp_.ready && n_past == 0 && lm_head_step_idx_ >= 0 && final_hyper_slot_id_ >= 0) {
+            int n_tokens = ids.shape(0);
+            std::vector<std::optional<mx::array>> slots(num_slots_);
+            slots[static_cast<size_t>(tokens_slot_id_)] = ids;
+
+            run_llm_plan_range(compiled, slots, 0, static_cast<size_t>(lm_head_step_idx_),
+                               &tokens, 0, n_tokens, /*can_slice_tail=*/false, /*save_verify=*/false);
+            mx::array hyper_final = *slots[static_cast<size_t>(final_hyper_slot_id_)]; // [1, P, 8192]
+            const CompiledStep& lm_st = plan_[static_cast<size_t>(lm_head_step_idx_)];
+            mx::array final_h = *slots[static_cast<size_t>(lm_st.in0)]; // [1, P, D]
+            if (n_tokens > 1) {
+                final_h = mx::slice(final_h, {0, n_tokens - 1, 0}, {1, n_tokens, final_h.shape(2)});
+            }
+            mx::array logits   = apply_target_lm_head(final_h);
+            mx::array next_tok = mx::reshape(
+                mx::astype(mx::argmax(mx::reshape(logits, {cfg_.n_vocab}), -1), mx::int32), {1});
+
+            reset_mtp_state();
+            mtp_prefill_from_target(ids, hyper_final, next_tok);
+            mx::async_eval({*mtp_.seed_tok, *mtp_.seed_hidden});
+            mx::eval(next_tok);
+            out_next_token = next_tok.item<int32_t>();
+            return true;
+        }
+
+        if (mtp_.ready) mtp_.seeded = false;
         mx::array next_tok = run_llm_greedy_array(compiled, ids, &tokens, n_past);
         mx::eval(next_tok);
         out_next_token = next_tok.item<int32_t>();
@@ -589,20 +673,78 @@ public:
             return std::find(cfg_.eos_ids.begin(), cfg_.eos_ids.end(), tid) != cfg_.eos_ids.end();
         };
 
-        // 含 PLE N-gram CPU 查表的模型（如 Qwen4）：每步按 host token_id 查表（<20 us），避免图内同步
+        if (!plan_built_) build_exec_plan(compiled);
+
+        // MTP (Multi-Token Prediction) 投机解码主循环：
+        // 自回归草案 K_draft 个 token -> 单次目标模型 L=K_draft+1 批量验证 -> O(1) 精确状态回滚 (GDN/PLE/QSA/MTP)
+        if (mtp_.ready) {
+            return decode_greedy_steps_mtp(compiled, first_token, n_past, n_steps, is_stop, out_tokens);
+        }
+
+        // 含 PLE N-gram CPU 查表的模型（如 Qwen4）：跨步 Layer-0 async_eval 流水线！
+        // 在等待 step s-1 的 token_id 期间，提前把 step s 的 EMBEDDING + 整层 Layer 0 提交到 GPU 队列，
+        // 彻底消除相邻 token 之间的 GPU 空泡（且支持遇到 EOS 时无损回滚 Layer 0 GDN 状态）。
         if (!ple_tables_.empty()) {
-            int32_t cur_in = first_token;
+            if (!plan_built_) build_exec_plan(compiled);
+
+            const bool can_pipe_l0 = can_pipe_l0_;
             std::vector<int32_t> one_tok(1);
-            for (int s = 0; s < n_steps; ++s) {
-                one_tok[0] = cur_in;
-                mx::array ids(one_tok.data(), {1}, mx::int32);
-                mx::array nxt = run_llm_greedy_array(compiled, ids, &one_tok, n_past + s);
-                mx::eval(nxt);
-                const int32_t tid = nxt.item<int32_t>();
-                out_tokens.push_back(tid);
-                if (is_stop(tid)) return true;
-                cur_in = tid;
+            one_tok[0] = first_token;
+
+            if (!can_pipe_l0) {
+                int32_t cur_in = first_token;
+                for (int s = 0; s < n_steps; ++s) {
+                    one_tok[0] = cur_in;
+                    mx::array ids(one_tok.data(), {1}, mx::int32);
+                    mx::array nxt = run_llm_greedy_array(compiled, ids, &one_tok, n_past + s);
+                    mx::eval(nxt);
+                    const int32_t tid = nxt.item<int32_t>();
+                    out_tokens.push_back(tid);
+                    if (is_stop(tid)) return true;
+                    cur_in = tid;
+                }
+                return true;
             }
+
+            mx::array cur_tok = run_llm_greedy_array(compiled, mx::array(one_tok.data(), {1}, mx::int32), &one_tok, n_past);
+            mx::async_eval(cur_tok);
+
+            for (int s = 1; s < n_steps; ++s) {
+                // 1. 备份 Layer 0 的 GDN 递推状态（仅浅拷贝句柄，零数据复制）
+                mx::array saved_conv = gdn_plans_[0].conv_state;
+                mx::array saved_ssm  = gdn_plans_[0].ssm_state;
+
+                // 2. 无需等待 host token_id，直接用 GPU cur_tok 构图并异步提交 step s 的 EMBEDDING + Layer 0
+                std::vector<std::optional<mx::array>> next_slots(num_slots_);
+                next_slots[static_cast<size_t>(tokens_slot_id_)] = cur_tok;
+                int nt_next = 1;
+                run_llm_plan_range(compiled, next_slots, 0, static_cast<size_t>(ple_step_idx_),
+                                   nullptr, n_past + s, nt_next, /*can_slice_tail=*/false);
+                mx::async_eval(*next_slots[static_cast<size_t>(ple_input_slot_)]);
+
+                // 3. 此时 GPU 正在无缝执行 step s-1 末尾 + step s Layer 0，CPU 读回 step s-1 结果
+                const int32_t tid = cur_tok.item<int32_t>();
+                out_tokens.push_back(tid);
+                if (is_stop(tid)) {
+                    mx::eval(*next_slots[static_cast<size_t>(ple_input_slot_)]);
+                    gdn_plans_[0].conv_state = std::move(saved_conv);
+                    gdn_plans_[0].ssm_state  = std::move(saved_ssm);
+                    return true;
+                }
+
+                // 4. 在 Layer 0 于 GPU 运行期间，CPU 完成 Layer 1 PLE 查表 + 剩余 39 层构图并异步提交
+                one_tok[0] = tid;
+                run_llm_plan_range(compiled, next_slots, static_cast<size_t>(ple_step_idx_), plan_.size(),
+                                   &one_tok, n_past + s, nt_next, /*can_slice_tail=*/false);
+                mx::array logits = *next_slots[static_cast<size_t>(logits_slot_id_)];
+                mx::array nxt_tok = mx::reshape(
+                    mx::astype(mx::argmax(mx::reshape(logits, {cfg_.n_vocab}), -1), mx::int32), {1});
+                mx::async_eval(nxt_tok);
+                cur_tok = std::move(nxt_tok);
+            }
+
+            const int32_t last_tid = cur_tok.item<int32_t>();
+            out_tokens.push_back(last_tid);
             return true;
         }
 
@@ -1149,6 +1291,8 @@ private:
                 uint lane = thread_index_in_simdgroup;
                 uint sg   = simdgroup_index_in_threadgroup;
                 constexpr int N_SG = E / 32;
+                threadgroup float sg_max[N_SG];
+                threadgroup float sg_sum[N_SG];
                 threadgroup float sg_val[N_SG];
                 threadgroup uint  sg_idx[N_SG];
                 threadgroup float top_v[K];
@@ -1157,16 +1301,16 @@ private:
 
                 float x  = float(logits[size_t(t) * E + lid]);
                 float mv = simd_max(x);
-                if (lane == 0) sg_val[sg] = mv;
+                if (lane == 0) sg_max[sg] = mv;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                float max_v = (lane < N_SG) ? sg_val[lane] : -INFINITY;
+                float max_v = (lane < N_SG) ? sg_max[lane] : -INFINITY;
                 max_v = simd_max(max_v);
 
                 float ex = metal::exp(x - max_v);
                 float se = simd_sum(ex);
-                if (lane == 0) sg_val[sg] = se;
+                if (lane == 0) sg_sum[sg] = se;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                float sum_e = (lane < N_SG) ? sg_val[lane] : 0.0f;
+                float sum_e = (lane < N_SG) ? sg_sum[lane] : 0.0f;
                 sum_e = simd_sum(sum_e);
                 float cur_p = ex / sum_e;
 
@@ -1292,27 +1436,30 @@ private:
             )METAL",
             "", /*ensure_row_contiguous=*/true);
 
-        // 11. 融合 HC Decode: 8-bit down_proj + hc_activate + block_inject_weight + inject_gate（3 串行核 -> 1 核 × 81）
+        // 11. 融合 HC Decode (Split-K 8-SG/row): 8-bit down_proj + hc_activate + block_inject_weight + inject_gate
+        // 260 TG × 8 SG = 2080 SG 满载 40 核 M5 Max（每 SG 仅 4 步替代 32 步）
         kernel_hc_down_act_inj_ = mx::fast::metal_kernel(
             "llmoo_hc_down_act_inj",
             {"x", "dw", "ds", "db", "inj_w"},
             {"mix_out", "inj_out"},
             R"METAL(
-                uint tg_y = threadgroup_position_in_grid.y;
-                uint sg   = simdgroup_index_in_threadgroup;
+                uint row  = threadgroup_position_in_grid.y;
+                uint sg   = simdgroup_index_in_threadgroup; // 0..7
                 uint lane = thread_index_in_simdgroup;
                 constexpr int N_PACK = K / 4;
                 constexpr int N_GRP  = K / GS;
+                constexpr int STEPS_PER_SG = (K / 256) / 8;
+                threadgroup float sg_sums[8];
                 const device bfloat4* xv4 = (const device bfloat4*)x;
 
-                if (tg_y < uint(N_DOWN / 4)) {
-                    uint row = tg_y * 4 + sg;
+                if (row < uint(N_DOWN)) {
                     const device uchar4*     wr = (const device uchar4*)(dw + size_t(row) * N_PACK);
                     const device bfloat16_t* sr = ds + size_t(row) * N_GRP;
                     const device bfloat16_t* br = db + size_t(row) * N_GRP;
                     float acc = 0.0f;
-                    for (int step = 0; step < K / 256; ++step) {
-                        uint v4i = uint(step) * 64 + lane * 2;
+                    uint sb = sg * uint(STEPS_PER_SG);
+                    for (int s = 0; s < STEPS_PER_SG; ++s) {
+                        uint v4i = (sb + uint(s)) * 64 + lane * 2;
                         uint g   = (v4i * 4) / GS;
                         float4 a0 = float4(xv4[v4i + 0]);
                         float4 a1 = float4(xv4[v4i + 1]);
@@ -1320,29 +1467,126 @@ private:
                         float dot  = metal::dot(a0, float4(wr[v4i + 0])) + metal::dot(a1, float4(wr[v4i + 1]));
                         acc += float(sr[g]) * dot + float(br[g]) * xsum;
                     }
-                    float total = simd_sum(acc);
-                    if (lane == 0) {
-                        float s = float(bfloat16_t(total)) * (1.0f / float(HC));
-                        mix_out[row] = bfloat16_t(s / (1.0f + metal::exp(-s)));
+                    float p = simd_sum(acc);
+                    if (lane == 0) sg_sums[sg] = p;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg == 0) {
+                        float total = simd_sum((lane < 8) ? sg_sums[lane] : 0.0f);
+                        if (lane == 0) {
+                            float s = float(bfloat16_t(total)) * (1.0f / float(HC));
+                            mix_out[row] = bfloat16_t(s / (1.0f + metal::exp(-s)));
+                        }
                     }
-                } else if (HAS_INJ && sg < uint(HC)) {
-                    const device bfloat4* wv4 = (const device bfloat4*)(inj_w + size_t(sg) * K);
+                } else if (HAS_INJ) {
+                    uint r = row - uint(N_DOWN);
+                    const device bfloat4* wv4 = (const device bfloat4*)(inj_w + size_t(r) * K);
                     float acc = 0.0f;
-                    for (int step = 0; step < K / 256; ++step) {
-                        uint v4i = uint(step) * 64 + lane * 2;
+                    uint sb = sg * uint(STEPS_PER_SG);
+                    for (int s = 0; s < STEPS_PER_SG; ++s) {
+                        uint v4i = (sb + uint(s)) * 64 + lane * 2;
                         acc += metal::dot(float4(xv4[v4i + 0]), float4(wv4[v4i + 0])) +
                                metal::dot(float4(xv4[v4i + 1]), float4(wv4[v4i + 1]));
                     }
-                    float total = simd_sum(acc);
-                    if (lane == 0) {
-                        float s = total * (1.0f / float(HC));
-                        inj_out[sg] = bfloat16_t(2.0f / (1.0f + metal::exp(-s)));
+                    float p = simd_sum(acc);
+                    if (lane == 0) sg_sums[sg] = p;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg == 0) {
+                        float total = simd_sum((lane < 8) ? sg_sums[lane] : 0.0f);
+                        if (lane == 0) {
+                            float s = total * (1.0f / float(HC));
+                            inj_out[r] = bfloat16_t(2.0f / (1.0f + metal::exp(-s)));
+                        }
                     }
                 }
             )METAL",
             "", /*ensure_row_contiguous=*/true);
 
-        // 12. 融合 HC Decode: 8-bit up_proj + sigmoid 多流混合（2 串行核 -> 1 核 × 81，彻底消除 up_out 写 DRAM）
+        // 11b. 零-RMSNorm-核 HC Decode Down (Split-K 8-SG/row + 在线从 part_sq 归约 inv_rms 并寄存器内做 RMSNorm)
+        // 彻底消除 79 次 kernel_hc_inject_rmsnorm_ 核启动、79 次串行屏障与 79 次 normed[8192] DRAM 往返！
+        kernel_hc_down_act_inj_otf_ = mx::fast::metal_kernel(
+            "llmoo_hc_down_act_inj_otf",
+            {"new_hyper", "part_sq", "w1", "eps", "dw", "ds", "db", "inj_w"},
+            {"mix_out", "inj_out", "inv_rms_out"},
+            R"METAL(
+                uint row  = threadgroup_position_in_grid.y;
+                uint sg   = simdgroup_index_in_threadgroup; // 0..7
+                uint lane = thread_index_in_simdgroup;
+                constexpr int N_PACK = K / 4;
+                constexpr int N_GRP  = K / GS;
+                constexpr int STEPS_PER_SG = (K / 256) / 8; // 4 steps
+                threadgroup float sq_sums[8];
+                threadgroup float dot_sums[8];
+
+                // 1. 每 2 个 SG 并行归约一条 HC 流的 512 个 partial sum_sq（仅 2 次 float4 读，零原子操作）
+                uint stream   = sg >> 1; // 0..3（与本 SG 后续访问的 K 区间 100% 一一对应！）
+                uint sub_half = sg & 1;  // 0..1
+                const device float4* psq4 = (const device float4*)(part_sq + size_t(stream) * 512 + size_t(sub_half) * 256);
+                float4 q0 = psq4[lane * 2 + 0];
+                float4 q1 = psq4[lane * 2 + 1];
+                float sp  = simd_sum((q0.x + q0.y + q0.z + q0.w) + (q1.x + q1.y + q1.z + q1.w));
+                if (lane == 0) sq_sums[sg] = sp;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                float stream_sum = sq_sums[stream * 2] + sq_sums[stream * 2 + 1];
+                float inv_rms    = metal::precise::rsqrt(stream_sum / float(D) + eps[0]);
+                if (row == 0 && sub_half == 0 && lane == 0) {
+                    inv_rms_out[stream] = inv_rms;
+                }
+
+                const device bfloat4* hv4 = (const device bfloat4*)new_hyper;
+                const device float4*  w1v = (const device float4*)w1;
+
+                if (row < uint(N_DOWN)) {
+                    const device uchar4*     wr = (const device uchar4*)(dw + size_t(row) * N_PACK);
+                    const device bfloat16_t* sr = ds + size_t(row) * N_GRP;
+                    const device bfloat16_t* br = db + size_t(row) * N_GRP;
+                    float acc = 0.0f;
+                    uint sb = sg * uint(STEPS_PER_SG);
+                    for (int s = 0; s < STEPS_PER_SG; ++s) {
+                        uint v4i = (sb + uint(s)) * 64 + lane * 2;
+                        uint g   = (v4i * 4) / GS;
+                        float4 a0 = float4(bfloat4(float4(hv4[v4i + 0]) * inv_rms * w1v[v4i + 0]));
+                        float4 a1 = float4(bfloat4(float4(hv4[v4i + 1]) * inv_rms * w1v[v4i + 1]));
+                        float xsum = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w);
+                        float dot  = metal::dot(a0, float4(wr[v4i + 0])) + metal::dot(a1, float4(wr[v4i + 1]));
+                        acc += float(sr[g]) * dot + float(br[g]) * xsum;
+                    }
+                    float p = simd_sum(acc);
+                    if (lane == 0) dot_sums[sg] = p;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg == 0) {
+                        float total = simd_sum((lane < 8) ? dot_sums[lane] : 0.0f);
+                        if (lane == 0) {
+                            float s = float(bfloat16_t(total)) * (1.0f / float(HC));
+                            mix_out[row] = bfloat16_t(s / (1.0f + metal::exp(-s)));
+                        }
+                    }
+                } else if (HAS_INJ) {
+                    uint r = row - uint(N_DOWN);
+                    const device bfloat4* wv4 = (const device bfloat4*)(inj_w + size_t(r) * K);
+                    float acc = 0.0f;
+                    uint sb = sg * uint(STEPS_PER_SG);
+                    for (int s = 0; s < STEPS_PER_SG; ++s) {
+                        uint v4i = (sb + uint(s)) * 64 + lane * 2;
+                        float4 a0 = float4(bfloat4(float4(hv4[v4i + 0]) * inv_rms * w1v[v4i + 0]));
+                        float4 a1 = float4(bfloat4(float4(hv4[v4i + 1]) * inv_rms * w1v[v4i + 1]));
+                        acc += metal::dot(a0, float4(wv4[v4i + 0])) + metal::dot(a1, float4(wv4[v4i + 1]));
+                    }
+                    float p = simd_sum(acc);
+                    if (lane == 0) dot_sums[sg] = p;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg == 0) {
+                        float total = simd_sum((lane < 8) ? dot_sums[lane] : 0.0f);
+                        if (lane == 0) {
+                            float s = total * (1.0f / float(HC));
+                            inj_out[r] = bfloat16_t(2.0f / (1.0f + metal::exp(-s)));
+                        }
+                    }
+                }
+            )METAL",
+            "", /*ensure_row_contiguous=*/true);
+
+        // 12. 融合 HC Decode: 8-bit up_proj + sigmoid 多流混合
         kernel_hc_up_mix_ = mx::fast::metal_kernel(
             "llmoo_hc_up_mix",
             {"mix", "normed", "uw", "us", "ub"},
@@ -1374,6 +1618,212 @@ private:
                 }
                 if (lane == 0) {
                     out[c] = bfloat16_t(mixed_acc * (1.0f / float(HC)));
+                }
+            )METAL",
+            "", /*ensure_row_contiguous=*/true);
+
+        // 12a. 零-RMSNorm-核 HC Decode Up（在线读 new_hyper * inv_rms * w1，无需物化 normed[8192]）
+        kernel_hc_up_mix_otf_ = mx::fast::metal_kernel(
+            "llmoo_hc_up_mix_otf",
+            {"mix", "new_hyper", "inv_rms_in", "w1", "uw", "us", "ub"},
+            {"out"},
+            R"METAL(
+                uint c    = threadgroup_position_in_grid.y * 4 + simdgroup_index_in_threadgroup;
+                uint lane = thread_index_in_simdgroup;
+                uint g    = (lane * 8) / GS;
+                constexpr int N_PACK = K / 4;
+                constexpr int N_GRP  = K / GS;
+
+                const device bfloat4* mv4 = (const device bfloat4*)mix;
+                float4 a0 = float4(mv4[lane * 2 + 0]);
+                float4 a1 = float4(mv4[lane * 2 + 1]);
+                float xsum = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w);
+
+                float mixed_acc = 0.0f;
+                for (int h = 0; h < HC; ++h) {
+                    size_t row = size_t(h) * D + c;
+                    const device uchar4* wr = (const device uchar4*)(uw + row * N_PACK) + lane * 2;
+                    float dot  = metal::dot(a0, float4(wr[0])) + metal::dot(a1, float4(wr[1]));
+                    size_t soff = row * N_GRP + g;
+                    float part = float(us[soff]) * dot + float(ub[soff]) * xsum;
+                    float u = simd_sum(part);
+                    if (lane == 0) {
+                        float nv   = float(bfloat16_t(float(new_hyper[row]) * inv_rms_in[h] * w1[row]));
+                        float gate = 1.0f / (1.0f + metal::exp(-float(bfloat16_t(u))));
+                        mixed_acc += gate * nv;
+                    }
+                }
+                if (lane == 0) {
+                    out[c] = bfloat16_t(mixed_acc * (1.0f / float(HC)));
+                }
+            )METAL",
+            "", /*ensure_row_contiguous=*/true);
+
+        // 15. 融合 GDN out_proj [2048, 4096] + HC_INJECT + partial sum_sq（消除 branch 写 DRAM 与后续 HC_INJECT_RMSNORM）
+        kernel_outproj_hc_inject_ = mx::fast::metal_kernel(
+            "llmoo_outproj_hc_inject",
+            {"x", "w", "s", "b", "hyper", "inj_w"},
+            {"new_hyper", "part_sq"},
+            R"METAL(
+                uint tg_y   = threadgroup_position_in_grid.y; // 0..511
+                uint sg     = simdgroup_index_in_threadgroup; // 0..1
+                uint lane   = thread_index_in_simdgroup;
+                uint r_base = tg_y * 4;
+                uint row    = r_base + sg * 2;
+                constexpr int N_PACK = K / 4;
+                constexpr int N_GRP  = K / GS;
+                constexpr int G_STEP = 256 / GS;
+                threadgroup float tg_br[4];
+
+                const device uchar4*     w0  = ((const device uchar4*)w) + size_t(row) * N_PACK + lane * 2;
+                const device uchar4*     w1  = w0 + N_PACK;
+                const device bfloat16_t* s0  = s + size_t(row) * N_GRP + (lane * 8) / GS;
+                const device bfloat16_t* b0  = b + size_t(row) * N_GRP + (lane * 8) / GS;
+                const device bfloat16_t* s1  = s0 + N_GRP;
+                const device bfloat16_t* b1  = b0 + N_GRP;
+                const device bfloat4*    xv4 = ((const device bfloat4*)x) + lane * 2;
+
+                float acc0 = 0.0f, acc1 = 0.0f;
+                for (int step = 0; step < K / 256; ++step) {
+                    float4 a0 = float4(xv4[0]), a1 = float4(xv4[1]);
+                    float xsum = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w);
+                    float d0 = metal::dot(a0, float4(w0[0])) + metal::dot(a1, float4(w0[1]));
+                    float d1 = metal::dot(a0, float4(w1[0])) + metal::dot(a1, float4(w1[1]));
+                    acc0 += float(s0[0]) * d0 + float(b0[0]) * xsum;
+                    acc1 += float(s1[0]) * d1 + float(b1[0]) * xsum;
+                    w0 += 64; w1 += 64; s0 += G_STEP; b0 += G_STEP; s1 += G_STEP; b1 += G_STEP; xv4 += 64;
+                }
+                float t0 = float(bfloat16_t(simd_sum(acc0)));
+                float t1 = float(bfloat16_t(simd_sum(acc1)));
+                if (lane == 0) {
+                    tg_br[sg * 2 + 0] = t0;
+                    tg_br[sg * 2 + 1] = t1;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0 && lane < uint(HC)) {
+                    float iw = float(inj_w[lane]);
+                    size_t base = size_t(lane) * D + r_base;
+                    float sq = 0.0f;
+                    for (int j = 0; j < 4; ++j) {
+                        bfloat16_t hv = bfloat16_t(float(hyper[base + j]) + tg_br[j] * iw);
+                        new_hyper[base + j] = hv;
+                        float vf = float(hv);
+                        sq += vf * vf;
+                    }
+                    part_sq[size_t(lane) * 512 + tg_y] = sq;
+                }
+            )METAL",
+            "", /*ensure_row_contiguous=*/true);
+
+        // 16. 融合 QSA Decode / Batch Verify (L=1..4): Q/K RMSNorm + Partial NeoX RoPE（4 核 -> 1 核 × 10 层，零转置零拷贝）
+        kernel_qsa_qk_norm_rope_ = mx::fast::metal_kernel(
+            "llmoo_qsa_qk_norm_rope",
+            {"q_raw", "k_raw", "q_w1", "k_w1", "eps", "inv_freq", "pos"},
+            {"q_out", "k_out"},
+            R"METAL(
+                uint h    = threadgroup_position_in_grid.y; // 0..N_HEAD-1 -> Q, N_HEAD..N_HEAD+N_KV-1 -> K
+                uint t    = threadgroup_position_in_grid.z; // 0..L_TOK-1
+                uint lid  = thread_position_in_threadgroup.x; // 0..HDIM-1 (256)
+                uint lane = thread_index_in_simdgroup;
+                uint sg   = simdgroup_index_in_threadgroup;
+                constexpr int N_SG = HDIM / 32;
+                constexpr int HALF = ROPE_DIM / 2;
+                threadgroup float sg_sums[N_SG];
+                threadgroup float tg_v[ROPE_DIM];
+
+                const bool is_k = (h >= uint(N_HEAD));
+                float v = is_k ? float(k_raw[(size_t(t) * N_KV + (h - N_HEAD)) * HDIM + lid])
+                               : float(q_raw[(size_t(t) * N_HEAD + h) * (2 * HDIM) + lid]);
+                float acc = simd_sum(v * v);
+                if (lane == 0) sg_sums[sg] = acc;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float total = simd_sum((lane < N_SG) ? sg_sums[lane] : 0.0f);
+                float inv_rms = metal::precise::rsqrt(total / float(HDIM) + eps[0]);
+                float wv = is_k ? k_w1[lid] : q_w1[lid];
+                float nv = float(bfloat16_t(v * inv_rms * wv));
+
+                if (lid < uint(ROPE_DIM)) tg_v[lid] = nv;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                bfloat16_t out_v;
+                if (lid < uint(ROPE_DIM)) {
+                    uint  pair  = (lid < uint(HALF)) ? lid : (lid - uint(HALF));
+                    float theta = float(pos[0] + int(t)) * inv_freq[pair];
+                    float cs    = metal::cos(theta);
+                    float sn    = metal::sin(theta);
+                    float rot   = (lid < uint(HALF))
+                                      ? (tg_v[pair] * cs - tg_v[pair + HALF] * sn)
+                                      : (tg_v[pair + HALF] * cs + tg_v[pair] * sn);
+                    out_v = bfloat16_t(rot);
+                } else {
+                    out_v = bfloat16_t(nv);
+                }
+                if (is_k) {
+                    k_out[(size_t(h - N_HEAD) * L_TOK + t) * HDIM + lid] = out_v;
+                } else {
+                    q_out[(size_t(h) * L_TOK + t) * HDIM + lid] = out_v;
+                }
+            )METAL",
+            "", /*ensure_row_contiguous=*/true);
+
+        // 17. 融合 QSA Decode: attn * sigmoid(gate) + o_proj [2048, 4096] + HC_INJECT + partial sum_sq（3 核 -> 1 核 × 10 层）
+        kernel_qsa_oproj_hc_inject_ = mx::fast::metal_kernel(
+            "llmoo_qsa_oproj_hc_inject",
+            {"attn", "q_raw", "w", "s", "b", "hyper", "inj_w"},
+            {"new_hyper", "part_sq"},
+            R"METAL(
+                uint tg_y   = threadgroup_position_in_grid.y; // 0..511
+                uint sg     = simdgroup_index_in_threadgroup; // 0..1
+                uint lane   = thread_index_in_simdgroup;
+                uint r_base = tg_y * 4;
+                uint row    = r_base + sg * 2;
+                constexpr int N_PACK = K / 4;
+                constexpr int N_GRP  = K / GS;
+                constexpr int G_STEP = 256 / GS;
+                threadgroup float tg_br[4];
+
+                const device uchar4*     w0  = ((const device uchar4*)w) + size_t(row) * N_PACK + lane * 2;
+                const device uchar4*     w1  = w0 + N_PACK;
+                const device bfloat16_t* s0  = s + size_t(row) * N_GRP + (lane * 8) / GS;
+                const device bfloat16_t* b0  = b + size_t(row) * N_GRP + (lane * 8) / GS;
+                const device bfloat16_t* s1  = s0 + N_GRP;
+                const device bfloat16_t* b1  = b0 + N_GRP;
+                const device bfloat4*    av4 = ((const device bfloat4*)attn) + lane * 2;
+                // q_raw 布局 [16, 512]，每头后半 256 (64 bfloat4) 为 output gate；每 step 恰好对应 1 个 head！
+                const device bfloat4*    gv4 = ((const device bfloat4*)q_raw) + 64 + lane * 2;
+
+                float acc0 = 0.0f, acc1 = 0.0f;
+                for (int step = 0; step < K / 256; ++step) {
+                    float4 g0 = float4(bfloat4(1.0f / (1.0f + metal::exp(-float4(gv4[0])))));
+                    float4 g1 = float4(bfloat4(1.0f / (1.0f + metal::exp(-float4(gv4[1])))));
+                    float4 a0 = float4(bfloat4(float4(av4[0]) * g0));
+                    float4 a1 = float4(bfloat4(float4(av4[1]) * g1));
+                    float xsum = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w);
+                    float d0 = metal::dot(a0, float4(w0[0])) + metal::dot(a1, float4(w0[1]));
+                    float d1 = metal::dot(a0, float4(w1[0])) + metal::dot(a1, float4(w1[1]));
+                    acc0 += float(s0[0]) * d0 + float(b0[0]) * xsum;
+                    acc1 += float(s1[0]) * d1 + float(b1[0]) * xsum;
+                    w0 += 64; w1 += 64; s0 += G_STEP; b0 += G_STEP; s1 += G_STEP; b1 += G_STEP;
+                    av4 += 64; gv4 += 128;
+                }
+                float t0 = float(bfloat16_t(simd_sum(acc0)));
+                float t1 = float(bfloat16_t(simd_sum(acc1)));
+                if (lane == 0) {
+                    tg_br[sg * 2 + 0] = t0;
+                    tg_br[sg * 2 + 1] = t1;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0 && lane < uint(HC)) {
+                    float iw = float(inj_w[lane]);
+                    size_t base = size_t(lane) * D + r_base;
+                    float sq = 0.0f;
+                    for (int j = 0; j < 4; ++j) {
+                        bfloat16_t hv = bfloat16_t(float(hyper[base + j]) + tg_br[j] * iw);
+                        new_hyper[base + j] = hv;
+                        float vf = float(hv);
+                        sq += vf * vf;
+                    }
+                    part_sq[size_t(lane) * 512 + tg_y] = sq;
                 }
             )METAL",
             "", /*ensure_row_contiguous=*/true);
@@ -1420,6 +1870,8 @@ private:
                 uint selected_e = 0;
 
                 if (!is_shared) {
+                    threadgroup float sg_max[4];
+                    threadgroup float sg_sum[4];
                     threadgroup float sg_val[4];
                     threadgroup uint  sg_idx[4];
                     threadgroup float top_v[K_EXP];
@@ -1429,17 +1881,17 @@ private:
                     float l0 = float(logits[lid]);
                     float l1 = float(logits[lid + 128]);
                     float mv = simd_max(metal::max(l0, l1));
-                    if (lane == 0) sg_val[sg] = mv;
+                    if (lane == 0) sg_max[sg] = mv;
                     threadgroup_barrier(mem_flags::mem_threadgroup);
-                    float max_v = (lane < 4) ? sg_val[lane] : -INFINITY;
+                    float max_v = (lane < 4) ? sg_max[lane] : -INFINITY;
                     max_v = simd_max(max_v);
 
                     float e0 = metal::exp(l0 - max_v);
                     float e1 = metal::exp(l1 - max_v);
                     float se = simd_sum(e0 + e1);
-                    if (lane == 0) sg_val[sg] = se;
+                    if (lane == 0) sg_sum[sg] = se;
                     threadgroup_barrier(mem_flags::mem_threadgroup);
-                    float sum_e = (lane < 4) ? sg_val[lane] : 0.0f;
+                    float sum_e = (lane < 4) ? sg_sum[lane] : 0.0f;
                     sum_e = simd_sum(sum_e);
                     float p0 = e0 / sum_e;
                     float p1 = e1 / sum_e;
@@ -1635,6 +2087,567 @@ private:
                 }
             )METAL",
             "", /*ensure_row_contiguous=*/true);
+
+        // 14b. 融合 MoE Decode Stage 2 + HC_INJECT + partial sum_sq（纯 simd_shuffle 零额外屏障，消除 39 次 HC_INJECT_RMSNORM）
+        kernel_moe_qmv_down_combine_hc_ = mx::fast::metal_kernel(
+            "llmoo_moe_qmv_down_combine_hc",
+            {"act", "inds", "scores", "sh_scale", "rw", "rs", "rb", "sw", "ss", "sb", "hyper", "inj_w"},
+            {"new_hyper", "part_sq"},
+            R"METAL(
+                uint tg_y   = threadgroup_position_in_grid.y; // 0..511
+                uint r_base = tg_y * 4;
+                uint sg     = simdgroup_index_in_threadgroup; // 0..K_EXP-1 routed, K_EXP shared
+                uint lane   = thread_index_in_simdgroup;
+                constexpr int N_EXP  = K_EXP + 1;
+                constexpr int N_PACK = INTER / 4;
+                constexpr int R_GRP  = INTER / GS_R;
+                constexpr int S_GRP  = INTER / GS_S;
+                threadgroup float tg_part[4 * N_EXP];
+
+                const bool is_shared = (sg == uint(K_EXP));
+                const device bfloat4* akv4 = (const device bfloat4*)(act + size_t(sg) * INTER);
+                float4 a0 = float4(akv4[lane * 2 + 0]);
+                float4 a1 = float4(akv4[lane * 2 + 1]);
+                float  xs0 = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w);
+                float4 a2 = float4(akv4[64 + lane * 2 + 0]);
+                float4 a3 = float4(akv4[64 + lane * 2 + 1]);
+                float  xs1 = (a2.x + a2.y + a2.z + a2.w) + (a3.x + a3.y + a3.z + a3.w);
+
+                size_t row_base;
+                const device uchar4*     w_base;
+                const device bfloat16_t* s_base;
+                const device bfloat16_t* b_base;
+                int grp_cnt;
+                uint g0, g1;
+                float weight_sg;
+                if (!is_shared) {
+                    uint e = inds[sg];
+                    row_base  = size_t(e) * D + r_base;
+                    w_base    = (const device uchar4*)rw;
+                    s_base    = rs; b_base = rb;
+                    grp_cnt   = R_GRP;
+                    g0        = (lane * 8) / GS_R;
+                    g1        = (256 + lane * 8) / GS_R;
+                    weight_sg = float(scores[sg]);
+                } else {
+                    row_base  = size_t(r_base);
+                    w_base    = (const device uchar4*)sw;
+                    s_base    = ss; b_base = sb;
+                    grp_cnt   = S_GRP;
+                    g0        = (lane * 8) / GS_S;
+                    g1        = (256 + lane * 8) / GS_S;
+                    weight_sg = float(sh_scale[0]);
+                }
+
+                for (int j = 0; j < 4; ++j) {
+                    size_t row = row_base + uint(j);
+                    const device uchar4*     wr = w_base + row * N_PACK;
+                    const device bfloat16_t* sr = s_base + row * grp_cnt;
+                    const device bfloat16_t* br = b_base + row * grp_cnt;
+                    float dot0 = metal::dot(a0, float4(wr[lane * 2 + 0])) + metal::dot(a1, float4(wr[lane * 2 + 1]));
+                    float dot1 = metal::dot(a2, float4(wr[64 + lane * 2 + 0])) + metal::dot(a3, float4(wr[64 + lane * 2 + 1]));
+                    float acc  = (float(sr[g0]) * dot0 + float(br[g0]) * xs0) +
+                                 (float(sr[g1]) * dot1 + float(br[g1]) * xs1);
+                    float yj = float(bfloat16_t(simd_sum(acc)));
+                    if (lane == 0) {
+                        tg_part[j * N_EXP + sg] = yj * weight_sg;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0) {
+                    float my_br = 0.0f;
+                    if (lane < 4) {
+                        float sum = 0.0f;
+                        for (int k = 0; k < N_EXP; ++k) sum += tg_part[lane * N_EXP + k];
+                        my_br = float(bfloat16_t(sum));
+                    }
+                    float br0 = simd_shuffle(my_br, 0);
+                    float br1 = simd_shuffle(my_br, 1);
+                    float br2 = simd_shuffle(my_br, 2);
+                    float br3 = simd_shuffle(my_br, 3);
+                    if (lane < uint(HC)) {
+                        float iw = float(inj_w[lane]);
+                        size_t base = size_t(lane) * D + r_base;
+                        bfloat16_t h0 = bfloat16_t(float(hyper[base + 0]) + br0 * iw);
+                        bfloat16_t h1 = bfloat16_t(float(hyper[base + 1]) + br1 * iw);
+                        bfloat16_t h2 = bfloat16_t(float(hyper[base + 2]) + br2 * iw);
+                        bfloat16_t h3 = bfloat16_t(float(hyper[base + 3]) + br3 * iw);
+                        new_hyper[base + 0] = h0; new_hyper[base + 1] = h1;
+                        new_hyper[base + 2] = h2; new_hyper[base + 3] = h3;
+                        float f0 = float(h0), f1 = float(h1), f2 = float(h2), f3 = float(h3);
+                        part_sq[size_t(lane) * 512 + tg_y] = (f0 * f0 + f1 * f1) + (f2 * f2 + f3 * f3);
+                    }
+                }
+            )METAL",
+            "", /*ensure_row_contiguous=*/true);
+
+        // ====================================================================
+        // MTP 批量验证 (L = 2..4) 专用融合微内核（权重单次读取跨 L token 复用 + MoE 专家去重！）
+        // ====================================================================
+        // 18. Batch HC Down + Activate + Inject Gate (L=2..4, 权重仅读 1 次，80 层 5.10ms -> 2.29ms)
+        kernel_hc_down_act_inj_batch_ = mx::fast::metal_kernel(
+            "llmoo_hc_down_act_inj_batch",
+            {"x", "dw", "ds", "db", "inj_w"},
+            {"mix_out", "inj_out"},
+            R"METAL(
+                uint row  = threadgroup_position_in_grid.y;
+                uint sg   = simdgroup_index_in_threadgroup; // 0..7
+                uint lane = thread_index_in_simdgroup;
+                constexpr int N_PACK = K / 4;
+                constexpr int N_GRP  = K / GS;
+                constexpr int STEPS_PER_SG = (K / 256) / 8;
+                threadgroup float sg_sums[8 * 4];
+
+                if (row < uint(N_DOWN)) {
+                    const device uchar4*     wr = (const device uchar4*)(dw + size_t(row) * N_PACK);
+                    const device bfloat16_t* sr = ds + size_t(row) * N_GRP;
+                    const device bfloat16_t* br = db + size_t(row) * N_GRP;
+                    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    uint sb = sg * uint(STEPS_PER_SG);
+                    for (int s = 0; s < STEPS_PER_SG; ++s) {
+                        uint v4i = (sb + uint(s)) * 64 + lane * 2;
+                        uint g   = (v4i * 4) / GS;
+                        float4 wv0 = float4(wr[v4i + 0]);
+                        float4 wv1 = float4(wr[v4i + 1]);
+                        float sv = float(sr[g]);
+                        float bv = float(br[g]);
+                        for (int t = 0; t < L_TOK; ++t) {
+                            const device bfloat4* xv4 = (const device bfloat4*)(x + size_t(t) * K);
+                            float4 a0 = float4(xv4[v4i + 0]);
+                            float4 a1 = float4(xv4[v4i + 1]);
+                            float xsum = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w);
+                            float dot  = metal::dot(a0, wv0) + metal::dot(a1, wv1);
+                            acc[t] += sv * dot + bv * xsum;
+                        }
+                    }
+                    for (int t = 0; t < L_TOK; ++t) {
+                        float p = simd_sum(acc[t]);
+                        if (lane == 0) sg_sums[t * 8 + sg] = p;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg == 0) {
+                        for (int t = 0; t < L_TOK; ++t) {
+                            float total = simd_sum((lane < 8) ? sg_sums[t * 8 + lane] : 0.0f);
+                            if (lane == 0) {
+                                float sv = float(bfloat16_t(total)) * (1.0f / float(HC));
+                                mix_out[size_t(t) * N_DOWN + row] = bfloat16_t(sv / (1.0f + metal::exp(-sv)));
+                            }
+                        }
+                    }
+                } else if (HAS_INJ) {
+                    uint r = row - uint(N_DOWN);
+                    const device bfloat4* wv4 = (const device bfloat4*)(inj_w + size_t(r) * K);
+                    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    uint sb = sg * uint(STEPS_PER_SG);
+                    for (int s = 0; s < STEPS_PER_SG; ++s) {
+                        uint v4i = (sb + uint(s)) * 64 + lane * 2;
+                        float4 w0 = float4(wv4[v4i + 0]);
+                        float4 w1 = float4(wv4[v4i + 1]);
+                        for (int t = 0; t < L_TOK; ++t) {
+                            const device bfloat4* xv4 = (const device bfloat4*)(x + size_t(t) * K);
+                            acc[t] += metal::dot(float4(xv4[v4i + 0]), w0) + metal::dot(float4(xv4[v4i + 1]), w1);
+                        }
+                    }
+                    for (int t = 0; t < L_TOK; ++t) {
+                        float p = simd_sum(acc[t]);
+                        if (lane == 0) sg_sums[t * 8 + sg] = p;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (sg == 0) {
+                        for (int t = 0; t < L_TOK; ++t) {
+                            float total = simd_sum((lane < 8) ? sg_sums[t * 8 + lane] : 0.0f);
+                            if (lane == 0) {
+                                float sv = total * (1.0f / float(HC));
+                                inj_out[size_t(t) * HC + r] = bfloat16_t(2.0f / (1.0f + metal::exp(-sv)));
+                            }
+                        }
+                    }
+                }
+            )METAL",
+            "", /*ensure_row_contiguous=*/true);
+
+        // 19. Batch HC Up + Sigmoid Mix (L=2..4, 权重单次读取跨 L token 复用)
+        kernel_hc_up_mix_batch_ = mx::fast::metal_kernel(
+            "llmoo_hc_up_mix_batch",
+            {"mix", "normed", "uw", "us", "ub"},
+            {"out"},
+            R"METAL(
+                uint c    = threadgroup_position_in_grid.y * 4 + simdgroup_index_in_threadgroup;
+                uint lane = thread_index_in_simdgroup;
+                uint g    = (lane * 8) / GS;
+                constexpr int N_PACK = K / 4;
+                constexpr int N_GRP  = K / GS;
+
+                float4 ma0[4], ma1[4];
+                float  mxs[4];
+                float  mixed_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (int t = 0; t < L_TOK; ++t) {
+                    const device bfloat4* mv4 = (const device bfloat4*)(mix + size_t(t) * K);
+                    ma0[t] = float4(mv4[lane * 2 + 0]);
+                    ma1[t] = float4(mv4[lane * 2 + 1]);
+                    mxs[t] = (ma0[t].x + ma0[t].y + ma0[t].z + ma0[t].w) + (ma1[t].x + ma1[t].y + ma1[t].z + ma1[t].w);
+                }
+                for (int h = 0; h < HC; ++h) {
+                    size_t row = size_t(h) * D + c;
+                    const device uchar4* wr = (const device uchar4*)(uw + row * N_PACK) + lane * 2;
+                    float4 w0 = float4(wr[0]);
+                    float4 w1 = float4(wr[1]);
+                    size_t soff = row * N_GRP + g;
+                    float sv = float(us[soff]);
+                    float bv = float(ub[soff]);
+                    for (int t = 0; t < L_TOK; ++t) {
+                        float dot = metal::dot(ma0[t], w0) + metal::dot(ma1[t], w1);
+                        float u   = simd_sum(sv * dot + bv * mxs[t]);
+                        if (lane == 0) {
+                            float gate = 1.0f / (1.0f + metal::exp(-float(bfloat16_t(u))));
+                            mixed_acc[t] += gate * float(normed[size_t(t) * (HC * D) + row]);
+                        }
+                    }
+                }
+                if (lane == 0) {
+                    for (int t = 0; t < L_TOK; ++t) {
+                        out[size_t(t) * D + c] = bfloat16_t(mixed_acc[t] * (1.0f / float(HC)));
+                    }
+                }
+            )METAL",
+            "", /*ensure_row_contiguous=*/true);
+
+        // 20. Batch GDN Prework (L=2..4): conv_in 拼接 + 4-tap conv1d + SiLU + Q/K L2 Norm + g/beta（7 核 -> 1 核）
+        kernel_gdn_batch_prework_ = mx::fast::metal_kernel(
+            "llmoo_gdn_batch_prework",
+            {"mixed_qkv", "conv_state", "conv_w", "a_in", "b_in", "neg_exp_a", "dt_bias"},
+            {"q_out", "k_out", "v_out", "conv_in_out", "g_out", "beta_out"},
+            R"METAL(
+                uint h    = threadgroup_position_in_grid.y;
+                uint lid  = thread_position_in_threadgroup.x;
+                uint lane = thread_index_in_simdgroup;
+                uint sg   = simdgroup_index_in_threadgroup;
+                constexpr int N_SG = DK / 32;
+                threadgroup float sg_sums[4 * N_SG]; // 每 token 独立槽位，零 WAR 竞争
+
+                if (h < uint(2 * HK + HV)) {
+                    uint c = h * DK + lid;
+                    bfloat16_t buf[7]; // 3 state + up to 4 new tokens
+                    for (int i = 0; i < 3; ++i) {
+                        buf[i] = conv_state[size_t(i) * CONV_DIM + c];
+                        conv_in_out[size_t(i) * CONV_DIM + c] = buf[i];
+                    }
+                    for (int t = 0; t < L_TOK; ++t) {
+                        buf[3 + t] = mixed_qkv[size_t(t) * CONV_DIM + c];
+                        conv_in_out[size_t(3 + t) * CONV_DIM + c] = buf[3 + t];
+                    }
+                    float w0 = conv_w[c];
+                    float w1 = conv_w[CONV_DIM + c];
+                    float w2 = conv_w[2 * CONV_DIM + c];
+                    float w3 = conv_w[3 * CONV_DIM + c];
+
+                    for (int t = 0; t < L_TOK; ++t) {
+                        float acc = float(buf[t + 0]) * w0 + float(buf[t + 1]) * w1 +
+                                    float(buf[t + 2]) * w2 + float(buf[t + 3]) * w3;
+                        float y = float(bfloat16_t(acc));
+                        float v = float(bfloat16_t(y / (1.0f + metal::exp(-y))));
+                        if (h >= uint(2 * HK)) {
+                            v_out[(size_t(t) * HV + (h - 2 * HK)) * DK + lid] = bfloat16_t(v);
+                        } else {
+                            float ss = simd_sum(v * v);
+                            if (lane == 0) sg_sums[t * N_SG + sg] = ss;
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            float total = simd_sum((lane < N_SG) ? sg_sums[t * N_SG + lane] : 0.0f);
+                            float inv = metal::precise::rsqrt(total + 1e-6f);
+                            if (h < uint(HK)) {
+                                q_out[(size_t(t) * HK + h) * DK + lid] = bfloat16_t(v * inv * (1.0f / metal::sqrt(float(DK))));
+                            } else {
+                                k_out[(size_t(t) * HK + (h - HK)) * DK + lid] = bfloat16_t(v * inv);
+                            }
+                        }
+                    }
+                } else if (lid < uint(HV)) {
+                    float neg_a = neg_exp_a[lid];
+                    float dtb   = dt_bias[lid];
+                    for (int t = 0; t < L_TOK; ++t) {
+                        float x_sp = float(a_in[size_t(t) * HV + lid]) + dtb;
+                        float sp   = (x_sp > 20.0f) ? x_sp : metal::log(1.0f + metal::exp(x_sp));
+                        g_out[size_t(t) * HV + lid]    = metal::exp(neg_a * sp);
+                        beta_out[size_t(t) * HV + lid] = 1.0f / (1.0f + metal::exp(-float(b_in[size_t(t) * HV + lid])));
+                    }
+                }
+            )METAL",
+            "", /*ensure_row_contiguous=*/true);
+
+        // 21. Batch MoE 专家去重路由器 (L=2..4): FP32 Softmax + Top-K + 跨 token 专家合并去重（将 ~32 次专家读降至 ~16-19 次！）
+        kernel_moe_dedup_router_ = mx::fast::metal_kernel(
+            "llmoo_moe_dedup_router",
+            {"logits"},
+            {"u_exp", "u_mask", "u_scores", "n_uniq"},
+            R"METAL(
+                uint lid  = thread_position_in_threadgroup.x; // 0..255
+                uint lane = thread_index_in_simdgroup;
+                uint sg   = simdgroup_index_in_threadgroup;
+                constexpr int N_SG = E / 32;
+                threadgroup float sg_max[N_SG];
+                threadgroup float sg_sum[N_SG];
+                threadgroup float sg_val[N_SG];
+                threadgroup uint  sg_idx[N_SG];
+                threadgroup float top_v[K_EXP];
+                threadgroup uint  top_i[K_EXP];
+                threadgroup uint  picked_global;
+                threadgroup uint  exp_mask[E];
+                threadgroup float exp_score[E * 4];
+
+                exp_mask[lid] = 0u;
+                for (int t = 0; t < L_TOK; ++t) exp_score[lid * 4 + t] = 0.0f;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (int t = 0; t < L_TOK; ++t) {
+                    float x  = float(logits[size_t(t) * E + lid]);
+                    float mv = simd_max(x);
+                    if (lane == 0) sg_max[sg] = mv;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    float max_v = simd_max((lane < N_SG) ? sg_max[lane] : -INFINITY);
+                    float ex = metal::exp(x - max_v);
+                    float se = simd_sum(ex);
+                    if (lane == 0) sg_sum[sg] = se;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    float sum_e = simd_sum((lane < N_SG) ? sg_sum[lane] : 0.0f);
+                    float cur_p = ex / sum_e;
+
+                    for (int k = 0; k < K_EXP; ++k) {
+                        float s_max = simd_max(cur_p);
+                        uint  cand  = (cur_p == s_max) ? lid : 0xFFFFFFFFu;
+                        uint  s_idx = simd_min(cand);
+                        if (lane == 0) { sg_val[sg] = s_max; sg_idx[sg] = s_idx; }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        if (sg == 0) {
+                            float g_val   = (lane < N_SG) ? sg_val[lane] : -2.0f;
+                            uint  g_idx   = (lane < N_SG) ? sg_idx[lane] : 0xFFFFFFFFu;
+                            float g_max   = simd_max(g_val);
+                            uint  w_cand  = (g_val == g_max) ? g_idx : 0xFFFFFFFFu;
+                            uint  win_idx = simd_min(w_cand);
+                            if (lane == 0) { picked_global = win_idx; top_i[k] = win_idx; top_v[k] = g_max; }
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        if (lid == picked_global) cur_p = -2.0f;
+                    }
+                    if (lid < uint(K_EXP)) {
+                        float w = top_v[lid];
+                        if (NORM_TOPK) {
+                            float s = 0.0f;
+                            for (int k = 0; k < K_EXP; ++k) s += top_v[k];
+                            w = w / s;
+                        }
+                        w = float(bfloat16_t(w));
+                        uint e = top_i[lid];
+                        exp_mask[e] |= (1u << uint(t));
+                        exp_score[e * 4 + t] = w;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+
+                if (lid == 0) {
+                    uint u = 0;
+                    for (uint e = 0; e < uint(E); ++e) {
+                        uint m = exp_mask[e];
+                        if (m != 0u) {
+                            u_exp[u]  = e;
+                            u_mask[u] = m;
+                            for (int t = 0; t < L_TOK; ++t) u_scores[u * 4 + t] = exp_score[e * 4 + t];
+                            ++u;
+                        }
+                    }
+                    n_uniq[0] = u;
+                    for (; u < uint(MAX_U); ++u) {
+                        u_exp[u]  = 0xFFFFFFFFu;
+                        u_mask[u] = 0u;
+                    }
+                }
+            )METAL",
+            "", /*ensure_row_contiguous=*/true);
+
+        // 22. Batch MoE Stage 1 (L=2..4): 唯一专家 gate+up+SwiGLU + Shared Expert（单次读权重跨 token 复用，1 行/SG 零溢出）
+        kernel_moe_batch_gu_swiglu_ = mx::fast::metal_kernel(
+            "llmoo_moe_batch_gu_swiglu",
+            {"x", "u_exp", "u_mask", "rw", "rs", "rb", "sw", "ss", "sb", "sh_gate_w"},
+            {"act_out", "sh_scale_out"},
+            R"METAL(
+                uint z    = threadgroup_position_in_grid.z;
+                uint r    = threadgroup_position_in_grid.y * 4 + simdgroup_index_in_threadgroup;
+                uint lane = thread_index_in_simdgroup;
+                constexpr int N_PACK = D / 4;
+                constexpr int R_GRP  = D / GS_R;
+                constexpr int S_GRP  = D / GS_S;
+
+                const bool is_shared = (z == uint(MAX_U));
+                uint selected_e = 0;
+                uint mask = (1u << uint(L_TOK)) - 1u;
+                if (!is_shared) {
+                    selected_e = u_exp[z];
+                    if (selected_e == 0xFFFFFFFFu) return;
+                    mask = u_mask[z];
+                }
+                const bool do_sh_gate = (is_shared && r == 0);
+                size_t rg = is_shared ? size_t(r) : (size_t(selected_e) * (2 * INTER) + r);
+                size_t ru = rg + INTER;
+                const device uchar4*     w_base = (const device uchar4*)(is_shared ? sw : rw);
+                const device bfloat16_t* s_base = is_shared ? ss : rs;
+                const device bfloat16_t* b_base = is_shared ? sb : rb;
+                int grp_cnt = is_shared ? S_GRP : R_GRP;
+                int gs      = is_shared ? GS_S  : GS_R;
+
+                const device uchar4*     wrg = w_base + rg * N_PACK;
+                const device uchar4*     wru = w_base + ru * N_PACK;
+                const device bfloat16_t *srg = s_base + rg * grp_cnt, *brg = b_base + rg * grp_cnt;
+                const device bfloat16_t *sru = s_base + ru * grp_cnt, *bru = b_base + ru * grp_cnt;
+                const device bfloat4*    sgv4 = (const device bfloat4*)sh_gate_w;
+
+                float ag0=0.0f, ag1=0.0f, ag2=0.0f, ag3=0.0f;
+                float au0=0.0f, au1=0.0f, au2=0.0f, au3=0.0f;
+                float sg0=0.0f, sg1=0.0f, sg2=0.0f, sg3=0.0f;
+                const device bfloat4* x0 = (const device bfloat4*)(x + 0 * D);
+                const device bfloat4* x1 = (const device bfloat4*)(x + 1 * D);
+                const device bfloat4* x2 = (const device bfloat4*)(x + 2 * D);
+                const device bfloat4* x3 = (const device bfloat4*)(x + 3 * D);
+
+                for (int step = 0; step < D / 256; ++step) {
+                    uint v4i = uint(step) * 64 + lane * 2;
+                    uint g   = (v4i * 4) / uint(gs);
+                    float4 wga = float4(wrg[v4i]), wgb = float4(wrg[v4i + 1]);
+                    float4 wua = float4(wru[v4i]), wub = float4(wru[v4i + 1]);
+                    float sgs = float(srg[g]), bgs = float(brg[g]);
+                    float sus = float(sru[g]), bus = float(bru[g]);
+                    float4 sh0, sh1;
+                    if (do_sh_gate) { sh0 = float4(sgv4[v4i]); sh1 = float4(sgv4[v4i + 1]); }
+                    if (mask & 1u) {
+                        float4 a0=float4(x0[v4i]), a1=float4(x0[v4i + 1]);
+                        float xs=(a0.x+a0.y+a0.z+a0.w)+(a1.x+a1.y+a1.z+a1.w);
+                        ag0 += sgs*(metal::dot(a0,wga)+metal::dot(a1,wgb))+bgs*xs;
+                        au0 += sus*(metal::dot(a0,wua)+metal::dot(a1,wub))+bus*xs;
+                        if (do_sh_gate) sg0 += metal::dot(a0,sh0)+metal::dot(a1,sh1);
+                    }
+                    if ((L_TOK > 1) && (mask & 2u)) {
+                        float4 a0=float4(x1[v4i]), a1=float4(x1[v4i + 1]);
+                        float xs=(a0.x+a0.y+a0.z+a0.w)+(a1.x+a1.y+a1.z+a1.w);
+                        ag1 += sgs*(metal::dot(a0,wga)+metal::dot(a1,wgb))+bgs*xs;
+                        au1 += sus*(metal::dot(a0,wua)+metal::dot(a1,wub))+bus*xs;
+                        if (do_sh_gate) sg1 += metal::dot(a0,sh0)+metal::dot(a1,sh1);
+                    }
+                    if ((L_TOK > 2) && (mask & 4u)) {
+                        float4 a0=float4(x2[v4i]), a1=float4(x2[v4i + 1]);
+                        float xs=(a0.x+a0.y+a0.z+a0.w)+(a1.x+a1.y+a1.z+a1.w);
+                        ag2 += sgs*(metal::dot(a0,wga)+metal::dot(a1,wgb))+bgs*xs;
+                        au2 += sus*(metal::dot(a0,wua)+metal::dot(a1,wub))+bus*xs;
+                        if (do_sh_gate) sg2 += metal::dot(a0,sh0)+metal::dot(a1,sh1);
+                    }
+                    if ((L_TOK > 3) && (mask & 8u)) {
+                        float4 a0=float4(x3[v4i]), a1=float4(x3[v4i + 1]);
+                        float xs=(a0.x+a0.y+a0.z+a0.w)+(a1.x+a1.y+a1.z+a1.w);
+                        ag3 += sgs*(metal::dot(a0,wga)+metal::dot(a1,wgb))+bgs*xs;
+                        au3 += sus*(metal::dot(a0,wua)+metal::dot(a1,wub))+bus*xs;
+                        if (do_sh_gate) sg3 += metal::dot(a0,sh0)+metal::dot(a1,sh1);
+                    }
+                }
+                if (mask & 1u) {
+                    float gv = float(bfloat16_t(simd_sum(ag0))), uv = float(bfloat16_t(simd_sum(au0)));
+                    if (lane == 0) act_out[(size_t(z) * 4 + 0) * INTER + r] = bfloat16_t((gv / (1.0f + metal::exp(-gv))) * uv);
+                    if (do_sh_gate) { float sv = simd_sum(sg0); if (lane == 0) sh_scale_out[0] = bfloat16_t(1.0f / (1.0f + metal::exp(-sv))); }
+                }
+                if ((L_TOK > 1) && (mask & 2u)) {
+                    float gv = float(bfloat16_t(simd_sum(ag1))), uv = float(bfloat16_t(simd_sum(au1)));
+                    if (lane == 0) act_out[(size_t(z) * 4 + 1) * INTER + r] = bfloat16_t((gv / (1.0f + metal::exp(-gv))) * uv);
+                    if (do_sh_gate) { float sv = simd_sum(sg1); if (lane == 0) sh_scale_out[1] = bfloat16_t(1.0f / (1.0f + metal::exp(-sv))); }
+                }
+                if ((L_TOK > 2) && (mask & 4u)) {
+                    float gv = float(bfloat16_t(simd_sum(ag2))), uv = float(bfloat16_t(simd_sum(au2)));
+                    if (lane == 0) act_out[(size_t(z) * 4 + 2) * INTER + r] = bfloat16_t((gv / (1.0f + metal::exp(-gv))) * uv);
+                    if (do_sh_gate) { float sv = simd_sum(sg2); if (lane == 0) sh_scale_out[2] = bfloat16_t(1.0f / (1.0f + metal::exp(-sv))); }
+                }
+                if ((L_TOK > 3) && (mask & 8u)) {
+                    float gv = float(bfloat16_t(simd_sum(ag3))), uv = float(bfloat16_t(simd_sum(au3)));
+                    if (lane == 0) act_out[(size_t(z) * 4 + 3) * INTER + r] = bfloat16_t((gv / (1.0f + metal::exp(-gv))) * uv);
+                    if (do_sh_gate) { float sv = simd_sum(sg3); if (lane == 0) sh_scale_out[3] = bfloat16_t(1.0f / (1.0f + metal::exp(-sv))); }
+                }
+            )METAL",
+            "", /*ensure_row_contiguous=*/true);
+
+        // 23. Batch MoE Stage 2 (L=2..4): 8 并行 SG/TG 切分唯一专家 down_proj + Shared Expert 合并输出
+        kernel_moe_batch_down_combine_ = mx::fast::metal_kernel(
+            "llmoo_moe_batch_down_combine",
+            {"act", "u_exp", "u_mask", "u_scores", "n_uniq", "sh_scale", "rw", "rs", "rb", "sw", "ss", "sb"},
+            {"out"},
+            R"METAL(
+                uint r    = threadgroup_position_in_grid.y; // 0..2047
+                uint sg   = simdgroup_index_in_threadgroup; // 0..7
+                uint lane = thread_index_in_simdgroup;
+                constexpr int N_PACK = INTER / 4;
+                constexpr int R_GRP  = INTER / GS_R;
+                constexpr int S_GRP  = INTER / GS_S;
+                uint g0_r = (lane * 8) / GS_R, g1_r = (256 + lane * 8) / GS_R;
+                uint g0_s = (lane * 8) / GS_S, g1_s = (256 + lane * 8) / GS_S;
+                threadgroup float tg_acc[4 * 8];
+
+                float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+                uint nu = n_uniq[0];
+
+                if (sg == 0) {
+                    const device uchar4* wr = ((const device uchar4*)sw) + size_t(r) * N_PACK;
+                    float4 w0 = float4(wr[lane*2+0]), w1 = float4(wr[lane*2+1]);
+                    float4 w2 = float4(wr[64+lane*2+0]), w3 = float4(wr[64+lane*2+1]);
+                    const device bfloat16_t* sr = ss + size_t(r) * S_GRP;
+                    const device bfloat16_t* br = sb + size_t(r) * S_GRP;
+                    float s0 = float(sr[g0_s]), b0 = float(br[g0_s]), s1 = float(sr[g1_s]), b1 = float(br[g1_s]);
+                    for (int t = 0; t < L_TOK; ++t) {
+                        const device bfloat4* av = (const device bfloat4*)(act + (size_t(MAX_U) * 4 + uint(t)) * INTER);
+                        float4 a0=float4(av[lane*2+0]), a1=float4(av[lane*2+1]);
+                        float4 a2=float4(av[64+lane*2+0]), a3=float4(av[64+lane*2+1]);
+                        float xs0=(a0.x+a0.y+a0.z+a0.w)+(a1.x+a1.y+a1.z+a1.w);
+                        float xs1=(a2.x+a2.y+a2.z+a2.w)+(a3.x+a3.y+a3.z+a3.w);
+                        float acc=(s0*(metal::dot(a0,w0)+metal::dot(a1,w1))+b0*xs0)+
+                                  (s1*(metal::dot(a2,w2)+metal::dot(a3,w3))+b1*xs1);
+                        float yt = float(bfloat16_t(simd_sum(acc)));
+                        if (lane == 0) {
+                            float v = yt * float(sh_scale[t]);
+                            if (t == 0) o0 += v; else if (t == 1) o1 += v; else if (t == 2) o2 += v; else o3 += v;
+                        }
+                    }
+                }
+
+                for (uint u = sg; u < nu; u += 8u) {
+                    uint e = u_exp[u];
+                    uint m = u_mask[u];
+                    size_t row = size_t(e) * D + r;
+                    const device uchar4* wr = ((const device uchar4*)rw) + row * N_PACK;
+                    float4 w0 = float4(wr[lane*2+0]), w1 = float4(wr[lane*2+1]);
+                    float4 w2 = float4(wr[64+lane*2+0]), w3 = float4(wr[64+lane*2+1]);
+                    const device bfloat16_t* sr = rs + row * R_GRP;
+                    const device bfloat16_t* br = rb + row * R_GRP;
+                    float s0 = float(sr[g0_r]), b0 = float(br[g0_r]), s1 = float(sr[g1_r]), b1 = float(br[g1_r]);
+                    for (int t = 0; t < L_TOK; ++t) {
+                        if (!((m >> uint(t)) & 1u)) continue;
+                        const device bfloat4* av = (const device bfloat4*)(act + (size_t(u) * 4 + uint(t)) * INTER);
+                        float4 a0=float4(av[lane*2+0]), a1=float4(av[lane*2+1]);
+                        float4 a2=float4(av[64+lane*2+0]), a3=float4(av[64+lane*2+1]);
+                        float xs0=(a0.x+a0.y+a0.z+a0.w)+(a1.x+a1.y+a1.z+a1.w);
+                        float xs1=(a2.x+a2.y+a2.z+a2.w)+(a3.x+a3.y+a3.z+a3.w);
+                        float acc=(s0*(metal::dot(a0,w0)+metal::dot(a1,w1))+b0*xs0)+
+                                  (s1*(metal::dot(a2,w2)+metal::dot(a3,w3))+b1*xs1);
+                        float yt = float(bfloat16_t(simd_sum(acc)));
+                        if (lane == 0) {
+                            float v = yt * u_scores[u * 4 + t];
+                            if (t == 0) o0 += v; else if (t == 1) o1 += v; else if (t == 2) o2 += v; else o3 += v;
+                        }
+                    }
+                }
+                if (lane == 0) {
+                    tg_acc[0 * 8 + sg] = o0; tg_acc[1 * 8 + sg] = o1;
+                    tg_acc[2 * 8 + sg] = o2; tg_acc[3 * 8 + sg] = o3;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0 && lane < uint(L_TOK)) {
+                    float s = 0.0f;
+                    for (int k = 0; k < 8; ++k) s += tg_acc[lane * 8 + k];
+                    out[size_t(lane) * D + r] = bfloat16_t(s);
+                }
+            )METAL",
+            "", /*ensure_row_contiguous=*/true);
     }
 
     // ========================================================================
@@ -1793,8 +2806,10 @@ private:
             ple_tables_.push_back(std::move(tbl));
         }
 
-        // 过滤仅包含语言模型主干权重的 shard（完全跳过纯 vision / mtp / 已由 PLE 索引的 N-gram shard！）
-        auto is_backbone_key = [](const std::string& k) -> bool {
+        // 过滤仅包含语言模型主干（以及启用 MTP 时的 mtp.* 草案头）权重的 shard
+        const bool load_mtp = mtp_requested_;
+        auto is_backbone_key = [load_mtp](const std::string& k) -> bool {
+            if (load_mtp && starts_with(k, "mtp.")) return true;
             if (!starts_with(k, "language_model.")) return false;
             if (k.find(".ngram_embedding.shards.") != std::string::npos) return false;
             return true;
@@ -1809,10 +2824,11 @@ private:
             std::sort(shard_order.begin(), shard_order.end());
         }
 
-        std::printf("[llmoo/mlx] Loading %s from %zu/%zu backbone safetensors shards (PLE SSD offload=%s)...\n",
+        std::printf("[llmoo/mlx] Loading %s from %zu/%zu safetensors shards (PLE SSD offload=%s, MTP=%s)...\n",
                     cfg_.arch.c_str(), shard_order.size(),
                     std::max(shard_order.size(), seen_shards.size()),
-                    ple_ssd_offload ? "ON" : "OFF");
+                    ple_ssd_offload ? "ON" : "OFF",
+                    load_mtp ? "ON" : "OFF");
 
         out_weight_shapes.clear();
         for (const auto& shard_file : shard_order) {
@@ -2068,8 +3084,9 @@ private:
             return id;
         };
 
-        tokens_slot_id_ = get_slot_id("tokens");
-        logits_slot_id_ = get_slot_id("logits");
+        tokens_slot_id_  = get_slot_id("tokens");
+        logits_slot_id_  = get_slot_id("logits");
+        part_sq_slot_id_ = get_slot_id("__llmoo_hc_part_sq");
         for (const auto& s : compiled.slice_live_slots) {
             slice_live_slot_ids_.push_back(get_slot_id(s));
         }
@@ -2079,6 +3096,18 @@ private:
         plan_slice_step_idx_ = -1;
         eps_arr_ = mx::array({cfg_.rms_eps}, {1}, mx::float32);
         to_eval.push_back(eps_arr_);
+
+        const int hdim     = resolve_head_dim();
+        const int rope_dim = std::max(2, static_cast<int>(std::lround(static_cast<float>(hdim) * cfg_.partial_rotary_factor)));
+        const int half_r   = rope_dim / 2;
+        std::vector<float> inv_freq_host(static_cast<size_t>(half_r));
+        for (int k = 0; k < half_r; ++k) {
+            inv_freq_host[static_cast<size_t>(k)] =
+                static_cast<float>(1.0 / std::pow(static_cast<double>(cfg_.rope_base),
+                                                  (2.0 * static_cast<double>(k)) / static_cast<double>(rope_dim)));
+        }
+        rope_inv_freq_ = mx::array(inv_freq_host.data(), {half_r}, mx::float32);
+        to_eval.push_back(rope_inv_freq_);
 
         auto dequant_small_bf16 = [&](const std::string& key) -> std::optional<mx::array> {
             if (const QuantWeight* qw = lookup_quant(key)) {
@@ -2301,6 +3330,10 @@ private:
                 };
                 st.fused_idx = ple_plans_.size();
                 ple_plans_.push_back(std::move(pp));
+                if (ple_step_idx_ < 0) {
+                    ple_step_idx_   = static_cast<int>(plan_.size());
+                    ple_input_slot_ = st.in0;
+                }
             } else if (node.op == OpType::GATED_DELTANET) {
                 const std::string& p = node.weight;
                 mx::array cw = *try_lookup_dense_raw(p + ".conv1d.weight");
@@ -2433,9 +3466,220 @@ private:
             ++i;
         }
 
+        // 后处理 Pass 1: 跨模块尾融合（L=1 Decode 将后继 HC_INJECT + partial sum_sq 融进 GDN/QSA/MoE 尾核，
+        // 并将后继 FusedHcInjectPreMix 切换为 OTF-RMSNorm 路径，彻底消除 79 次 HC_INJECT_RMSNORM 核启动与屏障）
+        const int hc_cfg = std::max(1, cfg_.hc_count);
+        const bool hc_otf_shape_ok = (hc_cfg == 4 && cfg_.n_embd == 2048);
+        for (size_t k = 0; k + 1 < plan_.size(); ++k) {
+            CompiledStep& cur = plan_[k];
+            CompiledStep& nxt = plan_[k + 1];
+            if (!hc_otf_shape_ok) break;
+            if (cur.kind != StepKind::Op || nxt.kind != StepKind::FusedHcInjectPreMix) continue;
+            if (cur.op != OpType::GATED_DELTANET && cur.op != OpType::QSA_ATTENTION && cur.op != OpType::SPARSE_MOE) {
+                continue;
+            }
+            if (cur.out < 0 || nxt.in1 != cur.out) continue;
+            const auto& hp = hc_plans_[nxt.fused_idx];
+            if (!hp.down.qw || hp.down.qw->bits != 8 || hp.down.qw->mode != "affine" ||
+                hp.down.qw->scales.dtype() != mx::bfloat16 ||
+                !hp.up.qw || hp.up.qw->bits != 8 || hp.up.qw->mode != "affine" ||
+                hp.up.qw->scales.dtype() != mx::bfloat16 ||
+                hp.up.qw->in_features != 256 ||
+                (nxt.out2 >= 0 && !hp.inject_w_bf16.has_value())) {
+                continue;
+            }
+            cur.hc_inject_next  = true;
+            cur.hc_hyper_in     = nxt.in0;
+            cur.hc_inj_w_in     = nxt.in2;
+            cur.hc_hyper_out    = nxt.out3;
+            nxt.hc_from_part_sq = true;
+        }
+
+        // 后处理 Pass 2: 判定是否可启用跨步 Layer-0 async_eval 流水线（要求 PLE 前仅含至多 1 个 GDN、无 QSA）
+        can_pipe_l0_ = false;
+        if (ple_step_idx_ > 0 && ple_input_slot_ >= 0) {
+            int gdn_before = 0;
+            int qsa_before = 0;
+            for (int k = 0; k < ple_step_idx_; ++k) {
+                if (plan_[static_cast<size_t>(k)].kind == StepKind::Op) {
+                    if (plan_[static_cast<size_t>(k)].op == OpType::GATED_DELTANET) ++gdn_before;
+                    if (plan_[static_cast<size_t>(k)].op == OpType::QSA_ATTENTION)  ++qsa_before;
+                }
+            }
+            can_pipe_l0_ = (qsa_before == 0 && gdn_before == 1 && !gdn_plans_.empty());
+        }
+
+        // 后处理 Pass 3: 记录 Embed / Final HC / LM Head 索引并构建 Qwen4 MTP 1-Layer 投机草案头
+        embed_step_idx_      = -1;
+        lm_head_step_idx_    = -1;
+        final_hc_step_idx_   = -1;
+        final_hyper_slot_id_ = -1;
+        for (size_t k = 0; k < plan_.size(); ++k) {
+            if (embed_step_idx_ < 0 && plan_[k].kind == StepKind::Op && plan_[k].op == OpType::EMBEDDING) {
+                embed_step_idx_ = static_cast<int>(k);
+            }
+            if (plan_[k].kind == StepKind::Op && plan_[k].op == OpType::LINEAR && plan_[k].out == logits_slot_id_) {
+                lm_head_step_idx_ = static_cast<int>(k);
+            }
+        }
+        if (lm_head_step_idx_ > 0) {
+            final_hc_step_idx_ = lm_head_step_idx_ - 1;
+            const CompiledStep& fh = plan_[static_cast<size_t>(final_hc_step_idx_)];
+            if (fh.kind == StepKind::FusedHcInjectPreMix) {
+                final_hyper_slot_id_ = fh.out3;
+            } else if (fh.kind == StepKind::Op && fh.op == OpType::HC_PRE_MIX) {
+                final_hyper_slot_id_ = fh.in0;
+            }
+        }
+
+        mtp_ = MtpPlan{};
+        if (mtp_requested_ &&
+            embed_step_idx_ >= 0 && lm_head_step_idx_ >= 0 && final_hyper_slot_id_ >= 0 &&
+            try_lookup_dense_raw("mtp.pre_fc_norm_embedding.weight") != nullptr &&
+            try_lookup_dense_raw("mtp.pre_fc_norm_hidden.weight") != nullptr) {
+            auto make_w1_f32_flat = [&](const std::string& key) {
+                mx::array w  = *try_lookup_dense_raw(key);
+                mx::array w1 = mx::add(mx::array(1.0f, mx::float32), mx::astype(w, mx::float32));
+                to_eval.push_back(w1);
+                return w1;
+            };
+            auto build_hc_obj = [&](const std::string& p, bool has_inject) -> HcPreMixPlan {
+                const int hc = std::max(1, cfg_.hc_count);
+                mx::array nw = *try_lookup_dense_raw(p + ".hc_norm.weight");
+                mx::array nw1 = mx::reshape(mx::add(mx::array(1.0f, mx::float32), mx::astype(nw, mx::float32)),
+                                            {hc, cfg_.n_embd});
+                to_eval.push_back(nw1);
+                std::optional<mx::array> inj_bf16;
+                LinearRef inj_ref{};
+                if (has_inject) {
+                    inj_bf16 = dequant_small_bf16(p + ".block_inject_weight.weight");
+                    if (!inj_bf16.has_value()) {
+                        inj_ref = make_linear_ref(p + ".block_inject_weight.weight");
+                    }
+                }
+                return HcPreMixPlan{
+                    std::move(nw1),
+                    make_linear_ref(p + ".input_mix_weight_down.weight"),
+                    make_linear_ref(p + ".input_mix_weight_up.weight"),
+                    std::move(inj_bf16),
+                    inj_ref
+                };
+            };
+
+            mtp_.pre_fc_norm_emb_w1    = make_w1_f32_flat("mtp.pre_fc_norm_embedding.weight");
+            mtp_.pre_fc_norm_hidden_w1 = make_w1_f32_flat("mtp.pre_fc_norm_hidden.weight");
+            mtp_.fc_embedding          = make_linear_ref("mtp.fc_embedding.weight");
+            mtp_.fc_hidden             = make_linear_ref("mtp.fc_hidden.weight");
+
+            mtp_.attn_hc.emplace(build_hc_obj("mtp.layers.0.attn_hyper_connection", true));
+            mtp_.mlp_hc.emplace(build_hc_obj("mtp.layers.0.mlp_hyper_connection", true));
+            mtp_.final_hc.emplace(build_hc_obj("mtp.hyper_connection_mixer", false));
+
+            // MTP 独立 1 层 QSA KV / Indexer 缓存
+            const int n_kv = cfg_.n_head_kv;
+            auto init_mtp_kv_bank = [&](CacheBank& bank, bool sdpa_layout, int feat_dim) {
+                bank.spec.mode        = CacheMode::Append;
+                bank.spec.per_layer   = false;
+                bank.spec.n_layers    = 1;
+                bank.spec.feature_dim = feat_dim;
+                bank.spec.length      = cfg_.n_ctx;
+                bank.spec.dtype       = DType::BF16;
+                bank.dtype            = mx::bfloat16;
+                bank.sdpa_layout      = sdpa_layout;
+                bank.n_head_kv        = n_kv;
+                bank.head_dim         = hdim;
+                bank.layers.clear();
+                bank.layer_capacity.assign(1, 0);
+                if (sdpa_layout) {
+                    bank.layers.push_back(mx::zeros({1, n_kv, 0, hdim}, mx::bfloat16));
+                } else {
+                    bank.layers.push_back(mx::zeros({1, 0, feat_dim}, mx::bfloat16));
+                }
+            };
+            init_mtp_kv_bank(mtp_.k_cache,     true,  n_kv * hdim);
+            init_mtp_kv_bank(mtp_.v_cache,     true,  n_kv * hdim);
+            init_mtp_kv_bank(mtp_.idx_k_cache, false, cfg_.indexer_head_dim);
+
+            const std::string ap = "mtp.layers.0.self_attn";
+            mtp_.qsa.emplace(QsaAttnPlan{
+                build_fused_proj({ap + ".q_proj.weight", ap + ".k_proj.weight",
+                                  ap + ".v_proj.weight", ap + ".indexer.index_qk_proj.weight"}, to_eval),
+                make_w1_f32_flat(ap + ".q_norm.weight"),
+                make_w1_f32_flat(ap + ".k_norm.weight"),
+                make_w1_f32_flat(ap + ".indexer.q_layernorm.weight"),
+                make_w1_f32_flat(ap + ".indexer.k_layernorm.weight"),
+                make_linear_ref(ap + ".o_proj.weight"),
+                0,
+                &mtp_.k_cache,
+                &mtp_.v_cache,
+                &mtp_.idx_k_cache,
+                std::nullopt
+            });
+
+            const std::string mp_pfx = "mtp.layers.0.mlp";
+            const std::string sg_key = mp_pfx + ".switch_mlp.gate_proj.weight";
+            const std::string su_key = mp_pfx + ".switch_mlp.up_proj.weight";
+            const QuantWeight* sg = lookup_quant(sg_key);
+            const QuantWeight* su = lookup_quant(su_key);
+            const QuantWeight* sd = lookup_quant(mp_pfx + ".switch_mlp.down_proj.weight");
+            bool can_fuse_gu = (sg && su && sg->bits == su->bits &&
+                                sg->group_size == su->group_size && sg->mode == su->mode &&
+                                sg->w.ndim() == 3 && su->w.ndim() == 3);
+            std::optional<QuantWeight> fused_gu;
+            if (can_fuse_gu) {
+                mx::array fw = mx::concatenate({sg->w, su->w}, 1);
+                mx::array fs = mx::concatenate({sg->scales, su->scales}, 1);
+                mx::array fb = mx::concatenate({sg->biases, su->biases}, 1);
+                mx::eval({fw, fs, fb});
+                const int gs = sg->group_size, bits = sg->bits;
+                const int outf = sg->out_features + su->out_features, inf = sg->in_features;
+                const std::string mode = sg->mode;
+                fused_gu.emplace(QuantWeight{
+                    std::move(fw), std::move(fs), std::move(fb),
+                    gs, bits, outf, inf, mode
+                });
+                qweights_.erase(sg_key);
+                qweights_.erase(su_key);
+                sg = nullptr;
+                su = nullptr;
+            }
+            std::optional<mx::array> sh_gate_bf16 = dequant_small_bf16(mp_pfx + ".shared_expert_gate.weight");
+            LinearRef sh_gate_ref = sh_gate_bf16.has_value()
+                                        ? LinearRef{}
+                                        : make_linear_ref(mp_pfx + ".shared_expert_gate.weight");
+            mtp_.moe.emplace(SparseMoePlan{
+                make_linear_ref(mp_pfx + ".gate.weight"),
+                can_fuse_gu,
+                std::move(fused_gu),
+                sg,
+                su,
+                sd,
+                build_fused_proj({mp_pfx + ".shared_expert.gate_proj.weight",
+                                  mp_pfx + ".shared_expert.up_proj.weight"}, to_eval),
+                std::move(sh_gate_bf16),
+                sh_gate_ref,
+                make_linear_ref(mp_pfx + ".shared_expert.down_proj.weight")
+            });
+
+            mtp_.ready = true;
+            if (mtp_n_drafts_ <= 0) {
+                std::printf("[llmoo/mlx] MTP speculative drafter ready (1-layer QSA+MoE, K_draft=auto[1..3]).\n");
+            } else {
+                std::printf("[llmoo/mlx] MTP speculative drafter ready (1-layer QSA+MoE, K_draft=%d, block_size=%d).\n",
+                            mtp_n_drafts_, mtp_n_drafts_ + 1);
+            }
+        }
+
         num_slots_ = slot_ids_.size();
         if (!to_eval.empty()) mx::eval(to_eval);
     }
+
+    struct HcInjectFuseTarget {
+        const mx::array*          hyper_in       = nullptr;
+        const mx::array*          inj_w          = nullptr;
+        std::optional<mx::array>* hyper_out_slot = nullptr;
+        std::optional<mx::array>* part_sq_slot   = nullptr;
+    };
 
     // ========================================================================
     // Qwen4 复合模块热路径执行
@@ -2479,7 +3723,10 @@ private:
             std::nullopt, false, {})[0];
     }
 
-    mx::array run_ple_layer(PlePlan& pp, const mx::array& hyper, const std::vector<int32_t>& host_tokens) {
+    mx::array run_ple_layer(PlePlan&                    pp,
+                            const mx::array&            hyper,
+                            const std::vector<int32_t>& host_tokens,
+                            bool                        save_verify = false) {
         const int L  = hyper.shape(1);
         const int hc = std::max(1, cfg_.hc_count);
         const int d  = cfg_.n_embd;
@@ -2502,6 +3749,9 @@ private:
 
         // 4. dilated causal depthwise conv1d (kernel=4, dilation=3, rolling state_len=9) + silu
         mx::array conv_in = mx::concatenate({pp.conv_state, normed}, 1); // [1, 9 + L, 8192]
+        if (save_verify) {
+            pp.verify_conv_in = conv_in;
+        }
         const int total_t = conv_in.shape(1);
         pp.conv_state = mx::slice(conv_in, {0, total_t - pp.state_len, 0}, {1, total_t, conv_in.shape(2)});
 
@@ -2524,7 +3774,10 @@ private:
         return mx::add(hyper, mx::add(gated_values, conv_out));
     }
 
-    mx::array run_gated_deltanet(GatedDeltaPlan& gp, const mx::array& mixed) {
+    mx::array run_gated_deltanet(GatedDeltaPlan&           gp,
+                                 const mx::array&          mixed,
+                                 const HcInjectFuseTarget* hc_fuse     = nullptr,
+                                 bool                      save_verify = false) {
         const int L  = mixed.shape(1);
         const int hk = cfg_.linear_num_key_heads;
         const int dk = cfg_.linear_key_head_dim;
@@ -2539,7 +3792,7 @@ private:
         const mx::array& a         = projs[3]; // [1, L, 32]
 
         mx::array y = mx::array(0.0f);
-        if (L == 1 && dk == dv && gp.state_len == 3 && mixed.dtype() == mx::bfloat16) {
+        if (!save_verify && L == 1 && dk == dv && gp.state_len == 3 && mixed.dtype() == mx::bfloat16) {
             // Decode 极致融合路径：单 Metal 核同时完成 conv_state 滚动 + 4-tap conv1d + SiLU + Q/K L2 Norm + g/beta
             auto pre = kernel_gdn_decode_prework_(
                 {mixed_qkv, gp.conv_state, gp.conv_w_decode, a, b, gp.neg_exp_a_log, gp.dt_bias_f32},
@@ -2554,9 +3807,38 @@ private:
             auto gdu = mx::fast::gated_delta_update(pre[0], pre[1], pre[2], pre[4], pre[5], gp.ssm_state);
             y = std::move(gdu[0]);
             gp.ssm_state = std::move(gdu[1]);
+        } else if (L >= 2 && L <= 4 && dk == dv && gp.state_len == 3 && mixed.dtype() == mx::bfloat16) {
+            // MTP Verify (L=2..4) 极速融合路径：单核完成 conv_in 拼接 + 4-tap conv1d + SiLU + Q/K L2 Norm + g/beta
+            auto pre = kernel_gdn_batch_prework_(
+                {mixed_qkv, gp.conv_state, gp.conv_w_decode, a, b, gp.neg_exp_a_log, gp.dt_bias_f32},
+                {{1, L, hk, dk}, {1, L, hk, dk}, {1, L, hv, dv},
+                 {1, gp.state_len + L, gp.conv_dim}, {1, L, hv}, {1, L, hv}},
+                {mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::float32, mx::float32},
+                {dk, 2 * hk + hv + 1, 1},
+                {dk, 1, 1},
+                {{"HK", hk}, {"HV", hv}, {"DK", dk}, {"CONV_DIM", gp.conv_dim}, {"L_TOK", L}},
+                std::nullopt, false, {});
+            if (save_verify) {
+                gp.verify_conv_in = pre[3];
+            }
+            gp.conv_state = mx::slice(pre[3], {0, L, 0}, {1, gp.state_len + L, gp.conv_dim});
+            auto gdu = mx::fast::gated_delta_update(
+                pre[0], pre[1], pre[2], pre[4], pre[5], gp.ssm_state,
+                /*mask=*/std::nullopt, /*state_at=*/std::nullopt, /*intermediate_states=*/save_verify);
+            y = std::move(gdu[0]);
+            if (save_verify) {
+                gp.verify_ssm_states = std::move(gdu[1]);
+                gp.ssm_state = mx::squeeze(
+                    mx::slice(*gp.verify_ssm_states, {L - 1, 0, 0, 0, 0}, {L, 1, hv, dv, dk}), 0);
+            } else {
+                gp.ssm_state = std::move(gdu[1]);
+            }
         } else {
             // Prefill 路径：原生 conv1d + 单核 Q/K L2 Norm + Metal 4 NAX 分块 gated_delta_update
             mx::array conv_in = mx::concatenate({gp.conv_state, mixed_qkv}, 1);
+            if (save_verify) {
+                gp.verify_conv_in = conv_in;
+            }
             const int total_t = conv_in.shape(1);
             gp.conv_state = mx::slice(conv_in, {0, total_t - gp.state_len, 0}, {1, total_t, gp.conv_dim});
 
@@ -2573,12 +3855,20 @@ private:
                 std::nullopt, false, {});
             mx::array v  = mx::reshape(mx::slice(conv_out, {0, 0, 2 * key_dim}, {1, L, gp.conv_dim}), {1, L, hv, dv});
             auto      gb = compiled_delta_g_beta_({gp.neg_exp_a_log, a, b, gp.dt_bias_f32});
-            auto gdu = mx::fast::gated_delta_update(qk_norm[0], qk_norm[1], v, gb[0], gb[1], gp.ssm_state);
+            auto gdu = mx::fast::gated_delta_update(
+                qk_norm[0], qk_norm[1], v, gb[0], gb[1], gp.ssm_state,
+                /*mask=*/std::nullopt, /*state_at=*/std::nullopt, /*intermediate_states=*/save_verify);
             y = std::move(gdu[0]);
-            gp.ssm_state = std::move(gdu[1]);
+            if (save_verify) {
+                gp.verify_ssm_states = std::move(gdu[1]); // [L, 1, Hv, Dv, Dk]
+                gp.ssm_state = mx::squeeze(
+                    mx::slice(*gp.verify_ssm_states, {L - 1, 0, 0, 0, 0}, {L, 1, hv, dv, dk}), 0);
+            } else {
+                gp.ssm_state = std::move(gdu[1]);
+            }
         }
 
-        // 5. 单核融合 RMSNormGated(sigmoid) + out_proj
+        // 5. 单核融合 RMSNormGated(sigmoid) + out_proj（Decode L=1 时进一步融合后继 HC_INJECT + partial sum_sq）
         mx::array normed = (dv == 128 && y.dtype() == mx::bfloat16)
             ? kernel_rmsnorm_gated_sigmoid_(
                   {y, z_flat, gp.norm_w, eps_arr_},
@@ -2590,10 +3880,35 @@ private:
                   std::nullopt, false, {})[0]
             : mx::reshape(compiled_rmsnorm_gated_sigmoid_({y, mx::reshape(z_flat, {1, L, hv, dv}), gp.norm_w})[0],
                           {1, L, hv * dv});
+
+        const int hc = std::max(1, cfg_.hc_count);
+        const int d  = cfg_.n_embd;
+        const int k_in = hv * dv;
+        if (L == 1 && hc_fuse && normed.dtype() == mx::bfloat16 && hc == 4 && d == 2048 &&
+            gp.out_proj.qw && gp.out_proj.qw->bits == 8 && gp.out_proj.qw->mode == "affine" &&
+            gp.out_proj.qw->scales.dtype() == mx::bfloat16 &&
+            (k_in % 256 == 0) && gp.out_proj.qw->group_size >= 8 && (256 % gp.out_proj.qw->group_size == 0)) {
+            auto res = kernel_outproj_hc_inject_(
+                {normed, gp.out_proj.qw->w, gp.out_proj.qw->scales, gp.out_proj.qw->biases,
+                 *hc_fuse->hyper_in, *hc_fuse->inj_w},
+                {{1, 1, hc * d}, {hc, d / 4}},
+                {mx::bfloat16, mx::float32},
+                {64, d / 4, 1},
+                {64, 1, 1},
+                {{"K", k_in}, {"GS", gp.out_proj.qw->group_size}, {"D", d}, {"HC", hc}},
+                std::nullopt, false, {});
+            *hc_fuse->hyper_out_slot = std::move(res[0]);
+            *hc_fuse->part_sq_slot   = std::move(res[1]);
+            return mx::array(0.0f);
+        }
+        if (hc_fuse) hc_fuse->part_sq_slot->reset();
         return gp.out_proj.apply(normed);
     }
 
-    mx::array run_qsa_attention(QsaAttnPlan& qp, const mx::array& mixed, int n_past) {
+    mx::array run_qsa_attention(QsaAttnPlan&              qp,
+                                const mx::array&          mixed,
+                                int                       n_past,
+                                const HcInjectFuseTarget* hc_fuse = nullptr) {
         const int L        = mixed.shape(1);
         const int n_head   = cfg_.n_head;
         const int n_kv     = cfg_.n_head_kv;
@@ -2610,18 +3925,34 @@ private:
         const mx::array& v_raw   = projs[2]; // [1, L, n_kv * hdim]
         const mx::array& idx_raw = projs[3]; // [1, L, (idx_nh + 1) * idx_hd]
 
-        // 1. 单 Metal 核直接从 q_raw 跨步归一化 Q（零拷贝），gate 保持视图待末尾融合
-        mx::array q_normed = run_qwen4_rmsnorm(q_raw, qp.q_norm_w1, {1, L, n_head, hdim}, hdim, 1, hdim * 2);
-        mx::array queries  = mx::transpose(q_normed, {0, 2, 1, 3});
-        mx::array gate     = mx::slice(mx::reshape(q_raw, {1, L, n_head, hdim * 2}),
-                                       {0, 0, 0, hdim}, {1, L, n_head, hdim * 2});
-
-        mx::array keys   = mx::transpose(run_qwen4_rmsnorm(k_raw, qp.k_norm_w1, {1, L, n_kv, hdim}, hdim, 1, hdim), {0, 2, 1, 3});
-        mx::array values = mx::transpose(mx::reshape(v_raw, {1, L, n_kv, hdim}), {0, 2, 1, 3});
-
-        // 2. Partial NeoX RoPE（仅旋转前 rope_dim=64 维，1D 文本下与 MRoPE 完全等价）
-        queries = mx::fast::rope(queries, rope_dim, false, cfg_.rope_base, 1.0f, n_past);
-        keys    = mx::fast::rope(keys,    rope_dim, false, cfg_.rope_base, 1.0f, n_past);
+        // 1 & 2. Q/K RMSNorm + Partial NeoX RoPE（Decode / MTP Verify L=1..4 单核 4->1 零转置零拷贝）
+        mx::array queries = mx::array(0.0f);
+        mx::array keys    = mx::array(0.0f);
+        mx::array values  = mx::array(0.0f);
+        if (L >= 1 && L <= 4 && q_raw.dtype() == mx::bfloat16 && k_raw.dtype() == mx::bfloat16 &&
+            hdim == 256 && rope_dim > 0 && rope_dim <= hdim && (rope_dim % 2 == 0)) {
+            mx::array pos_arr(&n_past, {1}, mx::int32);
+            auto qk_r = kernel_qsa_qk_norm_rope_(
+                {q_raw, k_raw, qp.q_norm_w1, qp.k_norm_w1, eps_arr_, rope_inv_freq_, pos_arr},
+                {{1, n_head, L, hdim}, {1, n_kv, L, hdim}},
+                {mx::bfloat16, mx::bfloat16},
+                {hdim, n_head + n_kv, L},
+                {hdim, 1, 1},
+                {{"N_HEAD", n_head}, {"N_KV", n_kv}, {"HDIM", hdim}, {"ROPE_DIM", rope_dim}, {"L_TOK", L}},
+                std::nullopt, false, {});
+            queries = std::move(qk_r[0]);
+            keys    = std::move(qk_r[1]);
+            values  = (L == 1)
+                          ? mx::reshape(v_raw, {1, n_kv, 1, hdim})
+                          : mx::transpose(mx::reshape(v_raw, {1, L, n_kv, hdim}), {0, 2, 1, 3});
+        } else {
+            mx::array q_normed = run_qwen4_rmsnorm(q_raw, qp.q_norm_w1, {1, L, n_head, hdim}, hdim, 1, hdim * 2);
+            queries = mx::transpose(q_normed, {0, 2, 1, 3});
+            keys    = mx::transpose(run_qwen4_rmsnorm(k_raw, qp.k_norm_w1, {1, L, n_kv, hdim}, hdim, 1, hdim), {0, 2, 1, 3});
+            values  = mx::transpose(mx::reshape(v_raw, {1, L, n_kv, hdim}), {0, 2, 1, 3});
+            queries = mx::fast::rope(queries, rope_dim, false, cfg_.rope_base, 1.0f, n_past);
+            keys    = mx::fast::rope(keys,    rope_dim, false, cfg_.rope_base, 1.0f, n_past);
+        }
 
         // 3. 更新 KV Cache 与 QSA Indexer 原始 Key Cache
         keys   = update_cache_append(*qp.k_cache, qp.layer_idx, std::move(keys),   L, n_past);
@@ -2711,17 +4042,44 @@ private:
                 queries, keys, values, attn_scale, -1, "", final_mask);
         }
 
+        const int hc   = std::max(1, cfg_.hc_count);
+        const int d    = cfg_.n_embd;
+        const int k_in = n_head * hdim;
+        if (L == 1 && hc_fuse && attn_out.dtype() == mx::bfloat16 && q_raw.dtype() == mx::bfloat16 &&
+            hdim == 256 && hc == 4 && d == 2048 && (k_in % 256 == 0) &&
+            qp.o_proj.qw && qp.o_proj.qw->bits == 8 && qp.o_proj.qw->mode == "affine" &&
+            qp.o_proj.qw->scales.dtype() == mx::bfloat16 &&
+            qp.o_proj.qw->group_size >= 8 && (256 % qp.o_proj.qw->group_size == 0)) {
+            auto res = kernel_qsa_oproj_hc_inject_(
+                {attn_out, q_raw, qp.o_proj.qw->w, qp.o_proj.qw->scales, qp.o_proj.qw->biases,
+                 *hc_fuse->hyper_in, *hc_fuse->inj_w},
+                {{1, 1, hc * d}, {hc, d / 4}},
+                {mx::bfloat16, mx::float32},
+                {64, d / 4, 1},
+                {64, 1, 1},
+                {{"K", k_in}, {"GS", qp.o_proj.qw->group_size}, {"D", d}, {"HC", hc}},
+                std::nullopt, false, {});
+            *hc_fuse->hyper_out_slot = std::move(res[0]);
+            *hc_fuse->part_sq_slot   = std::move(res[1]);
+            return mx::array(0.0f);
+        }
+        if (hc_fuse) hc_fuse->part_sq_slot->reset();
+
+        mx::array gate   = mx::slice(mx::reshape(q_raw, {1, L, n_head, hdim * 2}),
+                                     {0, 0, 0, hdim}, {1, L, n_head, hdim * 2});
         mx::array attn_t = mx::transpose(attn_out, {0, 2, 1, 3}); // [1, L, n_head, hdim]
         mx::array gated  = mx::reshape(compiled_mul_sigmoid_({attn_t, gate})[0], {1, L, n_head * hdim});
         return qp.o_proj.apply(gated);
     }
 
-    mx::array run_sparse_moe(const SparseMoePlan& mp, const mx::array& x) {
+    mx::array run_sparse_moe(const SparseMoePlan&      mp,
+                             const mx::array&          x,
+                             const HcInjectFuseTarget* hc_fuse = nullptr) {
         const int L = x.shape(1);
         const int D = x.shape(2);
         const int K = cfg_.num_experts_per_tok;
 
-        // 1. Decode 极致 3-Stage 融合路径（router_gemv -> inline softmax+top-K+gate+up+SwiGLU -> 9-SG parallel down+combine）
+        // 1. Decode 极致 3-Stage 融合路径（router_gemv -> inline softmax+top-K+gate+up+SwiGLU -> 9-SG parallel down+combine[+HC_INJECT]）
         if (L == 1 && x.dtype() == mx::bfloat16 && cfg_.num_experts == 256 &&
             mp.gate.dw && mp.gate.dw->dtype() == mx::bfloat16 &&
             mp.fused_switch_gu && mp.switch_gu_fused.has_value() && mp.switch_down &&
@@ -2762,6 +4120,25 @@ private:
                      {"NORM_TOPK", cfg_.norm_topk_prob}},
                     std::nullopt, false, {});
                 const int tg2 = (K + 1) * 32;
+                const int hc  = std::max(1, cfg_.hc_count);
+                if (hc_fuse && hc == 4 && D == 2048) {
+                    auto res = kernel_moe_qmv_down_combine_hc_(
+                        {st1[0], st1[2], st1[3], st1[1],
+                         qr_dn.w, qr_dn.scales, qr_dn.biases,
+                         qs_dn.w, qs_dn.scales, qs_dn.biases,
+                         *hc_fuse->hyper_in, *hc_fuse->inj_w},
+                        {{1, 1, hc * D}, {hc, D / 4}},
+                        {mx::bfloat16, mx::float32},
+                        {tg2, D / 4, 1},
+                        {tg2, 1, 1},
+                        {{"D", D}, {"INTER", inter}, {"K_EXP", K},
+                         {"GS_R", qr_dn.group_size}, {"GS_S", qs_dn.group_size}, {"HC", hc}},
+                        std::nullopt, false, {});
+                    *hc_fuse->hyper_out_slot = std::move(res[0]);
+                    *hc_fuse->part_sq_slot   = std::move(res[1]);
+                    return mx::array(0.0f);
+                }
+                if (hc_fuse) hc_fuse->part_sq_slot->reset();
                 return kernel_moe_qmv_down_combine_(
                     {st1[0], st1[2], st1[3], st1[1],
                      qr_dn.w, qr_dn.scales, qr_dn.biases,
@@ -2772,6 +4149,64 @@ private:
                     {tg2, 1, 1},
                     {{"D", D}, {"INTER", inter}, {"K_EXP", K},
                      {"GS_R", qr_dn.group_size}, {"GS_S", qs_dn.group_size}},
+                    std::nullopt, false, {})[0];
+            }
+        }
+        if (hc_fuse) hc_fuse->part_sq_slot->reset();
+
+        // 1b. MTP Verify (L=2..4) 专家去重融合路径：跨 token 合并重复专家，唯一专家权重仅从 DRAM 读 1 次！
+        if (L >= 2 && L <= 4 && x.dtype() == mx::bfloat16 && cfg_.num_experts == 256 &&
+            mp.gate.dw && mp.gate.dw->dtype() == mx::bfloat16 &&
+            mp.fused_switch_gu && mp.switch_gu_fused.has_value() && mp.switch_down &&
+            mp.shared_gu.fused && mp.shared_gu.fused_qw.has_value() &&
+            mp.shared_down.qw && mp.shared_gate_bf16.has_value() &&
+            mp.switch_gu_fused->bits == 8 && mp.switch_gu_fused->mode == "affine" &&
+            mp.switch_gu_fused->scales.dtype() == mx::bfloat16 &&
+            mp.switch_down->bits == 8 && mp.switch_down->mode == "affine" &&
+            mp.switch_down->scales.dtype() == mx::bfloat16 &&
+            mp.shared_gu.fused_qw->bits == 8 && mp.shared_gu.fused_qw->mode == "affine" &&
+            mp.shared_gu.fused_qw->scales.dtype() == mx::bfloat16 &&
+            mp.shared_down.qw->bits == 8 && mp.shared_down.qw->mode == "affine" &&
+            mp.shared_down.qw->scales.dtype() == mx::bfloat16 &&
+            (D % 256 == 0)) {
+            const auto& qr_gu = *mp.switch_gu_fused;
+            const auto& qs_gu = *mp.shared_gu.fused_qw;
+            const auto& qr_dn = *mp.switch_down;
+            const auto& qs_dn = *mp.shared_down.qw;
+            const int inter = qr_gu.out_features / 2;
+            if (qs_gu.out_features == 2 * inter && inter == 512) {
+                const int max_u = L * K;
+                mx::array logits = mp.gate.apply(x); // [1, L, 256]
+                auto dd = kernel_moe_dedup_router_(
+                    {logits},
+                    {{max_u}, {max_u}, {max_u * 4}, {1}},
+                    {mx::uint32, mx::uint32, mx::float32, mx::uint32},
+                    {cfg_.num_experts, 1, 1},
+                    {cfg_.num_experts, 1, 1},
+                    {{"E", cfg_.num_experts}, {"K_EXP", K}, {"L_TOK", L},
+                     {"MAX_U", max_u}, {"NORM_TOPK", cfg_.norm_topk_prob}},
+                    std::nullopt, false, {});
+                auto st1 = kernel_moe_batch_gu_swiglu_(
+                    {x, dd[0], dd[1],
+                     qr_gu.w, qr_gu.scales, qr_gu.biases,
+                     qs_gu.w, qs_gu.scales, qs_gu.biases, *mp.shared_gate_bf16},
+                    {{max_u + 1, 4, inter}, {L}},
+                    {mx::bfloat16, mx::bfloat16},
+                    {128, inter / 4, max_u + 1},
+                    {128, 1, 1},
+                    {{"D", D}, {"INTER", inter}, {"GS_R", qr_gu.group_size},
+                     {"GS_S", qs_gu.group_size}, {"L_TOK", L}, {"MAX_U", max_u}},
+                    std::nullopt, false, {});
+                return kernel_moe_batch_down_combine_(
+                    {st1[0], dd[0], dd[1], dd[2], dd[3], st1[1],
+                     qr_dn.w, qr_dn.scales, qr_dn.biases,
+                     qs_dn.w, qs_dn.scales, qs_dn.biases},
+                    {{1, L, D}},
+                    {mx::bfloat16},
+                    {256, D, 1},
+                    {256, 1, 1},
+                    {{"D", D}, {"INTER", inter}, {"GS_R", qr_dn.group_size},
+                     {"GS_S", qs_dn.group_size}, {"L_TOK", L}, {"MAX_U", max_u}},
                     std::nullopt, false, {})[0];
             }
         }
@@ -2881,7 +4316,7 @@ private:
 
         if (L == 1 && normed.dtype() == mx::bfloat16 &&
             hp.down.qw && hp.down.qw->bits == 8 && hp.down.qw->mode == "affine" &&
-            hp.down.qw->scales.dtype() == mx::bfloat16 && (hc_d % 256 == 0) &&
+            hp.down.qw->scales.dtype() == mx::bfloat16 && (hc_d % 2048 == 0) &&
             (hp.down.qw->out_features % 4 == 0) &&
             hp.up.qw && hp.up.qw->bits == 8 && hp.up.qw->mode == "affine" &&
             hp.up.qw->scales.dtype() == mx::bfloat16 &&
@@ -2894,8 +4329,8 @@ private:
                 {normed, hp.down.qw->w, hp.down.qw->scales, hp.down.qw->biases, inj_arg},
                 {{1, 1, n_down}, {1, 1, hc}},
                 {mx::bfloat16, mx::bfloat16},
-                {128, n_down / 4 + (has_inj ? 1 : 0), 1},
-                {128, 1, 1},
+                {256, n_down + (has_inj ? hc : 0), 1},
+                {256, 1, 1},
                 {{"K", hc_d}, {"N_DOWN", n_down}, {"GS", hp.down.qw->group_size},
                  {"HC", hc}, {"HAS_INJ", has_inj}},
                 std::nullopt, false, {});
@@ -2909,6 +4344,41 @@ private:
                 {128, d / 4, 1},
                 {128, 1, 1},
                 {{"K", hp.up.qw->in_features}, {"D", d}, {"HC", hc}, {"GS", hp.up.qw->group_size}},
+                std::nullopt, false, {})[0];
+            return;
+        }
+
+        if (L >= 2 && L <= 4 && normed.dtype() == mx::bfloat16 &&
+            hp.down.qw && hp.down.qw->bits == 8 && hp.down.qw->mode == "affine" &&
+            hp.down.qw->scales.dtype() == mx::bfloat16 && (hc_d % 2048 == 0) &&
+            (hp.down.qw->out_features % 4 == 0) &&
+            hp.up.qw && hp.up.qw->bits == 8 && hp.up.qw->mode == "affine" &&
+            hp.up.qw->scales.dtype() == mx::bfloat16 &&
+            hp.up.qw->in_features == 256 && (d % 4 == 0) &&
+            (out2_slot < 0 || hp.inject_w_bf16.has_value())) {
+            const bool has_inj = (out2_slot >= 0);
+            const int  n_down  = hp.down.qw->out_features;
+            const mx::array& inj_arg = has_inj ? *hp.inject_w_bf16 : normed;
+            auto d_res = kernel_hc_down_act_inj_batch_(
+                {normed, hp.down.qw->w, hp.down.qw->scales, hp.down.qw->biases, inj_arg},
+                {{1, L, n_down}, {1, L, hc}},
+                {mx::bfloat16, mx::bfloat16},
+                {256, n_down + (has_inj ? hc : 0), 1},
+                {256, 1, 1},
+                {{"K", hc_d}, {"N_DOWN", n_down}, {"GS", hp.down.qw->group_size},
+                 {"HC", hc}, {"HAS_INJ", has_inj}, {"L_TOK", L}},
+                std::nullopt, false, {});
+            if (has_inj) {
+                slots[static_cast<size_t>(out2_slot)] = std::move(d_res[1]);
+            }
+            slots[static_cast<size_t>(out_slot)] = kernel_hc_up_mix_batch_(
+                {d_res[0], normed, hp.up.qw->w, hp.up.qw->scales, hp.up.qw->biases},
+                {{1, L, d}},
+                {mx::bfloat16},
+                {128, d / 4, 1},
+                {128, 1, 1},
+                {{"K", hp.up.qw->in_features}, {"D", d}, {"HC", hc},
+                 {"GS", hp.up.qw->group_size}, {"L_TOK", L}},
                 std::nullopt, false, {})[0];
             return;
         }
@@ -2932,22 +4402,56 @@ private:
         }
     }
 
-    mx::array run_llm_plan(const CompiledIR&           compiled,
-                           const mx::array&            token_ids,
-                           const std::vector<int32_t>* host_tokens,
-                           int                         n_past) {
-        if (!plan_built_) build_exec_plan(compiled);
+    void run_hc_pre_mix_otf(const HcPreMixPlan& hp,
+                            const mx::array&    new_hyper,
+                            const mx::array&    part_sq,
+                            int                 out_slot,
+                            int                 out2_slot,
+                            std::vector<std::optional<mx::array>>& slots) {
+        const int hc   = std::max(1, cfg_.hc_count);
+        const int d    = cfg_.n_embd;
+        const int hc_d = hc * d;
+        const bool has_inj = (out2_slot >= 0);
+        const int  n_down  = hp.down.qw->out_features;
+        const mx::array& inj_arg = has_inj ? *hp.inject_w_bf16 : new_hyper;
 
-        int       n_tokens = token_ids.shape(0);
-        const int head_dim = resolve_head_dim();
+        auto d_res = kernel_hc_down_act_inj_otf_(
+            {new_hyper, part_sq, hp.norm_w1, eps_arr_,
+             hp.down.qw->w, hp.down.qw->scales, hp.down.qw->biases, inj_arg},
+            {{1, 1, n_down}, {1, 1, hc}, {hc}},
+            {mx::bfloat16, mx::bfloat16, mx::float32},
+            {256, n_down + (has_inj ? hc : 0), 1},
+            {256, 1, 1},
+            {{"K", hc_d}, {"D", d}, {"N_DOWN", n_down}, {"GS", hp.down.qw->group_size},
+             {"HC", hc}, {"HAS_INJ", has_inj}},
+            std::nullopt, false, {});
+        if (has_inj) {
+            slots[static_cast<size_t>(out2_slot)] = std::move(d_res[1]);
+        }
+        slots[static_cast<size_t>(out_slot)] = kernel_hc_up_mix_otf_(
+            {d_res[0], new_hyper, d_res[2], hp.norm_w1,
+             hp.up.qw->w, hp.up.qw->scales, hp.up.qw->biases},
+            {{1, 1, d}},
+            {mx::bfloat16},
+            {128, d / 4, 1},
+            {128, 1, 1},
+            {{"K", hp.up.qw->in_features}, {"D", d}, {"HC", hc}, {"GS", hp.up.qw->group_size}},
+            std::nullopt, false, {})[0];
+    }
+
+    void run_llm_plan_range(const CompiledIR&                      /*compiled*/,
+                            std::vector<std::optional<mx::array>>& slots,
+                            size_t                                 start_sidx,
+                            size_t                                 end_sidx,
+                            const std::vector<int32_t>*            host_tokens,
+                            int                                    n_past,
+                            int&                                   n_tokens,
+                            bool                                   can_slice_tail,
+                            bool                                   save_verify = false) {
+        const int   head_dim   = resolve_head_dim();
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
-        std::vector<std::optional<mx::array>> slots(num_slots_);
-        slots[static_cast<size_t>(tokens_slot_id_)] = token_ids;
-
-        const bool can_slice_tail = (n_tokens > 1 && plan_slice_step_idx_ >= 0);
-
-        for (size_t sidx = 0; sidx < plan_.size(); ++sidx) {
+        for (size_t sidx = start_sidx; sidx < end_sidx; ++sidx) {
             if (can_slice_tail && static_cast<int>(sidx) == plan_slice_step_idx_) {
                 for (int sid : slice_live_slot_ids_) {
                     auto& opt = slots[static_cast<size_t>(sid)];
@@ -2990,6 +4494,15 @@ private:
 
             if (st.kind == StepKind::FusedHcInjectPreMix) {
                 const auto& hp = hc_plans_[st.fused_idx];
+                if (n_tokens == 1 && st.hc_from_part_sq &&
+                    part_sq_slot_id_ >= 0 && slots[static_cast<size_t>(part_sq_slot_id_)].has_value()) {
+                    run_hc_pre_mix_otf(hp,
+                                       *slots[static_cast<size_t>(st.out3)],
+                                       *slots[static_cast<size_t>(part_sq_slot_id_)],
+                                       st.out, st.out2, slots);
+                    slots[static_cast<size_t>(part_sq_slot_id_)].reset();
+                    continue;
+                }
                 const mx::array& hyper_in = *slots[static_cast<size_t>(st.in0)];
                 const int L  = hyper_in.shape(1);
                 const int hc = std::max(1, cfg_.hc_count);
@@ -3137,30 +4650,482 @@ private:
                         tptr = &fallback_toks;
                     }
                     slots[static_cast<size_t>(st.out)] =
-                        run_ple_layer(ple_plans_[st.fused_idx], *slots[static_cast<size_t>(st.in0)], *tptr);
+                        run_ple_layer(ple_plans_[st.fused_idx], *slots[static_cast<size_t>(st.in0)], *tptr, save_verify);
                     break;
                 }
                 case OpType::GATED_DELTANET: {
+                    HcInjectFuseTarget tgt;
+                    const HcInjectFuseTarget* tp = nullptr;
+                    if (!save_verify && n_tokens == 1 && st.hc_inject_next) {
+                        tgt = {&(*slots[static_cast<size_t>(st.hc_hyper_in)]),
+                               &(*slots[static_cast<size_t>(st.hc_inj_w_in)]),
+                               &slots[static_cast<size_t>(st.hc_hyper_out)],
+                               &slots[static_cast<size_t>(part_sq_slot_id_)]};
+                        tp = &tgt;
+                    }
                     slots[static_cast<size_t>(st.out)] =
-                        run_gated_deltanet(gdn_plans_[st.fused_idx], *slots[static_cast<size_t>(st.in0)]);
+                        run_gated_deltanet(gdn_plans_[st.fused_idx], *slots[static_cast<size_t>(st.in0)], tp, save_verify);
                     break;
                 }
                 case OpType::QSA_ATTENTION: {
+                    HcInjectFuseTarget tgt;
+                    const HcInjectFuseTarget* tp = nullptr;
+                    if (n_tokens == 1 && st.hc_inject_next) {
+                        tgt = {&(*slots[static_cast<size_t>(st.hc_hyper_in)]),
+                               &(*slots[static_cast<size_t>(st.hc_inj_w_in)]),
+                               &slots[static_cast<size_t>(st.hc_hyper_out)],
+                               &slots[static_cast<size_t>(part_sq_slot_id_)]};
+                        tp = &tgt;
+                    }
                     slots[static_cast<size_t>(st.out)] =
-                        run_qsa_attention(qsa_plans_[st.fused_idx], *slots[static_cast<size_t>(st.in0)], n_past);
+                        run_qsa_attention(qsa_plans_[st.fused_idx], *slots[static_cast<size_t>(st.in0)], n_past, tp);
                     break;
                 }
                 case OpType::SPARSE_MOE: {
+                    HcInjectFuseTarget tgt;
+                    const HcInjectFuseTarget* tp = nullptr;
+                    if (n_tokens == 1 && st.hc_inject_next) {
+                        tgt = {&(*slots[static_cast<size_t>(st.hc_hyper_in)]),
+                               &(*slots[static_cast<size_t>(st.hc_inj_w_in)]),
+                               &slots[static_cast<size_t>(st.hc_hyper_out)],
+                               &slots[static_cast<size_t>(part_sq_slot_id_)]};
+                        tp = &tgt;
+                    }
                     slots[static_cast<size_t>(st.out)] =
-                        run_sparse_moe(moe_plans_[st.fused_idx], *slots[static_cast<size_t>(st.in0)]);
-                    if (n_tokens == 1 && !ple_tables_.empty() && st.layer_idx == 2) {
-                        // 提前异步提交前 3 层（含 PLE）到 GPU，使剩余 37 层的 CPU 构图与 GPU 计算完全重叠
-                        mx::async_eval(*slots[static_cast<size_t>(st.out)]);
+                        run_sparse_moe(moe_plans_[st.fused_idx], *slots[static_cast<size_t>(st.in0)], tp);
+                    if (n_tokens <= 4 && !ple_tables_.empty() && st.layer_idx == 4) {
+                        // 提前异步提交前 5 层到 GPU，使剩余 35 层的 CPU 构图与 GPU 计算完全重叠（同时覆盖单步与 MTP 批量验证）
+                        const bool fused_ok = (n_tokens == 1 && st.hc_inject_next && part_sq_slot_id_ >= 0 &&
+                                               slots[static_cast<size_t>(part_sq_slot_id_)].has_value());
+                        if (fused_ok) {
+                            mx::async_eval({*slots[static_cast<size_t>(st.hc_hyper_out)],
+                                            *slots[static_cast<size_t>(part_sq_slot_id_)]});
+                        } else {
+                            mx::async_eval(*slots[static_cast<size_t>(st.out)]);
+                        }
                     }
                     break;
                 }
             }
         }
+    }
+
+    // ========================================================================
+    // Qwen4 MTP (Multi-Token Prediction) 投机解码引擎
+    // ========================================================================
+    void reset_mtp_state() {
+        if (!mtp_.ready) return;
+        const int hdim = resolve_head_dim();
+        mtp_.k_cache.layers[0]         = mx::zeros({1, cfg_.n_head_kv, 0, hdim}, mx::bfloat16);
+        mtp_.k_cache.layer_capacity[0] = 0;
+        mtp_.v_cache.layers[0]         = mx::zeros({1, cfg_.n_head_kv, 0, hdim}, mx::bfloat16);
+        mtp_.v_cache.layer_capacity[0] = 0;
+        mtp_.idx_k_cache.layers[0]         = mx::zeros({1, 0, cfg_.indexer_head_dim}, mx::bfloat16);
+        mtp_.idx_k_cache.layer_capacity[0] = 0;
+        if (mtp_.qsa.has_value()) mtp_.qsa->cached_block_keys.reset();
+        mtp_.next_pos       = 0;
+        mtp_.round_appended = 0;
+        mtp_.seeded         = false;
+        mtp_.seed_tok.reset();
+        mtp_.seed_hidden.reset();
+    }
+
+    void trim_qsa_block_cache(QsaAttnPlan& qp, int valid_len) {
+        if (!qp.cached_block_keys.has_value()) return;
+        const int comp_r = std::max(1, cfg_.indexer_compress_ratio);
+        const int max_b  = valid_len / comp_r;
+        if (max_b <= 0) {
+            qp.cached_block_keys.reset();
+        } else if (qp.cached_block_keys->shape(2) > max_b) {
+            qp.cached_block_keys = mx::slice(*qp.cached_block_keys,
+                                             {0, 0, 0, 0},
+                                             {1, 1, max_b, qp.cached_block_keys->shape(3)});
+        }
+    }
+
+    mx::array apply_target_embed(const mx::array& ids_1d) {
+        const CompiledStep& st = plan_[static_cast<size_t>(embed_step_idx_)];
+        if (st.qw) {
+            mx::array emb = mx::dequantize(mx::take(st.qw->w, ids_1d, 0),
+                                           mx::take(st.qw->scales, ids_1d, 0),
+                                           mx::take(st.qw->biases, ids_1d, 0),
+                                           st.qw->group_size, st.qw->bits, st.qw->mode);
+            return mx::expand_dims(emb, 0);
+        }
+        return mx::expand_dims(mx::take(*st.dw, ids_1d, 0), 0);
+    }
+
+    mx::array apply_target_lm_head(const mx::array& hidden_3d) {
+        const CompiledStep& st = plan_[static_cast<size_t>(lm_head_step_idx_)];
+        mx::array out = st.qw
+            ? mx::quantized_matmul(hidden_3d, st.qw->w, st.qw->scales, st.qw->biases,
+                                   true, st.qw->group_size, st.qw->bits, st.qw->mode)
+            : mx::matmul(hidden_3d, mx::transpose(*st.dw));
+        if (st.dbias) out = mx::add(out, *st.dbias);
+        return out;
+    }
+
+    // 执行 1 层 Qwen4 MTP 草案前向：返回 {logits_hidden [1, L, D], pre_hc_hidden [1, L, hc*D]}
+    std::pair<mx::array, mx::array> run_mtp_forward(const mx::array& token_ids_1d,
+                                                    const mx::array& hidden_in,
+                                                    int&             mtp_pos) {
+        const int L    = token_ids_1d.shape(0);
+        const int hc   = std::max(1, cfg_.hc_count);
+        const int d    = cfg_.n_embd;
+        const int hc_d = hc * d;
+
+        // 1. fuse_inputs: pre_fc_norm_embedding (D) + global pre_fc_norm_hidden (hc*D) -> fc_embedding + fc_hidden
+        mx::array tok_emb  = apply_target_embed(token_ids_1d); // [1, L, D]
+        mx::array emb_n    = run_qwen4_rmsnorm(tok_emb, mtp_.pre_fc_norm_emb_w1, {1, L, d}, d, 1, d);
+        mx::array proj_emb = mtp_.fc_embedding.apply(emb_n);   // [1, L, D]
+
+        mx::array hid_n    = run_qwen4_rmsnorm(hidden_in, mtp_.pre_fc_norm_hidden_w1, {1, L, hc_d}, hc_d, 1, hc_d);
+        mx::array proj_hid = mx::reshape(
+            mtp_.fc_hidden.apply(mx::reshape(hid_n, {1, L * hc, d})),
+            {1, L, hc, d});
+        mx::array hyper = mx::reshape(mx::add(mx::expand_dims(proj_emb, 2), proj_hid), {1, L, hc_d});
+
+        // 2. mtp.layers.0: attn_hc -> QSA -> mlp_hc -> MoE -> final_hc（L==1 自动复用 OTF-RMSNorm 融合核！）
+        std::vector<std::optional<mx::array>> mslots(2); // 0=mixed, 1=inj_w
+        mx::array normed0 = run_qwen4_rmsnorm(hyper, mtp_.attn_hc->norm_w1, {1, L, hc_d}, d, hc, d);
+        run_hc_pre_mix_body(*mtp_.attn_hc, normed0, L, 0, 1, mslots);
+
+        std::optional<mx::array> hyper1_slot, part_sq1;
+        HcInjectFuseTarget tgt1{&hyper, &(*mslots[1]), &hyper1_slot, &part_sq1};
+        mx::array attn_br = run_qsa_attention(*mtp_.qsa, *mslots[0], mtp_pos, (L == 1) ? &tgt1 : nullptr);
+
+        mx::array hyper1 = mx::array(0.0f);
+        if (L == 1 && part_sq1.has_value()) {
+            hyper1 = std::move(*hyper1_slot);
+            run_hc_pre_mix_otf(*mtp_.mlp_hc, hyper1, *part_sq1, 0, 1, mslots);
+        } else {
+            auto r1 = kernel_hc_inject_rmsnorm_(
+                {hyper, attn_br, *mslots[1], mtp_.mlp_hc->norm_w1, eps_arr_},
+                {{1, L, hc_d}, {1, L, hc_d}},
+                {hyper.dtype(), hyper.dtype()},
+                {256, L * hc, 1},
+                {256, 1, 1},
+                {{"D", d}, {"G", hc}, {"TG", 256}},
+                std::nullopt, false, {});
+            hyper1 = std::move(r1[0]);
+            run_hc_pre_mix_body(*mtp_.mlp_hc, r1[1], L, 0, 1, mslots);
+        }
+
+        std::optional<mx::array> hyper2_slot, part_sq2;
+        HcInjectFuseTarget tgt2{&hyper1, &(*mslots[1]), &hyper2_slot, &part_sq2};
+        mx::array moe_br = run_sparse_moe(*mtp_.moe, *mslots[0], (L == 1) ? &tgt2 : nullptr);
+
+        mx::array pre_hc_hidden = mx::array(0.0f);
+        if (L == 1 && part_sq2.has_value()) {
+            pre_hc_hidden = std::move(*hyper2_slot);
+            run_hc_pre_mix_otf(*mtp_.final_hc, pre_hc_hidden, *part_sq2, 0, -1, mslots);
+        } else {
+            auto r2 = kernel_hc_inject_rmsnorm_(
+                {hyper1, moe_br, *mslots[1], mtp_.final_hc->norm_w1, eps_arr_},
+                {{1, L, hc_d}, {1, L, hc_d}},
+                {hyper1.dtype(), hyper1.dtype()},
+                {256, L * hc, 1},
+                {256, 1, 1},
+                {{"D", d}, {"G", hc}, {"TG", 256}},
+                std::nullopt, false, {});
+            pre_hc_hidden = std::move(r2[0]);
+            run_hc_pre_mix_body(*mtp_.final_hc, r2[1], L, 0, -1, mslots);
+        }
+
+        mtp_pos += L;
+        return {std::move(*mslots[0]), std::move(pre_hc_hidden)};
+    }
+
+    void mtp_prefill_from_target(const mx::array& prompt_ids_1d,
+                                 const mx::array& target_hyper_final,
+                                 const mx::array& bonus_tok_1d) {
+        const int P    = prompt_ids_1d.shape(0);
+        const int hc_d = std::max(1, cfg_.hc_count) * cfg_.n_embd;
+        const int d    = cfg_.n_embd;
+        mx::array shifted = (P > 1)
+                                ? mx::concatenate({mx::slice(prompt_ids_1d, {1}, {P}), bonus_tok_1d}, 0)
+                                : bonus_tok_1d;
+        mtp_.next_pos       = 0;
+        mtp_.round_appended = 0;
+        auto [lh, ph]       = run_mtp_forward(shifted, target_hyper_final, mtp_.next_pos);
+        mx::array lh_last   = (P > 1) ? mx::slice(lh, {0, P - 1, 0}, {1, P, d}) : lh;
+        mx::array ph_last   = (P > 1) ? mx::slice(ph, {0, P - 1, 0}, {1, P, hc_d}) : ph;
+        mx::array slogits   = apply_target_lm_head(lh_last);
+        mtp_.seed_tok       = mx::reshape(
+            mx::astype(mx::argmax(mx::reshape(slogits, {cfg_.n_vocab}), -1), mx::int32), {1});
+        mtp_.seed_hidden    = std::move(ph_last);
+        mtp_.seeded         = true;
+    }
+
+    template <typename StopFn>
+    bool decode_greedy_steps_mtp(const CompiledIR&     compiled,
+                                 int32_t               first_token,
+                                 int                   n_past,
+                                 int                   n_steps,
+                                 const StopFn&         is_stop,
+                                 std::vector<int32_t>& out_tokens) {
+        const int hc_d = std::max(1, cfg_.hc_count) * cfg_.n_embd;
+        const int d    = cfg_.n_embd;
+        const int hv   = cfg_.linear_num_value_heads;
+        const int dv   = cfg_.linear_value_head_dim;
+        const int dk   = cfg_.linear_key_head_dim;
+
+        int     cur_n_past = n_past;
+        int32_t cur_tok_id = first_token;
+
+        // 1. 若尚未用目标 Prefill 预填 MTP（例如 bench_llmoo 从 n_past=0 直接 decode），先走 1 步目标前向完成种子初始化
+        if (!mtp_.seeded || mtp_.next_pos != cur_n_past) {
+            reset_mtp_state();
+            mtp_.next_pos = cur_n_past;
+            std::vector<int32_t> one_tok{cur_tok_id};
+            mx::array ids_gpu(one_tok.data(), {1}, mx::int32);
+            int nt = 1;
+            std::vector<std::optional<mx::array>> slots(num_slots_);
+            slots[static_cast<size_t>(tokens_slot_id_)] = ids_gpu;
+            run_llm_plan_range(compiled, slots, 0, plan_.size(), &one_tok, cur_n_past, nt, false, false);
+
+            mx::array hyper_final = *slots[static_cast<size_t>(final_hyper_slot_id_)];
+            mx::array logits      = *slots[static_cast<size_t>(logits_slot_id_)];
+            mx::array t0_arr      = mx::reshape(
+                mx::astype(mx::argmax(mx::reshape(logits, {cfg_.n_vocab}), -1), mx::int32), {1});
+            auto [lh, ph]         = run_mtp_forward(t0_arr, hyper_final, mtp_.next_pos);
+            mx::array slogits     = apply_target_lm_head(lh);
+            mtp_.seed_tok         = mx::reshape(
+                mx::astype(mx::argmax(mx::reshape(slogits, {cfg_.n_vocab}), -1), mx::int32), {1});
+            mtp_.seed_hidden      = std::move(ph);
+            mtp_.seeded           = true;
+            mtp_.round_appended   = 0;
+
+            mx::async_eval({*mtp_.seed_tok, *mtp_.seed_hidden});
+            mx::eval(t0_arr);
+            const int32_t t0 = t0_arr.item<int32_t>();
+            out_tokens.push_back(t0);
+            cur_n_past += 1;
+            cur_tok_id = t0;
+            if (static_cast<int>(out_tokens.size()) >= n_steps || is_stop(t0)) {
+                mx::eval({*mtp_.seed_tok, *mtp_.seed_hidden});
+                return true;
+            }
+        }
+
+        // 2. 投机循环：每轮草案 K_draft 个 token -> 单次目标模型 L=K_draft+1 批量验证 -> O(1) 状态回滚
+        //    当 mtp_n_drafts_ == 0 时启用基于稀疏 MoE 带宽拐点的自适应草案深度 [1..3]
+        const bool  adaptive_k    = (mtp_n_drafts_ <= 0);
+        int         cur_k         = adaptive_k ? 1 : mtp_n_drafts_;
+        float       ema_acc1      = 0.65f;
+        float       ema_acc2      = 0.48f;
+        float       ema_acc3      = 0.45f;
+        int         probe_cd      = 0;
+
+        const bool prof_mtp = (std::getenv("LLMOO_PROFILE_MTP") != nullptr);
+        double prof_draft_ms = 0.0, prof_verify_ms = 0.0;
+        int    prof_rounds   = 0;
+        while (static_cast<int>(out_tokens.size()) < n_steps) {
+            const int remaining = n_steps - static_cast<int>(out_tokens.size());
+            const int k_draft   = std::min(cur_k, remaining - 1);
+            if (k_draft <= 0) {
+                std::vector<int32_t> one_tok{cur_tok_id};
+                mx::array ids_gpu(one_tok.data(), {1}, mx::int32);
+                mx::array nxt = run_llm_greedy_array(compiled, ids_gpu, &one_tok, cur_n_past);
+                mx::eval(nxt);
+                const int32_t tid = nxt.item<int32_t>();
+                out_tokens.push_back(tid);
+                mtp_.seeded = false;
+                break;
+            }
+
+            // 2a. 自回归草案 d_1 .. d_{k_draft}（d_1 已由上一轮/Prefill 预计算为 seed_tok！）
+            auto tp0 = std::chrono::steady_clock::now();
+            std::vector<mx::array> draft_arrs;
+            draft_arrs.reserve(static_cast<size_t>(k_draft));
+            mx::array tok_d = *mtp_.seed_tok;
+            mx::array hid_d = *mtp_.seed_hidden;
+            draft_arrs.push_back(tok_d);
+            mtp_.round_appended = 0;
+
+            for (int di = 1; di < k_draft; ++di) {
+                auto [lh, ph] = run_mtp_forward(tok_d, hid_d, mtp_.next_pos);
+                mtp_.round_appended += 1;
+                mx::array dlogits = apply_target_lm_head(lh);
+                tok_d = mx::reshape(
+                    mx::astype(mx::argmax(mx::reshape(dlogits, {cfg_.n_vocab}), -1), mx::int32), {1});
+                hid_d = std::move(ph);
+                draft_arrs.push_back(tok_d);
+            }
+
+            mx::array draft_vec = (draft_arrs.size() == 1) ? draft_arrs[0] : mx::concatenate(draft_arrs, 0);
+            mx::eval(draft_vec);
+            auto tp1 = std::chrono::steady_clock::now();
+            const int32_t* dptr = draft_vec.data<int32_t>();
+            std::vector<int32_t> draft_ids(dptr, dptr + k_draft);
+
+            // 2b. 单次目标模型批量验证 L = k_draft + 1: [cur_tok_id, d_1, ..., d_{k_draft}]
+            const int L = k_draft + 1;
+            std::vector<int32_t> verify_host;
+            verify_host.reserve(static_cast<size_t>(L));
+            verify_host.push_back(cur_tok_id);
+            verify_host.insert(verify_host.end(), draft_ids.begin(), draft_ids.end());
+
+            std::vector<std::vector<int64_t>> saved_ple_hists;
+            saved_ple_hists.reserve(ple_tables_.size());
+            for (const auto& tbl : ple_tables_) saved_ple_hists.push_back(tbl.save_history());
+
+            mx::array verify_ids_gpu(verify_host.data(), {L}, mx::int32);
+            int nt = L;
+            std::vector<std::optional<mx::array>> slots(num_slots_);
+            slots[static_cast<size_t>(tokens_slot_id_)] = verify_ids_gpu;
+            run_llm_plan_range(compiled, slots, 0, plan_.size(), &verify_host, cur_n_past, nt,
+                               /*can_slice_tail=*/false, /*save_verify=*/true);
+
+            mx::array verify_hyper  = *slots[static_cast<size_t>(final_hyper_slot_id_)]; // [1, L, 8192]
+            mx::array verify_logits = *slots[static_cast<size_t>(logits_slot_id_)];      // [1, L, V]
+            mx::array target_toks   = mx::reshape(
+                mx::astype(mx::argmax(verify_logits, -1), mx::int32), {L});
+            mx::eval(target_toks);
+            auto tp2 = std::chrono::steady_clock::now();
+            if (prof_mtp) {
+                prof_draft_ms  += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+                prof_verify_ms += std::chrono::duration<double, std::milli>(tp2 - tp1).count();
+                prof_rounds    += 1;
+            }
+
+            const int32_t* tptr = target_toks.data<int32_t>();
+            int accepted = 0;
+            while (accepted < k_draft && tptr[accepted] == draft_ids[static_cast<size_t>(accepted)]) {
+                ++accepted;
+            }
+            if (adaptive_k) {
+                ema_acc1 = 0.75f * ema_acc1 + 0.25f * (accepted >= 1 ? 1.0f : 0.0f);
+                if (k_draft >= 2) {
+                    ema_acc2 = 0.72f * ema_acc2 + 0.28f * (accepted >= 2 ? 1.0f : 0.0f);
+                }
+                if (k_draft >= 3) {
+                    ema_acc3 = 0.72f * ema_acc3 + 0.28f * (accepted >= 3 ? 1.0f : 0.0f);
+                }
+                if (probe_cd > 0) --probe_cd;
+                if (cur_k == 1) {
+                    if (probe_cd == 0 && ema_acc1 >= 0.78f) {
+                        cur_k    = 2;
+                        ema_acc2 = 0.50f;
+                    }
+                } else if (cur_k == 2) {
+                    if (ema_acc2 < 0.40f) {
+                        cur_k    = 1;
+                        probe_cd = 6;
+                    } else if (probe_cd == 0 && ema_acc2 >= 0.62f) {
+                        cur_k    = 3;
+                        ema_acc3 = 0.50f;
+                    }
+                } else if (cur_k == 3) {
+                    if (ema_acc3 < 0.40f) {
+                        cur_k    = 2;
+                        probe_cd = 5;
+                    }
+                }
+            }
+            const int     keep  = accepted + 1;
+            const int32_t bonus = tptr[accepted];
+
+            mtp_stats_.total_rounds   += 1;
+            mtp_stats_.total_drafts   += k_draft;
+            mtp_stats_.total_accepted += accepted;
+
+            bool finished = false;
+            for (int i = 0; i < keep; ++i) {
+                const int32_t tok = (i < accepted) ? draft_ids[static_cast<size_t>(i)] : bonus;
+                out_tokens.push_back(tok);
+                mtp_stats_.total_emitted += 1;
+                if (is_stop(tok) || static_cast<int>(out_tokens.size()) >= n_steps) {
+                    finished = true;
+                    break;
+                }
+            }
+
+            // 2c. O(1) 精确目标状态回滚至 keep = accepted + 1（零重算！）
+            for (size_t pi = 0; pi < ple_tables_.size(); ++pi) {
+                ple_tables_[pi].restore_history(saved_ple_hists[pi]);
+                ple_tables_[pi].advance_history(verify_host.data(), static_cast<size_t>(keep));
+            }
+            for (auto& pp : ple_plans_) {
+                if (pp.verify_conv_in.has_value()) {
+                    pp.conv_state = mx::slice(*pp.verify_conv_in,
+                                              {0, keep, 0},
+                                              {1, keep + pp.state_len, pp.verify_conv_in->shape(2)});
+                    pp.verify_conv_in.reset();
+                }
+            }
+            for (auto& gp : gdn_plans_) {
+                if (gp.verify_conv_in.has_value()) {
+                    gp.conv_state = mx::slice(*gp.verify_conv_in,
+                                              {0, keep, 0},
+                                              {1, keep + gp.state_len, gp.conv_dim});
+                    gp.verify_conv_in.reset();
+                }
+                if (gp.verify_ssm_states.has_value()) {
+                    gp.ssm_state = mx::squeeze(
+                        mx::slice(*gp.verify_ssm_states,
+                                  {accepted, 0, 0, 0, 0},
+                                  {accepted + 1, 1, hv, dv, dk}),
+                        0);
+                    gp.verify_ssm_states.reset();
+                }
+            }
+            cur_n_past += keep;
+            for (auto& qp : qsa_plans_) {
+                trim_qsa_block_cache(qp, cur_n_past);
+            }
+
+            if (finished) {
+                if (prof_mtp && prof_rounds > 0) {
+                    std::fprintf(stderr, "[mtp-prof] rounds=%d avg_draft=%.2fms avg_verify=%.2fms avg_total=%.2fms\n",
+                                 prof_rounds, prof_draft_ms / prof_rounds, prof_verify_ms / prof_rounds,
+                                 (prof_draft_ms + prof_verify_ms) / prof_rounds);
+                }
+                mtp_.seeded = false;
+                return true;
+            }
+
+            // 2d. 同步 MTP KV 缓存并用目标 verify_hyper 播种下一轮 seed_tok（懒构建，与下一轮草案合并成单次 GPU 提交！）
+            const int keep_appended = std::min(accepted, mtp_.round_appended);
+            const int trim          = mtp_.round_appended - keep_appended;
+            mtp_.next_pos -= trim;
+            trim_qsa_block_cache(*mtp_.qsa, mtp_.next_pos);
+
+            std::vector<int32_t> feed_toks;
+            feed_toks.reserve(static_cast<size_t>((accepted - keep_appended) + 1));
+            for (int di = keep_appended; di < accepted; ++di) {
+                feed_toks.push_back(draft_ids[static_cast<size_t>(di)]);
+            }
+            feed_toks.push_back(bonus);
+            const int n_feed = static_cast<int>(feed_toks.size());
+
+            mx::array feed_ids(feed_toks.data(), {n_feed}, mx::int32);
+            mx::array feed_hid = mx::slice(verify_hyper, {0, keep_appended, 0}, {1, accepted + 1, hc_d});
+            auto [lh, ph]      = run_mtp_forward(feed_ids, feed_hid, mtp_.next_pos);
+            mx::array lh_last  = (n_feed > 1) ? mx::slice(lh, {0, n_feed - 1, 0}, {1, n_feed, d}) : lh;
+            mx::array ph_last  = (n_feed > 1) ? mx::slice(ph, {0, n_feed - 1, 0}, {1, n_feed, hc_d}) : ph;
+            mx::array slogits  = apply_target_lm_head(lh_last);
+            mtp_.seed_tok      = mx::reshape(
+                mx::astype(mx::argmax(mx::reshape(slogits, {cfg_.n_vocab}), -1), mx::int32), {1});
+            mtp_.seed_hidden   = std::move(ph_last);
+            mtp_.round_appended = 0;
+            cur_tok_id         = bonus;
+        }
+        return true;
+    }
+
+    mx::array run_llm_plan(const CompiledIR&           compiled,
+                           const mx::array&            token_ids,
+                           const std::vector<int32_t>* host_tokens,
+                           int                         n_past) {
+        if (!plan_built_) build_exec_plan(compiled);
+
+        int n_tokens = token_ids.shape(0);
+        std::vector<std::optional<mx::array>> slots(num_slots_);
+        slots[static_cast<size_t>(tokens_slot_id_)] = token_ids;
+
+        const bool can_slice_tail = (n_tokens > 1 && plan_slice_step_idx_ >= 0);
+        run_llm_plan_range(compiled, slots, 0, plan_.size(), host_tokens, n_past, n_tokens, can_slice_tail);
 
         mx::array logits = *slots[static_cast<size_t>(logits_slot_id_)];
         if (logits.ndim() == 3 && logits.shape(1) > 1) {
@@ -3201,7 +5166,16 @@ private:
         moe_plans_.clear();
         slot_ids_.clear();
         slice_live_slot_ids_.clear();
-        plan_built_ = false;
+        ple_step_idx_        = -1;
+        ple_input_slot_      = -1;
+        part_sq_slot_id_     = -1;
+        embed_step_idx_      = -1;
+        lm_head_step_idx_    = -1;
+        final_hc_step_idx_   = -1;
+        final_hyper_slot_id_ = -1;
+        can_pipe_l0_         = false;
+        mtp_                 = MtpPlan{};
+        plan_built_          = false;
     }
 
     void reset_all() {
@@ -3247,7 +5221,21 @@ private:
     size_t                                             num_slots_           = 0;
     int                                                tokens_slot_id_      = -1;
     int                                                logits_slot_id_      = -1;
+    int                                                part_sq_slot_id_     = -1;
+    int                                                ple_step_idx_        = -1;
+    int                                                ple_input_slot_      = -1;
+    int                                                embed_step_idx_      = -1;
+    int                                                lm_head_step_idx_    = -1;
+    int                                                final_hc_step_idx_   = -1;
+    int                                                final_hyper_slot_id_ = -1;
+    bool                                               can_pipe_l0_         = false;
     int                                                plan_slice_step_idx_ = -1;
+
+    // Qwen4 MTP 投机解码计划与统计
+    bool                                               mtp_requested_       = false;
+    int                                                mtp_n_drafts_        = 0; // 0 = 自适应 [1..3], 1..8 = 固定草案步数
+    MtpPlan                                            mtp_;
+    MtpStats                                           mtp_stats_{};
 
     // mx::compile 与自定义 Metal 融合微内核
     using CompiledFn = std::function<std::vector<mx::array>(const std::vector<mx::array>&)>;
@@ -3260,7 +5248,8 @@ private:
     CompiledFn compiled_rmsnorm_gated_sigmoid_;
     CompiledFn compiled_mul_sigmoid_;
 
-    mx::array                       eps_arr_ = mx::array({1e-6f}, {1}, mx::float32);
+    mx::array                       eps_arr_       = mx::array({1e-6f}, {1}, mx::float32);
+    mx::array                       rope_inv_freq_ = mx::array({1.0f}, {1}, mx::float32);
     mx::fast::CustomKernelFunction  kernel_qwen4_rmsnorm_;
     mx::fast::CustomKernelFunction  kernel_hc_inject_rmsnorm_;
     mx::fast::CustomKernelFunction  kernel_small_proj_gate_;
@@ -3272,10 +5261,22 @@ private:
     mx::fast::CustomKernelFunction  kernel_gdn_decode_prework_;
     mx::fast::CustomKernelFunction  kernel_rmsnorm_gated_sigmoid_;
     mx::fast::CustomKernelFunction  kernel_hc_down_act_inj_;
+    mx::fast::CustomKernelFunction  kernel_hc_down_act_inj_otf_;
     mx::fast::CustomKernelFunction  kernel_hc_up_mix_;
+    mx::fast::CustomKernelFunction  kernel_hc_up_mix_otf_;
+    mx::fast::CustomKernelFunction  kernel_outproj_hc_inject_;
+    mx::fast::CustomKernelFunction  kernel_qsa_qk_norm_rope_;
+    mx::fast::CustomKernelFunction  kernel_qsa_oproj_hc_inject_;
     mx::fast::CustomKernelFunction  kernel_router_gemv_;
     mx::fast::CustomKernelFunction  kernel_moe_qmv_gu_swiglu_;
     mx::fast::CustomKernelFunction  kernel_moe_qmv_down_combine_;
+    mx::fast::CustomKernelFunction  kernel_moe_qmv_down_combine_hc_;
+    mx::fast::CustomKernelFunction  kernel_hc_down_act_inj_batch_;
+    mx::fast::CustomKernelFunction  kernel_hc_up_mix_batch_;
+    mx::fast::CustomKernelFunction  kernel_gdn_batch_prework_;
+    mx::fast::CustomKernelFunction  kernel_moe_dedup_router_;
+    mx::fast::CustomKernelFunction  kernel_moe_batch_gu_swiglu_;
+    mx::fast::CustomKernelFunction  kernel_moe_batch_down_combine_;
 };
 
 std::unique_ptr<Backend> create_backend() {

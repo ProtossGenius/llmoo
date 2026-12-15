@@ -76,6 +76,10 @@ void Model::set_generation_params(float temperature, int max_new_tokens) {
     max_new_tokens_ = max_new_tokens;
 }
 
+void Model::set_mtp_enabled(bool enabled, int n_drafts) {
+    if (backend_) backend_->set_mtp_config(enabled, n_drafts);
+}
+
 std::vector<int32_t> Model::encode(const String& text) const {
     return tokenizer_.encode(text);
 }

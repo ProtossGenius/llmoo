@@ -18,6 +18,9 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
 
 namespace llmoo::mlx_detail {
 
@@ -273,6 +276,25 @@ public:
         token_history_.assign(static_cast<size_t>(context_len_), static_cast<int64_t>(eos_token_id_));
     }
 
+    std::vector<int64_t> save_history() const { return token_history_; }
+    void restore_history(const std::vector<int64_t>& h) { token_history_ = h; }
+    void advance_history(const int32_t* toks, size_t n) {
+        if (n == 0) return;
+        const size_t H = static_cast<size_t>(context_len_);
+        if (n >= H) {
+            for (size_t i = 0; i < H; ++i) {
+                token_history_[i] = static_cast<int64_t>(toks[n - H + i]);
+            }
+        } else {
+            for (size_t i = 0; i + n < H; ++i) {
+                token_history_[i] = token_history_[i + n];
+            }
+            for (size_t i = 0; i < n; ++i) {
+                token_history_[H - n + i] = static_cast<int64_t>(toks[i]);
+            }
+        }
+    }
+
     bool is_initialized() const noexcept { return initialized_; }
     bool is_ssd_offload() const noexcept { return ssd_offload_; }
 
@@ -282,7 +304,18 @@ public:
         const size_t H = static_cast<size_t>(context_len_);
         const size_t T = H + L;
 
-        std::vector<int64_t> hist(T);
+        int64_t hist_stack[32];
+        int64_t seg_stack[32];
+        std::vector<int64_t> hist_heap;
+        std::vector<int64_t> seg_heap;
+        int64_t* hist          = hist_stack;
+        int64_t* segment_start = seg_stack;
+        if (T > 32) {
+            hist_heap.resize(T);
+            seg_heap.resize(T);
+            hist          = hist_heap.data();
+            segment_start = seg_heap.data();
+        }
         for (size_t i = 0; i < H; ++i) hist[i] = token_history_[i];
         for (size_t i = 0; i < L; ++i) hist[H + i] = static_cast<int64_t>(token_ids[i]);
 
@@ -292,7 +325,6 @@ public:
         }
 
         // 计算 _shift_right_ignore_eos(hist, shift) for shift = 0 .. ngram_size-1
-        std::vector<int64_t> segment_start(T, 0);
         int64_t last_eos = -1;
         for (size_t i = 0; i < T; ++i) {
             segment_start[i] = last_eos + 1;
@@ -311,15 +343,18 @@ public:
             return eos_token_id_;
         };
 
-        std::vector<uint16_t> out_bf16(L * static_cast<size_t>(embed_dim_), 0);
-        std::vector<uint8_t>  w_buf;
-        std::vector<uint8_t>  s_buf;
-        std::vector<uint8_t>  b_buf;
+        const size_t total_jobs = L * static_cast<size_t>(ngram_heads_);
+        int64_t jobs_stack[64];
+        std::vector<int64_t> jobs_heap;
+        int64_t* global_rows = jobs_stack;
+        if (total_jobs > 64) {
+            jobs_heap.resize(total_jobs);
+            global_rows = jobs_heap.data();
+        }
 
         for (size_t t = 0; t < L; ++t) {
             const size_t hist_pos = H + t;
-            uint16_t* tok_out = out_bf16.data() + t * static_cast<size_t>(embed_dim_);
-
+            int64_t* tok_rows = global_rows + t * static_cast<size_t>(ngram_heads_);
             for (int ngram = 2; ngram <= ngram_size_; ++ngram) {
                 const int h_start = (ngram - 2) * heads_per_ngram_;
                 int64_t mixed = shifted(hist_pos, 0) * multipliers_[0];
@@ -331,10 +366,42 @@ public:
                     const int64_t vsz = head_vocab_sizes_[static_cast<size_t>(h)];
                     int64_t rem = mixed % vsz;
                     if (rem < 0) rem += vsz;
-                    const int64_t global_row = rem + head_offsets_[static_cast<size_t>(h)];
-                    uint16_t* dst_head = tok_out + static_cast<size_t>(h) * static_cast<size_t>(row_dim_);
-                    read_and_dequant_row(global_row, dst_head, w_buf, s_buf, b_buf);
+                    tok_rows[static_cast<size_t>(h)] = rem + head_offsets_[static_cast<size_t>(h)];
                 }
+            }
+        }
+
+        std::vector<uint16_t> out_bf16(L * static_cast<size_t>(embed_dim_), 0);
+#ifdef __APPLE__
+        if (ssd_offload_ && total_jobs >= 4) {
+            // macOS GCD 并行 pread（固定 <=16 并发任务，Decode QD=16 消除 SSD 串行延迟，Prefill 避免细粒度调度开销）
+            const size_t n_workers = std::min<size_t>(total_jobs, 16);
+            struct PleJobCtx {
+                const Qwen4PleTable* self;
+                const int64_t*       rows;
+                uint16_t*            out;
+                size_t               row_dim;
+                size_t               total_jobs;
+                size_t               n_workers;
+            };
+            PleJobCtx jctx{this, global_rows, out_bf16.data(), static_cast<size_t>(row_dim_), total_jobs, n_workers};
+            dispatch_apply_f(
+                n_workers,
+                dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+                &jctx,
+                [](void* raw, size_t w) {
+                    const auto* c = static_cast<const PleJobCtx*>(raw);
+                    const size_t begin = (w * c->total_jobs) / c->n_workers;
+                    const size_t end   = ((w + 1) * c->total_jobs) / c->n_workers;
+                    for (size_t idx = begin; idx < end; ++idx) {
+                        c->self->read_and_dequant_row_stack(c->rows[idx], c->out + idx * c->row_dim);
+                    }
+                });
+        } else
+#endif
+        {
+            for (size_t idx = 0; idx < total_jobs; ++idx) {
+                read_and_dequant_row_stack(global_rows[idx], out_bf16.data() + idx * static_cast<size_t>(row_dim_));
             }
         }
 
@@ -398,33 +465,37 @@ private:
         }
     }
 
-    void read_and_dequant_row(int64_t               global_row,
-                              uint16_t*             dst_bf16,
-                              std::vector<uint8_t>& w_buf,
-                              std::vector<uint8_t>& s_buf,
-                              std::vector<uint8_t>& b_buf) const {
+    void read_and_dequant_row_stack(int64_t global_row, uint16_t* dst_bf16) const {
         auto it = std::upper_bound(shard_offsets_.begin(), shard_offsets_.end(), global_row);
         const size_t sidx = static_cast<size_t>(std::max<std::ptrdiff_t>(0, (it - shard_offsets_.begin()) - 1));
         const ShardMeta& sm = shards_[sidx];
         const uint64_t local_row = static_cast<uint64_t>(global_row - shard_offsets_[sidx]);
+
+        uint8_t w_stack[256];
+        uint8_t s_stack[32];
+        uint8_t b_stack[32];
+        std::vector<uint8_t> w_heap, s_heap, b_heap;
 
         const uint8_t* wptr = nullptr;
         const uint8_t* sptr = nullptr;
         const uint8_t* bptr = nullptr;
 
         if (ssd_offload_) {
-            w_buf.resize(static_cast<size_t>(sm.row_w_bytes));
-            s_buf.resize(static_cast<size_t>(sm.row_s_bytes));
-            b_buf.resize(static_cast<size_t>(sm.row_b_bytes));
-            pread_all(sm.fd, w_buf.data(), static_cast<uint64_t>(sm.row_w_bytes),
+            uint8_t* wd = w_stack;
+            uint8_t* sd = s_stack;
+            uint8_t* bd = b_stack;
+            if (sm.row_w_bytes > 256) { w_heap.resize(static_cast<size_t>(sm.row_w_bytes)); wd = w_heap.data(); }
+            if (sm.row_s_bytes > 32)  { s_heap.resize(static_cast<size_t>(sm.row_s_bytes)); sd = s_heap.data(); }
+            if (sm.row_b_bytes > 32)  { b_heap.resize(static_cast<size_t>(sm.row_b_bytes)); bd = b_heap.data(); }
+            pread_all(sm.fd, wd, static_cast<uint64_t>(sm.row_w_bytes),
                       sm.w_offset + local_row * static_cast<uint64_t>(sm.row_w_bytes));
-            pread_all(sm.fd, s_buf.data(), static_cast<uint64_t>(sm.row_s_bytes),
+            pread_all(sm.fd, sd, static_cast<uint64_t>(sm.row_s_bytes),
                       sm.s_offset + local_row * static_cast<uint64_t>(sm.row_s_bytes));
-            pread_all(sm.fd, b_buf.data(), static_cast<uint64_t>(sm.row_b_bytes),
+            pread_all(sm.fd, bd, static_cast<uint64_t>(sm.row_b_bytes),
                       sm.b_offset + local_row * static_cast<uint64_t>(sm.row_b_bytes));
-            wptr = w_buf.data();
-            sptr = s_buf.data();
-            bptr = b_buf.data();
+            wptr = wd;
+            sptr = sd;
+            bptr = bd;
         } else {
             wptr = sm.w_ram.data() + local_row * static_cast<uint64_t>(sm.row_w_bytes);
             sptr = sm.s_ram.data() + local_row * static_cast<uint64_t>(sm.row_s_bytes);

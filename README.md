@@ -10,9 +10,12 @@
 - **高性能推理（GGML 与最新 MLX Metal 4 NAX 双后端）**
   - **GGML 后端**：基于 `ggml_backend_sched` 自动触发 `ggml_backend_graph_optimize`、融合 `ggml_swiglu_split`、`ggml_flash_attn_ext` + 256 对齐动态 KV 视图、GPU `ggml_argmax`、零多余 blit 的直写统一内存输入。
   - **MLX C++ 后端**：默认通过 git submodule 引入最新开源 `third_party/mlx`（Apple M5 Max 编译开启 **Metal 4 NAX** 矩阵加速核 `qmm_int_nax` / `steel_attention_nax` / `gated_delta_update_nax`），支持 GGUF 与混合精度 Safetensors 目录直读（兼容 oMLX / MLX-VLM 权重）、自动融合 QKV/Gate+Up/GDN/MoE 投影、自定义 Metal 融合微内核与 `mx::async_eval` GPU 异步流水线。
-- **支持 Qwen4 (`qwen4_moe`) 与 oMLX 模型直读**
-  - 原生实现 Qwen4 架构全部组件：4 路超连接（Hyper-Connection）、128 分片 N-gram PLE 查表（支持 SSD/PageCache 按需 `pread` 省 ~22 GiB 内存或全内存模式）、Gated DeltaNet 线性注意力（原生 Metal 4 NAX `mx::fast::gated_delta_update`）、QSA 稀疏块索引注意力、256 专家 Top-8 稀疏 MoE + 门控共享专家，以及完整 Tiktoken BPE 分词器。
-  - 针对 Apple M5 Max 实现 14 个融合 Metal 微内核（`FusedHcInjectPreMix`、3-Stage 融合 MoE Decode、6 合 1 GDN Decode Prework 等），单步无 MTP 吞吐全面超越全补丁 `oMLX`。
+- **支持 Qwen4 (`qwen4_moe`)、oMLX 模型直读与 MTP 投机解码**
+  - 原生实现 Qwen4 架构全部组件：4 路超连接（Hyper-Connection）、128 分片 N-gram PLE 查表（支持 SSD/PageCache 并发 `pread` 省 ~22 GiB 内存或全内存模式）、Gated DeltaNet 线性注意力（原生 Metal 4 NAX `mx::fast::gated_delta_update`）、QSA 稀疏块索引注意力、256 专家 Top-8 稀疏 MoE + 门控共享专家，以及完整 Tiktoken BPE 分词器。
+  - 针对 Apple M5 Max 实现 23 个定制 Metal 融合微内核（含 OTF-RMSNorm 跨层尾融合、Split-K 8-SG HC、向量化 `uchar4` QSA/GDN/MoE 融合核、跨步 Layer-0 与 Layer-4 `mx::async_eval` 异步流水线），单步无 MTP Decode 达 **121.6 tok/s（达到 M5 Max 8-bit `qmv_fast` 物理极限的 96.4%）**，PLE SSD 卸载模式亦达 **119.7 tok/s**（零 SSD 停顿且省 ~22 GiB 内存）。
+  - 内置 **Qwen4 MTP（Multi-Token Prediction）投机解码引擎**（`--mtp` / `LLMOO_MTP=1`）：直读 `mtp.layers.0`（仅增 0.85 GiB）、支持跨 token 专家去重批量验证核（`L=2..4`）、O(1) 无损状态回滚（GDN `intermediate_states` / PLE N-gram 历史 / QSA 块缓存）与稀疏 MoE 自适应草案深度 `K_draft=auto[1..3]`，实测 Decode 达 **151.8–157.2 tok/s**。
+- **开发者与 Agent 指南**
+  - 完整算子清单（`LLMOO_OP_LIST` 20 算子）、`cached_var` 编译 Pass、新模型接入步骤、新算子开发流程与 Metal 微内核工程规范详见 [`AGENT.md`](AGENT.md)。
 - **从 0 初始化空模型与端到端训练**
   - `Model::init_empty(...)` 支持从架构定义随机初始化空模型（Kaiming/He 与 Xavier 初始化），通过 `Model::train(...)`（AdamW / SGD + Cross-Entropy）进行端到端训练，并支持 `Model::save_gguf(...)` 导出与跨后端（GGML ↔ MLX）无损加载推理。
   - 内置标准 **MNIST 手写数字识别**训练/评测程序（`train_mnist`）。
@@ -23,6 +26,7 @@
 
 ```text
 llmoo/
+├── AGENT.md                    # 开发者 / Agent 指南（20 算子手册、新模型/新算子接入、Metal 优化规范）
 ├── CMakeLists.txt              # C++20 现代 CMake 构建（llmoo::llmoo target + CTest）
 ├── CMakePresets.json           # ggml-release / mlx-release / cpu-release 预设
 ├── Makefile                    # 快捷构建与测试入口
@@ -108,16 +112,24 @@ ctest --test-dir build_cpu --output-on-failure
 ./scripts/bench_compare.sh
 ```
 
-### 4. Qwen4 (`qwen4_moe`) 推理与基准测试（直读 oMLX 模型目录）
+### 4. Qwen4 (`qwen4_moe`) 推理、MTP 投机解码与基准测试（直读 oMLX 模型目录）
 
 ```bash
-# 数值一致性与中英文生成验证（默认 LLMOO_PLE_SSD_OFFLOAD=1 省 ~22 GiB 内存；设 0 为全内存极速模式）
-./build_mlx/verify_qwen ~/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp "The capital of France is" 32
-LLMOO_PLE_SSD_OFFLOAD=0 ./build_mlx/verify_qwen ~/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp "你好，请介绍一下北京" 32
+# 数值一致性与中英文生成验证（默认 LLMOO_PLE_SSD_OFFLOAD=1 省 ~22 GiB 内存；设 0 为全内存模式）
+./build_mlx/verify_qwen ~/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp "The capital of France is" 64
+LLMOO_PLE_SSD_OFFLOAD=0 ./build_mlx/verify_qwen ~/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp "你好，请介绍一下北京" 48
 
-# Prefill / Decode 吞吐基准（p=583, n=128, 3 runs）
+# 开启 MTP 投机解码（默认 K_draft=auto[1..3]，也可用 --drafts K 指定固定草案步数或设 LLMOO_MTP=1）
+LLMOO_PLE_SSD_OFFLOAD=0 ./build_mlx/verify_qwen --mtp ~/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp "Write a C++ function to compute factorial recursively: int factorial(int n) {" 48
+
+# 无 MTP Prefill / Decode 吞吐基准（PLE 全内存 vs PLE SSD 按需卸载）
 LLMOO_PLE_SSD_OFFLOAD=0 ./build_mlx/bench_llmoo ~/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp 583 128 3
 LLMOO_PLE_SSD_OFFLOAD=1 ./build_mlx/bench_llmoo ~/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp 583 128 3
+
+# MTP 投机解码真实自然语言续写基准（--continue）
+LLMOO_PLE_SSD_OFFLOAD=0 ./build_mlx/bench_llmoo --mtp --continue ~/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp 583 128 3
+LLMOO_PLE_SSD_OFFLOAD=0 ./build_mlx/bench_llmoo --mtp --drafts 2 --continue ~/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp 583 128 3
+LLMOO_PLE_SSD_OFFLOAD=1 ./build_mlx/bench_llmoo --mtp --continue ~/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp 583 128 3
 ```
 
 ### 5. MNIST 手写数字从 0 训练与跨后端评测
@@ -180,19 +192,29 @@ x >> linear("state.weight") >> cache_set(ssm_state) >> s;
 
 ---
 
-### 2. Qwen4-35B-A3B-oQ8e-mtp（`llmoo` vs `oMLX`，3 次平均）
+### 2. Qwen4-35B-A3B-oQ8e-mtp（`llmoo` No-MTP & MTP vs `oMLX`，3 次平均）
 
-模型：本地 `~/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp`（57.8 GiB，混合 8-bit 量化 + 128-shard N-gram PLE + 30 层 GDN + 10 层 QSA + 40 层 256-expert MoE）。Prefill Top-3 logits 与 `oMLX` 在 BF16 1~2 ULP 内吻合（`11751: 17.125 vs 16.875`），`PLE SSD offload=ON/OFF` 输出逐 bit 完全一致。
+模型：本地 `~/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp`（57.8 GiB，混合 8-bit 量化 + 128-shard N-gram PLE + 30 层 GDN + 10 层 QSA + 40 层 256-expert MoE + 0.85 GiB MTP 草案头）。Prefill Top-3 logits 与 `oMLX` 在 BF16 1~2 ULP 内吻合（`11751: 17.125 vs 16.875`），`PLE SSD offload=ON/OFF` 与固定确定性提示词下 No-MTP/MTP 输出逐 token 完全一致。
 
-| 引擎 / 配置 | `p=163` Prefill | `p=163 / n=64` Decode | `p=583` Prefill | `p=583 / n=128` Decode | 常驻内存 |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **`llmoo` (MLX Metal 4 NAX, PLE 全内存)** | **2,645.0 tok/s** (61.6 ms) | **113.94 tok/s** (8.78 ms/tok) | **4,622.9 tok/s** (126.1 ms) | **113.17 tok/s** (8.84 ms/tok) | ~57 GiB |
-| **`llmoo` (MLX Metal 4 NAX, PLE SSD 按需卸载)** | **2,535.4 tok/s** (64.3 ms) | **96.34 tok/s** (10.38 ms/tok) | **4,355.4 tok/s** (133.9 ms) | **96.45 tok/s** (10.37 ms/tok) | **~35 GiB** (-22 GiB) |
-| **`oMLX` 底层引擎（全套定制补丁, 无 MTP, PLE 全内存）** | 2,403.6 tok/s (67.8 ms) | 110.74 tok/s (9.03 ms/tok) | 4,153.3 tok/s (140.4 ms) | 109.67 tok/s (9.12 ms/tok) | ~58 GiB |
-| **`oMLX.app` HTTP 服务（`mtp_enabled=true`, PLE 全内存）** | 1,443.3 tok/s (112.9 ms) | **156.5 tok/s** (MTP 1.41×) | 3,344.6 tok/s (174.3 ms) | **169.0 tok/s** (MTP 1.54×) | ~58 GiB |
+| 引擎 / 配置 | `p=163` Prefill | `p=163` Decode | `p=583` Prefill | `p=583 / n=128` Decode | MTP 统计 (`accept` / `tok/round`) | 常驻内存 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`llmoo` (No-MTP, PLE 全内存)** | **2,623.4 tok/s** (62.1 ms) | **121.60 tok/s** (8.22 ms/tok) | **4,596.2 tok/s** (126.9 ms) | **120.17 tok/s** (8.32 ms/tok) | — | ~57 GiB |
+| **`llmoo` (No-MTP, PLE SSD 卸载)** | 2,330.4 tok/s (70.0 ms) | **118.68 tok/s** (8.43 ms/tok) | 3,760.9 tok/s (155.0 ms) | **119.67 tok/s** (8.36 ms/tok) | — | **~35 GiB** (-22 GiB) |
+| **`llmoo` (`--mtp` Auto, PLE 全内存, `--continue`)** | 2,073.8 tok/s (78.6 ms) | **134.04 tok/s** (n=128) | **3,799.1 tok/s** (153.5 ms) | **151.83 tok/s** (+26.3%) | `p=163: 64.1%/1.87` · `p=583: 75.8%/2.44` | ~58 GiB |
+| **`llmoo` (`--mtp --drafts 2`, PLE 全内存, `--continue`)** | 2,073.8 tok/s (78.6 ms) | — | **3,797.0 tok/s** (153.5 ms) | **157.16 tok/s** (+30.8%) | `p=583: 78.0% / 2.56` | ~58 GiB |
+| **`llmoo` (`--mtp` Auto, PLE SSD 卸载, `--continue`)** | — | — | 3,221.6 tok/s (181.0 ms) | **147.38 tok/s** (+23.2%) | `p=583: 75.8% / 2.44` | **~36 GiB** (-22 GiB) |
+| **`oMLX` 底层引擎（全套定制补丁, 无 MTP, PLE 全内存）** | 2,403.6 tok/s (67.8 ms) | 110.74 tok/s (9.03 ms/tok) | 4,153.3 tok/s (140.4 ms) | 109.67 tok/s (9.12 ms/tok) | — | ~58 GiB |
+| **`oMLX.app` HTTP 服务（`mtp_enabled=true`, PLE 全内存）** | 1,443.3 tok/s (112.9 ms) | 156.5 tok/s | 3,344.6 tok/s (174.3 ms) | 169.0 tok/s | 自适应 MTP | ~58 GiB |
 
-> **`llmoo` 与 `oMLX` 性能差距深度分析**：
-> 1. **Prefill（`llmoo` 全面领先 +10% ~ +83%）**：`llmoo` 基于最新上游 MLX Metal 4 NAX（`qmm_int_nax` + `gated_delta_update_nax` + 严格 64 对齐投影融合），在 `p=583` 达 **4,623 tok/s**，超越独立调用的全补丁 `oMLX`（4,153 tok/s，**+11.3%**）以及带 HTTP 调度与批不变投影开销的 `oMLX.app` 服务（3,345 tok/s，**+38.2%**；短 prompt `p=163` 领先 **+83.3%**）。
-> 2. **纯单步 Decode（无 MTP：`llmoo` 反超全补丁 `oMLX` +3%）**：Qwen4 每步活跃权重约 **3.21 GB/tok**（M5 Max 访存带宽物理极限 ~170 tok/s）。`llmoo` 通过 14 个定制 Metal 微内核（`FusedHcInjectPreMix` + 8-bit 融合 `HC down/up` + 6 合 1 `GDN decode prework` + 3-Stage 融合 MoE `router_gemv -> inline softmax/top-8/SwiGLU -> 9-SG parallel down_combine`）、解除 50 MB 命令缓冲强切（`MLX_MAX_MB_PER_BUFFER=4096`）及第 2 层提前 `mx::async_eval` 重叠，将单步 Decode 从初始 68.3 tok/s 提升至 **113.94 tok/s（+66.9%）**，超过全套手写补丁的 `oMLX` 单步引擎（110.74 tok/s，**+2.9%~+3.2%**）。
-> 3. **与 `oMLX.app` 开启 MTP 的 Decode 差距（113.9 vs 156.5~169.0 tok/s）**：该 ~1.4–1.5× 差距**完全来自 MTP 投机解码**（`Qwen4-35B-A3B-oQ8e-mtp` 自带 1 层 0.85 GiB `mtp.layers.0` 轻量化草稿头，每步并行验证多个草稿 token 摊薄 3.21 GB 主干访存；在低接受率提示词上 `oMLX.app` 也会回落至 ~111.5 tok/s）。`llmoo` 当前已预留扩展空间，后续接入 1 层 MTP 草稿头与多 token 验证路径即可获得同等 ~1.5× 投机加速。
-> 4. **PLE SSD 卸载权衡**：默认开启 `LLMOO_PLE_SSD_OFFLOAD=1` 时，`llmoo` 通过 `pread` 直接按需读取 128 分片 N-gram 表的 16 个命中行，立省 ~22 GiB 统一内存（35 GiB vs 57 GiB），Decode 保持 **96.4 tok/s**（仅降 ~15%），Prefill 保持 **4,355 tok/s**，且数值与全内存模式逐 bit 完全一致。
+> **为什么 Apple M5 Max 无 MTP 带宽极限并非 170 tok/s，以及 `llmoo` 如何逼近硬件物理上限**：
+> 1. **真实硬件带宽与活跃流量拆解**：
+>    - 实测 M5 Max（`applegpu_g17s`）Metal 连续只读 DRAM 带宽为 **`553.6 GB/s`**（3.20 GB 连续 float32 归约实测，并非标称峰值 614 GB/s）。
+>    - Qwen4 每生成一个 token 的真实 DRAM 流量为 **`3.65 GB/tok`**（3.21 GB 8-bit 活跃权重 + ~200 MB affine scales/biases + 126 MB F32 GDN SSM 状态读写 + 42 MB BF16 MoE Router + ~12 MB QSA KV），而非仅算权重 3.21 GB。
+>    - 纯内存拷贝上限 = `3.65 GB / 553.6 GB/s = 6.59 ms/tok`（**151.7 tok/s**）；8-bit `qmv_fast` 解包计算上限（实测 524 MB `lm_head` 单核 `454–460 GB/s`）= `3.65 GB / 460 GB/s = 7.93 ms/tok`（**126.1 tok/s**）。
+> 2. **无 MTP Decode 突破 121.6 tok/s（96.4% 硬件 8-bit 上限，领先全补丁 `oMLX` +9.8%）**：
+>    - 相比此前 113.94 tok/s，本轮新增 6 个深度尾融合微内核（`kernel_hc_down_act_inj_otf_` / `kernel_hc_up_mix_otf_` 彻底消除 80 次 `HC_INJECT_RMSNORM` 读写、向量化 `uchar4` `kernel_outproj_hc_inject_` / `kernel_qsa_oproj_hc_inject_`、4 合 1 `kernel_qsa_qk_norm_rope_`、`kernel_moe_qmv_down_combine_hc_`），并引入**跨步 Layer-0 `mx::async_eval` 流水线**与 Layer-4 中途提交，将延迟从 `8.78 ms/tok` 压低至 **`8.22 ms/tok`（121.60 tok/s，有效端到端带宽 ~444 GB/s）**。
+>    - 通过修复 MoE Router 与 Stage-1 的 `threadgroup` WAR 写后读竞争，达成逐 bit 确定性（连续多步 `max_abs_diff = 0.000000`）。
+> 3. **PLE SSD 卸载零停顿（96.4 -> 119.7 tok/s，+24.1%，立省 ~22 GiB 内存）**：
+>    - 采用栈缓冲 + macOS GCD `dispatch_apply_f`（并发上限 16 路并发 `pread`）替代串行读盘，在省去 ~22 GiB 统一内存的同时，Decode 吞吐从 96.45 tok/s 飙升至 **119.67 tok/s**（仅比全内存慢 0.4%！）。
+> 4. **MTP 投机解码与稀疏 MoE 自适应草案深度**：
+>    - 与稠密模型不同，Qwen4 拥有 256 选 8 稀疏 MoE：验证块大小从 `L=1`（8 专家）增至 `L=2`（~13 唯一专家）再至 `L=4`（~19–22 唯一专家）时，MoE 权重访存同步扩张。`llmoo` 为此实现了 **6 个 `L=2..4` 专家去重批量验证核**（单次读权重跨 token 复用）与**基于边际命中率的自适应 `K_draft=auto[1..3]` 策略**，在 `p=163` 高熵文本下自动锁定低开销模式达 **134.0 tok/s**，在 `p=583` 真实技术文档续写下达 **151.8 tok/s**（固定 `K=2` 达 **157.2 tok/s**），且带 MTP Prefill 速度（`3,799 tok/s`）领先 `oMLX.app`（`3,345 tok/s`）**+13.6%**。

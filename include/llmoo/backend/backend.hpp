@@ -94,6 +94,19 @@ public:
     // 8. 导出当前权重与配置到标准 GGUF 文件
     virtual bool save_gguf(const char*        gguf_path,
                            const ModelConfig& cfg) const = 0;
+
+    // 9. 可选 MTP (Multi-Token Prediction) 投机解码支持（如 Qwen4 内置 MTP 草案头）
+    struct MtpStats {
+        int total_rounds   = 0;
+        int total_drafts   = 0;
+        int total_accepted = 0;
+        int total_emitted  = 0;
+    };
+
+    virtual void     set_mtp_config(bool /*enabled*/, int /*n_drafts*/) {}
+    virtual bool     has_mtp() const noexcept { return false; }
+    virtual MtpStats mtp_stats() const noexcept { return {}; }
+    virtual void     reset_mtp_stats() noexcept {}
 };
 
 // 编译期由 CMake 宏（LLMOO_BACKEND_GGML / LLMOO_BACKEND_MLX / LLMOO_BACKEND_CPU）决定后端实现
