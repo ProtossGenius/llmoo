@@ -1,0 +1,222 @@
+#pragma once
+
+#include "llmoo/ir/ops.hpp"
+#include <functional>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace llmoo {
+
+struct ModelIR {
+    std::string                arch_name;
+    std::vector<CachedVarDecl> cached_vars;
+    std::vector<ParamSpec>     params;
+    std::vector<OpNode>        ops;
+};
+
+struct GraphBuilder;
+
+struct Slot {
+    GraphBuilder* graph = nullptr;
+    std::string   name;
+};
+
+struct CachedVar {
+    GraphBuilder* graph = nullptr;
+    std::string   name;
+};
+
+// ============================================================================
+// 算子描述符（配合 >> 流式构图 DSL）
+// ============================================================================
+struct EmbeddingDesc   { std::string weight; };
+struct RmsNormDesc     { std::string weight; };
+struct LinearDesc      { std::string weight; std::string bias; };
+struct RopeNeoxDesc    {};
+struct CacheAppendDesc { std::string cache_name; };
+struct CacheRingDesc   { std::string cache_name; };
+struct CacheSetDesc    { std::string cache_name; };
+struct GqaAttnDesc     { std::string k_slot; std::string v_slot; };
+struct SwiGLUDesc      { std::string gate_slot; };
+struct ReluDesc        {};
+struct GeluDesc        {};
+struct SiluDesc        {};
+struct ResidualDesc    { std::string target_slot; };
+
+inline EmbeddingDesc   embedding(std::string w) { return {std::move(w)}; }
+inline RmsNormDesc     rmsnorm(std::string w) { return {std::move(w)}; }
+inline LinearDesc      linear(std::string w, std::string b = "") { return {std::move(w), std::move(b)}; }
+inline RopeNeoxDesc    rope_neox() { return {}; }
+inline CacheAppendDesc cache_append(const CachedVar& c) { return {c.name}; }
+inline CacheRingDesc   cache_ring(const CachedVar& c) { return {c.name}; }
+inline CacheSetDesc    cache_set(const CachedVar& c) { return {c.name}; }
+inline GqaAttnDesc     gqa_attention(const Slot& k, const Slot& v) { return {k.name, v.name}; }
+inline SwiGLUDesc      swiglu(const Slot& gate) { return {gate.name}; }
+inline ReluDesc        relu() { return {}; }
+inline GeluDesc        gelu() { return {}; }
+inline SiluDesc        silu() { return {}; }
+inline ResidualDesc    residual_add(const Slot& target) { return {target.name}; }
+
+// ============================================================================
+// GraphBuilder：声明式构图器
+// ============================================================================
+struct GraphBuilder {
+    ModelIR ir;
+    int     current_layer = -1;
+    int     tmp_counter   = 0;
+
+    Slot tokens{this, "tokens"};
+    Slot inputs{this, "inputs"};
+    Slot logits{this, "logits"};
+
+    explicit GraphBuilder(std::string arch) {
+        ir.arch_name = std::move(arch);
+    }
+
+    Slot var(std::string name) {
+        return Slot{this, std::move(name)};
+    }
+
+    Slot temp_var() {
+        return Slot{this, "__tmp_" + std::to_string(tmp_counter++)};
+    }
+
+    // 声明通用持久化缓存变量：
+    // - max_len == 0（默认）：由 IR 编译阶段自动解析为 cfg.n_ctx
+    // - max_len > 0：显式固定缓存长度（如滑窗长度 4、递推状态长度 1 等）
+    CachedVar cached_var(std::string name, int max_len = 0, DType dtype = DType::F16) {
+        ir.cached_vars.push_back(CachedVarDecl{name, max_len, dtype});
+        return CachedVar{this, std::move(name)};
+    }
+
+    // 声明可训练参数（用于从 0 初始化空模型训练）
+    void param(std::string name,
+               std::vector<int64_t> shape,
+               InitType init = InitType::HeNormal,
+               DType dtype = DType::F32,
+               bool trainable = true) {
+        ir.params.push_back(ParamSpec{std::move(name), std::move(shape), dtype, init, trainable});
+    }
+
+    void emit(OpNode node) {
+        node.layer_idx = current_layer;
+        ir.ops.push_back(std::move(node));
+    }
+
+    void for_each_layer(int n_layers, const std::function<void(int)>& fn) {
+        for (int i = 0; i < n_layers; ++i) {
+            current_layer = i;
+            fn(i);
+        }
+        current_layer = -1;
+    }
+
+    ModelIR build() const { return ir; }
+
+    static std::string layer_name(int idx, const char* suffix) {
+        return "blk." + std::to_string(idx) + "." + suffix;
+    }
+};
+
+// ============================================================================
+// >> 链式流式构图运算符
+// ============================================================================
+template <typename Desc>
+struct PendingOp {
+    Slot in;
+    Desc desc;
+};
+
+template <typename Desc,
+          typename = std::enable_if_t<!std::is_same_v<std::decay_t<Desc>, ResidualDesc>>>
+inline PendingOp<std::decay_t<Desc>> operator>>(const Slot& in, Desc&& desc) {
+    return PendingOp<std::decay_t<Desc>>{in, std::forward<Desc>(desc)};
+}
+
+inline Slot operator>>(const PendingOp<EmbeddingDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::EMBEDDING, -1, p.in.name, "", "", out.name, p.desc.weight, ""});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<RmsNormDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::RMS_NORM, -1, p.in.name, "", "", out.name, p.desc.weight, ""});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<LinearDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::LINEAR, -1, p.in.name, "", "", out.name, p.desc.weight, p.desc.bias});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<RopeNeoxDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::ROPE_NEOX, -1, p.in.name, "", "", out.name, "", ""});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<CacheAppendDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::CACHE_APPEND, -1, p.in.name, "", "", out.name, p.desc.cache_name, ""});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<CacheRingDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::CACHE_RING, -1, p.in.name, "", "", out.name, p.desc.cache_name, ""});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<CacheSetDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::CACHE_SET, -1, p.in.name, "", "", out.name, p.desc.cache_name, ""});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<GqaAttnDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::GQA_ATTENTION, -1, p.in.name, p.desc.k_slot, p.desc.v_slot, out.name, "", ""});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<SwiGLUDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::SWIGLU, -1, p.desc.gate_slot, p.in.name, "", out.name, "", ""});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<ReluDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::RELU, -1, p.in.name, "", "", out.name, "", ""});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<GeluDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::GELU, -1, p.in.name, "", "", out.name, "", ""});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<SiluDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::SILU, -1, p.in.name, "", "", out.name, "", ""});
+    return out;
+}
+
+inline Slot operator>>(const Slot& src, const ResidualDesc& desc) {
+    src.graph->emit({OpType::RESIDUAL_ADD, -1, desc.target_slot, src.name, "", desc.target_slot, "", ""});
+    return Slot{src.graph, desc.target_slot};
+}
+
+// 链式组合：允许 `k >> rope_neox() >> cache_append(k_cache) >> k_all` 与 `x >> linear(...) >> relu() >> h1`
+template <typename Desc1,
+          typename Desc2,
+          typename = std::enable_if_t<
+              !std::is_same_v<std::decay_t<Desc2>, Slot> &&
+              !std::is_same_v<std::decay_t<Desc2>, ResidualDesc>>>
+inline PendingOp<std::decay_t<Desc2>> operator>>(const PendingOp<Desc1>& prev, Desc2&& next) {
+    Slot tmp = prev.in.graph->temp_var();
+    prev >> tmp;
+    return PendingOp<std::decay_t<Desc2>>{tmp, std::forward<Desc2>(next)};
+}
+
+template <typename Desc1>
+inline Slot operator>>(const PendingOp<Desc1>& prev, const ResidualDesc& desc) {
+    Slot tmp = prev.in.graph->temp_var();
+    prev >> tmp;
+    return tmp >> desc;
+}
+
+} // namespace llmoo

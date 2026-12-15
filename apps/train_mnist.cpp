@@ -1,0 +1,165 @@
+#include "llmoo/data/mnist_dataset.hpp"
+#include "llmoo/llmoo.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace {
+
+std::filesystem::path find_mnist_dir(const char* arg_dir) {
+    if (arg_dir && arg_dir[0] != '\0') return std::filesystem::path(arg_dir);
+    const char* candidates[] = {
+        "data/mnist",
+        "../data/mnist",
+        "../learn_ml/data/mnist",
+        "../../learn_ml/data/mnist",
+    };
+    for (const char* c : candidates) {
+        std::filesystem::path p(c);
+        if (std::filesystem::exists(p / "train-images-idx3-ubyte")) return p;
+    }
+    return std::filesystem::path("data/mnist");
+}
+
+} // namespace
+
+int main(int argc, char* argv[]) {
+    if (argc >= 3 && std::string(argv[1]) == "--eval") {
+        const std::string gguf_path = argv[2];
+        const std::filesystem::path data_dir = find_mnist_dir(argc >= 4 ? argv[3] : nullptr);
+        llmoo::data::MnistDataset test_ds;
+        try {
+            test_ds = llmoo::data::MnistDataset::load_test_set(data_dir);
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "[train_mnist] Error: %s\n", ex.what());
+            return 1;
+        }
+        std::vector<float> test_x;
+        std::vector<int32_t> test_y;
+        test_ds.to_flat_arrays(test_x, test_y);
+        llmoo::DatasetView test_view{test_x.data(), test_y.data(), static_cast<int>(test_ds.size()), test_ds.feature_dim()};
+
+        llmoo::Model model;
+        if (!model.init(gguf_path.c_str())) {
+            std::fprintf(stderr, "[train_mnist] Failed to load %s\n", gguf_path.c_str());
+            return 1;
+        }
+        llmoo::TrainMetrics eval_m{};
+        if (!model.evaluate(test_view, 128, eval_m)) return 1;
+        std::printf("[train_mnist] Eval %s on %s: test_loss=%.4f test_acc=%.2f%% (%d/%d)\n",
+                    gguf_path.c_str(), model.backend_name(),
+                    eval_m.loss, eval_m.accuracy * 100.0, eval_m.correct, eval_m.total);
+        return 0;
+    }
+
+    const std::filesystem::path data_dir = find_mnist_dir(argc >= 2 ? argv[1] : nullptr);
+    const int   epochs     = (argc >= 3) ? std::atoi(argv[2]) : 5;
+    const int   batch_size = (argc >= 4) ? std::atoi(argv[3]) : 128;
+    const float lr         = (argc >= 5) ? std::strtof(argv[4], nullptr) : 1e-3f;
+    const std::string save_path = (argc >= 6) ? argv[5] : "mnist_mlp_trained.gguf";
+
+    std::printf("[train_mnist] Loading MNIST dataset from: %s\n", data_dir.c_str());
+    llmoo::data::MnistDataset train_ds, test_ds;
+    try {
+        train_ds = llmoo::data::MnistDataset::load_training_set(data_dir);
+        test_ds  = llmoo::data::MnistDataset::load_test_set(data_dir);
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "[train_mnist] Error: %s\n", ex.what());
+        std::fprintf(stderr, "Run ./scripts/download_mnist.sh or pass <mnist_data_dir> as argv[1].\n");
+        return 1;
+    }
+    std::printf("[train_mnist] Loaded train=%zu (%dx%d), test=%zu\n",
+                train_ds.size(), train_ds.rows(), train_ds.cols(), test_ds.size());
+
+    std::vector<float>   train_x, test_x;
+    std::vector<int32_t> train_y, test_y;
+    train_ds.to_flat_arrays(train_x, train_y);
+    test_ds.to_flat_arrays(test_x, test_y);
+
+    llmoo::DatasetView train_view{train_x.data(), train_y.data(), static_cast<int>(train_ds.size()), train_ds.feature_dim()};
+    llmoo::DatasetView test_view{test_x.data(), test_y.data(), static_cast<int>(test_ds.size()), test_ds.feature_dim()};
+
+    // 1. 创建空模型（随机初始化权重，从 0 开始训练）
+    llmoo::ModelConfig cfg;
+    cfg.arch      = "mnist_mlp";
+    cfg.input_dim = train_ds.feature_dim(); // 784
+    cfg.n_embd    = 256;
+    cfg.n_ff      = 128;
+    cfg.n_vocab   = 10;
+
+    llmoo::Model model;
+    if (!model.init_empty(cfg, {}, /*seed=*/42)) {
+        std::fprintf(stderr, "[train_mnist] Failed to initialize empty mnist_mlp model\n");
+        return 1;
+    }
+    std::printf("[train_mnist] Backend: %s | Empty model initialized (784 -> 256 -> 128 -> 10)\n",
+                model.backend_name());
+
+    // 训练前随机权重基线评估
+    llmoo::TrainMetrics init_eval;
+    model.evaluate(test_view, batch_size, init_eval);
+    std::printf("[train_mnist] Epoch 0 (untrained): test_loss=%.4f test_acc=%.2f%%\n",
+                init_eval.loss, init_eval.accuracy * 100.0);
+
+    // 2. 启动端到端训练
+    llmoo::TrainConfig tcfg;
+    tcfg.epochs       = epochs;
+    tcfg.batch_size   = batch_size;
+    tcfg.lr           = lr;
+    tcfg.weight_decay = 1e-4f;
+    tcfg.optimizer    = llmoo::OptimizerType::AdamW;
+    tcfg.shuffle      = true;
+    tcfg.seed         = 42;
+
+    llmoo::TrainMetrics final_val{};
+    bool ok = model.train(train_view, tcfg, &test_view,
+        [&](int epoch, const llmoo::TrainMetrics& tr, const llmoo::TrainMetrics* va, double ms) {
+            if (va) {
+                final_val = *va;
+                std::printf("[train_mnist] Epoch %d/%d (%.1f ms) | train_loss=%.4f train_acc=%.2f%% | test_loss=%.4f test_acc=%.2f%%\n",
+                            epoch, epochs, ms,
+                            tr.loss, tr.accuracy * 100.0,
+                            va->loss, va->accuracy * 100.0);
+            } else {
+                std::printf("[train_mnist] Epoch %d/%d (%.1f ms) | train_loss=%.4f train_acc=%.2f%%\n",
+                            epoch, epochs, ms, tr.loss, tr.accuracy * 100.0);
+            }
+        });
+    if (!ok) {
+        std::fprintf(stderr, "[train_mnist] Training failed!\n");
+        return 1;
+    }
+
+    // 3. 保存 GGUF 并重新加载验证推理一致性
+    if (model.save_gguf(save_path.c_str())) {
+        std::printf("[train_mnist] Saved trained weights to %s\n", save_path.c_str());
+        llmoo::Model reloaded;
+        if (reloaded.init(save_path.c_str())) {
+            llmoo::TrainMetrics reload_eval;
+            reloaded.evaluate(test_view, batch_size, reload_eval);
+            std::printf("[train_mnist] Reloaded GGUF verify: test_loss=%.4f test_acc=%.2f%% (%d/%d)\n",
+                        reload_eval.loss, reload_eval.accuracy * 100.0,
+                        reload_eval.correct, reload_eval.total);
+
+            // 打印前 10 张测试样本预测结果
+            std::printf("[train_mnist] First 10 test digits (true -> pred): ");
+            for (int i = 0; i < 10; ++i) {
+                auto sample = test_ds.sample_to_normalized_floats(static_cast<size_t>(i));
+                int32_t pred = reloaded.predict_class(sample);
+                std::printf("%d->%d ", static_cast<int>(test_ds.sample(static_cast<size_t>(i)).label), pred);
+            }
+            std::printf("\n");
+        }
+    }
+
+    if (final_val.accuracy < 0.95) {
+        std::fprintf(stderr, "[train_mnist] Warning: test accuracy %.2f%% < 95%%\n", final_val.accuracy * 100.0);
+        return 1;
+    }
+    std::printf("[train_mnist] PASS: MNIST handwritten digit classifier reached %.2f%% test accuracy!\n",
+                final_val.accuracy * 100.0);
+    return 0;
+}

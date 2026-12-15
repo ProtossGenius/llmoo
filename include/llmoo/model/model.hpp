@@ -1,0 +1,100 @@
+#pragma once
+
+#include "llmoo/backend/backend.hpp"
+#include "llmoo/core/string.hpp"
+#include "llmoo/core/types.hpp"
+#include "llmoo/ir/graph.hpp"
+#include "llmoo/ir/pass.hpp"
+#include "llmoo/model/tokenizer.hpp"
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace llmoo {
+
+class Model {
+public:
+    Model();
+    ~Model();
+
+    Model(const Model&)            = delete;
+    Model& operator=(const Model&) = delete;
+    Model(Model&&) noexcept;
+    Model& operator=(Model&&) noexcept;
+
+    // 1. 加载 GGUF 模型；若 custom_ir.ops 为空则按 GGUF 架构名从 ArchRegistry 自动构建 IR
+    bool init(const char* gguf_path, int max_ctx = 512, const ModelIR& custom_ir = {});
+
+    // 2. 创建空模型（随机初始化权重，用于从 0 开始训练）
+    bool init_empty(const ModelConfig& cfg, const ModelIR& custom_ir = {}, uint64_t seed = 42);
+
+    // 3. 保存当前模型权重到 GGUF 文件
+    bool save_gguf(const char* gguf_path) const;
+
+    void set_generation_params(float temperature, int max_new_tokens);
+
+    const ModelConfig& config() const noexcept { return cfg_; }
+    const CompiledIR&  compiled_ir() const noexcept { return compiled_; }
+    const char*        backend_name() const noexcept { return backend_ ? backend_->name() : "NONE"; }
+
+    // 词表编解码（支持英文、数字、标点与 UTF-8 中文）
+    std::vector<int32_t> encode(const String& text) const;
+    String               decode_token(int32_t token_id) const;
+
+    // 清空持久化缓存
+    void reset_caches();
+    void reset_kv() { reset_caches(); } // 兼容别名
+
+    // LLM 推理前向
+    bool forward_tokens(const std::vector<int32_t>& tokens, int n_past, std::vector<float>& out_logits);
+    bool forward_tokens_greedy(const std::vector<int32_t>& tokens, int n_past, int32_t& out_next_token);
+    bool decode_greedy_steps(int32_t first_token, int n_past, int n_steps, bool stop_on_eos, std::vector<int32_t>& out_tokens);
+    void generate(const String& prompt, String& output, std::vector<int32_t>* out_tokens = nullptr);
+
+    // 连续特征前向（分类/回归模型）
+    bool forward_batch(const std::vector<float>& inputs, int batch_size, std::vector<float>& out_logits);
+    int32_t predict_class(const std::vector<float>& single_input);
+
+    // 训练与评估
+    bool train_step(const std::vector<float>&   inputs,
+                    const std::vector<int32_t>& labels,
+                    int                         batch_size,
+                    const TrainConfig&          train_cfg,
+                    TrainMetrics&               out_metrics);
+
+    bool evaluate(const DatasetView& dataset, int batch_size, TrainMetrics& out_metrics);
+
+    bool train(const DatasetView& train_data,
+               const TrainConfig& train_cfg,
+               const DatasetView* val_data = nullptr,
+               EpochCallback      on_epoch = nullptr);
+
+private:
+    std::unique_ptr<Backend> backend_;
+    ModelConfig              cfg_;
+    VocabData                vocab_;
+    ByteBpeTokenizer         tokenizer_;
+    CompiledIR               compiled_;
+    float                    temperature_    = 0.0f;
+    int                      max_new_tokens_ = 64;
+
+    int32_t sample_greedy(const std::vector<float>& logits) const;
+};
+
+// 顶层流式推理接口: String("prompt") >> model >> output;
+struct GeneratePipe {
+    const String& prompt;
+    Model&        model;
+};
+
+inline GeneratePipe operator>>(const String& prompt, Model& model) {
+    return GeneratePipe{prompt, model};
+}
+
+inline String& operator>>(const GeneratePipe& pipe, String& output) {
+    pipe.model.generate(pipe.prompt, output);
+    return output;
+}
+
+} // namespace llmoo

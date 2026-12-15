@@ -1,0 +1,102 @@
+cmake_minimum_required(VERSION 3.20)
+project(llmoo VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+set(LLMOO_BACKEND "GGML" CACHE STRING "llmoo compute backend: GGML | MLX | CPU")
+set_property(CACHE LLMOO_BACKEND PROPERTY STRINGS "GGML" "MLX" "CPU")
+
+option(LLMOO_BUILD_APPS  "Build llmoo CLI tools, benchmarks, and MNIST trainer" ON)
+option(LLMOO_BUILD_TESTS "Build llmoo unit tests" ON)
+
+# ----------------------------------------------------------------------------
+# 1. 后端依赖配置
+# ----------------------------------------------------------------------------
+set(LLMOO_BACKEND_SOURCES "")
+set(LLMOO_BACKEND_MACRO "")
+
+if(LLMOO_BACKEND STREQUAL "GGML")
+    set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(GGML_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
+    add_subdirectory(third_party/ggml)
+    list(APPEND LLMOO_BACKEND_SOURCES src/backend/ggml/ggml_backend.cpp)
+    set(LLMOO_BACKEND_MACRO LLMOO_BACKEND_GGML)
+elseif(LLMOO_BACKEND STREQUAL "MLX")
+    find_package(MLX REQUIRED)
+    list(APPEND LLMOO_BACKEND_SOURCES src/backend/mlx/mlx_backend.cpp)
+    set(LLMOO_BACKEND_MACRO LLMOO_BACKEND_MLX)
+elseif(LLMOO_BACKEND STREQUAL "CPU")
+    list(APPEND LLMOO_BACKEND_SOURCES src/backend/cpu/cpu_backend.cpp)
+    set(LLMOO_BACKEND_MACRO LLMOO_BACKEND_CPU)
+else()
+    message(FATAL_ERROR "Unsupported LLMOO_BACKEND='${LLMOO_BACKEND}'. Choose GGML, MLX, or CPU.")
+endif()
+
+# ----------------------------------------------------------------------------
+# 2. 核心库 llmoo（现代 CMake target + 别名 llmoo::llmoo）
+# ----------------------------------------------------------------------------
+add_library(llmoo STATIC
+    src/ir/pass.cpp
+    src/model/tokenizer.cpp
+    src/model/model.cpp
+    src/data/mnist_dataset.cpp
+    ${LLMOO_BACKEND_SOURCES}
+)
+add_library(llmoo::llmoo ALIAS llmoo)
+
+# 架构注册文件通过 INTERFACE 挂载到消费端，避免静态库链接时自注册符号被裁剪
+target_sources(llmoo
+    INTERFACE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/arch/qwen2.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/arch/mnist_mlp.cpp
+)
+
+target_include_directories(llmoo
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+
+target_compile_features(llmoo PUBLIC cxx_std_20)
+target_compile_definitions(llmoo PUBLIC ${LLMOO_BACKEND_MACRO})
+
+if(LLMOO_BACKEND STREQUAL "GGML")
+    target_link_libraries(llmoo PUBLIC ggml)
+elseif(LLMOO_BACKEND STREQUAL "MLX")
+    target_include_directories(llmoo PRIVATE ${MLX_INCLUDE_DIRS})
+    target_link_libraries(llmoo PUBLIC ${MLX_LIBRARIES})
+endif()
+
+# ----------------------------------------------------------------------------
+# 3. 应用程序与基准工具
+# ----------------------------------------------------------------------------
+if(LLMOO_BUILD_APPS)
+    add_executable(bench_llmoo apps/bench_llmoo.cpp)
+    target_link_libraries(bench_llmoo PRIVATE llmoo::llmoo)
+
+    add_executable(train_mnist apps/train_mnist.cpp)
+    target_link_libraries(train_mnist PRIVATE llmoo::llmoo)
+
+    add_executable(verify_qwen apps/verify_qwen.cpp)
+    target_link_libraries(verify_qwen PRIVATE llmoo::llmoo)
+    if(LLMOO_BACKEND STREQUAL "GGML")
+        target_link_libraries(verify_qwen PRIVATE ggml)
+    endif()
+endif()
+
+# ----------------------------------------------------------------------------
+# 4. 单元测试（CTest）
+# ----------------------------------------------------------------------------
+if(LLMOO_BUILD_TESTS)
+    enable_testing()
+
+    add_executable(test_ir_pass tests/test_ir_pass.cpp)
+    target_link_libraries(test_ir_pass PRIVATE llmoo::llmoo)
+    add_test(NAME ir_pass COMMAND test_ir_pass)
+
+    add_executable(test_training tests/test_training.cpp)
+    target_link_libraries(test_training PRIVATE llmoo::llmoo)
+    add_test(NAME training COMMAND test_training)
+endif()

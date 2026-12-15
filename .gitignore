@@ -1,0 +1,8 @@
+/build/
+/build_*/
+/.cache/
+/models/
+/data/
+*.gguf
+.DS_Store
+compile_commands.json
