@@ -3,6 +3,7 @@
 #include "llmoo/core/types.hpp"
 #include "llmoo/ir/pass.hpp"
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -73,6 +74,25 @@ public:
             if (!execute_greedy(compiled, {cur}, n_past + s, cur)) return false;
             out_tokens.push_back(cur);
             if (stop_on_eos && (cur == eos_id || cur == bos_id)) break;
+        }
+        return true;
+    }
+
+    // 5d. 流式连续贪心自回归解码（每产出 1 个已验证 token 立刻回调 on_token；回调返回 false 时提前终止）
+    virtual bool decode_greedy_steps_stream(const CompiledIR&                   compiled,
+                                            int32_t                             first_token,
+                                            int                                 n_past,
+                                            int                                 n_steps,
+                                            int                                 eos_id,
+                                            int                                 bos_id,
+                                            bool                                stop_on_eos,
+                                            const std::function<bool(int32_t)>& on_token) {
+        if (n_steps <= 0) return true;
+        int32_t cur = first_token;
+        for (int s = 0; s < n_steps; ++s) {
+            if (!execute_greedy(compiled, {cur}, n_past + s, cur)) return false;
+            if (stop_on_eos && (cur == eos_id || cur == bos_id)) break;
+            if (on_token && !on_token(cur)) break;
         }
         return true;
     }

@@ -7,11 +7,30 @@
 #include "llmoo/ir/pass.hpp"
 #include "llmoo/model/tokenizer.hpp"
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace llmoo {
+
+struct GenerateOptions {
+    float                    temperature    = 0.0f;
+    float                    top_p          = 1.0f;
+    int                      max_new_tokens = 256;
+    std::vector<std::string> stop_sequences;
+    uint64_t                 seed           = 0;
+};
+
+struct GenerateStats {
+    int         prompt_tokens     = 0;
+    int         completion_tokens = 0;
+    double      prefill_ms        = 0.0;
+    double      decode_ms         = 0.0;
+    std::string finish_reason     = "stop"; // "stop" | "length"
+};
+
+using TokenStreamCallback = std::function<bool(const std::string& delta, int32_t token_id)>;
 
 class Model {
 public:
@@ -55,6 +74,9 @@ public:
     bool forward_tokens_greedy(const std::vector<int32_t>& tokens, int n_past, int32_t& out_next_token);
     bool decode_greedy_steps(int32_t first_token, int n_past, int n_steps, bool stop_on_eos, std::vector<int32_t>& out_tokens);
     void generate(const String& prompt, String& output, std::vector<int32_t>* out_tokens = nullptr);
+    GenerateStats generate_stream(const String&              prompt,
+                                  const GenerateOptions&     opts,
+                                  const TokenStreamCallback& on_token);
 
     // 连续特征前向（分类/回归模型）
     bool forward_batch(const std::vector<float>& inputs, int batch_size, std::vector<float>& out_logits);

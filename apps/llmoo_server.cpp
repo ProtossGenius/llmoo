@@ -1,0 +1,113 @@
+#include "llmoo/llmoo.hpp"
+#include "llmoo/server/openai_api.hpp"
+#include "httplib.h"
+
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <mutex>
+#include <string>
+
+namespace {
+
+httplib::Server* g_server = nullptr;
+
+void handle_signal(int) {
+    if (g_server) g_server->stop();
+}
+
+void print_usage(const char* prog) {
+    std::fprintf(stderr,
+                 "Usage: %s --model <path> [options]\n"
+                 "Options:\n"
+                 "  -m, --model <path>        GGUF file or Safetensors model directory (required)\n"
+                 "  --host <addr>             Listen host (default: 127.0.0.1)\n"
+                 "  -p, --port <port>         Listen port (default: 8080)\n"
+                 "  -c, --ctx <tokens>        Max context length (default: 4096)\n"
+                 "  --model-name <id>         Exposed OpenAI model ID (default: model basename)\n"
+                 "  --mtp                     Enable MTP speculative decoding (Qwen4 MLX)\n"
+                 "  --drafts <K>              MTP draft count (0=auto[1..3], 1..8=fixed)\n",
+                 prog);
+}
+
+} // namespace
+
+int main(int argc, char* argv[]) {
+    std::string model_path;
+    std::string host = "127.0.0.1";
+    int         port = 8080;
+    int         max_ctx = 4096;
+    std::string model_name;
+    bool        use_mtp = false;
+    int         n_drafts = 0;
+
+    for (int i = 1; i < argc; ++i) {
+        if ((std::strcmp(argv[i], "--model") == 0 || std::strcmp(argv[i], "-m") == 0) && i + 1 < argc) {
+            model_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
+            host = argv[++i];
+        } else if ((std::strcmp(argv[i], "--port") == 0 || std::strcmp(argv[i], "-p") == 0) && i + 1 < argc) {
+            port = std::atoi(argv[++i]);
+        } else if ((std::strcmp(argv[i], "--ctx") == 0 || std::strcmp(argv[i], "-c") == 0) && i + 1 < argc) {
+            max_ctx = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--model-name") == 0 && i + 1 < argc) {
+            model_name = argv[++i];
+        } else if (std::strcmp(argv[i], "--mtp") == 0) {
+            use_mtp = true;
+        } else if (std::strcmp(argv[i], "--drafts") == 0 && i + 1 < argc) {
+            n_drafts = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else if (model_path.empty() && argv[i][0] != '-') {
+            model_path = argv[i];
+        }
+    }
+
+    if (model_path.empty()) {
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    if (model_name.empty()) {
+        std::filesystem::path p(model_path);
+        model_name = p.filename().empty() ? p.parent_path().filename().string() : p.filename().string();
+        if (model_name.empty()) model_name = "llmoo-model";
+    }
+
+    llmoo::Model model;
+    if (use_mtp) model.set_mtp_enabled(true, n_drafts);
+    std::printf("[llmoo_server] Loading model '%s' (max_ctx=%d, mtp=%s)...\n",
+                model_path.c_str(), max_ctx, use_mtp ? "ON" : "OFF");
+    if (!model.init(model_path.c_str(), max_ctx)) {
+        std::fprintf(stderr, "[llmoo_server] Failed to load model: %s\n", model_path.c_str());
+        return 1;
+    }
+
+    std::mutex model_mu;
+    llmoo::OpenAiServerContext ctx{model, model_mu, model_name};
+
+    httplib::Server svr;
+    llmoo::register_openai_routes(svr, ctx);
+
+    g_server = &svr;
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
+
+    std::printf("[llmoo_server] Backend : %s\n", model.backend_name());
+    std::printf("[llmoo_server] Model ID: %s (arch=%s, n_ctx=%d, mtp=%s)\n",
+                model_name.c_str(), model.config().arch.c_str(), model.config().n_ctx,
+                model.has_mtp() ? "ON" : "OFF");
+    std::printf("[llmoo_server] Listening on http://%s:%d\n", host.c_str(), port);
+    std::printf("[llmoo_server] Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\n");
+    std::fflush(stdout);
+
+    if (!svr.listen(host, port)) {
+        std::fprintf(stderr, "[llmoo_server] Failed to bind http://%s:%d\n", host.c_str(), port);
+        return 1;
+    }
+    std::printf("\n[llmoo_server] Server stopped cleanly.\n");
+    return 0;
+}

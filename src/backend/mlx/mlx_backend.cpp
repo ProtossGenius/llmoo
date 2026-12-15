@@ -666,11 +666,41 @@ public:
         out_tokens.clear();
         if (n_steps <= 0) return true;
         out_tokens.reserve(static_cast<size_t>(n_steps));
+        return decode_greedy_impl(compiled, first_token, n_past, n_steps, eos_id, bos_id, stop_on_eos, &out_tokens, nullptr);
+    }
 
+    bool decode_greedy_steps_stream(const CompiledIR&                   compiled,
+                                    int32_t                             first_token,
+                                    int                                 n_past,
+                                    int                                 n_steps,
+                                    int                                 eos_id,
+                                    int                                 bos_id,
+                                    bool                                stop_on_eos,
+                                    const std::function<bool(int32_t)>& on_token) override {
+        if (n_steps <= 0) return true;
+        return decode_greedy_impl(compiled, first_token, n_past, n_steps, eos_id, bos_id, stop_on_eos, nullptr, &on_token);
+    }
+
+    bool decode_greedy_impl(const CompiledIR&                   compiled,
+                            int32_t                             first_token,
+                            int                                 n_past,
+                            int                                 n_steps,
+                            int                                 eos_id,
+                            int                                 bos_id,
+                            bool                                stop_on_eos,
+                            std::vector<int32_t>*               out_tokens,
+                            const std::function<bool(int32_t)>* on_token) {
         auto is_stop = [&](int32_t tid) {
             if (!stop_on_eos) return false;
             if (tid == eos_id || tid == bos_id) return true;
             return std::find(cfg_.eos_ids.begin(), cfg_.eos_ids.end(), tid) != cfg_.eos_ids.end();
+        };
+
+        auto emit = [&](int32_t tid) -> bool {
+            if (out_tokens) out_tokens->push_back(tid);
+            if (is_stop(tid)) return false;
+            if (on_token && *on_token && !(*on_token)(tid)) return false;
+            return true;
         };
 
         if (!plan_built_) build_exec_plan(compiled);
@@ -678,15 +708,11 @@ public:
         // MTP (Multi-Token Prediction) 投机解码主循环：
         // 自回归草案 K_draft 个 token -> 单次目标模型 L=K_draft+1 批量验证 -> O(1) 精确状态回滚 (GDN/PLE/QSA/MTP)
         if (mtp_.ready) {
-            return decode_greedy_steps_mtp(compiled, first_token, n_past, n_steps, is_stop, out_tokens);
+            return decode_greedy_steps_mtp(compiled, first_token, n_past, n_steps, is_stop, out_tokens, on_token);
         }
 
         // 含 PLE N-gram CPU 查表的模型（如 Qwen4）：跨步 Layer-0 async_eval 流水线！
-        // 在等待 step s-1 的 token_id 期间，提前把 step s 的 EMBEDDING + 整层 Layer 0 提交到 GPU 队列，
-        // 彻底消除相邻 token 之间的 GPU 空泡（且支持遇到 EOS 时无损回滚 Layer 0 GDN 状态）。
         if (!ple_tables_.empty()) {
-            if (!plan_built_) build_exec_plan(compiled);
-
             const bool can_pipe_l0 = can_pipe_l0_;
             std::vector<int32_t> one_tok(1);
             one_tok[0] = first_token;
@@ -699,8 +725,7 @@ public:
                     mx::array nxt = run_llm_greedy_array(compiled, ids, &one_tok, n_past + s);
                     mx::eval(nxt);
                     const int32_t tid = nxt.item<int32_t>();
-                    out_tokens.push_back(tid);
-                    if (is_stop(tid)) return true;
+                    if (!emit(tid)) return true;
                     cur_in = tid;
                 }
                 return true;
@@ -710,11 +735,9 @@ public:
             mx::async_eval(cur_tok);
 
             for (int s = 1; s < n_steps; ++s) {
-                // 1. 备份 Layer 0 的 GDN 递推状态（仅浅拷贝句柄，零数据复制）
                 mx::array saved_conv = gdn_plans_[0].conv_state;
                 mx::array saved_ssm  = gdn_plans_[0].ssm_state;
 
-                // 2. 无需等待 host token_id，直接用 GPU cur_tok 构图并异步提交 step s 的 EMBEDDING + Layer 0
                 std::vector<std::optional<mx::array>> next_slots(num_slots_);
                 next_slots[static_cast<size_t>(tokens_slot_id_)] = cur_tok;
                 int nt_next = 1;
@@ -722,17 +745,14 @@ public:
                                    nullptr, n_past + s, nt_next, /*can_slice_tail=*/false);
                 mx::async_eval(*next_slots[static_cast<size_t>(ple_input_slot_)]);
 
-                // 3. 此时 GPU 正在无缝执行 step s-1 末尾 + step s Layer 0，CPU 读回 step s-1 结果
                 const int32_t tid = cur_tok.item<int32_t>();
-                out_tokens.push_back(tid);
-                if (is_stop(tid)) {
+                if (!emit(tid)) {
                     mx::eval(*next_slots[static_cast<size_t>(ple_input_slot_)]);
                     gdn_plans_[0].conv_state = std::move(saved_conv);
                     gdn_plans_[0].ssm_state  = std::move(saved_ssm);
                     return true;
                 }
 
-                // 4. 在 Layer 0 于 GPU 运行期间，CPU 完成 Layer 1 PLE 查表 + 剩余 39 层构图并异步提交
                 one_tok[0] = tid;
                 run_llm_plan_range(compiled, next_slots, static_cast<size_t>(ple_step_idx_), plan_.size(),
                                    &one_tok, n_past + s, nt_next, /*can_slice_tail=*/false);
@@ -744,7 +764,7 @@ public:
             }
 
             const int32_t last_tid = cur_tok.item<int32_t>();
-            out_tokens.push_back(last_tid);
+            emit(last_tid);
             return true;
         }
 
@@ -757,8 +777,7 @@ public:
             mx::async_eval(nxt_tok);
 
             const int32_t tid = cur_tok.item<int32_t>();
-            out_tokens.push_back(tid);
-            if (is_stop(tid)) {
+            if (!emit(tid)) {
                 mx::eval(nxt_tok);
                 return true;
             }
@@ -766,7 +785,7 @@ public:
         }
 
         const int32_t last_tid = cur_tok.item<int32_t>();
-        out_tokens.push_back(last_tid);
+        emit(last_tid);
         return true;
     }
 
@@ -4858,12 +4877,13 @@ private:
     }
 
     template <typename StopFn>
-    bool decode_greedy_steps_mtp(const CompiledIR&     compiled,
-                                 int32_t               first_token,
-                                 int                   n_past,
-                                 int                   n_steps,
-                                 const StopFn&         is_stop,
-                                 std::vector<int32_t>& out_tokens) {
+    bool decode_greedy_steps_mtp(const CompiledIR&                   compiled,
+                                 int32_t                             first_token,
+                                 int                                 n_past,
+                                 int                                 n_steps,
+                                 const StopFn&                       is_stop,
+                                 std::vector<int32_t>*               out_tokens,
+                                 const std::function<bool(int32_t)>* on_token) {
         const int hc_d = std::max(1, cfg_.hc_count) * cfg_.n_embd;
         const int d    = cfg_.n_embd;
         const int hv   = cfg_.linear_num_value_heads;
@@ -4872,6 +4892,7 @@ private:
 
         int     cur_n_past = n_past;
         int32_t cur_tok_id = first_token;
+        int     emitted_n  = 0;
 
         // 1. 若尚未用目标 Prefill 预填 MTP（例如 bench_llmoo 从 n_past=0 直接 decode），先走 1 步目标前向完成种子初始化
         if (!mtp_.seeded || mtp_.next_pos != cur_n_past) {
@@ -4899,10 +4920,13 @@ private:
             mx::async_eval({*mtp_.seed_tok, *mtp_.seed_hidden});
             mx::eval(t0_arr);
             const int32_t t0 = t0_arr.item<int32_t>();
-            out_tokens.push_back(t0);
+            if (out_tokens) out_tokens->push_back(t0);
+            emitted_n += 1;
             cur_n_past += 1;
             cur_tok_id = t0;
-            if (static_cast<int>(out_tokens.size()) >= n_steps || is_stop(t0)) {
+            bool stop_now = (emitted_n >= n_steps || is_stop(t0));
+            if (!stop_now && on_token && *on_token && !(*on_token)(t0)) stop_now = true;
+            if (stop_now) {
                 mx::eval({*mtp_.seed_tok, *mtp_.seed_hidden});
                 return true;
             }
@@ -4920,8 +4944,8 @@ private:
         const bool prof_mtp = (std::getenv("LLMOO_PROFILE_MTP") != nullptr);
         double prof_draft_ms = 0.0, prof_verify_ms = 0.0;
         int    prof_rounds   = 0;
-        while (static_cast<int>(out_tokens.size()) < n_steps) {
-            const int remaining = n_steps - static_cast<int>(out_tokens.size());
+        while (emitted_n < n_steps) {
+            const int remaining = n_steps - emitted_n;
             const int k_draft   = std::min(cur_k, remaining - 1);
             if (k_draft <= 0) {
                 std::vector<int32_t> one_tok{cur_tok_id};
@@ -4929,7 +4953,9 @@ private:
                 mx::array nxt = run_llm_greedy_array(compiled, ids_gpu, &one_tok, cur_n_past);
                 mx::eval(nxt);
                 const int32_t tid = nxt.item<int32_t>();
-                out_tokens.push_back(tid);
+                if (out_tokens) out_tokens->push_back(tid);
+                emitted_n += 1;
+                if (!is_stop(tid) && on_token && *on_token) (*on_token)(tid);
                 mtp_.seeded = false;
                 break;
             }
@@ -5033,9 +5059,18 @@ private:
             bool finished = false;
             for (int i = 0; i < keep; ++i) {
                 const int32_t tok = (i < accepted) ? draft_ids[static_cast<size_t>(i)] : bonus;
-                out_tokens.push_back(tok);
+                if (out_tokens) out_tokens->push_back(tok);
+                emitted_n += 1;
                 mtp_stats_.total_emitted += 1;
-                if (is_stop(tok) || static_cast<int>(out_tokens.size()) >= n_steps) {
+                if (is_stop(tok)) {
+                    finished = true;
+                    break;
+                }
+                if (on_token && *on_token && !(*on_token)(tok)) {
+                    finished = true;
+                    break;
+                }
+                if (emitted_n >= n_steps) {
                     finished = true;
                     break;
                 }

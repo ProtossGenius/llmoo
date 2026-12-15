@@ -14,6 +14,8 @@
   - 原生实现 Qwen4 架构全部组件：4 路超连接（Hyper-Connection）、128 分片 N-gram PLE 查表（支持 SSD/PageCache 并发 `pread` 省 ~22 GiB 内存或全内存模式）、Gated DeltaNet 线性注意力（原生 Metal 4 NAX `mx::fast::gated_delta_update`）、QSA 稀疏块索引注意力、256 专家 Top-8 稀疏 MoE + 门控共享专家，以及完整 Tiktoken BPE 分词器。
   - 针对 Apple M5 Max 实现 23 个定制 Metal 融合微内核（含 OTF-RMSNorm 跨层尾融合、Split-K 8-SG HC、向量化 `uchar4` QSA/GDN/MoE 融合核、跨步 Layer-0 与 Layer-4 `mx::async_eval` 异步流水线），单步无 MTP Decode 达 **121.6 tok/s（达到 M5 Max 8-bit `qmv_fast` 物理极限的 96.4%）**，PLE SSD 卸载模式亦达 **119.7 tok/s**（零 SSD 停顿且省 ~22 GiB 内存）。
   - 内置 **Qwen4 MTP（Multi-Token Prediction）投机解码引擎**（`--mtp` / `LLMOO_MTP=1`）：直读 `mtp.layers.0`（仅增 0.85 GiB）、支持跨 token 专家去重批量验证核（`L=2..4`）、O(1) 无损状态回滚（GDN `intermediate_states` / PLE N-gram 历史 / QSA 块缓存）与稀疏 MoE 自适应草案深度 `K_draft=auto[1..3]`，实测 Decode 达 **151.8–157.2 tok/s**。
+- **OpenAI 兼容 HTTP API 服务（`llmoo_server`）**
+  - 复用成熟轻量的 `third_party/cpp-httplib` 子模块，原生提供 `GET /health`、`GET /v1/models`、`POST /v1/chat/completions` 与 `POST /v1/completions`，完整支持 **SSE 实时逐 token 流式输出（`stream: true`）**、ChatML 模板、温度 / `top_p` 采样、停止词与 Qwen4 `--mtp` 投机解码。
 - **开发者与 Agent 指南**
   - 完整算子清单（`LLMOO_OP_LIST` 20 算子）、`cached_var` 编译 Pass、新模型接入步骤、新算子开发流程与 Metal 微内核工程规范详见 [`AGENT.md`](AGENT.md)。
 - **从 0 初始化空模型与端到端训练**
@@ -37,10 +39,12 @@ llmoo/
 │   ├── ir/                     # X-Macro OpList / GraphBuilder DSL / compile_ir Pass / ArchRegistry
 │   ├── backend/                # 统一后端抽象（推理 + 训练 + GGUF/Safetensors 持久化）
 │   ├── model/                  # Model API / GPT-2 BPE 与 Tiktoken BPE Tokenizer
+│   ├── server/                 # OpenAI 兼容 HTTP API 路由（基于 third_party/cpp-httplib）
 │   └── data/                   # MNIST IDX 数据集加载器
 ├── src/
 │   ├── ir/pass.cpp             # cached_var 尺寸推导 + Prefill 尾部单 token 切片 Pass
-│   ├── model/                  # Model 与 Tokenizer 实现
+│   ├── model/                  # Model（含流式 generate_stream）与 Tokenizer 实现
+│   ├── server/openai_api.cpp   # /health, /v1/models, /v1/chat/completions, /v1/completions (SSE)
 │   ├── arch/                   # qwen2.cpp / qwen4.cpp / mnist_mlp.cpp 声明式架构定义
 │   ├── data/mnist_dataset.cpp  # MNIST IDX 解析器
 │   └── backend/
@@ -48,6 +52,7 @@ llmoo/
 │       ├── mlx/                # mlx_backend.cpp + qwen4_ple.hpp (128-shard N-gram PLE)
 │       └── cpu/cpu_backend.cpp
 ├── apps/
+│   ├── llmoo_server.cpp        # OpenAI 兼容 HTTP API 服务可执行文件
 │   ├── verify_qwen.cpp         # Qwen2.5 / Qwen4 数值对齐与端到端生成验证（中英文）
 │   ├── bench_llmoo.cpp         # Prefill / Decode 吞吐基准工具（支持 GGUF 与 Safetensors 目录）
 │   └── train_mnist.cpp         # MNIST 空模型从 0 训练 + GGUF 导出/交叉评测
@@ -60,7 +65,8 @@ llmoo/
 │   └── bench_compare.sh        # llmoo(GGML/MLX) vs llama.cpp 对比脚本
 └── third_party/
     ├── ggml/                   # ggml 子模块
-    └── mlx/                    # 最新上游 ml-explore/mlx 子模块（支持 Metal 4 NAX）
+    ├── mlx/                    # 最新上游 ml-explore/mlx 子模块（支持 Metal 4 NAX）
+    └── cpp-httplib/            # 成熟单头 C++ HTTP/1.1 & SSE 服务库子模块
 ```
 
 ---
@@ -132,7 +138,42 @@ LLMOO_PLE_SSD_OFFLOAD=0 ./build_mlx/bench_llmoo --mtp --drafts 2 --continue ~/.o
 LLMOO_PLE_SSD_OFFLOAD=1 ./build_mlx/bench_llmoo --mtp --continue ~/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp 583 128 3
 ```
 
-### 5. MNIST 手写数字从 0 训练与跨后端评测
+### 5. OpenAI 兼容 HTTP API 服务（`llmoo_server`）
+
+`llmoo_server` 复用成熟稳定的 `cpp-httplib`（`third_party/cpp-httplib`），在 MLX / GGML / CPU 三后端均提供标准 OpenAI 接口（支持任何 OpenAI SDK 客户端直接接入）：
+
+```bash
+# 启动 Qwen2.5-0.5B 服务（GGML 或 MLX 后端均可）
+./build_mlx/llmoo_server --model models/qwen2.5-0.5b-instruct-q8_0.gguf --host 127.0.0.1 --port 8080 --ctx 4096
+
+# 启动 Qwen4 + MTP 投机解码服务（默认 PLE SSD 卸载省 ~22 GiB 内存；设 LLMOO_PLE_SSD_OFFLOAD=0 全内存模式）
+./build_mlx/llmoo_server --model ~/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp --port 8080 --ctx 4096 --mtp
+```
+
+调用示例：
+
+```bash
+# 健康检查与模型列表
+curl http://127.0.0.1:8080/health
+curl http://127.0.0.1:8080/v1/models
+
+# Chat Completions（非流式）
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen","messages":[{"role":"user","content":"用一句话介绍北京。"}],"max_tokens":64,"temperature":0}'
+
+# Chat Completions（SSE 实时流式输出）
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen","messages":[{"role":"user","content":"Count from 1 to 5."}],"max_tokens":32,"stream":true}'
+
+# Text Completions
+curl http://127.0.0.1:8080/v1/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen","prompt":"The capital of France is","max_tokens":32,"temperature":0}'
+```
+
+### 6. MNIST 手写数字从 0 训练与跨后端评测
 
 ```bash
 ./scripts/download_mnist.sh

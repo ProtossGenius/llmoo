@@ -23,8 +23,11 @@ set(LLMOO_BACKEND "GGML" CACHE STRING "llmoo compute backend: GGML | MLX | CPU")
 set_property(CACHE LLMOO_BACKEND PROPERTY STRINGS "GGML" "MLX" "CPU")
 
 option(LLMOO_BUILD_APPS        "Build llmoo CLI tools, benchmarks, and MNIST trainer" ON)
+option(LLMOO_BUILD_SERVER      "Build llmoo OpenAI-compatible HTTP server (via third_party/cpp-httplib)" ON)
 option(LLMOO_BUILD_TESTS       "Build llmoo unit tests" ON)
 option(LLMOO_MLX_USE_SUBMODULE "Build latest MLX from third_party/mlx submodule instead of system MLX" ON)
+
+find_package(Threads REQUIRED)
 
 # ----------------------------------------------------------------------------
 # 1. 后端依赖配置
@@ -115,6 +118,22 @@ if(LLMOO_BUILD_APPS)
     if(LLMOO_BACKEND STREQUAL "GGML")
         target_link_libraries(verify_qwen PRIVATE ggml)
     endif()
+endif()
+
+# ----------------------------------------------------------------------------
+# 3b. OpenAI 兼容 HTTP API 服务（复用 third_party/cpp-httplib）
+# ----------------------------------------------------------------------------
+if(LLMOO_BUILD_SERVER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-httplib/httplib.h")
+    add_library(llmoo_http STATIC src/server/openai_api.cpp)
+    target_include_directories(llmoo_http
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-httplib>
+    )
+    target_link_libraries(llmoo_http PUBLIC llmoo::llmoo Threads::Threads)
+
+    add_executable(llmoo_server apps/llmoo_server.cpp)
+    target_link_libraries(llmoo_server PRIVATE llmoo_http)
 endif()
 
 # ----------------------------------------------------------------------------

@@ -263,4 +263,41 @@ private:
     Storage data_;
 };
 
+// RFC-8259 JSON 字符串转义工具（供 OpenAI HTTP API 与 SSE 序列化复用）
+inline std::string json_escape(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size() + 8);
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (unsigned char c : sv) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20) {
+                    out += "\\u00";
+                    out.push_back(kHex[(c >> 4) & 0x0F]);
+                    out.push_back(kHex[c & 0x0F]);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+inline std::string json_quote(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size() + 10);
+    out.push_back('"');
+    out += json_escape(sv);
+    out.push_back('"');
+    return out;
+}
+
 } // namespace llmoo

@@ -382,10 +382,22 @@ void ByteBpeTokenizer::init(const VocabData& vocab) {
     is_tiktoken_ = false;
     vocab_tokens_ = vocab.tokens;
     tok_to_id_.clear();
+    special_to_id_.clear();
+    special_list_.clear();
     tok_to_id_.reserve(vocab.tokens.size());
     for (size_t i = 0; i < vocab.tokens.size(); ++i) {
-        tok_to_id_[vocab.tokens[i]] = static_cast<int32_t>(i);
+        const std::string& tok = vocab.tokens[i];
+        tok_to_id_[tok] = static_cast<int32_t>(i);
+        const bool is_ctrl = (i < vocab.token_types.size() && vocab.token_types[i] == 3);
+        const bool is_angle_special =
+            (tok.size() >= 4 && tok.compare(0, 2, "<|") == 0 && tok.compare(tok.size() - 2, 2, "|>") == 0);
+        if ((is_ctrl || is_angle_special) && !tok.empty()) {
+            special_to_id_[tok] = static_cast<int32_t>(i);
+            special_list_.push_back(tok);
+        }
     }
+    std::sort(special_list_.begin(), special_list_.end(),
+              [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
 
     merge_ranks_.clear();
     merge_ranks_.reserve(vocab.merges.size());
@@ -522,60 +534,90 @@ std::vector<int32_t> ByteBpeTokenizer::encode(const String& text) const {
 
     if (tok_to_id_.empty()) return ids;
     std::string raw(text.c_str(), text.size());
-    std::vector<std::string> chunks = pretokenize_utf8(raw);
 
-    for (const auto& chunk : chunks) {
-        if (!merge_ranks_.empty()) {
-            std::vector<std::string> syms;
-            syms.reserve(chunk.size());
-            for (unsigned char b : chunk) {
-                syms.push_back(byte_to_unicode_[b]);
-            }
-            while (syms.size() >= 2) {
-                int32_t best_rank = std::numeric_limits<int32_t>::max();
-                size_t  best_idx  = std::numeric_limits<size_t>::max();
-                for (size_t i = 0; i + 1 < syms.size(); ++i) {
-                    std::string pair = syms[i] + " " + syms[i + 1];
-                    auto it = merge_ranks_.find(pair);
-                    if (it != merge_ranks_.end() && it->second < best_rank) {
-                        best_rank = it->second;
-                        best_idx  = i;
-                    }
+    auto encode_plain_gpt2 = [&](const std::string& plain) {
+        if (plain.empty()) return;
+        std::vector<std::string> chunks = pretokenize_utf8(plain);
+        for (const auto& chunk : chunks) {
+            if (!merge_ranks_.empty()) {
+                std::vector<std::string> syms;
+                syms.reserve(chunk.size());
+                for (unsigned char b : chunk) {
+                    syms.push_back(byte_to_unicode_[b]);
                 }
-                if (best_idx == std::numeric_limits<size_t>::max()) break;
-                syms[best_idx] += syms[best_idx + 1];
-                syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
-            }
-            for (const auto& s : syms) {
-                auto it = tok_to_id_.find(s);
-                if (it != tok_to_id_.end()) ids.push_back(it->second);
-            }
-        } else {
-            std::string mapped;
-            mapped.reserve(chunk.size() * 2);
-            for (unsigned char b : chunk) mapped += byte_to_unicode_[b];
-            size_t pos = 0;
-            while (pos < mapped.size()) {
-                int32_t best_id = -1;
-                size_t  best_len = 0;
-                size_t  max_try = std::min<size_t>(48, mapped.size() - pos);
-                for (size_t len = max_try; len >= 1; --len) {
-                    auto it = tok_to_id_.find(mapped.substr(pos, len));
-                    if (it != tok_to_id_.end()) {
-                        best_id  = it->second;
-                        best_len = len;
-                        break;
+                while (syms.size() >= 2) {
+                    int32_t best_rank = std::numeric_limits<int32_t>::max();
+                    size_t  best_idx  = std::numeric_limits<size_t>::max();
+                    for (size_t i = 0; i + 1 < syms.size(); ++i) {
+                        std::string pair = syms[i] + " " + syms[i + 1];
+                        auto it = merge_ranks_.find(pair);
+                        if (it != merge_ranks_.end() && it->second < best_rank) {
+                            best_rank = it->second;
+                            best_idx  = i;
+                        }
                     }
+                    if (best_idx == std::numeric_limits<size_t>::max()) break;
+                    syms[best_idx] += syms[best_idx + 1];
+                    syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
                 }
-                if (best_id >= 0) {
-                    ids.push_back(best_id);
-                    pos += best_len;
-                } else {
-                    pos += 1;
+                for (const auto& s : syms) {
+                    auto it = tok_to_id_.find(s);
+                    if (it != tok_to_id_.end()) ids.push_back(it->second);
+                }
+            } else {
+                std::string mapped;
+                mapped.reserve(chunk.size() * 2);
+                for (unsigned char b : chunk) mapped += byte_to_unicode_[b];
+                size_t pos = 0;
+                while (pos < mapped.size()) {
+                    int32_t best_id = -1;
+                    size_t  best_len = 0;
+                    size_t  max_try = std::min<size_t>(48, mapped.size() - pos);
+                    for (size_t len = max_try; len >= 1; --len) {
+                        auto it = tok_to_id_.find(mapped.substr(pos, len));
+                        if (it != tok_to_id_.end()) {
+                            best_id  = it->second;
+                            best_len = len;
+                            break;
+                        }
+                    }
+                    if (best_id >= 0) {
+                        ids.push_back(best_id);
+                        pos += best_len;
+                    } else {
+                        pos += 1;
+                    }
                 }
             }
         }
+    };
+
+    if (special_list_.empty()) {
+        encode_plain_gpt2(raw);
+        return ids;
     }
+
+    size_t pos = 0;
+    std::string plain_buf;
+    while (pos < raw.size()) {
+        bool matched_special = false;
+        if (raw[pos] == '<') {
+            for (const auto& sp : special_list_) {
+                if (pos + sp.size() <= raw.size() && raw.compare(pos, sp.size(), sp) == 0) {
+                    encode_plain_gpt2(plain_buf);
+                    plain_buf.clear();
+                    ids.push_back(special_to_id_.at(sp));
+                    pos += sp.size();
+                    matched_special = true;
+                    break;
+                }
+            }
+        }
+        if (!matched_special) {
+            plain_buf.push_back(raw[pos++]);
+        }
+    }
+    encode_plain_gpt2(plain_buf);
     return ids;
 }
 

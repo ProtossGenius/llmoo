@@ -182,6 +182,242 @@ void Model::generate(const String& prompt, String& output, std::vector<int32_t>*
     }
 }
 
+namespace {
+
+// 返回字符串末尾不完整 UTF-8 序列的长度（0 表示完整）
+size_t incomplete_utf8_tail(const std::string& s) {
+    if (s.empty()) return 0;
+    const size_t n = s.size();
+    size_t i = n;
+    while (i > 0 && (static_cast<unsigned char>(s[i - 1]) & 0xC0) == 0x80) {
+        --i;
+        if (n - i >= 4) return 0;
+    }
+    if (i == 0) return 0;
+    unsigned char lead = static_cast<unsigned char>(s[i - 1]);
+    size_t expected = 1;
+    if ((lead & 0x80) == 0x00)      expected = 1;
+    else if ((lead & 0xE0) == 0xC0) expected = 2;
+    else if ((lead & 0xF0) == 0xE0) expected = 3;
+    else if ((lead & 0xF8) == 0xF0) expected = 4;
+    else return 0;
+    size_t have = n - (i - 1);
+    return (have < expected) ? have : 0;
+}
+
+int32_t sample_logits_top_p(const std::vector<float>& logits,
+                            float                     temperature,
+                            float                     top_p,
+                            std::mt19937_64&          rng) {
+    if (logits.empty()) return 0;
+    if (temperature <= 1e-6f) {
+        return static_cast<int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    }
+    const float inv_t = 1.0f / temperature;
+    float max_l = logits[0];
+    for (float v : logits) if (v > max_l) max_l = v;
+
+    // 先过滤高概率候选，避免每次全词表排序 (248K) 拖慢速度
+    std::vector<std::pair<float, int32_t>> cand;
+    cand.reserve(256);
+    double sum_all = 0.0;
+    for (size_t i = 0; i < logits.size(); ++i) {
+        float scaled = (logits[i] - max_l) * inv_t;
+        if (scaled > -18.0f) {
+            float p = std::exp(scaled);
+            sum_all += p;
+            cand.emplace_back(p, static_cast<int32_t>(i));
+        }
+    }
+    if (cand.empty()) {
+        return static_cast<int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    }
+    if (top_p > 0.0f && top_p < 1.0f && cand.size() > 1) {
+        std::sort(cand.begin(), cand.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        double cut_sum = 0.0;
+        const double threshold = sum_all * static_cast<double>(top_p);
+        size_t keep = 0;
+        for (; keep < cand.size(); ++keep) {
+            cut_sum += cand[keep].first;
+            if (cut_sum >= threshold) {
+                ++keep;
+                break;
+            }
+        }
+        cand.resize(std::max<size_t>(1, keep));
+        sum_all = cut_sum;
+    }
+    std::uniform_real_distribution<double> dist(0.0, sum_all);
+    double r = dist(rng);
+    double acc = 0.0;
+    for (const auto& [p, id] : cand) {
+        acc += p;
+        if (acc >= r) return id;
+    }
+    return cand.back().second;
+}
+
+} // namespace
+
+GenerateStats Model::generate_stream(const String&              prompt,
+                                     const GenerateOptions&     opts,
+                                     const TokenStreamCallback& on_token) {
+    GenerateStats stats;
+    backend_->reset_caches();
+
+    std::vector<int32_t> prompt_ids = encode(prompt);
+    if (prompt_ids.empty()) return stats;
+    if (static_cast<int>(prompt_ids.size()) >= cfg_.n_ctx) {
+        prompt_ids.resize(static_cast<size_t>(std::max(1, cfg_.n_ctx - 1)));
+    }
+    stats.prompt_tokens = static_cast<int>(prompt_ids.size());
+
+    auto is_stop_id = [&](int32_t tid) {
+        if (tid == cfg_.eos_id || tid == cfg_.bos_id) return true;
+        return std::find(cfg_.eos_ids.begin(), cfg_.eos_ids.end(), tid) != cfg_.eos_ids.end();
+    };
+
+    size_t max_stop_len = 0;
+    for (const auto& s : opts.stop_sequences) {
+        if (!s.empty()) max_stop_len = std::max(max_stop_len, s.size());
+    }
+
+    std::string pending;
+    bool stopped_by_seq = false;
+    bool aborted        = false;
+
+    auto emit_piece = [&](int32_t tid) -> bool {
+        stats.completion_tokens += 1;
+        String piece = decode_token(tid);
+        pending.append(piece.c_str(), piece.size());
+
+        // 停止词匹配
+        for (const auto& st : opts.stop_sequences) {
+            if (st.empty()) continue;
+            size_t pos = pending.find(st);
+            if (pos != std::string::npos) {
+                std::string head = pending.substr(0, pos);
+                pending.clear();
+                stopped_by_seq = true;
+                if (!head.empty() && on_token) on_token(head, tid);
+                return false;
+            }
+        }
+
+        // 保留尾部可能匹配停止词的后缀 + 末尾不完整 UTF-8 字节
+        const size_t hold_stop = (max_stop_len > 1) ? (max_stop_len - 1) : 0;
+        const size_t safe_len  = (pending.size() > hold_stop) ? (pending.size() - hold_stop) : 0;
+        if (safe_len > 0) {
+            std::string prefix = pending.substr(0, safe_len);
+            size_t tail = incomplete_utf8_tail(prefix);
+            size_t emit_n = (safe_len > tail) ? (safe_len - tail) : 0;
+            if (emit_n > 0) {
+                std::string chunk = pending.substr(0, emit_n);
+                pending.erase(0, emit_n);
+                if (on_token && !on_token(chunk, tid)) {
+                    aborted = true;
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    auto flush_pending = [&]() {
+        if (!pending.empty() && !aborted && on_token) {
+            on_token(pending, -1);
+        }
+        pending.clear();
+    };
+
+    const int n_past  = static_cast<int>(prompt_ids.size());
+    const int max_new = std::min(std::max(0, opts.max_new_tokens), std::max(0, cfg_.n_ctx - n_past));
+    if (max_new <= 0) {
+        stats.finish_reason = "length";
+        return stats;
+    }
+
+    if (opts.temperature <= 0.0f) {
+        int32_t first_tok = 0;
+        auto t0 = std::chrono::steady_clock::now();
+        if (!backend_->execute_greedy(compiled_, prompt_ids, 0, first_tok)) {
+            return stats;
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        if (is_stop_id(first_tok)) {
+            stats.finish_reason = "stop";
+            return stats;
+        }
+
+        bool stopped_by_eos = false;
+        auto td0 = std::chrono::steady_clock::now();
+        if (emit_piece(first_tok) && max_new > 1) {
+            const int remaining = max_new - 1;
+            backend_->decode_greedy_steps_stream(
+                compiled_, first_tok, n_past, remaining,
+                cfg_.eos_id, cfg_.bos_id, /*stop_on_eos=*/true,
+                [&](int32_t tid) -> bool {
+                    if (is_stop_id(tid)) {
+                        stopped_by_eos = true;
+                        return false;
+                    }
+                    return emit_piece(tid);
+                });
+        }
+        auto td1 = std::chrono::steady_clock::now();
+        stats.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+        flush_pending();
+
+        if (stopped_by_eos || stopped_by_seq || stats.completion_tokens < max_new) {
+            stats.finish_reason = "stop";
+        } else {
+            stats.finish_reason = "length";
+        }
+        return stats;
+    }
+
+    // 温度 + top-p 采样流式生成
+    std::mt19937_64 rng(opts.seed != 0 ? opts.seed : std::random_device{}());
+    std::vector<float> logits;
+    auto t0 = std::chrono::steady_clock::now();
+    if (!backend_->execute(compiled_, prompt_ids, 0, logits)) {
+        return stats;
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    int32_t next_id = sample_logits_top_p(logits, opts.temperature, opts.top_p, rng);
+    bool stopped_by_eos = false;
+    int cur_past = n_past;
+
+    auto td0 = std::chrono::steady_clock::now();
+    for (int step = 0; step < max_new; ++step) {
+        if (is_stop_id(next_id)) {
+            stopped_by_eos = true;
+            break;
+        }
+        if (!emit_piece(next_id)) break;
+        if (step + 1 >= max_new || cur_past >= cfg_.n_ctx) break;
+        std::vector<int32_t> one{next_id};
+        if (!backend_->execute(compiled_, one, cur_past, logits)) break;
+        cur_past += 1;
+        next_id = sample_logits_top_p(logits, opts.temperature, opts.top_p, rng);
+    }
+    auto td1 = std::chrono::steady_clock::now();
+    stats.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+    flush_pending();
+
+    if (stopped_by_eos || stopped_by_seq || stats.completion_tokens < max_new) {
+        stats.finish_reason = "stop";
+    } else {
+        stats.finish_reason = "length";
+    }
+    return stats;
+}
+
 bool Model::forward_batch(const std::vector<float>& inputs, int batch_size, std::vector<float>& out_logits) {
     return backend_->forward_batch(compiled_, inputs, batch_size, out_logits);
 }
