@@ -276,6 +276,13 @@ public:
     void op_CACHE_SET(const OpNode&, ExecCtx&) {}
     void op_GQA_ATTENTION(const OpNode&, ExecCtx&) {}
     void op_SWIGLU(const OpNode&, ExecCtx&) {}
+    void op_HC_EXPAND(const OpNode&, ExecCtx&) {}
+    void op_HC_PRE_MIX(const OpNode&, ExecCtx&) {}
+    void op_HC_INJECT(const OpNode&, ExecCtx&) {}
+    void op_PLE_LAYER(const OpNode&, ExecCtx&) {}
+    void op_GATED_DELTANET(const OpNode&, ExecCtx&) {}
+    void op_QSA_ATTENTION(const OpNode&, ExecCtx&) {}
+    void op_SPARSE_MOE(const OpNode&, ExecCtx&) {}
 
     void op_LINEAR(const OpNode& node, ExecCtx& c) {
         const auto& x = c.slots.at(node.in0);

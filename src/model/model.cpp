@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <numeric>
 #include <random>
 
@@ -19,7 +20,11 @@ bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
     if (!backend_->load_gguf(gguf_path, max_ctx, cfg_, vocab_, weight_shapes)) {
         return false;
     }
-    tokenizer_.init(vocab_);
+    if (std::filesystem::is_directory(gguf_path) && tokenizer_.load_tiktoken(gguf_path)) {
+        // 已直接加载目录内的 tiktoken.model（如 Qwen4）
+    } else {
+        tokenizer_.init(vocab_);
+    }
 
     ModelIR ir;
     if (!custom_ir.ops.empty()) {
@@ -115,6 +120,11 @@ void Model::generate(const String& prompt, String& output, std::vector<int32_t>*
     std::vector<int32_t> prompt_ids = encode(prompt);
     if (prompt_ids.empty()) return;
 
+    auto is_stop_id = [&](int32_t tid) {
+        if (tid == cfg_.eos_id || tid == cfg_.bos_id) return true;
+        return std::find(cfg_.eos_ids.begin(), cfg_.eos_ids.end(), tid) != cfg_.eos_ids.end();
+    };
+
     int     n_past  = static_cast<int>(prompt_ids.size());
     int32_t next_id = 0;
     if (temperature_ <= 0.0f) {
@@ -122,7 +132,7 @@ void Model::generate(const String& prompt, String& output, std::vector<int32_t>*
             std::fprintf(stderr, "[llmoo] Prefill failed\n");
             return;
         }
-        if (max_new_tokens_ <= 0 || next_id == cfg_.eos_id || next_id == cfg_.bos_id) return;
+        if (max_new_tokens_ <= 0 || is_stop_id(next_id)) return;
 
         auto emit_tok = [&](int32_t tid) {
             if (out_tokens) out_tokens->push_back(tid);
@@ -137,7 +147,7 @@ void Model::generate(const String& prompt, String& output, std::vector<int32_t>*
             if (backend_->decode_greedy_steps(compiled_, next_id, n_past, remaining,
                                               cfg_.eos_id, cfg_.bos_id, /*stop_on_eos=*/true, rest)) {
                 for (int32_t tid : rest) {
-                    if (tid == cfg_.eos_id || tid == cfg_.bos_id) break;
+                    if (is_stop_id(tid)) break;
                     emit_tok(tid);
                 }
             }

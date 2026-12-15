@@ -20,7 +20,7 @@ build: config
 
 build-mlx:
 	@if [ ! -f $(BUILD_MLX_DIR)/build.ninja ]; then \
-	    cmake -B $(BUILD_MLX_DIR) $(CMAKE_FLAGS) -DLLMOO_BACKEND=MLX -DCMAKE_PREFIX_PATH=/opt/homebrew; \
+	    cmake -B $(BUILD_MLX_DIR) $(CMAKE_FLAGS) -DLLMOO_BACKEND=MLX -DLLMOO_MLX_USE_SUBMODULE=ON; \
 	fi
 	ninja -C $(BUILD_MLX_DIR)
 

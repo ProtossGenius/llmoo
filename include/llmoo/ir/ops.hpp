@@ -22,7 +22,14 @@ namespace llmoo {
     X(RELU)              \
     X(GELU)              \
     X(SILU)              \
-    X(RESIDUAL_ADD)
+    X(RESIDUAL_ADD)      \
+    X(HC_EXPAND)         \
+    X(HC_PRE_MIX)        \
+    X(HC_INJECT)         \
+    X(PLE_LAYER)         \
+    X(GATED_DELTANET)    \
+    X(QSA_ATTENTION)     \
+    X(SPARSE_MOE)
 
 enum class OpType : uint8_t {
 #define LLMOO_ENUM_ITEM(NAME) NAME,
@@ -62,14 +69,16 @@ struct CachedVarDecl {
 };
 
 struct OpNode {
-    OpType      op;
-    int         layer_idx = -1;
-    std::string in0;
-    std::string in1;
-    std::string in2;
-    std::string out;
-    std::string weight; // LINEAR/RMS_NORM/EMBEDDING 权重名；CACHE_* 对应 cached_var 名称
-    std::string bias;
+    OpType                   op;
+    int                      layer_idx = -1;
+    std::string              in0;
+    std::string              in1;
+    std::string              in2;
+    std::string              out;
+    std::string              weight;     // LINEAR/RMS_NORM/EMBEDDING 权重名；CACHE_* 对应 cached_var 名；复合算子对应模块前缀
+    std::string              bias;
+    std::string              out2;       // 多输出算子第二输出槽位（如 HC_PRE_MIX 的 injection_weights）
+    std::vector<std::string> cache_refs; // 复合有状态算子绑定的 cached_var 名称列表（由 compile_ir 自动解析尺寸）
 };
 
 template <typename Handler, typename ExecCtx>

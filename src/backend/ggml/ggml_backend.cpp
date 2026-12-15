@@ -309,7 +309,12 @@ public:
         for (const auto& spec : compiled.caches) {
             CacheBank bank;
             bank.spec  = spec;
-            bank.dtype = (spec.dtype == DType::F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+            switch (spec.dtype) {
+                case DType::F16:  bank.dtype = GGML_TYPE_F16;  break;
+                case DType::BF16: bank.dtype = GGML_TYPE_BF16; break;
+                case DType::I64:  bank.dtype = GGML_TYPE_I64;  break;
+                default:          bank.dtype = GGML_TYPE_F32;  break;
+            }
             bank.layers.resize(static_cast<size_t>(spec.n_layers));
             for (int l = 0; l < spec.n_layers; ++l) {
                 bank.layers[static_cast<size_t>(l)] =
@@ -655,6 +660,52 @@ public:
 
     void op_RESIDUAL_ADD(const OpNode& node, ExecCtx& c) {
         c.slots[node.out] = ggml_add(c.ctx, c.slots[node.in0], c.slots[node.in1]);
+    }
+
+    void op_HC_EXPAND(const OpNode& node, ExecCtx& c) {
+        // 将 [D, L] 沿特征维重复 hc_count 次为 [D * hc_count, L]
+        ggml_tensor* x = c.slots.at(node.in0);
+        const int hc = std::max(1, cfg_.hc_count);
+        ggml_tensor* cur = x;
+        for (int i = 1; i < hc; ++i) {
+            cur = ggml_concat(c.ctx, cur, x, 0);
+        }
+        c.slots[node.out] = cur;
+    }
+
+    void op_HC_PRE_MIX(const OpNode& node, ExecCtx& c) {
+        std::fprintf(stderr, "[llmoo/ggml] HC_PRE_MIX (%s) is currently implemented on the MLX backend\n",
+                     node.weight.c_str());
+        c.slots[node.out] = c.slots.at(node.in0);
+        if (!node.out2.empty()) c.slots[node.out2] = c.slots.at(node.in0);
+    }
+
+    void op_HC_INJECT(const OpNode& node, ExecCtx& c) {
+        c.slots[node.out] = c.slots.at(node.in0);
+    }
+
+    void op_PLE_LAYER(const OpNode& node, ExecCtx& c) {
+        std::fprintf(stderr, "[llmoo/ggml] PLE_LAYER (%s) is currently implemented on the MLX backend\n",
+                     node.weight.c_str());
+        c.slots[node.out] = c.slots.at(node.in0);
+    }
+
+    void op_GATED_DELTANET(const OpNode& node, ExecCtx& c) {
+        std::fprintf(stderr, "[llmoo/ggml] GATED_DELTANET (%s) is currently implemented on the MLX backend\n",
+                     node.weight.c_str());
+        c.slots[node.out] = c.slots.at(node.in0);
+    }
+
+    void op_QSA_ATTENTION(const OpNode& node, ExecCtx& c) {
+        std::fprintf(stderr, "[llmoo/ggml] QSA_ATTENTION (%s) is currently implemented on the MLX backend\n",
+                     node.weight.c_str());
+        c.slots[node.out] = c.slots.at(node.in0);
+    }
+
+    void op_SPARSE_MOE(const OpNode& node, ExecCtx& c) {
+        std::fprintf(stderr, "[llmoo/ggml] SPARSE_MOE (%s) is currently implemented on the MLX backend\n",
+                     node.weight.c_str());
+        c.slots[node.out] = c.slots.at(node.in0);
     }
 
 private:

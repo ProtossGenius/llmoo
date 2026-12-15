@@ -137,10 +137,85 @@ static void test_undeclared_cache_rejected() {
     std::printf("[PASS] test_undeclared_cache_rejected (%s)\n", err.c_str());
 }
 
+static void test_qwen4_moe_ir_and_tiktoken() {
+    llmoo::ModelConfig cfg;
+    cfg.arch                         = "qwen4_moe";
+    cfg.n_embd                       = 2048;
+    cfg.n_layer                      = 40;
+    cfg.n_head                       = 16;
+    cfg.n_head_kv                    = 2;
+    cfg.head_dim                     = 256;
+    cfg.n_vocab                      = 248320;
+    cfg.n_ctx                        = 1024;
+    cfg.full_attention_interval      = 4;
+    cfg.linear_conv_kernel_dim       = 4;
+    cfg.linear_num_key_heads         = 16;
+    cfg.linear_key_head_dim          = 128;
+    cfg.linear_num_value_heads       = 32;
+    cfg.linear_value_head_dim        = 128;
+    cfg.indexer_budget               = 2048;
+    cfg.indexer_compress_ratio       = 4;
+    cfg.indexer_head_dim             = 128;
+    cfg.indexer_n_heads              = 4;
+    cfg.indexer_kv_heads             = 1;
+    cfg.hc_count                     = 4;
+    cfg.hc_lowrank                   = 256;
+    cfg.num_experts                  = 256;
+    cfg.num_experts_per_tok          = 8;
+    cfg.moe_intermediate_size        = 512;
+    cfg.shared_expert_intermediate_size = 512;
+    cfg.ple_layer_ids                = {2};
+    cfg.ple_embed_dim                = 2048;
+    cfg.ple_conv_kernel_size         = 4;
+    cfg.ngram_size                   = 3;
+
+    llmoo::ModelIR ir;
+    LLMOO_CHECK(llmoo::ArchRegistry::instance().build("qwen4_moe", cfg, ir));
+
+    llmoo::TensorShapeMap shapes;
+    shapes["language_model.model.embed_tokens.weight"] = {{2048, 248320}};
+    shapes["language_model.lm_head.weight"]            = {{2048, 248320}};
+
+    llmoo::CompiledIR compiled;
+    std::string err;
+    LLMOO_CHECK(llmoo::compile_ir(ir, cfg, shapes, compiled, &err));
+    LLMOO_CHECK(compiled.caches.size() == 7);
+
+    const auto* kc   = compiled.find_cache("k_cache");
+    const auto* ssm  = compiled.find_cache("ssm_state");
+    const auto* conv = compiled.find_cache("ssm_conv");
+    const auto* plec = compiled.find_cache("ple_conv");
+    LLMOO_CHECK(kc && ssm && conv && plec);
+    LLMOO_CHECK(kc->length == 1024 && kc->feature_dim == 512 && kc->dtype == llmoo::DType::BF16);
+    LLMOO_CHECK(ssm->length == 1 && ssm->feature_dim == 32 * 128 * 128 && ssm->dtype == llmoo::DType::F32);
+    LLMOO_CHECK(conv->length == 3 && conv->feature_dim == 8192);
+    LLMOO_CHECK(plec->length == 9 && plec->feature_dim == 8192);
+    LLMOO_CHECK(compiled.prefill_last_token_slice_op > 0);
+    std::printf("[PASS] test_qwen4_moe_ir_and_tiktoken (caches=%zu, slice_op=%d)\n",
+                compiled.caches.size(), compiled.prefill_last_token_slice_op);
+
+    // 若本机存在 Qwen4 tiktoken.model，同时校验与官方 tiktoken 逐 token 精确一致
+    const std::string q4_dir = "/Users/suremoon/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp";
+    llmoo::ByteBpeTokenizer tok;
+    if (tok.load_tiktoken(q4_dir)) {
+        auto ids_en = tok.encode(llmoo::String("The capital of France is"));
+        auto ids_zh = tok.encode(llmoo::String("你好，请介绍一下北京"));
+        auto ids_sp = tok.encode(llmoo::String("<|im_start|>user\nHi<|im_end|>\n"));
+        const std::vector<int32_t> exp_en = {760, 6511, 314, 9338, 369};
+        const std::vector<int32_t> exp_zh = {109266, 3709, 96220, 113552, 98116};
+        const std::vector<int32_t> exp_sp = {248045, 846, 198, 12675, 248046, 198};
+        LLMOO_CHECK(ids_en == exp_en);
+        LLMOO_CHECK(ids_zh == exp_zh);
+        LLMOO_CHECK(ids_sp == exp_sp);
+        std::printf("[PASS] test_qwen4_tiktoken_exact_parity (EN + ZH + Special tokens 100%% match)\n");
+    }
+}
+
 int main() {
     test_qwen2_kv_cache_resolution();
     test_generic_non_kv_caches();
     test_undeclared_cache_rejected();
+    test_qwen4_moe_ir_and_tiktoken();
     std::printf("All IR pass tests passed!\n");
     return 0;
 }

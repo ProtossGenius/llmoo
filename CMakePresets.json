@@ -19,7 +19,7 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "LLMOO_BACKEND": "MLX",
-        "CMAKE_PREFIX_PATH": "/opt/homebrew"
+        "LLMOO_MLX_USE_SUBMODULE": "ON"
       }
     },
     {

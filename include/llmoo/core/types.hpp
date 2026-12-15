@@ -12,20 +12,26 @@ namespace llmoo {
 enum class DType : uint8_t {
     F32,
     F16,
+    BF16,
+    I64,
 };
 
 constexpr size_t dtype_size_bytes(DType dtype) noexcept {
     switch (dtype) {
-        case DType::F32: return 4;
-        case DType::F16: return 2;
+        case DType::F32:  return 4;
+        case DType::F16:  return 2;
+        case DType::BF16: return 2;
+        case DType::I64:  return 8;
     }
     return 4;
 }
 
 constexpr const char* dtype_name(DType dtype) noexcept {
     switch (dtype) {
-        case DType::F32: return "F32";
-        case DType::F16: return "F16";
+        case DType::F32:  return "F32";
+        case DType::F16:  return "F16";
+        case DType::BF16: return "BF16";
+        case DType::I64:  return "I64";
     }
     return "UNKNOWN";
 }
@@ -90,6 +96,41 @@ struct ModelConfig {
     float       rope_base = 1000000.0f;
     int         bos_id    = 151643;
     int         eos_id    = 151645;
+    std::vector<int> eos_ids;
+
+    // 混合架构 / Qwen4 (Gated DeltaNet + QSA + Hyper-Connection + PLE + Sparse MoE) 扩展配置
+    int                      head_dim                        = 0;     // 显式 head_dim（0 => n_embd / n_head）
+    float                    partial_rotary_factor           = 1.0f;  // Qwen4 = 0.25 (64/256)
+    int                      full_attention_interval         = 0;     // Qwen4 = 4
+    std::vector<std::string> layer_types;                             // "linear_attention" | "full_attention"
+    int                      linear_conv_kernel_dim          = 4;
+    int                      linear_num_key_heads            = 0;
+    int                      linear_key_head_dim             = 0;
+    int                      linear_num_value_heads          = 0;
+    int                      linear_value_head_dim           = 0;
+    int                      indexer_budget                  = 0;     // QSA 稀疏预算（2048）
+    int                      indexer_compress_ratio          = 4;     // QSA 压缩块大小（4）
+    int                      indexer_head_dim                = 0;     // 128
+    int                      indexer_n_heads                 = 0;     // 4
+    int                      indexer_kv_heads                = 0;     // 1
+    int                      hc_count                        = 1;     // Hyper-Connection 流数（4）
+    int                      hc_lowrank                      = 0;     // 256
+    int                      num_experts                     = 0;     // 256
+    int                      num_experts_per_tok             = 0;     // 8
+    int                      moe_intermediate_size           = 0;     // 512
+    int                      shared_expert_intermediate_size = 0;     // 512
+    bool                     norm_topk_prob                  = true;
+    std::vector<int>         ple_layer_ids;                           // 1-indexed，如 [2] => layer_idx=1
+    int                      ple_embed_dim                   = 0;     // 2048
+    int                      ple_conv_kernel_size            = 4;
+    int                      ngram_size                      = 3;
+    int                      heads_per_ngram                 = 8;
+    int                      ngram_vocab_size_base           = 10000000;
+    int                      make_ngram_vocab_size_divisible_by = 512;
+    int                      split_ngram_parts               = 128;
+    int                      ple_seed                        = 1234;
+    bool                     tie_word_embeddings             = false;
+    std::string              output_gate_type                = "sigmoid";
 };
 
 struct VocabData {

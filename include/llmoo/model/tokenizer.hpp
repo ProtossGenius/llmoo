@@ -10,22 +10,34 @@
 
 namespace llmoo {
 
-// 兼容 Qwen2 / GPT-2 byte-level BPE 的编码/解码器（完整支持 ASCII、标点与 UTF-8 中文）
+// 兼容两类主流字节级 BPE 词表：
+// 1. GGUF GPT-2 byte-level BPE（Qwen2 / Llama 等，使用 vocab.tokens + vocab.merges）
+// 2. Tiktoken 原生字节 BPE（Qwen4 / Qwen3.8 等，使用 tiktoken.model + tokenizer_config.json）
 class ByteBpeTokenizer {
 public:
     void init(const VocabData& vocab);
+    bool load_tiktoken(const std::string& model_dir);
 
     std::vector<int32_t> encode(const String& text) const;
     String               decode_token(int32_t token_id) const;
 
-    bool empty() const noexcept { return vocab_tokens_.empty(); }
+    bool empty() const noexcept { return vocab_tokens_.empty() && tiktoken_id_to_bytes_.empty(); }
 
 private:
-    std::vector<std::string>                         vocab_tokens_;
-    std::unordered_map<std::string, int32_t>         tok_to_id_;
-    std::unordered_map<std::string, int32_t>         merge_ranks_;
-    std::array<std::string, 256>                     byte_to_unicode_;
-    std::unordered_map<std::string, uint8_t>         unicode_to_byte_;
+    bool is_tiktoken_ = false;
+
+    // GPT-2 / GGUF 模式
+    std::vector<std::string>                 vocab_tokens_;
+    std::unordered_map<std::string, int32_t> tok_to_id_;
+    std::unordered_map<std::string, int32_t> merge_ranks_;
+    std::array<std::string, 256>             byte_to_unicode_;
+    std::unordered_map<std::string, uint8_t> unicode_to_byte_;
+
+    // Tiktoken 模式（直接存储原始字节序列与 rank/ID）
+    std::vector<std::string>                 tiktoken_id_to_bytes_;
+    std::unordered_map<std::string, int32_t> tiktoken_bytes_to_rank_;
+    std::unordered_map<std::string, int32_t> special_to_id_;
+    std::vector<std::string>                 special_list_; // 按长度降序便于贪心匹配
 };
 
 } // namespace llmoo

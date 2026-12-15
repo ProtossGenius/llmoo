@@ -232,7 +232,7 @@ int main(int argc, char* argv[]) {
                 model.compiled_ir().caches.size(),
                 static_cast<double>(model.compiled_ir().total_cache_bytes) / (1024.0 * 1024.0));
     for (const auto& c : model.compiled_ir().caches) {
-        std::printf("  - %-10s mode=%-6s dtype=%-3s layers=%d dim=%d len=%d (%.2f MB)\n",
+        std::printf("  - %-13s mode=%-6s dtype=%-4s layers=%d dim=%d len=%d (%.2f MB)\n",
                     c.name.c_str(), llmoo::cache_mode_name(c.mode), llmoo::dtype_name(c.dtype),
                     c.n_layers, c.feature_dim, c.length,
                     static_cast<double>(c.total_bytes) / (1024.0 * 1024.0));

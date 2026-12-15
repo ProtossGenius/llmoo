@@ -1,4 +1,17 @@
 cmake_minimum_required(VERSION 3.20)
+
+# 与 third_party/mlx 对齐 macOS 部署目标版本，消除静态库链接版本差异警告
+if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    execute_process(
+        COMMAND sw_vers -productVersion
+        OUTPUT_VARIABLE _LLMOO_MACOS_VER
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+    if(_LLMOO_MACOS_VER)
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "${_LLMOO_MACOS_VER}" CACHE STRING "macOS deployment target")
+    endif()
+endif()
+
 project(llmoo VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -9,8 +22,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(LLMOO_BACKEND "GGML" CACHE STRING "llmoo compute backend: GGML | MLX | CPU")
 set_property(CACHE LLMOO_BACKEND PROPERTY STRINGS "GGML" "MLX" "CPU")
 
-option(LLMOO_BUILD_APPS  "Build llmoo CLI tools, benchmarks, and MNIST trainer" ON)
-option(LLMOO_BUILD_TESTS "Build llmoo unit tests" ON)
+option(LLMOO_BUILD_APPS        "Build llmoo CLI tools, benchmarks, and MNIST trainer" ON)
+option(LLMOO_BUILD_TESTS       "Build llmoo unit tests" ON)
+option(LLMOO_MLX_USE_SUBMODULE "Build latest MLX from third_party/mlx submodule instead of system MLX" ON)
 
 # ----------------------------------------------------------------------------
 # 1. 后端依赖配置
@@ -25,7 +39,19 @@ if(LLMOO_BACKEND STREQUAL "GGML")
     list(APPEND LLMOO_BACKEND_SOURCES src/backend/ggml/ggml_backend.cpp)
     set(LLMOO_BACKEND_MACRO LLMOO_BACKEND_GGML)
 elseif(LLMOO_BACKEND STREQUAL "MLX")
-    find_package(MLX REQUIRED)
+    if(LLMOO_MLX_USE_SUBMODULE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mlx/CMakeLists.txt")
+        set(MLX_BUILD_TESTS           OFF CACHE BOOL "" FORCE)
+        set(MLX_BUILD_EXAMPLES        OFF CACHE BOOL "" FORCE)
+        set(MLX_BUILD_BENCHMARKS      OFF CACHE BOOL "" FORCE)
+        set(MLX_BUILD_PYTHON_BINDINGS OFF CACHE BOOL "" FORCE)
+        set(MLX_BUILD_GGUF            ON  CACHE BOOL "" FORCE)
+        set(MLX_BUILD_SAFETENSORS     ON  CACHE BOOL "" FORCE)
+        add_subdirectory(third_party/mlx)
+        set(LLMOO_MLX_TARGET mlx)
+    else()
+        find_package(MLX REQUIRED)
+        set(LLMOO_MLX_TARGET "")
+    endif()
     list(APPEND LLMOO_BACKEND_SOURCES src/backend/mlx/mlx_backend.cpp)
     set(LLMOO_BACKEND_MACRO LLMOO_BACKEND_MLX)
 elseif(LLMOO_BACKEND STREQUAL "CPU")
@@ -51,6 +77,7 @@ add_library(llmoo::llmoo ALIAS llmoo)
 target_sources(llmoo
     INTERFACE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/arch/qwen2.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/arch/qwen4.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/arch/mnist_mlp.cpp
 )
 
@@ -65,8 +92,12 @@ target_compile_definitions(llmoo PUBLIC ${LLMOO_BACKEND_MACRO})
 if(LLMOO_BACKEND STREQUAL "GGML")
     target_link_libraries(llmoo PUBLIC ggml)
 elseif(LLMOO_BACKEND STREQUAL "MLX")
-    target_include_directories(llmoo PRIVATE ${MLX_INCLUDE_DIRS})
-    target_link_libraries(llmoo PUBLIC ${MLX_LIBRARIES})
+    if(LLMOO_MLX_TARGET)
+        target_link_libraries(llmoo PUBLIC ${LLMOO_MLX_TARGET})
+    else()
+        target_include_directories(llmoo PRIVATE ${MLX_INCLUDE_DIRS})
+        target_link_libraries(llmoo PUBLIC ${MLX_LIBRARIES})
+    endif()
 endif()
 
 # ----------------------------------------------------------------------------

@@ -1,6 +1,10 @@
 #include "llmoo/model/tokenizer.hpp"
+#include "llmoo/core/json.hpp"
 #include <algorithm>
+#include <cctype>
 #include <climits>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <utility>
 
@@ -36,7 +40,266 @@ size_t utf8_char_len(unsigned char lead) {
     return 1;
 }
 
-// 轻量预分词器：与 GPT-2/Qwen2 常见规则一致（拆出前导空格+词、数字、标点与非 ASCII 字符块）
+uint32_t decode_utf8_cp(const std::string& s, size_t pos, size_t& out_len) {
+    unsigned char c0 = static_cast<unsigned char>(s[pos]);
+    out_len = utf8_char_len(c0);
+    if (pos + out_len > s.size()) {
+        out_len = 1;
+        return c0;
+    }
+    if (out_len == 1) return c0;
+    if (out_len == 2) return ((c0 & 0x1F) << 6) | (static_cast<unsigned char>(s[pos + 1]) & 0x3F);
+    if (out_len == 3) {
+        return ((c0 & 0x0F) << 12) |
+               ((static_cast<unsigned char>(s[pos + 1]) & 0x3F) << 6) |
+               (static_cast<unsigned char>(s[pos + 2]) & 0x3F);
+    }
+    return ((c0 & 0x07) << 18) |
+           ((static_cast<unsigned char>(s[pos + 1]) & 0x3F) << 12) |
+           ((static_cast<unsigned char>(s[pos + 2]) & 0x3F) << 6) |
+           (static_cast<unsigned char>(s[pos + 3]) & 0x3F);
+}
+
+// 轻量 Unicode 类别判定（精确覆盖 ASCII、拉丁扩展、CJK 统一表意文字、中日韩标点与空白）
+bool is_unicode_space(uint32_t cp) {
+    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f' || cp == '\v' ||
+           cp == 0x00A0 || cp == 0x3000 || (cp >= 0x2000 && cp <= 0x200A);
+}
+
+bool is_unicode_digit(uint32_t cp) {
+    return (cp >= '0' && cp <= '9') || (cp >= 0xFF10 && cp <= 0xFF19);
+}
+
+bool is_unicode_letter_or_mark(uint32_t cp) {
+    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
+    if (cp >= 0x00C0 && cp <= 0x02AF && cp != 0x00D7 && cp != 0x00F7) return true; // Latin Extended
+    if (cp >= 0x0300 && cp <= 0x036F) return true; // Combining Marks
+    if (cp >= 0x0370 && cp <= 0x052F) return true; // Greek & Cyrillic
+    if (cp >= 0x3040 && cp <= 0x30FF) return true; // Hiragana / Katakana
+    if (cp >= 0x3400 && cp <= 0x4DBF) return true; // CJK Ext A
+    if (cp >= 0x4E00 && cp <= 0x9FFF) return true; // CJK Unified Ideographs
+    if (cp >= 0xAC00 && cp <= 0xD7AF) return true; // Hangul
+    if (cp >= 0xF900 && cp <= 0xFAFF) return true; // CJK Compat
+    if (cp >= 0x20000 && cp <= 0x2CEAF) return true; // CJK Ext B-F
+    return false;
+}
+
+bool base64_decode(const std::string& in, std::string& out) {
+    static const int8_t kDec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    };
+    out.clear();
+    out.reserve((in.size() * 3) / 4);
+    uint32_t val = 0;
+    int valb = -8;
+    for (unsigned char c : in) {
+        int8_t d = kDec[c];
+        if (d == -2) break; // '='
+        if (d < 0) return false;
+        val = (val << 6) | static_cast<uint32_t>(d);
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back(static_cast<char>((val >> valb) & 0xFF));
+            valb -= 8;
+        }
+    }
+    return true;
+}
+
+// 精确实现 Qwen4 / GPT-4 / Tiktoken pat_str 预分词规则：
+// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+std::vector<std::string> pretokenize_qwen4(const std::string& text) {
+    std::vector<std::string> chunks;
+    const size_t n = text.size();
+    size_t i = 0;
+
+    auto match_contraction = [&](size_t pos) -> size_t {
+        if (pos + 1 >= n || text[pos] != '\'') return 0;
+        char c1 = static_cast<char>(std::tolower(static_cast<unsigned char>(text[pos + 1])));
+        if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
+        if (pos + 2 < n) {
+            char c2 = static_cast<char>(std::tolower(static_cast<unsigned char>(text[pos + 2])));
+            if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) return 3;
+        }
+        return 0;
+    };
+
+    while (i < n) {
+        // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        if (size_t clen = match_contraction(i); clen > 0) {
+            chunks.push_back(text.substr(i, clen));
+            i += clen;
+            continue;
+        }
+
+        size_t l0 = 0;
+        uint32_t cp0 = decode_utf8_cp(text, i, l0);
+
+        // 2. [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+        if (is_unicode_letter_or_mark(cp0)) {
+            size_t start = i;
+            i += l0;
+            while (i < n) {
+                size_t lk = 0;
+                uint32_t cpk = decode_utf8_cp(text, i, lk);
+                if (!is_unicode_letter_or_mark(cpk)) break;
+                i += lk;
+            }
+            chunks.push_back(text.substr(start, i - start));
+            continue;
+        }
+        if (cp0 != '\r' && cp0 != '\n' && !is_unicode_digit(cp0) && i + l0 < n) {
+            size_t l1 = 0;
+            uint32_t cp1 = decode_utf8_cp(text, i + l0, l1);
+            if (is_unicode_letter_or_mark(cp1)) {
+                size_t start = i;
+                i += l0 + l1;
+                while (i < n) {
+                    size_t lk = 0;
+                    uint32_t cpk = decode_utf8_cp(text, i, lk);
+                    if (!is_unicode_letter_or_mark(cpk)) break;
+                    i += lk;
+                }
+                chunks.push_back(text.substr(start, i - start));
+                continue;
+            }
+        }
+
+        // 3. \p{N} (单个数字)
+        if (is_unicode_digit(cp0)) {
+            chunks.push_back(text.substr(i, l0));
+            i += l0;
+            continue;
+        }
+
+        // 4.  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+        auto is_punct_or_sym = [](uint32_t cp) {
+            return !is_unicode_space(cp) && !is_unicode_letter_or_mark(cp) && !is_unicode_digit(cp);
+        };
+        if (is_punct_or_sym(cp0) || (cp0 == ' ' && i + 1 < n && [&]() {
+                size_t l1 = 0;
+                uint32_t cp1 = decode_utf8_cp(text, i + 1, l1);
+                return is_punct_or_sym(cp1);
+            }())) {
+            size_t start = i;
+            if (cp0 == ' ') i += 1;
+            while (i < n) {
+                size_t lk = 0;
+                uint32_t cpk = decode_utf8_cp(text, i, lk);
+                if (!is_punct_or_sym(cpk)) break;
+                i += lk;
+            }
+            while (i < n && (text[i] == '\r' || text[i] == '\n')) ++i;
+            chunks.push_back(text.substr(start, i - start));
+            continue;
+        }
+
+        // 5. \s*[\r\n]+ | \s+(?!\S) | \s+
+        if (is_unicode_space(cp0)) {
+            size_t start = i;
+            size_t last_nl = std::string::npos;
+            size_t scan = i;
+            while (scan < n) {
+                size_t lk = 0;
+                uint32_t cpk = decode_utf8_cp(text, scan, lk);
+                if (!is_unicode_space(cpk)) break;
+                if (cpk == '\r' || cpk == '\n') last_nl = scan + lk;
+                scan += lk;
+            }
+            if (last_nl != std::string::npos) {
+                chunks.push_back(text.substr(start, last_nl - start));
+                i = last_nl;
+                continue;
+            }
+            // \s+(?!\S)（保留最后一个空格给后续词）或末尾 \s+
+            if (scan < n && scan - start > l0) {
+                // 回退最后一个空白字符
+                size_t prev = start;
+                while (prev < scan) {
+                    size_t lk = 0;
+                    decode_utf8_cp(text, prev, lk);
+                    if (prev + lk == scan) break;
+                    prev += lk;
+                }
+                if (prev > start) {
+                    chunks.push_back(text.substr(start, prev - start));
+                    i = prev;
+                    continue;
+                }
+            }
+            chunks.push_back(text.substr(start, scan - start));
+            i = scan;
+            continue;
+        }
+
+        chunks.push_back(text.substr(i, l0));
+        i += l0;
+    }
+
+    return chunks;
+}
+
+// Tiktoken 字节级 BPE 合并（严格按 mergeable_ranks 中最小 rank 迭代合并相邻字节片段）
+void tiktoken_bpe_encode_piece(const std::string& piece,
+                               const std::unordered_map<std::string, int32_t>& ranks,
+                               std::vector<int32_t>& out_ids) {
+    if (piece.empty()) return;
+    if (auto it = ranks.find(piece); it != ranks.end()) {
+        out_ids.push_back(it->second);
+        return;
+    }
+
+    // parts[i] = 片段起止偏移（[parts[i], parts[i+1])）
+    std::vector<size_t> parts;
+    parts.reserve(piece.size() + 1);
+    for (size_t i = 0; i <= piece.size(); ++i) parts.push_back(i);
+
+    auto get_rank = [&](size_t idx) -> int32_t {
+        if (idx + 2 >= parts.size()) return std::numeric_limits<int32_t>::max();
+        std::string merged(piece.data() + parts[idx], parts[idx + 2] - parts[idx]);
+        auto it = ranks.find(merged);
+        return (it != ranks.end()) ? it->second : std::numeric_limits<int32_t>::max();
+    };
+
+    while (parts.size() > 2) {
+        int32_t min_rank = std::numeric_limits<int32_t>::max();
+        size_t  min_idx  = std::numeric_limits<size_t>::max();
+        for (size_t i = 0; i + 2 < parts.size(); ++i) {
+            int32_t r = get_rank(i);
+            if (r < min_rank) {
+                min_rank = r;
+                min_idx  = i;
+            }
+        }
+        if (min_idx == std::numeric_limits<size_t>::max()) break;
+        parts.erase(parts.begin() + static_cast<std::ptrdiff_t>(min_idx + 1));
+    }
+
+    for (size_t i = 0; i + 1 < parts.size(); ++i) {
+        std::string tok(piece.data() + parts[i], parts[i + 1] - parts[i]);
+        auto it = ranks.find(tok);
+        if (it != ranks.end()) {
+            out_ids.push_back(it->second);
+        }
+    }
+}
+
+// 轻量 GPT-2/Qwen2 GGUF 预分词器
 std::vector<std::string> pretokenize_utf8(const std::string& text) {
     std::vector<std::string> chunks;
     const size_t n = text.size();
@@ -54,23 +317,17 @@ std::vector<std::string> pretokenize_utf8(const std::string& text) {
 
     while (i < n) {
         unsigned char c = static_cast<unsigned char>(text[i]);
-
-        // 换行单独成块
         if (c == '\r' || c == '\n') {
             size_t start = i;
             while (i < n && (text[i] == '\r' || text[i] == '\n')) ++i;
             chunks.push_back(text.substr(start, i - start));
             continue;
         }
-
-        // 数字：Qwen2 规则单数字成块
         if (is_ascii_digit(c)) {
             chunks.push_back(text.substr(i, 1));
             ++i;
             continue;
         }
-
-        // 可选单个前导空格 + 连续字母（例如 " capital"）
         if (c == ' ' && i + 1 < n) {
             unsigned char nxt = static_cast<unsigned char>(text[i + 1]);
             if (is_ascii_letter(nxt)) {
@@ -81,7 +338,6 @@ std::vector<std::string> pretokenize_utf8(const std::string& text) {
                 continue;
             }
             if (!is_ascii_space(nxt) && !is_ascii_digit(nxt) && nxt < 0x80) {
-                // 空格 + 标点
                 size_t start = i;
                 i += 1;
                 while (i < n) {
@@ -93,24 +349,18 @@ std::vector<std::string> pretokenize_utf8(const std::string& text) {
                 continue;
             }
         }
-
-        // 连续字母
         if (is_ascii_letter(c)) {
             size_t start = i;
             while (i < n && is_ascii_letter(static_cast<unsigned char>(text[i]))) ++i;
             chunks.push_back(text.substr(start, i - start));
             continue;
         }
-
-        // 连续空白
         if (is_ascii_space(c)) {
             size_t start = i;
             while (i < n && text[i] == ' ') ++i;
             chunks.push_back(text.substr(start, i - start));
             continue;
         }
-
-        // 非 ASCII UTF-8（如中文句子）：连续合并交给 BPE merges 按 rank 精确切分
         if (c >= 0x80) {
             size_t start = i;
             while (i < n && static_cast<unsigned char>(text[i]) >= 0x80) {
@@ -120,8 +370,6 @@ std::vector<std::string> pretokenize_utf8(const std::string& text) {
             chunks.push_back(text.substr(start, i - start));
             continue;
         }
-
-        // ASCII 标点/符号
         chunks.push_back(text.substr(i, 1));
         ++i;
     }
@@ -131,6 +379,7 @@ std::vector<std::string> pretokenize_utf8(const std::string& text) {
 } // namespace
 
 void ByteBpeTokenizer::init(const VocabData& vocab) {
+    is_tiktoken_ = false;
     vocab_tokens_ = vocab.tokens;
     tok_to_id_.clear();
     tok_to_id_.reserve(vocab.tokens.size());
@@ -144,7 +393,6 @@ void ByteBpeTokenizer::init(const VocabData& vocab) {
         merge_ranks_[vocab.merges[i]] = static_cast<int32_t>(i);
     }
 
-    // 构建标准 GPT-2 byte <-> unicode 双向映射表（256 字节无损可逆）
     unicode_to_byte_.clear();
     bool is_direct[256] = {};
     for (int b = 33; b <= 126; ++b)  is_direct[b] = true;
@@ -160,23 +408,129 @@ void ByteBpeTokenizer::init(const VocabData& vocab) {
     }
 }
 
+bool ByteBpeTokenizer::load_tiktoken(const std::string& model_dir) {
+    namespace fs = std::filesystem;
+    fs::path dir(model_dir);
+    fs::path tik_path = dir / "tiktoken.model";
+    if (!fs::exists(tik_path)) return false;
+
+    std::ifstream fin(tik_path);
+    if (!fin) return false;
+
+    tiktoken_id_to_bytes_.clear();
+    tiktoken_bytes_to_rank_.clear();
+    special_to_id_.clear();
+    special_list_.clear();
+    tiktoken_bytes_to_rank_.reserve(260000);
+
+    std::string line;
+    int32_t max_rank = -1;
+    std::vector<std::pair<int32_t, std::string>> entries;
+    entries.reserve(250000);
+
+    while (std::getline(fin, line)) {
+        if (line.empty()) continue;
+        size_t sp = line.find(' ');
+        if (sp == std::string::npos) continue;
+        std::string b64 = line.substr(0, sp);
+        int32_t rank = static_cast<int32_t>(std::strtol(line.c_str() + sp + 1, nullptr, 10));
+        std::string raw;
+        if (!base64_decode(b64, raw)) continue;
+        max_rank = std::max(max_rank, rank);
+        entries.emplace_back(rank, std::move(raw));
+    }
+
+    if (entries.empty()) return false;
+    const size_t base_count = static_cast<size_t>(max_rank + 1);
+    const size_t total_vocab = std::max<size_t>(base_count, 248320);
+    tiktoken_id_to_bytes_.resize(total_vocab);
+
+    for (auto& [rank, raw] : entries) {
+        tiktoken_bytes_to_rank_[raw] = rank;
+        tiktoken_id_to_bytes_[static_cast<size_t>(rank)] = std::move(raw);
+    }
+
+    // 加载 tokenizer_config.json 中的 special tokens
+    fs::path tcfg_path = dir / "tokenizer_config.json";
+    if (fs::exists(tcfg_path)) {
+        try {
+            JsonValue root = JsonValue::parse_file(tcfg_path.string());
+            const auto& dec = root["added_tokens_decoder"];
+            if (dec.is_object()) {
+                for (const auto& [id_str, info] : dec.as_object()) {
+                    int32_t tid = static_cast<int32_t>(std::strtol(id_str.c_str(), nullptr, 10));
+                    const std::string& content = info["content"].as_string();
+                    if (tid >= 0 && !content.empty()) {
+                        if (static_cast<size_t>(tid) >= tiktoken_id_to_bytes_.size()) {
+                            tiktoken_id_to_bytes_.resize(static_cast<size_t>(tid) + 1);
+                        }
+                        tiktoken_id_to_bytes_[static_cast<size_t>(tid)] = content;
+                        special_to_id_[content] = tid;
+                        special_list_.push_back(content);
+                    }
+                }
+            }
+        } catch (...) {
+        }
+    }
+
+    // 按长度降序排列 special tokens 以便最长前缀匹配
+    std::sort(special_list_.begin(), special_list_.end(),
+              [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
+
+    is_tiktoken_ = true;
+    return true;
+}
+
 std::vector<int32_t> ByteBpeTokenizer::encode(const String& text) const {
     std::vector<int32_t> ids;
-    if (text.empty() || tok_to_id_.empty()) return ids;
+    if (text.empty()) return ids;
 
+    if (is_tiktoken_) {
+        std::string raw(text.c_str(), text.size());
+        size_t pos = 0;
+        std::string plain_buf;
+
+        auto flush_plain = [&]() {
+            if (plain_buf.empty()) return;
+            for (const auto& piece : pretokenize_qwen4(plain_buf)) {
+                tiktoken_bpe_encode_piece(piece, tiktoken_bytes_to_rank_, ids);
+            }
+            plain_buf.clear();
+        };
+
+        while (pos < raw.size()) {
+            bool matched_special = false;
+            if (raw[pos] == '<') {
+                for (const auto& sp : special_list_) {
+                    if (pos + sp.size() <= raw.size() && raw.compare(pos, sp.size(), sp) == 0) {
+                        flush_plain();
+                        ids.push_back(special_to_id_.at(sp));
+                        pos += sp.size();
+                        matched_special = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched_special) {
+                plain_buf.push_back(raw[pos++]);
+            }
+        }
+        flush_plain();
+        return ids;
+    }
+
+    if (tok_to_id_.empty()) return ids;
     std::string raw(text.c_str(), text.size());
     std::vector<std::string> chunks = pretokenize_utf8(raw);
 
     for (const auto& chunk : chunks) {
         if (!merge_ranks_.empty()) {
-            // 1. 将每个原始字节映射为对应的 GPT-2 unicode 字符
             std::vector<std::string> syms;
             syms.reserve(chunk.size());
             for (unsigned char b : chunk) {
                 syms.push_back(byte_to_unicode_[b]);
             }
-
-            // 2. 标准 BPE 迭代合并最小 rank 字节对
             while (syms.size() >= 2) {
                 int32_t best_rank = std::numeric_limits<int32_t>::max();
                 size_t  best_idx  = std::numeric_limits<size_t>::max();
@@ -192,25 +546,19 @@ std::vector<int32_t> ByteBpeTokenizer::encode(const String& text) const {
                 syms[best_idx] += syms[best_idx + 1];
                 syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
             }
-
             for (const auto& s : syms) {
                 auto it = tok_to_id_.find(s);
-                if (it != tok_to_id_.end()) {
-                    ids.push_back(it->second);
-                }
+                if (it != tok_to_id_.end()) ids.push_back(it->second);
             }
         } else {
-            // 回退：当 GGUF 不含 merges 表时，在 byte-unicode 空间做最长前缀贪心匹配
             std::string mapped;
             mapped.reserve(chunk.size() * 2);
-            for (unsigned char b : chunk) {
-                mapped += byte_to_unicode_[b];
-            }
+            for (unsigned char b : chunk) mapped += byte_to_unicode_[b];
             size_t pos = 0;
             while (pos < mapped.size()) {
-                int32_t best_id  = -1;
+                int32_t best_id = -1;
                 size_t  best_len = 0;
-                size_t  max_try  = std::min<size_t>(48, mapped.size() - pos);
+                size_t  max_try = std::min<size_t>(48, mapped.size() - pos);
                 for (size_t len = max_try; len >= 1; --len) {
                     auto it = tok_to_id_.find(mapped.substr(pos, len));
                     if (it != tok_to_id_.end()) {
@@ -228,11 +576,18 @@ std::vector<int32_t> ByteBpeTokenizer::encode(const String& text) const {
             }
         }
     }
-
     return ids;
 }
 
 String ByteBpeTokenizer::decode_token(int32_t token_id) const {
+    if (is_tiktoken_) {
+        if (token_id < 0 || static_cast<size_t>(token_id) >= tiktoken_id_to_bytes_.size()) {
+            return String("");
+        }
+        const std::string& raw = tiktoken_id_to_bytes_[static_cast<size_t>(token_id)];
+        return String(raw);
+    }
+
     if (token_id < 0 || static_cast<size_t>(token_id) >= vocab_tokens_.size()) {
         return String("");
     }

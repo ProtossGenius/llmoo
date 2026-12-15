@@ -44,6 +44,13 @@ struct ReluDesc        {};
 struct GeluDesc        {};
 struct SiluDesc        {};
 struct ResidualDesc    { std::string target_slot; };
+struct HcExpandDesc    {};
+struct HcPreMixDesc    { std::string prefix; std::string inject_out_slot; };
+struct HcInjectDesc    { std::string target_slot; std::string inject_weight_slot; };
+struct PleLayerDesc    { std::string prefix; std::string tokens_slot; std::string tok_cache; std::string conv_cache; };
+struct GatedDeltaDesc  { std::string prefix; std::string conv_cache; std::string state_cache; };
+struct QsaAttnDesc     { std::string prefix; std::string k_cache; std::string v_cache; std::string idx_k_cache; };
+struct SparseMoeDesc   { std::string prefix; };
 
 inline EmbeddingDesc   embedding(std::string w) { return {std::move(w)}; }
 inline RmsNormDesc     rmsnorm(std::string w) { return {std::move(w)}; }
@@ -58,6 +65,34 @@ inline ReluDesc        relu() { return {}; }
 inline GeluDesc        gelu() { return {}; }
 inline SiluDesc        silu() { return {}; }
 inline ResidualDesc    residual_add(const Slot& target) { return {target.name}; }
+inline HcExpandDesc    hc_expand() { return {}; }
+inline HcPreMixDesc    hc_pre_mix(std::string prefix, const Slot& inject_out) {
+    return {std::move(prefix), inject_out.name};
+}
+inline HcPreMixDesc    hc_final_mix(std::string prefix) {
+    return {std::move(prefix), ""};
+}
+inline HcInjectDesc    hc_inject(const Slot& target, const Slot& inject_w) {
+    return {target.name, inject_w.name};
+}
+inline PleLayerDesc    ple_layer(std::string prefix,
+                                 const Slot& tokens,
+                                 const CachedVar& tok_hist,
+                                 const CachedVar& conv_state) {
+    return {std::move(prefix), tokens.name, tok_hist.name, conv_state.name};
+}
+inline GatedDeltaDesc  gated_deltanet(std::string prefix,
+                                      const CachedVar& conv_state,
+                                      const CachedVar& ssm_state) {
+    return {std::move(prefix), conv_state.name, ssm_state.name};
+}
+inline QsaAttnDesc     qsa_attention(std::string prefix,
+                                     const CachedVar& k_cache,
+                                     const CachedVar& v_cache,
+                                     const CachedVar& idx_k_cache) {
+    return {std::move(prefix), k_cache.name, v_cache.name, idx_k_cache.name};
+}
+inline SparseMoeDesc   sparse_moe(std::string prefix) { return {std::move(prefix)}; }
 
 // ============================================================================
 // GraphBuilder：声明式构图器
@@ -130,73 +165,113 @@ struct PendingOp {
 };
 
 template <typename Desc,
-          typename = std::enable_if_t<!std::is_same_v<std::decay_t<Desc>, ResidualDesc>>>
+          typename = std::enable_if_t<
+              !std::is_same_v<std::decay_t<Desc>, ResidualDesc> &&
+              !std::is_same_v<std::decay_t<Desc>, HcInjectDesc>>>
 inline PendingOp<std::decay_t<Desc>> operator>>(const Slot& in, Desc&& desc) {
     return PendingOp<std::decay_t<Desc>>{in, std::forward<Desc>(desc)};
 }
 
 inline Slot operator>>(const PendingOp<EmbeddingDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::EMBEDDING, -1, p.in.name, "", "", out.name, p.desc.weight, ""});
+    p.in.graph->emit({OpType::EMBEDDING, -1, p.in.name, "", "", out.name, p.desc.weight, "", "", {}});
     return out;
 }
 
 inline Slot operator>>(const PendingOp<RmsNormDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::RMS_NORM, -1, p.in.name, "", "", out.name, p.desc.weight, ""});
+    p.in.graph->emit({OpType::RMS_NORM, -1, p.in.name, "", "", out.name, p.desc.weight, "", "", {}});
     return out;
 }
 
 inline Slot operator>>(const PendingOp<LinearDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::LINEAR, -1, p.in.name, "", "", out.name, p.desc.weight, p.desc.bias});
+    p.in.graph->emit({OpType::LINEAR, -1, p.in.name, "", "", out.name, p.desc.weight, p.desc.bias, "", {}});
     return out;
 }
 
 inline Slot operator>>(const PendingOp<RopeNeoxDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::ROPE_NEOX, -1, p.in.name, "", "", out.name, "", ""});
+    p.in.graph->emit({OpType::ROPE_NEOX, -1, p.in.name, "", "", out.name, "", "", "", {}});
     return out;
 }
 
 inline Slot operator>>(const PendingOp<CacheAppendDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::CACHE_APPEND, -1, p.in.name, "", "", out.name, p.desc.cache_name, ""});
+    p.in.graph->emit({OpType::CACHE_APPEND, -1, p.in.name, "", "", out.name, p.desc.cache_name, "", "", {}});
     return out;
 }
 
 inline Slot operator>>(const PendingOp<CacheRingDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::CACHE_RING, -1, p.in.name, "", "", out.name, p.desc.cache_name, ""});
+    p.in.graph->emit({OpType::CACHE_RING, -1, p.in.name, "", "", out.name, p.desc.cache_name, "", "", {}});
     return out;
 }
 
 inline Slot operator>>(const PendingOp<CacheSetDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::CACHE_SET, -1, p.in.name, "", "", out.name, p.desc.cache_name, ""});
+    p.in.graph->emit({OpType::CACHE_SET, -1, p.in.name, "", "", out.name, p.desc.cache_name, "", "", {}});
     return out;
 }
 
 inline Slot operator>>(const PendingOp<GqaAttnDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::GQA_ATTENTION, -1, p.in.name, p.desc.k_slot, p.desc.v_slot, out.name, "", ""});
+    p.in.graph->emit({OpType::GQA_ATTENTION, -1, p.in.name, p.desc.k_slot, p.desc.v_slot, out.name, "", "", "", {}});
     return out;
 }
 
 inline Slot operator>>(const PendingOp<SwiGLUDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::SWIGLU, -1, p.desc.gate_slot, p.in.name, "", out.name, "", ""});
+    p.in.graph->emit({OpType::SWIGLU, -1, p.desc.gate_slot, p.in.name, "", out.name, "", "", "", {}});
     return out;
 }
 
 inline Slot operator>>(const PendingOp<ReluDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::RELU, -1, p.in.name, "", "", out.name, "", ""});
+    p.in.graph->emit({OpType::RELU, -1, p.in.name, "", "", out.name, "", "", "", {}});
     return out;
 }
 
 inline Slot operator>>(const PendingOp<GeluDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::GELU, -1, p.in.name, "", "", out.name, "", ""});
+    p.in.graph->emit({OpType::GELU, -1, p.in.name, "", "", out.name, "", "", "", {}});
     return out;
 }
 
 inline Slot operator>>(const PendingOp<SiluDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::SILU, -1, p.in.name, "", "", out.name, "", ""});
+    p.in.graph->emit({OpType::SILU, -1, p.in.name, "", "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<HcExpandDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::HC_EXPAND, -1, p.in.name, "", "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<HcPreMixDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::HC_PRE_MIX, -1, p.in.name, "", "", out.name, p.desc.prefix, "", p.desc.inject_out_slot, {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<PleLayerDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::PLE_LAYER, -1, p.in.name, p.desc.tokens_slot, "", out.name, p.desc.prefix, "", "",
+                      {p.desc.tok_cache, p.desc.conv_cache}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<GatedDeltaDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::GATED_DELTANET, -1, p.in.name, "", "", out.name, p.desc.prefix, "", "",
+                      {p.desc.conv_cache, p.desc.state_cache}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<QsaAttnDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::QSA_ATTENTION, -1, p.in.name, "", "", out.name, p.desc.prefix, "", "",
+                      {p.desc.k_cache, p.desc.v_cache, p.desc.idx_k_cache}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<SparseMoeDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::SPARSE_MOE, -1, p.in.name, "", "", out.name, p.desc.prefix, "", "", {}});
     return out;
 }
 
 inline Slot operator>>(const Slot& src, const ResidualDesc& desc) {
-    src.graph->emit({OpType::RESIDUAL_ADD, -1, desc.target_slot, src.name, "", desc.target_slot, "", ""});
+    src.graph->emit({OpType::RESIDUAL_ADD, -1, desc.target_slot, src.name, "", desc.target_slot, "", "", "", {}});
+    return Slot{src.graph, desc.target_slot};
+}
+
+inline Slot operator>>(const Slot& src, const HcInjectDesc& desc) {
+    src.graph->emit({OpType::HC_INJECT, -1, desc.target_slot, src.name, desc.inject_weight_slot, desc.target_slot, "", "", "", {}});
     return Slot{src.graph, desc.target_slot};
 }
 
@@ -205,7 +280,8 @@ template <typename Desc1,
           typename Desc2,
           typename = std::enable_if_t<
               !std::is_same_v<std::decay_t<Desc2>, Slot> &&
-              !std::is_same_v<std::decay_t<Desc2>, ResidualDesc>>>
+              !std::is_same_v<std::decay_t<Desc2>, ResidualDesc> &&
+              !std::is_same_v<std::decay_t<Desc2>, HcInjectDesc>>>
 inline PendingOp<std::decay_t<Desc2>> operator>>(const PendingOp<Desc1>& prev, Desc2&& next) {
     Slot tmp = prev.in.graph->temp_var();
     prev >> tmp;
@@ -214,6 +290,13 @@ inline PendingOp<std::decay_t<Desc2>> operator>>(const PendingOp<Desc1>& prev, D
 
 template <typename Desc1>
 inline Slot operator>>(const PendingOp<Desc1>& prev, const ResidualDesc& desc) {
+    Slot tmp = prev.in.graph->temp_var();
+    prev >> tmp;
+    return tmp >> desc;
+}
+
+template <typename Desc1>
+inline Slot operator>>(const PendingOp<Desc1>& prev, const HcInjectDesc& desc) {
     Slot tmp = prev.in.graph->temp_var();
     prev >> tmp;
     return tmp >> desc;

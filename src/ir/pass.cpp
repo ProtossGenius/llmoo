@@ -40,12 +40,15 @@ CacheMode op_to_cache_mode(OpType op) {
 }
 
 bool is_cross_token_or_stateful_op(OpType op) {
-    return op == OpType::CACHE_APPEND ||
-           op == OpType::CACHE_RING   ||
-           op == OpType::CACHE_SET    ||
-           op == OpType::GQA_ATTENTION ||
-           op == OpType::ROPE_NEOX    ||
-           op == OpType::EMBEDDING;
+    return op == OpType::CACHE_APPEND   ||
+           op == OpType::CACHE_RING     ||
+           op == OpType::CACHE_SET      ||
+           op == OpType::GQA_ATTENTION  ||
+           op == OpType::ROPE_NEOX      ||
+           op == OpType::EMBEDDING      ||
+           op == OpType::PLE_LAYER      ||
+           op == OpType::GATED_DELTANET ||
+           op == OpType::QSA_ATTENTION;
 }
 
 } // namespace
@@ -127,11 +130,109 @@ bool compile_ir(const ModelIR&        ir,
             case OpType::SILU:
             case OpType::SWIGLU:
             case OpType::GQA_ATTENTION:
-            case OpType::RESIDUAL_ADD: {
+            case OpType::RESIDUAL_ADD:
+            case OpType::HC_INJECT:
+            case OpType::SPARSE_MOE: {
                 auto it = slot_dims.find(node.in0);
                 if (it != slot_dims.end()) {
                     slot_dims[node.out] = it->second;
                 }
+                break;
+            }
+            case OpType::HC_EXPAND: {
+                auto it = slot_dims.find(node.in0);
+                int d = (it != slot_dims.end()) ? it->second : cfg.n_embd;
+                slot_dims[node.out] = d * std::max(1, cfg.hc_count);
+                break;
+            }
+            case OpType::HC_PRE_MIX: {
+                slot_dims[node.out] = cfg.n_embd;
+                if (!node.out2.empty()) {
+                    slot_dims[node.out2] = std::max(1, cfg.hc_count);
+                }
+                break;
+            }
+            case OpType::PLE_LAYER: {
+                auto bind_cache = [&](const std::string& cname, CacheMode mode, int fdim) -> bool {
+                    auto cit = result.cache_index.find(cname);
+                    if (cit == result.cache_index.end()) {
+                        return fail("PLE_LAYER references undeclared cached_var '" + cname + "'");
+                    }
+                    size_t cidx = cit->second;
+                    auto& spec = result.caches[cidx];
+                    spec.mode = mode;
+                    cache_mode_seen[cidx] = true;
+                    spec.feature_dim = fdim;
+                    if (node.layer_idx >= 0) {
+                        spec.per_layer = true;
+                        cache_max_layer[cidx] = std::max(cache_max_layer[cidx], node.layer_idx);
+                        spec.n_layers = cache_max_layer[cidx] + 1;
+                    }
+                    return true;
+                };
+                if (node.cache_refs.size() >= 2) {
+                    if (!bind_cache(node.cache_refs[0], CacheMode::Ring, 1)) return false;
+                    if (!bind_cache(node.cache_refs[1], CacheMode::Ring, cfg.n_embd * std::max(1, cfg.hc_count))) return false;
+                }
+                slot_dims[node.out] = cfg.n_embd * std::max(1, cfg.hc_count);
+                break;
+            }
+            case OpType::GATED_DELTANET: {
+                auto bind_cache = [&](const std::string& cname, CacheMode mode, int fdim) -> bool {
+                    auto cit = result.cache_index.find(cname);
+                    if (cit == result.cache_index.end()) {
+                        return fail("GATED_DELTANET references undeclared cached_var '" + cname + "'");
+                    }
+                    size_t cidx = cit->second;
+                    auto& spec = result.caches[cidx];
+                    spec.mode = mode;
+                    cache_mode_seen[cidx] = true;
+                    spec.feature_dim = fdim;
+                    if (node.layer_idx >= 0) {
+                        spec.per_layer = true;
+                        cache_max_layer[cidx] = std::max(cache_max_layer[cidx], node.layer_idx);
+                        spec.n_layers = cache_max_layer[cidx] + 1;
+                    }
+                    return true;
+                };
+                const int key_dim   = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
+                const int value_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+                const int conv_dim  = key_dim * 2 + value_dim;
+                const int state_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim * cfg.linear_key_head_dim;
+                if (node.cache_refs.size() >= 2) {
+                    if (!bind_cache(node.cache_refs[0], CacheMode::Ring, conv_dim)) return false;
+                    if (!bind_cache(node.cache_refs[1], CacheMode::Set,  state_dim)) return false;
+                }
+                slot_dims[node.out] = cfg.n_embd;
+                break;
+            }
+            case OpType::QSA_ATTENTION: {
+                auto bind_cache = [&](const std::string& cname, CacheMode mode, int fdim) -> bool {
+                    auto cit = result.cache_index.find(cname);
+                    if (cit == result.cache_index.end()) {
+                        return fail("QSA_ATTENTION references undeclared cached_var '" + cname + "'");
+                    }
+                    size_t cidx = cit->second;
+                    auto& spec = result.caches[cidx];
+                    spec.mode = mode;
+                    cache_mode_seen[cidx] = true;
+                    spec.feature_dim = fdim;
+                    if (node.layer_idx >= 0) {
+                        spec.per_layer = true;
+                        cache_max_layer[cidx] = std::max(cache_max_layer[cidx], node.layer_idx);
+                        spec.n_layers = cache_max_layer[cidx] + 1;
+                    }
+                    return true;
+                };
+                const int hdim   = cfg.head_dim > 0 ? cfg.head_dim : (cfg.n_embd / std::max(1, cfg.n_head));
+                const int kv_dim = cfg.n_head_kv * hdim;
+                const int idx_d  = cfg.indexer_kv_heads * cfg.indexer_head_dim;
+                if (node.cache_refs.size() >= 3) {
+                    if (!bind_cache(node.cache_refs[0], CacheMode::Append, kv_dim)) return false;
+                    if (!bind_cache(node.cache_refs[1], CacheMode::Append, kv_dim)) return false;
+                    if (!bind_cache(node.cache_refs[2], CacheMode::Append, idx_d))  return false;
+                }
+                slot_dims[node.out] = cfg.n_embd;
                 break;
             }
             case OpType::CACHE_APPEND:
@@ -199,8 +300,11 @@ bool compile_ir(const ModelIR&        ir,
         live.insert("logits");
         for (int i = static_cast<int>(ir.ops.size()) - 1; i >= slice_op; --i) {
             const OpNode& op = ir.ops[static_cast<size_t>(i)];
-            if (op.op != OpType::RESIDUAL_ADD) {
+            if (op.op != OpType::RESIDUAL_ADD && op.op != OpType::HC_INJECT) {
                 live.erase(op.out);
+            }
+            if (!op.out2.empty()) {
+                live.erase(op.out2);
             }
             if (!op.in0.empty()) live.insert(op.in0);
             if (!op.in1.empty()) live.insert(op.in1);
