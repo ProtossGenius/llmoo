@@ -69,6 +69,7 @@ endif()
 # ----------------------------------------------------------------------------
 add_library(llmoo STATIC
     src/ir/pass.cpp
+    src/ir/shared_prefix.cpp
     src/model/tokenizer.cpp
     src/model/model.cpp
     src/data/mnist_dataset.cpp
@@ -118,6 +119,9 @@ if(LLMOO_BUILD_APPS)
     if(LLMOO_BACKEND STREQUAL "GGML")
         target_link_libraries(verify_qwen PRIVATE ggml)
     endif()
+
+    add_executable(llmoo_shared_prefix apps/llmoo_shared_prefix.cpp)
+    target_link_libraries(llmoo_shared_prefix PRIVATE llmoo::llmoo)
 endif()
 
 # ----------------------------------------------------------------------------
@@ -134,6 +138,9 @@ if(LLMOO_BUILD_SERVER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-ht
 
     add_executable(llmoo_server apps/llmoo_server.cpp)
     target_link_libraries(llmoo_server PRIVATE llmoo_http)
+
+    add_executable(llmoo_shared_prefix_server apps/llmoo_shared_prefix_server.cpp)
+    target_link_libraries(llmoo_shared_prefix_server PRIVATE llmoo_http)
 endif()
 
 # ----------------------------------------------------------------------------

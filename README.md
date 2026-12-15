@@ -16,6 +16,10 @@
   - 内置 **Qwen4 MTP（Multi-Token Prediction）投机解码引擎**（`--mtp` / `LLMOO_MTP=1`）：直读 `mtp.layers.0`（仅增 0.85 GiB）、支持跨 token 专家去重批量验证核（`L=2..4`）、O(1) 无损状态回滚（GDN `intermediate_states` / PLE N-gram 历史 / QSA 块缓存）与稀疏 MoE 自适应草案深度 `K_draft=auto[1..3]`，实测 Decode 达 **151.8–157.2 tok/s**。
 - **OpenAI 兼容 HTTP API 服务（`llmoo_server`）**
   - 复用成熟轻量的 `third_party/cpp-httplib` 子模块，原生提供 `GET /health`、`GET /v1/models`、`POST /v1/chat/completions` 与 `POST /v1/completions`，完整支持 **SSE 实时逐 token 流式输出（`stream: true`）**、ChatML 模板、温度 / `top_p` 采样、停止词与 Qwen4 `--mtp` 投机解码。
+- **同头多请求 IR 图优化（Shared-Prefix Multi-Request / Hydragen Cascade Attention）**
+  - 新增 `compile_shared_prefix_ir` IR-to-IR 编译 Pass 与 `CASCADE_GQA_ATTENTION` 算子：将标准 GQA Transformer 图自动改写为 **Phase 1（单份共享前缀 KV `[1, Hkv, P, D]`）+ Phase 2（批量私有后缀 KV `[B, Hkv, S_cap, D]` + Split-P Hydragen/Cascade Online-Softmax LSE 融合核）**。
+  - 提供独立命令行/基准可执行文件 **`llmoo_shared_prefix`**、独立专用服务 **`llmoo_shared_prefix_server`** 以及扩展 HTTP 路由 **`POST /v1/shared_prefix/completions`**、**`POST /v1/shared_prefix/chat/completions`**。
+  - 在 Apple M5 Max（Qwen2.5-0.5B, `P=2048, G=64, B=16`）实测 **KV Cache 内存直省 90.3%**（`38.8 MB` vs `398.8 MB`），端到端耗时提速 **7.76×–8.92×**，聚合 Decode 吞吐达 **3,559–4,833 tok/s**！
 - **开发者与 Agent 指南**
   - 完整算子清单（`LLMOO_OP_LIST` 20 算子）、`cached_var` 编译 Pass、新模型接入步骤、新算子开发流程与 Metal 微内核工程规范详见 [`AGENT.md`](AGENT.md)。
 - **从 0 初始化空模型与端到端训练**
@@ -35,16 +39,16 @@ llmoo/
 ├── cmake/detect_gpu_flags.py   # 自动探测 Metal / CUDA / CPU 编译参数
 ├── include/llmoo/
 │   ├── llmoo.hpp               # 聚合头文件
-│   ├── core/                   # ModelConfig / DType / JSON 解析器 / String / TensorShape
-│   ├── ir/                     # X-Macro OpList / GraphBuilder DSL / compile_ir Pass / ArchRegistry
-│   ├── backend/                # 统一后端抽象（推理 + 训练 + GGUF/Safetensors 持久化）
+│   ├── core/                   # ModelConfig / DType / JSON 解析与转义 / String / TensorShape
+│   ├── ir/                     # X-Macro OpList / GraphBuilder DSL / compile_ir / shared_prefix Pass / ArchRegistry
+│   ├── backend/                # 统一后端抽象（推理 + 训练 + MTP + 同头多请求 + GGUF/Safetensors）
 │   ├── model/                  # Model API / GPT-2 BPE 与 Tiktoken BPE Tokenizer
-│   ├── server/                 # OpenAI 兼容 HTTP API 路由（基于 third_party/cpp-httplib）
+│   ├── server/                 # OpenAI 兼容与同头多请求 HTTP API 路由（基于 third_party/cpp-httplib）
 │   └── data/                   # MNIST IDX 数据集加载器
 ├── src/
-│   ├── ir/pass.cpp             # cached_var 尺寸推导 + Prefill 尾部单 token 切片 Pass
-│   ├── model/                  # Model（含流式 generate_stream）与 Tokenizer 实现
-│   ├── server/openai_api.cpp   # /health, /v1/models, /v1/chat/completions, /v1/completions (SSE)
+│   ├── ir/                     # pass.cpp (cached_var 推导) + shared_prefix.cpp (同头多请求两阶段 IR 改写)
+│   ├── model/                  # Model（含流式 generate_stream 与 generate_shared_prefix）与 Tokenizer
+│   ├── server/openai_api.cpp   # /health, /v1/models, /v1/chat/completions, /v1/completions, /v1/shared_prefix/*
 │   ├── arch/                   # qwen2.cpp / qwen4.cpp / mnist_mlp.cpp 声明式架构定义
 │   ├── data/mnist_dataset.cpp  # MNIST IDX 解析器
 │   └── backend/
@@ -52,10 +56,12 @@ llmoo/
 │       ├── mlx/                # mlx_backend.cpp + qwen4_ple.hpp (128-shard N-gram PLE)
 │       └── cpu/cpu_backend.cpp
 ├── apps/
-│   ├── llmoo_server.cpp        # OpenAI 兼容 HTTP API 服务可执行文件
-│   ├── verify_qwen.cpp         # Qwen2.5 / Qwen4 数值对齐与端到端生成验证（中英文）
-│   ├── bench_llmoo.cpp         # Prefill / Decode 吞吐基准工具（支持 GGUF 与 Safetensors 目录）
-│   └── train_mnist.cpp         # MNIST 空模型从 0 训练 + GGUF 导出/交叉评测
+│   ├── llmoo_server.cpp               # OpenAI 兼容 HTTP API 服务（同时挂载 /v1/shared_prefix/*）
+│   ├── llmoo_shared_prefix.cpp        # 同头多请求独立可执行文件（一致性校验 + KV 内存与吞吐基准）
+│   ├── llmoo_shared_prefix_server.cpp # 同头多请求独立专用 HTTP 服务
+│   ├── verify_qwen.cpp                # Qwen2.5 / Qwen4 数值对齐与端到端生成验证（中英文）
+│   ├── bench_llmoo.cpp                # Prefill / Decode 吞吐基准工具（支持 GGUF 与 Safetensors 目录）
+│   └── train_mnist.cpp                # MNIST 空模型从 0 训练 + GGUF 导出/交叉评测
 ├── tests/
 │   ├── test_ir_pass.cpp        # KV / Ring / Set / Qwen4 cached_var IR Pass 与 Tiktoken 单测
 │   └── test_training.cpp       # 空模型训练收敛 + GGUF 保存重载单测
@@ -173,7 +179,46 @@ curl http://127.0.0.1:8080/v1/completions \
   -d '{"model":"qwen","prompt":"The capital of France is","max_tokens":32,"temperature":0}'
 ```
 
-### 6. MNIST 手写数字从 0 训练与跨后端评测
+### 6. 同头多请求（Shared-Prefix Multi-Request）独立工具与专用服务
+
+```bash
+# 1) 独立 CLI 验证模式（同时传入 1 个共同前缀 + B 个不同后缀，自动与 B 次独立请求逐字比对并输出 KV 节省量）
+./build_mlx/llmoo_shared_prefix models/qwen2.5-0.5b-instruct-q8_0.gguf --max-tokens 32
+
+# 2) 独立 CLI 吞吐与内存基准模式（B=1,2,4,8,16 对比传统独立逐条执行）
+./build_mlx/llmoo_shared_prefix --bench models/qwen2.5-0.5b-instruct-q8_0.gguf 512 64 3
+./build_mlx/llmoo_shared_prefix --bench models/qwen2.5-0.5b-instruct-q8_0.gguf 2048 64 2
+
+# 3) 独立专用 HTTP 服务（基于 third_party/cpp-httplib；主服务 llmoo_server 也已同步挂载相同路由）
+./build_mlx/llmoo_shared_prefix_server --model models/qwen2.5-0.5b-instruct-q8_0.gguf --port 8081 --ctx 4096
+
+# 4) 调用同头多请求 Completions 路由
+curl http://127.0.0.1:8081/v1/shared_prefix/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "prefix": "Background: France->Paris, Japan->Tokyo, Germany->Berlin.\n",
+    "suffixes": [
+      "Question: Capital of France?\nAnswer:",
+      "Question: Capital of Japan?\nAnswer:",
+      "Question: Capital of Germany?\nAnswer:"
+    ],
+    "max_tokens": 24
+  }'
+
+# 5) 调用同头多请求 Chat 路由
+curl http://127.0.0.1:8081/v1/shared_prefix/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "shared_messages": [{"role":"system","content":"You are a concise geography assistant."}],
+    "requests": [
+      {"messages": [{"role":"user","content":"What is the capital of France?"}]},
+      {"messages": [{"role":"user","content":"What is the capital of Japan?"}]}
+    ],
+    "max_tokens": 32
+  }'
+```
+
+### 7. MNIST 手写数字从 0 训练与跨后端评测
 
 ```bash
 ./scripts/download_mnist.sh
@@ -259,3 +304,32 @@ x >> linear("state.weight") >> cache_set(ssm_state) >> s;
 >    - 采用栈缓冲 + macOS GCD `dispatch_apply_f`（并发上限 16 路并发 `pread`）替代串行读盘，在省去 ~22 GiB 统一内存的同时，Decode 吞吐从 96.45 tok/s 飙升至 **119.67 tok/s**（仅比全内存慢 0.4%！）。
 > 4. **MTP 投机解码与稀疏 MoE 自适应草案深度**：
 >    - 与稠密模型不同，Qwen4 拥有 256 选 8 稀疏 MoE：验证块大小从 `L=1`（8 专家）增至 `L=2`（~13 唯一专家）再至 `L=4`（~19–22 唯一专家）时，MoE 权重访存同步扩张。`llmoo` 为此实现了 **6 个 `L=2..4` 专家去重批量验证核**（单次读权重跨 token 复用）与**基于边际命中率的自适应 `K_draft=auto[1..3]` 策略**，在 `p=163` 高熵文本下自动锁定低开销模式达 **134.0 tok/s**，在 `p=583` 真实技术文档续写下达 **151.8 tok/s**（固定 `K=2` 达 **157.2 tok/s**），且带 MTP Prefill 速度（`3,799 tok/s`）领先 `oMLX.app`（`3,345 tok/s`）**+13.6%**。
+
+---
+
+### 3. 同头多请求（Shared-Prefix Multi-Request）调研结论与 M5 Max 实测基准
+
+#### 调研结论与技术评估
+1. **业界成熟先例**：同头多请求优化在现代推理系统中已有成熟理论与工程先例，分为两层：
+   - **KV 内存共享层**：vLLM Automatic Prefix Caching（基于哈希链的 PagedAttention 物理块引用计数）、SGLang RadixAttention（前缀树跨请求复用）、`llama.cpp` `seq_id` 前缀槽复用。
+   - **计算与带宽加速层**：**Hydragen**（Stanford 2024）与 **FlashInfer / vLLM Cascade Attention**——将注意力拆分为「所有 $B$ 个请求共享单份 `K_prefix, V_prefix` 的前缀注意力」与「各自私有后缀注意力」，再通过精确 **Online-Softmax Log-Sum-Exp (LSE)** 合并，不仅消除 $(B-1)\times P$ 份 KV 内存冗余，还把 $B$ 次前缀 KV 重复读取合并为 **1 次读取**。
+2. **技术边界与注意事项（无致命缺陷，但需架构感知）**：
+   - **纯 Transformer / GQA 架构（Qwen2.5 / Llama 等）**：KV 占用随前缀长度 $O(P)$ 线性增长，**无技术缺陷，收益极大**（KV 内存节省可达 **80%–93%**，且批量 Decode 同时复用模型权重与前缀 KV 带宽）。
+   - **混合 SSM / 线性注意力架构（如 Qwen4 Gated DeltaNet）**：GDN 将整段前缀压缩为定长 $O(1)$ 递推状态矩阵 $S_t$（每层 4.19 MB），后缀一旦分叉状态即演化不同，必须为 $B$ 条分支各自保存一份递推状态（仅 Attention/QSA 层的 KV 可共享 1 份，且前缀 Prefill 仍省去 $(B-1)\times$ 计算）。
+   - **变长后缀处理**：不同后缀长度 $S_1 \neq \dots \neq S_B$ 导致 Decode 时每条请求拥有不同 RoPE 位置 `pos[b] = P + S_b + step`；`llmoo` 通过原生 per-batch `mx::fast::rope(..., pos_offsets)` 与 1D `suf_lens[B]` 有效掩码实现零填充污染的逐 token 精确等价。
+3. **`llmoo` IR 级专属优化**：借助 `compile_shared_prefix_ir` 自动 IR-to-IR Pass，无需重写模型即可将任意 GQA 模型自动编译为 **Phase 1（单份共享前缀 KV）+ Phase 2（`CASCADE_GQA_ATTENTION` + Split-P Hydragen Metal 核）**，并精确推导 KV 内存节省量。
+
+#### Apple M5 Max 实测基准（Qwen2.5-0.5B-Instruct Q8_0，MLX Hydragen Cascade vs 独立逐条请求，生成 `G=64 tok/req`）
+
+| 前缀长度 `P` | 并发数 `B` | 共享 KV 内存 | 传统独立 KV | **KV 内存节省** | 同头批量总耗时 | 传统独立总耗时 | **端到端加速比** | **聚合 Decode 吞吐** |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `512` | `2` | `7.76 MB` | `13.76 MB` | **43.6%** | `174.3 ms` | `259.2 ms` | **1.49×** | `794.2 tok/s` |
+| `512` | `4` | `9.52 MB` | `27.52 MB` | **65.4%** | `187.1 ms` | `484.8 ms` | **2.59×** | `1,362.8 tok/s` |
+| `512` | `8` | `13.41 MB` | `55.41 MB` | **75.8%** | `240.0 ms` | `1,003.0 ms` | **4.18×** | `2,325.7 tok/s` |
+| `512` | `16` | **`20.81 MB`** | `110.81 MB` | **81.2%** | **`228.8 ms`** | `2,041.2 ms` | **8.92×** | **`4,832.7 tok/s`** |
+| `1024` | `8` | `19.41 MB` | `103.41 MB` | **81.2%** | `241.7 ms` | `1,170.7 ms` | **4.84×** | `2,387.9 tok/s` |
+| `1024` | `16` | **`26.81 MB`** | `206.81 MB` | **87.0%** | **`272.4 ms`** | `2,341.3 ms` | **8.60×** | **`4,305.2 tok/s`** |
+| `2048` | `8` | `31.41 MB` | `199.41 MB` | **84.3%** | `289.7 ms` | `1,353.5 ms` | **4.67×** | `2,121.4 tok/s` |
+| `2048` | `16` | **`38.81 MB`** | `398.81 MB` | **90.3%** | **`348.7 ms`** | `2,704.9 ms` | **7.76×** | **`3,559.1 tok/s`** |
+
+> 注：GGML 后端（`./build/llmoo_shared_prefix`）在 `P=1024, B=16` 下同样实现 **87.0% KV 内存节省**（`26.81 MB` vs `206.81 MB`）与 100% 前缀 Prefill 复用（4/4 变长后缀逐 token 完全一致，1.17× 端到端提速）；MLX 后端叠加 Split-P Hydragen Cascade Attention 与批量权重复用后，在 `B=16` 实现 **7.76×–8.92× 端到端提速**！

@@ -29,7 +29,8 @@ namespace llmoo {
     X(PLE_LAYER)         \
     X(GATED_DELTANET)    \
     X(QSA_ATTENTION)     \
-    X(SPARSE_MOE)
+    X(SPARSE_MOE)        \
+    X(CASCADE_GQA_ATTENTION)
 
 enum class OpType : uint8_t {
 #define LLMOO_ENUM_ITEM(NAME) NAME,

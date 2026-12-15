@@ -48,7 +48,8 @@ bool is_cross_token_or_stateful_op(OpType op) {
            op == OpType::EMBEDDING      ||
            op == OpType::PLE_LAYER      ||
            op == OpType::GATED_DELTANET ||
-           op == OpType::QSA_ATTENTION;
+           op == OpType::QSA_ATTENTION  ||
+           op == OpType::CASCADE_GQA_ATTENTION;
 }
 
 } // namespace
@@ -130,6 +131,7 @@ bool compile_ir(const ModelIR&        ir,
             case OpType::SILU:
             case OpType::SWIGLU:
             case OpType::GQA_ATTENTION:
+            case OpType::CASCADE_GQA_ATTENTION:
             case OpType::RESIDUAL_ADD:
             case OpType::HC_INJECT:
             case OpType::SPARSE_MOE: {

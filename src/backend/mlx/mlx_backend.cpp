@@ -789,6 +789,547 @@ public:
         return true;
     }
 
+    // 10. 同头多请求（Shared-Prefix Multi-Request）批执行：
+    //     - 标准 GQA 架构 (Qwen2/Llama): Phase 1 单份前缀 KV [1, Hkv, P, D] + Phase 2 批量 Hydragen/Cascade Split Attention
+    //     - 混合 SSM+QSA 架构 (Qwen4): Phase 1 单次前缀 + GDN/PLE 状态快照 + QSA 前缀 KV 零复制复用
+    bool execute_shared_prefix_batch(const CompiledIR&                        base_compiled,
+                                     const CompiledSharedPrefixIR&            sp_compiled,
+                                     const std::vector<int32_t>&              prefix_tokens,
+                                     const std::vector<std::vector<int32_t>>& suffixes,
+                                     int                                      max_new_tokens,
+                                     int                                      eos_id,
+                                     int                                      bos_id,
+                                     const std::vector<int>&                  eos_ids,
+                                     SharedPrefixResult&                      out_result) override {
+        out_result = SharedPrefixResult{};
+        if (prefix_tokens.empty() || suffixes.empty()) return false;
+        if (!plan_built_) build_exec_plan(base_compiled);
+
+        const int B = static_cast<int>(suffixes.size());
+        const int P_orig = static_cast<int>(prefix_tokens.size());
+        out_result.token_ids.resize(static_cast<size_t>(B));
+        out_result.finish_reasons.assign(static_cast<size_t>(B), "stop");
+        out_result.prefix_tokens        = P_orig;
+        out_result.shared_kv_bytes      = sp_compiled.total_shared_kv_bytes;
+        out_result.independent_kv_bytes = sp_compiled.independent_kv_bytes;
+        out_result.saved_kv_bytes       = sp_compiled.saved_kv_bytes;
+        out_result.kv_savings_pct       = sp_compiled.kv_savings_pct;
+
+        auto is_stop = [&](int32_t tid) {
+            if (tid == eos_id || tid == bos_id) return true;
+            if (std::find(eos_ids.begin(), eos_ids.end(), tid) != eos_ids.end()) return true;
+            return std::find(cfg_.eos_ids.begin(), cfg_.eos_ids.end(), tid) != cfg_.eos_ids.end();
+        };
+
+        // ---- 路径 B：混合架构（如 Qwen4 GDN+PLE+QSA）：单次前缀 Prefill + GDN/PLE 状态快照 + QSA KV 复用 ----
+        if (!sp_compiled.uses_cascade_attention || !ple_tables_.empty() || !gdn_plans_.empty()) {
+            out_result.used_cascade_batch = false;
+            reset_caches();
+            const bool saved_mtp_ready = mtp_.ready;
+            mtp_.ready = false; // 保证快照与复用的确定性
+
+            int32_t prefix_next = 0;
+            auto t0 = std::chrono::steady_clock::now();
+            if (!execute_greedy(base_compiled, prefix_tokens, 0, prefix_next)) {
+                mtp_.ready = saved_mtp_ready;
+                return false;
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            out_result.prefix_prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+            // 快照前缀结束时的 GDN/PLE 状态（QSA KV[0..P) 保持单份原位共享）
+            std::vector<mx::array> saved_gdn_conv, saved_gdn_ssm, saved_ple_conv;
+            std::vector<std::vector<int64_t>> saved_ple_hist;
+            saved_gdn_conv.reserve(gdn_plans_.size());
+            saved_gdn_ssm.reserve(gdn_plans_.size());
+            for (const auto& g : gdn_plans_) {
+                saved_gdn_conv.push_back(g.conv_state);
+                saved_gdn_ssm.push_back(g.ssm_state);
+            }
+            saved_ple_conv.reserve(ple_plans_.size());
+            for (const auto& p : ple_plans_) saved_ple_conv.push_back(p.conv_state);
+            saved_ple_hist.reserve(ple_tables_.size());
+            for (const auto& tbl : ple_tables_) saved_ple_hist.push_back(tbl.save_history());
+
+            double sum_suf_ms = 0.0, sum_dec_ms = 0.0;
+            for (int b = 0; b < B; ++b) {
+                for (size_t i = 0; i < gdn_plans_.size(); ++i) {
+                    gdn_plans_[i].conv_state = saved_gdn_conv[i];
+                    gdn_plans_[i].ssm_state  = saved_gdn_ssm[i];
+                }
+                for (size_t i = 0; i < ple_plans_.size(); ++i) ple_plans_[i].conv_state = saved_ple_conv[i];
+                for (size_t i = 0; i < ple_tables_.size(); ++i) ple_tables_[i].restore_history(saved_ple_hist[i]);
+                for (auto& q : qsa_plans_) trim_qsa_block_cache(q, P_orig);
+
+                const auto& suf = suffixes[static_cast<size_t>(b)];
+                out_result.suffix_tokens_total += static_cast<int>(suf.size());
+                int32_t first_tok = prefix_next;
+                int     n_past    = P_orig;
+                if (!suf.empty()) {
+                    auto ts0 = std::chrono::steady_clock::now();
+                    if (!execute_greedy(base_compiled, suf, P_orig, first_tok)) {
+                        mtp_.ready = saved_mtp_ready;
+                        return false;
+                    }
+                    auto ts1 = std::chrono::steady_clock::now();
+                    sum_suf_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+                    n_past = P_orig + static_cast<int>(suf.size());
+                }
+                if (max_new_tokens <= 0 || is_stop(first_tok)) {
+                    out_result.finish_reasons[static_cast<size_t>(b)] = (max_new_tokens <= 0) ? "length" : "stop";
+                    continue;
+                }
+                out_result.token_ids[static_cast<size_t>(b)].push_back(first_tok);
+                out_result.completion_tokens_total += 1;
+                if (max_new_tokens > 1) {
+                    std::vector<int32_t> rest;
+                    auto td0 = std::chrono::steady_clock::now();
+                    if (!decode_greedy_steps(base_compiled, first_tok, n_past, max_new_tokens - 1,
+                                             eos_id, bos_id, true, rest)) {
+                        mtp_.ready = saved_mtp_ready;
+                        return false;
+                    }
+                    auto td1 = std::chrono::steady_clock::now();
+                    sum_dec_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
+                    bool hit_stop = false;
+                    for (int32_t tid : rest) {
+                        if (is_stop(tid)) { hit_stop = true; break; }
+                        out_result.token_ids[static_cast<size_t>(b)].push_back(tid);
+                        out_result.completion_tokens_total += 1;
+                    }
+                    out_result.finish_reasons[static_cast<size_t>(b)] = hit_stop ? "stop" : "length";
+                } else {
+                    out_result.finish_reasons[static_cast<size_t>(b)] = "length";
+                }
+            }
+            mtp_.ready = saved_mtp_ready;
+            out_result.suffix_prefill_ms = sum_suf_ms;
+            out_result.decode_ms         = sum_dec_ms;
+            return true;
+        }
+
+        // ---- 路径 A：标准 GQA Transformer — 完整 Hydragen / Cascade Split Attention 批量执行 ----
+        // 查找 CASCADE_GQA_ATTENTION 绑定的共享前缀 K/V 缓存名
+        std::string k_cache_name, v_cache_name;
+        for (const auto& op : sp_compiled.suffix_compiled.ir.ops) {
+            if (op.op == OpType::CASCADE_GQA_ATTENTION && op.cache_refs.size() >= 2) {
+                k_cache_name = op.cache_refs[0];
+                v_cache_name = op.cache_refs[1];
+                break;
+            }
+        }
+        auto kit = cache_banks_.find(k_cache_name);
+        auto vit = cache_banks_.find(v_cache_name);
+        const int hdim = resolve_head_dim();
+        if (kit == cache_banks_.end() || vit == cache_banks_.end() || (hdim % 32 != 0) || hdim > 256) {
+            return Backend::execute_shared_prefix_batch(
+                base_compiled, sp_compiled, prefix_tokens, suffixes,
+                max_new_tokens, eos_id, bos_id, eos_ids, out_result);
+        }
+
+        // 若存在空后缀且前缀长度 >= 2，将前缀末 token 移入所有后缀头部，确保每个后缀长度 S_b >= 1
+        std::vector<int32_t> eff_prefix = prefix_tokens;
+        std::vector<std::vector<int32_t>> eff_suffixes = suffixes;
+        bool has_empty_suf = false;
+        for (const auto& s : eff_suffixes) {
+            if (s.empty()) { has_empty_suf = true; break; }
+        }
+        if (has_empty_suf) {
+            if (eff_prefix.size() < 2) {
+                return Backend::execute_shared_prefix_batch(
+                    base_compiled, sp_compiled, prefix_tokens, suffixes,
+                    max_new_tokens, eos_id, bos_id, eos_ids, out_result);
+            }
+            int32_t pivot = eff_prefix.back();
+            eff_prefix.pop_back();
+            for (auto& s : eff_suffixes) {
+                s.insert(s.begin(), pivot);
+            }
+        }
+
+        const int P_eff = static_cast<int>(eff_prefix.size());
+        int S_max = 0;
+        std::vector<int32_t> suf_lens_host(static_cast<size_t>(B), 0);
+        for (int b = 0; b < B; ++b) {
+            int sb = static_cast<int>(eff_suffixes[static_cast<size_t>(b)].size());
+            suf_lens_host[static_cast<size_t>(b)] = sb;
+            S_max = std::max(S_max, sb);
+            out_result.suffix_tokens_total += static_cast<int>(suffixes[static_cast<size_t>(b)].size());
+        }
+
+        CacheBank* k_bank = &kit->second;
+        CacheBank* v_bank = &vit->second;
+        const int  n_layers = cfg_.n_layer;
+        const int  n_kv     = cfg_.n_head_kv;
+        const mx::Dtype kv_dtype = k_bank->dtype;
+
+        // 1. Phase 1 (B=1): 单次执行共同前缀图，仅在显存中生成 1 份共享 prefix_k / prefix_v [1, Hkv, P_eff, D]
+        reset_caches();
+        auto tp0 = std::chrono::steady_clock::now();
+        {
+            mx::array p_ids(eff_prefix.data(), {P_eff}, mx::int32);
+            mx::array p_logits = run_llm_plan(base_compiled, p_ids, &eff_prefix, 0);
+            std::vector<mx::array> eval_p;
+            eval_p.reserve(static_cast<size_t>(n_layers) * 2 + 1);
+            eval_p.push_back(p_logits);
+            for (int l = 0; l < n_layers; ++l) {
+                eval_p.push_back(k_bank->layers[static_cast<size_t>(l)]);
+                eval_p.push_back(v_bank->layers[static_cast<size_t>(l)]);
+            }
+            mx::eval(eval_p);
+        }
+        auto tp1 = std::chrono::steady_clock::now();
+        out_result.prefix_prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+
+        std::vector<mx::array> prefix_k, prefix_v;
+        prefix_k.reserve(static_cast<size_t>(n_layers));
+        prefix_v.reserve(static_cast<size_t>(n_layers));
+        for (int l = 0; l < n_layers; ++l) {
+            prefix_k.push_back(mx::slice(k_bank->layers[static_cast<size_t>(l)],
+                                         {0, 0, 0, 0}, {1, n_kv, P_eff, hdim}));
+            prefix_v.push_back(mx::slice(v_bank->layers[static_cast<size_t>(l)],
+                                         {0, 0, 0, 0}, {1, n_kv, P_eff, hdim}));
+        }
+
+        // 2. Phase 2 私有后缀 KV 分配：每层仅分配 [B, Hkv, S_cap, D]，绝不复制 P_eff 前缀！
+        const int S_cap = S_max + std::max(1, max_new_tokens);
+        std::vector<mx::array> priv_k, priv_v;
+        priv_k.reserve(static_cast<size_t>(n_layers));
+        priv_v.reserve(static_cast<size_t>(n_layers));
+        for (int l = 0; l < n_layers; ++l) {
+            priv_k.push_back(mx::zeros({B, n_kv, S_cap, hdim}, kv_dtype));
+            priv_v.push_back(mx::zeros({B, n_kv, S_cap, hdim}, kv_dtype));
+        }
+
+        // 精确回填实际 GPU KV 内存占用
+        const size_t el_bytes = mx::size_of(kv_dtype);
+        const size_t kv_per_tok_all_layers =
+            static_cast<size_t>(n_layers) * 2u * static_cast<size_t>(n_kv) * static_cast<size_t>(hdim) * el_bytes;
+        out_result.shared_kv_bytes      = (static_cast<size_t>(P_eff) + static_cast<size_t>(B) * static_cast<size_t>(S_cap)) * kv_per_tok_all_layers;
+        out_result.independent_kv_bytes = static_cast<size_t>(B) * (static_cast<size_t>(P_eff) + static_cast<size_t>(S_cap)) * kv_per_tok_all_layers;
+        out_result.saved_kv_bytes       = (out_result.independent_kv_bytes > out_result.shared_kv_bytes)
+                                              ? (out_result.independent_kv_bytes - out_result.shared_kv_bytes)
+                                              : 0;
+        out_result.kv_savings_pct       = (out_result.independent_kv_bytes > 0)
+                                              ? (100.0 * static_cast<double>(out_result.saved_kv_bytes) /
+                                                 static_cast<double>(out_result.independent_kv_bytes))
+                                              : 0.0;
+        out_result.used_cascade_batch   = true;
+
+        // 3. Phase 2a: B 路并发后缀 Prefill ([B, S_max])，右填充并按 S_b-1 精准提取各自末 token logits
+        std::vector<int32_t> suf_mat(static_cast<size_t>(B) * static_cast<size_t>(S_max), 0);
+        std::vector<int32_t> last_idx_host(static_cast<size_t>(B), 0);
+        for (int b = 0; b < B; ++b) {
+            const auto& s = eff_suffixes[static_cast<size_t>(b)];
+            for (size_t t = 0; t < s.size(); ++t) {
+                suf_mat[static_cast<size_t>(b) * static_cast<size_t>(S_max) + t] = s[t];
+            }
+            last_idx_host[static_cast<size_t>(b)] = static_cast<int32_t>(s.size() - 1);
+        }
+
+        mx::array suf_ids_gpu(suf_mat.data(), {B, S_max}, mx::int32);
+        mx::array suf_lens_gpu(suf_lens_host.data(), {B}, mx::int32);
+        mx::array last_idx_gpu(last_idx_host.data(), {B, 1, 1}, mx::int32);
+        mx::array prefill_pos_gpu = mx::full({B}, P_eff, mx::int32);
+
+        auto ts0 = std::chrono::steady_clock::now();
+        mx::array suf_logits = run_shared_prefix_phase2_step(
+            suf_ids_gpu, B, S_max, /*write_pos=*/0, /*s_cur=*/S_max,
+            S_max, S_cap, /*is_decode=*/false, prefill_pos_gpu, suf_lens_gpu,
+            &last_idx_gpu, k_bank, v_bank, prefix_k, prefix_v, priv_k, priv_v);
+        mx::array cur_toks = mx::reshape(
+            mx::astype(mx::argmax(mx::reshape(suf_logits, {B, cfg_.n_vocab}), -1), mx::int32), {B});
+        mx::eval(cur_toks);
+        auto ts1 = std::chrono::steady_clock::now();
+        out_result.suffix_prefill_ms = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+
+        std::vector<bool> finished(static_cast<size_t>(B), false);
+        int active_cnt = 0;
+        {
+            const int32_t* p = cur_toks.data<int32_t>();
+            for (int b = 0; b < B; ++b) {
+                if (max_new_tokens <= 0) {
+                    finished[static_cast<size_t>(b)] = true;
+                    out_result.finish_reasons[static_cast<size_t>(b)] = "length";
+                } else if (is_stop(p[b])) {
+                    finished[static_cast<size_t>(b)] = true;
+                    out_result.finish_reasons[static_cast<size_t>(b)] = "stop";
+                } else {
+                    out_result.token_ids[static_cast<size_t>(b)].push_back(p[b]);
+                    out_result.completion_tokens_total += 1;
+                    if (max_new_tokens == 1) {
+                        finished[static_cast<size_t>(b)] = true;
+                        out_result.finish_reasons[static_cast<size_t>(b)] = "length";
+                    } else {
+                        ++active_cnt;
+                    }
+                }
+            }
+        }
+        if (active_cnt == 0 || max_new_tokens <= 1) {
+            return true;
+        }
+
+        // 4. Phase 2b: B 路并发异步流水线 Decode（模型权重仅读 1 次 + 单份共享前缀 KV 经 Cascade 核读 1 次！）
+        std::vector<int32_t> pos_host(static_cast<size_t>(B));
+        for (int b = 0; b < B; ++b) {
+            pos_host[static_cast<size_t>(b)] = P_eff + suf_lens_host[static_cast<size_t>(b)];
+        }
+
+        auto submit_decode = [&](const mx::array& in_toks_1d, int step) -> mx::array {
+            std::vector<int32_t> step_pos(static_cast<size_t>(B));
+            for (int b = 0; b < B; ++b) step_pos[static_cast<size_t>(b)] = pos_host[static_cast<size_t>(b)] + step;
+            mx::array pos_gpu(step_pos.data(), {B}, mx::int32);
+            mx::array ids_2d = mx::reshape(in_toks_1d, {B, 1});
+            mx::array logits = run_shared_prefix_phase2_step(
+                ids_2d, B, 1, /*write_pos=*/S_max + step, /*s_cur=*/S_max + step + 1,
+                S_max, S_cap, /*is_decode=*/true, pos_gpu, suf_lens_gpu,
+                nullptr, k_bank, v_bank, prefix_k, prefix_v, priv_k, priv_v);
+            return mx::reshape(mx::astype(mx::argmax(mx::reshape(logits, {B, cfg_.n_vocab}), -1), mx::int32), {B});
+        };
+
+        auto td0 = std::chrono::steady_clock::now();
+        const int dec_steps = max_new_tokens - 1;
+        mx::array pending_toks = submit_decode(cur_toks, 0);
+        mx::async_eval(pending_toks);
+
+        for (int step = 1; step < dec_steps; ++step) {
+            mx::array next_pending = submit_decode(pending_toks, step);
+            mx::async_eval(next_pending);
+
+            mx::eval(pending_toks);
+            const int32_t* p = pending_toks.data<int32_t>();
+            active_cnt = 0;
+            for (int b = 0; b < B; ++b) {
+                if (finished[static_cast<size_t>(b)]) continue;
+                if (is_stop(p[b])) {
+                    finished[static_cast<size_t>(b)] = true;
+                    out_result.finish_reasons[static_cast<size_t>(b)] = "stop";
+                } else {
+                    out_result.token_ids[static_cast<size_t>(b)].push_back(p[b]);
+                    out_result.completion_tokens_total += 1;
+                    ++active_cnt;
+                }
+            }
+            if (active_cnt == 0) {
+                mx::eval(next_pending);
+                auto td1 = std::chrono::steady_clock::now();
+                out_result.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+                return true;
+            }
+            pending_toks = std::move(next_pending);
+        }
+
+        // 读回最后一步
+        mx::eval(pending_toks);
+        const int32_t* p = pending_toks.data<int32_t>();
+        for (int b = 0; b < B; ++b) {
+            if (finished[static_cast<size_t>(b)]) continue;
+            if (is_stop(p[b])) {
+                out_result.finish_reasons[static_cast<size_t>(b)] = "stop";
+            } else {
+                out_result.token_ids[static_cast<size_t>(b)].push_back(p[b]);
+                out_result.completion_tokens_total += 1;
+                out_result.finish_reasons[static_cast<size_t>(b)] = "length";
+            }
+        }
+        auto td1 = std::chrono::steady_clock::now();
+        out_result.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+        return true;
+    }
+
+    // Phase 2 批量执行单步（Suffix Prefill [B, S_max] 或 Batched Decode [B, 1]）：
+    // 复用扁平化融合计划 + Hydragen/Cascade Split Attention（单份只读 prefix_k/v + 私有 priv_k/v）
+    mx::array run_shared_prefix_phase2_step(const mx::array&          ids_2d,
+                                            int                       B,
+                                            int                       L,
+                                            int                       write_pos,
+                                            int                       s_cur,
+                                            int                       s_max,
+                                            int                       s_cap,
+                                            bool                      is_decode,
+                                            const mx::array&          pos_offsets_1d,
+                                            const mx::array&          suf_lens_gpu,
+                                            const mx::array*          last_idx_gpu,
+                                            const CacheBank*          k_bank,
+                                            const CacheBank*          v_bank,
+                                            const std::vector<mx::array>& prefix_k,
+                                            const std::vector<mx::array>& prefix_v,
+                                            std::vector<mx::array>&   priv_k,
+                                            std::vector<mx::array>&   priv_v) {
+        const int hdim     = resolve_head_dim();
+        const int n_head   = cfg_.n_head;
+        const int n_kv     = cfg_.n_head_kv;
+        const int gqa      = n_head / std::max(1, n_kv);
+        const int tile_p   = (hdim <= 128) ? 16 : 8;
+        const int p_len    = prefix_k[0].shape(2);
+        const int n_splits = (p_len >= 128) ? std::clamp((p_len + 63) / 64, 1, 16) : 1;
+        const mx::Dtype kv_dtype = k_bank->dtype;
+
+        // 提前在循环外构造一次共享维参缓冲（避免 24 层重复分配）
+        const int32_t pre_dims_host[4] = {B, L, p_len, n_splits};
+        mx::array pre_dims_gpu(pre_dims_host, {4}, mx::int32);
+        const int32_t suf_dims_host[6] = {L, s_cur, s_max, s_cap, n_splits, B};
+        mx::array suf_dims_gpu(suf_dims_host, {6}, mx::int32);
+
+        std::vector<std::optional<mx::array>> slots(num_slots_);
+        slots[static_cast<size_t>(tokens_slot_id_)] = ids_2d;
+        int cur_L = L;
+
+        for (size_t sidx = 0; sidx < plan_.size(); ++sidx) {
+            if (last_idx_gpu && cur_L > 1 && static_cast<int>(sidx) == plan_slice_step_idx_) {
+                for (int sid : slice_live_slot_ids_) {
+                    auto& opt = slots[static_cast<size_t>(sid)];
+                    if (opt.has_value() && opt->ndim() == 3 && opt->shape(1) == cur_L) {
+                        opt = mx::take_along_axis(*opt, *last_idx_gpu, 1); // [B, 1, D]
+                    }
+                }
+                cur_L = 1;
+            }
+
+            const CompiledStep& st = plan_[sidx];
+            if (st.kind == StepKind::FusedLinear) {
+                const auto& fl = fused_linears_[st.fused_idx];
+                const mx::array& x = *slots[static_cast<size_t>(fl.in_slot)];
+                mx::array merged = mx::quantized_matmul(
+                    x, fl.qw.w, fl.qw.scales, fl.qw.biases,
+                    true, fl.qw.group_size, fl.qw.bits, fl.qw.mode);
+                if (fl.bias.has_value()) merged = mx::add(merged, *fl.bias);
+                auto parts = (fl.uniform_splits > 0)
+                                 ? mx::split(merged, fl.uniform_splits, -1)
+                                 : mx::split(merged, fl.split_indices, -1);
+                for (size_t k = 0; k < fl.out_slots.size(); ++k) {
+                    slots[static_cast<size_t>(fl.out_slots[k])] = std::move(parts[k]);
+                }
+                continue;
+            }
+
+            if (st.kind == StepKind::FusedResidualRmsNorm) {
+                auto res = compiled_add_rmsnorm_({
+                    *slots[static_cast<size_t>(st.in0)],
+                    *slots[static_cast<size_t>(st.in1)],
+                    *st.dw
+                });
+                slots[static_cast<size_t>(st.out)]  = std::move(res[0]);
+                slots[static_cast<size_t>(st.out2)] = std::move(res[1]);
+                continue;
+            }
+
+            switch (st.op) {
+                case OpType::EMBEDDING: {
+                    const mx::array& ids = *slots[static_cast<size_t>(st.in0)];
+                    if (st.qw) {
+                        slots[static_cast<size_t>(st.out)] = mx::dequantize(
+                            mx::take(st.qw->w, ids, 0),
+                            mx::take(st.qw->scales, ids, 0),
+                            mx::take(st.qw->biases, ids, 0),
+                            st.qw->group_size, st.qw->bits, st.qw->mode);
+                    } else {
+                        slots[static_cast<size_t>(st.out)] = mx::take(*st.dw, ids, 0);
+                    }
+                    break;
+                }
+                case OpType::RMS_NORM: {
+                    slots[static_cast<size_t>(st.out)] =
+                        mx::fast::rms_norm(*slots[static_cast<size_t>(st.in0)], *st.dw, cfg_.rms_eps);
+                    break;
+                }
+                case OpType::LINEAR: {
+                    const mx::array& x = *slots[static_cast<size_t>(st.in0)];
+                    mx::array out = st.qw
+                        ? mx::quantized_matmul(x, st.qw->w, st.qw->scales, st.qw->biases,
+                                               true, st.qw->group_size, st.qw->bits, st.qw->mode)
+                        : mx::matmul(x, mx::transpose(*st.dw));
+                    if (st.dbias) out = mx::add(out, *st.dbias);
+                    slots[static_cast<size_t>(st.out)] = std::move(out);
+                    break;
+                }
+                case OpType::ROPE_NEOX: {
+                    const mx::array& in = *slots[static_cast<size_t>(st.in0)];
+                    const int n_h = in.shape(2) / hdim;
+                    mx::array x4  = mx::transpose(mx::reshape(in, {B, cur_L, n_h, hdim}), {0, 2, 1, 3});
+                    slots[static_cast<size_t>(st.out)] =
+                        mx::fast::rope(x4, hdim, false, cfg_.rope_base, 1.0f, pos_offsets_1d);
+                    break;
+                }
+                case OpType::CACHE_APPEND: {
+                    mx::array src = *slots[static_cast<size_t>(st.in0)];
+                    if (src.dtype() != kv_dtype) src = mx::astype(src, kv_dtype);
+                    if (src.ndim() == 3) {
+                        src = mx::transpose(mx::reshape(src, {B, cur_L, n_kv, hdim}), {0, 2, 1, 3});
+                    }
+                    const size_t l = static_cast<size_t>(st.layer_idx);
+                    if (st.cache == k_bank) {
+                        priv_k[l] = mx::slice_update(priv_k[l], src,
+                                                     {0, 0, write_pos, 0},
+                                                     {B, n_kv, write_pos + cur_L, hdim});
+                        slots[static_cast<size_t>(st.out)] = priv_k[l];
+                    } else if (st.cache == v_bank) {
+                        priv_v[l] = mx::slice_update(priv_v[l], src,
+                                                     {0, 0, write_pos, 0},
+                                                     {B, n_kv, write_pos + cur_L, hdim});
+                        slots[static_cast<size_t>(st.out)] = priv_v[l];
+                    }
+                    break;
+                }
+                case OpType::GQA_ATTENTION:
+                case OpType::CASCADE_GQA_ATTENTION: {
+                    const size_t l = static_cast<size_t>(st.layer_idx);
+                    mx::array q = *slots[static_cast<size_t>(st.in0)];
+                    if (q.dtype() != kv_dtype) q = mx::astype(q, kv_dtype);
+                    const mx::array& kp = prefix_k[l]; // [1, Hkv, P_eff, D] — 全批次共享 1 份！
+                    const mx::array& vp = prefix_v[l];
+                    const int p_len = kp.shape(2);
+
+                    // Stage 1: Split-P Hydragen 共享前缀注意力（满载 M5 Max 全 GPU 核心 + 8 SG/TG 共享 SRAM 加载）
+                    const int total_q = B * gqa * cur_L;
+                    const int z_grid  = (total_q + 7) / 8;
+                    auto pre_out = kernel_cascade_prefix_attn_(
+                        {q, kp, vp, pre_dims_gpu},
+                        {{n_splits, B, n_head, cur_L, hdim}, {n_splits, B, n_head, cur_L}},
+                        {mx::float32, mx::float32},
+                        {256, n_kv * n_splits, z_grid},
+                        {256, 1, 1},
+                        {{"T", kv_dtype}, {"HQ", n_head}, {"HKV", n_kv},
+                         {"HDIM", hdim}, {"TILE_P", tile_p}},
+                        std::nullopt, false, {});
+
+                    // Stage 2: Split-P LSE 归约 + 私有后缀注意力合并（直接输出 [B, cur_L, n_embd]，零动态重编译）
+                    slots[static_cast<size_t>(st.out)] = kernel_cascade_suffix_merge_(
+                        {q, priv_k[l], priv_v[l], pre_out[0], pre_out[1], suf_lens_gpu, suf_dims_gpu},
+                        {{B, cur_L, n_head * hdim}},
+                        {kv_dtype},
+                        {32, n_head, B * cur_L},
+                        {32, 1, 1},
+                        {{"T", kv_dtype}, {"HQ", n_head}, {"HKV", n_kv},
+                         {"HDIM", hdim}, {"IS_DECODE", is_decode}},
+                        std::nullopt, false, {})[0];
+                    break;
+                }
+                case OpType::SWIGLU: {
+                    slots[static_cast<size_t>(st.out)] = compiled_swiglu_({
+                        *slots[static_cast<size_t>(st.in0)],
+                        *slots[static_cast<size_t>(st.in1)]
+                    })[0];
+                    break;
+                }
+                case OpType::RESIDUAL_ADD: {
+                    slots[static_cast<size_t>(st.out)] =
+                        mx::add(*slots[static_cast<size_t>(st.in0)], *slots[static_cast<size_t>(st.in1)]);
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+
+        mx::array logits = *slots[static_cast<size_t>(logits_slot_id_)];
+        if (logits.ndim() == 3 && logits.shape(1) > 1 && last_idx_gpu) {
+            logits = mx::take_along_axis(logits, *last_idx_gpu, 1);
+        }
+        return logits;
+    }
+
     bool forward_batch(const CompiledIR&         compiled,
                        const std::vector<float>& inputs,
                        int                       batch_size,
@@ -1008,6 +1549,7 @@ public:
     void op_GATED_DELTANET(const OpNode&, ExecCtx&) {}
     void op_QSA_ATTENTION(const OpNode&, ExecCtx&) {}
     void op_SPARSE_MOE(const OpNode&, ExecCtx&) {}
+    void op_CASCADE_GQA_ATTENTION(const OpNode&, ExecCtx&) {}
 
 private:
     int resolve_head_dim() const noexcept {
@@ -2664,6 +3206,191 @@ private:
                     float s = 0.0f;
                     for (int k = 0; k < 8; ++k) s += tg_acc[lane * 8 + k];
                     out[size_t(lane) * D + r] = bfloat16_t(s);
+                }
+            )METAL",
+            "", /*ensure_row_contiguous=*/true);
+
+        // ====================================================================
+        // 同头多请求 (Shared-Prefix Multi-Request) Hydragen / Cascade Attention 融合微内核
+        // ====================================================================
+        // 24. Cascade Stage 1: 8-SG 协作分块加载单份共享 K_prefix/V_prefix [1, HKV, P_LEN, HDIM] 至 TG SRAM，
+        //     跨批次 B 与 GQA 头共享单次 DRAM 读取，输出精确 FP32 (O_prefix, LSE_prefix)
+        kernel_cascade_prefix_attn_ = mx::fast::metal_kernel(
+            "llmoo_cascade_prefix_attn",
+            {"q", "k_p", "v_p", "dims"},
+            {"o_p", "lse_p"},
+            R"METAL(
+                uint sg   = simdgroup_index_in_threadgroup; // 0..7
+                uint lane = thread_index_in_simdgroup;      // 0..31
+                uint lid  = thread_position_in_threadgroup.x; // 0..255
+                constexpr int GQA   = HQ / HKV;
+                constexpr int ELEMS = HDIM / 32;
+
+                const uint B_RT     = uint(dims[0]);
+                const uint Q_LEN    = uint(dims[1]);
+                const uint P_LEN    = uint(dims[2]);
+                const uint N_SPLITS = uint(dims[3]);
+                const uint TOTAL_Q  = B_RT * uint(GQA) * Q_LEN;
+
+                uint kv_h = threadgroup_position_in_grid.y / N_SPLITS;
+                uint sp   = threadgroup_position_in_grid.y % N_SPLITS;
+
+                uint q_linear = threadgroup_position_in_grid.z * 8u + sg;
+                const bool active_q = (q_linear < TOTAL_Q);
+
+                uint qi   = q_linear % Q_LEN;
+                uint qtmp = q_linear / Q_LEN;
+                uint g    = qtmp % uint(GQA);
+                uint b    = qtmp / uint(GQA);
+                uint hq   = kv_h * uint(GQA) + g;
+
+                float qr[ELEMS];
+                float orv[ELEMS];
+                for (int e = 0; e < ELEMS; ++e) { qr[e] = 0.0f; orv[e] = 0.0f; }
+                if (active_q) {
+                    size_t q_off = ((size_t(b) * uint(HQ) + hq) * Q_LEN + qi) * uint(HDIM) + lane * uint(ELEMS);
+                    for (int e = 0; e < ELEMS; ++e) {
+                        qr[e] = float(q[q_off + uint(e)]);
+                    }
+                }
+
+                float m = -INFINITY;
+                float l = 0.0f;
+                const float scale = metal::rsqrt(float(HDIM));
+
+                const uint chunk = (P_LEN + N_SPLITS - 1u) / N_SPLITS;
+                const uint p_beg = sp * chunk;
+                const uint p_end = (p_beg + chunk <= P_LEN) ? (p_beg + chunk) : P_LEN;
+
+                threadgroup T tg_k[TILE_P * HDIM];
+                threadgroup T tg_v[TILE_P * HDIM];
+
+                for (uint p0 = p_beg; p0 < p_end; p0 += uint(TILE_P)) {
+                    uint tlen = (p0 + uint(TILE_P) <= p_end) ? uint(TILE_P) : (p_end - p0);
+                    const size_t kv_base = (size_t(kv_h) * P_LEN + p0) * uint(HDIM);
+                    const uint total_el  = tlen * uint(HDIM);
+                    for (uint idx = lid; idx < total_el; idx += 256u) {
+                        tg_k[idx] = k_p[kv_base + idx];
+                        tg_v[idx] = v_p[kv_base + idx];
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                    if (active_q) {
+                        for (uint t = 0; t < tlen; ++t) {
+                            uint row_off = t * uint(HDIM) + lane * uint(ELEMS);
+                            float dot = 0.0f;
+                            for (int e = 0; e < ELEMS; ++e) {
+                                dot += qr[e] * float(tg_k[row_off + uint(e)]);
+                            }
+                            float score = simd_sum(dot) * scale;
+                            float m_new = metal::max(m, score);
+                            float alpha = (m == -INFINITY) ? 0.0f : metal::exp(m - m_new);
+                            float beta  = metal::exp(score - m_new);
+                            l = l * alpha + beta;
+                            for (int e = 0; e < ELEMS; ++e) {
+                                orv[e] = orv[e] * alpha + beta * float(tg_v[row_off + uint(e)]);
+                            }
+                            m = m_new;
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+
+                if (active_q) {
+                    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+                    const size_t lse_stride = size_t(B_RT) * uint(HQ) * Q_LEN;
+                    const size_t q_flat     = (size_t(b) * uint(HQ) + hq) * Q_LEN + qi;
+                    const size_t o_off      = (size_t(sp) * lse_stride + q_flat) * uint(HDIM) + lane * uint(ELEMS);
+                    for (int e = 0; e < ELEMS; ++e) {
+                        o_p[o_off + uint(e)] = orv[e] * inv_l;
+                    }
+                    if (lane == 0) {
+                        lse_p[size_t(sp) * lse_stride + q_flat] = (l > 0.0f) ? (m + metal::log(l)) : -INFINITY;
+                    }
+                }
+            )METAL",
+            "", /*ensure_row_contiguous=*/true);
+
+        // 25. Cascade Stage 2: 融合 Split-P 前缀 LSE 归约 + 私有后缀注意力合并（支持变长后缀精确掩码，直接输出 [B, Q_LEN, HQ*HDIM]）
+        kernel_cascade_suffix_merge_ = mx::fast::metal_kernel(
+            "llmoo_cascade_suffix_merge",
+            {"q", "k_s", "v_s", "o_p", "lse_p", "suf_lens", "dims"},
+            {"out"},
+            R"METAL(
+                uint lane = thread_index_in_simdgroup; // 0..31
+                uint hq   = threadgroup_position_in_grid.y;
+                uint bq   = threadgroup_position_in_grid.z;
+                constexpr int GQA   = HQ / HKV;
+                constexpr int ELEMS = HDIM / 32;
+
+                const uint Q_LEN    = uint(dims[0]);
+                const uint S_CUR    = uint(dims[1]);
+                const int  S_MAX    = dims[2];
+                const uint S_STRIDE = uint(dims[3]);
+                const uint N_SPLITS = uint(dims[4]);
+                const uint B_RT     = uint(dims[5]);
+
+                uint b    = bq / Q_LEN;
+                uint qi   = bq % Q_LEN;
+                uint kv_h = hq / uint(GQA);
+
+                const size_t lse_stride = size_t(B_RT) * uint(HQ) * Q_LEN;
+                const size_t q_flat     = (size_t(b) * uint(HQ) + hq) * Q_LEN + qi;
+                const size_t q_off      = q_flat * uint(HDIM) + lane * uint(ELEMS);
+
+                float qr[ELEMS];
+                float orv[ELEMS];
+                for (int e = 0; e < ELEMS; ++e) {
+                    qr[e]  = float(q[q_off + uint(e)]);
+                    orv[e] = 0.0f;
+                }
+                float m = -INFINITY;
+                float l = 0.0f;
+
+                // 1. 精确在线 Softmax 合并 Split-P 共享前缀分块
+                for (uint sp = 0; sp < N_SPLITS; ++sp) {
+                    const size_t sp_idx = size_t(sp) * lse_stride + q_flat;
+                    float lse_sp = lse_p[sp_idx];
+                    if (lse_sp == -INFINITY) continue;
+                    float m_new = metal::max(m, lse_sp);
+                    float alpha = (m == -INFINITY) ? 0.0f : metal::exp(m - m_new);
+                    float beta  = metal::exp(lse_sp - m_new);
+                    l = l * alpha + beta;
+                    const size_t o_off = sp_idx * uint(HDIM) + lane * uint(ELEMS);
+                    for (int e = 0; e < ELEMS; ++e) {
+                        orv[e] = orv[e] * alpha + beta * o_p[o_off + uint(e)];
+                    }
+                    m = m_new;
+                }
+
+                // 2. 延续在线 Softmax 合并私有后缀 KV
+                const float scale = metal::rsqrt(float(HDIM));
+                const int  sb    = suf_lens[b];
+                const uint s_end = IS_DECODE ? S_CUR : (qi + 1u);
+                const size_t kv_head_off = (size_t(b) * uint(HKV) + kv_h) * S_STRIDE * uint(HDIM);
+
+                for (uint j = 0; j < s_end; ++j) {
+                    if (IS_DECODE && int(j) >= sb && int(j) < S_MAX) continue;
+                    size_t row_off = kv_head_off + size_t(j) * uint(HDIM) + lane * uint(ELEMS);
+                    float dot = 0.0f;
+                    for (int e = 0; e < ELEMS; ++e) {
+                        dot += qr[e] * float(k_s[row_off + uint(e)]);
+                    }
+                    float score = simd_sum(dot) * scale;
+                    float m_new = metal::max(m, score);
+                    float alpha = (m == -INFINITY) ? 0.0f : metal::exp(m - m_new);
+                    float beta  = metal::exp(score - m_new);
+                    l = l * alpha + beta;
+                    for (int e = 0; e < ELEMS; ++e) {
+                        orv[e] = orv[e] * alpha + beta * float(v_s[row_off + uint(e)]);
+                    }
+                    m = m_new;
+                }
+
+                float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+                size_t out_off = (size_t(b) * Q_LEN + qi) * uint(HQ * HDIM) + size_t(hq) * uint(HDIM) + lane * uint(ELEMS);
+                for (int e = 0; e < ELEMS; ++e) {
+                    out[out_off + uint(e)] = T(orv[e] * inv_l);
                 }
             )METAL",
             "", /*ensure_row_contiguous=*/true);
@@ -4725,6 +5452,9 @@ private:
                     }
                     break;
                 }
+                case OpType::CASCADE_GQA_ATTENTION: {
+                    break;
+                }
             }
         }
     }
@@ -5312,6 +6042,8 @@ private:
     mx::fast::CustomKernelFunction  kernel_moe_dedup_router_;
     mx::fast::CustomKernelFunction  kernel_moe_batch_gu_swiglu_;
     mx::fast::CustomKernelFunction  kernel_moe_batch_down_combine_;
+    mx::fast::CustomKernelFunction  kernel_cascade_prefix_attn_;
+    mx::fast::CustomKernelFunction  kernel_cascade_suffix_merge_;
 };
 
 std::unique_ptr<Backend> create_backend() {

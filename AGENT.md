@@ -39,6 +39,8 @@ This document is the engineering guide for developers and AI agents working on `
 | `include/llmoo/ir/ops.hpp` | **Single source of truth** X-Macro `LLMOO_OP_LIST(X)`, `OpNode`, `CacheMode`, `dispatch_op` |
 | `include/llmoo/ir/graph.hpp` | `GraphBuilder`, `Slot`, `CachedVar`, operator descriptors & `operator>>` streaming DSL |
 | `include/llmoo/ir/pass.hpp` & `src/ir/pass.cpp` | `compile_ir(...)`: cache resolution, shape propagation, Prefill tail-slice pass |
+| `include/llmoo/ir/shared_prefix.hpp` & `src/ir/shared_prefix.cpp` | `compile_shared_prefix_ir(...)`: automatic IR-to-IR 2-phase shared-prefix + `CASCADE_GQA_ATTENTION` graph pass |
+| `include/llmoo/server/openai_api.hpp` & `src/server/openai_api.cpp` | OpenAI-compatible HTTP/SSE & `/v1/shared_prefix/*` routes built on `third_party/cpp-httplib` |
 | `include/llmoo/ir/registry.hpp` | `ArchRegistry` & `LLMOO_REGISTER_ARCH(name, fn)` macro |
 | `include/llmoo/backend/backend.hpp` | Abstract `Backend` interface (`load_gguf`, `init_empty`, `init_caches`, `execute`, `decode_greedy_steps`, `train_step`, `save_gguf`, MTP hooks) |
 | `include/llmoo/model/model.hpp` & `src/model/model.cpp` | High-level `Model` facade (GGUF/Safetensors init, encode/decode, generation, training) |
@@ -84,6 +86,7 @@ All operators are registered via `LLMOO_OP_LIST(X)` in `include/llmoo/ir/ops.hpp
 | `GATED_DELTANET` | `mixed >> gated_deltanet(pfx, conv, ssm) >> branch` | `in0=mixed` -> `out=branch` | `weight=pfx`; `cache_refs={conv, ssm}` (4-tap Conv1d + Q/K L2 Norm + NAX `gated_delta_update` + RMSNormGated) | Full / Stub / Stub |
 | `QSA_ATTENTION` | `mixed >> qsa_attention(pfx, k, v, idx_k) >> branch` | `in0=mixed` -> `out=branch` | `weight=pfx`; `cache_refs={k, v, idx_k}` (Partial RoPE + Indexer block Top-K sparse mask + sigmoid output gate) | Full / Stub / Stub |
 | `SPARSE_MOE` | `mixed >> sparse_moe(pfx) >> branch` | `in0=mixed` -> `out=branch` | `weight=pfx` (Router Top-K + SwitchGLU routed experts + gated shared expert) | Full / Stub / Stub |
+| `CASCADE_GQA_ATTENTION` | `q >> cascade_gqa_attention(pk, pv, sk, sv) >> o` | `in0=Q, in1=K_suf, in2=V_suf` -> `out` | `cache_refs={prefix_k, prefix_v}` (Split-P Hydragen prefix KV + private suffix LSE merge) | Full / Reuse / Reuse |
 
 ---
 

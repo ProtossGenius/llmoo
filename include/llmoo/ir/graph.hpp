@@ -51,6 +51,7 @@ struct PleLayerDesc    { std::string prefix; std::string tokens_slot; std::strin
 struct GatedDeltaDesc  { std::string prefix; std::string conv_cache; std::string state_cache; };
 struct QsaAttnDesc     { std::string prefix; std::string k_cache; std::string v_cache; std::string idx_k_cache; };
 struct SparseMoeDesc   { std::string prefix; };
+struct CascadeGqaDesc  { std::string prefix_k_cache; std::string prefix_v_cache; std::string suffix_k_slot; std::string suffix_v_slot; };
 
 inline EmbeddingDesc   embedding(std::string w) { return {std::move(w)}; }
 inline RmsNormDesc     rmsnorm(std::string w) { return {std::move(w)}; }
@@ -93,6 +94,12 @@ inline QsaAttnDesc     qsa_attention(std::string prefix,
     return {std::move(prefix), k_cache.name, v_cache.name, idx_k_cache.name};
 }
 inline SparseMoeDesc   sparse_moe(std::string prefix) { return {std::move(prefix)}; }
+inline CascadeGqaDesc  cascade_gqa_attention(const CachedVar& prefix_k_cache,
+                                             const CachedVar& prefix_v_cache,
+                                             const Slot&      suffix_k,
+                                             const Slot&      suffix_v) {
+    return {prefix_k_cache.name, prefix_v_cache.name, suffix_k.name, suffix_v.name};
+}
 
 // ============================================================================
 // GraphBuilder：声明式构图器
@@ -262,6 +269,12 @@ inline Slot operator>>(const PendingOp<QsaAttnDesc>& p, const Slot& out) {
 
 inline Slot operator>>(const PendingOp<SparseMoeDesc>& p, const Slot& out) {
     p.in.graph->emit({OpType::SPARSE_MOE, -1, p.in.name, "", "", out.name, p.desc.prefix, "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<CascadeGqaDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::CASCADE_GQA_ATTENTION, -1, p.in.name, p.desc.suffix_k_slot, p.desc.suffix_v_slot,
+                      out.name, "", "", "", {p.desc.prefix_k_cache, p.desc.prefix_v_cache}});
     return out;
 }
 

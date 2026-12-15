@@ -86,7 +86,7 @@ std::string format_timings_json(const GenerateStats& st) {
 
 } // namespace
 
-std::string format_chat_prompt(const JsonValue& messages) {
+std::string format_chat_prompt(const JsonValue& messages, bool add_generation_prompt) {
     std::string out;
     if (!messages.is_array()) return out;
     for (const auto& msg : messages.as_array()) {
@@ -100,8 +100,214 @@ std::string format_chat_prompt(const JsonValue& messages) {
         out += content;
         out += "<|im_end|>\n";
     }
-    out += "<|im_start|>assistant\n";
+    if (add_generation_prompt) {
+        out += "<|im_start|>assistant\n";
+    }
     return out;
+}
+
+namespace {
+
+std::string format_shared_prefix_response(const std::string&       req_id,
+                                          const char*              object_name,
+                                          int64_t                  created,
+                                          const std::string&       model_name,
+                                          const SharedPrefixOutput& sp_out,
+                                          bool                     as_chat) {
+    const auto& st = sp_out.stats;
+    const double total_ms = st.prefix_prefill_ms + st.suffix_prefill_ms + st.decode_ms;
+    const double agg_dec_tps = (st.decode_ms > 0.0)
+                                   ? (static_cast<double>(st.completion_tokens_total) * 1000.0 / st.decode_ms)
+                                   : 0.0;
+    char kv_buf[256];
+    std::snprintf(kv_buf, sizeof(kv_buf),
+                  "{\"shared_kv_bytes\":%zu,\"independent_kv_bytes\":%zu,\"saved_kv_bytes\":%zu,"
+                  "\"savings_pct\":%.2f,\"used_cascade_batch\":%s}",
+                  st.shared_kv_bytes, st.independent_kv_bytes, st.saved_kv_bytes,
+                  st.kv_savings_pct, st.used_cascade_batch ? "true" : "false");
+
+    char time_buf[256];
+    std::snprintf(time_buf, sizeof(time_buf),
+                  "{\"prefix_prefill_ms\":%.2f,\"suffix_prefill_ms\":%.2f,\"decode_ms\":%.2f,"
+                  "\"total_ms\":%.2f,\"aggregate_decode_tps\":%.2f}",
+                  st.prefix_prefill_ms, st.suffix_prefill_ms, st.decode_ms, total_ms, agg_dec_tps);
+
+    std::ostringstream os;
+    os << "{\"id\":" << json_quote(req_id)
+       << ",\"object\":" << json_quote(object_name)
+       << ",\"created\":" << created
+       << ",\"model\":" << json_quote(model_name)
+       << ",\"choices\":[";
+    for (size_t i = 0; i < sp_out.texts.size(); ++i) {
+        if (i > 0) os << ",";
+        os << "{\"index\":" << i;
+        if (as_chat) {
+            os << ",\"message\":{\"role\":\"assistant\",\"content\":" << json_quote(sp_out.texts[i]) << "}";
+        } else {
+            os << ",\"text\":" << json_quote(sp_out.texts[i]) << ",\"logprobs\":null";
+        }
+        os << ",\"finish_reason\":" << json_quote(sp_out.finish_reasons[i]) << "}";
+    }
+    os << "],\"usage\":{\"batch_size\":" << sp_out.texts.size()
+       << ",\"prefix_tokens\":" << st.prefix_tokens
+       << ",\"suffix_tokens\":" << st.suffix_tokens_total
+       << ",\"completion_tokens\":" << st.completion_tokens_total
+       << ",\"total_tokens\":" << (st.prefix_tokens + st.suffix_tokens_total + st.completion_tokens_total)
+       << "},\"kv_cache\":" << kv_buf
+       << ",\"timings\":" << time_buf
+       << "}";
+    return os.str();
+}
+
+} // namespace
+
+void register_shared_prefix_routes(httplib::Server& svr, OpenAiServerContext& ctx, bool include_meta_routes) {
+    if (include_meta_routes) {
+        svr.set_default_headers({
+            {"Access-Control-Allow-Origin", "*"},
+            {"Access-Control-Allow-Methods", "GET, POST, OPTIONS"},
+            {"Access-Control-Allow-Headers", "Content-Type, Authorization"}
+        });
+        svr.Options(R"(/.*)", [](const httplib::Request&, httplib::Response& res) {
+            res.status = 204;
+        });
+        svr.Get("/health", [&ctx](const httplib::Request&, httplib::Response& res) {
+            std::ostringstream os;
+            os << "{\"status\":\"ok\",\"mode\":\"shared_prefix\""
+               << ",\"backend\":" << json_quote(ctx.model.backend_name())
+               << ",\"model\":" << json_quote(ctx.model_id)
+               << ",\"arch\":" << json_quote(ctx.model.config().arch)
+               << ",\"n_ctx\":" << ctx.model.config().n_ctx
+               << ",\"mtp\":" << (ctx.model.has_mtp() ? "true" : "false")
+               << "}";
+            res.set_content(os.str(), "application/json");
+        });
+        svr.Get("/v1/models", [&ctx](const httplib::Request&, httplib::Response& res) {
+            std::ostringstream os;
+            os << "{\"object\":\"list\",\"data\":[{\"id\":" << json_quote(ctx.model_id)
+               << ",\"object\":\"model\",\"created\":" << unix_timestamp_now()
+               << ",\"owned_by\":\"llmoo\"}]}";
+            res.set_content(os.str(), "application/json");
+        });
+    }
+
+    // POST /v1/shared_prefix/completions
+    // 请求体: {"prefix": "...", "suffixes": ["...", ...], "max_tokens": 64, "model": "..."}
+    svr.Post("/v1/shared_prefix/completions", [&ctx](const httplib::Request& req, httplib::Response& res) {
+        JsonValue body;
+        try {
+            body = JsonValue::parse(req.body);
+        } catch (const std::exception& ex) {
+            res.status = 400;
+            res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+            return;
+        }
+        if (!body.is_object() || !body["prefix"].is_string() || body["prefix"].as_string().empty()) {
+            res.status = 400;
+            res.set_content(make_error_json("Field 'prefix' must be a non-empty string"), "application/json");
+            return;
+        }
+        if (!body["suffixes"].is_array() || body["suffixes"].as_array().empty()) {
+            res.status = 400;
+            res.set_content(make_error_json("Field 'suffixes' must be a non-empty array of strings"), "application/json");
+            return;
+        }
+
+        std::vector<String> suffixes;
+        suffixes.reserve(body["suffixes"].as_array().size());
+        for (const auto& item : body["suffixes"].as_array()) {
+            if (!item.is_string()) {
+                res.status = 400;
+                res.set_content(make_error_json("Every element in 'suffixes' must be a string"), "application/json");
+                return;
+            }
+            suffixes.emplace_back(item.as_string());
+        }
+
+        GenerateOptions opts = parse_generate_options(body, 64);
+        const std::string model_name = body["model"].is_string() && !body["model"].as_string().empty()
+                                           ? body["model"].as_string()
+                                           : ctx.model_id;
+
+        SharedPrefixOutput sp_out;
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lk(ctx.mu);
+            ok = ctx.model.generate_shared_prefix(String(body["prefix"].as_string()), suffixes, opts, sp_out);
+        }
+        if (!ok) {
+            res.status = 500;
+            res.set_content(make_error_json("Shared-prefix execution failed (check n_ctx limit)", "server_error"),
+                            "application/json");
+            return;
+        }
+        res.set_content(
+            format_shared_prefix_response(next_request_id("spcmpl"), "shared_prefix.completion",
+                                          unix_timestamp_now(), model_name, sp_out, /*as_chat=*/false),
+            "application/json");
+    });
+
+    // POST /v1/shared_prefix/chat/completions
+    // 请求体: {"shared_messages": [...], "requests": [{"messages": [...]}, ...], "max_tokens": 64}
+    svr.Post("/v1/shared_prefix/chat/completions", [&ctx](const httplib::Request& req, httplib::Response& res) {
+        JsonValue body;
+        try {
+            body = JsonValue::parse(req.body);
+        } catch (const std::exception& ex) {
+            res.status = 400;
+            res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+            return;
+        }
+        if (!body.is_object() || !body["shared_messages"].is_array() || body["shared_messages"].as_array().empty()) {
+            res.status = 400;
+            res.set_content(make_error_json("Field 'shared_messages' must be a non-empty array"), "application/json");
+            return;
+        }
+        if (!body["requests"].is_array() || body["requests"].as_array().empty()) {
+            res.status = 400;
+            res.set_content(make_error_json("Field 'requests' must be a non-empty array"), "application/json");
+            return;
+        }
+
+        const std::string shared_prefix = format_chat_prompt(body["shared_messages"], /*add_generation_prompt=*/false);
+        std::vector<String> suffixes;
+        suffixes.reserve(body["requests"].as_array().size());
+        for (const auto& r : body["requests"].as_array()) {
+            if (r.is_object() && r["messages"].is_array()) {
+                suffixes.emplace_back(format_chat_prompt(r["messages"], /*add_generation_prompt=*/true));
+            } else if (r.is_string()) {
+                std::string one = "<|im_start|>user\n" + r.as_string() + "<|im_end|>\n<|im_start|>assistant\n";
+                suffixes.emplace_back(std::move(one));
+            } else {
+                res.status = 400;
+                res.set_content(make_error_json("Each element in 'requests' must be {\"messages\":[...]} or string"),
+                                "application/json");
+                return;
+            }
+        }
+
+        GenerateOptions opts = parse_generate_options(body, 64);
+        const std::string model_name = body["model"].is_string() && !body["model"].as_string().empty()
+                                           ? body["model"].as_string()
+                                           : ctx.model_id;
+
+        SharedPrefixOutput sp_out;
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lk(ctx.mu);
+            ok = ctx.model.generate_shared_prefix(String(shared_prefix), suffixes, opts, sp_out);
+        }
+        if (!ok) {
+            res.status = 500;
+            res.set_content(make_error_json("Shared-prefix chat execution failed (check n_ctx limit)", "server_error"),
+                            "application/json");
+            return;
+        }
+        res.set_content(
+            format_shared_prefix_response(next_request_id("spchat"), "shared_prefix.chat.completion",
+                                          unix_timestamp_now(), model_name, sp_out, /*as_chat=*/true),
+            "application/json");
+    });
 }
 
 void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
@@ -368,6 +574,9 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
                 return true;
             });
     });
+
+    // 同时在主 OpenAI 服务上暴露同头多请求扩展路由
+    register_shared_prefix_routes(svr, ctx, /*include_meta_routes=*/false);
 }
 
 } // namespace llmoo

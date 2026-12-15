@@ -2,6 +2,8 @@
 
 #include "llmoo/core/types.hpp"
 #include "llmoo/ir/pass.hpp"
+#include "llmoo/ir/shared_prefix.hpp"
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -127,6 +129,108 @@ public:
     virtual bool     has_mtp() const noexcept { return false; }
     virtual MtpStats mtp_stats() const noexcept { return {}; }
     virtual void     reset_mtp_stats() noexcept {}
+
+    // 10. 同头多请求（Shared-Prefix Multi-Request）批执行接口：
+    //     Phase 1 仅计算 1 次共同前缀并常驻单份共享 KV；Phase 2 对 B 个不同后缀共享该前缀 KV 执行解码
+    struct SharedPrefixResult {
+        std::vector<std::vector<int32_t>> token_ids;
+        std::vector<std::string>          finish_reasons;
+        int    prefix_tokens           = 0;
+        int    suffix_tokens_total     = 0;
+        int    completion_tokens_total = 0;
+        double prefix_prefill_ms       = 0.0;
+        double suffix_prefill_ms       = 0.0;
+        double decode_ms               = 0.0;
+        size_t shared_kv_bytes         = 0;
+        size_t independent_kv_bytes    = 0;
+        size_t saved_kv_bytes          = 0;
+        double kv_savings_pct          = 0.0;
+        bool   used_cascade_batch      = false;
+    };
+
+    virtual bool execute_shared_prefix_batch(const CompiledIR&                        base_compiled,
+                                             const CompiledSharedPrefixIR&            sp_compiled,
+                                             const std::vector<int32_t>&              prefix_tokens,
+                                             const std::vector<std::vector<int32_t>>& suffixes,
+                                             int                                      max_new_tokens,
+                                             int                                      eos_id,
+                                             int                                      bos_id,
+                                             const std::vector<int>&                  eos_ids,
+                                             SharedPrefixResult&                      out_result) {
+        // 通用回退路径（GGML/CPU）：单次 Prefill 前缀写入 KV[0..P)，逐后缀从 n_past=P 复用前缀 KV
+        // 依然 100% 节省 (B-1)*P 前缀计算与 (B-1)*P 前缀 KV 内存！
+        out_result = SharedPrefixResult{};
+        if (prefix_tokens.empty() || suffixes.empty()) return false;
+
+        const size_t B = suffixes.size();
+        const int    P = static_cast<int>(prefix_tokens.size());
+        out_result.token_ids.resize(B);
+        out_result.finish_reasons.assign(B, "stop");
+        out_result.prefix_tokens        = P;
+        out_result.shared_kv_bytes      = sp_compiled.total_shared_kv_bytes;
+        out_result.independent_kv_bytes = sp_compiled.independent_kv_bytes;
+        out_result.saved_kv_bytes       = sp_compiled.saved_kv_bytes;
+        out_result.kv_savings_pct       = sp_compiled.kv_savings_pct;
+        out_result.used_cascade_batch   = false;
+
+        auto is_stop = [&](int32_t tid) {
+            if (tid == eos_id || tid == bos_id) return true;
+            for (int e : eos_ids) if (tid == e) return true;
+            return false;
+        };
+
+        reset_caches();
+        int32_t prefix_next = 0;
+        auto t0 = std::chrono::steady_clock::now();
+        if (!execute_greedy(base_compiled, prefix_tokens, 0, prefix_next)) return false;
+        auto t1 = std::chrono::steady_clock::now();
+        out_result.prefix_prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        double sum_suf_ms = 0.0;
+        double sum_dec_ms = 0.0;
+        for (size_t b = 0; b < B; ++b) {
+            const auto& suf = suffixes[b];
+            out_result.suffix_tokens_total += static_cast<int>(suf.size());
+            int32_t first_tok = prefix_next;
+            int     n_past    = P;
+            if (!suf.empty()) {
+                auto ts0 = std::chrono::steady_clock::now();
+                if (!execute_greedy(base_compiled, suf, P, first_tok)) return false;
+                auto ts1 = std::chrono::steady_clock::now();
+                sum_suf_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+                n_past = P + static_cast<int>(suf.size());
+            }
+            if (max_new_tokens <= 0 || is_stop(first_tok)) {
+                out_result.finish_reasons[b] = (max_new_tokens <= 0) ? "length" : "stop";
+                continue;
+            }
+            out_result.token_ids[b].push_back(first_tok);
+            out_result.completion_tokens_total += 1;
+
+            if (max_new_tokens > 1) {
+                std::vector<int32_t> rest;
+                auto td0 = std::chrono::steady_clock::now();
+                if (!decode_greedy_steps(base_compiled, first_tok, n_past, max_new_tokens - 1,
+                                         eos_id, bos_id, true, rest)) {
+                    return false;
+                }
+                auto td1 = std::chrono::steady_clock::now();
+                sum_dec_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
+                bool hit_stop = false;
+                for (int32_t tid : rest) {
+                    if (is_stop(tid)) { hit_stop = true; break; }
+                    out_result.token_ids[b].push_back(tid);
+                    out_result.completion_tokens_total += 1;
+                }
+                out_result.finish_reasons[b] = hit_stop ? "stop" : "length";
+            } else {
+                out_result.finish_reasons[b] = "length";
+            }
+        }
+        out_result.suffix_prefill_ms = sum_suf_ms;
+        out_result.decode_ms         = sum_dec_ms;
+        return true;
+    }
 };
 
 // 编译期由 CMake 宏（LLMOO_BACKEND_GGML / LLMOO_BACKEND_MLX / LLMOO_BACKEND_CPU）决定后端实现

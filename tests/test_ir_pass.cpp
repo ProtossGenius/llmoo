@@ -211,11 +211,98 @@ static void test_qwen4_moe_ir_and_tiktoken() {
     }
 }
 
+static void test_shared_prefix_ir_compilation() {
+    llmoo::ModelConfig cfg;
+    cfg.arch      = "qwen2";
+    cfg.n_embd    = 896;
+    cfg.n_ff      = 4864;
+    cfg.n_layer   = 24;
+    cfg.n_head    = 14;
+    cfg.n_head_kv = 2;
+    cfg.n_vocab   = 151936;
+    cfg.n_ctx     = 4096;
+
+    llmoo::ModelIR ir;
+    LLMOO_CHECK(llmoo::ArchRegistry::instance().build("qwen2", cfg, ir));
+
+    llmoo::TensorShapeMap shapes;
+    shapes["token_embd.weight"]  = {{896, 151936}};
+    shapes["output_norm.weight"] = {{896}};
+    shapes["output.weight"]      = {{896, 151936}};
+    for (int l = 0; l < cfg.n_layer; ++l) {
+        auto L = [&](const char* s) { return llmoo::GraphBuilder::layer_name(l, s); };
+        shapes[L("attn_norm.weight")]   = {{896}};
+        shapes[L("attn_q.weight")]      = {{896, 896}};
+        shapes[L("attn_k.weight")]      = {{896, 128}};
+        shapes[L("attn_v.weight")]      = {{896, 128}};
+        shapes[L("attn_output.weight")] = {{896, 896}};
+        shapes[L("ffn_norm.weight")]    = {{896}};
+        shapes[L("ffn_gate.weight")]    = {{896, 4864}};
+        shapes[L("ffn_up.weight")]      = {{896, 4864}};
+        shapes[L("ffn_down.weight")]    = {{4864, 896}};
+    }
+
+    // B=8 请求共享 P=1024 前缀、各自 S_cap=128 后缀容量：
+    // 传统独立 KV = 8 * (1024 + 128) = 9216 token-slots
+    // 同头共享 KV = 1 * 1024 + 8 * 128 = 2048 token-slots -> 精确节省 7168/9216 = 77.78%！
+    llmoo::CompiledSharedPrefixIR sp;
+    std::string err;
+    LLMOO_CHECK(llmoo::compile_shared_prefix_ir(ir, cfg, shapes, 8, 1024, 128, sp, &err));
+    LLMOO_CHECK(sp.uses_cascade_attention);
+    LLMOO_CHECK(sp.prefix_compiled.find_cache("k_cache")->length == 1024);
+    LLMOO_CHECK(sp.suffix_compiled.find_cache("suffix_k_cache")->length == 128);
+
+    int cascade_ops = 0;
+    for (const auto& op : sp.suffix_compiled.ir.ops) {
+        if (op.op == llmoo::OpType::CASCADE_GQA_ATTENTION) {
+            ++cascade_ops;
+            LLMOO_CHECK(op.cache_refs.size() == 2);
+            LLMOO_CHECK(op.cache_refs[0] == "k_cache" && op.cache_refs[1] == "v_cache");
+        }
+    }
+    LLMOO_CHECK(cascade_ops == cfg.n_layer);
+
+    const size_t kv_per_tok = static_cast<size_t>(cfg.n_layer) * 2u * 128u * 2u; // 24 layers * (K+V) * 128 * F16
+    LLMOO_CHECK(sp.shared_prefix_kv_bytes == 1024u * kv_per_tok);
+    LLMOO_CHECK(sp.private_suffix_kv_bytes == 8u * 128u * kv_per_tok);
+    LLMOO_CHECK(sp.independent_kv_bytes == 8u * (1024u + 128u) * kv_per_tok);
+    LLMOO_CHECK(sp.saved_kv_bytes == 7u * 1024u * kv_per_tok);
+    LLMOO_CHECK(sp.kv_savings_pct > 77.7 && sp.kv_savings_pct < 77.8);
+
+    std::printf("[PASS] test_shared_prefix_ir_compilation (cascade_ops=%d, saved=%.2f%% = %.2f MB)\n",
+                cascade_ops, sp.kv_savings_pct,
+                static_cast<double>(sp.saved_kv_bytes) / (1024.0 * 1024.0));
+
+    // 同时验证混合 SSM+QSA 架构 (Qwen4) 的同头多请求 IR 推导：
+    // Append 类 QSA KV 共享 1 份，Ring/Set 类 GDN/PLE 固定状态自动按 B 份独立计入
+    llmoo::ModelConfig q4;
+    q4.arch = "qwen4_moe";
+    q4.n_embd = 2048; q4.n_layer = 40; q4.n_head = 16; q4.n_head_kv = 2; q4.head_dim = 256; q4.n_vocab = 248320;
+    q4.n_ctx = 4096; q4.hc_count = 4; q4.full_attention_interval = 4;
+    q4.linear_conv_kernel_dim = 4; q4.linear_num_key_heads = 16; q4.linear_key_head_dim = 128;
+    q4.linear_num_value_heads = 32; q4.linear_value_head_dim = 128;
+    q4.indexer_head_dim = 128; q4.indexer_kv_heads = 1;
+    q4.ple_layer_ids = {2}; q4.ple_conv_kernel_size = 4; q4.ngram_size = 3;
+    llmoo::ModelIR q4_ir;
+    LLMOO_CHECK(llmoo::ArchRegistry::instance().build("qwen4_moe", q4, q4_ir));
+    llmoo::TensorShapeMap q4_shapes;
+    q4_shapes["language_model.model.embed_tokens.weight"] = {{2048, 248320}};
+    q4_shapes["language_model.lm_head.weight"]            = {{2048, 248320}};
+    llmoo::CompiledSharedPrefixIR q4_sp;
+    LLMOO_CHECK(llmoo::compile_shared_prefix_ir(q4_ir, q4, q4_shapes, 8, 2048, 128, q4_sp, &err));
+    LLMOO_CHECK(!q4_sp.uses_cascade_attention);
+    LLMOO_CHECK(q4_sp.saved_kv_bytes > 0);
+    std::printf("[PASS] test_qwen4_hybrid_shared_prefix_ir (saved=%.2f%% = %.2f MB)\n",
+                q4_sp.kv_savings_pct,
+                static_cast<double>(q4_sp.saved_kv_bytes) / (1024.0 * 1024.0));
+}
+
 int main() {
     test_qwen2_kv_cache_resolution();
     test_generic_non_kv_caches();
     test_undeclared_cache_rejected();
     test_qwen4_moe_ir_and_tiktoken();
+    test_shared_prefix_ir_compilation();
     std::printf("All IR pass tests passed!\n");
     return 0;
 }

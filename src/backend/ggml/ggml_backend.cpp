@@ -708,6 +708,11 @@ public:
         c.slots[node.out] = c.slots.at(node.in0);
     }
 
+    void op_CASCADE_GQA_ATTENTION(const OpNode& node, ExecCtx& c) {
+        std::fprintf(stderr, "[llmoo/ggml] CASCADE_GQA_ATTENTION is executed via MLX Hydragen kernel or Backend::execute_shared_prefix_batch\n");
+        c.slots[node.out] = c.slots.at(node.in0);
+    }
+
 private:
     struct CacheBank {
         ResolvedCacheSpec         spec;

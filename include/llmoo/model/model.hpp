@@ -5,6 +5,7 @@
 #include "llmoo/core/types.hpp"
 #include "llmoo/ir/graph.hpp"
 #include "llmoo/ir/pass.hpp"
+#include "llmoo/ir/shared_prefix.hpp"
 #include "llmoo/model/tokenizer.hpp"
 #include <cstdint>
 #include <functional>
@@ -31,6 +32,14 @@ struct GenerateStats {
 };
 
 using TokenStreamCallback = std::function<bool(const std::string& delta, int32_t token_id)>;
+
+struct SharedPrefixOutput {
+    std::vector<std::string>          texts;
+    std::vector<std::vector<int32_t>> token_ids;
+    std::vector<std::string>          finish_reasons;
+    Backend::SharedPrefixResult       stats;
+    CompiledSharedPrefixIR            compiled_sp;
+};
 
 class Model {
 public:
@@ -78,6 +87,17 @@ public:
                                   const GenerateOptions&     opts,
                                   const TokenStreamCallback& on_token);
 
+    // 同头多请求（Shared-Prefix Multi-Request）IR 编译与批量推理
+    bool compile_shared_prefix(int                     batch_size,
+                               int                     prefix_len,
+                               int                     suffix_capacity,
+                               CompiledSharedPrefixIR& out_compiled,
+                               std::string*            out_error = nullptr) const;
+    bool generate_shared_prefix(const String&              prefix,
+                                const std::vector<String>& suffixes,
+                                const GenerateOptions&     opts,
+                                SharedPrefixOutput&        out_output);
+
     // 连续特征前向（分类/回归模型）
     bool forward_batch(const std::vector<float>& inputs, int batch_size, std::vector<float>& out_logits);
     int32_t predict_class(const std::vector<float>& single_input);
@@ -101,6 +121,7 @@ private:
     ModelConfig              cfg_;
     VocabData                vocab_;
     ByteBpeTokenizer         tokenizer_;
+    TensorShapeMap           weight_shapes_;
     CompiledIR               compiled_;
     float                    temperature_    = 0.0f;
     int                      max_new_tokens_ = 64;

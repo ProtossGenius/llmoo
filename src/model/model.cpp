@@ -16,8 +16,8 @@ Model::Model(Model&&) noexcept = default;
 Model& Model::operator=(Model&&) noexcept = default;
 
 bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
-    TensorShapeMap weight_shapes;
-    if (!backend_->load_gguf(gguf_path, max_ctx, cfg_, vocab_, weight_shapes)) {
+    weight_shapes_.clear();
+    if (!backend_->load_gguf(gguf_path, max_ctx, cfg_, vocab_, weight_shapes_)) {
         return false;
     }
     if (std::filesystem::is_directory(gguf_path) && tokenizer_.load_tiktoken(gguf_path)) {
@@ -35,7 +35,7 @@ bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
     }
 
     std::string err;
-    if (!compile_ir(ir, cfg_, weight_shapes, compiled_, &err)) {
+    if (!compile_ir(ir, cfg_, weight_shapes_, compiled_, &err)) {
         std::fprintf(stderr, "[llmoo] IR compile failed: %s\n", err.c_str());
         return false;
     }
@@ -53,13 +53,13 @@ bool Model::init_empty(const ModelConfig& cfg, const ModelIR& custom_ir, uint64_
         return false;
     }
 
-    TensorShapeMap weight_shapes;
-    if (!backend_->init_empty(cfg_, ir, seed, weight_shapes)) {
+    weight_shapes_.clear();
+    if (!backend_->init_empty(cfg_, ir, seed, weight_shapes_)) {
         return false;
     }
 
     std::string err;
-    if (!compile_ir(ir, cfg_, weight_shapes, compiled_, &err)) {
+    if (!compile_ir(ir, cfg_, weight_shapes_, compiled_, &err)) {
         std::fprintf(stderr, "[llmoo] IR compile failed (empty init): %s\n", err.c_str());
         return false;
     }
@@ -416,6 +416,92 @@ GenerateStats Model::generate_stream(const String&              prompt,
         stats.finish_reason = "length";
     }
     return stats;
+}
+
+bool Model::compile_shared_prefix(int                     batch_size,
+                                  int                     prefix_len,
+                                  int                     suffix_capacity,
+                                  CompiledSharedPrefixIR& out_compiled,
+                                  std::string*            out_error) const {
+    return compile_shared_prefix_ir(compiled_.ir, cfg_, weight_shapes_,
+                                    batch_size, prefix_len, suffix_capacity,
+                                    out_compiled, out_error);
+}
+
+bool Model::generate_shared_prefix(const String&              prefix,
+                                   const std::vector<String>& suffixes,
+                                   const GenerateOptions&     opts,
+                                   SharedPrefixOutput&        out_output) {
+    out_output = SharedPrefixOutput{};
+    if (suffixes.empty()) return false;
+
+    std::vector<int32_t> prefix_ids = encode(prefix);
+    if (prefix_ids.empty()) return false;
+
+    std::vector<std::vector<int32_t>> suf_ids;
+    suf_ids.reserve(suffixes.size());
+    int max_suf = 0;
+    for (const auto& s : suffixes) {
+        auto ids = encode(s);
+        max_suf = std::max(max_suf, static_cast<int>(ids.size()));
+        suf_ids.push_back(std::move(ids));
+    }
+
+    const int P       = static_cast<int>(prefix_ids.size());
+    const int max_new = std::max(1, opts.max_new_tokens);
+    const int S_cap   = std::max(1, max_suf) + max_new;
+    if (P + S_cap > cfg_.n_ctx) {
+        // 保护上下文上限
+        const int allowed_new = std::max(1, cfg_.n_ctx - P - std::max(1, max_suf));
+        if (P + std::max(1, max_suf) >= cfg_.n_ctx) return false;
+        std::string err;
+        if (!compile_shared_prefix(static_cast<int>(suffixes.size()), P, std::max(1, max_suf) + allowed_new,
+                                   out_output.compiled_sp, &err)) {
+            std::fprintf(stderr, "[llmoo] Shared-prefix IR compile failed: %s\n", err.c_str());
+            return false;
+        }
+        if (!backend_->execute_shared_prefix_batch(compiled_, out_output.compiled_sp,
+                                                   prefix_ids, suf_ids, allowed_new,
+                                                   cfg_.eos_id, cfg_.bos_id, cfg_.eos_ids,
+                                                   out_output.stats)) {
+            return false;
+        }
+    } else {
+        std::string err;
+        if (!compile_shared_prefix(static_cast<int>(suffixes.size()), P, S_cap,
+                                   out_output.compiled_sp, &err)) {
+            std::fprintf(stderr, "[llmoo] Shared-prefix IR compile failed: %s\n", err.c_str());
+            return false;
+        }
+        if (!backend_->execute_shared_prefix_batch(compiled_, out_output.compiled_sp,
+                                                   prefix_ids, suf_ids, max_new,
+                                                   cfg_.eos_id, cfg_.bos_id, cfg_.eos_ids,
+                                                   out_output.stats)) {
+            return false;
+        }
+    }
+
+    const size_t B = suffixes.size();
+    out_output.token_ids      = out_output.stats.token_ids;
+    out_output.finish_reasons = out_output.stats.finish_reasons;
+    out_output.texts.resize(B);
+    for (size_t b = 0; b < B; ++b) {
+        std::string text;
+        for (int32_t tid : out_output.token_ids[b]) {
+            String piece = decode_token(tid);
+            text.append(piece.c_str(), piece.size());
+        }
+        for (const auto& st : opts.stop_sequences) {
+            if (st.empty()) continue;
+            size_t pos = text.find(st);
+            if (pos != std::string::npos) {
+                text.resize(pos);
+                out_output.finish_reasons[b] = "stop";
+            }
+        }
+        out_output.texts[b] = std::move(text);
+    }
+    return true;
 }
 
 bool Model::forward_batch(const std::vector<float>& inputs, int batch_size, std::vector<float>& out_logits) {
