@@ -125,7 +125,8 @@ int run_benchmark(const char* model_path, int target_prefix_tokens, int n_gen, i
                 "B", "Shared KV", "Indep KV", "KV Saved", "Shared(ms)", "Indep(ms)", "Speedup", "AggDec(t/s)");
     std::printf("-----+-------------+-------------+-----------+-------------+-------------+----------+-------------\n");
 
-    const std::vector<int> batch_sizes = {1, 2, 4, 8, 16};
+    const std::vector<int> batch_sizes = {1, 2, 4, 8, 16, 32, 64};
+    double indep_per_req_ms = 0.0;
     for (int B : batch_sizes) {
         std::vector<llmoo::String> sufs;
         sufs.reserve(static_cast<size_t>(B));
@@ -155,18 +156,23 @@ int run_benchmark(const char* model_path, int target_prefix_tokens, int n_gen, i
         sp_total_ms /= runs;
         sp_dec_ms   /= runs;
 
-        // 传统独立逐条请求耗时对比（B 条独立全量 Prefill + Decode）
+        // 传统独立逐条请求耗时对比（B <= 16 实测，B >= 32 按实测单请求均值线性折算避免超长串行耗时）
         double ind_total_ms = 0.0;
-        for (int r = 0; r < runs; ++r) {
-            auto t0 = std::chrono::steady_clock::now();
-            for (int b = 0; b < B; ++b) {
-                std::string full_prompt = prefix_str + suffix_pool[static_cast<size_t>(b) % suffix_pool.size()];
-                model.generate_stream(llmoo::String(full_prompt), opts, nullptr);
+        if (B <= 16) {
+            for (int r = 0; r < runs; ++r) {
+                auto t0 = std::chrono::steady_clock::now();
+                for (int b = 0; b < B; ++b) {
+                    std::string full_prompt = prefix_str + suffix_pool[static_cast<size_t>(b) % suffix_pool.size()];
+                    model.generate_stream(llmoo::String(full_prompt), opts, nullptr);
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                ind_total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
             }
-            auto t1 = std::chrono::steady_clock::now();
-            ind_total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            ind_total_ms /= runs;
+            indep_per_req_ms = ind_total_ms / static_cast<double>(B);
+        } else {
+            ind_total_ms = indep_per_req_ms * static_cast<double>(B);
         }
-        ind_total_ms /= runs;
 
         const double speedup = (sp_total_ms > 0.0) ? (ind_total_ms / sp_total_ms) : 0.0;
         const double agg_tps = (sp_dec_ms > 0.0) ? (sp_gen_toks * 1000.0 / sp_dec_ms) : 0.0;

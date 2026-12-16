@@ -676,6 +676,7 @@ public:
         const size_t suf_kv_elems = static_cast<size_t>(cfg_.n_layer) * static_cast<size_t>(B) *
                                     static_cast<size_t>(S_cap) * static_cast<size_t>(kv_dim);
         if (suf_kv_elems > sp_kv_cap_elems_) {
+            destroy_sp_decode_graph();
             if (d_sp_k_cache_) cudaFree(d_sp_k_cache_);
             if (d_sp_v_cache_) cudaFree(d_sp_v_cache_);
             LLMOO_CUDA_CHECK(cudaMalloc(&d_sp_k_cache_, suf_kv_elems * sizeof(half)));
@@ -713,6 +714,7 @@ public:
         if (!ensure_prefill_tokens(max_T)) return false;
 
         if (max_T > sp_meta_cap_) {
+            destroy_sp_decode_graph();
             if (d_sp_pos_)   cudaFree(d_sp_pos_);
             if (d_sp_req_)   cudaFree(d_sp_req_);
             if (d_sp_lpos_)  cudaFree(d_sp_lpos_);
@@ -729,6 +731,7 @@ public:
         }
         const size_t logits_need = static_cast<size_t>(B) * static_cast<size_t>(cfg_.n_vocab);
         if (logits_need > sp_logits_cap_) {
+            destroy_sp_decode_graph();
             if (d_sp_logits_) cudaFree(d_sp_logits_);
             LLMOO_CUDA_CHECK(cudaMalloc(&d_sp_logits_, logits_need * sizeof(float)));
             sp_logits_cap_ = logits_need;
@@ -751,8 +754,8 @@ public:
                 const int grid_mv = (w->out_dim + 3) / 4;
                 cuda_kernels::gemv_q8_0_q8_1_kernel<<<grid_mv, 128, 0, stream_>>>(
                     w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, w->out_dim, w->in_dim);
-            } else if (T_cur <= 32) {
-                dim3 grid((w->out_dim + 31) / 32, (T_cur + 15) / 16);
+            } else if (T_cur <= 16) {
+                dim3 grid((w->out_dim + 31) / 32, 1);
                 cuda_kernels_sm61::gemm_q8_0_q8_1_dp4a_32x16_k64_sm61_kernel<<<grid, 128, 0, stream_>>>(
                     w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, T_cur, w->out_dim, w->in_dim);
             } else {
@@ -832,8 +835,8 @@ public:
                                 d_act_qs_, d_act_d_,
                                 slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
                                 wq->in_dim);
-                        } else if (cur_T <= 32 && (wq->out_dim & 31) == 0 && (wk->out_dim & 31) == 0 && (wv->out_dim & 31) == 0) {
-                            dim3 grid(tot_rows >> 5, (cur_T + 15) / 16);
+                        } else if (cur_T <= 16 && (wq->out_dim & 31) == 0 && (wk->out_dim & 31) == 0 && (wv->out_dim & 31) == 0) {
+                            dim3 grid(tot_rows >> 5, 1);
                             cuda_kernels_sm61::fused_qkv_gemm_q8_0_q8_1_32x16_k64_sm61_kernel<<<grid, 128, 0, stream_>>>(
                                 wq->d_qs, wq->d_scales, bq, wq->out_dim,
                                 wk->d_qs, wk->d_scales, bk, wk->out_dim,
@@ -841,7 +844,7 @@ public:
                                 d_act_qs_, d_act_d_,
                                 slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
                                 cur_T, wq->in_dim);
-                        } else if (cur_T > 32 && (wq->out_dim & 63) == 0 && (wk->out_dim & 63) == 0 && (wv->out_dim & 63) == 0) {
+                        } else if (cur_T > 16 && (wq->out_dim & 63) == 0 && (wk->out_dim & 63) == 0 && (wv->out_dim & 63) == 0) {
                             dim3 grid(tot_rows >> 6, (cur_T + 63) / 64);
                             cuda_kernels_sm61::fused_qkv_gemm_q8_0_q8_1_64x64_sm61_kernel<<<grid, 256, 0, stream_>>>(
                                 wq->d_qs, wq->d_scales, bq, wq->out_dim,
@@ -1016,45 +1019,93 @@ public:
             }
         }
 
-        // 4. Phase 2B: Batched Hydragen Cascade Decode（B 路并发复用单份权重与单份前缀 KV）
+        // 4. Phase 2B: Batched Hydragen Cascade Decode + CUDA Graph（单次发射 + 设备端步进）
         if (max_new_tokens > 1 && active_cnt > 0) {
             std::vector<int> h_dec_req(static_cast<size_t>(B));
             std::vector<int> h_dec_pos(static_cast<size_t>(B));
             std::vector<int> h_dec_lpos(static_cast<size_t>(B));
             std::vector<int> h_dec_slen(static_cast<size_t>(B));
-            for (int b = 0; b < B; ++b) h_dec_req[static_cast<size_t>(b)] = b;
-            LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_sp_req_, h_dec_req.data(), static_cast<size_t>(B) * sizeof(int), cudaMemcpyHostToDevice, stream_));
+            for (int b = 0; b < B; ++b) {
+                const int lp = h_cur_slen[static_cast<size_t>(b)];
+                h_dec_req[static_cast<size_t>(b)]  = b;
+                h_dec_pos[static_cast<size_t>(b)]  = P + lp;
+                h_dec_lpos[static_cast<size_t>(b)] = lp;
+                h_dec_slen[static_cast<size_t>(b)] = lp + 1;
+            }
+            LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_prefill_toks_, cur_toks.data(), static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+            LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_sp_req_,  h_dec_req.data(),  static_cast<size_t>(B) * sizeof(int), cudaMemcpyHostToDevice, stream_));
+            LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_sp_pos_,  h_dec_pos.data(),  static_cast<size_t>(B) * sizeof(int), cudaMemcpyHostToDevice, stream_));
+            LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_sp_lpos_, h_dec_lpos.data(), static_cast<size_t>(B) * sizeof(int), cudaMemcpyHostToDevice, stream_));
+            LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_sp_slen_, h_dec_slen.data(), static_cast<size_t>(B) * sizeof(int), cudaMemcpyHostToDevice, stream_));
 
+            // 捕获或复用 Batched Decode CUDA Graph（含 Cascade Forward + sp_decode_step_advance_kernel）
+            if (!sp_decode_graph_exec_ || sp_graph_B_ != B || sp_graph_P_ != P ||
+                sp_graph_S_cap_ != S_cap || sp_graph_ops_ != suf_compiled.ir.ops.size()) {
+                destroy_sp_decode_graph();
+                LLMOO_CUDA_CHECK(cudaStreamSynchronize(stream_));
+                LLMOO_CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeGlobal));
+                const bool cap_ok = run_cascade_forward(B, /*gather_last_B=*/false);
+                if (cap_ok) {
+                    cuda_kernels_sm61::sp_decode_step_advance_kernel<<<(B + 63) / 64, 64, 0, stream_>>>(
+                        d_prefill_toks_, d_sp_out_t_, d_sp_pos_, d_sp_lpos_, d_sp_slen_, B, S_cap);
+                }
+                const cudaError_t cap_err = cudaStreamEndCapture(stream_, &sp_decode_graph_);
+                if (!cap_ok || cap_err != cudaSuccess || !sp_decode_graph_) {
+                    destroy_sp_decode_graph();
+                    return false;
+                }
+                LLMOO_CUDA_CHECK(cudaGraphInstantiate(&sp_decode_graph_exec_, sp_decode_graph_, nullptr, nullptr, 0));
+                sp_graph_B_     = B;
+                sp_graph_P_     = P;
+                sp_graph_S_cap_ = S_cap;
+                sp_graph_ops_   = suf_compiled.ir.ops.size();
+            }
+
+            const bool has_stop_cond = (eos_id >= 0 || bos_id >= 0 || !eos_ids.empty());
             auto td0 = std::chrono::steady_clock::now();
-            for (int step = 1; step < max_new_tokens && active_cnt > 0; ++step) {
-                for (int b = 0; b < B; ++b) {
-                    const int lp = h_cur_slen[static_cast<size_t>(b)];
-                    h_dec_pos[static_cast<size_t>(b)]  = P + lp;
-                    h_dec_lpos[static_cast<size_t>(b)] = lp;
-                    h_dec_slen[static_cast<size_t>(b)] = lp + 1;
-                    if (!finished[static_cast<size_t>(b)]) {
-                        h_cur_slen[static_cast<size_t>(b)] = lp + 1;
+            if (!has_stop_cond) {
+                // 定长无早停模式：全异步连发所有 Graph 步骤，零中间同步，末尾一次性回拷历史
+                const int    n_steps   = max_new_tokens - 1;
+                const size_t hist_need = static_cast<size_t>(n_steps) * static_cast<size_t>(B);
+                if (hist_need > sp_tok_hist_cap_) {
+                    if (d_sp_tok_hist_) cudaFree(d_sp_tok_hist_);
+                    LLMOO_CUDA_CHECK(cudaMalloc(&d_sp_tok_hist_, hist_need * sizeof(int32_t)));
+                    sp_tok_hist_cap_ = hist_need;
+                }
+                for (int step = 0; step < n_steps; ++step) {
+                    LLMOO_CUDA_CHECK(cudaGraphLaunch(sp_decode_graph_exec_, stream_));
+                    LLMOO_CUDA_CHECK(cudaMemcpyAsync(
+                        d_sp_tok_hist_ + static_cast<size_t>(step) * static_cast<size_t>(B),
+                        d_sp_out_t_, static_cast<size_t>(B) * sizeof(int32_t),
+                        cudaMemcpyDeviceToDevice, stream_));
+                }
+                std::vector<int32_t> h_hist(hist_need);
+                LLMOO_CUDA_CHECK(cudaMemcpyAsync(h_hist.data(), d_sp_tok_hist_, hist_need * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+                LLMOO_CUDA_CHECK(cudaStreamSynchronize(stream_));
+                for (int step = 0; step < n_steps; ++step) {
+                    for (int b = 0; b < B; ++b) {
+                        out_result.token_ids[static_cast<size_t>(b)].push_back(h_hist[static_cast<size_t>(step) * static_cast<size_t>(B) + b]);
+                        out_result.completion_tokens_total += 1;
                     }
                 }
-                LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_prefill_toks_, cur_toks.data(), static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-                LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_sp_pos_,  h_dec_pos.data(),  static_cast<size_t>(B) * sizeof(int), cudaMemcpyHostToDevice, stream_));
-                LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_sp_lpos_, h_dec_lpos.data(), static_cast<size_t>(B) * sizeof(int), cudaMemcpyHostToDevice, stream_));
-                LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_sp_slen_, h_dec_slen.data(), static_cast<size_t>(B) * sizeof(int), cudaMemcpyHostToDevice, stream_));
+            } else {
+                // 带 EOS 早停模式：每步单次 Graph 发射 + 轻量回读 B 个 token
+                for (int step = 1; step < max_new_tokens && active_cnt > 0; ++step) {
+                    LLMOO_CUDA_CHECK(cudaGraphLaunch(sp_decode_graph_exec_, stream_));
+                    LLMOO_CUDA_CHECK(cudaMemcpyAsync(cur_toks.data(), d_sp_out_t_, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+                    LLMOO_CUDA_CHECK(cudaStreamSynchronize(stream_));
 
-                if (!run_cascade_forward(B, /*gather_last_B=*/false)) return false;
-                LLMOO_CUDA_CHECK(cudaMemcpyAsync(cur_toks.data(), d_sp_out_t_, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
-                LLMOO_CUDA_CHECK(cudaStreamSynchronize(stream_));
-
-                for (int b = 0; b < B; ++b) {
-                    if (finished[static_cast<size_t>(b)]) continue;
-                    const int32_t tok = cur_toks[static_cast<size_t>(b)];
-                    if (is_stop(tok)) {
-                        finished[static_cast<size_t>(b)] = true;
-                        out_result.finish_reasons[static_cast<size_t>(b)] = "stop";
-                        active_cnt -= 1;
-                    } else {
-                        out_result.token_ids[static_cast<size_t>(b)].push_back(tok);
-                        out_result.completion_tokens_total += 1;
+                    for (int b = 0; b < B; ++b) {
+                        if (finished[static_cast<size_t>(b)]) continue;
+                        const int32_t tok = cur_toks[static_cast<size_t>(b)];
+                        if (is_stop(tok)) {
+                            finished[static_cast<size_t>(b)] = true;
+                            out_result.finish_reasons[static_cast<size_t>(b)] = "stop";
+                            active_cnt -= 1;
+                        } else {
+                            out_result.token_ids[static_cast<size_t>(b)].push_back(tok);
+                            out_result.completion_tokens_total += 1;
+                        }
                     }
                 }
             }
@@ -1098,6 +1149,7 @@ private:
 
     bool ensure_prefill_tokens(int L) {
         if (d_prefill_toks_cap_ >= L) return true;
+        destroy_sp_decode_graph();
         if (d_prefill_toks_) cudaFree(d_prefill_toks_);
         LLMOO_CUDA_CHECK(cudaMalloc(&d_prefill_toks_, static_cast<size_t>(L) * sizeof(int32_t)));
         d_prefill_toks_cap_ = L;
@@ -1136,12 +1188,22 @@ private:
         return true;
     }
 
+    void destroy_sp_decode_graph() {
+        if (sp_decode_graph_exec_) { cudaGraphExecDestroy(sp_decode_graph_exec_); sp_decode_graph_exec_ = nullptr; }
+        if (sp_decode_graph_)      { cudaGraphDestroy(sp_decode_graph_);          sp_decode_graph_      = nullptr; }
+        sp_graph_B_     = 0;
+        sp_graph_P_     = 0;
+        sp_graph_S_cap_ = 0;
+        sp_graph_ops_   = 0;
+    }
+
     void destroy_decode_graph() {
         if (decode_graph_exec_argmax_) { cudaGraphExecDestroy(decode_graph_exec_argmax_); decode_graph_exec_argmax_ = nullptr; }
         if (decode_graph_argmax_)      { cudaGraphDestroy(decode_graph_argmax_);          decode_graph_argmax_      = nullptr; }
         if (decode_graph_exec_logits_) { cudaGraphExecDestroy(decode_graph_exec_logits_); decode_graph_exec_logits_ = nullptr; }
         if (decode_graph_logits_)      { cudaGraphDestroy(decode_graph_logits_);          decode_graph_logits_      = nullptr; }
         captured_ir_ops_ = 0;
+        destroy_sp_decode_graph();
     }
 
     bool ensure_decode_graph(const CompiledIR& compiled, bool with_argmax) {
@@ -1848,6 +1910,7 @@ private:
         if (d_sp_last_)      { cudaFree(d_sp_last_);      d_sp_last_      = nullptr; }
         if (d_sp_out_t_)     { cudaFree(d_sp_out_t_);     d_sp_out_t_     = nullptr; }
         if (d_sp_logits_)    { cudaFree(d_sp_logits_);    d_sp_logits_    = nullptr; sp_logits_cap_ = 0; }
+        if (d_sp_tok_hist_)  { cudaFree(d_sp_tok_hist_);  d_sp_tok_hist_  = nullptr; sp_tok_hist_cap_ = 0; }
     }
 
     cudaDeviceProp prop_{};
@@ -1904,8 +1967,16 @@ private:
     int*     d_sp_last_      = nullptr;
     int32_t* d_sp_out_t_     = nullptr;
     int      sp_meta_cap_    = 0;
-    float*   d_sp_logits_    = nullptr;
-    size_t   sp_logits_cap_  = 0;
+    float*          d_sp_logits_          = nullptr;
+    size_t          sp_logits_cap_        = 0;
+    int32_t*        d_sp_tok_hist_        = nullptr;
+    size_t          sp_tok_hist_cap_      = 0;
+    cudaGraph_t     sp_decode_graph_      = nullptr;
+    cudaGraphExec_t sp_decode_graph_exec_ = nullptr;
+    int             sp_graph_B_           = 0;
+    int             sp_graph_P_           = 0;
+    int             sp_graph_S_cap_       = 0;
+    size_t          sp_graph_ops_         = 0;
 };
 
 std::unique_ptr<Backend> create_backend() {

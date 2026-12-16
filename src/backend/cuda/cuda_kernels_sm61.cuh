@@ -1136,4 +1136,22 @@ __global__ void argmax_batch_kernel(const float* __restrict__ logits,
     if (tid == 0) out_toks[b] = sm_i[0];
 }
 
+__global__ void sp_decode_step_advance_kernel(int32_t* __restrict__ cur_toks,
+                                              const int32_t* __restrict__ next_toks,
+                                              int* __restrict__ pos_arr,
+                                              int* __restrict__ lpos_arr,
+                                              int* __restrict__ slen_arr,
+                                              int B,
+                                              int S_cap) {
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B) return;
+    cur_toks[b] = next_toks[b];
+    const int next_lp = lpos_arr[b] + 1;
+    if (next_lp < S_cap) {
+        pos_arr[b]  += 1;
+        lpos_arr[b]  = next_lp;
+        slen_arr[b]  = next_lp + 1;
+    }
+}
+
 } // namespace llmoo::cuda_kernels_sm61
