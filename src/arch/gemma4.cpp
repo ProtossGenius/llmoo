@@ -15,7 +15,7 @@ int shape_dim0(const TensorShapeMap& shapes, const std::string& name, int fallba
 }
 
 // ============================================================================
-// Gemma 4 (E2B / E4B / 12B / 31B) 数据驱动 IR v2 SSA 架构定义
+// Gemma 4 (E2B / E4B / 12B / 31B) 数据驱动 >> 流式 SSA 架构定义
 //
 // 1. 4:1 (SWA=512, head_dim=256, rope_base=10000) + Global (head_dim=512, rope_base=1000000)
 // 2. 异构 n_ff（E2B 前 15 层 6144，后 20 层 12288），由权重形状自动感知
@@ -39,6 +39,7 @@ ModelIR build_gemma4(const ModelConfig& cfg, const TensorShapeMap& weight_shapes
         else                    any_swa    = true;
     }
 
+    // cached_var 必须显式声明为变量
     CachedVar k_swa_cache{&g, ""}, v_swa_cache{&g, ""};
     CachedVar k_global_cache{&g, ""}, v_global_cache{&g, ""};
     if (any_swa) {
@@ -62,18 +63,17 @@ ModelIR build_gemma4(const ModelConfig& cfg, const TensorShapeMap& weight_shapes
     const int shared_kv_layers = (n_layer >= 35 && has_ple) ? 20 : 0;
     const int first_shared     = n_layer - shared_kv_layers;
 
-    const int n_embd = (cfg.n_embd > 0) ? cfg.n_embd : shape_dim0(weight_shapes, "token_embd.weight", 1536);
-    const float embd_scale = std::sqrt(static_cast<float>(n_embd));
+    const int   n_embd         = (cfg.n_embd > 0) ? cfg.n_embd : shape_dim0(weight_shapes, "token_embd.weight", 1536);
+    const float embd_scale     = std::sqrt(static_cast<float>(n_embd));
     const float inv_embd_scale = 1.0f / embd_scale;
 
-    Slot x = ssa_scale(ssa_embedding(g.tokens, "token_embd.weight"), embd_scale);
+    Slot x = g.tokens >> embedding("token_embd.weight") >> scale(embd_scale);
 
     Slot ple_tok{&g, ""};
     Slot ple_mod{&g, ""};
     if (ple_dim > 0) {
-        ple_tok = ssa_scale(ssa_embedding(g.tokens, "per_layer_token_embd.weight"),
-                            std::sqrt(static_cast<float>(ple_dim)));
-        ple_mod = ssa_scale(ssa_linear(x, "per_layer_model_proj.weight"), inv_embd_scale);
+        ple_tok = g.tokens >> embedding("per_layer_token_embd.weight") >> scale(std::sqrt(static_cast<float>(ple_dim)));
+        ple_mod = x >> linear("per_layer_model_proj.weight") >> scale(inv_embd_scale);
     }
     const bool has_rope_freqs = weight_shapes.count("rope_freqs.weight") > 0;
 
@@ -85,11 +85,11 @@ ModelIR build_gemma4(const ModelConfig& cfg, const TensorShapeMap& weight_shapes
         auto L = [&](const char* s) { return GraphBuilder::layer_name(l, s); };
 
         // 数据驱动判定 SWA vs Global 与精确每层 head_dim / rope_base
-        const int qn_dim = shape_dim0(weight_shapes, L("attn_q_norm.weight"), 0);
-        const bool is_global = (qn_dim > 0)
-                                   ? (qn_dim >= 512)
-                                   : (((l + 1) % 5 == 0) || (l == n_layer - 1));
-        const int layer_hd = (qn_dim > 0) ? qn_dim : (is_global ? 512 : 256);
+        const int   qn_dim          = shape_dim0(weight_shapes, L("attn_q_norm.weight"), 0);
+        const bool  is_global       = (qn_dim > 0)
+                                          ? (qn_dim >= 512)
+                                          : (((l + 1) % 5 == 0) || (l == n_layer - 1));
+        const int   layer_hd        = (qn_dim > 0) ? qn_dim : (is_global ? 512 : 256);
         const float layer_rope_base = is_global ? 1000000.0f : 10000.0f;
 
         OpAttr q_rope_attr;
@@ -112,10 +112,10 @@ ModelIR build_gemma4(const ModelConfig& cfg, const TensorShapeMap& weight_shapes
         const std::string rope_w = (is_global && has_rope_freqs) ? "rope_freqs.weight" : "";
 
         // 1. Attention Block
-        Slot h = ssa_rmsnorm(x, L("attn_norm.weight"));
-        Slot q = ssa_linear(h, L("attn_q.weight"));
-        q      = ssa_rmsnorm(q, L("attn_q_norm.weight"));
-        q      = ssa_rope_neox(q, q_rope_attr, rope_w);
+        Slot h = x >> rmsnorm(L("attn_norm.weight"));
+        Slot q = h >> linear(L("attn_q.weight"))
+                   >> rmsnorm(L("attn_q_norm.weight"))
+                   >> rope_neox(q_rope_attr, rope_w);
 
         const bool can_reuse_kv = (l >= first_shared) &&
                                   (is_global ? !last_glo_k.name.empty() : !last_swa_k.name.empty());
@@ -123,64 +123,69 @@ ModelIR build_gemma4(const ModelConfig& cfg, const TensorShapeMap& weight_shapes
         Slot v_all = is_global ? last_glo_v : last_swa_v;
 
         if (!can_reuse_kv) {
-            Slot k = ssa_linear(h, L("attn_k.weight"));
-            Slot v = weight_shapes.count(L("attn_v.weight")) ? ssa_linear(h, L("attn_v.weight")) : k;
-            k      = ssa_rmsnorm(k, L("attn_k_norm.weight"));
-            k      = ssa_rope_neox(k, k_rope_attr, rope_w);
             OpAttr v_norm_attr;
             v_norm_attr.head_dim = layer_hd;
-            v      = ssa_rmsnorm(v, "", v_norm_attr);
+
+            Slot k_raw = h >> linear(L("attn_k.weight"));
+            Slot v_raw = weight_shapes.count(L("attn_v.weight"))
+                             ? Slot(h >> linear(L("attn_v.weight")))
+                             : k_raw;
+            Slot k = k_raw >> rmsnorm(L("attn_k_norm.weight")) >> rope_neox(k_rope_attr, rope_w);
+            Slot v = v_raw >> rmsnorm("", v_norm_attr);
             if (is_global) {
-                k_all      = ssa_cache_append(k, k_global_cache);
-                v_all      = ssa_cache_append(v, v_global_cache);
+                k_all      = k >> cache_append(k_global_cache);
+                v_all      = v >> cache_append(v_global_cache);
                 last_glo_k = k_all;
                 last_glo_v = v_all;
             } else {
-                k_all      = ssa_cache_ring(k, k_swa_cache, 512);
-                v_all      = ssa_cache_ring(v, v_swa_cache, 512);
+                k_all      = k >> cache_ring(k_swa_cache, 512);
+                v_all      = v >> cache_ring(v_swa_cache, 512);
                 last_swa_k = k_all;
                 last_swa_v = v_all;
             }
         }
 
-        Slot attn_out = ssa_gqa_attention(q, k_all, v_all, attn_attr);
-        attn_out      = ssa_linear(attn_out, L("attn_output.weight"));
-        attn_out      = ssa_rmsnorm(attn_out, L("post_attention_norm.weight"));
-        x             = ssa_ew_add(x, attn_out);
+        x = q >> gqa_attention(k_all, v_all, attn_attr)
+              >> linear(L("attn_output.weight"))
+              >> rmsnorm(L("post_attention_norm.weight"))
+              >> ew_add(x);
 
         // 2. GeGLU FFN Block
-        Slot ffn_in  = ssa_rmsnorm(x, L("ffn_norm.weight"));
-        Slot gate    = ssa_linear(ffn_in, L("ffn_gate.weight"));
-        Slot up      = ssa_linear(ffn_in, L("ffn_up.weight"));
-        Slot geglu   = ssa_geglu(gate, up);
-        Slot ffn_out = ssa_linear(geglu, L("ffn_down.weight"));
-        ffn_out      = ssa_rmsnorm(ffn_out, L("post_ffw_norm.weight"));
-        x            = ssa_ew_add(x, ffn_out);
+        Slot ffn_in = x >> rmsnorm(L("ffn_norm.weight"));
+        Slot gate   = ffn_in >> linear(L("ffn_gate.weight"));
+        Slot up     = ffn_in >> linear(L("ffn_up.weight"));
+        x = up >> geglu(gate)
+               >> linear(L("ffn_down.weight"))
+               >> rmsnorm(L("post_ffw_norm.weight"))
+               >> ew_add(x);
 
         // 3. Per-Layer Embeddings (PLE) Residual Gate
         if (ple_dim > 0 && weight_shapes.count(L("inp_gate.weight")) &&
             weight_shapes.count(L("proj.weight")) && weight_shapes.count(L("post_norm.weight"))) {
-            Slot p_tok  = ssa_slice_feat(ple_tok, l * ple_dim, ple_dim);
-            Slot p_mod  = ssa_slice_feat(ple_mod, l * ple_dim, ple_dim);
-            p_mod       = ssa_rmsnorm(p_mod, "per_layer_proj_norm.weight");
-            Slot ple_in = ssa_scale(ssa_ew_add(p_tok, p_mod), inv_sqrt2);
+            Slot p_tok  = ple_tok >> slice_feat(l * ple_dim, ple_dim);
+            Slot p_mod  = ple_mod >> slice_feat(l * ple_dim, ple_dim)
+                                  >> rmsnorm("per_layer_proj_norm.weight");
+            Slot ple_in = p_tok >> ew_add(p_mod) >> scale(inv_sqrt2);
 
-            Slot pg = ssa_gelu(ssa_linear(x, L("inp_gate.weight")));
-            Slot pm = ssa_ew_mul(pg, ple_in);
-            Slot po = ssa_rmsnorm(ssa_linear(pm, L("proj.weight")), L("post_norm.weight"));
-            x       = ssa_ew_add(x, po);
+            x = x >> linear(L("inp_gate.weight"))
+                  >> gelu()
+                  >> ew_mul(ple_in)
+                  >> linear(L("proj.weight"))
+                  >> rmsnorm(L("post_norm.weight"))
+                  >> ew_add(x);
         }
 
         // 4. Layer Output Scale
         if (weight_shapes.count(L("layer_output_scale.weight"))) {
-            x = ssa_scale_weight(x, L("layer_output_scale.weight"));
+            x = x >> scale_weight(L("layer_output_scale.weight"));
         }
     });
 
     const std::string out_w = weight_shapes.count("output.weight") ? "output.weight" : "token_embd.weight";
-    x = ssa_rmsnorm(x, "output_norm.weight");
-    Slot logits_raw = ssa_linear(x, out_w);
-    ssa_logit_softcap(logits_raw, 30.0f, &g.logits);
+    x >> rmsnorm("output_norm.weight")
+      >> linear(out_w)
+      >> logit_softcap(30.0f)
+      >> g.logits;
 
     return g.build();
 }

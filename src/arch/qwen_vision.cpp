@@ -7,7 +7,7 @@ namespace llmoo {
 namespace {
 
 // ============================================================================
-// Qwen 视觉/视频编码器 IR v2 SSA 架构定义 (Qwen3-VL / Qwen4-35B-A3B mmproj-f16)
+// Qwen 视觉/视频编码器 >> 流式 SSA 架构定义 (Qwen3-VL / Qwen4-35B-A3B mmproj-f16)
 // ============================================================================
 ModelIR build_qwen_vision(const ModelConfig& cfg, const TensorShapeMap& weight_shapes) {
     GraphBuilder g(cfg.arch.empty() ? "qwen_vision" : cfg.arch);
@@ -23,7 +23,7 @@ ModelIR build_qwen_vision(const ModelConfig& cfg, const TensorShapeMap& weight_s
     const std::string post_ln_b = weight_shapes.count("v.post_ln.bias") ? "v.post_ln.bias"
                                 : (weight_shapes.count("post_ln.bias") ? "post_ln.bias" : "");
 
-    Slot x = ssa_linear(g.inputs, patch_w, patch_b);
+    Slot x = g.inputs >> linear(patch_w, patch_b);
 
     OpAttr rope_attr;
     rope_attr.n_head   = n_head;
@@ -36,28 +36,31 @@ ModelIR build_qwen_vision(const ModelConfig& cfg, const TensorShapeMap& weight_s
     g.for_each_layer(n_layer, [&](int l) {
         const std::string vp = "v.blk." + std::to_string(l) + ".";
 
-        Slot h1 = ssa_layernorm(x, vp + "ln1.weight", vp + "ln1.bias");
-        Slot qkv = ssa_linear(h1, vp + "attn_qkv.weight", vp + "attn_qkv.bias");
-        auto qkv_parts = ssa_slice_qkv(qkv);
-        Slot q = ssa_rope_neox(qkv_parts[0], rope_attr);
-        Slot k = ssa_rope_neox(qkv_parts[1], rope_attr);
-        Slot v = qkv_parts[2];
+        Slot k_raw = g.temp_var();
+        Slot v     = g.temp_var();
+        Slot q_raw = x >> layernorm(vp + "ln1.weight", vp + "ln1.bias")
+                       >> linear(vp + "attn_qkv.weight", vp + "attn_qkv.bias")
+                       >> slice_qkv(k_raw, v);
+        Slot q = q_raw >> rope_neox(rope_attr);
+        Slot k = k_raw >> rope_neox(rope_attr);
 
-        Slot attn = ssa_bidir_attention(q, k, v, bidir_attr);
-        attn      = ssa_linear(attn, vp + "attn_out.weight", vp + "attn_out.bias");
-        x         = ssa_ew_add(x, attn);
+        x = q >> bidir_attention(k, v, bidir_attr)
+              >> linear(vp + "attn_out.weight", vp + "attn_out.bias")
+              >> ew_add(x);
 
-        Slot h2 = ssa_layernorm(x, vp + "ln2.weight", vp + "ln2.bias");
-        Slot ff = ssa_linear(h2, vp + "ffn_up.weight", vp + "ffn_up.bias");
-        ff      = ssa_gelu(ff);
-        ff      = ssa_linear(ff, vp + "ffn_down.weight", vp + "ffn_down.bias");
-        x       = ssa_ew_add(x, ff);
+        x = x >> layernorm(vp + "ln2.weight", vp + "ln2.bias")
+              >> linear(vp + "ffn_up.weight", vp + "ffn_up.bias")
+              >> gelu()
+              >> linear(vp + "ffn_down.weight", vp + "ffn_down.bias")
+              >> ew_add(x);
     });
 
-    Slot post   = ssa_layernorm(x, post_ln_w, post_ln_b);
-    Slot merged = ssa_spatial_merge(post);
-    Slot mm0    = ssa_gelu(ssa_linear(merged, "mm.0.weight", "mm.0.bias"));
-    mm0 >> linear("mm.2.weight", "mm.2.bias") >> g.logits;
+    x >> layernorm(post_ln_w, post_ln_b)
+      >> spatial_merge()
+      >> linear("mm.0.weight", "mm.0.bias")
+      >> gelu()
+      >> linear("mm.2.weight", "mm.2.bias")
+      >> g.logits;
 
     return g.build();
 }

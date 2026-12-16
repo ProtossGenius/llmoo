@@ -32,87 +32,96 @@ struct CachedVar {
 // ============================================================================
 // 算子描述符（配合 >> 流式构图 DSL）
 // ============================================================================
-struct EmbeddingDesc   { std::string weight; };
-struct RmsNormDesc     { std::string weight; };
-struct LinearDesc      { std::string weight; std::string bias; };
-struct RopeNeoxDesc    {};
-struct CacheAppendDesc { std::string cache_name; };
-struct CacheRingDesc   { std::string cache_name; };
-struct CacheSetDesc    { std::string cache_name; };
-struct GqaAttnDesc     { std::string k_slot; std::string v_slot; };
-struct SwiGLUDesc      { std::string gate_slot; };
-struct ReluDesc        {};
-struct GeluDesc        {};
-struct SiluDesc        {};
-struct ResidualDesc    { std::string target_slot; };
-struct HcExpandDesc    {};
-struct HcPreMixDesc    { std::string prefix; std::string inject_out_slot; };
-struct HcInjectDesc    { std::string target_slot; std::string inject_weight_slot; };
-struct PleLayerDesc    { std::string prefix; std::string tokens_slot; std::string tok_cache; std::string conv_cache; };
-struct GatedDeltaDesc  { std::string prefix; std::string conv_cache; std::string state_cache; };
-struct QsaAttnDesc     { std::string prefix; std::string k_cache; std::string v_cache; std::string idx_k_cache; };
-struct SparseMoeDesc   { std::string prefix; };
-struct CascadeGqaDesc  { std::string prefix_k_cache; std::string prefix_v_cache; std::string suffix_k_slot; std::string suffix_v_slot; };
-struct GegluDesc       { std::string gate_slot; };
-struct LayerNormDesc   { std::string weight; std::string bias; };
-struct SliceQkvDesc    { std::string k_slot; std::string v_slot; };
+struct EmbeddingDesc    { std::string weight; };
+struct RmsNormDesc      { std::string weight; OpAttr attr{}; };
+struct LinearDesc       { std::string weight; std::string bias; };
+struct RopeNeoxDesc     { OpAttr attr{}; std::string rope_freqs_w; };
+struct CacheAppendDesc  { std::string cache_name; };
+struct CacheRingDesc    { std::string cache_name; int ring_len = 0; };
+struct CacheSetDesc     { std::string cache_name; };
+struct GqaAttnDesc      { std::string k_slot; std::string v_slot; OpAttr attr{}; };
+struct SwiGLUDesc       { std::string gate_slot; };
+struct ReluDesc         {};
+struct GeluDesc         {};
+struct SiluDesc         {};
+struct ResidualDesc     { std::string target_slot; };
+struct HcExpandDesc     {};
+struct HcPreMixDesc     { std::string prefix; std::string inject_out_slot; };
+struct HcInjectDesc     { std::string target_slot; std::string inject_weight_slot; };
+struct PleLayerDesc     { std::string prefix; std::string tokens_slot; std::string tok_cache; std::string conv_cache; };
+struct GatedDeltaDesc   { std::string prefix; std::string conv_cache; std::string state_cache; };
+struct QsaAttnDesc      { std::string prefix; std::string k_cache; std::string v_cache; std::string idx_k_cache; };
+struct SparseMoeDesc    { std::string prefix; };
+struct CascadeGqaDesc   { std::string prefix_k_cache; std::string prefix_v_cache; std::string suffix_k_slot; std::string suffix_v_slot; };
+struct GegluDesc        { std::string gate_slot; };
+struct LayerNormDesc    { std::string weight; std::string bias; OpAttr attr{}; };
+struct SliceQkvDesc     { std::string k_slot; std::string v_slot; };
 struct SpatialMergeDesc {};
-struct BidirAttnDesc   { std::string k_slot; std::string v_slot; };
-struct LogitSoftcapDesc {};
+struct BidirAttnDesc    { std::string k_slot; std::string v_slot; OpAttr attr{}; };
+struct LogitSoftcapDesc { float softcap = 0.0f; };
+struct EwAddDesc        { std::string other_slot; };
+struct EwMulDesc        { std::string other_slot; };
+struct ScaleDesc        { float factor = 1.0f; std::string weight_scalar; };
+struct SliceFeatDesc    { int offset = 0; int len = 0; };
 
-inline EmbeddingDesc   embedding(std::string w) { return {std::move(w)}; }
-inline RmsNormDesc     rmsnorm(std::string w) { return {std::move(w)}; }
-inline LinearDesc      linear(std::string w, std::string b = "") { return {std::move(w), std::move(b)}; }
-inline RopeNeoxDesc    rope_neox() { return {}; }
-inline CacheAppendDesc cache_append(const CachedVar& c) { return {c.name}; }
-inline CacheRingDesc   cache_ring(const CachedVar& c) { return {c.name}; }
-inline CacheSetDesc    cache_set(const CachedVar& c) { return {c.name}; }
-inline GqaAttnDesc     gqa_attention(const Slot& k, const Slot& v) { return {k.name, v.name}; }
-inline SwiGLUDesc      swiglu(const Slot& gate) { return {gate.name}; }
-inline ReluDesc        relu() { return {}; }
-inline GeluDesc        gelu() { return {}; }
-inline SiluDesc        silu() { return {}; }
-inline ResidualDesc    residual_add(const Slot& target) { return {target.name}; }
-inline HcExpandDesc    hc_expand() { return {}; }
-inline HcPreMixDesc    hc_pre_mix(std::string prefix, const Slot& inject_out) {
+inline EmbeddingDesc    embedding(std::string w) { return {std::move(w)}; }
+inline RmsNormDesc      rmsnorm(std::string w, OpAttr attr = {}) { return {std::move(w), attr}; }
+inline LinearDesc       linear(std::string w, std::string b = "") { return {std::move(w), std::move(b)}; }
+inline RopeNeoxDesc     rope_neox(OpAttr attr = {}, std::string rope_freqs_w = "") { return {attr, std::move(rope_freqs_w)}; }
+inline CacheAppendDesc  cache_append(const CachedVar& c) { return {c.name}; }
+inline CacheRingDesc    cache_ring(const CachedVar& c, int ring_len = 0) { return {c.name, ring_len}; }
+inline CacheSetDesc     cache_set(const CachedVar& c) { return {c.name}; }
+inline GqaAttnDesc      gqa_attention(const Slot& k, const Slot& v, OpAttr attr = {}) { return {k.name, v.name, attr}; }
+inline SwiGLUDesc       swiglu(const Slot& gate) { return {gate.name}; }
+inline ReluDesc         relu() { return {}; }
+inline GeluDesc         gelu() { return {}; }
+inline SiluDesc         silu() { return {}; }
+inline ResidualDesc     residual_add(const Slot& target) { return {target.name}; }
+inline HcExpandDesc     hc_expand() { return {}; }
+inline HcPreMixDesc     hc_pre_mix(std::string prefix, const Slot& inject_out) {
     return {std::move(prefix), inject_out.name};
 }
-inline HcPreMixDesc    hc_final_mix(std::string prefix) {
+inline HcPreMixDesc     hc_final_mix(std::string prefix) {
     return {std::move(prefix), ""};
 }
-inline HcInjectDesc    hc_inject(const Slot& target, const Slot& inject_w) {
+inline HcInjectDesc     hc_inject(const Slot& target, const Slot& inject_w) {
     return {target.name, inject_w.name};
 }
-inline PleLayerDesc    ple_layer(std::string prefix,
-                                 const Slot& tokens,
-                                 const CachedVar& tok_hist,
-                                 const CachedVar& conv_state) {
+inline PleLayerDesc     ple_layer(std::string prefix,
+                                  const Slot& tokens,
+                                  const CachedVar& tok_hist,
+                                  const CachedVar& conv_state) {
     return {std::move(prefix), tokens.name, tok_hist.name, conv_state.name};
 }
-inline GatedDeltaDesc  gated_deltanet(std::string prefix,
-                                      const CachedVar& conv_state,
-                                      const CachedVar& ssm_state) {
+inline GatedDeltaDesc   gated_deltanet(std::string prefix,
+                                       const CachedVar& conv_state,
+                                       const CachedVar& ssm_state) {
     return {std::move(prefix), conv_state.name, ssm_state.name};
 }
-inline QsaAttnDesc     qsa_attention(std::string prefix,
-                                     const CachedVar& k_cache,
-                                     const CachedVar& v_cache,
-                                     const CachedVar& idx_k_cache) {
+inline QsaAttnDesc      qsa_attention(std::string prefix,
+                                      const CachedVar& k_cache,
+                                      const CachedVar& v_cache,
+                                      const CachedVar& idx_k_cache) {
     return {std::move(prefix), k_cache.name, v_cache.name, idx_k_cache.name};
 }
-inline SparseMoeDesc   sparse_moe(std::string prefix) { return {std::move(prefix)}; }
-inline CascadeGqaDesc  cascade_gqa_attention(const CachedVar& prefix_k_cache,
-                                             const CachedVar& prefix_v_cache,
-                                             const Slot&      suffix_k,
-                                             const Slot&      suffix_v) {
+inline SparseMoeDesc    sparse_moe(std::string prefix) { return {std::move(prefix)}; }
+inline CascadeGqaDesc   cascade_gqa_attention(const CachedVar& prefix_k_cache,
+                                              const CachedVar& prefix_v_cache,
+                                              const Slot&      suffix_k,
+                                              const Slot&      suffix_v) {
     return {prefix_k_cache.name, prefix_v_cache.name, suffix_k.name, suffix_v.name};
 }
 inline GegluDesc        geglu(const Slot& gate) { return {gate.name}; }
-inline LayerNormDesc    layernorm(std::string w, std::string b = "") { return {std::move(w), std::move(b)}; }
+inline LayerNormDesc    layernorm(std::string w, std::string b = "", OpAttr attr = {}) { return {std::move(w), std::move(b), attr}; }
 inline SliceQkvDesc     slice_qkv(const Slot& k_out, const Slot& v_out) { return {k_out.name, v_out.name}; }
 inline SpatialMergeDesc spatial_merge() { return {}; }
-inline BidirAttnDesc    bidir_attention(const Slot& k, const Slot& v) { return {k.name, v.name}; }
-inline LogitSoftcapDesc logit_softcap() { return {}; }
+inline BidirAttnDesc    bidir_attention(const Slot& k, const Slot& v, OpAttr attr = {}) { return {k.name, v.name, attr}; }
+inline LogitSoftcapDesc logit_softcap(float cap = 0.0f) { return {cap}; }
+inline EwAddDesc        ew_add(const Slot& other) { return {other.name}; }
+inline EwMulDesc        ew_mul(const Slot& other) { return {other.name}; }
+inline ScaleDesc        scale(float factor) { return {factor, ""}; }
+inline ScaleDesc        scale_weight(std::string weight_scalar) { return {1.0f, std::move(weight_scalar)}; }
+inline SliceFeatDesc    slice_feat(int offset, int len) { return {offset, len}; }
 
 // ============================================================================
 // GraphBuilder：声明式构图器
@@ -179,13 +188,17 @@ struct GraphBuilder {
 // >> 链式流式构图运算符
 // ============================================================================
 template <typename Desc>
-struct PendingOp {
+struct [[nodiscard]] PendingOp {
     Slot in;
     Desc desc;
+
+    // 隐式物化为唯一不可变 SSA Slot：支持 `Slot h = x >> rmsnorm(...) >> linear(...);`
+    operator Slot() const;
 };
 
 template <typename Desc,
           typename = std::enable_if_t<
+              !std::is_same_v<std::decay_t<Desc>, Slot> &&
               !std::is_same_v<std::decay_t<Desc>, ResidualDesc> &&
               !std::is_same_v<std::decay_t<Desc>, HcInjectDesc>>>
 inline PendingOp<std::decay_t<Desc>> operator>>(const Slot& in, Desc&& desc) {
@@ -203,7 +216,9 @@ inline Slot operator>>(const PendingOp<GegluDesc>& p, const Slot& out) {
 }
 
 inline Slot operator>>(const PendingOp<LayerNormDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::LAYER_NORM, -1, p.in.name, "", "", out.name, p.desc.weight, p.desc.bias, "", {}});
+    OpNode n{OpType::LAYER_NORM, -1, p.in.name, "", "", out.name, p.desc.weight, p.desc.bias, "", {}};
+    n.attr = p.desc.attr;
+    p.in.graph->emit(std::move(n));
     return out;
 }
 
@@ -220,17 +235,48 @@ inline Slot operator>>(const PendingOp<SpatialMergeDesc>& p, const Slot& out) {
 }
 
 inline Slot operator>>(const PendingOp<BidirAttnDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::BIDIR_ATTENTION, -1, p.in.name, p.desc.k_slot, p.desc.v_slot, out.name, "", "", "", {}});
+    OpNode n{OpType::BIDIR_ATTENTION, -1, p.in.name, p.desc.k_slot, p.desc.v_slot, out.name, "", "", "", {}};
+    n.attr = p.desc.attr;
+    p.in.graph->emit(std::move(n));
     return out;
 }
 
 inline Slot operator>>(const PendingOp<LogitSoftcapDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::LOGIT_SOFTCAP, -1, p.in.name, "", "", out.name, "", "", "", {}});
+    OpNode n{OpType::LOGIT_SOFTCAP, -1, p.in.name, "", "", out.name, "", "", "", {}};
+    n.attr.softcap = p.desc.softcap;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<EwAddDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::EW_ADD, -1, p.in.name, p.desc.other_slot, "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<EwMulDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::EW_MUL, -1, p.in.name, p.desc.other_slot, "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<ScaleDesc>& p, const Slot& out) {
+    OpNode n{OpType::SCALE, -1, p.in.name, "", "", out.name, p.desc.weight_scalar, "", "", {}};
+    n.attr.scale = p.desc.factor;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<SliceFeatDesc>& p, const Slot& out) {
+    OpNode n{OpType::SLICE, -1, p.in.name, "", "", out.name, "", "", "", {}};
+    n.attr.slice_offset = p.desc.offset;
+    n.attr.slice_len    = p.desc.len;
+    p.in.graph->emit(std::move(n));
     return out;
 }
 
 inline Slot operator>>(const PendingOp<RmsNormDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::RMS_NORM, -1, p.in.name, "", "", out.name, p.desc.weight, "", "", {}});
+    OpNode n{OpType::RMS_NORM, -1, p.in.name, "", "", out.name, p.desc.weight, "", "", {}};
+    n.attr = p.desc.attr;
+    p.in.graph->emit(std::move(n));
     return out;
 }
 
@@ -240,7 +286,9 @@ inline Slot operator>>(const PendingOp<LinearDesc>& p, const Slot& out) {
 }
 
 inline Slot operator>>(const PendingOp<RopeNeoxDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::ROPE_NEOX, -1, p.in.name, "", "", out.name, "", "", "", {}});
+    OpNode n{OpType::ROPE_NEOX, -1, p.in.name, "", "", out.name, p.desc.rope_freqs_w, "", "", {}};
+    n.attr = p.desc.attr;
+    p.in.graph->emit(std::move(n));
     return out;
 }
 
@@ -250,7 +298,9 @@ inline Slot operator>>(const PendingOp<CacheAppendDesc>& p, const Slot& out) {
 }
 
 inline Slot operator>>(const PendingOp<CacheRingDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::CACHE_RING, -1, p.in.name, "", "", out.name, p.desc.cache_name, "", "", {}});
+    OpNode n{OpType::CACHE_RING, -1, p.in.name, "", "", out.name, p.desc.cache_name, "", "", {}};
+    n.attr.ring_len = p.desc.ring_len;
+    p.in.graph->emit(std::move(n));
     return out;
 }
 
@@ -260,7 +310,9 @@ inline Slot operator>>(const PendingOp<CacheSetDesc>& p, const Slot& out) {
 }
 
 inline Slot operator>>(const PendingOp<GqaAttnDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::GQA_ATTENTION, -1, p.in.name, p.desc.k_slot, p.desc.v_slot, out.name, "", "", "", {}});
+    OpNode n{OpType::GQA_ATTENTION, -1, p.in.name, p.desc.k_slot, p.desc.v_slot, out.name, "", "", "", {}};
+    n.attr = p.desc.attr;
+    p.in.graph->emit(std::move(n));
     return out;
 }
 
@@ -358,6 +410,12 @@ inline Slot operator>>(const PendingOp<Desc1>& prev, const HcInjectDesc& desc) {
     Slot tmp = prev.in.graph->temp_var();
     prev >> tmp;
     return tmp >> desc;
+}
+
+template <typename Desc>
+inline PendingOp<Desc>::operator Slot() const {
+    Slot tmp = in.graph->temp_var();
+    return (*this) >> tmp;
 }
 
 // ============================================================================

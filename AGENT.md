@@ -77,16 +77,16 @@ All operators are registered via `LLMOO_OP_LIST(X)` in `include/llmoo/ir/ops.hpp
 | `GELU` | `x >> gelu() >> y` | `in0` -> `GELU(x)` | — | Full / Full / Full |
 | `SILU` | `x >> silu() >> y` | `in0` -> `x * sigmoid(x)` | — | Full / Full / Full |
 | `RESIDUAL_ADD` | `branch >> residual_add(x)` | `in0=x, in1=branch` -> `out=x` (in-place update) | — | Full / Full / Full |
-| `LAYER_NORM` | `ssa_layernorm(x, w, b)` | `in0` -> `out` (mean+var norm + affine) | `weight`, optional `bias` | Full / Full / Full |
-| `GEGLU` | `ssa_geglu(gate, up)` | `in0=gate, in1=up` -> `GELU(gate) * up` | fuses into `FusedGateUpGeGLU` | Full / Full / Full |
-| `SLICE_QKV` | `ssa_slice_qkv(qkv)` | `in0` -> `{q, k, v}` (`extra_outs`) | splits `[3*D]` into 3 slots | Full / Full / Full |
-| `BIDIR_ATTENTION` | `ssa_bidir_attention(q, k, v, attr)` | `in0=Q, in1=K, in2=V` -> `out` | non-causal ViT attention | Full / Full / Full |
-| `SPATIAL_MERGE` | `ssa_spatial_merge(x)` | `in0` -> `out` (`[L/4, 4*D]`) | 2x2 vision token merger | Full / Full / Full |
-| `LOGIT_SOFTCAP` | `ssa_logit_softcap(x, cap)` | `in0` -> `cap * tanh(x / cap)` | `OpAttr::softcap` | Full / Full / Full |
-| `EW_MUL` | `ssa_ew_mul(a, b)` | `in0 * in1` -> `out` | element-wise multiply | Full / Full / Full |
-| `EW_ADD` | `ssa_ew_add(a, b)` | `in0 + in1` -> `out` | element-wise add (SSA residual) | Full / Full / Full |
-| `SCALE` | `ssa_scale(x, f)` / `ssa_scale_weight(x, w)` | `in0 * factor` -> `out` | `OpAttr::scale` or scalar `weight` | Full / Full / Full |
-| `SLICE` | `ssa_slice_feat(x, off, len)` | `in0[:, off:off+len]` -> `out` | `OpAttr::slice_offset`, `slice_len` | Full / Full / Full |
+| `LAYER_NORM` | `x >> layernorm(w, b, attr) >> y` | `in0` -> `out` (mean+var norm + affine) | `weight`, optional `bias` | Full / Full / Full |
+| `GEGLU` | `up >> geglu(gate) >> y` | `in0=gate, in1=up` -> `GELU(gate) * up` | fuses into `FusedGateUpGeGLU` | Full / Full / Full |
+| `SLICE_QKV` | `qkv >> slice_qkv(k, v) >> q` | `in0` -> `{q, k, v}` (`extra_outs`) | splits `[3*D]` into 3 slots | Full / Full / Full |
+| `BIDIR_ATTENTION` | `q >> bidir_attention(k, v, attr) >> o` | `in0=Q, in1=K, in2=V` -> `out` | non-causal ViT attention | Full / Full / Full |
+| `SPATIAL_MERGE` | `x >> spatial_merge() >> y` | `in0` -> `out` (`[L/4, 4*D]`) | 2x2 vision token merger | Full / Full / Full |
+| `LOGIT_SOFTCAP` | `x >> logit_softcap(cap) >> g.logits` | `in0` -> `cap * tanh(x / cap)` | `OpAttr::softcap` | Full / Full / Full |
+| `EW_MUL` | `a >> ew_mul(b) >> y` | `in0 * in1` -> `out` | element-wise multiply | Full / Full / Full |
+| `EW_ADD` | `a >> ew_add(b) >> y` | `in0 + in1` -> `out` | element-wise add (SSA residual) | Full / Full / Full |
+| `SCALE` | `x >> scale(f)` / `x >> scale_weight(w)` | `in0 * factor` -> `out` | `OpAttr::scale` or scalar `weight` | Full / Full / Full |
+| `SLICE` | `x >> slice_feat(off, len) >> y` | `in0[:, off:off+len]` -> `out` | `OpAttr::slice_offset`, `slice_len` | Full / Full / Full |
 
 ### 2.2 Hybrid / MoE / Qwen4 Composite Operators
 
@@ -130,8 +130,11 @@ Follow these 5 steps to onboard a new architecture (e.g., `llama3`, `gemma3`, `d
 If the architecture needs hyperparameters beyond `n_embd`, `n_ff`, `n_layer`, `n_head`, `n_head_kv`, `n_vocab`, `rms_eps`, `rope_base`, add them to `ModelConfig` in `include/llmoo/core/types.hpp` with sensible defaults so existing models remain unaffected.
 
 ### Step 2: Write the Declarative Architecture File (`src/arch/<name>.cpp`)
-Create `src/arch/<name>.cpp` using the IR v2 **SSA functional API** (`ssa_embedding`, `ssa_rmsnorm`, `ssa_linear`, `ssa_ew_add`, `ssa_slice_feat`, `OpAttr`, etc.) and register it with `LLMOO_REGISTER_ARCH_WITH_SHAPES` when per-layer topology depends on GGUF tensor shapes (or `LLMOO_REGISTER_ARCH` for homogeneous models):
-- **IR v2 Rule**: Never mutate heterogeneous slots in-place; emit immutable SSA `Slot`s and pass explicit `OpAttr` (`head_dim`, `rope_base`, `ring_len`, `softcap`). `compile_ir` automatically computes `op_shapes`, validates dimensions at compile time, and aliases physical buffers via Liveness Interval Coloring (`phys_buf_dims`).
+Create `src/arch/<name>.cpp` using the unified **`>>` pipeline DSL** (avoid writing long chains of functional `ssa_*` calls) and register it with `LLMOO_REGISTER_ARCH_WITH_SHAPES` when per-layer topology depends on GGUF tensor shapes (or `LLMOO_REGISTER_ARCH` for homogeneous models):
+- **Pipeline DSL & Variable Rules**:
+  1. **`cached_var` 必须声明变量**：`g.cached_var(...)` 会在 `ModelIR::cached_vars` 注册持久化状态，无论如何必须先声明为局部变量再复用，严禁在表达式中重复调用。
+  2. **单次使用的命名槽位直接内联 `g.var("name")` 或链式省略**：`g.var("name")` 是无状态纯构造函数，可安全重复调用；只出现一次的中间变量优先直接串联 `a >> op1() >> op2() >> b` 或内联写 `g.var("xx")`，无需在顶部预先声明一堆局部变量。
+  3. **异构层自动 SSA 槽位**：`Slot h = x >> rmsnorm(...) >> linear(...);` 通过 `PendingOp::operator Slot()` 自动分配唯一不可变 SSA 临时槽位，并配合显式 `OpAttr`（`head_dim`、`rope_base`、`ring_len`、`softcap`）彻底避免异构层同槽位维度冲突；物理显存复用由 `compile_ir` 的 Liveness Interval Coloring (`phys_buf_dims`) 自动完成。
 
 ```cpp
 #include "llmoo/ir/graph.hpp"

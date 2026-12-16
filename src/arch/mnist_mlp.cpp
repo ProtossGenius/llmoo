@@ -19,12 +19,9 @@ ModelIR build_mnist_mlp(const ModelConfig& cfg) {
     g.param("fc3.weight", {hidden2, n_cls},   InitType::XavierUniform);
     g.param("fc3.bias",   {n_cls},            InitType::Zeros);
 
-    auto h1 = g.var("h1");
-    auto h2 = g.var("h2");
-
-    g.inputs >> linear("fc1.weight", "fc1.bias") >> relu() >> h1;
-    h1       >> linear("fc2.weight", "fc2.bias") >> relu() >> h2;
-    h2       >> linear("fc3.weight", "fc3.bias") >> g.logits;
+    g.inputs >> linear("fc1.weight", "fc1.bias") >> relu()
+             >> linear("fc2.weight", "fc2.bias") >> relu()
+             >> linear("fc3.weight", "fc3.bias") >> g.logits;
 
     return g.build();
 }

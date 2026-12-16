@@ -35,16 +35,13 @@ static ModelIR build_qwen4_moe_graph(const ModelConfig& cfg) {
                                     DType::BF16);
     }
 
-    auto emb      = g.var("emb");
     auto hyper    = g.var("hyper");
     auto mixed    = g.var("mixed");
     auto inject_w = g.var("inject_w");
     auto branch   = g.var("branch");
-    auto final_h  = g.var("final_h");
 
     // 1. Embedding -> 4-stream Hyper-Connection 初始态
-    g.tokens >> embedding("language_model.model.embed_tokens.weight") >> emb;
-    emb >> hc_expand() >> hyper;
+    g.tokens >> embedding("language_model.model.embed_tokens.weight") >> hc_expand() >> hyper;
 
     // 2. 40 层混合 Decoder Stack
     g.for_each_layer(cfg.n_layer, [&](int l) {
@@ -75,11 +72,12 @@ static ModelIR build_qwen4_moe_graph(const ModelConfig& cfg) {
     });
 
     // 3. Final Hyper-Connection Mixer -> LM Head
-    hyper >> hc_final_mix("language_model.model.hyper_connection_mixer") >> final_h;
     const std::string lm_head_w = cfg.tie_word_embeddings
                                       ? "language_model.model.embed_tokens.weight"
                                       : "language_model.lm_head.weight";
-    final_h >> linear(lm_head_w) >> g.logits;
+    hyper >> hc_final_mix("language_model.model.hyper_connection_mixer")
+          >> linear(lm_head_w)
+          >> g.logits;
 
     return g.build();
 }
