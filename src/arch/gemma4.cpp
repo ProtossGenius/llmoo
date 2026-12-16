@@ -40,8 +40,8 @@ ModelIR build_gemma4(const ModelConfig& cfg) {
 
     g.for_each_layer(n_layer, [&](int l) {
         auto L = [&](const char* s) { return GraphBuilder::layer_name(l, s); };
-        // Gemma 4 典型 5:1 (SWA : Global) 模式
-        const bool is_global = ((l + 1) % 6 == 0) || (l == n_layer - 1);
+        // Gemma 4 E2B 实测 4:1 (SWA : Global) 模式：Layer 4, 9, 14, 19, 24, 29, 34 为 Global (head_dim=512)
+        const bool is_global = ((l + 1) % 5 == 0) || (l == n_layer - 1);
 
         x   >> rmsnorm(L("attn_norm.weight"))    >> xb;
         xb  >> linear(L("attn_q.weight"))        >> q;
