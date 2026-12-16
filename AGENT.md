@@ -9,24 +9,26 @@ This document is the engineering guide for developers and AI agents working on `
 `llmoo` separates **model definition**, **IR analysis/compilation**, and **backend execution** into four clean layers:
 
 ```text
-  src/arch/*.cpp (GraphBuilder >> DSL)
+  src/arch/*.cpp (GraphBuilder SSA / >> DSL + LLMOO_REGISTER_ARCH_WITH_SHAPES)
                 │
                 ▼
-         llmoo::ModelIR  (ops + cached_vars + params)
+         llmoo::ModelIR  (ops + OpAttr + extra_outs + cached_vars)
                 │
                 ▼
-     src/ir/pass.cpp: compile_ir(...)
+     src/ir/pass.cpp: compile_ir(...)   [IR v2 Static Compiler]
+       ├─ TargetCapabilities validation & automatic lowering (e.g. CASCADE_GQA -> GQA)
+       ├─ Per-op static shape inference & strict validation (CompiledIR::op_shapes)
        ├─ Resolves every cached_var (length, feature_dim, per_layer, n_layers, total_bytes)
-       ├─ Infers symbolic slot dimensions from weight shapes
-       └─ Backward liveness pass -> prefill_tail_slice_after_op (last-token Prefill optimization)
+       ├─ Liveness interval coloring -> physical buffer aliasing (phys_buf_dims)
+       └─ Target-aware fusion pass (exec_plan) + prefill_last_token_slice_op
                 │
                 ▼
         llmoo::CompiledIR
                 │
                 ▼
-     Backend (GGML | MLX | CPU)
+     Backend (CUDA | MLX | GGML | CPU)
        ├─ init_caches(compiled)
-       ├─ build_exec_plan(compiled)   # MLX: QKV/Gate+Up/GDN/MoE fusion + FusedHcInjectPreMix + MTP plan
+       ├─ CUDA: zero-guess op_shapes execution + Liveness phys_bufs_ + CUDA Graph Decode
        └─ execute / execute_greedy / decode_greedy_steps / forward_batch / train_step
 ```
 
@@ -36,16 +38,17 @@ This document is the engineering guide for developers and AI agents working on `
 | :--- | :--- |
 | `include/llmoo/core/types.hpp` | `DType`, `TensorShape`, `ModelConfig`, `VocabData`, `TrainConfig`, `TrainMetrics` |
 | `include/llmoo/core/json.hpp` | Zero-dependency JSON parser (`JsonValue`) for HF/oMLX `config.json` & `tokenizer.json` |
-| `include/llmoo/ir/ops.hpp` | **Single source of truth** X-Macro `LLMOO_OP_LIST(X)`, `OpNode`, `CacheMode`, `dispatch_op` |
-| `include/llmoo/ir/graph.hpp` | `GraphBuilder`, `Slot`, `CachedVar`, operator descriptors & `operator>>` streaming DSL |
-| `include/llmoo/ir/pass.hpp` & `src/ir/pass.cpp` | `compile_ir(...)`: cache resolution, shape propagation, Prefill tail-slice pass |
+| `include/llmoo/ir/ops.hpp` | **Single source of truth** X-Macro `LLMOO_OP_LIST(X)`, `OpAttr`, `OpNode`, `CacheMode`, `dispatch_op` |
+| `include/llmoo/ir/graph.hpp` | `GraphBuilder`, `Slot`, `CachedVar`, IR v2 `ssa_*` functional API & `operator>>` DSL |
+| `include/llmoo/ir/pass.hpp` & `src/ir/pass.cpp` | `compile_ir(...)`: `op_shapes` static validation, cache resolution, Liveness buffer aliasing, fusion `exec_plan` |
 | `include/llmoo/ir/shared_prefix.hpp` & `src/ir/shared_prefix.cpp` | `compile_shared_prefix_ir(...)`: automatic IR-to-IR 2-phase shared-prefix + `CASCADE_GQA_ATTENTION` graph pass |
 | `include/llmoo/server/openai_api.hpp` & `src/server/openai_api.cpp` | OpenAI-compatible HTTP/SSE & `/v1/shared_prefix/*` routes built on `third_party/cpp-httplib` |
-| `include/llmoo/ir/registry.hpp` | `ArchRegistry` & `LLMOO_REGISTER_ARCH(name, fn)` macro |
+| `include/llmoo/ir/registry.hpp` | `ArchRegistry`, `LLMOO_REGISTER_ARCH(name, fn)` & data-driven `LLMOO_REGISTER_ARCH_WITH_SHAPES(name, fn)` |
 | `include/llmoo/backend/backend.hpp` | Abstract `Backend` interface (`load_gguf`, `init_empty`, `init_caches`, `execute`, `decode_greedy_steps`, `train_step`, `save_gguf`, MTP hooks) |
 | `include/llmoo/model/model.hpp` & `src/model/model.cpp` | High-level `Model` facade (GGUF/Safetensors init, encode/decode, generation, training) |
 | `include/llmoo/model/tokenizer.hpp` & `src/model/tokenizer.cpp` | GPT-2 BPE (Qwen2.5) + Tiktoken BPE (Qwen4) tokenizer |
-| `src/arch/*.cpp` | Declarative architectures: `qwen2.cpp`, `qwen4.cpp`, `mnist_mlp.cpp` |
+| `src/arch/*.cpp` | Declarative architectures: `qwen2.cpp`, `qwen4.cpp`, `gemma4.cpp`, `qwen_vision.cpp`, `mnist_mlp.cpp` |
+| `src/backend/cuda/cuda_backend.cu` & `cuda_kernels.cuh` | Native CUDA backend (`sm_61` DP4A / `sm_80+` INT8 TensorCore / CUDA Graph / FlashAttention / Liveness `phys_bufs_`) |
 | `src/backend/mlx/mlx_backend.cpp` | Apple Silicon MLX C++ backend (Metal 4 NAX, fused Metal microkernels, Qwen4 MTP, `async_eval` pipeline) |
 | `src/backend/mlx/qwen4_ple.hpp` | Qwen4 128-shard N-gram PLE lookup engine (RAM mode & parallel `pread` SSD offload mode + O(1) MTP history rollback) |
 | `src/backend/ggml/ggml_backend.cpp` | GGML backend (Metal / CUDA / CPU, `ggml_backend_sched`, FlashAttention, GPU argmax) |
@@ -74,6 +77,16 @@ All operators are registered via `LLMOO_OP_LIST(X)` in `include/llmoo/ir/ops.hpp
 | `GELU` | `x >> gelu() >> y` | `in0` -> `GELU(x)` | — | Full / Full / Full |
 | `SILU` | `x >> silu() >> y` | `in0` -> `x * sigmoid(x)` | — | Full / Full / Full |
 | `RESIDUAL_ADD` | `branch >> residual_add(x)` | `in0=x, in1=branch` -> `out=x` (in-place update) | — | Full / Full / Full |
+| `LAYER_NORM` | `ssa_layernorm(x, w, b)` | `in0` -> `out` (mean+var norm + affine) | `weight`, optional `bias` | Full / Full / Full |
+| `GEGLU` | `ssa_geglu(gate, up)` | `in0=gate, in1=up` -> `GELU(gate) * up` | fuses into `FusedGateUpGeGLU` | Full / Full / Full |
+| `SLICE_QKV` | `ssa_slice_qkv(qkv)` | `in0` -> `{q, k, v}` (`extra_outs`) | splits `[3*D]` into 3 slots | Full / Full / Full |
+| `BIDIR_ATTENTION` | `ssa_bidir_attention(q, k, v, attr)` | `in0=Q, in1=K, in2=V` -> `out` | non-causal ViT attention | Full / Full / Full |
+| `SPATIAL_MERGE` | `ssa_spatial_merge(x)` | `in0` -> `out` (`[L/4, 4*D]`) | 2x2 vision token merger | Full / Full / Full |
+| `LOGIT_SOFTCAP` | `ssa_logit_softcap(x, cap)` | `in0` -> `cap * tanh(x / cap)` | `OpAttr::softcap` | Full / Full / Full |
+| `EW_MUL` | `ssa_ew_mul(a, b)` | `in0 * in1` -> `out` | element-wise multiply | Full / Full / Full |
+| `EW_ADD` | `ssa_ew_add(a, b)` | `in0 + in1` -> `out` | element-wise add (SSA residual) | Full / Full / Full |
+| `SCALE` | `ssa_scale(x, f)` / `ssa_scale_weight(x, w)` | `in0 * factor` -> `out` | `OpAttr::scale` or scalar `weight` | Full / Full / Full |
+| `SLICE` | `ssa_slice_feat(x, off, len)` | `in0[:, off:off+len]` -> `out` | `OpAttr::slice_offset`, `slice_len` | Full / Full / Full |
 
 ### 2.2 Hybrid / MoE / Qwen4 Composite Operators
 
@@ -117,7 +130,8 @@ Follow these 5 steps to onboard a new architecture (e.g., `llama3`, `gemma3`, `d
 If the architecture needs hyperparameters beyond `n_embd`, `n_ff`, `n_layer`, `n_head`, `n_head_kv`, `n_vocab`, `rms_eps`, `rope_base`, add them to `ModelConfig` in `include/llmoo/core/types.hpp` with sensible defaults so existing models remain unaffected.
 
 ### Step 2: Write the Declarative Architecture File (`src/arch/<name>.cpp`)
-Create `src/arch/<name>.cpp` using `GraphBuilder` and register it with `LLMOO_REGISTER_ARCH`:
+Create `src/arch/<name>.cpp` using the IR v2 **SSA functional API** (`ssa_embedding`, `ssa_rmsnorm`, `ssa_linear`, `ssa_ew_add`, `ssa_slice_feat`, `OpAttr`, etc.) and register it with `LLMOO_REGISTER_ARCH_WITH_SHAPES` when per-layer topology depends on GGUF tensor shapes (or `LLMOO_REGISTER_ARCH` for homogeneous models):
+- **IR v2 Rule**: Never mutate heterogeneous slots in-place; emit immutable SSA `Slot`s and pass explicit `OpAttr` (`head_dim`, `rope_base`, `ring_len`, `softcap`). `compile_ir` automatically computes `op_shapes`, validates dimensions at compile time, and aliases physical buffers via Liveness Interval Coloring (`phys_buf_dims`).
 
 ```cpp
 #include "llmoo/ir/graph.hpp"

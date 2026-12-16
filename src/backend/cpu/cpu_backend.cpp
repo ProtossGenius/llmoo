@@ -276,6 +276,64 @@ public:
     void op_CACHE_SET(const OpNode&, ExecCtx&) {}
     void op_GQA_ATTENTION(const OpNode&, ExecCtx&) {}
     void op_SWIGLU(const OpNode&, ExecCtx&) {}
+    void op_GEGLU(const OpNode& node, ExecCtx& c) {
+        const auto& g = c.slots.at(node.in0);
+        const auto& u = c.slots.at(node.in1);
+        Tensor2D y{g.cols, g.rows, std::vector<float>(g.data.size(), 0.0f)};
+        for (size_t i = 0; i < g.data.size(); ++i) {
+            float v = g.data[i];
+            float gelu = 0.5f * v * (1.0f + std::tanh(0.7978845608f * (v + 0.044715f * v * v * v)));
+            y.data[i] = gelu * u.data[i];
+        }
+        c.slots[node.out] = std::move(y);
+    }
+    void op_LAYER_NORM(const OpNode&, ExecCtx&) {}
+    void op_SLICE_QKV(const OpNode&, ExecCtx&) {}
+    void op_SPATIAL_MERGE(const OpNode&, ExecCtx&) {}
+    void op_BIDIR_ATTENTION(const OpNode&, ExecCtx&) {}
+    void op_LOGIT_SOFTCAP(const OpNode& node, ExecCtx& c) {
+        const auto& x = c.slots.at(node.in0);
+        Tensor2D y = x;
+        const float cap = (node.attr.softcap > 0.0f) ? node.attr.softcap : 30.0f;
+        for (float& v : y.data) v = cap * std::tanh(v / cap);
+        c.slots[node.out] = std::move(y);
+    }
+    void op_EW_MUL(const OpNode& node, ExecCtx& c) {
+        const auto& a = c.slots.at(node.in0);
+        const auto& b = c.slots.at(node.in1);
+        Tensor2D y{a.cols, a.rows, std::vector<float>(a.data.size(), 0.0f)};
+        for (size_t i = 0; i < a.data.size(); ++i) y.data[i] = a.data[i] * b.data[i];
+        c.slots[node.out] = std::move(y);
+    }
+    void op_EW_ADD(const OpNode& node, ExecCtx& c) {
+        const auto& a = c.slots.at(node.in0);
+        const auto& b = c.slots.at(node.in1);
+        Tensor2D y{a.cols, a.rows, std::vector<float>(a.data.size(), 0.0f)};
+        for (size_t i = 0; i < a.data.size(); ++i) y.data[i] = a.data[i] + b.data[i];
+        c.slots[node.out] = std::move(y);
+    }
+    void op_SCALE(const OpNode& node, ExecCtx& c) {
+        const auto& x = c.slots.at(node.in0);
+        float s = node.attr.scale;
+        if (!node.weight.empty() && weights_.count(node.weight) && !weights_.at(node.weight).data.empty()) {
+            s = weights_.at(node.weight).data[0];
+        }
+        Tensor2D y = x;
+        for (float& v : y.data) v *= s;
+        c.slots[node.out] = std::move(y);
+    }
+    void op_SLICE(const OpNode& node, ExecCtx& c) {
+        const auto& x = c.slots.at(node.in0);
+        const int off = node.attr.slice_offset;
+        const int len = node.attr.slice_len;
+        Tensor2D y{len, x.rows, std::vector<float>(static_cast<size_t>(x.rows) * static_cast<size_t>(len), 0.0f)};
+        for (int r = 0; r < x.rows; ++r) {
+            for (int k = 0; k < len; ++k) {
+                y.data[static_cast<size_t>(r) * len + k] = x.data[static_cast<size_t>(r) * x.cols + off + k];
+            }
+        }
+        c.slots[node.out] = std::move(y);
+    }
     void op_HC_EXPAND(const OpNode&, ExecCtx&) {}
     void op_HC_PRE_MIX(const OpNode&, ExecCtx&) {}
     void op_HC_INJECT(const OpNode&, ExecCtx&) {}

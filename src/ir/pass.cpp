@@ -1,5 +1,6 @@
 #include "llmoo/ir/pass.hpp"
 #include <algorithm>
+#include <cmath>
 #include <unordered_set>
 
 namespace llmoo {
@@ -40,15 +41,17 @@ CacheMode op_to_cache_mode(OpType op) {
 }
 
 bool is_cross_token_or_stateful_op(OpType op) {
-    return op == OpType::CACHE_APPEND   ||
-           op == OpType::CACHE_RING     ||
-           op == OpType::CACHE_SET      ||
-           op == OpType::GQA_ATTENTION  ||
-           op == OpType::ROPE_NEOX      ||
-           op == OpType::EMBEDDING      ||
-           op == OpType::PLE_LAYER      ||
-           op == OpType::GATED_DELTANET ||
-           op == OpType::QSA_ATTENTION  ||
+    return op == OpType::CACHE_APPEND    ||
+           op == OpType::CACHE_RING      ||
+           op == OpType::CACHE_SET       ||
+           op == OpType::GQA_ATTENTION   ||
+           op == OpType::BIDIR_ATTENTION ||
+           op == OpType::SPATIAL_MERGE   ||
+           op == OpType::ROPE_NEOX       ||
+           op == OpType::EMBEDDING       ||
+           op == OpType::PLE_LAYER       ||
+           op == OpType::GATED_DELTANET  ||
+           op == OpType::QSA_ATTENTION   ||
            op == OpType::CASCADE_GQA_ATTENTION;
 }
 
@@ -120,15 +123,47 @@ void build_fused_exec_plan(CompiledIR&               compiled,
             }
         }
 
-        // 3. FusedRopeCache: ROPE_NEOX + CACHE_APPEND
+        // 2b. FusedGateUpGeGLU: LINEAR(gate) + LINEAR(up) + GEGLU(gate, up)，校验量化兼容
+        if (caps.fuse_gate_up_geglu && i + 2 < n && !crosses_slice(i, i + 3)) {
+            const auto& g = ops[static_cast<size_t>(i)];
+            const auto& u = ops[static_cast<size_t>(i + 1)];
+            const auto& s = ops[static_cast<size_t>(i + 2)];
+            if (g.op == OpType::LINEAR && u.op == OpType::LINEAR && s.op == OpType::GEGLU &&
+                g.layer_idx == u.layer_idx && u.layer_idx == s.layer_idx &&
+                !g.in0.empty() && g.in0 == u.in0 &&
+                g.out != g.in0 && u.out != g.in0 && g.out != u.out &&
+                s.in0 == g.out && s.in1 == u.out) {
+                const DType dg = lookup_weight_dtype(g.weight);
+                const DType du = lookup_weight_dtype(u.weight);
+                if (caps.can_fuse_quant(dg, du)) {
+                    const DType fused_dt = (dg == du) ? dg : DType::UNKNOWN;
+                    compiled.exec_plan.push_back({FusedStepKind::FusedGateUpGeGLU, i, i + 3, fused_dt});
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+
+        // 3. FusedRopeCache: ROPE_NEOX + CACHE_APPEND（确保 r.out 未被后续算子再次读取）
         if (caps.fuse_rope_cache && i + 1 < n && !crosses_slice(i, i + 2)) {
             const auto& r = ops[static_cast<size_t>(i)];
             const auto& c = ops[static_cast<size_t>(i + 1)];
             if (r.op == OpType::ROPE_NEOX && c.op == OpType::CACHE_APPEND &&
                 r.layer_idx == c.layer_idx && r.out == c.in0) {
-                compiled.exec_plan.push_back({FusedStepKind::FusedRopeCache, i, i + 2, DType::UNKNOWN});
-                i += 2;
-                continue;
+                bool r_out_used_later = false;
+                for (int j = i + 2; j < n; ++j) {
+                    const auto& later = ops[static_cast<size_t>(j)];
+                    if (later.in0 == r.out || later.in1 == r.out || later.in2 == r.out) {
+                        r_out_used_later = true;
+                        break;
+                    }
+                    if (later.out == r.out || later.out2 == r.out) break;
+                }
+                if (!r_out_used_later) {
+                    compiled.exec_plan.push_back({FusedStepKind::FusedRopeCache, i, i + 2, DType::UNKNOWN});
+                    i += 2;
+                    continue;
+                }
             }
         }
 
@@ -137,7 +172,7 @@ void build_fused_exec_plan(CompiledIR&               compiled,
             const auto& r  = ops[static_cast<size_t>(i)];
             const auto& rn = ops[static_cast<size_t>(i + 1)];
             if (r.op == OpType::RESIDUAL_ADD && rn.op == OpType::RMS_NORM &&
-                r.out == rn.in0 && rn.out != r.out) {
+                !rn.weight.empty() && r.out == rn.in0 && rn.out != r.out) {
                 const DType drn = lookup_weight_dtype(rn.weight);
                 compiled.exec_plan.push_back({FusedStepKind::FusedResidualNorm, i, i + 2, drn});
                 i += 2;
@@ -216,17 +251,48 @@ bool compile_ir(const ModelIR&            ir,
         result.caches.push_back(std::move(spec));
     }
 
-    // 2. 沿 IR 算子流执行符号形状推导，自动推导每个 cached_var 的 feature_dim、layer 数与字节数
-    auto& slot_dims = result.slot_feature_dims;
+    // 2. 沿 IR 算子流执行精确 Per-Op 静态形状推导与合法性校验
+    // cur_dims 记录当前执行点每个槽位的实时维度；slot_feature_dims 永远取 max 用于兼容物理分配
+    std::unordered_map<std::string, int>    cur_dims;
+    std::unordered_map<std::string, size_t> slot_to_cache;
+    auto& max_slot_dims = result.slot_feature_dims;
+    auto set_slot_dim = [&](const std::string& name, int dim) {
+        if (name.empty() || dim <= 0) return;
+        cur_dims[name] = dim;
+        auto it = max_slot_dims.find(name);
+        if (it == max_slot_dims.end() || dim > it->second) {
+            max_slot_dims[name] = dim;
+        }
+    };
+    auto get_cur_dim = [&](const std::string& name) -> int {
+        auto it = cur_dims.find(name);
+        return (it != cur_dims.end()) ? it->second : 0;
+    };
+
     if (cfg.input_dim > 0) {
-        slot_dims["inputs"] = cfg.input_dim;
+        set_slot_dim("inputs", cfg.input_dim);
     }
+
+    const int default_hd = (cfg.head_dim > 0) ? cfg.head_dim : (cfg.n_embd / std::max(1, cfg.n_head));
+    result.op_shapes.resize(result.ir.ops.size());
 
     bool uses_tokens = false;
     int  last_cross_token_op = -1;
 
-    for (size_t idx = 0; idx < ir.ops.size(); ++idx) {
-        const OpNode& node = ir.ops[idx];
+    for (size_t idx = 0; idx < result.ir.ops.size(); ++idx) {
+        const OpNode& node = result.ir.ops[idx];
+        OpShapeInfo&  sh   = result.op_shapes[idx];
+        sh.in0_dim   = get_cur_dim(node.in0);
+        sh.in1_dim   = get_cur_dim(node.in1);
+        sh.in2_dim   = get_cur_dim(node.in2);
+        sh.n_head    = (node.attr.n_head > 0) ? node.attr.n_head : cfg.n_head;
+        sh.n_head_kv = (node.attr.n_head_kv > 0) ? node.attr.n_head_kv : cfg.n_head_kv;
+        sh.head_dim  = node.attr.head_dim;
+        sh.rope_base = (node.attr.rope_base > 0.0f) ? node.attr.rope_base : cfg.rope_base;
+        sh.eps       = (node.attr.eps > 0.0f) ? node.attr.eps : cfg.rms_eps;
+        sh.softcap   = node.attr.softcap;
+        sh.scale     = node.attr.scale;
+
         if (node.in0 == "tokens") uses_tokens = true;
         if (is_cross_token_or_stateful_op(node.op)) {
             last_cross_token_op = static_cast<int>(idx);
@@ -237,43 +303,174 @@ bool compile_ir(const ModelIR&            ir,
                 int dim = lookup_weight_in_dim(weight_shapes, node.weight);
                 if (dim <= 0) dim = cfg.n_embd;
                 if (dim <= 0) return fail("Cannot infer embedding dim for weight: " + node.weight);
-                slot_dims[node.out] = dim;
+                set_slot_dim(node.out, dim);
+                sh.out_dim = dim;
                 break;
             }
             case OpType::LINEAR: {
+                int w_in = lookup_weight_in_dim(weight_shapes, node.weight);
+                if (w_in > 0 && sh.in0_dim > 0 && sh.in0_dim != w_in) {
+                    return fail("Op LINEAR #" + std::to_string(idx) + " (" + node.weight +
+                                ") input dim mismatch: slot '" + node.in0 + "'=" +
+                                std::to_string(sh.in0_dim) + " vs weight in_dim=" + std::to_string(w_in));
+                }
                 int out_dim = lookup_weight_out_dim(weight_shapes, node.weight);
                 if (out_dim <= 0 && node.out == "logits") out_dim = cfg.n_vocab;
                 if (out_dim <= 0) return fail("Cannot infer linear out_dim for weight: " + node.weight);
-                slot_dims[node.out] = out_dim;
+                set_slot_dim(node.out, out_dim);
+                sh.out_dim = out_dim;
+                break;
+            }
+            case OpType::ROPE_NEOX: {
+                const int d = sh.in0_dim;
+                int hd = node.attr.head_dim;
+                int nh = 0;
+                if (hd > 0 && d > 0) {
+                    nh = d / hd;
+                } else if (d > 0) {
+                    if (node.attr.n_head > 0 && (d % node.attr.n_head) == 0) {
+                        nh = node.attr.n_head;
+                        hd = d / nh;
+                    } else if (sh.n_head > 0 && (d % sh.n_head) == 0 && (d / sh.n_head) >= 32 &&
+                               (d != sh.n_head_kv * default_hd || sh.n_head == sh.n_head_kv)) {
+                        nh = sh.n_head;
+                        hd = d / nh;
+                    } else if (sh.n_head_kv > 0 && (d % sh.n_head_kv) == 0) {
+                        nh = sh.n_head_kv;
+                        hd = d / nh;
+                    } else if (default_hd > 0 && (d % default_hd) == 0) {
+                        hd = default_hd;
+                        nh = d / hd;
+                    }
+                }
+                if (d > 0 && (hd <= 0 || (hd & 1) != 0 || (d % hd) != 0)) {
+                    return fail("Op ROPE_NEOX #" + std::to_string(idx) + " invalid head_dim=" +
+                                std::to_string(hd) + " for in0_dim=" + std::to_string(d));
+                }
+                sh.head_dim = hd;
+                sh.n_head   = nh;
+                set_slot_dim(node.out, d);
+                sh.out_dim  = d;
+                break;
+            }
+            case OpType::GQA_ATTENTION:
+            case OpType::CASCADE_GQA_ATTENTION: {
+                int hd = node.attr.head_dim;
+                int ring_len = 0;
+                if (auto cit = slot_to_cache.find(node.in1); cit != slot_to_cache.end()) {
+                    const auto& kspec = result.caches[cit->second];
+                    if (hd <= 0 && sh.n_head_kv > 0 && kspec.feature_dim > 0) {
+                        hd = kspec.feature_dim / sh.n_head_kv;
+                    }
+                    if (kspec.mode == CacheMode::Ring) {
+                        ring_len = kspec.length;
+                    }
+                }
+                if (hd <= 0 && sh.n_head > 0 && sh.in0_dim > 0) {
+                    hd = sh.in0_dim / sh.n_head;
+                }
+                if (hd <= 0) hd = default_hd;
+                if (sh.in0_dim > 0 && sh.n_head > 0 && sh.in0_dim != sh.n_head * hd) {
+                    return fail("Op GQA_ATTENTION #" + std::to_string(idx) + " q_dim=" +
+                                std::to_string(sh.in0_dim) + " != n_head(" + std::to_string(sh.n_head) +
+                                ") * head_dim(" + std::to_string(hd) + ")");
+                }
+                sh.head_dim = hd;
+                sh.ring_len = (node.attr.ring_len > 0) ? node.attr.ring_len : ring_len;
+                sh.scale    = (node.attr.scale > 0.0f) ? node.attr.scale : (1.0f / std::sqrt(static_cast<float>(std::max(1, hd))));
+                set_slot_dim(node.out, sh.in0_dim);
+                sh.out_dim  = sh.in0_dim;
+                break;
+            }
+            case OpType::BIDIR_ATTENTION: {
+                const int d = sh.in0_dim;
+                const int nh = std::max(1, sh.n_head);
+                const int hd = (node.attr.head_dim > 0) ? node.attr.head_dim : (d / nh);
+                sh.head_dim = hd;
+                sh.scale    = (node.attr.scale > 0.0f) ? node.attr.scale : (1.0f / std::sqrt(static_cast<float>(std::max(1, hd))));
+                set_slot_dim(node.out, d);
+                sh.out_dim  = d;
+                break;
+            }
+            case OpType::EW_MUL:
+            case OpType::EW_ADD: {
+                if (sh.in0_dim > 0 && sh.in1_dim > 0 && sh.in0_dim != sh.in1_dim) {
+                    return fail("Op " + std::string(op_type_name(node.op)) + " #" + std::to_string(idx) +
+                                " dim mismatch: " + std::to_string(sh.in0_dim) + " vs " + std::to_string(sh.in1_dim));
+                }
+                set_slot_dim(node.out, sh.in0_dim);
+                sh.out_dim = sh.in0_dim;
+                break;
+            }
+            case OpType::SLICE: {
+                const int off = node.attr.slice_offset;
+                const int len = node.attr.slice_len;
+                if (off < 0 || len <= 0 || (sh.in0_dim > 0 && off + len > sh.in0_dim)) {
+                    return fail("Op SLICE #" + std::to_string(idx) + " out of bounds: off=" +
+                                std::to_string(off) + " len=" + std::to_string(len) +
+                                " in0_dim=" + std::to_string(sh.in0_dim));
+                }
+                set_slot_dim(node.out, len);
+                sh.out_dim = len;
                 break;
             }
             case OpType::RMS_NORM:
-            case OpType::ROPE_NEOX:
+            case OpType::LAYER_NORM:
             case OpType::RELU:
             case OpType::GELU:
             case OpType::SILU:
             case OpType::SWIGLU:
-            case OpType::GQA_ATTENTION:
-            case OpType::CASCADE_GQA_ATTENTION:
+            case OpType::GEGLU:
+            case OpType::SCALE:
+            case OpType::LOGIT_SOFTCAP:
             case OpType::RESIDUAL_ADD:
             case OpType::HC_INJECT:
             case OpType::SPARSE_MOE: {
-                auto it = slot_dims.find(node.in0);
-                if (it != slot_dims.end()) {
-                    slot_dims[node.out] = it->second;
+                if (sh.in0_dim > 0) {
+                    set_slot_dim(node.out, sh.in0_dim);
+                    sh.out_dim = sh.in0_dim;
+                }
+                break;
+            }
+            case OpType::SLICE_QKV: {
+                if (sh.in0_dim > 0) {
+                    if (sh.in0_dim % 3 != 0) {
+                        return fail("Op SLICE_QKV #" + std::to_string(idx) + " in0_dim not divisible by 3");
+                    }
+                    const int d = sh.in0_dim / 3;
+                    set_slot_dim(node.out, d);
+                    sh.out_dim = d;
+                    if (!node.extra_outs.empty()) {
+                        for (const auto& eo : node.extra_outs) {
+                            set_slot_dim(eo, d);
+                            sh.extra_out_dims.push_back(d);
+                        }
+                    } else {
+                        if (!node.out2.empty()) set_slot_dim(node.out2, d);
+                        if (!node.bias.empty()) set_slot_dim(node.bias, d);
+                    }
+                }
+                break;
+            }
+            case OpType::SPATIAL_MERGE: {
+                if (sh.in0_dim > 0) {
+                    set_slot_dim(node.out, sh.in0_dim * 4);
+                    sh.out_dim = sh.in0_dim * 4;
                 }
                 break;
             }
             case OpType::HC_EXPAND: {
-                auto it = slot_dims.find(node.in0);
-                int d = (it != slot_dims.end()) ? it->second : cfg.n_embd;
-                slot_dims[node.out] = d * std::max(1, cfg.hc_count);
+                int d = (sh.in0_dim > 0) ? sh.in0_dim : cfg.n_embd;
+                set_slot_dim(node.out, d * std::max(1, cfg.hc_count));
+                sh.out_dim = d * std::max(1, cfg.hc_count);
                 break;
             }
             case OpType::HC_PRE_MIX: {
-                slot_dims[node.out] = cfg.n_embd;
+                set_slot_dim(node.out, cfg.n_embd);
+                sh.out_dim = cfg.n_embd;
                 if (!node.out2.empty()) {
-                    slot_dims[node.out2] = std::max(1, cfg.hc_count);
+                    set_slot_dim(node.out2, std::max(1, cfg.hc_count));
+                    sh.extra_out_dims.push_back(std::max(1, cfg.hc_count));
                 }
                 break;
             }
@@ -299,7 +496,8 @@ bool compile_ir(const ModelIR&            ir,
                     if (!bind_cache(node.cache_refs[0], CacheMode::Ring, 1)) return false;
                     if (!bind_cache(node.cache_refs[1], CacheMode::Ring, cfg.n_embd * std::max(1, cfg.hc_count))) return false;
                 }
-                slot_dims[node.out] = cfg.n_embd * std::max(1, cfg.hc_count);
+                set_slot_dim(node.out, cfg.n_embd * std::max(1, cfg.hc_count));
+                sh.out_dim = cfg.n_embd * std::max(1, cfg.hc_count);
                 break;
             }
             case OpType::GATED_DELTANET: {
@@ -328,7 +526,8 @@ bool compile_ir(const ModelIR&            ir,
                     if (!bind_cache(node.cache_refs[0], CacheMode::Ring, conv_dim)) return false;
                     if (!bind_cache(node.cache_refs[1], CacheMode::Set,  state_dim)) return false;
                 }
-                slot_dims[node.out] = cfg.n_embd;
+                set_slot_dim(node.out, cfg.n_embd);
+                sh.out_dim = cfg.n_embd;
                 break;
             }
             case OpType::QSA_ATTENTION: {
@@ -357,7 +556,8 @@ bool compile_ir(const ModelIR&            ir,
                     if (!bind_cache(node.cache_refs[1], CacheMode::Append, kv_dim)) return false;
                     if (!bind_cache(node.cache_refs[2], CacheMode::Append, idx_d))  return false;
                 }
-                slot_dims[node.out] = cfg.n_embd;
+                set_slot_dim(node.out, cfg.n_embd);
+                sh.out_dim = cfg.n_embd;
                 break;
             }
             case OpType::CACHE_APPEND:
@@ -377,16 +577,16 @@ bool compile_ir(const ModelIR&            ir,
                 spec.mode             = m;
                 cache_mode_seen[cidx] = true;
 
-                auto dit = slot_dims.find(node.in0);
-                if (dit == slot_dims.end() || dit->second <= 0) {
+                const int in_d = get_cur_dim(node.in0);
+                if (in_d <= 0) {
                     return fail("Cannot infer feature_dim entering cached_var '" + spec.name +
                                 "' from slot '" + node.in0 + "'");
                 }
                 if (spec.feature_dim == 0) {
-                    spec.feature_dim = dit->second;
-                } else if (spec.feature_dim != dit->second) {
+                    spec.feature_dim = in_d;
+                } else if (spec.feature_dim != in_d) {
                     return fail("Inconsistent feature_dim for cached_var '" + spec.name + "': " +
-                                std::to_string(spec.feature_dim) + " vs " + std::to_string(dit->second));
+                                std::to_string(spec.feature_dim) + " vs " + std::to_string(in_d));
                 }
 
                 if (node.layer_idx >= 0) {
@@ -394,7 +594,10 @@ bool compile_ir(const ModelIR&            ir,
                     cache_max_layer[cidx] = std::max(cache_max_layer[cidx], node.layer_idx);
                     spec.n_layers = cache_max_layer[cidx] + 1;
                 }
-                slot_dims[node.out] = spec.feature_dim;
+                slot_to_cache[node.out] = cidx;
+                set_slot_dim(node.out, spec.feature_dim);
+                sh.out_dim  = spec.feature_dim;
+                sh.ring_len = (m == CacheMode::Ring) ? ((node.attr.ring_len > 0) ? node.attr.ring_len : spec.length) : 0;
                 break;
             }
         }
@@ -431,6 +634,9 @@ bool compile_ir(const ModelIR&            ir,
             if (!op.out2.empty()) {
                 live.erase(op.out2);
             }
+            for (const auto& eo : op.extra_outs) {
+                if (!eo.empty()) live.erase(eo);
+            }
             if (!op.in0.empty()) live.insert(op.in0);
             if (!op.in1.empty()) live.insert(op.in1);
             if (!op.in2.empty()) live.insert(op.in2);
@@ -447,6 +653,83 @@ bool compile_ir(const ModelIR&            ir,
 
     // 5. 根据目标后端能力生成量化感知融合执行计划（保持原 IR 朴素清晰，由后端按 exec_plan 加速执行）
     build_fused_exec_plan(result, weight_shapes, caps);
+
+    // 6. IR v2 Liveness 区间分析与物理显存池着色（将 SSA 多逻辑槽位自动压缩映射到最小物理缓冲池）
+    {
+        struct LiveRange {
+            std::string name;
+            int         start = 1000000000;
+            int         end   = -1;
+            int         dim   = 0;
+            bool        pinned = false;
+        };
+        std::unordered_map<std::string, LiveRange> ranges;
+        auto touch = [&](const std::string& s, int op_i) {
+            if (s.empty() || s == "tokens" || s == "inputs") return;
+            auto dim_it = result.slot_feature_dims.find(s);
+            if (dim_it == result.slot_feature_dims.end() || dim_it->second <= 0) return;
+            auto& r = ranges[s];
+            r.name  = s;
+            r.dim   = dim_it->second;
+            r.start = std::min(r.start, op_i);
+            r.end   = std::max(r.end, op_i);
+            if (s == "logits") r.pinned = true;
+        };
+        for (int i = 0; i < static_cast<int>(result.ir.ops.size()); ++i) {
+            const auto& op = result.ir.ops[static_cast<size_t>(i)];
+            touch(op.in0, i);
+            touch(op.in1, i);
+            touch(op.in2, i);
+            touch(op.out, i);
+            touch(op.out2, i);
+            for (const auto& eo : op.extra_outs) touch(eo, i);
+        }
+        if (result.prefill_last_token_slice_op >= 0) {
+            for (const auto& ls : result.slice_live_slots) {
+                touch(ls, result.prefill_last_token_slice_op);
+            }
+        }
+        std::vector<LiveRange> sorted;
+        sorted.reserve(ranges.size());
+        for (auto& kv : ranges) sorted.push_back(std::move(kv.second));
+        std::sort(sorted.begin(), sorted.end(), [](const LiveRange& a, const LiveRange& b) {
+            if (a.start != b.start) return a.start < b.start;
+            return a.name < b.name;
+        });
+
+        std::vector<int> buf_last_end;
+        std::vector<bool> buf_pinned;
+        for (const auto& r : sorted) {
+            int chosen = -1;
+            if (!r.pinned) {
+                // 优先复用已释放且维度最接近的物理槽，避免小槽被大槽无谓撑大
+                int best_diff = 1000000000;
+                for (int b = 0; b < static_cast<int>(buf_last_end.size()); ++b) {
+                    if (!buf_pinned[static_cast<size_t>(b)] && buf_last_end[static_cast<size_t>(b)] < r.start) {
+                        int diff = std::abs(result.phys_buf_dims[static_cast<size_t>(b)] - r.dim);
+                        if (diff < best_diff) {
+                            best_diff = diff;
+                            chosen = b;
+                        }
+                    }
+                }
+            }
+            if (chosen < 0) {
+                chosen = static_cast<int>(result.phys_buf_dims.size());
+                result.phys_buf_dims.push_back(r.dim);
+                buf_last_end.push_back(r.end);
+                buf_pinned.push_back(r.pinned);
+            } else {
+                result.phys_buf_dims[static_cast<size_t>(chosen)] =
+                    std::max(result.phys_buf_dims[static_cast<size_t>(chosen)], r.dim);
+                buf_last_end[static_cast<size_t>(chosen)] = r.end;
+            }
+            result.slot_to_phys_buf[r.name] = chosen;
+        }
+        size_t total_elems = 0;
+        for (int d : result.phys_buf_dims) total_elems += static_cast<size_t>(d);
+        result.total_phys_buf_elems_per_tok = total_elems;
+    }
 
     out_compiled = std::move(result);
     return true;

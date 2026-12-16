@@ -535,7 +535,68 @@ std::vector<int32_t> ByteBpeTokenizer::encode(const String& text) const {
     if (tok_to_id_.empty()) return ids;
     std::string raw(text.c_str(), text.size());
 
+    // 自动识别 Gemma / SentencePiece 风格词表（含 "▁the" 且不含 "Ġthe"）
+    const bool is_spm_bpe = (tok_to_id_.find("\xe2\x96\x81the") != tok_to_id_.end() &&
+                             tok_to_id_.find("\xc4\xa0the") == tok_to_id_.end());
+
+    auto encode_plain_spm = [&](const std::string& plain) {
+        if (plain.empty()) return;
+        std::string norm;
+        norm.reserve(plain.size() + 16);
+        for (char c : plain) {
+            if (c == ' ') norm.append("\xe2\x96\x81");
+            else          norm.push_back(c);
+        }
+        std::vector<std::string> syms;
+        for (size_t i = 0; i < norm.size();) {
+            size_t clen = std::min(norm.size() - i, utf8_char_len(static_cast<unsigned char>(norm[i])));
+            syms.push_back(norm.substr(i, clen));
+            i += clen;
+        }
+        if (!merge_ranks_.empty()) {
+            while (syms.size() >= 2) {
+                int32_t best_rank = std::numeric_limits<int32_t>::max();
+                size_t  best_idx  = std::numeric_limits<size_t>::max();
+                for (size_t i = 0; i + 1 < syms.size(); ++i) {
+                    std::string pair = syms[i] + " " + syms[i + 1];
+                    auto it = merge_ranks_.find(pair);
+                    if (it != merge_ranks_.end() && it->second < best_rank) {
+                        best_rank = it->second;
+                        best_idx  = i;
+                    }
+                }
+                if (best_idx == std::numeric_limits<size_t>::max()) break;
+                syms[best_idx] += syms[best_idx + 1];
+                syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+            }
+        }
+        for (const auto& s : syms) {
+            auto it = tok_to_id_.find(s);
+            if (it != tok_to_id_.end()) {
+                ids.push_back(it->second);
+            } else {
+                static const char kHex[] = "0123456789ABCDEF";
+                for (unsigned char b : s) {
+                    char buf[7] = {'<', '0', 'x', kHex[b >> 4], kHex[b & 0xF], '>', '\0'};
+                    auto bit = tok_to_id_.find(buf);
+                    if (bit != tok_to_id_.end()) ids.push_back(bit->second);
+                }
+            }
+        }
+    };
+
+    if (is_spm_bpe) {
+        auto bos_it = tok_to_id_.find("<bos>");
+        if (bos_it != tok_to_id_.end() && raw.compare(0, 5, "<bos>") != 0) {
+            ids.push_back(bos_it->second);
+        }
+    }
+
     auto encode_plain_gpt2 = [&](const std::string& plain) {
+        if (is_spm_bpe) {
+            encode_plain_spm(plain);
+            return;
+        }
         if (plain.empty()) return;
         std::vector<std::string> chunks = pretokenize_utf8(plain);
         for (const auto& chunk : chunks) {
@@ -634,6 +695,39 @@ String ByteBpeTokenizer::decode_token(int32_t token_id) const {
         return String("");
     }
     const std::string& s = vocab_tokens_[static_cast<size_t>(token_id)];
+
+    const bool is_spm_bpe = (tok_to_id_.find("\xe2\x96\x81the") != tok_to_id_.end() &&
+                             tok_to_id_.find("\xc4\xa0the") == tok_to_id_.end());
+    if (is_spm_bpe) {
+        if (s.size() == 6 && s[0] == '<' && s[1] == '0' && s[2] == 'x' && s[5] == '>') {
+            auto hex_val = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                return -1;
+            };
+            int hi = hex_val(s[3]), lo = hex_val(s[4]);
+            if (hi >= 0 && lo >= 0) {
+                char ch = static_cast<char>((hi << 4) | lo);
+                return String(std::string_view(&ch, 1));
+            }
+        }
+        std::string out;
+        out.reserve(s.size());
+        for (size_t i = 0; i < s.size();) {
+            if (i + 3 <= s.size() &&
+                static_cast<unsigned char>(s[i]) == 0xE2 &&
+                static_cast<unsigned char>(s[i + 1]) == 0x96 &&
+                static_cast<unsigned char>(s[i + 2]) == 0x81) {
+                out.push_back(' ');
+                i += 3;
+            } else {
+                out.push_back(s[i++]);
+            }
+        }
+        return String(out);
+    }
+
     std::string bytes;
     bytes.reserve(s.size());
 

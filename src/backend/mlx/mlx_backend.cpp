@@ -1517,6 +1517,25 @@ public:
         c.slots.insert_or_assign(node.out, compiled_swiglu_({c.slots.at(node.in0), c.slots.at(node.in1)})[0]);
     }
 
+    void op_GEGLU(const OpNode& node, ExecCtx& c) {
+        const mx::array& g = c.slots.at(node.in0);
+        const mx::array& u = c.slots.at(node.in1);
+        mx::array half = mx::array(0.5f, g.dtype());
+        mx::array inv_sqrt2 = mx::array(0.70710678f, g.dtype());
+        mx::array ge = mx::multiply(mx::multiply(half, g), mx::add(mx::array(1.0f, g.dtype()), mx::erf(mx::multiply(g, inv_sqrt2))));
+        c.slots.insert_or_assign(node.out, mx::multiply(ge, u));
+    }
+
+    void op_LAYER_NORM(const OpNode&, ExecCtx&) {}
+    void op_SLICE_QKV(const OpNode&, ExecCtx&) {}
+    void op_SPATIAL_MERGE(const OpNode&, ExecCtx&) {}
+    void op_BIDIR_ATTENTION(const OpNode&, ExecCtx&) {}
+    void op_LOGIT_SOFTCAP(const OpNode&, ExecCtx&) {}
+    void op_EW_MUL(const OpNode&, ExecCtx&) {}
+    void op_EW_ADD(const OpNode&, ExecCtx&) {}
+    void op_SCALE(const OpNode&, ExecCtx&) {}
+    void op_SLICE(const OpNode&, ExecCtx&) {}
+
     void op_RELU(const OpNode& node, ExecCtx& c) {
         const mx::array& x = c.slots.at(node.in0);
         c.slots.insert_or_assign(node.out, mx::maximum(x, mx::array(0.0f, x.dtype())));

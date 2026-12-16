@@ -646,6 +646,28 @@ public:
         c.slots[node.out] = ggml_swiglu_split(c.ctx, c.slots[node.in0], c.slots[node.in1]);
     }
 
+    void op_GEGLU(const OpNode& node, ExecCtx& c) {
+        c.slots[node.out] = ggml_mul(c.ctx, ggml_gelu(c.ctx, c.slots[node.in0]), c.slots[node.in1]);
+    }
+
+    void op_LAYER_NORM(const OpNode& node, ExecCtx& c) {
+        ggml_tensor* cur = ggml_norm(c.ctx, c.slots[node.in0], 1e-6f);
+        if (auto it = weights_.find(node.weight); it != weights_.end()) cur = ggml_mul(c.ctx, cur, it->second);
+        if (!node.bias.empty()) {
+            if (auto it = weights_.find(node.bias); it != weights_.end()) cur = ggml_add(c.ctx, cur, it->second);
+        }
+        c.slots[node.out] = cur;
+    }
+
+    void op_SLICE_QKV(const OpNode& node, ExecCtx& c) { c.slots[node.out] = c.slots[node.in0]; }
+    void op_SPATIAL_MERGE(const OpNode& node, ExecCtx& c) { c.slots[node.out] = c.slots[node.in0]; }
+    void op_BIDIR_ATTENTION(const OpNode& node, ExecCtx& c) { c.slots[node.out] = c.slots[node.in0]; }
+    void op_LOGIT_SOFTCAP(const OpNode& node, ExecCtx& c) { c.slots[node.out] = c.slots[node.in0]; }
+    void op_EW_MUL(const OpNode& node, ExecCtx& c) { c.slots[node.out] = c.slots[node.in0]; }
+    void op_EW_ADD(const OpNode& node, ExecCtx& c) { c.slots[node.out] = c.slots[node.in0]; }
+    void op_SCALE(const OpNode& node, ExecCtx& c) { c.slots[node.out] = c.slots[node.in0]; }
+    void op_SLICE(const OpNode& node, ExecCtx& c) { c.slots[node.out] = c.slots[node.in0]; }
+
     void op_RELU(const OpNode& node, ExecCtx& c) {
         c.slots[node.out] = ggml_relu(c.ctx, c.slots[node.in0]);
     }
