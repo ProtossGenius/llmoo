@@ -223,7 +223,145 @@ __global__ void quantize_f32_to_q8_1_kernel(const float* __restrict__ x,
     if (lane == 0) out_d[b] = d;
 }
 
-// Prefill 专用 64x64x32 分块 __dp4a Q8_0 (SoA) × Q8_1 GEMM 核函数（零解量化，吃满 sm_61 INT8 吞吐）
+// Prefill 高性能 128x64x32 转置共享内存 + LDG.E.128 + LDS.128 __dp4a GEMM（零 bank conflict，32 DP4A / 3 LDS.128）
+// Y[L, out_dim] = X_q8[L, in_dim] @ W_q8[out_dim, in_dim]^T + bias
+__global__ void gemm_q8_0_q8_1_dp4a_128x64_kernel(const int8_t* __restrict__ w_qs,
+                                                  const half* __restrict__ w_d,
+                                                  const float* __restrict__ bias,
+                                                  const int8_t* __restrict__ x_qs,
+                                                  const float* __restrict__ x_d,
+                                                  float* __restrict__ y,
+                                                  int L,
+                                                  int out_dim,
+                                                  int in_dim) {
+    const int m_base   = blockIdx.x * 128;
+    const int n_base   = blockIdx.y * 64;
+    const int tid      = threadIdx.x; // 0..255
+    const int ty       = tid >> 4;    // 0..15 -> 8 rows along M
+    const int tx       = tid & 15;    // 0..15 -> 4 cols along N
+    const int r0       = ty * 8;
+    const int c0       = tx * 4;
+    const int n_blocks = in_dim >> 5;
+
+    __shared__ __align__(16) int32_t smW[8][128];
+    __shared__ __align__(16) int32_t smX[8][64];
+    __shared__ __align__(16) float   smWd[128];
+    __shared__ __align__(16) float   smXd[64];
+
+    float acc[8][4];
+    #pragma unroll
+    for (int a = 0; a < 8; ++a)
+        #pragma unroll
+        for (int b = 0; b < 4; ++b)
+            acc[a][b] = 0.0f;
+
+    const int w_row  = tid >> 1; // 0..127
+    const int w_half = tid & 1;  // 0 or 1 (each int4 = 16 bytes = 4 int32s)
+    const int gm_ld  = m_base + w_row;
+    const int gm_sc  = m_base + tid;
+    const int gn_ld  = n_base + (tid >> 1);
+    const int gn_sc  = n_base + (tid - 128);
+
+    for (int blk = 0; blk < n_blocks; ++blk) {
+        const size_t k_off = static_cast<size_t>(blk) << 5;
+
+        // 1. 全 256 线程单步 LDG.E.128 拉取 128x32 W 块并转置写入 smW[8][128]
+        {
+            int4 w4 = (gm_ld < out_dim)
+                          ? reinterpret_cast<const int4*>(w_qs + static_cast<size_t>(gm_ld) * static_cast<size_t>(in_dim) + k_off)[w_half]
+                          : make_int4(0, 0, 0, 0);
+            const int kb = w_half << 2;
+            smW[kb + 0][w_row] = w4.x;
+            smW[kb + 1][w_row] = w4.y;
+            smW[kb + 2][w_row] = w4.z;
+            smW[kb + 3][w_row] = w4.w;
+        }
+
+        // 2. 前 128 线程单步 LDG.E.128 拉取 64x32 X 块 + W scales；128..191 拉取 X scales
+        if (tid < 128) {
+            int4 x4 = (gn_ld < L)
+                          ? reinterpret_cast<const int4*>(x_qs + static_cast<size_t>(gn_ld) * static_cast<size_t>(in_dim) + k_off)[w_half]
+                          : make_int4(0, 0, 0, 0);
+            const int kb = w_half << 2;
+            smX[kb + 0][w_row] = x4.x;
+            smX[kb + 1][w_row] = x4.y;
+            smX[kb + 2][w_row] = x4.z;
+            smX[kb + 3][w_row] = x4.w;
+
+            smWd[tid] = (gm_sc < out_dim)
+                            ? __half2float(w_d[static_cast<size_t>(gm_sc) * static_cast<size_t>(n_blocks) + blk])
+                            : 0.0f;
+        } else if (tid < 192) {
+            smXd[tid - 128] = (gn_sc < L)
+                                  ? x_d[static_cast<size_t>(gn_sc) * static_cast<size_t>(n_blocks) + blk]
+                                  : 0.0f;
+        }
+        __syncthreads();
+
+        // 3. 8 步 K 循环：每步 3 条 LDS.128 喂 32 条硬件 __dp4a
+        int dot[8][4] = {};
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int4 wa = *reinterpret_cast<const int4*>(&smW[k][r0]);
+            const int4 wb = *reinterpret_cast<const int4*>(&smW[k][r0 + 4]);
+            const int4 xv = *reinterpret_cast<const int4*>(&smX[k][c0]);
+
+            dot[0][0] = dp4a_i8(wa.x, xv.x, dot[0][0]); dot[0][1] = dp4a_i8(wa.x, xv.y, dot[0][1]);
+            dot[0][2] = dp4a_i8(wa.x, xv.z, dot[0][2]); dot[0][3] = dp4a_i8(wa.x, xv.w, dot[0][3]);
+
+            dot[1][0] = dp4a_i8(wa.y, xv.x, dot[1][0]); dot[1][1] = dp4a_i8(wa.y, xv.y, dot[1][1]);
+            dot[1][2] = dp4a_i8(wa.y, xv.z, dot[1][2]); dot[1][3] = dp4a_i8(wa.y, xv.w, dot[1][3]);
+
+            dot[2][0] = dp4a_i8(wa.z, xv.x, dot[2][0]); dot[2][1] = dp4a_i8(wa.z, xv.y, dot[2][1]);
+            dot[2][2] = dp4a_i8(wa.z, xv.z, dot[2][2]); dot[2][3] = dp4a_i8(wa.z, xv.w, dot[2][3]);
+
+            dot[3][0] = dp4a_i8(wa.w, xv.x, dot[3][0]); dot[3][1] = dp4a_i8(wa.w, xv.y, dot[3][1]);
+            dot[3][2] = dp4a_i8(wa.w, xv.z, dot[3][2]); dot[3][3] = dp4a_i8(wa.w, xv.w, dot[3][3]);
+
+            dot[4][0] = dp4a_i8(wb.x, xv.x, dot[4][0]); dot[4][1] = dp4a_i8(wb.x, xv.y, dot[4][1]);
+            dot[4][2] = dp4a_i8(wb.x, xv.z, dot[4][2]); dot[4][3] = dp4a_i8(wb.x, xv.w, dot[4][3]);
+
+            dot[5][0] = dp4a_i8(wb.y, xv.x, dot[5][0]); dot[5][1] = dp4a_i8(wb.y, xv.y, dot[5][1]);
+            dot[5][2] = dp4a_i8(wb.y, xv.z, dot[5][2]); dot[5][3] = dp4a_i8(wb.y, xv.w, dot[5][3]);
+
+            dot[6][0] = dp4a_i8(wb.z, xv.x, dot[6][0]); dot[6][1] = dp4a_i8(wb.z, xv.y, dot[6][1]);
+            dot[6][2] = dp4a_i8(wb.z, xv.z, dot[6][2]); dot[6][3] = dp4a_i8(wb.z, xv.w, dot[6][3]);
+
+            dot[7][0] = dp4a_i8(wb.w, xv.x, dot[7][0]); dot[7][1] = dp4a_i8(wb.w, xv.y, dot[7][1]);
+            dot[7][2] = dp4a_i8(wb.w, xv.z, dot[7][2]); dot[7][3] = dp4a_i8(wb.w, xv.w, dot[7][3]);
+        }
+
+        const float4 wda = *reinterpret_cast<const float4*>(&smWd[r0]);
+        const float4 wdb = *reinterpret_cast<const float4*>(&smWd[r0 + 4]);
+        const float4 xdv = *reinterpret_cast<const float4*>(&smXd[c0]);
+        const float  wd[8] = {wda.x, wda.y, wda.z, wda.w, wdb.x, wdb.y, wdb.z, wdb.w};
+        const float  xd[4] = {xdv.x, xdv.y, xdv.z, xdv.w};
+        #pragma unroll
+        for (int a = 0; a < 8; ++a) {
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                acc[a][b] += static_cast<float>(dot[a][b]) * (wd[a] * xd[b]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const int gn = n_base + c0 + b;
+        if (gn >= L) continue;
+        float* y_row = y + static_cast<size_t>(gn) * static_cast<size_t>(out_dim);
+        #pragma unroll
+        for (int a = 0; a < 8; ++a) {
+            const int gm = m_base + r0 + a;
+            if (gm < out_dim) {
+                y_row[gm] = bias ? (acc[a][b] + bias[gm]) : acc[a][b];
+            }
+        }
+    }
+}
+
+// Prefill 备用 64x64x32 分块 __dp4a Q8_0 (SoA) × Q8_1 GEMM 核函数（适合小维度矩阵）
 // Y[L, out_dim] = X_q8[L, in_dim] @ W_q8[out_dim, in_dim]^T + bias
 __global__ void gemm_q8_0_q8_1_dp4a_kernel(const int8_t* __restrict__ w_qs,
                                            const half* __restrict__ w_d,
@@ -725,6 +863,111 @@ __global__ void gqa_attention_decode_f16_kernel(const float* __restrict__ q,
                 acc += sm_o[w][d] * w_fac[w];
             }
             out[h * head_dim + d] = acc * inv_l;
+        }
+    }
+}
+
+// Prefill FlashAttention-style 分块 GQA 核函数：
+// Grid = ((L + 3) / 4, n_head), Block = 128 (4 Warps = 4 个相邻 Query 共享 32xhead_dim K/V 共享内存)
+__global__ void gqa_attention_prefill_flash_f16_kernel(const float* __restrict__ q,
+                                                       const half* __restrict__ k_cache,
+                                                       const half* __restrict__ v_cache,
+                                                       float* __restrict__ out,
+                                                       int L,
+                                                       int n_head,
+                                                       int n_head_kv,
+                                                       int head_dim,
+                                                       int n_past,
+                                                       float scale) {
+    constexpr int BKV = 32;
+    const int tid    = threadIdx.x;
+    const int wid    = tid >> 5;
+    const int lane   = tid & 31;
+    const int q_base = blockIdx.x * 4;
+    const int q_idx  = q_base + wid;
+    const int h      = blockIdx.y;
+    if (h >= n_head) return;
+
+    const int kv_h       = h / (n_head / n_head_kv);
+    const int kv_dim     = n_head_kv * head_dim;
+    const int my_kv_len  = (q_idx < L) ? (n_past + q_idx + 1) : 0;
+    const int max_kv_len = n_past + min(L, q_base + 4);
+
+    extern __shared__ half smem_kv[];
+    half* smK = smem_kv;
+    half* smV = smem_kv + BKV * head_dim;
+
+    float q_reg[8];
+    float o_reg[8];
+    if (q_idx < L) {
+        const float* q_ptr = q + (static_cast<size_t>(q_idx) * static_cast<size_t>(n_head) + h) * static_cast<size_t>(head_dim);
+        int e = 0;
+        for (int d = lane; d < head_dim; d += 32) {
+            q_reg[e] = q_ptr[d];
+            o_reg[e] = 0.0f;
+            e++;
+        }
+    }
+
+    float m_w = -FLT_MAX;
+    float l_w = 0.0f;
+
+    const int hd2      = head_dim >> 1;
+    const int total_h2 = BKV * hd2;
+
+    for (int t0 = 0; t0 < max_kv_len; t0 += BKV) {
+        // 128 线程协作以 half2 合并加载 32 x head_dim 的 K 和 V 到共享内存
+        for (int idx = tid; idx < total_h2; idx += 128) {
+            const int tk = idx / hd2;
+            const int d2 = idx % hd2;
+            const int t  = t0 + tk;
+            half2 k2 = __floats2half2_rn(0.0f, 0.0f);
+            half2 v2 = __floats2half2_rn(0.0f, 0.0f);
+            if (t < max_kv_len) {
+                const size_t off = static_cast<size_t>(t) * static_cast<size_t>(kv_dim) + kv_h * head_dim;
+                k2 = reinterpret_cast<const half2*>(k_cache + off)[d2];
+                v2 = reinterpret_cast<const half2*>(v_cache + off)[d2];
+            }
+            reinterpret_cast<half2*>(smK + tk * head_dim)[d2] = k2;
+            reinterpret_cast<half2*>(smV + tk * head_dim)[d2] = v2;
+        }
+        __syncthreads();
+
+        if (q_idx < L && t0 < my_kv_len) {
+            const int t_end = min(BKV, my_kv_len - t0);
+            for (int tk = 0; tk < t_end; ++tk) {
+                const half* kt = smK + tk * head_dim;
+                const half* vt = smV + tk * head_dim;
+                float dot = 0.0f;
+                int e = 0;
+                for (int d = lane; d < head_dim; d += 32) {
+                    dot += q_reg[e++] * __half2float(kt[d]);
+                }
+                dot = warp_reduce_sum(dot) * scale;
+                dot = __shfl_sync(0xffffffffu, dot, 0);
+
+                const float m_new = fmaxf(m_w, dot);
+                const float alpha = (m_w == -FLT_MAX) ? 0.0f : expf(m_w - m_new);
+                const float p     = expf(dot - m_new);
+                l_w = l_w * alpha + p;
+
+                e = 0;
+                for (int d = lane; d < head_dim; d += 32) {
+                    o_reg[e] = o_reg[e] * alpha + p * __half2float(vt[d]);
+                    e++;
+                }
+                m_w = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (q_idx < L) {
+        float* o_ptr = out + (static_cast<size_t>(q_idx) * static_cast<size_t>(n_head) + h) * static_cast<size_t>(head_dim);
+        const float inv_l = (l_w > 0.0f) ? (1.0f / l_w) : 0.0f;
+        int e = 0;
+        for (int d = lane; d < head_dim; d += 32) {
+            o_ptr[d] = o_reg[e++] * inv_l;
         }
     }
 }

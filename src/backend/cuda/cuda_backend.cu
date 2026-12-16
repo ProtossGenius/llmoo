@@ -1,6 +1,7 @@
 // FILE_PATH: src/backend/cuda/cuda_backend.cu
 #include "llmoo/backend/backend.hpp"
 #include "cuda_kernels.cuh"
+#include "cuda_kernels_sm61.cuh"
 #include "gguf_loader.hpp"
 
 #include <cublas_v2.h>
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <random>
@@ -995,8 +997,27 @@ private:
         prefill_q8_slot_.clear();
         prefill_q8_L_ = 0;
 
-        for (size_t i = 0; i < ops.size(); ++i) {
-            if (static_cast<int>(i) == slice_op && cur_L > 1) {
+        const bool do_prof = (std::getenv("LLMOO_CUDA_PROFILE") != nullptr && L >= 64);
+        double prof_ms[8] = {}; // 0:GEMM 1:ATTN 2:NORM_RES 3:ROPE_KV 4:SWIGLU 5:OTHER
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        if (do_prof) {
+            cudaEventCreate(&ev0);
+            cudaEventCreate(&ev1);
+        }
+        auto prof_begin = [&]() { if (do_prof) cudaEventRecord(ev0, stream_); };
+        auto prof_end   = [&](int bucket) {
+            if (!do_prof) return;
+            cudaEventRecord(ev1, stream_);
+            cudaEventSynchronize(ev1);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, ev0, ev1);
+            prof_ms[bucket] += ms;
+        };
+
+        const int head_dim = (cfg_.head_dim > 0) ? cfg_.head_dim : (cfg_.n_embd / std::max(1, cfg_.n_head));
+
+        for (const auto& step : compiled.exec_plan) {
+            if (step.op_begin == slice_op && cur_L > 1) {
                 for (const auto& sname : compiled.slice_live_slots) {
                     const int dim = compiled.slot_feature_dims.at(sname);
                     float* buf = slot_bufs_.at(sname);
@@ -1008,7 +1029,48 @@ private:
                 prefill_q8_slot_.clear();
                 prefill_q8_L_ = 0;
             }
-            if (!run_single_op_prefill(ops[i], cur_L, n_past)) return false;
+
+            if (step.kind == FusedStepKind::FusedResidualNorm) {
+                prof_begin();
+                const auto& nr = ops[static_cast<size_t>(step.op_begin)];
+                const auto& nn = ops[static_cast<size_t>(step.op_begin + 1)];
+                const DeviceWeight* wn = find_weight(nn.weight);
+                if (!wn) return false;
+                cuda_kernels::fused_residual_rmsnorm_f32_kernel<<<cur_L, 256, 0, stream_>>>(
+                    slot_bufs_.at(nr.in0), slot_bufs_.at(nr.in1), wn->d_f32,
+                    slot_bufs_.at(nn.out), cur_L, wn->in_dim, cfg_.rms_eps);
+                if (prefill_q8_slot_ == nr.in0 || prefill_q8_slot_ == nn.out) prefill_q8_slot_.clear();
+                prof_end(2);
+                continue;
+            }
+
+            if (step.kind == FusedStepKind::FusedRopeCache) {
+                prof_begin();
+                const auto& nr = ops[static_cast<size_t>(step.op_begin)];
+                const auto& nc = ops[static_cast<size_t>(step.op_begin + 1)];
+                const auto& dc = caches_.at(nc.weight);
+                const int layer = std::max(0, nc.layer_idx);
+                half* layer_ptr = dc.d_f16 + static_cast<size_t>(layer) * static_cast<size_t>(dc.spec.length) * static_cast<size_t>(dc.spec.feature_dim);
+                const int total = cur_L * cfg_.n_head_kv * (head_dim >> 1);
+                cuda_kernels::fused_rope_neox_cache_append_f16_kernel<<<(total + 255) / 256, 256, 0, stream_>>>(
+                    slot_bufs_.at(nr.in0), layer_ptr, cur_L, cfg_.n_head_kv, head_dim, n_past, nullptr, cfg_.rope_base);
+                slot_cache_map_[nc.out] = {nc.weight, layer};
+                prof_end(3);
+                continue;
+            }
+
+            for (int oi = step.op_begin; oi < step.op_end; ++oi) {
+                const auto& node = ops[static_cast<size_t>(oi)];
+                int bkt = 5;
+                if (node.op == OpType::LINEAR) bkt = 0;
+                else if (node.op == OpType::GQA_ATTENTION) bkt = 1;
+                else if (node.op == OpType::RMS_NORM || node.op == OpType::RESIDUAL_ADD) bkt = 2;
+                else if (node.op == OpType::ROPE_NEOX || node.op == OpType::CACHE_APPEND) bkt = 3;
+                else if (node.op == OpType::SWIGLU) bkt = 4;
+                prof_begin();
+                if (!run_single_op_prefill(node, cur_L, n_past)) return false;
+                prof_end(bkt);
+            }
         }
 
         if (run_argmax) {
@@ -1016,6 +1078,13 @@ private:
                 slot_bufs_.at("logits"), cfg_.n_vocab, d_arg_vals_, d_arg_idxs_);
             cuda_kernels::argmax_stage2_kernel<<<1, 256, 0, stream_>>>(
                 d_arg_vals_, d_arg_idxs_, 256, d_dec_out_tok_);
+        }
+
+        if (do_prof) {
+            std::fprintf(stderr, "[CUDA_PROF L=%d] GEMM=%.2fms ATTN=%.2fms NORM/RES=%.2fms ROPE/KV=%.2fms SWIGLU=%.2fms OTHER=%.2fms\n",
+                         L, prof_ms[0], prof_ms[1], prof_ms[2], prof_ms[3], prof_ms[4], prof_ms[5]);
+            cudaEventDestroy(ev0);
+            cudaEventDestroy(ev1);
         }
         return true;
     }
@@ -1069,6 +1138,11 @@ private:
                     if (L == 1) {
                         cuda_kernels::gemv_q8_0_q8_1_kernel<<<(w->out_dim + 3) / 4, 128, 0, stream_>>>(
                             w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, w->out_dim, w->in_dim);
+                    } else if (w->out_dim >= 256 && L >= 16 &&
+                               ((prop_.major > 6) || (prop_.major == 6 && prop_.minor >= 1))) {
+                        dim3 grid((w->out_dim + 127) / 128, (L + 63) / 64);
+                        cuda_kernels_sm61::gemm_q8_0_q8_1_dp4a_128x64_pipe_kernel<<<grid, 256, 0, stream_>>>(
+                            w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, L, w->out_dim, w->in_dim);
                     } else {
                         dim3 block(16, 16);
                         dim3 grid((w->out_dim + 63) / 64, (L + 63) / 64);
@@ -1146,6 +1220,22 @@ private:
                     cuda_kernels::gqa_attention_decode_f16_kernel<<<cfg_.n_head, 128, 0, stream_>>>(
                         slot_bufs_.at(node.in0), k_ptr, v_ptr, slot_bufs_.at(node.out),
                         cfg_.n_head, cfg_.n_head_kv, head_dim, n_past, nullptr, attn_scale);
+                } else if (head_dim == 64) {
+                    dim3 grid((L + 7) / 8, cfg_.n_head);
+                    cuda_kernels_sm61::gqa_attention_prefill_flash_opt_kernel<64><<<grid, 256, 0, stream_>>>(
+                        slot_bufs_.at(node.in0), k_ptr, v_ptr, slot_bufs_.at(node.out),
+                        L, cfg_.n_head, cfg_.n_head_kv, n_past, attn_scale);
+                } else if (head_dim == 128) {
+                    dim3 grid((L + 7) / 8, cfg_.n_head);
+                    cuda_kernels_sm61::gqa_attention_prefill_flash_opt_kernel<128><<<grid, 256, 0, stream_>>>(
+                        slot_bufs_.at(node.in0), k_ptr, v_ptr, slot_bufs_.at(node.out),
+                        L, cfg_.n_head, cfg_.n_head_kv, n_past, attn_scale);
+                } else if ((head_dim & 1) == 0) {
+                    dim3 grid((L + 3) / 4, cfg_.n_head);
+                    const size_t smem_bytes = static_cast<size_t>(2 * 32 * head_dim) * sizeof(half);
+                    cuda_kernels::gqa_attention_prefill_flash_f16_kernel<<<grid, 128, smem_bytes, stream_>>>(
+                        slot_bufs_.at(node.in0), k_ptr, v_ptr, slot_bufs_.at(node.out),
+                        L, cfg_.n_head, cfg_.n_head_kv, head_dim, n_past, attn_scale);
                 } else {
                     dim3 grid(L, cfg_.n_head);
                     cuda_kernels::gqa_attention_prefill_f16_kernel<<<grid, 32, 0, stream_>>>(
