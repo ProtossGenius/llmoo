@@ -2202,7 +2202,7 @@ private:
             )METAL",
             "", /*ensure_row_contiguous=*/true);
 
-        // 12a. 零-RMSNorm-核 HC Decode Up（在线读 new_hyper * inv_rms * w1，无需物化 normed[8192]）
+        // 12a. 零-RMSNorm-核 HC Decode Up: 在线 RMSNorm(new_hyper) + 8-bit up_proj + sigmoid 多流混合
         kernel_hc_up_mix_otf_ = mx::fast::metal_kernel(
             "llmoo_hc_up_mix_otf",
             {"mix", "new_hyper", "inv_rms_in", "w1", "uw", "us", "ub"},
@@ -2239,7 +2239,7 @@ private:
             )METAL",
             "", /*ensure_row_contiguous=*/true);
 
-        // 15. 融合 GDN out_proj [2048, 4096] + HC_INJECT + partial sum_sq（消除 branch 写 DRAM 与后续 HC_INJECT_RMSNORM）
+        // 15. 融合 GDN out_proj [2048, 4096] + HC_INJECT + partial sum_sq
         kernel_outproj_hc_inject_ = mx::fast::metal_kernel(
             "llmoo_outproj_hc_inject",
             {"x", "w", "s", "b", "hyper", "inj_w"},
@@ -2255,13 +2255,13 @@ private:
                 constexpr int G_STEP = 256 / GS;
                 threadgroup float tg_br[4];
 
+                const device bfloat4*    xv4 = (const device bfloat4*)x + lane * 2;
                 const device uchar4*     w0  = ((const device uchar4*)w) + size_t(row) * N_PACK + lane * 2;
                 const device uchar4*     w1  = w0 + N_PACK;
                 const device bfloat16_t* s0  = s + size_t(row) * N_GRP + (lane * 8) / GS;
                 const device bfloat16_t* b0  = b + size_t(row) * N_GRP + (lane * 8) / GS;
                 const device bfloat16_t* s1  = s0 + N_GRP;
                 const device bfloat16_t* b1  = b0 + N_GRP;
-                const device bfloat4*    xv4 = ((const device bfloat4*)x) + lane * 2;
 
                 float acc0 = 0.0f, acc1 = 0.0f;
                 for (int step = 0; step < K / 256; ++step) {
@@ -2271,7 +2271,7 @@ private:
                     float d1 = metal::dot(a0, float4(w1[0])) + metal::dot(a1, float4(w1[1]));
                     acc0 += float(s0[0]) * d0 + float(b0[0]) * xsum;
                     acc1 += float(s1[0]) * d1 + float(b1[0]) * xsum;
-                    w0 += 64; w1 += 64; s0 += G_STEP; b0 += G_STEP; s1 += G_STEP; b1 += G_STEP; xv4 += 64;
+                    xv4 += 64; w0 += 64; w1 += 64; s0 += G_STEP; b0 += G_STEP; s1 += G_STEP; b1 += G_STEP;
                 }
                 float t0 = float(bfloat16_t(simd_sum(acc0)));
                 float t1 = float(bfloat16_t(simd_sum(acc1)));
@@ -2346,7 +2346,7 @@ private:
             )METAL",
             "", /*ensure_row_contiguous=*/true);
 
-        // 17. 融合 QSA Decode: attn * sigmoid(gate) + o_proj [2048, 4096] + HC_INJECT + partial sum_sq（3 核 -> 1 核 × 10 层）
+        // 17. 融合 QSA Decode: attn * sigmoid(gate) + o_proj [2048, 4096] + HC_INJECT + partial sum_sq
         kernel_qsa_oproj_hc_inject_ = mx::fast::metal_kernel(
             "llmoo_qsa_oproj_hc_inject",
             {"attn", "q_raw", "w", "s", "b", "hyper", "inj_w"},
@@ -2362,15 +2362,14 @@ private:
                 constexpr int G_STEP = 256 / GS;
                 threadgroup float tg_br[4];
 
+                const device bfloat4*    av4 = (const device bfloat4*)attn + lane * 2;
+                const device bfloat4*    gv4 = (const device bfloat4*)q_raw + 64 + lane * 2;
                 const device uchar4*     w0  = ((const device uchar4*)w) + size_t(row) * N_PACK + lane * 2;
                 const device uchar4*     w1  = w0 + N_PACK;
                 const device bfloat16_t* s0  = s + size_t(row) * N_GRP + (lane * 8) / GS;
                 const device bfloat16_t* b0  = b + size_t(row) * N_GRP + (lane * 8) / GS;
                 const device bfloat16_t* s1  = s0 + N_GRP;
                 const device bfloat16_t* b1  = b0 + N_GRP;
-                const device bfloat4*    av4 = ((const device bfloat4*)attn) + lane * 2;
-                // q_raw 布局 [16, 512]，每头后半 256 (64 bfloat4) 为 output gate；每 step 恰好对应 1 个 head！
-                const device bfloat4*    gv4 = ((const device bfloat4*)q_raw) + 64 + lane * 2;
 
                 float acc0 = 0.0f, acc1 = 0.0f;
                 for (int step = 0; step < K / 256; ++step) {
@@ -2383,8 +2382,7 @@ private:
                     float d1 = metal::dot(a0, float4(w1[0])) + metal::dot(a1, float4(w1[1]));
                     acc0 += float(s0[0]) * d0 + float(b0[0]) * xsum;
                     acc1 += float(s1[0]) * d1 + float(b1[0]) * xsum;
-                    w0 += 64; w1 += 64; s0 += G_STEP; b0 += G_STEP; s1 += G_STEP; b1 += G_STEP;
-                    av4 += 64; gv4 += 128;
+                    av4 += 64; gv4 += 128; w0 += 64; w1 += 64; s0 += G_STEP; b0 += G_STEP; s1 += G_STEP; b1 += G_STEP;
                 }
                 float t0 = float(bfloat16_t(simd_sum(acc0)));
                 float t1 = float(bfloat16_t(simd_sum(acc1)));
@@ -2460,62 +2458,94 @@ private:
 
                     float l0 = float(logits[lid]);
                     float l1 = float(logits[lid + 128]);
-                    float mv = simd_max(metal::max(l0, l1));
-                    if (lane == 0) sg_max[sg] = mv;
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    float max_v = (lane < 4) ? sg_max[lane] : -INFINITY;
-                    max_v = simd_max(max_v);
-
-                    float e0 = metal::exp(l0 - max_v);
-                    float e1 = metal::exp(l1 - max_v);
-                    float se = simd_sum(e0 + e1);
-                    if (lane == 0) sg_sum[sg] = se;
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    float sum_e = (lane < 4) ? sg_sum[lane] : 0.0f;
-                    sum_e = simd_sum(sum_e);
-                    float p0 = e0 / sum_e;
-                    float p1 = e1 / sum_e;
-
-                    for (int k = 0; k < K_EXP; ++k) {
-                        float lp = (p0 >= p1) ? p0 : p1;
-                        uint  li = (p0 >= p1) ? lid : (lid + 128);
-                        float s_max = simd_max(lp);
-                        uint  cand  = (lp == s_max) ? li : 0xFFFFFFFFu;
-                        uint  s_idx = simd_min(cand);
-                        if (lane == 0) {
-                            sg_val[sg] = s_max;
-                            sg_idx[sg] = s_idx;
-                        }
+                    if (tg_y == 0 && z == 0) {
+                        float mv = simd_max(metal::max(l0, l1));
+                        if (lane == 0) sg_max[sg] = mv;
                         threadgroup_barrier(mem_flags::mem_threadgroup);
-                        if (sg == 0) {
-                            float g_val   = (lane < 4) ? sg_val[lane] : -2.0f;
-                            uint  g_idx   = (lane < 4) ? sg_idx[lane] : 0xFFFFFFFFu;
-                            float g_max   = simd_max(g_val);
-                            uint  w_cand  = (g_val == g_max) ? g_idx : 0xFFFFFFFFu;
-                            uint  win_idx = simd_min(w_cand);
+                        float max_v = (lane < 4) ? sg_max[lane] : -INFINITY;
+                        max_v = simd_max(max_v);
+
+                        float e0 = metal::exp(l0 - max_v);
+                        float e1 = metal::exp(l1 - max_v);
+                        float se = simd_sum(e0 + e1);
+                        if (lane == 0) sg_sum[sg] = se;
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        float sum_e = (lane < 4) ? sg_sum[lane] : 0.0f;
+                        sum_e = simd_sum(sum_e);
+                        float p0 = e0 / sum_e;
+                        float p1 = e1 / sum_e;
+
+                        for (int k = 0; k < K_EXP; ++k) {
+                            float lp = (p0 >= p1) ? p0 : p1;
+                            uint  li = (p0 >= p1) ? lid : (lid + 128);
+                            float s_max = simd_max(lp);
+                            uint  cand  = (lp == s_max) ? li : 0xFFFFFFFFu;
+                            uint  s_idx = simd_min(cand);
                             if (lane == 0) {
-                                picked_global = win_idx;
-                                top_i[k] = win_idx;
-                                top_v[k] = g_max;
+                                sg_val[sg] = s_max;
+                                sg_idx[sg] = s_idx;
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            if (sg == 0) {
+                                float g_val   = (lane < 4) ? sg_val[lane] : -2.0f;
+                                uint  g_idx   = (lane < 4) ? sg_idx[lane] : 0xFFFFFFFFu;
+                                float g_max   = simd_max(g_val);
+                                uint  w_cand  = (g_val == g_max) ? g_idx : 0xFFFFFFFFu;
+                                uint  win_idx = simd_min(w_cand);
+                                if (lane == 0) {
+                                    picked_global = win_idx;
+                                    top_i[k] = win_idx;
+                                    top_v[k] = g_max;
+                                }
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            if (lid == picked_global) {
+                                p0 = -2.0f;
+                            } else if ((lid + 128) == picked_global) {
+                                p1 = -2.0f;
                             }
                         }
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        if (lid == picked_global) {
-                            p0 = -2.0f;
-                        } else if ((lid + 128) == picked_global) {
-                            p1 = -2.0f;
+                        selected_e = top_i[0];
+                        if (lid < uint(K_EXP)) {
+                            float w = top_v[lid];
+                            if (NORM_TOPK) {
+                                float s = 0.0f;
+                                for (int k = 0; k < K_EXP; ++k) s += top_v[k];
+                                w = w / s;
+                            }
+                            inds_out[lid]   = top_i[lid];
+                            scores_out[lid] = bfloat16_t(w);
                         }
-                    }
-                    selected_e = top_i[z];
-                    if (tg_y == 0 && z == 0 && lid < uint(K_EXP)) {
-                        float w = top_v[lid];
-                        if (NORM_TOPK) {
-                            float s = 0.0f;
-                            for (int k = 0; k < K_EXP; ++k) s += top_v[k];
-                            w = w / s;
+                    } else {
+                        float p0 = l0;
+                        float p1 = l1;
+                        for (uint k = 0; k <= z; ++k) {
+                            float lp = (p0 >= p1) ? p0 : p1;
+                            uint  li = (p0 >= p1) ? lid : (lid + 128);
+                            float s_max = simd_max(lp);
+                            uint  cand  = (lp == s_max) ? li : 0xFFFFFFFFu;
+                            uint  s_idx = simd_min(cand);
+                            if (lane == 0) {
+                                sg_val[sg] = s_max;
+                                sg_idx[sg] = s_idx;
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            if (sg == 0) {
+                                float g_val   = (lane < 4) ? sg_val[lane] : -INFINITY;
+                                uint  g_idx   = (lane < 4) ? sg_idx[lane] : 0xFFFFFFFFu;
+                                float g_max   = simd_max(g_val);
+                                uint  w_cand  = (g_val == g_max) ? g_idx : 0xFFFFFFFFu;
+                                uint  win_idx = simd_min(w_cand);
+                                if (lane == 0) picked_global = win_idx;
+                            }
+                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                            if (lid == picked_global) {
+                                p0 = -INFINITY;
+                            } else if ((lid + 128) == picked_global) {
+                                p1 = -INFINITY;
+                            }
                         }
-                        inds_out[lid]   = top_i[lid];
-                        scores_out[lid] = bfloat16_t(w);
+                        selected_e = picked_global;
                     }
                 }
 
@@ -3167,7 +3197,7 @@ private:
                 float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
                 uint nu = n_uniq[0];
 
-                if (sg == 0) {
+                if (sg == (nu & 7u)) {
                     const device uchar4* wr = ((const device uchar4*)sw) + size_t(r) * N_PACK;
                     float4 w0 = float4(wr[lane*2+0]), w1 = float4(wr[lane*2+1]);
                     float4 w2 = float4(wr[64+lane*2+0]), w3 = float4(wr[64+lane*2+1]);
@@ -3705,25 +3735,36 @@ private:
         return ref;
     }
 
-    // 尝试将多个共享同一输入的投影融合为单次 quantized_matmul（自动校验 bits/group_size/mode 一致性，融合后立刻释放原分片避免显存翻倍）
+    // 尝试将多个共享同一输入的投影融合为单次 quantized_matmul（支持整除倍混合 group_size 无损 repeat 对齐，融合后立刻释放原分片避免显存翻倍）
     FusedProj build_fused_proj(const std::vector<std::string>& weight_names,
                                std::vector<mx::array>&         /*to_eval*/) {
         FusedProj fp;
         fp.fallback.reserve(weight_names.size());
         bool can_fuse = (weight_names.size() >= 2);
         const QuantWeight* first = nullptr;
+        int min_gs = 0;
         for (const auto& wn : weight_names) {
             LinearRef ref = make_linear_ref(wn);
             fp.fallback.push_back(ref);
-            if (!ref.qw || ref.qw->w.ndim() != 2) {
+            if (!ref.qw || ref.qw->w.ndim() != 2 || ref.qw->group_size <= 0) {
                 can_fuse = false;
             } else if (!first) {
-                first = ref.qw;
+                first  = ref.qw;
+                min_gs = ref.qw->group_size;
             } else if (ref.qw->bits != first->bits ||
-                       ref.qw->group_size != first->group_size ||
                        ref.qw->mode != first->mode ||
                        ref.qw->in_features != first->in_features) {
                 can_fuse = false;
+            } else {
+                min_gs = std::min(min_gs, ref.qw->group_size);
+            }
+        }
+        if (can_fuse && first) {
+            for (const auto& ref : fp.fallback) {
+                if (ref.qw->group_size % min_gs != 0) {
+                    can_fuse = false;
+                    break;
+                }
             }
         }
         if (can_fuse && first) {
@@ -3732,8 +3773,14 @@ private:
             for (size_t i = 0; i < fp.fallback.size(); ++i) {
                 const QuantWeight* q = fp.fallback[i].qw;
                 ws.push_back(q->w);
-                ss.push_back(q->scales);
-                bs.push_back(q->biases);
+                if (q->group_size == min_gs) {
+                    ss.push_back(q->scales);
+                    bs.push_back(q->biases);
+                } else {
+                    const int rep = q->group_size / min_gs;
+                    ss.push_back(mx::repeat(q->scales, rep, -1));
+                    bs.push_back(mx::repeat(q->biases, rep, -1));
+                }
                 offset += q->out_features;
                 if (i + 1 < fp.fallback.size()) fp.split_indices.push_back(offset);
             }
@@ -3741,7 +3788,7 @@ private:
             mx::array fs = mx::concatenate(ss, 0);
             mx::array fb = mx::concatenate(bs, 0);
             mx::eval({fw, fs, fb});
-            const int gs = first->group_size;
+            const int gs = min_gs;
             const int bits = first->bits;
             const int in_f = first->in_features;
             const std::string mode = first->mode;
@@ -4962,6 +5009,7 @@ private:
                     {{"D", D}, {"INTER", inter}, {"GS_R", qr_gu.group_size},
                      {"GS_S", qs_gu.group_size}, {"L_TOK", L}, {"MAX_U", max_u}},
                     std::nullopt, false, {});
+                if (hc_fuse) hc_fuse->part_sq_slot->reset();
                 return kernel_moe_batch_down_combine_(
                     {st1[0], dd[0], dd[1], dd[2], dd[3], st1[1],
                      qr_dn.w, qr_dn.scales, qr_dn.biases,
@@ -5421,7 +5469,7 @@ private:
                 case OpType::GATED_DELTANET: {
                     HcInjectFuseTarget tgt;
                     const HcInjectFuseTarget* tp = nullptr;
-                    if (!save_verify && n_tokens == 1 && st.hc_inject_next) {
+                    if (n_tokens == 1 && st.hc_inject_next) {
                         tgt = {&(*slots[static_cast<size_t>(st.hc_hyper_in)]),
                                &(*slots[static_cast<size_t>(st.hc_inj_w_in)]),
                                &slots[static_cast<size_t>(st.hc_hyper_out)],
@@ -5893,6 +5941,7 @@ private:
                 mx::astype(mx::argmax(mx::reshape(slogits, {cfg_.n_vocab}), -1), mx::int32), {1});
             mtp_.seed_hidden   = std::move(ph_last);
             mtp_.round_appended = 0;
+            mx::async_eval({*mtp_.seed_tok, *mtp_.seed_hidden});
             cur_tok_id         = bonus;
         }
         return true;
