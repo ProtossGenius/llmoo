@@ -1,21 +1,13 @@
+// FILE_PATH: /home/fakename/workspace/llmoo/tests/test_training.cpp
 #include "llmoo/llmoo.hpp"
+#include <gtest/gtest.h>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <filesystem>
 #include <random>
+#include <string>
 #include <vector>
 
-#define LLMOO_CHECK(cond)                                                                         \
-    do {                                                                                          \
-        if (!(cond)) {                                                                            \
-            std::fprintf(stderr, "[FAIL] %s:%d: check failed: %s\n", __FILE__, __LINE__, #cond);  \
-            std::exit(1);                                                                         \
-        }                                                                                         \
-    } while (0)
-
-int main() {
-    // 构造一个 8 维 4 分类线性可分合成数据集，验证空模型从 0 训练收敛 + GGUF 保存/重载一致
+TEST(TrainingTest, SyntheticMlpConvergenceAndGgufRoundTrip) {
     const int n_samples = 256;
     const int fdim      = 8;
     const int n_cls     = 4;
@@ -43,39 +35,31 @@ int main() {
     cfg.n_vocab   = n_cls;
 
     llmoo::Model model;
-    LLMOO_CHECK(model.init_empty(cfg, {}, 42));
-    std::printf("[test_training] Backend: %s\n", model.backend_name());
+    ASSERT_TRUE(model.init_empty(cfg, {}, 42));
 
     llmoo::DatasetView ds{xs.data(), ys.data(), n_samples, fdim};
     llmoo::TrainMetrics before{}, after{};
-    LLMOO_CHECK(model.evaluate(ds, 32, before));
+    ASSERT_TRUE(model.evaluate(ds, 32, before));
 
     llmoo::TrainConfig tcfg;
     tcfg.epochs     = 15;
     tcfg.batch_size = 32;
     tcfg.lr         = 5e-3f;
     tcfg.optimizer  = llmoo::OptimizerType::AdamW;
-    LLMOO_CHECK(model.train(ds, tcfg));
-    LLMOO_CHECK(model.evaluate(ds, 32, after));
+    ASSERT_TRUE(model.train(ds, tcfg));
+    ASSERT_TRUE(model.evaluate(ds, 32, after));
 
-    std::printf("[test_training] before: loss=%.4f acc=%.2f%% -> after: loss=%.4f acc=%.2f%%\n",
-                before.loss, before.accuracy * 100.0, after.loss, after.accuracy * 100.0);
-    LLMOO_CHECK(after.loss < before.loss);
-    LLMOO_CHECK(after.accuracy >= 0.95);
+    EXPECT_LT(after.loss, before.loss);
+    EXPECT_GE(after.accuracy, 0.95);
 
-    // 验证 GGUF 导出与重新加载（仅在支持 GGUF 导出的后端上测试）
     const std::string tmp_path = "/tmp/llmoo_test_trained.gguf";
     if (model.save_gguf(tmp_path.c_str())) {
         llmoo::Model reloaded;
-        LLMOO_CHECK(reloaded.init(tmp_path.c_str()));
+        ASSERT_TRUE(reloaded.init(tmp_path.c_str()));
         llmoo::TrainMetrics rel{};
-        LLMOO_CHECK(reloaded.evaluate(ds, 32, rel));
-        std::printf("[test_training] reloaded GGUF: loss=%.4f acc=%.2f%%\n", rel.loss, rel.accuracy * 100.0);
-        LLMOO_CHECK(std::fabs(rel.loss - after.loss) < 1e-4);
-        LLMOO_CHECK(rel.correct == after.correct);
+        ASSERT_TRUE(reloaded.evaluate(ds, 32, rel));
+        EXPECT_NEAR(rel.loss, after.loss, 1e-4);
+        EXPECT_EQ(rel.correct, after.correct);
         std::filesystem::remove(tmp_path);
     }
-
-    std::printf("[PASS] test_training\n");
-    return 0;
 }

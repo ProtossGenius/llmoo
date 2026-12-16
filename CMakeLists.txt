@@ -159,16 +159,36 @@ if(LLMOO_BUILD_SERVER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-ht
 endif()
 
 # ----------------------------------------------------------------------------
-# 4. 单元测试（CTest）
+# 4. 单元测试（GoogleTest + CTest）
 # ----------------------------------------------------------------------------
 if(LLMOO_BUILD_TESTS)
     enable_testing()
 
+    find_package(GTest QUIET)
+    if(NOT GTest_FOUND)
+        include(FetchContent)
+        set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+        set(BUILD_GMOCK   OFF CACHE BOOL "" FORCE)
+        set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+        FetchContent_Declare(
+            googletest
+            URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.tar.gz
+            DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        )
+        FetchContent_MakeAvailable(googletest)
+    endif()
+
+    include(GoogleTest)
+
     add_executable(test_ir_pass tests/test_ir_pass.cpp)
-    target_link_libraries(test_ir_pass PRIVATE llmoo::llmoo)
-    add_test(NAME ir_pass COMMAND test_ir_pass)
+    target_link_libraries(test_ir_pass PRIVATE llmoo::llmoo GTest::gtest_main)
+    gtest_discover_tests(test_ir_pass)
 
     add_executable(test_training tests/test_training.cpp)
-    target_link_libraries(test_training PRIVATE llmoo::llmoo)
-    add_test(NAME training COMMAND test_training)
+    target_link_libraries(test_training PRIVATE llmoo::llmoo GTest::gtest_main)
+    gtest_discover_tests(test_training)
+
+    add_executable(test_regressions tests/test_regressions.cpp)
+    target_link_libraries(test_regressions PRIVATE llmoo::llmoo GTest::gtest_main)
+    gtest_discover_tests(test_regressions)
 endif()
