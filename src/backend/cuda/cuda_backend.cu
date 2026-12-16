@@ -168,11 +168,13 @@ public:
         caps.allow_op(OpType::SILU);
         caps.allow_op(OpType::RESIDUAL_ADD);
 
-        // 启用目标感知 IR 融合：保持模型架构最朴素，由 compile_ir 生成最优融合执行计划
-        caps.fuse_qkv            = true;
-        caps.fuse_gate_up_swiglu = true;
-        caps.fuse_residual_norm  = true;
-        caps.fuse_rope_cache     = true;
+        // 启用量化感知 + 目标感知 IR 融合：仅同构量化权重合并，并声明高速量化核能力
+        caps.fuse_qkv                 = true;
+        caps.fuse_gate_up_swiglu      = true;
+        caps.fuse_residual_norm       = true;
+        caps.fuse_rope_cache          = true;
+        caps.allow_mixed_quant_fusion = false;
+        caps.fast_quant_mask          = dtype_bit(DType::Q8_0) | dtype_bit(DType::F16) | dtype_bit(DType::F32);
         return caps;
     }
 
@@ -279,7 +281,11 @@ public:
                 max_layer_weight_elems_ = std::max(max_layer_weight_elems_, dw.numel);
             }
 
-            out_weight_shapes[ti.name] = TensorShape{ti.dims};
+            DType w_dt = DType::UNKNOWN;
+            if (ti.type == cuda_detail::GgmlTensorType::Q8_0)      w_dt = DType::Q8_0;
+            else if (ti.type == cuda_detail::GgmlTensorType::F16)  w_dt = DType::F16;
+            else if (ti.type == cuda_detail::GgmlTensorType::F32)  w_dt = DType::F32;
+            out_weight_shapes[ti.name] = TensorShape{ti.dims, w_dt};
             weights_[ti.name]          = std::move(dw);
         }
         std::fclose(fp);
