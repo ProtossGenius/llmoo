@@ -191,6 +191,24 @@ def detect_pci_gpu_vendors() -> set[str]:
     return vendors
 
 
+def _detect_amdgpu_targets() -> str | None:
+    """Detect local AMD GPU gfx ISA targets (e.g. gfx1100) via rocminfo."""
+    rocminfo = _find_rocm_tool("rocminfo")
+    if not rocminfo:
+        return None
+    rc, stdout, _ = _run_cmd([rocminfo])
+    if rc != 0:
+        return None
+    targets: list[str] = []
+    for line in stdout.splitlines():
+        m = re.match(r"^\s*Name:\s+(gfx\d+[0-9a-z]*)\s*$", line)
+        if m:
+            arch = m.group(1)
+            if arch not in targets:
+                targets.append(arch)
+    return ";".join(targets) if targets else None
+
+
 def has_amd_rocm_runtime(pci_vendors: set[str]) -> bool:
     """Return True if an AMD GPU is available through ROCm/KFD."""
     rocminfo = _find_rocm_tool("rocminfo")
@@ -260,6 +278,11 @@ def build_cmake_flags(system_name: str, backend: str) -> tuple[list[str], list[s
                     warnings.append(
                         "AMD GPU selected, but ROCm/HIP toolchain was not found. Make sure ROCm (>= 6.1) is installed."
                     )
+        if "AMDGPU_TARGETS" not in os.environ:
+            targets = _detect_amdgpu_targets()
+            if targets:
+                flags.append(f"-DAMDGPU_TARGETS={targets}")
+                flags.append(f"-DGPU_TARGETS={targets}")
     elif backend == "mac":
         flags.append("-DGGML_METAL=ON")
     elif backend == "cpu":
