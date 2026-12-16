@@ -35,7 +35,8 @@ bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
     }
 
     std::string err;
-    if (!compile_ir(ir, cfg_, weight_shapes_, compiled_, &err)) {
+    const TargetCapabilities caps = backend_->capabilities();
+    if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
         std::fprintf(stderr, "[llmoo] IR compile failed: %s\n", err.c_str());
         return false;
     }
@@ -59,7 +60,8 @@ bool Model::init_empty(const ModelConfig& cfg, const ModelIR& custom_ir, uint64_
     }
 
     std::string err;
-    if (!compile_ir(ir, cfg_, weight_shapes_, compiled_, &err)) {
+    const TargetCapabilities caps = backend_->capabilities();
+    if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
         std::fprintf(stderr, "[llmoo] IR compile failed (empty init): %s\n", err.c_str());
         return false;
     }

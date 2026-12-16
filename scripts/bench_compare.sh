@@ -9,6 +9,7 @@ LLAMA_BENCH="${2:-${ROOT_DIR}/../llama.cpp/build/bin/llama-bench}"
 RUNS="${RUNS:-5}"
 
 GGML_BIN="${ROOT_DIR}/build/bench_llmoo"
+CUDA_BIN="${ROOT_DIR}/build_cuda/bench_llmoo"
 MLX_BIN="${ROOT_DIR}/build_mlx/bench_llmoo"
 
 if [[ ! -f "${MODEL}" ]]; then
@@ -46,11 +47,13 @@ run_llmoo() {
 echo ""
 echo "--- Case 1: pp128 / tg64 ---"
 run_llmoo "llmoo-GGML" "${GGML_BIN}" 128 64
+run_llmoo "llmoo-CUDA" "${CUDA_BIN}" 128 64
 run_llmoo "llmoo-MLX"  "${MLX_BIN}"  128 64
 
 echo ""
 echo "--- Case 2: pp512 / tg128 ---"
 run_llmoo "llmoo-GGML" "${GGML_BIN}" 512 128
+run_llmoo "llmoo-CUDA" "${CUDA_BIN}" 512 128
 run_llmoo "llmoo-MLX"  "${MLX_BIN}"  512 128
 
 if [[ -x "${LLAMA_BENCH}" ]]; then

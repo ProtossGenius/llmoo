@@ -297,12 +297,127 @@ static void test_shared_prefix_ir_compilation() {
                 static_cast<double>(q4_sp.saved_kv_bytes) / (1024.0 * 1024.0));
 }
 
+static void test_target_capabilities_and_fusion_pass() {
+    // 1. 验证朴素 qwen2 IR 在开启融合能力的目标上自动生成 FusedQKV / FusedGateUpSwiGLU / FusedRopeCache / FusedResidualNorm
+    llmoo::ModelConfig cfg;
+    cfg.arch      = "qwen2";
+    cfg.n_embd    = 896;
+    cfg.n_ff      = 4864;
+    cfg.n_layer   = 24;
+    cfg.n_head    = 14;
+    cfg.n_head_kv = 2;
+    cfg.n_vocab   = 151936;
+    cfg.n_ctx     = 512;
+
+    llmoo::ModelIR ir;
+    LLMOO_CHECK(llmoo::ArchRegistry::instance().build("qwen2", cfg, ir));
+
+    llmoo::TensorShapeMap shapes;
+    shapes["token_embd.weight"]  = {{896, 151936}};
+    shapes["output_norm.weight"] = {{896}};
+    shapes["output.weight"]      = {{896, 151936}};
+    for (int l = 0; l < cfg.n_layer; ++l) {
+        auto L = [&](const char* s) { return llmoo::GraphBuilder::layer_name(l, s); };
+        shapes[L("attn_norm.weight")]   = {{896}};
+        shapes[L("attn_q.weight")]      = {{896, 896}};
+        shapes[L("attn_k.weight")]      = {{896, 128}};
+        shapes[L("attn_v.weight")]      = {{896, 128}};
+        shapes[L("attn_output.weight")] = {{896, 896}};
+        shapes[L("ffn_norm.weight")]    = {{896}};
+        shapes[L("ffn_gate.weight")]    = {{896, 4864}};
+        shapes[L("ffn_up.weight")]      = {{896, 4864}};
+        shapes[L("ffn_down.weight")]    = {{4864, 896}};
+    }
+
+    llmoo::TargetCapabilities cuda_caps;
+    cuda_caps.target_name         = "CUDA(sm_61)";
+    cuda_caps.supported_ops_mask  = 0;
+    cuda_caps.allow_op(llmoo::OpType::EMBEDDING);
+    cuda_caps.allow_op(llmoo::OpType::RMS_NORM);
+    cuda_caps.allow_op(llmoo::OpType::LINEAR);
+    cuda_caps.allow_op(llmoo::OpType::ROPE_NEOX);
+    cuda_caps.allow_op(llmoo::OpType::CACHE_APPEND);
+    cuda_caps.allow_op(llmoo::OpType::GQA_ATTENTION);
+    cuda_caps.allow_op(llmoo::OpType::SWIGLU);
+    cuda_caps.allow_op(llmoo::OpType::RESIDUAL_ADD);
+    cuda_caps.fuse_qkv            = true;
+    cuda_caps.fuse_gate_up_swiglu = true;
+    cuda_caps.fuse_rope_cache     = true;
+    cuda_caps.fuse_residual_norm  = true;
+
+    llmoo::CompiledIR compiled;
+    std::string err;
+    LLMOO_CHECK(llmoo::compile_ir(ir, cfg, shapes, cuda_caps, compiled, &err));
+
+    int n_qkv = 0, n_gu = 0, n_rc = 0, n_rn = 0;
+    for (const auto& st : compiled.exec_plan) {
+        if (st.kind == llmoo::FusedStepKind::FusedQKV)          ++n_qkv;
+        if (st.kind == llmoo::FusedStepKind::FusedGateUpSwiGLU) ++n_gu;
+        if (st.kind == llmoo::FusedStepKind::FusedRopeCache)    ++n_rc;
+        if (st.kind == llmoo::FusedStepKind::FusedResidualNorm) ++n_rn;
+    }
+    LLMOO_CHECK(n_qkv == 24);
+    LLMOO_CHECK(n_gu  == 24);
+    LLMOO_CHECK(n_rc  == 24);
+    LLMOO_CHECK(n_rn  == 47); // 24 处 attn_out+ffn_norm + 23 处跨层 ffn_down+next_attn_norm（末层 output_norm 为原地写 x 不融合）
+    LLMOO_CHECK(compiled.exec_plan.size() < compiled.ir.ops.size());
+
+    // 2. 验证不支持算子在编译期即被拦截（如在仅支持 Qwen2 的 CUDA 能力集上编译 Qwen4）
+    llmoo::ModelConfig q4;
+    q4.arch = "qwen4_moe";
+    q4.n_embd = 2048; q4.n_layer = 4; q4.n_head = 16; q4.n_head_kv = 2; q4.head_dim = 256;
+    q4.n_vocab = 248320; q4.n_ctx = 512; q4.hc_count = 4; q4.full_attention_interval = 4;
+    q4.linear_conv_kernel_dim = 4; q4.linear_num_key_heads = 16; q4.linear_key_head_dim = 128;
+    q4.linear_num_value_heads = 32; q4.linear_value_head_dim = 128;
+    q4.indexer_head_dim = 128; q4.indexer_kv_heads = 1;
+    q4.ple_layer_ids = {2}; q4.ple_conv_kernel_size = 4; q4.ngram_size = 3;
+    llmoo::ModelIR q4_ir;
+    LLMOO_CHECK(llmoo::ArchRegistry::instance().build("qwen4_moe", q4, q4_ir));
+    llmoo::CompiledIR bad_compiled;
+    err.clear();
+    LLMOO_CHECK(!llmoo::compile_ir(q4_ir, q4, {}, cuda_caps, bad_compiled, &err));
+    LLMOO_CHECK(err.find("does not support op") != std::string::npos);
+
+    // 3. 验证 CASCADE_GQA_ATTENTION 在不支持级联注意力但支持 GQA_ATTENTION 的目标上自动降级
+    llmoo::GraphBuilder g("cascade_fallback");
+    auto pk = g.cached_var("pk");
+    auto pv = g.cached_var("pv");
+    auto x  = g.var("x");
+    auto k  = g.var("k");
+    auto v  = g.var("v");
+    auto o  = g.var("o");
+    g.tokens >> llmoo::embedding("emb.weight") >> x;
+    x >> llmoo::cache_append(pk) >> k;
+    x >> llmoo::cache_append(pv) >> v;
+    x >> llmoo::cascade_gqa_attention(pk, pv, k, v) >> o;
+    o >> llmoo::linear("out.weight") >> g.logits;
+
+    llmoo::ModelConfig scfg;
+    scfg.arch = "cascade_fallback"; scfg.n_embd = 64; scfg.n_vocab = 32; scfg.n_ctx = 128;
+    llmoo::TensorShapeMap sshapes;
+    sshapes["emb.weight"] = {{64, 32}};
+    sshapes["out.weight"] = {{64, 32}};
+
+    llmoo::CompiledIR lowered;
+    LLMOO_CHECK(llmoo::compile_ir(g.build(), scfg, sshapes, cuda_caps, lowered, &err));
+    bool found_gqa = false, found_cascade = false;
+    for (const auto& op : lowered.ir.ops) {
+        if (op.op == llmoo::OpType::GQA_ATTENTION)         found_gqa = true;
+        if (op.op == llmoo::OpType::CASCADE_GQA_ATTENTION) found_cascade = true;
+    }
+    LLMOO_CHECK(found_gqa && !found_cascade);
+
+    std::printf("[PASS] test_target_capabilities_and_fusion_pass (ops %zu -> %zu fused steps: QKV=%d, GU=%d, RC=%d, RN=%d)\n",
+                compiled.ir.ops.size(), compiled.exec_plan.size(), n_qkv, n_gu, n_rc, n_rn);
+}
+
 int main() {
     test_qwen2_kv_cache_resolution();
     test_generic_non_kv_caches();
     test_undeclared_cache_rejected();
     test_qwen4_moe_ir_and_tiktoken();
     test_shared_prefix_ir_compilation();
+    test_target_capabilities_and_fusion_pass();
     std::printf("All IR pass tests passed!\n");
     return 0;
 }

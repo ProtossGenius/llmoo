@@ -38,6 +38,20 @@ enum class OpType : uint8_t {
 #undef LLMOO_ENUM_ITEM
 };
 
+constexpr size_t kOpTypeCount = 0
+#define LLMOO_OP_COUNT(NAME) + 1
+    LLMOO_OP_LIST(LLMOO_OP_COUNT)
+#undef LLMOO_OP_COUNT
+    ;
+
+constexpr uint64_t op_bit(OpType op) noexcept {
+    return uint64_t{1} << static_cast<uint8_t>(op);
+}
+
+constexpr uint64_t all_ops_mask() noexcept {
+    return (kOpTypeCount >= 64) ? ~uint64_t{0} : ((uint64_t{1} << kOpTypeCount) - 1);
+}
+
 constexpr const char* op_type_name(OpType op) noexcept {
     switch (op) {
 #define LLMOO_OP_NAME_CASE(NAME) case OpType::NAME: return #NAME;

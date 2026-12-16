@@ -54,21 +54,122 @@ bool is_cross_token_or_stateful_op(OpType op) {
 
 } // namespace
 
+namespace {
+
+void build_fused_exec_plan(CompiledIR& compiled, const TargetCapabilities& caps) {
+    compiled.exec_plan.clear();
+    const auto& ops = compiled.ir.ops;
+    const int   n   = static_cast<int>(ops.size());
+    const int   slice_op = compiled.prefill_last_token_slice_op;
+
+    auto crosses_slice = [&](int begin, int end) {
+        return slice_op > begin && slice_op < end;
+    };
+
+    int i = 0;
+    while (i < n) {
+        // 1. FusedQKV: 同层连续 3 个共享输入 in0 的 LINEAR 且互不覆写输入
+        if (caps.fuse_qkv && i + 2 < n && !crosses_slice(i, i + 3)) {
+            const auto& a = ops[static_cast<size_t>(i)];
+            const auto& b = ops[static_cast<size_t>(i + 1)];
+            const auto& c = ops[static_cast<size_t>(i + 2)];
+            if (a.op == OpType::LINEAR && b.op == OpType::LINEAR && c.op == OpType::LINEAR &&
+                a.layer_idx == b.layer_idx && b.layer_idx == c.layer_idx &&
+                !a.in0.empty() && a.in0 == b.in0 && b.in0 == c.in0 &&
+                a.out != a.in0 && b.out != a.in0 && c.out != a.in0 &&
+                a.out != b.out && a.out != c.out && b.out != c.out) {
+                compiled.exec_plan.push_back({FusedStepKind::FusedQKV, i, i + 3});
+                i += 3;
+                continue;
+            }
+        }
+
+        // 2. FusedGateUpSwiGLU: LINEAR(gate) + LINEAR(up) + SWIGLU(gate, up)
+        if (caps.fuse_gate_up_swiglu && i + 2 < n && !crosses_slice(i, i + 3)) {
+            const auto& g = ops[static_cast<size_t>(i)];
+            const auto& u = ops[static_cast<size_t>(i + 1)];
+            const auto& s = ops[static_cast<size_t>(i + 2)];
+            if (g.op == OpType::LINEAR && u.op == OpType::LINEAR && s.op == OpType::SWIGLU &&
+                g.layer_idx == u.layer_idx && u.layer_idx == s.layer_idx &&
+                !g.in0.empty() && g.in0 == u.in0 &&
+                g.out != g.in0 && u.out != g.in0 && g.out != u.out &&
+                s.in0 == g.out && s.in1 == u.out) {
+                compiled.exec_plan.push_back({FusedStepKind::FusedGateUpSwiGLU, i, i + 3});
+                i += 3;
+                continue;
+            }
+        }
+
+        // 3. FusedRopeCache: ROPE_NEOX + CACHE_APPEND
+        if (caps.fuse_rope_cache && i + 1 < n && !crosses_slice(i, i + 2)) {
+            const auto& r = ops[static_cast<size_t>(i)];
+            const auto& c = ops[static_cast<size_t>(i + 1)];
+            if (r.op == OpType::ROPE_NEOX && c.op == OpType::CACHE_APPEND &&
+                r.layer_idx == c.layer_idx && r.out == c.in0) {
+                compiled.exec_plan.push_back({FusedStepKind::FusedRopeCache, i, i + 2});
+                i += 2;
+                continue;
+            }
+        }
+
+        // 4. FusedResidualNorm: RESIDUAL_ADD(x, branch) + RMS_NORM(x)
+        if (caps.fuse_residual_norm && i + 1 < n && !crosses_slice(i, i + 2)) {
+            const auto& r  = ops[static_cast<size_t>(i)];
+            const auto& rn = ops[static_cast<size_t>(i + 1)];
+            if (r.op == OpType::RESIDUAL_ADD && rn.op == OpType::RMS_NORM &&
+                r.out == rn.in0 && rn.out != r.out) {
+                compiled.exec_plan.push_back({FusedStepKind::FusedResidualNorm, i, i + 2});
+                i += 2;
+                continue;
+            }
+        }
+
+        compiled.exec_plan.push_back({FusedStepKind::SingleOp, i, i + 1});
+        i += 1;
+    }
+}
+
+} // namespace
+
 bool compile_ir(const ModelIR&        ir,
                 const ModelConfig&    cfg,
                 const TensorShapeMap& weight_shapes,
                 CompiledIR&           out_compiled,
                 std::string*          out_error) {
+    TargetCapabilities default_caps;
+    return compile_ir(ir, cfg, weight_shapes, default_caps, out_compiled, out_error);
+}
+
+bool compile_ir(const ModelIR&            ir,
+                const ModelConfig&        cfg,
+                const TensorShapeMap&     weight_shapes,
+                const TargetCapabilities& caps,
+                CompiledIR&               out_compiled,
+                std::string*              out_error) {
     CompiledIR result;
-    result.ir = ir;
+    result.ir          = ir;
+    result.target_caps = caps;
 
     auto fail = [&](const std::string& msg) {
         if (out_error) *out_error = msg;
         return false;
     };
 
-    if (ir.ops.empty()) {
+    if (result.ir.ops.empty()) {
         return fail("ModelIR has no ops");
+    }
+
+    // 0. 目标能力校验与自动降级（在编译期拦截不支持算子，避免运行期才命中 stub）
+    for (auto& node : result.ir.ops) {
+        if (!caps.supports_op(node.op)) {
+            if (node.op == OpType::CASCADE_GQA_ATTENTION && caps.supports_op(OpType::GQA_ATTENTION)) {
+                node.op = OpType::GQA_ATTENTION;
+                node.cache_refs.clear();
+                continue;
+            }
+            return fail("Target backend '" + caps.target_name + "' does not support op '" +
+                        std::string(op_type_name(node.op)) + "'");
+        }
     }
 
     // 1. 登记所有 cached_var 声明，解析缓存长度（max_len == 0 时自动取 cfg.n_ctx）
@@ -321,6 +422,9 @@ bool compile_ir(const ModelIR&        ir,
             std::sort(result.slice_live_slots.begin(), result.slice_live_slots.end());
         }
     }
+
+    // 5. 根据目标后端能力生成融合执行计划（保持原 IR 朴素清晰，由后端按 exec_plan 加速执行）
+    build_fused_exec_plan(result, caps);
 
     out_compiled = std::move(result);
     return true;

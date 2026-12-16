@@ -9,6 +9,48 @@
 
 namespace llmoo {
 
+// 目标后端硬件与算子能力描述：模型侧保持朴素 IR，由 compile_ir 依据此能力集校验、降级与融合
+struct TargetCapabilities {
+    std::string target_name          = "generic";
+    uint64_t    supported_ops_mask   = all_ops_mask();
+    int         compute_major        = 0;
+    int         compute_minor        = 0;
+    bool        has_int8_dp4a        = false;
+    bool        has_fp16_tensor_core = false;
+    bool        supports_cuda_graph  = false;
+    bool        fuse_qkv             = false;
+    bool        fuse_gate_up_swiglu  = false;
+    bool        fuse_residual_norm   = false;
+    bool        fuse_rope_cache      = false;
+    DType       preferred_kv_dtype   = DType::F16;
+
+    constexpr bool supports_op(OpType op) const noexcept {
+        return (supported_ops_mask & op_bit(op)) != 0;
+    }
+
+    void allow_op(OpType op) noexcept {
+        supported_ops_mask |= op_bit(op);
+    }
+
+    void disallow_op(OpType op) noexcept {
+        supported_ops_mask &= ~op_bit(op);
+    }
+};
+
+enum class FusedStepKind : uint8_t {
+    SingleOp,          // 执行 ir.ops[op_begin]
+    FusedQKV,          // 共享同一 in0 的 3 路 LINEAR (q, k, v): [op_begin, op_begin + 3)
+    FusedGateUpSwiGLU, // LINEAR(gate) + LINEAR(up) + SWIGLU: [op_begin, op_begin + 3)
+    FusedRopeCache,    // ROPE_NEOX + CACHE_APPEND: [op_begin, op_begin + 2)
+    FusedResidualNorm, // RESIDUAL_ADD + RMS_NORM: [op_begin, op_begin + 2)
+};
+
+struct FusedExecStep {
+    FusedStepKind kind     = FusedStepKind::SingleOp;
+    int           op_begin = 0;
+    int           op_end   = 0;
+};
+
 // IR 编译/形状推导 Pass 为每个 cached_var 计算出的完整缓存规格
 struct ResolvedCacheSpec {
     std::string name;
@@ -35,6 +77,10 @@ struct CompiledIR {
     int                                              prefill_last_token_slice_op = -1;
     std::vector<std::string>                         slice_live_slots;
 
+    // 目标感知优化结果：根据后端 TargetCapabilities 生成的融合执行计划
+    TargetCapabilities                               target_caps;
+    std::vector<FusedExecStep>                       exec_plan;
+
     const ResolvedCacheSpec* find_cache(const std::string& name) const {
         auto it = cache_index.find(name);
         return it == cache_index.end() ? nullptr : &caches[it->second];
@@ -47,5 +93,13 @@ bool compile_ir(const ModelIR&        ir,
                 const TensorShapeMap& weight_shapes,
                 CompiledIR&           out_compiled,
                 std::string*          out_error = nullptr);
+
+// 目标感知版本：额外执行后端算子支持校验、自动降级与融合执行计划生成
+bool compile_ir(const ModelIR&            ir,
+                const ModelConfig&        cfg,
+                const TensorShapeMap&     weight_shapes,
+                const TargetCapabilities& caps,
+                CompiledIR&               out_compiled,
+                std::string*              out_error = nullptr);
 
 } // namespace llmoo

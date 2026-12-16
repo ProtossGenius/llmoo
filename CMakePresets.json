@@ -23,6 +23,17 @@
       }
     },
     {
+      "name": "cuda-release",
+      "displayName": "Native CUDA Backend (Release)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build_cuda",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "LLMOO_BACKEND": "CUDA",
+        "CMAKE_CUDA_ARCHITECTURES": "native"
+      }
+    },
+    {
       "name": "cpu-release",
       "displayName": "Pure CPU Backend (Release)",
       "generator": "Ninja",
@@ -36,6 +47,7 @@
   "buildPresets": [
     { "name": "ggml-release", "configurePreset": "ggml-release" },
     { "name": "mlx-release",  "configurePreset": "mlx-release" },
+    { "name": "cuda-release", "configurePreset": "cuda-release" },
     { "name": "cpu-release",  "configurePreset": "cpu-release" }
   ]
 }

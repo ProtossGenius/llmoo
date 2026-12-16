@@ -18,6 +18,13 @@ public:
 
     virtual const char* name() const = 0;
 
+    // 0. 报告当前后端（及运行时检测到的 GPU）所支持的算子与图融合能力
+    virtual TargetCapabilities capabilities() const {
+        TargetCapabilities caps;
+        caps.target_name = name();
+        return caps;
+    }
+
     // 1. 从 GGUF 加载权重、超参数、词表和权重形状表（用于 IR Pass 自动推导）
     virtual bool load_gguf(const char*     gguf_path,
                            int             max_ctx,
