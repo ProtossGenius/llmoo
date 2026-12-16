@@ -2,6 +2,7 @@
 #include "llmoo/backend/backend.hpp"
 #include "cuda_kernels.cuh"
 #include "cuda_kernels_sm61.cuh"
+#include "cuda_kernels_sm80.cuh"
 #include "gguf_loader.hpp"
 
 #include <cublas_v2.h>
@@ -75,40 +76,56 @@ struct DeviceCache {
 
 enum class Q8GemmStrategy {
     WarpGemv128B,       // T == 1: 128B 合并访存 Warp GEMV（带宽受限最优）
-    Dp4aSkinny32x16K64, // 2 <= T <= 16（或低波次小批量）：32x16x64 双缓冲 DP4A
-    Dp4aTile64x64,      // 大并发/Prefill（T > 16）：64x64x32 双缓冲 DP4A（64 REG 零溢出，最高算术强度）
+    Dp4aSkinny32x16K64, // sm_61~75 小批量 (2 <= T <= 16/32)：32x16x64 双缓冲 DP4A
+    Dp4aTile64x64,      // sm_61~75 大并发/Prefill：64x64x32 双缓冲 DP4A
+    TensorCore64x32,    // sm_80+ 中小批量 (2 <= T <= 32)：INT8 mma.sync.m16n8k32 64x32x32
+    TensorCore64x64,    // sm_80+ 大批量/Prefill (T > 32)：INT8 mma.sync.m16n8k32 64x64x32
     FallbackCublasF32,  // 无硬件 DP4A 时的通用回退
 };
 
 // 基于硬件能力 (cudaDeviceProp) 与问题规模的通用调度策略层
 struct CudaArchPolicy {
-    int  major    = 0;
-    int  minor    = 0;
-    int  sm_count = 1;
-    bool has_dp4a = false;
+    int  major       = 0;
+    int  minor       = 0;
+    int  sm_count    = 1;
+    bool has_dp4a    = false;
+    bool has_int8_tc = false;
 
     void init(const cudaDeviceProp& prop) {
-        major    = prop.major;
-        minor    = prop.minor;
-        sm_count = std::max(1, prop.multiProcessorCount);
-        has_dp4a = (major > 6) || (major == 6 && minor >= 1);
+        major       = prop.major;
+        minor       = prop.minor;
+        sm_count    = std::max(1, prop.multiProcessorCount);
+        has_dp4a    = (major > 6) || (major == 6 && minor >= 1);
+        has_int8_tc = (major >= 8);
+    }
+
+    int gemv_warps_per_block(int out_dim) const {
+        // 高 SM 数 GPU (如 L4 58 SM / A100 108 SM) 对中小 out_dim 用 2-warp/block 翻倍波次覆盖
+        return (sm_count >= 32 && out_dim <= 2048) ? 2 : 4;
     }
 
     Q8GemmStrategy select_q8_gemm(int T, int out_dim, int in_dim) const {
         if ((in_dim & 31) != 0) return Q8GemmStrategy::FallbackCublasF32;
         if (T == 1) return Q8GemmStrategy::WarpGemv128B;
+        if (has_int8_tc) {
+            if (T <= 32) return Q8GemmStrategy::TensorCore64x32;
+            return Q8GemmStrategy::TensorCore64x64;
+        }
         if (!has_dp4a) return Q8GemmStrategy::FallbackCublasF32;
         if (T <= 16) return Q8GemmStrategy::Dp4aSkinny32x16K64;
         if (T <= 32 && ((out_dim + 63) / 64) < sm_count * 2) return Q8GemmStrategy::Dp4aSkinny32x16K64;
         return Q8GemmStrategy::Dp4aTile64x64;
     }
 
-    // 通用 SM 波次感知策略：当共享前缀长度 P >= 64 且 2D Flash-Cascade 总 Block 数足以填满 >= 80% SM 时启用
+    // 通用带宽复用-波次感知策略：P >= 64 且至少填满 2 个 32-row tile 时启用 2D 32x 复用 Flash-Cascade
     bool use_flash_cascade_2d(int cur_T, int P, int n_head, int n_head_kv, int head_dim) const {
         if (head_dim != 64 || P < 64 || n_head_kv <= 0) return false;
-        const int gqa_group   = n_head / n_head_kv;
-        const int blocks_2d   = ((cur_T * gqa_group + 31) / 32) * n_head_kv;
-        return (blocks_2d * 5) >= (sm_count * 4);
+        const int gqa_group  = n_head / n_head_kv;
+        const int total_q    = cur_T * gqa_group;
+        if (total_q < 64) return false;
+        const int blocks_2d  = ((total_q + 31) / 32) * n_head_kv;
+        const int min_blocks = std::min((sm_count * 4 + 4) / 5, 8);
+        return blocks_2d >= min_blocks;
     }
 };
 
@@ -798,9 +815,23 @@ public:
             }
             const Q8GemmStrategy strat = policy_.select_q8_gemm(T_cur, w->out_dim, w->in_dim);
             if (strat == Q8GemmStrategy::WarpGemv128B) {
-                const int grid_mv = (w->out_dim + 3) / 4;
-                cuda_kernels::gemv_q8_0_q8_1_kernel<<<grid_mv, 128, 0, stream_>>>(
-                    w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, w->out_dim, w->in_dim);
+                const int warps   = policy_.gemv_warps_per_block(w->out_dim);
+                const int grid_mv = (w->out_dim + warps - 1) / warps;
+                if (policy_.has_int8_tc) {
+                    cuda_kernels_sm80::gemv_q8_0_q8_1_blk32_kernel<<<grid_mv, warps * 32, 0, stream_>>>(
+                        w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, w->out_dim, w->in_dim);
+                } else {
+                    cuda_kernels::gemv_q8_0_q8_1_kernel<<<grid_mv, warps * 32, 0, stream_>>>(
+                        w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, w->out_dim, w->in_dim);
+                }
+            } else if (strat == Q8GemmStrategy::TensorCore64x32) {
+                dim3 grid((w->out_dim + 63) / 64, (T_cur + 31) / 32);
+                cuda_kernels_sm80::gemm_q8_0_q8_1_tc_64x32_sm80_kernel<<<grid, 128, 0, stream_>>>(
+                    w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, T_cur, w->out_dim, w->in_dim);
+            } else if (strat == Q8GemmStrategy::TensorCore64x64) {
+                dim3 grid((w->out_dim + 63) / 64, (T_cur + 63) / 64);
+                cuda_kernels_sm80::gemm_q8_0_q8_1_tc_64x64_sm80_kernel<<<grid, 256, 0, stream_>>>(
+                    w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, T_cur, w->out_dim, w->in_dim);
             } else if (strat == Q8GemmStrategy::Dp4aSkinny32x16K64) {
                 dim3 grid((w->out_dim + 31) / 32, (T_cur + 15) / 16);
                 cuda_kernels_sm61::gemm_q8_0_q8_1_dp4a_32x16_k64_sm61_kernel<<<grid, 128, 0, stream_>>>(
@@ -873,15 +904,45 @@ public:
                         const float* bk = (!nk.bias.empty() && find_weight(nk.bias)) ? find_weight(nk.bias)->d_f32 : nullptr;
                         const float* bv = (!nv.bias.empty() && find_weight(nv.bias)) ? find_weight(nv.bias)->d_f32 : nullptr;
                         const int tot_rows = wq->out_dim + wk->out_dim + wv->out_dim;
+                        const bool align64 = ((wq->out_dim & 63) == 0 && (wk->out_dim & 63) == 0 && (wv->out_dim & 63) == 0);
                         if (cur_T == 1) {
-                            const int grid_mv = (tot_rows + 3) / 4;
-                            cuda_kernels::fused_qkv_q8_0_q8_1_kernel<<<grid_mv, 128, 0, stream_>>>(
+                            const int warps   = policy_.gemv_warps_per_block(tot_rows);
+                            const int grid_mv = (tot_rows + warps - 1) / warps;
+                            if (policy_.has_int8_tc) {
+                                cuda_kernels_sm80::fused_qkv_q8_0_q8_1_blk32_kernel<<<grid_mv, warps * 32, 0, stream_>>>(
+                                    wq->d_qs, wq->d_scales, bq, wq->out_dim,
+                                    wk->d_qs, wk->d_scales, bk, wk->out_dim,
+                                    wv->d_qs, wv->d_scales, bv, wv->out_dim,
+                                    d_act_qs_, d_act_d_,
+                                    slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
+                                    wq->in_dim);
+                            } else {
+                                cuda_kernels::fused_qkv_q8_0_q8_1_kernel<<<grid_mv, warps * 32, 0, stream_>>>(
+                                    wq->d_qs, wq->d_scales, bq, wq->out_dim,
+                                    wk->d_qs, wk->d_scales, bk, wk->out_dim,
+                                    wv->d_qs, wv->d_scales, bv, wv->out_dim,
+                                    d_act_qs_, d_act_d_,
+                                    slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
+                                    wq->in_dim);
+                            }
+                        } else if (policy_.has_int8_tc && align64 && cur_T <= 32) {
+                            dim3 grid(tot_rows >> 6, (cur_T + 31) / 32);
+                            cuda_kernels_sm80::fused_qkv_gemm_q8_0_q8_1_tc_64x32_sm80_kernel<<<grid, 128, 0, stream_>>>(
                                 wq->d_qs, wq->d_scales, bq, wq->out_dim,
                                 wk->d_qs, wk->d_scales, bk, wk->out_dim,
                                 wv->d_qs, wv->d_scales, bv, wv->out_dim,
                                 d_act_qs_, d_act_d_,
                                 slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
-                                wq->in_dim);
+                                cur_T, wq->in_dim);
+                        } else if (policy_.has_int8_tc && align64) {
+                            dim3 grid(tot_rows >> 6, (cur_T + 63) / 64);
+                            cuda_kernels_sm80::fused_qkv_gemm_q8_0_q8_1_tc_64x64_sm80_kernel<<<grid, 256, 0, stream_>>>(
+                                wq->d_qs, wq->d_scales, bq, wq->out_dim,
+                                wk->d_qs, wk->d_scales, bk, wk->out_dim,
+                                wv->d_qs, wv->d_scales, bv, wv->out_dim,
+                                d_act_qs_, d_act_d_,
+                                slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
+                                cur_T, wq->in_dim);
                         } else if (cur_T <= 16 && (wq->out_dim & 31) == 0 && (wk->out_dim & 31) == 0 && (wv->out_dim & 31) == 0) {
                             dim3 grid(tot_rows >> 5, 1);
                             cuda_kernels_sm61::fused_qkv_gemm_q8_0_q8_1_32x16_k64_sm61_kernel<<<grid, 128, 0, stream_>>>(
@@ -891,7 +952,7 @@ public:
                                 d_act_qs_, d_act_d_,
                                 slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
                                 cur_T, wq->in_dim);
-                        } else if (cur_T > 16 && (wq->out_dim & 63) == 0 && (wk->out_dim & 63) == 0 && (wv->out_dim & 63) == 0) {
+                        } else if (cur_T > 16 && align64) {
                             dim3 grid(tot_rows >> 6, (cur_T + 63) / 64);
                             cuda_kernels_sm61::fused_qkv_gemm_q8_0_q8_1_64x64_sm61_kernel<<<grid, 256, 0, stream_>>>(
                                 wq->d_qs, wq->d_scales, bq, wq->out_dim,
@@ -1317,18 +1378,23 @@ private:
                 if (const DeviceWeight* bw = find_weight(node.bias)) b_ptr = bw->d_f32;
             }
             float* out_ptr = slot_bufs_.at(node.out);
-            constexpr int WARPS = 4;
-            const int grid = (w->out_dim + WARPS - 1) / WARPS;
+            const int warps = policy_.gemv_warps_per_block(w->out_dim);
+            const int grid  = (w->out_dim + warps - 1) / warps;
 
             if (w->type == cuda_detail::GgmlTensorType::Q8_0) {
                 ensure_q8_act(node.in0, w->in_dim);
-                cuda_kernels::gemv_q8_0_q8_1_kernel<<<grid, WARPS * 32, 0, stream_>>>(
-                    w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, out_ptr, w->out_dim, w->in_dim);
+                if (policy_.has_int8_tc) {
+                    cuda_kernels_sm80::gemv_q8_0_q8_1_blk32_kernel<<<grid, warps * 32, 0, stream_>>>(
+                        w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, out_ptr, w->out_dim, w->in_dim);
+                } else {
+                    cuda_kernels::gemv_q8_0_q8_1_kernel<<<grid, warps * 32, 0, stream_>>>(
+                        w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, out_ptr, w->out_dim, w->in_dim);
+                }
             } else if (w->type == cuda_detail::GgmlTensorType::F16) {
-                cuda_kernels::gemv_f16_kernel<<<grid, WARPS * 32, 0, stream_>>>(
+                cuda_kernels::gemv_f16_kernel<<<grid, warps * 32, 0, stream_>>>(
                     w->d_f16, b_ptr, slot_bufs_.at(node.in0), out_ptr, w->out_dim, w->in_dim);
             } else {
-                cuda_kernels::gemv_f32_kernel<<<grid, WARPS * 32, 0, stream_>>>(
+                cuda_kernels::gemv_f32_kernel<<<grid, warps * 32, 0, stream_>>>(
                     w->d_f32, b_ptr, slot_bufs_.at(node.in0), out_ptr, w->out_dim, w->in_dim);
             }
             if (q8_ready_slot == node.out) q8_ready_slot.clear();
@@ -1354,16 +1420,26 @@ private:
                     const float* bk = (!nk.bias.empty() && find_weight(nk.bias)) ? find_weight(nk.bias)->d_f32 : nullptr;
                     const float* bv = (!nv.bias.empty() && find_weight(nv.bias)) ? find_weight(nv.bias)->d_f32 : nullptr;
                     ensure_q8_act(nq.in0, wq->in_dim);
-                    constexpr int WARPS = 4;
                     const int total_rows = wq->out_dim + wk->out_dim + wv->out_dim;
-                    const int grid = (total_rows + WARPS - 1) / WARPS;
-                    cuda_kernels::fused_qkv_q8_0_q8_1_kernel<<<grid, WARPS * 32, 0, stream_>>>(
-                        wq->d_qs, wq->d_scales, bq, wq->out_dim,
-                        wk->d_qs, wk->d_scales, bk, wk->out_dim,
-                        wv->d_qs, wv->d_scales, bv, wv->out_dim,
-                        d_act_qs_, d_act_d_,
-                        slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
-                        wq->in_dim);
+                    const int warps      = policy_.gemv_warps_per_block(total_rows);
+                    const int grid       = (total_rows + warps - 1) / warps;
+                    if (policy_.has_int8_tc) {
+                        cuda_kernels_sm80::fused_qkv_q8_0_q8_1_blk32_kernel<<<grid, warps * 32, 0, stream_>>>(
+                            wq->d_qs, wq->d_scales, bq, wq->out_dim,
+                            wk->d_qs, wk->d_scales, bk, wk->out_dim,
+                            wv->d_qs, wv->d_scales, bv, wv->out_dim,
+                            d_act_qs_, d_act_d_,
+                            slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
+                            wq->in_dim);
+                    } else {
+                        cuda_kernels::fused_qkv_q8_0_q8_1_kernel<<<grid, warps * 32, 0, stream_>>>(
+                            wq->d_qs, wq->d_scales, bq, wq->out_dim,
+                            wk->d_qs, wk->d_scales, bk, wk->out_dim,
+                            wv->d_qs, wv->d_scales, bv, wv->out_dim,
+                            d_act_qs_, d_act_d_,
+                            slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
+                            wq->in_dim);
+                    }
                     continue;
                 }
                 if (!launch_gemv(nq) || !launch_gemv(nk) || !launch_gemv(nv)) return false;
@@ -1382,13 +1458,21 @@ private:
                     const float* bg = (!ng.bias.empty() && find_weight(ng.bias)) ? find_weight(ng.bias)->d_f32 : nullptr;
                     const float* bu = (!nu.bias.empty() && find_weight(nu.bias)) ? find_weight(nu.bias)->d_f32 : nullptr;
                     ensure_q8_act(ng.in0, wg->in_dim);
-                    constexpr int WARPS = 4;
-                    const int grid = (wg->out_dim + WARPS - 1) / WARPS;
-                    cuda_kernels::fused_gate_up_swiglu_q8_0_q8_1_kernel<<<grid, WARPS * 32, 0, stream_>>>(
-                        wg->d_qs, wg->d_scales, bg,
-                        wu->d_qs, wu->d_scales, bu,
-                        d_act_qs_, d_act_d_,
-                        slot_bufs_.at(ns.out), wg->out_dim, wg->in_dim);
+                    const int warps = policy_.gemv_warps_per_block(wg->out_dim);
+                    const int grid  = (wg->out_dim + warps - 1) / warps;
+                    if (policy_.has_int8_tc) {
+                        cuda_kernels_sm80::fused_gate_up_swiglu_q8_0_q8_1_blk32_kernel<<<grid, warps * 32, 0, stream_>>>(
+                            wg->d_qs, wg->d_scales, bg,
+                            wu->d_qs, wu->d_scales, bu,
+                            d_act_qs_, d_act_d_,
+                            slot_bufs_.at(ns.out), wg->out_dim, wg->in_dim);
+                    } else {
+                        cuda_kernels::fused_gate_up_swiglu_q8_0_q8_1_kernel<<<grid, warps * 32, 0, stream_>>>(
+                            wg->d_qs, wg->d_scales, bg,
+                            wu->d_qs, wu->d_scales, bu,
+                            d_act_qs_, d_act_d_,
+                            slot_bufs_.at(ns.out), wg->out_dim, wg->in_dim);
+                    }
                     if (q8_ready_slot == ns.out) q8_ready_slot.clear();
                     continue;
                 }
@@ -1642,14 +1726,35 @@ private:
                     const float* bq = (!nq.bias.empty() && find_weight(nq.bias)) ? find_weight(nq.bias)->d_f32 : nullptr;
                     const float* bk = (!nk.bias.empty() && find_weight(nk.bias)) ? find_weight(nk.bias)->d_f32 : nullptr;
                     const float* bv = (!nv.bias.empty() && find_weight(nv.bias)) ? find_weight(nv.bias)->d_f32 : nullptr;
-                    dim3 grid((wq->out_dim + wk->out_dim + wv->out_dim) >> 6, (cur_L + 63) / 64);
-                    cuda_kernels_sm61::fused_qkv_gemm_q8_0_q8_1_64x64_sm61_kernel<<<grid, 256, 0, stream_>>>(
-                        wq->d_qs, wq->d_scales, bq, wq->out_dim,
-                        wk->d_qs, wk->d_scales, bk, wk->out_dim,
-                        wv->d_qs, wv->d_scales, bv, wv->out_dim,
-                        d_act_qs_, d_act_d_,
-                        slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
-                        cur_L, wq->in_dim);
+                    const int tot_qkv = wq->out_dim + wk->out_dim + wv->out_dim;
+                    if (policy_.has_int8_tc && cur_L <= 32) {
+                        dim3 grid(tot_qkv >> 6, (cur_L + 31) / 32);
+                        cuda_kernels_sm80::fused_qkv_gemm_q8_0_q8_1_tc_64x32_sm80_kernel<<<grid, 128, 0, stream_>>>(
+                            wq->d_qs, wq->d_scales, bq, wq->out_dim,
+                            wk->d_qs, wk->d_scales, bk, wk->out_dim,
+                            wv->d_qs, wv->d_scales, bv, wv->out_dim,
+                            d_act_qs_, d_act_d_,
+                            slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
+                            cur_L, wq->in_dim);
+                    } else if (policy_.has_int8_tc) {
+                        dim3 grid(tot_qkv >> 6, (cur_L + 63) / 64);
+                        cuda_kernels_sm80::fused_qkv_gemm_q8_0_q8_1_tc_64x64_sm80_kernel<<<grid, 256, 0, stream_>>>(
+                            wq->d_qs, wq->d_scales, bq, wq->out_dim,
+                            wk->d_qs, wk->d_scales, bk, wk->out_dim,
+                            wv->d_qs, wv->d_scales, bv, wv->out_dim,
+                            d_act_qs_, d_act_d_,
+                            slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
+                            cur_L, wq->in_dim);
+                    } else {
+                        dim3 grid(tot_qkv >> 6, (cur_L + 63) / 64);
+                        cuda_kernels_sm61::fused_qkv_gemm_q8_0_q8_1_64x64_sm61_kernel<<<grid, 256, 0, stream_>>>(
+                            wq->d_qs, wq->d_scales, bq, wq->out_dim,
+                            wk->d_qs, wk->d_scales, bk, wk->out_dim,
+                            wv->d_qs, wv->d_scales, bv, wv->out_dim,
+                            d_act_qs_, d_act_d_,
+                            slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
+                            cur_L, wq->in_dim);
+                    }
                     if (prefill_q8_slot_ == nq.out || prefill_q8_slot_ == nk.out || prefill_q8_slot_ == nv.out) {
                         prefill_q8_slot_.clear();
                     }
@@ -1757,10 +1862,30 @@ private:
                         prefill_q8_slot_ = node.in0;
                         prefill_q8_L_    = L;
                     }
-                    if (L == 1) {
-                        cuda_kernels::gemv_q8_0_q8_1_kernel<<<(w->out_dim + 3) / 4, 128, 0, stream_>>>(
-                            w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, w->out_dim, w->in_dim);
-                    } else if ((prop_.major > 6) || (prop_.major == 6 && prop_.minor >= 1)) {
+                    const Q8GemmStrategy strat = policy_.select_q8_gemm(L, w->out_dim, w->in_dim);
+                    if (strat == Q8GemmStrategy::WarpGemv128B) {
+                        const int warps = policy_.gemv_warps_per_block(w->out_dim);
+                        const int grid_mv = (w->out_dim + warps - 1) / warps;
+                        if (policy_.has_int8_tc) {
+                            cuda_kernels_sm80::gemv_q8_0_q8_1_blk32_kernel<<<grid_mv, warps * 32, 0, stream_>>>(
+                                w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, w->out_dim, w->in_dim);
+                        } else {
+                            cuda_kernels::gemv_q8_0_q8_1_kernel<<<grid_mv, warps * 32, 0, stream_>>>(
+                                w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, w->out_dim, w->in_dim);
+                        }
+                    } else if (strat == Q8GemmStrategy::TensorCore64x32) {
+                        dim3 grid((w->out_dim + 63) / 64, (L + 31) / 32);
+                        cuda_kernels_sm80::gemm_q8_0_q8_1_tc_64x32_sm80_kernel<<<grid, 128, 0, stream_>>>(
+                            w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, L, w->out_dim, w->in_dim);
+                    } else if (strat == Q8GemmStrategy::TensorCore64x64) {
+                        dim3 grid((w->out_dim + 63) / 64, (L + 63) / 64);
+                        cuda_kernels_sm80::gemm_q8_0_q8_1_tc_64x64_sm80_kernel<<<grid, 256, 0, stream_>>>(
+                            w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, L, w->out_dim, w->in_dim);
+                    } else if (strat == Q8GemmStrategy::Dp4aSkinny32x16K64) {
+                        dim3 grid((w->out_dim + 31) / 32, (L + 15) / 16);
+                        cuda_kernels_sm61::gemm_q8_0_q8_1_dp4a_32x16_k64_sm61_kernel<<<grid, 128, 0, stream_>>>(
+                            w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, L, w->out_dim, w->in_dim);
+                    } else if (strat == Q8GemmStrategy::Dp4aTile64x64) {
                         dim3 grid((w->out_dim + 63) / 64, (L + 63) / 64);
                         cuda_kernels_sm61::gemm_q8_0_q8_1_dp4a_64x64_sm61_kernel<<<grid, 256, 0, stream_>>>(
                             w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, L, w->out_dim, w->in_dim);

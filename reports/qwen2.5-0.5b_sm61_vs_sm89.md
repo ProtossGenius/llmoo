@@ -13,12 +13,12 @@
 
 ## 2. 单请求基准对照 (`bench_llmoo`, `runs=5`)
 
-| 场景 | GTX 1060 `llmoo-CUDA` (`c5f0082`) | GTX 1060 `llama.cpp` | NVIDIA L4 `llmoo-CUDA` (当前基线) | NVIDIA L4 `llama.cpp` |
+| 场景 | GTX 1060 `llmoo-CUDA` (`c5f0082`) | GTX 1060 `llama.cpp` | NVIDIA L4 `llmoo-CUDA` (当前基线) | NVIDIA L4 `llama.cpp` (`fa=1`) |
 | --- | --- | --- | --- | --- |
-| `pp128` | 6,820.14 tok/s (18.77 ms) | — | **15,369.75 tok/s** (8.33 ms) | 待补 |
-| `pp512` | 6,569.31 tok/s (77.94 ms) | 5,159.87 tok/s | **27,014.93 tok/s** (18.95 ms) | 待补 |
-| `tg64` | 228.53 tok/s (280.05 ms) | 176.67 tok/s | **344.10 tok/s** (185.99 ms) | 待补 |
-| `tg128` | 214.22 tok/s (597.51 ms) | — | **311.94 tok/s** (410.34 ms) | 待补 |
+| `pp128` | 6,820.14 tok/s (18.77 ms) | — | 15,369.75 tok/s (8.33 ms) | 15,537.15 tok/s |
+| `pp512` | 6,569.31 tok/s (77.94 ms) | 5,159.87 tok/s | 27,014.93 tok/s (18.95 ms) | **31,897.01 tok/s** |
+| `tg64` | 228.53 tok/s (280.05 ms) | 176.67 tok/s | 344.10 tok/s (185.99 ms) | **356.64 tok/s** |
+| `tg128` | 214.22 tok/s (597.51 ms) | — | 311.94 tok/s (410.34 ms) | **356.64 tok/s** |
 
 ## 3. Shared-Prefix 多请求基准对照 (`P=512, G=64`)
 
