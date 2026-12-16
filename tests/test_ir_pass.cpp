@@ -411,6 +411,134 @@ static void test_target_capabilities_and_fusion_pass() {
                 compiled.ir.ops.size(), compiled.exec_plan.size(), n_qkv, n_gu, n_rc, n_rn);
 }
 
+static void test_vision_and_gemma4_ir_and_geglu_fusion() {
+    llmoo::TargetCapabilities caps;
+    caps.target_name        = "CUDA(sm_61+vision+gemma4)";
+    caps.supported_ops_mask = 0;
+    caps.allow_op(llmoo::OpType::EMBEDDING);
+    caps.allow_op(llmoo::OpType::RMS_NORM);
+    caps.allow_op(llmoo::OpType::LAYER_NORM);
+    caps.allow_op(llmoo::OpType::LINEAR);
+    caps.allow_op(llmoo::OpType::ROPE_NEOX);
+    caps.allow_op(llmoo::OpType::CACHE_APPEND);
+    caps.allow_op(llmoo::OpType::CACHE_RING);
+    caps.allow_op(llmoo::OpType::GQA_ATTENTION);
+    caps.allow_op(llmoo::OpType::BIDIR_ATTENTION);
+    caps.allow_op(llmoo::OpType::SLICE_QKV);
+    caps.allow_op(llmoo::OpType::SPATIAL_MERGE);
+    caps.allow_op(llmoo::OpType::LOGIT_SOFTCAP);
+    caps.allow_op(llmoo::OpType::SWIGLU);
+    caps.allow_op(llmoo::OpType::GEGLU);
+    caps.allow_op(llmoo::OpType::GELU);
+    caps.allow_op(llmoo::OpType::RESIDUAL_ADD);
+    caps.fuse_qkv            = true;
+    caps.fuse_gate_up_swiglu = true;
+    caps.fuse_gate_up_geglu  = true;
+    caps.fuse_rope_cache     = true;
+    caps.fuse_residual_norm  = true;
+
+    // 1. 验证 Gemma 4 IR 编译与 FusedGateUpGeGLU + CACHE_RING + LOGIT_SOFTCAP
+    llmoo::ModelConfig gcfg;
+    gcfg.arch      = "gemma4";
+    gcfg.n_embd    = 1536;
+    gcfg.n_ff      = 6144;
+    gcfg.n_layer   = 6;
+    gcfg.n_head    = 8;
+    gcfg.n_head_kv = 1;
+    gcfg.head_dim  = 256;
+    gcfg.n_vocab   = 262144;
+    gcfg.n_ctx     = 1024;
+
+    llmoo::TensorShapeMap g4_shapes;
+    g4_shapes["token_embd.weight"]  = {{1536, 262144}};
+    g4_shapes["output_norm.weight"] = {{1536}};
+    g4_shapes["output.weight"]      = {{1536, 262144}};
+    for (int l = 0; l < gcfg.n_layer; ++l) {
+        auto L = [&](const char* s) { return llmoo::GraphBuilder::layer_name(l, s); };
+        g4_shapes[L("attn_norm.weight")]           = {{1536}};
+        g4_shapes[L("attn_q.weight")]              = {{1536, 2048}};
+        g4_shapes[L("attn_k.weight")]              = {{1536, 256}};
+        g4_shapes[L("attn_v.weight")]              = {{1536, 256}};
+        g4_shapes[L("attn_q_norm.weight")]         = {{256}};
+        g4_shapes[L("attn_k_norm.weight")]         = {{256}};
+        g4_shapes[L("attn_output.weight")]         = {{2048, 1536}};
+        g4_shapes[L("post_attention_norm.weight")] = {{1536}};
+        g4_shapes[L("ffn_norm.weight")]            = {{1536}};
+        g4_shapes[L("ffn_gate.weight")]            = {{1536, 6144}};
+        g4_shapes[L("ffn_up.weight")]              = {{1536, 6144}};
+        g4_shapes[L("ffn_down.weight")]            = {{6144, 1536}};
+        g4_shapes[L("post_ffw_norm.weight")]       = {{1536}};
+    }
+
+    llmoo::ModelIR g4_ir;
+    LLMOO_CHECK(llmoo::ArchRegistry::instance().build("gemma4", gcfg, g4_ir));
+    llmoo::CompiledIR g4_compiled;
+    std::string err;
+    if (!llmoo::compile_ir(g4_ir, gcfg, g4_shapes, caps, g4_compiled, &err)) {
+        std::fprintf(stderr, "[DEBUG] gemma4 compile_ir failed: %s\n", err.c_str());
+    }
+    LLMOO_CHECK(err.empty());
+
+    int n_geglu = 0, n_ring = 0, n_softcap = 0;
+    for (const auto& st : g4_compiled.exec_plan) {
+        if (st.kind == llmoo::FusedStepKind::FusedGateUpGeGLU) ++n_geglu;
+    }
+    for (const auto& op : g4_compiled.ir.ops) {
+        if (op.op == llmoo::OpType::CACHE_RING)    ++n_ring;
+        if (op.op == llmoo::OpType::LOGIT_SOFTCAP) ++n_softcap;
+    }
+    LLMOO_CHECK(n_geglu == gcfg.n_layer);
+    LLMOO_CHECK(n_ring > 0);
+    LLMOO_CHECK(n_softcap == 1);
+    LLMOO_CHECK(g4_compiled.exec_plan.size() < g4_compiled.ir.ops.size());
+
+    // 2. 验证 Qwen Vision IR 编译与缺少 BIDIR_ATTENTION 时的编译期拦截
+    llmoo::ModelConfig vcfg;
+    vcfg.arch     = "qwen_vision";
+    vcfg.n_embd   = 1152;
+    vcfg.n_ff     = 4304;
+    vcfg.n_layer  = 2;
+    vcfg.n_head   = 16;
+    vcfg.head_dim = 72;
+    vcfg.n_vocab  = 2048;
+    vcfg.n_ctx    = 256;
+
+    llmoo::TensorShapeMap vis_shapes;
+    vis_shapes["patch_embd.weight"]   = {{1152, 1152}};
+    vis_shapes["v.patch_embd.weight"] = {{1152, 1152}};
+    vis_shapes["v.post_ln.weight"]    = {{1152}};
+    vis_shapes["mm.0.weight"]         = {{4608, 4608}};
+    vis_shapes["mm.2.weight"]         = {{4608, 2048}};
+    for (int l = 0; l < vcfg.n_layer; ++l) {
+        const std::string p = "v.blk." + std::to_string(l) + ".";
+        vis_shapes[p + "ln1.weight"]      = {{1152}};
+        vis_shapes[p + "attn_qkv.weight"] = {{1152, 3456}};
+        vis_shapes[p + "attn_out.weight"] = {{1152, 1152}};
+        vis_shapes[p + "ln2.weight"]      = {{1152}};
+        vis_shapes[p + "ffn_up.weight"]   = {{1152, 4304}};
+        vis_shapes[p + "ffn_down.weight"] = {{4304, 1152}};
+    }
+
+    llmoo::ModelIR vis_ir;
+    LLMOO_CHECK(llmoo::ArchRegistry::instance().build("qwen_vision", vcfg, vis_ir));
+    llmoo::CompiledIR vis_compiled;
+    err.clear();
+    if (!llmoo::compile_ir(vis_ir, vcfg, vis_shapes, caps, vis_compiled, &err)) {
+        std::fprintf(stderr, "[DEBUG] qwen_vision compile_ir failed: %s\n", err.c_str());
+    }
+    LLMOO_CHECK(err.empty());
+
+    llmoo::TargetCapabilities no_bidir = caps;
+    no_bidir.supported_ops_mask &= ~(1ULL << static_cast<int>(llmoo::OpType::BIDIR_ATTENTION));
+    llmoo::CompiledIR vis_bad;
+    err.clear();
+    LLMOO_CHECK(!llmoo::compile_ir(vis_ir, vcfg, vis_shapes, no_bidir, vis_bad, &err));
+    LLMOO_CHECK(err.find("does not support op") != std::string::npos);
+
+    std::printf("[PASS] test_vision_and_gemma4_ir_and_geglu_fusion (gemma4 ops %zu -> %zu steps, FusedGeGLU=%d, ring=%d; vision ops %zu)\n",
+                g4_compiled.ir.ops.size(), g4_compiled.exec_plan.size(), n_geglu, n_ring, vis_compiled.ir.ops.size());
+}
+
 int main() {
     test_qwen2_kv_cache_resolution();
     test_generic_non_kv_caches();
@@ -418,6 +546,7 @@ int main() {
     test_qwen4_moe_ir_and_tiktoken();
     test_shared_prefix_ir_compilation();
     test_target_capabilities_and_fusion_pass();
+    test_vision_and_gemma4_ir_and_geglu_fusion();
     std::printf("All IR pass tests passed!\n");
     return 0;
 }

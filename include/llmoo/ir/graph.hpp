@@ -52,6 +52,12 @@ struct GatedDeltaDesc  { std::string prefix; std::string conv_cache; std::string
 struct QsaAttnDesc     { std::string prefix; std::string k_cache; std::string v_cache; std::string idx_k_cache; };
 struct SparseMoeDesc   { std::string prefix; };
 struct CascadeGqaDesc  { std::string prefix_k_cache; std::string prefix_v_cache; std::string suffix_k_slot; std::string suffix_v_slot; };
+struct GegluDesc       { std::string gate_slot; };
+struct LayerNormDesc   { std::string weight; std::string bias; };
+struct SliceQkvDesc    { std::string k_slot; std::string v_slot; };
+struct SpatialMergeDesc {};
+struct BidirAttnDesc   { std::string k_slot; std::string v_slot; };
+struct LogitSoftcapDesc {};
 
 inline EmbeddingDesc   embedding(std::string w) { return {std::move(w)}; }
 inline RmsNormDesc     rmsnorm(std::string w) { return {std::move(w)}; }
@@ -100,6 +106,12 @@ inline CascadeGqaDesc  cascade_gqa_attention(const CachedVar& prefix_k_cache,
                                              const Slot&      suffix_v) {
     return {prefix_k_cache.name, prefix_v_cache.name, suffix_k.name, suffix_v.name};
 }
+inline GegluDesc        geglu(const Slot& gate) { return {gate.name}; }
+inline LayerNormDesc    layernorm(std::string w, std::string b = "") { return {std::move(w), std::move(b)}; }
+inline SliceQkvDesc     slice_qkv(const Slot& k_out, const Slot& v_out) { return {k_out.name, v_out.name}; }
+inline SpatialMergeDesc spatial_merge() { return {}; }
+inline BidirAttnDesc    bidir_attention(const Slot& k, const Slot& v) { return {k.name, v.name}; }
+inline LogitSoftcapDesc logit_softcap() { return {}; }
 
 // ============================================================================
 // GraphBuilder：声明式构图器
@@ -181,6 +193,36 @@ inline PendingOp<std::decay_t<Desc>> operator>>(const Slot& in, Desc&& desc) {
 
 inline Slot operator>>(const PendingOp<EmbeddingDesc>& p, const Slot& out) {
     p.in.graph->emit({OpType::EMBEDDING, -1, p.in.name, "", "", out.name, p.desc.weight, "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<GegluDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::GEGLU, -1, p.desc.gate_slot, p.in.name, "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<LayerNormDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::LAYER_NORM, -1, p.in.name, "", "", out.name, p.desc.weight, p.desc.bias, "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<SliceQkvDesc>& p, const Slot& q_out) {
+    p.in.graph->emit({OpType::SLICE_QKV, -1, p.in.name, "", "", q_out.name, "", p.desc.v_slot, p.desc.k_slot, {}});
+    return q_out;
+}
+
+inline Slot operator>>(const PendingOp<SpatialMergeDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::SPATIAL_MERGE, -1, p.in.name, "", "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<BidirAttnDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::BIDIR_ATTENTION, -1, p.in.name, p.desc.k_slot, p.desc.v_slot, out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<LogitSoftcapDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::LOGIT_SOFTCAP, -1, p.in.name, "", "", out.name, "", "", "", {}});
     return out;
 }
 

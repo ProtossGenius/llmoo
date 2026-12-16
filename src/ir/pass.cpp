@@ -120,6 +120,27 @@ void build_fused_exec_plan(CompiledIR&               compiled,
             }
         }
 
+        // 2b. FusedGateUpGeGLU: LINEAR(gate) + LINEAR(up) + GEGLU(gate, up)，校验量化兼容
+        if (caps.fuse_gate_up_geglu && i + 2 < n && !crosses_slice(i, i + 3)) {
+            const auto& g = ops[static_cast<size_t>(i)];
+            const auto& u = ops[static_cast<size_t>(i + 1)];
+            const auto& s = ops[static_cast<size_t>(i + 2)];
+            if (g.op == OpType::LINEAR && u.op == OpType::LINEAR && s.op == OpType::GEGLU &&
+                g.layer_idx == u.layer_idx && u.layer_idx == s.layer_idx &&
+                !g.in0.empty() && g.in0 == u.in0 &&
+                g.out != g.in0 && u.out != g.in0 && g.out != u.out &&
+                s.in0 == g.out && s.in1 == u.out) {
+                const DType dg = lookup_weight_dtype(g.weight);
+                const DType du = lookup_weight_dtype(u.weight);
+                if (caps.can_fuse_quant(dg, du)) {
+                    const DType fused_dt = (dg == du) ? dg : DType::UNKNOWN;
+                    compiled.exec_plan.push_back({FusedStepKind::FusedGateUpGeGLU, i, i + 3, fused_dt});
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+
         // 3. FusedRopeCache: ROPE_NEOX + CACHE_APPEND
         if (caps.fuse_rope_cache && i + 1 < n && !crosses_slice(i, i + 2)) {
             const auto& r = ops[static_cast<size_t>(i)];
@@ -248,19 +269,40 @@ bool compile_ir(const ModelIR&            ir,
                 break;
             }
             case OpType::RMS_NORM:
+            case OpType::LAYER_NORM:
             case OpType::ROPE_NEOX:
             case OpType::RELU:
             case OpType::GELU:
             case OpType::SILU:
             case OpType::SWIGLU:
+            case OpType::GEGLU:
             case OpType::GQA_ATTENTION:
+            case OpType::BIDIR_ATTENTION:
             case OpType::CASCADE_GQA_ATTENTION:
+            case OpType::LOGIT_SOFTCAP:
             case OpType::RESIDUAL_ADD:
             case OpType::HC_INJECT:
             case OpType::SPARSE_MOE: {
                 auto it = slot_dims.find(node.in0);
                 if (it != slot_dims.end()) {
                     slot_dims[node.out] = it->second;
+                }
+                break;
+            }
+            case OpType::SLICE_QKV: {
+                auto it = slot_dims.find(node.in0);
+                if (it != slot_dims.end()) {
+                    const int d = it->second / 3;
+                    slot_dims[node.out] = d;
+                    if (!node.out2.empty()) slot_dims[node.out2] = d;
+                    if (!node.bias.empty()) slot_dims[node.bias] = d;
+                }
+                break;
+            }
+            case OpType::SPATIAL_MERGE: {
+                auto it = slot_dims.find(node.in0);
+                if (it != slot_dims.end()) {
+                    slot_dims[node.out] = it->second * 4;
                 }
                 break;
             }

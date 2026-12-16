@@ -20,6 +20,7 @@ struct TargetCapabilities {
     bool        supports_cuda_graph  = false;
     bool        fuse_qkv             = false;
     bool        fuse_gate_up_swiglu  = false;
+    bool        fuse_gate_up_geglu   = false;
     bool        fuse_residual_norm       = false;
     bool        fuse_rope_cache          = false;
     bool        allow_mixed_quant_fusion = false; // 若为 false，仅当参与融合的权重具有相同量化格式时才合并
@@ -52,6 +53,7 @@ enum class FusedStepKind : uint8_t {
     SingleOp,          // 执行 ir.ops[op_begin]
     FusedQKV,          // 共享同一 in0 的 3 路 LINEAR (q, k, v): [op_begin, op_begin + 3)
     FusedGateUpSwiGLU, // LINEAR(gate) + LINEAR(up) + SWIGLU: [op_begin, op_begin + 3)
+    FusedGateUpGeGLU,  // LINEAR(gate) + LINEAR(up) + GEGLU:  [op_begin, op_begin + 3)
     FusedRopeCache,    // ROPE_NEOX + CACHE_APPEND: [op_begin, op_begin + 2)
     FusedResidualNorm, // RESIDUAL_ADD + RMS_NORM: [op_begin, op_begin + 2)
 };

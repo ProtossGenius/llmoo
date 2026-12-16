@@ -18,7 +18,13 @@ namespace llmoo {
     X(CACHE_RING)        \
     X(CACHE_SET)         \
     X(GQA_ATTENTION)     \
+    X(BIDIR_ATTENTION)   \
     X(SWIGLU)            \
+    X(GEGLU)             \
+    X(LAYER_NORM)        \
+    X(SLICE_QKV)         \
+    X(SPATIAL_MERGE)     \
+    X(LOGIT_SOFTCAP)     \
     X(RELU)              \
     X(GELU)              \
     X(SILU)              \

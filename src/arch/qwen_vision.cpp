@@ -39,15 +39,16 @@ ModelIR build_qwen_vision(const ModelConfig& cfg) {
     g.for_each_layer(n_layer, [&](int l) {
         const std::string vp = "v.blk." + std::to_string(l) + ".";
 
-        x   >> rmsnorm(vp + "ln1.weight")                           >> xb;
+        x   >> layernorm(vp + "ln1.weight", vp + "ln1.bias")        >> xb;
         xb  >> linear(vp + "attn_qkv.weight", vp + "attn_qkv.bias") >> qkv;
-        qkv >> rope_neox()                                          >> q;
-        qkv >> rope_neox()                                          >> k;
-        qkv >> gqa_attention(k, v)                                  >> xb;
+        qkv >> slice_qkv(k, v)                                      >> q;
+        q   >> rope_neox()                                          >> q;
+        k   >> rope_neox()                                          >> k;
+        q   >> bidir_attention(k, v)                                >> xb;
         xb  >> linear(vp + "attn_out.weight", vp + "attn_out.bias") >> xb;
         xb  >> residual_add(x);
 
-        x   >> rmsnorm(vp + "ln2.weight")                           >> xb;
+        x   >> layernorm(vp + "ln2.weight", vp + "ln2.bias")        >> xb;
         xb  >> linear(vp + "ffn_up.weight", vp + "ffn_up.bias")     >> ff;
         ff  >> gelu()                                               >> ff;
         ff  >> linear(vp + "ffn_down.weight", vp + "ffn_down.bias") >> xb;
@@ -55,7 +56,8 @@ ModelIR build_qwen_vision(const ModelConfig& cfg) {
     });
 
     // Qwen3-VL / Qwen4 2x2 Spatial Merger -> 投影至语言模型隐空间 (2048)
-    x  >> rmsnorm("post_ln.weight")                     >> xb;
+    x  >> layernorm("post_ln.weight", "post_ln.bias")   >> xb;
+    xb >> spatial_merge()                               >> xb;
     xb >> linear("mm.0.weight", "mm.0.bias")            >> ff;
     ff >> gelu()                                        >> ff;
     ff >> linear("mm.2.weight", "mm.2.bias")            >> g.logits;

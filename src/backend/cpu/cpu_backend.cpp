@@ -276,6 +276,12 @@ public:
     void op_CACHE_SET(const OpNode&, ExecCtx&) {}
     void op_GQA_ATTENTION(const OpNode&, ExecCtx&) {}
     void op_SWIGLU(const OpNode&, ExecCtx&) {}
+    void op_GEGLU(const OpNode&, ExecCtx&) {}
+    void op_LAYER_NORM(const OpNode&, ExecCtx&) {}
+    void op_SLICE_QKV(const OpNode&, ExecCtx&) {}
+    void op_SPATIAL_MERGE(const OpNode&, ExecCtx&) {}
+    void op_BIDIR_ATTENTION(const OpNode&, ExecCtx&) {}
+    void op_LOGIT_SOFTCAP(const OpNode&, ExecCtx&) {}
     void op_HC_EXPAND(const OpNode&, ExecCtx&) {}
     void op_HC_PRE_MIX(const OpNode&, ExecCtx&) {}
     void op_HC_INJECT(const OpNode&, ExecCtx&) {}

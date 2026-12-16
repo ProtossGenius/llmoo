@@ -64,8 +64,8 @@ ModelIR build_gemma4(const ModelConfig& cfg) {
 
         x   >> rmsnorm(L("ffn_norm.weight"))     >> xb;
         xb  >> linear(L("ffn_gate.weight"))      >> hb;
-        hb  >> gelu()                            >> hb;
         xb  >> linear(L("ffn_up.weight"))        >> hb2;
+        hb2 >> geglu(hb)                         >> hb;
         hb  >> linear(L("ffn_down.weight"))      >> xb;
         xb  >> rmsnorm(L("post_ffw_norm.weight")) >> xb;
         xb  >> residual_add(x);
@@ -73,6 +73,7 @@ ModelIR build_gemma4(const ModelConfig& cfg) {
 
     x >> rmsnorm("output_norm.weight") >> x;
     x >> linear("output.weight")       >> g.logits;
+    g.logits >> logit_softcap()        >> g.logits;
 
     return g.build();
 }
