@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llmoo/ir/ops.hpp"
+#include <array>
 #include <functional>
 #include <string>
 #include <type_traits>
@@ -207,7 +208,9 @@ inline Slot operator>>(const PendingOp<LayerNormDesc>& p, const Slot& out) {
 }
 
 inline Slot operator>>(const PendingOp<SliceQkvDesc>& p, const Slot& q_out) {
-    p.in.graph->emit({OpType::SLICE_QKV, -1, p.in.name, "", "", q_out.name, "", p.desc.v_slot, p.desc.k_slot, {}});
+    OpNode n{OpType::SLICE_QKV, -1, p.in.name, "", "", q_out.name, "", p.desc.v_slot, p.desc.k_slot, {}};
+    n.extra_outs = {p.desc.k_slot, p.desc.v_slot};
+    p.in.graph->emit(std::move(n));
     return q_out;
 }
 
@@ -355,6 +358,155 @@ inline Slot operator>>(const PendingOp<Desc1>& prev, const HcInjectDesc& desc) {
     Slot tmp = prev.in.graph->temp_var();
     prev >> tmp;
     return tmp >> desc;
+}
+
+// ============================================================================
+// IR v2 Clean SSA 函数式构造 API
+// 每个算子产出唯一不可变 SSA Slot，彻底隔离异构层形状；物理显存复用交由
+// compile_ir 的 Liveness Buffer Aliasing Pass 自动完成。
+// ============================================================================
+inline Slot ssa_embedding(const Slot& tokens, std::string w) {
+    Slot out = tokens.graph->temp_var();
+    tokens.graph->emit({OpType::EMBEDDING, -1, tokens.name, "", "", out.name, std::move(w), "", "", {}});
+    return out;
+}
+
+inline Slot ssa_rmsnorm(const Slot& x, std::string w, OpAttr attr = {}) {
+    Slot out = x.graph->temp_var();
+    OpNode n{OpType::RMS_NORM, -1, x.name, "", "", out.name, std::move(w), "", "", {}};
+    n.attr = attr;
+    x.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot ssa_layernorm(const Slot& x, std::string w, std::string b = "", OpAttr attr = {}) {
+    Slot out = x.graph->temp_var();
+    OpNode n{OpType::LAYER_NORM, -1, x.name, "", "", out.name, std::move(w), std::move(b), "", {}};
+    n.attr = attr;
+    x.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot ssa_linear(const Slot& x, std::string w, std::string b = "") {
+    Slot out = x.graph->temp_var();
+    x.graph->emit({OpType::LINEAR, -1, x.name, "", "", out.name, std::move(w), std::move(b), "", {}});
+    return out;
+}
+
+inline Slot ssa_rope_neox(const Slot& x, OpAttr attr = {}) {
+    Slot out = x.graph->temp_var();
+    OpNode n{OpType::ROPE_NEOX, -1, x.name, "", "", out.name, "", "", "", {}};
+    n.attr = attr;
+    x.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot ssa_cache_append(const Slot& x, const CachedVar& c) {
+    Slot out = x.graph->temp_var();
+    x.graph->emit({OpType::CACHE_APPEND, -1, x.name, "", "", out.name, c.name, "", "", {}});
+    return out;
+}
+
+inline Slot ssa_cache_ring(const Slot& x, const CachedVar& c, int ring_len = 0) {
+    Slot out = x.graph->temp_var();
+    OpNode n{OpType::CACHE_RING, -1, x.name, "", "", out.name, c.name, "", "", {}};
+    n.attr.ring_len = ring_len;
+    x.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot ssa_gqa_attention(const Slot& q, const Slot& k_all, const Slot& v_all, OpAttr attr = {}) {
+    Slot out = q.graph->temp_var();
+    OpNode n{OpType::GQA_ATTENTION, -1, q.name, k_all.name, v_all.name, out.name, "", "", "", {}};
+    n.attr = attr;
+    q.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot ssa_bidir_attention(const Slot& q, const Slot& k, const Slot& v, OpAttr attr = {}) {
+    Slot out = q.graph->temp_var();
+    OpNode n{OpType::BIDIR_ATTENTION, -1, q.name, k.name, v.name, out.name, "", "", "", {}};
+    n.attr = attr;
+    q.graph->emit(std::move(n));
+    return out;
+}
+
+inline std::array<Slot, 3> ssa_slice_qkv(const Slot& qkv) {
+    Slot q = qkv.graph->temp_var();
+    Slot k = qkv.graph->temp_var();
+    Slot v = qkv.graph->temp_var();
+    OpNode n{OpType::SLICE_QKV, -1, qkv.name, "", "", q.name, "", v.name, k.name, {}};
+    n.extra_outs = {k.name, v.name};
+    qkv.graph->emit(std::move(n));
+    return {q, k, v};
+}
+
+inline Slot ssa_geglu(const Slot& gate, const Slot& up) {
+    Slot out = gate.graph->temp_var();
+    gate.graph->emit({OpType::GEGLU, -1, gate.name, up.name, "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot ssa_swiglu(const Slot& gate, const Slot& up) {
+    Slot out = gate.graph->temp_var();
+    gate.graph->emit({OpType::SWIGLU, -1, gate.name, up.name, "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot ssa_gelu(const Slot& x) {
+    Slot out = x.graph->temp_var();
+    x.graph->emit({OpType::GELU, -1, x.name, "", "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot ssa_spatial_merge(const Slot& x) {
+    Slot out = x.graph->temp_var();
+    x.graph->emit({OpType::SPATIAL_MERGE, -1, x.name, "", "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot ssa_logit_softcap(const Slot& x, float cap, const Slot* explicit_out = nullptr) {
+    Slot out = explicit_out ? *explicit_out : x.graph->temp_var();
+    OpNode n{OpType::LOGIT_SOFTCAP, -1, x.name, "", "", out.name, "", "", "", {}};
+    n.attr.softcap = cap;
+    x.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot ssa_ew_mul(const Slot& a, const Slot& b) {
+    Slot out = a.graph->temp_var();
+    a.graph->emit({OpType::EW_MUL, -1, a.name, b.name, "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot ssa_ew_add(const Slot& a, const Slot& b) {
+    Slot out = a.graph->temp_var();
+    a.graph->emit({OpType::EW_ADD, -1, a.name, b.name, "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot ssa_scale(const Slot& x, float factor) {
+    Slot out = x.graph->temp_var();
+    OpNode n{OpType::SCALE, -1, x.name, "", "", out.name, "", "", "", {}};
+    n.attr.scale = factor;
+    x.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot ssa_scale_weight(const Slot& x, std::string weight_scalar) {
+    Slot out = x.graph->temp_var();
+    OpNode n{OpType::SCALE, -1, x.name, "", "", out.name, std::move(weight_scalar), "", "", {}};
+    x.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot ssa_slice_feat(const Slot& x, int offset, int len) {
+    Slot out = x.graph->temp_var();
+    OpNode n{OpType::SLICE, -1, x.name, "", "", out.name, "", "", "", {}};
+    n.attr.slice_offset = offset;
+    n.attr.slice_len    = len;
+    x.graph->emit(std::move(n));
+    return out;
 }
 
 } // namespace llmoo

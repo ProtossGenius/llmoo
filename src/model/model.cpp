@@ -29,7 +29,7 @@ bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
     ModelIR ir;
     if (!custom_ir.ops.empty()) {
         ir = custom_ir;
-    } else if (!ArchRegistry::instance().build(cfg_.arch, cfg_, ir)) {
+    } else if (!ArchRegistry::instance().build(cfg_.arch, cfg_, weight_shapes_, ir)) {
         std::fprintf(stderr, "[llmoo] Unregistered arch '%s' and no custom IR provided\n", cfg_.arch.c_str());
         return false;
     }

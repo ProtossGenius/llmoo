@@ -663,6 +663,10 @@ public:
     void op_SPATIAL_MERGE(const OpNode& node, ExecCtx& c) { c.slots[node.out] = c.slots[node.in0]; }
     void op_BIDIR_ATTENTION(const OpNode& node, ExecCtx& c) { c.slots[node.out] = c.slots[node.in0]; }
     void op_LOGIT_SOFTCAP(const OpNode& node, ExecCtx& c) { c.slots[node.out] = c.slots[node.in0]; }
+    void op_EW_MUL(const OpNode& node, ExecCtx& c) { c.slots[node.out] = c.slots[node.in0]; }
+    void op_EW_ADD(const OpNode& node, ExecCtx& c) { c.slots[node.out] = c.slots[node.in0]; }
+    void op_SCALE(const OpNode& node, ExecCtx& c) { c.slots[node.out] = c.slots[node.in0]; }
+    void op_SLICE(const OpNode& node, ExecCtx& c) { c.slots[node.out] = c.slots[node.in0]; }
 
     void op_RELU(const OpNode& node, ExecCtx& c) {
         c.slots[node.out] = ggml_relu(c.ctx, c.slots[node.in0]);

@@ -78,11 +78,32 @@ struct ResolvedCacheSpec {
     size_t      total_bytes   = 0;
 };
 
+// IR v2：每条 Op 实例在编译期解析并校验后的精确静态形状与运行参数（后端零猜测）
+struct OpShapeInfo {
+    int              in0_dim    = 0;
+    int              in1_dim    = 0;
+    int              in2_dim    = 0;
+    int              out_dim    = 0;
+    std::vector<int> extra_out_dims;
+    int              n_head     = 0;
+    int              n_head_kv  = 0;
+    int              head_dim   = 0;
+    int              ring_len   = 0;
+    float            rope_base  = 0.0f;
+    float            eps        = 0.0f;
+    float            softcap    = 0.0f;
+    float            scale      = 0.0f;
+};
+
 struct CompiledIR {
     ModelIR                                          ir;
     std::vector<ResolvedCacheSpec>                   caches;
     std::unordered_map<std::string, size_t>          cache_index;
     std::unordered_map<std::string, int>             slot_feature_dims;
+    std::vector<OpShapeInfo>                         op_shapes;                   // 与 ir.ops 1-to-1 对应
+    std::unordered_map<std::string, int>             slot_to_phys_buf;            // Liveness 区间着色后的物理显存池 ID
+    std::vector<int>                                 phys_buf_dims;               // 每个物理显存池的最大特征维
+    size_t                                           total_phys_buf_elems_per_tok = 0;
     size_t                                           total_cache_bytes = 0;
 
     // 自动优化点：在 Prefill（n_tokens > 1）仅需要最后一个 token 的 logits 时，

@@ -1,4 +1,4 @@
-// FILE_PATH: src/arch/qwen_vision.cpp
+// FILE_PATH: /home/fakename/workspace/llmoo/src/arch/qwen_vision.cpp
 #include "llmoo/ir/graph.hpp"
 #include "llmoo/ir/registry.hpp"
 #include <string>
@@ -7,66 +7,66 @@ namespace llmoo {
 namespace {
 
 // ============================================================================
-// Qwen 视觉/视频编码器声明式架构 (Qwen3-VL / Qwen4-35B-A3B mmproj-f16)
-//
-// 对应 GGUF (general.architecture = clip, clip.projector_type = qwen3vl_merger):
-// - Patch Embed (视频时序 t=2 + 空间 16x16): patch_embd.weight -> 1152 维
-// - 27 层 ViT Encoder (head_count=16, head_dim=72, ffn=4304, GELU):
-//     v.blk.<i>.ln1 / attn_qkv (fused 3456) / attn_out / ln2 / ffn_up / ffn_down
-// - 2x2 Spatial Merger -> LLM 空间 (4608 -> 2048):
-//     mm.0.weight / mm.2.weight (+ deepstack_merger)
-//
-// 注：当前 IR 声明已完整表达编码器拓扑；若需在 CUDA/CPU 上端到端执行像素/视频帧，
-//     后端尚需补齐 4 个视觉原语：PATCH_EMBED_3D、LAYER_NORM(带均值/bias)、
-//     ROPE_2D + 双向 SELF_ATTENTION、SPATIAL_MERGE(2x2 拼接)。
+// Qwen 视觉/视频编码器 IR v2 SSA 架构定义 (Qwen3-VL / Qwen4-35B-A3B mmproj-f16)
 // ============================================================================
-ModelIR build_qwen_vision(const ModelConfig& cfg) {
+ModelIR build_qwen_vision(const ModelConfig& cfg, const TensorShapeMap& weight_shapes) {
     GraphBuilder g(cfg.arch.empty() ? "qwen_vision" : cfg.arch);
 
-    const int n_layer = (cfg.n_layer > 0) ? cfg.n_layer : 27;
+    const int n_layer  = (cfg.n_layer > 0) ? cfg.n_layer : 27;
+    const int n_head   = (cfg.n_head > 0) ? cfg.n_head : 16;
+    const int head_dim = (cfg.head_dim > 0) ? cfg.head_dim : 72;
 
-    auto x   = g.var("x");
-    auto xb  = g.var("xb");
-    auto qkv = g.var("qkv");
-    auto q   = g.var("q");
-    auto k   = g.var("k");
-    auto v   = g.var("v");
-    auto ff  = g.var("ff");
+    const std::string patch_w = weight_shapes.count("v.patch_embd.weight") ? "v.patch_embd.weight" : "patch_embd.weight";
+    const std::string patch_b = weight_shapes.count("v.patch_embd.bias") ? "v.patch_embd.bias"
+                              : (weight_shapes.count("patch_embd.bias") ? "patch_embd.bias" : "");
+    const std::string post_ln_w = weight_shapes.count("v.post_ln.weight") ? "v.post_ln.weight" : "post_ln.weight";
+    const std::string post_ln_b = weight_shapes.count("v.post_ln.bias") ? "v.post_ln.bias"
+                                : (weight_shapes.count("post_ln.bias") ? "post_ln.bias" : "");
 
-    // 视频/图像 Patch 投影入口（对应 patch_embd.weight，当前以线性投影占位表达）
-    g.inputs >> linear("patch_embd.weight", "patch_embd.bias") >> x;
+    Slot x = ssa_linear(g.inputs, patch_w, patch_b);
+
+    OpAttr rope_attr;
+    rope_attr.n_head   = n_head;
+    rope_attr.head_dim = head_dim;
+
+    OpAttr bidir_attr;
+    bidir_attr.n_head   = n_head;
+    bidir_attr.head_dim = head_dim;
 
     g.for_each_layer(n_layer, [&](int l) {
         const std::string vp = "v.blk." + std::to_string(l) + ".";
 
-        x   >> layernorm(vp + "ln1.weight", vp + "ln1.bias")        >> xb;
-        xb  >> linear(vp + "attn_qkv.weight", vp + "attn_qkv.bias") >> qkv;
-        qkv >> slice_qkv(k, v)                                      >> q;
-        q   >> rope_neox()                                          >> q;
-        k   >> rope_neox()                                          >> k;
-        q   >> bidir_attention(k, v)                                >> xb;
-        xb  >> linear(vp + "attn_out.weight", vp + "attn_out.bias") >> xb;
-        xb  >> residual_add(x);
+        Slot h1 = ssa_layernorm(x, vp + "ln1.weight", vp + "ln1.bias");
+        Slot qkv = ssa_linear(h1, vp + "attn_qkv.weight", vp + "attn_qkv.bias");
+        auto qkv_parts = ssa_slice_qkv(qkv);
+        Slot q = ssa_rope_neox(qkv_parts[0], rope_attr);
+        Slot k = ssa_rope_neox(qkv_parts[1], rope_attr);
+        Slot v = qkv_parts[2];
 
-        x   >> layernorm(vp + "ln2.weight", vp + "ln2.bias")        >> xb;
-        xb  >> linear(vp + "ffn_up.weight", vp + "ffn_up.bias")     >> ff;
-        ff  >> gelu()                                               >> ff;
-        ff  >> linear(vp + "ffn_down.weight", vp + "ffn_down.bias") >> xb;
-        xb  >> residual_add(x);
+        Slot attn = ssa_bidir_attention(q, k, v, bidir_attr);
+        attn      = ssa_linear(attn, vp + "attn_out.weight", vp + "attn_out.bias");
+        x         = ssa_ew_add(x, attn);
+
+        Slot h2 = ssa_layernorm(x, vp + "ln2.weight", vp + "ln2.bias");
+        Slot ff = ssa_linear(h2, vp + "ffn_up.weight", vp + "ffn_up.bias");
+        ff      = ssa_gelu(ff);
+        ff      = ssa_linear(ff, vp + "ffn_down.weight", vp + "ffn_down.bias");
+        x       = ssa_ew_add(x, ff);
     });
 
-    // Qwen3-VL / Qwen4 2x2 Spatial Merger -> 投影至语言模型隐空间 (2048)
-    x  >> layernorm("post_ln.weight", "post_ln.bias")   >> xb;
-    xb >> spatial_merge()                               >> xb;
-    xb >> linear("mm.0.weight", "mm.0.bias")            >> ff;
-    ff >> gelu()                                        >> ff;
-    ff >> linear("mm.2.weight", "mm.2.bias")            >> g.logits;
+    Slot post   = ssa_layernorm(x, post_ln_w, post_ln_b);
+    Slot merged = ssa_spatial_merge(post);
+    Slot mm0    = ssa_gelu(ssa_linear(merged, "mm.0.weight", "mm.0.bias"));
+    Slot mm2    = ssa_linear(mm0, "mm.2.weight", "mm.2.bias");
+    // 兼容最终 logits 槽位命名
+    g.emit({OpType::SCALE, -1, mm2.name, "", "", g.logits.name, "", "", "", {}});
+    g.ir.ops.back().attr.scale = 1.0f;
 
     return g.build();
 }
 
-LLMOO_REGISTER_ARCH("qwen_vision", build_qwen_vision);
-LLMOO_REGISTER_ARCH("clip", build_qwen_vision);
+LLMOO_REGISTER_ARCH_WITH_SHAPES("qwen_vision", build_qwen_vision);
+LLMOO_REGISTER_ARCH_WITH_SHAPES("clip", build_qwen_vision);
 
 } // namespace
 } // namespace llmoo

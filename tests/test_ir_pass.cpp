@@ -431,6 +431,10 @@ static void test_vision_and_gemma4_ir_and_geglu_fusion() {
     caps.allow_op(llmoo::OpType::GEGLU);
     caps.allow_op(llmoo::OpType::GELU);
     caps.allow_op(llmoo::OpType::RESIDUAL_ADD);
+    caps.allow_op(llmoo::OpType::EW_MUL);
+    caps.allow_op(llmoo::OpType::EW_ADD);
+    caps.allow_op(llmoo::OpType::SCALE);
+    caps.allow_op(llmoo::OpType::SLICE);
     caps.fuse_qkv            = true;
     caps.fuse_gate_up_swiglu = true;
     caps.fuse_gate_up_geglu  = true;
@@ -471,7 +475,7 @@ static void test_vision_and_gemma4_ir_and_geglu_fusion() {
     }
 
     llmoo::ModelIR g4_ir;
-    LLMOO_CHECK(llmoo::ArchRegistry::instance().build("gemma4", gcfg, g4_ir));
+    LLMOO_CHECK(llmoo::ArchRegistry::instance().build("gemma4", gcfg, g4_shapes, g4_ir));
     llmoo::CompiledIR g4_compiled;
     std::string err;
     if (!llmoo::compile_ir(g4_ir, gcfg, g4_shapes, caps, g4_compiled, &err)) {
@@ -520,7 +524,7 @@ static void test_vision_and_gemma4_ir_and_geglu_fusion() {
     }
 
     llmoo::ModelIR vis_ir;
-    LLMOO_CHECK(llmoo::ArchRegistry::instance().build("qwen_vision", vcfg, vis_ir));
+    LLMOO_CHECK(llmoo::ArchRegistry::instance().build("qwen_vision", vcfg, vis_shapes, vis_ir));
     llmoo::CompiledIR vis_compiled;
     err.clear();
     if (!llmoo::compile_ir(vis_ir, vcfg, vis_shapes, caps, vis_compiled, &err)) {
@@ -539,6 +543,48 @@ static void test_vision_and_gemma4_ir_and_geglu_fusion() {
                 g4_compiled.ir.ops.size(), g4_compiled.exec_plan.size(), n_geglu, n_ring, vis_compiled.ir.ops.size());
 }
 
+static void test_ir_v2_ssa_liveness_and_validation() {
+    llmoo::ModelConfig cfg;
+    cfg.arch   = "test_v2";
+    cfg.n_embd = 64;
+    cfg.n_vocab = 128;
+    cfg.n_ctx   = 32;
+
+    llmoo::GraphBuilder g("test_v2");
+    llmoo::Slot x = llmoo::ssa_embedding(g.tokens, "tok.weight");
+    for (int i = 0; i < 6; ++i) {
+        llmoo::Slot h = llmoo::ssa_rmsnorm(x, "norm.weight");
+        llmoo::Slot y = llmoo::ssa_linear(h, "proj.weight");
+        x = llmoo::ssa_ew_add(x, y);
+    }
+    llmoo::ssa_logit_softcap(llmoo::ssa_linear(x, "head.weight"), 30.0f, &g.logits);
+
+    llmoo::TensorShapeMap shapes;
+    shapes["tok.weight"]  = {{64, 128}};
+    shapes["norm.weight"] = {{64}};
+    shapes["proj.weight"] = {{64, 64}};
+    shapes["head.weight"] = {{64, 128}};
+
+    llmoo::CompiledIR compiled;
+    std::string err;
+    LLMOO_CHECK(llmoo::compile_ir(g.build(), cfg, shapes, compiled, &err));
+    LLMOO_CHECK(err.empty());
+    LLMOO_CHECK(compiled.op_shapes.size() == compiled.ir.ops.size());
+    LLMOO_CHECK(!compiled.phys_buf_dims.empty());
+    LLMOO_CHECK(compiled.phys_buf_dims.size() < compiled.slot_feature_dims.size());
+
+    // 编译期拦截维度错配
+    llmoo::TensorShapeMap bad_shapes = shapes;
+    bad_shapes["proj.weight"] = {{32, 64}};
+    llmoo::CompiledIR bad_compiled;
+    err.clear();
+    LLMOO_CHECK(!llmoo::compile_ir(g.build(), cfg, bad_shapes, bad_compiled, &err));
+    LLMOO_CHECK(err.find("mismatch") != std::string::npos);
+
+    std::printf("[PASS] test_ir_v2_ssa_liveness_and_validation (slots=%zu -> phys_bufs=%zu)\n",
+                compiled.slot_feature_dims.size(), compiled.phys_buf_dims.size());
+}
+
 int main() {
     test_qwen2_kv_cache_resolution();
     test_generic_non_kv_caches();
@@ -547,6 +593,7 @@ int main() {
     test_shared_prefix_ir_compilation();
     test_target_capabilities_and_fusion_pass();
     test_vision_and_gemma4_ir_and_geglu_fusion();
+    test_ir_v2_ssa_liveness_and_validation();
     std::printf("All IR pass tests passed!\n");
     return 0;
 }

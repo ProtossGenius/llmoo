@@ -282,6 +282,10 @@ public:
     void op_SPATIAL_MERGE(const OpNode&, ExecCtx&) {}
     void op_BIDIR_ATTENTION(const OpNode&, ExecCtx&) {}
     void op_LOGIT_SOFTCAP(const OpNode&, ExecCtx&) {}
+    void op_EW_MUL(const OpNode&, ExecCtx&) {}
+    void op_EW_ADD(const OpNode&, ExecCtx&) {}
+    void op_SCALE(const OpNode&, ExecCtx&) {}
+    void op_SLICE(const OpNode&, ExecCtx&) {}
     void op_HC_EXPAND(const OpNode&, ExecCtx&) {}
     void op_HC_PRE_MIX(const OpNode&, ExecCtx&) {}
     void op_HC_INJECT(const OpNode&, ExecCtx&) {}

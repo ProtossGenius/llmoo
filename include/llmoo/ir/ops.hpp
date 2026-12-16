@@ -28,6 +28,10 @@ namespace llmoo {
     X(RELU)              \
     X(GELU)              \
     X(SILU)              \
+    X(EW_MUL)            \
+    X(EW_ADD)            \
+    X(SCALE)             \
+    X(SLICE)             \
     X(RESIDUAL_ADD)      \
     X(HC_EXPAND)         \
     X(HC_PRE_MIX)        \
@@ -89,6 +93,23 @@ struct CachedVarDecl {
     DType       dtype   = DType::F16;
 };
 
+// 强类型算子属性（消除后端硬编码与运行期维度猜测）
+struct OpAttr {
+    float rope_base      = 0.0f;  // 0 => 继承 cfg.rope_base（如 Gemma 4 SWA=10000.0, Global=1000000.0）
+    float rope_rotary    = 1.0f;  // partial rotary factor
+    float eps            = 0.0f;  // 0 => 继承 cfg.rms_eps
+    float softcap        = 0.0f;  // Logit softcapping（如 Gemma 4 = 30.0）
+    float scale          = 0.0f;  // 显式缩放因子（SCALE 或自定义注意力缩放）
+    int   n_head         = 0;     // 显式 Query 头数（0 => cfg.n_head）
+    int   n_head_kv      = 0;     // 显式 KV 头数（0 => cfg.n_head_kv）
+    int   head_dim       = 0;     // 显式每层 head_dim（0 => 编译期自动推导）
+    int   ring_len       = 0;     // CACHE_RING 显式滑窗长度（0 => cache.length）
+    int   slice_offset   = 0;     // SLICE 特征维偏移
+    int   slice_len      = 0;     // SLICE 特征维长度
+    int   shared_layer   = -1;    // 跨层 KV 共享源层号（>=0 表示复用源层 cache）
+    bool  add_one_weight = false; // Gemma 系列 RMSNorm (1 + weight) 语义
+};
+
 struct OpNode {
     OpType                   op;
     int                      layer_idx = -1;
@@ -98,8 +119,10 @@ struct OpNode {
     std::string              out;
     std::string              weight;     // LINEAR/RMS_NORM/EMBEDDING 权重名；CACHE_* 对应 cached_var 名；复合算子对应模块前缀
     std::string              bias;
-    std::string              out2;       // 多输出算子第二输出槽位（如 HC_PRE_MIX 的 injection_weights）
+    std::string              out2;       // 兼容旧多输出算子第二输出槽位
     std::vector<std::string> cache_refs; // 复合有状态算子绑定的 cached_var 名称列表（由 compile_ir 自动解析尺寸）
+    std::vector<std::string> extra_outs; // IR v2 显式多输出槽位列表（如 SLICE_QKV -> {k, v}）
+    OpAttr                   attr;       // IR v2 强类型算子属性
 };
 
 template <typename Handler, typename ExecCtx>
