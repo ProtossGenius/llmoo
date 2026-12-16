@@ -32,8 +32,18 @@ run_llmoo() {
         echo "  [skip] ${label}: binary not built (${bin})"
         return
     fi
-    local out
-    out=$("${bin}" "${MODEL}" "${np}" "${ng}" "${RUNS}" 2>/dev/null)
+    local err_file
+    err_file=$(mktemp)
+    local out=""
+    local rc=0
+    out=$("${bin}" "${MODEL}" "${np}" "${ng}" "${RUNS}" 2>"${err_file}") || rc=$?
+    if (( rc != 0 )); then
+        printf "  %-18s | [fail] exit=%d\n" "${label}" "${rc}"
+        tail -n 5 "${err_file}" | sed 's/^/    /'
+        rm -f "${err_file}"
+        return 0
+    fi
+    rm -f "${err_file}"
     local backend prefill_ms prefill_tps decode_ms decode_tps
     backend=$(echo "${out}" | awk -F= '/^BACKEND=/{print $2}')
     prefill_ms=$(echo "${out}" | awk '/^PREFILL_TOKENS=/{split($2,a,"="); print a[2]}')
