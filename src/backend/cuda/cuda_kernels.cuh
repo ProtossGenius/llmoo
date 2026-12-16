@@ -1228,4 +1228,277 @@ __global__ void sgd_step_kernel(float* __restrict__ w,
     w[i] -= lr * (g[i] + wd * w[i]);
 }
 
+// ============================================================================
+// 通用 2D GQA-Grouped Flash-Cascade Attention (HEAD_DIM = 64，全 CUDA 架构通用)
+// - Phase 1（共享只读前缀 [0..P)）：按 kv_head 聚合 cur_T * gqa_group 条 Query，
+//   以 BQ=32, BKV=32 2D 外积在 SMEM 中将前缀 KV 复用 32 倍
+// - Phase 2（私有后缀 [req, 0..s_len)）：复用 smKV 作为 smO 零全局写回，4 线程/Q
+//   采用子 Warp 安全掩码 (0xfu << lane_group) 无缝续接 Online-Softmax LSE 归并
+// ============================================================================
+__global__ __launch_bounds__(128, 2)
+void gqa_attention_cascade_flash_2d_hd64_kernel(const float* __restrict__ q,
+                                              const half* __restrict__ pre_k,
+                                              const half* __restrict__ pre_v,
+                                              const half* __restrict__ suf_k,
+                                              const half* __restrict__ suf_v,
+                                              const int* __restrict__ q_req,
+                                              const int* __restrict__ q_slen,
+                                              float* __restrict__ out,
+                                              int cur_T,
+                                              int P,
+                                              int S_cap,
+                                              int n_head,
+                                              int n_head_kv,
+                                              float scale) {
+    const int tid    = threadIdx.x; // 0..127
+    const int ty     = tid >> 4;    // 0..7  -> r0 = ty*4 (32 Q rows)
+    const int tx     = tid & 15;    // 0..15 -> k0 = tx*2 (32 K cols), c0 = tx*4 (64 D cols)
+    const int r0     = ty * 4;
+    const int k0     = tx * 2;
+    const int c0     = tx * 4;
+
+    const int q_row  = tid >> 2;    // 0..31 (4 threads per Q row)
+    const int k_sub  = tid & 3;     // 0..3
+
+    const int kv_h           = blockIdx.y;
+    const int gqa_group      = n_head / n_head_kv;
+    const int total_Q_per_kv = cur_T * gqa_group;
+    const int q_base         = blockIdx.x * 32;
+    const int kv_dim         = n_head_kv * 64;
+
+    __shared__ __align__(16) float smQ[64][32];
+    __shared__ __align__(16) float smKV[2048];   // Phase 1A: smK[64][32], 1C: smV[32][64], Phase 2: smO[32][64]
+    __shared__ __align__(16) float smS[32][32];  // [tk][q_local]
+    __shared__ __align__(16) float smAlpha[32];  // Phase 1: alpha, Phase 2 handoff: m_row
+    __shared__ __align__(16) float smL[32];      // Phase 2 handoff: l_row
+
+    // 1. 一次性加载本块 32 条 (q_idx, h) 的 Q*scale 到 smQ[d][ql]
+    #pragma unroll
+    for (int idx = tid; idx < 512; idx += 128) {
+        const int ql   = idx >> 4;        // 0..31
+        const int d4   = (idx & 15) << 2; // 0, 4, ..., 60
+        const int g_qi = q_base + ql;
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (g_qi < total_Q_per_kv) {
+            const int q_idx = g_qi / gqa_group;
+            const int h     = kv_h * gqa_group + (g_qi - q_idx * gqa_group);
+            const size_t off = (static_cast<size_t>(q_idx) * static_cast<size_t>(n_head) + h) * 64;
+            v = *reinterpret_cast<const float4*>(q + off + d4);
+            v.x *= scale; v.y *= scale; v.z *= scale; v.w *= scale;
+        }
+        smQ[d4 + 0][ql] = v.x;
+        smQ[d4 + 1][ql] = v.y;
+        smQ[d4 + 2][ql] = v.z;
+        smQ[d4 + 3][ql] = v.w;
+    }
+    __syncthreads();
+
+    float o[4][4];
+    #pragma unroll
+    for (int a = 0; a < 4; ++a)
+        #pragma unroll
+        for (int b = 0; b < 4; ++b)
+            o[a][b] = 0.0f;
+
+    float m_row = -FLT_MAX;
+    float l_row = 0.0f;
+    const int  g_qi_sm = q_base + q_row;
+    const bool valid_q = (g_qi_sm < total_Q_per_kv);
+
+    // 2. Phase 1: 共享只读前缀 KV [0..P) —— 2D 外积 32x 复用
+    for (int t0 = 0; t0 < P; t0 += 32) {
+        #pragma unroll
+        for (int idx = tid; idx < 512; idx += 128) {
+            const int tk = idx >> 4;
+            const int d4 = (idx & 15) << 2;
+            const int t  = t0 + tk;
+            float4 f4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (t < P) {
+                const size_t off = static_cast<size_t>(t) * static_cast<size_t>(kv_dim) + kv_h * 64;
+                const uint2  raw = reinterpret_cast<const uint2*>(pre_k + off)[d4 >> 2];
+                const float2 lo  = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+                const float2 hi  = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+                f4 = make_float4(lo.x, lo.y, hi.x, hi.y);
+            }
+            smKV[(d4 + 0) * 32 + tk] = f4.x;
+            smKV[(d4 + 1) * 32 + tk] = f4.y;
+            smKV[(d4 + 2) * 32 + tk] = f4.z;
+            smKV[(d4 + 3) * 32 + tk] = f4.w;
+        }
+        __syncthreads();
+
+        float s[4][2] = {};
+        #pragma unroll 8
+        for (int d = 0; d < 64; ++d) {
+            const float4 qv = *reinterpret_cast<const float4*>(&smQ[d][r0]);
+            const float2 kv = *reinterpret_cast<const float2*>(&smKV[d * 32 + k0]);
+            s[0][0] = fmaf(qv.x, kv.x, s[0][0]); s[0][1] = fmaf(qv.x, kv.y, s[0][1]);
+            s[1][0] = fmaf(qv.y, kv.x, s[1][0]); s[1][1] = fmaf(qv.y, kv.y, s[1][1]);
+            s[2][0] = fmaf(qv.z, kv.x, s[2][0]); s[2][1] = fmaf(qv.z, kv.y, s[2][1]);
+            s[3][0] = fmaf(qv.w, kv.x, s[3][0]); s[3][1] = fmaf(qv.w, kv.y, s[3][1]);
+        }
+        *reinterpret_cast<float4*>(&smS[k0 + 0][r0]) = make_float4(s[0][0], s[1][0], s[2][0], s[3][0]);
+        *reinterpret_cast<float4*>(&smS[k0 + 1][r0]) = make_float4(s[0][1], s[1][1], s[2][1], s[3][1]);
+        __syncthreads();
+
+        #pragma unroll
+        for (int idx = tid; idx < 512; idx += 128) {
+            const int tk = idx >> 4;
+            const int d4 = idx & 15;
+            const int t  = t0 + tk;
+            float4 f4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (t < P) {
+                const size_t off = static_cast<size_t>(t) * static_cast<size_t>(kv_dim) + kv_h * 64;
+                const uint2  raw = reinterpret_cast<const uint2*>(pre_v + off)[d4];
+                const float2 lo  = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+                const float2 hi  = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+                f4 = make_float4(lo.x, lo.y, hi.x, hi.y);
+            }
+            reinterpret_cast<float4*>(smKV + tk * 64)[d4] = f4;
+        }
+
+        float sv[8];
+        float m_local = -FLT_MAX;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int tk = (k_sub << 3) + i;
+            float v = (valid_q && (t0 + tk < P)) ? smS[tk][q_row] : -FLT_MAX;
+            sv[i]   = v;
+            m_local = fmaxf(m_local, v);
+        }
+        m_local = fmaxf(m_local, __shfl_xor_sync(0xffffffffu, m_local, 1));
+        m_local = fmaxf(m_local, __shfl_xor_sync(0xffffffffu, m_local, 2));
+
+        const float m_new = valid_q ? fmaxf(m_row, m_local) : m_row;
+        const float alpha = (valid_q && m_row != -FLT_MAX) ? __expf(m_row - m_new) : (valid_q ? 0.0f : 1.0f);
+
+        float l_local = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int   tk = (k_sub << 3) + i;
+            const float p  = (sv[i] > -FLT_MAX) ? __expf(sv[i] - m_new) : 0.0f;
+            smS[tk][q_row] = p;
+            l_local += p;
+        }
+        l_local += __shfl_xor_sync(0xffffffffu, l_local, 1);
+        l_local += __shfl_xor_sync(0xffffffffu, l_local, 2);
+
+        if (valid_q) {
+            l_row = l_row * alpha + l_local;
+            m_row = m_new;
+        }
+        if (k_sub == 0) {
+            smAlpha[q_row] = alpha;
+        }
+        __syncthreads();
+
+        const float4 av = *reinterpret_cast<const float4*>(&smAlpha[r0]);
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            o[0][b] *= av.x; o[1][b] *= av.y; o[2][b] *= av.z; o[3][b] *= av.w;
+        }
+        #pragma unroll 8
+        for (int tk = 0; tk < 32; ++tk) {
+            const float4 pv = *reinterpret_cast<const float4*>(&smS[tk][r0]);
+            const float4 vv = *reinterpret_cast<const float4*>(&smKV[tk * 64 + c0]);
+            o[0][0] = fmaf(pv.x, vv.x, o[0][0]); o[0][1] = fmaf(pv.x, vv.y, o[0][1]);
+            o[0][2] = fmaf(pv.x, vv.z, o[0][2]); o[0][3] = fmaf(pv.x, vv.w, o[0][3]);
+
+            o[1][0] = fmaf(pv.y, vv.x, o[1][0]); o[1][1] = fmaf(pv.y, vv.y, o[1][1]);
+            o[1][2] = fmaf(pv.y, vv.z, o[1][2]); o[1][3] = fmaf(pv.y, vv.w, o[1][3]);
+
+            o[2][0] = fmaf(pv.z, vv.x, o[2][0]); o[2][1] = fmaf(pv.z, vv.y, o[2][1]);
+            o[2][2] = fmaf(pv.z, vv.z, o[2][2]); o[2][3] = fmaf(pv.z, vv.w, o[2][3]);
+
+            o[3][0] = fmaf(pv.w, vv.x, o[3][0]); o[3][1] = fmaf(pv.w, vv.y, o[3][1]);
+            o[3][2] = fmaf(pv.w, vv.z, o[3][2]); o[3][3] = fmaf(pv.w, vv.w, o[3][3]);
+        }
+        __syncthreads();
+    }
+
+    // 3. 将前缀结果 o[4][4] 转存至 smKV[q_local * 64 + d]，交接给 Phase 2
+    #pragma unroll
+    for (int a = 0; a < 4; ++a) {
+        *reinterpret_cast<float4*>(&smKV[(r0 + a) * 64 + c0]) =
+            make_float4(o[a][0], o[a][1], o[a][2], o[a][3]);
+    }
+    if (k_sub == 0) {
+        smAlpha[q_row] = m_row;
+        smL[q_row]     = l_row;
+    }
+    __syncthreads();
+
+    // 4. Phase 2: 私有后缀 KV [req, 0..s_len) —— 4 线程/Q 向量化续接 Online-Softmax
+    if (valid_q) {
+        const int q_idx = g_qi_sm / gqa_group;
+        const int h     = kv_h * gqa_group + (g_qi_sm - q_idx * gqa_group);
+        const int req   = q_req[q_idx];
+        const int s_len = q_slen[q_idx];
+        const int d0    = k_sub << 4; // 0, 16, 32, 48
+        const unsigned sub_mask = 0xfu << ((tid & 31) & ~3);
+
+        float q_r[16];
+        float o_r[16];
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            q_r[i] = smQ[d0 + i][q_row];
+            o_r[i] = smKV[q_row * 64 + d0 + i];
+        }
+        float m_q = smAlpha[q_row];
+        float l_q = smL[q_row];
+
+        const half* sk_base = suf_k + static_cast<size_t>(req) * static_cast<size_t>(S_cap) * static_cast<size_t>(kv_dim) +
+                              static_cast<size_t>(kv_h) * 64 + d0;
+        const half* sv_base = suf_v + static_cast<size_t>(req) * static_cast<size_t>(S_cap) * static_cast<size_t>(kv_dim) +
+                              static_cast<size_t>(kv_h) * 64 + d0;
+
+        for (int t = 0; t < s_len; ++t) {
+            const uint2* k_u2 = reinterpret_cast<const uint2*>(sk_base + static_cast<size_t>(t) * static_cast<size_t>(kv_dim));
+            float dot = 0.0f;
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint2  raw = k_u2[u];
+                const float2 lo  = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+                const float2 hi  = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+                const int    bi  = u << 2;
+                dot = fmaf(q_r[bi + 0], lo.x, dot);
+                dot = fmaf(q_r[bi + 1], lo.y, dot);
+                dot = fmaf(q_r[bi + 2], hi.x, dot);
+                dot = fmaf(q_r[bi + 3], hi.y, dot);
+            }
+            dot += __shfl_xor_sync(sub_mask, dot, 1);
+            dot += __shfl_xor_sync(sub_mask, dot, 2);
+
+            const float m_new = fmaxf(m_q, dot);
+            const float alpha = (m_q == -FLT_MAX) ? 0.0f : __expf(m_q - m_new);
+            const float p     = __expf(dot - m_new);
+            l_q = l_q * alpha + p;
+            m_q = m_new;
+
+            const uint2* v_u2 = reinterpret_cast<const uint2*>(sv_base + static_cast<size_t>(t) * static_cast<size_t>(kv_dim));
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint2  raw = v_u2[u];
+                const float2 lo  = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+                const float2 hi  = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+                const int    bi  = u << 2;
+                o_r[bi + 0] = fmaf(p, lo.x, o_r[bi + 0] * alpha);
+                o_r[bi + 1] = fmaf(p, lo.y, o_r[bi + 1] * alpha);
+                o_r[bi + 2] = fmaf(p, hi.x, o_r[bi + 2] * alpha);
+                o_r[bi + 3] = fmaf(p, hi.y, o_r[bi + 3] * alpha);
+            }
+        }
+
+        const float inv_l = (l_q > 0.0f) ? (1.0f / l_q) : 0.0f;
+        float4* out4 = reinterpret_cast<float4*>(
+            out + (static_cast<size_t>(q_idx) * static_cast<size_t>(n_head) + h) * 64 + d0);
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int bi = u << 2;
+            out4[u] = make_float4(o_r[bi + 0] * inv_l, o_r[bi + 1] * inv_l,
+                                  o_r[bi + 2] * inv_l, o_r[bi + 3] * inv_l);
+        }
+    }
+}
+
 } // namespace llmoo::cuda_kernels

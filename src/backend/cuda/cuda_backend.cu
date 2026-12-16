@@ -73,6 +73,45 @@ struct DeviceCache {
     }
 };
 
+enum class Q8GemmStrategy {
+    WarpGemv128B,       // T == 1: 128B 合并访存 Warp GEMV（带宽受限最优）
+    Dp4aSkinny32x16K64, // 2 <= T <= 16（或低波次小批量）：32x16x64 双缓冲 DP4A
+    Dp4aTile64x64,      // 大并发/Prefill（T > 16）：64x64x32 双缓冲 DP4A（64 REG 零溢出，最高算术强度）
+    FallbackCublasF32,  // 无硬件 DP4A 时的通用回退
+};
+
+// 基于硬件能力 (cudaDeviceProp) 与问题规模的通用调度策略层
+struct CudaArchPolicy {
+    int  major    = 0;
+    int  minor    = 0;
+    int  sm_count = 1;
+    bool has_dp4a = false;
+
+    void init(const cudaDeviceProp& prop) {
+        major    = prop.major;
+        minor    = prop.minor;
+        sm_count = std::max(1, prop.multiProcessorCount);
+        has_dp4a = (major > 6) || (major == 6 && minor >= 1);
+    }
+
+    Q8GemmStrategy select_q8_gemm(int T, int out_dim, int in_dim) const {
+        if ((in_dim & 31) != 0) return Q8GemmStrategy::FallbackCublasF32;
+        if (T == 1) return Q8GemmStrategy::WarpGemv128B;
+        if (!has_dp4a) return Q8GemmStrategy::FallbackCublasF32;
+        if (T <= 16) return Q8GemmStrategy::Dp4aSkinny32x16K64;
+        if (T <= 32 && ((out_dim + 63) / 64) < sm_count * 2) return Q8GemmStrategy::Dp4aSkinny32x16K64;
+        return Q8GemmStrategy::Dp4aTile64x64;
+    }
+
+    // 通用 SM 波次感知策略：当共享前缀长度 P >= 64 且 2D Flash-Cascade 总 Block 数足以填满 >= 80% SM 时启用
+    bool use_flash_cascade_2d(int cur_T, int P, int n_head, int n_head_kv, int head_dim) const {
+        if (head_dim != 64 || P < 64 || n_head_kv <= 0) return false;
+        const int gqa_group   = n_head / n_head_kv;
+        const int blocks_2d   = ((cur_T * gqa_group + 31) / 32) * n_head_kv;
+        return (blocks_2d * 5) >= (sm_count * 4);
+    }
+};
+
 } // namespace
 
 class CudaBackend final : public Backend {
@@ -81,6 +120,7 @@ public:
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess) {
             cudaGetDeviceProperties(&prop_, dev);
+            policy_.init(prop_);
             std::snprintf(name_buf_, sizeof(name_buf_), "CUDA(%s,sm_%d%d)",
                           prop_.name, prop_.major, prop_.minor);
         } else {
@@ -750,12 +790,13 @@ public:
                 prefill_q8_slot_ = in_slot;
                 prefill_q8_L_    = T_cur;
             }
-            if (T_cur == 1) {
+            const Q8GemmStrategy strat = policy_.select_q8_gemm(T_cur, w->out_dim, w->in_dim);
+            if (strat == Q8GemmStrategy::WarpGemv128B) {
                 const int grid_mv = (w->out_dim + 3) / 4;
                 cuda_kernels::gemv_q8_0_q8_1_kernel<<<grid_mv, 128, 0, stream_>>>(
                     w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, w->out_dim, w->in_dim);
-            } else if (T_cur <= 16) {
-                dim3 grid((w->out_dim + 31) / 32, 1);
+            } else if (strat == Q8GemmStrategy::Dp4aSkinny32x16K64) {
+                dim3 grid((w->out_dim + 31) / 32, (T_cur + 15) / 16);
                 cuda_kernels_sm61::gemm_q8_0_q8_1_dp4a_32x16_k64_sm61_kernel<<<grid, 128, 0, stream_>>>(
                     w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, T_cur, w->out_dim, w->in_dim);
             } else {
@@ -945,17 +986,27 @@ public:
                             const half* pre_v = vc_pre.d_f16 + static_cast<size_t>(layer) * static_cast<size_t>(vc_pre.spec.length) * static_cast<size_t>(kv_dim);
                             const half* suf_k = d_sp_k_cache_ + static_cast<size_t>(layer) * static_cast<size_t>(B) * static_cast<size_t>(S_cap) * static_cast<size_t>(kv_dim);
                             const half* suf_v = d_sp_v_cache_ + static_cast<size_t>(layer) * static_cast<size_t>(B) * static_cast<size_t>(S_cap) * static_cast<size_t>(kv_dim);
-                            dim3 grid(cfg_.n_head, cur_T);
-                            if (head_dim == 64) {
-                                cuda_kernels_sm61::gqa_attention_cascade_f16_kernel<64><<<grid, 128, 0, stream_>>>(
+                            if (policy_.use_flash_cascade_2d(cur_T, P, cfg_.n_head, cfg_.n_head_kv, head_dim)) {
+                                const int gqa_group      = cfg_.n_head / cfg_.n_head_kv;
+                                const int total_Q_per_kv = cur_T * gqa_group;
+                                dim3 grid((total_Q_per_kv + 31) / 32, cfg_.n_head_kv);
+                                cuda_kernels::gqa_attention_cascade_flash_2d_hd64_kernel<<<grid, 128, 0, stream_>>>(
                                     slot_bufs_.at(node.in0), pre_k, pre_v, suf_k, suf_v,
                                     d_sp_req_, d_sp_slen_, slot_bufs_.at(node.out),
-                                    P, S_cap, cfg_.n_head, cfg_.n_head_kv, attn_scale);
+                                    cur_T, P, S_cap, cfg_.n_head, cfg_.n_head_kv, attn_scale);
                             } else {
-                                cuda_kernels_sm61::gqa_attention_cascade_f16_kernel<128><<<grid, 128, 0, stream_>>>(
-                                    slot_bufs_.at(node.in0), pre_k, pre_v, suf_k, suf_v,
-                                    d_sp_req_, d_sp_slen_, slot_bufs_.at(node.out),
-                                    P, S_cap, cfg_.n_head, cfg_.n_head_kv, attn_scale);
+                                dim3 grid(cfg_.n_head, cur_T);
+                                if (head_dim == 64) {
+                                    cuda_kernels_sm61::gqa_attention_cascade_f16_kernel<64><<<grid, 128, 0, stream_>>>(
+                                        slot_bufs_.at(node.in0), pre_k, pre_v, suf_k, suf_v,
+                                        d_sp_req_, d_sp_slen_, slot_bufs_.at(node.out),
+                                        P, S_cap, cfg_.n_head, cfg_.n_head_kv, attn_scale);
+                                } else {
+                                    cuda_kernels_sm61::gqa_attention_cascade_f16_kernel<128><<<grid, 128, 0, stream_>>>(
+                                        slot_bufs_.at(node.in0), pre_k, pre_v, suf_k, suf_v,
+                                        d_sp_req_, d_sp_slen_, slot_bufs_.at(node.out),
+                                        P, S_cap, cfg_.n_head, cfg_.n_head_kv, attn_scale);
+                                }
                             }
                             if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
                             break;
@@ -1914,6 +1965,7 @@ private:
     }
 
     cudaDeviceProp prop_{};
+    CudaArchPolicy policy_{};
     char           name_buf_[128] = {};
     cudaStream_t   stream_        = nullptr;
     cublasHandle_t cublas_        = nullptr;
