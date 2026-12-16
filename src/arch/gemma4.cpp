@@ -62,14 +62,20 @@ ModelIR build_gemma4(const ModelConfig& cfg, const TensorShapeMap& weight_shapes
     const int shared_kv_layers = (n_layer >= 35 && has_ple) ? 20 : 0;
     const int first_shared     = n_layer - shared_kv_layers;
 
-    Slot x = ssa_embedding(g.tokens, "token_embd.weight");
+    const int n_embd = (cfg.n_embd > 0) ? cfg.n_embd : shape_dim0(weight_shapes, "token_embd.weight", 1536);
+    const float embd_scale = std::sqrt(static_cast<float>(n_embd));
+    const float inv_embd_scale = 1.0f / embd_scale;
+
+    Slot x = ssa_scale(ssa_embedding(g.tokens, "token_embd.weight"), embd_scale);
 
     Slot ple_tok{&g, ""};
     Slot ple_mod{&g, ""};
     if (ple_dim > 0) {
-        ple_tok = ssa_embedding(g.tokens, "per_layer_token_embd.weight");
-        ple_mod = ssa_linear(x, "per_layer_model_proj.weight");
+        ple_tok = ssa_scale(ssa_embedding(g.tokens, "per_layer_token_embd.weight"),
+                            std::sqrt(static_cast<float>(ple_dim)));
+        ple_mod = ssa_scale(ssa_linear(x, "per_layer_model_proj.weight"), inv_embd_scale);
     }
+    const bool has_rope_freqs = weight_shapes.count("rope_freqs.weight") > 0;
 
     Slot last_swa_k{&g, ""}, last_swa_v{&g, ""};
     Slot last_glo_k{&g, ""}, last_glo_v{&g, ""};
@@ -100,13 +106,16 @@ ModelIR build_gemma4(const ModelConfig& cfg, const TensorShapeMap& weight_shapes
         attn_attr.n_head    = n_head;
         attn_attr.n_head_kv = n_kv;
         attn_attr.head_dim  = layer_hd;
+        attn_attr.scale     = 1.0f;
         attn_attr.ring_len  = is_global ? 0 : 512;
+
+        const std::string rope_w = (is_global && has_rope_freqs) ? "rope_freqs.weight" : "";
 
         // 1. Attention Block
         Slot h = ssa_rmsnorm(x, L("attn_norm.weight"));
         Slot q = ssa_linear(h, L("attn_q.weight"));
         q      = ssa_rmsnorm(q, L("attn_q_norm.weight"));
-        q      = ssa_rope_neox(q, q_rope_attr);
+        q      = ssa_rope_neox(q, q_rope_attr, rope_w);
 
         const bool can_reuse_kv = (l >= first_shared) &&
                                   (is_global ? !last_glo_k.name.empty() : !last_swa_k.name.empty());
@@ -115,9 +124,12 @@ ModelIR build_gemma4(const ModelConfig& cfg, const TensorShapeMap& weight_shapes
 
         if (!can_reuse_kv) {
             Slot k = ssa_linear(h, L("attn_k.weight"));
-            Slot v = ssa_linear(h, L("attn_v.weight"));
+            Slot v = weight_shapes.count(L("attn_v.weight")) ? ssa_linear(h, L("attn_v.weight")) : k;
             k      = ssa_rmsnorm(k, L("attn_k_norm.weight"));
-            k      = ssa_rope_neox(k, k_rope_attr);
+            k      = ssa_rope_neox(k, k_rope_attr, rope_w);
+            OpAttr v_norm_attr;
+            v_norm_attr.head_dim = layer_hd;
+            v      = ssa_rmsnorm(v, "", v_norm_attr);
             if (is_global) {
                 k_all      = ssa_cache_append(k, k_global_cache);
                 v_all      = ssa_cache_append(v, v_global_cache);

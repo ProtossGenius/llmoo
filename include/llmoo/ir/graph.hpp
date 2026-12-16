@@ -393,9 +393,9 @@ inline Slot ssa_linear(const Slot& x, std::string w, std::string b = "") {
     return out;
 }
 
-inline Slot ssa_rope_neox(const Slot& x, OpAttr attr = {}) {
+inline Slot ssa_rope_neox(const Slot& x, OpAttr attr = {}, std::string rope_freqs_w = "") {
     Slot out = x.graph->temp_var();
-    OpNode n{OpType::ROPE_NEOX, -1, x.name, "", "", out.name, "", "", "", {}};
+    OpNode n{OpType::ROPE_NEOX, -1, x.name, "", "", out.name, std::move(rope_freqs_w), "", "", {}};
     n.attr = attr;
     x.graph->emit(std::move(n));
     return out;

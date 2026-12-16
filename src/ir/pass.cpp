@@ -41,15 +41,17 @@ CacheMode op_to_cache_mode(OpType op) {
 }
 
 bool is_cross_token_or_stateful_op(OpType op) {
-    return op == OpType::CACHE_APPEND   ||
-           op == OpType::CACHE_RING     ||
-           op == OpType::CACHE_SET      ||
-           op == OpType::GQA_ATTENTION  ||
-           op == OpType::ROPE_NEOX      ||
-           op == OpType::EMBEDDING      ||
-           op == OpType::PLE_LAYER      ||
-           op == OpType::GATED_DELTANET ||
-           op == OpType::QSA_ATTENTION  ||
+    return op == OpType::CACHE_APPEND    ||
+           op == OpType::CACHE_RING      ||
+           op == OpType::CACHE_SET       ||
+           op == OpType::GQA_ATTENTION   ||
+           op == OpType::BIDIR_ATTENTION ||
+           op == OpType::SPATIAL_MERGE   ||
+           op == OpType::ROPE_NEOX       ||
+           op == OpType::EMBEDDING       ||
+           op == OpType::PLE_LAYER       ||
+           op == OpType::GATED_DELTANET  ||
+           op == OpType::QSA_ATTENTION   ||
            op == OpType::CASCADE_GQA_ATTENTION;
 }
 
@@ -142,15 +144,26 @@ void build_fused_exec_plan(CompiledIR&               compiled,
             }
         }
 
-        // 3. FusedRopeCache: ROPE_NEOX + CACHE_APPEND
+        // 3. FusedRopeCache: ROPE_NEOX + CACHE_APPEND（确保 r.out 未被后续算子再次读取）
         if (caps.fuse_rope_cache && i + 1 < n && !crosses_slice(i, i + 2)) {
             const auto& r = ops[static_cast<size_t>(i)];
             const auto& c = ops[static_cast<size_t>(i + 1)];
             if (r.op == OpType::ROPE_NEOX && c.op == OpType::CACHE_APPEND &&
                 r.layer_idx == c.layer_idx && r.out == c.in0) {
-                compiled.exec_plan.push_back({FusedStepKind::FusedRopeCache, i, i + 2, DType::UNKNOWN});
-                i += 2;
-                continue;
+                bool r_out_used_later = false;
+                for (int j = i + 2; j < n; ++j) {
+                    const auto& later = ops[static_cast<size_t>(j)];
+                    if (later.in0 == r.out || later.in1 == r.out || later.in2 == r.out) {
+                        r_out_used_later = true;
+                        break;
+                    }
+                    if (later.out == r.out || later.out2 == r.out) break;
+                }
+                if (!r_out_used_later) {
+                    compiled.exec_plan.push_back({FusedStepKind::FusedRopeCache, i, i + 2, DType::UNKNOWN});
+                    i += 2;
+                    continue;
+                }
             }
         }
 
@@ -159,7 +172,7 @@ void build_fused_exec_plan(CompiledIR&               compiled,
             const auto& r  = ops[static_cast<size_t>(i)];
             const auto& rn = ops[static_cast<size_t>(i + 1)];
             if (r.op == OpType::RESIDUAL_ADD && rn.op == OpType::RMS_NORM &&
-                r.out == rn.in0 && rn.out != r.out) {
+                !rn.weight.empty() && r.out == rn.in0 && rn.out != r.out) {
                 const DType drn = lookup_weight_dtype(rn.weight);
                 compiled.exec_plan.push_back({FusedStepKind::FusedResidualNorm, i, i + 2, drn});
                 i += 2;
@@ -274,6 +287,7 @@ bool compile_ir(const ModelIR&            ir,
         sh.in2_dim   = get_cur_dim(node.in2);
         sh.n_head    = (node.attr.n_head > 0) ? node.attr.n_head : cfg.n_head;
         sh.n_head_kv = (node.attr.n_head_kv > 0) ? node.attr.n_head_kv : cfg.n_head_kv;
+        sh.head_dim  = node.attr.head_dim;
         sh.rope_base = (node.attr.rope_base > 0.0f) ? node.attr.rope_base : cfg.rope_base;
         sh.eps       = (node.attr.eps > 0.0f) ? node.attr.eps : cfg.rms_eps;
         sh.softcap   = node.attr.softcap;
@@ -619,6 +633,9 @@ bool compile_ir(const ModelIR&            ir,
             }
             if (!op.out2.empty()) {
                 live.erase(op.out2);
+            }
+            for (const auto& eo : op.extra_outs) {
+                if (!eo.empty()) live.erase(eo);
             }
             if (!op.in0.empty()) live.insert(op.in0);
             if (!op.in1.empty()) live.insert(op.in1);

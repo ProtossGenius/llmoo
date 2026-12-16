@@ -119,7 +119,7 @@ __global__ void rmsnorm_f32_kernel(const float* __restrict__ x,
     __syncthreads();
     const float inv_rms = smem[0];
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
-        yr[i] = xr[i] * inv_rms * w[i];
+        yr[i] = xr[i] * inv_rms * (w ? w[i] : 1.0f);
     }
 }
 
@@ -970,7 +970,8 @@ __global__ void rope_neox_kernel(const float* __restrict__ x_in,
                                  int head_dim,
                                  int n_past,
                                  const int* __restrict__ d_pos,
-                                 float rope_base) {
+                                 float rope_base,
+                                 const float* __restrict__ rope_freqs = nullptr) {
     const int half_dim = head_dim >> 1;
     const int tid      = blockIdx.x * blockDim.x + threadIdx.x;
     const int total    = L * n_heads * half_dim;
@@ -981,8 +982,12 @@ __global__ void rope_neox_kernel(const float* __restrict__ x_in,
     const int h = tmp % n_heads;
     const int t = tmp / n_heads;
 
-    const int   pos   = (d_pos ? *d_pos : n_past) + t;
-    const float freq  = powf(rope_base, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
+    const int pos = (d_pos ? *d_pos : n_past) + t;
+    float freq = powf(rope_base, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
+    if (rope_freqs) {
+        const float rf = rope_freqs[i];
+        freq = (rf > 1e20f) ? 0.0f : (freq / rf);
+    }
     const float angle = static_cast<float>(pos) * freq;
     float s, c;
     __sincosf(angle, &s, &c);
@@ -1001,7 +1006,8 @@ __global__ void fused_rope_neox_cache_append_f16_kernel(const float* __restrict_
                                                         int head_dim,
                                                         int n_past,
                                                         const int* __restrict__ d_pos,
-                                                        float rope_base) {
+                                                        float rope_base,
+                                                        const float* __restrict__ rope_freqs = nullptr) {
     const int half_dim = head_dim >> 1;
     const int tid      = blockIdx.x * blockDim.x + threadIdx.x;
     const int total    = L * n_head_kv * half_dim;
@@ -1012,8 +1018,12 @@ __global__ void fused_rope_neox_cache_append_f16_kernel(const float* __restrict_
     const int h   = tmp % n_head_kv;
     const int t   = tmp / n_head_kv;
 
-    const int   pos   = (d_pos ? *d_pos : n_past) + t;
-    const float freq  = powf(rope_base, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
+    const int pos = (d_pos ? *d_pos : n_past) + t;
+    float freq = powf(rope_base, -2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
+    if (rope_freqs) {
+        const float rf = rope_freqs[i];
+        freq = (rf > 1e20f) ? 0.0f : (freq / rf);
+    }
     const float angle = static_cast<float>(pos) * freq;
     float s, c;
     __sincosf(angle, &s, &c);

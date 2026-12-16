@@ -294,24 +294,67 @@ public:
                 LLMOO_CUDA_CHECK(cudaMemcpy(dw.d_qs, soa_qs.data(), soa_qs.size() * sizeof(int8_t), cudaMemcpyHostToDevice));
                 LLMOO_CUDA_CHECK(cudaMemcpy(dw.d_scales, soa_d.data(), soa_d.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
             } else if (ti.type == cuda_detail::GgmlTensorType::F16) {
-                LLMOO_CUDA_CHECK(cudaMalloc(&dw.d_f16, nbytes));
-                LLMOO_CUDA_CHECK(cudaMemcpy(dw.d_f16, raw.data(), nbytes, cudaMemcpyHostToDevice));
+                if (ti.dims.size() <= 1) {
+                    // 1D 权重（norm/bias/scale）转为 F32，避免 norm/bias 核函数访问空 d_f32
+                    const uint16_t* src_f16 = reinterpret_cast<const uint16_t*>(raw.data());
+                    std::vector<float> tmp_f32(dw.numel);
+                    for (size_t i = 0; i < dw.numel; ++i) {
+                        const uint16_t h = src_f16[i];
+                        const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+                        const uint32_t exp  = (h >> 10) & 0x1Fu;
+                        const uint32_t mant = h & 0x03FFu;
+                        uint32_t bits = 0;
+                        if (exp == 0) {
+                            if (mant == 0) {
+                                bits = sign;
+                            } else {
+                                float v = std::ldexp(static_cast<float>(mant), -24);
+                                if (sign) v = -v;
+                                tmp_f32[i] = v;
+                                continue;
+                            }
+                        } else if (exp == 31) {
+                            bits = sign | 0x7F800000u | (mant << 13);
+                        } else {
+                            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+                        }
+                        std::memcpy(&tmp_f32[i], &bits, sizeof(float));
+                    }
+                    dw.type = cuda_detail::GgmlTensorType::F32;
+                    LLMOO_CUDA_CHECK(cudaMalloc(&dw.d_f32, dw.numel * sizeof(float)));
+                    LLMOO_CUDA_CHECK(cudaMemcpy(dw.d_f32, tmp_f32.data(), dw.numel * sizeof(float), cudaMemcpyHostToDevice));
+                } else {
+                    LLMOO_CUDA_CHECK(cudaMalloc(&dw.d_f16, nbytes));
+                    LLMOO_CUDA_CHECK(cudaMemcpy(dw.d_f16, raw.data(), nbytes, cudaMemcpyHostToDevice));
+                }
             } else if (ti.type == cuda_detail::GgmlTensorType::F32) {
                 LLMOO_CUDA_CHECK(cudaMalloc(&dw.d_f32, nbytes));
                 LLMOO_CUDA_CHECK(cudaMemcpy(dw.d_f32, raw.data(), nbytes, cudaMemcpyHostToDevice));
             } else if (ti.type == cuda_detail::GgmlTensorType::BF16) {
-                // BF16 -> F16 加载转换（兼顾 sm_61 兼容与 6GB 显存友好）
                 const uint16_t* src_bf16 = reinterpret_cast<const uint16_t*>(raw.data());
-                std::vector<half> tmp_f16(dw.numel);
-                for (size_t i = 0; i < dw.numel; ++i) {
-                    uint32_t bits = static_cast<uint32_t>(src_bf16[i]) << 16;
-                    float fv = 0.0f;
-                    std::memcpy(&fv, &bits, sizeof(float));
-                    tmp_f16[i] = __float2half(fv);
+                if (ti.dims.size() <= 1) {
+                    // 1D BF16 权重（norm/bias/scale）直接转为 F32 供 d_f32 路径使用
+                    std::vector<float> tmp_f32(dw.numel);
+                    for (size_t i = 0; i < dw.numel; ++i) {
+                        uint32_t bits = static_cast<uint32_t>(src_bf16[i]) << 16;
+                        std::memcpy(&tmp_f32[i], &bits, sizeof(float));
+                    }
+                    dw.type = cuda_detail::GgmlTensorType::F32;
+                    LLMOO_CUDA_CHECK(cudaMalloc(&dw.d_f32, dw.numel * sizeof(float)));
+                    LLMOO_CUDA_CHECK(cudaMemcpy(dw.d_f32, tmp_f32.data(), dw.numel * sizeof(float), cudaMemcpyHostToDevice));
+                } else {
+                    // 2D BF16 -> F16 加载转换（兼顾 sm_61 兼容与 6GB 显存友好）
+                    std::vector<half> tmp_f16(dw.numel);
+                    for (size_t i = 0; i < dw.numel; ++i) {
+                        uint32_t bits = static_cast<uint32_t>(src_bf16[i]) << 16;
+                        float fv = 0.0f;
+                        std::memcpy(&fv, &bits, sizeof(float));
+                        tmp_f16[i] = __float2half(fv);
+                    }
+                    dw.type = cuda_detail::GgmlTensorType::F16;
+                    LLMOO_CUDA_CHECK(cudaMalloc(&dw.d_f16, dw.numel * sizeof(half)));
+                    LLMOO_CUDA_CHECK(cudaMemcpy(dw.d_f16, tmp_f16.data(), dw.numel * sizeof(half), cudaMemcpyHostToDevice));
                 }
-                dw.type = cuda_detail::GgmlTensorType::F16;
-                LLMOO_CUDA_CHECK(cudaMalloc(&dw.d_f16, dw.numel * sizeof(half)));
-                LLMOO_CUDA_CHECK(cudaMemcpy(dw.d_f16, tmp_f16.data(), dw.numel * sizeof(half), cudaMemcpyHostToDevice));
             } else {
                 std::fprintf(stderr, "[llmoo/cuda] Tensor type %u not yet supported: %s\n",
                              static_cast<unsigned>(ti.type), ti.name.c_str());
@@ -451,7 +494,10 @@ public:
             if (!run_prefill_plan(compiled, L, n_past, /*run_argmax=*/false)) return false;
         }
 
-        const int n_vocab = cfg_.n_vocab;
+        int n_vocab = cfg_.n_vocab;
+        if (auto it = compiled.slot_feature_dims.find("logits"); it != compiled.slot_feature_dims.end() && it->second > 0) {
+            n_vocab = it->second;
+        }
         out_logits.resize(static_cast<size_t>(n_vocab));
         const float* d_logits = slot_bufs_.at("logits");
         LLMOO_CUDA_CHECK(cudaMemcpyAsync(out_logits.data(), d_logits,
@@ -551,7 +597,10 @@ public:
             if (!run_single_op_prefill(compiled.ir.ops[i], compiled.op_shapes[i], batch_size, 0)) return false;
         }
 
-        const int out_dim = cfg_.n_vocab;
+        int out_dim = cfg_.n_vocab;
+        if (auto it = compiled.slot_feature_dims.find("logits"); it != compiled.slot_feature_dims.end() && it->second > 0) {
+            out_dim = it->second;
+        }
         out_logits.resize(static_cast<size_t>(batch_size) * static_cast<size_t>(out_dim));
         LLMOO_CUDA_CHECK(cudaMemcpyAsync(out_logits.data(), slot_bufs_.at("logits"),
                                          out_logits.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_));
@@ -1308,8 +1357,13 @@ private:
     }
 
     bool ensure_slot_buffers(const CompiledIR& compiled, int L) {
-        if (slot_alloc_L_ >= L && !slot_bufs_.empty()) return true;
-        // 若缓冲需要扩容，必须失效已捕获的 CUDA Graph（因地址会变）
+        if (slot_alloc_L_ >= L && !slot_bufs_.empty() &&
+            slot_alloc_ir_ops_ == compiled.ir.ops.size() &&
+            slot_alloc_slots_ == compiled.slot_feature_dims.size() &&
+            slot_alloc_phys_elems_ == compiled.total_phys_buf_elems_per_tok) {
+            return true;
+        }
+        // 若缓冲需要扩容或切换了 CompiledIR，必须失效已捕获的 CUDA Graph（因地址会变）
         if (slot_alloc_L_ > 0) destroy_decode_graph();
 
         for (float* p : phys_bufs_) if (p) cudaFree(p);
@@ -1363,7 +1417,10 @@ private:
             LLMOO_CUDA_CHECK(cudaMalloc(&d_act_d_,  (q8_need / 32) * sizeof(float)));
             q8_act_cap_ = static_cast<int>(q8_need);
         }
-        slot_alloc_L_ = L;
+        slot_alloc_L_          = L;
+        slot_alloc_ir_ops_     = compiled.ir.ops.size();
+        slot_alloc_slots_      = compiled.slot_feature_dims.size();
+        slot_alloc_phys_elems_ = compiled.total_phys_buf_elems_per_tok;
         return true;
     }
 
@@ -1578,18 +1635,20 @@ private:
             if (step.kind == FusedStepKind::FusedResidualNorm) {
                 const auto& nr = ops[static_cast<size_t>(step.op_begin)];
                 const auto& nn = ops[static_cast<size_t>(step.op_begin + 1)];
+                const auto& sn = compiled.op_shapes[static_cast<size_t>(step.op_begin + 1)];
                 const DeviceWeight* wn = find_weight(nn.weight);
                 if (!wn) return false;
                 const int D = wn->in_dim;
+                const float eps = (sn.eps > 0.0f) ? sn.eps : cfg_.rms_eps;
                 if ((D & 31) == 0) {
                     cuda_kernels::rmsnorm_quant_q8_1_decode_kernel<<<1, 256, 0, stream_>>>(
                         slot_bufs_.at(nr.in0), slot_bufs_.at(nr.in1), wn->d_f32,
-                        slot_bufs_.at(nn.out), d_act_qs_, d_act_d_, D, cfg_.rms_eps);
+                        slot_bufs_.at(nn.out), d_act_qs_, d_act_d_, D, eps);
                     q8_ready_slot = nn.out;
                 } else {
                     cuda_kernels::fused_residual_rmsnorm_f32_kernel<<<1, 256, 0, stream_>>>(
                         slot_bufs_.at(nr.in0), slot_bufs_.at(nr.in1), wn->d_f32,
-                        slot_bufs_.at(nn.out), 1, D, cfg_.rms_eps);
+                        slot_bufs_.at(nn.out), 1, D, eps);
                     q8_ready_slot.clear();
                 }
                 continue;
@@ -1603,10 +1662,12 @@ private:
                 const int layer = std::max(0, nc.layer_idx);
                 half* layer_ptr = dc.d_f16 + static_cast<size_t>(layer) * static_cast<size_t>(dc.spec.length) * static_cast<size_t>(dc.spec.feature_dim);
                 const int cur_hd = (sr.head_dim > 0) ? sr.head_dim : head_dim;
+                const int cur_nh = (sr.n_head > 0) ? sr.n_head : sr.n_head_kv;
                 const float rbase = (sr.rope_base > 0.0f) ? sr.rope_base : cfg_.rope_base;
-                const int total = sr.n_head_kv * (cur_hd >> 1);
+                const float* rf_ptr = (!nr.weight.empty() && find_weight(nr.weight)) ? find_weight(nr.weight)->d_f32 : nullptr;
+                const int total = cur_nh * (cur_hd >> 1);
                 cuda_kernels::fused_rope_neox_cache_append_f16_kernel<<<(total + 127) / 128, 128, 0, stream_>>>(
-                    slot_bufs_.at(nr.in0), layer_ptr, 1, sr.n_head_kv, cur_hd, 0, d_dec_pos_, rbase);
+                    slot_bufs_.at(nr.in0), layer_ptr, 1, cur_nh, cur_hd, 0, d_dec_pos_, rbase, rf_ptr);
                 slot_cache_map_[nc.out] = {nc.weight, layer};
                 continue;
             }
@@ -1634,11 +1695,20 @@ private:
                     break;
                 }
                 case OpType::RMS_NORM: {
+                    const float eps = (sh.eps > 0.0f) ? sh.eps : cfg_.rms_eps;
+                    if (node.weight.empty()) {
+                        const int slot_dim = sh.in0_dim;
+                        const int D = (sh.head_dim > 0) ? sh.head_dim : slot_dim;
+                        const int rows = (D > 0 && slot_dim > D && (slot_dim % D) == 0) ? (slot_dim / D) : 1;
+                        cuda_kernels::rmsnorm_f32_kernel<<<rows, 256, 0, stream_>>>(
+                            slot_bufs_.at(node.in0), nullptr, slot_bufs_.at(node.out), rows, D, eps);
+                        q8_ready_slot.clear();
+                        break;
+                    }
                     const DeviceWeight* w = find_weight(node.weight);
                     if (!w) return false;
                     const int D = w->in_dim;
                     const int slot_dim = (sh.in0_dim > 0) ? sh.in0_dim : D;
-                    const float eps = (sh.eps > 0.0f) ? sh.eps : cfg_.rms_eps;
                     if (D > 0 && slot_dim > D && (slot_dim % D) == 0) {
                         const int rows = slot_dim / D;
                         cuda_kernels::rmsnorm_f32_kernel<<<rows, 256, 0, stream_>>>(
@@ -1673,10 +1743,12 @@ private:
                     break;
                 }
                 case OpType::ROPE_NEOX: {
+                    const float* rf_ptr = (!node.weight.empty() && find_weight(node.weight)) ? find_weight(node.weight)->d_f32 : nullptr;
                     const int total = sh.n_head * (sh.head_dim >> 1);
                     cuda_kernels::rope_neox_kernel<<<(total + 127) / 128, 128, 0, stream_>>>(
                         slot_bufs_.at(node.in0), slot_bufs_.at(node.out),
-                        1, sh.n_head, sh.head_dim, 0, d_dec_pos_, sh.rope_base);
+                        1, sh.n_head, sh.head_dim, 0, d_dec_pos_, sh.rope_base, rf_ptr);
+                    if (q8_ready_slot == node.out) q8_ready_slot.clear();
                     break;
                 }
                 case OpType::CACHE_APPEND: {
@@ -1968,10 +2040,12 @@ private:
                 const int layer = std::max(0, nc.layer_idx);
                 half* layer_ptr = dc.d_f16 + static_cast<size_t>(layer) * static_cast<size_t>(dc.spec.length) * static_cast<size_t>(dc.spec.feature_dim);
                 const int cur_hd = (sr.head_dim > 0) ? sr.head_dim : head_dim;
+                const int cur_nh = (sr.n_head > 0) ? sr.n_head : sr.n_head_kv;
                 const float rbase = (sr.rope_base > 0.0f) ? sr.rope_base : cfg_.rope_base;
-                const int total = cur_L * sr.n_head_kv * (cur_hd >> 1);
+                const float* rf_ptr = (!nr.weight.empty() && find_weight(nr.weight)) ? find_weight(nr.weight)->d_f32 : nullptr;
+                const int total = cur_L * cur_nh * (cur_hd >> 1);
                 cuda_kernels::fused_rope_neox_cache_append_f16_kernel<<<(total + 255) / 256, 256, 0, stream_>>>(
-                    slot_bufs_.at(nr.in0), layer_ptr, cur_L, sr.n_head_kv, cur_hd, n_past, nullptr, rbase);
+                    slot_bufs_.at(nr.in0), layer_ptr, cur_L, cur_nh, cur_hd, n_past, nullptr, rbase, rf_ptr);
                 slot_cache_map_[nc.out] = {nc.weight, layer};
                 prof_end(3);
                 continue;
@@ -1986,8 +2060,19 @@ private:
                 else if (node.op == OpType::RMS_NORM || node.op == OpType::RESIDUAL_ADD) bkt = 2;
                 else if (node.op == OpType::ROPE_NEOX || node.op == OpType::CACHE_APPEND || node.op == OpType::CACHE_RING) bkt = 3;
                 else if (node.op == OpType::SWIGLU || node.op == OpType::GEGLU) bkt = 4;
+                bool allow_q8_only = false;
+                if ((node.op == OpType::SWIGLU || node.op == OpType::GEGLU) &&
+                    oi + 1 < static_cast<int>(ops.size())) {
+                    const auto& next = ops[static_cast<size_t>(oi + 1)];
+                    if (next.op == OpType::LINEAR && next.in0 == node.out) {
+                        const DeviceWeight* nw = find_weight(next.weight);
+                        if (nw && nw->type == cuda_detail::GgmlTensorType::Q8_0) {
+                            allow_q8_only = true;
+                        }
+                    }
+                }
                 prof_begin();
-                if (!run_single_op_prefill(node, sh, cur_L, n_past)) return false;
+                if (!run_single_op_prefill(node, sh, cur_L, n_past, allow_q8_only)) return false;
                 prof_end(bkt);
             }
         }
@@ -2008,7 +2093,7 @@ private:
         return true;
     }
 
-    bool run_single_op_prefill(const OpNode& node, const OpShapeInfo& sh, int L, int n_past) {
+    bool run_single_op_prefill(const OpNode& node, const OpShapeInfo& sh, int L, int n_past, bool allow_q8_only_act = false) {
         switch (node.op) {
             case OpType::EMBEDDING: {
                 const DeviceWeight* w = find_weight(node.weight);
@@ -2028,11 +2113,20 @@ private:
                 return true;
             }
             case OpType::RMS_NORM: {
+                const float eps = (sh.eps > 0.0f) ? sh.eps : cfg_.rms_eps;
+                if (node.weight.empty()) {
+                    const int slot_dim = sh.in0_dim;
+                    const int D = (sh.head_dim > 0) ? sh.head_dim : slot_dim;
+                    const int total_rows = L * ((D > 0 && slot_dim > D && (slot_dim % D) == 0) ? (slot_dim / D) : 1);
+                    cuda_kernels::rmsnorm_f32_kernel<<<total_rows, 256, 0, stream_>>>(
+                        slot_bufs_.at(node.in0), nullptr, slot_bufs_.at(node.out), total_rows, D, eps);
+                    if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
+                    return true;
+                }
                 const DeviceWeight* w = find_weight(node.weight);
                 if (!w) return false;
                 const int D = w->in_dim;
                 const int slot_dim = (sh.in0_dim > 0) ? sh.in0_dim : D;
-                const float eps = (sh.eps > 0.0f) ? sh.eps : cfg_.rms_eps;
                 if (D > 0 && slot_dim > D && (slot_dim % D) == 0) {
                     const int total_rows = L * (slot_dim / D);
                     cuda_kernels::rmsnorm_f32_kernel<<<total_rows, 256, 0, stream_>>>(
@@ -2151,13 +2245,16 @@ private:
                     cuda_kernels::add_bias_rows_kernel<<<(tot + 255) / 256, 256, 0, stream_>>>(
                         y_ptr, b_ptr, L, w->out_dim);
                 }
+                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
                 return true;
             }
             case OpType::ROPE_NEOX: {
+                const float* rf_ptr = (!node.weight.empty() && find_weight(node.weight)) ? find_weight(node.weight)->d_f32 : nullptr;
                 const int total = L * sh.n_head * (sh.head_dim >> 1);
                 cuda_kernels::rope_neox_kernel<<<(total + 255) / 256, 256, 0, stream_>>>(
                     slot_bufs_.at(node.in0), slot_bufs_.at(node.out),
-                    L, sh.n_head, sh.head_dim, n_past, nullptr, sh.rope_base);
+                    L, sh.n_head, sh.head_dim, n_past, nullptr, sh.rope_base, rf_ptr);
+                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
                 return true;
             }
             case OpType::CACHE_APPEND: {
@@ -2228,14 +2325,16 @@ private:
                 const std::string& k_slot = (node.extra_outs.size() >= 2) ? node.extra_outs[0] : node.out2;
                 const std::string& v_slot = (node.extra_outs.size() >= 2) ? node.extra_outs[1] : node.bias;
                 const int d = sh.out_dim;
-                const int total = L * 3 * d;
+                const int total = L * d;
                 cuda_kernels::slice_qkv_f32_kernel<<<(total + 255) / 256, 256, 0, stream_>>>(
                     slot_bufs_.at(node.in0),
                     slot_bufs_.at(node.out),
                     slot_bufs_.at(k_slot),
                     slot_bufs_.at(v_slot),
                     L, d);
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
+                if (prefill_q8_slot_ == node.out || prefill_q8_slot_ == k_slot || prefill_q8_slot_ == v_slot) {
+                    prefill_q8_slot_.clear();
+                }
                 return true;
             }
             case OpType::BIDIR_ATTENTION: {
@@ -2387,7 +2486,10 @@ private:
         phys_bufs_.clear();
         slot_bufs_.clear();
         slot_dims_cache_.clear();
-        slot_alloc_L_ = 0;
+        slot_alloc_L_          = 0;
+        slot_alloc_ir_ops_     = 0;
+        slot_alloc_slots_      = 0;
+        slot_alloc_phys_elems_ = 0;
         if (d_dequant_buf_) { cudaFree(d_dequant_buf_); d_dequant_buf_ = nullptr; max_layer_weight_elems_ = 0; }
     }
 
@@ -2432,7 +2534,10 @@ private:
 
     std::unordered_map<std::string, float*>       slot_bufs_;
     std::unordered_map<std::string, int>          slot_dims_cache_;
-    int                                           slot_alloc_L_ = 0;
+    int                                           slot_alloc_L_          = 0;
+    size_t                                        slot_alloc_ir_ops_     = 0;
+    size_t                                        slot_alloc_slots_      = 0;
+    size_t                                        slot_alloc_phys_elems_ = 0;
 
     float*   d_dequant_buf_          = nullptr;
     size_t   max_layer_weight_elems_ = 0;

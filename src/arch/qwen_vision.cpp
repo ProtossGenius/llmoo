@@ -57,10 +57,7 @@ ModelIR build_qwen_vision(const ModelConfig& cfg, const TensorShapeMap& weight_s
     Slot post   = ssa_layernorm(x, post_ln_w, post_ln_b);
     Slot merged = ssa_spatial_merge(post);
     Slot mm0    = ssa_gelu(ssa_linear(merged, "mm.0.weight", "mm.0.bias"));
-    Slot mm2    = ssa_linear(mm0, "mm.2.weight", "mm.2.bias");
-    // 兼容最终 logits 槽位命名
-    g.emit({OpType::SCALE, -1, mm2.name, "", "", g.logits.name, "", "", "", {}});
-    g.ir.ops.back().attr.scale = 1.0f;
+    mm0 >> linear("mm.2.weight", "mm.2.bias") >> g.logits;
 
     return g.build();
 }
