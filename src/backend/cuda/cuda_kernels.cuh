@@ -786,11 +786,72 @@ __global__ void gqa_attention_decode_f16_kernel(const float* __restrict__ q,
     if (h >= n_head) return;
     const int wid    = threadIdx.x >> 5;
     const int lane   = threadIdx.x & 31;
-    const int n_warp = blockDim.x >> 5; // 4
+    const int n_warp = blockDim.x >> 5; // up to 8
 
     const int kv_h   = h / (n_head / n_head_kv);
     const int kv_dim = n_head_kv * head_dim;
     const int kv_len = (d_pos ? *d_pos : n_past) + 1;
+
+    __shared__ float sm_m[8];
+    __shared__ float sm_l[8];
+    __shared__ float sm_o[8][256];
+
+    if (head_dim == 64) {
+        const float2 q2 = reinterpret_cast<const float2*>(q + h * 64)[lane];
+        float2 o2 = make_float2(0.0f, 0.0f);
+        float m_w = -1e20f;
+        float l_w = 0.0f;
+
+        for (int t = wid; t < kv_len; t += n_warp) {
+            const size_t base = static_cast<size_t>(t) * static_cast<size_t>(kv_dim) + static_cast<size_t>(kv_h * 64);
+            const float2 k2 = __half22float2(reinterpret_cast<const half2*>(k_cache + base)[lane]);
+            float dot = fmaf(q2.x, k2.x, q2.y * k2.y);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                dot += __shfl_xor_sync(0xffffffffu, dot, off);
+            }
+            dot *= scale;
+
+            const float m_new = fmaxf(m_w, dot);
+            const float alpha = __expf(m_w - m_new);
+            const float p     = __expf(dot - m_new);
+            l_w = fmaf(l_w, alpha, p);
+
+            const float2 v2 = __half22float2(reinterpret_cast<const half2*>(v_cache + base)[lane]);
+            o2.x = fmaf(p, v2.x, o2.x * alpha);
+            o2.y = fmaf(p, v2.y, o2.y * alpha);
+            m_w  = m_new;
+        }
+
+        if (lane == 0) {
+            sm_m[wid] = (l_w > 0.0f) ? m_w : -FLT_MAX;
+            sm_l[wid] = l_w;
+        }
+        sm_o[wid][lane * 2]     = o2.x;
+        sm_o[wid][lane * 2 + 1] = o2.y;
+        __syncthreads();
+
+        if (wid == 0) {
+            float m_all = -FLT_MAX;
+            for (int w = 0; w < n_warp; ++w) {
+                if (sm_l[w] > 0.0f) m_all = fmaxf(m_all, sm_m[w]);
+            }
+            float l_all = 0.0f;
+            float w_fac[8];
+            for (int w = 0; w < n_warp; ++w) {
+                w_fac[w] = (sm_l[w] > 0.0f) ? __expf(sm_m[w] - m_all) : 0.0f;
+                l_all += sm_l[w] * w_fac[w];
+            }
+            const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+            float acc0 = 0.0f, acc1 = 0.0f;
+            for (int w = 0; w < n_warp; ++w) {
+                acc0 = fmaf(sm_o[w][lane * 2],     w_fac[w], acc0);
+                acc1 = fmaf(sm_o[w][lane * 2 + 1], w_fac[w], acc1);
+            }
+            reinterpret_cast<float2*>(out + h * 64)[lane] = make_float2(acc0 * inv_l, acc1 * inv_l);
+        }
+        return;
+    }
 
     float q_reg[8];
     float o_reg[8];
@@ -811,27 +872,26 @@ __global__ void gqa_attention_decode_f16_kernel(const float* __restrict__ q,
         float dot = 0.0f;
         int e = 0;
         for (int d = lane; d < head_dim; d += 32) {
-            dot += q_reg[e++] * __half2float(kt[d]);
+            dot = fmaf(q_reg[e++], __half2float(kt[d]), dot);
         }
-        dot = warp_reduce_sum(dot) * scale;
-        dot = __shfl_sync(0xffffffffu, dot, 0);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        }
+        dot *= scale;
 
         const float m_new = fmaxf(m_w, dot);
-        const float alpha = (m_w == -FLT_MAX) ? 0.0f : expf(m_w - m_new);
-        const float p     = expf(dot - m_new);
-        l_w = l_w * alpha + p;
+        const float alpha = (m_w == -FLT_MAX) ? 0.0f : __expf(m_w - m_new);
+        const float p     = __expf(dot - m_new);
+        l_w = fmaf(l_w, alpha, p);
 
         e = 0;
         for (int d = lane; d < head_dim; d += 32) {
-            o_reg[e] = o_reg[e] * alpha + p * __half2float(vt[d]);
+            o_reg[e] = fmaf(p, __half2float(vt[d]), o_reg[e] * alpha);
             e++;
         }
         m_w = m_new;
     }
-
-    __shared__ float sm_m[4];
-    __shared__ float sm_l[4];
-    __shared__ float sm_o[4][256];
 
     if (lane == 0) {
         sm_m[wid] = m_w;
@@ -851,16 +911,16 @@ __global__ void gqa_attention_decode_f16_kernel(const float* __restrict__ q,
             if (sm_l[w] > 0.0f) m_all = fmaxf(m_all, sm_m[w]);
         }
         float l_all = 0.0f;
-        float w_fac[4];
+        float w_fac[8];
         for (int w = 0; w < n_warp; ++w) {
-            w_fac[w] = (sm_l[w] > 0.0f) ? expf(sm_m[w] - m_all) : 0.0f;
+            w_fac[w] = (sm_l[w] > 0.0f) ? __expf(sm_m[w] - m_all) : 0.0f;
             l_all += sm_l[w] * w_fac[w];
         }
         const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
         for (int d = lane; d < head_dim; d += 32) {
             float acc = 0.0f;
             for (int w = 0; w < n_warp; ++w) {
-                acc += sm_o[w][d] * w_fac[w];
+                acc = fmaf(sm_o[w][d], w_fac[w], acc);
             }
             out[h * head_dim + d] = acc * inv_l;
         }

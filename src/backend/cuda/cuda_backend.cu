@@ -108,6 +108,7 @@ struct CudaArchPolicy {
         if ((in_dim & 31) != 0) return Q8GemmStrategy::FallbackCublasF32;
         if (T == 1) return Q8GemmStrategy::WarpGemv128B;
         if (has_int8_tc) {
+            if (T <= 8) return Q8GemmStrategy::Dp4aSkinny32x16K64;
             if (T <= 32) return Q8GemmStrategy::TensorCore64x32;
             return Q8GemmStrategy::TensorCore64x64;
         }
@@ -925,7 +926,7 @@ public:
                                     slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
                                     wq->in_dim);
                             }
-                        } else if (policy_.has_int8_tc && align64 && cur_T <= 32) {
+                        } else if (policy_.has_int8_tc && align64 && cur_T > 8 && cur_T <= 32) {
                             dim3 grid(tot_rows >> 6, (cur_T + 31) / 32);
                             cuda_kernels_sm80::fused_qkv_gemm_q8_0_q8_1_tc_64x32_sm80_kernel<<<grid, 128, 0, stream_>>>(
                                 wq->d_qs, wq->d_scales, bq, wq->out_dim,
@@ -934,7 +935,7 @@ public:
                                 d_act_qs_, d_act_d_,
                                 slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
                                 cur_T, wq->in_dim);
-                        } else if (policy_.has_int8_tc && align64) {
+                        } else if (policy_.has_int8_tc && align64 && cur_T > 32) {
                             dim3 grid(tot_rows >> 6, (cur_T + 63) / 64);
                             cuda_kernels_sm80::fused_qkv_gemm_q8_0_q8_1_tc_64x64_sm80_kernel<<<grid, 256, 0, stream_>>>(
                                 wq->d_qs, wq->d_scales, bq, wq->out_dim,
@@ -1584,7 +1585,7 @@ private:
                     const auto& vc   = caches_.at(vref.first);
                     const half* k_ptr = kc.d_f16 + static_cast<size_t>(kref.second) * static_cast<size_t>(kc.spec.length) * static_cast<size_t>(kc.spec.feature_dim);
                     const half* v_ptr = vc.d_f16 + static_cast<size_t>(vref.second) * static_cast<size_t>(vc.spec.length) * static_cast<size_t>(vc.spec.feature_dim);
-                    cuda_kernels::gqa_attention_decode_f16_kernel<<<cfg_.n_head, 128, 0, stream_>>>(
+                    cuda_kernels::gqa_attention_decode_f16_kernel<<<cfg_.n_head, 256, 0, stream_>>>(
                         slot_bufs_.at(node.in0), k_ptr, v_ptr, slot_bufs_.at(node.out),
                         cfg_.n_head, cfg_.n_head_kv, head_dim, 0, d_dec_pos_, attn_scale);
                     if (q8_ready_slot == node.out) q8_ready_slot.clear();
@@ -1963,7 +1964,7 @@ private:
                 const half* k_ptr = kc.d_f16 + static_cast<size_t>(kref.second) * static_cast<size_t>(kc.spec.length) * static_cast<size_t>(kc.spec.feature_dim);
                 const half* v_ptr = vc.d_f16 + static_cast<size_t>(vref.second) * static_cast<size_t>(vc.spec.length) * static_cast<size_t>(vc.spec.feature_dim);
                 if (L == 1) {
-                    cuda_kernels::gqa_attention_decode_f16_kernel<<<cfg_.n_head, 128, 0, stream_>>>(
+                    cuda_kernels::gqa_attention_decode_f16_kernel<<<cfg_.n_head, 256, 0, stream_>>>(
                         slot_bufs_.at(node.in0), k_ptr, v_ptr, slot_bufs_.at(node.out),
                         cfg_.n_head, cfg_.n_head_kv, head_dim, n_past, nullptr, attn_scale);
                 } else if (head_dim == 64) {
