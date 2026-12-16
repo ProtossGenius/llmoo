@@ -92,6 +92,8 @@ target_sources(llmoo
     INTERFACE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/arch/qwen2.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/arch/qwen4.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/arch/qwen_vision.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/arch/gemma4.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/arch/mnist_mlp.cpp
 )
 
