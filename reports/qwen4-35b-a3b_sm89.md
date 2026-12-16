@@ -24,3 +24,10 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | `1` | 320 | 0.284 | **900.70** | 0.841 | **76.10** | 284.39 |
 | `4` | 1280 | 0.421 | **2434.86** | 2.445 | **104.72** | 446.76 |
+
+## 4. `llmoo` 原生 CUDA Qwen4-35B-A3B 后端落地路线
+
+1. **已完成基础设施**：量化感知 IR 路由（`TensorShape::dtype` + `TargetCapabilities::fast_quant_mask / can_fuse_quant`）、`gguf_loader.hpp` 全量化枚举（`Q4_0 / Q4_1 / Q5_0 / Q6_K / Q8_0 / BF16`）、`sm_80+` 通用 INT8 Tensor Core (`mma.sync.m16n8k32`) 与 8-Warp `half2` FlashDecoding。
+2. **下一步里程碑（独立迭代）**：
+   - **B1（混合量化权重与 PLE 卸载）**：在 `cuda_backend.cu` 中支持 `Q4_0/Q4_1/Q5_0/Q6_K/BF16` 显存权重与 `per_layer_token_embd` SSD-mmap 按需查表，使 `29.95 GiB` 模型主体（`19.2 GiB`）零 OOM 载入 L4 24 GB VRAM；
+   - **B2（Qwen4 复合算子 CUDA 核）**：按 `src/arch/qwen4.cpp` 声明图实现 `HC_EXPAND/PRE_MIX/INJECT/FINAL_MIX`、`GATED_DELTANET`（30 层 SSM）、`QSA_ATTENTION`（10 层 Top-K 稀疏注意力）、`SPARSE_MOE`（256-expert Top-8 + Shared Expert）与 `PLE_LAYER`。
