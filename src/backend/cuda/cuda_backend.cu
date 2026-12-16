@@ -752,8 +752,8 @@ public:
                 cuda_kernels::gemv_q8_0_q8_1_kernel<<<grid_mv, 128, 0, stream_>>>(
                     w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, w->out_dim, w->in_dim);
             } else if (T_cur <= 32) {
-                dim3 grid((w->out_dim + 63) / 64, (T_cur + 15) / 16);
-                cuda_kernels_sm61::gemm_q8_0_q8_1_dp4a_64x16_sm61_kernel<<<grid, 128, 0, stream_>>>(
+                dim3 grid((w->out_dim + 31) / 32, (T_cur + 15) / 16);
+                cuda_kernels_sm61::gemm_q8_0_q8_1_dp4a_32x16_k64_sm61_kernel<<<grid, 128, 0, stream_>>>(
                     w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, T_cur, w->out_dim, w->in_dim);
             } else {
                 dim3 grid((w->out_dim + 63) / 64, (T_cur + 63) / 64);
@@ -832,9 +832,9 @@ public:
                                 d_act_qs_, d_act_d_,
                                 slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
                                 wq->in_dim);
-                        } else if (cur_T <= 32 && (wq->out_dim & 63) == 0 && (wk->out_dim & 63) == 0 && (wv->out_dim & 63) == 0) {
-                            dim3 grid(tot_rows >> 6, (cur_T + 15) / 16);
-                            cuda_kernels_sm61::fused_qkv_gemm_q8_0_q8_1_64x16_sm61_kernel<<<grid, 128, 0, stream_>>>(
+                        } else if (cur_T <= 32 && (wq->out_dim & 31) == 0 && (wk->out_dim & 31) == 0 && (wv->out_dim & 31) == 0) {
+                            dim3 grid(tot_rows >> 5, (cur_T + 15) / 16);
+                            cuda_kernels_sm61::fused_qkv_gemm_q8_0_q8_1_32x16_k64_sm61_kernel<<<grid, 128, 0, stream_>>>(
                                 wq->d_qs, wq->d_scales, bq, wq->out_dim,
                                 wk->d_qs, wk->d_scales, bk, wk->out_dim,
                                 wv->d_qs, wv->d_scales, bv, wv->out_dim,

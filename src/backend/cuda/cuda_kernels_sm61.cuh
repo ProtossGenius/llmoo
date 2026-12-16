@@ -700,47 +700,48 @@ __global__ void fused_swiglu_quant_q8_1_kernel(const float* __restrict__ gate,
 }
 
 // ============================================================================
-// 4. Skinny-N 64x16x32 双缓冲 Shared-Memory __dp4a GEMM (2 <= B <= 32)
-//    - 128 线程 (4 Warp) 计算 64 行 x 16 列，每线程仅 4x2=8 累加器（~44 REG, 0 spill）
-//    - W 采用 16 字节对齐 int4 向量化加载（跨 16 路并发复用），X 在 SMEM 跨 64 行复用
+// 4. Skinny-N 32x16x64 双缓冲 Shared-Memory __dp4a GEMM (2 <= B <= 32)
+//    - 128 线程 (4 Warp) 计算 32 行 x 16 列，每线程仅 2x2=4 累加器（低寄存器满 Occupancy）
+//    - BK=64 (2 个 Q8 块)：每行 4 线程连续 int4 加载 64B，同步减半且 o_proj/down_proj Grid 翻倍
 // ============================================================================
-__device__ __forceinline__ void gemm_q8_0_q8_1_dp4a_64x16_tile_device(const int8_t* __restrict__ w_qs,
-                                                                      const half* __restrict__ w_d,
-                                                                      const float* __restrict__ bias,
-                                                                      const int8_t* __restrict__ x_qs,
-                                                                      const float* __restrict__ x_d,
-                                                                      float* __restrict__ y,
-                                                                      int m0,
-                                                                      int n0,
-                                                                      int T,
-                                                                      int out_dim,
-                                                                      int in_dim) {
-    __shared__ int32_t smW[2][8][68];
-    __shared__ float   smWd[2][68];
-    __shared__ int32_t smX[2][8][17];
-    __shared__ float   smXd[2][16];
+__device__ __forceinline__ void gemm_q8_0_q8_1_dp4a_32x16_k64_tile_device(const int8_t* __restrict__ w_qs,
+                                                                          const half* __restrict__ w_d,
+                                                                          const float* __restrict__ bias,
+                                                                          const int8_t* __restrict__ x_qs,
+                                                                          const float* __restrict__ x_d,
+                                                                          float* __restrict__ y,
+                                                                          int m0,
+                                                                          int n0,
+                                                                          int T,
+                                                                          int out_dim,
+                                                                          int in_dim) {
+    __shared__ int32_t smW[2][16][36];
+    __shared__ float   smWd[2][2][36];
+    __shared__ int32_t smX[2][16][17];
+    __shared__ float   smXd[2][2][16];
 
     const int tid      = threadIdx.x; // 0..127
-    const int ty       = tid >> 3;    // 0..15 -> 4 rows
+    const int ty       = tid >> 3;    // 0..15 -> 2 rows
     const int tx       = tid & 7;     // 0..7  -> 2 cols
-    const int r0       = ty << 2;     // 0..60
+    const int r0       = ty << 1;     // 0..30
     const int c0       = tx << 1;     // 0..14
     const int n_blocks = in_dim >> 5;
     const int in_dim4  = in_dim >> 2;
     if (n_blocks <= 0) return;
 
-    const int w_row     = tid >> 1;          // 0..63
-    const int w_k4_base = (tid & 1) << 2;    // 0 or 4 (16B aligned)
+    const int w_row     = tid >> 2;          // 0..31
+    const int w_k4_base = (tid & 3) << 2;    // 0, 4, 8, 12 (16B aligned, 4 threads = 64B/row)
+    const int w_bhalf   = w_k4_base >> 3;    // 0 or 1
     const int x_col     = tid >> 3;          // 0..15
     const int x_k4      = tid & 7;           // 0..7
 
     const int32_t* x32 = reinterpret_cast<const int32_t*>(x_qs);
 
-    auto load_stage = [&](int blk, int buf) {
+    auto load_stage = [&](int blk0, int buf) {
         const int gr = m0 + w_row;
-        if (gr < out_dim) {
+        if (gr < out_dim && (blk0 + w_bhalf) < n_blocks) {
             const int4 v = *reinterpret_cast<const int4*>(
-                w_qs + static_cast<size_t>(gr) * static_cast<size_t>(in_dim) + (blk << 5) + (w_k4_base << 2));
+                w_qs + static_cast<size_t>(gr) * static_cast<size_t>(in_dim) + (blk0 << 5) + (w_k4_base << 2));
             smW[buf][w_k4_base + 0][w_row] = v.x;
             smW[buf][w_k4_base + 1][w_row] = v.y;
             smW[buf][w_k4_base + 2][w_row] = v.z;
@@ -752,123 +753,131 @@ __device__ __forceinline__ void gemm_q8_0_q8_1_dp4a_64x16_tile_device(const int8
             smW[buf][w_k4_base + 3][w_row] = 0;
         }
         if (tid < 64) {
-            const int r = m0 + tid;
-            smWd[buf][tid] = (r < out_dim)
-                ? __half2float(w_d[static_cast<size_t>(r) * static_cast<size_t>(n_blocks) + blk])
+            const int bh  = tid >> 5;
+            const int r   = tid & 31;
+            const int gr2 = m0 + r;
+            const int blk = blk0 + bh;
+            smWd[buf][bh][r] = (gr2 < out_dim && blk < n_blocks)
+                ? __half2float(w_d[static_cast<size_t>(gr2) * static_cast<size_t>(n_blocks) + blk])
                 : 0.0f;
         }
         const int gc = n0 + x_col;
-        smX[buf][x_k4][x_col] = (gc < T)
-            ? x32[static_cast<size_t>(gc) * static_cast<size_t>(in_dim4) + (blk << 3) + x_k4]
+        smX[buf][x_k4][x_col] = (gc < T && blk0 < n_blocks)
+            ? x32[static_cast<size_t>(gc) * static_cast<size_t>(in_dim4) + (blk0 << 3) + x_k4]
             : 0;
-        if (tid < 16) {
-            const int c = n0 + tid;
-            smXd[buf][tid] = (c < T)
-                ? x_d[static_cast<size_t>(c) * static_cast<size_t>(n_blocks) + blk]
+        smX[buf][8 + x_k4][x_col] = (gc < T && (blk0 + 1) < n_blocks)
+            ? x32[static_cast<size_t>(gc) * static_cast<size_t>(in_dim4) + ((blk0 + 1) << 3) + x_k4]
+            : 0;
+        if (tid < 32) {
+            const int bh  = tid >> 4;
+            const int c   = tid & 15;
+            const int gc2 = n0 + c;
+            const int blk = blk0 + bh;
+            smXd[buf][bh][c] = (gc2 < T && blk < n_blocks)
+                ? x_d[static_cast<size_t>(gc2) * static_cast<size_t>(n_blocks) + blk]
                 : 0.0f;
         }
     };
 
-    float acc[4][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+    float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
 
     load_stage(0, 0);
     __syncthreads();
 
-    for (int blk = 0; blk < n_blocks; ++blk) {
-        const int cur = blk & 1;
+    for (int blk0 = 0, step = 0; blk0 < n_blocks; blk0 += 2, ++step) {
+        const int cur = step & 1;
         const int nxt = cur ^ 1;
-        if (blk + 1 < n_blocks) {
-            load_stage(blk + 1, nxt);
+        if (blk0 + 2 < n_blocks) {
+            load_stage(blk0 + 2, nxt);
         }
 
-        int isum[4][2] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
         #pragma unroll
-        for (int k4 = 0; k4 < 8; ++k4) {
-            const int32_t w0 = smW[cur][k4][r0 + 0];
-            const int32_t w1 = smW[cur][k4][r0 + 1];
-            const int32_t w2 = smW[cur][k4][r0 + 2];
-            const int32_t w3 = smW[cur][k4][r0 + 3];
-            const int32_t x0 = smX[cur][k4][c0 + 0];
-            const int32_t x1 = smX[cur][k4][c0 + 1];
-
-            isum[0][0] = dp4a_i8(w0, x0, isum[0][0]);
-            isum[0][1] = dp4a_i8(w0, x1, isum[0][1]);
-            isum[1][0] = dp4a_i8(w1, x0, isum[1][0]);
-            isum[1][1] = dp4a_i8(w1, x1, isum[1][1]);
-            isum[2][0] = dp4a_i8(w2, x0, isum[2][0]);
-            isum[2][1] = dp4a_i8(w2, x1, isum[2][1]);
-            isum[3][0] = dp4a_i8(w3, x0, isum[3][0]);
-            isum[3][1] = dp4a_i8(w3, x1, isum[3][1]);
+        for (int bh = 0; bh < 2; ++bh) {
+            int isum00 = 0, isum01 = 0, isum10 = 0, isum11 = 0;
+            const int kbase = bh << 3;
+            #pragma unroll
+            for (int k4 = 0; k4 < 8; ++k4) {
+                const int32_t w0 = smW[cur][kbase + k4][r0 + 0];
+                const int32_t w1 = smW[cur][kbase + k4][r0 + 1];
+                const int32_t x0 = smX[cur][kbase + k4][c0 + 0];
+                const int32_t x1 = smX[cur][kbase + k4][c0 + 1];
+                isum00 = dp4a_i8(w0, x0, isum00);
+                isum01 = dp4a_i8(w0, x1, isum01);
+                isum10 = dp4a_i8(w1, x0, isum10);
+                isum11 = dp4a_i8(w1, x1, isum11);
+            }
+            const float wd0 = smWd[cur][bh][r0 + 0];
+            const float wd1 = smWd[cur][bh][r0 + 1];
+            const float xd0 = smXd[cur][bh][c0 + 0];
+            const float xd1 = smXd[cur][bh][c0 + 1];
+            acc00 = fmaf(static_cast<float>(isum00), wd0 * xd0, acc00);
+            acc01 = fmaf(static_cast<float>(isum01), wd0 * xd1, acc01);
+            acc10 = fmaf(static_cast<float>(isum10), wd1 * xd0, acc10);
+            acc11 = fmaf(static_cast<float>(isum11), wd1 * xd1, acc11);
         }
 
-        const float xd0 = smXd[cur][c0 + 0];
-        const float xd1 = smXd[cur][c0 + 1];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float wd = smWd[cur][r0 + i];
-            acc[i][0] = fmaf(static_cast<float>(isum[i][0]), wd * xd0, acc[i][0]);
-            acc[i][1] = fmaf(static_cast<float>(isum[i][1]), wd * xd1, acc[i][1]);
-        }
-
-        if (blk + 1 < n_blocks) {
+        if (blk0 + 2 < n_blocks) {
             __syncthreads();
         }
     }
 
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int gr = m0 + r0 + i;
-        if (gr < out_dim) {
-            const float bval = bias ? bias[gr] : 0.0f;
-            const int gc0 = n0 + c0;
-            const int gc1 = gc0 + 1;
-            if (gc0 < T) y[static_cast<size_t>(gc0) * static_cast<size_t>(out_dim) + gr] = acc[i][0] + bval;
-            if (gc1 < T) y[static_cast<size_t>(gc1) * static_cast<size_t>(out_dim) + gr] = acc[i][1] + bval;
-        }
+    const int gr0 = m0 + r0;
+    const int gr1 = gr0 + 1;
+    const int gc0 = n0 + c0;
+    const int gc1 = gc0 + 1;
+    if (gr0 < out_dim) {
+        const float b0 = bias ? bias[gr0] : 0.0f;
+        if (gc0 < T) y[static_cast<size_t>(gc0) * static_cast<size_t>(out_dim) + gr0] = acc00 + b0;
+        if (gc1 < T) y[static_cast<size_t>(gc1) * static_cast<size_t>(out_dim) + gr0] = acc01 + b0;
+    }
+    if (gr1 < out_dim) {
+        const float b1 = bias ? bias[gr1] : 0.0f;
+        if (gc0 < T) y[static_cast<size_t>(gc0) * static_cast<size_t>(out_dim) + gr1] = acc10 + b1;
+        if (gc1 < T) y[static_cast<size_t>(gc1) * static_cast<size_t>(out_dim) + gr1] = acc11 + b1;
     }
 }
 
-__global__ void gemm_q8_0_q8_1_dp4a_64x16_sm61_kernel(const int8_t* __restrict__ w_qs,
-                                                      const half* __restrict__ w_d,
-                                                      const float* __restrict__ bias,
-                                                      const int8_t* __restrict__ x_qs,
-                                                      const float* __restrict__ x_d,
-                                                      float* __restrict__ y,
-                                                      int T,
-                                                      int out_dim,
-                                                      int in_dim) {
-    gemm_q8_0_q8_1_dp4a_64x16_tile_device(
+__global__ void gemm_q8_0_q8_1_dp4a_32x16_k64_sm61_kernel(const int8_t* __restrict__ w_qs,
+                                                          const half* __restrict__ w_d,
+                                                          const float* __restrict__ bias,
+                                                          const int8_t* __restrict__ x_qs,
+                                                          const float* __restrict__ x_d,
+                                                          float* __restrict__ y,
+                                                          int T,
+                                                          int out_dim,
+                                                          int in_dim) {
+    gemm_q8_0_q8_1_dp4a_32x16_k64_tile_device(
         w_qs, w_d, bias, x_qs, x_d, y,
-        blockIdx.x << 6, blockIdx.y << 4, T, out_dim, in_dim);
+        blockIdx.x << 5, blockIdx.y << 4, T, out_dim, in_dim);
 }
 
-__global__ void fused_qkv_gemm_q8_0_q8_1_64x16_sm61_kernel(const int8_t* __restrict__ wq_qs,
-                                                           const half* __restrict__ wq_d,
-                                                           const float* __restrict__ bq,
-                                                           int q_dim,
-                                                           const int8_t* __restrict__ wk_qs,
-                                                           const half* __restrict__ wk_d,
-                                                           const float* __restrict__ bk,
-                                                           int k_dim,
-                                                           const int8_t* __restrict__ wv_qs,
-                                                           const half* __restrict__ wv_d,
-                                                           const float* __restrict__ bv,
-                                                           int v_dim,
-                                                           const int8_t* __restrict__ x_qs,
-                                                           const float* __restrict__ x_d,
-                                                           float* __restrict__ yq,
-                                                           float* __restrict__ yk,
-                                                           float* __restrict__ yv,
-                                                           int T,
-                                                           int in_dim) {
-    const int gm0 = blockIdx.x << 6;
+__global__ void fused_qkv_gemm_q8_0_q8_1_32x16_k64_sm61_kernel(const int8_t* __restrict__ wq_qs,
+                                                               const half* __restrict__ wq_d,
+                                                               const float* __restrict__ bq,
+                                                               int q_dim,
+                                                               const int8_t* __restrict__ wk_qs,
+                                                               const half* __restrict__ wk_d,
+                                                               const float* __restrict__ bk,
+                                                               int k_dim,
+                                                               const int8_t* __restrict__ wv_qs,
+                                                               const half* __restrict__ wv_d,
+                                                               const float* __restrict__ bv,
+                                                               int v_dim,
+                                                               const int8_t* __restrict__ x_qs,
+                                                               const float* __restrict__ x_d,
+                                                               float* __restrict__ yq,
+                                                               float* __restrict__ yk,
+                                                               float* __restrict__ yv,
+                                                               int T,
+                                                               int in_dim) {
+    const int gm0 = blockIdx.x << 5;
     const int n0  = blockIdx.y << 4;
     if (gm0 < q_dim) {
-        gemm_q8_0_q8_1_dp4a_64x16_tile_device(wq_qs, wq_d, bq, x_qs, x_d, yq, gm0, n0, T, q_dim, in_dim);
+        gemm_q8_0_q8_1_dp4a_32x16_k64_tile_device(wq_qs, wq_d, bq, x_qs, x_d, yq, gm0, n0, T, q_dim, in_dim);
     } else if (gm0 < q_dim + k_dim) {
-        gemm_q8_0_q8_1_dp4a_64x16_tile_device(wk_qs, wk_d, bk, x_qs, x_d, yk, gm0 - q_dim, n0, T, k_dim, in_dim);
+        gemm_q8_0_q8_1_dp4a_32x16_k64_tile_device(wk_qs, wk_d, bk, x_qs, x_d, yk, gm0 - q_dim, n0, T, k_dim, in_dim);
     } else if (gm0 < q_dim + k_dim + v_dim) {
-        gemm_q8_0_q8_1_dp4a_64x16_tile_device(wv_qs, wv_d, bv, x_qs, x_d, yv, gm0 - q_dim - k_dim, n0, T, v_dim, in_dim);
+        gemm_q8_0_q8_1_dp4a_32x16_k64_tile_device(wv_qs, wv_d, bv, x_qs, x_d, yv, gm0 - q_dim - k_dim, n0, T, v_dim, in_dim);
     }
 }
 
