@@ -20,12 +20,23 @@ struct TargetCapabilities {
     bool        supports_cuda_graph  = false;
     bool        fuse_qkv             = false;
     bool        fuse_gate_up_swiglu  = false;
-    bool        fuse_residual_norm   = false;
-    bool        fuse_rope_cache      = false;
-    DType       preferred_kv_dtype   = DType::F16;
+    bool        fuse_residual_norm       = false;
+    bool        fuse_rope_cache          = false;
+    bool        allow_mixed_quant_fusion = false; // 若为 false，仅当参与融合的权重具有相同量化格式时才合并
+    uint32_t    fast_quant_mask          = 0u;    // 后端具备专用高速核函数（如 DP4A/TensorCore/MMQ）的量化格式位掩码
+    DType       preferred_kv_dtype       = DType::F16;
 
     constexpr bool supports_op(OpType op) const noexcept {
         return (supported_ops_mask & op_bit(op)) != 0;
+    }
+
+    constexpr bool has_fast_quant(DType dt) const noexcept {
+        return (fast_quant_mask & dtype_bit(dt)) != 0;
+    }
+
+    constexpr bool can_fuse_quant(DType a, DType b) const noexcept {
+        if (allow_mixed_quant_fusion) return true;
+        return a == b;
     }
 
     void allow_op(OpType op) noexcept {
@@ -46,9 +57,10 @@ enum class FusedStepKind : uint8_t {
 };
 
 struct FusedExecStep {
-    FusedStepKind kind     = FusedStepKind::SingleOp;
-    int           op_begin = 0;
-    int           op_end   = 0;
+    FusedStepKind kind         = FusedStepKind::SingleOp;
+    int           op_begin     = 0;
+    int           op_end       = 0;
+    DType         weight_dtype = DType::UNKNOWN; // 编译期解析出的权重存储/量化格式（混合格式记为 UNKNOWN）
 };
 
 // IR 编译/形状推导 Pass 为每个 cached_var 计算出的完整缓存规格

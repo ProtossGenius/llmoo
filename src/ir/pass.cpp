@@ -56,7 +56,9 @@ bool is_cross_token_or_stateful_op(OpType op) {
 
 namespace {
 
-void build_fused_exec_plan(CompiledIR& compiled, const TargetCapabilities& caps) {
+void build_fused_exec_plan(CompiledIR&               compiled,
+                           const TensorShapeMap&     weight_shapes,
+                           const TargetCapabilities& caps) {
     compiled.exec_plan.clear();
     const auto& ops = compiled.ir.ops;
     const int   n   = static_cast<int>(ops.size());
@@ -66,9 +68,15 @@ void build_fused_exec_plan(CompiledIR& compiled, const TargetCapabilities& caps)
         return slice_op > begin && slice_op < end;
     };
 
+    auto lookup_weight_dtype = [&](const std::string& w) -> DType {
+        if (w.empty()) return DType::UNKNOWN;
+        auto it = weight_shapes.find(w);
+        return (it != weight_shapes.end()) ? it->second.dtype : DType::UNKNOWN;
+    };
+
     int i = 0;
     while (i < n) {
-        // 1. FusedQKV: 同层连续 3 个共享输入 in0 的 LINEAR 且互不覆写输入
+        // 1. FusedQKV: 同层连续 3 个共享输入 in0 的 LINEAR，且满足量化同构/混合融合策略
         if (caps.fuse_qkv && i + 2 < n && !crosses_slice(i, i + 3)) {
             const auto& a = ops[static_cast<size_t>(i)];
             const auto& b = ops[static_cast<size_t>(i + 1)];
@@ -78,13 +86,20 @@ void build_fused_exec_plan(CompiledIR& compiled, const TargetCapabilities& caps)
                 !a.in0.empty() && a.in0 == b.in0 && b.in0 == c.in0 &&
                 a.out != a.in0 && b.out != a.in0 && c.out != a.in0 &&
                 a.out != b.out && a.out != c.out && b.out != c.out) {
-                compiled.exec_plan.push_back({FusedStepKind::FusedQKV, i, i + 3});
-                i += 3;
-                continue;
+                const DType da = lookup_weight_dtype(a.weight);
+                const DType db = lookup_weight_dtype(b.weight);
+                const DType dc = lookup_weight_dtype(c.weight);
+                if (caps.can_fuse_quant(da, db) && caps.can_fuse_quant(da, dc) &&
+                    caps.can_fuse_quant(db, dc)) {
+                    const DType fused_dt = (da == db && da == dc) ? da : DType::UNKNOWN;
+                    compiled.exec_plan.push_back({FusedStepKind::FusedQKV, i, i + 3, fused_dt});
+                    i += 3;
+                    continue;
+                }
             }
         }
 
-        // 2. FusedGateUpSwiGLU: LINEAR(gate) + LINEAR(up) + SWIGLU(gate, up)
+        // 2. FusedGateUpSwiGLU: LINEAR(gate) + LINEAR(up) + SWIGLU(gate, up)，校验量化兼容
         if (caps.fuse_gate_up_swiglu && i + 2 < n && !crosses_slice(i, i + 3)) {
             const auto& g = ops[static_cast<size_t>(i)];
             const auto& u = ops[static_cast<size_t>(i + 1)];
@@ -94,9 +109,14 @@ void build_fused_exec_plan(CompiledIR& compiled, const TargetCapabilities& caps)
                 !g.in0.empty() && g.in0 == u.in0 &&
                 g.out != g.in0 && u.out != g.in0 && g.out != u.out &&
                 s.in0 == g.out && s.in1 == u.out) {
-                compiled.exec_plan.push_back({FusedStepKind::FusedGateUpSwiGLU, i, i + 3});
-                i += 3;
-                continue;
+                const DType dg = lookup_weight_dtype(g.weight);
+                const DType du = lookup_weight_dtype(u.weight);
+                if (caps.can_fuse_quant(dg, du)) {
+                    const DType fused_dt = (dg == du) ? dg : DType::UNKNOWN;
+                    compiled.exec_plan.push_back({FusedStepKind::FusedGateUpSwiGLU, i, i + 3, fused_dt});
+                    i += 3;
+                    continue;
+                }
             }
         }
 
@@ -106,7 +126,7 @@ void build_fused_exec_plan(CompiledIR& compiled, const TargetCapabilities& caps)
             const auto& c = ops[static_cast<size_t>(i + 1)];
             if (r.op == OpType::ROPE_NEOX && c.op == OpType::CACHE_APPEND &&
                 r.layer_idx == c.layer_idx && r.out == c.in0) {
-                compiled.exec_plan.push_back({FusedStepKind::FusedRopeCache, i, i + 2});
+                compiled.exec_plan.push_back({FusedStepKind::FusedRopeCache, i, i + 2, DType::UNKNOWN});
                 i += 2;
                 continue;
             }
@@ -118,13 +138,15 @@ void build_fused_exec_plan(CompiledIR& compiled, const TargetCapabilities& caps)
             const auto& rn = ops[static_cast<size_t>(i + 1)];
             if (r.op == OpType::RESIDUAL_ADD && rn.op == OpType::RMS_NORM &&
                 r.out == rn.in0 && rn.out != r.out) {
-                compiled.exec_plan.push_back({FusedStepKind::FusedResidualNorm, i, i + 2});
+                const DType drn = lookup_weight_dtype(rn.weight);
+                compiled.exec_plan.push_back({FusedStepKind::FusedResidualNorm, i, i + 2, drn});
                 i += 2;
                 continue;
             }
         }
 
-        compiled.exec_plan.push_back({FusedStepKind::SingleOp, i, i + 1});
+        const DType dw = lookup_weight_dtype(ops[static_cast<size_t>(i)].weight);
+        compiled.exec_plan.push_back({FusedStepKind::SingleOp, i, i + 1, dw});
         i += 1;
     }
 }
@@ -423,8 +445,8 @@ bool compile_ir(const ModelIR&            ir,
         }
     }
 
-    // 5. 根据目标后端能力生成融合执行计划（保持原 IR 朴素清晰，由后端按 exec_plan 加速执行）
-    build_fused_exec_plan(result, caps);
+    // 5. 根据目标后端能力生成量化感知融合执行计划（保持原 IR 朴素清晰，由后端按 exec_plan 加速执行）
+    build_fused_exec_plan(result, weight_shapes, caps);
 
     out_compiled = std::move(result);
     return true;

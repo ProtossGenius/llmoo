@@ -14,24 +14,52 @@ enum class DType : uint8_t {
     F16,
     BF16,
     I64,
+    Q8_0,
+    Q4_0,
+    Q4_K,
+    Q6_K,
+    IQ4_XS,
+    UNKNOWN,
 };
+
+constexpr uint32_t dtype_bit(DType dtype) noexcept {
+    return 1u << static_cast<uint32_t>(dtype);
+}
+
+constexpr bool dtype_is_quantized(DType dtype) noexcept {
+    return dtype == DType::Q8_0 || dtype == DType::Q4_0 ||
+           dtype == DType::Q4_K || dtype == DType::Q6_K ||
+           dtype == DType::IQ4_XS;
+}
 
 constexpr size_t dtype_size_bytes(DType dtype) noexcept {
     switch (dtype) {
-        case DType::F32:  return 4;
-        case DType::F16:  return 2;
-        case DType::BF16: return 2;
-        case DType::I64:  return 8;
+        case DType::F32:     return 4;
+        case DType::F16:     return 2;
+        case DType::BF16:    return 2;
+        case DType::I64:     return 8;
+        case DType::Q8_0:    return 1; // 约 1.0625 B/elem (34B / 32)
+        case DType::Q4_0:    return 1; // 约 0.5625 B/elem (18B / 32)
+        case DType::Q4_K:    return 1;
+        case DType::Q6_K:    return 1;
+        case DType::IQ4_XS:  return 1;
+        case DType::UNKNOWN: return 4;
     }
     return 4;
 }
 
 constexpr const char* dtype_name(DType dtype) noexcept {
     switch (dtype) {
-        case DType::F32:  return "F32";
-        case DType::F16:  return "F16";
-        case DType::BF16: return "BF16";
-        case DType::I64:  return "I64";
+        case DType::F32:     return "F32";
+        case DType::F16:     return "F16";
+        case DType::BF16:    return "BF16";
+        case DType::I64:     return "I64";
+        case DType::Q8_0:    return "Q8_0";
+        case DType::Q4_0:    return "Q4_0";
+        case DType::Q4_K:    return "Q4_K";
+        case DType::Q6_K:    return "Q6_K";
+        case DType::IQ4_XS:  return "IQ4_XS";
+        case DType::UNKNOWN: return "UNKNOWN";
     }
     return "UNKNOWN";
 }
@@ -53,6 +81,7 @@ struct TensorShape {
     // GGML / llmoo convention for 2D linear weights: [in_features, out_features]
     // For 1D tensors (bias / norm): [dim, 1]
     std::vector<int64_t> dims;
+    DType                dtype = DType::F32; // 权重实际存储/量化格式（供 IR 量化感知融合与后端路由使用）
 
     int64_t in_features() const noexcept {
         return dims.empty() ? 0 : dims[0];
