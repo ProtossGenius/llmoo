@@ -39,7 +39,7 @@ This document is the engineering guide for developers and AI agents working on `
 | `include/llmoo/core/types.hpp` | `DType`, `TensorShape`, `ModelConfig`, `VocabData`, `TrainConfig`, `TrainMetrics` |
 | `include/llmoo/core/json.hpp` | Zero-dependency JSON parser (`JsonValue`) for HF/oMLX `config.json` & `tokenizer.json` |
 | `include/llmoo/ir/ops.hpp` | **Single source of truth** X-Macro `LLMOO_OP_LIST(X)`, `OpAttr`, `OpNode`, `CacheMode`, `dispatch_op` |
-| `include/llmoo/ir/graph.hpp` | `GraphBuilder`, `Slot`, `CachedVar`, IR v2 `ssa_*` functional API & `operator>>` DSL |
+| `include/llmoo/ir/graph.hpp` | `GraphBuilder`, `Slot`, `CachedVar`, unified `operator>>` pipeline DSL & auto-SSA `PendingOp::operator Slot()` |
 | `include/llmoo/ir/pass.hpp` & `src/ir/pass.cpp` | `compile_ir(...)`: `op_shapes` static validation, cache resolution, Liveness buffer aliasing, fusion `exec_plan` |
 | `include/llmoo/ir/shared_prefix.hpp` & `src/ir/shared_prefix.cpp` | `compile_shared_prefix_ir(...)`: automatic IR-to-IR 2-phase shared-prefix + `CASCADE_GQA_ATTENTION` graph pass |
 | `include/llmoo/server/openai_api.hpp` & `src/server/openai_api.cpp` | OpenAI-compatible HTTP/SSE & `/v1/shared_prefix/*` routes built on `third_party/cpp-httplib` |
@@ -130,7 +130,7 @@ Follow these 5 steps to onboard a new architecture (e.g., `llama3`, `gemma3`, `d
 If the architecture needs hyperparameters beyond `n_embd`, `n_ff`, `n_layer`, `n_head`, `n_head_kv`, `n_vocab`, `rms_eps`, `rope_base`, add them to `ModelConfig` in `include/llmoo/core/types.hpp` with sensible defaults so existing models remain unaffected.
 
 ### Step 2: Write the Declarative Architecture File (`src/arch/<name>.cpp`)
-Create `src/arch/<name>.cpp` using the unified **`>>` pipeline DSL** (avoid writing long chains of functional `ssa_*` calls) and register it with `LLMOO_REGISTER_ARCH_WITH_SHAPES` when per-layer topology depends on GGUF tensor shapes (or `LLMOO_REGISTER_ARCH` for homogeneous models):
+Create `src/arch/<name>.cpp` using the unified **`>>` pipeline DSL** and register it with `LLMOO_REGISTER_ARCH_WITH_SHAPES` when per-layer topology depends on GGUF tensor shapes (or `LLMOO_REGISTER_ARCH` for homogeneous models):
 - **Pipeline DSL & Variable Rules**:
   1. **`cached_var` 必须声明变量**：`g.cached_var(...)` 会在 `ModelIR::cached_vars` 注册持久化状态，无论如何必须先声明为局部变量再复用，严禁在表达式中重复调用。
   2. **单次使用的命名槽位直接内联 `g.var("name")` 或链式省略**：`g.var("name")` 是无状态纯构造函数，可安全重复调用；只出现一次的中间变量优先直接串联 `a >> op1() >> op2() >> b` 或内联写 `g.var("xx")`，无需在顶部预先声明一堆局部变量。

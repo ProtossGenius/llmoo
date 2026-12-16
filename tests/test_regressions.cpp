@@ -90,14 +90,12 @@ TEST(IrRegressionTest, FusedRopeCacheRespectsExtraConsumers) {
     {
         llmoo::GraphBuilder g("single_consumer");
         auto kc = g.cached_var("k_cache");
-        auto x  = llmoo::ssa_embedding(g.tokens, "emb.weight");
         llmoo::OpAttr ra;
         ra.n_head   = 2;
         ra.head_dim = 32;
-        auto rk = llmoo::ssa_rope_neox(x, ra);
-        auto ka = llmoo::ssa_cache_append(rk, kc);
-        auto out = llmoo::ssa_linear(ka, "head.weight");
-        llmoo::ssa_logit_softcap(out, 30.0f, &g.logits);
+        g.tokens >> llmoo::embedding("emb.weight") >> llmoo::rope_neox(ra)
+                 >> llmoo::cache_append(kc) >> llmoo::linear("head.weight")
+                 >> llmoo::logit_softcap(30.0f) >> g.logits;
 
         llmoo::CompiledIR compiled;
         std::string err;
@@ -113,15 +111,13 @@ TEST(IrRegressionTest, FusedRopeCacheRespectsExtraConsumers) {
     {
         llmoo::GraphBuilder g("multi_consumer");
         auto kc = g.cached_var("k_cache");
-        auto x  = llmoo::ssa_embedding(g.tokens, "emb.weight");
         llmoo::OpAttr ra;
         ra.n_head   = 2;
         ra.head_dim = 32;
-        auto rk  = llmoo::ssa_rope_neox(x, ra);
-        auto ka  = llmoo::ssa_cache_append(rk, kc);
-        auto mix = llmoo::ssa_ew_add(rk, ka);
-        auto out = llmoo::ssa_linear(mix, "head.weight");
-        llmoo::ssa_logit_softcap(out, 30.0f, &g.logits);
+        llmoo::Slot rk = g.tokens >> llmoo::embedding("emb.weight") >> llmoo::rope_neox(ra);
+        llmoo::Slot ka = rk >> llmoo::cache_append(kc);
+        rk >> llmoo::ew_add(ka) >> llmoo::linear("head.weight")
+           >> llmoo::logit_softcap(30.0f) >> g.logits;
 
         llmoo::CompiledIR compiled;
         std::string err;
@@ -181,16 +177,16 @@ TEST(IrRegressionTest, SliceQkvShapesAndDivisibleBy3Validation) {
     // 合法：96 / 3 = 32
     {
         llmoo::GraphBuilder g("ok_qkv");
-        auto qkv = llmoo::ssa_slice_qkv(g.inputs);
-        auto sum = llmoo::ssa_ew_add(llmoo::ssa_ew_add(qkv[0], qkv[1]), qkv[2]);
-        llmoo::ssa_logit_softcap(sum, 10.0f, &g.logits);
+        llmoo::Slot k = g.temp_var(), v = g.temp_var();
+        llmoo::Slot q = g.inputs >> llmoo::slice_qkv(k, v);
+        q >> llmoo::ew_add(k) >> llmoo::ew_add(v) >> llmoo::logit_softcap(10.0f) >> g.logits;
 
         llmoo::CompiledIR compiled;
         std::string err;
         ASSERT_TRUE(llmoo::compile_ir(g.build(), cfg, {}, compiled, &err)) << err;
-        EXPECT_EQ(compiled.slot_feature_dims.at(qkv[0].name), 32);
-        EXPECT_EQ(compiled.slot_feature_dims.at(qkv[1].name), 32);
-        EXPECT_EQ(compiled.slot_feature_dims.at(qkv[2].name), 32);
+        EXPECT_EQ(compiled.slot_feature_dims.at(q.name), 32);
+        EXPECT_EQ(compiled.slot_feature_dims.at(k.name), 32);
+        EXPECT_EQ(compiled.slot_feature_dims.at(v.name), 32);
     }
 
     // 非法：input_dim = 95 不能被 3 整除
@@ -198,8 +194,8 @@ TEST(IrRegressionTest, SliceQkvShapesAndDivisibleBy3Validation) {
         llmoo::ModelConfig bad_cfg = cfg;
         bad_cfg.input_dim = 95;
         llmoo::GraphBuilder g("bad_qkv");
-        auto qkv = llmoo::ssa_slice_qkv(g.inputs);
-        llmoo::ssa_logit_softcap(qkv[0], 10.0f, &g.logits);
+        llmoo::Slot k = g.temp_var(), v = g.temp_var();
+        g.inputs >> llmoo::slice_qkv(k, v) >> llmoo::logit_softcap(10.0f) >> g.logits;
 
         llmoo::CompiledIR compiled;
         std::string err;
@@ -220,8 +216,7 @@ TEST(IrRegressionTest, StaticShapeValidationRejectsInvalidGraphs) {
     // A. SLICE 越界
     {
         llmoo::GraphBuilder g("slice_oob");
-        auto s = llmoo::ssa_slice_feat(g.inputs, 12, 8);
-        llmoo::ssa_logit_softcap(s, 10.0f, &g.logits);
+        g.inputs >> llmoo::slice_feat(12, 8) >> llmoo::logit_softcap(10.0f) >> g.logits;
         llmoo::CompiledIR compiled;
         std::string err;
         EXPECT_FALSE(llmoo::compile_ir(g.build(), cfg, {}, compiled, &err));
@@ -234,8 +229,7 @@ TEST(IrRegressionTest, StaticShapeValidationRejectsInvalidGraphs) {
         llmoo::OpAttr ra;
         ra.n_head   = 2;
         ra.head_dim = 7;
-        auto r = llmoo::ssa_rope_neox(g.inputs, ra);
-        llmoo::ssa_logit_softcap(r, 10.0f, &g.logits);
+        g.inputs >> llmoo::rope_neox(ra) >> llmoo::logit_softcap(10.0f) >> g.logits;
         llmoo::CompiledIR compiled;
         std::string err;
         EXPECT_FALSE(llmoo::compile_ir(g.build(), cfg, {}, compiled, &err));
@@ -246,7 +240,7 @@ TEST(IrRegressionTest, StaticShapeValidationRejectsInvalidGraphs) {
     {
         llmoo::GraphBuilder g("unused_cache");
         (void)g.cached_var("orphan_cache");
-        llmoo::ssa_logit_softcap(g.inputs, 10.0f, &g.logits);
+        g.inputs >> llmoo::logit_softcap(10.0f) >> g.logits;
         llmoo::CompiledIR compiled;
         std::string err;
         EXPECT_FALSE(llmoo::compile_ir(g.build(), cfg, {}, compiled, &err));
@@ -447,13 +441,10 @@ TEST(BackendRegressionTest, ElemwiseGeGluSoftcapSliceAndIrSwitch) {
     cfg.n_ctx     = 8;
 
     llmoo::GraphBuilder g1("reg_ops_1");
-    auto gate = llmoo::ssa_slice_feat(g1.inputs, 0, 4);
-    auto up   = llmoo::ssa_slice_feat(g1.inputs, 4, 4);
-    auto act  = llmoo::ssa_geglu(gate, up);
-    auto sc   = llmoo::ssa_scale(act, 2.0f);
-    auto add  = llmoo::ssa_ew_add(sc, gate);
-    auto mul  = llmoo::ssa_ew_mul(add, up);
-    llmoo::ssa_logit_softcap(mul, 30.0f, &g1.logits);
+    llmoo::Slot gate = g1.inputs >> llmoo::slice_feat(0, 4);
+    llmoo::Slot up   = g1.inputs >> llmoo::slice_feat(4, 4);
+    up >> llmoo::geglu(gate) >> llmoo::scale(2.0f) >> llmoo::ew_add(gate) >> llmoo::ew_mul(up)
+       >> llmoo::logit_softcap(30.0f) >> g1.logits;
 
     llmoo::ModelIR ir1 = g1.build();
     llmoo::TensorShapeMap shapes1;
@@ -482,9 +473,8 @@ TEST(BackendRegressionTest, ElemwiseGeGluSoftcapSliceAndIrSwitch) {
 
     // IR #2: 同一 backend 实例切换至不同 slot 布局的新 CompiledIR（验证 CUDA slot_bufs 缓存失效修复）
     llmoo::GraphBuilder g2("reg_ops_2");
-    auto sl2 = llmoo::ssa_slice_feat(g2.inputs, 2, 4);
-    auto sc2 = llmoo::ssa_scale(sl2, 3.0f);
-    llmoo::ssa_logit_softcap(sc2, 10.0f, &g2.logits);
+    g2.inputs >> llmoo::slice_feat(2, 4) >> llmoo::scale(3.0f)
+              >> llmoo::logit_softcap(10.0f) >> g2.logits;
 
     llmoo::CompiledIR comp2;
     err.clear();

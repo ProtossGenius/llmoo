@@ -525,13 +525,12 @@ TEST(IrPassTest, IrV2SsaLivenessAndValidation) {
     cfg.n_ctx   = 32;
 
     llmoo::GraphBuilder g("test_v2");
-    llmoo::Slot x = llmoo::ssa_embedding(g.tokens, "tok.weight");
+    llmoo::Slot x = g.tokens >> llmoo::embedding("tok.weight");
     for (int i = 0; i < 6; ++i) {
-        llmoo::Slot h = llmoo::ssa_rmsnorm(x, "norm.weight");
-        llmoo::Slot y = llmoo::ssa_linear(h, "proj.weight");
-        x = llmoo::ssa_ew_add(x, y);
+        llmoo::Slot y = x >> llmoo::rmsnorm("norm.weight") >> llmoo::linear("proj.weight");
+        x = x >> llmoo::ew_add(y);
     }
-    llmoo::ssa_logit_softcap(llmoo::ssa_linear(x, "head.weight"), 30.0f, &g.logits);
+    x >> llmoo::linear("head.weight") >> llmoo::logit_softcap(30.0f) >> g.logits;
 
     llmoo::TensorShapeMap shapes;
     shapes["tok.weight"]  = {{64, 128}};
