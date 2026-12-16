@@ -425,7 +425,8 @@ bool Model::compile_shared_prefix(int                     batch_size,
                                   int                     suffix_capacity,
                                   CompiledSharedPrefixIR& out_compiled,
                                   std::string*            out_error) const {
-    return compile_shared_prefix_ir(compiled_.ir, cfg_, weight_shapes_,
+    const TargetCapabilities caps = backend_ ? backend_->capabilities() : TargetCapabilities{};
+    return compile_shared_prefix_ir(compiled_.ir, cfg_, weight_shapes_, caps,
                                     batch_size, prefix_len, suffix_capacity,
                                     out_compiled, out_error);
 }

@@ -33,6 +33,17 @@ struct CompiledSharedPrefixIR {
 };
 
 // 自动 IR-to-IR 编译 Pass：将任意标准 GQA Transformer ModelIR 自动改写为同头多请求两阶段图
+bool compile_shared_prefix_ir(const ModelIR&            base_ir,
+                              const ModelConfig&        cfg,
+                              const TensorShapeMap&     weight_shapes,
+                              const TargetCapabilities& caps,
+                              int                       batch_size,
+                              int                       prefix_len,
+                              int                       suffix_capacity,
+                              CompiledSharedPrefixIR&   out_compiled,
+                              std::string*              out_error = nullptr);
+
+// 向后兼容重载（使用默认通用能力集）
 bool compile_shared_prefix_ir(const ModelIR&          base_ir,
                               const ModelConfig&      cfg,
                               const TensorShapeMap&   weight_shapes,

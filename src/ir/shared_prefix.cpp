@@ -4,14 +4,15 @@
 
 namespace llmoo {
 
-bool compile_shared_prefix_ir(const ModelIR&          base_ir,
-                              const ModelConfig&      cfg,
-                              const TensorShapeMap&   weight_shapes,
-                              int                     batch_size,
-                              int                     prefix_len,
-                              int                     suffix_capacity,
-                              CompiledSharedPrefixIR& out_compiled,
-                              std::string*            out_error) {
+bool compile_shared_prefix_ir(const ModelIR&            base_ir,
+                              const ModelConfig&        cfg,
+                              const TensorShapeMap&     weight_shapes,
+                              const TargetCapabilities& caps,
+                              int                       batch_size,
+                              int                       prefix_len,
+                              int                       suffix_capacity,
+                              CompiledSharedPrefixIR&   out_compiled,
+                              std::string*              out_error) {
     auto fail = [&](const std::string& msg) {
         if (out_error) *out_error = msg;
         return false;
@@ -99,12 +100,12 @@ bool compile_shared_prefix_ir(const ModelIR&          base_ir,
     res.batch_size             = batch_size;
     res.prefix_len             = prefix_len;
     res.suffix_capacity        = suffix_capacity;
-    res.uses_cascade_attention = has_cascade;
+    res.uses_cascade_attention = has_cascade && caps.supports_op(OpType::CASCADE_GQA_ATTENTION);
 
-    if (!compile_ir(prefix_ir, p_cfg, weight_shapes, res.prefix_compiled, out_error)) {
+    if (!compile_ir(prefix_ir, p_cfg, weight_shapes, caps, res.prefix_compiled, out_error)) {
         return false;
     }
-    if (!compile_ir(suffix_ir, s_cfg, weight_shapes, res.suffix_compiled, out_error)) {
+    if (!compile_ir(suffix_ir, s_cfg, weight_shapes, caps, res.suffix_compiled, out_error)) {
         return false;
     }
 
@@ -142,6 +143,19 @@ bool compile_shared_prefix_ir(const ModelIR&          base_ir,
 
     out_compiled = std::move(res);
     return true;
+}
+
+bool compile_shared_prefix_ir(const ModelIR&          base_ir,
+                              const ModelConfig&      cfg,
+                              const TensorShapeMap&   weight_shapes,
+                              int                     batch_size,
+                              int                     prefix_len,
+                              int                     suffix_capacity,
+                              CompiledSharedPrefixIR& out_compiled,
+                              std::string*            out_error) {
+    return compile_shared_prefix_ir(base_ir, cfg, weight_shapes, TargetCapabilities{},
+                                    batch_size, prefix_len, suffix_capacity,
+                                    out_compiled, out_error);
 }
 
 } // namespace llmoo

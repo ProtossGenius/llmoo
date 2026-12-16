@@ -121,6 +121,7 @@ public:
         caps.allow_op(OpType::CACHE_RING);
         caps.allow_op(OpType::CACHE_SET);
         caps.allow_op(OpType::GQA_ATTENTION);
+        caps.allow_op(OpType::CASCADE_GQA_ATTENTION);
         caps.allow_op(OpType::SWIGLU);
         caps.allow_op(OpType::RELU);
         caps.allow_op(OpType::GELU);
@@ -620,6 +621,451 @@ public:
         out_metrics.correct  = correct;
         out_metrics.loss     = total_loss / batch_size;
         out_metrics.accuracy = static_cast<double>(correct) / batch_size;
+        return true;
+    }
+
+    bool execute_shared_prefix_batch(const CompiledIR&                        base_compiled,
+                                     const CompiledSharedPrefixIR&            sp_compiled,
+                                     const std::vector<int32_t>&              prefix_tokens,
+                                     const std::vector<std::vector<int32_t>>& suffixes,
+                                     int                                      max_new_tokens,
+                                     int                                      eos_id,
+                                     int                                      bos_id,
+                                     const std::vector<int>&                  eos_ids,
+                                     SharedPrefixResult&                      out_result) override {
+        const int head_dim = (cfg_.head_dim > 0) ? cfg_.head_dim : (cfg_.n_embd / std::max(1, cfg_.n_head));
+        const int B        = static_cast<int>(suffixes.size());
+        if (prefix_tokens.empty() || B <= 0 || !sp_compiled.uses_cascade_attention ||
+            (head_dim != 64 && head_dim != 128) ||
+            !caches_.count("k_cache") || !caches_.count("v_cache")) {
+            return Backend::execute_shared_prefix_batch(
+                base_compiled, sp_compiled, prefix_tokens, suffixes,
+                max_new_tokens, eos_id, bos_id, eos_ids, out_result);
+        }
+
+        out_result = SharedPrefixResult{};
+        const int P     = static_cast<int>(prefix_tokens.size());
+        const int S_cap = std::max(1, sp_compiled.suffix_capacity);
+        out_result.token_ids.resize(static_cast<size_t>(B));
+        out_result.finish_reasons.assign(static_cast<size_t>(B), "stop");
+        out_result.prefix_tokens        = P;
+        out_result.shared_kv_bytes      = sp_compiled.total_shared_kv_bytes;
+        out_result.independent_kv_bytes = sp_compiled.independent_kv_bytes;
+        out_result.saved_kv_bytes       = sp_compiled.saved_kv_bytes;
+        out_result.kv_savings_pct       = sp_compiled.kv_savings_pct;
+        out_result.used_cascade_batch   = true;
+
+        auto is_stop = [&](int32_t tid) {
+            if (tid == eos_id || tid == bos_id) return true;
+            for (int e : eos_ids) if (tid == e) return true;
+            return false;
+        };
+
+        // 1. Phase 1: 单次计算共享前缀 [0..P) 写入 caches_["k_cache"] / caches_["v_cache"]
+        reset_caches();
+        int32_t prefix_next = 0;
+        auto tp0 = std::chrono::steady_clock::now();
+        if (!execute_greedy(base_compiled, prefix_tokens, 0, prefix_next)) return false;
+        auto tp1 = std::chrono::steady_clock::now();
+        out_result.prefix_prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+
+        // 2. 分配私有后缀 KV 缓冲 [n_layer, B, S_cap, kv_dim] 与 Packed 索引缓冲
+        const auto& kc_pre = caches_.at("k_cache");
+        const auto& vc_pre = caches_.at("v_cache");
+        const int   kv_dim = kc_pre.spec.feature_dim;
+        const size_t suf_kv_elems = static_cast<size_t>(cfg_.n_layer) * static_cast<size_t>(B) *
+                                    static_cast<size_t>(S_cap) * static_cast<size_t>(kv_dim);
+        if (suf_kv_elems > sp_kv_cap_elems_) {
+            if (d_sp_k_cache_) cudaFree(d_sp_k_cache_);
+            if (d_sp_v_cache_) cudaFree(d_sp_v_cache_);
+            LLMOO_CUDA_CHECK(cudaMalloc(&d_sp_k_cache_, suf_kv_elems * sizeof(half)));
+            LLMOO_CUDA_CHECK(cudaMalloc(&d_sp_v_cache_, suf_kv_elems * sizeof(half)));
+            sp_kv_cap_elems_ = suf_kv_elems;
+        }
+
+        // 组装 Packed 变长后缀元数据
+        std::vector<int32_t> h_pack_toks;
+        std::vector<int>     h_pack_pos;
+        std::vector<int>     h_pack_req;
+        std::vector<int>     h_pack_lpos;
+        std::vector<int>     h_pack_slen;
+        std::vector<int>     h_last_idx(static_cast<size_t>(B), -1);
+        std::vector<int>     h_cur_slen(static_cast<size_t>(B), 0);
+
+        for (int b = 0; b < B; ++b) {
+            const auto& suf = suffixes[static_cast<size_t>(b)];
+            const int   sb  = static_cast<int>(suf.size());
+            out_result.suffix_tokens_total += sb;
+            h_cur_slen[static_cast<size_t>(b)] = sb;
+            for (int j = 0; j < sb; ++j) {
+                h_pack_toks.push_back(suf[static_cast<size_t>(j)]);
+                h_pack_pos.push_back(P + j);
+                h_pack_req.push_back(b);
+                h_pack_lpos.push_back(j);
+                h_pack_slen.push_back(j + 1);
+            }
+            if (sb > 0) h_last_idx[static_cast<size_t>(b)] = static_cast<int>(h_pack_toks.size()) - 1;
+        }
+        const int total_S = static_cast<int>(h_pack_toks.size());
+
+        const int max_T = std::max({P, total_S, B});
+        if (!ensure_slot_buffers(base_compiled, max_T)) return false;
+        if (!ensure_prefill_tokens(max_T)) return false;
+
+        if (max_T > sp_meta_cap_) {
+            if (d_sp_pos_)   cudaFree(d_sp_pos_);
+            if (d_sp_req_)   cudaFree(d_sp_req_);
+            if (d_sp_lpos_)  cudaFree(d_sp_lpos_);
+            if (d_sp_slen_)  cudaFree(d_sp_slen_);
+            if (d_sp_last_)  cudaFree(d_sp_last_);
+            if (d_sp_out_t_) cudaFree(d_sp_out_t_);
+            LLMOO_CUDA_CHECK(cudaMalloc(&d_sp_pos_,   static_cast<size_t>(max_T) * sizeof(int)));
+            LLMOO_CUDA_CHECK(cudaMalloc(&d_sp_req_,   static_cast<size_t>(max_T) * sizeof(int)));
+            LLMOO_CUDA_CHECK(cudaMalloc(&d_sp_lpos_,  static_cast<size_t>(max_T) * sizeof(int)));
+            LLMOO_CUDA_CHECK(cudaMalloc(&d_sp_slen_,  static_cast<size_t>(max_T) * sizeof(int)));
+            LLMOO_CUDA_CHECK(cudaMalloc(&d_sp_last_,  static_cast<size_t>(max_T) * sizeof(int)));
+            LLMOO_CUDA_CHECK(cudaMalloc(&d_sp_out_t_, static_cast<size_t>(max_T) * sizeof(int32_t)));
+            sp_meta_cap_ = max_T;
+        }
+        const size_t logits_need = static_cast<size_t>(B) * static_cast<size_t>(cfg_.n_vocab);
+        if (logits_need > sp_logits_cap_) {
+            if (d_sp_logits_) cudaFree(d_sp_logits_);
+            LLMOO_CUDA_CHECK(cudaMalloc(&d_sp_logits_, logits_need * sizeof(float)));
+            sp_logits_cap_ = logits_need;
+        }
+
+        // 通用 Cascade 前向步骤执行器（同时支持 Phase 2A Packed 后缀 Prefill 与 Phase 2B Batched Decode）
+        const auto& suf_compiled = sp_compiled.suffix_compiled;
+        const float attn_scale   = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+        auto dispatch_q8_linear = [&](const DeviceWeight* w, const float* b_ptr,
+                                      const std::string& in_slot, float* y_ptr, int T_cur) {
+            if (prefill_q8_slot_ != in_slot || prefill_q8_L_ != T_cur) {
+                const int total_blocks = T_cur * (w->in_dim >> 5);
+                cuda_kernels::quantize_f32_to_q8_1_kernel<<<(total_blocks + 3) / 4, 128, 0, stream_>>>(
+                    slot_bufs_.at(in_slot), d_act_qs_, d_act_d_, total_blocks);
+                prefill_q8_slot_ = in_slot;
+                prefill_q8_L_    = T_cur;
+            }
+            if (T_cur == 1) {
+                const int grid_mv = (w->out_dim + 3) / 4;
+                cuda_kernels::gemv_q8_0_q8_1_kernel<<<grid_mv, 128, 0, stream_>>>(
+                    w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, w->out_dim, w->in_dim);
+            } else if (T_cur <= 32) {
+                dim3 grid((w->out_dim + 63) / 64, (T_cur + 15) / 16);
+                cuda_kernels_sm61::gemm_q8_0_q8_1_dp4a_64x16_sm61_kernel<<<grid, 128, 0, stream_>>>(
+                    w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, T_cur, w->out_dim, w->in_dim);
+            } else {
+                dim3 grid((w->out_dim + 63) / 64, (T_cur + 63) / 64);
+                cuda_kernels_sm61::gemm_q8_0_q8_1_dp4a_64x64_sm61_kernel<<<grid, 256, 0, stream_>>>(
+                    w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, T_cur, w->out_dim, w->in_dim);
+            }
+        };
+
+        auto run_cascade_forward = [&](int T_in, bool gather_last_B) -> bool {
+            const auto& ops      = suf_compiled.ir.ops;
+            const int   slice_op = suf_compiled.prefill_last_token_slice_op;
+            int         cur_T    = T_in;
+            prefill_q8_slot_.clear();
+            prefill_q8_L_ = 0;
+
+            for (const auto& step : suf_compiled.exec_plan) {
+                if (gather_last_B && step.op_begin == slice_op && cur_T != B) {
+                    for (const auto& sname : suf_compiled.slice_live_slots) {
+                        const int dim = suf_compiled.slot_feature_dims.at(sname);
+                        float* buf = slot_bufs_.at(sname);
+                        // 借用 d_sp_logits_ 作为临时缓冲收集 B 行，再拷回 buf[0..B)
+                        dim3 g((dim + 255) / 256, B);
+                        cuda_kernels_sm61::gather_rows_f32_kernel<<<g, 256, 0, stream_>>>(
+                            buf, d_sp_logits_, d_sp_last_, B, dim);
+                        LLMOO_CUDA_CHECK(cudaMemcpyAsync(
+                            buf, d_sp_logits_, static_cast<size_t>(B) * static_cast<size_t>(dim) * sizeof(float),
+                            cudaMemcpyDeviceToDevice, stream_));
+                    }
+                    cur_T = B;
+                    prefill_q8_slot_.clear();
+                    prefill_q8_L_ = 0;
+                }
+
+                if (step.kind == FusedStepKind::FusedResidualNorm) {
+                    const auto& nr = ops[static_cast<size_t>(step.op_begin)];
+                    const auto& nn = ops[static_cast<size_t>(step.op_begin + 1)];
+                    const DeviceWeight* wn = find_weight(nn.weight);
+                    if (!wn) return false;
+                    cuda_kernels_sm61::fused_residual_rmsnorm_quant_q8_1_prefill_kernel<<<cur_T, 256, 0, stream_>>>(
+                        slot_bufs_.at(nr.in0), slot_bufs_.at(nr.in1), wn->d_f32,
+                        slot_bufs_.at(nn.out), d_act_qs_, d_act_d_, cur_T, wn->in_dim, cfg_.rms_eps);
+                    prefill_q8_slot_ = nn.out;
+                    prefill_q8_L_    = cur_T;
+                    continue;
+                }
+
+                if (step.kind == FusedStepKind::FusedQKV) {
+                    const auto& nq = ops[static_cast<size_t>(step.op_begin)];
+                    const auto& nk = ops[static_cast<size_t>(step.op_begin + 1)];
+                    const auto& nv = ops[static_cast<size_t>(step.op_begin + 2)];
+                    const DeviceWeight* wq = find_weight(nq.weight);
+                    const DeviceWeight* wk = find_weight(nk.weight);
+                    const DeviceWeight* wv = find_weight(nv.weight);
+                    if (wq && wk && wv &&
+                        wq->type == cuda_detail::GgmlTensorType::Q8_0 &&
+                        wk->type == cuda_detail::GgmlTensorType::Q8_0 &&
+                        wv->type == cuda_detail::GgmlTensorType::Q8_0 &&
+                        (wq->in_dim & 31) == 0) {
+                        if (prefill_q8_slot_ != nq.in0 || prefill_q8_L_ != cur_T) {
+                            const int total_blocks = cur_T * (wq->in_dim >> 5);
+                            cuda_kernels::quantize_f32_to_q8_1_kernel<<<(total_blocks + 3) / 4, 128, 0, stream_>>>(
+                                slot_bufs_.at(nq.in0), d_act_qs_, d_act_d_, total_blocks);
+                            prefill_q8_slot_ = nq.in0;
+                            prefill_q8_L_    = cur_T;
+                        }
+                        const float* bq = (!nq.bias.empty() && find_weight(nq.bias)) ? find_weight(nq.bias)->d_f32 : nullptr;
+                        const float* bk = (!nk.bias.empty() && find_weight(nk.bias)) ? find_weight(nk.bias)->d_f32 : nullptr;
+                        const float* bv = (!nv.bias.empty() && find_weight(nv.bias)) ? find_weight(nv.bias)->d_f32 : nullptr;
+                        const int tot_rows = wq->out_dim + wk->out_dim + wv->out_dim;
+                        if (cur_T == 1) {
+                            const int grid_mv = (tot_rows + 3) / 4;
+                            cuda_kernels::fused_qkv_q8_0_q8_1_kernel<<<grid_mv, 128, 0, stream_>>>(
+                                wq->d_qs, wq->d_scales, bq, wq->out_dim,
+                                wk->d_qs, wk->d_scales, bk, wk->out_dim,
+                                wv->d_qs, wv->d_scales, bv, wv->out_dim,
+                                d_act_qs_, d_act_d_,
+                                slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
+                                wq->in_dim);
+                        } else if (cur_T <= 32 && (wq->out_dim & 63) == 0 && (wk->out_dim & 63) == 0 && (wv->out_dim & 63) == 0) {
+                            dim3 grid(tot_rows >> 6, (cur_T + 15) / 16);
+                            cuda_kernels_sm61::fused_qkv_gemm_q8_0_q8_1_64x16_sm61_kernel<<<grid, 128, 0, stream_>>>(
+                                wq->d_qs, wq->d_scales, bq, wq->out_dim,
+                                wk->d_qs, wk->d_scales, bk, wk->out_dim,
+                                wv->d_qs, wv->d_scales, bv, wv->out_dim,
+                                d_act_qs_, d_act_d_,
+                                slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
+                                cur_T, wq->in_dim);
+                        } else if (cur_T > 32 && (wq->out_dim & 63) == 0 && (wk->out_dim & 63) == 0 && (wv->out_dim & 63) == 0) {
+                            dim3 grid(tot_rows >> 6, (cur_T + 63) / 64);
+                            cuda_kernels_sm61::fused_qkv_gemm_q8_0_q8_1_64x64_sm61_kernel<<<grid, 256, 0, stream_>>>(
+                                wq->d_qs, wq->d_scales, bq, wq->out_dim,
+                                wk->d_qs, wk->d_scales, bk, wk->out_dim,
+                                wv->d_qs, wv->d_scales, bv, wv->out_dim,
+                                d_act_qs_, d_act_d_,
+                                slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
+                                cur_T, wq->in_dim);
+                        } else {
+                            dispatch_q8_linear(wq, bq, nq.in0, slot_bufs_.at(nq.out), cur_T);
+                            dispatch_q8_linear(wk, bk, nk.in0, slot_bufs_.at(nk.out), cur_T);
+                            dispatch_q8_linear(wv, bv, nv.in0, slot_bufs_.at(nv.out), cur_T);
+                        }
+                        continue;
+                    }
+                }
+
+                if (step.kind == FusedStepKind::FusedRopeCache) {
+                    const auto& nr = ops[static_cast<size_t>(step.op_begin)];
+                    const auto& nc = ops[static_cast<size_t>(step.op_begin + 1)];
+                    const int layer = std::max(0, nc.layer_idx);
+                    half* suf_k_layer = d_sp_k_cache_ + static_cast<size_t>(layer) * static_cast<size_t>(B) *
+                                                        static_cast<size_t>(S_cap) * static_cast<size_t>(kv_dim);
+                    const int total = cur_T * cfg_.n_head_kv * (head_dim >> 1);
+                    cuda_kernels_sm61::fused_rope_neox_cache_append_f16_packed_kernel<<<(total + 255) / 256, 256, 0, stream_>>>(
+                        slot_bufs_.at(nr.in0), suf_k_layer, d_sp_pos_, d_sp_req_, d_sp_lpos_,
+                        cur_T, S_cap, cfg_.n_head_kv, head_dim, cfg_.rope_base);
+                    slot_cache_map_[nc.out] = {nc.weight, layer};
+                    continue;
+                }
+
+                for (int oi = step.op_begin; oi < step.op_end; ++oi) {
+                    const auto& node = ops[static_cast<size_t>(oi)];
+                    switch (node.op) {
+                        case OpType::EMBEDDING: {
+                            const DeviceWeight* w = find_weight(node.weight);
+                            if (!w) return false;
+                            dim3 grid((w->in_dim + 255) / 256, cur_T);
+                            if (w->type == cuda_detail::GgmlTensorType::Q8_0) {
+                                cuda_kernels::embedding_q8_0_soa_kernel<<<grid, 256, 0, stream_>>>(
+                                    w->d_qs, w->d_scales, d_prefill_toks_, slot_bufs_.at(node.out), cur_T, w->in_dim);
+                            } else if (w->type == cuda_detail::GgmlTensorType::F16) {
+                                cuda_kernels::embedding_f16_kernel<<<grid, 256, 0, stream_>>>(
+                                    w->d_f16, d_prefill_toks_, slot_bufs_.at(node.out), cur_T, w->in_dim);
+                            } else {
+                                cuda_kernels::embedding_f32_kernel<<<grid, 256, 0, stream_>>>(
+                                    w->d_f32, d_prefill_toks_, slot_bufs_.at(node.out), cur_T, w->in_dim);
+                            }
+                            prefill_q8_slot_.clear();
+                            break;
+                        }
+                        case OpType::RMS_NORM: {
+                            const DeviceWeight* w = find_weight(node.weight);
+                            if (!w) return false;
+                            cuda_kernels_sm61::fused_residual_rmsnorm_quant_q8_1_prefill_kernel<<<cur_T, 256, 0, stream_>>>(
+                                slot_bufs_.at(node.in0), nullptr, w->d_f32,
+                                slot_bufs_.at(node.out), d_act_qs_, d_act_d_, cur_T, w->in_dim, cfg_.rms_eps);
+                            prefill_q8_slot_ = node.out;
+                            prefill_q8_L_    = cur_T;
+                            break;
+                        }
+                        case OpType::LINEAR: {
+                            const DeviceWeight* w = find_weight(node.weight);
+                            if (!w) return false;
+                            const float* b_ptr = (!node.bias.empty() && find_weight(node.bias)) ? find_weight(node.bias)->d_f32 : nullptr;
+                            float* y_ptr = (node.out == "logits") ? d_sp_logits_ : slot_bufs_.at(node.out);
+                            if (w->type == cuda_detail::GgmlTensorType::Q8_0 && (w->in_dim & 31) == 0) {
+                                dispatch_q8_linear(w, b_ptr, node.in0, y_ptr, cur_T);
+                            } else {
+                                if (!run_single_op_prefill(node, cur_T, 0)) return false;
+                            }
+                            if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
+                            break;
+                        }
+                        case OpType::ROPE_NEOX: {
+                            const int dim = suf_compiled.slot_feature_dims.at(node.in0);
+                            const int n_h = dim / head_dim;
+                            const int total = cur_T * n_h * (head_dim >> 1);
+                            cuda_kernels_sm61::rope_neox_packed_kernel<<<(total + 255) / 256, 256, 0, stream_>>>(
+                                slot_bufs_.at(node.in0), slot_bufs_.at(node.out),
+                                d_sp_pos_, cur_T, n_h, head_dim, cfg_.rope_base);
+                            break;
+                        }
+                        case OpType::CACHE_APPEND: {
+                            const int layer = std::max(0, node.layer_idx);
+                            half* dst_layer = (node.weight.find('v') != std::string::npos)
+                                ? (d_sp_v_cache_ + static_cast<size_t>(layer) * static_cast<size_t>(B) * static_cast<size_t>(S_cap) * static_cast<size_t>(kv_dim))
+                                : (d_sp_k_cache_ + static_cast<size_t>(layer) * static_cast<size_t>(B) * static_cast<size_t>(S_cap) * static_cast<size_t>(kv_dim));
+                            const int total = cur_T * kv_dim;
+                            cuda_kernels_sm61::cache_append_f16_packed_kernel<<<(total + 255) / 256, 256, 0, stream_>>>(
+                                slot_bufs_.at(node.in0), dst_layer, d_sp_req_, d_sp_lpos_, cur_T, S_cap, kv_dim);
+                            slot_cache_map_[node.out] = {node.weight, layer};
+                            break;
+                        }
+                        case OpType::CASCADE_GQA_ATTENTION: {
+                            const int layer = std::max(0, slot_cache_map_.at(node.in1).second);
+                            const half* pre_k = kc_pre.d_f16 + static_cast<size_t>(layer) * static_cast<size_t>(kc_pre.spec.length) * static_cast<size_t>(kv_dim);
+                            const half* pre_v = vc_pre.d_f16 + static_cast<size_t>(layer) * static_cast<size_t>(vc_pre.spec.length) * static_cast<size_t>(kv_dim);
+                            const half* suf_k = d_sp_k_cache_ + static_cast<size_t>(layer) * static_cast<size_t>(B) * static_cast<size_t>(S_cap) * static_cast<size_t>(kv_dim);
+                            const half* suf_v = d_sp_v_cache_ + static_cast<size_t>(layer) * static_cast<size_t>(B) * static_cast<size_t>(S_cap) * static_cast<size_t>(kv_dim);
+                            dim3 grid(cfg_.n_head, cur_T);
+                            if (head_dim == 64) {
+                                cuda_kernels_sm61::gqa_attention_cascade_f16_kernel<64><<<grid, 128, 0, stream_>>>(
+                                    slot_bufs_.at(node.in0), pre_k, pre_v, suf_k, suf_v,
+                                    d_sp_req_, d_sp_slen_, slot_bufs_.at(node.out),
+                                    P, S_cap, cfg_.n_head, cfg_.n_head_kv, attn_scale);
+                            } else {
+                                cuda_kernels_sm61::gqa_attention_cascade_f16_kernel<128><<<grid, 128, 0, stream_>>>(
+                                    slot_bufs_.at(node.in0), pre_k, pre_v, suf_k, suf_v,
+                                    d_sp_req_, d_sp_slen_, slot_bufs_.at(node.out),
+                                    P, S_cap, cfg_.n_head, cfg_.n_head_kv, attn_scale);
+                            }
+                            if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
+                            break;
+                        }
+                        case OpType::SWIGLU: {
+                            const int total_blocks = cur_T * (cfg_.n_ff >> 5);
+                            cuda_kernels_sm61::fused_swiglu_quant_q8_1_kernel<<<(total_blocks + 3) / 4, 128, 0, stream_>>>(
+                                slot_bufs_.at(node.in0), slot_bufs_.at(node.in1), d_act_qs_, d_act_d_, total_blocks);
+                            prefill_q8_slot_ = node.out;
+                            prefill_q8_L_    = cur_T;
+                            break;
+                        }
+                        case OpType::RESIDUAL_ADD: {
+                            const int n = cur_T * cfg_.n_embd;
+                            cuda_kernels::residual_add_kernel<<<(n + 255) / 256, 256, 0, stream_>>>(
+                                slot_bufs_.at(node.in0), slot_bufs_.at(node.in1), n);
+                            if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
+                            break;
+                        }
+                        default:
+                            return false;
+                    }
+                }
+            }
+            cuda_kernels_sm61::argmax_batch_kernel<<<B, 256, 0, stream_>>>(d_sp_logits_, cfg_.n_vocab, d_sp_out_t_);
+            return true;
+        };
+
+        // 3. Phase 2A: Packed 变长后缀一次性批 Prefill
+        std::vector<int32_t> cur_toks(static_cast<size_t>(B), prefix_next);
+        if (total_S > 0) {
+            auto ts0 = std::chrono::steady_clock::now();
+            LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_prefill_toks_, h_pack_toks.data(), static_cast<size_t>(total_S) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+            LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_sp_pos_,  h_pack_pos.data(),  static_cast<size_t>(total_S) * sizeof(int), cudaMemcpyHostToDevice, stream_));
+            LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_sp_req_,  h_pack_req.data(),  static_cast<size_t>(total_S) * sizeof(int), cudaMemcpyHostToDevice, stream_));
+            LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_sp_lpos_, h_pack_lpos.data(), static_cast<size_t>(total_S) * sizeof(int), cudaMemcpyHostToDevice, stream_));
+            LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_sp_slen_, h_pack_slen.data(), static_cast<size_t>(total_S) * sizeof(int), cudaMemcpyHostToDevice, stream_));
+            LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_sp_last_, h_last_idx.data(),  static_cast<size_t>(B) * sizeof(int), cudaMemcpyHostToDevice, stream_));
+            if (!run_cascade_forward(total_S, /*gather_last_B=*/true)) return false;
+            std::vector<int32_t> next_t(static_cast<size_t>(B));
+            LLMOO_CUDA_CHECK(cudaMemcpyAsync(next_t.data(), d_sp_out_t_, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+            LLMOO_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            auto ts1 = std::chrono::steady_clock::now();
+            out_result.suffix_prefill_ms = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+            for (int b = 0; b < B; ++b) {
+                if (!suffixes[static_cast<size_t>(b)].empty()) cur_toks[static_cast<size_t>(b)] = next_t[static_cast<size_t>(b)];
+            }
+        }
+
+        std::vector<bool> finished(static_cast<size_t>(B), false);
+        int active_cnt = 0;
+        for (int b = 0; b < B; ++b) {
+            const int32_t t0 = cur_toks[static_cast<size_t>(b)];
+            if (max_new_tokens <= 0 || is_stop(t0)) {
+                finished[static_cast<size_t>(b)] = true;
+                out_result.finish_reasons[static_cast<size_t>(b)] = (max_new_tokens <= 0) ? "length" : "stop";
+            } else {
+                out_result.token_ids[static_cast<size_t>(b)].push_back(t0);
+                out_result.completion_tokens_total += 1;
+                active_cnt += 1;
+            }
+        }
+
+        // 4. Phase 2B: Batched Hydragen Cascade Decode（B 路并发复用单份权重与单份前缀 KV）
+        if (max_new_tokens > 1 && active_cnt > 0) {
+            std::vector<int> h_dec_req(static_cast<size_t>(B));
+            std::vector<int> h_dec_pos(static_cast<size_t>(B));
+            std::vector<int> h_dec_lpos(static_cast<size_t>(B));
+            std::vector<int> h_dec_slen(static_cast<size_t>(B));
+            for (int b = 0; b < B; ++b) h_dec_req[static_cast<size_t>(b)] = b;
+            LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_sp_req_, h_dec_req.data(), static_cast<size_t>(B) * sizeof(int), cudaMemcpyHostToDevice, stream_));
+
+            auto td0 = std::chrono::steady_clock::now();
+            for (int step = 1; step < max_new_tokens && active_cnt > 0; ++step) {
+                for (int b = 0; b < B; ++b) {
+                    const int lp = h_cur_slen[static_cast<size_t>(b)];
+                    h_dec_pos[static_cast<size_t>(b)]  = P + lp;
+                    h_dec_lpos[static_cast<size_t>(b)] = lp;
+                    h_dec_slen[static_cast<size_t>(b)] = lp + 1;
+                    if (!finished[static_cast<size_t>(b)]) {
+                        h_cur_slen[static_cast<size_t>(b)] = lp + 1;
+                    }
+                }
+                LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_prefill_toks_, cur_toks.data(), static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+                LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_sp_pos_,  h_dec_pos.data(),  static_cast<size_t>(B) * sizeof(int), cudaMemcpyHostToDevice, stream_));
+                LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_sp_lpos_, h_dec_lpos.data(), static_cast<size_t>(B) * sizeof(int), cudaMemcpyHostToDevice, stream_));
+                LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_sp_slen_, h_dec_slen.data(), static_cast<size_t>(B) * sizeof(int), cudaMemcpyHostToDevice, stream_));
+
+                if (!run_cascade_forward(B, /*gather_last_B=*/false)) return false;
+                LLMOO_CUDA_CHECK(cudaMemcpyAsync(cur_toks.data(), d_sp_out_t_, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+                LLMOO_CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+                for (int b = 0; b < B; ++b) {
+                    if (finished[static_cast<size_t>(b)]) continue;
+                    const int32_t tok = cur_toks[static_cast<size_t>(b)];
+                    if (is_stop(tok)) {
+                        finished[static_cast<size_t>(b)] = true;
+                        out_result.finish_reasons[static_cast<size_t>(b)] = "stop";
+                        active_cnt -= 1;
+                    } else {
+                        out_result.token_ids[static_cast<size_t>(b)].push_back(tok);
+                        out_result.completion_tokens_total += 1;
+                    }
+                }
+            }
+            auto td1 = std::chrono::steady_clock::now();
+            out_result.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+        }
+        for (int b = 0; b < B; ++b) {
+            if (!finished[static_cast<size_t>(b)]) {
+                out_result.finish_reasons[static_cast<size_t>(b)] = "length";
+            }
+        }
         return true;
     }
 
@@ -1393,6 +1839,15 @@ private:
         if (d_act_qs_)       { cudaFree(d_act_qs_);       d_act_qs_       = nullptr; }
         if (d_act_d_)        { cudaFree(d_act_d_);        d_act_d_        = nullptr; q8_act_cap_ = 0; }
         if (d_history_)      { cudaFree(d_history_);      d_history_      = nullptr; d_history_cap_ = 0; }
+        if (d_sp_k_cache_)   { cudaFree(d_sp_k_cache_);   d_sp_k_cache_   = nullptr; sp_kv_cap_elems_ = 0; }
+        if (d_sp_v_cache_)   { cudaFree(d_sp_v_cache_);   d_sp_v_cache_   = nullptr; }
+        if (d_sp_pos_)       { cudaFree(d_sp_pos_);       d_sp_pos_       = nullptr; sp_meta_cap_ = 0; }
+        if (d_sp_req_)       { cudaFree(d_sp_req_);       d_sp_req_       = nullptr; }
+        if (d_sp_lpos_)      { cudaFree(d_sp_lpos_);      d_sp_lpos_      = nullptr; }
+        if (d_sp_slen_)      { cudaFree(d_sp_slen_);      d_sp_slen_      = nullptr; }
+        if (d_sp_last_)      { cudaFree(d_sp_last_);      d_sp_last_      = nullptr; }
+        if (d_sp_out_t_)     { cudaFree(d_sp_out_t_);     d_sp_out_t_     = nullptr; }
+        if (d_sp_logits_)    { cudaFree(d_sp_logits_);    d_sp_logits_    = nullptr; sp_logits_cap_ = 0; }
     }
 
     cudaDeviceProp prop_{};
@@ -1437,6 +1892,20 @@ private:
     cudaGraph_t     decode_graph_logits_      = nullptr;
     cudaGraphExec_t decode_graph_exec_logits_ = nullptr;
     size_t          captured_ir_ops_          = 0;
+
+    // 同前缀多请求（Hydragen Cascade Batch）私有后缀 KV 与 Packed 元数据缓冲
+    half*    d_sp_k_cache_   = nullptr;
+    half*    d_sp_v_cache_   = nullptr;
+    size_t   sp_kv_cap_elems_ = 0;
+    int*     d_sp_pos_       = nullptr;
+    int*     d_sp_req_       = nullptr;
+    int*     d_sp_lpos_      = nullptr;
+    int*     d_sp_slen_      = nullptr;
+    int*     d_sp_last_      = nullptr;
+    int32_t* d_sp_out_t_     = nullptr;
+    int      sp_meta_cap_    = 0;
+    float*   d_sp_logits_    = nullptr;
+    size_t   sp_logits_cap_  = 0;
 };
 
 std::unique_ptr<Backend> create_backend() {

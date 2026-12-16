@@ -95,7 +95,7 @@ int run_benchmark(const char* model_path, int target_prefix_tokens, int n_gen, i
             std::fprintf(stderr, "[llmoo_shared_prefix] Warmup failed!\n");
             return 1;
         }
-        std::printf("Cascade Batched Kernel: %s\n", warm_out.stats.used_cascade_batch ? "ON (Hydragen Metal)" : "OFF (Prefix-KV Reuse)");
+        std::printf("Cascade Batched Kernel: %s\n", warm_out.stats.used_cascade_batch ? "ON (Hydragen Cascade)" : "OFF (Prefix-KV Reuse)");
     }
 
     // 2. B=4 变长后缀端到端逐 token 精度验证（对比 4 次完全独立请求）
