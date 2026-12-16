@@ -34,6 +34,17 @@
       }
     },
     {
+      "name": "rocm-release",
+      "displayName": "Native ROCm/HIP Backend (Release)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build_rocm",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "LLMOO_BACKEND": "ROCM",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1100"
+      }
+    },
+    {
       "name": "cpu-release",
       "displayName": "Pure CPU Backend (Release)",
       "generator": "Ninja",
@@ -48,6 +59,7 @@
     { "name": "ggml-release", "configurePreset": "ggml-release" },
     { "name": "mlx-release",  "configurePreset": "mlx-release" },
     { "name": "cuda-release", "configurePreset": "cuda-release" },
+    { "name": "rocm-release", "configurePreset": "rocm-release" },
     { "name": "cpu-release",  "configurePreset": "cpu-release" }
   ]
 }
