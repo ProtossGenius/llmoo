@@ -1,9 +1,14 @@
+// FILE_PATH: /home/fakename/workspace/llmoo/include/llmoo/core/types.hpp
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -77,6 +82,13 @@ enum class OptimizerType : uint8_t {
     SGD,
 };
 
+// 模型文件备份策略（初始化加载已有模型或覆盖保存时生效）
+enum class BackupPolicy : uint8_t {
+    None,         // 不备份
+    OverwriteBak, // 备份为 <path>.bak（覆盖旧备份）
+    Timestamped,  // 备份为 <path>.<YYYYMMDD_HHMMSS>.bak
+};
+
 struct TensorShape {
     // GGML / llmoo convention for 2D linear weights: [in_features, out_features]
     // For 1D tensors (bias / norm): [dim, 1]
@@ -103,6 +115,7 @@ struct TensorShape {
 
 using TensorShapeMap = std::unordered_map<std::string, TensorShape>;
 
+// 已解析具体维度的参数规格（供后端 init_empty 分配与初始化权重）
 struct ParamSpec {
     std::string          name;
     std::vector<int64_t> shape; // [in_features, out_features] or [dim]
@@ -111,56 +124,306 @@ struct ParamSpec {
     bool                 trainable = true;
 };
 
-struct ModelConfig {
-    std::string arch;
-    int         input_dim = 0; // For continuous feature models (e.g. MNIST: 784)
-    int         n_embd    = 0;
-    int         n_ff      = 0;
-    int         n_layer   = 0;
-    int         n_head    = 0;
-    int         n_head_kv = 0;
-    int         n_vocab   = 0; // Vocab size for LLM, or num_classes for classifiers
-    int         n_ctx     = 512;
-    float       rms_eps   = 1e-6f;
-    float       rope_base = 1000000.0f;
-    int         bos_id    = 151643;
-    int         eos_id    = 151645;
-    std::vector<int> eos_ids;
-
-    // 混合架构 / Qwen4 (Gated DeltaNet + QSA + Hyper-Connection + PLE + Sparse MoE) 扩展配置
-    int                      head_dim                        = 0;     // 显式 head_dim（0 => n_embd / n_head）
-    float                    partial_rotary_factor           = 1.0f;  // Qwen4 = 0.25 (64/256)
-    int                      full_attention_interval         = 0;     // Qwen4 = 4
-    std::vector<std::string> layer_types;                             // "linear_attention" | "full_attention"
-    int                      linear_conv_kernel_dim          = 4;
-    int                      linear_num_key_heads            = 0;
-    int                      linear_key_head_dim             = 0;
-    int                      linear_num_value_heads          = 0;
-    int                      linear_value_head_dim           = 0;
-    int                      indexer_budget                  = 0;     // QSA 稀疏预算（2048）
-    int                      indexer_compress_ratio          = 4;     // QSA 压缩块大小（4）
-    int                      indexer_head_dim                = 0;     // 128
-    int                      indexer_n_heads                 = 0;     // 4
-    int                      indexer_kv_heads                = 0;     // 1
-    int                      hc_count                        = 1;     // Hyper-Connection 流数（4）
-    int                      hc_lowrank                      = 0;     // 256
-    int                      num_experts                     = 0;     // 256
-    int                      num_experts_per_tok             = 0;     // 8
-    int                      moe_intermediate_size           = 0;     // 512
-    int                      shared_expert_intermediate_size = 0;     // 512
-    bool                     norm_topk_prob                  = true;
-    std::vector<int>         ple_layer_ids;                           // 1-indexed，如 [2] => layer_idx=1
-    int                      ple_embed_dim                   = 0;     // 2048
-    int                      ple_conv_kernel_size            = 4;
-    int                      ngram_size                      = 3;
-    int                      heads_per_ngram                 = 8;
-    int                      ngram_vocab_size_base           = 10000000;
-    int                      make_ngram_vocab_size_divisible_by = 512;
-    int                      split_ngram_parts               = 128;
-    int                      ple_seed                        = 1234;
-    bool                     tie_word_embeddings             = false;
-    std::string              output_gate_type                = "sigmoid";
+// 外部传入的声明式参数描述（不硬编码维度，而是引用 ModelConfig 中的配置键名）
+struct ParamDesc {
+    std::string              name;
+    std::vector<std::string> shape_keys; // 例如 {"in_dim", "hidden1"} 或 {"hidden1"}
+    InitType                 init      = InitType::HeNormal;
+    DType                    dtype     = DType::F32;
+    bool                     trainable = true;
 };
+
+using ModelSpec = std::vector<ParamDesc>;
+
+// 动态模型配置：基于 nlohmann::json 管理全部超参数，彻底去除硬编码字段
+struct ModelConfig {
+    std::string    arch;
+    nlohmann::json data = nlohmann::json::object();
+
+    template <typename T>
+    ModelConfig& set(const std::string& key, const T& value) {
+        if (!data.is_object()) data = nlohmann::json::object();
+        if (key == "arch" || key == "general.architecture") {
+            if constexpr (std::is_convertible_v<T, std::string>) {
+                arch = std::string(value);
+            }
+        }
+        data[key] = value;
+        return *this;
+    }
+
+    bool has(const std::string& key) const {
+        if (key == "arch") {
+            return !arch.empty() || (data.is_object() && data.contains(key) && !data.at(key).is_null());
+        }
+        return data.is_object() && data.contains(key) && !data.at(key).is_null();
+    }
+
+    bool contains(const std::string& key) const { return has(key); }
+
+    template <typename T>
+    bool try_get(const std::string& key, T& out) const {
+        if (!data.is_object()) return false;
+        auto it = data.find(key);
+        if (it == data.end() || it->is_null()) return false;
+        try {
+            out = it->get<T>();
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    // 严格读取：缺少键或类型不兼容时抛出异常
+    template <typename T>
+    T get(const std::string& key) const {
+        T out{};
+        if (!try_get<T>(key, out)) {
+            throw std::runtime_error("ModelConfig missing or invalid key: '" + key + "'");
+        }
+        return out;
+    }
+
+    template <typename T>
+    T get_or(const std::string& key, const T& default_value) const {
+        T out{};
+        return try_get<T>(key, out) ? out : default_value;
+    }
+
+    template <typename T>
+    T get_any_or(std::initializer_list<const char*> keys, const T& default_value) const {
+        T out{};
+        for (const char* k : keys) {
+            if (k && try_get<T>(k, out)) return out;
+        }
+        return default_value;
+    }
+
+    int         get_int(const std::string& key, int def = 0) const { return get_or<int>(key, def); }
+    int64_t     get_i64(const std::string& key, int64_t def = 0) const { return get_or<int64_t>(key, def); }
+    float       get_float(const std::string& key, float def = 0.0f) const { return get_or<float>(key, def); }
+    double      get_double(const std::string& key, double def = 0.0) const { return get_or<double>(key, def); }
+    bool        get_bool(const std::string& key, bool def = false) const { return get_or<bool>(key, def); }
+    std::string get_str(const std::string& key, const std::string& def = "") const { return get_or<std::string>(key, def); }
+
+    std::vector<int> get_int_vec(const std::string& key) const {
+        std::vector<int> out;
+        try_get<std::vector<int>>(key, out);
+        return out;
+    }
+
+    std::vector<std::string> get_str_vec(const std::string& key) const {
+        std::vector<std::string> out;
+        try_get<std::vector<std::string>>(key, out);
+        return out;
+    }
+
+    void erase(const std::string& key) {
+        if (data.is_object()) data.erase(key);
+    }
+
+    void clear() {
+        arch.clear();
+        data = nlohmann::json::object();
+    }
+
+    void merge_from(const ModelConfig& other, bool overwrite = true) {
+        if (!other.arch.empty() && (overwrite || arch.empty())) {
+            arch = other.arch;
+        }
+        merge_json(other.data, overwrite);
+    }
+
+    void merge_json(const nlohmann::json& j, bool overwrite = true) {
+        if (!j.is_object()) return;
+        if (!data.is_object()) data = nlohmann::json::object();
+        for (auto it = j.begin(); it != j.end(); ++it) {
+            if (overwrite || !data.contains(it.key()) || data.at(it.key()).is_null()) {
+                data[it.key()] = it.value();
+            }
+        }
+        if (arch.empty() && data.contains("arch") && data.at("arch").is_string()) {
+            arch = data.at("arch").get<std::string>();
+        }
+    }
+
+    std::string to_json(int indent = -1) const {
+        nlohmann::json out = data.is_object() ? data : nlohmann::json::object();
+        if (!arch.empty()) out["arch"] = arch;
+        return out.dump(indent);
+    }
+
+    static ModelConfig from_json(const nlohmann::json& j) {
+        ModelConfig cfg;
+        if (j.is_object()) {
+            cfg.data = j;
+            if (j.contains("arch") && j.at("arch").is_string()) {
+                cfg.arch = j.at("arch").get<std::string>();
+            } else if (j.contains("general.architecture") && j.at("general.architecture").is_string()) {
+                cfg.arch = j.at("general.architecture").get<std::string>();
+            }
+        }
+        return cfg;
+    }
+
+    static ModelConfig parse_json(const std::string& text) {
+        return from_json(nlohmann::json::parse(text));
+    }
+
+    const nlohmann::json& raw() const noexcept { return data; }
+    nlohmann::json&       raw() noexcept { return data; }
+};
+
+// 将 GGUF 原始 KV 键名动态归一化到 ModelConfig 常用短键（保留全部原始自定义键）
+inline void normalize_gguf_config(ModelConfig& cfg, int max_ctx_padded = 0) {
+    if (!cfg.data.is_object()) cfg.data = nlohmann::json::object();
+    if (cfg.arch.empty()) {
+        cfg.arch = cfg.get_str("general.architecture", "qwen2");
+    }
+    cfg.data["arch"] = cfg.arch;
+
+    // 1. 剥离 "<arch>." 前缀写入短键（例如 "mnist_mlp.in_dim" -> "in_dim"）
+    const std::string prefix = cfg.arch + ".";
+    nlohmann::json extra = nlohmann::json::object();
+    for (auto it = cfg.data.begin(); it != cfg.data.end(); ++it) {
+        if (it.key().rfind(prefix, 0) == 0) {
+            std::string short_k = it.key().substr(prefix.size());
+            if (!short_k.empty() && !cfg.data.contains(short_k)) {
+                extra[short_k] = it.value();
+            }
+        }
+    }
+    for (auto it = extra.begin(); it != extra.end(); ++it) {
+        cfg.data[it.key()] = it.value();
+    }
+
+    // 2. 若 GGUF 内嵌了完整 JSON 配置（由 llmoo::save_gguf 写入），先合并展开
+    if (cfg.data.contains("llmoo.config_json") && cfg.data.at("llmoo.config_json").is_string()) {
+        try {
+            auto parsed = nlohmann::json::parse(cfg.data.at("llmoo.config_json").get<std::string>());
+            cfg.merge_json(parsed, /*overwrite=*/false);
+        } catch (...) {
+        }
+    }
+
+    // 3. 标准 GGUF 键 -> llmoo 通用短键映射（仅在目标短键尚不存在时填充）
+    auto alias = [&](const char* canonical, std::initializer_list<const char*> candidates) {
+        if (cfg.has(canonical)) return;
+        for (const char* k : candidates) {
+            if (cfg.data.contains(k) && !cfg.data.at(k).is_null()) {
+                cfg.data[canonical] = cfg.data.at(k);
+                return;
+            }
+        }
+    };
+    alias("n_embd",    {"embedding_length"});
+    alias("n_ff",      {"feed_forward_length"});
+    alias("n_layer",   {"block_count"});
+    alias("n_head",    {"attention.head_count"});
+    alias("n_head_kv", {"attention.head_count_kv"});
+    alias("head_dim",  {"attention.key_length"});
+    alias("n_vocab",   {"vocab_size"});
+    alias("rms_eps",   {"attention.layer_norm_rms_epsilon"});
+    alias("rope_base", {"rope.freq_base"});
+    alias("bos_id",    {"tokenizer.ggml.bos_token_id"});
+    alias("eos_id",    {"tokenizer.ggml.eos_token_id"});
+
+    if (max_ctx_padded > 0) {
+        cfg.set("n_ctx", max_ctx_padded);
+    } else if (!cfg.has("n_ctx")) {
+        cfg.set("n_ctx", 512);
+    }
+    if (!cfg.has("rms_eps"))   cfg.set("rms_eps", 1e-6f);
+    if (!cfg.has("rope_base")) cfg.set("rope_base", 1000000.0f);
+    if (!cfg.has("bos_id"))    cfg.set("bos_id", 151643);
+    if (!cfg.has("eos_id"))    cfg.set("eos_id", 151645);
+}
+
+// 将 HuggingFace config.json 动态载入并归一化到 ModelConfig
+inline void normalize_hf_config(ModelConfig& cfg, const nlohmann::json& root, int max_ctx_padded = 0) {
+    cfg.clear();
+    if (!root.is_object()) return;
+
+    const nlohmann::json& tc = (root.contains("text_config") && root.at("text_config").is_object())
+                                   ? root.at("text_config")
+                                   : root;
+
+    // 保留全部原始字段（先 root 后 text_config 覆盖）
+    cfg.merge_json(root, true);
+    if (&tc != &root) {
+        cfg.merge_json(tc, true);
+    }
+
+    std::string arch;
+    if (root.contains("model_type") && root.at("model_type").is_string()) {
+        arch = root.at("model_type").get<std::string>();
+    }
+    if (arch.empty() && tc.contains("model_type") && tc.at("model_type").is_string()) {
+        arch = tc.at("model_type").get<std::string>();
+    }
+    if (arch == "qwen4_moe_text") arch = "qwen4_moe";
+    cfg.arch = arch;
+    cfg.data["arch"] = arch;
+
+    auto alias = [&](const char* canonical, std::initializer_list<const char*> candidates) {
+        if (cfg.has(canonical)) return;
+        for (const char* k : candidates) {
+            if (tc.contains(k) && !tc.at(k).is_null()) {
+                cfg.data[canonical] = tc.at(k);
+                return;
+            }
+            if (root.contains(k) && !root.at(k).is_null()) {
+                cfg.data[canonical] = root.at(k);
+                return;
+            }
+        }
+    };
+    alias("n_embd",    {"hidden_size"});
+    alias("n_ff",      {"intermediate_size"});
+    alias("n_layer",   {"num_hidden_layers"});
+    alias("n_head",    {"num_attention_heads"});
+    alias("n_head_kv", {"num_key_value_heads"});
+    alias("head_dim",  {"head_dim"});
+    alias("n_vocab",   {"vocab_size"});
+    alias("rms_eps",   {"rms_norm_eps"});
+    alias("bos_id",    {"bos_token_id"});
+    alias("eos_id",    {"eos_token_id"});
+    alias("ple_seed",  {"seed"});
+
+    if (tc.contains("rope_parameters") && tc.at("rope_parameters").is_object()) {
+        const auto& rp = tc.at("rope_parameters");
+        if (rp.contains("rope_theta") && !rp.at("rope_theta").is_null()) {
+            cfg.data["rope_base"] = rp.at("rope_theta");
+        }
+        if (rp.contains("partial_rotary_factor") && !rp.at("partial_rotary_factor").is_null()) {
+            cfg.data["partial_rotary_factor"] = rp.at("partial_rotary_factor");
+        }
+    }
+    alias("rope_base", {"rope_theta"});
+
+    // eos_ids 兼容标量或数组
+    std::vector<int> eos_ids;
+    if (root.contains("eos_token_id")) {
+        const auto& e = root.at("eos_token_id");
+        if (e.is_array()) {
+            for (const auto& v : e) {
+                if (v.is_number_integer()) eos_ids.push_back(v.get<int>());
+            }
+        } else if (e.is_number_integer()) {
+            eos_ids.push_back(e.get<int>());
+        }
+    }
+    if (eos_ids.empty() && cfg.has("eos_id")) {
+        eos_ids.push_back(cfg.get_int("eos_id"));
+    }
+    cfg.set("eos_ids", eos_ids);
+
+    if (max_ctx_padded > 0) {
+        cfg.set("n_ctx", max_ctx_padded);
+    } else if (!cfg.has("n_ctx")) {
+        cfg.set("n_ctx", 512);
+    }
+}
 
 struct VocabData {
     std::vector<std::string> tokens;

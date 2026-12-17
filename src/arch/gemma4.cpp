@@ -25,9 +25,9 @@ int shape_dim0(const TensorShapeMap& shapes, const std::string& name, int fallba
 ModelIR build_gemma4(const ModelConfig& cfg, const TensorShapeMap& weight_shapes) {
     GraphBuilder g("gemma4");
 
-    const int n_layer = (cfg.n_layer > 0) ? cfg.n_layer : 35;
-    const int n_head  = (cfg.n_head > 0) ? cfg.n_head : 8;
-    const int n_kv    = (cfg.n_head_kv > 0) ? cfg.n_head_kv : 1;
+    const int n_layer = (cfg.get_int("n_layer", 0) > 0) ? cfg.get_int("n_layer", 0) : 35;
+    const int n_head  = (cfg.get_int("n_head", 0) > 0) ? cfg.get_int("n_head", 0) : 8;
+    const int n_kv    = (cfg.get_int("n_head_kv", 0) > 0) ? cfg.get_int("n_head_kv", 0) : 1;
 
     auto layer_is_global = [&](int l) {
         const int qn_dim = shape_dim0(weight_shapes, GraphBuilder::layer_name(l, "attn_q_norm.weight"), 0);
@@ -63,7 +63,7 @@ ModelIR build_gemma4(const ModelConfig& cfg, const TensorShapeMap& weight_shapes
     const int shared_kv_layers = (n_layer >= 35 && has_ple) ? 20 : 0;
     const int first_shared     = n_layer - shared_kv_layers;
 
-    const int   n_embd         = (cfg.n_embd > 0) ? cfg.n_embd : shape_dim0(weight_shapes, "token_embd.weight", 1536);
+    const int   n_embd         = (cfg.get_int("n_embd", 0) > 0) ? cfg.get_int("n_embd", 0) : shape_dim0(weight_shapes, "token_embd.weight", 1536);
     const float embd_scale     = std::sqrt(static_cast<float>(n_embd));
     const float inv_embd_scale = 1.0f / embd_scale;
 

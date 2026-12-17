@@ -391,26 +391,51 @@ public:
 
         auto& [tensors, meta] = loaded;
 
-        cfg_           = ModelConfig{};
-        cfg_.arch      = get_meta_str(meta, "general.architecture", "qwen2");
-        cfg_.input_dim = get_meta_int(meta, cfg_.arch + ".input_dim", 0);
-        cfg_.n_embd    = get_meta_int(meta, cfg_.arch + ".embedding_length", 896);
-        cfg_.n_ff      = get_meta_int(meta, cfg_.arch + ".feed_forward_length", 4864);
-        cfg_.n_layer   = get_meta_int(meta, cfg_.arch + ".block_count", 24);
-        cfg_.n_head    = get_meta_int(meta, cfg_.arch + ".attention.head_count", 14);
-        cfg_.n_head_kv = get_meta_int(meta, cfg_.arch + ".attention.head_count_kv", 2);
-        cfg_.n_vocab   = get_meta_int(meta, cfg_.arch + ".vocab_size", 0);
-        cfg_.rms_eps   = get_meta_float(meta, cfg_.arch + ".attention.layer_norm_rms_epsilon", 1e-6f);
-        cfg_.rope_base = get_meta_float(meta, cfg_.arch + ".rope.freq_base", 1000000.0f);
-        cfg_.bos_id    = get_meta_int(meta, "tokenizer.ggml.bos_token_id", 151643);
-        cfg_.eos_id    = get_meta_int(meta, "tokenizer.ggml.eos_token_id", 151645);
-        cfg_.n_ctx     = pad_up(std::max(32, max_ctx), 32);
+        cfg_      = ModelConfig{};
+        cfg_.arch = get_meta_str(meta, "general.architecture", "qwen2");
+        for (const auto& [k, v] : meta) {
+            if (k == "tokenizer.ggml.tokens" || k == "tokenizer.ggml.merges" ||
+                k == "tokenizer.ggml.scores" || k == "tokenizer.ggml.token_type") {
+                continue;
+            }
+            if (const auto* s = std::get_if<std::string>(&v)) {
+                cfg_.set(k, *s);
+            } else if (const auto* arr = std::get_if<mx::array>(&v)) {
+                if (arr->size() == 1) {
+                    mx::array a = *arr;
+                    mx::eval(a);
+                    auto dt = a.dtype();
+                    if (dt == mx::bool_) {
+                        cfg_.set(k, a.item<bool>());
+                    } else if (dt == mx::float32) {
+                        cfg_.set(k, static_cast<double>(a.item<float>()));
+                    } else if (dt == mx::float16 || dt == mx::bfloat16) {
+                        mx::array af = mx::astype(a, mx::float32);
+                        mx::eval(af);
+                        cfg_.set(k, static_cast<double>(af.item<float>()));
+                    } else if (dt == mx::int64) {
+                        cfg_.set(k, static_cast<int64_t>(a.item<int64_t>()));
+                    } else if (dt == mx::uint64) {
+                        cfg_.set(k, static_cast<int64_t>(a.item<uint64_t>()));
+                    } else if (dt == mx::uint32) {
+                        cfg_.set(k, static_cast<int64_t>(a.item<uint32_t>()));
+                    } else if (dt == mx::int32) {
+                        cfg_.set(k, static_cast<int64_t>(a.item<int32_t>()));
+                    } else {
+                        mx::array ai = mx::astype(a, mx::int64);
+                        mx::eval(ai);
+                        cfg_.set(k, static_cast<int64_t>(ai.item<int64_t>()));
+                    }
+                }
+            }
+        }
+        normalize_gguf_config(cfg_, pad_up(std::max(32, max_ctx), 32));
 
         out_vocab = VocabData{};
         if (auto it = meta.find("tokenizer.ggml.tokens"); it != meta.end()) {
             if (const auto* toks = std::get_if<std::vector<std::string>>(&it->second)) {
                 out_vocab.tokens = *toks;
-                cfg_.n_vocab     = static_cast<int>(toks->size());
+                if (cfg_.get_int("n_vocab", 0) <= 0) cfg_.set("n_vocab", static_cast<int>(toks->size()));
             }
         }
         if (auto it = meta.find("tokenizer.ggml.merges"); it != meta.end()) {
@@ -418,8 +443,8 @@ public:
                 out_vocab.merges = *merges;
             }
         }
-        out_vocab.bos_id = cfg_.bos_id;
-        out_vocab.eos_id = cfg_.eos_id;
+        out_vocab.bos_id = cfg_.get_int("bos_id", 151643);
+        out_vocab.eos_id = cfg_.get_int("eos_id", 151645);
         out_cfg          = cfg_;
 
         out_weight_shapes.clear();
@@ -475,24 +500,19 @@ public:
         return true;
     }
 
-    bool init_empty(const ModelConfig& cfg,
-                    const ModelIR&     ir,
-                    uint64_t           seed,
-                    TensorShapeMap&    out_weight_shapes) override {
+    bool init_empty(const ModelConfig&            cfg,
+                    const std::vector<ParamSpec>& params,
+                    uint64_t                      seed,
+                    TensorShapeMap&               out_weight_shapes) override {
         reset_all();
         cfg_              = cfg;
         is_quantized_llm_ = false;
         out_weight_shapes.clear();
 
-        if (ir.params.empty()) {
-            std::fprintf(stderr, "[llmoo/mlx] init_empty requires ModelIR::params\n");
-            return false;
-        }
-
         std::mt19937_64 rng(seed);
         std::vector<mx::array> to_eval;
 
-        for (const auto& p : ir.params) {
+        for (const auto& p : params) {
             mx::Shape mlx_shape;
             size_t numel = 1;
             if (p.shape.size() == 1) {
@@ -529,11 +549,12 @@ public:
         for (const auto& spec : compiled.caches) {
             CacheBank bank;
             bank.spec  = spec;
+            const int n_head_kv = cfg_.get_int("n_head_kv", 0);
             bank.dtype = to_mlx_dtype(spec.dtype);
             bank.sdpa_layout = (spec.mode == CacheMode::Append &&
-                                cfg_.n_head_kv > 0 && head_dim > 0 &&
-                                spec.feature_dim == cfg_.n_head_kv * head_dim);
-            bank.n_head_kv = cfg_.n_head_kv;
+                                n_head_kv > 0 && head_dim > 0 &&
+                                spec.feature_dim == n_head_kv * head_dim);
+            bank.n_head_kv = n_head_kv;
             bank.head_dim  = head_dim;
             bank.layers.reserve(static_cast<size_t>(spec.n_layers));
             bank.layer_capacity.assign(static_cast<size_t>(spec.n_layers), 0);
@@ -576,13 +597,13 @@ public:
         }
         for (auto& tbl : ple_tables_) tbl.reset();
         for (auto& p : ple_plans_) {
-            p.conv_state = mx::zeros({1, p.state_len, cfg_.n_embd * std::max(1, cfg_.hc_count)}, mx::bfloat16);
+            p.conv_state = mx::zeros({1, p.state_len, cfg_.get_int("n_embd", 0) * std::max(1, cfg_.get_int("hc_count", 1))}, mx::bfloat16);
             p.verify_conv_in.reset();
             to_eval.push_back(p.conv_state);
         }
         for (auto& g : gdn_plans_) {
             g.conv_state = mx::zeros({1, g.state_len, g.conv_dim}, mx::bfloat16);
-            g.ssm_state  = mx::zeros({1, cfg_.linear_num_value_heads, cfg_.linear_value_head_dim, cfg_.linear_key_head_dim}, mx::float32);
+            g.ssm_state  = mx::zeros({1, cfg_.get_int("linear_num_value_heads", 32), cfg_.get_int("linear_value_head_dim", 128), cfg_.get_int("linear_key_head_dim", 128)}, mx::float32);
             g.verify_conv_in.reset();
             g.verify_ssm_states.reset();
             to_eval.push_back(g.conv_state);
@@ -602,14 +623,15 @@ public:
                  int                         n_past,
                  std::vector<float>&         out_logits) override {
         if (tokens.empty()) return false;
+        const int n_vocab = cfg_.get_int("n_vocab", 0);
         mx::array ids(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32);
         mx::array logits     = run_llm_plan(compiled, ids, &tokens, n_past);
-        mx::array logits_f32 = mx::astype(mx::reshape(logits, {cfg_.n_vocab}), mx::float32);
+        mx::array logits_f32 = mx::astype(mx::reshape(logits, {n_vocab}), mx::float32);
         mx::eval(logits_f32);
 
-        out_logits.resize(static_cast<size_t>(cfg_.n_vocab));
+        out_logits.resize(static_cast<size_t>(n_vocab));
         std::memcpy(out_logits.data(), logits_f32.data<float>(),
-                    static_cast<size_t>(cfg_.n_vocab) * sizeof(float));
+                    static_cast<size_t>(n_vocab) * sizeof(float));
         return true;
     }
 
@@ -638,7 +660,7 @@ public:
             }
             mx::array logits   = apply_target_lm_head(final_h);
             mx::array next_tok = mx::reshape(
-                mx::astype(mx::argmax(mx::reshape(logits, {cfg_.n_vocab}), -1), mx::int32), {1});
+                mx::astype(mx::argmax(mx::reshape(logits, {cfg_.get_int("n_vocab", 0)}), -1), mx::int32), {1});
 
             reset_mtp_state();
             mtp_prefill_from_target(ids, hyper_final, next_tok);
@@ -693,7 +715,8 @@ public:
         auto is_stop = [&](int32_t tid) {
             if (!stop_on_eos) return false;
             if (tid == eos_id || tid == bos_id) return true;
-            return std::find(cfg_.eos_ids.begin(), cfg_.eos_ids.end(), tid) != cfg_.eos_ids.end();
+            auto eids = cfg_.get_int_vec("eos_ids");
+            return std::find(eids.begin(), eids.end(), tid) != eids.end();
         };
 
         auto emit = [&](int32_t tid) -> bool {
@@ -758,7 +781,7 @@ public:
                                    &one_tok, n_past + s, nt_next, /*can_slice_tail=*/false);
                 mx::array logits = *next_slots[static_cast<size_t>(logits_slot_id_)];
                 mx::array nxt_tok = mx::reshape(
-                    mx::astype(mx::argmax(mx::reshape(logits, {cfg_.n_vocab}), -1), mx::int32), {1});
+                    mx::astype(mx::argmax(mx::reshape(logits, {cfg_.get_int("n_vocab", 0)}), -1), mx::int32), {1});
                 mx::async_eval(nxt_tok);
                 cur_tok = std::move(nxt_tok);
             }
@@ -818,7 +841,8 @@ public:
         auto is_stop = [&](int32_t tid) {
             if (tid == eos_id || tid == bos_id) return true;
             if (std::find(eos_ids.begin(), eos_ids.end(), tid) != eos_ids.end()) return true;
-            return std::find(cfg_.eos_ids.begin(), cfg_.eos_ids.end(), tid) != cfg_.eos_ids.end();
+            auto eids = cfg_.get_int_vec("eos_ids");
+            return std::find(eids.begin(), eids.end(), tid) != eids.end();
         };
 
         // ---- 路径 B：混合架构（如 Qwen4 GDN+PLE+QSA）：单次前缀 Prefill + GDN/PLE 状态快照 + QSA KV 复用 ----
@@ -959,8 +983,8 @@ public:
 
         CacheBank* k_bank = &kit->second;
         CacheBank* v_bank = &vit->second;
-        const int  n_layers = cfg_.n_layer;
-        const int  n_kv     = cfg_.n_head_kv;
+        const int  n_layers = cfg_.get_int("n_layer", 0);
+        const int  n_kv     = cfg_.get_int("n_head_kv", 0);
         const mx::Dtype kv_dtype = k_bank->dtype;
 
         // 1. Phase 1 (B=1): 单次执行共同前缀图，仅在显存中生成 1 份共享 prefix_k / prefix_v [1, Hkv, P_eff, D]
@@ -1038,7 +1062,7 @@ public:
             S_max, S_cap, /*is_decode=*/false, prefill_pos_gpu, suf_lens_gpu,
             &last_idx_gpu, k_bank, v_bank, prefix_k, prefix_v, priv_k, priv_v);
         mx::array cur_toks = mx::reshape(
-            mx::astype(mx::argmax(mx::reshape(suf_logits, {B, cfg_.n_vocab}), -1), mx::int32), {B});
+            mx::astype(mx::argmax(mx::reshape(suf_logits, {B, cfg_.get_int("n_vocab", 0)}), -1), mx::int32), {B});
         mx::eval(cur_toks);
         auto ts1 = std::chrono::steady_clock::now();
         out_result.suffix_prefill_ms = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
@@ -1085,7 +1109,7 @@ public:
                 ids_2d, B, 1, /*write_pos=*/S_max + step, /*s_cur=*/S_max + step + 1,
                 S_max, S_cap, /*is_decode=*/true, pos_gpu, suf_lens_gpu,
                 nullptr, k_bank, v_bank, prefix_k, prefix_v, priv_k, priv_v);
-            return mx::reshape(mx::astype(mx::argmax(mx::reshape(logits, {B, cfg_.n_vocab}), -1), mx::int32), {B});
+            return mx::reshape(mx::astype(mx::argmax(mx::reshape(logits, {B, cfg_.get_int("n_vocab", 0)}), -1), mx::int32), {B});
         };
 
         auto td0 = std::chrono::steady_clock::now();
@@ -1158,8 +1182,8 @@ public:
                                             std::vector<mx::array>&   priv_k,
                                             std::vector<mx::array>&   priv_v) {
         const int hdim     = resolve_head_dim();
-        const int n_head   = cfg_.n_head;
-        const int n_kv     = cfg_.n_head_kv;
+        const int n_head   = cfg_.get_int("n_head", 0);
+        const int n_kv     = cfg_.get_int("n_head_kv", 0);
         const int gqa      = n_head / std::max(1, n_kv);
         const int tile_p   = (hdim <= 128) ? 16 : 8;
         const int p_len    = prefix_k[0].shape(2);
@@ -1231,7 +1255,7 @@ public:
                 }
                 case OpType::RMS_NORM: {
                     slots[static_cast<size_t>(st.out)] =
-                        mx::fast::rms_norm(*slots[static_cast<size_t>(st.in0)], *st.dw, cfg_.rms_eps);
+                        mx::fast::rms_norm(*slots[static_cast<size_t>(st.in0)], *st.dw, cfg_.get_float("rms_eps", 1e-6f));
                     break;
                 }
                 case OpType::LINEAR: {
@@ -1249,7 +1273,7 @@ public:
                     const int n_h = in.shape(2) / hdim;
                     mx::array x4  = mx::transpose(mx::reshape(in, {B, cur_L, n_h, hdim}), {0, 2, 1, 3});
                     slots[static_cast<size_t>(st.out)] =
-                        mx::fast::rope(x4, hdim, false, cfg_.rope_base, 1.0f, pos_offsets_1d);
+                        mx::fast::rope(x4, hdim, false, cfg_.get_float("rope_base", 1000000.0f), 1.0f, pos_offsets_1d);
                     break;
                 }
                 case OpType::CACHE_APPEND: {
@@ -1334,12 +1358,20 @@ public:
                        const std::vector<float>& inputs,
                        int                       batch_size,
                        std::vector<float>&       out_logits) override {
-        if (batch_size <= 0 || cfg_.input_dim <= 0) return false;
-        mx::array x(inputs.data(), {batch_size, cfg_.input_dim}, mx::float32);
+        int in_dim = cfg_.get_any_or<int>({"input_dim", "in_dim"}, 0);
+        if (auto it = compiled.slot_feature_dims.find("inputs"); it != compiled.slot_feature_dims.end() && it->second > 0) {
+            in_dim = it->second;
+        }
+        int out_dim = cfg_.get_any_or<int>({"n_cls", "n_vocab"}, 0);
+        if (auto it = compiled.slot_feature_dims.find("logits"); it != compiled.slot_feature_dims.end() && it->second > 0) {
+            out_dim = it->second;
+        }
+        if (batch_size <= 0 || in_dim <= 0 || out_dim <= 0) return false;
+        mx::array x(inputs.data(), {batch_size, in_dim}, mx::float32);
         mx::array logits = mx::astype(run_dense_forward(compiled, x, nullptr), mx::float32);
         mx::eval(logits);
 
-        const size_t n = static_cast<size_t>(batch_size) * static_cast<size_t>(cfg_.n_vocab);
+        const size_t n = static_cast<size_t>(batch_size) * static_cast<size_t>(out_dim);
         out_logits.resize(n);
         std::memcpy(out_logits.data(), logits.data<float>(), n * sizeof(float));
         return true;
@@ -1351,9 +1383,13 @@ public:
                     int                         batch_size,
                     const TrainConfig&          train_cfg,
                     TrainMetrics&               out_metrics) override {
-        if (batch_size <= 0 || cfg_.input_dim <= 0 || param_order_.empty()) return false;
+        int in_dim = cfg_.get_any_or<int>({"input_dim", "in_dim"}, 0);
+        if (auto it = compiled.slot_feature_dims.find("inputs"); it != compiled.slot_feature_dims.end() && it->second > 0) {
+            in_dim = it->second;
+        }
+        if (batch_size <= 0 || in_dim <= 0 || param_order_.empty()) return false;
 
-        mx::array x(inputs.data(), {batch_size, cfg_.input_dim}, mx::float32);
+        mx::array x(inputs.data(), {batch_size, in_dim}, mx::float32);
         mx::array y(labels.data(), {batch_size}, mx::int32);
 
         std::vector<mx::array> pvals;
@@ -1437,11 +1473,24 @@ public:
         }
         std::unordered_map<std::string, mx::GGUFMetaData> meta;
         meta["general.architecture"] = cfg.arch;
-        if (cfg.input_dim > 0) meta[cfg.arch + ".input_dim"]           = mx::array(static_cast<uint32_t>(cfg.input_dim));
-        if (cfg.n_embd > 0)    meta[cfg.arch + ".embedding_length"]    = mx::array(static_cast<uint32_t>(cfg.n_embd));
-        if (cfg.n_ff > 0)      meta[cfg.arch + ".feed_forward_length"] = mx::array(static_cast<uint32_t>(cfg.n_ff));
-        if (cfg.n_layer > 0)   meta[cfg.arch + ".block_count"]         = mx::array(static_cast<uint32_t>(cfg.n_layer));
-        if (cfg.n_vocab > 0)   meta[cfg.arch + ".vocab_size"]          = mx::array(static_cast<uint32_t>(cfg.n_vocab));
+        meta["llmoo.config_json"]    = cfg.to_json();
+        for (const auto& [k, v] : cfg.raw().items()) {
+            if (k == "n_ctx" || k == "llmoo.config_json") continue;
+            const std::string full_key = (k.find('.') != std::string::npos) ? k : (cfg.arch + "." + k);
+            if (v.is_boolean()) {
+                meta[full_key] = mx::array(v.get<bool>());
+            } else if (v.is_number_integer()) {
+                meta[full_key] = mx::array(static_cast<int32_t>(v.get<int64_t>()));
+            } else if (v.is_number_float()) {
+                meta[full_key] = mx::array(static_cast<float>(v.get<double>()));
+            } else if (v.is_string()) {
+                meta[full_key] = v.get<std::string>();
+            }
+        }
+        if (cfg.get_int("n_embd", 0) > 0)  meta[cfg.arch + ".embedding_length"]    = mx::array(static_cast<uint32_t>(cfg.get_int("n_embd")));
+        if (cfg.get_int("n_ff", 0) > 0)    meta[cfg.arch + ".feed_forward_length"] = mx::array(static_cast<uint32_t>(cfg.get_int("n_ff")));
+        if (cfg.get_int("n_layer", 0) > 0) meta[cfg.arch + ".block_count"]         = mx::array(static_cast<uint32_t>(cfg.get_int("n_layer")));
+        if (cfg.get_int("n_vocab", 0) > 0) meta[cfg.arch + ".vocab_size"]          = mx::array(static_cast<uint32_t>(cfg.get_int("n_vocab")));
         try {
             mx::save_gguf(gguf_path, std::move(out_arrs), std::move(meta));
             return true;
@@ -1468,7 +1517,7 @@ public:
     }
 
     void op_RMS_NORM(const OpNode& node, ExecCtx& c) {
-        c.slots.insert_or_assign(node.out, mx::fast::rms_norm(c.slots.at(node.in0), lookup_dense(node.weight, c), cfg_.rms_eps));
+        c.slots.insert_or_assign(node.out, mx::fast::rms_norm(c.slots.at(node.in0), lookup_dense(node.weight, c), cfg_.get_float("rms_eps", 1e-6f)));
     }
 
     void op_LINEAR(const OpNode& node, ExecCtx& c) {
@@ -1487,7 +1536,7 @@ public:
         const mx::array& in = c.slots.at(node.in0);
         const int n_h       = in.shape(2) / c.head_dim;
         mx::array x4        = mx::transpose(mx::reshape(in, {1, c.n_tokens, n_h, c.head_dim}), {0, 2, 1, 3});
-        c.slots.insert_or_assign(node.out, mx::fast::rope(x4, c.head_dim, false, cfg_.rope_base, 1.0f, c.n_past));
+        c.slots.insert_or_assign(node.out, mx::fast::rope(x4, c.head_dim, false, cfg_.get_float("rope_base", 1000000.0f), 1.0f, c.n_past));
     }
 
     void op_CACHE_APPEND(const OpNode& node, ExecCtx& c) {
@@ -1510,7 +1559,7 @@ public:
         mx::array attn = mx::fast::scaled_dot_product_attention(
             c.slots.at(node.in0), c.slots.at(node.in1), c.slots.at(node.in2),
             scale, -1, c.n_tokens > 1 ? "causal" : "");
-        c.slots.insert_or_assign(node.out, mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {1, c.n_tokens, cfg_.n_embd}));
+        c.slots.insert_or_assign(node.out, mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {1, c.n_tokens, cfg_.get_int("n_embd", 0)}));
     }
 
     void op_SWIGLU(const OpNode& node, ExecCtx& c) {
@@ -1559,7 +1608,7 @@ public:
     }
 
     void op_HC_EXPAND(const OpNode& node, ExecCtx& c) {
-        c.slots.insert_or_assign(node.out, mx::tile(c.slots.at(node.in0), {1, 1, std::max(1, cfg_.hc_count)}));
+        c.slots.insert_or_assign(node.out, mx::tile(c.slots.at(node.in0), {1, 1, std::max(1, cfg_.get_int("hc_count", 1))}));
     }
 
     void op_HC_PRE_MIX(const OpNode&, ExecCtx&) {}
@@ -1572,8 +1621,10 @@ public:
 
 private:
     int resolve_head_dim() const noexcept {
-        if (cfg_.head_dim > 0) return cfg_.head_dim;
-        return (cfg_.n_head > 0) ? (cfg_.n_embd / cfg_.n_head) : 64;
+        const int hd = cfg_.get_int("head_dim", 0);
+        if (hd > 0) return hd;
+        const int nh = cfg_.get_int("n_head", 0);
+        return (nh > 0) ? (cfg_.get_int("n_embd", 0) / nh) : 64;
     }
 
     void init_compiled_kernels() {
@@ -1588,21 +1639,21 @@ private:
         compiled_add_rmsnorm_ = mx::compile(
             [this](const std::vector<mx::array>& in) -> std::vector<mx::array> {
                 mx::array x = mx::add(in[0], in[1]);
-                mx::array h = mx::fast::rms_norm(x, in[2], cfg_.rms_eps);
+                mx::array h = mx::fast::rms_norm(x, in[2], cfg_.get_float("rms_eps", 1e-6f));
                 return {std::move(x), std::move(h)};
             },
             /*shapeless=*/true);
 
         compiled_hc_activate_ = mx::compile(
             [this](const std::vector<mx::array>& in) -> std::vector<mx::array> {
-                mx::array s = mx::multiply(in[0], mx::array(1.0f / static_cast<float>(std::max(1, cfg_.hc_count)), in[0].dtype()));
+                mx::array s = mx::multiply(in[0], mx::array(1.0f / static_cast<float>(std::max(1, cfg_.get_int("hc_count", 1))), in[0].dtype()));
                 return {mx::multiply(s, mx::sigmoid(s))};
             },
             /*shapeless=*/true);
 
         compiled_hc_inject_gate_ = mx::compile(
             [this](const std::vector<mx::array>& in) -> std::vector<mx::array> {
-                mx::array s = mx::multiply(in[0], mx::array(1.0f / static_cast<float>(std::max(1, cfg_.hc_count)), in[0].dtype()));
+                mx::array s = mx::multiply(in[0], mx::array(1.0f / static_cast<float>(std::max(1, cfg_.get_int("hc_count", 1))), in[0].dtype()));
                 return {mx::multiply(mx::array(2.0f, in[0].dtype()), mx::sigmoid(s))};
             },
             /*shapeless=*/true);
@@ -1610,8 +1661,8 @@ private:
         compiled_hc_inject_ = mx::compile(
             [this](const std::vector<mx::array>& in) -> std::vector<mx::array> {
                 // in[0]=hyper [1,L,hc*D], in[1]=branch [1,L,D], in[2]=w [1,L,hc]
-                const int hc = std::max(1, cfg_.hc_count);
-                const int d  = cfg_.n_embd;
+                const int hc = std::max(1, cfg_.get_int("hc_count", 1));
+                const int d  = cfg_.get_int("n_embd", 0);
                 mx::array b4 = mx::expand_dims(in[1], -2); // [1,L,1,D]
                 mx::array w4 = mx::expand_dims(in[2], -1); // [1,L,hc,1]
                 mx::array inj = mx::reshape(mx::multiply(b4, w4), {1, -1, hc * d});
@@ -1633,7 +1684,7 @@ private:
         compiled_rmsnorm_gated_sigmoid_ = mx::compile(
             [this](const std::vector<mx::array>& in) -> std::vector<mx::array> {
                 // in[0]=y [1,L,Hv,Dv], in[1]=z [1,L,Hv,Dv], in[2]=weight [Dv]
-                mx::array yn = mx::astype(mx::fast::rms_norm(in[0], in[2], cfg_.rms_eps), mx::float32);
+                mx::array yn = mx::astype(mx::fast::rms_norm(in[0], in[2], cfg_.get_float("rms_eps", 1e-6f)), mx::float32);
                 mx::array gn = mx::sigmoid(mx::astype(in[1], mx::float32));
                 return {mx::astype(mx::multiply(yn, gn), in[0].dtype())};
             },
@@ -3478,85 +3529,94 @@ private:
         if (cfg_.arch.empty()) cfg_.arch = tc["model_type"].as_string();
         if (cfg_.arch == "qwen4_moe_text") cfg_.arch = "qwen4_moe";
 
-        cfg_.n_embd    = static_cast<int>(tc["hidden_size"].as_int(2048));
-        cfg_.n_layer   = static_cast<int>(tc["num_hidden_layers"].as_int(40));
-        cfg_.n_head    = static_cast<int>(tc["num_attention_heads"].as_int(16));
-        cfg_.n_head_kv = static_cast<int>(tc["num_key_value_heads"].as_int(2));
-        cfg_.head_dim  = static_cast<int>(tc["head_dim"].as_int(cfg_.n_embd / std::max(1, cfg_.n_head)));
-        cfg_.n_vocab   = static_cast<int>(tc["vocab_size"].as_int(248320));
-        cfg_.rms_eps   = static_cast<float>(tc["rms_norm_eps"].as_double(1e-6));
-        cfg_.n_ctx     = pad_up(std::max(32, max_ctx), 32);
+        const int n_embd = static_cast<int>(tc["hidden_size"].as_int(2048));
+        const int n_head = static_cast<int>(tc["num_attention_heads"].as_int(16));
+        cfg_.set("n_embd", n_embd);
+        cfg_.set("n_layer", static_cast<int>(tc["num_hidden_layers"].as_int(40)));
+        cfg_.set("n_head", n_head);
+        cfg_.set("n_head_kv", static_cast<int>(tc["num_key_value_heads"].as_int(2)));
+        cfg_.set("head_dim", static_cast<int>(tc["head_dim"].as_int(n_embd / std::max(1, n_head))));
+        cfg_.set("n_vocab", static_cast<int>(tc["vocab_size"].as_int(248320)));
+        cfg_.set("rms_eps", static_cast<float>(tc["rms_norm_eps"].as_double(1e-6)));
+        cfg_.set("n_ctx", pad_up(std::max(32, max_ctx), 32));
 
         if (tc.contains("rope_parameters") && tc["rope_parameters"].is_object()) {
             const auto& rp = tc["rope_parameters"];
-            cfg_.rope_base             = static_cast<float>(rp["rope_theta"].as_double(10000000.0));
-            cfg_.partial_rotary_factor = static_cast<float>(rp["partial_rotary_factor"].as_double(0.25));
+            cfg_.set("rope_base", static_cast<float>(rp["rope_theta"].as_double(10000000.0)));
+            cfg_.set("partial_rotary_factor", static_cast<float>(rp["partial_rotary_factor"].as_double(0.25)));
         } else {
-            cfg_.rope_base             = static_cast<float>(tc["rope_theta"].as_double(10000000.0));
-            cfg_.partial_rotary_factor = static_cast<float>(tc["partial_rotary_factor"].as_double(0.25));
+            cfg_.set("rope_base", static_cast<float>(tc["rope_theta"].as_double(10000000.0)));
+            cfg_.set("partial_rotary_factor", static_cast<float>(tc["partial_rotary_factor"].as_double(0.25)));
         }
 
-        cfg_.bos_id = static_cast<int>(tc["bos_token_id"].as_int(248044));
-        cfg_.eos_id = static_cast<int>(tc["eos_token_id"].as_int(248044)); // PLE 使用 text_config.eos_token_id (248044)
-        cfg_.eos_ids.clear();
+        const int bos_id = static_cast<int>(tc["bos_token_id"].as_int(248044));
+        const int eos_id = static_cast<int>(tc["eos_token_id"].as_int(248044));
+        cfg_.set("bos_id", bos_id);
+        cfg_.set("eos_id", eos_id);
+        std::vector<int> eos_ids;
         if (root.contains("eos_token_id")) {
             if (root["eos_token_id"].is_array()) {
                 for (const auto& v : root["eos_token_id"].as_array()) {
-                    cfg_.eos_ids.push_back(static_cast<int>(v.as_int()));
+                    eos_ids.push_back(static_cast<int>(v.as_int()));
                 }
             } else if (root["eos_token_id"].is_number()) {
-                cfg_.eos_ids.push_back(static_cast<int>(root["eos_token_id"].as_int()));
+                eos_ids.push_back(static_cast<int>(root["eos_token_id"].as_int()));
             }
         }
-        if (cfg_.eos_ids.empty()) cfg_.eos_ids.push_back(cfg_.eos_id);
+        if (eos_ids.empty()) eos_ids.push_back(eos_id);
+        cfg_.set("eos_ids", eos_ids);
 
-        cfg_.full_attention_interval = static_cast<int>(tc["full_attention_interval"].as_int(4));
+        cfg_.set("full_attention_interval", static_cast<int>(tc["full_attention_interval"].as_int(4)));
         if (tc["layer_types"].is_array()) {
+            std::vector<std::string> ltypes;
             for (const auto& lt : tc["layer_types"].as_array()) {
-                cfg_.layer_types.push_back(lt.as_string());
+                ltypes.push_back(lt.as_string());
             }
+            cfg_.set("layer_types", ltypes);
         }
-        cfg_.linear_conv_kernel_dim = static_cast<int>(tc["linear_conv_kernel_dim"].as_int(4));
-        cfg_.linear_num_key_heads   = static_cast<int>(tc["linear_num_key_heads"].as_int(16));
-        cfg_.linear_key_head_dim    = static_cast<int>(tc["linear_key_head_dim"].as_int(128));
-        cfg_.linear_num_value_heads = static_cast<int>(tc["linear_num_value_heads"].as_int(32));
-        cfg_.linear_value_head_dim  = static_cast<int>(tc["linear_value_head_dim"].as_int(128));
+        cfg_.set("linear_conv_kernel_dim", static_cast<int>(tc["linear_conv_kernel_dim"].as_int(4)));
+        cfg_.set("linear_num_key_heads", static_cast<int>(tc["linear_num_key_heads"].as_int(16)));
+        cfg_.set("linear_key_head_dim", static_cast<int>(tc["linear_key_head_dim"].as_int(128)));
+        cfg_.set("linear_num_value_heads", static_cast<int>(tc["linear_num_value_heads"].as_int(32)));
+        cfg_.set("linear_value_head_dim", static_cast<int>(tc["linear_value_head_dim"].as_int(128)));
 
-        cfg_.indexer_budget         = static_cast<int>(tc["indexer_budget"].as_int(2048));
-        cfg_.indexer_compress_ratio = static_cast<int>(tc["indexer_compress_ratio"].as_int(4));
-        cfg_.indexer_head_dim       = static_cast<int>(tc["indexer_head_dim"].as_int(128));
-        cfg_.indexer_n_heads        = static_cast<int>(tc["indexer_n_heads"].as_int(4));
-        cfg_.indexer_kv_heads       = static_cast<int>(tc["indexer_kv_heads"].as_int(1));
+        cfg_.set("indexer_budget", static_cast<int>(tc["indexer_budget"].as_int(2048)));
+        cfg_.set("indexer_compress_ratio", static_cast<int>(tc["indexer_compress_ratio"].as_int(4)));
+        cfg_.set("indexer_head_dim", static_cast<int>(tc["indexer_head_dim"].as_int(128)));
+        cfg_.set("indexer_n_heads", static_cast<int>(tc["indexer_n_heads"].as_int(4)));
+        cfg_.set("indexer_kv_heads", static_cast<int>(tc["indexer_kv_heads"].as_int(1)));
 
-        cfg_.hc_count   = static_cast<int>(tc["hc_count"].as_int(4));
-        cfg_.hc_lowrank = static_cast<int>(tc["hc_lowrank"].as_int(256));
+        cfg_.set("hc_count", static_cast<int>(tc["hc_count"].as_int(4)));
+        cfg_.set("hc_lowrank", static_cast<int>(tc["hc_lowrank"].as_int(256)));
 
-        cfg_.num_experts                     = static_cast<int>(tc["num_experts"].as_int(256));
-        cfg_.num_experts_per_tok             = static_cast<int>(tc["num_experts_per_tok"].as_int(8));
-        cfg_.moe_intermediate_size           = static_cast<int>(tc["moe_intermediate_size"].as_int(512));
-        cfg_.shared_expert_intermediate_size = static_cast<int>(tc["shared_expert_intermediate_size"].as_int(512));
-        cfg_.norm_topk_prob                  = tc.contains("norm_topk_prob") ? tc["norm_topk_prob"].as_bool(true) : true;
-        cfg_.tie_word_embeddings             = tc.contains("tie_word_embeddings") ? tc["tie_word_embeddings"].as_bool(false) : false;
-        cfg_.output_gate_type                = tc.contains("output_gate_type") ? tc["output_gate_type"].as_string() : "sigmoid";
+        cfg_.set("num_experts", static_cast<int>(tc["num_experts"].as_int(256)));
+        cfg_.set("num_experts_per_tok", static_cast<int>(tc["num_experts_per_tok"].as_int(8)));
+        cfg_.set("moe_intermediate_size", static_cast<int>(tc["moe_intermediate_size"].as_int(512)));
+        cfg_.set("shared_expert_intermediate_size", static_cast<int>(tc["shared_expert_intermediate_size"].as_int(512)));
+        cfg_.set("norm_topk_prob", tc.contains("norm_topk_prob") ? tc["norm_topk_prob"].as_bool(true) : true);
+        cfg_.set("tie_word_embeddings", tc.contains("tie_word_embeddings") ? tc["tie_word_embeddings"].as_bool(false) : false);
+        cfg_.set("output_gate_type", tc.contains("output_gate_type") ? tc["output_gate_type"].as_string() : std::string("sigmoid"));
 
         if (tc["ple_layer_ids"].is_array()) {
+            std::vector<int> ple_ids;
             for (const auto& lid : tc["ple_layer_ids"].as_array()) {
-                cfg_.ple_layer_ids.push_back(static_cast<int>(lid.as_int()));
+                ple_ids.push_back(static_cast<int>(lid.as_int()));
             }
+            cfg_.set("ple_layer_ids", ple_ids);
         }
-        cfg_.ple_embed_dim                      = static_cast<int>(tc["ple_embed_dim"].as_int(cfg_.n_embd));
-        cfg_.ple_conv_kernel_size               = static_cast<int>(tc["ple_conv_kernel_size"].as_int(4));
-        cfg_.ngram_size                         = static_cast<int>(tc["ngram_size"].as_int(3));
-        cfg_.heads_per_ngram                    = static_cast<int>(tc["heads_per_ngram"].as_int(8));
-        cfg_.ngram_vocab_size_base              = static_cast<int>(tc["ngram_vocab_size_base"].as_int(10000000));
-        cfg_.make_ngram_vocab_size_divisible_by = static_cast<int>(tc["make_ngram_vocab_size_divisible_by"].as_int(512));
-        cfg_.split_ngram_parts                  = static_cast<int>(tc["split_ngram_parts"].as_int(128));
-        cfg_.ple_seed                           = static_cast<int>(tc["seed"].as_int(1234));
+        cfg_.set("ple_embed_dim", static_cast<int>(tc["ple_embed_dim"].as_int(n_embd)));
+        cfg_.set("ple_conv_kernel_size", static_cast<int>(tc["ple_conv_kernel_size"].as_int(4)));
+        cfg_.set("ngram_size", static_cast<int>(tc["ngram_size"].as_int(3)));
+        cfg_.set("heads_per_ngram", static_cast<int>(tc["heads_per_ngram"].as_int(8)));
+        cfg_.set("ngram_vocab_size_base", static_cast<int>(tc["ngram_vocab_size_base"].as_int(10000000)));
+        cfg_.set("make_ngram_vocab_size_divisible_by", static_cast<int>(tc["make_ngram_vocab_size_divisible_by"].as_int(512)));
+        cfg_.set("split_ngram_parts", static_cast<int>(tc["split_ngram_parts"].as_int(128)));
+        cfg_.set("ple_seed", static_cast<int>(tc["seed"].as_int(1234)));
 
         out_cfg   = cfg_;
         out_vocab = VocabData{};
-        out_vocab.bos_id = cfg_.bos_id;
-        out_vocab.eos_id = cfg_.eos_id;
+        out_vocab.bos_id = bos_id;
+        out_vocab.eos_id = eos_id;
 
         const JsonValue& quant_cfg = root.contains("quantization")
                                          ? root["quantization"]
@@ -3589,8 +3649,9 @@ private:
         if (const char* env = std::getenv("LLMOO_PLE_SSD_OFFLOAD")) {
             ple_ssd_offload = (std::strcmp(env, "0") != 0);
         }
-        for (size_t pi = 0; pi < cfg_.ple_layer_ids.size(); ++pi) {
-            const int lidx = cfg_.ple_layer_ids[pi] - 1;
+        const auto ple_layer_ids = cfg_.get_int_vec("ple_layer_ids");
+        for (size_t pi = 0; pi < ple_layer_ids.size(); ++pi) {
+            const int lidx = ple_layer_ids[pi] - 1;
             const std::string ple_prefix = "language_model.model.layers." + std::to_string(lidx) + ".ple";
             mlx_detail::Qwen4PleTable tbl;
             if (!tbl.init(dir_path, cfg_, ple_prefix, static_cast<int>(pi), weight_map, quant_cfg, ple_ssd_offload)) {
@@ -3906,16 +3967,16 @@ private:
         const auto& ops = compiled.ir.ops;
         std::vector<mx::array> to_eval;
         plan_slice_step_idx_ = -1;
-        eps_arr_ = mx::array({cfg_.rms_eps}, {1}, mx::float32);
+        eps_arr_ = mx::array({cfg_.get_float("rms_eps", 1e-6f)}, {1}, mx::float32);
         to_eval.push_back(eps_arr_);
 
         const int hdim     = resolve_head_dim();
-        const int rope_dim = std::max(2, static_cast<int>(std::lround(static_cast<float>(hdim) * cfg_.partial_rotary_factor)));
+        const int rope_dim = std::max(2, static_cast<int>(std::lround(static_cast<float>(hdim) * cfg_.get_float("partial_rotary_factor", 1.0f))));
         const int half_r   = rope_dim / 2;
         std::vector<float> inv_freq_host(static_cast<size_t>(half_r));
         for (int k = 0; k < half_r; ++k) {
             inv_freq_host[static_cast<size_t>(k)] =
-                static_cast<float>(1.0 / std::pow(static_cast<double>(cfg_.rope_base),
+                static_cast<float>(1.0 / std::pow(static_cast<double>(cfg_.get_float("rope_base", 1000000.0f)),
                                                   (2.0 * static_cast<double>(k)) / static_cast<double>(rope_dim)));
         }
         rope_inv_freq_ = mx::array(inv_freq_host.data(), {half_r}, mx::float32);
@@ -3939,10 +4000,10 @@ private:
         };
 
         auto make_hc_plan = [&](const std::string& p, bool has_inject) -> size_t {
-            const int hc = std::max(1, cfg_.hc_count);
+            const int hc = std::max(1, cfg_.get_int("hc_count", 1));
             mx::array nw = *try_lookup_dense_raw(p + ".hc_norm.weight");
             mx::array nw1 = mx::reshape(mx::add(mx::array(1.0f, mx::float32), mx::astype(nw, mx::float32)),
-                                        {hc, cfg_.n_embd});
+                                        {hc, cfg_.get_int("n_embd", 0)});
             to_eval.push_back(nw1);
             std::optional<mx::array> inj_bf16;
             LinearRef inj_ref{};
@@ -4076,7 +4137,7 @@ private:
                 ops[i + 1].op == OpType::HC_PRE_MIX &&
                 ops[i + 1].in0 == ops[i].out &&
                 static_cast<int>(i + 1) != compiled.prefill_last_token_slice_op &&
-                cfg_.n_embd >= 256 && (cfg_.n_embd % 256 == 0)) {
+                cfg_.get_int("n_embd", 0) >= 256 && (cfg_.get_int("n_embd", 0) % 256 == 0)) {
                 const OpNode& inj_node = ops[i];
                 const OpNode& pre_node = ops[i + 1];
                 CompiledStep st;
@@ -4112,20 +4173,20 @@ private:
                 st.fused_idx = make_hc_plan(node.weight, st.out2 >= 0);
             } else if (node.op == OpType::PLE_LAYER) {
                 const std::string& p = node.weight;
-                const int hc = std::max(1, cfg_.hc_count);
+                const int hc = std::max(1, cfg_.get_int("hc_count", 1));
                 auto make_grp_w1 = [&](const std::string& key) {
                     mx::array nw = *try_lookup_dense_raw(key);
                     mx::array w1 = mx::reshape(mx::add(mx::array(1.0f, mx::float32), mx::astype(nw, mx::float32)),
-                                               {hc, cfg_.n_embd});
+                                               {hc, cfg_.get_int("n_embd", 0)});
                     to_eval.push_back(w1);
                     return w1;
                 };
                 mx::array cw = *try_lookup_dense_raw(p + ".conv1d.weight");
                 mx::array cw_dec = mx::transpose(mx::astype(mx::squeeze(cw, -1), mx::float32)); // [K, C]
                 to_eval.push_back(cw_dec);
-                const int dilation  = std::max(1, cfg_.ngram_size);
-                const int state_len = std::max(1, (cfg_.ple_conv_kernel_size - 1) * dilation);
-                mx::array cstate = mx::zeros({1, state_len, cfg_.n_embd * hc}, mx::bfloat16);
+                const int dilation  = std::max(1, cfg_.get_int("ngram_size", 3));
+                const int state_len = std::max(1, (cfg_.get_int("ple_conv_kernel_size", 4) - 1) * dilation);
+                mx::array cstate = mx::zeros({1, state_len, cfg_.get_int("n_embd", 0) * hc}, mx::bfloat16);
                 to_eval.push_back(cstate);
 
                 PlePlan pp{
@@ -4154,11 +4215,11 @@ private:
                 mx::array neg_exp_a = mx::negative(mx::exp(mx::astype(a_log, mx::float32)));
                 mx::array dt_b = mx::astype(*try_lookup_dense_raw(p + ".dt_bias"), mx::float32);
                 mx::array nw   = *try_lookup_dense_raw(p + ".norm.weight");
-                const int conv_dim  = cfg_.linear_num_key_heads * cfg_.linear_key_head_dim * 2 +
-                                      cfg_.linear_num_value_heads * cfg_.linear_value_head_dim;
-                const int state_len = std::max(1, cfg_.linear_conv_kernel_dim - 1);
+                const int conv_dim  = cfg_.get_int("linear_num_key_heads", 16) * cfg_.get_int("linear_key_head_dim", 128) * 2 +
+                                      cfg_.get_int("linear_num_value_heads", 32) * cfg_.get_int("linear_value_head_dim", 128);
+                const int state_len = std::max(1, cfg_.get_int("linear_conv_kernel_dim", 4) - 1);
                 mx::array cstate = mx::zeros({1, state_len, conv_dim}, mx::bfloat16);
-                mx::array sstate = mx::zeros({1, cfg_.linear_num_value_heads, cfg_.linear_value_head_dim, cfg_.linear_key_head_dim}, mx::float32);
+                mx::array sstate = mx::zeros({1, cfg_.get_int("linear_num_value_heads", 32), cfg_.get_int("linear_value_head_dim", 128), cfg_.get_int("linear_key_head_dim", 128)}, mx::float32);
                 to_eval.push_back(cw_dec);
                 to_eval.push_back(neg_exp_a);
                 to_eval.push_back(dt_b);
@@ -4280,8 +4341,8 @@ private:
 
         // 后处理 Pass 1: 跨模块尾融合（L=1 Decode 将后继 HC_INJECT + partial sum_sq 融进 GDN/QSA/MoE 尾核，
         // 并将后继 FusedHcInjectPreMix 切换为 OTF-RMSNorm 路径，彻底消除 79 次 HC_INJECT_RMSNORM 核启动与屏障）
-        const int hc_cfg = std::max(1, cfg_.hc_count);
-        const bool hc_otf_shape_ok = (hc_cfg == 4 && cfg_.n_embd == 2048);
+        const int hc_cfg = std::max(1, cfg_.get_int("hc_count", 1));
+        const bool hc_otf_shape_ok = (hc_cfg == 4 && cfg_.get_int("n_embd", 0) == 2048);
         for (size_t k = 0; k + 1 < plan_.size(); ++k) {
             CompiledStep& cur = plan_[k];
             CompiledStep& nxt = plan_[k + 1];
@@ -4356,10 +4417,10 @@ private:
                 return w1;
             };
             auto build_hc_obj = [&](const std::string& p, bool has_inject) -> HcPreMixPlan {
-                const int hc = std::max(1, cfg_.hc_count);
+                const int hc = std::max(1, cfg_.get_int("hc_count", 1));
                 mx::array nw = *try_lookup_dense_raw(p + ".hc_norm.weight");
                 mx::array nw1 = mx::reshape(mx::add(mx::array(1.0f, mx::float32), mx::astype(nw, mx::float32)),
-                                            {hc, cfg_.n_embd});
+                                            {hc, cfg_.get_int("n_embd", 0)});
                 to_eval.push_back(nw1);
                 std::optional<mx::array> inj_bf16;
                 LinearRef inj_ref{};
@@ -4388,13 +4449,13 @@ private:
             mtp_.final_hc.emplace(build_hc_obj("mtp.hyper_connection_mixer", false));
 
             // MTP 独立 1 层 QSA KV / Indexer 缓存
-            const int n_kv = cfg_.n_head_kv;
+            const int n_kv = cfg_.get_int("n_head_kv", 0);
             auto init_mtp_kv_bank = [&](CacheBank& bank, bool sdpa_layout, int feat_dim) {
                 bank.spec.mode        = CacheMode::Append;
                 bank.spec.per_layer   = false;
                 bank.spec.n_layers    = 1;
                 bank.spec.feature_dim = feat_dim;
-                bank.spec.length      = cfg_.n_ctx;
+                bank.spec.length      = cfg_.get_int("n_ctx", 0);
                 bank.spec.dtype       = DType::BF16;
                 bank.dtype            = mx::bfloat16;
                 bank.sdpa_layout      = sdpa_layout;
@@ -4410,7 +4471,7 @@ private:
             };
             init_mtp_kv_bank(mtp_.k_cache,     true,  n_kv * hdim);
             init_mtp_kv_bank(mtp_.v_cache,     true,  n_kv * hdim);
-            init_mtp_kv_bank(mtp_.idx_k_cache, false, cfg_.indexer_head_dim);
+            init_mtp_kv_bank(mtp_.idx_k_cache, false, cfg_.get_int("indexer_head_dim", 128));
 
             const std::string ap = "mtp.layers.0.self_attn";
             mtp_.qsa.emplace(QsaAttnPlan{
@@ -4540,8 +4601,8 @@ private:
                             const std::vector<int32_t>& host_tokens,
                             bool                        save_verify = false) {
         const int L  = hyper.shape(1);
-        const int hc = std::max(1, cfg_.hc_count);
-        const int d  = cfg_.n_embd;
+        const int hc = std::max(1, cfg_.get_int("hc_count", 1));
+        const int d  = cfg_.get_int("n_embd", 0);
 
         // 1. 零 GPU 同步 N-gram 查表（SSD pread / RAM 切片 -> [1, L, ple_embed_dim] BF16）
         mx::array emb = ple_tables_[pp.table_idx].lookup_and_update(host_tokens);
@@ -4576,7 +4637,7 @@ private:
                 {conv_in.dtype()},
                 {C, 1, 1},
                 {256, 1, 1},
-                {{"KS", cfg_.ple_conv_kernel_size}, {"STRIDE", pp.dilation}, {"C", C}},
+                {{"KS", cfg_.get_int("ple_conv_kernel_size", 4)}, {"STRIDE", pp.dilation}, {"C", C}},
                 std::nullopt, false, {})[0];
         } else {
             mx::array c = mx::conv1d(conv_in, pp.conv1d_w, /*stride=*/1, /*padding=*/0,
@@ -4591,10 +4652,10 @@ private:
                                  const HcInjectFuseTarget* hc_fuse     = nullptr,
                                  bool                      save_verify = false) {
         const int L  = mixed.shape(1);
-        const int hk = cfg_.linear_num_key_heads;
-        const int dk = cfg_.linear_key_head_dim;
-        const int hv = cfg_.linear_num_value_heads;
-        const int dv = cfg_.linear_value_head_dim;
+        const int hk = cfg_.get_int("linear_num_key_heads", 16);
+        const int dk = cfg_.get_int("linear_key_head_dim", 128);
+        const int hv = cfg_.get_int("linear_num_value_heads", 32);
+        const int dv = cfg_.get_int("linear_value_head_dim", 128);
         const int key_dim = hk * dk;
 
         auto projs = gp.in_proj.apply(mixed);
@@ -4693,8 +4754,8 @@ private:
             : mx::reshape(compiled_rmsnorm_gated_sigmoid_({y, mx::reshape(z_flat, {1, L, hv, dv}), gp.norm_w})[0],
                           {1, L, hv * dv});
 
-        const int hc = std::max(1, cfg_.hc_count);
-        const int d  = cfg_.n_embd;
+        const int hc = std::max(1, cfg_.get_int("hc_count", 1));
+        const int d  = cfg_.get_int("n_embd", 0);
         const int k_in = hv * dv;
         if (L == 1 && hc_fuse && normed.dtype() == mx::bfloat16 && hc == 4 && d == 2048 &&
             gp.out_proj.qw && gp.out_proj.qw->bits == 8 && gp.out_proj.qw->mode == "affine" &&
@@ -4722,14 +4783,14 @@ private:
                                 int                       n_past,
                                 const HcInjectFuseTarget* hc_fuse = nullptr) {
         const int L        = mixed.shape(1);
-        const int n_head   = cfg_.n_head;
-        const int n_kv     = cfg_.n_head_kv;
+        const int n_head   = cfg_.get_int("n_head", 0);
+        const int n_kv     = cfg_.get_int("n_head_kv", 0);
         const int hdim     = resolve_head_dim();
-        const int rope_dim = static_cast<int>(std::lround(static_cast<float>(hdim) * cfg_.partial_rotary_factor));
-        const int idx_nh   = cfg_.indexer_n_heads;
-        const int idx_hd   = cfg_.indexer_head_dim;
-        const int comp_r   = std::max(1, cfg_.indexer_compress_ratio);
-        const int blk_topk = std::max(1, cfg_.indexer_budget / comp_r);
+        const int rope_dim = static_cast<int>(std::lround(static_cast<float>(hdim) * cfg_.get_float("partial_rotary_factor", 1.0f)));
+        const int idx_nh   = cfg_.get_int("indexer_n_heads", 4);
+        const int idx_hd   = cfg_.get_int("indexer_head_dim", 128);
+        const int comp_r   = std::max(1, cfg_.get_int("indexer_compress_ratio", 4));
+        const int blk_topk = std::max(1, cfg_.get_int("indexer_budget", 2048) / comp_r);
 
         auto projs = qp.qkv_idx_proj.apply(mixed);
         const mx::array& q_raw   = projs[0]; // [1, L, n_head * hdim * 2]
@@ -4762,8 +4823,8 @@ private:
             queries = mx::transpose(q_normed, {0, 2, 1, 3});
             keys    = mx::transpose(run_qwen4_rmsnorm(k_raw, qp.k_norm_w1, {1, L, n_kv, hdim}, hdim, 1, hdim), {0, 2, 1, 3});
             values  = mx::transpose(mx::reshape(v_raw, {1, L, n_kv, hdim}), {0, 2, 1, 3});
-            queries = mx::fast::rope(queries, rope_dim, false, cfg_.rope_base, 1.0f, n_past);
-            keys    = mx::fast::rope(keys,    rope_dim, false, cfg_.rope_base, 1.0f, n_past);
+            queries = mx::fast::rope(queries, rope_dim, false, cfg_.get_float("rope_base", 1000000.0f), 1.0f, n_past);
+            keys    = mx::fast::rope(keys,    rope_dim, false, cfg_.get_float("rope_base", 1000000.0f), 1.0f, n_past);
         }
 
         // 3. 更新 KV Cache 与 QSA Indexer 原始 Key Cache
@@ -4787,7 +4848,7 @@ private:
             // 超长上下文 (> 2048)：完整 QSA Indexer 块池化 + ReLU 打分 + Top-K 稀疏掩码
             mx::array idx_q = mx::slice(idx_qk, {0, 0, 0, 0}, {1, L, idx_nh, idx_hd});
             idx_q = mx::transpose(run_qwen4_rmsnorm(idx_q, qp.idx_q_norm_w1, {1, L, idx_nh, idx_hd}, idx_hd, 1, idx_hd), {0, 2, 1, 3});
-            idx_q = mx::fast::rope(idx_q, rope_dim, false, cfg_.rope_base, 1.0f, n_past);
+            idx_q = mx::fast::rope(idx_q, rope_dim, false, cfg_.get_float("rope_base", 1000000.0f), 1.0f, n_past);
 
             const int first_new_blk = qp.cached_block_keys.has_value() ? qp.cached_block_keys->shape(2) : 0;
             mx::array pooled = mx::array(0.0f);
@@ -4800,7 +4861,7 @@ private:
                     idx_k_all.dtype());
                 mx::array blk_norm = mx::expand_dims(
                     run_qwen4_rmsnorm(blk_mean, qp.idx_k_norm_w1, {1, new_blks, idx_hd}, idx_hd, 1, idx_hd), 1);
-                blk_norm = mx::fast::rope(blk_norm, rope_dim, false, cfg_.rope_base,
+                blk_norm = mx::fast::rope(blk_norm, rope_dim, false, cfg_.get_float("rope_base", 1000000.0f),
                                           static_cast<float>(comp_r), first_new_blk);
                 pooled = (qp.cached_block_keys.has_value() && first_new_blk > 0)
                              ? mx::concatenate({*qp.cached_block_keys, blk_norm}, 2)
@@ -4854,8 +4915,8 @@ private:
                 queries, keys, values, attn_scale, -1, "", final_mask);
         }
 
-        const int hc   = std::max(1, cfg_.hc_count);
-        const int d    = cfg_.n_embd;
+        const int hc   = std::max(1, cfg_.get_int("hc_count", 1));
+        const int d    = cfg_.get_int("n_embd", 0);
         const int k_in = n_head * hdim;
         if (L == 1 && hc_fuse && attn_out.dtype() == mx::bfloat16 && q_raw.dtype() == mx::bfloat16 &&
             hdim == 256 && hc == 4 && d == 2048 && (k_in % 256 == 0) &&
@@ -4889,10 +4950,10 @@ private:
                              const HcInjectFuseTarget* hc_fuse = nullptr) {
         const int L = x.shape(1);
         const int D = x.shape(2);
-        const int K = cfg_.num_experts_per_tok;
+        const int K = cfg_.get_int("num_experts_per_tok", 8);
 
         // 1. Decode 极致 3-Stage 融合路径（router_gemv -> inline softmax+top-K+gate+up+SwiGLU -> 9-SG parallel down+combine[+HC_INJECT]）
-        if (L == 1 && x.dtype() == mx::bfloat16 && cfg_.num_experts == 256 &&
+        if (L == 1 && x.dtype() == mx::bfloat16 && cfg_.get_int("num_experts", 256) == 256 &&
             mp.gate.dw && mp.gate.dw->dtype() == mx::bfloat16 &&
             mp.fused_switch_gu && mp.switch_gu_fused.has_value() && mp.switch_down &&
             mp.shared_gu.fused && mp.shared_gu.fused_qw.has_value() &&
@@ -4914,9 +4975,9 @@ private:
             if (qs_gu.out_features == 2 * inter && inter == 512) {
                 mx::array logits = kernel_router_gemv_(
                     {x, *mp.gate.dw},
-                    {{1, 1, cfg_.num_experts}},
+                    {{1, 1, cfg_.get_int("num_experts", 256)}},
                     {mx::bfloat16},
-                    {128, cfg_.num_experts / 4, 1},
+                    {128, cfg_.get_int("num_experts", 256) / 4, 1},
                     {128, 1, 1},
                     {{"D", D}},
                     std::nullopt, false, {})[0];
@@ -4929,10 +4990,10 @@ private:
                     {128, 1, 1},
                     {{"D", D}, {"INTER", inter}, {"K_EXP", K},
                      {"GS_R", qr_gu.group_size}, {"GS_S", qs_gu.group_size},
-                     {"NORM_TOPK", cfg_.norm_topk_prob}},
+                     {"NORM_TOPK", cfg_.get_bool("norm_topk_prob", true)}},
                     std::nullopt, false, {});
                 const int tg2 = (K + 1) * 32;
-                const int hc  = std::max(1, cfg_.hc_count);
+                const int hc  = std::max(1, cfg_.get_int("hc_count", 1));
                 if (hc_fuse && hc == 4 && D == 2048) {
                     auto res = kernel_moe_qmv_down_combine_hc_(
                         {st1[0], st1[2], st1[3], st1[1],
@@ -4967,7 +5028,7 @@ private:
         if (hc_fuse) hc_fuse->part_sq_slot->reset();
 
         // 1b. MTP Verify (L=2..4) 专家去重融合路径：跨 token 合并重复专家，唯一专家权重仅从 DRAM 读 1 次！
-        if (L >= 2 && L <= 4 && x.dtype() == mx::bfloat16 && cfg_.num_experts == 256 &&
+        if (L >= 2 && L <= 4 && x.dtype() == mx::bfloat16 && cfg_.get_int("num_experts", 256) == 256 &&
             mp.gate.dw && mp.gate.dw->dtype() == mx::bfloat16 &&
             mp.fused_switch_gu && mp.switch_gu_fused.has_value() && mp.switch_down &&
             mp.shared_gu.fused && mp.shared_gu.fused_qw.has_value() &&
@@ -4993,10 +5054,10 @@ private:
                     {logits},
                     {{max_u}, {max_u}, {max_u * 4}, {1}},
                     {mx::uint32, mx::uint32, mx::float32, mx::uint32},
-                    {cfg_.num_experts, 1, 1},
-                    {cfg_.num_experts, 1, 1},
-                    {{"E", cfg_.num_experts}, {"K_EXP", K}, {"L_TOK", L},
-                     {"MAX_U", max_u}, {"NORM_TOPK", cfg_.norm_topk_prob}},
+                    {cfg_.get_int("num_experts", 256), 1, 1},
+                    {cfg_.get_int("num_experts", 256), 1, 1},
+                    {{"E", cfg_.get_int("num_experts", 256)}, {"K_EXP", K}, {"L_TOK", L},
+                     {"MAX_U", max_u}, {"NORM_TOPK", cfg_.get_bool("norm_topk_prob", true)}},
                     std::nullopt, false, {});
                 auto st1 = kernel_moe_batch_gu_swiglu_(
                     {x, dd[0], dd[1],
@@ -5028,22 +5089,22 @@ private:
         mx::array logits = mp.gate.apply(x); // [1, L, E]
         mx::array inds   = mx::array(0);
         mx::array scores = mx::array(0.0f);
-        if (cfg_.num_experts == 256 && logits.dtype() == mx::bfloat16) {
+        if (cfg_.get_int("num_experts", 256) == 256 && logits.dtype() == mx::bfloat16) {
             auto routed_idx = kernel_moe_router_(
                 {logits},
                 {{1, L, K}, {1, L, K}},
                 {mx::uint32, x.dtype()},
-                {cfg_.num_experts, L, 1},
-                {cfg_.num_experts, 1, 1},
-                {{"E", cfg_.num_experts}, {"K", K}, {"NORM_TOPK", cfg_.norm_topk_prob}},
+                {cfg_.get_int("num_experts", 256), L, 1},
+                {cfg_.get_int("num_experts", 256), 1, 1},
+                {{"E", cfg_.get_int("num_experts", 256)}, {"K", K}, {"NORM_TOPK", cfg_.get_bool("norm_topk_prob", true)}},
                 std::nullopt, false, {});
             inds   = std::move(routed_idx[0]);
             scores = std::move(routed_idx[1]);
         } else {
             mx::array probs = mx::softmax(logits, -1, /*precise=*/true);
-            inds   = mx::slice(mx::argpartition(probs, -K, -1), {0, 0, cfg_.num_experts - K}, {1, L, cfg_.num_experts});
+            inds   = mx::slice(mx::argpartition(probs, -K, -1), {0, 0, cfg_.get_int("num_experts", 256) - K}, {1, L, cfg_.get_int("num_experts", 256)});
             scores = mx::take_along_axis(probs, inds, -1);
-            if (cfg_.norm_topk_prob) {
+            if (cfg_.get_bool("norm_topk_prob", true)) {
                 scores = mx::divide(scores, mx::sum(scores, -1, true));
             }
         }
@@ -5123,8 +5184,8 @@ private:
                              int                 out_slot,
                              int                 out2_slot,
                              std::vector<std::optional<mx::array>>& slots) {
-        const int hc = std::max(1, cfg_.hc_count);
-        const int d  = cfg_.n_embd;
+        const int hc = std::max(1, cfg_.get_int("hc_count", 1));
+        const int d  = cfg_.get_int("n_embd", 0);
         const int hc_d = hc * d;
 
         if (L == 1 && normed.dtype() == mx::bfloat16 &&
@@ -5221,8 +5282,8 @@ private:
                             int                 out_slot,
                             int                 out2_slot,
                             std::vector<std::optional<mx::array>>& slots) {
-        const int hc   = std::max(1, cfg_.hc_count);
-        const int d    = cfg_.n_embd;
+        const int hc   = std::max(1, cfg_.get_int("hc_count", 1));
+        const int d    = cfg_.get_int("n_embd", 0);
         const int hc_d = hc * d;
         const bool has_inj = (out2_slot >= 0);
         const int  n_down  = hp.down.qw->out_features;
@@ -5318,8 +5379,8 @@ private:
                 }
                 const mx::array& hyper_in = *slots[static_cast<size_t>(st.in0)];
                 const int L  = hyper_in.shape(1);
-                const int hc = std::max(1, cfg_.hc_count);
-                const int d  = cfg_.n_embd;
+                const int hc = std::max(1, cfg_.get_int("hc_count", 1));
+                const int d  = cfg_.get_int("n_embd", 0);
                 auto res = kernel_hc_inject_rmsnorm_(
                     {hyper_in,
                      *slots[static_cast<size_t>(st.in1)],
@@ -5353,7 +5414,7 @@ private:
                 }
                 case OpType::RMS_NORM: {
                     slots[static_cast<size_t>(st.out)] =
-                        mx::fast::rms_norm(*slots[static_cast<size_t>(st.in0)], *st.dw, cfg_.rms_eps);
+                        mx::fast::rms_norm(*slots[static_cast<size_t>(st.in0)], *st.dw, cfg_.get_float("rms_eps", 1e-6f));
                     break;
                 }
                 case OpType::LINEAR: {
@@ -5371,7 +5432,7 @@ private:
                     const int n_h = in.shape(2) / head_dim;
                     mx::array x4  = mx::transpose(mx::reshape(in, {1, n_tokens, n_h, head_dim}), {0, 2, 1, 3});
                     slots[static_cast<size_t>(st.out)] =
-                        mx::fast::rope(x4, head_dim, false, cfg_.rope_base, 1.0f, n_past);
+                        mx::fast::rope(x4, head_dim, false, cfg_.get_float("rope_base", 1000000.0f), 1.0f, n_past);
                     break;
                 }
                 case OpType::CACHE_APPEND: {
@@ -5396,7 +5457,7 @@ private:
                         *slots[static_cast<size_t>(st.in2)],
                         attn_scale, -1, n_tokens > 1 ? "causal" : "");
                     slots[static_cast<size_t>(st.out)] =
-                        mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {1, n_tokens, cfg_.n_embd});
+                        mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {1, n_tokens, cfg_.get_int("n_embd", 0)});
                     break;
                 }
                 case OpType::SWIGLU: {
@@ -5432,15 +5493,15 @@ private:
                 }
                 case OpType::HC_EXPAND: {
                     slots[static_cast<size_t>(st.out)] =
-                        mx::tile(*slots[static_cast<size_t>(st.in0)], {1, 1, std::max(1, cfg_.hc_count)});
+                        mx::tile(*slots[static_cast<size_t>(st.in0)], {1, 1, std::max(1, cfg_.get_int("hc_count", 1))});
                     break;
                 }
                 case OpType::HC_PRE_MIX: {
                     const auto& hp = hc_plans_[st.fused_idx];
                     const mx::array& hyper_in = *slots[static_cast<size_t>(st.in0)];
                     const int L  = hyper_in.shape(1);
-                    const int hc = std::max(1, cfg_.hc_count);
-                    const int d  = cfg_.n_embd;
+                    const int hc = std::max(1, cfg_.get_int("hc_count", 1));
+                    const int d  = cfg_.get_int("n_embd", 0);
                     mx::array normed = run_qwen4_rmsnorm(hyper_in, hp.norm_w1, {1, L, hc * d}, d, hc, d);
                     run_hc_pre_mix_body(hp, normed, L, st.out, st.out2, slots);
                     break;
@@ -5532,11 +5593,11 @@ private:
     void reset_mtp_state() {
         if (!mtp_.ready) return;
         const int hdim = resolve_head_dim();
-        mtp_.k_cache.layers[0]         = mx::zeros({1, cfg_.n_head_kv, 0, hdim}, mx::bfloat16);
+        mtp_.k_cache.layers[0]         = mx::zeros({1, cfg_.get_int("n_head_kv", 0), 0, hdim}, mx::bfloat16);
         mtp_.k_cache.layer_capacity[0] = 0;
-        mtp_.v_cache.layers[0]         = mx::zeros({1, cfg_.n_head_kv, 0, hdim}, mx::bfloat16);
+        mtp_.v_cache.layers[0]         = mx::zeros({1, cfg_.get_int("n_head_kv", 0), 0, hdim}, mx::bfloat16);
         mtp_.v_cache.layer_capacity[0] = 0;
-        mtp_.idx_k_cache.layers[0]         = mx::zeros({1, 0, cfg_.indexer_head_dim}, mx::bfloat16);
+        mtp_.idx_k_cache.layers[0]         = mx::zeros({1, 0, cfg_.get_int("indexer_head_dim", 128)}, mx::bfloat16);
         mtp_.idx_k_cache.layer_capacity[0] = 0;
         if (mtp_.qsa.has_value()) mtp_.qsa->cached_block_keys.reset();
         mtp_.next_pos       = 0;
@@ -5548,7 +5609,7 @@ private:
 
     void trim_qsa_block_cache(QsaAttnPlan& qp, int valid_len) {
         if (!qp.cached_block_keys.has_value()) return;
-        const int comp_r = std::max(1, cfg_.indexer_compress_ratio);
+        const int comp_r = std::max(1, cfg_.get_int("indexer_compress_ratio", 4));
         const int max_b  = valid_len / comp_r;
         if (max_b <= 0) {
             qp.cached_block_keys.reset();
@@ -5586,8 +5647,8 @@ private:
                                                     const mx::array& hidden_in,
                                                     int&             mtp_pos) {
         const int L    = token_ids_1d.shape(0);
-        const int hc   = std::max(1, cfg_.hc_count);
-        const int d    = cfg_.n_embd;
+        const int hc   = std::max(1, cfg_.get_int("hc_count", 1));
+        const int d    = cfg_.get_int("n_embd", 0);
         const int hc_d = hc * d;
 
         // 1. fuse_inputs: pre_fc_norm_embedding (D) + global pre_fc_norm_hidden (hc*D) -> fc_embedding + fc_hidden
@@ -5656,8 +5717,8 @@ private:
                                  const mx::array& target_hyper_final,
                                  const mx::array& bonus_tok_1d) {
         const int P    = prompt_ids_1d.shape(0);
-        const int hc_d = std::max(1, cfg_.hc_count) * cfg_.n_embd;
-        const int d    = cfg_.n_embd;
+        const int hc_d = std::max(1, cfg_.get_int("hc_count", 1)) * cfg_.get_int("n_embd", 0);
+        const int d    = cfg_.get_int("n_embd", 0);
         mx::array shifted = (P > 1)
                                 ? mx::concatenate({mx::slice(prompt_ids_1d, {1}, {P}), bonus_tok_1d}, 0)
                                 : bonus_tok_1d;
@@ -5668,7 +5729,7 @@ private:
         mx::array ph_last   = (P > 1) ? mx::slice(ph, {0, P - 1, 0}, {1, P, hc_d}) : ph;
         mx::array slogits   = apply_target_lm_head(lh_last);
         mtp_.seed_tok       = mx::reshape(
-            mx::astype(mx::argmax(mx::reshape(slogits, {cfg_.n_vocab}), -1), mx::int32), {1});
+            mx::astype(mx::argmax(mx::reshape(slogits, {cfg_.get_int("n_vocab", 0)}), -1), mx::int32), {1});
         mtp_.seed_hidden    = std::move(ph_last);
         mtp_.seeded         = true;
     }
@@ -5681,11 +5742,11 @@ private:
                                  const StopFn&                       is_stop,
                                  std::vector<int32_t>*               out_tokens,
                                  const std::function<bool(int32_t)>* on_token) {
-        const int hc_d = std::max(1, cfg_.hc_count) * cfg_.n_embd;
-        const int d    = cfg_.n_embd;
-        const int hv   = cfg_.linear_num_value_heads;
-        const int dv   = cfg_.linear_value_head_dim;
-        const int dk   = cfg_.linear_key_head_dim;
+        const int hc_d = std::max(1, cfg_.get_int("hc_count", 1)) * cfg_.get_int("n_embd", 0);
+        const int d    = cfg_.get_int("n_embd", 0);
+        const int hv   = cfg_.get_int("linear_num_value_heads", 32);
+        const int dv   = cfg_.get_int("linear_value_head_dim", 128);
+        const int dk   = cfg_.get_int("linear_key_head_dim", 128);
 
         int     cur_n_past = n_past;
         int32_t cur_tok_id = first_token;
@@ -5705,11 +5766,11 @@ private:
             mx::array hyper_final = *slots[static_cast<size_t>(final_hyper_slot_id_)];
             mx::array logits      = *slots[static_cast<size_t>(logits_slot_id_)];
             mx::array t0_arr      = mx::reshape(
-                mx::astype(mx::argmax(mx::reshape(logits, {cfg_.n_vocab}), -1), mx::int32), {1});
+                mx::astype(mx::argmax(mx::reshape(logits, {cfg_.get_int("n_vocab", 0)}), -1), mx::int32), {1});
             auto [lh, ph]         = run_mtp_forward(t0_arr, hyper_final, mtp_.next_pos);
             mx::array slogits     = apply_target_lm_head(lh);
             mtp_.seed_tok         = mx::reshape(
-                mx::astype(mx::argmax(mx::reshape(slogits, {cfg_.n_vocab}), -1), mx::int32), {1});
+                mx::astype(mx::argmax(mx::reshape(slogits, {cfg_.get_int("n_vocab", 0)}), -1), mx::int32), {1});
             mtp_.seed_hidden      = std::move(ph);
             mtp_.seeded           = true;
             mtp_.round_appended   = 0;
@@ -5771,7 +5832,7 @@ private:
                 mtp_.round_appended += 1;
                 mx::array dlogits = apply_target_lm_head(lh);
                 tok_d = mx::reshape(
-                    mx::astype(mx::argmax(mx::reshape(dlogits, {cfg_.n_vocab}), -1), mx::int32), {1});
+                    mx::astype(mx::argmax(mx::reshape(dlogits, {cfg_.get_int("n_vocab", 0)}), -1), mx::int32), {1});
                 hid_d = std::move(ph);
                 draft_arrs.push_back(tok_d);
             }
@@ -5938,7 +5999,7 @@ private:
             mx::array ph_last  = (n_feed > 1) ? mx::slice(ph, {0, n_feed - 1, 0}, {1, n_feed, hc_d}) : ph;
             mx::array slogits  = apply_target_lm_head(lh_last);
             mtp_.seed_tok      = mx::reshape(
-                mx::astype(mx::argmax(mx::reshape(slogits, {cfg_.n_vocab}), -1), mx::int32), {1});
+                mx::astype(mx::argmax(mx::reshape(slogits, {cfg_.get_int("n_vocab", 0)}), -1), mx::int32), {1});
             mtp_.seed_hidden   = std::move(ph_last);
             mtp_.round_appended = 0;
             mx::async_eval({*mtp_.seed_tok, *mtp_.seed_hidden});
@@ -5973,7 +6034,7 @@ private:
                                    const std::vector<int32_t>* host_tokens,
                                    int                         n_past) {
         mx::array logits = run_llm_plan(compiled, token_ids, host_tokens, n_past);
-        return mx::reshape(mx::astype(mx::argmax(mx::reshape(logits, {cfg_.n_vocab}), -1), mx::int32), {1});
+        return mx::reshape(mx::astype(mx::argmax(mx::reshape(logits, {cfg_.get_int("n_vocab", 0)}), -1), mx::int32), {1});
     }
 
     mx::array run_dense_forward(const CompiledIR& compiled,

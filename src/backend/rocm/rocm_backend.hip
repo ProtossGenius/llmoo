@@ -153,28 +153,14 @@ public:
             return false;
         }
 
-        cfg_           = ModelConfig{};
-        cfg_.arch      = gf.get_str("general.architecture", "qwen2");
-        cfg_.input_dim = gf.get_int(cfg_.arch + ".input_dim", 0);
-        cfg_.n_embd    = gf.get_int(cfg_.arch + ".embedding_length", 896);
-        cfg_.n_ff      = gf.get_int(cfg_.arch + ".feed_forward_length", 4864);
-        cfg_.n_layer   = gf.get_int(cfg_.arch + ".block_count", 24);
-        cfg_.n_head    = gf.get_int(cfg_.arch + ".attention.head_count", 14);
-        cfg_.n_head_kv = gf.get_int(cfg_.arch + ".attention.head_count_kv", 2);
-        cfg_.head_dim  = gf.get_int(cfg_.arch + ".attention.key_length", 0);
-        cfg_.n_vocab   = gf.get_int(cfg_.arch + ".vocab_size", 0);
-        cfg_.rms_eps   = gf.get_float(cfg_.arch + ".attention.layer_norm_rms_epsilon", 1e-6f);
-        cfg_.rope_base = gf.get_float(cfg_.arch + ".rope.freq_base", 1000000.0f);
-        cfg_.bos_id    = gf.get_int("tokenizer.ggml.bos_token_id", 151643);
-        cfg_.eos_id    = gf.get_int("tokenizer.ggml.eos_token_id", 151645);
-        cfg_.n_ctx     = pad_up(std::max(32, max_ctx), 32);
+        cuda_detail::populate_model_config(gf, cfg_, pad_up(std::max(32, max_ctx), 32));
 
         out_vocab        = VocabData{};
-        out_vocab.bos_id = cfg_.bos_id;
-        out_vocab.eos_id = cfg_.eos_id;
+        out_vocab.bos_id = cfg_.get_int("bos_id", 151643);
+        out_vocab.eos_id = cfg_.get_int("eos_id", 151645);
         if (auto it = gf.kv_str_arr.find("tokenizer.ggml.tokens"); it != gf.kv_str_arr.end()) {
             out_vocab.tokens = std::move(it->second);
-            if (cfg_.n_vocab <= 0) cfg_.n_vocab = static_cast<int>(out_vocab.tokens.size());
+            if (cfg_.get_int("n_vocab", 0) <= 0) cfg_.set("n_vocab", static_cast<int>(out_vocab.tokens.size()));
         }
         if (auto it = gf.kv_str_arr.find("tokenizer.ggml.merges"); it != gf.kv_str_arr.end()) {
             out_vocab.merges = std::move(it->second);
@@ -318,16 +304,16 @@ public:
         return true;
     }
 
-    bool init_empty(const ModelConfig& cfg,
-                    const ModelIR&     ir,
-                    uint64_t           seed,
-                    TensorShapeMap&    out_weight_shapes) override {
+    bool init_empty(const ModelConfig&            cfg,
+                    const std::vector<ParamSpec>& params,
+                    uint64_t                      seed,
+                    TensorShapeMap&               out_weight_shapes) override {
         release_model();
         cfg_ = cfg;
         out_weight_shapes.clear();
 
         std::mt19937_64 rng(seed);
-        for (const auto& p : ir.params) {
+        for (const auto& p : params) {
             DeviceWeight dw;
             dw.name    = p.name;
             dw.type    = cuda_detail::GgmlTensorType::F32;
@@ -419,7 +405,7 @@ public:
             if (!run_prefill_plan(compiled, L, n_past, /*run_argmax=*/false)) return false;
         }
 
-        int n_vocab = cfg_.n_vocab;
+        int n_vocab = cfg_.get_any_or<int>({"n_vocab", "n_cls"}, 0);
         if (auto it = compiled.slot_feature_dims.find("logits"); it != compiled.slot_feature_dims.end() && it->second > 0) {
             n_vocab = it->second;
         }
@@ -527,7 +513,7 @@ public:
             if (!run_single_op_prefill(compiled.ir.ops[i], compiled.op_shapes[i], batch_size, 0)) return false;
         }
 
-        int out_dim = cfg_.n_vocab;
+        int out_dim = cfg_.get_any_or<int>({"n_cls", "n_vocab"}, 0);
         if (auto it = compiled.slot_feature_dims.find("logits"); it != compiled.slot_feature_dims.end() && it->second > 0) {
             out_dim = it->second;
         }
@@ -567,7 +553,10 @@ public:
             if (!run_single_op_prefill(node, compiled.op_shapes[i], batch_size, 0)) { cleanup_saved(); return false; }
         }
 
-        const int n_cls = cfg_.n_vocab;
+        int n_cls = cfg_.get_any_or<int>({"n_cls", "n_vocab"}, 0);
+        if (auto it = compiled.slot_feature_dims.find("logits"); it != compiled.slot_feature_dims.end() && it->second > 0) {
+            n_cls = it->second;
+        }
         std::vector<float> h_logits(static_cast<size_t>(batch_size) * static_cast<size_t>(n_cls));
         LLMOO_HIP_CHECK(hipMemcpyAsync(h_logits.data(), slot_bufs_.at("logits"),
                                        h_logits.size() * sizeof(float), hipMemcpyDeviceToHost, stream_));
@@ -746,7 +735,7 @@ private:
         phys_bufs_.clear();
         slot_bufs_.clear();
 
-        int max_dim = std::max(cfg_.n_embd, cfg_.n_ff);
+        int max_dim = std::max(cfg_.get_int("n_embd", 0), cfg_.get_int("n_ff", 0));
         slot_dims_cache_ = compiled.slot_feature_dims;
         if (!compiled.phys_buf_dims.empty() && !compiled.slot_to_phys_buf.empty()) {
             const int logits_phys = compiled.slot_to_phys_buf.count("logits")
@@ -897,7 +886,8 @@ private:
             return true;
         };
 
-        const int head_dim = (cfg_.head_dim > 0) ? cfg_.head_dim : (cfg_.n_embd / std::max(1, cfg_.n_head));
+        const int cfg_hd   = cfg_.get_int("head_dim", 0);
+        const int head_dim = (cfg_hd > 0) ? cfg_hd : (cfg_.get_int("n_embd", 0) / std::max(1, cfg_.get_int("n_head", 1)));
 
         for (size_t si = 0; si < compiled.exec_plan.size(); ++si) {
             const auto& step = compiled.exec_plan[si];
@@ -926,7 +916,7 @@ private:
                     const int cur_hd = (sq_rope.head_dim > 0) ? sq_rope.head_dim : head_dim;
                     const int cur_nh = sq_rope.n_head;
                     const int cur_kv = (sk_rope.n_head > 0) ? sk_rope.n_head : sk_rope.n_head_kv;
-                    const float rbase = (sq_rope.rope_base > 0.0f) ? sq_rope.rope_base : cfg_.rope_base;
+                    const float rbase = (sq_rope.rope_base > 0.0f) ? sq_rope.rope_base : cfg_.get_float("rope_base", 1000000.0f);
                     const float* rf_ptr = (!nq_rope.weight.empty() && find_weight(nq_rope.weight)) ? find_weight(nq_rope.weight)->d_f32 : nullptr;
                     const int max_pairs = std::max(cur_nh, cur_kv) * (cur_hd >> 1);
                     hipLaunchKernelGGL(rocm_kernels::fused_qkv_rope_cache_f16_kernel,
@@ -1056,7 +1046,7 @@ private:
                 const DeviceWeight* wn = find_weight(nn.weight);
                 if (!wn) return false;
                 const int D = wn->in_dim;
-                const float eps = (sn.eps > 0.0f) ? sn.eps : cfg_.rms_eps;
+                const float eps = (sn.eps > 0.0f) ? sn.eps : cfg_.get_float("rms_eps", 1e-6f);
                 if ((D & 31) == 0) {
                     cur_qs = d_act_qs_;
                     cur_d  = d_act_d_;
@@ -1084,7 +1074,7 @@ private:
                 __half* layer_ptr = dc.d_f16 + static_cast<size_t>(layer) * static_cast<size_t>(dc.spec.length) * static_cast<size_t>(dc.spec.feature_dim);
                 const int cur_hd  = (sr.head_dim > 0) ? sr.head_dim : head_dim;
                 const int cur_nh  = (sr.n_head > 0) ? sr.n_head : sr.n_head_kv;
-                const float rbase = (sr.rope_base > 0.0f) ? sr.rope_base : cfg_.rope_base;
+                const float rbase = (sr.rope_base > 0.0f) ? sr.rope_base : cfg_.get_float("rope_base", 1000000.0f);
                 const float* rf_ptr = (!nr.weight.empty() && find_weight(nr.weight)) ? find_weight(nr.weight)->d_f32 : nullptr;
                 const int total = cur_nh * (cur_hd >> 1);
                 hipLaunchKernelGGL(rocm_kernels::fused_rope_neox_cache_append_f16_kernel,
@@ -1116,7 +1106,7 @@ private:
                     break;
                 }
                 case OpType::RMS_NORM: {
-                    const float eps = (sh.eps > 0.0f) ? sh.eps : cfg_.rms_eps;
+                    const float eps = (sh.eps > 0.0f) ? sh.eps : cfg_.get_float("rms_eps", 1e-6f);
                     if (node.weight.empty()) {
                         const int slot_dim = sh.in0_dim;
                         const int D = (sh.head_dim > 0) ? sh.head_dim : slot_dim;
@@ -1277,7 +1267,7 @@ private:
 
         if (with_argmax) {
             hipLaunchKernelGGL(rocm_kernels::argmax_stage1_kernel, dim3(256), dim3(256), 0, stream_,
-                               slot_bufs_.at("logits"), cfg_.n_vocab, d_arg_vals_, d_arg_idxs_);
+                               slot_bufs_.at("logits"), cfg_.get_int("n_vocab", 0), d_arg_vals_, d_arg_idxs_);
             hipLaunchKernelGGL(rocm_kernels::argmax_stage2_kernel, dim3(1), dim3(256), 0, stream_,
                                d_arg_vals_, d_arg_idxs_, 256, d_dec_out_tok_);
         }
@@ -1291,7 +1281,8 @@ private:
         prefill_q8_slot_.clear();
         prefill_q8_L_ = 0;
 
-        const int head_dim = (cfg_.head_dim > 0) ? cfg_.head_dim : (cfg_.n_embd / std::max(1, cfg_.n_head));
+        const int cfg_hd   = cfg_.get_int("head_dim", 0);
+        const int head_dim = (cfg_hd > 0) ? cfg_hd : (cfg_.get_int("n_embd", 0) / std::max(1, cfg_.get_int("n_head", 1)));
 
         for (const auto& step : compiled.exec_plan) {
             if (step.op_begin == slice_op && cur_L > 1) {
@@ -1316,14 +1307,14 @@ private:
                     hipLaunchKernelGGL(rocm_kernels::fused_residual_rmsnorm_quant_q8_1_kernel,
                                        dim3(cur_L), dim3(256), 0, stream_,
                                        slot_bufs_.at(nr.in0), slot_bufs_.at(nr.in1), wn->d_f32,
-                                       slot_bufs_.at(nn.out), d_act_qs_, d_act_d_, cur_L, wn->in_dim, cfg_.rms_eps);
+                                       slot_bufs_.at(nn.out), d_act_qs_, d_act_d_, cur_L, wn->in_dim, cfg_.get_float("rms_eps", 1e-6f));
                     prefill_q8_slot_ = nn.out;
                     prefill_q8_L_    = cur_L;
                 } else {
                     hipLaunchKernelGGL(rocm_kernels::fused_residual_rmsnorm_f32_kernel,
                                        dim3(cur_L), dim3(256), 0, stream_,
                                        slot_bufs_.at(nr.in0), slot_bufs_.at(nr.in1), wn->d_f32,
-                                       slot_bufs_.at(nn.out), cur_L, wn->in_dim, cfg_.rms_eps);
+                                       slot_bufs_.at(nn.out), cur_L, wn->in_dim, cfg_.get_float("rms_eps", 1e-6f));
                     if (prefill_q8_slot_ == nr.in0 || prefill_q8_slot_ == nn.out) prefill_q8_slot_.clear();
                 }
                 continue;
@@ -1390,7 +1381,7 @@ private:
                 __half* layer_ptr = dc.d_f16 + static_cast<size_t>(layer) * static_cast<size_t>(dc.spec.length) * static_cast<size_t>(dc.spec.feature_dim);
                 const int cur_hd  = (sr.head_dim > 0) ? sr.head_dim : head_dim;
                 const int cur_nh  = (sr.n_head > 0) ? sr.n_head : sr.n_head_kv;
-                const float rbase = (sr.rope_base > 0.0f) ? sr.rope_base : cfg_.rope_base;
+                const float rbase = (sr.rope_base > 0.0f) ? sr.rope_base : cfg_.get_float("rope_base", 1000000.0f);
                 const float* rf_ptr = (!nr.weight.empty() && find_weight(nr.weight)) ? find_weight(nr.weight)->d_f32 : nullptr;
                 const int total = cur_L * cur_nh * (cur_hd >> 1);
                 hipLaunchKernelGGL(rocm_kernels::fused_rope_neox_cache_append_f16_kernel,
@@ -1409,7 +1400,7 @@ private:
 
         if (run_argmax) {
             hipLaunchKernelGGL(rocm_kernels::argmax_stage1_kernel, dim3(256), dim3(256), 0, stream_,
-                               slot_bufs_.at("logits"), cfg_.n_vocab, d_arg_vals_, d_arg_idxs_);
+                               slot_bufs_.at("logits"), cfg_.get_int("n_vocab", 0), d_arg_vals_, d_arg_idxs_);
             hipLaunchKernelGGL(rocm_kernels::argmax_stage2_kernel, dim3(1), dim3(256), 0, stream_,
                                d_arg_vals_, d_arg_idxs_, 256, d_dec_out_tok_);
         }
@@ -1436,7 +1427,7 @@ private:
                 return true;
             }
             case OpType::RMS_NORM: {
-                const float eps = (sh.eps > 0.0f) ? sh.eps : cfg_.rms_eps;
+                const float eps = (sh.eps > 0.0f) ? sh.eps : cfg_.get_float("rms_eps", 1e-6f);
                 if (node.weight.empty()) {
                     const int slot_dim = sh.in0_dim;
                     const int D = (sh.head_dim > 0) ? sh.head_dim : slot_dim;
@@ -1619,7 +1610,7 @@ private:
                 return true;
             }
             case OpType::SWIGLU: {
-                const int d = sh.out_dim > 0 ? sh.out_dim : cfg_.n_ff;
+                const int d = sh.out_dim > 0 ? sh.out_dim : cfg_.get_int("n_ff", 0);
                 if ((d & 31) == 0) {
                     const int total_blocks = L * (d >> 5);
                     hipLaunchKernelGGL(rocm_kernels::fused_swiglu_quant_q8_1_kernel,
@@ -1636,7 +1627,7 @@ private:
                 return true;
             }
             case OpType::GEGLU: {
-                const int d = sh.out_dim > 0 ? sh.out_dim : cfg_.n_ff;
+                const int d = sh.out_dim > 0 ? sh.out_dim : cfg_.get_int("n_ff", 0);
                 if ((d & 31) == 0) {
                     const int total_blocks = L * (d >> 5);
                     hipLaunchKernelGGL(rocm_kernels::fused_geglu_quant_q8_1_kernel,
@@ -1653,7 +1644,7 @@ private:
                 return true;
             }
             case OpType::RESIDUAL_ADD: {
-                const int n = L * cfg_.n_embd;
+                const int n = L * cfg_.get_int("n_embd", 0);
                 hipLaunchKernelGGL(rocm_kernels::residual_add_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
                                    slot_bufs_.at(node.in0), slot_bufs_.at(node.in1), n);
                 if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
@@ -1699,7 +1690,8 @@ private:
             case OpType::RELU:
             case OpType::SILU:
             case OpType::GELU: {
-                int dim = cfg_.n_ff > 0 ? cfg_.n_ff : cfg_.n_embd;
+                const int n_ff = cfg_.get_int("n_ff", 0);
+                int dim = n_ff > 0 ? n_ff : cfg_.get_int("n_embd", 0);
                 if (dim <= 0) dim = 128;
                 auto it = slot_dims_cache_.find(node.out);
                 if (it != slot_dims_cache_.end() && it->second > 0) dim = it->second;

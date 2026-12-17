@@ -29,6 +29,20 @@ option(LLMOO_MLX_USE_SUBMODULE "Build latest MLX from third_party/mlx submodule 
 
 find_package(Threads REQUIRED)
 
+# JSON 库（nlohmann/json：供动态 ModelConfig 与超参数解析使用）
+find_package(nlohmann_json 3.11 QUIET)
+if(NOT nlohmann_json_FOUND)
+    include(FetchContent)
+    set(JSON_BuildTests OFF CACHE INTERNAL "")
+    set(JSON_Install    OFF CACHE INTERNAL "")
+    FetchContent_Declare(
+        nlohmann_json
+        URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(nlohmann_json)
+endif()
+
 # ----------------------------------------------------------------------------
 # 1. 后端依赖配置
 # ----------------------------------------------------------------------------
@@ -121,6 +135,7 @@ target_include_directories(llmoo
 
 target_compile_features(llmoo PUBLIC cxx_std_20)
 target_compile_definitions(llmoo PUBLIC ${LLMOO_BACKEND_MACRO})
+target_link_libraries(llmoo PUBLIC nlohmann_json::nlohmann_json)
 
 if(LLMOO_BACKEND STREQUAL "GGML")
     target_link_libraries(llmoo PUBLIC ggml)

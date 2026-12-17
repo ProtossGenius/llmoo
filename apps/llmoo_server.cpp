@@ -98,7 +98,7 @@ int main(int argc, char* argv[]) {
 
     std::printf("[llmoo_server] Backend : %s\n", model.backend_name());
     std::printf("[llmoo_server] Model ID: %s (arch=%s, n_ctx=%d, mtp=%s)\n",
-                model_name.c_str(), model.config().arch.c_str(), model.config().n_ctx,
+                model_name.c_str(), model.config().arch.c_str(), model.config().get_int("n_ctx", 0),
                 model.has_mtp() ? "ON" : "OFF");
     std::printf("[llmoo_server] Listening on http://%s:%d\n", host.c_str(), port);
     std::printf("[llmoo_server] Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\n");

@@ -99,6 +99,15 @@ struct GgufFile {
     }
 };
 
+// 将解析到的全部 GGUF KV 动态填充到 ModelConfig 并执行标准键归一化
+inline void populate_model_config(const GgufFile& gf, ModelConfig& out_cfg, int max_ctx_padded = 0) {
+    out_cfg.clear();
+    for (const auto& [k, v] : gf.kv_int)   out_cfg.set(k, v);
+    for (const auto& [k, v] : gf.kv_float) out_cfg.set(k, v);
+    for (const auto& [k, v] : gf.kv_str)   out_cfg.set(k, v);
+    normalize_gguf_config(out_cfg, max_ctx_padded);
+}
+
 inline bool read_exact(FILE* fp, void* dst, size_t n) {
     return n == 0 || std::fread(dst, 1, n, fp) == n;
 }
@@ -308,27 +317,71 @@ inline bool write_gguf_f32(const char*                        path,
     auto write_kv_str = [&](const std::string& k, const std::string& v) {
         return write_str(k) && write_u32(static_cast<uint32_t>(GgufValueType::STRING)) && write_str(v);
     };
-    auto write_kv_i32 = [&](const std::string& k, int32_t v) {
-        return write_str(k) && write_u32(static_cast<uint32_t>(GgufValueType::INT32)) && write_i32(v);
+    auto write_i64 = [&](int64_t v) { return write_bytes(&v, 8); };
+    auto write_f32 = [&](float v)   { return write_bytes(&v, 4); };
+    auto write_u8  = [&](uint8_t v) { return write_bytes(&v, 1); };
+    auto write_kv_i64 = [&](const std::string& k, int64_t v) {
+        return write_str(k) && write_u32(static_cast<uint32_t>(GgufValueType::INT64)) && write_i64(v);
+    };
+    auto write_kv_f32 = [&](const std::string& k, float v) {
+        return write_str(k) && write_u32(static_cast<uint32_t>(GgufValueType::FLOAT32)) && write_f32(v);
+    };
+    auto write_kv_bool = [&](const std::string& k, bool v) {
+        return write_str(k) && write_u32(static_cast<uint32_t>(GgufValueType::BOOL)) && write_u8(v ? 1 : 0);
     };
 
     const std::string arch = cfg.arch.empty() ? "mlp" : cfg.arch;
-    const uint64_t n_kv = 6;
+    const std::string arch_prefix = arch + ".";
+
+    struct KvEntry {
+        std::string   key;
+        GgufValueType type;
+        int64_t       i64 = 0;
+        float         f32 = 0.0f;
+        bool          b   = false;
+        std::string   str;
+    };
+    std::vector<KvEntry> kvs;
+    kvs.push_back({"general.architecture", GgufValueType::STRING, 0, 0.0f, false, arch});
+    kvs.push_back({"llmoo.config_json",    GgufValueType::STRING, 0, 0.0f, false, cfg.to_json()});
+
+    if (cfg.raw().is_object()) {
+        for (auto it = cfg.raw().begin(); it != cfg.raw().end(); ++it) {
+            const std::string& k = it.key();
+            if (k == "arch" || k == "general.architecture" || k == "llmoo.config_json") continue;
+            const std::string full_k = (k.find('.') != std::string::npos) ? k : (arch_prefix + k);
+            const auto& v = it.value();
+            if (v.is_boolean()) {
+                kvs.push_back({full_k, GgufValueType::BOOL, 0, 0.0f, v.get<bool>(), ""});
+            } else if (v.is_number_integer()) {
+                kvs.push_back({full_k, GgufValueType::INT64, v.get<int64_t>(), 0.0f, false, ""});
+            } else if (v.is_number_float()) {
+                kvs.push_back({full_k, GgufValueType::FLOAT32, 0, v.get<float>(), false, ""});
+            } else if (v.is_string()) {
+                kvs.push_back({full_k, GgufValueType::STRING, 0, 0.0f, false, v.get<std::string>()});
+            }
+        }
+    }
 
     if (!write_bytes("GGUF", 4) || !write_u32(3) ||
-        !write_u64(tensors.size()) || !write_u64(n_kv)) {
+        !write_u64(tensors.size()) || !write_u64(kvs.size())) {
         std::fclose(fp);
         return false;
     }
 
-    if (!write_kv_str("general.architecture", arch) ||
-        !write_kv_i32(arch + ".input_dim", cfg.input_dim) ||
-        !write_kv_i32(arch + ".embedding_length", cfg.n_embd) ||
-        !write_kv_i32(arch + ".feed_forward_length", cfg.n_ff) ||
-        !write_kv_i32(arch + ".block_count", cfg.n_layer) ||
-        !write_kv_i32(arch + ".vocab_size", cfg.n_vocab)) {
-        std::fclose(fp);
-        return false;
+    for (const auto& kv : kvs) {
+        bool ok = false;
+        switch (kv.type) {
+            case GgufValueType::STRING:  ok = write_kv_str(kv.key, kv.str); break;
+            case GgufValueType::INT64:   ok = write_kv_i64(kv.key, kv.i64); break;
+            case GgufValueType::FLOAT32: ok = write_kv_f32(kv.key, kv.f32); break;
+            case GgufValueType::BOOL:    ok = write_kv_bool(kv.key, kv.b);  break;
+            default:                     ok = true; break;
+        }
+        if (!ok) {
+            std::fclose(fp);
+            return false;
+        }
     }
 
     constexpr uint64_t kAlign = 32;

@@ -1,14 +1,163 @@
+// FILE_PATH: /home/fakename/workspace/llmoo/src/model/model.cpp
 #include "llmoo/model/model.hpp"
 #include "llmoo/ir/registry.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <numeric>
 #include <random>
+#include <unordered_map>
 
 namespace llmoo {
+
+namespace {
+
+bool apply_backup_policy(const std::string& path, BackupPolicy policy, std::string* out_err = nullptr) {
+    if (policy == BackupPolicy::None || path.empty()) return true;
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) return true;
+
+    std::string bak_path;
+    if (policy == BackupPolicy::OverwriteBak) {
+        bak_path = path + ".bak";
+    } else if (policy == BackupPolicy::Timestamped) {
+        auto now = std::chrono::system_clock::now();
+        std::time_t tt = std::chrono::system_clock::to_time_t(now);
+        std::tm tm_buf{};
+#if defined(_WIN32)
+        localtime_s(&tm_buf, &tt);
+#else
+        localtime_r(&tt, &tm_buf);
+#endif
+        char ts[32];
+        std::strftime(ts, sizeof(ts), "%Y%m%d_%H%M%S", &tm_buf);
+        bak_path = path + "." + std::string(ts) + ".bak";
+    } else {
+        return true;
+    }
+
+    std::filesystem::copy_file(path, bak_path, std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) {
+        if (out_err) *out_err = "Failed to backup '" + path + "' to '" + bak_path + "': " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+bool resolve_model_spec(const ModelConfig&      cfg,
+                        const ModelSpec&        spec,
+                        std::vector<ParamSpec>& out_params,
+                        std::string&            out_err) {
+    out_params.clear();
+    out_params.reserve(spec.size());
+    std::unordered_map<std::string, bool> seen;
+    for (const auto& desc : spec) {
+        if (desc.name.empty()) {
+            out_err = "ModelSpec contains a parameter with empty name";
+            return false;
+        }
+        if (seen.count(desc.name)) {
+            out_err = "Duplicate parameter in ModelSpec: '" + desc.name + "'";
+            return false;
+        }
+        seen[desc.name] = true;
+        if (desc.shape_keys.empty()) {
+            out_err = "Parameter '" + desc.name + "' has empty shape_keys";
+            return false;
+        }
+        std::vector<int64_t> resolved_shape;
+        resolved_shape.reserve(desc.shape_keys.size());
+        for (const auto& key : desc.shape_keys) {
+            int64_t dim = 0;
+            if (!cfg.try_get<int64_t>(key, dim) || dim <= 0) {
+                out_err = "Missing or invalid config key '" + key +
+                          "' required by parameter '" + desc.name + "'";
+                return false;
+            }
+            resolved_shape.push_back(dim);
+        }
+        out_params.push_back(ParamSpec{
+            desc.name,
+            std::move(resolved_shape),
+            desc.dtype,
+            desc.init,
+            desc.trainable,
+        });
+    }
+    return true;
+}
+
+bool shapes_compatible(const std::vector<int64_t>& actual, const std::vector<int64_t>& expected) {
+    if (expected.size() == 1) {
+        if (actual.size() == 1) return actual[0] == expected[0];
+        if (actual.size() == 2) return actual[0] == expected[0] && actual[1] == 1;
+        return false;
+    }
+    if (actual.size() != expected.size()) return false;
+    for (size_t i = 0; i < expected.size(); ++i) {
+        if (actual[i] != expected[i]) return false;
+    }
+    return true;
+}
+
+bool validate_ir_and_spec(const ModelIR&                ir,
+                          const std::vector<ParamSpec>& params,
+                          const TensorShapeMap*         loaded_shapes,
+                          std::string&                  out_err) {
+    std::unordered_map<std::string, const ParamSpec*> spec_map;
+    spec_map.reserve(params.size());
+    for (const auto& p : params) {
+        spec_map[p.name] = &p;
+    }
+
+    auto require_param = [&](const std::string& pname, const char* role) -> bool {
+        if (pname.empty()) return true;
+        if (spec_map.find(pname) == spec_map.end()) {
+            out_err = std::string("Architecture IR requires ") + role + " '" + pname +
+                      "' which is missing from ModelSpec";
+            return false;
+        }
+        return true;
+    };
+
+    for (const auto& node : ir.ops) {
+        switch (node.op) {
+            case OpType::EMBEDDING:
+            case OpType::LINEAR:
+            case OpType::RMS_NORM:
+            case OpType::LAYER_NORM:
+            case OpType::SCALE:
+            case OpType::ROPE_NEOX:
+                if (!require_param(node.weight, "weight")) return false;
+                if (node.op == OpType::LINEAR || node.op == OpType::LAYER_NORM) {
+                    if (!require_param(node.bias, "bias")) return false;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    if (loaded_shapes) {
+        for (const auto& p : params) {
+            auto it = loaded_shapes->find(p.name);
+            if (it == loaded_shapes->end()) {
+                out_err = "Model file is missing parameter '" + p.name + "' declared in ModelSpec";
+                return false;
+            }
+            if (!shapes_compatible(it->second.dims, p.shape)) {
+                out_err = "Parameter '" + p.name + "' shape mismatch between model file and ModelConfig/ModelSpec";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
 
 Model::Model() : backend_(create_backend()) {}
 Model::~Model() = default;
@@ -17,6 +166,10 @@ Model& Model::operator=(Model&&) noexcept = default;
 
 bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
     weight_shapes_.clear();
+    cfg_.clear();
+    model_path_    = gguf_path ? std::string(gguf_path) : std::string();
+    backup_policy_ = BackupPolicy::None;
+
     if (!backend_->load_gguf(gguf_path, max_ctx, cfg_, vocab_, weight_shapes_)) {
         return false;
     }
@@ -44,33 +197,148 @@ bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
     return backend_->init_caches(compiled_);
 }
 
-bool Model::init_empty(const ModelConfig& cfg, const ModelIR& custom_ir, uint64_t seed) {
+bool Model::init(ModelConfig&       cfg,
+                 const ModelSpec&   spec,
+                 const std::string& model_path,
+                 BackupPolicy       backup_policy,
+                 uint64_t           seed,
+                 const ModelIR&     custom_ir) {
+    model_path_    = model_path;
+    backup_policy_ = backup_policy;
+    weight_shapes_.clear();
+
+    std::error_code ec;
+    const bool file_exists = !model_path.empty() && std::filesystem::exists(model_path, ec);
+
+    if (file_exists) {
+        // 1. 已有模型文件：按策略先备份，再从模型文件读取权重和配置到 cfg
+        std::string bak_err;
+        if (!apply_backup_policy(model_path, backup_policy, &bak_err)) {
+            std::fprintf(stderr, "[llmoo] %s\n", bak_err.c_str());
+            return false;
+        }
+
+        ModelConfig loaded_cfg;
+        const int max_ctx = cfg.get_int("n_ctx", 512);
+        if (!backend_->load_gguf(model_path.c_str(), max_ctx, loaded_cfg, vocab_, weight_shapes_)) {
+            std::fprintf(stderr, "[llmoo] Failed to load existing model file: %s\n", model_path.c_str());
+            return false;
+        }
+
+        if (!cfg.arch.empty() && !loaded_cfg.arch.empty() && cfg.arch != loaded_cfg.arch) {
+            std::fprintf(stderr, "[llmoo] Arch mismatch: cfg.arch='%s' vs file arch='%s'\n",
+                         cfg.arch.c_str(), loaded_cfg.arch.c_str());
+            return false;
+        }
+
+        // 将文件内读取到的配置回写至调用方的 cfg（文件配置优先）
+        cfg.merge_from(loaded_cfg, /*overwrite=*/true);
+        cfg_ = cfg;
+
+        if (cfg_.arch.empty()) {
+            std::fprintf(stderr, "[llmoo] ModelConfig arch is empty after loading '%s'\n", model_path.c_str());
+            return false;
+        }
+
+        // 2. 构建架构 IR
+        ModelIR ir;
+        if (!custom_ir.ops.empty()) {
+            ir = custom_ir;
+        } else if (!ArchRegistry::instance().build(cfg_.arch, cfg_, weight_shapes_, ir)) {
+            std::fprintf(stderr, "[llmoo] Unregistered arch '%s'\n", cfg_.arch.c_str());
+            return false;
+        }
+
+        // 3. 校验 cfg + spec + IR + 文件权重是否缺项或维度不一致
+        std::vector<ParamSpec> resolved_params;
+        std::string err;
+        if (!resolve_model_spec(cfg_, spec, resolved_params, err)) {
+            std::fprintf(stderr, "[llmoo] Config/Spec validation failed: %s\n", err.c_str());
+            return false;
+        }
+        if (!validate_ir_and_spec(ir, resolved_params, &weight_shapes_, err)) {
+            std::fprintf(stderr, "[llmoo] IR/Spec/File validation failed: %s\n", err.c_str());
+            return false;
+        }
+
+        const TargetCapabilities caps = backend_->capabilities();
+        if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
+            std::fprintf(stderr, "[llmoo] IR compile failed: %s\n", err.c_str());
+            return false;
+        }
+        return backend_->init_caches(compiled_);
+    }
+
+    // 路径不存在：必须使用 cfg 中的配置，缺项立即报错，并在初始化后新建模型文件
+    if (cfg.arch.empty()) {
+        std::fprintf(stderr, "[llmoo] Cannot create new model: cfg.arch is empty\n");
+        return false;
+    }
     cfg_ = cfg;
+
+    std::vector<ParamSpec> resolved_params;
+    std::string err;
+    if (!resolve_model_spec(cfg_, spec, resolved_params, err)) {
+        std::fprintf(stderr, "[llmoo] Cannot create new model (missing config): %s\n", err.c_str());
+        return false;
+    }
+
     ModelIR ir;
     if (!custom_ir.ops.empty()) {
         ir = custom_ir;
     } else if (!ArchRegistry::instance().build(cfg_.arch, cfg_, ir)) {
-        std::fprintf(stderr, "[llmoo] Unregistered arch '%s' for empty model init\n", cfg_.arch.c_str());
+        std::fprintf(stderr, "[llmoo] Unregistered arch '%s' for new model init\n", cfg_.arch.c_str());
         return false;
     }
 
-    weight_shapes_.clear();
-    if (!backend_->init_empty(cfg_, ir, seed, weight_shapes_)) {
+    if (!validate_ir_and_spec(ir, resolved_params, nullptr, err)) {
+        std::fprintf(stderr, "[llmoo] IR/Spec validation failed: %s\n", err.c_str());
         return false;
     }
 
-    std::string err;
+    if (!backend_->init_empty(cfg_, resolved_params, seed, weight_shapes_)) {
+        return false;
+    }
+
     const TargetCapabilities caps = backend_->capabilities();
     if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
-        std::fprintf(stderr, "[llmoo] IR compile failed (empty init): %s\n", err.c_str());
+        std::fprintf(stderr, "[llmoo] IR compile failed (new model): %s\n", err.c_str());
         return false;
     }
 
-    return backend_->init_caches(compiled_);
+    if (!backend_->init_caches(compiled_)) {
+        return false;
+    }
+
+    if (!model_path.empty()) {
+        std::filesystem::path p(model_path);
+        if (p.has_parent_path() && !p.parent_path().empty()) {
+            std::filesystem::create_directories(p.parent_path(), ec);
+        }
+        if (!backend_->save_gguf(model_path.c_str(), cfg_)) {
+            std::fprintf(stderr, "[llmoo] Failed to create new model file: %s\n", model_path.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Model::init_empty(const ModelConfig& cfg,
+                       const ModelSpec&   spec,
+                       uint64_t           seed,
+                       const ModelIR&     custom_ir) {
+    ModelConfig tmp = cfg;
+    return init(tmp, spec, "", BackupPolicy::None, seed, custom_ir);
 }
 
 bool Model::save_gguf(const char* gguf_path) const {
-    return backend_ && backend_->save_gguf(gguf_path, cfg_);
+    if (!backend_ || !gguf_path) return false;
+    std::string bak_err;
+    if (!apply_backup_policy(gguf_path, backup_policy_, &bak_err)) {
+        std::fprintf(stderr, "[llmoo] %s\n", bak_err.c_str());
+        return false;
+    }
+    return backend_->save_gguf(gguf_path, cfg_);
 }
 
 void Model::set_generation_params(float temperature, int max_new_tokens) {
@@ -103,7 +371,9 @@ bool Model::forward_tokens_greedy(const std::vector<int32_t>& tokens, int n_past
 }
 
 bool Model::decode_greedy_steps(int32_t first_token, int n_past, int n_steps, bool stop_on_eos, std::vector<int32_t>& out_tokens) {
-    return backend_->decode_greedy_steps(compiled_, first_token, n_past, n_steps, cfg_.eos_id, cfg_.bos_id, stop_on_eos, out_tokens);
+    const int eos_id = cfg_.get_int("eos_id", 151645);
+    const int bos_id = cfg_.get_int("bos_id", 151643);
+    return backend_->decode_greedy_steps(compiled_, first_token, n_past, n_steps, eos_id, bos_id, stop_on_eos, out_tokens);
 }
 
 int32_t Model::sample_greedy(const std::vector<float>& logits) const {
@@ -126,9 +396,14 @@ void Model::generate(const String& prompt, String& output, std::vector<int32_t>*
     std::vector<int32_t> prompt_ids = encode(prompt);
     if (prompt_ids.empty()) return;
 
+    const int eos_id  = cfg_.get_int("eos_id", 151645);
+    const int bos_id  = cfg_.get_int("bos_id", 151643);
+    const int n_ctx   = cfg_.get_int("n_ctx", 512);
+    const auto eos_ids = cfg_.get_int_vec("eos_ids");
+
     auto is_stop_id = [&](int32_t tid) {
-        if (tid == cfg_.eos_id || tid == cfg_.bos_id) return true;
-        return std::find(cfg_.eos_ids.begin(), cfg_.eos_ids.end(), tid) != cfg_.eos_ids.end();
+        if (tid == eos_id || tid == bos_id) return true;
+        return std::find(eos_ids.begin(), eos_ids.end(), tid) != eos_ids.end();
     };
 
     int     n_past  = static_cast<int>(prompt_ids.size());
@@ -147,11 +422,11 @@ void Model::generate(const String& prompt, String& output, std::vector<int32_t>*
         };
         emit_tok(next_id);
 
-        const int remaining = std::min(max_new_tokens_ - 1, std::max(0, cfg_.n_ctx - n_past));
+        const int remaining = std::min(max_new_tokens_ - 1, std::max(0, n_ctx - n_past));
         if (remaining > 0) {
             std::vector<int32_t> rest;
             if (backend_->decode_greedy_steps(compiled_, next_id, n_past, remaining,
-                                              cfg_.eos_id, cfg_.bos_id, /*stop_on_eos=*/true, rest)) {
+                                              eos_id, bos_id, /*stop_on_eos=*/true, rest)) {
                 for (int32_t tid : rest) {
                     if (is_stop_id(tid)) break;
                     emit_tok(tid);
@@ -170,13 +445,13 @@ void Model::generate(const String& prompt, String& output, std::vector<int32_t>*
     next_id = sample_greedy(logits);
 
     for (int step = 0; step < max_new_tokens_; ++step) {
-        if (next_id == cfg_.eos_id || next_id == cfg_.bos_id) break;
+        if (next_id == eos_id || next_id == bos_id) break;
 
         if (out_tokens) out_tokens->push_back(next_id);
         String piece = decode_token(next_id);
         output.append(piece.c_str(), piece.size());
 
-        if (n_past >= cfg_.n_ctx) break;
+        if (n_past >= n_ctx) break;
         std::vector<int32_t> cur = {next_id};
         if (!backend_->execute(compiled_, cur, n_past, logits)) break;
         n_past += 1;
@@ -268,16 +543,21 @@ GenerateStats Model::generate_stream(const String&              prompt,
     GenerateStats stats;
     backend_->reset_caches();
 
+    const int  n_ctx   = cfg_.get_int("n_ctx", 512);
+    const int  eos_id  = cfg_.get_int("eos_id", 151645);
+    const int  bos_id  = cfg_.get_int("bos_id", 151643);
+    const auto eos_ids = cfg_.get_int_vec("eos_ids");
+
     std::vector<int32_t> prompt_ids = encode(prompt);
     if (prompt_ids.empty()) return stats;
-    if (static_cast<int>(prompt_ids.size()) >= cfg_.n_ctx) {
-        prompt_ids.resize(static_cast<size_t>(std::max(1, cfg_.n_ctx - 1)));
+    if (static_cast<int>(prompt_ids.size()) >= n_ctx) {
+        prompt_ids.resize(static_cast<size_t>(std::max(1, n_ctx - 1)));
     }
     stats.prompt_tokens = static_cast<int>(prompt_ids.size());
 
     auto is_stop_id = [&](int32_t tid) {
-        if (tid == cfg_.eos_id || tid == cfg_.bos_id) return true;
-        return std::find(cfg_.eos_ids.begin(), cfg_.eos_ids.end(), tid) != cfg_.eos_ids.end();
+        if (tid == eos_id || tid == bos_id) return true;
+        return std::find(eos_ids.begin(), eos_ids.end(), tid) != eos_ids.end();
     };
 
     size_t max_stop_len = 0;
@@ -334,7 +614,7 @@ GenerateStats Model::generate_stream(const String&              prompt,
     };
 
     const int n_past  = static_cast<int>(prompt_ids.size());
-    const int max_new = std::min(std::max(0, opts.max_new_tokens), std::max(0, cfg_.n_ctx - n_past));
+    const int max_new = std::min(std::max(0, opts.max_new_tokens), std::max(0, n_ctx - n_past));
     if (max_new <= 0) {
         stats.finish_reason = "length";
         return stats;
@@ -360,7 +640,7 @@ GenerateStats Model::generate_stream(const String&              prompt,
             const int remaining = max_new - 1;
             backend_->decode_greedy_steps_stream(
                 compiled_, first_tok, n_past, remaining,
-                cfg_.eos_id, cfg_.bos_id, /*stop_on_eos=*/true,
+                eos_id, bos_id, /*stop_on_eos=*/true,
                 [&](int32_t tid) -> bool {
                     if (is_stop_id(tid)) {
                         stopped_by_eos = true;
@@ -402,7 +682,7 @@ GenerateStats Model::generate_stream(const String&              prompt,
             break;
         }
         if (!emit_piece(next_id)) break;
-        if (step + 1 >= max_new || cur_past >= cfg_.n_ctx) break;
+        if (step + 1 >= max_new || cur_past >= n_ctx) break;
         std::vector<int32_t> one{next_id};
         if (!backend_->execute(compiled_, one, cur_past, logits)) break;
         cur_past += 1;
@@ -438,6 +718,11 @@ bool Model::generate_shared_prefix(const String&              prefix,
     out_output = SharedPrefixOutput{};
     if (suffixes.empty()) return false;
 
+    const int  n_ctx   = cfg_.get_int("n_ctx", 512);
+    const int  eos_id  = cfg_.get_int("eos_id", 151645);
+    const int  bos_id  = cfg_.get_int("bos_id", 151643);
+    const auto eos_ids = cfg_.get_int_vec("eos_ids");
+
     std::vector<int32_t> prefix_ids = encode(prefix);
     if (prefix_ids.empty()) return false;
 
@@ -453,10 +738,10 @@ bool Model::generate_shared_prefix(const String&              prefix,
     const int P       = static_cast<int>(prefix_ids.size());
     const int max_new = std::max(1, opts.max_new_tokens);
     const int S_cap   = std::max(1, max_suf) + max_new;
-    if (P + S_cap > cfg_.n_ctx) {
+    if (P + S_cap > n_ctx) {
         // 保护上下文上限
-        const int allowed_new = std::max(1, cfg_.n_ctx - P - std::max(1, max_suf));
-        if (P + std::max(1, max_suf) >= cfg_.n_ctx) return false;
+        const int allowed_new = std::max(1, n_ctx - P - std::max(1, max_suf));
+        if (P + std::max(1, max_suf) >= n_ctx) return false;
         std::string err;
         if (!compile_shared_prefix(static_cast<int>(suffixes.size()), P, std::max(1, max_suf) + allowed_new,
                                    out_output.compiled_sp, &err)) {
@@ -465,7 +750,7 @@ bool Model::generate_shared_prefix(const String&              prefix,
         }
         if (!backend_->execute_shared_prefix_batch(compiled_, out_output.compiled_sp,
                                                    prefix_ids, suf_ids, allowed_new,
-                                                   cfg_.eos_id, cfg_.bos_id, cfg_.eos_ids,
+                                                   eos_id, bos_id, eos_ids,
                                                    out_output.stats)) {
             return false;
         }
@@ -478,7 +763,7 @@ bool Model::generate_shared_prefix(const String&              prefix,
         }
         if (!backend_->execute_shared_prefix_batch(compiled_, out_output.compiled_sp,
                                                    prefix_ids, suf_ids, max_new,
-                                                   cfg_.eos_id, cfg_.bos_id, cfg_.eos_ids,
+                                                   eos_id, bos_id, eos_ids,
                                                    out_output.stats)) {
             return false;
         }
@@ -537,7 +822,15 @@ bool Model::evaluate(const DatasetView& dataset, int batch_size, TrainMetrics& o
     std::vector<float> batch_x;
     std::vector<float> logits;
 
-    const int n_cls = cfg_.n_vocab;
+    int n_cls = 0;
+    if (auto it = compiled_.slot_feature_dims.find("logits"); it != compiled_.slot_feature_dims.end()) {
+        n_cls = it->second;
+    }
+    if (n_cls <= 0) {
+        n_cls = cfg_.get_any_or<int>({"n_cls", "n_vocab"}, 0);
+    }
+    if (n_cls <= 0) return false;
+
     for (int offset = 0; offset < dataset.n_samples; offset += batch_size) {
         const int cur_b = std::min(batch_size, dataset.n_samples - offset);
         batch_x.assign(

@@ -229,7 +229,17 @@ bool compile_ir(const ModelIR&            ir,
         }
     }
 
-    // 1. 登记所有 cached_var 声明，解析缓存长度（max_len == 0 时自动取 cfg.n_ctx）
+    const int   cfg_n_ctx     = cfg.get_int("n_ctx", 512);
+    const int   cfg_n_embd    = cfg.get_int("n_embd", 0);
+    const int   cfg_n_head    = cfg.get_int("n_head", 0);
+    const int   cfg_n_head_kv = cfg.get_int("n_head_kv", 0);
+    const int   cfg_head_dim  = cfg.get_int("head_dim", 0);
+    const int   cfg_n_vocab   = cfg.get_any_or<int>({"n_vocab", "n_cls"}, 0);
+    const float cfg_rope_base = cfg.get_float("rope_base", 1000000.0f);
+    const float cfg_rms_eps   = cfg.get_float("rms_eps", 1e-6f);
+    const int   cfg_hc_count  = std::max(1, cfg.get_int("hc_count", 1));
+
+    // 1. 登记所有 cached_var 声明，解析缓存长度（max_len == 0 时自动取 cfg["n_ctx"]）
     std::vector<bool> cache_mode_seen(ir.cached_vars.size(), false);
     std::vector<int>  cache_max_layer(ir.cached_vars.size(), -1);
 
@@ -241,7 +251,7 @@ bool compile_ir(const ModelIR&            ir,
         ResolvedCacheSpec spec;
         spec.name      = decl.name;
         spec.dtype     = decl.dtype;
-        spec.length    = (decl.max_len > 0) ? decl.max_len : cfg.n_ctx;
+        spec.length    = (decl.max_len > 0) ? decl.max_len : cfg_n_ctx;
         spec.n_layers  = 1;
         spec.per_layer = false;
         if (spec.length <= 0) {
@@ -269,11 +279,20 @@ bool compile_ir(const ModelIR&            ir,
         return (it != cur_dims.end()) ? it->second : 0;
     };
 
-    if (cfg.input_dim > 0) {
-        set_slot_dim("inputs", cfg.input_dim);
+    int cfg_input_dim = cfg.get_any_or<int>({"input_dim", "in_dim"}, 0);
+    if (cfg_input_dim <= 0) {
+        for (const auto& node : result.ir.ops) {
+            if (node.in0 == "inputs" && node.op == OpType::LINEAR && !node.weight.empty()) {
+                cfg_input_dim = lookup_weight_in_dim(weight_shapes, node.weight);
+                if (cfg_input_dim > 0) break;
+            }
+        }
+    }
+    if (cfg_input_dim > 0) {
+        set_slot_dim("inputs", cfg_input_dim);
     }
 
-    const int default_hd = (cfg.head_dim > 0) ? cfg.head_dim : (cfg.n_embd / std::max(1, cfg.n_head));
+    const int default_hd = (cfg_head_dim > 0) ? cfg_head_dim : (cfg_n_embd / std::max(1, cfg_n_head));
     result.op_shapes.resize(result.ir.ops.size());
 
     bool uses_tokens = false;
@@ -285,11 +304,11 @@ bool compile_ir(const ModelIR&            ir,
         sh.in0_dim   = get_cur_dim(node.in0);
         sh.in1_dim   = get_cur_dim(node.in1);
         sh.in2_dim   = get_cur_dim(node.in2);
-        sh.n_head    = (node.attr.n_head > 0) ? node.attr.n_head : cfg.n_head;
-        sh.n_head_kv = (node.attr.n_head_kv > 0) ? node.attr.n_head_kv : cfg.n_head_kv;
+        sh.n_head    = (node.attr.n_head > 0) ? node.attr.n_head : cfg_n_head;
+        sh.n_head_kv = (node.attr.n_head_kv > 0) ? node.attr.n_head_kv : cfg_n_head_kv;
         sh.head_dim  = node.attr.head_dim;
-        sh.rope_base = (node.attr.rope_base > 0.0f) ? node.attr.rope_base : cfg.rope_base;
-        sh.eps       = (node.attr.eps > 0.0f) ? node.attr.eps : cfg.rms_eps;
+        sh.rope_base = (node.attr.rope_base > 0.0f) ? node.attr.rope_base : cfg_rope_base;
+        sh.eps       = (node.attr.eps > 0.0f) ? node.attr.eps : cfg_rms_eps;
         sh.softcap   = node.attr.softcap;
         sh.scale     = node.attr.scale;
 
@@ -301,7 +320,7 @@ bool compile_ir(const ModelIR&            ir,
         switch (node.op) {
             case OpType::EMBEDDING: {
                 int dim = lookup_weight_in_dim(weight_shapes, node.weight);
-                if (dim <= 0) dim = cfg.n_embd;
+                if (dim <= 0) dim = cfg_n_embd;
                 if (dim <= 0) return fail("Cannot infer embedding dim for weight: " + node.weight);
                 set_slot_dim(node.out, dim);
                 sh.out_dim = dim;
@@ -314,8 +333,12 @@ bool compile_ir(const ModelIR&            ir,
                                 ") input dim mismatch: slot '" + node.in0 + "'=" +
                                 std::to_string(sh.in0_dim) + " vs weight in_dim=" + std::to_string(w_in));
                 }
+                if (w_in > 0 && sh.in0_dim <= 0 && !node.in0.empty()) {
+                    set_slot_dim(node.in0, w_in);
+                    sh.in0_dim = w_in;
+                }
                 int out_dim = lookup_weight_out_dim(weight_shapes, node.weight);
-                if (out_dim <= 0 && node.out == "logits") out_dim = cfg.n_vocab;
+                if (out_dim <= 0 && node.out == "logits") out_dim = cfg_n_vocab;
                 if (out_dim <= 0) return fail("Cannot infer linear out_dim for weight: " + node.weight);
                 set_slot_dim(node.out, out_dim);
                 sh.out_dim = out_dim;
@@ -460,17 +483,17 @@ bool compile_ir(const ModelIR&            ir,
                 break;
             }
             case OpType::HC_EXPAND: {
-                int d = (sh.in0_dim > 0) ? sh.in0_dim : cfg.n_embd;
-                set_slot_dim(node.out, d * std::max(1, cfg.hc_count));
-                sh.out_dim = d * std::max(1, cfg.hc_count);
+                int d = (sh.in0_dim > 0) ? sh.in0_dim : cfg_n_embd;
+                set_slot_dim(node.out, d * cfg_hc_count);
+                sh.out_dim = d * cfg_hc_count;
                 break;
             }
             case OpType::HC_PRE_MIX: {
-                set_slot_dim(node.out, cfg.n_embd);
-                sh.out_dim = cfg.n_embd;
+                set_slot_dim(node.out, cfg_n_embd);
+                sh.out_dim = cfg_n_embd;
                 if (!node.out2.empty()) {
-                    set_slot_dim(node.out2, std::max(1, cfg.hc_count));
-                    sh.extra_out_dims.push_back(std::max(1, cfg.hc_count));
+                    set_slot_dim(node.out2, cfg_hc_count);
+                    sh.extra_out_dims.push_back(cfg_hc_count);
                 }
                 break;
             }
@@ -494,10 +517,10 @@ bool compile_ir(const ModelIR&            ir,
                 };
                 if (node.cache_refs.size() >= 2) {
                     if (!bind_cache(node.cache_refs[0], CacheMode::Ring, 1)) return false;
-                    if (!bind_cache(node.cache_refs[1], CacheMode::Ring, cfg.n_embd * std::max(1, cfg.hc_count))) return false;
+                    if (!bind_cache(node.cache_refs[1], CacheMode::Ring, cfg_n_embd * cfg_hc_count)) return false;
                 }
-                set_slot_dim(node.out, cfg.n_embd * std::max(1, cfg.hc_count));
-                sh.out_dim = cfg.n_embd * std::max(1, cfg.hc_count);
+                set_slot_dim(node.out, cfg_n_embd * cfg_hc_count);
+                sh.out_dim = cfg_n_embd * cfg_hc_count;
                 break;
             }
             case OpType::GATED_DELTANET: {
@@ -518,16 +541,20 @@ bool compile_ir(const ModelIR&            ir,
                     }
                     return true;
                 };
-                const int key_dim   = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
-                const int value_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+                const int lin_hk    = cfg.get_int("linear_num_key_heads", 0);
+                const int lin_dk    = cfg.get_int("linear_key_head_dim", 0);
+                const int lin_hv    = cfg.get_int("linear_num_value_heads", 0);
+                const int lin_dv    = cfg.get_int("linear_value_head_dim", 0);
+                const int key_dim   = lin_hk * lin_dk;
+                const int value_dim = lin_hv * lin_dv;
                 const int conv_dim  = key_dim * 2 + value_dim;
-                const int state_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim * cfg.linear_key_head_dim;
+                const int state_dim = lin_hv * lin_dv * lin_dk;
                 if (node.cache_refs.size() >= 2) {
                     if (!bind_cache(node.cache_refs[0], CacheMode::Ring, conv_dim)) return false;
                     if (!bind_cache(node.cache_refs[1], CacheMode::Set,  state_dim)) return false;
                 }
-                set_slot_dim(node.out, cfg.n_embd);
-                sh.out_dim = cfg.n_embd;
+                set_slot_dim(node.out, cfg_n_embd);
+                sh.out_dim = cfg_n_embd;
                 break;
             }
             case OpType::QSA_ATTENTION: {
@@ -548,16 +575,16 @@ bool compile_ir(const ModelIR&            ir,
                     }
                     return true;
                 };
-                const int hdim   = cfg.head_dim > 0 ? cfg.head_dim : (cfg.n_embd / std::max(1, cfg.n_head));
-                const int kv_dim = cfg.n_head_kv * hdim;
-                const int idx_d  = cfg.indexer_kv_heads * cfg.indexer_head_dim;
+                const int hdim   = cfg_head_dim > 0 ? cfg_head_dim : (cfg_n_embd / std::max(1, cfg_n_head));
+                const int kv_dim = cfg_n_head_kv * hdim;
+                const int idx_d  = cfg.get_int("indexer_kv_heads", 0) * cfg.get_int("indexer_head_dim", 0);
                 if (node.cache_refs.size() >= 3) {
                     if (!bind_cache(node.cache_refs[0], CacheMode::Append, kv_dim)) return false;
                     if (!bind_cache(node.cache_refs[1], CacheMode::Append, kv_dim)) return false;
                     if (!bind_cache(node.cache_refs[2], CacheMode::Append, idx_d))  return false;
                 }
-                set_slot_dim(node.out, cfg.n_embd);
-                sh.out_dim = cfg.n_embd;
+                set_slot_dim(node.out, cfg_n_embd);
+                sh.out_dim = cfg_n_embd;
                 break;
             }
             case OpType::CACHE_APPEND:

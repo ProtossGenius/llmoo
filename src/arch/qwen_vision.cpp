@@ -12,9 +12,9 @@ namespace {
 ModelIR build_qwen_vision(const ModelConfig& cfg, const TensorShapeMap& weight_shapes) {
     GraphBuilder g(cfg.arch.empty() ? "qwen_vision" : cfg.arch);
 
-    const int n_layer  = (cfg.n_layer > 0) ? cfg.n_layer : 27;
-    const int n_head   = (cfg.n_head > 0) ? cfg.n_head : 16;
-    const int head_dim = (cfg.head_dim > 0) ? cfg.head_dim : 72;
+    const int n_layer  = (cfg.get_int("n_layer", 0) > 0) ? cfg.get_int("n_layer", 0) : 27;
+    const int n_head   = (cfg.get_int("n_head", 0) > 0) ? cfg.get_int("n_head", 0) : 16;
+    const int head_dim = (cfg.get_int("head_dim", 0) > 0) ? cfg.get_int("head_dim", 0) : 72;
 
     const std::string patch_w = weight_shapes.count("v.patch_embd.weight") ? "v.patch_embd.weight" : "patch_embd.weight";
     const std::string patch_b = weight_shapes.count("v.patch_embd.bias") ? "v.patch_embd.bias"

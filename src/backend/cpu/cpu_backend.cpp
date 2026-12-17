@@ -1,4 +1,5 @@
 #include "llmoo/backend/backend.hpp"
+#include "../cuda/gguf_loader.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -24,28 +25,81 @@ public:
 
     const char* name() const override { return "CPU"; }
 
-    bool load_gguf(const char* /*gguf_path*/,
-                   int /*max_ctx*/,
-                   ModelConfig& /*out_cfg*/,
-                   VocabData& /*out_vocab*/,
-                   TensorShapeMap& /*out_weight_shapes*/) override {
-        std::fprintf(stderr, "[llmoo/cpu] GGUF loader not implemented in pure CPU backend; use GGML or MLX.\n");
-        return false;
+    bool load_gguf(const char*     gguf_path,
+                   int             max_ctx,
+                   ModelConfig&    out_cfg,
+                   VocabData&      out_vocab,
+                   TensorShapeMap& out_weight_shapes) override {
+        cuda_detail::GgufFile gf;
+        if (!cuda_detail::parse_gguf_header(gguf_path, gf)) {
+            std::fprintf(stderr, "[llmoo/cpu] Failed to open GGUF: %s\n", gguf_path);
+            return false;
+        }
+        cuda_detail::populate_model_config(gf, cfg_, std::max(32, max_ctx));
+        out_vocab = VocabData{};
+        out_vocab.bos_id = cfg_.get_int("bos_id", 151643);
+        out_vocab.eos_id = cfg_.get_int("eos_id", 151645);
+        out_cfg = cfg_;
+
+        FILE* fp = std::fopen(gguf_path, "rb");
+        if (!fp) return false;
+
+        weights_.clear();
+        weight_order_.clear();
+        adam_m_.clear();
+        adam_v_.clear();
+        adam_step_ = 0;
+        out_weight_shapes.clear();
+
+        for (const auto& ti : gf.tensors) {
+            if (ti.type != cuda_detail::GgmlTensorType::F32) {
+                std::fprintf(stderr, "[llmoo/cpu] Only F32 tensors supported in CPU GGUF loader (got %s)\n",
+                             ti.name.c_str());
+                std::fclose(fp);
+                return false;
+            }
+            Tensor2D t;
+            if (ti.dims.size() == 1) {
+                t.cols = static_cast<int>(ti.dims[0]);
+                t.rows = 1;
+            } else if (ti.dims.size() == 2) {
+                t.cols = static_cast<int>(ti.dims[0]);
+                t.rows = static_cast<int>(ti.dims[1]);
+            } else {
+                std::fclose(fp);
+                return false;
+            }
+            const size_t n = static_cast<size_t>(t.rows) * static_cast<size_t>(t.cols);
+            t.data.resize(n);
+            std::fseek(fp, static_cast<long>(gf.data_offset + ti.offset), SEEK_SET);
+            if (std::fread(t.data.data(), sizeof(float), n, fp) != n) {
+                std::fclose(fp);
+                return false;
+            }
+            adam_m_[ti.name].assign(n, 0.0f);
+            adam_v_[ti.name].assign(n, 0.0f);
+            weights_[ti.name]          = std::move(t);
+            weight_order_.push_back(ti.name);
+            out_weight_shapes[ti.name] = TensorShape{ti.dims, DType::F32};
+        }
+        std::fclose(fp);
+        return true;
     }
 
-    bool init_empty(const ModelConfig& cfg,
-                    const ModelIR&     ir,
-                    uint64_t           seed,
-                    TensorShapeMap&    out_weight_shapes) override {
+    bool init_empty(const ModelConfig&            cfg,
+                    const std::vector<ParamSpec>& params,
+                    uint64_t                      seed,
+                    TensorShapeMap&               out_weight_shapes) override {
         cfg_ = cfg;
         weights_.clear();
+        weight_order_.clear();
         adam_m_.clear();
         adam_v_.clear();
         adam_step_ = 0;
         out_weight_shapes.clear();
 
         std::mt19937_64 rng(seed);
-        for (const auto& p : ir.params) {
+        for (const auto& p : params) {
             Tensor2D t;
             if (p.shape.size() == 1) {
                 t.cols = static_cast<int>(p.shape[0]);
@@ -77,6 +131,7 @@ public:
             adam_m_[p.name].assign(t.data.size(), 0.0f);
             adam_v_[p.name].assign(t.data.size(), 0.0f);
             weights_[p.name]          = std::move(t);
+            weight_order_.push_back(p.name);
             out_weight_shapes[p.name] = TensorShape{p.shape};
         }
         return true;
@@ -96,13 +151,23 @@ public:
         return false;
     }
 
+    int resolve_input_dim(const CompiledIR& compiled) const {
+        if (auto it = compiled.slot_feature_dims.find("inputs");
+            it != compiled.slot_feature_dims.end() && it->second > 0) {
+            return it->second;
+        }
+        return cfg_.get_any_or<int>({"input_dim", "in_dim"}, 0);
+    }
+
     bool forward_batch(const CompiledIR&         compiled,
                        const std::vector<float>& inputs,
                        int                       batch_size,
                        std::vector<float>&       out_logits) override {
+        const int in_dim = resolve_input_dim(compiled);
+        if (batch_size <= 0 || in_dim <= 0) return false;
         ExecCtx ctx;
         ctx.batch = batch_size;
-        ctx.slots["inputs"] = Tensor2D{cfg_.input_dim, batch_size, inputs};
+        ctx.slots["inputs"] = Tensor2D{in_dim, batch_size, inputs};
         for (const auto& node : compiled.ir.ops) {
             dispatch_op(*this, node, ctx);
         }
@@ -118,10 +183,12 @@ public:
                     int                         batch_size,
                     const TrainConfig&          train_cfg,
                     TrainMetrics&               out_metrics) override {
+        const int in_dim = resolve_input_dim(compiled);
+        if (batch_size <= 0 || in_dim <= 0) return false;
         // 1. 前向传播并保存每一步的输入激活用于反向传播
         ExecCtx ctx;
         ctx.batch = batch_size;
-        ctx.slots["inputs"] = Tensor2D{cfg_.input_dim, batch_size, inputs};
+        ctx.slots["inputs"] = Tensor2D{in_dim, batch_size, inputs};
 
         std::vector<Tensor2D> saved_in(compiled.ir.ops.size());
         for (size_t i = 0; i < compiled.ir.ops.size(); ++i) {
@@ -262,9 +329,18 @@ public:
         return true;
     }
 
-    bool save_gguf(const char* /*gguf_path*/, const ModelConfig& /*cfg*/) const override {
-        std::fprintf(stderr, "[llmoo/cpu] save_gguf requires GGML or MLX backend.\n");
-        return false;
+    bool save_gguf(const char* gguf_path, const ModelConfig& cfg) const override {
+        if (weight_order_.empty()) return false;
+        std::vector<cuda_detail::GgufWriteTensor> wt;
+        wt.reserve(weight_order_.size());
+        for (const auto& name : weight_order_) {
+            const auto& t = weights_.at(name);
+            std::vector<int64_t> dims;
+            if (t.rows == 1) dims = {t.cols};
+            else             dims = {t.cols, t.rows};
+            wt.push_back({name, std::move(dims), t.data.data(), t.data.size()});
+        }
+        return cuda_detail::write_gguf_f32(gguf_path, cfg, wt);
     }
 
     // 算子分发
@@ -392,6 +468,7 @@ public:
 private:
     ModelConfig                                        cfg_;
     std::unordered_map<std::string, Tensor2D>          weights_;
+    std::vector<std::string>                           weight_order_;
     std::unordered_map<std::string, std::vector<float>> adam_m_;
     std::unordered_map<std::string, std::vector<float>> adam_v_;
     int                                                adam_step_ = 0;

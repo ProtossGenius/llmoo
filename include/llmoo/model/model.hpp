@@ -51,13 +51,27 @@ public:
     Model(Model&&) noexcept;
     Model& operator=(Model&&) noexcept;
 
-    // 1. 加载 GGUF 模型；若 custom_ir.ops 为空则按 GGUF 架构名从 ArchRegistry 自动构建 IR
+    // 1. 加载已有 GGUF/Safetensors 模型（推理/评估路径）；若 custom_ir.ops 为空则按架构名自动构建 IR
     bool init(const char* gguf_path, int max_ctx = 512, const ModelIR& custom_ir = {});
 
-    // 2. 创建空模型（随机初始化权重，用于从 0 开始训练）
-    bool init_empty(const ModelConfig& cfg, const ModelIR& custom_ir = {}, uint64_t seed = 42);
+    // 2. 训练/持久化模型生命周期初始化：
+    //    - model_path 已存在：按 backup_policy 备份，加载权重与配置并写回 cfg；
+    //    - model_path 不存在：依据 cfg 与 spec 随机初始化权重并新建模型文件；
+    //    - 两种路径均严格校验 cfg、spec 与架构 IR 的完整性与维度一致性，缺项或冲突即报错。
+    bool init(ModelConfig&       cfg,
+              const ModelSpec&   spec,
+              const std::string& model_path,
+              BackupPolicy       backup_policy = BackupPolicy::None,
+              uint64_t           seed          = 42,
+              const ModelIR&     custom_ir     = {});
 
-    // 3. 保存当前模型权重到 GGUF 文件
+    // 3. 纯内存创建空模型（不落盘，便于轻量单测与实验）
+    bool init_empty(const ModelConfig& cfg,
+                    const ModelSpec&   spec,
+                    uint64_t           seed      = 42,
+                    const ModelIR&     custom_ir = {});
+
+    // 4. 保存当前模型权重与动态配置到 GGUF 文件（若设置过 backup_policy 且目标存在则自动备份）
     bool save_gguf(const char* gguf_path) const;
 
     void set_generation_params(float temperature, int max_new_tokens);
@@ -125,6 +139,8 @@ private:
     CompiledIR               compiled_;
     float                    temperature_    = 0.0f;
     int                      max_new_tokens_ = 64;
+    std::string              model_path_;
+    BackupPolicy             backup_policy_  = BackupPolicy::None;
 
     int32_t sample_greedy(const std::vector<float>& logits) const;
 };

@@ -6,14 +6,14 @@
 
 TEST(IrPassTest, Qwen2KvCacheResolution) {
     llmoo::ModelConfig cfg;
-    cfg.arch      = "qwen2";
-    cfg.n_embd    = 896;
-    cfg.n_ff      = 4864;
-    cfg.n_layer   = 24;
-    cfg.n_head    = 14;
-    cfg.n_head_kv = 2;
-    cfg.n_vocab   = 151936;
-    cfg.n_ctx     = 1024;
+    cfg.arch = "qwen2";
+    cfg.set("n_embd", 896);
+    cfg.set("n_ff", 4864);
+    cfg.set("n_layer", 24);
+    cfg.set("n_head", 14);
+    cfg.set("n_head_kv", 2);
+    cfg.set("n_vocab", 151936);
+    cfg.set("n_ctx", 1024);
 
     llmoo::ModelIR ir;
     ASSERT_TRUE(llmoo::ArchRegistry::instance().build("qwen2", cfg, ir));
@@ -22,7 +22,8 @@ TEST(IrPassTest, Qwen2KvCacheResolution) {
     shapes["token_embd.weight"]  = {{896, 151936}};
     shapes["output_norm.weight"] = {{896}};
     shapes["output.weight"]      = {{896, 151936}};
-    for (int l = 0; l < cfg.n_layer; ++l) {
+    const int n_layer = cfg.get_int("n_layer");
+    for (int l = 0; l < n_layer; ++l) {
         auto L = [&](const char* s) { return llmoo::GraphBuilder::layer_name(l, s); };
         shapes[L("attn_norm.weight")]   = {{896}};
         shapes[L("attn_q.weight")]      = {{896, 896}};
@@ -59,12 +60,13 @@ TEST(IrPassTest, Qwen2KvCacheResolution) {
 
 TEST(IrPassTest, GenericNonKvCaches) {
     llmoo::ModelConfig cfg;
-    cfg.arch    = "hybrid_ssm";
-    cfg.n_embd  = 64;
-    cfg.n_layer = 6;
-    cfg.n_vocab = 32;
-    cfg.n_ctx   = 512;
+    cfg.arch = "hybrid_ssm";
+    cfg.set("n_embd", 64);
+    cfg.set("n_layer", 6);
+    cfg.set("n_vocab", 32);
+    cfg.set("n_ctx", 512);
 
+    const int n_layer = cfg.get_int("n_layer");
     llmoo::GraphBuilder g("hybrid_ssm");
     auto conv_ring = g.cached_var("conv_ring", 4, llmoo::DType::F16);
     auto ssm_state = g.cached_var("ssm_state", 1, llmoo::DType::F32);
@@ -72,7 +74,7 @@ TEST(IrPassTest, GenericNonKvCaches) {
     auto h         = g.var("h");
 
     g.tokens >> llmoo::embedding("emb.weight") >> x;
-    g.for_each_layer(cfg.n_layer, [&](int l) {
+    g.for_each_layer(n_layer, [&](int l) {
         auto L = [&](const char* s) { return llmoo::GraphBuilder::layer_name(l, s); };
         x >> llmoo::linear(L("proj.weight")) >> llmoo::cache_ring(conv_ring) >> h;
         h >> llmoo::linear(L("out.weight")) >> llmoo::residual_add(x);
@@ -84,7 +86,7 @@ TEST(IrPassTest, GenericNonKvCaches) {
     shapes["emb.weight"]        = {{64, 32}};
     shapes["state_proj.weight"] = {{64, 48}};
     shapes["head.weight"]       = {{48, 32}};
-    for (int l = 0; l < cfg.n_layer; ++l) {
+    for (int l = 0; l < n_layer; ++l) {
         auto L = [&](const char* s) { return llmoo::GraphBuilder::layer_name(l, s); };
         shapes[L("proj.weight")] = {{64, 96}};
         shapes[L("out.weight")]  = {{96, 64}};
@@ -116,8 +118,8 @@ TEST(IrPassTest, GenericNonKvCaches) {
 
 TEST(IrPassTest, UndeclaredCacheRejected) {
     llmoo::ModelConfig cfg;
-    cfg.input_dim = 8;
-    cfg.n_ctx     = 64;
+    cfg.set("input_dim", 8);
+    cfg.set("n_ctx", 64);
     llmoo::GraphBuilder g("bad");
     llmoo::CachedVar ghost{&g, "ghost_cache"};
     auto h = g.var("h");
@@ -131,35 +133,35 @@ TEST(IrPassTest, UndeclaredCacheRejected) {
 
 TEST(IrPassTest, Qwen4MoeIrAndTiktoken) {
     llmoo::ModelConfig cfg;
-    cfg.arch                            = "qwen4_moe";
-    cfg.n_embd                          = 2048;
-    cfg.n_layer                         = 40;
-    cfg.n_head                          = 16;
-    cfg.n_head_kv                       = 2;
-    cfg.head_dim                        = 256;
-    cfg.n_vocab                         = 248320;
-    cfg.n_ctx                           = 1024;
-    cfg.full_attention_interval         = 4;
-    cfg.linear_conv_kernel_dim          = 4;
-    cfg.linear_num_key_heads            = 16;
-    cfg.linear_key_head_dim             = 128;
-    cfg.linear_num_value_heads          = 32;
-    cfg.linear_value_head_dim           = 128;
-    cfg.indexer_budget                  = 2048;
-    cfg.indexer_compress_ratio          = 4;
-    cfg.indexer_head_dim                = 128;
-    cfg.indexer_n_heads                 = 4;
-    cfg.indexer_kv_heads                = 1;
-    cfg.hc_count                        = 4;
-    cfg.hc_lowrank                      = 256;
-    cfg.num_experts                     = 256;
-    cfg.num_experts_per_tok             = 8;
-    cfg.moe_intermediate_size           = 512;
-    cfg.shared_expert_intermediate_size = 512;
-    cfg.ple_layer_ids                   = {2};
-    cfg.ple_embed_dim                   = 2048;
-    cfg.ple_conv_kernel_size            = 4;
-    cfg.ngram_size                      = 3;
+    cfg.arch = "qwen4_moe";
+    cfg.set("n_embd", 2048);
+    cfg.set("n_layer", 40);
+    cfg.set("n_head", 16);
+    cfg.set("n_head_kv", 2);
+    cfg.set("head_dim", 256);
+    cfg.set("n_vocab", 248320);
+    cfg.set("n_ctx", 1024);
+    cfg.set("full_attention_interval", 4);
+    cfg.set("linear_conv_kernel_dim", 4);
+    cfg.set("linear_num_key_heads", 16);
+    cfg.set("linear_key_head_dim", 128);
+    cfg.set("linear_num_value_heads", 32);
+    cfg.set("linear_value_head_dim", 128);
+    cfg.set("indexer_budget", 2048);
+    cfg.set("indexer_compress_ratio", 4);
+    cfg.set("indexer_head_dim", 128);
+    cfg.set("indexer_n_heads", 4);
+    cfg.set("indexer_kv_heads", 1);
+    cfg.set("hc_count", 4);
+    cfg.set("hc_lowrank", 256);
+    cfg.set("num_experts", 256);
+    cfg.set("num_experts_per_tok", 8);
+    cfg.set("moe_intermediate_size", 512);
+    cfg.set("shared_expert_intermediate_size", 512);
+    cfg.set("ple_layer_ids", std::vector<int>{2});
+    cfg.set("ple_embed_dim", 2048);
+    cfg.set("ple_conv_kernel_size", 4);
+    cfg.set("ngram_size", 3);
 
     llmoo::ModelIR ir;
     ASSERT_TRUE(llmoo::ArchRegistry::instance().build("qwen4_moe", cfg, ir));
@@ -210,15 +212,16 @@ TEST(IrPassTest, Qwen4MoeIrAndTiktoken) {
 
 TEST(IrPassTest, SharedPrefixIrCompilation) {
     llmoo::ModelConfig cfg;
-    cfg.arch      = "qwen2";
-    cfg.n_embd    = 896;
-    cfg.n_ff      = 4864;
-    cfg.n_layer   = 24;
-    cfg.n_head    = 14;
-    cfg.n_head_kv = 2;
-    cfg.n_vocab   = 151936;
-    cfg.n_ctx     = 4096;
+    cfg.arch = "qwen2";
+    cfg.set("n_embd", 896);
+    cfg.set("n_ff", 4864);
+    cfg.set("n_layer", 24);
+    cfg.set("n_head", 14);
+    cfg.set("n_head_kv", 2);
+    cfg.set("n_vocab", 151936);
+    cfg.set("n_ctx", 4096);
 
+    const int n_layer = cfg.get_int("n_layer");
     llmoo::ModelIR ir;
     ASSERT_TRUE(llmoo::ArchRegistry::instance().build("qwen2", cfg, ir));
 
@@ -226,7 +229,7 @@ TEST(IrPassTest, SharedPrefixIrCompilation) {
     shapes["token_embd.weight"]  = {{896, 151936}};
     shapes["output_norm.weight"] = {{896}};
     shapes["output.weight"]      = {{896, 151936}};
-    for (int l = 0; l < cfg.n_layer; ++l) {
+    for (int l = 0; l < n_layer; ++l) {
         auto L = [&](const char* s) { return llmoo::GraphBuilder::layer_name(l, s); };
         shapes[L("attn_norm.weight")]   = {{896}};
         shapes[L("attn_q.weight")]      = {{896, 896}};
@@ -257,9 +260,9 @@ TEST(IrPassTest, SharedPrefixIrCompilation) {
             EXPECT_EQ(op.cache_refs[1], "v_cache");
         }
     }
-    EXPECT_EQ(cascade_ops, cfg.n_layer);
+    EXPECT_EQ(cascade_ops, n_layer);
 
-    const size_t kv_per_tok = static_cast<size_t>(cfg.n_layer) * 2u * 128u * 2u;
+    const size_t kv_per_tok = static_cast<size_t>(n_layer) * 2u * 128u * 2u;
     EXPECT_EQ(sp.shared_prefix_kv_bytes, 1024u * kv_per_tok);
     EXPECT_EQ(sp.private_suffix_kv_bytes, 8u * 128u * kv_per_tok);
     EXPECT_EQ(sp.independent_kv_bytes, 8u * (1024u + 128u) * kv_per_tok);
@@ -269,12 +272,13 @@ TEST(IrPassTest, SharedPrefixIrCompilation) {
 
     llmoo::ModelConfig q4;
     q4.arch = "qwen4_moe";
-    q4.n_embd = 2048; q4.n_layer = 40; q4.n_head = 16; q4.n_head_kv = 2; q4.head_dim = 256; q4.n_vocab = 248320;
-    q4.n_ctx = 4096; q4.hc_count = 4; q4.full_attention_interval = 4;
-    q4.linear_conv_kernel_dim = 4; q4.linear_num_key_heads = 16; q4.linear_key_head_dim = 128;
-    q4.linear_num_value_heads = 32; q4.linear_value_head_dim = 128;
-    q4.indexer_head_dim = 128; q4.indexer_kv_heads = 1;
-    q4.ple_layer_ids = {2}; q4.ple_conv_kernel_size = 4; q4.ngram_size = 3;
+    q4.set("n_embd", 2048); q4.set("n_layer", 40); q4.set("n_head", 16); q4.set("n_head_kv", 2);
+    q4.set("head_dim", 256); q4.set("n_vocab", 248320); q4.set("n_ctx", 4096); q4.set("hc_count", 4);
+    q4.set("full_attention_interval", 4); q4.set("linear_conv_kernel_dim", 4);
+    q4.set("linear_num_key_heads", 16); q4.set("linear_key_head_dim", 128);
+    q4.set("linear_num_value_heads", 32); q4.set("linear_value_head_dim", 128);
+    q4.set("indexer_head_dim", 128); q4.set("indexer_kv_heads", 1);
+    q4.set("ple_layer_ids", std::vector<int>{2}); q4.set("ple_conv_kernel_size", 4); q4.set("ngram_size", 3);
     llmoo::ModelIR q4_ir;
     ASSERT_TRUE(llmoo::ArchRegistry::instance().build("qwen4_moe", q4, q4_ir));
     llmoo::TensorShapeMap q4_shapes;
@@ -288,15 +292,16 @@ TEST(IrPassTest, SharedPrefixIrCompilation) {
 
 TEST(IrPassTest, TargetCapabilitiesAndFusionPass) {
     llmoo::ModelConfig cfg;
-    cfg.arch      = "qwen2";
-    cfg.n_embd    = 896;
-    cfg.n_ff      = 4864;
-    cfg.n_layer   = 24;
-    cfg.n_head    = 14;
-    cfg.n_head_kv = 2;
-    cfg.n_vocab   = 151936;
-    cfg.n_ctx     = 512;
+    cfg.arch = "qwen2";
+    cfg.set("n_embd", 896);
+    cfg.set("n_ff", 4864);
+    cfg.set("n_layer", 24);
+    cfg.set("n_head", 14);
+    cfg.set("n_head_kv", 2);
+    cfg.set("n_vocab", 151936);
+    cfg.set("n_ctx", 512);
 
+    const int n_layer = cfg.get_int("n_layer");
     llmoo::ModelIR ir;
     ASSERT_TRUE(llmoo::ArchRegistry::instance().build("qwen2", cfg, ir));
 
@@ -304,7 +309,7 @@ TEST(IrPassTest, TargetCapabilitiesAndFusionPass) {
     shapes["token_embd.weight"]  = {{896, 151936}};
     shapes["output_norm.weight"] = {{896}};
     shapes["output.weight"]      = {{896, 151936}};
-    for (int l = 0; l < cfg.n_layer; ++l) {
+    for (int l = 0; l < n_layer; ++l) {
         auto L = [&](const char* s) { return llmoo::GraphBuilder::layer_name(l, s); };
         shapes[L("attn_norm.weight")]   = {{896}};
         shapes[L("attn_q.weight")]      = {{896, 896}};
@@ -352,12 +357,13 @@ TEST(IrPassTest, TargetCapabilitiesAndFusionPass) {
 
     llmoo::ModelConfig q4;
     q4.arch = "qwen4_moe";
-    q4.n_embd = 2048; q4.n_layer = 4; q4.n_head = 16; q4.n_head_kv = 2; q4.head_dim = 256;
-    q4.n_vocab = 248320; q4.n_ctx = 512; q4.hc_count = 4; q4.full_attention_interval = 4;
-    q4.linear_conv_kernel_dim = 4; q4.linear_num_key_heads = 16; q4.linear_key_head_dim = 128;
-    q4.linear_num_value_heads = 32; q4.linear_value_head_dim = 128;
-    q4.indexer_head_dim = 128; q4.indexer_kv_heads = 1;
-    q4.ple_layer_ids = {2}; q4.ple_conv_kernel_size = 4; q4.ngram_size = 3;
+    q4.set("n_embd", 2048); q4.set("n_layer", 4); q4.set("n_head", 16); q4.set("n_head_kv", 2);
+    q4.set("head_dim", 256); q4.set("n_vocab", 248320); q4.set("n_ctx", 512); q4.set("hc_count", 4);
+    q4.set("full_attention_interval", 4); q4.set("linear_conv_kernel_dim", 4);
+    q4.set("linear_num_key_heads", 16); q4.set("linear_key_head_dim", 128);
+    q4.set("linear_num_value_heads", 32); q4.set("linear_value_head_dim", 128);
+    q4.set("indexer_head_dim", 128); q4.set("indexer_kv_heads", 1);
+    q4.set("ple_layer_ids", std::vector<int>{2}); q4.set("ple_conv_kernel_size", 4); q4.set("ngram_size", 3);
     llmoo::ModelIR q4_ir;
     ASSERT_TRUE(llmoo::ArchRegistry::instance().build("qwen4_moe", q4, q4_ir));
     llmoo::CompiledIR bad_compiled;
@@ -379,7 +385,8 @@ TEST(IrPassTest, TargetCapabilitiesAndFusionPass) {
     o >> llmoo::linear("out.weight") >> g.logits;
 
     llmoo::ModelConfig scfg;
-    scfg.arch = "cascade_fallback"; scfg.n_embd = 64; scfg.n_vocab = 32; scfg.n_ctx = 128;
+    scfg.arch = "cascade_fallback";
+    scfg.set("n_embd", 64); scfg.set("n_vocab", 32); scfg.set("n_ctx", 128);
     llmoo::TensorShapeMap sshapes;
     sshapes["emb.weight"] = {{64, 32}};
     sshapes["out.weight"] = {{64, 32}};
@@ -427,21 +434,22 @@ TEST(IrPassTest, VisionAndGemma4IrAndGeGluFusion) {
     caps.fuse_residual_norm  = true;
 
     llmoo::ModelConfig gcfg;
-    gcfg.arch      = "gemma4";
-    gcfg.n_embd    = 1536;
-    gcfg.n_ff      = 6144;
-    gcfg.n_layer   = 6;
-    gcfg.n_head    = 8;
-    gcfg.n_head_kv = 1;
-    gcfg.head_dim  = 256;
-    gcfg.n_vocab   = 262144;
-    gcfg.n_ctx     = 1024;
+    gcfg.arch = "gemma4";
+    gcfg.set("n_embd", 1536);
+    gcfg.set("n_ff", 6144);
+    gcfg.set("n_layer", 6);
+    gcfg.set("n_head", 8);
+    gcfg.set("n_head_kv", 1);
+    gcfg.set("head_dim", 256);
+    gcfg.set("n_vocab", 262144);
+    gcfg.set("n_ctx", 1024);
 
+    const int g_n_layer = gcfg.get_int("n_layer");
     llmoo::TensorShapeMap g4_shapes;
     g4_shapes["token_embd.weight"]  = {{1536, 262144}};
     g4_shapes["output_norm.weight"] = {{1536}};
     g4_shapes["output.weight"]      = {{1536, 262144}};
-    for (int l = 0; l < gcfg.n_layer; ++l) {
+    for (int l = 0; l < g_n_layer; ++l) {
         auto L = [&](const char* s) { return llmoo::GraphBuilder::layer_name(l, s); };
         g4_shapes[L("attn_norm.weight")]           = {{1536}};
         g4_shapes[L("attn_q.weight")]              = {{1536, 2048}};
@@ -472,28 +480,29 @@ TEST(IrPassTest, VisionAndGemma4IrAndGeGluFusion) {
         if (op.op == llmoo::OpType::CACHE_RING)    ++n_ring;
         if (op.op == llmoo::OpType::LOGIT_SOFTCAP) ++n_softcap;
     }
-    EXPECT_EQ(n_geglu, gcfg.n_layer);
+    EXPECT_EQ(n_geglu, g_n_layer);
     EXPECT_GT(n_ring, 0);
     EXPECT_EQ(n_softcap, 1);
     EXPECT_LT(g4_compiled.exec_plan.size(), g4_compiled.ir.ops.size());
 
     llmoo::ModelConfig vcfg;
-    vcfg.arch     = "qwen_vision";
-    vcfg.n_embd   = 1152;
-    vcfg.n_ff     = 4304;
-    vcfg.n_layer  = 2;
-    vcfg.n_head   = 16;
-    vcfg.head_dim = 72;
-    vcfg.n_vocab  = 2048;
-    vcfg.n_ctx    = 256;
+    vcfg.arch = "qwen_vision";
+    vcfg.set("n_embd", 1152);
+    vcfg.set("n_ff", 4304);
+    vcfg.set("n_layer", 2);
+    vcfg.set("n_head", 16);
+    vcfg.set("head_dim", 72);
+    vcfg.set("n_vocab", 2048);
+    vcfg.set("n_ctx", 256);
 
+    const int v_n_layer = vcfg.get_int("n_layer");
     llmoo::TensorShapeMap vis_shapes;
     vis_shapes["patch_embd.weight"]   = {{1152, 1152}};
     vis_shapes["v.patch_embd.weight"] = {{1152, 1152}};
     vis_shapes["v.post_ln.weight"]    = {{1152}};
     vis_shapes["mm.0.weight"]         = {{4608, 4608}};
     vis_shapes["mm.2.weight"]         = {{4608, 2048}};
-    for (int l = 0; l < vcfg.n_layer; ++l) {
+    for (int l = 0; l < v_n_layer; ++l) {
         const std::string p = "v.blk." + std::to_string(l) + ".";
         vis_shapes[p + "ln1.weight"]      = {{1152}};
         vis_shapes[p + "attn_qkv.weight"] = {{1152, 3456}};
@@ -519,10 +528,10 @@ TEST(IrPassTest, VisionAndGemma4IrAndGeGluFusion) {
 
 TEST(IrPassTest, IrV2SsaLivenessAndValidation) {
     llmoo::ModelConfig cfg;
-    cfg.arch    = "test_v2";
-    cfg.n_embd  = 64;
-    cfg.n_vocab = 128;
-    cfg.n_ctx   = 32;
+    cfg.arch = "test_v2";
+    cfg.set("n_embd", 64);
+    cfg.set("n_vocab", 128);
+    cfg.set("n_ctx", 32);
 
     llmoo::GraphBuilder g("test_v2");
     llmoo::Slot x = g.tokens >> llmoo::embedding("tok.weight");

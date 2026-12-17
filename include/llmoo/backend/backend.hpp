@@ -32,11 +32,11 @@ public:
                            VocabData&      out_vocab,
                            TensorShapeMap& out_weight_shapes) = 0;
 
-    // 2. 从 0 初始化空模型参数（依据 cfg 与 ir.params，支持随机初始化与训练）
-    virtual bool init_empty(const ModelConfig& cfg,
-                            const ModelIR&     ir,
-                            uint64_t           seed,
-                            TensorShapeMap&    out_weight_shapes) = 0;
+    // 2. 从 0 初始化空模型参数（依据 cfg 与外部解析后的 params，支持随机初始化与训练）
+    virtual bool init_empty(const ModelConfig&            cfg,
+                            const std::vector<ParamSpec>& params,
+                            uint64_t                      seed,
+                            TensorShapeMap&               out_weight_shapes) = 0;
 
     // 3. 按 IR 编译阶段推导出的 ResolvedCacheSpec 分配全部通用缓存（KV / Ring / State 等）
     virtual bool init_caches(const CompiledIR& compiled) = 0;

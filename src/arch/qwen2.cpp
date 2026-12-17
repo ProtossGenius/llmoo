@@ -20,7 +20,8 @@ ModelIR build_qwen2(const ModelConfig& cfg) {
 
     g.tokens >> embedding("token_embd.weight") >> x;
 
-    g.for_each_layer(cfg.n_layer, [&](int l) {
+    const int n_layer = cfg.get_int("n_layer", 0);
+    g.for_each_layer(n_layer, [&](int l) {
         auto L = [&](const char* s) { return GraphBuilder::layer_name(l, s); };
 
         x  >> rmsnorm(L("attn_norm.weight"))              >> xb;

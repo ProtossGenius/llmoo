@@ -133,29 +133,59 @@ public:
             return false;
         }
 
-        // 1. 解析超参数
-        cfg_           = ModelConfig{};
-        cfg_.arch      = get_kv_str(gctx, "general.architecture", "qwen2");
-        cfg_.input_dim = get_kv_int(gctx, cfg_.arch + ".input_dim", 0);
-        cfg_.n_embd    = get_kv_int(gctx, cfg_.arch + ".embedding_length", 896);
-        cfg_.n_ff      = get_kv_int(gctx, cfg_.arch + ".feed_forward_length", 4864);
-        cfg_.n_layer   = get_kv_int(gctx, cfg_.arch + ".block_count", 24);
-        cfg_.n_head    = get_kv_int(gctx, cfg_.arch + ".attention.head_count", 14);
-        cfg_.n_head_kv = get_kv_int(gctx, cfg_.arch + ".attention.head_count_kv", 2);
-        cfg_.n_vocab   = get_kv_int(gctx, cfg_.arch + ".vocab_size", 0);
-        cfg_.rms_eps   = get_kv_float(gctx, cfg_.arch + ".attention.layer_norm_rms_epsilon", 1e-6f);
-        cfg_.rope_base = get_kv_float(gctx, cfg_.arch + ".rope.freq_base", 1000000.0f);
-        cfg_.bos_id    = get_kv_int(gctx, "tokenizer.ggml.bos_token_id", 151643);
-        cfg_.eos_id    = get_kv_int(gctx, "tokenizer.ggml.eos_token_id", 151645);
+        // 1. 动态解析全部 GGUF 超参数到 ModelConfig
+        cfg_ = ModelConfig{};
+        const int64_t n_kv = gguf_get_n_kv(gctx);
+        for (int64_t i = 0; i < n_kv; ++i) {
+            const char* kptr = gguf_get_key(gctx, i);
+            if (!kptr) continue;
+            const std::string k(kptr);
+            if (k == "tokenizer.ggml.tokens" || k == "tokenizer.ggml.merges" ||
+                k == "tokenizer.ggml.scores" || k == "tokenizer.ggml.token_type") {
+                continue;
+            }
+            switch (gguf_get_kv_type(gctx, i)) {
+                case GGUF_TYPE_UINT8:   cfg_.set(k, static_cast<int>(gguf_get_val_u8(gctx, i))); break;
+                case GGUF_TYPE_INT8:    cfg_.set(k, static_cast<int>(gguf_get_val_i8(gctx, i))); break;
+                case GGUF_TYPE_UINT16:  cfg_.set(k, static_cast<int>(gguf_get_val_u16(gctx, i))); break;
+                case GGUF_TYPE_INT16:   cfg_.set(k, static_cast<int>(gguf_get_val_i16(gctx, i))); break;
+                case GGUF_TYPE_UINT32:  cfg_.set(k, static_cast<int64_t>(gguf_get_val_u32(gctx, i))); break;
+                case GGUF_TYPE_INT32:   cfg_.set(k, static_cast<int64_t>(gguf_get_val_i32(gctx, i))); break;
+                case GGUF_TYPE_UINT64:  cfg_.set(k, static_cast<int64_t>(gguf_get_val_u64(gctx, i))); break;
+                case GGUF_TYPE_INT64:   cfg_.set(k, gguf_get_val_i64(gctx, i)); break;
+                case GGUF_TYPE_FLOAT32: cfg_.set(k, gguf_get_val_f32(gctx, i)); break;
+                case GGUF_TYPE_FLOAT64: cfg_.set(k, gguf_get_val_f64(gctx, i)); break;
+                case GGUF_TYPE_BOOL:    cfg_.set(k, gguf_get_val_bool(gctx, i)); break;
+                case GGUF_TYPE_STRING:  cfg_.set(k, std::string(gguf_get_val_str(gctx, i))); break;
+                case GGUF_TYPE_ARRAY: {
+                    const size_t n = gguf_get_arr_n(gctx, i);
+                    const auto at  = gguf_get_arr_type(gctx, i);
+                    if (n > 0 && n <= 4096) {
+                        const void* data = gguf_get_arr_data(gctx, i);
+                        if (at == GGUF_TYPE_UINT32) {
+                            cfg_.set(k, static_cast<int64_t>(static_cast<const uint32_t*>(data)[0]));
+                        } else if (at == GGUF_TYPE_INT32) {
+                            cfg_.set(k, static_cast<int64_t>(static_cast<const int32_t*>(data)[0]));
+                        } else if (at == GGUF_TYPE_UINT64) {
+                            cfg_.set(k, static_cast<int64_t>(static_cast<const uint64_t*>(data)[0]));
+                        } else if (at == GGUF_TYPE_INT64) {
+                            cfg_.set(k, static_cast<const int64_t*>(data)[0]);
+                        }
+                    }
+                    break;
+                }
+                default: break;
+            }
+        }
         // 向上对齐到 32，便于 Flash Attention 与缓存行对齐
-        cfg_.n_ctx     = pad_up(std::max(32, max_ctx), 32);
+        normalize_gguf_config(cfg_, pad_up(std::max(32, max_ctx), 32));
 
         // 2. 解析词表与 BPE merges
         out_vocab = VocabData{};
         int64_t tok_key = gguf_find_key(gctx, "tokenizer.ggml.tokens");
         if (tok_key >= 0) {
             size_t n_tok = gguf_get_arr_n(gctx, tok_key);
-            cfg_.n_vocab = static_cast<int>(n_tok);
+            cfg_.set("n_vocab", static_cast<int>(n_tok));
             out_vocab.tokens.resize(n_tok);
             for (size_t i = 0; i < n_tok; ++i) {
                 out_vocab.tokens[i] = gguf_get_arr_str(gctx, tok_key, i);
@@ -169,8 +199,8 @@ public:
                 out_vocab.merges[i] = gguf_get_arr_str(gctx, merge_key, i);
             }
         }
-        out_vocab.bos_id = cfg_.bos_id;
-        out_vocab.eos_id = cfg_.eos_id;
+        out_vocab.bos_id = cfg_.get_int("bos_id", 151643);
+        out_vocab.eos_id = cfg_.get_int("eos_id", 151645);
         out_cfg          = cfg_;
 
         // 3. 在最优后端上分配权重显存并从文件加载
@@ -224,19 +254,19 @@ public:
         return true;
     }
 
-    bool init_empty(const ModelConfig& cfg,
-                    const ModelIR&     ir,
-                    uint64_t           seed,
-                    TensorShapeMap&    out_weight_shapes) override {
+    bool init_empty(const ModelConfig&            cfg,
+                    const std::vector<ParamSpec>& params,
+                    uint64_t                      seed,
+                    TensorShapeMap&               out_weight_shapes) override {
         release();
         cfg_ = cfg;
-        if (ir.params.empty()) {
-            std::fprintf(stderr, "[llmoo/ggml] init_empty requires ModelIR::params to be declared\n");
+        if (params.empty()) {
+            std::fprintf(stderr, "[llmoo/ggml] init_empty requires non-empty params\n");
             return false;
         }
 
         ggml_init_params wparams = {
-            /* .mem_size   = */ ggml_tensor_overhead() * (ir.params.size() + 8),
+            /* .mem_size   = */ ggml_tensor_overhead() * (params.size() + 8),
             /* .mem_buffer = */ nullptr,
             /* .no_alloc   = */ true,
         };
@@ -245,9 +275,9 @@ public:
 
         out_weight_shapes.clear();
         weight_order_.clear();
-        weight_order_.reserve(ir.params.size());
+        weight_order_.reserve(params.size());
 
-        for (const auto& p : ir.params) {
+        for (const auto& p : params) {
             ggml_type gtype = (p.dtype == DType::F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
             ggml_tensor* t  = nullptr;
             if (p.shape.size() == 1) {
@@ -281,7 +311,7 @@ public:
         std::vector<float> host_f32;
         std::vector<ggml_fp16_t> host_f16;
 
-        for (const auto& p : ir.params) {
+        for (const auto& p : params) {
             ggml_tensor* t = weights_.at(p.name);
             const size_t n = static_cast<size_t>(ggml_nelements(t));
             host_f32.resize(n);
@@ -346,15 +376,32 @@ public:
         if (cache_buf_) ggml_backend_buffer_clear(cache_buf_, 0);
     }
 
+    int resolve_input_dim(const CompiledIR& compiled) const {
+        if (auto it = compiled.slot_feature_dims.find("inputs");
+            it != compiled.slot_feature_dims.end() && it->second > 0) {
+            return it->second;
+        }
+        return cfg_.get_any_or<int>({"input_dim", "in_dim"}, 0);
+    }
+
+    int resolve_output_dim(const CompiledIR& compiled) const {
+        if (auto it = compiled.slot_feature_dims.find("logits");
+            it != compiled.slot_feature_dims.end() && it->second > 0) {
+            return it->second;
+        }
+        return cfg_.get_any_or<int>({"n_cls", "n_vocab"}, 0);
+    }
+
     bool execute(const CompiledIR&           compiled,
                  const std::vector<int32_t>& tokens,
                  int                         n_past,
                  std::vector<float>&         out_logits) override {
         CachedGraph* cg = run_llm_graph(compiled, tokens, n_past, /*with_argmax=*/false);
         if (!cg) return false;
-        out_logits.resize(static_cast<size_t>(cfg_.n_vocab));
+        const int n_vocab = resolve_output_dim(compiled);
+        out_logits.resize(static_cast<size_t>(n_vocab));
         ggml_backend_tensor_get(cg->out_logits, out_logits.data(), 0,
-                                static_cast<size_t>(cfg_.n_vocab) * sizeof(float));
+                                static_cast<size_t>(n_vocab) * sizeof(float));
         return true;
     }
 
@@ -372,8 +419,10 @@ public:
                        const std::vector<float>& inputs,
                        int                       batch_size,
                        std::vector<float>&       out_logits) override {
-        if (batch_size <= 0 || cfg_.input_dim <= 0) return false;
-        const size_t expected = static_cast<size_t>(batch_size) * static_cast<size_t>(cfg_.input_dim);
+        const int in_dim  = resolve_input_dim(compiled);
+        const int out_dim = resolve_output_dim(compiled);
+        if (batch_size <= 0 || in_dim <= 0 || out_dim <= 0) return false;
+        const size_t expected = static_cast<size_t>(batch_size) * static_cast<size_t>(in_dim);
         if (inputs.size() < expected) return false;
 
         BatchGraph* bg = get_or_build_batch_graph(compiled, batch_size);
@@ -382,7 +431,7 @@ public:
         ggml_backend_tensor_set(bg->inp_features, inputs.data(), 0, expected * sizeof(float));
         ggml_backend_graph_compute(backend_, bg->gf);
 
-        const size_t out_n = static_cast<size_t>(batch_size) * static_cast<size_t>(cfg_.n_vocab);
+        const size_t out_n = static_cast<size_t>(batch_size) * static_cast<size_t>(out_dim);
         out_logits.resize(out_n);
         ggml_backend_tensor_get(bg->out_logits, out_logits.data(), 0, out_n * sizeof(float));
         return true;
@@ -394,8 +443,17 @@ public:
                     int                         batch_size,
                     const TrainConfig&          train_cfg,
                     TrainMetrics&               out_metrics) override {
-        if (batch_size <= 0 || cfg_.input_dim <= 0 || cfg_.n_vocab <= 0) return false;
+        const int in_dim = resolve_input_dim(compiled);
+        const int n_cls  = resolve_output_dim(compiled);
+        if (batch_size <= 0 || in_dim <= 0 || n_cls <= 0) return false;
         if (static_cast<int>(labels.size()) < batch_size) return false;
+
+        // 若从已有 GGUF 恢复训练，确保 F32 权重标记为可训练参数
+        for (const auto& kv : weights_) {
+            if (kv.second && kv.second->type == GGML_TYPE_F32) {
+                ggml_set_param(kv.second);
+            }
+        }
 
         if (!ensure_train_context(compiled, train_cfg)) {
             return false;
@@ -413,8 +471,7 @@ public:
             train_opt_params_.adamw.wd    = train_cfg.weight_decay;
         }
 
-        // 准备 one-hot 目标标签 [n_vocab, batch_size]
-        const int n_cls = cfg_.n_vocab;
+        // 准备 one-hot 目标标签 [n_cls, batch_size]
         train_onehot_host_.assign(static_cast<size_t>(batch_size) * static_cast<size_t>(n_cls), 0.0f);
         for (int b = 0; b < batch_size; ++b) {
             const int cls = labels[static_cast<size_t>(b)];
@@ -437,7 +494,7 @@ public:
         if (!ctx_compute) return false;
 
         ggml_cgraph* gf = ggml_new_graph_custom(ctx_compute, train_max_nodes_, /*grads=*/true);
-        ggml_tensor* inp_t = ggml_new_tensor_2d(ctx_compute, GGML_TYPE_F32, cfg_.input_dim, batch_size);
+        ggml_tensor* inp_t = ggml_new_tensor_2d(ctx_compute, GGML_TYPE_F32, in_dim, batch_size);
         ggml_set_input(inp_t);
 
         ExecCtx ectx{ctx_compute, gf, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
@@ -456,7 +513,7 @@ public:
         ggml_opt_reset(train_opt_ctx_, /*optimizer=*/false);
 
         ggml_backend_tensor_set(ggml_opt_inputs(train_opt_ctx_), inputs.data(), 0,
-                                static_cast<size_t>(batch_size) * static_cast<size_t>(cfg_.input_dim) * sizeof(float));
+                                static_cast<size_t>(batch_size) * static_cast<size_t>(in_dim) * sizeof(float));
         ggml_backend_tensor_set(ggml_opt_labels(train_opt_ctx_), train_onehot_host_.data(), 0,
                                 train_onehot_host_.size() * sizeof(float));
 
@@ -483,16 +540,28 @@ public:
         gguf_context* gctx = gguf_init_empty();
         if (!gctx) return false;
 
-        gguf_set_val_str(gctx, "general.architecture", cfg.arch.c_str());
-        if (cfg.input_dim > 0) gguf_set_val_u32(gctx, (cfg.arch + ".input_dim").c_str(), static_cast<uint32_t>(cfg.input_dim));
-        if (cfg.n_embd > 0)    gguf_set_val_u32(gctx, (cfg.arch + ".embedding_length").c_str(), static_cast<uint32_t>(cfg.n_embd));
-        if (cfg.n_ff > 0)      gguf_set_val_u32(gctx, (cfg.arch + ".feed_forward_length").c_str(), static_cast<uint32_t>(cfg.n_ff));
-        if (cfg.n_layer > 0)   gguf_set_val_u32(gctx, (cfg.arch + ".block_count").c_str(), static_cast<uint32_t>(cfg.n_layer));
-        if (cfg.n_head > 0)    gguf_set_val_u32(gctx, (cfg.arch + ".attention.head_count").c_str(), static_cast<uint32_t>(cfg.n_head));
-        if (cfg.n_head_kv > 0) gguf_set_val_u32(gctx, (cfg.arch + ".attention.head_count_kv").c_str(), static_cast<uint32_t>(cfg.n_head_kv));
-        if (cfg.n_vocab > 0)   gguf_set_val_u32(gctx, (cfg.arch + ".vocab_size").c_str(), static_cast<uint32_t>(cfg.n_vocab));
-        gguf_set_val_f32(gctx, (cfg.arch + ".attention.layer_norm_rms_epsilon").c_str(), cfg.rms_eps);
-        gguf_set_val_f32(gctx, (cfg.arch + ".rope.freq_base").c_str(), cfg.rope_base);
+        const std::string arch = cfg.arch.empty() ? "mlp" : cfg.arch;
+        const std::string arch_prefix = arch + ".";
+        gguf_set_val_str(gctx, "general.architecture", arch.c_str());
+        const std::string cfg_json = cfg.to_json();
+        gguf_set_val_str(gctx, "llmoo.config_json", cfg_json.c_str());
+        if (cfg.raw().is_object()) {
+            for (auto it = cfg.raw().begin(); it != cfg.raw().end(); ++it) {
+                const std::string& k = it.key();
+                if (k == "arch" || k == "general.architecture" || k == "llmoo.config_json") continue;
+                const std::string full_k = (k.find('.') != std::string::npos) ? k : (arch_prefix + k);
+                const auto& v = it.value();
+                if (v.is_boolean()) {
+                    gguf_set_val_bool(gctx, full_k.c_str(), v.get<bool>());
+                } else if (v.is_number_integer()) {
+                    gguf_set_val_i64(gctx, full_k.c_str(), v.get<int64_t>());
+                } else if (v.is_number_float()) {
+                    gguf_set_val_f32(gctx, full_k.c_str(), v.get<float>());
+                } else if (v.is_string()) {
+                    gguf_set_val_str(gctx, full_k.c_str(), v.get<std::string>().c_str());
+                }
+            }
+        }
 
         // 将所有权重拷贝回 CPU host context 以便 gguf_write_to_file 落盘
         size_t total_data_bytes = 0;
@@ -560,7 +629,7 @@ public:
 
     void op_RMS_NORM(const OpNode& node, ExecCtx& c) {
         ggml_tensor* in  = c.slots[node.in0];
-        const float  eps = (node.attr.eps > 0.0f) ? node.attr.eps : cfg_.rms_eps;
+        const float  eps = (node.attr.eps > 0.0f) ? node.attr.eps : cfg_.get_float("rms_eps", 1e-6f);
         ggml_tensor* w   = node.weight.empty() ? nullptr : get_weight(node.weight);
         const int64_t norm_dim = w ? w->ne[0]
                                    : ((node.attr.head_dim > 0) ? node.attr.head_dim : in->ne[0]);
@@ -592,7 +661,7 @@ public:
         const int    hd        = (node.attr.head_dim > 0) ? node.attr.head_dim : c.head_dim;
         const int    n_h       = (node.attr.n_head > 0) ? node.attr.n_head : (static_cast<int>(in->ne[0]) / hd);
         const int    rope_dims = hd;
-        const float  rope_base = (node.attr.rope_base > 0.0f) ? node.attr.rope_base : cfg_.rope_base;
+        const float  rope_base = (node.attr.rope_base > 0.0f) ? node.attr.rope_base : cfg_.get_float("rope_base", 1000000.0f);
         ggml_tensor* freqs     = node.weight.empty() ? nullptr : get_weight(node.weight);
         ggml_tensor* v3        = ggml_reshape_3d(c.ctx, in, hd, n_h, c.n_tokens);
         c.slots[node.out] = ggml_rope_ext(
@@ -649,8 +718,8 @@ public:
         ggml_tensor* v_2d  = c.slots[node.in2]; // [kv_dim, n_kv_len]
 
         const int   hd    = (node.attr.head_dim > 0) ? node.attr.head_dim : c.head_dim;
-        const int   n_h   = (node.attr.n_head > 0) ? node.attr.n_head : cfg_.n_head;
-        const int   n_kv  = (node.attr.n_head_kv > 0) ? node.attr.n_head_kv : cfg_.n_head_kv;
+        const int   n_h   = (node.attr.n_head > 0) ? node.attr.n_head : cfg_.get_int("n_head", 0);
+        const int   n_kv  = (node.attr.n_head_kv > 0) ? node.attr.n_head_kv : cfg_.get_int("n_head_kv", 0);
         const float scale = (node.attr.scale > 0.0f)
                                 ? node.attr.scale
                                 : (1.0f / std::sqrt(static_cast<float>(hd)));
@@ -759,7 +828,7 @@ public:
     void op_HC_EXPAND(const OpNode& node, ExecCtx& c) {
         // 将 [D, L] 沿特征维重复 hc_count 次为 [D * hc_count, L]
         ggml_tensor* x = c.slots.at(node.in0);
-        const int hc = std::max(1, cfg_.hc_count);
+        const int hc = std::max(1, cfg_.get_int("hc_count", 1));
         ggml_tensor* cur = x;
         for (int i = 1; i < hc; ++i) {
             cur = ggml_concat(c.ctx, cur, x, 0);
@@ -860,7 +929,7 @@ private:
         const int n_tokens = static_cast<int>(tokens.size());
         if (n_tokens <= 0) return nullptr;
 
-        int max_append_len = cfg_.n_ctx;
+        int max_append_len = cfg_.get_int("n_ctx", 512);
         for (const auto& spec : compiled.caches) {
             if (spec.mode == CacheMode::Append) {
                 max_append_len = std::min(max_append_len, spec.length);
@@ -958,7 +1027,8 @@ private:
         }
 
         auto cg = std::make_unique<CachedGraph>();
-        const int head_dim = (cfg_.n_head > 0) ? (cfg_.n_embd / cfg_.n_head) : 64;
+        const int n_head   = cfg_.get_int("n_head", 0);
+        const int head_dim = (n_head > 0) ? (cfg_.get_int("n_embd", 0) / n_head) : 64;
         const size_t max_nodes = compiled.ir.ops.size() * 16 + 512;
 
         ggml_init_params gparams = {
@@ -1070,7 +1140,7 @@ private:
         bg->gf     = ggml_new_graph_custom(bg->ctx, max_nodes, false);
         bg->allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
 
-        bg->inp_features = ggml_new_tensor_2d(bg->ctx, GGML_TYPE_F32, cfg_.input_dim, batch_size);
+        bg->inp_features = ggml_new_tensor_2d(bg->ctx, GGML_TYPE_F32, resolve_input_dim(compiled), batch_size);
         ggml_set_input(bg->inp_features);
 
         ExecCtx ectx{bg->ctx, bg->gf, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,

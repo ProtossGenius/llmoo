@@ -12,7 +12,6 @@ namespace llmoo {
 struct ModelIR {
     std::string                arch_name;
     std::vector<CachedVarDecl> cached_vars;
-    std::vector<ParamSpec>     params;
     std::vector<OpNode>        ops;
 };
 
@@ -152,15 +151,6 @@ struct GraphBuilder {
     CachedVar cached_var(std::string name, int max_len = 0, DType dtype = DType::F16) {
         ir.cached_vars.push_back(CachedVarDecl{name, max_len, dtype});
         return CachedVar{this, std::move(name)};
-    }
-
-    // 声明可训练参数（用于从 0 初始化空模型训练）
-    void param(std::string name,
-               std::vector<int64_t> shape,
-               InitType init = InitType::HeNormal,
-               DType dtype = DType::F32,
-               bool trainable = true) {
-        ir.params.push_back(ParamSpec{std::move(name), std::move(shape), dtype, init, trainable});
     }
 
     void emit(OpNode node) {

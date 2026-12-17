@@ -101,7 +101,7 @@ int main(int argc, char* argv[]) {
 
     std::printf("[llmoo_shared_prefix_server] Backend : %s\n", model.backend_name());
     std::printf("[llmoo_shared_prefix_server] Model ID: %s (arch=%s, n_ctx=%d)\n",
-                model_name.c_str(), model.config().arch.c_str(), model.config().n_ctx);
+                model_name.c_str(), model.config().arch.c_str(), model.config().get_int("n_ctx", 0));
     std::printf("[llmoo_shared_prefix_server] Listening on http://%s:%d\n", host.c_str(), port);
     std::printf("[llmoo_shared_prefix_server] Endpoints: GET /health, GET /v1/models, "
                 "POST /v1/shared_prefix/completions, POST /v1/shared_prefix/chat/completions\n");

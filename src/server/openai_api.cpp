@@ -177,7 +177,7 @@ void register_shared_prefix_routes(httplib::Server& svr, OpenAiServerContext& ct
                << ",\"backend\":" << json_quote(ctx.model.backend_name())
                << ",\"model\":" << json_quote(ctx.model_id)
                << ",\"arch\":" << json_quote(ctx.model.config().arch)
-               << ",\"n_ctx\":" << ctx.model.config().n_ctx
+               << ",\"n_ctx\":" << ctx.model.config().get_int("n_ctx", 0)
                << ",\"mtp\":" << (ctx.model.has_mtp() ? "true" : "false")
                << "}";
             res.set_content(os.str(), "application/json");
@@ -328,7 +328,7 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
            << ",\"backend\":" << json_quote(ctx.model.backend_name())
            << ",\"model\":" << json_quote(ctx.model_id)
            << ",\"arch\":" << json_quote(ctx.model.config().arch)
-           << ",\"n_ctx\":" << ctx.model.config().n_ctx
+           << ",\"n_ctx\":" << ctx.model.config().get_int("n_ctx", 0)
            << ",\"mtp\":" << (ctx.model.has_mtp() ? "true" : "false")
            << "}";
         res.set_content(os.str(), "application/json");

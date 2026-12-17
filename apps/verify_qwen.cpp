@@ -322,7 +322,7 @@ int main(int argc, char* argv[]) {
 
     int32_t next_id = argmax(cur_logits);
     for (int step = 0; step < max_new; ++step) {
-        if (next_id == model.config().eos_id || next_id == model.config().bos_id) break;
+        if (next_id == model.config().get_int("eos_id", -1) || next_id == model.config().get_int("bos_id", -1)) break;
         llmoo::String piece = model.decode_token(next_id);
         out_native.append(piece.c_str(), piece.size());
         cur_logits = native.forward({next_id}, n_past);

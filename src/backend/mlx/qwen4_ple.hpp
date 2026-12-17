@@ -123,31 +123,33 @@ public:
               bool               ssd_offload) {
         clear();
         ssd_offload_     = ssd_offload;
-        ngram_size_      = cfg.ngram_size;
-        context_len_     = std::max(1, cfg.ngram_size - 1);
-        heads_per_ngram_ = cfg.heads_per_ngram;
+        ngram_size_      = cfg.get_int("ngram_size", 3);
+        context_len_     = std::max(1, ngram_size_ - 1);
+        heads_per_ngram_ = cfg.get_int("heads_per_ngram", 8);
         ngram_heads_     = context_len_ * heads_per_ngram_;
-        embed_dim_       = cfg.ple_embed_dim > 0 ? cfg.ple_embed_dim : cfg.n_embd;
+        const int ple_dim = cfg.get_int("ple_embed_dim", 0);
+        embed_dim_       = ple_dim > 0 ? ple_dim : cfg.get_int("n_embd", 2048);
         row_dim_         = embed_dim_ / std::max(1, ngram_heads_);
-        eos_token_id_    = cfg.eos_id;
+        eos_token_id_    = cfg.get_int("eos_id", 248044);
 
         // 1. 计算精确的 splitmix64 multipliers 与素数词表大小（与 qwen4_exp/language.py 逐比特一致）
-        build_multipliers(cfg.n_vocab, ngram_size_, ple_layer_index, cfg.ple_seed);
+        build_multipliers(cfg.get_int("n_vocab", 248320), ngram_size_, ple_layer_index, cfg.get_int("ple_seed", 1234));
 
         int64_t total_vocab = 0;
         head_vocab_sizes_.resize(static_cast<size_t>(ngram_heads_));
         head_offsets_.resize(static_cast<size_t>(ngram_heads_));
+        const int64_t ngram_vocab_base = cfg.get_i64("ngram_vocab_size_base", 10000000);
         for (int h = 0; h < ngram_heads_; ++h) {
             int global_h = ple_layer_index * ngram_heads_ + h;
-            int64_t sz   = find_nth_prime_after(cfg.ngram_vocab_size_base - 1, global_h + 1);
+            int64_t sz   = find_nth_prime_after(ngram_vocab_base - 1, global_h + 1);
             head_vocab_sizes_[static_cast<size_t>(h)] = sz;
             head_offsets_[static_cast<size_t>(h)]     = total_vocab;
             total_vocab += sz;
         }
 
-        const int64_t div = std::max(1, cfg.make_ngram_vocab_size_divisible_by);
+        const int64_t div = std::max<int64_t>(1, cfg.get_i64("make_ngram_vocab_size_divisible_by", 512));
         const int64_t padded_vocab = ((total_vocab + div - 1) / div) * div;
-        const int num_shards = std::max(1, cfg.split_ngram_parts);
+        const int num_shards = std::max(1, cfg.get_int("split_ngram_parts", 128));
         const int64_t base_rows = padded_vocab / num_shards;
         const int64_t rem_rows  = padded_vocab % num_shards;
 

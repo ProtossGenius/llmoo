@@ -22,16 +22,25 @@ static ModelIR build_qwen4_moe_graph(const ModelConfig& cfg) {
     auto k_cache      = g.cached_var("k_cache",      0, DType::BF16);
     auto v_cache      = g.cached_var("v_cache",      0, DType::BF16);
     auto idx_k_cache  = g.cached_var("idx_k_cache",  0, DType::BF16);
-    auto ssm_conv     = g.cached_var("ssm_conv",     std::max(1, cfg.linear_conv_kernel_dim - 1), DType::BF16);
+    const int linear_conv_kernel_dim  = cfg.get_int("linear_conv_kernel_dim", 4);
+    const int ngram_size              = cfg.get_int("ngram_size", 3);
+    const int ple_conv_kernel_size    = cfg.get_int("ple_conv_kernel_size", 4);
+    const int n_layer                 = cfg.get_int("n_layer", 0);
+    const int full_attention_interval = cfg.get_int("full_attention_interval", 0);
+    const bool tie_word_embeddings    = cfg.get_bool("tie_word_embeddings", false);
+    const auto ple_layer_ids          = cfg.get_int_vec("ple_layer_ids");
+    const auto layer_types            = cfg.get_str_vec("layer_types");
+
+    auto ssm_conv     = g.cached_var("ssm_conv",     std::max(1, linear_conv_kernel_dim - 1), DType::BF16);
     auto ssm_state    = g.cached_var("ssm_state",    1, DType::F32);
 
-    const bool has_ple = !cfg.ple_layer_ids.empty();
+    const bool has_ple = !ple_layer_ids.empty();
     CachedVar ple_tok_hist;
     CachedVar ple_conv;
     if (has_ple) {
-        ple_tok_hist = g.cached_var("ple_tok_hist", std::max(1, cfg.ngram_size - 1), DType::I64);
+        ple_tok_hist = g.cached_var("ple_tok_hist", std::max(1, ngram_size - 1), DType::I64);
         ple_conv     = g.cached_var("ple_conv",
-                                    std::max(1, (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size),
+                                    std::max(1, (ple_conv_kernel_size - 1) * ngram_size),
                                     DType::BF16);
     }
 
@@ -44,20 +53,20 @@ static ModelIR build_qwen4_moe_graph(const ModelConfig& cfg) {
     g.tokens >> embedding("language_model.model.embed_tokens.weight") >> hc_expand() >> hyper;
 
     // 2. 40 层混合 Decoder Stack
-    g.for_each_layer(cfg.n_layer, [&](int l) {
+    g.for_each_layer(n_layer, [&](int l) {
         const std::string lp = "language_model.model.layers." + std::to_string(l) + ".";
 
         // 可选 Per-Layer N-gram Embedding (PLE, 1-indexed ple_layer_ids)
-        if (has_ple && std::find(cfg.ple_layer_ids.begin(), cfg.ple_layer_ids.end(), l + 1) != cfg.ple_layer_ids.end()) {
+        if (has_ple && std::find(ple_layer_ids.begin(), ple_layer_ids.end(), l + 1) != ple_layer_ids.end()) {
             hyper >> ple_layer(lp + "ple", g.tokens, ple_tok_hist, ple_conv) >> hyper;
         }
 
         // Attention / Gated DeltaNet 分支（带 Gated Residual Hyper-Connection）
         hyper >> hc_pre_mix(lp + "attn_hyper_connection", inject_w) >> mixed;
 
-        const bool is_linear = (static_cast<size_t>(l) < cfg.layer_types.size())
-                                   ? (cfg.layer_types[static_cast<size_t>(l)] == "linear_attention")
-                                   : (cfg.full_attention_interval > 0 && ((l + 1) % cfg.full_attention_interval != 0));
+        const bool is_linear = (static_cast<size_t>(l) < layer_types.size())
+                                   ? (layer_types[static_cast<size_t>(l)] == "linear_attention")
+                                   : (full_attention_interval > 0 && ((l + 1) % full_attention_interval != 0));
         if (is_linear) {
             mixed >> gated_deltanet(lp + "linear_attn", ssm_conv, ssm_state) >> branch;
         } else {
@@ -72,7 +81,7 @@ static ModelIR build_qwen4_moe_graph(const ModelConfig& cfg) {
     });
 
     // 3. Final Hyper-Connection Mixer -> LM Head
-    const std::string lm_head_w = cfg.tie_word_embeddings
+    const std::string lm_head_w = tie_word_embeddings
                                       ? "language_model.model.embed_tokens.weight"
                                       : "language_model.lm_head.weight";
     hyper >> hc_final_mix("language_model.model.hyper_connection_mixer")

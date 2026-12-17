@@ -82,21 +82,33 @@ int main(int argc, char* argv[]) {
     llmoo::DatasetView train_view{train_x.data(), train_y.data(), static_cast<int>(train_ds.size()), train_ds.feature_dim()};
     llmoo::DatasetView test_view{test_x.data(), test_y.data(), static_cast<int>(test_ds.size()), test_ds.feature_dim()};
 
-    // 1. 创建空模型（随机初始化权重，从 0 开始训练）
+    // 1. 声明动态配置与外部参数描述（支持从已有模型文件续训或自动初始化创建新文件）
     llmoo::ModelConfig cfg;
-    cfg.arch      = "mnist_mlp";
-    cfg.input_dim = train_ds.feature_dim(); // 784
-    cfg.n_embd    = 256;
-    cfg.n_ff      = 128;
-    cfg.n_vocab   = 10;
+    cfg.arch = "mnist_mlp";
+    cfg.set("in_dim", train_ds.feature_dim()); // 784
+    cfg.set("hidden1", 256);
+    cfg.set("hidden2", 128);
+    cfg.set("n_cls", 10);
+
+    const llmoo::ModelSpec model_spec = {
+        {"fc1.weight", {"in_dim",  "hidden1"}, llmoo::InitType::HeNormal},
+        {"fc1.bias",   {"hidden1"},            llmoo::InitType::Zeros},
+        {"fc2.weight", {"hidden1", "hidden2"}, llmoo::InitType::HeNormal},
+        {"fc2.bias",   {"hidden2"},            llmoo::InitType::Zeros},
+        {"fc3.weight", {"hidden2", "n_cls"},   llmoo::InitType::HeNormal},
+        {"fc3.bias",   {"n_cls"},              llmoo::InitType::Zeros},
+    };
 
     llmoo::Model model;
-    if (!model.init_empty(cfg, {}, /*seed=*/42)) {
-        std::fprintf(stderr, "[train_mnist] Failed to initialize empty mnist_mlp model\n");
+    if (!model.init(cfg, model_spec, save_path, llmoo::BackupPolicy::OverwriteBak, /*seed=*/42)) {
+        std::fprintf(stderr, "[train_mnist] Failed to initialize mnist_mlp model at %s\n", save_path.c_str());
         return 1;
     }
-    std::printf("[train_mnist] Backend: %s | Empty model initialized (784 -> 256 -> 128 -> 10)\n",
-                model.backend_name());
+    std::printf("[train_mnist] Backend: %s | Model initialized (%d -> %d -> %d -> %d) at %s\n",
+                model.backend_name(),
+                cfg.get_int("in_dim"), cfg.get_int("hidden1"),
+                cfg.get_int("hidden2"), cfg.get_int("n_cls"),
+                save_path.c_str());
 
     // 训练前随机权重基线评估
     llmoo::TrainMetrics init_eval;

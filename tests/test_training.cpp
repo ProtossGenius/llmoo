@@ -7,6 +7,21 @@
 #include <string>
 #include <vector>
 
+namespace {
+
+llmoo::ModelSpec make_mnist_mlp_spec() {
+    return {
+        {"fc1.weight", {"in_dim",  "hidden1"}, llmoo::InitType::HeNormal},
+        {"fc1.bias",   {"hidden1"},            llmoo::InitType::Zeros},
+        {"fc2.weight", {"hidden1", "hidden2"}, llmoo::InitType::HeNormal},
+        {"fc2.bias",   {"hidden2"},            llmoo::InitType::Zeros},
+        {"fc3.weight", {"hidden2", "n_cls"},   llmoo::InitType::HeNormal},
+        {"fc3.bias",   {"n_cls"},              llmoo::InitType::Zeros},
+    };
+}
+
+} // namespace
+
 TEST(TrainingTest, SyntheticMlpConvergenceAndGgufRoundTrip) {
     const int n_samples = 256;
     const int fdim      = 8;
@@ -27,15 +42,24 @@ TEST(TrainingTest, SyntheticMlpConvergenceAndGgufRoundTrip) {
         xs[static_cast<size_t>(i) * fdim + cls * 2 + 1] -= 2.5f;
     }
 
+    const std::string tmp_path = "/tmp/llmoo_test_trained.gguf";
+    const std::string bak_path = tmp_path + ".bak";
+    std::filesystem::remove(tmp_path);
+    std::filesystem::remove(bak_path);
+
+    const auto spec = make_mnist_mlp_spec();
+
+    // 1. 新模型文件不存在时，使用 cfg + spec 随机初始化并自动创建文件
     llmoo::ModelConfig cfg;
-    cfg.arch      = "mnist_mlp";
-    cfg.input_dim = fdim;
-    cfg.n_embd    = 32;
-    cfg.n_ff      = 16;
-    cfg.n_vocab   = n_cls;
+    cfg.arch = "mnist_mlp";
+    cfg.set("in_dim", fdim);
+    cfg.set("hidden1", 32);
+    cfg.set("hidden2", 16);
+    cfg.set("n_cls", n_cls);
 
     llmoo::Model model;
-    ASSERT_TRUE(model.init_empty(cfg, {}, 42));
+    ASSERT_TRUE(model.init(cfg, spec, tmp_path, llmoo::BackupPolicy::OverwriteBak, 42));
+    EXPECT_TRUE(std::filesystem::exists(tmp_path));
 
     llmoo::DatasetView ds{xs.data(), ys.data(), n_samples, fdim};
     llmoo::TrainMetrics before{}, after{};
@@ -52,14 +76,77 @@ TEST(TrainingTest, SyntheticMlpConvergenceAndGgufRoundTrip) {
     EXPECT_LT(after.loss, before.loss);
     EXPECT_GE(after.accuracy, 0.95);
 
-    const std::string tmp_path = "/tmp/llmoo_test_trained.gguf";
-    if (model.save_gguf(tmp_path.c_str())) {
+    ASSERT_TRUE(model.save_gguf(tmp_path.c_str()));
+
+    // 2. 推理路径重载校验一致
+    {
         llmoo::Model reloaded;
         ASSERT_TRUE(reloaded.init(tmp_path.c_str()));
         llmoo::TrainMetrics rel{};
         ASSERT_TRUE(reloaded.evaluate(ds, 32, rel));
         EXPECT_NEAR(rel.loss, after.loss, 1e-4);
         EXPECT_EQ(rel.correct, after.correct);
-        std::filesystem::remove(tmp_path);
+    }
+
+    // 3. 训练路径从已有文件加载：空 cfg 自动回填、触发备份、且可继续训练
+    {
+        llmoo::ModelConfig resume_cfg;
+        resume_cfg.arch = "mnist_mlp";
+        llmoo::Model resumed;
+        ASSERT_TRUE(resumed.init(resume_cfg, spec, tmp_path, llmoo::BackupPolicy::OverwriteBak, 42));
+        EXPECT_TRUE(std::filesystem::exists(bak_path));
+        EXPECT_EQ(resume_cfg.get_int("in_dim"), fdim);
+        EXPECT_EQ(resume_cfg.get_int("hidden1"), 32);
+        EXPECT_EQ(resume_cfg.get_int("hidden2"), 16);
+        EXPECT_EQ(resume_cfg.get_int("n_cls"), n_cls);
+
+        llmoo::TrainMetrics resumed_eval{};
+        ASSERT_TRUE(resumed.evaluate(ds, 32, resumed_eval));
+        EXPECT_NEAR(resumed_eval.loss, after.loss, 1e-4);
+
+        llmoo::TrainConfig resume_tcfg = tcfg;
+        resume_tcfg.epochs = 2;
+        ASSERT_TRUE(resumed.train(ds, resume_tcfg));
+    }
+
+    std::filesystem::remove(tmp_path);
+    std::filesystem::remove(bak_path);
+}
+
+TEST(TrainingTest, InitValidationRejectsMissingConfigOrSpec) {
+    const std::string tmp_path = "/tmp/llmoo_test_invalid_init.gguf";
+    std::filesystem::remove(tmp_path);
+
+    const auto spec = make_mnist_mlp_spec();
+
+    // A. 文件不存在且缺少必要配置键 hidden1 -> 报错且不创建文件
+    {
+        llmoo::ModelConfig bad_cfg;
+        bad_cfg.arch = "mnist_mlp";
+        bad_cfg.set("in_dim", 8);
+        bad_cfg.set("hidden2", 16);
+        bad_cfg.set("n_cls", 4);
+
+        llmoo::Model m;
+        EXPECT_FALSE(m.init(bad_cfg, spec, tmp_path, llmoo::BackupPolicy::None, 42));
+        EXPECT_FALSE(std::filesystem::exists(tmp_path));
+    }
+
+    // B. ModelSpec 缺失 arch 所需权重 fc3.weight -> 校验失败
+    {
+        llmoo::ModelConfig cfg;
+        cfg.arch = "mnist_mlp";
+        cfg.set("in_dim", 8);
+        cfg.set("hidden1", 32);
+        cfg.set("hidden2", 16);
+        cfg.set("n_cls", 4);
+
+        llmoo::ModelSpec incomplete_spec = spec;
+        incomplete_spec.pop_back(); // drop fc3.bias
+        incomplete_spec.pop_back(); // drop fc3.weight
+
+        llmoo::Model m;
+        EXPECT_FALSE(m.init(cfg, incomplete_spec, tmp_path, llmoo::BackupPolicy::None, 42));
+        EXPECT_FALSE(std::filesystem::exists(tmp_path));
     }
 }

@@ -36,7 +36,6 @@ bool compile_shared_prefix_ir(const ModelIR&            base_ir,
     //    并将私有后缀缓存长度精准锁定为 suffix_capacity，同时将 GQA_ATTENTION 改写为 CASCADE_GQA_ATTENTION
     ModelIR suffix_ir;
     suffix_ir.arch_name = base_ir.arch_name + "_shared_prefix_p2";
-    suffix_ir.params    = base_ir.params;
 
     std::unordered_map<std::string, std::string> prefix_to_suffix_cache;
     for (const auto& cv : base_ir.cached_vars) {
@@ -92,9 +91,9 @@ bool compile_shared_prefix_ir(const ModelIR&            base_ir,
 
     // 3. 复用标准 compile_ir Pass 分别编译两阶段图，自动完成维度推导与活跃性分析
     ModelConfig p_cfg = cfg;
-    p_cfg.n_ctx = prefix_len;
+    p_cfg.set("n_ctx", prefix_len);
     ModelConfig s_cfg = cfg;
-    s_cfg.n_ctx = suffix_capacity;
+    s_cfg.set("n_ctx", suffix_capacity);
 
     CompiledSharedPrefixIR res;
     res.batch_size             = batch_size;
