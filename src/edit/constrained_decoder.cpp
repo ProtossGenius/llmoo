@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <random>
+#include <unordered_set>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <sstream>
@@ -399,6 +402,115 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
     out_stats.prefix_reused_tokens = static_cast<int>(lcp);
     out_stats.prefill_tokens       = static_cast<int>(delta_prompt.size());
 
+    const bool use_sampling = (opts.temperature > 0.0f || opts.repetition_penalty > 1.0f);
+    std::mt19937 rng(opts.seed != 0
+                         ? opts.seed
+                         : static_cast<uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::vector<int32_t> recent_tokens;
+    recent_tokens.reserve(static_cast<size_t>(std::max(64, opts.max_new_tokens)));
+
+    auto apply_rep_penalty = [&](std::vector<float>& scores) {
+        if (opts.repetition_penalty <= 1.0f || recent_tokens.empty() || opts.repeat_last_n <= 0) return;
+        const size_t n = recent_tokens.size();
+        const size_t start = (n > static_cast<size_t>(opts.repeat_last_n)) ? (n - static_cast<size_t>(opts.repeat_last_n)) : 0;
+        std::unordered_set<int32_t> seen;
+        seen.reserve(n - start);
+        for (size_t i = start; i < n; ++i) {
+            int32_t tid = recent_tokens[i];
+            if (tid >= 0 && static_cast<size_t>(tid) < scores.size() && seen.insert(tid).second) {
+                float& s = scores[static_cast<size_t>(tid)];
+                s = (s > 0.0f) ? (s / opts.repetition_penalty) : (s * opts.repetition_penalty);
+            }
+        }
+    };
+
+    auto sample_from_candidates = [&](const std::vector<std::pair<float, int32_t>>& cands) -> int32_t {
+        if (cands.empty()) return 0;
+        if (cands.size() == 1 || opts.temperature <= 0.0f) {
+            auto best = std::max_element(cands.begin(), cands.end(),
+                                         [](const auto& a, const auto& b) { return a.first < b.first; });
+            return best->second;
+        }
+        std::vector<std::pair<float, int32_t>> sorted = cands;
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        if (opts.top_k > 0 && static_cast<int>(sorted.size()) > opts.top_k) {
+            sorted.resize(static_cast<size_t>(opts.top_k));
+        }
+        const float max_v = sorted[0].first;
+        const float inv_t = 1.0f / std::max(1e-5f, opts.temperature);
+        std::vector<float> probs(sorted.size());
+        float sum = 0.0f;
+        for (size_t i = 0; i < sorted.size(); ++i) {
+            probs[i] = std::exp((sorted[i].first - max_v) * inv_t);
+            sum += probs[i];
+        }
+        if (sum <= 0.0f) return sorted[0].second;
+        float cum = 0.0f;
+        size_t cutoff = sorted.size();
+        const float p_lim = std::clamp(opts.top_p, 0.05f, 1.0f);
+        for (size_t i = 0; i < sorted.size(); ++i) {
+            probs[i] /= sum;
+            cum += probs[i];
+            if (cum >= p_lim) {
+                cutoff = i + 1;
+                break;
+            }
+        }
+        float norm = 0.0f;
+        for (size_t i = 0; i < cutoff; ++i) norm += probs[i];
+        std::uniform_real_distribution<float> dist(0.0f, norm);
+        float r = dist(rng);
+        float acc = 0.0f;
+        for (size_t i = 0; i < cutoff; ++i) {
+            acc += probs[i];
+            if (r <= acc) return sorted[i].second;
+        }
+        return sorted[cutoff - 1].second;
+    };
+
+    auto sample_full_logits = [&](std::vector<float>& scores) -> int32_t {
+        apply_rep_penalty(scores);
+        if (opts.temperature <= 0.0f) {
+            return argmax_logits(scores);
+        }
+        const int k = std::max(1, opts.top_k > 0 ? opts.top_k : 40);
+        std::vector<std::pair<float, int32_t>> top;
+        top.reserve(static_cast<size_t>(k + 1));
+        auto min_cmp = [](const auto& a, const auto& b) { return a.first > b.first; };
+        for (size_t i = 0; i < scores.size(); ++i) {
+            float v = scores[i];
+            if (static_cast<int>(top.size()) < k) {
+                top.emplace_back(v, static_cast<int32_t>(i));
+                std::push_heap(top.begin(), top.end(), min_cmp);
+            } else if (v > top.front().first) {
+                std::pop_heap(top.begin(), top.end(), min_cmp);
+                top.back() = {v, static_cast<int32_t>(i)};
+                std::push_heap(top.begin(), top.end(), min_cmp);
+            }
+        }
+        return sample_from_candidates(top);
+    };
+
+    auto has_tail_repetition_loop = [&]() -> bool {
+        const size_t n = recent_tokens.size();
+        for (size_t period = 1; period <= 4; ++period) {
+            const size_t repeats = 8;
+            if (n < period * repeats) continue;
+            bool match = true;
+            for (size_t r = 1; r < repeats && match; ++r) {
+                for (size_t j = 0; j < period; ++j) {
+                    if (recent_tokens[n - 1 - j] != recent_tokens[n - 1 - r * period - j]) {
+                        match = false;
+                        break;
+                    }
+                }
+            }
+            if (match) return true;
+        }
+        return false;
+    };
+
     std::vector<float> logits;
     int32_t            greedy_tok  = 0;
     bool               have_logits = false;
@@ -413,7 +525,7 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
         std::vector<int32_t> chunk(delta_prompt.begin() + static_cast<std::ptrdiff_t>(off),
                                    delta_prompt.begin() + static_cast<std::ptrdiff_t>(off + chunk_len));
         const int cur_past = static_cast<int>(lcp + off);
-        if (is_last && opts.enable_fsm) {
+        if (is_last && (opts.enable_fsm || use_sampling)) {
             if (!model_.forward_tokens(chunk, cur_past, logits) || logits.empty()) {
                 return false;
             }
@@ -472,9 +584,10 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
         return piece;
     };
 
-    // 仅当后续处于 Trie 约束状态时才拉取全量 logits；自由文本段直走 GPU greedy（4 字节回传）
+    // 仅当后续处于 Trie 约束状态或启用温度/重复惩罚采样时拉取 logits；纯贪心自由文本直走 GPU greedy
     auto forward_step_adaptive = [&](const std::vector<int32_t>& toks, bool need_logits) -> bool {
-        if (need_logits) {
+        const bool want_logits = need_logits || (use_sampling && state != FsmState::IN_REPLACE_SEARCH);
+        if (want_logits) {
             if (!model_.forward_tokens(toks, n_past, logits) || logits.empty()) return false;
             have_logits = true;
         } else {
@@ -645,13 +758,34 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
             }
         }
 
-        // 3b. 选择下一个 token（受限 Trie Mask 或 GPU greedy 直出）
+        // 3b. 选择下一个 token（受限 Trie Mask / 温度+重复惩罚采样 / GPU greedy 直出）
         int32_t next_tok = 0;
         if (opts.enable_fsm && active_trie != nullptr && have_logits) {
             auto allowed = active_trie->allowed_next_tokens(trie_node);
-            next_tok = argmax_constrained(logits, allowed, allow_stop, model_);
+            if (use_sampling && allowed.size() > 1) {
+                apply_rep_penalty(logits);
+                std::vector<std::pair<float, int32_t>> cands;
+                cands.reserve(allowed.size() + 4);
+                for (int32_t tid : allowed) {
+                    if (tid >= 0 && static_cast<size_t>(tid) < logits.size()) {
+                        cands.emplace_back(logits[static_cast<size_t>(tid)], tid);
+                    }
+                }
+                if (allow_stop) {
+                    for (size_t i = 0; i < logits.size(); ++i) {
+                        if (model_.is_stop_token(static_cast<int32_t>(i))) {
+                            cands.emplace_back(logits[i], static_cast<int32_t>(i));
+                        }
+                    }
+                }
+                next_tok = sample_from_candidates(cands);
+            } else {
+                next_tok = argmax_constrained(logits, allowed, allow_stop, model_);
+            }
         } else if (have_logits) {
-            next_tok = argmax_logits(logits);
+            next_tok = (use_sampling && state != FsmState::IN_REPLACE_SEARCH)
+                           ? sample_full_logits(logits)
+                           : argmax_logits(logits);
         } else {
             next_tok = greedy_tok;
         }
@@ -661,13 +795,12 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
         }
 
         // 3c. 自适应窗口批量投机验证路径：
-        //     - <@@SEARCH> 优先走目标文件滑窗投机
-        //     - <@@TO> 优先走 <@@SEARCH> 原文 Diff 投机
-        //     - <@@CONTENT> 走 3-gram Prompt Lookup 投机（避免在非代码标签段误触发）
+        //     - <@@SEARCH> 原文滑窗投机（精确拷贝，始终可用）
+        //     - <@@TO> / <@@CONTENT> 在贪心模式下启用批量验证
         std::vector<int32_t> draft;
         const bool in_search_spec = opts.enable_spec_edit && state == FsmState::IN_REPLACE_SEARCH && !search_spec.empty();
-        const bool in_diff_spec   = opts.enable_spec_edit && state == FsmState::IN_REPLACE_TO && !diff_spec.empty();
-        const bool in_prompt_spec = opts.enable_spec_edit && state == FsmState::IN_CREATE_CONTENT && !prompt_spec.empty();
+        const bool in_diff_spec   = opts.enable_spec_edit && !use_sampling && state == FsmState::IN_REPLACE_TO && !diff_spec.empty();
+        const bool in_prompt_spec = opts.enable_spec_edit && !use_sampling && state == FsmState::IN_CREATE_CONTENT && !prompt_spec.empty();
 
         if (in_search_spec) {
             std::vector<int32_t> probe = search_tokens;
@@ -762,6 +895,10 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
         // 3d. 先发射 next_tok 并更新 FSM 状态，再按新状态决定走 GPU greedy 还是拉取 logits
         std::string piece = emit_token_text(next_tok);
         out_stats.generated_tokens += 1;
+        recent_tokens.push_back(next_tok);
+        if (has_tail_repetition_loop()) {
+            break;
+        }
 
         if (state == FsmState::IN_REPLACE_SEARCH) {
             search_tokens.push_back(next_tok);

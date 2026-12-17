@@ -23,6 +23,9 @@ MODEL_PATH="${2:-${REPO_ROOT}/models/gemma-4-E2B-it-Q8_0.gguf}"
 CLIENT_BIN="${3:-${REPO_ROOT}/build_cuda/llmoo_edit_client}"
 MAX_CTX="${MAX_CTX:-4096}"
 MAX_NEW="${MAX_NEW:-1024}"
+TEMP="${TEMP:-0.6}"
+TOP_P="${TOP_P:-0.9}"
+REP_PENALTY="${REP_PENALTY:-1.15}"
 
 if [[ ! -x "$CLIENT_BIN" ]]; then
   if [[ -x "${REPO_ROOT}/build/llmoo_edit_client" ]]; then
@@ -76,7 +79,9 @@ read -r -d '' BOOTSTRAP_TASK << 'EOF' || true
    - Stage 0：单文件 compiler.cpp，用 g++ -O2 compiler.cpp -o stage0 编译。
    - Stage 1：用 C-Mod 编写单文件 compiler.cm，执行 ./stage0 compiler.cm -o stage1.s && gcc -no-pie stage1.s -o stage1。
    - Stage 2 -> Stage 3 自举验收：./stage1 compiler.cm -o stage2.s && gcc -no-pie stage2.s -o stage2 && ./stage2 compiler.cm -o stage3.s && diff -u stage2.s stage3.s 无差异。
-请先用 <@@TASK> 拆分任务树并全程自主推进（不要使用 <@@SELECT>），在自举 diff 无差异通过前绝不要停止。
+请不要浪费篇幅拆分过多 <@@TASK>（直接动手写代码即可，禁止使用 <@@SELECT>）：
+- 第 1 步直接用 <@@CREATE> 创建 compiler.cpp，并用 <@@EXEC> 执行 g++ -O2 compiler.cpp -o stage0 验证编译；
+- 第 2 步直接用 <@@CREATE> 创建 compiler.cm，并逐步用 <@@REPLACE> + <@@EXEC> 跑通 stage0 -> stage1 -> stage2 -> stage3 且 diff -u stage2.s stage3.s 无差异。
 EOF
 
 VERIFY_CMD='test -f compiler.cpp && test -f compiler.cm && g++ -O2 compiler.cpp -o stage0 && ./stage0 compiler.cm -o stage1.s && gcc -no-pie stage1.s -o stage1 && ./stage1 compiler.cm -o stage2.s && gcc -no-pie stage2.s -o stage2 && ./stage2 compiler.cm -o stage3.s && test -s stage2.s && diff -u stage2.s stage3.s'
@@ -93,6 +98,9 @@ CLIENT_ARGS=(
   --workspace "$SANDBOX_DIR"
   --max-ctx "$MAX_CTX"
   --max-new "$MAX_NEW"
+  --temp "$TEMP"
+  --top-p "$TOP_P"
+  --rep-penalty "$REP_PENALTY"
   --max-turns 0
   --auto-exec
   --verify-cmd "$VERIFY_CMD"

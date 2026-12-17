@@ -38,9 +38,16 @@ bool extract_subtag(const std::string& body,
     if (p1 == std::string::npos) return false;
     size_t content_start = p1 + open.size();
     size_t p2 = body.find(close, content_start);
+    size_t close_len = close.size();
+    if (p2 == std::string::npos) {
+        // 容错小模型偶发漏写 @@ 的闭合子标签（如 </TITLE>、</DESC>）
+        const std::string alt_close = "</" + tag + ">";
+        p2 = body.find(alt_close, content_start);
+        close_len = alt_close.size();
+    }
     if (p2 == std::string::npos) return false;
     out_val = body.substr(content_start, p2 - content_start);
-    if (out_next_pos) *out_next_pos = p2 + close.size();
+    if (out_next_pos) *out_next_pos = p2 + close_len;
     return true;
 }
 
@@ -110,9 +117,9 @@ std::string Protocol::system_protocol_prompt() {
         "7. <@@EXEC>shell command</@@EXEC>\n"
         "8. <@@SELECT><@@QUESTION>question</@@QUESTION><@@OPT>opt1</@@OPT><@@OPT>opt2</@@OPT></@@SELECT>\n"
         "Rules:\n"
+        "- Keep tags minimal: emit at most 1 short <@@DESC> or <@@TASK> per turn, and spend most tokens on real code in <@@CREATE>/<@@REPLACE> and commands in <@@EXEC>.\n"
         "- Organize single-file sources with `// === SECTION: <name> ===` headers so you can <@@READ> by line range and <@@DROP> stale snippets.\n"
-        "- Keep the task tree up to date via <@@TASK>; mark a task done once verified.\n"
-        "- <@@EXEC> runs automatically inside the sandbox; emit <@@SELECT> only when user choice or custom input is needed.\n";
+        "- <@@EXEC> runs automatically inside the sandbox; do NOT emit <@@SELECT> unless truly blocked.\n";
 }
 
 bool Protocol::parse(const std::string&      raw_output,

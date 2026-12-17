@@ -28,6 +28,11 @@ void print_usage(const char* prog) {
                  "  --max-ctx <N>       Model context size (default: 8192)\n"
                  "  --max-new <N>       Max new tokens per turn (default: 1024)\n"
                  "  --max-draft <N>     Max speculative draft tokens per verify step (default: 32)\n"
+                 "  --temp <F>          Sampling temperature (0 = greedy, default: 0.6)\n"
+                 "  --top-p <F>         Top-P nucleus sampling cutoff (default: 0.9)\n"
+                 "  --top-k <N>         Top-K sampling cutoff (default: 40)\n"
+                 "  --rep-penalty <F>   Repetition penalty over recent tokens (default: 1.15)\n"
+                 "  --seed <N>          RNG seed (0 = random)\n"
                  "  --max-turns <N>     Max auto-advance turns (0 = unlimited, default: 0)\n"
                  "  --task <text>       Initial root task description\n"
                  "  --task-file <path>  JSON file to persist task tree\n"
@@ -106,6 +111,11 @@ int main(int argc, char** argv) {
     int                max_turns = 0;
     bool               auto_exec = false;
     EditDecoderOptions dec_opts;
+    dec_opts.temperature        = 0.6f;
+    dec_opts.top_p              = 0.9f;
+    dec_opts.top_k              = 40;
+    dec_opts.repetition_penalty = 1.15f;
+    dec_opts.repeat_last_n      = 64;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -130,6 +140,26 @@ int main(int argc, char** argv) {
             std::string v;
             if (!next_val(v)) { print_usage(argv[0]); return 1; }
             dec_opts.max_draft_tokens = std::stoi(v);
+        } else if (arg == "--temp") {
+            std::string v;
+            if (!next_val(v)) { print_usage(argv[0]); return 1; }
+            dec_opts.temperature = std::stof(v);
+        } else if (arg == "--top-p") {
+            std::string v;
+            if (!next_val(v)) { print_usage(argv[0]); return 1; }
+            dec_opts.top_p = std::stof(v);
+        } else if (arg == "--top-k") {
+            std::string v;
+            if (!next_val(v)) { print_usage(argv[0]); return 1; }
+            dec_opts.top_k = std::stoi(v);
+        } else if (arg == "--rep-penalty") {
+            std::string v;
+            if (!next_val(v)) { print_usage(argv[0]); return 1; }
+            dec_opts.repetition_penalty = std::stof(v);
+        } else if (arg == "--seed") {
+            std::string v;
+            if (!next_val(v)) { print_usage(argv[0]); return 1; }
+            dec_opts.seed = static_cast<uint32_t>(std::stoul(v));
         } else if (arg == "--max-turns") {
             std::string v;
             if (!next_val(v)) { print_usage(argv[0]); return 1; }

@@ -182,11 +182,17 @@ struct EditSpeedStats {
 };
 
 struct EditDecoderOptions {
-    int  max_new_tokens   = 1024;
-    int  max_draft_tokens = 32;
-    bool enable_fsm       = true;
-    bool enable_fast_fwd  = true;
-    bool enable_spec_edit = true;
+    int      max_new_tokens     = 1024;
+    int      max_draft_tokens   = 32;
+    float    temperature        = 0.0f;
+    float    top_p              = 0.9f;
+    int      top_k              = 40;
+    float    repetition_penalty = 1.0f;
+    int      repeat_last_n      = 64;
+    uint32_t seed               = 0;
+    bool     enable_fsm         = true;
+    bool     enable_fast_fwd    = true;
+    bool     enable_spec_edit   = true;
 };
 
 struct EditConstraintsContext {
