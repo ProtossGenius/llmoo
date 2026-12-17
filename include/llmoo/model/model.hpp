@@ -87,15 +87,25 @@ public:
     // 词表编解码（支持英文、数字、标点与 UTF-8 中文）
     std::vector<int32_t> encode(const String& text) const;
     String               decode_token(int32_t token_id) const;
+    int                  vocab_size() const noexcept;
+    bool                 is_stop_token(int32_t token_id) const noexcept;
 
-    // 清空持久化缓存
+    // 清空/回滚持久化缓存
     void reset_caches();
     void reset_kv() { reset_caches(); } // 兼容别名
+    void truncate_caches(int n_past);
 
-    // LLM 推理前向
+    // LLM 推理前向与结构化编辑加速兼容接口
     bool forward_tokens(const std::vector<int32_t>& tokens, int n_past, std::vector<float>& out_logits);
     bool forward_tokens_greedy(const std::vector<int32_t>& tokens, int n_past, int32_t& out_next_token);
     bool decode_greedy_steps(int32_t first_token, int n_past, int n_steps, bool stop_on_eos, std::vector<int32_t>& out_tokens);
+    bool prefill_fast_forward(const std::vector<int32_t>& forced_tokens, int n_past, std::vector<float>& out_logits);
+    bool verify_draft_tokens(int32_t                     anchor_token,
+                             const std::vector<int32_t>& draft_tokens,
+                             int                         n_past,
+                             int&                        out_accepted,
+                             int32_t&                    out_next_token,
+                             std::vector<float>*         out_next_logits = nullptr);
     void generate(const String& prompt, String& output, std::vector<int32_t>* out_tokens = nullptr);
     GenerateStats generate_stream(const String&              prompt,
                                   const GenerateOptions&     opts,

@@ -382,12 +382,48 @@ String Model::decode_token(int32_t token_id) const {
     return tokenizer_.decode_token(token_id);
 }
 
+int Model::vocab_size() const noexcept {
+    int n_vocab = cfg_.get_int("n_vocab", 0);
+    if (n_vocab > 0) return n_vocab;
+    return static_cast<int>(vocab_.tokens.size());
+}
+
+bool Model::is_stop_token(int32_t token_id) const noexcept {
+    const int eos_id = cfg_.get_int("eos_id", 151645);
+    const int bos_id = cfg_.get_int("bos_id", 151643);
+    if (token_id == eos_id || token_id == bos_id) return true;
+    const auto eos_ids = cfg_.get_int_vec("eos_ids");
+    return std::find(eos_ids.begin(), eos_ids.end(), token_id) != eos_ids.end();
+}
+
 void Model::reset_caches() {
     if (backend_) backend_->reset_caches();
 }
 
+void Model::truncate_caches(int n_past) {
+    if (backend_) backend_->truncate_caches(n_past);
+}
+
 bool Model::forward_tokens(const std::vector<int32_t>& tokens, int n_past, std::vector<float>& out_logits) {
     return backend_->execute(compiled_, tokens, n_past, out_logits);
+}
+
+bool Model::prefill_fast_forward(const std::vector<int32_t>& forced_tokens,
+                                 int                         n_past,
+                                 std::vector<float>&         out_logits) {
+    if (!backend_ || forced_tokens.empty()) return false;
+    return backend_->execute(compiled_, forced_tokens, n_past, out_logits);
+}
+
+bool Model::verify_draft_tokens(int32_t                     anchor_token,
+                                const std::vector<int32_t>& draft_tokens,
+                                int                         n_past,
+                                int&                        out_accepted,
+                                int32_t&                    out_next_token,
+                                std::vector<float>*         out_next_logits) {
+    if (!backend_) return false;
+    return backend_->verify_draft_tokens(compiled_, anchor_token, draft_tokens, n_past,
+                                         out_accepted, out_next_token, out_next_logits);
 }
 
 bool Model::forward_tokens_greedy(const std::vector<int32_t>& tokens, int n_past, int32_t& out_next_token) {

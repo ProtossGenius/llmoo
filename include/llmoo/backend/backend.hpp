@@ -44,6 +44,9 @@ public:
     // 4. 清空全部持久化缓存
     virtual void reset_caches() = 0;
 
+    // 4b. 将持久化缓存逻辑截断/回滚到指定 n_past（用于投机回退与多轮前缀复用）
+    virtual void truncate_caches(int /*n_past*/) {}
+
     // 5. LLM 推理前向传播（离散 token IDs -> 最后一个 token 的 logits）
     virtual bool execute(const CompiledIR&           compiled,
                          const std::vector<int32_t>& tokens,
@@ -102,6 +105,46 @@ public:
             if (!execute_greedy(compiled, {cur}, n_past + s, cur)) return false;
             if (stop_on_eos && (cur == eos_id || cur == bos_id)) break;
             if (on_token && !on_token(cur)) break;
+        }
+        return true;
+    }
+
+    // 5e. 投机草案验证：从 n_past 开始以 anchor_token 为锚点验证 draft_tokens[0..K-1]，
+    //     返回连续通过的 draft 数量 out_accepted、紧随其后的模型预测 token out_next_token，
+    //     以及可选的该位置完整 logits（供受限解码使用）。
+    virtual bool verify_draft_tokens(const CompiledIR&           compiled,
+                                     int32_t                     anchor_token,
+                                     const std::vector<int32_t>& draft_tokens,
+                                     int                         n_past,
+                                     int&                        out_accepted,
+                                     int32_t&                    out_next_token,
+                                     std::vector<float>*         out_next_logits = nullptr) {
+        out_accepted   = 0;
+        out_next_token = 0;
+        std::vector<float> logits;
+        const int K = static_cast<int>(draft_tokens.size());
+        for (int i = 0; i <= K; ++i) {
+            const int32_t tok = (i == 0) ? anchor_token : draft_tokens[static_cast<size_t>(i - 1)];
+            int32_t pred = 0;
+            if (out_next_logits != nullptr) {
+                if (!execute(compiled, {tok}, n_past + i, logits) || logits.empty()) return false;
+                pred = 0;
+                for (size_t v = 1; v < logits.size(); ++v) {
+                    if (logits[v] > logits[static_cast<size_t>(pred)]) pred = static_cast<int32_t>(v);
+                }
+            } else {
+                if (!execute_greedy(compiled, {tok}, n_past + i, pred)) return false;
+            }
+            if (i < K && pred == draft_tokens[static_cast<size_t>(i)]) {
+                out_accepted += 1;
+                continue;
+            }
+            out_next_token = pred;
+            if (out_next_logits != nullptr) {
+                *out_next_logits = std::move(logits);
+            }
+            truncate_caches(n_past + out_accepted + 1);
+            return true;
         }
         return true;
     }

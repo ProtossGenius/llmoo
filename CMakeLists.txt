@@ -175,6 +175,27 @@ if(LLMOO_BUILD_APPS)
 endif()
 
 # ----------------------------------------------------------------------------
+# 3a. 结构化代码编辑引擎与独立交互客户端（llmoo_edit / llmoo_edit_client）
+# ----------------------------------------------------------------------------
+add_library(llmoo_edit STATIC
+    src/edit/protocol.cpp
+    src/edit/task_tree.cpp
+    src/edit/context_manager.cpp
+    src/edit/workspace_executor.cpp
+    src/edit/constrained_decoder.cpp
+)
+target_include_directories(llmoo_edit
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+target_link_libraries(llmoo_edit PUBLIC llmoo::llmoo)
+
+if(LLMOO_BUILD_APPS)
+    add_executable(llmoo_edit_client apps/llmoo_edit_client.cpp)
+    target_link_libraries(llmoo_edit_client PRIVATE llmoo_edit)
+endif()
+
+# ----------------------------------------------------------------------------
 # 3b. OpenAI 兼容 HTTP API 服务（复用 third_party/cpp-httplib）
 # ----------------------------------------------------------------------------
 if(LLMOO_BUILD_SERVER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-httplib/httplib.h")
@@ -226,4 +247,8 @@ if(LLMOO_BUILD_TESTS)
     add_executable(test_regressions tests/test_regressions.cpp)
     target_link_libraries(test_regressions PRIVATE llmoo::llmoo GTest::gtest_main)
     gtest_discover_tests(test_regressions)
+
+    add_executable(test_edit_agent tests/test_edit_agent.cpp)
+    target_link_libraries(test_edit_agent PRIVATE llmoo_edit GTest::gtest_main)
+    gtest_discover_tests(test_edit_agent)
 endif()
