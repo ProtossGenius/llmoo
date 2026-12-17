@@ -2122,4 +2122,121 @@ __global__ void gqa_attention_prefill_tiled_f16_kernel(const float* __restrict__
     }
 }
 
+// 通用 Batched-GEMM Prefill Attention 辅助核函数：
+// 1) 从 F16 KV Cache 解包 [t_start, t_start + kv_len) 为 [n_head_kv, kv_len, head_dim] F32
+__global__ void unpack_kv_f16_to_f32_batched_kernel(const half* __restrict__ k_cache,
+                                                    const half* __restrict__ v_cache,
+                                                    float* __restrict__ k_out,
+                                                    float* __restrict__ v_out,
+                                                    int n_head_kv,
+                                                    int kv_len,
+                                                    int head_dim,
+                                                    int t_start,
+                                                    int ring_len) {
+    const size_t total = static_cast<size_t>(n_head_kv) * static_cast<size_t>(kv_len) * static_cast<size_t>(head_dim);
+    const size_t idx   = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int d   = static_cast<int>(idx % static_cast<size_t>(head_dim));
+    const size_t r = idx / static_cast<size_t>(head_dim);
+    const int t   = static_cast<int>(r % static_cast<size_t>(kv_len));
+    const int kvh = static_cast<int>(r / static_cast<size_t>(kv_len));
+    const int g_t = t_start + t;
+    const int slot_t = (ring_len > 0) ? (g_t % ring_len) : g_t;
+    const size_t src_off = (static_cast<size_t>(slot_t) * static_cast<size_t>(n_head_kv) + kvh) * static_cast<size_t>(head_dim) + d;
+    k_out[idx] = __half2float(k_cache[src_off]);
+    v_out[idx] = __half2float(v_cache[src_off]);
+}
+
+// 2) 当 n_head_kv > 1 时，将 Q[q_base..q_base+bq, n_head, hd] 重排为 [n_head_kv, bq * gqa_ratio, hd]
+__global__ void pack_gqa_q_kernel(const float* __restrict__ q_in,
+                                  float* __restrict__ q_out,
+                                  int bq,
+                                  int n_head,
+                                  int n_head_kv,
+                                  int head_dim) {
+    const int gqa_ratio = n_head / n_head_kv;
+    const size_t total  = static_cast<size_t>(bq) * static_cast<size_t>(n_head) * static_cast<size_t>(head_dim);
+    const size_t idx    = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int d   = static_cast<int>(idx % static_cast<size_t>(head_dim));
+    const size_t r = idx / static_cast<size_t>(head_dim);
+    const int h   = static_cast<int>(r % static_cast<size_t>(n_head));
+    const int ql  = static_cast<int>(r / static_cast<size_t>(n_head));
+    const int kvh = h / gqa_ratio;
+    const int g   = h % gqa_ratio;
+    const size_t dst = ((static_cast<size_t>(kvh) * static_cast<size_t>(bq * gqa_ratio) +
+                         static_cast<size_t>(ql * gqa_ratio + g)) * static_cast<size_t>(head_dim)) + d;
+    q_out[dst] = q_in[idx];
+}
+
+// 3) 当 n_head_kv > 1 时，将 O[n_head_kv, bq * gqa_ratio, hd] 写回 [q_base..q_base+bq, n_head, hd]
+__global__ void unpack_gqa_o_kernel(const float* __restrict__ o_in,
+                                    float* __restrict__ o_out,
+                                    int bq,
+                                    int n_head,
+                                    int n_head_kv,
+                                    int head_dim) {
+    const int gqa_ratio = n_head / n_head_kv;
+    const size_t total  = static_cast<size_t>(bq) * static_cast<size_t>(n_head) * static_cast<size_t>(head_dim);
+    const size_t idx    = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int d   = static_cast<int>(idx % static_cast<size_t>(head_dim));
+    const size_t r = idx / static_cast<size_t>(head_dim);
+    const int h   = static_cast<int>(r % static_cast<size_t>(n_head));
+    const int ql  = static_cast<int>(r / static_cast<size_t>(n_head));
+    const int kvh = h / gqa_ratio;
+    const int g   = h % gqa_ratio;
+    const size_t src = ((static_cast<size_t>(kvh) * static_cast<size_t>(bq * gqa_ratio) +
+                         static_cast<size_t>(ql * gqa_ratio + g)) * static_cast<size_t>(head_dim)) + d;
+    o_out[idx] = o_in[src];
+}
+
+// 4) 原地 Causal + 可选 Sliding Window Softmax：每 block 4 warps 处理 4 行（每 warp 1 行）
+__global__ void attn_causal_ring_softmax_inplace_kernel(float* __restrict__ scores,
+                                                        int total_rows,
+                                                        int rows_per_kvh,
+                                                        int gqa_ratio,
+                                                        int kv_len,
+                                                        int q_pos_base,
+                                                        int t_start,
+                                                        int ring_len) {
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * 4 + wid;
+    if (row >= total_rows) return;
+
+    const int local_r = row % rows_per_kvh;
+    const int q_local = local_r / gqa_ratio;
+    const int q_pos   = q_pos_base + q_local;
+    const int min_t   = (ring_len > 0 && (q_pos + 1) > ring_len) ? (q_pos + 1 - ring_len) : 0;
+    const int j_lo    = max(0, min_t - t_start);
+    const int j_hi    = min(kv_len, q_pos + 1 - t_start);
+
+    float* s = scores + static_cast<size_t>(row) * static_cast<size_t>(kv_len);
+
+    float vmax = -FLT_MAX;
+    for (int j = j_lo + lane; j < j_hi; j += 32) {
+        vmax = fmaxf(vmax, s[j]);
+    }
+    vmax = warp_allreduce_max(vmax);
+
+    float vsum = 0.0f;
+    for (int j = lane; j < kv_len; j += 32) {
+        if (j >= j_lo && j < j_hi) {
+            const float p = expf(s[j] - vmax);
+            s[j] = p;
+            vsum += p;
+        } else {
+            s[j] = 0.0f;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        vsum += __shfl_xor_sync(0xffffffffu, vsum, off);
+    }
+    const float inv = (vsum > 0.0f) ? (1.0f / vsum) : 0.0f;
+    for (int j = j_lo + lane; j < j_hi; j += 32) {
+        s[j] *= inv;
+    }
+}
+
 } // namespace llmoo::cuda_kernels

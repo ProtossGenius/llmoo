@@ -40,19 +40,19 @@ CacheMode op_to_cache_mode(OpType op) {
     }
 }
 
+// 判定算子是否必须保留完整序列 L（阻断 prefill 末 token 切片）：
+// 仅写持久缓存的有状态算子、双向跨 token 混合算子及序列查表算子会阻断切片；
+// ROPE_NEOX 与只读 KV Cache 的因果 GQA_ATTENTION 对最后 token 均逐 token 独立，允许在切片后以 cur_L=1 执行。
 bool is_cross_token_or_stateful_op(OpType op) {
     return op == OpType::CACHE_APPEND    ||
            op == OpType::CACHE_RING      ||
            op == OpType::CACHE_SET       ||
-           op == OpType::GQA_ATTENTION   ||
            op == OpType::BIDIR_ATTENTION ||
            op == OpType::SPATIAL_MERGE   ||
-           op == OpType::ROPE_NEOX       ||
            op == OpType::EMBEDDING       ||
            op == OpType::PLE_LAYER       ||
            op == OpType::GATED_DELTANET  ||
-           op == OpType::QSA_ATTENTION   ||
-           op == OpType::CASCADE_GQA_ATTENTION;
+           op == OpType::QSA_ATTENTION;
 }
 
 } // namespace
@@ -214,6 +214,63 @@ bool compile_ir(const ModelIR&            ir,
 
     if (result.ir.ops.empty()) {
         return fail("ModelIR has no ops");
+    }
+
+    // 0a. 通用 IR 调度优化：同层同源无依赖 LINEAR 提升（Hoisting）
+    //     将共享同一输入槽位且彼此无数据依赖的独立 LINEAR（如被 rmsnorm/rope 隔开的 Q/K/V）
+    //     安全聚拢到相邻位置，使后续 FusedQKV 与激活量化复用在任意架构拓扑下自动生效。
+    {
+        auto& ops = result.ir.ops;
+        auto reads_slot = [](const OpNode& op, const std::string& s) {
+            return !s.empty() && (op.in0 == s || op.in1 == s || op.in2 == s);
+        };
+        auto writes_slot = [](const OpNode& op, const std::string& s) {
+            if (s.empty()) return false;
+            if (op.out == s || op.out2 == s) return true;
+            for (const auto& eo : op.extra_outs) {
+                if (eo == s) return true;
+            }
+            return false;
+        };
+        const size_t n_ops = ops.size();
+        for (size_t i = 0; i < n_ops; ++i) {
+            if (ops[i].op != OpType::LINEAR || ops[i].in0.empty() || ops[i].out == ops[i].in0) {
+                continue;
+            }
+            const std::string base_in = ops[i].in0;
+            const int         layer   = ops[i].layer_idx;
+            size_t insert_pos = i + 1;
+            int    grouped    = 1;
+            for (size_t j = i + 1; j < n_ops && grouped < 3; ++j) {
+                if (ops[j].layer_idx != layer) break;
+                if (writes_slot(ops[j], base_in)) break;
+                if (ops[j].op == OpType::GQA_ATTENTION || ops[j].op == OpType::CASCADE_GQA_ATTENTION ||
+                    ops[j].op == OpType::BIDIR_ATTENTION) {
+                    break;
+                }
+                if (ops[j].op == OpType::LINEAR && ops[j].in0 == base_in && ops[j].out != base_in) {
+                    // 校验 ops[j].out 在 [insert_pos, j) 区间内既不被读取也不被写入，确保提升等价
+                    bool safe = true;
+                    for (size_t k = insert_pos; k < j; ++k) {
+                        if (reads_slot(ops[k], ops[j].out) || writes_slot(ops[k], ops[j].out)) {
+                            safe = false;
+                            break;
+                        }
+                    }
+                    if (safe) {
+                        if (j > insert_pos) {
+                            OpNode hoisted = std::move(ops[j]);
+                            for (size_t k = j; k > insert_pos; --k) {
+                                ops[k] = std::move(ops[k - 1]);
+                            }
+                            ops[insert_pos] = std::move(hoisted);
+                        }
+                        ++insert_pos;
+                        ++grouped;
+                    }
+                }
+            }
+        }
     }
 
     // 0. 目标能力校验与自动降级（在编译期拦截不支持算子，避免运行期才命中 stub）
@@ -670,6 +727,9 @@ bool compile_ir(const ModelIR&            ir,
         }
         live.erase("tokens");
         live.erase("inputs");
+        for (const auto& kv : slot_to_cache) {
+            live.erase(kv.first);
+        }
 
         if (!live.empty()) {
             result.prefill_last_token_slice_op = slice_op;

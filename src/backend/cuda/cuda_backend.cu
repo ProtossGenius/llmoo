@@ -1921,9 +1921,10 @@ private:
     // Prefill 执行流（L > 1：cuBLAS SGEMM + 自动末 token 切片 + 末 token GEMV）
     // ------------------------------------------------------------------------
     bool run_prefill_plan(const CompiledIR& compiled, int L, int n_past, bool run_argmax) {
-        const auto& ops      = compiled.ir.ops;
-        const int   slice_op = compiled.prefill_last_token_slice_op;
-        int         cur_L    = L;
+        const auto& ops        = compiled.ir.ops;
+        const int   slice_op   = compiled.prefill_last_token_slice_op;
+        int         cur_L      = L;
+        int         cur_n_past = n_past;
         prefill_q8_slot_.clear();
         prefill_q8_L_ = 0;
 
@@ -1956,7 +1957,8 @@ private:
                         buf, buf + static_cast<size_t>(cur_L - 1) * static_cast<size_t>(dim),
                         static_cast<size_t>(dim) * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
                 }
-                cur_L = 1;
+                cur_n_past = n_past + cur_L - 1;
+                cur_L      = 1;
                 prefill_q8_slot_.clear();
                 prefill_q8_L_ = 0;
             }
@@ -2086,7 +2088,7 @@ private:
                     }
                 }
                 prof_begin();
-                if (!run_single_op_prefill(node, sh, cur_L, n_past, allow_q8_only)) return false;
+                if (!run_single_op_prefill(node, sh, cur_L, cur_n_past, allow_q8_only)) return false;
                 prof_end(bkt);
             }
         }
@@ -2323,6 +2325,99 @@ private:
                     cuda_kernels::gqa_attention_prefill_flash_f16_kernel<<<grid, 128, smem_bytes, stream_>>>(
                         slot_bufs_.at(node.in0), k_ptr, v_ptr, slot_bufs_.at(node.out),
                         L, sh.n_head, sh.n_head_kv, cur_hd, n_past, sh.scale);
+                } else if (L >= 32 && cur_hd > 128) {
+                    // 通用分块 cuBLAS StridedBatched SGEMM + Causal/Ring Softmax：
+                    // 支持任意 head_dim、任意 gqa_ratio、任意 ring_len，且将 gqa_ratio 合并进 M 维零重复读 K/V。
+                    const int gqa_ratio = sh.n_head / sh.n_head_kv;
+                    const int bq_max    = std::min(L, 256);
+                    const int full_kv   = n_past + L;
+                    const int kv_span   = (eff_ring_len > 0) ? std::min(full_kv, eff_ring_len + bq_max - 1) : full_kv;
+                    const size_t kv_elems  = static_cast<size_t>(sh.n_head_kv) * static_cast<size_t>(kv_span) * static_cast<size_t>(cur_hd);
+                    const size_t qo_elems  = (sh.n_head_kv > 1)
+                                                 ? (static_cast<size_t>(bq_max) * static_cast<size_t>(sh.n_head) * static_cast<size_t>(cur_hd))
+                                                 : 0;
+                    const size_t s_elems   = static_cast<size_t>(bq_max) * static_cast<size_t>(sh.n_head) * static_cast<size_t>(kv_span);
+                    const size_t need_elems = 2 * kv_elems + 2 * qo_elems + s_elems;
+                    if (need_elems > d_attn_tmp_elems_) {
+                        if (d_attn_tmp_) cudaFree(d_attn_tmp_);
+                        LLMOO_CUDA_CHECK(cudaMalloc(&d_attn_tmp_, need_elems * sizeof(float)));
+                        d_attn_tmp_elems_ = need_elems;
+                    }
+                    float* d_k_f32 = d_attn_tmp_;
+                    float* d_v_f32 = d_k_f32 + kv_elems;
+                    float* d_s_buf = d_v_f32 + kv_elems;
+                    float* d_q_grp = d_s_buf + s_elems;
+                    float* d_o_grp = d_q_grp + qo_elems;
+
+                    const float* q_all = slot_bufs_.at(node.in0);
+                    float*       o_all = slot_bufs_.at(node.out);
+                    const float  zero_f = 0.0f;
+                    const float  one_f  = 1.0f;
+
+                    // 无回绕时只需解包一次完整 KV 供所有 Q 分块复用
+                    bool kv_unpacked_once = false;
+                    for (int q_base = 0; q_base < L; q_base += bq_max) {
+                        const int bq       = std::min(bq_max, L - q_base);
+                        const int blk_end  = n_past + q_base + bq;
+                        const int blk_t0   = (eff_ring_len > 0 && (n_past + q_base + 1) > eff_ring_len)
+                                                 ? (n_past + q_base + 1 - eff_ring_len)
+                                                 : 0;
+                        const int cur_kv_len = blk_end - blk_t0;
+                        if (eff_ring_len > 0 || !kv_unpacked_once) {
+                            const int u_t0  = (eff_ring_len > 0) ? blk_t0 : 0;
+                            const int u_len = (eff_ring_len > 0) ? cur_kv_len : full_kv;
+                            const size_t tot_kv = static_cast<size_t>(sh.n_head_kv) * static_cast<size_t>(u_len) * static_cast<size_t>(cur_hd);
+                            cuda_kernels::unpack_kv_f16_to_f32_batched_kernel<<<(tot_kv + 255) / 256, 256, 0, stream_>>>(
+                                k_ptr, v_ptr, d_k_f32, d_v_f32, sh.n_head_kv, u_len, cur_hd, u_t0, eff_ring_len);
+                            kv_unpacked_once = true;
+                        }
+                        const int kv_stride_n = (eff_ring_len > 0) ? cur_kv_len : full_kv;
+                        const float* q_chunk = q_all + static_cast<size_t>(q_base) * static_cast<size_t>(sh.n_head) * static_cast<size_t>(cur_hd);
+                        float*       o_chunk = o_all + static_cast<size_t>(q_base) * static_cast<size_t>(sh.n_head) * static_cast<size_t>(cur_hd);
+                        const float* q_use   = q_chunk;
+                        float*       o_use   = o_chunk;
+                        if (sh.n_head_kv > 1) {
+                            const size_t tot_q = static_cast<size_t>(bq) * static_cast<size_t>(sh.n_head) * static_cast<size_t>(cur_hd);
+                            cuda_kernels::pack_gqa_q_kernel<<<(tot_q + 255) / 256, 256, 0, stream_>>>(
+                                q_chunk, d_q_grp, bq, sh.n_head, sh.n_head_kv, cur_hd);
+                            q_use = d_q_grp;
+                            o_use = d_o_grp;
+                        }
+                        const int M = bq * gqa_ratio;
+                        const int N = cur_kv_len;
+                        const int K = cur_hd;
+                        // S[M, N] = scale * Q[M, K] @ K[N, K]^T
+                        cublasSgemmStridedBatched(
+                            cublas_, CUBLAS_OP_T, CUBLAS_OP_N,
+                            N, M, K,
+                            &sh.scale,
+                            d_k_f32, K, static_cast<long long>(kv_stride_n) * K,
+                            q_use,   K, static_cast<long long>(M) * K,
+                            &zero_f,
+                            d_s_buf, N, static_cast<long long>(M) * N,
+                            sh.n_head_kv);
+
+                        const int total_rows = sh.n_head_kv * M;
+                        cuda_kernels::attn_causal_ring_softmax_inplace_kernel<<<(total_rows + 3) / 4, 128, 0, stream_>>>(
+                            d_s_buf, total_rows, M, gqa_ratio, N, n_past + q_base, (eff_ring_len > 0) ? blk_t0 : 0, eff_ring_len);
+
+                        // O[M, K] = P[M, N] @ V[N, K]
+                        cublasSgemmStridedBatched(
+                            cublas_, CUBLAS_OP_N, CUBLAS_OP_N,
+                            K, M, N,
+                            &one_f,
+                            d_v_f32, K, static_cast<long long>(kv_stride_n) * K,
+                            d_s_buf, N, static_cast<long long>(M) * N,
+                            &zero_f,
+                            o_use,   K, static_cast<long long>(M) * K,
+                            sh.n_head_kv);
+
+                        if (sh.n_head_kv > 1) {
+                            const size_t tot_o = static_cast<size_t>(bq) * static_cast<size_t>(sh.n_head) * static_cast<size_t>(cur_hd);
+                            cuda_kernels::unpack_gqa_o_kernel<<<(tot_o + 255) / 256, 256, 0, stream_>>>(
+                                d_o_grp, o_chunk, bq, sh.n_head, sh.n_head_kv, cur_hd);
+                        }
+                    }
                 } else if ((cur_hd & 1) == 0 && cur_hd <= 512) {
                     const int gqa_ratio = sh.n_head / sh.n_head_kv;
                     const int bh = (gqa_ratio % 8 == 0) ? 8 :
@@ -2517,6 +2612,7 @@ private:
         slot_alloc_slots_      = 0;
         slot_alloc_phys_elems_ = 0;
         if (d_dequant_buf_) { cudaFree(d_dequant_buf_); d_dequant_buf_ = nullptr; max_layer_weight_elems_ = 0; }
+        if (d_attn_tmp_)    { cudaFree(d_attn_tmp_);    d_attn_tmp_    = nullptr; d_attn_tmp_elems_ = 0; }
     }
 
     void release_all() {
@@ -2567,6 +2663,8 @@ private:
 
     float*   d_dequant_buf_          = nullptr;
     size_t   max_layer_weight_elems_ = 0;
+    float*   d_attn_tmp_             = nullptr;
+    size_t   d_attn_tmp_elems_       = 0;
     int32_t* d_prefill_toks_         = nullptr;
     int      d_prefill_toks_cap_     = 0;
 

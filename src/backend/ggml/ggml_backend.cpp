@@ -783,8 +783,21 @@ public:
             c.ctx, q_perm, k_all, v_all, mask, scale, 0.0f, 0.0f);
         ggml_prec_set_acc(kqv, GGML_PREC_F32);
 
-        // ggml_flash_attn_ext 输出形状已为 [head_dim, n_head, n_tokens]
-        c.slots[node.out] = ggml_reshape_2d(c.ctx, kqv, static_cast<int64_t>(n_h) * hd, c.n_tokens);
+        if (ggml_backend_supports_op(backend_, kqv)) {
+            // ggml_flash_attn_ext 输出形状已为 [head_dim, n_head, n_tokens]
+            c.slots[node.out] = ggml_reshape_2d(c.ctx, kqv, static_cast<int64_t>(n_h) * hd, c.n_tokens);
+        } else {
+            // 当前加速后端不支持该规格的 FLASH_ATTN_EXT（如部分架构下的超大 head_dim），
+            // 通用降级为纯 GPU 标准 Attention（Q@K^T -> soft_max_ext -> P@V），避免调度器回落 CPU 引发拷贝开销。
+            ggml_tensor* kq = ggml_mul_mat(c.ctx, k_all, q_perm);
+            ggml_prec_set_acc(kq, GGML_PREC_F32);
+            kq = ggml_soft_max_ext(c.ctx, kq, mask, scale, 0.0f);
+
+            ggml_tensor* v_t = ggml_cont(c.ctx, ggml_permute(c.ctx, v_all, 1, 0, 2, 3));
+            ggml_tensor* out = ggml_mul_mat(c.ctx, v_t, kq);
+            out = ggml_cont(c.ctx, ggml_permute(c.ctx, out, 0, 2, 1, 3));
+            c.slots[node.out] = ggml_reshape_2d(c.ctx, out, static_cast<int64_t>(n_h) * hd, c.n_tokens);
+        }
     }
 
     void op_SWIGLU(const OpNode& node, ExecCtx& c) {
@@ -1117,11 +1130,31 @@ private:
             if (can_slice_tail && static_cast<int>(idx) == compiled.prefill_last_token_slice_op) {
                 for (const auto& sname : compiled.slice_live_slots) {
                     auto sit = ectx.slots.find(sname);
-                    if (sit != ectx.slots.end() && sit->second && sit->second->ne[1] == n_tokens) {
+                    if (sit != ectx.slots.end() && sit->second) {
                         ggml_tensor* t = sit->second;
-                        sit->second = ggml_view_2d(cg->ctx, t, t->ne[0], 1, t->nb[1],
-                                                   static_cast<size_t>(n_tokens - 1) * t->nb[1]);
+                        if (ggml_n_dims(t) == 3 && t->ne[2] == n_tokens) {
+                            sit->second = ggml_view_3d(cg->ctx, t, t->ne[0], t->ne[1], 1,
+                                                       t->nb[1], t->nb[2],
+                                                       static_cast<size_t>(n_tokens - 1) * t->nb[2]);
+                        } else if (ggml_n_dims(t) <= 2 && t->ne[1] == n_tokens) {
+                            sit->second = ggml_view_2d(cg->ctx, t, t->ne[0], 1, t->nb[1],
+                                                       static_cast<size_t>(n_tokens - 1) * t->nb[1]);
+                        }
                     }
+                }
+                if (ectx.inp_pos && ectx.inp_pos->ne[0] == n_tokens) {
+                    ectx.inp_pos = ggml_view_1d(cg->ctx, ectx.inp_pos, 1,
+                                                static_cast<size_t>(n_tokens - 1) * ectx.inp_pos->nb[0]);
+                }
+                if (ectx.kq_mask && ectx.kq_mask->ne[1] == n_tokens) {
+                    ectx.kq_mask = ggml_view_2d(cg->ctx, ectx.kq_mask, ectx.kq_mask->ne[0], 1,
+                                                ectx.kq_mask->nb[1],
+                                                static_cast<size_t>(n_tokens - 1) * ectx.kq_mask->nb[1]);
+                }
+                if (ectx.kq_mask_ring && ectx.kq_mask_ring->ne[1] == n_tokens) {
+                    ectx.kq_mask_ring = ggml_view_2d(cg->ctx, ectx.kq_mask_ring, ectx.kq_mask_ring->ne[0], 1,
+                                                     ectx.kq_mask_ring->nb[1],
+                                                     static_cast<size_t>(n_tokens - 1) * ectx.kq_mask_ring->nb[1]);
                 }
                 ectx.n_tokens = 1;
             }
