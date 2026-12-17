@@ -3,19 +3,26 @@ set -euo pipefail
 
 # 受限沙箱启动脚本（使用 bubblewrap）：
 # - 全盘 / 只读挂载，仅 $SANDBOX_DIR 可读写删除；
-# - 开启 --auto-exec，所有 <@@EXEC> 在沙箱内自动执行，仅 <@@SELECT> 触发终端交互。
+# - 开启 --auto-exec + --max-turns 0 + --verify-cmd 验收门禁：自举未通过绝不退出；
+# - 实时输出每轮 [Speed] 与结束 [Session Summary]，同时落盘到 $SANDBOX_DIR/session.log。
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+USE_BWRAP=1
+if [[ "${NO_BWRAP:-0}" == "1" ]]; then
+  USE_BWRAP=0
+fi
+if [[ "${1:-}" == "--no-bwrap" ]]; then
+  USE_BWRAP=0
+  shift
+fi
+
 SANDBOX_DIR="${1:-${REPO_ROOT}/sandbox_cmod_bootstrap}"
 MODEL_PATH="${2:-${REPO_ROOT}/models/gemma-4-E2B-it-Q8_0.gguf}"
 CLIENT_BIN="${3:-${REPO_ROOT}/build_cuda/llmoo_edit_client}"
-
-if ! command -v bwrap >/dev/null 2>&1; then
-  echo "[ERROR] 未检测到 bubblewrap (bwrap)，请先安装：sudo apt-get install -y bubblewrap" >&2
-  exit 1
-fi
+MAX_CTX="${MAX_CTX:-4096}"
+MAX_NEW="${MAX_NEW:-1024}"
 
 if [[ ! -x "$CLIENT_BIN" ]]; then
   if [[ -x "${REPO_ROOT}/build/llmoo_edit_client" ]]; then
@@ -28,6 +35,36 @@ fi
 
 mkdir -p "$SANDBOX_DIR"
 SANDBOX_DIR="$(cd "$SANDBOX_DIR" && pwd)"
+LOG_FILE="${SANDBOX_DIR}/session.log"
+
+if [[ "$USE_BWRAP" == "1" ]]; then
+  if ! command -v bwrap >/dev/null 2>&1; then
+    echo "[ERROR] 未检测到 bubblewrap (bwrap)，请先安装：sudo apt-get install -y bubblewrap" >&2
+    echo "        或临时使用 --no-bwrap 运行（仅启用 llmoo_edit_client 内置目录隔离）。" >&2
+    exit 1
+  fi
+  if ! bwrap --ro-bind / / true >/dev/null 2>&1; then
+    echo "[ERROR] bwrap 启动失败（Ubuntu 24.04 AppArmor 默认限制非特权 user namespace）。" >&2
+    echo "" >&2
+    echo "请先执行以下一次性命令为 /usr/bin/bwrap 添加 AppArmor 放行配置：" >&2
+    cat >&2 << 'APPARMOR_EOF'
+sudo tee /etc/apparmor.d/bwrap << 'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+  include if exists <local/bwrap>
+}
+EOF
+sudo systemctl reload apparmor
+APPARMOR_EOF
+    echo "" >&2
+    echo "或者如暂不修改系统 AppArmor，可用 --no-bwrap 直接运行：" >&2
+    echo "  $0 --no-bwrap \"$SANDBOX_DIR\" \"$MODEL_PATH\" \"$CLIENT_BIN\"" >&2
+    exit 1
+  fi
+fi
 
 read -r -d '' BOOTSTRAP_TASK << 'EOF' || true
 在当前工作区内开发一门最小可自举的定制类 C 语言（C-Mod / .cm）Linux x86_64 编译器并完成自举验证：
@@ -39,32 +76,45 @@ read -r -d '' BOOTSTRAP_TASK << 'EOF' || true
    - Stage 0：单文件 compiler.cpp，用 g++ -O2 compiler.cpp -o stage0 编译。
    - Stage 1：用 C-Mod 编写单文件 compiler.cm，执行 ./stage0 compiler.cm -o stage1.s && gcc -no-pie stage1.s -o stage1。
    - Stage 2 -> Stage 3 自举验收：./stage1 compiler.cm -o stage2.s && gcc -no-pie stage2.s -o stage2 && ./stage2 compiler.cm -o stage3.s && diff -u stage2.s stage3.s 无差异。
-请先用 <@@TASK> 拆分任务树并逐步推进。
+请先用 <@@TASK> 拆分任务树并全程自主推进（不要使用 <@@SELECT>），在自举 diff 无差异通过前绝不要停止。
 EOF
 
-echo "[Sandbox] Root(RO): /"
-echo "[Sandbox] Writable: ${SANDBOX_DIR}"
-echo "[Sandbox] Client  : ${CLIENT_BIN}"
-echo "[Sandbox] Model   : ${MODEL_PATH}"
+VERIFY_CMD='test -f compiler.cpp && test -f compiler.cm && g++ -O2 compiler.cpp -o stage0 && ./stage0 compiler.cm -o stage1.s && gcc -no-pie stage1.s -o stage1 && ./stage1 compiler.cm -o stage2.s && gcc -no-pie stage2.s -o stage2 && ./stage2 compiler.cm -o stage3.s && test -s stage2.s && diff -u stage2.s stage3.s'
 
-exec bwrap \
-  --ro-bind / / \
-  --dev /dev \
-  --dev-bind-try /dev/nvidia0 /dev/nvidia0 \
-  --dev-bind-try /dev/nvidiactl /dev/nvidiactl \
-  --dev-bind-try /dev/nvidia-uvm /dev/nvidia-uvm \
-  --dev-bind-try /dev/nvidia-uvm-tools /dev/nvidia-uvm-tools \
-  --dev-bind-try /dev/dri /dev/dri \
-  --proc /proc \
-  --tmpfs /tmp \
-  --bind "$SANDBOX_DIR" "$SANDBOX_DIR" \
-  --chdir "$SANDBOX_DIR" \
-  --unshare-pid \
-  --die-with-parent \
-  "$CLIENT_BIN" \
-    --model "$MODEL_PATH" \
-    --workspace "$SANDBOX_DIR" \
-    --max-ctx 8192 \
-    --max-new 1024 \
-    --auto-exec \
-    --task "$BOOTSTRAP_TASK"
+echo "[Sandbox] Mode    : $([[ "$USE_BWRAP" == "1" ]] && echo "bwrap (Root RO, Writable: ${SANDBOX_DIR})" || echo "direct (--no-bwrap, Workspace: ${SANDBOX_DIR})")"
+echo "[Sandbox] Files   : ${SANDBOX_DIR}/compiler.cpp & compiler.cm"
+echo "[Sandbox] Log     : ${LOG_FILE}"
+echo "[Sandbox] Client  : ${CLIENT_BIN}"
+echo "[Sandbox] Model   : ${MODEL_PATH} (max_ctx=${MAX_CTX}, max_new=${MAX_NEW})"
+echo "[Sandbox] Gate    : 自举未通过（stage2.s == stage3.s）前不会停止"
+
+CLIENT_ARGS=(
+  --model "$MODEL_PATH"
+  --workspace "$SANDBOX_DIR"
+  --max-ctx "$MAX_CTX"
+  --max-new "$MAX_NEW"
+  --max-turns 0
+  --auto-exec
+  --verify-cmd "$VERIFY_CMD"
+  --task "$BOOTSTRAP_TASK"
+)
+
+if [[ "$USE_BWRAP" == "1" ]]; then
+  bwrap \
+    --ro-bind / / \
+    --dev /dev \
+    --dev-bind-try /dev/nvidia0 /dev/nvidia0 \
+    --dev-bind-try /dev/nvidiactl /dev/nvidiactl \
+    --dev-bind-try /dev/nvidia-uvm /dev/nvidia-uvm \
+    --dev-bind-try /dev/nvidia-uvm-tools /dev/nvidia-uvm-tools \
+    --dev-bind-try /dev/dri /dev/dri \
+    --proc /proc \
+    --tmpfs /tmp \
+    --bind "$SANDBOX_DIR" "$SANDBOX_DIR" \
+    --chdir "$SANDBOX_DIR" \
+    --unshare-pid \
+    --die-with-parent \
+    "$CLIENT_BIN" "${CLIENT_ARGS[@]}" 2>&1 | tee -a "$LOG_FILE"
+else
+  (cd "$SANDBOX_DIR" && "$CLIENT_BIN" "${CLIENT_ARGS[@]}") 2>&1 | tee -a "$LOG_FILE"
+fi

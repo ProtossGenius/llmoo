@@ -31,6 +31,7 @@ void print_usage(const char* prog) {
                  "  --max-turns <N>     Max auto-advance turns (0 = unlimited, default: 0)\n"
                  "  --task <text>       Initial root task description\n"
                  "  --task-file <path>  JSON file to persist task tree\n"
+                 "  --verify-cmd <cmd>  Shell command that must exit 0 before completion is allowed\n"
                  "  --auto-exec         Auto-execute <@@EXEC> without prompting (for bwrap sandbox)\n"
                  "  --no-fsm            Disable FSM / Trie logit masking\n"
                  "  --no-ff             Disable single-branch Fast-Forward\n"
@@ -95,10 +96,12 @@ std::string prompt_user_select(const EditBlock& sel) {
 } // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::string        model_path;
     std::string        workspace = ".";
     std::string        initial_task;
     std::string        task_file;
+    std::string        verify_cmd;
     int                max_ctx   = 8192;
     int                max_turns = 0;
     bool               auto_exec = false;
@@ -135,6 +138,8 @@ int main(int argc, char** argv) {
             if (!next_val(initial_task)) { print_usage(argv[0]); return 1; }
         } else if (arg == "--task-file") {
             if (!next_val(task_file)) { print_usage(argv[0]); return 1; }
+        } else if (arg == "--verify-cmd") {
+            if (!next_val(verify_cmd)) { print_usage(argv[0]); return 1; }
         } else if (arg == "--auto-exec") {
             auto_exec = true;
         } else if (arg == "--no-fsm") {
@@ -329,6 +334,29 @@ int main(int argc, char** argv) {
         if (had_select) {
             turn_input = select_reply + "\n" + feedback.str();
         } else if (task_tree.all_done()) {
+            if (!verify_cmd.empty()) {
+                int         v_exit = 0;
+                std::string v_out;
+                executor.exec_command(verify_cmd, v_exit, v_out);
+                std::string v_ref = context.add_exec_chunk(verify_cmd, v_exit, v_out);
+                if (v_exit == 0) {
+                    std::cout << "\n[VERIFY PASSED] Verification command succeeded (exit=0, ref="
+                              << v_ref << ").\n";
+                    break;
+                }
+                std::cout << "\n[VERIFY FAILED] exit=" << v_exit << " (ref=" << v_ref
+                          << ") — bootstrap not complete yet, continuing...\n";
+                task_tree.init_root("Pass bootstrap verification",
+                                    initial_task.empty() ? "Fix verification failure and retry."
+                                                         : initial_task);
+                save_task_tree(task_tree, task_file);
+                turn_input = feedback.str() +
+                             "[VERIFY FAILED] exit_code=" + std::to_string(v_exit) +
+                             " (output saved in " + v_ref + ").\n"
+                             "You MUST NOT stop until the verification command succeeds with exit_code=0. "
+                             "Inspect the failure, fix compiler.cpp / compiler.cm, and continue.";
+                continue;
+            }
             std::cout << "\n[All tasks completed!]\n";
             std::cout << "Enter next instruction (or empty line to exit): " << std::flush;
             std::string next_user;
