@@ -37,6 +37,8 @@ void print_usage(const char* prog) {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
     std::string model_path;
     std::string host = "127.0.0.1";
     int         port = 8080;

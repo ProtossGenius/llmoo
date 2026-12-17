@@ -641,21 +641,37 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
                                            ? body["model"].as_string()
                                            : ctx.model_id;
 
+        std::printf("\n[llmoo/resp] START id=%s stream=%s prompt_bytes=%zu max_new=%d\n",
+                    resp_id.c_str(), stream ? "true" : "false", prompt.size(), opts.max_new_tokens);
+        std::fflush(stdout);
+
         if (!stream) {
             std::string raw_text;
             GenerateStats stats;
+            std::printf("[llmoo/resp] DECODE(%s) >>>\n", resp_id.c_str());
             {
                 std::lock_guard<std::mutex> lk(ctx.mu);
                 stats = ctx.model.generate_stream(
                     String(prompt), opts,
                     [&](const std::string& delta, int32_t) -> bool {
                         raw_text += delta;
+                        std::fwrite(delta.data(), 1, delta.size(), stdout);
+                        std::fflush(stdout);
                         return true;
                     });
             }
             std::string clean_text;
             std::vector<ParsedToolCall> calls;
             parse_qwen_tool_calls(raw_text, clean_text, calls);
+            const double dec_tps = (stats.decode_ms > 0.0) ? (stats.completion_tokens * 1000.0 / stats.decode_ms) : 0.0;
+            std::printf("\n<<< [llmoo/resp] DONE id=%s prompt_tok=%d gen_tok=%d prefill_ms=%.1f decode_ms=%.1f decode_tps=%.2f finish=%s tool_calls=%zu\n",
+                        resp_id.c_str(), stats.prompt_tokens, stats.completion_tokens,
+                        stats.prefill_ms, stats.decode_ms, dec_tps, stats.finish_reason.c_str(), calls.size());
+            for (size_t i = 0; i < calls.size(); ++i) {
+                std::printf("[llmoo/resp]   tool_call[%zu]: id=%s name=%s args_bytes=%zu\n",
+                            i, calls[i].id.c_str(), calls[i].name.c_str(), calls[i].arguments_json.size());
+            }
+            std::fflush(stdout);
             res.set_content(build_responses_json(resp_id, created, model_name, clean_text, calls, stats),
                             "application/json");
             return;
@@ -714,13 +730,26 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
                 std::string streamed_text;
                 std::string utf8_pending;
                 GenerateStats stats;
+                auto last_sse_ping = std::chrono::steady_clock::now();
+                std::printf("[llmoo/resp] DECODE(%s) >>>\n", resp_id.c_str());
+                std::fflush(stdout);
                 {
                     std::lock_guard<std::mutex> lk(ctx.mu);
                     stats = ctx.model.generate_stream(
                         String(prompt), opts,
                         [&](const std::string& delta, int32_t) -> bool {
                             raw_text += delta;
+                            std::fwrite(delta.data(), 1, delta.size(), stdout);
+                            std::fflush(stdout);
                             if (raw_text.find("<tool_call>") != std::string::npos) {
+                                // 缓冲工具调用期间定期发送 SSE 心跳，防止客户端长时间收不到数据而断连
+                                auto now = std::chrono::steady_clock::now();
+                                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_sse_ping).count() >= 2000) {
+                                    last_sse_ping = now;
+                                    if (!sink.is_writable()) return false;
+                                    const char ping[] = ": keepalive\n\n";
+                                    if (!sink.write(ping, sizeof(ping) - 1)) return false;
+                                }
                                 return true; // Defer tool_call XML until complete
                             }
                             utf8_pending += delta;
@@ -739,6 +768,7 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
                                 if (!send_event("response.content_part.added", op.str())) return false;
                             }
                             streamed_text += safe_delta;
+                            last_sse_ping = std::chrono::steady_clock::now();
                             std::ostringstream od;
                             od << "{\"type\":\"response.output_text.delta\",\"item_id\":" << json_quote(msg_item_id)
                                << ",\"output_index\":0,\"content_index\":0,\"delta\":" << json_quote(safe_delta) << "}";
@@ -749,6 +779,15 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
                 std::string clean_text;
                 std::vector<ParsedToolCall> calls;
                 parse_qwen_tool_calls(raw_text, clean_text, calls);
+                const double dec_tps = (stats.decode_ms > 0.0) ? (stats.completion_tokens * 1000.0 / stats.decode_ms) : 0.0;
+                std::printf("\n<<< [llmoo/resp] DONE id=%s prompt_tok=%d gen_tok=%d prefill_ms=%.1f decode_ms=%.1f decode_tps=%.2f finish=%s tool_calls=%zu\n",
+                            resp_id.c_str(), stats.prompt_tokens, stats.completion_tokens,
+                            stats.prefill_ms, stats.decode_ms, dec_tps, stats.finish_reason.c_str(), calls.size());
+                for (size_t i = 0; i < calls.size(); ++i) {
+                    std::printf("[llmoo/resp]   tool_call[%zu]: id=%s name=%s args_bytes=%zu\n",
+                                i, calls[i].id.c_str(), calls[i].name.c_str(), calls[i].arguments_json.size());
+                }
+                std::fflush(stdout);
                 int next_idx = 0;
 
                 if (msg_opened) {
