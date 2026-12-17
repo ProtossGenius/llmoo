@@ -123,7 +123,14 @@ elif [[ "$BACKEND" == "omlx" ]]; then
     cp "${HOME}/.omlx/settings.json" "$OMLX_BAK"
     API_KEY="$(python3 -c '
 import json, os
-d = json.load(open(os.path.expanduser("~/.omlx/settings.json")))
+p = os.path.expanduser("~/.omlx/settings.json")
+with open(p) as f:
+    d = json.load(f)
+# 临时将 oMLX 上下文与单次最大输出放开到 256K (262144)，退出时自动还原
+d.setdefault("sampling", {})["max_context_window"] = 262144
+d["sampling"]["max_tokens"] = 262144
+with open(p, "w") as f:
+    json.dump(d, f, indent=2, ensure_ascii=False)
 a = d.get("auth") or {}
 print(a.get("api_key") or a.get("key") or "local-dummy-key")
 ' 2>/dev/null || echo "local-dummy-key")"

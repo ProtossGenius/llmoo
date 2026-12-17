@@ -21,8 +21,9 @@ struct EditBlock {
     BlockType                type = BlockType::DESC;
     std::string              text;          // DESC / EXEC / CONTENT
     std::string              file;          // REPLACE / CREATE / READ
-    std::string              search;        // REPLACE
-    std::string              to;            // REPLACE
+    std::string              search;        // REPLACE / REPLACE_ALL
+    std::string              to;            // REPLACE / REPLACE_ALL
+    bool                     replace_all = false; // false = replace_one (unique match), true = replace_all
     int                      line_start = 0; // READ (1-based, 0 means full file)
     int                      line_end   = 0; // READ (1-based inclusive)
     std::string              ref;           // DROP

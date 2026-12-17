@@ -84,6 +84,7 @@ const std::vector<std::string>& Protocol::top_level_open_tags() {
     static const std::vector<std::string> kTags = {
         "<@@DESC>",
         "<@@REPLACE>",
+        "<@@REPLACE_ALL>",
         "<@@CREATE>",
         "<@@READ>",
         "<@@DROP>",
@@ -112,7 +113,8 @@ std::string Protocol::system_protocol_prompt() {
         "2. <@@READ><@@FILE>path</@@FILE>[<@@LINES>start-end</@@LINES>]</@@READ>\n"
         "3. <@@DROP><@@REF>context_ref_id</@@REF></@@DROP>\n"
         "4. <@@CREATE><@@FILE>path</@@FILE><@@CONTENT>\nfile content\n</@@CONTENT></@@CREATE>\n"
-        "5. <@@REPLACE><@@FILE>path</@@FILE><@@SEARCH>\nexact original snippet\n</@@SEARCH><@@TO>\nreplacement snippet\n</@@TO></@@REPLACE>\n"
+        "5. <@@REPLACE><@@FILE>path</@@FILE><@@SEARCH>\nexact unique original snippet\n</@@SEARCH><@@TO>\nreplacement snippet\n</@@TO></@@REPLACE>  (replace_one: fails if 0 or >1 matches)\n"
+        "5b. <@@REPLACE_ALL><@@FILE>path</@@FILE><@@SEARCH>\nexact original snippet\n</@@SEARCH><@@TO>\nreplacement snippet\n</@@TO></@@REPLACE_ALL>  (replace_all: replaces all matches)\n"
         "6. <@@TASK><@@OP>add|done|update|fail</@@OP><@@ID>id</@@ID><@@PARENT>parent_id</@@PARENT>[<@@TITLE>title</@@TITLE>]<@@DESC>details</@@DESC></@@TASK>\n"
         "7. <@@EXEC>shell command</@@EXEC>\n"
         "8. <@@SELECT><@@QUESTION>question</@@QUESTION><@@OPT>opt1</@@OPT><@@OPT>opt2</@@OPT></@@SELECT>\n"
@@ -202,19 +204,20 @@ bool Protocol::parse(const std::string&      raw_output,
             }
             blk.file = trim_copy(file);
             blk.text = strip_edge_newline(content);
-        } else if (tag == "REPLACE") {
-            blk.type = BlockType::REPLACE;
+        } else if (tag == "REPLACE" || tag == "REPLACE_ALL") {
+            blk.type        = BlockType::REPLACE;
+            blk.replace_all = (tag == "REPLACE_ALL");
             std::string file, search, to;
             if (!extract_subtag(body, "FILE", file) || trim_copy(file).empty()) {
-                if (out_error) *out_error = "<@@REPLACE> requires non-empty <@@FILE>";
+                if (out_error) *out_error = "<@@" + tag + "> requires non-empty <@@FILE>";
                 return false;
             }
             if (!extract_subtag(body, "SEARCH", search)) {
-                if (out_error) *out_error = "<@@REPLACE> requires <@@SEARCH>";
+                if (out_error) *out_error = "<@@" + tag + "> requires <@@SEARCH>";
                 return false;
             }
             if (!extract_subtag(body, "TO", to)) {
-                if (out_error) *out_error = "<@@REPLACE> requires <@@TO>";
+                if (out_error) *out_error = "<@@" + tag + "> requires <@@TO>";
                 return false;
             }
             blk.file   = trim_copy(file);

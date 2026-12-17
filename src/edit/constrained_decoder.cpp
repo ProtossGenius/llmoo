@@ -569,7 +569,7 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
         std::vector<std::string> top_cands;
         for (const auto& t : Protocol::top_level_open_tags()) {
             if (t == "<@@DROP>" && ctx.loaded_refs.empty()) continue;
-            if ((t == "<@@READ>" || t == "<@@REPLACE>") && ctx.workspace_files.empty()) continue;
+            if ((t == "<@@READ>" || t == "<@@REPLACE>" || t == "<@@REPLACE_ALL>") && ctx.workspace_files.empty()) continue;
             top_cands.push_back(t);
             top_cands.push_back("\n" + t);
         }
@@ -598,6 +598,7 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
     }
     std::vector<int32_t>   create_tokens;
     int                    cur_draft_len = std::clamp(opts.max_draft_tokens / 8, 2, 6);
+    bool                   cur_replace_all = false;
 
     auto emit_token_text = [&](int32_t tid) {
         std::string piece = model_.decode_token(tid);
@@ -688,7 +689,8 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
                 out_ff_literal = "<@@REF>";
                 active_trie = (!ref_trie.empty()) ? &ref_trie : nullptr;
                 trie_node = 0;
-            } else if (tag == "<@@REPLACE>") {
+            } else if (tag == "<@@REPLACE>" || tag == "<@@REPLACE_ALL>") {
+                cur_replace_all = (tag == "<@@REPLACE_ALL>");
                 state = FsmState::IN_REPLACE_FILE;
                 out_ff_literal = "<@@FILE>";
                 active_trie = (!file_trie.empty()) ? &file_trie : nullptr;
@@ -920,7 +922,8 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
             if (state == FsmState::IN_REPLACE_TO && ends_with(out_text, "</@@TO>")) {
                 completed_blocks += 1;
                 enter_top_level();
-                if (!run_fast_forward_str("</@@REPLACE>\n", /*need_logits_after=*/opts.enable_fsm)) break;
+                const char* close_rep = cur_replace_all ? "</@@REPLACE_ALL>\n" : "</@@REPLACE>\n";
+                if (!run_fast_forward_str(close_rep, /*need_logits_after=*/opts.enable_fsm)) break;
                 continue;
             }
             continue;
@@ -1001,7 +1004,7 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
             } else if (state == FsmState::IN_REPLACE_TO && ends_with_trimmed(out_text, "</@@TO>")) {
                 completed_blocks += 1;
                 enter_top_level();
-                pending_ff = "</@@REPLACE>\n";
+                pending_ff = cur_replace_all ? "</@@REPLACE_ALL>\n" : "</@@REPLACE>\n";
             } else if (state == FsmState::IN_TASK_BODY) {
                 if (ends_with(out_text, "<@@PARENT>") && opts.enable_fsm && !parent_trie.empty()) {
                     state = FsmState::IN_TASK_PARENT;

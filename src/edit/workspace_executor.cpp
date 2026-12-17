@@ -127,28 +127,61 @@ bool WorkspaceExecutor::create_file(const std::string& path,
 bool WorkspaceExecutor::replace_in_file(const std::string& path,
                                         const std::string& search,
                                         const std::string& to,
-                                        std::string*       out_error) const {
+                                        std::string*       out_error,
+                                        bool               replace_all) const {
     std::string resolved;
     if (!is_writable_path(path, resolved, out_error)) return false;
 
     std::string content;
     if (!read_full_file(resolved, content, out_error)) return false;
 
-    if (search.empty()) {
-        if (out_error) *out_error = "<@@SEARCH> snippet cannot be empty";
+    auto is_blank = [](const std::string& s) {
+        for (unsigned char c : s) {
+            if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return false;
+        }
+        return true;
+    };
+    if (is_blank(search)) {
+        if (out_error) *out_error = path + " 替换失败，原因是 search 为空";
         return false;
     }
     size_t pos = content.find(search);
     if (pos == std::string::npos) {
-        if (out_error) *out_error = "<@@SEARCH> snippet not found in " + path;
+        if (out_error) {
+            *out_error = path + " 替换失败（" + (replace_all ? "replace_all" : "replace_one") +
+                         "），未找到匹配的 <@@SEARCH> 片段";
+        }
         return false;
     }
-    if (content.find(search, pos + 1) != std::string::npos) {
-        if (out_error) *out_error = "<@@SEARCH> snippet matched multiple locations in " + path;
-        return false;
+    std::string updated;
+    if (!replace_all) {
+        size_t next_pos = content.find(search, pos + 1);
+        if (next_pos != std::string::npos) {
+            size_t count = 1;
+            size_t scan  = next_pos;
+            while (scan != std::string::npos) {
+                ++count;
+                scan = content.find(search, scan + 1);
+            }
+            if (out_error) {
+                *out_error = path + " 替换失败（replace_one），<@@SEARCH> 命中了 " +
+                             std::to_string(count) +
+                             " 处（必须唯一命中）；请补充更多上下文确保唯一匹配，或改用 <@@REPLACE_ALL>";
+            }
+            return false;
+        }
+        updated = content.substr(0, pos) + to + content.substr(pos + search.size());
+    } else {
+        updated.reserve(content.size());
+        size_t cur = 0;
+        while (pos != std::string::npos) {
+            updated.append(content, cur, pos - cur);
+            updated.append(to);
+            cur = pos + search.size();
+            pos = content.find(search, cur);
+        }
+        updated.append(content, cur, content.size() - cur);
     }
-
-    std::string updated = content.substr(0, pos) + to + content.substr(pos + search.size());
     std::ofstream ofs(resolved, std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) {
         if (out_error) *out_error = "Failed to write updated file: " + resolved;

@@ -184,11 +184,18 @@ std::string format_responses_prompt(const JsonValue& body) {
                                              : serialize_json_value(item["arguments"]);
                 out += "<|im_start|>assistant\n<tool_call>\n{\"name\":" + json_quote(name) +
                        ",\"arguments\":" + (args.empty() ? "{}" : args) + "}\n</tool_call><|im_end|>\n";
-            } else if (type == "function_call_output") {
+            } else if (type == "function_call_output" || type == "custom_tool_call_output") {
                 const std::string output = item["output"].is_string()
                                                ? item["output"].as_string()
                                                : serialize_json_value(item["output"]);
                 out += "<|im_start|>user\n<tool_response>\n" + output + "\n</tool_response><|im_end|>\n";
+            } else if (type == "custom_tool_call") {
+                const std::string name = item["name"].as_string();
+                const std::string inp  = item["input"].is_string()
+                                             ? item["input"].as_string()
+                                             : serialize_json_value(item["input"]);
+                out += "<|im_start|>assistant\n<tool_call>\n{\"name\":" + json_quote(name) +
+                       ",\"arguments\":{\"input\":" + json_quote(inp) + "}}\n</tool_call><|im_end|>\n";
             } else if (type == "reasoning") {
                 continue;
             } else {
@@ -224,6 +231,8 @@ void parse_qwen_tool_calls(const std::string& raw,
             break;
         }
         std::string payload = raw.substr(o + kOpen.size(), c - (o + kOpen.size()));
+        bool parsed_ok = false;
+        // 1) JSON format: {"name": "...", "arguments": {...}}
         try {
             JsonValue j = JsonValue::parse(payload);
             if (j.is_object() && j["name"].is_string() && !j["name"].as_string().empty()) {
@@ -238,8 +247,65 @@ void parse_qwen_tool_calls(const std::string& raw,
                     tc.arguments_json = "{}";
                 }
                 out_calls.push_back(std::move(tc));
+                parsed_ok = true;
             }
         } catch (...) {
+        }
+        // 2) Qwen3.5/Qwen4 native XML format: <function=NAME><parameter=KEY>VAL</parameter></function>
+        if (!parsed_ok) {
+            size_t fn_pos = payload.find("<function=");
+            if (fn_pos != std::string::npos) {
+                size_t fn_gt = payload.find('>', fn_pos + 10);
+                if (fn_gt != std::string::npos) {
+                    std::string fn_name = payload.substr(fn_pos + 10, fn_gt - (fn_pos + 10));
+                    while (!fn_name.empty() && (fn_name.back() == ' ' || fn_name.back() == '\r' || fn_name.back() == '\n')) fn_name.pop_back();
+                    size_t fn_end = payload.find("</function>", fn_gt + 1);
+                    std::string fn_body = (fn_end != std::string::npos)
+                                              ? payload.substr(fn_gt + 1, fn_end - (fn_gt + 1))
+                                              : payload.substr(fn_gt + 1);
+                    std::ostringstream args_os;
+                    args_os << "{";
+                    bool first_p = true;
+                    size_t pcur = 0;
+                    while (pcur < fn_body.size()) {
+                        size_t ps = fn_body.find("<parameter=", pcur);
+                        if (ps == std::string::npos) break;
+                        size_t pgt = fn_body.find('>', ps + 11);
+                        if (pgt == std::string::npos) break;
+                        std::string pname = fn_body.substr(ps + 11, pgt - (ps + 11));
+                        size_t pe = fn_body.find("</parameter>", pgt + 1);
+                        if (pe == std::string::npos) break;
+                        std::string pval = fn_body.substr(pgt + 1, pe - (pgt + 1));
+                        if (!pval.empty() && pval.front() == '\n') pval.erase(pval.begin());
+                        if (!pval.empty() && pval.back() == '\n') pval.pop_back();
+                        if (!first_p) args_os << ",";
+                        first_p = false;
+                        args_os << json_quote(pname) << ":";
+                        // Preserve valid JSON literals (bool/number/array/object), otherwise quote as string
+                        bool is_raw_json = false;
+                        if (!pval.empty() && (pval[0] == '[' || pval[0] == '{' || pval == "true" || pval == "false" || pval == "null" ||
+                                              (pval[0] >= '0' && pval[0] <= '9') || pval[0] == '-')) {
+                            try {
+                                (void)JsonValue::parse(pval);
+                                is_raw_json = true;
+                            } catch (...) {}
+                        }
+                        args_os << (is_raw_json ? pval : json_quote(pval));
+                        pcur = pe + 12;
+                    }
+                    args_os << "}";
+                    if (!fn_name.empty()) {
+                        ParsedToolCall tc;
+                        tc.id             = next_request_id("call");
+                        tc.name           = fn_name;
+                        tc.arguments_json = args_os.str();
+                        out_calls.push_back(std::move(tc));
+                        parsed_ok = true;
+                    }
+                }
+            }
+        }
+        if (!parsed_ok) {
             out_text += raw.substr(o, (c + kClose.size()) - o);
         }
         pos = c + kClose.size();
@@ -568,7 +634,7 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
 
         const std::string prompt  = format_responses_prompt(body);
         const bool        stream  = body["stream"].as_bool(false);
-        GenerateOptions   opts    = parse_generate_options(body, 4096);
+        GenerateOptions   opts    = parse_generate_options(body, 65536);
         const std::string resp_id = next_request_id("resp");
         const int64_t     created = unix_timestamp_now();
         const std::string model_name = body["model"].is_string() && !body["model"].as_string().empty()

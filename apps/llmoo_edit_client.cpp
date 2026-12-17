@@ -398,6 +398,15 @@ int main(int argc, char** argv) {
                     break;
                 }
                 case BlockType::CREATE: {
+                    std::filesystem::path target_p = std::filesystem::path(executor.workspace_root()) / blk.file;
+                    std::error_code ec_exist;
+                    if (std::filesystem::exists(target_p, ec_exist) && !ec_exist &&
+                        std::filesystem::file_size(target_p, ec_exist) > 0 && !ec_exist) {
+                        std::string msg = blk.file + " 已存在，禁止重复使用 <@@CREATE> 覆盖；请用 <@@READ> 查看对应区间并用 <@@REPLACE> 精准修改。";
+                        std::cout << "[CREATE SKIPPED] " << msg << "\n";
+                        feedback << "[CREATE ERR] " << msg << "\n";
+                        break;
+                    }
                     if (executor.create_file(blk.file, blk.text, &err)) {
                         feedback << "[CREATE OK] Created " << blk.file << "\n";
                     } else {
@@ -406,9 +415,24 @@ int main(int argc, char** argv) {
                     break;
                 }
                 case BlockType::REPLACE: {
-                    if (executor.replace_in_file(blk.file, blk.search, blk.to, &err)) {
-                        feedback << "[REPLACE OK] Updated " << blk.file << "\n";
+                    bool search_blank = true;
+                    for (unsigned char c : blk.search) {
+                        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+                            search_blank = false;
+                            break;
+                        }
+                    }
+                    if (search_blank) {
+                        std::string msg = blk.file + " 替换失败，原因是 search 为空，已跳过本次替换；请先 <@@READ> 目标文件并填写非空的精确 <@@SEARCH> 原文片段重新生成。";
+                        std::cout << "[REPLACE SKIPPED] " << msg << "\n";
+                        feedback << "[REPLACE ERR] " << msg << "\n";
+                        break;
+                    }
+                    if (executor.replace_in_file(blk.file, blk.search, blk.to, &err, blk.replace_all)) {
+                        feedback << (blk.replace_all ? "[REPLACE_ALL OK] Updated " : "[REPLACE OK] Updated ")
+                                 << blk.file << "\n";
                     } else {
+                        std::cout << "[REPLACE SKIPPED] " << err << "\n";
                         feedback << "[REPLACE ERR] " << err << "\n";
                     }
                     break;

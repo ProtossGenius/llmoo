@@ -30,11 +30,12 @@ public:
                      const std::string& content,
                      std::string*       out_error = nullptr) const;
 
-    // 精确唯一匹配替换（仅限 workspace_root 内）
+    // 精确替换（仅限 workspace_root 内；replace_all=false 时要求唯一命中，0 处或多处命中均报错）
     bool replace_in_file(const std::string& path,
                          const std::string& search,
                          const std::string& to,
-                         std::string*       out_error = nullptr) const;
+                         std::string*       out_error   = nullptr,
+                         bool               replace_all = false) const;
 
     // 在工作区目录内执行 Shell 命令，捕获 stdout + stderr 与退出码
     bool exec_command(const std::string& command,
