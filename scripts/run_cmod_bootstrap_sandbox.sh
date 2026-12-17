@@ -13,13 +13,25 @@ OS_NAME="$(uname -s)"
 ARCH_NAME="$(uname -m)"
 
 USE_SANDBOX=1
+FAST_FILL="${FAST_FILL:-1}"
 if [[ "${NO_SANDBOX:-0}" == "1" || "${NO_BWRAP:-0}" == "1" ]]; then
   USE_SANDBOX=0
 fi
-if [[ "${1:-}" == "--no-sandbox" || "${1:-}" == "--no-bwrap" ]]; then
-  USE_SANDBOX=0
-  shift
-fi
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --no-sandbox|--no-bwrap)
+      USE_SANDBOX=0
+      shift
+      ;;
+    --no-fast-fill)
+      FAST_FILL=0
+      shift
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 
 SANDBOX_DIR="${1:-${REPO_ROOT}/sandbox_cmod_bootstrap}"
 
@@ -29,8 +41,8 @@ if [[ "$OS_NAME" == "Darwin" ]]; then
     DEFAULT_MODEL="${REPO_ROOT}/models/qwen2.5-0.5b-instruct-q8_0.gguf"
   fi
   DEFAULT_CLIENT="${REPO_ROOT}/build_mlx/llmoo_edit_client"
-  MAX_CTX="${MAX_CTX:-8192}"
-  MAX_NEW="${MAX_NEW:-2048}"
+  MAX_CTX="${MAX_CTX:-262144}"
+  MAX_NEW="${MAX_NEW:-16384}"
   PREFILL_CHUNK="${PREFILL_CHUNK:-0}"
   export LLMOO_PLE_SSD_OFFLOAD="${LLMOO_PLE_SSD_OFFLOAD:-0}"
 else
@@ -108,6 +120,9 @@ CLIENT_ARGS=(
   --verify-cmd "$VERIFY_CMD"
   --task "$BOOTSTRAP_TASK"
 )
+if [[ "$FAST_FILL" == "0" ]]; then
+  CLIENT_ARGS+=(--no-ff --no-spec)
+fi
 
 if [[ "$USE_SANDBOX" == "1" && "$OS_NAME" == "Darwin" ]]; then
   if ! command -v sandbox-exec >/dev/null 2>&1; then

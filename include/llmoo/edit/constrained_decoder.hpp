@@ -185,6 +185,7 @@ struct EditSpeedStats {
 
 struct EditDecoderOptions {
     int      max_new_tokens     = 1024;
+    int      max_ctx            = 0;   // >0 时严格保护 n_past < max_ctx，防止 KV 越界
     int      max_draft_tokens   = 32;
     int      prefill_chunk_size = 256; // 0 = 不分块整段 Prefill（macOS/大显存推荐）
     float    temperature        = 0.0f;

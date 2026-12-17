@@ -108,12 +108,17 @@ int main(int argc, char** argv) {
     std::string        initial_task;
     std::string        task_file;
     std::string        verify_cmd;
+#ifdef __APPLE__
+    int                max_ctx   = 262144;
+#else
     int                max_ctx   = 8192;
+#endif
     int                max_turns = 0;
     bool               auto_exec = false;
     EditDecoderOptions dec_opts;
 #ifdef __APPLE__
     dec_opts.prefill_chunk_size = 0;
+    dec_opts.max_new_tokens     = 16384;
 #else
     dec_opts.prefill_chunk_size = 256;
 #endif
@@ -122,7 +127,6 @@ int main(int argc, char** argv) {
     dec_opts.top_k              = 40;
     dec_opts.repetition_penalty = 1.15f;
     dec_opts.repeat_last_n      = 64;
-    dec_opts.temperature        = 0.6f;
     dec_opts.top_p              = 0.9f;
     dec_opts.top_k              = 40;
     dec_opts.repetition_penalty = 1.15f;
@@ -219,8 +223,47 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[llmoo_edit_client] Failed to initialize model: %s\n", model_path.c_str());
         return 1;
     }
-    std::printf("[llmoo_edit_client] Backend: %s | Workspace: %s | auto_exec=%s\n",
-                model.backend_name(), executor.workspace_root().c_str(), auto_exec ? "ON" : "OFF");
+    dec_opts.max_ctx = max_ctx;
+    std::printf("[llmoo_edit_client] Backend: %s | Workspace: %s | auto_exec=%s | fast_fill=%s\n",
+                model.backend_name(), executor.workspace_root().c_str(),
+                auto_exec ? "ON" : "OFF",
+                (dec_opts.enable_fast_fwd || dec_opts.enable_spec_edit) ? "ON" : "OFF");
+
+    auto build_workspace_summary = [&]() -> std::string {
+        auto files = executor.list_files();
+        if (files.empty()) return "(no files yet)\n";
+        std::ostringstream oss;
+        for (const auto& f : files) {
+            if (f == ".llmoo_tasks.json" || f == "session.log" || f == "run.log" ||
+                (f.size() >= 4 && f.ends_with(".log"))) continue;
+            std::filesystem::path full = std::filesystem::path(executor.workspace_root()) / f;
+            std::error_code ec;
+            auto fsz = std::filesystem::file_size(full, ec);
+            oss << "- " << f << " (" << (ec ? 0 : fsz) << " bytes";
+            const bool is_text = (f.size() >= 4 && (f.ends_with(".cpp") || f.ends_with(".hpp") ||
+                                                    f.ends_with(".txt") || f.ends_with(".md"))) ||
+                                 (f.size() >= 3 && (f.ends_with(".cm") || f.ends_with(".sh"))) ||
+                                 (f.size() >= 2 && (f.ends_with(".c") || f.ends_with(".h") || f.ends_with(".s")));
+            if (is_text && !ec && fsz < 512 * 1024) {
+                std::string content;
+                if (executor.read_full_file(f, content)) {
+                    size_t lines = 0;
+                    for (char ch : content) if (ch == '\n') ++lines;
+                    if (!content.empty() && content.back() != '\n') ++lines;
+                    oss << ", " << lines << " lines";
+                    auto secs = ContextManager::scan_sections(content);
+                    if (!secs.empty()) {
+                        oss << ", sections:";
+                        for (const auto& s : secs) {
+                            oss << " [" << s.name << ":" << s.start_line << "-" << s.end_line << "]";
+                        }
+                    }
+                }
+            }
+            oss << ")\n";
+        }
+        return oss.str();
+    };
 
     LlmooEditModelAdapter  adapter(model);
     ConstrainedEditDecoder decoder(adapter);
@@ -257,14 +300,24 @@ int main(int argc, char** argv) {
     while (max_turns <= 0 || turn < max_turns) {
         ++turn;
         std::printf("\n==================== TURN %d ====================\n", turn);
-        std::string prompt = context.build_prompt(task_tree, turn_input);
+        const size_t ctx_char_budget = static_cast<size_t>(std::max(1024, max_ctx - dec_opts.max_new_tokens)) * 2;
+        size_t pruned = context.prune_for_budget(ctx_char_budget);
+        if (pruned > 0) {
+            std::printf("[Context] Auto-pruned %zu old chunk(s) to stay within max_ctx=%d\n", pruned, max_ctx);
+        }
+        std::string ws_summary = build_workspace_summary();
+        std::string prompt = context.build_prompt(task_tree, turn_input, ws_summary);
         const std::string arch_name = model.config().arch.c_str();
         if (arch_name.rfind("qwen", 0) == 0) {
             prompt = "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n";
         }
 
         EditConstraintsContext cctx;
-        cctx.workspace_files = executor.list_files();
+        for (const auto& f : executor.list_files()) {
+            if (f == ".llmoo_tasks.json" || f == "session.log" || f == "run.log" ||
+                (f.size() >= 4 && f.ends_with(".log"))) continue;
+            cctx.workspace_files.push_back(f);
+        }
         cctx.loaded_refs     = context.loaded_refs();
         cctx.task_ids        = task_tree.all_ids();
         cctx.file_loader     = [&](const std::string& p, std::string& content) {
@@ -280,6 +333,12 @@ int main(int argc, char** argv) {
             });
         std::cout << "\n";
         if (!ok) {
+            if (context.prune_for_budget(1024) > 0) {
+                std::fprintf(stderr, "[llmoo_edit_client] Prompt exceeded max_ctx=%d on turn %d; pruned context and retrying.\n",
+                             max_ctx, turn);
+                turn_input = "Previous prompt exceeded context limit; old chunks were pruned. Continue concisely using <@@READ> on needed sections and <@@REPLACE>.";
+                continue;
+            }
             std::fprintf(stderr, "[llmoo_edit_client] Generation failed on turn %d\n", turn);
             break;
         }

@@ -153,6 +153,31 @@ bool ContextManager::drop_chunk(const std::string& ref_id, std::string* out_erro
     return true;
 }
 
+size_t ContextManager::prune_for_budget(size_t max_chars) {
+    size_t total = 0;
+    for (const auto& c : chunks_) total += c.content.size() + c.ref_id.size() + 16;
+    size_t dropped = 0;
+    while (total > max_chars && chunks_.size() > 1) {
+        // 优先淘汰最旧的 exec 块（尽量保留最新 2 个 exec 块），再淘汰最旧的 file 块
+        size_t exec_count = 0;
+        for (const auto& c : chunks_) {
+            if (c.kind == "exec") ++exec_count;
+        }
+        auto victim = chunks_.end();
+        if (exec_count > 2) {
+            victim = std::find_if(chunks_.begin(), chunks_.end(),
+                                  [](const ContextChunk& c) { return c.kind == "exec"; });
+        }
+        if (victim == chunks_.end()) {
+            victim = chunks_.begin();
+        }
+        total -= (victim->content.size() + victim->ref_id.size() + 16);
+        chunks_.erase(victim);
+        ++dropped;
+    }
+    return dropped;
+}
+
 std::vector<std::string> ContextManager::loaded_refs() const {
     std::vector<std::string> refs;
     refs.reserve(chunks_.size());
@@ -163,7 +188,8 @@ std::vector<std::string> ContextManager::loaded_refs() const {
 }
 
 std::string ContextManager::build_prompt(const TaskTree&    task_tree,
-                                         const std::string& turn_input) const {
+                                         const std::string& turn_input,
+                                         const std::string& workspace_summary) const {
     std::ostringstream oss;
     // Layer 1: 固定系统协议
     oss << "=== SYSTEM PROTOCOL ===\n"
@@ -181,6 +207,11 @@ std::string ContextManager::build_prompt(const TaskTree&    task_tree,
         }
     }
     oss << "\n";
+
+    if (!workspace_summary.empty()) {
+        oss << "=== WORKSPACE FILES (already on disk; use <@@READ> + <@@REPLACE> to edit instead of recreating) ===\n"
+            << workspace_summary << "\n";
+    }
 
     // Layer 3: 常驻任务树（强制常驻不可删）
     oss << task_tree.render_for_prompt() << "\n";

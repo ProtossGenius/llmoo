@@ -389,6 +389,9 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
 
     std::vector<int32_t> prompt_tokens = model_.encode(prompt);
     if (prompt_tokens.empty()) return false;
+    if (opts.max_ctx > 0 && static_cast<int>(prompt_tokens.size()) >= opts.max_ctx - 8) {
+        return false;
+    }
     out_stats.prompt_tokens = static_cast<int>(prompt_tokens.size());
 
     // 1. 计算跨轮次公共前缀，复用 Layer 1 / Layer 2 KV Cache（循环状态模型安全回退全量重算）
@@ -752,6 +755,9 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
     auto td0 = std::chrono::steady_clock::now();
 
     while (out_stats.generated_tokens < opts.max_new_tokens) {
+        if (opts.max_ctx > 0 && n_past + 1 >= opts.max_ctx) {
+            break;
+        }
         const bool allow_stop = (state == FsmState::TOP_LEVEL && trie_node == 0 && completed_blocks > 0);
 
         // 3a. 仅当不存在 EOS 分支且 Trie 存在唯一确定性路径时，才执行 Fast-Forward
@@ -814,11 +820,11 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
         }
 
         // 3c. 自适应窗口批量投机验证路径：
-        //     - <@@SEARCH> 原文滑窗投机（精确拷贝，始终可用）
-        //     - <@@TO> / <@@CONTENT> 在贪心模式下启用批量验证
+        //     - <@@SEARCH> 原文滑窗投机与 <@@TO> 原文 Diff 投机（复用未改动代码行，始终可用）
+        //     - <@@CONTENT> 在贪心模式下启用 3-gram Prompt Lookup 批量验证
         std::vector<int32_t> draft;
         const bool in_search_spec = opts.enable_spec_edit && state == FsmState::IN_REPLACE_SEARCH && !search_spec.empty();
-        const bool in_diff_spec   = opts.enable_spec_edit && !use_sampling && state == FsmState::IN_REPLACE_TO && !diff_spec.empty();
+        const bool in_diff_spec   = opts.enable_spec_edit && state == FsmState::IN_REPLACE_TO && !diff_spec.empty();
         const bool in_prompt_spec = opts.enable_spec_edit && !use_sampling && state == FsmState::IN_CREATE_CONTENT && !prompt_spec.empty();
 
         if (in_search_spec) {
@@ -836,7 +842,10 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
         }
 
         if (!draft.empty()) {
-            const int rem = opts.max_new_tokens - out_stats.generated_tokens - 1;
+            int rem = opts.max_new_tokens - out_stats.generated_tokens - 1;
+            if (opts.max_ctx > 0) {
+                rem = std::min(rem, opts.max_ctx - n_past - 2);
+            }
             if (rem <= 0) {
                 draft.clear();
             } else if (static_cast<int>(draft.size()) > rem) {

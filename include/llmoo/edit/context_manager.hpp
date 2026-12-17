@@ -43,6 +43,9 @@ public:
     // 卸载 Layer 2 指定上下文块（拒绝删除 Layer 1 与 Layer 3）
     bool drop_chunk(const std::string& ref_id, std::string* out_error = nullptr);
 
+    // 按字符预算自动淘汰最旧的 exec/file 块（保留最近 exec 结果），防止上下文突破 max_ctx
+    size_t prune_for_budget(size_t max_chars);
+
     // 返回所有可卸载的 Layer 2 ref_id（供 <@@DROP><@@REF> Trie 使用）
     std::vector<std::string> loaded_refs() const;
 
@@ -50,9 +53,10 @@ public:
     static std::vector<SectionInfo> scan_sections(const std::string& file_content);
 
     // 严格按 4 层稳定性组装 Prompt：
-    // [1. 固定系统协议] -> [2. 常驻文件/片段区] -> [3. 常驻任务树] -> [4. 本轮指令/用户选择]
+    // [1. 固定系统协议] -> [2. 常驻文件/片段区] -> [工作区目录索引] -> [3. 常驻任务树] -> [4. 本轮指令/用户选择]
     std::string build_prompt(const TaskTree&    task_tree,
-                             const std::string& turn_input) const;
+                             const std::string& turn_input,
+                             const std::string& workspace_summary = "") const;
 
     const std::vector<ContextChunk>& chunks() const noexcept { return chunks_; }
 
