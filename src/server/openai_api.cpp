@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace llmoo {
@@ -89,6 +90,8 @@ struct ParsedToolCall {
     std::string id;
     std::string name;
     std::string arguments_json;
+    bool        is_custom = false;
+    std::string custom_input;
 };
 
 std::string serialize_json_value(const JsonValue& v) {
@@ -125,19 +128,85 @@ std::string serialize_json_value(const JsonValue& v) {
     return "null";
 }
 
-std::string format_tools_system_block(const JsonValue& tools) {
+std::string resolve_reasoning_effort(const JsonValue& body) {
+    std::string effort;
+    if (body["reasoning"].is_object() && body["reasoning"]["effort"].is_string()) {
+        effort = body["reasoning"]["effort"].as_string();
+    } else if (body["reasoning_effort"].is_string()) {
+        effort = body["reasoning_effort"].as_string();
+    }
+    if (effort == "none" || effort == "off" || effort == "minimal") return "off";
+    if (effort == "low") return "low";
+    if (effort == "medium" || effort == "high") return "high";
+    if (effort == "xhigh") return "xhigh";
+    // 默认按 off 处理（未显式开启 reasoning 时避免贪心解码陷入长 <think> 死循环）
+    return "off";
+}
+
+std::string format_qwen4_tool_call_xml(const std::string& name, const std::string& args_json) {
+    std::ostringstream os;
+    os << "<tool_call>\n<function=" << name << ">\n";
+    try {
+        JsonValue j = JsonValue::parse(args_json);
+        if (j.is_object()) {
+            for (const auto& kv : j.as_object()) {
+                os << "<parameter=" << kv.first << ">\n";
+                if (kv.second.is_string()) {
+                    os << kv.second.as_string();
+                } else {
+                    os << serialize_json_value(kv.second);
+                }
+                os << "\n</parameter>\n";
+            }
+        }
+    } catch (...) {
+        if (!args_json.empty()) {
+            os << "<parameter=input>\n" << args_json << "\n</parameter>\n";
+        }
+    }
+    os << "</function>\n</tool_call>";
+    return os.str();
+}
+
+std::string format_tools_system_block(const JsonValue& tools, std::unordered_set<std::string>& out_custom_tools) {
+    out_custom_tools.clear();
     if (!tools.is_array() || tools.as_array().empty()) return {};
     std::ostringstream os;
-    os << "\n# Tools\n\nYou may call one or more functions to assist with the user query.\n"
+    os << "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
        << "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
     for (const auto& t : tools.as_array()) {
         if (!t.is_object()) continue;
-        os << serialize_json_value(t) << "\n";
+        const std::string ttype = t["type"].as_string();
+        if (ttype == "custom") {
+            const std::string tname = t["name"].as_string();
+            if (!tname.empty()) out_custom_tools.insert(tname);
+            const std::string tdesc = t["description"].as_string();
+            os << "{\"type\":\"function\",\"function\":{\"name\":" << json_quote(tname)
+               << ",\"description\":" << json_quote(tdesc)
+               << ",\"parameters\":{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\",\"description\":\"Raw freeform input payload for this tool\"}},\"required\":[\"input\"]}}}\n";
+        } else if (ttype == "function" && t.contains("function")) {
+            os << serialize_json_value(t) << "\n";
+        } else if (ttype == "function") {
+            // OpenAI Responses API 扁平格式: {"type":"function","name":...,"description":...,"parameters":...}
+            os << "{\"type\":\"function\",\"function\":{\"name\":" << json_quote(t["name"].as_string())
+               << ",\"description\":" << json_quote(t["description"].as_string());
+            if (t.contains("parameters")) {
+                os << ",\"parameters\":" << serialize_json_value(t["parameters"]);
+            }
+            os << "}}\n";
+        } else {
+            os << serialize_json_value(t) << "\n";
+        }
     }
     os << "</tools>\n\n"
-       << "For each function call, return a json object with function name and arguments within "
-       << "<tool_call></tool_call> XML tags:\n"
-       << "<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>\n";
+       << "If you choose to call a function, use exactly this format:\n"
+       << "<tool_call>\n"
+       << "<function={function-name}>\n"
+       << "<parameter={parameter-name}>\n"
+       << "{parameter-value}\n"
+       << "</parameter>\n"
+       << "</function>\n"
+       << "</tool_call>";
     return os.str();
 }
 
@@ -157,17 +226,22 @@ std::string extract_response_content(const JsonValue& content) {
     return {};
 }
 
-std::string format_responses_prompt(const JsonValue& body) {
+std::string format_responses_prompt(const JsonValue& body, std::unordered_set<std::string>& out_custom_tools) {
+    const std::string effort = resolve_reasoning_effort(body);
     std::string out;
-    std::string sys_text;
-    if (body["instructions"].is_string() && !body["instructions"].as_string().empty()) {
-        sys_text = body["instructions"].as_string();
-    }
+
+    // 按 Qwen4 encoding_qwen4.py 规范：首条 system 消息承载 reasoning effort 指令与 tools 声明
+    std::string lead_sys = "Reasoning effort is set to " + effort + ".";
     if (body.contains("tools")) {
-        sys_text += format_tools_system_block(body["tools"]);
+        std::string tb = format_tools_system_block(body["tools"], out_custom_tools);
+        if (!tb.empty()) {
+            lead_sys += "\n\n" + tb;
+        }
     }
-    if (!sys_text.empty()) {
-        out += "<|im_start|>system\n" + sys_text + "<|im_end|>\n";
+    out += "<|im_start|>system\n" + lead_sys + "<|im_end|>\n";
+
+    if (body["instructions"].is_string() && !body["instructions"].as_string().empty()) {
+        out += "<|im_start|>system\n" + body["instructions"].as_string() + "<|im_end|>\n";
     }
 
     const auto& input = body["input"];
@@ -182,39 +256,61 @@ std::string format_responses_prompt(const JsonValue& body) {
                 const std::string args = item["arguments"].is_string()
                                              ? item["arguments"].as_string()
                                              : serialize_json_value(item["arguments"]);
-                out += "<|im_start|>assistant\n<tool_call>\n{\"name\":" + json_quote(name) +
-                       ",\"arguments\":" + (args.empty() ? "{}" : args) + "}\n</tool_call><|im_end|>\n";
+                out += "<|im_start|>assistant\n<think></think>" + format_qwen4_tool_call_xml(name, args) + "<|im_end|>\n";
             } else if (type == "function_call_output" || type == "custom_tool_call_output") {
                 const std::string output = item["output"].is_string()
                                                ? item["output"].as_string()
                                                : serialize_json_value(item["output"]);
-                out += "<|im_start|>user\n<tool_response>\n" + output + "\n</tool_response><|im_end|>\n";
+                out += "<|im_start|>tool\n" + output + "\n<|im_end|>\n";
             } else if (type == "custom_tool_call") {
                 const std::string name = item["name"].as_string();
                 const std::string inp  = item["input"].is_string()
                                              ? item["input"].as_string()
                                              : serialize_json_value(item["input"]);
-                out += "<|im_start|>assistant\n<tool_call>\n{\"name\":" + json_quote(name) +
-                       ",\"arguments\":{\"input\":" + json_quote(inp) + "}}\n</tool_call><|im_end|>\n";
+                out += "<|im_start|>assistant\n<think></think><tool_call>\n<function=" + name +
+                       ">\n<parameter=input>\n" + inp + "\n</parameter>\n</function>\n</tool_call><|im_end|>\n";
             } else if (type == "reasoning") {
                 continue;
             } else {
                 std::string role = item["role"].as_string();
                 if (role.empty()) role = "user";
+                if (role == "developer") role = "system";
                 std::string text = extract_response_content(item["content"]);
-                out += "<|im_start|>" + role + "\n" + text + "<|im_end|>\n";
+                if (role == "assistant") {
+                    out += "<|im_start|>assistant\n<think></think>" + text + "<|im_end|>\n";
+                } else {
+                    out += "<|im_start|>" + role + "\n" + text + "<|im_end|>\n";
+                }
             }
         }
     }
-    out += "<|im_start|>assistant\n";
+
+    // 按 encoding_qwen4.py: off 模式预填 <think></think>（无多余换行），否则预填 <think>
+    if (effort == "off") {
+        out += "<|im_start|>assistant\n<think></think>";
+    } else {
+        out += "<|im_start|>assistant\n<think>";
+    }
     return out;
 }
 
-void parse_qwen_tool_calls(const std::string& raw,
-                           std::string&       out_text,
-                           std::vector<ParsedToolCall>& out_calls) {
+void parse_qwen_tool_calls(const std::string&                    raw_in,
+                           const std::unordered_set<std::string>& custom_tools,
+                           std::string&                          out_text,
+                           std::vector<ParsedToolCall>&          out_calls) {
     out_text.clear();
     out_calls.clear();
+    // 剥离模型输出的 <think>...</think> 块（或未带前缀 <think> 但以 </think> 闭合的思考前缀）
+    std::string raw = raw_in;
+    {
+        size_t tc = raw.find("</think>");
+        if (tc != std::string::npos) {
+            size_t to = raw.find("<think>");
+            if (to == std::string::npos || to < tc) {
+                raw = raw.substr(tc + 8);
+            }
+        }
+    }
     static const std::string kOpen  = "<tool_call>";
     static const std::string kClose = "</tool_call>";
     size_t pos = 0;
@@ -310,6 +406,24 @@ void parse_qwen_tool_calls(const std::string& raw,
         }
         pos = c + kClose.size();
     }
+    // 对 type=="custom" 的工具（如 Codex 的 apply_patch），提取原始 freeform input 字符串
+    for (auto& tc : out_calls) {
+        if (custom_tools.count(tc.name) > 0) {
+            tc.is_custom = true;
+            try {
+                JsonValue j = JsonValue::parse(tc.arguments_json);
+                if (j.is_object() && j["input"].is_string()) {
+                    tc.custom_input = j["input"].as_string();
+                } else if (j.is_object() && j.as_object().size() == 1 && j.as_object().begin()->second.is_string()) {
+                    tc.custom_input = j.as_object().begin()->second.as_string();
+                } else {
+                    tc.custom_input = tc.arguments_json;
+                }
+            } catch (...) {
+                tc.custom_input = tc.arguments_json;
+            }
+        }
+    }
     while (!out_text.empty() && (out_text.back() == ' ' || out_text.back() == '\n' || out_text.back() == '\r')) {
         out_text.pop_back();
     }
@@ -339,11 +453,19 @@ std::string build_responses_json(const std::string&                 resp_id,
     for (const auto& tc : calls) {
         if (!first_item) os << ",";
         first_item = false;
-        os << "{\"id\":" << json_quote("fc-" + tc.id)
-           << ",\"type\":\"function_call\",\"status\":\"completed\""
-           << ",\"call_id\":" << json_quote(tc.id)
-           << ",\"name\":" << json_quote(tc.name)
-           << ",\"arguments\":" << json_quote(tc.arguments_json) << "}";
+        if (tc.is_custom) {
+            os << "{\"id\":" << json_quote("ctc-" + tc.id)
+               << ",\"type\":\"custom_tool_call\",\"status\":\"completed\""
+               << ",\"call_id\":" << json_quote(tc.id)
+               << ",\"name\":" << json_quote(tc.name)
+               << ",\"input\":" << json_quote(tc.custom_input) << "}";
+        } else {
+            os << "{\"id\":" << json_quote("fc-" + tc.id)
+               << ",\"type\":\"function_call\",\"status\":\"completed\""
+               << ",\"call_id\":" << json_quote(tc.id)
+               << ",\"name\":" << json_quote(tc.name)
+               << ",\"arguments\":" << json_quote(tc.arguments_json) << "}";
+        }
     }
     os << "],\"usage\":{\"input_tokens\":" << stats.prompt_tokens
        << ",\"output_tokens\":" << stats.completion_tokens
@@ -632,7 +754,8 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
             return;
         }
 
-        const std::string prompt  = format_responses_prompt(body);
+        std::unordered_set<std::string> custom_tools;
+        const std::string prompt  = format_responses_prompt(body, custom_tools);
         const bool        stream  = body["stream"].as_bool(false);
         GenerateOptions   opts    = parse_generate_options(body, 65536);
         const std::string resp_id = next_request_id("resp");
@@ -641,8 +764,9 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
                                            ? body["model"].as_string()
                                            : ctx.model_id;
 
-        std::printf("\n[llmoo/resp] START id=%s stream=%s prompt_bytes=%zu max_new=%d\n",
-                    resp_id.c_str(), stream ? "true" : "false", prompt.size(), opts.max_new_tokens);
+        std::printf("\n[llmoo/resp] START id=%s stream=%s effort=%s custom_tools=%zu prompt_bytes=%zu max_new=%d\n",
+                    resp_id.c_str(), stream ? "true" : "false", resolve_reasoning_effort(body).c_str(),
+                    custom_tools.size(), prompt.size(), opts.max_new_tokens);
         std::fflush(stdout);
 
         if (!stream) {
@@ -662,14 +786,16 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
             }
             std::string clean_text;
             std::vector<ParsedToolCall> calls;
-            parse_qwen_tool_calls(raw_text, clean_text, calls);
+            parse_qwen_tool_calls(raw_text, custom_tools, clean_text, calls);
             const double dec_tps = (stats.decode_ms > 0.0) ? (stats.completion_tokens * 1000.0 / stats.decode_ms) : 0.0;
             std::printf("\n<<< [llmoo/resp] DONE id=%s prompt_tok=%d gen_tok=%d prefill_ms=%.1f decode_ms=%.1f decode_tps=%.2f finish=%s tool_calls=%zu\n",
                         resp_id.c_str(), stats.prompt_tokens, stats.completion_tokens,
                         stats.prefill_ms, stats.decode_ms, dec_tps, stats.finish_reason.c_str(), calls.size());
             for (size_t i = 0; i < calls.size(); ++i) {
-                std::printf("[llmoo/resp]   tool_call[%zu]: id=%s name=%s args_bytes=%zu\n",
-                            i, calls[i].id.c_str(), calls[i].name.c_str(), calls[i].arguments_json.size());
+                std::printf("[llmoo/resp]   tool_call[%zu]: type=%s id=%s name=%s payload_bytes=%zu\n",
+                            i, calls[i].is_custom ? "custom_tool_call" : "function_call",
+                            calls[i].id.c_str(), calls[i].name.c_str(),
+                            calls[i].is_custom ? calls[i].custom_input.size() : calls[i].arguments_json.size());
             }
             std::fflush(stdout);
             res.set_content(build_responses_json(resp_id, created, model_name, clean_text, calls, stats),
@@ -681,7 +807,7 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
         res.set_header("Connection", "keep-alive");
         res.set_chunked_content_provider(
             "text/event-stream",
-            [&ctx, prompt, opts, resp_id, created, model_name](size_t, httplib::DataSink& sink) {
+            [&ctx, prompt, opts, resp_id, created, model_name, custom_tools](size_t, httplib::DataSink& sink) {
                 auto send_event = [&](const char* event_name, const std::string& json_payload) -> bool {
                     if (!sink.is_writable()) return false;
                     std::string frame = std::string("event: ") + event_name + "\ndata: " + json_payload + "\n\n";
@@ -778,14 +904,16 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
 
                 std::string clean_text;
                 std::vector<ParsedToolCall> calls;
-                parse_qwen_tool_calls(raw_text, clean_text, calls);
+                parse_qwen_tool_calls(raw_text, custom_tools, clean_text, calls);
                 const double dec_tps = (stats.decode_ms > 0.0) ? (stats.completion_tokens * 1000.0 / stats.decode_ms) : 0.0;
                 std::printf("\n<<< [llmoo/resp] DONE id=%s prompt_tok=%d gen_tok=%d prefill_ms=%.1f decode_ms=%.1f decode_tps=%.2f finish=%s tool_calls=%zu\n",
                             resp_id.c_str(), stats.prompt_tokens, stats.completion_tokens,
                             stats.prefill_ms, stats.decode_ms, dec_tps, stats.finish_reason.c_str(), calls.size());
                 for (size_t i = 0; i < calls.size(); ++i) {
-                    std::printf("[llmoo/resp]   tool_call[%zu]: id=%s name=%s args_bytes=%zu\n",
-                                i, calls[i].id.c_str(), calls[i].name.c_str(), calls[i].arguments_json.size());
+                    std::printf("[llmoo/resp]   tool_call[%zu]: type=%s id=%s name=%s payload_bytes=%zu\n",
+                                i, calls[i].is_custom ? "custom_tool_call" : "function_call",
+                                calls[i].id.c_str(), calls[i].name.c_str(),
+                                calls[i].is_custom ? calls[i].custom_input.size() : calls[i].arguments_json.size());
                 }
                 std::fflush(stdout);
                 int next_idx = 0;
@@ -813,28 +941,53 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
                 }
 
                 for (const auto& tc : calls) {
-                    const std::string fc_id = "fc-" + tc.id;
-                    std::ostringstream oa;
-                    oa << "{\"type\":\"response.output_item.added\",\"output_index\":" << next_idx
-                       << ",\"item\":{\"id\":" << json_quote(fc_id)
-                       << ",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":"
-                       << json_quote(tc.id) << ",\"name\":" << json_quote(tc.name)
-                       << ",\"arguments\":\"\"}}";
-                    send_event("response.output_item.added", oa.str());
+                    if (tc.is_custom) {
+                        const std::string ctc_id = "ctc-" + tc.id;
+                        std::ostringstream oa;
+                        oa << "{\"type\":\"response.output_item.added\",\"output_index\":" << next_idx
+                           << ",\"item\":{\"id\":" << json_quote(ctc_id)
+                           << ",\"type\":\"custom_tool_call\",\"status\":\"in_progress\",\"call_id\":"
+                           << json_quote(tc.id) << ",\"name\":" << json_quote(tc.name)
+                           << ",\"input\":\"\"}}";
+                        send_event("response.output_item.added", oa.str());
 
-                    std::ostringstream oarg;
-                    oarg << "{\"type\":\"response.function_call_arguments.done\",\"item_id\":" << json_quote(fc_id)
-                         << ",\"output_index\":" << next_idx
-                         << ",\"arguments\":" << json_quote(tc.arguments_json) << "}";
-                    send_event("response.function_call_arguments.done", oarg.str());
+                        std::ostringstream oinp;
+                        oinp << "{\"type\":\"response.custom_tool_call_input.done\",\"item_id\":" << json_quote(ctc_id)
+                             << ",\"output_index\":" << next_idx
+                             << ",\"input\":" << json_quote(tc.custom_input) << "}";
+                        send_event("response.custom_tool_call_input.done", oinp.str());
 
-                    std::ostringstream ocd;
-                    ocd << "{\"type\":\"response.output_item.done\",\"output_index\":" << next_idx
-                        << ",\"item\":{\"id\":" << json_quote(fc_id)
-                        << ",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":"
-                        << json_quote(tc.id) << ",\"name\":" << json_quote(tc.name)
-                        << ",\"arguments\":" << json_quote(tc.arguments_json) << "}}";
-                    send_event("response.output_item.done", ocd.str());
+                        std::ostringstream ocd;
+                        ocd << "{\"type\":\"response.output_item.done\",\"output_index\":" << next_idx
+                            << ",\"item\":{\"id\":" << json_quote(ctc_id)
+                            << ",\"type\":\"custom_tool_call\",\"status\":\"completed\",\"call_id\":"
+                            << json_quote(tc.id) << ",\"name\":" << json_quote(tc.name)
+                            << ",\"input\":" << json_quote(tc.custom_input) << "}}";
+                        send_event("response.output_item.done", ocd.str());
+                    } else {
+                        const std::string fc_id = "fc-" + tc.id;
+                        std::ostringstream oa;
+                        oa << "{\"type\":\"response.output_item.added\",\"output_index\":" << next_idx
+                           << ",\"item\":{\"id\":" << json_quote(fc_id)
+                           << ",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":"
+                           << json_quote(tc.id) << ",\"name\":" << json_quote(tc.name)
+                           << ",\"arguments\":\"\"}}";
+                        send_event("response.output_item.added", oa.str());
+
+                        std::ostringstream oarg;
+                        oarg << "{\"type\":\"response.function_call_arguments.done\",\"item_id\":" << json_quote(fc_id)
+                             << ",\"output_index\":" << next_idx
+                             << ",\"arguments\":" << json_quote(tc.arguments_json) << "}";
+                        send_event("response.function_call_arguments.done", oarg.str());
+
+                        std::ostringstream ocd;
+                        ocd << "{\"type\":\"response.output_item.done\",\"output_index\":" << next_idx
+                            << ",\"item\":{\"id\":" << json_quote(fc_id)
+                            << ",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":"
+                            << json_quote(tc.id) << ",\"name\":" << json_quote(tc.name)
+                            << ",\"arguments\":" << json_quote(tc.arguments_json) << "}}";
+                        send_event("response.output_item.done", ocd.str());
+                    }
                     ++next_idx;
                 }
 
