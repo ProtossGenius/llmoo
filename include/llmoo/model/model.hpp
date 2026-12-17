@@ -76,6 +76,8 @@ public:
 
     void set_generation_params(float temperature, int max_new_tokens);
     void set_mtp_enabled(bool enabled, int n_drafts = 0);
+    void set_kv_cache_dir(const std::string& dir);
+    const std::string& kv_cache_dir() const noexcept { return kv_cache_dir_; }
 
     const ModelConfig& config() const noexcept { return cfg_; }
     const CompiledIR&  compiled_ir() const noexcept { return compiled_; }
@@ -152,6 +154,15 @@ private:
     int                      max_new_tokens_ = 64;
     std::string              model_path_;
     BackupPolicy             backup_policy_  = {};
+    std::string              kv_cache_dir_;
+    bool                     kv_cache_scanned_ = false;
+    struct KvCacheEntry {
+        std::vector<int32_t> tokens;
+        std::string          path;
+        uint64_t             last_used = 0;
+    };
+    std::vector<KvCacheEntry> kv_cache_entries_;
+    uint64_t                  kv_cache_tick_ = 0;
 
     int32_t sample_greedy(const std::vector<float>& logits) const;
 };

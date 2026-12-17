@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -400,6 +401,12 @@ void Model::reset_caches() {
     if (backend_) backend_->reset_caches();
 }
 
+void Model::set_kv_cache_dir(const std::string& dir) {
+    kv_cache_dir_     = dir;
+    kv_cache_scanned_ = false;
+    kv_cache_entries_.clear();
+}
+
 void Model::truncate_caches(int n_past) {
     if (backend_) backend_->truncate_caches(n_past);
 }
@@ -683,11 +690,120 @@ GenerateStats Model::generate_stream(const String&              prompt,
     if (opts.temperature <= 0.0f) {
         int32_t first_tok = 0;
         auto t0 = std::chrono::steady_clock::now();
-        if (!backend_->execute_greedy(compiled_, prompt_ids, 0, first_tok)) {
+
+        // 前缀 KV 缓存检索与恢复（严格最长匹配，且 match_len < prompt_ids.size() 保留至少 1 个 delta token）
+        int matched_prefix = 0;
+        if (!kv_cache_dir_.empty() && prompt_ids.size() >= 64) {
+            if (!kv_cache_scanned_) {
+                kv_cache_scanned_ = true;
+                std::error_code ec;
+                std::filesystem::create_directories(kv_cache_dir_, ec);
+                for (const auto& ent : std::filesystem::directory_iterator(kv_cache_dir_, ec)) {
+                    if (!ent.is_regular_file()) continue;
+                    if (ent.path().extension() != ".safetensors") continue;
+                    std::string tok_path = ent.path().string() + ".tok";
+                    std::ifstream ifs(tok_path, std::ios::binary);
+                    if (!ifs) continue;
+                    uint64_t n = 0;
+                    ifs.read(reinterpret_cast<char*>(&n), sizeof(n));
+                    if (!ifs || n < 64 || n > static_cast<uint64_t>(n_ctx)) continue;
+                    KvCacheEntry e;
+                    e.tokens.resize(static_cast<size_t>(n));
+                    ifs.read(reinterpret_cast<char*>(e.tokens.data()), static_cast<std::streamsize>(n * sizeof(int32_t)));
+                    if (!ifs) continue;
+                    e.path = ent.path().string();
+                    e.last_used = ++kv_cache_tick_;
+                    kv_cache_entries_.push_back(std::move(e));
+                }
+            }
+            size_t best_idx = kv_cache_entries_.size();
+            size_t best_len = 0;
+            for (size_t i = 0; i < kv_cache_entries_.size(); ++i) {
+                const auto& ct = kv_cache_entries_[i].tokens;
+                if (ct.size() < 64 || ct.size() >= prompt_ids.size()) continue;
+                if (ct.size() <= best_len) continue;
+                if (std::equal(ct.begin(), ct.end(), prompt_ids.begin())) {
+                    best_len = ct.size();
+                    best_idx = i;
+                }
+            }
+            if (best_idx < kv_cache_entries_.size()) {
+                std::vector<int32_t> loaded_toks;
+                if (backend_->load_prefix_state(kv_cache_entries_[best_idx].path, loaded_toks) &&
+                    loaded_toks.size() == best_len &&
+                    std::equal(loaded_toks.begin(), loaded_toks.end(), prompt_ids.begin())) {
+                    matched_prefix = static_cast<int>(best_len);
+                    kv_cache_entries_[best_idx].last_used = ++kv_cache_tick_;
+                    std::printf("[llmoo/kv] HIT prefix=%d/%zu tokens (delta=%zu)\n",
+                                matched_prefix, prompt_ids.size(), prompt_ids.size() - best_len);
+                    std::fflush(stdout);
+                } else {
+                    backend_->reset_caches();
+                }
+            }
+        }
+
+        const bool ok_prefill = (matched_prefix > 0)
+            ? backend_->execute_greedy(
+                  compiled_,
+                  std::vector<int32_t>(prompt_ids.begin() + matched_prefix, prompt_ids.end()),
+                  matched_prefix,
+                  first_tok)
+            : backend_->execute_greedy(compiled_, prompt_ids, 0, first_tok);
+        if (!ok_prefill) {
+            backend_->release_unused_cache();
             return stats;
         }
         auto t1 = std::chrono::steady_clock::now();
         stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        // 将本次完整 prompt 的 prefill 状态异步/同步写入 KV 缓存目录（LRU 限制最多 N 份）
+        if (!kv_cache_dir_.empty() && prompt_ids.size() >= 64) {
+            bool already_cached = false;
+            for (auto& e : kv_cache_entries_) {
+                if (e.tokens == prompt_ids) {
+                    e.last_used = ++kv_cache_tick_;
+                    already_cached = true;
+                    break;
+                }
+            }
+            if (!already_cached) {
+                uint64_t h = 14695981039346656037ULL;
+                for (int32_t id : prompt_ids) {
+                    h ^= static_cast<uint64_t>(static_cast<uint32_t>(id));
+                    h *= 1099511628211ULL;
+                }
+                char fname[128];
+                std::snprintf(fname, sizeof(fname), "kv_%zu_%016llx.safetensors",
+                              prompt_ids.size(), static_cast<unsigned long long>(h));
+                std::string full_path = (std::filesystem::path(kv_cache_dir_) / fname).string();
+                if (backend_->save_prefix_state(full_path, prompt_ids)) {
+                    std::ofstream ofs(full_path + ".tok", std::ios::binary | std::ios::trunc);
+                    if (ofs) {
+                        uint64_t n = prompt_ids.size();
+                        ofs.write(reinterpret_cast<const char*>(&n), sizeof(n));
+                        ofs.write(reinterpret_cast<const char*>(prompt_ids.data()),
+                                  static_cast<std::streamsize>(n * sizeof(int32_t)));
+                    }
+                    kv_cache_entries_.push_back({prompt_ids, full_path, ++kv_cache_tick_});
+                    size_t max_files = 6;
+                    if (const char* env = std::getenv("LLMOO_KV_CACHE_MAX_FILES")) {
+                        const int v = std::atoi(env);
+                        if (v > 0) max_files = static_cast<size_t>(v);
+                    }
+                    while (kv_cache_entries_.size() > max_files) {
+                        size_t ev = 0;
+                        for (size_t i = 1; i < kv_cache_entries_.size(); ++i) {
+                            if (kv_cache_entries_[i].last_used < kv_cache_entries_[ev].last_used) ev = i;
+                        }
+                        std::error_code ec;
+                        std::filesystem::remove(kv_cache_entries_[ev].path, ec);
+                        std::filesystem::remove(kv_cache_entries_[ev].path + ".tok", ec);
+                        kv_cache_entries_.erase(kv_cache_entries_.begin() + static_cast<std::ptrdiff_t>(ev));
+                    }
+                }
+            }
+        }
 
         if (is_stop_id(first_tok)) {
             stats.finish_reason = "stop";
@@ -712,6 +828,7 @@ GenerateStats Model::generate_stream(const String&              prompt,
         auto td1 = std::chrono::steady_clock::now();
         stats.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
         flush_pending();
+        backend_->release_unused_cache();
 
         if (stopped_by_eos || stopped_by_seq || stats.completion_tokens < max_new) {
             stats.finish_reason = "stop";

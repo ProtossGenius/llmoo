@@ -183,6 +183,17 @@ public:
     virtual MtpStats mtp_stats() const noexcept { return {}; }
     virtual void     reset_mtp_stats() noexcept {}
 
+    // 9b. 释放后端空闲临时内存池（如 MLX Metal 缓存池）
+    virtual void release_unused_cache() {}
+
+    // 9c. 持久化/恢复完整前缀推理状态（KV + GDN/PLE + MTP）
+    virtual bool save_prefix_state(const std::string& /*path*/, const std::vector<int32_t>& /*tokens*/) {
+        return false;
+    }
+    virtual bool load_prefix_state(const std::string& /*path*/, std::vector<int32_t>& /*out_tokens*/) {
+        return false;
+    }
+
     // 10. 同头多请求（Shared-Prefix Multi-Request）批执行接口：
     //     Phase 1 仅计算 1 次共同前缀并常驻单份共享 KV；Phase 2 对 B 个不同后缀共享该前缀 KV 执行解码
     struct SharedPrefixResult {

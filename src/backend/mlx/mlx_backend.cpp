@@ -332,14 +332,42 @@ public:
     };
 
     MlxBackend() {
-        // 避免大型 MoE 专家堆叠权重（268~536 MB）触发 MLX 默认 50 MB 命令缓冲强制切分，消除数十次多余 CB commit 气泡
-        setenv("MLX_MAX_MB_PER_BUFFER", "4096", /*overwrite=*/0);
+        // 避免过大的单命令缓冲（如 4096 MB）在长 prefill 时长时间占满 GPU 导致 WindowServer/watchdogd 超时
+        setenv("MLX_MAX_MB_PER_BUFFER", "512", /*overwrite=*/0);
         mx::set_default_device(mx::Device::gpu);
         const auto& info = mx::device_info();
+        size_t max_ws = 0;
         if (auto it = info.find("max_recommended_working_set_size"); it != info.end()) {
             if (const auto* sz = std::get_if<size_t>(&it->second); sz && *sz > 0) {
-                mx::set_wired_limit(*sz);
+                max_ws = *sz;
             }
+        }
+        if (max_ws > 0) {
+            size_t wired_lim = (max_ws / 100) * 78;
+            if (const char* env = std::getenv("LLMOO_MLX_WIRED_LIMIT_GB")) {
+                const double gb = std::atof(env);
+                if (gb > 0.0) wired_lim = static_cast<size_t>(gb * 1024.0 * 1024.0 * 1024.0);
+            }
+            size_t mem_lim = (max_ws / 100) * 86;
+            if (const char* env = std::getenv("LLMOO_MLX_MEMORY_LIMIT_GB")) {
+                const double gb = std::atof(env);
+                if (gb > 0.0) mem_lim = static_cast<size_t>(gb * 1024.0 * 1024.0 * 1024.0);
+            }
+            wired_lim = std::min(wired_lim, max_ws);
+            mem_lim   = std::min(mem_lim, max_ws);
+            mx::set_wired_limit(wired_lim);
+            mx::set_memory_limit(mem_lim);
+            size_t cache_lim = static_cast<size_t>(4ULL) << 30;
+            if (const char* env = std::getenv("LLMOO_MLX_CACHE_LIMIT_MB")) {
+                const double mb = std::atof(env);
+                if (mb >= 0.0) cache_lim = static_cast<size_t>(mb * 1024.0 * 1024.0);
+            }
+            mx::set_cache_limit(cache_lim);
+            std::printf("[llmoo/mlx] Memory limits: max_ws=%.1fGB, wired=%.1fGB, mem=%.1fGB, cache=%.1fGB\n",
+                        max_ws / (1024.0 * 1024.0 * 1024.0),
+                        wired_lim / (1024.0 * 1024.0 * 1024.0),
+                        mem_lim / (1024.0 * 1024.0 * 1024.0),
+                        cache_lim / (1024.0 * 1024.0 * 1024.0));
         }
         if (auto it = info.find("device_name"); it != info.end()) {
             if (const auto* s = std::get_if<std::string>(&it->second)) {
@@ -616,6 +644,170 @@ public:
             reset_mtp_state();
         }
         if (!to_eval.empty()) mx::eval(to_eval);
+        mx::clear_cache();
+    }
+
+    void release_unused_cache() override {
+        mx::clear_cache();
+    }
+
+    bool save_prefix_state(const std::string& path, const std::vector<int32_t>& tokens) override {
+        if (tokens.empty()) return false;
+        std::unordered_map<std::string, mx::array> tensors;
+        std::unordered_map<std::string, std::string> meta;
+        std::vector<mx::array> to_eval;
+
+        mx::array tok_arr(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32);
+        tensors.emplace("meta:tokens", tok_arr);
+        to_eval.push_back(tok_arr);
+
+        for (const auto& [name, bank] : cache_banks_) {
+            for (size_t l = 0; l < bank.layers.size(); ++l) {
+                std::string k = "bank:" + name + ":" + std::to_string(l);
+                tensors.emplace(k, bank.layers[l]);
+                to_eval.push_back(bank.layers[l]);
+            }
+        }
+        for (size_t i = 0; i < gdn_plans_.size(); ++i) {
+            tensors.emplace("gdn:" + std::to_string(i) + ":conv", gdn_plans_[i].conv_state);
+            tensors.emplace("gdn:" + std::to_string(i) + ":ssm", gdn_plans_[i].ssm_state);
+            to_eval.push_back(gdn_plans_[i].conv_state);
+            to_eval.push_back(gdn_plans_[i].ssm_state);
+        }
+        for (size_t i = 0; i < ple_plans_.size(); ++i) {
+            tensors.emplace("ple:" + std::to_string(i) + ":conv", ple_plans_[i].conv_state);
+            to_eval.push_back(ple_plans_[i].conv_state);
+        }
+        if (mtp_.ready) {
+            meta["mtp_next_pos"] = std::to_string(mtp_.next_pos);
+            meta["mtp_seeded"]   = mtp_.seeded ? "1" : "0";
+            if (!mtp_.k_cache.layers.empty()) {
+                tensors.emplace("mtp:k", mtp_.k_cache.layers[0]);
+                to_eval.push_back(mtp_.k_cache.layers[0]);
+            }
+            if (!mtp_.v_cache.layers.empty()) {
+                tensors.emplace("mtp:v", mtp_.v_cache.layers[0]);
+                to_eval.push_back(mtp_.v_cache.layers[0]);
+            }
+            if (!mtp_.idx_k_cache.layers.empty()) {
+                tensors.emplace("mtp:idx_k", mtp_.idx_k_cache.layers[0]);
+                to_eval.push_back(mtp_.idx_k_cache.layers[0]);
+            }
+            if (mtp_.seed_tok.has_value()) {
+                tensors.emplace("mtp:seed_tok", *mtp_.seed_tok);
+                to_eval.push_back(*mtp_.seed_tok);
+            }
+            if (mtp_.seed_hidden.has_value()) {
+                tensors.emplace("mtp:seed_hidden", *mtp_.seed_hidden);
+                to_eval.push_back(*mtp_.seed_hidden);
+            }
+        }
+        try {
+            mx::eval(to_eval);
+            std::filesystem::path p(path);
+            if (!p.parent_path().empty()) {
+                std::filesystem::create_directories(p.parent_path());
+            }
+            std::string tmp_path = path + ".tmp.safetensors";
+            mx::save_safetensors(tmp_path, tensors, meta);
+            std::filesystem::rename(tmp_path, path);
+            return true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/kv] save_prefix_state failed (%s): %s\n", path.c_str(), e.what());
+            return false;
+        }
+    }
+
+    bool load_prefix_state(const std::string& path, std::vector<int32_t>& out_tokens) override {
+        out_tokens.clear();
+        try {
+            auto [tensors, meta] = mx::load_safetensors(path);
+            auto tok_it = tensors.find("meta:tokens");
+            if (tok_it == tensors.end()) return false;
+            mx::array tok_arr = tok_it->second;
+            mx::eval(tok_arr);
+            const int n_tok = tok_arr.shape(0);
+            if (n_tok <= 0) return false;
+            out_tokens.resize(static_cast<size_t>(n_tok));
+            std::memcpy(out_tokens.data(), tok_arr.data<int32_t>(), static_cast<size_t>(n_tok) * sizeof(int32_t));
+
+            std::vector<mx::array> to_eval;
+            for (auto& [name, bank] : cache_banks_) {
+                for (size_t l = 0; l < bank.layers.size(); ++l) {
+                    auto it = tensors.find("bank:" + name + ":" + std::to_string(l));
+                    if (it == tensors.end()) return false;
+                    bank.layers[l] = it->second;
+                    if (bank.sdpa_layout) {
+                        bank.layer_capacity[l] = bank.layers[l].shape(2);
+                    } else {
+                        bank.layer_capacity[l] = bank.layers[l].shape(1);
+                    }
+                    to_eval.push_back(bank.layers[l]);
+                }
+            }
+            for (size_t i = 0; i < gdn_plans_.size(); ++i) {
+                auto cit = tensors.find("gdn:" + std::to_string(i) + ":conv");
+                auto sit = tensors.find("gdn:" + std::to_string(i) + ":ssm");
+                if (cit == tensors.end() || sit == tensors.end()) return false;
+                gdn_plans_[i].conv_state = cit->second;
+                gdn_plans_[i].ssm_state  = sit->second;
+                gdn_plans_[i].verify_conv_in.reset();
+                gdn_plans_[i].verify_ssm_states.reset();
+                to_eval.push_back(gdn_plans_[i].conv_state);
+                to_eval.push_back(gdn_plans_[i].ssm_state);
+            }
+            for (size_t i = 0; i < ple_plans_.size(); ++i) {
+                auto cit = tensors.find("ple:" + std::to_string(i) + ":conv");
+                if (cit == tensors.end()) return false;
+                ple_plans_[i].conv_state = cit->second;
+                ple_plans_[i].verify_conv_in.reset();
+                to_eval.push_back(ple_plans_[i].conv_state);
+            }
+            for (auto& q : qsa_plans_) {
+                q.cached_block_keys.reset();
+            }
+            if (mtp_.ready) {
+                auto np_it = meta.find("mtp_next_pos");
+                auto sd_it = meta.find("mtp_seeded");
+                mtp_.next_pos       = (np_it != meta.end()) ? std::atoi(np_it->second.c_str()) : 0;
+                mtp_.round_appended = 0;
+                mtp_.seeded         = (sd_it != meta.end() && sd_it->second == "1");
+                if (auto it = tensors.find("mtp:k"); it != tensors.end() && !mtp_.k_cache.layers.empty()) {
+                    mtp_.k_cache.layers[0]         = it->second;
+                    mtp_.k_cache.layer_capacity[0] = it->second.shape(2);
+                    to_eval.push_back(mtp_.k_cache.layers[0]);
+                }
+                if (auto it = tensors.find("mtp:v"); it != tensors.end() && !mtp_.v_cache.layers.empty()) {
+                    mtp_.v_cache.layers[0]         = it->second;
+                    mtp_.v_cache.layer_capacity[0] = it->second.shape(2);
+                    to_eval.push_back(mtp_.v_cache.layers[0]);
+                }
+                if (auto it = tensors.find("mtp:idx_k"); it != tensors.end() && !mtp_.idx_k_cache.layers.empty()) {
+                    mtp_.idx_k_cache.layers[0]         = it->second;
+                    mtp_.idx_k_cache.layer_capacity[0] = it->second.shape(1);
+                    to_eval.push_back(mtp_.idx_k_cache.layers[0]);
+                }
+                if (auto it = tensors.find("mtp:seed_tok"); it != tensors.end()) {
+                    mtp_.seed_tok = it->second;
+                    to_eval.push_back(*mtp_.seed_tok);
+                } else {
+                    mtp_.seed_tok.reset();
+                }
+                if (auto it = tensors.find("mtp:seed_hidden"); it != tensors.end()) {
+                    mtp_.seed_hidden = it->second;
+                    to_eval.push_back(*mtp_.seed_hidden);
+                } else {
+                    mtp_.seed_hidden.reset();
+                }
+                if (mtp_.qsa.has_value()) mtp_.qsa->cached_block_keys.reset();
+            }
+            if (!to_eval.empty()) mx::eval(to_eval);
+            mx::clear_cache();
+            return true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[llmoo/kv] load_prefix_state failed (%s): %s\n", path.c_str(), e.what());
+            return false;
+        }
     }
 
     bool supports_prefix_truncate() const override {
@@ -767,7 +959,102 @@ public:
         if (tokens.empty()) return false;
         if (!plan_built_) build_exec_plan(compiled);
 
-        mx::array ids(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32);
+        int prefill_chunk = 512;
+        if (const char* env = std::getenv("LLMOO_PREFILL_CHUNK")) {
+            prefill_chunk = std::atoi(env);
+        }
+        const int n_total = static_cast<int>(tokens.size());
+        const bool use_chunked = (prefill_chunk > 0 && n_total > prefill_chunk);
+
+        if (use_chunked) {
+            const bool do_mtp = (mtp_.ready && n_past == 0 && lm_head_step_idx_ >= 0 && final_hyper_slot_id_ >= 0);
+            if (do_mtp) {
+                reset_mtp_state();
+            } else if (mtp_.ready) {
+                mtp_.seeded = false;
+            }
+            const int hc_d = std::max(1, cfg_.get_int("hc_count", 1)) * cfg_.get_int("n_embd", 0);
+            const int d    = cfg_.get_int("n_embd", 0);
+            mx::array last_next_tok(0);
+            for (int pos = 0; pos < n_total; pos += prefill_chunk) {
+                const int end = std::min(pos + prefill_chunk, n_total);
+                int len = end - pos;
+                const bool is_last = (end == n_total);
+                std::vector<int32_t> chunk_toks(tokens.begin() + pos, tokens.begin() + end);
+                mx::array cids(chunk_toks.data(), {len}, mx::int32);
+                std::vector<std::optional<mx::array>> slots(num_slots_);
+                slots[static_cast<size_t>(tokens_slot_id_)] = cids;
+
+                const size_t stop_step = (lm_head_step_idx_ >= 0) ? static_cast<size_t>(lm_head_step_idx_) : plan_.size();
+                run_llm_plan_range(compiled, slots, 0, stop_step,
+                                   &chunk_toks, n_past + pos, len,
+                                   /*can_slice_tail=*/(!do_mtp), /*save_verify=*/false);
+
+                std::vector<mx::array> eval_list;
+                for (const auto& [_, bank] : cache_banks_) {
+                    for (const auto& arr : bank.layers) eval_list.push_back(arr);
+                }
+                for (const auto& g : gdn_plans_) {
+                    eval_list.push_back(g.conv_state);
+                    eval_list.push_back(g.ssm_state);
+                }
+                for (const auto& p : ple_plans_) {
+                    eval_list.push_back(p.conv_state);
+                }
+
+                if (do_mtp) {
+                    mx::array hyper_final = *slots[static_cast<size_t>(final_hyper_slot_id_)];
+                    if (!is_last) {
+                        std::vector<int32_t> shifted_vec(tokens.begin() + pos + 1, tokens.begin() + end + 1);
+                        mx::array shifted(shifted_vec.data(), {len}, mx::int32);
+                        auto [lh, ph] = run_mtp_forward(shifted, hyper_final, mtp_.next_pos);
+                        eval_list.push_back(lh);
+                        eval_list.push_back(ph);
+                        mx::eval(eval_list);
+                    } else {
+                        const CompiledStep& lm_st = plan_[static_cast<size_t>(lm_head_step_idx_)];
+                        mx::array final_h = *slots[static_cast<size_t>(lm_st.in0)];
+                        if (len > 1) {
+                            final_h = mx::slice(final_h, {0, len - 1, 0}, {1, len, final_h.shape(2)});
+                        }
+                        mx::array logits   = apply_target_lm_head(final_h);
+                        mx::array next_tok = mx::reshape(
+                            mx::astype(mx::argmax(mx::reshape(logits, {cfg_.get_int("n_vocab", 0)}), -1), mx::int32), {1});
+                        mx::eval(next_tok);
+                        mx::array shifted = (len > 1)
+                                                ? mx::concatenate({mx::slice(cids, {1}, {len}), next_tok}, 0)
+                                                : next_tok;
+                        auto [lh, ph] = run_mtp_forward(shifted, hyper_final, mtp_.next_pos);
+                        mx::array lh_last = (len > 1) ? mx::slice(lh, {0, len - 1, 0}, {1, len, d}) : lh;
+                        mx::array ph_last = (len > 1) ? mx::slice(ph, {0, len - 1, 0}, {1, len, hc_d}) : ph;
+                        mx::array slogits = apply_target_lm_head(lh_last);
+                        mtp_.seed_tok = mx::reshape(
+                            mx::astype(mx::argmax(mx::reshape(slogits, {cfg_.get_int("n_vocab", 0)}), -1), mx::int32), {1});
+                        mtp_.seed_hidden = std::move(ph_last);
+                        mtp_.seeded      = true;
+                        mx::async_eval({*mtp_.seed_tok, *mtp_.seed_hidden});
+                        last_next_tok = next_tok;
+                    }
+                } else if (!is_last) {
+                    mx::eval(eval_list);
+                } else {
+                    const CompiledStep& lm_st = plan_[static_cast<size_t>(lm_head_step_idx_)];
+                    mx::array final_h = *slots[static_cast<size_t>(lm_st.in0)];
+                    if (final_h.shape(1) > 1) {
+                        final_h = mx::slice(final_h, {0, final_h.shape(1) - 1, 0}, {1, final_h.shape(1), final_h.shape(2)});
+                    }
+                    mx::array logits = apply_target_lm_head(final_h);
+                    last_next_tok = mx::reshape(
+                        mx::astype(mx::argmax(mx::reshape(logits, {cfg_.get_int("n_vocab", 0)}), -1), mx::int32), {1});
+                    mx::eval(last_next_tok);
+                }
+                mx::clear_cache();
+            }
+            out_next_token = last_next_tok.item<int32_t>();
+            return true;
+        }
+
+        mx::array ids(tokens.data(), {n_total}, mx::int32);
 
         // 启用 MTP 时：在 Prefill (n_past==0) 同步保留全部 P 个位置的目标 hyper_final 并完成 MTP KV 预填充
         if (mtp_.ready && n_past == 0 && lm_head_step_idx_ >= 0 && final_hyper_slot_id_ >= 0) {

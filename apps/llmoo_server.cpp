@@ -28,7 +28,9 @@ void print_usage(const char* prog) {
                  "  -c, --ctx <tokens>        Max context length (default: 262144 on macOS / 4096 on Linux)\n"
                  "  --model-name <id>         Exposed OpenAI model ID (default: model basename)\n"
                  "  --mtp                     Enable MTP speculative decoding (Qwen4 MLX)\n"
-                 "  --drafts <K>              MTP draft count (0=auto[1..3], 1..8=fixed)\n",
+                 "  --drafts <K>              MTP draft count (0=auto[1..3], 1..8=fixed)\n"
+                 "  --kv-cache-dir <dir>      Prefix KV cache directory (default: /tmp/llmoo_kv_cache)\n"
+                 "  --no-kv-cache             Disable disk prefix KV caching\n",
                  prog);
 }
 
@@ -46,6 +48,7 @@ int main(int argc, char* argv[]) {
     std::string model_name;
     bool        use_mtp = false;
     int         n_drafts = 0;
+    std::string kv_cache_dir = "/tmp/llmoo_kv_cache";
 
     for (int i = 1; i < argc; ++i) {
         if ((std::strcmp(argv[i], "--model") == 0 || std::strcmp(argv[i], "-m") == 0) && i + 1 < argc) {
@@ -62,6 +65,10 @@ int main(int argc, char* argv[]) {
             use_mtp = true;
         } else if (std::strcmp(argv[i], "--drafts") == 0 && i + 1 < argc) {
             n_drafts = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--kv-cache-dir") == 0 && i + 1 < argc) {
+            kv_cache_dir = argv[++i];
+        } else if (std::strcmp(argv[i], "--no-kv-cache") == 0) {
+            kv_cache_dir.clear();
         } else if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -83,8 +90,10 @@ int main(int argc, char* argv[]) {
 
     llmoo::Model model;
     if (use_mtp) model.set_mtp_enabled(true, n_drafts);
-    std::printf("[llmoo_server] Loading model '%s' (max_ctx=%d, mtp=%s)...\n",
-                model_path.c_str(), max_ctx, use_mtp ? "ON" : "OFF");
+    if (!kv_cache_dir.empty()) model.set_kv_cache_dir(kv_cache_dir);
+    std::printf("[llmoo_server] Loading model '%s' (max_ctx=%d, mtp=%s, kv_cache_dir=%s)...\n",
+                model_path.c_str(), max_ctx, use_mtp ? "ON" : "OFF",
+                kv_cache_dir.empty() ? "OFF" : kv_cache_dir.c_str());
     if (!model.init(model_path.c_str(), max_ctx)) {
         std::fprintf(stderr, "[llmoo_server] Failed to load model: %s\n", model_path.c_str());
         return 1;
