@@ -249,6 +249,6 @@ if(LLMOO_BUILD_TESTS)
     gtest_discover_tests(test_regressions)
 
     add_executable(test_edit_agent tests/test_edit_agent.cpp)
-    target_link_libraries(test_edit_agent PRIVATE llmoo_edit GTest::gtest_main)
+    target_link_libraries(test_edit_agent PRIVATE GTest::gtest_main llmoo_edit)
     gtest_discover_tests(test_edit_agent)
 endif()

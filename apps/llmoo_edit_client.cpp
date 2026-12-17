@@ -28,6 +28,7 @@ void print_usage(const char* prog) {
                  "  --max-ctx <N>       Model context size (default: 8192)\n"
                  "  --max-new <N>       Max new tokens per turn (default: 1024)\n"
                  "  --max-draft <N>     Max speculative draft tokens per verify step (default: 32)\n"
+                 "  --prefill-chunk <N> Prefill chunk size (0 = single-pass, default: 0 on macOS / 256 on Linux)\n"
                  "  --temp <F>          Sampling temperature (0 = greedy, default: 0.6)\n"
                  "  --top-p <F>         Top-P nucleus sampling cutoff (default: 0.9)\n"
                  "  --top-k <N>         Top-K sampling cutoff (default: 40)\n"
@@ -111,6 +112,16 @@ int main(int argc, char** argv) {
     int                max_turns = 0;
     bool               auto_exec = false;
     EditDecoderOptions dec_opts;
+#ifdef __APPLE__
+    dec_opts.prefill_chunk_size = 0;
+#else
+    dec_opts.prefill_chunk_size = 256;
+#endif
+    dec_opts.temperature        = 0.6f;
+    dec_opts.top_p              = 0.9f;
+    dec_opts.top_k              = 40;
+    dec_opts.repetition_penalty = 1.15f;
+    dec_opts.repeat_last_n      = 64;
     dec_opts.temperature        = 0.6f;
     dec_opts.top_p              = 0.9f;
     dec_opts.top_k              = 40;
@@ -140,6 +151,10 @@ int main(int argc, char** argv) {
             std::string v;
             if (!next_val(v)) { print_usage(argv[0]); return 1; }
             dec_opts.max_draft_tokens = std::stoi(v);
+        } else if (arg == "--prefill-chunk") {
+            std::string v;
+            if (!next_val(v)) { print_usage(argv[0]); return 1; }
+            dec_opts.prefill_chunk_size = std::stoi(v);
         } else if (arg == "--temp") {
             std::string v;
             if (!next_val(v)) { print_usage(argv[0]); return 1; }
@@ -243,6 +258,10 @@ int main(int argc, char** argv) {
         ++turn;
         std::printf("\n==================== TURN %d ====================\n", turn);
         std::string prompt = context.build_prompt(task_tree, turn_input);
+        const std::string arch_name = model.config().arch.c_str();
+        if (arch_name.rfind("qwen", 0) == 0) {
+            prompt = "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n";
+        }
 
         EditConstraintsContext cctx;
         cctx.workspace_files = executor.list_files();

@@ -6,6 +6,9 @@
 #include <random>
 #include <unordered_set>
 #include <cmath>
+#include <random>
+#include <unordered_set>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <sstream>
@@ -70,6 +73,15 @@ int32_t argmax_constrained(const std::vector<float>&   logits,
 bool ends_with(const std::string& s, const std::string& suffix) {
     return s.size() >= suffix.size() &&
            s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+bool ends_with_trimmed(const std::string& s, const std::string& suffix) {
+    size_t e = s.size();
+    while (e > 0 && (s[e - 1] == '\n' || s[e - 1] == '\r' || s[e - 1] == ' ' || s[e - 1] == '\t')) {
+        --e;
+    }
+    return e >= suffix.size() &&
+           s.compare(e - suffix.size(), suffix.size(), suffix) == 0;
 }
 
 std::vector<int32_t> encode_fragment(const IEditModel& model, const std::string& text) {
@@ -379,16 +391,18 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
     if (prompt_tokens.empty()) return false;
     out_stats.prompt_tokens = static_cast<int>(prompt_tokens.size());
 
-    // 1. 计算跨轮次公共前缀，复用 Layer 1 / Layer 2 KV Cache
+    // 1. 计算跨轮次公共前缀，复用 Layer 1 / Layer 2 KV Cache（循环状态模型安全回退全量重算）
     size_t lcp = 0;
-    while (lcp < cached_prompt_tokens_.size() &&
-           lcp < prompt_tokens.size() &&
-           cached_prompt_tokens_[lcp] == prompt_tokens[lcp]) {
-        ++lcp;
-    }
-    // 至少保留 1 个待 prefill token 以获得初始 logits
-    if (lcp >= prompt_tokens.size() && lcp > 0) {
-        lcp = prompt_tokens.size() - 1;
+    if (model_.supports_prefix_truncate()) {
+        while (lcp < cached_prompt_tokens_.size() &&
+               lcp < prompt_tokens.size() &&
+               cached_prompt_tokens_[lcp] == prompt_tokens[lcp]) {
+            ++lcp;
+        }
+        // 至少保留 1 个待 prefill token 以获得初始 logits
+        if (lcp >= prompt_tokens.size() && lcp > 0) {
+            lcp = prompt_tokens.size() - 1;
+        }
     }
 
     if (lcp == 0) {
@@ -515,12 +529,14 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
     int32_t            greedy_tok  = 0;
     bool               have_logits = false;
 
-    // 分块 Prefill（每块上限 256 token），防止长上下文在 6GB 显存卡上激活缓冲 OOM
-    constexpr size_t kPrefillChunk = 256;
+    // 分块 Prefill（opts.prefill_chunk_size <= 0 时整段提交；小显存卡可设为 256 防 OOM）
+    const size_t chunk_cap = (opts.prefill_chunk_size > 0)
+                                 ? static_cast<size_t>(opts.prefill_chunk_size)
+                                 : delta_prompt.size();
     auto tp0 = std::chrono::steady_clock::now();
     size_t off = 0;
     while (off < delta_prompt.size()) {
-        const size_t chunk_len = std::min(kPrefillChunk, delta_prompt.size() - off);
+        const size_t chunk_len = std::min(chunk_cap, delta_prompt.size() - off);
         const bool   is_last   = (off + chunk_len == delta_prompt.size());
         std::vector<int32_t> chunk(delta_prompt.begin() + static_cast<std::ptrdiff_t>(off),
                                    delta_prompt.begin() + static_cast<std::ptrdiff_t>(off + chunk_len));
@@ -547,8 +563,11 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
     // 2. 构建动态 Trie（顶层标签、工作区文件、上下文 REF、任务 OP、任务 PARENT）
     TokenTrie top_trie;
     if (opts.enable_fsm) {
-        std::vector<std::string> top_cands = Protocol::top_level_open_tags();
+        std::vector<std::string> top_cands;
         for (const auto& t : Protocol::top_level_open_tags()) {
+            if (t == "<@@DROP>" && ctx.loaded_refs.empty()) continue;
+            if ((t == "<@@READ>" || t == "<@@REPLACE>") && ctx.workspace_files.empty()) continue;
+            top_cands.push_back(t);
             top_cands.push_back("\n" + t);
         }
         top_trie = build_trie_from_strings(model_, top_cands);
@@ -899,6 +918,10 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
         if (has_tail_repetition_loop()) {
             break;
         }
+        recent_tokens.push_back(next_tok);
+        if (has_tail_repetition_loop()) {
+            break;
+        }
 
         if (state == FsmState::IN_REPLACE_SEARCH) {
             search_tokens.push_back(next_tok);
@@ -925,20 +948,26 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
             if (state == FsmState::IN_DESC && ends_with(out_text, "</@@DESC>")) {
                 completed_blocks += 1;
                 enter_top_level();
-            } else if (state == FsmState::IN_EXEC && ends_with(out_text, "</@@EXEC>")) {
+            } else if (state == FsmState::IN_EXEC && ends_with_trimmed(out_text, "</@@EXEC>")) {
                 completed_blocks += 1;
                 enter_top_level();
+                // 执行命令后必须等待真实 stdout/stderr 反馈，直接结束本轮避免盲目续写
+                break;
             } else if (state == FsmState::IN_CREATE_FILE &&
-                       (ends_with(out_text, "</@@FILE>") || ends_with(out_text, "<@@CONTENT>"))) {
+                       (ends_with_trimmed(out_text, "</@@FILE>") || ends_with_trimmed(out_text, "<@@CONTENT>"))) {
                 state = FsmState::IN_CREATE_CONTENT;
-                if (ends_with(out_text, "</@@FILE>")) pending_ff = "<@@CONTENT>\n";
-            } else if (state == FsmState::IN_CREATE_CONTENT && ends_with(out_text, "</@@CREATE>")) {
+                if (ends_with_trimmed(out_text, "</@@FILE>")) pending_ff = "<@@CONTENT>\n";
+            } else if (state == FsmState::IN_CREATE_CONTENT && ends_with_trimmed(out_text, "</@@CREATE>")) {
                 completed_blocks += 1;
                 enter_top_level();
-            } else if (state == FsmState::IN_READ_AFTER_FILE && ends_with(out_text, "</@@READ>")) {
+            } else if ((state == FsmState::IN_READ_AFTER_FILE || state == FsmState::IN_READ_FILE) &&
+                       ends_with_trimmed(out_text, "</@@READ>")) {
                 completed_blocks += 1;
                 enter_top_level();
-            } else if (state == FsmState::IN_REPLACE_FILE && ends_with(out_text, "</@@FILE>")) {
+            } else if (state == FsmState::IN_DROP_REF && ends_with_trimmed(out_text, "</@@DROP>")) {
+                completed_blocks += 1;
+                enter_top_level();
+            } else if (state == FsmState::IN_REPLACE_FILE && ends_with_trimmed(out_text, "</@@FILE>")) {
                 size_t p1 = out_text.rfind("<@@FILE>");
                 size_t p2 = out_text.rfind("</@@FILE>");
                 if (p1 != std::string::npos && p2 != std::string::npos && p2 > p1 + 8) {
@@ -953,12 +982,12 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
                 state = FsmState::IN_REPLACE_SEARCH;
                 search_tokens.clear();
                 pending_ff = "<@@SEARCH>\n";
-            } else if (state == FsmState::IN_REPLACE_SEARCH && ends_with(out_text, "</@@SEARCH>")) {
+            } else if (state == FsmState::IN_REPLACE_SEARCH && ends_with_trimmed(out_text, "</@@SEARCH>")) {
                 diff_spec.build_from_tokens(search_tokens);
                 to_tokens.clear();
                 state = FsmState::IN_REPLACE_TO;
                 pending_ff = "<@@TO>\n";
-            } else if (state == FsmState::IN_REPLACE_TO && ends_with(out_text, "</@@TO>")) {
+            } else if (state == FsmState::IN_REPLACE_TO && ends_with_trimmed(out_text, "</@@TO>")) {
                 completed_blocks += 1;
                 enter_top_level();
                 pending_ff = "</@@REPLACE>\n";

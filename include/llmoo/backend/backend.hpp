@@ -47,6 +47,9 @@ public:
     // 4b. 将持久化缓存逻辑截断/回滚到指定 n_past（用于投机回退与多轮前缀复用）
     virtual void truncate_caches(int /*n_past*/) {}
 
+    // 4c. 是否支持任意历史位置 n_past 的无损前缀截断（纯 KV 模型为 true，含循环 SSM/PLE 状态的模型为 false）
+    virtual bool supports_prefix_truncate() const { return true; }
+
     // 5. LLM 推理前向传播（离散 token IDs -> 最后一个 token 的 logits）
     virtual bool execute(const CompiledIR&           compiled,
                          const std::vector<int32_t>& tokens,

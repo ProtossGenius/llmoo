@@ -618,6 +618,131 @@ public:
         if (!to_eval.empty()) mx::eval(to_eval);
     }
 
+    bool supports_prefix_truncate() const override {
+        return gdn_plans_.empty() && ple_plans_.empty();
+    }
+
+    void truncate_caches(int n_past) override {
+        if (n_past <= 0) {
+            reset_caches();
+            return;
+        }
+        for (auto& qp : qsa_plans_) {
+            trim_qsa_block_cache(qp, n_past);
+        }
+        if (mtp_.ready) {
+            mtp_.seeded = false;
+        }
+    }
+
+    bool verify_draft_tokens(const CompiledIR&           compiled,
+                             int32_t                     anchor_token,
+                             const std::vector<int32_t>& draft_tokens,
+                             int                         n_past,
+                             int&                        out_accepted,
+                             int32_t&                    out_next_token,
+                             std::vector<float>*         out_next_logits = nullptr) override {
+        out_accepted   = 0;
+        out_next_token = 0;
+        if (!plan_built_) build_exec_plan(compiled);
+        if (draft_tokens.empty()) {
+            if (out_next_logits != nullptr) {
+                if (!execute(compiled, {anchor_token}, n_past, *out_next_logits) || out_next_logits->empty()) {
+                    return false;
+                }
+                int32_t best = 0;
+                for (size_t i = 1; i < out_next_logits->size(); ++i) {
+                    if ((*out_next_logits)[i] > (*out_next_logits)[static_cast<size_t>(best)]) {
+                        best = static_cast<int32_t>(i);
+                    }
+                }
+                out_next_token = best;
+                return true;
+            }
+            return execute_greedy(compiled, {anchor_token}, n_past, out_next_token);
+        }
+
+        const int K = static_cast<int>(draft_tokens.size());
+        const int L = K + 1;
+        std::vector<int32_t> verify_host;
+        verify_host.reserve(static_cast<size_t>(L));
+        verify_host.push_back(anchor_token);
+        verify_host.insert(verify_host.end(), draft_tokens.begin(), draft_tokens.end());
+
+        std::vector<std::vector<int64_t>> saved_ple_hists;
+        saved_ple_hists.reserve(ple_tables_.size());
+        for (const auto& tbl : ple_tables_) saved_ple_hists.push_back(tbl.save_history());
+
+        mx::array verify_ids_gpu(verify_host.data(), {L}, mx::int32);
+        int nt = L;
+        std::vector<std::optional<mx::array>> slots(num_slots_);
+        slots[static_cast<size_t>(tokens_slot_id_)] = verify_ids_gpu;
+        run_llm_plan_range(compiled, slots, 0, plan_.size(), &verify_host, n_past, nt,
+                           /*can_slice_tail=*/false, /*save_verify=*/true);
+
+        mx::array verify_logits = *slots[static_cast<size_t>(logits_slot_id_)]; // [1, L, V]
+        mx::array target_toks   = mx::reshape(
+            mx::astype(mx::argmax(verify_logits, -1), mx::int32), {L});
+        mx::eval(target_toks);
+
+        const int32_t* tptr = target_toks.data<int32_t>();
+        int accepted = 0;
+        while (accepted < K && tptr[accepted] == draft_tokens[static_cast<size_t>(accepted)]) {
+            ++accepted;
+        }
+        out_accepted   = accepted;
+        out_next_token = tptr[accepted];
+
+        if (out_next_logits != nullptr) {
+            const int n_vocab = cfg_.get_int("n_vocab", 0);
+            mx::array row     = mx::slice(verify_logits, {0, accepted, 0}, {1, accepted + 1, n_vocab});
+            mx::array row_f32 = mx::astype(mx::reshape(row, {n_vocab}), mx::float32);
+            mx::eval(row_f32);
+            out_next_logits->resize(static_cast<size_t>(n_vocab));
+            std::memcpy(out_next_logits->data(), row_f32.data<float>(),
+                        static_cast<size_t>(n_vocab) * sizeof(float));
+        }
+
+        // O(1) 精确状态回滚至 keep = accepted + 1（兼容 Qwen4 GDN/PLE/QSA 与标准 GQA）
+        const int keep = accepted + 1;
+        const int hv   = cfg_.get_int("linear_num_value_heads", 32);
+        const int dv   = cfg_.get_int("linear_value_head_dim", 128);
+        const int dk   = cfg_.get_int("linear_key_head_dim", 128);
+        for (size_t pi = 0; pi < ple_tables_.size(); ++pi) {
+            ple_tables_[pi].restore_history(saved_ple_hists[pi]);
+            ple_tables_[pi].advance_history(verify_host.data(), static_cast<size_t>(keep));
+        }
+        for (auto& pp : ple_plans_) {
+            if (pp.verify_conv_in.has_value()) {
+                pp.conv_state = mx::slice(*pp.verify_conv_in,
+                                          {0, keep, 0},
+                                          {1, keep + pp.state_len, pp.verify_conv_in->shape(2)});
+                pp.verify_conv_in.reset();
+            }
+        }
+        for (auto& gp : gdn_plans_) {
+            if (gp.verify_conv_in.has_value()) {
+                gp.conv_state = mx::slice(*gp.verify_conv_in,
+                                          {0, keep, 0},
+                                          {1, keep + gp.state_len, gp.conv_dim});
+                gp.verify_conv_in.reset();
+            }
+            if (gp.verify_ssm_states.has_value()) {
+                gp.ssm_state = mx::squeeze(
+                    mx::slice(*gp.verify_ssm_states,
+                              {accepted, 0, 0, 0, 0},
+                              {accepted + 1, 1, hv, dv, dk}),
+                    0);
+                gp.verify_ssm_states.reset();
+            }
+        }
+        for (auto& qp : qsa_plans_) {
+            trim_qsa_block_cache(qp, n_past + keep);
+        }
+        if (mtp_.ready) mtp_.seeded = false;
+        return true;
+    }
+
     bool execute(const CompiledIR&           compiled,
                  const std::vector<int32_t>& tokens,
                  int                         n_past,

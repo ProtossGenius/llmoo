@@ -23,6 +23,7 @@ public:
 
     virtual void reset_caches()              = 0;
     virtual void truncate_caches(int n_past) = 0;
+    virtual bool supports_prefix_truncate() const { return true; }
 
     virtual bool forward_tokens(const std::vector<int32_t>& tokens,
                                 int                         n_past,
@@ -57,6 +58,7 @@ public:
 
     void reset_caches() override;
     void truncate_caches(int n_past) override;
+    bool supports_prefix_truncate() const override { return model_.supports_prefix_truncate(); }
 
     bool forward_tokens(const std::vector<int32_t>& tokens,
                         int                         n_past,
@@ -184,6 +186,7 @@ struct EditSpeedStats {
 struct EditDecoderOptions {
     int      max_new_tokens     = 1024;
     int      max_draft_tokens   = 32;
+    int      prefill_chunk_size = 256; // 0 = 不分块整段 Prefill（macOS/大显存推荐）
     float    temperature        = 0.0f;
     float    top_p              = 0.9f;
     int      top_k              = 40;

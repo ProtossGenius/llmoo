@@ -94,6 +94,7 @@ public:
     void reset_caches();
     void reset_kv() { reset_caches(); } // 兼容别名
     void truncate_caches(int n_past);
+    bool supports_prefix_truncate() const noexcept { return !backend_ || backend_->supports_prefix_truncate(); }
 
     // LLM 推理前向与结构化编辑加速兼容接口
     bool forward_tokens(const std::vector<int32_t>& tokens, int n_past, std::vector<float>& out_logits);
