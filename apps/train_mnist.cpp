@@ -99,8 +99,12 @@ int main(int argc, char* argv[]) {
         {"fc3.bias",   {"n_cls"},              llmoo::InitType::Zeros},
     };
 
+    llmoo::BackupPolicy backup_policy;
+    backup_policy.save_best   = true;
+    backup_policy.save_latest = true;
+
     llmoo::Model model;
-    if (!model.init(cfg, model_spec, save_path, llmoo::BackupPolicy::OverwriteBak, /*seed=*/42)) {
+    if (!model.init(cfg, model_spec, save_path, backup_policy, /*seed=*/42)) {
         std::fprintf(stderr, "[train_mnist] Failed to initialize mnist_mlp model at %s\n", save_path.c_str());
         return 1;
     }

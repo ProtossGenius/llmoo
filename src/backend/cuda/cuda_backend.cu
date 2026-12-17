@@ -733,6 +733,10 @@ public:
         const float bc2 = 1.0f - std::pow(train_cfg.beta2, static_cast<float>(adam_step_));
 
         for (auto& kv : param_grads) {
+            if (is_weight_frozen(kv.first, train_cfg.frozen_weights)) {
+                cudaFree(kv.second);
+                continue;
+            }
             auto& w = weights_.at(kv.first);
             const int n = static_cast<int>(w.numel);
             const int blk = (n + 255) / 256;

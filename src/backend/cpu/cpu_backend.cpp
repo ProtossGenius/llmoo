@@ -303,6 +303,7 @@ public:
         const float bc2 = 1.0f - std::pow(train_cfg.beta2, static_cast<float>(adam_step_));
 
         for (auto& [pname, g] : grads) {
+            if (is_weight_frozen(pname, train_cfg.frozen_weights)) continue;
             auto& w = weights_.at(pname).data;
             if (train_cfg.optimizer == OptimizerType::SGD) {
                 for (size_t k = 0; k < w.size(); ++k) {

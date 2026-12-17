@@ -61,7 +61,7 @@ public:
     bool init(ModelConfig&       cfg,
               const ModelSpec&   spec,
               const std::string& model_path,
-              BackupPolicy       backup_policy = BackupPolicy::None,
+              BackupPolicy       backup_policy = {},
               uint64_t           seed          = 42,
               const ModelIR&     custom_ir     = {});
 
@@ -140,7 +140,7 @@ private:
     float                    temperature_    = 0.0f;
     int                      max_new_tokens_ = 64;
     std::string              model_path_;
-    BackupPolicy             backup_policy_  = BackupPolicy::None;
+    BackupPolicy             backup_policy_  = {};
 
     int32_t sample_greedy(const std::vector<float>& logits) const;
 };

@@ -1435,6 +1435,7 @@ public:
 
         for (size_t i = 0; i < param_order_.size(); ++i) {
             const std::string& pname = param_order_[i];
+            if (is_weight_frozen(pname, train_cfg.frozen_weights)) continue;
             mx::array& w = dense_weights_.at(pname);
             const mx::array& g = grads[i];
 

@@ -57,8 +57,9 @@ TEST(TrainingTest, SyntheticMlpConvergenceAndGgufRoundTrip) {
     cfg.set("hidden2", 16);
     cfg.set("n_cls", n_cls);
 
+    llmoo::BackupPolicy bp = llmoo::BackupPolicy::best_and_latest();
     llmoo::Model model;
-    ASSERT_TRUE(model.init(cfg, spec, tmp_path, llmoo::BackupPolicy::OverwriteBak, 42));
+    ASSERT_TRUE(model.init(cfg, spec, tmp_path, bp, 42));
     EXPECT_TRUE(std::filesystem::exists(tmp_path));
 
     llmoo::DatasetView ds{xs.data(), ys.data(), n_samples, fdim};
@@ -75,6 +76,8 @@ TEST(TrainingTest, SyntheticMlpConvergenceAndGgufRoundTrip) {
 
     EXPECT_LT(after.loss, before.loss);
     EXPECT_GE(after.accuracy, 0.95);
+    EXPECT_TRUE(std::filesystem::exists("/tmp/llmoo_test_trained.best.gguf"));
+    EXPECT_TRUE(std::filesystem::exists("/tmp/llmoo_test_trained.latest.gguf"));
 
     ASSERT_TRUE(model.save_gguf(tmp_path.c_str()));
 
@@ -93,7 +96,7 @@ TEST(TrainingTest, SyntheticMlpConvergenceAndGgufRoundTrip) {
         llmoo::ModelConfig resume_cfg;
         resume_cfg.arch = "mnist_mlp";
         llmoo::Model resumed;
-        ASSERT_TRUE(resumed.init(resume_cfg, spec, tmp_path, llmoo::BackupPolicy::OverwriteBak, 42));
+        ASSERT_TRUE(resumed.init(resume_cfg, spec, tmp_path, bp, 42));
         EXPECT_TRUE(std::filesystem::exists(bak_path));
         EXPECT_EQ(resume_cfg.get_int("in_dim"), fdim);
         EXPECT_EQ(resume_cfg.get_int("hidden1"), 32);
@@ -111,6 +114,100 @@ TEST(TrainingTest, SyntheticMlpConvergenceAndGgufRoundTrip) {
 
     std::filesystem::remove(tmp_path);
     std::filesystem::remove(bak_path);
+    std::filesystem::remove("/tmp/llmoo_test_trained.best.gguf");
+    std::filesystem::remove("/tmp/llmoo_test_trained.latest.gguf");
+}
+
+TEST(TrainingTest, BackupPolicyEveryEpochAndCustomFilenameLambda) {
+    const std::string tmp_path = "/tmp/llmoo_test_ckpt.gguf";
+    for (int e = 0; e <= 3; ++e) {
+        std::filesystem::remove("/tmp/llmoo_custom_ep_" + std::to_string(e) + ".gguf");
+    }
+    std::filesystem::remove(tmp_path);
+
+    llmoo::ModelConfig cfg;
+    cfg.arch = "mnist_mlp";
+    cfg.set("in_dim", 8);
+    cfg.set("hidden1", 16);
+    cfg.set("hidden2", 8);
+    cfg.set("n_cls", 4);
+
+    llmoo::BackupPolicy bp;
+    bp.save_every_epoch = true;
+    bp.filename_fn = [](int epoch) {
+        return "/tmp/llmoo_custom_ep_" + std::to_string(epoch) + ".gguf";
+    };
+
+    llmoo::Model model;
+    ASSERT_TRUE(model.init(cfg, make_mnist_mlp_spec(), tmp_path, bp, 7));
+
+    std::vector<float>   xs(32 * 8, 0.1f);
+    std::vector<int32_t> ys(32, 1);
+    llmoo::DatasetView ds{xs.data(), ys.data(), 32, 8};
+
+    llmoo::TrainConfig tcfg;
+    tcfg.epochs     = 3;
+    tcfg.batch_size = 16;
+    tcfg.lr         = 1e-3f;
+    ASSERT_TRUE(model.train(ds, tcfg));
+
+    EXPECT_TRUE(std::filesystem::exists("/tmp/llmoo_custom_ep_1.gguf"));
+    EXPECT_TRUE(std::filesystem::exists("/tmp/llmoo_custom_ep_2.gguf"));
+    EXPECT_TRUE(std::filesystem::exists("/tmp/llmoo_custom_ep_3.gguf"));
+
+    std::filesystem::remove(tmp_path);
+    for (int e = 0; e <= 3; ++e) {
+        std::filesystem::remove("/tmp/llmoo_custom_ep_" + std::to_string(e) + ".gguf");
+    }
+}
+
+TEST(TrainingTest, WeightFreezeRegexAndInvert) {
+    llmoo::WeightFreezeConfig freeze;
+    freeze.patterns = {"^fc1\\..*", "fc2\\.bias$"};
+    freeze.invert   = false;
+    EXPECT_TRUE(llmoo::is_weight_frozen("fc1.weight", freeze));
+    EXPECT_TRUE(llmoo::is_weight_frozen("fc1.bias", freeze));
+    EXPECT_FALSE(llmoo::is_weight_frozen("fc2.weight", freeze));
+    EXPECT_TRUE(llmoo::is_weight_frozen("fc2.bias", freeze));
+    EXPECT_FALSE(llmoo::is_weight_frozen("fc3.weight", freeze));
+
+    // 反选：仅训练 fc3.*
+    llmoo::WeightFreezeConfig only_fc3;
+    only_fc3.patterns = {"^fc3\\..*"};
+    only_fc3.invert   = true;
+    EXPECT_TRUE(llmoo::is_weight_frozen("fc1.weight", only_fc3));
+    EXPECT_TRUE(llmoo::is_weight_frozen("fc2.weight", only_fc3));
+    EXPECT_FALSE(llmoo::is_weight_frozen("fc3.weight", only_fc3));
+    EXPECT_FALSE(llmoo::is_weight_frozen("fc3.bias", only_fc3));
+
+    // 端到端验证：冻结全部参数时，训练前后 loss 与 accuracy 严格不变
+    llmoo::ModelConfig cfg;
+    cfg.arch = "mnist_mlp";
+    cfg.set("in_dim", 8);
+    cfg.set("hidden1", 16);
+    cfg.set("hidden2", 8);
+    cfg.set("n_cls", 4);
+
+    llmoo::Model model;
+    ASSERT_TRUE(model.init_empty(cfg, make_mnist_mlp_spec(), 42));
+
+    std::vector<float>   xs(64 * 8, 0.5f);
+    std::vector<int32_t> ys(64, 0);
+    for (int i = 0; i < 64; ++i) ys[static_cast<size_t>(i)] = i % 4;
+    llmoo::DatasetView ds{xs.data(), ys.data(), 64, 8};
+
+    llmoo::TrainMetrics before{}, after_frozen{};
+    ASSERT_TRUE(model.evaluate(ds, 32, before));
+
+    llmoo::TrainConfig tcfg;
+    tcfg.epochs     = 3;
+    tcfg.batch_size = 32;
+    tcfg.lr         = 1e-2f;
+    tcfg.frozen_weights.patterns = {".*"};
+    ASSERT_TRUE(model.train(ds, tcfg));
+    ASSERT_TRUE(model.evaluate(ds, 32, after_frozen));
+    EXPECT_NEAR(after_frozen.loss, before.loss, 1e-6);
+    EXPECT_EQ(after_frozen.correct, before.correct);
 }
 
 TEST(TrainingTest, InitValidationRejectsMissingConfigOrSpec) {
@@ -128,7 +225,7 @@ TEST(TrainingTest, InitValidationRejectsMissingConfigOrSpec) {
         bad_cfg.set("n_cls", 4);
 
         llmoo::Model m;
-        EXPECT_FALSE(m.init(bad_cfg, spec, tmp_path, llmoo::BackupPolicy::None, 42));
+        EXPECT_FALSE(m.init(bad_cfg, spec, tmp_path, llmoo::BackupPolicy::none(), 42));
         EXPECT_FALSE(std::filesystem::exists(tmp_path));
     }
 
@@ -146,7 +243,7 @@ TEST(TrainingTest, InitValidationRejectsMissingConfigOrSpec) {
         incomplete_spec.pop_back(); // drop fc3.weight
 
         llmoo::Model m;
-        EXPECT_FALSE(m.init(cfg, incomplete_spec, tmp_path, llmoo::BackupPolicy::None, 42));
+        EXPECT_FALSE(m.init(cfg, incomplete_spec, tmp_path, llmoo::BackupPolicy::none(), 42));
         EXPECT_FALSE(std::filesystem::exists(tmp_path));
     }
 }

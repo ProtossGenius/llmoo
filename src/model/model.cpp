@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <unordered_map>
@@ -15,28 +16,51 @@ namespace llmoo {
 
 namespace {
 
-bool apply_backup_policy(const std::string& path, BackupPolicy policy, std::string* out_err = nullptr) {
-    if (policy == BackupPolicy::None || path.empty()) return true;
+std::string resolve_backup_path(const std::string&  base_path,
+                                const BackupPolicy& policy,
+                                int                 epoch,
+                                const char*         tag) {
+    std::filesystem::path bp(base_path);
+    if (policy.filename_fn) {
+        std::string custom = policy.filename_fn(epoch);
+        if (!custom.empty()) {
+            std::filesystem::path cp(custom);
+            if (cp.is_absolute() || cp.has_parent_path()) {
+                return cp.string();
+            }
+            if (!bp.parent_path().empty()) {
+                return (bp.parent_path() / cp).string();
+            }
+            return cp.string();
+        }
+    }
+
+    const std::string ext  = bp.has_extension() ? bp.extension().string() : std::string(".gguf");
+    const std::string stem = (bp.parent_path() / bp.stem()).string();
+    if (tag && std::string(tag) == "best") {
+        return stem + ".best" + ext;
+    }
+    if (tag && std::string(tag) == "latest") {
+        return stem + ".latest" + ext;
+    }
+    if (tag && std::string(tag) == "epoch") {
+        return stem + ".epoch" + std::to_string(epoch) + ext;
+    }
+    return base_path + ".bak";
+}
+
+bool apply_backup_policy(const std::string& path, const BackupPolicy& policy, std::string* out_err = nullptr) {
+    if (!policy.enabled() || path.empty()) return true;
     std::error_code ec;
     if (!std::filesystem::exists(path, ec)) return true;
 
-    std::string bak_path;
-    if (policy == BackupPolicy::OverwriteBak) {
+    std::string bak_path = resolve_backup_path(path, policy, 0, "bak");
+    if (bak_path == path) {
         bak_path = path + ".bak";
-    } else if (policy == BackupPolicy::Timestamped) {
-        auto now = std::chrono::system_clock::now();
-        std::time_t tt = std::chrono::system_clock::to_time_t(now);
-        std::tm tm_buf{};
-#if defined(_WIN32)
-        localtime_s(&tm_buf, &tt);
-#else
-        localtime_r(&tt, &tm_buf);
-#endif
-        char ts[32];
-        std::strftime(ts, sizeof(ts), "%Y%m%d_%H%M%S", &tm_buf);
-        bak_path = path + "." + std::string(ts) + ".bak";
-    } else {
-        return true;
+    }
+    std::filesystem::path bak_p(bak_path);
+    if (bak_p.has_parent_path() && !bak_p.parent_path().empty()) {
+        std::filesystem::create_directories(bak_p.parent_path(), ec);
     }
 
     std::filesystem::copy_file(path, bak_path, std::filesystem::copy_options::overwrite_existing, ec);
@@ -168,7 +192,7 @@ bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
     weight_shapes_.clear();
     cfg_.clear();
     model_path_    = gguf_path ? std::string(gguf_path) : std::string();
-    backup_policy_ = BackupPolicy::None;
+    backup_policy_ = BackupPolicy::none();
 
     if (!backend_->load_gguf(gguf_path, max_ctx, cfg_, vocab_, weight_shapes_)) {
         return false;
@@ -328,7 +352,7 @@ bool Model::init_empty(const ModelConfig& cfg,
                        uint64_t           seed,
                        const ModelIR&     custom_ir) {
     ModelConfig tmp = cfg;
-    return init(tmp, spec, "", BackupPolicy::None, seed, custom_ir);
+    return init(tmp, spec, "", BackupPolicy::none(), seed, custom_ir);
 }
 
 bool Model::save_gguf(const char* gguf_path) const {
@@ -889,6 +913,21 @@ bool Model::train(const DatasetView& train_data,
     const int n_batches = train_data.n_samples / bs;
     if (n_batches <= 0) return false;
 
+    auto save_checkpoint = [&](int epoch, const char* tag) {
+        if (!backend_ || model_path_.empty()) return;
+        const std::string ckpt_path = resolve_backup_path(model_path_, backup_policy_, epoch, tag);
+        std::error_code ec;
+        std::filesystem::path cp(ckpt_path);
+        if (cp.has_parent_path() && !cp.parent_path().empty()) {
+            std::filesystem::create_directories(cp.parent_path(), ec);
+        }
+        if (!backend_->save_gguf(ckpt_path.c_str(), cfg_)) {
+            std::fprintf(stderr, "[llmoo] Failed to save checkpoint '%s'\n", ckpt_path.c_str());
+        }
+    };
+
+    double best_loss = std::numeric_limits<double>::infinity();
+
     for (int epoch = 1; epoch <= train_cfg.epochs; ++epoch) {
         auto t0 = std::chrono::steady_clock::now();
         if (train_cfg.shuffle) {
@@ -931,9 +970,22 @@ bool Model::train(const DatasetView& train_data,
 
         auto t1 = std::chrono::steady_clock::now();
         double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const double cur_loss = val_ptr ? val_ptr->loss : train_m.loss;
+        if (backup_policy_.save_every_epoch) {
+            save_checkpoint(epoch, "epoch");
+        }
+        if (backup_policy_.save_best && cur_loss < best_loss) {
+            best_loss = cur_loss;
+            save_checkpoint(epoch, "best");
+        }
+
         if (on_epoch) {
             on_epoch(epoch, train_m, val_ptr, elapsed_ms);
         }
+    }
+
+    if (backup_policy_.save_latest) {
+        save_checkpoint(train_cfg.epochs, "latest");
     }
 
     return true;

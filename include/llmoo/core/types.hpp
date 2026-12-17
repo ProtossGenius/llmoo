@@ -6,6 +6,7 @@
 #include <functional>
 #include <initializer_list>
 #include <nlohmann/json.hpp>
+#include <regex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -82,11 +83,35 @@ enum class OptimizerType : uint8_t {
     SGD,
 };
 
-// 模型文件备份策略（初始化加载已有模型或覆盖保存时生效）
-enum class BackupPolicy : uint8_t {
-    None,         // 不备份
-    OverwriteBak, // 备份为 <path>.bak（覆盖旧备份）
-    Timestamped,  // 备份为 <path>.<YYYYMMDD_HHMMSS>.bak
+// 模型文件备份策略（初始化加载已有模型、保存覆盖以及训练节点 checkpoint 时生效）
+struct BackupPolicy {
+    bool                               save_latest      = false; // 训练结束时保存最新节点数据
+    bool                               save_best        = false; // 验证集（无验证集时取训练集）loss 最优时保存最优节点数据
+    bool                               save_every_epoch = false; // 每轮结束时备份该轮节点数据
+    std::function<std::string(int)>    filename_fn;              // 自定义备份文件名规则：入参为轮次数（0 表示 init 预备份），出参为文件名/路径
+
+    static BackupPolicy none() noexcept { return BackupPolicy{}; }
+    static BackupPolicy latest() {
+        BackupPolicy p;
+        p.save_latest = true;
+        return p;
+    }
+    static BackupPolicy best_and_latest() {
+        BackupPolicy p;
+        p.save_best   = true;
+        p.save_latest = true;
+        return p;
+    }
+    static BackupPolicy every_epoch(std::function<std::string(int)> fn = nullptr) {
+        BackupPolicy p;
+        p.save_every_epoch = true;
+        p.filename_fn      = std::move(fn);
+        return p;
+    }
+
+    bool enabled() const noexcept {
+        return save_latest || save_best || save_every_epoch || static_cast<bool>(filename_fn);
+    }
 };
 
 struct TensorShape {
@@ -434,17 +459,43 @@ struct VocabData {
     int                      eos_id = 151645;
 };
 
+// 权重冻结规则：支持多个正则表达式与反选（invert=true 时仅训练匹配项）
+struct WeightFreezeConfig {
+    std::vector<std::string> patterns;       // 正则表达式列表，任一命中即视为 matched
+    bool                     invert = false; // false: 命中即冻结；true: 未命中即冻结
+
+    bool empty() const noexcept { return patterns.empty(); }
+};
+
+inline bool is_weight_frozen(const std::string& name, const WeightFreezeConfig& cfg) {
+    if (cfg.patterns.empty()) return false;
+    bool matched = false;
+    for (const auto& pat : cfg.patterns) {
+        if (pat.empty()) continue;
+        try {
+            if (std::regex_search(name, std::regex(pat))) {
+                matched = true;
+                break;
+            }
+        } catch (const std::regex_error&) {
+            // 忽略无效正则，避免运行时崩溃
+        }
+    }
+    return cfg.invert ? !matched : matched;
+}
+
 struct TrainConfig {
-    int           epochs       = 10;
-    int           batch_size   = 64;
-    float         lr           = 1e-3f;
-    float         weight_decay = 1e-4f;
-    float         beta1        = 0.9f;
-    float         beta2        = 0.999f;
-    float         eps          = 1e-8f;
-    OptimizerType optimizer    = OptimizerType::AdamW;
-    bool          shuffle      = true;
-    uint64_t      seed         = 42;
+    int                epochs         = 10;
+    int                batch_size     = 64;
+    float              lr             = 1e-3f;
+    float              weight_decay   = 1e-4f;
+    float              beta1          = 0.9f;
+    float              beta2          = 0.999f;
+    float              eps            = 1e-8f;
+    OptimizerType      optimizer      = OptimizerType::AdamW;
+    bool               shuffle        = true;
+    uint64_t           seed           = 42;
+    WeightFreezeConfig frozen_weights; // 锁定不参与训练的权重（支持多正则 + 反选）
 };
 
 struct TrainMetrics {

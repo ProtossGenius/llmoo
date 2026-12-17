@@ -448,11 +448,45 @@ public:
         if (batch_size <= 0 || in_dim <= 0 || n_cls <= 0) return false;
         if (static_cast<int>(labels.size()) < batch_size) return false;
 
-        // 若从已有 GGUF 恢复训练，确保 F32 权重标记为可训练参数
+        // 标记可训练参数并应用正则权重冻结策略
+        int trainable_count = 0;
         for (const auto& kv : weights_) {
-            if (kv.second && kv.second->type == GGML_TYPE_F32) {
+            if (!kv.second || kv.second->type != GGML_TYPE_F32) continue;
+            if (is_weight_frozen(kv.first, train_cfg.frozen_weights)) {
+                kv.second->flags &= ~GGML_TENSOR_FLAG_PARAM;
+            } else {
                 ggml_set_param(kv.second);
+                ++trainable_count;
             }
+        }
+        // 当全部权重均被冻结时，GGML 的 backward 会触发 any_params 断言，改为仅执行前向评估
+        if (trainable_count == 0) {
+            std::vector<float> logits;
+            if (!forward_batch(compiled, inputs, batch_size, logits)) return false;
+            double total_loss = 0.0;
+            int    correct    = 0;
+            for (int b = 0; b < batch_size; ++b) {
+                const float* row = logits.data() + static_cast<size_t>(b) * static_cast<size_t>(n_cls);
+                float max_v = row[0];
+                int   pred  = 0;
+                for (int c = 1; c < n_cls; ++c) {
+                    if (row[c] > max_v) { max_v = row[c]; pred = c; }
+                }
+                double sum_exp = 0.0;
+                for (int c = 0; c < n_cls; ++c) {
+                    sum_exp += std::exp(static_cast<double>(row[c] - max_v));
+                }
+                const int lbl = labels[static_cast<size_t>(b)];
+                if (lbl >= 0 && lbl < n_cls) {
+                    total_loss += -(static_cast<double>(row[lbl] - max_v) - std::log(sum_exp));
+                    if (pred == lbl) ++correct;
+                }
+            }
+            out_metrics.total    = batch_size;
+            out_metrics.correct  = correct;
+            out_metrics.loss     = total_loss / static_cast<double>(batch_size);
+            out_metrics.accuracy = static_cast<double>(correct) / static_cast<double>(batch_size);
+            return true;
         }
 
         if (!ensure_train_context(compiled, train_cfg)) {
