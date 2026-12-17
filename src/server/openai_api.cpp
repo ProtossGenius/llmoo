@@ -684,10 +684,35 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
                     }
                 }
 
+                // 缓冲跨 token 截断的 UTF-8 多字节序列，防止发出非法 UTF-8 导致 Codex 报 error decoding response body
+                auto take_valid_utf8_prefix = [](std::string& buf) -> std::string {
+                    size_t n = buf.size();
+                    if (n == 0) return {};
+                    size_t tail = 0;
+                    // 检查末尾最多 3 字节是否是一个未完结的 UTF-8 起始序列
+                    for (size_t back = 1; back <= 3 && back <= n; ++back) {
+                        unsigned char c = static_cast<unsigned char>(buf[n - back]);
+                        if ((c & 0xC0) == 0x80) continue; // continuation byte
+                        size_t expected = 1;
+                        if ((c & 0xE0) == 0xC0)      expected = 2;
+                        else if ((c & 0xF0) == 0xE0) expected = 3;
+                        else if ((c & 0xF8) == 0xF0) expected = 4;
+                        if (back < expected) {
+                            tail = back;
+                        }
+                        break;
+                    }
+                    if (tail == n) return {};
+                    std::string out = buf.substr(0, n - tail);
+                    buf.erase(0, n - tail);
+                    return out;
+                };
+
                 const std::string msg_item_id = resp_id + "-msg";
                 bool msg_opened = false;
                 std::string raw_text;
                 std::string streamed_text;
+                std::string utf8_pending;
                 GenerateStats stats;
                 {
                     std::lock_guard<std::mutex> lk(ctx.mu);
@@ -698,6 +723,9 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
                             if (raw_text.find("<tool_call>") != std::string::npos) {
                                 return true; // Defer tool_call XML until complete
                             }
+                            utf8_pending += delta;
+                            std::string safe_delta = take_valid_utf8_prefix(utf8_pending);
+                            if (safe_delta.empty()) return true;
                             if (!msg_opened) {
                                 msg_opened = true;
                                 std::ostringstream oi;
@@ -710,10 +738,10 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
                                    << ",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}";
                                 if (!send_event("response.content_part.added", op.str())) return false;
                             }
-                            streamed_text += delta;
+                            streamed_text += safe_delta;
                             std::ostringstream od;
                             od << "{\"type\":\"response.output_text.delta\",\"item_id\":" << json_quote(msg_item_id)
-                               << ",\"output_index\":0,\"content_index\":0,\"delta\":" << json_quote(delta) << "}";
+                               << ",\"output_index\":0,\"content_index\":0,\"delta\":" << json_quote(safe_delta) << "}";
                             return send_event("response.output_text.delta", od.str());
                         });
                 }

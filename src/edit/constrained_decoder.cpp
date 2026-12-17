@@ -570,6 +570,7 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
         for (const auto& t : Protocol::top_level_open_tags()) {
             if (t == "<@@DROP>" && ctx.loaded_refs.empty()) continue;
             if ((t == "<@@READ>" || t == "<@@REPLACE>" || t == "<@@REPLACE_ALL>") && ctx.workspace_files.empty()) continue;
+            if (t == "<@@CREATE>" && ctx.disallow_create) continue;
             top_cands.push_back(t);
             top_cands.push_back("\n" + t);
         }

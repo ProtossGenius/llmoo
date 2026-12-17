@@ -308,6 +308,7 @@ int main(int argc, char** argv) {
     double session_prefill_ms = 0.0;
     double session_decode_ms  = 0.0;
     int    turn               = 0;
+    bool   disallow_create_next = false;
 
     while (max_turns <= 0 || turn < max_turns) {
         ++turn;
@@ -332,6 +333,8 @@ int main(int argc, char** argv) {
         }
         cctx.loaded_refs     = context.loaded_refs();
         cctx.task_ids        = task_tree.all_ids();
+        cctx.disallow_create = disallow_create_next;
+        disallow_create_next = false;
         cctx.file_loader     = [&](const std::string& p, std::string& content) {
             return executor.read_full_file(p, content);
         };
@@ -402,9 +405,10 @@ int main(int argc, char** argv) {
                     std::error_code ec_exist;
                     if (std::filesystem::exists(target_p, ec_exist) && !ec_exist &&
                         std::filesystem::file_size(target_p, ec_exist) > 0 && !ec_exist) {
-                        std::string msg = blk.file + " 已存在，禁止重复使用 <@@CREATE> 覆盖；请用 <@@READ> 查看对应区间并用 <@@REPLACE> 精准修改。";
+                        std::string msg = blk.file + " 已存在，禁止重复使用 <@@CREATE> 覆盖；下一轮已临时禁用 <@@CREATE>，请直接用 <@@READ> 或 <@@REPLACE> / <@@REPLACE_ALL> 精准修改。";
                         std::cout << "[CREATE SKIPPED] " << msg << "\n";
                         feedback << "[CREATE ERR] " << msg << "\n";
+                        disallow_create_next = true;
                         break;
                     }
                     if (executor.create_file(blk.file, blk.text, &err)) {

@@ -94,6 +94,9 @@ int main(int argc, char* argv[]) {
     llmoo::OpenAiServerContext ctx{model, model_mu, model_name};
 
     httplib::Server svr;
+    svr.set_read_timeout(600, 0);
+    svr.set_write_timeout(600, 0);
+    svr.set_idle_interval(0, 100000);
     llmoo::register_openai_routes(svr, ctx);
 
     g_server = &svr;

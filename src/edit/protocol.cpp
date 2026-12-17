@@ -119,6 +119,7 @@ std::string Protocol::system_protocol_prompt() {
         "7. <@@EXEC>shell command</@@EXEC>\n"
         "8. <@@SELECT><@@QUESTION>question</@@QUESTION><@@OPT>opt1</@@OPT><@@OPT>opt2</@@OPT></@@SELECT>\n"
         "Rules:\n"
+        "- NEVER use <@@CREATE> on a file that already appears in WORKSPACE FILES; always use <@@READ> (if needed) and <@@REPLACE> / <@@REPLACE_ALL> to edit existing files.\n"
         "- Keep tags minimal: emit at most 1 short <@@DESC> or <@@TASK> per turn, and spend most tokens on real code in <@@CREATE>/<@@REPLACE> and commands in <@@EXEC>.\n"
         "- Organize single-file sources with `// === SECTION: <name> ===` headers so you can <@@READ> by line range and <@@DROP> stale snippets.\n"
         "- <@@EXEC> runs automatically inside the sandbox; do NOT emit <@@SELECT> unless truly blocked.\n";

@@ -204,6 +204,7 @@ struct EditConstraintsContext {
     std::vector<std::string>                              loaded_refs;
     std::vector<std::string>                              task_ids;
     std::function<bool(const std::string&, std::string&)> file_loader;
+    bool                                                  disallow_create = false; // 上一轮触发重复 CREATE 拦截后临时禁用 <@@CREATE>
 };
 
 using EditStreamCallback = std::function<void(const std::string& delta)>;
