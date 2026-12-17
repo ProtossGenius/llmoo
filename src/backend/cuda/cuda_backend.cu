@@ -2301,36 +2301,50 @@ private:
                 const half* v_ptr = vc.d_f16 + static_cast<size_t>(vref.second) * static_cast<size_t>(vc.spec.length) * static_cast<size_t>(vc.spec.feature_dim);
                 const int cur_hd = sh.head_dim;
                 const int ring_len = sh.ring_len;
+                // 当总序列长度不超过 ring_len 时滑窗不会回绕，等价于线性因果 Attention
+                const int eff_ring_len = (ring_len > 0 && (n_past + L) > ring_len) ? ring_len : 0;
                 if (L == 1) {
                     cuda_kernels::gqa_attention_decode_f16_kernel<<<sh.n_head, 256, 0, stream_>>>(
                         slot_bufs_.at(node.in0), k_ptr, v_ptr, slot_bufs_.at(node.out),
-                        sh.n_head, sh.n_head_kv, cur_hd, n_past, nullptr, sh.scale, ring_len);
-                } else if (ring_len == 0 && cur_hd == 64) {
+                        sh.n_head, sh.n_head_kv, cur_hd, n_past, nullptr, sh.scale, eff_ring_len);
+                } else if (eff_ring_len == 0 && cur_hd == 64) {
                     dim3 grid((L + 31) / 32, sh.n_head);
                     cuda_kernels_sm61::gqa_attention_prefill_flash_2d_hd64_kernel<<<grid, 128, 0, stream_>>>(
                         slot_bufs_.at(node.in0), k_ptr, v_ptr, slot_bufs_.at(node.out),
                         L, sh.n_head, sh.n_head_kv, n_past, sh.scale);
-                } else if (ring_len == 0 && cur_hd == 128) {
+                } else if (eff_ring_len == 0 && cur_hd == 128) {
                     dim3 grid((L + 31) / 32, sh.n_head);
                     cuda_kernels_sm61::gqa_attention_prefill_flash_opt_kernel<128><<<grid, 128, 0, stream_>>>(
                         slot_bufs_.at(node.in0), k_ptr, v_ptr, slot_bufs_.at(node.out),
                         L, sh.n_head, sh.n_head_kv, n_past, sh.scale);
-                } else if (ring_len == 0 && cur_hd <= 128 && (cur_hd & 1) == 0) {
+                } else if (eff_ring_len == 0 && cur_hd <= 128 && (cur_hd & 1) == 0) {
                     dim3 grid((L + 3) / 4, sh.n_head);
                     const size_t smem_bytes = static_cast<size_t>(2 * 32 * cur_hd) * sizeof(half);
                     cuda_kernels::gqa_attention_prefill_flash_f16_kernel<<<grid, 128, smem_bytes, stream_>>>(
                         slot_bufs_.at(node.in0), k_ptr, v_ptr, slot_bufs_.at(node.out),
                         L, sh.n_head, sh.n_head_kv, cur_hd, n_past, sh.scale);
                 } else if ((cur_hd & 1) == 0 && cur_hd <= 512) {
-                    dim3 grid(L, sh.n_head);
-                    cuda_kernels::gqa_attention_prefill_fast_f16_kernel<<<grid, 128, 0, stream_>>>(
-                        slot_bufs_.at(node.in0), k_ptr, v_ptr, slot_bufs_.at(node.out),
-                        L, sh.n_head, sh.n_head_kv, cur_hd, n_past, sh.scale, ring_len);
+                    const int gqa_ratio = sh.n_head / sh.n_head_kv;
+                    const int bh = (gqa_ratio % 8 == 0) ? 8 :
+                                   (gqa_ratio % 4 == 0) ? 4 :
+                                   (gqa_ratio % 2 == 0) ? 2 : 1;
+                    const int bq = 8 / bh;
+                    dim3 grid((L + bq - 1) / bq, sh.n_head / bh);
+                    const size_t smem_bytes = static_cast<size_t>(2 * 16 * cur_hd) * sizeof(half);
+                    if (eff_ring_len > 0) {
+                        cuda_kernels::gqa_attention_prefill_tiled_f16_kernel<true><<<grid, 256, smem_bytes, stream_>>>(
+                            slot_bufs_.at(node.in0), k_ptr, v_ptr, slot_bufs_.at(node.out),
+                            L, sh.n_head, sh.n_head_kv, cur_hd, n_past, sh.scale, eff_ring_len, bh, bq);
+                    } else {
+                        cuda_kernels::gqa_attention_prefill_tiled_f16_kernel<false><<<grid, 256, smem_bytes, stream_>>>(
+                            slot_bufs_.at(node.in0), k_ptr, v_ptr, slot_bufs_.at(node.out),
+                            L, sh.n_head, sh.n_head_kv, cur_hd, n_past, sh.scale, 0, bh, bq);
+                    }
                 } else {
                     dim3 grid(L, sh.n_head);
                     cuda_kernels::gqa_attention_prefill_f16_kernel<<<grid, 32, 0, stream_>>>(
                         slot_bufs_.at(node.in0), k_ptr, v_ptr, slot_bufs_.at(node.out),
-                        L, sh.n_head, sh.n_head_kv, cur_hd, n_past, sh.scale, ring_len);
+                        L, sh.n_head, sh.n_head_kv, cur_hd, n_past, sh.scale, eff_ring_len);
                 }
                 if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
                 return true;

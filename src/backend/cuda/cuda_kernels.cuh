@@ -1979,4 +1979,147 @@ __global__ void gqa_attention_prefill_fast_f16_kernel(const float* __restrict__ 
     }
 }
 
+// 8-Warp (256 threads) 通用分块 GQA FlashAttention Prefill：
+// 支持任意偶数 head_dim <= 512、滑窗 ring_len（编译期 HAS_RING 消除取模），
+// 自动按 gqa_ratio 共享 kv_h（bh * bq == 8），BKV=16 tile 级 online softmax。
+template <bool HAS_RING>
+__global__ void gqa_attention_prefill_tiled_f16_kernel(const float* __restrict__ q,
+                                                       const half* __restrict__ k_cache,
+                                                       const half* __restrict__ v_cache,
+                                                       float* __restrict__ out,
+                                                       int L,
+                                                       int n_head,
+                                                       int n_head_kv,
+                                                       int head_dim,
+                                                       int n_past,
+                                                       float scale,
+                                                       int ring_len,
+                                                       int bh,
+                                                       int bq) {
+    constexpr int BKV = 16;
+
+    const int tid       = threadIdx.x; // 0..255
+    const int wid       = tid >> 5;    // 0..7
+    const int lane      = tid & 31;    // 0..31
+    const int h_local   = wid % bh;
+    const int q_local   = wid / bh;
+    const int h         = blockIdx.y * bh + h_local;
+    const int q_base    = blockIdx.x * bq;
+    const int q_idx     = q_base + q_local;
+    const int gqa_ratio = n_head / n_head_kv;
+    const int kv_h      = (blockIdx.y * bh) / gqa_ratio;
+    const int kv_dim    = n_head_kv * head_dim;
+    const int half2_d   = head_dim >> 1;
+
+    const bool active   = (q_idx < L) && (h < n_head);
+    const int my_kv_len = active ? (n_past + q_idx + 1) : 0;
+    const int my_t_start = (HAS_RING && my_kv_len > ring_len) ? (my_kv_len - ring_len) : 0;
+
+    const int block_kv_len  = n_past + min(L, q_base + bq);
+    const int block_t_start = (HAS_RING && (n_past + q_base + 1) > ring_len)
+                                  ? (n_past + q_base + 1 - ring_len)
+                                  : 0;
+
+    extern __shared__ __align__(16) half sm_kv[];
+    half2* smK2 = reinterpret_cast<half2*>(sm_kv);
+    half2* smV2 = smK2 + BKV * half2_d;
+
+    float2 q_reg[8];
+    float2 o_reg[8];
+    int n_pair = 0;
+    if (active) {
+        const float2* q_ptr2 = reinterpret_cast<const float2*>(
+            q + (static_cast<size_t>(q_idx) * static_cast<size_t>(n_head) + h) * static_cast<size_t>(head_dim));
+        for (int p = lane; p < half2_d; p += 32) {
+            const float2 qv = q_ptr2[p];
+            q_reg[n_pair] = make_float2(qv.x * scale, qv.y * scale);
+            o_reg[n_pair] = make_float2(0.0f, 0.0f);
+            n_pair++;
+        }
+    }
+
+    float m_w = -FLT_MAX;
+    float l_w = 0.0f;
+
+    for (int t0 = block_t_start; t0 < block_kv_len; t0 += BKV) {
+        const int tile_len = min(BKV, block_kv_len - t0);
+        const int total_h2 = tile_len * half2_d;
+
+        for (int idx = tid; idx < total_h2; idx += 256) {
+            const int tk = idx / half2_d;
+            const int p  = idx % half2_d;
+            const int t  = t0 + tk;
+            const int slot_t = HAS_RING ? (t % ring_len) : t;
+            const half2* gk2 = reinterpret_cast<const half2*>(
+                k_cache + static_cast<size_t>(slot_t) * static_cast<size_t>(kv_dim) + kv_h * head_dim);
+            const half2* gv2 = reinterpret_cast<const half2*>(
+                v_cache + static_cast<size_t>(slot_t) * static_cast<size_t>(kv_dim) + kv_h * head_dim);
+            smK2[idx] = gk2[p];
+            smV2[idx] = gv2[p];
+        }
+        __syncthreads();
+
+        if (active) {
+            const int valid_start = max(t0, my_t_start);
+            const int valid_end   = min(t0 + tile_len, my_kv_len);
+            if (valid_start < valid_end) {
+                const int tk_lo = valid_start - t0;
+                const int tk_hi = valid_end - t0;
+
+                float tile_max = m_w;
+                float my_score = -FLT_MAX;
+                for (int tk = tk_lo; tk < tk_hi; ++tk) {
+                    const half2* kt2 = smK2 + tk * half2_d;
+                    float dot = 0.0f;
+                    int e = 0;
+                    for (int p = lane; p < half2_d; p += 32) {
+                        const float2 kf = __half22float2(kt2[p]);
+                        dot = fmaf(q_reg[e].x, kf.x, fmaf(q_reg[e].y, kf.y, dot));
+                        e++;
+                    }
+                    dot = __shfl_sync(0xffffffffu, warp_reduce_sum(dot), 0);
+                    if (dot > tile_max) tile_max = dot;
+                    if (lane == tk) my_score = dot;
+                }
+
+                const float alpha = (m_w == -FLT_MAX) ? 0.0f : expf(m_w - tile_max);
+                l_w *= alpha;
+                for (int e = 0; e < n_pair; ++e) {
+                    o_reg[e].x *= alpha;
+                    o_reg[e].y *= alpha;
+                }
+
+                const float my_prob = (lane >= tk_lo && lane < tk_hi) ? expf(my_score - tile_max) : 0.0f;
+                const float tile_l  = __shfl_sync(0xffffffffu, warp_reduce_sum(my_prob), 0);
+                l_w += tile_l;
+
+                for (int tk = tk_lo; tk < tk_hi; ++tk) {
+                    const float prob = __shfl_sync(0xffffffffu, my_prob, tk);
+                    const half2* vt2 = smV2 + tk * half2_d;
+                    int e = 0;
+                    for (int p = lane; p < half2_d; p += 32) {
+                        const float2 vf = __half22float2(vt2[p]);
+                        o_reg[e].x = fmaf(prob, vf.x, o_reg[e].x);
+                        o_reg[e].y = fmaf(prob, vf.y, o_reg[e].y);
+                        e++;
+                    }
+                }
+                m_w = tile_max;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (active) {
+        const float inv_l = (l_w > 0.0f) ? (1.0f / l_w) : 0.0f;
+        float2* o_ptr2 = reinterpret_cast<float2*>(
+            out + (static_cast<size_t>(q_idx) * static_cast<size_t>(n_head) + h) * static_cast<size_t>(head_dim));
+        int e = 0;
+        for (int p = lane; p < half2_d; p += 32) {
+            o_ptr2[p] = make_float2(o_reg[e].x * inv_l, o_reg[e].y * inv_l);
+            e++;
+        }
+    }
+}
+
 } // namespace llmoo::cuda_kernels

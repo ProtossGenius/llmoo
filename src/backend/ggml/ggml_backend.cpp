@@ -160,7 +160,9 @@ public:
                 case GGUF_TYPE_ARRAY: {
                     const size_t n = gguf_get_arr_n(gctx, i);
                     const auto at  = gguf_get_arr_type(gctx, i);
-                    if (n > 0 && n <= 4096) {
+                    if (n > 0 && n <= 4096 &&
+                        (at == GGUF_TYPE_UINT32 || at == GGUF_TYPE_INT32 ||
+                         at == GGUF_TYPE_UINT64 || at == GGUF_TYPE_INT64)) {
                         const void* data = gguf_get_arr_data(gctx, i);
                         if (at == GGUF_TYPE_UINT32) {
                             cfg_.set(k, static_cast<int64_t>(static_cast<const uint32_t*>(data)[0]));
