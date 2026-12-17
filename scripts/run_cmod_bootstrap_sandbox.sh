@@ -14,6 +14,12 @@ ARCH_NAME="$(uname -m)"
 
 USE_SANDBOX=1
 FAST_FILL="${FAST_FILL:-1}"
+if [[ "$OS_NAME" == "Darwin" ]]; then
+  USE_MTP="${USE_MTP:-1}"
+else
+  USE_MTP="${USE_MTP:-0}"
+fi
+MTP_DRAFTS="${MTP_DRAFTS:-0}"
 if [[ "${NO_SANDBOX:-0}" == "1" || "${NO_BWRAP:-0}" == "1" ]]; then
   USE_SANDBOX=0
 fi
@@ -26,6 +32,18 @@ while [[ $# -gt 0 ]]; do
     --no-fast-fill)
       FAST_FILL=0
       shift
+      ;;
+    --mtp)
+      USE_MTP=1
+      shift
+      ;;
+    --no-mtp)
+      USE_MTP=0
+      shift
+      ;;
+    --drafts)
+      MTP_DRAFTS="$2"
+      shift 2
       ;;
     *)
       break
@@ -123,6 +141,9 @@ CLIENT_ARGS=(
 if [[ "$FAST_FILL" == "0" ]]; then
   CLIENT_ARGS+=(--no-ff --no-spec)
 fi
+if [[ "$USE_MTP" == "1" ]]; then
+  CLIENT_ARGS+=(--mtp --drafts "$MTP_DRAFTS")
+fi
 
 if [[ "$USE_SANDBOX" == "1" && "$OS_NAME" == "Darwin" ]]; then
   if ! command -v sandbox-exec >/dev/null 2>&1; then
@@ -147,7 +168,7 @@ SB_EOF
   echo "[Sandbox] Files   : ${SANDBOX_DIR}/compiler.cpp & compiler.cm"
   echo "[Sandbox] Log     : ${LOG_FILE}"
   echo "[Sandbox] Client  : ${CLIENT_BIN}"
-  echo "[Sandbox] Model   : ${MODEL_PATH} (max_ctx=${MAX_CTX}, max_new=${MAX_NEW}, PLE_SSD_OFFLOAD=${LLMOO_PLE_SSD_OFFLOAD})"
+  echo "[Sandbox] Model   : ${MODEL_PATH} (max_ctx=${MAX_CTX}, max_new=${MAX_NEW}, fast_fill=${FAST_FILL}, mtp=${USE_MTP}, drafts=${MTP_DRAFTS}, PLE_SSD_OFFLOAD=${LLMOO_PLE_SSD_OFFLOAD})"
   echo "[Sandbox] Gate    : 自举未通过（stage2.s == stage3.s）前不会停止"
 
   (cd "$SANDBOX_DIR" && sandbox-exec -f "$SB_PROFILE" "$CLIENT_BIN" "${CLIENT_ARGS[@]}") 2>&1 | tee -a "$LOG_FILE"
