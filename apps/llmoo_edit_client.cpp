@@ -27,6 +27,7 @@ void print_usage(const char* prog) {
                  "  --workspace <dir>   Writable workspace directory (default: .)\n"
                  "  --max-ctx <N>       Model context size (default: 8192)\n"
                  "  --max-new <N>       Max new tokens per turn (default: 1024)\n"
+                 "  --max-draft <N>     Max speculative draft tokens per verify step (default: 32)\n"
                  "  --max-turns <N>     Max auto-advance turns (0 = unlimited, default: 0)\n"
                  "  --task <text>       Initial root task description\n"
                  "  --task-file <path>  JSON file to persist task tree\n"
@@ -122,6 +123,10 @@ int main(int argc, char** argv) {
             std::string v;
             if (!next_val(v)) { print_usage(argv[0]); return 1; }
             dec_opts.max_new_tokens = std::stoi(v);
+        } else if (arg == "--max-draft") {
+            std::string v;
+            if (!next_val(v)) { print_usage(argv[0]); return 1; }
+            dec_opts.max_draft_tokens = std::stoi(v);
         } else if (arg == "--max-turns") {
             std::string v;
             if (!next_val(v)) { print_usage(argv[0]); return 1; }

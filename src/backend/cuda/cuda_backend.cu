@@ -569,6 +569,103 @@ public:
         return true;
     }
 
+    // 单次批量 Prefill 投机验证：一次前向计算全部 M=1+K 行 logits，GPU 端 argmax_batch_kernel 并行求全行 argmax，
+    // 仅回传 M*4 字节 token_id；使用独立 d_verify_logits_ 缓冲不破坏已捕获的 Decode CUDA Graph。
+    bool verify_draft_tokens(const CompiledIR&           compiled,
+                             int32_t                     anchor_token,
+                             const std::vector<int32_t>& draft_tokens,
+                             int                         n_past,
+                             int&                        out_accepted,
+                             int32_t&                    out_next_token,
+                             std::vector<float>*         out_next_logits = nullptr) override {
+        out_accepted   = 0;
+        out_next_token = 0;
+        if (draft_tokens.empty()) {
+            if (out_next_logits != nullptr) {
+                if (!execute(compiled, {anchor_token}, n_past, *out_next_logits) || out_next_logits->empty()) {
+                    return false;
+                }
+                int32_t best = 0;
+                for (size_t i = 1; i < out_next_logits->size(); ++i) {
+                    if ((*out_next_logits)[i] > (*out_next_logits)[static_cast<size_t>(best)]) {
+                        best = static_cast<int32_t>(i);
+                    }
+                }
+                out_next_token = best;
+                return true;
+            }
+            return execute_greedy(compiled, {anchor_token}, n_past, out_next_token);
+        }
+
+        const int K = static_cast<int>(draft_tokens.size());
+        const int M = K + 1;
+        if (!ensure_slot_buffers(compiled, M)) return false;
+        if (!ensure_prefill_tokens(M)) return false;
+
+        int n_vocab = cfg_.get_any_or<int>({"n_vocab", "n_cls"}, 0);
+        if (auto it = compiled.slot_feature_dims.find("logits");
+            it != compiled.slot_feature_dims.end() && it->second > 0) {
+            n_vocab = it->second;
+        }
+        if (n_vocab <= 0) return false;
+
+        const size_t need_logits = static_cast<size_t>(M) * static_cast<size_t>(n_vocab);
+        if (d_verify_logits_elems_ < need_logits) {
+            if (d_verify_logits_) cudaFree(d_verify_logits_);
+            LLMOO_CUDA_CHECK(cudaMalloc(&d_verify_logits_, need_logits * sizeof(float)));
+            d_verify_logits_elems_ = need_logits;
+        }
+        if (d_verify_out_cap_ < M) {
+            if (d_verify_out_toks_) cudaFree(d_verify_out_toks_);
+            LLMOO_CUDA_CHECK(cudaMalloc(&d_verify_out_toks_, static_cast<size_t>(M) * sizeof(int32_t)));
+            d_verify_out_cap_ = M;
+        }
+
+        std::vector<int32_t> batch;
+        batch.reserve(static_cast<size_t>(M));
+        batch.push_back(anchor_token);
+        batch.insert(batch.end(), draft_tokens.begin(), draft_tokens.end());
+
+        LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_prefill_toks_, batch.data(),
+                                         static_cast<size_t>(M) * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, stream_));
+
+        float* saved_logits_ptr = slot_bufs_.at("logits");
+        slot_bufs_["logits"]    = d_verify_logits_;
+        const bool ok = run_prefill_plan(compiled, M, n_past, /*run_argmax=*/false, /*keep_all_logits=*/true);
+        slot_bufs_["logits"] = saved_logits_ptr;
+        if (!ok) return false;
+
+        cuda_kernels_sm61::argmax_batch_kernel<<<M, 256, 0, stream_>>>(d_verify_logits_, n_vocab, d_verify_out_toks_);
+
+        std::vector<int32_t> h_preds(static_cast<size_t>(M), 0);
+        LLMOO_CUDA_CHECK(cudaMemcpyAsync(h_preds.data(), d_verify_out_toks_,
+                                         static_cast<size_t>(M) * sizeof(int32_t),
+                                         cudaMemcpyDeviceToHost, stream_));
+        LLMOO_CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+        int mismatch_idx = K;
+        for (int i = 0; i < K; ++i) {
+            if (h_preds[static_cast<size_t>(i)] == draft_tokens[static_cast<size_t>(i)]) {
+                out_accepted += 1;
+            } else {
+                mismatch_idx = i;
+                break;
+            }
+        }
+        out_next_token = h_preds[static_cast<size_t>(mismatch_idx)];
+
+        if (out_next_logits != nullptr) {
+            out_next_logits->resize(static_cast<size_t>(n_vocab));
+            const float* row_ptr = d_verify_logits_ + static_cast<size_t>(mismatch_idx) * static_cast<size_t>(n_vocab);
+            LLMOO_CUDA_CHECK(cudaMemcpyAsync(out_next_logits->data(), row_ptr,
+                                             static_cast<size_t>(n_vocab) * sizeof(float),
+                                             cudaMemcpyDeviceToHost, stream_));
+            LLMOO_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        }
+        return true;
+    }
+
     bool forward_batch(const CompiledIR&         compiled,
                        const std::vector<float>& inputs,
                        int                       batch_size,
@@ -1920,9 +2017,13 @@ private:
     // ------------------------------------------------------------------------
     // Prefill 执行流（L > 1：cuBLAS SGEMM + 自动末 token 切片 + 末 token GEMV）
     // ------------------------------------------------------------------------
-    bool run_prefill_plan(const CompiledIR& compiled, int L, int n_past, bool run_argmax) {
+    bool run_prefill_plan(const CompiledIR& compiled,
+                          int               L,
+                          int               n_past,
+                          bool              run_argmax,
+                          bool              keep_all_logits = false) {
         const auto& ops        = compiled.ir.ops;
-        const int   slice_op   = compiled.prefill_last_token_slice_op;
+        const int   slice_op   = keep_all_logits ? -1 : compiled.prefill_last_token_slice_op;
         int         cur_L      = L;
         int         cur_n_past = n_past;
         prefill_q8_slot_.clear();
@@ -2625,7 +2726,9 @@ private:
         if (d_arg_idxs_)     { cudaFree(d_arg_idxs_);     d_arg_idxs_     = nullptr; }
         if (d_act_qs_)       { cudaFree(d_act_qs_);       d_act_qs_       = nullptr; }
         if (d_act_d_)        { cudaFree(d_act_d_);        d_act_d_        = nullptr; q8_act_cap_ = 0; }
-        if (d_history_)      { cudaFree(d_history_);      d_history_      = nullptr; d_history_cap_ = 0; }
+        if (d_history_)         { cudaFree(d_history_);         d_history_         = nullptr; d_history_cap_ = 0; }
+        if (d_verify_logits_)   { cudaFree(d_verify_logits_);   d_verify_logits_   = nullptr; d_verify_logits_elems_ = 0; }
+        if (d_verify_out_toks_) { cudaFree(d_verify_out_toks_); d_verify_out_toks_ = nullptr; d_verify_out_cap_ = 0; }
         if (d_sp_k_cache_)   { cudaFree(d_sp_k_cache_);   d_sp_k_cache_   = nullptr; sp_kv_cap_elems_ = 0; }
         if (d_sp_v_cache_)   { cudaFree(d_sp_v_cache_);   d_sp_v_cache_   = nullptr; }
         if (d_sp_pos_)       { cudaFree(d_sp_pos_);       d_sp_pos_       = nullptr; sp_meta_cap_ = 0; }
@@ -2681,6 +2784,10 @@ private:
     int         prefill_q8_L_        = 0;
     int32_t*    d_history_           = nullptr;
     int         d_history_cap_       = 0;
+    float*      d_verify_logits_     = nullptr;
+    size_t      d_verify_logits_elems_ = 0;
+    int32_t*    d_verify_out_toks_   = nullptr;
+    int         d_verify_out_cap_    = 0;
 
     cudaGraph_t     decode_graph_argmax_      = nullptr;
     cudaGraphExec_t decode_graph_exec_argmax_ = nullptr;

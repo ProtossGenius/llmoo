@@ -129,9 +129,10 @@ public:
     void clear();
     bool empty() const noexcept { return source_tokens_.empty(); }
 
-    // 根据已生成的 to_tokens 尾部 N-gram（优先 4-gram，回退 3-gram / 2-gram）提出后续草案
+    // 根据已生成的 to_tokens 尾部 N-gram 提出后续草案（require_3gram=true 时仅用 3-gram 避免误触发）
     std::vector<int32_t> propose(const std::vector<int32_t>& to_tokens,
-                                 int                         max_draft = 8) const;
+                                 int                         max_draft     = 8,
+                                 bool                        require_3gram = false) const;
 
 private:
     std::vector<int32_t>                                source_tokens_;
@@ -182,7 +183,7 @@ struct EditSpeedStats {
 
 struct EditDecoderOptions {
     int  max_new_tokens   = 1024;
-    int  max_draft_tokens = 8;
+    int  max_draft_tokens = 32;
     bool enable_fsm       = true;
     bool enable_fast_fwd  = true;
     bool enable_spec_edit = true;

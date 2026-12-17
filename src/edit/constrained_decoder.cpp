@@ -301,9 +301,11 @@ void DiffLookupSpeculator::build_from_tokens(const std::vector<int32_t>& source_
 }
 
 std::vector<int32_t> DiffLookupSpeculator::propose(const std::vector<int32_t>& to_tokens,
-                                                   int                         max_draft) const {
+                                                   int                         max_draft,
+                                                   bool                        require_3gram) const {
     std::vector<int32_t> draft;
-    if (source_tokens_.empty() || to_tokens.size() < 2 || max_draft <= 0) return draft;
+    const size_t min_len = require_3gram ? 3 : 2;
+    if (source_tokens_.empty() || to_tokens.size() < min_len || max_draft <= 0) return draft;
 
     auto extract_from = [&](size_t pos) {
         const size_t avail = std::min<size_t>(static_cast<size_t>(max_draft),
@@ -320,6 +322,7 @@ std::vector<int32_t> DiffLookupSpeculator::propose(const std::vector<int32_t>& t
             return draft;
         }
     }
+    if (require_3gram) return draft;
     const size_t n = to_tokens.size();
     auto it2 = ngram2_.find(hash_ngram2(to_tokens[n - 2], to_tokens[n - 1]));
     if (it2 != ngram2_.end() && !it2->second.empty()) {
@@ -400,17 +403,28 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
     int32_t            greedy_tok  = 0;
     bool               have_logits = false;
 
+    // 分块 Prefill（每块上限 256 token），防止长上下文在 6GB 显存卡上激活缓冲 OOM
+    constexpr size_t kPrefillChunk = 256;
     auto tp0 = std::chrono::steady_clock::now();
-    if (opts.enable_fsm) {
-        if (!model_.forward_tokens(delta_prompt, static_cast<int>(lcp), logits) || logits.empty()) {
-            return false;
+    size_t off = 0;
+    while (off < delta_prompt.size()) {
+        const size_t chunk_len = std::min(kPrefillChunk, delta_prompt.size() - off);
+        const bool   is_last   = (off + chunk_len == delta_prompt.size());
+        std::vector<int32_t> chunk(delta_prompt.begin() + static_cast<std::ptrdiff_t>(off),
+                                   delta_prompt.begin() + static_cast<std::ptrdiff_t>(off + chunk_len));
+        const int cur_past = static_cast<int>(lcp + off);
+        if (is_last && opts.enable_fsm) {
+            if (!model_.forward_tokens(chunk, cur_past, logits) || logits.empty()) {
+                return false;
+            }
+            have_logits = true;
+        } else {
+            if (!model_.forward_tokens_greedy(chunk, cur_past, greedy_tok)) {
+                return false;
+            }
+            have_logits = false;
         }
-        have_logits = true;
-    } else {
-        if (!model_.forward_tokens_greedy(delta_prompt, static_cast<int>(lcp), greedy_tok)) {
-            return false;
-        }
-        have_logits = false;
+        off += chunk_len;
     }
     auto tp1 = std::chrono::steady_clock::now();
     out_stats.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
@@ -444,6 +458,12 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
 
     SearchWindowSpeculator search_spec;
     DiffLookupSpeculator   diff_spec;
+    DiffLookupSpeculator   prompt_spec;
+    if (opts.enable_spec_edit) {
+        prompt_spec.build_from_tokens(prompt_tokens);
+    }
+    std::vector<int32_t>   create_tokens;
+    int                    cur_draft_len = std::clamp(opts.max_draft_tokens / 4, 4, std::max(4, opts.max_draft_tokens));
 
     auto emit_token_text = [&](int32_t tid) {
         std::string piece = model_.decode_token(tid);
@@ -502,6 +522,7 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
         active_file.clear();
         search_tokens.clear();
         to_tokens.clear();
+        create_tokens.clear();
         search_spec.clear();
         diff_spec.clear();
     };
@@ -639,19 +660,27 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
             break;
         }
 
-        // 3c. <@@SEARCH> 原文滑窗投机 / <@@TO> 原文 Diff 投机验证路径（自由文本段，走 GPU greedy）
+        // 3c. 自适应窗口批量投机验证路径：
+        //     - <@@SEARCH> 优先走目标文件滑窗投机
+        //     - <@@TO> 优先走 <@@SEARCH> 原文 Diff 投机
+        //     - <@@CONTENT> 走 3-gram Prompt Lookup 投机（避免在非代码标签段误触发）
         std::vector<int32_t> draft;
         const bool in_search_spec = opts.enable_spec_edit && state == FsmState::IN_REPLACE_SEARCH && !search_spec.empty();
         const bool in_diff_spec   = opts.enable_spec_edit && state == FsmState::IN_REPLACE_TO && !diff_spec.empty();
+        const bool in_prompt_spec = opts.enable_spec_edit && state == FsmState::IN_CREATE_CONTENT && !prompt_spec.empty();
 
         if (in_search_spec) {
             std::vector<int32_t> probe = search_tokens;
             probe.push_back(next_tok);
-            draft = search_spec.propose(probe, opts.max_draft_tokens);
+            draft = search_spec.propose(probe, cur_draft_len);
         } else if (in_diff_spec) {
             std::vector<int32_t> probe = to_tokens;
             probe.push_back(next_tok);
-            draft = diff_spec.propose(probe, opts.max_draft_tokens);
+            draft = diff_spec.propose(probe, cur_draft_len, /*require_3gram=*/false);
+        } else if (in_prompt_spec) {
+            std::vector<int32_t> probe = create_tokens;
+            probe.push_back(next_tok);
+            draft = prompt_spec.propose(probe, cur_draft_len, /*require_3gram=*/true);
         }
 
         if (!draft.empty()) {
@@ -669,8 +698,11 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
             if (in_search_spec) {
                 search_tokens.push_back(next_tok);
                 out_stats.search_draft_tokens += static_cast<int>(draft.size());
-            } else {
+            } else if (in_diff_spec) {
                 to_tokens.push_back(next_tok);
+                out_stats.diff_draft_tokens += static_cast<int>(draft.size());
+            } else {
+                create_tokens.push_back(next_tok);
                 out_stats.diff_draft_tokens += static_cast<int>(draft.size());
             }
 
@@ -689,12 +721,26 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
                 out_stats.diff_accepted_tokens += accepted;
             }
 
+            // 自适应调整下一轮草案长度：高命中倍增至 max_draft_tokens，低命中折半退回 4
+            if (accepted * 2 >= static_cast<int>(draft.size())) {
+                cur_draft_len = std::min(opts.max_draft_tokens, cur_draft_len * 2);
+            } else if (accepted < 2) {
+                cur_draft_len = std::max(4, cur_draft_len / 2);
+            }
+
             for (int i = 0; i < accepted; ++i) {
                 int32_t dt = draft[static_cast<size_t>(i)];
                 emit_token_text(dt);
                 out_stats.generated_tokens += 1;
-                if (in_search_spec) search_tokens.push_back(dt);
-                else                to_tokens.push_back(dt);
+                if (in_search_spec)      search_tokens.push_back(dt);
+                else if (in_diff_spec)   to_tokens.push_back(dt);
+                else                     create_tokens.push_back(dt);
+            }
+
+            if (state == FsmState::IN_CREATE_CONTENT && ends_with(out_text, "</@@CREATE>")) {
+                completed_blocks += 1;
+                enter_top_level();
+                continue;
             }
 
             if (state == FsmState::IN_REPLACE_SEARCH && ends_with(out_text, "</@@SEARCH>")) {
@@ -722,6 +768,9 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
         } else if (state == FsmState::IN_REPLACE_TO) {
             to_tokens.push_back(next_tok);
         }
+        if (active_trie == nullptr) {
+            create_tokens.push_back(next_tok);
+        }
 
         std::string pending_ff;
         if (opts.enable_fsm && active_trie != nullptr) {
@@ -742,9 +791,10 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
             } else if (state == FsmState::IN_EXEC && ends_with(out_text, "</@@EXEC>")) {
                 completed_blocks += 1;
                 enter_top_level();
-            } else if (state == FsmState::IN_CREATE_FILE && ends_with(out_text, "</@@FILE>")) {
+            } else if (state == FsmState::IN_CREATE_FILE &&
+                       (ends_with(out_text, "</@@FILE>") || ends_with(out_text, "<@@CONTENT>"))) {
                 state = FsmState::IN_CREATE_CONTENT;
-                pending_ff = "<@@CONTENT>\n";
+                if (ends_with(out_text, "</@@FILE>")) pending_ff = "<@@CONTENT>\n";
             } else if (state == FsmState::IN_CREATE_CONTENT && ends_with(out_text, "</@@CREATE>")) {
                 completed_blocks += 1;
                 enter_top_level();
