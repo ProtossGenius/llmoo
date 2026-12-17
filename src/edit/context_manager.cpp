@@ -111,10 +111,19 @@ bool ContextManager::read_file_chunk(const std::string& workspace_root,
         formatted << ln << ": " << lines[static_cast<size_t>(ln - 1)] << "\n";
     }
 
-    // 若同 ref_id 已存在，先移除旧版本再尾部追加，保证内容最新
+    // 防止旧版本残留导致提示词膨胀：
+    // - 全量读取时移除该文件的全部旧块（全量 + 分段）
+    // - 分段读取时移除该文件的旧全量块以及同 ref_id 旧块
+    const std::string full_ref   = "file:" + file_path;
+    const std::string range_pref = full_ref + ":";
+    const bool        is_full    = (line_start <= 0 && line_end <= 0);
     chunks_.erase(
         std::remove_if(chunks_.begin(), chunks_.end(),
-                       [&](const ContextChunk& c) { return c.ref_id == ref_id; }),
+                       [&](const ContextChunk& c) {
+                           if (c.ref_id == ref_id || c.ref_id == full_ref) return true;
+                           if (is_full && c.ref_id.rfind(range_pref, 0) == 0) return true;
+                           return false;
+                       }),
         chunks_.end());
     chunks_.push_back(ContextChunk{ref_id, "file", formatted.str()});
     out_ref_id = ref_id;
