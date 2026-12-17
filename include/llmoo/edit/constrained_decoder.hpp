@@ -28,6 +28,11 @@ public:
                                 int                         n_past,
                                 std::vector<float>&         out_logits) = 0;
 
+    // 自由文本段快速贪心前向（GPU 端 argmax，仅回传 4 字节 token_id，避免大词表 logits D2H 拷贝）
+    virtual bool forward_tokens_greedy(const std::vector<int32_t>& tokens,
+                                       int                         n_past,
+                                       int32_t&                    out_next_token) = 0;
+
     virtual bool prefill_fast_forward(const std::vector<int32_t>& forced_tokens,
                                       int                         n_past,
                                       std::vector<float>&         out_logits) = 0;
@@ -56,6 +61,10 @@ public:
     bool forward_tokens(const std::vector<int32_t>& tokens,
                         int                         n_past,
                         std::vector<float>&         out_logits) override;
+
+    bool forward_tokens_greedy(const std::vector<int32_t>& tokens,
+                               int                         n_past,
+                               int32_t&                    out_next_token) override;
 
     bool prefill_fast_forward(const std::vector<int32_t>& forced_tokens,
                               int                         n_past,

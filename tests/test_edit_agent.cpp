@@ -70,6 +70,19 @@ public:
         return true;
     }
 
+    bool forward_tokens_greedy(const std::vector<int32_t>& tokens,
+                               int                         n_past,
+                               int32_t&                    out_next_token) override {
+        std::vector<float> logits;
+        if (!forward_tokens(tokens, n_past, logits) || logits.empty()) return false;
+        int32_t best = 0;
+        for (int v = 1; v < kVocabSize; ++v) {
+            if (logits[static_cast<size_t>(v)] > logits[static_cast<size_t>(best)]) best = v;
+        }
+        out_next_token = best;
+        return true;
+    }
+
     bool prefill_fast_forward(const std::vector<int32_t>& forced_tokens,
                               int                         n_past,
                               std::vector<float>&         out_logits) override {

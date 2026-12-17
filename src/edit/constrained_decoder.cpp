@@ -148,6 +148,12 @@ bool LlmooEditModelAdapter::forward_tokens(const std::vector<int32_t>& tokens,
     return model_.forward_tokens(tokens, n_past, out_logits);
 }
 
+bool LlmooEditModelAdapter::forward_tokens_greedy(const std::vector<int32_t>& tokens,
+                                                  int                         n_past,
+                                                  int32_t&                    out_next_token) {
+    return model_.forward_tokens_greedy(tokens, n_past, out_next_token);
+}
+
 bool LlmooEditModelAdapter::prefill_fast_forward(const std::vector<int32_t>& forced_tokens,
                                                  int                         n_past,
                                                  std::vector<float>&         out_logits) {
@@ -391,9 +397,20 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
     out_stats.prefill_tokens       = static_cast<int>(delta_prompt.size());
 
     std::vector<float> logits;
+    int32_t            greedy_tok  = 0;
+    bool               have_logits = false;
+
     auto tp0 = std::chrono::steady_clock::now();
-    if (!model_.forward_tokens(delta_prompt, static_cast<int>(lcp), logits) || logits.empty()) {
-        return false;
+    if (opts.enable_fsm) {
+        if (!model_.forward_tokens(delta_prompt, static_cast<int>(lcp), logits) || logits.empty()) {
+            return false;
+        }
+        have_logits = true;
+    } else {
+        if (!model_.forward_tokens_greedy(delta_prompt, static_cast<int>(lcp), greedy_tok)) {
+            return false;
+        }
+        have_logits = false;
     }
     auto tp1 = std::chrono::steady_clock::now();
     out_stats.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
@@ -435,14 +452,31 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
         return piece;
     };
 
+    // 仅当后续处于 Trie 约束状态时才拉取全量 logits；自由文本段直走 GPU greedy（4 字节回传）
+    auto forward_step_adaptive = [&](const std::vector<int32_t>& toks, bool need_logits) -> bool {
+        if (need_logits) {
+            if (!model_.forward_tokens(toks, n_past, logits) || logits.empty()) return false;
+            have_logits = true;
+        } else {
+            if (!model_.forward_tokens_greedy(toks, n_past, greedy_tok)) return false;
+            have_logits = false;
+        }
+        n_past += static_cast<int>(toks.size());
+        return true;
+    };
+
     // 单分支确定性 Fast-Forward：一次性批量更新 KV Cache，跳过多步自回归采样
-    auto run_fast_forward_tokens = [&](const std::vector<int32_t>& forced) -> bool {
+    auto run_fast_forward_tokens = [&](const std::vector<int32_t>& forced, bool need_logits_after) -> bool {
         if (forced.empty()) return true;
         if (out_stats.generated_tokens + static_cast<int>(forced.size()) > opts.max_new_tokens) {
             return false;
         }
-        if (!model_.prefill_fast_forward(forced, n_past, logits) || logits.empty()) {
-            return false;
+        if (need_logits_after) {
+            if (!model_.prefill_fast_forward(forced, n_past, logits) || logits.empty()) return false;
+            have_logits = true;
+        } else {
+            if (!model_.forward_tokens_greedy(forced, n_past, greedy_tok)) return false;
+            have_logits = false;
         }
         n_past += static_cast<int>(forced.size());
         out_stats.generated_tokens    += static_cast<int>(forced.size());
@@ -454,10 +488,10 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
         return true;
     };
 
-    auto run_fast_forward_str = [&](const std::string& literal) -> bool {
+    auto run_fast_forward_str = [&](const std::string& literal, bool need_logits_after) -> bool {
         if (!opts.enable_fast_fwd || literal.empty()) return true;
         auto toks = encode_fragment(model_, literal);
-        return run_fast_forward_tokens(toks);
+        return run_fast_forward_tokens(toks, need_logits_after);
     };
 
     auto enter_top_level = [&]() {
@@ -472,7 +506,9 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
         diff_spec.clear();
     };
 
-    auto on_trie_terminal = [&]() -> bool {
+    // 仅更新状态并返回待 Fast-Forward 的确定性字面量（由调用方把前向与 Fast-Forward 合并）
+    auto on_trie_terminal = [&](std::string& out_ff_literal) -> void {
+        out_ff_literal.clear();
         if (state == FsmState::TOP_LEVEL) {
             const std::string tag = ltrim_copy(field_buf);
             field_buf.clear();
@@ -485,35 +521,35 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
             } else if (tag == "<@@CREATE>") {
                 state = FsmState::IN_CREATE_FILE;
                 active_trie = nullptr;
-                return run_fast_forward_str("<@@FILE>");
+                out_ff_literal = "<@@FILE>";
             } else if (tag == "<@@READ>") {
                 state = FsmState::IN_READ_FILE;
-                if (!run_fast_forward_str("<@@FILE>")) return false;
+                out_ff_literal = "<@@FILE>";
                 active_trie = (!file_trie.empty()) ? &file_trie : nullptr;
                 trie_node = 0;
             } else if (tag == "<@@DROP>") {
                 state = FsmState::IN_DROP_REF;
-                if (!run_fast_forward_str("<@@REF>")) return false;
+                out_ff_literal = "<@@REF>";
                 active_trie = (!ref_trie.empty()) ? &ref_trie : nullptr;
                 trie_node = 0;
             } else if (tag == "<@@REPLACE>") {
                 state = FsmState::IN_REPLACE_FILE;
-                if (!run_fast_forward_str("<@@FILE>")) return false;
+                out_ff_literal = "<@@FILE>";
                 active_trie = (!file_trie.empty()) ? &file_trie : nullptr;
                 trie_node = 0;
             } else if (tag == "<@@TASK>") {
                 state = FsmState::IN_TASK_OP;
-                if (!run_fast_forward_str("<@@OP>")) return false;
+                out_ff_literal = "<@@OP>";
                 active_trie = (!op_trie.empty()) ? &op_trie : nullptr;
                 trie_node = 0;
             } else if (tag == "<@@SELECT>") {
                 state = FsmState::IN_SELECT_BODY;
                 active_trie = nullptr;
-                return run_fast_forward_str("<@@QUESTION>");
+                out_ff_literal = "<@@QUESTION>";
             } else {
                 active_trie = nullptr;
             }
-            return true;
+            return;
         }
         if (state == FsmState::IN_REPLACE_FILE) {
             active_file = field_buf;
@@ -527,34 +563,37 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
                     search_spec.set_source_tokens(encode_fragment(model_, file_content));
                 }
             }
-            return run_fast_forward_str("</@@FILE><@@SEARCH>\n");
+            out_ff_literal = "</@@FILE><@@SEARCH>\n";
+            return;
         }
         if (state == FsmState::IN_READ_FILE) {
             field_buf.clear();
             active_trie = nullptr;
             state = FsmState::IN_READ_AFTER_FILE;
-            return run_fast_forward_str("</@@FILE>");
+            out_ff_literal = "</@@FILE>";
+            return;
         }
         if (state == FsmState::IN_DROP_REF) {
             field_buf.clear();
             completed_blocks += 1;
-            if (!run_fast_forward_str("</@@REF></@@DROP>\n")) return false;
+            out_ff_literal = "</@@REF></@@DROP>\n";
             enter_top_level();
-            return true;
+            return;
         }
         if (state == FsmState::IN_TASK_OP) {
             field_buf.clear();
             active_trie = nullptr;
             state = FsmState::IN_TASK_BODY;
-            return run_fast_forward_str("</@@OP><@@ID>");
+            out_ff_literal = "</@@OP><@@ID>";
+            return;
         }
         if (state == FsmState::IN_TASK_PARENT) {
             field_buf.clear();
             active_trie = nullptr;
             state = FsmState::IN_TASK_BODY;
-            return run_fast_forward_str("</@@PARENT>");
+            out_ff_literal = "</@@PARENT>";
+            return;
         }
-        return true;
     };
 
     auto td0 = std::chrono::steady_clock::now();
@@ -567,32 +606,40 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
             int end_node = trie_node;
             auto forced = active_trie->unique_forced_suffix(trie_node, &end_node);
             if (!forced.empty()) {
-                if (!run_fast_forward_tokens(forced)) break;
                 for (int32_t ft : forced) {
                     field_buf += model_.decode_token(ft);
                 }
                 trie_node = end_node;
+                std::string extra_ff;
                 if (active_trie->is_terminal(trie_node)) {
-                    if (!on_trie_terminal()) break;
+                    on_trie_terminal(extra_ff);
                 }
+                if (!extra_ff.empty()) {
+                    auto extra_toks = encode_fragment(model_, extra_ff);
+                    forced.insert(forced.end(), extra_toks.begin(), extra_toks.end());
+                }
+                const bool need_logits_next = (opts.enable_fsm && active_trie != nullptr);
+                if (!run_fast_forward_tokens(forced, need_logits_next)) break;
                 continue;
             }
         }
 
-        // 3b. 选择下一个 token（受限 Trie Mask 或自由解码）
+        // 3b. 选择下一个 token（受限 Trie Mask 或 GPU greedy 直出）
         int32_t next_tok = 0;
-        if (opts.enable_fsm && active_trie != nullptr) {
+        if (opts.enable_fsm && active_trie != nullptr && have_logits) {
             auto allowed = active_trie->allowed_next_tokens(trie_node);
             next_tok = argmax_constrained(logits, allowed, allow_stop, model_);
-        } else {
+        } else if (have_logits) {
             next_tok = argmax_logits(logits);
+        } else {
+            next_tok = greedy_tok;
         }
 
         if (model_.is_stop_token(next_tok)) {
             break;
         }
 
-        // 3c. <@@SEARCH> 原文滑窗投机 / <@@TO> 原文 Diff 投机验证路径
+        // 3c. <@@SEARCH> 原文滑窗投机 / <@@TO> 原文 Diff 投机验证路径（自由文本段，走 GPU greedy）
         std::vector<int32_t> draft;
         const bool in_search_spec = opts.enable_spec_edit && state == FsmState::IN_REPLACE_SEARCH && !search_spec.empty();
         const bool in_diff_spec   = opts.enable_spec_edit && state == FsmState::IN_REPLACE_TO && !diff_spec.empty();
@@ -617,7 +664,6 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
         }
 
         if (!draft.empty()) {
-            // 先输出锚点 token next_tok
             emit_token_text(next_tok);
             out_stats.generated_tokens += 1;
             if (in_search_spec) {
@@ -628,14 +674,14 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
                 out_stats.diff_draft_tokens += static_cast<int>(draft.size());
             }
 
-            int     accepted   = 0;
-            int32_t bonus_tok  = 0;
-            std::vector<float> next_logits;
-            if (!model_.verify_draft_tokens(next_tok, draft, n_past, accepted, bonus_tok, &next_logits)) {
+            int     accepted  = 0;
+            int32_t bonus_tok = 0;
+            if (!model_.verify_draft_tokens(next_tok, draft, n_past, accepted, bonus_tok, nullptr)) {
                 break;
             }
-            n_past += 1 + accepted;
-            logits = std::move(next_logits);
+            n_past     += 1 + accepted;
+            greedy_tok  = bonus_tok;
+            have_logits = false;
 
             if (in_search_spec) {
                 out_stats.search_accepted_tokens += accepted;
@@ -651,32 +697,25 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
                 else                to_tokens.push_back(dt);
             }
 
-            // 检查是否已完整闭合当前段
             if (state == FsmState::IN_REPLACE_SEARCH && ends_with(out_text, "</@@SEARCH>")) {
                 diff_spec.build_from_tokens(search_tokens);
                 to_tokens.clear();
                 state = FsmState::IN_REPLACE_TO;
-                if (!run_fast_forward_str("<@@TO>\n")) break;
+                if (!run_fast_forward_str("<@@TO>\n", /*need_logits_after=*/false)) break;
                 continue;
             }
             if (state == FsmState::IN_REPLACE_TO && ends_with(out_text, "</@@TO>")) {
                 completed_blocks += 1;
-                if (!run_fast_forward_str("</@@REPLACE>\n")) break;
                 enter_top_level();
+                if (!run_fast_forward_str("</@@REPLACE>\n", /*need_logits_after=*/opts.enable_fsm)) break;
                 continue;
             }
-
-            // 此时 logits 已对应 bonus_tok 的分布，下一轮循环直接从 logits 采样即可
             continue;
         }
 
-        // 3d. 常规单步前向推进
+        // 3d. 先发射 next_tok 并更新 FSM 状态，再按新状态决定走 GPU greedy 还是拉取 logits
         std::string piece = emit_token_text(next_tok);
         out_stats.generated_tokens += 1;
-        if (!model_.forward_tokens({next_tok}, n_past, logits) || logits.empty()) {
-            break;
-        }
-        n_past += 1;
 
         if (state == FsmState::IN_REPLACE_SEARCH) {
             search_tokens.push_back(next_tok);
@@ -684,7 +723,7 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
             to_tokens.push_back(next_tok);
         }
 
-        // 3e. 更新 FSM / Trie 状态转移
+        std::string pending_ff;
         if (opts.enable_fsm && active_trie != nullptr) {
             field_buf += piece;
             int next_node = active_trie->step(trie_node, next_tok);
@@ -693,66 +732,86 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
             } else {
                 trie_node = next_node;
                 if (active_trie->is_terminal(trie_node)) {
-                    if (!on_trie_terminal()) break;
+                    on_trie_terminal(pending_ff);
                 }
             }
-            continue;
-        }
-
-        // 自由文本状态下的标签闭合检测与状态跳转
-        if (state == FsmState::IN_DESC && ends_with(out_text, "</@@DESC>")) {
-            completed_blocks += 1;
-            enter_top_level();
-        } else if (state == FsmState::IN_EXEC && ends_with(out_text, "</@@EXEC>")) {
-            completed_blocks += 1;
-            enter_top_level();
-        } else if (state == FsmState::IN_CREATE_FILE && ends_with(out_text, "</@@FILE>")) {
-            state = FsmState::IN_CREATE_CONTENT;
-            if (!run_fast_forward_str("<@@CONTENT>\n")) break;
-        } else if (state == FsmState::IN_CREATE_CONTENT && ends_with(out_text, "</@@CREATE>")) {
-            completed_blocks += 1;
-            enter_top_level();
-        } else if (state == FsmState::IN_READ_AFTER_FILE && ends_with(out_text, "</@@READ>")) {
-            completed_blocks += 1;
-            enter_top_level();
-        } else if (state == FsmState::IN_REPLACE_FILE && ends_with(out_text, "</@@FILE>")) {
-            // 非 Trie 回退路径下提取文件名
-            size_t p1 = out_text.rfind("<@@FILE>");
-            size_t p2 = out_text.rfind("</@@FILE>");
-            if (p1 != std::string::npos && p2 != std::string::npos && p2 > p1 + 8) {
-                active_file = out_text.substr(p1 + 8, p2 - (p1 + 8));
-                if (opts.enable_spec_edit && ctx.file_loader) {
-                    std::string file_content;
-                    if (ctx.file_loader(active_file, file_content)) {
-                        search_spec.set_source_tokens(encode_fragment(model_, file_content));
+        } else {
+            if (state == FsmState::IN_DESC && ends_with(out_text, "</@@DESC>")) {
+                completed_blocks += 1;
+                enter_top_level();
+            } else if (state == FsmState::IN_EXEC && ends_with(out_text, "</@@EXEC>")) {
+                completed_blocks += 1;
+                enter_top_level();
+            } else if (state == FsmState::IN_CREATE_FILE && ends_with(out_text, "</@@FILE>")) {
+                state = FsmState::IN_CREATE_CONTENT;
+                pending_ff = "<@@CONTENT>\n";
+            } else if (state == FsmState::IN_CREATE_CONTENT && ends_with(out_text, "</@@CREATE>")) {
+                completed_blocks += 1;
+                enter_top_level();
+            } else if (state == FsmState::IN_READ_AFTER_FILE && ends_with(out_text, "</@@READ>")) {
+                completed_blocks += 1;
+                enter_top_level();
+            } else if (state == FsmState::IN_REPLACE_FILE && ends_with(out_text, "</@@FILE>")) {
+                size_t p1 = out_text.rfind("<@@FILE>");
+                size_t p2 = out_text.rfind("</@@FILE>");
+                if (p1 != std::string::npos && p2 != std::string::npos && p2 > p1 + 8) {
+                    active_file = out_text.substr(p1 + 8, p2 - (p1 + 8));
+                    if (opts.enable_spec_edit && ctx.file_loader) {
+                        std::string file_content;
+                        if (ctx.file_loader(active_file, file_content)) {
+                            search_spec.set_source_tokens(encode_fragment(model_, file_content));
+                        }
                     }
                 }
-            }
-            state = FsmState::IN_REPLACE_SEARCH;
-            search_tokens.clear();
-            if (!run_fast_forward_str("<@@SEARCH>\n")) break;
-        } else if (state == FsmState::IN_REPLACE_SEARCH && ends_with(out_text, "</@@SEARCH>")) {
-            diff_spec.build_from_tokens(search_tokens);
-            to_tokens.clear();
-            state = FsmState::IN_REPLACE_TO;
-            if (!run_fast_forward_str("<@@TO>\n")) break;
-        } else if (state == FsmState::IN_REPLACE_TO && ends_with(out_text, "</@@TO>")) {
-            completed_blocks += 1;
-            if (!run_fast_forward_str("</@@REPLACE>\n")) break;
-            enter_top_level();
-        } else if (state == FsmState::IN_TASK_BODY) {
-            if (ends_with(out_text, "<@@PARENT>") && opts.enable_fsm && !parent_trie.empty()) {
-                state = FsmState::IN_TASK_PARENT;
-                active_trie = &parent_trie;
-                trie_node = 0;
-                field_buf.clear();
-            } else if (ends_with(out_text, "</@@TASK>")) {
+                state = FsmState::IN_REPLACE_SEARCH;
+                search_tokens.clear();
+                pending_ff = "<@@SEARCH>\n";
+            } else if (state == FsmState::IN_REPLACE_SEARCH && ends_with(out_text, "</@@SEARCH>")) {
+                diff_spec.build_from_tokens(search_tokens);
+                to_tokens.clear();
+                state = FsmState::IN_REPLACE_TO;
+                pending_ff = "<@@TO>\n";
+            } else if (state == FsmState::IN_REPLACE_TO && ends_with(out_text, "</@@TO>")) {
+                completed_blocks += 1;
+                enter_top_level();
+                pending_ff = "</@@REPLACE>\n";
+            } else if (state == FsmState::IN_TASK_BODY) {
+                if (ends_with(out_text, "<@@PARENT>") && opts.enable_fsm && !parent_trie.empty()) {
+                    state = FsmState::IN_TASK_PARENT;
+                    active_trie = &parent_trie;
+                    trie_node = 0;
+                    field_buf.clear();
+                } else if (ends_with(out_text, "</@@TASK>")) {
+                    completed_blocks += 1;
+                    enter_top_level();
+                }
+            } else if (state == FsmState::IN_SELECT_BODY && ends_with(out_text, "</@@SELECT>")) {
                 completed_blocks += 1;
                 enter_top_level();
             }
-        } else if (state == FsmState::IN_SELECT_BODY && ends_with(out_text, "</@@SELECT>")) {
-            completed_blocks += 1;
-            enter_top_level();
+        }
+
+        // 若有紧随其后的确定性字面量，与 next_tok 合并成一次批量 Prefill！
+        const bool need_logits_next = (opts.enable_fsm && active_trie != nullptr);
+        if (opts.enable_fast_fwd && !pending_ff.empty()) {
+            auto ff_toks = encode_fragment(model_, pending_ff);
+            if (!ff_toks.empty() &&
+                out_stats.generated_tokens + static_cast<int>(ff_toks.size()) <= opts.max_new_tokens) {
+                std::vector<int32_t> batch;
+                batch.reserve(1 + ff_toks.size());
+                batch.push_back(next_tok);
+                batch.insert(batch.end(), ff_toks.begin(), ff_toks.end());
+                if (!forward_step_adaptive(batch, need_logits_next)) break;
+                out_stats.generated_tokens    += static_cast<int>(ff_toks.size());
+                out_stats.fast_forward_steps  += 1;
+                out_stats.fast_forward_tokens += static_cast<int>(ff_toks.size());
+                for (int32_t ft : ff_toks) emit_token_text(ft);
+                continue;
+            }
+        }
+
+        if (!forward_step_adaptive({next_tok}, need_logits_next)) {
+            break;
         }
     }
 
