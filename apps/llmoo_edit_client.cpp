@@ -41,7 +41,9 @@ void print_usage(const char* prog) {
                  "  --auto-exec         Auto-execute <@@EXEC> without prompting (for bwrap sandbox)\n"
                  "  --no-fsm            Disable FSM / Trie logit masking\n"
                  "  --no-ff             Disable single-branch Fast-Forward\n"
-                 "  --no-spec           Disable <@@SEARCH>/<@@TO> speculative decoding\n",
+                 "  --no-spec           Disable <@@SEARCH>/<@@TO> speculative decoding\n"
+                 "  --mtp               Enable MTP speculative decoding (Qwen4 MLX)\n"
+                 "  --drafts <K>        MTP draft count (0=auto[1..3], 1..8=fixed)\n",
                  prog);
 }
 
@@ -115,6 +117,8 @@ int main(int argc, char** argv) {
 #endif
     int                max_turns = 0;
     bool               auto_exec = false;
+    bool               use_mtp   = false;
+    int                n_drafts  = 0;
     EditDecoderOptions dec_opts;
 #ifdef __APPLE__
     dec_opts.prefill_chunk_size = 0;
@@ -197,6 +201,12 @@ int main(int argc, char** argv) {
             dec_opts.enable_fast_fwd = false;
         } else if (arg == "--no-spec") {
             dec_opts.enable_spec_edit = false;
+        } else if (arg == "--mtp") {
+            use_mtp = true;
+        } else if (arg == "--drafts") {
+            std::string v;
+            if (!next_val(v)) return 1;
+            n_drafts = std::stoi(v);
         } else if (arg == "-h" || arg == "--help") {
             print_usage(argv[0]);
             return 0;
@@ -217,8 +227,10 @@ int main(int argc, char** argv) {
         task_file = (std::filesystem::path(executor.workspace_root()) / ".llmoo_tasks.json").string();
     }
 
-    std::printf("[llmoo_edit_client] Loading model: %s (max_ctx=%d)\n", model_path.c_str(), max_ctx);
     Model model;
+    if (use_mtp) model.set_mtp_enabled(true, n_drafts);
+    std::printf("[llmoo_edit_client] Loading model: %s (max_ctx=%d, mtp=%s)\n",
+                model_path.c_str(), max_ctx, use_mtp ? "ON" : "OFF");
     if (!model.init(model_path.c_str(), max_ctx)) {
         std::fprintf(stderr, "[llmoo_edit_client] Failed to initialize model: %s\n", model_path.c_str());
         return 1;

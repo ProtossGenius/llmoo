@@ -38,8 +38,9 @@ std::string make_error_json(const std::string& message, const char* type = "inva
 
 GenerateOptions parse_generate_options(const JsonValue& body, int default_max_tokens = 256) {
     GenerateOptions opts;
-    opts.max_new_tokens = static_cast<int>(body["max_tokens"].as_int(
-        body["max_completion_tokens"].as_int(default_max_tokens)));
+    opts.max_new_tokens = static_cast<int>(body["max_output_tokens"].as_int(
+        body["max_tokens"].as_int(
+            body["max_completion_tokens"].as_int(default_max_tokens))));
     opts.max_new_tokens = std::max(1, opts.max_new_tokens);
     opts.temperature    = static_cast<float>(body["temperature"].as_double(0.0));
     opts.top_p          = static_cast<float>(body["top_p"].as_double(1.0));
@@ -82,6 +83,208 @@ std::string format_timings_json(const GenerateStats& st) {
                   "{\"prefill_ms\":%.2f,\"prefill_tps\":%.2f,\"decode_ms\":%.2f,\"decode_tps\":%.2f}",
                   st.prefill_ms, prefill_tps, st.decode_ms, decode_tps);
     return std::string(buf);
+}
+
+struct ParsedToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments_json;
+};
+
+std::string serialize_json_value(const JsonValue& v) {
+    if (v.is_null()) return "null";
+    if (v.is_bool()) return v.as_bool() ? "true" : "false";
+    if (v.is_int()) return std::to_string(v.as_int());
+    if (v.is_double()) {
+        std::ostringstream os;
+        os << v.as_double();
+        return os.str();
+    }
+    if (v.is_string()) return json_quote(v.as_string());
+    if (v.is_array()) {
+        std::string out = "[";
+        const auto& arr = v.as_array();
+        for (size_t i = 0; i < arr.size(); ++i) {
+            if (i > 0) out += ",";
+            out += serialize_json_value(arr[i]);
+        }
+        out += "]";
+        return out;
+    }
+    if (v.is_object()) {
+        std::string out = "{";
+        bool first = true;
+        for (const auto& kv : v.as_object()) {
+            if (!first) out += ",";
+            first = false;
+            out += json_quote(kv.first) + ":" + serialize_json_value(kv.second);
+        }
+        out += "}";
+        return out;
+    }
+    return "null";
+}
+
+std::string format_tools_system_block(const JsonValue& tools) {
+    if (!tools.is_array() || tools.as_array().empty()) return {};
+    std::ostringstream os;
+    os << "\n# Tools\n\nYou may call one or more functions to assist with the user query.\n"
+       << "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+    for (const auto& t : tools.as_array()) {
+        if (!t.is_object()) continue;
+        os << serialize_json_value(t) << "\n";
+    }
+    os << "</tools>\n\n"
+       << "For each function call, return a json object with function name and arguments within "
+       << "<tool_call></tool_call> XML tags:\n"
+       << "<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>\n";
+    return os.str();
+}
+
+std::string extract_response_content(const JsonValue& content) {
+    if (content.is_string()) return content.as_string();
+    if (content.is_array()) {
+        std::string merged;
+        for (const auto& part : content.as_array()) {
+            if (!part.is_object()) continue;
+            const std::string t = part["type"].as_string();
+            if (t == "text" || t == "input_text" || t == "output_text") {
+                merged += part["text"].as_string();
+            }
+        }
+        return merged;
+    }
+    return {};
+}
+
+std::string format_responses_prompt(const JsonValue& body) {
+    std::string out;
+    std::string sys_text;
+    if (body["instructions"].is_string() && !body["instructions"].as_string().empty()) {
+        sys_text = body["instructions"].as_string();
+    }
+    if (body.contains("tools")) {
+        sys_text += format_tools_system_block(body["tools"]);
+    }
+    if (!sys_text.empty()) {
+        out += "<|im_start|>system\n" + sys_text + "<|im_end|>\n";
+    }
+
+    const auto& input = body["input"];
+    if (input.is_string()) {
+        out += "<|im_start|>user\n" + input.as_string() + "<|im_end|>\n";
+    } else if (input.is_array()) {
+        for (const auto& item : input.as_array()) {
+            if (!item.is_object()) continue;
+            const std::string type = item["type"].as_string();
+            if (type == "function_call") {
+                const std::string name = item["name"].as_string();
+                const std::string args = item["arguments"].is_string()
+                                             ? item["arguments"].as_string()
+                                             : serialize_json_value(item["arguments"]);
+                out += "<|im_start|>assistant\n<tool_call>\n{\"name\":" + json_quote(name) +
+                       ",\"arguments\":" + (args.empty() ? "{}" : args) + "}\n</tool_call><|im_end|>\n";
+            } else if (type == "function_call_output") {
+                const std::string output = item["output"].is_string()
+                                               ? item["output"].as_string()
+                                               : serialize_json_value(item["output"]);
+                out += "<|im_start|>user\n<tool_response>\n" + output + "\n</tool_response><|im_end|>\n";
+            } else if (type == "reasoning") {
+                continue;
+            } else {
+                std::string role = item["role"].as_string();
+                if (role.empty()) role = "user";
+                std::string text = extract_response_content(item["content"]);
+                out += "<|im_start|>" + role + "\n" + text + "<|im_end|>\n";
+            }
+        }
+    }
+    out += "<|im_start|>assistant\n";
+    return out;
+}
+
+void parse_qwen_tool_calls(const std::string& raw,
+                           std::string&       out_text,
+                           std::vector<ParsedToolCall>& out_calls) {
+    out_text.clear();
+    out_calls.clear();
+    static const std::string kOpen  = "<tool_call>";
+    static const std::string kClose = "</tool_call>";
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t o = raw.find(kOpen, pos);
+        if (o == std::string::npos) {
+            out_text += raw.substr(pos);
+            break;
+        }
+        out_text += raw.substr(pos, o - pos);
+        size_t c = raw.find(kClose, o + kOpen.size());
+        if (c == std::string::npos) {
+            out_text += raw.substr(o);
+            break;
+        }
+        std::string payload = raw.substr(o + kOpen.size(), c - (o + kOpen.size()));
+        try {
+            JsonValue j = JsonValue::parse(payload);
+            if (j.is_object() && j["name"].is_string() && !j["name"].as_string().empty()) {
+                ParsedToolCall tc;
+                tc.id   = next_request_id("call");
+                tc.name = j["name"].as_string();
+                if (j.contains("arguments")) {
+                    tc.arguments_json = j["arguments"].is_string()
+                                            ? j["arguments"].as_string()
+                                            : serialize_json_value(j["arguments"]);
+                } else {
+                    tc.arguments_json = "{}";
+                }
+                out_calls.push_back(std::move(tc));
+            }
+        } catch (...) {
+            out_text += raw.substr(o, (c + kClose.size()) - o);
+        }
+        pos = c + kClose.size();
+    }
+    while (!out_text.empty() && (out_text.back() == ' ' || out_text.back() == '\n' || out_text.back() == '\r')) {
+        out_text.pop_back();
+    }
+}
+
+std::string build_responses_json(const std::string&                 resp_id,
+                                 int64_t                            created,
+                                 const std::string&                 model_name,
+                                 const std::string&                 text,
+                                 const std::vector<ParsedToolCall>& calls,
+                                 const GenerateStats&               stats) {
+    std::ostringstream os;
+    os << "{\"id\":" << json_quote(resp_id)
+       << ",\"object\":\"response\""
+       << ",\"created_at\":" << created
+       << ",\"status\":\"completed\""
+       << ",\"model\":" << json_quote(model_name)
+       << ",\"output\":[";
+    bool first_item = true;
+    if (!text.empty() || calls.empty()) {
+        first_item = false;
+        os << "{\"id\":" << json_quote(resp_id + "-msg")
+           << ",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\""
+           << ",\"content\":[{\"type\":\"output_text\",\"text\":" << json_quote(text)
+           << ",\"annotations\":[]}]}";
+    }
+    for (const auto& tc : calls) {
+        if (!first_item) os << ",";
+        first_item = false;
+        os << "{\"id\":" << json_quote("fc-" + tc.id)
+           << ",\"type\":\"function_call\",\"status\":\"completed\""
+           << ",\"call_id\":" << json_quote(tc.id)
+           << ",\"name\":" << json_quote(tc.name)
+           << ",\"arguments\":" << json_quote(tc.arguments_json) << "}";
+    }
+    os << "],\"usage\":{\"input_tokens\":" << stats.prompt_tokens
+       << ",\"output_tokens\":" << stats.completion_tokens
+       << ",\"total_tokens\":" << (stats.prompt_tokens + stats.completion_tokens) << "}"
+       << ",\"timings\":" << format_timings_json(stats)
+       << "}";
+    return os.str();
 }
 
 } // namespace
@@ -345,6 +548,170 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
            << ",\"owned_by\":\"llmoo\""
            << "}]}";
         res.set_content(os.str(), "application/json");
+    });
+
+    // POST /v1/responses (OpenAI Responses API, compatible with Codex CLI + Qwen tool calls + MTP)
+    svr.Post("/v1/responses", [&ctx](const httplib::Request& req, httplib::Response& res) {
+        JsonValue body;
+        try {
+            body = JsonValue::parse(req.body);
+        } catch (const std::exception& ex) {
+            res.status = 400;
+            res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+            return;
+        }
+        if (!body.is_object()) {
+            res.status = 400;
+            res.set_content(make_error_json("Request body must be a JSON object"), "application/json");
+            return;
+        }
+
+        const std::string prompt  = format_responses_prompt(body);
+        const bool        stream  = body["stream"].as_bool(false);
+        GenerateOptions   opts    = parse_generate_options(body, 4096);
+        const std::string resp_id = next_request_id("resp");
+        const int64_t     created = unix_timestamp_now();
+        const std::string model_name = body["model"].is_string() && !body["model"].as_string().empty()
+                                           ? body["model"].as_string()
+                                           : ctx.model_id;
+
+        if (!stream) {
+            std::string raw_text;
+            GenerateStats stats;
+            {
+                std::lock_guard<std::mutex> lk(ctx.mu);
+                stats = ctx.model.generate_stream(
+                    String(prompt), opts,
+                    [&](const std::string& delta, int32_t) -> bool {
+                        raw_text += delta;
+                        return true;
+                    });
+            }
+            std::string clean_text;
+            std::vector<ParsedToolCall> calls;
+            parse_qwen_tool_calls(raw_text, clean_text, calls);
+            res.set_content(build_responses_json(resp_id, created, model_name, clean_text, calls, stats),
+                            "application/json");
+            return;
+        }
+
+        res.set_header("Cache-Control", "no-cache");
+        res.set_header("Connection", "keep-alive");
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [&ctx, prompt, opts, resp_id, created, model_name](size_t, httplib::DataSink& sink) {
+                auto send_event = [&](const char* event_name, const std::string& json_payload) -> bool {
+                    if (!sink.is_writable()) return false;
+                    std::string frame = std::string("event: ") + event_name + "\ndata: " + json_payload + "\n\n";
+                    return sink.write(frame.data(), frame.size());
+                };
+
+                {
+                    std::ostringstream os;
+                    os << "{\"type\":\"response.created\",\"response\":{\"id\":" << json_quote(resp_id)
+                       << ",\"object\":\"response\",\"created_at\":" << created
+                       << ",\"status\":\"in_progress\",\"model\":" << json_quote(model_name)
+                       << ",\"output\":[]}}";
+                    if (!send_event("response.created", os.str())) {
+                        sink.done();
+                        return false;
+                    }
+                }
+
+                const std::string msg_item_id = resp_id + "-msg";
+                bool msg_opened = false;
+                std::string raw_text;
+                std::string streamed_text;
+                GenerateStats stats;
+                {
+                    std::lock_guard<std::mutex> lk(ctx.mu);
+                    stats = ctx.model.generate_stream(
+                        String(prompt), opts,
+                        [&](const std::string& delta, int32_t) -> bool {
+                            raw_text += delta;
+                            if (raw_text.find("<tool_call>") != std::string::npos) {
+                                return true; // Defer tool_call XML until complete
+                            }
+                            if (!msg_opened) {
+                                msg_opened = true;
+                                std::ostringstream oi;
+                                oi << "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":"
+                                   << json_quote(msg_item_id)
+                                   << ",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}";
+                                if (!send_event("response.output_item.added", oi.str())) return false;
+                                std::ostringstream op;
+                                op << "{\"type\":\"response.content_part.added\",\"item_id\":" << json_quote(msg_item_id)
+                                   << ",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}";
+                                if (!send_event("response.content_part.added", op.str())) return false;
+                            }
+                            streamed_text += delta;
+                            std::ostringstream od;
+                            od << "{\"type\":\"response.output_text.delta\",\"item_id\":" << json_quote(msg_item_id)
+                               << ",\"output_index\":0,\"content_index\":0,\"delta\":" << json_quote(delta) << "}";
+                            return send_event("response.output_text.delta", od.str());
+                        });
+                }
+
+                std::string clean_text;
+                std::vector<ParsedToolCall> calls;
+                parse_qwen_tool_calls(raw_text, clean_text, calls);
+                int next_idx = 0;
+
+                if (msg_opened) {
+                    std::ostringstream odone;
+                    odone << "{\"type\":\"response.output_text.done\",\"item_id\":" << json_quote(msg_item_id)
+                          << ",\"output_index\":0,\"content_index\":0,\"text\":" << json_quote(streamed_text) << "}";
+                    send_event("response.output_text.done", odone.str());
+
+                    std::ostringstream opdone;
+                    opdone << "{\"type\":\"response.content_part.done\",\"item_id\":" << json_quote(msg_item_id)
+                           << ",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":"
+                           << json_quote(streamed_text) << ",\"annotations\":[]}}";
+                    send_event("response.content_part.done", opdone.str());
+
+                    std::ostringstream oidone;
+                    oidone << "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":"
+                           << json_quote(msg_item_id)
+                           << ",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\""
+                           << ",\"content\":[{\"type\":\"output_text\",\"text\":" << json_quote(streamed_text)
+                           << ",\"annotations\":[]}]}}";
+                    send_event("response.output_item.done", oidone.str());
+                    next_idx = 1;
+                }
+
+                for (const auto& tc : calls) {
+                    const std::string fc_id = "fc-" + tc.id;
+                    std::ostringstream oa;
+                    oa << "{\"type\":\"response.output_item.added\",\"output_index\":" << next_idx
+                       << ",\"item\":{\"id\":" << json_quote(fc_id)
+                       << ",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":"
+                       << json_quote(tc.id) << ",\"name\":" << json_quote(tc.name)
+                       << ",\"arguments\":\"\"}}";
+                    send_event("response.output_item.added", oa.str());
+
+                    std::ostringstream oarg;
+                    oarg << "{\"type\":\"response.function_call_arguments.done\",\"item_id\":" << json_quote(fc_id)
+                         << ",\"output_index\":" << next_idx
+                         << ",\"arguments\":" << json_quote(tc.arguments_json) << "}";
+                    send_event("response.function_call_arguments.done", oarg.str());
+
+                    std::ostringstream ocd;
+                    ocd << "{\"type\":\"response.output_item.done\",\"output_index\":" << next_idx
+                        << ",\"item\":{\"id\":" << json_quote(fc_id)
+                        << ",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":"
+                        << json_quote(tc.id) << ",\"name\":" << json_quote(tc.name)
+                        << ",\"arguments\":" << json_quote(tc.arguments_json) << "}}";
+                    send_event("response.output_item.done", ocd.str());
+                    ++next_idx;
+                }
+
+                {
+                    std::string final_resp = build_responses_json(resp_id, created, model_name, clean_text, calls, stats);
+                    send_event("response.completed", "{\"type\":\"response.completed\",\"response\":" + final_resp + "}");
+                }
+                sink.done();
+                return true;
+            });
     });
 
     // POST /v1/chat/completions

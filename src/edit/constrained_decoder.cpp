@@ -597,7 +597,7 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
         prompt_spec.build_from_tokens(prompt_tokens);
     }
     std::vector<int32_t>   create_tokens;
-    int                    cur_draft_len = std::clamp(opts.max_draft_tokens / 4, 4, std::max(4, opts.max_draft_tokens));
+    int                    cur_draft_len = std::clamp(opts.max_draft_tokens / 8, 2, 6);
 
     auto emit_token_text = [&](int32_t tid) {
         std::string piece = model_.decode_token(tid);
@@ -882,11 +882,17 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
                 out_stats.diff_accepted_tokens += accepted;
             }
 
-            // 自适应调整下一轮草案长度：高命中倍增至 max_draft_tokens，低命中折半退回 4
-            if (accepted * 2 >= static_cast<int>(draft.size())) {
+            // 自适应调整下一轮草案长度（对标 MTP 有效接收率）：
+            // 高命中（>=75%）才适度倍增至上限；中等命中（>=50%）小步 +2；低命中（<50%）快速折半退至 2，避免浪费 GDN/PLE verify 计算
+            const int dsz = static_cast<int>(draft.size());
+            if (dsz > 0 && accepted * 4 >= dsz * 3) {
                 cur_draft_len = std::min(opts.max_draft_tokens, cur_draft_len * 2);
+            } else if (dsz > 0 && accepted * 2 >= dsz) {
+                cur_draft_len = std::min(opts.max_draft_tokens, cur_draft_len + 2);
             } else if (accepted < 2) {
-                cur_draft_len = std::max(4, cur_draft_len / 2);
+                cur_draft_len = std::max(2, cur_draft_len / 2);
+            } else {
+                cur_draft_len = std::max(2, (cur_draft_len * 3) / 4);
             }
 
             for (int i = 0; i < accepted; ++i) {
@@ -923,10 +929,6 @@ bool ConstrainedEditDecoder::generate_turn(const std::string&            prompt,
         // 3d. 先发射 next_tok 并更新 FSM 状态，再按新状态决定走 GPU greedy 还是拉取 logits
         std::string piece = emit_token_text(next_tok);
         out_stats.generated_tokens += 1;
-        recent_tokens.push_back(next_tok);
-        if (has_tail_repetition_loop()) {
-            break;
-        }
         recent_tokens.push_back(next_tok);
         if (has_tail_repetition_loop()) {
             break;

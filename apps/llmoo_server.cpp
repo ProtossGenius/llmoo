@@ -25,7 +25,7 @@ void print_usage(const char* prog) {
                  "  -m, --model <path>        GGUF file or Safetensors model directory (required)\n"
                  "  --host <addr>             Listen host (default: 127.0.0.1)\n"
                  "  -p, --port <port>         Listen port (default: 8080)\n"
-                 "  -c, --ctx <tokens>        Max context length (default: 4096)\n"
+                 "  -c, --ctx <tokens>        Max context length (default: 262144 on macOS / 4096 on Linux)\n"
                  "  --model-name <id>         Exposed OpenAI model ID (default: model basename)\n"
                  "  --mtp                     Enable MTP speculative decoding (Qwen4 MLX)\n"
                  "  --drafts <K>              MTP draft count (0=auto[1..3], 1..8=fixed)\n",
@@ -38,7 +38,11 @@ int main(int argc, char* argv[]) {
     std::string model_path;
     std::string host = "127.0.0.1";
     int         port = 8080;
+#ifdef __APPLE__
+    int         max_ctx = 262144;
+#else
     int         max_ctx = 4096;
+#endif
     std::string model_name;
     bool        use_mtp = false;
     int         n_drafts = 0;
@@ -101,7 +105,7 @@ int main(int argc, char* argv[]) {
                 model_name.c_str(), model.config().arch.c_str(), model.config().get_int("n_ctx", 0),
                 model.has_mtp() ? "ON" : "OFF");
     std::printf("[llmoo_server] Listening on http://%s:%d\n", host.c_str(), port);
-    std::printf("[llmoo_server] Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\n");
+    std::printf("[llmoo_server] Endpoints: GET /health, GET /v1/models, POST /v1/responses, POST /v1/chat/completions, POST /v1/completions\n");
     std::fflush(stdout);
 
     if (!svr.listen(host, port)) {
