@@ -122,6 +122,10 @@ target_include_directories(llmoo_oom
 target_compile_features(llmoo_oom PUBLIC cxx_std_20)
 target_link_libraries(llmoo_oom PUBLIC nlohmann_json::nlohmann_json)
 
+# 独立强类型 .oom 语言服务器（不依赖任何计算后端，支持 macOS/Linux 跨平台编译发布）
+add_executable(oom-lsp tools/oom_lsp/oom_lsp.cpp)
+target_link_libraries(oom-lsp PRIVATE llmoo::oom nlohmann_json::nlohmann_json)
+
 # 构建期将 arch/*.oom 脚本自动嵌入为默认零外部依赖注册表（运行期仍支持 --oom / model.oom 热覆盖）
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 file(GLOB LLMOO_OOM_ARCH_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/arch/*.oom")
@@ -268,6 +272,9 @@ if(LLMOO_BUILD_TESTS)
 
     llmoo_add_gtest(test_ir_pass     tests/test_ir_pass.cpp     llmoo::llmoo)
     llmoo_add_gtest(test_oom_dsl     tests/test_oom_dsl.cpp     llmoo::llmoo)
+    llmoo_add_gtest(test_oom_lsp     tests/test_oom_lsp.cpp     nlohmann_json::nlohmann_json)
+    target_compile_definitions(test_oom_lsp PRIVATE OOM_LSP_BIN_PATH="$<TARGET_FILE:oom-lsp>")
+    add_dependencies(test_oom_lsp oom-lsp)
     llmoo_add_gtest(test_training    tests/test_training.cpp    llmoo::llmoo)
     llmoo_add_gtest(test_regressions tests/test_regressions.cpp llmoo::llmoo)
     llmoo_add_gtest(test_edit_agent  tests/test_edit_agent.cpp  llmoo_edit)

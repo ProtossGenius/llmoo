@@ -38,6 +38,7 @@ llmoo/
 ├── CMakePresets.json           # ggml-release / mlx-release / cpu-release 预设
 ├── Makefile                    # 快捷构建与测试入口
 ├── arch/                       # 全部模型架构的强类型 .oom 描述脚本（qwen2/qwen4/gemma4/qwen_vision/mnist_mlp.oom）
+├── tools/oom_lsp/              # 强类型 .oom LSP 语言服务器源码（macOS/Linux 编译产物发布在 oom-lsp-release 分支）
 ├── cmake/                      # embed_oom.py（自动嵌入 .oom）+ detect_gpu_flags.py
 ├── include/llmoo/
 │   ├── llmoo.hpp               # 聚合头文件
