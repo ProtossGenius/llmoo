@@ -2,6 +2,7 @@
 
 #include "llmoo/core/string.hpp"
 #include "llmoo/core/types.hpp"
+#include "llmoo/core/roofline.hpp"
 #include "llmoo/ir/graph.hpp"
 #include "llmoo/ir/ops.hpp"
 #include "llmoo/ir/pass.hpp"

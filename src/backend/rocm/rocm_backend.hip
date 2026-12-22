@@ -99,6 +99,19 @@ public:
 
     const char* name() const override { return name_buf_; }
 
+    HardwareSpec hardware_spec() const override {
+        HardwareSpec hw;
+        hw.device_name   = name_buf_;
+        hw.compute_units = prop_.multiProcessorCount;
+        hw.vram_bytes    = prop_.totalGlobalMem;
+        if (prop_.memoryClockRate > 0 && prop_.memoryBusWidth > 0) {
+            hw.peak_bw_gbps      = 2.0 * static_cast<double>(prop_.memoryClockRate) * 1e3 *
+                                   (static_cast<double>(prop_.memoryBusWidth) / 8.0) / 1e9;
+            hw.sustained_bw_gbps = hw.peak_bw_gbps * 0.85;
+        }
+        return hw;
+    }
+
     TargetCapabilities capabilities() const override {
         TargetCapabilities caps;
         caps.target_name          = name_buf_;
@@ -287,7 +300,7 @@ public:
             if (dw.type == cuda_detail::GgmlTensorType::Q8_0)     w_dt = DType::Q8_0;
             else if (dw.type == cuda_detail::GgmlTensorType::F16) w_dt = DType::F16;
             else if (dw.type == cuda_detail::GgmlTensorType::F32) w_dt = DType::F32;
-            out_weight_shapes[ti.name] = TensorShape{ti.dims, w_dt};
+            out_weight_shapes[ti.name] = TensorShape{ti.dims, w_dt, nbytes};
             weights_[ti.name]          = std::move(dw);
         }
         std::fclose(fp);

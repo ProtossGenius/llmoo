@@ -111,11 +111,27 @@ int main(int argc, char* argv[]) {
     double prefill_tps    = (n_prompt * 1000.0) / avg_prefill_ms;
     double decode_tps     = (n_gen * 1000.0) / avg_decode_ms;
 
+    const auto hw = model.hardware_spec();
+    const int decode_ctx_est = cont_decode ? (n_prompt + n_gen / 2) : (n_gen / 2);
+    const auto rf = model.compute_roofline(n_prompt, std::max(1, decode_ctx_est));
+    const double prefill_wall_pct = (rf.prefill_roofline_tps > 0.0) ? (100.0 * prefill_tps / rf.prefill_roofline_tps) : 0.0;
+    const double decode_wall_pct  = (rf.decode_bw_wall_tps > 0.0)   ? (100.0 * decode_tps / rf.decode_bw_wall_tps) : 0.0;
+
     std::printf("BACKEND=%s\n", model.backend_name());
     std::printf("MTP=%s\n", model.has_mtp() ? "ON" : "OFF");
     std::printf("CACHE_BYTES=%zu\n", model.compiled_ir().total_cache_bytes);
-    std::printf("PREFILL_TOKENS=%d PREFILL_MS=%.2f PREFILL_TPS=%.2f\n", n_prompt, avg_prefill_ms, prefill_tps);
-    std::printf("DECODE_TOKENS=%d DECODE_MS=%.2f DECODE_TPS=%.2f\n", n_gen, avg_decode_ms, decode_tps);
+    std::printf("PHYS_WALL_BW_GBPS=%.1f PEAK_BW_GBPS=%.1f COMPUTE_TFLOPS=%.1f\n",
+                hw.sustained_bw_gbps, hw.peak_bw_gbps, hw.peak_compute_tflops);
+    std::printf("ACTIVE_BYTES_PER_TOK=%zu (%.2f MB) KV_READ_BYTES=%zu STATE_RW_BYTES=%zu\n",
+                rf.active_weight_bytes_per_tok,
+                static_cast<double>(rf.active_weight_bytes_per_tok) / (1024.0 * 1024.0),
+                rf.kv_read_bytes_per_tok, rf.state_rw_bytes_per_tok);
+    std::printf("THEO_PREFILL_ROOFLINE_TPS=%.2f THEO_DECODE_WALL_TPS=%.2f\n",
+                rf.prefill_roofline_tps, rf.decode_bw_wall_tps);
+    std::printf("PREFILL_TOKENS=%d PREFILL_MS=%.2f PREFILL_TPS=%.2f PREFILL_WALL_PCT=%.1f%%\n",
+                n_prompt, avg_prefill_ms, prefill_tps, prefill_wall_pct);
+    std::printf("DECODE_TOKENS=%d DECODE_MS=%.2f DECODE_TPS=%.2f DECODE_WALL_PCT=%.1f%%\n",
+                n_gen, avg_decode_ms, decode_tps, decode_wall_pct);
     if (model.has_mtp()) {
         auto st = model.mtp_stats();
         double ar = (st.total_drafts > 0)

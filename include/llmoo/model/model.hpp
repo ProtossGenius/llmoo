@@ -79,9 +79,14 @@ public:
     void set_kv_cache_dir(const std::string& dir);
     const std::string& kv_cache_dir() const noexcept { return kv_cache_dir_; }
 
-    const ModelConfig& config() const noexcept { return cfg_; }
-    const CompiledIR&  compiled_ir() const noexcept { return compiled_; }
-    const char*        backend_name() const noexcept { return backend_ ? backend_->name() : "NONE"; }
+    const ModelConfig&    config() const noexcept { return cfg_; }
+    const CompiledIR&     compiled_ir() const noexcept { return compiled_; }
+    const TensorShapeMap& weight_shapes() const noexcept { return weight_shapes_; }
+    HardwareSpec          hardware_spec() const { return backend_ ? backend_->hardware_spec() : HardwareSpec{}; }
+    ModelTrafficStats     compute_roofline(int prefill_len = 512, int decode_ctx = 64) const {
+        return compute_physical_wall(compiled_, cfg_, weight_shapes_, hardware_spec(), prefill_len, decode_ctx);
+    }
+    const char*           backend_name() const noexcept { return backend_ ? backend_->name() : "NONE"; }
     bool               has_mtp() const noexcept { return backend_ && backend_->has_mtp(); }
     Backend::MtpStats  mtp_stats() const noexcept { return backend_ ? backend_->mtp_stats() : Backend::MtpStats{}; }
     void               reset_mtp_stats() noexcept { if (backend_) backend_->reset_mtp_stats(); }

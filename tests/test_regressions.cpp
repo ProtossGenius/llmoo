@@ -477,3 +477,55 @@ TEST(BackendRegressionTest, ElemwiseGeGluSoftcapSliceAndIrSwitch) {
     }
 }
 #endif
+
+// 10. 回归：量化 dtype 精确字节核算、无偏配置归一化与物理墙 Roofline 计算
+TEST(CoreRooflineTest, ExactQuantBytesUnbiasedConfigAndPhysicalWall) {
+    EXPECT_EQ(llmoo::dtype_nbytes(llmoo::DType::Q8_0, 32), 34u);
+    EXPECT_EQ(llmoo::dtype_nbytes(llmoo::DType::Q4_0, 32), 18u);
+    EXPECT_EQ(llmoo::dtype_nbytes(llmoo::DType::Q4_K, 256), 144u);
+    EXPECT_EQ(llmoo::dtype_nbytes(llmoo::DType::Q6_K, 256), 210u);
+    EXPECT_EQ(llmoo::dtype_nbytes(llmoo::DType::F16, 128), 256u);
+
+    // 非 Qwen 模型缺失 rope_base/bos/eos 时不得硬编码为 Qwen2 的 1000000 / 151643 / 151645
+    llmoo::ModelConfig lcfg;
+    lcfg.set("general.architecture", "llama");
+    lcfg.set("llama.vocab_size", 32000);
+    llmoo::normalize_gguf_config(lcfg, 512);
+    EXPECT_NEAR(lcfg.get_float("rope_base"), 10000.0f, 1e-3f);
+    EXPECT_EQ(lcfg.get_int("bos_id"), -1);
+    EXPECT_EQ(lcfg.get_int("eos_id"), -1);
+
+    // 物理墙计算：Qwen2.5-0.5B Q8_0 on NVIDIA L4 (265 GB/s sustained, 485 TOP/s)
+    llmoo::ModelConfig qcfg;
+    qcfg.arch = "qwen2";
+    qcfg.set("n_embd", 896); qcfg.set("n_ff", 4864); qcfg.set("n_layer", 24);
+    qcfg.set("n_head", 14);  qcfg.set("n_head_kv", 2); qcfg.set("n_vocab", 151936); qcfg.set("n_ctx", 1024);
+
+    llmoo::ModelIR ir;
+    ASSERT_TRUE(llmoo::ArchRegistry::instance().build("qwen2", qcfg, ir));
+    llmoo::TensorShapeMap shapes;
+    shapes["token_embd.weight"]  = {{896, 151936}, llmoo::DType::Q8_0};
+    shapes["output_norm.weight"] = {{896}, llmoo::DType::F32};
+    shapes["output.weight"]      = {{896, 151936}, llmoo::DType::Q8_0};
+    for (int l = 0; l < 24; ++l) {
+        auto L = [&](const char* s) { return llmoo::GraphBuilder::layer_name(l, s); };
+        shapes[L("attn_norm.weight")]   = {{896}, llmoo::DType::F32};
+        shapes[L("attn_q.weight")]      = {{896, 896}, llmoo::DType::Q8_0};
+        shapes[L("attn_k.weight")]      = {{896, 128}, llmoo::DType::Q8_0};
+        shapes[L("attn_v.weight")]      = {{896, 128}, llmoo::DType::Q8_0};
+        shapes[L("attn_output.weight")] = {{896, 896}, llmoo::DType::Q8_0};
+        shapes[L("ffn_norm.weight")]    = {{896}, llmoo::DType::F32};
+        shapes[L("ffn_gate.weight")]    = {{896, 4864}, llmoo::DType::Q8_0};
+        shapes[L("ffn_up.weight")]      = {{896, 4864}, llmoo::DType::Q8_0};
+        shapes[L("ffn_down.weight")]    = {{4864, 896}, llmoo::DType::Q8_0};
+    }
+    llmoo::CompiledIR comp;
+    ASSERT_TRUE(llmoo::compile_ir(ir, qcfg, shapes, comp));
+    llmoo::HardwareSpec l4{"NVIDIA L4", 300.0, 265.0, 485.0, 58, 24ULL << 30};
+    auto rf = llmoo::compute_physical_wall(comp, qcfg, shapes, l4, 512, 64);
+    EXPECT_GT(rf.active_weight_bytes_per_tok, 500u * 1024u * 1024u);
+    EXPECT_LT(rf.active_weight_bytes_per_tok, 560u * 1024u * 1024u);
+    EXPECT_GT(rf.decode_bw_wall_tps, 470.0);
+    EXPECT_LT(rf.decode_bw_wall_tps, 540.0);
+    EXPECT_GT(rf.prefill_roofline_tps, 50000.0);
+}

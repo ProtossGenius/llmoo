@@ -25,6 +25,16 @@ public:
 
     const char* name() const override { return "CPU"; }
 
+    HardwareSpec hardware_spec() const override {
+        HardwareSpec hw;
+        hw.device_name         = "CPU";
+        hw.peak_bw_gbps        = 100.0;
+        hw.sustained_bw_gbps   = 60.0;
+        hw.peak_compute_tflops = 1.0;
+        hw.compute_units       = 8;
+        return hw;
+    }
+
     bool load_gguf(const char*     gguf_path,
                    int             max_ctx,
                    ModelConfig&    out_cfg,

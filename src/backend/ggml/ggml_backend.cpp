@@ -115,6 +115,31 @@ public:
         return backend_ ? ggml_backend_name(backend_) : "GGML_NONE";
     }
 
+    HardwareSpec hardware_spec() const override {
+        HardwareSpec hw;
+        hw.device_name = name();
+#ifdef __APPLE__
+        hw.peak_bw_gbps = 546.0; hw.sustained_bw_gbps = 490.0; hw.peak_compute_tflops = 56.0;
+        if (FILE* p = popen("sysctl -n machdep.cpu.brand_string 2>/dev/null", "r")) {
+            char buf[128] = {};
+            if (std::fgets(buf, sizeof(buf), p)) {
+                std::string s(buf);
+                if (s.find("M5 Max") != std::string::npos) {
+                    hw.peak_bw_gbps = 614.4; hw.sustained_bw_gbps = 553.6; hw.peak_compute_tflops = 128.0; hw.compute_units = 40;
+                } else if (s.find("M5 Pro") != std::string::npos) {
+                    hw.peak_bw_gbps = 307.2; hw.sustained_bw_gbps = 275.0; hw.peak_compute_tflops = 64.0; hw.compute_units = 20;
+                } else if (s.find("M4 Max") != std::string::npos) {
+                    hw.peak_bw_gbps = 546.0; hw.sustained_bw_gbps = 490.0; hw.peak_compute_tflops = 56.0; hw.compute_units = 40;
+                }
+            }
+            pclose(p);
+        }
+#else
+        hw.peak_bw_gbps = 100.0; hw.sustained_bw_gbps = 80.0; hw.peak_compute_tflops = 2.0;
+#endif
+        return hw;
+    }
+
     bool load_gguf(const char*     gguf_path,
                    int             max_ctx,
                    ModelConfig&    out_cfg,
@@ -248,6 +273,20 @@ public:
             TensorShape shape;
             const int nd = ggml_n_dims(t);
             for (int d = 0; d < nd; ++d) shape.dims.push_back(t->ne[d]);
+            switch (t->type) {
+                case GGML_TYPE_F32:    shape.dtype = DType::F32;    break;
+                case GGML_TYPE_F16:    shape.dtype = DType::F16;    break;
+                case GGML_TYPE_BF16:   shape.dtype = DType::BF16;   break;
+                case GGML_TYPE_Q8_0:   shape.dtype = DType::Q8_0;   break;
+                case GGML_TYPE_Q4_0:   shape.dtype = DType::Q4_0;   break;
+                case GGML_TYPE_Q4_1:   shape.dtype = DType::Q4_1;   break;
+                case GGML_TYPE_Q5_0:   shape.dtype = DType::Q5_0;   break;
+                case GGML_TYPE_Q4_K:   shape.dtype = DType::Q4_K;   break;
+                case GGML_TYPE_Q6_K:   shape.dtype = DType::Q6_K;   break;
+                case GGML_TYPE_IQ4_XS: shape.dtype = DType::IQ4_XS; break;
+                default:               shape.dtype = DType::UNKNOWN; break;
+            }
+            shape.storage_bytes = nbytes;
             out_weight_shapes[tname] = std::move(shape);
         }
         std::fclose(fp);

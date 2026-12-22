@@ -19,9 +19,12 @@ enum class DType : uint8_t {
     F32,
     F16,
     BF16,
+    I32,
     I64,
     Q8_0,
     Q4_0,
+    Q4_1,
+    Q5_0,
     Q4_K,
     Q6_K,
     IQ4_XS,
@@ -34,8 +37,48 @@ constexpr uint32_t dtype_bit(DType dtype) noexcept {
 
 constexpr bool dtype_is_quantized(DType dtype) noexcept {
     return dtype == DType::Q8_0 || dtype == DType::Q4_0 ||
+           dtype == DType::Q4_1 || dtype == DType::Q5_0 ||
            dtype == DType::Q4_K || dtype == DType::Q6_K ||
            dtype == DType::IQ4_XS;
+}
+
+constexpr size_t dtype_block_elems(DType dtype) noexcept {
+    switch (dtype) {
+        case DType::Q8_0:
+        case DType::Q4_0:
+        case DType::Q4_1:
+        case DType::Q5_0:   return 32;
+        case DType::Q4_K:
+        case DType::Q6_K:
+        case DType::IQ4_XS: return 256;
+        default:            return 1;
+    }
+}
+
+constexpr size_t dtype_block_bytes(DType dtype) noexcept {
+    switch (dtype) {
+        case DType::F32:     return 4;
+        case DType::F16:     return 2;
+        case DType::BF16:    return 2;
+        case DType::I32:     return 4;
+        case DType::I64:     return 8;
+        case DType::Q8_0:    return 34;  // 2B f16 scale + 32B int8
+        case DType::Q4_0:    return 18;  // 2B f16 scale + 16B 4-bit
+        case DType::Q4_1:    return 20;  // 4B (d, m) + 16B 4-bit
+        case DType::Q5_0:    return 22;  // 2B scale + 4B qh + 16B qs
+        case DType::Q4_K:    return 144; // 256-elem Q4_K super-block
+        case DType::Q6_K:    return 210; // 256-elem Q6_K super-block
+        case DType::IQ4_XS:  return 136; // 256-elem IQ4_XS super-block
+        case DType::UNKNOWN: return 4;
+    }
+    return 4;
+}
+
+constexpr size_t dtype_nbytes(DType dtype, size_t n_elems) noexcept {
+    if (n_elems == 0) return 0;
+    const size_t blk_e = dtype_block_elems(dtype);
+    const size_t blk_b = dtype_block_bytes(dtype);
+    return ((n_elems + blk_e - 1) / blk_e) * blk_b;
 }
 
 constexpr size_t dtype_size_bytes(DType dtype) noexcept {
@@ -43,9 +86,12 @@ constexpr size_t dtype_size_bytes(DType dtype) noexcept {
         case DType::F32:     return 4;
         case DType::F16:     return 2;
         case DType::BF16:    return 2;
+        case DType::I32:     return 4;
         case DType::I64:     return 8;
-        case DType::Q8_0:    return 1; // 约 1.0625 B/elem (34B / 32)
-        case DType::Q4_0:    return 1; // 约 0.5625 B/elem (18B / 32)
+        case DType::Q8_0:    return 1;
+        case DType::Q4_0:    return 1;
+        case DType::Q4_1:    return 1;
+        case DType::Q5_0:    return 1;
         case DType::Q4_K:    return 1;
         case DType::Q6_K:    return 1;
         case DType::IQ4_XS:  return 1;
@@ -59,9 +105,12 @@ constexpr const char* dtype_name(DType dtype) noexcept {
         case DType::F32:     return "F32";
         case DType::F16:     return "F16";
         case DType::BF16:    return "BF16";
+        case DType::I32:     return "I32";
         case DType::I64:     return "I64";
         case DType::Q8_0:    return "Q8_0";
         case DType::Q4_0:    return "Q4_0";
+        case DType::Q4_1:    return "Q4_1";
+        case DType::Q5_0:    return "Q5_0";
         case DType::Q4_K:    return "Q4_K";
         case DType::Q6_K:    return "Q6_K";
         case DType::IQ4_XS:  return "IQ4_XS";
@@ -118,7 +167,8 @@ struct TensorShape {
     // GGML / llmoo convention for 2D linear weights: [in_features, out_features]
     // For 1D tensors (bias / norm): [dim, 1]
     std::vector<int64_t> dims;
-    DType                dtype = DType::F32; // 权重实际存储/量化格式（供 IR 量化感知融合与后端路由使用）
+    DType                dtype         = DType::F32; // 权重实际存储/量化格式（供 IR 量化感知融合与后端路由使用）
+    size_t               storage_bytes = 0;          // 精确实际字节占用（含 scales/biases；0 时按 dtype_nbytes 推导）
 
     int64_t in_features() const noexcept {
         return dims.empty() ? 0 : dims[0];
@@ -135,6 +185,12 @@ struct TensorShape {
         int64_t n = 1;
         for (int64_t d : dims) n *= d;
         return n;
+    }
+
+    size_t byte_size() const noexcept {
+        if (storage_bytes > 0) return storage_bytes;
+        const int64_t n = numel();
+        return (n > 0) ? dtype_nbytes(dtype, static_cast<size_t>(n)) : 0;
     }
 };
 
@@ -359,9 +415,18 @@ inline void normalize_gguf_config(ModelConfig& cfg, int max_ctx_padded = 0) {
         cfg.set("n_ctx", 512);
     }
     if (!cfg.has("rms_eps"))   cfg.set("rms_eps", 1e-6f);
-    if (!cfg.has("rope_base")) cfg.set("rope_base", 1000000.0f);
-    if (!cfg.has("bos_id"))    cfg.set("bos_id", 151643);
-    if (!cfg.has("eos_id"))    cfg.set("eos_id", 151645);
+    if (!cfg.has("rope_base")) cfg.set("rope_base", 10000.0f);
+    const int n_vocab_val = cfg.get_int("n_vocab", 0);
+    if (!cfg.has("bos_id")) {
+        cfg.set("bos_id", -1);
+    } else if (n_vocab_val > 0 && cfg.get_int("bos_id", -1) >= n_vocab_val) {
+        cfg.set("bos_id", -1);
+    }
+    if (!cfg.has("eos_id")) {
+        cfg.set("eos_id", -1);
+    } else if (n_vocab_val > 0 && cfg.get_int("eos_id", -1) >= n_vocab_val) {
+        cfg.set("eos_id", -1);
+    }
 }
 
 // 将 HuggingFace config.json 动态载入并归一化到 ModelConfig

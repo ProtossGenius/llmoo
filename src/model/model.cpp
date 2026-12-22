@@ -509,10 +509,46 @@ void Model::generate(const String& prompt, String& output, std::vector<int32_t>*
         return;
     }
 
-    next_id = sample_greedy(logits);
+    auto sample_temp = [&](const std::vector<float>& lg, std::mt19937_64& rng) -> int32_t {
+        if (lg.empty()) return 0;
+        const float inv_t = 1.0f / temperature_;
+        float max_l = lg[0];
+        for (float v : lg) if (v > max_l) max_l = v;
+        std::vector<std::pair<float, int32_t>> cand;
+        cand.reserve(256);
+        double sum_all = 0.0;
+        for (size_t i = 0; i < lg.size(); ++i) {
+            float scaled = (lg[i] - max_l) * inv_t;
+            if (scaled > -18.0f) {
+                float p = std::exp(scaled);
+                sum_all += p;
+                cand.emplace_back(p, static_cast<int32_t>(i));
+            }
+        }
+        if (cand.empty()) return sample_greedy(lg);
+        std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        double cut_sum = 0.0;
+        const double threshold = sum_all * 0.95;
+        size_t keep = 0;
+        for (; keep < cand.size(); ++keep) {
+            cut_sum += cand[keep].first;
+            if (cut_sum >= threshold) { ++keep; break; }
+        }
+        cand.resize(std::max<size_t>(1, keep));
+        std::uniform_real_distribution<double> dist(0.0, cut_sum);
+        double r = dist(rng), acc = 0.0;
+        for (const auto& [p, id] : cand) {
+            acc += p;
+            if (acc >= r) return id;
+        }
+        return cand.back().second;
+    };
+
+    std::mt19937_64 rng(std::random_device{}());
+    next_id = sample_temp(logits, rng);
 
     for (int step = 0; step < max_new_tokens_; ++step) {
-        if (next_id == eos_id || next_id == bos_id) break;
+        if (is_stop_id(next_id)) break;
 
         if (out_tokens) out_tokens->push_back(next_id);
         String piece = decode_token(next_id);
@@ -522,7 +558,7 @@ void Model::generate(const String& prompt, String& output, std::vector<int32_t>*
         std::vector<int32_t> cur = {next_id};
         if (!backend_->execute(compiled_, cur, n_past, logits)) break;
         n_past += 1;
-        next_id = sample_greedy(logits);
+        next_id = sample_temp(logits, rng);
     }
 }
 

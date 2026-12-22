@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llmoo/core/types.hpp"
+#include "llmoo/core/roofline.hpp"
 #include "llmoo/ir/pass.hpp"
 #include "llmoo/ir/shared_prefix.hpp"
 #include <chrono>
@@ -23,6 +24,13 @@ public:
         TargetCapabilities caps;
         caps.target_name = name();
         return caps;
+    }
+
+    // 0b. 报告目标设备物理带宽与算力规格（用于 Roofline 物理墙参考计算）
+    virtual HardwareSpec hardware_spec() const {
+        HardwareSpec hw;
+        hw.device_name = name();
+        return hw;
     }
 
     // 1. 从 GGUF 加载权重、超参数、词表和权重形状表（用于 IR Pass 自动推导）

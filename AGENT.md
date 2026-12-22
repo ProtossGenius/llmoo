@@ -36,7 +36,8 @@ This document is the engineering guide for developers and AI agents working on `
 
 | Path | Responsibility |
 | :--- | :--- |
-| `include/llmoo/core/types.hpp` | `DType`, `TensorShape`, `ModelConfig`, `VocabData`, `TrainConfig`, `TrainMetrics` |
+| `include/llmoo/core/types.hpp` | `DType` (exact `dtype_nbytes`), `TensorShape`, `ModelConfig`, `VocabData`, `TrainConfig`, `TrainMetrics` |
+| `include/llmoo/core/roofline.hpp` & `src/core/roofline.cpp` | `HardwareSpec`, `ModelTrafficStats`, `compute_physical_wall(...)` Roofline calculator |
 | `include/llmoo/core/json.hpp` | Zero-dependency JSON parser (`JsonValue`) for HF/oMLX `config.json` & `tokenizer.json` |
 | `include/llmoo/ir/ops.hpp` | **Single source of truth** X-Macro `LLMOO_OP_LIST(X)`, `OpAttr`, `OpNode`, `CacheMode`, `dispatch_op` |
 | `include/llmoo/ir/graph.hpp` | `GraphBuilder`, `Slot`, `CachedVar`, unified `operator>>` pipeline DSL & auto-SSA `PendingOp::operator Slot()` |

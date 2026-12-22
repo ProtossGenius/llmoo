@@ -389,6 +389,36 @@ public:
 
     const char* name() const override { return device_name_.c_str(); }
 
+    HardwareSpec hardware_spec() const override {
+        HardwareSpec hw;
+        hw.device_name = device_name_;
+        const auto& info = mx::device_info();
+        if (auto it = info.find("max_recommended_working_set_size"); it != info.end()) {
+            if (const auto* sz = std::get_if<size_t>(&it->second)) hw.vram_bytes = *sz;
+        }
+        // Apple Silicon 芯片物理规格映射（优先精确匹配 M5/M4/M3/M2/M1 系列）
+        if (device_name_.find("M5 Max") != std::string::npos) {
+            hw.peak_bw_gbps = 614.4; hw.sustained_bw_gbps = 553.6; hw.peak_compute_tflops = 128.0; hw.compute_units = 40;
+        } else if (device_name_.find("M5 Pro") != std::string::npos) {
+            hw.peak_bw_gbps = 307.2; hw.sustained_bw_gbps = 275.0; hw.peak_compute_tflops = 64.0;  hw.compute_units = 20;
+        } else if (device_name_.find("M4 Max") != std::string::npos) {
+            hw.peak_bw_gbps = 546.0; hw.sustained_bw_gbps = 490.0; hw.peak_compute_tflops = 56.0;  hw.compute_units = 40;
+        } else if (device_name_.find("M4 Pro") != std::string::npos) {
+            hw.peak_bw_gbps = 273.0; hw.sustained_bw_gbps = 245.0; hw.peak_compute_tflops = 28.0;  hw.compute_units = 20;
+        } else if (device_name_.find("M3 Max") != std::string::npos) {
+            hw.peak_bw_gbps = 400.0; hw.sustained_bw_gbps = 360.0; hw.peak_compute_tflops = 40.0;  hw.compute_units = 40;
+        } else if (device_name_.find("M2 Ultra") != std::string::npos || device_name_.find("M1 Ultra") != std::string::npos) {
+            hw.peak_bw_gbps = 800.0; hw.sustained_bw_gbps = 700.0; hw.peak_compute_tflops = 54.0;  hw.compute_units = 64;
+        } else if (device_name_.find("Ultra") != std::string::npos) {
+            hw.peak_bw_gbps = 800.0; hw.sustained_bw_gbps = 720.0; hw.peak_compute_tflops = 112.0; hw.compute_units = 64;
+        } else if (device_name_.find("Max") != std::string::npos) {
+            hw.peak_bw_gbps = 400.0; hw.sustained_bw_gbps = 360.0; hw.peak_compute_tflops = 40.0;  hw.compute_units = 32;
+        } else {
+            hw.peak_bw_gbps = 150.0; hw.sustained_bw_gbps = 130.0; hw.peak_compute_tflops = 16.0;  hw.compute_units = 10;
+        }
+        return hw;
+    }
+
     void set_mtp_config(bool enabled, int n_drafts) override {
         mtp_requested_ = enabled;
         mtp_n_drafts_  = (n_drafts <= 0) ? 0 : std::clamp(n_drafts, 1, 8);
@@ -501,15 +531,19 @@ public:
                 to_eval.push_back(qw.w);
                 to_eval.push_back(qw.scales);
                 to_eval.push_back(qw.biases);
-                out_weight_shapes[tname] = TensorShape{{qw.in_features, qw.out_features}};
+                const DType qdt = (qw.bits <= 4) ? DType::Q4_0 : (qw.bits <= 6 ? DType::Q6_K : DType::Q8_0);
+                const size_t qbytes = qw.w.nbytes() + qw.scales.nbytes() + qw.biases.nbytes();
+                out_weight_shapes[tname] = TensorShape{{qw.in_features, qw.out_features}, qdt, qbytes};
                 qweights_.emplace(tname, std::move(qw));
             } else {
                 dense_weights_.emplace(tname, arr);
                 param_order_.push_back(tname);
+                const DType ddt = (arr.dtype() == mx::bfloat16) ? DType::BF16
+                                : (arr.dtype() == mx::float16 ? DType::F16 : DType::F32);
                 if (arr.ndim() == 2) {
-                    out_weight_shapes[tname] = TensorShape{{arr.shape(1), arr.shape(0)}};
+                    out_weight_shapes[tname] = TensorShape{{arr.shape(1), arr.shape(0)}, ddt, arr.nbytes()};
                 } else if (arr.ndim() == 1) {
-                    out_weight_shapes[tname] = TensorShape{{arr.shape(0)}};
+                    out_weight_shapes[tname] = TensorShape{{arr.shape(0)}, ddt, arr.nbytes()};
                 }
             }
         }
@@ -1855,8 +1889,10 @@ public:
                 w = mx::subtract(w, mx::multiply(mx::array(lr), mx::add(g, mx::multiply(mx::array(wd), w))));
                 eval_list.push_back(w);
             } else {
-                mx::array& m = adam_m_.at(pname);
-                mx::array& v = adam_v_.at(pname);
+                auto [mit, _m] = adam_m_.try_emplace(pname, mx::zeros_like(w));
+                auto [vit, _v] = adam_v_.try_emplace(pname, mx::zeros_like(w));
+                mx::array& m = mit->second;
+                mx::array& v = vit->second;
                 m = mx::add(mx::multiply(mx::array(b1), m), mx::multiply(mx::array(1.0f - b1), g));
                 v = mx::add(mx::multiply(mx::array(b2), v), mx::multiply(mx::array(1.0f - b2), mx::square(g)));
                 mx::array mhat    = mx::divide(m, mx::array(bc1));
@@ -4148,15 +4184,24 @@ private:
                     shard_eval.push_back(qw.w);
                     shard_eval.push_back(qw.scales);
                     shard_eval.push_back(qw.biases);
-                    out_weight_shapes[tname] = TensorShape{{in_f, out_f}};
+                    const DType qdt = (qw.bits <= 4) ? DType::Q4_0 : (qw.bits <= 6 ? DType::Q6_K : DType::Q8_0);
+                    const size_t qbytes = qw.w.nbytes() + qw.scales.nbytes() + qw.biases.nbytes();
+                    std::vector<int64_t> qdims = (nd == 3)
+                        ? std::vector<int64_t>{in_f, out_f, static_cast<int64_t>(arr.shape(0))}
+                        : std::vector<int64_t>{in_f, out_f};
+                    out_weight_shapes[tname] = TensorShape{std::move(qdims), qdt, qbytes};
                     qweights_.emplace(tname, std::move(qw));
                 } else {
                     dense_weights_.emplace(tname, arr);
                     shard_eval.push_back(arr);
+                    const DType ddt = (arr.dtype() == mx::bfloat16) ? DType::BF16
+                                    : (arr.dtype() == mx::float16 ? DType::F16 : DType::F32);
                     if (arr.ndim() == 2) {
-                        out_weight_shapes[tname] = TensorShape{{arr.shape(1), arr.shape(0)}};
+                        out_weight_shapes[tname] = TensorShape{{arr.shape(1), arr.shape(0)}, ddt, arr.nbytes()};
                     } else if (arr.ndim() == 1) {
-                        out_weight_shapes[tname] = TensorShape{{arr.shape(0)}};
+                        out_weight_shapes[tname] = TensorShape{{arr.shape(0)}, ddt, arr.nbytes()};
+                    } else if (arr.ndim() == 3) {
+                        out_weight_shapes[tname] = TensorShape{{arr.shape(2), arr.shape(1), arr.shape(0)}, ddt, arr.nbytes()};
                     }
                 }
             }
@@ -5742,8 +5787,12 @@ private:
             if (can_slice_tail && static_cast<int>(sidx) == plan_slice_step_idx_) {
                 for (int sid : slice_live_slot_ids_) {
                     auto& opt = slots[static_cast<size_t>(sid)];
-                    if (opt.has_value() && opt->ndim() == 3 && opt->shape(1) == n_tokens) {
+                    if (!opt.has_value()) continue;
+                    if (opt->ndim() == 3 && opt->shape(1) == n_tokens) {
                         opt = mx::slice(*opt, {0, n_tokens - 1, 0}, {1, n_tokens, opt->shape(2)});
+                    } else if (opt->ndim() == 4 && opt->shape(2) == n_tokens) {
+                        opt = mx::slice(*opt, {0, 0, n_tokens - 1, 0},
+                                        {opt->shape(0), opt->shape(1), n_tokens, opt->shape(3)});
                     }
                 }
                 n_tokens = 1;

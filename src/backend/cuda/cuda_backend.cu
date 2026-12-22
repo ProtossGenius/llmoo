@@ -159,6 +159,32 @@ public:
 
     const char* name() const override { return name_buf_; }
 
+    HardwareSpec hardware_spec() const override {
+        HardwareSpec hw;
+        hw.device_name   = name_buf_;
+        hw.compute_units = prop_.multiProcessorCount;
+        hw.vram_bytes    = prop_.totalGlobalMem;
+        // 理论显存峰值带宽: memoryClockRate (kHz) * 2 (DDR) * (memoryBusWidth / 8)
+        int mem_clock_khz = 0;
+        cudaDeviceGetAttribute(&mem_clock_khz, cudaDevAttrMemoryClockRate, 0);
+        int clock_khz = 0;
+        cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, 0);
+        if (mem_clock_khz > 0 && prop_.memoryBusWidth > 0) {
+            hw.peak_bw_gbps      = 2.0 * static_cast<double>(mem_clock_khz) * 1e3 *
+                                   (static_cast<double>(prop_.memoryBusWidth) / 8.0) / 1e9;
+            hw.sustained_bw_gbps = hw.peak_bw_gbps * 0.88; // 典型 CUDA 持续只读带宽 (~88% 标称峰值)
+        }
+        // 按架构估算 INT8 TensorCore / DP4A 峰值算力 (TOP/s)
+        const double ghz = (clock_khz > 0) ? (static_cast<double>(clock_khz) / 1e6) : 1.5;
+        double ops_per_sm_per_clk = 128.0 * 2.0; // FP32 fallback
+        if (prop_.major >= 9)      ops_per_sm_per_clk = 4096.0; // Hopper INT8 TC
+        else if (prop_.major == 8) ops_per_sm_per_clk = 2048.0; // Ampere/Ada INT8 TC (sparse off)
+        else if (prop_.major == 7) ops_per_sm_per_clk = 1024.0; // Turing INT8 TC
+        else if (prop_.major == 6 && prop_.minor >= 1) ops_per_sm_per_clk = 1024.0; // Pascal DP4A
+        hw.peak_compute_tflops = static_cast<double>(prop_.multiProcessorCount) * ops_per_sm_per_clk * ghz / 1e3;
+        return hw;
+    }
+
     TargetCapabilities capabilities() const override {
         TargetCapabilities caps;
         caps.target_name          = name_buf_;
@@ -360,7 +386,7 @@ public:
             if (dw.type == cuda_detail::GgmlTensorType::Q8_0)      w_dt = DType::Q8_0;
             else if (dw.type == cuda_detail::GgmlTensorType::F16)  w_dt = DType::F16;
             else if (dw.type == cuda_detail::GgmlTensorType::F32)  w_dt = DType::F32;
-            out_weight_shapes[ti.name] = TensorShape{ti.dims, w_dt};
+            out_weight_shapes[ti.name] = TensorShape{ti.dims, w_dt, nbytes};
             weights_[ti.name]          = std::move(dw);
         }
         std::fclose(fp);

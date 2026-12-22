@@ -697,7 +697,7 @@ bool compile_ir(const ModelIR&            ir,
         spec.total_elems = static_cast<size_t>(spec.n_layers) *
                            static_cast<size_t>(spec.feature_dim) *
                            static_cast<size_t>(spec.length);
-        spec.total_bytes = spec.total_elems * dtype_size_bytes(spec.dtype);
+        spec.total_bytes = dtype_nbytes(spec.dtype, spec.total_elems);
         total_bytes += spec.total_bytes;
     }
     result.total_cache_bytes = total_bytes;

@@ -109,6 +109,7 @@ endif()
 # 2. 核心库 llmoo（现代 CMake target + 别名 llmoo::llmoo）
 # ----------------------------------------------------------------------------
 add_library(llmoo STATIC
+    src/core/roofline.cpp
     src/ir/pass.cpp
     src/ir/shared_prefix.cpp
     src/model/tokenizer.cpp
@@ -236,19 +237,17 @@ if(LLMOO_BUILD_TESTS)
 
     include(GoogleTest)
 
-    add_executable(test_ir_pass tests/test_ir_pass.cpp)
-    target_link_libraries(test_ir_pass PRIVATE llmoo::llmoo GTest::gtest_main)
-    gtest_discover_tests(test_ir_pass)
+    function(llmoo_add_gtest target src)
+        add_executable(${target} ${src})
+        if(DEFINED googletest_SOURCE_DIR)
+            target_include_directories(${target} BEFORE PRIVATE "${googletest_SOURCE_DIR}/googletest/include")
+        endif()
+        target_link_libraries(${target} PRIVATE GTest::gtest_main ${ARGN})
+        gtest_discover_tests(${target})
+    endfunction()
 
-    add_executable(test_training tests/test_training.cpp)
-    target_link_libraries(test_training PRIVATE llmoo::llmoo GTest::gtest_main)
-    gtest_discover_tests(test_training)
-
-    add_executable(test_regressions tests/test_regressions.cpp)
-    target_link_libraries(test_regressions PRIVATE llmoo::llmoo GTest::gtest_main)
-    gtest_discover_tests(test_regressions)
-
-    add_executable(test_edit_agent tests/test_edit_agent.cpp)
-    target_link_libraries(test_edit_agent PRIVATE GTest::gtest_main llmoo_edit)
-    gtest_discover_tests(test_edit_agent)
+    llmoo_add_gtest(test_ir_pass     tests/test_ir_pass.cpp     llmoo::llmoo)
+    llmoo_add_gtest(test_training    tests/test_training.cpp    llmoo::llmoo)
+    llmoo_add_gtest(test_regressions tests/test_regressions.cpp llmoo::llmoo)
+    llmoo_add_gtest(test_edit_agent  tests/test_edit_agent.cpp  llmoo_edit)
 endif()
