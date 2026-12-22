@@ -15,8 +15,11 @@
   - 原生实现 Qwen4 架构全部组件：4 路超连接（Hyper-Connection）、128 分片 N-gram PLE 查表（支持 SSD/PageCache 并发 `pread` 省 ~22 GiB 内存或全内存模式）、Gated DeltaNet 线性注意力（原生 Metal 4 NAX `mx::fast::gated_delta_update`）、QSA 稀疏块索引注意力、256 专家 Top-8 稀疏 MoE + 门控共享专家，以及完整 Tiktoken BPE 分词器。
   - 针对 Apple M5 Max 实现 23 个定制 Metal 融合微内核（含 OTF-RMSNorm 跨层尾融合、Split-K 8-SG HC、向量化 `uchar4` QSA/GDN/MoE 融合核、跨步 Layer-0 与 Layer-4 `mx::async_eval` 异步流水线），单步无 MTP Decode 达 **121.6 tok/s（达到 M5 Max 8-bit `qmv_fast` 物理极限的 96.4%）**，PLE SSD 卸载模式亦达 **119.7 tok/s**（零 SSD 停顿且省 ~22 GiB 内存）。
   - 内置 **Qwen4 MTP（Multi-Token Prediction）投机解码引擎**（`--mtp` / `LLMOO_MTP=1`）：直读 `mtp.layers.0`（仅增 0.85 GiB）、支持跨 token 专家去重批量验证核（`L=2..4`）、O(1) 无损状态回滚（GDN `intermediate_states` / PLE N-gram 历史 / QSA 块缓存）与稀疏 MoE 自适应草案深度 `K_draft=auto[1..3]`，实测 Decode 达 **151.8–157.2 tok/s**。
-- **OpenAI 兼容 HTTP API 服务（`llmoo_server`）**
-  - 复用成熟轻量的 `third_party/cpp-httplib` 子模块，原生提供 `GET /health`、`GET /v1/models`、`POST /v1/chat/completions` 与 `POST /v1/completions`，完整支持 **SSE 实时逐 token 流式输出（`stream: true`）**、ChatML 模板、温度 / `top_p` 采样、停止词与 Qwen4 `--mtp` 投机解码。
+- **OpenAI 兼容全模态 HTTP API 服务（`llmoo_server`）**
+  - 复用成熟轻量的 `third_party/cpp-httplib` 子模块，原生提供 `GET /health`、`GET /v1/models`、`POST /v1/responses`（支持工具调用与 SSE）、`POST /v1/chat/completions`（支持动态多模型聊天模板、SSE 流式与多模态 `image_url`/`input_audio` 内容）、`POST /v1/completions`、`POST /v1/embeddings`、`POST /v1/audio/transcriptions`（Whisper / ASR，支持 multipart WAV 与 JSON base64）、`POST /v1/audio/speech`（TTS -> PCM16 WAV）、`POST /v1/audio/voice_conversion`（变声器音高/共振峰变换）与 `POST /v1/images/generations`（DiT 文生图 -> PNG base64）。
+- **2025–2026 主流大模型与多模态 `.oom` 架构全覆盖**
+  - 语言模型：`arch/qwen2.oom`、`arch/qwen3.oom`、`arch/qwen3_5.oom`（64 层 3:1 GDN + Partial-RoPE Gated Full Attention）、`arch/qwen4.oom`、`arch/gemma4.oom`、`arch/hunyuan.oom`（`HY-MT1.5`）、`arch/llama.oom`（Llama 3/4 & Mistral）、`arch/deepseek_mla.oom`（DeepSeek-V2/V3/R1 MLA）。
+  - 多模态与专用模型：`arch/qwen_vision.oom`（ViT）、`arch/whisper.oom`（2×Conv1D + 双向编码器 + Cross-Attention 解码器 ASR）、`arch/embedding.oom`（MeanPool + L2Norm 向量编码器）、`arch/codec_tts.oom`（语音合成与变声声学模型）、`arch/image_gen.oom`（DiT 文生图模型）、`arch/mnist_mlp.oom`。
 - **同头多请求 IR 图优化（Shared-Prefix Multi-Request / Hydragen Cascade Attention）**
   - 新增 `compile_shared_prefix_ir` IR-to-IR 编译 Pass 与 `CASCADE_GQA_ATTENTION` 算子：将标准 GQA Transformer 图自动改写为 **Phase 1（单份共享前缀 KV `[1, Hkv, P, D]`）+ Phase 2（批量私有后缀 KV `[B, Hkv, S_cap, D]` + Split-P Hydragen/Cascade Online-Softmax LSE 融合核）**。
   - 提供独立命令行/基准可执行文件 **`llmoo_shared_prefix`**、独立专用服务 **`llmoo_shared_prefix_server`** 以及扩展 HTTP 路由 **`POST /v1/shared_prefix/completions`**、**`POST /v1/shared_prefix/chat/completions`**。
@@ -309,6 +312,19 @@ x >> linear("state.weight") >> cache_set(ssm_state) >> s;
 >    - 采用栈缓冲 + macOS GCD `dispatch_apply_f`（并发上限 16 路并发 `pread`）替代串行读盘，在省去 ~22 GiB 统一内存的同时，Decode 吞吐从 96.45 tok/s 飙升至 **119.67 tok/s**（仅比全内存慢 0.4%！）。
 > 4. **MTP 投机解码与稀疏 MoE 自适应草案深度**：
 >    - 与稠密模型不同，Qwen4 拥有 256 选 8 稀疏 MoE：验证块大小从 `L=1`（8 专家）增至 `L=2`（~13 唯一专家）再至 `L=4`（~19–22 唯一专家）时，MoE 权重访存同步扩张。`llmoo` 为此实现了 **6 个 `L=2..4` 专家去重批量验证核**（单次读权重跨 token 复用）与**基于边际命中率的自适应 `K_draft=auto[1..3]` 策略**，在 `p=163` 高熵文本下自动锁定低开销模式达 **134.0 tok/s**，在 `p=583` 真实技术文档续写下达 **151.8 tok/s**（固定 `K=2` 达 **157.2 tok/s**），且带 MTP Prefill 速度（`3,799 tok/s`）领先 `oMLX.app`（`3,345 tok/s`）**+13.6%**。
+
+---
+
+### 4. Apple M5 Max 2025–2026 全架构 `.oom` 物理墙实测（`p=512, n=128`, 持续带宽物理墙 `553.6 GB/s`）
+
+| 模型（`.oom` 架构脚本） | 后端 | 每 Token 活跃访存 | 带宽物理墙上限 | 实测 Prefill | 实测 Decode | **Decode 物理墙达成率** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen2.5-0.5B-Instruct-Q8_0`** (`qwen2.oom`) | GGML Metal | `500.8 MB` | `1,052.6 tok/s` | `32,065 tok/s` | `472.6 tok/s` | `44.9%`（0.5B 核启动延迟受限） |
+| **`Qwen2.5-0.5B-Instruct-Q8_0`** (`qwen2.oom`) | MLX NAX | `530.2 MB` | `994.3 tok/s` | `42,226 tok/s` | `556.6 tok/s` | `56.0%` |
+| **`HY-MT1.5-7B-8bit`** (`hunyuan.oom`) | MLX NAX | `7.60 GB` | `69.35 tok/s` | `5,030 tok/s` | **`63.95 tok/s`** | **`92.2%`** |
+| **`Qwen3.5-27B-6bit`** (`qwen3_5.oom`, 64L GDN+Attn) | MLX NAX | `19.86 GB` | `26.06 tok/s` | `1,184 tok/s` | **`25.21 tok/s`** | **`96.7%`**（与 `mlx_lm` Top-3 1 ULP 对齐） |
+| **`Qwen4-35B-A3B-oQ8e-mtp`** (`qwen4.oom`, No-MTP, PLE SSD) | MLX NAX | `3.35 GB` | `150.28 tok/s` | `3,559 tok/s` | **`118.88 tok/s`** | **`79.1%`**（~95% 8-bit `qmv` 极限） |
+| **`Qwen4-35B-A3B-oQ8e-mtp`** (`qwen4.oom`, `--mtp --continue`) | MLX NAX | `3.35 GB` | `148.38 tok/s` | `2,998 tok/s` | **`164.80 tok/s`** | **`111.1%`**（`86.6%` 接收率, `2.91 tok/轮`） |
 
 ---
 

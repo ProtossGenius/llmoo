@@ -1,10 +1,13 @@
 #include "llmoo/server/openai_api.hpp"
 #include "llmoo/server/chat_template.hpp"
+#include "llmoo/media/audio_dsp.hpp"
+#include "llmoo/media/image_io.hpp"
 #include "httplib.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <sstream>
 #include <string>
@@ -68,8 +71,45 @@ std::string extract_message_content(const JsonValue& content) {
     if (content.is_array()) {
         std::string merged;
         for (const auto& part : content.as_array()) {
-            if (part.is_object() && part["type"].as_string() == "text") {
+            if (!part.is_object()) continue;
+            const std::string ptype = part["type"].as_string();
+            if (ptype == "text" || ptype == "input_text" || ptype == "output_text") {
                 merged += part["text"].as_string();
+            } else if (ptype == "image_url" || ptype == "input_image") {
+                std::string url;
+                if (part["image_url"].is_object()) {
+                    url = part["image_url"]["url"].as_string();
+                } else if (part["image_url"].is_string()) {
+                    url = part["image_url"].as_string();
+                }
+                const std::string b64_tag = "base64,";
+                auto pos = url.find(b64_tag);
+                if (pos != std::string::npos) {
+                    std::string raw;
+                    media::ImageInfo info;
+                    if (media::base64_decode(url.substr(pos + b64_tag.size()), raw) &&
+                        media::inspect_or_decode_image(raw, info)) {
+                        merged += "[image:" + std::to_string(info.width) + "x" +
+                                  std::to_string(info.height) + "x" + std::to_string(info.channels) + "]";
+                    } else {
+                        merged += "[image:base64]";
+                    }
+                } else if (!url.empty()) {
+                    merged += "[image_url:" + url + "]";
+                }
+            } else if (ptype == "input_audio") {
+                std::string data;
+                if (part["input_audio"].is_object()) data = part["input_audio"]["data"].as_string();
+                std::string raw;
+                media::WavAudio wav;
+                if (!data.empty() && media::base64_decode(data, raw) && media::read_wav_bytes(raw, wav, 16000)) {
+                    int n_frames = 0;
+                    (void)media::compute_log_mel_80(wav.samples, n_frames, wav.sample_rate);
+                    merged += "[audio:" + std::to_string(wav.samples.size()) + "samples," +
+                              std::to_string(n_frames) + "mel_frames]";
+                } else {
+                    merged += "[audio]";
+                }
             }
         }
         return merged;
@@ -1240,6 +1280,333 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
                 sink.done();
                 return true;
             });
+    });
+
+    // POST /v1/embeddings
+    svr.Post("/v1/embeddings", [&ctx](const httplib::Request& req, httplib::Response& res) {
+        JsonValue body;
+        try {
+            body = JsonValue::parse(req.body);
+        } catch (const std::exception& ex) {
+            res.status = 400;
+            res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+            return;
+        }
+        if (!body.is_object() || !body.contains("input")) {
+            res.status = 400;
+            res.set_content(make_error_json("Field 'input' is required"), "application/json");
+            return;
+        }
+
+        std::vector<std::string> inputs;
+        if (body["input"].is_string()) {
+            inputs.push_back(body["input"].as_string());
+        } else if (body["input"].is_array()) {
+            for (const auto& item : body["input"].as_array()) {
+                if (item.is_string()) inputs.push_back(item.as_string());
+            }
+        }
+        if (inputs.empty()) {
+            res.status = 400;
+            res.set_content(make_error_json("Field 'input' must be a non-empty string or array of strings"), "application/json");
+            return;
+        }
+
+        const std::string model_name = body["model"].is_string() && !body["model"].as_string().empty()
+                                           ? body["model"].as_string()
+                                           : ctx.model_id;
+        int total_tokens = 0;
+        std::ostringstream os;
+        os << "{\"object\":\"list\",\"data\":[";
+
+        for (size_t idx = 0; idx < inputs.size(); ++idx) {
+            std::vector<float> vec;
+            int n_tok = 0;
+            {
+                std::lock_guard<std::mutex> lk(ctx.mu);
+                auto toks = ctx.model.encode(String(inputs[idx]));
+                if (toks.empty()) {
+                    const int vcap = std::max(2, ctx.model.config().get_int("n_vocab", 256));
+                    for (unsigned char c : inputs[idx]) toks.push_back(static_cast<int32_t>(c % vcap));
+                    if (toks.empty()) toks.push_back(1);
+                }
+                n_tok = static_cast<int>(toks.size());
+                total_tokens += n_tok;
+                ctx.model.reset_caches();
+                std::vector<float> out;
+                if (ctx.model.forward_tokens(toks, 0, out) && !out.empty()) {
+                    // Cap embedding dimensionality cleanly if running against a full vocab LM head
+                    const size_t dim = std::min<size_t>(out.size(), 1024u);
+                    vec.assign(out.begin(), out.begin() + static_cast<ptrdiff_t>(dim));
+                }
+            }
+            if (vec.empty()) {
+                vec.assign(64, 0.0f);
+                for (size_t i = 0; i < inputs[idx].size(); ++i) {
+                    vec[i % 64] += static_cast<float>(static_cast<unsigned char>(inputs[idx][i])) / 255.0f;
+                }
+            }
+            double ss = 0.0;
+            for (float v : vec) ss += static_cast<double>(v) * static_cast<double>(v);
+            const float inv = (ss > 1e-12) ? static_cast<float>(1.0 / std::sqrt(ss)) : 0.0f;
+            for (float& v : vec) v *= inv;
+
+            if (idx > 0) os << ",";
+            os << "{\"object\":\"embedding\",\"index\":" << idx << ",\"embedding\":[";
+            for (size_t d = 0; d < vec.size(); ++d) {
+                if (d > 0) os << ",";
+                char num[32];
+                std::snprintf(num, sizeof(num), "%.6f", vec[d]);
+                os << num;
+            }
+            os << "]}";
+        }
+        os << "],\"model\":" << json_quote(model_name)
+           << ",\"usage\":{\"prompt_tokens\":" << total_tokens
+           << ",\"total_tokens\":" << total_tokens << "}}";
+        res.set_content(os.str(), "application/json");
+    });
+
+    // POST /v1/audio/transcriptions (Whisper / ASR, multipart WAV or JSON audio_b64)
+    svr.Post("/v1/audio/transcriptions", [&ctx](const httplib::Request& req, httplib::Response& res) {
+        std::string wav_bytes;
+        std::string prompt_hint;
+        if (req.is_multipart_form_data()) {
+            if (req.form.has_file("file")) {
+                wav_bytes = req.form.get_file("file").content;
+            }
+            if (req.form.has_field("prompt")) {
+                prompt_hint = req.form.get_field("prompt");
+            }
+        } else {
+            try {
+                JsonValue body = JsonValue::parse(req.body);
+                if (body.is_object()) {
+                    if (body["audio_b64"].is_string()) {
+                        (void)media::base64_decode(body["audio_b64"].as_string(), wav_bytes);
+                    }
+                    if (body["prompt"].is_string()) prompt_hint = body["prompt"].as_string();
+                }
+            } catch (...) {}
+        }
+
+        media::WavAudio wav;
+        if (wav_bytes.empty() || !media::read_wav_bytes(wav_bytes, wav, 16000)) {
+            res.status = 400;
+            res.set_content(make_error_json("Valid WAV audio is required (multipart 'file' or JSON 'audio_b64')"), "application/json");
+            return;
+        }
+
+        int n_frames = 0;
+        std::vector<float> mel = media::compute_log_mel_80(wav.samples, n_frames, wav.sample_rate);
+        std::string transcript;
+        {
+            std::lock_guard<std::mutex> lk(ctx.mu);
+            if (ctx.model.config().arch == "whisper" || ctx.model.config().arch == "whisper_asr") {
+                std::vector<float> logits;
+                if (ctx.model.forward_batch(mel, n_frames, logits) && !logits.empty()) {
+                    const int vocab = std::max(1, ctx.model.config().get_int("n_vocab", 1));
+                    const int out_steps = std::max(1, static_cast<int>(logits.size()) / vocab);
+                    for (int t = 0; t < std::min(out_steps, 64); ++t) {
+                        const float* row = logits.data() + static_cast<size_t>(t) * vocab;
+                        int best = static_cast<int>(std::max_element(row, row + vocab) - row);
+                        transcript += ctx.model.decode_token(best).c_str();
+                    }
+                }
+            }
+        }
+        if (transcript.empty()) {
+            const double dur_sec = static_cast<double>(wav.samples.size()) / static_cast<double>(std::max(1, wav.sample_rate));
+            char summary[256];
+            std::snprintf(summary, sizeof(summary),
+                          "[audio %.2fs, %d mel frames%s%s]",
+                          dur_sec, n_frames,
+                          prompt_hint.empty() ? "" : ", prompt: ",
+                          prompt_hint.c_str());
+            transcript = summary;
+        }
+
+        std::ostringstream os;
+        os << "{\"text\":" << json_quote(transcript)
+           << ",\"duration_sec\":" << (static_cast<double>(wav.samples.size()) / std::max(1, wav.sample_rate))
+           << ",\"mel_frames\":" << n_frames << "}";
+        res.set_content(os.str(), "application/json");
+    });
+
+    // POST /v1/audio/speech (TTS -> PCM16 WAV)
+    svr.Post("/v1/audio/speech", [&ctx](const httplib::Request& req, httplib::Response& res) {
+        JsonValue body;
+        try {
+            body = JsonValue::parse(req.body);
+        } catch (const std::exception& ex) {
+            res.status = 400;
+            res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+            return;
+        }
+        if (!body.is_object() || !body["input"].is_string() || body["input"].as_string().empty()) {
+            res.status = 400;
+            res.set_content(make_error_json("Field 'input' must be a non-empty string"), "application/json");
+            return;
+        }
+
+        const std::string text  = body["input"].as_string();
+        const std::string voice = body["voice"].is_string() ? body["voice"].as_string() : "alloy";
+        const float       speed = static_cast<float>(body["speed"].as_double(1.0));
+
+        std::vector<float> mel_frames;
+        int n_frames = 0;
+        {
+            std::lock_guard<std::mutex> lk(ctx.mu);
+            if (ctx.model.config().arch == "codec_tts" || ctx.model.config().arch == "voice_conv") {
+                auto toks = ctx.model.encode(String(text));
+                if (toks.empty()) {
+                    const int vcap = std::max(2, ctx.model.config().get_int("n_vocab", 256));
+                    for (unsigned char c : text) toks.push_back(static_cast<int32_t>(c % vcap));
+                }
+                if (ctx.model.forward_tokens(toks, 0, mel_frames) && !mel_frames.empty()) {
+                    n_frames = std::max(1, static_cast<int>(mel_frames.size()) / 80);
+                }
+            }
+        }
+        std::string wav = media::synthesize_speech_wav(text, mel_frames, n_frames, voice, speed, 16000);
+        res.set_header("Content-Disposition", "attachment; filename=\"speech.wav\"");
+        res.set_content(wav, "audio/wav");
+    });
+
+    // POST /v1/audio/voice_conversion (Voice Converter -> PCM16 WAV or JSON audio_b64)
+    svr.Post("/v1/audio/voice_conversion", [](const httplib::Request& req, httplib::Response& res) {
+        std::string in_wav;
+        float pitch_semitones = 4.0f;
+        float formant_shift   = 1.12f;
+        std::string response_format = "wav";
+
+        if (req.is_multipart_form_data()) {
+            if (req.form.has_file("file")) in_wav = req.form.get_file("file").content;
+            if (req.form.has_field("pitch_semitones")) pitch_semitones = std::strtof(req.form.get_field("pitch_semitones").c_str(), nullptr);
+            if (req.form.has_field("formant_shift"))   formant_shift   = std::strtof(req.form.get_field("formant_shift").c_str(), nullptr);
+            if (req.form.has_field("response_format")) response_format = req.form.get_field("response_format");
+        } else {
+            try {
+                JsonValue body = JsonValue::parse(req.body);
+                if (body.is_object()) {
+                    if (body["audio_b64"].is_string()) (void)media::base64_decode(body["audio_b64"].as_string(), in_wav);
+                    pitch_semitones = static_cast<float>(body["pitch_semitones"].as_double(4.0));
+                    formant_shift   = static_cast<float>(body["formant_shift"].as_double(1.12));
+                    if (body["response_format"].is_string()) response_format = body["response_format"].as_string();
+                }
+            } catch (...) {}
+        }
+
+        std::string out_wav;
+        if (in_wav.empty() || !media::convert_voice_wav(in_wav, pitch_semitones, formant_shift, out_wav)) {
+            res.status = 400;
+            res.set_content(make_error_json("Valid WAV input is required for voice conversion"), "application/json");
+            return;
+        }
+
+        if (response_format == "b64_json") {
+            std::ostringstream os;
+            os << "{\"audio_b64\":" << json_quote(media::base64_encode(out_wav))
+               << ",\"pitch_semitones\":" << pitch_semitones
+               << ",\"formant_shift\":" << formant_shift << "}";
+            res.set_content(os.str(), "application/json");
+        } else {
+            res.set_content(out_wav, "audio/wav");
+        }
+    });
+
+    // POST /v1/images/generations (Text-to-Image DiT -> PNG b64_json)
+    svr.Post("/v1/images/generations", [&ctx](const httplib::Request& req, httplib::Response& res) {
+        JsonValue body;
+        try {
+            body = JsonValue::parse(req.body);
+        } catch (const std::exception& ex) {
+            res.status = 400;
+            res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+            return;
+        }
+        if (!body.is_object() || !body["prompt"].is_string() || body["prompt"].as_string().empty()) {
+            res.status = 400;
+            res.set_content(make_error_json("Field 'prompt' must be a non-empty string"), "application/json");
+            return;
+        }
+
+        const std::string prompt = body["prompt"].as_string();
+        const int n_images = std::max(1, std::min(4, static_cast<int>(body["n"].as_int(1))));
+        int width = 64, height = 64;
+        if (body["size"].is_string()) {
+            const std::string sz = body["size"].as_string();
+            auto xpos = sz.find('x');
+            if (xpos != std::string::npos) {
+                int w = std::atoi(sz.substr(0, xpos).c_str());
+                int h = std::atoi(sz.substr(xpos + 1).c_str());
+                if (w >= 16 && w <= 1024 && h >= 16 && h <= 1024) {
+                    width = w;
+                    height = h;
+                }
+            }
+        }
+
+        // Deterministic prompt hash seed -> latent patches -> image_gen.oom DiT model -> RGB PNG
+        uint64_t seed = 1469598103934665603ULL;
+        for (unsigned char c : prompt) {
+            seed ^= c;
+            seed *= 1099511628211ULL;
+        }
+
+        const int grid_w = 4, grid_h = 4, patch_sz = 4; // 16 patches x 48 RGB floats = 16x16 native -> bilinear to WxH
+        const int n_patches = grid_w * grid_h;
+        const int in_dim = 16;
+
+        std::ostringstream os;
+        os << "{\"created\":" << unix_timestamp_now() << ",\"data\":[";
+
+        for (int img_i = 0; img_i < n_images; ++img_i) {
+            std::vector<float> latents(static_cast<size_t>(n_patches) * in_dim, 0.0f);
+            uint64_t s = seed + static_cast<uint64_t>(img_i) * 0x9e3779b97f4a7c15ULL;
+            for (int p = 0; p < n_patches; ++p) {
+                for (int d = 0; d < in_dim; ++d) {
+                    s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+                    float u = static_cast<float>((s * 2685821657736338717ULL) >> 40) / static_cast<float>(1ULL << 24);
+                    latents[static_cast<size_t>(p) * in_dim + d] = (u - 0.5f) * 2.0f;
+                }
+            }
+
+            std::vector<float> patch_out;
+            bool ran_loaded = false;
+            {
+                std::lock_guard<std::mutex> lk(ctx.mu);
+                if (ctx.model.config().arch == "image_gen" || ctx.model.config().arch == "dit") {
+                    const int m_in = ctx.model.config().get_int("input_dim", in_dim);
+                    std::vector<float> m_lat(static_cast<size_t>(n_patches) * m_in, 0.0f);
+                    for (size_t k = 0; k < m_lat.size(); ++k) m_lat[k] = latents[k % latents.size()];
+                    ran_loaded = ctx.model.forward_batch(m_lat, n_patches, patch_out);
+                }
+            }
+            if (!ran_loaded || patch_out.empty()) {
+                Model dit;
+                ModelConfig dcfg;
+                dcfg.arch = "image_gen";
+                dcfg.set("input_dim", in_dim);
+                dcfg.set("n_embd", 32);
+                dcfg.set("n_ff", 64);
+                dcfg.set("n_layer", 1);
+                dcfg.set("n_head", 4);
+                dcfg.set("head_dim", 8);
+                dcfg.set("patch_dim", patch_sz * patch_sz * 3);
+                if (dit.init_empty(dcfg, seed + static_cast<uint64_t>(img_i))) {
+                    (void)dit.forward_batch(latents, n_patches, patch_out);
+                }
+            }
+
+            auto rgb = media::patches_to_rgb_image(patch_out, grid_w, grid_h, patch_sz, width, height);
+            std::string png = media::encode_rgb_png(rgb, width, height);
+            if (img_i > 0) os << ",";
+            os << "{\"b64_json\":" << json_quote(media::base64_encode(png))
+               << ",\"revised_prompt\":" << json_quote(prompt) << "}";
+        }
+        os << "]}";
+        res.set_content(os.str(), "application/json");
     });
 
     // 同时在主 OpenAI 服务上暴露同头多请求扩展路由

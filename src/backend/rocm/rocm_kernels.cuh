@@ -1903,6 +1903,58 @@ __global__ void sigmoid_kernel(const float* __restrict__ x, float* __restrict__ 
     }
 }
 
+__global__ void conv1d_f32_kernel(const float* __restrict__ x,
+                                  const float* __restrict__ w,
+                                  const float* __restrict__ b,
+                                  float* __restrict__ y,
+                                  int L_in, int Cin, int K, int Cout,
+                                  int stride, int pad, int dil, int groups, int L_out) {
+    const int oc = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t  = blockIdx.y;
+    if (oc >= Cout || t >= L_out) return;
+    const int cin_g  = Cin / groups;
+    const int cout_g = Cout / groups;
+    const int g      = oc / cout_g;
+    float acc = b ? b[oc] : 0.0f;
+    const float* wrow = w + static_cast<size_t>(oc) * static_cast<size_t>(K * cin_g);
+    for (int ki = 0; ki < K; ++ki) {
+        const int tin = t * stride - pad + ki * dil;
+        if (tin < 0 || tin >= L_in) continue;
+        const float* xrow = x + static_cast<size_t>(tin) * Cin + g * cin_g;
+        const float* wk   = wrow + static_cast<size_t>(ki) * cin_g;
+        for (int ci = 0; ci < cin_g; ++ci) acc += xrow[ci] * wk[ci];
+    }
+    y[static_cast<size_t>(t) * Cout + oc] = acc;
+}
+
+__global__ void mean_pool_f32_kernel(const float* __restrict__ x, float* __restrict__ y, int L, int D) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+    float acc = 0.0f;
+    for (int t = 0; t < L; ++t) acc += x[static_cast<size_t>(t) * D + d];
+    y[d] = (L > 0) ? (acc / static_cast<float>(L)) : 0.0f;
+}
+
+__global__ void l2_norm_f32_kernel(const float* __restrict__ x, float* __restrict__ y, int L, int D, float eps) {
+    const int row = blockIdx.x;
+    if (row >= L) return;
+    const float* xr = x + static_cast<size_t>(row) * D;
+    float*       yr = y + static_cast<size_t>(row) * D;
+    float ss = 0.0f;
+    for (int i = 0; i < D; ++i) ss += xr[i] * xr[i];
+    const float inv = rsqrtf(ss + eps);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) yr[i] = xr[i] * inv;
+}
+
+__global__ void transpose_2d_f32_kernel(const float* __restrict__ x, float* __restrict__ y, int rows, int cols) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int tot = rows * cols;
+    if (idx >= tot) return;
+    const int r = idx / cols;
+    const int c = idx % cols;
+    y[static_cast<size_t>(c) * rows + r] = x[idx];
+}
+
 __global__ void gelu_kernel(const float* __restrict__ x, float* __restrict__ y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = gelu_tanh_approx(x[i]);

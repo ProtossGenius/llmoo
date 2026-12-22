@@ -639,10 +639,12 @@ bool compile_ir(const ModelIR&            ir,
         return (it != cur_dims.end()) ? it->second : 0;
     };
 
-    int cfg_input_dim = cfg.get_any_or<int>({"input_dim", "in_dim"}, 0);
+    int cfg_input_dim = cfg.get_any_or<int>({"input_dim", "in_dim", "n_mels"}, 0);
     if (cfg_input_dim <= 0) {
         for (const auto& node : result.ir.ops) {
-            if (node.in0 == "inputs" && node.op == OpType::LINEAR && !node.weight.empty()) {
+            if (node.in0 == "inputs" &&
+                (node.op == OpType::LINEAR || node.op == OpType::CONV1D) &&
+                !node.weight.empty()) {
                 cfg_input_dim = lookup_weight_in_dim(weight_shapes, node.weight);
                 if (cfg_input_dim > 0) break;
             }
@@ -771,7 +773,8 @@ bool compile_ir(const ModelIR&            ir,
                 sh.out_dim  = sh.in0_dim;
                 break;
             }
-            case OpType::BIDIR_ATTENTION: {
+            case OpType::BIDIR_ATTENTION:
+            case OpType::CROSS_ATTENTION: {
                 const int d  = sh.in0_dim;
                 const int nh = std::max(1, sh.n_head);
                 const int hd = (node.attr.head_dim > 0) ? node.attr.head_dim : (d / nh);
@@ -780,6 +783,20 @@ bool compile_ir(const ModelIR&            ir,
                                                         : (1.0f / std::sqrt(static_cast<float>(std::max(1, hd))));
                 set_slot_dim(node.out, d);
                 sh.out_dim   = d;
+                break;
+            }
+            case OpType::CONV1D: {
+                int out_c = sh.in0_dim;
+                auto wit = weight_shapes.find(node.weight);
+                if (wit != weight_shapes.end() && wit->second.dims.size() >= 2) {
+                    out_c = static_cast<int>(wit->second.dims.back());
+                } else if (wit != weight_shapes.end() && wit->second.dims.size() == 1) {
+                    out_c = static_cast<int>(wit->second.dims[0]);
+                }
+                if (out_c > 0) {
+                    set_slot_dim(node.out, out_c);
+                    sh.out_dim = out_c;
+                }
                 break;
             }
             case OpType::EW_MUL:
@@ -811,6 +828,9 @@ bool compile_ir(const ModelIR&            ir,
             case OpType::GELU:
             case OpType::SILU:
             case OpType::SIGMOID:
+            case OpType::MEAN_POOL:
+            case OpType::L2_NORM:
+            case OpType::TRANSPOSE:
             case OpType::SWIGLU:
             case OpType::GEGLU:
             case OpType::SCALE:

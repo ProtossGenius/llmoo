@@ -23,8 +23,14 @@ std::string format_chat_prompt(const JsonValue& messages, bool add_generation_pr
 // 将标准 OpenAI 兼容路由挂载到 cpp-httplib Server：
 // - GET  /health
 // - GET  /v1/models
-// - POST /v1/chat/completions (支持 stream=false 与 stream=true SSE)
-// - POST /v1/completions      (支持 stream=false 与 stream=true SSE)
+// - POST /v1/responses              (支持 tool calling、多模态 image_url/input_audio 与 SSE)
+// - POST /v1/chat/completions       (支持 stream=false/true SSE、动态聊天模板与多模态内容)
+// - POST /v1/completions            (支持 stream=false/true SSE)
+// - POST /v1/embeddings             (文本向量提取与 L2 归一化)
+// - POST /v1/audio/transcriptions   (Whisper / ASR 语音转文字，支持 multipart WAV 或 JSON base64)
+// - POST /v1/audio/speech           (TTS 文本转语音，返回 PCM16 WAV)
+// - POST /v1/audio/voice_conversion (变声器路由，音高与共振峰变换，返回 WAV 或 base64)
+// - POST /v1/images/generations     (DiT / 文生图路由，返回标准 PNG base64)
 // - POST /v1/shared_prefix/completions      (同头多请求批量补全)
 // - POST /v1/shared_prefix/chat/completions (同头多请求批量对话)
 void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx);

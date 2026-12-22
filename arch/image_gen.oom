@@ -1,0 +1,50 @@
+@arch("image_gen", "dit")
+
+fn arch(cfg: Config) -> Arch {
+    let input_dim = cfg.int("input_dim", 64);
+    let n_embd    = cfg.int("n_embd", 256);
+    let n_ff      = cfg.int("n_ff", n_embd * 4);
+    let n_layer   = cfg.int("n_layer", 4);
+    let n_head    = cfg.int("n_head", 4);
+    let head_dim  = cfg.int("head_dim", n_embd / max(1, n_head));
+    let patch_dim = cfg.int("patch_dim", 48);
+
+    weight patch_in_w("patch_embed.weight"):  f32[input_dim, n_embd];
+    weight patch_in_b("patch_embed.bias"):    f32[n_embd] init(zeros);
+    weight final_ln_w("final_ln.weight"):     f32[n_embd] init(ones);
+    weight final_ln_b("final_ln.bias"):       f32[n_embd] init(zeros);
+    weight unpatch_w("unpatch.weight"):       f32[n_embd, patch_dim];
+    weight unpatch_b("unpatch.bias"):         f32[patch_dim] init(zeros);
+
+    layer blk[n_layer]("dit.blk.{l}.") {
+        weight ln1_w("ln1.weight"):           f32[n_embd] init(ones);
+        weight ln1_b("ln1.bias"):             f32[n_embd] init(zeros);
+        weight qkv_w("attn.qkv.weight"):      f32[n_embd, 3 * n_embd];
+        weight out_w("attn.out.weight"):      f32[n_embd, n_embd];
+        weight ln2_w("ln2.weight"):           f32[n_embd] init(ones);
+        weight ln2_b("ln2.bias"):             f32[n_embd] init(zeros);
+        weight fc1_w("mlp.fc1.weight"):       f32[n_embd, n_ff];
+        weight fc2_w("mlp.fc2.weight"):       f32[n_ff, n_embd];
+    }
+}
+
+fn forward(a: Arch, inputs: f32[B, L, a.input_dim]) -> f32[B, L, a.patch_dim] {
+    let mut x = inputs >> linear(a.patch_in_w, a.patch_in_b);
+
+    for l in 0..a.n_layer {
+        let b = a.blk[l];
+        let h = x >> layernorm(b.ln1_w, b.ln1_b, eps=1e-6);
+        let (q, k, v) = h >> linear(b.qkv_w) >> split(3);
+        x = q >> bidir_attention(k, v, n_head=a.n_head, head_dim=a.head_dim)
+              >> linear(b.out_w)
+              >> add(x);
+
+        x = x >> layernorm(b.ln2_w, b.ln2_b, eps=1e-6)
+              >> linear(b.fc1_w) >> gelu() >> linear(b.fc2_w)
+              >> add(x);
+    }
+
+    return x >> layernorm(a.final_ln_w, a.final_ln_b, eps=1e-6)
+             >> linear(a.unpatch_w, a.unpatch_b)
+             >> sigmoid();
+}

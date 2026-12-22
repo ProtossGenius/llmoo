@@ -1446,6 +1446,121 @@ __global__ void sigmoid_kernel(const float* __restrict__ x, float* __restrict__ 
     }
 }
 
+__global__ void conv1d_f32_kernel(const float* __restrict__ x,
+                                  const float* __restrict__ w,
+                                  const float* __restrict__ b,
+                                  float* __restrict__ y,
+                                  int L_in,
+                                  int Cin,
+                                  int K,
+                                  int Cout,
+                                  int stride,
+                                  int pad,
+                                  int dil,
+                                  int groups,
+                                  int L_out) {
+    const int oc = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t  = blockIdx.y;
+    if (oc >= Cout || t >= L_out) return;
+    const int cin_g  = Cin / groups;
+    const int cout_g = Cout / groups;
+    const int g      = oc / cout_g;
+    float acc = b ? b[oc] : 0.0f;
+    const float* wrow = w + static_cast<size_t>(oc) * static_cast<size_t>(K * cin_g);
+    for (int ki = 0; ki < K; ++ki) {
+        const int tin = t * stride - pad + ki * dil;
+        if (tin < 0 || tin >= L_in) continue;
+        const float* xrow = x + static_cast<size_t>(tin) * Cin + g * cin_g;
+        const float* wk   = wrow + static_cast<size_t>(ki) * cin_g;
+        for (int ci = 0; ci < cin_g; ++ci) acc += xrow[ci] * wk[ci];
+    }
+    y[static_cast<size_t>(t) * Cout + oc] = acc;
+}
+
+__global__ void cross_attention_f32_kernel(const float* __restrict__ q,
+                                           const float* __restrict__ k,
+                                           const float* __restrict__ v,
+                                           float* __restrict__ out,
+                                           int Lq,
+                                           int Lk,
+                                           int n_head,
+                                           int n_head_kv,
+                                           int head_dim,
+                                           float scale) {
+    const int qi = blockIdx.x;
+    const int h  = blockIdx.y;
+    const int lane = threadIdx.x;
+    if (qi >= Lq || h >= n_head) return;
+    const int gsz = (n_head_kv > 0 && n_head >= n_head_kv) ? (n_head / n_head_kv) : 1;
+    const int kh  = h / gsz;
+    const float* qh = q + static_cast<size_t>(qi) * (n_head * head_dim) + h * head_dim;
+    float*       oh = out + static_cast<size_t>(qi) * (n_head * head_dim) + h * head_dim;
+
+    float m = -1e30f;
+    for (int ki = 0; ki < Lk; ++ki) {
+        const float* kptr = k + static_cast<size_t>(ki) * (n_head_kv * head_dim) + kh * head_dim;
+        float dot = 0.0f;
+        for (int d = lane; d < head_dim; d += 32) dot += qh[d] * kptr[d];
+        dot = warp_reduce_sum(dot);
+        dot = __shfl_sync(0xffffffffu, dot, 0) * scale;
+        if (dot > m) m = dot;
+    }
+    float l = 0.0f;
+    for (int d = lane; d < head_dim; d += 32) oh[d] = 0.0f;
+    for (int ki = 0; ki < Lk; ++ki) {
+        const float* kptr = k + static_cast<size_t>(ki) * (n_head_kv * head_dim) + kh * head_dim;
+        const float* vptr = v + static_cast<size_t>(ki) * (n_head_kv * head_dim) + kh * head_dim;
+        float dot = 0.0f;
+        for (int d = lane; d < head_dim; d += 32) dot += qh[d] * kptr[d];
+        dot = warp_reduce_sum(dot);
+        float w = expf(__shfl_sync(0xffffffffu, dot, 0) * scale - m);
+        l += w;
+        for (int d = lane; d < head_dim; d += 32) oh[d] += w * vptr[d];
+    }
+    float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    for (int d = lane; d < head_dim; d += 32) oh[d] *= inv;
+}
+
+__global__ void mean_pool_f32_kernel(const float* __restrict__ x, float* __restrict__ y, int L, int D) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+    float acc = 0.0f;
+    for (int t = 0; t < L; ++t) acc += x[static_cast<size_t>(t) * D + d];
+    y[d] = (L > 0) ? (acc / static_cast<float>(L)) : 0.0f;
+}
+
+__global__ void l2_norm_f32_kernel(const float* __restrict__ x, float* __restrict__ y, int L, int D, float eps) {
+    const int row = blockIdx.x;
+    if (row >= L) return;
+    const float* xr = x + static_cast<size_t>(row) * D;
+    float*       yr = y + static_cast<size_t>(row) * D;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) ss += xr[i] * xr[i];
+    ss = warp_reduce_sum(ss);
+    __shared__ float smem[8];
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (lane == 0) smem[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < (blockDim.x >> 5)) ? smem[lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0) smem[0] = rsqrtf(v + eps);
+    }
+    __syncthreads();
+    const float inv = smem[0];
+    for (int i = threadIdx.x; i < D; i += blockDim.x) yr[i] = xr[i] * inv;
+}
+
+__global__ void transpose_2d_f32_kernel(const float* __restrict__ x, float* __restrict__ y, int rows, int cols) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int tot = rows * cols;
+    if (idx >= tot) return;
+    const int r = idx / cols;
+    const int c = idx % cols;
+    y[static_cast<size_t>(c) * rows + r] = x[idx];
+}
+
 __global__ void gelu_kernel(const float* __restrict__ x, float* __restrict__ y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {

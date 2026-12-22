@@ -1,0 +1,83 @@
+@arch("whisper", "whisper_asr")
+
+fn arch(cfg: Config) -> Arch {
+    let n_mels   = cfg.int("n_mels", 80);
+    let n_embd   = cfg.int("n_embd", 384);
+    let n_ff     = cfg.int("n_ff", n_embd * 4);
+    let n_layer  = cfg.int("n_layer", 4);
+    let n_head   = cfg.int("n_head", 6);
+    let head_dim = cfg.int("head_dim", n_embd / max(1, n_head));
+    let n_vocab  = cfg.int("n_vocab", 51865);
+
+    weight conv1_w("encoder.conv1.weight"): f32[n_mels, 3, n_embd];
+    weight conv1_b("encoder.conv1.bias"):   f32[n_embd] init(zeros);
+    weight conv2_w("encoder.conv2.weight"): f32[n_embd, 3, n_embd];
+    weight conv2_b("encoder.conv2.bias"):   f32[n_embd] init(zeros);
+    weight enc_ln_w("encoder.ln_post.weight"): f32[n_embd] init(ones);
+    weight enc_ln_b("encoder.ln_post.bias"):   f32[n_embd] init(zeros);
+    weight dec_ln_w("decoder.ln.weight"):      f32[n_embd] init(ones);
+    weight dec_ln_b("decoder.ln.bias"):        f32[n_embd] init(zeros);
+    weight proj_out("decoder.proj_out.weight"): f32[n_embd, n_vocab];
+
+    layer enc[n_layer]("encoder.blocks.{l}.") {
+        weight ln1_w("attn_ln.weight"):      f32[n_embd] init(ones);
+        weight ln1_b("attn_ln.bias"):        f32[n_embd] init(zeros);
+        weight qkv_w("attn.qkv.weight"):     f32[n_embd, 3 * n_embd];
+        weight out_w("attn.out.weight"):     f32[n_embd, n_embd];
+        weight ln2_w("mlp_ln.weight"):       f32[n_embd] init(ones);
+        weight ln2_b("mlp_ln.bias"):         f32[n_embd] init(zeros);
+        weight fc1_w("mlp.0.weight"):        f32[n_embd, n_ff];
+        weight fc2_w("mlp.2.weight"):        f32[n_ff, n_embd];
+    }
+
+    layer dec[n_layer]("decoder.blocks.{l}.") {
+        weight ln1_w("cross_attn_ln.weight"): f32[n_embd] init(ones);
+        weight ln1_b("cross_attn_ln.bias"):   f32[n_embd] init(zeros);
+        weight cq_w("cross_attn.q.weight"):   f32[n_embd, n_embd];
+        weight ck_w("cross_attn.k.weight"):   f32[n_embd, n_embd];
+        weight cv_w("cross_attn.v.weight"):   f32[n_embd, n_embd];
+        weight co_w("cross_attn.out.weight"): f32[n_embd, n_embd];
+        weight ln2_w("mlp_ln.weight"):        f32[n_embd] init(ones);
+        weight ln2_b("mlp_ln.bias"):          f32[n_embd] init(zeros);
+        weight fc1_w("mlp.0.weight"):         f32[n_embd, n_ff];
+        weight fc2_w("mlp.2.weight"):         f32[n_ff, n_embd];
+    }
+}
+
+fn forward(a: Arch, inputs: f32[B, L, a.n_mels]) -> f32[B, _, a.n_vocab] {
+    let mut enc_h = inputs
+        >> conv1d(a.conv1_w, a.conv1_b, stride=1, padding=1)
+        >> gelu()
+        >> conv1d(a.conv2_w, a.conv2_b, stride=2, padding=1)
+        >> gelu();
+
+    for l in 0..a.n_layer {
+        let e = a.enc[l];
+        let h = enc_h >> layernorm(e.ln1_w, e.ln1_b, eps=1e-5);
+        let (q, k, v) = h >> linear(e.qkv_w) >> split(3);
+        enc_h = q >> bidir_attention(k, v, n_head=a.n_head, head_dim=a.head_dim)
+                  >> linear(e.out_w)
+                  >> add(enc_h);
+        enc_h = enc_h >> layernorm(e.ln2_w, e.ln2_b, eps=1e-5)
+                      >> linear(e.fc1_w) >> gelu() >> linear(e.fc2_w)
+                      >> add(enc_h);
+    }
+    let mem = enc_h >> layernorm(a.enc_ln_w, a.enc_ln_b, eps=1e-5);
+
+    let mut dec_h = mem;
+    for l in 0..a.n_layer {
+        let d = a.dec[l];
+        let h = dec_h >> layernorm(d.ln1_w, d.ln1_b, eps=1e-5);
+        let q = h   >> linear(d.cq_w);
+        let k = mem >> linear(d.ck_w);
+        let v = mem >> linear(d.cv_w);
+        dec_h = q >> cross_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head, head_dim=a.head_dim)
+                  >> linear(d.co_w)
+                  >> add(dec_h);
+        dec_h = dec_h >> layernorm(d.ln2_w, d.ln2_b, eps=1e-5)
+                      >> linear(d.fc1_w) >> gelu() >> linear(d.fc2_w)
+                      >> add(dec_h);
+    }
+
+    return dec_h >> layernorm(a.dec_ln_w, a.dec_ln_b, eps=1e-5) >> linear(a.proj_out);
+}

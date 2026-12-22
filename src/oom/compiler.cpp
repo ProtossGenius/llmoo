@@ -1057,6 +1057,76 @@ private:
             return RtVal::make_slot(out.name);
         }
 
+        if (op == "conv1d") {
+            bool hw = false, hb = false, hs = false, hp = false, hd = false, hg = false;
+            RtVal wv = eval_named(0, "weight", hw);
+            RtVal bv = eval_named(1, "bias", hb);
+            RtVal sv = eval_named(-1, "stride", hs);
+            RtVal pv = eval_named(-1, "padding", hp);
+            RtVal dv = eval_named(-1, "dilation", hd);
+            RtVal gv = eval_named(-1, "groups", hg);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::CONV1D, -1, lhs.s_val, "", "", out.name,
+                     resolve_weight_for_op(wv, false),
+                     hb ? resolve_weight_for_op(bv, true) : "", "", {}};
+            if (hs) n.attr.stride   = std::max(1, static_cast<int>(sv.as_int()));
+            if (hp) n.attr.padding  = std::max(0, static_cast<int>(pv.as_int()));
+            if (hd) n.attr.dilation = std::max(1, static_cast<int>(dv.as_int()));
+            if (hg) n.attr.groups   = std::max(1, static_cast<int>(gv.as_int()));
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "cross_attention") {
+            bool hk = false, hv = false, hnh = false, hkv = false, hhd = false, hsc = false;
+            RtVal kv  = eval_named(0, "k", hk);
+            RtVal vv  = eval_named(1, "v", hv);
+            RtVal nhv = eval_named(-1, "n_head", hnh);
+            RtVal nkv = eval_named(-1, "n_head_kv", hkv);
+            RtVal hdv = eval_named(-1, "head_dim", hhd);
+            RtVal scv = eval_named(-1, "scale", hsc);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::CROSS_ATTENTION, -1, lhs.s_val, kv.s_val, vv.s_val, out.name, "", "", "", {}};
+            if (hnh) n.attr.n_head    = static_cast<int>(nhv.as_int());
+            if (hkv) n.attr.n_head_kv = static_cast<int>(nkv.as_int());
+            if (hhd) n.attr.head_dim  = static_cast<int>(hdv.as_int());
+            if (hsc) n.attr.scale     = static_cast<float>(scv.as_double());
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "mean_pool") {
+            Slot out = builder_.temp_var();
+            builder_.emit({OpType::MEAN_POOL, -1, lhs.s_val, "", "", out.name, "", "", "", {}});
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "l2_norm") {
+            bool he = false;
+            RtVal ev = eval_named(0, "eps", he);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::L2_NORM, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
+            if (he) n.attr.eps = static_cast<float>(ev.as_double());
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "transpose") {
+            bool h0 = false, h1 = false;
+            RtVal a0 = eval_named(0, "dim0", h0);
+            RtVal a1 = eval_named(1, "dim1", h1);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::TRANSPOSE, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
+            if (h0) n.attr.axis0 = static_cast<int>(a0.as_int());
+            if (h1) n.attr.axis1 = static_cast<int>(a1.as_int());
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+        }
+
         if (op == "hc_expand") {
             Slot out = builder_.temp_var();
             builder_.emit({OpType::HC_EXPAND, -1, lhs.s_val, "", "", out.name, "", "", "", {}});

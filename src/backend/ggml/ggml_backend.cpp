@@ -142,6 +142,11 @@ public:
         caps.allow_op(OpType::EW_ADD);
         caps.allow_op(OpType::SCALE);
         caps.allow_op(OpType::SLICE);
+        caps.allow_op(OpType::CONV1D);
+        caps.allow_op(OpType::CROSS_ATTENTION);
+        caps.allow_op(OpType::MEAN_POOL);
+        caps.allow_op(OpType::L2_NORM);
+        caps.allow_op(OpType::TRANSPOSE);
         caps.allow_op(OpType::RESIDUAL_ADD);
         caps.preferred_kv_dtype = DType::F16;
         return caps;
@@ -989,6 +994,66 @@ public:
         c.slots[node.out] = ggml_sigmoid(c.ctx, c.slots[node.in0]);
     }
 
+    void op_CONV1D(const OpNode& node, ExecCtx& c) {
+        ggml_tensor* x = c.slots.at(node.in0); // [Cin, L]
+        ggml_tensor* w = weights_.at(node.weight); // [Cin, K, Cout] or [Cin, Cout]
+        ggml_tensor* w3 = (w->ne[2] == 1 && w->ne[1] > 0 && ggml_n_dims(w) <= 2)
+                              ? ggml_reshape_3d(c.ctx, w, w->ne[0], 1, w->ne[1])
+                              : w;
+        // Permute [Cin, K, Cout] -> [K, Cin, Cout] and cast to F16 for ggml_conv_1d
+        ggml_tensor* w_kco = ggml_cast(c.ctx, ggml_cont(c.ctx, ggml_permute(c.ctx, w3, 1, 0, 2, 3)), GGML_TYPE_F16);
+        ggml_tensor* x_lc  = ggml_cont(c.ctx, ggml_transpose(c.ctx, x)); // [L, Cin]
+        ggml_tensor* y_oc  = ggml_conv_1d(c.ctx, w_kco, x_lc,
+                                          std::max(1, node.attr.stride),
+                                          std::max(0, node.attr.padding),
+                                          std::max(1, node.attr.dilation)); // [L_out, Cout, 1]
+        ggml_tensor* y = ggml_cont(c.ctx, ggml_transpose(c.ctx, ggml_reshape_2d(c.ctx, y_oc, y_oc->ne[0], y_oc->ne[1])));
+        if (!node.bias.empty()) {
+            if (auto it = weights_.find(node.bias); it != weights_.end()) {
+                y = ggml_add(c.ctx, y, it->second);
+            }
+        }
+        c.slots[node.out] = y;
+    }
+
+    void op_CROSS_ATTENTION(const OpNode& node, ExecCtx& c) {
+        ggml_tensor* q = c.slots.at(node.in0); // [nh*hd, Lq]
+        ggml_tensor* k = c.slots.at(node.in1); // [nkv*hd, Lk]
+        ggml_tensor* v = c.slots.at(node.in2); // [nkv*hd, Lk]
+        const int nh  = (node.attr.n_head > 0) ? node.attr.n_head : std::max(1, cfg_.get_int("n_head", 1));
+        const int hd  = (node.attr.head_dim > 0) ? node.attr.head_dim : std::max(1, static_cast<int>(q->ne[0]) / nh);
+        const int nkv = (node.attr.n_head_kv > 0) ? node.attr.n_head_kv : std::max(1, static_cast<int>(k->ne[0]) / hd);
+        const int64_t lq = q->ne[1];
+        const int64_t lk = k->ne[1];
+        const float sc = (node.attr.scale > 0.0f) ? node.attr.scale : (1.0f / std::sqrt(static_cast<float>(hd)));
+
+        ggml_tensor* q3 = ggml_permute(c.ctx, ggml_reshape_3d(c.ctx, q, hd, nh, lq), 0, 2, 1, 3);    // [hd, Lq, nh]
+        ggml_tensor* k3 = ggml_permute(c.ctx, ggml_reshape_3d(c.ctx, k, hd, nkv, lk), 0, 2, 1, 3);   // [hd, Lk, nkv]
+        ggml_tensor* v3 = ggml_cont(c.ctx, ggml_permute(c.ctx, ggml_reshape_3d(c.ctx, v, hd, nkv, lk), 1, 2, 0, 3)); // [Lk, hd, nkv]
+
+        ggml_tensor* scores = ggml_mul_mat(c.ctx, k3, q3); // [Lk, Lq, nh]
+        ggml_tensor* probs  = ggml_soft_max_ext(c.ctx, scores, nullptr, sc, 0.0f);
+        ggml_tensor* attn   = ggml_mul_mat(c.ctx, v3, probs); // [hd, Lq, nh]
+        ggml_tensor* merged = ggml_cont(c.ctx, ggml_permute(c.ctx, attn, 0, 2, 1, 3)); // [hd, nh, Lq]
+        c.slots[node.out] = ggml_reshape_2d(c.ctx, merged, hd * nh, lq);
+    }
+
+    void op_MEAN_POOL(const OpNode& node, ExecCtx& c) {
+        ggml_tensor* x = c.slots.at(node.in0); // [D, L]
+        ggml_tensor* xt = ggml_cont(c.ctx, ggml_transpose(c.ctx, x)); // [L, D]
+        ggml_tensor* m  = ggml_mean(c.ctx, xt);                       // [1, D]
+        c.slots[node.out] = ggml_cont(c.ctx, ggml_transpose(c.ctx, m)); // [D, 1]
+    }
+
+    void op_L2_NORM(const OpNode& node, ExecCtx& c) {
+        const float eps = (node.attr.eps > 0.0f) ? node.attr.eps : 1e-6f;
+        c.slots[node.out] = ggml_l2_norm(c.ctx, c.slots.at(node.in0), eps);
+    }
+
+    void op_TRANSPOSE(const OpNode& node, ExecCtx& c) {
+        c.slots[node.out] = ggml_cont(c.ctx, ggml_transpose(c.ctx, c.slots.at(node.in0)));
+    }
+
     void op_RESIDUAL_ADD(const OpNode& node, ExecCtx& c) {
         c.slots[node.out] = ggml_add(c.ctx, c.slots[node.in0], c.slots[node.in1]);
     }
@@ -1128,7 +1193,7 @@ private:
                 cg->ring_idxs_host[static_cast<size_t>(i)] = static_cast<int64_t>((n_past + i) % ring_len);
             }
         }
-        if (cg->inp_zero_idx) {
+        if (cg->inp_zero_idx && cg->inp_zero_idx->buffer) {
             int64_t z = 0;
             ggml_backend_tensor_set(cg->inp_zero_idx, &z, 0, sizeof(int64_t));
         }
@@ -1143,14 +1208,22 @@ private:
             for (int j = allow_max + 1; j < n_kv_view; ++j) row[j] = ninf_f16;
         }
 
-        ggml_backend_tensor_set(cg->inp_tokens, tokens.data(), 0, static_cast<size_t>(n_tokens) * sizeof(int32_t));
-        ggml_backend_tensor_set(cg->inp_pos, cg->pos_host.data(), 0, static_cast<size_t>(n_tokens) * sizeof(int32_t));
-        ggml_backend_tensor_set(cg->inp_kv_idxs, cg->kv_idxs_host.data(), 0, static_cast<size_t>(n_tokens) * sizeof(int64_t));
-        if (cg->inp_ring_idxs) {
+        if (cg->inp_tokens && cg->inp_tokens->buffer) {
+            ggml_backend_tensor_set(cg->inp_tokens, tokens.data(), 0, static_cast<size_t>(n_tokens) * sizeof(int32_t));
+        }
+        if (cg->inp_pos && cg->inp_pos->buffer) {
+            ggml_backend_tensor_set(cg->inp_pos, cg->pos_host.data(), 0, static_cast<size_t>(n_tokens) * sizeof(int32_t));
+        }
+        if (cg->inp_kv_idxs && cg->inp_kv_idxs->buffer) {
+            ggml_backend_tensor_set(cg->inp_kv_idxs, cg->kv_idxs_host.data(), 0, static_cast<size_t>(n_tokens) * sizeof(int64_t));
+        }
+        if (cg->inp_ring_idxs && cg->inp_ring_idxs->buffer) {
             ggml_backend_tensor_set(cg->inp_ring_idxs, cg->ring_idxs_host.data(), 0, static_cast<size_t>(n_tokens) * sizeof(int64_t));
         }
-        ggml_backend_tensor_set(cg->kq_mask, cg->mask_host.data(), 0, cg->mask_host.size() * sizeof(ggml_fp16_t));
-        if (cg->kq_mask_ring) {
+        if (cg->kq_mask && cg->kq_mask->buffer) {
+            ggml_backend_tensor_set(cg->kq_mask, cg->mask_host.data(), 0, cg->mask_host.size() * sizeof(ggml_fp16_t));
+        }
+        if (cg->kq_mask_ring && cg->kq_mask_ring->buffer) {
             const int R = std::max(1, cg->ring_len);
             cg->ring_mask_host.resize(static_cast<size_t>(R) * static_cast<size_t>(n_tokens));
             for (int i = 0; i < n_tokens; ++i) {

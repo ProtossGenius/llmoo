@@ -53,7 +53,9 @@ This document is the engineering guide for developers and AI agents working on `
 | `include/llmoo/server/openai_api.hpp` & `src/server/openai_api.cpp` | OpenAI-compatible HTTP/SSE & `/v1/shared_prefix/*` routes built on `third_party/cpp-httplib` |
 | `include/llmoo/oom/*` & `src/oom/*` | Strongly-typed `.oom` DSL frontend (`llmoo_oom`: lexer, parser, symbolic shape typechecker, IR & `ParamSpec` compiler) |
 | `tools/oom_lsp/oom_lsp.cpp` | Standalone C++20 LSP 3.17 server (`oom-lsp`) sharing `llmoo_oom` (diagnostics, hover shapes, inlay hints, completion, signatureHelp, definition, references, documentSymbol, formatting); macOS/Linux release binaries published on `oom-lsp-release` branch |
-| `arch/*.oom` & `cmake/embed_oom.py` | **All model architecture definitions** (`qwen2`, `qwen3`, `qwen3_5`, `qwen4`, `gemma4`, `hunyuan`, `llama`/`mistral`, `deepseek_mla`, `qwen_vision`, `mnist_mlp`), embedded at build time and hot-overridable via `--oom` |
+| `arch/*.oom` & `cmake/embed_oom.py` | **All model architecture definitions** (`qwen2`, `qwen3`, `qwen3_5`, `qwen4`, `gemma4`, `hunyuan`, `llama`/`mistral`, `deepseek_mla`, `qwen_vision`, `whisper`, `embedding`, `codec_tts`, `image_gen`, `mnist_mlp`), embedded at build time and hot-overridable via `--oom` |
+| `include/llmoo/media/*` & `src/media/*` | Zero-dependency WAV PCM16/float32 + 80-bin Log-Mel + TTS/Voice-Conversion DSP (`audio_dsp`) and RFC-compliant PNG + Base64 I/O (`image_io`) |
+| `include/llmoo/server/openai_api.hpp` & `src/server/openai_api.cpp` | OpenAI-compatible HTTP/SSE (`/v1/responses`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/audio/{transcriptions,speech,voice_conversion}`, `/v1/images/generations`, `/v1/shared_prefix/*`) |
 | `include/llmoo/ir/registry.hpp` | `ArchRegistry` backed by `.oom` scripts (`register_oom_arch`, `register_oom_file`, `extract_param_specs`) |
 | `include/llmoo/backend/backend.hpp` | Abstract `Backend` interface (`load_gguf`, `init_empty`, `init_caches`, `execute`, `decode_greedy_steps`, `train_step`, `save_gguf`, MTP hooks) |
 | `include/llmoo/model/model.hpp` & `src/model/model.cpp` | High-level `Model` facade (GGUF/Safetensors init, encode/decode, generation, training) |
@@ -99,6 +101,11 @@ All operators are registered via `LLMOO_OP_LIST(X)` in `include/llmoo/ir/ops.hpp
 | `EW_ADD` | `a >> ew_add(b) >> y` | `in0 + in1` -> `out` | element-wise add (SSA residual) | Full / Full / Full |
 | `SCALE` | `x >> scale(f)` / `x >> scale_weight(w)` | `in0 * factor` -> `out` | `OpAttr::scale` or scalar `weight` | Full / Full / Full |
 | `SLICE` | `x >> slice_feat(off, len) >> y` | `in0[:, off:off+len]` -> `out` | `OpAttr::slice_offset`, `slice_len` | Full / Full / Full |
+| `CONV1D` | `x >> conv1d(w, b, stride, pad) >> y` | `[B, L, Cin]` -> `[B, L_out, Cout]` | `weight` `[Cin, K, Cout]`, optional `bias` | Full / Full / Full |
+| `CROSS_ATTENTION` | `q >> cross_attention(ek, ev) >> o` | `in0=Q, in1=K_enc, in2=V_enc` -> `out` | encoder-decoder non-causal attention | Full / Full / Full |
+| `MEAN_POOL` | `x >> mean_pool() >> y` | `[B, L, D]` -> `[B, 1, D]` | sequence mean pooling (embeddings) | Full / Full / Full |
+| `L2_NORM` | `x >> l2_norm(eps) >> y` | `[..., D]` -> unit-norm `[..., D]` | `OpAttr::eps` | Full / Full / Full |
+| `TRANSPOSE` | `x >> transpose(a0, a1) >> y` | swaps `axis0` & `axis1` | `OpAttr::axis0`, `axis1` | Full / Full / Full |
 
 ### 2.2 Hybrid / MoE / Qwen4 Composite Operators
 

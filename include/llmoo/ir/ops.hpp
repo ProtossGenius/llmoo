@@ -33,6 +33,11 @@ namespace llmoo {
     X(EW_ADD)            \
     X(SCALE)             \
     X(SLICE)             \
+    X(CONV1D)            \
+    X(CROSS_ATTENTION)   \
+    X(MEAN_POOL)         \
+    X(L2_NORM)           \
+    X(TRANSPOSE)         \
     X(RESIDUAL_ADD)      \
     X(HC_EXPAND)         \
     X(HC_PRE_MIX)        \
@@ -95,7 +100,13 @@ constexpr OpTraits op_traits(OpType op) noexcept {
             return {false, false, true,  true,  false};
         case OpType::BIDIR_ATTENTION:
         case OpType::SPATIAL_MERGE:
+        case OpType::CONV1D:
+        case OpType::CROSS_ATTENTION:
+        case OpType::MEAN_POOL:
+        case OpType::TRANSPOSE:
             return {false, false, true,  false, false};
+        case OpType::L2_NORM:
+            return {false, false, false, false, true};
         case OpType::EW_ADD:
         case OpType::EW_MUL:
             return {true,  true,  false, false, true};
@@ -153,6 +164,13 @@ struct OpAttr {
     int   slice_len      = 0;     // SLICE 特征维长度
     int   shared_layer   = -1;    // 跨层 KV 共享源层号（>=0 表示复用源层 cache）
     bool  add_one_weight = false; // Gemma 系列 RMSNorm (1 + weight) 语义
+    int   kernel_size    = 0;     // CONV1D 卷积核宽（0 => 由权重 shape 自动推导）
+    int   stride         = 1;     // CONV1D 步长
+    int   padding        = 0;     // CONV1D 对称填充
+    int   dilation       = 1;     // CONV1D 空洞率
+    int   groups         = 1;     // CONV1D 分组数
+    int   axis0          = -2;    // TRANSPOSE 第一交换轴
+    int   axis1          = -1;    // TRANSPOSE 第二交换轴
 };
 
 struct OpNode {

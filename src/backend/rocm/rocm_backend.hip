@@ -143,6 +143,11 @@ public:
         caps.allow_op(OpType::EW_ADD);
         caps.allow_op(OpType::SCALE);
         caps.allow_op(OpType::SLICE);
+        caps.allow_op(OpType::CONV1D);
+        caps.allow_op(OpType::CROSS_ATTENTION);
+        caps.allow_op(OpType::MEAN_POOL);
+        caps.allow_op(OpType::L2_NORM);
+        caps.allow_op(OpType::TRANSPOSE);
 
         caps.fuse_qkv                 = true;
         caps.fuse_gate_up_swiglu      = true;
@@ -1273,6 +1278,44 @@ private:
                     if (q8_ready_slot == node.out) q8_ready_slot.clear();
                     break;
                 }
+                case OpType::CONV1D: {
+                    const auto& w = weights_.at(node.weight);
+                    const float* b = (!node.bias.empty() && weights_.count(node.bias)) ? weights_.at(node.bias).d_f32 : nullptr;
+                    const int K = (w.dims.size() == 3) ? static_cast<int>(w.dims[1]) : 1;
+                    hipLaunchKernelGGL(rocm_kernels::conv1d_f32_kernel, dim3((sh.out_dim + 255) / 256, 1), dim3(256), 0, stream_,
+                                       slot_bufs_.at(node.in0), w.d_f32, b, slot_bufs_.at(node.out),
+                                       1, sh.in0_dim, K, sh.out_dim, std::max(1, node.attr.stride),
+                                       std::max(0, node.attr.padding), std::max(1, node.attr.dilation),
+                                       std::max(1, node.attr.groups), 1);
+                    if (q8_ready_slot == node.out) q8_ready_slot.clear();
+                    break;
+                }
+                case OpType::CROSS_ATTENTION: {
+                    hipLaunchKernelGGL(rocm_kernels::bidir_attention_f32_kernel, dim3(1, std::max(1, sh.n_head)), dim3(64), 0, stream_,
+                                       slot_bufs_.at(node.in0), slot_bufs_.at(node.in1), slot_bufs_.at(node.in2),
+                                       slot_bufs_.at(node.out), 1, std::max(1, sh.n_head), sh.head_dim, sh.scale);
+                    if (q8_ready_slot == node.out) q8_ready_slot.clear();
+                    break;
+                }
+                case OpType::MEAN_POOL: {
+                    hipLaunchKernelGGL(rocm_kernels::mean_pool_f32_kernel, dim3((sh.out_dim + 255) / 256), dim3(256), 0, stream_,
+                                       slot_bufs_.at(node.in0), slot_bufs_.at(node.out), 1, sh.out_dim);
+                    if (q8_ready_slot == node.out) q8_ready_slot.clear();
+                    break;
+                }
+                case OpType::L2_NORM: {
+                    const float eps = (node.attr.eps > 0.0f) ? node.attr.eps : 1e-6f;
+                    hipLaunchKernelGGL(rocm_kernels::l2_norm_f32_kernel, dim3(1), dim3(256), 0, stream_,
+                                       slot_bufs_.at(node.in0), slot_bufs_.at(node.out), 1, sh.out_dim, eps);
+                    if (q8_ready_slot == node.out) q8_ready_slot.clear();
+                    break;
+                }
+                case OpType::TRANSPOSE: {
+                    hipLaunchKernelGGL(rocm_kernels::transpose_2d_f32_kernel, dim3((sh.out_dim + 255) / 256), dim3(256), 0, stream_,
+                                       slot_bufs_.at(node.in0), slot_bufs_.at(node.out), 1, sh.out_dim);
+                    if (q8_ready_slot == node.out) q8_ready_slot.clear();
+                    break;
+                }
                 case OpType::RELU:
                 case OpType::SILU:
                 case OpType::SIGMOID:
@@ -1717,6 +1760,47 @@ private:
                 const int n = L * sh.out_dim;
                 hipLaunchKernelGGL(rocm_kernels::slice_feat_f32_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
                                    slot_bufs_.at(node.in0), slot_bufs_.at(node.out), L, sh.in0_dim, node.attr.slice_offset, sh.out_dim);
+                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
+                return true;
+            }
+            case OpType::CONV1D: {
+                const auto& w = weights_.at(node.weight);
+                const float* b = (!node.bias.empty() && weights_.count(node.bias)) ? weights_.at(node.bias).d_f32 : nullptr;
+                const int K = (w.dims.size() == 3) ? static_cast<int>(w.dims[1]) : 1;
+                const int st = std::max(1, node.attr.stride);
+                const int pad = std::max(0, node.attr.padding);
+                const int dil = std::max(1, node.attr.dilation);
+                const int l_out = std::max(1, (L + 2 * pad - ((K - 1) * dil + 1)) / st + 1);
+                hipLaunchKernelGGL(rocm_kernels::conv1d_f32_kernel, dim3((sh.out_dim + 255) / 256, l_out), dim3(256), 0, stream_,
+                                   slot_bufs_.at(node.in0), w.d_f32, b, slot_bufs_.at(node.out),
+                                   L, sh.in0_dim, K, sh.out_dim, st, pad, dil, std::max(1, node.attr.groups), l_out);
+                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
+                return true;
+            }
+            case OpType::CROSS_ATTENTION: {
+                hipLaunchKernelGGL(rocm_kernels::bidir_attention_f32_kernel, dim3(L, std::max(1, sh.n_head)), dim3(64), 0, stream_,
+                                   slot_bufs_.at(node.in0), slot_bufs_.at(node.in1), slot_bufs_.at(node.in2),
+                                   slot_bufs_.at(node.out), L, std::max(1, sh.n_head), sh.head_dim, sh.scale);
+                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
+                return true;
+            }
+            case OpType::MEAN_POOL: {
+                hipLaunchKernelGGL(rocm_kernels::mean_pool_f32_kernel, dim3((sh.out_dim + 255) / 256), dim3(256), 0, stream_,
+                                   slot_bufs_.at(node.in0), slot_bufs_.at(node.out), L, sh.out_dim);
+                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
+                return true;
+            }
+            case OpType::L2_NORM: {
+                const float eps = (node.attr.eps > 0.0f) ? node.attr.eps : 1e-6f;
+                hipLaunchKernelGGL(rocm_kernels::l2_norm_f32_kernel, dim3(L), dim3(256), 0, stream_,
+                                   slot_bufs_.at(node.in0), slot_bufs_.at(node.out), L, sh.out_dim, eps);
+                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
+                return true;
+            }
+            case OpType::TRANSPOSE: {
+                const int tot = L * sh.out_dim;
+                hipLaunchKernelGGL(rocm_kernels::transpose_2d_f32_kernel, dim3((tot + 255) / 256), dim3(256), 0, stream_,
+                                   slot_bufs_.at(node.in0), slot_bufs_.at(node.out), L, sh.out_dim);
                 if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
                 return true;
             }

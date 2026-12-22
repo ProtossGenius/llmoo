@@ -147,6 +147,8 @@ add_library(llmoo STATIC
     src/ir/shared_prefix.cpp
     src/model/tokenizer.cpp
     src/model/model.cpp
+    src/media/audio_dsp.cpp
+    src/media/image_io.cpp
     src/server/chat_template.cpp
     src/data/mnist_dataset.cpp
     "${LLMOO_EMBEDDED_OOM_CPP}"
@@ -278,5 +280,8 @@ if(LLMOO_BUILD_TESTS)
     add_dependencies(test_oom_lsp oom-lsp)
     llmoo_add_gtest(test_training    tests/test_training.cpp    llmoo::llmoo)
     llmoo_add_gtest(test_regressions tests/test_regressions.cpp llmoo::llmoo)
+    if(TARGET llmoo_http)
+        llmoo_add_gtest(test_multimodal_and_http tests/test_multimodal_and_http.cpp llmoo_http)
+    endif()
     llmoo_add_gtest(test_edit_agent  tests/test_edit_agent.cpp  llmoo_edit)
 endif()

@@ -62,6 +62,11 @@ public:
         caps.allow_op(OpType::EW_ADD);
         caps.allow_op(OpType::SCALE);
         caps.allow_op(OpType::SLICE);
+        caps.allow_op(OpType::CONV1D);
+        caps.allow_op(OpType::CROSS_ATTENTION);
+        caps.allow_op(OpType::MEAN_POOL);
+        caps.allow_op(OpType::L2_NORM);
+        caps.allow_op(OpType::TRANSPOSE);
         caps.allow_op(OpType::RESIDUAL_ADD);
         caps.preferred_kv_dtype = DType::F32;
         return caps;
@@ -97,6 +102,7 @@ public:
         if (!fp) return false;
 
         weights_.clear();
+        weight_shapes_.clear();
         weight_order_.clear();
         adam_m_.clear();
         adam_v_.clear();
@@ -144,6 +150,7 @@ public:
                     TensorShapeMap&               out_weight_shapes) override {
         cfg_ = cfg;
         weights_.clear();
+        weight_shapes_.clear();
         weight_order_.clear();
         adam_m_.clear();
         adam_v_.clear();
@@ -159,6 +166,10 @@ public:
             } else if (p.shape.size() == 2) {
                 t.cols = static_cast<int>(p.shape[0]);
                 t.rows = static_cast<int>(p.shape[1]);
+            } else if (p.shape.size() == 3) {
+                // [Cin, K, Cout] stored row-major as [Cout, K * Cin]
+                t.cols = static_cast<int>(p.shape[0] * p.shape[1]);
+                t.rows = static_cast<int>(p.shape[2]);
             } else {
                 return false;
             }
@@ -183,6 +194,7 @@ public:
             adam_m_[p.name].assign(t.data.size(), 0.0f);
             adam_v_[p.name].assign(t.data.size(), 0.0f);
             weights_[p.name]          = std::move(t);
+            weight_shapes_[p.name]    = p.shape;
             weight_order_.push_back(p.name);
             out_weight_shapes[p.name] = TensorShape{p.shape};
         }
@@ -827,6 +839,122 @@ public:
         c.slots[node.out] = std::move(y);
     }
 
+    void op_CONV1D(const OpNode& node, ExecCtx& c) {
+        const auto& x = c.slots.at(node.in0); // [L, Cin]
+        const auto& w = weights_.at(node.weight);
+        const Tensor2D* b = (!node.bias.empty() && weights_.count(node.bias)) ? &weights_.at(node.bias) : nullptr;
+        int cin = x.cols, K = 1, cout_c = w.rows;
+        if (auto it = weight_shapes_.find(node.weight); it != weight_shapes_.end() && it->second.size() == 3) {
+            cin    = static_cast<int>(it->second[0]);
+            K      = static_cast<int>(it->second[1]);
+            cout_c = static_cast<int>(it->second[2]);
+        } else if (w.cols > 0 && cin > 0 && (w.cols % cin) == 0) {
+            K = w.cols / cin;
+        }
+        const int stride = std::max(1, node.attr.stride);
+        const int pad    = std::max(0, node.attr.padding);
+        const int dil    = std::max(1, node.attr.dilation);
+        const int groups = std::max(1, node.attr.groups);
+        const int eff_k  = (K - 1) * dil + 1;
+        const int l_out  = std::max(1, (x.rows + 2 * pad - eff_k) / stride + 1);
+        const int cin_g  = std::max(1, x.cols / groups);
+        const int cout_g = std::max(1, cout_c / groups);
+        Tensor2D y{cout_c, l_out, std::vector<float>(static_cast<size_t>(l_out) * static_cast<size_t>(cout_c), 0.0f)};
+        for (int t = 0; t < l_out; ++t) {
+            for (int oc = 0; oc < cout_c; ++oc) {
+                const int g = std::min(groups - 1, oc / cout_g);
+                float acc = b ? b->data[static_cast<size_t>(oc)] : 0.0f;
+                const float* wrow = w.data.data() + static_cast<size_t>(oc) * static_cast<size_t>(K * cin);
+                for (int ki = 0; ki < K; ++ki) {
+                    const int tin = t * stride - pad + ki * dil;
+                    if (tin < 0 || tin >= x.rows) continue;
+                    const float* xrow = x.data.data() + static_cast<size_t>(tin) * static_cast<size_t>(x.cols) + g * cin_g;
+                    const float* wk   = wrow + static_cast<size_t>(ki) * static_cast<size_t>(cin);
+                    const int c_lim   = std::min(cin, cin_g);
+                    for (int ci = 0; ci < c_lim; ++ci) acc += xrow[ci] * wk[ci];
+                }
+                y.data[static_cast<size_t>(t) * static_cast<size_t>(cout_c) + oc] = acc;
+            }
+        }
+        c.slots[node.out] = std::move(y);
+    }
+
+    void op_CROSS_ATTENTION(const OpNode& node, ExecCtx& c) {
+        const auto& q = c.slots.at(node.in0); // [Lq, nh * hd]
+        const auto& k = c.slots.at(node.in1); // [Lk, nkv * hd]
+        const auto& v = c.slots.at(node.in2); // [Lk, nkv * hd]
+        const int nh  = (node.attr.n_head > 0) ? node.attr.n_head : std::max(1, cfg_.get_int("n_head", 1));
+        const int hd  = (node.attr.head_dim > 0) ? node.attr.head_dim : std::max(1, q.cols / nh);
+        const int nkv = (node.attr.n_head_kv > 0) ? node.attr.n_head_kv : std::max(1, k.cols / hd);
+        const int gsz = std::max(1, nh / nkv);
+        const float sc = (node.attr.scale > 0.0f) ? node.attr.scale : (1.0f / std::sqrt(static_cast<float>(hd)));
+        Tensor2D out{q.cols, q.rows, std::vector<float>(q.data.size(), 0.0f)};
+        std::vector<float> scores(static_cast<size_t>(k.rows));
+        for (int qi = 0; qi < q.rows; ++qi) {
+            for (int h = 0; h < nh; ++h) {
+                const int kh = h / gsz;
+                const float* qh = q.data.data() + static_cast<size_t>(qi) * q.cols + h * hd;
+                float m = -1e30f;
+                for (int ki = 0; ki < k.rows; ++ki) {
+                    const float* kptr = k.data.data() + static_cast<size_t>(ki) * k.cols + kh * hd;
+                    float dot = 0.0f;
+                    for (int d = 0; d < hd; ++d) dot += qh[d] * kptr[d];
+                    scores[static_cast<size_t>(ki)] = dot * sc;
+                    if (scores[static_cast<size_t>(ki)] > m) m = scores[static_cast<size_t>(ki)];
+                }
+                float sum = 0.0f;
+                for (int ki = 0; ki < k.rows; ++ki) {
+                    scores[static_cast<size_t>(ki)] = std::exp(scores[static_cast<size_t>(ki)] - m);
+                    sum += scores[static_cast<size_t>(ki)];
+                }
+                float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+                float* oh = out.data.data() + static_cast<size_t>(qi) * out.cols + h * hd;
+                for (int ki = 0; ki < k.rows; ++ki) {
+                    const float p = scores[static_cast<size_t>(ki)] * inv;
+                    const float* vptr = v.data.data() + static_cast<size_t>(ki) * v.cols + kh * hd;
+                    for (int d = 0; d < hd; ++d) oh[d] += p * vptr[d];
+                }
+            }
+        }
+        c.slots[node.out] = std::move(out);
+    }
+
+    void op_MEAN_POOL(const OpNode& node, ExecCtx& c) {
+        const auto& x = c.slots.at(node.in0);
+        Tensor2D y{x.cols, 1, std::vector<float>(static_cast<size_t>(x.cols), 0.0f)};
+        const float inv = (x.rows > 0) ? (1.0f / static_cast<float>(x.rows)) : 0.0f;
+        for (int r = 0; r < x.rows; ++r) {
+            const float* xr = x.data.data() + static_cast<size_t>(r) * x.cols;
+            for (int col = 0; col < x.cols; ++col) y.data[static_cast<size_t>(col)] += xr[col] * inv;
+        }
+        c.slots[node.out] = std::move(y);
+    }
+
+    void op_L2_NORM(const OpNode& node, ExecCtx& c) {
+        const auto& x = c.slots.at(node.in0);
+        const float eps = (node.attr.eps > 0.0f) ? node.attr.eps : 1e-6f;
+        Tensor2D y = x;
+        for (int r = 0; r < y.rows; ++r) {
+            float* yr = y.data.data() + static_cast<size_t>(r) * y.cols;
+            float ss = 0.0f;
+            for (int col = 0; col < y.cols; ++col) ss += yr[col] * yr[col];
+            const float inv = 1.0f / std::sqrt(ss + eps);
+            for (int col = 0; col < y.cols; ++col) yr[col] *= inv;
+        }
+        c.slots[node.out] = std::move(y);
+    }
+
+    void op_TRANSPOSE(const OpNode& node, ExecCtx& c) {
+        const auto& x = c.slots.at(node.in0);
+        Tensor2D y{x.rows, x.cols, std::vector<float>(x.data.size(), 0.0f)};
+        for (int r = 0; r < x.rows; ++r) {
+            for (int col = 0; col < x.cols; ++col) {
+                y.data[static_cast<size_t>(col) * x.rows + r] = x.data[static_cast<size_t>(r) * x.cols + col];
+            }
+        }
+        c.slots[node.out] = std::move(y);
+    }
+
     void op_RESIDUAL_ADD(const OpNode& node, ExecCtx& c) {
         auto& dst = c.slots.at(node.in0);
         const auto& src = c.slots.at(node.in1);
@@ -836,8 +964,9 @@ public:
 
 private:
     ModelConfig                                         cfg_;
-    std::unordered_map<std::string, Tensor2D>           weights_;
-    std::vector<std::string>                            weight_order_;
+    std::unordered_map<std::string, Tensor2D>             weights_;
+    std::unordered_map<std::string, std::vector<int64_t>> weight_shapes_;
+    std::vector<std::string>                              weight_order_;
     std::unordered_map<std::string, CpuCacheBank>       caches_;
     std::unordered_map<std::string, std::vector<float>> adam_m_;
     std::unordered_map<std::string, std::vector<float>> adam_v_;

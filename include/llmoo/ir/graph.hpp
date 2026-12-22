@@ -62,6 +62,11 @@ struct EwAddDesc        { std::string other_slot; };
 struct EwMulDesc        { std::string other_slot; };
 struct ScaleDesc        { float factor = 1.0f; std::string weight_scalar; };
 struct SliceFeatDesc    { int offset = 0; int len = 0; };
+struct Conv1dDesc       { std::string weight; std::string bias; OpAttr attr{}; };
+struct CrossAttnDesc    { std::string k_slot; std::string v_slot; OpAttr attr{}; };
+struct MeanPoolDesc     {};
+struct L2NormDesc       { float eps = 1e-6f; };
+struct TransposeDesc    { int axis0 = -2; int axis1 = -1; };
 
 inline EmbeddingDesc    embedding(std::string w) { return {std::move(w)}; }
 inline RmsNormDesc      rmsnorm(std::string w, OpAttr attr = {}) { return {std::move(w), attr}; }
@@ -122,6 +127,11 @@ inline EwMulDesc        ew_mul(const Slot& other) { return {other.name}; }
 inline ScaleDesc        scale(float factor) { return {factor, ""}; }
 inline ScaleDesc        scale_weight(std::string weight_scalar) { return {1.0f, std::move(weight_scalar)}; }
 inline SliceFeatDesc    slice_feat(int offset, int len) { return {offset, len}; }
+inline Conv1dDesc       conv1d(std::string w, std::string b = "", OpAttr attr = {}) { return {std::move(w), std::move(b), attr}; }
+inline CrossAttnDesc    cross_attention(const Slot& k, const Slot& v, OpAttr attr = {}) { return {k.name, v.name, attr}; }
+inline MeanPoolDesc     mean_pool() { return {}; }
+inline L2NormDesc       l2_norm(float eps = 1e-6f) { return {eps}; }
+inline TransposeDesc    transpose(int axis0 = -2, int axis1 = -1) { return {axis0, axis1}; }
 
 // ============================================================================
 // GraphBuilder：声明式构图器
@@ -260,6 +270,40 @@ inline Slot operator>>(const PendingOp<SliceFeatDesc>& p, const Slot& out) {
     OpNode n{OpType::SLICE, -1, p.in.name, "", "", out.name, "", "", "", {}};
     n.attr.slice_offset = p.desc.offset;
     n.attr.slice_len    = p.desc.len;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<Conv1dDesc>& p, const Slot& out) {
+    OpNode n{OpType::CONV1D, -1, p.in.name, "", "", out.name, p.desc.weight, p.desc.bias, "", {}};
+    n.attr = p.desc.attr;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<CrossAttnDesc>& p, const Slot& out) {
+    OpNode n{OpType::CROSS_ATTENTION, -1, p.in.name, p.desc.k_slot, p.desc.v_slot, out.name, "", "", "", {}};
+    n.attr = p.desc.attr;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<MeanPoolDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::MEAN_POOL, -1, p.in.name, "", "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<L2NormDesc>& p, const Slot& out) {
+    OpNode n{OpType::L2_NORM, -1, p.in.name, "", "", out.name, "", "", "", {}};
+    n.attr.eps = p.desc.eps;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<TransposeDesc>& p, const Slot& out) {
+    OpNode n{OpType::TRANSPOSE, -1, p.in.name, "", "", out.name, "", "", "", {}};
+    n.attr.axis0 = p.desc.axis0;
+    n.attr.axis1 = p.desc.axis1;
     p.in.graph->emit(std::move(n));
     return out;
 }

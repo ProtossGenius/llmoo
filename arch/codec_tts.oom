@@ -1,0 +1,52 @@
+@arch("codec_tts", "voice_conv")
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd   = cfg.int("n_embd", 256);
+    let n_ff     = cfg.int("n_ff", n_embd * 4);
+    let n_layer  = cfg.int("n_layer", 4);
+    let n_head   = cfg.int("n_head", 4);
+    let head_dim = cfg.int("head_dim", n_embd / max(1, n_head));
+    let n_mels   = cfg.int("n_mels", 80);
+    let n_vocab  = cfg.int("n_vocab", 2048);
+
+    weight token_embd("token_embd.weight"):     f32[n_embd, n_vocab];
+    weight pre_conv_w("pre_conv.weight"):       f32[n_embd, 3, n_embd];
+    weight pre_conv_b("pre_conv.bias"):         f32[n_embd] init(zeros);
+    weight post_norm("post_norm.weight"):       f32[n_embd] init(ones);
+    weight mel_head_w("mel_head.weight"):       f32[n_embd, n_mels];
+    weight mel_head_b("mel_head.bias"):         f32[n_mels] init(zeros);
+
+    layer blk[n_layer]("blk.{l}.") {
+        weight norm1("attn_norm.weight"):       f32[n_embd] init(ones);
+        weight qkv("attn_qkv.weight"):          f32[n_embd, 3 * n_embd];
+        weight out("attn_output.weight"):       f32[n_embd, n_embd];
+        weight norm2("ffn_norm.weight"):        f32[n_embd] init(ones);
+        weight conv_w("conv.weight"):           f32[n_embd, 3, n_embd];
+        weight gate("ffn_gate.weight"):         f32[n_embd, n_ff];
+        weight up("ffn_up.weight"):             f32[n_embd, n_ff];
+        weight down("ffn_down.weight"):         f32[n_ff, n_embd];
+    }
+}
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, _, a.n_mels] {
+    let mut x = tokens
+        >> embedding(a.token_embd)
+        >> conv1d(a.pre_conv_w, a.pre_conv_b, stride=1, padding=1)
+        >> silu();
+
+    for l in 0..a.n_layer {
+        let b = a.blk[l];
+        let h = x >> rmsnorm(b.norm1);
+        let (q, k, v) = h >> linear(b.qkv) >> split(3);
+        x = q >> bidir_attention(k, v, n_head=a.n_head, head_dim=a.head_dim)
+              >> linear(b.out)
+              >> add(x);
+
+        let fh   = x >> rmsnorm(b.norm2) >> conv1d(b.conv_w, stride=1, padding=1);
+        let gate = fh >> linear(b.gate);
+        let up   = fh >> linear(b.up);
+        x = up >> swiglu(gate) >> linear(b.down) >> add(x);
+    }
+
+    return x >> rmsnorm(a.post_norm) >> linear(a.mel_head_w, a.mel_head_b);
+}

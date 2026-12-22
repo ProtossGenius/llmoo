@@ -583,6 +583,9 @@ public:
             } else if (p.shape.size() == 2) {
                 mlx_shape = {static_cast<int>(p.shape[1]), static_cast<int>(p.shape[0])};
                 numel     = static_cast<size_t>(p.shape[0]) * static_cast<size_t>(p.shape[1]);
+            } else if (p.shape.size() == 3) {
+                mlx_shape = {static_cast<int>(p.shape[2]), static_cast<int>(p.shape[1]), static_cast<int>(p.shape[0])};
+                numel     = static_cast<size_t>(p.shape[0]) * static_cast<size_t>(p.shape[1]) * static_cast<size_t>(p.shape[2]);
             } else {
                 return false;
             }
@@ -974,15 +977,18 @@ public:
                  int                         n_past,
                  std::vector<float>&         out_logits) override {
         if (tokens.empty()) return false;
-        const int n_vocab = cfg_.get_int("n_vocab", 0);
         mx::array ids(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32);
-        mx::array logits     = run_llm_plan(compiled, ids, &tokens, n_past);
-        mx::array logits_f32 = mx::astype(mx::reshape(logits, {n_vocab}), mx::float32);
+        mx::array logits = run_llm_plan(compiled, ids, &tokens, n_past);
+        if (logits.ndim() == 3 && logits.shape(1) > 1) {
+            const int lt = logits.shape(1);
+            logits = mx::slice(logits, {0, lt - 1, 0}, {1, lt, logits.shape(2)});
+        }
+        mx::array logits_f32 = mx::astype(mx::reshape(logits, {-1}), mx::float32);
         mx::eval(logits_f32);
 
-        out_logits.resize(static_cast<size_t>(n_vocab));
+        out_logits.resize(static_cast<size_t>(logits_f32.size()));
         std::memcpy(out_logits.data(), logits_f32.data<float>(),
-                    static_cast<size_t>(n_vocab) * sizeof(float));
+                    out_logits.size() * sizeof(float));
         return true;
     }
 
@@ -2126,6 +2132,67 @@ public:
 
     void op_SIGMOID(const OpNode& node, ExecCtx& c) {
         c.slots.insert_or_assign(node.out, mx::sigmoid(c.slots.at(node.in0)));
+    }
+
+    void op_CONV1D(const OpNode& node, ExecCtx& c) {
+        const mx::array& xin = c.slots.at(node.in0);
+        const bool was2d = (xin.ndim() == 2);
+        mx::array x3 = was2d ? mx::expand_dims(xin, 0) : xin;
+        mx::array w  = lookup_dense(node.weight, c);
+        if (w.ndim() == 2) w = mx::reshape(w, {w.shape(0), 1, w.shape(1)});
+        mx::array y = mx::conv1d(x3, w,
+                                 std::max(1, node.attr.stride),
+                                 std::max(0, node.attr.padding),
+                                 std::max(1, node.attr.dilation),
+                                 std::max(1, node.attr.groups));
+        if (!node.bias.empty()) {
+            if (const mx::array* b = try_lookup_dense(node.bias, c)) y = mx::add(y, *b);
+        }
+        c.slots.insert_or_assign(node.out, was2d ? mx::squeeze(y, 0) : std::move(y));
+    }
+
+    void op_CROSS_ATTENTION(const OpNode& node, ExecCtx& c) {
+        const mx::array& q = c.slots.at(node.in0);
+        const mx::array& k = c.slots.at(node.in1);
+        const mx::array& v = c.slots.at(node.in2);
+        const int nh  = (node.attr.n_head > 0) ? node.attr.n_head : std::max(1, cfg_.get_int("n_head", 1));
+        const int hd  = (node.attr.head_dim > 0) ? node.attr.head_dim : std::max(1, q.shape(-1) / nh);
+        const int nkv = (node.attr.n_head_kv > 0) ? node.attr.n_head_kv : std::max(1, k.shape(-1) / hd);
+        const int lq  = q.shape(q.ndim() - 2);
+        const float sc = (node.attr.scale > 0.0f) ? node.attr.scale : (1.0f / std::sqrt(static_cast<float>(hd)));
+        auto to4 = [&](const mx::array& t, int heads) {
+            if (t.ndim() == 4) return t;
+            const int lt = t.shape(t.ndim() - 2);
+            return mx::transpose(mx::reshape(t, {1, lt, heads, hd}), {0, 2, 1, 3});
+        };
+        mx::array attn = mx::fast::scaled_dot_product_attention(to4(q, nh), to4(k, nkv), to4(v, nkv), sc, -1, "");
+        mx::Shape out_sh = (q.ndim() == 2) ? mx::Shape{lq, nh * hd} : mx::Shape{1, lq, nh * hd};
+        c.slots.insert_or_assign(node.out, mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), out_sh));
+    }
+
+    void op_MEAN_POOL(const OpNode& node, ExecCtx& c) {
+        const mx::array& x = c.slots.at(node.in0);
+        c.slots.insert_or_assign(node.out, mx::mean(x, -2, /*keepdims=*/true));
+    }
+
+    void op_L2_NORM(const OpNode& node, ExecCtx& c) {
+        const mx::array& x = c.slots.at(node.in0);
+        const float eps = (node.attr.eps > 0.0f) ? node.attr.eps : 1e-6f;
+        mx::array inv = mx::rsqrt(mx::add(mx::sum(mx::multiply(x, x), -1, true), mx::array(eps, x.dtype())));
+        c.slots.insert_or_assign(node.out, mx::multiply(x, inv));
+    }
+
+    void op_TRANSPOSE(const OpNode& node, ExecCtx& c) {
+        const mx::array& x = c.slots.at(node.in0);
+        const int nd = x.ndim();
+        std::vector<int> perm(static_cast<size_t>(nd));
+        for (int i = 0; i < nd; ++i) perm[static_cast<size_t>(i)] = i;
+        int a0 = node.attr.axis0 < 0 ? nd + node.attr.axis0 : node.attr.axis0;
+        int a1 = node.attr.axis1 < 0 ? nd + node.attr.axis1 : node.attr.axis1;
+        if (a0 >= 0 && a0 < nd && a1 >= 0 && a1 < nd) {
+            std::swap(perm[static_cast<size_t>(a0)], perm[static_cast<size_t>(a1)]);
+        }
+        c.slots.insert_or_assign(node.out, mx::transpose(x, perm));
     }
 
     void op_RESIDUAL_ADD(const OpNode& node, ExecCtx& c) {
@@ -6104,7 +6171,7 @@ private:
                     mx::array v4 = ensure4(*slots[static_cast<size_t>(st.in2)]);
                     mx::array attn = mx::fast::scaled_dot_product_attention(q4, k4, v4, sc, -1, "");
                     slots[static_cast<size_t>(st.out)] =
-                        mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {1, n_tokens, n_h * hd});
+                        mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {1, q4.shape(2), n_h * hd});
                     break;
                 }
                 case OpType::SWIGLU: {
@@ -6204,6 +6271,60 @@ private:
                 }
                 case OpType::SIGMOID: {
                     slots[static_cast<size_t>(st.out)] = mx::sigmoid(*slots[static_cast<size_t>(st.in0)]);
+                    break;
+                }
+                case OpType::CONV1D: {
+                    const mx::array& xin = *slots[static_cast<size_t>(st.in0)];
+                    mx::array w = *st.dw;
+                    if (w.ndim() == 2) w = mx::reshape(w, {w.shape(0), 1, w.shape(1)});
+                    mx::array y = mx::conv1d(xin, w,
+                                             std::max(1, orig.attr.stride),
+                                             std::max(0, orig.attr.padding),
+                                             std::max(1, orig.attr.dilation),
+                                             std::max(1, orig.attr.groups));
+                    if (st.dbias) y = mx::add(y, *st.dbias);
+                    slots[static_cast<size_t>(st.out)] = std::move(y);
+                    break;
+                }
+                case OpType::CROSS_ATTENTION: {
+                    const mx::array& q = *slots[static_cast<size_t>(st.in0)];
+                    const mx::array& k = *slots[static_cast<size_t>(st.in1)];
+                    const mx::array& v = *slots[static_cast<size_t>(st.in2)];
+                    const int nh  = (sh.n_head > 0) ? sh.n_head : std::max(1, cfg_.get_int("n_head", 1));
+                    const int hd  = (sh.head_dim > 0) ? sh.head_dim : std::max(1, q.shape(-1) / nh);
+                    const int nkv = (sh.n_head_kv > 0) ? sh.n_head_kv : std::max(1, k.shape(-1) / hd);
+                    const int lq  = q.shape(1);
+                    const float sc = (sh.scale > 0.0f) ? sh.scale : (1.0f / std::sqrt(static_cast<float>(hd)));
+                    auto to4 = [&](const mx::array& t, int heads) {
+                        if (t.ndim() == 4) return t;
+                        return mx::transpose(mx::reshape(t, {1, t.shape(1), heads, hd}), {0, 2, 1, 3});
+                    };
+                    mx::array attn = mx::fast::scaled_dot_product_attention(to4(q, nh), to4(k, nkv), to4(v, nkv), sc, -1, "");
+                    slots[static_cast<size_t>(st.out)] = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {1, lq, nh * hd});
+                    break;
+                }
+                case OpType::MEAN_POOL: {
+                    slots[static_cast<size_t>(st.out)] = mx::mean(*slots[static_cast<size_t>(st.in0)], -2, /*keepdims=*/true);
+                    break;
+                }
+                case OpType::L2_NORM: {
+                    const mx::array& x = *slots[static_cast<size_t>(st.in0)];
+                    const float eps = (orig.attr.eps > 0.0f) ? orig.attr.eps : 1e-6f;
+                    mx::array inv = mx::rsqrt(mx::add(mx::sum(mx::multiply(x, x), -1, true), mx::array(eps, x.dtype())));
+                    slots[static_cast<size_t>(st.out)] = mx::multiply(x, inv);
+                    break;
+                }
+                case OpType::TRANSPOSE: {
+                    const mx::array& x = *slots[static_cast<size_t>(st.in0)];
+                    const int nd = x.ndim();
+                    std::vector<int> perm(static_cast<size_t>(nd));
+                    for (int pi = 0; pi < nd; ++pi) perm[static_cast<size_t>(pi)] = pi;
+                    int a0 = orig.attr.axis0 < 0 ? nd + orig.attr.axis0 : orig.attr.axis0;
+                    int a1 = orig.attr.axis1 < 0 ? nd + orig.attr.axis1 : orig.attr.axis1;
+                    if (a0 >= 0 && a0 < nd && a1 >= 0 && a1 < nd) {
+                        std::swap(perm[static_cast<size_t>(a0)], perm[static_cast<size_t>(a1)]);
+                    }
+                    slots[static_cast<size_t>(st.out)] = mx::transpose(x, perm);
                     break;
                 }
                 case OpType::RESIDUAL_ADD: {
