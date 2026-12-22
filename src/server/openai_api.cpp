@@ -1,4 +1,5 @@
 #include "llmoo/server/openai_api.hpp"
+#include "llmoo/server/chat_template.hpp"
 #include "httplib.h"
 
 #include <algorithm>
@@ -478,23 +479,31 @@ std::string build_responses_json(const std::string&                 resp_id,
 } // namespace
 
 std::string format_chat_prompt(const JsonValue& messages, bool add_generation_prompt) {
-    std::string out;
-    if (!messages.is_array()) return out;
-    for (const auto& msg : messages.as_array()) {
-        if (!msg.is_object()) continue;
-        std::string role = msg["role"].as_string();
-        if (role.empty()) role = "user";
-        std::string content = extract_message_content(msg["content"]);
-        out += "<|im_start|>";
-        out += role;
-        out += "\n";
-        out += content;
-        out += "<|im_end|>\n";
+    std::vector<ChatMessage> msgs;
+    if (messages.is_array()) {
+        for (const auto& msg : messages.as_array()) {
+            if (!msg.is_object()) continue;
+            std::string role = msg["role"].as_string();
+            if (role.empty()) role = "user";
+            msgs.push_back({std::move(role), extract_message_content(msg["content"])});
+        }
     }
-    if (add_generation_prompt) {
-        out += "<|im_start|>assistant\n";
+    return format_model_chat_prompt("qwen2", msgs, add_generation_prompt);
+}
+
+static std::string format_chat_prompt_for_arch(const std::string& arch,
+                                               const JsonValue&   messages,
+                                               bool               add_generation_prompt) {
+    std::vector<ChatMessage> msgs;
+    if (messages.is_array()) {
+        for (const auto& msg : messages.as_array()) {
+            if (!msg.is_object()) continue;
+            std::string role = msg["role"].as_string();
+            if (role.empty()) role = "user";
+            msgs.push_back({std::move(role), extract_message_content(msg["content"])});
+        }
     }
-    return out;
+    return format_model_chat_prompt(arch, msgs, add_generation_prompt);
 }
 
 namespace {
@@ -660,15 +669,16 @@ void register_shared_prefix_routes(httplib::Server& svr, OpenAiServerContext& ct
             return;
         }
 
-        const std::string shared_prefix = format_chat_prompt(body["shared_messages"], /*add_generation_prompt=*/false);
+        const std::string arch = ctx.model.config().arch;
+        const std::string shared_prefix = format_chat_prompt_for_arch(arch, body["shared_messages"], /*add_generation_prompt=*/false);
         std::vector<String> suffixes;
         suffixes.reserve(body["requests"].as_array().size());
         for (const auto& r : body["requests"].as_array()) {
             if (r.is_object() && r["messages"].is_array()) {
-                suffixes.emplace_back(format_chat_prompt(r["messages"], /*add_generation_prompt=*/true));
+                suffixes.emplace_back(format_chat_prompt_for_arch(arch, r["messages"], /*add_generation_prompt=*/true));
             } else if (r.is_string()) {
-                std::string one = "<|im_start|>user\n" + r.as_string() + "<|im_end|>\n<|im_start|>assistant\n";
-                suffixes.emplace_back(std::move(one));
+                std::vector<ChatMessage> one_msg = {{"user", r.as_string()}};
+                suffixes.emplace_back(format_model_chat_prompt(arch, one_msg, /*add_generation_prompt=*/true));
             } else {
                 res.status = 400;
                 res.set_content(make_error_json("Each element in 'requests' must be {\"messages\":[...]} or string"),
@@ -1016,9 +1026,13 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
             return;
         }
 
-        const std::string prompt  = format_chat_prompt(body["messages"]);
+        const std::string arch    = ctx.model.config().arch;
+        const std::string prompt  = format_chat_prompt_for_arch(arch, body["messages"], /*add_generation_prompt=*/true);
         const bool        stream  = body["stream"].as_bool(false);
         GenerateOptions   opts    = parse_generate_options(body, 256);
+        if (opts.stop_sequences.empty()) {
+            opts.stop_sequences = default_chat_stop_sequences(arch);
+        }
         const std::string req_id  = next_request_id("chatcmpl");
         const int64_t     created = unix_timestamp_now();
         const std::string model_name = body["model"].is_string() && !body["model"].as_string().empty()

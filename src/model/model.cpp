@@ -198,8 +198,9 @@ bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
     if (!backend_->load_gguf(gguf_path, max_ctx, cfg_, vocab_, weight_shapes_)) {
         return false;
     }
-    if (std::filesystem::is_directory(gguf_path) && tokenizer_.load_tiktoken(gguf_path)) {
-        // 已直接加载目录内的 tiktoken.model（如 Qwen4）
+    if (std::filesystem::is_directory(gguf_path) &&
+        (tokenizer_.load_tiktoken(gguf_path) || tokenizer_.load_hf_tokenizer_json(gguf_path))) {
+        // 已直接加载目录内的 tiktoken.model 或 HuggingFace tokenizer.json
     } else {
         tokenizer_.init(vocab_);
     }
@@ -248,8 +249,9 @@ bool Model::init_from_oom(const char* model_path, const char* oom_path, int max_
     if (!backend_->load_gguf(model_path, max_ctx, cfg_, vocab_, weight_shapes_)) {
         return false;
     }
-    if (std::filesystem::is_directory(model_path) && tokenizer_.load_tiktoken(model_path)) {
-        // loaded tiktoken.model
+    if (std::filesystem::is_directory(model_path) &&
+        (tokenizer_.load_tiktoken(model_path) || tokenizer_.load_hf_tokenizer_json(model_path))) {
+        // loaded tiktoken.model or HF tokenizer.json
     } else {
         tokenizer_.init(vocab_);
     }

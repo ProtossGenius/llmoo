@@ -1,5 +1,6 @@
 #include "llmoo/model/tokenizer.hpp"
 #include "llmoo/core/json.hpp"
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cctype>
 #include <climits>
@@ -384,6 +385,7 @@ void ByteBpeTokenizer::init(const VocabData& vocab) {
     tok_to_id_.clear();
     special_to_id_.clear();
     special_list_.clear();
+    special_lead_.fill(false);
     tok_to_id_.reserve(vocab.tokens.size());
     for (size_t i = 0; i < vocab.tokens.size(); ++i) {
         const std::string& tok = vocab.tokens[i];
@@ -394,6 +396,7 @@ void ByteBpeTokenizer::init(const VocabData& vocab) {
         if ((is_ctrl || is_angle_special) && !tok.empty()) {
             special_to_id_[tok] = static_cast<int32_t>(i);
             special_list_.push_back(tok);
+            special_lead_[static_cast<unsigned char>(tok[0])] = true;
         }
     }
     std::sort(special_list_.begin(), special_list_.end(),
@@ -418,6 +421,101 @@ void ByteBpeTokenizer::init(const VocabData& vocab) {
         byte_to_unicode_[static_cast<size_t>(b)] = u8;
         unicode_to_byte_[u8] = static_cast<uint8_t>(b);
     }
+}
+
+bool ByteBpeTokenizer::load_hf_tokenizer_json(const std::string& model_dir_or_file) {
+    namespace fs = std::filesystem;
+    fs::path p(model_dir_or_file);
+    fs::path tok_path = fs::is_directory(p) ? (p / "tokenizer.json") : p;
+    if (!fs::exists(tok_path)) return false;
+
+    std::ifstream ifs(tok_path);
+    if (!ifs.is_open()) return false;
+
+    nlohmann::json root;
+    try {
+        root = nlohmann::json::parse(ifs);
+    } catch (...) {
+        return false;
+    }
+    if (!root.is_object() || !root.contains("model") || !root["model"].is_object()) {
+        return false;
+    }
+
+    const auto& model = root["model"];
+    if (!model.contains("vocab") || !model["vocab"].is_object()) {
+        return false;
+    }
+
+    VocabData vd;
+    int32_t max_id = -1;
+    const auto& vocab_obj = model["vocab"];
+    for (auto it = vocab_obj.begin(); it != vocab_obj.end(); ++it) {
+        if (it.value().is_number_integer()) {
+            max_id = std::max(max_id, it.value().get<int32_t>());
+        }
+    }
+    if (root.contains("added_tokens") && root["added_tokens"].is_array()) {
+        for (const auto& at : root["added_tokens"]) {
+            if (at.is_object() && at.contains("id") && at["id"].is_number_integer()) {
+                max_id = std::max(max_id, at["id"].get<int32_t>());
+            }
+        }
+    }
+    if (max_id < 0) return false;
+
+    vd.tokens.assign(static_cast<size_t>(max_id) + 1, "");
+    vd.token_types.assign(static_cast<size_t>(max_id) + 1, 1);
+
+    for (auto it = vocab_obj.begin(); it != vocab_obj.end(); ++it) {
+        if (!it.value().is_number_integer()) continue;
+        int32_t id = it.value().get<int32_t>();
+        if (id >= 0 && static_cast<size_t>(id) < vd.tokens.size()) {
+            vd.tokens[static_cast<size_t>(id)] = it.key();
+        }
+    }
+
+    std::vector<std::pair<std::string, int32_t>> added_specials;
+    if (root.contains("added_tokens") && root["added_tokens"].is_array()) {
+        for (const auto& at : root["added_tokens"]) {
+            if (!at.is_object() || !at.contains("id") || !at.contains("content")) continue;
+            int32_t id = at["id"].get<int32_t>();
+            std::string content = at["content"].get<std::string>();
+            bool is_sp = at.value("special", false);
+            if (id >= 0 && static_cast<size_t>(id) < vd.tokens.size()) {
+                vd.tokens[static_cast<size_t>(id)] = content;
+                if (is_sp) vd.token_types[static_cast<size_t>(id)] = 3;
+            }
+            if (!content.empty()) {
+                added_specials.emplace_back(std::move(content), id);
+            }
+        }
+    }
+
+    if (model.contains("merges") && model["merges"].is_array()) {
+        const auto& merges = model["merges"];
+        vd.merges.reserve(merges.size());
+        for (const auto& m : merges) {
+            if (m.is_string()) {
+                vd.merges.push_back(m.get<std::string>());
+            } else if (m.is_array() && m.size() == 2 && m[0].is_string() && m[1].is_string()) {
+                vd.merges.push_back(m[0].get<std::string>() + " " + m[1].get<std::string>());
+            }
+        }
+    }
+
+    init(vd);
+
+    for (const auto& [content, id] : added_specials) {
+        if (special_to_id_.find(content) == special_to_id_.end()) {
+            special_to_id_[content] = id;
+            special_list_.push_back(content);
+            special_lead_[static_cast<unsigned char>(content[0])] = true;
+        }
+    }
+    std::sort(special_list_.begin(), special_list_.end(),
+              [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
+    return !vocab_tokens_.empty();
 }
 
 bool ByteBpeTokenizer::load_tiktoken(const std::string& model_dir) {
@@ -662,7 +760,7 @@ std::vector<int32_t> ByteBpeTokenizer::encode(const String& text) const {
     std::string plain_buf;
     while (pos < raw.size()) {
         bool matched_special = false;
-        if (raw[pos] == '<') {
+        if (special_lead_[static_cast<unsigned char>(raw[pos])]) {
             for (const auto& sp : special_list_) {
                 if (pos + sp.size() <= raw.size() && raw.compare(pos, sp.size(), sp) == 0) {
                     encode_plain_gpt2(plain_buf);

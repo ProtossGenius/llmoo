@@ -1,5 +1,6 @@
 // FILE_PATH: /home/fakename/workspace/llmoo/tests/test_regressions.cpp
 #include "llmoo/llmoo.hpp"
+#include "llmoo/server/chat_template.hpp"
 #include <gtest/gtest.h>
 #include <cmath>
 #include <string>
@@ -528,4 +529,32 @@ TEST(CoreRooflineTest, ExactQuantBytesUnbiasedConfigAndPhysicalWall) {
     EXPECT_GT(rf.decode_bw_wall_tps, 470.0);
     EXPECT_LT(rf.decode_bw_wall_tps, 540.0);
     EXPECT_GT(rf.prefill_roofline_tps, 50000.0);
+}
+
+TEST(TokenizerRegressionTest, HfTokenizerJsonAndDynamicChatTemplates) {
+    // 1. Dynamic model-family chat templates across all 6 families
+    std::vector<llmoo::ChatMessage> msgs = {{"system", "Be concise."}, {"user", "Hello!"}};
+    EXPECT_NE(llmoo::format_model_chat_prompt("qwen3", msgs).find("<|im_start|>assistant\n"), std::string::npos);
+    EXPECT_NE(llmoo::format_model_chat_prompt("gemma4", msgs).find("<start_of_turn>model\n"), std::string::npos);
+    EXPECT_NE(llmoo::format_model_chat_prompt("llama4", msgs).find("<|start_header_id|>assistant<|end_header_id|>"), std::string::npos);
+    EXPECT_NE(llmoo::format_model_chat_prompt("mistral", msgs).find("[INST]"), std::string::npos);
+    EXPECT_NE(llmoo::format_model_chat_prompt("deepseek_v3", msgs).find("Assistant"), std::string::npos);
+    EXPECT_NE(llmoo::format_model_chat_prompt("hunyuan_v1_dense", msgs).find("<|startoftext|>"), std::string::npos);
+
+    // 2. Real local HF tokenizer.json round-trip tests (HY-MT1.5-7B-8bit & Qwen3.5-27B-6bit)
+    const char* kLocalDirs[] = {
+        "/Users/suremoon/.omlx/models/mlx-community/HY-MT1.5-7B-8bit",
+        "/Users/suremoon/.omlx/models/mlx-community/Qwen3.5-27B-Claude-4.6-Opus-Distilled-MLX-6bit",
+    };
+    for (const char* dir : kLocalDirs) {
+        llmoo::ByteBpeTokenizer tok;
+        if (tok.load_hf_tokenizer_json(dir)) {
+            const std::string sample = "Hello world, 你好世界 2026!";
+            auto ids = tok.encode(llmoo::String(sample));
+            EXPECT_FALSE(ids.empty()) << dir;
+            std::string decoded;
+            for (int32_t id : ids) decoded += tok.decode_token(id).c_str();
+            EXPECT_EQ(decoded, sample) << "Round-trip mismatch for " << dir;
+        }
+    }
 }

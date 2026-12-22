@@ -147,6 +147,7 @@ add_library(llmoo STATIC
     src/ir/shared_prefix.cpp
     src/model/tokenizer.cpp
     src/model/model.cpp
+    src/server/chat_template.cpp
     src/data/mnist_dataset.cpp
     "${LLMOO_EMBEDDED_OOM_CPP}"
     ${LLMOO_BACKEND_SOURCES}

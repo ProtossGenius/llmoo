@@ -53,11 +53,12 @@ This document is the engineering guide for developers and AI agents working on `
 | `include/llmoo/server/openai_api.hpp` & `src/server/openai_api.cpp` | OpenAI-compatible HTTP/SSE & `/v1/shared_prefix/*` routes built on `third_party/cpp-httplib` |
 | `include/llmoo/oom/*` & `src/oom/*` | Strongly-typed `.oom` DSL frontend (`llmoo_oom`: lexer, parser, symbolic shape typechecker, IR & `ParamSpec` compiler) |
 | `tools/oom_lsp/oom_lsp.cpp` | Standalone C++20 LSP 3.17 server (`oom-lsp`) sharing `llmoo_oom` (diagnostics, hover shapes, inlay hints, completion, signatureHelp, definition, references, documentSymbol, formatting); macOS/Linux release binaries published on `oom-lsp-release` branch |
-| `arch/*.oom` & `cmake/embed_oom.py` | **All model architecture definitions** (`qwen2.oom`, `qwen4.oom`, `gemma4.oom`, `qwen_vision.oom`, `mnist_mlp.oom`), embedded at build time and hot-overridable via `--oom` |
+| `arch/*.oom` & `cmake/embed_oom.py` | **All model architecture definitions** (`qwen2`, `qwen3`, `qwen3_5`, `qwen4`, `gemma4`, `hunyuan`, `llama`/`mistral`, `deepseek_mla`, `qwen_vision`, `mnist_mlp`), embedded at build time and hot-overridable via `--oom` |
 | `include/llmoo/ir/registry.hpp` | `ArchRegistry` backed by `.oom` scripts (`register_oom_arch`, `register_oom_file`, `extract_param_specs`) |
 | `include/llmoo/backend/backend.hpp` | Abstract `Backend` interface (`load_gguf`, `init_empty`, `init_caches`, `execute`, `decode_greedy_steps`, `train_step`, `save_gguf`, MTP hooks) |
 | `include/llmoo/model/model.hpp` & `src/model/model.cpp` | High-level `Model` facade (GGUF/Safetensors init, encode/decode, generation, training) |
-| `include/llmoo/model/tokenizer.hpp` & `src/model/tokenizer.cpp` | GPT-2 BPE (Qwen2.5) + Tiktoken BPE (Qwen4) tokenizer |
+| `include/llmoo/model/tokenizer.hpp` & `src/model/tokenizer.cpp` | GPT-2/SPM BPE (GGUF) + Tiktoken BPE (Qwen4) + HuggingFace `tokenizer.json` (HY-MT1.5 / Qwen3.5 / Llama 3+) |
+| `include/llmoo/server/chat_template.hpp` & `src/server/chat_template.cpp` | Dynamic model-family chat prompt formatter (Qwen/ChatML, Gemma 3/4, Llama 3/4, Mistral, DeepSeek, HunYuan) |
 | `src/backend/cuda/cuda_backend.cu` & `cuda_kernels.cuh` | Native CUDA backend (`sm_61` DP4A / `sm_80+` INT8 TensorCore / CUDA Graph / FlashAttention / Liveness `phys_bufs_`) |
 | `src/backend/mlx/mlx_backend.cpp` | Apple Silicon MLX C++ backend (Metal 4 NAX, fused Metal microkernels, Qwen4 MTP, `async_eval` pipeline) |
 | `src/backend/mlx/qwen4_ple.hpp` | Qwen4 128-shard N-gram PLE lookup engine (RAM mode & parallel `pread` SSD offload mode + O(1) MTP history rollback) |

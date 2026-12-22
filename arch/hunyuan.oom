@@ -1,0 +1,65 @@
+@arch("hunyuan_v1_dense", "hunyuan")
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd    = cfg.int("n_embd", 4096);
+    let n_ff      = cfg.int("n_ff", 14336);
+    let n_layer   = cfg.int("n_layer", 32);
+    let n_head    = cfg.int("n_head", 32);
+    let n_head_kv = cfg.int("n_head_kv", 8);
+    let head_dim  = cfg.int("head_dim", n_embd / max(1, n_head));
+    let q_dim     = n_head * head_dim;
+    let kv_dim    = n_head_kv * head_dim;
+    let n_vocab   = cfg.int("n_vocab", 128167);
+
+    weight token_embd("model.embed_tokens.weight"): f32[n_embd, n_vocab];
+    weight output_norm("model.norm.weight"):        f32[n_embd];
+    weight output("lm_head.weight"):                f32[n_embd, n_vocab] fallback(token_embd);
+
+    cache k_cache: Append<bf16>[0, kv_dim];
+    cache v_cache: Append<bf16>[0, kv_dim];
+
+    layer blk[n_layer]("model.layers.{l}.") {
+        weight attn_norm("input_layernorm.weight"):          f32[n_embd];
+        weight attn_q("self_attn.q_proj.weight"):            f32[n_embd, q_dim];
+        weight attn_k("self_attn.k_proj.weight"):            f32[n_embd, kv_dim];
+        weight attn_v("self_attn.v_proj.weight"):            f32[n_embd, kv_dim];
+        weight attn_q_norm("self_attn.query_layernorm.weight"): f32[head_dim] optional;
+        weight attn_k_norm("self_attn.key_layernorm.weight"):   f32[head_dim] optional;
+        weight attn_out("self_attn.o_proj.weight"):          f32[q_dim, n_embd];
+        weight ffn_norm("post_attention_layernorm.weight"):  f32[n_embd];
+        weight ffn_gate("mlp.gate_proj.weight"):             f32[n_embd, n_ff];
+        weight ffn_up("mlp.up_proj.weight"):                 f32[n_embd, n_ff];
+        weight ffn_down("mlp.down_proj.weight"):             f32[n_ff, n_embd];
+    }
+}
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
+    let mut x = tokens >> embedding(a.token_embd);
+
+    for l in 0..a.n_layer {
+        let b = a.blk[l];
+        let h = x >> rmsnorm(b.attn_norm);
+
+        let q_raw = h >> linear(b.attn_q);
+        let k_raw = h >> linear(b.attn_k);
+        let v_raw = h >> linear(b.attn_v);
+
+        let q_n = exists(b.attn_q_norm) ? (q_raw >> rmsnorm(b.attn_q_norm, head_dim=a.head_dim)) : q_raw;
+        let k_n = exists(b.attn_k_norm) ? (k_raw >> rmsnorm(b.attn_k_norm, head_dim=a.head_dim)) : k_raw;
+
+        let q = q_n >> rope_neox(n_head=a.n_head, head_dim=a.head_dim);
+        let k = k_n >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim) >> cache_append(a.k_cache);
+        let v = v_raw >> cache_append(a.v_cache);
+
+        x = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim)
+              >> linear(b.attn_out)
+              >> add(x);
+
+        let fh   = x >> rmsnorm(b.ffn_norm);
+        let gate = fh >> linear(b.ffn_gate);
+        let up   = fh >> linear(b.ffn_up);
+        x = up >> swiglu(gate) >> linear(b.ffn_down) >> add(x);
+    }
+
+    return x >> rmsnorm(a.output_norm) >> linear(a.output);
+}

@@ -369,3 +369,153 @@ TEST(OomDslTest, ModelInitEmptyDirectlyFromEmbeddedOomWithoutModelSpec) {
     ASSERT_TRUE(model.forward_batch(inp, 1, logits));
     ASSERT_EQ(logits.size(), 4u);
 }
+
+TEST(OomDslTest, Recent2025To2026ModelArchitecturesCompileCleanly) {
+    // 1. Qwen3 (QK-Norm + independent head_dim)
+    {
+        llmoo::ModelConfig cfg;
+        cfg.arch = "qwen3";
+        cfg.set("n_embd", 256); cfg.set("n_ff", 512); cfg.set("n_layer", 2);
+        cfg.set("n_head", 4); cfg.set("n_head_kv", 2); cfg.set("head_dim", 128);
+        cfg.set("n_vocab", 128); cfg.set("n_ctx", 64);
+
+        llmoo::TensorShapeMap sh;
+        sh["token_embd.weight"] = {{256, 128}};
+        sh["output_norm.weight"] = {{256}};
+        for (int l = 0; l < 2; ++l) {
+            auto L = [&](const char* s) { return "blk." + std::to_string(l) + "." + s; };
+            sh[L("attn_norm.weight")]   = {{256}};
+            sh[L("attn_q.weight")]      = {{256, 512}};
+            sh[L("attn_k.weight")]      = {{256, 256}};
+            sh[L("attn_v.weight")]      = {{256, 256}};
+            sh[L("attn_q_norm.weight")] = {{128}};
+            sh[L("attn_k_norm.weight")] = {{128}};
+            sh[L("attn_output.weight")] = {{512, 256}};
+            sh[L("ffn_norm.weight")]    = {{256}};
+            sh[L("ffn_gate.weight")]    = {{256, 512}};
+            sh[L("ffn_up.weight")]      = {{256, 512}};
+            sh[L("ffn_down.weight")]    = {{512, 256}};
+        }
+        llmoo::ModelIR ir;
+        ASSERT_TRUE(llmoo::ArchRegistry::instance().build("qwen3", cfg, sh, ir));
+        llmoo::CompiledIR comp;
+        std::string err;
+        ASSERT_TRUE(llmoo::compile_ir(ir, cfg, sh, comp, &err)) << err;
+        EXPECT_EQ(comp.find_cache("k_cache")->feature_dim, 256);
+    }
+
+    // 2. Qwen3.5 (3:1 Gated DeltaNet + QK-Norm Gated Full Attention + partial rotary + add_one RMSNorm)
+    {
+        llmoo::ModelConfig cfg;
+        cfg.arch = "qwen3_5";
+        cfg.set("n_embd", 256); cfg.set("n_ff", 512); cfg.set("n_layer", 4);
+        cfg.set("n_head", 4); cfg.set("n_head_kv", 2); cfg.set("head_dim", 64);
+        cfg.set("n_vocab", 128); cfg.set("n_ctx", 64);
+        cfg.set("full_attention_interval", 4);
+        cfg.set("linear_conv_kernel_dim", 4);
+        cfg.set("linear_num_key_heads", 4); cfg.set("linear_key_head_dim", 32);
+        cfg.set("linear_num_value_heads", 8); cfg.set("linear_value_head_dim", 32);
+        cfg.set("partial_rotary_factor", 0.25f);
+        cfg.set("attn_output_gate", true);
+
+        llmoo::TensorShapeMap sh;
+        sh["language_model.model.embed_tokens.weight"] = {{256, 128}};
+        sh["language_model.model.norm.weight"]         = {{256}};
+        sh["language_model.lm_head.weight"]            = {{256, 128}};
+        for (int l = 0; l < 4; ++l) {
+            std::string p = "language_model.model.layers." + std::to_string(l) + ".";
+            sh[p + "input_layernorm.weight"]          = {{256}};
+            sh[p + "post_attention_layernorm.weight"] = {{256}};
+            sh[p + "mlp.gate_proj.weight"]            = {{256, 512}};
+            sh[p + "mlp.up_proj.weight"]              = {{256, 512}};
+            sh[p + "mlp.down_proj.weight"]            = {{512, 256}};
+            if (l == 3) {
+                sh[p + "self_attn.q_proj.weight"] = {{256, 512}}; // 2 * q_dim (gated)
+                sh[p + "self_attn.k_proj.weight"] = {{256, 128}};
+                sh[p + "self_attn.v_proj.weight"] = {{256, 128}};
+                sh[p + "self_attn.q_norm.weight"] = {{64}};
+                sh[p + "self_attn.k_norm.weight"] = {{64}};
+                sh[p + "self_attn.o_proj.weight"] = {{256, 256}};
+            }
+        }
+        llmoo::ModelIR ir;
+        ASSERT_TRUE(llmoo::ArchRegistry::instance().build("qwen3_5", cfg, sh, ir));
+        llmoo::CompiledIR comp;
+        std::string err;
+        ASSERT_TRUE(llmoo::compile_ir(ir, cfg, sh, comp, &err)) << err;
+        ASSERT_NE(comp.find_cache("ssm_conv"), nullptr);
+        ASSERT_NE(comp.find_cache("ssm_state"), nullptr);
+        ASSERT_NE(comp.find_cache("k_cache"), nullptr);
+        EXPECT_EQ(comp.find_cache("k_cache")->feature_dim, 128);
+    }
+
+    // 3. HunYuan v1 Dense (HY-MT1.5-7B layout)
+    {
+        llmoo::ModelConfig cfg;
+        cfg.arch = "hunyuan_v1_dense";
+        cfg.set("n_embd", 256); cfg.set("n_ff", 512); cfg.set("n_layer", 2);
+        cfg.set("n_head", 4); cfg.set("n_head_kv", 2); cfg.set("head_dim", 64);
+        cfg.set("n_vocab", 128); cfg.set("n_ctx", 64);
+        llmoo::TensorShapeMap sh;
+        sh["model.embed_tokens.weight"] = {{256, 128}};
+        sh["model.norm.weight"]         = {{256}};
+        for (int l = 0; l < 2; ++l) {
+            std::string p = "model.layers." + std::to_string(l) + ".";
+            sh[p + "input_layernorm.weight"]          = {{256}};
+            sh[p + "self_attn.q_proj.weight"]         = {{256, 256}};
+            sh[p + "self_attn.k_proj.weight"]         = {{256, 128}};
+            sh[p + "self_attn.v_proj.weight"]         = {{256, 128}};
+            sh[p + "self_attn.query_layernorm.weight"]= {{64}};
+            sh[p + "self_attn.key_layernorm.weight"]  = {{64}};
+            sh[p + "self_attn.o_proj.weight"]         = {{256, 256}};
+            sh[p + "post_attention_layernorm.weight"] = {{256}};
+            sh[p + "mlp.gate_proj.weight"]            = {{256, 512}};
+            sh[p + "mlp.up_proj.weight"]              = {{256, 512}};
+            sh[p + "mlp.down_proj.weight"]            = {{512, 256}};
+        }
+        llmoo::ModelIR ir;
+        ASSERT_TRUE(llmoo::ArchRegistry::instance().build("hunyuan_v1_dense", cfg, sh, ir));
+        llmoo::CompiledIR comp;
+        std::string err;
+        ASSERT_TRUE(llmoo::compile_ir(ir, cfg, sh, comp, &err)) << err;
+        EXPECT_EQ(ir.ops.back().weight, "model.embed_tokens.weight"); // tied embedding fallback
+    }
+
+    // 4. Llama / Mistral & DeepSeek MLA
+    {
+        llmoo::ModelConfig cfg;
+        cfg.arch = "deepseek_v3";
+        cfg.set("n_embd", 128); cfg.set("n_ff", 256); cfg.set("n_layer", 2);
+        cfg.set("n_head", 4); cfg.set("attention.kv_lora_rank", 64);
+        cfg.set("attention.key_length_mla", 32); cfg.set("rope.dimension_count", 16);
+        cfg.set("n_vocab", 64); cfg.set("n_ctx", 32);
+        llmoo::TensorShapeMap sh;
+        sh["token_embd.weight"]  = {{128, 64}};
+        sh["output_norm.weight"] = {{128}};
+        sh["output.weight"]      = {{128, 64}};
+        for (int l = 0; l < 2; ++l) {
+            std::string p = "blk." + std::to_string(l) + ".";
+            sh[p + "attn_norm.weight"]      = {{128}};
+            sh[p + "attn_q.weight"]         = {{128, 192}};
+            sh[p + "attn_kv_a_mqa.weight"]  = {{128, 80}};
+            sh[p + "attn_kv_a_norm.weight"] = {{64}};
+            sh[p + "attn_k_b.weight"]       = {{64, 192}};
+            sh[p + "attn_v_b.weight"]       = {{64, 192}};
+            sh[p + "attn_output.weight"]    = {{192, 128}};
+            sh[p + "ffn_norm.weight"]       = {{128}};
+            sh[p + "ffn_gate.weight"]       = {{128, 256}};
+            sh[p + "ffn_up.weight"]         = {{128, 256}};
+            sh[p + "ffn_down.weight"]       = {{256, 128}};
+        }
+        llmoo::ModelIR ir;
+        ASSERT_TRUE(llmoo::ArchRegistry::instance().build("deepseek_v3", cfg, sh, ir));
+        llmoo::CompiledIR comp;
+        std::string err;
+        ASSERT_TRUE(llmoo::compile_ir(ir, cfg, sh, comp, &err)) << err;
+        EXPECT_EQ(comp.find_cache("k_cache")->feature_dim, 192);
+    }
+
+    EXPECT_TRUE(llmoo::ArchRegistry::instance().has_arch("llama"));
+    EXPECT_TRUE(llmoo::ArchRegistry::instance().has_arch("llama4"));
+    EXPECT_TRUE(llmoo::ArchRegistry::instance().has_arch("mistral"));
+}

@@ -10,13 +10,15 @@
 
 namespace llmoo {
 
-// 兼容两类主流字节级 BPE 词表：
-// 1. GGUF GPT-2 byte-level BPE（Qwen2 / Llama 等，使用 vocab.tokens + vocab.merges）
-// 2. Tiktoken 原生字节 BPE（Qwen4 / Qwen3.8 等，使用 tiktoken.model + tokenizer_config.json）
+// 兼容三类主流字节级 BPE 词表：
+// 1. GGUF GPT-2 / SPM byte-level BPE（Qwen2 / Llama / Gemma 等）
+// 2. Tiktoken 原生字节 BPE（Qwen4 等，使用 tiktoken.model + tokenizer_config.json）
+// 3. HuggingFace `tokenizer.json`（HY-MT1.5 / Qwen3 / Qwen3.5 / DeepSeek / Llama 3+ 等）
 class ByteBpeTokenizer {
 public:
     void init(const VocabData& vocab);
     bool load_tiktoken(const std::string& model_dir);
+    bool load_hf_tokenizer_json(const std::string& model_dir_or_file);
 
     std::vector<int32_t> encode(const String& text) const;
     String               decode_token(int32_t token_id) const;
@@ -38,6 +40,7 @@ private:
     std::unordered_map<std::string, int32_t> tiktoken_bytes_to_rank_;
     std::unordered_map<std::string, int32_t> special_to_id_;
     std::vector<std::string>                 special_list_; // 按长度降序便于贪心匹配
+    std::array<bool, 256>                    special_lead_{};
 };
 
 } // namespace llmoo
