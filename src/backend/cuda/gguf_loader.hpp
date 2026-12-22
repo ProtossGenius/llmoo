@@ -36,6 +36,8 @@ enum class GgmlTensorType : uint32_t {
     Q4_1 = 3,
     Q5_0 = 6,
     Q8_0 = 8,
+    Q4_K = 12,
+    Q5_K = 13,
     Q6_K = 14,
     BF16 = 30,
 };
@@ -63,6 +65,8 @@ struct GgufTensorInfo {
             case GgmlTensorType::Q4_0: return (n / 32) * 18;
             case GgmlTensorType::Q4_1: return (n / 32) * 20;
             case GgmlTensorType::Q5_0: return (n / 32) * 22;
+            case GgmlTensorType::Q4_K: return (n / 256) * 144;
+            case GgmlTensorType::Q5_K: return (n / 256) * 176;
             case GgmlTensorType::Q6_K: return (n / 256) * 210;
         }
         return 0;
