@@ -126,13 +126,14 @@ target_link_libraries(llmoo_oom PUBLIC nlohmann_json::nlohmann_json)
 add_executable(oom-lsp tools/oom_lsp/oom_lsp.cpp)
 target_link_libraries(oom-lsp PRIVATE llmoo::oom nlohmann_json::nlohmann_json)
 
-# 构建期将 arch/*.oom 脚本自动嵌入为默认零外部依赖注册表（运行期仍支持 --oom / model.oom 热覆盖）
+# 构建期将 arch/**/*.oom 脚本自动嵌入为默认零外部依赖注册表（含可 import 的子图模块，运行期仍支持 --oom / model.oom 热覆盖）
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
-file(GLOB LLMOO_OOM_ARCH_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/arch/*.oom")
+file(GLOB_RECURSE LLMOO_OOM_ARCH_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/arch/*.oom")
 set(LLMOO_EMBEDDED_OOM_CPP "${CMAKE_CURRENT_BINARY_DIR}/generated/embedded_oom.cpp")
 add_custom_command(
     OUTPUT "${LLMOO_EMBEDDED_OOM_CPP}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_oom.py"
+            --root "${CMAKE_CURRENT_SOURCE_DIR}/arch"
             "${LLMOO_EMBEDDED_OOM_CPP}" ${LLMOO_OOM_ARCH_FILES}
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_oom.py" ${LLMOO_OOM_ARCH_FILES}
     COMMENT "Embedding built-in .oom architecture scripts"

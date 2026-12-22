@@ -246,28 +246,142 @@ curl http://127.0.0.1:8081/v1/shared_prefix/chat/completions \
 
 ---
 
-## `cached_var` 声明式缓存设计
+## `.oom` 模型描述语言语法与使用指南
 
-架构定义中不再显式绑定 KV Cache 长度或底层张量句柄，而是通过 `GraphBuilder::cached_var` 声明缓存语义，由 `compile_ir` Pass 在编译阶段自动推导维度、层数、长度与内存占用：
+`llmoo` 使用自研的强类型声明式脚本语言 **`.oom`** 描述全部模型架构与计算图（`arch/*.oom`），不再在 C++ 中硬编码模型前向逻辑。后端 6-Pass IR 优化器（算子提升、跨边界融合、动态缓存推导、Liveness 显存复用）会自动对 `.oom` 编译出的统一 IR 进行全局优化。
 
-```cpp
-// Qwen2：max_len 默认为 0，compile_ir 自动解析为 cfg.n_ctx
-auto k_cache = g.cached_var("k_cache");
-auto v_cache = g.cached_var("v_cache");
+### 1. 两段式文件结构
 
-g.for_each_layer(cfg.n_layer, [&](int l) {
-    ...
-    k >> rope_neox() >> cache_append(k_cache) >> k_all;
-    v                >> cache_append(v_cache) >> v_all;
-    gqa_attention(q, k_all, v_all) >> attn_out;
-});
+每个顶层模型 `.oom` 脚本由架构声明属性 `@arch(...)`、可选的 `import` 子图导入语句，以及两个固定顶层函数构成：
 
-// 非 KV 通用缓存：如卷积滑窗（固定长度 4）与全局递推状态（长度 1，F32）
-auto conv_ring = g.cached_var("conv_ring", 4, DType::F16);
-auto ssm_state = g.cached_var("ssm_state", 1, DType::F32);
-x >> linear("proj.weight") >> cache_ring(conv_ring) >> h;
-x >> linear("state.weight") >> cache_set(ssm_state) >> s;
+1. **`fn arch(cfg: Config) -> Arch`**：声明模型超参数、权重张量（含数据类型、符号维度、`optional` / `fallback` / `init` / `frozen` 修饰符）、层组 `layer`、复合算子前缀 `prefix` 与持久化状态缓存 `cache`。
+2. **`fn forward(a: Arch, input: dtype[dims...]) -> dtype[dims...]`**：以管道算子 `>>` 描述前向计算流程。**输入与输出必须显式标注多维张量类型（数据类型 + 符号维度）**，函数体内所有中间 `let` 变量均由编译器和 `oom-lsp` **全自动推导类型与符号形状**。
+
+```oom
+@arch("qwen3")
+
+import "blocks/swiglu_ffn.oom"
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd    = cfg.int("n_embd", 2560);
+    let n_ff      = cfg.int("n_ff", 9728);
+    let n_layer   = cfg.int("n_layer", 36);
+    let n_head    = cfg.int("n_head", 32);
+    let n_head_kv = cfg.int("n_head_kv", 8);
+    let head_dim  = cfg.int("head_dim", 128);
+    let q_dim     = n_head * head_dim;
+    let kv_dim    = n_head_kv * head_dim;
+    let n_vocab   = cfg.int("n_vocab", 151936);
+
+    // 顶层权重：fallback(token_embd) 支持权重绑定（tied embeddings）
+    weight token_embd("token_embd.weight"):   f32[n_embd, n_vocab];
+    weight output_norm("output_norm.weight"): f32[n_embd];
+    weight output("output.weight"):           f32[n_embd, n_vocab] fallback(token_embd);
+
+    // 声明式持久化缓存：length = 0 时由 compile_ir 自动绑定为 cfg.n_ctx
+    cache k_cache: Append<f16>[0, kv_dim];
+    cache v_cache: Append<f16>[0, kv_dim];
+
+    // 重复层组声明（{l} 自动展开为 0..n_layer-1）
+    layer blk[n_layer]("blk.{l}.") {
+        weight attn_norm("attn_norm.weight"):     f32[n_embd];
+        weight attn_q("attn_q.weight"):           f32[n_embd, q_dim];
+        weight attn_k("attn_k.weight"):           f32[n_embd, kv_dim];
+        weight attn_v("attn_v.weight"):           f32[n_embd, kv_dim];
+        weight attn_q_norm("attn_q_norm.weight"): f32[head_dim] optional;
+        weight attn_k_norm("attn_k_norm.weight"): f32[head_dim] optional;
+        weight attn_out("attn_output.weight"):    f32[q_dim, n_embd];
+    }
+}
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
+    let mut x = tokens >> embedding(a.token_embd); // 自动推导为 f32[B, L, n_embd]
+
+    for l in 0..a.n_layer {
+        let b = a.blk[l];
+        let h = x >> rmsnorm(b.attn_norm);
+
+        let q_proj = h >> linear(b.attn_q);
+        let k_proj = h >> linear(b.attn_k);
+        let v_proj = h >> linear(b.attn_v);
+
+        // 根据实际权重文件是否包含 QK-Norm 动态裁剪图
+        let q_normed = exists(b.attn_q_norm) ? (q_proj >> rmsnorm(b.attn_q_norm, head_dim=a.head_dim)) : q_proj;
+        let k_normed = exists(b.attn_k_norm) ? (k_proj >> rmsnorm(b.attn_k_norm, head_dim=a.head_dim)) : k_proj;
+
+        let q = q_normed >> rope_neox(n_head=a.n_head, head_dim=a.head_dim);
+        let k = k_normed >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim) >> cache_append(a.k_cache);
+        let v = v_proj >> cache_append(a.v_cache);
+
+        x = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim)
+              >> linear(b.attn_out)
+              >> add(x);
+
+        // 调用通过 import 导入的公共 SwiGLU FFN 子图算子（零抽象损耗，自动跨边界融合）
+        x = x >> swiglu_ffn(b);
+    }
+
+    return x >> rmsnorm(a.output_norm) >> linear(a.output);
+}
 ```
+
+### 2. 强类型张量、缓存模式与常用语法要素
+
+- **多维张量类型**：`dtype[dim0, dim1, ...]`，支持 `f32`、`f16`、`bf16`、`i32`、`i64`、`q8_0`、`q4_0`、`q4_1`、`q5_0`、`q4_k`、`q6_k`、`iq4_xs`。维度可为常量、`a.n_embd` / `n_head * head_dim` 符号表达式、自由批/序列维度（`B`, `L`）或通配符 `_`。若 `linear` / `add` / `cache_append` / `return` 的维度、秩或数据类型不匹配，编译器与 `oom-lsp` 会在静态检查阶段直接报错。
+- **配置读取（`cfg`）**：`cfg.int("key", default)`、`cfg.float(...)`、`cfg.bool(...)`、`cfg.str(...)`、`cfg.int_list(...)`、`cfg.str_list(...)`、`cfg.has(...)`。
+- **权重修饰符**：`optional`（权重缺失时跳过）、`fallback(other_weight)`（如 tied `output.weight` 回退至 `token_embd`）、`init(he_normal | xavier_uniform | zeros | ones | normal)`（供 `Model::init_empty` 从零初始化与训练使用）、`frozen`（冻结参数不更新梯度）。
+- **三种声明式持久化缓存（`cache`）**：
+  - `Append<dtype>[len, dim]`：自回归 KV Cache（`cache_append(...)`），`len=0` 时由 `compile_ir` 自动绑定 `cfg.n_ctx`。
+  - `Ring<dtype>[window, dim]`：固定滑窗循环缓存（`cache_ring(...)`），用于 SWA 滑动窗口注意力与 Conv1D 卷积历史。
+  - `Set<dtype>[rows, dim]`：定长覆盖式递推状态（`cache_set(...)`），用于 Gated DeltaNet / SSM 递推状态矩阵。
+- **管道、元组解构与控制流**：
+  - 数据流统一用 `lhs >> op(args...)` 串联；不可变绑定用 `let y = ...;`，原地更新残差流用 `let mut x = ...; x = ... >> add(x);`。
+  - 多输出算子支持元组解构：`let (q, k, v) = x >> linear(b.qkv) >> slice_qkv();` 或 `>> split(3)`。
+  - 支持 `for l in 0..a.n_layer { ... }`、`if / else`、三元表达式 `cond ? a : b`，以及运行期权重探测 `exists(w)`、`dim(w, axis, fallback)`（未用到的缓存和分支会在编译期自动剪枝）。
+
+### 3. `import` 模块化子图导入与算子展开
+
+为减少不同模型架构间的重复代码并提高可读性，`.oom` 支持在文件顶层通过路径导入其他 `.oom` 脚本，并将被导入模块直接作为一个管道算子内联展开到当前计算图中：
+
+```oom
+import "xxx.oom" as xxx mapping {"xxx.weight": "new.weight", ...}
+```
+
+- **省略规则**：
+  - `mapping { ... }` **可省略**：省略时保持被导入模块内的原始权重名称（也可在调用点传入层对象 `b = a.blk[l]` 或 `prefix="blk.0."` 自动拼接层前缀）。
+  - `as xxx` **可省略**：省略时默认使用被导入文件的文件名（去掉目录路径和 `.oom` 后缀，例如 `import "blocks/swiglu_ffn.oom"` 默认注册为 `swiglu_ffn`）。
+  - **标识符命名规范约束**：如果省略 `as`，文件名主干必须满足 `.oom` 合法标识符规范（以 `[A-Za-z_]` 开头、仅包含 `[A-Za-z0-9_]` 且不为关键字/数据类型名）；对于 `"my-block.oom"`、`"2layer.oom"` 等不符合规范的文件名，**不能省略 `as`**，必须显式写为 `import "my-block.oom" as my_block`，否则静态检查器与 `oom-lsp` 会报错。
+- **多实例复用与权重重映射示例**：
+  ```oom
+  // 1) 完整写法：显式指定算子名与权重重映射（可将同一份 .oom 复用为多个不同权重的阶段）
+  import "blocks/swiglu_ffn.oom" as stage1 mapping {
+      "ffn_norm.weight": "enc.norm.weight",
+      "ffn_gate.weight": "enc.gate.weight",
+      "ffn_up.weight":   "enc.up.weight",
+      "ffn_down.weight": "enc.down.weight"
+  }
+
+  // 2) 在 for l in 0..a.n_layer 层循环中支持 {l} 模板占位符或前缀映射（如 "blk.": "vision.blk."）
+  import "blocks/swiglu_ffn.oom" as layer_ffn mapping {
+      "ffn_norm.weight": "layers.{l}.norm.weight",
+      "ffn_gate.weight": "layers.{l}.gate.weight",
+      "ffn_up.weight":   "layers.{l}.up.weight",
+      "ffn_down.weight": "layers.{l}.down.weight"
+  }
+
+  // 3) 省略 as 与 mapping：默认算子名为 swiglu_ffn，调用时传层实例 b = a.blk[l] 自动拼接 blk.{l}. 前缀
+  import "blocks/swiglu_ffn.oom"
+  ```
+- **零抽象损耗融合**：`import` 子图在 IR 降低阶段直接展开为父图的扁平 SSA 算子流（且自动收集 `ParamSpec` 供 `Model::init_empty` / 训练使用），后端 6-Pass IR 优化器会无缝执行跨子图边界的 `FusedResidualNorm`、`FusedGateUpSwiGLU` 与 Liveness 显存复用，与手写内联代码性能完全等价。
+
+### 4. 运行期 `--oom` 热加载与 `oom-lsp` 编辑器支持
+
+- **零重编译热覆盖**：构建期 `cmake/embed_oom.py` 会将 `arch/**/*.oom` 自动内嵌至二进制中（零外部路径依赖）；调试或实验新架构时，可直接传入 `--oom path/to/custom.oom`（或在模型目录放置 `model.oom`）动态覆盖默认脚本：
+  ```bash
+  ./build_mlx/verify_qwen --oom arch/qwen3.oom /path/to/qwen3.gguf "Hello" 32
+  ./build_mlx/llmoo_server --model /path/to/model.gguf --oom /path/to/custom.oom --port 8080
+  ```
+- **强类型语言服务器 `oom-lsp`**：独立于计算后端编译（`./build/oom-lsp`，macOS/Linux 预编译二进制发布在 `oom-lsp-release` 分支），为 Neovim 等编辑器提供实时类型/形状错误诊断、自动推导类型 Inlay Hints、Hover 悬停类型与算子文档、`>>` 与 `.` 自动补全、函数签名提示、跨文件 `import` 跳转定义（`gd`）与代码格式化。
 
 ---
 

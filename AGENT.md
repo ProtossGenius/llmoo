@@ -53,7 +53,7 @@ This document is the engineering guide for developers and AI agents working on `
 | `include/llmoo/server/openai_api.hpp` & `src/server/openai_api.cpp` | OpenAI-compatible HTTP/SSE & `/v1/shared_prefix/*` routes built on `third_party/cpp-httplib` |
 | `include/llmoo/oom/*` & `src/oom/*` | Strongly-typed `.oom` DSL frontend (`llmoo_oom`: lexer, parser, symbolic shape typechecker, IR & `ParamSpec` compiler) |
 | `tools/oom_lsp/oom_lsp.cpp` | Standalone C++20 LSP 3.17 server (`oom-lsp`) sharing `llmoo_oom` (diagnostics, hover shapes, inlay hints, completion, signatureHelp, definition, references, documentSymbol, formatting); macOS/Linux release binaries published on `oom-lsp-release` branch |
-| `arch/*.oom` & `cmake/embed_oom.py` | **All model architecture definitions** (`qwen2`, `qwen3`, `qwen3_5`, `qwen4`, `gemma3`, `gemma4`, `hunyuan`, `llama`/`mistral`, `deepseek_mla`, `qwen_vision`, `whisper`, `embedding`, `codec_tts`, `image_gen`, `mnist_mlp`), embedded at build time and hot-overridable via `--oom` |
+| `arch/**/*.oom` & `cmake/embed_oom.py` | **All model architecture definitions** (`qwen2`, `qwen3`, `qwen3_5`, `qwen4`, `gemma3`, `gemma4`, `hunyuan`, `llama`/`mistral`, `deepseek_mla`, `qwen_vision`, `whisper`, `embedding`, `codec_tts`, `image_gen`, `mnist_mlp`) plus reusable importable sub-graph blocks (`arch/blocks/swiglu_ffn.oom`), embedded at build time and hot-overridable via `--oom` |
 | `include/llmoo/media/*` & `src/media/*` | Zero-dependency WAV PCM16/float32 + 80-bin Log-Mel + TTS/Voice-Conversion DSP (`audio_dsp`) and RFC-compliant PNG + Base64 I/O (`image_io`) |
 | `include/llmoo/server/openai_api.hpp` & `src/server/openai_api.cpp` | OpenAI-compatible HTTP/SSE (`/v1/responses`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/audio/{transcriptions,speech,voice_conversion}`, `/v1/images/generations`, `/v1/shared_prefix/*`) |
 | `include/llmoo/ir/registry.hpp` | `ArchRegistry` backed by `.oom` scripts (`register_oom_arch`, `register_oom_file`, `extract_param_specs`) |
@@ -147,9 +147,15 @@ During `compile_ir(ir, cfg, weight_shapes, compiled, &err)` in `src/ir/pass.cpp`
 All model architectures in `llmoo` are defined declaratively in `arch/<name>.oom` (C++ `src/arch/*.cpp` files have been completely removed). Follow these 4 steps to onboard a new architecture (e.g., `llama4`, `qwen3_5`, `deepseek_mla`):
 
 ### Step 1: Write the Strongly-Typed `.oom` Architecture File (`arch/<name>.oom`)
-Every `.oom` script contains two functions:
-1. **`fn arch(cfg: Config) -> Arch`**: Unifies configuration lookups (`cfg.int/float/bool/str/str_list`), parameter declarations (`weight ... : dtype[dims...] optional/fallback/init/frozen`), composite module prefixes (`prefix ...`), persistent state caches (`cache ... : Append|Ring|Set<dtype>[len, dim]`), and repeated layer blocks (`layer blk[N]("prefix.{l}.") { ... }`).
-2. **`fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab]`** (or continuous `f32[B, L, D]` input for vision/audio/MLP models): Declares explicit typed multi-dimensional input/output tensors, with full automatic dtype & symbolic shape inference for every intermediate `let` binding (verified live by `oom-lsp`!).
+Every `.oom` script contains optional top-level `import` declarations plus two functions:
+1. **Optional `import` sub-graph operators**:
+   `import "blocks/swiglu_ffn.oom" [as alias] [mapping {"old.weight": "new.weight", ...}]`
+   - Imports another `.oom` file (resolved relative to the importing file, embedded `arch/**/*.oom` virtual registry, or `arch/` on disk) and exposes it as an inlineable pipeline operator `x >> alias(...)`.
+   - `mapping {...}` is optional (supports exact weight name mapping, prefix mapping ending with `.` or `*`, `{l}` loop-layer placeholders, and `{prefix}` call-site substitution).
+   - `as alias` is optional and defaults to the filename stem when it is a valid `.oom` identifier (`[A-Za-z_][A-Za-z0-9_]*`, non-keyword/non-dtype); non-identifier filenames (e.g. `"my-block.oom"`) must specify `as <alias>` explicitly.
+   - Imported sub-graphs inline directly into the parent `GraphBuilder` (and auto-collect `ParamSpec`s for `Model::init_empty`), so the 6-Pass IR optimizer fuses seamlessly across module boundaries (e.g., `arch/qwen3.oom` imports `arch/blocks/swiglu_ffn.oom`).
+2. **`fn arch(cfg: Config) -> Arch`**: Unifies configuration lookups (`cfg.int/float/bool/str/str_list`), parameter declarations (`weight ... : dtype[dims...] optional/fallback/init/frozen`), composite module prefixes (`prefix ...`), persistent state caches (`cache ... : Append|Ring|Set<dtype>[len, dim]`), and repeated layer blocks (`layer blk[N]("prefix.{l}.") { ... }`).
+3. **`fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab]`** (or continuous `f32[B, L, D]` input for vision/audio/MLP models): Declares explicit typed multi-dimensional input/output tensors, with full automatic dtype & symbolic shape inference for every intermediate `let` binding (verified live by `oom-lsp`!).
 
 ```oom
 @arch("my_arch", "my_arch_alias")

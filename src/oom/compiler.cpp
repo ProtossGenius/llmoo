@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
@@ -93,15 +94,161 @@ struct RtVal {
     }
 };
 
+struct ImportedModuleEntry {
+    ImportDecl  decl;
+    OomModule   mod;
+    std::string base_dir;
+    std::string resolved_id;
+};
+
+std::string remap_imported_name(const std::string& raw,
+                                const ImportDecl*  imp,
+                                int                current_layer,
+                                const std::string& call_prefix,
+                                bool               is_cache) {
+    if (!imp) return raw;
+    std::string out = raw;
+    bool matched = false;
+
+    // 1. Exact key match in mapping {...}
+    for (const auto& m : imp->mapping) {
+        if (m.from == out) {
+            out     = m.to;
+            matched = true;
+            break;
+        }
+    }
+    // 2. Prefix match in mapping {...} (trailing '*' or '.')
+    if (!matched) {
+        for (const auto& m : imp->mapping) {
+            if (!m.from.empty() && m.from.back() == '*') {
+                const std::string pfx = m.from.substr(0, m.from.size() - 1);
+                if (out.rfind(pfx, 0) == 0) {
+                    const std::string rep = (!m.to.empty() && m.to.back() == '*')
+                                                ? m.to.substr(0, m.to.size() - 1)
+                                                : m.to;
+                    out     = rep + out.substr(pfx.size());
+                    matched = true;
+                    break;
+                }
+            } else if (!m.from.empty() && m.from.back() == '.') {
+                if (out.rfind(m.from, 0) == 0) {
+                    out     = m.to + out.substr(m.from.size());
+                    matched = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (is_cache) {
+        if (!matched) {
+            out = imp->alias + "." + out;
+        }
+    } else {
+        // 3. Apply optional call-site prefix (e.g. `x >> swiglu_ffn(b)` or `prefix="blk.0."`)
+        if (!call_prefix.empty()) {
+            if (out.find("{prefix}") != std::string::npos) {
+                out = replace_all(out, "{prefix}", call_prefix);
+            } else if (!matched) {
+                out = call_prefix + out;
+            }
+        }
+        // 4. Expand enclosing loop layer index `{l}` if present in mapped name
+        if (current_layer >= 0 && out.find("{l}") != std::string::npos) {
+            out = replace_all(out, "{l}", std::to_string(current_layer));
+        }
+    }
+    return out;
+}
+
 class OomEvaluator {
 public:
-    OomEvaluator(const OomModule& mod, const ModelConfig& cfg, const TensorShapeMap& shapes)
+    // Root module constructor (owns GraphBuilder & declared_caches)
+    OomEvaluator(const OomModule&       mod,
+                 const ModelConfig&     cfg,
+                 const TensorShapeMap&  shapes,
+                 std::string            base_dir     = "",
+                 std::vector<std::string> import_stack = {})
         : mod_(mod), cfg_(cfg), shapes_(shapes),
-          builder_(cfg.arch.empty()
-                       ? (mod.arch_names.empty() ? "oom_model" : mod.arch_names.front())
-                       : cfg.arch) {}
+          base_dir_(std::move(base_dir)),
+          import_stack_(std::move(import_stack)),
+          owned_builder_(cfg.arch.empty()
+                             ? (mod.arch_names.empty() ? "oom_model" : mod.arch_names.front())
+                             : cfg.arch),
+          builder_(owned_builder_),
+          declared_caches_(owned_caches_) {}
+
+    // Child/imported sub-module constructor (shares parent GraphBuilder & caches)
+    OomEvaluator(const OomModule&                mod,
+                 const ModelConfig&              cfg,
+                 const TensorShapeMap&           shapes,
+                 GraphBuilder&                   shared_builder,
+                 std::vector<CachedVarDecl>&     shared_caches,
+                 std::string                     base_dir,
+                 std::vector<std::string>        import_stack,
+                 const ImportDecl*               import_decl,
+                 int                             parent_layer_idx,
+                 std::string                     call_prefix,
+                 std::vector<ParamSpec>*         collect_params,
+                 std::unordered_set<std::string>* seen_params)
+        : mod_(mod), cfg_(cfg), shapes_(shapes),
+          base_dir_(std::move(base_dir)),
+          import_stack_(std::move(import_stack)),
+          owned_builder_("sub"),
+          builder_(shared_builder),
+          declared_caches_(shared_caches),
+          is_sub_module_(true),
+          import_decl_(import_decl),
+          parent_layer_idx_(parent_layer_idx),
+          call_prefix_(std::move(call_prefix)),
+          collect_param_specs_(collect_params),
+          seen_param_names_(seen_params) {}
+
+    void set_param_collector(std::vector<ParamSpec>* out_params, std::unordered_set<std::string>* seen) {
+        collect_param_specs_ = out_params;
+        seen_param_names_    = seen;
+    }
+
+    std::string remap_weight_name(const std::string& raw) const {
+        return remap_imported_name(raw, import_decl_, parent_layer_idx_, call_prefix_, /*is_cache=*/false);
+    }
+
+    std::string remap_cache_name(const std::string& raw) const {
+        return remap_imported_name(raw, import_decl_, parent_layer_idx_, call_prefix_, /*is_cache=*/true);
+    }
+
+    bool load_imports(std::string& err) {
+        namespace fs = std::filesystem;
+        for (const auto& imp : mod_.imports) {
+            std::string sub_src, resolved_id, disk_path;
+            if (!resolve_oom_import(imp.path, base_dir_, sub_src, resolved_id, &disk_path)) {
+                err = "Cannot resolve imported .oom file '" + imp.path + "'";
+                return false;
+            }
+            if (std::find(import_stack_.begin(), import_stack_.end(), resolved_id) != import_stack_.end()) {
+                err = "Circular import detected involving '" + imp.path + "'";
+                return false;
+            }
+            OomModule sub_mod;
+            std::vector<Diagnostic> pdiags;
+            if (!parse_oom(sub_src, sub_mod, pdiags)) {
+                err = "Failed to parse imported .oom file '" + imp.path + "': " + format_diagnostics(pdiags);
+                return false;
+            }
+            ImportedModuleEntry entry;
+            entry.decl        = imp;
+            entry.mod         = std::move(sub_mod);
+            entry.base_dir    = disk_path.empty() ? base_dir_ : fs::path(disk_path).parent_path().string();
+            entry.resolved_id = std::move(resolved_id);
+            imported_modules_[imp.alias] = std::move(entry);
+        }
+        return true;
+    }
 
     bool eval_arch(std::vector<ParamSpec>* out_param_specs, std::string& err) {
+        if (!load_imports(err)) return false;
+
         push_scope();
         RtVal cfg_v;
         cfg_v.kind = RtVal::Kind::Config;
@@ -125,7 +272,7 @@ public:
                     if (!err.empty()) return false;
                     RtVal wv;
                     wv.kind        = RtVal::Kind::Weight;
-                    wv.s_val       = tn.s_val;
+                    wv.s_val       = remap_weight_name(tn.s_val);
                     wv.is_optional = wd.is_optional;
                     set_var(wd.name, wv);
                     arch_members_[wd.name] = wv;
@@ -138,7 +285,7 @@ public:
                     if (!err.empty()) return false;
                     RtVal r;
                     r.kind  = RtVal::Kind::Prefix;
-                    r.s_val = pv.s_val;
+                    r.s_val = remap_weight_name(pv.s_val);
                     set_var(pd.name, r);
                     arch_members_[pd.name] = r;
                     break;
@@ -147,15 +294,22 @@ public:
                     const auto& cd = st->cache_decl;
                     RtVal lv = eval_expr(cd.len_expr, err);
                     if (!err.empty()) return false;
+                    const std::string resolved_cname = remap_cache_name(cd.name);
                     RtVal cv;
                     cv.kind        = RtVal::Kind::Cache;
-                    cv.s_val       = cd.name;
+                    cv.s_val       = resolved_cname;
                     cv.cache_mode  = cd.mode;
                     cv.cache_dtype = cd.dtype;
                     cv.cache_len   = static_cast<int>(lv.as_int());
                     set_var(cd.name, cv);
                     arch_members_[cd.name] = cv;
-                    declared_caches_.push_back(CachedVarDecl{cd.name, cv.cache_len, cd.dtype});
+                    bool exists_cache = false;
+                    for (const auto& dc : declared_caches_) {
+                        if (dc.name == resolved_cname) { exists_cache = true; break; }
+                    }
+                    if (!exists_cache) {
+                        declared_caches_.push_back(CachedVarDecl{resolved_cname, cv.cache_len, cd.dtype});
+                    }
                     break;
                 }
                 case Stmt::Kind::Layer: {
@@ -192,9 +346,15 @@ public:
         }
 
         // Optional ParamSpec extraction (for init_empty / training)
-        if (out_param_specs) {
-            out_param_specs->clear();
+        std::vector<ParamSpec>* target_params = out_param_specs ? out_param_specs : collect_param_specs_;
+        if (target_params) {
+            if (out_param_specs && !is_sub_module_) {
+                out_param_specs->clear();
+            }
             auto emit_weight_spec = [&](const WeightDecl& wd, const std::string& resolved_name) -> bool {
+                if (seen_param_names_ && seen_param_names_->count(resolved_name)) {
+                    return true;
+                }
                 std::vector<int64_t> dims;
                 for (const auto& de : wd.type.dims) {
                     int64_t d = 0;
@@ -222,7 +382,8 @@ public:
                 ps.dtype     = wd.type.dtype;
                 ps.init      = wd.has_init ? wd.init_type : InitType::HeNormal;
                 ps.trainable = !wd.is_frozen;
-                out_param_specs->push_back(std::move(ps));
+                if (seen_param_names_) seen_param_names_->insert(ps.name);
+                target_params->push_back(std::move(ps));
                 return true;
             };
 
@@ -235,13 +396,64 @@ public:
                     for (const auto& wd : lg.decl->weights) {
                         RtVal tn = eval_expr(wd.tensor_name_expr, err);
                         if (!err.empty()) return false;
-                        if (!emit_weight_spec(wd, pfx + tn.s_val)) return false;
+                        if (!emit_weight_spec(wd, remap_weight_name(pfx + tn.s_val))) return false;
                     }
                 }
             }
         }
 
         pop_scope();
+        return true;
+    }
+
+    bool eval_sub_forward(const std::string&              primary_slot,
+                          const std::vector<std::string>& extra_slots,
+                          const std::unordered_map<std::string, std::string>& named_slots,
+                          RtVal&                          out_val,
+                          std::string&                    err) {
+        push_scope();
+        size_t tensor_idx = 0;
+        for (const auto& p : mod_.forward_fn.params) {
+            if (p.is_arch) {
+                RtVal av;
+                av.kind = RtVal::Kind::Arch;
+                set_var(p.name, av);
+            } else {
+                if (tensor_idx == 0) {
+                    set_var(p.name, RtVal::make_slot(primary_slot));
+                } else {
+                    auto nit = named_slots.find(p.name);
+                    if (nit != named_slots.end()) {
+                        set_var(p.name, RtVal::make_slot(nit->second));
+                    } else if (tensor_idx - 1 < extra_slots.size()) {
+                        set_var(p.name, RtVal::make_slot(extra_slots[tensor_idx - 1]));
+                    } else {
+                        err = "Missing argument '" + p.name + "' for imported operator '" +
+                              (import_decl_ ? import_decl_->alias : "") + "'";
+                        pop_scope();
+                        return false;
+                    }
+                }
+                ++tensor_idx;
+            }
+        }
+
+        returned_ = false;
+        sub_return_val_ = RtVal{};
+        for (const auto& st : mod_.forward_fn.body) {
+            if (!eval_fwd_stmt(st, err)) {
+                pop_scope();
+                return false;
+            }
+            if (returned_) break;
+        }
+        pop_scope();
+        if (!returned_) {
+            err = "Imported operator '" + (import_decl_ ? import_decl_->alias : "") +
+                  "' finished without returning a tensor";
+            return false;
+        }
+        out_val = std::move(sub_return_val_);
         return true;
     }
 
@@ -403,6 +615,26 @@ private:
 
                 RtVal rhs = eval_expr(st->expr, err);
                 if (!err.empty()) return false;
+
+                // If `x = x >> imported_block(...);` ended with an EW_ADD reading uniquely owned `x`,
+                // promote it to in-place RESIDUAL_ADD so imported residual blocks fuse identically!
+                if (existing->kind == RtVal::Kind::Slot && !existing->s_val.empty() &&
+                    existing->s_val != "tokens" && existing->s_val != "inputs" &&
+                    count_slot_refs(existing->s_val) == 1 &&
+                    rhs.kind == RtVal::Kind::Slot && !builder_.ir.ops.empty()) {
+                    auto& last_op = builder_.ir.ops.back();
+                    const std::string target_slot = existing->s_val;
+                    if (last_op.op == OpType::EW_ADD && last_op.out == rhs.s_val &&
+                        (last_op.in0 == target_slot || last_op.in1 == target_slot)) {
+                        const std::string branch_slot = (last_op.in0 == target_slot) ? last_op.in1 : last_op.in0;
+                        last_op.op  = OpType::RESIDUAL_ADD;
+                        last_op.in0 = target_slot;
+                        last_op.in1 = branch_slot;
+                        last_op.out = target_slot;
+                        return true;
+                    }
+                }
+
                 *existing = std::move(rhs);
                 return true;
             }
@@ -452,6 +684,11 @@ private:
                 if (rv.kind != RtVal::Kind::Slot || rv.s_val.empty()) {
                     err = "Return value of 'fn forward' must be an initialized tensor";
                     return false;
+                }
+                if (is_sub_module_) {
+                    sub_return_val_ = std::move(rv);
+                    returned_ = true;
+                    return true;
                 }
                 if (rv.s_val != "logits") {
                     if (!builder_.ir.ops.empty() &&
@@ -534,7 +771,7 @@ private:
                             if (!err.empty()) return {};
                             RtVal wv;
                             wv.kind        = RtVal::Kind::Weight;
-                            wv.s_val       = base.layer_prefix + tn.s_val;
+                            wv.s_val       = remap_weight_name(base.layer_prefix + tn.s_val);
                             wv.is_optional = wd.is_optional;
                             if (!wd.fallback_weight.empty()) {
                                 // Look up fallback in same layer first, then top-level arch
@@ -543,7 +780,7 @@ private:
                                     if (fb_w.name == wd.fallback_weight) {
                                         RtVal ftn = eval_expr(fb_w.tensor_name_expr, err);
                                         if (!err.empty()) return {};
-                                        wv.fallback_tensor_name = base.layer_prefix + ftn.s_val;
+                                        wv.fallback_tensor_name = remap_weight_name(base.layer_prefix + ftn.s_val);
                                         found_fb = true;
                                         break;
                                     }
@@ -564,7 +801,7 @@ private:
                             if (!err.empty()) return {};
                             RtVal r;
                             r.kind  = RtVal::Kind::Prefix;
-                            r.s_val = base.layer_prefix + pv.s_val;
+                            r.s_val = remap_weight_name(base.layer_prefix + pv.s_val);
                             return r;
                         }
                     }
@@ -1212,6 +1449,48 @@ private:
             return RtVal::make_slot(out.name);
         }
 
+        if (auto mit = imported_modules_.find(op); mit != imported_modules_.end()) {
+            const auto& entry = mit->second;
+            std::string call_prefix;
+            std::vector<std::string> extra_slots;
+            std::unordered_map<std::string, std::string> named_slots;
+            bool saw_prefix = false;
+
+            for (const auto& a : call->args) {
+                RtVal av = eval_expr(a.value, err);
+                if (!err.empty()) return {};
+                if (a.name == "prefix" || a.name == "layer") {
+                    saw_prefix  = true;
+                    call_prefix = (av.kind == RtVal::Kind::LayerInst) ? av.layer_prefix : av.s_val;
+                } else if (a.name.empty() && !saw_prefix &&
+                           (av.kind == RtVal::Kind::LayerInst || av.kind == RtVal::Kind::Prefix ||
+                            av.kind == RtVal::Kind::String)) {
+                    saw_prefix  = true;
+                    call_prefix = (av.kind == RtVal::Kind::LayerInst) ? av.layer_prefix : av.s_val;
+                } else if (a.name.empty()) {
+                    extra_slots.push_back(av.s_val);
+                } else {
+                    named_slots[a.name] = av.s_val;
+                }
+            }
+
+            if (builder_.current_layer >= 0 && call_prefix.find("{l}") != std::string::npos) {
+                call_prefix = replace_all(call_prefix, "{l}", std::to_string(builder_.current_layer));
+            }
+
+            auto next_stack = import_stack_;
+            next_stack.push_back(entry.resolved_id);
+
+            OomEvaluator sub_eval(entry.mod, cfg_, shapes_, builder_, declared_caches_,
+                                  entry.base_dir, std::move(next_stack),
+                                  &entry.decl, builder_.current_layer, call_prefix,
+                                  collect_param_specs_, seen_param_names_);
+            if (!sub_eval.eval_arch(nullptr, err)) return {};
+            RtVal sub_out;
+            if (!sub_eval.eval_sub_forward(lhs.s_val, extra_slots, named_slots, sub_out, err)) return {};
+            return sub_out;
+        }
+
         err = "Operator '" + op + "' is not yet wired to an IR OpType";
         return {};
     }
@@ -1219,12 +1498,24 @@ private:
     const OomModule&                                  mod_;
     const ModelConfig&                                cfg_;
     const TensorShapeMap&                             shapes_;
-    GraphBuilder                                      builder_;
+    std::string                                       base_dir_;
+    std::vector<std::string>                          import_stack_;
+    std::unordered_map<std::string, ImportedModuleEntry> imported_modules_;
+    GraphBuilder                                      owned_builder_;
+    GraphBuilder&                                     builder_;
+    std::vector<CachedVarDecl>                        owned_caches_;
+    std::vector<CachedVarDecl>&                       declared_caches_;
     std::vector<std::unordered_map<std::string, RtVal>> scopes_;
     std::unordered_map<std::string, RtVal>            arch_members_;
-    std::vector<CachedVarDecl>                        declared_caches_;
     std::vector<LayerGroupMeta>                       layer_groups_;
-    bool                                              returned_ = false;
+    bool                                              returned_         = false;
+    bool                                              is_sub_module_    = false;
+    const ImportDecl*                                 import_decl_      = nullptr;
+    int                                               parent_layer_idx_ = -1;
+    std::string                                       call_prefix_;
+    RtVal                                             sub_return_val_;
+    std::vector<ParamSpec>*                           collect_param_specs_ = nullptr;
+    std::unordered_set<std::string>*                  seen_param_names_    = nullptr;
 };
 
 } // namespace
@@ -1233,7 +1524,8 @@ bool compile_oom_to_ir(const std::string&    source,
                        const ModelConfig&    cfg,
                        const TensorShapeMap& weight_shapes,
                        ModelIR&              out_ir,
-                       std::string*          out_error) {
+                       std::string*          out_error,
+                       const std::string&    base_dir) {
     OomModule mod;
     std::vector<Diagnostic> diags;
     if (!parse_oom(source, mod, diags)) {
@@ -1241,13 +1533,13 @@ bool compile_oom_to_ir(const std::string&    source,
         return false;
     }
 
-    TypeCheckResult tc = typecheck_oom(mod);
+    TypeCheckResult tc = typecheck_oom(mod, base_dir);
     if (!tc.ok) {
         if (out_error) *out_error = format_diagnostics(tc.diagnostics);
         return false;
     }
 
-    OomEvaluator eval(mod, cfg, weight_shapes);
+    OomEvaluator eval(mod, cfg, weight_shapes, base_dir);
     std::string err;
     if (!eval.eval_arch(nullptr, err)) {
         if (out_error) *out_error = err;
@@ -1272,13 +1564,15 @@ bool compile_oom_file_to_ir(const std::string&    file_path,
     }
     std::ostringstream oss;
     oss << ifs.rdbuf();
-    return compile_oom_to_ir(oss.str(), cfg, weight_shapes, out_ir, out_error);
+    const std::string base_dir = std::filesystem::path(file_path).parent_path().string();
+    return compile_oom_to_ir(oss.str(), cfg, weight_shapes, out_ir, out_error, base_dir);
 }
 
 bool extract_oom_param_specs(const std::string&      source,
                              const ModelConfig&      cfg,
                              std::vector<ParamSpec>& out_params,
-                             std::string*            out_error) {
+                             std::string*            out_error,
+                             const std::string&      base_dir) {
     OomModule mod;
     std::vector<Diagnostic> diags;
     if (!parse_oom(source, mod, diags)) {
@@ -1286,18 +1580,27 @@ bool extract_oom_param_specs(const std::string&      source,
         return false;
     }
 
-    TypeCheckResult tc = typecheck_oom(mod);
+    TypeCheckResult tc = typecheck_oom(mod, base_dir);
     if (!tc.ok) {
         if (out_error) *out_error = format_diagnostics(tc.diagnostics);
         return false;
     }
 
     TensorShapeMap empty_shapes;
-    OomEvaluator eval(mod, cfg, empty_shapes);
+    OomEvaluator eval(mod, cfg, empty_shapes, base_dir);
+    std::unordered_set<std::string> seen_names;
+    eval.set_param_collector(&out_params, &seen_names);
     std::string err;
     if (!eval.eval_arch(&out_params, err)) {
         if (out_error) *out_error = err;
         return false;
+    }
+    if (!mod.imports.empty()) {
+        ModelIR dummy_ir;
+        if (!eval.eval_forward(dummy_ir, err)) {
+            if (out_error) *out_error = err;
+            return false;
+        }
     }
     return true;
 }

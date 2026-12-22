@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <filesystem>
 #include <sstream>
 #include <unordered_set>
 
@@ -179,11 +180,27 @@ struct VarBinding {
     std::optional<int64_t> const_int;
 };
 
+struct ImportedOpInfo {
+    std::string                                  alias;
+    std::string                                  path;
+    std::string                                  disk_path;
+    size_t                                       symbol_idx = 0;
+    OomType                                      input_type;
+    std::vector<std::pair<std::string, OomType>> extra_tensor_params;
+    OomType                                      return_type;
+    BuiltinOpDoc                                 doc;
+};
+
 class TypeChecker {
 public:
-    explicit TypeChecker(const OomModule& mod) : mod_(mod) {}
+    TypeChecker(const OomModule&         mod,
+                std::string              base_dir     = "",
+                std::vector<std::string> import_stack = {})
+        : mod_(mod), base_dir_(std::move(base_dir)), import_stack_(std::move(import_stack)) {}
 
     TypeCheckResult run() {
+        check_imports();
+
         if (!mod_.arch_fn.present) {
             error({0, 0, 0, 0}, "Missing required 'fn arch(cfg: Config) -> Arch' definition");
         }
@@ -209,6 +226,117 @@ public:
     }
 
 private:
+    static bool is_builtin_op_name(const std::string& name) {
+        for (const auto& doc : oom_builtin_op_docs()) {
+            if (doc.name == name) return true;
+        }
+        return false;
+    }
+
+    void check_imports() {
+        namespace fs = std::filesystem;
+        for (const auto& imp : mod_.imports) {
+            if (imp.alias.empty() || !is_valid_oom_ident(imp.alias)) {
+                // Parser already emitted a diagnostic if alias is invalid.
+                continue;
+            }
+            if (is_builtin_op_name(imp.alias)) {
+                error(imp.alias_span, "Import alias '" + imp.alias + "' collides with built-in operator");
+                continue;
+            }
+            if (imported_ops_.count(imp.alias)) {
+                error(imp.alias_span, "Duplicate import alias '" + imp.alias + "'");
+                continue;
+            }
+
+            std::string sub_src, resolved_id, disk_path;
+            if (!resolve_oom_import(imp.path, base_dir_, sub_src, resolved_id, &disk_path)) {
+                error(imp.path_span, "Cannot resolve imported .oom file '" + imp.path + "'");
+                continue;
+            }
+
+            if (std::find(import_stack_.begin(), import_stack_.end(), resolved_id) != import_stack_.end()) {
+                error(imp.path_span, "Circular import detected involving '" + imp.path + "'");
+                continue;
+            }
+
+            OomModule sub_mod;
+            std::vector<Diagnostic> sub_pdiags;
+            if (!parse_oom(sub_src, sub_mod, sub_pdiags)) {
+                std::string first_msg = sub_pdiags.empty() ? "syntax error" : sub_pdiags.front().message;
+                error(imp.path_span, "Failed to parse imported .oom file '" + imp.path + "': " + first_msg);
+                continue;
+            }
+
+            std::string sub_base_dir = base_dir_;
+            if (!disk_path.empty()) {
+                sub_base_dir = fs::path(disk_path).parent_path().string();
+            }
+            auto next_stack = import_stack_;
+            next_stack.push_back(resolved_id);
+
+            TypeChecker sub_tc(sub_mod, sub_base_dir, std::move(next_stack));
+            TypeCheckResult sub_res = sub_tc.run();
+            if (!sub_res.ok) {
+                std::string first_msg = "type error";
+                for (const auto& d : sub_res.diagnostics) {
+                    if (d.severity == Diagnostic::Severity::Error) {
+                        first_msg = d.message;
+                        break;
+                    }
+                }
+                error(imp.path_span, "Errors in imported .oom file '" + imp.path + "': " + first_msg);
+                continue;
+            }
+
+            if (sub_res.forward_tensor_params.empty() ||
+                sub_res.forward_return_type.kind != OomType::Kind::Tensor) {
+                error(imp.path_span, "Imported .oom file '" + imp.path +
+                                     "' must declare 'fn forward' with at least one tensor input and return tensor type");
+                continue;
+            }
+
+            ImportedOpInfo info;
+            info.alias       = imp.alias;
+            info.path        = imp.path;
+            info.disk_path   = disk_path;
+            info.input_type  = sub_res.forward_tensor_params[0].second;
+            info.return_type = sub_res.forward_return_type;
+
+            std::string arg_sig;
+            std::vector<std::string> param_names;
+            for (size_t i = 1; i < sub_res.forward_tensor_params.size(); ++i) {
+                info.extra_tensor_params.push_back(sub_res.forward_tensor_params[i]);
+                if (!arg_sig.empty()) arg_sig += ", ";
+                arg_sig += sub_res.forward_tensor_params[i].first + ": " +
+                           sub_res.forward_tensor_params[i].second.to_string();
+                param_names.push_back(sub_res.forward_tensor_params[i].first);
+            }
+            if (!arg_sig.empty()) arg_sig += ", ";
+            arg_sig += "prefix?: Layer|string";
+            param_names.push_back("prefix?");
+
+            info.doc.name      = imp.alias;
+            info.doc.signature = info.input_type.to_string() + " >> " + imp.alias + "(" + arg_sig + ") -> " +
+                                 info.return_type.to_string();
+            info.doc.summary   = "Imported .oom sub-graph operator from \"" + imp.path + "\"";
+            info.doc.snippet   = imp.alias + "($0)";
+            info.doc.params    = std::move(param_names);
+
+            SymbolInfo sym{imp.alias, "", SymbolInfo::Kind::Function, info.return_type,
+                           info.doc.summary + "\n```oom\n" + info.doc.signature + "\n```", imp.alias_span};
+            info.symbol_idx = add_symbol(sym);
+            add_hover(imp.path_span, "```oom\n" + info.doc.signature + "\n```\n" + info.doc.summary);
+            if (!disk_path.empty()) {
+                res_.import_links.push_back({imp.path_span, disk_path});
+                if (imp.has_explicit_alias) {
+                    res_.import_links.push_back({imp.alias_span, disk_path});
+                }
+            }
+            res_.imported_op_docs.push_back(info.doc);
+            imported_ops_[imp.alias] = std::move(info);
+        }
+    }
     void error(const SourceSpan& sp, const std::string& msg) {
         res_.diagnostics.push_back({Diagnostic::Severity::Error, sp, msg});
     }
@@ -689,6 +817,7 @@ private:
                 has_tensor_input = true;
                 OomType tt = OomType::tensor(p.tensor_type->dtype,
                                              eval_tensor_dims(*p.tensor_type, /*allow_free_dim_symbols=*/true));
+                res_.forward_tensor_params.push_back({p.name, tt});
                 size_t sidx = add_symbol({p.name, "forward", SymbolInfo::Kind::Param, tt,
                                           "Model input tensor", p.name_span});
                 define_var(p.name, {tt, false, sidx, "", std::nullopt});
@@ -708,6 +837,7 @@ private:
             expected_return_type_ = OomType::tensor(
                 mod_.forward_fn.return_type.dtype,
                 eval_tensor_dims(mod_.forward_fn.return_type, /*allow_free_dim_symbols=*/true));
+            res_.forward_return_type = expected_return_type_;
             add_symbol({"forward", "", SymbolInfo::Kind::Function, expected_return_type_,
                         "Model forward computation", mod_.forward_fn.name_span});
         } else {
@@ -1525,11 +1655,128 @@ private:
             return in_ty;
         }
 
+        if (auto iit = imported_ops_.find(op); iit != imported_ops_.end()) {
+            const auto& info = iit->second;
+            if (call->lhs) {
+                add_ref(call->lhs->span, info.symbol_idx);
+                add_hover(call->lhs->span, "```oom\n" + info.doc.signature + "\n```\n" + info.doc.summary);
+            }
+
+            // 1. Validate primary pipeline input tensor against imported forward(a, input0, ...)
+            const OomType& sub_in = info.input_type;
+            if (in_ty.dtype != sub_in.dtype && sub_in.dtype != DType::UNKNOWN && in_ty.dtype != DType::UNKNOWN) {
+                error(call->span, "Imported operator '" + op + "' expects input dtype " +
+                                  oom_dtype_str(sub_in.dtype) + ", got " + oom_dtype_str(in_ty.dtype));
+            }
+            if (in_ty.dims.size() != sub_in.dims.size()) {
+                error(call->span, "Imported operator '" + op + "' expects " +
+                                  std::to_string(sub_in.dims.size()) + "D input (" + sub_in.to_string() +
+                                  "), got " + std::to_string(in_ty.dims.size()) + "D (" + in_ty.to_string() + ")");
+            }
+
+            std::unordered_map<std::string, SymDim> dim_subst;
+            const size_t min_rank = std::min(in_ty.dims.size(), sub_in.dims.size());
+            for (size_t d = 0; d < min_rank; ++d) {
+                const SymDim& exp_d = sub_in.dims[d];
+                const SymDim& act_d = in_ty.dims[d];
+                if (exp_d.is_unknown) continue;
+                if (exp_d.concrete.has_value()) {
+                    if (!sym_dims_compatible(exp_d, act_d)) {
+                        error(call->span, "Imported operator '" + op + "' input dim " + std::to_string(d) +
+                                          " mismatch: expected " + exp_d.to_string() + ", got " + act_d.to_string());
+                    }
+                } else if (!exp_d.expr_str.empty()) {
+                    auto sit = dim_subst.find(exp_d.expr_str);
+                    if (sit == dim_subst.end()) {
+                        dim_subst[exp_d.expr_str] = act_d;
+                    } else if (!sym_dims_compatible(sit->second, act_d)) {
+                        error(call->span, "Imported operator '" + op + "' symbolic dim '" + exp_d.expr_str +
+                                          "' mismatch: " + sit->second.to_string() + " vs " + act_d.to_string());
+                    }
+                }
+            }
+
+            // 2. Validate optional `prefix` / `layer` scope arg and any extra tensor arguments
+            std::vector<OomType> extra_tensor_args;
+            bool saw_prefix = false;
+            for (size_t i = 0; i < call->args.size(); ++i) {
+                const auto& a   = call->args[i];
+                const auto& aty = arg_tys[i];
+                if (a.name == "prefix" || a.name == "layer") {
+                    saw_prefix = true;
+                    if (aty.kind != OomType::Kind::String && aty.kind != OomType::Kind::Prefix &&
+                        aty.kind != OomType::Kind::LayerRef && aty.kind != OomType::Kind::Error) {
+                        error(a.value->span, "Imported operator '" + op + "' " + a.name +
+                                             "= argument must be a layer, prefix, or string, got " + aty.to_string());
+                    }
+                } else if (a.name.empty() && !saw_prefix &&
+                           (aty.kind == OomType::Kind::LayerRef || aty.kind == OomType::Kind::Prefix ||
+                            aty.kind == OomType::Kind::String)) {
+                    saw_prefix = true;
+                } else if (a.name.empty()) {
+                    extra_tensor_args.push_back(aty);
+                } else {
+                    // Named extra tensor parameter?
+                    bool matched_param = false;
+                    for (const auto& [pname, pty] : info.extra_tensor_params) {
+                        if (pname == a.name) {
+                            matched_param = true;
+                            if (aty.kind != OomType::Kind::Tensor && aty.kind != OomType::Kind::Error) {
+                                error(a.value->span, "Imported operator '" + op + "' parameter '" + pname +
+                                                     "' expects tensor " + pty.to_string() + ", got " + aty.to_string());
+                            }
+                            break;
+                        }
+                    }
+                    if (!matched_param) {
+                        error(a.name_span, "Unknown named argument '" + a.name + "' for imported operator '" + op + "'");
+                    }
+                }
+            }
+            if (extra_tensor_args.size() > info.extra_tensor_params.size()) {
+                error(call->span, "Too many positional tensor arguments for imported operator '" + op +
+                                  "' (expected " + std::to_string(info.extra_tensor_params.size()) +
+                                  ", got " + std::to_string(extra_tensor_args.size()) + ")");
+            } else {
+                for (size_t i = 0; i < extra_tensor_args.size(); ++i) {
+                    const auto& act = extra_tensor_args[i];
+                    const auto& exp = info.extra_tensor_params[i].second;
+                    if (act.kind != OomType::Kind::Tensor && act.kind != OomType::Kind::Error) {
+                        error(call->span, "Imported operator '" + op + "' argument " + std::to_string(i + 1) +
+                                          " expects tensor " + exp.to_string() + ", got " + act.to_string());
+                    } else if (act.kind == OomType::Kind::Tensor && act.dims.size() != exp.dims.size()) {
+                        error(call->span, "Imported operator '" + op + "' argument " + std::to_string(i + 1) +
+                                          " rank mismatch: expected " + exp.to_string() + ", got " + act.to_string());
+                    }
+                }
+            }
+
+            // 3. Substitute bound symbolic input dims into sub-module return shape
+            std::vector<SymDim> out_dims;
+            out_dims.reserve(info.return_type.dims.size());
+            for (const auto& od : info.return_type.dims) {
+                if (od.is_unknown || od.concrete.has_value()) {
+                    out_dims.push_back(od);
+                } else if (auto sit = dim_subst.find(od.expr_str); sit != dim_subst.end()) {
+                    out_dims.push_back(sit->second);
+                } else if (res_.arch_members.count(od.expr_str) || free_dim_symbols_.count(od.expr_str)) {
+                    out_dims.push_back(od);
+                } else {
+                    // Sub-module private symbolic config dim (resolved concretely at compile time)
+                    out_dims.push_back(SymDim::unknown());
+                }
+            }
+            return OomType::tensor(info.return_type.dtype, std::move(out_dims));
+        }
+
         error(call->span, "Unknown pipeline operator '" + op + "'");
         return OomType::scalar(OomType::Kind::Error);
     }
 
     const OomModule&                                                      mod_;
+    std::string                                                           base_dir_;
+    std::vector<std::string>                                              import_stack_;
+    std::unordered_map<std::string, ImportedOpInfo>                       imported_ops_;
     TypeCheckResult                                                       res_;
     std::vector<std::unordered_map<std::string, VarBinding>>              scopes_;
     std::unordered_map<std::string, size_t>                               arch_member_sym_idx_;
@@ -1547,8 +1794,8 @@ private:
 
 } // namespace
 
-TypeCheckResult typecheck_oom(const OomModule& mod) {
-    TypeChecker tc(mod);
+TypeCheckResult typecheck_oom(const OomModule& mod, const std::string& base_dir) {
+    TypeChecker tc(mod, base_dir);
     return tc.run();
 }
 

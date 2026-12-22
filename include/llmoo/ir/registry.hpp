@@ -5,6 +5,7 @@
 #include "llmoo/oom/compiler.hpp"
 
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <sstream>
@@ -34,8 +35,13 @@ public:
         return reg;
     }
 
-    void register_oom_arch(std::string arch_name, std::string oom_source) {
-        oom_sources_[std::move(arch_name)] = std::move(oom_source);
+    void register_oom_arch(std::string arch_name, std::string oom_source, std::string base_dir = "") {
+        oom_sources_[arch_name] = std::move(oom_source);
+        if (!base_dir.empty()) {
+            oom_base_dirs_[std::move(arch_name)] = std::move(base_dir);
+        } else {
+            oom_base_dirs_.erase(arch_name);
+        }
     }
 
     bool register_oom_file(const std::string& file_path, std::string* out_err = nullptr) {
@@ -58,8 +64,9 @@ public:
             if (out_err) *out_err = "Missing @arch(\"...\") attribute in " + file_path;
             return false;
         }
+        const std::string base_dir = std::filesystem::path(file_path).parent_path().string();
         for (const auto& name : mod.arch_names) {
-            register_oom_arch(name, src);
+            register_oom_arch(name, src, base_dir);
         }
         return true;
     }
@@ -100,7 +107,9 @@ public:
             if (out_err) *out_err = "No .oom script registered for arch '" + arch_name + "'";
             return false;
         }
-        return oom::extract_oom_param_specs(it->second, cfg, out_params, out_err);
+        auto bit = oom_base_dirs_.find(arch_name);
+        const std::string base_dir = (bit != oom_base_dirs_.end()) ? bit->second : "";
+        return oom::extract_oom_param_specs(it->second, cfg, out_params, out_err, base_dir);
     }
 
     bool build(const std::string&    arch_name,
@@ -110,7 +119,9 @@ public:
         auto oit = oom_sources_.find(arch_name);
         if (oit != oom_sources_.end()) {
             std::string err;
-            if (!oom::compile_oom_to_ir(oit->second, cfg, shapes, out_ir, &err)) {
+            auto bit = oom_base_dirs_.find(arch_name);
+            const std::string base_dir = (bit != oom_base_dirs_.end()) ? bit->second : "";
+            if (!oom::compile_oom_to_ir(oit->second, cfg, shapes, out_ir, &err, base_dir)) {
                 std::fprintf(stderr, "[llmoo] Failed to compile .oom script for arch '%s': %s\n",
                              arch_name.c_str(), err.c_str());
                 return false;
@@ -135,6 +146,7 @@ public:
 
 private:
     std::unordered_map<std::string, std::string>         oom_sources_;
+    std::unordered_map<std::string, std::string>         oom_base_dirs_;
     std::unordered_map<std::string, BuilderFn>           builders_;
     std::unordered_map<std::string, DataDrivenBuilderFn> data_driven_builders_;
 };

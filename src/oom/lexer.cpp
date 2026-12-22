@@ -31,6 +31,9 @@ const char* token_kind_name(TokenKind k) noexcept {
         case TokenKind::KwFrozen:   return "frozen";
         case TokenKind::KwTrue:     return "true";
         case TokenKind::KwFalse:    return "false";
+        case TokenKind::KwImport:   return "import";
+        case TokenKind::KwAs:       return "as";
+        case TokenKind::KwMapping:  return "mapping";
         case TokenKind::At:         return "@";
         case TokenKind::Pipe:       return ">>";
         case TokenKind::Arrow:      return "->";
@@ -65,7 +68,9 @@ const char* token_kind_name(TokenKind k) noexcept {
     return "UNKNOWN";
 }
 
-std::vector<Token> tokenize(const std::string& source, std::vector<Diagnostic>& out_diags) {
+namespace {
+
+const std::unordered_map<std::string, TokenKind>& oom_keywords() {
     static const std::unordered_map<std::string, TokenKind> kKeywords = {
         {"fn",       TokenKind::KwFn},
         {"let",      TokenKind::KwLet},
@@ -85,7 +90,36 @@ std::vector<Token> tokenize(const std::string& source, std::vector<Diagnostic>& 
         {"frozen",   TokenKind::KwFrozen},
         {"true",     TokenKind::KwTrue},
         {"false",    TokenKind::KwFalse},
+        {"import",   TokenKind::KwImport},
+        {"as",       TokenKind::KwAs},
+        {"mapping",  TokenKind::KwMapping},
     };
+    return kKeywords;
+}
+
+bool is_oom_dtype_keyword(const std::string& s) noexcept {
+    return s == "f32" || s == "f16" || s == "bf16" || s == "i32" || s == "i64" ||
+           s == "q8_0" || s == "q4_0" || s == "q4_1" || s == "q5_0" ||
+           s == "q4_k" || s == "q6_k" || s == "iq4_xs";
+}
+
+} // namespace
+
+bool is_valid_oom_ident(const std::string& s) noexcept {
+    if (s.empty()) return false;
+    unsigned char first = static_cast<unsigned char>(s[0]);
+    if (!std::isalpha(first) && first != '_') return false;
+    for (size_t i = 1; i < s.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (!std::isalnum(c) && c != '_') return false;
+    }
+    if (oom_keywords().count(s) > 0) return false;
+    if (is_oom_dtype_keyword(s)) return false;
+    return true;
+}
+
+std::vector<Token> tokenize(const std::string& source, std::vector<Diagnostic>& out_diags) {
+    const auto& kKeywords = oom_keywords();
 
     std::vector<Token> tokens;
     const size_t n = source.size();

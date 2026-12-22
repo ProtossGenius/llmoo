@@ -49,6 +49,9 @@ enum class TokenKind : uint8_t {
     KwFrozen,
     KwTrue,
     KwFalse,
+    KwImport,
+    KwAs,
+    KwMapping,
     // Symbols & Operators
     At,         // @
     Pipe,       // >>
@@ -97,5 +100,6 @@ struct Diagnostic {
 
 std::vector<Token> tokenize(const std::string& source, std::vector<Diagnostic>& out_diags);
 const char*        token_kind_name(TokenKind k) noexcept;
+bool               is_valid_oom_ident(const std::string& s) noexcept;
 
 } // namespace llmoo::oom

@@ -108,6 +108,11 @@ struct BuiltinOpDoc {
     std::vector<std::string> params;
 };
 
+struct ImportLink {
+    SourceSpan  span;
+    std::string target_path;
+};
+
 struct TypeCheckResult {
     bool                                                     ok = false;
     std::vector<Diagnostic>                                  diagnostics;
@@ -117,10 +122,14 @@ struct TypeCheckResult {
     std::vector<InlayHintEntry>                              inlay_hints;
     std::unordered_map<std::string, SymbolInfo>              arch_members;
     std::unordered_map<std::string, std::vector<SymbolInfo>> layer_members;
+    std::vector<BuiltinOpDoc>                                imported_op_docs;
+    std::vector<ImportLink>                                  import_links;
+    std::vector<std::pair<std::string, OomType>>             forward_tensor_params;
+    OomType                                                  forward_return_type;
 };
 
 // Static strong type + symbolic shape inference & diagnostics (works without concrete weights, shared by LSP & compiler)
-TypeCheckResult typecheck_oom(const OomModule& mod);
+TypeCheckResult typecheck_oom(const OomModule& mod, const std::string& base_dir = "");
 
 // Built-in operator documentation table (used by typechecker + oom-lsp completion/hover/signatureHelp)
 const std::vector<BuiltinOpDoc>& oom_builtin_op_docs();

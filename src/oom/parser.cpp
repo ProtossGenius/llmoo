@@ -1,6 +1,11 @@
 #include "llmoo/oom/ast.hpp"
 
+#include <algorithm>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <sstream>
 #include <unordered_map>
 
 namespace llmoo::oom {
@@ -49,35 +54,65 @@ SourceSpan merge_span(const SourceSpan& a, const SourceSpan& b) {
     return {a.line, a.col, b.end_line, b.end_col};
 }
 
+std::string normalize_virtual_path(std::string p) {
+    for (char& c : p) {
+        if (c == '\\') c = '/';
+    }
+    while (p.rfind("./", 0) == 0) {
+        p.erase(0, 2);
+    }
+    return p;
+}
+
+std::string extract_import_stem(const std::string& path) {
+    std::string norm = normalize_virtual_path(path);
+    size_t slash = norm.find_last_of('/');
+    std::string base = (slash == std::string::npos) ? norm : norm.substr(slash + 1);
+    if (base.size() >= 4 && base.compare(base.size() - 4, 4, ".oom") == 0) {
+        base.erase(base.size() - 4);
+    } else {
+        size_t dot = base.find_last_of('.');
+        if (dot != std::string::npos) base.erase(dot);
+    }
+    return base;
+}
+
+std::mutex& virtual_oom_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::unordered_map<std::string, std::string>& virtual_oom_files() {
+    static std::unordered_map<std::string, std::string> files;
+    return files;
+}
+
+bool read_disk_file(const std::filesystem::path& p, std::string& out) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(p, ec)) return false;
+    std::ifstream ifs(p);
+    if (!ifs.is_open()) return false;
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    out = oss.str();
+    return true;
+}
+
 class Parser {
 public:
     Parser(const std::vector<Token>& toks, std::vector<Diagnostic>& diags)
         : toks_(toks), diags_(diags) {}
 
     bool parse_module(OomModule& mod) {
-        // Optional @arch("name1", "name2")
-        if (check(TokenKind::At)) {
-            SourceSpan start = advance().span;
-            Token attr_name = expect(TokenKind::Ident, "Expected attribute name after '@'");
-            if (attr_name.text != "arch") {
-                error(attr_name.span, "Unknown top-level attribute '@" + attr_name.text + "' (expected '@arch')");
-            }
-            expect(TokenKind::LParen, "Expected '(' after '@arch'");
-            if (!check(TokenKind::RParen)) {
-                do {
-                    Token s = expect(TokenKind::StringLit, "Expected architecture name string inside @arch(...)");
-                    if (!s.text.empty()) mod.arch_names.push_back(s.text);
-                } while (match(TokenKind::Comma));
-            }
-            Token rp = expect(TokenKind::RParen, "Expected ')' after @arch(...)");
-            mod.arch_attr_span = merge_span(start, rp.span);
-        }
-
         while (!check(TokenKind::Eof)) {
-            if (check(TokenKind::KwFn)) {
+            if (check(TokenKind::At)) {
+                parse_arch_attr(mod);
+            } else if (check(TokenKind::KwImport)) {
+                parse_import_decl(mod);
+            } else if (check(TokenKind::KwFn)) {
                 parse_top_fn(mod);
             } else {
-                error(peek().span, "Expected 'fn arch(...)' or 'fn forward(...)' at top level, got '" + peek().text + "'");
+                error(peek().span, "Expected '@arch(...)', 'import', 'fn arch(...)', or 'fn forward(...)' at top level, got '" + peek().text + "'");
                 advance();
             }
         }
@@ -85,6 +120,68 @@ public:
     }
 
 private:
+    void parse_arch_attr(OomModule& mod) {
+        SourceSpan start = advance().span;
+        Token attr_name = expect(TokenKind::Ident, "Expected attribute name after '@'");
+        if (attr_name.text != "arch") {
+            error(attr_name.span, "Unknown top-level attribute '@" + attr_name.text + "' (expected '@arch')");
+        }
+        expect(TokenKind::LParen, "Expected '(' after '@arch'");
+        if (!check(TokenKind::RParen)) {
+            do {
+                Token s = expect(TokenKind::StringLit, "Expected architecture name string inside @arch(...)");
+                if (!s.text.empty()) mod.arch_names.push_back(s.text);
+            } while (match(TokenKind::Comma));
+        }
+        Token rp = expect(TokenKind::RParen, "Expected ')' after @arch(...)");
+        mod.arch_attr_span = merge_span(start, rp.span);
+    }
+
+    void parse_import_decl(OomModule& mod) {
+        ImportDecl imp;
+        SourceSpan start = expect(TokenKind::KwImport, "Expected 'import'").span;
+        Token path_tok   = expect(TokenKind::StringLit, "Expected .oom file path string after 'import'");
+        imp.path         = path_tok.text;
+        imp.path_span    = path_tok.span;
+        SourceSpan end   = path_tok.span;
+
+        if (match(TokenKind::KwAs)) {
+            Token alias_tok        = expect(TokenKind::Ident, "Expected valid identifier after 'as'");
+            imp.alias              = alias_tok.text;
+            imp.alias_span         = alias_tok.span;
+            imp.has_explicit_alias = true;
+            end                    = alias_tok.span;
+        } else {
+            const std::string stem = extract_import_stem(imp.path);
+            imp.alias      = stem;
+            imp.alias_span = path_tok.span;
+            if (!is_valid_oom_ident(stem)) {
+                error(path_tok.span,
+                      "Imported file '" + imp.path + "' stem '" + stem +
+                      "' is not a valid .oom identifier; specify 'as <alias>' explicitly");
+            }
+        }
+
+        if (match(TokenKind::KwMapping)) {
+            imp.has_mapping = true;
+            expect(TokenKind::LBrace, "Expected '{' after 'mapping'");
+            while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
+                Token from_tok = expect(TokenKind::StringLit, "Expected source weight name string in mapping");
+                expect(TokenKind::Colon, "Expected ':' between source and target weight names in mapping");
+                Token to_tok   = expect(TokenKind::StringLit, "Expected target weight name string in mapping");
+                imp.mapping.push_back({from_tok.text, from_tok.span, to_tok.text, to_tok.span});
+                if (!match(TokenKind::Comma)) break;
+            }
+            Token rb = expect(TokenKind::RBrace, "Expected '}' to close mapping block");
+            end      = rb.span;
+        }
+
+        if (check(TokenKind::Semi)) {
+            end = advance().span;
+        }
+        imp.span = merge_span(start, end);
+        mod.imports.push_back(std::move(imp));
+    }
     const Token& peek(size_t offset = 0) const {
         size_t idx = std::min(pos_ + offset, toks_.size() - 1);
         return toks_[idx];
@@ -828,6 +925,89 @@ bool parse_oom(const std::string& source, OomModule& out_mod, std::vector<Diagno
     Parser p(toks, out_diags);
     bool ok = p.parse_module(out_mod);
     return ok && lex_errs == 0;
+}
+
+void register_virtual_oom_file(const std::string& virtual_path, std::string source) {
+    std::lock_guard<std::mutex> lk(virtual_oom_mutex());
+    virtual_oom_files()[normalize_virtual_path(virtual_path)] = std::move(source);
+}
+
+void unregister_virtual_oom_file(const std::string& virtual_path) {
+    std::lock_guard<std::mutex> lk(virtual_oom_mutex());
+    virtual_oom_files().erase(normalize_virtual_path(virtual_path));
+}
+
+bool resolve_oom_import(const std::string& import_path,
+                        const std::string& base_dir,
+                        std::string&       out_source,
+                        std::string&       out_resolved_id,
+                        std::string*       out_disk_path) {
+    namespace fs = std::filesystem;
+    if (import_path.empty()) return false;
+
+    const fs::path raw_p(import_path);
+    // 1. Absolute path on disk
+    if (raw_p.is_absolute()) {
+        std::string src;
+        if (read_disk_file(raw_p, src)) {
+            std::string norm = raw_p.lexically_normal().string();
+            out_source      = std::move(src);
+            out_resolved_id = norm;
+            if (out_disk_path) *out_disk_path = norm;
+            return true;
+        }
+    }
+
+    // 2. Relative to importing file's base_dir on disk
+    if (!base_dir.empty()) {
+        fs::path cand = (fs::path(base_dir) / raw_p).lexically_normal();
+        std::string src;
+        if (read_disk_file(cand, src)) {
+            std::string norm = cand.string();
+            out_source      = std::move(src);
+            out_resolved_id = norm;
+            if (out_disk_path) *out_disk_path = norm;
+            return true;
+        }
+    }
+
+    // 3. Embedded / test virtual .oom file registry
+    const std::string norm_virt = normalize_virtual_path(import_path);
+    {
+        std::lock_guard<std::mutex> lk(virtual_oom_mutex());
+        auto it = virtual_oom_files().find(norm_virt);
+        if (it != virtual_oom_files().end()) {
+            out_source      = it->second;
+            out_resolved_id = "virtual://" + norm_virt;
+            if (out_disk_path) {
+                std::error_code ec;
+                fs::path arch_cand = fs::path("arch") / norm_virt;
+                if (fs::is_regular_file(arch_cand, ec)) {
+                    *out_disk_path = fs::weakly_canonical(arch_cand, ec).string();
+                } else {
+                    out_disk_path->clear();
+                }
+            }
+            return true;
+        }
+    }
+
+    // 4. Fallback to local `arch/<import_path>` on disk
+    {
+        fs::path arch_cand = (fs::path("arch") / raw_p).lexically_normal();
+        std::string src;
+        if (read_disk_file(arch_cand, src)) {
+            std::error_code ec;
+            std::string norm = fs::weakly_canonical(arch_cand, ec).string();
+            if (norm.empty()) norm = arch_cand.string();
+            out_source      = std::move(src);
+            out_resolved_id = norm;
+            if (out_disk_path) *out_disk_path = norm;
+            return true;
+        }
+    }
+
+    return false;
 }
 
 } // namespace llmoo::oom

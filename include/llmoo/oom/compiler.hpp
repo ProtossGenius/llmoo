@@ -15,7 +15,8 @@ bool compile_oom_to_ir(const std::string&    source,
                        const ModelConfig&    cfg,
                        const TensorShapeMap& weight_shapes,
                        ModelIR&              out_ir,
-                       std::string*          out_error = nullptr);
+                       std::string*          out_error = nullptr,
+                       const std::string&    base_dir  = "");
 
 // Lower a `.oom` source file on disk into `ModelIR`
 bool compile_oom_file_to_ir(const std::string&    file_path,
@@ -28,6 +29,7 @@ bool compile_oom_file_to_ir(const std::string&    file_path,
 bool extract_oom_param_specs(const std::string&      source,
                              const ModelConfig&      cfg,
                              std::vector<ParamSpec>& out_params,
-                             std::string*            out_error = nullptr);
+                             std::string*            out_error = nullptr,
+                             const std::string&      base_dir  = "");
 
 } // namespace llmoo::oom

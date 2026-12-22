@@ -170,15 +170,43 @@ struct ForwardFn {
     std::vector<StmtPtr>      body;
 };
 
+struct WeightMapEntry {
+    std::string from;
+    SourceSpan  from_span;
+    std::string to;
+    SourceSpan  to_span;
+};
+
+struct ImportDecl {
+    std::string                 path;
+    SourceSpan                  path_span;
+    std::string                 alias;
+    SourceSpan                  alias_span;
+    bool                        has_explicit_alias = false;
+    bool                        has_mapping        = false;
+    std::vector<WeightMapEntry> mapping;
+    SourceSpan                  span;
+};
+
 struct OomModule {
     std::vector<std::string> arch_names;
     SourceSpan               arch_attr_span;
+    std::vector<ImportDecl>  imports;
     ArchFn                   arch_fn;
     ForwardFn                forward_fn;
 };
 
 // Parse `.oom` source code into AST with rich source spans & diagnostics
 bool parse_oom(const std::string& source, OomModule& out_mod, std::vector<Diagnostic>& out_diags);
+
+// Virtual `.oom` file registry (populated by embedded arch/*.oom & unit tests) and import resolver
+void register_virtual_oom_file(const std::string& virtual_path, std::string source);
+void unregister_virtual_oom_file(const std::string& virtual_path);
+bool resolve_oom_import(const std::string& import_path,
+                        const std::string& base_dir,
+                        std::string&       out_source,
+                        std::string&       out_resolved_id,
+                        std::string*       out_disk_path = nullptr);
 
 // Parse dtype keyword string (`f32`, `f16`, `bf16`, `i32`, `i64`, `q8_0`, `q4_0`, `q4_k`, `q6_k`)
 std::optional<DType> parse_oom_dtype(const std::string& s);

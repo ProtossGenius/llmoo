@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <filesystem>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -20,6 +21,41 @@ json span_to_range(const llmoo::oom::SourceSpan& sp) {
         {"start", {{"line", std::max(0, sp.line)},     {"character", std::max(0, sp.col)}}},
         {"end",   {{"line", std::max(0, sp.end_line)}, {"character", std::max(0, sp.end_col)}}},
     };
+}
+
+std::string uri_to_file_path(const std::string& uri) {
+    const std::string pfx = "file://";
+    if (uri.rfind(pfx, 0) != 0) return "";
+    std::string raw = uri.substr(pfx.size());
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '%' && i + 2 < raw.size() &&
+            std::isxdigit(static_cast<unsigned char>(raw[i + 1])) &&
+            std::isxdigit(static_cast<unsigned char>(raw[i + 2]))) {
+            auto hex = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+                return 10 + (c - 'A');
+            };
+            out.push_back(static_cast<char>((hex(raw[i + 1]) << 4) | hex(raw[i + 2])));
+            i += 2;
+        } else {
+            out.push_back(raw[i]);
+        }
+    }
+    return out;
+}
+
+std::string file_path_to_uri(const std::string& path) {
+    if (path.empty()) return "";
+    if (path.rfind("file://", 0) == 0) return path;
+    std::string norm = path;
+    for (char& c : norm) {
+        if (c == '\\') c = '/';
+    }
+    if (norm[0] != '/') return "file:///" + norm;
+    return "file://" + norm;
 }
 
 int span_size(const llmoo::oom::SourceSpan& sp) {
@@ -176,8 +212,14 @@ private:
         st.text  = text;
         st.lines = split_lines(text);
 
+        std::string base_dir;
+        std::string disk_path = uri_to_file_path(uri);
+        if (!disk_path.empty()) {
+            base_dir = std::filesystem::path(disk_path).parent_path().string();
+        }
+
         llmoo::oom::parse_oom(text, st.mod, st.parse_diags);
-        st.tc = llmoo::oom::typecheck_oom(st.mod);
+        st.tc = llmoo::oom::typecheck_oom(st.mod, base_dir);
 
         json diags = json::array();
         auto push_diag = [&](const llmoo::oom::Diagnostic& d) {
@@ -458,6 +500,16 @@ private:
                     {"insertTextFormat", 2}, // Snippet
                 });
             }
+            for (const auto& op : doc.tc.imported_op_docs) {
+                items.push_back({
+                    {"label",            op.name},
+                    {"kind",             3}, // Function
+                    {"detail",           op.signature},
+                    {"documentation",    op.summary},
+                    {"insertText",       op.snippet},
+                    {"insertTextFormat", 2}, // Snippet
+                });
+            }
             return items;
         }
 
@@ -471,14 +523,24 @@ private:
             return items;
         }
 
-        // 4. General completion: keywords + operators + document symbols
-        const char* kKeywords[] = {"fn", "let", "mut", "for", "in", "if", "else", "return",
+        // 4. General completion: keywords + operators + imported operators + document symbols
+        const char* kKeywords[] = {"import", "as", "mapping", "fn", "let", "mut", "for", "in", "if", "else", "return",
                                    "weight", "cache", "layer", "prefix", "optional", "fallback",
                                    "init", "frozen", "true", "false"};
         for (const char* kw : kKeywords) {
             items.push_back({{"label", kw}, {"kind", 14}}); // Keyword
         }
         for (const auto& op : llmoo::oom::oom_builtin_op_docs()) {
+            items.push_back({
+                {"label",            op.name},
+                {"kind",             3},
+                {"detail",           op.signature},
+                {"documentation",    op.summary},
+                {"insertText",       op.snippet},
+                {"insertTextFormat", 2},
+            });
+        }
+        for (const auto& op : doc.tc.imported_op_docs) {
             items.push_back({
                 {"label",            op.name},
                 {"kind",             3},
@@ -533,22 +595,26 @@ private:
             --start_id;
         }
         std::string callee = ln.substr(static_cast<size_t>(start_id), static_cast<size_t>(end_id - start_id));
-        for (const auto& doc : llmoo::oom::oom_builtin_op_docs()) {
-            if (doc.name == callee) {
-                json p_arr = json::array();
-                for (const auto& p : doc.params) {
-                    p_arr.push_back({{"label", p}});
-                }
-                return {
-                    {"signatures", {{
-                        {"label",         doc.signature},
-                        {"documentation", doc.summary},
-                        {"parameters",    p_arr},
-                    }}},
-                    {"activeSignature", 0},
-                    {"activeParameter", std::min(commas, std::max(0, static_cast<int>(doc.params.size()) - 1))},
-                };
+        auto make_sig_resp = [&](const llmoo::oom::BuiltinOpDoc& doc) -> json {
+            json p_arr = json::array();
+            for (const auto& p : doc.params) {
+                p_arr.push_back({{"label", p}});
             }
+            return {
+                {"signatures", {{
+                    {"label",         doc.signature},
+                    {"documentation", doc.summary},
+                    {"parameters",    p_arr},
+                }}},
+                {"activeSignature", 0},
+                {"activeParameter", std::min(commas, std::max(0, static_cast<int>(doc.params.size()) - 1))},
+            };
+        };
+        for (const auto& doc : llmoo::oom::oom_builtin_op_docs()) {
+            if (doc.name == callee) return make_sig_resp(doc);
+        }
+        for (const auto& doc : it->second.tc.imported_op_docs) {
+            if (doc.name == callee) return make_sig_resp(doc);
         }
         return nullptr;
     }
@@ -569,6 +635,14 @@ private:
         if (it == docs_.end()) return nullptr;
         const int line = params["position"].value("line", 0);
         const int col  = params["position"].value("character", 0);
+        for (const auto& link : it->second.tc.import_links) {
+            if (link.span.contains(line, col) && !link.target_path.empty()) {
+                return {
+                    {"uri",   file_path_to_uri(link.target_path)},
+                    {"range", span_to_range({0, 0, 0, 0})},
+                };
+            }
+        }
         auto sym_idx = find_symbol_at(it->second, line, col);
         if (!sym_idx.has_value()) return nullptr;
         return {

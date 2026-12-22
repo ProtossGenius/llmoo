@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -206,5 +207,66 @@ TEST(OomLspTest, InitializeDiagnosticsHoverInlayHintsCompletionAndDefinition) {
     std::string msg = err_notif["params"]["diagnostics"][0]["message"].get<std::string>();
     EXPECT_NE(msg.find("mismatch"), std::string::npos) << msg;
 
+    // 9. Import resolution, >> completion, hover, and cross-file textDocument/definition
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() / "llmoo_oom_lsp_import_test";
+    fs::create_directories(tmp_dir);
+    const fs::path sub_file  = tmp_dir / "my_ffn.oom";
+    const fs::path main_file = tmp_dir / "main.oom";
+    {
+        std::ofstream ofs(sub_file);
+        ofs << "fn arch(cfg: Config) -> Arch {\n"
+            << "    let d = cfg.int(\"d\", 64);\n"
+            << "    weight w(\"w.weight\"): f32[d, d];\n"
+            << "}\n"
+            << "fn forward(a: Arch, x: f32[B, L, a.d]) -> f32[B, L, a.d] {\n"
+            << "    return x >> linear(a.w) >> add(x);\n"
+            << "}\n";
+    }
+    const std::string import_doc =
+        "import \"my_ffn.oom\" as ffn_op mapping {\"w.weight\": \"blk.0.w.weight\"}\n"
+        "fn arch(cfg: Config) -> Arch {\n"
+        "    let d = cfg.int(\"d\", 64);\n"
+        "    let v = cfg.int(\"v\", 128);\n"
+        "    weight emb(\"emb.weight\"): f32[d, v];\n"
+        "    weight out(\"out.weight\"): f32[d, v];\n"
+        "}\n"
+        "fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.v] {\n"
+        "    let x = tokens >> embedding(a.emb) >> ffn_op();\n"
+        "    return x >> linear(a.out);\n"
+        "}\n";
+    const std::string main_uri = "file://" + main_file.string();
+    cli.send({
+        {"jsonrpc", "2.0"}, {"method", "textDocument/didOpen"},
+        {"params", {{"textDocument", {{"uri", main_uri}, {"languageId", "oom"}, {"version", 1}, {"text", import_doc}}}}}
+    });
+    json imp_diag;
+    ASSERT_TRUE(cli.recv(imp_diag));
+    EXPECT_TRUE(imp_diag["params"]["diagnostics"].empty()) << imp_diag.dump();
+
+    // Completion after `>> ` on line 8 col 42 should include `ffn_op`
+    cli.send({
+        {"jsonrpc", "2.0"}, {"id", 7}, {"method", "textDocument/completion"},
+        {"params", {{"textDocument", {{"uri", main_uri}}}, {"position", {{"line", 8}, {"character", 42}}}}}
+    });
+    json imp_comp;
+    ASSERT_TRUE(cli.recv(imp_comp));
+    bool found_ffn_op = false;
+    for (const auto& item : imp_comp["result"]) {
+        if (item["label"] == "ffn_op") found_ffn_op = true;
+    }
+    EXPECT_TRUE(found_ffn_op);
+
+    // Go-to-definition on `"my_ffn.oom"` (line 0, col 10) jumps to sub_file URI
+    cli.send({
+        {"jsonrpc", "2.0"}, {"id", 8}, {"method", "textDocument/definition"},
+        {"params", {{"textDocument", {{"uri", main_uri}}}, {"position", {{"line", 0}, {"character", 10}}}}}
+    });
+    json imp_def;
+    ASSERT_TRUE(cli.recv(imp_def));
+    ASSERT_FALSE(imp_def["result"].is_null());
+    EXPECT_NE(imp_def["result"]["uri"].get<std::string>().find("my_ffn.oom"), std::string::npos) << imp_def.dump();
+
+    fs::remove_all(tmp_dir);
     cli.stop();
 }

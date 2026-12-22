@@ -519,3 +519,221 @@ TEST(OomDslTest, Recent2025To2026ModelArchitecturesCompileCleanly) {
     EXPECT_TRUE(llmoo::ArchRegistry::instance().has_arch("llama4"));
     EXPECT_TRUE(llmoo::ArchRegistry::instance().has_arch("mistral"));
 }
+
+TEST(OomDslTest, ImportSubGraphAllSyntaxFormsMappingAndFusion) {
+    // Register a reusable virtual sub-module representing a linear+relu projection block
+    const std::string kSubBlock = R"oom(
+        fn arch(cfg: Config) -> Arch {
+            let d = cfg.int("d", 8);
+            weight w("proj.weight"): f32[d, d] init(he_normal);
+            weight b("proj.bias"):   f32[d]    init(zeros);
+        }
+        fn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.d] {
+            return x >> linear(a.w, a.b) >> relu() >> add(x);
+        }
+    )oom";
+    llmoo::oom::register_virtual_oom_file("test_proj_block.oom", kSubBlock);
+    llmoo::oom::register_virtual_oom_file("hyphen-block.oom", kSubBlock);
+
+    // 1. Full syntax with explicit `as` + `mapping` (multi-instance reuse of the same .oom!),
+    //    plus omitted `mapping` (`import ... as ...`), plus omitted `as` & `mapping` (`import ...`).
+    const std::string kParentOom = R"oom(
+        @arch("import_combo_demo")
+        import "test_proj_block.oom" as stage1 mapping {
+            "proj.weight": "s1.weight",
+            "proj.bias":   "s1.bias"
+        }
+        import "hyphen-block.oom" as stage2 mapping {
+            "proj.weight": "s2.weight",
+            "proj.bias":   "s2.bias"
+        };
+        import "test_proj_block.oom"
+
+        fn arch(cfg: Config) -> Arch {
+            let d   = cfg.int("d", 8);
+            let out = cfg.int("out", 4);
+            weight head("head.weight"): f32[d, out] init(xavier_uniform);
+        }
+
+        fn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.out] {
+            let mut h = x >> stage1();
+            h = h >> stage2();
+            h = h >> test_proj_block();
+            return h >> linear(a.head);
+        }
+    )oom";
+
+    llmoo::ModelConfig cfg;
+    cfg.arch = "import_combo_demo";
+    cfg.set("d", 8);
+    cfg.set("out", 4);
+
+    // Verify ParamSpec auto-collection from imported sub-modules (no weight duplication in parent!)
+    std::vector<llmoo::ParamSpec> specs;
+    std::string err;
+    ASSERT_TRUE(llmoo::oom::extract_oom_param_specs(kParentOom, cfg, specs, &err)) << err;
+    std::vector<std::string> spec_names;
+    for (const auto& s : specs) spec_names.push_back(s.name);
+    auto has_name = [&](const std::string& n) {
+        return std::find(spec_names.begin(), spec_names.end(), n) != spec_names.end();
+    };
+    EXPECT_TRUE(has_name("head.weight"));
+    EXPECT_TRUE(has_name("s1.weight"));
+    EXPECT_TRUE(has_name("s1.bias"));
+    EXPECT_TRUE(has_name("s2.weight"));
+    EXPECT_TRUE(has_name("s2.bias"));
+    EXPECT_TRUE(has_name("proj.weight"));
+    EXPECT_TRUE(has_name("proj.bias"));
+
+    // Verify lowered IR contains remapped weights and in-place residual promotion
+    llmoo::ModelIR ir;
+    ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(kParentOom, cfg, {}, ir, &err)) << err;
+    bool found_s1 = false, found_s2 = false, found_default = false, found_res_add = false;
+    for (const auto& op : ir.ops) {
+        if (op.op == llmoo::OpType::LINEAR && op.weight == "s1.weight" && op.bias == "s1.bias") found_s1 = true;
+        if (op.op == llmoo::OpType::LINEAR && op.weight == "s2.weight" && op.bias == "s2.bias") found_s2 = true;
+        if (op.op == llmoo::OpType::LINEAR && op.weight == "proj.weight" && op.bias == "proj.bias") found_default = true;
+        if (op.op == llmoo::OpType::RESIDUAL_ADD) found_res_add = true;
+    }
+    EXPECT_TRUE(found_s1);
+    EXPECT_TRUE(found_s2);
+    EXPECT_TRUE(found_default);
+    EXPECT_TRUE(found_res_add);
+
+    // End-to-end Model::init_empty + forward_batch on imported .oom architecture!
+    llmoo::ArchRegistry::instance().register_oom_arch("import_combo_demo", kParentOom);
+    llmoo::Model model;
+    ASSERT_TRUE(model.init_empty(cfg, /*seed=*/42));
+    std::vector<float> inp(8, 0.5f), out_logits;
+    ASSERT_TRUE(model.forward_batch(inp, 1, out_logits));
+    ASSERT_EQ(out_logits.size(), 4u);
+    for (float v : out_logits) EXPECT_TRUE(std::isfinite(v));
+
+    // 2. Verify embedded `arch/qwen3.oom` (which uses `import "blocks/swiglu_ffn.oom"`) preserves
+    //    exact cross-boundary FusedGateUpSwiGLU + FusedResidualNorm fusion!
+    {
+        llmoo::ModelConfig qcfg;
+        qcfg.arch = "qwen3";
+        qcfg.set("n_embd", 64); qcfg.set("n_ff", 128); qcfg.set("n_layer", 2);
+        qcfg.set("n_head", 4); qcfg.set("n_head_kv", 2); qcfg.set("head_dim", 16);
+        qcfg.set("n_vocab", 32); qcfg.set("n_ctx", 32);
+
+        llmoo::Model qmodel;
+        ASSERT_TRUE(qmodel.init_empty(qcfg, /*seed=*/7));
+        std::vector<float> qlogits;
+        ASSERT_TRUE(qmodel.forward_tokens({1, 2, 3}, 0, qlogits));
+        ASSERT_EQ(qlogits.size(), 32u);
+
+        llmoo::ModelIR qir;
+        llmoo::TensorShapeMap qsh;
+        std::vector<llmoo::ParamSpec> qspecs;
+        ASSERT_TRUE(llmoo::ArchRegistry::instance().extract_param_specs("qwen3", qcfg, qspecs, &err)) << err;
+        for (const auto& ps : qspecs) qsh[ps.name] = {ps.shape, ps.dtype};
+        ASSERT_TRUE(llmoo::ArchRegistry::instance().build("qwen3", qcfg, qsh, qir));
+        llmoo::CompiledIR qcomp;
+        llmoo::TargetCapabilities caps;
+        caps.target_name         = "test_gpu";
+        caps.fuse_gate_up_swiglu = true;
+        caps.fuse_residual_norm  = true;
+        ASSERT_TRUE(llmoo::compile_ir(qir, qcfg, qsh, caps, qcomp, &err)) << err;
+        int fused_swiglu = 0, fused_res_norm = 0;
+        for (const auto& step : qcomp.exec_plan) {
+            if (step.kind == llmoo::FusedStepKind::FusedGateUpSwiGLU) ++fused_swiglu;
+            if (step.kind == llmoo::FusedStepKind::FusedResidualNorm) ++fused_res_norm;
+        }
+        EXPECT_EQ(fused_swiglu, 2);   // Both layers fused inside imported `swiglu_ffn`!
+        EXPECT_GE(fused_res_norm, 3); // Cross-boundary ResidualAdd + RMSNorm fusion preserved!
+    }
+
+    // 3. Verify layer-loop `{l}` mapping template expansion
+    {
+        const std::string kLoopMapOom = R"oom(
+            import "blocks/swiglu_ffn.oom" as my_ffn mapping {
+                "ffn_norm.weight": "layers.{l}.norm.weight",
+                "ffn_gate.weight": "layers.{l}.gate.weight",
+                "ffn_up.weight":   "layers.{l}.up.weight",
+                "ffn_down.weight": "layers.{l}.down.weight"
+            }
+            fn arch(cfg: Config) -> Arch {
+                let n_embd = cfg.int("n_embd", 16);
+                let n_ff   = cfg.int("n_ff", 32);
+                let n_layer = cfg.int("n_layer", 2);
+                weight emb("emb.weight"): f32[n_embd, 16];
+                weight head("head.weight"): f32[n_embd, 16];
+            }
+            fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, 16] {
+                let mut x = tokens >> embedding(a.emb);
+                for l in 0..a.n_layer {
+                    x = x >> my_ffn();
+                }
+                return x >> linear(a.head);
+            }
+        )oom";
+        llmoo::ModelConfig lcfg;
+        lcfg.set("n_embd", 16); lcfg.set("n_ff", 32); lcfg.set("n_layer", 2);
+        llmoo::ModelIR lir;
+        ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(kLoopMapOom, lcfg, {}, lir, &err)) << err;
+        bool saw_l0 = false, saw_l1 = false;
+        for (const auto& op : lir.ops) {
+            if (op.weight == "layers.0.gate.weight") saw_l0 = true;
+            if (op.weight == "layers.1.gate.weight") saw_l1 = true;
+        }
+        EXPECT_TRUE(saw_l0);
+        EXPECT_TRUE(saw_l1);
+    }
+
+    // 4. Reject invalid filename stems when `as` is omitted
+    {
+        llmoo::oom::OomModule mod;
+        std::vector<llmoo::oom::Diagnostic> diags;
+        const std::string bad_hyphen = R"oom(
+            import "hyphen-block.oom"
+            fn arch(cfg: Config) -> Arch { let d = cfg.int("d", 8); }
+            fn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.d] { return x; }
+        )oom";
+        EXPECT_FALSE(llmoo::oom::parse_oom(bad_hyphen, mod, diags));
+        ASSERT_FALSE(diags.empty());
+        EXPECT_NE(diags[0].message.find("not a valid .oom identifier"), std::string::npos) << diags[0].message;
+
+        diags.clear();
+        const std::string bad_digit = R"oom(
+            import "2layer.oom"
+            fn arch(cfg: Config) -> Arch { let d = cfg.int("d", 8); }
+            fn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.d] { return x; }
+        )oom";
+        EXPECT_FALSE(llmoo::oom::parse_oom(bad_digit, mod, diags));
+        ASSERT_FALSE(diags.empty());
+        EXPECT_NE(diags[0].message.find("specify 'as <alias>'"), std::string::npos) << diags[0].message;
+    }
+
+    // 5. Reject circular imports cleanly
+    {
+        llmoo::oom::register_virtual_oom_file("cyc_a.oom", R"oom(
+            import "cyc_b.oom"
+            fn arch(cfg: Config) -> Arch { let d = cfg.int("d", 8); }
+            fn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.d] { return x >> cyc_b(); }
+        )oom");
+        llmoo::oom::register_virtual_oom_file("cyc_b.oom", R"oom(
+            import "cyc_a.oom"
+            fn arch(cfg: Config) -> Arch { let d = cfg.int("d", 8); }
+            fn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.d] { return x >> cyc_a(); }
+        )oom");
+        llmoo::oom::OomModule mod;
+        std::vector<llmoo::oom::Diagnostic> pdiags;
+        ASSERT_TRUE(llmoo::oom::parse_oom(R"oom(
+            import "cyc_a.oom"
+            fn arch(cfg: Config) -> Arch { let d = cfg.int("d", 8); }
+            fn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.d] { return x >> cyc_a(); }
+        )oom", mod, pdiags));
+        auto tc = llmoo::oom::typecheck_oom(mod);
+        EXPECT_FALSE(tc.ok);
+        std::string all;
+        for (const auto& d : tc.diagnostics) all += d.message + "\n";
+        EXPECT_NE(all.find("Circular import"), std::string::npos) << all;
+        llmoo::oom::unregister_virtual_oom_file("cyc_a.oom");
+        llmoo::oom::unregister_virtual_oom_file("cyc_b.oom");
+    }
+
+    llmoo::oom::unregister_virtual_oom_file("test_proj_block.oom");
+    llmoo::oom::unregister_virtual_oom_file("hyphen-block.oom");
+}
