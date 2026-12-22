@@ -1,0 +1,128 @@
+#pragma once
+
+#include "llmoo/oom/ast.hpp"
+
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace llmoo::oom {
+
+// Symbolic dimension value for static shape checking & automatic inference
+struct SymDim {
+    bool                    is_unknown = true;
+    std::optional<int64_t>  concrete;
+    std::string             expr_str; // normalized symbolic expression (e.g. "a.n_embd", "B", "L", "a.n_head * a.head_dim")
+
+    static SymDim unknown() { return SymDim{true, std::nullopt, "_"}; }
+    static SymDim constant(int64_t v) { return SymDim{false, v, std::to_string(v)}; }
+    static SymDim symbol(std::string s) { return SymDim{false, std::nullopt, std::move(s)}; }
+
+    std::string to_string() const {
+        if (is_unknown) return "_";
+        if (concrete.has_value()) return std::to_string(*concrete);
+        return expr_str.empty() ? "_" : expr_str;
+    }
+};
+
+struct OomType {
+    enum class Kind : uint8_t {
+        Unknown,
+        Error,
+        Int,
+        Float,
+        Bool,
+        String,
+        IntList,
+        StrList,
+        Config,
+        Arch,
+        LayerRef,
+        Weight,
+        Prefix,
+        Cache,
+        Tensor,
+        Tuple,
+    };
+
+    Kind                 kind = Kind::Unknown;
+    DType                dtype = DType::F32;
+    CacheMode            cache_mode = CacheMode::Append;
+    std::vector<SymDim>  dims;
+    std::vector<OomType> tuple_elems;
+    std::string          ref_name; // layer name / weight name / cache name
+
+    static OomType scalar(Kind k) { OomType t; t.kind = k; return t; }
+    static OomType tensor(DType dt, std::vector<SymDim> d) {
+        OomType t;
+        t.kind  = Kind::Tensor;
+        t.dtype = dt;
+        t.dims  = std::move(d);
+        return t;
+    }
+
+    std::string to_string() const;
+};
+
+struct SymbolInfo {
+    enum class Kind : uint8_t {
+        Function,
+        Param,
+        Variable,
+        Weight,
+        Prefix,
+        Cache,
+        Layer,
+        LoopVar,
+    };
+    std::string name;
+    std::string container; // "arch", "forward", or layer name
+    Kind        kind = Kind::Variable;
+    OomType     type;
+    std::string detail;
+    SourceSpan  def_span;
+};
+
+struct ReferenceInfo {
+    SourceSpan span;
+    size_t     symbol_idx = 0; // index into TypeCheckResult::symbols
+};
+
+struct HoverEntry {
+    SourceSpan  span;
+    std::string markdown;
+};
+
+struct InlayHintEntry {
+    int         line = 0;
+    int         col  = 0;
+    std::string label; // e.g. ": f32[B, L, a.n_embd]"
+};
+
+struct BuiltinOpDoc {
+    std::string name;
+    std::string signature;
+    std::string summary;
+    std::string snippet;
+    std::vector<std::string> params;
+};
+
+struct TypeCheckResult {
+    bool                                                     ok = false;
+    std::vector<Diagnostic>                                  diagnostics;
+    std::vector<SymbolInfo>                                  symbols;
+    std::vector<ReferenceInfo>                               references;
+    std::vector<HoverEntry>                                  hovers;
+    std::vector<InlayHintEntry>                              inlay_hints;
+    std::unordered_map<std::string, SymbolInfo>              arch_members;
+    std::unordered_map<std::string, std::vector<SymbolInfo>> layer_members;
+};
+
+// Static strong type + symbolic shape inference & diagnostics (works without concrete weights, shared by LSP & compiler)
+TypeCheckResult typecheck_oom(const OomModule& mod);
+
+// Built-in operator documentation table (used by typechecker + oom-lsp completion/hover/signatureHelp)
+const std::vector<BuiltinOpDoc>& oom_builtin_op_docs();
+
+} // namespace llmoo::oom

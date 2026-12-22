@@ -106,6 +106,23 @@ else()
 endif()
 
 # ----------------------------------------------------------------------------
+# 1b. 独立 `.oom` 强类型 DSL 编译器前端库（可被 llmoo 核心库与 oom-lsp 共享）
+# ----------------------------------------------------------------------------
+add_library(llmoo_oom STATIC
+    src/oom/lexer.cpp
+    src/oom/parser.cpp
+    src/oom/typechecker.cpp
+    src/oom/compiler.cpp
+)
+add_library(llmoo::oom ALIAS llmoo_oom)
+target_include_directories(llmoo_oom
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+target_compile_features(llmoo_oom PUBLIC cxx_std_20)
+target_link_libraries(llmoo_oom PUBLIC nlohmann_json::nlohmann_json)
+
+# ----------------------------------------------------------------------------
 # 2. 核心库 llmoo（现代 CMake target + 别名 llmoo::llmoo）
 # ----------------------------------------------------------------------------
 add_library(llmoo STATIC
@@ -136,7 +153,7 @@ target_include_directories(llmoo
 
 target_compile_features(llmoo PUBLIC cxx_std_20)
 target_compile_definitions(llmoo PUBLIC ${LLMOO_BACKEND_MACRO})
-target_link_libraries(llmoo PUBLIC nlohmann_json::nlohmann_json)
+target_link_libraries(llmoo PUBLIC llmoo::oom nlohmann_json::nlohmann_json)
 
 if(LLMOO_BACKEND STREQUAL "GGML")
     target_link_libraries(llmoo PUBLIC ggml)
@@ -247,6 +264,7 @@ if(LLMOO_BUILD_TESTS)
     endfunction()
 
     llmoo_add_gtest(test_ir_pass     tests/test_ir_pass.cpp     llmoo::llmoo)
+    llmoo_add_gtest(test_oom_dsl     tests/test_oom_dsl.cpp     llmoo::llmoo)
     llmoo_add_gtest(test_training    tests/test_training.cpp    llmoo::llmoo)
     llmoo_add_gtest(test_regressions tests/test_regressions.cpp llmoo::llmoo)
     llmoo_add_gtest(test_edit_agent  tests/test_edit_agent.cpp  llmoo_edit)

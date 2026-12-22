@@ -1,0 +1,355 @@
+#include "llmoo/llmoo.hpp"
+#include "llmoo/oom/compiler.hpp"
+#include "llmoo/oom/typechecker.hpp"
+#include <gtest/gtest.h>
+#include <string>
+#include <vector>
+
+namespace {
+
+const char* kMnistMlpOom = R"oom(
+@arch("mnist_mlp")
+
+fn arch(cfg: Config) -> Arch {
+    let in_dim  = cfg.int("in_dim", 784);
+    let hidden1 = cfg.int("hidden1", 128);
+    let hidden2 = cfg.int("hidden2", 64);
+    let out_dim = cfg.int("out_dim", 10);
+
+    weight w1("fc1.weight"): f32[in_dim, hidden1]  init(he_normal);
+    weight b1("fc1.bias"):   f32[hidden1]          init(zeros);
+    weight w2("fc2.weight"): f32[hidden1, hidden2] init(he_normal);
+    weight b2("fc2.bias"):   f32[hidden2]          init(zeros);
+    weight w3("fc3.weight"): f32[hidden2, out_dim] init(xavier_uniform);
+    weight b3("fc3.bias"):   f32[out_dim]          init(zeros);
+}
+
+fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] {
+    let h1 = x >> linear(a.w1, a.b1) >> relu();
+    let h2 = h1 >> linear(a.w2, a.b2) >> relu();
+    return h2 >> linear(a.w3, a.b3);
+}
+)oom";
+
+const char* kQwen2Oom = R"oom(
+@arch("qwen2")
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd    = cfg.int("n_embd", 896);
+    let n_ff      = cfg.int("n_ff", 4864);
+    let n_layer   = cfg.int("n_layer", 24);
+    let n_head    = cfg.int("n_head", 14);
+    let n_head_kv = cfg.int("n_head_kv", 2);
+    let head_dim  = cfg.int("head_dim", n_embd / n_head);
+    let q_dim     = n_head * head_dim;
+    let kv_dim    = n_head_kv * head_dim;
+    let n_vocab   = cfg.int("n_vocab", 151936);
+
+    weight token_embd("token_embd.weight"):   f32[n_embd, n_vocab];
+    weight output_norm("output_norm.weight"): f32[n_embd];
+    weight output("output.weight"):           f32[n_embd, n_vocab] fallback(token_embd);
+
+    cache k_cache: Append<f16>[0, kv_dim];
+    cache v_cache: Append<f16>[0, kv_dim];
+
+    layer blk[n_layer]("blk.{l}.") {
+        weight attn_norm("attn_norm.weight"):     f32[n_embd];
+        weight attn_q("attn_q.weight"):           f32[n_embd, q_dim];
+        weight attn_q_b("attn_q.bias"):           f32[q_dim] optional;
+        weight attn_k("attn_k.weight"):           f32[n_embd, kv_dim];
+        weight attn_k_b("attn_k.bias"):           f32[kv_dim] optional;
+        weight attn_v("attn_v.weight"):           f32[n_embd, kv_dim];
+        weight attn_v_b("attn_v.bias"):           f32[kv_dim] optional;
+        weight attn_out("attn_output.weight"):    f32[q_dim, n_embd];
+        weight ffn_norm("ffn_norm.weight"):       f32[n_embd];
+        weight ffn_gate("ffn_gate.weight"):       f32[n_embd, n_ff];
+        weight ffn_up("ffn_up.weight"):           f32[n_embd, n_ff];
+        weight ffn_down("ffn_down.weight"):       f32[n_ff, n_embd];
+    }
+}
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
+    let mut x = tokens >> embedding(a.token_embd);
+
+    for l in 0..a.n_layer {
+        let b = a.blk[l];
+        let h = x >> rmsnorm(b.attn_norm);
+
+        let q = h >> linear(b.attn_q, b.attn_q_b) >> rope_neox();
+        let k = h >> linear(b.attn_k, b.attn_k_b) >> rope_neox() >> cache_append(a.k_cache);
+        let v = h >> linear(b.attn_v, b.attn_v_b) >> cache_append(a.v_cache);
+
+        x = q >> gqa_attention(k, v) >> linear(b.attn_out) >> add(x);
+
+        let fh   = x >> rmsnorm(b.ffn_norm);
+        let gate = fh >> linear(b.ffn_gate);
+        let up   = fh >> linear(b.ffn_up);
+        x = up >> swiglu(gate) >> linear(b.ffn_down) >> add(x);
+    }
+
+    return x >> rmsnorm(a.output_norm) >> linear(a.output);
+}
+)oom";
+
+const char* kSplitAndUninitOom = R"oom(
+@arch("split_demo")
+
+fn arch(cfg: Config) -> Arch {
+    let d       = cfg.int("n_embd", 64);
+    let n_layer = cfg.int("n_layer", 2);
+    let n_vocab = cfg.int("n_vocab", 32);
+
+    weight emb("emb.weight"):   f32[d, n_vocab];
+    weight head("head.weight"): f32[d, n_vocab];
+
+    cache k_swa: Ring<f16>[16, d];
+    cache v_swa: Ring<f16>[16, d];
+    cache k_glo: Append<f16>[0, d];
+    cache v_glo: Append<f16>[0, d];
+
+    layer blk[n_layer]("blk.{l}.") {
+        weight qkv("qkv.weight"): f32[d, 3 * d];
+        weight out("out.weight"): f32[d, d];
+    }
+}
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
+    let mut x = tokens >> embedding(a.emb);
+    let mut last_k: f32[B, _, a.d] = uninit();
+
+    for l in 0..a.n_layer {
+        let b = a.blk[l];
+        let (q, k, v) = x >> linear(b.qkv) >> split(3);
+        let ka = k >> cache_ring(a.k_swa);
+        let va = v >> cache_ring(a.v_swa);
+        last_k = ka;
+        x = q >> gqa_attention(last_k, va, n_head=2, n_head_kv=2, head_dim=32) >> linear(b.out) >> add(x);
+    }
+
+    return x >> linear(a.head);
+}
+)oom";
+
+} // namespace
+
+TEST(OomDslTest, MnistMlpLoweringAndParamSpecExtraction) {
+    llmoo::ModelConfig cfg;
+    cfg.arch = "mnist_mlp";
+    cfg.set("in_dim", 784);
+    cfg.set("hidden1", 128);
+    cfg.set("hidden2", 64);
+    cfg.set("out_dim", 10);
+
+    std::vector<llmoo::ParamSpec> specs;
+    std::string err;
+    ASSERT_TRUE(llmoo::oom::extract_oom_param_specs(kMnistMlpOom, cfg, specs, &err)) << err;
+    ASSERT_EQ(specs.size(), 6u);
+    EXPECT_EQ(specs[0].name, "fc1.weight");
+    EXPECT_EQ(specs[0].shape, (std::vector<int64_t>{784, 128}));
+    EXPECT_EQ(specs[0].init, llmoo::InitType::HeNormal);
+    EXPECT_EQ(specs[1].name, "fc1.bias");
+    EXPECT_EQ(specs[1].init, llmoo::InitType::Zeros);
+    EXPECT_EQ(specs[4].name, "fc3.weight");
+    EXPECT_EQ(specs[4].shape, (std::vector<int64_t>{64, 10}));
+    EXPECT_EQ(specs[4].init, llmoo::InitType::XavierUniform);
+
+    llmoo::ModelIR ir;
+    ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(kMnistMlpOom, cfg, {}, ir, &err)) << err;
+    ASSERT_EQ(ir.ops.size(), 5u);
+    EXPECT_EQ(ir.ops[0].op, llmoo::OpType::LINEAR);
+    EXPECT_EQ(ir.ops[0].in0, "inputs");
+    EXPECT_EQ(ir.ops[0].weight, "fc1.weight");
+    EXPECT_EQ(ir.ops[0].bias, "fc1.bias");
+    EXPECT_EQ(ir.ops[1].op, llmoo::OpType::RELU);
+    EXPECT_EQ(ir.ops[4].op, llmoo::OpType::LINEAR);
+    EXPECT_EQ(ir.ops[4].out, "logits");
+}
+
+TEST(OomDslTest, Qwen2OomCompilesAndFusesIdentically) {
+    llmoo::ModelConfig cfg;
+    cfg.arch = "qwen2";
+    cfg.set("n_embd", 896);
+    cfg.set("n_ff", 4864);
+    cfg.set("n_layer", 4);
+    cfg.set("n_head", 14);
+    cfg.set("n_head_kv", 2);
+    cfg.set("n_vocab", 151936);
+    cfg.set("n_ctx", 512);
+
+    llmoo::TensorShapeMap shapes;
+    shapes["token_embd.weight"]  = {{896, 151936}};
+    shapes["output_norm.weight"] = {{896}};
+    // Intentionally omit output.weight to test fallback(token_embd)!
+    for (int l = 0; l < 4; ++l) {
+        auto L = [&](const char* s) { return llmoo::GraphBuilder::layer_name(l, s); };
+        shapes[L("attn_norm.weight")]   = {{896}};
+        shapes[L("attn_q.weight")]      = {{896, 896}};
+        shapes[L("attn_k.weight")]      = {{896, 128}};
+        shapes[L("attn_v.weight")]      = {{896, 128}};
+        shapes[L("attn_output.weight")] = {{896, 896}};
+        shapes[L("ffn_norm.weight")]    = {{896}};
+        shapes[L("ffn_gate.weight")]    = {{896, 4864}};
+        shapes[L("ffn_up.weight")]      = {{896, 4864}};
+        shapes[L("ffn_down.weight")]    = {{4864, 896}};
+    }
+
+    llmoo::ModelIR ir;
+    std::string err;
+    ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(kQwen2Oom, cfg, shapes, ir, &err)) << err;
+    EXPECT_EQ(ir.ops.back().weight, "token_embd.weight"); // fallback resolved!
+    EXPECT_EQ(ir.ops.back().out, "logits");
+
+    llmoo::CompiledIR compiled;
+    ASSERT_TRUE(llmoo::compile_ir(ir, cfg, shapes, compiled, &err)) << err;
+    ASSERT_EQ(compiled.caches.size(), 2u);
+    EXPECT_EQ(compiled.find_cache("k_cache")->feature_dim, 128);
+    EXPECT_EQ(compiled.find_cache("k_cache")->n_layers, 4);
+}
+
+TEST(OomDslTest, SplitAndUnusedCachePruning) {
+    llmoo::ModelConfig cfg;
+    cfg.arch = "split_demo";
+    cfg.set("n_embd", 64);
+    cfg.set("n_layer", 2);
+    cfg.set("n_vocab", 32);
+    cfg.set("n_ctx", 64);
+
+    llmoo::TensorShapeMap shapes;
+    shapes["emb.weight"]  = {{64, 32}};
+    shapes["head.weight"] = {{64, 32}};
+    for (int l = 0; l < 2; ++l) {
+        shapes["blk." + std::to_string(l) + ".qkv.weight"] = {{64, 192}};
+        shapes["blk." + std::to_string(l) + ".out.weight"] = {{64, 64}};
+    }
+
+    llmoo::ModelIR ir;
+    std::string err;
+    ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(kSplitAndUninitOom, cfg, shapes, ir, &err)) << err;
+    // Unused k_glo/v_glo caches pruned automatically so compile_ir passes!
+    EXPECT_EQ(ir.cached_vars.size(), 2u);
+
+    llmoo::CompiledIR compiled;
+    ASSERT_TRUE(llmoo::compile_ir(ir, cfg, shapes, compiled, &err)) << err;
+    EXPECT_NE(compiled.find_cache("k_swa"), nullptr);
+    EXPECT_EQ(compiled.find_cache("k_glo"), nullptr);
+}
+
+TEST(OomDslTest, TypeCheckerInlayHintsAndHoverPopulated) {
+    llmoo::oom::OomModule mod;
+    std::vector<llmoo::oom::Diagnostic> pdiags;
+    ASSERT_TRUE(llmoo::oom::parse_oom(kQwen2Oom, mod, pdiags));
+    auto tc = llmoo::oom::typecheck_oom(mod);
+    EXPECT_TRUE(tc.ok);
+    EXPECT_FALSE(tc.symbols.empty());
+    EXPECT_FALSE(tc.references.empty());
+    EXPECT_FALSE(tc.hovers.empty());
+    EXPECT_FALSE(tc.inlay_hints.empty());
+
+    bool found_x_hint = false;
+    for (const auto& ih : tc.inlay_hints) {
+        if (ih.label.find("f32[B, L, n_embd]") != std::string::npos) {
+            found_x_hint = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(found_x_hint);
+}
+
+TEST(OomDslTest, RejectsStaticTypeAndShapeErrors) {
+    auto expect_err = [](const char* src, const std::string& expected_substr) {
+        llmoo::oom::OomModule mod;
+        std::vector<llmoo::oom::Diagnostic> diags;
+        bool parsed = llmoo::oom::parse_oom(src, mod, diags);
+        std::string all;
+        for (const auto& d : diags) all += d.message + "\n";
+        if (parsed) {
+            auto tc = llmoo::oom::typecheck_oom(mod);
+            EXPECT_FALSE(tc.ok) << "Expected type error containing '" << expected_substr << "'";
+            for (const auto& d : tc.diagnostics) all += d.message + "\n";
+        }
+        EXPECT_NE(all.find(expected_substr), std::string::npos) << "Actual diagnostics:\n" << all;
+    };
+
+    // 1. Missing forward return type
+    expect_err(R"oom(
+        fn arch(cfg: Config) -> Arch { weight w("w"): f32[8, 4]; }
+        fn forward(a: Arch, x: f32[B, 8]) { return x >> linear(a.w); }
+    )oom", "output tensor type");
+
+    // 2. Linear input dimension mismatch
+    expect_err(R"oom(
+        fn arch(cfg: Config) -> Arch {
+            let d1 = cfg.int("d1", 8);
+            let d2 = cfg.int("d2", 16);
+            weight w("w"): f32[d2, 4];
+        }
+        fn forward(a: Arch, x: f32[B, a.d1]) -> f32[B, 4] {
+            return x >> linear(a.w);
+        }
+    )oom", "linear() input feature dim mismatch");
+
+    // 3. Add dimension mismatch
+    expect_err(R"oom(
+        fn arch(cfg: Config) -> Arch {
+            weight w("w"): f32[8, 16];
+        }
+        fn forward(a: Arch, x: f32[B, 8]) -> f32[B, 16] {
+            let y = x >> linear(a.w);
+            return y >> add(x);
+        }
+    )oom", "dimension 1 mismatch");
+
+    // 4. Immutable variable reassignment
+    expect_err(R"oom(
+        fn arch(cfg: Config) -> Arch { weight w("w"): f32[8, 8]; }
+        fn forward(a: Arch, x: f32[B, 8]) -> f32[B, 8] {
+            let h = x >> linear(a.w);
+            h = h >> relu();
+            return h;
+        }
+    )oom", "immutable variable");
+
+    // 5. Undeclared weight member
+    expect_err(R"oom(
+        fn arch(cfg: Config) -> Arch { weight w("w"): f32[8, 8]; }
+        fn forward(a: Arch, x: f32[B, 8]) -> f32[B, 8] {
+            return x >> linear(a.missing_w);
+        }
+    )oom", "has no member 'missing_w'");
+
+    // 6. Wrong tuple arity on split(3)
+    expect_err(R"oom(
+        fn arch(cfg: Config) -> Arch { weight w("w"): f32[8, 24]; }
+        fn forward(a: Arch, x: f32[B, 8]) -> f32[B, 8] {
+            let (q, k) = x >> linear(a.w) >> split(3);
+            return q;
+        }
+    )oom", "arity mismatch");
+
+    // 7. Non-integer tensor passed to embedding()
+    expect_err(R"oom(
+        fn arch(cfg: Config) -> Arch { weight emb("e"): f32[16, 32]; }
+        fn forward(a: Arch, x: f32[B, L]) -> f32[B, L, 16] {
+            return x >> embedding(a.emb);
+        }
+    )oom", "integer token tensor");
+
+    // 8. Return tensor shape mismatch
+    expect_err(R"oom(
+        fn arch(cfg: Config) -> Arch { weight w("w"): f32[8, 12]; }
+        fn forward(a: Arch, x: f32[B, 8]) -> f32[B, 4] {
+            return x >> linear(a.w);
+        }
+    )oom", "Return value of 'fn forward'");
+
+    // 9. Cache mode mismatch (Ring cache used with cache_append)
+    expect_err(R"oom(
+        fn arch(cfg: Config) -> Arch {
+            weight emb("e"): f32[8, 16];
+            cache k_ring: Ring<f16>[32, 8];
+        }
+        fn forward(a: Arch, t: i32[B, L]) -> f32[B, _, 8] {
+            return t >> embedding(a.emb) >> cache_append(a.k_ring);
+        }
+    )oom", "declared with mode Ring");
+}

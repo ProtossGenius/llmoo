@@ -1,0 +1,187 @@
+#pragma once
+
+#include "llmoo/core/types.hpp"
+#include "llmoo/ir/ops.hpp"
+#include "llmoo/oom/token.hpp"
+
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace llmoo::oom {
+
+struct Expr;
+struct Stmt;
+using ExprPtr = std::shared_ptr<Expr>;
+using StmtPtr = std::shared_ptr<Stmt>;
+
+struct DimExpr {
+    bool    is_wildcard = false; // `_` (auto-inferred from weight / upstream)
+    ExprPtr expr;                // concrete or symbolic scalar expression
+    ExprPtr default_expr;        // optional `_(default)` fallback for wildcard
+    SourceSpan span;
+};
+
+struct TensorTypeNode {
+    DType                dtype = DType::F32;
+    std::string          dtype_text;
+    std::vector<DimExpr> dims;
+    SourceSpan           span;
+};
+
+struct NamedArg {
+    std::string name; // empty for positional args
+    SourceSpan  name_span;
+    ExprPtr     value;
+};
+
+struct Expr {
+    enum class Kind : uint8_t {
+        IntLit,
+        FloatLit,
+        BoolLit,
+        StringLit,
+        Ident,
+        Member,     // base.field
+        Index,      // base[idx]
+        Unary,      // -x, !x
+        Binary,     // a + b, a == b, ...
+        Ternary,    // cond ? a : b
+        Call,       // fn(args...) or obj.method(args...)
+        Pipe,       // lhs >> rhs_call
+        ListLit,    // [a, b, ...]
+    };
+
+    Kind                    kind = Kind::IntLit;
+    SourceSpan              span;
+    int64_t                 int_val   = 0;
+    double                  float_val = 0.0;
+    bool                    bool_val  = false;
+    std::string             str_val;    // StringLit / Ident / field / op / callee name
+    TokenKind               op        = TokenKind::Eof;
+    ExprPtr                 lhs;
+    ExprPtr                 rhs;
+    ExprPtr                 cond;
+    std::vector<NamedArg>   args;
+    std::vector<ExprPtr>    elements;
+};
+
+struct WeightDecl {
+    std::string              name;
+    SourceSpan               name_span;
+    ExprPtr                  tensor_name_expr;
+    TensorTypeNode           type;
+    bool                     is_optional = false;
+    bool                     is_frozen   = false;
+    std::string              fallback_weight;
+    SourceSpan               fallback_span;
+    InitType                 init_type   = InitType::HeNormal;
+    bool                     has_init    = false;
+    SourceSpan               span;
+};
+
+struct PrefixDecl {
+    std::string name;
+    SourceSpan  name_span;
+    ExprPtr     prefix_expr;
+    SourceSpan  span;
+};
+
+struct CacheDecl {
+    std::string name;
+    SourceSpan  name_span;
+    CacheMode   mode  = CacheMode::Append;
+    DType       dtype = DType::F16;
+    ExprPtr     len_expr;
+    DimExpr     dim_expr;
+    SourceSpan  span;
+};
+
+struct LayerDecl {
+    std::string             name;
+    SourceSpan              name_span;
+    ExprPtr                 count_expr;
+    ExprPtr                 prefix_expr;
+    std::vector<WeightDecl> weights;
+    std::vector<PrefixDecl> prefixes;
+    SourceSpan              span;
+};
+
+struct Stmt {
+    enum class Kind : uint8_t {
+        Let,         // let [mut] name [: Type] = expr;
+        TupleLet,    // let (a, b, ...) = expr;
+        Assign,      // name = expr;
+        For,         // for var in start..end { body }
+        If,          // if cond { then } else { else }
+        Return,      // return expr;
+        ExprStmt,    // expr; (e.g. side-effect op)
+        // Arch-only declarations:
+        Weight,
+        Prefix,
+        Cache,
+        Layer,
+    };
+
+    Kind                           kind = Kind::Let;
+    SourceSpan                     span;
+    std::string                    name;
+    SourceSpan                     name_span;
+    bool                           is_mut = false;
+    std::optional<TensorTypeNode>  type_ann;
+    std::vector<std::string>       tuple_names;
+    std::vector<SourceSpan>        tuple_spans;
+    ExprPtr                        expr;
+    ExprPtr                        range_start;
+    ExprPtr                        range_end;
+    std::vector<StmtPtr>           body;
+    std::vector<StmtPtr>           else_body;
+    WeightDecl                     weight_decl;
+    PrefixDecl                     prefix_decl;
+    CacheDecl                      cache_decl;
+    LayerDecl                      layer_decl;
+};
+
+struct ForwardParam {
+    std::string                   name;
+    SourceSpan                    name_span;
+    bool                          is_arch = false;
+    std::optional<TensorTypeNode> tensor_type;
+    SourceSpan                    span;
+};
+
+struct ArchFn {
+    bool                 present = false;
+    std::string          cfg_param = "cfg";
+    SourceSpan           cfg_param_span;
+    SourceSpan           name_span;
+    SourceSpan           span;
+    std::vector<StmtPtr> body;
+};
+
+struct ForwardFn {
+    bool                      present = false;
+    SourceSpan                name_span;
+    SourceSpan                span;
+    std::vector<ForwardParam> params;
+    TensorTypeNode            return_type;
+    bool                      has_return_type = false;
+    std::vector<StmtPtr>      body;
+};
+
+struct OomModule {
+    std::vector<std::string> arch_names;
+    SourceSpan               arch_attr_span;
+    ArchFn                   arch_fn;
+    ForwardFn                forward_fn;
+};
+
+// Parse `.oom` source code into AST with rich source spans & diagnostics
+bool parse_oom(const std::string& source, OomModule& out_mod, std::vector<Diagnostic>& out_diags);
+
+// Parse dtype keyword string (`f32`, `f16`, `bf16`, `i32`, `i64`, `q8_0`, `q4_0`, `q4_k`, `q6_k`)
+std::optional<DType> parse_oom_dtype(const std::string& s);
+std::string          oom_dtype_str(DType dt);
+
+} // namespace llmoo::oom

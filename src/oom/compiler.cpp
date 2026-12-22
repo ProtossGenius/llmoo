@@ -1,0 +1,1228 @@
+#include "llmoo/oom/compiler.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <sstream>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace llmoo::oom {
+
+namespace {
+
+std::string format_diagnostics(const std::vector<Diagnostic>& diags) {
+    std::ostringstream oss;
+    for (size_t i = 0; i < diags.size(); ++i) {
+        if (i > 0) oss << "\n";
+        const auto& d = diags[i];
+        oss << (d.severity == Diagnostic::Severity::Error ? "error" : "warning")
+            << ":" << (d.span.line + 1) << ":" << (d.span.col + 1) << ": " << d.message;
+    }
+    return oss.str();
+}
+
+std::string replace_all(std::string s, const std::string& from, const std::string& to) {
+    if (from.empty()) return s;
+    size_t pos = 0;
+    while ((pos = s.find(from, pos)) != std::string::npos) {
+        s.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+    return s;
+}
+
+struct RtVal {
+    enum class Kind : uint8_t {
+        Null,
+        Int,
+        Float,
+        Bool,
+        String,
+        IntList,
+        StrList,
+        Config,
+        Arch,
+        Weight,
+        Prefix,
+        Cache,
+        LayerGroup,
+        LayerInst,
+        Slot,
+        Tuple,
+    };
+
+    Kind                       kind        = Kind::Null;
+    int64_t                    i_val       = 0;
+    double                     f_val       = 0.0;
+    bool                       b_val       = false;
+    std::string                s_val;        // string / tensor_name / prefix / cache_name / slot_name
+    std::vector<int64_t>       ilist;
+    std::vector<std::string>   slist;
+    // Weight metadata
+    bool                       is_optional = false;
+    std::string                fallback_tensor_name;
+    // Cache metadata
+    CacheMode                  cache_mode  = CacheMode::Append;
+    DType                      cache_dtype = DType::F16;
+    int                        cache_len   = 0;
+    // Layer metadata
+    const LayerDecl*           layer_decl  = nullptr;
+    int                        layer_idx   = -1;
+    std::string                layer_prefix;
+    // Tuple slots
+    std::vector<RtVal>         tuple_vals;
+
+    static RtVal make_int(int64_t v)     { RtVal r; r.kind = Kind::Int; r.i_val = v; return r; }
+    static RtVal make_float(double v)    { RtVal r; r.kind = Kind::Float; r.f_val = v; return r; }
+    static RtVal make_bool(bool v)       { RtVal r; r.kind = Kind::Bool; r.b_val = v; return r; }
+    static RtVal make_str(std::string v) { RtVal r; r.kind = Kind::String; r.s_val = std::move(v); return r; }
+    static RtVal make_slot(std::string s){ RtVal r; r.kind = Kind::Slot; r.s_val = std::move(s); return r; }
+
+    double as_double() const {
+        if (kind == Kind::Float) return f_val;
+        if (kind == Kind::Int)   return static_cast<double>(i_val);
+        return 0.0;
+    }
+
+    int64_t as_int() const {
+        if (kind == Kind::Int)   return i_val;
+        if (kind == Kind::Float) return static_cast<int64_t>(f_val);
+        if (kind == Kind::Bool)  return b_val ? 1 : 0;
+        return 0;
+    }
+};
+
+class OomEvaluator {
+public:
+    OomEvaluator(const OomModule& mod, const ModelConfig& cfg, const TensorShapeMap& shapes)
+        : mod_(mod), cfg_(cfg), shapes_(shapes),
+          builder_(cfg.arch.empty()
+                       ? (mod.arch_names.empty() ? "oom_model" : mod.arch_names.front())
+                       : cfg.arch) {}
+
+    bool eval_arch(std::vector<ParamSpec>* out_param_specs, std::string& err) {
+        push_scope();
+        RtVal cfg_v;
+        cfg_v.kind = RtVal::Kind::Config;
+        set_var(mod_.arch_fn.cfg_param, cfg_v);
+
+        // Pass 1: evaluate let, weight, prefix, cache, layer
+        std::vector<const WeightDecl*> top_weights;
+        for (const auto& st : mod_.arch_fn.body) {
+            if (!st) continue;
+            switch (st->kind) {
+                case Stmt::Kind::Let: {
+                    RtVal v = eval_expr(st->expr, err);
+                    if (!err.empty()) return false;
+                    set_var(st->name, v);
+                    arch_members_[st->name] = v;
+                    break;
+                }
+                case Stmt::Kind::Weight: {
+                    const auto& wd = st->weight_decl;
+                    RtVal tn = eval_expr(wd.tensor_name_expr, err);
+                    if (!err.empty()) return false;
+                    RtVal wv;
+                    wv.kind        = RtVal::Kind::Weight;
+                    wv.s_val       = tn.s_val;
+                    wv.is_optional = wd.is_optional;
+                    set_var(wd.name, wv);
+                    arch_members_[wd.name] = wv;
+                    top_weights.push_back(&wd);
+                    break;
+                }
+                case Stmt::Kind::Prefix: {
+                    const auto& pd = st->prefix_decl;
+                    RtVal pv = eval_expr(pd.prefix_expr, err);
+                    if (!err.empty()) return false;
+                    RtVal r;
+                    r.kind  = RtVal::Kind::Prefix;
+                    r.s_val = pv.s_val;
+                    set_var(pd.name, r);
+                    arch_members_[pd.name] = r;
+                    break;
+                }
+                case Stmt::Kind::Cache: {
+                    const auto& cd = st->cache_decl;
+                    RtVal lv = eval_expr(cd.len_expr, err);
+                    if (!err.empty()) return false;
+                    RtVal cv;
+                    cv.kind        = RtVal::Kind::Cache;
+                    cv.s_val       = cd.name;
+                    cv.cache_mode  = cd.mode;
+                    cv.cache_dtype = cd.dtype;
+                    cv.cache_len   = static_cast<int>(lv.as_int());
+                    set_var(cd.name, cv);
+                    arch_members_[cd.name] = cv;
+                    declared_caches_.push_back(CachedVarDecl{cd.name, cv.cache_len, cd.dtype});
+                    break;
+                }
+                case Stmt::Kind::Layer: {
+                    const auto& ld = st->layer_decl;
+                    RtVal cnt_v = eval_expr(ld.count_expr, err);
+                    RtVal pfx_v = eval_expr(ld.prefix_expr, err);
+                    if (!err.empty()) return false;
+                    RtVal lg;
+                    lg.kind         = RtVal::Kind::LayerGroup;
+                    lg.layer_decl   = &ld;
+                    lg.i_val        = cnt_v.as_int();
+                    lg.layer_prefix = pfx_v.s_val;
+                    set_var(ld.name, lg);
+                    arch_members_[ld.name] = lg;
+                    layer_groups_.push_back({&ld, static_cast<int>(cnt_v.as_int()), pfx_v.s_val});
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+
+        // Resolve fallback tensor names for top-level weights
+        for (const WeightDecl* wd : top_weights) {
+            if (!wd->fallback_weight.empty()) {
+                auto fit = arch_members_.find(wd->fallback_weight);
+                if (fit != arch_members_.end() && fit->second.kind == RtVal::Kind::Weight) {
+                    arch_members_[wd->name].fallback_tensor_name = fit->second.s_val;
+                    if (auto* v = lookup_var(wd->name)) {
+                        v->fallback_tensor_name = fit->second.s_val;
+                    }
+                }
+            }
+        }
+
+        // Optional ParamSpec extraction (for init_empty / training)
+        if (out_param_specs) {
+            out_param_specs->clear();
+            auto emit_weight_spec = [&](const WeightDecl& wd, const std::string& resolved_name) -> bool {
+                std::vector<int64_t> dims;
+                for (const auto& de : wd.type.dims) {
+                    int64_t d = 0;
+                    if (de.is_wildcard) {
+                        if (de.default_expr) {
+                            RtVal dv = eval_expr(de.default_expr, err);
+                            if (!err.empty()) return false;
+                            d = dv.as_int();
+                        }
+                    } else if (de.expr) {
+                        RtVal dv = eval_expr(de.expr, err);
+                        if (!err.empty()) return false;
+                        d = dv.as_int();
+                    }
+                    if (d <= 0) {
+                        if (wd.is_optional) return true; // skip unconfigured optional weight
+                        err = "Cannot resolve positive dimension for weight '" + resolved_name + "'";
+                        return false;
+                    }
+                    dims.push_back(d);
+                }
+                ParamSpec ps;
+                ps.name      = resolved_name;
+                ps.shape     = std::move(dims);
+                ps.dtype     = wd.type.dtype;
+                ps.init      = wd.has_init ? wd.init_type : InitType::HeNormal;
+                ps.trainable = !wd.is_frozen;
+                out_param_specs->push_back(std::move(ps));
+                return true;
+            };
+
+            for (const WeightDecl* wd : top_weights) {
+                if (!emit_weight_spec(*wd, arch_members_[wd->name].s_val)) return false;
+            }
+            for (const auto& lg : layer_groups_) {
+                for (int l = 0; l < lg.count; ++l) {
+                    const std::string pfx = replace_all(lg.prefix_pat, "{l}", std::to_string(l));
+                    for (const auto& wd : lg.decl->weights) {
+                        RtVal tn = eval_expr(wd.tensor_name_expr, err);
+                        if (!err.empty()) return false;
+                        if (!emit_weight_spec(wd, pfx + tn.s_val)) return false;
+                    }
+                }
+            }
+        }
+
+        pop_scope();
+        return true;
+    }
+
+    bool eval_forward(ModelIR& out_ir, std::string& err) {
+        push_scope();
+        bool bound_primary_input = false;
+        for (const auto& p : mod_.forward_fn.params) {
+            if (p.is_arch) {
+                RtVal av;
+                av.kind = RtVal::Kind::Arch;
+                set_var(p.name, av);
+            } else {
+                std::string slot_name = p.name;
+                if (!bound_primary_input && p.tensor_type.has_value()) {
+                    bound_primary_input = true;
+                    const DType dt = p.tensor_type->dtype;
+                    slot_name = (dt == DType::I32 || dt == DType::I64) ? "tokens" : "inputs";
+                }
+                set_var(p.name, RtVal::make_slot(slot_name));
+            }
+        }
+
+        returned_ = false;
+        for (const auto& st : mod_.forward_fn.body) {
+            if (!eval_fwd_stmt(st, err)) return false;
+            if (returned_) break;
+        }
+        pop_scope();
+
+        // Filter declared caches to only those actually referenced by emitted ops
+        std::unordered_set<std::string> used_caches;
+        for (const auto& op : builder_.ir.ops) {
+            if (op.op == OpType::CACHE_APPEND || op.op == OpType::CACHE_RING || op.op == OpType::CACHE_SET) {
+                if (!op.weight.empty()) used_caches.insert(op.weight);
+            }
+            for (const auto& cr : op.cache_refs) {
+                if (!cr.empty()) used_caches.insert(cr);
+            }
+        }
+        builder_.ir.cached_vars.clear();
+        for (const auto& cd : declared_caches_) {
+            if (used_caches.count(cd.name)) {
+                builder_.ir.cached_vars.push_back(cd);
+            }
+        }
+
+        out_ir = builder_.build();
+        return true;
+    }
+
+private:
+    struct LayerGroupMeta {
+        const LayerDecl* decl = nullptr;
+        int              count = 0;
+        std::string      prefix_pat;
+    };
+
+    void push_scope() { scopes_.emplace_back(); }
+    void pop_scope()  { if (!scopes_.empty()) scopes_.pop_back(); }
+
+    void set_var(const std::string& name, RtVal val) {
+        if (scopes_.empty()) push_scope();
+        scopes_.back()[name] = std::move(val);
+    }
+
+    RtVal* lookup_var(const std::string& name) {
+        for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
+            auto f = it->find(name);
+            if (f != it->end()) return &f->second;
+        }
+        return nullptr;
+    }
+
+    int count_slot_refs(const std::string& slot) const {
+        if (slot.empty()) return 0;
+        int cnt = 0;
+        for (const auto& sc : scopes_) {
+            for (const auto& kv : sc) {
+                if (kv.second.kind == RtVal::Kind::Slot && kv.second.s_val == slot) ++cnt;
+            }
+        }
+        return cnt;
+    }
+
+    std::string resolve_weight_for_op(const RtVal& wv, bool optional_empty_ok) const {
+        if (wv.kind == RtVal::Kind::String) return wv.s_val;
+        if (wv.kind != RtVal::Kind::Weight) return "";
+        if (!shapes_.empty() && shapes_.count(wv.s_val) == 0) {
+            if (!wv.fallback_tensor_name.empty()) return wv.fallback_tensor_name;
+            if (optional_empty_ok && wv.is_optional) return "";
+        }
+        return wv.s_val;
+    }
+
+    bool eval_fwd_stmt(const StmtPtr& st, std::string& err) {
+        if (!st) return true;
+        switch (st->kind) {
+            case Stmt::Kind::Let: {
+                if (st->expr && st->expr->kind == Expr::Kind::Call && st->expr->str_val == "uninit") {
+                    set_var(st->name, RtVal::make_slot(""));
+                    return true;
+                }
+                RtVal v = eval_expr(st->expr, err);
+                if (!err.empty()) return false;
+                set_var(st->name, std::move(v));
+                return true;
+            }
+            case Stmt::Kind::TupleLet: {
+                RtVal v = eval_expr(st->expr, err);
+                if (!err.empty()) return false;
+                if (v.kind != RtVal::Kind::Tuple || v.tuple_vals.size() != st->tuple_names.size()) {
+                    err = "Tuple destructuring mismatch at line " + std::to_string(st->span.line + 1);
+                    return false;
+                }
+                for (size_t i = 0; i < st->tuple_names.size(); ++i) {
+                    set_var(st->tuple_names[i], v.tuple_vals[i]);
+                }
+                return true;
+            }
+            case Stmt::Kind::Assign: {
+                RtVal* existing = lookup_var(st->name);
+                if (!existing) {
+                    err = "Assignment to undeclared variable '" + st->name + "'";
+                    return false;
+                }
+
+                // Detect in-place residual pattern: `x = expr >> add(x);` where `x` is uniquely owned
+                if (existing->kind == RtVal::Kind::Slot && !existing->s_val.empty() &&
+                    existing->s_val != "tokens" && existing->s_val != "inputs" &&
+                    count_slot_refs(existing->s_val) == 1 &&
+                    st->expr && st->expr->kind == Expr::Kind::Pipe &&
+                    st->expr->rhs && st->expr->rhs->kind == Expr::Kind::Call &&
+                    st->expr->rhs->str_val == "add" && st->expr->rhs->args.size() == 1) {
+                    const std::string target_slot = existing->s_val;
+                    RtVal lhs_v = eval_expr(st->expr->lhs, err);
+                    if (!err.empty()) return false;
+                    RtVal arg_v = eval_expr(st->expr->rhs->args[0].value, err);
+                    if (!err.empty()) return false;
+
+                    if (arg_v.kind == RtVal::Kind::Slot && arg_v.s_val == target_slot &&
+                        lhs_v.kind == RtVal::Kind::Slot) {
+                        builder_.emit({OpType::RESIDUAL_ADD, -1, target_slot, lhs_v.s_val, "", target_slot, "", "", "", {}});
+                        return true;
+                    }
+                    if (lhs_v.kind == RtVal::Kind::Slot && lhs_v.s_val == target_slot &&
+                        arg_v.kind == RtVal::Kind::Slot) {
+                        builder_.emit({OpType::RESIDUAL_ADD, -1, target_slot, arg_v.s_val, "", target_slot, "", "", "", {}});
+                        return true;
+                    }
+                    // Fallback: emit EW_ADD into fresh slot
+                    Slot out = builder_.temp_var();
+                    builder_.emit({OpType::EW_ADD, -1, lhs_v.s_val, arg_v.s_val, "", out.name, "", "", "", {}});
+                    *existing = RtVal::make_slot(out.name);
+                    return true;
+                }
+
+                RtVal rhs = eval_expr(st->expr, err);
+                if (!err.empty()) return false;
+                *existing = std::move(rhs);
+                return true;
+            }
+            case Stmt::Kind::For: {
+                RtVal sv = eval_expr(st->range_start, err);
+                RtVal ev = eval_expr(st->range_end, err);
+                if (!err.empty()) return false;
+                const int64_t start = sv.as_int();
+                const int64_t end   = ev.as_int();
+                const int prev_layer = builder_.current_layer;
+                for (int64_t i = start; i < end; ++i) {
+                    builder_.current_layer = static_cast<int>(i);
+                    push_scope();
+                    set_var(st->name, RtVal::make_int(i));
+                    for (const auto& sub : st->body) {
+                        if (!eval_fwd_stmt(sub, err)) {
+                            pop_scope();
+                            builder_.current_layer = prev_layer;
+                            return false;
+                        }
+                        if (returned_) break;
+                    }
+                    pop_scope();
+                    if (returned_) break;
+                }
+                builder_.current_layer = prev_layer;
+                return true;
+            }
+            case Stmt::Kind::If: {
+                RtVal cv = eval_expr(st->expr, err);
+                if (!err.empty()) return false;
+                const auto& branch = cv.b_val ? st->body : st->else_body;
+                push_scope();
+                for (const auto& sub : branch) {
+                    if (!eval_fwd_stmt(sub, err)) {
+                        pop_scope();
+                        return false;
+                    }
+                    if (returned_) break;
+                }
+                pop_scope();
+                return true;
+            }
+            case Stmt::Kind::Return: {
+                RtVal rv = eval_expr(st->expr, err);
+                if (!err.empty()) return false;
+                if (rv.kind != RtVal::Kind::Slot || rv.s_val.empty()) {
+                    err = "Return value of 'fn forward' must be an initialized tensor";
+                    return false;
+                }
+                if (rv.s_val != "logits") {
+                    if (!builder_.ir.ops.empty() &&
+                        builder_.ir.ops.back().out == rv.s_val &&
+                        builder_.ir.ops.back().op != OpType::RESIDUAL_ADD &&
+                        builder_.ir.ops.back().op != OpType::HC_INJECT) {
+                        builder_.ir.ops.back().out = "logits";
+                    } else {
+                        OpNode cp{OpType::SCALE, -1, rv.s_val, "", "", "logits", "", "", "", {}};
+                        cp.attr.scale = 1.0f;
+                        builder_.emit(std::move(cp));
+                    }
+                }
+                returned_ = true;
+                return true;
+            }
+            case Stmt::Kind::ExprStmt: {
+                (void)eval_expr(st->expr, err);
+                return err.empty();
+            }
+            default:
+                return true;
+        }
+    }
+
+    RtVal eval_expr(const ExprPtr& e, std::string& err) {
+        if (!e) return {};
+        switch (e->kind) {
+            case Expr::Kind::IntLit:    return RtVal::make_int(e->int_val);
+            case Expr::Kind::FloatLit:  return RtVal::make_float(e->float_val);
+            case Expr::Kind::BoolLit:   return RtVal::make_bool(e->bool_val);
+            case Expr::Kind::StringLit: return RtVal::make_str(e->str_val);
+            case Expr::Kind::ListLit: {
+                RtVal r;
+                if (!e->elements.empty()) {
+                    RtVal first = eval_expr(e->elements[0], err);
+                    if (!err.empty()) return {};
+                    if (first.kind == RtVal::Kind::String) {
+                        r.kind = RtVal::Kind::StrList;
+                        r.slist.push_back(first.s_val);
+                        for (size_t i = 1; i < e->elements.size(); ++i) {
+                            RtVal el = eval_expr(e->elements[i], err);
+                            if (!err.empty()) return {};
+                            r.slist.push_back(el.s_val);
+                        }
+                    } else {
+                        r.kind = RtVal::Kind::IntList;
+                        r.ilist.push_back(first.as_int());
+                        for (size_t i = 1; i < e->elements.size(); ++i) {
+                            RtVal el = eval_expr(e->elements[i], err);
+                            if (!err.empty()) return {};
+                            r.ilist.push_back(el.as_int());
+                        }
+                    }
+                } else {
+                    r.kind = RtVal::Kind::IntList;
+                }
+                return r;
+            }
+            case Expr::Kind::Ident: {
+                if (auto* v = lookup_var(e->str_val)) return *v;
+                err = "Undefined variable '" + e->str_val + "'";
+                return {};
+            }
+            case Expr::Kind::Member: {
+                RtVal base = eval_expr(e->lhs, err);
+                if (!err.empty()) return {};
+                if (base.kind == RtVal::Kind::Arch) {
+                    auto it = arch_members_.find(e->str_val);
+                    if (it == arch_members_.end()) {
+                        err = "Unknown arch member '" + e->str_val + "'";
+                        return {};
+                    }
+                    return it->second;
+                }
+                if (base.kind == RtVal::Kind::LayerInst && base.layer_decl) {
+                    for (const auto& wd : base.layer_decl->weights) {
+                        if (wd.name == e->str_val) {
+                            RtVal tn = eval_expr(wd.tensor_name_expr, err);
+                            if (!err.empty()) return {};
+                            RtVal wv;
+                            wv.kind        = RtVal::Kind::Weight;
+                            wv.s_val       = base.layer_prefix + tn.s_val;
+                            wv.is_optional = wd.is_optional;
+                            if (!wd.fallback_weight.empty()) {
+                                // Look up fallback in same layer first, then top-level arch
+                                bool found_fb = false;
+                                for (const auto& fb_w : base.layer_decl->weights) {
+                                    if (fb_w.name == wd.fallback_weight) {
+                                        RtVal ftn = eval_expr(fb_w.tensor_name_expr, err);
+                                        if (!err.empty()) return {};
+                                        wv.fallback_tensor_name = base.layer_prefix + ftn.s_val;
+                                        found_fb = true;
+                                        break;
+                                    }
+                                }
+                                if (!found_fb) {
+                                    auto ait = arch_members_.find(wd.fallback_weight);
+                                    if (ait != arch_members_.end() && ait->second.kind == RtVal::Kind::Weight) {
+                                        wv.fallback_tensor_name = ait->second.s_val;
+                                    }
+                                }
+                            }
+                            return wv;
+                        }
+                    }
+                    for (const auto& pd : base.layer_decl->prefixes) {
+                        if (pd.name == e->str_val) {
+                            RtVal pv = eval_expr(pd.prefix_expr, err);
+                            if (!err.empty()) return {};
+                            RtVal r;
+                            r.kind  = RtVal::Kind::Prefix;
+                            r.s_val = base.layer_prefix + pv.s_val;
+                            return r;
+                        }
+                    }
+                    err = "Layer '" + base.layer_decl->name + "' has no member '" + e->str_val + "'";
+                    return {};
+                }
+                err = "Cannot access member '." + e->str_val + "'";
+                return {};
+            }
+            case Expr::Kind::Index: {
+                RtVal base = eval_expr(e->lhs, err);
+                RtVal idx  = eval_expr(e->rhs, err);
+                if (!err.empty()) return {};
+                const int64_t i = idx.as_int();
+                if (base.kind == RtVal::Kind::LayerGroup) {
+                    RtVal li;
+                    li.kind         = RtVal::Kind::LayerInst;
+                    li.layer_decl   = base.layer_decl;
+                    li.layer_idx    = static_cast<int>(i);
+                    li.layer_prefix = replace_all(base.layer_prefix, "{l}", std::to_string(i));
+                    return li;
+                }
+                if (base.kind == RtVal::Kind::IntList) {
+                    if (i < 0 || static_cast<size_t>(i) >= base.ilist.size()) return RtVal::make_int(0);
+                    return RtVal::make_int(base.ilist[static_cast<size_t>(i)]);
+                }
+                if (base.kind == RtVal::Kind::StrList) {
+                    if (i < 0 || static_cast<size_t>(i) >= base.slist.size()) return RtVal::make_str("");
+                    return RtVal::make_str(base.slist[static_cast<size_t>(i)]);
+                }
+                err = "Indexing unsupported value";
+                return {};
+            }
+            case Expr::Kind::Unary: {
+                RtVal sub = eval_expr(e->lhs, err);
+                if (!err.empty()) return {};
+                if (e->op == TokenKind::Bang)  return RtVal::make_bool(!sub.b_val);
+                if (e->op == TokenKind::Minus) {
+                    if (sub.kind == RtVal::Kind::Float) return RtVal::make_float(-sub.f_val);
+                    return RtVal::make_int(-sub.i_val);
+                }
+                return sub;
+            }
+            case Expr::Kind::Binary: {
+                // Short-circuit && and ||
+                if (e->op == TokenKind::AmpAmp) {
+                    RtVal l = eval_expr(e->lhs, err);
+                    if (!err.empty() || !l.b_val) return RtVal::make_bool(false);
+                    RtVal r = eval_expr(e->rhs, err);
+                    return RtVal::make_bool(r.b_val);
+                }
+                if (e->op == TokenKind::BarBar) {
+                    RtVal l = eval_expr(e->lhs, err);
+                    if (!err.empty() || l.b_val) return RtVal::make_bool(true);
+                    RtVal r = eval_expr(e->rhs, err);
+                    return RtVal::make_bool(r.b_val);
+                }
+                RtVal l = eval_expr(e->lhs, err);
+                RtVal r = eval_expr(e->rhs, err);
+                if (!err.empty()) return {};
+                if (e->op == TokenKind::EqEq || e->op == TokenKind::BangEq) {
+                    bool eq = false;
+                    if (l.kind == RtVal::Kind::String && r.kind == RtVal::Kind::String) eq = (l.s_val == r.s_val);
+                    else if (l.kind == RtVal::Kind::Bool && r.kind == RtVal::Kind::Bool) eq = (l.b_val == r.b_val);
+                    else eq = (l.as_double() == r.as_double());
+                    return RtVal::make_bool(e->op == TokenKind::EqEq ? eq : !eq);
+                }
+                if (e->op == TokenKind::Lt)   return RtVal::make_bool(l.as_double() < r.as_double());
+                if (e->op == TokenKind::LtEq) return RtVal::make_bool(l.as_double() <= r.as_double());
+                if (e->op == TokenKind::Gt)   return RtVal::make_bool(l.as_double() > r.as_double());
+                if (e->op == TokenKind::GtEq) return RtVal::make_bool(l.as_double() >= r.as_double());
+                if (e->op == TokenKind::Plus && l.kind == RtVal::Kind::String && r.kind == RtVal::Kind::String) {
+                    return RtVal::make_str(l.s_val + r.s_val);
+                }
+                const bool is_flt = (l.kind == RtVal::Kind::Float || r.kind == RtVal::Kind::Float);
+                if (is_flt) {
+                    double a = l.as_double(), b = r.as_double();
+                    switch (e->op) {
+                        case TokenKind::Plus:  return RtVal::make_float(a + b);
+                        case TokenKind::Minus: return RtVal::make_float(a - b);
+                        case TokenKind::Star:  return RtVal::make_float(a * b);
+                        case TokenKind::Slash: return RtVal::make_float(b != 0.0 ? a / b : 0.0);
+                        default: break;
+                    }
+                } else {
+                    int64_t a = l.as_int(), b = r.as_int();
+                    switch (e->op) {
+                        case TokenKind::Plus:    return RtVal::make_int(a + b);
+                        case TokenKind::Minus:   return RtVal::make_int(a - b);
+                        case TokenKind::Star:    return RtVal::make_int(a * b);
+                        case TokenKind::Slash:   return RtVal::make_int(b != 0 ? a / b : 0);
+                        case TokenKind::Percent: return RtVal::make_int(b != 0 ? a % b : 0);
+                        default: break;
+                    }
+                }
+                return {};
+            }
+            case Expr::Kind::Ternary: {
+                RtVal cv = eval_expr(e->cond, err);
+                if (!err.empty()) return {};
+                return cv.b_val ? eval_expr(e->lhs, err) : eval_expr(e->rhs, err);
+            }
+            case Expr::Kind::Call: {
+                return eval_call(e, err);
+            }
+            case Expr::Kind::Pipe: {
+                RtVal lhs_v = eval_expr(e->lhs, err);
+                if (!err.empty()) return {};
+                return eval_pipe_op(lhs_v, e->rhs, err);
+            }
+        }
+        return {};
+    }
+
+    RtVal eval_call(const ExprPtr& call, std::string& err) {
+        if (call->lhs && call->lhs->kind == Expr::Kind::Member) {
+            RtVal obj = eval_expr(call->lhs->lhs, err);
+            if (!err.empty()) return {};
+            const std::string& m = call->lhs->str_val;
+
+            if (obj.kind == RtVal::Kind::Config) {
+                RtVal key = call->args.empty() ? RtVal::make_str("") : eval_expr(call->args[0].value, err);
+                if (!err.empty()) return {};
+                if (m == "has") return RtVal::make_bool(cfg_.has(key.s_val));
+                if (m == "int") {
+                    int64_t def = (call->args.size() >= 2) ? eval_expr(call->args[1].value, err).as_int() : 0;
+                    int64_t val = cfg_.get_i64(key.s_val, def);
+                    return RtVal::make_int(val);
+                }
+                if (m == "float") {
+                    double def = (call->args.size() >= 2) ? eval_expr(call->args[1].value, err).as_double() : 0.0;
+                    return RtVal::make_float(cfg_.get_double(key.s_val, def));
+                }
+                if (m == "bool") {
+                    bool def = (call->args.size() >= 2) ? eval_expr(call->args[1].value, err).b_val : false;
+                    return RtVal::make_bool(cfg_.get_bool(key.s_val, def));
+                }
+                if (m == "str") {
+                    std::string def = (call->args.size() >= 2) ? eval_expr(call->args[1].value, err).s_val : "";
+                    return RtVal::make_str(cfg_.get_str(key.s_val, def));
+                }
+                if (m == "int_list") {
+                    RtVal r;
+                    r.kind = RtVal::Kind::IntList;
+                    for (int x : cfg_.get_int_vec(key.s_val)) r.ilist.push_back(x);
+                    return r;
+                }
+                if (m == "str_list") {
+                    RtVal r;
+                    r.kind = RtVal::Kind::StrList;
+                    r.slist = cfg_.get_str_vec(key.s_val);
+                    return r;
+                }
+            }
+            if (obj.kind == RtVal::Kind::IntList) {
+                if (m == "len") return RtVal::make_int(static_cast<int64_t>(obj.ilist.size()));
+                if (m == "contains" && !call->args.empty()) {
+                    int64_t needle = eval_expr(call->args[0].value, err).as_int();
+                    return RtVal::make_bool(std::find(obj.ilist.begin(), obj.ilist.end(), needle) != obj.ilist.end());
+                }
+            }
+            if (obj.kind == RtVal::Kind::StrList) {
+                if (m == "len") return RtVal::make_int(static_cast<int64_t>(obj.slist.size()));
+                if (m == "contains" && !call->args.empty()) {
+                    std::string needle = eval_expr(call->args[0].value, err).s_val;
+                    return RtVal::make_bool(std::find(obj.slist.begin(), obj.slist.end(), needle) != obj.slist.end());
+                }
+            }
+            err = "Unsupported method call '." + m + "()'";
+            return {};
+        }
+
+        const std::string& fn = call->str_val;
+        if (fn == "exists" && !call->args.empty()) {
+            RtVal v = eval_expr(call->args[0].value, err);
+            if (!err.empty()) return {};
+            if (v.kind == RtVal::Kind::Slot) return RtVal::make_bool(!v.s_val.empty());
+            if (v.kind == RtVal::Kind::Weight || v.kind == RtVal::Kind::String) {
+                return RtVal::make_bool(shapes_.count(v.s_val) > 0);
+            }
+            if (v.kind == RtVal::Kind::Prefix) {
+                for (const auto& kv : shapes_) {
+                    if (kv.first.rfind(v.s_val, 0) == 0) return RtVal::make_bool(true);
+                }
+                return RtVal::make_bool(false);
+            }
+            return RtVal::make_bool(false);
+        }
+        if (fn == "dim" && call->args.size() >= 2) {
+            RtVal w  = eval_expr(call->args[0].value, err);
+            RtVal ax = eval_expr(call->args[1].value, err);
+            int64_t fb = (call->args.size() >= 3) ? eval_expr(call->args[2].value, err).as_int() : 0;
+            if (!err.empty()) return {};
+            auto it = shapes_.find(w.s_val);
+            if (it == shapes_.end() && !w.fallback_tensor_name.empty()) {
+                it = shapes_.find(w.fallback_tensor_name);
+            }
+            if (it != shapes_.end()) {
+                int64_t idx = ax.as_int();
+                if (idx >= 0 && static_cast<size_t>(idx) < it->second.dims.size()) {
+                    return RtVal::make_int(it->second.dims[static_cast<size_t>(idx)]);
+                }
+            }
+            return RtVal::make_int(fb);
+        }
+        if (fn == "sqrt" && !call->args.empty()) {
+            RtVal v = eval_expr(call->args[0].value, err);
+            return RtVal::make_float(std::sqrt(std::max(0.0, v.as_double())));
+        }
+        if ((fn == "max" || fn == "min") && call->args.size() == 2) {
+            RtVal a = eval_expr(call->args[0].value, err);
+            RtVal b = eval_expr(call->args[1].value, err);
+            if (a.kind == RtVal::Kind::Float || b.kind == RtVal::Kind::Float) {
+                double r = (fn == "max") ? std::max(a.as_double(), b.as_double()) : std::min(a.as_double(), b.as_double());
+                return RtVal::make_float(r);
+            }
+            int64_t r = (fn == "max") ? std::max(a.as_int(), b.as_int()) : std::min(a.as_int(), b.as_int());
+            return RtVal::make_int(r);
+        }
+        if (fn == "float" && !call->args.empty()) {
+            return RtVal::make_float(eval_expr(call->args[0].value, err).as_double());
+        }
+        if (fn == "int" && !call->args.empty()) {
+            return RtVal::make_int(eval_expr(call->args[0].value, err).as_int());
+        }
+        err = "Unknown function call '" + fn + "'";
+        return {};
+    }
+
+    const NamedArg* find_arg(const ExprPtr& call, size_t pos, const std::string& name) const {
+        for (const auto& a : call->args) {
+            if (!a.name.empty() && a.name == name) return &a;
+        }
+        size_t p = 0;
+        for (const auto& a : call->args) {
+            if (a.name.empty()) {
+                if (p == pos) return &a;
+                ++p;
+            }
+        }
+        return nullptr;
+    }
+
+    RtVal eval_pipe_op(const RtVal& lhs, const ExprPtr& call, std::string& err) {
+        if (lhs.kind != RtVal::Kind::Slot || lhs.s_val.empty()) {
+            err = "Pipeline LHS for '" + call->str_val + "' is not an initialized tensor slot";
+            return {};
+        }
+        const std::string& op = call->str_val;
+
+        auto eval_named = [&](size_t pos, const std::string& name, bool& present) -> RtVal {
+            const NamedArg* a = find_arg(call, pos, name);
+            if (!a) { present = false; return {}; }
+            present = true;
+            return eval_expr(a->value, err);
+        };
+
+        auto eval_kw = [&](const std::string& name, bool& present) -> RtVal {
+            for (const auto& a : call->args) {
+                if (a.name == name) {
+                    present = true;
+                    return eval_expr(a.value, err);
+                }
+            }
+            present = false;
+            return {};
+        };
+
+        if (op == "embedding") {
+            bool has_w = false;
+            RtVal wv = eval_named(0, "weight", has_w);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            builder_.emit({OpType::EMBEDDING, -1, lhs.s_val, "", "", out.name,
+                           resolve_weight_for_op(wv, false), "", "", {}});
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "linear") {
+            bool has_w = false, has_b = false;
+            RtVal wv = eval_named(0, "weight", has_w);
+            RtVal bv = eval_named(1, "bias", has_b);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            const std::string wname = resolve_weight_for_op(wv, false);
+            const std::string bname = has_b ? resolve_weight_for_op(bv, true) : "";
+            builder_.emit({OpType::LINEAR, -1, lhs.s_val, "", "", out.name, wname, bname, "", {}});
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "rmsnorm") {
+            bool has_w = false, has_eps = false, has_add1 = false, has_hd = false;
+            RtVal wv = eval_named(0, "weight", has_w);
+            RtVal ev = eval_kw("eps", has_eps);
+            RtVal a1 = eval_kw("add_one", has_add1);
+            RtVal hd = eval_kw("head_dim", has_hd);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::RMS_NORM, -1, lhs.s_val, "", "", out.name,
+                     has_w ? resolve_weight_for_op(wv, true) : "", "", "", {}};
+            if (has_eps)  n.attr.eps            = static_cast<float>(ev.as_double());
+            if (has_add1) n.attr.add_one_weight = a1.b_val;
+            if (has_hd)   n.attr.head_dim       = static_cast<int>(hd.as_int());
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "layernorm") {
+            bool has_w = false, has_b = false, has_eps = false;
+            RtVal wv = eval_named(0, "weight", has_w);
+            RtVal bv = eval_named(1, "bias", has_b);
+            RtVal ev = eval_kw("eps", has_eps);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::LAYER_NORM, -1, lhs.s_val, "", "", out.name,
+                     resolve_weight_for_op(wv, false),
+                     has_b ? resolve_weight_for_op(bv, true) : "", "", {}};
+            if (has_eps) n.attr.eps = static_cast<float>(ev.as_double());
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "rope_neox") {
+            bool has_f = false, has_nh = false, has_hd = false, has_rb = false, has_rf = false;
+            RtVal fv = eval_named(0, "freqs", has_f);
+            RtVal nh = eval_kw("n_head", has_nh);
+            RtVal hd = eval_kw("head_dim", has_hd);
+            RtVal rb = eval_kw("rope_base", has_rb);
+            RtVal rf = eval_kw("rotary_factor", has_rf);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::ROPE_NEOX, -1, lhs.s_val, "", "", out.name,
+                     has_f ? resolve_weight_for_op(fv, true) : "", "", "", {}};
+            if (has_nh) n.attr.n_head      = static_cast<int>(nh.as_int());
+            if (has_hd) n.attr.head_dim    = static_cast<int>(hd.as_int());
+            if (has_rb) n.attr.rope_base   = static_cast<float>(rb.as_double());
+            if (has_rf) n.attr.rope_rotary = static_cast<float>(rf.as_double());
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "cache_append" || op == "cache_ring" || op == "cache_set") {
+            bool has_c = false, has_rl = false;
+            RtVal cv = eval_named(0, "cache", has_c);
+            RtVal rl = eval_named(1, "ring_len", has_rl);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            OpType ot = (op == "cache_append") ? OpType::CACHE_APPEND
+                      : (op == "cache_ring")   ? OpType::CACHE_RING
+                                               : OpType::CACHE_SET;
+            OpNode n{ot, -1, lhs.s_val, "", "", out.name, cv.s_val, "", "", {}};
+            if (ot == OpType::CACHE_RING && has_rl) {
+                n.attr.ring_len = static_cast<int>(rl.as_int());
+            }
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "gqa_attention" || op == "bidir_attention") {
+            bool has_k = false, has_v = false, has_nh = false, has_nkv = false, has_hd = false, has_sc = false, has_rl = false;
+            RtVal kv  = eval_named(0, "k", has_k);
+            RtVal vv  = eval_named(1, "v", has_v);
+            RtVal nh  = eval_kw("n_head", has_nh);
+            RtVal nkv = eval_kw("n_head_kv", has_nkv);
+            RtVal hd  = eval_kw("head_dim", has_hd);
+            RtVal sc  = eval_kw("scale", has_sc);
+            RtVal rl  = eval_kw("ring_len", has_rl);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            OpType ot = (op == "gqa_attention") ? OpType::GQA_ATTENTION : OpType::BIDIR_ATTENTION;
+            OpNode n{ot, -1, lhs.s_val, kv.s_val, vv.s_val, out.name, "", "", "", {}};
+            if (has_nh)  n.attr.n_head    = static_cast<int>(nh.as_int());
+            if (has_nkv) n.attr.n_head_kv = static_cast<int>(nkv.as_int());
+            if (has_hd)  n.attr.head_dim  = static_cast<int>(hd.as_int());
+            if (has_sc)  n.attr.scale     = static_cast<float>(sc.as_double());
+            if (has_rl)  n.attr.ring_len  = static_cast<int>(rl.as_int());
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "cascade_gqa_attention") {
+            bool p0 = false, p1 = false, p2 = false, p3 = false;
+            RtVal pk = eval_named(0, "prefix_k", p0);
+            RtVal pv = eval_named(1, "prefix_v", p1);
+            RtVal sk = eval_named(2, "suffix_k", p2);
+            RtVal sv = eval_named(3, "suffix_v", p3);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            builder_.emit({OpType::CASCADE_GQA_ATTENTION, -1, lhs.s_val, sk.s_val, sv.s_val, out.name,
+                           "", "", "", {pk.s_val, pv.s_val}});
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "swiglu" || op == "geglu") {
+            bool has_g = false;
+            RtVal gv = eval_named(0, "gate", has_g);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            OpType ot = (op == "swiglu") ? OpType::SWIGLU : OpType::GEGLU;
+            builder_.emit({ot, -1, gv.s_val, lhs.s_val, "", out.name, "", "", "", {}});
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "add" || op == "mul") {
+            bool has_o = false;
+            RtVal ov = eval_named(0, "other", has_o);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            OpType ot = (op == "add") ? OpType::EW_ADD : OpType::EW_MUL;
+            builder_.emit({ot, -1, lhs.s_val, ov.s_val, "", out.name, "", "", "", {}});
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "relu" || op == "gelu" || op == "silu") {
+            Slot out = builder_.temp_var();
+            OpType ot = (op == "relu") ? OpType::RELU : (op == "gelu" ? OpType::GELU : OpType::SILU);
+            builder_.emit({ot, -1, lhs.s_val, "", "", out.name, "", "", "", {}});
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "scale") {
+            bool has_f = false;
+            RtVal fv = eval_named(0, "factor", has_f);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::SCALE, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
+            if (fv.kind == RtVal::Kind::Weight || fv.kind == RtVal::Kind::String) {
+                n.weight     = resolve_weight_for_op(fv, false);
+                n.attr.scale = 1.0f;
+            } else {
+                n.attr.scale = static_cast<float>(fv.as_double());
+            }
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "logit_softcap") {
+            bool has_c = false;
+            RtVal cv = eval_named(0, "cap", has_c);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::LOGIT_SOFTCAP, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
+            n.attr.softcap = static_cast<float>(cv.as_double());
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "slice") {
+            bool has_o = false, has_l = false;
+            RtVal ov = eval_named(0, "offset", has_o);
+            RtVal lv = eval_named(1, "len", has_l);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::SLICE, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
+            n.attr.slice_offset = static_cast<int>(ov.as_int());
+            n.attr.slice_len    = static_cast<int>(lv.as_int());
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "slice_qkv" || op == "split") {
+            int n_parts = 3;
+            if (op == "split") {
+                bool has_n = false;
+                RtVal nv = eval_named(0, "n", has_n);
+                if (!err.empty()) return {};
+                n_parts = static_cast<int>(nv.as_int());
+            }
+            if (n_parts == 3) {
+                Slot q = builder_.temp_var();
+                Slot k = builder_.temp_var();
+                Slot v = builder_.temp_var();
+                OpNode n{OpType::SLICE_QKV, -1, lhs.s_val, "", "", q.name, "", v.name, k.name, {}};
+                n.extra_outs = {k.name, v.name};
+                builder_.emit(std::move(n));
+                RtVal tup;
+                tup.kind = RtVal::Kind::Tuple;
+                tup.tuple_vals = {RtVal::make_slot(q.name), RtVal::make_slot(k.name), RtVal::make_slot(v.name)};
+                return tup;
+            }
+            err = "split(n) with n != 3 requires explicit slice(offset, len) until general SPLIT op is lowered";
+            return {};
+        }
+
+        if (op == "spatial_merge") {
+            Slot out = builder_.temp_var();
+            builder_.emit({OpType::SPATIAL_MERGE, -1, lhs.s_val, "", "", out.name, "", "", "", {}});
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "hc_expand") {
+            Slot out = builder_.temp_var();
+            builder_.emit({OpType::HC_EXPAND, -1, lhs.s_val, "", "", out.name, "", "", "", {}});
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "hc_pre_mix") {
+            bool has_p = false;
+            RtVal pv = eval_named(0, "prefix", has_p);
+            if (!err.empty()) return {};
+            Slot mixed = builder_.temp_var();
+            Slot inj_w = builder_.temp_var();
+            builder_.emit({OpType::HC_PRE_MIX, -1, lhs.s_val, "", "", mixed.name, pv.s_val, "", inj_w.name, {}});
+            RtVal tup;
+            tup.kind = RtVal::Kind::Tuple;
+            tup.tuple_vals = {RtVal::make_slot(mixed.name), RtVal::make_slot(inj_w.name)};
+            return tup;
+        }
+
+        if (op == "hc_final_mix") {
+            bool has_p = false;
+            RtVal pv = eval_named(0, "prefix", has_p);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            builder_.emit({OpType::HC_PRE_MIX, -1, lhs.s_val, "", "", out.name, pv.s_val, "", "", {}});
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "hc_inject") {
+            bool h0 = false, h1 = false;
+            RtVal tgt = eval_named(0, "target", h0);
+            RtVal iw  = eval_named(1, "inject_w", h1);
+            if (!err.empty()) return {};
+            builder_.emit({OpType::HC_INJECT, -1, tgt.s_val, lhs.s_val, iw.s_val, tgt.s_val, "", "", "", {}});
+            return RtVal::make_slot(tgt.s_val);
+        }
+
+        if (op == "ple_layer") {
+            bool h0 = false, h1 = false, h2 = false, h3 = false;
+            RtVal pfx = eval_named(0, "prefix", h0);
+            RtVal tok = eval_named(1, "tokens", h1);
+            RtVal c0  = eval_named(2, "tok_hist", h2);
+            RtVal c1  = eval_named(3, "conv_state", h3);
+            if (!err.empty()) return {};
+            builder_.emit({OpType::PLE_LAYER, -1, lhs.s_val, tok.s_val, "", lhs.s_val,
+                           pfx.s_val, "", "", {c0.s_val, c1.s_val}});
+            return RtVal::make_slot(lhs.s_val);
+        }
+
+        if (op == "gated_deltanet") {
+            bool h0 = false, h1 = false, h2 = false;
+            RtVal pfx = eval_named(0, "prefix", h0);
+            RtVal c0  = eval_named(1, "conv_state", h1);
+            RtVal c1  = eval_named(2, "ssm_state", h2);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            builder_.emit({OpType::GATED_DELTANET, -1, lhs.s_val, "", "", out.name,
+                           pfx.s_val, "", "", {c0.s_val, c1.s_val}});
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "qsa_attention") {
+            bool h0 = false, h1 = false, h2 = false, h3 = false;
+            RtVal pfx = eval_named(0, "prefix", h0);
+            RtVal c0  = eval_named(1, "k_cache", h1);
+            RtVal c1  = eval_named(2, "v_cache", h2);
+            RtVal c2  = eval_named(3, "idx_k_cache", h3);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            builder_.emit({OpType::QSA_ATTENTION, -1, lhs.s_val, "", "", out.name,
+                           pfx.s_val, "", "", {c0.s_val, c1.s_val, c2.s_val}});
+            return RtVal::make_slot(out.name);
+        }
+
+        if (op == "sparse_moe") {
+            bool h0 = false;
+            RtVal pfx = eval_named(0, "prefix", h0);
+            if (!err.empty()) return {};
+            Slot out = builder_.temp_var();
+            builder_.emit({OpType::SPARSE_MOE, -1, lhs.s_val, "", "", out.name, pfx.s_val, "", "", {}});
+            return RtVal::make_slot(out.name);
+        }
+
+        err = "Operator '" + op + "' is not yet wired to an IR OpType";
+        return {};
+    }
+
+    const OomModule&                                  mod_;
+    const ModelConfig&                                cfg_;
+    const TensorShapeMap&                             shapes_;
+    GraphBuilder                                      builder_;
+    std::vector<std::unordered_map<std::string, RtVal>> scopes_;
+    std::unordered_map<std::string, RtVal>            arch_members_;
+    std::vector<CachedVarDecl>                        declared_caches_;
+    std::vector<LayerGroupMeta>                       layer_groups_;
+    bool                                              returned_ = false;
+};
+
+} // namespace
+
+bool compile_oom_to_ir(const std::string&    source,
+                       const ModelConfig&    cfg,
+                       const TensorShapeMap& weight_shapes,
+                       ModelIR&              out_ir,
+                       std::string*          out_error) {
+    OomModule mod;
+    std::vector<Diagnostic> diags;
+    if (!parse_oom(source, mod, diags)) {
+        if (out_error) *out_error = format_diagnostics(diags);
+        return false;
+    }
+
+    TypeCheckResult tc = typecheck_oom(mod);
+    if (!tc.ok) {
+        if (out_error) *out_error = format_diagnostics(tc.diagnostics);
+        return false;
+    }
+
+    OomEvaluator eval(mod, cfg, weight_shapes);
+    std::string err;
+    if (!eval.eval_arch(nullptr, err)) {
+        if (out_error) *out_error = err;
+        return false;
+    }
+    if (!eval.eval_forward(out_ir, err)) {
+        if (out_error) *out_error = err;
+        return false;
+    }
+    return true;
+}
+
+bool compile_oom_file_to_ir(const std::string&    file_path,
+                            const ModelConfig&    cfg,
+                            const TensorShapeMap& weight_shapes,
+                            ModelIR&              out_ir,
+                            std::string*          out_error) {
+    std::ifstream ifs(file_path);
+    if (!ifs.is_open()) {
+        if (out_error) *out_error = "Failed to open .oom file: " + file_path;
+        return false;
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return compile_oom_to_ir(oss.str(), cfg, weight_shapes, out_ir, out_error);
+}
+
+bool extract_oom_param_specs(const std::string&      source,
+                             const ModelConfig&      cfg,
+                             std::vector<ParamSpec>& out_params,
+                             std::string*            out_error) {
+    OomModule mod;
+    std::vector<Diagnostic> diags;
+    if (!parse_oom(source, mod, diags)) {
+        if (out_error) *out_error = format_diagnostics(diags);
+        return false;
+    }
+
+    TypeCheckResult tc = typecheck_oom(mod);
+    if (!tc.ok) {
+        if (out_error) *out_error = format_diagnostics(tc.diagnostics);
+        return false;
+    }
+
+    TensorShapeMap empty_shapes;
+    OomEvaluator eval(mod, cfg, empty_shapes);
+    std::string err;
+    if (!eval.eval_arch(&out_params, err)) {
+        if (out_error) *out_error = err;
+        return false;
+    }
+    return true;
+}
+
+} // namespace llmoo::oom
