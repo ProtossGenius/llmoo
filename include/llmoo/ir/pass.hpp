@@ -18,11 +18,13 @@ struct TargetCapabilities {
     bool        has_int8_dp4a        = false;
     bool        has_fp16_tensor_core = false;
     bool        supports_cuda_graph  = false;
-    bool        fuse_qkv             = false;
-    bool        fuse_gate_up_swiglu  = false;
-    bool        fuse_gate_up_geglu   = false;
+    bool        fuse_qkv                 = false;
+    bool        fuse_parallel_linear     = false; // 通用 N>=2 路同源 LINEAR 融合（N=3 时优先发 FusedQKV）
+    bool        fuse_gate_up_swiglu      = false;
+    bool        fuse_gate_up_geglu       = false;
     bool        fuse_residual_norm       = false;
     bool        fuse_rope_cache          = false;
+    bool        fuse_linear_residual     = false; // LINEAR + (RESIDUAL_ADD | EW_ADD) 尾融合 epilogue
     bool        allow_mixed_quant_fusion = false; // 若为 false，仅当参与融合的权重具有相同量化格式时才合并
     uint32_t    fast_quant_mask          = 0u;    // 后端具备专用高速核函数（如 DP4A/TensorCore/MMQ）的量化格式位掩码
     DType       preferred_kv_dtype       = DType::F16;
@@ -50,12 +52,14 @@ struct TargetCapabilities {
 };
 
 enum class FusedStepKind : uint8_t {
-    SingleOp,          // 执行 ir.ops[op_begin]
-    FusedQKV,          // 共享同一 in0 的 3 路 LINEAR (q, k, v): [op_begin, op_begin + 3)
-    FusedGateUpSwiGLU, // LINEAR(gate) + LINEAR(up) + SWIGLU: [op_begin, op_begin + 3)
-    FusedGateUpGeGLU,  // LINEAR(gate) + LINEAR(up) + GEGLU:  [op_begin, op_begin + 3)
-    FusedRopeCache,    // ROPE_NEOX + CACHE_APPEND: [op_begin, op_begin + 2)
-    FusedResidualNorm, // RESIDUAL_ADD + RMS_NORM: [op_begin, op_begin + 2)
+    SingleOp,            // 执行 ir.ops[op_begin]
+    FusedQKV,            // 共享同一 in0 的 3 路 LINEAR (q, k, v): [op_begin, op_begin + 3)
+    FusedParallelLinear, // 通用共享同一 in0 的 N 路 LINEAR (N=2 或 N>=4): [op_begin, op_end)
+    FusedGateUpSwiGLU,   // 顺序无关的 LINEAR(gate) + LINEAR(up) + SWIGLU: [op_begin, op_begin + 3)
+    FusedGateUpGeGLU,    // 顺序无关的 LINEAR(gate) + LINEAR(up) + GEGLU:  [op_begin, op_begin + 3)
+    FusedRopeCache,      // ROPE_NEOX + (CACHE_APPEND | CACHE_RING): [op_begin, op_begin + 2)
+    FusedResidualNorm,   // (RESIDUAL_ADD | EW_ADD) + RMS_NORM (含 add_one_weight): [op_begin, op_begin + 2)
+    FusedLinearResidual, // LINEAR + (RESIDUAL_ADD | EW_ADD) epilogue: [op_begin, op_begin + 2)
 };
 
 struct FusedExecStep {
@@ -63,6 +67,8 @@ struct FusedExecStep {
     int           op_begin     = 0;
     int           op_end       = 0;
     DType         weight_dtype = DType::UNKNOWN; // 编译期解析出的权重存储/量化格式（混合格式记为 UNKNOWN）
+    int           gate_op_idx  = -1;             // FusedGateUp* 顺序无关时的 gate LINEAR 索引
+    int           up_op_idx    = -1;             // FusedGateUp* 顺序无关时的 up LINEAR 索引
 };
 
 // IR 编译/形状推导 Pass 为每个 cached_var 计算出的完整缓存规格

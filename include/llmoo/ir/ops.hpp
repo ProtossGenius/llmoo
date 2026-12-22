@@ -71,6 +71,49 @@ constexpr const char* op_type_name(OpType op) noexcept {
     return "UNKNOWN";
 }
 
+// 声明式算子代数与数据流特性表（驱动规范化、DAG 提升、Prefill 切片与 Liveness 原地合并）
+struct OpTraits {
+    bool is_commutative    = false; // in0 与 in1 可交换（如 EW_ADD / EW_MUL）
+    bool is_elementwise    = false; // 逐元素无跨通道依赖
+    bool is_cross_token    = false; // 跨 token 依赖或写持久状态（阻断 Prefill 末 token 切片）
+    bool is_stateful_cache = false; // 读写持久化缓存状态
+    bool supports_inplace  = false; // 输出缓冲可安全与死亡输入 in0 原地合并
+};
+
+constexpr OpTraits op_traits(OpType op) noexcept {
+    switch (op) {
+        case OpType::EMBEDDING:
+            return {false, false, true,  false, false};
+        case OpType::CACHE_APPEND:
+        case OpType::CACHE_RING:
+        case OpType::CACHE_SET:
+            return {false, false, true,  true,  false};
+        case OpType::PLE_LAYER:
+        case OpType::GATED_DELTANET:
+        case OpType::QSA_ATTENTION:
+            return {false, false, true,  true,  false};
+        case OpType::BIDIR_ATTENTION:
+        case OpType::SPATIAL_MERGE:
+            return {false, false, true,  false, false};
+        case OpType::EW_ADD:
+        case OpType::EW_MUL:
+            return {true,  true,  false, false, true};
+        case OpType::RESIDUAL_ADD:
+            return {true,  true,  false, false, true};
+        case OpType::RELU:
+        case OpType::GELU:
+        case OpType::SILU:
+        case OpType::SCALE:
+        case OpType::LOGIT_SOFTCAP:
+            return {false, true,  false, false, true};
+        case OpType::SWIGLU:
+        case OpType::GEGLU:
+            return {false, true,  false, false, false};
+        default:
+            return {false, false, false, false, false};
+    }
+}
+
 enum class CacheMode : uint8_t {
     Append, // 按时间步追加（默认，如 Transformer KV Cache）
     Ring,   // 定长环形滑窗覆盖（如 SWA / Conv1D 历史缓冲）

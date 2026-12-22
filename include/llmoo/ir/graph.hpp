@@ -212,7 +212,7 @@ inline Slot operator>>(const PendingOp<LayerNormDesc>& p, const Slot& out) {
 }
 
 inline Slot operator>>(const PendingOp<SliceQkvDesc>& p, const Slot& q_out) {
-    OpNode n{OpType::SLICE_QKV, -1, p.in.name, "", "", q_out.name, "", p.desc.v_slot, p.desc.k_slot, {}};
+    OpNode n{OpType::SLICE_QKV, -1, p.in.name, "", "", q_out.name, "", "", "", {}};
     n.extra_outs = {p.desc.k_slot, p.desc.v_slot};
     p.in.graph->emit(std::move(n));
     return q_out;

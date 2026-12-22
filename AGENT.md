@@ -20,12 +20,14 @@ This document is the engineering guide for developers and AI agents working on `
          llmoo::ModelIR  (ops + OpAttr + extra_outs + cached_vars)
                 │
                 ▼
-     src/ir/pass.cpp: compile_ir(...)   [IR v2 Static Compiler]
-       ├─ TargetCapabilities validation & automatic lowering (e.g. CASCADE_GQA -> GQA)
-       ├─ Per-op static shape inference & strict validation (CompiledIR::op_shapes)
-       ├─ Resolves every cached_var (length, feature_dim, per_layer, n_layers, total_bytes)
-       ├─ Liveness interval coloring -> physical buffer aliasing (phys_buf_dims)
-       └─ Target-aware fusion pass (exec_plan) + prefill_last_token_slice_op
+     src/ir/pass.cpp: compile_ir(...)   [Strategy-Driven 6-Pass IR Optimizer]
+       ├─ Pass 1: Canonicalization (OpTraits, identity SCALE(1.0) DCE, EW_ADD/RESIDUAL_ADD & capability lowering)
+       ├─ Pass 2: DAG Def-Use uncapped N-way same-input LINEAR hoisting (N >= 2)
+       ├─ Pass 3: Deterministic per-op static shape propagation (op_shapes) & exact dtype_nbytes cache accounting
+       ├─ Pass 4: OpTraits-driven prefill_last_token_slice_op backward liveness analysis
+       ├─ Pass 5: Capability/quant-aware fusion (FusedQKV, FusedParallelLinear, order-independent FusedGateUp*,
+       │          FusedRopeCache [Append+Ring], FusedResidualNorm [EW_ADD+RESIDUAL_ADD], FusedLinearResidual)
+       └─ Pass 6: Post-fusion Liveness interval coloring over exec_plan + in-place EW_ADD buffer coalescing
                 │
                 ▼
         llmoo::CompiledIR

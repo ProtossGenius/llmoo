@@ -10,25 +10,13 @@ namespace {
 int lookup_weight_in_dim(const TensorShapeMap& shapes, const std::string& name) {
     auto it = shapes.find(name);
     if (it != shapes.end()) return static_cast<int>(it->second.in_features());
-    if (name == "output.weight") {
-        auto emb = shapes.find("token_embd.weight");
-        if (emb != shapes.end()) return static_cast<int>(emb->second.in_features());
-    }
     return 0;
 }
 
 int lookup_weight_out_dim(const TensorShapeMap& shapes, const std::string& name) {
     auto it = shapes.find(name);
     if (it != shapes.end()) return static_cast<int>(it->second.out_features());
-    if (name == "output.weight") {
-        auto emb = shapes.find("token_embd.weight");
-        if (emb != shapes.end()) return static_cast<int>(emb->second.out_features());
-    }
     return 0;
-}
-
-bool is_cache_op(OpType op) {
-    return op == OpType::CACHE_APPEND || op == OpType::CACHE_RING || op == OpType::CACHE_SET;
 }
 
 CacheMode op_to_cache_mode(OpType op) {
@@ -40,31 +28,179 @@ CacheMode op_to_cache_mode(OpType op) {
     }
 }
 
-// 判定算子是否必须保留完整序列 L（阻断 prefill 末 token 切片）：
-// 仅写持久缓存的有状态算子、双向跨 token 混合算子及序列查表算子会阻断切片；
-// ROPE_NEOX 与只读 KV Cache 的因果 GQA_ATTENTION 对最后 token 均逐 token 独立，允许在切片后以 cur_L=1 执行。
-bool is_cross_token_or_stateful_op(OpType op) {
-    return op == OpType::CACHE_APPEND    ||
-           op == OpType::CACHE_RING      ||
-           op == OpType::CACHE_SET       ||
-           op == OpType::BIDIR_ATTENTION ||
-           op == OpType::SPATIAL_MERGE   ||
-           op == OpType::EMBEDDING       ||
-           op == OpType::PLE_LAYER       ||
-           op == OpType::GATED_DELTANET  ||
-           op == OpType::QSA_ATTENTION;
+bool reads_slot(const OpNode& op, const std::string& s) {
+    return !s.empty() && (op.in0 == s || op.in1 == s || op.in2 == s);
 }
 
-} // namespace
+bool writes_slot(const OpNode& op, const std::string& s) {
+    if (s.empty()) return false;
+    if (op.out == s || op.out2 == s) return true;
+    for (const auto& eo : op.extra_outs) {
+        if (eo == s) return true;
+    }
+    return false;
+}
 
-namespace {
+// Check if `slot` is ever read by any op after index `after_idx` (before being overwritten)
+bool slot_read_after(const std::vector<OpNode>& ops, int after_idx, const std::string& slot) {
+    if (slot.empty()) return false;
+    if (slot == "logits") return true;
+    const int n = static_cast<int>(ops.size());
+    for (int j = after_idx + 1; j < n; ++j) {
+        const auto& op = ops[static_cast<size_t>(j)];
+        if (reads_slot(op, slot)) return true;
+        if (op.op != OpType::RESIDUAL_ADD && op.op != OpType::HC_INJECT && writes_slot(op, slot)) {
+            return false;
+        }
+    }
+    return false;
+}
 
-void build_fused_exec_plan(CompiledIR&               compiled,
-                           const TensorShapeMap&     weight_shapes,
-                           const TargetCapabilities& caps) {
+// ============================================================================
+// Pass 1: Canonicalization, Identity DCE, & Target Capability Lowering
+// ============================================================================
+bool pass_canonicalize_and_lower(std::vector<OpNode>&      ops,
+                                 const TargetCapabilities& caps,
+                                 std::string&              out_err) {
+    // 1a. Eliminate identity SCALE(1.0) without weight (unless producing "logits")
+    std::vector<OpNode> cleaned;
+    cleaned.reserve(ops.size());
+    std::unordered_map<std::string, std::string> alias;
+
+    auto resolve_alias = [&](const std::string& s) -> std::string {
+        std::string cur = s;
+        int guard = 0;
+        while (guard++ < 16) {
+            auto it = alias.find(cur);
+            if (it == alias.end()) break;
+            cur = it->second;
+        }
+        return cur;
+    };
+
+    for (size_t i = 0; i < ops.size(); ++i) {
+        OpNode node = ops[i];
+        if (!node.in0.empty()) node.in0 = resolve_alias(node.in0);
+        if (!node.in1.empty()) node.in1 = resolve_alias(node.in1);
+        if (!node.in2.empty()) node.in2 = resolve_alias(node.in2);
+
+        if (node.op == OpType::SCALE && node.weight.empty() &&
+            std::fabs(node.attr.scale - 1.0f) < 1e-7f &&
+            !node.in0.empty() && !node.out.empty() && node.out != "logits" &&
+            !writes_slot(node, node.in0)) {
+            // Only alias if node.in0 is not overwritten before node.out's last use
+            bool safe = true;
+            for (size_t j = i + 1; j < ops.size(); ++j) {
+                if (writes_slot(ops[j], node.in0) && slot_read_after(ops, static_cast<int>(j) - 1, node.out)) {
+                    safe = false;
+                    break;
+                }
+            }
+            if (safe) {
+                alias[node.out] = node.in0;
+                continue;
+            }
+        }
+        // Any redefinition invalidates prior alias for node.out
+        alias.erase(node.out);
+        cleaned.push_back(std::move(node));
+    }
+    ops = std::move(cleaned);
+
+    // 1b. Canonicalize commutative EW_ADD so a dying operand sits in in0 (enables in-place FusedResidualNorm & coalescing)
+    for (int i = 0; i < static_cast<int>(ops.size()); ++i) {
+        auto& node = ops[static_cast<size_t>(i)];
+        if (node.op == OpType::EW_ADD && !node.in0.empty() && !node.in1.empty()) {
+            const bool in0_live = slot_read_after(ops, i, node.in0);
+            const bool in1_live = slot_read_after(ops, i, node.in1);
+            if (in0_live && !in1_live && node.in1 != "tokens" && node.in1 != "inputs") {
+                std::swap(node.in0, node.in1);
+            }
+        }
+    }
+
+    // 1c. Target capability check & principled automatic lowering
+    for (int i = 0; i < static_cast<int>(ops.size()); ++i) {
+        auto& node = ops[static_cast<size_t>(i)];
+        if (!caps.supports_op(node.op)) {
+            if (node.op == OpType::CASCADE_GQA_ATTENTION && caps.supports_op(OpType::GQA_ATTENTION)) {
+                node.op = OpType::GQA_ATTENTION;
+                node.cache_refs.clear();
+                continue;
+            }
+            if (node.op == OpType::EW_ADD && caps.supports_op(OpType::RESIDUAL_ADD) &&
+                !node.in0.empty() && node.in0 != "tokens" && node.in0 != "inputs" &&
+                !slot_read_after(ops, i, node.in0) && node.out != "logits") {
+                const std::string old_out = node.out;
+                node.op  = OpType::RESIDUAL_ADD;
+                node.out = node.in0;
+                // Rewrite downstream reads of old_out -> node.in0 until old_out is redefined
+                for (int j = i + 1; j < static_cast<int>(ops.size()); ++j) {
+                    auto& nxt = ops[static_cast<size_t>(j)];
+                    if (nxt.in0 == old_out) nxt.in0 = node.in0;
+                    if (nxt.in1 == old_out) nxt.in1 = node.in0;
+                    if (nxt.in2 == old_out) nxt.in2 = node.in0;
+                    if (writes_slot(nxt, old_out)) break;
+                }
+                continue;
+            }
+            out_err = "Target backend '" + caps.target_name + "' does not support op '" +
+                      std::string(op_type_name(node.op)) + "'";
+            return false;
+        }
+    }
+    return true;
+}
+
+// ============================================================================
+// Pass 2: General DAG Def-Use N-Way Same-Input LINEAR Hoisting (N >= 2, uncapped)
+// ============================================================================
+void pass_hoist_independent_linears(std::vector<OpNode>& ops) {
+    const size_t n_ops = ops.size();
+    for (size_t i = 0; i < n_ops; ++i) {
+        if (ops[i].op != OpType::LINEAR || ops[i].in0.empty() || ops[i].out == ops[i].in0) {
+            continue;
+        }
+        const std::string base_in = ops[i].in0;
+        const int         layer   = ops[i].layer_idx;
+        size_t            insert_pos = i + 1;
+
+        for (size_t j = i + 1; j < n_ops; ++j) {
+            if (ops[j].layer_idx != layer) break;
+            if (writes_slot(ops[j], base_in)) break;
+            if (ops[j].op == OpType::LINEAR && ops[j].in0 == base_in && ops[j].out != base_in) {
+                // Verify hoisting ops[j] before [insert_pos, j) preserves exact Def-Use & WAW/WAR hazards
+                bool safe = true;
+                for (size_t k = insert_pos; k < j; ++k) {
+                    if (reads_slot(ops[k], ops[j].out) || writes_slot(ops[k], ops[j].out)) {
+                        safe = false;
+                        break;
+                    }
+                }
+                if (safe) {
+                    if (j > insert_pos) {
+                        OpNode hoisted = std::move(ops[j]);
+                        for (size_t k = j; k > insert_pos; --k) {
+                            ops[k] = std::move(ops[k - 1]);
+                        }
+                        ops[insert_pos] = std::move(hoisted);
+                    }
+                    ++insert_pos;
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Pass 5: Strategy-Driven Capability & Quantization-Aware Fusion Plan
+// ============================================================================
+void pass_build_fused_exec_plan(CompiledIR&               compiled,
+                                const TensorShapeMap&     weight_shapes,
+                                const TargetCapabilities& caps) {
     compiled.exec_plan.clear();
-    const auto& ops = compiled.ir.ops;
-    const int   n   = static_cast<int>(ops.size());
+    const auto& ops      = compiled.ir.ops;
+    const int   n        = static_cast<int>(ops.size());
     const int   slice_op = compiled.prefill_last_token_slice_op;
 
     auto crosses_slice = [&](int begin, int end) {
@@ -77,113 +213,340 @@ void build_fused_exec_plan(CompiledIR&               compiled,
         return (it != weight_shapes.end()) ? it->second.dtype : DType::UNKNOWN;
     };
 
+    auto is_residual_or_add = [](OpType op) {
+        return op == OpType::RESIDUAL_ADD || op == OpType::EW_ADD;
+    };
+
+    auto fast_quant_allows = [&](DType dt) {
+        if (caps.fast_quant_mask == 0 || dt == DType::UNKNOWN) return true;
+        return caps.has_fast_quant(dt);
+    };
+
     int i = 0;
     while (i < n) {
-        // 1. FusedQKV: 同层连续 3 个共享输入 in0 的 LINEAR，且满足量化同构/混合融合策略
-        if (caps.fuse_qkv && i + 2 < n && !crosses_slice(i, i + 3)) {
+        // 1. Order-independent FusedGateUpSwiGLU / FusedGateUpGeGLU:
+        //    Matches [LINEAR(a), LINEAR(b), SWIGLU/GEGLU(gate, up)] in EITHER (gate, up) or (up, gate) order!
+        if (i + 2 < n && !crosses_slice(i, i + 3)) {
             const auto& a = ops[static_cast<size_t>(i)];
             const auto& b = ops[static_cast<size_t>(i + 1)];
-            const auto& c = ops[static_cast<size_t>(i + 2)];
-            if (a.op == OpType::LINEAR && b.op == OpType::LINEAR && c.op == OpType::LINEAR &&
-                a.layer_idx == b.layer_idx && b.layer_idx == c.layer_idx &&
-                !a.in0.empty() && a.in0 == b.in0 && b.in0 == c.in0 &&
-                a.out != a.in0 && b.out != a.in0 && c.out != a.in0 &&
-                a.out != b.out && a.out != c.out && b.out != c.out) {
-                const DType da = lookup_weight_dtype(a.weight);
-                const DType db = lookup_weight_dtype(b.weight);
-                const DType dc = lookup_weight_dtype(c.weight);
-                if (caps.can_fuse_quant(da, db) && caps.can_fuse_quant(da, dc) &&
-                    caps.can_fuse_quant(db, dc)) {
-                    const DType fused_dt = (da == db && da == dc) ? da : DType::UNKNOWN;
-                    compiled.exec_plan.push_back({FusedStepKind::FusedQKV, i, i + 3, fused_dt});
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-
-        // 2. FusedGateUpSwiGLU: LINEAR(gate) + LINEAR(up) + SWIGLU(gate, up)，校验量化兼容
-        if (caps.fuse_gate_up_swiglu && i + 2 < n && !crosses_slice(i, i + 3)) {
-            const auto& g = ops[static_cast<size_t>(i)];
-            const auto& u = ops[static_cast<size_t>(i + 1)];
             const auto& s = ops[static_cast<size_t>(i + 2)];
-            if (g.op == OpType::LINEAR && u.op == OpType::LINEAR && s.op == OpType::SWIGLU &&
-                g.layer_idx == u.layer_idx && u.layer_idx == s.layer_idx &&
-                !g.in0.empty() && g.in0 == u.in0 &&
-                g.out != g.in0 && u.out != g.in0 && g.out != u.out &&
-                s.in0 == g.out && s.in1 == u.out) {
-                const DType dg = lookup_weight_dtype(g.weight);
-                const DType du = lookup_weight_dtype(u.weight);
-                if (caps.can_fuse_quant(dg, du)) {
-                    const DType fused_dt = (dg == du) ? dg : DType::UNKNOWN;
-                    compiled.exec_plan.push_back({FusedStepKind::FusedGateUpSwiGLU, i, i + 3, fused_dt});
-                    i += 3;
-                    continue;
+            const bool is_swiglu = (s.op == OpType::SWIGLU && caps.fuse_gate_up_swiglu);
+            const bool is_geglu  = (s.op == OpType::GEGLU  && caps.fuse_gate_up_geglu);
+            if ((is_swiglu || is_geglu) &&
+                a.op == OpType::LINEAR && b.op == OpType::LINEAR &&
+                a.layer_idx == b.layer_idx && b.layer_idx == s.layer_idx &&
+                !a.in0.empty() && a.in0 == b.in0 &&
+                a.out != a.in0 && b.out != a.in0 && a.out != b.out &&
+                !slot_read_after(ops, i + 2, a.out) && !slot_read_after(ops, i + 2, b.out)) {
+                int gate_idx = -1, up_idx = -1;
+                if (s.in0 == a.out && s.in1 == b.out) {
+                    gate_idx = i;
+                    up_idx   = i + 1;
+                } else if (s.in0 == b.out && s.in1 == a.out) {
+                    gate_idx = i + 1;
+                    up_idx   = i;
+                }
+                if (gate_idx >= 0) {
+                    const DType da = lookup_weight_dtype(a.weight);
+                    const DType db = lookup_weight_dtype(b.weight);
+                    const DType fused_dt = (da == db) ? da : DType::UNKNOWN;
+                    if (caps.can_fuse_quant(da, db) && fast_quant_allows(fused_dt)) {
+                        compiled.exec_plan.push_back({
+                            is_swiglu ? FusedStepKind::FusedGateUpSwiGLU : FusedStepKind::FusedGateUpGeGLU,
+                            i, i + 3, fused_dt, gate_idx, up_idx
+                        });
+                        i += 3;
+                        continue;
+                    }
                 }
             }
         }
 
-        // 2b. FusedGateUpGeGLU: LINEAR(gate) + LINEAR(up) + GEGLU(gate, up)，校验量化兼容
-        if (caps.fuse_gate_up_geglu && i + 2 < n && !crosses_slice(i, i + 3)) {
-            const auto& g = ops[static_cast<size_t>(i)];
-            const auto& u = ops[static_cast<size_t>(i + 1)];
-            const auto& s = ops[static_cast<size_t>(i + 2)];
-            if (g.op == OpType::LINEAR && u.op == OpType::LINEAR && s.op == OpType::GEGLU &&
-                g.layer_idx == u.layer_idx && u.layer_idx == s.layer_idx &&
-                !g.in0.empty() && g.in0 == u.in0 &&
-                g.out != g.in0 && u.out != g.in0 && g.out != u.out &&
-                s.in0 == g.out && s.in1 == u.out) {
-                const DType dg = lookup_weight_dtype(g.weight);
-                const DType du = lookup_weight_dtype(u.weight);
-                if (caps.can_fuse_quant(dg, du)) {
-                    const DType fused_dt = (dg == du) ? dg : DType::UNKNOWN;
-                    compiled.exec_plan.push_back({FusedStepKind::FusedGateUpGeGLU, i, i + 3, fused_dt});
-                    i += 3;
-                    continue;
+        // 2. General N-Way Parallel Same-Input LINEAR fusion (N=3 -> FusedQKV, N=2 or N>=4 -> FusedParallelLinear)
+        if ((caps.fuse_qkv || caps.fuse_parallel_linear) &&
+            ops[static_cast<size_t>(i)].op == OpType::LINEAR &&
+            !ops[static_cast<size_t>(i)].in0.empty() &&
+            ops[static_cast<size_t>(i)].out != ops[static_cast<size_t>(i)].in0) {
+            const auto& base = ops[static_cast<size_t>(i)];
+            const DType d0   = lookup_weight_dtype(base.weight);
+            DType fused_dt   = d0;
+            std::unordered_set<std::string> outs;
+            outs.insert(base.out);
+
+            int end = i + 1;
+            while (end < n && !crosses_slice(i, end + 1)) {
+                const auto& cur = ops[static_cast<size_t>(end)];
+                if (cur.op != OpType::LINEAR || cur.layer_idx != base.layer_idx ||
+                    cur.in0 != base.in0 || cur.out == base.in0 || outs.count(cur.out)) {
+                    break;
                 }
+                const DType dc = lookup_weight_dtype(cur.weight);
+                if (!caps.can_fuse_quant(d0, dc)) break;
+                if (dc != fused_dt) fused_dt = DType::UNKNOWN;
+                outs.insert(cur.out);
+                ++end;
+            }
+            const int count = end - i;
+            if (count == 3 && caps.fuse_qkv) {
+                compiled.exec_plan.push_back({FusedStepKind::FusedQKV, i, i + 3, fused_dt, -1, -1});
+                i += 3;
+                continue;
+            }
+            if (count >= 2 && caps.fuse_parallel_linear) {
+                compiled.exec_plan.push_back({FusedStepKind::FusedParallelLinear, i, end, fused_dt, -1, -1});
+                i = end;
+                continue;
             }
         }
 
-        // 3. FusedRopeCache: ROPE_NEOX + CACHE_APPEND（确保 r.out 未被后续算子再次读取）
+        // 3. FusedRopeCache: ROPE_NEOX + (CACHE_APPEND | CACHE_RING) when r.out has no other consumers
         if (caps.fuse_rope_cache && i + 1 < n && !crosses_slice(i, i + 2)) {
             const auto& r = ops[static_cast<size_t>(i)];
             const auto& c = ops[static_cast<size_t>(i + 1)];
-            if (r.op == OpType::ROPE_NEOX && c.op == OpType::CACHE_APPEND &&
-                r.layer_idx == c.layer_idx && r.out == c.in0) {
-                bool r_out_used_later = false;
-                for (int j = i + 2; j < n; ++j) {
-                    const auto& later = ops[static_cast<size_t>(j)];
-                    if (later.in0 == r.out || later.in1 == r.out || later.in2 == r.out) {
-                        r_out_used_later = true;
-                        break;
-                    }
-                    if (later.out == r.out || later.out2 == r.out) break;
-                }
-                if (!r_out_used_later) {
-                    compiled.exec_plan.push_back({FusedStepKind::FusedRopeCache, i, i + 2, DType::UNKNOWN});
+            if (r.op == OpType::ROPE_NEOX &&
+                (c.op == OpType::CACHE_APPEND || c.op == OpType::CACHE_RING) &&
+                r.layer_idx == c.layer_idx && r.out == c.in0 &&
+                !slot_read_after(ops, i + 1, r.out)) {
+                compiled.exec_plan.push_back({FusedStepKind::FusedRopeCache, i, i + 2, DType::UNKNOWN, -1, -1});
+                i += 2;
+                continue;
+            }
+        }
+
+        // 4. FusedResidualNorm: (RESIDUAL_ADD | EW_ADD) + RMS_NORM (including add_one_weight)
+        if (caps.fuse_residual_norm && i + 1 < n && !crosses_slice(i, i + 2)) {
+            const auto& r  = ops[static_cast<size_t>(i)];
+            const auto& rn = ops[static_cast<size_t>(i + 1)];
+            if (is_residual_or_add(r.op) && rn.op == OpType::RMS_NORM &&
+                !rn.weight.empty() && r.out == rn.in0 && rn.out != r.out) {
+                // For EW_ADD, require in0 to die at step i (so Pass 6 coalesces r.out onto r.in0 in-place)
+                const bool ew_inplace_ok = (r.op == OpType::RESIDUAL_ADD) ||
+                                           (!slot_read_after(ops, i + 1, r.in0) &&
+                                            r.in0 != "tokens" && r.in0 != "inputs" && r.out != "logits");
+                if (ew_inplace_ok) {
+                    const DType drn = lookup_weight_dtype(rn.weight);
+                    compiled.exec_plan.push_back({FusedStepKind::FusedResidualNorm, i, i + 2, drn, -1, -1});
                     i += 2;
                     continue;
                 }
             }
         }
 
-        // 4. FusedResidualNorm: RESIDUAL_ADD(x, branch) + RMS_NORM(x)
-        if (caps.fuse_residual_norm && i + 1 < n && !crosses_slice(i, i + 2)) {
-            const auto& r  = ops[static_cast<size_t>(i)];
-            const auto& rn = ops[static_cast<size_t>(i + 1)];
-            if (r.op == OpType::RESIDUAL_ADD && rn.op == OpType::RMS_NORM &&
-                !rn.weight.empty() && r.out == rn.in0 && rn.out != r.out) {
-                const DType drn = lookup_weight_dtype(rn.weight);
-                compiled.exec_plan.push_back({FusedStepKind::FusedResidualNorm, i, i + 2, drn});
-                i += 2;
-                continue;
+        // 5. FusedLinearResidual: LINEAR + (RESIDUAL_ADD | EW_ADD) when LINEAR output is single-consumer
+        if (caps.fuse_linear_residual && i + 1 < n && !crosses_slice(i, i + 2)) {
+            const auto& lin = ops[static_cast<size_t>(i)];
+            const auto& add = ops[static_cast<size_t>(i + 1)];
+            if (lin.op == OpType::LINEAR && is_residual_or_add(add.op) &&
+                lin.layer_idx == add.layer_idx &&
+                (add.in0 == lin.out || add.in1 == lin.out) &&
+                !slot_read_after(ops, i + 1, lin.out)) {
+                const DType dl = lookup_weight_dtype(lin.weight);
+                if (fast_quant_allows(dl)) {
+                    compiled.exec_plan.push_back({FusedStepKind::FusedLinearResidual, i, i + 2, dl, -1, -1});
+                    i += 2;
+                    continue;
+                }
             }
         }
 
         const DType dw = lookup_weight_dtype(ops[static_cast<size_t>(i)].weight);
-        compiled.exec_plan.push_back({FusedStepKind::SingleOp, i, i + 1, dw});
+        compiled.exec_plan.push_back({FusedStepKind::SingleOp, i, i + 1, dw, -1, -1});
         i += 1;
     }
+}
+
+// ============================================================================
+// Pass 6: Post-Fusion Liveness Interval Coloring & In-Place Coalescing
+// ============================================================================
+void pass_allocate_phys_bufs_post_fusion(CompiledIR& compiled) {
+    struct LiveRange {
+        std::string name;
+        int         start  = 1000000000;
+        int         end    = -1;
+        int         dim    = 0;
+        bool        pinned = false;
+    };
+
+    const auto& ops  = compiled.ir.ops;
+    const auto& plan = compiled.exec_plan;
+    std::unordered_map<std::string, LiveRange> ranges;
+
+    auto touch = [&](const std::string& s, int step_i) {
+        if (s.empty() || s == "tokens" || s == "inputs") return;
+        auto dim_it = compiled.slot_feature_dims.find(s);
+        if (dim_it == compiled.slot_feature_dims.end() || dim_it->second <= 0) return;
+        auto& r = ranges[s];
+        r.name  = s;
+        r.dim   = dim_it->second;
+        r.start = std::min(r.start, step_i);
+        r.end   = std::max(r.end, step_i);
+        if (s == "logits") r.pinned = true;
+    };
+
+    // Track coalescing candidates: (src_slot -> dst_slot) at step_i for EW_ADD in-place buffer sharing
+    struct CoalesceHint {
+        std::string src;
+        std::string dst;
+        int         step_i = -1;
+    };
+    std::vector<CoalesceHint> coalesce_hints;
+
+    int slice_step = -1;
+    for (int si = 0; si < static_cast<int>(plan.size()); ++si) {
+        const auto& step = plan[static_cast<size_t>(si)];
+        if (compiled.prefill_last_token_slice_op >= 0 &&
+            step.op_begin <= compiled.prefill_last_token_slice_op &&
+            compiled.prefill_last_token_slice_op < step.op_end) {
+            slice_step = si;
+        }
+
+        switch (step.kind) {
+            case FusedStepKind::FusedGateUpSwiGLU:
+            case FusedStepKind::FusedGateUpGeGLU: {
+                // Fused-away gate/up intermediate slots need ZERO physical buffers!
+                const auto& a = ops[static_cast<size_t>(step.op_begin)];
+                const auto& s = ops[static_cast<size_t>(step.op_begin + 2)];
+                touch(a.in0, si);
+                touch(s.out, si);
+                break;
+            }
+            case FusedStepKind::FusedRopeCache: {
+                // Fused-away rope output intermediate slot needs ZERO physical buffer!
+                const auto& r = ops[static_cast<size_t>(step.op_begin)];
+                const auto& c = ops[static_cast<size_t>(step.op_begin + 1)];
+                touch(r.in0, si);
+                touch(c.out, si);
+                break;
+            }
+            case FusedStepKind::FusedResidualNorm: {
+                const auto& r  = ops[static_cast<size_t>(step.op_begin)];
+                const auto& rn = ops[static_cast<size_t>(step.op_begin + 1)];
+                touch(r.in0, si);
+                touch(r.in1, si);
+                touch(r.out, si);
+                touch(rn.out, si);
+                if (r.op == OpType::EW_ADD && r.out != r.in0 && !r.in0.empty() && !r.out.empty()) {
+                    coalesce_hints.push_back({r.in0, r.out, si});
+                }
+                break;
+            }
+            case FusedStepKind::FusedLinearResidual: {
+                // Fused-away linear output intermediate slot needs ZERO physical buffer!
+                const auto& lin = ops[static_cast<size_t>(step.op_begin)];
+                const auto& add = ops[static_cast<size_t>(step.op_begin + 1)];
+                touch(lin.in0, si);
+                if (add.in0 != lin.out) touch(add.in0, si);
+                if (add.in1 != lin.out) touch(add.in1, si);
+                touch(add.out, si);
+                const std::string& other = (add.in0 == lin.out) ? add.in1 : add.in0;
+                if (add.op == OpType::EW_ADD && add.out != other && !other.empty() && !add.out.empty()) {
+                    coalesce_hints.push_back({other, add.out, si});
+                }
+                break;
+            }
+            case FusedStepKind::FusedQKV:
+            case FusedStepKind::FusedParallelLinear:
+            case FusedStepKind::SingleOp: {
+                for (int oi = step.op_begin; oi < step.op_end; ++oi) {
+                    const auto& op = ops[static_cast<size_t>(oi)];
+                    touch(op.in0, si);
+                    touch(op.in1, si);
+                    touch(op.in2, si);
+                    touch(op.out, si);
+                    touch(op.out2, si);
+                    for (const auto& eo : op.extra_outs) touch(eo, si);
+                    if (op.op == OpType::EW_ADD && op.out != op.in0 && !op.in0.empty() && !op.out.empty()) {
+                        coalesce_hints.push_back({op.in0, op.out, si});
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    if (slice_step >= 0) {
+        for (const auto& ls : compiled.slice_live_slots) {
+            touch(ls, slice_step);
+        }
+    }
+
+    // Build coalescing chains: dst inherits src's physical buffer when src dies at step_i & same dim
+    std::unordered_map<std::string, std::string> coalesce_parent;
+    auto find_root = [&](std::string s) {
+        while (coalesce_parent.count(s)) s = coalesce_parent[s];
+        return s;
+    };
+    std::unordered_set<std::string> already_extended;
+    for (const auto& h : coalesce_hints) {
+        auto sit = ranges.find(h.src);
+        auto dit = ranges.find(h.dst);
+        if (sit == ranges.end() || dit == ranges.end()) continue;
+        if (sit->second.pinned || dit->second.pinned) continue;
+        if (sit->second.dim != dit->second.dim) continue;
+        if (sit->second.end != h.step_i || dit->second.start != h.step_i) continue;
+        std::string root = find_root(h.src);
+        if (root == h.dst || already_extended.count(h.src)) continue;
+        // Merge dst into root's live range so both map to the exact same physical buffer!
+        already_extended.insert(h.src);
+        coalesce_parent[h.dst] = root;
+        ranges[root].end = std::max(ranges[root].end, dit->second.end);
+    }
+
+    std::vector<LiveRange> sorted;
+    sorted.reserve(ranges.size());
+    for (auto& kv : ranges) {
+        if (coalesce_parent.count(kv.first)) continue; // allocated via its coalesced root
+        sorted.push_back(kv.second);
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const LiveRange& a, const LiveRange& b) {
+        if (a.start != b.start) return a.start < b.start;
+        return a.name < b.name;
+    });
+
+    compiled.slot_to_phys_buf.clear();
+    compiled.phys_buf_dims.clear();
+    std::vector<int>  buf_last_end;
+    std::vector<bool> buf_pinned;
+
+    for (const auto& r : sorted) {
+        int chosen = -1;
+        if (!r.pinned) {
+            int best_diff = 1000000000;
+            for (int b = 0; b < static_cast<int>(buf_last_end.size()); ++b) {
+                if (!buf_pinned[static_cast<size_t>(b)] && buf_last_end[static_cast<size_t>(b)] < r.start) {
+                    int diff = std::abs(compiled.phys_buf_dims[static_cast<size_t>(b)] - r.dim);
+                    if (diff < best_diff) {
+                        best_diff = diff;
+                        chosen    = b;
+                    }
+                }
+            }
+        }
+        if (chosen < 0) {
+            chosen = static_cast<int>(compiled.phys_buf_dims.size());
+            compiled.phys_buf_dims.push_back(r.dim);
+            buf_last_end.push_back(r.end);
+            buf_pinned.push_back(r.pinned);
+        } else {
+            compiled.phys_buf_dims[static_cast<size_t>(chosen)] =
+                std::max(compiled.phys_buf_dims[static_cast<size_t>(chosen)], r.dim);
+            buf_last_end[static_cast<size_t>(chosen)] = r.end;
+        }
+        compiled.slot_to_phys_buf[r.name] = chosen;
+    }
+
+    // Assign coalesced children the exact same physical buffer ID as their root
+    for (const auto& kv : coalesce_parent) {
+        std::string root = find_root(kv.first);
+        auto it = compiled.slot_to_phys_buf.find(root);
+        if (it != compiled.slot_to_phys_buf.end()) {
+            compiled.slot_to_phys_buf[kv.first] = it->second;
+        }
+    }
+
+    size_t total_elems = 0;
+    for (int d : compiled.phys_buf_dims) total_elems += static_cast<size_t>(d);
+    compiled.total_phys_buf_elems_per_tok = total_elems;
 }
 
 } // namespace
@@ -216,75 +579,16 @@ bool compile_ir(const ModelIR&            ir,
         return fail("ModelIR has no ops");
     }
 
-    // 0a. 通用 IR 调度优化：同层同源无依赖 LINEAR 提升（Hoisting）
-    //     将共享同一输入槽位且彼此无数据依赖的独立 LINEAR（如被 rmsnorm/rope 隔开的 Q/K/V）
-    //     安全聚拢到相邻位置，使后续 FusedQKV 与激活量化复用在任意架构拓扑下自动生效。
+    // Pass 1: Canonicalization, identity SCALE(1.0) DCE, & capability lowering
     {
-        auto& ops = result.ir.ops;
-        auto reads_slot = [](const OpNode& op, const std::string& s) {
-            return !s.empty() && (op.in0 == s || op.in1 == s || op.in2 == s);
-        };
-        auto writes_slot = [](const OpNode& op, const std::string& s) {
-            if (s.empty()) return false;
-            if (op.out == s || op.out2 == s) return true;
-            for (const auto& eo : op.extra_outs) {
-                if (eo == s) return true;
-            }
-            return false;
-        };
-        const size_t n_ops = ops.size();
-        for (size_t i = 0; i < n_ops; ++i) {
-            if (ops[i].op != OpType::LINEAR || ops[i].in0.empty() || ops[i].out == ops[i].in0) {
-                continue;
-            }
-            const std::string base_in = ops[i].in0;
-            const int         layer   = ops[i].layer_idx;
-            size_t insert_pos = i + 1;
-            int    grouped    = 1;
-            for (size_t j = i + 1; j < n_ops && grouped < 3; ++j) {
-                if (ops[j].layer_idx != layer) break;
-                if (writes_slot(ops[j], base_in)) break;
-                if (ops[j].op == OpType::GQA_ATTENTION || ops[j].op == OpType::CASCADE_GQA_ATTENTION ||
-                    ops[j].op == OpType::BIDIR_ATTENTION) {
-                    break;
-                }
-                if (ops[j].op == OpType::LINEAR && ops[j].in0 == base_in && ops[j].out != base_in) {
-                    // 校验 ops[j].out 在 [insert_pos, j) 区间内既不被读取也不被写入，确保提升等价
-                    bool safe = true;
-                    for (size_t k = insert_pos; k < j; ++k) {
-                        if (reads_slot(ops[k], ops[j].out) || writes_slot(ops[k], ops[j].out)) {
-                            safe = false;
-                            break;
-                        }
-                    }
-                    if (safe) {
-                        if (j > insert_pos) {
-                            OpNode hoisted = std::move(ops[j]);
-                            for (size_t k = j; k > insert_pos; --k) {
-                                ops[k] = std::move(ops[k - 1]);
-                            }
-                            ops[insert_pos] = std::move(hoisted);
-                        }
-                        ++insert_pos;
-                        ++grouped;
-                    }
-                }
-            }
+        std::string pass_err;
+        if (!pass_canonicalize_and_lower(result.ir.ops, caps, pass_err)) {
+            return fail(pass_err);
         }
     }
 
-    // 0. 目标能力校验与自动降级（在编译期拦截不支持算子，避免运行期才命中 stub）
-    for (auto& node : result.ir.ops) {
-        if (!caps.supports_op(node.op)) {
-            if (node.op == OpType::CASCADE_GQA_ATTENTION && caps.supports_op(OpType::GQA_ATTENTION)) {
-                node.op = OpType::GQA_ATTENTION;
-                node.cache_refs.clear();
-                continue;
-            }
-            return fail("Target backend '" + caps.target_name + "' does not support op '" +
-                        std::string(op_type_name(node.op)) + "'");
-        }
-    }
+    // Pass 2: General DAG Def-Use N-Way same-input LINEAR hoisting (N >= 2)
+    pass_hoist_independent_linears(result.ir.ops);
 
     const int   cfg_n_ctx     = cfg.get_int("n_ctx", 512);
     const int   cfg_n_embd    = cfg.get_int("n_embd", 0);
@@ -292,11 +596,11 @@ bool compile_ir(const ModelIR&            ir,
     const int   cfg_n_head_kv = cfg.get_int("n_head_kv", 0);
     const int   cfg_head_dim  = cfg.get_int("head_dim", 0);
     const int   cfg_n_vocab   = cfg.get_any_or<int>({"n_vocab", "n_cls"}, 0);
-    const float cfg_rope_base = cfg.get_float("rope_base", 1000000.0f);
+    const float cfg_rope_base = cfg.get_float("rope_base", 10000.0f);
     const float cfg_rms_eps   = cfg.get_float("rms_eps", 1e-6f);
     const int   cfg_hc_count  = std::max(1, cfg.get_int("hc_count", 1));
 
-    // 1. 登记所有 cached_var 声明，解析缓存长度（max_len == 0 时自动取 cfg["n_ctx"]）
+    // Register declared cached_vars
     std::vector<bool> cache_mode_seen(ir.cached_vars.size(), false);
     std::vector<int>  cache_max_layer(ir.cached_vars.size(), -1);
 
@@ -318,8 +622,7 @@ bool compile_ir(const ModelIR&            ir,
         result.caches.push_back(std::move(spec));
     }
 
-    // 2. 沿 IR 算子流执行精确 Per-Op 静态形状推导与合法性校验
-    // cur_dims 记录当前执行点每个槽位的实时维度；slot_feature_dims 永远取 max 用于兼容物理分配
+    // Pass 3: Deterministic Static Shape Propagation & Exact Cache Accounting
     std::unordered_map<std::string, int>    cur_dims;
     std::unordered_map<std::string, size_t> slot_to_cache;
     auto& max_slot_dims = result.slot_feature_dims;
@@ -352,7 +655,7 @@ bool compile_ir(const ModelIR&            ir,
     const int default_hd = (cfg_head_dim > 0) ? cfg_head_dim : (cfg_n_embd / std::max(1, cfg_n_head));
     result.op_shapes.resize(result.ir.ops.size());
 
-    bool uses_tokens = false;
+    bool uses_tokens         = false;
     int  last_cross_token_op = -1;
 
     for (size_t idx = 0; idx < result.ir.ops.size(); ++idx) {
@@ -370,7 +673,7 @@ bool compile_ir(const ModelIR&            ir,
         sh.scale     = node.attr.scale;
 
         if (node.in0 == "tokens") uses_tokens = true;
-        if (is_cross_token_or_stateful_op(node.op)) {
+        if (op_traits(node.op).is_cross_token) {
             last_cross_token_op = static_cast<int>(idx);
         }
 
@@ -411,16 +714,21 @@ bool compile_ir(const ModelIR&            ir,
                     if (node.attr.n_head > 0 && (d % node.attr.n_head) == 0) {
                         nh = node.attr.n_head;
                         hd = d / nh;
-                    } else if (sh.n_head > 0 && (d % sh.n_head) == 0 && (d / sh.n_head) >= 32 &&
-                               (d != sh.n_head_kv * default_hd || sh.n_head == sh.n_head_kv)) {
+                    } else if (default_hd > 0 && sh.n_head > 0 && d == sh.n_head * default_hd) {
+                        nh = sh.n_head;
+                        hd = default_hd;
+                    } else if (default_hd > 0 && sh.n_head_kv > 0 && d == sh.n_head_kv * default_hd) {
+                        nh = sh.n_head_kv;
+                        hd = default_hd;
+                    } else if (default_hd > 0 && (d % default_hd) == 0) {
+                        hd = default_hd;
+                        nh = d / hd;
+                    } else if (sh.n_head > 0 && (d % sh.n_head) == 0) {
                         nh = sh.n_head;
                         hd = d / nh;
                     } else if (sh.n_head_kv > 0 && (d % sh.n_head_kv) == 0) {
                         nh = sh.n_head_kv;
                         hd = d / nh;
-                    } else if (default_hd > 0 && (d % default_hd) == 0) {
-                        hd = default_hd;
-                        nh = d / hd;
                     }
                 }
                 if (d > 0 && (hd <= 0 || (hd & 1) != 0 || (d % hd) != 0)) {
@@ -435,7 +743,7 @@ bool compile_ir(const ModelIR&            ir,
             }
             case OpType::GQA_ATTENTION:
             case OpType::CASCADE_GQA_ATTENTION: {
-                int hd = node.attr.head_dim;
+                int hd       = node.attr.head_dim;
                 int ring_len = 0;
                 if (auto cit = slot_to_cache.find(node.in1); cit != slot_to_cache.end()) {
                     const auto& kspec = result.caches[cit->second];
@@ -457,19 +765,21 @@ bool compile_ir(const ModelIR&            ir,
                 }
                 sh.head_dim = hd;
                 sh.ring_len = (node.attr.ring_len > 0) ? node.attr.ring_len : ring_len;
-                sh.scale    = (node.attr.scale > 0.0f) ? node.attr.scale : (1.0f / std::sqrt(static_cast<float>(std::max(1, hd))));
+                sh.scale    = (node.attr.scale > 0.0f) ? node.attr.scale
+                                                       : (1.0f / std::sqrt(static_cast<float>(std::max(1, hd))));
                 set_slot_dim(node.out, sh.in0_dim);
                 sh.out_dim  = sh.in0_dim;
                 break;
             }
             case OpType::BIDIR_ATTENTION: {
-                const int d = sh.in0_dim;
+                const int d  = sh.in0_dim;
                 const int nh = std::max(1, sh.n_head);
                 const int hd = (node.attr.head_dim > 0) ? node.attr.head_dim : (d / nh);
-                sh.head_dim = hd;
-                sh.scale    = (node.attr.scale > 0.0f) ? node.attr.scale : (1.0f / std::sqrt(static_cast<float>(std::max(1, hd))));
+                sh.head_dim  = hd;
+                sh.scale     = (node.attr.scale > 0.0f) ? node.attr.scale
+                                                        : (1.0f / std::sqrt(static_cast<float>(std::max(1, hd))));
                 set_slot_dim(node.out, d);
-                sh.out_dim  = d;
+                sh.out_dim   = d;
                 break;
             }
             case OpType::EW_MUL:
@@ -478,8 +788,9 @@ bool compile_ir(const ModelIR&            ir,
                     return fail("Op " + std::string(op_type_name(node.op)) + " #" + std::to_string(idx) +
                                 " dim mismatch: " + std::to_string(sh.in0_dim) + " vs " + std::to_string(sh.in1_dim));
                 }
-                set_slot_dim(node.out, sh.in0_dim);
-                sh.out_dim = sh.in0_dim;
+                const int d = (sh.in0_dim > 0) ? sh.in0_dim : sh.in1_dim;
+                set_slot_dim(node.out, d);
+                sh.out_dim = d;
                 break;
             }
             case OpType::SLICE: {
@@ -520,14 +831,9 @@ bool compile_ir(const ModelIR&            ir,
                     const int d = sh.in0_dim / 3;
                     set_slot_dim(node.out, d);
                     sh.out_dim = d;
-                    if (!node.extra_outs.empty()) {
-                        for (const auto& eo : node.extra_outs) {
-                            set_slot_dim(eo, d);
-                            sh.extra_out_dims.push_back(d);
-                        }
-                    } else {
-                        if (!node.out2.empty()) set_slot_dim(node.out2, d);
-                        if (!node.bias.empty()) set_slot_dim(node.bias, d);
+                    for (const auto& eo : node.extra_outs) {
+                        set_slot_dim(eo, d);
+                        sh.extra_out_dims.push_back(d);
                     }
                 }
                 break;
@@ -681,13 +987,14 @@ bool compile_ir(const ModelIR&            ir,
                 slot_to_cache[node.out] = cidx;
                 set_slot_dim(node.out, spec.feature_dim);
                 sh.out_dim  = spec.feature_dim;
-                sh.ring_len = (m == CacheMode::Ring) ? ((node.attr.ring_len > 0) ? node.attr.ring_len : spec.length) : 0;
+                sh.ring_len = (m == CacheMode::Ring)
+                                  ? ((node.attr.ring_len > 0) ? node.attr.ring_len : spec.length)
+                                  : 0;
                 break;
             }
         }
     }
 
-    // 3. 汇总所有已解析缓存的总元素数与显存占用
     size_t total_bytes = 0;
     for (size_t i = 0; i < result.caches.size(); ++i) {
         auto& spec = result.caches[i];
@@ -702,22 +1009,19 @@ bool compile_ir(const ModelIR&            ir,
     }
     result.total_cache_bytes = total_bytes;
 
-    // 4. 自动 Prefill 尾部单 token 切片分析（等价于 llama.cpp 最后一层 FFN/LM Head 仅算末 token）
+    // Pass 4: OpTraits-driven Prefill Last-Token Slice Analysis
     if (uses_tokens && last_cross_token_op >= 0 &&
-        static_cast<size_t>(last_cross_token_op + 1) < ir.ops.size()) {
+        static_cast<size_t>(last_cross_token_op + 1) < result.ir.ops.size()) {
         const int slice_op = last_cross_token_op + 1;
 
-        // 反向活跃变量分析：找出 [slice_op .. ops.size()) 读取但尚未在该段内覆写的槽位
         std::unordered_set<std::string> live;
         live.insert("logits");
-        for (int i = static_cast<int>(ir.ops.size()) - 1; i >= slice_op; --i) {
-            const OpNode& op = ir.ops[static_cast<size_t>(i)];
+        for (int i = static_cast<int>(result.ir.ops.size()) - 1; i >= slice_op; --i) {
+            const OpNode& op = result.ir.ops[static_cast<size_t>(i)];
             if (op.op != OpType::RESIDUAL_ADD && op.op != OpType::HC_INJECT) {
                 live.erase(op.out);
             }
-            if (!op.out2.empty()) {
-                live.erase(op.out2);
-            }
+            if (!op.out2.empty()) live.erase(op.out2);
             for (const auto& eo : op.extra_outs) {
                 if (!eo.empty()) live.erase(eo);
             }
@@ -738,85 +1042,11 @@ bool compile_ir(const ModelIR&            ir,
         }
     }
 
-    // 5. 根据目标后端能力生成量化感知融合执行计划（保持原 IR 朴素清晰，由后端按 exec_plan 加速执行）
-    build_fused_exec_plan(result, weight_shapes, caps);
+    // Pass 5: Capability & Quantization-Aware Fusion Plan
+    pass_build_fused_exec_plan(result, weight_shapes, caps);
 
-    // 6. IR v2 Liveness 区间分析与物理显存池着色（将 SSA 多逻辑槽位自动压缩映射到最小物理缓冲池）
-    {
-        struct LiveRange {
-            std::string name;
-            int         start = 1000000000;
-            int         end   = -1;
-            int         dim   = 0;
-            bool        pinned = false;
-        };
-        std::unordered_map<std::string, LiveRange> ranges;
-        auto touch = [&](const std::string& s, int op_i) {
-            if (s.empty() || s == "tokens" || s == "inputs") return;
-            auto dim_it = result.slot_feature_dims.find(s);
-            if (dim_it == result.slot_feature_dims.end() || dim_it->second <= 0) return;
-            auto& r = ranges[s];
-            r.name  = s;
-            r.dim   = dim_it->second;
-            r.start = std::min(r.start, op_i);
-            r.end   = std::max(r.end, op_i);
-            if (s == "logits") r.pinned = true;
-        };
-        for (int i = 0; i < static_cast<int>(result.ir.ops.size()); ++i) {
-            const auto& op = result.ir.ops[static_cast<size_t>(i)];
-            touch(op.in0, i);
-            touch(op.in1, i);
-            touch(op.in2, i);
-            touch(op.out, i);
-            touch(op.out2, i);
-            for (const auto& eo : op.extra_outs) touch(eo, i);
-        }
-        if (result.prefill_last_token_slice_op >= 0) {
-            for (const auto& ls : result.slice_live_slots) {
-                touch(ls, result.prefill_last_token_slice_op);
-            }
-        }
-        std::vector<LiveRange> sorted;
-        sorted.reserve(ranges.size());
-        for (auto& kv : ranges) sorted.push_back(std::move(kv.second));
-        std::sort(sorted.begin(), sorted.end(), [](const LiveRange& a, const LiveRange& b) {
-            if (a.start != b.start) return a.start < b.start;
-            return a.name < b.name;
-        });
-
-        std::vector<int> buf_last_end;
-        std::vector<bool> buf_pinned;
-        for (const auto& r : sorted) {
-            int chosen = -1;
-            if (!r.pinned) {
-                // 优先复用已释放且维度最接近的物理槽，避免小槽被大槽无谓撑大
-                int best_diff = 1000000000;
-                for (int b = 0; b < static_cast<int>(buf_last_end.size()); ++b) {
-                    if (!buf_pinned[static_cast<size_t>(b)] && buf_last_end[static_cast<size_t>(b)] < r.start) {
-                        int diff = std::abs(result.phys_buf_dims[static_cast<size_t>(b)] - r.dim);
-                        if (diff < best_diff) {
-                            best_diff = diff;
-                            chosen = b;
-                        }
-                    }
-                }
-            }
-            if (chosen < 0) {
-                chosen = static_cast<int>(result.phys_buf_dims.size());
-                result.phys_buf_dims.push_back(r.dim);
-                buf_last_end.push_back(r.end);
-                buf_pinned.push_back(r.pinned);
-            } else {
-                result.phys_buf_dims[static_cast<size_t>(chosen)] =
-                    std::max(result.phys_buf_dims[static_cast<size_t>(chosen)], r.dim);
-                buf_last_end[static_cast<size_t>(chosen)] = r.end;
-            }
-            result.slot_to_phys_buf[r.name] = chosen;
-        }
-        size_t total_elems = 0;
-        for (int d : result.phys_buf_dims) total_elems += static_cast<size_t>(d);
-        result.total_phys_buf_elems_per_tok = total_elems;
-    }
+    // Pass 6: Post-Fusion Liveness Coloring & In-Place Coalescing (zero buffers for fused-away temps)
+    pass_allocate_phys_bufs_post_fusion(result);
 
     out_compiled = std::move(result);
     return true;

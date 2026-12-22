@@ -1700,9 +1700,18 @@ private:
                 continue;
             }
 
+            if (step.kind == FusedStepKind::FusedParallelLinear) {
+                for (int oi = step.op_begin; oi < step.op_end; ++oi) {
+                    if (!launch_gemv(ops[static_cast<size_t>(oi)])) return false;
+                }
+                continue;
+            }
+
             if (step.kind == FusedStepKind::FusedGateUpSwiGLU) {
-                const auto& ng = ops[static_cast<size_t>(step.op_begin)];
-                const auto& nu = ops[static_cast<size_t>(step.op_begin + 1)];
+                const int g_idx = (step.gate_op_idx >= 0) ? step.gate_op_idx : step.op_begin;
+                const int u_idx = (step.up_op_idx   >= 0) ? step.up_op_idx   : (step.op_begin + 1);
+                const auto& ng = ops[static_cast<size_t>(g_idx)];
+                const auto& nu = ops[static_cast<size_t>(u_idx)];
                 const auto& ns = ops[static_cast<size_t>(step.op_begin + 2)];
                 const DeviceWeight* wg = find_weight(ng.weight);
                 const DeviceWeight* wu = find_weight(nu.weight);
@@ -1739,8 +1748,10 @@ private:
             }
 
             if (step.kind == FusedStepKind::FusedGateUpGeGLU) {
-                const auto& ng = ops[static_cast<size_t>(step.op_begin)];
-                const auto& nu = ops[static_cast<size_t>(step.op_begin + 1)];
+                const int g_idx = (step.gate_op_idx >= 0) ? step.gate_op_idx : step.op_begin;
+                const int u_idx = (step.up_op_idx   >= 0) ? step.up_op_idx   : (step.op_begin + 1);
+                const auto& ng = ops[static_cast<size_t>(g_idx)];
+                const auto& nu = ops[static_cast<size_t>(u_idx)];
                 const auto& ns = ops[static_cast<size_t>(step.op_begin + 2)];
                 const DeviceWeight* wg = find_weight(ng.weight);
                 const DeviceWeight* wu = find_weight(nu.weight);
@@ -1923,7 +1934,7 @@ private:
                 }
                 case OpType::SLICE_QKV: {
                     const std::string& k_slot = (node.extra_outs.size() >= 2) ? node.extra_outs[0] : node.out2;
-                    const std::string& v_slot = (node.extra_outs.size() >= 2) ? node.extra_outs[1] : node.bias;
+                    const std::string& v_slot = (node.extra_outs.size() >= 2) ? node.extra_outs[1] : "";
                     const int d = sh.out_dim;
                     const int total = 3 * d;
                     cuda_kernels::slice_qkv_f32_kernel<<<(total + 255) / 256, 256, 0, stream_>>>(
@@ -2573,7 +2584,7 @@ private:
             }
             case OpType::SLICE_QKV: {
                 const std::string& k_slot = (node.extra_outs.size() >= 2) ? node.extra_outs[0] : node.out2;
-                const std::string& v_slot = (node.extra_outs.size() >= 2) ? node.extra_outs[1] : node.bias;
+                const std::string& v_slot = (node.extra_outs.size() >= 2) ? node.extra_outs[1] : "";
                 const int d = sh.out_dim;
                 const int total = L * d;
                 cuda_kernels::slice_qkv_f32_kernel<<<(total + 255) / 256, 256, 0, stream_>>>(

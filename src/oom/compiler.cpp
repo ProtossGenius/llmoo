@@ -1037,7 +1037,7 @@ private:
                 Slot q = builder_.temp_var();
                 Slot k = builder_.temp_var();
                 Slot v = builder_.temp_var();
-                OpNode n{OpType::SLICE_QKV, -1, lhs.s_val, "", "", q.name, "", v.name, k.name, {}};
+                OpNode n{OpType::SLICE_QKV, -1, lhs.s_val, "", "", q.name, "", "", "", {}};
                 n.extra_outs = {k.name, v.name};
                 builder_.emit(std::move(n));
                 RtVal tup;

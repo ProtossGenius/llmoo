@@ -561,3 +561,126 @@ TEST(IrPassTest, IrV2SsaLivenessAndValidation) {
     EXPECT_FALSE(llmoo::compile_ir(g.build(), cfg, bad_shapes, bad_compiled, &err));
     EXPECT_NE(err.find("mismatch"), std::string::npos) << err;
 }
+
+TEST(IrPassTest, StrategyDrivenOptimizerPassesAndPostFusionLiveness) {
+    llmoo::ModelConfig cfg;
+    cfg.arch = "opt_test";
+    cfg.set("n_embd", 64);
+    cfg.set("n_ff", 128);
+    cfg.set("n_head", 2);
+    cfg.set("n_head_kv", 1);
+    cfg.set("head_dim", 32);
+    cfg.set("n_vocab", 32);
+    cfg.set("n_ctx", 64);
+
+    // 1. Test:
+    //    - 4-way same-input LINEAR hoisting -> FusedParallelLinear (N=4)
+    //    - Reversed up-before-gate FusedGateUpSwiGLU (order-independent!)
+    //    - FusedRopeCache on CACHE_RING (SWA)
+    //    - FusedResidualNorm on SSA EW_ADD + RMS_NORM (with add_one_weight=true)
+    //    - Identity SCALE(1.0) elimination
+    //    - Post-fusion Liveness allocates ZERO buffers for fused-away gate/up/rope temps
+    llmoo::GraphBuilder g("opt_test");
+    auto k_ring = g.cached_var("k_ring", 16, llmoo::DType::F16);
+    auto v_ring = g.cached_var("v_ring", 16, llmoo::DType::F16);
+
+    llmoo::Slot x = g.tokens >> llmoo::embedding("emb.weight") >> llmoo::scale(1.0f);
+    g.for_each_layer(1, [&](int) {
+        llmoo::Slot h  = x >> llmoo::rmsnorm("n0.weight");
+        // 4 independent projections from h, separated by non-conflicting ops
+        llmoo::Slot p0 = h >> llmoo::linear("p0.weight");
+        llmoo::Slot p1 = h >> llmoo::linear("p1.weight");
+        llmoo::Slot k  = p1 >> llmoo::rope_neox() >> llmoo::cache_ring(k_ring, 16);
+        llmoo::Slot p2 = h >> llmoo::linear("p2.weight");
+        llmoo::Slot p3 = h >> llmoo::linear("p3.weight");
+        llmoo::Slot v  = p2 >> llmoo::cache_ring(v_ring, 16);
+        llmoo::Slot o  = p0 >> llmoo::gqa_attention(k, v) >> llmoo::linear("wo.weight");
+        llmoo::Slot o2 = o >> llmoo::ew_add(p3);
+        // Pure SSA EW_ADD followed by add_one_weight RMSNorm
+        x = x >> llmoo::ew_add(o2);
+        llmoo::OpAttr add1;
+        add1.add_one_weight = true;
+        llmoo::Slot fh   = x >> llmoo::rmsnorm("n1.weight", add1);
+        // Intentionally emit UP *before* GATE to test order-independent FusedGateUpSwiGLU!
+        llmoo::Slot up   = fh >> llmoo::linear("up.weight");
+        llmoo::Slot gate = fh >> llmoo::linear("gate.weight");
+        llmoo::Slot ff   = up >> llmoo::swiglu(gate) >> llmoo::linear("down.weight");
+        x = x >> llmoo::ew_add(ff);
+    });
+    x >> llmoo::linear("head.weight") >> g.logits;
+
+    llmoo::TensorShapeMap shapes;
+    shapes["emb.weight"]  = {{64, 32}};
+    shapes["n0.weight"]   = {{64}};
+    shapes["n1.weight"]   = {{64}};
+    shapes["p0.weight"]   = {{64, 64}};
+    shapes["p1.weight"]   = {{64, 32}};
+    shapes["p2.weight"]   = {{64, 32}};
+    shapes["p3.weight"]   = {{64, 64}};
+    shapes["wo.weight"]   = {{64, 64}};
+    shapes["up.weight"]   = {{64, 128}};
+    shapes["gate.weight"] = {{64, 128}};
+    shapes["down.weight"] = {{128, 64}};
+    shapes["head.weight"] = {{64, 32}};
+
+    llmoo::TargetCapabilities caps;
+    caps.fuse_qkv             = true;
+    caps.fuse_parallel_linear = true;
+    caps.fuse_gate_up_swiglu  = true;
+    caps.fuse_rope_cache      = true;
+    caps.fuse_residual_norm   = true;
+    caps.fuse_linear_residual = true;
+
+    llmoo::CompiledIR compiled;
+    std::string err;
+    ASSERT_TRUE(llmoo::compile_ir(g.build(), cfg, shapes, caps, compiled, &err)) << err;
+
+    int n_par4 = 0, n_gu = 0, n_rc_ring = 0, n_rn_ew = 0, n_lin_res = 0, n_scale = 0;
+    for (const auto& op : compiled.ir.ops) {
+        if (op.op == llmoo::OpType::SCALE) ++n_scale;
+    }
+    EXPECT_EQ(n_scale, 0); // Identity SCALE(1.0) eliminated!
+
+    for (const auto& st : compiled.exec_plan) {
+        if (st.kind == llmoo::FusedStepKind::FusedParallelLinear && (st.op_end - st.op_begin) == 4) {
+            ++n_par4;
+        }
+        if (st.kind == llmoo::FusedStepKind::FusedGateUpSwiGLU) {
+            ++n_gu;
+            // Verify gate_op_idx and up_op_idx point to the exact reversed weights!
+            ASSERT_GE(st.gate_op_idx, 0);
+            ASSERT_GE(st.up_op_idx, 0);
+            EXPECT_EQ(compiled.ir.ops[static_cast<size_t>(st.gate_op_idx)].weight, "gate.weight");
+            EXPECT_EQ(compiled.ir.ops[static_cast<size_t>(st.up_op_idx)].weight, "up.weight");
+            // Post-fusion Liveness: fused-away gate and up outputs must NOT be allocated in slot_to_phys_buf!
+            const auto& g_out = compiled.ir.ops[static_cast<size_t>(st.gate_op_idx)].out;
+            const auto& u_out = compiled.ir.ops[static_cast<size_t>(st.up_op_idx)].out;
+            EXPECT_EQ(compiled.slot_to_phys_buf.count(g_out), 0u);
+            EXPECT_EQ(compiled.slot_to_phys_buf.count(u_out), 0u);
+        }
+        if (st.kind == llmoo::FusedStepKind::FusedRopeCache &&
+            compiled.ir.ops[static_cast<size_t>(st.op_begin + 1)].op == llmoo::OpType::CACHE_RING) {
+            ++n_rc_ring;
+            // Fused-away rope temp must NOT be allocated in slot_to_phys_buf!
+            const auto& r_out = compiled.ir.ops[static_cast<size_t>(st.op_begin)].out;
+            EXPECT_EQ(compiled.slot_to_phys_buf.count(r_out), 0u);
+        }
+        if (st.kind == llmoo::FusedStepKind::FusedResidualNorm &&
+            compiled.ir.ops[static_cast<size_t>(st.op_begin)].op == llmoo::OpType::EW_ADD) {
+            ++n_rn_ew;
+            // In-place coalescing: EW_ADD out shares exact physical buffer ID with dying in0!
+            const auto& r = compiled.ir.ops[static_cast<size_t>(st.op_begin)];
+            ASSERT_TRUE(compiled.slot_to_phys_buf.count(r.in0));
+            ASSERT_TRUE(compiled.slot_to_phys_buf.count(r.out));
+            EXPECT_EQ(compiled.slot_to_phys_buf.at(r.in0), compiled.slot_to_phys_buf.at(r.out));
+        }
+        if (st.kind == llmoo::FusedStepKind::FusedLinearResidual) {
+            ++n_lin_res;
+        }
+    }
+    EXPECT_EQ(n_par4, 1);
+    EXPECT_EQ(n_gu, 1);
+    EXPECT_EQ(n_rc_ring, 1);
+    EXPECT_EQ(n_rn_ew, 1);
+    EXPECT_GE(n_lin_res, 1);
+}
