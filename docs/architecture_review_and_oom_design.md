@@ -24,11 +24,9 @@
 - **技术澄清**：传统 ASR（Whisper）、变声器（RVC/VITS）和纯扩散文生图并不都内置自回归 LLM，不过 2025–2026 年的新架构已全面向 Transformer / Codec-LLM / DiT 融合。如果为每种模态引入黑盒宏算子，会重演当前 `qwen4.cpp` 把 90% 逻辑塞进 7 个专有宏算子导致其他 4 个后端全为空桩的架构退化。
 - **最优修正**：仅在 IR 与 `.oom` 中扩展**正交、通用的基础张量原语**（`CONV1D`、`CROSS_ATTENTION`、`SPLIT`、`TRANSPOSE`、`MEAN_POOL`、`L2_NORM`），用 `.oom` 声明 `whisper.oom`（语音转文字）、`embedding.oom`（向量嵌入）、`codec_tts.oom`（TTS 与变声器声学建模）、`image_gen.oom`（DiT/AR 文生图）和 `qwen_vision.oom`（视觉编码器），搭配零重度依赖的 C++ WAV/Mel DSP 与 PNG 编解码模块，在 `llmoo_server` 挂载标准 OpenAI 兼容路由。
 
-### 4. 免费网页版 Google Colab（`colab.research.google.com`）硬件边界与 25 天自动清理机制
-- **硬件边界澄清（零付费原则）**：免费网页版 Google Colab（Free Tier，不花任何算力单元也不使用付费 GCP / Colab Enterprise）仅分配 **NVIDIA T4（15–16 GB VRAM，`sm_75`，320 GB/s GDDR6，原生支持 INT8 `dp4a` 与 FP16 TensorCore）**；网页版 Colab 上的 `>=24 GB` GPU（`L4 24GB`、`A100 40/80GB`）均属于付费 Colab Pro / Pay-As-You-Go 档位。
-- **工程最优方案（严格零付费）**：
-  1. **云端免费 GPU 评测**：严格仅使用免费网页版 Colab 的 **`T4 (16 GB VRAM)`**（通过官方 `google-colab-cli` 或可复现 `.ipynb`，单次批量运行所有 `<16 GB` 完整装入显存的主流模型并立即销毁会话，零空转）；同时对 Google Drive `/content/drive/MyDrive/llmoo_models_25d` 目录在启动时自动清理 `mtime > 25 天` 的缓存模型（Google Drive 原生不支持目录级 25 天 TTL，因此由脚本启动钩子自动维护）。
-  2. **超大模型（>16 GB）零费用评测**：本机 Apple M5 Max 拥有 128 GiB 统一内存（约 107.5 GiB GPU 可用工作集、546 GB/s 物理墙），零费用直接在本地 GPU 显存中完整评测 `HY-MT1.5-7B-8bit`、`Qwen3.5-27B-6bit` 与 `Qwen4-35B-A3B-oQ8e-mtp`。
+### 4. Google AI Ultra 网页版 Colab（`colab` CLI）与 25 天自动清理机制
+- **零额外 GCP 费用原则**：面向 Google AI Ultra 订阅用户，直接使用官方 `colab` CLI 连接网页版 Google Colab（`colab.research.google.com`）自带的 `>=24 GB` 显存卡（**NVIDIA L4 24GB** / A100），不启用任何按量计费的 GCP Colab Enterprise / GCE / GCS 服务。
+- **25 天缓存自动清理**：Google Drive 原生不支持目录级 25 天 TTL 生命周期删除，因此在 Colab 批量脚本启动时自动检查 `/content/drive/MyDrive/llmoo_models_25d` 目录并清理 `mtime > 25 天` 的模型缓存，避免重复下载且不无限占用空间；批量评测完成后在 `finally` 块立即释放 Colab 会话，零空转等待。
 
 ### 5. `oom-lsp-release` 二进制分支与 Neovim 本地配置保护
 - `oom-lsp` 源码与测试保留在 `master`（直接复用 `llmoo` 的 C++20 `.oom` 词法/语法/类型推导内核，确保 LSP 与运行时零语义漂移）；编译产出的 macOS（`arm64` / `x86_64`）与 Linux（`x86_64` / `arm64`）可执行文件仅提交至独立分支 `oom-lsp-release`，不污染 `master` 仓库体积。
@@ -196,5 +194,5 @@ cache_mode   := 'Append' | 'Ring' | 'Set'
   - `embedding.oom` -> `POST /v1/embeddings`
   - `qwen_vision.oom` + 动态模型族 Chat Template -> `POST /v1/chat/completions` & `POST /v1/responses`（多模态 `image_url` / `input_audio`）
 
-### 6.3 免费网页版 Colab（T4 16GB）单次批量验证与 Google Drive 25 天自动清理缓存
-- 本地完成所有 CUDA `Q4_0`/`Q4_K`/`Q6_K` `dp4a`（`sm_75` T4 原生加速）核、Split-K FlashDecoding 核（打满 T4 全部 40 个 SM）及尾融合核开发与本地三后端单测后，**严格零付费**仅使用免费网页版 Colab **NVIDIA T4（16 GB VRAM，320 GB/s 物理墙）** 一次性批量跑完所有可完整装入 T4 显存的近一年主流模型（`Qwen2.5-0.5B-Q8_0`、`Llama-3.2-3B-Q8_0`、`Gemma-3-4B/Gemma-4-E2B`、`Qwen3-8B-Q4_K_M`、`DeepSeek-R1-Distill-Qwen-7B-Q4_K_M`）物理墙评测并立即释放会话；模型统一缓存在 Google Drive `/content/drive/MyDrive/llmoo_models_25d`（启动自动清理 `mtime > 25 天` 文件）。
+### 6.3 Google AI Ultra 网页版 Colab（>=24GB L4）单次批量验证与 Google Drive 25 天自动清理缓存
+- 本地完成所有 CUDA `Q4_0`/`Q4_K`/`Q6_K` `dp4a` / `sm_80+` 核、Split-K FlashDecoding 核及尾融合核开发与本地三后端单测后，通过官方 `colab` CLI 一次性申请一台网页版 Colab **NVIDIA L4（24 GB VRAM，`sm_89`，300 GB/s 物理墙）** 批量跑完所有可完整装入 24 GB 显存的近一年主流模型（`Qwen2.5-0.5B-Q8_0`、`Llama-3.2-3B-Q8_0`、`Gemma-3-4B/Gemma-4-E2B`、`Qwen3-8B`、`DeepSeek-R1-Distill-Qwen-14B-Q4_K_M`）物理墙评测并立即释放会话；模型统一缓存在 Google Drive `/content/drive/MyDrive/llmoo_models_25d`（启动自动清理 `mtime > 25 天` 文件）。
