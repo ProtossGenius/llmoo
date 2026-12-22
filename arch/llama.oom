@@ -50,11 +50,11 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
         let k_n = exists(b.attn_k_norm) ? (k_raw >> rmsnorm(b.attn_k_norm, head_dim=a.head_dim)) : k_raw;
 
         let q = use_freqs
-            ? (q_n >> rope_neox(a.rope_freqs, n_head=a.n_head, head_dim=a.head_dim))
-            : (q_n >> rope_neox(n_head=a.n_head, head_dim=a.head_dim));
+            ? (q_n >> rope_neox(a.rope_freqs, n_head=a.n_head, head_dim=a.head_dim, interleaved=true))
+            : (q_n >> rope_neox(n_head=a.n_head, head_dim=a.head_dim, interleaved=true));
         let k_r = use_freqs
-            ? (k_n >> rope_neox(a.rope_freqs, n_head=a.n_head_kv, head_dim=a.head_dim))
-            : (k_n >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim));
+            ? (k_n >> rope_neox(a.rope_freqs, n_head=a.n_head_kv, head_dim=a.head_dim, interleaved=true))
+            : (k_n >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, interleaved=true));
         let k = k_r >> cache_append(a.k_cache);
         let v = v_raw >> cache_append(a.v_cache);
 

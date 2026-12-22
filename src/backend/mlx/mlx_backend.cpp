@@ -6115,12 +6115,13 @@ private:
                     const float rbase = (sh.rope_base > 0.0f) ? sh.rope_base : cfg_.get_float("rope_base", 10000.0f);
                     const int rope_dims = std::max(2, static_cast<int>(std::lround(static_cast<float>(hd) * orig.attr.rope_rotary)));
                     mx::array x4 = mx::transpose(mx::reshape(in, {1, n_tokens, n_h, hd}), {0, 2, 1, 3});
+                    const bool traditional = orig.attr.rope_interleaved;
                     if (st.dw) {
                         slots[static_cast<size_t>(st.out)] =
-                            mx::fast::rope(x4, rope_dims, false, std::nullopt, 1.0f, n_past, *st.dw);
+                            mx::fast::rope(x4, rope_dims, traditional, std::nullopt, 1.0f, n_past, *st.dw);
                     } else {
                         slots[static_cast<size_t>(st.out)] =
-                            mx::fast::rope(x4, rope_dims, false, rbase, 1.0f, n_past);
+                            mx::fast::rope(x4, rope_dims, traditional, rbase, 1.0f, n_past);
                     }
                     break;
                 }

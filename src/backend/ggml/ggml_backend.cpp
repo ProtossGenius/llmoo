@@ -780,9 +780,10 @@ public:
         const float  rope_base = (node.attr.rope_base > 0.0f) ? node.attr.rope_base : cfg_.get_float("rope_base", 10000.0f);
         ggml_tensor* freqs     = node.weight.empty() ? nullptr : get_weight(node.weight);
         ggml_tensor* v3        = ggml_reshape_3d(c.ctx, in, hd, n_h, c.n_tokens);
+        const int    rope_mode = node.attr.rope_interleaved ? GGML_ROPE_TYPE_NORMAL : GGML_ROPE_TYPE_NEOX;
         c.slots[node.out] = ggml_rope_ext(
             c.ctx, v3, c.inp_pos, freqs,
-            rope_dims, GGML_ROPE_TYPE_NEOX, 0,
+            rope_dims, rope_mode, 0,
             rope_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
     }
 

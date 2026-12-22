@@ -1,6 +1,6 @@
 # llmoo
 
-`llmoo` 是一个轻量级、现代 C++20 多后端深度学习推理与训练框架，采用声明式流式图 DSL + IR 编译 Pass 架构，原生支持 **GGML (Metal/CUDA/CPU)**、**Apple Silicon MLX C++** 与 **纯 CPU** 三套后端。
+`llmoo` 是一个轻量级、现代 C++20 多后端深度学习推理与训练框架，采用强类型 `.oom` 声明式图 DSL + 策略驱动 6-Pass IR 优化器架构，原生支持 **Apple Silicon MLX C++ (Metal 4 NAX)**、**AMD ROCm / HIP (`gfx1100`)**、**NVIDIA CUDA**、**GGML (Metal/CUDA/CPU)** 与 **纯 CPU** 五套后端。
 
 ## 核心特性
 
@@ -18,7 +18,7 @@
 - **OpenAI 兼容全模态 HTTP API 服务（`llmoo_server`）**
   - 复用成熟轻量的 `third_party/cpp-httplib` 子模块，原生提供 `GET /health`、`GET /v1/models`、`POST /v1/responses`（支持工具调用与 SSE）、`POST /v1/chat/completions`（支持动态多模型聊天模板、SSE 流式与多模态 `image_url`/`input_audio` 内容）、`POST /v1/completions`、`POST /v1/embeddings`、`POST /v1/audio/transcriptions`（Whisper / ASR，支持 multipart WAV 与 JSON base64）、`POST /v1/audio/speech`（TTS -> PCM16 WAV）、`POST /v1/audio/voice_conversion`（变声器音高/共振峰变换）与 `POST /v1/images/generations`（DiT 文生图 -> PNG base64）。
 - **2025–2026 主流大模型与多模态 `.oom` 架构全覆盖**
-  - 语言模型：`arch/qwen2.oom`、`arch/qwen3.oom`、`arch/qwen3_5.oom`（64 层 3:1 GDN + Partial-RoPE Gated Full Attention）、`arch/qwen4.oom`、`arch/gemma4.oom`、`arch/hunyuan.oom`（`HY-MT1.5`）、`arch/llama.oom`（Llama 3/4 & Mistral）、`arch/deepseek_mla.oom`（DeepSeek-V2/V3/R1 MLA）。
+  - 语言模型：`arch/qwen2.oom`、`arch/qwen3.oom`、`arch/qwen3_5.oom`（64 层 3:1 GDN + Partial-RoPE Gated Full Attention）、`arch/qwen4.oom`、`arch/gemma3.oom`（5:1 SWA + QK-Norm + GeGLU）、`arch/gemma4.oom`、`arch/hunyuan.oom`（`HY-MT1.5`）、`arch/llama.oom`（Llama 3/4 & Mistral，支持 `interleaved=true` 相邻对 RoPE）、`arch/deepseek_mla.oom`（DeepSeek-V2/V3/R1 MLA）。
   - 多模态与专用模型：`arch/qwen_vision.oom`（ViT）、`arch/whisper.oom`（2×Conv1D + 双向编码器 + Cross-Attention 解码器 ASR）、`arch/embedding.oom`（MeanPool + L2Norm 向量编码器）、`arch/codec_tts.oom`（语音合成与变声声学模型）、`arch/image_gen.oom`（DiT 文生图模型）、`arch/mnist_mlp.oom`。
 - **同头多请求 IR 图优化（Shared-Prefix Multi-Request / Hydragen Cascade Attention）**
   - 新增 `compile_shared_prefix_ir` IR-to-IR 编译 Pass 与 `CASCADE_GQA_ATTENTION` 算子：将标准 GQA Transformer 图自动改写为 **Phase 1（单份共享前缀 KV `[1, Hkv, P, D]`）+ Phase 2（批量私有后缀 KV `[B, Hkv, S_cap, D]` + Split-P Hydragen/Cascade Online-Softmax LSE 融合核）**。
@@ -60,6 +60,8 @@ llmoo/
 │   ├── server/openai_api.cpp   # HTTP API 路由
 │   ├── data/mnist_dataset.cpp  # MNIST IDX 解析器
 │   └── backend/
+│       ├── cuda/               # cuda_backend.cu + cuda_kernels.cuh（原生 CUDA 8-lane/SB Q4_K/Q6_K/Q4_0/Q8_0 + CUDA Graph）
+│       ├── rocm/               # rocm_backend.hip + rocm_kernels.cuh（原生 ROCm 7.1 RDNA3 Wave32 dp4a + WMMA + HIP Graph）
 │       ├── ggml/ggml_backend.cpp
 │       ├── mlx/                # mlx_backend.cpp + qwen4_ple.hpp (128-shard N-gram PLE)
 │       └── cpu/cpu_backend.cpp
@@ -325,6 +327,23 @@ x >> linear("state.weight") >> cache_set(ssm_state) >> s;
 | **`Qwen3.5-27B-6bit`** (`qwen3_5.oom`, 64L GDN+Attn) | MLX NAX | `19.86 GB` | `26.06 tok/s` | `1,184 tok/s` | **`25.21 tok/s`** | **`96.7%`**（与 `mlx_lm` Top-3 1 ULP 对齐） |
 | **`Qwen4-35B-A3B-oQ8e-mtp`** (`qwen4.oom`, No-MTP, PLE SSD) | MLX NAX | `3.35 GB` | `150.28 tok/s` | `3,559 tok/s` | **`118.88 tok/s`** | **`79.1%`**（~95% 8-bit `qmv` 极限） |
 | **`Qwen4-35B-A3B-oQ8e-mtp`** (`qwen4.oom`, `--mtp --continue`) | MLX NAX | `3.35 GB` | `148.38 tok/s` | `2,998 tok/s` | **`164.80 tok/s`** | **`111.1%`**（`86.6%` 接收率, `2.91 tok/轮`） |
+
+---
+
+### 5. AMD Radeon RX 7900 XTX（24GB `gfx1100`, ROCm 7.1）6 模型物理墙与 `llama.cpp` 对比实测
+
+全部模型均完全装入 24 GB 显存并通过声明式 `.oom` 脚本与 ROCm 7.1 原生后端运行（39/39 CTest 全通过；持续显存带宽物理墙 `816.0 GB/s`，`r=3` 次平均；详细分析与迭代记录见 [`reports/amd_7900xtx_24gb_rocm_phys_wall.md`](reports/amd_7900xtx_24gb_rocm_phys_wall.md)）：
+
+| 模型（`.oom` 脚本） | 显存 / 活跃访存 | 理论 Decode 物理墙 | `llmoo` Prefill | `llama.cpp` Prefill | `llmoo` Decode | **物理墙达成率** | `llama.cpp` Decode |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen2.5-0.5B-Q8_0`** (`qwen2.oom`) | `0.63 GiB` / `500.8 MB` | `1,551.6 tok/s` | **`26,821.7 tok/s` (+46.5%)** | `18,306.1 tok/s` | **`615.1 tok/s` (+36.6%)** | `39.6%` | `450.2 tok/s` |
+| **`Llama-3.2-3B-Q8_0`** (`llama.oom`) | `3.19 GiB` / `3,255.9 MB` | `238.5 tok/s` | **`4,006.9 tok/s` (+5.0%)** | `3,814.7 tok/s` | `153.9 tok/s` | `64.5%` | `163.8 tok/s` |
+| **`Qwen3-8B-Q4_K_M`** (`qwen3.oom`) | `4.68 GiB` / `4,455.4 MB` | `174.3 tok/s` | `2,029.1 tok/s` | `3,369.1 tok/s` | `104.8 tok/s` | `60.1%` | `124.6 tok/s` |
+| **`Qwen3-8B-Q8_0`** (`qwen3.oom`) | `8.11 GiB` / `7,669.8 MB` | `101.3 tok/s` | `1,655.4 tok/s` | `2,030.8 tok/s` | `62.0 tok/s` | `61.2%` | `88.6 tok/s` |
+| **`DeepSeek-R1-Distill-Qwen-14B-Q4_K_M`** (`qwen2.oom`) | `8.37 GiB` / `8,148.4 MB` | `95.4 tok/s` | `1,148.1 tok/s` | `1,783.9 tok/s` | `64.8 tok/s` | **`68.0%`** | `75.5 tok/s` |
+| **`Gemma-3-27B-it-Q6_K_L`** (`gemma3.oom`, `p=64`) | `20.96 GiB` / `21,459.4 MB` | `36.2 tok/s` | `306.1 tok/s` | `484.8 tok/s` | **`29.2 tok/s`** | **`80.8%`** | `32.9 tok/s` |
+
+> 通过 Roofline 指导迭代（8-lane/super-block 合并 `uint4` + SWAR `dp4a_i8` 2-row GEMV + 32-thread Wave32 FP16 解量化 + `HIP_R_16F` RDNA3 Tensile WMMA 融合核），`Qwen3-8B-Q4_K_M` 较 V1 初版实现 **Prefill `2.99×`（`679.7 -> 2,029.1 tok/s`）、Decode `2.08×`（`50.3 -> 104.8 tok/s`）** 加速，21 GB 级 `Gemma-3-27B-Q6_K_L` 在 24 GB 显存内达到 **80.8% 物理带宽墙**；同时同套合并 8-lane/SB 核已同步移植至原生 CUDA 后端。
 
 ---
 

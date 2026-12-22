@@ -888,20 +888,22 @@ private:
         }
 
         if (op == "rope_neox") {
-            bool has_f = false, has_nh = false, has_hd = false, has_rb = false, has_rf = false;
+            bool has_f = false, has_nh = false, has_hd = false, has_rb = false, has_rf = false, has_il = false;
             RtVal fv = eval_named(0, "freqs", has_f);
             RtVal nh = eval_kw("n_head", has_nh);
             RtVal hd = eval_kw("head_dim", has_hd);
             RtVal rb = eval_kw("rope_base", has_rb);
             RtVal rf = eval_kw("rotary_factor", has_rf);
+            RtVal il = eval_kw("interleaved", has_il);
             if (!err.empty()) return {};
             Slot out = builder_.temp_var();
             OpNode n{OpType::ROPE_NEOX, -1, lhs.s_val, "", "", out.name,
                      has_f ? resolve_weight_for_op(fv, true) : "", "", "", {}};
-            if (has_nh) n.attr.n_head      = static_cast<int>(nh.as_int());
-            if (has_hd) n.attr.head_dim    = static_cast<int>(hd.as_int());
-            if (has_rb) n.attr.rope_base   = static_cast<float>(rb.as_double());
-            if (has_rf) n.attr.rope_rotary = static_cast<float>(rf.as_double());
+            if (has_nh) n.attr.n_head           = static_cast<int>(nh.as_int());
+            if (has_hd) n.attr.head_dim         = static_cast<int>(hd.as_int());
+            if (has_rb) n.attr.rope_base        = static_cast<float>(rb.as_double());
+            if (has_rf) n.attr.rope_rotary      = static_cast<float>(rf.as_double());
+            if (has_il) n.attr.rope_interleaved = il.b_val;
             builder_.emit(std::move(n));
             return RtVal::make_slot(out.name);
         }

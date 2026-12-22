@@ -163,7 +163,8 @@ struct OpAttr {
     int   slice_offset   = 0;     // SLICE 特征维偏移
     int   slice_len      = 0;     // SLICE 特征维长度
     int   shared_layer   = -1;    // 跨层 KV 共享源层号（>=0 表示复用源层 cache）
-    bool  add_one_weight = false; // Gemma 系列 RMSNorm (1 + weight) 语义
+    bool  add_one_weight   = false; // Gemma 系列 RMSNorm (1 + weight) 语义
+    bool  rope_interleaved = false; // Llama/Mistral 传统相邻对 (2i, 2i+1) RoPE 布局
     int   kernel_size    = 0;     // CONV1D 卷积核宽（0 => 由权重 shape 自动推导）
     int   stride         = 1;     // CONV1D 步长
     int   padding        = 0;     // CONV1D 对称填充

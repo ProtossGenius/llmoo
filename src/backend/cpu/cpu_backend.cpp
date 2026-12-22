@@ -535,9 +535,15 @@ public:
                     double ang = static_cast<double>(pos) * freq;
                     float cs = static_cast<float>(std::cos(ang));
                     float sn = static_cast<float>(std::sin(ang));
-                    float x0 = xr[i], x1 = xr[i + half];
-                    yr[i]        = x0 * cs - x1 * sn;
-                    yr[i + half] = x0 * sn + x1 * cs;
+                    if (node.attr.rope_interleaved) {
+                        float x0 = xr[2 * i], x1 = xr[2 * i + 1];
+                        yr[2 * i]     = x0 * cs - x1 * sn;
+                        yr[2 * i + 1] = x0 * sn + x1 * cs;
+                    } else {
+                        float x0 = xr[i], x1 = xr[i + half];
+                        yr[i]        = x0 * cs - x1 * sn;
+                        yr[i + half] = x0 * sn + x1 * cs;
+                    }
                 }
             }
         }
