@@ -978,9 +978,11 @@ private:
             return RtVal::make_slot(out.name);
         }
 
-        if (op == "relu" || op == "gelu" || op == "silu") {
+        if (op == "relu" || op == "gelu" || op == "silu" || op == "sigmoid") {
             Slot out = builder_.temp_var();
-            OpType ot = (op == "relu") ? OpType::RELU : (op == "gelu" ? OpType::GELU : OpType::SILU);
+            OpType ot = (op == "relu") ? OpType::RELU
+                      : (op == "gelu" ? OpType::GELU
+                                      : (op == "silu" ? OpType::SILU : OpType::SIGMOID));
             builder_.emit({ot, -1, lhs.s_val, "", "", out.name, "", "", "", {}});
             return RtVal::make_slot(out.name);
         }

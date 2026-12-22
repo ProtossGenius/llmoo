@@ -1439,6 +1439,13 @@ __global__ void silu_kernel(const float* __restrict__ x, float* __restrict__ y, 
     }
 }
 
+__global__ void sigmoid_kernel(const float* __restrict__ x, float* __restrict__ y, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        y[i] = 1.0f / (1.0f + expf(-x[i]));
+    }
+}
+
 __global__ void gelu_kernel(const float* __restrict__ x, float* __restrict__ y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {

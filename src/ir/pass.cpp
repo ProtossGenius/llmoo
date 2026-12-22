@@ -810,6 +810,7 @@ bool compile_ir(const ModelIR&            ir,
             case OpType::RELU:
             case OpType::GELU:
             case OpType::SILU:
+            case OpType::SIGMOID:
             case OpType::SWIGLU:
             case OpType::GEGLU:
             case OpType::SCALE:

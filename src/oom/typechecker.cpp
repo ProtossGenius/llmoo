@@ -90,6 +90,7 @@ const std::vector<BuiltinOpDoc>& oom_builtin_op_docs() {
         {"relu", "T[..S] >> relu() -> T[..S]", "Rectified Linear Unit activation.", "relu()", {}},
         {"gelu", "T[..S] >> gelu() -> T[..S]", "Gaussian Error Linear Unit activation.", "gelu()", {}},
         {"silu", "T[..S] >> silu() -> T[..S]", "Sigmoid Linear Unit (Swish) activation.", "silu()", {}},
+        {"sigmoid", "T[..S] >> sigmoid() -> T[..S]", "Logistic sigmoid activation: 1 / (1 + exp(-x)).", "sigmoid()", {}},
         {"add", "T[..S] >> add(other: T[..S]) -> T[..S]",
          "Elementwise tensor addition (unified SSA & residual add).", "add(${1:x})", {"other"}},
         {"mul", "T[..S] >> mul(other: T[..S]) -> T[..S]",
@@ -1341,7 +1342,7 @@ private:
             return OomType::tensor(in_ty.dtype, std::move(unified));
         }
 
-        if (op == "relu" || op == "gelu" || op == "silu" || op == "logit_softcap" || op == "l2_norm") {
+        if (op == "relu" || op == "gelu" || op == "silu" || op == "sigmoid" || op == "logit_softcap" || op == "l2_norm") {
             return in_ty;
         }
 

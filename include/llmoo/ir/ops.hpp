@@ -28,6 +28,7 @@ namespace llmoo {
     X(RELU)              \
     X(GELU)              \
     X(SILU)              \
+    X(SIGMOID)           \
     X(EW_MUL)            \
     X(EW_ADD)            \
     X(SCALE)             \
@@ -103,6 +104,7 @@ constexpr OpTraits op_traits(OpType op) noexcept {
         case OpType::RELU:
         case OpType::GELU:
         case OpType::SILU:
+        case OpType::SIGMOID:
         case OpType::SCALE:
         case OpType::LOGIT_SOFTCAP:
             return {false, true,  false, false, true};

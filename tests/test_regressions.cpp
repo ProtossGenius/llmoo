@@ -558,3 +558,94 @@ TEST(TokenizerRegressionTest, HfTokenizerJsonAndDynamicChatTemplates) {
         }
     }
 }
+
+// 11. 回归：全后端 (CPU / GGML / MLX) 统一支持 Transformer 推理与 Vision 算子 (EMBEDDING/RMS_NORM+add_one/ROPE/CACHE/GQA/SWIGLU/SLICE_QKV/BIDIR/SPATIAL_MERGE)
+TEST(BackendRegressionTest, UnifiedBackendsExecuteTransformerAndVisionOps) {
+    // 1) Tiny Qwen2 Transformer prefill + decode via embedded qwen2.oom on active backend
+    {
+        llmoo::ModelConfig qcfg;
+        qcfg.arch = "qwen2";
+        qcfg.set("n_embd", 32);
+        qcfg.set("n_ff", 64);
+        qcfg.set("n_layer", 2);
+        qcfg.set("n_head", 4);
+        qcfg.set("n_head_kv", 2);
+        qcfg.set("head_dim", 8);
+        qcfg.set("n_vocab", 16);
+        qcfg.set("n_ctx", 32);
+
+        llmoo::Model m;
+        ASSERT_TRUE(m.init_empty(qcfg, 42));
+        std::vector<float> logits;
+        ASSERT_TRUE(m.forward_tokens({1, 2, 3}, 0, logits));
+        ASSERT_EQ(logits.size(), 16u);
+        for (float v : logits) {
+            ASSERT_TRUE(std::isfinite(v));
+        }
+        std::vector<float> logits_dec;
+        ASSERT_TRUE(m.forward_tokens({4}, 3, logits_dec));
+        ASSERT_EQ(logits_dec.size(), 16u);
+        for (float v : logits_dec) {
+            ASSERT_TRUE(std::isfinite(v));
+        }
+    }
+
+    // 2) Tiny Vision block (LAYER_NORM + SLICE_QKV + BIDIR_ATTENTION + SPATIAL_MERGE + add_one RMS_NORM)
+    {
+        auto backend = llmoo::create_backend();
+        ASSERT_NE(backend, nullptr);
+
+        llmoo::ModelConfig vcfg;
+        vcfg.arch = "tiny_vision_ops";
+        vcfg.set("input_dim", 16);
+        vcfg.set("n_embd", 16);
+        vcfg.set("n_head", 2);
+        vcfg.set("head_dim", 8);
+        vcfg.set("n_vocab", 8);
+        vcfg.set("n_ctx", 16);
+
+        llmoo::GraphBuilder g("tiny_vision_ops");
+        llmoo::OpAttr ln_a;
+        ln_a.eps = 1e-5f;
+        llmoo::Slot h = g.inputs >> llmoo::layernorm("ln.weight", "ln.bias", ln_a);
+        llmoo::Slot qkv = h >> llmoo::linear("qkv.weight");
+        llmoo::Slot k = g.temp_var(), v = g.temp_var();
+        llmoo::Slot q = qkv >> llmoo::slice_qkv(k, v);
+        llmoo::OpAttr ba;
+        ba.n_head = 2; ba.head_dim = 8;
+        llmoo::Slot ao = q >> llmoo::bidir_attention(k, v, ba);
+        llmoo::OpAttr rn_a;
+        rn_a.add_one_weight = true;
+        rn_a.eps = 1e-6f;
+        ao >> llmoo::ew_add(h)
+           >> llmoo::sigmoid()
+           >> llmoo::rmsnorm("rn.weight", rn_a)
+           >> llmoo::spatial_merge()
+           >> llmoo::linear("head.weight")
+           >> g.logits;
+
+        std::vector<llmoo::ParamSpec> specs = {
+            {"ln.weight",   {16},     llmoo::DType::F32, llmoo::InitType::Ones},
+            {"ln.bias",     {16},     llmoo::DType::F32, llmoo::InitType::Zeros},
+            {"qkv.weight",  {16, 48}, llmoo::DType::F32, llmoo::InitType::HeNormal},
+            {"rn.weight",   {16},     llmoo::DType::F32, llmoo::InitType::Zeros},
+            {"head.weight", {64, 8},  llmoo::DType::F32, llmoo::InitType::HeNormal},
+        };
+        llmoo::TensorShapeMap shapes;
+        ASSERT_TRUE(backend->init_empty(vcfg, specs, 7, shapes));
+
+        llmoo::CompiledIR comp;
+        std::string err;
+        ASSERT_TRUE(llmoo::compile_ir(g.build(), vcfg, shapes, backend->capabilities(), comp, &err)) << err;
+        ASSERT_TRUE(backend->init_caches(comp));
+
+        std::vector<float> inp(4 * 16, 0.25f);
+        for (size_t i = 0; i < inp.size(); ++i) inp[i] = 0.1f * static_cast<float>((i % 7) - 3);
+        std::vector<float> out;
+        ASSERT_TRUE(backend->forward_batch(comp, inp, 4, out));
+        ASSERT_EQ(out.size(), 8u);
+        for (float val : out) {
+            ASSERT_TRUE(std::isfinite(val));
+        }
+    }
+}

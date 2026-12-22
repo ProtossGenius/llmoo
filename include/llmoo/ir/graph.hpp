@@ -42,6 +42,7 @@ struct SwiGLUDesc       { std::string gate_slot; };
 struct ReluDesc         {};
 struct GeluDesc         {};
 struct SiluDesc         {};
+struct SigmoidDesc      {};
 struct ResidualDesc     { std::string target_slot; };
 struct HcExpandDesc     {};
 struct HcPreMixDesc     { std::string prefix; std::string inject_out_slot; };
@@ -74,6 +75,7 @@ inline SwiGLUDesc       swiglu(const Slot& gate) { return {gate.name}; }
 inline ReluDesc         relu() { return {}; }
 inline GeluDesc         gelu() { return {}; }
 inline SiluDesc         silu() { return {}; }
+inline SigmoidDesc      sigmoid() { return {}; }
 inline ResidualDesc     residual_add(const Slot& target) { return {target.name}; }
 inline HcExpandDesc     hc_expand() { return {}; }
 inline HcPreMixDesc     hc_pre_mix(std::string prefix, const Slot& inject_out) {
@@ -322,6 +324,11 @@ inline Slot operator>>(const PendingOp<GeluDesc>& p, const Slot& out) {
 
 inline Slot operator>>(const PendingOp<SiluDesc>& p, const Slot& out) {
     p.in.graph->emit({OpType::SILU, -1, p.in.name, "", "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<SigmoidDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::SIGMOID, -1, p.in.name, "", "", out.name, "", "", "", {}});
     return out;
 }
 

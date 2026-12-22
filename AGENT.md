@@ -87,6 +87,7 @@ All operators are registered via `LLMOO_OP_LIST(X)` in `include/llmoo/ir/ops.hpp
 | `RELU` | `x >> relu() >> y` | `in0` -> `max(0, x)` | — | Full / Full / Full |
 | `GELU` | `x >> gelu() >> y` | `in0` -> `GELU(x)` | — | Full / Full / Full |
 | `SILU` | `x >> silu() >> y` | `in0` -> `x * sigmoid(x)` | — | Full / Full / Full |
+| `SIGMOID` | `x >> sigmoid() >> y` | `in0` -> `1 / (1 + exp(-x))` | — | Full / Full / Full |
 | `RESIDUAL_ADD` | `branch >> residual_add(x)` | `in0=x, in1=branch` -> `out=x` (in-place update) | — | Full / Full / Full |
 | `LAYER_NORM` | `x >> layernorm(w, b, attr) >> y` | `in0` -> `out` (mean+var norm + affine) | `weight`, optional `bias` | Full / Full / Full |
 | `GEGLU` | `up >> geglu(gate) >> y` | `in0=gate, in1=up` -> `GELU(gate) * up` | fuses into `FusedGateUpGeGLU` | Full / Full / Full |
@@ -133,80 +134,81 @@ During `compile_ir(ir, cfg, weight_shapes, compiled, &err)` in `src/ir/pass.cpp`
 
 ---
 
-## 4. How to Add a New Model Architecture
+## 4. How to Add a New Model Architecture (`.oom` DSL)
 
-Follow these 5 steps to onboard a new architecture (e.g., `llama3`, `gemma3`, `deepseek_v3`):
+All model architectures in `llmoo` are defined declaratively in `arch/<name>.oom` (C++ `src/arch/*.cpp` files have been completely removed). Follow these 4 steps to onboard a new architecture (e.g., `llama4`, `qwen3_5`, `deepseek_mla`):
 
-### Step 1: Add Any New Config Fields
-If the architecture needs hyperparameters beyond `n_embd`, `n_ff`, `n_layer`, `n_head`, `n_head_kv`, `n_vocab`, `rms_eps`, `rope_base`, add them to `ModelConfig` in `include/llmoo/core/types.hpp` with sensible defaults so existing models remain unaffected.
+### Step 1: Write the Strongly-Typed `.oom` Architecture File (`arch/<name>.oom`)
+Every `.oom` script contains two functions:
+1. **`fn arch(cfg: Config) -> Arch`**: Unifies configuration lookups (`cfg.int/float/bool/str/str_list`), parameter declarations (`weight ... : dtype[dims...] optional/fallback/init/frozen`), composite module prefixes (`prefix ...`), persistent state caches (`cache ... : Append|Ring|Set<dtype>[len, dim]`), and repeated layer blocks (`layer blk[N]("prefix.{l}.") { ... }`).
+2. **`fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab]`** (or continuous `f32[B, L, D]` input for vision/audio/MLP models): Declares explicit typed multi-dimensional input/output tensors, with full automatic dtype & symbolic shape inference for every intermediate `let` binding (verified live by `oom-lsp`!).
 
-### Step 2: Write the Declarative Architecture File (`src/arch/<name>.cpp`)
-Create `src/arch/<name>.cpp` using the unified **`>>` pipeline DSL** and register it with `LLMOO_REGISTER_ARCH_WITH_SHAPES` when per-layer topology depends on GGUF tensor shapes (or `LLMOO_REGISTER_ARCH` for homogeneous models):
-- **Pipeline DSL & Variable Rules**:
-  1. **`cached_var` 必须声明变量**：`g.cached_var(...)` 会在 `ModelIR::cached_vars` 注册持久化状态，无论如何必须先声明为局部变量再复用，严禁在表达式中重复调用。
-  2. **单次使用的命名槽位直接内联 `g.var("name")` 或链式省略**：`g.var("name")` 是无状态纯构造函数，可安全重复调用；只出现一次的中间变量优先直接串联 `a >> op1() >> op2() >> b` 或内联写 `g.var("xx")`，无需在顶部预先声明一堆局部变量。
-  3. **异构层自动 SSA 槽位**：`Slot h = x >> rmsnorm(...) >> linear(...);` 通过 `PendingOp::operator Slot()` 自动分配唯一不可变 SSA 临时槽位，并配合显式 `OpAttr`（`head_dim`、`rope_base`、`ring_len`、`softcap`）彻底避免异构层同槽位维度冲突；物理显存复用由 `compile_ir` 的 Liveness Interval Coloring (`phys_buf_dims`) 自动完成。
+```oom
+@arch("my_arch", "my_arch_alias")
 
-```cpp
-#include "llmoo/ir/graph.hpp"
-#include "llmoo/ir/registry.hpp"
+fn arch(cfg: Config) -> Arch {
+    let n_embd    = cfg.int("n_embd", 2048);
+    let n_ff      = cfg.int("n_ff", 5632);
+    let n_layer   = cfg.int("n_layer", 24);
+    let n_head    = cfg.int("n_head", 16);
+    let n_head_kv = cfg.int("n_head_kv", 4);
+    let head_dim  = cfg.int("head_dim", n_embd / max(1, n_head));
+    let kv_dim    = n_head_kv * head_dim;
+    let n_vocab   = cfg.int("n_vocab", 32000);
 
-namespace llmoo {
-namespace {
+    weight token_embd("token_embd.weight"):   f32[n_embd, n_vocab];
+    weight output_norm("output_norm.weight"): f32[n_embd];
+    weight output("output.weight"):           f32[n_embd, n_vocab] fallback(token_embd);
 
-ModelIR build_my_arch(const ModelConfig& cfg) {
-    GraphBuilder g("my_arch");
-    auto k_cache = g.cached_var("k_cache");
-    auto v_cache = g.cached_var("v_cache");
+    cache k_cache: Append<f16>[0, kv_dim];
+    cache v_cache: Append<f16>[0, kv_dim];
 
-    auto x = g.var("x"), xb = g.var("xb"), xb2 = g.var("xb2");
-    auto q = g.var("q"), k = g.var("k"), v = g.var("v");
-    auto k_all = g.var("k_all"), v_all = g.var("v_all");
-    auto hb = g.var("hb"), hb2 = g.var("hb2");
-
-    g.tokens >> embedding("token_embd.weight") >> x;
-    g.for_each_layer(cfg.n_layer, [&](int l) {
-        auto L = [&](const char* s) { return GraphBuilder::layer_name(l, s); };
-        x   >> rmsnorm(L("attn_norm.weight"))  >> xb;
-        xb  >> linear(L("attn_q.weight"))      >> q;
-        xb  >> linear(L("attn_k.weight"))      >> k;
-        xb  >> linear(L("attn_v.weight"))      >> v;
-        q   >> rope_neox()                     >> q;
-        k   >> rope_neox() >> cache_append(k_cache) >> k_all;
-        v   >> cache_append(v_cache)           >> v_all;
-        q   >> gqa_attention(k_all, v_all)     >> xb;
-        xb  >> linear(L("attn_output.weight")) >> xb2;
-        xb2 >> residual_add(x);
-
-        x   >> rmsnorm(L("ffn_norm.weight"))   >> xb;
-        xb  >> linear(L("ffn_gate.weight"))    >> hb;
-        xb  >> linear(L("ffn_up.weight"))      >> hb2;
-        hb2 >> swiglu(hb)                      >> hb;
-        hb  >> linear(L("ffn_down.weight"))    >> xb;
-        xb  >> residual_add(x);
-    });
-    x >> rmsnorm("output_norm.weight") >> x;
-    x >> linear("output.weight")       >> g.logits;
-    return g.build();
+    layer blk[n_layer]("blk.{l}.") {
+        weight attn_norm("attn_norm.weight"):   f32[n_embd];
+        weight attn_q("attn_q.weight"):         f32[n_embd, n_head * head_dim];
+        weight attn_k("attn_k.weight"):         f32[n_embd, kv_dim];
+        weight attn_v("attn_v.weight"):         f32[n_embd, kv_dim];
+        weight attn_out("attn_output.weight"):  f32[n_head * head_dim, n_embd];
+        weight ffn_norm("ffn_norm.weight"):     f32[n_embd];
+        weight ffn_gate("ffn_gate.weight"):     f32[n_embd, n_ff];
+        weight ffn_up("ffn_up.weight"):         f32[n_embd, n_ff];
+        weight ffn_down("ffn_down.weight"):     f32[n_ff, n_embd];
+    }
 }
 
-LLMOO_REGISTER_ARCH("my_arch", build_my_arch);
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
+    let mut x = tokens >> embedding(a.token_embd);
+    for l in 0..a.n_layer {
+        let b = a.blk[l];
+        let h = x >> rmsnorm(b.attn_norm);
+        let q = h >> linear(b.attn_q) >> rope_neox(n_head=a.n_head, head_dim=a.head_dim);
+        let k = h >> linear(b.attn_k) >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim) >> cache_append(a.k_cache);
+        let v = h >> linear(b.attn_v) >> cache_append(a.v_cache);
+        x = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim)
+              >> linear(b.attn_out) >> add(x);
 
-} // namespace
-} // namespace llmoo
+        let fh   = x >> rmsnorm(b.ffn_norm);
+        let gate = fh >> linear(b.ffn_gate);
+        let up   = fh >> linear(b.ffn_up);
+        x = up >> swiglu(gate) >> linear(b.ffn_down) >> add(x);
+    }
+    return x >> rmsnorm(a.output_norm) >> linear(a.output);
+}
 ```
 
-### Step 3: Register the Source File in `CMakeLists.txt`
-**Critical**: Add `src/arch/<name>.cpp` to `target_sources(llmoo INTERFACE ...)` in `CMakeLists.txt` (NOT `add_library(llmoo STATIC ...)`!). Static archive linkers dead-strip object files with no direct external symbols, which would silently drop `LLMOO_REGISTER_ARCH` static initializers. Mounting arch files as `INTERFACE` ensures every executable links them directly.
+### Step 2: Automatic Build-Time Embedding or Runtime `--oom` Hot-Override
+- Any file placed in `arch/*.oom` is **automatically discovered and embedded** at build time by `cmake/embed_oom.py` (no CMake target edits needed!).
+- You can also test a modified script with zero recompilation via `--oom path/to/my_arch.oom` (supported in `llmoo_server`, `bench_llmoo`, `verify_qwen`) or by placing `model.oom` inside the model directory.
 
-### Step 4: Wire Metadata & Weight Loading
-- **GGUF models**: Check `load_gguf(...)` in `src/backend/ggml/ggml_backend.cpp`, `src/backend/mlx/mlx_backend.cpp`, and `src/backend/cpu/cpu_backend.cpp`. Ensure `general.architecture` maps to your registered arch name and any arch-specific GGUF metadata keys (e.g. `<arch>.rope.freq_base`) are parsed into `out_cfg`.
-- **Safetensors directory models (MLX)**: Check `load_safetensors_dir(...)` in `src/backend/mlx/mlx_backend.cpp` (`config.json` -> `cfg_.arch`, `model.safetensors.index.json` shard mapping, quantization metadata `quantization.bits` / `group_size`, and tokenizer loading).
+### Step 3: Wire Metadata & Weight Loading (if the model introduces new config/tokenizer conventions)
+- **GGUF models**: Check `normalize_gguf_config(...)` in `include/llmoo/core/types.hpp` (unbiased defaults — never hardcode one model family's `rope_base`/`bos_id`/`eos_id`).
+- **Safetensors directory models (MLX)**: Check `load_safetensors_dir(...)` in `src/backend/mlx/mlx_backend.cpp` (`config.json` -> `cfg_.arch`, `tokenizer.json` / `tiktoken` loading, and quantization metadata).
+- **Chat templates**: Add/verify the family formatter in `src/server/chat_template.cpp`.
 
-### Step 5: Add Unit Tests & Parity Verification
-1. Add an IR compilation test in `tests/test_ir_pass.cpp` verifying `ArchRegistry::instance().build("my_arch", cfg, ir)` and `compile_ir(...)` produce exact expected cache shapes and `total_cache_bytes`.
-2. Build and run `ctest` across **all 3 backends** (`build_mlx`, `build`, `build_cpu`).
-3. Verify numerical logits and greedy token output parity against a reference runtime (`llama.cpp` or `oMLX`/`transformers`) using `verify_qwen`.
+### Step 4: Add Unit Tests & Parity Verification
+1. Add an `.oom` typecheck & `compile_ir(...)` test in `tests/test_oom_dsl.cpp` verifying `ArchRegistry::instance().build("my_arch", cfg, shapes, ir)` and `compile_ir(...)`.
+2. Build and run `ctest` across **all 3 local backends** (`build_mlx`, `build`, `build_cpu`).
+3. Verify numerical logits and greedy token output parity against a reference runtime (`llama.cpp` or `mlx_lm`/`oMLX`) using `verify_qwen`, and benchmark against the Roofline physical wall with `bench_llmoo`.
 
 ---
 

@@ -15,6 +15,7 @@ fn arch(cfg: Config) -> Arch {
     let partial_rotary_factor   = cfg.float("partial_rotary_factor", 0.25);
     let rope_base               = cfg.float("rope_base", 10000000.0);
     let attn_output_gate        = cfg.bool("attn_output_gate", true);
+    let norm_add_one            = cfg.bool("rms_norm_add_one", false);
     let layer_types             = cfg.str_list("layer_types");
 
     weight embed_fb("model.embed_tokens.weight"):                  f32[n_embd, n_vocab] optional;
@@ -49,7 +50,7 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
 
     for l in 0..a.n_layer {
         let b = a.blk[l];
-        let h = x >> rmsnorm(b.in_norm, add_one=true);
+        let h = x >> rmsnorm(b.in_norm, add_one=a.norm_add_one);
 
         let is_linear = (l < a.layer_types.len())
             ? (a.layer_types[l] == "linear_attention")
@@ -65,8 +66,8 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
             let has_gate = a.attn_output_gate && (dim(b.q_proj, 1, a.q_dim) == 2 * a.q_dim);
             let q_raw = has_gate ? (q_full >> slice(0, a.q_dim)) : q_full;
 
-            let q_n = exists(b.q_norm) ? (q_raw >> rmsnorm(b.q_norm, add_one=true, head_dim=a.head_dim)) : q_raw;
-            let k_n = exists(b.k_norm) ? (k_raw >> rmsnorm(b.k_norm, add_one=true, head_dim=a.head_dim)) : k_raw;
+            let q_n = exists(b.q_norm) ? (q_raw >> rmsnorm(b.q_norm, add_one=a.norm_add_one, head_dim=a.head_dim)) : q_raw;
+            let k_n = exists(b.k_norm) ? (k_raw >> rmsnorm(b.k_norm, add_one=a.norm_add_one, head_dim=a.head_dim)) : k_raw;
 
             let q = q_n >> rope_neox(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base, rotary_factor=a.partial_rotary_factor);
             let k = k_n >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, rope_base=a.rope_base, rotary_factor=a.partial_rotary_factor)
@@ -75,16 +76,16 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
 
             let attn_o = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim);
             let gated  = has_gate
-                ? (attn_o >> mul(q_full >> slice(a.q_dim, a.q_dim) >> silu()))
+                ? (attn_o >> mul(q_full >> slice(a.q_dim, a.q_dim) >> sigmoid()))
                 : attn_o;
             x = gated >> linear(b.o_proj) >> add(x);
         }
 
-        let fh   = x >> rmsnorm(b.post_norm, add_one=true);
+        let fh   = x >> rmsnorm(b.post_norm, add_one=a.norm_add_one);
         let gate = fh >> linear(b.ffn_gate);
         let up   = fh >> linear(b.ffn_up);
         x = up >> swiglu(gate) >> linear(b.ffn_down) >> add(x);
     }
 
-    return x >> rmsnorm(a.output_norm, add_one=true) >> linear(a.lm_head);
+    return x >> rmsnorm(a.output_norm, add_one=a.norm_add_one) >> linear(a.lm_head);
 }

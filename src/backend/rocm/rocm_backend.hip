@@ -136,6 +136,7 @@ public:
         caps.allow_op(OpType::RELU);
         caps.allow_op(OpType::GELU);
         caps.allow_op(OpType::SILU);
+        caps.allow_op(OpType::SIGMOID);
         caps.allow_op(OpType::RESIDUAL_ADD);
         caps.allow_op(OpType::LOGIT_SOFTCAP);
         caps.allow_op(OpType::EW_MUL);
@@ -1274,6 +1275,7 @@ private:
                 }
                 case OpType::RELU:
                 case OpType::SILU:
+                case OpType::SIGMOID:
                 case OpType::GELU: {
                     const int n = compiled.slot_feature_dims.at(node.out);
                     if (node.op == OpType::RELU) {
@@ -1281,6 +1283,9 @@ private:
                                            slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n);
                     } else if (node.op == OpType::SILU) {
                         hipLaunchKernelGGL(rocm_kernels::silu_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
+                                           slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n);
+                    } else if (node.op == OpType::SIGMOID) {
+                        hipLaunchKernelGGL(rocm_kernels::sigmoid_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
                                            slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n);
                     } else {
                         hipLaunchKernelGGL(rocm_kernels::gelu_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
@@ -1717,6 +1722,7 @@ private:
             }
             case OpType::RELU:
             case OpType::SILU:
+            case OpType::SIGMOID:
             case OpType::GELU: {
                 const int n_ff = cfg_.get_int("n_ff", 0);
                 int dim = n_ff > 0 ? n_ff : cfg_.get_int("n_embd", 0);
@@ -1729,6 +1735,8 @@ private:
                     hipLaunchKernelGGL(rocm_kernels::relu_kernel, dim3(blk), dim3(256), 0, stream_, slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n);
                 } else if (node.op == OpType::SILU) {
                     hipLaunchKernelGGL(rocm_kernels::silu_kernel, dim3(blk), dim3(256), 0, stream_, slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n);
+                } else if (node.op == OpType::SIGMOID) {
+                    hipLaunchKernelGGL(rocm_kernels::sigmoid_kernel, dim3(blk), dim3(256), 0, stream_, slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n);
                 } else {
                     hipLaunchKernelGGL(rocm_kernels::gelu_kernel, dim3(blk), dim3(256), 0, stream_, slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n);
                 }

@@ -115,6 +115,38 @@ public:
         return backend_ ? ggml_backend_name(backend_) : "GGML_NONE";
     }
 
+    TargetCapabilities capabilities() const override {
+        TargetCapabilities caps;
+        caps.target_name        = std::string("GGML(") + name() + ")";
+        caps.supported_ops_mask = 0;
+        caps.allow_op(OpType::EMBEDDING);
+        caps.allow_op(OpType::RMS_NORM);
+        caps.allow_op(OpType::LINEAR);
+        caps.allow_op(OpType::ROPE_NEOX);
+        caps.allow_op(OpType::CACHE_APPEND);
+        caps.allow_op(OpType::CACHE_RING);
+        caps.allow_op(OpType::CACHE_SET);
+        caps.allow_op(OpType::GQA_ATTENTION);
+        caps.allow_op(OpType::BIDIR_ATTENTION);
+        caps.allow_op(OpType::SWIGLU);
+        caps.allow_op(OpType::GEGLU);
+        caps.allow_op(OpType::LAYER_NORM);
+        caps.allow_op(OpType::SLICE_QKV);
+        caps.allow_op(OpType::SPATIAL_MERGE);
+        caps.allow_op(OpType::LOGIT_SOFTCAP);
+        caps.allow_op(OpType::RELU);
+        caps.allow_op(OpType::GELU);
+        caps.allow_op(OpType::SILU);
+        caps.allow_op(OpType::SIGMOID);
+        caps.allow_op(OpType::EW_MUL);
+        caps.allow_op(OpType::EW_ADD);
+        caps.allow_op(OpType::SCALE);
+        caps.allow_op(OpType::SLICE);
+        caps.allow_op(OpType::RESIDUAL_ADD);
+        caps.preferred_kv_dtype = DType::F16;
+        return caps;
+    }
+
     HardwareSpec hardware_spec() const override {
         HardwareSpec hw;
         hw.device_name = name();
@@ -472,7 +504,7 @@ public:
         ggml_backend_tensor_set(bg->inp_features, inputs.data(), 0, expected * sizeof(float));
         ggml_backend_graph_compute(backend_, bg->gf);
 
-        const size_t out_n = static_cast<size_t>(batch_size) * static_cast<size_t>(out_dim);
+        const size_t out_n = static_cast<size_t>(ggml_nelements(bg->out_logits));
         out_logits.resize(out_n);
         ggml_backend_tensor_get(bg->out_logits, out_logits.data(), 0, out_n * sizeof(float));
         return true;
@@ -706,17 +738,21 @@ public:
         ggml_tensor* in  = c.slots[node.in0];
         const float  eps = (node.attr.eps > 0.0f) ? node.attr.eps : cfg_.get_float("rms_eps", 1e-6f);
         ggml_tensor* w   = node.weight.empty() ? nullptr : get_weight(node.weight);
+        auto apply_w = [&](ggml_tensor* t) -> ggml_tensor* {
+            if (!w) return t;
+            ggml_tensor* tw = ggml_mul(c.ctx, t, w);
+            return node.attr.add_one_weight ? ggml_add(c.ctx, t, tw) : tw;
+        };
         const int64_t norm_dim = w ? w->ne[0]
                                    : ((node.attr.head_dim > 0) ? node.attr.head_dim : in->ne[0]);
         if (norm_dim > 0 && in->ne[0] > norm_dim && (in->ne[0] % norm_dim) == 0) {
             const int64_t n_groups = in->ne[0] / norm_dim;
             ggml_tensor* v3 = ggml_reshape_3d(c.ctx, in, norm_dim, n_groups, in->ne[1]);
-            ggml_tensor* t  = ggml_rms_norm(c.ctx, v3, eps);
-            if (w) t = ggml_mul(c.ctx, t, w);
+            ggml_tensor* t  = apply_w(ggml_rms_norm(c.ctx, v3, eps));
             c.slots[node.out] = ggml_reshape_2d(c.ctx, t, in->ne[0], in->ne[1]);
         } else {
-            ggml_tensor* t = ggml_rms_norm(c.ctx, in, eps);
-            c.slots[node.out] = w ? ggml_mul(c.ctx, t, w) : t;
+            ggml_tensor* t = apply_w(ggml_rms_norm(c.ctx, in, eps));
+            c.slots[node.out] = t;
         }
     }
 
@@ -735,8 +771,8 @@ public:
         ggml_tensor* in        = c.slots[node.in0];
         const int    hd        = (node.attr.head_dim > 0) ? node.attr.head_dim : c.head_dim;
         const int    n_h       = (node.attr.n_head > 0) ? node.attr.n_head : (static_cast<int>(in->ne[0]) / hd);
-        const int    rope_dims = hd;
-        const float  rope_base = (node.attr.rope_base > 0.0f) ? node.attr.rope_base : cfg_.get_float("rope_base", 1000000.0f);
+        const int    rope_dims = std::max(2, static_cast<int>(std::lround(static_cast<float>(hd) * node.attr.rope_rotary)));
+        const float  rope_base = (node.attr.rope_base > 0.0f) ? node.attr.rope_base : cfg_.get_float("rope_base", 10000.0f);
         ggml_tensor* freqs     = node.weight.empty() ? nullptr : get_weight(node.weight);
         ggml_tensor* v3        = ggml_reshape_3d(c.ctx, in, hd, n_h, c.n_tokens);
         c.slots[node.out] = ggml_rope_ext(
@@ -857,9 +893,49 @@ public:
         c.slots[node.out] = cur;
     }
 
-    void op_SLICE_QKV(const OpNode& node, ExecCtx& c) { c.slots[node.out] = c.slots[node.in0]; }
-    void op_SPATIAL_MERGE(const OpNode& node, ExecCtx& c) { c.slots[node.out] = c.slots[node.in0]; }
-    void op_BIDIR_ATTENTION(const OpNode& node, ExecCtx& c) { c.slots[node.out] = c.slots[node.in0]; }
+    void op_SLICE_QKV(const OpNode& node, ExecCtx& c) {
+        ggml_tensor* in = c.slots[node.in0];
+        const int64_t d = in->ne[0] / 3;
+        const int64_t L = in->ne[1];
+        const size_t  e = ggml_element_size(in);
+        c.slots[node.out] = ggml_cont(c.ctx, ggml_view_2d(c.ctx, in, d, L, in->nb[1], 0));
+        if (node.extra_outs.size() >= 2) {
+            c.slots[node.extra_outs[0]] = ggml_cont(c.ctx, ggml_view_2d(c.ctx, in, d, L, in->nb[1], static_cast<size_t>(d) * e));
+            c.slots[node.extra_outs[1]] = ggml_cont(c.ctx, ggml_view_2d(c.ctx, in, d, L, in->nb[1], static_cast<size_t>(2 * d) * e));
+        }
+    }
+
+    void op_SPATIAL_MERGE(const OpNode& node, ExecCtx& c) {
+        ggml_tensor* in = ggml_cont(c.ctx, c.slots[node.in0]);
+        const int64_t d = in->ne[0];
+        const int64_t L = in->ne[1];
+        c.slots[node.out] = ggml_reshape_2d(c.ctx, in, d * 4, std::max<int64_t>(1, L / 4));
+    }
+
+    void op_BIDIR_ATTENTION(const OpNode& node, ExecCtx& c) {
+        ggml_tensor* q_in = c.slots[node.in0];
+        ggml_tensor* k_in = c.slots[node.in1];
+        ggml_tensor* v_in = c.slots[node.in2];
+        const int   nh    = (node.attr.n_head > 0) ? node.attr.n_head : std::max(1, cfg_.get_int("n_head", 1));
+        const int   hd    = (node.attr.head_dim > 0) ? node.attr.head_dim : (static_cast<int>(q_in->ne[0]) / nh);
+        const float scale = (node.attr.scale > 0.0f) ? node.attr.scale : (1.0f / std::sqrt(static_cast<float>(hd)));
+        const int64_t L   = q_in->ne[1];
+
+        auto to_h = [&](ggml_tensor* t) {
+            if (ggml_n_dims(t) <= 2) t = ggml_reshape_3d(c.ctx, ggml_cont(c.ctx, t), hd, nh, L);
+            return ggml_permute(c.ctx, t, 0, 2, 1, 3); // [hd, L, nh]
+        };
+        ggml_tensor* qp  = to_h(q_in);
+        ggml_tensor* kp  = to_h(k_in);
+        ggml_tensor* vp  = to_h(v_in);
+        ggml_tensor* kq  = ggml_mul_mat(c.ctx, kp, qp);
+        ggml_prec_set_acc(kq, GGML_PREC_F32);
+        kq = ggml_soft_max_ext(c.ctx, kq, nullptr, scale, 0.0f);
+        ggml_tensor* vt  = ggml_cont(c.ctx, ggml_permute(c.ctx, vp, 1, 0, 2, 3));
+        ggml_tensor* out = ggml_mul_mat(c.ctx, vt, kq);
+        out = ggml_cont(c.ctx, ggml_permute(c.ctx, out, 0, 2, 1, 3));
+        c.slots[node.out] = ggml_reshape_2d(c.ctx, out, static_cast<int64_t>(nh) * hd, L);
+    }
     void op_LOGIT_SOFTCAP(const OpNode& node, ExecCtx& c) {
         ggml_tensor* x = c.slots[node.in0];
         if (node.attr.softcap > 0.0f) {
@@ -907,6 +983,10 @@ public:
 
     void op_SILU(const OpNode& node, ExecCtx& c) {
         c.slots[node.out] = ggml_silu(c.ctx, c.slots[node.in0]);
+    }
+
+    void op_SIGMOID(const OpNode& node, ExecCtx& c) {
+        c.slots[node.out] = ggml_sigmoid(c.ctx, c.slots[node.in0]);
     }
 
     void op_RESIDUAL_ADD(const OpNode& node, ExecCtx& c) {

@@ -210,6 +210,7 @@ public:
         caps.allow_op(OpType::RELU);
         caps.allow_op(OpType::GELU);
         caps.allow_op(OpType::SILU);
+        caps.allow_op(OpType::SIGMOID);
         caps.allow_op(OpType::RESIDUAL_ADD);
         caps.allow_op(OpType::GEGLU);
         caps.allow_op(OpType::LAYER_NORM);
@@ -2031,6 +2032,12 @@ private:
                         slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n);
                     break;
                 }
+                case OpType::SIGMOID: {
+                    const int n = compiled.slot_feature_dims.at(node.out);
+                    cuda_kernels::sigmoid_kernel<<<(n + 255) / 256, 256, 0, stream_>>>(
+                        slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n);
+                    break;
+                }
                 case OpType::GELU: {
                     const int n = compiled.slot_feature_dims.at(node.out);
                     cuda_kernels::gelu_kernel<<<(n + 255) / 256, 256, 0, stream_>>>(
@@ -2699,6 +2706,7 @@ private:
                 return run_activation_op(node, L);
             }
             case OpType::SILU:
+            case OpType::SIGMOID:
             case OpType::GELU:
                 return run_activation_op(node, L);
             default:
@@ -2720,6 +2728,8 @@ private:
             cuda_kernels::relu_kernel<<<blk, 256, 0, stream_>>>(slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n);
         } else if (node.op == OpType::SILU) {
             cuda_kernels::silu_kernel<<<blk, 256, 0, stream_>>>(slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n);
+        } else if (node.op == OpType::SIGMOID) {
+            cuda_kernels::sigmoid_kernel<<<blk, 256, 0, stream_>>>(slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n);
         } else {
             cuda_kernels::gelu_kernel<<<blk, 256, 0, stream_>>>(slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n);
         }
