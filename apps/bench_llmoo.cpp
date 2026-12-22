@@ -11,6 +11,7 @@ int main(int argc, char* argv[]) {
     bool use_mtp      = false;
     bool cont_decode  = false; // 在真实自然语言 Prefill 之后连续解码（评估真实 MTP 接受率与速度）
     int  n_drafts     = 0;     // 0 = 自适应 [1..3]，>=1 = 固定草案步数
+    std::string oom_path;
     std::vector<const char*> pos;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--mtp") == 0) {
@@ -19,12 +20,14 @@ int main(int argc, char* argv[]) {
             n_drafts = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--continue") == 0) {
             cont_decode = true;
+        } else if (std::strcmp(argv[i], "--oom") == 0 && i + 1 < argc) {
+            oom_path = argv[++i];
         } else {
             pos.push_back(argv[i]);
         }
     }
     if (pos.empty()) {
-        std::fprintf(stderr, "Usage: %s [--mtp] [--drafts K] [--continue] <model> [n_prompt=128] [n_gen=64] [runs=3]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s [--oom script.oom] [--mtp] [--drafts K] [--continue] <model> [n_prompt=128] [n_gen=64] [runs=3]\n", argv[0]);
         return 1;
     }
 
@@ -37,7 +40,10 @@ int main(int argc, char* argv[]) {
 
     llmoo::Model model;
     if (use_mtp) model.set_mtp_enabled(true, n_drafts);
-    if (!model.init(model_path, max_ctx)) {
+    const bool init_ok = oom_path.empty()
+                             ? model.init(model_path, max_ctx)
+                             : model.init_from_oom(model_path, oom_path.c_str(), max_ctx);
+    if (!init_ok) {
         std::fprintf(stderr, "[bench_llmoo] Failed to init model: %s\n", model_path);
         return 1;
     }

@@ -4,8 +4,9 @@
 
 ## 核心特性
 
-- **声明式 GraphBuilder DSL 与通用 `cached_var` 缓存 Pass**
-  - 模型只需通过 `g.cached_var(name, max_len, dtype)` 声明持久缓存槽（`max_len = 0` 时自动绑定 `cfg.n_ctx`），并配合流式原语 `cache_append(c)` / `cache_ring(c)` / `cache_set(c)` 构建计算图。
+- **强类型 `.oom` 模型描述 DSL（支持符号化形状自动推导）与通用 `cached_var` 缓存 Pass**
+  - 彻底移除 C++ 硬编码模型构图（`src/arch/*.cpp`），全部模型架构均通过 `arch/*.oom` 脚本声明：每个 `.oom` 包含 `fn arch(cfg: Config) -> Arch`（统一声明配置、权重/可选/回退/初始化与持久化 `cache`）和 `fn forward(a: Arch, input: dtype[dims...]) -> dtype[dims...]`（显式输入输出多维张量类型 + 中间变量全自动类型与符号形状推导）。
+  - 构建期由 `cmake/embed_oom.py` 自动内嵌为默认注册表，同时支持 `--oom <file.oom>` 与 `<model_dir>/model.oom` 运行期热覆盖加载。
   - `compile_ir(...)` 在编译阶段自动分析每个缓存的 `length`、`feature_dim`、`per_layer`、`n_layers`、`total_bytes`，同时执行反向活跃性（backward liveness）分析，自动对 Prefill 阶段末尾单 token 之后的算子插入切片优化。
 - **高性能推理（GGML 与最新 MLX Metal 4 NAX 双后端）**
   - **GGML 后端**：基于 `ggml_backend_sched` 自动触发 `ggml_backend_graph_optimize`、融合 `ggml_swiglu_split`、`ggml_flash_attn_ext` + 256 对齐动态 KV 视图、GPU `ggml_argmax`、零多余 blit 的直写统一内存输入。
@@ -36,20 +37,23 @@ llmoo/
 ├── CMakeLists.txt              # C++20 现代 CMake 构建（llmoo::llmoo target + CTest）
 ├── CMakePresets.json           # ggml-release / mlx-release / cpu-release 预设
 ├── Makefile                    # 快捷构建与测试入口
-├── cmake/detect_gpu_flags.py   # 自动探测 Metal / CUDA / CPU 编译参数
+├── arch/                       # 全部模型架构的强类型 .oom 描述脚本（qwen2/qwen4/gemma4/qwen_vision/mnist_mlp.oom）
+├── cmake/                      # embed_oom.py（自动嵌入 .oom）+ detect_gpu_flags.py
 ├── include/llmoo/
 │   ├── llmoo.hpp               # 聚合头文件
-│   ├── core/                   # ModelConfig / DType / JSON 解析与转义 / String / TensorShape
-│   ├── ir/                     # X-Macro OpList / GraphBuilder DSL / compile_ir / shared_prefix Pass / ArchRegistry
-│   ├── backend/                # 统一后端抽象（推理 + 训练 + MTP + 同头多请求 + GGUF/Safetensors）
-│   ├── model/                  # Model API / GPT-2 BPE 与 Tiktoken BPE Tokenizer
+│   ├── core/                   # ModelConfig / DType(精确量化字节) / Roofline 物理墙 / JSON / String / TensorShape
+│   ├── oom/                    # 强类型 .oom DSL 词法、语法、符号形状类型推导与 IR 编译器
+│   ├── ir/                     # X-Macro OpList / GraphBuilder / compile_ir / shared_prefix Pass / ArchRegistry
+│   ├── backend/                # 统一后端抽象（推理 + 训练 + MTP + 同头多请求 + 物理墙硬件参数）
+│   ├── model/                  # Model API（含 init_from_oom / 无 ModelSpec 的 init_empty）与 Tokenizer
 │   ├── server/                 # OpenAI 兼容与同头多请求 HTTP API 路由（基于 third_party/cpp-httplib）
 │   └── data/                   # MNIST IDX 数据集加载器
 ├── src/
-│   ├── ir/                     # pass.cpp (cached_var 推导) + shared_prefix.cpp (同头多请求两阶段 IR 改写)
-│   ├── model/                  # Model（含流式 generate_stream 与 generate_shared_prefix）与 Tokenizer
-│   ├── server/openai_api.cpp   # /health, /v1/models, /v1/chat/completions, /v1/completions, /v1/shared_prefix/*
-│   ├── arch/                   # qwen2.cpp / qwen4.cpp / mnist_mlp.cpp 声明式架构定义
+│   ├── oom/                    # .oom 前端与编译器实现（独立 llmoo_oom 静态库）
+│   ├── core/roofline.cpp       # Roofline 物理墙理论性能建模
+│   ├── ir/                     # pass.cpp + shared_prefix.cpp
+│   ├── model/                  # Model 与 Tokenizer
+│   ├── server/openai_api.cpp   # HTTP API 路由
 │   ├── data/mnist_dataset.cpp  # MNIST IDX 解析器
 │   └── backend/
 │       ├── ggml/ggml_backend.cpp

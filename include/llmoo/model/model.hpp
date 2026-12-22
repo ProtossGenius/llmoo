@@ -51,8 +51,11 @@ public:
     Model(Model&&) noexcept;
     Model& operator=(Model&&) noexcept;
 
-    // 1. 加载已有 GGUF/Safetensors 模型（推理/评估路径）；若 custom_ir.ops 为空则按架构名自动构建 IR
+    // 1. 加载已有 GGUF/Safetensors 模型（推理/评估路径）；若 custom_ir.ops 为空则优先加载 <model_dir>/model.oom 或内置 .oom 架构脚本
     bool init(const char* gguf_path, int max_ctx = 512, const ModelIR& custom_ir = {});
+
+    // 1b. 使用外部 .oom 模型描述脚本初始化已有权重模型（热覆盖内置架构定义）
+    bool init_from_oom(const char* model_path, const char* oom_path, int max_ctx = 512);
 
     // 2. 训练/持久化模型生命周期初始化：
     //    - model_path 已存在：按 backup_policy 备份，加载权重与配置并写回 cfg；
@@ -70,6 +73,11 @@ public:
                     const ModelSpec&   spec,
                     uint64_t           seed      = 42,
                     const ModelIR&     custom_ir = {});
+
+    // 3b. 直接基于 .oom 的 `fn arch` 权重声明创建空模型（无需另写 ModelSpec）
+    bool init_empty(const ModelConfig& cfg,
+                    uint64_t           seed     = 42,
+                    const std::string& oom_path = "");
 
     // 4. 保存当前模型权重与动态配置到 GGUF 文件（若设置过 backup_policy 且目标存在则自动备份）
     bool save_gguf(const char* gguf_path) const;

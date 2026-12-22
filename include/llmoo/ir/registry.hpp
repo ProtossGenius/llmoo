@@ -2,12 +2,23 @@
 
 #include "llmoo/core/types.hpp"
 #include "llmoo/ir/graph.hpp"
+#include "llmoo/oom/compiler.hpp"
+
+#include <cstdio>
+#include <fstream>
 #include <functional>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace llmoo {
+
+class ArchRegistry;
+
+// Generated at build time from `arch/*.oom` by `cmake/embed_oom.py`
+void register_builtin_oom_archs(ArchRegistry& reg);
 
 class ArchRegistry {
 public:
@@ -15,10 +26,57 @@ public:
     using DataDrivenBuilderFn = std::function<ModelIR(const ModelConfig& cfg, const TensorShapeMap& shapes)>;
 
     static ArchRegistry& instance() {
-        static ArchRegistry reg;
+        static ArchRegistry reg = []() {
+            ArchRegistry r;
+            register_builtin_oom_archs(r);
+            return r;
+        }();
         return reg;
     }
 
+    void register_oom_arch(std::string arch_name, std::string oom_source) {
+        oom_sources_[std::move(arch_name)] = std::move(oom_source);
+    }
+
+    bool register_oom_file(const std::string& file_path, std::string* out_err = nullptr) {
+        std::ifstream ifs(file_path);
+        if (!ifs.is_open()) {
+            if (out_err) *out_err = "Failed to open .oom file: " + file_path;
+            return false;
+        }
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        const std::string src = oss.str();
+
+        oom::OomModule mod;
+        std::vector<oom::Diagnostic> diags;
+        if (!oom::parse_oom(src, mod, diags)) {
+            if (out_err && !diags.empty()) *out_err = diags.front().message;
+            return false;
+        }
+        if (mod.arch_names.empty()) {
+            if (out_err) *out_err = "Missing @arch(\"...\") attribute in " + file_path;
+            return false;
+        }
+        for (const auto& name : mod.arch_names) {
+            register_oom_arch(name, src);
+        }
+        return true;
+    }
+
+    const std::string* get_oom_source(const std::string& arch_name) const {
+        auto it = oom_sources_.find(arch_name);
+        return (it != oom_sources_.end()) ? &it->second : nullptr;
+    }
+
+    std::vector<std::string> list_archs() const {
+        std::vector<std::string> names;
+        names.reserve(oom_sources_.size());
+        for (const auto& kv : oom_sources_) names.push_back(kv.first);
+        return names;
+    }
+
+    // Optional programmatic overrides for unit tests
     void register_arch(std::string arch_name, BuilderFn fn) {
         builders_[std::move(arch_name)] = std::move(fn);
     }
@@ -28,14 +86,37 @@ public:
     }
 
     bool has_arch(const std::string& arch_name) const {
-        return data_driven_builders_.find(arch_name) != data_driven_builders_.end() ||
+        return oom_sources_.find(arch_name) != oom_sources_.end() ||
+               data_driven_builders_.find(arch_name) != data_driven_builders_.end() ||
                builders_.find(arch_name) != builders_.end();
+    }
+
+    bool extract_param_specs(const std::string&      arch_name,
+                             const ModelConfig&      cfg,
+                             std::vector<ParamSpec>& out_params,
+                             std::string*            out_err = nullptr) const {
+        auto it = oom_sources_.find(arch_name);
+        if (it == oom_sources_.end()) {
+            if (out_err) *out_err = "No .oom script registered for arch '" + arch_name + "'";
+            return false;
+        }
+        return oom::extract_oom_param_specs(it->second, cfg, out_params, out_err);
     }
 
     bool build(const std::string&    arch_name,
                const ModelConfig&    cfg,
                const TensorShapeMap& shapes,
                ModelIR&              out_ir) const {
+        auto oit = oom_sources_.find(arch_name);
+        if (oit != oom_sources_.end()) {
+            std::string err;
+            if (!oom::compile_oom_to_ir(oit->second, cfg, shapes, out_ir, &err)) {
+                std::fprintf(stderr, "[llmoo] Failed to compile .oom script for arch '%s': %s\n",
+                             arch_name.c_str(), err.c_str());
+                return false;
+            }
+            return true;
+        }
         auto dit = data_driven_builders_.find(arch_name);
         if (dit != data_driven_builders_.end()) {
             out_ir = dit->second(cfg, shapes);
@@ -53,6 +134,7 @@ public:
     }
 
 private:
+    std::unordered_map<std::string, std::string>         oom_sources_;
     std::unordered_map<std::string, BuilderFn>           builders_;
     std::unordered_map<std::string, DataDrivenBuilderFn> data_driven_builders_;
 };

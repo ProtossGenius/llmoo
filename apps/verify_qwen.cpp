@@ -216,18 +216,21 @@ struct NativeGgmlQwen {
 int main(int argc, char* argv[]) {
     bool use_mtp   = false;
     int  n_drafts  = 0; // 0 = 自适应 [1..3], >=1 = 固定草案步数
+    std::string oom_path;
     std::vector<const char*> pos_args;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--mtp") == 0) {
             use_mtp = true;
         } else if (std::strcmp(argv[i], "--drafts") == 0 && i + 1 < argc) {
             n_drafts = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--oom") == 0 && i + 1 < argc) {
+            oom_path = argv[++i];
         } else {
             pos_args.push_back(argv[i]);
         }
     }
     if (pos_args.empty()) {
-        std::fprintf(stderr, "Usage: %s [--mtp] [--drafts K] <model> [prompt] [max_new_tokens]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s [--oom script.oom] [--mtp] [--drafts K] <model> [prompt] [max_new_tokens]\n", argv[0]);
         return 1;
     }
     const char* gguf_path = pos_args[0];
@@ -236,7 +239,10 @@ int main(int argc, char* argv[]) {
 
     llmoo::Model model;
     if (use_mtp) model.set_mtp_enabled(true, n_drafts);
-    if (!model.init(gguf_path, std::max(512, max_new + 256))) {
+    const bool init_ok = oom_path.empty()
+                             ? model.init(gguf_path, std::max(512, max_new + 256))
+                             : model.init_from_oom(gguf_path, oom_path.c_str(), std::max(512, max_new + 256));
+    if (!init_ok) {
         std::fprintf(stderr, "Failed to init llmoo::Model\n");
         return 1;
     }

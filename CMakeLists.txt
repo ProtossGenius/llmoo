@@ -122,6 +122,18 @@ target_include_directories(llmoo_oom
 target_compile_features(llmoo_oom PUBLIC cxx_std_20)
 target_link_libraries(llmoo_oom PUBLIC nlohmann_json::nlohmann_json)
 
+# 构建期将 arch/*.oom 脚本自动嵌入为默认零外部依赖注册表（运行期仍支持 --oom / model.oom 热覆盖）
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+file(GLOB LLMOO_OOM_ARCH_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/arch/*.oom")
+set(LLMOO_EMBEDDED_OOM_CPP "${CMAKE_CURRENT_BINARY_DIR}/generated/embedded_oom.cpp")
+add_custom_command(
+    OUTPUT "${LLMOO_EMBEDDED_OOM_CPP}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_oom.py"
+            "${LLMOO_EMBEDDED_OOM_CPP}" ${LLMOO_OOM_ARCH_FILES}
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_oom.py" ${LLMOO_OOM_ARCH_FILES}
+    COMMENT "Embedding built-in .oom architecture scripts"
+)
+
 # ----------------------------------------------------------------------------
 # 2. 核心库 llmoo（现代 CMake target + 别名 llmoo::llmoo）
 # ----------------------------------------------------------------------------
@@ -132,19 +144,10 @@ add_library(llmoo STATIC
     src/model/tokenizer.cpp
     src/model/model.cpp
     src/data/mnist_dataset.cpp
+    "${LLMOO_EMBEDDED_OOM_CPP}"
     ${LLMOO_BACKEND_SOURCES}
 )
 add_library(llmoo::llmoo ALIAS llmoo)
-
-# 架构注册文件通过 INTERFACE 挂载到消费端，避免静态库链接时自注册符号被裁剪
-target_sources(llmoo
-    INTERFACE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/arch/qwen2.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/arch/qwen4.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/arch/qwen_vision.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/arch/gemma4.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/arch/mnist_mlp.cpp
-)
 
 target_include_directories(llmoo
     PUBLIC

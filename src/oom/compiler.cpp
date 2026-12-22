@@ -330,8 +330,11 @@ private:
         if (wv.kind == RtVal::Kind::String) return wv.s_val;
         if (wv.kind != RtVal::Kind::Weight) return "";
         if (!shapes_.empty() && shapes_.count(wv.s_val) == 0) {
-            if (!wv.fallback_tensor_name.empty()) return wv.fallback_tensor_name;
+            if (!wv.fallback_tensor_name.empty() && shapes_.count(wv.fallback_tensor_name) > 0) {
+                return wv.fallback_tensor_name;
+            }
             if (optional_empty_ok && wv.is_optional) return "";
+            if (!wv.fallback_tensor_name.empty()) return wv.fallback_tensor_name;
         }
         return wv.s_val;
     }

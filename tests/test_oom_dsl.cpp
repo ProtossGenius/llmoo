@@ -353,3 +353,19 @@ TEST(OomDslTest, RejectsStaticTypeAndShapeErrors) {
         }
     )oom", "declared with mode Ring");
 }
+
+TEST(OomDslTest, ModelInitEmptyDirectlyFromEmbeddedOomWithoutModelSpec) {
+    llmoo::ModelConfig cfg;
+    cfg.arch = "mnist_mlp";
+    cfg.set("in_dim", 16);
+    cfg.set("hidden1", 12);
+    cfg.set("hidden2", 8);
+    cfg.set("out_dim", 4);
+
+    llmoo::Model model;
+    ASSERT_TRUE(model.init_empty(cfg, /*seed=*/123));
+    std::vector<float> inp(16, 0.25f);
+    std::vector<float> logits;
+    ASSERT_TRUE(model.forward_batch(inp, 1, logits));
+    ASSERT_EQ(logits.size(), 4u);
+}

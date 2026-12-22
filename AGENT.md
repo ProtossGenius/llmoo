@@ -9,7 +9,12 @@ This document is the engineering guide for developers and AI agents working on `
 `llmoo` separates **model definition**, **IR analysis/compilation**, and **backend execution** into four clean layers:
 
 ```text
-  src/arch/*.cpp (GraphBuilder SSA / >> DSL + LLMOO_REGISTER_ARCH_WITH_SHAPES)
+  arch/*.oom (Strongly-typed .oom DSL: fn arch(cfg: Config) -> Arch + fn forward(a: Arch, ...) -> T[...])
+       ├─ Built-in scripts embedded at build time via cmake/embed_oom.py
+       └─ Runtime override via --oom <script.oom> or <model_dir>/model.oom
+                │
+                ▼
+         llmoo::oom (lexer -> parser -> symbolic shape typechecker -> IR compiler)
                 │
                 ▼
          llmoo::ModelIR  (ops + OpAttr + extra_outs + cached_vars)
@@ -44,11 +49,12 @@ This document is the engineering guide for developers and AI agents working on `
 | `include/llmoo/ir/pass.hpp` & `src/ir/pass.cpp` | `compile_ir(...)`: `op_shapes` static validation, cache resolution, Liveness buffer aliasing, fusion `exec_plan` |
 | `include/llmoo/ir/shared_prefix.hpp` & `src/ir/shared_prefix.cpp` | `compile_shared_prefix_ir(...)`: automatic IR-to-IR 2-phase shared-prefix + `CASCADE_GQA_ATTENTION` graph pass |
 | `include/llmoo/server/openai_api.hpp` & `src/server/openai_api.cpp` | OpenAI-compatible HTTP/SSE & `/v1/shared_prefix/*` routes built on `third_party/cpp-httplib` |
-| `include/llmoo/ir/registry.hpp` | `ArchRegistry`, `LLMOO_REGISTER_ARCH(name, fn)` & data-driven `LLMOO_REGISTER_ARCH_WITH_SHAPES(name, fn)` |
+| `include/llmoo/oom/*` & `src/oom/*` | Strongly-typed `.oom` DSL frontend (`llmoo_oom`: lexer, parser, symbolic shape typechecker, IR & `ParamSpec` compiler) |
+| `arch/*.oom` & `cmake/embed_oom.py` | **All model architecture definitions** (`qwen2.oom`, `qwen4.oom`, `gemma4.oom`, `qwen_vision.oom`, `mnist_mlp.oom`), embedded at build time and hot-overridable via `--oom` |
+| `include/llmoo/ir/registry.hpp` | `ArchRegistry` backed by `.oom` scripts (`register_oom_arch`, `register_oom_file`, `extract_param_specs`) |
 | `include/llmoo/backend/backend.hpp` | Abstract `Backend` interface (`load_gguf`, `init_empty`, `init_caches`, `execute`, `decode_greedy_steps`, `train_step`, `save_gguf`, MTP hooks) |
 | `include/llmoo/model/model.hpp` & `src/model/model.cpp` | High-level `Model` facade (GGUF/Safetensors init, encode/decode, generation, training) |
 | `include/llmoo/model/tokenizer.hpp` & `src/model/tokenizer.cpp` | GPT-2 BPE (Qwen2.5) + Tiktoken BPE (Qwen4) tokenizer |
-| `src/arch/*.cpp` | Declarative architectures: `qwen2.cpp`, `qwen4.cpp`, `gemma4.cpp`, `qwen_vision.cpp`, `mnist_mlp.cpp` |
 | `src/backend/cuda/cuda_backend.cu` & `cuda_kernels.cuh` | Native CUDA backend (`sm_61` DP4A / `sm_80+` INT8 TensorCore / CUDA Graph / FlashAttention / Liveness `phys_bufs_`) |
 | `src/backend/mlx/mlx_backend.cpp` | Apple Silicon MLX C++ backend (Metal 4 NAX, fused Metal microkernels, Qwen4 MTP, `async_eval` pipeline) |
 | `src/backend/mlx/qwen4_ple.hpp` | Qwen4 128-shard N-gram PLE lookup engine (RAM mode & parallel `pread` SSD offload mode + O(1) MTP history rollback) |

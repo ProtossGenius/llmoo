@@ -352,7 +352,7 @@ TEST(IrPassTest, TargetCapabilitiesAndFusionPass) {
     EXPECT_EQ(n_qkv, 24);
     EXPECT_EQ(n_gu, 24);
     EXPECT_EQ(n_rc, 24);
-    EXPECT_EQ(n_rn, 47);
+    EXPECT_EQ(n_rn, 48); // Pure SSA qwen2.oom also fuses final residual + output_norm!
     EXPECT_LT(compiled.exec_plan.size(), compiled.ir.ops.size());
 
     llmoo::ModelConfig q4;

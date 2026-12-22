@@ -207,9 +207,25 @@ bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
     ModelIR ir;
     if (!custom_ir.ops.empty()) {
         ir = custom_ir;
-    } else if (!ArchRegistry::instance().build(cfg_.arch, cfg_, weight_shapes_, ir)) {
-        std::fprintf(stderr, "[llmoo] Unregistered arch '%s' and no custom IR provided\n", cfg_.arch.c_str());
-        return false;
+    } else {
+        std::error_code ec;
+        bool loaded_local_oom = false;
+        if (gguf_path && std::filesystem::is_directory(gguf_path, ec)) {
+            std::filesystem::path local_oom = std::filesystem::path(gguf_path) / "model.oom";
+            if (std::filesystem::exists(local_oom, ec)) {
+                std::string oom_err;
+                if (!oom::compile_oom_file_to_ir(local_oom.string(), cfg_, weight_shapes_, ir, &oom_err)) {
+                    std::fprintf(stderr, "[llmoo] Failed to compile %s: %s\n",
+                                 local_oom.c_str(), oom_err.c_str());
+                    return false;
+                }
+                loaded_local_oom = true;
+            }
+        }
+        if (!loaded_local_oom && !ArchRegistry::instance().build(cfg_.arch, cfg_, weight_shapes_, ir)) {
+            std::fprintf(stderr, "[llmoo] Unregistered arch '%s' and no custom IR provided\n", cfg_.arch.c_str());
+            return false;
+        }
     }
 
     std::string err;
@@ -219,6 +235,37 @@ bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
         return false;
     }
 
+    return backend_->init_caches(compiled_);
+}
+
+bool Model::init_from_oom(const char* model_path, const char* oom_path, int max_ctx) {
+    if (!model_path || !oom_path) return false;
+    weight_shapes_.clear();
+    cfg_.clear();
+    model_path_    = std::string(model_path);
+    backup_policy_ = BackupPolicy::none();
+
+    if (!backend_->load_gguf(model_path, max_ctx, cfg_, vocab_, weight_shapes_)) {
+        return false;
+    }
+    if (std::filesystem::is_directory(model_path) && tokenizer_.load_tiktoken(model_path)) {
+        // loaded tiktoken.model
+    } else {
+        tokenizer_.init(vocab_);
+    }
+
+    ModelIR ir;
+    std::string err;
+    if (!oom::compile_oom_file_to_ir(oom_path, cfg_, weight_shapes_, ir, &err)) {
+        std::fprintf(stderr, "[llmoo] Failed to compile .oom script '%s': %s\n", oom_path, err.c_str());
+        return false;
+    }
+
+    const TargetCapabilities caps = backend_->capabilities();
+    if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
+        std::fprintf(stderr, "[llmoo] IR compile failed: %s\n", err.c_str());
+        return false;
+    }
     return backend_->init_caches(compiled_);
 }
 
@@ -354,6 +401,56 @@ bool Model::init_empty(const ModelConfig& cfg,
                        const ModelIR&     custom_ir) {
     ModelConfig tmp = cfg;
     return init(tmp, spec, "", BackupPolicy::none(), seed, custom_ir);
+}
+
+bool Model::init_empty(const ModelConfig& cfg,
+                       uint64_t           seed,
+                       const std::string& oom_path) {
+    cfg_ = cfg;
+    model_path_.clear();
+    backup_policy_ = BackupPolicy::none();
+    weight_shapes_.clear();
+
+    std::string src;
+    if (!oom_path.empty()) {
+        std::ifstream ifs(oom_path);
+        if (!ifs.is_open()) {
+            std::fprintf(stderr, "[llmoo] Failed to open .oom file: %s\n", oom_path.c_str());
+            return false;
+        }
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        src = oss.str();
+    } else {
+        const std::string* reg_src = ArchRegistry::instance().get_oom_source(cfg_.arch);
+        if (!reg_src) {
+            std::fprintf(stderr, "[llmoo] No .oom script registered for arch '%s'\n", cfg_.arch.c_str());
+            return false;
+        }
+        src = *reg_src;
+    }
+
+    std::vector<ParamSpec> resolved_params;
+    std::string err;
+    if (!oom::extract_oom_param_specs(src, cfg_, resolved_params, &err)) {
+        std::fprintf(stderr, "[llmoo] Failed to extract ParamSpec from .oom: %s\n", err.c_str());
+        return false;
+    }
+    if (!backend_->init_empty(cfg_, resolved_params, seed, weight_shapes_)) {
+        return false;
+    }
+
+    ModelIR ir;
+    if (!oom::compile_oom_to_ir(src, cfg_, weight_shapes_, ir, &err)) {
+        std::fprintf(stderr, "[llmoo] Failed to compile .oom to IR: %s\n", err.c_str());
+        return false;
+    }
+    const TargetCapabilities caps = backend_->capabilities();
+    if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
+        std::fprintf(stderr, "[llmoo] IR compile failed: %s\n", err.c_str());
+        return false;
+    }
+    return backend_->init_caches(compiled_);
 }
 
 bool Model::save_gguf(const char* gguf_path) const {

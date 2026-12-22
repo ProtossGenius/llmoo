@@ -23,6 +23,7 @@ void print_usage(const char* prog) {
                  "Usage: %s --model <path> [options]\n"
                  "Options:\n"
                  "  -m, --model <path>        GGUF file or Safetensors model directory (required)\n"
+                 "  --oom <path.oom>          Optional external .oom model architecture script\n"
                  "  --host <addr>             Listen host (default: 127.0.0.1)\n"
                  "  -p, --port <port>         Listen port (default: 8080)\n"
                  "  -c, --ctx <tokens>        Max context length (default: 262144 on macOS / 4096 on Linux)\n"
@@ -40,6 +41,7 @@ int main(int argc, char* argv[]) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
     std::string model_path;
+    std::string oom_path;
     std::string host = "127.0.0.1";
     int         port = 8080;
 #ifdef __APPLE__
@@ -55,6 +57,8 @@ int main(int argc, char* argv[]) {
     for (int i = 1; i < argc; ++i) {
         if ((std::strcmp(argv[i], "--model") == 0 || std::strcmp(argv[i], "-m") == 0) && i + 1 < argc) {
             model_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--oom") == 0 && i + 1 < argc) {
+            oom_path = argv[++i];
         } else if (std::strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
             host = argv[++i];
         } else if ((std::strcmp(argv[i], "--port") == 0 || std::strcmp(argv[i], "-p") == 0) && i + 1 < argc) {
@@ -96,7 +100,10 @@ int main(int argc, char* argv[]) {
     std::printf("[llmoo_server] Loading model '%s' (max_ctx=%d, mtp=%s, kv_cache_dir=%s)...\n",
                 model_path.c_str(), max_ctx, use_mtp ? "ON" : "OFF",
                 kv_cache_dir.empty() ? "OFF" : kv_cache_dir.c_str());
-    if (!model.init(model_path.c_str(), max_ctx)) {
+    const bool init_ok = oom_path.empty()
+                             ? model.init(model_path.c_str(), max_ctx)
+                             : model.init_from_oom(model_path.c_str(), oom_path.c_str(), max_ctx);
+    if (!init_ok) {
         std::fprintf(stderr, "[llmoo_server] Failed to load model: %s\n", model_path.c_str());
         return 1;
     }
