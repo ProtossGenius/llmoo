@@ -19,8 +19,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-set(LLMOO_BACKEND "GGML" CACHE STRING "llmoo compute backend: GGML | MLX | CUDA | ROCM | CPU")
-set_property(CACHE LLMOO_BACKEND PROPERTY STRINGS "GGML" "MLX" "CUDA" "ROCM" "CPU")
+set(LLMOO_BACKEND "GGML" CACHE STRING "llmoo compute backend: GGML | MLX | CUDA | ROCM | CPU | WGPU")
+set_property(CACHE LLMOO_BACKEND PROPERTY STRINGS "GGML" "MLX" "CUDA" "ROCM" "CPU" "WGPU")
 
 option(LLMOO_BUILD_APPS        "Build llmoo CLI tools, benchmarks, and MNIST trainer" ON)
 option(LLMOO_BUILD_SERVER      "Build llmoo OpenAI-compatible HTTP server (via third_party/cpp-httplib)" ON)
@@ -101,8 +101,36 @@ elseif(LLMOO_BACKEND STREQUAL "ROCM")
 elseif(LLMOO_BACKEND STREQUAL "CPU")
     list(APPEND LLMOO_BACKEND_SOURCES src/backend/cpu/cpu_backend.cpp)
     set(LLMOO_BACKEND_MACRO LLMOO_BACKEND_CPU)
+elseif(LLMOO_BACKEND STREQUAL "WGPU")
+    if(EMSCRIPTEN)
+        list(APPEND LLMOO_BACKEND_SOURCES
+            src/backend/wgpu/wgpu_hal_wasm.cpp
+            src/backend/wgpu/wgpu_backend.cpp
+        )
+    else()
+        find_path(WGPU_NATIVE_INCLUDE_DIR
+            NAMES webgpu.h webgpu/webgpu.h
+            HINTS ENV WGPU_NATIVE_ROOT
+            PATH_SUFFIXES include
+            PATHS /opt/homebrew/include /usr/local/include /usr/include
+        )
+        find_library(WGPU_NATIVE_LIBRARY
+            NAMES wgpu_native
+            HINTS ENV WGPU_NATIVE_ROOT
+            PATH_SUFFIXES lib
+            PATHS /opt/homebrew/lib /usr/local/lib /usr/lib
+        )
+        if(NOT WGPU_NATIVE_INCLUDE_DIR OR NOT WGPU_NATIVE_LIBRARY)
+            message(FATAL_ERROR "wgpu-native not found (include='${WGPU_NATIVE_INCLUDE_DIR}', lib='${WGPU_NATIVE_LIBRARY}'). Install via 'brew install wgpu-native' or set WGPU_NATIVE_ROOT.")
+        endif()
+        list(APPEND LLMOO_BACKEND_SOURCES
+            src/backend/wgpu/wgpu_hal_native.cpp
+            src/backend/wgpu/wgpu_backend.cpp
+        )
+    endif()
+    set(LLMOO_BACKEND_MACRO LLMOO_BACKEND_WGPU)
 else()
-    message(FATAL_ERROR "Unsupported LLMOO_BACKEND='${LLMOO_BACKEND}'. Choose GGML, MLX, CUDA, ROCM, or CPU.")
+    message(FATAL_ERROR "Unsupported LLMOO_BACKEND='${LLMOO_BACKEND}'. Choose GGML, MLX, CUDA, ROCM, CPU, or WGPU.")
 endif()
 
 # ----------------------------------------------------------------------------
@@ -181,6 +209,18 @@ elseif(LLMOO_BACKEND STREQUAL "CUDA")
 elseif(LLMOO_BACKEND STREQUAL "ROCM")
     target_link_libraries(llmoo PUBLIC hip::host roc::hipblas)
     target_compile_options(llmoo PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -ffast-math>)
+elseif(LLMOO_BACKEND STREQUAL "WGPU")
+    if(NOT EMSCRIPTEN)
+        target_include_directories(llmoo PRIVATE "${WGPU_NATIVE_INCLUDE_DIR}")
+        target_link_libraries(llmoo PUBLIC "${WGPU_NATIVE_LIBRARY}")
+        if(APPLE)
+            target_link_libraries(llmoo PUBLIC
+                "-framework Metal"
+                "-framework QuartzCore"
+                "-framework Foundation"
+            )
+        endif()
+    endif()
 endif()
 
 # ----------------------------------------------------------------------------
@@ -281,6 +321,9 @@ if(LLMOO_BUILD_TESTS)
     add_dependencies(test_oom_lsp oom-lsp)
     llmoo_add_gtest(test_training    tests/test_training.cpp    llmoo::llmoo)
     llmoo_add_gtest(test_regressions tests/test_regressions.cpp llmoo::llmoo)
+    if(LLMOO_BACKEND STREQUAL "WGPU")
+        llmoo_add_gtest(test_wgpu_backend tests/test_wgpu_backend.cpp llmoo::llmoo)
+    endif()
     if(TARGET llmoo_http)
         llmoo_add_gtest(test_multimodal_and_http tests/test_multimodal_and_http.cpp llmoo_http)
     endif()
