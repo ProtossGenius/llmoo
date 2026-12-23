@@ -215,6 +215,11 @@ struct ImportDecl {
 struct OomModule {
     std::vector<std::string> arch_names;
     SourceSpan               arch_attr_span;
+    bool                     has_use_directive = false;
+    bool                     use_inside_arch   = false;
+    std::string              use_model_path;
+    SourceSpan               use_attr_span;
+    SourceSpan               use_path_span;
     std::vector<ImportDecl>  imports;
     ArchFn                   arch_fn;
     ForwardFn                forward_fn;

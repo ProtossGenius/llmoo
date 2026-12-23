@@ -1648,14 +1648,24 @@ bool WgpuBackend::init_empty(const ModelConfig&            cfg,
         if (p.init == InitType::HeNormal) {
             std::normal_distribution<float> dist(0.0f, std::sqrt(2.0f / fan_in));
             for (float& v : host_data) v = dist(rng);
+        } else if (p.init == InitType::HeUniform) {
+            const float lim = std::sqrt(6.0f / fan_in);
+            std::uniform_real_distribution<float> dist(-lim, lim);
+            for (float& v : host_data) v = dist(rng);
         } else if (p.init == InitType::XavierUniform) {
             const float lim = std::sqrt(6.0f / (fan_in + fan_out));
             std::uniform_real_distribution<float> dist(-lim, lim);
+            for (float& v : host_data) v = dist(rng);
+        } else if (p.init == InitType::XavierNormal) {
+            std::normal_distribution<float> dist(0.0f, std::sqrt(2.0f / (fan_in + fan_out)));
             for (float& v : host_data) v = dist(rng);
         } else if (p.init == InitType::Ones) {
             std::fill(host_data.begin(), host_data.end(), 1.0f);
         } else if (p.init == InitType::Normal) {
             std::normal_distribution<float> dist(0.0f, 0.02f);
+            for (float& v : host_data) v = dist(rng);
+        } else if (p.init == InitType::Uniform) {
+            std::uniform_real_distribution<float> dist(-0.05f, 0.05f);
             for (float& v : host_data) v = dist(rng);
         }
 

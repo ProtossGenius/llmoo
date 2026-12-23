@@ -37,6 +37,12 @@ public:
     void remove_virtual_file(const std::string& path);
     void clear_virtual_files();
 
+    // Virtual binary model overlay for in-memory / Browser VFS `@use("...")` path completion & live header inspection
+    void set_virtual_binary_file(const std::string& path, const std::vector<uint8_t>& bytes);
+    void remove_virtual_binary_file(const std::string& path);
+    void clear_virtual_binary_files();
+    void set_model_header_reader(ModelHeaderReadFn reader);
+
     // Direct in-memory document analysis helper (updates open document state & returns rich results)
     LspAnalysisResult analyze_document(const std::string& uri, const std::string& source);
 
@@ -45,21 +51,24 @@ public:
 
 private:
     struct DocState {
-        std::string             uri;
-        std::string             text;
+        std::string              uri;
+        std::string              text;
         std::vector<std::string> lines;
-        OomModule               mod;
-        std::vector<Diagnostic> parse_diags;
-        TypeCheckResult         tc;
+        OomModule                mod;
+        std::vector<Diagnostic>  parse_diags;
+        TypeCheckResult          tc;
     };
 
     LspAnalysisResult analyze_internal(const std::string& uri, const std::string& text);
+    ModelHeaderReadFn make_session_model_reader(const std::string& base_dir) const;
     std::optional<size_t> find_symbol_at(const DocState& doc, int line, int col) const;
 
-    std::unordered_map<std::string, DocState>    docs_;
-    std::unordered_map<std::string, std::string> virtual_files_;
-    bool                                         shutdown_requested_ = false;
-    bool                                         should_exit_        = false;
+    std::unordered_map<std::string, DocState>             docs_;
+    std::unordered_map<std::string, std::string>          virtual_files_;
+    std::unordered_map<std::string, std::vector<uint8_t>> virtual_binary_files_;
+    ModelHeaderReadFn                                     model_header_reader_;
+    bool                                                  shutdown_requested_ = false;
+    bool                                                  should_exit_        = false;
 };
 
 } // namespace llmoo::oom

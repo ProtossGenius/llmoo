@@ -58,6 +58,73 @@ std::string OomType::to_string() const {
     return "unknown";
 }
 
+std::string OomType::human_type_label() const {
+    switch (kind) {
+        case Kind::Unknown:        return "unknown";
+        case Kind::Error:          return "<error>";
+        case Kind::Int:            return "int";
+        case Kind::Float:          return "float";
+        case Kind::Bool:           return "bool";
+        case Kind::String:         return "string";
+        case Kind::IntList:        return "int[]";
+        case Kind::FloatList:      return "float[]";
+        case Kind::StrList:        return "string[]";
+        case Kind::Config:         return "Config";
+        case Kind::Arch:           return "Arch";
+        case Kind::LayerRef:       return "LayerStack";
+        case Kind::Prefix:         return "WeightPrefix";
+        case Kind::Weight: {
+            std::string label;
+            if (dtype_is_quantized(dtype)) label += "Quant ";
+            if (!dims.empty()) label += std::to_string(dims.size()) + "D ";
+            label += "Weight";
+            return label;
+        }
+        case Kind::Cache:
+            return (cache_mode == CacheMode::Set) ? "State Cache" : "KV Cache";
+        case Kind::Tensor: {
+            const bool is_token = (dtype == DType::I32 || dtype == DType::I64);
+            if (dims.empty()) return is_token ? "Token Tensor" : "Tensor";
+            return std::to_string(dims.size()) + (is_token ? "D Token Tensor" : "D Tensor");
+        }
+        case Kind::Tuple:          return "Tuple";
+        case Kind::DatasetSpec:    return "DatasetSpec";
+        case Kind::OptimizerSpec:  return "OptimizerSpec";
+        case Kind::CheckpointSpec: return "CheckpointSpec";
+        case Kind::TrainSpec:      return "TrainSpec";
+    }
+    return "unknown";
+}
+
+std::string OomType::human_detail() const {
+    auto fmt_dims = [&](const std::vector<SymDim>& ds) {
+        std::string s = "[";
+        for (size_t i = 0; i < ds.size(); ++i) {
+            if (i > 0) s += ", ";
+            s += ds[i].to_string();
+        }
+        s += "]";
+        return s;
+    };
+
+    switch (kind) {
+        case Kind::Tensor:
+            return human_type_label() + " · " + to_string();
+        case Kind::Weight:
+            return human_type_label() + " · " + oom_dtype_str(dtype) + fmt_dims(dims);
+        case Kind::Cache:
+            return human_type_label() + " · " + to_string();
+        case Kind::LayerRef:
+            return ref_name.empty() ? "LayerStack" : ("LayerStack<" + ref_name + ">");
+        case Kind::Prefix:
+            return ref_name.empty() ? "WeightPrefix" : ("WeightPrefix · " + ref_name);
+        case Kind::Tuple:
+            return "Tuple · " + to_string();
+        default:
+            return human_type_label();
+    }
+}
+
 const std::vector<BuiltinOpDoc>& oom_builtin_op_docs() {
     static const std::vector<BuiltinOpDoc> kDocs = {
         {"embedding", "i32[B, L] >> embedding(weight: W[D, V]) -> f32[B, L, D]",
@@ -519,10 +586,105 @@ private:
         res_.diagnostics.push_back({Diagnostic::Severity::Warning, sp, msg, code, detail, hint});
     }
 
+    static bool expr_has_causal_attn(const ExprPtr& e) {
+        if (!e) return false;
+        if (e->kind == Expr::Kind::Pipe && e->rhs && e->rhs->kind == Expr::Kind::Call) {
+            if (e->rhs->str_val == "gqa_attention" || e->rhs->str_val == "cascade_gqa_attention") {
+                return true;
+            }
+        }
+        if (expr_has_causal_attn(e->lhs) || expr_has_causal_attn(e->rhs) || expr_has_causal_attn(e->cond)) {
+            return true;
+        }
+        for (const auto& a : e->args) {
+            if (expr_has_causal_attn(a.value)) return true;
+        }
+        for (const auto& el : e->elements) {
+            if (expr_has_causal_attn(el)) return true;
+        }
+        return false;
+    }
+
+    static bool stmts_have_causal_attn(const std::vector<StmtPtr>& stmts) {
+        for (const auto& st : stmts) {
+            if (!st) continue;
+            if (expr_has_causal_attn(st->expr) ||
+                expr_has_causal_attn(st->range_start) ||
+                expr_has_causal_attn(st->range_end)) {
+                return true;
+            }
+            if (stmts_have_causal_attn(st->body) || stmts_have_causal_attn(st->else_body)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool expr_has_causal_lm_loss(const ExprPtr& e,
+                                        const std::unordered_map<std::string, std::string>& str_vars) {
+        if (!e) return false;
+        if (e->kind == Expr::Kind::Call && e->str_val == "train_spec") {
+            for (const auto& a : e->args) {
+                if (a.name == "loss" && a.value) {
+                    if (a.value->kind == Expr::Kind::StringLit && a.value->str_val == "causal_lm") {
+                        return true;
+                    }
+                    if (a.value->kind == Expr::Kind::Ident) {
+                        auto it = str_vars.find(a.value->str_val);
+                        if (it != str_vars.end() && it->second == "causal_lm") return true;
+                    }
+                }
+            }
+        }
+        if (expr_has_causal_lm_loss(e->lhs, str_vars) ||
+            expr_has_causal_lm_loss(e->rhs, str_vars) ||
+            expr_has_causal_lm_loss(e->cond, str_vars)) {
+            return true;
+        }
+        for (const auto& a : e->args) {
+            if (expr_has_causal_lm_loss(a.value, str_vars)) return true;
+        }
+        return false;
+    }
+
+    static bool stmts_have_causal_lm_loss(const std::vector<StmtPtr>& stmts,
+                                          std::unordered_map<std::string, std::string>& str_vars) {
+        for (const auto& st : stmts) {
+            if (!st) continue;
+            if (st->kind == Stmt::Kind::Let && st->expr && st->expr->kind == Expr::Kind::StringLit) {
+                str_vars[st->name] = st->expr->str_val;
+            }
+            if (expr_has_causal_lm_loss(st->expr, str_vars)) return true;
+            if (stmts_have_causal_lm_loss(st->body, str_vars) ||
+                stmts_have_causal_lm_loss(st->else_body, str_vars)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool is_autoregressive_causal_lm_transformer() const {
+        if (!mod_.train_fn.present || !mod_.forward_fn.present) return false;
+        std::unordered_map<std::string, std::string> str_vars;
+        return stmts_have_causal_lm_loss(mod_.train_fn.body, str_vars) &&
+               stmts_have_causal_attn(mod_.forward_fn.body);
+    }
+
+    static std::string format_symbol_hover(const SymbolInfo& sym) {
+        std::string md = "```oom\n" + sym.name + ": " + sym.type.to_string() + "\n```";
+        const std::string hd = sym.type.human_detail();
+        if (!hd.empty() && hd != sym.type.to_string()) {
+            md += "\n" + hd;
+            if (!sym.detail.empty()) md += " — " + sym.detail;
+        } else if (!sym.detail.empty()) {
+            md += "\n" + sym.detail;
+        }
+        return md;
+    }
+
     size_t add_symbol(SymbolInfo sym) {
         size_t idx = res_.symbols.size();
-        res_.hovers.push_back({sym.def_span, "```oom\n" + sym.name + ": " + sym.type.to_string() + "\n```" +
-                                             (sym.detail.empty() ? "" : ("\n" + sym.detail))});
+        res_.hovers.push_back({sym.def_span, format_symbol_hover(sym)});
         res_.symbols.push_back(std::move(sym));
         return idx;
     }
@@ -531,8 +693,7 @@ private:
         if (sym_idx >= res_.symbols.size()) return;
         res_.references.push_back({sp, sym_idx});
         const auto& sym = res_.symbols[sym_idx];
-        res_.hovers.push_back({sp, "```oom\n" + sym.name + ": " + sym.type.to_string() + "\n```" +
-                                   (sym.detail.empty() ? "" : ("\n" + sym.detail))});
+        res_.hovers.push_back({sp, format_symbol_hover(sym)});
     }
 
     void add_hover(const SourceSpan& sp, const std::string& md) {
@@ -1532,6 +1693,10 @@ private:
             case Expr::Kind::Member: {
                 OomType base = check_expr(e->lhs);
                 if (base.kind == OomType::Kind::Error) return base;
+                if (e->str_val.empty()) {
+                    // Parser already reported E010 at trailing '.'
+                    return OomType::scalar(OomType::Kind::Error);
+                }
                 if (base.kind == OomType::Kind::Arch) {
                     auto it = res_.arch_members.find(e->str_val);
                     if (it == res_.arch_members.end()) {
@@ -2558,7 +2723,9 @@ private:
         }
 
         if (op == "cache_append" || op == "cache_ring" || op == "cache_set") {
-            if (mod_.train_fn.present) {
+            const bool suppress_causal_lm_kv =
+                (op == "cache_append") && is_autoregressive_causal_lm_transformer();
+            if (mod_.train_fn.present && !suppress_causal_lm_kv) {
                 warn(call->span,
                      "Inference-only stateful cache op '" + op + "()' is used in 'fn forward' while 'fn train' is defined",
                      "W001",

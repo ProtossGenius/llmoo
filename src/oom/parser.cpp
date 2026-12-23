@@ -125,18 +125,18 @@ public:
     bool parse_module(OomModule& mod) {
         while (!check(TokenKind::Eof)) {
             if (check(TokenKind::At)) {
-                parse_arch_attr(mod);
+                parse_top_attr(mod);
             } else if (check(TokenKind::KwImport)) {
                 parse_import_decl(mod);
             } else if (check(TokenKind::KwFn)) {
                 parse_top_fn(mod);
             } else {
                 error(peek().span,
-                      "Expected '@arch(...)', 'import', 'fn arch(...)', 'fn forward(...)', or 'fn train(...)' at top level, got " +
+                      "Expected '@arch(...)', '@use(...)', 'import', 'fn arch(...)', 'fn forward(...)', or 'fn train(...)' at top level, got " +
                           describe_token(peek()),
                       "E011",
                       "unexpected top-level item",
-                      "top-level declarations in .oom must be @arch(\"...\"), import \"...\", fn arch, fn forward, or optional fn train");
+                      "top-level declarations in .oom must be @arch(\"...\"), @use(\"...\"), import \"...\", fn arch, fn forward, or optional fn train");
                 advance();
             }
         }
@@ -144,16 +144,46 @@ public:
     }
 
 private:
-    void parse_arch_attr(OomModule& mod) {
+    void parse_use_attr_args(OomModule& mod, const SourceSpan& start, bool inside_arch) {
+        expect(TokenKind::LParen, "Expected '(' after '@use'", "E010",
+               "example: @use(\"models/qwen2.5-0.5b-instruct-q8_0.gguf\")");
+        Token path_tok = expect(TokenKind::StringLit, "Expected model path string inside @use(...)", "E010",
+                                "pass a quoted model file path, e.g. @use(\"models/model.gguf\")");
+        Token rp = expect(TokenKind::RParen, "Expected ')' to close @use(...)", "E010",
+                          "add closing ')' after the model path string");
+        SourceSpan end = (rp.kind == TokenKind::RParen) ? rp.span : path_tok.span;
+        if (check(TokenKind::Semi)) {
+            end = advance().span;
+        }
+        if (mod.has_use_directive) {
+            error(merge_span(start, end),
+                  "Duplicate '@use(...)' directive (only one '@use' directive is supported per .oom file)",
+                  "E012",
+                  "duplicate @use directive",
+                  "keep a single '@use(\"...\")' directive to synthesize 'fn arch'");
+            return;
+        }
+        mod.has_use_directive = true;
+        mod.use_inside_arch   = inside_arch;
+        mod.use_model_path    = path_tok.text;
+        mod.use_attr_span     = merge_span(start, end);
+        mod.use_path_span     = path_tok.span;
+    }
+
+    void parse_top_attr(OomModule& mod) {
         SourceSpan start = advance().span;
         Token attr_name = expect(TokenKind::Ident, "Expected attribute name after '@'", "E011",
-                                 "write @arch(\"model_name\") at the top of the file");
+                                 "write @arch(\"model_name\") or @use(\"path/to/model.gguf\")");
+        if (attr_name.kind == TokenKind::Ident && attr_name.text == "use") {
+            parse_use_attr_args(mod, start, /*inside_arch=*/false);
+            return;
+        }
         if (attr_name.kind == TokenKind::Ident && attr_name.text != "arch") {
             error(attr_name.span,
-                  "Unknown top-level attribute '@" + attr_name.text + "' (expected '@arch')",
+                  "Unknown top-level attribute '@" + attr_name.text + "' (expected '@arch' or '@use')",
                   "E011",
                   "unrecognized attribute",
-                  "replace '@" + attr_name.text + "' with '@arch(\"your_model_name\")'");
+                  "replace '@" + attr_name.text + "' with '@arch(\"your_model_name\")' or '@use(\"path/to/model.gguf\")'");
         }
         expect(TokenKind::LParen, "Expected '(' after '@arch'", "E010",
                "example: @arch(\"my_model\")");
@@ -334,6 +364,22 @@ private:
             }
             expect(TokenKind::LBrace, "Expected '{' to start 'fn arch' body", "E010");
             while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
+                if (check(TokenKind::At)) {
+                    SourceSpan at_sp = advance().span;
+                    Token an = expect(TokenKind::Ident, "Expected 'use' after '@' inside 'fn arch'", "E011",
+                                      "example: @use(\"models/model.gguf\")");
+                    if (an.kind == TokenKind::Ident && an.text == "use") {
+                        parse_use_attr_args(mod, at_sp, /*inside_arch=*/true);
+                    } else {
+                        error(an.span,
+                              "Unknown attribute '@" + an.text + "' inside 'fn arch' (expected '@use')",
+                              "E011",
+                              "unrecognized attribute in 'fn arch'",
+                              "use '@use(\"path/to/model.gguf\")' inside 'fn arch' to auto-synthesize weights");
+                        sync_stmt();
+                    }
+                    continue;
+                }
                 if (auto st = parse_arch_stmt()) {
                     mod.arch_fn.body.push_back(std::move(st));
                 }
@@ -594,18 +640,21 @@ private:
                 expect(TokenKind::LParen, "Expected '(' after 'init'", "E015",
                        "example: init(he_normal)");
                 Token in = expect(TokenKind::Ident,
-                                  "Expected initializer name (he_normal|xavier_uniform|zeros|ones|normal)", "E015");
+                                  "Expected initializer name (he_normal|he_uniform|xavier_uniform|xavier_normal|zeros|ones|normal|uniform)", "E015");
                 wd.has_init = true;
                 if (in.text == "zeros")               wd.init_type = InitType::Zeros;
                 else if (in.text == "ones")           wd.init_type = InitType::Ones;
                 else if (in.text == "he_normal")      wd.init_type = InitType::HeNormal;
+                else if (in.text == "he_uniform")     wd.init_type = InitType::HeUniform;
                 else if (in.text == "xavier_uniform") wd.init_type = InitType::XavierUniform;
+                else if (in.text == "xavier_normal")  wd.init_type = InitType::XavierNormal;
                 else if (in.text == "normal")         wd.init_type = InitType::Normal;
+                else if (in.text == "uniform")        wd.init_type = InitType::Uniform;
                 else error(in.span,
                            "Unknown weight initializer '" + in.text + "'",
                            "E015",
                            "unrecognized initializer",
-                           "use one of: he_normal, xavier_uniform, zeros, ones, normal");
+                           "use one of: he_normal, he_uniform, xavier_uniform, xavier_normal, zeros, ones, normal, uniform");
                 expect(TokenKind::RParen, "Expected ')' after initializer", "E015");
             } else {
                 break;
@@ -1039,14 +1088,30 @@ private:
     ExprPtr parse_postfix() {
         ExprPtr cur = parse_primary();
         while (cur) {
-            if (match(TokenKind::Dot)) {
-                Token field = expect(TokenKind::Ident, "Expected member name after '.'", "E010");
-                auto node = std::make_shared<Expr>();
-                node->kind    = Expr::Kind::Member;
-                node->lhs     = std::move(cur);
-                node->str_val = field.text;
-                node->span    = merge_span(node->lhs->span, field.span);
-                cur = std::move(node);
+            if (check(TokenKind::Dot)) {
+                Token dot = advance();
+                if (check(TokenKind::Ident) && peek().span.line == dot.span.end_line) {
+                    Token field = advance();
+                    auto node = std::make_shared<Expr>();
+                    node->kind    = Expr::Kind::Member;
+                    node->lhs     = std::move(cur);
+                    node->str_val = field.text;
+                    node->span    = merge_span(node->lhs->span, field.span);
+                    cur = std::move(node);
+                } else {
+                    error(dot.span,
+                          "Expected member name after '.'",
+                          "E010",
+                          "incomplete member access",
+                          "type a member identifier after '.'");
+                    auto node = std::make_shared<Expr>();
+                    node->kind    = Expr::Kind::Member;
+                    node->lhs     = std::move(cur);
+                    node->str_val = "";
+                    node->span    = merge_span(node->lhs->span, dot.span);
+                    cur = std::move(node);
+                    break;
+                }
             } else if (match(TokenKind::LBracket)) {
                 ExprPtr idx = parse_expr();
                 Token rb = expect(TokenKind::RBracket, "Expected ']' after index expression", "E010");

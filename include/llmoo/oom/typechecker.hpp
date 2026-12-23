@@ -68,6 +68,8 @@ struct OomType {
     }
 
     std::string to_string() const;
+    std::string human_type_label() const;
+    std::string human_detail() const;
 };
 
 struct SymbolInfo {

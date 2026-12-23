@@ -1,11 +1,14 @@
 #include "llmoo/oom/compiler.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <map>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -245,6 +248,236 @@ std::string format_double_compact(double v) {
     std::ostringstream oss;
     oss << std::setprecision(12) << v;
     return oss.str();
+}
+
+std::string format_oom_float_lit(double v) {
+    if (std::isfinite(v) && std::abs(v) >= 1.0 && std::abs(v) < 1e12 && std::abs(v - std::round(v)) < 1e-6) {
+        return std::to_string(static_cast<int64_t>(std::llround(v))) + ".0";
+    }
+    std::ostringstream oss;
+    oss << std::setprecision(6) << v;
+    std::string s = oss.str();
+    if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos) {
+        s += ".0";
+    }
+    return s;
+}
+
+std::string escape_oom_string(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else out.push_back(c);
+    }
+    return out;
+}
+
+std::string expand_tilde_path(const std::string& p) {
+    if (p.empty() || p[0] != '~') return p;
+    if (p.size() > 1 && p[1] != '/' && p[1] != '\\') return p;
+    const char* home = std::getenv("HOME");
+    if (!home || home[0] == '\0') home = std::getenv("USERPROFILE");
+    if (!home || home[0] == '\0') return p;
+    return std::string(home) + p.substr(1);
+}
+
+std::string sanitize_oom_ident(const std::string&               raw,
+                               std::unordered_set<std::string>& used,
+                               bool                             strip_weight_suffix = true) {
+    std::string s = raw;
+    if (strip_weight_suffix && s.size() > 7 && s.compare(s.size() - 7, 7, ".weight") == 0) {
+        s.erase(s.size() - 7);
+    }
+    std::string clean;
+    clean.reserve(s.size() + 4);
+    bool prev_us = false;
+    for (unsigned char ch : s) {
+        if (std::isalnum(ch) || ch == '_') {
+            if (ch == '_') {
+                if (!prev_us) clean.push_back('_');
+                prev_us = true;
+            } else {
+                clean.push_back(static_cast<char>(ch));
+                prev_us = false;
+            }
+        } else {
+            if (!clean.empty() && !prev_us) {
+                clean.push_back('_');
+                prev_us = true;
+            }
+        }
+    }
+    while (!clean.empty() && clean.front() == '_') clean.erase(clean.begin());
+    while (!clean.empty() && clean.back() == '_') clean.pop_back();
+
+    if (clean.empty() || std::isdigit(static_cast<unsigned char>(clean.front()))) {
+        clean = "w_" + clean;
+    }
+    if (!is_valid_oom_ident(clean)) {
+        clean = "w_" + clean;
+    }
+
+    std::string cand = clean;
+    if (!used.count(cand) && is_valid_oom_ident(cand)) {
+        used.insert(cand);
+        return cand;
+    }
+    for (int idx = 2; ; ++idx) {
+        cand = clean + "_" + std::to_string(idx);
+        if (!used.count(cand) && is_valid_oom_ident(cand)) {
+            used.insert(cand);
+            return cand;
+        }
+    }
+}
+
+struct ParsedLayerName {
+    std::string prefix; // e.g. "blk.", "model.layers.", "encoder.blocks.", "dit.blk."
+    int         index = -1;
+    std::string suffix; // e.g. "attn_q.weight", "self_attn.q_proj.weight"
+};
+
+bool split_numbered_layer_tensor(const std::string& name, ParsedLayerName& out) {
+    // Match `<prefix><digits>.<suffix>` where `<prefix>` is empty or ends with '.' (or alpha before digits).
+    // Prefer standard dot-delimited numeric segments like `blk.0.x`, `model.layers.0.x`, `encoder.blocks.0.x`, `dit.blk.0.x`.
+    size_t pos = 0;
+    while (pos < name.size()) {
+        size_t seg_start = pos;
+        size_t dot = name.find('.', seg_start);
+        if (dot == std::string::npos) break;
+        size_t seg_len = dot - seg_start;
+        if (seg_len >= 1 && seg_len <= 4 && dot + 1 < name.size()) {
+            bool all_digits = true;
+            for (size_t k = seg_start; k < dot; ++k) {
+                if (!std::isdigit(static_cast<unsigned char>(name[k]))) {
+                    all_digits = false;
+                    break;
+                }
+            }
+            if (all_digits && (seg_len == 1 || name[seg_start] != '0')) {
+                int idx = std::atoi(name.substr(seg_start, seg_len).c_str());
+                if (idx >= 0 && idx < 4096) {
+                    out.prefix = name.substr(0, seg_start);
+                    out.index  = idx;
+                    out.suffix = name.substr(dot + 1);
+                    return !out.suffix.empty();
+                }
+            }
+        }
+        pos = dot + 1;
+    }
+    return false;
+}
+
+size_t line_col_to_byte_offset(const std::string& src, int target_line, int target_col) {
+    int line = 0;
+    int col  = 0;
+    const size_t n = src.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (line == target_line && col == target_col) return i;
+        if (line > target_line) return i;
+        if (src[i] == '\n') {
+            if (line == target_line) return i;
+            ++line;
+            col = 0;
+        } else {
+            ++col;
+        }
+    }
+    return n;
+}
+
+std::pair<size_t, size_t> expand_to_full_line_if_solo(const std::string& src, size_t start_off, size_t end_off) {
+    size_t line_start = start_off;
+    while (line_start > 0 && src[line_start - 1] != '\n') {
+        if (src[line_start - 1] != ' ' && src[line_start - 1] != '\t') {
+            return {start_off, end_off};
+        }
+        --line_start;
+    }
+    size_t line_end = end_off;
+    while (line_end < src.size() && src[line_end] != '\n') {
+        if (src[line_end] != ' ' && src[line_end] != '\t' && src[line_end] != '\r') {
+            return {start_off, end_off};
+        }
+        ++line_end;
+    }
+    if (line_end < src.size() && src[line_end] == '\n') {
+        ++line_end;
+    }
+    return {line_start, line_end};
+}
+
+bool resolve_and_inspect_model_header(const std::string&       raw_path,
+                                      const std::string&       base_dir,
+                                      const ModelHeaderReadFn& custom_reader,
+                                      io::ParsedModel&         out_meta,
+                                      std::string*             out_error) {
+    namespace fs = std::filesystem;
+    if (raw_path.empty()) {
+        if (out_error) *out_error = "@use(...) path is empty";
+        return false;
+    }
+
+    const std::string expanded_raw = expand_tilde_path(raw_path);
+    std::vector<std::string> candidates;
+    auto push_unique = [&](const std::string& c) {
+        if (c.empty()) return;
+        if (std::find(candidates.begin(), candidates.end(), c) == candidates.end()) {
+            candidates.push_back(c);
+        }
+    };
+
+    const fs::path p(expanded_raw);
+    if (p.is_absolute()) {
+        push_unique(p.lexically_normal().string());
+    } else {
+        if (!base_dir.empty()) {
+            push_unique((fs::path(base_dir) / p).lexically_normal().string());
+            fs::path parent = fs::path(base_dir).parent_path();
+            if (!parent.empty()) {
+                push_unique((parent / p).lexically_normal().string());
+            }
+        }
+        push_unique(expanded_raw);
+        std::error_code ec;
+        fs::path cwd = fs::current_path(ec);
+        if (!ec) {
+            push_unique((cwd / p).lexically_normal().string());
+        }
+    }
+
+    std::string last_err;
+    if (custom_reader) {
+        // Try raw path first for VFS keys (e.g. "models/foo.gguf"), then resolved candidates
+        if (custom_reader(raw_path, out_meta, &last_err)) return true;
+        for (const auto& c : candidates) {
+            if (c == raw_path) continue;
+            if (custom_reader(c, out_meta, &last_err)) return true;
+        }
+    }
+
+    // Standard disk inspection
+    std::error_code ec;
+    for (const auto& c : candidates) {
+        if (fs::exists(c, ec)) {
+            if (io::inspect_model_metadata_file(c, out_meta, &last_err)) {
+                return true;
+            }
+        }
+    }
+
+    if (out_error) {
+        *out_error = last_err.empty()
+                         ? ("Cannot locate or inspect model file for @use(\"" + raw_path + "\")")
+                         : last_err;
+    }
+    return false;
 }
 
 struct DatasetSpecVal {
@@ -2012,13 +2245,426 @@ bool compile_oom_to_ir_named(const std::string&    source,
 
 } // namespace
 
+std::string synthesize_arch_fn_from_model(const io::ParsedModel& meta) {
+    const ModelConfig& cfg = meta.cfg;
+
+    // 1. Collect tensor dimensions and detect numbered layer groups
+    struct LayerSuffixAgg {
+        std::string          suffix;
+        DType                dtype = DType::F32;
+        std::vector<int64_t> unified_dims; // -1 means wildcard `_` (differs across layers)
+        bool                 dims_inited = false;
+        std::set<int>        present_layers;
+    };
+    struct LayerGroupAgg {
+        std::string                                    prefix;
+        std::set<int>                                  indices;
+        std::vector<std::string>                       suffix_order;
+        std::unordered_map<std::string, LayerSuffixAgg> suffixes;
+    };
+
+    std::vector<std::string>                      group_order;
+    std::unordered_map<std::string, LayerGroupAgg> candidate_groups;
+    std::unordered_set<int64_t>                   all_tensor_dims;
+
+    for (const auto& t : meta.tensors) {
+        for (int64_t d : t.dims) {
+            if (d > 0) all_tensor_dims.insert(d);
+        }
+        ParsedLayerName pl;
+        if (split_numbered_layer_tensor(t.name, pl)) {
+            if (!candidate_groups.count(pl.prefix)) {
+                group_order.push_back(pl.prefix);
+                candidate_groups[pl.prefix].prefix = pl.prefix;
+            }
+            auto& g = candidate_groups[pl.prefix];
+            g.indices.insert(pl.index);
+            auto& agg = g.suffixes[pl.suffix];
+            if (!agg.dims_inited) {
+                g.suffix_order.push_back(pl.suffix);
+                agg.suffix       = pl.suffix;
+                agg.dtype        = (t.dtype == DType::UNKNOWN) ? DType::F32 : t.dtype;
+                agg.unified_dims = t.dims.empty() ? std::vector<int64_t>{1} : t.dims;
+                agg.dims_inited  = true;
+            } else {
+                const std::vector<int64_t> cur = t.dims.empty() ? std::vector<int64_t>{1} : t.dims;
+                if (cur.size() != agg.unified_dims.size()) {
+                    // Preserve common rank with wildcards if shapes diverge across layers
+                    if (cur.size() > agg.unified_dims.size()) agg.unified_dims.resize(cur.size(), -1);
+                    for (auto& d : agg.unified_dims) d = -1;
+                } else {
+                    for (size_t k = 0; k < cur.size(); ++k) {
+                        if (agg.unified_dims[k] != cur[k]) agg.unified_dims[k] = -1;
+                    }
+                }
+            }
+            agg.present_layers.insert(pl.index);
+        }
+    }
+
+    int64_t n_embd    = cfg.get_any_or<int64_t>({"n_embd", "embedding_length", "hidden_size"}, 0);
+    int64_t n_layer   = cfg.get_any_or<int64_t>({"n_layer", "block_count", "num_hidden_layers"}, 0);
+    int64_t n_head    = cfg.get_any_or<int64_t>({"n_head", "attention.head_count", "num_attention_heads"}, 0);
+    int64_t n_head_kv = cfg.get_any_or<int64_t>({"n_head_kv", "attention.head_count_kv", "num_key_value_heads"}, 0);
+    int64_t head_dim  = cfg.get_any_or<int64_t>({"head_dim", "attention.key_length"}, 0);
+    int64_t n_ff      = cfg.get_any_or<int64_t>({"n_ff", "feed_forward_length", "intermediate_size"}, 0);
+    int64_t n_vocab   = cfg.get_any_or<int64_t>({"n_vocab", "vocab_size"}, 0);
+
+    bool head_dim_derived = false;
+    if (head_dim <= 0 && n_embd > 0 && n_head > 0 && (n_embd % n_head) == 0) {
+        head_dim = n_embd / n_head;
+        head_dim_derived = true;
+    }
+    if (n_vocab <= 0) {
+        if (auto it = meta.weight_shapes.find("token_embd.weight");
+            it != meta.weight_shapes.end() && it->second.dims.size() >= 2 && it->second.dims[1] > 0) {
+            n_vocab = it->second.dims[1];
+        }
+    }
+
+    // Decide which candidate groups are genuine repeated layer stacks
+    std::unordered_set<std::string> promoted_prefixes;
+    for (const auto& pfx : group_order) {
+        const auto& g = candidate_groups[pfx];
+        if (g.indices.empty()) continue;
+        const int min_idx = *g.indices.begin();
+        const int max_idx = *g.indices.rbegin();
+        const bool multi_layer = g.indices.size() >= 2;
+        const bool single_known_layer = (g.indices.size() == 1 && min_idx == 0 && n_layer == 1);
+        if ((multi_layer || single_known_layer) && min_idx == 0 && max_idx < 4096) {
+            promoted_prefixes.insert(pfx);
+        }
+    }
+
+    // Top-level non-layer tensors (preserving file order)
+    std::vector<const io::RawTensorData*> top_tensors;
+    bool has_attn_kv_weights = false;
+    for (const auto& t : meta.tensors) {
+        if (t.name.find("attn_k") != std::string::npos || t.name.find("k_proj") != std::string::npos) {
+            has_attn_kv_weights = true;
+        }
+        ParsedLayerName pl;
+        if (split_numbered_layer_tensor(t.name, pl) && promoted_prefixes.count(pl.prefix)) {
+            continue;
+        }
+        top_tensors.push_back(&t);
+    }
+
+    // 2. Collect `let` hyperparameter bindings & unambiguous symbolic dimension table
+    struct LetBinding {
+        std::string name;
+        std::string rhs_expr;
+        int64_t     dim_val = 0; // > 0 if usable as symbolic tensor feature dimension
+    };
+    std::vector<LetBinding> let_bindings;
+    std::unordered_set<std::string> top_used_idents;
+
+    auto add_let = [&](const std::string& name, const std::string& rhs, int64_t sym_dim_val = 0) {
+        if (top_used_idents.count(name)) return;
+        top_used_idents.insert(name);
+        let_bindings.push_back({name, rhs, sym_dim_val});
+    };
+
+    if (n_embd > 0)    add_let("n_embd",    "cfg.int(\"n_embd\", " + std::to_string(n_embd) + ")", n_embd);
+    if (n_layer > 0)   add_let("n_layer",   "cfg.int(\"n_layer\", " + std::to_string(n_layer) + ")", 0);
+    if (n_head > 0)    add_let("n_head",    "cfg.int(\"n_head\", " + std::to_string(n_head) + ")", 0);
+    if (n_head_kv > 0) add_let("n_head_kv", "cfg.int(\"n_head_kv\", " + std::to_string(n_head_kv) + ")", 0);
+    if (head_dim > 0) {
+        if (head_dim_derived) {
+            add_let("head_dim", "cfg.int(\"head_dim\", n_embd / max(1, n_head))", head_dim);
+        } else {
+            add_let("head_dim", "cfg.int(\"head_dim\", " + std::to_string(head_dim) + ")", head_dim);
+        }
+    }
+
+    const int64_t q_dim  = (n_head > 0 && head_dim > 0) ? (n_head * head_dim) : 0;
+    const int64_t kv_dim = (n_head_kv > 0 && head_dim > 0) ? (n_head_kv * head_dim) : 0;
+    if (q_dim > 0 && q_dim != n_embd) {
+        add_let("q_dim", "n_head * head_dim", q_dim);
+    }
+    if (kv_dim > 0 && kv_dim != n_embd && kv_dim != q_dim) {
+        add_let("kv_dim", "n_head_kv * head_dim", kv_dim);
+    }
+    if (n_ff > 0)    add_let("n_ff",    "cfg.int(\"n_ff\", " + std::to_string(n_ff) + ")", n_ff);
+    if (n_vocab > 0) add_let("n_vocab", "cfg.int(\"n_vocab\", " + std::to_string(n_vocab) + ")", n_vocab);
+
+    // Custom non-transformer integer shape keys in `meta.cfg` (e.g. `in_dim`, `hidden1`, `out_dim` for MLPs)
+    static const std::unordered_set<std::string> kSkipCustomKeys = {
+        "n_ctx", "seq_len", "context_length", "bos_id", "eos_id", "file_type",
+        "quantization_version", "sliding_window", "tie_word_embeddings",
+        "n_embd", "n_layer", "n_head", "n_head_kv", "head_dim", "q_dim", "kv_dim",
+        "n_ff", "n_vocab", "vocab_size", "block_count", "embedding_length",
+        "feed_forward_length", "hidden_size", "intermediate_size",
+        "num_hidden_layers", "num_attention_heads", "num_key_value_heads"
+    };
+    if (cfg.raw().is_object()) {
+        std::map<std::string, int64_t> custom_int_dims;
+        for (auto it = cfg.raw().begin(); it != cfg.raw().end(); ++it) {
+            const std::string& k = it.key();
+            if (k.find('.') != std::string::npos) continue;
+            if (kSkipCustomKeys.count(k) || !is_valid_oom_ident(k)) continue;
+            if (!it.value().is_number_integer()) continue;
+            const int64_t val = it.value().get<int64_t>();
+            if (val > 0 && all_tensor_dims.count(val)) {
+                custom_int_dims[k] = val;
+            }
+        }
+        for (const auto& [k, val] : custom_int_dims) {
+            add_let(k, "cfg.int(\"" + escape_oom_string(k) + "\", " + std::to_string(val) + ")", val);
+        }
+    }
+
+    // Meaningful float hyperparameters (only when relevant to the model)
+    const double rms_eps = cfg.get_any_or<double>({"rms_norm_eps", "rms_eps", "attention.layer_norm_rms_epsilon"}, 0.0);
+    const double rope_base = cfg.get_any_or<double>({"rope_freq_base", "rope_base", "rope.freq_base", "rope_theta"}, 0.0);
+    const bool has_transformer_meta = (n_layer > 0 || n_head > 0 || has_attn_kv_weights);
+    if (rms_eps > 0.0 && (has_transformer_meta || cfg.has("attention.layer_norm_rms_epsilon") || cfg.has("rms_norm_eps"))) {
+        add_let("rms_norm_eps", "cfg.float(\"rms_eps\", " + format_oom_float_lit(rms_eps) + ")", 0);
+    }
+    if (rope_base > 0.0 && (has_transformer_meta || cfg.has("rope.freq_base") || cfg.has("rope_theta") || cfg.has("rope_freq_base"))) {
+        add_let("rope_freq_base", "cfg.float(\"rope_base\", " + format_oom_float_lit(rope_base) + ")", 0);
+    }
+
+    // Build unambiguous value -> symbolic name map
+    std::unordered_map<int64_t, int> dim_value_counts;
+    std::unordered_map<int64_t, std::string> dim_value_name;
+    for (const auto& lb : let_bindings) {
+        if (lb.dim_val > 0) {
+            dim_value_counts[lb.dim_val]++;
+            dim_value_name[lb.dim_val] = lb.name;
+        }
+    }
+
+    auto format_dim = [&](int64_t d) -> std::string {
+        if (d <= 0) return "_";
+        auto cit = dim_value_counts.find(d);
+        if (cit != dim_value_counts.end() && cit->second == 1) {
+            return dim_value_name[d];
+        }
+        return std::to_string(d);
+    };
+
+    auto format_dims_list = [&](const std::vector<int64_t>& dims) -> std::string {
+        std::string s = "[";
+        if (dims.empty()) {
+            s += "1";
+        } else {
+            for (size_t i = 0; i < dims.size(); ++i) {
+                if (i > 0) s += ", ";
+                s += format_dim(dims[i]);
+            }
+        }
+        s += "]";
+        return s;
+    };
+
+    auto dtype_text = [](DType dt) -> std::string {
+        if (dt == DType::UNKNOWN) return "f32";
+        return oom_dtype_str(dt);
+    };
+
+    // Reserve KV cache names and layer group names before top-level weight naming
+    const bool emit_kv_caches = (kv_dim > 0 && has_attn_kv_weights);
+    if (emit_kv_caches) {
+        top_used_idents.insert("k_cache");
+        top_used_idents.insert("v_cache");
+    }
+
+    std::unordered_map<std::string, std::string> group_idents;
+    for (const auto& pfx : group_order) {
+        if (!promoted_prefixes.count(pfx)) continue;
+        std::string raw_grp = pfx;
+        while (!raw_grp.empty() && raw_grp.back() == '.') raw_grp.pop_back();
+        if (raw_grp.empty()) raw_grp = "blk";
+        group_idents[pfx] = sanitize_oom_ident(raw_grp, top_used_idents, /*strip_weight_suffix=*/false);
+    }
+
+    // 3. Render `fn arch(cfg: Config) -> Arch { ... }`
+    std::ostringstream out;
+    out << "fn arch(cfg: Config) -> Arch {\n";
+
+    if (!let_bindings.empty()) {
+        for (const auto& lb : let_bindings) {
+            out << "    let " << lb.name << " = " << lb.rhs_expr << ";\n";
+        }
+    }
+
+    if (!top_tensors.empty()) {
+        if (!let_bindings.empty()) out << "\n";
+        for (const auto* t : top_tensors) {
+            const std::string ident = sanitize_oom_ident(t->name, top_used_idents, /*strip_weight_suffix=*/true);
+            out << "    weight " << ident << "(\"" << escape_oom_string(t->name) << "\"): "
+                << dtype_text(t->dtype) << format_dims_list(t->dims) << ";\n";
+        }
+    }
+
+    if (emit_kv_caches) {
+        out << "\n";
+        const std::string kv_s = format_dim(kv_dim);
+        out << "    cache k_cache: Append<f16>[0, " << kv_s << "];\n";
+        out << "    cache v_cache: Append<f16>[0, " << kv_s << "];\n";
+    }
+
+    for (const auto& pfx : group_order) {
+        if (!promoted_prefixes.count(pfx)) continue;
+        const auto& g = candidate_groups[pfx];
+        const int count = *g.indices.rbegin() + 1;
+        const std::string count_expr = (n_layer > 0 && count == n_layer) ? "n_layer" : std::to_string(count);
+        const std::string grp_ident  = group_idents[pfx];
+        const std::string pat        = escape_oom_string(pfx) + "{l}.";
+
+        out << "\n";
+        out << "    layer " << grp_ident << "[" << count_expr << "](\"" << pat << "\") {\n";
+        std::unordered_set<std::string> layer_used_idents;
+        for (const auto& sfx : g.suffix_order) {
+            const auto& agg = g.suffixes.at(sfx);
+            const std::string w_ident = sanitize_oom_ident(sfx, layer_used_idents, /*strip_weight_suffix=*/true);
+            const bool is_opt = (static_cast<int>(agg.present_layers.size()) < count);
+            out << "        weight " << w_ident << "(\"" << escape_oom_string(sfx) << "\"): "
+                << dtype_text(agg.dtype) << format_dims_list(agg.unified_dims)
+                << (is_opt ? " optional;" : ";") << "\n";
+        }
+        out << "    }\n";
+    }
+
+    out << "}";
+    return out.str();
+}
+
+bool expand_oom_use_directives(const std::string&       source,
+                               std::string&             out_rewritten_source,
+                               bool*                    out_changed,
+                               std::string*             out_error,
+                               const std::string&       base_dir,
+                               const ModelHeaderReadFn& custom_reader) {
+    if (out_changed) *out_changed = false;
+
+    OomModule mod;
+    std::vector<Diagnostic> pdiags;
+    (void)parse_oom(source, mod, pdiags);
+
+    if (!mod.has_use_directive) {
+        out_rewritten_source = source;
+        return true;
+    }
+
+    io::ParsedModel meta;
+    std::string inspect_err;
+    if (!resolve_and_inspect_model_header(mod.use_model_path, base_dir, custom_reader, meta, &inspect_err)) {
+        if (out_error) *out_error = inspect_err;
+        return false;
+    }
+
+    const std::string synthesized_arch = synthesize_arch_fn_from_model(meta);
+    std::string rewritten = source;
+
+    if (mod.use_inside_arch && mod.arch_fn.present) {
+        // Case (c): @use("...") inside `fn arch { ... }` -> replace entire `fn arch` block
+        const size_t a_beg = line_col_to_byte_offset(rewritten, mod.arch_fn.span.line, mod.arch_fn.span.col);
+        const size_t a_end = line_col_to_byte_offset(rewritten, mod.arch_fn.span.end_line, mod.arch_fn.span.end_col);
+        if (a_beg <= a_end && a_end <= rewritten.size()) {
+            rewritten.replace(a_beg, a_end - a_beg, synthesized_arch);
+        }
+    } else if (mod.arch_fn.present) {
+        // Case (a): @use("...") above (or outside) `fn arch` -> remove @use line and replace `fn arch`
+        const size_t u_beg_raw = line_col_to_byte_offset(rewritten, mod.use_attr_span.line, mod.use_attr_span.col);
+        const size_t u_end_raw = line_col_to_byte_offset(rewritten, mod.use_attr_span.end_line, mod.use_attr_span.end_col);
+        const auto [u_beg, u_end] = expand_to_full_line_if_solo(rewritten, u_beg_raw, u_end_raw);
+        const size_t a_beg = line_col_to_byte_offset(rewritten, mod.arch_fn.span.line, mod.arch_fn.span.col);
+        const size_t a_end = line_col_to_byte_offset(rewritten, mod.arch_fn.span.end_line, mod.arch_fn.span.end_col);
+
+        // Apply edits back-to-front so earlier offsets stay valid
+        if (u_end <= a_beg) {
+            rewritten.replace(a_beg, a_end - a_beg, synthesized_arch);
+            rewritten.erase(u_beg, u_end - u_beg);
+        } else if (a_end <= u_beg) {
+            rewritten.erase(u_beg, u_end - u_beg);
+            rewritten.replace(a_beg, a_end - a_beg, synthesized_arch);
+        } else {
+            const size_t lo = std::min(u_beg, a_beg);
+            const size_t hi = std::max(u_end, a_end);
+            rewritten.replace(lo, hi - lo, synthesized_arch);
+        }
+    } else {
+        // Case (b): standalone top-level @use("...") without `fn arch` -> replace @use with synthesized `fn arch`
+        const size_t u_beg = line_col_to_byte_offset(rewritten, mod.use_attr_span.line, mod.use_attr_span.col);
+        const size_t u_end = line_col_to_byte_offset(rewritten, mod.use_attr_span.end_line, mod.use_attr_span.end_col);
+        if (u_beg <= u_end && u_end <= rewritten.size()) {
+            rewritten.replace(u_beg, u_end - u_beg, synthesized_arch);
+        }
+    }
+
+    // If `@arch(...)` is absent at top of file and `meta.cfg.arch` is non-empty, prepend `@arch("<arch>")\n\n`
+    if (mod.arch_names.empty() && !meta.cfg.arch.empty()) {
+        rewritten = "@arch(\"" + escape_oom_string(meta.cfg.arch) + "\")\n\n" + rewritten;
+    }
+
+    out_rewritten_source = std::move(rewritten);
+    if (out_changed) *out_changed = true;
+    return true;
+}
+
+std::string default_oom_skeleton(const std::string& arch_name) {
+    const std::string clean_arch = arch_name.empty() ? "custom_model" : escape_oom_string(arch_name);
+    std::ostringstream oss;
+    oss << "@arch(\"" << clean_arch << "\")\n\n"
+        << "fn arch(cfg: Config) -> Arch {\n"
+        << "    let in_dim  = cfg.int(\"in_dim\", 128);\n"
+        << "    let hidden  = cfg.int(\"hidden\", 256);\n"
+        << "    let out_dim = cfg.int(\"out_dim\", 10);\n\n"
+        << "    weight w1(\"fc1.weight\"): f32[in_dim, hidden]  init(he_normal);\n"
+        << "    weight b1(\"fc1.bias\"):   f32[hidden]          init(zeros);\n"
+        << "    weight w2(\"fc2.weight\"): f32[hidden, out_dim] init(xavier_uniform);\n"
+        << "    weight b2(\"fc2.bias\"):   f32[out_dim]         init(zeros);\n"
+        << "}\n\n"
+        << "fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] {\n"
+        << "    let h = x >> linear(a.w1, a.b1) >> relu();\n"
+        << "    return h >> linear(a.w2, a.b2);\n"
+        << "}\n\n"
+        << "fn train(a: Arch, cfg: Config) -> TrainSpec {\n"
+        << "    let data = dataset(\n"
+        << "        format=\"csv\",\n"
+        << "        path=\"data/train.csv\",\n"
+        << "        num_classes=a.out_dim\n"
+        << "    );\n"
+        << "    let opt = optimizer(\n"
+        << "        type=\"adamw\",\n"
+        << "        lr=0.001,\n"
+        << "        weight_decay=0.0001\n"
+        << "    );\n"
+        << "    let ckpt = checkpoint(\n"
+        << "        path=\"" << clean_arch << ".gguf\",\n"
+        << "        format=\"gguf\",\n"
+        << "        save_best=true\n"
+        << "    );\n"
+        << "    return train_spec(\n"
+        << "        data=data,\n"
+        << "        optimizer=opt,\n"
+        << "        checkpoint=ckpt,\n"
+        << "        loss=\"cross_entropy\",\n"
+        << "        epochs=5,\n"
+        << "        batch_size=32,\n"
+        << "        metrics=[\"loss\", \"accuracy\"]\n"
+        << "    );\n"
+        << "}\n";
+    return oss.str();
+}
+
 bool compile_oom_to_ir(const std::string&    source,
                        const ModelConfig&    cfg,
                        const TensorShapeMap& weight_shapes,
                        ModelIR&              out_ir,
                        std::string*          out_error,
                        const std::string&    base_dir) {
-    return compile_oom_to_ir_named(source, cfg, weight_shapes, out_ir, out_error, base_dir, "<script.oom>");
+    std::string expanded;
+    bool changed = false;
+    std::string use_err;
+    if (!expand_oom_use_directives(source, expanded, &changed, &use_err, base_dir)) {
+        if (out_error) *out_error = use_err;
+        return false;
+    }
+    const std::string& eff_src = changed ? expanded : source;
+    return compile_oom_to_ir_named(eff_src, cfg, weight_shapes, out_ir, out_error, base_dir, "<script.oom>");
 }
 
 bool compile_oom_file_to_ir(const std::string&    file_path,
@@ -2033,8 +2679,31 @@ bool compile_oom_file_to_ir(const std::string&    file_path,
     }
     std::ostringstream oss;
     oss << ifs.rdbuf();
+    ifs.close();
+    const std::string raw_src  = oss.str();
     const std::string base_dir = std::filesystem::path(file_path).parent_path().string();
-    return compile_oom_to_ir_named(oss.str(), cfg, weight_shapes, out_ir, out_error, base_dir, file_path);
+
+    std::string expanded;
+    bool changed = false;
+    std::string use_err;
+    if (!expand_oom_use_directives(raw_src, expanded, &changed, &use_err, base_dir)) {
+        if (out_error) *out_error = use_err;
+        return false;
+    }
+    if (changed) {
+        std::ofstream ofs(file_path, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            if (out_error) *out_error = "Failed to rewrite .oom file after expanding @use(...): " + file_path;
+            return false;
+        }
+        ofs.write(expanded.data(), static_cast<std::streamsize>(expanded.size()));
+        if (!ofs.good()) {
+            if (out_error) *out_error = "Failed writing expanded @use(...) source to: " + file_path;
+            return false;
+        }
+    }
+    const std::string& eff_src = changed ? expanded : raw_src;
+    return compile_oom_to_ir_named(eff_src, cfg, weight_shapes, out_ir, out_error, base_dir, file_path);
 }
 
 bool extract_oom_param_specs(const std::string&      source,
@@ -2042,16 +2711,25 @@ bool extract_oom_param_specs(const std::string&      source,
                              std::vector<ParamSpec>& out_params,
                              std::string*            out_error,
                              const std::string&      base_dir) {
+    std::string expanded;
+    bool changed = false;
+    std::string use_err;
+    if (!expand_oom_use_directives(source, expanded, &changed, &use_err, base_dir)) {
+        if (out_error) *out_error = use_err;
+        return false;
+    }
+    const std::string& eff_src = changed ? expanded : source;
+
     OomModule mod;
     std::vector<Diagnostic> diags;
-    if (!parse_oom(source, mod, diags)) {
-        if (out_error) *out_error = format_oom_diagnostics_human(source, diags);
+    if (!parse_oom(eff_src, mod, diags)) {
+        if (out_error) *out_error = format_oom_diagnostics_human(eff_src, diags);
         return false;
     }
 
     TypeCheckResult tc = typecheck_oom(mod, base_dir);
     if (!tc.ok) {
-        if (out_error) *out_error = format_oom_diagnostics_human(source, tc.diagnostics);
+        if (out_error) *out_error = format_oom_diagnostics_human(eff_src, tc.diagnostics);
         return false;
     }
 
@@ -2081,16 +2759,25 @@ bool extract_oom_train_spec(const std::string& source,
                             const std::string& base_dir) {
     out_spec = CompiledTrainSpec{};
 
+    std::string expanded;
+    bool changed = false;
+    std::string use_err;
+    if (!expand_oom_use_directives(source, expanded, &changed, &use_err, base_dir)) {
+        if (out_error) *out_error = use_err;
+        return false;
+    }
+    const std::string& eff_src = changed ? expanded : source;
+
     OomModule mod;
     std::vector<Diagnostic> diags;
-    if (!parse_oom(source, mod, diags)) {
-        if (out_error) *out_error = format_oom_diagnostics_human(source, diags);
+    if (!parse_oom(eff_src, mod, diags)) {
+        if (out_error) *out_error = format_oom_diagnostics_human(eff_src, diags);
         return false;
     }
 
     TypeCheckResult tc = typecheck_oom(mod, base_dir);
     if (!tc.ok) {
-        if (out_error) *out_error = format_oom_diagnostics_human(source, tc.diagnostics);
+        if (out_error) *out_error = format_oom_diagnostics_human(eff_src, tc.diagnostics);
         return false;
     }
 
@@ -2110,7 +2797,7 @@ bool extract_oom_train_spec(const std::string& source,
         if (out_error) {
             Diagnostic d{Diagnostic::Severity::Error, mod.train_fn.name_span, err, "E055",
                          "invalid training specification", "check runtime ModelConfig overrides and fn train() values"};
-            *out_error = format_oom_diagnostics_human(source, {d});
+            *out_error = format_oom_diagnostics_human(eff_src, {d});
         }
         return false;
     }

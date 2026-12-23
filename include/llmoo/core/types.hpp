@@ -123,8 +123,11 @@ enum class InitType : uint8_t {
     Zeros,
     Ones,
     HeNormal,
+    HeUniform,
     XavierUniform,
+    XavierNormal,
     Normal,
+    Uniform,
 };
 
 enum class OptimizerType : uint8_t {

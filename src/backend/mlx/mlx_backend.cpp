@@ -118,14 +118,30 @@ void init_host_weights(std::vector<float>& buf,
             for (float& v : buf) v = dist(rng);
             break;
         }
+        case InitType::HeUniform: {
+            float lim = std::sqrt(6.0f / static_cast<float>(std::max<int64_t>(1, fan_in)));
+            std::uniform_real_distribution<float> dist(-lim, lim);
+            for (float& v : buf) v = dist(rng);
+            break;
+        }
         case InitType::XavierUniform: {
             float lim = std::sqrt(6.0f / static_cast<float>(std::max<int64_t>(1, fan_in + fan_out)));
             std::uniform_real_distribution<float> dist(-lim, lim);
             for (float& v : buf) v = dist(rng);
             break;
         }
+        case InitType::XavierNormal: {
+            std::normal_distribution<float> dist(0.0f, std::sqrt(2.0f / static_cast<float>(std::max<int64_t>(1, fan_in + fan_out))));
+            for (float& v : buf) v = dist(rng);
+            break;
+        }
         case InitType::Normal: {
             std::normal_distribution<float> dist(0.0f, 0.02f);
+            for (float& v : buf) v = dist(rng);
+            break;
+        }
+        case InitType::Uniform: {
+            std::uniform_real_distribution<float> dist(-0.05f, 0.05f);
             for (float& v : buf) v = dist(rng);
             break;
         }

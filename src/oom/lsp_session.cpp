@@ -1,10 +1,15 @@
 #include "llmoo/oom/lsp_session.hpp"
+#include "llmoo/io/model_io.hpp"
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
+#include <iomanip>
+#include <set>
 #include <sstream>
+#include <unordered_set>
 
 namespace llmoo::oom {
 
@@ -27,6 +32,220 @@ std::string normalize_vpath(std::string p) {
         p.erase(0, 2);
     }
     return p;
+}
+
+std::string canonical_vkey(std::string p) {
+    p = normalize_vpath(std::move(p));
+    while (!p.empty() && p.front() == '/') p.erase(0, 1);
+    return p;
+}
+
+std::string to_lower_ascii(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string expand_tilde(const std::string& p) {
+    if (p.empty() || p[0] != '~') return p;
+    if (p.size() > 1 && p[1] != '/' && p[1] != '\\') return p;
+    const char* home = std::getenv("HOME");
+    if (!home || home[0] == '\0') home = std::getenv("USERPROFILE");
+    if (!home || home[0] == '\0') return p;
+    return std::string(home) + p.substr(1);
+}
+
+std::string format_human_size(uint64_t bytes) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(1);
+    if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
+        oss << (static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0)) << " GB";
+    } else if (bytes >= 1024ULL * 1024ULL) {
+        oss << (static_cast<double>(bytes) / (1024.0 * 1024.0)) << " MB";
+    } else if (bytes >= 1024ULL) {
+        oss << (static_cast<double>(bytes) / 1024.0) << " KB";
+    } else {
+        return std::to_string(bytes) + " B";
+    }
+    return oss.str();
+}
+
+bool is_model_file_ext(const std::string& ext_lower) {
+    return ext_lower == ".gguf" || ext_lower == ".safetensors" ||
+           ext_lower == ".bin"  || ext_lower == ".llmoo";
+}
+
+std::string model_format_label_from_ext(const std::string& ext_lower) {
+    if (ext_lower == ".gguf")        return "GGUF";
+    if (ext_lower == ".safetensors") return "Safetensors";
+    if (ext_lower == ".bin")         return "Llama2C";
+    if (ext_lower == ".llmoo")       return "LlmooNative";
+    return "Model";
+}
+
+bool starts_with_icase(const std::string& s, const std::string& prefix) {
+    if (prefix.size() > s.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void remap_expr_spans(const ExprPtr& e, const SourceSpan& sp) {
+    if (!e) return;
+    e->span = sp;
+    remap_expr_spans(e->lhs, sp);
+    remap_expr_spans(e->rhs, sp);
+    remap_expr_spans(e->cond, sp);
+    for (auto& a : e->args) {
+        a.name_span = sp;
+        remap_expr_spans(a.value, sp);
+    }
+    for (auto& el : e->elements) {
+        remap_expr_spans(el, sp);
+    }
+}
+
+void remap_tensor_type_spans(TensorTypeNode& tt, const SourceSpan& sp) {
+    tt.span = sp;
+    for (auto& d : tt.dims) {
+        d.span = sp;
+        remap_expr_spans(d.expr, sp);
+        remap_expr_spans(d.default_expr, sp);
+    }
+}
+
+void remap_weight_spans(WeightDecl& wd, const SourceSpan& sp) {
+    wd.name_span     = sp;
+    wd.fallback_span = sp;
+    wd.span          = sp;
+    remap_expr_spans(wd.tensor_name_expr, sp);
+    remap_tensor_type_spans(wd.type, sp);
+}
+
+void remap_stmt_spans(const StmtPtr& st, const SourceSpan& sp) {
+    if (!st) return;
+    st->span             = sp;
+    st->name_span        = sp;
+    st->scalar_type_span = sp;
+    if (st->type_ann.has_value()) remap_tensor_type_spans(*st->type_ann, sp);
+    for (auto& ts : st->tuple_spans) ts = sp;
+    remap_expr_spans(st->expr, sp);
+    remap_expr_spans(st->range_start, sp);
+    remap_expr_spans(st->range_end, sp);
+    for (auto& sub : st->body) remap_stmt_spans(sub, sp);
+    for (auto& sub : st->else_body) remap_stmt_spans(sub, sp);
+    if (st->kind == Stmt::Kind::Weight) {
+        remap_weight_spans(st->weight_decl, sp);
+    } else if (st->kind == Stmt::Kind::Prefix) {
+        st->prefix_decl.name_span = sp;
+        st->prefix_decl.span      = sp;
+        remap_expr_spans(st->prefix_decl.prefix_expr, sp);
+    } else if (st->kind == Stmt::Kind::Cache) {
+        st->cache_decl.name_span = sp;
+        st->cache_decl.span      = sp;
+        remap_expr_spans(st->cache_decl.len_expr, sp);
+        st->cache_decl.dim_expr.span = sp;
+        remap_expr_spans(st->cache_decl.dim_expr.expr, sp);
+        remap_expr_spans(st->cache_decl.dim_expr.default_expr, sp);
+    } else if (st->kind == Stmt::Kind::Layer) {
+        st->layer_decl.name_span = sp;
+        st->layer_decl.span      = sp;
+        remap_expr_spans(st->layer_decl.count_expr, sp);
+        remap_expr_spans(st->layer_decl.prefix_expr, sp);
+        for (auto& w : st->layer_decl.weights) remap_weight_spans(w, sp);
+        for (auto& p : st->layer_decl.prefixes) {
+            p.name_span = sp;
+            p.span      = sp;
+            remap_expr_spans(p.prefix_expr, sp);
+        }
+    }
+}
+
+void remap_arch_fn_spans(ArchFn& fn, const SourceSpan& sp) {
+    fn.cfg_param_span = sp;
+    fn.name_span      = sp;
+    fn.span           = sp;
+    for (auto& st : fn.body) remap_stmt_spans(st, sp);
+}
+
+bool spans_equal(const SourceSpan& a, const SourceSpan& b) {
+    return a.line == b.line && a.col == b.col && a.end_line == b.end_line && a.end_col == b.end_col;
+}
+
+bool cursor_inside_init_call(const std::string& prefix) {
+    size_t i = prefix.size();
+    while (i > 0 && (std::isalnum(static_cast<unsigned char>(prefix[i - 1])) || prefix[i - 1] == '_')) --i;
+    while (i > 0 && std::isspace(static_cast<unsigned char>(prefix[i - 1]))) --i;
+    if (i == 0 || prefix[i - 1] != '(') return false;
+    --i;
+    while (i > 0 && std::isspace(static_cast<unsigned char>(prefix[i - 1]))) --i;
+    if (i < 4) return false;
+    if (prefix.compare(i - 4, 4, "init") != 0) return false;
+    if (i > 4 && (std::isalnum(static_cast<unsigned char>(prefix[i - 5])) || prefix[i - 5] == '_')) {
+        return false;
+    }
+    return true;
+}
+
+struct StringPathContext {
+    enum class Kind : uint8_t { None, UseModel, ImportOom };
+    Kind        kind = Kind::None;
+    size_t      quote_col = 0; // column of opening `"`
+    std::string typed;         // text between opening `"` and cursor
+};
+
+StringPathContext detect_string_path_context(const std::string& prefix) {
+    StringPathContext ctx;
+    bool in_str = false;
+    size_t open_q = std::string::npos;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (prefix[i] == '"' && (i == 0 || prefix[i - 1] != '\\')) {
+            if (!in_str) {
+                in_str = true;
+                open_q = i;
+            } else {
+                in_str = false;
+                open_q = std::string::npos;
+            }
+        }
+    }
+    if (!in_str || open_q == std::string::npos) return ctx;
+
+    std::string before = prefix.substr(0, open_q);
+    while (!before.empty() && std::isspace(static_cast<unsigned char>(before.back()))) before.pop_back();
+
+    // Check `@use(`
+    if (!before.empty() && before.back() == '(') {
+        size_t j = before.size() - 1;
+        while (j > 0 && std::isspace(static_cast<unsigned char>(before[j - 1]))) --j;
+        if (j >= 3 && before.compare(j - 3, 3, "use") == 0) {
+            size_t k = j - 3;
+            while (k > 0 && std::isspace(static_cast<unsigned char>(before[k - 1]))) --k;
+            if (k > 0 && before[k - 1] == '@') {
+                ctx.kind      = StringPathContext::Kind::UseModel;
+                ctx.quote_col = open_q;
+                ctx.typed     = prefix.substr(open_q + 1);
+                return ctx;
+            }
+        }
+    }
+
+    // Check `import`
+    if (before.size() >= 6 && before.compare(before.size() - 6, 6, "import") == 0) {
+        if (before.size() == 6 ||
+            (!std::isalnum(static_cast<unsigned char>(before[before.size() - 7])) &&
+             before[before.size() - 7] != '_')) {
+            ctx.kind      = StringPathContext::Kind::ImportOom;
+            ctx.quote_col = open_q;
+            ctx.typed     = prefix.substr(open_q + 1);
+            return ctx;
+        }
+    }
+
+    return ctx;
 }
 
 std::string uri_to_file_path(const std::string& uri) {
@@ -91,19 +310,84 @@ std::vector<std::string> split_lines(const std::string& text) {
     return lines;
 }
 
+// LSP 3.17 SymbolKind — used ONLY for `textDocument/documentSymbol`
 int symbol_kind_to_lsp(SymbolInfo::Kind k) {
     using K = SymbolInfo::Kind;
     switch (k) {
-        case K::Function: return 12; // Function
-        case K::Param:    return 13; // Variable
-        case K::Variable: return 13; // Variable
-        case K::Weight:   return 8;  // Field
-        case K::Prefix:   return 14; // Constant
-        case K::Cache:    return 23; // Struct
-        case K::Layer:    return 5;  // Class
-        case K::LoopVar:  return 13; // Variable
+        case K::Function: return 12; // SymbolKind::Function
+        case K::Param:    return 13; // SymbolKind::Variable
+        case K::Variable: return 13; // SymbolKind::Variable
+        case K::Weight:   return 8;  // SymbolKind::Field
+        case K::Prefix:   return 14; // SymbolKind::Constant
+        case K::Cache:    return 23; // SymbolKind::Struct
+        case K::Layer:    return 5;  // SymbolKind::Class
+        case K::LoopVar:  return 13; // SymbolKind::Variable
     }
     return 13;
+}
+
+// LSP 3.17 CompletionItemKind — NEVER returns 8 (Interface) or 13 (Enum)
+int completion_kind_for_symbol(const SymbolInfo& sym) {
+    using K = SymbolInfo::Kind;
+    switch (sym.kind) {
+        case K::Function: return 3;  // Function
+        case K::Weight:   return 5;  // Field
+        case K::Param:    return 6;  // Variable
+        case K::Variable:
+            if (sym.container == "arch" &&
+                (sym.type.kind == OomType::Kind::Int || sym.type.kind == OomType::Kind::Float ||
+                 sym.type.kind == OomType::Kind::Bool || sym.type.kind == OomType::Kind::String)) {
+                return 10; // Property
+            }
+            return 6; // Variable
+        case K::Prefix:   return 21; // Constant
+        case K::Cache:    return 22; // Struct
+        case K::Layer:    return 7;  // Class
+        case K::LoopVar:  return 6;  // Variable
+    }
+    return 6;
+}
+
+json make_symbol_completion(const SymbolInfo& sym) {
+    const std::string type_label = sym.type.human_type_label();
+    return {
+        {"label",  sym.name},
+        {"kind",   completion_kind_for_symbol(sym)},
+        {"detail", sym.type.human_detail()},
+        {"labelDetails", {
+            {"detail",      " " + sym.type.to_string()},
+            {"description", type_label},
+        }},
+        {"data", {{"oomTypeLabel", type_label}}},
+    };
+}
+
+struct InitializerDoc {
+    const char* name;
+    const char* formula;
+    const char* description;
+};
+
+const std::vector<InitializerDoc>& oom_initializer_docs() {
+    static const std::vector<InitializerDoc> kInits = {
+        {"he_normal",      "N(0, sqrt(2 / fan_in))",
+         "Kaiming 正态初始化 N(0, √(2/fan_in))，最适合 ReLU / SiLU / SwiGLU 隐藏层权重"},
+        {"he_uniform",     "U(-sqrt(6 / fan_in), sqrt(6 / fan_in))",
+         "Kaiming 均匀初始化 U(-√(6/fan_in), √(6/fan_in))，适合 ReLU / SiLU 隐藏层权重"},
+        {"xavier_uniform", "U(-sqrt(6 / (fan_in + fan_out)), +lim)",
+         "Glorot 均匀初始化 U(-√(6/(fan_in+fan_out)), √(6/(fan_in+fan_out)))，适合线性输出层、注意力投影与 Tanh/Sigmoid"},
+        {"xavier_normal",  "N(0, sqrt(2 / (fan_in + fan_out)))",
+         "Glorot 正态初始化 N(0, √(2/(fan_in+fan_out)))，平衡前向激活与反向梯度方差"},
+        {"zeros",          "0.0",
+         "全零初始化 0.0，常用于 bias 偏置项或残差门控零起点"},
+        {"ones",           "1.0",
+         "全一初始化 1.0，常用于 RMSNorm / LayerNorm 缩放权重"},
+        {"normal",         "N(0, 0.02)",
+         "小方差正态初始化 N(0, 0.02)，常用于 Embedding 词嵌入与 Transformer 权重"},
+        {"uniform",        "U(-0.05, 0.05)",
+         "小区间均匀初始化 U(-0.05, 0.05)，用于对称小范围均匀随机权重初始化"},
+    };
+    return kInits;
 }
 
 std::string format_oom_source(const std::string& src) {
@@ -190,6 +474,49 @@ void OomLspSession::clear_virtual_files() {
     virtual_files_.clear();
 }
 
+void OomLspSession::set_virtual_binary_file(const std::string& path, const std::vector<uint8_t>& bytes) {
+    const std::string key = canonical_vkey(path);
+    if (!key.empty()) {
+        virtual_binary_files_[key] = bytes;
+    }
+}
+
+void OomLspSession::remove_virtual_binary_file(const std::string& path) {
+    const std::string key = canonical_vkey(path);
+    virtual_binary_files_.erase(key);
+}
+
+void OomLspSession::clear_virtual_binary_files() {
+    virtual_binary_files_.clear();
+}
+
+void OomLspSession::set_model_header_reader(ModelHeaderReadFn reader) {
+    model_header_reader_ = std::move(reader);
+}
+
+ModelHeaderReadFn OomLspSession::make_session_model_reader(const std::string& base_dir) const {
+    return [this, base_dir](const std::string& path, io::ParsedModel& out_meta, std::string* err) -> bool {
+        if (model_header_reader_) {
+            if (model_header_reader_(path, out_meta, err)) return true;
+        }
+        // Check virtual binary files (Browser VFS / tests)
+        const std::string key = canonical_vkey(path);
+        std::vector<std::string> vkeys = {key};
+        if (!base_dir.empty()) {
+            std::string joined = canonical_vkey((std::filesystem::path(base_dir) / path).lexically_normal().string());
+            if (!joined.empty() && joined != key) vkeys.push_back(joined);
+        }
+        if (key.rfind("models/", 0) != 0) vkeys.push_back("models/" + key);
+        for (const auto& vk : vkeys) {
+            auto it = virtual_binary_files_.find(vk);
+            if (it != virtual_binary_files_.end()) {
+                return io::inspect_model_metadata_memory(it->second.data(), it->second.size(), out_meta, err, vk);
+            }
+        }
+        return false;
+    };
+}
+
 LspAnalysisResult OomLspSession::analyze_internal(const std::string& uri, const std::string& text) {
     DocState st;
     st.uri   = uri;
@@ -220,7 +547,119 @@ LspAnalysisResult OomLspSession::analyze_internal(const std::string& uri, const 
 
     ScopedVirtualOomOverlay overlay(&merged_vfs);
     const bool parsed_ok = parse_oom(text, st.mod, st.parse_diags);
+
+    // Live virtual `@use("...")` synthesis so `a.` and `b.` completion/hover/typecheck work BEFORE saving
+    bool synthesized_live_use = false;
+    std::string use_hover_md;
+    std::optional<Diagnostic> use_error_diag;
+
+    if (st.mod.has_use_directive) {
+        io::ParsedModel meta;
+        std::string use_err;
+        auto reader = make_session_model_reader(base_dir);
+        bool inspected = false;
+        if (!st.mod.use_model_path.empty()) {
+            // Try virtual reader first, then filesystem
+            if (reader(st.mod.use_model_path, meta, &use_err)) {
+                inspected = true;
+            } else {
+                // Delegate path resolution to expand_oom_use_directives-compatible lookup
+                namespace fs = std::filesystem;
+                const std::string exp = expand_tilde(st.mod.use_model_path);
+                std::vector<std::string> cands;
+                fs::path p(exp);
+                if (p.is_absolute()) {
+                    cands.push_back(p.lexically_normal().string());
+                } else {
+                    if (!base_dir.empty()) {
+                        cands.push_back((fs::path(base_dir) / p).lexically_normal().string());
+                        fs::path par = fs::path(base_dir).parent_path();
+                        if (!par.empty()) cands.push_back((par / p).lexically_normal().string());
+                    }
+                    cands.push_back(exp);
+                }
+                std::error_code ec;
+                for (const auto& c : cands) {
+                    if (reader(c, meta, &use_err)) {
+                        inspected = true;
+                        break;
+                    }
+                    if (fs::exists(c, ec) && io::inspect_model_metadata_file(c, meta, &use_err)) {
+                        inspected = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            use_err = "@use(...) model path is empty";
+        }
+
+        if (inspected) {
+            const bool       orig_arch_present   = st.mod.arch_fn.present;
+            const SourceSpan orig_arch_span      = st.mod.arch_fn.span;
+            const SourceSpan orig_arch_name_span = st.mod.arch_fn.name_span;
+
+            const std::string synth_arch_src = synthesize_arch_fn_from_model(meta);
+            OomModule synth_mod;
+            std::vector<Diagnostic> synth_diags;
+            if (parse_oom(synth_arch_src, synth_mod, synth_diags) && synth_mod.arch_fn.present) {
+                remap_arch_fn_spans(synth_mod.arch_fn, st.mod.use_attr_span);
+                st.mod.arch_fn           = std::move(synth_mod.arch_fn);
+                st.mod.arch_fn.span      = orig_arch_present ? orig_arch_span : st.mod.use_attr_span;
+                st.mod.arch_fn.name_span = orig_arch_present ? orig_arch_name_span : st.mod.use_attr_span;
+                synthesized_live_use     = true;
+
+                std::ostringstream md;
+                md << "```oom\n@use(\"" << st.mod.use_model_path << "\")\n```\n"
+                   << "**Model Header Inspected** (" << io::model_format_name(meta.format);
+                if (!meta.cfg.arch.empty()) md << ", arch `" << meta.cfg.arch << "`";
+                md << ", " << meta.tensors.size() << " tensors)";
+                if (meta.cfg.get_int("n_layer", 0) > 0 || meta.cfg.get_int("n_embd", 0) > 0) {
+                    md << "\n- `n_layer=" << meta.cfg.get_int("n_layer", 0)
+                       << "`, `n_embd=" << meta.cfg.get_int("n_embd", 0)
+                       << "`, `n_vocab=" << meta.cfg.get_int("n_vocab", 0) << "`";
+                }
+                md << "\n\nUse Code Action or Save/Compile to materialize `fn arch` and remove `@use`.";
+                use_hover_md = md.str();
+            }
+        } else {
+            use_error_diag = Diagnostic{
+                Diagnostic::Severity::Error,
+                st.mod.use_path_span,
+                "Cannot inspect model header for @use(\"" + st.mod.use_model_path + "\"): " +
+                    (use_err.empty() ? "file not found or unrecognized format" : use_err),
+                "E020",
+                "model file could not be inspected",
+                "check the relative/absolute path to a .gguf, .safetensors, .bin, or .llmoo model file"
+            };
+        }
+    }
+
     st.tc = typecheck_oom(st.mod, base_dir);
+
+    if (synthesized_live_use) {
+        // Strip phantom inlay hints / overlapping hovers mapped onto `@use(...)`
+        st.tc.inlay_hints.erase(
+            std::remove_if(st.tc.inlay_hints.begin(), st.tc.inlay_hints.end(),
+                           [&](const InlayHintEntry& ih) {
+                               return ih.line == st.mod.use_attr_span.end_line &&
+                                      ih.col == st.mod.use_attr_span.end_col;
+                           }),
+            st.tc.inlay_hints.end());
+        st.tc.hovers.erase(
+            std::remove_if(st.tc.hovers.begin(), st.tc.hovers.end(),
+                           [&](const HoverEntry& h) {
+                               return spans_equal(h.span, st.mod.use_attr_span);
+                           }),
+            st.tc.hovers.end());
+        if (!use_hover_md.empty()) {
+            st.tc.hovers.push_back({st.mod.use_attr_span, use_hover_md});
+        }
+    }
+    if (use_error_diag.has_value()) {
+        st.tc.diagnostics.push_back(*use_error_diag);
+        st.tc.ok = false;
+    }
 
     LspAnalysisResult out;
     out.has_train_fn = st.mod.train_fn.present;
@@ -291,9 +730,10 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
             {"referencesProvider", true},
             {"documentSymbolProvider", true},
             {"documentFormattingProvider", true},
+            {"codeActionProvider", true},
             {"completionProvider", {
                 {"resolveProvider", false},
-                {"triggerCharacters", {".", ">", ":", "@"}},
+                {"triggerCharacters", {".", ">", ":", "@", "(", "\"", "/"}},
             }},
             {"signatureHelpProvider", {
                 {"triggerCharacters", {"(", ","}},
@@ -301,7 +741,7 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
         };
         return make_resp({
             {"capabilities", caps},
-            {"serverInfo", {{"name", "oom-lsp"}, {"version", "0.2.0"}}},
+            {"serverInfo", {{"name", "oom-lsp"}, {"version", "0.3.0"}}},
         });
     }
 
@@ -412,6 +852,226 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
             prefix = ln.substr(0, std::min(static_cast<size_t>(std::max(0, col)), ln.size()));
         }
 
+        // 0a. Path completion inside `@use("...")` or `import "..."`
+        const StringPathContext path_ctx = detect_string_path_context(prefix);
+        if (path_ctx.kind != StringPathContext::Kind::None) {
+            namespace fs = std::filesystem;
+            const bool is_use = (path_ctx.kind == StringPathContext::Kind::UseModel);
+
+            const std::string typed = path_ctx.typed;
+            const size_t slash = typed.find_last_of("/\\");
+            const std::string dir_part    = (slash == std::string::npos) ? "" : typed.substr(0, slash + 1);
+            const std::string name_prefix = (slash == std::string::npos) ? typed : typed.substr(slash + 1);
+            const int edit_start_col = static_cast<int>(path_ctx.quote_col + 1 + dir_part.size());
+
+            std::string base_dir;
+            std::string doc_path = uri_to_file_path(uri);
+            if (!doc_path.empty()) base_dir = fs::path(doc_path).parent_path().string();
+
+            std::unordered_set<std::string> seen_labels;
+            auto push_folder = [&](const std::string& folder_name) {
+                const std::string label = folder_name + "/";
+                if (!seen_labels.insert(label).second) return;
+                items.push_back({
+                    {"label",      label},
+                    {"kind",       19}, // CompletionItemKind::Folder
+                    {"detail",     "Folder"},
+                    {"filterText", folder_name},
+                    {"insertText", label},
+                    {"textEdit", {
+                        {"range", {
+                            {"start", {{"line", line}, {"character", edit_start_col}}},
+                            {"end",   {{"line", line}, {"character", col}}},
+                        }},
+                        {"newText", label},
+                    }},
+                    {"labelDetails", {{"description", "Folder"}}},
+                    {"data", {{"oomTypeLabel", "Folder"}}},
+                });
+            };
+
+            auto push_file = [&](const std::string& file_name,
+                                 const std::string& detail_text,
+                                 const std::string& type_label,
+                                 int                replace_col_override = -1) {
+                if (!seen_labels.insert(file_name).second) return;
+                const int start_c = (replace_col_override >= 0) ? replace_col_override : edit_start_col;
+                items.push_back({
+                    {"label",      file_name},
+                    {"kind",       17}, // CompletionItemKind::File
+                    {"detail",     detail_text},
+                    {"filterText", file_name},
+                    {"insertText", file_name},
+                    {"textEdit", {
+                        {"range", {
+                            {"start", {{"line", line}, {"character", start_c}}},
+                            {"end",   {{"line", line}, {"character", col}}},
+                        }},
+                        {"newText", file_name},
+                    }},
+                    {"labelDetails", {
+                        {"detail",      detail_text.empty() ? "" : (" " + detail_text)},
+                        {"description", type_label},
+                    }},
+                    {"data", {{"oomTypeLabel", type_label}}},
+                });
+            };
+
+            // (i) Virtual files (VFS binary models for @use, VFS .oom files for import)
+            const std::string norm_dir = canonical_vkey(dir_part);
+            if (is_use) {
+                for (const auto& [vpath, bytes] : virtual_binary_files_) {
+                    const std::string ext_low = to_lower_ascii(fs::path(vpath).extension().string());
+                    if (!is_model_file_ext(ext_low)) continue;
+                    const std::string detail = model_format_label_from_ext(ext_low) + " · " + format_human_size(bytes.size());
+
+                    if (norm_dir.empty()) {
+                        size_t first_sl = vpath.find('/');
+                        if (first_sl == std::string::npos) {
+                            if (starts_with_icase(vpath, name_prefix)) {
+                                push_file(vpath, detail, "Model File");
+                            }
+                        } else {
+                            std::string top_dir = vpath.substr(0, first_sl);
+                            if (starts_with_icase(top_dir, name_prefix)) {
+                                push_folder(top_dir);
+                            }
+                            if (starts_with_icase(vpath, name_prefix)) {
+                                push_file(vpath, detail, "Model File", static_cast<int>(path_ctx.quote_col + 1));
+                            }
+                        }
+                    } else if (vpath.rfind(norm_dir, 0) == 0) {
+                        std::string rem = vpath.substr(norm_dir.size());
+                        size_t next_sl = rem.find('/');
+                        if (next_sl == std::string::npos) {
+                            if (starts_with_icase(rem, name_prefix)) {
+                                push_file(rem, detail, "Model File");
+                            }
+                        } else {
+                            std::string sub_dir = rem.substr(0, next_sl);
+                            if (starts_with_icase(sub_dir, name_prefix)) {
+                                push_folder(sub_dir);
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Virtual `.oom` files for `import "..."`
+                for (const auto& [vpath_raw, content] : virtual_files_) {
+                    const std::string vpath = canonical_vkey(vpath_raw);
+                    if (to_lower_ascii(fs::path(vpath).extension().string()) != ".oom") continue;
+                    const std::string detail = "OOM · " + format_human_size(content.size());
+                    if (norm_dir.empty()) {
+                        size_t first_sl = vpath.find('/');
+                        if (first_sl == std::string::npos) {
+                            if (starts_with_icase(vpath, name_prefix)) push_file(vpath, detail, "OOM Module");
+                        } else {
+                            std::string top_dir = vpath.substr(0, first_sl);
+                            if (starts_with_icase(top_dir, name_prefix)) push_folder(top_dir);
+                            if (starts_with_icase(vpath, name_prefix)) {
+                                push_file(vpath, detail, "OOM Module", static_cast<int>(path_ctx.quote_col + 1));
+                            }
+                        }
+                    } else if (vpath.rfind(norm_dir, 0) == 0) {
+                        std::string rem = vpath.substr(norm_dir.size());
+                        size_t next_sl = rem.find('/');
+                        if (next_sl == std::string::npos) {
+                            if (starts_with_icase(rem, name_prefix)) push_file(rem, detail, "OOM Module");
+                        } else {
+                            std::string sub_dir = rem.substr(0, next_sl);
+                            if (starts_with_icase(sub_dir, name_prefix)) push_folder(sub_dir);
+                        }
+                    }
+                }
+            }
+
+            // (ii) Filesystem directories & model / .oom files
+            std::vector<fs::path> search_dirs;
+            auto add_search_dir = [&](const fs::path& d) {
+                std::error_code ec;
+                if (d.empty() || !fs::is_directory(d, ec)) return;
+                fs::path canon = fs::weakly_canonical(d, ec);
+                if (canon.empty()) canon = d.lexically_normal();
+                if (std::find(search_dirs.begin(), search_dirs.end(), canon) == search_dirs.end()) {
+                    search_dirs.push_back(canon);
+                }
+            };
+
+            const std::string exp_dir = expand_tilde(dir_part);
+            if (!exp_dir.empty() && fs::path(exp_dir).is_absolute()) {
+                add_search_dir(fs::path(exp_dir));
+            } else {
+                if (!base_dir.empty()) {
+                    add_search_dir(fs::path(base_dir) / exp_dir);
+                }
+                std::error_code ec;
+                fs::path cwd = fs::current_path(ec);
+                if (!ec) {
+                    add_search_dir(cwd / exp_dir);
+                }
+                if (!is_use) {
+                    add_search_dir(fs::path("arch") / exp_dir);
+                }
+            }
+
+            for (const auto& sdir : search_dirs) {
+                std::error_code ec;
+                std::vector<fs::directory_entry> entries;
+                for (const auto& ent : fs::directory_iterator(sdir, ec)) {
+                    if (ec) break;
+                    entries.push_back(ent);
+                }
+                std::sort(entries.begin(), entries.end(), [](const fs::directory_entry& a, const fs::directory_entry& b) {
+                    return a.path().filename().string() < b.path().filename().string();
+                });
+
+                for (const auto& ent : entries) {
+                    const std::string fname = ent.path().filename().string();
+                    if (fname.empty()) continue;
+                    if (fname[0] == '.' && (name_prefix.empty() || name_prefix[0] != '.')) continue;
+                    if (!starts_with_icase(fname, name_prefix)) continue;
+
+                    std::error_code dec;
+                    if (ent.is_directory(dec)) {
+                        push_folder(fname);
+                    } else if (ent.is_regular_file(dec)) {
+                        const std::string ext_low = to_lower_ascii(ent.path().extension().string());
+                        if (is_use) {
+                            if (!is_model_file_ext(ext_low)) continue;
+                            uint64_t fsz = ent.file_size(dec);
+                            std::string detail = model_format_label_from_ext(ext_low) + " · " + format_human_size(fsz);
+                            push_file(fname, detail, "Model File");
+                        } else {
+                            if (ext_low != ".oom") continue;
+                            uint64_t fsz = ent.file_size(dec);
+                            std::string detail = "OOM · " + format_human_size(fsz);
+                            push_file(fname, detail, "OOM Module");
+                        }
+                    }
+                }
+            }
+
+            return make_resp(items);
+        }
+
+        // 0b. Initializer completion inside `init(...)` (triggered immediately on `(`!)
+        if (cursor_inside_init_call(prefix)) {
+            for (const auto& init_doc : oom_initializer_docs()) {
+                items.push_back({
+                    {"label",         init_doc.name},
+                    {"kind",          12}, // CompletionItemKind::Value
+                    {"detail",        init_doc.formula},
+                    {"documentation", init_doc.description},
+                    {"labelDetails", {
+                        {"detail",      std::string(" ") + init_doc.formula},
+                        {"description", "Initializer"},
+                    }},
+                    {"data", {{"oomTypeLabel", "Initializer"}}},
+                });
+            }
+            return make_resp(items);
+        }
+
         size_t id_start = prefix.size();
         while (id_start > 0 && (std::isalnum(static_cast<unsigned char>(prefix[id_start - 1])) || prefix[id_start - 1] == '_')) {
             --id_start;
@@ -419,12 +1079,63 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
         std::string before = prefix.substr(0, id_start);
         while (!before.empty() && std::isspace(static_cast<unsigned char>(before.back()))) before.pop_back();
 
+        // 0c. Attribute completion right after `@`
+        if (!before.empty() && before.back() == '@') {
+            items.push_back({
+                {"label",            "arch"},
+                {"kind",             14}, // Keyword
+                {"detail",           "@arch(\"name\")"},
+                {"documentation",    "Declare architecture registration name(s) for this .oom module."},
+                {"insertText",       "arch(\"${1:custom_model}\")"},
+                {"insertTextFormat", 2},
+                {"labelDetails",     {{"detail", "(\"name\")"}, {"description", "Attribute"}}},
+                {"data",             {{"oomTypeLabel", "Attribute"}}},
+            });
+            items.push_back({
+                {"label",            "use"},
+                {"kind",             14}, // Keyword
+                {"detail",           "@use(\"path/to/model.gguf\")"},
+                {"documentation",    "Inspect a model file header (.gguf/.safetensors/.bin/.llmoo) to auto-synthesize fn arch and remove @use."},
+                {"insertText",       "use(\"${1:models/model.gguf}\")"},
+                {"insertTextFormat", 2},
+                {"labelDetails",     {{"detail", "(\"model_path\")"}, {"description", "Attribute"}}},
+                {"data",             {{"oomTypeLabel", "Attribute"}}},
+            });
+            return make_resp(items);
+        }
+
         // 1. Member completion after `.`
         if (!before.empty() && before.back() == '.') {
             std::string obj;
-            size_t p = before.size() - 1;
+            size_t end_obj = before.size() - 1;
+            // Support indexed layer expression like `a.blk[l].`
+            if (end_obj > 0 && before[end_obj - 1] == ']') {
+                int depth = 1;
+                size_t k = end_obj - 1;
+                while (k > 0 && depth > 0) {
+                    --k;
+                    if (before[k] == ']') ++depth;
+                    else if (before[k] == '[') --depth;
+                }
+                if (depth == 0) {
+                    size_t id_e = k;
+                    while (id_e > 0 && std::isspace(static_cast<unsigned char>(before[id_e - 1]))) --id_e;
+                    size_t id_s = id_e;
+                    while (id_s > 0 && (std::isalnum(static_cast<unsigned char>(before[id_s - 1])) || before[id_s - 1] == '_')) --id_s;
+                    const std::string layer_name = before.substr(id_s, id_e - id_s);
+                    auto lit = doc.tc.layer_members.find(layer_name);
+                    if (lit != doc.tc.layer_members.end()) {
+                        for (const auto& m : lit->second) {
+                            items.push_back(make_symbol_completion(m));
+                        }
+                        return make_resp(items);
+                    }
+                }
+            }
+
+            size_t p = end_obj;
             while (p > 0 && (std::isalnum(static_cast<unsigned char>(before[p - 1])) || before[p - 1] == '_')) --p;
-            obj = before.substr(p, before.size() - 1 - p);
+            obj = before.substr(p, end_obj - p);
 
             bool is_cfg = (obj == "cfg" || obj == doc.mod.arch_fn.cfg_param);
             for (const auto& tp : doc.mod.train_fn.params) {
@@ -441,7 +1152,13 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                     {"has",      "has(\"key\") -> bool"},
                 };
                 for (const auto& [m, sig] : kCfgMethods) {
-                    items.push_back({{"label", m}, {"kind", 2}, {"detail", sig}});
+                    items.push_back({
+                        {"label",  m},
+                        {"kind",   2}, // CompletionItemKind::Method
+                        {"detail", sig},
+                        {"labelDetails", {{"detail", std::string(" ") + sig}, {"description", "Config Method"}}},
+                        {"data", {{"oomTypeLabel", "Config Method"}}},
+                    });
                 }
                 return make_resp(items);
             }
@@ -455,11 +1172,7 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
             }
             if (is_arch) {
                 for (const auto& [name, sym] : doc.tc.arch_members) {
-                    items.push_back({
-                        {"label",  name},
-                        {"kind",   symbol_kind_to_lsp(sym.kind)},
-                        {"detail", sym.type.to_string()},
-                    });
+                    items.push_back(make_symbol_completion(sym));
                 }
                 return make_resp(items);
             }
@@ -469,11 +1182,7 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                     auto lit = doc.tc.layer_members.find(sym.type.ref_name);
                     if (lit != doc.tc.layer_members.end()) {
                         for (const auto& m : lit->second) {
-                            items.push_back({
-                                {"label",  m.name},
-                                {"kind",   symbol_kind_to_lsp(m.kind)},
-                                {"detail", m.type.to_string()},
-                            });
+                            items.push_back(make_symbol_completion(m));
                         }
                         return make_resp(items);
                     }
@@ -494,6 +1203,8 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                     {"documentation",    op.summary},
                     {"insertText",       op.snippet},
                     {"insertTextFormat", 2}, // Snippet
+                    {"labelDetails",     {{"detail", " " + op.signature}, {"description", "Operator"}}},
+                    {"data",             {{"oomTypeLabel", "Operator"}}},
                 });
             }
             for (const auto& op : doc.tc.imported_op_docs) {
@@ -504,6 +1215,8 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                     {"documentation",    op.summary},
                     {"insertText",       op.snippet},
                     {"insertTextFormat", 2},
+                    {"labelDetails",     {{"detail", " " + op.signature}, {"description", "Imported Op"}}},
+                    {"data",             {{"oomTypeLabel", "Imported Op"}}},
                 });
             }
             return make_resp(items);
@@ -517,7 +1230,13 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                 "TrainSpec", "DatasetSpec", "OptimizerSpec", "CheckpointSpec"
             };
             for (const char* t : kTypes) {
-                items.push_back({{"label", t}, {"kind", 25}}); // TypeParameter
+                items.push_back({
+                    {"label",        t},
+                    {"kind",         25}, // TypeParameter
+                    {"detail",       "Type"},
+                    {"labelDetails", {{"description", "Type"}}},
+                    {"data",         {{"oomTypeLabel", "Type"}}},
+                });
             }
             return make_resp(items);
         }
@@ -527,7 +1246,13 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                                    "weight", "cache", "layer", "prefix", "optional", "fallback",
                                    "init", "frozen", "true", "false"};
         for (const char* kw : kKeywords) {
-            items.push_back({{"label", kw}, {"kind", 14}}); // Keyword
+            items.push_back({
+                {"label",        kw},
+                {"kind",         14}, // Keyword
+                {"detail",       "Keyword"},
+                {"labelDetails", {{"description", "Keyword"}}},
+                {"data",         {{"oomTypeLabel", "Keyword"}}},
+            });
         }
         for (const auto& op : oom_train_builtin_docs()) {
             items.push_back({
@@ -537,6 +1262,8 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                 {"documentation",    op.summary},
                 {"insertText",       op.snippet},
                 {"insertTextFormat", 2},
+                {"labelDetails",     {{"detail", " " + op.signature}, {"description", "Train Spec"}}},
+                {"data",             {{"oomTypeLabel", "Train Spec"}}},
             });
         }
         for (const auto& op : oom_builtin_op_docs()) {
@@ -547,6 +1274,8 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                 {"documentation",    op.summary},
                 {"insertText",       op.snippet},
                 {"insertTextFormat", 2},
+                {"labelDetails",     {{"detail", " " + op.signature}, {"description", "Operator"}}},
+                {"data",             {{"oomTypeLabel", "Operator"}}},
             });
         }
         for (const auto& op : doc.tc.imported_op_docs) {
@@ -557,17 +1286,15 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                 {"documentation",    op.summary},
                 {"insertText",       op.snippet},
                 {"insertTextFormat", 2},
+                {"labelDetails",     {{"detail", " " + op.signature}, {"description", "Imported Op"}}},
+                {"data",             {{"oomTypeLabel", "Imported Op"}}},
             });
         }
         std::unordered_map<std::string, bool> seen;
         for (const auto& sym : doc.tc.symbols) {
             if (seen.count(sym.name)) continue;
             seen[sym.name] = true;
-            items.push_back({
-                {"label",  sym.name},
-                {"kind",   symbol_kind_to_lsp(sym.kind)},
-                {"detail", sym.type.to_string()},
-            });
+            items.push_back(make_symbol_completion(sym));
         }
         return make_resp(items);
     }
@@ -619,6 +1346,17 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                 {"activeParameter", std::min(commas, std::max(0, static_cast<int>(doc.params.size()) - 1))},
             };
         };
+        if (callee == "init") {
+            return make_resp({
+                {"signatures", {{
+                    {"label", "init(initializer: he_normal|he_uniform|xavier_uniform|xavier_normal|zeros|ones|normal|uniform)"},
+                    {"documentation", "Specify weight tensor random/constant initializer for training from scratch."},
+                    {"parameters", {{{"label", "initializer"}}}},
+                }}},
+                {"activeSignature", 0},
+                {"activeParameter", 0},
+            });
+        }
         for (const auto& doc : oom_train_builtin_docs()) {
             if (doc.name == callee) return make_resp(make_sig_resp(doc));
         }
@@ -687,7 +1425,7 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
         auto make_sym = [&](const SymbolInfo& s) {
             return json{
                 {"name",           s.name},
-                {"detail",         s.type.to_string()},
+                {"detail",         s.type.human_detail()},
                 {"kind",           symbol_kind_to_lsp(s.kind)},
                 {"range",          span_to_range(s.def_span)},
                 {"selectionRange", span_to_range(s.def_span)},
@@ -750,6 +1488,75 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
         }
 
         return make_resp(out);
+    }
+
+    if (method == "textDocument/codeAction") {
+        const std::string uri = params.contains("textDocument") ? params["textDocument"].value("uri", "") : "";
+        auto it = docs_.find(uri);
+        if (it == docs_.end()) return make_resp(json::array());
+        const auto& doc = it->second;
+        if (!doc.mod.has_use_directive) return make_resp(json::array());
+
+        std::string base_dir;
+        std::string path_str = uri_to_file_path(uri);
+        if (!path_str.empty()) base_dir = std::filesystem::path(path_str).parent_path().string();
+
+        std::string new_text, err;
+        bool changed = false;
+        auto reader = make_session_model_reader(base_dir);
+        if (!expand_oom_use_directives(doc.text, new_text, &changed, &err, base_dir, reader) || !changed) {
+            return make_resp(json::array());
+        }
+
+        const int last_line = std::max(0, static_cast<int>(doc.lines.size()) - 1);
+        const int last_col  = doc.lines.empty() ? 0 : static_cast<int>(doc.lines.back().size());
+        return make_resp(json::array({{
+            {"title",       "Expand @use(...) into fn arch and remove @use"},
+            {"kind",        "refactor.rewrite"},
+            {"isPreferred", true},
+            {"edit", {
+                {"changes", {
+                    {uri, json::array({{
+                        {"range", {
+                            {"start", {{"line", 0}, {"character", 0}}},
+                            {"end",   {{"line", last_line}, {"character", last_col}}},
+                        }},
+                        {"newText", new_text},
+                    }})}
+                }}
+            }},
+        }}));
+    }
+
+    if (method == "oom/expandUse") {
+        std::string uri;
+        if (params.contains("textDocument") && params["textDocument"].is_object()) {
+            uri = params["textDocument"].value("uri", "");
+        } else if (params.contains("uri") && params["uri"].is_string()) {
+            uri = params["uri"].get<std::string>();
+        }
+
+        std::string src;
+        if (params.contains("text") && params["text"].is_string()) {
+            src = params["text"].get<std::string>();
+        } else if (auto it = docs_.find(uri); it != docs_.end()) {
+            src = it->second.text;
+        }
+
+        std::string base_dir;
+        std::string path_str = uri_to_file_path(uri);
+        if (!path_str.empty()) base_dir = std::filesystem::path(path_str).parent_path().string();
+
+        std::string new_text, err;
+        bool changed = false;
+        auto reader = make_session_model_reader(base_dir);
+        const bool ok = expand_oom_use_directives(src, new_text, &changed, &err, base_dir, reader);
+        return make_resp({
+            {"ok",      ok},
+            {"changed", changed},
+            {"newText", ok ? new_text : src},
+            {"error",   err},
+        });
     }
 
     if (method == "textDocument/formatting") {

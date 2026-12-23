@@ -131,6 +131,7 @@ endif()
 # 1b. 独立 `.oom` 强类型 DSL 编译器前端库（可被 llmoo 核心库与 oom-lsp 共享）
 # ----------------------------------------------------------------------------
 add_library(llmoo_oom STATIC
+    src/io/model_io.cpp
     src/oom/lexer.cpp
     src/oom/parser.cpp
     src/oom/typechecker.cpp
@@ -167,7 +168,6 @@ add_custom_command(
 # ----------------------------------------------------------------------------
 add_library(llmoo STATIC
     src/core/roofline.cpp
-    src/io/model_io.cpp
     src/ir/pass.cpp
     src/ir/shared_prefix.cpp
     src/model/tokenizer.cpp
@@ -312,6 +312,8 @@ if(LLMOO_BUILD_TESTS)
     llmoo_add_gtest(test_oom_lsp     tests/test_oom_lsp.cpp     nlohmann_json::nlohmann_json)
     target_compile_definitions(test_oom_lsp PRIVATE OOM_LSP_BIN_PATH="$<TARGET_FILE:oom-lsp>")
     add_dependencies(test_oom_lsp oom-lsp)
+    llmoo_add_gtest(test_oom_lsp_and_use tests/test_oom_lsp_and_use.cpp llmoo::llmoo)
+    target_compile_definitions(test_oom_lsp_and_use PRIVATE LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     llmoo_add_gtest(test_training    tests/test_training.cpp    llmoo::llmoo)
     llmoo_add_gtest(test_model_io_formats tests/test_model_io_formats.cpp llmoo::llmoo)
     target_compile_definitions(test_model_io_formats PRIVATE LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")

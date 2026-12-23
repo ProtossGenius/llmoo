@@ -47,6 +47,18 @@ bool load_model_memory(const uint8_t*     data,
                        size_t             tok_size  = 0,
                        const std::string& hint_path = "");
 
+// Fast header-only metadata & tensor directory inspection (reads only header + metadata + tensor descriptors,
+// leaving RawTensorData::bytes empty so inspecting 500MB+ GGUF/Safetensors/Llama2C/LlmooNative takes < 5ms and ~0 MB RAM)
+bool inspect_model_metadata_file(const std::string& path,
+                                 ParsedModel&       out_meta,
+                                 std::string*       err = nullptr);
+
+bool inspect_model_metadata_memory(const uint8_t*     data,
+                                   size_t             size,
+                                   ParsedModel&       out_meta,
+                                   std::string*       err       = nullptr,
+                                   const std::string& hint_path = "");
+
 struct ExportTensorF32 {
     std::string          name;
     std::vector<int64_t> dims;

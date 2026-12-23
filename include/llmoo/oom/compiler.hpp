@@ -1,11 +1,13 @@
 #pragma once
 
 #include "llmoo/core/types.hpp"
+#include "llmoo/io/model_io.hpp"
 #include "llmoo/ir/graph.hpp"
 #include "llmoo/oom/ast.hpp"
 #include "llmoo/oom/typechecker.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <variant>
@@ -78,6 +80,24 @@ std::string format_oom_diagnostics_human(const std::string&             source,
 
 // Fast AST-level check for whether a `.oom` script defines `fn train(...)`
 bool oom_has_train_fn(const std::string& source);
+
+// Custom header-only model metadata reader callback (used by Browser VFS / tests / LSP)
+using ModelHeaderReadFn =
+    std::function<bool(const std::string& resolved_path, io::ParsedModel& out_meta, std::string* err)>;
+
+// Synthesize an idiomatic, strongly-typed `fn arch(cfg: Config) -> Arch { ... }` from header-only model metadata
+std::string synthesize_arch_fn_from_model(const io::ParsedModel& meta);
+
+// Expand `@use("path/to/model")` into a synthesized `fn arch(cfg: Config) -> Arch { ... }` and remove `@use(...)`
+bool expand_oom_use_directives(const std::string&       source,
+                               std::string&             out_rewritten_source,
+                               bool*                    out_changed,
+                               std::string*             out_error     = nullptr,
+                               const std::string&       base_dir      = "",
+                               const ModelHeaderReadFn& custom_reader = nullptr);
+
+// Default clean, zero-diagnostic 3-function `.oom` skeleton (`@arch`, `fn arch`, `fn forward`, `fn train`)
+std::string default_oom_skeleton(const std::string& arch_name = "custom_model");
 
 // Lower a `.oom` source script into `ModelIR` given runtime `ModelConfig` and loaded `TensorShapeMap`
 bool compile_oom_to_ir(const std::string&    source,

@@ -202,7 +202,16 @@ struct DataReader {
     }
 
     bool skip(size_t n) {
+        if (n == 0) return true;
         if (n > len - pos) return false;
+        // For short skips on FILE*, drain through stdio's userspace buffer instead of calling fseeko()
+        // (avoids 300k+ buffer-flushing syscalls when skipping GGUF tokenizer string arrays).
+        if (fp && n <= 4096) {
+            uint8_t scratch[4096];
+            if (std::fread(scratch, 1, n, fp) != n) return false;
+            pos += n;
+            return true;
+        }
         return seek(pos + n);
     }
 
@@ -404,6 +413,43 @@ bool read_gguf_string(DataReader& r, std::string& out) {
     return len == 0 || r.read_exact(out.data(), static_cast<size_t>(len));
 }
 
+bool skip_gguf_value(DataReader& r, GgufValueType vtype);
+
+bool skip_gguf_array_elements(DataReader& r, GgufValueType etype, uint64_t count) {
+    size_t fixed_sz = 0;
+    switch (etype) {
+        case GgufValueType::UINT8:
+        case GgufValueType::INT8:
+        case GgufValueType::BOOL:    fixed_sz = 1; break;
+        case GgufValueType::UINT16:
+        case GgufValueType::INT16:   fixed_sz = 2; break;
+        case GgufValueType::UINT32:
+        case GgufValueType::INT32:
+        case GgufValueType::FLOAT32: fixed_sz = 4; break;
+        case GgufValueType::UINT64:
+        case GgufValueType::INT64:
+        case GgufValueType::FLOAT64: fixed_sz = 8; break;
+        default: break;
+    }
+    if (fixed_sz > 0) {
+        if (count > (r.size() - r.tell()) / fixed_sz) return false;
+        return r.skip(static_cast<size_t>(count * fixed_sz));
+    }
+    if (etype == GgufValueType::STRING) {
+        for (uint64_t i = 0; i < count; ++i) {
+            uint64_t slen = 0;
+            if (!r.read_pod(slen)) return false;
+            if (slen > r.size() - r.tell()) return false;
+            if (!r.skip(static_cast<size_t>(slen))) return false;
+        }
+        return true;
+    }
+    for (uint64_t i = 0; i < count; ++i) {
+        if (!skip_gguf_value(r, etype)) return false;
+    }
+    return true;
+}
+
 bool skip_gguf_value(DataReader& r, GgufValueType vtype) {
     switch (vtype) {
         case GgufValueType::UINT8:
@@ -420,22 +466,20 @@ bool skip_gguf_value(DataReader& r, GgufValueType vtype) {
         case GgufValueType::STRING: {
             uint64_t len = 0;
             if (!r.read_pod(len)) return false;
+            if (len > r.size() - r.tell()) return false;
             return r.skip(static_cast<size_t>(len));
         }
         case GgufValueType::ARRAY: {
             uint32_t etype = 0;
             uint64_t count = 0;
             if (!r.read_pod(etype) || !r.read_pod(count)) return false;
-            for (uint64_t i = 0; i < count; ++i) {
-                if (!skip_gguf_value(r, static_cast<GgufValueType>(etype))) return false;
-            }
-            return true;
+            return skip_gguf_array_elements(r, static_cast<GgufValueType>(etype), count);
         }
     }
     return false;
 }
 
-bool load_gguf_reader(DataReader& r, int max_ctx, ParsedModel& out, std::string* err) {
+bool load_gguf_reader(DataReader& r, int max_ctx, ParsedModel& out, std::string* err, bool metadata_only = false) {
     out = ParsedModel{};
     out.format = ModelFileFormat::GGUF;
 
@@ -457,6 +501,7 @@ bool load_gguf_reader(DataReader& r, int max_ctx, ParsedModel& out, std::string*
     }
 
     uint64_t alignment = kGgufAlign;
+    size_t   vocab_token_count = 0;
 
     for (uint64_t i = 0; i < n_kv; ++i) {
         std::string key;
@@ -487,7 +532,12 @@ bool load_gguf_reader(DataReader& r, int max_ctx, ParsedModel& out, std::string*
                     return false;
                 }
                 const auto etype = static_cast<GgufValueType>(etype_raw);
-                if (key == "tokenizer.ggml.tokens" && etype == GgufValueType::STRING) {
+                if (metadata_only) {
+                    if (key == "tokenizer.ggml.tokens") {
+                        vocab_token_count = static_cast<size_t>(count);
+                    }
+                    if (!skip_gguf_array_elements(r, etype, count)) return false;
+                } else if (key == "tokenizer.ggml.tokens" && etype == GgufValueType::STRING) {
                     out.vocab.tokens.resize(static_cast<size_t>(count));
                     for (uint64_t j = 0; j < count; ++j) {
                         if (!read_gguf_string(r, out.vocab.tokens[static_cast<size_t>(j)])) return false;
@@ -504,9 +554,7 @@ bool load_gguf_reader(DataReader& r, int max_ctx, ParsedModel& out, std::string*
                     out.vocab.token_types.resize(static_cast<size_t>(count));
                     if (count > 0 && !r.read_exact(out.vocab.token_types.data(), static_cast<size_t>(count) * sizeof(int32_t))) return false;
                 } else {
-                    for (uint64_t j = 0; j < count; ++j) {
-                        if (!skip_gguf_value(r, etype)) return false;
-                    }
+                    if (!skip_gguf_array_elements(r, etype, count)) return false;
                 }
                 break;
             }
@@ -520,6 +568,8 @@ bool load_gguf_reader(DataReader& r, int max_ctx, ParsedModel& out, std::string*
     normalize_gguf_config(out.cfg, ctx_padded);
     if (!out.vocab.tokens.empty() && out.cfg.get_int("n_vocab", 0) <= 0) {
         out.cfg.set("n_vocab", static_cast<int>(out.vocab.tokens.size()));
+    } else if (vocab_token_count > 0 && out.cfg.get_int("n_vocab", 0) <= 0) {
+        out.cfg.set("n_vocab", static_cast<int>(vocab_token_count));
     }
     out.vocab.bos_id = out.cfg.get_int("bos_id", -1);
     out.vocab.eos_id = out.cfg.get_int("eos_id", -1);
@@ -549,36 +599,46 @@ bool load_gguf_reader(DataReader& r, int max_ctx, ParsedModel& out, std::string*
 
     const uint64_t data_offset = align_up_u64(r.tell(), alignment);
     out.tensors.reserve(entries.size());
+    out.weight_shapes.clear();
+    out.weight_shapes.reserve(entries.size());
 
     for (const auto& e : entries) {
         const DType dt = ggml_type_to_dtype(e.raw_type);
-        if (dt == DType::UNKNOWN) {
+        if (!metadata_only && dt == DType::UNKNOWN) {
             set_err(err, "Unsupported GGUF tensor type " + std::to_string(e.raw_type) + " for tensor '" + e.name + "'");
             return false;
         }
         const int64_t nel = dims_numel(e.dims);
-        const size_t nbytes = (nel > 0) ? dtype_nbytes(dt, static_cast<size_t>(nel)) : 0;
-        if (data_offset + e.offset + nbytes > r.size()) {
-            set_err(err, "GGUF tensor '" + e.name + "' exceeds file bounds");
-            return false;
-        }
+        const size_t nbytes = (nel > 0 && dt != DType::UNKNOWN) ? dtype_nbytes(dt, static_cast<size_t>(nel)) : 0;
 
         RawTensorData td;
         td.name  = e.name;
         td.dims  = e.dims;
         td.dtype = dt;
-        td.bytes.resize(nbytes);
-        if (nbytes > 0) {
-            if (!r.seek(static_cast<size_t>(data_offset + e.offset)) ||
-                !r.read_exact(td.bytes.data(), nbytes)) {
-                set_err(err, "Failed to read GGUF tensor payload: " + e.name);
+        if (!metadata_only) {
+            if (data_offset + e.offset + nbytes > r.size()) {
+                set_err(err, "GGUF tensor '" + e.name + "' exceeds file bounds");
                 return false;
             }
+            td.bytes.resize(nbytes);
+            if (nbytes > 0) {
+                if (!r.seek(static_cast<size_t>(data_offset + e.offset)) ||
+                    !r.read_exact(td.bytes.data(), nbytes)) {
+                    set_err(err, "Failed to read GGUF tensor payload: " + e.name);
+                    return false;
+                }
+            }
         }
+        out.weight_shapes[td.name] = TensorShape{td.dims, td.dtype, nbytes};
         out.tensors.push_back(std::move(td));
     }
 
-    populate_weight_shapes(out);
+    if (out.cfg.get_int("n_vocab", 0) <= 0) {
+        if (auto it = out.weight_shapes.find("token_embd.weight");
+            it != out.weight_shapes.end() && it->second.dims.size() >= 2 && it->second.dims[1] > 0) {
+            out.cfg.set("n_vocab", static_cast<int>(it->second.dims[1]));
+        }
+    }
     return true;
 }
 
@@ -814,7 +874,8 @@ bool load_safetensors_reader(DataReader&        r,
                              int                max_ctx,
                              ParsedModel&       out,
                              std::string*       err,
-                             const std::string& sibling_dir = "") {
+                             const std::string& sibling_dir   = "",
+                             bool               metadata_only = false) {
     out = ParsedModel{};
     out.format = ModelFileFormat::Safetensors;
 
@@ -947,26 +1008,30 @@ bool load_safetensors_reader(DataReader&        r,
               [](const StEntry& a, const StEntry& b) { return a.begin < b.begin; });
 
     out.tensors.reserve(entries.size());
+    out.weight_shapes.clear();
+    out.weight_shapes.reserve(entries.size());
     for (const auto& e : entries) {
         const size_t nbytes = static_cast<size_t>(e.end - e.begin);
         RawTensorData td;
         td.name  = e.name;
         td.dims  = e.dims;
         td.dtype = e.dtype;
-        td.bytes.resize(nbytes);
-        if (nbytes > 0) {
-            if (!r.seek(static_cast<size_t>(data_base + e.begin)) ||
-                !r.read_exact(td.bytes.data(), nbytes)) {
-                set_err(err, "Failed to read Safetensors payload for '" + e.name + "'");
-                return false;
+        if (!metadata_only) {
+            td.bytes.resize(nbytes);
+            if (nbytes > 0) {
+                if (!r.seek(static_cast<size_t>(data_base + e.begin)) ||
+                    !r.read_exact(td.bytes.data(), nbytes)) {
+                    set_err(err, "Failed to read Safetensors payload for '" + e.name + "'");
+                    return false;
+                }
             }
         }
+        out.weight_shapes[td.name] = TensorShape{td.dims, td.dtype, nbytes};
         out.tensors.push_back(std::move(td));
     }
 
     if (out.vocab.bos_id < 0 && out.cfg.has("bos_id")) out.vocab.bos_id = out.cfg.get_int("bos_id", -1);
     if (out.vocab.eos_id < 0 && out.cfg.has("eos_id")) out.vocab.eos_id = out.cfg.get_int("eos_id", -1);
-    populate_weight_shapes(out);
     return true;
 }
 
@@ -1146,7 +1211,8 @@ bool load_llama2c_reader(DataReader&    r,
                          ParsedModel&   out,
                          std::string*   err,
                          const uint8_t* tok_data,
-                         size_t         tok_size) {
+                         size_t         tok_size,
+                         bool           metadata_only = false) {
     out = ParsedModel{};
     out.format = ModelFileFormat::Llama2C;
 
@@ -1239,6 +1305,39 @@ bool load_llama2c_reader(DataReader&    r,
     };
 
     out.tensors.reserve(static_cast<size_t>(n_layers) * 9 + 3);
+
+    if (metadata_only) {
+        auto add_meta = [&](const std::string& name, std::vector<int64_t> dims, DType dt = DType::F32) {
+            const int64_t nel = dims_numel(dims);
+            const size_t nbytes = (nel > 0) ? dtype_nbytes(dt, static_cast<size_t>(nel)) : 0;
+            RawTensorData td;
+            td.name  = name;
+            td.dims  = dims;
+            td.dtype = dt;
+            out.weight_shapes[td.name] = TensorShape{td.dims, td.dtype, nbytes};
+            out.tensors.push_back(std::move(td));
+        };
+        add_meta("token_embd.weight", {dim, vocab_size});
+        for (int l = 0; l < n_layers; ++l) {
+            add_meta(L(l, "attn_norm.weight"), {dim});
+            add_meta(L(l, "attn_q.weight"), {dim, dim});
+            add_meta(L(l, "attn_k.weight"), {dim, kv_dim});
+            add_meta(L(l, "attn_v.weight"), {dim, kv_dim});
+            add_meta(L(l, "attn_output.weight"), {dim, dim});
+            add_meta(L(l, "ffn_norm.weight"), {dim});
+            add_meta(L(l, "ffn_gate.weight"), {dim, hidden_dim});
+            add_meta(L(l, "ffn_down.weight"), {hidden_dim, dim});
+            add_meta(L(l, "ffn_up.weight"), {dim, hidden_dim});
+        }
+        add_meta("output_norm.weight", {dim});
+        if (!shared_weights) {
+            add_meta("output.weight", {dim, vocab_size});
+        }
+        out.vocab = VocabData{};
+        out.vocab.bos_id = 1;
+        out.vocab.eos_id = 2;
+        return true;
+    }
 
     if (version == 0) {
         // Legacy v0 contiguous block order:
@@ -1488,7 +1587,7 @@ bool save_llama2c_memory(const ModelConfig&                  cfg,
 // ============================================================================
 // Format 4: LlmooNative (.llmoo) Reader & Writer
 // ============================================================================
-bool load_llmoo_native_reader(DataReader& r, int max_ctx, ParsedModel& out, std::string* err) {
+bool load_llmoo_native_reader(DataReader& r, int max_ctx, ParsedModel& out, std::string* err, bool metadata_only = false) {
     out = ParsedModel{};
     out.format = ModelFileFormat::LlmooNative;
 
@@ -1547,12 +1646,14 @@ bool load_llmoo_native_reader(DataReader& r, int max_ctx, ParsedModel& out, std:
     }
 
     out.tensors.reserve(hdr["tensors"].size());
+    out.weight_shapes.clear();
+    out.weight_shapes.reserve(hdr["tensors"].size());
     for (const auto& jt : hdr["tensors"]) {
         if (!jt.is_object()) return false;
         RawTensorData td;
         td.name  = jt.value("name", "");
         td.dtype = parse_dtype_str(jt.value("dtype", "F32"));
-        if (td.name.empty() || td.dtype == DType::UNKNOWN) {
+        if (td.name.empty() || (!metadata_only && td.dtype == DType::UNKNOWN)) {
             set_err(err, "Invalid tensor descriptor in LlmooNative header");
             return false;
         }
@@ -1561,22 +1662,24 @@ bool load_llmoo_native_reader(DataReader& r, int max_ctx, ParsedModel& out, std:
         }
         const uint64_t offset = jt.value("offset", uint64_t{0});
         const uint64_t nbytes = jt.value("nbytes", uint64_t{0});
-        if (data_base + offset + nbytes > r.size()) {
-            set_err(err, "LlmooNative tensor '" + td.name + "' exceeds file bounds");
-            return false;
-        }
-        td.bytes.resize(static_cast<size_t>(nbytes));
-        if (nbytes > 0) {
-            if (!r.seek(static_cast<size_t>(data_base + offset)) ||
-                !r.read_exact(td.bytes.data(), static_cast<size_t>(nbytes))) {
-                set_err(err, "Failed to read LlmooNative tensor '" + td.name + "'");
+        if (!metadata_only) {
+            if (data_base + offset + nbytes > r.size()) {
+                set_err(err, "LlmooNative tensor '" + td.name + "' exceeds file bounds");
                 return false;
             }
+            td.bytes.resize(static_cast<size_t>(nbytes));
+            if (nbytes > 0) {
+                if (!r.seek(static_cast<size_t>(data_base + offset)) ||
+                    !r.read_exact(td.bytes.data(), static_cast<size_t>(nbytes))) {
+                    set_err(err, "Failed to read LlmooNative tensor '" + td.name + "'");
+                    return false;
+                }
+            }
         }
+        out.weight_shapes[td.name] = TensorShape{td.dims, td.dtype, static_cast<size_t>(nbytes)};
         out.tensors.push_back(std::move(td));
     }
 
-    populate_weight_shapes(out);
     return true;
 }
 
@@ -1939,6 +2042,142 @@ bool load_model_file(const std::string& path,
         }
         case ModelFileFormat::LlmooNative:
             ok = load_llmoo_native_reader(r, max_ctx, out, err);
+            break;
+        case ModelFileFormat::Auto:
+            ok = false;
+            break;
+    }
+
+    std::fclose(fp);
+    return ok;
+}
+
+bool inspect_model_metadata_memory(const uint8_t*     data,
+                                   size_t             size,
+                                   ParsedModel&       out_meta,
+                                   std::string*       err,
+                                   const std::string& hint_path) {
+    if (!data || size == 0) {
+        set_err(err, "Empty model memory buffer");
+        return false;
+    }
+
+    const ModelFileFormat fmt = detect_model_format_from_bytes(data, size, hint_path);
+    DataReader r = DataReader::from_memory(data, size);
+
+    switch (fmt) {
+        case ModelFileFormat::GGUF:
+            return load_gguf_reader(r, /*max_ctx=*/0, out_meta, err, /*metadata_only=*/true);
+        case ModelFileFormat::Safetensors:
+            return load_safetensors_reader(r, /*max_ctx=*/0, out_meta, err, /*sibling_dir=*/"", /*metadata_only=*/true);
+        case ModelFileFormat::Llama2C:
+            return load_llama2c_reader(r, /*max_ctx=*/0, out_meta, err, nullptr, 0, /*metadata_only=*/true);
+        case ModelFileFormat::LlmooNative:
+            return load_llmoo_native_reader(r, /*max_ctx=*/0, out_meta, err, /*metadata_only=*/true);
+        case ModelFileFormat::Auto:
+        default:
+            set_err(err, "Unable to detect model format from memory buffer");
+            return false;
+    }
+}
+
+bool inspect_model_metadata_file(const std::string& path,
+                                 ParsedModel&       out_meta,
+                                 std::string*       err) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::exists(path, ec)) {
+        set_err(err, "Model path does not exist: " + path);
+        return false;
+    }
+
+    if (fs::is_directory(path, ec)) {
+        fs::path dir(path);
+        fs::path single = dir / "model.safetensors";
+        if (fs::is_regular_file(single, ec)) {
+            return inspect_model_metadata_file(single.string(), out_meta, err);
+        }
+        fs::path index = dir / "model.safetensors.index.json";
+        if (fs::is_regular_file(index, ec)) {
+            std::ifstream ifs(index);
+            if (!ifs.is_open()) {
+                set_err(err, "Failed to open safetensors index: " + index.string());
+                return false;
+            }
+            nlohmann::json idx_json;
+            try {
+                idx_json = nlohmann::json::parse(ifs);
+            } catch (const std::exception& ex) {
+                set_err(err, std::string("Invalid safetensors index JSON: ") + ex.what());
+                return false;
+            }
+            std::vector<std::string> shards;
+            std::unordered_set<std::string> seen;
+            if (idx_json.contains("weight_map") && idx_json["weight_map"].is_object()) {
+                for (auto it = idx_json["weight_map"].begin(); it != idx_json["weight_map"].end(); ++it) {
+                    if (it.value().is_string()) {
+                        const std::string sf = it.value().get<std::string>();
+                        if (seen.insert(sf).second) shards.push_back(sf);
+                    }
+                }
+            }
+            std::sort(shards.begin(), shards.end());
+            if (shards.empty()) {
+                set_err(err, "No shard files listed in " + index.string());
+                return false;
+            }
+            out_meta = ParsedModel{};
+            out_meta.format = ModelFileFormat::Safetensors;
+            for (const auto& sf : shards) {
+                ParsedModel shard_m;
+                if (!inspect_model_metadata_file((dir / sf).string(), shard_m, err)) {
+                    return false;
+                }
+                if (out_meta.cfg.arch.empty()) out_meta.cfg = shard_m.cfg;
+                for (auto& t : shard_m.tensors) {
+                    out_meta.weight_shapes[t.name] = shard_m.weight_shapes[t.name];
+                    out_meta.tensors.push_back(std::move(t));
+                }
+            }
+            return true;
+        }
+        set_err(err, "Directory does not contain model.safetensors or model.safetensors.index.json: " + path);
+        return false;
+    }
+
+    const ModelFileFormat fmt = detect_model_format_from_path(path);
+    if (fmt == ModelFileFormat::Auto) {
+        set_err(err, "Unable to detect model format for file: " + path);
+        return false;
+    }
+
+    const uint64_t fsz = fs::file_size(path, ec);
+    if (ec || fsz == 0) {
+        set_err(err, "Failed to read file size (or empty file): " + path);
+        return false;
+    }
+
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) {
+        set_err(err, "Failed to open model file: " + path);
+        return false;
+    }
+    DataReader r = DataReader::from_file(fp, static_cast<size_t>(fsz));
+
+    bool ok = false;
+    switch (fmt) {
+        case ModelFileFormat::GGUF:
+            ok = load_gguf_reader(r, /*max_ctx=*/0, out_meta, err, /*metadata_only=*/true);
+            break;
+        case ModelFileFormat::Safetensors:
+            ok = load_safetensors_reader(r, /*max_ctx=*/0, out_meta, err,
+                                         fs::path(path).parent_path().string(), /*metadata_only=*/true);
+            break;
+        case ModelFileFormat::Llama2C:
+            ok = load_llama2c_reader(r, /*max_ctx=*/0, out_meta, err, nullptr, 0, /*metadata_only=*/true);
+            break;
+        case ModelFileFormat::LlmooNative:
+            ok = load_llmoo_native_reader(r, /*max_ctx=*/0, out_meta, err, /*metadata_only=*/true);
             break;
         case ModelFileFormat::Auto:
             ok = false;
