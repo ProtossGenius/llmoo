@@ -1069,6 +1069,54 @@ bool compile_ir(const ModelIR&            ir,
     // Pass 6: Post-Fusion Liveness Coloring & In-Place Coalescing (zero buffers for fused-away temps)
     pass_allocate_phys_bufs_post_fusion(result);
 
+    // Compact sparse per-cache layer indices (e.g. hybrid 3:1 SWA+Global or 5:1 Gemma-3)
+    // so each CACHE_APPEND / CACHE_RING / CACHE_SET bank allocates only its actually-used layers.
+    {
+        std::vector<std::vector<int>> cache_used_layers(result.caches.size());
+        for (const auto& node : result.ir.ops) {
+            if ((node.op == OpType::CACHE_APPEND ||
+                 node.op == OpType::CACHE_RING ||
+                 node.op == OpType::CACHE_SET) &&
+                node.layer_idx >= 0) {
+                auto cit = result.cache_index.find(node.weight);
+                if (cit != result.cache_index.end()) {
+                    cache_used_layers[cit->second].push_back(node.layer_idx);
+                }
+            }
+        }
+        size_t compacted_total_bytes = 0;
+        for (size_t cidx = 0; cidx < result.caches.size(); ++cidx) {
+            auto& spec   = result.caches[cidx];
+            auto& layers = cache_used_layers[cidx];
+            if (!layers.empty() && spec.per_layer) {
+                std::sort(layers.begin(), layers.end());
+                layers.erase(std::unique(layers.begin(), layers.end()), layers.end());
+                spec.n_layers    = static_cast<int>(layers.size());
+                spec.total_elems = static_cast<size_t>(spec.n_layers) *
+                                   static_cast<size_t>(spec.feature_dim) *
+                                   static_cast<size_t>(spec.length);
+                spec.total_bytes = dtype_nbytes(spec.dtype, spec.total_elems);
+            }
+            compacted_total_bytes += spec.total_bytes;
+        }
+        result.total_cache_bytes = compacted_total_bytes;
+        for (auto& node : result.ir.ops) {
+            if ((node.op == OpType::CACHE_APPEND ||
+                 node.op == OpType::CACHE_RING ||
+                 node.op == OpType::CACHE_SET) &&
+                node.layer_idx >= 0) {
+                auto cit = result.cache_index.find(node.weight);
+                if (cit != result.cache_index.end() && !cache_used_layers[cit->second].empty()) {
+                    const auto& layers = cache_used_layers[cit->second];
+                    auto it = std::lower_bound(layers.begin(), layers.end(), node.layer_idx);
+                    if (it != layers.end() && *it == node.layer_idx) {
+                        node.layer_idx = static_cast<int>(it - layers.begin());
+                    }
+                }
+            }
+        }
+    }
+
     out_compiled = std::move(result);
     return true;
 }

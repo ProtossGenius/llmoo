@@ -1,6 +1,7 @@
 #include "llmoo/llmoo.hpp"
 #include "llmoo/media/audio_dsp.hpp"
 #include "llmoo/media/image_io.hpp"
+#include "llmoo/server/chat_template.hpp"
 #include "llmoo/server/openai_api.hpp"
 #include "httplib.h"
 
@@ -259,4 +260,76 @@ TEST(OpenAiMultimodalHttpTest, LiveServerAllStandardMediaRoutes) {
 
     svr.stop();
     srv_thread.join();
+}
+
+TEST(OpenAiMultimodalHttpTest, MuseGlimmerAtemChatAndResponsesToolCalling) {
+    // 1. ATEM chat template & stop sequences
+    std::vector<llmoo::ChatMessage> msgs = {
+        {"system", "Be concise."},
+        {"user", "What is 2+2?"}
+    };
+    std::string prompt = llmoo::format_model_chat_prompt("muse-glimmer", msgs, true);
+    EXPECT_NE(prompt.find("<|begin_of_text|><|start|>system<|message|>"), std::string::npos);
+    EXPECT_NE(prompt.find("Reasoning strength: 8."), std::string::npos);
+    EXPECT_NE(prompt.find("<|start|>user<|message|>What is 2+2?<|eot|><|start|>assistant"), std::string::npos);
+    auto stops = llmoo::default_chat_stop_sequences("muse-glimmer");
+    ASSERT_FALSE(stops.empty());
+    EXPECT_EQ(stops[0], "<|eot|>");
+
+    // 2. ATEM multi-channel output parsing (to=self reasoning + to=commentary + to=shell tool call)
+    const std::string raw =
+        " to=self<|message|>Let me inspect uname -m first.<|eom|>"
+        "<|start|>assistant to=commentary<|message|>Checking host arch.<|eom|>"
+        "<|start|>assistant to=shell<|message|><atem:function_calls>\n"
+        "<atem:invoke name=\"shell\">\n"
+        "<atem:parameter name=\"command\">[\"bash\",\"-lc\",\"uname -m\"]</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls><|eot|>";
+    std::string clean_text;
+    std::vector<llmoo::ParsedResponseToolCall> calls;
+    llmoo::parse_responses_model_output(raw, {}, clean_text, calls);
+    EXPECT_EQ(clean_text, "Checking host arch.");
+    ASSERT_EQ(calls.size(), 1u);
+    EXPECT_EQ(calls[0].name, "shell");
+    auto args = llmoo::JsonValue::parse(calls[0].arguments_json);
+    ASSERT_TRUE(args["command"].is_array());
+    ASSERT_EQ(args["command"].as_array().size(), 3u);
+    EXPECT_EQ(args["command"].as_array()[2].as_string(), "uname -m");
+
+    // 3. ATEM custom tool call (e.g., Codex apply_patch)
+    const std::string raw_custom =
+        " to=self<|message|>Patch file.<|eom|>"
+        "<|start|>assistant to=apply_patch<|message|><atem:function_calls>\n"
+        "<atem:invoke name=\"apply_patch\">\n"
+        "<atem:parameter name=\"input\">*** Begin Patch\n*** End Patch</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls><|eot|>";
+    clean_text.clear();
+    calls.clear();
+    llmoo::parse_responses_model_output(raw_custom, {"apply_patch"}, clean_text, calls);
+    EXPECT_TRUE(clean_text.empty());
+    ASSERT_EQ(calls.size(), 1u);
+    EXPECT_TRUE(calls[0].is_custom);
+    EXPECT_EQ(calls[0].name, "apply_patch");
+    EXPECT_NE(calls[0].custom_input.find("*** Begin Patch"), std::string::npos);
+
+    // 4. ATEM single-quoted attributes & whitespace before '>'
+    const std::string raw_sq =
+        "<|start|>assistant to=shell<|message|><atem:function_calls>"
+        "<atem:invoke name='shell' ><atem:parameter name='cmd' >ls -la</atem:parameter></atem:invoke>"
+        "</atem:function_calls><|eot|>";
+    clean_text.clear();
+    calls.clear();
+    llmoo::parse_responses_model_output(raw_sq, {}, clean_text, calls);
+    ASSERT_EQ(calls.size(), 1u);
+    EXPECT_EQ(calls[0].name, "shell");
+    auto sq_args = llmoo::JsonValue::parse(calls[0].arguments_json);
+    EXPECT_EQ(sq_args["cmd"].as_string(), "ls -la");
+
+    // 5. Truncated parameter without closing tag must NOT emit a bogus empty `{}` tool call
+    const std::string raw_trunc =
+        "<|start|>assistant to=shell<|message|><atem:function_calls>"
+        "<atem:invoke name=\"shell\"><atem:parameter name=\"cmd\">cat <<EOF";
+    clean_text.clear();
+    calls.clear();
+    llmoo::parse_responses_model_output(raw_trunc, {}, clean_text, calls);
+    EXPECT_TRUE(calls.empty());
 }

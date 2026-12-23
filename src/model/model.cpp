@@ -475,7 +475,14 @@ void Model::set_mtp_enabled(bool enabled, int n_drafts) {
 }
 
 std::vector<int32_t> Model::encode(const String& text) const {
-    return tokenizer_.encode(text);
+    auto ids = tokenizer_.encode(text);
+    if (cfg_.get_int("tokenizer.ggml.add_bos_token", 0) != 0) {
+        const int bos_id = cfg_.get_int("bos_id", -1);
+        if (bos_id >= 0 && !ids.empty() && ids.front() != bos_id) {
+            ids.insert(ids.begin(), bos_id);
+        }
+    }
+    return ids;
 }
 
 String Model::decode_token(int32_t token_id) const {
@@ -822,12 +829,8 @@ GenerateStats Model::generate_stream(const String&              prompt,
         return stats;
     }
 
-    if (opts.temperature <= 0.0f) {
-        int32_t first_tok = 0;
-        auto t0 = std::chrono::steady_clock::now();
-
-        // 前缀 KV 缓存检索与恢复（严格最长匹配，且 match_len < prompt_ids.size() 保留至少 1 个 delta token）
-        int matched_prefix = 0;
+    auto load_best_prefix = [&]() -> int {
+        int matched = 0;
         if (!kv_cache_dir_.empty() && prompt_ids.size() >= 64) {
             if (!kv_cache_scanned_) {
                 kv_cache_scanned_ = true;
@@ -867,32 +870,20 @@ GenerateStats Model::generate_stream(const String&              prompt,
                 if (backend_->load_prefix_state(kv_cache_entries_[best_idx].path, loaded_toks) &&
                     loaded_toks.size() == best_len &&
                     std::equal(loaded_toks.begin(), loaded_toks.end(), prompt_ids.begin())) {
-                    matched_prefix = static_cast<int>(best_len);
+                    matched = static_cast<int>(best_len);
                     kv_cache_entries_[best_idx].last_used = ++kv_cache_tick_;
                     std::printf("[llmoo/kv] HIT prefix=%d/%zu tokens (delta=%zu)\n",
-                                matched_prefix, prompt_ids.size(), prompt_ids.size() - best_len);
+                                matched, prompt_ids.size(), prompt_ids.size() - best_len);
                     std::fflush(stdout);
                 } else {
                     backend_->reset_caches();
                 }
             }
         }
+        return matched;
+    };
 
-        const bool ok_prefill = (matched_prefix > 0)
-            ? backend_->execute_greedy(
-                  compiled_,
-                  std::vector<int32_t>(prompt_ids.begin() + matched_prefix, prompt_ids.end()),
-                  matched_prefix,
-                  first_tok)
-            : backend_->execute_greedy(compiled_, prompt_ids, 0, first_tok);
-        if (!ok_prefill) {
-            backend_->release_unused_cache();
-            return stats;
-        }
-        auto t1 = std::chrono::steady_clock::now();
-        stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-
-        // 将本次完整 prompt 的 prefill 状态异步/同步写入 KV 缓存目录（LRU 限制最多 N 份）
+    auto save_current_prefix = [&]() {
         if (!kv_cache_dir_.empty() && prompt_ids.size() >= 64) {
             bool already_cached = false;
             for (auto& e : kv_cache_entries_) {
@@ -939,6 +930,35 @@ GenerateStats Model::generate_stream(const String&              prompt,
                 }
             }
         }
+    };
+
+    if (opts.temperature <= 0.0f) {
+        int32_t first_tok = 0;
+        auto t0 = std::chrono::steady_clock::now();
+
+        const int matched_prefix = load_best_prefix();
+        int prefill_chunk = 512;
+        if (const char* env_c = std::getenv("LLMOO_PREFILL_CHUNK")) {
+            const int v = std::atoi(env_c);
+            if (v >= 16 && v <= 2048) prefill_chunk = v;
+        }
+        bool ok_prefill = true;
+        for (int off = matched_prefix; off < n_past; off += prefill_chunk) {
+            const int end = std::min(n_past, off + prefill_chunk);
+            std::vector<int32_t> chunk(prompt_ids.begin() + off, prompt_ids.begin() + end);
+            if (!backend_->execute_greedy(compiled_, chunk, off, first_tok)) {
+                ok_prefill = false;
+                break;
+            }
+        }
+        if (!ok_prefill) {
+            backend_->release_unused_cache();
+            return stats;
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        save_current_prefix();
 
         if (is_stop_id(first_tok)) {
             stats.finish_reason = "stop";
@@ -973,15 +993,27 @@ GenerateStats Model::generate_stream(const String&              prompt,
         return stats;
     }
 
-    // 温度 + top-p 采样流式生成
+    // 温度 + top-p 采样流式生成（同样复用前缀 KV 缓存并按 512 token 分块 Prefill）
     std::mt19937_64 rng(opts.seed != 0 ? opts.seed : std::random_device{}());
     std::vector<float> logits;
     auto t0 = std::chrono::steady_clock::now();
-    if (!backend_->execute(compiled_, prompt_ids, 0, logits)) {
-        return stats;
+    const int matched_prefix = load_best_prefix();
+    int prefill_chunk = 512;
+    if (const char* env_c = std::getenv("LLMOO_PREFILL_CHUNK")) {
+        const int v = std::atoi(env_c);
+        if (v >= 16 && v <= 2048) prefill_chunk = v;
+    }
+    for (int off = matched_prefix; off < n_past; off += prefill_chunk) {
+        const int end = std::min(n_past, off + prefill_chunk);
+        std::vector<int32_t> chunk(prompt_ids.begin() + off, prompt_ids.begin() + end);
+        if (!backend_->execute(compiled_, chunk, off, logits)) {
+            backend_->release_unused_cache();
+            return stats;
+        }
     }
     auto t1 = std::chrono::steady_clock::now();
     stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    save_current_prefix();
 
     int32_t next_id = sample_logits_top_p(logits, opts.temperature, opts.top_p, rng);
     bool stopped_by_eos = false;
@@ -1003,6 +1035,7 @@ GenerateStats Model::generate_stream(const String&              prompt,
     auto td1 = std::chrono::steady_clock::now();
     stats.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
     flush_pending();
+    backend_->release_unused_cache();
 
     if (stopped_by_eos || stopped_by_seq || stats.completion_tokens < max_new) {
         stats.finish_reason = "stop";

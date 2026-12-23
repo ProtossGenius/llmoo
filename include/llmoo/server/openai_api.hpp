@@ -4,6 +4,8 @@
 #include "llmoo/model/model.hpp"
 #include <mutex>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 namespace httplib {
 class Server;
@@ -16,6 +18,20 @@ struct OpenAiServerContext {
     std::mutex& mu;
     std::string model_id;
 };
+
+struct ParsedResponseToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments_json;
+    bool        is_custom = false;
+    std::string custom_input;
+};
+
+// 解析模型输出中的工具调用（同时兼容 Qwen <tool_call> 与 Meta Muse-Glimmer ATEM <atem:function_calls>）
+void parse_responses_model_output(const std::string&                    raw_in,
+                                  const std::unordered_set<std::string>& custom_tools,
+                                  std::string&                          out_text,
+                                  std::vector<ParsedResponseToolCall>&  out_calls);
 
 // 将 OpenAI messages 数组格式化为标准 ChatML 提示词（兼容 Qwen2.5 / Qwen4）
 std::string format_chat_prompt(const JsonValue& messages, bool add_generation_prompt = true);

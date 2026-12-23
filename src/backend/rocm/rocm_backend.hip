@@ -16,6 +16,7 @@
 #include <random>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace llmoo {
@@ -845,15 +846,60 @@ private:
             for (const auto& kv : compiled.slot_to_phys_buf) {
                 slot_bufs_[kv.first] = phys_bufs_[static_cast<size_t>(kv.second)];
             }
+
+            // Share a small per-step scratch pool across all layers for fused-internal temporaries
+            // omitted from slot_to_phys_buf (gate/up in FusedGateUp*, rope_out, lin_out).
+            std::vector<int> step_scratch_dims;
+            std::vector<std::pair<std::string, size_t>> step_slot_assign;
+            std::unordered_set<std::string> assigned_unmapped;
+            for (const auto& step : compiled.exec_plan) {
+                size_t local_idx = 0;
+                auto bind_unmapped = [&](const std::string& s) {
+                    if (s.empty() || s == "tokens" || s == "inputs") return;
+                    if (slot_bufs_.count(s) || assigned_unmapped.count(s)) return;
+                    auto dit = compiled.slot_feature_dims.find(s);
+                    if (dit == compiled.slot_feature_dims.end() || dit->second <= 0) return;
+                    if (local_idx >= step_scratch_dims.size()) {
+                        step_scratch_dims.push_back(dit->second);
+                    } else {
+                        step_scratch_dims[local_idx] = std::max(step_scratch_dims[local_idx], dit->second);
+                    }
+                    step_slot_assign.emplace_back(s, local_idx);
+                    assigned_unmapped.insert(s);
+                    if (s != "logits") max_dim = std::max(max_dim, dit->second);
+                    ++local_idx;
+                };
+                for (int oi = step.op_begin; oi < step.op_end; ++oi) {
+                    const auto& op = compiled.ir.ops[static_cast<size_t>(oi)];
+                    bind_unmapped(op.out);
+                    bind_unmapped(op.out2);
+                    for (const auto& eo : op.extra_outs) bind_unmapped(eo);
+                }
+            }
+            std::vector<float*> step_scratch_ptrs(step_scratch_dims.size(), nullptr);
+            for (size_t i = 0; i < step_scratch_dims.size(); ++i) {
+                LLMOO_HIP_CHECK(hipMalloc(&step_scratch_ptrs[i],
+                                          static_cast<size_t>(L) * static_cast<size_t>(step_scratch_dims[i]) * sizeof(float)));
+                phys_bufs_.push_back(step_scratch_ptrs[i]);
+            }
+            for (const auto& [sname, sidx] : step_slot_assign) {
+                slot_bufs_[sname] = step_scratch_ptrs[sidx];
+            }
+
+            int dead_max_dim = 0;
             for (const auto& kv : compiled.slot_feature_dims) {
-                if (slot_bufs_.find(kv.first) == slot_bufs_.end()) {
-                    const int dim  = kv.second;
-                    max_dim        = std::max(max_dim, dim);
-                    const int rows = (kv.first == "logits" && compiled.prefill_last_token_slice_op >= 0) ? 1 : L;
-                    float* ptr     = nullptr;
-                    LLMOO_HIP_CHECK(hipMalloc(&ptr, static_cast<size_t>(rows) * static_cast<size_t>(dim) * sizeof(float)));
-                    phys_bufs_.push_back(ptr);
-                    slot_bufs_[kv.first] = ptr;
+                if (slot_bufs_.find(kv.first) == slot_bufs_.end() && kv.second > 0) {
+                    dead_max_dim = std::max(dead_max_dim, kv.second);
+                }
+            }
+            if (dead_max_dim > 0) {
+                float* dead_ptr = nullptr;
+                LLMOO_HIP_CHECK(hipMalloc(&dead_ptr, static_cast<size_t>(L) * static_cast<size_t>(dead_max_dim) * sizeof(float)));
+                phys_bufs_.push_back(dead_ptr);
+                for (const auto& kv : compiled.slot_feature_dims) {
+                    if (slot_bufs_.find(kv.first) == slot_bufs_.end()) {
+                        slot_bufs_[kv.first] = dead_ptr;
+                    }
                 }
             }
         } else {

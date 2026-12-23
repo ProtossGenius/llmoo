@@ -18,7 +18,7 @@
 - **OpenAI 兼容全模态 HTTP API 服务（`llmoo_server`）**
   - 复用成熟轻量的 `third_party/cpp-httplib` 子模块，原生提供 `GET /health`、`GET /v1/models`、`POST /v1/responses`（支持工具调用与 SSE）、`POST /v1/chat/completions`（支持动态多模型聊天模板、SSE 流式与多模态 `image_url`/`input_audio` 内容）、`POST /v1/completions`、`POST /v1/embeddings`、`POST /v1/audio/transcriptions`（Whisper / ASR，支持 multipart WAV 与 JSON base64）、`POST /v1/audio/speech`（TTS -> PCM16 WAV）、`POST /v1/audio/voice_conversion`（变声器音高/共振峰变换）与 `POST /v1/images/generations`（DiT 文生图 -> PNG base64）。
 - **2025–2026 主流大模型与多模态 `.oom` 架构全覆盖**
-  - 语言模型：`arch/qwen2.oom`、`arch/qwen3.oom`、`arch/qwen3_5.oom`（64 层 3:1 GDN + Partial-RoPE Gated Full Attention）、`arch/qwen4.oom`、`arch/gemma3.oom`（5:1 SWA + QK-Norm + GeGLU）、`arch/gemma4.oom`、`arch/hunyuan.oom`（`HY-MT1.5`）、`arch/llama.oom`（Llama 3/4 & Mistral，支持 `interleaved=true` 相邻对 RoPE）、`arch/deepseek_mla.oom`（DeepSeek-V2/V3/R1 MLA）。
+  - 语言模型：`arch/qwen2.oom`、`arch/qwen3.oom`（通过 `import "blocks/swiglu_ffn.oom"` 复用公共 FFN 子图）、`arch/qwen3_5.oom`（64 层 3:1 GDN + Partial-RoPE Gated Full Attention）、`arch/qwen4.oom`、`arch/muse_glimmer.oom`（Meta `Muse-Glimmer-1.5-30B` 52 层 3:1 SWA+NoPE 混合注意力 + ATEM 工具调用）、`arch/gemma3.oom`（5:1 SWA + QK-Norm + GeGLU）、`arch/gemma4.oom`、`arch/hunyuan.oom`（`HY-MT1.5`）、`arch/llama.oom`（Llama 3/4 & Mistral，支持 `interleaved=true` 相邻对 RoPE）、`arch/deepseek_mla.oom`（DeepSeek-V2/V3/R1 MLA）。
   - 多模态与专用模型：`arch/qwen_vision.oom`（ViT）、`arch/whisper.oom`（2×Conv1D + 双向编码器 + Cross-Attention 解码器 ASR）、`arch/embedding.oom`（MeanPool + L2Norm 向量编码器）、`arch/codec_tts.oom`（语音合成与变声声学模型）、`arch/image_gen.oom`（DiT 文生图模型）、`arch/mnist_mlp.oom`。
 - **同头多请求 IR 图优化（Shared-Prefix Multi-Request / Hydragen Cascade Attention）**
   - 新增 `compile_shared_prefix_ir` IR-to-IR 编译 Pass 与 `CASCADE_GQA_ATTENTION` 算子：将标准 GQA Transformer 图自动改写为 **Phase 1（单份共享前缀 KV `[1, Hkv, P, D]`）+ Phase 2（批量私有后缀 KV `[B, Hkv, S_cap, D]` + Split-P Hydragen/Cascade Online-Softmax LSE 融合核）**。
@@ -458,6 +458,21 @@ import "xxx.oom" as xxx mapping {"xxx.weight": "new.weight", ...}
 | **`Gemma-3-27B-it-Q6_K_L`** (`gemma3.oom`, `p=64`) | `20.96 GiB` / `21,459.4 MB` | `36.2 tok/s` | `306.1 tok/s` | `484.8 tok/s` | **`29.2 tok/s`** | **`80.8%`** | `32.9 tok/s` |
 
 > 通过 Roofline 指导迭代（8-lane/super-block 合并 `uint4` + SWAR `dp4a_i8` 2-row GEMV + 32-thread Wave32 FP16 解量化 + `HIP_R_16F` RDNA3 Tensile WMMA 融合核），`Qwen3-8B-Q4_K_M` 较 V1 初版实现 **Prefill `2.99×`（`679.7 -> 2,029.1 tok/s`）、Decode `2.08×`（`50.3 -> 104.8 tok/s`）** 加速，21 GB 级 `Gemma-3-27B-Q6_K_L` 在 24 GB 显存内达到 **80.8% 物理带宽墙**；同时同套合并 8-lane/SB 核已同步移植至原生 CUDA 后端。
+
+---
+
+### 6. Web Google Colab（NVIDIA L4 24GB `sm_89` / T4 16GB）CUDA 物理墙与 Codex GoC 自举编译器稳定性实测
+
+原生 CUDA 后端在 Web Google Colab 上通过全部 **42/42 CTest**，实测 `NVIDIA L4 24GB`（持续显存带宽物理墙 `264.0 GB/s`，`p=512, n=128, r=3`，详细记录见 [`reports/colab_cuda_muse_glimmer_and_goc_bootstrap.md`](reports/colab_cuda_muse_glimmer_and_goc_bootstrap.md)）：
+
+| 模型（`.oom` 脚本） | 体积 / 活跃访存 | 理论 Decode 物理墙 (`264 GB/s`) | 实测 Prefill (`p=512`) | 实测 Decode (`n=128`) | **Decode 物理墙达成率** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen2.5-0.5B-Instruct-Q8_0`** (`qwen2.oom`) | `0.68 GB` / `500.8 MB` | `502.06 tok/s` | `34,052.54 tok/s` | **`371.90 tok/s`** | **`74.1%`** |
+| **`Qwen3-8B-Q4_K_M`** (`qwen3.oom` + `import`) | `5.03 GB` / `4,455.4 MB` | `56.40 tok/s` | `1,869.79 tok/s` | **`46.41 tok/s`** | **`82.3%`** |
+| **`Meta Muse-Glimmer-1.5-30B-INT4-Q4_K`** (`muse_glimmer.oom`) | `15.69 GB` / `14,225.7 MB` | `17.69 tok/s` | `563.17 tok/s` | **`14.62 tok/s`** | **`82.6%`** |
+
+- **混合架构显存优化与零拷贝超分（16 GB T4 跑 30B 48K 上下文）**：IR 编译期自动执行**稀疏缓存层压缩**（`Muse-Glimmer` 52 层全局 KV 压至 13 层省 **4.0×** 显存，`Gemma-3` 省 **6.0×**）与**每步融合临时缓冲池化**（Prefill 省 `1.15–4.60 GiB` 显存），结合 `LLMOOCUDAKV1` 磁盘前缀 KV 缓存与 `cudaHostAllocMapped` 零拷贝主机内存溢出，使 15.69 GB 的 `Muse-Glimmer-1.5-30B` 可在 16 GB `Tesla T4 High-RAM` 上以 `49,152`（48K）上下文稳定运行（余 `1,280 MiB` 空闲 GDDR6 显存）。
+- **Codex + `Muse-Glimmer-1.5-30B` GoC 自举编译器稳定性压测（全部 3 项防作弊门控通过）**：在 Web Google Colab 上通过 `scripts/run_codex_goc_bootstrap.sh` 令 Codex CLI 仅调用 `llmoo_server`（ATEM `/v1/responses` 工具调用 + SSE 心跳），从零编写带 Go 函数语法与多返回值的 C-like 自举编译器 `compiler.goc`（`1,317` 行，`51` 个 Go `func`，`0` 个 C 风格函数，`2` 个实际调用的多返回值函数 `divmod10`/`scan_ident`），连续运行至 `31,747` 上下文 token 零崩溃零 OOM，最终达成 4 阶段自举不动点 **`seed.py -> stage1 -> stage2.s -> stage2 -> stage3.s`（`8,760` 行 Linux `x86_64` ELF64 汇编，`diff -u stage2.s stage3.s == 0`）** 并通过独立多返回值运行时测试（`7 5 / 72 10 / 55 89 / 55 10`）。
 
 ---
 

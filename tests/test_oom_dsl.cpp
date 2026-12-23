@@ -515,9 +515,59 @@ TEST(OomDslTest, Recent2025To2026ModelArchitecturesCompileCleanly) {
         EXPECT_EQ(comp.find_cache("k_cache")->feature_dim, 192);
     }
 
+    // 5. Meta Muse-Glimmer 1.5 (3:1 SWA+RoPE / Global NoPE, Gated Attention, QK-Norm, 4x RMSNorm, Softcap)
+    {
+        llmoo::ModelConfig cfg;
+        cfg.arch = "muse-glimmer";
+        cfg.set("n_embd", 64); cfg.set("n_ff", 128); cfg.set("n_layer", 4);
+        cfg.set("n_head", 4); cfg.set("n_head_kv", 2); cfg.set("head_dim", 16);
+        cfg.set("n_vocab", 64); cfg.set("n_ctx", 32);
+        cfg.set("sliding_window", 16); cfg.set("rope_base", 500000.0f);
+        cfg.set("rms_eps", 1e-5f); cfg.set("post_norm_eps", 1e-8f);
+        cfg.set("logit_scale", 0.196116f); cfg.set("final_logit_softcapping", 20.0f);
+
+        llmoo::Model model;
+        ASSERT_TRUE(model.init_empty(cfg, /*seed=*/99));
+        std::vector<float> logits;
+        ASSERT_TRUE(model.forward_tokens({1, 2, 3, 4}, 0, logits));
+        ASSERT_EQ(logits.size(), 64u);
+        for (float v : logits) {
+            EXPECT_TRUE(std::isfinite(v));
+            EXPECT_LE(std::fabs(v), 20.01f); // final_logit_softcapping=20.0
+        }
+        // Single-token decode step (exercises both Ring SWA + Append NoPE global caches)
+        std::vector<float> dec_logits;
+        ASSERT_TRUE(model.forward_tokens({5}, 4, dec_logits));
+        ASSERT_EQ(dec_logits.size(), 64u);
+
+        // Verify sparse per-cache layer compaction: 4 layers (3:1 SWA+Global) -> 3 SWA + 1 Global
+        ASSERT_NE(model.compiled_ir().find_cache("k_swa_cache"), nullptr);
+        ASSERT_NE(model.compiled_ir().find_cache("k_global_cache"), nullptr);
+        EXPECT_EQ(model.compiled_ir().find_cache("k_swa_cache")->n_layers, 3);
+        EXPECT_EQ(model.compiled_ir().find_cache("k_global_cache")->n_layers, 1);
+
+        // Verify 52-layer Muse-Glimmer compacts 51 -> 39 SWA layers and 52 -> 13 Global layers (4x Global KV savings)
+        llmoo::ModelConfig cfg52 = cfg;
+        cfg52.set("n_layer", 52);
+        llmoo::TensorShapeMap sh52;
+        std::vector<llmoo::ParamSpec> pspecs;
+        ASSERT_TRUE(llmoo::ArchRegistry::instance().extract_param_specs("muse-glimmer", cfg52, pspecs));
+        for (const auto& ps : pspecs) sh52[ps.name] = {ps.shape};
+        llmoo::ModelIR ir52;
+        ASSERT_TRUE(llmoo::ArchRegistry::instance().build("muse-glimmer", cfg52, sh52, ir52));
+        llmoo::CompiledIR comp52;
+        std::string err52;
+        ASSERT_TRUE(llmoo::compile_ir(ir52, cfg52, sh52, comp52, &err52)) << err52;
+        EXPECT_EQ(comp52.find_cache("k_swa_cache")->n_layers, 39);
+        EXPECT_EQ(comp52.find_cache("v_swa_cache")->n_layers, 39);
+        EXPECT_EQ(comp52.find_cache("k_global_cache")->n_layers, 13);
+        EXPECT_EQ(comp52.find_cache("v_global_cache")->n_layers, 13);
+    }
+
     EXPECT_TRUE(llmoo::ArchRegistry::instance().has_arch("llama"));
     EXPECT_TRUE(llmoo::ArchRegistry::instance().has_arch("llama4"));
     EXPECT_TRUE(llmoo::ArchRegistry::instance().has_arch("mistral"));
+    EXPECT_TRUE(llmoo::ArchRegistry::instance().has_arch("muse-glimmer"));
 }
 
 TEST(OomDslTest, ImportSubGraphAllSyntaxFormsMappingAndFusion) {

@@ -18,6 +18,7 @@
 #include <random>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace llmoo {
@@ -54,15 +55,22 @@ struct DeviceWeight {
     half*    d_scales  = nullptr;
     half*    d_f16     = nullptr;
     float*   d_f32     = nullptr;
-    uint8_t* d_raw     = nullptr;
-    size_t   raw_bytes = 0;
+    uint8_t* d_raw          = nullptr;
+    size_t   raw_bytes      = 0;
+    bool     is_host_mapped = false;
 
     void free_dev() {
-        if (d_qs)     { cudaFree(d_qs);     d_qs     = nullptr; }
-        if (d_scales) { cudaFree(d_scales); d_scales = nullptr; }
-        if (d_f16)    { cudaFree(d_f16);    d_f16    = nullptr; }
-        if (d_f32)    { cudaFree(d_f32);    d_f32    = nullptr; }
-        if (d_raw)    { cudaFree(d_raw);    d_raw    = nullptr; raw_bytes = 0; }
+        auto rel = [&](void* p) {
+            if (!p) return;
+            if (is_host_mapped) cudaFreeHost(p);
+            else                cudaFree(p);
+        };
+        rel(d_qs);     d_qs     = nullptr;
+        rel(d_scales); d_scales = nullptr;
+        rel(d_f16);    d_f16    = nullptr;
+        rel(d_f32);    d_f32    = nullptr;
+        rel(d_raw);    d_raw    = nullptr; raw_bytes = 0;
+        is_host_mapped = false;
     }
 };
 
@@ -245,6 +253,55 @@ public:
         return caps;
     }
 
+    template <typename T>
+    static bool cuda_alloc_or_managed(T** out_ptr, size_t nbytes) {
+        cudaError_t err = cudaMalloc(reinterpret_cast<void**>(out_ptr), nbytes);
+        if (err == cudaSuccess) return true;
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+            free_b > nbytes + (64ull << 20)) {
+            err = cudaMallocManaged(reinterpret_cast<void**>(out_ptr), nbytes);
+            if (err == cudaSuccess) return true;
+        }
+        cudaMemGetInfo(&free_b, &total_b);
+        std::fprintf(stderr, "[llmoo/cuda] cuda_alloc_or_managed failed for %.2f MB (free=%.2f MB): %s\n",
+                     nbytes / (1024.0 * 1024.0), free_b / (1024.0 * 1024.0), cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        return false;
+    }
+
+    template <typename T>
+    static bool cuda_upload_weight_buf(T**         out_ptr,
+                                       const void* src_data,
+                                       size_t      nbytes,
+                                       bool&       out_host_mapped,
+                                       size_t      reserve_bytes = 2560ull * 1024ull * 1024ull) {
+        size_t free_b = 0, total_b = 0;
+        if (!out_host_mapped &&
+            cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+            free_b > nbytes + reserve_bytes) {
+            if (cudaMalloc(reinterpret_cast<void**>(out_ptr), nbytes) == cudaSuccess) {
+                if (cudaMemcpy(*out_ptr, src_data, nbytes, cudaMemcpyHostToDevice) == cudaSuccess) {
+                    return true;
+                }
+                cudaFree(*out_ptr);
+                *out_ptr = nullptr;
+            }
+        }
+        // Zero-copy pinned host RAM fallback (0 bytes GPU VRAM, UVA-accessible by CUDA kernels)
+        void* hptr = nullptr;
+        if (cudaHostAlloc(&hptr, nbytes, cudaHostAllocMapped) != cudaSuccess) return false;
+        std::memcpy(hptr, src_data, nbytes);
+        void* dptr = nullptr;
+        if (cudaHostGetDevicePointer(&dptr, hptr, 0) != cudaSuccess) {
+            cudaFreeHost(hptr);
+            return false;
+        }
+        *out_ptr        = reinterpret_cast<T*>(dptr);
+        out_host_mapped = true;
+        return true;
+    }
+
     bool load_gguf(const char*     gguf_path,
                    int             max_ctx,
                    ModelConfig&    out_cfg,
@@ -313,16 +370,24 @@ public:
             if (ti.type == cuda_detail::GgmlTensorType::Q8_0) {
                 const size_t n_blocks = dw.numel / 32;
                 cuda_detail::repack_q8_0_to_soa(raw.data(), n_blocks, soa_qs, soa_d);
-                LLMOO_CUDA_CHECK(cudaMalloc(&dw.d_qs, soa_qs.size() * sizeof(int8_t)));
-                LLMOO_CUDA_CHECK(cudaMalloc(&dw.d_scales, soa_d.size() * sizeof(uint16_t)));
-                LLMOO_CUDA_CHECK(cudaMemcpy(dw.d_qs, soa_qs.data(), soa_qs.size() * sizeof(int8_t), cudaMemcpyHostToDevice));
-                LLMOO_CUDA_CHECK(cudaMemcpy(dw.d_scales, soa_d.data(), soa_d.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                size_t free_b = 0, total_b = 0;
+                const size_t q8_tot = soa_qs.size() * sizeof(int8_t) + soa_d.size() * sizeof(uint16_t);
+                const bool force_host = !(cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                                          free_b > q8_tot + 2560ull * 1024ull * 1024ull);
+                dw.is_host_mapped = force_host;
+                if (!cuda_upload_weight_buf(&dw.d_qs, soa_qs.data(), soa_qs.size() * sizeof(int8_t), dw.is_host_mapped) ||
+                    !cuda_upload_weight_buf(&dw.d_scales, soa_d.data(), soa_d.size() * sizeof(uint16_t), dw.is_host_mapped)) {
+                    std::fclose(fp);
+                    return false;
+                }
             } else if (ti.type == cuda_detail::GgmlTensorType::Q4_0 ||
                        ti.type == cuda_detail::GgmlTensorType::Q4_K ||
                        ti.type == cuda_detail::GgmlTensorType::Q6_K) {
                 dw.raw_bytes = nbytes;
-                LLMOO_CUDA_CHECK(cudaMalloc(&dw.d_raw, nbytes));
-                LLMOO_CUDA_CHECK(cudaMemcpy(dw.d_raw, raw.data(), nbytes, cudaMemcpyHostToDevice));
+                if (!cuda_upload_weight_buf(&dw.d_raw, raw.data(), nbytes, dw.is_host_mapped)) {
+                    std::fclose(fp);
+                    return false;
+                }
             } else if (ti.type == cuda_detail::GgmlTensorType::F16) {
                 if (ti.dims.size() <= 1) {
                     // 1D 权重（norm/bias/scale）转为 F32，避免 norm/bias 核函数访问空 d_f32
@@ -351,15 +416,21 @@ public:
                         std::memcpy(&tmp_f32[i], &bits, sizeof(float));
                     }
                     dw.type = cuda_detail::GgmlTensorType::F32;
-                    LLMOO_CUDA_CHECK(cudaMalloc(&dw.d_f32, dw.numel * sizeof(float)));
-                    LLMOO_CUDA_CHECK(cudaMemcpy(dw.d_f32, tmp_f32.data(), dw.numel * sizeof(float), cudaMemcpyHostToDevice));
+                    if (!cuda_upload_weight_buf(&dw.d_f32, tmp_f32.data(), dw.numel * sizeof(float), dw.is_host_mapped)) {
+                        std::fclose(fp);
+                        return false;
+                    }
                 } else {
-                    LLMOO_CUDA_CHECK(cudaMalloc(&dw.d_f16, nbytes));
-                    LLMOO_CUDA_CHECK(cudaMemcpy(dw.d_f16, raw.data(), nbytes, cudaMemcpyHostToDevice));
+                    if (!cuda_upload_weight_buf(&dw.d_f16, raw.data(), nbytes, dw.is_host_mapped)) {
+                        std::fclose(fp);
+                        return false;
+                    }
                 }
             } else if (ti.type == cuda_detail::GgmlTensorType::F32) {
-                LLMOO_CUDA_CHECK(cudaMalloc(&dw.d_f32, nbytes));
-                LLMOO_CUDA_CHECK(cudaMemcpy(dw.d_f32, raw.data(), nbytes, cudaMemcpyHostToDevice));
+                if (!cuda_upload_weight_buf(&dw.d_f32, raw.data(), nbytes, dw.is_host_mapped)) {
+                    std::fclose(fp);
+                    return false;
+                }
             } else if (ti.type == cuda_detail::GgmlTensorType::BF16) {
                 const uint16_t* src_bf16 = reinterpret_cast<const uint16_t*>(raw.data());
                 if (ti.dims.size() <= 1) {
@@ -370,8 +441,10 @@ public:
                         std::memcpy(&tmp_f32[i], &bits, sizeof(float));
                     }
                     dw.type = cuda_detail::GgmlTensorType::F32;
-                    LLMOO_CUDA_CHECK(cudaMalloc(&dw.d_f32, dw.numel * sizeof(float)));
-                    LLMOO_CUDA_CHECK(cudaMemcpy(dw.d_f32, tmp_f32.data(), dw.numel * sizeof(float), cudaMemcpyHostToDevice));
+                    if (!cuda_upload_weight_buf(&dw.d_f32, tmp_f32.data(), dw.numel * sizeof(float), dw.is_host_mapped)) {
+                        std::fclose(fp);
+                        return false;
+                    }
                 } else {
                     // 2D BF16 -> F16 加载转换（兼顾 sm_61 兼容与 6GB 显存友好）
                     std::vector<half> tmp_f16(dw.numel);
@@ -382,8 +455,10 @@ public:
                         tmp_f16[i] = __float2half(fv);
                     }
                     dw.type = cuda_detail::GgmlTensorType::F16;
-                    LLMOO_CUDA_CHECK(cudaMalloc(&dw.d_f16, dw.numel * sizeof(half)));
-                    LLMOO_CUDA_CHECK(cudaMemcpy(dw.d_f16, tmp_f16.data(), dw.numel * sizeof(half), cudaMemcpyHostToDevice));
+                    if (!cuda_upload_weight_buf(&dw.d_f16, tmp_f16.data(), dw.numel * sizeof(half), dw.is_host_mapped)) {
+                        std::fclose(fp);
+                        return false;
+                    }
                 }
             } else {
                 std::fprintf(stderr, "[llmoo/cuda] Tensor type %u not yet supported: %s\n",
@@ -416,9 +491,21 @@ public:
             out_weight_shapes["output.weight"] = out_weight_shapes["token_embd.weight"];
         }
 
-        if (max_layer_weight_elems_ > 0) {
-            LLMOO_CUDA_CHECK(cudaMalloc(&d_dequant_buf_, max_layer_weight_elems_ * sizeof(float)));
+        // Defer d_dequant_buf_ allocation lazily (saves ~532 MB VRAM on pure Q4_K models like Muse-Glimmer-30B)
+        max_layer_weight_elems_ = 0;
+
+        size_t vram_w_bytes = 0, host_w_bytes = 0;
+        for (const auto& [wname, dw] : weights_) {
+            size_t wb = 0;
+            auto it = out_weight_shapes.find(wname);
+            if (it != out_weight_shapes.end()) wb = it->second.storage_bytes;
+            if (dw.is_host_mapped) host_w_bytes += wb;
+            else                   vram_w_bytes += wb;
         }
+        std::fprintf(stderr, "[llmoo/cuda] Loaded %zu tensors (vram=%.1f MiB, host_mapped=%.1f MiB)\n",
+                     weights_.size(),
+                     vram_w_bytes / (1024.0 * 1024.0),
+                     host_w_bytes / (1024.0 * 1024.0));
 
         out_cfg = cfg_;
         return true;
@@ -486,17 +573,19 @@ public:
             DeviceCache dc;
             dc.spec  = spec;
             dc.bytes = spec.total_elems * sizeof(half);
-            LLMOO_CUDA_CHECK(cudaMalloc(&dc.d_f16, dc.bytes));
+            if (cudaMalloc(&dc.d_f16, dc.bytes) != cudaSuccess) {
+                LLMOO_CUDA_CHECK(cudaMallocManaged(&dc.d_f16, dc.bytes));
+            }
             LLMOO_CUDA_CHECK(cudaMemset(dc.d_f16, 0, dc.bytes));
             caches_[spec.name] = dc;
         }
 
         // 分配 Decode 常量设备槽位（d_tok / d_pos / d_out_tok / argmax 临时缓冲）
-        if (!d_dec_tok_)     LLMOO_CUDA_CHECK(cudaMalloc(&d_dec_tok_, sizeof(int32_t)));
-        if (!d_dec_pos_)     LLMOO_CUDA_CHECK(cudaMalloc(&d_dec_pos_, sizeof(int)));
-        if (!d_dec_out_tok_) LLMOO_CUDA_CHECK(cudaMalloc(&d_dec_out_tok_, sizeof(int32_t)));
-        if (!d_arg_vals_)    LLMOO_CUDA_CHECK(cudaMalloc(&d_arg_vals_, 256 * sizeof(float)));
-        if (!d_arg_idxs_)    LLMOO_CUDA_CHECK(cudaMalloc(&d_arg_idxs_, 256 * sizeof(int32_t)));
+        if (!d_dec_tok_     && !cuda_alloc_or_managed(&d_dec_tok_, sizeof(int32_t))) return false;
+        if (!d_dec_pos_     && !cuda_alloc_or_managed(&d_dec_pos_, sizeof(int))) return false;
+        if (!d_dec_out_tok_ && !cuda_alloc_or_managed(&d_dec_out_tok_, sizeof(int32_t))) return false;
+        if (!d_arg_vals_    && !cuda_alloc_or_managed(&d_arg_vals_, 256 * sizeof(float))) return false;
+        if (!d_arg_idxs_    && !cuda_alloc_or_managed(&d_arg_idxs_, 256 * sizeof(int32_t))) return false;
 
         return true;
     }
@@ -507,6 +596,128 @@ public:
                 cudaMemsetAsync(kv.second.d_f16, 0, kv.second.bytes, stream_);
             }
         }
+    }
+
+    bool save_prefix_state(const std::string& path, const std::vector<int32_t>& tokens) override {
+        if (caches_.empty() || tokens.empty()) return false;
+        LLMOO_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        FILE* fp = std::fopen(path.c_str(), "wb");
+        if (!fp) return false;
+
+        constexpr char kMagic[12] = {'L','L','M','O','O','C','U','D','A','K','V','1'};
+        const uint64_t n_toks = tokens.size();
+        const uint32_t n_caches = static_cast<uint32_t>(caches_.size());
+        bool ok = (std::fwrite(kMagic, 1, 12, fp) == 12) &&
+                  (std::fwrite(&n_toks, sizeof(n_toks), 1, fp) == 1) &&
+                  (std::fwrite(tokens.data(), sizeof(int32_t), n_toks, fp) == n_toks) &&
+                  (std::fwrite(&n_caches, sizeof(n_caches), 1, fp) == 1);
+
+        std::vector<uint8_t> hbuf;
+        for (const auto& [cname, dc] : caches_) {
+            if (!ok) break;
+            const uint32_t name_len = static_cast<uint32_t>(cname.size());
+            const uint32_t mode_u32 = static_cast<uint32_t>(dc.spec.mode);
+            const int32_t  n_layers = std::max(1, dc.spec.n_layers);
+            const int32_t  fdim     = dc.spec.feature_dim;
+            const int32_t  saved_len = (dc.spec.mode == CacheMode::Set)
+                                           ? dc.spec.length
+                                           : std::min<int32_t>(static_cast<int32_t>(tokens.size()), dc.spec.length);
+            ok = ok &&
+                 (std::fwrite(&name_len, sizeof(name_len), 1, fp) == 1) &&
+                 (std::fwrite(cname.data(), 1, name_len, fp) == name_len) &&
+                 (std::fwrite(&mode_u32, sizeof(mode_u32), 1, fp) == 1) &&
+                 (std::fwrite(&n_layers, sizeof(n_layers), 1, fp) == 1) &&
+                 (std::fwrite(&fdim, sizeof(fdim), 1, fp) == 1) &&
+                 (std::fwrite(&saved_len, sizeof(saved_len), 1, fp) == 1);
+
+            const size_t slice_bytes = static_cast<size_t>(saved_len) * static_cast<size_t>(fdim) * sizeof(half);
+            if (slice_bytes > 0) {
+                hbuf.resize(slice_bytes);
+                for (int32_t l = 0; l < n_layers && ok; ++l) {
+                    const half* src = dc.d_f16 + static_cast<size_t>(l) * static_cast<size_t>(dc.spec.length) * static_cast<size_t>(fdim);
+                    if (cudaMemcpy(hbuf.data(), src, slice_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        ok = false;
+                        break;
+                    }
+                    if (std::fwrite(hbuf.data(), 1, slice_bytes, fp) != slice_bytes) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        std::fclose(fp);
+        if (!ok) std::remove(path.c_str());
+        return ok;
+    }
+
+    bool load_prefix_state(const std::string& path, std::vector<int32_t>& out_tokens) override {
+        out_tokens.clear();
+        FILE* fp = std::fopen(path.c_str(), "rb");
+        if (!fp) return false;
+
+        char magic[12] = {};
+        uint64_t n_toks = 0;
+        uint32_t n_caches = 0;
+        if (std::fread(magic, 1, 12, fp) != 12 || std::memcmp(magic, "LLMOOCUDAKV1", 12) != 0 ||
+            std::fread(&n_toks, sizeof(n_toks), 1, fp) != 1 || n_toks == 0 || n_toks > (1ULL << 24)) {
+            std::fclose(fp);
+            return false;
+        }
+        std::vector<int32_t> toks(static_cast<size_t>(n_toks));
+        if (std::fread(toks.data(), sizeof(int32_t), n_toks, fp) != n_toks ||
+            std::fread(&n_caches, sizeof(n_caches), 1, fp) != 1 || n_caches != caches_.size()) {
+            std::fclose(fp);
+            return false;
+        }
+
+        reset_caches();
+        std::vector<uint8_t> hbuf;
+        bool ok = true;
+        for (uint32_t ci = 0; ci < n_caches && ok; ++ci) {
+            uint32_t name_len = 0, mode_u32 = 0;
+            int32_t n_layers = 0, fdim = 0, saved_len = 0;
+            if (std::fread(&name_len, sizeof(name_len), 1, fp) != 1 || name_len > 256) { ok = false; break; }
+            std::string cname(name_len, '\0');
+            if (std::fread(cname.data(), 1, name_len, fp) != name_len ||
+                std::fread(&mode_u32, sizeof(mode_u32), 1, fp) != 1 ||
+                std::fread(&n_layers, sizeof(n_layers), 1, fp) != 1 ||
+                std::fread(&fdim, sizeof(fdim), 1, fp) != 1 ||
+                std::fread(&saved_len, sizeof(saved_len), 1, fp) != 1) {
+                ok = false;
+                break;
+            }
+            auto it = caches_.find(cname);
+            if (it == caches_.end()) { ok = false; break; }
+            const auto& dc = it->second;
+            if (static_cast<uint32_t>(dc.spec.mode) != mode_u32 ||
+                std::max(1, dc.spec.n_layers) != n_layers ||
+                dc.spec.feature_dim != fdim ||
+                saved_len < 0 || saved_len > dc.spec.length) {
+                ok = false;
+                break;
+            }
+            const size_t slice_bytes = static_cast<size_t>(saved_len) * static_cast<size_t>(fdim) * sizeof(half);
+            if (slice_bytes > 0) {
+                hbuf.resize(slice_bytes);
+                for (int32_t l = 0; l < n_layers && ok; ++l) {
+                    if (std::fread(hbuf.data(), 1, slice_bytes, fp) != slice_bytes) { ok = false; break; }
+                    half* dst = dc.d_f16 + static_cast<size_t>(l) * static_cast<size_t>(dc.spec.length) * static_cast<size_t>(fdim);
+                    if (cudaMemcpyAsync(dst, hbuf.data(), slice_bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        std::fclose(fp);
+        if (!ok) {
+            reset_caches();
+            return false;
+        }
+        LLMOO_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        out_tokens = std::move(toks);
+        return true;
     }
 
     bool execute(const CompiledIR&           compiled,
@@ -586,7 +797,7 @@ public:
             // 零 Host-Device 同步批量异步发射全部 n_steps 个 CUDA Graph，最后一次性回传 token 序列
             if (d_history_cap_ < n_steps) {
                 if (d_history_) cudaFree(d_history_);
-                LLMOO_CUDA_CHECK(cudaMalloc(&d_history_, static_cast<size_t>(n_steps) * sizeof(int32_t)));
+                if (!cuda_alloc_or_managed(&d_history_, static_cast<size_t>(n_steps) * sizeof(int32_t))) return false;
                 d_history_cap_ = n_steps;
             }
             for (int s = 0; s < n_steps; ++s) {
@@ -1521,7 +1732,7 @@ private:
         if (d_prefill_toks_cap_ >= L) return true;
         destroy_sp_decode_graph();
         if (d_prefill_toks_) cudaFree(d_prefill_toks_);
-        LLMOO_CUDA_CHECK(cudaMalloc(&d_prefill_toks_, static_cast<size_t>(L) * sizeof(int32_t)));
+        if (!cuda_alloc_or_managed(&d_prefill_toks_, static_cast<size_t>(L) * sizeof(int32_t))) return false;
         d_prefill_toks_cap_ = L;
         return true;
     }
@@ -1549,31 +1760,87 @@ private:
             phys_bufs_.resize(compiled.phys_buf_dims.size(), nullptr);
             for (size_t b = 0; b < compiled.phys_buf_dims.size(); ++b) {
                 const int dim = compiled.phys_buf_dims[b];
-                max_dim = std::max(max_dim, dim);
+                if (static_cast<int>(b) != logits_phys) {
+                    max_dim = std::max(max_dim, dim);
+                }
                 const int rows = (static_cast<int>(b) == logits_phys && compiled.prefill_last_token_slice_op >= 0) ? 1 : L;
-                LLMOO_CUDA_CHECK(cudaMalloc(&phys_bufs_[b], static_cast<size_t>(rows) * static_cast<size_t>(dim) * sizeof(float)));
+                if (!cuda_alloc_or_managed(&phys_bufs_[b], static_cast<size_t>(rows) * static_cast<size_t>(dim) * sizeof(float))) return false;
             }
             for (const auto& kv : compiled.slot_to_phys_buf) {
                 slot_bufs_[kv.first] = phys_bufs_[static_cast<size_t>(kv.second)];
             }
+
+            // Unmapped slots are fused-internal temporaries (e.g. gate & up inside FusedGateUp*,
+            // rope_out inside FusedRopeCache, lin_out inside FusedLinearResidual) whose lifetimes
+            // are strictly confined to a single FusedStep when Prefill executes constituent ops.
+            // Share a small per-step scratch pool across all layers instead of O(n_layers) buffers.
+            std::vector<int> step_scratch_dims;
+            std::vector<std::pair<std::string, size_t>> step_slot_assign;
+            std::unordered_set<std::string> assigned_unmapped;
+            for (const auto& step : compiled.exec_plan) {
+                size_t local_idx = 0;
+                auto bind_unmapped = [&](const std::string& s) {
+                    if (s.empty() || s == "tokens" || s == "inputs") return;
+                    if (slot_bufs_.count(s) || assigned_unmapped.count(s)) return;
+                    auto dit = compiled.slot_feature_dims.find(s);
+                    if (dit == compiled.slot_feature_dims.end() || dit->second <= 0) return;
+                    if (local_idx >= step_scratch_dims.size()) {
+                        step_scratch_dims.push_back(dit->second);
+                    } else {
+                        step_scratch_dims[local_idx] = std::max(step_scratch_dims[local_idx], dit->second);
+                    }
+                    step_slot_assign.emplace_back(s, local_idx);
+                    assigned_unmapped.insert(s);
+                    if (s != "logits") max_dim = std::max(max_dim, dit->second);
+                    ++local_idx;
+                };
+                for (int oi = step.op_begin; oi < step.op_end; ++oi) {
+                    const auto& op = compiled.ir.ops[static_cast<size_t>(oi)];
+                    bind_unmapped(op.out);
+                    bind_unmapped(op.out2);
+                    for (const auto& eo : op.extra_outs) bind_unmapped(eo);
+                }
+            }
+            std::vector<float*> step_scratch_ptrs(step_scratch_dims.size(), nullptr);
+            for (size_t i = 0; i < step_scratch_dims.size(); ++i) {
+                if (!cuda_alloc_or_managed(&step_scratch_ptrs[i],
+                                           static_cast<size_t>(L) * static_cast<size_t>(step_scratch_dims[i]) * sizeof(float))) {
+                    return false;
+                }
+                phys_bufs_.push_back(step_scratch_ptrs[i]);
+            }
+            for (const auto& [sname, sidx] : step_slot_assign) {
+                slot_bufs_[sname] = step_scratch_ptrs[sidx];
+            }
+
+            // Fallback: share a single buffer for any remaining dead/unreferenced slots
+            int dead_max_dim = 0;
             for (const auto& kv : compiled.slot_feature_dims) {
-                if (slot_bufs_.find(kv.first) == slot_bufs_.end()) {
-                    const int dim = kv.second;
-                    max_dim = std::max(max_dim, dim);
-                    const int rows = (kv.first == "logits" && compiled.prefill_last_token_slice_op >= 0) ? 1 : L;
-                    float* ptr = nullptr;
-                    LLMOO_CUDA_CHECK(cudaMalloc(&ptr, static_cast<size_t>(rows) * static_cast<size_t>(dim) * sizeof(float)));
-                    phys_bufs_.push_back(ptr);
-                    slot_bufs_[kv.first] = ptr;
+                if (slot_bufs_.find(kv.first) == slot_bufs_.end() && kv.second > 0) {
+                    dead_max_dim = std::max(dead_max_dim, kv.second);
+                }
+            }
+            if (dead_max_dim > 0) {
+                float* dead_ptr = nullptr;
+                if (!cuda_alloc_or_managed(&dead_ptr, static_cast<size_t>(L) * static_cast<size_t>(dead_max_dim) * sizeof(float))) {
+                    return false;
+                }
+                phys_bufs_.push_back(dead_ptr);
+                for (const auto& kv : compiled.slot_feature_dims) {
+                    if (slot_bufs_.find(kv.first) == slot_bufs_.end()) {
+                        slot_bufs_[kv.first] = dead_ptr;
+                    }
                 }
             }
         } else {
             for (const auto& kv : compiled.slot_feature_dims) {
                 const int dim = kv.second;
-                max_dim = std::max(max_dim, dim);
+                if (kv.first != "logits") {
+                    max_dim = std::max(max_dim, dim);
+                }
                 const int rows = (kv.first == "logits" && compiled.prefill_last_token_slice_op >= 0) ? 1 : L;
                 float* ptr = nullptr;
-                LLMOO_CUDA_CHECK(cudaMalloc(&ptr, static_cast<size_t>(rows) * static_cast<size_t>(dim) * sizeof(float)));
+                if (!cuda_alloc_or_managed(&ptr, static_cast<size_t>(rows) * static_cast<size_t>(dim) * sizeof(float))) return false;
                 phys_bufs_.push_back(ptr);
                 slot_bufs_[kv.first] = ptr;
             }
@@ -1584,9 +1851,9 @@ private:
             if (d_act_qs_) cudaFree(d_act_qs_);
             if (d_act_d_)  cudaFree(d_act_d_);
             if (d_act_s_)  cudaFree(d_act_s_);
-            LLMOO_CUDA_CHECK(cudaMalloc(&d_act_qs_, q8_need * sizeof(int8_t)));
-            LLMOO_CUDA_CHECK(cudaMalloc(&d_act_d_,  (q8_need / 32) * sizeof(float)));
-            LLMOO_CUDA_CHECK(cudaMalloc(&d_act_s_,  (q8_need / 32) * sizeof(float)));
+            if (!cuda_alloc_or_managed(&d_act_qs_, q8_need * sizeof(int8_t)) ||
+                !cuda_alloc_or_managed(&d_act_d_,  (q8_need / 32) * sizeof(float)) ||
+                !cuda_alloc_or_managed(&d_act_s_,  (q8_need / 32) * sizeof(float))) return false;
             q8_act_cap_ = static_cast<int>(q8_need);
         }
         // Split-K FlashDecoding Decode workspace (8 splits * max_heads * (2 + 256) floats <= ~2 MB)
@@ -1594,7 +1861,7 @@ private:
         const size_t sk_need = static_cast<size_t>(max_nh) * 8u * (2u + 256u);
         if (sk_need > d_splitk_elems_) {
             if (d_splitk_buf_) cudaFree(d_splitk_buf_);
-            LLMOO_CUDA_CHECK(cudaMalloc(&d_splitk_buf_, sk_need * sizeof(float)));
+            if (!cuda_alloc_or_managed(&d_splitk_buf_, sk_need * sizeof(float))) return false;
             d_splitk_elems_ = sk_need;
         }
         slot_alloc_L_          = L;
@@ -2592,7 +2859,7 @@ private:
                     const size_t need_f16 = x_elems + static_cast<size_t>(chunk_rows) * static_cast<size_t>(w->in_dim);
                     if (need_f16 > d_fp16_buf_elems_) {
                         if (d_fp16_buf_) cudaFree(d_fp16_buf_);
-                        LLMOO_CUDA_CHECK(cudaMalloc(&d_fp16_buf_, need_f16 * sizeof(half)));
+                        if (!cuda_alloc_or_managed(&d_fp16_buf_, need_f16 * sizeof(half))) return false;
                         d_fp16_buf_elems_ = need_f16;
                     }
                     half* d_x_f16 = d_fp16_buf_;
@@ -2637,7 +2904,7 @@ private:
                 if (w->type == cuda_detail::GgmlTensorType::Q8_0) {
                     if (w->numel > max_layer_weight_elems_) {
                         if (d_dequant_buf_) cudaFree(d_dequant_buf_);
-                        LLMOO_CUDA_CHECK(cudaMalloc(&d_dequant_buf_, w->numel * sizeof(float)));
+                        if (!cuda_alloc_or_managed(&d_dequant_buf_, w->numel * sizeof(float))) return false;
                         max_layer_weight_elems_ = w->numel;
                     }
                     const size_t n4 = (w->numel + 3) / 4;
@@ -2647,7 +2914,7 @@ private:
                 } else if (w->type == cuda_detail::GgmlTensorType::F16) {
                     if (w->numel > max_layer_weight_elems_) {
                         if (d_dequant_buf_) cudaFree(d_dequant_buf_);
-                        LLMOO_CUDA_CHECK(cudaMalloc(&d_dequant_buf_, w->numel * sizeof(float)));
+                        if (!cuda_alloc_or_managed(&d_dequant_buf_, w->numel * sizeof(float))) return false;
                         max_layer_weight_elems_ = w->numel;
                     }
                     cuda_kernels::dequant_f16_to_f32_kernel<<<(w->numel + 255) / 256, 256, 0, stream_>>>(
@@ -2748,7 +3015,7 @@ private:
                     const size_t need_elems = 2 * kv_elems + 2 * qo_elems + s_elems;
                     if (need_elems > d_attn_tmp_elems_) {
                         if (d_attn_tmp_) cudaFree(d_attn_tmp_);
-                        LLMOO_CUDA_CHECK(cudaMalloc(&d_attn_tmp_, need_elems * sizeof(float)));
+                        if (!cuda_alloc_or_managed(&d_attn_tmp_, need_elems * sizeof(float))) return false;
                         d_attn_tmp_elems_ = need_elems;
                     }
                     float* d_k_f32 = d_attn_tmp_;

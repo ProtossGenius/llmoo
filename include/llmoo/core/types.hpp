@@ -397,17 +397,18 @@ inline void normalize_gguf_config(ModelConfig& cfg, int max_ctx_padded = 0) {
             }
         }
     };
-    alias("n_embd",    {"embedding_length"});
-    alias("n_ff",      {"feed_forward_length"});
-    alias("n_layer",   {"block_count"});
-    alias("n_head",    {"attention.head_count"});
-    alias("n_head_kv", {"attention.head_count_kv"});
-    alias("head_dim",  {"attention.key_length"});
-    alias("n_vocab",   {"vocab_size"});
-    alias("rms_eps",   {"attention.layer_norm_rms_epsilon"});
-    alias("rope_base", {"rope.freq_base"});
-    alias("bos_id",    {"tokenizer.ggml.bos_token_id"});
-    alias("eos_id",    {"tokenizer.ggml.eos_token_id"});
+    alias("n_embd",         {"embedding_length"});
+    alias("n_ff",           {"feed_forward_length"});
+    alias("n_layer",        {"block_count"});
+    alias("n_head",         {"attention.head_count"});
+    alias("n_head_kv",      {"attention.head_count_kv"});
+    alias("head_dim",       {"attention.key_length"});
+    alias("n_vocab",        {"vocab_size"});
+    alias("rms_eps",        {"attention.layer_norm_rms_epsilon"});
+    alias("rope_base",      {"rope.freq_base"});
+    alias("sliding_window", {"attention.sliding_window"});
+    alias("bos_id",         {"tokenizer.ggml.bos_token_id"});
+    alias("eos_id",         {"tokenizer.ggml.eos_token_id"});
 
     if (max_ctx_padded > 0) {
         cfg.set("n_ctx", max_ctx_padded);
@@ -426,6 +427,21 @@ inline void normalize_gguf_config(ModelConfig& cfg, int max_ctx_padded = 0) {
         cfg.set("eos_id", -1);
     } else if (n_vocab_val > 0 && cfg.get_int("eos_id", -1) >= n_vocab_val) {
         cfg.set("eos_id", -1);
+    }
+
+    // Populate eos_ids with eos_id + eot_token_id (e.g., Muse-Glimmer <|eot|>=200008, Llama <|eot_id|>)
+    if (!cfg.has("eos_ids")) {
+        std::vector<int> eos_ids;
+        const int eid = cfg.get_int("eos_id", -1);
+        if (eid >= 0) eos_ids.push_back(eid);
+        const int eot = cfg.get_int("tokenizer.ggml.eot_token_id", -1);
+        if (eot >= 0 && (n_vocab_val <= 0 || eot < n_vocab_val) &&
+            std::find(eos_ids.begin(), eos_ids.end(), eot) == eos_ids.end()) {
+            eos_ids.push_back(eot);
+        }
+        if (!eos_ids.empty()) {
+            cfg.set("eos_ids", eos_ids);
+        }
     }
 }
 

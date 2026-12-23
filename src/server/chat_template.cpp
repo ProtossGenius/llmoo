@@ -114,7 +114,44 @@ std::string format_model_chat_prompt(const std::string&              arch,
         return out;
     }
 
-    // 6. Default: ChatML (Qwen2 / Qwen2.5 / Qwen3 / Qwen3.5 / Qwen4)
+    // 6. Meta Muse-Glimmer 1.5 (ATEM format): <|begin_of_text|><|start|>role<|message|>...<|eot|>
+    if (starts_with(a, "muse-glimmer") || starts_with(a, "muse_glimmer")) {
+        std::string sys_text =
+            "You are an open source large language model trained by Meta Superintelligence Labs\n\n"
+            "Knowledge cutoff: 2026-02-28.";
+        std::vector<ChatMessage> rest;
+        for (const auto& m : messages) {
+            if ((m.role == "system" || m.role == "developer") && rest.empty()) {
+                if (!m.content.empty()) sys_text += "\n\n" + m.content;
+            } else {
+                rest.push_back(m);
+            }
+        }
+        sys_text +=
+            "\n\nReasoning strength: 8.\n\n"
+            "Use the appropriate recipient for each message:\n\n"
+            "- \"self\": private reasoning and tool planning.\n"
+            "- \"commentary\": user-visible intermediate updates while the assistant will continue working, "
+            "including messages sent to the user before or between tool calls.\n"
+            "- \"user\": messages that end the assistant turn, such as a completed response or clarification "
+            "question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+            "# Valid recipients: \"self\", \"commentary\", \"user\".";
+        out += "<|begin_of_text|><|start|>system<|message|>" + sys_text + "<|eot|>";
+        for (const auto& m : rest) {
+            if (m.role == "assistant") {
+                out += "<|start|>assistant to=user<|message|>" + m.content + "<|eot|>";
+            } else {
+                const std::string r = m.role.empty() ? "user" : m.role;
+                out += "<|start|>" + r + "<|message|>" + m.content + "<|eot|>";
+            }
+        }
+        if (add_generation_prompt) {
+            out += "<|start|>assistant";
+        }
+        return out;
+    }
+
+    // 7. Default: ChatML (Qwen2 / Qwen2.5 / Qwen3 / Qwen3.5 / Qwen4)
     for (const auto& m : messages) {
         const std::string role = m.role.empty() ? "user" : m.role;
         out += "<|im_start|>" + role + "\n" + m.content + "<|im_end|>\n";
@@ -132,6 +169,7 @@ std::vector<std::string> default_chat_stop_sequences(const std::string& arch) {
     if (starts_with(a, "mistral") || starts_with(a, "ministral")) return {"</s>"};
     if (starts_with(a, "deepseek"))  return {"<\xef\xbd\x9c" "end\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>"};
     if (starts_with(a, "hunyuan"))   return {"<|eos|>", "<|extra_0|>"};
+    if (starts_with(a, "muse-glimmer") || starts_with(a, "muse_glimmer")) return {"<|eot|>", "<|end_of_text|>"};
     return {"<|im_end|>"};
 }
 

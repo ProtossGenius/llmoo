@@ -1706,8 +1706,10 @@ public:
                     break;
                 }
                 case OpType::RMS_NORM: {
+                    const float eps = cfg_.get_float("rms_eps", 1e-6f);
+                    std::optional<mx::array> w_opt = st.dw ? std::optional<mx::array>(*st.dw) : std::nullopt;
                     slots[static_cast<size_t>(st.out)] =
-                        mx::fast::rms_norm(*slots[static_cast<size_t>(st.in0)], *st.dw, cfg_.get_float("rms_eps", 1e-6f));
+                        mx::fast::rms_norm(*slots[static_cast<size_t>(st.in0)], w_opt, eps);
                     break;
                 }
                 case OpType::LINEAR: {
@@ -1972,7 +1974,14 @@ public:
     }
 
     void op_RMS_NORM(const OpNode& node, ExecCtx& c) {
-        c.slots.insert_or_assign(node.out, mx::fast::rms_norm(c.slots.at(node.in0), lookup_dense(node.weight, c), cfg_.get_float("rms_eps", 1e-6f)));
+        const float eps = (node.attr.eps > 0.0f) ? node.attr.eps : cfg_.get_float("rms_eps", 1e-6f);
+        std::optional<mx::array> w_opt;
+        if (!node.weight.empty()) {
+            mx::array w = lookup_dense(node.weight, c);
+            if (node.attr.add_one_weight) w = mx::add(mx::array(1.0f, w.dtype()), w);
+            w_opt = std::move(w);
+        }
+        c.slots.insert_or_assign(node.out, mx::fast::rms_norm(c.slots.at(node.in0), w_opt, eps));
     }
 
     void op_LINEAR(const OpNode& node, ExecCtx& c) {

@@ -696,7 +696,10 @@ std::vector<int32_t> ByteBpeTokenizer::encode(const String& text) const {
             return;
         }
         if (plain.empty()) return;
-        std::vector<std::string> chunks = pretokenize_utf8(plain);
+        // 200k+ modern GPT-4 / Inkling2 / Muse-Glimmer byte-level BPE vocabularies preserve multi-space/tab/CJK chunks
+        std::vector<std::string> chunks = (vocab_tokens_.size() >= 190000)
+                                              ? pretokenize_qwen4(plain)
+                                              : pretokenize_utf8(plain);
         for (const auto& chunk : chunks) {
             if (!merge_ranks_.empty()) {
                 std::vector<std::string> syms;

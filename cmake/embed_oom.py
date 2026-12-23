@@ -26,7 +26,7 @@ def main() -> int:
         return 1
 
     out_path = args[0]
-    oom_files = sorted(args[1:])
+    oom_files = sorted(p for p in args[1:] if not os.path.basename(p).startswith("._"))
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
 
     lines = [
