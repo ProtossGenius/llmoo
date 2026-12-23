@@ -96,6 +96,9 @@ struct Diagnostic {
     Severity    severity = Severity::Error;
     SourceSpan  span;
     std::string message;
+    std::string code;   // Machine-readable diagnostic code (e.g. "E012", "W001")
+    std::string detail; // Short inline annotation shown next to the caret underline
+    std::string hint;   // Actionable fix suggestion ("= hint: ...")
 };
 
 std::vector<Token> tokenize(const std::string& source, std::vector<Diagnostic>& out_diags);

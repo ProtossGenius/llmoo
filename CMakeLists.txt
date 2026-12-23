@@ -107,6 +107,7 @@ add_library(llmoo_oom STATIC
     src/oom/parser.cpp
     src/oom/typechecker.cpp
     src/oom/compiler.cpp
+    src/oom/lsp_session.cpp
 )
 add_library(llmoo::oom ALIAS llmoo_oom)
 target_include_directories(llmoo_oom
@@ -147,6 +148,7 @@ add_library(llmoo STATIC
     src/media/image_io.cpp
     src/server/chat_template.cpp
     src/data/mnist_dataset.cpp
+    src/data/dataset_registry.cpp
     "${LLMOO_EMBEDDED_OOM_CPP}"
     ${LLMOO_BACKEND_SOURCES}
 )
@@ -266,6 +268,7 @@ if(LLMOO_BUILD_TESTS)
 
     llmoo_add_gtest(test_ir_pass     tests/test_ir_pass.cpp     llmoo::llmoo)
     llmoo_add_gtest(test_oom_dsl     tests/test_oom_dsl.cpp     llmoo::llmoo)
+    llmoo_add_gtest(test_oom_train_and_diags tests/test_oom_train_and_diags.cpp llmoo::llmoo)
     llmoo_add_gtest(test_oom_lsp     tests/test_oom_lsp.cpp     nlohmann_json::nlohmann_json)
     target_compile_definitions(test_oom_lsp PRIVATE OOM_LSP_BIN_PATH="$<TARGET_FILE:oom-lsp>")
     add_dependencies(test_oom_lsp oom-lsp)

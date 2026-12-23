@@ -35,6 +35,7 @@ struct OomType {
         Bool,
         String,
         IntList,
+        FloatList,
         StrList,
         Config,
         Arch,
@@ -44,6 +45,10 @@ struct OomType {
         Cache,
         Tensor,
         Tuple,
+        DatasetSpec,
+        OptimizerSpec,
+        CheckpointSpec,
+        TrainSpec,
     };
 
     Kind                 kind = Kind::Unknown;
@@ -126,6 +131,7 @@ struct TypeCheckResult {
     std::vector<ImportLink>                                  import_links;
     std::vector<std::pair<std::string, OomType>>             forward_tensor_params;
     OomType                                                  forward_return_type;
+    bool                                                     has_train_fn = false;
 };
 
 // Static strong type + symbolic shape inference & diagnostics (works without concrete weights, shared by LSP & compiler)
@@ -133,5 +139,8 @@ TypeCheckResult typecheck_oom(const OomModule& mod, const std::string& base_dir 
 
 // Built-in operator documentation table (used by typechecker + oom-lsp completion/hover/signatureHelp)
 const std::vector<BuiltinOpDoc>& oom_builtin_op_docs();
+
+// Built-in `fn train` constructor documentation table (dataset, optimizer, checkpoint, train_spec)
+const std::vector<BuiltinOpDoc>& oom_train_builtin_docs();
 
 } // namespace llmoo::oom

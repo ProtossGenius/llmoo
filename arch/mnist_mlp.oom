@@ -19,3 +19,35 @@ fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] {
     let h2 = h1 >> linear(a.w2, a.b2) >> relu();
     return h2 >> linear(a.w3, a.b3);
 }
+
+fn train(a: Arch, cfg: Config) -> TrainSpec {
+    let data = dataset(
+        format="idx",
+        images="data/mnist/train-images-idx3-ubyte",
+        labels="data/mnist/train-labels-idx1-ubyte",
+        val_images="data/mnist/t10k-images-idx3-ubyte",
+        val_labels="data/mnist/t10k-labels-idx1-ubyte",
+        normalize=255.0,
+        num_classes=10
+    );
+    let opt = optimizer(
+        type="adamw",
+        lr=0.002,
+        weight_decay=0.0001
+    );
+    let ckpt = checkpoint(
+        path="mnist_mlp.gguf",
+        format="gguf",
+        save_best=true
+    );
+    return train_spec(
+        data=data,
+        optimizer=opt,
+        checkpoint=ckpt,
+        loss="cross_entropy",
+        epochs=8,
+        batch_size=64,
+        log_format="[Epoch {epoch}/{epochs} Step {step}/{steps}] loss={loss} acc={acc} val_loss={val_loss} val_acc={val_acc} lr={lr} ({ms}ms)",
+        metrics=["loss", "accuracy"]
+    );
+}

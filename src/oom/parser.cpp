@@ -64,6 +64,11 @@ std::string normalize_virtual_path(std::string p) {
     return p;
 }
 
+std::string strip_leading_slashes(std::string p) {
+    while (!p.empty() && p.front() == '/') p.erase(0, 1);
+    return p;
+}
+
 std::string extract_import_stem(const std::string& path) {
     std::string norm = normalize_virtual_path(path);
     size_t slash = norm.find_last_of('/');
@@ -77,6 +82,18 @@ std::string extract_import_stem(const std::string& path) {
     return base;
 }
 
+std::string describe_token(const Token& tok) {
+    if (tok.kind == TokenKind::Eof) return "end of file";
+    if (tok.kind == TokenKind::StringLit) return "string \"" + tok.text + "\"";
+    if (tok.text.empty()) return token_kind_name(tok.kind);
+    return "'" + tok.text + "'";
+}
+
+bool is_scalar_or_spec_type_name(const std::string& s) {
+    return s == "DatasetSpec" || s == "OptimizerSpec" || s == "CheckpointSpec" || s == "TrainSpec" ||
+           s == "int" || s == "float" || s == "bool" || s == "string" || s == "Config" || s == "Arch";
+}
+
 std::mutex& virtual_oom_mutex() {
     static std::mutex m;
     return m;
@@ -86,6 +103,8 @@ std::unordered_map<std::string, std::string>& virtual_oom_files() {
     static std::unordered_map<std::string, std::string> files;
     return files;
 }
+
+thread_local const std::unordered_map<std::string, std::string>* g_scoped_virtual_overlay = nullptr;
 
 bool read_disk_file(const std::filesystem::path& p, std::string& out) {
     std::error_code ec;
@@ -112,7 +131,12 @@ public:
             } else if (check(TokenKind::KwFn)) {
                 parse_top_fn(mod);
             } else {
-                error(peek().span, "Expected '@arch(...)', 'import', 'fn arch(...)', or 'fn forward(...)' at top level, got '" + peek().text + "'");
+                error(peek().span,
+                      "Expected '@arch(...)', 'import', 'fn arch(...)', 'fn forward(...)', or 'fn train(...)' at top level, got " +
+                          describe_token(peek()),
+                      "E011",
+                      "unexpected top-level item",
+                      "top-level declarations in .oom must be @arch(\"...\"), import \"...\", fn arch, fn forward, or optional fn train");
                 advance();
             }
         }
@@ -122,31 +146,42 @@ public:
 private:
     void parse_arch_attr(OomModule& mod) {
         SourceSpan start = advance().span;
-        Token attr_name = expect(TokenKind::Ident, "Expected attribute name after '@'");
-        if (attr_name.text != "arch") {
-            error(attr_name.span, "Unknown top-level attribute '@" + attr_name.text + "' (expected '@arch')");
+        Token attr_name = expect(TokenKind::Ident, "Expected attribute name after '@'", "E011",
+                                 "write @arch(\"model_name\") at the top of the file");
+        if (attr_name.kind == TokenKind::Ident && attr_name.text != "arch") {
+            error(attr_name.span,
+                  "Unknown top-level attribute '@" + attr_name.text + "' (expected '@arch')",
+                  "E011",
+                  "unrecognized attribute",
+                  "replace '@" + attr_name.text + "' with '@arch(\"your_model_name\")'");
         }
-        expect(TokenKind::LParen, "Expected '(' after '@arch'");
+        expect(TokenKind::LParen, "Expected '(' after '@arch'", "E010",
+               "example: @arch(\"my_model\")");
         if (!check(TokenKind::RParen)) {
             do {
-                Token s = expect(TokenKind::StringLit, "Expected architecture name string inside @arch(...)");
+                if (check(TokenKind::RParen)) break;
+                Token s = expect(TokenKind::StringLit, "Expected architecture name string inside @arch(...)", "E010",
+                                 "wrap the architecture name in double quotes, e.g. @arch(\"mnist_mlp\")");
                 if (!s.text.empty()) mod.arch_names.push_back(s.text);
             } while (match(TokenKind::Comma));
         }
-        Token rp = expect(TokenKind::RParen, "Expected ')' after @arch(...)");
+        Token rp = expect(TokenKind::RParen, "Expected ')' to close @arch(...)", "E010",
+                          "add closing ')' after the @arch name list");
         mod.arch_attr_span = merge_span(start, rp.span);
     }
 
     void parse_import_decl(OomModule& mod) {
         ImportDecl imp;
-        SourceSpan start = expect(TokenKind::KwImport, "Expected 'import'").span;
-        Token path_tok   = expect(TokenKind::StringLit, "Expected .oom file path string after 'import'");
+        SourceSpan start = expect(TokenKind::KwImport, "Expected 'import'", "E013").span;
+        Token path_tok   = expect(TokenKind::StringLit, "Expected .oom file path string after 'import'", "E013",
+                                  "example: import \"blocks/swiglu_ffn.oom\"");
         imp.path         = path_tok.text;
         imp.path_span    = path_tok.span;
         SourceSpan end   = path_tok.span;
 
         if (match(TokenKind::KwAs)) {
-            Token alias_tok        = expect(TokenKind::Ident, "Expected valid identifier after 'as'");
+            Token alias_tok        = expect(TokenKind::Ident, "Expected valid identifier after 'as'", "E013",
+                                            "alias must start with a letter or '_', e.g. import \"my-block.oom\" as my_block");
             imp.alias              = alias_tok.text;
             imp.alias_span         = alias_tok.span;
             imp.has_explicit_alias = true;
@@ -158,21 +193,29 @@ private:
             if (!is_valid_oom_ident(stem)) {
                 error(path_tok.span,
                       "Imported file '" + imp.path + "' stem '" + stem +
-                      "' is not a valid .oom identifier; specify 'as <alias>' explicitly");
+                      "' is not a valid .oom identifier; specify 'as <alias>' explicitly",
+                      "E013",
+                      "cannot derive a valid operator identifier from filename",
+                      "add an explicit alias, e.g. `import \"" + imp.path + "\" as my_block`");
             }
         }
 
         if (match(TokenKind::KwMapping)) {
             imp.has_mapping = true;
-            expect(TokenKind::LBrace, "Expected '{' after 'mapping'");
+            expect(TokenKind::LBrace, "Expected '{' after 'mapping'", "E013",
+                   "example: mapping { \"old.weight\": \"new.weight\" }");
             while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
-                Token from_tok = expect(TokenKind::StringLit, "Expected source weight name string in mapping");
-                expect(TokenKind::Colon, "Expected ':' between source and target weight names in mapping");
-                Token to_tok   = expect(TokenKind::StringLit, "Expected target weight name string in mapping");
+                Token from_tok = expect(TokenKind::StringLit, "Expected source weight name string in mapping", "E013",
+                                        "mapping keys must be quoted weight names, e.g. \"ffn_gate.weight\": \"blk.{l}.gate.weight\"");
+                expect(TokenKind::Colon, "Expected ':' between source and target weight names in mapping", "E013",
+                       "separate source and target weight names with ':'");
+                Token to_tok   = expect(TokenKind::StringLit, "Expected target weight name string in mapping", "E013",
+                                        "mapping values must be quoted weight names");
                 imp.mapping.push_back({from_tok.text, from_tok.span, to_tok.text, to_tok.span});
                 if (!match(TokenKind::Comma)) break;
             }
-            Token rb = expect(TokenKind::RBrace, "Expected '}' to close mapping block");
+            Token rb = expect(TokenKind::RBrace, "Expected '}' to close mapping block", "E013",
+                              "add closing '}' after mapping entries");
             end      = rb.span;
         }
 
@@ -182,6 +225,7 @@ private:
         imp.span = merge_span(start, end);
         mod.imports.push_back(std::move(imp));
     }
+
     const Token& peek(size_t offset = 0) const {
         size_t idx = std::min(pos_ + offset, toks_.size() - 1);
         return toks_[idx];
@@ -205,15 +249,36 @@ private:
         return false;
     }
 
-    Token expect(TokenKind k, const std::string& msg) {
+    Token expect(TokenKind k, const std::string& msg,
+                 const std::string& code = "E010",
+                 const std::string& hint = "") {
         if (check(k)) return advance();
-        error(peek().span, msg + " (found '" + peek().text + "')");
+        std::string resolved_hint = hint;
+        if (resolved_hint.empty()) {
+            if (k == TokenKind::Semi) {
+                resolved_hint = "add ';' at the end of this statement";
+            } else if (k == TokenKind::RParen) {
+                resolved_hint = "check for a missing ')' or an extra comma/token inside parentheses";
+            } else if (k == TokenKind::RBrace) {
+                resolved_hint = "check for an unclosed '{' block";
+            } else if (k == TokenKind::RBracket) {
+                resolved_hint = "add closing ']' after the dimension or index list";
+            }
+        }
+        error(peek().span,
+              msg + " (found " + describe_token(peek()) + ")",
+              code,
+              std::string("expected ") + token_kind_name(k) + ", found " + describe_token(peek()),
+              resolved_hint);
         return Token{TokenKind::Invalid, "", peek().span};
     }
 
-    void error(const SourceSpan& sp, const std::string& msg) {
+    void error(const SourceSpan& sp, const std::string& msg,
+               const std::string& code = "E010",
+               const std::string& detail = "",
+               const std::string& hint = "") {
         has_error_ = true;
-        diags_.push_back({Diagnostic::Severity::Error, sp, msg});
+        diags_.push_back({Diagnostic::Severity::Error, sp, msg, code, detail, hint});
     }
 
     void sync_stmt() {
@@ -224,59 +289,81 @@ private:
     }
 
     void parse_top_fn(OomModule& mod) {
-        SourceSpan fn_start = expect(TokenKind::KwFn, "Expected 'fn'").span;
-        Token fn_name = expect(TokenKind::Ident, "Expected function name ('arch' or 'forward')");
+        SourceSpan fn_start = expect(TokenKind::KwFn, "Expected 'fn'", "E011").span;
+        Token fn_name = expect(TokenKind::Ident, "Expected function name ('arch', 'forward', or 'train')", "E011",
+                               "valid top-level functions are 'fn arch', 'fn forward', and optional 'fn train'");
 
         if (fn_name.text == "arch") {
             if (mod.arch_fn.present) {
-                error(fn_name.span, "Duplicate 'fn arch' definition");
+                error(fn_name.span, "Duplicate 'fn arch' definition", "E012",
+                      "second 'fn arch' declared here",
+                      "keep only one 'fn arch(cfg: Config) -> Arch' per .oom file");
             }
             mod.arch_fn.present   = true;
             mod.arch_fn.name_span = fn_name.span;
-            expect(TokenKind::LParen, "Expected '(' after 'fn arch'");
+            expect(TokenKind::LParen, "Expected '(' after 'fn arch'", "E016",
+                   "example: fn arch(cfg: Config) -> Arch { ... }");
             if (!check(TokenKind::RParen)) {
-                Token p = expect(TokenKind::Ident, "Expected config parameter name in 'fn arch'");
+                Token p = expect(TokenKind::Ident, "Expected config parameter name in 'fn arch'", "E016",
+                                 "example: fn arch(cfg: Config) -> Arch");
                 mod.arch_fn.cfg_param      = p.text;
                 mod.arch_fn.cfg_param_span = p.span;
                 if (match(TokenKind::Colon)) {
-                    Token ty = expect(TokenKind::Ident, "Expected 'Config' type annotation");
-                    if (ty.text != "Config") {
-                        error(ty.span, "Expected parameter type 'Config' in 'fn arch', got '" + ty.text + "'");
+                    Token ty = expect(TokenKind::Ident, "Expected 'Config' type annotation", "E016",
+                                      "the parameter of 'fn arch' must have type 'Config'");
+                    if (ty.kind == TokenKind::Ident && ty.text != "Config") {
+                        error(ty.span,
+                              "Expected parameter type 'Config' in 'fn arch', got '" + ty.text + "'",
+                              "E016",
+                              "expected 'Config'",
+                              "change parameter annotation to '" + p.text + ": Config'");
                     }
                 }
             }
-            expect(TokenKind::RParen, "Expected ')' after 'fn arch' parameters");
+            expect(TokenKind::RParen, "Expected ')' after 'fn arch' parameters", "E016");
             if (match(TokenKind::Arrow)) {
-                Token ret = expect(TokenKind::Ident, "Expected return type 'Arch'");
-                if (ret.text != "Arch") {
-                    error(ret.span, "Expected return type 'Arch' for 'fn arch', got '" + ret.text + "'");
+                Token ret = expect(TokenKind::Ident, "Expected return type 'Arch'", "E016",
+                                   "use '-> Arch' as the return type of 'fn arch'");
+                if (ret.kind == TokenKind::Ident && ret.text != "Arch") {
+                    error(ret.span,
+                          "Expected return type 'Arch' for 'fn arch', got '" + ret.text + "'",
+                          "E016",
+                          "expected 'Arch'",
+                          "change the return type to '-> Arch'");
                 }
             }
-            expect(TokenKind::LBrace, "Expected '{' to start 'fn arch' body");
+            expect(TokenKind::LBrace, "Expected '{' to start 'fn arch' body", "E010");
             while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
                 if (auto st = parse_arch_stmt()) {
                     mod.arch_fn.body.push_back(std::move(st));
                 }
             }
-            Token rb = expect(TokenKind::RBrace, "Expected '}' to close 'fn arch'");
+            Token rb = expect(TokenKind::RBrace, "Expected '}' to close 'fn arch'", "E010");
             mod.arch_fn.span = merge_span(fn_start, rb.span);
             return;
         }
 
         if (fn_name.text == "forward") {
             if (mod.forward_fn.present) {
-                error(fn_name.span, "Duplicate 'fn forward' definition");
+                error(fn_name.span, "Duplicate 'fn forward' definition", "E012",
+                      "second 'fn forward' declared here",
+                      "keep only one 'fn forward(a: Arch, ...) -> dtype[dims...]' per .oom file");
             }
             mod.forward_fn.present   = true;
             mod.forward_fn.name_span = fn_name.span;
-            expect(TokenKind::LParen, "Expected '(' after 'fn forward'");
+            expect(TokenKind::LParen, "Expected '(' after 'fn forward'", "E016",
+                   "example: fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim]");
             if (!check(TokenKind::RParen)) {
                 do {
+                    if (check(TokenKind::RParen)) break;
                     ForwardParam fp;
-                    Token pn = expect(TokenKind::Ident, "Expected parameter name in 'fn forward'");
+                    Token pn = expect(TokenKind::Ident, "Expected parameter name in 'fn forward'", "E016");
                     fp.name      = pn.text;
                     fp.name_span = pn.span;
-                    expect(TokenKind::Colon, "Expected ':' and strong type annotation on 'fn forward' parameter '" + pn.text + "'");
+                    expect(TokenKind::Colon,
+                           "Expected ':' and strong type annotation on 'fn forward' parameter '" + pn.text + "'",
+                           "E016",
+                           "annotate every 'fn forward' parameter with ': Arch' or ': dtype[dims...]'");
                     if (check(TokenKind::Ident) && peek().text == "Arch") {
                         Token at = advance();
                         fp.is_arch = true;
@@ -293,7 +380,7 @@ private:
                     mod.forward_fn.params.push_back(std::move(fp));
                 } while (match(TokenKind::Comma));
             }
-            expect(TokenKind::RParen, "Expected ')' after 'fn forward' parameters");
+            expect(TokenKind::RParen, "Expected ')' after 'fn forward' parameters", "E016");
             if (match(TokenKind::Arrow)) {
                 TensorTypeNode rt;
                 if (parse_tensor_type(rt)) {
@@ -301,21 +388,102 @@ private:
                     mod.forward_fn.has_return_type = true;
                 }
             } else {
-                error(peek().span, "'fn forward' must specify an explicit output tensor type (`-> dtype[dims...]`)");
+                error(peek().span,
+                      "'fn forward' must specify an explicit output tensor type (`-> dtype[dims...]`)",
+                      "E016",
+                      "missing return type annotation",
+                      "add '-> f32[B, a.out_dim]' (or appropriate dtype/shape) before '{'");
             }
-            expect(TokenKind::LBrace, "Expected '{' to start 'fn forward' body");
+            expect(TokenKind::LBrace, "Expected '{' to start 'fn forward' body", "E010");
             while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
                 if (auto st = parse_fwd_stmt()) {
                     mod.forward_fn.body.push_back(std::move(st));
                 }
             }
-            Token rb = expect(TokenKind::RBrace, "Expected '}' to close 'fn forward'");
+            Token rb = expect(TokenKind::RBrace, "Expected '}' to close 'fn forward'", "E010");
             mod.forward_fn.span = merge_span(fn_start, rb.span);
             return;
         }
 
-        error(fn_name.span, "Only 'fn arch' and 'fn forward' are permitted at top level (found 'fn " + fn_name.text + "')");
-        // Skip function body
+        if (fn_name.text == "train") {
+            if (mod.train_fn.present) {
+                error(fn_name.span, "Duplicate 'fn train' definition", "E012",
+                      "second 'fn train' declared here",
+                      "keep only one 'fn train(a: Arch, cfg: Config) -> TrainSpec' per .oom file");
+            }
+            mod.train_fn.present   = true;
+            mod.train_fn.name_span = fn_name.span;
+            expect(TokenKind::LParen, "Expected '(' after 'fn train'", "E016",
+                   "example: fn train(a: Arch, cfg: Config) -> TrainSpec { ... }");
+            if (!check(TokenKind::RParen)) {
+                do {
+                    if (check(TokenKind::RParen)) break;
+                    TrainParam tp;
+                    Token pn = expect(TokenKind::Ident, "Expected parameter name in 'fn train'", "E016");
+                    tp.name      = pn.text;
+                    tp.name_span = pn.span;
+                    expect(TokenKind::Colon,
+                           "Expected ':' and type annotation ('Arch' or 'Config') on 'fn train' parameter '" + pn.text + "'",
+                           "E016",
+                           "example: fn train(a: Arch, cfg: Config) -> TrainSpec");
+                    Token ty = expect(TokenKind::Ident, "Expected parameter type 'Arch' or 'Config' in 'fn train'", "E016",
+                                      "valid parameter types for 'fn train' are 'Arch' and 'Config'");
+                    tp.type_name = ty.text;
+                    tp.type_span = ty.span;
+                    if (ty.text == "Arch") {
+                        tp.is_arch = true;
+                    } else if (ty.text == "Config") {
+                        tp.is_config = true;
+                    } else if (ty.kind == TokenKind::Ident) {
+                        error(ty.span,
+                              "Invalid parameter type '" + ty.text + "' in 'fn train' (expected 'Arch' or 'Config')",
+                              "E050",
+                              "unsupported parameter type",
+                              "use 'a: Arch' and/or 'cfg: Config': fn train(a: Arch, cfg: Config) -> TrainSpec");
+                    }
+                    tp.span = merge_span(pn.span, ty.span);
+                    mod.train_fn.params.push_back(std::move(tp));
+                } while (match(TokenKind::Comma));
+            }
+            expect(TokenKind::RParen, "Expected ')' after 'fn train' parameters", "E016");
+            if (match(TokenKind::Arrow)) {
+                Token ret = expect(TokenKind::Ident, "Expected return type 'TrainSpec' for 'fn train'", "E050",
+                                   "use '-> TrainSpec' as the return type of 'fn train'");
+                mod.train_fn.has_return_type  = true;
+                mod.train_fn.return_type_name = ret.text;
+                mod.train_fn.return_type_span = ret.span;
+                if (ret.kind == TokenKind::Ident && ret.text != "TrainSpec") {
+                    error(ret.span,
+                          "Expected return type 'TrainSpec' for 'fn train', got '" + ret.text + "'",
+                          "E050",
+                          "expected 'TrainSpec'",
+                          "change the return type to '-> TrainSpec'");
+                }
+            } else {
+                error(peek().span,
+                      "'fn train' must specify return type '-> TrainSpec'",
+                      "E050",
+                      "missing return type annotation",
+                      "add '-> TrainSpec' before '{', e.g. fn train(a: Arch, cfg: Config) -> TrainSpec { ... }");
+            }
+            expect(TokenKind::LBrace, "Expected '{' to start 'fn train' body", "E010");
+            while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
+                if (auto st = parse_fwd_stmt()) {
+                    mod.train_fn.body.push_back(std::move(st));
+                }
+            }
+            Token rb = expect(TokenKind::RBrace, "Expected '}' to close 'fn train'", "E010");
+            mod.train_fn.span = merge_span(fn_start, rb.span);
+            return;
+        }
+
+        error(fn_name.span,
+              "Only 'fn arch', 'fn forward', and optional 'fn train' are permitted at top level (found 'fn " +
+                  fn_name.text + "')",
+              "E011",
+              "unknown top-level function name",
+              "rename to 'fn arch', 'fn forward', or 'fn train', or extract reusable sub-graphs into an imported .oom file");
+        // Skip function body cleanly for recovery
         while (!check(TokenKind::LBrace) && !check(TokenKind::Eof)) advance();
         if (match(TokenKind::LBrace)) {
             int depth = 1;
@@ -335,7 +503,7 @@ private:
             out.span        = u.span;
             if (match(TokenKind::LParen)) {
                 out.default_expr = parse_expr();
-                Token rp = expect(TokenKind::RParen, "Expected ')' after wildcard default dimension");
+                Token rp = expect(TokenKind::RParen, "Expected ')' after wildcard default dimension", "E010");
                 out.span = merge_span(u.span, rp.span);
             }
             return true;
@@ -347,39 +515,66 @@ private:
     }
 
     bool parse_tensor_type(TensorTypeNode& out) {
-        Token dt = expect(TokenKind::Ident, "Expected tensor element dtype (e.g. f32, f16, bf16, i32)");
+        Token dt = expect(TokenKind::Ident, "Expected tensor element dtype (e.g. f32, f16, bf16, i32)", "E014",
+                          "valid tensor dtypes are: f32, f16, bf16, i32, i64, q8_0, q4_0, q4_1, q5_0, q4_k, q6_k, iq4_xs");
         auto parsed_dt = parse_oom_dtype(dt.text);
         if (!parsed_dt.has_value()) {
-            error(dt.span, "Unknown tensor dtype '" + dt.text + "' (expected f32/f16/bf16/i32/i64/q8_0/q4_0/q4_k/q6_k)");
+            std::string hint = "use a valid dtype such as f32, f16, bf16, i32, i64, q8_0, q4_0, q4_k, or q6_k";
+            if (dt.text == "float" || dt.text == "float32" || dt.text == "fp32") {
+                hint = "use 'f32' instead of '" + dt.text + "' (e.g. f32[B, D])";
+            } else if (dt.text == "float16" || dt.text == "fp16" || dt.text == "half") {
+                hint = "use 'f16' instead of '" + dt.text + "'";
+            } else if (dt.text == "int" || dt.text == "int32") {
+                hint = "use 'i32' instead of '" + dt.text + "' (e.g. i32[B, L])";
+            } else if (dt.text == "Tensor") {
+                hint = ".oom writes tensor types directly as 'dtype[dims...]', e.g. 'f32[B, L, a.n_embd]'";
+            }
+            error(dt.span,
+                  "Unknown tensor dtype '" + dt.text + "' (expected f32/f16/bf16/i32/i64/q8_0/q4_0/q4_k/q6_k)",
+                  "E014",
+                  "invalid dtype",
+                  hint);
             out.dtype = DType::F32;
         } else {
             out.dtype = *parsed_dt;
         }
         out.dtype_text = dt.text;
-        expect(TokenKind::LBracket, "Expected '[' for tensor shape dimensions after dtype '" + dt.text + "'");
+        expect(TokenKind::LBracket, "Expected '[' for tensor shape dimensions after dtype '" + dt.text + "'", "E010",
+               "specify tensor shape in brackets, e.g. " + dt.text + "[B, L, D]");
         if (!check(TokenKind::RBracket)) {
             do {
+                if (check(TokenKind::RBracket)) break;
                 DimExpr de;
                 if (parse_dim_expr(de)) {
                     out.dims.push_back(std::move(de));
                 }
             } while (match(TokenKind::Comma));
         }
-        Token rb = expect(TokenKind::RBracket, "Expected ']' to close tensor shape");
+        Token rb = expect(TokenKind::RBracket, "Expected ']' to close tensor shape", "E010");
         out.span = merge_span(dt.span, rb.span);
+        if (out.dims.empty()) {
+            error(out.span,
+                  "Tensor type '" + dt.text + "[]' must specify at least one dimension",
+                  "E014",
+                  "empty shape list",
+                  "provide one or more dimensions (or '_' wildcard), e.g. " + dt.text + "[B, D]");
+        }
         return !out.dims.empty();
     }
 
     WeightDecl parse_weight_decl() {
         WeightDecl wd;
-        SourceSpan start = expect(TokenKind::KwWeight, "Expected 'weight'").span;
-        Token nm = expect(TokenKind::Ident, "Expected weight identifier");
+        SourceSpan start = expect(TokenKind::KwWeight, "Expected 'weight'", "E010").span;
+        Token nm = expect(TokenKind::Ident, "Expected weight identifier", "E010",
+                          "example: weight w1(\"fc1.weight\"): f32[in_dim, hidden1];");
         wd.name      = nm.text;
         wd.name_span = nm.span;
-        expect(TokenKind::LParen, "Expected '(' with tensor name expression after weight '" + wd.name + "'");
+        expect(TokenKind::LParen, "Expected '(' with tensor name expression after weight '" + wd.name + "'", "E010",
+               "pass the checkpoint tensor name in parentheses, e.g. weight " + wd.name + "(\"fc1.weight\"): f32[...];");
         wd.tensor_name_expr = parse_expr();
-        expect(TokenKind::RParen, "Expected ')' after tensor name");
-        expect(TokenKind::Colon, "Expected ':' and tensor type after weight '" + wd.name + "'");
+        expect(TokenKind::RParen, "Expected ')' after tensor name", "E010");
+        expect(TokenKind::Colon, "Expected ':' and tensor type after weight '" + wd.name + "'", "E010",
+               "example: weight " + wd.name + "(\"...\"): f32[in_dim, out_dim];");
         parse_tensor_type(wd.type);
 
         while (true) {
@@ -388,41 +583,50 @@ private:
             } else if (match(TokenKind::KwFrozen)) {
                 wd.is_frozen = true;
             } else if (match(TokenKind::KwFallback)) {
-                expect(TokenKind::LParen, "Expected '(' after 'fallback'");
-                Token fb = expect(TokenKind::Ident, "Expected fallback weight identifier");
+                expect(TokenKind::LParen, "Expected '(' after 'fallback'", "E010",
+                       "example: fallback(token_embd)");
+                Token fb = expect(TokenKind::Ident, "Expected fallback weight identifier", "E010",
+                                  "pass the identifier of another weight declared in 'fn arch'");
                 wd.fallback_weight = fb.text;
                 wd.fallback_span   = fb.span;
-                expect(TokenKind::RParen, "Expected ')' after fallback weight");
+                expect(TokenKind::RParen, "Expected ')' after fallback weight", "E010");
             } else if (match(TokenKind::KwInit)) {
-                expect(TokenKind::LParen, "Expected '(' after 'init'");
-                Token in = expect(TokenKind::Ident, "Expected initializer name (he_normal|xavier_uniform|zeros|ones|normal)");
+                expect(TokenKind::LParen, "Expected '(' after 'init'", "E015",
+                       "example: init(he_normal)");
+                Token in = expect(TokenKind::Ident,
+                                  "Expected initializer name (he_normal|xavier_uniform|zeros|ones|normal)", "E015");
                 wd.has_init = true;
                 if (in.text == "zeros")               wd.init_type = InitType::Zeros;
                 else if (in.text == "ones")           wd.init_type = InitType::Ones;
                 else if (in.text == "he_normal")      wd.init_type = InitType::HeNormal;
                 else if (in.text == "xavier_uniform") wd.init_type = InitType::XavierUniform;
                 else if (in.text == "normal")         wd.init_type = InitType::Normal;
-                else error(in.span, "Unknown initializer '" + in.text + "'");
-                expect(TokenKind::RParen, "Expected ')' after initializer");
+                else error(in.span,
+                           "Unknown weight initializer '" + in.text + "'",
+                           "E015",
+                           "unrecognized initializer",
+                           "use one of: he_normal, xavier_uniform, zeros, ones, normal");
+                expect(TokenKind::RParen, "Expected ')' after initializer", "E015");
             } else {
                 break;
             }
         }
-        Token sm = expect(TokenKind::Semi, "Expected ';' after weight declaration");
+        Token sm = expect(TokenKind::Semi, "Expected ';' after weight declaration", "E010");
         wd.span = merge_span(start, sm.span);
         return wd;
     }
 
     PrefixDecl parse_prefix_decl() {
         PrefixDecl pd;
-        SourceSpan start = expect(TokenKind::KwPrefix, "Expected 'prefix'").span;
-        Token nm = expect(TokenKind::Ident, "Expected prefix identifier");
+        SourceSpan start = expect(TokenKind::KwPrefix, "Expected 'prefix'", "E010").span;
+        Token nm = expect(TokenKind::Ident, "Expected prefix identifier", "E010",
+                          "example: prefix mlp(\"mlp.\");");
         pd.name      = nm.text;
         pd.name_span = nm.span;
-        expect(TokenKind::LParen, "Expected '(' after prefix identifier");
+        expect(TokenKind::LParen, "Expected '(' after prefix identifier", "E010");
         pd.prefix_expr = parse_expr();
-        expect(TokenKind::RParen, "Expected ')' after prefix string");
-        Token sm = expect(TokenKind::Semi, "Expected ';' after prefix declaration");
+        expect(TokenKind::RParen, "Expected ')' after prefix string", "E010");
+        Token sm = expect(TokenKind::Semi, "Expected ';' after prefix declaration", "E010");
         pd.span = merge_span(start, sm.span);
         return pd;
     }
@@ -449,31 +653,44 @@ private:
             auto st = std::make_shared<Stmt>();
             st->kind = Stmt::Kind::Cache;
             SourceSpan start = advance().span;
-            Token nm = expect(TokenKind::Ident, "Expected cache identifier");
+            Token nm = expect(TokenKind::Ident, "Expected cache identifier", "E010",
+                              "example: cache k_cache: Append<f16>[0, kv_dim];");
             st->cache_decl.name      = nm.text;
             st->cache_decl.name_span = nm.span;
-            expect(TokenKind::Colon, "Expected ':' after cache name");
-            Token mode_tok = expect(TokenKind::Ident, "Expected cache mode ('Append', 'Ring', or 'Set')");
+            expect(TokenKind::Colon, "Expected ':' after cache name", "E010");
+            Token mode_tok = expect(TokenKind::Ident, "Expected cache mode ('Append', 'Ring', or 'Set')", "E015",
+                                    "valid cache modes are Append (KV cache), Ring (sliding window), or Set (SSM state)");
             if (mode_tok.text == "Append")      st->cache_decl.mode = CacheMode::Append;
             else if (mode_tok.text == "Ring")   st->cache_decl.mode = CacheMode::Ring;
             else if (mode_tok.text == "Set")    st->cache_decl.mode = CacheMode::Set;
-            else error(mode_tok.span, "Unknown cache mode '" + mode_tok.text + "' (expected Append, Ring, or Set)");
+            else if (mode_tok.kind == TokenKind::Ident) {
+                error(mode_tok.span,
+                      "Unknown cache mode '" + mode_tok.text + "' (expected Append, Ring, or Set)",
+                      "E015",
+                      "invalid cache mode",
+                      "use Append<f16>[0, dim], Ring<f16>[window, dim], or Set<f32>[1, dim]");
+            }
 
-            expect(TokenKind::Lt, "Expected '<dtype>' after cache mode");
-            Token dt_tok = expect(TokenKind::Ident, "Expected cache dtype");
+            expect(TokenKind::Lt, "Expected '<dtype>' after cache mode", "E010",
+                   "example: Append<f16>[0, kv_dim]");
+            Token dt_tok = expect(TokenKind::Ident, "Expected cache dtype", "E014");
             auto dt = parse_oom_dtype(dt_tok.text);
             if (!dt.has_value()) {
-                error(dt_tok.span, "Unknown cache dtype '" + dt_tok.text + "'");
+                error(dt_tok.span,
+                      "Unknown cache dtype '" + dt_tok.text + "'",
+                      "E014",
+                      "invalid cache dtype",
+                      "use f16, bf16, f32, or i32 inside '<...>'");
             } else {
                 st->cache_decl.dtype = *dt;
             }
-            expect(TokenKind::Gt, "Expected '>' after cache dtype");
-            expect(TokenKind::LBracket, "Expected '[length, feature_dim]' for cache declaration");
+            expect(TokenKind::Gt, "Expected '>' after cache dtype", "E010");
+            expect(TokenKind::LBracket, "Expected '[length, feature_dim]' for cache declaration", "E010");
             st->cache_decl.len_expr = parse_expr();
-            expect(TokenKind::Comma, "Expected ',' between cache length and feature_dim");
+            expect(TokenKind::Comma, "Expected ',' between cache length and feature_dim", "E010");
             parse_dim_expr(st->cache_decl.dim_expr);
-            expect(TokenKind::RBracket, "Expected ']' after cache shape");
-            Token sm = expect(TokenKind::Semi, "Expected ';' after cache declaration");
+            expect(TokenKind::RBracket, "Expected ']' after cache shape", "E010");
+            Token sm = expect(TokenKind::Semi, "Expected ';' after cache declaration", "E010");
             st->cache_decl.span = merge_span(start, sm.span);
             st->span            = st->cache_decl.span;
             return st;
@@ -482,70 +699,86 @@ private:
             auto st = std::make_shared<Stmt>();
             st->kind = Stmt::Kind::Layer;
             SourceSpan start = advance().span;
-            Token nm = expect(TokenKind::Ident, "Expected layer group identifier");
+            Token nm = expect(TokenKind::Ident, "Expected layer group identifier", "E010",
+                              "example: layer blk[n_layer](\"blk.{l}.\") { ... }");
             st->layer_decl.name      = nm.text;
             st->layer_decl.name_span = nm.span;
-            expect(TokenKind::LBracket, "Expected '[count]' after layer identifier");
+            expect(TokenKind::LBracket, "Expected '[count]' after layer identifier", "E010");
             st->layer_decl.count_expr = parse_expr();
-            expect(TokenKind::RBracket, "Expected ']' after layer count");
-            expect(TokenKind::LParen, "Expected '(prefix_pattern)' after layer count");
+            expect(TokenKind::RBracket, "Expected ']' after layer count", "E010");
+            expect(TokenKind::LParen, "Expected '(prefix_pattern)' after layer count", "E010",
+                   "pass the weight prefix template, e.g. (\"blk.{l}.\")");
             st->layer_decl.prefix_expr = parse_expr();
-            expect(TokenKind::RParen, "Expected ')' after layer prefix pattern");
-            expect(TokenKind::LBrace, "Expected '{' for layer block body");
+            expect(TokenKind::RParen, "Expected ')' after layer prefix pattern", "E010");
+            expect(TokenKind::LBrace, "Expected '{' for layer block body", "E010");
             while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
                 if (check(TokenKind::KwWeight)) {
                     st->layer_decl.weights.push_back(parse_weight_decl());
                 } else if (check(TokenKind::KwPrefix)) {
                     st->layer_decl.prefixes.push_back(parse_prefix_decl());
                 } else {
-                    error(peek().span, "Expected 'weight' or 'prefix' inside layer block");
+                    error(peek().span,
+                          "Expected 'weight' or 'prefix' inside layer block, got " + describe_token(peek()),
+                          "E010",
+                          "only 'weight' and 'prefix' are allowed inside 'layer'",
+                          "move 'let' or 'cache' declarations outside the 'layer { ... }' block");
                     sync_stmt();
                 }
             }
-            Token rb = expect(TokenKind::RBrace, "Expected '}' to close layer block");
+            Token rb = expect(TokenKind::RBrace, "Expected '}' to close layer block", "E010");
             st->layer_decl.span = merge_span(start, rb.span);
             st->span            = st->layer_decl.span;
             return st;
         }
-        error(peek().span, "Unexpected token '" + peek().text + "' inside 'fn arch'");
+        error(peek().span,
+              "Unexpected token " + describe_token(peek()) + " inside 'fn arch'",
+              "E010",
+              "invalid statement in 'fn arch'",
+              "allowed statements in 'fn arch' are: let, weight, prefix, cache, and layer");
         sync_stmt();
         return nullptr;
     }
 
     StmtPtr parse_let_stmt() {
         auto st = std::make_shared<Stmt>();
-        SourceSpan start = expect(TokenKind::KwLet, "Expected 'let'").span;
+        SourceSpan start = expect(TokenKind::KwLet, "Expected 'let'", "E010").span;
 
         // Multi-output tuple destructuring: let (a, b, ...) = expr;
         if (match(TokenKind::LParen)) {
             st->kind = Stmt::Kind::TupleLet;
             do {
-                Token tn = expect(TokenKind::Ident, "Expected identifier in tuple binding");
+                Token tn = expect(TokenKind::Ident, "Expected identifier in tuple binding", "E010");
                 st->tuple_names.push_back(tn.text);
                 st->tuple_spans.push_back(tn.span);
             } while (match(TokenKind::Comma));
-            expect(TokenKind::RParen, "Expected ')' in tuple binding");
-            expect(TokenKind::Eq, "Expected '=' in tuple binding");
+            expect(TokenKind::RParen, "Expected ')' in tuple binding", "E010");
+            expect(TokenKind::Eq, "Expected '=' in tuple binding", "E010");
             st->expr = parse_expr();
-            Token sm = expect(TokenKind::Semi, "Expected ';' after tuple let statement");
+            Token sm = expect(TokenKind::Semi, "Expected ';' after tuple let statement", "E010");
             st->span = merge_span(start, sm.span);
             return st;
         }
 
         st->kind   = Stmt::Kind::Let;
         st->is_mut = match(TokenKind::KwMut);
-        Token nm   = expect(TokenKind::Ident, "Expected variable name after 'let'");
+        Token nm   = expect(TokenKind::Ident, "Expected variable name after 'let'", "E010");
         st->name      = nm.text;
         st->name_span = nm.span;
         if (match(TokenKind::Colon)) {
-            TensorTypeNode tt;
-            if (parse_tensor_type(tt)) {
-                st->type_ann = std::move(tt);
+            if (check(TokenKind::Ident) && is_scalar_or_spec_type_name(peek().text) && !check(TokenKind::LBracket, 1)) {
+                Token ty = advance();
+                st->scalar_type_ann  = ty.text;
+                st->scalar_type_span = ty.span;
+            } else {
+                TensorTypeNode tt;
+                if (parse_tensor_type(tt)) {
+                    st->type_ann = std::move(tt);
+                }
             }
         }
-        expect(TokenKind::Eq, "Expected '=' in let binding");
+        expect(TokenKind::Eq, "Expected '=' in let binding", "E010");
         st->expr = parse_expr();
-        Token sm = expect(TokenKind::Semi, "Expected ';' after let statement");
+        Token sm = expect(TokenKind::Semi, "Expected ';' after let statement", "E010");
         st->span = merge_span(start, sm.span);
         return st;
     }
@@ -558,7 +791,7 @@ private:
             st->kind = Stmt::Kind::Return;
             SourceSpan start = advance().span;
             st->expr = parse_expr();
-            Token sm = expect(TokenKind::Semi, "Expected ';' after return expression");
+            Token sm = expect(TokenKind::Semi, "Expected ';' after return expression", "E010");
             st->span = merge_span(start, sm.span);
             return st;
         }
@@ -567,24 +800,39 @@ private:
             auto st = std::make_shared<Stmt>();
             st->kind = Stmt::Kind::For;
             SourceSpan start = advance().span;
-            Token var = expect(TokenKind::Ident, "Expected loop variable after 'for'");
+            Token var = expect(TokenKind::Ident, "Expected loop variable after 'for'", "E010",
+                               "example: for l in 0..a.n_layer { ... }");
             st->name      = var.text;
             st->name_span = var.span;
-            expect(TokenKind::KwIn, "Expected 'in' after loop variable");
+            expect(TokenKind::KwIn, "Expected 'in' after loop variable", "E010",
+                   "example: for l in 0..a.n_layer { ... }");
             st->range_start = parse_expr();
-            expect(TokenKind::DotDot, "Expected '..' range operator in for loop");
+            expect(TokenKind::DotDot, "Expected '..' range operator in for loop", "E010",
+                   "use half-open range 'start..end', e.g. 0..a.n_layer");
             st->range_end = parse_expr();
-            expect(TokenKind::LBrace, "Expected '{' to open for loop body");
+            expect(TokenKind::LBrace, "Expected '{' to open for loop body", "E010");
             while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
                 if (auto sub = parse_fwd_stmt()) st->body.push_back(std::move(sub));
             }
-            Token rb = expect(TokenKind::RBrace, "Expected '}' to close for loop");
+            Token rb = expect(TokenKind::RBrace, "Expected '}' to close for loop", "E010");
             st->span = merge_span(start, rb.span);
             return st;
         }
 
         if (check(TokenKind::KwIf)) {
             return parse_if_stmt();
+        }
+
+        if (check(TokenKind::KwWeight) || check(TokenKind::KwCache) ||
+            check(TokenKind::KwLayer) || check(TokenKind::KwPrefix)) {
+            Token kw = peek();
+            error(kw.span,
+                  "Declaration '" + kw.text + "' is only allowed inside 'fn arch', not here",
+                  "E028",
+                  "arch-only declaration",
+                  "move this '" + kw.text + "' declaration into 'fn arch(cfg: Config) -> Arch'");
+            sync_stmt();
+            return nullptr;
         }
 
         // Assignment `x = expr;`
@@ -596,7 +844,7 @@ private:
             st->name_span = nm.span;
             advance(); // '='
             st->expr = parse_expr();
-            Token sm = expect(TokenKind::Semi, "Expected ';' after assignment");
+            Token sm = expect(TokenKind::Semi, "Expected ';' after assignment", "E010");
             st->span = merge_span(nm.span, sm.span);
             return st;
         }
@@ -606,7 +854,7 @@ private:
         st->kind = Stmt::Kind::ExprStmt;
         SourceSpan start = peek().span;
         st->expr = parse_expr();
-        Token sm = expect(TokenKind::Semi, "Expected ';' after expression");
+        Token sm = expect(TokenKind::Semi, "Expected ';' after expression", "E010");
         st->span = merge_span(start, sm.span);
         return st;
     }
@@ -614,24 +862,24 @@ private:
     StmtPtr parse_if_stmt() {
         auto st = std::make_shared<Stmt>();
         st->kind = Stmt::Kind::If;
-        SourceSpan start = expect(TokenKind::KwIf, "Expected 'if'").span;
+        SourceSpan start = expect(TokenKind::KwIf, "Expected 'if'", "E010").span;
         st->expr = parse_expr();
-        expect(TokenKind::LBrace, "Expected '{' after if condition");
+        expect(TokenKind::LBrace, "Expected '{' after if condition", "E010");
         while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
             if (auto sub = parse_fwd_stmt()) st->body.push_back(std::move(sub));
         }
-        Token end_tok = expect(TokenKind::RBrace, "Expected '}' to close if block");
+        Token end_tok = expect(TokenKind::RBrace, "Expected '}' to close if block", "E010");
         if (match(TokenKind::KwElse)) {
             if (check(TokenKind::KwIf)) {
                 auto elif = parse_if_stmt();
                 end_tok.span = elif->span;
                 st->else_body.push_back(std::move(elif));
             } else {
-                expect(TokenKind::LBrace, "Expected '{' after 'else'");
+                expect(TokenKind::LBrace, "Expected '{' after 'else'", "E010");
                 while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
                     if (auto sub = parse_fwd_stmt()) st->else_body.push_back(std::move(sub));
                 }
-                end_tok = expect(TokenKind::RBrace, "Expected '}' to close else block");
+                end_tok = expect(TokenKind::RBrace, "Expected '}' to close else block", "E010");
             }
         }
         st->span = merge_span(start, end_tok.span);
@@ -664,7 +912,8 @@ private:
         ExprPtr c = parse_or();
         if (match(TokenKind::Question)) {
             ExprPtr t = parse_expr();
-            expect(TokenKind::Colon, "Expected ':' in ternary expression");
+            expect(TokenKind::Colon, "Expected ':' in ternary expression", "E010",
+                   "ternary syntax is 'cond ? then_expr : else_expr'");
             ExprPtr f = parse_ternary();
             auto node = std::make_shared<Expr>();
             node->kind = Expr::Kind::Ternary;
@@ -687,7 +936,7 @@ private:
             node->op   = op.kind;
             node->lhs  = std::move(lhs);
             node->rhs  = std::move(rhs);
-            node->span = merge_span(node->lhs->span, node->rhs->span);
+            node->span = (node->lhs && node->rhs) ? merge_span(node->lhs->span, node->rhs->span) : op.span;
             lhs = std::move(node);
         }
         return lhs;
@@ -703,7 +952,7 @@ private:
             node->op   = op.kind;
             node->lhs  = std::move(lhs);
             node->rhs  = std::move(rhs);
-            node->span = merge_span(node->lhs->span, node->rhs->span);
+            node->span = (node->lhs && node->rhs) ? merge_span(node->lhs->span, node->rhs->span) : op.span;
             lhs = std::move(node);
         }
         return lhs;
@@ -719,7 +968,7 @@ private:
             node->op   = op.kind;
             node->lhs  = std::move(lhs);
             node->rhs  = std::move(rhs);
-            node->span = merge_span(node->lhs->span, node->rhs->span);
+            node->span = (node->lhs && node->rhs) ? merge_span(node->lhs->span, node->rhs->span) : op.span;
             lhs = std::move(node);
         }
         return lhs;
@@ -735,7 +984,7 @@ private:
             node->op   = op.kind;
             node->lhs  = std::move(lhs);
             node->rhs  = std::move(rhs);
-            node->span = merge_span(node->lhs->span, node->rhs->span);
+            node->span = (node->lhs && node->rhs) ? merge_span(node->lhs->span, node->rhs->span) : op.span;
             lhs = std::move(node);
         }
         return lhs;
@@ -751,7 +1000,7 @@ private:
             node->op   = op.kind;
             node->lhs  = std::move(lhs);
             node->rhs  = std::move(rhs);
-            node->span = merge_span(node->lhs->span, node->rhs->span);
+            node->span = (node->lhs && node->rhs) ? merge_span(node->lhs->span, node->rhs->span) : op.span;
             lhs = std::move(node);
         }
         return lhs;
@@ -767,7 +1016,7 @@ private:
             node->op   = op.kind;
             node->lhs  = std::move(lhs);
             node->rhs  = std::move(rhs);
-            node->span = merge_span(node->lhs->span, node->rhs->span);
+            node->span = (node->lhs && node->rhs) ? merge_span(node->lhs->span, node->rhs->span) : op.span;
             lhs = std::move(node);
         }
         return lhs;
@@ -791,7 +1040,7 @@ private:
         ExprPtr cur = parse_primary();
         while (cur) {
             if (match(TokenKind::Dot)) {
-                Token field = expect(TokenKind::Ident, "Expected member name after '.'");
+                Token field = expect(TokenKind::Ident, "Expected member name after '.'", "E010");
                 auto node = std::make_shared<Expr>();
                 node->kind    = Expr::Kind::Member;
                 node->lhs     = std::move(cur);
@@ -800,7 +1049,7 @@ private:
                 cur = std::move(node);
             } else if (match(TokenKind::LBracket)) {
                 ExprPtr idx = parse_expr();
-                Token rb = expect(TokenKind::RBracket, "Expected ']' after index expression");
+                Token rb = expect(TokenKind::RBracket, "Expected ']' after index expression", "E010");
                 auto node = std::make_shared<Expr>();
                 node->kind = Expr::Kind::Index;
                 node->lhs  = std::move(cur);
@@ -818,6 +1067,7 @@ private:
                 }
                 if (!check(TokenKind::RParen)) {
                     do {
+                        if (check(TokenKind::RParen)) break; // allow trailing comma in multi-line calls
                         NamedArg arg;
                         if (check(TokenKind::Ident) && check(TokenKind::Eq, 1)) {
                             Token kn = advance();
@@ -831,7 +1081,7 @@ private:
                         node->args.push_back(std::move(arg));
                     } while (match(TokenKind::Comma));
                 }
-                Token rp = expect(TokenKind::RParen, "Expected ')' after call arguments");
+                Token rp = expect(TokenKind::RParen, "Expected ')' after call arguments", "E010");
                 node->span = merge_span(node->lhs->span, rp.span);
                 cur = std::move(node);
             } else {
@@ -888,7 +1138,7 @@ private:
         }
         if (match(TokenKind::LParen)) {
             ExprPtr inner = parse_expr();
-            expect(TokenKind::RParen, "Expected ')' after parenthesized expression");
+            expect(TokenKind::RParen, "Expected ')' after parenthesized expression", "E010");
             return inner;
         }
         if (match(TokenKind::LBracket)) {
@@ -897,15 +1147,20 @@ private:
             SourceSpan start = t.span;
             if (!check(TokenKind::RBracket)) {
                 do {
+                    if (check(TokenKind::RBracket)) break; // allow trailing comma
                     node->elements.push_back(parse_expr());
                 } while (match(TokenKind::Comma));
             }
-            Token rb = expect(TokenKind::RBracket, "Expected ']' after list literal");
+            Token rb = expect(TokenKind::RBracket, "Expected ']' after list literal", "E010");
             node->span = merge_span(start, rb.span);
             return node;
         }
 
-        error(t.span, "Unexpected token '" + t.text + "' in expression");
+        error(t.span,
+              "Unexpected token " + describe_token(t) + " where an expression was expected",
+              "E010",
+              "expected an expression",
+              "provide a variable, literal, parenthesized expression, or function call here");
         advance();
         return nullptr;
     }
@@ -937,6 +1192,15 @@ void unregister_virtual_oom_file(const std::string& virtual_path) {
     virtual_oom_files().erase(normalize_virtual_path(virtual_path));
 }
 
+ScopedVirtualOomOverlay::ScopedVirtualOomOverlay(const std::unordered_map<std::string, std::string>* files)
+    : prev_(g_scoped_virtual_overlay) {
+    g_scoped_virtual_overlay = files;
+}
+
+ScopedVirtualOomOverlay::~ScopedVirtualOomOverlay() {
+    g_scoped_virtual_overlay = prev_;
+}
+
 bool resolve_oom_import(const std::string& import_path,
                         const std::string& base_dir,
                         std::string&       out_source,
@@ -946,6 +1210,33 @@ bool resolve_oom_import(const std::string& import_path,
     if (import_path.empty()) return false;
 
     const fs::path raw_p(import_path);
+    const std::string norm_virt = normalize_virtual_path(import_path);
+
+    // 0. Session-scoped virtual file overlay (used by OomLspSession / Browser WASM VFS)
+    if (g_scoped_virtual_overlay && !g_scoped_virtual_overlay->empty()) {
+        std::vector<std::string> candidates;
+        if (!base_dir.empty()) {
+            std::string rel = normalize_virtual_path((fs::path(base_dir) / raw_p).lexically_normal().string());
+            candidates.push_back(rel);
+            candidates.push_back(strip_leading_slashes(rel));
+        }
+        candidates.push_back(norm_virt);
+        candidates.push_back(strip_leading_slashes(norm_virt));
+        if (!norm_virt.empty() && norm_virt.front() != '/') {
+            candidates.push_back("/" + norm_virt);
+            candidates.push_back("arch/" + norm_virt);
+        }
+        for (const auto& cand : candidates) {
+            auto it = g_scoped_virtual_overlay->find(cand);
+            if (it != g_scoped_virtual_overlay->end()) {
+                out_source      = it->second;
+                out_resolved_id = "vfs://" + strip_leading_slashes(cand);
+                if (out_disk_path) *out_disk_path = "vfs:///" + strip_leading_slashes(cand);
+                return true;
+            }
+        }
+    }
+
     // 1. Absolute path on disk
     if (raw_p.is_absolute()) {
         std::string src;
@@ -972,7 +1263,6 @@ bool resolve_oom_import(const std::string& import_path,
     }
 
     // 3. Embedded / test virtual .oom file registry
-    const std::string norm_virt = normalize_virtual_path(import_path);
     {
         std::lock_guard<std::mutex> lk(virtual_oom_mutex());
         auto it = virtual_oom_files().find(norm_virt);

@@ -21,25 +21,26 @@ std::string OomType::to_string() const {
     };
 
     switch (kind) {
-        case Kind::Unknown:  return "unknown";
-        case Kind::Error:    return "<error>";
-        case Kind::Int:      return "int";
-        case Kind::Float:    return "float";
-        case Kind::Bool:     return "bool";
-        case Kind::String:   return "string";
-        case Kind::IntList:  return "int[]";
-        case Kind::StrList:  return "string[]";
-        case Kind::Config:   return "Config";
-        case Kind::Arch:     return "Arch";
-        case Kind::LayerRef: return "Layer<" + ref_name + ">";
-        case Kind::Prefix:   return "prefix";
-        case Kind::Weight:   return "weight<" + oom_dtype_str(dtype) + fmt_dims(dims) + ">";
+        case Kind::Unknown:        return "unknown";
+        case Kind::Error:          return "<error>";
+        case Kind::Int:            return "int";
+        case Kind::Float:          return "float";
+        case Kind::Bool:           return "bool";
+        case Kind::String:         return "string";
+        case Kind::IntList:        return "int[]";
+        case Kind::FloatList:      return "float[]";
+        case Kind::StrList:        return "string[]";
+        case Kind::Config:         return "Config";
+        case Kind::Arch:           return "Arch";
+        case Kind::LayerRef:       return "Layer<" + ref_name + ">";
+        case Kind::Prefix:         return "prefix";
+        case Kind::Weight:         return "weight<" + oom_dtype_str(dtype) + fmt_dims(dims) + ">";
         case Kind::Cache: {
             std::string s = std::string(cache_mode_name(cache_mode)) + "<" + oom_dtype_str(dtype) + ">";
             s += fmt_dims(dims);
             return s;
         }
-        case Kind::Tensor:   return oom_dtype_str(dtype) + fmt_dims(dims);
+        case Kind::Tensor:         return oom_dtype_str(dtype) + fmt_dims(dims);
         case Kind::Tuple: {
             std::string s = "(";
             for (size_t i = 0; i < tuple_elems.size(); ++i) {
@@ -49,6 +50,10 @@ std::string OomType::to_string() const {
             s += ")";
             return s;
         }
+        case Kind::DatasetSpec:    return "DatasetSpec";
+        case Kind::OptimizerSpec:  return "OptimizerSpec";
+        case Kind::CheckpointSpec: return "CheckpointSpec";
+        case Kind::TrainSpec:      return "TrainSpec";
     }
     return "unknown";
 }
@@ -65,7 +70,8 @@ const std::vector<BuiltinOpDoc>& oom_builtin_op_docs() {
         {"layernorm", "T[.., D] >> layernorm(weight: W[D], bias?: W[D], eps?) -> T[.., D]",
          "Standard Layer Normalization with optional bias.", "layernorm(${1:w}, ${2:b})", {"weight", "bias", "eps"}},
         {"rope_neox", "T[B, L, D] >> rope_neox(freqs?, n_head?, head_dim?, rope_base?, rotary_factor?, interleaved?) -> T[B, L, D]",
-         "Rotary Positional Embedding (NeoX split-half default; set interleaved=true for Llama/Mistral).", "rope_neox()", {"freqs", "n_head", "head_dim", "rope_base", "rotary_factor", "interleaved"}},
+         "Rotary Positional Embedding (NeoX split-half default; set interleaved=true for Llama/Mistral/llama2.c).",
+         "rope_neox()", {"freqs", "n_head", "head_dim", "rope_base", "rotary_factor", "interleaved"}},
         {"cache_append", "T[B, L, D] >> cache_append(cache: Append<C>[Len, D]) -> T[B, L_cache, D]",
          "Append current K/V tokens to a persistent sequential cache.", "cache_append(${1:a.k_cache})", {"cache"}},
         {"cache_ring", "T[B, L, D] >> cache_ring(cache: Ring<C>[Len, D], ring_len?) -> T[B, L_cache, D]",
@@ -154,6 +160,38 @@ const std::vector<BuiltinOpDoc>& oom_builtin_op_docs() {
     return kDocs;
 }
 
+const std::vector<BuiltinOpDoc>& oom_train_builtin_docs() {
+    static const std::vector<BuiltinOpDoc> kTrainDocs = {
+        {"dataset",
+         "dataset(format: string, <key=value>...) -> DatasetSpec",
+         "Declare an extensible training/validation dataset specification. Built-in formats: "
+         "\"idx\", \"token_bin\", \"text_tokens\", \"csv\", \"jsonl\", or any custom registered loader format. "
+         "Accepts arbitrary key=value attributes of type string, int, float, bool, or string/number arrays.",
+         "dataset(format=\"${1:idx}\", ${2:path=\"...\"})",
+         {"format", "path", "val_path", "images", "labels", "val_images", "val_labels", "normalize", "num_classes", "seq_len"}},
+        {"optimizer",
+         "optimizer(type?: \"adamw\"|\"sgd\", lr?: float, weight_decay?: float, beta1?: float, beta2?: float, "
+         "grad_clip?: float, schedule?: \"constant\"|\"cosine\"|\"linear_warmup\", warmup_steps?: int) -> OptimizerSpec",
+         "Declare optimizer and learning-rate schedule hyperparameters.",
+         "optimizer(type=\"${1:adamw}\", lr=${2:0.001}, weight_decay=${3:0.0001})",
+         {"type", "lr", "weight_decay", "beta1", "beta2", "grad_clip", "schedule", "warmup_steps"}},
+        {"checkpoint",
+         "checkpoint(path?: string, format?: \"auto\"|\"gguf\"|\"safetensors\"|\"llama2c\"|\"llmoo\", "
+         "save_best?: bool, save_every_epochs?: int) -> CheckpointSpec",
+         "Declare checkpoint export destination, format, and save policy.",
+         "checkpoint(path=\"${1:model.gguf}\", format=\"${2:gguf}\", save_best=${3:true})",
+         {"path", "format", "save_best", "save_every_epochs"}},
+        {"train_spec",
+         "train_spec(data: DatasetSpec, optimizer?: OptimizerSpec, loss?: \"cross_entropy\"|\"causal_lm\"|\"mse\", "
+         "epochs?: int, batch_size?: int, seed?: int, log_every?: int, log_format?: string, "
+         "metrics?: string[], checkpoint?: CheckpointSpec) -> TrainSpec",
+         "Combine dataset, optimizer, loss, logging, and checkpoint specifications into the return value of `fn train`.",
+         "train_spec(data=${1:data}, optimizer=${2:opt}, checkpoint=${3:ckpt}, loss=\"${4:cross_entropy}\", epochs=${5:5}, batch_size=${6:64})",
+         {"data", "optimizer", "loss", "epochs", "batch_size", "seed", "log_every", "log_format", "metrics", "checkpoint"}},
+    };
+    return kTrainDocs;
+}
+
 namespace {
 
 bool is_float_dtype(DType dt) {
@@ -164,6 +202,21 @@ bool is_int_dtype(DType dt) {
     return dt == DType::I32 || dt == DType::I64;
 }
 
+bool is_numeric_type(const OomType& t) {
+    return t.kind == OomType::Kind::Int || t.kind == OomType::Kind::Float;
+}
+
+bool is_dataset_attr_value_type(const OomType& t) {
+    return t.kind == OomType::Kind::String ||
+           t.kind == OomType::Kind::Int ||
+           t.kind == OomType::Kind::Float ||
+           t.kind == OomType::Kind::Bool ||
+           t.kind == OomType::Kind::StrList ||
+           t.kind == OomType::Kind::IntList ||
+           t.kind == OomType::Kind::FloatList ||
+           t.kind == OomType::Kind::Error;
+}
+
 std::string trim_ws(std::string s) {
     size_t a = 0;
     while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
@@ -172,12 +225,68 @@ std::string trim_ws(std::string s) {
     return s.substr(a, b - a);
 }
 
+size_t levenshtein(const std::string& a, const std::string& b) {
+    const size_t n = a.size(), m = b.size();
+    if (n == 0) return m;
+    if (m == 0) return n;
+    std::vector<size_t> prev(m + 1), cur(m + 1);
+    for (size_t j = 0; j <= m; ++j) prev[j] = j;
+    for (size_t i = 1; i <= n; ++i) {
+        cur[0] = i;
+        for (size_t j = 1; j <= m; ++j) {
+            size_t cost = (std::tolower(static_cast<unsigned char>(a[i - 1])) ==
+                           std::tolower(static_cast<unsigned char>(b[j - 1]))) ? 0 : 1;
+            cur[j] = std::min({prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost});
+        }
+        std::swap(prev, cur);
+    }
+    return prev[m];
+}
+
+std::string suggest_closest(const std::string& needle, const std::vector<std::string>& candidates) {
+    if (needle.empty() || candidates.empty()) return "";
+    const size_t max_dist = (needle.size() >= 7) ? 3 : 2;
+    size_t best_dist = max_dist + 1;
+    std::string best;
+    for (const auto& c : candidates) {
+        if (c.empty() || c == needle) continue;
+        size_t d = levenshtein(needle, c);
+        if (d < best_dist) {
+            best_dist = d;
+            best = c;
+        }
+    }
+    return best;
+}
+
+std::string strip_vfs_scheme(const std::string& p) {
+    if (p.rfind("vfs:///", 0) == 0) return p.substr(7);
+    if (p.rfind("vfs://", 0) == 0) return p.substr(6);
+    return p;
+}
+
+std::optional<OomType> parse_scalar_type_ann(const std::string& name) {
+    if (name == "int")            return OomType::scalar(OomType::Kind::Int);
+    if (name == "float")          return OomType::scalar(OomType::Kind::Float);
+    if (name == "bool")           return OomType::scalar(OomType::Kind::Bool);
+    if (name == "string")         return OomType::scalar(OomType::Kind::String);
+    if (name == "Config")         return OomType::scalar(OomType::Kind::Config);
+    if (name == "Arch")           return OomType::scalar(OomType::Kind::Arch);
+    if (name == "DatasetSpec")    return OomType::scalar(OomType::Kind::DatasetSpec);
+    if (name == "OptimizerSpec")  return OomType::scalar(OomType::Kind::OptimizerSpec);
+    if (name == "CheckpointSpec") return OomType::scalar(OomType::Kind::CheckpointSpec);
+    if (name == "TrainSpec")      return OomType::scalar(OomType::Kind::TrainSpec);
+    return std::nullopt;
+}
+
 struct VarBinding {
-    OomType    type;
-    bool       is_mut     = false;
-    size_t     symbol_idx = 0;
-    std::string sym_expr; // normalized symbolic expression if scalar
+    OomType                type;
+    bool                   is_mut     = false;
+    size_t                 symbol_idx = 0;
+    std::string            sym_expr; // normalized symbolic expression if scalar
     std::optional<int64_t> const_int;
+    std::optional<double>  const_double;
+    std::optional<std::string> const_str;
 };
 
 struct ImportedOpInfo {
@@ -202,10 +311,18 @@ public:
         check_imports();
 
         if (!mod_.arch_fn.present) {
-            error({0, 0, 0, 0}, "Missing required 'fn arch(cfg: Config) -> Arch' definition");
+            error({0, 0, 0, 0},
+                  "Missing required 'fn arch(cfg: Config) -> Arch' definition",
+                  "E025",
+                  "no 'fn arch' found in module",
+                  "define `fn arch(cfg: Config) -> Arch { ... }` declaring model config, weights, and caches");
         }
         if (!mod_.forward_fn.present) {
-            error({0, 0, 0, 0}, "Missing required 'fn forward(a: Arch, ...) -> dtype[dims...]' definition");
+            error({0, 0, 0, 0},
+                  "Missing required 'fn forward(a: Arch, ...) -> dtype[dims...]' definition",
+                  "E025",
+                  "no 'fn forward' found in module",
+                  "define `fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] { ... }`");
         }
 
         if (mod_.arch_fn.present) {
@@ -213,6 +330,10 @@ public:
         }
         if (mod_.forward_fn.present) {
             check_forward_fn();
+        }
+        if (mod_.train_fn.present) {
+            res_.has_train_fn = true;
+            check_train_fn();
         }
 
         res_.ok = true;
@@ -230,33 +351,67 @@ private:
         for (const auto& doc : oom_builtin_op_docs()) {
             if (doc.name == name) return true;
         }
+        for (const auto& doc : oom_train_builtin_docs()) {
+            if (doc.name == name) return true;
+        }
         return false;
+    }
+
+    static bool is_pipeline_only_op_name(const std::string& name) {
+        if (name == "exists" || name == "dim" || name == "uninit" ||
+            name == "sqrt" || name == "max" || name == "min") {
+            return false;
+        }
+        for (const auto& doc : oom_builtin_op_docs()) {
+            if (doc.name == name) return true;
+        }
+        return false;
+    }
+
+    static bool is_train_builtin_name(const std::string& name) {
+        return name == "dataset" || name == "optimizer" || name == "checkpoint" || name == "train_spec";
     }
 
     void check_imports() {
         namespace fs = std::filesystem;
         for (const auto& imp : mod_.imports) {
             if (imp.alias.empty() || !is_valid_oom_ident(imp.alias)) {
-                // Parser already emitted a diagnostic if alias is invalid.
+                // Parser already emitted E013 if alias is invalid.
                 continue;
             }
             if (is_builtin_op_name(imp.alias)) {
-                error(imp.alias_span, "Import alias '" + imp.alias + "' collides with built-in operator");
+                error(imp.alias_span,
+                      "Import alias '" + imp.alias + "' collides with built-in operator",
+                      "E022",
+                      "reserved built-in operator name",
+                      "choose a different alias, e.g. `import \"" + imp.path + "\" as custom_" + imp.alias + "`");
                 continue;
             }
             if (imported_ops_.count(imp.alias)) {
-                error(imp.alias_span, "Duplicate import alias '" + imp.alias + "'");
+                error(imp.alias_span,
+                      "Duplicate import alias '" + imp.alias + "'",
+                      "E022",
+                      "alias already imported above",
+                      "use a distinct alias with `as <unique_alias>` if importing the same sub-graph multiple times");
                 continue;
             }
 
             std::string sub_src, resolved_id, disk_path;
             if (!resolve_oom_import(imp.path, base_dir_, sub_src, resolved_id, &disk_path)) {
-                error(imp.path_span, "Cannot resolve imported .oom file '" + imp.path + "'");
+                error(imp.path_span,
+                      "Cannot resolve imported .oom file '" + imp.path + "'",
+                      "E020",
+                      "imported file not found",
+                      "check the relative path from this file (or `arch/` / virtual files), e.g. `import \"blocks/swiglu_ffn.oom\"`");
                 continue;
             }
 
             if (std::find(import_stack_.begin(), import_stack_.end(), resolved_id) != import_stack_.end()) {
-                error(imp.path_span, "Circular import detected involving '" + imp.path + "'");
+                error(imp.path_span,
+                      "Circular import detected involving '" + imp.path + "'",
+                      "E021",
+                      "import cycle detected here",
+                      "break the cycle by extracting shared blocks into a separate leaf .oom file");
                 continue;
             }
 
@@ -264,13 +419,17 @@ private:
             std::vector<Diagnostic> sub_pdiags;
             if (!parse_oom(sub_src, sub_mod, sub_pdiags)) {
                 std::string first_msg = sub_pdiags.empty() ? "syntax error" : sub_pdiags.front().message;
-                error(imp.path_span, "Failed to parse imported .oom file '" + imp.path + "': " + first_msg);
+                error(imp.path_span,
+                      "Failed to parse imported .oom file '" + imp.path + "': " + first_msg,
+                      "E023",
+                      "syntax error in imported module",
+                      "open '" + imp.path + "' and fix the syntax error before importing it");
                 continue;
             }
 
             std::string sub_base_dir = base_dir_;
             if (!disk_path.empty()) {
-                sub_base_dir = fs::path(disk_path).parent_path().string();
+                sub_base_dir = fs::path(strip_vfs_scheme(disk_path)).parent_path().string();
             }
             auto next_stack = import_stack_;
             next_stack.push_back(resolved_id);
@@ -285,14 +444,22 @@ private:
                         break;
                     }
                 }
-                error(imp.path_span, "Errors in imported .oom file '" + imp.path + "': " + first_msg);
+                error(imp.path_span,
+                      "Errors in imported .oom file '" + imp.path + "': " + first_msg,
+                      "E023",
+                      "type error in imported module",
+                      "open '" + imp.path + "' and resolve its type/shape diagnostics");
                 continue;
             }
 
             if (sub_res.forward_tensor_params.empty() ||
                 sub_res.forward_return_type.kind != OomType::Kind::Tensor) {
-                error(imp.path_span, "Imported .oom file '" + imp.path +
-                                     "' must declare 'fn forward' with at least one tensor input and return tensor type");
+                error(imp.path_span,
+                      "Imported .oom file '" + imp.path +
+                      "' must declare 'fn forward' with at least one tensor input and return tensor type",
+                      "E024",
+                      "imported module is not callable as a pipeline operator",
+                      "ensure '" + imp.path + "' defines `fn forward(a: Arch, x: f32[...]) -> f32[...]`");
                 continue;
             }
 
@@ -337,12 +504,19 @@ private:
             imported_ops_[imp.alias] = std::move(info);
         }
     }
-    void error(const SourceSpan& sp, const std::string& msg) {
-        res_.diagnostics.push_back({Diagnostic::Severity::Error, sp, msg});
+
+    void error(const SourceSpan& sp, const std::string& msg,
+               const std::string& code = "E030",
+               const std::string& detail = "",
+               const std::string& hint = "") {
+        res_.diagnostics.push_back({Diagnostic::Severity::Error, sp, msg, code, detail, hint});
     }
 
-    void warn(const SourceSpan& sp, const std::string& msg) {
-        res_.diagnostics.push_back({Diagnostic::Severity::Warning, sp, msg});
+    void warn(const SourceSpan& sp, const std::string& msg,
+              const std::string& code = "W001",
+              const std::string& detail = "",
+              const std::string& hint = "") {
+        res_.diagnostics.push_back({Diagnostic::Severity::Warning, sp, msg, code, detail, hint});
     }
 
     size_t add_symbol(SymbolInfo sym) {
@@ -384,6 +558,58 @@ private:
             if (f != it->end()) return &f->second;
         }
         return nullptr;
+    }
+
+    std::vector<std::string> collect_visible_ident_names() const {
+        std::vector<std::string> out;
+        for (const auto& sc : scopes_) {
+            for (const auto& kv : sc) out.push_back(kv.first);
+        }
+        for (const auto& kv : res_.arch_members) out.push_back(kv.first);
+        return out;
+    }
+
+    std::optional<double> try_const_double(const ExprPtr& e) {
+        if (!e) return std::nullopt;
+        if (e->kind == Expr::Kind::IntLit) return static_cast<double>(e->int_val);
+        if (e->kind == Expr::Kind::FloatLit) return e->float_val;
+        if (e->kind == Expr::Kind::Unary && e->op == TokenKind::Minus) {
+            if (auto sub = try_const_double(e->lhs)) return -(*sub);
+            return std::nullopt;
+        }
+        if (e->kind == Expr::Kind::Ident) {
+            if (auto* vb = lookup_var(e->str_val)) {
+                if (vb->const_double.has_value()) return vb->const_double;
+                if (vb->const_int.has_value()) return static_cast<double>(*vb->const_int);
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::optional<int64_t> try_const_int(const ExprPtr& e) {
+        if (!e) return std::nullopt;
+        if (e->kind == Expr::Kind::IntLit) return e->int_val;
+        if (e->kind == Expr::Kind::Unary && e->op == TokenKind::Minus) {
+            if (auto sub = try_const_int(e->lhs)) return -(*sub);
+            return std::nullopt;
+        }
+        if (e->kind == Expr::Kind::Ident) {
+            if (auto* vb = lookup_var(e->str_val)) {
+                if (vb->const_int.has_value()) return vb->const_int;
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::optional<std::string> try_const_str(const ExprPtr& e) {
+        if (!e) return std::nullopt;
+        if (e->kind == Expr::Kind::StringLit) return e->str_val;
+        if (e->kind == Expr::Kind::Ident) {
+            if (auto* vb = lookup_var(e->str_val)) {
+                if (vb->const_str.has_value()) return vb->const_str;
+            }
+        }
+        return std::nullopt;
     }
 
     // Format expression into canonical symbolic string (stripping `<arch_param>.` prefix)
@@ -465,13 +691,16 @@ private:
         }
         if (!de.expr) return SymDim::unknown();
 
-        // Allow free symbolic dim identifiers like B, L in tensor type annotations
         if (de.expr->kind == Expr::Kind::Ident) {
             const std::string& nm = de.expr->str_val;
             if (auto* vb = lookup_var(nm)) {
                 add_ref(de.expr->span, vb->symbol_idx);
                 if (vb->type.kind != OomType::Kind::Int && vb->type.kind != OomType::Kind::Unknown) {
-                    error(de.expr->span, "Tensor dimension '" + nm + "' must be int, got " + vb->type.to_string());
+                    error(de.expr->span,
+                          "Tensor dimension '" + nm + "' must be int, got " + vb->type.to_string(),
+                          "E033",
+                          "expected 'int' dimension",
+                          "use an integer constant, `cfg.int(...)`, or symbolic batch/seq dim like 'B' or 'L'");
                 }
                 if (vb->const_int.has_value()) return SymDim::constant(*vb->const_int);
                 return SymDim::symbol(nm);
@@ -488,13 +717,16 @@ private:
             }
         }
 
-        // Check subexpression normally (with free_dim_symbols allowed)
         bool prev_allow = allow_free_dims_;
         allow_free_dims_ = allow_free_dim_symbols;
         OomType t = check_expr(de.expr);
         allow_free_dims_ = prev_allow;
         if (t.kind != OomType::Kind::Int && t.kind != OomType::Kind::Unknown && t.kind != OomType::Kind::Error) {
-            error(de.span, "Tensor dimension expression must be int, got " + t.to_string());
+            error(de.span,
+                  "Tensor dimension expression must evaluate to int, got " + t.to_string(),
+                  "E033",
+                  "non-integer dimension",
+                  "use integer arithmetic or wrap with `int(...)`");
         }
 
         std::optional<int64_t> cval;
@@ -527,12 +759,9 @@ private:
         if (a.concrete.has_value() && b.concrete.has_value()) {
             return *a.concrete == *b.concrete;
         }
-        // If one is concrete and the other is a known constant symbol from arch, compare concretely
         if (a.concrete.has_value() && !b.concrete.has_value()) {
             auto it = arch_const_ints_.find(b.expr_str);
             if (it != arch_const_ints_.end()) return *a.concrete == it->second;
-            // A concrete literal dim (e.g. 64) vs a runtime cfg symbolic dim (e.g. n_embd) is incompatible
-            // unless the symbolic dim is a free sequence dim like B/L or derived from dim(...)
             if (free_dim_symbols_.count(b.expr_str)) return true;
             if (arch_dynamic_dims_.count(b.expr_str)) return true;
             return false;
@@ -546,7 +775,6 @@ private:
         }
         if (a.expr_str == b.expr_str) return true;
         if (expand_sym(a.expr_str) == expand_sym(b.expr_str)) return true;
-        // Handle commutative multiplication `x * y` == `y * x`
         auto split_mul = [](const std::string& e) -> std::pair<std::string, std::string> {
             auto p = e.find(" * ");
             if (p == std::string::npos) return {"", ""};
@@ -559,7 +787,6 @@ private:
         if (!a1.empty() && !b1.empty() && ((a1 == b1 && a2 == b2) || (a1 == b2 && a2 == b1))) {
             return true;
         }
-        // If either is derived from runtime `dim(...)` or loop-local dynamic variable, treat as compatible
         if (arch_dynamic_dims_.count(a.expr_str) || arch_dynamic_dims_.count(b.expr_str)) {
             return true;
         }
@@ -579,26 +806,45 @@ private:
         if (expected.kind == OomType::Kind::Error || actual.kind == OomType::Kind::Error) return true;
         if (expected.kind == OomType::Kind::Unknown || actual.kind == OomType::Kind::Unknown) return true;
         if (expected.kind != OomType::Kind::Tensor || actual.kind != OomType::Kind::Tensor) {
-            error(sp, ctx + ": expected " + expected.to_string() + ", got " + actual.to_string());
+            error(sp,
+                  ctx + ": expected " + expected.to_string() + ", got " + actual.to_string(),
+                  "E033",
+                  "expected " + expected.to_string() + ", found " + actual.to_string(),
+                  "ensure the expression produces a value of type " + expected.to_string());
             return false;
         }
         if (check_dtype && expected.dtype != actual.dtype &&
             expected.dtype != DType::UNKNOWN && actual.dtype != DType::UNKNOWN) {
-            error(sp, ctx + ": dtype mismatch (expected " + oom_dtype_str(expected.dtype) +
-                      ", got " + oom_dtype_str(actual.dtype) + ")");
+            error(sp,
+                  ctx + ": dtype mismatch (expected " + oom_dtype_str(expected.dtype) +
+                      ", got " + oom_dtype_str(actual.dtype) + ")",
+                  "E030",
+                  "expected dtype '" + oom_dtype_str(expected.dtype) + "', found '" + oom_dtype_str(actual.dtype) + "'",
+                  "align the tensor element dtype or update the type annotation to '" + oom_dtype_str(actual.dtype) + "'");
             return false;
         }
         if (expected.dims.size() != actual.dims.size()) {
-            error(sp, ctx + ": tensor rank mismatch (expected " + std::to_string(expected.dims.size()) +
+            error(sp,
+                  ctx + ": tensor rank mismatch (expected " + std::to_string(expected.dims.size()) +
                       "D " + expected.to_string() + ", got " + std::to_string(actual.dims.size()) +
-                      "D " + actual.to_string() + ")");
+                      "D " + actual.to_string() + ")",
+                  "E031",
+                  "expected " + std::to_string(expected.dims.size()) + "D tensor, found " +
+                      std::to_string(actual.dims.size()) + "D",
+                  "check rank-changing ops (embedding adds a dim, mean_pool removes a dim) or update the annotation");
             return false;
         }
         for (size_t i = 0; i < expected.dims.size(); ++i) {
             if (!sym_dims_compatible(expected.dims[i], actual.dims[i])) {
-                error(sp, ctx + ": dimension " + std::to_string(i) + " mismatch (expected " +
+                error(sp,
+                      ctx + ": dimension " + std::to_string(i) + " mismatch (expected " +
                           expected.dims[i].to_string() + ", got " + actual.dims[i].to_string() +
-                          "; full types " + expected.to_string() + " vs " + actual.to_string() + ")");
+                          "; full types " + expected.to_string() + " vs " + actual.to_string() + ")",
+                      "E032",
+                      "dim " + std::to_string(i) + " is " + actual.dims[i].to_string() +
+                          ", expected " + expected.dims[i].to_string(),
+                      "project with `>> linear(...)` to match dimension " + expected.dims[i].to_string() +
+                          " or update the weight / return shape");
                 return false;
             }
         }
@@ -618,7 +864,7 @@ private:
         OomType cfg_ty = OomType::scalar(OomType::Kind::Config);
         size_t cfg_sym = add_symbol({mod_.arch_fn.cfg_param, "arch", SymbolInfo::Kind::Param, cfg_ty,
                                      "Runtime ModelConfig", mod_.arch_fn.cfg_param_span});
-        define_var(mod_.arch_fn.cfg_param, {cfg_ty, false, cfg_sym, "", std::nullopt});
+        define_var(mod_.arch_fn.cfg_param, {cfg_ty, false, cfg_sym, "", std::nullopt, std::nullopt, std::nullopt});
 
         for (const auto& st : mod_.arch_fn.body) {
             check_arch_stmt(st);
@@ -626,17 +872,40 @@ private:
 
         // Validate weight fallbacks after collecting all top-level weights
         for (const auto& st : mod_.arch_fn.body) {
-            if (st->kind == Stmt::Kind::Weight && !st->weight_decl.fallback_weight.empty()) {
+            if (st && st->kind == Stmt::Kind::Weight && !st->weight_decl.fallback_weight.empty()) {
                 auto it = res_.arch_members.find(st->weight_decl.fallback_weight);
                 if (it == res_.arch_members.end() || it->second.type.kind != OomType::Kind::Weight) {
+                    std::vector<std::string> wnames;
+                    for (const auto& kv : res_.arch_members) {
+                        if (kv.second.type.kind == OomType::Kind::Weight) wnames.push_back(kv.first);
+                    }
+                    std::string sug = suggest_closest(st->weight_decl.fallback_weight, wnames);
                     error(st->weight_decl.fallback_span,
-                          "Fallback weight '" + st->weight_decl.fallback_weight + "' is not declared in fn arch");
+                          "Fallback weight '" + st->weight_decl.fallback_weight + "' is not declared in fn arch",
+                          "E028",
+                          "unknown fallback weight",
+                          sug.empty()
+                              ? "declare the fallback weight in 'fn arch' (e.g. `weight token_embd(...): ...;`)"
+                              : ("did you mean `fallback(" + sug + ")`?"));
                 }
             }
         }
 
         pop_scope();
         in_arch_ = false;
+    }
+
+    void check_trainable_weight_dtype(const WeightDecl& wd) {
+        if (!mod_.train_fn.present) return;
+        if (dtype_is_quantized(wd.type.dtype) && !wd.is_frozen) {
+            error(wd.type.span,
+                  "Trainable weight '" + wd.name + "' uses quantized dtype '" + oom_dtype_str(wd.type.dtype) +
+                      "', which cannot receive gradient updates when 'fn train' is defined",
+                  "E051",
+                  "quantized weight is not directly trainable",
+                  "change dtype from '" + oom_dtype_str(wd.type.dtype) +
+                      "' to 'f32' (or 'f16'/'bf16'), or mark the weight 'frozen' to exclude it from optimizer updates");
+        }
     }
 
     void check_arch_stmt(const StmtPtr& st) {
@@ -653,16 +922,17 @@ private:
                     } else if (!sym_str.empty() && sym_str != "_") {
                         arch_sym_aliases_[st->name] = sym_str;
                     }
-                    // If derived from `dim(...)` or ternary, mark as dynamic
                     if (expr_uses_dynamic_dim(st->expr)) {
                         arch_dynamic_dims_.insert(st->name);
                     }
                 }
+                auto cflt = try_const_double(st->expr);
+                auto cstr = try_const_str(st->expr);
                 SymbolInfo sym{st->name, "arch", SymbolInfo::Kind::Variable, val_ty, "", st->name_span};
                 size_t sidx = add_symbol(sym);
                 res_.arch_members[st->name] = sym;
                 arch_member_sym_idx_[st->name] = sidx;
-                define_var(st->name, {val_ty, st->is_mut, sidx, sym_str, cval});
+                define_var(st->name, {val_ty, st->is_mut, sidx, sym_str, cval, cflt, cstr});
                 add_inlay(st->name_span, val_ty);
                 break;
             }
@@ -670,8 +940,13 @@ private:
                 const auto& wd = st->weight_decl;
                 OomType tn_ty = check_expr(wd.tensor_name_expr);
                 if (tn_ty.kind != OomType::Kind::String && tn_ty.kind != OomType::Kind::Error) {
-                    error(wd.tensor_name_expr->span, "Weight tensor name must be string, got " + tn_ty.to_string());
+                    error(wd.tensor_name_expr->span,
+                          "Weight tensor name must be string, got " + tn_ty.to_string(),
+                          "E033",
+                          "expected string tensor name",
+                          "pass a quoted tensor name, e.g. `weight " + wd.name + "(\"fc1.weight\"): f32[...];`");
                 }
+                check_trainable_weight_dtype(wd);
                 OomType wt;
                 wt.kind     = OomType::Kind::Weight;
                 wt.dtype    = wd.type.dtype;
@@ -679,19 +954,24 @@ private:
                 wt.ref_name = wd.name;
 
                 std::string detail = wd.is_optional ? "optional weight" : "weight";
+                if (wd.is_frozen) detail += ", frozen";
                 if (!wd.fallback_weight.empty()) detail += ", fallback(" + wd.fallback_weight + ")";
                 SymbolInfo sym{wd.name, "arch", SymbolInfo::Kind::Weight, wt, detail, wd.name_span};
                 size_t sidx = add_symbol(sym);
                 res_.arch_members[wd.name] = sym;
                 arch_member_sym_idx_[wd.name] = sidx;
-                define_var(wd.name, {wt, false, sidx, "", std::nullopt});
+                define_var(wd.name, {wt, false, sidx, "", std::nullopt, std::nullopt, std::nullopt});
                 break;
             }
             case Stmt::Kind::Prefix: {
                 const auto& pd = st->prefix_decl;
                 OomType pt = check_expr(pd.prefix_expr);
                 if (pt.kind != OomType::Kind::String && pt.kind != OomType::Kind::Error) {
-                    error(pd.prefix_expr->span, "Prefix expression must be string, got " + pt.to_string());
+                    error(pd.prefix_expr->span,
+                          "Prefix expression must be string, got " + pt.to_string(),
+                          "E033",
+                          "expected string prefix",
+                          "pass a quoted weight prefix, e.g. `prefix " + pd.name + "(\"mlp.\");`");
                 }
                 OomType ty = OomType::scalar(OomType::Kind::Prefix);
                 ty.ref_name = pd.name;
@@ -699,14 +979,18 @@ private:
                 size_t sidx = add_symbol(sym);
                 res_.arch_members[pd.name] = sym;
                 arch_member_sym_idx_[pd.name] = sidx;
-                define_var(pd.name, {ty, false, sidx, "", std::nullopt});
+                define_var(pd.name, {ty, false, sidx, "", std::nullopt, std::nullopt, std::nullopt});
                 break;
             }
             case Stmt::Kind::Cache: {
                 const auto& cd = st->cache_decl;
                 OomType lt = check_expr(cd.len_expr);
                 if (lt.kind != OomType::Kind::Int && lt.kind != OomType::Kind::Error) {
-                    error(cd.len_expr->span, "Cache length must be int, got " + lt.to_string());
+                    error(cd.len_expr->span,
+                          "Cache length must be int, got " + lt.to_string(),
+                          "E033",
+                          "expected int cache length",
+                          "use `0` (to auto-bind `cfg.n_ctx`) or a positive integer window length");
                 }
                 std::optional<int64_t> len_c;
                 std::string len_s = expr_to_sym(cd.len_expr, &len_c);
@@ -725,18 +1009,26 @@ private:
                 size_t sidx = add_symbol(sym);
                 res_.arch_members[cd.name] = sym;
                 arch_member_sym_idx_[cd.name] = sidx;
-                define_var(cd.name, {ct, false, sidx, "", std::nullopt});
+                define_var(cd.name, {ct, false, sidx, "", std::nullopt, std::nullopt, std::nullopt});
                 break;
             }
             case Stmt::Kind::Layer: {
                 const auto& ld = st->layer_decl;
                 OomType cnt_t = check_expr(ld.count_expr);
                 if (cnt_t.kind != OomType::Kind::Int && cnt_t.kind != OomType::Kind::Error) {
-                    error(ld.count_expr->span, "Layer count must be int, got " + cnt_t.to_string());
+                    error(ld.count_expr->span,
+                          "Layer count must be int, got " + cnt_t.to_string(),
+                          "E033",
+                          "expected int layer count",
+                          "pass an integer variable like `n_layer` inside `layer " + ld.name + "[n_layer](...)`");
                 }
                 OomType pfx_t = check_expr(ld.prefix_expr);
                 if (pfx_t.kind != OomType::Kind::String && pfx_t.kind != OomType::Kind::Error) {
-                    error(ld.prefix_expr->span, "Layer prefix pattern must be string, got " + pfx_t.to_string());
+                    error(ld.prefix_expr->span,
+                          "Layer prefix pattern must be string, got " + pfx_t.to_string(),
+                          "E033",
+                          "expected string template",
+                          "pass a prefix template string such as `\"blk.{l}.\"`");
                 }
 
                 OomType lref;
@@ -747,15 +1039,20 @@ private:
                 size_t lsidx = add_symbol(lsym);
                 res_.arch_members[ld.name] = lsym;
                 arch_member_sym_idx_[ld.name] = lsidx;
-                define_var(ld.name, {lref, false, lsidx, "", std::nullopt});
+                define_var(ld.name, {lref, false, lsidx, "", std::nullopt, std::nullopt, std::nullopt});
 
                 auto& members = res_.layer_members[ld.name];
                 auto& midx_map = layer_member_sym_idx_[ld.name];
                 for (const auto& wd : ld.weights) {
                     OomType tn_ty = check_expr(wd.tensor_name_expr);
                     if (tn_ty.kind != OomType::Kind::String && tn_ty.kind != OomType::Kind::Error) {
-                        error(wd.tensor_name_expr->span, "Weight tensor name must be string");
+                        error(wd.tensor_name_expr->span,
+                              "Weight tensor name must be string, got " + tn_ty.to_string(),
+                              "E033",
+                              "expected string tensor name",
+                              "use a quoted suffix like `\"attn_q.weight\"`");
                     }
+                    check_trainable_weight_dtype(wd);
                     OomType wt;
                     wt.kind     = OomType::Kind::Weight;
                     wt.dtype    = wd.type.dtype;
@@ -770,7 +1067,11 @@ private:
                 for (const auto& pd : ld.prefixes) {
                     OomType pt = check_expr(pd.prefix_expr);
                     if (pt.kind != OomType::Kind::String && pt.kind != OomType::Kind::Error) {
-                        error(pd.prefix_expr->span, "Prefix expression must be string");
+                        error(pd.prefix_expr->span,
+                              "Prefix expression must be string, got " + pt.to_string(),
+                              "E033",
+                              "expected string prefix",
+                              "pass a quoted suffix string like `\"mlp.\"`");
                     }
                     OomType pty = OomType::scalar(OomType::Kind::Prefix);
                     pty.ref_name = ld.name + "." + pd.name;
@@ -782,7 +1083,11 @@ private:
                 break;
             }
             default:
-                error(st->span, "Statement not permitted inside 'fn arch'");
+                error(st->span,
+                      "Statement not permitted inside 'fn arch'",
+                      "E028",
+                      "invalid statement in 'fn arch'",
+                      "only `let`, `weight`, `prefix`, `cache`, and `layer` declarations are allowed in 'fn arch'");
                 break;
         }
     }
@@ -812,7 +1117,7 @@ private:
                 OomType at = OomType::scalar(OomType::Kind::Arch);
                 size_t sidx = add_symbol({p.name, "forward", SymbolInfo::Kind::Param, at,
                                           "Architecture instance", p.name_span});
-                define_var(p.name, {at, false, sidx, "", std::nullopt});
+                define_var(p.name, {at, false, sidx, "", std::nullopt, std::nullopt, std::nullopt});
             } else if (p.tensor_type.has_value()) {
                 has_tensor_input = true;
                 OomType tt = OomType::tensor(p.tensor_type->dtype,
@@ -820,17 +1125,29 @@ private:
                 res_.forward_tensor_params.push_back({p.name, tt});
                 size_t sidx = add_symbol({p.name, "forward", SymbolInfo::Kind::Param, tt,
                                           "Model input tensor", p.name_span});
-                define_var(p.name, {tt, false, sidx, "", std::nullopt});
+                define_var(p.name, {tt, false, sidx, "", std::nullopt, std::nullopt, std::nullopt});
             } else {
-                error(p.span, "Parameter '" + p.name + "' in 'fn forward' must have an explicit tensor type");
+                error(p.span,
+                      "Parameter '" + p.name + "' in 'fn forward' must have an explicit tensor type",
+                      "E016",
+                      "missing tensor type annotation",
+                      "annotate with dtype and dims, e.g. `" + p.name + ": f32[B, a.in_dim]`");
             }
         }
 
         if (!has_arch_param) {
-            error(mod_.forward_fn.name_span, "'fn forward' must accept an 'Arch' parameter (e.g. 'a: Arch')");
+            error(mod_.forward_fn.name_span,
+                  "'fn forward' must accept an 'Arch' parameter (e.g. 'a: Arch')",
+                  "E016",
+                  "missing 'Arch' parameter",
+                  "add `a: Arch` as the first parameter: `fn forward(a: Arch, ...)`");
         }
         if (!has_tensor_input) {
-            error(mod_.forward_fn.name_span, "'fn forward' must accept at least one typed input tensor parameter");
+            error(mod_.forward_fn.name_span,
+                  "'fn forward' must accept at least one typed input tensor parameter",
+                  "E016",
+                  "missing input tensor parameter",
+                  "add an input tensor parameter such as `x: f32[B, a.in_dim]` or `tokens: i32[B, L]`");
         }
 
         if (mod_.forward_fn.has_return_type) {
@@ -842,40 +1159,117 @@ private:
                         "Model forward computation", mod_.forward_fn.name_span});
         } else {
             expected_return_type_ = OomType::scalar(OomType::Kind::Error);
-            error(mod_.forward_fn.name_span, "'fn forward' is missing an explicit output tensor type (`-> dtype[dims...]`)");
+            error(mod_.forward_fn.name_span,
+                  "'fn forward' is missing an explicit output tensor type (`-> dtype[dims...]`)",
+                  "E016",
+                  "missing return type",
+                  "specify the output tensor type after `->`, e.g. `-> f32[B, a.out_dim]`");
         }
 
         saw_return_ = false;
         for (const auto& st : mod_.forward_fn.body) {
-            check_fwd_stmt(st);
+            check_fwd_stmt(st, "forward");
         }
 
         if (!saw_return_) {
-            error(mod_.forward_fn.name_span, "'fn forward' must end with a 'return' statement producing " +
-                                             expected_return_type_.to_string());
+            error(mod_.forward_fn.name_span,
+                  "'fn forward' must end with a 'return' statement producing " + expected_return_type_.to_string(),
+                  "E029",
+                  "missing 'return' statement",
+                  "add `return <output_tensor>;` at the end of 'fn forward'");
         }
 
         pop_scope();
     }
 
-    void check_fwd_stmt(const StmtPtr& st) {
+    // ------------------------------------------------------------------------
+    // 2b. Check optional `fn train(a: Arch, cfg: Config) -> TrainSpec`
+    // ------------------------------------------------------------------------
+    void check_train_fn() {
+        in_train_ = true;
+        push_scope();
+
+        add_symbol({"train", "", SymbolInfo::Kind::Function, OomType::scalar(OomType::Kind::TrainSpec),
+                    "Training pipeline specification", mod_.train_fn.name_span});
+
+        bool seen_arch = false;
+        bool seen_cfg  = false;
+        std::string prev_arch_name = arch_param_name_;
+
+        for (const auto& p : mod_.train_fn.params) {
+            if (p.is_arch) {
+                if (seen_arch) {
+                    error(p.span,
+                          "Duplicate 'Arch' parameter '" + p.name + "' in 'fn train'",
+                          "E050",
+                          "duplicate 'Arch' parameter",
+                          "pass at most one `a: Arch` parameter to 'fn train'");
+                }
+                seen_arch = true;
+                arch_param_name_ = p.name;
+                OomType at = OomType::scalar(OomType::Kind::Arch);
+                size_t sidx = add_symbol({p.name, "train", SymbolInfo::Kind::Param, at,
+                                          "Architecture instance", p.name_span});
+                define_var(p.name, {at, false, sidx, "", std::nullopt, std::nullopt, std::nullopt});
+            } else if (p.is_config) {
+                if (seen_cfg) {
+                    error(p.span,
+                          "Duplicate 'Config' parameter '" + p.name + "' in 'fn train'",
+                          "E050",
+                          "duplicate 'Config' parameter",
+                          "pass at most one `cfg: Config` parameter to 'fn train'");
+                }
+                seen_cfg = true;
+                OomType ct = OomType::scalar(OomType::Kind::Config);
+                size_t sidx = add_symbol({p.name, "train", SymbolInfo::Kind::Param, ct,
+                                          "Runtime ModelConfig", p.name_span});
+                define_var(p.name, {ct, false, sidx, "", std::nullopt, std::nullopt, std::nullopt});
+            }
+        }
+
+        OomType prev_expected = expected_return_type_;
+        expected_return_type_ = OomType::scalar(OomType::Kind::TrainSpec);
+        saw_return_ = false;
+
+        for (const auto& st : mod_.train_fn.body) {
+            check_fwd_stmt(st, "train");
+        }
+
+        if (!saw_return_) {
+            error(mod_.train_fn.name_span,
+                  "'fn train' must end with a 'return' statement producing TrainSpec",
+                  "E029",
+                  "missing 'return' statement",
+                  "return a `train_spec(data=..., optimizer=..., ...)` value from 'fn train'");
+        }
+
+        expected_return_type_ = prev_expected;
+        arch_param_name_      = prev_arch_name;
+        pop_scope();
+        in_train_ = false;
+    }
+
+    void check_fwd_stmt(const StmtPtr& st, const std::string& container) {
         if (!st) return;
         switch (st->kind) {
             case Stmt::Kind::Let: {
-                // Special case: `let mut x: dtype[dims...] = uninit();`
                 if (st->expr && st->expr->kind == Expr::Kind::Call && st->expr->str_val == "uninit") {
                     if (!st->type_ann.has_value()) {
-                        error(st->expr->span, "`uninit()` requires an explicit tensor type annotation, e.g. `let mut x: f32[B, _, _] = uninit();`");
+                        error(st->expr->span,
+                              "`uninit()` requires an explicit tensor type annotation, e.g. `let mut x: f32[B, _, _] = uninit();`",
+                              "E035",
+                              "cannot infer tensor shape for uninit()",
+                              "add an explicit type annotation: `let mut " + st->name + ": f32[B, _, D] = uninit();`");
                         OomType err_t = OomType::scalar(OomType::Kind::Error);
-                        size_t sidx = add_symbol({st->name, "forward", SymbolInfo::Kind::Variable, err_t, "", st->name_span});
-                        define_var(st->name, {err_t, st->is_mut, sidx, "", std::nullopt});
+                        size_t sidx = add_symbol({st->name, container, SymbolInfo::Kind::Variable, err_t, "", st->name_span});
+                        define_var(st->name, {err_t, st->is_mut, sidx, "", std::nullopt, std::nullopt, std::nullopt});
                         return;
                     }
                     OomType ann_ty = OomType::tensor(st->type_ann->dtype,
                                                      eval_tensor_dims(*st->type_ann, /*allow_free_dim_symbols=*/true));
-                    size_t sidx = add_symbol({st->name, "forward", SymbolInfo::Kind::Variable, ann_ty,
+                    size_t sidx = add_symbol({st->name, container, SymbolInfo::Kind::Variable, ann_ty,
                                               st->is_mut ? "mutable tensor" : "tensor", st->name_span});
-                    define_var(st->name, {ann_ty, st->is_mut, sidx, "", std::nullopt});
+                    define_var(st->name, {ann_ty, st->is_mut, sidx, "", std::nullopt, std::nullopt, std::nullopt});
                     return;
                 }
 
@@ -885,6 +1279,23 @@ private:
                                                      eval_tensor_dims(*st->type_ann, /*allow_free_dim_symbols=*/true));
                     tensors_compatible(ann_ty, val_ty, st->span, "Type annotation for '" + st->name + "'");
                     val_ty = ann_ty;
+                } else if (!st->scalar_type_ann.empty()) {
+                    auto ann_opt = parse_scalar_type_ann(st->scalar_type_ann);
+                    if (ann_opt.has_value()) {
+                        const OomType& ann_ty = *ann_opt;
+                        bool compat = (val_ty.kind == OomType::Kind::Error || val_ty.kind == OomType::Kind::Unknown ||
+                                       val_ty.kind == ann_ty.kind ||
+                                       (ann_ty.kind == OomType::Kind::Float && val_ty.kind == OomType::Kind::Int));
+                        if (!compat) {
+                            error(st->span,
+                                  "Type annotation for '" + st->name + "': expected " + ann_ty.to_string() +
+                                      ", got " + val_ty.to_string(),
+                                  "E033",
+                                  "expected " + ann_ty.to_string() + ", found " + val_ty.to_string(),
+                                  "change the type annotation to '" + val_ty.to_string() + "' or fix the initializer");
+                        }
+                        val_ty = ann_ty;
+                    }
                 }
                 std::optional<int64_t> cval;
                 std::string sym_str;
@@ -894,10 +1305,13 @@ private:
                         arch_dynamic_dims_.insert(st->name);
                     }
                 }
-                size_t sidx = add_symbol({st->name, "forward", SymbolInfo::Kind::Variable, val_ty,
+                auto cflt = st->is_mut ? std::nullopt : try_const_double(st->expr);
+                auto cstr = st->is_mut ? std::nullopt : try_const_str(st->expr);
+                if (st->is_mut) cval = std::nullopt;
+                size_t sidx = add_symbol({st->name, container, SymbolInfo::Kind::Variable, val_ty,
                                           st->is_mut ? "mutable" : "", st->name_span});
-                define_var(st->name, {val_ty, st->is_mut, sidx, sym_str, cval});
-                if (!st->type_ann.has_value()) {
+                define_var(st->name, {val_ty, st->is_mut, sidx, sym_str, cval, cflt, cstr});
+                if (!st->type_ann.has_value() && st->scalar_type_ann.empty()) {
                     add_inlay(st->name_span, val_ty);
                 }
                 break;
@@ -907,26 +1321,35 @@ private:
                 if (val_ty.kind == OomType::Kind::Error) {
                     for (size_t i = 0; i < st->tuple_names.size(); ++i) {
                         OomType et = OomType::scalar(OomType::Kind::Error);
-                        size_t sidx = add_symbol({st->tuple_names[i], "forward", SymbolInfo::Kind::Variable, et, "", st->tuple_spans[i]});
-                        define_var(st->tuple_names[i], {et, false, sidx, "", std::nullopt});
+                        size_t sidx = add_symbol({st->tuple_names[i], container, SymbolInfo::Kind::Variable, et, "", st->tuple_spans[i]});
+                        define_var(st->tuple_names[i], {et, false, sidx, "", std::nullopt, std::nullopt, std::nullopt});
                     }
                     return;
                 }
                 if (val_ty.kind != OomType::Kind::Tuple) {
-                    error(st->span, "Cannot destructure non-tuple value of type " + val_ty.to_string() +
-                                    " into " + std::to_string(st->tuple_names.size()) + " variables");
+                    error(st->span,
+                          "Cannot destructure non-tuple value of type " + val_ty.to_string() +
+                              " into " + std::to_string(st->tuple_names.size()) + " variables",
+                          "E035",
+                          "value is " + val_ty.to_string() + ", not a tuple",
+                          "use a single binding `let x = ...;` or pipe through `split(N)` / `slice_qkv()` / `hc_pre_mix()`");
                     return;
                 }
                 if (val_ty.tuple_elems.size() != st->tuple_names.size()) {
-                    error(st->span, "Tuple destructuring arity mismatch: expected " +
-                                    std::to_string(val_ty.tuple_elems.size()) + " bindings, got " +
-                                    std::to_string(st->tuple_names.size()));
+                    error(st->span,
+                          "Tuple destructuring arity mismatch: expected " +
+                              std::to_string(val_ty.tuple_elems.size()) + " bindings, got " +
+                              std::to_string(st->tuple_names.size()),
+                          "E035",
+                          "expected " + std::to_string(val_ty.tuple_elems.size()) + " names, found " +
+                              std::to_string(st->tuple_names.size()),
+                          "bind all " + std::to_string(val_ty.tuple_elems.size()) + " tuple outputs on the left-hand side");
                     return;
                 }
                 for (size_t i = 0; i < st->tuple_names.size(); ++i) {
                     const OomType& et = val_ty.tuple_elems[i];
-                    size_t sidx = add_symbol({st->tuple_names[i], "forward", SymbolInfo::Kind::Variable, et, "", st->tuple_spans[i]});
-                    define_var(st->tuple_names[i], {et, false, sidx, "", std::nullopt});
+                    size_t sidx = add_symbol({st->tuple_names[i], container, SymbolInfo::Kind::Variable, et, "", st->tuple_spans[i]});
+                    define_var(st->tuple_names[i], {et, false, sidx, "", std::nullopt, std::nullopt, std::nullopt});
                     add_inlay(st->tuple_spans[i], et);
                 }
                 break;
@@ -934,22 +1357,38 @@ private:
             case Stmt::Kind::Assign: {
                 VarBinding* vb = lookup_var(st->name);
                 if (!vb) {
-                    error(st->name_span, "Assignment to undeclared variable '" + st->name + "'");
+                    std::string sug = suggest_closest(st->name, collect_visible_ident_names());
+                    error(st->name_span,
+                          "Assignment to undeclared variable '" + st->name + "'",
+                          "E026",
+                          "undeclared variable",
+                          sug.empty()
+                              ? ("declare it first with `let mut " + st->name + " = ...;`")
+                              : ("did you mean '" + sug + "'? Or declare with `let mut " + st->name + " = ...;`"));
                     (void)check_expr(st->expr);
                     return;
                 }
                 add_ref(st->name_span, vb->symbol_idx);
                 if (!vb->is_mut) {
-                    error(st->name_span, "Cannot assign to immutable variable '" + st->name +
-                                         "'; declare with 'let mut " + st->name + "'");
+                    error(st->name_span,
+                          "Cannot assign to immutable variable '" + st->name +
+                              "'; declare with 'let mut " + st->name + "'",
+                          "E027",
+                          "variable '" + st->name + "' is immutable",
+                          "change its declaration to `let mut " + st->name + " = ...;`");
                 }
                 OomType rhs_ty = check_expr(st->expr);
                 if (vb->type.kind == OomType::Kind::Tensor && rhs_ty.kind == OomType::Kind::Tensor) {
                     tensors_compatible(vb->type, rhs_ty, st->span, "Assignment to '" + st->name + "'");
                 } else if (vb->type.kind != OomType::Kind::Error && rhs_ty.kind != OomType::Kind::Error &&
-                           vb->type.kind != rhs_ty.kind) {
-                    error(st->span, "Type mismatch assigning " + rhs_ty.to_string() +
-                                    " to '" + st->name + "' of type " + vb->type.to_string());
+                           vb->type.kind != rhs_ty.kind &&
+                           !(vb->type.kind == OomType::Kind::Float && rhs_ty.kind == OomType::Kind::Int)) {
+                    error(st->span,
+                          "Type mismatch assigning " + rhs_ty.to_string() +
+                              " to '" + st->name + "' of type " + vb->type.to_string(),
+                          "E033",
+                          "expected " + vb->type.to_string() + ", found " + rhs_ty.to_string(),
+                          "assign a value of type " + vb->type.to_string());
                 }
                 break;
             }
@@ -957,18 +1396,26 @@ private:
                 OomType s_ty = check_expr(st->range_start);
                 OomType e_ty = check_expr(st->range_end);
                 if (s_ty.kind != OomType::Kind::Int && s_ty.kind != OomType::Kind::Error) {
-                    error(st->range_start->span, "For-loop range start must be int, got " + s_ty.to_string());
+                    error(st->range_start->span,
+                          "For-loop range start must be int, got " + s_ty.to_string(),
+                          "E033",
+                          "expected int",
+                          "use an integer start index, e.g. `for l in 0..a.n_layer`");
                 }
                 if (e_ty.kind != OomType::Kind::Int && e_ty.kind != OomType::Kind::Error) {
-                    error(st->range_end->span, "For-loop range end must be int, got " + e_ty.to_string());
+                    error(st->range_end->span,
+                          "For-loop range end must be int, got " + e_ty.to_string(),
+                          "E033",
+                          "expected int",
+                          "use an integer end bound such as `a.n_layer`");
                 }
                 push_scope();
                 OomType lt = OomType::scalar(OomType::Kind::Int);
-                size_t sidx = add_symbol({st->name, "forward", SymbolInfo::Kind::LoopVar, lt, "layer loop index", st->name_span});
-                define_var(st->name, {lt, false, sidx, st->name, std::nullopt});
+                size_t sidx = add_symbol({st->name, container, SymbolInfo::Kind::LoopVar, lt, "layer loop index", st->name_span});
+                define_var(st->name, {lt, false, sidx, st->name, std::nullopt, std::nullopt, std::nullopt});
                 arch_dynamic_dims_.insert(st->name);
                 for (const auto& sub : st->body) {
-                    check_fwd_stmt(sub);
+                    check_fwd_stmt(sub, container);
                 }
                 pop_scope();
                 break;
@@ -976,14 +1423,18 @@ private:
             case Stmt::Kind::If: {
                 OomType c_ty = check_expr(st->expr);
                 if (c_ty.kind != OomType::Kind::Bool && c_ty.kind != OomType::Kind::Error) {
-                    error(st->expr->span, "'if' condition must be bool, got " + c_ty.to_string());
+                    error(st->expr->span,
+                          "'if' condition must be bool, got " + c_ty.to_string(),
+                          "E033",
+                          "expected bool condition",
+                          "use a comparison (`==`, `!=`, `<`, `>`), `exists(...)`, or `cfg.bool(...)`");
                 }
                 push_scope();
-                for (const auto& sub : st->body) check_fwd_stmt(sub);
+                for (const auto& sub : st->body) check_fwd_stmt(sub, container);
                 pop_scope();
                 if (!st->else_body.empty()) {
                     push_scope();
-                    for (const auto& sub : st->else_body) check_fwd_stmt(sub);
+                    for (const auto& sub : st->else_body) check_fwd_stmt(sub, container);
                     pop_scope();
                 }
                 break;
@@ -991,7 +1442,15 @@ private:
             case Stmt::Kind::Return: {
                 saw_return_ = true;
                 OomType ret_ty = check_expr(st->expr);
-                if (expected_return_type_.kind == OomType::Kind::Tensor) {
+                if (in_train_) {
+                    if (ret_ty.kind != OomType::Kind::TrainSpec && ret_ty.kind != OomType::Kind::Error) {
+                        error(st->span,
+                              "Return value of 'fn train' must be TrainSpec, got " + ret_ty.to_string(),
+                              "E050",
+                              "expected TrainSpec, found " + ret_ty.to_string(),
+                              "return the result of `train_spec(data=..., optimizer=..., ...)`");
+                    }
+                } else if (expected_return_type_.kind == OomType::Kind::Tensor) {
                     tensors_compatible(expected_return_type_, ret_ty, st->span, "Return value of 'fn forward'");
                 }
                 break;
@@ -1001,7 +1460,11 @@ private:
                 break;
             }
             default:
-                error(st->span, "Declaration not allowed inside 'fn forward' (move to 'fn arch')");
+                error(st->span,
+                      "Declaration not allowed inside 'fn " + container + "' (move to 'fn arch')",
+                      "E028",
+                      "arch-only declaration",
+                      "move weight, cache, prefix, and layer declarations into `fn arch(cfg: Config) -> Arch`");
                 break;
         }
     }
@@ -1018,12 +1481,24 @@ private:
             case Expr::Kind::BoolLit:   return OomType::scalar(OomType::Kind::Bool);
             case Expr::Kind::StringLit: return OomType::scalar(OomType::Kind::String);
             case Expr::Kind::ListLit: {
-                OomType::Kind elem_k = OomType::Kind::Unknown;
+                bool saw_str = false, saw_int = false, saw_flt = false, saw_other = false;
                 for (const auto& el : e->elements) {
                     OomType et = check_expr(el);
-                    if (elem_k == OomType::Kind::Unknown) elem_k = et.kind;
+                    if (et.kind == OomType::Kind::String) saw_str = true;
+                    else if (et.kind == OomType::Kind::Int) saw_int = true;
+                    else if (et.kind == OomType::Kind::Float) saw_flt = true;
+                    else if (et.kind != OomType::Kind::Error) saw_other = true;
                 }
-                if (elem_k == OomType::Kind::String) return OomType::scalar(OomType::Kind::StrList);
+                if (saw_other || (saw_str && (saw_int || saw_flt))) {
+                    error(e->span,
+                          "List literal elements must be uniformly strings or numbers (int/float)",
+                          "E033",
+                          "heterogeneous or unsupported list element type",
+                          "use either a string array like `[\"loss\", \"accuracy\"]` or a numeric array like `[0.13, 0.31]`");
+                    return OomType::scalar(OomType::Kind::Error);
+                }
+                if (saw_str) return OomType::scalar(OomType::Kind::StrList);
+                if (saw_flt) return OomType::scalar(OomType::Kind::FloatList);
                 return OomType::scalar(OomType::Kind::IntList);
             }
             case Expr::Kind::Ident: {
@@ -1035,7 +1510,23 @@ private:
                     free_dim_symbols_.insert(e->str_val);
                     return OomType::scalar(OomType::Kind::Int);
                 }
-                error(e->span, "Undeclared identifier '" + e->str_val + "'");
+                // Check if user forgot `a.` prefix for an arch member!
+                if (!in_arch_ && res_.arch_members.count(e->str_val)) {
+                    error(e->span,
+                          "Undeclared identifier '" + e->str_val + "'",
+                          "E026",
+                          "not found in local scope",
+                          "'" + e->str_val + "' is declared in 'fn arch'; access it as `" + arch_param_name_ + "." + e->str_val + "`");
+                    return OomType::scalar(OomType::Kind::Error);
+                }
+                std::string sug = suggest_closest(e->str_val, collect_visible_ident_names());
+                error(e->span,
+                      "Undeclared identifier '" + e->str_val + "'",
+                      "E026",
+                      "not defined in this scope",
+                      sug.empty()
+                          ? "check spelling or declare this variable with `let " + e->str_val + " = ...;`"
+                          : ("did you mean '" + sug + "'?"));
                 return OomType::scalar(OomType::Kind::Error);
             }
             case Expr::Kind::Member: {
@@ -1044,7 +1535,16 @@ private:
                 if (base.kind == OomType::Kind::Arch) {
                     auto it = res_.arch_members.find(e->str_val);
                     if (it == res_.arch_members.end()) {
-                        error(e->span, "Architecture has no member '" + e->str_val + "'");
+                        std::vector<std::string> names;
+                        for (const auto& kv : res_.arch_members) names.push_back(kv.first);
+                        std::string sug = suggest_closest(e->str_val, names);
+                        error(e->span,
+                              "Architecture has no member '" + e->str_val + "'",
+                              "E026",
+                              "unknown Arch member",
+                              sug.empty()
+                                  ? ("declare '" + e->str_val + "' as a `let`, `weight`, `cache`, `prefix`, or `layer` in 'fn arch'")
+                                  : ("did you mean `a." + sug + "`?"));
                         return OomType::scalar(OomType::Kind::Error);
                     }
                     auto sit = arch_member_sym_idx_.find(e->str_val);
@@ -1063,24 +1563,52 @@ private:
                                 return m.type;
                             }
                         }
+                        std::vector<std::string> lnames;
+                        for (const auto& m : lit->second) lnames.push_back(m.name);
+                        std::string sug = suggest_closest(e->str_val, lnames);
+                        error(e->span,
+                              "Layer '" + base.ref_name + "' has no member '" + e->str_val + "'",
+                              "E026",
+                              "unknown layer member",
+                              sug.empty()
+                                  ? ("declare '" + e->str_val + "' inside `layer " + base.ref_name + "[...](...) { ... }`")
+                                  : ("did you mean '." + sug + "'?"));
+                        return OomType::scalar(OomType::Kind::Error);
                     }
-                    error(e->span, "Layer '" + base.ref_name + "' has no member '" + e->str_val + "'");
+                    error(e->span,
+                          "Layer '" + base.ref_name + "' has no member '" + e->str_val + "'",
+                          "E026",
+                          "unknown layer member",
+                          "check weight/prefix names declared inside `layer " + base.ref_name + "`");
                     return OomType::scalar(OomType::Kind::Error);
                 }
-                error(e->span, "Cannot access member '." + e->str_val + "' on type " + base.to_string());
+                error(e->span,
+                      "Cannot access member '." + e->str_val + "' on type " + base.to_string(),
+                      "E033",
+                      "type " + base.to_string() + " has no fields",
+                      "member access `.field` is only supported on `Arch` and `Layer` values (or method calls on `Config` / lists)");
                 return OomType::scalar(OomType::Kind::Error);
             }
             case Expr::Kind::Index: {
                 OomType base = check_expr(e->lhs);
                 OomType idx  = check_expr(e->rhs);
                 if (idx.kind != OomType::Kind::Int && idx.kind != OomType::Kind::Error) {
-                    error(e->rhs->span, "Index must be int, got " + idx.to_string());
+                    error(e->rhs->span,
+                          "Index expression must be int, got " + idx.to_string(),
+                          "E033",
+                          "expected int index",
+                          "use an integer index such as loop variable `l` or an integer literal");
                 }
-                if (base.kind == OomType::Kind::LayerRef) return base;
-                if (base.kind == OomType::Kind::IntList)  return OomType::scalar(OomType::Kind::Int);
-                if (base.kind == OomType::Kind::StrList)  return OomType::scalar(OomType::Kind::String);
-                if (base.kind == OomType::Kind::Error)    return base;
-                error(e->span, "Type " + base.to_string() + " is not indexable");
+                if (base.kind == OomType::Kind::LayerRef)  return base;
+                if (base.kind == OomType::Kind::IntList)   return OomType::scalar(OomType::Kind::Int);
+                if (base.kind == OomType::Kind::FloatList) return OomType::scalar(OomType::Kind::Float);
+                if (base.kind == OomType::Kind::StrList)   return OomType::scalar(OomType::Kind::String);
+                if (base.kind == OomType::Kind::Error)     return base;
+                error(e->span,
+                      "Type " + base.to_string() + " is not indexable",
+                      "E033",
+                      "cannot index " + base.to_string(),
+                      "indexing `[i]` is supported on `layer` groups (e.g. `a.blk[l]`) and list values (`int[]`, `float[]`, `string[]`)");
                 return OomType::scalar(OomType::Kind::Error);
             }
             case Expr::Kind::Unary: {
@@ -1088,14 +1616,22 @@ private:
                 if (sub.kind == OomType::Kind::Error) return sub;
                 if (e->op == TokenKind::Bang) {
                     if (sub.kind != OomType::Kind::Bool) {
-                        error(e->span, "Operator '!' requires bool, got " + sub.to_string());
+                        error(e->span,
+                              "Logical negation '!' requires bool, got " + sub.to_string(),
+                              "E033",
+                              "expected bool operand",
+                              "use a boolean expression or comparison with '!'");
                         return OomType::scalar(OomType::Kind::Error);
                     }
                     return OomType::scalar(OomType::Kind::Bool);
                 }
                 if (e->op == TokenKind::Minus) {
-                    if (sub.kind != OomType::Kind::Int && sub.kind != OomType::Kind::Float) {
-                        error(e->span, "Unary '-' requires numeric operand, got " + sub.to_string());
+                    if (!is_numeric_type(sub)) {
+                        error(e->span,
+                              "Unary '-' requires numeric operand (int or float), got " + sub.to_string(),
+                              "E033",
+                              "expected int or float",
+                              "unary '-' cannot be applied to " + sub.to_string());
                         return OomType::scalar(OomType::Kind::Error);
                     }
                     return sub;
@@ -1110,7 +1646,12 @@ private:
                 }
                 if (e->op == TokenKind::AmpAmp || e->op == TokenKind::BarBar) {
                     if (lt.kind != OomType::Kind::Bool || rt.kind != OomType::Kind::Bool) {
-                        error(e->span, "Logical operator requires bool operands");
+                        error(e->span,
+                              std::string("Logical operator '") + token_kind_name(e->op) +
+                                  "' requires bool operands, got " + lt.to_string() + " and " + rt.to_string(),
+                              "E033",
+                              "expected bool operands",
+                              "convert both sides to boolean comparisons");
                     }
                     return OomType::scalar(OomType::Kind::Bool);
                 }
@@ -1119,15 +1660,20 @@ private:
                     e->op == TokenKind::Gt || e->op == TokenKind::GtEq) {
                     return OomType::scalar(OomType::Kind::Bool);
                 }
-                // String concatenation `+`
                 if (e->op == TokenKind::Plus && lt.kind == OomType::Kind::String && rt.kind == OomType::Kind::String) {
                     return OomType::scalar(OomType::Kind::String);
                 }
-                const bool lnum = (lt.kind == OomType::Kind::Int || lt.kind == OomType::Kind::Float);
-                const bool rnum = (rt.kind == OomType::Kind::Int || rt.kind == OomType::Kind::Float);
-                if (!lnum || !rnum) {
-                    error(e->span, "Arithmetic operator requires numeric operands, got " +
-                                   lt.to_string() + " and " + rt.to_string());
+                if (!is_numeric_type(lt) || !is_numeric_type(rt)) {
+                    std::string hint = "both operands must be int or float";
+                    if (lt.kind == OomType::Kind::Tensor || rt.kind == OomType::Kind::Tensor) {
+                        hint = "for tensor elementwise math use pipeline ops `a >> add(b)` or `a >> mul(b)`, not `+`/`*`";
+                    }
+                    error(e->span,
+                          "Arithmetic operator requires numeric operands, got " +
+                              lt.to_string() + " and " + rt.to_string(),
+                          "E033",
+                          "non-numeric operand",
+                          hint);
                     return OomType::scalar(OomType::Kind::Error);
                 }
                 if (lt.kind == OomType::Kind::Float || rt.kind == OomType::Kind::Float) {
@@ -1138,7 +1684,11 @@ private:
             case Expr::Kind::Ternary: {
                 OomType ct = check_expr(e->cond);
                 if (ct.kind != OomType::Kind::Bool && ct.kind != OomType::Kind::Error) {
-                    error(e->cond->span, "Ternary condition must be bool, got " + ct.to_string());
+                    error(e->cond->span,
+                          "Ternary condition must be bool, got " + ct.to_string(),
+                          "E033",
+                          "expected bool condition",
+                          "write `bool_expr ? true_val : false_val`");
                 }
                 OomType tt = check_expr(e->lhs);
                 OomType ft = check_expr(e->rhs);
@@ -1146,7 +1696,11 @@ private:
                 if (ft.kind == OomType::Kind::Error) return tt;
                 if (tt.kind == OomType::Kind::Tensor && ft.kind == OomType::Kind::Tensor) {
                     if (tt.dims.size() != ft.dims.size()) {
-                        error(e->span, "Ternary branch tensor rank mismatch: " + tt.to_string() + " vs " + ft.to_string());
+                        error(e->span,
+                              "Ternary branch tensor rank mismatch: " + tt.to_string() + " vs " + ft.to_string(),
+                              "E031",
+                              "incompatible branch tensor ranks",
+                              "ensure both branches of `? :` produce tensors with the same rank");
                         return tt;
                     }
                     std::vector<SymDim> unified;
@@ -1167,13 +1721,483 @@ private:
             case Expr::Kind::Pipe: {
                 OomType lhs_ty = check_expr(e->lhs);
                 if (!e->rhs || e->rhs->kind != Expr::Kind::Call) {
-                    error(e->span, "Right-hand side of '>>' must be an operator call");
+                    error(e->span,
+                          "Right-hand side of '>>' must be an operator call",
+                          "E034",
+                          "expected operator call after '>>'",
+                          "pipe into an operator call, e.g. `x >> linear(a.w1) >> relu()`");
                     return OomType::scalar(OomType::Kind::Error);
                 }
                 return check_pipe_op(lhs_ty, e->rhs);
             }
         }
         return OomType::scalar(OomType::Kind::Error);
+    }
+
+    // ------------------------------------------------------------------------
+    // 3b. Built-in `fn train` Spec Constructors
+    // ------------------------------------------------------------------------
+    OomType check_dataset_call(const ExprPtr& call) {
+        if (call->lhs) {
+            for (const auto& doc : oom_train_builtin_docs()) {
+                if (doc.name == "dataset") {
+                    add_hover(call->lhs->span, "```oom\n" + doc.signature + "\n```\n" + doc.summary);
+                    break;
+                }
+            }
+        }
+        if (!in_train_) {
+            error(call->span,
+                  "'dataset(...)' can only be called inside 'fn train(a: Arch, cfg: Config) -> TrainSpec'",
+                  "E050",
+                  "training constructor outside 'fn train'",
+                  "move this `dataset(...)` call into `fn train(a: Arch, cfg: Config) -> TrainSpec`");
+        }
+
+        bool has_format = false;
+        std::unordered_set<std::string> seen_keys;
+        size_t pos_idx = 0;
+
+        for (const auto& a : call->args) {
+            OomType at = check_expr(a.value);
+            if (a.name.empty()) {
+                if (pos_idx == 0 && !has_format) {
+                    has_format = true;
+                    seen_keys.insert("format");
+                    if (at.kind != OomType::Kind::String && at.kind != OomType::Kind::Error) {
+                        error(a.value->span,
+                              "dataset() 'format' must be string, got " + at.to_string(),
+                              "E052",
+                              "expected string format name",
+                              "pass a format string such as `format=\"idx\"`, `\"token_bin\"`, `\"text_tokens\"`, `\"csv\"`, `\"jsonl\"`, or a custom registered loader name");
+                    } else if (auto s = try_const_str(a.value); s.has_value() && s->empty()) {
+                        error(a.value->span,
+                              "dataset() 'format' must be a non-empty string",
+                              "E052",
+                              "empty format string",
+                              "specify a dataset loader format, e.g. `format=\"idx\"` or `format=\"csv\"`");
+                    }
+                } else {
+                    error(a.value->span,
+                          "dataset() extra arguments must use named `key=value` syntax",
+                          "E052",
+                          "unexpected positional argument",
+                          "name each dataset attribute, e.g. `dataset(format=\"idx\", images=\"...\", labels=\"...\")`");
+                }
+                ++pos_idx;
+                continue;
+            }
+
+            if (!seen_keys.insert(a.name).second) {
+                error(a.name_span,
+                      "Duplicate argument '" + a.name + "' in dataset()",
+                      "E052",
+                      "duplicate key",
+                      "remove the duplicate `" + a.name + "=` argument");
+                continue;
+            }
+
+            if (a.name == "format") {
+                has_format = true;
+                if (at.kind != OomType::Kind::String && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "dataset() 'format' must be string, got " + at.to_string(),
+                          "E052",
+                          "expected string",
+                          "example: `dataset(format=\"idx\", ...)`");
+                } else if (auto s = try_const_str(a.value); s.has_value() && s->empty()) {
+                    error(a.value->span,
+                          "dataset() 'format' must be a non-empty string",
+                          "E052",
+                          "empty format name",
+                          "specify a dataset format name such as \"idx\", \"token_bin\", \"text_tokens\", \"csv\", \"jsonl\", or a custom plugin format");
+                }
+            } else {
+                if (!is_dataset_attr_value_type(at)) {
+                    error(a.value->span,
+                          "dataset() attribute '" + a.name + "' has unsupported value type " + at.to_string(),
+                          "E052",
+                          "unsupported dataset attribute type",
+                          "dataset attributes accept string, int, float, bool, or string/number array literals");
+                }
+            }
+        }
+
+        if (!has_format) {
+            error(call->span,
+                  "dataset() requires a 'format' string argument (e.g. format=\"idx\")",
+                  "E052",
+                  "missing required 'format' argument",
+                  "add `format=\"idx\"` (or \"token_bin\", \"text_tokens\", \"csv\", \"jsonl\", or any custom loader format)");
+        }
+        return OomType::scalar(OomType::Kind::DatasetSpec);
+    }
+
+    OomType check_optimizer_call(const ExprPtr& call) {
+        if (call->lhs) {
+            for (const auto& doc : oom_train_builtin_docs()) {
+                if (doc.name == "optimizer") {
+                    add_hover(call->lhs->span, "```oom\n" + doc.signature + "\n```\n" + doc.summary);
+                    break;
+                }
+            }
+        }
+        if (!in_train_) {
+            error(call->span,
+                  "'optimizer(...)' can only be called inside 'fn train(a: Arch, cfg: Config) -> TrainSpec'",
+                  "E050",
+                  "training constructor outside 'fn train'",
+                  "move this `optimizer(...)` call into `fn train(a: Arch, cfg: Config) -> TrainSpec`");
+        }
+
+        static const std::vector<std::string> kValidKeys = {
+            "type", "lr", "weight_decay", "beta1", "beta2", "grad_clip", "schedule", "warmup_steps"
+        };
+        std::unordered_set<std::string> seen_keys;
+        size_t pos_idx = 0;
+
+        for (const auto& a : call->args) {
+            OomType at = check_expr(a.value);
+            std::string key = a.name;
+            SourceSpan kspan = a.name.empty() ? a.value->span : a.name_span;
+
+            if (key.empty()) {
+                if (pos_idx == 0) {
+                    key = "type";
+                } else {
+                    error(a.value->span,
+                          "optimizer() arguments must use named `key=value` syntax",
+                          "E053",
+                          "unexpected positional argument",
+                          "example: `optimizer(type=\"adamw\", lr=0.001, weight_decay=0.0001)`");
+                    ++pos_idx;
+                    continue;
+                }
+                ++pos_idx;
+            }
+
+            if (!seen_keys.insert(key).second) {
+                error(kspan,
+                      "Duplicate argument '" + key + "' in optimizer()",
+                      "E053",
+                      "duplicate argument",
+                      "remove the duplicate `" + key + "=` entry");
+                continue;
+            }
+
+            if (key == "type") {
+                if (at.kind != OomType::Kind::String && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "optimizer() 'type' must be string (\"adamw\" or \"sgd\"), got " + at.to_string(),
+                          "E053",
+                          "expected string",
+                          "set `type=\"adamw\"` or `type=\"sgd\"`");
+                } else if (auto s = try_const_str(a.value); s.has_value() && *s != "adamw" && *s != "sgd") {
+                    std::string sug = suggest_closest(*s, {"adamw", "sgd"});
+                    error(a.value->span,
+                          "Unknown optimizer type '" + *s + "' (supported: \"adamw\", \"sgd\")",
+                          "E053",
+                          "unsupported optimizer type",
+                          sug.empty() ? "use `type=\"adamw\"` or `type=\"sgd\"`"
+                                      : ("did you mean `type=\"" + sug + "\"`?"));
+                }
+            } else if (key == "lr") {
+                if (!is_numeric_type(at) && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "optimizer() 'lr' must be float, got " + at.to_string(),
+                          "E053", "expected float", "specify a positive learning rate such as `lr=0.001`");
+                } else if (auto v = try_const_double(a.value); v.has_value() && *v <= 0.0) {
+                    error(a.value->span,
+                          "optimizer() 'lr' must be > 0, got " + std::to_string(*v),
+                          "E053", "non-positive learning rate", "set a positive learning rate, e.g. `lr=0.001`");
+                }
+            } else if (key == "weight_decay" || key == "grad_clip") {
+                if (!is_numeric_type(at) && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "optimizer() '" + key + "' must be float, got " + at.to_string(),
+                          "E053", "expected float", "use a non-negative float value, e.g. `" + key + "=0.0`");
+                } else if (auto v = try_const_double(a.value); v.has_value() && *v < 0.0) {
+                    error(a.value->span,
+                          "optimizer() '" + key + "' must be >= 0, got " + std::to_string(*v),
+                          "E053", "negative value not allowed", "set `" + key + "` to 0.0 or a positive number");
+                }
+            } else if (key == "beta1" || key == "beta2") {
+                if (!is_numeric_type(at) && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "optimizer() '" + key + "' must be float in (0, 1), got " + at.to_string(),
+                          "E053", "expected float", "typical values: `beta1=0.9, beta2=0.999`");
+                } else if (auto v = try_const_double(a.value); v.has_value() && (*v <= 0.0 || *v >= 1.0)) {
+                    error(a.value->span,
+                          "optimizer() '" + key + "' must be strictly between 0 and 1, got " + std::to_string(*v),
+                          "E053", "out of valid range (0, 1)", "use standard AdamW values like `beta1=0.9, beta2=0.999`");
+                }
+            } else if (key == "schedule") {
+                if (at.kind != OomType::Kind::String && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "optimizer() 'schedule' must be string, got " + at.to_string(),
+                          "E053", "expected string", "set `schedule=\"constant\"`, `\"cosine\"`, or `\"linear_warmup\"`");
+                } else if (auto s = try_const_str(a.value);
+                           s.has_value() && *s != "constant" && *s != "cosine" && *s != "linear_warmup") {
+                    std::string sug = suggest_closest(*s, {"constant", "cosine", "linear_warmup"});
+                    error(a.value->span,
+                          "Unknown LR schedule '" + *s + "' (supported: \"constant\", \"cosine\", \"linear_warmup\")",
+                          "E053", "unsupported schedule",
+                          sug.empty() ? "use \"constant\", \"cosine\", or \"linear_warmup\""
+                                      : ("did you mean `schedule=\"" + sug + "\"`?"));
+                }
+            } else if (key == "warmup_steps") {
+                if (at.kind != OomType::Kind::Int && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "optimizer() 'warmup_steps' must be int, got " + at.to_string(),
+                          "E053", "expected int", "pass a non-negative integer, e.g. `warmup_steps=100`");
+                } else if (auto v = try_const_int(a.value); v.has_value() && *v < 0) {
+                    error(a.value->span,
+                          "optimizer() 'warmup_steps' must be >= 0, got " + std::to_string(*v),
+                          "E053", "negative warmup_steps", "set `warmup_steps=0` or a positive integer");
+                }
+            } else {
+                std::string sug = suggest_closest(key, kValidKeys);
+                error(kspan,
+                      "Unknown argument '" + key + "' in optimizer()",
+                      "E053",
+                      "unrecognized parameter",
+                      sug.empty()
+                          ? "valid optimizer() arguments: type, lr, weight_decay, beta1, beta2, grad_clip, schedule, warmup_steps"
+                          : ("did you mean '" + sug + "'?"));
+            }
+        }
+        return OomType::scalar(OomType::Kind::OptimizerSpec);
+    }
+
+    OomType check_checkpoint_call(const ExprPtr& call) {
+        if (call->lhs) {
+            for (const auto& doc : oom_train_builtin_docs()) {
+                if (doc.name == "checkpoint") {
+                    add_hover(call->lhs->span, "```oom\n" + doc.signature + "\n```\n" + doc.summary);
+                    break;
+                }
+            }
+        }
+        if (!in_train_) {
+            error(call->span,
+                  "'checkpoint(...)' can only be called inside 'fn train(a: Arch, cfg: Config) -> TrainSpec'",
+                  "E050",
+                  "training constructor outside 'fn train'",
+                  "move this `checkpoint(...)` call into `fn train(a: Arch, cfg: Config) -> TrainSpec`");
+        }
+
+        static const std::vector<std::string> kValidKeys = {"path", "format", "save_best", "save_every_epochs"};
+        static const std::vector<std::string> kValidFormats = {"auto", "gguf", "safetensors", "llama2c", "llmoo"};
+        std::unordered_set<std::string> seen_keys;
+        size_t pos_idx = 0;
+
+        for (const auto& a : call->args) {
+            OomType at = check_expr(a.value);
+            std::string key = a.name;
+            SourceSpan kspan = a.name.empty() ? a.value->span : a.name_span;
+
+            if (key.empty()) {
+                if (pos_idx == 0) {
+                    key = "path";
+                } else {
+                    error(a.value->span,
+                          "checkpoint() arguments must use named `key=value` syntax",
+                          "E054", "unexpected positional argument",
+                          "example: `checkpoint(path=\"model.gguf\", format=\"gguf\", save_best=true)`");
+                    ++pos_idx;
+                    continue;
+                }
+                ++pos_idx;
+            }
+
+            if (!seen_keys.insert(key).second) {
+                error(kspan, "Duplicate argument '" + key + "' in checkpoint()", "E054",
+                      "duplicate argument", "remove the duplicate `" + key + "=` entry");
+                continue;
+            }
+
+            if (key == "path") {
+                if (at.kind != OomType::Kind::String && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "checkpoint() 'path' must be string, got " + at.to_string(),
+                          "E054", "expected string path", "example: `path=\"mnist_mlp.gguf\"`");
+                }
+            } else if (key == "format") {
+                if (at.kind != OomType::Kind::String && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "checkpoint() 'format' must be string, got " + at.to_string(),
+                          "E054", "expected string format", "supported formats: \"auto\", \"gguf\", \"safetensors\", \"llama2c\", \"llmoo\"");
+                } else if (auto s = try_const_str(a.value); s.has_value() &&
+                           std::find(kValidFormats.begin(), kValidFormats.end(), *s) == kValidFormats.end()) {
+                    std::string sug = suggest_closest(*s, kValidFormats);
+                    error(a.value->span,
+                          "Unknown checkpoint format '" + *s + "' (supported: \"auto\", \"gguf\", \"safetensors\", \"llama2c\", \"llmoo\")",
+                          "E054", "unsupported checkpoint format",
+                          sug.empty() ? "use \"auto\", \"gguf\", \"safetensors\", \"llama2c\", or \"llmoo\""
+                                      : ("did you mean `format=\"" + sug + "\"`?"));
+                }
+            } else if (key == "save_best") {
+                if (at.kind != OomType::Kind::Bool && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "checkpoint() 'save_best' must be bool, got " + at.to_string(),
+                          "E054", "expected bool", "set `save_best=true` or `save_best=false`");
+                }
+            } else if (key == "save_every_epochs") {
+                if (at.kind != OomType::Kind::Int && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "checkpoint() 'save_every_epochs' must be int, got " + at.to_string(),
+                          "E054", "expected int", "use a non-negative integer, e.g. `save_every_epochs=1`");
+                } else if (auto v = try_const_int(a.value); v.has_value() && *v < 0) {
+                    error(a.value->span,
+                          "checkpoint() 'save_every_epochs' must be >= 0, got " + std::to_string(*v),
+                          "E054", "negative epoch interval", "use `0` to disable periodic saves or a positive integer");
+                }
+            } else {
+                std::string sug = suggest_closest(key, kValidKeys);
+                error(kspan,
+                      "Unknown argument '" + key + "' in checkpoint()",
+                      "E054", "unrecognized parameter",
+                      sug.empty()
+                          ? "valid checkpoint() arguments: path, format, save_best, save_every_epochs"
+                          : ("did you mean '" + sug + "'?"));
+            }
+        }
+        return OomType::scalar(OomType::Kind::CheckpointSpec);
+    }
+
+    OomType check_train_spec_call(const ExprPtr& call) {
+        if (call->lhs) {
+            for (const auto& doc : oom_train_builtin_docs()) {
+                if (doc.name == "train_spec") {
+                    add_hover(call->lhs->span, "```oom\n" + doc.signature + "\n```\n" + doc.summary);
+                    break;
+                }
+            }
+        }
+        if (!in_train_) {
+            error(call->span,
+                  "'train_spec(...)' can only be called inside 'fn train(a: Arch, cfg: Config) -> TrainSpec'",
+                  "E050",
+                  "training constructor outside 'fn train'",
+                  "move this `train_spec(...)` call into `fn train(a: Arch, cfg: Config) -> TrainSpec`");
+        }
+
+        static const std::vector<std::string> kValidKeys = {
+            "data", "optimizer", "loss", "epochs", "batch_size", "seed",
+            "log_every", "log_format", "metrics", "checkpoint"
+        };
+        static const std::vector<std::string> kValidLosses = {"cross_entropy", "causal_lm", "mse"};
+        std::unordered_set<std::string> seen_keys;
+        bool has_data = false;
+
+        for (const auto& a : call->args) {
+            OomType at = check_expr(a.value);
+            if (a.name.empty()) {
+                error(a.value->span,
+                      "train_spec() arguments must be named `key=value` pairs",
+                      "E055", "positional argument not allowed",
+                      "example: `train_spec(data=data, optimizer=opt, loss=\"cross_entropy\", epochs=5, batch_size=64)`");
+                continue;
+            }
+            const std::string& key = a.name;
+            if (!seen_keys.insert(key).second) {
+                error(a.name_span, "Duplicate argument '" + key + "' in train_spec()", "E055",
+                      "duplicate argument", "remove the duplicate `" + key + "=` entry");
+                continue;
+            }
+
+            if (key == "data") {
+                has_data = true;
+                if (at.kind != OomType::Kind::DatasetSpec && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "train_spec() 'data' must be DatasetSpec, got " + at.to_string(),
+                          "E055", "expected DatasetSpec", "construct it with `dataset(format=\"...\", ...)`");
+                }
+            } else if (key == "optimizer") {
+                if (at.kind != OomType::Kind::OptimizerSpec && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "train_spec() 'optimizer' must be OptimizerSpec, got " + at.to_string(),
+                          "E055", "expected OptimizerSpec", "construct it with `optimizer(type=\"adamw\", lr=0.001)`");
+                }
+            } else if (key == "checkpoint") {
+                if (at.kind != OomType::Kind::CheckpointSpec && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "train_spec() 'checkpoint' must be CheckpointSpec, got " + at.to_string(),
+                          "E055", "expected CheckpointSpec", "construct it with `checkpoint(path=\"model.gguf\", format=\"gguf\")`");
+                }
+            } else if (key == "loss") {
+                if (at.kind != OomType::Kind::String && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "train_spec() 'loss' must be string, got " + at.to_string(),
+                          "E055", "expected string", "supported losses: \"cross_entropy\", \"causal_lm\", \"mse\"");
+                } else if (auto s = try_const_str(a.value); s.has_value() &&
+                           std::find(kValidLosses.begin(), kValidLosses.end(), *s) == kValidLosses.end()) {
+                    std::string sug = suggest_closest(*s, kValidLosses);
+                    error(a.value->span,
+                          "Unknown loss type '" + *s + "' (supported: \"cross_entropy\", \"causal_lm\", \"mse\")",
+                          "E055", "unsupported loss function",
+                          sug.empty() ? "use \"cross_entropy\", \"causal_lm\", or \"mse\""
+                                      : ("did you mean `loss=\"" + sug + "\"`?"));
+                }
+            } else if (key == "epochs" || key == "batch_size") {
+                if (at.kind != OomType::Kind::Int && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "train_spec() '" + key + "' must be int, got " + at.to_string(),
+                          "E055", "expected positive int", "example: `epochs=8, batch_size=64`");
+                } else if (auto v = try_const_int(a.value); v.has_value() && *v <= 0) {
+                    error(a.value->span,
+                          "train_spec() '" + key + "' must be > 0, got " + std::to_string(*v),
+                          "E055", "must be strictly positive", "set `" + key + "` to a positive integer (e.g. `>= 1`)");
+                }
+            } else if (key == "seed") {
+                if (at.kind != OomType::Kind::Int && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "train_spec() 'seed' must be int, got " + at.to_string(),
+                          "E055", "expected int", "example: `seed=42`");
+                }
+            } else if (key == "log_every") {
+                if (at.kind != OomType::Kind::Int && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "train_spec() 'log_every' must be int, got " + at.to_string(),
+                          "E055", "expected int", "example: `log_every=10`");
+                } else if (auto v = try_const_int(a.value); v.has_value() && *v < 0) {
+                    error(a.value->span,
+                          "train_spec() 'log_every' must be >= 0, got " + std::to_string(*v),
+                          "E055", "negative log interval", "set `log_every=10` (or `0` to log per epoch only)");
+                }
+            } else if (key == "log_format") {
+                if (at.kind != OomType::Kind::String && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "train_spec() 'log_format' must be string, got " + at.to_string(),
+                          "E055", "expected string template",
+                          "example: `log_format=\"[Epoch {epoch}/{epochs}] loss={loss} acc={acc}\"`");
+                }
+            } else if (key == "metrics") {
+                bool is_empty_list = (a.value && a.value->kind == Expr::Kind::ListLit && a.value->elements.empty());
+                if (!is_empty_list && at.kind != OomType::Kind::StrList && at.kind != OomType::Kind::Error) {
+                    error(a.value->span,
+                          "train_spec() 'metrics' must be string[], got " + at.to_string(),
+                          "E055", "expected string array", "example: `metrics=[\"loss\", \"accuracy\"]`");
+                }
+            } else {
+                std::string sug = suggest_closest(key, kValidKeys);
+                error(a.name_span,
+                      "Unknown argument '" + key + "' in train_spec()",
+                      "E055", "unrecognized parameter",
+                      sug.empty()
+                          ? "valid train_spec() arguments: data, optimizer, loss, epochs, batch_size, seed, log_every, log_format, metrics, checkpoint"
+                          : ("did you mean '" + sug + "'?"));
+            }
+        }
+
+        if (!has_data) {
+            error(call->span,
+                  "train_spec() requires a 'data=...' DatasetSpec argument",
+                  "E055",
+                  "missing required 'data' argument",
+                  "pass `data=dataset(format=\"...\", ...)` inside `train_spec(...)`");
+        }
+        return OomType::scalar(OomType::Kind::TrainSpec);
     }
 
     OomType check_call(const ExprPtr& call) {
@@ -1191,46 +2215,79 @@ private:
                 if (m == "int_list") return OomType::scalar(OomType::Kind::IntList);
                 if (m == "str_list") return OomType::scalar(OomType::Kind::StrList);
                 if (m == "has")      return OomType::scalar(OomType::Kind::Bool);
-                error(call->span, "Unknown Config method '." + m + "(...)'");
+                std::string sug = suggest_closest(m, {"int", "float", "bool", "str", "int_list", "str_list", "has"});
+                error(call->span,
+                      "Unknown Config method '." + m + "(...)'",
+                      "E034",
+                      "invalid Config method",
+                      sug.empty()
+                          ? "valid Config methods are: int, float, bool, str, int_list, str_list, has"
+                          : ("did you mean 'cfg." + sug + "(...)'?"));
                 return OomType::scalar(OomType::Kind::Error);
             }
-            if (obj.kind == OomType::Kind::IntList || obj.kind == OomType::Kind::StrList) {
+            if (obj.kind == OomType::Kind::IntList || obj.kind == OomType::Kind::FloatList ||
+                obj.kind == OomType::Kind::StrList) {
                 if (m == "contains") return OomType::scalar(OomType::Kind::Bool);
                 if (m == "len")      return OomType::scalar(OomType::Kind::Int);
-                error(call->span, "Unknown list method '." + m + "(...)'");
+                std::string sug = suggest_closest(m, {"contains", "len"});
+                error(call->span,
+                      "Unknown list method '." + m + "(...)'",
+                      "E034",
+                      "invalid list method",
+                      sug.empty() ? "valid list methods are: .len() and .contains(val)"
+                                  : ("did you mean '." + sug + "(...)'?"));
                 return OomType::scalar(OomType::Kind::Error);
             }
             if (obj.kind == OomType::Kind::Error) return obj;
-            error(call->span, "Type " + obj.to_string() + " has no method '." + m + "'");
+            error(call->span,
+                  "Type " + obj.to_string() + " has no method '." + m + "'",
+                  "E034",
+                  "unknown method",
+                  "methods are only supported on `Config` and list types");
             return OomType::scalar(OomType::Kind::Error);
         }
 
         const std::string& fn = call->str_val;
+        if (fn == "dataset")    return check_dataset_call(call);
+        if (fn == "optimizer")  return check_optimizer_call(call);
+        if (fn == "checkpoint") return check_checkpoint_call(call);
+        if (fn == "train_spec") return check_train_spec_call(call);
+
         if (fn == "exists") {
             if (call->args.size() != 1) {
-                error(call->span, "'exists(...)' expects exactly 1 argument");
+                error(call->span,
+                      "'exists(...)' expects exactly 1 argument, got " + std::to_string(call->args.size()),
+                      "E035", "wrong argument count", "example: `exists(b.attn_q_norm)`");
                 return OomType::scalar(OomType::Kind::Bool);
             }
             OomType at = check_expr(call->args[0].value);
             if (at.kind != OomType::Kind::Weight && at.kind != OomType::Kind::Prefix &&
                 at.kind != OomType::Kind::Tensor && at.kind != OomType::Kind::String &&
                 at.kind != OomType::Kind::Error) {
-                error(call->args[0].value->span, "'exists(...)' expects a weight, prefix, tensor, or string, got " + at.to_string());
+                error(call->args[0].value->span,
+                      "'exists(...)' expects a weight, prefix, tensor, or string, got " + at.to_string(),
+                      "E033", "unsupported argument for exists()", "pass a weight (e.g. `a.output`), prefix, or tensor slot");
             }
             return OomType::scalar(OomType::Kind::Bool);
         }
         if (fn == "dim") {
             if (call->args.size() < 2 || call->args.size() > 3) {
-                error(call->span, "'dim(weight, axis, fallback?)' expects 2 or 3 arguments");
+                error(call->span,
+                      "'dim(weight, axis, fallback?)' expects 2 or 3 arguments, got " + std::to_string(call->args.size()),
+                      "E035", "wrong argument count", "example: `dim(b.attn_q, 1, 0)`");
                 return OomType::scalar(OomType::Kind::Int);
             }
             OomType wt = check_expr(call->args[0].value);
             if (wt.kind != OomType::Kind::Weight && wt.kind != OomType::Kind::Error) {
-                error(call->args[0].value->span, "'dim(...)' first argument must be a weight, got " + wt.to_string());
+                error(call->args[0].value->span,
+                      "'dim(...)' first argument must be a weight, got " + wt.to_string(),
+                      "E033", "expected weight", "pass a declared weight such as `b.attn_q`");
             }
             OomType ax = check_expr(call->args[1].value);
             if (ax.kind != OomType::Kind::Int && ax.kind != OomType::Kind::Error) {
-                error(call->args[1].value->span, "'dim(...)' axis must be int, got " + ax.to_string());
+                error(call->args[1].value->span,
+                      "'dim(...)' axis must be int, got " + ax.to_string(),
+                      "E033", "expected int axis", "pass axis `0` (in_features) or `1` (out_features)");
             }
             if (call->args.size() == 3) {
                 (void)check_expr(call->args[2].value);
@@ -1238,13 +2295,17 @@ private:
             return OomType::scalar(OomType::Kind::Int);
         }
         if (fn == "sqrt") {
-            if (call->args.size() != 1) error(call->span, "'sqrt(x)' expects 1 argument");
-            else (void)check_expr(call->args[0].value);
+            if (call->args.size() != 1) {
+                error(call->span, "'sqrt(x)' expects 1 argument", "E035", "wrong argument count", "example: `sqrt(a.head_dim)`");
+            } else {
+                (void)check_expr(call->args[0].value);
+            }
             return OomType::scalar(OomType::Kind::Float);
         }
         if (fn == "max" || fn == "min") {
             if (call->args.size() != 2) {
-                error(call->span, "'" + fn + "(a, b)' expects 2 arguments");
+                error(call->span, "'" + fn + "(a, b)' expects 2 arguments", "E035", "wrong argument count",
+                      "example: `" + fn + "(1, a.n_head)`");
                 return OomType::scalar(OomType::Kind::Int);
             }
             OomType a = check_expr(call->args[0].value);
@@ -1263,12 +2324,40 @@ private:
             return OomType::scalar(OomType::Kind::Int);
         }
         if (fn == "uninit") {
-            error(call->span, "`uninit()` may only be used as the initializer of a typed `let mut x: T = uninit();`");
+            error(call->span,
+                  "`uninit()` may only be used as the initializer of a typed `let mut x: T = uninit();`",
+                  "E035",
+                  "uninit() cannot be used inside an expression",
+                  "write `let mut x: f32[B, _, D] = uninit();`");
             return OomType::scalar(OomType::Kind::Error);
         }
 
-        error(call->span, "Unknown function '" + fn + "'");
+        // Check arguments so nested errors (e.g. unknown weight `a.fc1_w`) are still reported clearly!
         for (const auto& a : call->args) (void)check_expr(a.value);
+
+        if (is_pipeline_only_op_name(fn) || imported_ops_.count(fn)) {
+            error(call->span,
+                  "Pipeline operator '" + fn + "' must be called with '>>', not as a standalone function",
+                  "E034",
+                  "missing '>>' pipeline operator",
+                  "pipe the input tensor into '" + fn + "', e.g. `x >> " + fn + "(...)`");
+            return OomType::scalar(OomType::Kind::Error);
+        }
+
+        std::vector<std::string> fn_cands = {"exists", "dim", "sqrt", "max", "min", "int", "float", "uninit"};
+        if (in_train_) {
+            fn_cands.insert(fn_cands.end(), {"dataset", "optimizer", "checkpoint", "train_spec"});
+        }
+        std::string sug = suggest_closest(fn, fn_cands);
+        error(call->span,
+              "Unknown function '" + fn + "'",
+              "E034",
+              "unrecognized function name",
+              sug.empty()
+                  ? (in_train_
+                         ? "inside 'fn train', use `dataset(...)`, `optimizer(...)`, `checkpoint(...)`, or `train_spec(...)`"
+                         : "built-in functions are: exists, dim, sqrt, max, min, int, float; tensor ops use `x >> op(...)`")
+                  : ("did you mean '" + sug + "(...)'?"));
         return OomType::scalar(OomType::Kind::Error);
     }
 
@@ -1289,7 +2378,6 @@ private:
     OomType check_pipe_op(const OomType& in_ty, const ExprPtr& call) {
         const std::string& op = call->str_val;
 
-        // Attach hover docs for operator call
         for (const auto& doc : oom_builtin_op_docs()) {
             if (doc.name == op && call->lhs) {
                 add_hover(call->lhs->span, "```oom\n" + doc.signature + "\n```\n" + doc.summary);
@@ -1302,12 +2390,15 @@ private:
             return in_ty;
         }
         if (in_ty.kind != OomType::Kind::Tensor) {
-            error(call->span, "Operator '" + op + "' requires a tensor input on LHS of '>>', got " + in_ty.to_string());
+            error(call->span,
+                  "Operator '" + op + "' requires a tensor input on LHS of '>>', got " + in_ty.to_string(),
+                  "E033",
+                  "LHS of '>>' is " + in_ty.to_string() + ", expected tensor",
+                  "pipe a tensor variable (e.g. `x` or `tokens`) into `" + op + "(...)`");
             for (const auto& a : call->args) (void)check_expr(a.value);
             return OomType::scalar(OomType::Kind::Error);
         }
 
-        // Check all arg expressions once
         std::vector<OomType> arg_tys;
         arg_tys.reserve(call->args.size());
         for (const auto& a : call->args) arg_tys.push_back(check_expr(a.value));
@@ -1332,15 +2423,29 @@ private:
 
         if (op == "embedding") {
             if (!is_int_dtype(in_ty.dtype)) {
-                error(call->span, "embedding() expects integer token tensor (i32/i64), got " + in_ty.to_string());
+                error(call->span,
+                      "embedding() expects integer token tensor (i32/i64), got " + in_ty.to_string(),
+                      "E030",
+                      "expected i32/i64 token IDs, found " + oom_dtype_str(in_ty.dtype),
+                      "declare the input tensor as `tokens: i32[B, L]` when using `embedding()`");
             }
             auto wt = arg_ty_for(0, "weight");
             if (!wt.has_value() || wt->kind != OomType::Kind::Weight) {
-                error(call->span, "embedding() requires a weight argument of shape [D, V]");
+                if (!wt.has_value() || wt->kind != OomType::Kind::Error) {
+                    error(call->span,
+                          "embedding() requires a weight argument of shape [D, V]",
+                          "E035",
+                          "missing or invalid embedding weight",
+                          "pass a 2D weight declared in 'fn arch', e.g. `tokens >> embedding(a.token_embd)`");
+                }
                 return OomType::scalar(OomType::Kind::Error);
             }
             if (wt->dims.size() != 2) {
-                error(call->span, "embedding() weight must be 2D [D, V], got " + wt->to_string());
+                error(call->span,
+                      "embedding() weight must be 2D [D, V], got " + wt->to_string(),
+                      "E031",
+                      "expected 2D weight [n_embd, n_vocab]",
+                      "declare the embedding table as `f32[n_embd, n_vocab]` in 'fn arch'");
                 return OomType::scalar(OomType::Kind::Error);
             }
             std::vector<SymDim> out_dims = in_ty.dims;
@@ -1350,27 +2455,54 @@ private:
 
         if (op == "linear") {
             if (!is_float_dtype(in_ty.dtype)) {
-                error(call->span, "linear() expects floating-point tensor input, got " + in_ty.to_string());
+                error(call->span,
+                      "linear() expects floating-point tensor input, got " + in_ty.to_string(),
+                      "E030",
+                      "expected f32/f16/bf16 tensor",
+                      "convert integer token IDs to embeddings first with `>> embedding(a.token_embd)`");
             }
             auto wt = arg_ty_for(0, "weight");
             if (!wt.has_value() || wt->kind != OomType::Kind::Weight) {
-                error(call->span, "linear() requires a weight argument of shape [In, Out]");
+                if (!wt.has_value() || wt->kind != OomType::Kind::Error) {
+                    error(call->span,
+                          "linear() requires a weight argument of shape [In, Out]",
+                          "E035",
+                          "expected 2D weight argument",
+                          "pass a weight declared in 'fn arch', e.g. `x >> linear(a.w1, a.b1)`");
+                }
                 return OomType::scalar(OomType::Kind::Error);
             }
             if (wt->dims.size() != 2) {
-                error(call->span, "linear() weight must be 2D [In, Out], got " + wt->to_string());
+                error(call->span,
+                      "linear() weight must be 2D [In, Out], got " + wt->to_string(),
+                      "E031",
+                      "expected 2D weight [In, Out]",
+                      "llmoo linear weights use [in_features, out_features] layout");
                 return OomType::scalar(OomType::Kind::Error);
             }
             if (!in_ty.dims.empty() && !sym_dims_compatible(in_ty.dims.back(), wt->dims[0])) {
-                error(call->span, "linear() input feature dim mismatch: input has " + in_ty.dims.back().to_string() +
-                                  ", but weight '" + wt->ref_name + "' expects " + wt->dims[0].to_string());
+                error(call->span,
+                      "linear() input feature dim mismatch: input has " + in_ty.dims.back().to_string() +
+                          ", but weight '" + wt->ref_name + "' expects " + wt->dims[0].to_string(),
+                      "E032",
+                      "input last dim " + in_ty.dims.back().to_string() + " != weight dim[0] " + wt->dims[0].to_string(),
+                      "ensure weight '" + wt->ref_name + "' has shape [" + in_ty.dims.back().to_string() + ", " +
+                          wt->dims[1].to_string() + "] or project the input tensor first");
             }
             if (auto bt = arg_ty_for(1, "bias"); bt.has_value() && bt->kind != OomType::Kind::Error) {
                 if (bt->kind != OomType::Kind::Weight || bt->dims.size() != 1) {
-                    error(call->span, "linear() bias must be a 1D weight [Out], got " + bt->to_string());
+                    error(call->span,
+                          "linear() bias must be a 1D weight [Out], got " + bt->to_string(),
+                          "E031",
+                          "expected 1D bias weight",
+                          "declare bias as `weight b(\"...\"): f32[" + wt->dims[1].to_string() + "];`");
                 } else if (!sym_dims_compatible(bt->dims[0], wt->dims[1])) {
-                    error(call->span, "linear() bias dim mismatch: bias has " + bt->dims[0].to_string() +
-                                      ", weight output is " + wt->dims[1].to_string());
+                    error(call->span,
+                          "linear() bias dim mismatch: bias has " + bt->dims[0].to_string() +
+                              ", weight output is " + wt->dims[1].to_string(),
+                          "E032",
+                          "bias dim " + bt->dims[0].to_string() + " != weight out_features " + wt->dims[1].to_string(),
+                          "change bias dimension to " + wt->dims[1].to_string());
                 }
             }
             std::vector<SymDim> out_dims = in_ty.dims;
@@ -1381,7 +2513,11 @@ private:
         if (op == "rmsnorm") {
             if (auto wt = arg_ty_for(0, "weight"); wt.has_value() && wt->kind != OomType::Kind::Error) {
                 if (wt->kind != OomType::Kind::Weight || wt->dims.size() != 1) {
-                    error(call->span, "rmsnorm() weight must be a 1D weight, got " + wt->to_string());
+                    error(call->span,
+                          "rmsnorm() weight must be a 1D weight, got " + wt->to_string(),
+                          "E031",
+                          "expected 1D weight [D]",
+                          "declare norm weight as `f32[n_embd]` (or `f32[head_dim]` for QK-norm)");
                 }
             }
             return in_ty;
@@ -1390,14 +2526,28 @@ private:
         if (op == "layernorm") {
             auto wt = arg_ty_for(0, "weight");
             if (!wt.has_value() || wt->kind != OomType::Kind::Weight || wt->dims.size() != 1) {
-                error(call->span, "layernorm() requires a 1D weight argument");
+                if (!wt.has_value() || wt->kind != OomType::Kind::Error) {
+                    error(call->span,
+                          "layernorm() requires a 1D weight argument",
+                          "E035",
+                          "expected 1D scale weight",
+                          "example: `x >> layernorm(a.norm_w, a.norm_b)`");
+                }
             } else if (!in_ty.dims.empty() && !sym_dims_compatible(in_ty.dims.back(), wt->dims[0])) {
-                error(call->span, "layernorm() dim mismatch: input " + in_ty.dims.back().to_string() +
-                                  " vs weight " + wt->dims[0].to_string());
+                error(call->span,
+                      "layernorm() dim mismatch: input " + in_ty.dims.back().to_string() +
+                          " vs weight " + wt->dims[0].to_string(),
+                      "E032",
+                      "feature dim mismatch",
+                      "match the layernorm weight dimension to " + in_ty.dims.back().to_string());
             }
             if (auto bt = arg_ty_for(1, "bias"); bt.has_value() && bt->kind != OomType::Kind::Error) {
                 if (bt->kind != OomType::Kind::Weight || bt->dims.size() != 1) {
-                    error(call->span, "layernorm() bias must be a 1D weight");
+                    error(call->span,
+                          "layernorm() bias must be a 1D weight",
+                          "E031",
+                          "expected 1D bias weight",
+                          "declare layernorm bias as `f32[" + in_ty.dims.back().to_string() + "]`");
                 }
             }
             return in_ty;
@@ -1408,22 +2558,47 @@ private:
         }
 
         if (op == "cache_append" || op == "cache_ring" || op == "cache_set") {
+            if (mod_.train_fn.present) {
+                warn(call->span,
+                     "Inference-only stateful cache op '" + op + "()' is used in 'fn forward' while 'fn train' is defined",
+                     "W001",
+                     "stateful cache op cannot be differentiated across training batches",
+                     "remove '" + op + "()' for training-only models, or guard KV caching behind a config flag (e.g. `if !cfg.bool(\"training\", false)`) so batched training bypasses stateful caches");
+            }
             auto ct = arg_ty_for(0, "cache");
             if (!ct.has_value() || ct->kind != OomType::Kind::Cache) {
-                error(call->span, op + "() requires a declared cache variable from 'fn arch'");
+                if (!ct.has_value() || ct->kind != OomType::Kind::Error) {
+                    error(call->span,
+                          op + "() requires a declared cache variable from 'fn arch'",
+                          "E035",
+                          "expected declared cache variable",
+                          "declare a cache in 'fn arch' (e.g. `cache k_cache: Append<f16>[0, kv_dim];`) and pass `a.k_cache`");
+                }
                 return OomType::scalar(OomType::Kind::Error);
             }
             CacheMode expected_mode = (op == "cache_append") ? CacheMode::Append
                                     : (op == "cache_ring")   ? CacheMode::Ring
                                                              : CacheMode::Set;
             if (ct->cache_mode != expected_mode) {
-                error(call->span, op + "() used on cache '" + ct->ref_name + "' declared with mode " +
-                                  std::string(cache_mode_name(ct->cache_mode)));
+                std::string right_op = (ct->cache_mode == CacheMode::Append) ? "cache_append"
+                                     : (ct->cache_mode == CacheMode::Ring)   ? "cache_ring"
+                                                                             : "cache_set";
+                error(call->span,
+                      op + "() used on cache '" + ct->ref_name + "' declared with mode " +
+                          std::string(cache_mode_name(ct->cache_mode)),
+                      "E036",
+                      "cache mode mismatch",
+                      "use `" + right_op + "(a." + ct->ref_name + ")` or change the cache mode in 'fn arch' to `" +
+                          std::string(cache_mode_name(expected_mode)) + "`");
             }
             if (ct->dims.size() >= 2 && !in_ty.dims.empty() &&
                 !sym_dims_compatible(ct->dims[1], in_ty.dims.back())) {
-                error(call->span, op + "() feature dim mismatch: input " + in_ty.dims.back().to_string() +
-                                  " vs cache '" + ct->ref_name + "' dim " + ct->dims[1].to_string());
+                error(call->span,
+                      op + "() feature dim mismatch: input " + in_ty.dims.back().to_string() +
+                          " vs cache '" + ct->ref_name + "' dim " + ct->dims[1].to_string(),
+                      "E032",
+                      "input dim " + in_ty.dims.back().to_string() + " != cache dim " + ct->dims[1].to_string(),
+                      "update cache '" + ct->ref_name + "' feature dim in 'fn arch' to " + in_ty.dims.back().to_string());
             }
             std::vector<SymDim> out_dims = in_ty.dims;
             if (out_dims.size() >= 2 && op != "cache_set") {
@@ -1437,11 +2612,20 @@ private:
             auto vt = arg_ty_for(1, "v");
             if (!kt.has_value() || kt->kind != OomType::Kind::Tensor ||
                 !vt.has_value() || vt->kind != OomType::Kind::Tensor) {
-                error(call->span, op + "(k, v) requires tensor K and V arguments");
+                error(call->span,
+                      op + "(k, v) requires tensor K and V arguments",
+                      "E035",
+                      "missing or non-tensor K/V arguments",
+                      "example: `q >> " + op + "(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim)`");
                 return OomType::scalar(OomType::Kind::Error);
             }
             if (kt->dims.size() != in_ty.dims.size() || vt->dims.size() != in_ty.dims.size()) {
-                error(call->span, op + "(k, v) Q/K/V tensor ranks must match");
+                error(call->span,
+                      op + "(k, v) Q/K/V tensor ranks must match (Q is " + std::to_string(in_ty.dims.size()) +
+                          "D, K is " + std::to_string(kt->dims.size()) + "D, V is " + std::to_string(vt->dims.size()) + "D)",
+                      "E031",
+                      "Q/K/V rank mismatch",
+                      "ensure Q, K, and V are all 3D tensors [B, L, D]");
             }
             return in_ty;
         }
@@ -1453,15 +2637,26 @@ private:
             auto sv = arg_ty_for(3, "suffix_v");
             if (!pk || pk->kind != OomType::Kind::Cache || !pv || pv->kind != OomType::Kind::Cache ||
                 !sk || sk->kind != OomType::Kind::Tensor || !sv || sv->kind != OomType::Kind::Tensor) {
-                error(call->span, "cascade_gqa_attention(prefix_k, prefix_v, suffix_k, suffix_v) invalid arguments");
+                error(call->span,
+                      "cascade_gqa_attention(prefix_k, prefix_v, suffix_k, suffix_v) invalid arguments",
+                      "E035",
+                      "expected (Cache, Cache, Tensor, Tensor)",
+                      "pass prefix K/V caches and suffix K/V tensors");
             }
             return in_ty;
         }
 
         if (op == "add" || op == "mul" || op == "swiglu" || op == "geglu") {
-            auto ot = arg_ty_for(0, (op == "swiglu" || op == "geglu") ? "gate" : "other");
+            const char* arg_name = (op == "swiglu" || op == "geglu") ? "gate" : "other";
+            auto ot = arg_ty_for(0, arg_name);
             if (!ot.has_value() || ot->kind != OomType::Kind::Tensor) {
-                error(call->span, op + "() requires a tensor argument");
+                if (!ot.has_value() || ot->kind != OomType::Kind::Error) {
+                    error(call->span,
+                          op + "() requires a tensor argument '" + arg_name + "'",
+                          "E035",
+                          "expected tensor argument",
+                          "example: `x >> " + op + "(" + arg_name + ")`");
+                }
                 return OomType::scalar(OomType::Kind::Error);
             }
             tensors_compatible(in_ty, *ot, call->span, op + "()");
@@ -1479,10 +2674,14 @@ private:
         if (op == "scale") {
             auto ft = arg_ty_for(0, "factor");
             if (!ft.has_value()) {
-                error(call->span, "scale() requires a scalar or weight argument");
+                error(call->span,
+                      "scale() requires a scalar or weight argument",
+                      "E035", "missing scale factor", "example: `x >> scale(0.5)` or `x >> scale(a.scale_w)`");
             } else if (ft->kind != OomType::Kind::Float && ft->kind != OomType::Kind::Int &&
                        ft->kind != OomType::Kind::Weight && ft->kind != OomType::Kind::Error) {
-                error(call->span, "scale() argument must be float, int, or weight, got " + ft->to_string());
+                error(call->span,
+                      "scale() argument must be float, int, or weight, got " + ft->to_string(),
+                      "E033", "invalid scale factor", "pass a scalar constant or learned scalar weight");
             }
             return in_ty;
         }
@@ -1491,14 +2690,20 @@ private:
             const NamedArg* off_a = find_arg(call, 0, "offset");
             const NamedArg* len_a = find_arg(call, 1, "len");
             if (!off_a || !len_a) {
-                error(call->span, "slice(offset, len) requires offset and len integer arguments");
+                error(call->span,
+                      "slice(offset, len) requires offset and len integer arguments",
+                      "E035", "missing offset or len", "example: `x >> slice(0, a.head_dim)`");
                 return OomType::scalar(OomType::Kind::Error);
             }
             std::optional<int64_t> off_c, len_c;
             (void)expr_to_sym(off_a->value, &off_c);
             std::string len_s = expr_to_sym(len_a->value, &len_c);
-            if (off_c && *off_c < 0) error(off_a->value->span, "slice() offset must be >= 0");
-            if (len_c && *len_c <= 0) error(len_a->value->span, "slice() len must be > 0");
+            if (off_c && *off_c < 0) {
+                error(off_a->value->span, "slice() offset must be >= 0", "E037", "negative offset", "use an offset >= 0");
+            }
+            if (len_c && *len_c <= 0) {
+                error(len_a->value->span, "slice() len must be > 0", "E037", "non-positive length", "use a positive slice length");
+            }
 
             std::vector<SymDim> out_dims = in_ty.dims;
             if (!out_dims.empty()) {
@@ -1515,7 +2720,9 @@ private:
                 std::optional<int64_t> nc;
                 if (na) (void)expr_to_sym(na->value, &nc);
                 if (!nc.has_value() || *nc < 2) {
-                    error(call->span, "split(n) requires a compile-time constant integer n >= 2");
+                    error(call->span,
+                          "split(n) requires a compile-time constant integer n >= 2",
+                          "E037", "invalid split count", "example: `let (q, k, v) = qkv >> split(3);`");
                     return OomType::scalar(OomType::Kind::Error);
                 }
                 n_parts = *nc;
@@ -1525,8 +2732,12 @@ private:
                 if (part_dims.back().concrete.has_value()) {
                     int64_t d = *part_dims.back().concrete;
                     if (d % n_parts != 0) {
-                        error(call->span, op + "(): last dim " + std::to_string(d) +
-                                          " is not divisible by " + std::to_string(n_parts));
+                        error(call->span,
+                              op + "(): last dim " + std::to_string(d) +
+                                  " is not divisible by " + std::to_string(n_parts),
+                              "E037",
+                              "dim not divisible by " + std::to_string(n_parts),
+                              "use `slice(offset, len)` for uneven splits or adjust the projection output dim");
                     } else {
                         part_dims.back() = SymDim::constant(d / n_parts);
                     }
@@ -1569,12 +2780,17 @@ private:
         if (op == "conv1d") {
             auto wt = arg_ty_for(0, "weight");
             if (!wt.has_value() || wt->kind != OomType::Kind::Weight || (wt->dims.size() != 3 && wt->dims.size() != 2)) {
-                error(call->span, "conv1d() requires weight of shape [Cin, K, Cout] or [Cin, Cout]");
+                error(call->span,
+                      "conv1d() requires weight of shape [Cin, K, Cout] or [Cin, Cout]",
+                      "E031", "expected 2D/3D conv1d weight", "declare conv1d weight as `f32[c_in, kernel_size, c_out]`");
                 return OomType::scalar(OomType::Kind::Error);
             }
             if (!in_ty.dims.empty() && !sym_dims_compatible(in_ty.dims.back(), wt->dims[0])) {
-                error(call->span, "conv1d() input channel mismatch: " + in_ty.dims.back().to_string() +
-                                  " vs weight Cin " + wt->dims[0].to_string());
+                error(call->span,
+                      "conv1d() input channel mismatch: " + in_ty.dims.back().to_string() +
+                          " vs weight Cin " + wt->dims[0].to_string(),
+                      "E032", "channel count mismatch",
+                      "ensure conv1d weight dim[0] matches input channel dim " + in_ty.dims.back().to_string());
             }
             std::vector<SymDim> out_dims = in_ty.dims;
             if (out_dims.size() >= 2) out_dims[out_dims.size() - 2] = SymDim::unknown();
@@ -1584,7 +2800,9 @@ private:
 
         if (op == "mean_pool") {
             if (in_ty.dims.size() < 2) {
-                error(call->span, "mean_pool() requires at least a 2D tensor [.., L, D]");
+                error(call->span,
+                      "mean_pool() requires at least a 2D tensor [.., L, D], got " + in_ty.to_string(),
+                      "E031", "rank must be >= 2", "apply `mean_pool()` to a sequence tensor [B, L, D]");
                 return OomType::scalar(OomType::Kind::Error);
             }
             std::vector<SymDim> out_dims = in_ty.dims;
@@ -1604,7 +2822,11 @@ private:
                 int64_t i0 = (*d0 < 0) ? r + *d0 : *d0;
                 int64_t i1 = (*d1 < 0) ? r + *d1 : *d1;
                 if (i0 < 0 || i0 >= r || i1 < 0 || i1 >= r) {
-                    error(call->span, "transpose() axis out of range for rank " + std::to_string(r));
+                    error(call->span,
+                          "transpose() axis out of range for rank " + std::to_string(r),
+                          "E037", "axis out of bounds",
+                          "valid axes for rank " + std::to_string(r) + " are [-" + std::to_string(r) + ", " +
+                              std::to_string(r - 1) + "]");
                 } else {
                     std::swap(out_dims[static_cast<size_t>(i0)], out_dims[static_cast<size_t>(i1)]);
                 }
@@ -1612,12 +2834,9 @@ private:
             return OomType::tensor(in_ty.dtype, std::move(out_dims));
         }
 
-        // Qwen4 Hyper-Connection & hybrid composite operators
         if (op == "hc_expand") {
             std::vector<SymDim> out_dims = in_ty.dims;
-            if (!out_dims.empty()) {
-                out_dims.back() = SymDim::unknown();
-            }
+            if (!out_dims.empty()) out_dims.back() = SymDim::unknown();
             return OomType::tensor(in_ty.dtype, std::move(out_dims));
         }
         if (op == "hc_pre_mix") {
@@ -1646,7 +2865,9 @@ private:
             auto tgt = arg_ty_for(0, "target");
             auto iw  = arg_ty_for(1, "inject_w");
             if (!tgt || tgt->kind != OomType::Kind::Tensor || !iw || iw->kind != OomType::Kind::Tensor) {
-                error(call->span, "hc_inject(target, inject_w) expects tensor target and inject_w");
+                error(call->span,
+                      "hc_inject(target, inject_w) expects tensor target and inject_w",
+                      "E035", "expected (Tensor, Tensor)", "example: `branch >> hc_inject(hyper, inj_w);`");
                 return OomType::scalar(OomType::Kind::Error);
             }
             return *tgt;
@@ -1662,16 +2883,21 @@ private:
                 add_hover(call->lhs->span, "```oom\n" + info.doc.signature + "\n```\n" + info.doc.summary);
             }
 
-            // 1. Validate primary pipeline input tensor against imported forward(a, input0, ...)
             const OomType& sub_in = info.input_type;
             if (in_ty.dtype != sub_in.dtype && sub_in.dtype != DType::UNKNOWN && in_ty.dtype != DType::UNKNOWN) {
-                error(call->span, "Imported operator '" + op + "' expects input dtype " +
-                                  oom_dtype_str(sub_in.dtype) + ", got " + oom_dtype_str(in_ty.dtype));
+                error(call->span,
+                      "Imported operator '" + op + "' expects input dtype " +
+                          oom_dtype_str(sub_in.dtype) + ", got " + oom_dtype_str(in_ty.dtype),
+                      "E030", "input dtype mismatch",
+                      "check the first tensor parameter of '" + info.path + "'");
             }
             if (in_ty.dims.size() != sub_in.dims.size()) {
-                error(call->span, "Imported operator '" + op + "' expects " +
-                                  std::to_string(sub_in.dims.size()) + "D input (" + sub_in.to_string() +
-                                  "), got " + std::to_string(in_ty.dims.size()) + "D (" + in_ty.to_string() + ")");
+                error(call->span,
+                      "Imported operator '" + op + "' expects " +
+                          std::to_string(sub_in.dims.size()) + "D input (" + sub_in.to_string() +
+                          "), got " + std::to_string(in_ty.dims.size()) + "D (" + in_ty.to_string() + ")",
+                      "E031", "input rank mismatch",
+                      "match the input tensor rank expected by '" + info.path + "'");
             }
 
             std::unordered_map<std::string, SymDim> dim_subst;
@@ -1682,21 +2908,26 @@ private:
                 if (exp_d.is_unknown) continue;
                 if (exp_d.concrete.has_value()) {
                     if (!sym_dims_compatible(exp_d, act_d)) {
-                        error(call->span, "Imported operator '" + op + "' input dim " + std::to_string(d) +
-                                          " mismatch: expected " + exp_d.to_string() + ", got " + act_d.to_string());
+                        error(call->span,
+                              "Imported operator '" + op + "' input dim " + std::to_string(d) +
+                                  " mismatch: expected " + exp_d.to_string() + ", got " + act_d.to_string(),
+                              "E032", "input dim mismatch",
+                              "ensure dim " + std::to_string(d) + " matches " + exp_d.to_string());
                     }
                 } else if (!exp_d.expr_str.empty()) {
                     auto sit = dim_subst.find(exp_d.expr_str);
                     if (sit == dim_subst.end()) {
                         dim_subst[exp_d.expr_str] = act_d;
                     } else if (!sym_dims_compatible(sit->second, act_d)) {
-                        error(call->span, "Imported operator '" + op + "' symbolic dim '" + exp_d.expr_str +
-                                          "' mismatch: " + sit->second.to_string() + " vs " + act_d.to_string());
+                        error(call->span,
+                              "Imported operator '" + op + "' symbolic dim '" + exp_d.expr_str +
+                                  "' mismatch: " + sit->second.to_string() + " vs " + act_d.to_string(),
+                              "E032", "symbolic dim mismatch",
+                              "ensure repeated symbolic dimensions agree");
                     }
                 }
             }
 
-            // 2. Validate optional `prefix` / `layer` scope arg and any extra tensor arguments
             std::vector<OomType> extra_tensor_args;
             bool saw_prefix = false;
             for (size_t i = 0; i < call->args.size(); ++i) {
@@ -1706,8 +2937,11 @@ private:
                     saw_prefix = true;
                     if (aty.kind != OomType::Kind::String && aty.kind != OomType::Kind::Prefix &&
                         aty.kind != OomType::Kind::LayerRef && aty.kind != OomType::Kind::Error) {
-                        error(a.value->span, "Imported operator '" + op + "' " + a.name +
-                                             "= argument must be a layer, prefix, or string, got " + aty.to_string());
+                        error(a.value->span,
+                              "Imported operator '" + op + "' " + a.name +
+                                  "= argument must be a layer, prefix, or string, got " + aty.to_string(),
+                              "E033", "invalid prefix argument",
+                              "pass a layer reference like `b` or a string prefix like `\"blk.0.\"`");
                     }
                 } else if (a.name.empty() && !saw_prefix &&
                            (aty.kind == OomType::Kind::LayerRef || aty.kind == OomType::Kind::Prefix ||
@@ -1716,42 +2950,56 @@ private:
                 } else if (a.name.empty()) {
                     extra_tensor_args.push_back(aty);
                 } else {
-                    // Named extra tensor parameter?
                     bool matched_param = false;
+                    std::vector<std::string> pnames = {"prefix", "layer"};
                     for (const auto& [pname, pty] : info.extra_tensor_params) {
+                        pnames.push_back(pname);
                         if (pname == a.name) {
                             matched_param = true;
                             if (aty.kind != OomType::Kind::Tensor && aty.kind != OomType::Kind::Error) {
-                                error(a.value->span, "Imported operator '" + op + "' parameter '" + pname +
-                                                     "' expects tensor " + pty.to_string() + ", got " + aty.to_string());
+                                error(a.value->span,
+                                      "Imported operator '" + op + "' parameter '" + pname +
+                                          "' expects tensor " + pty.to_string() + ", got " + aty.to_string(),
+                                      "E033", "expected tensor", "pass a tensor of type " + pty.to_string());
                             }
                             break;
                         }
                     }
                     if (!matched_param) {
-                        error(a.name_span, "Unknown named argument '" + a.name + "' for imported operator '" + op + "'");
+                        std::string sug = suggest_closest(a.name, pnames);
+                        error(a.name_span,
+                              "Unknown named argument '" + a.name + "' for imported operator '" + op + "'",
+                              "E035", "unknown argument",
+                              sug.empty() ? "check the signature of imported operator '" + op + "'"
+                                          : ("did you mean '" + sug + "'?"));
                     }
                 }
             }
             if (extra_tensor_args.size() > info.extra_tensor_params.size()) {
-                error(call->span, "Too many positional tensor arguments for imported operator '" + op +
-                                  "' (expected " + std::to_string(info.extra_tensor_params.size()) +
-                                  ", got " + std::to_string(extra_tensor_args.size()) + ")");
+                error(call->span,
+                      "Too many positional tensor arguments for imported operator '" + op +
+                          "' (expected " + std::to_string(info.extra_tensor_params.size()) +
+                          ", got " + std::to_string(extra_tensor_args.size()) + ")",
+                      "E035", "too many arguments",
+                      "remove extra positional arguments");
             } else {
                 for (size_t i = 0; i < extra_tensor_args.size(); ++i) {
                     const auto& act = extra_tensor_args[i];
                     const auto& exp = info.extra_tensor_params[i].second;
                     if (act.kind != OomType::Kind::Tensor && act.kind != OomType::Kind::Error) {
-                        error(call->span, "Imported operator '" + op + "' argument " + std::to_string(i + 1) +
-                                          " expects tensor " + exp.to_string() + ", got " + act.to_string());
+                        error(call->span,
+                              "Imported operator '" + op + "' argument " + std::to_string(i + 1) +
+                                  " expects tensor " + exp.to_string() + ", got " + act.to_string(),
+                              "E033", "expected tensor", "pass a tensor matching " + exp.to_string());
                     } else if (act.kind == OomType::Kind::Tensor && act.dims.size() != exp.dims.size()) {
-                        error(call->span, "Imported operator '" + op + "' argument " + std::to_string(i + 1) +
-                                          " rank mismatch: expected " + exp.to_string() + ", got " + act.to_string());
+                        error(call->span,
+                              "Imported operator '" + op + "' argument " + std::to_string(i + 1) +
+                                  " rank mismatch: expected " + exp.to_string() + ", got " + act.to_string(),
+                              "E031", "argument rank mismatch", "pass a " + std::to_string(exp.dims.size()) + "D tensor");
                     }
                 }
             }
 
-            // 3. Substitute bound symbolic input dims into sub-module return shape
             std::vector<SymDim> out_dims;
             out_dims.reserve(info.return_type.dims.size());
             for (const auto& od : info.return_type.dims) {
@@ -1762,34 +3010,46 @@ private:
                 } else if (res_.arch_members.count(od.expr_str) || free_dim_symbols_.count(od.expr_str)) {
                     out_dims.push_back(od);
                 } else {
-                    // Sub-module private symbolic config dim (resolved concretely at compile time)
                     out_dims.push_back(SymDim::unknown());
                 }
             }
             return OomType::tensor(info.return_type.dtype, std::move(out_dims));
         }
 
-        error(call->span, "Unknown pipeline operator '" + op + "'");
+        std::vector<std::string> op_cands;
+        for (const auto& d : oom_builtin_op_docs()) {
+            if (is_pipeline_only_op_name(d.name)) op_cands.push_back(d.name);
+        }
+        for (const auto& kv : imported_ops_) op_cands.push_back(kv.first);
+        std::string sug = suggest_closest(op, op_cands);
+        error(call->span,
+              "Unknown pipeline operator '" + op + "'",
+              "E034",
+              "unrecognized operator",
+              sug.empty()
+                  ? "check built-in operator names (e.g. linear, rmsnorm, relu, swiglu, gqa_attention) or add an `import` statement"
+                  : ("did you mean `>> " + sug + "(...)`?"));
         return OomType::scalar(OomType::Kind::Error);
     }
 
-    const OomModule&                                                      mod_;
-    std::string                                                           base_dir_;
-    std::vector<std::string>                                              import_stack_;
-    std::unordered_map<std::string, ImportedOpInfo>                       imported_ops_;
-    TypeCheckResult                                                       res_;
-    std::vector<std::unordered_map<std::string, VarBinding>>              scopes_;
-    std::unordered_map<std::string, size_t>                               arch_member_sym_idx_;
+    const OomModule&                                                         mod_;
+    std::string                                                              base_dir_;
+    std::vector<std::string>                                                 import_stack_;
+    std::unordered_map<std::string, ImportedOpInfo>                          imported_ops_;
+    TypeCheckResult                                                          res_;
+    std::vector<std::unordered_map<std::string, VarBinding>>                 scopes_;
+    std::unordered_map<std::string, size_t>                                  arch_member_sym_idx_;
     std::unordered_map<std::string, std::unordered_map<std::string, size_t>> layer_member_sym_idx_;
-    std::unordered_map<std::string, int64_t>                              arch_const_ints_;
-    std::unordered_map<std::string, std::string>                          arch_sym_aliases_;
-    std::unordered_set<std::string>                                       arch_dynamic_dims_;
-    std::unordered_set<std::string>                                       free_dim_symbols_;
-    std::string                                                           arch_param_name_ = "a";
-    OomType                                                               expected_return_type_;
-    bool                                                                  in_arch_         = false;
-    bool                                                                  allow_free_dims_ = false;
-    bool                                                                  saw_return_      = false;
+    std::unordered_map<std::string, int64_t>                                 arch_const_ints_;
+    std::unordered_map<std::string, std::string>                             arch_sym_aliases_;
+    std::unordered_set<std::string>                                          arch_dynamic_dims_;
+    std::unordered_set<std::string>                                          free_dim_symbols_;
+    std::string                                                              arch_param_name_ = "a";
+    OomType                                                                  expected_return_type_;
+    bool                                                                     in_arch_         = false;
+    bool                                                                     in_train_        = false;
+    bool                                                                     allow_free_dims_ = false;
+    bool                                                                     saw_return_      = false;
 };
 
 } // namespace

@@ -2,26 +2,228 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace llmoo::oom {
 
-namespace {
+// ============================================================================
+// TrainAttrValue & CompiledTrainSpec Helpers
+// ============================================================================
 
-std::string format_diagnostics(const std::vector<Diagnostic>& diags) {
-    std::ostringstream oss;
-    for (size_t i = 0; i < diags.size(); ++i) {
-        if (i > 0) oss << "\n";
-        const auto& d = diags[i];
-        oss << (d.severity == Diagnostic::Severity::Error ? "error" : "warning")
-            << ":" << (d.span.line + 1) << ":" << (d.span.col + 1) << ": " << d.message;
+std::string TrainAttrValue::get_string(const std::string& def) const {
+    if (auto* s = std::get_if<std::string>(this)) return *s;
+    return def;
+}
+
+int64_t TrainAttrValue::get_int(int64_t def) const {
+    if (auto* i = std::get_if<int64_t>(this)) return *i;
+    if (auto* d = std::get_if<double>(this)) return static_cast<int64_t>(*d);
+    if (auto* b = std::get_if<bool>(this)) return *b ? 1 : 0;
+    if (auto* s = std::get_if<std::string>(this)) {
+        char* endp = nullptr;
+        long long v = std::strtoll(s->c_str(), &endp, 10);
+        if (endp && endp != s->c_str() && *endp == '\0') return static_cast<int64_t>(v);
     }
+    return def;
+}
+
+double TrainAttrValue::get_double(double def) const {
+    if (auto* d = std::get_if<double>(this)) return *d;
+    if (auto* i = std::get_if<int64_t>(this)) return static_cast<double>(*i);
+    if (auto* b = std::get_if<bool>(this)) return *b ? 1.0 : 0.0;
+    if (auto* s = std::get_if<std::string>(this)) {
+        char* endp = nullptr;
+        double v = std::strtod(s->c_str(), &endp);
+        if (endp && endp != s->c_str() && *endp == '\0') return v;
+    }
+    return def;
+}
+
+bool TrainAttrValue::get_bool(bool def) const {
+    if (auto* b = std::get_if<bool>(this)) return *b;
+    if (auto* i = std::get_if<int64_t>(this)) return *i != 0;
+    if (auto* s = std::get_if<std::string>(this)) {
+        if (*s == "true" || *s == "1") return true;
+        if (*s == "false" || *s == "0") return false;
+    }
+    return def;
+}
+
+std::vector<std::string> TrainAttrValue::get_string_list() const {
+    if (auto* v = std::get_if<std::vector<std::string>>(this)) return *v;
+    if (auto* s = std::get_if<std::string>(this)) return {*s};
+    return {};
+}
+
+std::vector<double> TrainAttrValue::get_double_list() const {
+    std::vector<double> out;
+    if (auto* v = std::get_if<std::vector<std::string>>(this)) {
+        out.reserve(v->size());
+        for (const auto& item : *v) {
+            char* endp = nullptr;
+            double d = std::strtod(item.c_str(), &endp);
+            if (endp && endp != item.c_str() && *endp == '\0') out.push_back(d);
+        }
+    } else if (auto* d = std::get_if<double>(this)) {
+        out.push_back(*d);
+    } else if (auto* i = std::get_if<int64_t>(this)) {
+        out.push_back(static_cast<double>(*i));
+    }
+    return out;
+}
+
+std::vector<int64_t> TrainAttrValue::get_int_list() const {
+    std::vector<int64_t> out;
+    if (auto* v = std::get_if<std::vector<std::string>>(this)) {
+        out.reserve(v->size());
+        for (const auto& item : *v) {
+            char* endp = nullptr;
+            long long n = std::strtoll(item.c_str(), &endp, 10);
+            if (endp && endp != item.c_str() && *endp == '\0') {
+                out.push_back(static_cast<int64_t>(n));
+            } else {
+                double d = std::strtod(item.c_str(), &endp);
+                if (endp && endp != item.c_str() && *endp == '\0') {
+                    out.push_back(static_cast<int64_t>(d));
+                }
+            }
+        }
+    } else if (auto* i = std::get_if<int64_t>(this)) {
+        out.push_back(*i);
+    }
+    return out;
+}
+
+bool CompiledTrainSpec::has_dataset_attr(const std::string& key) const {
+    return dataset_attrs.find(key) != dataset_attrs.end();
+}
+
+std::string CompiledTrainSpec::get_string(const std::string& key, const std::string& def) const {
+    auto it = dataset_attrs.find(key);
+    return (it != dataset_attrs.end()) ? it->second.get_string(def) : def;
+}
+
+int64_t CompiledTrainSpec::get_int(const std::string& key, int64_t def) const {
+    auto it = dataset_attrs.find(key);
+    return (it != dataset_attrs.end()) ? it->second.get_int(def) : def;
+}
+
+double CompiledTrainSpec::get_double(const std::string& key, double def) const {
+    auto it = dataset_attrs.find(key);
+    return (it != dataset_attrs.end()) ? it->second.get_double(def) : def;
+}
+
+bool CompiledTrainSpec::get_bool(const std::string& key, bool def) const {
+    auto it = dataset_attrs.find(key);
+    return (it != dataset_attrs.end()) ? it->second.get_bool(def) : def;
+}
+
+std::vector<std::string> CompiledTrainSpec::get_string_list(const std::string& key) const {
+    auto it = dataset_attrs.find(key);
+    return (it != dataset_attrs.end()) ? it->second.get_string_list() : std::vector<std::string>{};
+}
+
+// ============================================================================
+// Rust/Clang-Style Human-Readable Diagnostics Formatter
+// ============================================================================
+
+std::string format_oom_diagnostics_human(const std::string&             source,
+                                         const std::vector<Diagnostic>& diags,
+                                         const std::string&             filename) {
+    if (diags.empty()) return "";
+
+    std::vector<std::string> lines;
+    {
+        std::string cur;
+        for (char c : source) {
+            if (c == '\r') continue;
+            if (c == '\n') {
+                lines.push_back(cur);
+                cur.clear();
+            } else {
+                cur.push_back(c);
+            }
+        }
+        lines.push_back(cur);
+    }
+
+    const std::string fname = filename.empty() ? "<script.oom>" : filename;
+    std::ostringstream oss;
+
+    for (size_t i = 0; i < diags.size(); ++i) {
+        if (i > 0) oss << "\n\n";
+        const auto& d = diags[i];
+
+        const char* sev = "error";
+        if (d.severity == Diagnostic::Severity::Warning) sev = "warning";
+        else if (d.severity == Diagnostic::Severity::Info) sev = "info";
+
+        oss << sev;
+        if (!d.code.empty()) oss << "[" << d.code << "]";
+        oss << ": " << d.message << "\n";
+
+        const int line_0 = std::max(0, d.span.line);
+        const int col_0  = std::max(0, d.span.col);
+        const int line_1 = line_0 + 1;
+        const int col_1  = col_0 + 1;
+        const std::string line_num_str = std::to_string(line_1);
+        const size_t gw = std::max<size_t>(2, line_num_str.size());
+        const std::string blank_gutter(gw, ' ');
+
+        oss << std::string(gw, ' ') << "--> " << fname << ":" << line_1 << ":" << col_1 << "\n";
+        oss << blank_gutter << " |\n";
+
+        if (static_cast<size_t>(line_0) < lines.size()) {
+            const std::string& src_line = lines[static_cast<size_t>(line_0)];
+            oss << std::setw(static_cast<int>(gw)) << line_1 << " | " << src_line << "\n";
+
+            const size_t clamped_col = std::min(static_cast<size_t>(col_0), src_line.size());
+            size_t span_len = 1;
+            if (d.span.end_line == d.span.line && d.span.end_col > d.span.col) {
+                span_len = static_cast<size_t>(d.span.end_col - d.span.col);
+                if (clamped_col < src_line.size()) {
+                    span_len = std::min(span_len, std::max<size_t>(1, src_line.size() - clamped_col));
+                }
+            } else if (d.span.end_line > d.span.line && clamped_col < src_line.size()) {
+                span_len = std::max<size_t>(1, src_line.size() - clamped_col);
+            }
+
+            std::string pad;
+            pad.reserve(clamped_col);
+            for (size_t k = 0; k < clamped_col; ++k) {
+                pad.push_back(src_line[k] == '\t' ? '\t' : ' ');
+            }
+
+            oss << blank_gutter << " | " << pad << std::string(span_len, '^');
+            if (!d.detail.empty()) {
+                oss << " " << d.detail;
+            }
+            oss << "\n";
+        }
+
+        if (!d.hint.empty()) {
+            oss << blank_gutter << " |\n";
+            oss << blank_gutter << " = hint: " << d.hint;
+        }
+    }
+
     return oss.str();
 }
+
+bool oom_has_train_fn(const std::string& source) {
+    OomModule mod;
+    std::vector<Diagnostic> diags;
+    (void)parse_oom(source, mod, diags);
+    return mod.train_fn.present;
+}
+
+namespace {
 
 std::string replace_all(std::string s, const std::string& from, const std::string& to) {
     if (from.empty()) return s;
@@ -33,6 +235,41 @@ std::string replace_all(std::string s, const std::string& from, const std::strin
     return s;
 }
 
+std::string strip_vfs_scheme(const std::string& p) {
+    if (p.rfind("vfs:///", 0) == 0) return p.substr(7);
+    if (p.rfind("vfs://", 0) == 0) return p.substr(6);
+    return p;
+}
+
+std::string format_double_compact(double v) {
+    std::ostringstream oss;
+    oss << std::setprecision(12) << v;
+    return oss.str();
+}
+
+struct DatasetSpecVal {
+    std::string                                     format;
+    std::unordered_map<std::string, TrainAttrValue> attrs;
+};
+
+struct OptimizerSpecVal {
+    std::string type         = "adamw";
+    double      lr           = 0.001;
+    double      weight_decay = 0.0;
+    double      beta1        = 0.9;
+    double      beta2        = 0.999;
+    double      grad_clip    = 1.0;
+    std::string schedule     = "constant";
+    int         warmup_steps = 0;
+};
+
+struct CheckpointSpecVal {
+    std::string path;
+    std::string format            = "auto";
+    bool        save_best         = true;
+    int         save_every_epochs = 1;
+};
+
 struct RtVal {
     enum class Kind : uint8_t {
         Null,
@@ -41,6 +278,7 @@ struct RtVal {
         Bool,
         String,
         IntList,
+        FloatList,
         StrList,
         Config,
         Arch,
@@ -51,14 +289,19 @@ struct RtVal {
         LayerInst,
         Slot,
         Tuple,
+        DatasetSpec,
+        OptimizerSpec,
+        CheckpointSpec,
+        TrainSpec,
     };
 
     Kind                       kind        = Kind::Null;
     int64_t                    i_val       = 0;
     double                     f_val       = 0.0;
     bool                       b_val       = false;
-    std::string                s_val;        // string / tensor_name / prefix / cache_name / slot_name
+    std::string                s_val;
     std::vector<int64_t>       ilist;
+    std::vector<double>        flist;
     std::vector<std::string>   slist;
     // Weight metadata
     bool                       is_optional = false;
@@ -73,6 +316,11 @@ struct RtVal {
     std::string                layer_prefix;
     // Tuple slots
     std::vector<RtVal>         tuple_vals;
+    // Training spec values
+    std::shared_ptr<DatasetSpecVal>    dataset_spec;
+    std::shared_ptr<OptimizerSpecVal>  optimizer_spec;
+    std::shared_ptr<CheckpointSpecVal> checkpoint_spec;
+    std::shared_ptr<CompiledTrainSpec> train_spec;
 
     static RtVal make_int(int64_t v)     { RtVal r; r.kind = Kind::Int; r.i_val = v; return r; }
     static RtVal make_float(double v)    { RtVal r; r.kind = Kind::Float; r.f_val = v; return r; }
@@ -110,7 +358,6 @@ std::string remap_imported_name(const std::string& raw,
     std::string out = raw;
     bool matched = false;
 
-    // 1. Exact key match in mapping {...}
     for (const auto& m : imp->mapping) {
         if (m.from == out) {
             out     = m.to;
@@ -118,7 +365,6 @@ std::string remap_imported_name(const std::string& raw,
             break;
         }
     }
-    // 2. Prefix match in mapping {...} (trailing '*' or '.')
     if (!matched) {
         for (const auto& m : imp->mapping) {
             if (!m.from.empty() && m.from.back() == '*') {
@@ -146,7 +392,6 @@ std::string remap_imported_name(const std::string& raw,
             out = imp->alias + "." + out;
         }
     } else {
-        // 3. Apply optional call-site prefix (e.g. `x >> swiglu_ffn(b)` or `prefix="blk.0."`)
         if (!call_prefix.empty()) {
             if (out.find("{prefix}") != std::string::npos) {
                 out = replace_all(out, "{prefix}", call_prefix);
@@ -154,7 +399,6 @@ std::string remap_imported_name(const std::string& raw,
                 out = call_prefix + out;
             }
         }
-        // 4. Expand enclosing loop layer index `{l}` if present in mapped name
         if (current_layer >= 0 && out.find("{l}") != std::string::npos) {
             out = replace_all(out, "{l}", std::to_string(current_layer));
         }
@@ -164,11 +408,10 @@ std::string remap_imported_name(const std::string& raw,
 
 class OomEvaluator {
 public:
-    // Root module constructor (owns GraphBuilder & declared_caches)
-    OomEvaluator(const OomModule&       mod,
-                 const ModelConfig&     cfg,
-                 const TensorShapeMap&  shapes,
-                 std::string            base_dir     = "",
+    OomEvaluator(const OomModule&         mod,
+                 const ModelConfig&       cfg,
+                 const TensorShapeMap&    shapes,
+                 std::string              base_dir     = "",
                  std::vector<std::string> import_stack = {})
         : mod_(mod), cfg_(cfg), shapes_(shapes),
           base_dir_(std::move(base_dir)),
@@ -179,18 +422,17 @@ public:
           builder_(owned_builder_),
           declared_caches_(owned_caches_) {}
 
-    // Child/imported sub-module constructor (shares parent GraphBuilder & caches)
-    OomEvaluator(const OomModule&                mod,
-                 const ModelConfig&              cfg,
-                 const TensorShapeMap&           shapes,
-                 GraphBuilder&                   shared_builder,
-                 std::vector<CachedVarDecl>&     shared_caches,
-                 std::string                     base_dir,
-                 std::vector<std::string>        import_stack,
-                 const ImportDecl*               import_decl,
-                 int                             parent_layer_idx,
-                 std::string                     call_prefix,
-                 std::vector<ParamSpec>*         collect_params,
+    OomEvaluator(const OomModule&                 mod,
+                 const ModelConfig&               cfg,
+                 const TensorShapeMap&            shapes,
+                 GraphBuilder&                    shared_builder,
+                 std::vector<CachedVarDecl>&      shared_caches,
+                 std::string                      base_dir,
+                 std::vector<std::string>         import_stack,
+                 const ImportDecl*                import_decl,
+                 int                              parent_layer_idx,
+                 std::string                      call_prefix,
+                 std::vector<ParamSpec>*          collect_params,
                  std::unordered_set<std::string>* seen_params)
         : mod_(mod), cfg_(cfg), shapes_(shapes),
           base_dir_(std::move(base_dir)),
@@ -233,13 +475,14 @@ public:
             OomModule sub_mod;
             std::vector<Diagnostic> pdiags;
             if (!parse_oom(sub_src, sub_mod, pdiags)) {
-                err = "Failed to parse imported .oom file '" + imp.path + "': " + format_diagnostics(pdiags);
+                err = "Failed to parse imported .oom file '" + imp.path + "':\n" +
+                      format_oom_diagnostics_human(sub_src, pdiags, imp.path);
                 return false;
             }
             ImportedModuleEntry entry;
             entry.decl        = imp;
             entry.mod         = std::move(sub_mod);
-            entry.base_dir    = disk_path.empty() ? base_dir_ : fs::path(disk_path).parent_path().string();
+            entry.base_dir    = disk_path.empty() ? base_dir_ : fs::path(strip_vfs_scheme(disk_path)).parent_path().string();
             entry.resolved_id = std::move(resolved_id);
             imported_modules_[imp.alias] = std::move(entry);
         }
@@ -254,7 +497,6 @@ public:
         cfg_v.kind = RtVal::Kind::Config;
         set_var(mod_.arch_fn.cfg_param, cfg_v);
 
-        // Pass 1: evaluate let, weight, prefix, cache, layer
         std::vector<const WeightDecl*> top_weights;
         for (const auto& st : mod_.arch_fn.body) {
             if (!st) continue;
@@ -332,7 +574,6 @@ public:
             }
         }
 
-        // Resolve fallback tensor names for top-level weights
         for (const WeightDecl* wd : top_weights) {
             if (!wd->fallback_weight.empty()) {
                 auto fit = arch_members_.find(wd->fallback_weight);
@@ -345,7 +586,6 @@ public:
             }
         }
 
-        // Optional ParamSpec extraction (for init_empty / training)
         std::vector<ParamSpec>* target_params = out_param_specs ? out_param_specs : collect_param_specs_;
         if (target_params) {
             if (out_param_specs && !is_sub_module_) {
@@ -370,7 +610,7 @@ public:
                         d = dv.as_int();
                     }
                     if (d <= 0) {
-                        if (wd.is_optional) return true; // skip unconfigured optional weight
+                        if (wd.is_optional) return true;
                         err = "Cannot resolve positive dimension for weight '" + resolved_name + "'";
                         return false;
                     }
@@ -406,11 +646,80 @@ public:
         return true;
     }
 
-    bool eval_sub_forward(const std::string&              primary_slot,
-                          const std::vector<std::string>& extra_slots,
+    bool eval_train(CompiledTrainSpec& out_spec, std::string& err) {
+        out_spec = CompiledTrainSpec{};
+        if (!mod_.train_fn.present) {
+            return true;
+        }
+
+        in_train_eval_ = true;
+        push_scope();
+        for (const auto& p : mod_.train_fn.params) {
+            if (p.is_arch) {
+                RtVal av;
+                av.kind = RtVal::Kind::Arch;
+                set_var(p.name, av);
+            } else if (p.is_config) {
+                RtVal cv;
+                cv.kind = RtVal::Kind::Config;
+                set_var(p.name, cv);
+            }
+        }
+
+        returned_ = false;
+        train_return_val_ = RtVal{};
+        for (const auto& st : mod_.train_fn.body) {
+            if (!eval_fwd_stmt(st, err)) {
+                pop_scope();
+                in_train_eval_ = false;
+                return false;
+            }
+            if (returned_) break;
+        }
+        pop_scope();
+        in_train_eval_ = false;
+
+        if (!returned_ || train_return_val_.kind != RtVal::Kind::TrainSpec || !train_return_val_.train_spec) {
+            err = "'fn train' finished without returning a TrainSpec";
+            return false;
+        }
+
+        out_spec = *train_return_val_.train_spec;
+        out_spec.present = true;
+
+        // Validate runtime-evaluated fields (e.g. derived from cfg.int/cfg.str)
+        if (out_spec.dataset_format.empty()) {
+            err = "dataset() 'format' evaluated to an empty string";
+            return false;
+        }
+        if (out_spec.epochs <= 0) {
+            err = "train_spec() 'epochs' must be > 0, got " + std::to_string(out_spec.epochs);
+            return false;
+        }
+        if (out_spec.batch_size <= 0) {
+            err = "train_spec() 'batch_size' must be > 0, got " + std::to_string(out_spec.batch_size);
+            return false;
+        }
+        if (out_spec.lr <= 0.0) {
+            err = "optimizer() 'lr' must be > 0, got " + std::to_string(out_spec.lr);
+            return false;
+        }
+        if (out_spec.optimizer_type != "adamw" && out_spec.optimizer_type != "sgd") {
+            err = "Unknown optimizer type '" + out_spec.optimizer_type + "' (supported: \"adamw\", \"sgd\")";
+            return false;
+        }
+        if (out_spec.loss_type != "cross_entropy" && out_spec.loss_type != "causal_lm" && out_spec.loss_type != "mse") {
+            err = "Unknown loss type '" + out_spec.loss_type + "' (supported: \"cross_entropy\", \"causal_lm\", \"mse\")";
+            return false;
+        }
+        return true;
+    }
+
+    bool eval_sub_forward(const std::string&                                  primary_slot,
+                          const std::vector<std::string>&                     extra_slots,
                           const std::unordered_map<std::string, std::string>& named_slots,
-                          RtVal&                          out_val,
-                          std::string&                    err) {
+                          RtVal&                                              out_val,
+                          std::string&                                        err) {
         push_scope();
         size_t tensor_idx = 0;
         for (const auto& p : mod_.forward_fn.params) {
@@ -483,7 +792,6 @@ public:
         }
         pop_scope();
 
-        // Filter declared caches to only those actually referenced by emitted ops
         std::unordered_set<std::string> used_caches;
         for (const auto& op : builder_.ir.ops) {
             if (op.op == OpType::CACHE_APPEND || op.op == OpType::CACHE_RING || op.op == OpType::CACHE_SET) {
@@ -583,8 +891,8 @@ private:
                     return false;
                 }
 
-                // Detect in-place residual pattern: `x = expr >> add(x);` where `x` is uniquely owned
-                if (existing->kind == RtVal::Kind::Slot && !existing->s_val.empty() &&
+                if (!in_train_eval_ &&
+                    existing->kind == RtVal::Kind::Slot && !existing->s_val.empty() &&
                     existing->s_val != "tokens" && existing->s_val != "inputs" &&
                     count_slot_refs(existing->s_val) == 1 &&
                     st->expr && st->expr->kind == Expr::Kind::Pipe &&
@@ -606,7 +914,6 @@ private:
                         builder_.emit({OpType::RESIDUAL_ADD, -1, target_slot, arg_v.s_val, "", target_slot, "", "", "", {}});
                         return true;
                     }
-                    // Fallback: emit EW_ADD into fresh slot
                     Slot out = builder_.temp_var();
                     builder_.emit({OpType::EW_ADD, -1, lhs_v.s_val, arg_v.s_val, "", out.name, "", "", "", {}});
                     *existing = RtVal::make_slot(out.name);
@@ -616,9 +923,8 @@ private:
                 RtVal rhs = eval_expr(st->expr, err);
                 if (!err.empty()) return false;
 
-                // If `x = x >> imported_block(...);` ended with an EW_ADD reading uniquely owned `x`,
-                // promote it to in-place RESIDUAL_ADD so imported residual blocks fuse identically!
-                if (existing->kind == RtVal::Kind::Slot && !existing->s_val.empty() &&
+                if (!in_train_eval_ &&
+                    existing->kind == RtVal::Kind::Slot && !existing->s_val.empty() &&
                     existing->s_val != "tokens" && existing->s_val != "inputs" &&
                     count_slot_refs(existing->s_val) == 1 &&
                     rhs.kind == RtVal::Kind::Slot && !builder_.ir.ops.empty()) {
@@ -646,7 +952,7 @@ private:
                 const int64_t end   = ev.as_int();
                 const int prev_layer = builder_.current_layer;
                 for (int64_t i = start; i < end; ++i) {
-                    builder_.current_layer = static_cast<int>(i);
+                    if (!in_train_eval_) builder_.current_layer = static_cast<int>(i);
                     push_scope();
                     set_var(st->name, RtVal::make_int(i));
                     for (const auto& sub : st->body) {
@@ -681,6 +987,11 @@ private:
             case Stmt::Kind::Return: {
                 RtVal rv = eval_expr(st->expr, err);
                 if (!err.empty()) return false;
+                if (in_train_eval_) {
+                    train_return_val_ = std::move(rv);
+                    returned_ = true;
+                    return true;
+                }
                 if (rv.kind != RtVal::Kind::Slot || rv.s_val.empty()) {
                     err = "Return value of 'fn forward' must be an initialized tensor";
                     return false;
@@ -723,28 +1034,29 @@ private:
             case Expr::Kind::StringLit: return RtVal::make_str(e->str_val);
             case Expr::Kind::ListLit: {
                 RtVal r;
-                if (!e->elements.empty()) {
-                    RtVal first = eval_expr(e->elements[0], err);
+                if (e->elements.empty()) {
+                    r.kind = RtVal::Kind::StrList;
+                    return r;
+                }
+                std::vector<RtVal> elems;
+                elems.reserve(e->elements.size());
+                bool any_str = false, any_flt = false;
+                for (const auto& el : e->elements) {
+                    RtVal ev = eval_expr(el, err);
                     if (!err.empty()) return {};
-                    if (first.kind == RtVal::Kind::String) {
-                        r.kind = RtVal::Kind::StrList;
-                        r.slist.push_back(first.s_val);
-                        for (size_t i = 1; i < e->elements.size(); ++i) {
-                            RtVal el = eval_expr(e->elements[i], err);
-                            if (!err.empty()) return {};
-                            r.slist.push_back(el.s_val);
-                        }
-                    } else {
-                        r.kind = RtVal::Kind::IntList;
-                        r.ilist.push_back(first.as_int());
-                        for (size_t i = 1; i < e->elements.size(); ++i) {
-                            RtVal el = eval_expr(e->elements[i], err);
-                            if (!err.empty()) return {};
-                            r.ilist.push_back(el.as_int());
-                        }
-                    }
+                    if (ev.kind == RtVal::Kind::String) any_str = true;
+                    if (ev.kind == RtVal::Kind::Float) any_flt = true;
+                    elems.push_back(std::move(ev));
+                }
+                if (any_str) {
+                    r.kind = RtVal::Kind::StrList;
+                    for (const auto& ev : elems) r.slist.push_back(ev.s_val);
+                } else if (any_flt) {
+                    r.kind = RtVal::Kind::FloatList;
+                    for (const auto& ev : elems) r.flist.push_back(ev.as_double());
                 } else {
                     r.kind = RtVal::Kind::IntList;
+                    for (const auto& ev : elems) r.ilist.push_back(ev.as_int());
                 }
                 return r;
             }
@@ -774,7 +1086,6 @@ private:
                             wv.s_val       = remap_weight_name(base.layer_prefix + tn.s_val);
                             wv.is_optional = wd.is_optional;
                             if (!wd.fallback_weight.empty()) {
-                                // Look up fallback in same layer first, then top-level arch
                                 bool found_fb = false;
                                 for (const auto& fb_w : base.layer_decl->weights) {
                                     if (fb_w.name == wd.fallback_weight) {
@@ -828,6 +1139,10 @@ private:
                     if (i < 0 || static_cast<size_t>(i) >= base.ilist.size()) return RtVal::make_int(0);
                     return RtVal::make_int(base.ilist[static_cast<size_t>(i)]);
                 }
+                if (base.kind == RtVal::Kind::FloatList) {
+                    if (i < 0 || static_cast<size_t>(i) >= base.flist.size()) return RtVal::make_float(0.0);
+                    return RtVal::make_float(base.flist[static_cast<size_t>(i)]);
+                }
                 if (base.kind == RtVal::Kind::StrList) {
                     if (i < 0 || static_cast<size_t>(i) >= base.slist.size()) return RtVal::make_str("");
                     return RtVal::make_str(base.slist[static_cast<size_t>(i)]);
@@ -846,7 +1161,6 @@ private:
                 return sub;
             }
             case Expr::Kind::Binary: {
-                // Short-circuit && and ||
                 if (e->op == TokenKind::AmpAmp) {
                     RtVal l = eval_expr(e->lhs, err);
                     if (!err.empty() || !l.b_val) return RtVal::make_bool(false);
@@ -916,6 +1230,31 @@ private:
         return {};
     }
 
+    static TrainAttrValue rtval_to_train_attr(const RtVal& v) {
+        switch (v.kind) {
+            case RtVal::Kind::String: return TrainAttrValue(v.s_val);
+            case RtVal::Kind::Int:    return TrainAttrValue(v.i_val);
+            case RtVal::Kind::Float:  return TrainAttrValue(v.f_val);
+            case RtVal::Kind::Bool:   return TrainAttrValue(v.b_val);
+            case RtVal::Kind::StrList:
+                return TrainAttrValue(v.slist);
+            case RtVal::Kind::IntList: {
+                std::vector<std::string> out;
+                out.reserve(v.ilist.size());
+                for (int64_t x : v.ilist) out.push_back(std::to_string(x));
+                return TrainAttrValue(std::move(out));
+            }
+            case RtVal::Kind::FloatList: {
+                std::vector<std::string> out;
+                out.reserve(v.flist.size());
+                for (double x : v.flist) out.push_back(format_double_compact(x));
+                return TrainAttrValue(std::move(out));
+            }
+            default:
+                return TrainAttrValue(std::string{});
+        }
+    }
+
     RtVal eval_call(const ExprPtr& call, std::string& err) {
         if (call->lhs && call->lhs->kind == Expr::Kind::Member) {
             RtVal obj = eval_expr(call->lhs->lhs, err);
@@ -963,6 +1302,13 @@ private:
                     return RtVal::make_bool(std::find(obj.ilist.begin(), obj.ilist.end(), needle) != obj.ilist.end());
                 }
             }
+            if (obj.kind == RtVal::Kind::FloatList) {
+                if (m == "len") return RtVal::make_int(static_cast<int64_t>(obj.flist.size()));
+                if (m == "contains" && !call->args.empty()) {
+                    double needle = eval_expr(call->args[0].value, err).as_double();
+                    return RtVal::make_bool(std::find(obj.flist.begin(), obj.flist.end(), needle) != obj.flist.end());
+                }
+            }
             if (obj.kind == RtVal::Kind::StrList) {
                 if (m == "len") return RtVal::make_int(static_cast<int64_t>(obj.slist.size()));
                 if (m == "contains" && !call->args.empty()) {
@@ -975,6 +1321,117 @@ private:
         }
 
         const std::string& fn = call->str_val;
+
+        // Training specification constructors inside `fn train`
+        if (fn == "dataset") {
+            auto ds = std::make_shared<DatasetSpecVal>();
+            size_t pos_idx = 0;
+            for (const auto& a : call->args) {
+                RtVal av = eval_expr(a.value, err);
+                if (!err.empty()) return {};
+                std::string key = a.name;
+                if (key.empty() && pos_idx == 0) key = "format";
+                ++pos_idx;
+                if (key == "format") {
+                    ds->format = av.s_val;
+                } else if (!key.empty()) {
+                    ds->attrs[key] = rtval_to_train_attr(av);
+                }
+            }
+            RtVal r;
+            r.kind = RtVal::Kind::DatasetSpec;
+            r.dataset_spec = std::move(ds);
+            return r;
+        }
+        if (fn == "optimizer") {
+            auto opt = std::make_shared<OptimizerSpecVal>();
+            size_t pos_idx = 0;
+            for (const auto& a : call->args) {
+                RtVal av = eval_expr(a.value, err);
+                if (!err.empty()) return {};
+                std::string key = a.name;
+                if (key.empty() && pos_idx == 0) key = "type";
+                ++pos_idx;
+                if (key == "type")              opt->type         = av.s_val;
+                else if (key == "lr")           opt->lr           = av.as_double();
+                else if (key == "weight_decay") opt->weight_decay = av.as_double();
+                else if (key == "beta1")        opt->beta1        = av.as_double();
+                else if (key == "beta2")        opt->beta2        = av.as_double();
+                else if (key == "grad_clip")    opt->grad_clip    = av.as_double();
+                else if (key == "schedule")     opt->schedule     = av.s_val;
+                else if (key == "warmup_steps") opt->warmup_steps = static_cast<int>(av.as_int());
+            }
+            RtVal r;
+            r.kind = RtVal::Kind::OptimizerSpec;
+            r.optimizer_spec = std::move(opt);
+            return r;
+        }
+        if (fn == "checkpoint") {
+            auto ckpt = std::make_shared<CheckpointSpecVal>();
+            size_t pos_idx = 0;
+            for (const auto& a : call->args) {
+                RtVal av = eval_expr(a.value, err);
+                if (!err.empty()) return {};
+                std::string key = a.name;
+                if (key.empty() && pos_idx == 0) key = "path";
+                ++pos_idx;
+                if (key == "path")                   ckpt->path              = av.s_val;
+                else if (key == "format")            ckpt->format            = av.s_val;
+                else if (key == "save_best")         ckpt->save_best         = av.b_val;
+                else if (key == "save_every_epochs") ckpt->save_every_epochs = static_cast<int>(av.as_int());
+            }
+            RtVal r;
+            r.kind = RtVal::Kind::CheckpointSpec;
+            r.checkpoint_spec = std::move(ckpt);
+            return r;
+        }
+        if (fn == "train_spec") {
+            auto ts = std::make_shared<CompiledTrainSpec>();
+            ts->present = true;
+            ts->metrics = {"loss", "accuracy"};
+            for (const auto& a : call->args) {
+                RtVal av = eval_expr(a.value, err);
+                if (!err.empty()) return {};
+                const std::string& key = a.name;
+                if (key == "data" && av.dataset_spec) {
+                    ts->dataset_format = av.dataset_spec->format;
+                    ts->dataset_attrs  = av.dataset_spec->attrs;
+                } else if (key == "optimizer" && av.optimizer_spec) {
+                    ts->optimizer_type = av.optimizer_spec->type;
+                    ts->lr             = av.optimizer_spec->lr;
+                    ts->weight_decay   = av.optimizer_spec->weight_decay;
+                    ts->beta1          = av.optimizer_spec->beta1;
+                    ts->beta2          = av.optimizer_spec->beta2;
+                    ts->grad_clip      = av.optimizer_spec->grad_clip;
+                    ts->lr_schedule    = av.optimizer_spec->schedule;
+                    ts->warmup_steps   = av.optimizer_spec->warmup_steps;
+                } else if (key == "checkpoint" && av.checkpoint_spec) {
+                    ts->checkpoint_path   = av.checkpoint_spec->path;
+                    ts->checkpoint_format = av.checkpoint_spec->format;
+                    ts->save_best         = av.checkpoint_spec->save_best;
+                    ts->save_every_epochs = av.checkpoint_spec->save_every_epochs;
+                } else if (key == "loss") {
+                    ts->loss_type = av.s_val;
+                } else if (key == "epochs") {
+                    ts->epochs = static_cast<int>(av.as_int());
+                } else if (key == "batch_size") {
+                    ts->batch_size = static_cast<int>(av.as_int());
+                } else if (key == "seed") {
+                    ts->seed = static_cast<int>(av.as_int());
+                } else if (key == "log_every") {
+                    ts->log_every = static_cast<int>(av.as_int());
+                } else if (key == "log_format") {
+                    ts->log_format = av.s_val;
+                } else if (key == "metrics") {
+                    ts->metrics = av.slist;
+                }
+            }
+            RtVal r;
+            r.kind = RtVal::Kind::TrainSpec;
+            r.train_spec = std::move(ts);
+            return r;
+        }
+
         if (fn == "exists" && !call->args.empty()) {
             RtVal v = eval_expr(call->args[0].value, err);
             if (!err.empty()) return {};
@@ -1495,47 +1952,48 @@ private:
         return {};
     }
 
-    const OomModule&                                  mod_;
-    const ModelConfig&                                cfg_;
-    const TensorShapeMap&                             shapes_;
-    std::string                                       base_dir_;
-    std::vector<std::string>                          import_stack_;
+    const OomModule&                                     mod_;
+    const ModelConfig&                                   cfg_;
+    const TensorShapeMap&                                shapes_;
+    std::string                                          base_dir_;
+    std::vector<std::string>                             import_stack_;
     std::unordered_map<std::string, ImportedModuleEntry> imported_modules_;
-    GraphBuilder                                      owned_builder_;
-    GraphBuilder&                                     builder_;
-    std::vector<CachedVarDecl>                        owned_caches_;
-    std::vector<CachedVarDecl>&                       declared_caches_;
-    std::vector<std::unordered_map<std::string, RtVal>> scopes_;
-    std::unordered_map<std::string, RtVal>            arch_members_;
-    std::vector<LayerGroupMeta>                       layer_groups_;
-    bool                                              returned_         = false;
-    bool                                              is_sub_module_    = false;
-    const ImportDecl*                                 import_decl_      = nullptr;
-    int                                               parent_layer_idx_ = -1;
-    std::string                                       call_prefix_;
-    RtVal                                             sub_return_val_;
-    std::vector<ParamSpec>*                           collect_param_specs_ = nullptr;
-    std::unordered_set<std::string>*                  seen_param_names_    = nullptr;
+    GraphBuilder                                         owned_builder_;
+    GraphBuilder&                                        builder_;
+    std::vector<CachedVarDecl>                           owned_caches_;
+    std::vector<CachedVarDecl>&                          declared_caches_;
+    std::vector<std::unordered_map<std::string, RtVal>>  scopes_;
+    std::unordered_map<std::string, RtVal>               arch_members_;
+    std::vector<LayerGroupMeta>                          layer_groups_;
+    bool                                                 returned_         = false;
+    bool                                                 is_sub_module_    = false;
+    bool                                                 in_train_eval_    = false;
+    const ImportDecl*                                    import_decl_      = nullptr;
+    int                                                  parent_layer_idx_ = -1;
+    std::string                                          call_prefix_;
+    RtVal                                                sub_return_val_;
+    RtVal                                                train_return_val_;
+    std::vector<ParamSpec>*                              collect_param_specs_ = nullptr;
+    std::unordered_set<std::string>*                     seen_param_names_    = nullptr;
 };
 
-} // namespace
-
-bool compile_oom_to_ir(const std::string&    source,
-                       const ModelConfig&    cfg,
-                       const TensorShapeMap& weight_shapes,
-                       ModelIR&              out_ir,
-                       std::string*          out_error,
-                       const std::string&    base_dir) {
+bool compile_oom_to_ir_named(const std::string&    source,
+                             const ModelConfig&    cfg,
+                             const TensorShapeMap& weight_shapes,
+                             ModelIR&              out_ir,
+                             std::string*          out_error,
+                             const std::string&    base_dir,
+                             const std::string&    filename) {
     OomModule mod;
     std::vector<Diagnostic> diags;
     if (!parse_oom(source, mod, diags)) {
-        if (out_error) *out_error = format_diagnostics(diags);
+        if (out_error) *out_error = format_oom_diagnostics_human(source, diags, filename);
         return false;
     }
 
     TypeCheckResult tc = typecheck_oom(mod, base_dir);
     if (!tc.ok) {
-        if (out_error) *out_error = format_diagnostics(tc.diagnostics);
+        if (out_error) *out_error = format_oom_diagnostics_human(source, tc.diagnostics, filename);
         return false;
     }
 
@@ -1552,6 +2010,17 @@ bool compile_oom_to_ir(const std::string&    source,
     return true;
 }
 
+} // namespace
+
+bool compile_oom_to_ir(const std::string&    source,
+                       const ModelConfig&    cfg,
+                       const TensorShapeMap& weight_shapes,
+                       ModelIR&              out_ir,
+                       std::string*          out_error,
+                       const std::string&    base_dir) {
+    return compile_oom_to_ir_named(source, cfg, weight_shapes, out_ir, out_error, base_dir, "<script.oom>");
+}
+
 bool compile_oom_file_to_ir(const std::string&    file_path,
                             const ModelConfig&    cfg,
                             const TensorShapeMap& weight_shapes,
@@ -1565,7 +2034,7 @@ bool compile_oom_file_to_ir(const std::string&    file_path,
     std::ostringstream oss;
     oss << ifs.rdbuf();
     const std::string base_dir = std::filesystem::path(file_path).parent_path().string();
-    return compile_oom_to_ir(oss.str(), cfg, weight_shapes, out_ir, out_error, base_dir);
+    return compile_oom_to_ir_named(oss.str(), cfg, weight_shapes, out_ir, out_error, base_dir, file_path);
 }
 
 bool extract_oom_param_specs(const std::string&      source,
@@ -1576,13 +2045,13 @@ bool extract_oom_param_specs(const std::string&      source,
     OomModule mod;
     std::vector<Diagnostic> diags;
     if (!parse_oom(source, mod, diags)) {
-        if (out_error) *out_error = format_diagnostics(diags);
+        if (out_error) *out_error = format_oom_diagnostics_human(source, diags);
         return false;
     }
 
     TypeCheckResult tc = typecheck_oom(mod, base_dir);
     if (!tc.ok) {
-        if (out_error) *out_error = format_diagnostics(tc.diagnostics);
+        if (out_error) *out_error = format_oom_diagnostics_human(source, tc.diagnostics);
         return false;
     }
 
@@ -1601,6 +2070,49 @@ bool extract_oom_param_specs(const std::string&      source,
             if (out_error) *out_error = err;
             return false;
         }
+    }
+    return true;
+}
+
+bool extract_oom_train_spec(const std::string& source,
+                            const ModelConfig& cfg,
+                            CompiledTrainSpec& out_spec,
+                            std::string*       out_error,
+                            const std::string& base_dir) {
+    out_spec = CompiledTrainSpec{};
+
+    OomModule mod;
+    std::vector<Diagnostic> diags;
+    if (!parse_oom(source, mod, diags)) {
+        if (out_error) *out_error = format_oom_diagnostics_human(source, diags);
+        return false;
+    }
+
+    TypeCheckResult tc = typecheck_oom(mod, base_dir);
+    if (!tc.ok) {
+        if (out_error) *out_error = format_oom_diagnostics_human(source, tc.diagnostics);
+        return false;
+    }
+
+    if (!mod.train_fn.present) {
+        out_spec.present = false;
+        return true;
+    }
+
+    TensorShapeMap empty_shapes;
+    OomEvaluator eval(mod, cfg, empty_shapes, base_dir);
+    std::string err;
+    if (!eval.eval_arch(nullptr, err)) {
+        if (out_error) *out_error = err;
+        return false;
+    }
+    if (!eval.eval_train(out_spec, err)) {
+        if (out_error) {
+            Diagnostic d{Diagnostic::Severity::Error, mod.train_fn.name_span, err, "E055",
+                         "invalid training specification", "check runtime ModelConfig overrides and fn train() values"};
+            *out_error = format_oom_diagnostics_human(source, {d});
+        }
+        return false;
     }
     return true;
 }
