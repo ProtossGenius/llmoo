@@ -380,8 +380,10 @@ std::vector<std::string> pretokenize_utf8(const std::string& text) {
 } // namespace
 
 void ByteBpeTokenizer::init(const VocabData& vocab) {
-    is_tiktoken_ = false;
-    vocab_tokens_ = vocab.tokens;
+    is_tiktoken_      = false;
+    vocab_tokens_     = vocab.tokens;
+    vocab_scores_     = vocab.scores;
+    is_spm_score_bpe_ = (!vocab.scores.empty() && vocab.merges.empty() && vocab.scores.size() == vocab.tokens.size());
     tok_to_id_.clear();
     special_to_id_.clear();
     special_list_.clear();
@@ -633,8 +635,98 @@ std::vector<int32_t> ByteBpeTokenizer::encode(const String& text) const {
     if (tok_to_id_.empty()) return ids;
     std::string raw(text.c_str(), text.size());
 
+    // SentencePiece score-based BPE（llama2.c tokenizer.bin / Llama-2 GGUF：无 merges 列表，按 vocab.scores 最大值迭代合并）
+    if (is_spm_score_bpe_) {
+        bool first_plain = true;
+        auto encode_plain_spm_score = [&](const std::string& plain) {
+            if (plain.empty()) return;
+            std::string norm;
+            norm.reserve(plain.size() + 16);
+            // SentencePiece add_dummy_prefix: 首段前补 ▁（与 llama2.c run.c 一致）
+            const bool has_u2581 = (tok_to_id_.find("\xe2\x96\x81") != tok_to_id_.end());
+            if (first_plain && has_u2581 &&
+                plain.compare(0, 3, "\xe2\x96\x81") != 0 &&
+                plain[0] != ' ') {
+                norm.append("\xe2\x96\x81");
+            }
+            first_plain = false;
+            for (char c : plain) {
+                if (c == ' ') norm.append("\xe2\x96\x81");
+                else          norm.push_back(c);
+            }
+
+            std::vector<int32_t> cur;
+            cur.reserve(norm.size());
+            static const char kHex[] = "0123456789ABCDEF";
+            for (size_t i = 0; i < norm.size();) {
+                const size_t clen = std::min(norm.size() - i, utf8_char_len(static_cast<unsigned char>(norm[i])));
+                std::string ch = norm.substr(i, clen);
+                auto it = tok_to_id_.find(ch);
+                if (it != tok_to_id_.end()) {
+                    cur.push_back(it->second);
+                } else {
+                    for (unsigned char b : ch) {
+                        char buf[7] = {'<', '0', 'x', kHex[b >> 4], kHex[b & 0xF], '>', '\0'};
+                        auto bit = tok_to_id_.find(buf);
+                        if (bit != tok_to_id_.end()) cur.push_back(bit->second);
+                    }
+                }
+                i += clen;
+            }
+
+            while (cur.size() >= 2) {
+                float   best_score = -std::numeric_limits<float>::infinity();
+                int32_t best_id    = -1;
+                size_t  best_idx   = std::numeric_limits<size_t>::max();
+                for (size_t i = 0; i + 1 < cur.size(); ++i) {
+                    const std::string merged = vocab_tokens_[static_cast<size_t>(cur[i])] +
+                                               vocab_tokens_[static_cast<size_t>(cur[i + 1])];
+                    auto it = tok_to_id_.find(merged);
+                    if (it != tok_to_id_.end()) {
+                        const float sc = vocab_scores_[static_cast<size_t>(it->second)];
+                        if (sc > best_score) {
+                            best_score = sc;
+                            best_id    = it->second;
+                            best_idx   = i;
+                        }
+                    }
+                }
+                if (best_idx == std::numeric_limits<size_t>::max()) break;
+                cur[best_idx] = best_id;
+                cur.erase(cur.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+            }
+            ids.insert(ids.end(), cur.begin(), cur.end());
+        };
+
+        if (special_list_.empty()) {
+            encode_plain_spm_score(raw);
+            return ids;
+        }
+        size_t pos = 0;
+        std::string plain_buf;
+        while (pos < raw.size()) {
+            bool matched_special = false;
+            if (special_lead_[static_cast<unsigned char>(raw[pos])]) {
+                for (const auto& sp : special_list_) {
+                    if (pos + sp.size() <= raw.size() && raw.compare(pos, sp.size(), sp) == 0) {
+                        encode_plain_spm_score(plain_buf);
+                        plain_buf.clear();
+                        ids.push_back(special_to_id_.at(sp));
+                        pos += sp.size();
+                        matched_special = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched_special) plain_buf.push_back(raw[pos++]);
+        }
+        encode_plain_spm_score(plain_buf);
+        return ids;
+    }
+
     // 自动识别 Gemma / SentencePiece 风格词表（含 "▁the" 且不含 "Ġthe"）
-    const bool is_spm_bpe = (tok_to_id_.find("\xe2\x96\x81the") != tok_to_id_.end() &&
+    const bool is_spm_bpe = is_spm_score_bpe_ ||
+                            (tok_to_id_.find("\xe2\x96\x81the") != tok_to_id_.end() &&
                              tok_to_id_.find("\xc4\xa0the") == tok_to_id_.end());
 
     auto encode_plain_spm = [&](const std::string& plain) {
@@ -797,7 +889,8 @@ String ByteBpeTokenizer::decode_token(int32_t token_id) const {
     }
     const std::string& s = vocab_tokens_[static_cast<size_t>(token_id)];
 
-    const bool is_spm_bpe = (tok_to_id_.find("\xe2\x96\x81the") != tok_to_id_.end() &&
+    const bool is_spm_bpe = is_spm_score_bpe_ ||
+                            (tok_to_id_.find("\xe2\x96\x81the") != tok_to_id_.end() &&
                              tok_to_id_.find("\xc4\xa0the") == tok_to_id_.end());
     if (is_spm_bpe) {
         if (s.size() == 6 && s[0] == '<' && s[1] == '0' && s[2] == 'x' && s[5] == '>') {

@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -27,9 +28,25 @@ std::filesystem::path find_mnist_dir(const char* arg_dir) {
 } // namespace
 
 int main(int argc, char* argv[]) {
-    if (argc >= 3 && std::string(argv[1]) == "--eval") {
-        const std::string gguf_path = argv[2];
-        const std::filesystem::path data_dir = find_mnist_dir(argc >= 4 ? argv[3] : nullptr);
+    bool        eval_mode   = false;
+    std::string save_format = "auto";
+    std::vector<const char*> pos_args;
+
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--eval") == 0) {
+            eval_mode = true;
+        } else if (std::strcmp(argv[i], "--format") == 0 && i + 1 < argc) {
+            save_format = argv[++i];
+        } else if (std::strncmp(argv[i], "--format=", 9) == 0) {
+            save_format = argv[i] + 9;
+        } else {
+            pos_args.push_back(argv[i]);
+        }
+    }
+
+    if (eval_mode && !pos_args.empty()) {
+        const std::string model_path = pos_args[0];
+        const std::filesystem::path data_dir = find_mnist_dir(pos_args.size() >= 2 ? pos_args[1] : nullptr);
         llmoo::data::MnistDataset test_ds;
         try {
             test_ds = llmoo::data::MnistDataset::load_test_set(data_dir);
@@ -43,23 +60,25 @@ int main(int argc, char* argv[]) {
         llmoo::DatasetView test_view{test_x.data(), test_y.data(), static_cast<int>(test_ds.size()), test_ds.feature_dim()};
 
         llmoo::Model model;
-        if (!model.init(gguf_path.c_str())) {
-            std::fprintf(stderr, "[train_mnist] Failed to load %s\n", gguf_path.c_str());
+        if (!model.init(model_path.c_str())) {
+            std::fprintf(stderr, "[train_mnist] Failed to load %s\n", model_path.c_str());
             return 1;
         }
         llmoo::TrainMetrics eval_m{};
         if (!model.evaluate(test_view, 128, eval_m)) return 1;
         std::printf("[train_mnist] Eval %s on %s: test_loss=%.4f test_acc=%.2f%% (%d/%d)\n",
-                    gguf_path.c_str(), model.backend_name(),
+                    model_path.c_str(), model.backend_name(),
                     eval_m.loss, eval_m.accuracy * 100.0, eval_m.correct, eval_m.total);
         return 0;
     }
 
-    const std::filesystem::path data_dir = find_mnist_dir(argc >= 2 ? argv[1] : nullptr);
-    const int   epochs     = (argc >= 3) ? std::atoi(argv[2]) : 5;
-    const int   batch_size = (argc >= 4) ? std::atoi(argv[3]) : 128;
-    const float lr         = (argc >= 5) ? std::strtof(argv[4], nullptr) : 1e-3f;
-    const std::string save_path = (argc >= 6) ? argv[5] : "mnist_mlp_trained.gguf";
+    const llmoo::io::ModelFileFormat fmt = llmoo::io::parse_model_format(save_format);
+    const std::filesystem::path data_dir = find_mnist_dir(pos_args.size() >= 1 ? pos_args[0] : nullptr);
+    const int   epochs     = (pos_args.size() >= 2) ? std::atoi(pos_args[1]) : 5;
+    const int   batch_size = (pos_args.size() >= 3) ? std::atoi(pos_args[2]) : 128;
+    const float lr         = (pos_args.size() >= 4) ? std::strtof(pos_args[3], nullptr) : 1e-3f;
+    const std::string default_path = std::string("mnist_mlp_trained") + llmoo::io::model_format_extension(fmt);
+    const std::string save_path    = (pos_args.size() >= 5) ? std::string(pos_args[4]) : default_path;
 
     std::printf("[train_mnist] Loading MNIST dataset from: %s\n", data_dir.c_str());
     llmoo::data::MnistDataset train_ds, test_ds;
@@ -129,6 +148,7 @@ int main(int argc, char* argv[]) {
     tcfg.optimizer    = llmoo::OptimizerType::AdamW;
     tcfg.shuffle      = true;
     tcfg.seed         = 42;
+    tcfg.save_format  = save_format;
 
     llmoo::TrainMetrics final_val{};
     bool ok = model.train(train_view, tcfg, &test_view,
@@ -149,14 +169,15 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // 3. 保存 GGUF 并重新加载验证推理一致性
-    if (model.save_gguf(save_path.c_str())) {
-        std::printf("[train_mnist] Saved trained weights to %s\n", save_path.c_str());
+    // 3. 保存指定格式模型并重新加载验证推理一致性
+    if (model.save(save_path.c_str(), fmt)) {
+        std::printf("[train_mnist] Saved trained weights (%s) to %s\n",
+                    llmoo::io::model_format_name(fmt), save_path.c_str());
         llmoo::Model reloaded;
         if (reloaded.init(save_path.c_str())) {
             llmoo::TrainMetrics reload_eval;
             reloaded.evaluate(test_view, batch_size, reload_eval);
-            std::printf("[train_mnist] Reloaded GGUF verify: test_loss=%.4f test_acc=%.2f%% (%d/%d)\n",
+            std::printf("[train_mnist] Reloaded model verify: test_loss=%.4f test_acc=%.2f%% (%d/%d)\n",
                         reload_eval.loss, reload_eval.accuracy * 100.0,
                         reload_eval.correct, reload_eval.total);
 

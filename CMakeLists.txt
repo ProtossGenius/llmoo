@@ -19,8 +19,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-set(LLMOO_BACKEND "GGML" CACHE STRING "llmoo compute backend: GGML | MLX | CUDA | ROCM | CPU")
-set_property(CACHE LLMOO_BACKEND PROPERTY STRINGS "GGML" "MLX" "CUDA" "ROCM" "CPU")
+set(LLMOO_BACKEND "CPU" CACHE STRING "llmoo compute backend: MLX | CUDA | ROCM | CPU")
+set_property(CACHE LLMOO_BACKEND PROPERTY STRINGS "MLX" "CUDA" "ROCM" "CPU")
 
 option(LLMOO_BUILD_APPS        "Build llmoo CLI tools, benchmarks, and MNIST trainer" ON)
 option(LLMOO_BUILD_SERVER      "Build llmoo OpenAI-compatible HTTP server (via third_party/cpp-httplib)" ON)
@@ -49,13 +49,7 @@ endif()
 set(LLMOO_BACKEND_SOURCES "")
 set(LLMOO_BACKEND_MACRO "")
 
-if(LLMOO_BACKEND STREQUAL "GGML")
-    set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-    set(GGML_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
-    add_subdirectory(third_party/ggml)
-    list(APPEND LLMOO_BACKEND_SOURCES src/backend/ggml/ggml_backend.cpp)
-    set(LLMOO_BACKEND_MACRO LLMOO_BACKEND_GGML)
-elseif(LLMOO_BACKEND STREQUAL "MLX")
+if(LLMOO_BACKEND STREQUAL "MLX")
     if(LLMOO_MLX_USE_SUBMODULE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mlx/CMakeLists.txt")
         set(MLX_BUILD_TESTS           OFF CACHE BOOL "" FORCE)
         set(MLX_BUILD_EXAMPLES        OFF CACHE BOOL "" FORCE)
@@ -102,7 +96,7 @@ elseif(LLMOO_BACKEND STREQUAL "CPU")
     list(APPEND LLMOO_BACKEND_SOURCES src/backend/cpu/cpu_backend.cpp)
     set(LLMOO_BACKEND_MACRO LLMOO_BACKEND_CPU)
 else()
-    message(FATAL_ERROR "Unsupported LLMOO_BACKEND='${LLMOO_BACKEND}'. Choose GGML, MLX, CUDA, ROCM, or CPU.")
+    message(FATAL_ERROR "Unsupported LLMOO_BACKEND='${LLMOO_BACKEND}'. Choose MLX, CUDA, ROCM, or CPU.")
 endif()
 
 # ----------------------------------------------------------------------------
@@ -144,6 +138,7 @@ add_custom_command(
 # ----------------------------------------------------------------------------
 add_library(llmoo STATIC
     src/core/roofline.cpp
+    src/io/model_io.cpp
     src/ir/pass.cpp
     src/ir/shared_prefix.cpp
     src/model/tokenizer.cpp
@@ -166,9 +161,7 @@ target_compile_features(llmoo PUBLIC cxx_std_20)
 target_compile_definitions(llmoo PUBLIC ${LLMOO_BACKEND_MACRO})
 target_link_libraries(llmoo PUBLIC llmoo::oom nlohmann_json::nlohmann_json)
 
-if(LLMOO_BACKEND STREQUAL "GGML")
-    target_link_libraries(llmoo PUBLIC ggml)
-elseif(LLMOO_BACKEND STREQUAL "MLX")
+if(LLMOO_BACKEND STREQUAL "MLX")
     if(LLMOO_MLX_TARGET)
         target_link_libraries(llmoo PUBLIC ${LLMOO_MLX_TARGET})
     else()
@@ -195,9 +188,6 @@ if(LLMOO_BUILD_APPS)
 
     add_executable(verify_qwen apps/verify_qwen.cpp)
     target_link_libraries(verify_qwen PRIVATE llmoo::llmoo)
-    if(LLMOO_BACKEND STREQUAL "GGML")
-        target_link_libraries(verify_qwen PRIVATE ggml)
-    endif()
 
     add_executable(llmoo_shared_prefix apps/llmoo_shared_prefix.cpp)
     target_link_libraries(llmoo_shared_prefix PRIVATE llmoo::llmoo)
@@ -280,6 +270,8 @@ if(LLMOO_BUILD_TESTS)
     target_compile_definitions(test_oom_lsp PRIVATE OOM_LSP_BIN_PATH="$<TARGET_FILE:oom-lsp>")
     add_dependencies(test_oom_lsp oom-lsp)
     llmoo_add_gtest(test_training    tests/test_training.cpp    llmoo::llmoo)
+    llmoo_add_gtest(test_model_io_formats tests/test_model_io_formats.cpp llmoo::llmoo)
+    target_compile_definitions(test_model_io_formats PRIVATE LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     llmoo_add_gtest(test_regressions tests/test_regressions.cpp llmoo::llmoo)
     if(TARGET llmoo_http)
         llmoo_add_gtest(test_multimodal_and_http tests/test_multimodal_and_http.cpp llmoo_http)

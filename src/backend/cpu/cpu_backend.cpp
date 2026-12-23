@@ -1,5 +1,5 @@
 #include "llmoo/backend/backend.hpp"
-#include "../cuda/gguf_loader.hpp"
+#include "llmoo/io/model_io.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -82,24 +82,13 @@ public:
         return hw;
     }
 
-    bool load_gguf(const char*     gguf_path,
-                   int             max_ctx,
-                   ModelConfig&    out_cfg,
-                   VocabData&      out_vocab,
-                   TensorShapeMap& out_weight_shapes) override {
-        cuda_detail::GgufFile gf;
-        if (!cuda_detail::parse_gguf_header(gguf_path, gf)) {
-            std::fprintf(stderr, "[llmoo/cpu] Failed to open GGUF: %s\n", gguf_path);
-            return false;
-        }
-        cuda_detail::populate_model_config(gf, cfg_, std::max(32, max_ctx));
-        out_vocab = VocabData{};
-        out_vocab.bos_id = cfg_.get_int("bos_id", 151643);
-        out_vocab.eos_id = cfg_.get_int("eos_id", 151645);
-        out_cfg = cfg_;
-
-        FILE* fp = std::fopen(gguf_path, "rb");
-        if (!fp) return false;
+    bool load_parsed_model(const io::ParsedModel& parsed,
+                           ModelConfig&           out_cfg,
+                           VocabData&             out_vocab,
+                           TensorShapeMap&        out_weight_shapes) override {
+        cfg_      = parsed.cfg;
+        out_cfg   = cfg_;
+        out_vocab = parsed.vocab;
 
         weights_.clear();
         weight_shapes_.clear();
@@ -109,39 +98,56 @@ public:
         adam_step_ = 0;
         out_weight_shapes.clear();
 
-        for (const auto& ti : gf.tensors) {
-            if (ti.type != cuda_detail::GgmlTensorType::F32) {
-                std::fprintf(stderr, "[llmoo/cpu] Only F32 tensors supported in CPU GGUF loader (got %s)\n",
-                             ti.name.c_str());
-                std::fclose(fp);
+        for (const auto& raw_t : parsed.tensors) {
+            Tensor2D t;
+            if (raw_t.dims.size() == 1) {
+                t.cols = static_cast<int>(raw_t.dims[0]);
+                t.rows = 1;
+            } else if (raw_t.dims.size() == 2) {
+                t.cols = static_cast<int>(raw_t.dims[0]);
+                t.rows = static_cast<int>(raw_t.dims[1]);
+            } else if (raw_t.dims.size() == 3) {
+                t.cols = static_cast<int>(raw_t.dims[0] * raw_t.dims[1]);
+                t.rows = static_cast<int>(raw_t.dims[2]);
+            } else {
+                std::fprintf(stderr, "[llmoo/cpu] Unsupported tensor rank %zu for '%s'\n",
+                             raw_t.dims.size(), raw_t.name.c_str());
                 return false;
             }
-            Tensor2D t;
-            if (ti.dims.size() == 1) {
-                t.cols = static_cast<int>(ti.dims[0]);
-                t.rows = 1;
-            } else if (ti.dims.size() == 2) {
-                t.cols = static_cast<int>(ti.dims[0]);
-                t.rows = static_cast<int>(ti.dims[1]);
-            } else {
-                std::fclose(fp);
+            std::string dec_err;
+            if (!io::decode_tensor_f32(raw_t, t.data, &dec_err)) {
+                std::fprintf(stderr, "[llmoo/cpu] Failed to decode tensor '%s': %s\n",
+                             raw_t.name.c_str(), dec_err.c_str());
                 return false;
             }
             const size_t n = static_cast<size_t>(t.rows) * static_cast<size_t>(t.cols);
-            t.data.resize(n);
-            std::fseek(fp, static_cast<long>(gf.data_offset + ti.offset), SEEK_SET);
-            if (std::fread(t.data.data(), sizeof(float), n, fp) != n) {
-                std::fclose(fp);
+            if (t.data.size() != n) {
+                std::fprintf(stderr, "[llmoo/cpu] Decoded size mismatch for '%s'\n", raw_t.name.c_str());
                 return false;
             }
-            adam_m_[ti.name].assign(n, 0.0f);
-            adam_v_[ti.name].assign(n, 0.0f);
-            weights_[ti.name]          = std::move(t);
-            weight_order_.push_back(ti.name);
-            out_weight_shapes[ti.name] = TensorShape{ti.dims, DType::F32};
+            adam_m_[raw_t.name].assign(n, 0.0f);
+            adam_v_[raw_t.name].assign(n, 0.0f);
+            weights_[raw_t.name]          = std::move(t);
+            weight_shapes_[raw_t.name]    = raw_t.dims;
+            weight_order_.push_back(raw_t.name);
+            out_weight_shapes[raw_t.name] = TensorShape{raw_t.dims, DType::F32, n * sizeof(float)};
         }
-        std::fclose(fp);
         return true;
+    }
+
+    bool load_gguf(const char*     gguf_path,
+                   int             max_ctx,
+                   ModelConfig&    out_cfg,
+                   VocabData&      out_vocab,
+                   TensorShapeMap& out_weight_shapes) override {
+        io::ParsedModel parsed;
+        std::string err;
+        if (!io::load_model_file(gguf_path ? std::string(gguf_path) : std::string(), max_ctx, parsed, &err)) {
+            std::fprintf(stderr, "[llmoo/cpu] Failed to load model '%s': %s\n",
+                         gguf_path ? gguf_path : "", err.c_str());
+            return false;
+        }
+        return load_parsed_model(parsed, out_cfg, out_vocab, out_weight_shapes);
     }
 
     bool init_empty(const ModelConfig&            cfg,
@@ -440,18 +446,30 @@ public:
         return true;
     }
 
-    bool save_gguf(const char* gguf_path, const ModelConfig& cfg) const override {
+    bool export_weights_f32(std::vector<io::ExportTensorF32>& out_tensors) const override {
         if (weight_order_.empty()) return false;
-        std::vector<cuda_detail::GgufWriteTensor> wt;
-        wt.reserve(weight_order_.size());
+        out_tensors.clear();
+        out_tensors.reserve(weight_order_.size());
         for (const auto& name : weight_order_) {
             const auto& t = weights_.at(name);
             std::vector<int64_t> dims;
-            if (t.rows == 1) dims = {t.cols};
-            else             dims = {t.cols, t.rows};
-            wt.push_back({name, std::move(dims), t.data.data(), t.data.size()});
+            if (auto sit = weight_shapes_.find(name); sit != weight_shapes_.end() && !sit->second.empty()) {
+                dims = sit->second;
+            } else if (t.rows == 1) {
+                dims = {t.cols};
+            } else {
+                dims = {t.cols, t.rows};
+            }
+            out_tensors.push_back(io::ExportTensorF32{name, std::move(dims), t.data});
         }
-        return cuda_detail::write_gguf_f32(gguf_path, cfg, wt);
+        return true;
+    }
+
+    bool save_gguf(const char* gguf_path, const ModelConfig& cfg) const override {
+        std::vector<io::ExportTensorF32> tensors;
+        if (!export_weights_f32(tensors)) return false;
+        return io::save_model_file(gguf_path ? std::string(gguf_path) : std::string(),
+                                   io::ModelFileFormat::GGUF, cfg, VocabData{}, tensors);
     }
 
     // 完整参考算子分发（支持 Transformer / Vision / Gemma / Qwen / Llama / DeepSeek 全图数值校验）

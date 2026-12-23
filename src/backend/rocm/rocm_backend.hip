@@ -188,6 +188,86 @@ public:
         return caps;
     }
 
+    bool load_parsed_model(const io::ParsedModel& parsed,
+                           ModelConfig&           out_cfg,
+                           VocabData&             out_vocab,
+                           TensorShapeMap&        out_weight_shapes) override {
+        release_model();
+        cfg_      = parsed.cfg;
+        out_cfg   = cfg_;
+        out_vocab = parsed.vocab;
+        out_weight_shapes.clear();
+
+        std::vector<int8_t>   soa_qs;
+        std::vector<uint16_t> soa_d;
+        max_layer_weight_elems_ = 0;
+
+        for (const auto& raw_t : parsed.tensors) {
+            const size_t nbytes = raw_t.bytes.size();
+            DeviceWeight dw;
+            dw.name    = raw_t.name;
+            dw.dims    = raw_t.dims;
+            dw.in_dim  = raw_t.dims.empty() ? 0 : static_cast<int>(raw_t.dims[0]);
+            dw.out_dim = (raw_t.dims.size() >= 2) ? static_cast<int>(raw_t.dims[1]) : dw.in_dim;
+            int64_t nel = raw_t.dims.empty() ? 0 : 1;
+            for (int64_t d : raw_t.dims) nel *= d;
+            dw.numel = static_cast<size_t>(std::max<int64_t>(0, nel));
+
+            if (raw_t.dtype == DType::Q8_0) {
+                dw.type = cuda_detail::GgmlTensorType::Q8_0;
+                const size_t n_blocks = dw.numel / 32;
+                cuda_detail::repack_q8_0_to_soa(raw_t.bytes.data(), n_blocks, soa_qs, soa_d);
+                LLMOO_HIP_CHECK(hipMalloc(&dw.d_qs, soa_qs.size() * sizeof(int8_t)));
+                LLMOO_HIP_CHECK(hipMalloc(&dw.d_scales, soa_d.size() * sizeof(uint16_t)));
+                LLMOO_HIP_CHECK(hipMemcpy(dw.d_qs, soa_qs.data(), soa_qs.size() * sizeof(int8_t), hipMemcpyHostToDevice));
+                LLMOO_HIP_CHECK(hipMemcpy(dw.d_scales, soa_d.data(), soa_d.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+            } else if (raw_t.dtype == DType::Q4_0 || raw_t.dtype == DType::Q4_K || raw_t.dtype == DType::Q6_K) {
+                dw.type = (raw_t.dtype == DType::Q4_0) ? cuda_detail::GgmlTensorType::Q4_0
+                        : (raw_t.dtype == DType::Q4_K ? cuda_detail::GgmlTensorType::Q4_K : cuda_detail::GgmlTensorType::Q6_K);
+                dw.raw_bytes = nbytes;
+                LLMOO_HIP_CHECK(hipMalloc(&dw.d_raw, nbytes));
+                LLMOO_HIP_CHECK(hipMemcpy(dw.d_raw, raw_t.bytes.data(), nbytes, hipMemcpyHostToDevice));
+            } else if (raw_t.dtype == DType::F16 && raw_t.dims.size() >= 2) {
+                dw.type = cuda_detail::GgmlTensorType::F16;
+                LLMOO_HIP_CHECK(hipMalloc(&dw.d_f16, nbytes));
+                LLMOO_HIP_CHECK(hipMemcpy(dw.d_f16, raw_t.bytes.data(), nbytes, hipMemcpyHostToDevice));
+            } else if (raw_t.dtype == DType::BF16 && raw_t.dims.size() >= 2) {
+                const uint16_t* src_bf16 = reinterpret_cast<const uint16_t*>(raw_t.bytes.data());
+                std::vector<__half> tmp_f16(dw.numel);
+                for (size_t i = 0; i < dw.numel; ++i) {
+                    uint32_t bits = static_cast<uint32_t>(src_bf16[i]) << 16;
+                    float fv = 0.0f;
+                    std::memcpy(&fv, &bits, sizeof(float));
+                    tmp_f16[i] = __float2half(fv);
+                }
+                dw.type = cuda_detail::GgmlTensorType::F16;
+                LLMOO_HIP_CHECK(hipMalloc(&dw.d_f16, dw.numel * sizeof(__half)));
+                LLMOO_HIP_CHECK(hipMemcpy(dw.d_f16, tmp_f16.data(), dw.numel * sizeof(__half), hipMemcpyHostToDevice));
+            } else {
+                std::vector<float> tmp_f32;
+                if (!io::decode_tensor_f32(raw_t, tmp_f32)) return false;
+                dw.type = cuda_detail::GgmlTensorType::F32;
+                LLMOO_HIP_CHECK(hipMalloc(&dw.d_f32, tmp_f32.size() * sizeof(float)));
+                LLMOO_HIP_CHECK(hipMemcpy(dw.d_f32, tmp_f32.data(), tmp_f32.size() * sizeof(float), hipMemcpyHostToDevice));
+            }
+
+            DType w_dt = DType::F32;
+            if (dw.type == cuda_detail::GgmlTensorType::Q8_0)      w_dt = DType::Q8_0;
+            else if (dw.type == cuda_detail::GgmlTensorType::Q4_0) w_dt = DType::Q4_0;
+            else if (dw.type == cuda_detail::GgmlTensorType::Q4_K) w_dt = DType::Q4_K;
+            else if (dw.type == cuda_detail::GgmlTensorType::Q6_K) w_dt = DType::Q6_K;
+            else if (dw.type == cuda_detail::GgmlTensorType::F16)  w_dt = DType::F16;
+            out_weight_shapes[raw_t.name] = TensorShape{raw_t.dims, w_dt, nbytes};
+            total_weight_bytes_          += nbytes;
+            weights_[raw_t.name]          = std::move(dw);
+        }
+        if (out_weight_shapes.find("output.weight") == out_weight_shapes.end() &&
+            out_weight_shapes.find("token_embd.weight") != out_weight_shapes.end()) {
+            out_weight_shapes["output.weight"] = out_weight_shapes["token_embd.weight"];
+        }
+        return true;
+    }
+
     bool load_gguf(const char*     gguf_path,
                    int             max_ctx,
                    ModelConfig&    out_cfg,
@@ -774,6 +854,27 @@ public:
         out_metrics.loss     = total_loss / batch_size;
         out_metrics.accuracy = static_cast<double>(correct) / batch_size;
         return true;
+    }
+
+    bool export_weights_f32(std::vector<io::ExportTensorF32>& out_tensors) const override {
+        if (weights_.empty()) return false;
+        out_tensors.clear();
+        out_tensors.reserve(weights_.size());
+        for (const auto& kv : weights_) {
+            const auto& dw = kv.second;
+            std::vector<float> host(dw.numel);
+            if (dw.type == cuda_detail::GgmlTensorType::F32 && dw.d_f32) {
+                (void)hipMemcpy(host.data(), dw.d_f32, dw.numel * sizeof(float), hipMemcpyDeviceToHost);
+            } else if (dw.type == cuda_detail::GgmlTensorType::F16 && dw.d_f16) {
+                std::vector<__half> h16(dw.numel);
+                (void)hipMemcpy(h16.data(), dw.d_f16, dw.numel * sizeof(__half), hipMemcpyDeviceToHost);
+                for (size_t i = 0; i < dw.numel; ++i) host[i] = __half2float(h16[i]);
+            } else {
+                continue;
+            }
+            out_tensors.push_back(io::ExportTensorF32{dw.name, dw.dims, std::move(host)});
+        }
+        return !out_tensors.empty();
     }
 
     bool save_gguf(const char* gguf_path, const ModelConfig& cfg) const override {

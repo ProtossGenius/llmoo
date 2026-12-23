@@ -51,11 +51,20 @@ public:
     Model(Model&&) noexcept;
     Model& operator=(Model&&) noexcept;
 
-    // 1. 加载已有 GGUF/Safetensors 模型（推理/评估路径）；若 custom_ir.ops 为空则优先加载 <model_dir>/model.oom 或内置 .oom 架构脚本
+    // 1. 加载已有 GGUF/Safetensors/Llama2C/LlmooNative 模型（推理/评估路径）；若 custom_ir.ops 为空则优先加载 <model_dir>/model.oom 或内置 .oom 架构脚本
     bool init(const char* gguf_path, int max_ctx = 512, const ModelIR& custom_ir = {});
 
     // 1b. 使用外部 .oom 模型描述脚本初始化已有权重模型（热覆盖内置架构定义）
     bool init_from_oom(const char* model_path, const char* oom_path, int max_ctx = 512);
+
+    // 1c. 从纯内存缓冲区加载任意支持格式模型（GGUF/Safetensors/Llama2C/LlmooNative），零 POSIX 文件 I/O（兼容 Browser WASM）
+    bool init_from_memory(const uint8_t*     data,
+                          size_t             size,
+                          const std::string& oom_source = "",
+                          int                max_ctx    = 512,
+                          const uint8_t*     tok_data   = nullptr,
+                          size_t             tok_size   = 0,
+                          const std::string& hint_path  = "");
 
     // 2. 训练/持久化模型生命周期初始化：
     //    - model_path 已存在：按 backup_policy 备份，加载权重与配置并写回 cfg；
@@ -79,7 +88,11 @@ public:
                     uint64_t           seed     = 42,
                     const std::string& oom_path = "");
 
-    // 4. 保存当前模型权重与动态配置到 GGUF 文件（若设置过 backup_policy 且目标存在则自动备份）
+    // 4. 保存当前模型权重、词表与动态配置到任意支持格式文件或内存
+    bool save(const char* path, io::ModelFileFormat fmt = io::ModelFileFormat::Auto) const;
+    bool save_to_memory(io::ModelFileFormat   fmt,
+                        std::vector<uint8_t>& out_bytes,
+                        std::string*          out_err = nullptr) const;
     bool save_gguf(const char* gguf_path) const;
 
     void set_generation_params(float temperature, int max_new_tokens);
@@ -178,6 +191,7 @@ private:
     uint64_t                  kv_cache_tick_ = 0;
 
     int32_t sample_greedy(const std::vector<float>& logits) const;
+    bool    save_no_backup(const char* path, io::ModelFileFormat fmt) const;
 };
 
 // 顶层流式推理接口: String("prompt") >> model >> output;

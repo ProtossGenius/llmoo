@@ -2,6 +2,7 @@
 
 #include "llmoo/core/types.hpp"
 #include "llmoo/core/roofline.hpp"
+#include "llmoo/io/model_io.hpp"
 #include "llmoo/ir/pass.hpp"
 #include "llmoo/ir/shared_prefix.hpp"
 #include <chrono>
@@ -33,12 +34,20 @@ public:
         return hw;
     }
 
-    // 1. 从 GGUF 加载权重、超参数、词表和权重形状表（用于 IR Pass 自动推导）
+    // 1. 从 GGUF/模型路径加载权重、超参数、词表和权重形状表（用于 IR Pass 自动推导）
     virtual bool load_gguf(const char*     gguf_path,
                            int             max_ctx,
                            ModelConfig&    out_cfg,
                            VocabData&      out_vocab,
                            TensorShapeMap& out_weight_shapes) = 0;
+
+    // 1b. 从统一解析后的 ParsedModel（支持内存零 POSIX I/O 及多格式）加载权重
+    virtual bool load_parsed_model(const io::ParsedModel& /*parsed*/,
+                                   ModelConfig&           /*out_cfg*/,
+                                   VocabData&             /*out_vocab*/,
+                                   TensorShapeMap&        /*out_weight_shapes*/) {
+        return false;
+    }
 
     // 2. 从 0 初始化空模型参数（依据 cfg 与外部解析后的 params，支持随机初始化与训练）
     virtual bool init_empty(const ModelConfig&            cfg,
@@ -178,6 +187,11 @@ public:
     virtual bool save_gguf(const char*        gguf_path,
                            const ModelConfig& cfg) const = 0;
 
+    // 8b. 导出当前全部权重为连续 F32 张量列表（供多格式文件与内存导出复用）
+    virtual bool export_weights_f32(std::vector<io::ExportTensorF32>& /*out_tensors*/) const {
+        return false;
+    }
+
     // 9. 可选 MTP (Multi-Token Prediction) 投机解码支持（如 Qwen4 内置 MTP 草案头）
     struct MtpStats {
         int total_rounds   = 0;
@@ -305,7 +319,7 @@ public:
     }
 };
 
-// 编译期由 CMake 宏（LLMOO_BACKEND_GGML / LLMOO_BACKEND_MLX / LLMOO_BACKEND_CPU）决定后端实现
+// 编译期由 CMake 宏（LLMOO_BACKEND_MLX / LLMOO_BACKEND_CUDA / LLMOO_BACKEND_ROCM / LLMOO_BACKEND_CPU）决定后端实现
 std::unique_ptr<Backend> create_backend();
 
 } // namespace llmoo

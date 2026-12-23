@@ -1,5 +1,6 @@
 // FILE_PATH: /home/fakename/workspace/llmoo/src/model/model.cpp
 #include "llmoo/model/model.hpp"
+#include "llmoo/io/model_io.hpp"
 #include "llmoo/ir/registry.hpp"
 #include <algorithm>
 #include <chrono>
@@ -20,7 +21,8 @@ namespace {
 std::string resolve_backup_path(const std::string&  base_path,
                                 const BackupPolicy& policy,
                                 int                 epoch,
-                                const char*         tag) {
+                                const char*         tag,
+                                io::ModelFileFormat fmt = io::ModelFileFormat::Auto) {
     std::filesystem::path bp(base_path);
     if (policy.filename_fn) {
         std::string custom = policy.filename_fn(epoch);
@@ -36,7 +38,9 @@ std::string resolve_backup_path(const std::string&  base_path,
         }
     }
 
-    const std::string ext  = bp.has_extension() ? bp.extension().string() : std::string(".gguf");
+    const std::string ext = (fmt != io::ModelFileFormat::Auto)
+                                ? std::string(io::model_format_extension(fmt))
+                                : (bp.has_extension() ? bp.extension().string() : std::string(".gguf"));
     const std::string stem = (bp.parent_path() / bp.stem()).string();
     if (tag && std::string(tag) == "best") {
         return stem + ".best" + ext;
@@ -48,6 +52,44 @@ std::string resolve_backup_path(const std::string&  base_path,
         return stem + ".epoch" + std::to_string(epoch) + ext;
     }
     return base_path + ".bak";
+}
+
+bool load_path_into_backend(Backend&        backend,
+                            const char*     path,
+                            int             max_ctx,
+                            ModelConfig&    out_cfg,
+                            VocabData&      out_vocab,
+                            TensorShapeMap& out_weight_shapes) {
+    if (!path || path[0] == '\0') return false;
+    std::error_code ec;
+    if (std::filesystem::is_directory(path, ec)) {
+        if (backend.load_gguf(path, max_ctx, out_cfg, out_vocab, out_weight_shapes)) {
+            return true;
+        }
+        io::ParsedModel parsed;
+        std::string err;
+        if (!io::load_model_file(path, max_ctx, parsed, &err)) {
+            std::fprintf(stderr, "[llmoo] Failed to load model directory '%s': %s\n", path, err.c_str());
+            return false;
+        }
+        return backend.load_parsed_model(parsed, out_cfg, out_vocab, out_weight_shapes);
+    }
+
+    io::ParsedModel parsed;
+    std::string io_err;
+    if (!io::load_model_file(path, max_ctx, parsed, &io_err)) {
+        std::fprintf(stderr, "[llmoo] Failed to load model file '%s': %s\n", path, io_err.c_str());
+        return false;
+    }
+    if (backend.load_parsed_model(parsed, out_cfg, out_vocab, out_weight_shapes)) {
+        return true;
+    }
+    if (parsed.format == io::ModelFileFormat::GGUF) {
+        return backend.load_gguf(path, max_ctx, out_cfg, out_vocab, out_weight_shapes);
+    }
+    std::fprintf(stderr, "[llmoo] Backend '%s' failed to load parsed %s model '%s'\n",
+                 backend.name(), io::model_format_name(parsed.format), path);
+    return false;
 }
 
 bool apply_backup_policy(const std::string& path, const BackupPolicy& policy, std::string* out_err = nullptr) {
@@ -192,15 +234,21 @@ Model& Model::operator=(Model&&) noexcept = default;
 bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
     weight_shapes_.clear();
     cfg_.clear();
+    vocab_         = VocabData{};
     model_path_    = gguf_path ? std::string(gguf_path) : std::string();
     backup_policy_ = BackupPolicy::none();
 
-    if (!backend_->load_gguf(gguf_path, max_ctx, cfg_, vocab_, weight_shapes_)) {
+    if (!load_path_into_backend(*backend_, gguf_path, max_ctx, cfg_, vocab_, weight_shapes_)) {
         return false;
     }
-    if (std::filesystem::is_directory(gguf_path) &&
+    std::error_code tok_ec;
+    if (gguf_path && std::filesystem::is_directory(gguf_path, tok_ec) &&
         (tokenizer_.load_tiktoken(gguf_path) || tokenizer_.load_hf_tokenizer_json(gguf_path))) {
         // 已直接加载目录内的 tiktoken.model 或 HuggingFace tokenizer.json
+    } else if (vocab_.tokens.empty() && gguf_path &&
+               !std::filesystem::path(gguf_path).parent_path().empty() &&
+               tokenizer_.load_hf_tokenizer_json(std::filesystem::path(gguf_path).parent_path().string())) {
+        // 已加载同目录 HuggingFace tokenizer.json
     } else {
         tokenizer_.init(vocab_);
     }
@@ -243,15 +291,21 @@ bool Model::init_from_oom(const char* model_path, const char* oom_path, int max_
     if (!model_path || !oom_path) return false;
     weight_shapes_.clear();
     cfg_.clear();
+    vocab_         = VocabData{};
     model_path_    = std::string(model_path);
     backup_policy_ = BackupPolicy::none();
 
-    if (!backend_->load_gguf(model_path, max_ctx, cfg_, vocab_, weight_shapes_)) {
+    if (!load_path_into_backend(*backend_, model_path, max_ctx, cfg_, vocab_, weight_shapes_)) {
         return false;
     }
-    if (std::filesystem::is_directory(model_path) &&
+    std::error_code tok_ec;
+    if (std::filesystem::is_directory(model_path, tok_ec) &&
         (tokenizer_.load_tiktoken(model_path) || tokenizer_.load_hf_tokenizer_json(model_path))) {
         // loaded tiktoken.model or HF tokenizer.json
+    } else if (vocab_.tokens.empty() &&
+               !std::filesystem::path(model_path).parent_path().empty() &&
+               tokenizer_.load_hf_tokenizer_json(std::filesystem::path(model_path).parent_path().string())) {
+        // loaded sibling HF tokenizer.json
     } else {
         tokenizer_.init(vocab_);
     }
@@ -266,6 +320,53 @@ bool Model::init_from_oom(const char* model_path, const char* oom_path, int max_
     const TargetCapabilities caps = backend_->capabilities();
     if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
         std::fprintf(stderr, "[llmoo] IR compile failed: %s\n", err.c_str());
+        return false;
+    }
+    return backend_->init_caches(compiled_);
+}
+
+bool Model::init_from_memory(const uint8_t*     data,
+                             size_t             size,
+                             const std::string& oom_source,
+                             int                max_ctx,
+                             const uint8_t*     tok_data,
+                             size_t             tok_size,
+                             const std::string& hint_path) {
+    if (!backend_ || !data || size == 0) return false;
+    weight_shapes_.clear();
+    cfg_.clear();
+    vocab_ = VocabData{};
+    model_path_.clear();
+    backup_policy_ = BackupPolicy::none();
+
+    io::ParsedModel parsed;
+    std::string io_err;
+    if (!io::load_model_memory(data, size, max_ctx, parsed, &io_err, tok_data, tok_size, hint_path)) {
+        std::fprintf(stderr, "[llmoo] init_from_memory parse failed: %s\n", io_err.c_str());
+        return false;
+    }
+    if (!backend_->load_parsed_model(parsed, cfg_, vocab_, weight_shapes_)) {
+        std::fprintf(stderr, "[llmoo] Backend '%s' failed to load in-memory %s model\n",
+                     backend_->name(), io::model_format_name(parsed.format));
+        return false;
+    }
+    tokenizer_.init(vocab_);
+
+    ModelIR ir;
+    std::string err;
+    if (!oom_source.empty()) {
+        if (!oom::compile_oom_to_ir(oom_source, cfg_, weight_shapes_, ir, &err)) {
+            std::fprintf(stderr, "[llmoo] init_from_memory .oom compile failed: %s\n", err.c_str());
+            return false;
+        }
+    } else if (!ArchRegistry::instance().build(cfg_.arch, cfg_, weight_shapes_, ir)) {
+        std::fprintf(stderr, "[llmoo] Unregistered arch '%s' in init_from_memory\n", cfg_.arch.c_str());
+        return false;
+    }
+
+    const TargetCapabilities caps = backend_->capabilities();
+    if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
+        std::fprintf(stderr, "[llmoo] IR compile failed (init_from_memory): %s\n", err.c_str());
         return false;
     }
     return backend_->init_caches(compiled_);
@@ -294,10 +395,11 @@ bool Model::init(ModelConfig&       cfg,
 
         ModelConfig loaded_cfg;
         const int max_ctx = cfg.get_int("n_ctx", 512);
-        if (!backend_->load_gguf(model_path.c_str(), max_ctx, loaded_cfg, vocab_, weight_shapes_)) {
+        if (!load_path_into_backend(*backend_, model_path.c_str(), max_ctx, loaded_cfg, vocab_, weight_shapes_)) {
             std::fprintf(stderr, "[llmoo] Failed to load existing model file: %s\n", model_path.c_str());
             return false;
         }
+        tokenizer_.init(vocab_);
 
         if (!cfg.arch.empty() && !loaded_cfg.arch.empty() && cfg.arch != loaded_cfg.arch) {
             std::fprintf(stderr, "[llmoo] Arch mismatch: cfg.arch='%s' vs file arch='%s'\n",
@@ -389,7 +491,7 @@ bool Model::init(ModelConfig&       cfg,
         if (p.has_parent_path() && !p.parent_path().empty()) {
             std::filesystem::create_directories(p.parent_path(), ec);
         }
-        if (!backend_->save_gguf(model_path.c_str(), cfg_)) {
+        if (!save_no_backup(model_path.c_str(), io::ModelFileFormat::Auto)) {
             std::fprintf(stderr, "[llmoo] Failed to create new model file: %s\n", model_path.c_str());
             return false;
         }
@@ -455,14 +557,58 @@ bool Model::init_empty(const ModelConfig& cfg,
     return backend_->init_caches(compiled_);
 }
 
-bool Model::save_gguf(const char* gguf_path) const {
-    if (!backend_ || !gguf_path) return false;
+bool Model::save_to_memory(io::ModelFileFormat   fmt,
+                           std::vector<uint8_t>& out_bytes,
+                           std::string*          out_err) const {
+    if (!backend_) {
+        if (out_err) *out_err = "Model has no active backend";
+        return false;
+    }
+    std::vector<io::ExportTensorF32> tensors;
+    if (!backend_->export_weights_f32(tensors)) {
+        if (out_err) *out_err = std::string("Backend '") + backend_->name() + "' failed to export F32 weights";
+        return false;
+    }
+    return io::save_model_memory(fmt, cfg_, vocab_, tensors, out_bytes, out_err);
+}
+
+bool Model::save_no_backup(const char* path, io::ModelFileFormat fmt) const {
+    if (!backend_ || !path || path[0] == '\0') return false;
+    io::ModelFileFormat resolved = fmt;
+    if (resolved == io::ModelFileFormat::Auto) {
+        resolved = io::detect_model_format_from_path(path);
+        if (resolved == io::ModelFileFormat::Auto) resolved = io::ModelFileFormat::GGUF;
+    }
+    std::vector<io::ExportTensorF32> tensors;
+    if (backend_->export_weights_f32(tensors)) {
+        std::string io_err;
+        if (!io::save_model_file(path, resolved, cfg_, vocab_, tensors, &io_err)) {
+            std::fprintf(stderr, "[llmoo] Failed to save %s model to '%s': %s\n",
+                         io::model_format_name(resolved), path, io_err.c_str());
+            return false;
+        }
+        return true;
+    }
+    if (resolved == io::ModelFileFormat::GGUF) {
+        return backend_->save_gguf(path, cfg_);
+    }
+    std::fprintf(stderr, "[llmoo] Backend '%s' cannot export weights to format '%s'\n",
+                 backend_->name(), io::model_format_name(resolved));
+    return false;
+}
+
+bool Model::save(const char* path, io::ModelFileFormat fmt) const {
+    if (!backend_ || !path) return false;
     std::string bak_err;
-    if (!apply_backup_policy(gguf_path, backup_policy_, &bak_err)) {
+    if (!apply_backup_policy(path, backup_policy_, &bak_err)) {
         std::fprintf(stderr, "[llmoo] %s\n", bak_err.c_str());
         return false;
     }
-    return backend_->save_gguf(gguf_path, cfg_);
+    return save_no_backup(path, fmt);
+}
+
+bool Model::save_gguf(const char* gguf_path) const {
+    return save(gguf_path, io::ModelFileFormat::GGUF);
 }
 
 void Model::set_generation_params(float temperature, int max_new_tokens) {
@@ -1234,15 +1380,17 @@ bool Model::train(const DatasetView& train_data,
     const int n_batches = train_data.n_samples / bs;
     if (n_batches <= 0) return false;
 
+    const io::ModelFileFormat ckpt_fmt = io::parse_model_format(train_cfg.save_format);
+
     auto save_checkpoint = [&](int epoch, const char* tag) {
         if (!backend_ || model_path_.empty()) return;
-        const std::string ckpt_path = resolve_backup_path(model_path_, backup_policy_, epoch, tag);
+        const std::string ckpt_path = resolve_backup_path(model_path_, backup_policy_, epoch, tag, ckpt_fmt);
         std::error_code ec;
         std::filesystem::path cp(ckpt_path);
         if (cp.has_parent_path() && !cp.parent_path().empty()) {
             std::filesystem::create_directories(cp.parent_path(), ec);
         }
-        if (!backend_->save_gguf(ckpt_path.c_str(), cfg_)) {
+        if (!save_no_backup(ckpt_path.c_str(), ckpt_fmt)) {
             std::fprintf(stderr, "[llmoo] Failed to save checkpoint '%s'\n", ckpt_path.c_str());
         }
     };

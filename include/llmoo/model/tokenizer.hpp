@@ -26,10 +26,12 @@ public:
     bool empty() const noexcept { return vocab_tokens_.empty() && tiktoken_id_to_bytes_.empty(); }
 
 private:
-    bool is_tiktoken_ = false;
+    bool is_tiktoken_      = false;
+    bool is_spm_score_bpe_ = false;
 
-    // GPT-2 / GGUF 模式
+    // GPT-2 / GGUF / SentencePiece 模式
     std::vector<std::string>                 vocab_tokens_;
+    std::vector<float>                       vocab_scores_;
     std::unordered_map<std::string, int32_t> tok_to_id_;
     std::unordered_map<std::string, int32_t> merge_ranks_;
     std::array<std::string, 256>             byte_to_unicode_;

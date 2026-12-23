@@ -1,0 +1,73 @@
+#pragma once
+
+#include "llmoo/core/types.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace llmoo::io {
+
+enum class ModelFileFormat : uint8_t { Auto = 0, GGUF, Safetensors, Llama2C, LlmooNative };
+
+ModelFileFormat parse_model_format(const std::string& s); // "auto"|"gguf"|"safetensors"|"llama2c"|"bin"|"llmoo"
+const char*     model_format_name(ModelFileFormat fmt);
+const char*     model_format_extension(ModelFileFormat fmt);
+ModelFileFormat detect_model_format_from_bytes(const uint8_t* data, size_t size, const std::string& hint_path = "");
+ModelFileFormat detect_model_format_from_path(const std::string& path);
+
+struct RawTensorData {
+    std::string          name;
+    std::vector<int64_t> dims;  // llmoo convention: 2D linear [in_features, out_features], 1D [dim]
+    DType                dtype = DType::F32;
+    std::vector<uint8_t> bytes; // raw encoded payload matching dtype
+};
+
+struct ParsedModel {
+    ModelFileFormat            format = ModelFileFormat::GGUF;
+    ModelConfig                cfg;
+    VocabData                  vocab;
+    TensorShapeMap             weight_shapes;
+    std::vector<RawTensorData> tensors;
+};
+
+bool load_model_file(const std::string& path,
+                     int                max_ctx,
+                     ParsedModel&       out,
+                     std::string*       err            = nullptr,
+                     const std::string& tokenizer_path = "");
+
+bool load_model_memory(const uint8_t*     data,
+                       size_t             size,
+                       int                max_ctx,
+                       ParsedModel&       out,
+                       std::string*       err       = nullptr,
+                       const uint8_t*     tok_data  = nullptr,
+                       size_t             tok_size  = 0,
+                       const std::string& hint_path = "");
+
+struct ExportTensorF32 {
+    std::string          name;
+    std::vector<int64_t> dims;
+    std::vector<float>   data;
+};
+
+bool save_model_memory(ModelFileFormat                     fmt,
+                       const ModelConfig&                  cfg,
+                       const VocabData&                    vocab,
+                       const std::vector<ExportTensorF32>& tensors,
+                       std::vector<uint8_t>&               out_bytes,
+                       std::string*                        err = nullptr);
+
+bool save_model_file(const std::string&                  path,
+                     ModelFileFormat                     fmt,
+                     const ModelConfig&                  cfg,
+                     const VocabData&                    vocab,
+                     const std::vector<ExportTensorF32>& tensors,
+                     std::string*                        err = nullptr);
+
+// Decode any supported RawTensorData (F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q4_K/Q6_K) into contiguous F32 floats
+bool decode_tensor_f32(const RawTensorData& t, std::vector<float>& out, std::string* err = nullptr);
+
+} // namespace llmoo::io

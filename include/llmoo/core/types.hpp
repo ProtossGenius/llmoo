@@ -577,6 +577,7 @@ struct TrainConfig {
     bool               shuffle        = true;
     uint64_t           seed           = 42;
     WeightFreezeConfig frozen_weights; // 锁定不参与训练的权重（支持多正则 + 反选）
+    std::string        save_format    = "auto"; // checkpoint 保存格式: auto|gguf|safetensors|llama2c|llmoo
 };
 
 struct TrainMetrics {

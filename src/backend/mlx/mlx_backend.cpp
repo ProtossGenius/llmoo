@@ -428,6 +428,69 @@ public:
     MtpStats mtp_stats() const noexcept override { return mtp_stats_; }
     void     reset_mtp_stats() noexcept override { mtp_stats_ = {}; }
 
+    bool load_parsed_model(const io::ParsedModel& parsed,
+                           ModelConfig&           out_cfg,
+                           VocabData&             out_vocab,
+                           TensorShapeMap&        out_weight_shapes) override {
+        reset_all();
+        cfg_      = parsed.cfg;
+        out_cfg   = cfg_;
+        out_vocab = parsed.vocab;
+        out_weight_shapes.clear();
+
+        std::vector<mx::array> to_eval;
+        to_eval.reserve(parsed.tensors.size());
+
+        for (const auto& raw_t : parsed.tensors) {
+            if (raw_t.dims.empty()) continue;
+            mx::Shape mlx_shape;
+            mlx_shape.reserve(raw_t.dims.size());
+            if (raw_t.dims.size() == 1) {
+                mlx_shape.push_back(static_cast<int>(raw_t.dims[0]));
+            } else {
+                for (auto it = raw_t.dims.rbegin(); it != raw_t.dims.rend(); ++it) {
+                    mlx_shape.push_back(static_cast<int>(*it));
+                }
+            }
+
+            mx::array arr = [&]() -> mx::array {
+                if (raw_t.dtype == DType::F32) {
+                    return mx::array(reinterpret_cast<const float*>(raw_t.bytes.data()), mlx_shape, mx::float32);
+                }
+                if (raw_t.dtype == DType::F16) {
+                    return mx::array(reinterpret_cast<const mx::float16_t*>(raw_t.bytes.data()), mlx_shape, mx::float16);
+                }
+                if (raw_t.dtype == DType::BF16) {
+                    return mx::array(reinterpret_cast<const mx::bfloat16_t*>(raw_t.bytes.data()), mlx_shape, mx::bfloat16);
+                }
+                std::vector<float> f32;
+                std::string dec_err;
+                if (!io::decode_tensor_f32(raw_t, f32, &dec_err)) {
+                    std::fprintf(stderr, "[llmoo/mlx] Failed to decode tensor '%s': %s\n",
+                                 raw_t.name.c_str(), dec_err.c_str());
+                    return mx::zeros(mlx_shape, mx::float32);
+                }
+                mx::array a(f32.data(), mlx_shape, mx::float32);
+                if (dtype_is_quantized(raw_t.dtype) && raw_t.dims.size() >= 2) {
+                    a = mx::astype(a, mx::float16);
+                }
+                return a;
+            }();
+
+            to_eval.push_back(arr);
+            const DType stored_dt = (arr.dtype() == mx::bfloat16) ? DType::BF16
+                                  : (arr.dtype() == mx::float16 ? DType::F16 : DType::F32);
+            const size_t nbytes = arr.nbytes();
+            dense_weights_.emplace(raw_t.name, std::move(arr));
+            param_order_.push_back(raw_t.name);
+            out_weight_shapes[raw_t.name] = TensorShape{raw_t.dims, stored_dt, nbytes};
+        }
+
+        is_quantized_llm_ = false;
+        if (!to_eval.empty()) mx::eval(to_eval);
+        return true;
+    }
+
     bool load_gguf(const char*     path,
                    int             max_ctx,
                    ModelConfig&    out_cfg,
@@ -1922,6 +1985,46 @@ public:
         return true;
     }
 
+    bool export_weights_f32(std::vector<io::ExportTensorF32>& out_tensors) const override {
+        if (dense_weights_.empty() && qweights_.empty()) return false;
+        out_tensors.clear();
+        out_tensors.reserve(dense_weights_.size() + qweights_.size());
+
+        std::unordered_set<std::string> emitted;
+        auto push_array = [&](const std::string& name, const mx::array& src) {
+            if (!emitted.insert(name).second) return;
+            mx::array a = mx::contiguous(mx::astype(src, mx::float32));
+            mx::eval(a);
+            std::vector<int64_t> llmoo_dims;
+            llmoo_dims.reserve(static_cast<size_t>(a.ndim()));
+            if (a.ndim() <= 1) {
+                llmoo_dims.push_back(a.ndim() == 1 ? a.shape(0) : 1);
+            } else {
+                for (int d = a.ndim() - 1; d >= 0; --d) {
+                    llmoo_dims.push_back(a.shape(d));
+                }
+            }
+            const size_t n = a.size();
+            std::vector<float> host(n);
+            if (n > 0) std::memcpy(host.data(), a.data<float>(), n * sizeof(float));
+            out_tensors.push_back(io::ExportTensorF32{name, std::move(llmoo_dims), std::move(host)});
+        };
+
+        for (const auto& name : param_order_) {
+            auto it = dense_weights_.find(name);
+            if (it != dense_weights_.end()) push_array(name, it->second);
+        }
+        for (const auto& [name, arr] : dense_weights_) {
+            push_array(name, arr);
+        }
+        for (const auto& [name, qw] : qweights_) {
+            if (emitted.count(name)) continue;
+            mx::array dq = mx::dequantize(qw.w, qw.scales, qw.biases, qw.group_size, qw.bits, qw.mode);
+            push_array(name, dq);
+        }
+        return !out_tensors.empty();
+    }
+
     bool save_gguf(const char* gguf_path, const ModelConfig& cfg) const override {
         if (dense_weights_.empty()) return false;
         std::unordered_map<std::string, mx::array> out_arrs;
@@ -2000,7 +2103,7 @@ public:
         const mx::array& in = c.slots.at(node.in0);
         const int n_h       = in.shape(2) / c.head_dim;
         mx::array x4        = mx::transpose(mx::reshape(in, {1, c.n_tokens, n_h, c.head_dim}), {0, 2, 1, 3});
-        c.slots.insert_or_assign(node.out, mx::fast::rope(x4, c.head_dim, false, cfg_.get_float("rope_base", 1000000.0f), 1.0f, c.n_past));
+        c.slots.insert_or_assign(node.out, mx::fast::rope(x4, c.head_dim, node.attr.rope_interleaved, cfg_.get_float("rope_base", 1000000.0f), 1.0f, c.n_past));
     }
 
     void op_CACHE_APPEND(const OpNode& node, ExecCtx& c) {
