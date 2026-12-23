@@ -1,16 +1,19 @@
 # llmoo
 
-`llmoo` 是一个轻量级、现代 C++20 多后端深度学习推理与训练框架，采用强类型 `.oom` 声明式图 DSL + 策略驱动 6-Pass IR 优化器架构，原生支持 **Apple Silicon MLX C++ (Metal 4 NAX)**、**AMD ROCm / HIP (`gfx1100`)**、**NVIDIA CUDA**、**GGML (Metal/CUDA/CPU)** 与 **纯 CPU** 五套后端。
+`llmoo` 是一个轻量级、现代 C++20 多后端深度学习推理与训练框架，采用强类型 `.oom` 声明式图与训练 DSL + 策略驱动 6-Pass IR 优化器 + 零 `ggml` 依赖多格式模型 I/O 架构，原生支持 **WebGPU (`WGPU`，默认后端，Native `wgpu-native` + Browser WASM 共享 53 个 WGSL 计算着色器)**、**Apple Silicon MLX C++ (Metal 4 NAX)**、**AMD ROCm / HIP (`gfx1100`)**、**NVIDIA CUDA** 与 **纯 CPU** 五套后端。
 
 ## 核心特性
 
-- **强类型 `.oom` 模型描述 DSL（支持符号化形状自动推导）与通用 `cached_var` 缓存 Pass**
-  - 彻底移除 C++ 硬编码模型构图（`src/arch/*.cpp`），全部模型架构均通过 `arch/*.oom` 脚本声明：每个 `.oom` 包含 `fn arch(cfg: Config) -> Arch`（统一声明配置、权重/可选/回退/初始化与持久化 `cache`）和 `fn forward(a: Arch, input: dtype[dims...]) -> dtype[dims...]`（显式输入输出多维张量类型 + 中间变量全自动类型与符号形状推导）。
-  - 构建期由 `cmake/embed_oom.py` 自动内嵌为默认注册表，同时支持 `--oom <file.oom>` 与 `<model_dir>/model.oom` 运行期热覆盖加载。
+- **强类型 `.oom` 模型与训练描述 DSL（`fn arch` + `fn forward` + 可选 `fn train`）**
+  - 彻底移除 C++ 硬编码模型构图（`src/arch/*.cpp`），全部模型架构均通过 `arch/*.oom` 脚本声明：每个 `.oom` 包含 `fn arch(cfg: Config) -> Arch`（统一声明配置、权重/可选/回退/初始化与持久化 `cache`）、`fn forward(a: Arch, input: dtype[dims...]) -> dtype[dims...]`（显式输入输出多维张量类型 + 中间变量全自动类型与符号形状推导），以及可选的 **`fn train(a: Arch, cfg: Config) -> TrainSpec`**（声明式数据集格式、优化器、检查点与日志模板）。完整语言与训练规范见 [`OOM-AGENT.md`](OOM-AGENT.md)。
+  - 构建期由 `cmake/embed_oom.py` 自动内嵌为默认注册表，同时支持 `--oom <file.oom>` 与 `<model_dir>/model.oom` 运行期热覆盖加载；提供 Rust/Clang 风格带源码上下文与拼写提示的诊断输出（`E001`–`E055` / `W001`）以及可复用的内存态 **`OomLspSession`**（同时驱动独立 `oom-lsp` 与即将到来的浏览器 `web/` Web Studio）。
   - `compile_ir(...)` 在编译阶段自动分析每个缓存的 `length`、`feature_dim`、`per_layer`、`n_layers`、`total_bytes`，同时执行反向活跃性（backward liveness）分析，自动对 Prefill 阶段末尾单 token 之后的算子插入切片优化。
-- **高性能推理（GGML 与最新 MLX Metal 4 NAX 双后端）**
-  - **GGML 后端**：基于 `ggml_backend_sched` 自动触发 `ggml_backend_graph_optimize`、融合 `ggml_swiglu_split`、`ggml_flash_attn_ext` + 256 对齐动态 KV 视图、GPU `ggml_argmax`、零多余 blit 的直写统一内存输入。
+- **跨平台默认 WebGPU 后端（`WGPU`）与 Apple Silicon MLX Metal 4 NAX 后端**
+  - **WebGPU (`WGPU`) 默认后端**：彻底移除第三方 `ggml` 依赖，基于统一 `WgpuHal` 同时支持桌面原生 `wgpu-native`（Metal / Vulkan / DX12）与浏览器 `WebGPU + Emscripten WASM`，共享 **53 个纯 WGSL 1.0 计算着色器**，原生支持 `F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q6_K` GPU 核内解量化、在线流式 Softmax GQA Attention、GPU `argmax`（仅回传 4 字节）以及**全 GPU 反向传播 + AdamW/SGD 训练**（2D 分类、Causal LM `train_step_tokens`、MSE 回归）。
   - **MLX C++ 后端**：默认通过 git submodule 引入最新开源 `third_party/mlx`（Apple M5 Max 编译开启 **Metal 4 NAX** 矩阵加速核 `qmm_int_nax` / `steel_attention_nax` / `gated_delta_update_nax`），支持 GGUF 与混合精度 Safetensors 目录直读（兼容 oMLX / MLX-VLM 权重）、自动融合 QKV/Gate+Up/GDN/MoE 投影、自定义 Metal 融合微内核与 `mx::async_eval` GPU 异步流水线。
+- **零 `ggml` 统一多格式模型 I/O（`llmoo::io`）与 `llama2.c` 全栈支持**
+  - 内置统一文件与纯内存零 POSIX I/O 读写引擎（`include/llmoo/io/model_io.hpp` / `src/io/model_io.cpp`，完美适配原生与浏览器 WASM）：原生支持 **GGUF v2/v3**（`F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q4_K/Q6_K/IQ4_XS`）、**Safetensors**（HF 权重名归一化、PyTorch↔llmoo 维度映射与 `__metadata__` 词表/配置内嵌）、**Karpathy `llama2.c`**（v0 legacy + `ak42` v1/v2 + `tokenizer.bin` SPM score-BPE + v0 导出），以及 64B 对齐的 **`LlmooNative` (`.llmoo`)**。
+  - 内置 `arch/llama2c.oom`（含推理与可选 `fn train` Causal LM 训练规范）及内置演示资产 `web/assets/llama2c/{stories260K.bin,tokenizer.bin,tinystories_sample.txt}` 与 `web/assets/mnist_subset/`，支持跨格式无损导出与跨后端（`WGPU` / `MLX` / `CPU`）逐 token 等价重载。
 - **支持 Qwen4 (`qwen4_moe`)、oMLX 模型直读与 MTP 投机解码**
   - 原生实现 Qwen4 架构全部组件：4 路超连接（Hyper-Connection）、128 分片 N-gram PLE 查表（支持 SSD/PageCache 并发 `pread` 省 ~22 GiB 内存或全内存模式）、Gated DeltaNet 线性注意力（原生 Metal 4 NAX `mx::fast::gated_delta_update`）、QSA 稀疏块索引注意力、256 专家 Top-8 稀疏 MoE + 门控共享专家，以及完整 Tiktoken BPE 分词器。
   - 针对 Apple M5 Max 实现 23 个定制 Metal 融合微内核（含 OTF-RMSNorm 跨层尾融合、Split-K 8-SG HC、向量化 `uchar4` QSA/GDN/MoE 融合核、跨步 Layer-0 与 Layer-4 `mx::async_eval` 异步流水线），单步无 MTP Decode 达 **121.6 tok/s（达到 M5 Max 8-bit `qmv_fast` 物理极限的 96.4%）**，PLE SSD 卸载模式亦达 **119.7 tok/s**（零 SSD 停顿且省 ~22 GiB 内存）。
@@ -18,17 +21,16 @@
 - **OpenAI 兼容全模态 HTTP API 服务（`llmoo_server`）**
   - 复用成熟轻量的 `third_party/cpp-httplib` 子模块，原生提供 `GET /health`、`GET /v1/models`、`POST /v1/responses`（支持工具调用与 SSE）、`POST /v1/chat/completions`（支持动态多模型聊天模板、SSE 流式与多模态 `image_url`/`input_audio` 内容）、`POST /v1/completions`、`POST /v1/embeddings`、`POST /v1/audio/transcriptions`（Whisper / ASR，支持 multipart WAV 与 JSON base64）、`POST /v1/audio/speech`（TTS -> PCM16 WAV）、`POST /v1/audio/voice_conversion`（变声器音高/共振峰变换）与 `POST /v1/images/generations`（DiT 文生图 -> PNG base64）。
 - **2025–2026 主流大模型与多模态 `.oom` 架构全覆盖**
-  - 语言模型：`arch/qwen2.oom`、`arch/qwen3.oom`（通过 `import "blocks/swiglu_ffn.oom"` 复用公共 FFN 子图）、`arch/qwen3_5.oom`（64 层 3:1 GDN + Partial-RoPE Gated Full Attention）、`arch/qwen4.oom`、`arch/muse_glimmer.oom`（Meta `Muse-Glimmer-1.5-30B` 52 层 3:1 SWA+NoPE 混合注意力 + ATEM 工具调用）、`arch/gemma3.oom`（5:1 SWA + QK-Norm + GeGLU）、`arch/gemma4.oom`、`arch/hunyuan.oom`（`HY-MT1.5`）、`arch/llama.oom`（Llama 3/4 & Mistral，支持 `interleaved=true` 相邻对 RoPE）、`arch/deepseek_mla.oom`（DeepSeek-V2/V3/R1 MLA）。
-  - 多模态与专用模型：`arch/qwen_vision.oom`（ViT）、`arch/whisper.oom`（2×Conv1D + 双向编码器 + Cross-Attention 解码器 ASR）、`arch/embedding.oom`（MeanPool + L2Norm 向量编码器）、`arch/codec_tts.oom`（语音合成与变声声学模型）、`arch/image_gen.oom`（DiT 文生图模型）、`arch/mnist_mlp.oom`。
-- **同头多请求 IR 图优化（Shared-Prefix Multi-Request / Hydragen Cascade Attention）**
-  - 新增 `compile_shared_prefix_ir` IR-to-IR 编译 Pass 与 `CASCADE_GQA_ATTENTION` 算子：将标准 GQA Transformer 图自动改写为 **Phase 1（单份共享前缀 KV `[1, Hkv, P, D]`）+ Phase 2（批量私有后缀 KV `[B, Hkv, S_cap, D]` + Split-P Hydragen/Cascade Online-Softmax LSE 融合核）**。
-  - 提供独立命令行/基准可执行文件 **`llmoo_shared_prefix`**、独立专用服务 **`llmoo_shared_prefix_server`** 以及扩展 HTTP 路由 **`POST /v1/shared_prefix/completions`**、**`POST /v1/shared_prefix/chat/completions`**。
-  - 在 Apple M5 Max（Qwen2.5-0.5B, `P=2048, G=64, B=16`）实测 **KV Cache 内存直省 90.3%**（`38.8 MB` vs `398.8 MB`），端到端耗时提速 **7.76×–8.92×**，聚合 Decode 吞吐达 **3,559–4,833 tok/s**！
+  - 语言模型：`arch/qwen2.oom`、`arch/qwen3.oom`（通过 `import "blocks/swiglu_ffn.oom"` 复用公共 FFN 子图）、`arch/qwen3_5.oom`（64 层 3:1 GDN + Partial-RoPE Gated Full Attention）、`arch/qwen4.oom`、`arch/muse_glimmer.oom`（Meta `Muse-Glimmer-1.5-30B` 52 层 3:1 SWA+NoPE 混合注意力 + ATEM 工具调用）、`arch/gemma3.oom`（5:1 SWA + QK-Norm + GeGLU）、`arch/gemma4.oom`、`arch/hunyuan.oom`（`HY-MT1.5`）、`arch/llama.oom`（Llama 3/4 & Mistral，支持 `interleaved=true` 相邻对 RoPE）、`arch/llama2c.oom`（Karpathy `llama2.c` 推理与 Causal LM `fn train`）、`arch/deepseek_mla.oom`（DeepSeek-V2/V3/R1 MLA）。
+  - 多模态与专用模型：`arch/qwen_vision.oom`（ViT）、`arch/whisper.oom`（2×Conv1D + 双向编码器 + Cross-Attention 解码器 ASR）、`arch/embedding.oom`（MeanPool + L2Norm 向量编码器）、`arch/codec_tts.oom`（语音合成与变声声学模型）、`arch/image_gen.oom`（DiT 文生图模型）、`arch/mnist_mlp.oom`（含 `fn train` IDX 训练规范）。
+- **插件化数据集注册表（`DatasetLoaderRegistry`）与端到端训练**
+  - `llmoo::data::DatasetLoaderRegistry` 统一抽象 `FileReadProvider`（原生磁盘与浏览器 WASM VFS 共用一套加载器），内置 `idx`、`token_bin`、`text_tokens`、`csv`、`jsonl` 五种格式加载器并支持用户自定义 `register_loader(...)` 插件及 `format_train_log_line(...)` 自定义日志模板。
+  - `Model::init_empty(...)` 支持直接从 `.oom` `fn arch` 随机初始化空模型（Kaiming/He 与 Xavier 初始化），通过 `Model::train(...)` / `Model::train_step_tokens(...)`（AdamW / SGD + Cross-Entropy / MSE）完成端到端 GPU/CPU 训练，并支持 `Model::save(...)` / `Model::save_to_memory(...)` 多格式导出（GGUF / Safetensors / Llama2C / LlmooNative）与跨后端（`WGPU` ↔ `MLX` ↔ `CPU`）无损加载推理。
+  - 内置标准 **MNIST 手写数字识别**训练/评测程序（`train_mnist`，支持 `--oom` 提取 `fn train` 规范与 `--format` 指定导出格式）。
+- **面向浏览器的 WebGPU Studio（`web/`，即将上线）**
+  - 核心 `.oom` 编译器、`OomLspSession`、`llmoo::io` 内存读写、`DatasetLoaderRegistry` VFS 与 `wgpu_hal_wasm.cpp` 均已完成 Emscripten WASM（`em++ -O2 -std=c++20 -D__EMSCRIPTEN__ -DLLMOO_BACKEND_WGPU`）零错误编译对齐，为即将落地的浏览器端零安装 `.oom` IDE + WebGPU 训练/推理工作台（`web/`）奠定完整基础设施。
 - **开发者与 Agent 指南**
-  - 完整算子清单（`LLMOO_OP_LIST` 20 算子）、`cached_var` 编译 Pass、新模型接入步骤、新算子开发流程与 Metal 微内核工程规范详见 [`AGENT.md`](AGENT.md)。
-- **从 0 初始化空模型与端到端训练**
-  - `Model::init_empty(...)` 支持从架构定义随机初始化空模型（Kaiming/He 与 Xavier 初始化），通过 `Model::train(...)`（AdamW / SGD + Cross-Entropy）进行端到端训练，并支持 `Model::save_gguf(...)` 导出与跨后端（GGML ↔ MLX）无损加载推理。
-  - 内置标准 **MNIST 手写数字识别**训练/评测程序（`train_mnist`）。
+  - 完整算子清单（`LLMOO_OP_LIST`）、`cached_var` 编译 Pass、新模型接入步骤、新算子开发流程与后端优化规范详见 [`AGENT.md`](AGENT.md)；`.oom` 语法与 `fn train` 训练 DSL 完整指南详见 [`OOM-AGENT.md`](OOM-AGENT.md)。
 
 ---
 
@@ -36,51 +38,55 @@
 
 ```text
 llmoo/
-├── AGENT.md                    # 开发者 / Agent 指南（20 算子手册、新模型/新算子接入、Metal 优化规范）
-├── CMakeLists.txt              # C++20 现代 CMake 构建（llmoo::llmoo target + CTest）
-├── CMakePresets.json           # ggml-release / mlx-release / cpu-release 预设
+├── AGENT.md                    # 开发者 / Agent 指南（算子手册、新模型/新算子接入、后端优化规范）
+├── OOM-AGENT.md                # .oom 强类型图与 fn train 训练 DSL 完整指南
+├── CMakeLists.txt              # C++20 现代 CMake 构建（默认 LLMOO_BACKEND=WGPU + CTest）
+├── CMakePresets.json           # wgpu-release / mlx-release / cuda-release / rocm-release / cpu-release 预设
 ├── Makefile                    # 快捷构建与测试入口
-├── arch/                       # 全部模型架构的强类型 .oom 描述脚本（qwen2/qwen4/gemma4/qwen_vision/mnist_mlp.oom）
-├── tools/oom_lsp/              # 强类型 .oom LSP 语言服务器源码（macOS/Linux 编译产物发布在 oom-lsp-release 分支）
-├── cmake/                      # embed_oom.py（自动嵌入 .oom）+ detect_gpu_flags.py
+├── arch/                       # 全部模型架构的强类型 .oom 脚本（qwen2/qwen3/qwen4/llama2c/gemma4/mnist_mlp.oom 等）
+├── web/assets/                 # 内置演示资产（llama2c stories260K + tokenizer + tinystories_sample & mnist_subset，亦供即将上线的 web/ Web Studio 使用）
+├── tools/oom_lsp/              # 强类型 .oom LSP 语言服务器 stdio 包装（核心引擎在 src/oom/lsp_session.cpp）
+├── cmake/                      # embed_oom.py（自动嵌入 .oom）
 ├── include/llmoo/
 │   ├── llmoo.hpp               # 聚合头文件
 │   ├── core/                   # ModelConfig / DType(精确量化字节) / Roofline 物理墙 / JSON / String / TensorShape
-│   ├── oom/                    # 强类型 .oom DSL 词法、语法、符号形状类型推导与 IR 编译器
+│   ├── io/                     # model_io.hpp（零 ggml GGUF / Safetensors / Llama2C / LlmooNative 文件+内存读写）
+│   ├── oom/                    # 强类型 .oom DSL 词法、语法、符号形状类型推导、fn train 编译器与 OomLspSession
 │   ├── ir/                     # X-Macro OpList / GraphBuilder / compile_ir / shared_prefix Pass / ArchRegistry
-│   ├── backend/                # 统一后端抽象（推理 + 训练 + MTP + 同头多请求 + 物理墙硬件参数）
-│   ├── model/                  # Model API（含 init_from_oom / 无 ModelSpec 的 init_empty）与 Tokenizer
+│   ├── backend/                # 统一后端抽象（推理 + GPU/CPU 训练 + 多格式导入导出 + MTP + 同头多请求）
+│   ├── model/                  # Model API（含 init_from_oom / init_from_memory / save / save_to_memory）与 Tokenizer
 │   ├── server/                 # OpenAI 兼容与同头多请求 HTTP API 路由（基于 third_party/cpp-httplib）
-│   └── data/                   # MNIST IDX 数据集加载器
+│   └── data/                   # DatasetLoaderRegistry（idx/token_bin/text_tokens/csv/jsonl + VFS）与 MNIST 加载器
 ├── src/
-│   ├── oom/                    # .oom 前端与编译器实现（独立 llmoo_oom 静态库）
+│   ├── io/model_io.cpp         # 零 ggml 多格式模型解析/导出实现
+│   ├── oom/                    # .oom 前端、编译器与 OomLspSession（独立 llmoo_oom 静态库）
 │   ├── core/roofline.cpp       # Roofline 物理墙理论性能建模
 │   ├── ir/                     # pass.cpp + shared_prefix.cpp
-│   ├── model/                  # Model 与 Tokenizer
+│   ├── model/                  # Model 与 Tokenizer（含 Llama2C tokenizer.bin SPM score-BPE）
 │   ├── server/openai_api.cpp   # HTTP API 路由
-│   ├── data/mnist_dataset.cpp  # MNIST IDX 解析器
+│   ├── data/                   # dataset_registry.cpp + mnist_dataset.cpp
 │   └── backend/
+│       ├── wgpu/               # 默认 WebGPU 后端（wgpu_hal_{native,wasm}.cpp + 53 WGSL 着色器 + wgpu_backend.cpp）
 │       ├── cuda/               # cuda_backend.cu + cuda_kernels.cuh（原生 CUDA 8-lane/SB Q4_K/Q6_K/Q4_0/Q8_0 + CUDA Graph）
 │       ├── rocm/               # rocm_backend.hip + rocm_kernels.cuh（原生 ROCm 7.1 RDNA3 Wave32 dp4a + WMMA + HIP Graph）
-│       ├── ggml/ggml_backend.cpp
 │       ├── mlx/                # mlx_backend.cpp + qwen4_ple.hpp (128-shard N-gram PLE)
 │       └── cpu/cpu_backend.cpp
 ├── apps/
 │   ├── llmoo_server.cpp               # OpenAI 兼容 HTTP API 服务（同时挂载 /v1/shared_prefix/*）
 │   ├── llmoo_shared_prefix.cpp        # 同头多请求独立可执行文件（一致性校验 + KV 内存与吞吐基准）
 │   ├── llmoo_shared_prefix_server.cpp # 同头多请求独立专用 HTTP 服务
-│   ├── verify_qwen.cpp                # Qwen2.5 / Qwen4 数值对齐与端到端生成验证（中英文）
-│   ├── bench_llmoo.cpp                # Prefill / Decode 吞吐基准工具（支持 GGUF 与 Safetensors 目录）
-│   └── train_mnist.cpp                # MNIST 空模型从 0 训练 + GGUF 导出/交叉评测
+│   ├── verify_qwen.cpp                # 多格式模型（GGUF/Safetensors/Llama2C/LlmooNative）端到端推理验证
+│   ├── bench_llmoo.cpp                # Prefill / Decode 吞吐基准工具
+│   └── train_mnist.cpp                # MNIST .oom fn train + DatasetLoaderRegistry 训练 + 多格式导出/交叉评测
 ├── tests/
-│   ├── test_ir_pass.cpp        # KV / Ring / Set / Qwen4 cached_var IR Pass 与 Tiktoken 单测
-│   └── test_training.cpp       # 空模型训练收敛 + GGUF 保存重载单测
-├── scripts/
-│   ├── download_model.sh       # 代理下载 Qwen2.5-0.5B-Instruct Q8_0 模型
-│   ├── download_mnist.sh       # 下载/链接 MNIST 数据集
-│   └── bench_compare.sh        # llmoo(GGML/MLX) vs llama.cpp 对比脚本
+│   ├── test_ir_pass.cpp               # KV / Ring / Set / Qwen4 cached_var IR Pass 与 Tiktoken 单测
+│   ├── test_oom_dsl.cpp               # .oom DSL 语法、形状推导与 import 子图单测
+│   ├── test_oom_train_and_diags.cpp   # .oom fn train、人性化诊断、OomLspSession 与 5 种内置数据集加载器单测
+│   ├── test_model_io_formats.cpp      # GGUF/Safetensors/Llama2C/LlmooNative 文件+内存多格式单测
+│   ├── test_wgpu_backend.cpp          # WebGPU 53 着色器校验、7 量化格式与 GPU 反向传播单测
+│   ├── test_wgpu_mnist_and_formats.cpp# 端到端 MNIST (>90%) + llama2.c 推理/Causal LM GPU 训练 + 多格式一致单测
+│   └── test_training.cpp              # 空模型训练收敛 + 保存重载单测
 └── third_party/
-    ├── ggml/                   # ggml 子模块
     ├── mlx/                    # 最新上游 ml-explore/mlx 子模块（支持 Metal 4 NAX）
     └── cpp-httplib/            # 成熟单头 C++ HTTP/1.1 & SSE 服务库子模块
 ```
@@ -92,7 +98,7 @@ llmoo/
 ### 1. 构建
 
 ```bash
-# GGML 后端（macOS 自动开启 Metal，Linux 自动探测 CUDA）
+# 默认 WebGPU 后端（macOS 依赖 brew install wgpu-native，自动使用 Metal；Linux 使用 Vulkan）
 make build
 
 # Apple Silicon MLX C++ 后端（默认源码编译 third_party/mlx 子模块并启用 Metal 4 NAX；
@@ -107,7 +113,7 @@ make build-cpu
 或者使用 CMake Presets：
 
 ```bash
-cmake --preset ggml-release && cmake --build --preset ggml-release
+cmake --preset wgpu-release && cmake --build --preset wgpu-release
 cmake --preset mlx-release  && cmake --build --preset mlx-release
 cmake --preset cpu-release  && cmake --build --preset cpu-release
 ```
@@ -117,21 +123,19 @@ cmake --preset cpu-release  && cmake --build --preset cpu-release
 ```bash
 make test
 make test-mlx
-ctest --test-dir build_cpu --output-on-failure
+make test-cpu
 ```
 
-### 3. Qwen2.5 推理验证与性能对比
+### 3. `llama2.c` 与 Qwen2.5 推理验证
 
 ```bash
-# 下载验证模型（自动使用代理 http://localhost:8118）
-./scripts/download_model.sh
+# 直接在内置 assets 上运行 Karpathy llama2.c stories260K 推理验证（WGPU 默认后端）
+./build/verify_qwen web/assets/llama2c/stories260K.bin "Once upon a time" 48
 
-# 数值一致性与中英文生成验证
+# 下载 Qwen2.5-0.5B 模型并验证
+./scripts/download_model.sh
 ./build/verify_qwen models/qwen2.5-0.5b-instruct-q8_0.gguf
 ./build_mlx/verify_qwen models/qwen2.5-0.5b-instruct-q8_0.gguf
-
-# 对比 llmoo(GGML / MLX) 与 llama.cpp (llama-bench)
-./scripts/bench_compare.sh
 ```
 
 ### 4. Qwen4 (`qwen4_moe`) 推理、MTP 投机解码与基准测试（直读 oMLX 模型目录）
@@ -156,10 +160,10 @@ LLMOO_PLE_SSD_OFFLOAD=1 ./build_mlx/bench_llmoo --mtp --continue ~/.omlx/models/
 
 ### 5. OpenAI 兼容 HTTP API 服务（`llmoo_server`）
 
-`llmoo_server` 复用成熟稳定的 `cpp-httplib`（`third_party/cpp-httplib`），在 MLX / GGML / CPU 三后端均提供标准 OpenAI 接口（支持任何 OpenAI SDK 客户端直接接入）：
+`llmoo_server` 复用成熟稳定的 `cpp-httplib`（`third_party/cpp-httplib`），在 WGPU / MLX / CUDA / ROCm / CPU 全后端均提供标准 OpenAI 接口（支持任何 OpenAI SDK 客户端直接接入）：
 
 ```bash
-# 启动 Qwen2.5-0.5B 服务（GGML 或 MLX 后端均可）
+# 启动 Qwen2.5-0.5B 服务（WGPU 或 MLX 后端均可）
 ./build_mlx/llmoo_server --model models/qwen2.5-0.5b-instruct-q8_0.gguf --host 127.0.0.1 --port 8080 --ctx 4096
 
 # 启动 Qwen4 + MTP 投机解码服务（默认 PLE SSD 卸载省 ~22 GiB 内存；设 LLMOO_PLE_SSD_OFFLOAD=0 全内存模式）
@@ -228,19 +232,19 @@ curl http://127.0.0.1:8081/v1/shared_prefix/chat/completions \
   }'
 ```
 
-### 7. MNIST 手写数字从 0 训练与跨后端评测
+### 7. MNIST 手写数字 `.oom` 驱动训练与多格式跨后端评测
 
 ```bash
+# 直接使用内置演示数据集 + arch/mnist_mlp.oom fn train 在默认 WebGPU 后端训练并导出 Safetensors / GGUF / LlmooNative
+./build/train_mnist --oom arch/mnist_mlp.oom --format safetensors web/assets/mnist_subset 12 64 0.002 mnist_wgpu.safetensors
+
+# 或下载完整 60,000 张 MNIST 数据集训练
 ./scripts/download_mnist.sh
-
-# GGML Metal 后端训练 5 epoch 并导出 GGUF
-./build/train_mnist data/mnist 5 128 0.001 mnist_ggml.gguf
-
-# MLX 后端训练 5 epoch 并导出 GGUF
+./build/train_mnist data/mnist 5 128 0.001 mnist_wgpu.gguf
 ./build_mlx/train_mnist data/mnist 5 128 0.001 mnist_mlx.gguf
 
-# 跨后端交叉评测（验证 GGUF 权重完全兼容）
-./build_mlx/train_mnist --eval mnist_ggml.gguf data/mnist
+# 跨后端交叉评测（验证 GGUF / Safetensors / LlmooNative 权重完全兼容）
+./build_mlx/train_mnist --eval mnist_wgpu.safetensors web/assets/mnist_subset
 ./build/train_mnist --eval mnist_mlx.gguf data/mnist
 ```
 

@@ -2,13 +2,13 @@
   "version": 6,
   "configurePresets": [
     {
-      "name": "ggml-release",
-      "displayName": "GGML Backend (Release)",
+      "name": "wgpu-release",
+      "displayName": "WebGPU Backend (Release)",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "LLMOO_BACKEND": "GGML"
+        "LLMOO_BACKEND": "WGPU"
       }
     },
     {
@@ -56,7 +56,7 @@
     }
   ],
   "buildPresets": [
-    { "name": "ggml-release", "configurePreset": "ggml-release" },
+    { "name": "wgpu-release", "configurePreset": "wgpu-release" },
     { "name": "mlx-release",  "configurePreset": "mlx-release" },
     { "name": "cuda-release", "configurePreset": "cuda-release" },
     { "name": "rocm-release", "configurePreset": "rocm-release" },

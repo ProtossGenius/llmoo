@@ -183,6 +183,27 @@ public:
                             const TrainConfig&          train_cfg,
                             TrainMetrics&               out_metrics) = 0;
 
+    // 7b. 可选：离散 token 序列 Causal LM 单步训练（WGPU 全 GPU 反向传播 + AdamW/SGD）
+    virtual bool train_step_tokens(const CompiledIR&           /*compiled*/,
+                                   const std::vector<int32_t>& /*tokens*/,
+                                   const std::vector<int32_t>& /*targets*/,
+                                   const TrainConfig&          /*train_cfg*/,
+                                   TrainMetrics&               /*out_metrics*/,
+                                   float                       /*max_grad_norm*/ = 0.0f) {
+        return false;
+    }
+
+    // 7c. 可选：MSE 回归单步训练
+    virtual bool train_step_mse(const CompiledIR&         /*compiled*/,
+                                const std::vector<float>& /*inputs*/,
+                                const std::vector<float>& /*targets*/,
+                                int                       /*batch_size*/,
+                                const TrainConfig&        /*train_cfg*/,
+                                TrainMetrics&             /*out_metrics*/,
+                                float                     /*max_grad_norm*/ = 0.0f) {
+        return false;
+    }
+
     // 8. 导出当前权重与配置到标准 GGUF 文件
     virtual bool save_gguf(const char*        gguf_path,
                            const ModelConfig& cfg) const = 0;
@@ -243,7 +264,7 @@ public:
                                              int                                      bos_id,
                                              const std::vector<int>&                  eos_ids,
                                              SharedPrefixResult&                      out_result) {
-        // 通用回退路径（GGML/CPU）：单次 Prefill 前缀写入 KV[0..P)，逐后缀从 n_past=P 复用前缀 KV
+        // 通用回退路径（WGPU/CPU）：单次 Prefill 前缀写入 KV[0..P)，逐后缀从 n_past=P 复用前缀 KV
         // 依然 100% 节省 (B-1)*P 前缀计算与 (B-1)*P 前缀 KV 内存！
         out_result = SharedPrefixResult{};
         if (prefix_tokens.empty() || suffixes.empty()) return false;
@@ -319,7 +340,7 @@ public:
     }
 };
 
-// 编译期由 CMake 宏（LLMOO_BACKEND_MLX / LLMOO_BACKEND_CUDA / LLMOO_BACKEND_ROCM / LLMOO_BACKEND_CPU）决定后端实现
+// 编译期由 CMake 宏（LLMOO_BACKEND_WGPU / LLMOO_BACKEND_MLX / LLMOO_BACKEND_CUDA / LLMOO_BACKEND_ROCM / LLMOO_BACKEND_CPU）决定后端实现
 std::unique_ptr<Backend> create_backend();
 
 } // namespace llmoo

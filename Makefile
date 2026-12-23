@@ -2,18 +2,15 @@ BUILD_DIR      := build
 BUILD_MLX_DIR  := build_mlx
 BUILD_ROCM_DIR := build_rocm
 BUILD_CPU_DIR  := build_cpu
-PYTHON         ?= python3
-GPU_BACKEND    ?= auto
 CMAKE_FLAGS    := -G Ninja -DCMAKE_BUILD_TYPE=Release
 
-.PHONY: all config build build-mlx build-rocm build-cpu test test-mlx test-rocm bench mnist clean
+.PHONY: all config build build-mlx build-rocm build-cpu test test-mlx test-rocm test-cpu bench mnist clean
 
 all: build
 
 config:
 	@if [ ! -f $(BUILD_DIR)/build.ninja ]; then \
-	    GPU_CMAKE_FLAGS=$$($(PYTHON) cmake/detect_gpu_flags.py --backend "$(GPU_BACKEND)") || exit 1; \
-	    cmake -B $(BUILD_DIR) $(CMAKE_FLAGS) -DLLMOO_BACKEND=GGML $$GPU_CMAKE_FLAGS; \
+	    cmake -B $(BUILD_DIR) $(CMAKE_FLAGS) -DLLMOO_BACKEND=WGPU; \
 	fi
 
 build: config
@@ -45,6 +42,9 @@ test-mlx: build-mlx
 
 test-rocm: build-rocm
 	ctest --test-dir $(BUILD_ROCM_DIR) --output-on-failure
+
+test-cpu: build-cpu
+	ctest --test-dir $(BUILD_CPU_DIR) --output-on-failure
 
 bench: build build-mlx
 	bash scripts/bench_compare.sh

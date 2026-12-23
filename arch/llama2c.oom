@@ -54,3 +54,36 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
 
     return x >> rmsnorm(a.output_norm) >> linear(a.output);
 }
+
+fn train(a: Arch, cfg: Config) -> TrainSpec {
+    let data = dataset(
+        format="text_tokens",
+        path="data/llama2c/tinystories_sample.txt",
+        seq_len=cfg.int("train_seq_len", 64),
+        stride=cfg.int("train_stride", 32),
+        vocab_size=a.n_vocab
+    );
+    let opt = optimizer(
+        type="adamw",
+        lr=0.001,
+        weight_decay=0.01,
+        grad_clip=1.0,
+        schedule="cosine",
+        warmup_steps=10
+    );
+    let ckpt = checkpoint(
+        path="llama2c_tuned.bin",
+        format="llama2c",
+        save_best=true
+    );
+    return train_spec(
+        data=data,
+        optimizer=opt,
+        checkpoint=ckpt,
+        loss="causal_lm",
+        epochs=3,
+        batch_size=16,
+        log_format="[Epoch {epoch}/{epochs} Step {step}/{steps}] loss={loss} acc={acc} lr={lr} ({ms}ms)",
+        metrics=["loss", "accuracy"]
+    );
+}

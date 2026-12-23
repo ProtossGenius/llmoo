@@ -1301,6 +1301,23 @@ bool Model::train_step(const std::vector<float>&   inputs,
     return backend_->train_step(compiled_, inputs, labels, batch_size, train_cfg, out_metrics);
 }
 
+bool Model::train_step_tokens(const std::vector<int32_t>& tokens,
+                              const std::vector<int32_t>& targets,
+                              const TrainConfig&          train_cfg,
+                              TrainMetrics&               out_metrics,
+                              float                       max_grad_norm) {
+    return backend_->train_step_tokens(compiled_, tokens, targets, train_cfg, out_metrics, max_grad_norm);
+}
+
+bool Model::train_step_mse(const std::vector<float>& inputs,
+                           const std::vector<float>& targets,
+                           int                       batch_size,
+                           const TrainConfig&        train_cfg,
+                           TrainMetrics&             out_metrics,
+                           float                     max_grad_norm) {
+    return backend_->train_step_mse(compiled_, inputs, targets, batch_size, train_cfg, out_metrics, max_grad_norm);
+}
+
 bool Model::evaluate(const DatasetView& dataset, int batch_size, TrainMetrics& out_metrics) {
     if (!dataset.features || !dataset.labels || dataset.n_samples <= 0 || batch_size <= 0) {
         return false;

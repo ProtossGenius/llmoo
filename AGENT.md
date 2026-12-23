@@ -9,12 +9,12 @@ This document is the engineering guide for developers and AI agents working on `
 `llmoo` separates **model definition**, **IR analysis/compilation**, and **backend execution** into four clean layers:
 
 ```text
-  arch/*.oom (Strongly-typed .oom DSL: fn arch(cfg: Config) -> Arch + fn forward(a: Arch, ...) -> T[...])
+  arch/*.oom (Strongly-typed .oom DSL: fn arch + fn forward + optional fn train(a: Arch, cfg: Config) -> TrainSpec)
        ├─ Built-in scripts embedded at build time via cmake/embed_oom.py
        └─ Runtime override via --oom <script.oom> or <model_dir>/model.oom
                 │
                 ▼
-         llmoo::oom (lexer -> parser -> symbolic shape typechecker -> IR compiler)
+         llmoo::oom (lexer -> parser -> symbolic shape typechecker -> IR / ParamSpec / TrainSpec compiler + OomLspSession)
                 │
                 ▼
          llmoo::ModelIR  (ops + OpAttr + extra_outs + cached_vars)
@@ -34,11 +34,14 @@ This document is the engineering guide for developers and AI agents working on `
         llmoo::CompiledIR
                 │
                 ▼
-     Backend (CUDA | ROCm | MLX | GGML | CPU)
-       ├─ init_caches(compiled)
+     Backend (WGPU [default] | MLX | CUDA | ROCm | CPU)
+       ├─ Unified Model I/O (llmoo::io): zero-ggml GGUF, Safetensors, Llama2C (.bin + tokenizer.bin), LlmooNative (.llmoo)
+       ├─ WGPU: cross-platform WebGPU (Native wgpu-native Metal/Vulkan/DX12 + Browser WASM) with 53 shared WGSL compute shaders & full GPU training
        ├─ CUDA / ROCm: zero-guess op_shapes execution + Liveness phys_bufs_ + GPU Graph Decode + native Q4_0/Q4_K/Q6_K/Q8_0
-       └─ execute / execute_greedy / decode_greedy_steps / forward_batch / train_step
+       └─ execute / execute_greedy / decode_greedy_steps / forward_batch / train_step / train_step_tokens / train_step_mse
 ```
+
+> **Note for `.oom` DSL authoring & training**: See [`OOM-AGENT.md`](OOM-AGENT.md) for the complete `.oom` language reference (`fn arch`, `fn forward`, optional `fn train`, diagnostic codes `E001`–`E055`/`W001`, `DatasetLoaderRegistry`, and `OomLspSession`).
 
 ### Key Directories & Files
 
@@ -52,21 +55,25 @@ This document is the engineering guide for developers and AI agents working on `
 | `include/llmoo/ir/pass.hpp` & `src/ir/pass.cpp` | `compile_ir(...)`: `op_shapes` static validation, cache resolution, Liveness buffer aliasing, fusion `exec_plan` |
 | `include/llmoo/ir/shared_prefix.hpp` & `src/ir/shared_prefix.cpp` | `compile_shared_prefix_ir(...)`: automatic IR-to-IR 2-phase shared-prefix + `CASCADE_GQA_ATTENTION` graph pass |
 | `include/llmoo/server/openai_api.hpp` & `src/server/openai_api.cpp` | OpenAI-compatible HTTP/SSE & `/v1/shared_prefix/*` routes built on `third_party/cpp-httplib` |
-| `include/llmoo/oom/*` & `src/oom/*` | Strongly-typed `.oom` DSL frontend (`llmoo_oom`: lexer, parser, symbolic shape typechecker, IR & `ParamSpec` compiler) |
-| `tools/oom_lsp/oom_lsp.cpp` | Standalone C++20 LSP 3.17 server (`oom-lsp`) sharing `llmoo_oom` (diagnostics, hover shapes, inlay hints, completion, signatureHelp, definition, references, documentSymbol, formatting); macOS/Linux release binaries published on `oom-lsp-release` branch |
-| `arch/**/*.oom` & `cmake/embed_oom.py` | **All model architecture definitions** (`qwen2`, `qwen3`, `qwen3_5`, `qwen4`, `muse_glimmer`, `gemma3`, `gemma4`, `hunyuan`, `llama`/`mistral`, `deepseek_mla`, `qwen_vision`, `whisper`, `embedding`, `codec_tts`, `image_gen`, `mnist_mlp`) plus reusable importable sub-graph blocks (`arch/blocks/swiglu_ffn.oom`), embedded at build time and hot-overridable via `--oom` |
+| `include/llmoo/io/model_io.hpp` & `src/io/model_io.cpp` | Zero-ggml multi-format file & in-memory model I/O: **GGUF** v2/v3 (F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q4_K/Q6_K/IQ4_XS), **Safetensors** (HF name norm + PyTorch shape order + `__metadata__`), **Llama2C** (v0 legacy + `ak42` v1/v2 + `tokenizer.bin` SPM BPE), and **LlmooNative** (`LLMOO001`, 64B aligned) |
+| `include/llmoo/data/dataset_registry.hpp` & `src/data/dataset_registry.cpp` | Plugin `DatasetLoaderRegistry` with VFS-friendly `FileReadProvider` (`idx`, `token_bin`, `text_tokens`, `csv`, `jsonl`, custom plugin loaders) and `format_train_log_line(...)` |
+| `include/llmoo/oom/*` & `src/oom/*` | Strongly-typed `.oom` DSL frontend (`llmoo_oom`: lexer, parser, symbolic shape typechecker, IR / `ParamSpec` / `CompiledTrainSpec` compiler, human-readable diagnostics, and reusable in-memory `OomLspSession` with VFS `import` overlay) |
+| `tools/oom_lsp/oom_lsp.cpp` | Standalone C++20 LSP 3.17 stdio wrapper over `OomLspSession` (`oom-lsp`, zero backend dependency); reusable directly inside upcoming `web/` Web Studio WASM Monaco integration |
+| `OOM-AGENT.md` | Complete `.oom` language & training DSL guide (`fn arch`, `fn forward`, `fn train`, diagnostic codes, plugin dataset loaders, `OomLspSession`) |
+| `arch/**/*.oom` & `cmake/embed_oom.py` | **All model architecture definitions** (`qwen2`, `qwen3`, `qwen3_5`, `qwen4`, `muse_glimmer`, `gemma3`, `gemma4`, `hunyuan`, `llama`/`mistral`, `llama2c`, `deepseek_mla`, `qwen_vision`, `whisper`, `embedding`, `codec_tts`, `image_gen`, `mnist_mlp`) plus reusable importable sub-graph blocks (`arch/blocks/swiglu_ffn.oom`), embedded at build time and hot-overridable via `--oom` |
+| `web/assets/` | Compact demo assets for native tests and upcoming `web/` Web Studio (`llama2c/{stories260K.bin,tokenizer.bin,tinystories_sample.txt}` and balanced real IDX `mnist_subset/`) |
 | `include/llmoo/media/*` & `src/media/*` | Zero-dependency WAV PCM16/float32 + 80-bin Log-Mel + TTS/Voice-Conversion DSP (`audio_dsp`) and RFC-compliant PNG + Base64 I/O (`image_io`) |
 | `include/llmoo/server/openai_api.hpp` & `src/server/openai_api.cpp` | OpenAI-compatible HTTP/SSE (`/v1/responses`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/audio/{transcriptions,speech,voice_conversion}`, `/v1/images/generations`, `/v1/shared_prefix/*`) |
 | `include/llmoo/ir/registry.hpp` | `ArchRegistry` backed by `.oom` scripts (`register_oom_arch`, `register_oom_file`, `extract_param_specs`) |
-| `include/llmoo/backend/backend.hpp` | Abstract `Backend` interface (`load_gguf`, `init_empty`, `init_caches`, `execute`, `decode_greedy_steps`, `train_step`, `save_gguf`, MTP hooks) |
-| `include/llmoo/model/model.hpp` & `src/model/model.cpp` | High-level `Model` facade (GGUF/Safetensors init, encode/decode, generation, training) |
-| `include/llmoo/model/tokenizer.hpp` & `src/model/tokenizer.cpp` | GPT-2/SPM BPE (GGUF) + Tiktoken BPE (Qwen4) + HuggingFace `tokenizer.json` (HY-MT1.5 / Qwen3.5 / Llama 3+) |
+| `include/llmoo/backend/backend.hpp` | Abstract `Backend` interface (`load_parsed_model`, `load_gguf`, `init_empty`, `init_caches`, `execute`, `decode_greedy_steps`, `train_step`, `train_step_tokens`, `train_step_mse`, `export_weights_f32`, `save_gguf`, MTP hooks) |
+| `include/llmoo/model/model.hpp` & `src/model/model.cpp` | High-level `Model` facade (file + zero-POSIX in-memory `init_from_memory` / `save` / `save_to_memory` across GGUF/Safetensors/Llama2C/LlmooNative, encode/decode, generation, training) |
+| `include/llmoo/model/tokenizer.hpp` & `src/model/tokenizer.cpp` | GPT-2/SPM BPE (GGUF) + Llama2C `tokenizer.bin` SPM score-BPE + Tiktoken BPE (Qwen4) + HuggingFace `tokenizer.json` (HY-MT1.5 / Qwen3.5 / Llama 3+) |
 | `include/llmoo/server/chat_template.hpp` & `src/server/chat_template.cpp` | Dynamic model-family chat prompt formatter (Qwen/ChatML, Muse-Glimmer ATEM, Gemma 3/4, Llama 3/4, Mistral, DeepSeek, HunYuan) |
+| `src/backend/wgpu/*` | **Default** cross-platform WebGPU backend (`wgpu_hal.hpp`, `wgpu_hal_native.cpp` via `wgpu-native` Metal/Vulkan/DX12, `wgpu_hal_wasm.cpp` via Browser WebGPU `EM_ASYNC_JS`, `wgpu_shaders.hpp` 53 shared WGSL 1.0 shaders, `wgpu_backend.{hpp,cpp}` with dequant-in-shader & full GPU training including Causal LM backprop + AdamW/SGD) |
 | `src/backend/cuda/cuda_backend.cu` & `cuda_kernels.cuh` | Native CUDA backend (`sm_61` DP4A / `sm_80+` INT8 TensorCore / coalesced 8-lane/SB `Q4_0`/`Q4_K`/`Q6_K` / Split-K FlashDecoding / CUDA Graph / Liveness `phys_bufs_` + per-step fused-temp scratch pooling / `LLMOOCUDAKV1` prefix KV cache / `cudaHostAllocMapped` zero-copy pinned-host oversubscription) |
 | `src/backend/rocm/rocm_backend.hip` & `rocm_kernels.cuh` | Native ROCm/HIP backend (RDNA3 `gfx1100` Wave32 coalesced 8-lane/SB `dp4a_i8` `Q4_0`/`Q4_K`/`Q6_K`/`Q8_0` / `HIP_R_16F` WMMA Prefill / Split-K FlashDecoding / HIP Graph / per-step scratch pooling / 29 universal ops) |
 | `src/backend/mlx/mlx_backend.cpp` | Apple Silicon MLX C++ backend (Metal 4 NAX, fused Metal microkernels, Qwen4 MTP, `async_eval` pipeline) |
 | `src/backend/mlx/qwen4_ple.hpp` | Qwen4 128-shard N-gram PLE lookup engine (RAM mode & parallel `pread` SSD offload mode + O(1) MTP history rollback) |
-| `src/backend/ggml/ggml_backend.cpp` | GGML backend (Metal / CUDA / CPU, `ggml_backend_sched`, FlashAttention, GPU argmax) |
 | `src/backend/cpu/cpu_backend.cpp` | Zero-dependency pure C++20 CPU backend (debugging & lightweight training) |
 
 ---
@@ -77,7 +84,7 @@ All operators are registered via `LLMOO_OP_LIST(X)` in `include/llmoo/ir/ops.hpp
 
 ### 2.1 Core & Transformer Operators
 
-| OpType | GraphBuilder DSL | Inputs -> Output | Weight / Cache Fields | Backends (`MLX` / `GGML` / `CPU`) |
+| OpType | GraphBuilder DSL | Inputs -> Output | Weight / Cache Fields | Backends (`WGPU` / `MLX` / `CPU`) |
 | :--- | :--- | :--- | :--- | :---: |
 | `EMBEDDING` | `g.tokens >> embedding(w) >> x` | `in0`: token IDs -> `out`: `[1, L, D]` | `weight` | Full / Full / Full |
 | `RMS_NORM` | `x >> rmsnorm(w) >> y` | `in0` -> `out` | `weight` (1D `[D]`) | Full / Full / Full |
@@ -111,7 +118,7 @@ All operators are registered via `LLMOO_OP_LIST(X)` in `include/llmoo/ir/ops.hpp
 
 ### 2.2 Hybrid / MoE / Qwen4 Composite Operators
 
-| OpType | GraphBuilder DSL | Inputs -> Output | Weight Prefix & `cache_refs` | Backends (`MLX` / `GGML` / `CPU`) |
+| OpType | GraphBuilder DSL | Inputs -> Output | Weight Prefix & `cache_refs` | Backends (`MLX` / `WGPU` / `CPU`) |
 | :--- | :--- | :--- | :--- | :---: |
 | `HC_EXPAND` | `emb >> hc_expand() >> hyper` | `[1, L, D]` -> `[1, L, hc*D]` | tiles `cfg.hc_count` streams | Full / Stub / Stub |
 | `HC_PRE_MIX` | `hyper >> hc_pre_mix(pfx, inj_w) >> mixed` (or `hc_final_mix(pfx)`) | `in0=hyper` -> `out=mixed [1,L,D]`, optional `out2=inj_w [1,L,hc]` | `weight=pfx` (`hc_norm`, `input_mix_weight_down/up`, `block_inject_weight`) | Full / Stub / Stub |
@@ -234,10 +241,11 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
 3. **Update `src/ir/pass.cpp`**:
    - Add `case OpType::MY_OP:` in `compile_ir` to propagate `slot_dims[node.out]` (and bind any `cache_refs`).
    - If the op accesses history/positions across tokens, add it to `is_cross_token_or_stateful_op(...)` so the Prefill tail-slice pass never slices before it!
-4. **Implement in all 3 backends** (`mlx_backend.cpp`, `ggml_backend.cpp`, `cpu_backend.cpp`):
+4. **Implement across all active backends** (`wgpu_backend.cpp`, `mlx_backend.cpp`, `cuda_backend.cu`, `rocm_backend.hip`, `cpu_backend.cpp`):
    - Add `void op_MY_OP(const OpNode& node, ExecCtx& c)` (required by `dispatch_op` compile-time check).
+   - In `wgpu_backend.cpp`, add the corresponding shared WGSL shader in `wgpu_shaders.hpp` (and backward kernel if trainable) so both Native `wgpu-native` and Browser WASM stay 100% in sync.
    - In `mlx_backend.cpp`, also handle `case OpType::MY_OP:` inside `build_exec_plan(...)` and `run_llm_plan_range(...)` so it works in the flattened LLM hot path.
-5. **Verify**: Compile all 3 presets (`ggml-release`, `mlx-release`, `cpu-release`) and run `ctest`.
+5. **Verify**: Compile all 3 local presets (`wgpu-release`, `mlx-release`, `cpu-release`) and run `ctest`, plus verify `em++ -O2 -std=c++20 -D__EMSCRIPTEN__ -DLLMOO_BACKEND_WGPU` compiles cleanly.
 
 ---
 
@@ -274,8 +282,8 @@ When writing or optimizing Metal kernels inside `src/backend/mlx/mlx_backend.cpp
 ## 7. Common Build, Test & Benchmark Commands
 
 ```bash
-# Build all three backends
-cmake --preset ggml-release && cmake --build --preset ggml-release -j
+# Build all three local backends (WGPU default, MLX, CPU)
+cmake --preset wgpu-release && cmake --build --preset wgpu-release -j
 cmake --preset mlx-release  && cmake --build --preset mlx-release  -j
 cmake --preset cpu-release  && cmake --build --preset cpu-release  -j
 
@@ -284,14 +292,10 @@ ctest --test-dir build     --output-on-failure
 ctest --test-dir build_mlx --output-on-failure
 ctest --test-dir build_cpu --output-on-failure
 
-# Qwen2.5-0.5B parity & speed comparison vs llama.cpp
-./build/verify_qwen models/qwen2.5-0.5b-instruct-q8_0.gguf
+# Qwen2.5-0.5B & Llama2C parity checks
+./build/verify_qwen web/assets/llama2c/stories260K.bin "Once upon a time" 48
 ./build_mlx/verify_qwen models/qwen2.5-0.5b-instruct-q8_0.gguf
-./scripts/bench_compare.sh
 
-# Qwen4 parity (No-MTP vs MTP) & benchmarks
-LLMOO_PLE_SSD_OFFLOAD=0 ./build_mlx/verify_qwen ~/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp "The capital of France is" 64
-LLMOO_PLE_SSD_OFFLOAD=0 ./build_mlx/verify_qwen --mtp ~/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp "The capital of France is" 64
-LLMOO_PLE_SSD_OFFLOAD=0 ./build_mlx/bench_llmoo ~/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp 583 128 3
-LLMOO_PLE_SSD_OFFLOAD=0 ./build_mlx/bench_llmoo --mtp --continue ~/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp 583 128 3
+# MNIST .oom-driven training with multi-format export (--format gguf|safetensors|llmoo)
+./build/train_mnist --oom arch/mnist_mlp.oom --format safetensors web/assets/mnist_subset
 ```

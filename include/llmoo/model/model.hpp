@@ -113,6 +113,7 @@ public:
     void               reset_mtp_stats() noexcept { if (backend_) backend_->reset_mtp_stats(); }
 
     // 词表编解码（支持英文、数字、标点与 UTF-8 中文）
+    const ByteBpeTokenizer& tokenizer() const noexcept { return tokenizer_; }
     std::vector<int32_t> encode(const String& text) const;
     String               decode_token(int32_t token_id) const;
     int                  vocab_size() const noexcept;
@@ -161,6 +162,19 @@ public:
                     int                         batch_size,
                     const TrainConfig&          train_cfg,
                     TrainMetrics&               out_metrics);
+
+    bool train_step_tokens(const std::vector<int32_t>& tokens,
+                           const std::vector<int32_t>& targets,
+                           const TrainConfig&          train_cfg,
+                           TrainMetrics&               out_metrics,
+                           float                       max_grad_norm = 0.0f);
+
+    bool train_step_mse(const std::vector<float>& inputs,
+                        const std::vector<float>& targets,
+                        int                       batch_size,
+                        const TrainConfig&        train_cfg,
+                        TrainMetrics&             out_metrics,
+                        float                     max_grad_norm = 0.0f);
 
     bool evaluate(const DatasetView& dataset, int batch_size, TrainMetrics& out_metrics);
 

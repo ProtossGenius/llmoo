@@ -164,7 +164,7 @@ struct BackupPolicy {
 };
 
 struct TensorShape {
-    // GGML / llmoo convention for 2D linear weights: [in_features, out_features]
+    // GGUF / llmoo convention for 2D linear weights: [in_features, out_features]
     // For 1D tensors (bias / norm): [dim, 1]
     std::vector<int64_t> dims;
     DType                dtype         = DType::F32; // 权重实际存储/量化格式（供 IR 量化感知融合与后端路由使用）

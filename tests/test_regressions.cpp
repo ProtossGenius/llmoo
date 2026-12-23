@@ -416,7 +416,7 @@ TEST(TokenizerRegressionTest, Gpt2Qwen2ByteBpeUnaffected) {
     EXPECT_EQ(ids, (std::vector<int32_t>{2, 6, 1}));
 }
 
-#if defined(LLMOO_BACKEND_CPU) || defined(LLMOO_BACKEND_CUDA)
+#if defined(LLMOO_BACKEND_CPU) || defined(LLMOO_BACKEND_CUDA) || defined(LLMOO_BACKEND_WGPU)
 // 9. 回归：CPU / CUDA 后端 GEGLU / EW_MUL / EW_ADD / SCALE / SLICE / LOGIT_SOFTCAP 数值精度 + 同后端切换 CompiledIR
 TEST(BackendRegressionTest, ElemwiseGeGluSoftcapSliceAndIrSwitch) {
     auto backend = llmoo::create_backend();
@@ -559,7 +559,7 @@ TEST(TokenizerRegressionTest, HfTokenizerJsonAndDynamicChatTemplates) {
     }
 }
 
-// 11. 回归：全后端 (CPU / GGML / MLX) 统一支持 Transformer 推理与 Vision 算子 (EMBEDDING/RMS_NORM+add_one/ROPE/CACHE/GQA/SWIGLU/SLICE_QKV/BIDIR/SPATIAL_MERGE)
+// 11. 回归：全后端 (WGPU / MLX / CPU) 统一支持 Transformer 推理与 Vision 算子 (EMBEDDING/RMS_NORM+add_one/ROPE/CACHE/GQA/SWIGLU/SLICE_QKV/BIDIR/SPATIAL_MERGE)
 TEST(BackendRegressionTest, UnifiedBackendsExecuteTransformerAndVisionOps) {
     // 1) Tiny Qwen2 Transformer prefill + decode via embedded qwen2.oom on active backend
     {

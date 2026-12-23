@@ -1,0 +1,2822 @@
+#pragma once
+
+// ============================================================================
+// Shared WGSL 1.0 Compute Shaders for llmoo WebGPU Backend
+// 100% identical across Native (wgpu-native Metal/Vulkan/DX12) & Browser WASM!
+// Rules enforced:
+// - Pure core WGSL 1.0 (zero required extensions; FP16 via unpack2x16float)
+// - Every @group(0) @binding(k) statically referenced in entry point
+// - Every workgroupBarrier() strictly in uniform control flow
+// - Every uniform struct padded to a multiple of 16 bytes
+// - Every 1D/2D dispatch safe under maxComputeWorkgroupsPerDimension (65535)
+// ============================================================================
+
+namespace llmoo::wgpu_shaders {
+
+// ----------------------------------------------------------------------------
+// 1. EMBEDDING (F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q6_K)
+// ----------------------------------------------------------------------------
+
+inline constexpr const char* kEmbeddingF32 = R"wgsl(
+struct Params {
+    L: u32,
+    D: u32,
+    vocab_size: u32,
+    pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> w: array<f32>;
+@group(0) @binding(2) var<storage, read> tokens: array<i32>;
+@group(0) @binding(3) var<storage, read_write> out_buf: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t = gid.y;
+    let c = gid.x;
+    if (t >= params.L || c >= params.D) { return; }
+    let raw_tok = tokens[t];
+    let tok = u32(clamp(raw_tok, 0, max(0, i32(params.vocab_size) - 1)));
+    out_buf[t * params.D + c] = w[tok * params.D + c];
+}
+)wgsl";
+
+inline constexpr const char* kEmbeddingF16 = R"wgsl(
+struct Params {
+    L: u32,
+    D: u32,
+    vocab_size: u32,
+    pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> w_u32: array<u32>;
+@group(0) @binding(2) var<storage, read> tokens: array<i32>;
+@group(0) @binding(3) var<storage, read_write> out_buf: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t = gid.y;
+    let c = gid.x;
+    if (t >= params.L || c >= params.D) { return; }
+    let raw_tok = tokens[t];
+    let tok = u32(clamp(raw_tok, 0, max(0, i32(params.vocab_size) - 1)));
+    let elem = tok * params.D + c;
+    let pair = unpack2x16float(w_u32[elem >> 1u]);
+    out_buf[t * params.D + c] = select(pair.x, pair.y, (elem & 1u) != 0u);
+}
+)wgsl";
+
+inline constexpr const char* kEmbeddingBF16 = R"wgsl(
+struct Params {
+    L: u32,
+    D: u32,
+    vocab_size: u32,
+    pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> w_u32: array<u32>;
+@group(0) @binding(2) var<storage, read> tokens: array<i32>;
+@group(0) @binding(3) var<storage, read_write> out_buf: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t = gid.y;
+    let c = gid.x;
+    if (t >= params.L || c >= params.D) { return; }
+    let raw_tok = tokens[t];
+    let tok = u32(clamp(raw_tok, 0, max(0, i32(params.vocab_size) - 1)));
+    let elem = tok * params.D + c;
+    let word = w_u32[elem >> 1u];
+    let bits = select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, (elem & 1u) != 0u);
+    out_buf[t * params.D + c] = bitcast<f32>(bits);
+}
+)wgsl";
+
+inline constexpr const char* kEmbeddingQ8_0 = R"wgsl(
+struct Params {
+    L: u32,
+    D: u32,
+    vocab_size: u32,
+    pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> w_raw: array<u32>;
+@group(0) @binding(2) var<storage, read> tokens: array<i32>;
+@group(0) @binding(3) var<storage, read_write> out_buf: array<f32>;
+
+fn rd_u8(off: u32) -> u32 {
+    return (w_raw[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
+}
+fn rd_f16(off: u32) -> f32 {
+    let lo = rd_u8(off);
+    let hi = rd_u8(off + 1u);
+    return unpack2x16float(lo | (hi << 8u)).x;
+}
+fn u8_i32(b: u32) -> i32 {
+    return select(i32(b), i32(b) - 256, b >= 128u);
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t = gid.y;
+    let c = gid.x;
+    if (t >= params.L || c >= params.D) { return; }
+    let raw_tok = tokens[t];
+    let tok = u32(clamp(raw_tok, 0, max(0, i32(params.vocab_size) - 1)));
+    let n_blk = params.D >> 5u;
+    let b = c >> 5u;
+    let l = c & 31u;
+    let bp = (tok * n_blk + b) * 34u;
+    let d = rd_f16(bp);
+    let q = u8_i32(rd_u8(bp + 2u + l));
+    out_buf[t * params.D + c] = d * f32(q);
+}
+)wgsl";
+
+inline constexpr const char* kEmbeddingQ4_0 = R"wgsl(
+struct Params {
+    L: u32,
+    D: u32,
+    vocab_size: u32,
+    pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> w_raw: array<u32>;
+@group(0) @binding(2) var<storage, read> tokens: array<i32>;
+@group(0) @binding(3) var<storage, read_write> out_buf: array<f32>;
+
+fn rd_u8(off: u32) -> u32 {
+    return (w_raw[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
+}
+fn rd_f16(off: u32) -> f32 {
+    let lo = rd_u8(off);
+    let hi = rd_u8(off + 1u);
+    return unpack2x16float(lo | (hi << 8u)).x;
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t = gid.y;
+    let c = gid.x;
+    if (t >= params.L || c >= params.D) { return; }
+    let raw_tok = tokens[t];
+    let tok = u32(clamp(raw_tok, 0, max(0, i32(params.vocab_size) - 1)));
+    let n_blk = params.D >> 5u;
+    let b = c >> 5u;
+    let l = c & 31u;
+    let bp = (tok * n_blk + b) * 18u;
+    let d = rd_f16(bp);
+    let byte_v = rd_u8(bp + 2u + (l & 15u));
+    let q = select(byte_v >> 4u, byte_v & 0xFu, l < 16u);
+    out_buf[t * params.D + c] = d * (f32(q) - 8.0);
+}
+)wgsl";
+
+inline constexpr const char* kEmbeddingQ4_K = R"wgsl(
+struct Params {
+    L: u32,
+    D: u32,
+    vocab_size: u32,
+    pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> w_raw: array<u32>;
+@group(0) @binding(2) var<storage, read> tokens: array<i32>;
+@group(0) @binding(3) var<storage, read_write> out_buf: array<f32>;
+
+fn rd_u8(off: u32) -> u32 {
+    return (w_raw[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
+}
+fn rd_f16(off: u32) -> f32 {
+    let lo = rd_u8(off);
+    let hi = rd_u8(off + 1u);
+    return unpack2x16float(lo | (hi << 8u)).x;
+}
+fn get_scale_min_k4(j: u32, sc_off: u32) -> vec2<u32> {
+    if (j < 4u) {
+        return vec2<u32>(rd_u8(sc_off + j) & 63u, rd_u8(sc_off + j + 4u) & 63u);
+    }
+    let a = rd_u8(sc_off + j + 4u);
+    let b = rd_u8(sc_off + j - 4u);
+    let c = rd_u8(sc_off + j);
+    return vec2<u32>((a & 0xFu) | ((b >> 6u) << 4u), (a >> 4u) | ((c >> 6u) << 4u));
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t = gid.y;
+    let c = gid.x;
+    if (t >= params.L || c >= params.D) { return; }
+    let raw_tok = tokens[t];
+    let tok = u32(clamp(raw_tok, 0, max(0, i32(params.vocab_size) - 1)));
+    let n_sb = params.D >> 8u;
+    let sb = c >> 8u;
+    let rem = c & 255u;
+    let g = rem >> 6u;
+    let sub = (rem >> 5u) & 1u;
+    let l = rem & 31u;
+    let bp = (tok * n_sb + sb) * 144u;
+    let d = rd_f16(bp);
+    let dmin = rd_f16(bp + 2u);
+    let sm = get_scale_min_k4(2u * g + sub, bp + 4u);
+    let byte_v = rd_u8(bp + 16u + g * 32u + l);
+    let q = select(byte_v >> 4u, byte_v & 0xFu, sub == 0u);
+    out_buf[t * params.D + c] = d * f32(sm.x) * f32(q) - dmin * f32(sm.y);
+}
+)wgsl";
+
+inline constexpr const char* kEmbeddingQ6_K = R"wgsl(
+struct Params {
+    L: u32,
+    D: u32,
+    vocab_size: u32,
+    pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> w_raw: array<u32>;
+@group(0) @binding(2) var<storage, read> tokens: array<i32>;
+@group(0) @binding(3) var<storage, read_write> out_buf: array<f32>;
+
+fn rd_u8(off: u32) -> u32 {
+    return (w_raw[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
+}
+fn rd_f16(off: u32) -> f32 {
+    let lo = rd_u8(off);
+    let hi = rd_u8(off + 1u);
+    return unpack2x16float(lo | (hi << 8u)).x;
+}
+fn u8_i32(b: u32) -> i32 {
+    return select(i32(b), i32(b) - 256, b >= 128u);
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t = gid.y;
+    let c = gid.x;
+    if (t >= params.L || c >= params.D) { return; }
+    let raw_tok = tokens[t];
+    let tok = u32(clamp(raw_tok, 0, max(0, i32(params.vocab_size) - 1)));
+    let n_sb = params.D >> 8u;
+    let sb = c >> 8u;
+    let rem = c & 255u;
+    let n = rem >> 7u;
+    let r128 = rem & 127u;
+    let qgrp = r128 >> 5u;
+    let l = r128 & 31u;
+    let bp = (tok * n_sb + sb) * 210u;
+    let ql_off = bp + n * 64u;
+    let qh_off = bp + 128u + n * 32u;
+    let sc_off = bp + 192u + n * 8u;
+    let d = rd_f16(bp + 208u);
+    let is_idx = l >> 4u;
+    let qh = rd_u8(qh_off + l);
+    var q: i32 = 0;
+    if (qgrp == 0u) {
+        q = i32((rd_u8(ql_off + l) & 0xFu) | (((qh >> 0u) & 3u) << 4u)) - 32;
+    } else if (qgrp == 1u) {
+        q = i32((rd_u8(ql_off + l + 32u) & 0xFu) | (((qh >> 2u) & 3u) << 4u)) - 32;
+    } else if (qgrp == 2u) {
+        q = i32((rd_u8(ql_off + l) >> 4u) | (((qh >> 4u) & 3u) << 4u)) - 32;
+    } else {
+        q = i32((rd_u8(ql_off + l + 32u) >> 4u) | (((qh >> 6u) & 3u) << 4u)) - 32;
+    }
+    let sc = u8_i32(rd_u8(sc_off + is_idx + qgrp * 2u));
+    out_buf[t * params.D + c] = d * f32(sc) * f32(q);
+}
+)wgsl";
+
+// ----------------------------------------------------------------------------
+// 2. LINEAR / MATMUL (F32 Tiled 16x16, F32 GEMV, F16, BF16, Q8_0, Q4_0, Q4_K, Q6_K)
+// ----------------------------------------------------------------------------
+
+// 16x16 tiled shared-memory GEMM:
+//   transpose_b == 1: Y[M, N] = X[M, K] @ W[N, K]^T + bias[N]
+//   transpose_b == 0: Y[M, N] = X[M, K] @ W[K, N]   + bias[N]
+inline constexpr const char* kMatmulF32Tiled = R"wgsl(
+struct Params {
+    M: u32,
+    N: u32,
+    K: u32,
+    has_bias: u32,
+    transpose_b: u32,
+    grid_x: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+
+var<workgroup> tileA: array<f32, 256>;
+var<workgroup> tileB: array<f32, 256>;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wg.y * 16u + lid.y;
+    let col = wg.x * 16u + lid.x;
+    var acc: f32 = 0.0;
+
+    let n_tiles = (params.K + 15u) >> 4u;
+    for (var t: u32 = 0u; t < n_tiles; t = t + 1u) {
+        let a_col = t * 16u + lid.x;
+        var a_val: f32 = 0.0;
+        if (row < params.M && a_col < params.K) {
+            a_val = x[row * params.K + a_col];
+        }
+        tileA[lid.y * 16u + lid.x] = a_val;
+
+        let b_k = t * 16u + lid.y;
+        var b_val: f32 = 0.0;
+        if (col < params.N && b_k < params.K) {
+            if (params.transpose_b != 0u) {
+                b_val = w[col * params.K + b_k];
+            } else {
+                b_val = w[b_k * params.N + col];
+            }
+        }
+        tileB[lid.y * 16u + lid.x] = b_val;
+
+        workgroupBarrier();
+
+        for (var k: u32 = 0u; k < 16u; k = k + 1u) {
+            acc = fma(tileA[lid.y * 16u + k], tileB[k * 16u + lid.x], acc);
+        }
+
+        workgroupBarrier();
+    }
+
+    if (row < params.M && col < params.N) {
+        if (params.has_bias != 0u) {
+            acc = acc + bias[col];
+        }
+        y[row * params.N + col] = acc;
+    }
+}
+)wgsl";
+
+// Fast F32 GEMV for M == 1 (or small M via wg.z): 1 workgroup of 64 threads per output (m, n)
+inline constexpr const char* kGemvF32 = R"wgsl(
+struct Params {
+    M: u32,
+    N: u32,
+    K: u32,
+    has_bias: u32,
+    transpose_b: u32,
+    grid_x: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+
+var<workgroup> smem: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let n = wg.y * params.grid_x + wg.x;
+    let m = wg.z;
+    let in_bounds = (n < params.N) && (m < params.M);
+    var acc: f32 = 0.0;
+    if (in_bounds) {
+        let x_off = m * params.K;
+        let w_off = n * params.K;
+        var k = lid.x;
+        if (params.transpose_b != 0u) {
+            while (k < params.K) {
+                acc = fma(x[x_off + k], w[w_off + k], acc);
+                k = k + 64u;
+            }
+        } else {
+            while (k < params.K) {
+                acc = fma(x[x_off + k], w[k * params.N + n], acc);
+                k = k + 64u;
+            }
+        }
+    }
+    smem[lid.x] = acc;
+    workgroupBarrier();
+    for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) {
+            smem[lid.x] = smem[lid.x] + smem[lid.x + s];
+        }
+        workgroupBarrier();
+    }
+    if (lid.x == 0u && in_bounds) {
+        var res = smem[0];
+        if (params.has_bias != 0u) {
+            res = res + bias[n];
+        }
+        y[m * params.N + n] = res;
+    }
+}
+)wgsl";
+
+// F16 Linear: W[N, K] stored as packed f16 pairs in u32
+inline constexpr const char* kLinearF16 = R"wgsl(
+struct Params {
+    M: u32,
+    N: u32,
+    K: u32,
+    has_bias: u32,
+    transpose_b: u32,
+    grid_x: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w_u32: array<u32>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+
+var<workgroup> smem: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let n = wg.y * params.grid_x + wg.x;
+    let m = wg.z;
+    let in_bounds = (n < params.N) && (m < params.M);
+    var acc: f32 = 0.0;
+    if (in_bounds) {
+        let x_off = m * params.K;
+        let w_elem_base = n * params.K;
+        var k = lid.x;
+        while (k < params.K) {
+            let e = w_elem_base + k;
+            let p = unpack2x16float(w_u32[e >> 1u]);
+            let wv = select(p.x, p.y, (e & 1u) != 0u);
+            acc = fma(x[x_off + k], wv, acc);
+            k = k + 64u;
+        }
+    }
+    smem[lid.x] = acc;
+    workgroupBarrier();
+    for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    if (lid.x == 0u && in_bounds) {
+        var res = smem[0];
+        if (params.has_bias != 0u) { res = res + bias[n]; }
+        y[m * params.N + n] = res;
+    }
+}
+)wgsl";
+
+// BF16 Linear: W[N, K] stored as packed bf16 pairs in u32
+inline constexpr const char* kLinearBF16 = R"wgsl(
+struct Params {
+    M: u32,
+    N: u32,
+    K: u32,
+    has_bias: u32,
+    transpose_b: u32,
+    grid_x: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w_u32: array<u32>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+
+var<workgroup> smem: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let n = wg.y * params.grid_x + wg.x;
+    let m = wg.z;
+    let in_bounds = (n < params.N) && (m < params.M);
+    var acc: f32 = 0.0;
+    if (in_bounds) {
+        let x_off = m * params.K;
+        let w_elem_base = n * params.K;
+        var k = lid.x;
+        while (k < params.K) {
+            let e = w_elem_base + k;
+            let word = w_u32[e >> 1u];
+            let bits = select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, (e & 1u) != 0u);
+            acc = fma(x[x_off + k], bitcast<f32>(bits), acc);
+            k = k + 64u;
+        }
+    }
+    smem[lid.x] = acc;
+    workgroupBarrier();
+    for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    if (lid.x == 0u && in_bounds) {
+        var res = smem[0];
+        if (params.has_bias != 0u) { res = res + bias[n]; }
+        y[m * params.N + n] = res;
+    }
+}
+)wgsl";
+
+// Q8_0 Linear (34 bytes / 32 weights, raw GGUF layout in array<u32>)
+inline constexpr const char* kLinearQ8_0 = R"wgsl(
+struct Params {
+    M: u32,
+    N: u32,
+    K: u32,
+    has_bias: u32,
+    transpose_b: u32,
+    grid_x: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w_raw: array<u32>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+
+var<workgroup> smem: array<f32, 64>;
+
+fn rd_u8(off: u32) -> u32 {
+    return (w_raw[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
+}
+fn rd_f16(off: u32) -> f32 {
+    let lo = rd_u8(off);
+    let hi = rd_u8(off + 1u);
+    return unpack2x16float(lo | (hi << 8u)).x;
+}
+fn u8_i32(b: u32) -> i32 {
+    return select(i32(b), i32(b) - 256, b >= 128u);
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let n = wg.y * params.grid_x + wg.x;
+    let m = wg.z;
+    let in_bounds = (n < params.N) && (m < params.M);
+    var acc: f32 = 0.0;
+    if (in_bounds) {
+        let n_blk = params.K >> 5u;
+        let row_byte = n * n_blk * 34u;
+        let x_off = m * params.K;
+        var b = lid.x;
+        while (b < n_blk) {
+            let bp = row_byte + b * 34u;
+            let d = rd_f16(bp);
+            let x_base = x_off + (b << 5u);
+            var bsum: f32 = 0.0;
+            for (var i: u32 = 0u; i < 32u; i = i + 1u) {
+                bsum = fma(f32(u8_i32(rd_u8(bp + 2u + i))), x[x_base + i], bsum);
+            }
+            acc = fma(d, bsum, acc);
+            b = b + 64u;
+        }
+    }
+    smem[lid.x] = acc;
+    workgroupBarrier();
+    for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    if (lid.x == 0u && in_bounds) {
+        var res = smem[0];
+        if (params.has_bias != 0u) { res = res + bias[n]; }
+        y[m * params.N + n] = res;
+    }
+}
+)wgsl";
+
+// Q4_0 Linear (18 bytes / 32 weights, raw GGUF layout)
+inline constexpr const char* kLinearQ4_0 = R"wgsl(
+struct Params {
+    M: u32,
+    N: u32,
+    K: u32,
+    has_bias: u32,
+    transpose_b: u32,
+    grid_x: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w_raw: array<u32>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+
+var<workgroup> smem: array<f32, 64>;
+
+fn rd_u8(off: u32) -> u32 {
+    return (w_raw[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
+}
+fn rd_f16(off: u32) -> f32 {
+    let lo = rd_u8(off);
+    let hi = rd_u8(off + 1u);
+    return unpack2x16float(lo | (hi << 8u)).x;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let n = wg.y * params.grid_x + wg.x;
+    let m = wg.z;
+    let in_bounds = (n < params.N) && (m < params.M);
+    var acc: f32 = 0.0;
+    if (in_bounds) {
+        let n_blk = params.K >> 5u;
+        let row_byte = n * n_blk * 18u;
+        let x_off = m * params.K;
+        var b = lid.x;
+        while (b < n_blk) {
+            let bp = row_byte + b * 18u;
+            let d = rd_f16(bp);
+            let x_base = x_off + (b << 5u);
+            var bsum: f32 = 0.0;
+            for (var j: u32 = 0u; j < 16u; j = j + 1u) {
+                let q = rd_u8(bp + 2u + j);
+                let q0 = f32(q & 0xFu) - 8.0;
+                let q1 = f32(q >> 4u) - 8.0;
+                bsum = fma(q0, x[x_base + j], bsum);
+                bsum = fma(q1, x[x_base + j + 16u], bsum);
+            }
+            acc = fma(d, bsum, acc);
+            b = b + 64u;
+        }
+    }
+    smem[lid.x] = acc;
+    workgroupBarrier();
+    for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    if (lid.x == 0u && in_bounds) {
+        var res = smem[0];
+        if (params.has_bias != 0u) { res = res + bias[n]; }
+        y[m * params.N + n] = res;
+    }
+}
+)wgsl";
+
+// Q4_K Linear (144 bytes / 256 weights, raw GGUF layout)
+inline constexpr const char* kLinearQ4_K = R"wgsl(
+struct Params {
+    M: u32,
+    N: u32,
+    K: u32,
+    has_bias: u32,
+    transpose_b: u32,
+    grid_x: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w_raw: array<u32>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+
+var<workgroup> smem: array<f32, 64>;
+
+fn rd_u8(off: u32) -> u32 {
+    return (w_raw[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
+}
+fn rd_f16(off: u32) -> f32 {
+    let lo = rd_u8(off);
+    let hi = rd_u8(off + 1u);
+    return unpack2x16float(lo | (hi << 8u)).x;
+}
+fn get_scale_min_k4(j: u32, sc_off: u32) -> vec2<u32> {
+    if (j < 4u) {
+        return vec2<u32>(rd_u8(sc_off + j) & 63u, rd_u8(sc_off + j + 4u) & 63u);
+    }
+    let a = rd_u8(sc_off + j + 4u);
+    let b = rd_u8(sc_off + j - 4u);
+    let c = rd_u8(sc_off + j);
+    return vec2<u32>((a & 0xFu) | ((b >> 6u) << 4u), (a >> 4u) | ((c >> 6u) << 4u));
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let n = wg.y * params.grid_x + wg.x;
+    let m = wg.z;
+    let in_bounds = (n < params.N) && (m < params.M);
+    var acc: f32 = 0.0;
+    if (in_bounds) {
+        let n_sb = params.K >> 8u;
+        let row_byte = n * n_sb * 144u;
+        let x_off = m * params.K;
+        // 4 sub-groups per super-block: 64 threads cover 16 super-blocks in parallel (4 threads/sb)
+        let g = lid.x & 3u;
+        var sb = lid.x >> 2u;
+        while (sb < n_sb) {
+            let bp = row_byte + sb * 144u;
+            let d = rd_f16(bp);
+            let dmin = rd_f16(bp + 2u);
+            let sm0 = get_scale_min_k4(2u * g, bp + 4u);
+            let sm1 = get_scale_min_k4(2u * g + 1u, bp + 4u);
+            let d0 = d * f32(sm0.x);
+            let m0 = dmin * f32(sm0.y);
+            let d1 = d * f32(sm1.x);
+            let m1 = dmin * f32(sm1.y);
+            let q_off = bp + 16u + g * 32u;
+            let x_b0 = x_off + (sb << 8u) + (2u * g) * 32u;
+            let x_b1 = x_b0 + 32u;
+            for (var l: u32 = 0u; l < 32u; l = l + 1u) {
+                let q = rd_u8(q_off + l);
+                acc = fma(d0 * f32(q & 0xFu) - m0, x[x_b0 + l], acc);
+                acc = fma(d1 * f32(q >> 4u) - m1, x[x_b1 + l], acc);
+            }
+            sb = sb + 16u;
+        }
+    }
+    smem[lid.x] = acc;
+    workgroupBarrier();
+    for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    if (lid.x == 0u && in_bounds) {
+        var res = smem[0];
+        if (params.has_bias != 0u) { res = res + bias[n]; }
+        y[m * params.N + n] = res;
+    }
+}
+)wgsl";
+
+// Q6_K Linear (210 bytes / 256 weights, raw GGUF layout)
+inline constexpr const char* kLinearQ6_K = R"wgsl(
+struct Params {
+    M: u32,
+    N: u32,
+    K: u32,
+    has_bias: u32,
+    transpose_b: u32,
+    grid_x: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w_raw: array<u32>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+
+var<workgroup> smem: array<f32, 64>;
+
+fn rd_u8(off: u32) -> u32 {
+    return (w_raw[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
+}
+fn rd_f16(off: u32) -> f32 {
+    let lo = rd_u8(off);
+    let hi = rd_u8(off + 1u);
+    return unpack2x16float(lo | (hi << 8u)).x;
+}
+fn u8_i32(b: u32) -> i32 {
+    return select(i32(b), i32(b) - 256, b >= 128u);
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let n = wg.y * params.grid_x + wg.x;
+    let m = wg.z;
+    let in_bounds = (n < params.N) && (m < params.M);
+    var acc: f32 = 0.0;
+    if (in_bounds) {
+        let n_sb = params.K >> 8u;
+        let row_byte = n * n_sb * 210u;
+        let x_off = m * params.K;
+        let half_idx = lid.x & 1u;
+        var sb = lid.x >> 1u;
+        while (sb < n_sb) {
+            let bp = row_byte + sb * 210u;
+            let ql_off = bp + half_idx * 64u;
+            let qh_off = bp + 128u + half_idx * 32u;
+            let sc_off = bp + 192u + half_idx * 8u;
+            let d = rd_f16(bp + 208u);
+            let x_base = x_off + (sb << 8u) + half_idx * 128u;
+            for (var l: u32 = 0u; l < 32u; l = l + 1u) {
+                let is_idx = l >> 4u;
+                let qlo0 = rd_u8(ql_off + l);
+                let qlo1 = rd_u8(ql_off + l + 32u);
+                let qhi  = rd_u8(qh_off + l);
+                let q1 = f32(i32((qlo0 & 0xFu) | (((qhi >> 0u) & 3u) << 4u)) - 32);
+                let q2 = f32(i32((qlo1 & 0xFu) | (((qhi >> 2u) & 3u) << 4u)) - 32);
+                let q3 = f32(i32((qlo0 >> 4u)  | (((qhi >> 4u) & 3u) << 4u)) - 32);
+                let q4 = f32(i32((qlo1 >> 4u)  | (((qhi >> 6u) & 3u) << 4u)) - 32);
+                let s0 = f32(u8_i32(rd_u8(sc_off + is_idx + 0u)));
+                let s2 = f32(u8_i32(rd_u8(sc_off + is_idx + 2u)));
+                let s4 = f32(u8_i32(rd_u8(sc_off + is_idx + 4u)));
+                let s6 = f32(u8_i32(rd_u8(sc_off + is_idx + 6u)));
+                let sub_dot = s0 * q1 * x[x_base + l]
+                            + s2 * q2 * x[x_base + l + 32u]
+                            + s4 * q3 * x[x_base + l + 64u]
+                            + s6 * q4 * x[x_base + l + 96u];
+                acc = fma(d, sub_dot, acc);
+            }
+            sb = sb + 32u;
+        }
+    }
+    smem[lid.x] = acc;
+    workgroupBarrier();
+    for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    if (lid.x == 0u && in_bounds) {
+        var res = smem[0];
+        if (params.has_bias != 0u) { res = res + bias[n]; }
+        y[m * params.N + n] = res;
+    }
+}
+)wgsl";
+
+// ----------------------------------------------------------------------------
+// 3. NORMALIZATIONS (RMS_NORM, LAYER_NORM, GROUP_NORM, L2_NORM)
+// ----------------------------------------------------------------------------
+
+inline constexpr const char* kRmsNorm = R"wgsl(
+struct Params {
+    rows: u32,
+    cols: u32,
+    group_dim: u32,
+    has_weight: u32,
+    add_one: u32,
+    eps: f32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+
+var<workgroup> smem: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wg.y;
+    let grp = wg.x;
+    let gdim = params.group_dim;
+    let base = row * params.cols + grp * gdim;
+
+    var ss: f32 = 0.0;
+    var i = lid.x;
+    while (i < gdim) {
+        let v = x[base + i];
+        ss = fma(v, v, ss);
+        i = i + 256u;
+    }
+    smem[lid.x] = ss;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    let inv_rms = inverseSqrt(smem[0] / f32(gdim) + params.eps);
+
+    i = lid.x;
+    while (i < gdim) {
+        var val = x[base + i] * inv_rms;
+        if (params.has_weight != 0u) {
+            let wk = w[i];
+            val = val * select(wk, 1.0 + wk, params.add_one != 0u);
+        }
+        y[base + i] = val;
+        i = i + 256u;
+    }
+}
+)wgsl";
+
+inline constexpr const char* kLayerNorm = R"wgsl(
+struct Params {
+    rows: u32,
+    cols: u32,
+    has_weight: u32,
+    has_bias: u32,
+    eps: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read> b: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+
+var<workgroup> smem: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wg.x;
+    let base = row * params.cols;
+
+    var sum: f32 = 0.0;
+    var i = lid.x;
+    while (i < params.cols) {
+        sum = sum + x[base + i];
+        i = i + 256u;
+    }
+    smem[lid.x] = sum;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    let mean = smem[0] / f32(params.cols);
+    workgroupBarrier();
+
+    var vsum: f32 = 0.0;
+    i = lid.x;
+    while (i < params.cols) {
+        let d = x[base + i] - mean;
+        vsum = fma(d, d, vsum);
+        i = i + 256u;
+    }
+    smem[lid.x] = vsum;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    let inv_std = inverseSqrt(smem[0] / f32(params.cols) + params.eps);
+
+    i = lid.x;
+    while (i < params.cols) {
+        var v = (x[base + i] - mean) * inv_std;
+        if (params.has_weight != 0u) { v = v * w[i]; }
+        if (params.has_bias != 0u) { v = v + b[i]; }
+        y[base + i] = v;
+        i = i + 256u;
+    }
+}
+)wgsl";
+
+inline constexpr const char* kGroupNorm = R"wgsl(
+struct Params {
+    N: u32,
+    C: u32,
+    spatial: u32,
+    num_groups: u32,
+    has_weight: u32,
+    has_bias: u32,
+    eps: f32,
+    pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read> b: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+
+var<workgroup> smem: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let n = wg.y;
+    let g = wg.x;
+    let cpg = params.C / params.num_groups;
+    let g_elems = cpg * params.spatial;
+    let c_start = g * cpg;
+    let base = (n * params.C + c_start) * params.spatial;
+
+    var sum: f32 = 0.0;
+    var i = lid.x;
+    while (i < g_elems) {
+        sum = sum + x[base + i];
+        i = i + 256u;
+    }
+    smem[lid.x] = sum;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    let mean = smem[0] / f32(g_elems);
+    workgroupBarrier();
+
+    var vsum: f32 = 0.0;
+    i = lid.x;
+    while (i < g_elems) {
+        let d = x[base + i] - mean;
+        vsum = fma(d, d, vsum);
+        i = i + 256u;
+    }
+    smem[lid.x] = vsum;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    let inv_std = inverseSqrt(smem[0] / f32(g_elems) + params.eps);
+
+    i = lid.x;
+    while (i < g_elems) {
+        let c = c_start + (i / params.spatial);
+        var v = (x[base + i] - mean) * inv_std;
+        if (params.has_weight != 0u) { v = v * w[c]; }
+        if (params.has_bias != 0u) { v = v + b[c]; }
+        y[base + i] = v;
+        i = i + 256u;
+    }
+}
+)wgsl";
+
+inline constexpr const char* kL2Norm = R"wgsl(
+struct Params {
+    rows: u32,
+    cols: u32,
+    eps: f32,
+    pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+
+var<workgroup> smem: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let base = wg.x * params.cols;
+    var ss: f32 = 0.0;
+    var i = lid.x;
+    while (i < params.cols) {
+        let v = x[base + i];
+        ss = fma(v, v, ss);
+        i = i + 256u;
+    }
+    smem[lid.x] = ss;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    let inv = inverseSqrt(smem[0] + params.eps);
+    i = lid.x;
+    while (i < params.cols) {
+        y[base + i] = x[base + i] * inv;
+        i = i + 256u;
+    }
+}
+)wgsl";
+
+// ----------------------------------------------------------------------------
+// 4. ROPE (Split-Half interleaved=0 AND Karpathy/Llama interleaved=1, Fwd & Inv)
+// ----------------------------------------------------------------------------
+
+inline constexpr const char* kRope = R"wgsl(
+struct Params {
+    L: u32,
+    n_head: u32,
+    head_dim: u32,
+    rope_dim: u32,
+    n_past: u32,
+    interleaved: u32,
+    has_freqs: u32,
+    freqs_len: u32,
+    freq_base: f32,
+    freq_scale: f32,
+    inverse: u32,
+    pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> freqs: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let half_hd = params.head_dim >> 1u;
+    let half_rope = params.rope_dim >> 1u;
+    let total = params.L * params.n_head * half_hd;
+    let stride = num_wg.x * 256u;
+    var idx = gid.x;
+    while (idx < total) {
+        let i = idx % half_hd;
+        let tmp = idx / half_hd;
+        let h = tmp % params.n_head;
+        let t = tmp / params.n_head;
+        let row_base = (t * params.n_head + h) * params.head_dim;
+
+        if (i < half_rope) {
+            let pos = f32(params.n_past + t) * params.freq_scale;
+            var freq = pow(params.freq_base, -2.0 * f32(i) / f32(params.rope_dim));
+            if (params.has_freqs != 0u && i < params.freqs_len) {
+                let fv = freqs[i];
+                if (fv != 0.0) { freq = freq / fv; }
+            }
+            let ang = pos * freq;
+            let cs = cos(ang);
+            var sn = sin(ang);
+            if (params.inverse != 0u) { sn = -sn; }
+
+            if (params.interleaved != 0u) {
+                let x0 = x[row_base + 2u * i];
+                let x1 = x[row_base + 2u * i + 1u];
+                y[row_base + 2u * i]      = x0 * cs - x1 * sn;
+                y[row_base + 2u * i + 1u] = x0 * sn + x1 * cs;
+            } else {
+                let x0 = x[row_base + i];
+                let x1 = x[row_base + i + half_rope];
+                y[row_base + i]             = x0 * cs - x1 * sn;
+                y[row_base + i + half_rope] = x0 * sn + x1 * cs;
+            }
+        } else {
+            // Passthrough non-rotary dimensions (partial rotary factor < 1.0)
+            let d0 = params.rope_dim + (i - half_rope) * 2u;
+            y[row_base + d0]      = x[row_base + d0];
+            y[row_base + d0 + 1u] = x[row_base + d0 + 1u];
+        }
+        idx = idx + stride;
+    }
+}
+)wgsl";
+
+// ----------------------------------------------------------------------------
+// 5. CACHE WRITE & ONLINE FLASH GQA / BIDIR / CROSS ATTENTION
+// ----------------------------------------------------------------------------
+
+inline constexpr const char* kCacheWrite = R"wgsl(
+struct Params {
+    L: u32,
+    D: u32,
+    n_past: u32,
+    cache_len: u32,
+    mode: u32,     // 0=Append, 1=Ring, 2=Set
+    ring_len: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read_write> cache_buf: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let total = params.L * params.D;
+    let stride = num_wg.x * 256u;
+    var idx = gid.x;
+    while (idx < total) {
+        let t = idx / params.D;
+        let d = idx - t * params.D;
+        if (params.mode == 0u) {
+            let pos = params.n_past + t;
+            if (pos < params.cache_len) {
+                cache_buf[pos * params.D + d] = src[idx];
+            }
+        } else if (params.mode == 1u) {
+            let rlen = max(1u, select(params.cache_len, params.ring_len, params.ring_len > 0u));
+            let pos = (params.n_past + t) % rlen;
+            cache_buf[pos * params.D + d] = src[idx];
+        } else {
+            if (t < params.cache_len) {
+                cache_buf[t * params.D + d] = src[idx];
+            }
+        }
+        idx = idx + stride;
+    }
+}
+)wgsl";
+
+// Online streaming-softmax Attention supporting:
+//   attn_mode == 0: Causal GQA / MQA (with sliding window ring_len > 0)
+//   attn_mode == 1: Bidirectional Attention
+//   attn_mode == 2: Cross-Attention (Q[Lq] x K[Lk], V[Lk])
+// Supports arbitrary context lengths and head_dim up to 1024!
+inline constexpr const char* kAttention = R"wgsl(
+struct Params {
+    Lq: u32,
+    Lk: u32,
+    n_head: u32,
+    n_head_kv: u32,
+    head_dim: u32,
+    n_past: u32,
+    ring_len: u32,
+    attn_mode: u32,
+    scale: f32,
+    softcap: f32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> q: array<f32>;
+@group(0) @binding(2) var<storage, read> k: array<f32>;
+@group(0) @binding(3) var<storage, read> v: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out_buf: array<f32>;
+
+var<workgroup> smem_dot: array<f32, 64>;
+var<workgroup> smem_ctrl: array<f32, 4>; // [0]=alpha, [1]=p, [2]=l_new, [3]=m_new
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let h = wg.x;
+    let t = wg.y;
+    let hd = params.head_dim;
+    let q_cols = params.n_head * hd;
+    let kv_cols = params.n_head_kv * hd;
+    let grp = max(1u, params.n_head / max(1u, params.n_head_kv));
+    let kvh = h / grp;
+    let q_base = t * q_cols + h * hd;
+
+    var k_start: u32 = 0u;
+    var k_end: u32 = params.Lk;
+    if (params.attn_mode == 0u) {
+        let q_pos = params.n_past + t;
+        k_end = min(params.Lk, q_pos + 1u);
+        if (params.ring_len > 0u && k_end > params.ring_len) {
+            k_start = k_end - params.ring_len;
+        }
+    }
+
+    var acc: array<f32, 16>;
+    for (var r: u32 = 0u; r < 16u; r = r + 1u) { acc[r] = 0.0; }
+
+    var m_cur: f32 = -1.0e30;
+    var l_cur: f32 = 0.0;
+
+    for (var j: u32 = k_start; j < k_end; j = j + 1u) {
+        let safe_ring = max(1u, params.ring_len);
+        let slot_j = select(j, j % safe_ring, params.attn_mode == 0u && params.ring_len > 0u);
+        let k_base = slot_j * kv_cols + kvh * hd;
+
+        var partial: f32 = 0.0;
+        var d = lid.x;
+        while (d < hd) {
+            partial = fma(q[q_base + d], k[k_base + d], partial);
+            d = d + 64u;
+        }
+        smem_dot[lid.x] = partial;
+        workgroupBarrier();
+        for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
+            if (lid.x < s) { smem_dot[lid.x] = smem_dot[lid.x] + smem_dot[lid.x + s]; }
+            workgroupBarrier();
+        }
+        if (lid.x == 0u) {
+            var score = smem_dot[0] * params.scale;
+            if (params.softcap > 0.0) {
+                score = params.softcap * tanh(score / params.softcap);
+            }
+            let m_new = max(m_cur, score);
+            let alpha = select(exp(m_cur - m_new), 0.0, l_cur == 0.0);
+            let p = exp(score - m_new);
+            let l_new = l_cur * alpha + p;
+            smem_ctrl[0] = alpha;
+            smem_ctrl[1] = p;
+            smem_ctrl[2] = l_new;
+            smem_ctrl[3] = m_new;
+            m_cur = m_new;
+            l_cur = l_new;
+        }
+        workgroupBarrier();
+
+        let alpha = smem_ctrl[0];
+        let p = smem_ctrl[1];
+        let v_base = slot_j * kv_cols + kvh * hd;
+        for (var r: u32 = 0u; r < 16u; r = r + 1u) {
+            let dim = lid.x + r * 64u;
+            if (dim < hd) {
+                acc[r] = fma(p, v[v_base + dim], acc[r] * alpha);
+            }
+        }
+        workgroupBarrier();
+    }
+
+    let inv_l = select(0.0, 1.0 / max(smem_ctrl[2], 1.0e-30), k_end > k_start && smem_ctrl[2] > 0.0);
+    let out_base = t * q_cols + h * hd;
+    for (var r: u32 = 0u; r < 16u; r = r + 1u) {
+        let dim = lid.x + r * 64u;
+        if (dim < hd) {
+            out_buf[out_base + dim] = acc[r] * inv_l;
+        }
+    }
+}
+)wgsl";
+
+// ----------------------------------------------------------------------------
+// 6. UNARY / ACTIVATIONS / BINARY / SOFTMAX / SHAPE / CONV / ARGMAX
+// ----------------------------------------------------------------------------
+
+// op_code:
+//   0=RELU, 1=GELU, 2=SILU, 3=SIGMOID, 4=TANH, 5=EXP, 6=SQRT, 7=RSQRT,
+//   8=NEG, 9=COS, 10=SIN, 11=SCALE, 12=LOGIT_SOFTCAP, 13=COPY
+inline constexpr const char* kUnary = R"wgsl(
+struct Params {
+    n: u32,
+    op_code: u32,
+    use_w_scalar: u32,
+    pad0: u32,
+    alpha: f32,
+    pad1: u32,
+    pad2: u32,
+    pad3: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w_scalar: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let stride = num_wg.x * 256u;
+    let sc = select(params.alpha, w_scalar[0], params.use_w_scalar != 0u);
+    var i = gid.x;
+    while (i < params.n) {
+        let v = x[i];
+        var r: f32 = v;
+        switch (params.op_code) {
+            case 0u: { r = max(v, 0.0); }
+            case 1u: {
+                let c = 0.7978845608 * (v + 0.044715 * v * v * v);
+                r = 0.5 * v * (1.0 + tanh(clamp(c, -15.0, 15.0)));
+            }
+            case 2u: { r = v / (1.0 + exp(-clamp(v, -80.0, 80.0))); }
+            case 3u: { r = 1.0 / (1.0 + exp(-clamp(v, -80.0, 80.0))); }
+            case 4u: { r = tanh(clamp(v, -15.0, 15.0)); }
+            case 5u: { r = exp(v); }
+            case 6u: { r = sqrt(max(v, 0.0)); }
+            case 7u: { r = inverseSqrt(max(v, 1.0e-12)); }
+            case 8u: { r = -v; }
+            case 9u: { r = cos(v); }
+            case 10u: { r = sin(v); }
+            case 11u: { r = v * sc; }
+            case 12u: {
+                let cap = select(30.0, sc, sc > 0.0);
+                r = cap * tanh(clamp(v / cap, -15.0, 15.0));
+            }
+            default: { r = v; }
+        }
+        y[i] = r;
+        i = i + stride;
+    }
+}
+)wgsl";
+
+// op_code: 0=ADD, 1=SUB, 2=MUL, 3=DIV, 4=SWIGLU(silu(a)*b), 5=GEGLU(gelu(a)*b)
+// b_mode:  0=elemwise, 1=row-broadcast(i%cols), 2=scalar(0), 3=col-broadcast(i/cols)
+inline constexpr const char* kBinary = R"wgsl(
+struct Params {
+    n: u32,
+    cols: u32,
+    b_len: u32,
+    op_code: u32,
+    b_mode: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> a: array<f32>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let stride = num_wg.x * 256u;
+    var i = gid.x;
+    while (i < params.n) {
+        let av = a[i];
+        var bi = i;
+        if (params.b_mode == 1u) { bi = i % max(1u, params.cols); }
+        else if (params.b_mode == 2u) { bi = 0u; }
+        else if (params.b_mode == 3u) { bi = i / max(1u, params.cols); }
+        let bv = b[bi];
+        var r: f32 = 0.0;
+        switch (params.op_code) {
+            case 0u: { r = av + bv; }
+            case 1u: { r = av - bv; }
+            case 2u: { r = av * bv; }
+            case 3u: { r = av / bv; }
+            case 4u: {
+                let s = av / (1.0 + exp(-clamp(av, -80.0, 80.0)));
+                r = s * bv;
+            }
+            case 5u: {
+                let c = 0.7978845608 * (av + 0.044715 * av * av * av);
+                let g = 0.5 * av * (1.0 + tanh(clamp(c, -15.0, 15.0)));
+                r = g * bv;
+            }
+            default: { r = av + bv; }
+        }
+        y[i] = r;
+        i = i + stride;
+    }
+}
+)wgsl";
+
+inline constexpr const char* kAddInplace = R"wgsl(
+struct Params {
+    n: u32,
+    pad0: u32,
+    alpha: f32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let stride = num_wg.x * 256u;
+    var i = gid.x;
+    while (i < params.n) {
+        dst[i] = fma(src[i], params.alpha, dst[i]);
+        i = i + stride;
+    }
+}
+)wgsl";
+
+inline constexpr const char* kSoftmax = R"wgsl(
+struct Params {
+    rows: u32,
+    cols: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+
+var<workgroup> smem: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let base = wg.x * params.cols;
+    var mx: f32 = -1.0e30;
+    var i = lid.x;
+    while (i < params.cols) {
+        mx = max(mx, x[base + i]);
+        i = i + 256u;
+    }
+    smem[lid.x] = mx;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = max(smem[lid.x], smem[lid.x + s]); }
+        workgroupBarrier();
+    }
+    let row_max = smem[0];
+    workgroupBarrier();
+
+    var sum: f32 = 0.0;
+    i = lid.x;
+    while (i < params.cols) {
+        sum = sum + exp(x[base + i] - row_max);
+        i = i + 256u;
+    }
+    smem[lid.x] = sum;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    let inv_sum = 1.0 / max(smem[0], 1.0e-30);
+    i = lid.x;
+    while (i < params.cols) {
+        y[base + i] = exp(x[base + i] - row_max) * inv_sum;
+        i = i + 256u;
+    }
+}
+)wgsl";
+
+inline constexpr const char* kSliceFeat = R"wgsl(
+struct Params {
+    rows: u32,
+    in_cols: u32,
+    offset: u32,
+    out_cols: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let total = params.rows * params.out_cols;
+    let stride = num_wg.x * 256u;
+    var i = gid.x;
+    while (i < total) {
+        let r = i / params.out_cols;
+        let c = i - r * params.out_cols;
+        dst[i] = src[r * params.in_cols + params.offset + c];
+        i = i + stride;
+    }
+}
+)wgsl";
+
+inline constexpr const char* kSliceQkv = R"wgsl(
+struct Params {
+    rows: u32,
+    d: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read_write> q_out: array<f32>;
+@group(0) @binding(3) var<storage, read_write> k_out: array<f32>;
+@group(0) @binding(4) var<storage, read_write> v_out: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let total = params.rows * params.d;
+    let stride = num_wg.x * 256u;
+    var i = gid.x;
+    while (i < total) {
+        let r = i / params.d;
+        let c = i - r * params.d;
+        let base = r * (3u * params.d);
+        q_out[i] = src[base + c];
+        k_out[i] = src[base + params.d + c];
+        v_out[i] = src[base + 2u * params.d + c];
+        i = i + stride;
+    }
+}
+)wgsl";
+
+inline constexpr const char* kTranspose2D = R"wgsl(
+struct Params {
+    rows: u32,
+    cols: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let total = params.rows * params.cols;
+    let stride = num_wg.x * 256u;
+    var i = gid.x;
+    while (i < total) {
+        let r = i / params.cols;
+        let c = i - r * params.cols;
+        dst[c * params.rows + r] = src[i];
+        i = i + stride;
+    }
+}
+)wgsl";
+
+inline constexpr const char* kMeanPool = R"wgsl(
+struct Params {
+    rows: u32,
+    cols: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let stride = num_wg.x * 256u;
+    let inv = select(0.0, 1.0 / f32(max(1u, params.rows)), params.rows > 0u);
+    var c = gid.x;
+    while (c < params.cols) {
+        var sum: f32 = 0.0;
+        for (var r: u32 = 0u; r < params.rows; r = r + 1u) {
+            sum = sum + src[r * params.cols + c];
+        }
+        dst[c] = sum * inv;
+        c = c + stride;
+    }
+}
+)wgsl";
+
+inline constexpr const char* kConcatLast = R"wgsl(
+struct Params {
+    rows: u32,
+    cols_a: u32,
+    cols_b: u32,
+    pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> a: array<f32>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out_buf: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let cols_out = params.cols_a + params.cols_b;
+    let total = params.rows * cols_out;
+    let stride = num_wg.x * 256u;
+    var i = gid.x;
+    while (i < total) {
+        let r = i / cols_out;
+        let c = i - r * cols_out;
+        if (c < params.cols_a) {
+            out_buf[i] = a[r * params.cols_a + c];
+        } else {
+            out_buf[i] = b[r * params.cols_b + (c - params.cols_a)];
+        }
+        i = i + stride;
+    }
+}
+)wgsl";
+
+inline constexpr const char* kRepeatKv = R"wgsl(
+struct Params {
+    L: u32,
+    n_head: u32,
+    n_head_kv: u32,
+    head_dim: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let q_cols = params.n_head * params.head_dim;
+    let kv_cols = params.n_head_kv * params.head_dim;
+    let grp = max(1u, params.n_head / max(1u, params.n_head_kv));
+    let total = params.L * q_cols;
+    let stride = num_wg.x * 256u;
+    var i = gid.x;
+    while (i < total) {
+        let t = i / q_cols;
+        let rem = i - t * q_cols;
+        let h = rem / params.head_dim;
+        let d = rem - h * params.head_dim;
+        let kvh = h / grp;
+        dst[i] = src[t * kv_cols + kvh * params.head_dim + d];
+        i = i + stride;
+    }
+}
+)wgsl";
+
+inline constexpr const char* kPad2D = R"wgsl(
+struct Params {
+    in_rows: u32,
+    in_cols: u32,
+    pad_top: u32,
+    pad_left: u32,
+    out_rows: u32,
+    out_cols: u32,
+    pad_val: f32,
+    pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let total = params.out_rows * params.out_cols;
+    let stride = num_wg.x * 256u;
+    var i = gid.x;
+    while (i < total) {
+        let r = i / params.out_cols;
+        let c = i - r * params.out_cols;
+        if (r >= params.pad_top && r < params.pad_top + params.in_rows &&
+            c >= params.pad_left && c < params.pad_left + params.in_cols) {
+            dst[i] = src[(r - params.pad_top) * params.in_cols + (c - params.pad_left)];
+        } else {
+            dst[i] = params.pad_val;
+        }
+        i = i + stride;
+    }
+}
+)wgsl";
+
+inline constexpr const char* kConv1D = R"wgsl(
+struct Params {
+    L_in: u32,
+    C_in: u32,
+    L_out: u32,
+    C_out: u32,
+    K: u32,
+    stride: u32,
+    padding: u32,
+    dilation: u32,
+    groups: u32,
+    w_cin: u32,
+    has_bias: u32,
+    pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let total = params.L_out * params.C_out;
+    let stride_g = num_wg.x * 256u;
+    let cin_g = max(1u, params.C_in / max(1u, params.groups));
+    let cout_g = max(1u, params.C_out / max(1u, params.groups));
+    let c_lim = min(params.w_cin, cin_g);
+
+    var i = gid.x;
+    while (i < total) {
+        let t = i / params.C_out;
+        let oc = i - t * params.C_out;
+        let g = min(params.groups - 1u, oc / cout_g);
+        var acc: f32 = 0.0;
+        if (params.has_bias != 0u) { acc = bias[oc]; }
+        let w_row = oc * (params.K * params.w_cin);
+        for (var ki: u32 = 0u; ki < params.K; ki = ki + 1u) {
+            let tin = i32(t * params.stride + ki * params.dilation) - i32(params.padding);
+            if (tin >= 0 && u32(tin) < params.L_in) {
+                let x_row = u32(tin) * params.C_in + g * cin_g;
+                let wk = w_row + ki * params.w_cin;
+                for (var ci: u32 = 0u; ci < c_lim; ci = ci + 1u) {
+                    acc = fma(x[x_row + ci], w[wk + ci], acc);
+                }
+            }
+        }
+        y[i] = acc;
+        i = i + stride_g;
+    }
+}
+)wgsl";
+
+inline constexpr const char* kConv2D = R"wgsl(
+struct Params {
+    N: u32,
+    C_in: u32,
+    H_in: u32,
+    W_in: u32,
+    C_out: u32,
+    H_out: u32,
+    W_out: u32,
+    KH: u32,
+    KW: u32,
+    stride_h: u32,
+    stride_w: u32,
+    pad_h: u32,
+    pad_w: u32,
+    groups: u32,
+    has_bias: u32,
+    pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read> bias: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let total = params.N * params.C_out * params.H_out * params.W_out;
+    let stride_g = num_wg.x * 256u;
+    let cin_g = max(1u, params.C_in / max(1u, params.groups));
+    let cout_g = max(1u, params.C_out / max(1u, params.groups));
+    var idx = gid.x;
+    while (idx < total) {
+        let ow = idx % params.W_out;
+        var tmp = idx / params.W_out;
+        let oh = tmp % params.H_out;
+        tmp = tmp / params.H_out;
+        let oc = tmp % params.C_out;
+        let n = tmp / params.C_out;
+        let g = min(params.groups - 1u, oc / cout_g);
+        var acc: f32 = 0.0;
+        if (params.has_bias != 0u) { acc = bias[oc]; }
+        for (var ci: u32 = 0u; ci < cin_g; ci = ci + 1u) {
+            let ic = g * cin_g + ci;
+            for (var kh: u32 = 0u; kh < params.KH; kh = kh + 1u) {
+                let ih = i32(oh * params.stride_h + kh) - i32(params.pad_h);
+                if (ih < 0 || u32(ih) >= params.H_in) { continue; }
+                for (var kw: u32 = 0u; kw < params.KW; kw = kw + 1u) {
+                    let iw = i32(ow * params.stride_w + kw) - i32(params.pad_w);
+                    if (iw < 0 || u32(iw) >= params.W_in) { continue; }
+                    let xi = ((n * params.C_in + ic) * params.H_in + u32(ih)) * params.W_in + u32(iw);
+                    let wi = ((oc * cin_g + ci) * params.KH + kh) * params.KW + kw;
+                    acc = fma(x[xi], w[wi], acc);
+                }
+            }
+        }
+        y[idx] = acc;
+        idx = idx + stride_g;
+    }
+}
+)wgsl";
+
+// Fast GPU Argmax (single workgroup reduces entire vocab slice -> writes 1 i32)
+inline constexpr const char* kArgmax = R"wgsl(
+struct Params {
+    offset: u32,
+    len: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out_idx: array<i32>;
+
+var<workgroup> smem_val: array<f32, 256>;
+var<workgroup> smem_idx: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+    var best_v: f32 = -1.0e38;
+    var best_i: u32 = 0u;
+    var i = lid.x;
+    while (i < params.len) {
+        let v = x[params.offset + i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+        i = i + 256u;
+    }
+    smem_val[lid.x] = best_v;
+    smem_idx[lid.x] = best_i;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) {
+            let v1 = smem_val[lid.x + s];
+            let i1 = smem_idx[lid.x + s];
+            if (v1 > smem_val[lid.x] || (v1 == smem_val[lid.x] && i1 < smem_idx[lid.x])) {
+                smem_val[lid.x] = v1;
+                smem_idx[lid.x] = i1;
+            }
+        }
+        workgroupBarrier();
+    }
+    if (lid.x == 0u) {
+        out_idx[0] = i32(smem_idx[0]);
+    }
+}
+)wgsl";
+
+// ----------------------------------------------------------------------------
+// 7. FULL GPU TRAINING: LOSSES, BACKWARD KERNELS, & OPTIMIZERS (AdamW / SGD)
+// ----------------------------------------------------------------------------
+
+// Softmax + Cross-Entropy Forward & Backward:
+// Works for BOTH 2D classification [B, C] (MNIST) AND Causal LM [B*L, V] (llama2.c)!
+inline constexpr const char* kCrossEntropyFwdBwd = R"wgsl(
+struct Params {
+    rows: u32,
+    cols: u32,
+    inv_scale: f32,
+    ignore_index: i32,
+    grid_x: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> logits: array<f32>;
+@group(0) @binding(2) var<storage, read> labels: array<i32>;
+@group(0) @binding(3) var<storage, read_write> dlogits: array<f32>;
+@group(0) @binding(4) var<storage, read_write> losses: array<f32>;
+@group(0) @binding(5) var<storage, read_write> corrects: array<u32>;
+
+var<workgroup> smem_val: array<f32, 256>;
+var<workgroup> smem_idx: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let r = wg.y * params.grid_x + wg.x;
+    let in_bounds = r < params.rows;
+    let base = r * params.cols;
+
+    var best_v: f32 = -1.0e38;
+    var best_i: u32 = 0u;
+    if (in_bounds) {
+        var c = lid.x;
+        while (c < params.cols) {
+            let v = logits[base + c];
+            if (v > best_v) {
+                best_v = v;
+                best_i = c;
+            }
+            c = c + 256u;
+        }
+    }
+    smem_val[lid.x] = best_v;
+    smem_idx[lid.x] = best_i;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) {
+            let v1 = smem_val[lid.x + s];
+            let i1 = smem_idx[lid.x + s];
+            if (v1 > smem_val[lid.x] || (v1 == smem_val[lid.x] && i1 < smem_idx[lid.x])) {
+                smem_val[lid.x] = v1;
+                smem_idx[lid.x] = i1;
+            }
+        }
+        workgroupBarrier();
+    }
+    let row_max = smem_val[0];
+    let pred_idx = smem_idx[0];
+    workgroupBarrier();
+
+    var sum_e: f32 = 0.0;
+    if (in_bounds) {
+        var c = lid.x;
+        while (c < params.cols) {
+            sum_e = sum_e + exp(logits[base + c] - row_max);
+            c = c + 256u;
+        }
+    }
+    smem_val[lid.x] = sum_e;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem_val[lid.x] = smem_val[lid.x] + smem_val[lid.x + s]; }
+        workgroupBarrier();
+    }
+    let total_exp = max(smem_val[0], 1.0e-30);
+    let inv_exp = 1.0 / total_exp;
+
+    if (in_bounds) {
+        let tgt = labels[r];
+        let valid = (tgt != params.ignore_index) && (tgt >= 0) && (u32(tgt) < params.cols);
+        var c = lid.x;
+        while (c < params.cols) {
+            if (valid) {
+                let prob = exp(logits[base + c] - row_max) * inv_exp;
+                let indicator = select(0.0, 1.0, c == u32(tgt));
+                dlogits[base + c] = (prob - indicator) * params.inv_scale;
+            } else {
+                dlogits[base + c] = 0.0;
+            }
+            c = c + 256u;
+        }
+        if (lid.x == 0u) {
+            if (valid) {
+                let t_logit = logits[base + u32(tgt)];
+                losses[r] = -(t_logit - row_max - log(total_exp));
+                corrects[r] = select(0u, 1u, pred_idx == u32(tgt));
+            } else {
+                losses[r] = 0.0;
+                corrects[r] = 0u;
+            }
+        }
+    }
+}
+)wgsl";
+
+inline constexpr const char* kMseLossFwdBwd = R"wgsl(
+struct Params {
+    n: u32,
+    inv_n: f32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> pred: array<f32>;
+@group(0) @binding(2) var<storage, read> tgt_buf: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dpred: array<f32>;
+@group(0) @binding(4) var<storage, read_write> sq_err: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let stride = num_wg.x * 256u;
+    var i = gid.x;
+    while (i < params.n) {
+        let diff = pred[i] - tgt_buf[i];
+        sq_err[i] = diff * diff;
+        dpred[i] = 2.0 * diff * params.inv_n;
+        i = i + stride;
+    }
+}
+)wgsl";
+
+// Linear Backward dW[N, K] = (accumulate ? dW : 0) + dY[M, N]^T @ X[M, K]
+inline constexpr const char* kLinearBwdDw = R"wgsl(
+struct Params {
+    M: u32,
+    N: u32,
+    K: u32,
+    accumulate: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> dy: array<f32>;
+@group(0) @binding(2) var<storage, read> x: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dw: array<f32>;
+
+var<workgroup> tileA: array<f32, 256>;
+var<workgroup> tileB: array<f32, 256>;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let o = wg.y * 16u + lid.y; // 0..N-1
+    let k = wg.x * 16u + lid.x; // 0..K-1
+    var acc: f32 = 0.0;
+
+    let n_tiles = (params.M + 15u) >> 4u;
+    for (var t: u32 = 0u; t < n_tiles; t = t + 1u) {
+        let m_a = t * 16u + lid.x;
+        var a_val: f32 = 0.0;
+        if (o < params.N && m_a < params.M) {
+            a_val = dy[m_a * params.N + o];
+        }
+        tileA[lid.y * 16u + lid.x] = a_val;
+
+        let m_b = t * 16u + lid.y;
+        var b_val: f32 = 0.0;
+        if (m_b < params.M && k < params.K) {
+            b_val = x[m_b * params.K + k];
+        }
+        tileB[lid.y * 16u + lid.x] = b_val;
+
+        workgroupBarrier();
+
+        for (var i: u32 = 0u; i < 16u; i = i + 1u) {
+            acc = fma(tileA[lid.y * 16u + i], tileB[i * 16u + lid.x], acc);
+        }
+
+        workgroupBarrier();
+    }
+
+    if (o < params.N && k < params.K) {
+        let idx = o * params.K + k;
+        if (params.accumulate != 0u) {
+            dw[idx] = dw[idx] + acc;
+        } else {
+            dw[idx] = acc;
+        }
+    }
+}
+)wgsl";
+
+// Linear Backward dBias[N] += sum_{m=0..M-1} dY[m, N]
+inline constexpr const char* kLinearBwdDbias = R"wgsl(
+struct Params {
+    M: u32,
+    N: u32,
+    accumulate: u32,
+    pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> dy: array<f32>;
+@group(0) @binding(2) var<storage, read_write> db: array<f32>;
+
+var<workgroup> smem: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let o = wg.x;
+    var sum: f32 = 0.0;
+    var m = lid.x;
+    while (m < params.M) {
+        sum = sum + dy[m * params.N + o];
+        m = m + 256u;
+    }
+    smem[lid.x] = sum;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    if (lid.x == 0u) {
+        if (params.accumulate != 0u) {
+            db[o] = db[o] + smem[0];
+        } else {
+            db[o] = smem[0];
+        }
+    }
+}
+)wgsl";
+
+// Activation Backward:
+//   0=RELU, 1=GELU, 2=SILU, 3=SIGMOID, 4=TANH, 5=LOGIT_SOFTCAP
+inline constexpr const char* kActBwd = R"wgsl(
+struct Params {
+    n: u32,
+    op_code: u32,
+    alpha: f32,
+    pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> dy: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dx: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let stride = num_wg.x * 256u;
+    var i = gid.x;
+    while (i < params.n) {
+        let v = x[i];
+        let g = dy[i];
+        var out_g: f32 = 0.0;
+        switch (params.op_code) {
+            case 0u: { out_g = select(0.0, g, v > 0.0); }
+            case 1u: {
+                let k = 0.7978845608;
+                let inner = clamp(k * (v + 0.044715 * v * v * v), -15.0, 15.0);
+                let th = tanh(inner);
+                let sech2 = 1.0 - th * th;
+                let deriv = 0.5 * (1.0 + th) + 0.5 * v * sech2 * k * (1.0 + 3.0 * 0.044715 * v * v);
+                out_g = g * deriv;
+            }
+            case 2u: {
+                let s = 1.0 / (1.0 + exp(-clamp(v, -80.0, 80.0)));
+                out_g = g * (s + v * s * (1.0 - s));
+            }
+            case 3u: {
+                let s = 1.0 / (1.0 + exp(-clamp(v, -80.0, 80.0)));
+                out_g = g * s * (1.0 - s);
+            }
+            case 4u: {
+                let th = tanh(clamp(v, -15.0, 15.0));
+                out_g = g * (1.0 - th * th);
+            }
+            case 5u: {
+                let cap = select(30.0, params.alpha, params.alpha > 0.0);
+                let th = tanh(clamp(v / cap, -15.0, 15.0));
+                out_g = g * (1.0 - th * th);
+            }
+            default: { out_g = g; }
+        }
+        dx[i] = out_g;
+        i = i + stride;
+    }
+}
+)wgsl";
+
+// SwiGLU (op_code=0) & GeGLU (op_code=1) Backward:
+//   y = act(gate) * up -> dgate = dy * up * act'(gate), dup = dy * act(gate)
+inline constexpr const char* kGluBwd = R"wgsl(
+struct Params {
+    n: u32,
+    op_code: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> gate: array<f32>;
+@group(0) @binding(2) var<storage, read> up: array<f32>;
+@group(0) @binding(3) var<storage, read> dy: array<f32>;
+@group(0) @binding(4) var<storage, read_write> dgate: array<f32>;
+@group(0) @binding(5) var<storage, read_write> dup: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let stride = num_wg.x * 256u;
+    var i = gid.x;
+    while (i < params.n) {
+        let gv = gate[i];
+        let uv = up[i];
+        let dyv = dy[i];
+        if (params.op_code == 0u) {
+            let s = 1.0 / (1.0 + exp(-clamp(gv, -80.0, 80.0)));
+            let silu = gv * s;
+            let dsilu = s + gv * s * (1.0 - s);
+            dgate[i] = dyv * uv * dsilu;
+            dup[i] = dyv * silu;
+        } else {
+            let k = 0.7978845608;
+            let inner = clamp(k * (gv + 0.044715 * gv * gv * gv), -15.0, 15.0);
+            let th = tanh(inner);
+            let gelu = 0.5 * gv * (1.0 + th);
+            let dgelu = 0.5 * (1.0 + th) + 0.5 * gv * (1.0 - th * th) * k * (1.0 + 3.0 * 0.044715 * gv * gv);
+            dgate[i] = dyv * uv * dgelu;
+            dup[i] = dyv * gelu;
+        }
+        i = i + stride;
+    }
+}
+)wgsl";
+
+inline constexpr const char* kEwMulBwd = R"wgsl(
+struct Params {
+    n: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> a: array<f32>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<storage, read> dy: array<f32>;
+@group(0) @binding(4) var<storage, read_write> da: array<f32>;
+@group(0) @binding(5) var<storage, read_write> db: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let stride = num_wg.x * 256u;
+    var i = gid.x;
+    while (i < params.n) {
+        let g = dy[i];
+        da[i] = g * b[i];
+        db[i] = g * a[i];
+        i = i + stride;
+    }
+}
+)wgsl";
+
+inline constexpr const char* kRmsNormBwdDx = R"wgsl(
+struct Params {
+    rows: u32,
+    cols: u32,
+    group_dim: u32,
+    has_weight: u32,
+    add_one: u32,
+    eps: f32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read> dy: array<f32>;
+@group(0) @binding(4) var<storage, read_write> dx: array<f32>;
+
+var<workgroup> smem: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wg.y;
+    let grp = wg.x;
+    let gdim = params.group_dim;
+    let base = row * params.cols + grp * gdim;
+
+    var ss: f32 = 0.0;
+    var i = lid.x;
+    while (i < gdim) {
+        let v = x[base + i];
+        ss = fma(v, v, ss);
+        i = i + 256u;
+    }
+    smem[lid.x] = ss;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    let inv_rms = inverseSqrt(smem[0] / f32(gdim) + params.eps);
+    workgroupBarrier();
+
+    var dot: f32 = 0.0;
+    i = lid.x;
+    while (i < gdim) {
+        var wi: f32 = 1.0;
+        if (params.has_weight != 0u) {
+            let wk = w[i];
+            wi = select(wk, 1.0 + wk, params.add_one != 0u);
+        }
+        dot = fma(dy[base + i] * wi, x[base + i], dot);
+        i = i + 256u;
+    }
+    smem[lid.x] = dot;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    let c_coeff = (smem[0] / f32(gdim)) * inv_rms * inv_rms * inv_rms;
+
+    i = lid.x;
+    while (i < gdim) {
+        var wi: f32 = 1.0;
+        if (params.has_weight != 0u) {
+            let wk = w[i];
+            wi = select(wk, 1.0 + wk, params.add_one != 0u);
+        }
+        dx[base + i] = dy[base + i] * wi * inv_rms - x[base + i] * c_coeff;
+        i = i + 256u;
+    }
+}
+)wgsl";
+
+inline constexpr const char* kRmsNormBwdDw = R"wgsl(
+struct Params {
+    rows: u32,
+    cols: u32,
+    group_dim: u32,
+    accumulate: u32,
+    eps: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> dy: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dw: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let gdim = params.group_dim;
+    let n_grp = max(1u, params.cols / max(1u, gdim));
+    let stride = num_wg.x * 256u;
+    var k = gid.x;
+    while (k < gdim) {
+        var acc: f32 = 0.0;
+        for (var r: u32 = 0u; r < params.rows; r = r + 1u) {
+            for (var g: u32 = 0u; g < n_grp; g = g + 1u) {
+                let base = r * params.cols + g * gdim;
+                var ss: f32 = 0.0;
+                for (var j: u32 = 0u; j < gdim; j = j + 1u) {
+                    let v = x[base + j];
+                    ss = fma(v, v, ss);
+                }
+                let inv_rms = inverseSqrt(ss / f32(gdim) + params.eps);
+                acc = fma(dy[base + k], x[base + k] * inv_rms, acc);
+            }
+        }
+        if (params.accumulate != 0u) {
+            dw[k] = dw[k] + acc;
+        } else {
+            dw[k] = acc;
+        }
+        k = k + stride;
+    }
+}
+)wgsl";
+
+inline constexpr const char* kLayerNormBwdDx = R"wgsl(
+struct Params {
+    rows: u32,
+    cols: u32,
+    has_weight: u32,
+    pad0: u32,
+    eps: f32,
+    pad1: u32,
+    pad2: u32,
+    pad3: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> w: array<f32>;
+@group(0) @binding(3) var<storage, read> dy: array<f32>;
+@group(0) @binding(4) var<storage, read_write> dx: array<f32>;
+
+var<workgroup> smem: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let base = wg.x * params.cols;
+    var sum: f32 = 0.0;
+    var i = lid.x;
+    while (i < params.cols) { sum = sum + x[base + i]; i = i + 256u; }
+    smem[lid.x] = sum;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    let mean = smem[0] / f32(params.cols);
+    workgroupBarrier();
+
+    var vsum: f32 = 0.0;
+    i = lid.x;
+    while (i < params.cols) {
+        let d = x[base + i] - mean;
+        vsum = fma(d, d, vsum);
+        i = i + 256u;
+    }
+    smem[lid.x] = vsum;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    let inv_std = inverseSqrt(smem[0] / f32(params.cols) + params.eps);
+    workgroupBarrier();
+
+    var s1: f32 = 0.0;
+    var s2: f32 = 0.0;
+    i = lid.x;
+    while (i < params.cols) {
+        var wi: f32 = 1.0;
+        if (params.has_weight != 0u) { wi = w[i]; }
+        let g = dy[base + i] * wi;
+        let xhat = (x[base + i] - mean) * inv_std;
+        s1 = s1 + g;
+        s2 = fma(g, xhat, s2);
+        i = i + 256u;
+    }
+    smem[lid.x] = s1;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    let mean_g = smem[0] / f32(params.cols);
+    workgroupBarrier();
+
+    smem[lid.x] = s2;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    let mean_gx = smem[0] / f32(params.cols);
+
+    i = lid.x;
+    while (i < params.cols) {
+        var wi: f32 = 1.0;
+        if (params.has_weight != 0u) { wi = w[i]; }
+        let g = dy[base + i] * wi;
+        let xhat = (x[base + i] - mean) * inv_std;
+        dx[base + i] = (g - mean_g - xhat * mean_gx) * inv_std;
+        i = i + 256u;
+    }
+}
+)wgsl";
+
+inline constexpr const char* kLayerNormBwdDwDb = R"wgsl(
+struct Params {
+    rows: u32,
+    cols: u32,
+    has_weight: u32,
+    has_bias: u32,
+    accumulate: u32,
+    eps: f32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> dy: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dw: array<f32>;
+@group(0) @binding(4) var<storage, read_write> db: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let stride = num_wg.x * 256u;
+    var k = gid.x;
+    while (k < params.cols) {
+        var acc_w: f32 = 0.0;
+        var acc_b: f32 = 0.0;
+        for (var r: u32 = 0u; r < params.rows; r = r + 1u) {
+            let base = r * params.cols;
+            var mean: f32 = 0.0;
+            for (var j: u32 = 0u; j < params.cols; j = j + 1u) { mean = mean + x[base + j]; }
+            mean = mean / f32(params.cols);
+            var vsum: f32 = 0.0;
+            for (var j: u32 = 0u; j < params.cols; j = j + 1u) {
+                let d = x[base + j] - mean;
+                vsum = fma(d, d, vsum);
+            }
+            let inv_std = inverseSqrt(vsum / f32(params.cols) + params.eps);
+            let xhat = (x[base + k] - mean) * inv_std;
+            let g = dy[base + k];
+            acc_w = fma(g, xhat, acc_w);
+            acc_b = acc_b + g;
+        }
+        if (params.has_weight != 0u) {
+            dw[k] = select(acc_w, dw[k] + acc_w, params.accumulate != 0u);
+        }
+        if (params.has_bias != 0u) {
+            db[k] = select(acc_b, db[k] + acc_b, params.accumulate != 0u);
+        }
+        k = k + stride;
+    }
+}
+)wgsl";
+
+// Embedding Backward scatter-add (race-free per-channel loop over sequence tokens)
+inline constexpr const char* kEmbeddingBwd = R"wgsl(
+struct Params {
+    L: u32,
+    D: u32,
+    vocab_size: u32,
+    pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> tokens: array<i32>;
+@group(0) @binding(2) var<storage, read> dy: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dw: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let stride = num_wg.x * 256u;
+    var c = gid.x;
+    while (c < params.D) {
+        for (var t: u32 = 0u; t < params.L; t = t + 1u) {
+            let raw_tok = tokens[t];
+            if (raw_tok >= 0 && u32(raw_tok) < params.vocab_size) {
+                let idx = u32(raw_tok) * params.D + c;
+                dw[idx] = dw[idx] + dy[t * params.D + c];
+            }
+        }
+        c = c + stride;
+    }
+}
+)wgsl";
+
+// Causal / Bidir GQA Attention Backward - dQ (exact, zero atomics)
+inline constexpr const char* kAttentionBwdDq = R"wgsl(
+struct Params {
+    L: u32,
+    n_head: u32,
+    n_head_kv: u32,
+    head_dim: u32,
+    causal: u32,
+    scale: f32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> q: array<f32>;
+@group(0) @binding(2) var<storage, read> k: array<f32>;
+@group(0) @binding(3) var<storage, read> v: array<f32>;
+@group(0) @binding(4) var<storage, read> dout: array<f32>;
+@group(0) @binding(5) var<storage, read_write> dq: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let h = wg.x;
+    let t = wg.y;
+    let hd = params.head_dim;
+    let q_cols = params.n_head * hd;
+    let kv_cols = params.n_head_kv * hd;
+    let grp = max(1u, params.n_head / max(1u, params.n_head_kv));
+    let kvh = h / grp;
+    let q_base = t * q_cols + h * hd;
+    let k_end = select(params.L, t + 1u, params.causal != 0u);
+
+    // Pass 1: find max score and denom
+    var m_val: f32 = -1.0e30;
+    for (var j: u32 = 0u; j < k_end; j = j + 1u) {
+        let kb = j * kv_cols + kvh * hd;
+        var s: f32 = 0.0;
+        for (var d: u32 = 0u; d < hd; d = d + 1u) {
+            s = fma(q[q_base + d], k[kb + d], s);
+        }
+        m_val = max(m_val, s * params.scale);
+    }
+    var sum_e: f32 = 0.0;
+    var dt_val: f32 = 0.0;
+    for (var j: u32 = 0u; j < k_end; j = j + 1u) {
+        let kb = j * kv_cols + kvh * hd;
+        var s: f32 = 0.0;
+        var dv_dot: f32 = 0.0;
+        for (var d: u32 = 0u; d < hd; d = d + 1u) {
+            s = fma(q[q_base + d], k[kb + d], s);
+            dv_dot = fma(dout[q_base + d], v[kb + d], dv_dot);
+        }
+        let e = exp(s * params.scale - m_val);
+        sum_e = sum_e + e;
+        dt_val = fma(e, dv_dot, dt_val);
+    }
+    let inv_e = 1.0 / max(sum_e, 1.0e-30);
+    let D_i = dt_val * inv_e;
+
+    // Pass 2: accumulate dQ for dims owned by lid.x
+    var dim = lid.x;
+    while (dim < hd) {
+        var acc: f32 = 0.0;
+        for (var j: u32 = 0u; j < k_end; j = j + 1u) {
+            let kb = j * kv_cols + kvh * hd;
+            var s: f32 = 0.0;
+            var dv_dot: f32 = 0.0;
+            for (var d: u32 = 0u; d < hd; d = d + 1u) {
+                s = fma(q[q_base + d], k[kb + d], s);
+                dv_dot = fma(dout[q_base + d], v[kb + d], dv_dot);
+            }
+            let p = exp(s * params.scale - m_val) * inv_e;
+            let ds = p * (dv_dot - D_i) * params.scale;
+            acc = fma(ds, k[kb + dim], acc);
+        }
+        dq[q_base + dim] = acc;
+        dim = dim + 64u;
+    }
+}
+)wgsl";
+
+// Causal / Bidir GQA Attention Backward - dK & dV (exact, zero atomics)
+inline constexpr const char* kAttentionBwdDkv = R"wgsl(
+struct Params {
+    L: u32,
+    n_head: u32,
+    n_head_kv: u32,
+    head_dim: u32,
+    causal: u32,
+    scale: f32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> q: array<f32>;
+@group(0) @binding(2) var<storage, read> k: array<f32>;
+@group(0) @binding(3) var<storage, read> v: array<f32>;
+@group(0) @binding(4) var<storage, read> dout: array<f32>;
+@group(0) @binding(5) var<storage, read_write> dk: array<f32>;
+@group(0) @binding(6) var<storage, read_write> dv: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let kvh = wg.x;
+    let j = wg.y;
+    let hd = params.head_dim;
+    let q_cols = params.n_head * hd;
+    let kv_cols = params.n_head_kv * hd;
+    let grp = max(1u, params.n_head / max(1u, params.n_head_kv));
+    let kv_base = j * kv_cols + kvh * hd;
+    let t_start = select(0u, j, params.causal != 0u);
+
+    var dim = lid.x;
+    while (dim < hd) {
+        var acc_k: f32 = 0.0;
+        var acc_v: f32 = 0.0;
+        for (var g: u32 = 0u; g < grp; g = g + 1u) {
+            let h = kvh * grp + g;
+            if (h >= params.n_head) { continue; }
+            for (var t: u32 = t_start; t < params.L; t = t + 1u) {
+                let q_base = t * q_cols + h * hd;
+                let k_end = select(params.L, t + 1u, params.causal != 0u);
+                var m_val: f32 = -1.0e30;
+                for (var jj: u32 = 0u; jj < k_end; jj = jj + 1u) {
+                    let kb = jj * kv_cols + kvh * hd;
+                    var s: f32 = 0.0;
+                    for (var d: u32 = 0u; d < hd; d = d + 1u) {
+                        s = fma(q[q_base + d], k[kb + d], s);
+                    }
+                    m_val = max(m_val, s * params.scale);
+                }
+                var sum_e: f32 = 0.0;
+                var dt_val: f32 = 0.0;
+                var s_j: f32 = 0.0;
+                var dv_dot_j: f32 = 0.0;
+                for (var jj: u32 = 0u; jj < k_end; jj = jj + 1u) {
+                    let kb = jj * kv_cols + kvh * hd;
+                    var s: f32 = 0.0;
+                    var dv_dot: f32 = 0.0;
+                    for (var d: u32 = 0u; d < hd; d = d + 1u) {
+                        s = fma(q[q_base + d], k[kb + d], s);
+                        dv_dot = fma(dout[q_base + d], v[kb + d], dv_dot);
+                    }
+                    let e = exp(s * params.scale - m_val);
+                    sum_e = sum_e + e;
+                    dt_val = fma(e, dv_dot, dt_val);
+                    if (jj == j) {
+                        s_j = s * params.scale;
+                        dv_dot_j = dv_dot;
+                    }
+                }
+                let inv_e = 1.0 / max(sum_e, 1.0e-30);
+                let p_j = exp(s_j - m_val) * inv_e;
+                let D_i = dt_val * inv_e;
+                let ds_j = p_j * (dv_dot_j - D_i) * params.scale;
+                acc_v = fma(p_j, dout[q_base + dim], acc_v);
+                acc_k = fma(ds_j, q[q_base + dim], acc_k);
+            }
+        }
+        dk[kv_base + dim] = acc_k;
+        dv[kv_base + dim] = acc_v;
+        dim = dim + 64u;
+    }
+}
+)wgsl";
+
+// Partial L2 norm squared reduction for gradient clipping
+inline constexpr const char* kGradNormSq = R"wgsl(
+struct Params {
+    n: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> g: array<f32>;
+@group(0) @binding(2) var<storage, read_write> partial_out: array<f32>;
+
+var<workgroup> smem: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let stride = num_wg.x * 256u;
+    var i = wg.x * 256u + lid.x;
+    var acc: f32 = 0.0;
+    while (i < params.n) {
+        let v = g[i];
+        acc = fma(v, v, acc);
+        i = i + stride;
+    }
+    smem[lid.x] = acc;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (lid.x < s) { smem[lid.x] = smem[lid.x] + smem[lid.x + s]; }
+        workgroupBarrier();
+    }
+    if (lid.x == 0u) {
+        partial_out[wg.x] = smem[0];
+    }
+}
+)wgsl";
+
+// AdamW optimizer step on GPU (decoupled weight decay, bias correction bc1/bc2, grad_scale)
+inline constexpr const char* kAdamW = R"wgsl(
+struct Params {
+    n: u32,
+    pad0: u32,
+    lr: f32,
+    weight_decay: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    bc1: f32,
+    bc2: f32,
+    grad_scale: f32,
+    pad1: u32,
+    pad2: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> grad: array<f32>;
+@group(0) @binding(2) var<storage, read_write> w: array<f32>;
+@group(0) @binding(3) var<storage, read_write> m: array<f32>;
+@group(0) @binding(4) var<storage, read_write> v: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let stride = num_wg.x * 256u;
+    var i = gid.x;
+    while (i < params.n) {
+        let g = grad[i] * params.grad_scale;
+        let w_dec = w[i] * (1.0 - params.lr * params.weight_decay);
+        let mi = params.beta1 * m[i] + (1.0 - params.beta1) * g;
+        let vi = params.beta2 * v[i] + (1.0 - params.beta2) * g * g;
+        m[i] = mi;
+        v[i] = vi;
+        let mhat = mi / params.bc1;
+        let vhat = vi / params.bc2;
+        w[i] = w_dec - params.lr * mhat / (sqrt(vhat) + params.eps);
+        i = i + stride;
+    }
+}
+)wgsl";
+
+// SGD optimizer step on GPU (with optional momentum & weight decay)
+inline constexpr const char* kSgd = R"wgsl(
+struct Params {
+    n: u32,
+    use_momentum: u32,
+    lr: f32,
+    weight_decay: f32,
+    momentum: f32,
+    grad_scale: f32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> grad: array<f32>;
+@group(0) @binding(2) var<storage, read_write> w: array<f32>;
+@group(0) @binding(3) var<storage, read_write> vel: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let stride = num_wg.x * 256u;
+    var i = gid.x;
+    while (i < params.n) {
+        let g = grad[i] * params.grad_scale + params.weight_decay * w[i];
+        if (params.use_momentum != 0u) {
+            let v_new = params.momentum * vel[i] + g;
+            vel[i] = v_new;
+            w[i] = w[i] - params.lr * v_new;
+        } else {
+            w[i] = w[i] - params.lr * g;
+        }
+        i = i + stride;
+    }
+}
+)wgsl";
+
+} // namespace llmoo::wgpu_shaders
