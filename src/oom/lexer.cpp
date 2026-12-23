@@ -1,71 +1,72 @@
 #include "llmoo/oom/token.hpp"
 
 #include <cctype>
+#include <cstdio>
 #include <unordered_map>
 
 namespace llmoo::oom {
 
 const char* token_kind_name(TokenKind k) noexcept {
     switch (k) {
-        case TokenKind::Eof:        return "EOF";
-        case TokenKind::Invalid:    return "INVALID";
+        case TokenKind::Eof:        return "end of file";
+        case TokenKind::Invalid:    return "invalid token";
         case TokenKind::Ident:      return "identifier";
-        case TokenKind::IntLit:     return "integer";
-        case TokenKind::FloatLit:   return "float";
-        case TokenKind::StringLit:  return "string";
-        case TokenKind::KwFn:       return "fn";
-        case TokenKind::KwLet:      return "let";
-        case TokenKind::KwMut:      return "mut";
-        case TokenKind::KwFor:      return "for";
-        case TokenKind::KwIn:       return "in";
-        case TokenKind::KwIf:       return "if";
-        case TokenKind::KwElse:     return "else";
-        case TokenKind::KwReturn:   return "return";
-        case TokenKind::KwWeight:   return "weight";
-        case TokenKind::KwCache:    return "cache";
-        case TokenKind::KwLayer:    return "layer";
-        case TokenKind::KwPrefix:   return "prefix";
-        case TokenKind::KwOptional: return "optional";
-        case TokenKind::KwFallback: return "fallback";
-        case TokenKind::KwInit:     return "init";
-        case TokenKind::KwFrozen:   return "frozen";
-        case TokenKind::KwTrue:     return "true";
-        case TokenKind::KwFalse:    return "false";
-        case TokenKind::KwImport:   return "import";
-        case TokenKind::KwAs:       return "as";
-        case TokenKind::KwMapping:  return "mapping";
-        case TokenKind::At:         return "@";
-        case TokenKind::Pipe:       return ">>";
-        case TokenKind::Arrow:      return "->";
-        case TokenKind::DotDot:     return "..";
-        case TokenKind::Dot:        return ".";
-        case TokenKind::Comma:      return ",";
-        case TokenKind::Colon:      return ":";
-        case TokenKind::Semi:       return ";";
-        case TokenKind::Question:   return "?";
-        case TokenKind::LParen:     return "(";
-        case TokenKind::RParen:     return ")";
-        case TokenKind::LBrace:     return "{";
-        case TokenKind::RBrace:     return "}";
-        case TokenKind::LBracket:   return "[";
-        case TokenKind::RBracket:   return "]";
-        case TokenKind::Plus:       return "+";
-        case TokenKind::Minus:      return "-";
-        case TokenKind::Star:       return "*";
-        case TokenKind::Slash:      return "/";
-        case TokenKind::Percent:    return "%";
-        case TokenKind::Eq:         return "=";
-        case TokenKind::EqEq:       return "==";
-        case TokenKind::BangEq:     return "!=";
-        case TokenKind::Lt:         return "<";
-        case TokenKind::LtEq:       return "<=";
-        case TokenKind::Gt:         return ">";
-        case TokenKind::GtEq:       return ">=";
-        case TokenKind::AmpAmp:     return "&&";
-        case TokenKind::BarBar:     return "||";
-        case TokenKind::Bang:       return "!";
+        case TokenKind::IntLit:     return "integer literal";
+        case TokenKind::FloatLit:   return "float literal";
+        case TokenKind::StringLit:  return "string literal";
+        case TokenKind::KwFn:       return "'fn'";
+        case TokenKind::KwLet:      return "'let'";
+        case TokenKind::KwMut:      return "'mut'";
+        case TokenKind::KwFor:      return "'for'";
+        case TokenKind::KwIn:       return "'in'";
+        case TokenKind::KwIf:       return "'if'";
+        case TokenKind::KwElse:     return "'else'";
+        case TokenKind::KwReturn:   return "'return'";
+        case TokenKind::KwWeight:   return "'weight'";
+        case TokenKind::KwCache:    return "'cache'";
+        case TokenKind::KwLayer:    return "'layer'";
+        case TokenKind::KwPrefix:   return "'prefix'";
+        case TokenKind::KwOptional: return "'optional'";
+        case TokenKind::KwFallback: return "'fallback'";
+        case TokenKind::KwInit:     return "'init'";
+        case TokenKind::KwFrozen:   return "'frozen'";
+        case TokenKind::KwTrue:     return "'true'";
+        case TokenKind::KwFalse:    return "'false'";
+        case TokenKind::KwImport:   return "'import'";
+        case TokenKind::KwAs:       return "'as'";
+        case TokenKind::KwMapping:  return "'mapping'";
+        case TokenKind::At:         return "'@'";
+        case TokenKind::Pipe:       return "'>>'";
+        case TokenKind::Arrow:      return "'->'";
+        case TokenKind::DotDot:     return "'..'";
+        case TokenKind::Dot:        return "'.'";
+        case TokenKind::Comma:      return "','";
+        case TokenKind::Colon:      return "':'";
+        case TokenKind::Semi:       return "';'";
+        case TokenKind::Question:   return "'?'";
+        case TokenKind::LParen:     return "'('";
+        case TokenKind::RParen:     return "')'";
+        case TokenKind::LBrace:     return "'{'";
+        case TokenKind::RBrace:     return "'}'";
+        case TokenKind::LBracket:   return "'['";
+        case TokenKind::RBracket:   return "']'";
+        case TokenKind::Plus:       return "'+'";
+        case TokenKind::Minus:      return "'-'";
+        case TokenKind::Star:       return "'*'";
+        case TokenKind::Slash:      return "'/'";
+        case TokenKind::Percent:    return "'%'";
+        case TokenKind::Eq:         return "'='";
+        case TokenKind::EqEq:       return "'=='";
+        case TokenKind::BangEq:     return "'!='";
+        case TokenKind::Lt:         return "'<'";
+        case TokenKind::LtEq:       return "'<='";
+        case TokenKind::Gt:         return "'>'";
+        case TokenKind::GtEq:       return "'>='";
+        case TokenKind::AmpAmp:     return "'&&'";
+        case TokenKind::BarBar:     return "'||'";
+        case TokenKind::Bang:       return "'!'";
     }
-    return "UNKNOWN";
+    return "unknown token";
 }
 
 namespace {
@@ -165,7 +166,14 @@ std::vector<Token> tokenize(const std::string& source, std::vector<Diagnostic>& 
                 advance();
             }
             if (!closed) {
-                out_diags.push_back({Diagnostic::Severity::Error, {sl, sc, line, col}, "Unterminated block comment"});
+                out_diags.push_back({
+                    Diagnostic::Severity::Error,
+                    {sl, sc, sl, sc + 2},
+                    "Unterminated block comment: reached end of file before finding closing '*/'",
+                    "E001",
+                    "block comment starts here",
+                    "close the comment with '*/' or switch to '//' single-line comments"
+                });
                 break;
             }
             continue;
@@ -199,7 +207,14 @@ std::vector<Token> tokenize(const std::string& source, std::vector<Diagnostic>& 
                 }
             }
             if (!closed) {
-                out_diags.push_back({Diagnostic::Severity::Error, {sl, sc, line, col}, "Unterminated string literal"});
+                out_diags.push_back({
+                    Diagnostic::Severity::Error,
+                    {sl, sc, line, col},
+                    "Unterminated string literal: missing closing double quote '\"'",
+                    "E002",
+                    "string starts here but never closes",
+                    "add a closing '\"' at the end of the string literal"
+                });
             }
             tokens.push_back({TokenKind::StringLit, std::move(val), {sl, sc, line, col}});
             continue;
@@ -225,8 +240,20 @@ std::vector<Token> tokenize(const std::string& source, std::vector<Diagnostic>& 
                 if (i < n && (source[i] == '+' || source[i] == '-')) {
                     num.push_back(advance());
                 }
+                size_t exp_digits = 0;
                 while (i < n && std::isdigit(static_cast<unsigned char>(source[i]))) {
                     num.push_back(advance());
+                    ++exp_digits;
+                }
+                if (exp_digits == 0) {
+                    out_diags.push_back({
+                        Diagnostic::Severity::Error,
+                        {sl, sc, line, col},
+                        "Malformed float literal '" + num + "': missing exponent digits after 'e'/'E'",
+                        "E004",
+                        "incomplete scientific notation",
+                        "provide integer exponent digits, e.g. '1e-5' or '2.5e3'"
+                    });
                 }
             }
             tokens.push_back({is_float ? TokenKind::FloatLit : TokenKind::IntLit, std::move(num), {sl, sc, line, col}});
@@ -288,10 +315,34 @@ std::vector<Token> tokenize(const std::string& source, std::vector<Diagnostic>& 
             case '<': k1 = TokenKind::Lt;       break;
             case '>': k1 = TokenKind::Gt;       break;
             case '!': k1 = TokenKind::Bang;     break;
-            default:
-                out_diags.push_back({Diagnostic::Severity::Error, {sl, sc, line, col},
-                                     "Unexpected character '" + s1 + "'"});
+            default: {
+                std::string hint;
+                if (c == '#') {
+                    hint = ".oom uses '//' for line comments and '/* ... */' for block comments, not '#'";
+                } else if (c == '\'') {
+                    hint = ".oom string literals use double quotes '\"...\"', not single quotes";
+                } else if (c == '&') {
+                    hint = "use '&&' for logical AND";
+                } else if (c == '|') {
+                    hint = "use '||' for logical OR, or '>>' for tensor pipelines";
+                } else {
+                    hint = "remove this unexpected character or check for non-ASCII punctuation";
+                }
+                char hex_buf[16];
+                std::snprintf(hex_buf, sizeof(hex_buf), "0x%02X", static_cast<unsigned char>(c));
+                std::string shown = std::isprint(static_cast<unsigned char>(c))
+                                        ? ("'" + s1 + "'")
+                                        : (std::string("byte ") + hex_buf);
+                out_diags.push_back({
+                    Diagnostic::Severity::Error,
+                    {sl, sc, line, col},
+                    "Unexpected character " + shown + " in .oom source",
+                    "E003",
+                    "unrecognized character",
+                    std::move(hint)
+                });
                 break;
+            }
         }
         if (k1 != TokenKind::Invalid) {
             tokens.push_back({k1, std::move(s1), {sl, sc, line, col}});

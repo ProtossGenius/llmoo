@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace llmoo::oom {
@@ -130,6 +131,8 @@ struct Stmt {
     SourceSpan                     name_span;
     bool                           is_mut = false;
     std::optional<TensorTypeNode>  type_ann;
+    std::string                    scalar_type_ann;  // Optional non-tensor annotation (e.g. DatasetSpec, int, float)
+    SourceSpan                     scalar_type_span;
     std::vector<std::string>       tuple_names;
     std::vector<SourceSpan>        tuple_spans;
     ExprPtr                        expr;
@@ -170,6 +173,27 @@ struct ForwardFn {
     std::vector<StmtPtr>      body;
 };
 
+struct TrainParam {
+    std::string name;
+    SourceSpan  name_span;
+    bool        is_arch   = false;
+    bool        is_config = false;
+    std::string type_name;
+    SourceSpan  type_span;
+    SourceSpan  span;
+};
+
+struct TrainFn {
+    bool                    present         = false;
+    SourceSpan              name_span;
+    SourceSpan              span;
+    std::vector<TrainParam> params;
+    bool                    has_return_type = false;
+    std::string             return_type_name;
+    SourceSpan              return_type_span;
+    std::vector<StmtPtr>    body;
+};
+
 struct WeightMapEntry {
     std::string from;
     SourceSpan  from_span;
@@ -194,6 +218,7 @@ struct OomModule {
     std::vector<ImportDecl>  imports;
     ArchFn                   arch_fn;
     ForwardFn                forward_fn;
+    TrainFn                  train_fn;
 };
 
 // Parse `.oom` source code into AST with rich source spans & diagnostics
@@ -202,6 +227,19 @@ bool parse_oom(const std::string& source, OomModule& out_mod, std::vector<Diagno
 // Virtual `.oom` file registry (populated by embedded arch/*.oom & unit tests) and import resolver
 void register_virtual_oom_file(const std::string& virtual_path, std::string source);
 void unregister_virtual_oom_file(const std::string& virtual_path);
+
+// RAII thread-local virtual `.oom` file overlay (used by OomLspSession / Browser VFS without global pollution)
+class ScopedVirtualOomOverlay {
+public:
+    explicit ScopedVirtualOomOverlay(const std::unordered_map<std::string, std::string>* files);
+    ~ScopedVirtualOomOverlay();
+    ScopedVirtualOomOverlay(const ScopedVirtualOomOverlay&) = delete;
+    ScopedVirtualOomOverlay& operator=(const ScopedVirtualOomOverlay&) = delete;
+
+private:
+    const std::unordered_map<std::string, std::string>* prev_ = nullptr;
+};
+
 bool resolve_oom_import(const std::string& import_path,
                         const std::string& base_dir,
                         std::string&       out_source,
