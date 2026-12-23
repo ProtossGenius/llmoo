@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>llmoo WebGPU Studio — Pure-Frontend .oom IDE &amp; GPU Trainer</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div id="studio-root" class="studio-root">
+    <!-- ======================== LEFT PANE: VFS + EDITOR + LSP ======================== -->
+    <section id="left-pane" class="pane left-pane" aria-label="代码与虚拟文件系统">
+      <header class="pane-header left-header">
+        <div class="header-left-group">
+          <button id="btn-toggle-vfs" class="icon-btn" title="折叠 / 展开虚拟文件系统 (VFS)" aria-expanded="true">
+            <span id="vfs-toggle-glyph">◀</span>
+            <span class="btn-label-sm">VFS</span>
+          </button>
+          <div class="brand-chip">
+            <span class="brand-dot"></span>
+            <span class="brand-name">llmoo</span>
+            <span class="brand-sub">WebGPU Studio</span>
+          </div>
+          <span class="header-sep">/</span>
+          <span id="active-file-path" class="active-file-path" title="当前打开文件">arch/mnist_mlp.oom</span>
+          <span id="active-file-lock" class="badge badge-lock hidden">🔒 只读</span>
+        </div>
+        <div class="header-right-group">
+          <span id="lsp-status-badge" class="badge badge-ok" title="WASM oom-lsp 实时类型检查状态">LSP 就绪</span>
+          <span id="train-fn-badge" class="badge badge-train" title="检测脚本是否包含 fn train">fn train ✓</span>
+          <button id="btn-format-oom" class="ghost-btn" title="使用 WASM oom-lsp 格式化代码">格式化</button>
+        </div>
+      </header>
+
+      <div class="left-body">
+        <!-- Collapsible VFS Sidebar -->
+        <aside id="vfs-sidebar" class="vfs-sidebar" aria-label="虚拟文件系统">
+          <div class="vfs-toolbar">
+            <button id="btn-new-file" class="vfs-btn" title="新建 .oom 文件">+ 新建</button>
+            <button id="btn-upload-file" class="vfs-btn" title="上传 .oom / 数据集 / 模型权重">↑ 上传</button>
+            <button id="btn-reset-vfs" class="vfs-btn" title="重置内置默认文件">↺ 重置</button>
+            <input id="vfs-upload-input" type="file" multiple class="hidden" />
+          </div>
+          <div id="vfs-drop-hint" class="vfs-drop-hint hidden">松开鼠标上传文件至 VFS</div>
+          <div id="vfs-tree" class="vfs-tree" role="tree"></div>
+          <div class="vfs-footer">
+            <span id="vfs-summary">0 files</span>
+            <span class="vfs-hint-muted">拖放文件可上传</span>
+          </div>
+        </aside>
+
+        <!-- Main Editor / Markdown / Binary Viewer + Diagnostics Panel -->
+        <div id="editor-stage" class="editor-stage">
+          <!-- Code Editor (with line numbers, .oom syntax highlighting, inlay hints, hover & completion) -->
+          <div id="code-editor-wrap" class="code-editor-wrap">
+            <div class="editor-scroll-frame">
+              <div id="editor-gutter" class="editor-gutter" aria-hidden="true"></div>
+              <div class="editor-surface">
+                <pre id="editor-highlight" class="editor-highlight" aria-hidden="true"></pre>
+                <textarea
+                  id="code-editor"
+                  class="code-editor"
+                  spellcheck="false"
+                  autocomplete="off"
+                  autocorrect="off"
+                  autocapitalize="off"
+                  aria-label=".oom 代码编辑器"
+                ></textarea>
+              </div>
+            </div>
+            <!-- LSP Hover Tooltip -->
+            <div id="lsp-hover-popup" class="lsp-popup lsp-hover hidden" role="tooltip"></div>
+            <!-- LSP Autocomplete Menu -->
+            <div id="lsp-completion-popup" class="lsp-popup lsp-completion hidden" role="listbox"></div>
+          </div>
+
+          <!-- Built-in Markdown Viewer for immutable README.md & OOM-AGENT.md -->
+          <div id="markdown-viewer" class="markdown-viewer hidden" aria-label="内置只读文档视图">
+            <div class="readonly-doc-banner">
+              <span class="lock-icon">🔒</span>
+              <span id="readonly-doc-title">只读文档</span>
+              <span class="readonly-doc-note">内置核心文档受保护，不可修改、重命名或删除</span>
+            </div>
+            <article id="markdown-content" class="markdown-content"></article>
+          </div>
+
+          <!-- Binary Asset Inspector (for .bin, .gguf, .safetensors, IDX files) -->
+          <div id="binary-viewer" class="binary-viewer hidden" aria-label="二进制资产详情">
+            <div class="binary-card">
+              <div class="binary-card-head">
+                <span class="binary-icon">📦</span>
+                <div>
+                  <h3 id="binary-file-name">model.bin</h3>
+                  <p id="binary-file-meta">Binary asset</p>
+                </div>
+              </div>
+              <pre id="binary-hex-preview" class="binary-hex-preview"></pre>
+              <div id="binary-actions" class="binary-actions"></div>
+            </div>
+          </div>
+
+          <!-- Bottom LSP Diagnostics & Document Symbols Panel -->
+          <section id="diagnostics-panel" class="diagnostics-panel" aria-label="诊断与符号">
+            <div class="diag-header">
+              <div class="diag-tabs">
+                <button id="tab-diag" class="diag-tab active" data-tab="diagnostics">
+                  诊断输出 <span id="diag-count-badge" class="count-pill ok">0</span>
+                </button>
+                <button id="tab-symbols" class="diag-tab" data-tab="symbols">
+                  符号大纲 <span id="sym-count-badge" class="count-pill">0</span>
+                </button>
+              </div>
+              <span id="cursor-pos-label" class="cursor-pos-label">Ln 1, Col 1</span>
+            </div>
+            <div id="diag-content" class="diag-content">
+              <pre id="diag-human-pre" class="diag-human-pre diag-clean">✓ 0 errors · WASM oom-lsp 静态类型与符号形状检查通过</pre>
+            </div>
+            <div id="symbols-content" class="symbols-content hidden"></div>
+          </section>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================== RIGHT PANE: RUN BAR + OUTPUT + INPUT ======================== -->
+    <section id="right-pane" class="pane right-pane" aria-label="运行、输出与计算面板">
+      <!-- Top Run Bar -->
+      <header id="run-bar" class="run-bar" aria-label="运行栏">
+        <div class="run-bar-row">
+          <div id="wgpu-badge" class="wgpu-badge booting" title="WebGPU 后端适配器状态">
+            <span class="status-dot"></span>
+            <span id="wgpu-badge-text">正在初始化 WebGPU...</span>
+          </div>
+
+          <div class="run-controls">
+            <button id="btn-compile" class="btn btn-primary" title="编译当前 .oom 脚本">
+              <span>⚙ 编译</span>
+            </button>
+
+            <div class="control-group">
+              <select id="preset-select" class="select-ctrl" aria-label="模型预设与权重选择">
+                <option value="init_current">初始化当前 .oom</option>
+                <option value="load_llama2c">加载 stories260K.bin (llama2.c)</option>
+              </select>
+              <button id="btn-load-preset" class="btn btn-secondary" title="初始化空模型或从 VFS 加载权重">运行/加载</button>
+            </div>
+
+            <button id="btn-train" class="btn btn-train" title="使用当前 .oom 中的 fn train 在 WebGPU 上训练">
+              <span>▶ 训练</span>
+            </button>
+
+            <div class="control-group">
+              <select id="save-format-select" class="select-ctrl select-compact" aria-label="模型导出格式">
+                <option value="gguf">gguf</option>
+                <option value="safetensors">safetensors</option>
+                <option value="llama2c">llama2c</option>
+                <option value="llmoo">llmoo</option>
+              </select>
+              <button id="btn-export" class="btn btn-secondary" title="将当前模型权重导出并下载">⬇ 导出模型</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <!-- Upper Half: Output Area -->
+      <section id="output-area" class="output-area" aria-label="输出区域">
+        <div class="section-bar">
+          <div class="section-bar-left">
+            <span class="section-title">输出区域</span>
+            <span id="active-model-pill" class="model-pill">未加载模型</span>
+          </div>
+          <div class="section-bar-right">
+            <label for="output-type-select" class="ctrl-label">输出类型</label>
+            <select id="output-type-select" class="select-ctrl">
+              <option value="text">文本 / 训练日志 (Text)</option>
+              <option value="probs">分类概率 (Probabilities)</option>
+              <option value="json">张量 JSON (Tensor JSON)</option>
+              <option value="ir">编译图 IR (Compiled IR)</option>
+            </select>
+            <button id="btn-clear-output" class="ghost-btn" title="清空当前输出">清空</button>
+          </div>
+        </div>
+
+        <!-- Live Training Progress Strip -->
+        <div id="train-progress-strip" class="train-progress-strip hidden">
+          <div class="progress-meta">
+            <span id="train-progress-label">Epoch 0/0 · Step 0/0</span>
+            <span id="train-metrics-label" class="progress-metrics">loss=— acc=—</span>
+          </div>
+          <div class="progress-track">
+            <div id="train-progress-fill" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <div class="output-viewport">
+          <div id="output-view-text" class="output-view">
+            <pre id="output-text" class="output-pre">llmoo WebGPU Studio 准备就绪。
+• 左侧可浏览内置只读文档 (README.md / OOM-AGENT.md) 与编辑 .oom 架构脚本（实时 WASM oom-lsp 类型检查）。
+• 点击顶部「编译」查看优化后的融合 IR，点击「训练」在浏览器 WebGPU 上直接训练模型，或在下方输入区域点击右侧「计算」执行推理。</pre>
+          </div>
+          <div id="output-view-probs" class="output-view hidden">
+            <div id="output-probs" class="probs-container">
+              <div class="empty-placeholder">点击下方「计算」按钮后，将在此展示分类概率分布与预测结果。</div>
+            </div>
+          </div>
+          <div id="output-view-json" class="output-view hidden">
+            <pre id="output-json" class="output-pre">// 暂无张量 JSON 输出</pre>
+          </div>
+          <div id="output-view-ir" class="output-view hidden">
+            <pre id="output-ir" class="output-pre">// 点击「编译」后在此展示 llmoo 6-Pass 优化与融合执行计划 IR</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- Lower Half: Input Area + Right-Side 「计算」 Button -->
+      <section id="input-area" class="input-area" aria-label="输入区域">
+        <div class="section-bar">
+          <div class="section-bar-left">
+            <span class="section-title">输入区域</span>
+            <span id="input-hint-pill" class="hint-pill">MNIST 28×28 灰度像素 [0, 1]</span>
+          </div>
+          <div class="section-bar-right">
+            <label for="input-type-select" class="ctrl-label">输入类型</label>
+            <select id="input-type-select" class="select-ctrl">
+              <option value="mnist">MNIST 28×28 画板 / 样本</option>
+              <option value="prompt">文本 Prompt</option>
+              <option value="tensor">张量 JSON</option>
+              <option value="tokens">Token IDs</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="input-body">
+          <div class="input-controls">
+            <!-- Input Mode 1: MNIST 28x28 Canvas + Real Test Sample Loader -->
+            <div id="input-panel-mnist" class="input-panel mnist-panel">
+              <div class="mnist-canvas-frame">
+                <canvas id="mnist-canvas" width="28" height="28" aria-label="MNIST 28x28 手写数字画板"></canvas>
+              </div>
+              <div class="mnist-side-tools">
+                <div id="mnist-sample-info" class="sample-info-badge">画板就绪 · 可手绘或加载真实样本</div>
+                <div class="mnist-btn-stack">
+                  <button id="btn-load-mnist-sample" class="btn btn-accent-soft">加载真实 MNIST 测试样本</button>
+                  <button id="btn-clear-mnist" class="btn btn-secondary">清空画板</button>
+                </div>
+                <p class="mnist-caption">从 VFS <code>data/mnist/t10k-images-idx3-ubyte</code> 抽取真实 28×28 手写样本，或直接按住鼠标绘制数字，点击右侧「计算」在 WebGPU 上推理。</p>
+              </div>
+            </div>
+
+            <!-- Input Mode 2: Text Prompt -->
+            <div id="input-panel-prompt" class="input-panel prompt-panel hidden">
+              <textarea
+                id="prompt-input"
+                class="input-textarea"
+                placeholder="输入 Prompt 文本，例如：Once upon a time"
+              >Once upon a time</textarea>
+              <div class="prompt-params-row">
+                <label class="param-chip">
+                  <span>Max Tokens</span>
+                  <input id="prompt-max-tokens" type="number" min="1" max="256" value="48" />
+                </label>
+                <label class="param-chip">
+                  <span>Temperature</span>
+                  <input id="prompt-temp" type="number" min="0" max="2" step="0.1" value="0.0" />
+                </label>
+              </div>
+            </div>
+
+            <!-- Input Mode 3: Tensor JSON -->
+            <div id="input-panel-tensor" class="input-panel tensor-panel hidden">
+              <textarea
+                id="tensor-input"
+                class="input-textarea mono"
+                placeholder="输入 JSON 浮点数组，例如 [0.0, 0.25, 0.8, ...]"
+              ></textarea>
+            </div>
+
+            <!-- Input Mode 4: Token IDs -->
+            <div id="input-panel-tokens" class="input-panel tokens-panel hidden">
+              <textarea
+                id="tokens-input"
+                class="input-textarea mono"
+                placeholder="输入整数 Token IDs，例如 [1, 9038, 2501, 263, 931]"
+              >[1, 275, 408, 300, 128]</textarea>
+              <div class="prompt-params-row">
+                <label class="param-chip">
+                  <span>Max Tokens</span>
+                  <input id="tokens-max-tokens" type="number" min="1" max="256" value="24" />
+                </label>
+                <label class="param-chip">
+                  <span>Temperature</span>
+                  <input id="tokens-temp" type="number" min="0" max="2" step="0.1" value="0.0" />
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- RIGHT-SIDE COMPUTE BUTTON -->
+          <div class="input-compute-col">
+            <button id="btn-compute" class="btn-compute" title="在 WebGPU 上执行当前输入推理计算">
+              <span class="compute-icon">⚡</span>
+              <span class="compute-zh">计算</span>
+              <span class="compute-en">Compute</span>
+            </button>
+          </div>
+        </div>
+      </section>
+    </section>
+  </div>
+
+  <!-- Confirmation Modal: Mid-Training Compile Interrupt -->
+  <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <span class="modal-warn-icon">⚠️</span>
+        <h3 id="confirm-modal-title">中断训练并重新编译？</h3>
+      </div>
+      <p id="confirm-modal-msg" class="modal-message">当前正在训练中，重新编译将中断训练并重置当前输出，是否继续？</p>
+      <div class="modal-actions">
+        <button id="modal-cancel-btn" class="btn btn-secondary">取消</button>
+        <button id="modal-confirm-btn" class="btn btn-danger">确认中断并编译</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- New File Modal -->
+  <div id="new-file-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="new-file-modal-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <span class="modal-info-icon">📄</span>
+        <h3 id="new-file-modal-title">新建 .oom 脚本</h3>
+      </div>
+      <label class="modal-field-label" for="new-file-name-input">虚拟文件路径（例如 <code>arch/custom_mlp.oom</code>）</label>
+      <input id="new-file-name-input" class="modal-input" type="text" value="arch/custom_mlp.oom" autocomplete="off" />
+      <div class="modal-actions">
+        <button id="new-file-cancel-btn" class="btn btn-secondary">取消</button>
+        <button id="new-file-create-btn" class="btn btn-primary">创建</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="./app.min.js"></script>
+</body>
+</html>

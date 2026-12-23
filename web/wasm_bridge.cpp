@@ -1,0 +1,1397 @@
+#include "llmoo/data/dataset_registry.hpp"
+#include "llmoo/io/model_io.hpp"
+#include "llmoo/ir/pass.hpp"
+#include "llmoo/ir/registry.hpp"
+#include "llmoo/llmoo.hpp"
+#include "llmoo/oom/ast.hpp"
+#include "llmoo/oom/compiler.hpp"
+#include "llmoo/oom/lsp_session.hpp"
+#include "llmoo/oom/typechecker.hpp"
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#else
+#define EMSCRIPTEN_KEEPALIVE
+#endif
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <iomanip>
+#include <memory>
+#include <numeric>
+#include <random>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+using json = nlohmann::json;
+
+// ============================================================================
+// Global Browser Studio State (Single-Threaded Dedicated Web Worker)
+// ============================================================================
+
+struct TrainSession {
+    bool                           active           = false;
+    llmoo::oom::CompiledTrainSpec  spec;
+    llmoo::data::LoadedDataset     ds;
+    llmoo::TrainConfig             tcfg;
+    std::vector<int>               indices;
+    std::mt19937_64                rng{42};
+    int                            cur_epoch        = 1;
+    int                            total_epochs     = 1;
+    int                            step_in_epoch    = 0;
+    int                            steps_per_epoch  = 0;
+    int                            global_step      = 0;
+    int                            total_steps      = 0;
+    int                            batch_size       = 64;
+    double                         epoch_loss_sum   = 0.0;
+    int                            epoch_correct    = 0;
+    int                            epoch_total      = 0;
+    std::chrono::steady_clock::time_point epoch_t0;
+};
+
+struct ActiveModelMeta {
+    bool        ready      = false;
+    std::string arch;
+    std::string oom_path;
+    std::string oom_source;
+    std::string input_mode = "tensor"; // "tensor" | "tokens"
+    int         in_dim     = 0;
+    int         out_dim    = 0;
+    uint64_t    param_count = 0;
+    std::string ir_text;
+};
+
+std::unique_ptr<llmoo::Model>                   g_model;
+bool                                            g_wgpu_ready = false;
+llmoo::oom::OomLspSession                       g_lsp;
+std::unordered_map<std::string, std::vector<uint8_t>> g_vfs_bytes;
+std::unordered_map<std::string, std::string>    g_vfs_text;
+std::unordered_set<std::string>                 g_locked_paths = {"README.md", "OOM-AGENT.md"};
+ActiveModelMeta                                 g_meta;
+TrainSession                                    g_train;
+std::vector<uint8_t>                            g_export_buf;
+std::string                                     g_result_json;
+
+const char* ret_json(const json& j) {
+    g_result_json = j.dump();
+    return g_result_json.c_str();
+}
+
+std::string norm_vpath(std::string p) {
+    for (char& c : p) {
+        if (c == '\\') c = '/';
+    }
+    if (p.rfind("vfs:///", 0) == 0) p.erase(0, 7);
+    else if (p.rfind("vfs://", 0) == 0) p.erase(0, 6);
+    else if (p.rfind("file:///", 0) == 0) p.erase(0, 8);
+    else if (p.rfind("file://", 0) == 0) p.erase(0, 7);
+    while (p.rfind("./", 0) == 0) p.erase(0, 2);
+    while (!p.empty() && p.front() == '/') p.erase(0, 1);
+    return p;
+}
+
+std::string vpath_parent(const std::string& p) {
+    std::string n = norm_vpath(p);
+    auto pos = n.rfind('/');
+    return (pos == std::string::npos) ? "" : n.substr(0, pos);
+}
+
+std::string vpath_stem(const std::string& p) {
+    std::string n = norm_vpath(p);
+    auto slash = n.rfind('/');
+    std::string base = (slash == std::string::npos) ? n : n.substr(slash + 1);
+    auto dot = base.rfind('.');
+    return (dot == std::string::npos) ? base : base.substr(0, dot);
+}
+
+bool ends_with(const std::string& s, const std::string& suffix) {
+    return s.size() >= suffix.size() &&
+           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+bool is_text_like_path(const std::string& p) {
+    return ends_with(p, ".oom") || ends_with(p, ".md") || ends_with(p, ".txt") ||
+           ends_with(p, ".csv") || ends_with(p, ".jsonl") || ends_with(p, ".json");
+}
+
+void sync_lsp_virtual_path(const std::string& norm, const std::string& text) {
+    g_vfs_text[norm] = text;
+    g_lsp.set_virtual_file(norm, text);
+    // Also mirror `arch/<rel>` as `<rel>` so `import "blocks/swiglu_ffn.oom"` resolves from any base_dir
+    if (norm.rfind("arch/", 0) == 0) {
+        const std::string rel = norm.substr(5);
+        g_vfs_text[rel] = text;
+        g_lsp.set_virtual_file(rel, text);
+    }
+}
+
+void remove_lsp_virtual_path(const std::string& norm) {
+    g_vfs_text.erase(norm);
+    g_lsp.remove_virtual_file(norm);
+    if (norm.rfind("arch/", 0) == 0) {
+        const std::string rel = norm.substr(5);
+        g_vfs_text.erase(rel);
+        g_lsp.remove_virtual_file(rel);
+    }
+}
+
+bool vfs_read_bytes_any(const std::string& raw_path,
+                        const std::string& base_dir,
+                        std::vector<uint8_t>& out_bytes) {
+    const std::string n = norm_vpath(raw_path);
+    std::vector<std::string> cands;
+    cands.push_back(n);
+    if (!base_dir.empty()) {
+        std::filesystem::path joined = (std::filesystem::path(base_dir) / n).lexically_normal();
+        cands.push_back(norm_vpath(joined.string()));
+    }
+    if (n.rfind("data/", 0) != 0) cands.push_back("data/" + n);
+    if (n.rfind("models/", 0) != 0) cands.push_back("models/" + n);
+    if (n.rfind("arch/", 0) != 0) cands.push_back("arch/" + n);
+
+    for (const auto& c : cands) {
+        auto it = g_vfs_bytes.find(c);
+        if (it != g_vfs_bytes.end()) {
+            out_bytes = it->second;
+            return true;
+        }
+        auto tit = g_vfs_text.find(c);
+        if (tit != g_vfs_text.end()) {
+            out_bytes.assign(tit->second.begin(), tit->second.end());
+            return true;
+        }
+    }
+    return false;
+}
+
+llmoo::data::FileReadProvider make_vfs_reader(const std::string& base_dir) {
+    return [base_dir](const std::string& path, std::vector<uint8_t>& out_bytes) -> bool {
+        return vfs_read_bytes_any(path, base_dir, out_bytes);
+    };
+}
+
+const char* fused_kind_name(llmoo::FusedStepKind k) {
+    using K = llmoo::FusedStepKind;
+    switch (k) {
+        case K::SingleOp:            return "SingleOp";
+        case K::FusedQKV:            return "FusedQKV";
+        case K::FusedParallelLinear: return "FusedParallelLinear";
+        case K::FusedGateUpSwiGLU:   return "FusedGateUpSwiGLU";
+        case K::FusedGateUpGeGLU:    return "FusedGateUpGeGLU";
+        case K::FusedRopeCache:      return "FusedRopeCache";
+        case K::FusedResidualNorm:   return "FusedResidualNorm";
+        case K::FusedLinearResidual: return "FusedLinearResidual";
+    }
+    return "SingleOp";
+}
+
+std::string format_compiled_ir_text(const llmoo::CompiledIR&          compiled,
+                                    const std::vector<llmoo::ParamSpec>* params,
+                                    uint64_t                          param_count,
+                                    bool                              has_train_fn) {
+    std::ostringstream oss;
+    const double param_mb = static_cast<double>(param_count) * 4.0 / (1024.0 * 1024.0);
+    oss << "=== llmoo Compiled IR (" << compiled.ir.arch_name << ") ===\n";
+    oss << "Target: " << compiled.target_caps.target_name
+        << " | Params: " << param_count << " (" << std::fixed << std::setprecision(2) << param_mb << " MiB f32)"
+        << " | Raw Ops: " << compiled.ir.ops.size()
+        << " -> Exec Steps: " << compiled.exec_plan.size()
+        << " | fn train: " << (has_train_fn ? "YES" : "NO") << "\n";
+
+    oss << "Phys Activation Buffers: " << compiled.phys_buf_dims.size()
+        << " (" << compiled.total_phys_buf_elems_per_tok << " floats/tok)"
+        << " | Cache Memory: " << std::setprecision(2)
+        << (static_cast<double>(compiled.total_cache_bytes) / (1024.0 * 1024.0)) << " MiB"
+        << " | Prefill Slice Op: " << compiled.prefill_last_token_slice_op << "\n";
+
+    if (!compiled.caches.empty()) {
+        oss << "\n--- Resolved Caches (" << compiled.caches.size() << ") ---\n";
+        for (const auto& c : compiled.caches) {
+            oss << "  cache " << c.name
+                << " : " << llmoo::cache_mode_name(c.mode)
+                << "<" << llmoo::dtype_name(c.dtype) << ">"
+                << "[len=" << c.length << ", dim=" << c.feature_dim << "]"
+                << " layers=" << c.n_layers
+                << " (" << (c.total_bytes / 1024) << " KiB)\n";
+        }
+    }
+
+    if (params && !params->empty()) {
+        oss << "\n--- Weights (" << params->size() << ") ---\n";
+        const size_t limit = std::min<size_t>(params->size(), 24);
+        for (size_t i = 0; i < limit; ++i) {
+            const auto& p = (*params)[i];
+            oss << "  [" << std::setw(2) << i << "] " << p.name << " : " << llmoo::dtype_name(p.dtype) << "[";
+            for (size_t d = 0; d < p.shape.size(); ++d) {
+                if (d > 0) oss << ", ";
+                oss << p.shape[d];
+            }
+            oss << "]" << (p.trainable ? "" : " (frozen)") << "\n";
+        }
+        if (params->size() > limit) {
+            oss << "  ... (+" << (params->size() - limit) << " more weights)\n";
+        }
+    }
+
+    oss << "\n--- Execution Plan (" << compiled.exec_plan.size() << " steps) ---\n";
+    const size_t max_steps = std::min<size_t>(compiled.exec_plan.size(), 96);
+    for (size_t s = 0; s < max_steps; ++s) {
+        const auto& step = compiled.exec_plan[s];
+        oss << "  #" << std::setw(3) << s << " " << std::left << std::setw(20) << fused_kind_name(step.kind) << std::right;
+        if (step.op_begin >= 0 && static_cast<size_t>(step.op_begin) < compiled.ir.ops.size()) {
+            const auto& op = compiled.ir.ops[static_cast<size_t>(step.op_begin)];
+            oss << " ";
+            if (op.layer_idx >= 0) oss << "[L" << op.layer_idx << "] ";
+            if (step.kind == llmoo::FusedStepKind::SingleOp) {
+                oss << llmoo::op_type_name(op.op);
+                if (!op.weight.empty()) oss << "(" << op.weight << ")";
+                if (!op.bias.empty()) oss << " + " << op.bias;
+            } else {
+                oss << "ops[" << step.op_begin << ".." << step.op_end << "): ";
+                for (int k = step.op_begin; k < step.op_end && static_cast<size_t>(k) < compiled.ir.ops.size(); ++k) {
+                    if (k > step.op_begin) oss << " + ";
+                    oss << llmoo::op_type_name(compiled.ir.ops[static_cast<size_t>(k)].op);
+                }
+            }
+            if (static_cast<size_t>(step.op_begin) < compiled.op_shapes.size()) {
+                const auto& sh0 = compiled.op_shapes[static_cast<size_t>(step.op_begin)];
+                const int end_idx = std::max(step.op_begin, step.op_end - 1);
+                const auto& sh1 = compiled.op_shapes[static_cast<size_t>(
+                    std::min<size_t>(static_cast<size_t>(end_idx), compiled.op_shapes.size() - 1))];
+                oss << "   (" << sh0.in0_dim << " -> " << sh1.out_dim << ")";
+            }
+        }
+        oss << "\n";
+    }
+    if (compiled.exec_plan.size() > max_steps) {
+        oss << "  ... (+" << (compiled.exec_plan.size() - max_steps) << " more steps)\n";
+    }
+    return oss.str();
+}
+
+json diag_to_json(const llmoo::oom::Diagnostic& d) {
+    return {
+        {"line",     d.span.line},
+        {"col",      d.span.col},
+        {"end_line", d.span.end_line},
+        {"end_col",  d.span.end_col},
+        {"severity", static_cast<int>(d.severity)},
+        {"code",     d.code},
+        {"message",  d.message},
+        {"detail",   d.detail},
+        {"hint",     d.hint},
+    };
+}
+
+json train_spec_to_json(const llmoo::oom::CompiledTrainSpec& sp) {
+    json attrs = json::object();
+    for (const auto& [k, v] : sp.dataset_attrs) {
+        if (auto* s = std::get_if<std::string>(&v)) attrs[k] = *s;
+        else if (auto* i = std::get_if<int64_t>(&v)) attrs[k] = *i;
+        else if (auto* d = std::get_if<double>(&v)) attrs[k] = *d;
+        else if (auto* b = std::get_if<bool>(&v)) attrs[k] = *b;
+        else if (auto* sl = std::get_if<std::vector<std::string>>(&v)) attrs[k] = *sl;
+    }
+    return {
+        {"present",           sp.present},
+        {"dataset_format",    sp.dataset_format},
+        {"dataset_attrs",     attrs},
+        {"optimizer_type",    sp.optimizer_type},
+        {"lr",                sp.lr},
+        {"weight_decay",      sp.weight_decay},
+        {"beta1",             sp.beta1},
+        {"beta2",             sp.beta2},
+        {"grad_clip",         sp.grad_clip},
+        {"lr_schedule",       sp.lr_schedule},
+        {"warmup_steps",      sp.warmup_steps},
+        {"loss_type",         sp.loss_type},
+        {"epochs",            sp.epochs},
+        {"batch_size",        sp.batch_size},
+        {"seed",              sp.seed},
+        {"log_every",         sp.log_every},
+        {"log_format",        sp.log_format},
+        {"metrics",           sp.metrics},
+        {"checkpoint_path",   sp.checkpoint_path},
+        {"checkpoint_format", sp.checkpoint_format},
+        {"save_best",         sp.save_best},
+    };
+}
+
+void detect_io_from_compiled(const llmoo::CompiledIR& compiled,
+                             const llmoo::ModelConfig& cfg,
+                             std::string& out_mode,
+                             int& out_in_dim,
+                             int& out_out_dim) {
+    bool has_emb = false;
+    for (const auto& op : compiled.ir.ops) {
+        if (op.op == llmoo::OpType::EMBEDDING) {
+            has_emb = true;
+            break;
+        }
+    }
+    out_mode = has_emb ? "tokens" : "tensor";
+    out_in_dim = 0;
+    out_out_dim = 0;
+    if (!compiled.op_shapes.empty()) {
+        out_in_dim  = compiled.op_shapes.front().in0_dim;
+        out_out_dim = compiled.op_shapes.back().out_dim;
+    }
+    if (out_in_dim <= 0)  out_in_dim  = cfg.get_int("in_dim", 0);
+    if (out_out_dim <= 0) out_out_dim = cfg.get_any_or<int>({"out_dim", "n_cls", "n_vocab"}, 0);
+}
+
+uint64_t count_weight_params(const llmoo::TensorShapeMap& shapes) {
+    uint64_t total = 0;
+    for (const auto& [_, sh] : shapes) {
+        total += static_cast<uint64_t>(std::max<int64_t>(0, sh.numel()));
+    }
+    return total;
+}
+
+uint64_t count_param_specs(const std::vector<llmoo::ParamSpec>& params) {
+    uint64_t total = 0;
+    for (const auto& p : params) {
+        int64_t n = 1;
+        for (int64_t d : p.shape) n *= std::max<int64_t>(1, d);
+        total += static_cast<uint64_t>(n);
+    }
+    return total;
+}
+
+bool parse_cfg_json_into(const char* cfg_json, llmoo::ModelConfig& cfg, std::string& err) {
+    if (!cfg_json || cfg_json[0] == '\0') return true;
+    try {
+        json j = json::parse(cfg_json);
+        if (j.is_object()) {
+            cfg.merge_json(j, true);
+        }
+        return true;
+    } catch (const std::exception& ex) {
+        err = std::string("Invalid config JSON: ") + ex.what();
+        return false;
+    }
+}
+
+bool ensure_wgpu_model(std::string& err) {
+    if (!g_model) {
+        g_model = std::make_unique<llmoo::Model>();
+    }
+    const std::string bname = g_model->backend_name();
+    g_wgpu_ready = (bname.find("unavailable") == std::string::npos);
+    if (!g_wgpu_ready) {
+        err = "WebGPU adapter/device unavailable in this browser context (" + bname + ")";
+        return false;
+    }
+    return true;
+}
+
+bool init_model_from_oom_internal(const std::string& path_norm,
+                                  const std::string& source,
+                                  const llmoo::ModelConfig& in_cfg,
+                                  uint32_t seed,
+                                  json& out_json) {
+    std::string err;
+    if (!ensure_wgpu_model(err)) {
+        out_json = {{"ok", false}, {"error", err}};
+        return false;
+    }
+
+    const std::string base_dir = vpath_parent(path_norm);
+    llmoo::oom::ScopedVirtualOomOverlay overlay(&g_vfs_text);
+
+    llmoo::oom::OomModule mod;
+    std::vector<llmoo::oom::Diagnostic> parse_diags;
+    if (!llmoo::oom::parse_oom(source, mod, parse_diags)) {
+        out_json = {
+            {"ok", false},
+            {"error", "Parse error in " + path_norm},
+            {"human_error", llmoo::oom::format_oom_diagnostics_human(source, parse_diags, path_norm)},
+        };
+        return false;
+    }
+    llmoo::oom::TypeCheckResult tc = llmoo::oom::typecheck_oom(mod, base_dir);
+    if (!tc.ok) {
+        out_json = {
+            {"ok", false},
+            {"error", "Typecheck error in " + path_norm},
+            {"human_error", llmoo::oom::format_oom_diagnostics_human(source, tc.diagnostics, path_norm)},
+        };
+        return false;
+    }
+
+    llmoo::ModelConfig cfg = in_cfg;
+    std::string arch_name = !mod.arch_names.empty() ? mod.arch_names.front() : vpath_stem(path_norm);
+    if (arch_name.empty()) arch_name = "custom_oom";
+    cfg.arch = arch_name;
+    cfg.set("arch", arch_name);
+    if (!cfg.has("n_ctx")) cfg.set("n_ctx", 256);
+
+    std::vector<llmoo::ParamSpec> params;
+    if (!llmoo::oom::extract_oom_param_specs(source, cfg, params, &err, base_dir)) {
+        out_json = {{"ok", false}, {"error", err}, {"human_error", err}};
+        return false;
+    }
+
+    const uint64_t total_params = count_param_specs(params);
+    const uint64_t f32_bytes    = total_params * 4ULL;
+    // Safety guard against accidentally allocating multi-GB LLM weights (e.g. Qwen3-4B) from scratch in browser WebGPU
+    constexpr uint64_t kMaxBrowserInitBytes = 512ULL * 1024ULL * 1024ULL;
+    if (f32_bytes > kMaxBrowserInitBytes) {
+        std::ostringstream msg;
+        msg << "Architecture '" << arch_name << "' declares " << total_params
+            << " parameters (" << std::fixed << std::setprecision(1)
+            << (static_cast<double>(f32_bytes) / (1024.0 * 1024.0))
+            << " MiB F32), exceeding the 512 MiB browser WebGPU scratch-init safety limit. "
+            << "Use Compile for static IR inspection, load a quantized weight file, or override smaller dimensions in config.";
+        out_json = {
+            {"ok", false},
+            {"error", msg.str()},
+            {"param_count", total_params},
+        };
+        return false;
+    }
+
+    // Register current live `.oom` source under a studio arch key (and its declared arch name)
+    const std::string reg_arch = arch_name;
+    llmoo::ArchRegistry::instance().register_oom_arch(reg_arch, source, base_dir);
+    cfg.arch = reg_arch;
+    cfg.set("arch", reg_arch);
+
+    if (!g_model->init_empty(cfg, static_cast<uint64_t>(seed))) {
+        out_json = {{"ok", false}, {"error", "Model::init_empty failed on WebGPU backend for arch '" + reg_arch + "'"}};
+        return false;
+    }
+
+    g_meta.ready       = true;
+    g_meta.arch        = reg_arch;
+    g_meta.oom_path    = path_norm;
+    g_meta.oom_source  = source;
+    g_meta.param_count = count_weight_params(g_model->weight_shapes());
+    detect_io_from_compiled(g_model->compiled_ir(), g_model->config(), g_meta.input_mode, g_meta.in_dim, g_meta.out_dim);
+    g_meta.ir_text = format_compiled_ir_text(g_model->compiled_ir(), &params, g_meta.param_count, mod.train_fn.present);
+
+    out_json = {
+        {"ok",           true},
+        {"arch",         g_meta.arch},
+        {"backend_name", g_model->backend_name()},
+        {"param_count",  g_meta.param_count},
+        {"input_mode",   g_meta.input_mode},
+        {"in_dim",       g_meta.in_dim},
+        {"out_dim",      g_meta.out_dim},
+        {"has_train_fn", mod.train_fn.present},
+        {"ir_text",      g_meta.ir_text},
+    };
+    return true;
+}
+
+float compute_scheduled_lr(const llmoo::oom::CompiledTrainSpec& spec, int step, int total_steps) {
+    const double base_lr = spec.lr;
+    if (total_steps <= 1) return static_cast<float>(base_lr);
+    if (spec.warmup_steps > 0 && step < spec.warmup_steps) {
+        return static_cast<float>(base_lr * static_cast<double>(step + 1) / static_cast<double>(spec.warmup_steps));
+    }
+    if (spec.lr_schedule == "cosine") {
+        const int eff_step  = std::max(0, step - spec.warmup_steps);
+        const int eff_total = std::max(1, total_steps - spec.warmup_steps);
+        const double progress = std::min(1.0, static_cast<double>(eff_step) / static_cast<double>(eff_total));
+        const double scale = 0.1 + 0.9 * 0.5 * (1.0 + std::cos(3.14159265358979323846 * progress));
+        return static_cast<float>(base_lr * scale);
+    }
+    if (spec.lr_schedule == "linear") {
+        const int eff_step  = std::max(0, step - spec.warmup_steps);
+        const int eff_total = std::max(1, total_steps - spec.warmup_steps);
+        const double progress = std::min(1.0, static_cast<double>(eff_step) / static_cast<double>(eff_total));
+        return static_cast<float>(base_lr * std::max(0.05, 1.0 - progress));
+    }
+    return static_cast<float>(base_lr);
+}
+
+} // namespace
+
+extern "C" {
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_init_webgpu() {
+    std::string err;
+    if (!ensure_wgpu_model(err)) {
+        return ret_json({
+            {"ok", false},
+            {"has_webgpu", false},
+            {"backend_name", g_model ? g_model->backend_name() : "WGPU(unavailable)"},
+            {"error", err},
+        });
+    }
+    const llmoo::HardwareSpec hw = g_model->hardware_spec();
+    return ret_json({
+        {"ok",           true},
+        {"has_webgpu",   true},
+        {"backend_name", g_model->backend_name()},
+        {"device_name",  hw.device_name},
+        {"vram_bytes",   hw.vram_bytes},
+        {"formats",      llmoo::data::DatasetLoaderRegistry::instance().list_formats()},
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+int llmoo_vfs_set_file(const char* path, const uint8_t* data, uint32_t size) {
+    if (!path || path[0] == '\0') return 0;
+    const std::string norm = norm_vpath(path);
+    if (norm.empty()) return 0;
+
+    // Immutable locked docs can only be populated once on initial boot
+    if (g_locked_paths.count(norm) && g_vfs_bytes.count(norm)) {
+        return 0;
+    }
+
+    std::vector<uint8_t> buf;
+    if (data && size > 0) {
+        buf.assign(data, data + size);
+    }
+    g_vfs_bytes[norm] = std::move(buf);
+
+    if (is_text_like_path(norm)) {
+        const auto& stored = g_vfs_bytes[norm];
+        std::string txt(reinterpret_cast<const char*>(stored.data()), stored.size());
+        sync_lsp_virtual_path(norm, txt);
+    }
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int llmoo_vfs_remove_file(const char* path) {
+    if (!path || path[0] == '\0') return 0;
+    const std::string norm = norm_vpath(path);
+    if (g_locked_paths.count(norm)) {
+        return 0; // Immutable built-in documentation cannot be removed
+    }
+    g_vfs_bytes.erase(norm);
+    remove_lsp_virtual_path(norm);
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_lsp_handle(const char* jsonrpc_str) {
+    if (!jsonrpc_str) {
+        return ret_json({{"ok", false}, {"error", "null message"}});
+    }
+    std::vector<std::string> notifs;
+    auto resp = g_lsp.handle_message(jsonrpc_str, notifs);
+
+    json j_resp = nullptr;
+    if (resp.has_value()) {
+        try { j_resp = json::parse(*resp); } catch (...) { j_resp = *resp; }
+    }
+    json j_notifs = json::array();
+    for (const auto& n : notifs) {
+        try { j_notifs.push_back(json::parse(n)); } catch (...) { j_notifs.push_back(n); }
+    }
+    return ret_json({
+        {"ok",            true},
+        {"response",      j_resp},
+        {"notifications", j_notifs},
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_lsp_analyze(const char* path, const char* source) {
+    const std::string norm = norm_vpath(path ? path : "<script.oom>");
+    const std::string src  = source ? std::string(source) : std::string();
+    const std::string uri  = "vfs:///" + norm;
+
+    // Keep VFS synced with live editor text
+    if (!g_locked_paths.count(norm) && ends_with(norm, ".oom")) {
+        g_vfs_bytes[norm].assign(src.begin(), src.end());
+        sync_lsp_virtual_path(norm, src);
+    }
+
+    auto res = g_lsp.analyze_document(uri, src);
+
+    json j_diags = json::array();
+    for (const auto& d : res.diagnostics) j_diags.push_back(diag_to_json(d));
+
+    json j_hints = json::array();
+    for (const auto& h : res.inlay_hints) {
+        j_hints.push_back({{"line", h.line}, {"col", h.col}, {"label", h.label}});
+    }
+
+    json j_syms = json::array();
+    for (const auto& s : res.symbols) {
+        j_syms.push_back({
+            {"name",      s.name},
+            {"container", s.container},
+            {"type",      s.type.to_string()},
+            {"line",      s.def_span.line},
+            {"col",       s.def_span.col},
+        });
+    }
+
+    return ret_json({
+        {"ok",                    res.ok},
+        {"has_train_fn",          res.has_train_fn},
+        {"diagnostics",           j_diags},
+        {"formatted_diagnostics", res.formatted_diagnostics},
+        {"inlay_hints",           j_hints},
+        {"symbols",               j_syms},
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_compile_oom(const char* path, const char* source, const char* cfg_json) {
+    const std::string norm     = norm_vpath(path ? path : "<script.oom>");
+    const std::string base_dir = vpath_parent(norm);
+    const std::string src      = source ? std::string(source) : std::string();
+
+    if (!g_locked_paths.count(norm) && ends_with(norm, ".oom")) {
+        g_vfs_bytes[norm].assign(src.begin(), src.end());
+        sync_lsp_virtual_path(norm, src);
+    }
+
+    llmoo::oom::ScopedVirtualOomOverlay overlay(&g_vfs_text);
+
+    llmoo::oom::OomModule mod;
+    std::vector<llmoo::oom::Diagnostic> parse_diags;
+    const bool parsed_ok = llmoo::oom::parse_oom(src, mod, parse_diags);
+    llmoo::oom::TypeCheckResult tc = llmoo::oom::typecheck_oom(mod, base_dir);
+
+    std::vector<llmoo::oom::Diagnostic> all_diags = parse_diags;
+    all_diags.insert(all_diags.end(), tc.diagnostics.begin(), tc.diagnostics.end());
+
+    json j_diags = json::array();
+    for (const auto& d : all_diags) j_diags.push_back(diag_to_json(d));
+
+    const std::string human_diag = llmoo::oom::format_oom_diagnostics_human(src, all_diags, norm);
+    if (!parsed_ok || !tc.ok) {
+        return ret_json({
+            {"ok",           false},
+            {"has_train_fn", mod.train_fn.present},
+            {"diagnostics",  j_diags},
+            {"human_error",  human_diag},
+        });
+    }
+
+    llmoo::ModelConfig cfg;
+    std::string cfg_err;
+    if (!parse_cfg_json_into(cfg_json, cfg, cfg_err)) {
+        return ret_json({
+            {"ok",           false},
+            {"has_train_fn", mod.train_fn.present},
+            {"diagnostics",  j_diags},
+            {"human_error",  cfg_err},
+        });
+    }
+
+    std::string arch_name = !mod.arch_names.empty() ? mod.arch_names.front() : vpath_stem(norm);
+    if (arch_name.empty()) arch_name = "custom_oom";
+    if (cfg.arch.empty()) {
+        cfg.arch = arch_name;
+        cfg.set("arch", arch_name);
+    }
+    if (!cfg.has("n_ctx")) cfg.set("n_ctx", 256);
+
+    std::vector<llmoo::ParamSpec> params;
+    std::string err;
+    if (!llmoo::oom::extract_oom_param_specs(src, cfg, params, &err, base_dir)) {
+        return ret_json({
+            {"ok",           false},
+            {"has_train_fn", mod.train_fn.present},
+            {"diagnostics",  j_diags},
+            {"human_error",  err},
+        });
+    }
+
+    llmoo::TensorShapeMap shapes;
+    for (const auto& p : params) {
+        shapes[p.name] = llmoo::TensorShape{p.shape, p.dtype, 0};
+    }
+
+    llmoo::ModelIR ir;
+    if (!llmoo::oom::compile_oom_to_ir(src, cfg, shapes, ir, &err, base_dir)) {
+        return ret_json({
+            {"ok",           false},
+            {"has_train_fn", mod.train_fn.present},
+            {"diagnostics",  j_diags},
+            {"human_error",  err},
+        });
+    }
+
+    llmoo::TargetCapabilities caps;
+    caps.target_name = g_model ? g_model->backend_name() : "WGPU(Browser)";
+    llmoo::CompiledIR compiled;
+    if (!llmoo::compile_ir(ir, cfg, shapes, caps, compiled, &err)) {
+        return ret_json({
+            {"ok",           false},
+            {"has_train_fn", mod.train_fn.present},
+            {"diagnostics",  j_diags},
+            {"human_error",  err},
+        });
+    }
+
+    llmoo::oom::CompiledTrainSpec train_spec;
+    if (mod.train_fn.present) {
+        std::string terr;
+        if (!llmoo::oom::extract_oom_train_spec(src, cfg, train_spec, &terr, base_dir)) {
+            return ret_json({
+                {"ok",           false},
+                {"has_train_fn", true},
+                {"diagnostics",  j_diags},
+                {"human_error",  terr},
+            });
+        }
+    }
+
+    const uint64_t param_count = count_param_specs(params);
+    std::string input_mode;
+    int in_dim = 0, out_dim = 0;
+    detect_io_from_compiled(compiled, cfg, input_mode, in_dim, out_dim);
+    const std::string ir_text = format_compiled_ir_text(compiled, &params, param_count, mod.train_fn.present);
+
+    return ret_json({
+        {"ok",               true},
+        {"arch",             arch_name},
+        {"ir_text",          ir_text},
+        {"param_count",      param_count},
+        {"op_count",         compiled.ir.ops.size()},
+        {"fused_step_count", compiled.exec_plan.size()},
+        {"has_train_fn",     mod.train_fn.present},
+        {"train_spec",       mod.train_fn.present ? train_spec_to_json(train_spec) : json(nullptr)},
+        {"input_mode",       input_mode},
+        {"in_dim",           in_dim},
+        {"out_dim",          out_dim},
+        {"diagnostics",      j_diags},
+        {"human_error",      human_diag}, // empty if no warnings, otherwise warning snippet
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_init_from_oom(const char* path, const char* source, const char* cfg_json, uint32_t seed) {
+    g_train.active = false;
+    const std::string norm = norm_vpath(path ? path : "<script.oom>");
+    const std::string src  = source ? std::string(source) : std::string();
+    if (!g_locked_paths.count(norm) && ends_with(norm, ".oom")) {
+        g_vfs_bytes[norm].assign(src.begin(), src.end());
+        sync_lsp_virtual_path(norm, src);
+    }
+
+    llmoo::ModelConfig cfg;
+    std::string cfg_err;
+    if (!parse_cfg_json_into(cfg_json, cfg, cfg_err)) {
+        return ret_json({{"ok", false}, {"error", cfg_err}});
+    }
+
+    json res;
+    init_model_from_oom_internal(norm, src, cfg, seed, res);
+    return ret_json(res);
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_load_model_from_vfs(const char* model_path,
+                                      const char* tok_path,
+                                      const char* oom_path,
+                                      int         max_ctx) {
+    g_train.active = false;
+    std::string err;
+    if (!ensure_wgpu_model(err)) {
+        return ret_json({{"ok", false}, {"error", err}});
+    }
+
+    const std::string m_norm = norm_vpath(model_path ? model_path : "");
+    std::vector<uint8_t> model_bytes;
+    if (!vfs_read_bytes_any(m_norm, "", model_bytes) || model_bytes.empty()) {
+        return ret_json({{"ok", false}, {"error", "Model file not found in VFS: " + m_norm}});
+    }
+
+    std::vector<uint8_t> tok_bytes;
+    std::string t_norm = norm_vpath(tok_path ? tok_path : "");
+    if (t_norm.empty() && ends_with(m_norm, ".bin")) {
+        const std::string dir = vpath_parent(m_norm);
+        t_norm = dir.empty() ? "tokenizer.bin" : (dir + "/tokenizer.bin");
+    }
+    if (!t_norm.empty()) {
+        (void)vfs_read_bytes_any(t_norm, "", tok_bytes);
+    }
+
+    std::string oom_src;
+    const std::string o_norm = norm_vpath(oom_path ? oom_path : "");
+    if (!o_norm.empty()) {
+        auto it = g_vfs_text.find(o_norm);
+        if (it != g_vfs_text.end()) {
+            oom_src = it->second;
+        } else {
+            std::vector<uint8_t> ob;
+            if (vfs_read_bytes_any(o_norm, "", ob)) {
+                oom_src.assign(reinterpret_cast<const char*>(ob.data()), ob.size());
+            }
+        }
+    }
+
+    const int ctx = (max_ctx > 0) ? max_ctx : 256;
+    llmoo::oom::ScopedVirtualOomOverlay overlay(&g_vfs_text);
+
+    const bool ok = g_model->init_from_memory(
+        model_bytes.data(),
+        model_bytes.size(),
+        oom_src,
+        ctx,
+        tok_bytes.empty() ? nullptr : tok_bytes.data(),
+        tok_bytes.size(),
+        m_norm);
+
+    if (!ok) {
+        return ret_json({
+            {"ok", false},
+            {"error", "Model::init_from_memory failed for '" + m_norm + "'"},
+        });
+    }
+
+    g_meta.ready       = true;
+    g_meta.arch        = g_model->config().arch;
+    g_meta.oom_path    = o_norm;
+    g_meta.oom_source  = oom_src;
+    g_meta.param_count = count_weight_params(g_model->weight_shapes());
+    detect_io_from_compiled(g_model->compiled_ir(), g_model->config(), g_meta.input_mode, g_meta.in_dim, g_meta.out_dim);
+    const bool has_train = !oom_src.empty() ? llmoo::oom::oom_has_train_fn(oom_src) : false;
+    g_meta.ir_text = format_compiled_ir_text(g_model->compiled_ir(), nullptr, g_meta.param_count, has_train);
+
+    return ret_json({
+        {"ok",           true},
+        {"arch",         g_meta.arch},
+        {"backend_name", g_model->backend_name()},
+        {"vocab_size",   g_model->vocab_size()},
+        {"param_count",  g_meta.param_count},
+        {"input_mode",   g_meta.input_mode},
+        {"in_dim",       g_meta.in_dim},
+        {"out_dim",      g_meta.out_dim},
+        {"model_path",   m_norm},
+        {"ir_text",      g_meta.ir_text},
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_export_model_bytes(const char* format_str) {
+    if (!g_model || !g_meta.ready) {
+        return ret_json({{"ok", false}, {"error", "No initialized or loaded model to export"}});
+    }
+    const std::string fstr = (format_str && format_str[0]) ? std::string(format_str) : "gguf";
+    llmoo::io::ModelFileFormat fmt = llmoo::io::parse_model_format(fstr);
+    if (fmt == llmoo::io::ModelFileFormat::Auto) fmt = llmoo::io::ModelFileFormat::GGUF;
+
+    g_export_buf.clear();
+    std::string err;
+    if (!g_model->save_to_memory(fmt, g_export_buf, &err)) {
+        return ret_json({{"ok", false}, {"error", err.empty() ? "Model::save_to_memory failed" : err}});
+    }
+
+    return ret_json({
+        {"ok",     true},
+        {"format", llmoo::io::model_format_name(fmt)},
+        {"ext",    llmoo::io::model_format_extension(fmt)},
+        {"arch",   g_meta.arch},
+        {"ptr",    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(g_export_buf.data()))},
+        {"size",   static_cast<uint32_t>(g_export_buf.size())},
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_start_training(const char* oom_path,
+                                 const char* source,
+                                 const char* cfg_json,
+                                 int         reuse_loaded_model) {
+    g_train = TrainSession{};
+    std::string err;
+    if (!ensure_wgpu_model(err)) {
+        return ret_json({{"ok", false}, {"error", err}});
+    }
+
+    const std::string norm     = norm_vpath(oom_path ? oom_path : "<script.oom>");
+    const std::string base_dir = vpath_parent(norm);
+    const std::string src      = source ? std::string(source) : std::string();
+
+    if (!g_locked_paths.count(norm) && ends_with(norm, ".oom")) {
+        g_vfs_bytes[norm].assign(src.begin(), src.end());
+        sync_lsp_virtual_path(norm, src);
+    }
+
+    llmoo::oom::ScopedVirtualOomOverlay overlay(&g_vfs_text);
+
+    llmoo::oom::OomModule mod;
+    std::vector<llmoo::oom::Diagnostic> parse_diags;
+    if (!llmoo::oom::parse_oom(src, mod, parse_diags)) {
+        return ret_json({
+            {"ok", false},
+            {"has_train_fn", false},
+            {"error", "Parse error in " + norm},
+            {"human_error", llmoo::oom::format_oom_diagnostics_human(src, parse_diags, norm)},
+        });
+    }
+    llmoo::oom::TypeCheckResult tc = llmoo::oom::typecheck_oom(mod, base_dir);
+    if (!tc.ok) {
+        return ret_json({
+            {"ok", false},
+            {"has_train_fn", mod.train_fn.present},
+            {"error", "Typecheck error in " + norm},
+            {"human_error", llmoo::oom::format_oom_diagnostics_human(src, tc.diagnostics, norm)},
+        });
+    }
+    if (!mod.train_fn.present) {
+        return ret_json({
+            {"ok", false},
+            {"has_train_fn", false},
+            {"error", "当前脚本 '" + norm + "' 未定义 fn train(a: Arch, cfg: Config) -> TrainSpec，仅支持推理编译。"},
+        });
+    }
+
+    llmoo::ModelConfig cfg;
+    if (!parse_cfg_json_into(cfg_json, cfg, err)) {
+        return ret_json({{"ok", false}, {"error", err}});
+    }
+
+    std::string arch_name = !mod.arch_names.empty() ? mod.arch_names.front() : vpath_stem(norm);
+    if (arch_name.empty()) arch_name = "custom_oom";
+
+    const bool can_reuse = (reuse_loaded_model != 0) && g_meta.ready && (g_meta.arch == arch_name);
+    if (can_reuse) {
+        cfg.merge_from(g_model->config(), /*overwrite=*/false);
+        cfg.arch = g_model->config().arch;
+    } else {
+        json init_res;
+        if (!init_model_from_oom_internal(norm, src, cfg, /*seed=*/42, init_res)) {
+            return ret_json(init_res);
+        }
+        cfg.merge_from(g_model->config(), /*overwrite=*/false);
+    }
+
+    if (!llmoo::oom::extract_oom_train_spec(src, cfg, g_train.spec, &err, base_dir)) {
+        return ret_json({{"ok", false}, {"has_train_fn", true}, {"error", err}, {"human_error", err}});
+    }
+
+    const llmoo::ByteBpeTokenizer* tok_ptr = (!g_model->tokenizer().empty()) ? &g_model->tokenizer() : nullptr;
+    auto reader = make_vfs_reader(base_dir);
+    if (!llmoo::data::DatasetLoaderRegistry::instance().load(g_train.spec, reader, tok_ptr, g_train.ds, &err)) {
+        return ret_json({{"ok", false}, {"has_train_fn", true}, {"error", "Dataset load failed: " + err}});
+    }
+
+    const int train_n = g_train.ds.train_sample_count();
+    if (train_n <= 0) {
+        return ret_json({{"ok", false}, {"error", "Loaded dataset has 0 training samples"}});
+    }
+
+    g_train.total_epochs = std::max(1, g_train.spec.epochs);
+    g_train.batch_size   = std::max(1, std::min(g_train.spec.batch_size, train_n));
+
+    if (g_train.ds.is_token_sequence) {
+        // Causal LM runs 1 sequence window per GPU train_step_tokens call
+        g_train.steps_per_epoch = std::max(1, train_n);
+    } else {
+        g_train.steps_per_epoch = std::max(1, train_n / g_train.batch_size);
+    }
+    g_train.total_steps = g_train.total_epochs * g_train.steps_per_epoch;
+
+    g_train.tcfg = llmoo::TrainConfig{};
+    g_train.tcfg.epochs       = g_train.total_epochs;
+    g_train.tcfg.batch_size   = g_train.batch_size;
+    g_train.tcfg.lr           = static_cast<float>(g_train.spec.lr);
+    g_train.tcfg.weight_decay = static_cast<float>(g_train.spec.weight_decay);
+    g_train.tcfg.beta1        = static_cast<float>(g_train.spec.beta1);
+    g_train.tcfg.beta2        = static_cast<float>(g_train.spec.beta2);
+    g_train.tcfg.optimizer    = (g_train.spec.optimizer_type == "sgd")
+                                    ? llmoo::OptimizerType::SGD
+                                    : llmoo::OptimizerType::AdamW;
+    g_train.tcfg.shuffle      = true;
+    g_train.tcfg.seed         = static_cast<uint64_t>(std::max(0, g_train.spec.seed));
+
+    g_train.indices.resize(static_cast<size_t>(train_n));
+    std::iota(g_train.indices.begin(), g_train.indices.end(), 0);
+    g_train.rng.seed(g_train.tcfg.seed);
+    std::shuffle(g_train.indices.begin(), g_train.indices.end(), g_train.rng);
+
+    g_train.cur_epoch      = 1;
+    g_train.step_in_epoch  = 0;
+    g_train.global_step    = 0;
+    g_train.epoch_loss_sum = 0.0;
+    g_train.epoch_correct  = 0;
+    g_train.epoch_total    = 0;
+    g_train.epoch_t0       = std::chrono::steady_clock::now();
+    g_train.active         = true;
+
+    return ret_json({
+        {"ok",                true},
+        {"arch",              g_meta.arch},
+        {"param_count",       g_meta.param_count},
+        {"reused_model",      can_reuse},
+        {"dataset_format",    g_train.spec.dataset_format},
+        {"train_samples",     train_n},
+        {"val_samples",       g_train.ds.val_sample_count()},
+        {"feature_dim",       g_train.ds.feature_dim},
+        {"num_classes",       g_train.ds.num_classes},
+        {"is_token_sequence", g_train.ds.is_token_sequence},
+        {"seq_len",           g_train.ds.seq_len},
+        {"epochs",            g_train.total_epochs},
+        {"batch_size",        g_train.batch_size},
+        {"steps_per_epoch",   g_train.steps_per_epoch},
+        {"total_steps",       g_train.total_steps},
+        {"optimizer",         g_train.spec.optimizer_type},
+        {"lr",                g_train.spec.lr},
+        {"loss_type",         g_train.spec.loss_type},
+        {"log_format",        g_train.spec.log_format},
+        {"ir_text",           g_meta.ir_text},
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_train_next_step() {
+    if (!g_train.active || !g_model) {
+        return ret_json({{"ok", true}, {"done", true}, {"stopped", true}});
+    }
+
+    const auto step_t0 = std::chrono::steady_clock::now();
+    const float cur_lr = compute_scheduled_lr(g_train.spec, g_train.global_step, g_train.total_steps);
+    g_train.tcfg.lr    = cur_lr;
+
+    llmoo::TrainMetrics step_m{};
+    bool step_ok = false;
+
+    if (g_train.ds.is_token_sequence) {
+        const int idx     = g_train.indices[static_cast<size_t>(g_train.step_in_epoch)];
+        const int seq_len = g_train.ds.seq_len;
+        const size_t base = static_cast<size_t>(idx) * static_cast<size_t>(seq_len);
+        std::vector<int32_t> tokens(static_cast<size_t>(seq_len));
+        std::vector<int32_t> targets(static_cast<size_t>(seq_len));
+        for (int t = 0; t < seq_len; ++t) {
+            tokens[static_cast<size_t>(t)]  = static_cast<int32_t>(g_train.ds.train_x[base + static_cast<size_t>(t)]);
+            targets[static_cast<size_t>(t)] = g_train.ds.train_y[base + static_cast<size_t>(t)];
+        }
+        step_ok = g_model->train_step_tokens(
+            tokens, targets, g_train.tcfg, step_m, static_cast<float>(g_train.spec.grad_clip));
+    } else {
+        const int bs   = g_train.batch_size;
+        const int fdim = g_train.ds.feature_dim;
+        std::vector<float>   batch_x(static_cast<size_t>(bs) * static_cast<size_t>(fdim));
+        std::vector<int32_t> batch_y(static_cast<size_t>(bs));
+        for (int i = 0; i < bs; ++i) {
+            const int idx    = g_train.indices[static_cast<size_t>(g_train.step_in_epoch * bs + i)];
+            const float* src = g_train.ds.train_x.data() + static_cast<size_t>(idx) * static_cast<size_t>(fdim);
+            std::copy(src, src + fdim, batch_x.data() + static_cast<size_t>(i) * static_cast<size_t>(fdim));
+            batch_y[static_cast<size_t>(i)] = g_train.ds.train_y[static_cast<size_t>(idx)];
+        }
+        if (g_train.spec.loss_type == "mse") {
+            std::vector<float> batch_tgt(static_cast<size_t>(bs));
+            for (int i = 0; i < bs; ++i) batch_tgt[static_cast<size_t>(i)] = static_cast<float>(batch_y[static_cast<size_t>(i)]);
+            step_ok = g_model->train_step_mse(
+                batch_x, batch_tgt, bs, g_train.tcfg, step_m, static_cast<float>(g_train.spec.grad_clip));
+        } else {
+            step_ok = g_model->train_step(batch_x, batch_y, bs, g_train.tcfg, step_m);
+        }
+    }
+
+    if (!step_ok) {
+        g_train.active = false;
+        return ret_json({{"ok", false}, {"done", true}, {"error", "WebGPU training step failed"}});
+    }
+
+    g_train.step_in_epoch  += 1;
+    g_train.global_step    += 1;
+    g_train.epoch_loss_sum += step_m.loss * std::max(1, step_m.total);
+    g_train.epoch_correct  += step_m.correct;
+    g_train.epoch_total    += std::max(1, step_m.total);
+
+    const int reported_epoch = g_train.cur_epoch;
+    const int reported_step  = g_train.step_in_epoch;
+    const bool is_epoch_end  = (g_train.step_in_epoch >= g_train.steps_per_epoch);
+
+    llmoo::TrainMetrics running_m{};
+    running_m.total    = g_train.epoch_total;
+    running_m.correct  = g_train.epoch_correct;
+    running_m.loss     = (g_train.epoch_total > 0) ? (g_train.epoch_loss_sum / g_train.epoch_total) : step_m.loss;
+    running_m.accuracy = (g_train.epoch_total > 0) ? (static_cast<double>(g_train.epoch_correct) / g_train.epoch_total) : step_m.accuracy;
+
+    bool has_val = false;
+    llmoo::TrainMetrics val_m{};
+    if (is_epoch_end && !g_train.ds.is_token_sequence && g_train.ds.val_sample_count() > 0) {
+        llmoo::DatasetView val_view{
+            g_train.ds.val_x.data(),
+            g_train.ds.val_y.data(),
+            g_train.ds.val_sample_count(),
+            g_train.ds.feature_dim,
+        };
+        if (g_model->evaluate(val_view, g_train.batch_size, val_m)) {
+            has_val = true;
+        }
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    const double elapsed_ms = is_epoch_end
+        ? std::chrono::duration<double, std::milli>(now - g_train.epoch_t0).count()
+        : std::chrono::duration<double, std::milli>(now - step_t0).count();
+
+    const std::string log_line = llmoo::data::format_train_log_line(
+        g_train.spec.log_format,
+        reported_epoch,
+        g_train.total_epochs,
+        reported_step,
+        g_train.steps_per_epoch,
+        is_epoch_end ? running_m : step_m,
+        has_val ? &val_m : nullptr,
+        cur_lr,
+        elapsed_ms);
+
+    const int log_every = std::max(1, g_train.spec.log_every);
+    const bool should_log = is_epoch_end || (reported_step == 1) || (reported_step % log_every == 0);
+
+    bool done = false;
+    if (is_epoch_end) {
+        if (g_train.cur_epoch >= g_train.total_epochs) {
+            done = true;
+            g_train.active = false;
+        } else {
+            g_train.cur_epoch     += 1;
+            g_train.step_in_epoch  = 0;
+            g_train.epoch_loss_sum = 0.0;
+            g_train.epoch_correct  = 0;
+            g_train.epoch_total    = 0;
+            g_train.epoch_t0       = std::chrono::steady_clock::now();
+            std::shuffle(g_train.indices.begin(), g_train.indices.end(), g_train.rng);
+        }
+    }
+
+    return ret_json({
+        {"ok",              true},
+        {"done",            done},
+        {"is_epoch_end",    is_epoch_end},
+        {"should_log",      should_log},
+        {"epoch",           reported_epoch},
+        {"epochs",          g_train.total_epochs},
+        {"step",            reported_step},
+        {"steps_per_epoch", g_train.steps_per_epoch},
+        {"global_step",     g_train.global_step},
+        {"total_steps",     g_train.total_steps},
+        {"loss",            is_epoch_end ? running_m.loss : step_m.loss},
+        {"acc",             is_epoch_end ? running_m.accuracy : step_m.accuracy},
+        {"val_loss",        has_val ? json(val_m.loss) : json(nullptr)},
+        {"val_acc",         has_val ? json(val_m.accuracy) : json(nullptr)},
+        {"val_correct",     has_val ? json(val_m.correct) : json(nullptr)},
+        {"val_total",       has_val ? json(val_m.total) : json(nullptr)},
+        {"lr",              cur_lr},
+        {"elapsed_ms",      elapsed_ms},
+        {"log_line",        log_line},
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_stop_training() {
+    g_train.active = false;
+    g_train.ds = llmoo::data::LoadedDataset{};
+    g_train.indices.clear();
+    return ret_json({{"ok", true}, {"stopped", true}});
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_compute_tensor(const float* data, int n_floats) {
+    if (!g_model || !g_meta.ready) {
+        return ret_json({{"ok", false}, {"error", "请先编译并初始化或加载模型，再点击「计算」。"}});
+    }
+    if (!data || n_floats <= 0) {
+        return ret_json({{"ok", false}, {"error", "Input tensor is empty"}});
+    }
+    const int in_dim = (g_meta.in_dim > 0) ? g_meta.in_dim : n_floats;
+    if (n_floats % in_dim != 0) {
+        return ret_json({
+            {"ok", false},
+            {"error", "Input float count (" + std::to_string(n_floats) +
+                      ") is not a multiple of model in_dim (" + std::to_string(in_dim) + ")"},
+        });
+    }
+    const int batch_size = n_floats / in_dim;
+    std::vector<float> inp(data, data + n_floats);
+    std::vector<float> logits;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!g_model->forward_batch(inp, batch_size, logits)) {
+        return ret_json({{"ok", false}, {"error", "WebGPU forward_batch failed"}});
+    }
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+
+    const int out_dim = (batch_size > 0) ? static_cast<int>(logits.size() / static_cast<size_t>(batch_size)) : 0;
+    std::vector<float> probs(logits.size(), 0.0f);
+    int predicted_class = -1;
+    float confidence    = 0.0f;
+
+    for (int b = 0; b < batch_size && out_dim > 0; ++b) {
+        const float* row = logits.data() + static_cast<size_t>(b) * static_cast<size_t>(out_dim);
+        float* prow      = probs.data()  + static_cast<size_t>(b) * static_cast<size_t>(out_dim);
+        float max_v = row[0];
+        int   best  = 0;
+        for (int c = 1; c < out_dim; ++c) {
+            if (row[c] > max_v) { max_v = row[c]; best = c; }
+        }
+        double sum_e = 0.0;
+        for (int c = 0; c < out_dim; ++c) {
+            prow[c] = static_cast<float>(std::exp(static_cast<double>(row[c] - max_v)));
+            sum_e  += static_cast<double>(prow[c]);
+        }
+        for (int c = 0; c < out_dim; ++c) {
+            prow[c] = (sum_e > 0.0) ? static_cast<float>(prow[c] / sum_e) : 0.0f;
+        }
+        if (b == 0) {
+            predicted_class = best;
+            confidence      = prow[best];
+        }
+    }
+
+    return ret_json({
+        {"ok",              true},
+        {"batch_size",      batch_size},
+        {"in_dim",          in_dim},
+        {"out_dim",         out_dim},
+        {"logits",          logits},
+        {"probs",           probs},
+        {"predicted_class", predicted_class},
+        {"confidence",      confidence},
+        {"elapsed_ms",      elapsed_ms},
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_compute_text(const char* prompt, int max_tokens, float temperature) {
+    if (!g_model || !g_meta.ready) {
+        return ret_json({{"ok", false}, {"error", "请先加载支持文本推理的模型（例如 stories260K.bin），再点击「计算」。"}});
+    }
+    if (g_meta.input_mode != "tokens") {
+        return ret_json({{"ok", false}, {"error", "当前模型 '" + g_meta.arch + "' 接收连续张量输入而非文本 Token，请切换输入类型或加载 stories260K.bin。"}});
+    }
+
+    const std::string p_str = prompt ? std::string(prompt) : std::string();
+    llmoo::GenerateOptions opts;
+    opts.max_new_tokens = std::max(1, std::min(max_tokens > 0 ? max_tokens : 64, 512));
+    opts.temperature    = std::max(0.0f, temperature);
+    opts.top_p          = 0.9f;
+    opts.seed           = 42;
+
+    std::string completion;
+    std::vector<int32_t> out_ids;
+    const auto stats = g_model->generate_stream(
+        llmoo::String(p_str),
+        opts,
+        [&](const std::string& delta, int32_t tid) -> bool {
+            completion += delta;
+            if (tid >= 0) out_ids.push_back(tid);
+            return true;
+        });
+
+    return ret_json({
+        {"ok",                true},
+        {"prompt",            p_str},
+        {"completion",        completion},
+        {"full_text",         p_str + completion},
+        {"token_ids",         out_ids},
+        {"prompt_tokens",     stats.prompt_tokens},
+        {"completion_tokens", stats.completion_tokens},
+        {"prefill_ms",        stats.prefill_ms},
+        {"decode_ms",         stats.decode_ms},
+        {"finish_reason",     stats.finish_reason},
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_compute_tokens(const int32_t* tokens, int n_tokens, int max_tokens, float temperature) {
+    if (!g_model || !g_meta.ready) {
+        return ret_json({{"ok", false}, {"error", "请先加载或初始化 Token 模型后再点击「计算」。"}});
+    }
+    if (g_meta.input_mode != "tokens") {
+        return ret_json({{"ok", false}, {"error", "当前模型 '" + g_meta.arch + "' 不接受 Token IDs 输入。"}});
+    }
+    if (!tokens || n_tokens <= 0) {
+        return ret_json({{"ok", false}, {"error", "Token IDs array is empty"}});
+    }
+
+    std::vector<int32_t> in_toks(tokens, tokens + n_tokens);
+    g_model->reset_caches();
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<float> logits;
+    if (!g_model->forward_tokens(in_toks, 0, logits)) {
+        return ret_json({{"ok", false}, {"error", "WebGPU forward_tokens failed"}});
+    }
+
+    const int n_gen = std::max(1, std::min(max_tokens > 0 ? max_tokens : 16, 256));
+    const int n_ctx = g_model->config().get_int("n_ctx", 256);
+    std::mt19937_64 rng(42);
+
+    auto pick_next = [&](const std::vector<float>& lg) -> int32_t {
+        if (lg.empty()) return 0;
+        if (temperature <= 1e-6f) {
+            return static_cast<int32_t>(std::max_element(lg.begin(), lg.end()) - lg.begin());
+        }
+        float max_v = *std::max_element(lg.begin(), lg.end());
+        std::vector<double> probs(lg.size());
+        double sum = 0.0;
+        for (size_t i = 0; i < lg.size(); ++i) {
+            probs[i] = std::exp(static_cast<double>(lg[i] - max_v) / static_cast<double>(temperature));
+            sum += probs[i];
+        }
+        std::uniform_real_distribution<double> u(0.0, sum);
+        double r = u(rng), acc = 0.0;
+        for (size_t i = 0; i < probs.size(); ++i) {
+            acc += probs[i];
+            if (acc >= r) return static_cast<int32_t>(i);
+        }
+        return static_cast<int32_t>(probs.size() - 1);
+    };
+
+    std::vector<int32_t> gen_toks;
+    std::string decoded;
+    int32_t next_id = pick_next(logits);
+    int n_past = n_tokens;
+
+    for (int step = 0; step < n_gen; ++step) {
+        if (g_model->is_stop_token(next_id)) break;
+        gen_toks.push_back(next_id);
+        if (!g_model->tokenizer().empty()) {
+            llmoo::String piece = g_model->decode_token(next_id);
+            decoded.append(piece.c_str(), piece.size());
+        }
+        if (step + 1 >= n_gen || n_past >= n_ctx) break;
+        std::vector<int32_t> cur = {next_id};
+        if (!g_model->forward_tokens(cur, n_past, logits)) break;
+        n_past += 1;
+        next_id = pick_next(logits);
+    }
+
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+
+    // Return top-10 logits of final step for inspection
+    std::vector<std::pair<float, int>> top;
+    top.reserve(logits.size());
+    for (size_t i = 0; i < logits.size(); ++i) top.emplace_back(logits[i], static_cast<int>(i));
+    const size_t k = std::min<size_t>(10, top.size());
+    std::partial_sort(top.begin(), top.begin() + static_cast<std::ptrdiff_t>(k), top.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+    json j_top = json::array();
+    for (size_t i = 0; i < k; ++i) {
+        j_top.push_back({{"token_id", top[i].second}, {"logit", top[i].first}});
+    }
+
+    return ret_json({
+        {"ok",               true},
+        {"input_tokens",     in_toks},
+        {"generated_tokens", gen_toks},
+        {"decoded_text",     decoded},
+        {"top_logits",       j_top},
+        {"elapsed_ms",       elapsed_ms},
+    });
+}
+
+} // extern "C"

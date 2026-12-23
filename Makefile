@@ -4,7 +4,7 @@ BUILD_ROCM_DIR := build_rocm
 BUILD_CPU_DIR  := build_cpu
 CMAKE_FLAGS    := -G Ninja -DCMAKE_BUILD_TYPE=Release
 
-.PHONY: all config build build-mlx build-rocm build-cpu test test-mlx test-rocm test-cpu bench mnist clean
+.PHONY: all config build build-mlx build-rocm build-cpu web test test-mlx test-rocm test-cpu test-web bench mnist clean
 
 all: build
 
@@ -52,5 +52,11 @@ bench: build build-mlx
 mnist: build
 	./$(BUILD_DIR)/train_mnist
 
+web:
+	bash scripts/build_web.sh
+
+test-web: web
+	node scripts/test_web_studio_e2e.mjs
+
 clean:
-	rm -rf $(BUILD_DIR) $(BUILD_MLX_DIR) $(BUILD_ROCM_DIR) $(BUILD_CPU_DIR)
+	rm -rf $(BUILD_DIR) $(BUILD_MLX_DIR) $(BUILD_ROCM_DIR) $(BUILD_CPU_DIR) web/.wasm_obj web/dist

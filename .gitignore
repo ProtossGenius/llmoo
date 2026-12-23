@@ -6,3 +6,5 @@
 *.gguf
 .DS_Store
 compile_commands.json
+/web/.wasm_obj/
+/web/dist/
