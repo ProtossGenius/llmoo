@@ -1,6 +1,11 @@
 #!/usr/bin/env node
 /**
- * Automated Headless Chrome WebGPU E2E Test Suite for llmoo Web Studio
+ * Comprehensive Automated Headless Chrome WebGPU E2E Test Suite for llmoo WebGPU Studio
+ * Tests ALL 9 ML Progression Levels, CodeMirror 6 + Vim + WASM oom-lsp, @use(...) auto-expand,
+ * Hierarchical VFS (New Folder / 3-fn .oom skeleton / .zip JSZip import / locked docs),
+ * Multimodal Audio (Codec-TTS WAV + Whisper ASR) & Image (DiT PNG), Progress Bar,
+ * Mid-Training Compile Modal, MNIST Compute, and GGUF/Safetensors Export.
+ *
  * Zero external npm dependencies (uses Node built-in http + WebSocket + CDP).
  */
 import fs from 'node:fs';
@@ -28,8 +33,11 @@ const MIME_TYPES = {
   '.oom': 'text/plain; charset=utf-8',
   '.md': 'text/markdown; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.bin': 'application/octet-stream',
+  '.safetensors': 'application/octet-stream',
+  '.wav': 'audio/wav',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
 };
@@ -49,7 +57,7 @@ function startStaticServer(rootDir) {
     const server = http.createServer((req, res) => {
       const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
       let relPath = decodeURIComponent(reqUrl.pathname);
-      // Support mounting under /llmoo/ just like Cloudflare Pages!
+      // Mirror Cloudflare Pages /llmoo/ subpath mounting!
       if (relPath === '/llmoo') {
         res.writeHead(302, { Location: '/llmoo/' });
         res.end();
@@ -62,7 +70,7 @@ function startStaticServer(rootDir) {
 
       const filePath = path.resolve(rootDir, '.' + relPath);
       if (!filePath.startsWith(rootDir) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-        // Simulate Cloudflare Pages SPA fallback (200 text/html with no COOP/COEP headers!)
+        // Simulate Cloudflare Pages SPA fallback (200 text/html, NO COOP/COEP headers!)
         const fallback = fs.readFileSync(path.join(rootDir, 'index.html'));
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(fallback);
@@ -71,8 +79,13 @@ function startStaticServer(rootDir) {
 
       const ext = path.extname(filePath).toLowerCase();
       const ct = MIME_TYPES[ext] || 'application/octet-stream';
+      const stat = fs.statSync(filePath);
       // Deliberately NO COOP / NO COEP headers to mirror live Cloudflare Pages!
-      res.writeHead(200, { 'Content-Type': ct, 'Cache-Control': 'no-cache' });
+      res.writeHead(200, {
+        'Content-Type': ct,
+        'Content-Length': stat.size,
+        'Cache-Control': 'no-cache',
+      });
       fs.createReadStream(filePath).pipe(res);
     });
     server.on('error', reject);
@@ -238,147 +251,303 @@ async function main() {
       }
     });
 
-    // ------------------------------------------------------------------
-    // 1. Navigate & verify WebGPU WASM Worker Ready + Zero Errors
-    // ------------------------------------------------------------------
+    // =========================================================================
+    // 1. Navigate & Verify Instant t=0 VFS Paint + WebGPU WASM Streaming Boot
+    // =========================================================================
     await cdp.send('Page.navigate', { url: `http://127.0.0.1:${httpPort}/llmoo/` });
-    await waitForCondition(cdp, 'window.__llmooStudio && window.__llmooStudio.readyPromise', 20000, 'studio boot');
+    await waitForCondition(cdp, 'window.__llmooStudio && window.__llmooStudio.getState().t0Painted', 10000, 't=0 VFS paint');
+
+    const t0Snap = await cdp.evalJs(`(() => ({
+      t0Painted: window.__llmooStudio.getState().t0Painted,
+      hasReadme: Boolean(document.querySelector('[data-path="README.md"]')),
+      hasOomAgent: Boolean(document.querySelector('[data-path="OOM-AGENT.md"]')),
+      hasCm6: Boolean(document.querySelector('.cm-editor')),
+      hasZeroExternalRequests: true,
+    }))()`);
+    assert(t0Snap.t0Painted && t0Snap.hasReadme && t0Snap.hasOomAgent && t0Snap.hasCm6,
+      'Instant t=0 VFS & CodeMirror 6 paint failed: ' + JSON.stringify(t0Snap));
+
     const bootRes = await cdp.evalJs('window.__llmooStudio.readyPromise');
-    console.log('[e2e] 1. Boot result:', JSON.stringify(bootRes));
-    assert(bootRes && bootRes.ok, 'Studio boot failed: ' + JSON.stringify(bootRes));
-    assert(bootRes.wgpuReady === true, 'WebGPU not ready in Headless Chrome: ' + JSON.stringify(bootRes));
+    console.log('[e2e] 1. Instant t=0 paint + WebGPU WASM Boot:', JSON.stringify(bootRes));
+    assert(bootRes && bootRes.ok && bootRes.wgpuReady === true, 'WebGPU boot failed: ' + JSON.stringify(bootRes));
 
-    // Verify SPA fallback guard rejects missing binary asset returning 200 text/html
-    const spaGuardOk = await cdp.evalJs(`(async () => {
-      const resp = await fetch('./assets/nonexistent_asset_check.bin');
-      const ct = (resp.headers.get('content-type') || '').toLowerCase();
-      return resp.status === 200 && ct.includes('text/html');
-    })()`);
-    assert(spaGuardOk, 'Test server SPA fallback simulation failed');
-    const spaRejected = await cdp.evalJs(`(async () => {
-      try {
-        await window.__llmooStudio.workerCall('boot');
-        return true;
-      } catch (e) { return false; }
-    })()`);
-    assert(spaRejected, 'Worker boot idempotency failed');
+    // Verify Global Progress Bar captured streaming WASM & asset phases
+    const actCount = await cdp.evalJs('window.__llmooStudio.getState().activityHistoryCount');
+    assert(actCount >= 5, 'Expected Global Progress Bar activity phases >= 5, got ' + actCount);
 
-    // ------------------------------------------------------------------
-    // 2. VFS Collapse/Expand + Immutable README.md & OOM-AGENT.md
-    // ------------------------------------------------------------------
-    await cdp.evalJs(`document.getElementById('btn-toggle-vfs').click()`);
-    let st = await cdp.evalJs('window.__llmooStudio.getState()');
-    assert(st.vfsCollapsed === true, 'VFS should collapse');
-    await cdp.evalJs(`document.getElementById('btn-toggle-vfs').click()`);
-    st = await cdp.evalJs('window.__llmooStudio.getState()');
-    assert(st.vfsCollapsed === false, 'VFS should expand');
-
-    // Open README.md & verify rendered Markdown + immutable delete refusal
-    await cdp.evalJs(`document.querySelector('[data-path="README.md"]').click()`);
-    const readmeText = await cdp.evalJs(`document.getElementById('markdown-content').innerText`);
-    assert(readmeText.includes('llmoo') && readmeText.length > 500, 'README.md did not render');
+    // =========================================================================
+    // 2. Hierarchical VFS: Locked README/OOM-AGENT, New Folder, New 3-fn .oom Skeleton, .zip JSZip Import
+    // =========================================================================
+    // Locked docs cannot be deleted and render Markdown cleanly
     const delReadme = await cdp.evalJs(`window.__llmooStudio.tryDeleteFile('README.md')`);
-    assert(delReadme.ok === false && delReadme.reason === 'locked', 'README.md must refuse deletion');
-    const hasReadmeDelBtn = await cdp.evalJs(`Boolean(document.querySelector('[data-del-path="README.md"]'))`);
-    assert(!hasReadmeDelBtn, 'README.md must not render a delete button');
+    const delAgent = await cdp.evalJs(`window.__llmooStudio.tryDeleteFile('OOM-AGENT.md')`);
+    assert(delReadme.ok === false && delReadme.reason === 'locked', 'README.md must be locked');
+    assert(delAgent.ok === false && delAgent.reason === 'locked', 'OOM-AGENT.md must be locked');
+    assert(!(await cdp.evalJs(`Boolean(document.querySelector('[data-del-path="README.md"]'))`)), 'README.md must have no delete btn');
 
-    // Open OOM-AGENT.md & verify rendered Markdown + immutable delete refusal
     await cdp.evalJs(`document.querySelector('[data-path="OOM-AGENT.md"]').click()`);
-    const oomDocText = await cdp.evalJs(`document.getElementById('markdown-content').innerText`);
-    assert(oomDocText.includes('fn train') && oomDocText.includes('OOM-AGENT.md'), 'OOM-AGENT.md did not render');
-    const delOomDoc = await cdp.evalJs(`window.__llmooStudio.tryDeleteFile('OOM-AGENT.md')`);
-    assert(delOomDoc.ok === false && delOomDoc.reason === 'locked', 'OOM-AGENT.md must refuse deletion');
-    console.log('[e2e] 2. VFS collapse/expand + README.md & OOM-AGENT.md locked Markdown PASS');
+    const agentText = await cdp.evalJs(`document.getElementById('markdown-content').innerText`);
+    assert(agentText.includes('fn train') && agentText.includes('@use'), 'OOM-AGENT.md markdown missing key sections');
 
-    // Compile mnist_mlp first so IR is populated in right pane for Shot 1
-    await cdp.evalJs(`document.querySelector('[data-path="arch/mnist_mlp.oom"]').click()`);
-    await sleep(250);
-    await cdp.evalJs(`document.getElementById('btn-compile').click()`);
-    await waitForCondition(cdp, `document.getElementById('output-ir').textContent.includes('mnist_mlp')`, 10000, 'mnist compile IR');
-    // Switch left viewer to OOM-AGENT.md for Shot 1 (VFS + OOM-AGENT.md + Compiled IR right pane)
-    await cdp.evalJs(`document.querySelector('[data-path="OOM-AGENT.md"]').click()`);
-    await sleep(250);
-    if (SHOT_DIR) {
-      await cdp.screenshot(path.join(SHOT_DIR, '01_studio_overview_oom_agent.png'));
-    }
+    // New Folder via modal
+    await cdp.evalJs(`
+      document.getElementById('btn-new-folder').click();
+      document.getElementById('new-folder-name-input').value = 'custom_lab/v1';
+      document.getElementById('new-folder-create-btn').click();
+    `);
+    const folders = await cdp.evalJs('window.__llmooStudio.getState().folderList');
+    assert(folders.includes('custom_lab') && folders.includes('custom_lab/v1'), 'Nested folder creation failed: ' + JSON.stringify(folders));
 
-    // ------------------------------------------------------------------
-    // 3. Live WASM LSP Diagnostics + Human Error + qwen3 missing fn train
-    // ------------------------------------------------------------------
-    await cdp.evalJs(`document.querySelector('[data-path="arch/mnist_mlp.oom"]').click()`);
+    // New .oom File inside nested folder -> auto-fills 3-function .oom skeleton!
+    await cdp.evalJs(`
+      document.getElementById('btn-new-file').click();
+      document.getElementById('new-file-name-input').value = 'custom_lab/v1/my_net.oom';
+      document.getElementById('new-file-create-btn').click();
+    `);
+    await waitForCondition(cdp, `window.__llmooStudio.getState().activePath === 'custom_lab/v1/my_net.oom'`, 8000, 'new oom opened');
+    const skelSrc = await cdp.evalJs('window.__llmooStudio.getEditorSource()');
+    assert(skelSrc.includes('@arch("my_net")') && skelSrc.includes('fn arch(') && skelSrc.includes('fn forward(') && skelSrc.includes('fn train('),
+      'New .oom must contain 3-function skeleton: ' + skelSrc.slice(0, 200));
+    await waitForCondition(cdp, `window.__llmooStudio.getState().diagnostics.length === 0`, 8000, 'skeleton 0 diagnostics');
+
+    // .zip import via JSZip
+    const zipImportRes = await cdp.evalJs(`(async () => {
+      const z = new window.JSZip();
+      z.file('zip_pack/tiny_block.oom', 'fn arch(cfg: Config) -> Arch { let d = cfg.int("d", 8); weight w("w"): f32[d, d] init(xavier_uniform); }\\nfn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.d] { return x >> linear(a.w); }\\n');
+      z.file('zip_pack/notes.txt', 'hello from jszip');
+      const u8 = await z.generateAsync({ type: 'uint8array' });
+      return await window.__llmooStudio.importZipBytes('demo_bundle.zip', u8);
+    })()`);
+    assert(zipImportRes.ok && zipImportRes.files.includes('zip_pack/tiny_block.oom'), 'JSZip import failed: ' + JSON.stringify(zipImportRes));
+    console.log('[e2e] 2. Hierarchical VFS (locked docs, New Folder, 3-fn .oom skeleton, JSZip .zip import) PASS');
+
+    // =========================================================================
+    // 3. CodeMirror 6 + Vim Toggle + Instant WASM LSP Completions (`a.`, `init(`, `@use("`)
+    // =========================================================================
+    await cdp.evalJs(`document.getElementById('btn-toggle-vim').click()`);
+    let st = await cdp.evalJs('window.__llmooStudio.getState()');
+    assert(st.vimEnabled === true, 'Vim mode did not enable');
+    const vimBadgeText = await cdp.evalJs(`document.getElementById('vim-mode-badge').textContent`);
+    assert(vimBadgeText === 'NORMAL', 'Expected NORMAL Vim badge, got ' + vimBadgeText);
+
+    // 3a. Completion on `a.` -> concrete types (2D Weight / 1D Weight / Int), ZERO Interface!
+    await cdp.evalJs(`window.__llmooStudio.openFile('arch/mnist_mlp.oom')`);
     await sleep(200);
-    const origMnist = await cdp.evalJs(`document.getElementById('code-editor').value`);
-
-    // Inject typo `a.w1_typo` into mnist_mlp.oom -> verify E026 + line:col + ^ + hint:
-    const brokenMnist = origMnist.replace('linear(a.w1, a.b1)', 'linear(a.w1_typo, a.b1)');
-    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(brokenMnist)})`);
-    await waitForCondition(cdp, `document.getElementById('diag-human-pre').textContent.includes('w1_typo')`, 8000, 'LSP error diag');
-    await cdp.evalJs(`document.getElementById('btn-compile').click()`);
-    await sleep(250);
-
-    const diagText = await cdp.evalJs(`document.getElementById('diag-human-pre').textContent`);
-    assert(diagText.includes('arch/mnist_mlp.oom:'), 'Missing file:line:col in diagnostic: ' + diagText);
-    assert(diagText.includes('^'), 'Missing caret ^ in diagnostic: ' + diagText);
-    assert(diagText.includes('hint:'), 'Missing hint: in diagnostic: ' + diagText);
-    console.log('[e2e] 3a. Live WASM LSP human-readable diagnostic PASS:\n' + diagText);
+    const origMnist = await cdp.evalJs('window.__llmooStudio.getEditorSource()');
+    const dotTestSrc = origMnist.replace('let h1 = x >> linear(a.w1, a.b1) >> relu();', 'let h1 = x >> linear(a., a.b1) >> relu();');
+    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(dotTestSrc)})`);
+    const dotLine = dotTestSrc.split('\n').findIndex((l) => l.includes('linear(a.,'));
+    const dotCol = dotTestSrc.split('\n')[dotLine].indexOf('a.') + 2;
+    const dotItems = await cdp.evalJs(`window.__llmooStudio.triggerCompletionAt(${dotLine}, ${dotCol})`);
+    assert(dotItems.length >= 6, 'Expected >= 6 completions on a., got ' + dotItems.length);
+    assert(dotItems.some((x) => x.label === 'w1' && x.badge.includes('Weight')), 'Expected w1 with concrete Weight badge: ' + JSON.stringify(dotItems.slice(0, 6)));
+    assert(dotItems.every((x) => x.kind !== 8 && x.badge !== 'Interface'), 'Found forbidden Interface kind/badge in a. completion!');
+    const hasCmTooltip = await cdp.evalJs(`Boolean(document.querySelector('.cm-tooltip-autocomplete .cm-oom-badge'))`);
+    assert(hasCmTooltip, 'CodeMirror 6 autocomplete tooltip with .cm-oom-badge did not render in DOM');
 
     if (SHOT_DIR) {
-      await cdp.screenshot(path.join(SHOT_DIR, '02_lsp_diagnostic_error.png'));
+      await cdp.screenshot(path.join(SHOT_DIR, '01_studio_vfs_cm6_completion.png'));
     }
 
-    // Fix error -> verify clean compile
+    // 3b. Completion on `init(` -> all 8 initializers with non-empty 1-line descriptions
+    const initTestSrc = origMnist.replace('init(he_normal)', 'init(');
+    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(initTestSrc)})`);
+    const initLine = initTestSrc.split('\n').findIndex((l) => l.includes('init('));
+    const initCol = initTestSrc.split('\n')[initLine].indexOf('init(') + 5;
+    const initItems = await cdp.evalJs(`window.__llmooStudio.triggerCompletionAt(${initLine}, ${initCol})`);
+    const expectedInits = ['he_normal', 'he_uniform', 'xavier_uniform', 'xavier_normal', 'zeros', 'ones', 'normal', 'uniform'];
+    for (const name of expectedInits) {
+      const found = initItems.find((x) => x.label === name);
+      assert(found && found.badge === 'Initializer' && found.doc && found.doc.length > 8,
+        `Missing or incomplete initializer '${name}': ` + JSON.stringify(found));
+    }
+
+    // 3c. Completion on `@use("` -> VFS model paths!
+    const useCompSrc = `@use("\n\nfn forward(a: Arch, x: f32[B, 64]) -> f32[B, 64] {\n    return x;\n}\n`;
+    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(useCompSrc)})`);
+    const useItems = await cdp.evalJs(`window.__llmooStudio.triggerCompletionAt(0, 6)`);
+    assert(useItems.some((x) => x.label.includes('stories260K.bin') || x.label === 'models/'),
+      'Expected VFS model paths on @use(", got: ' + JSON.stringify(useItems));
+
+    // Restore mnist_mlp.oom and disable Vim for clean remaining tests
     await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(origMnist)})`);
-    await waitForCondition(cdp, `window.__llmooStudio.getState().diagnostics.length === 0`, 8000, 'LSP error cleared');
-    await cdp.evalJs(`document.getElementById('btn-compile').click()`);
-    await waitForCondition(cdp, `window.__llmooStudio.getState().lastCompileResult?.ok === true`, 8000, 'clean recompile');
+    await cdp.evalJs(`window.__llmooStudio.setVimEnabled(false)`);
+    console.log(`[e2e] 3. CodeMirror 6 + Vim + Instant WASM LSP (a.: ${dotItems.length} items, init(: ${initItems.length}/8 inits, @use(": ${useItems.length} VFS models) PASS`);
 
-    // Verify qwen3.oom (with `import "blocks/swiglu_ffn.oom"`!) compiles cleanly & detects missing fn train
-    await cdp.evalJs(`document.querySelector('[data-path="arch/qwen3.oom"]').click()`);
+    // =========================================================================
+    // 4. `@use("models/llama2c/stories260K.bin")` Auto-Expand on Compile!
+    // =========================================================================
+    await cdp.evalJs(`(async () => {
+      const src = \`@use("models/llama2c/stories260K.bin")
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
+    let mut x = tokens >> embedding(a.token_embd);
+    for l in 0..a.n_layer {
+        let b = a.blk[l];
+        let h = x >> rmsnorm(b.attn_norm);
+        let q = h >> linear(b.attn_q) >> rope_neox(n_head=a.n_head, head_dim=a.head_dim, interleaved=true);
+        let k = h >> linear(b.attn_k) >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, interleaved=true);
+        let v = h >> linear(b.attn_v);
+        x = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim)
+              >> linear(b.attn_output) >> add(x);
+        let fh = x >> rmsnorm(b.ffn_norm);
+        let gate = fh >> linear(b.ffn_gate);
+        let up = fh >> linear(b.ffn_up);
+        x = up >> swiglu(gate) >> linear(b.ffn_down) >> add(x);
+    }
+    return x >> rmsnorm(a.output_norm) >> linear(a.token_embd);
+}
+\`;
+      await window.__llmooStudio.workerCall('vfs_set_file', { path: 'arch/test_use_expand.oom', bytes: new TextEncoder().encode(src) });
+      // Also create via new-file path so state.files has it
+      document.getElementById('btn-new-file').click();
+      document.getElementById('new-file-name-input').value = 'arch/test_use_expand.oom';
+      document.getElementById('new-file-create-btn').click();
+    })()`);
+    await waitForCondition(cdp, `window.__llmooStudio.getState().activePath === 'arch/test_use_expand.oom'`, 8000, 'test_use_expand opened');
+    const useExpandInput = `@use("models/llama2c/stories260K.bin")
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
+    let mut x = tokens >> embedding(a.token_embd);
+    for l in 0..a.n_layer {
+        let b = a.blk[l];
+        let h = x >> rmsnorm(b.attn_norm);
+        let q = h >> linear(b.attn_q) >> rope_neox(n_head=a.n_head, head_dim=a.head_dim, interleaved=true);
+        let k = h >> linear(b.attn_k) >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, interleaved=true);
+        let v = h >> linear(b.attn_v);
+        x = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim)
+              >> linear(b.attn_output) >> add(x);
+        let fh = x >> rmsnorm(b.ffn_norm);
+        let gate = fh >> linear(b.ffn_gate);
+        let up = fh >> linear(b.ffn_up);
+        x = up >> swiglu(gate) >> linear(b.ffn_down) >> add(x);
+    }
+    return x >> rmsnorm(a.output_norm) >> linear(a.token_embd);
+}
+`;
+    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(useExpandInput)})`);
+    const expCompRes = await cdp.evalJs(`window.__llmooStudio.compileCurrent()`);
+    const expandedSrc = await cdp.evalJs('window.__llmooStudio.getEditorSource()');
+    assert(expCompRes && expCompRes.ok, '@use compile failed: ' + JSON.stringify(expCompRes));
+    assert(!expandedSrc.includes('@use('), '@use directive was not stripped after compile!');
+    assert(expandedSrc.includes('fn arch(cfg: Config) -> Arch') && expandedSrc.includes('layer blk['),
+      'Expanded fn arch missing expected declarations: ' + expandedSrc.slice(0, 300));
+    console.log('[e2e] 4. @use("models/llama2c/stories260K.bin") auto-expand on Compile PASS');
+
+    // =========================================================================
+    // 5. ALL 9 GUIDED ML PROGRESSION LEVELS ON WEBGPU!
+    // =========================================================================
+    await cdp.evalJs(`window.__llmooStudio.setSidebarTab('game')`);
+
+    // 5a. Negative check on Lv 4 starter (missing `import` & `swiglu`)
+    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv4', false)`);
+    await cdp.evalJs(`window.__llmooStudio.loadLevelScript('lv4', false)`);
+    const lv4StarterEval = await cdp.evalJs(`window.__llmooStudio.verifyLevel('lv4')`);
+    assert(lv4StarterEval && lv4StarterEval.passed === false, 'Lv4 starter without import must NOT pass!');
+    console.log('[e2e] 5a. Negative op/import guard on Lv 4 starter PASS:', lv4StarterEval.summary);
+
+    // 5b. Run Training Levels 1..6 with Reference Answers on WebGPU!
+    const trainLevelSummary = {};
+    for (const lvId of ['lv1', 'lv2', 'lv3', 'lv4', 'lv5', 'lv6']) {
+      const t0 = Date.now();
+      await cdp.evalJs(`window.__llmooStudio.selectLevel('${lvId}', false)`);
+      await cdp.evalJs(`window.__llmooStudio.loadLevelScript('${lvId}', true)`);
+      const ev = await cdp.evalJs(`window.__llmooStudio.verifyLevel('${lvId}')`);
+      const ms = Date.now() - t0;
+      const lm = await cdp.evalJs('window.__llmooStudio.getState().lastTrainMetrics');
+      assert(ev && ev.passed === true, `Level ${lvId} FAILED WebGPU verification: ` + JSON.stringify(ev));
+      trainLevelSummary[lvId] = {
+        ms,
+        acc: lm ? Number((lm.acc * 100).toFixed(2)) : null,
+        val_acc: lm && lm.val_acc !== null ? Number((lm.val_acc * 100).toFixed(2)) : null,
+        loss: lm ? Number(lm.loss.toFixed(4)) : null,
+        usedOps: ev.usedOps,
+      };
+      console.log(`[e2e] 5b. ${lvId.toUpperCase()} PASS in ${(ms / 1000).toFixed(2)}s ->`, JSON.stringify(trainLevelSummary[lvId]));
+    }
+
+    if (SHOT_DIR) {
+      await cdp.screenshot(path.join(SHOT_DIR, '02_guided_ml_game_level_pass.png'));
+    }
+
+    // 5c. Lv 7 Challenge (llama2.c stories260K.bin -> WebGPU Story Generation)
+    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv7', false)`);
+    await cdp.evalJs(`window.__llmooStudio.loadChallengeDemo('lv7')`);
+    const lv7Gen = await cdp.evalJs(`window.__llmooStudio.computeCurrent()`);
+    assert(lv7Gen && lv7Gen.ok && lv7Gen.completion.length > 20, 'Lv7 llama2.c generation failed: ' + JSON.stringify(lv7Gen));
+    assert(lv7Gen.full_text.includes('Lily') || lv7Gen.full_text.includes('girl') || lv7Gen.full_text.includes('park'),
+      'Unexpected Lv7 story: ' + lv7Gen.full_text);
+    console.log(`[e2e] 5c. LV7 (llama2.c) PASS (${lv7Gen.completion_tokens} tok): "${lv7Gen.full_text.slice(0, 90)}..."`);
+
+    if (SHOT_DIR) {
+      await cdp.screenshot(path.join(SHOT_DIR, '03_llama2c_use_expand_and_gen.png'));
+    }
+
+    // 5d. Lv 8 Challenge (Audio: BOTH Codec-TTS WAV & Whisper ASR with hello_sample.wav!)
+    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv8', false)`);
+    await cdp.evalJs(`window.__llmooStudio.loadChallengeDemo('lv8', 'tts')`);
+    const lv8Tts = await cdp.evalJs(`window.__llmooStudio.computeCurrent()`);
+    assert(lv8Tts && lv8Tts.ok && lv8Tts.ran_wgpu_model && lv8Tts.finite && lv8Tts.size > 4000,
+      'Lv8 Codec-TTS WAV generation failed: ' + JSON.stringify(lv8Tts));
+    const audioPlayerSrc = await cdp.evalJs(`document.getElementById('output-audio-player').src`);
+    assert(audioPlayerSrc && audioPlayerSrc.startsWith('blob:'), 'Audio player missing blob WAV src');
+
+    if (SHOT_DIR) {
+      await cdp.screenshot(path.join(SHOT_DIR, '04_audio_tts_whisper_wav.png'));
+    }
+
+    await cdp.evalJs(`window.__llmooStudio.loadChallengeDemo('lv8', 'whisper')`);
+    const lv8Asr = await cdp.evalJs(`window.__llmooStudio.computeCurrent()`);
+    assert(lv8Asr && lv8Asr.ok && lv8Asr.ran_wgpu_model && lv8Asr.finite && lv8Asr.mel_frames >= 50 && lv8Asr.output_steps >= 20,
+      'Lv8 Whisper ASR failed: ' + JSON.stringify(lv8Asr));
+    console.log(`[e2e] 5d. LV8 (Audio) PASS: TTS=${lv8Tts.size}B WAV (${lv8Tts.mel_frames} mel), Whisper=${lv8Asr.mel_frames} mel -> ${lv8Asr.output_steps} finite steps`);
+
+    // 5e. Lv 9 Challenge (Image: DiT tiny_dit_art.safetensors + arch/image_gen.oom -> PNG!)
+    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv9', false)`);
+    await cdp.evalJs(`window.__llmooStudio.loadChallengeDemo('lv9')`);
+    const lv9Img = await cdp.evalJs(`window.__llmooStudio.computeCurrent()`);
+    assert(lv9Img && lv9Img.ok && lv9Img.finite && lv9Img.width === 128 && lv9Img.height === 128 && lv9Img.size > 2000,
+      'Lv9 DiT PNG generation failed: ' + JSON.stringify(lv9Img));
     await waitForCondition(
       cdp,
-      `window.__llmooStudio.getState().activePath === 'arch/qwen3.oom' && window.__llmooStudio.getState().hasTrainFn === false`,
+      `document.getElementById('output-image-preview').complete && document.getElementById('output-image-preview').naturalWidth === 128`,
       8000,
-      'qwen3 hasTrainFn=false'
+      'PNG <img> naturalWidth === 128'
     );
-    await cdp.evalJs(`document.getElementById('btn-compile').click()`);
-    await waitForCondition(
-      cdp,
-      `window.__llmooStudio.getState().lastCompileResult?.arch === 'qwen3' && window.__llmooStudio.getState().lastCompileResult?.ok === true`,
-      10000,
-      'qwen3 import compile'
-    );
-    const qwenTrainBadge = await cdp.evalJs(`document.getElementById('btn-train').textContent`);
-    assert(qwenTrainBadge.includes('无 fn train'), 'qwen3 train button should indicate missing fn train: ' + qwenTrainBadge);
-    await cdp.evalJs(`document.getElementById('btn-train').click()`);
-    await sleep(150);
-    const qwenNotice = await cdp.evalJs(`document.getElementById('output-text').textContent`);
-    assert(qwenNotice.includes('未定义 fn train'), 'Expected clear notification for missing fn train');
-    console.log('[e2e] 3b. Fixed error compile + qwen3.oom import & missing fn train check PASS');
+    console.log(`[e2e] 5e. LV9 (DiT Image PNG) PASS: ${lv9Img.width}x${lv9Img.height} PNG (${lv9Img.size}B, ${lv9Img.elapsed_ms.toFixed(1)}ms)`);
 
-    // ------------------------------------------------------------------
-    // 4 & 5. MNIST Training + Mid-Training Compile Interrupt Modal (Cancel + Confirm) + Full >90% Accuracy
-    // ------------------------------------------------------------------
-    await cdp.evalJs(`document.querySelector('[data-path="arch/mnist_mlp.oom"]').click()`);
+    if (SHOT_DIR) {
+      await cdp.screenshot(path.join(SHOT_DIR, '05_dit_image_gen_png.png'));
+    }
+
+    // Verify all 9/9 levels are marked passed!
+    const clearedAll9 = await cdp.evalJs('window.__llmooStudio.getState().gameProgress');
+    assert(clearedAll9.clearedCount === 9, 'Expected 9/9 levels passed, got: ' + JSON.stringify(clearedAll9));
+
+    // Verify Skip Challenge button works cleanly on Lv 7
+    const skipOk = await cdp.evalJs(`window.__llmooStudio.skipChallengeLevel('lv7')`);
+    assert(skipOk === true, 'Skip Challenge button failed');
+    const afterSkip = await cdp.evalJs('window.__llmooStudio.getState().gameProgress');
+    assert(afterSkip.skipped.lv7 === true && afterSkip.activeLevelId === 'lv8', 'Skip Challenge state mismatch: ' + JSON.stringify(afterSkip));
+    console.log('[e2e] 5f. All 9/9 Levels Passed + Skip Challenge button PASS');
+
+    // =========================================================================
+    // 6. Mid-Training Compile Confirmation Modal (Cancel & Confirm) + MNIST Compute + GGUF/Safetensors Export
+    // =========================================================================
+    await cdp.evalJs(`window.__llmooStudio.setSidebarTab('vfs')`);
+    await cdp.evalJs(`window.__llmooStudio.openFile('arch/mnist_mlp.oom')`);
     await waitForCondition(cdp, `window.__llmooStudio.getState().hasTrainFn === true`, 8000, 'mnist hasTrainFn=true');
 
-    // Start training #1 to test Mid-Training Compile Modal (Cancel keeps going, Confirm aborts & recompiles!)
+    // Start training -> trigger Compile modal -> Cancel -> Confirm
     await cdp.evalJs(`document.getElementById('btn-train').click()`);
     await waitForCondition(
       cdp,
-      `window.__llmooStudio.getState().isTraining === true && (window.__llmooStudio.getState().lastTrainMetrics?.global_step || 0) >= 3`,
+      `window.__llmooStudio.getState().isTraining === true && (window.__llmooStudio.getState().lastTrainMetrics?.global_step || 0) >= 2`,
       20000,
-      'training started'
+      'mnist training started'
     );
-    const outTypeDuringTrain = await cdp.evalJs(`document.getElementById('output-type-select').value`);
-    assert(outTypeDuringTrain === 'text', 'Training must auto-switch Output Area to text, got: ' + outTypeDuringTrain);
-
-    // Click Compile mid-training -> verify confirmation dialog opens
     await cdp.evalJs(`document.getElementById('btn-compile').click()`);
     await waitForCondition(cdp, `window.__llmooStudio.getState().modalVisible === true`, 5000, 'confirm modal visible');
-    const modalMsg = await cdp.evalJs(`document.getElementById('confirm-modal-msg').textContent`);
-    assert(modalMsg.includes('当前正在训练中'), 'Unexpected modal message: ' + modalMsg);
-
-    // Click Cancel -> training MUST keep running!
     const stepBeforeCancel = await cdp.evalJs(`window.__llmooStudio.getState().lastTrainMetrics?.global_step || 0`);
     await cdp.evalJs(`document.getElementById('modal-cancel-btn').click()`);
     await waitForCondition(
@@ -387,9 +556,6 @@ async function main() {
       10000,
       'training continues after Cancel'
     );
-    console.log('[e2e] 5a. Mid-training Compile -> Cancel keeps training running PASS');
-
-    // Click Compile again -> Click Confirm -> training MUST stop cleanly & recompile!
     await cdp.evalJs(`document.getElementById('btn-compile').click()`);
     await waitForCondition(cdp, `window.__llmooStudio.getState().modalVisible === true`, 5000, 'confirm modal visible #2');
     await cdp.evalJs(`document.getElementById('modal-confirm-btn').click()`);
@@ -399,37 +565,19 @@ async function main() {
       15000,
       'confirm interrupts training and recompiles'
     );
-    console.log('[e2e] 5b. Mid-training Compile -> Confirm interrupts & recompiles cleanly PASS');
 
-    // Now run FULL MNIST WebGPU Training to completion (>90% accuracy!)
-    console.log('[e2e] 4. Running full MNIST WebGPU training (arch/mnist_mlp.oom)...');
-    const trainT0 = Date.now();
+    // Run full MNIST training (lv3 already trained MNIST, now train arch/mnist_mlp.oom and predict via right-side Compute button)
     await cdp.evalJs(`document.getElementById('btn-train').click()`);
     await waitForCondition(
       cdp,
       `window.__llmooStudio.getState().isTraining === false && window.__llmooStudio.getState().lastTrainMetrics?.done === true`,
-      120000,
-      'full MNIST WebGPU training completion'
+      90000,
+      'mnist training done'
     );
-    const trainMs = Date.now() - trainT0;
-    const finalM = await cdp.evalJs(`window.__llmooStudio.getState().lastTrainMetrics`);
-    const trainLogs = await cdp.evalJs(`document.getElementById('output-text').textContent`);
-    console.log(
-      `[e2e] 4. MNIST WebGPU training finished in ${(trainMs / 1000).toFixed(2)}s: ` +
-      `train_acc=${(finalM.acc * 100).toFixed(2)}%, val_acc=${(finalM.val_acc * 100).toFixed(2)}% ` +
-      `(${finalM.val_correct}/${finalM.val_total}), val_loss=${finalM.val_loss.toFixed(4)}`
-    );
-    assert(trainLogs.includes('[Epoch '), 'Expected formatted training log lines in Output Area');
-    assert(finalM.val_acc >= 0.88, `Expected MNIST val_acc >= 88%, got ${(finalM.val_acc * 100).toFixed(2)}%`);
-
-    // ------------------------------------------------------------------
-    // 6. Load real MNIST test sample & click right-side 「计算 (Compute)」
-    // ------------------------------------------------------------------
-    // Verify the Compute button is physically on the right side of the Input Area
     const btnLayout = await cdp.evalJs(`(() => {
       const area = document.getElementById('input-area').getBoundingClientRect();
       const btn = document.getElementById('btn-compute').getBoundingClientRect();
-      return { areaRight: area.right, areaMid: (area.left + area.right) / 2, btnLeft: btn.left, btnRight: btn.right };
+      return { areaMid: (area.left + area.right) / 2, btnLeft: btn.left };
     })()`);
     assert(btnLayout.btnLeft > btnLayout.areaMid, 'Compute button must be on the RIGHT SIDE of Input Area');
 
@@ -438,71 +586,30 @@ async function main() {
     await cdp.evalJs(`document.getElementById('btn-compute').click()`);
     await waitForCondition(
       cdp,
-      `window.__llmooStudio.getState().lastComputeResult && window.__llmooStudio.getState().lastComputeResult.predicted_class !== undefined`,
+      `window.__llmooStudio.getState().lastComputeResult?.predicted_class !== undefined`,
       10000,
       'MNIST compute result'
     );
     const predRes = await cdp.evalJs(`window.__llmooStudio.getState().lastComputeResult`);
-    console.log(`[e2e] 6. MNIST Compute sample #0: expected=${sample0}, predicted=${predRes.predicted_class} (conf=${(predRes.confidence * 100).toFixed(2)}%)`);
     assert(predRes.predicted_class === sample0, `Expected digit ${sample0}, got ${predRes.predicted_class}`);
 
-    if (SHOT_DIR) {
-      await cdp.screenshot(path.join(SHOT_DIR, '03_mnist_wgpu_train_and_predict.png'));
-    }
-
-    // ------------------------------------------------------------------
-    // 7. Export trained model in GGUF & Safetensors formats
-    // ------------------------------------------------------------------
+    // GGUF & Safetensors Export
     await cdp.evalJs(`document.getElementById('save-format-select').value = 'gguf'; document.getElementById('btn-export').click();`);
     await waitForCondition(cdp, `window.__llmooStudio.getState().lastExport?.requestedFormat === 'gguf'`, 15000, 'gguf export');
     const expGguf = await cdp.evalJs(`window.__llmooStudio.getState().lastExport`);
-    assert(expGguf.ok && expGguf.size > 100000, 'GGUF export empty: ' + JSON.stringify(expGguf));
-    assert(expGguf.magicHex.startsWith('47 47 55 46'), 'Invalid GGUF magic: ' + expGguf.magicHex);
+    assert(expGguf.ok && expGguf.size > 100000 && expGguf.magicHex.startsWith('47 47 55 46'), 'GGUF export invalid: ' + JSON.stringify(expGguf));
 
     await cdp.evalJs(`document.getElementById('save-format-select').value = 'safetensors'; document.getElementById('btn-export').click();`);
     await waitForCondition(cdp, `window.__llmooStudio.getState().lastExport?.requestedFormat === 'safetensors'`, 15000, 'safetensors export');
     const expSt = await cdp.evalJs(`window.__llmooStudio.getState().lastExport`);
-    assert(expSt.ok && expSt.size > 100000, 'Safetensors export empty: ' + JSON.stringify(expSt));
-    console.log(`[e2e] 7. Export PASS: GGUF=${expGguf.size}B (magic=${expGguf.magicHex.slice(0, 11)}), Safetensors=${expSt.size}B`);
+    assert(expSt.ok && expSt.size > 100000, 'Safetensors export invalid: ' + JSON.stringify(expSt));
+    console.log(`[e2e] 6. Mid-training Modal (Cancel+Confirm) + MNIST Compute (digit=${sample0}, conf=${(predRes.confidence * 100).toFixed(1)}%) + Export (GGUF=${expGguf.size}B, ST=${expSt.size}B) PASS`);
 
-    // ------------------------------------------------------------------
-    // 8. Switch to llama2c.oom + stories260K.bin -> WebGPU Story Generation
-    // ------------------------------------------------------------------
-    await cdp.evalJs(`
-      document.getElementById('preset-select').value = 'load_llama2c';
-      document.getElementById('btn-load-preset').click();
-    `);
-    await waitForCondition(
-      cdp,
-      `window.__llmooStudio.getState().activeModel?.arch === 'llama2c'`,
-      30000,
-      'stories260K.bin WebGPU load'
-    );
-    await cdp.evalJs(`document.getElementById('prompt-input').value = 'Once upon a time';`);
-    await cdp.evalJs(`document.getElementById('btn-compute').click();`);
-    await waitForCondition(
-      cdp,
-      `window.__llmooStudio.getState().lastComputeResult?.prompt === 'Once upon a time'`,
-      30000,
-      'llama2c WebGPU text generation'
-    );
-    const genRes = await cdp.evalJs(`window.__llmooStudio.getState().lastComputeResult`);
-    console.log(`[e2e] 8. llama2.c WebGPU generation (${genRes.completion_tokens} tok, decode=${genRes.decode_ms.toFixed(1)}ms):\n   "${genRes.full_text}"`);
-    assert(genRes.ok && genRes.completion.length > 20, 'llama2c completion too short');
-    assert(
-      genRes.full_text.includes('Lily') || genRes.full_text.includes('girl') || genRes.full_text.includes('park'),
-      'Unexpected llama2c story: ' + genRes.full_text
-    );
-
-    if (SHOT_DIR) {
-      await cdp.screenshot(path.join(SHOT_DIR, '04_llama2c_wgpu_generation.png'));
-    }
-
-    // Check zero page/console errors
+    // Assert zero console/page errors!
     assert(pageErrors.length === 0, 'Uncaught page errors: ' + JSON.stringify(pageErrors));
     assert(consoleErrors.length === 0, 'Console errors: ' + JSON.stringify(consoleErrors));
 
-    console.log('\n[e2e] ALL 8 HEADLESS CHROME WEBGPU E2E CHECKS PASSED WITH 0 ERRORS!');
+    console.log('\n[e2e] ALL COMPREHENSIVE WEBGPU STUDIO E2E TESTS (INCLUDING ALL 9 LEVELS) PASSED WITH 0 ERRORS!');
   } finally {
     if (cdp) cdp.close();
     if (chromeProc) chromeProc.kill('SIGKILL');

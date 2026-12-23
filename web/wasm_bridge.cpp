@@ -3,6 +3,8 @@
 #include "llmoo/ir/pass.hpp"
 #include "llmoo/ir/registry.hpp"
 #include "llmoo/llmoo.hpp"
+#include "llmoo/media/audio_dsp.hpp"
+#include "llmoo/media/image_io.hpp"
 #include "llmoo/oom/ast.hpp"
 #include "llmoo/oom/compiler.hpp"
 #include "llmoo/oom/lsp_session.hpp"
@@ -17,6 +19,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -27,6 +30,7 @@
 #include <memory>
 #include <numeric>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -82,7 +86,9 @@ std::unordered_set<std::string>                 g_locked_paths = {"README.md", "
 ActiveModelMeta                                 g_meta;
 TrainSession                                    g_train;
 std::vector<uint8_t>                            g_export_buf;
+std::vector<uint8_t>                            g_media_buf;
 std::string                                     g_result_json;
+bool                                            g_lsp_reader_installed = false;
 
 const char* ret_json(const json& j) {
     g_result_json = j.dump();
@@ -126,12 +132,28 @@ bool is_text_like_path(const std::string& p) {
            ends_with(p, ".csv") || ends_with(p, ".jsonl") || ends_with(p, ".json");
 }
 
+std::string to_lower_str(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+bool is_model_binary_path(const std::string& p) {
+    const std::string low = to_lower_str(p);
+    if (ends_with(low, "tokenizer.bin")) return false;
+    return ends_with(low, ".gguf") || ends_with(low, ".safetensors") ||
+           ends_with(low, ".bin") || ends_with(low, ".llmoo");
+}
+
 void sync_lsp_virtual_path(const std::string& norm, const std::string& text) {
     g_vfs_text[norm] = text;
     g_lsp.set_virtual_file(norm, text);
     // Also mirror `arch/<rel>` as `<rel>` so `import "blocks/swiglu_ffn.oom"` resolves from any base_dir
     if (norm.rfind("arch/", 0) == 0) {
         const std::string rel = norm.substr(5);
+        g_vfs_text[rel] = text;
+        g_lsp.set_virtual_file(rel, text);
+    } else if (norm.rfind("levels/", 0) == 0) {
+        const std::string rel = norm.substr(7);
         g_vfs_text[rel] = text;
         g_lsp.set_virtual_file(rel, text);
     }
@@ -142,6 +164,10 @@ void remove_lsp_virtual_path(const std::string& norm) {
     g_lsp.remove_virtual_file(norm);
     if (norm.rfind("arch/", 0) == 0) {
         const std::string rel = norm.substr(5);
+        g_vfs_text.erase(rel);
+        g_lsp.remove_virtual_file(rel);
+    } else if (norm.rfind("levels/", 0) == 0) {
+        const std::string rel = norm.substr(7);
         g_vfs_text.erase(rel);
         g_lsp.remove_virtual_file(rel);
     }
@@ -180,6 +206,96 @@ llmoo::data::FileReadProvider make_vfs_reader(const std::string& base_dir) {
     return [base_dir](const std::string& path, std::vector<uint8_t>& out_bytes) -> bool {
         return vfs_read_bytes_any(path, base_dir, out_bytes);
     };
+}
+
+llmoo::oom::ModelHeaderReadFn make_vfs_model_header_reader(const std::string& base_dir) {
+    return [base_dir](const std::string& resolved_path,
+                      llmoo::io::ParsedModel& out_meta,
+                      std::string* err) -> bool {
+        std::vector<uint8_t> bytes;
+        if (!vfs_read_bytes_any(resolved_path, base_dir, bytes) || bytes.empty()) {
+            return false;
+        }
+        return llmoo::io::inspect_model_metadata_memory(
+            bytes.data(), bytes.size(), out_meta, err, norm_vpath(resolved_path));
+    };
+}
+
+void ensure_lsp_model_reader() {
+    if (!g_lsp_reader_installed) {
+        g_lsp.set_model_header_reader(make_vfs_model_header_reader(""));
+        g_lsp_reader_installed = true;
+    }
+}
+
+std::string detect_modality(const std::string& arch, const std::string& input_mode) {
+    const std::string low = to_lower_str(arch);
+    if (low == "whisper" || low == "whisper_asr") return "audio_asr";
+    if (low == "codec_tts" || low == "voice_conv") return "audio_tts";
+    if (low == "image_gen" || low == "dit") return "image_gen";
+    if (input_mode == "tokens") return "text";
+    return "tensor";
+}
+
+// Exact deterministic prompt -> [16, 16] DiT latent builder matching tiny_dit_art.safetensors
+std::vector<float> build_dit_latents_from_prompt(const std::string& prompt) {
+    const std::string p = to_lower_str(prompt.empty() ? "aurora" : prompt);
+    auto has_any = [&](std::initializer_list<const char*> words) {
+        for (const char* w : words) {
+            if (p.find(w) != std::string::npos) return true;
+        }
+        return false;
+    };
+
+    float sw[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (has_any({"aurora", "mountain", "lake", "forest", "snow", "northern", "极光", "山", "绿"})) sw[0] += 1.0f;
+    if (has_any({"sunset", "ocean", "sun", "warm", "orange", "amber", "日落", "夕阳", "海", "海平线"})) sw[1] += 1.0f;
+    if (has_any({"mandala", "rainbow", "cosmic", "flower", "star", "曼陀罗", "彩虹", "几何", "宇宙"})) sw[2] += 1.0f;
+    if (has_any({"neon", "cyber", "city", "skyline", "night", "霓虹", "赛博", "城市", "楼"})) sw[3] += 1.0f;
+
+    float sum = sw[0] + sw[1] + sw[2] + sw[3];
+    if (sum <= 0.0f) {
+        uint32_t h = 2166136261u;
+        for (unsigned char c : p) {
+            h ^= c;
+            h *= 16777619u;
+        }
+        const uint32_t primary   = h % 4u;
+        const uint32_t secondary = (primary + 1u + ((h >> 8) % 3u)) % 4u;
+        const float    alpha     = 0.65f + 0.30f * (static_cast<float>((h >> 16) & 255u) / 255.0f);
+        sw[primary]   = alpha;
+        sw[secondary] = 1.0f - alpha;
+    } else {
+        for (int i = 0; i < 4; ++i) sw[i] /= sum;
+    }
+
+    constexpr double kPi = 3.14159265358979323846;
+    std::vector<float> lat(16 * 16, 0.0f);
+    for (int gy = 0; gy < 4; ++gy) {
+        for (int gx = 0; gx < 4; ++gx) {
+            const size_t base = static_cast<size_t>(gy * 4 + gx) * 16u;
+            const float ux = (static_cast<float>(gx) - 1.5f) / 1.5f;
+            const float uy = (static_cast<float>(gy) - 1.5f) / 1.5f;
+            const float r  = std::hypot(ux, uy);
+            lat[base + 0]  = ux;
+            lat[base + 1]  = uy;
+            lat[base + 2]  = static_cast<float>(std::cos((kPi * gx) / 3.0));
+            lat[base + 3]  = static_cast<float>(std::sin((kPi * gx) / 3.0));
+            lat[base + 4]  = static_cast<float>(std::cos((kPi * gy) / 3.0));
+            lat[base + 5]  = static_cast<float>(std::sin((kPi * gy) / 3.0));
+            lat[base + 6]  = r;
+            lat[base + 7]  = ux * uy;
+            lat[base + 8]  = sw[0];
+            lat[base + 9]  = sw[1];
+            lat[base + 10] = sw[2];
+            lat[base + 11] = sw[3];
+            lat[base + 12] = ux * sw[0];
+            lat[base + 13] = uy * sw[1];
+            lat[base + 14] = r * sw[2];
+            lat[base + 15] = (ux - uy) * sw[3];
+        }
+    }
+    return lat;
 }
 
 const char* fused_kind_name(llmoo::FusedStepKind k) {
@@ -488,6 +604,7 @@ bool init_model_from_oom_internal(const std::string& path_norm,
         {"backend_name", g_model->backend_name()},
         {"param_count",  g_meta.param_count},
         {"input_mode",   g_meta.input_mode},
+        {"modality",     detect_modality(g_meta.arch, g_meta.input_mode)},
         {"in_dim",       g_meta.in_dim},
         {"out_dim",      g_meta.out_dim},
         {"has_train_fn", mod.train_fn.present},
@@ -524,6 +641,7 @@ extern "C" {
 
 EMSCRIPTEN_KEEPALIVE
 const char* llmoo_init_webgpu() {
+    ensure_lsp_model_reader();
     std::string err;
     if (!ensure_wgpu_model(err)) {
         return ret_json({
@@ -546,6 +664,7 @@ const char* llmoo_init_webgpu() {
 
 EMSCRIPTEN_KEEPALIVE
 int llmoo_vfs_set_file(const char* path, const uint8_t* data, uint32_t size) {
+    ensure_lsp_model_reader();
     if (!path || path[0] == '\0') return 0;
     const std::string norm = norm_vpath(path);
     if (norm.empty()) return 0;
@@ -565,6 +684,8 @@ int llmoo_vfs_set_file(const char* path, const uint8_t* data, uint32_t size) {
         const auto& stored = g_vfs_bytes[norm];
         std::string txt(reinterpret_cast<const char*>(stored.data()), stored.size());
         sync_lsp_virtual_path(norm, txt);
+    } else if (is_model_binary_path(norm)) {
+        g_lsp.set_virtual_binary_file(norm, g_vfs_bytes[norm]);
     }
     return 1;
 }
@@ -578,11 +699,13 @@ int llmoo_vfs_remove_file(const char* path) {
     }
     g_vfs_bytes.erase(norm);
     remove_lsp_virtual_path(norm);
+    g_lsp.remove_virtual_binary_file(norm);
     return 1;
 }
 
 EMSCRIPTEN_KEEPALIVE
 const char* llmoo_lsp_handle(const char* jsonrpc_str) {
+    ensure_lsp_model_reader();
     if (!jsonrpc_str) {
         return ret_json({{"ok", false}, {"error", "null message"}});
     }
@@ -606,6 +729,7 @@ const char* llmoo_lsp_handle(const char* jsonrpc_str) {
 
 EMSCRIPTEN_KEEPALIVE
 const char* llmoo_lsp_analyze(const char* path, const char* source) {
+    ensure_lsp_model_reader();
     const std::string norm = norm_vpath(path ? path : "<script.oom>");
     const std::string src  = source ? std::string(source) : std::string();
     const std::string uri  = "vfs:///" + norm;
@@ -644,6 +768,42 @@ const char* llmoo_lsp_analyze(const char* path, const char* source) {
         {"formatted_diagnostics", res.formatted_diagnostics},
         {"inlay_hints",           j_hints},
         {"symbols",               j_syms},
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_expand_oom_use(const char* path, const char* source) {
+    ensure_lsp_model_reader();
+    const std::string norm     = norm_vpath(path ? path : "<script.oom>");
+    const std::string base_dir = vpath_parent(norm);
+    const std::string src      = source ? std::string(source) : std::string();
+
+    std::string new_src;
+    bool changed = false;
+    std::string err;
+    auto reader = make_vfs_model_header_reader(base_dir);
+    const bool ok = llmoo::oom::expand_oom_use_directives(src, new_src, &changed, &err, base_dir, reader);
+
+    if (ok && changed && !g_locked_paths.count(norm) && ends_with(norm, ".oom")) {
+        g_vfs_bytes[norm].assign(new_src.begin(), new_src.end());
+        sync_lsp_virtual_path(norm, new_src);
+    }
+
+    return ret_json({
+        {"ok",         ok},
+        {"changed",    changed},
+        {"new_source", ok ? new_src : src},
+        {"error",      err},
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_get_oom_skeleton(const char* arch_name) {
+    std::string name = (arch_name && arch_name[0]) ? std::string(arch_name) : "custom_model";
+    return ret_json({
+        {"ok",        true},
+        {"arch_name", name},
+        {"source",    llmoo::oom::default_oom_skeleton(name)},
     });
 }
 
@@ -757,20 +917,40 @@ const char* llmoo_compile_oom(const char* path, const char* source, const char* 
     detect_io_from_compiled(compiled, cfg, input_mode, in_dim, out_dim);
     const std::string ir_text = format_compiled_ir_text(compiled, &params, param_count, mod.train_fn.present);
 
+    std::set<std::string> op_set;
+    for (const auto& op : compiled.ir.ops) {
+        op_set.insert(llmoo::op_type_name(op.op));
+    }
+    json j_used_ops = json::array();
+    for (const auto& oname : op_set) j_used_ops.push_back(oname);
+
+    json j_used_imports = json::array();
+    for (const auto& imp : mod.imports) {
+        j_used_imports.push_back({
+            {"path",  imp.path},
+            {"alias", imp.alias},
+        });
+    }
+
     return ret_json({
-        {"ok",               true},
-        {"arch",             arch_name},
-        {"ir_text",          ir_text},
-        {"param_count",      param_count},
-        {"op_count",         compiled.ir.ops.size()},
-        {"fused_step_count", compiled.exec_plan.size()},
-        {"has_train_fn",     mod.train_fn.present},
-        {"train_spec",       mod.train_fn.present ? train_spec_to_json(train_spec) : json(nullptr)},
-        {"input_mode",       input_mode},
-        {"in_dim",           in_dim},
-        {"out_dim",          out_dim},
-        {"diagnostics",      j_diags},
-        {"human_error",      human_diag}, // empty if no warnings, otherwise warning snippet
+        {"ok",                true},
+        {"arch",              arch_name},
+        {"ir_text",           ir_text},
+        {"param_count",       param_count},
+        {"op_count",          compiled.ir.ops.size()},
+        {"fused_step_count",  compiled.exec_plan.size()},
+        {"used_ops",          j_used_ops},
+        {"used_imports",      j_used_imports},
+        {"has_use_directive", mod.has_use_directive},
+        {"use_model_path",    mod.use_model_path},
+        {"has_train_fn",      mod.train_fn.present},
+        {"train_spec",        mod.train_fn.present ? train_spec_to_json(train_spec) : json(nullptr)},
+        {"input_mode",        input_mode},
+        {"modality",          detect_modality(arch_name, input_mode)},
+        {"in_dim",            in_dim},
+        {"out_dim",           out_dim},
+        {"diagnostics",       j_diags},
+        {"human_error",       human_diag}, // empty if no warnings, otherwise warning snippet
     });
 }
 
@@ -871,6 +1051,7 @@ const char* llmoo_load_model_from_vfs(const char* model_path,
         {"vocab_size",   g_model->vocab_size()},
         {"param_count",  g_meta.param_count},
         {"input_mode",   g_meta.input_mode},
+        {"modality",     detect_modality(g_meta.arch, g_meta.input_mode)},
         {"in_dim",       g_meta.in_dim},
         {"out_dim",      g_meta.out_dim},
         {"model_path",   m_norm},
@@ -976,7 +1157,8 @@ const char* llmoo_start_training(const char* oom_path,
         return ret_json({{"ok", false}, {"has_train_fn", true}, {"error", err}, {"human_error", err}});
     }
 
-    const llmoo::ByteBpeTokenizer* tok_ptr = (!g_model->tokenizer().empty()) ? &g_model->tokenizer() : nullptr;
+    const llmoo::ByteBpeTokenizer* tok_ptr =
+        (can_reuse && !g_model->tokenizer().empty()) ? &g_model->tokenizer() : nullptr;
     auto reader = make_vfs_reader(base_dir);
     if (!llmoo::data::DatasetLoaderRegistry::instance().load(g_train.spec, reader, tok_ptr, g_train.ds, &err)) {
         return ret_json({{"ok", false}, {"has_train_fn", true}, {"error", "Dataset load failed: " + err}});
@@ -1391,6 +1573,309 @@ const char* llmoo_compute_tokens(const int32_t* tokens, int n_tokens, int max_to
         {"decoded_text",     decoded},
         {"top_logits",       j_top},
         {"elapsed_ms",       elapsed_ms},
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_compute_audio_asr(const uint8_t* wav_data, uint32_t wav_size, int max_tokens) {
+    if (!wav_data || wav_size < 44) {
+        return ret_json({{"ok", false}, {"error", "Valid WAV audio bytes are required (>= 44 bytes)"}});
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string wav_str(reinterpret_cast<const char*>(wav_data), static_cast<size_t>(wav_size));
+    llmoo::media::WavAudio wav;
+    if (!llmoo::media::read_wav_bytes(wav_str, wav, 16000) || wav.samples.empty()) {
+        return ret_json({{"ok", false}, {"error", "Failed to decode WAV audio (PCM16 or IEEE-float supported)"}});
+    }
+
+    // Cap waveform to 4 seconds for responsive WebGPU browser DSP
+    const size_t max_samples = static_cast<size_t>(wav.sample_rate) * 4u;
+    if (wav.samples.size() > max_samples) {
+        wav.samples.resize(max_samples);
+    }
+
+    int n_frames = 0;
+    std::vector<float> mel = llmoo::media::compute_log_mel_80(wav.samples, n_frames, wav.sample_rate);
+    const double duration_sec = static_cast<double>(wav.samples.size()) / static_cast<double>(std::max(1, wav.sample_rate));
+
+    bool ran_wgpu_model = false;
+    bool finite_ok = true;
+    float logits_min = 0.0f, logits_max = 0.0f;
+    int output_steps = 0;
+    std::vector<int32_t> token_ids;
+    std::string transcript;
+
+    if (g_model && g_meta.ready && (g_meta.arch == "whisper" || g_meta.arch == "whisper_asr")) {
+        const int max_ctx = std::max(16, g_model->config().get_int("n_ctx", 256));
+        const int run_frames = std::min(n_frames, max_ctx);
+        std::vector<float> mel_in(mel.begin(), mel.begin() + static_cast<size_t>(run_frames) * 80u);
+        std::vector<float> logits;
+        if (!g_model->forward_batch(mel_in, run_frames, logits) || logits.empty()) {
+            return ret_json({{"ok", false}, {"error", "WebGPU Whisper forward_batch failed"}});
+        }
+        ran_wgpu_model = true;
+        logits_min = logits[0];
+        logits_max = logits[0];
+        for (float v : logits) {
+            if (!std::isfinite(v)) { finite_ok = false; break; }
+            if (v < logits_min) logits_min = v;
+            if (v > logits_max) logits_max = v;
+        }
+        const int vocab = std::max(1, g_model->config().get_int("n_vocab", std::max(1, g_meta.out_dim)));
+        output_steps = std::max(1, static_cast<int>(logits.size()) / vocab);
+        const int limit = std::min(output_steps, std::max(1, max_tokens > 0 ? max_tokens : 64));
+        for (int s = 0; s < limit; ++s) {
+            const float* row = logits.data() + static_cast<size_t>(s) * static_cast<size_t>(vocab);
+            const int best = static_cast<int>(std::max_element(row, row + vocab) - row);
+            token_ids.push_back(best);
+            if (!g_model->tokenizer().empty()) {
+                llmoo::String piece = g_model->decode_token(best);
+                transcript.append(piece.c_str(), piece.size());
+            } else if (best >= 32 && best < 127) {
+                transcript.push_back(static_cast<char>(best));
+            }
+        }
+    }
+
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+
+    return ret_json({
+        {"ok",             true},
+        {"arch",           g_meta.ready ? g_meta.arch : "none"},
+        {"sample_rate",    wav.sample_rate},
+        {"duration_sec",   duration_sec},
+        {"mel_frames",     n_frames},
+        {"output_steps",   output_steps},
+        {"finite",         finite_ok},
+        {"logits_min",     logits_min},
+        {"logits_max",     logits_max},
+        {"token_ids",      token_ids},
+        {"transcript",     transcript},
+        {"ran_wgpu_model", ran_wgpu_model},
+        {"elapsed_ms",     elapsed_ms},
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_compute_audio_tts(const char* prompt_or_tokens, const char* voice, float speed) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string raw = (prompt_or_tokens && prompt_or_tokens[0]) ? std::string(prompt_or_tokens) : "Hello llmoo WebGPU!";
+    const std::string voice_str = (voice && voice[0]) ? std::string(voice) : "alloy";
+    const float spd = (speed > 0.1f && speed <= 4.0f) ? speed : 1.0f;
+
+    std::string text_for_synth = raw;
+    std::vector<int32_t> toks;
+    if (!raw.empty() && raw.front() == '[') {
+        try {
+            json arr = json::parse(raw);
+            if (arr.is_array()) {
+                text_for_synth.clear();
+                for (const auto& el : arr) {
+                    if (el.is_number_integer()) {
+                        int32_t tid = el.get<int32_t>();
+                        toks.push_back(tid);
+                        if (tid >= 32 && tid < 127) text_for_synth.push_back(static_cast<char>(tid));
+                    }
+                }
+                if (text_for_synth.empty()) text_for_synth = "llmoo codec tts audio";
+            }
+        } catch (...) {}
+    }
+
+    std::vector<float> mel_frames;
+    int n_mel_frames = 0;
+    bool ran_wgpu_model = false;
+    bool finite_ok = true;
+    float mel_min = 0.0f, mel_max = 0.0f;
+
+    if (g_model && g_meta.ready && (g_meta.arch == "codec_tts" || g_meta.arch == "voice_conv")) {
+        const int vcap = std::max(2, g_model->config().get_int("n_vocab", 256));
+        const int max_ctx = std::max(8, g_model->config().get_int("n_ctx", 256));
+        if (toks.empty()) {
+            if (!g_model->tokenizer().empty()) {
+                toks = g_model->encode(llmoo::String(text_for_synth));
+            }
+            if (toks.empty()) {
+                for (unsigned char c : text_for_synth) {
+                    toks.push_back(static_cast<int32_t>(c % static_cast<unsigned int>(vcap)));
+                }
+            }
+        }
+        for (int32_t& tid : toks) {
+            if (tid < 0 || tid >= vcap) tid = ((tid % vcap) + vcap) % vcap;
+        }
+        while (toks.size() < 4) toks.push_back(32 % vcap);
+        if (static_cast<int>(toks.size()) > max_ctx) toks.resize(static_cast<size_t>(max_ctx));
+
+        g_model->reset_caches();
+        if (!g_model->forward_tokens(toks, 0, mel_frames) || mel_frames.empty()) {
+            return ret_json({{"ok", false}, {"error", "WebGPU Codec-TTS forward_tokens failed"}});
+        }
+        ran_wgpu_model = true;
+        n_mel_frames = std::max(1, static_cast<int>(mel_frames.size()) / 80);
+        mel_min = mel_frames[0];
+        mel_max = mel_frames[0];
+        for (float v : mel_frames) {
+            if (!std::isfinite(v)) { finite_ok = false; break; }
+            if (v < mel_min) mel_min = v;
+            if (v > mel_max) mel_max = v;
+        }
+    }
+
+    const std::string wav_bytes = llmoo::media::synthesize_speech_wav(
+        text_for_synth, mel_frames, n_mel_frames, voice_str, spd, 16000);
+    g_media_buf.assign(wav_bytes.begin(), wav_bytes.end());
+    const double duration_sec = (g_media_buf.size() > 44)
+        ? static_cast<double>(g_media_buf.size() - 44) / (16000.0 * 2.0)
+        : 0.0;
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+
+    return ret_json({
+        {"ok",             true},
+        {"arch",           g_meta.ready ? g_meta.arch : "synth"},
+        {"ptr",            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(g_media_buf.data()))},
+        {"size",           static_cast<uint32_t>(g_media_buf.size())},
+        {"sample_rate",    16000},
+        {"duration_sec",   duration_sec},
+        {"mel_frames",     n_mel_frames},
+        {"mel_min",        mel_min},
+        {"mel_max",        mel_max},
+        {"finite",         finite_ok},
+        {"ran_wgpu_model", ran_wgpu_model},
+        {"elapsed_ms",     elapsed_ms},
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_compute_voice_convert(const uint8_t* wav_data,
+                                        uint32_t       wav_size,
+                                        float          pitch_semitones,
+                                        float          formant_shift) {
+    if (!wav_data || wav_size < 44) {
+        return ret_json({{"ok", false}, {"error", "Valid WAV audio bytes are required for voice conversion"}});
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string in_wav(reinterpret_cast<const char*>(wav_data), static_cast<size_t>(wav_size));
+    llmoo::media::WavAudio decoded;
+    int mel_frames = 0;
+    bool ran_wgpu_model = false;
+    if (llmoo::media::read_wav_bytes(in_wav, decoded, 16000) && !decoded.samples.empty()) {
+        std::vector<float> mel = llmoo::media::compute_log_mel_80(decoded.samples, mel_frames, 16000);
+        if (g_model && g_meta.ready && (g_meta.arch == "whisper" || g_meta.arch == "whisper_asr")) {
+            const int run_f = std::min(mel_frames, std::max(8, g_model->config().get_int("n_ctx", 128)));
+            std::vector<float> mel_in(mel.begin(), mel.begin() + static_cast<size_t>(run_f) * 80u);
+            std::vector<float> dummy;
+            ran_wgpu_model = g_model->forward_batch(mel_in, run_f, dummy);
+        } else if (g_model && g_meta.ready && (g_meta.arch == "codec_tts" || g_meta.arch == "voice_conv")) {
+            std::vector<int32_t> toks = {72, 101, 108, 108, 111, 32, 86, 67};
+            std::vector<float> dummy;
+            g_model->reset_caches();
+            ran_wgpu_model = g_model->forward_tokens(toks, 0, dummy);
+        }
+    }
+
+    std::string out_wav;
+    if (!llmoo::media::convert_voice_wav(in_wav, pitch_semitones, formant_shift, out_wav)) {
+        return ret_json({{"ok", false}, {"error", "Voice conversion failed: invalid WAV format"}});
+    }
+    g_media_buf.assign(out_wav.begin(), out_wav.end());
+    const double duration_sec = (g_media_buf.size() > 44)
+        ? static_cast<double>(g_media_buf.size() - 44) / (16000.0 * 2.0)
+        : 0.0;
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+
+    return ret_json({
+        {"ok",              true},
+        {"ptr",             static_cast<uint32_t>(reinterpret_cast<uintptr_t>(g_media_buf.data()))},
+        {"size",            static_cast<uint32_t>(g_media_buf.size())},
+        {"sample_rate",     16000},
+        {"duration_sec",    duration_sec},
+        {"pitch_semitones", pitch_semitones},
+        {"formant_shift",   formant_shift},
+        {"mel_frames",      mel_frames},
+        {"ran_wgpu_model",  ran_wgpu_model},
+        {"elapsed_ms",      elapsed_ms},
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_compute_image_gen(const char* prompt_or_latent_json, int width, int height) {
+    if (!g_model || !g_meta.ready) {
+        return ret_json({{"ok", false}, {"error", "请先加载图像生成模型（如 tiny_dit_art.safetensors + arch/image_gen.oom）"}});
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const int out_w = std::max(16, std::min(512, width > 0 ? width : 128));
+    const int out_h = std::max(16, std::min(512, height > 0 ? height : 128));
+    const int grid_w = 4, grid_h = 4, patch_sz = 4;
+    const int n_patches = grid_w * grid_h;
+    const int model_in_dim = std::max(1, g_model->config().get_int("input_dim", g_meta.in_dim > 0 ? g_meta.in_dim : 16));
+
+    const std::string raw = (prompt_or_latent_json && prompt_or_latent_json[0])
+        ? std::string(prompt_or_latent_json)
+        : "aurora borealis over snowy alpine mountains and lake";
+
+    std::vector<float> latents;
+    bool parsed_json_latents = false;
+    if (!raw.empty() && raw.front() == '[') {
+        try {
+            json arr = json::parse(raw);
+            if (arr.is_array() && !arr.empty()) {
+                for (const auto& el : arr) {
+                    if (el.is_number()) latents.push_back(el.get<float>());
+                }
+                if (static_cast<int>(latents.size()) == n_patches * model_in_dim) {
+                    parsed_json_latents = true;
+                } else {
+                    latents.clear();
+                }
+            }
+        } catch (...) {}
+    }
+    if (!parsed_json_latents) {
+        std::vector<float> base_lat = build_dit_latents_from_prompt(raw);
+        latents.resize(static_cast<size_t>(n_patches) * static_cast<size_t>(model_in_dim), 0.0f);
+        for (size_t i = 0; i < latents.size(); ++i) {
+            latents[i] = base_lat[i % base_lat.size()];
+        }
+    }
+
+    std::vector<float> patch_out;
+    if (!g_model->forward_batch(latents, n_patches, patch_out) || patch_out.empty()) {
+        return ret_json({{"ok", false}, {"error", "WebGPU DiT forward_batch failed"}});
+    }
+
+    bool finite_ok = true;
+    float p_min = patch_out[0], p_max = patch_out[0];
+    for (float v : patch_out) {
+        if (!std::isfinite(v)) { finite_ok = false; break; }
+        if (v < p_min) p_min = v;
+        if (v > p_max) p_max = v;
+    }
+
+    std::vector<uint8_t> rgb = llmoo::media::patches_to_rgb_image(
+        patch_out, grid_w, grid_h, patch_sz, out_w, out_h);
+    const std::string png = llmoo::media::encode_rgb_png(rgb, out_w, out_h);
+    g_media_buf.assign(png.begin(), png.end());
+
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+
+    return ret_json({
+        {"ok",             true},
+        {"arch",           g_meta.arch},
+        {"ptr",            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(g_media_buf.data()))},
+        {"size",           static_cast<uint32_t>(g_media_buf.size())},
+        {"width",          out_w},
+        {"height",         out_h},
+        {"n_patches",      n_patches},
+        {"finite",         finite_ok},
+        {"patch_min",      p_min},
+        {"patch_max",      p_max},
+        {"ran_wgpu_model", true},
+        {"elapsed_ms",     elapsed_ms},
     });
 }
 

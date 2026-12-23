@@ -92,7 +92,14 @@ PIDS=()
 compile_one() {
     local src="$1"
     local obj="$2"
+    # Recompile if source or any header under include/llmoo is newer than object
+    local need=0
     if [ ! -f "${obj}" ] || [ "${src}" -nt "${obj}" ] || [ "${ROOT_DIR}/scripts/build_web.sh" -nt "${obj}" ]; then
+        need=1
+    elif [ -n "$(find "${ROOT_DIR}/include/llmoo" -type f -newer "${obj}" -print -quit 2>/dev/null)" ]; then
+        need=1
+    fi
+    if [ "${need}" -eq 1 ]; then
         "${EMXX}" "${CXXFLAGS[@]}" -c "${src}" -o "${obj}"
     fi
 }
@@ -131,6 +138,8 @@ EXPORTED_FUNCS=(
     "_llmoo_vfs_remove_file"
     "_llmoo_lsp_handle"
     "_llmoo_lsp_analyze"
+    "_llmoo_expand_oom_use"
+    "_llmoo_get_oom_skeleton"
     "_llmoo_compile_oom"
     "_llmoo_init_from_oom"
     "_llmoo_load_model_from_vfs"
@@ -141,6 +150,10 @@ EXPORTED_FUNCS=(
     "_llmoo_compute_tensor"
     "_llmoo_compute_text"
     "_llmoo_compute_tokens"
+    "_llmoo_compute_audio_asr"
+    "_llmoo_compute_audio_tts"
+    "_llmoo_compute_voice_convert"
+    "_llmoo_compute_image_gen"
 )
 EXPORTED_FUNCS_CSV="$(IFS=,; echo "${EXPORTED_FUNCS[*]}")"
 
@@ -163,31 +176,90 @@ echo "[build_web] Linking WebGPU WASM module -> web/dist/llmoo_web.min.js + llmo
 mv -f "${DIST_DIR}/llmoo_web.js" "${DIST_DIR}/llmoo_web.min.js"
 
 echo "[build_web] Assembling self-contained pure-frontend dist assets..."
-rm -rf "${DIST_DIR}/assets"
+rm -rf "${DIST_DIR}/assets" "${DIST_DIR}/vendor" "${DIST_DIR}/levels"
 mkdir -p \
+    "${DIST_DIR}/vendor" \
+    "${DIST_DIR}/levels" \
     "${DIST_DIR}/assets/docs" \
     "${DIST_DIR}/assets/arch/blocks" \
+    "${DIST_DIR}/assets/levels/blocks" \
     "${DIST_DIR}/assets/data/mnist" \
     "${DIST_DIR}/assets/models/llama2c" \
     "${DIST_DIR}/assets/data/llama2c"
+
+# Offline vendor bundles (CodeMirror 6 + Vim, JSZip)
+cp -f "${ROOT_DIR}/web/vendor/codemirror6.min.js" "${DIST_DIR}/vendor/codemirror6.min.js"
+cp -f "${ROOT_DIR}/web/vendor/jszip.min.js"       "${DIST_DIR}/vendor/jszip.min.js"
+
+# 9-Level guided curriculum bundle
+cp -f "${ROOT_DIR}/web/levels/curriculum.min.js"  "${DIST_DIR}/levels/curriculum.min.js"
 
 # Immutable bundled documentation
 cp -f "${ROOT_DIR}/README.md"    "${DIST_DIR}/assets/docs/README.md"
 cp -f "${ROOT_DIR}/OOM-AGENT.md" "${DIST_DIR}/assets/docs/OOM-AGENT.md"
 
 # Built-in editable .oom architecture scripts
-cp -f "${ROOT_DIR}/arch/mnist_mlp.oom"         "${DIST_DIR}/assets/arch/mnist_mlp.oom"
-cp -f "${ROOT_DIR}/arch/llama2c.oom"           "${DIST_DIR}/assets/arch/llama2c.oom"
-cp -f "${ROOT_DIR}/arch/qwen3.oom"             "${DIST_DIR}/assets/arch/qwen3.oom"
+for oom_f in mnist_mlp.oom llama2c.oom qwen3.oom whisper.oom codec_tts.oom image_gen.oom; do
+    cp -f "${ROOT_DIR}/arch/${oom_f}" "${DIST_DIR}/assets/arch/${oom_f}"
+done
 cp -f "${ROOT_DIR}/arch/blocks/swiglu_ffn.oom" "${DIST_DIR}/assets/arch/blocks/swiglu_ffn.oom"
 
+# 9-Level curriculum datasets, blocks, audio & multimodal model checkpoints
+cp -rf "${ROOT_DIR}/web/assets/levels/"* "${DIST_DIR}/assets/levels/"
+
 # MNIST subset IDX files
-cp -f "${ROOT_DIR}/web/assets/mnist_subset/"*  "${DIST_DIR}/assets/data/mnist/"
+cp -f "${ROOT_DIR}/web/assets/mnist_subset/"* "${DIST_DIR}/assets/data/mnist/"
 
 # llama2.c model, tokenizer, and training corpus
 cp -f "${ROOT_DIR}/web/assets/llama2c/stories260K.bin"        "${DIST_DIR}/assets/models/llama2c/stories260K.bin"
 cp -f "${ROOT_DIR}/web/assets/llama2c/tokenizer.bin"          "${DIST_DIR}/assets/models/llama2c/tokenizer.bin"
 cp -f "${ROOT_DIR}/web/assets/llama2c/tinystories_sample.txt" "${DIST_DIR}/assets/data/llama2c/tinystories_sample.txt"
+
+echo "[build_web] Generating instant-paint web/dist/vfs_text_preload.min.js..."
+"${PYTHON3}" - "${ROOT_DIR}" "${DIST_DIR}/vfs_text_preload.min.js" <<'PYEOF'
+import json
+import os
+import sys
+
+root_dir = sys.argv[1]
+out_path = sys.argv[2]
+
+entries_spec = [
+    ("README.md", "README.md", "doc", True),
+    ("OOM-AGENT.md", "OOM-AGENT.md", "doc", True),
+    ("arch/mnist_mlp.oom", "arch/mnist_mlp.oom", "oom", False),
+    ("arch/llama2c.oom", "arch/llama2c.oom", "oom", False),
+    ("arch/qwen3.oom", "arch/qwen3.oom", "oom", False),
+    ("arch/whisper.oom", "arch/whisper.oom", "oom", False),
+    ("arch/codec_tts.oom", "arch/codec_tts.oom", "oom", False),
+    ("arch/image_gen.oom", "arch/image_gen.oom", "oom", False),
+    ("arch/blocks/swiglu_ffn.oom", "arch/blocks/swiglu_ffn.oom", "oom", False),
+    ("levels/blocks/gated_ffn.oom", "web/assets/levels/blocks/gated_ffn.oom", "oom", False),
+    ("levels/blocks/tiny_swiglu_ffn.oom", "web/assets/levels/blocks/tiny_swiglu_ffn.oom", "oom", False),
+    ("data/llama2c/tinystories_sample.txt", "web/assets/llama2c/tinystories_sample.txt", "text", False),
+]
+
+items = []
+for vpath, rel_src, kind, locked in entries_spec:
+    full = os.path.join(root_dir, rel_src)
+    with open(full, "r", encoding="utf-8") as f:
+        text = f.read()
+    items.append({
+        "path": vpath,
+        "kind": kind,
+        "locked": locked,
+        "text": text,
+    })
+
+payload = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+js = (
+    "/* Auto-generated by scripts/build_web.sh — Instant t=0 VFS Text Preload */\n"
+    "(function(r){r.LLMOO_VFS_PRELOAD=" + payload + ";})(typeof window!=='undefined'?window:globalThis);\n"
+)
+with open(out_path, "w", encoding="utf-8") as f:
+    f.write(js)
+print(f"[build_web] Generated {out_path} ({len(js)} bytes, {len(items)} files)")
+PYEOF
 
 # Copy frontend HTML/CSS/JS (*.min.js only!) if present
 for f in index.html style.css worker.min.js app.min.js; do
