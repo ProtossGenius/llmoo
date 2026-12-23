@@ -1,0 +1,19 @@
+// Reusable 2D Pre-Norm SwiGLU Feed-Forward Sub-Operator (Level 4)
+// Import with: import "levels/blocks/gated_ffn.oom" as gated_ffn
+
+fn arch(cfg: Config) -> Arch {
+    let d_model = cfg.int("d_model", 64);
+    let d_ff    = cfg.int("d_ff", 128);
+
+    weight norm("norm.weight"): f32[d_model]       init(ones);
+    weight gate("gate.weight"): f32[d_model, d_ff] init(he_normal);
+    weight up("up.weight"):     f32[d_model, d_ff] init(he_normal);
+    weight down("down.weight"): f32[d_ff, d_model] init(xavier_uniform);
+}
+
+fn forward(a: Arch, x: f32[B, a.d_model]) -> f32[B, a.d_model] {
+    let h    = x >> rmsnorm(a.norm);
+    let gate = h >> linear(a.gate);
+    let up   = h >> linear(a.up);
+    return up >> swiglu(gate) >> linear(a.down);
+}

@@ -1,0 +1,19 @@
+// Reusable 3D Pre-Norm SwiGLU Residual Block for Tiny Transformers (Level 6)
+// Import with: import "levels/blocks/tiny_swiglu_ffn.oom" as tiny_ffn
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd = cfg.int("n_embd", 64);
+    let n_ff   = cfg.int("n_ff", 128);
+
+    weight ffn_norm("ffn_norm.weight"): f32[n_embd]       init(ones);
+    weight ffn_gate("ffn_gate.weight"): f32[n_embd, n_ff] init(he_normal);
+    weight ffn_up("ffn_up.weight"):     f32[n_embd, n_ff] init(he_normal);
+    weight ffn_down("ffn_down.weight"): f32[n_ff, n_embd] init(xavier_uniform);
+}
+
+fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> f32[B, L, a.n_embd] {
+    let fh   = x >> rmsnorm(a.ffn_norm);
+    let gate = fh >> linear(a.ffn_gate);
+    let up   = fh >> linear(a.ffn_up);
+    return up >> swiglu(gate) >> linear(a.ffn_down) >> add(x);
+}
