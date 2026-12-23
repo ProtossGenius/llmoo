@@ -5,8 +5,8 @@
 ## 核心特性
 
 - **强类型 `.oom` 模型与训练描述 DSL（`fn arch` + `fn forward` + 可选 `fn train`）**
-  - 彻底移除 C++ 硬编码模型构图（`src/arch/*.cpp`），全部模型架构均通过 `arch/*.oom` 脚本声明：每个 `.oom` 包含 `fn arch(cfg: Config) -> Arch`（统一声明配置、权重/可选/回退/初始化与持久化 `cache`）、`fn forward(a: Arch, input: dtype[dims...]) -> dtype[dims...]`（显式输入输出多维张量类型 + 中间变量全自动类型与符号形状推导），以及可选的 **`fn train(a: Arch, cfg: Config) -> TrainSpec`**（声明式数据集格式、优化器、检查点与日志模板）。完整语言与训练规范见 [`OOM-AGENT.md`](OOM-AGENT.md)。
-  - 构建期由 `cmake/embed_oom.py` 自动内嵌为默认注册表，同时支持 `--oom <file.oom>` 与 `<model_dir>/model.oom` 运行期热覆盖加载；提供 Rust/Clang 风格带源码上下文与拼写提示的诊断输出（`E001`–`E055` / `W001`）以及可复用的内存态 **`OomLspSession`**（同时驱动独立 `oom-lsp` 与即将到来的浏览器 `web/` Web Studio）。
+  - 彻底移除 C++ 硬编码模型构图（`src/arch/*.cpp`），全部模型架构均通过 `arch/*.oom` 脚本声明：每个 `.oom` 包含 `fn arch(cfg: Config) -> Arch`（统一声明配置、权重/可选/回退/8 种 `init(...)` 初始化与持久化 `cache`）、`fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> dtype[dims...]`（显式多维符号张量类型 + 中间变量全自动类型与符号形状推导），以及可选的 **`fn train(a: Arch, cfg: Config) -> TrainSpec`**（声明式数据集格式、优化器、检查点与日志模板）。支持 **`@use("path/to/model.gguf")`** 毫秒级仅读文件头自动合成 `fn arch` 并在保存/编译时自动移除 `@use`。完整语言与训练规范见 [`OOM-AGENT.md`](OOM-AGENT.md)。
+  - 构建期由 `cmake/embed_oom.py` 自动内嵌为默认注册表，同时支持 `--oom <file.oom>` 与 `<model_dir>/model.oom` 运行期热覆盖加载；提供 Rust/Clang 风格带源码上下文与拼写提示的诊断输出（`E001`–`E055` / `W001`，全部 18 个 `arch/**/*.oom` 零报错零警告）以及可复用的内存态 **`OomLspSession`**（同时驱动独立 `oom-lsp` 与纯前端 `web/` WebGPU Studio，提供 `[2D Tensor]`/`[3D Tensor]`/`[2D Weight]`/`[KV Cache]`/`[Initializer]`/`[Model File]` 等领域具体类型补全与悬停提示）。
   - `compile_ir(...)` 在编译阶段自动分析每个缓存的 `length`、`feature_dim`、`per_layer`、`n_layers`、`total_bytes`，同时执行反向活跃性（backward liveness）分析，自动对 Prefill 阶段末尾单 token 之后的算子插入切片优化。
 - **跨平台默认 WebGPU 后端（`WGPU`）与 Apple Silicon MLX Metal 4 NAX 后端**
   - **WebGPU (`WGPU`) 默认后端**：彻底移除第三方 `ggml` 依赖，基于统一 `WgpuHal` 同时支持桌面原生 `wgpu-native`（Metal / Vulkan / DX12）与浏览器 `WebGPU + Emscripten WASM`，共享 **53 个纯 WGSL 1.0 计算着色器**，原生支持 `F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q6_K` GPU 核内解量化、在线流式 Softmax GQA Attention、GPU `argmax`（仅回传 4 字节）以及**全 GPU 反向传播 + AdamW/SGD 训练**（2D 分类、Causal LM `train_step_tokens`、MSE 回归）。
@@ -27,8 +27,18 @@
   - `llmoo::data::DatasetLoaderRegistry` 统一抽象 `FileReadProvider`（原生磁盘与浏览器 WASM VFS 共用一套加载器），内置 `idx`、`token_bin`、`text_tokens`、`csv`、`jsonl` 五种格式加载器并支持用户自定义 `register_loader(...)` 插件及 `format_train_log_line(...)` 自定义日志模板。
   - `Model::init_empty(...)` 支持直接从 `.oom` `fn arch` 随机初始化空模型（Kaiming/He 与 Xavier 初始化），通过 `Model::train(...)` / `Model::train_step_tokens(...)`（AdamW / SGD + Cross-Entropy / MSE）完成端到端 GPU/CPU 训练，并支持 `Model::save(...)` / `Model::save_to_memory(...)` 多格式导出（GGUF / Safetensors / Llama2C / LlmooNative）与跨后端（`WGPU` ↔ `MLX` ↔ `CPU`）无损加载推理。
   - 内置标准 **MNIST 手写数字识别**训练/评测程序（`train_mnist`，支持 `--oom` 提取 `fn train` 规范与 `--format` 指定导出格式）。
-- **面向浏览器的 WebGPU Studio（`web/`，即将上线）**
-  - 核心 `.oom` 编译器、`OomLspSession`、`llmoo::io` 内存读写、`DatasetLoaderRegistry` VFS 与 `wgpu_hal_wasm.cpp` 均已完成 Emscripten WASM（`em++ -O2 -std=c++20 -D__EMSCRIPTEN__ -DLLMOO_BACKEND_WGPU`）零错误编译对齐，为即将落地的浏览器端零安装 `.oom` IDE + WebGPU 训练/推理工作台（`web/`）奠定完整基础设施。
+- **纯前端 WebGPU Studio 与 9 关深度学习闯关课程（`web/`）**
+  - 基于 Emscripten WASM + WebGPU（`wgpu_hal_wasm.cpp`）+ 离线打包的 CodeMirror 6（`web/vendor/codemirror6.min.js`，内置 Vim 模式）+ JSZip（`web/vendor/jszip.min.js`）+ 实时内存态 `OomLspSession` 构建零后端、零安装的浏览器 `.oom` IDE + GPU 训练/推理工作台。
+  - 内置 **9 关循序渐进的深度学习闯关游戏**（`web/levels/curriculum.min.js` + `web/assets/levels/*`，全部在真实 `WgpuBackend` 上验证通过）：
+    1. **Lv 1 线性变换与单层感知机**（`linear`）
+    2. **Lv 2 多层感知机与非线性激活**（`linear` + `relu` 突破线性分类上限）
+    3. **Lv 3 深层归一化与真实 MNIST 手写数字**（`rmsnorm` + 真实 IDX 数据集）
+    4. **Lv 4 残差连接、SwiGLU 与 `import` 子算子复用**（`import "levels/blocks/gated_ffn.oom"` + `swiglu` + `add`）
+    5. **Lv 5 波形频谱识别**（`layernorm` + `gelu` + `add` 32D 时序信号分类）
+    6. **Lv 6 亲手训练自回归 Transformer**（`embedding` + `rope_neox` + `gqa_attention` + `swiglu` Causal LM）
+    7. **Lv 7 Challenge：`llama2.c` 故事大模型**（`stories260K.bin` + KV-Cache 自回归文本生成）
+    8. **Lv 8 Challenge：Whisper ASR & Codec-TTS 语音合成**（`conv1d` + `bidir_attention` + `cross_attention`，输入 WAV 识别与生成可播放 PCM16 WAV）
+    9. **Lv 9 Challenge：Diffusion Transformer (DiT) 文生图**（`tiny_dit_art.safetensors` + `arch/image_gen.oom` 生成 128×128 RGB PNG 艺术画）
 - **开发者与 Agent 指南**
   - 完整算子清单（`LLMOO_OP_LIST`）、`cached_var` 编译 Pass、新模型接入步骤、新算子开发流程与后端优化规范详见 [`AGENT.md`](AGENT.md)；`.oom` 语法与 `fn train` 训练 DSL 完整指南详见 [`OOM-AGENT.md`](OOM-AGENT.md)。
 
@@ -44,7 +54,7 @@ llmoo/
 ├── CMakePresets.json           # wgpu-release / mlx-release / cuda-release / rocm-release / cpu-release 预设
 ├── Makefile                    # 快捷构建与测试入口
 ├── arch/                       # 全部模型架构的强类型 .oom 脚本（qwen2/qwen3/qwen4/llama2c/gemma4/mnist_mlp.oom 等）
-├── web/assets/                 # 内置演示资产（llama2c stories260K + tokenizer + tinystories_sample & mnist_subset，亦供即将上线的 web/ Web Studio 使用）
+├── web/                        # 纯前端 WebGPU Studio（WASM 桥接、离线 CodeMirror6/JSZip、9 关闯关课程与内置演示资产）
 ├── tools/oom_lsp/              # 强类型 .oom LSP 语言服务器 stdio 包装（核心引擎在 src/oom/lsp_session.cpp）
 ├── cmake/                      # embed_oom.py（自动嵌入 .oom）
 ├── include/llmoo/
@@ -329,11 +339,23 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
 }
 ```
 
-### 2. 强类型张量、缓存模式与常用语法要素
+### 2. 强类型符号张量、`@use("...")` 自动合成、8 种权重初始化与缓存模式
 
-- **多维张量类型**：`dtype[dim0, dim1, ...]`，支持 `f32`、`f16`、`bf16`、`i32`、`i64`、`q8_0`、`q4_0`、`q4_1`、`q5_0`、`q4_k`、`q6_k`、`iq4_xs`。维度可为常量、`a.n_embd` / `n_head * head_dim` 符号表达式、自由批/序列维度（`B`, `L`）或通配符 `_`。若 `linear` / `add` / `cache_append` / `return` 的维度、秩或数据类型不匹配，编译器与 `oom-lsp` 会在静态检查阶段直接报错。
+- **多维符号张量类型（`f32[B, L, a.n_embd]`）**：`dtype[dim0, dim1, ...]`，支持 `f32`、`f16`、`bf16`、`i32`、`i64`、`q8_0`、`q4_0`、`q4_1`、`q5_0`、`q4_k`、`q6_k`、`iq4_xs`。维度可为常量、`a.n_embd` / `n_head * head_dim` 符号表达式、自由批/序列维度（`B`, `L`）或通配符 `_`。若 `linear` / `add` / `cache_append` / `return` 的维度、秩或数据类型不匹配，编译器与 `oom-lsp` 会在静态检查阶段直接报错，并在补全/悬停中展示 `[2D Tensor]`、`[3D Tensor]`、`[2D Weight]`、`[Quant 2D Weight]`、`[KV Cache]` 等具体领域类型。
+- **`@use("...")` 仅读文件头自动合成 `fn arch`**：在文件顶部或 `fn arch` 上方/内部写入 `@use("models/qwen2.5-0.5b-instruct-q8_0.gguf")`（支持 GGUF / Safetensors 单文件或分片目录 / Llama2C `.bin` / LlmooNative `.llmoo`），`oom-lsp` 会毫秒级仅解析文件头虚拟合成 `fn arch` 以提供实时 `a.`/`b.` 补全与类型检查，并在保存（Neovim `BufWritePre` / `:OomExpandUse` -> `oom/expandUse`）或编译时自动展开 `fn arch` 并移除 `@use(...)`。
 - **配置读取（`cfg`）**：`cfg.int("key", default)`、`cfg.float(...)`、`cfg.bool(...)`、`cfg.str(...)`、`cfg.int_list(...)`、`cfg.str_list(...)`、`cfg.has(...)`。
-- **权重修饰符**：`optional`（权重缺失时跳过）、`fallback(other_weight)`（如 tied `output.weight` 回退至 `token_embd`）、`init(he_normal | xavier_uniform | zeros | ones | normal)`（供 `Model::init_empty` 从零初始化与训练使用）、`frozen`（冻结参数不更新梯度）。
+- **权重修饰符与 8 种 `init(...)` 初始化器**：支持 `optional`、`fallback(other_weight)`、`frozen` 与 `init(...)`（在编辑器输入 `init(` 即弹出全部 8 种初始化器及公式说明，WGPU/MLX/CPU/CUDA/ROCm 五端完全一致）：
+
+  | 初始化器 | 公式 / 分布 | 适用场景 |
+  | :--- | :--- | :--- |
+  | `he_normal` | `N(0, sqrt(2 / fan_in))` | Kaiming 正态，`relu`/`silu`/`swiglu` 隐藏层 |
+  | `he_uniform` | `U(-sqrt(6 / fan_in), +lim)` | Kaiming 均匀，`relu`/`silu` 隐藏层 |
+  | `xavier_uniform` | `U(-sqrt(6 / (fan_in + fan_out)), +lim)` | Glorot 均匀，输出层、注意力投影与 `tanh`/`sigmoid` |
+  | `xavier_normal` | `N(0, sqrt(2 / (fan_in + fan_out)))` | Glorot 正态，平衡前向激活与反向梯度方差 |
+  | `zeros` | `0.0` | bias 偏置项与零起点残差门控 |
+  | `ones` | `1.0` | `rmsnorm` / `layernorm` 缩放权重 |
+  | `normal` | `N(0, 0.02)` | Embedding 词嵌入与 Transformer 权重 |
+  | `uniform` | `U(-0.05, 0.05)` | 对称小范围均匀随机权重 |
 - **三种声明式持久化缓存（`cache`）**：
   - `Append<dtype>[len, dim]`：自回归 KV Cache（`cache_append(...)`），`len=0` 时由 `compile_ir` 自动绑定 `cfg.n_ctx`。
   - `Ring<dtype>[window, dim]`：固定滑窗循环缓存（`cache_ring(...)`），用于 SWA 滑动窗口注意力与 Conv1D 卷积历史。
@@ -385,7 +407,7 @@ import "xxx.oom" as xxx mapping {"xxx.weight": "new.weight", ...}
   ./build_mlx/verify_qwen --oom arch/qwen3.oom /path/to/qwen3.gguf "Hello" 32
   ./build_mlx/llmoo_server --model /path/to/model.gguf --oom /path/to/custom.oom --port 8080
   ```
-- **强类型语言服务器 `oom-lsp`**：独立于计算后端编译（`./build/oom-lsp`，macOS/Linux 预编译二进制发布在 `oom-lsp-release` 分支），为 Neovim 等编辑器提供实时类型/形状错误诊断、自动推导类型 Inlay Hints、Hover 悬停类型与算子文档、`>>` 与 `.` 自动补全、函数签名提示、跨文件 `import` 跳转定义（`gd`）与代码格式化。
+- **强类型语言服务器 `oom-lsp`**：独立于计算后端编译（`./build/oom-lsp`，macOS `arm64`/`x86_64` 与静态 Linux `x86_64`/`arm64` 预编译二进制发布在 `oom-lsp-release` 分支），为 Neovim 与 Web Studio 提供实时类型/形状错误诊断、自动推导类型 Inlay Hints、Hover 悬停具体领域类型与算子文档、`.`/`>`/`:`/`@`/`(`/`"`/`/` 七触发符即时自动补全（含 `a.`/`b.` 领域类型、`init(` 8 种初始化器、`@use("...")` / `import "..."` 路径补全）、保存时 `@use` 自动展开（`oom/expandUse`）、新建 `.oom` 三函数骨架模板、跨文件 `import` 跳转定义（`gd`）与代码格式化。
 
 ---
 

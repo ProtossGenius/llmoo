@@ -22,12 +22,13 @@ This manual is the authoritative reference for authoring, debugging, importing, 
 
 ```oom
 @arch("my_model", "my_model_alias")     // Optional architecture registry name(s)
+// @use("models/qwen2.5-0.5b.gguf")     // Optional: auto-synthesize fn arch from model header (auto-removed on save/compile)
 
 import "blocks/swiglu_ffn.oom"          // Optional sub-graph module imports
 
-fn arch(cfg: Config) -> Arch { ... }    // Required: config, weights, caches, layers
+fn arch(cfg: Config) -> Arch { ... }    // Required (or auto-synthesized via @use): config, weights, caches, layers
 
-fn forward(a: Arch, ...) -> f32[...] {  // Required: typed forward computation graph
+fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> f32[B, L, a.n_vocab] { // Required: typed forward computation graph
     ...
     return logits;
 }
@@ -37,6 +38,8 @@ fn train(a: Arch, cfg: Config) -> TrainSpec { // Optional: declarative training 
     return train_spec(...);
 }
 ```
+
+> **Default 3-Function Skeleton**: Creating a new `*.oom` file in Neovim (or calling `default_oom_skeleton()` in C++/Web Studio) populates a valid zero-diagnostic 3-function template (`@arch`, `fn arch`, `fn forward`, `fn train`).
 
 ### Comments & Literals
 - Line comments: `// ...` (do **not** use `#`)
@@ -65,11 +68,13 @@ fn train(a: Arch, cfg: Config) -> TrainSpec { // Optional: declarative training 
 ## 3. Type System & Symbolic Shape Inference
 
 ### Tensor Types (`dtype[dim0, dim1, ...]`)
-In `.oom`, multi-dimensional tensors are written directly as **`dtype[dim0, dim1, ...]`** (corresponding conceptually to `Tensor<dtype, rank>`):
+In `.oom`, multi-dimensional tensors are written directly as **symbolic tensor types `dtype[dim0, dim1, ...]`** (for example `f32[B, L, a.n_embd]`, corresponding conceptually to `Tensor<dtype, rank>`):
 - Rank-1 `Tensor<i32, 1>`: `i32[L]`
 - Rank-2 `Tensor<f32, 2>`: `f32[B, a.in_dim]` (e.g., MLP batch inputs/logits)
 - Rank-2 `Tensor<i32, 2>`: `i32[B, L]` (e.g., batched token IDs)
-- Rank-3 `Tensor<f32, 3>`: `f32[B, L, a.n_vocab]` (e.g., Transformer logits)
+- Rank-3 `Tensor<f32, 3>`: `f32[B, L, a.n_embd]` (hidden states) and `f32[B, L, a.n_vocab]` (Transformer logits)
+
+`oom-lsp` surfaces concrete domain types directly in completions, hovers, and symbols (e.g. `[2D Tensor]`, `[3D Tensor]`, `[2D Weight]`, `[Quant 2D Weight]`, `[KV Cache]`, `[LayerStack]`, `[Initializer]`, `[Op]`, `[Model File]`, `[Folder]`) alongside exact symbolic shapes like `f32[B, L, a.n_embd]`.
 
 #### Supported Element DTypes
 | DType | Description | Trainable? |
@@ -126,9 +131,32 @@ import "<path.oom>" [as <alias>] [mapping { "<from>": "<to>", ... }]
 
 ---
 
-## 5. `fn arch(cfg: Config) -> Arch` Reference
+## 5. `fn arch(cfg: Config) -> Arch`, `@use("...")` Auto-Synthesis & Weight Initializers
 
-### `Config` Methods
+### 5.1 `@use("...")` Automatic `fn arch` Synthesis (Header-Only Inspection)
+
+Instead of manually transcribing tensor names and shapes from an existing checkpoint, place **`@use("<model_path>")`** above `fn arch`, standalone at top level (omitting `fn arch`), or inside `fn arch { ... }`:
+
+```oom
+@use("models/qwen2.5-0.5b-instruct-q8_0.gguf")
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
+    let mut x = tokens >> embedding(a.token_embd);
+    for l in 0..a.n_layer {
+        let b = a.blk[l];
+        let h = x >> rmsnorm(b.attn_norm);
+        ...
+    }
+    return x >> rmsnorm(a.output_norm) >> linear(a.output);
+}
+```
+
+- **Fast header-only inspection**: `inspect_model_metadata_file` / `inspect_model_metadata_memory` reads only headers/metadata (zero weight-tensor payload copies) across **GGUF v2/v3**, **Safetensors** (single & sharded directories), **Llama2C** (`v0`/`v1`/`v2` `.bin`), and **LlmooNative** (`.llmoo`) — inspecting a 645 MB GGUF takes only a few milliseconds.
+- **Automatic synthesis & `@use` removal**:
+  - **Live LSP editing**: While typing, `oom-lsp` splices the synthesized `fn arch` virtually into the AST so `a.` and `b.` completions, inlay hints, and shape checks work immediately, and offers `"..."` / `/` model file path completion inside `@use("...")`.
+  - **Auto-expand & strip on save / compile**: Saving in Neovim (`BufWritePre` / `:OomExpandUse` -> JSON-RPC `oom/expandUse`), clicking **Expand** in Web Studio, or running `compile_oom_file_to_ir(...)` replaces `fn arch` with the synthesized declaration (grouping repeated `layer blk[n_layer]("blk.{l}.")` blocks and marking subset weights `optional`) and **removes `@use(...)` automatically** so the file becomes a self-contained `.oom` architecture script.
+
+### 5.2 `Config` Methods
 - `cfg.int("key", default)` -> `int`
 - `cfg.float("key", default)` -> `float`
 - `cfg.bool("key", default)` -> `bool`
@@ -137,7 +165,7 @@ import "<path.oom>" [as <alias>] [mapping { "<from>": "<to>", ... }]
 - `cfg.str_list("key")` -> `string[]` (supports `.len()`, `.contains(s)`, `[i]`)
 - `cfg.has("key")` -> `bool`
 
-### Declarations Inside `fn arch`
+### 5.3 Declarations Inside `fn arch`
 1. **Scalar constants**: `let kv_dim = n_head_kv * head_dim;`
 2. **Top-level weights**:
    ```oom
@@ -146,7 +174,23 @@ import "<path.oom>" [as <alias>] [mapping { "<from>": "<to>", ... }]
    weight bias("attn_q.bias"): f32[q_dim] optional;
    weight backbone("enc.weight"): f32[d, d] frozen;
    ```
-   - Modifiers (combinable in any order): `optional`, `frozen`, `fallback(<other_weight>)`, `init(he_normal | xavier_uniform | zeros | ones | normal)`.
+   - Modifiers (combinable in any order): `optional`, `frozen`, `fallback(<other_weight>)`, `init(<initializer>)`.
+
+### 5.4 Supported `init(...)` Weight Initializers (All 8 Backends-Aligned)
+
+Typing `init(` in Neovim or Web Studio immediately triggers completion for all 8 initializers (implemented consistently across `WGPU`, `MLX`, `CPU`, `CUDA`, and `ROCm` backends):
+
+| Initializer | Distribution / Value | Recommended Use |
+| :--- | :--- | :--- |
+| **`he_normal`** | $\mathcal{N}(0, \sqrt{2 / \text{fan\_in}})$ | Kaiming normal; best for `relu` / `silu` / `swiglu` hidden layers |
+| **`he_uniform`** | $\mathcal{U}(-\sqrt{6 / \text{fan\_in}}, +\sqrt{6 / \text{fan\_in}})$ | Kaiming uniform; `relu` / `silu` hidden layers with bounded init |
+| **`xavier_uniform`** | $\mathcal{U}(-\sqrt{6 / (\text{fan\_in} + \text{fan\_out})}, +\text{lim})$ | Glorot uniform; linear output heads, attention Q/K/V/O projections, `tanh`/`sigmoid` |
+| **`xavier_normal`** | $\mathcal{N}(0, \sqrt{2 / (\text{fan\_in} + \text{fan\_out})})$ | Glorot normal; balances forward activation and backward gradient variance |
+| **`zeros`** | `0.0` | Bias vectors and zero-initialized residual gates |
+| **`ones`** | `1.0` | `rmsnorm` / `layernorm` scale weights |
+| **`normal`** | $\mathcal{N}(0, 0.02)$ | Small-variance Gaussian; `embedding` tables and Transformer weights |
+| **`uniform`** | $\mathcal{U}(-0.05, 0.05)$ | Small symmetric uniform random weights |
+
 3. **Module prefixes** (for composite ops): `prefix mlp("mlp.");`
 4. **Persistent caches**:
    - `cache k_cache: Append<f16>[0, kv_dim];` (`len=0` auto-binds `cfg.n_ctx`)
@@ -325,7 +369,7 @@ error[E034]: Pipeline operator 'linear' must be called with '>>', not as a stand
 | `E003` | Lexer | Unexpected character -> use `//` (not `#`), `"..."` (not `'...'`), `&&`/`||`/`>>` |
 | `E004` | Lexer | Malformed float exponent (e.g. `1e-`) -> supply exponent digits (`1e-5`) |
 | `E010` | Parser | Missing delimiter (`;`, `)`, `}`, `]`, `,`, `:`, `=`) or unexpected expression token |
-| `E011` | Parser | Unknown top-level attribute or function -> only `@arch`, `import`, `fn arch`, `fn forward`, `fn train` |
+| `E011` | Parser | Unknown top-level attribute or function -> only `@arch`, `@use`, `import`, `fn arch`, `fn forward`, `fn train` |
 | `E012` | Parser | Duplicate `fn arch`, `fn forward`, or `fn train` |
 | `E013` | Parser | Invalid `import` syntax or non-identifier stem without `as <alias>` |
 | `E014` | Parser | Unknown tensor/cache dtype -> use `f32`, `f16`, `bf16`, `i32`, `i64`, `q8_0`, `q4_0`, `q4_k`, `q6_k` |
@@ -340,7 +384,7 @@ error[E034]: Pipeline operator 'linear' must be called with '>>', not as a stand
 | `E053` | Training | Invalid `optimizer(...)` arguments (unknown `type`/`schedule`, `lr <= 0`, `beta1`/`beta2` outside `(0, 1)`, unknown key) |
 | `E054` | Training | Invalid `checkpoint(...)` arguments (unknown `format`, negative `save_every_epochs`, unknown key) |
 | `E055` | Training | Invalid `train_spec(...)` arguments (missing `data=`, wrong spec type, unknown `loss`, `epochs <= 0` or `batch_size <= 0`) |
-| `W001` | Training (Warning) | Inference-only `cache_append`/`cache_ring`/`cache_set` used in `fn forward` while `fn train` is present -> guard with config flag or bypass during batched training |
+| `W001` | Training (Warning) | Non-attention inference-only `cache_append`/`cache_ring`/`cache_set` used in `fn forward` while `fn train` is present (autoregressive `causal_lm` Transformers pairing `gqa_attention` + `cache_append` emit 0 warnings) |
 
 ### Agent Pre-Flight Troubleshooting Checklist
 1. Did you pipe tensors with `>>` (`x >> linear(a.w)`) instead of C-style calls (`linear(x, a.w)`)?
@@ -561,3 +605,21 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
     return x >> rmsnorm(a.norm) >> linear(a.head);
 }
 ```
+
+---
+
+## 11. Interactive 9-Level ML Progression Game (WebGPU Studio)
+
+`llmoo` Web Studio (`web/levels/curriculum.min.js` + `web/assets/levels/*`) embeds a **9-level guided deep learning progression** running 100% client-side on WebGPU + WASM with offline CodeMirror 6 (`web/vendor/codemirror6.min.js`) and live `oom-lsp`:
+
+| Level | Title | Core `.oom` Concepts & Operators | Dataset / Challenge Asset |
+| :---: | :--- | :--- | :--- |
+| **Lv 1** | 线性变换与单层感知机 | `linear`, `f32[B, a.in_dim]`, `init(xavier_uniform)` | `lv1_linear_blobs.csv` (GPU train >=92% val acc) |
+| **Lv 2** | 多层感知机与非线性激活 | Multi-layer MLP, `relu`, `init(he_normal)` | `lv2_xor_rings.csv` (breaks linear ceiling >=90%) |
+| **Lv 3** | 深层归一化与 MNIST 手写数字 | `rmsnorm`, deep MLP stabilization | Real MNIST IDX subset (`>=93%` train / `>=88%` val) |
+| **Lv 4** | 残差连接、SwiGLU 与 `import` 子算子复用 | `import "levels/blocks/gated_ffn.oom"`, `swiglu`, `add` | `lv4_deep_manifolds.csv` (`>=92%` val acc) |
+| **Lv 5** | 波形频谱识别：LayerNorm 与平滑激活 GELU | `layernorm`, `gelu`, `add` temporal signal encoder | `lv5_wave_motifs.csv` (32D waveforms, `>=92%`) |
+| **Lv 6** | 亲手训练自回归 Transformer | `embedding`, `rope_neox`, `gqa_attention`, `swiglu` + `import` | `lv6_tiny_patterns.txt` (`loss<=1.2`, `acc>=70%`) |
+| **Lv 7** | Challenge: Karpathy `llama2.c` 故事大模型 | KV-cached autoregressive LLM (`arch/llama2c.oom`) | `stories260K.bin` + `tokenizer.bin` story generation |
+| **Lv 8** | Challenge: Whisper ASR & Codec-TTS 语音合成 | `conv1d`, `bidir_attention`, `cross_attention`, 80-Mel DSP | `tiny_whisper.safetensors`, `tiny_codec_tts.safetensors`, `hello_sample.wav` |
+| **Lv 9** | Challenge: Diffusion Transformer (DiT) 文生图 | Patch-based DiT (`arch/image_gen.oom`) -> 128×128 RGB PNG | `tiny_dit_art.safetensors` (`aurora`/`sunset`/`mandala`/`neon`) |
