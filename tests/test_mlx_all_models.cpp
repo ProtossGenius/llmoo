@@ -1430,3 +1430,543 @@ TEST(MlxAllModelsTest, RmsNormEpsIsolationDenseFusionParityAndTrainPreservation)
     }
 #endif
 }
+
+// ============================================================================
+// Test 4: Zero-Inflation All-9 Native GGUF Formats (Q5_1, Q5_K, Q6_K, IQ4_XS),
+//         Large-M NAX Prefill (64x32 + 64x64 BM128), Heterogeneous QKV,
+//         Algebraic 4-Norm Sandwich Fusion, O(1) Ring KV Wrap-Around,
+//         FusedLMHeadArgmax, and 100% Bitwise Determinism (max_abs_diff == 0)
+// ============================================================================
+TEST(MlxAllModelsTest, FastDecodeAllFormatsNaxPrefillHeterogeneousQkvAndDeterminism) {
+#ifndef LLMOO_BACKEND_MLX
+    GTEST_SKIP() << "Requires LLMOO_BACKEND_MLX";
+#else
+    auto fp16_to_f32 = [](uint16_t h) -> float {
+        const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+        const uint32_t exp  = (h >> 10) & 0x1Fu;
+        const uint32_t mant = h & 0x03FFu;
+        uint32_t bits = 0;
+        if (exp == 0u) {
+            if (mant == 0u) {
+                bits = sign;
+            } else {
+                uint32_t m = mant;
+                int32_t e = -14;
+                while ((m & 0x0400u) == 0u) { m <<= 1; --e; }
+                m &= 0x03FFu;
+                bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+            }
+        } else if (exp == 31u) {
+            bits = sign | 0x7F800000u | (mant << 13);
+        } else {
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+        float out = 0.0f;
+        std::memcpy(&out, &bits, 4);
+        return out;
+    };
+
+    auto quantize_q5_1 = [](const std::vector<float>& src) -> std::vector<uint8_t> {
+        const size_t n_blk = src.size() / 32u;
+        std::vector<uint8_t> out(n_blk * 24u, 0);
+        for (size_t b = 0; b < n_blk; ++b) {
+            float vmin = src[b * 32u], vmax = src[b * 32u];
+            for (size_t i = 1; i < 32u; ++i) {
+                vmin = std::min(vmin, src[b * 32u + i]);
+                vmax = std::max(vmax, src[b * 32u + i]);
+            }
+            const float d  = (vmax - vmin) / 31.0f;
+            const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            uint8_t* bp = out.data() + b * 24u;
+            write_u16_le(bp + 0, f32_to_fp16(d));
+            write_u16_le(bp + 2, f32_to_fp16(vmin));
+            uint32_t qh = 0u;
+            for (size_t j = 0; j < 16u; ++j) {
+                int q0 = std::clamp(static_cast<int>(std::lround((src[b * 32u + j] - vmin) * id)), 0, 31);
+                int q1 = std::clamp(static_cast<int>(std::lround((src[b * 32u + j + 16u] - vmin) * id)), 0, 31);
+                bp[8u + j] = static_cast<uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+                if (q0 & 0x10) qh |= (1u << j);
+                if (q1 & 0x10) qh |= (1u << (j + 16u));
+            }
+            write_u32_le(bp + 4, qh);
+        }
+        return out;
+    };
+
+    static constexpr int8_t kIq4Nl[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10,
+           1,   13,  25,  38,  53,  69,  89, 113
+    };
+    auto quantize_iq4_xs = [&](const std::vector<float>& src) -> std::vector<uint8_t> {
+        const size_t n_sb = src.size() / 256u;
+        std::vector<uint8_t> out(n_sb * 136u, 0);
+        for (size_t sb = 0; sb < n_sb; ++sb) {
+            const float* base = src.data() + sb * 256u;
+            uint8_t* bp = out.data() + sb * 136u;
+            float sub_max[8];
+            float max_sub = 0.0f;
+            for (int ib = 0; ib < 8; ++ib) {
+                float am = 0.0f;
+                for (int j = 0; j < 32; ++j) am = std::max(am, std::fabs(base[ib * 32 + j]));
+                sub_max[ib] = am / 127.0f;
+                max_sub = std::max(max_sub, sub_max[ib]);
+            }
+            const uint16_t d_bits = f32_to_fp16(max_sub / 31.0f);
+            const float d = fp16_to_f32(d_bits);
+            write_u16_le(bp + 0, d_bits);
+            uint16_t sh = 0u;
+            uint8_t* sl = bp + 4;
+            uint8_t* qs = bp + 8;
+            for (int ib = 0; ib < 8; ++ib) {
+                // Exercise both positive and negative signed 6-bit sub-scales (ls - 32)
+                int mag = (d > 0.0f) ? std::clamp(static_cast<int>(std::lround(sub_max[ib] / d)), 1, 31) : 0;
+                int signed_ls = ((ib & 1) != 0) ? -mag : mag;
+                uint32_t ls = static_cast<uint32_t>(std::clamp(signed_ls + 32, 0, 63));
+                sl[ib >> 1] |= static_cast<uint8_t>((ls & 0x0Fu) << (4 * (ib & 1)));
+                sh |= static_cast<uint16_t>(((ls >> 4) & 3u) << (2 * ib));
+                const float dl = d * static_cast<float>(static_cast<int>(ls) - 32);
+                auto best_idx = [&](float val) -> uint8_t {
+                    uint8_t bi = 0;
+                    float bd = 1e30f;
+                    for (uint8_t k = 0; k < 16u; ++k) {
+                        float err = std::fabs(dl * static_cast<float>(kIq4Nl[k]) - val);
+                        if (err < bd) { bd = err; bi = k; }
+                    }
+                    return bi;
+                };
+                for (int j = 0; j < 16; ++j) {
+                    uint8_t q0 = best_idx(base[ib * 32 + j]);
+                    uint8_t q1 = best_idx(base[ib * 32 + j + 16]);
+                    qs[ib * 16 + j] = static_cast<uint8_t>((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
+                }
+            }
+            write_u16_le(bp + 2, sh);
+        }
+        return out;
+    };
+
+    auto dequantize_iq4_xs_f32 = [&](const std::vector<uint8_t>& raw, size_t n_elems) -> std::vector<float> {
+        std::vector<float> out(n_elems, 0.0f);
+        const size_t n_sb = n_elems / 256u;
+        for (size_t sb = 0; sb < n_sb; ++sb) {
+            const uint8_t* bp = raw.data() + sb * 136u;
+            const uint16_t d_bits = static_cast<uint16_t>(bp[0] | (static_cast<uint16_t>(bp[1]) << 8));
+            const uint16_t sh     = static_cast<uint16_t>(bp[2] | (static_cast<uint16_t>(bp[3]) << 8));
+            const float d = fp16_to_f32(d_bits);
+            const uint8_t* sl = bp + 4;
+            const uint8_t* qs = bp + 8;
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint32_t ls = ((sl[ib >> 1] >> (4 * (ib & 1))) & 0x0Fu) |
+                                    (((sh >> (2 * ib)) & 3u) << 4);
+                const float dl = d * static_cast<float>(static_cast<int>(ls) - 32);
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t q = qs[ib * 16 + j];
+                    out[sb * 256u + ib * 32 + j]      = dl * static_cast<float>(kIq4Nl[q & 0x0Fu]);
+                    out[sb * 256u + ib * 32 + j + 16] = dl * static_cast<float>(kIq4Nl[q >> 4]);
+                }
+            }
+        }
+        return out;
+    };
+
+    // ------------------------------------------------------------------------
+    // Part A: Remaining 4 Native GGUF Formats (Q5_1, Q5_K, Q6_K, IQ4_XS)
+    //         Completes 9/9 native zero-inflation coverage across Prefill + Fast Decode
+    // ------------------------------------------------------------------------
+    {
+        struct ExtraQuantCase {
+            const char* name;
+            uint32_t    ggml_type;
+            llmoo::DType dt;
+            bool        use_f32_cpu_ref;
+        };
+        const ExtraQuantCase extra_cases[] = {
+            {"Q5_1",   7,  llmoo::DType::Q5_1,   false},
+            {"Q5_K",   13, llmoo::DType::Q5_K,   false},
+            {"Q6_K",   14, llmoo::DType::Q6_K,   false},
+            {"IQ4_XS", 23, llmoo::DType::IQ4_XS, true},
+        };
+        const int D = 256, FF = 256, NL = 2, NH = 4, NKV = 2, HD = 64, V = 64;
+        const int QDIM = NH * HD, KVDIM = NKV * HD;
+        const std::vector<int32_t> prompt = {2, 9, 17, 31};
+
+        for (const auto& tc : extra_cases) {
+            std::mt19937 rng(300 + tc.ggml_type);
+            llmoo::ModelConfig cfg;
+            cfg.arch = "qwen2";
+            cfg.set("n_embd", D); cfg.set("n_ff", FF); cfg.set("n_layer", NL);
+            cfg.set("n_head", NH); cfg.set("n_head_kv", NKV); cfg.set("head_dim", HD);
+            cfg.set("n_vocab", V); cfg.set("rms_eps", 1e-6f); cfg.set("rope_base", 1000000.0f);
+
+            std::vector<GgufRawTensorSpec> q_tensors, ref_tensors;
+            auto add_q2d = [&](const std::string& nm, int64_t in_f, int64_t out_f) {
+                auto f = make_random_vec(static_cast<size_t>(in_f * out_f), rng, 0.06f);
+                std::vector<uint8_t> qb;
+                if (tc.ggml_type == 7)       qb = quantize_q5_1(f);
+                else if (tc.ggml_type == 13) qb = quantize_q5_k(f);
+                else if (tc.ggml_type == 14) qb = quantize_q6_k(f);
+                else                         qb = quantize_iq4_xs(f);
+                q_tensors.push_back({nm, {in_f, out_f}, tc.ggml_type, qb});
+                if (tc.use_f32_cpu_ref) {
+                    auto dq = dequantize_iq4_xs_f32(qb, static_cast<size_t>(in_f * out_f));
+                    ref_tensors.push_back({nm, {in_f, out_f}, 0, encode_f32(dq)});
+                }
+            };
+            auto add_f1d = [&](const std::string& nm, int64_t len, bool ones) {
+                std::vector<float> f = ones ? std::vector<float>(static_cast<size_t>(len), 1.0f)
+                                            : make_random_vec(static_cast<size_t>(len), rng, 0.04f);
+                auto bytes = encode_f32(f);
+                q_tensors.push_back({nm, {len}, 0, bytes});
+                if (tc.use_f32_cpu_ref) ref_tensors.push_back({nm, {len}, 0, bytes});
+            };
+
+            add_q2d("token_embd.weight", D, V);
+            add_f1d("output_norm.weight", D, true);
+            add_q2d("output.weight", D, V);
+            for (int l = 0; l < NL; ++l) {
+                const std::string p = "blk." + std::to_string(l) + ".";
+                add_f1d(p + "attn_norm.weight", D, true);
+                add_q2d(p + "attn_q.weight", D, QDIM);
+                add_f1d(p + "attn_q.bias", QDIM, false);
+                add_q2d(p + "attn_k.weight", D, KVDIM);
+                add_f1d(p + "attn_k.bias", KVDIM, false);
+                add_q2d(p + "attn_v.weight", D, KVDIM);
+                add_f1d(p + "attn_v.bias", KVDIM, false);
+                add_q2d(p + "attn_output.weight", QDIM, D);
+                add_f1d(p + "ffn_norm.weight", D, true);
+                add_q2d(p + "ffn_gate.weight", D, FF);
+                add_q2d(p + "ffn_up.weight", D, FF);
+                add_q2d(p + "ffn_down.weight", FF, D);
+            }
+
+            const std::string q_path   = std::string("/tmp/llmoo_mlx_fast_test_") + tc.name + ".gguf";
+            const std::string ref_path = std::string("/tmp/llmoo_mlx_fast_test_") + tc.name + "_ref.gguf";
+            ASSERT_TRUE(write_custom_gguf(q_path, cfg, q_tensors)) << tc.name;
+            if (tc.use_f32_cpu_ref) {
+                ASSERT_TRUE(write_custom_gguf(ref_path, cfg, ref_tensors)) << tc.name;
+            }
+
+            llmoo::Model mlx_m;
+            llmoo::Model cpu_m(llmoo::create_cpu_backend());
+            ASSERT_TRUE(mlx_m.init(q_path.c_str(), 128)) << tc.name << ": " << mlx_m.last_error();
+            ASSERT_TRUE(cpu_m.init((tc.use_f32_cpu_ref ? ref_path : q_path).c_str(), 128))
+                << tc.name << ": " << cpu_m.last_error();
+
+            // Exact zero-inflation compressed weight bytes
+            const auto rf_mlx = mlx_m.compute_roofline(16, 16);
+            const size_t total_2d_elems =
+                static_cast<size_t>(D * V) +
+                static_cast<size_t>(NL) * static_cast<size_t>(D * QDIM + 2 * D * KVDIM + QDIM * D + 3 * D * FF);
+            const size_t expected_quant_bytes =
+                llmoo::dtype_nbytes(tc.dt, static_cast<size_t>(D)) +
+                llmoo::dtype_nbytes(tc.dt, total_2d_elems) +
+                static_cast<size_t>(D + NL * (2 * D + QDIM + 2 * KVDIM)) * 4u;
+            EXPECT_EQ(rf_mlx.active_weight_bytes_per_tok, expected_quant_bytes)
+                << tc.name << " zero-inflation weight bytes mismatch";
+
+            // Prefill + 4-step forward_tokens parity
+            std::vector<float> mlx_logits, cpu_logits;
+            mlx_m.reset_caches();
+            cpu_m.reset_caches();
+            ASSERT_TRUE(mlx_m.forward_tokens(prompt, 0, mlx_logits));
+            ASSERT_TRUE(cpu_m.forward_tokens(prompt, 0, cpu_logits));
+            float prefill_diff = 0.0f;
+            for (size_t i = 0; i < mlx_logits.size(); ++i) {
+                ASSERT_TRUE(std::isfinite(mlx_logits[i]));
+                prefill_diff = std::max(prefill_diff, std::fabs(mlx_logits[i] - cpu_logits[i]));
+            }
+            EXPECT_LE(prefill_diff, 0.08f) << tc.name << " prefill_diff=" << prefill_diff;
+            const int first_tok = argmax_vec(cpu_logits);
+            EXPECT_EQ(argmax_vec(mlx_logits), first_tok) << tc.name << " prefill top-1 mismatch";
+
+            int32_t cur_tok = static_cast<int32_t>(first_tok);
+            float decode_diff = 0.0f;
+            for (int step = 0; step < 4; ++step) {
+                const int n_past = static_cast<int>(prompt.size()) + step;
+                ASSERT_TRUE(mlx_m.forward_tokens({cur_tok}, n_past, mlx_logits));
+                ASSERT_TRUE(cpu_m.forward_tokens({cur_tok}, n_past, cpu_logits));
+                for (size_t i = 0; i < mlx_logits.size(); ++i) {
+                    ASSERT_TRUE(std::isfinite(mlx_logits[i]));
+                    decode_diff = std::max(decode_diff, std::fabs(mlx_logits[i] - cpu_logits[i]));
+                }
+                EXPECT_EQ(argmax_vec(mlx_logits), argmax_vec(cpu_logits))
+                    << tc.name << " decode step=" << step << " top-1 mismatch";
+                cur_tok = static_cast<int32_t>(argmax_vec(cpu_logits));
+            }
+            EXPECT_LE(decode_diff, 0.08f) << tc.name << " decode_diff=" << decode_diff;
+
+            // Direct Fast-Decode Engine (decode_greedy_steps) exact token parity vs CPU
+            mlx_m.reset_caches();
+            cpu_m.reset_caches();
+            ASSERT_TRUE(mlx_m.forward_tokens(prompt, 0, mlx_logits));
+            ASSERT_TRUE(cpu_m.forward_tokens(prompt, 0, cpu_logits));
+            std::vector<int32_t> mlx_gen, cpu_gen;
+            ASSERT_TRUE(mlx_m.decode_greedy_steps(static_cast<int32_t>(first_tok),
+                                                  static_cast<int>(prompt.size()), 4, false, mlx_gen));
+            ASSERT_TRUE(cpu_m.decode_greedy_steps(static_cast<int32_t>(first_tok),
+                                                  static_cast<int>(prompt.size()), 4, false, cpu_gen));
+            EXPECT_EQ(mlx_gen, cpu_gen) << tc.name << " fast-decode greedy sequence mismatch";
+
+            std::printf("[ExtraQuantParity] %-8s active_bytes=%zu prefill_diff=%.5f decode_diff=%.5f greedy4=MATCH\n",
+                        tc.name, rf_mlx.active_weight_bytes_per_tok, prefill_diff, decode_diff);
+
+            std::filesystem::remove(q_path);
+            if (tc.use_f32_cpu_ref) std::filesystem::remove(ref_path);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Part B: Heterogeneous Gemma-3 (Q5_0 Q/K/O/Gate/Up + Q8_0 V + Q4_K/Q6_K Down
+    //         + Q8_0 Tied Embedding, FF=2560, sliding_window=72, M=70 NAX Prefill)
+    //         Tests 64x32 + 64x64 BM128 NAX QMM, Heterogeneous FusedGgufQKV,
+    //         1-Buffer Pair-Interleaved Q5_0, Algebraic 4-Norm Sandwich Prologue Fusion,
+    //         O(1) Ring KV Wrap-Around, FusedLMHeadArgmax, & Bitwise Determinism!
+    // ------------------------------------------------------------------------
+    {
+        const int D = 256, FF = 2560, NL = 2, NH = 4, NKV = 2, HD = 64, V = 128;
+        const int QDIM = NH * HD, KVDIM = NKV * HD;
+        const int SW = 72;
+        std::mt19937 rng(2026);
+
+        llmoo::ModelConfig cfg;
+        cfg.arch = "gemma3";
+        cfg.set("n_embd", D); cfg.set("n_ff", FF); cfg.set("n_layer", NL);
+        cfg.set("n_head", NH); cfg.set("n_head_kv", NKV); cfg.set("head_dim", HD);
+        cfg.set("n_vocab", V); cfg.set("sliding_window", SW);
+        cfg.set("rms_eps", 1e-6f);
+        cfg.set("swa_rope_base", 10000.0f);
+        cfg.set("global_rope_base", 1000000.0f);
+
+        std::vector<GgufRawTensorSpec> tensors;
+        auto add_q50 = [&](const std::string& nm, int64_t in_f, int64_t out_f) {
+            tensors.push_back({nm, {in_f, out_f}, 6, quantize_q5_0(make_random_vec(static_cast<size_t>(in_f * out_f), rng, 0.04f))});
+        };
+        auto add_q80 = [&](const std::string& nm, int64_t in_f, int64_t out_f) {
+            tensors.push_back({nm, {in_f, out_f}, 8, quantize_q8_0(make_random_vec(static_cast<size_t>(in_f * out_f), rng, 0.04f))});
+        };
+        auto add_q4k = [&](const std::string& nm, int64_t in_f, int64_t out_f) {
+            tensors.push_back({nm, {in_f, out_f}, 12, quantize_q4_k(make_random_vec(static_cast<size_t>(in_f * out_f), rng, 0.04f))});
+        };
+        auto add_q6k = [&](const std::string& nm, int64_t in_f, int64_t out_f) {
+            tensors.push_back({nm, {in_f, out_f}, 14, quantize_q6_k(make_random_vec(static_cast<size_t>(in_f * out_f), rng, 0.04f))});
+        };
+        auto add_norm = [&](const std::string& nm, int64_t len) {
+            // Non-uniform weights near 1.0 to thoroughly exercise 4-norm sandwich weighting
+            auto w = make_random_vec(static_cast<size_t>(len), rng, 0.25f);
+            for (float& x : w) x += 1.0f;
+            tensors.push_back({nm, {len}, 0, encode_f32(w)});
+        };
+
+        add_q80("token_embd.weight", D, V);
+        add_norm("output_norm.weight", D);
+        for (int l = 0; l < NL; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            add_norm(p + "attn_norm.weight", D);
+            add_q50(p + "attn_q.weight", D, QDIM);
+            add_q50(p + "attn_k.weight", D, KVDIM);
+            add_q80(p + "attn_v.weight", D, KVDIM); // Heterogeneous Q5_0 Q/K + Q8_0 V!
+            add_norm(p + "attn_q_norm.weight", HD);
+            add_norm(p + "attn_k_norm.weight", HD);
+            add_q50(p + "attn_output.weight", QDIM, D);
+            add_norm(p + "post_attention_norm.weight", D);
+            add_norm(p + "ffn_norm.weight", D);
+            add_q50(p + "ffn_gate.weight", D, FF);  // N=2560 -> triggers 64x64 BM128 NAX QMM!
+            add_q50(p + "ffn_up.weight", D, FF);
+            if (l == 0) add_q4k(p + "ffn_down.weight", FF, D);
+            else        add_q6k(p + "ffn_down.weight", FF, D);
+            add_norm(p + "post_ffw_norm.weight", D);
+        }
+
+        const std::string path = "/tmp/llmoo_mlx_fast_test_gemma3_het.gguf";
+        ASSERT_TRUE(write_custom_gguf(path, cfg, tensors));
+
+        llmoo::Model mlx_m;
+        llmoo::Model cpu_m(llmoo::create_cpu_backend());
+        ASSERT_TRUE(mlx_m.init(path.c_str(), 128)) << mlx_m.last_error();
+        ASSERT_TRUE(cpu_m.init(path.c_str(), 128)) << cpu_m.last_error();
+
+        // Exact zero-inflation weight byte count
+        const auto rf_mlx = mlx_m.compute_roofline(16, 16);
+        const size_t expected_g3_bytes =
+            llmoo::dtype_nbytes(llmoo::DType::Q8_0, static_cast<size_t>(D)) +             // 1 embed row
+            llmoo::dtype_nbytes(llmoo::DType::Q8_0, static_cast<size_t>(D * V)) +         // tied lm_head
+            static_cast<size_t>(NL) * (
+                llmoo::dtype_nbytes(llmoo::DType::Q5_0, static_cast<size_t>(D * QDIM + D * KVDIM + QDIM * D + 2 * D * FF)) +
+                llmoo::dtype_nbytes(llmoo::DType::Q8_0, static_cast<size_t>(D * KVDIM))
+            ) +
+            llmoo::dtype_nbytes(llmoo::DType::Q4_K, static_cast<size_t>(FF * D)) +
+            llmoo::dtype_nbytes(llmoo::DType::Q6_K, static_cast<size_t>(FF * D)) +
+            static_cast<size_t>(D + NL * (4 * D + 2 * HD)) * 4u;
+        EXPECT_EQ(rf_mlx.active_weight_bytes_per_tok, expected_g3_bytes);
+
+        // Large-M = 70 (> 64) Prefill exercising BOTH 64x32 AND 64x64 BM128 NAX QMM paths
+        std::vector<int32_t> long_prompt(70);
+        for (int i = 0; i < 70; ++i) long_prompt[static_cast<size_t>(i)] = (i * 13 + 5) % V;
+
+        std::vector<float> mlx_p1, mlx_p2, cpu_p;
+        mlx_m.reset_caches();
+        cpu_m.reset_caches();
+        ASSERT_TRUE(mlx_m.forward_tokens(long_prompt, 0, mlx_p1));
+        ASSERT_TRUE(cpu_m.forward_tokens(long_prompt, 0, cpu_p));
+        float prefill_diff = 0.0f;
+        for (size_t i = 0; i < mlx_p1.size(); ++i) {
+            ASSERT_TRUE(std::isfinite(mlx_p1[i]));
+            prefill_diff = std::max(prefill_diff, std::fabs(mlx_p1[i] - cpu_p[i]));
+        }
+        EXPECT_LE(prefill_diff, 0.12f) << "Gemma3 M=70 NAX prefill_diff=" << prefill_diff;
+        const int first_tok = argmax_vec(cpu_p);
+        EXPECT_EQ(argmax_vec(mlx_p1), first_tok);
+
+        // 8-step forward_tokens decode wrapping past sliding_window=72 (pos=70..77)
+        std::vector<std::vector<float>> mlx_dec1(8), mlx_dec2(8);
+        std::vector<int32_t> mlx_fwd_toks;
+        int32_t tok = static_cast<int32_t>(first_tok);
+        float max_dec_diff = 0.0f;
+        for (int step = 0; step < 8; ++step) {
+            std::vector<float> cpu_d;
+            ASSERT_TRUE(mlx_m.forward_tokens({tok}, 70 + step, mlx_dec1[static_cast<size_t>(step)]));
+            ASSERT_TRUE(cpu_m.forward_tokens({tok}, 70 + step, cpu_d));
+            for (size_t i = 0; i < cpu_d.size(); ++i) {
+                max_dec_diff = std::max(max_dec_diff, std::fabs(mlx_dec1[static_cast<size_t>(step)][i] - cpu_d[i]));
+            }
+            const int m_top = argmax_vec(mlx_dec1[static_cast<size_t>(step)]);
+            const int c_top = argmax_vec(cpu_d);
+            EXPECT_EQ(m_top, c_top) << "Gemma3 ring-wrap step=" << step;
+            mlx_fwd_toks.push_back(static_cast<int32_t>(m_top));
+            tok = static_cast<int32_t>(c_top);
+        }
+        EXPECT_LE(max_dec_diff, 0.12f) << "Gemma3 ring-wrap max_dec_diff=" << max_dec_diff;
+
+        // Bitwise Determinism Run 2 (Prefill + 8-step forward_tokens): max_abs_diff == 0.0f!
+        mlx_m.reset_caches();
+        ASSERT_TRUE(mlx_m.forward_tokens(long_prompt, 0, mlx_p2));
+        float det_prefill_diff = 0.0f;
+        for (size_t i = 0; i < mlx_p1.size(); ++i) {
+            det_prefill_diff = std::max(det_prefill_diff, std::fabs(mlx_p1[i] - mlx_p2[i]));
+        }
+        EXPECT_EQ(det_prefill_diff, 0.0f) << "Gemma3 NAX prefill nondeterministic!";
+
+        float det_decode_diff = 0.0f;
+        tok = static_cast<int32_t>(first_tok);
+        for (int step = 0; step < 8; ++step) {
+            ASSERT_TRUE(mlx_m.forward_tokens({tok}, 70 + step, mlx_dec2[static_cast<size_t>(step)]));
+            for (size_t i = 0; i < mlx_dec1[static_cast<size_t>(step)].size(); ++i) {
+                det_decode_diff = std::max(det_decode_diff,
+                                           std::fabs(mlx_dec1[static_cast<size_t>(step)][i] -
+                                                     mlx_dec2[static_cast<size_t>(step)][i]));
+            }
+            tok = mlx_fwd_toks[static_cast<size_t>(step)];
+        }
+        EXPECT_EQ(det_decode_diff, 0.0f) << "Gemma3 fast-decode nondeterministic!";
+
+        // Direct Single-Encoder Fast Decode (decode_greedy_steps) x2 vs forward_tokens vs CPU!
+        std::vector<int32_t> fast_gen1, fast_gen2, cpu_gen;
+        mlx_m.reset_caches();
+        ASSERT_TRUE(mlx_m.forward_tokens(long_prompt, 0, mlx_p2));
+        ASSERT_TRUE(mlx_m.decode_greedy_steps(static_cast<int32_t>(first_tok), 70, 8, false, fast_gen1));
+
+        mlx_m.reset_caches();
+        ASSERT_TRUE(mlx_m.forward_tokens(long_prompt, 0, mlx_p2));
+        ASSERT_TRUE(mlx_m.decode_greedy_steps(static_cast<int32_t>(first_tok), 70, 8, false, fast_gen2));
+
+        cpu_m.reset_caches();
+        ASSERT_TRUE(cpu_m.forward_tokens(long_prompt, 0, cpu_p));
+        ASSERT_TRUE(cpu_m.decode_greedy_steps(static_cast<int32_t>(first_tok), 70, 8, false, cpu_gen));
+
+        EXPECT_EQ(fast_gen1, fast_gen2) << "Gemma3 decode_greedy_steps nondeterministic!";
+        EXPECT_EQ(fast_gen1, mlx_fwd_toks) << "Gemma3 FusedLMHeadArgmax diverged from full logits!";
+        EXPECT_EQ(fast_gen1, cpu_gen) << "Gemma3 decode_greedy_steps diverged from CPU!";
+
+        std::printf("[Gemma3HetFastDecode] active_bytes=%zu M=70 prefill_diff=%.5f ring_wrap_diff=%.5f "
+                    "det_prefill=%.1f det_decode=%.1f greedy8=EXACT\n",
+                    rf_mlx.active_weight_bytes_per_tok, prefill_diff, max_dec_diff,
+                    det_prefill_diff, det_decode_diff);
+        std::filesystem::remove(path);
+    }
+
+    // ------------------------------------------------------------------------
+    // Part C: Qwen2.5 Q8_0 (QKV Bias + ResRmsNorm Prologue Fusion + SwiGLU, M=70)
+    //         Prefill + 6-step Decode Parity & 100% Bitwise Determinism (max_abs_diff == 0)
+    // ------------------------------------------------------------------------
+    {
+        const int D = 256, FF = 512, NL = 2, NH = 4, NKV = 2, HD = 64, V = 128;
+        const int QDIM = NH * HD, KVDIM = NKV * HD;
+        std::mt19937 rng(4096);
+
+        llmoo::ModelConfig cfg;
+        cfg.arch = "qwen2";
+        cfg.set("n_embd", D); cfg.set("n_ff", FF); cfg.set("n_layer", NL);
+        cfg.set("n_head", NH); cfg.set("n_head_kv", NKV); cfg.set("head_dim", HD);
+        cfg.set("n_vocab", V); cfg.set("rms_eps", 1e-6f); cfg.set("rope_base", 1000000.0f);
+
+        std::vector<GgufRawTensorSpec> tensors;
+        auto add_q80 = [&](const std::string& nm, int64_t in_f, int64_t out_f) {
+            tensors.push_back({nm, {in_f, out_f}, 8, quantize_q8_0(make_random_vec(static_cast<size_t>(in_f * out_f), rng, 0.05f))});
+        };
+        auto add_f1d = [&](const std::string& nm, int64_t len, bool norm_w) {
+            auto w = make_random_vec(static_cast<size_t>(len), rng, norm_w ? 0.20f : 0.05f);
+            if (norm_w) for (float& x : w) x += 1.0f;
+            tensors.push_back({nm, {len}, 0, encode_f32(w)});
+        };
+
+        add_q80("token_embd.weight", D, V);
+        add_f1d("output_norm.weight", D, true);
+        add_q80("output.weight", D, V);
+        for (int l = 0; l < NL; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            add_f1d(p + "attn_norm.weight", D, true);
+            add_q80(p + "attn_q.weight", D, QDIM);
+            add_f1d(p + "attn_q.bias", QDIM, false);
+            add_q80(p + "attn_k.weight", D, KVDIM);
+            add_f1d(p + "attn_k.bias", KVDIM, false);
+            add_q80(p + "attn_v.weight", D, KVDIM);
+            add_f1d(p + "attn_v.bias", KVDIM, false);
+            add_q80(p + "attn_output.weight", QDIM, D);
+            add_f1d(p + "ffn_norm.weight", D, true);
+            add_q80(p + "ffn_gate.weight", D, FF);
+            add_q80(p + "ffn_up.weight", D, FF);
+            add_q80(p + "ffn_down.weight", FF, D);
+        }
+
+        const std::string path = "/tmp/llmoo_mlx_fast_test_qwen2_q8.gguf";
+        ASSERT_TRUE(write_custom_gguf(path, cfg, tensors));
+
+        llmoo::Model mlx_m;
+        llmoo::Model cpu_m(llmoo::create_cpu_backend());
+        ASSERT_TRUE(mlx_m.init(path.c_str(), 128)) << mlx_m.last_error();
+        ASSERT_TRUE(cpu_m.init(path.c_str(), 128)) << cpu_m.last_error();
+
+        std::vector<int32_t> long_prompt(70);
+        for (int i = 0; i < 70; ++i) long_prompt[static_cast<size_t>(i)] = (i * 7 + 3) % V;
+
+        std::vector<float> p1, p2, cpu_p;
+        mlx_m.reset_caches();
+        cpu_m.reset_caches();
+        ASSERT_TRUE(mlx_m.forward_tokens(long_prompt, 0, p1));
+        ASSERT_TRUE(cpu_m.forward_tokens(long_prompt, 0, cpu_p));
+        float prefill_diff = 0.0f;
+        for (size_t i = 0; i < p1.size(); ++i) prefill_diff = std::max(prefill_diff, std::fabs(p1[i] - cpu_p[i]));
+        EXPECT_LE(prefill_diff, 0.08f);
+        const int first_tok = argmax_vec(cpu_p);
+        EXPECT_EQ(argmax_vec(p1), first_tok);
+
+        std::vector<int32_t> fast_gen1, fast_gen2, cpu_gen;
+        ASSERT_TRUE(mlx_m.decode_greedy_steps(static_cast<int32_t>(first_tok), 70, 6, false, fast_gen1));
+        ASSERT_TRUE(cpu_m.decode_greedy_steps(static_cast<int32_t>(first_tok), 70, 6, false, cpu_gen));
+
+        mlx_m.reset_caches();
+        ASSERT_TRUE(mlx_m.forward_tokens(long_prompt, 0, p2));
+        float det_prefill = 0.0f;
+        for (size_t i = 0; i < p1.size(); ++i) det_prefill = std::max(det_prefill, std::fabs(p1[i] - p2[i]));
+        EXPECT_EQ(det_prefill, 0.0f) << "Qwen2 Q8_0 NAX prefill nondeterministic!";
+        ASSERT_TRUE(mlx_m.decode_greedy_steps(static_cast<int32_t>(first_tok), 70, 6, false, fast_gen2));
+
+        EXPECT_EQ(fast_gen1, fast_gen2) << "Qwen2 Q8_0 fast-decode nondeterministic!";
+        EXPECT_EQ(fast_gen1, cpu_gen) << "Qwen2 Q8_0 fast-decode diverged from CPU!";
+
+        std::printf("[Qwen2Q8FastDecode] M=70 prefill_diff=%.5f det_prefill=%.1f greedy6=EXACT\n",
+                    prefill_diff, det_prefill);
+        std::filesystem::remove(path);
+    }
+#endif
+}
