@@ -1368,6 +1368,9 @@ fn train(a: Arch, cfg: Config) -> TrainSpec {
     console.log(
       `[e2e] 7a. CPU (WASM) backend switch + mnist_multiscale compile (in_dim=${msCompileCpu.in_dim}) + train PASS (loss ${cpuLossMatches[0].toFixed(4)} -> ${cpuLossMatches[cpuLossMatches.length - 1].toFixed(4)})`
     );
+    if (SHOT_DIR) {
+      await cdp.screenshot(path.join(SHOT_DIR, 'shot_web_cpu_wgpu.png'));
+    }
 
     // 7c. Switch #backend-select back -> "wgpu" and verify compile & training on WebGPU cleanly as well!
     await cdp.evalJs(`(() => {

@@ -1972,12 +1972,38 @@ public:
         return true;
     }
 
+    static bool check_differentiable_ir(const CompiledIR& compiled) {
+        for (size_t i = 0; i < compiled.ir.ops.size(); ++i) {
+            const auto op = compiled.ir.ops[i].op;
+            switch (op) {
+                case OpType::WHERE:
+                case OpType::TOPK:
+                case OpType::MOE_DISPATCH:
+                case OpType::SPARSE_MOE:
+                case OpType::QSA_ATTENTION:
+                case OpType::GATED_DELTANET:
+                case OpType::PLE_LAYER:
+                case OpType::HC_EXPAND:
+                case OpType::HC_PRE_MIX:
+                case OpType::HC_INJECT:
+                case OpType::CASCADE_GQA_ATTENTION:
+                    std::fprintf(stderr, "[llmoo/mlx] Backward error: operator '%s' (op #%zu) is non-differentiable or unsupported in autograd\n",
+                                 op_type_name(op), i);
+                    return false;
+                default:
+                    break;
+            }
+        }
+        return true;
+    }
+
     bool train_step(const CompiledIR&           compiled,
                     const std::vector<float>&   inputs,
                     const std::vector<int32_t>& labels,
                     int                         batch_size,
                     const TrainConfig&          train_cfg,
                     TrainMetrics&               out_metrics) override {
+        if (!check_differentiable_ir(compiled)) return false;
         int in_dim = cfg_.get_any_or<int>({"input_dim", "in_dim"}, 0);
         if (auto it = compiled.slot_feature_dims.find("inputs"); it != compiled.slot_feature_dims.end() && it->second > 0) {
             in_dim = it->second;
@@ -2060,6 +2086,234 @@ public:
         out_metrics.loss     = static_cast<double>(loss.item<float>());
         out_metrics.correct  = static_cast<int>(corr.item<uint32_t>());
         out_metrics.accuracy = static_cast<double>(out_metrics.correct) / static_cast<double>(batch_size);
+        return true;
+    }
+
+    bool train_step_mse(const CompiledIR&         compiled,
+                        const std::vector<float>& inputs,
+                        const std::vector<float>& targets,
+                        int                       batch_size,
+                        const TrainConfig&        train_cfg,
+                        TrainMetrics&             out_metrics,
+                        float                     max_grad_norm = 0.0f) override {
+        if (!check_differentiable_ir(compiled)) return false;
+        int in_dim = cfg_.get_any_or<int>({"input_dim", "in_dim"}, 0);
+        if (auto it = compiled.slot_feature_dims.find("inputs"); it != compiled.slot_feature_dims.end() && it->second > 0) {
+            in_dim = it->second;
+        }
+        if (batch_size <= 0 || in_dim <= 0 || param_order_.empty() || targets.empty()) return false;
+
+        mx::array x(inputs.data(), {batch_size, in_dim}, mx::float32);
+        mx::array y_flat(targets.data(), {static_cast<int>(targets.size())}, mx::float32);
+
+        std::vector<mx::array> pvals;
+        std::vector<int> argnums;
+        pvals.reserve(param_order_.size());
+        argnums.reserve(param_order_.size());
+        for (size_t i = 0; i < param_order_.size(); ++i) {
+            pvals.push_back(dense_weights_.at(param_order_[i]));
+            argnums.push_back(static_cast<int>(i));
+        }
+
+        auto loss_fn = [&](const std::vector<mx::array>& params) -> std::vector<mx::array> {
+            std::unordered_map<std::string, mx::array> ov;
+            ov.reserve(param_order_.size());
+            for (size_t i = 0; i < param_order_.size(); ++i) {
+                ov.emplace(param_order_[i], params[i]);
+            }
+            mx::array pred = mx::astype(run_dense_forward(compiled, x, &ov), mx::float32);
+            mx::array y    = mx::reshape(y_flat, pred.shape());
+            mx::array diff = mx::subtract(pred, y);
+            mx::array loss = mx::mean(mx::multiply(diff, diff));
+            return {loss};
+        };
+
+        auto vg = mx::value_and_grad(loss_fn, argnums);
+        auto [outputs, grads] = vg(pvals);
+        mx::array loss = outputs[0];
+
+        mx::array grad_scale = mx::array(1.0f);
+        if (max_grad_norm > 0.0f) {
+            mx::array sum_sq = mx::array(0.0f);
+            for (size_t i = 0; i < param_order_.size(); ++i) {
+                if (is_weight_frozen(param_order_[i], train_cfg.frozen_weights)) continue;
+                sum_sq = mx::add(sum_sq, mx::sum(mx::square(grads[i])));
+            }
+            mx::array gnorm = mx::sqrt(mx::add(sum_sq, mx::array(1e-12f)));
+            grad_scale = mx::minimum(mx::array(1.0f), mx::divide(mx::array(max_grad_norm), gnorm));
+        }
+
+        adam_step_ += 1;
+        const float lr  = train_cfg.lr;
+        const float wd  = train_cfg.weight_decay;
+        const float b1  = train_cfg.beta1;
+        const float b2  = train_cfg.beta2;
+        const float eps = train_cfg.eps;
+        const float bc1 = 1.0f - std::pow(b1, static_cast<float>(adam_step_));
+        const float bc2 = 1.0f - std::pow(b2, static_cast<float>(adam_step_));
+
+        std::vector<mx::array> eval_list;
+        eval_list.reserve(param_order_.size() * 3 + 1);
+        eval_list.push_back(loss);
+
+        for (size_t i = 0; i < param_order_.size(); ++i) {
+            const std::string& pname = param_order_[i];
+            if (is_weight_frozen(pname, train_cfg.frozen_weights)) continue;
+            mx::array& w = dense_weights_.at(pname);
+            mx::array g  = (max_grad_norm > 0.0f) ? mx::multiply(grads[i], grad_scale) : grads[i];
+
+            if (train_cfg.optimizer == OptimizerType::SGD) {
+                w = mx::subtract(w, mx::multiply(mx::array(lr), mx::add(g, mx::multiply(mx::array(wd), w))));
+                eval_list.push_back(w);
+            } else {
+                auto [mit, _m] = adam_m_.try_emplace(pname, mx::zeros_like(w));
+                auto [vit, _v] = adam_v_.try_emplace(pname, mx::zeros_like(w));
+                mx::array& m = mit->second;
+                mx::array& v = vit->second;
+                m = mx::add(mx::multiply(mx::array(b1), m), mx::multiply(mx::array(1.0f - b1), g));
+                v = mx::add(mx::multiply(mx::array(b2), v), mx::multiply(mx::array(1.0f - b2), mx::square(g)));
+                mx::array mhat    = mx::divide(m, mx::array(bc1));
+                mx::array vhat    = mx::divide(v, mx::array(bc2));
+                mx::array decayed = mx::multiply(w, mx::array(1.0f - lr * wd));
+                w = mx::subtract(decayed, mx::divide(mx::multiply(mx::array(lr), mhat),
+                                                     mx::add(mx::sqrt(vhat), mx::array(eps))));
+                eval_list.push_back(w);
+                eval_list.push_back(m);
+                eval_list.push_back(v);
+            }
+        }
+
+        mx::eval(eval_list);
+        out_metrics.total    = batch_size;
+        out_metrics.loss     = static_cast<double>(loss.item<float>());
+        out_metrics.correct  = 0;
+        out_metrics.accuracy = 0.0;
+        return true;
+    }
+
+    bool train_step_tokens(const CompiledIR&           compiled,
+                           const std::vector<int32_t>& tokens,
+                           const std::vector<int32_t>& targets,
+                           const TrainConfig&          train_cfg,
+                           TrainMetrics&               out_metrics,
+                           float                       max_grad_norm = 0.0f) override {
+        if (!check_differentiable_ir(compiled)) return false;
+        const int seq_len = static_cast<int>(tokens.size());
+        if (seq_len <= 0 || targets.size() != tokens.size() || param_order_.empty()) return false;
+
+        mx::array tok_arr(tokens.data(), {seq_len}, mx::int32);
+        mx::array tgt_arr(targets.data(), {seq_len}, mx::int32);
+
+        std::vector<mx::array> pvals;
+        std::vector<int> argnums;
+        pvals.reserve(param_order_.size());
+        argnums.reserve(param_order_.size());
+        for (size_t i = 0; i < param_order_.size(); ++i) {
+            pvals.push_back(dense_weights_.at(param_order_[i]));
+            argnums.push_back(static_cast<int>(i));
+        }
+
+        auto loss_fn = [&](const std::vector<mx::array>& params) -> std::vector<mx::array> {
+            std::unordered_map<std::string, mx::array> ov;
+            ov.reserve(param_order_.size());
+            for (size_t i = 0; i < param_order_.size(); ++i) {
+                ov.emplace(param_order_[i], params[i]);
+            }
+            ExecCtx ectx;
+            ectx.n_tokens       = seq_len;
+            ectx.n_past         = 0;
+            ectx.head_dim       = resolve_head_dim();
+            ectx.param_override = &ov;
+            ectx.slots.emplace("tokens", tok_arr);
+            for (const auto& node : compiled.ir.ops) {
+                if (node.op == OpType::CACHE_APPEND || node.op == OpType::CACHE_RING || node.op == OpType::CACHE_SET) {
+                    mx::array src = ectx.slots.at(node.in0);
+                    if (src.ndim() == 3 && ectx.head_dim > 0) {
+                        auto cit = cache_banks_.find(node.weight);
+                        if (cit != cache_banks_.end() && cit->second.sdpa_layout) {
+                            src = mx::transpose(mx::reshape(src, {1, seq_len, cit->second.n_head_kv, cit->second.head_dim}), {0, 2, 1, 3});
+                        } else if (node.op != OpType::CACHE_SET && src.shape(2) % ectx.head_dim == 0) {
+                            const int n_kv = src.shape(2) / ectx.head_dim;
+                            src = mx::transpose(mx::reshape(src, {1, seq_len, n_kv, ectx.head_dim}), {0, 2, 1, 3});
+                        }
+                    }
+                    ectx.slots.insert_or_assign(node.out, std::move(src));
+                    continue;
+                }
+                dispatch_op(*this, node, ectx);
+            }
+            mx::array logits_raw = mx::astype(ectx.slots.at("logits"), mx::float32);
+            mx::array logits     = (logits_raw.ndim() != 2)
+                                       ? mx::reshape(logits_raw, {seq_len, logits_raw.shape(-1)})
+                                       : logits_raw;
+            mx::array loss       = mx::mean(mx::fast::cross_entropy(logits, tgt_arr));
+            return {loss, logits};
+        };
+
+        auto vg = mx::value_and_grad(loss_fn, argnums);
+        auto [outputs, grads] = vg(pvals);
+        mx::array loss   = outputs[0];
+        mx::array logits = outputs[1];
+        mx::array preds  = mx::argmax(logits, -1);
+        mx::array corr   = mx::sum(mx::equal(preds, mx::astype(tgt_arr, preds.dtype())));
+
+        mx::array grad_scale = mx::array(1.0f);
+        if (max_grad_norm > 0.0f) {
+            mx::array sum_sq = mx::array(0.0f);
+            for (size_t i = 0; i < param_order_.size(); ++i) {
+                if (is_weight_frozen(param_order_[i], train_cfg.frozen_weights)) continue;
+                sum_sq = mx::add(sum_sq, mx::sum(mx::square(grads[i])));
+            }
+            mx::array gnorm = mx::sqrt(mx::add(sum_sq, mx::array(1e-12f)));
+            grad_scale = mx::minimum(mx::array(1.0f), mx::divide(mx::array(max_grad_norm), gnorm));
+        }
+
+        adam_step_ += 1;
+        const float lr  = train_cfg.lr;
+        const float wd  = train_cfg.weight_decay;
+        const float b1  = train_cfg.beta1;
+        const float b2  = train_cfg.beta2;
+        const float eps = train_cfg.eps;
+        const float bc1 = 1.0f - std::pow(b1, static_cast<float>(adam_step_));
+        const float bc2 = 1.0f - std::pow(b2, static_cast<float>(adam_step_));
+
+        std::vector<mx::array> eval_list;
+        eval_list.reserve(param_order_.size() * 3 + 2);
+        eval_list.push_back(loss);
+        eval_list.push_back(corr);
+
+        for (size_t i = 0; i < param_order_.size(); ++i) {
+            const std::string& pname = param_order_[i];
+            if (is_weight_frozen(pname, train_cfg.frozen_weights)) continue;
+            mx::array& w = dense_weights_.at(pname);
+            mx::array g  = (max_grad_norm > 0.0f) ? mx::multiply(grads[i], grad_scale) : grads[i];
+
+            if (train_cfg.optimizer == OptimizerType::SGD) {
+                w = mx::subtract(w, mx::multiply(mx::array(lr), mx::add(g, mx::multiply(mx::array(wd), w))));
+                eval_list.push_back(w);
+            } else {
+                auto [mit, _m] = adam_m_.try_emplace(pname, mx::zeros_like(w));
+                auto [vit, _v] = adam_v_.try_emplace(pname, mx::zeros_like(w));
+                mx::array& m = mit->second;
+                mx::array& v = vit->second;
+                m = mx::add(mx::multiply(mx::array(b1), m), mx::multiply(mx::array(1.0f - b1), g));
+                v = mx::add(mx::multiply(mx::array(b2), v), mx::multiply(mx::array(1.0f - b2), mx::square(g)));
+                mx::array mhat    = mx::divide(m, mx::array(bc1));
+                mx::array vhat    = mx::divide(v, mx::array(bc2));
+                mx::array decayed = mx::multiply(w, mx::array(1.0f - lr * wd));
+                w = mx::subtract(decayed, mx::divide(mx::multiply(mx::array(lr), mhat),
+                                                     mx::add(mx::sqrt(vhat), mx::array(eps))));
+                eval_list.push_back(w);
+                eval_list.push_back(m);
+                eval_list.push_back(v);
+            }
+        }
+
+        mx::eval(eval_list);
+        out_metrics.total    = seq_len;
+        out_metrics.loss     = static_cast<double>(loss.item<float>());
+        out_metrics.correct  = static_cast<int>(corr.item<uint32_t>());
+        out_metrics.accuracy = static_cast<double>(out_metrics.correct) / static_cast<double>(seq_len);
         return true;
     }
 
