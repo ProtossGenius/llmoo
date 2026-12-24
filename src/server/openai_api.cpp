@@ -45,6 +45,14 @@ std::string make_error_json(const std::string& message, const char* type = "inva
     return os.str();
 }
 
+void merge_stop_sequences(std::vector<std::string>& dst, const std::vector<std::string>& extra) {
+    for (const auto& s : extra) {
+        if (!s.empty() && std::find(dst.begin(), dst.end(), s) == dst.end()) {
+            dst.push_back(s);
+        }
+    }
+}
+
 GenerateOptions parse_generate_options(const JsonValue& body, int default_max_tokens = 256) {
     GenerateOptions opts;
     opts.max_new_tokens = static_cast<int>(body["max_output_tokens"].as_int(
@@ -1352,6 +1360,7 @@ void register_openai_routes_impl(httplib::Server& svr,
         const std::string prompt  = format_responses_prompt(arch, body, custom_tools);
         const bool        stream  = body["stream"].as_bool(false);
         GenerateOptions   opts    = parse_generate_options(body, 65536);
+        merge_stop_sequences(opts.stop_sequences, target.model->llm_end_flags());
         const std::string resp_id = next_request_id("resp");
         const int64_t     created = unix_timestamp_now();
         const std::string model_name = !req_model.empty() ? req_model : target.model_id;
@@ -1650,6 +1659,7 @@ void register_openai_routes_impl(httplib::Server& svr,
         if (opts.stop_sequences.empty()) {
             opts.stop_sequences = default_chat_stop_sequences(arch);
         }
+        merge_stop_sequences(opts.stop_sequences, target.model->llm_end_flags());
         const std::string req_id  = next_request_id("chatcmpl");
         const int64_t     created = unix_timestamp_now();
         const std::string model_name = !req_model.empty() ? req_model : target.model_id;
@@ -1779,6 +1789,7 @@ void register_openai_routes_impl(httplib::Server& svr,
         const std::string prompt  = body["prompt"].as_string();
         const bool        stream  = body["stream"].as_bool(false);
         GenerateOptions   opts    = parse_generate_options(body, 128);
+        merge_stop_sequences(opts.stop_sequences, target.model->llm_end_flags());
         const std::string req_id  = next_request_id("cmpl");
         const int64_t     created = unix_timestamp_now();
         const std::string model_name = !req_model.empty() ? req_model : target.model_id;
@@ -2583,6 +2594,7 @@ void register_server_pool_routes(httplib::Server& svr, ServerModelPool& pool) {
                 if (s.is_string() && !s.as_string().empty()) opts.stop_sequences.push_back(s.as_string());
             }
         }
+        merge_stop_sequences(opts.stop_sequences, entry->model->llm_end_flags());
 
         if (!stream) {
             std::string full_text;

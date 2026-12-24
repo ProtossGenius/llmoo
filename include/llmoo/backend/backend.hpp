@@ -441,12 +441,19 @@ public:
                                      std::vector<int32_t>& out_tokens) {
         out_tokens.clear();
         if (n_steps <= 0) return true;
+        auto is_eos_tok = [&](int32_t tid) {
+            if (tid == eos_id || tid == bos_id) return true;
+            for (int32_t e : compiled.eos_ids) {
+                if (tid == e) return true;
+            }
+            return false;
+        };
         out_tokens.reserve(static_cast<size_t>(n_steps));
         int32_t cur = first_token;
         for (int s = 0; s < n_steps; ++s) {
             if (!execute_greedy(compiled, {cur}, n_past + s, cur)) return false;
             out_tokens.push_back(cur);
-            if (stop_on_eos && (cur == eos_id || cur == bos_id)) break;
+            if (stop_on_eos && is_eos_tok(cur)) break;
         }
         return true;
     }
@@ -461,10 +468,17 @@ public:
                                             bool                                stop_on_eos,
                                             const std::function<bool(int32_t)>& on_token) {
         if (n_steps <= 0) return true;
+        auto is_eos_tok = [&](int32_t tid) {
+            if (tid == eos_id || tid == bos_id) return true;
+            for (int32_t e : compiled.eos_ids) {
+                if (tid == e) return true;
+            }
+            return false;
+        };
         int32_t cur = first_token;
         for (int s = 0; s < n_steps; ++s) {
             if (!execute_greedy(compiled, {cur}, n_past + s, cur)) return false;
-            if (stop_on_eos && (cur == eos_id || cur == bos_id)) break;
+            if (stop_on_eos && is_eos_tok(cur)) break;
             if (on_token && !on_token(cur)) break;
         }
         return true;
@@ -624,6 +638,7 @@ public:
         auto is_stop = [&](int32_t tid) {
             if (tid == eos_id || tid == bos_id) return true;
             for (int e : eos_ids) if (tid == e) return true;
+            for (int32_t e : base_compiled.eos_ids) if (tid == e) return true;
             return false;
         };
 

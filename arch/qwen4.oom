@@ -1,6 +1,7 @@
 #!/usr/bin/env llmoo
 
 @arch("qwen4_moe", "qwen4_exp")
+@config(llm_end_flag, "<|im_end|>", "<|endoftext|>")
 
 @use("models/qwen4/qwen4.safetensors")
 fn arch(cfg: Config) -> Arch {

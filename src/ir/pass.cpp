@@ -1243,6 +1243,11 @@ bool compile_ir(const ModelIR&            ir,
     result.moe_schedules    = ir.moe_schedules;
     result.serving_schedule = ir.serving_schedule;
     result.compute_schedule = ir.compute_schedule;
+    for (int eid : cfg.get_int_vec("eos_ids")) {
+        if (eid >= 0 && std::find(result.eos_ids.begin(), result.eos_ids.end(), eid) == result.eos_ids.end()) {
+            result.eos_ids.push_back(static_cast<int32_t>(eid));
+        }
+    }
 
     auto fail = [&](const std::string& msg) {
         if (out_error) *out_error = msg;

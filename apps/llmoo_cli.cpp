@@ -1103,6 +1103,12 @@ int cmd_run(int argc, char* argv[], int start_idx) {
             final_prompt = llmoo::format_model_chat_prompt(arch, msgs, /*add_generation_prompt=*/true);
             opts.stop_sequences = llmoo::default_chat_stop_sequences(arch);
         }
+        for (const auto& flag : model.llm_end_flags()) {
+            if (!flag.empty() &&
+                std::find(opts.stop_sequences.begin(), opts.stop_sequences.end(), flag) == opts.stop_sequences.end()) {
+                opts.stop_sequences.push_back(flag);
+            }
+        }
 
         std::string buffered;
         auto stats = model.generate_stream(

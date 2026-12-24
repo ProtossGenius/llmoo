@@ -608,7 +608,24 @@ bool ByteBpeTokenizer::load_tiktoken(const std::string& model_dir) {
     return true;
 }
 
-std::vector<int32_t> ByteBpeTokenizer::encode(const String& text) const {
+int32_t ByteBpeTokenizer::find_exact_token_id(const std::string& token) const {
+    if (token.empty()) return -1;
+    if (auto it = special_to_id_.find(token); it != special_to_id_.end()) {
+        return it->second;
+    }
+    if (is_tiktoken_) {
+        if (auto it = tiktoken_bytes_to_rank_.find(token); it != tiktoken_bytes_to_rank_.end()) {
+            return it->second;
+        }
+        return -1;
+    }
+    if (auto it = tok_to_id_.find(token); it != tok_to_id_.end()) {
+        return it->second;
+    }
+    return -1;
+}
+
+std::vector<int32_t> ByteBpeTokenizer::encode(const String& text, bool allow_bos) const {
     std::vector<int32_t> ids;
     if (text.empty()) return ids;
 
@@ -674,7 +691,7 @@ std::vector<int32_t> ByteBpeTokenizer::encode(const String& text) const {
                 bos_id = static_cast<int32_t>(bu);
             }
         }
-        if (has_add_bos && add_bos && bos_id >= 0) {
+        if (allow_bos && has_add_bos && add_bos && bos_id >= 0) {
             bool starts_with_bos = (raw.compare(0, 5, "<bos>") == 0);
             if (!starts_with_bos && static_cast<size_t>(bos_id) < vocab_tokens_.size()) {
                 const std::string& btok = vocab_tokens_[static_cast<size_t>(bos_id)];
@@ -827,7 +844,7 @@ std::vector<int32_t> ByteBpeTokenizer::encode(const String& text) const {
         }
     };
 
-    if (is_spm_bpe) {
+    if (allow_bos && is_spm_bpe) {
         auto bos_it = tok_to_id_.find("<bos>");
         if (bos_it != tok_to_id_.end() && raw.compare(0, 5, "<bos>") != 0) {
             ids.push_back(bos_it->second);

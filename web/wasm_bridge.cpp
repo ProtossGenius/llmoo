@@ -2753,6 +2753,7 @@ const char* llmoo_compute_text(const char* prompt, int max_tokens, float tempera
     opts.temperature    = std::max(0.0f, temperature);
     opts.top_p          = 0.9f;
     opts.seed           = 42;
+    opts.stop_sequences = g_model->llm_end_flags();
 
     std::string completion;
     std::vector<int32_t> out_ids;
@@ -2821,6 +2822,7 @@ const char* llmoo_compute_tokens(const int32_t* tokens, int n_tokens, int max_to
 
     const int n_gen = std::max(1, std::min(max_tokens > 0 ? max_tokens : 16, 1024));
     const int n_ctx = g_model->config().get_int("n_ctx", 1024);
+    const std::vector<std::string> stop_seqs = g_model->llm_end_flags();
     std::mt19937_64 rng(42);
 
     auto pick_next = [&](const std::vector<float>& lg) -> int32_t {
@@ -2844,8 +2846,58 @@ const char* llmoo_compute_tokens(const int32_t* tokens, int n_tokens, int max_to
         return static_cast<int32_t>(probs.size() - 1);
     };
 
+    auto find_earliest_stop = [&](const std::string& buf) -> size_t {
+        size_t best = std::string::npos;
+        for (const auto& st : stop_seqs) {
+            if (st.empty()) continue;
+            const size_t pos = buf.find(st);
+            if (pos != std::string::npos && (best == std::string::npos || pos < best)) {
+                best = pos;
+            }
+        }
+        return best;
+    };
+
+    auto calc_holdback = [&](const std::string& buf) -> size_t {
+        size_t hold = 0;
+        const size_t n = buf.size();
+        for (const auto& st : stop_seqs) {
+            if (st.size() <= 1) continue;
+            const size_t max_k = std::min(n, st.size() - 1);
+            for (size_t k = max_k; k > hold; --k) {
+                if (buf.compare(n - k, k, st, 0, k) == 0) {
+                    hold = k;
+                    break;
+                }
+            }
+        }
+        return hold;
+    };
+
+    auto incomplete_utf8_tail_len = [](const std::string& s) -> size_t {
+        if (s.empty()) return 0;
+        const size_t n = s.size();
+        size_t i = n;
+        while (i > 0 && (static_cast<unsigned char>(s[i - 1]) & 0xC0) == 0x80) {
+            --i;
+            if (n - i >= 4) return 0;
+        }
+        if (i == 0) return 0;
+        unsigned char lead = static_cast<unsigned char>(s[i - 1]);
+        size_t expected = 1;
+        if ((lead & 0x80) == 0x00)      expected = 1;
+        else if ((lead & 0xE0) == 0xC0) expected = 2;
+        else if ((lead & 0xF0) == 0xE0) expected = 3;
+        else if ((lead & 0xF8) == 0xF0) expected = 4;
+        else return 0;
+        const size_t have = n - (i - 1);
+        return (have < expected) ? have : 0;
+    };
+
     std::vector<int32_t> gen_toks;
+    std::vector<size_t>  tok_starts;
     std::string decoded;
+    std::string pending;
     int32_t next_id = pick_next(logits);
     int n_past = n_tokens;
     int32_t stream_count = 0;
@@ -2853,24 +2905,58 @@ const char* llmoo_compute_tokens(const int32_t* tokens, int n_tokens, int max_to
     bool was_aborted = false;
     std::chrono::steady_clock::time_point first_tok_t{};
 
+    auto emit_stream_chunk = [&](const std::string& chunk, int32_t tid) -> bool {
+        if (chunk.empty()) return true;
+        decoded.append(chunk);
+        if (n_gen > 1) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!has_first_tok) {
+                first_tok_t   = now;
+                has_first_tok = true;
+            }
+            ++stream_count;
+            const double decode_ms = std::chrono::duration<double, std::milli>(now - first_tok_t).count();
+            if (llmoo_js_emit_stream_token(chunk.c_str(), tid, stream_count, decode_ms) == 0) {
+                was_aborted = true;
+                return false;
+            }
+        }
+        return true;
+    };
+
     for (int step = 0; step < n_gen; ++step) {
         if (g_model->is_stop_token(next_id)) break;
+        const size_t tok_start = decoded.size() + pending.size();
         gen_toks.push_back(next_id);
+        tok_starts.push_back(tok_start);
         if (!g_model->tokenizer().empty()) {
             llmoo::String piece = g_model->decode_token(next_id);
-            const std::string piece_str(piece.c_str(), piece.size());
-            decoded.append(piece_str);
-            if (n_gen > 1 && !piece_str.empty()) {
-                const auto now = std::chrono::steady_clock::now();
-                if (!has_first_tok) {
-                    first_tok_t   = now;
-                    has_first_tok = true;
+            pending.append(piece.c_str(), piece.size());
+
+            const size_t stop_pos = find_earliest_stop(pending);
+            if (stop_pos != std::string::npos) {
+                const size_t cut_abs = decoded.size() + stop_pos;
+                std::string head = pending.substr(0, stop_pos);
+                pending.clear();
+                (void)emit_stream_chunk(head, next_id);
+                while (!tok_starts.empty() && tok_starts.back() >= cut_abs) {
+                    tok_starts.pop_back();
+                    gen_toks.pop_back();
                 }
-                ++stream_count;
-                const double decode_ms = std::chrono::duration<double, std::milli>(now - first_tok_t).count();
-                if (llmoo_js_emit_stream_token(piece_str.c_str(), next_id, stream_count, decode_ms) == 0) {
-                    was_aborted = true;
-                    break;
+                break;
+            }
+
+            const size_t hold = calc_holdback(pending);
+            const size_t safe_len = (pending.size() > hold) ? (pending.size() - hold) : 0;
+            if (safe_len > 0) {
+                const size_t utf8_tail = incomplete_utf8_tail_len(pending.substr(0, safe_len));
+                const size_t emit_n = (safe_len > utf8_tail) ? (safe_len - utf8_tail) : 0;
+                if (emit_n > 0) {
+                    std::string chunk = pending.substr(0, emit_n);
+                    pending.erase(0, emit_n);
+                    if (!emit_stream_chunk(chunk, next_id)) {
+                        break;
+                    }
                 }
             }
         }
@@ -2879,6 +2965,10 @@ const char* llmoo_compute_tokens(const int32_t* tokens, int n_tokens, int max_to
         if (!g_model->forward_tokens(cur, n_past, logits)) break;
         n_past += 1;
         next_id = pick_next(logits);
+    }
+    if (!pending.empty() && !was_aborted) {
+        (void)emit_stream_chunk(pending, -1);
+        pending.clear();
     }
 
     const double elapsed_ms = std::chrono::duration<double, std::milli>(

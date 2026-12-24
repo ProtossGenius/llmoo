@@ -4317,3 +4317,202 @@ TEST(OomLspAndUseTest, AllImplementedModelsUseVariantAuditSuite) {
         verify_variant("Qwen3Moe-NoQkNorm", "qwen3_moe.oom", m);
     }
 }
+
+TEST(OomLspAndUseTest, ConfigLlmEndFlagFormatterCompletionHoverAndUseSyncPreservation) {
+    // 1. Formatter cleans up @config(llm_end_flag, ...) in the module header & is 100% idempotent
+    {
+        const std::string messy =
+            "#!/usr/bin/env llmoo\n"
+            "@arch(\"my_chat_llm\")\n"
+            "@config ( llm_end_flag , \"<end_of_turn>\" , \"<eos>\" )\n"
+            "@config(llm_end_flag,\"###\")\n"
+            "@use(\"models/my_chat_llm.gguf\")\n"
+            "fn arch(cfg: Config) -> Arch {\n"
+            "    let n_embd = cfg.int(\"n_embd\", 64);\n"
+            "    let n_vocab = cfg.int(\"n_vocab\", 128);\n"
+            "    weight token_embd(\"token_embd.weight\"): f32[n_embd, n_vocab];\n"
+            "    weight output(\"output.weight\"): f32[n_embd, n_vocab];\n"
+            "}\n"
+            "fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {\n"
+            "    return tokens >> embedding(a.token_embd) >> linear(a.output);\n"
+            "}\n";
+
+        llmoo::oom::OomLspSession session;
+        std::vector<std::string> notifs;
+        const std::string uri = "file:///tmp/config_fmt_test.oom";
+        (void)session.handle_message(json({
+            {"jsonrpc", "2.0"},
+            {"method",  "textDocument/didOpen"},
+            {"params",  {{"textDocument", {{"uri", uri}, {"languageId", "oom"}, {"version", 1}, {"text", messy}}}}},
+        }).dump(), notifs);
+
+        auto fmt_resp1 = session.handle_message(json({
+            {"jsonrpc", "2.0"},
+            {"id",      1},
+            {"method",  "textDocument/formatting"},
+            {"params",  {{"textDocument", {{"uri", uri}}}, {"options", {{"tabSize", 4}, {"insertSpaces", true}}}}},
+        }).dump(), notifs);
+        ASSERT_TRUE(fmt_resp1.has_value());
+        json r1 = json::parse(*fmt_resp1);
+        ASSERT_TRUE(r1["result"].is_array() && !r1["result"].empty()) << r1.dump();
+        const std::string formatted = r1["result"][0]["newText"].get<std::string>();
+
+        EXPECT_NE(formatted.find(
+                      "#!/usr/bin/env llmoo\n\n"
+                      "@arch(\"my_chat_llm\")\n"
+                      "@config(llm_end_flag, \"<end_of_turn>\", \"<eos>\")\n"
+                      "@config(llm_end_flag, \"###\")\n\n"
+                      "@use(\"models/my_chat_llm.gguf\")\n"
+                      "fn arch(cfg: Config) -> Arch {"),
+                  std::string::npos)
+            << "Unexpected formatted output:\n" << formatted;
+
+        // Re-open formatted doc and confirm exact idempotency (0 edits)
+        (void)session.handle_message(json({
+            {"jsonrpc", "2.0"},
+            {"method",  "textDocument/didChange"},
+            {"params",  {{"textDocument", {{"uri", uri}, {"version", 2}}},
+                         {"contentChanges", json::array({{{"text", formatted}}})}}},
+        }).dump(), notifs);
+        auto fmt_resp2 = session.handle_message(json({
+            {"jsonrpc", "2.0"},
+            {"id",      2},
+            {"method",  "textDocument/formatting"},
+            {"params",  {{"textDocument", {{"uri", uri}}}, {"options", {{"tabSize", 4}, {"insertSpaces", true}}}}},
+        }).dump(), notifs);
+        ASSERT_TRUE(fmt_resp2.has_value());
+        json r2 = json::parse(*fmt_resp2);
+        EXPECT_TRUE(r2["result"].is_array() && r2["result"].empty()) << r2.dump();
+
+        // Hover on @config(llm_end_flag, "<end_of_turn>", "<eos>") (line 3)
+        auto hover_resp = session.handle_message(json({
+            {"jsonrpc", "2.0"},
+            {"id",      3},
+            {"method",  "textDocument/hover"},
+            {"params",  {{"textDocument", {{"uri", uri}}}, {"position", {{"line", 3}, {"character", 10}}}}},
+        }).dump(), notifs);
+        ASSERT_TRUE(hover_resp.has_value());
+        json hr = json::parse(*hover_resp);
+        ASSERT_TRUE(hr["result"].is_object()) << hr.dump();
+        const std::string md = hr["result"]["contents"]["value"].get<std::string>();
+        EXPECT_NE(md.find("llm_end_flag"), std::string::npos) << md;
+        EXPECT_NE(md.find("eos_ids"), std::string::npos) << md;
+        EXPECT_NE(md.find("stop_sequences"), std::string::npos) << md;
+        EXPECT_NE(md.find("<end_of_turn>"), std::string::npos) << md;
+        EXPECT_NE(md.find("###"), std::string::npos) << md;
+    }
+
+    // 2. LSP autocomplete after `@`, inside `@config(`, and at general top level
+    {
+        llmoo::oom::OomLspSession session;
+        std::vector<std::string> notifs;
+        const std::string uri = "file:///tmp/config_comp_test.oom";
+        const std::string comp_src =
+            "@arch(\"c\")\n"
+            "@\n"
+            "@config(\n"
+            "\n"
+            "fn arch(cfg: Config) -> Arch {}\n"
+            "fn forward(a: Arch, x: f32[B, 4]) -> f32[B, 4] { return x; }\n";
+        (void)session.handle_message(json({
+            {"jsonrpc", "2.0"},
+            {"method",  "textDocument/didOpen"},
+            {"params",  {{"textDocument", {{"uri", uri}, {"languageId", "oom"}, {"version", 1}, {"text", comp_src}}}}},
+        }).dump(), notifs);
+
+        auto req_comp = [&](int id, int line, int ch) -> json {
+            auto resp = session.handle_message(json({
+                {"jsonrpc", "2.0"},
+                {"id",      id},
+                {"method",  "textDocument/completion"},
+                {"params",  {{"textDocument", {{"uri", uri}}}, {"position", {{"line", line}, {"character", ch}}}}},
+            }).dump(), notifs);
+            EXPECT_TRUE(resp.has_value());
+            return json::parse(*resp)["result"];
+        };
+
+        auto has_label = [](const json& items, const std::string& lbl) {
+            for (const auto& it : items) {
+                if (it.value("label", "") == lbl) return true;
+            }
+            return false;
+        };
+
+        json after_at = req_comp(10, 1, 1);
+        assert_no_bad_completion_kinds(after_at);
+        EXPECT_TRUE(has_label(after_at, "config")) << after_at.dump();
+
+        json inside_cfg = req_comp(11, 2, 8);
+        assert_no_bad_completion_kinds(inside_cfg);
+        EXPECT_TRUE(has_label(inside_cfg, "llm_end_flag")) << inside_cfg.dump();
+
+        json top_general = req_comp(12, 3, 0);
+        assert_no_bad_completion_kinds(top_general);
+        EXPECT_TRUE(has_label(top_general, "@config")) << top_general.dump();
+    }
+
+    // 3. `sync_oom_use_directive` preserves `@config(...)` completely untouched across Inserted, InSync, Conflict, Applied
+    {
+        const std::string cfg_line = "@config(llm_end_flag, \"<end_of_turn>\", \"<eos>\", \"###\")";
+        const std::string fwd_tail =
+            "fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {\n"
+            "    let mut x = tokens >> embedding(a.token_embd);\n"
+            "    for l in 0..a.n_layer {\n"
+            "        let b = a.blk[l];\n"
+            "        let h = x >> rmsnorm(b.attn_norm);\n"
+            "        let q = h >> linear(b.attn_q) >> rope_neox(n_head=a.n_head, head_dim=a.head_dim, interleaved=true);\n"
+            "        let k = h >> linear(b.attn_k) >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, interleaved=true) >> cache_append(a.k_cache);\n"
+            "        let v = h >> linear(b.attn_v) >> cache_append(a.v_cache);\n"
+            "        x = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim)\n"
+            "              >> linear(b.attn_output) >> add(x);\n"
+            "        let fh = x >> rmsnorm(b.ffn_norm);\n"
+            "        x = (fh >> linear(b.ffn_up)) >> swiglu(fh >> linear(b.ffn_gate)) >> linear(b.ffn_down) >> add(x);\n"
+            "    }\n"
+            "    return x >> rmsnorm(a.output_norm) >> linear(a.token_embd);\n"
+            "}\n";
+
+        // 3a. Inserted (missing fn arch & missing @arch) preserves @config untouched
+        const std::string src_no_arch =
+            cfg_line + "\n\n"
+            "@use(\"web/assets/llama2c/stories260K.bin\")\n\n" + fwd_tail;
+        auto ins = llmoo::oom::sync_oom_use_directive(src_no_arch, /*apply_conflict=*/false, source_root());
+        ASSERT_TRUE(ins.ok) << ins.error_message;
+        EXPECT_EQ(ins.status, llmoo::oom::OomUseSyncStatus::Inserted);
+        EXPECT_NE(ins.new_source.find(cfg_line + "\n"), std::string::npos) << ins.new_source;
+        EXPECT_NE(ins.new_source.find("@arch(\"llama2c\")"), std::string::npos) << ins.new_source;
+
+        // 3b. InSync on newly synthesized source
+        auto synced = llmoo::oom::sync_oom_use_directive(ins.new_source, /*apply_conflict=*/false, source_root());
+        ASSERT_TRUE(synced.ok) << synced.error_message;
+        EXPECT_EQ(synced.status, llmoo::oom::OomUseSyncStatus::InSync);
+        EXPECT_EQ(synced.new_source, ins.new_source);
+
+        // 3c. Conflict -> Applied (--apply-use) preserves @config untouched
+        const std::string stale_src =
+            "@arch(\"llama2c\")\n" + cfg_line + "\n\n"
+            "@use(\"web/assets/llama2c/stories260K.bin\")\n"
+            "fn arch(cfg: Config) -> Arch {\n"
+            "    let n_embd = cfg.int(\"n_embd\", 32);\n"
+            "    weight w(\"dummy.weight\"): f32[n_embd, n_embd];\n"
+            "}\n\n" + fwd_tail;
+        auto conf = llmoo::oom::sync_oom_use_directive(stale_src, /*apply_conflict=*/false, source_root());
+        EXPECT_FALSE(conf.ok);
+        EXPECT_EQ(conf.status, llmoo::oom::OomUseSyncStatus::Conflict);
+
+        auto applied = llmoo::oom::sync_oom_use_directive(stale_src, /*apply_conflict=*/true, source_root());
+        ASSERT_TRUE(applied.ok) << applied.error_message;
+        EXPECT_EQ(applied.status, llmoo::oom::OomUseSyncStatus::Applied);
+        EXPECT_NE(applied.new_source.find("@arch(\"llama2c\")\n" + cfg_line + "\n\n@use(\"web/assets/llama2c/stories260K.bin\")\nfn arch("),
+                  std::string::npos)
+            << applied.new_source;
+
+        llmoo::oom::OomModule mod;
+        std::vector<llmoo::oom::Diagnostic> pdiags;
+        ASSERT_TRUE(llmoo::oom::parse_oom(applied.new_source, mod, pdiags))
+            << llmoo::oom::format_oom_diagnostics_human(applied.new_source, pdiags);
+        EXPECT_EQ(mod.llm_end_flags, (std::vector<std::string>{"<end_of_turn>", "<eos>", "###"}));
+        auto tc = llmoo::oom::typecheck_oom(mod, source_root());
+        EXPECT_TRUE(tc.ok) << llmoo::oom::format_oom_diagnostics_human(applied.new_source, tc.diagnostics);
+        EXPECT_TRUE(tc.diagnostics.empty());
+    }
+}

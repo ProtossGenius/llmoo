@@ -6037,12 +6037,20 @@ bool WgpuBackend::decode_greedy_steps_stream(const CompiledIR&                  
 #endif
     }
 
+    auto is_eos_tok = [&](int32_t tid) {
+        if (tid == eos_id || tid == bos_id) return true;
+        for (int32_t e : compiled.eos_ids) {
+            if (tid == e) return true;
+        }
+        return false;
+    };
+
     if (burst_k <= 1) {
         // Native 1-token GPU argmax stream (zero over-generation, lowest latency)
         int32_t cur = first_token;
         for (int s = 0; s < n_steps; ++s) {
             if (!execute_greedy(compiled, {cur}, n_past + s, cur)) return false;
-            if (stop_on_eos && (cur == eos_id || cur == bos_id)) break;
+            if (stop_on_eos && is_eos_tok(cur)) break;
             if (on_token && !on_token(cur)) break;
         }
         return true;
@@ -6061,7 +6069,7 @@ bool WgpuBackend::decode_greedy_steps_stream(const CompiledIR&                  
         const int B = (s < 2) ? 1 : std::min(burst_k, n_steps - s);
         if (B == 1) {
             if (!execute_greedy(compiled, {cur}, n_past + s, cur)) return false;
-            if (stop_on_eos && (cur == eos_id || cur == bos_id)) break;
+            if (stop_on_eos && is_eos_tok(cur)) break;
             if (on_token && !on_token(cur)) break;
             s += 1;
             continue;
@@ -6108,7 +6116,7 @@ bool WgpuBackend::decode_greedy_steps_stream(const CompiledIR&                  
         for (int j = 0; j < B; ++j) {
             const int32_t tok = burst_tokens[static_cast<size_t>(j)];
             cur = tok;
-            const bool is_eos = stop_on_eos && (tok == eos_id || tok == bos_id);
+            const bool is_eos = stop_on_eos && is_eos_tok(tok);
             if (is_eos || (on_token && !on_token(tok))) {
                 if (j + 1 < B) {
                     truncate_caches(n_past + s + j + 1);

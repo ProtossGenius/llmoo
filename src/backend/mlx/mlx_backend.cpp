@@ -1558,11 +1558,16 @@ public:
                             bool                                stop_on_eos,
                             std::vector<int32_t>*               out_tokens,
                             const std::function<bool(int32_t)>* on_token) {
+        std::vector<int32_t> merged_eos = compiled.eos_ids;
+        for (int e : cfg_.get_int_vec("eos_ids")) {
+            if (e >= 0 && std::find(merged_eos.begin(), merged_eos.end(), e) == merged_eos.end()) {
+                merged_eos.push_back(static_cast<int32_t>(e));
+            }
+        }
         auto is_stop = [&](int32_t tid) {
             if (!stop_on_eos) return false;
             if (tid == eos_id || tid == bos_id) return true;
-            auto eids = cfg_.get_int_vec("eos_ids");
-            return std::find(eids.begin(), eids.end(), tid) != eids.end();
+            return std::find(merged_eos.begin(), merged_eos.end(), tid) != merged_eos.end();
         };
 
         auto emit = [&](int32_t tid) -> bool {
@@ -1684,11 +1689,20 @@ public:
         out_result.saved_kv_bytes       = sp_compiled.saved_kv_bytes;
         out_result.kv_savings_pct       = sp_compiled.kv_savings_pct;
 
+        std::vector<int32_t> merged_eos = base_compiled.eos_ids;
+        for (int e : eos_ids) {
+            if (e >= 0 && std::find(merged_eos.begin(), merged_eos.end(), e) == merged_eos.end()) {
+                merged_eos.push_back(static_cast<int32_t>(e));
+            }
+        }
+        for (int e : cfg_.get_int_vec("eos_ids")) {
+            if (e >= 0 && std::find(merged_eos.begin(), merged_eos.end(), e) == merged_eos.end()) {
+                merged_eos.push_back(static_cast<int32_t>(e));
+            }
+        }
         auto is_stop = [&](int32_t tid) {
             if (tid == eos_id || tid == bos_id) return true;
-            if (std::find(eos_ids.begin(), eos_ids.end(), tid) != eos_ids.end()) return true;
-            auto eids = cfg_.get_int_vec("eos_ids");
-            return std::find(eids.begin(), eids.end(), tid) != eids.end();
+            return std::find(merged_eos.begin(), merged_eos.end(), tid) != merged_eos.end();
         };
 
         // ---- 路径 B：混合架构（如 Qwen4 GDN+PLE+QSA）：单次前缀 Prefill + GDN/PLE 状态快照 + QSA KV 复用 ----

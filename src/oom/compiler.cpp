@@ -1537,6 +1537,7 @@ public:
         }
 #endif
 
+        builder_.ir.llm_end_flags = mod_.llm_end_flags;
         out_ir = builder_.build();
         return true;
     }

@@ -292,23 +292,33 @@ struct ImportDecl {
     SourceSpan                  span;
 };
 
+struct ConfigDirective {
+    std::string              key;
+    SourceSpan               key_span;
+    std::vector<std::string> str_values;
+    std::vector<SourceSpan>  value_spans;
+    SourceSpan               span;
+};
+
 struct OomModule {
-    std::vector<std::string> arch_names;
-    SourceSpan               arch_attr_span;
-    bool                     has_use_directive   = false;
-    bool                     use_from_forward    = false;
-    bool                     use_inside_arch     = false;
-    bool                     use_valid_placement = true;
-    std::string              use_placement_error;
-    std::string              use_model_path;
-    SourceSpan               use_attr_span;
-    SourceSpan               use_path_span;
-    std::vector<ImportDecl>  imports;
-    ArchFn                   arch_fn;
-    ForwardFn                forward_fn;
-    TrainFn                  train_fn;
-    std::vector<HelperFn>    helper_fns;
-    std::vector<OptimizeFn>  optimize_fns;
+    std::vector<std::string>     arch_names;
+    SourceSpan                   arch_attr_span;
+    std::vector<ConfigDirective> config_directives;
+    std::vector<std::string>     llm_end_flags;
+    bool                         has_use_directive   = false;
+    bool                         use_from_forward    = false;
+    bool                         use_inside_arch     = false;
+    bool                         use_valid_placement = true;
+    std::string                  use_placement_error;
+    std::string                  use_model_path;
+    SourceSpan                   use_attr_span;
+    SourceSpan                   use_path_span;
+    std::vector<ImportDecl>      imports;
+    ArchFn                       arch_fn;
+    ForwardFn                    forward_fn;
+    TrainFn                      train_fn;
+    std::vector<HelperFn>        helper_fns;
+    std::vector<OptimizeFn>      optimize_fns;
 };
 
 // Returns the directories from $LLMOO_ARCH (colon-separated on POSIX)

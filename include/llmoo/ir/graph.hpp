@@ -77,6 +77,7 @@ struct ModelIR {
     std::vector<MoeScheduleSpec> moe_schedules;
     ServingScheduleSpec          serving_schedule;
     ComputeScheduleSpec          compute_schedule;
+    std::vector<std::string>     llm_end_flags;
 };
 
 struct GraphBuilder;
@@ -377,6 +378,10 @@ struct GraphBuilder {
 
     void set_compute_schedule(ComputeScheduleSpec spec) {
         ir.compute_schedule = std::move(spec);
+    }
+
+    void set_llm_end_flags(std::vector<std::string> flags) {
+        ir.llm_end_flags = std::move(flags);
     }
 
     ModelIR build() const { return ir; }

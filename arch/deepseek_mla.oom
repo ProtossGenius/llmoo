@@ -1,6 +1,7 @@
 #!/usr/bin/env llmoo
 
 @arch("deepseek2", "deepseek3", "deepseek_v3")
+@config(llm_end_flag, "<｜end▁of▁sentence｜>", "<|eos|>", "</s>")
 
 @use("models/deepseek_mla/deepseek_mla.gguf")
 fn arch(cfg: Config) -> Arch {

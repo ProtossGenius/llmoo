@@ -1,6 +1,7 @@
 #!/usr/bin/env llmoo
 
 @arch("muse-glimmer", "muse_glimmer", "muse_glimmer_text")
+@config(llm_end_flag, "<|eot|>", "<|im_end|>", "<|endoftext|>")
 
 @use("models/muse_glimmer/muse_glimmer.gguf")
 fn arch(cfg: Config) -> Arch {

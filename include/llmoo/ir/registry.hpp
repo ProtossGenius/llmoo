@@ -83,6 +83,21 @@ public:
         return names;
     }
 
+    std::vector<std::string> get_llm_end_flags(const std::string& arch_name) const {
+        auto it = oom_sources_.find(arch_name);
+        if (it == oom_sources_.end()) return {};
+        oom::OomModule mod;
+        std::vector<oom::Diagnostic> diags;
+        (void)oom::parse_oom(it->second, mod, diags);
+        return mod.llm_end_flags;
+    }
+
+    static void apply_ir_config(const ModelIR& ir, ModelConfig& cfg) {
+        if (!ir.llm_end_flags.empty()) {
+            cfg.set("llm_end_flags", ir.llm_end_flags);
+        }
+    }
+
     // Optional programmatic overrides for unit tests
     void register_arch(std::string arch_name, BuilderFn fn) {
         builders_[std::move(arch_name)] = std::move(fn);

@@ -1,6 +1,7 @@
 #!/usr/bin/env llmoo
 
 @arch("llama", "llama4", "mistral", "ministral")
+@config(llm_end_flag, "<|eot_id|>", "<|end_of_text|>", "</s>")
 
 @use("models/llama/llama.gguf")
 fn arch(cfg: Config) -> Arch {
