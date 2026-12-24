@@ -3313,4 +3313,818 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
 }
 )wgsl";
 
+// ----------------------------------------------------------------------------
+// 10. PHASE 3A: @optimize(<moe_fn>) TOPK & TOKEN-BUCKETED GROUPED GEMM SHADERS
+// ----------------------------------------------------------------------------
+
+// Per-row Top-K selection with deterministic smaller-index tie-breaking + optional norm + scale.
+// Supports arbitrary E and K <= 64. 100% uniform workgroupBarrier() control flow.
+inline constexpr const char* kTopK = R"wgsl(
+struct Params {
+    rows: u32,
+    E: u32,
+    K: u32,
+    norm_topk: u32,
+    routed_scale: f32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> scores: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out_probs: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out_idx: array<f32>;
+
+var<workgroup> smem_val: array<f32, 64>;
+var<workgroup> smem_idx: array<u32, 64>;
+var<workgroup> smem_sel_val: array<f32, 64>;
+var<workgroup> smem_sel_idx: array<u32, 64>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let r = wg.x;
+    let E = params.E;
+    let K = min(params.K, 64u);
+    let row_off = r * E;
+
+    for (var k: u32 = 0u; k < K; k = k + 1u) {
+        var best_v: f32 = -3.4028234e38;
+        var best_e: u32 = 0xFFFFFFFFu;
+        var e: u32 = lid.x;
+        while (e < E) {
+            var already = false;
+            for (var p: u32 = 0u; p < k; p = p + 1u) {
+                if (smem_sel_idx[p] == e) { already = true; }
+            }
+            if (!already) {
+                let v = scores[row_off + e];
+                if (best_e == 0xFFFFFFFFu || v > best_v || (v == best_v && e < best_e)) {
+                    best_v = v;
+                    best_e = e;
+                }
+            }
+            e = e + 64u;
+        }
+        smem_val[lid.x] = best_v;
+        smem_idx[lid.x] = best_e;
+        workgroupBarrier();
+
+        for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
+            if (lid.x < s) {
+                let va = smem_val[lid.x];
+                let ia = smem_idx[lid.x];
+                let vb = smem_val[lid.x + s];
+                let ib = smem_idx[lid.x + s];
+                let take_b = (ib != 0xFFFFFFFFu) &&
+                             ((ia == 0xFFFFFFFFu) || (vb > va) || (vb == va && ib < ia));
+                if (take_b) {
+                    smem_val[lid.x] = vb;
+                    smem_idx[lid.x] = ib;
+                }
+            }
+            workgroupBarrier();
+        }
+        if (lid.x == 0u) {
+            smem_sel_val[k] = select(smem_val[0], 0.0, smem_idx[0] == 0xFFFFFFFFu);
+            smem_sel_idx[k] = select(smem_idx[0], 0u, smem_idx[0] == 0xFFFFFFFFu);
+        }
+        workgroupBarrier();
+    }
+
+    var sum_v: f32 = 0.0;
+    for (var k: u32 = 0u; k < K; k = k + 1u) {
+        sum_v = sum_v + smem_sel_val[k];
+    }
+    if (lid.x < K) {
+        var w = smem_sel_val[lid.x];
+        if (params.norm_topk != 0u) {
+            w = select(1.0 / f32(max(1u, K)), w / sum_v, sum_v > 1.0e-12);
+        }
+        out_probs[r * K + lid.x] = w * params.routed_scale;
+        out_idx[r * K + lid.x]   = f32(smem_sel_idx[lid.x]);
+    }
+}
+)wgsl";
+
+// Unscheduled Reference MoE Stage 1: per (t, k, ff) Gate + Up + Activation -> h_tmp[T*K, FF]
+inline constexpr const char* kMoeRefStage1 = R"wgsl(
+struct Params {
+    T: u32,
+    D: u32,
+    FF: u32,
+    E: u32,
+    K: u32,
+    act_mode: u32,
+    gate_gguf: u32,
+    up_gguf: u32,
+    packed_gu: u32,
+    has_up: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> idx_f: array<f32>;
+@group(0) @binding(3) var<storage, read> w_gate: array<f32>;
+@group(0) @binding(4) var<storage, read> w_up: array<f32>;
+@group(0) @binding(5) var<storage, read_write> h_tmp: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let ff = gid.x;
+    let k  = gid.y;
+    let t  = gid.z;
+    if (ff >= params.FF || k >= params.K || t >= params.T) { return; }
+
+    let raw_e = i32(round(idx_f[t * params.K + k]));
+    let e = u32(clamp(raw_e, 0, max(0, i32(params.E) - 1)));
+    let x_base = t * params.D;
+    let stride_ff = select(params.FF, params.FF * 2u, params.packed_gu != 0u);
+
+    var acc_g: f32 = 0.0;
+    if (params.gate_gguf != 0u) {
+        let g_base = (e * stride_ff + ff) * params.D;
+        for (var i: u32 = 0u; i < params.D; i = i + 1u) {
+            acc_g = fma(x[x_base + i], w_gate[g_base + i], acc_g);
+        }
+    } else {
+        let g_base = ff * params.D * params.E + e;
+        for (var i: u32 = 0u; i < params.D; i = i + 1u) {
+            acc_g = fma(x[x_base + i], w_gate[g_base + i * params.E], acc_g);
+        }
+    }
+
+    var acc_u: f32 = 1.0;
+    if (params.act_mode <= 1u && params.has_up != 0u) {
+        acc_u = 0.0;
+        let off_ff = select(ff, params.FF + ff, params.packed_gu != 0u);
+        if (params.up_gguf != 0u) {
+            let u_base = (e * stride_ff + off_ff) * params.D;
+            for (var i: u32 = 0u; i < params.D; i = i + 1u) {
+                acc_u = fma(x[x_base + i], w_up[u_base + i], acc_u);
+            }
+        } else {
+            let u_base = off_ff * params.D * params.E + e;
+            for (var i: u32 = 0u; i < params.D; i = i + 1u) {
+                acc_u = fma(x[x_base + i], w_up[u_base + i * params.E], acc_u);
+            }
+        }
+    }
+
+    var hv: f32 = 0.0;
+    if (params.act_mode == 0u) {
+        hv = (acc_g / (1.0 + exp(-clamp(acc_g, -80.0, 80.0)))) * acc_u;
+    } else if (params.act_mode == 1u) {
+        let gc = 0.7978845608 * (acc_g + 0.044715 * acc_g * acc_g * acc_g);
+        hv = (0.5 * acc_g * (1.0 + tanh(clamp(gc, -15.0, 15.0)))) * acc_u;
+    } else if (params.act_mode == 2u) {
+        let gc = 0.7978845608 * (acc_g + 0.044715 * acc_g * acc_g * acc_g);
+        hv = 0.5 * acc_g * (1.0 + tanh(clamp(gc, -15.0, 15.0)));
+    } else {
+        hv = max(acc_g, 0.0);
+    }
+    h_tmp[(t * params.K + k) * params.FF + ff] = hv;
+}
+)wgsl";
+
+// Unscheduled Reference MoE Stage 2: Down projection + weighted combine across K experts -> out[T, D]
+inline constexpr const char* kMoeRefDownCombine = R"wgsl(
+struct Params {
+    T: u32,
+    D: u32,
+    FF: u32,
+    E: u32,
+    K: u32,
+    down_gguf: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> h_tmp: array<f32>;
+@group(0) @binding(2) var<storage, read> probs: array<f32>;
+@group(0) @binding(3) var<storage, read> idx_f: array<f32>;
+@group(0) @binding(4) var<storage, read> w_down: array<f32>;
+@group(0) @binding(5) var<storage, read_write> out_buf: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let d = gid.x;
+    let t = gid.y;
+    if (d >= params.D || t >= params.T) { return; }
+
+    var sum_y: f32 = 0.0;
+    for (var k: u32 = 0u; k < params.K; k = k + 1u) {
+        let raw_e = i32(round(idx_f[t * params.K + k]));
+        let e = u32(clamp(raw_e, 0, max(0, i32(params.E) - 1)));
+        let w = probs[t * params.K + k];
+        let h_base = (t * params.K + k) * params.FF;
+
+        var dot: f32 = 0.0;
+        if (params.down_gguf != 0u) {
+            let d_base = (e * params.D + d) * params.FF;
+            for (var f: u32 = 0u; f < params.FF; f = f + 1u) {
+                dot = fma(h_tmp[h_base + f], w_down[d_base + f], dot);
+            }
+        } else {
+            let d_base = d * params.FF * params.E + e;
+            for (var f: u32 = 0u; f < params.FF; f = f + 1u) {
+                dot = fma(h_tmp[h_base + f], w_down[d_base + f * params.E], dot);
+            }
+        }
+        sum_y = fma(w, dot, sum_y);
+    }
+    out_buf[t * params.D + d] = sum_y;
+}
+)wgsl";
+
+// @optimize(moe) GPU Bucket Planner: Zero-readback histogram + tile_align(block_m) bucket packing
+inline constexpr const char* kMoeBuildBuckets = R"wgsl(
+struct Params {
+    T: u32,
+    K: u32,
+    E: u32,
+    block_m: u32,
+    max_tiles: u32,
+    max_m_padded: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> idx_f: array<f32>;
+@group(0) @binding(2) var<storage, read_write> meta_counts: array<u32>; // [0..E): count, [E..2E): cursor
+@group(0) @binding(3) var<storage, read_write> tile_expert: array<u32>; // [max_tiles]
+@group(0) @binding(4) var<storage, read_write> bucket_tok: array<i32>;  // [max_m_padded]
+@group(0) @binding(5) var<storage, read_write> inv_pos: array<u32>;     // [T * K]
+
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x > 0u) { return; }
+    let E = params.E;
+    let total_assign = params.T * params.K;
+    for (var e: u32 = 0u; e < E; e = e + 1u) {
+        meta_counts[e] = 0u;
+    }
+    for (var ti: u32 = 0u; ti < params.max_tiles; ti = ti + 1u) {
+        tile_expert[ti] = 0xFFFFFFFFu;
+    }
+    for (var m: u32 = 0u; m < params.max_m_padded; m = m + 1u) {
+        bucket_tok[m] = -1;
+    }
+    for (var a: u32 = 0u; a < total_assign; a = a + 1u) {
+        let raw_e = i32(round(idx_f[a]));
+        let e = u32(clamp(raw_e, 0, max(0, i32(E) - 1)));
+        meta_counts[e] = meta_counts[e] + 1u;
+    }
+    var cur_tile: u32 = 0u;
+    for (var e: u32 = 0u; e < E; e = e + 1u) {
+        let c = meta_counts[e];
+        meta_counts[E + e] = cur_tile * params.block_m;
+        if (c > 0u) {
+            let nt = (c + params.block_m - 1u) / params.block_m;
+            for (var t_off: u32 = 0u; t_off < nt; t_off = t_off + 1u) {
+                if (cur_tile < params.max_tiles) {
+                    tile_expert[cur_tile] = e;
+                }
+                cur_tile = cur_tile + 1u;
+            }
+        }
+    }
+    for (var t: u32 = 0u; t < params.T; t = t + 1u) {
+        for (var k: u32 = 0u; k < params.K; k = k + 1u) {
+            let a = t * params.K + k;
+            let raw_e = i32(round(idx_f[a]));
+            let e = u32(clamp(raw_e, 0, max(0, i32(E) - 1)));
+            let pos = meta_counts[E + e];
+            meta_counts[E + e] = pos + 1u;
+            if (pos < params.max_m_padded) {
+                bucket_tok[pos] = i32(t);
+            }
+            inv_pos[a] = pos;
+        }
+    }
+}
+)wgsl";
+
+// @optimize(moe) Gather token hidden rows into tile-aligned bucket matrix X_bucket[max_m_padded, D]
+inline constexpr const char* kMoeGather = R"wgsl(
+struct Params {
+    max_m_padded: u32,
+    D: u32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> bucket_tok: array<i32>;
+@group(0) @binding(3) var<storage, read_write> x_bucket: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let total = params.max_m_padded * params.D;
+    let stride = num_wg.x * 256u;
+    var idx = gid.x;
+    while (idx < total) {
+        let m = idx / params.D;
+        let d = idx - m * params.D;
+        let tok = bucket_tok[m];
+        if (tok >= 0) {
+            x_bucket[idx] = x[u32(tok) * params.D + d];
+        } else {
+            x_bucket[idx] = 0.0;
+        }
+        idx = idx + stride;
+    }
+}
+)wgsl";
+
+// @optimize(moe) Tiled 16x16 Grouped GEMM Stage 1: Fused Gate + Up + Activation over tile-aligned buckets
+// Grid: (ceil(FF/16), ceil(block_m/16), max_tiles). Strictly uniform workgroupBarrier() control flow!
+inline constexpr const char* kMoeGroupedGemmGateUpAct = R"wgsl(
+struct Params {
+    D: u32,
+    FF: u32,
+    E: u32,
+    block_m: u32,
+    act_mode: u32,
+    gate_gguf: u32,
+    up_gguf: u32,
+    packed_gu: u32,
+    has_up: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x_bucket: array<f32>;
+@group(0) @binding(2) var<storage, read> tile_expert: array<u32>;
+@group(0) @binding(3) var<storage, read> w_gate: array<f32>;
+@group(0) @binding(4) var<storage, read> w_up: array<f32>;
+@group(0) @binding(5) var<storage, read_write> h_bucket: array<f32>;
+
+var<workgroup> tile_x: array<f32, 256>;
+var<workgroup> tile_wg: array<f32, 256>;
+var<workgroup> tile_wu: array<f32, 256>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let tile_id   = wg.z;
+    let raw_e     = tile_expert[tile_id];
+    let is_active = raw_e < params.E;
+    let e         = select(0u, raw_e, is_active);
+    let local_m   = wg.y * 16u + lid.y;
+    let global_m  = tile_id * params.block_m + local_m;
+    let col       = wg.x * 16u + lid.x;
+    let stride_ff = select(params.FF, params.FF * 2u, params.packed_gu != 0u);
+    let off_col   = select(col, params.FF + col, params.packed_gu != 0u);
+
+    var acc_g: f32 = 0.0;
+    var acc_u: f32 = 0.0;
+    let n_k_tiles = (params.D + 15u) / 16u;
+
+    for (var kt: u32 = 0u; kt < n_k_tiles; kt = kt + 1u) {
+        let kx = kt * 16u + lid.x;
+        let kw = kt * 16u + lid.y;
+
+        var xv: f32 = 0.0;
+        if (is_active && local_m < params.block_m && kx < params.D) {
+            xv = x_bucket[global_m * params.D + kx];
+        }
+        tile_x[lid.y * 16u + lid.x] = xv;
+
+        var wgv: f32 = 0.0;
+        var wuv: f32 = 0.0;
+        if (is_active && col < params.FF && kw < params.D) {
+            if (params.gate_gguf != 0u) {
+                wgv = w_gate[(e * stride_ff + col) * params.D + kw];
+            } else {
+                wgv = w_gate[(col * params.D + kw) * params.E + e];
+            }
+            if (params.act_mode <= 1u && params.has_up != 0u) {
+                if (params.up_gguf != 0u) {
+                    wuv = w_up[(e * stride_ff + off_col) * params.D + kw];
+                } else {
+                    wuv = w_up[(off_col * params.D + kw) * params.E + e];
+                }
+            }
+        }
+        tile_wg[lid.y * 16u + lid.x] = wgv;
+        tile_wu[lid.y * 16u + lid.x] = wuv;
+        workgroupBarrier();
+
+        for (var k: u32 = 0u; k < 16u; k = k + 1u) {
+            let a = tile_x[lid.y * 16u + k];
+            acc_g = fma(a, tile_wg[k * 16u + lid.x], acc_g);
+            acc_u = fma(a, tile_wu[k * 16u + lid.x], acc_u);
+        }
+        workgroupBarrier();
+    }
+
+    if (is_active && local_m < params.block_m && col < params.FF) {
+        let u_eff = select(1.0, acc_u, params.has_up != 0u);
+        var hv: f32 = 0.0;
+        if (params.act_mode == 0u) {
+            hv = (acc_g / (1.0 + exp(-clamp(acc_g, -80.0, 80.0)))) * u_eff;
+        } else if (params.act_mode == 1u) {
+            let gc = 0.7978845608 * (acc_g + 0.044715 * acc_g * acc_g * acc_g);
+            hv = (0.5 * acc_g * (1.0 + tanh(clamp(gc, -15.0, 15.0)))) * u_eff;
+        } else if (params.act_mode == 2u) {
+            let gc = 0.7978845608 * (acc_g + 0.044715 * acc_g * acc_g * acc_g);
+            hv = 0.5 * acc_g * (1.0 + tanh(clamp(gc, -15.0, 15.0)));
+        } else {
+            hv = max(acc_g, 0.0);
+        }
+        h_bucket[global_m * params.FF + col] = hv;
+    }
+}
+)wgsl";
+
+// @optimize(moe) Tiled 16x16 Grouped GEMM Stage 2: Down Projection over tile-aligned buckets
+// Grid: (ceil(D/16), ceil(block_m/16), max_tiles).
+inline constexpr const char* kMoeGroupedGemmDown = R"wgsl(
+struct Params {
+    D: u32,
+    FF: u32,
+    E: u32,
+    block_m: u32,
+    down_gguf: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> h_bucket: array<f32>;
+@group(0) @binding(2) var<storage, read> tile_expert: array<u32>;
+@group(0) @binding(3) var<storage, read> w_down: array<f32>;
+@group(0) @binding(4) var<storage, read_write> y_bucket: array<f32>;
+
+var<workgroup> tile_h: array<f32, 256>;
+var<workgroup> tile_wd: array<f32, 256>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let tile_id   = wg.z;
+    let raw_e     = tile_expert[tile_id];
+    let is_active = raw_e < params.E;
+    let e         = select(0u, raw_e, is_active);
+    let local_m   = wg.y * 16u + lid.y;
+    let global_m  = tile_id * params.block_m + local_m;
+    let col       = wg.x * 16u + lid.x;
+
+    var acc: f32 = 0.0;
+    let n_k_tiles = (params.FF + 15u) / 16u;
+
+    for (var kt: u32 = 0u; kt < n_k_tiles; kt = kt + 1u) {
+        let kh = kt * 16u + lid.x;
+        let kw = kt * 16u + lid.y;
+
+        var hv: f32 = 0.0;
+        if (is_active && local_m < params.block_m && kh < params.FF) {
+            hv = h_bucket[global_m * params.FF + kh];
+        }
+        tile_h[lid.y * 16u + lid.x] = hv;
+
+        var wdv: f32 = 0.0;
+        if (is_active && col < params.D && kw < params.FF) {
+            if (params.down_gguf != 0u) {
+                wdv = w_down[(e * params.D + col) * params.FF + kw];
+            } else {
+                wdv = w_down[(col * params.FF + kw) * params.E + e];
+            }
+        }
+        tile_wd[lid.y * 16u + lid.x] = wdv;
+        workgroupBarrier();
+
+        for (var k: u32 = 0u; k < 16u; k = k + 1u) {
+            acc = fma(tile_h[lid.y * 16u + k], tile_wd[k * 16u + lid.x], acc);
+        }
+        workgroupBarrier();
+    }
+
+    if (is_active && local_m < params.block_m && col < params.D) {
+        y_bucket[global_m * params.D + col] = acc;
+    }
+}
+)wgsl";
+
+// @optimize(moe) Weighted Gather-Reduce Combine Epilogue: out[t, d] = sum_k probs[t, k] * Y_bucket[inv_pos[t*K+k], d]
+inline constexpr const char* kMoeWeightedCombine = R"wgsl(
+struct Params {
+    T: u32,
+    D: u32,
+    K: u32,
+    pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> y_bucket: array<f32>;
+@group(0) @binding(2) var<storage, read> probs: array<f32>;
+@group(0) @binding(3) var<storage, read> inv_pos: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out_buf: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let total = params.T * params.D;
+    let stride = num_wg.x * 256u;
+    var idx = gid.x;
+    while (idx < total) {
+        let t = idx / params.D;
+        let d = idx - t * params.D;
+        var acc: f32 = 0.0;
+        for (var k: u32 = 0u; k < params.K; k = k + 1u) {
+            let a = t * params.K + k;
+            let pos = inv_pos[a];
+            acc = fma(probs[a], y_bucket[pos * params.D + d], acc);
+        }
+        out_buf[idx] = acc;
+        idx = idx + stride;
+    }
+}
+)wgsl";
+
+// ----------------------------------------------------------------------------
+// 11. PHASE 3B: @optimize(forward) RAGGED BATCHING & PAGED ATTENTION SHADERS
+// ----------------------------------------------------------------------------
+
+// Explicit-pos_ids Ragged RoPE (each flattened token t uses pos_ids[t])
+inline constexpr const char* kRopeRagged = R"wgsl(
+struct Params {
+    L: u32,
+    n_head: u32,
+    head_dim: u32,
+    rope_dim: u32,
+    interleaved: u32,
+    has_freqs: u32,
+    freqs_len: u32,
+    pad0: u32,
+    freq_base: f32,
+    freq_scale: f32,
+    pad1: u32,
+    pad2: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read> freqs: array<f32>;
+@group(0) @binding(3) var<storage, read> pos_ids: array<i32>;
+@group(0) @binding(4) var<storage, read_write> y: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let half_hd = params.head_dim >> 1u;
+    let half_rope = params.rope_dim >> 1u;
+    let total = params.L * params.n_head * half_hd;
+    let stride = num_wg.x * 256u;
+    var idx = gid.x;
+    while (idx < total) {
+        let i = idx % half_hd;
+        let tmp = idx / half_hd;
+        let h = tmp % params.n_head;
+        let t = tmp / params.n_head;
+        let row_base = (t * params.n_head + h) * params.head_dim;
+
+        if (i < half_rope) {
+            let pos = f32(pos_ids[t]) * params.freq_scale;
+            var freq = pow(params.freq_base, -2.0 * f32(i) / f32(params.rope_dim));
+            if (params.has_freqs != 0u && i < params.freqs_len) {
+                let fv = freqs[i];
+                if (fv != 0.0) { freq = freq / fv; }
+            }
+            let ang = pos * freq;
+            let cs = cos(ang);
+            let sn = sin(ang);
+            if (params.interleaved != 0u) {
+                let x0 = x[row_base + 2u * i];
+                let x1 = x[row_base + 2u * i + 1u];
+                y[row_base + 2u * i]      = x0 * cs - x1 * sn;
+                y[row_base + 2u * i + 1u] = x0 * sn + x1 * cs;
+            } else {
+                let x0 = x[row_base + i];
+                let x1 = x[row_base + i + half_rope];
+                y[row_base + i]             = x0 * cs - x1 * sn;
+                y[row_base + i + half_rope] = x0 * sn + x1 * cs;
+            }
+        } else {
+            let d0 = params.rope_dim + (i - half_rope) * 2u;
+            y[row_base + d0]      = x[row_base + d0];
+            y[row_base + d0 + 1u] = x[row_base + d0 + 1u];
+        }
+        idx = idx + stride;
+    }
+}
+)wgsl";
+
+// Paged KV Scatter: scatters flattened [T_total, D] KV rows into [num_pages, page_size, D] via page_table
+inline constexpr const char* kPagedKvScatter = R"wgsl(
+struct Params {
+    T_total: u32,
+    D: u32,
+    page_size: u32,
+    max_pages_per_seq: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read> pos_ids: array<i32>;
+@group(0) @binding(3) var<storage, read> seq_ids: array<i32>;
+@group(0) @binding(4) var<storage, read> page_table: array<i32>;
+@group(0) @binding(5) var<storage, read_write> paged_kv: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let total = params.T_total * params.D;
+    let stride = num_wg.x * 256u;
+    var idx = gid.x;
+    while (idx < total) {
+        let t = idx / params.D;
+        let d = idx - t * params.D;
+        let b = u32(seq_ids[t]);
+        let pos = u32(pos_ids[t]);
+        let lp = pos / params.page_size;
+        let off = pos - lp * params.page_size;
+        let phys = u32(page_table[b * params.max_pages_per_seq + lp]);
+        let dst_row = phys * params.page_size + off;
+        paged_kv[dst_row * params.D + d] = src[idx];
+        idx = idx + stride;
+    }
+}
+)wgsl";
+
+// Varlen Ragged Paged GQA Attention (supports mixed prefill+decode, Radix shared pages, Append & Ring windows!)
+// 7 storage bindings (strictly within WebGPU's 8-storage-buffer limit), strictly uniform workgroupBarrier().
+inline constexpr const char* kVarlenPagedGqaAttention = R"wgsl(
+struct Params {
+    T_total: u32,
+    n_head: u32,
+    n_head_kv: u32,
+    head_dim: u32,
+    page_size: u32,
+    max_pages_per_seq: u32,
+    window: u32,
+    pad0: u32,
+    scale: f32,
+    softcap: f32,
+    pad1: u32,
+    pad2: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> q: array<f32>;
+@group(0) @binding(2) var<storage, read> paged_k: array<f32>;
+@group(0) @binding(3) var<storage, read> paged_v: array<f32>;
+@group(0) @binding(4) var<storage, read> pos_ids: array<i32>;
+@group(0) @binding(5) var<storage, read> seq_ids: array<i32>;
+@group(0) @binding(6) var<storage, read> page_table: array<i32>;
+@group(0) @binding(7) var<storage, read_write> out_buf: array<f32>;
+
+var<workgroup> smem_dot: array<f32, 64>;
+var<workgroup> smem_ctrl: array<f32, 4>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3<u32>,
+        @builtin(local_invocation_id) lid: vec3<u32>) {
+    let h = wg.x;
+    let t = wg.y;
+    let hd = params.head_dim;
+    let q_cols = params.n_head * hd;
+    let kv_cols = params.n_head_kv * hd;
+    let grp = max(1u, params.n_head / max(1u, params.n_head_kv));
+    let kvh = h / grp;
+    let q_base = t * q_cols + h * hd;
+
+    let b = u32(seq_ids[t]);
+    let q_pos = u32(pos_ids[t]);
+    let k_end = q_pos + 1u;
+    var k_start: u32 = 0u;
+    if (params.window > 0u && k_end > params.window) {
+        k_start = k_end - params.window;
+    }
+
+    var acc: array<f32, 16>;
+    for (var r: u32 = 0u; r < 16u; r = r + 1u) { acc[r] = 0.0; }
+
+    var m_cur: f32 = -1.0e30;
+    var l_cur: f32 = 0.0;
+
+    // Note: in WGSL uniformity analysis, k_start and k_end derive from storage buffers, so we
+    // drive the loop via uniform workgroup-shared broadcast or avoid storage-dependent loop bounds?
+    // Wait: every thread in the workgroup reads the SAME t=wg.y -> identical b, k_start, k_end;
+    // however Naga/Tint uniformity treats storage loads as non-uniform! To satisfy strict WGSL
+    // uniformity analysis without error, read uniform params.pad0=max_k_steps across the batch
+    // and gate work inside the loop with `if (j < k_end)` while keeping workgroupBarrier() unconditional!
+    let max_steps = params.pad0;
+    for (var step: u32 = 0u; step < max_steps; step = step + 1u) {
+        let j = k_start + step;
+        let valid_j = j < k_end;
+        let safe_j = select(k_start, j, valid_j);
+        let lp = safe_j / params.page_size;
+        let off = safe_j - lp * params.page_size;
+        let phys = u32(page_table[b * params.max_pages_per_seq + lp]);
+        let kv_row = phys * params.page_size + off;
+        let k_base = kv_row * kv_cols + kvh * hd;
+
+        var partial: f32 = 0.0;
+        var d = lid.x;
+        while (d < hd) {
+            partial = fma(q[q_base + d], paged_k[k_base + d], partial);
+            d = d + 64u;
+        }
+        smem_dot[lid.x] = select(0.0, partial, valid_j);
+        workgroupBarrier();
+        for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
+            if (lid.x < s) { smem_dot[lid.x] = smem_dot[lid.x] + smem_dot[lid.x + s]; }
+            workgroupBarrier();
+        }
+        if (lid.x == 0u) {
+            if (valid_j) {
+                var score = smem_dot[0] * params.scale;
+                if (params.softcap > 0.0) {
+                    score = params.softcap * tanh(score / params.softcap);
+                }
+                let m_new = max(m_cur, score);
+                let alpha = select(exp(m_cur - m_new), 0.0, l_cur == 0.0);
+                let p = exp(score - m_new);
+                let l_new = l_cur * alpha + p;
+                smem_ctrl[0] = alpha;
+                smem_ctrl[1] = p;
+                smem_ctrl[2] = l_new;
+                smem_ctrl[3] = m_new;
+                m_cur = m_new;
+                l_cur = l_new;
+            } else {
+                smem_ctrl[0] = 1.0;
+                smem_ctrl[1] = 0.0;
+                smem_ctrl[2] = l_cur;
+                smem_ctrl[3] = m_cur;
+            }
+        }
+        workgroupBarrier();
+
+        let alpha = smem_ctrl[0];
+        let p = smem_ctrl[1];
+        let v_base = kv_row * kv_cols + kvh * hd;
+        for (var r: u32 = 0u; r < 16u; r = r + 1u) {
+            let dim = lid.x + r * 64u;
+            if (dim < hd) {
+                acc[r] = fma(p, paged_v[v_base + dim], acc[r] * alpha);
+            }
+        }
+        workgroupBarrier();
+    }
+
+    let inv_l = select(0.0, 1.0 / max(smem_ctrl[2], 1.0e-30), smem_ctrl[2] > 0.0);
+    let out_base = t * q_cols + h * hd;
+    for (var r: u32 = 0u; r < 16u; r = r + 1u) {
+        let dim = lid.x + r * 64u;
+        if (dim < hd) {
+            out_buf[out_base + dim] = acc[r] * inv_l;
+        }
+    }
+}
+)wgsl";
+
+// SlotState Write: per-sequence isolated state write into [max_concurrent_seqs, state_len, D]
+inline constexpr const char* kSlotStateWrite = R"wgsl(
+struct Params {
+    B: u32,
+    state_len: u32,
+    D: u32,
+    pad0: u32,
+};
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read> cu_seqlens: array<i32>;
+@group(0) @binding(3) var<storage, read> state_slots: array<i32>;
+@group(0) @binding(4) var<storage, read_write> slot_bank: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) num_wg: vec3<u32>) {
+    let total = params.B * params.state_len * params.D;
+    let stride = num_wg.x * 256u;
+    var idx = gid.x;
+    while (idx < total) {
+        let d = idx % params.D;
+        let tmp = idx / params.D;
+        let r = tmp % params.state_len;
+        let b = tmp / params.state_len;
+        let t0 = cu_seqlens[b];
+        let t1 = cu_seqlens[b + 1u];
+        let seq_len = t1 - t0;
+        let slot = state_slots[b];
+        if (slot >= 0 && seq_len > 0) {
+            let copy_rows = min(u32(seq_len), params.state_len);
+            if (r < copy_rows) {
+                let src_t = u32(t1) - copy_rows + r;
+                let dst_idx = (u32(slot) * params.state_len + r) * params.D + d;
+                slot_bank[dst_idx] = src[src_t * params.D + d];
+            }
+        }
+        idx = idx + stride;
+    }
+}
+)wgsl";
+
 } // namespace llmoo::wgpu_shaders

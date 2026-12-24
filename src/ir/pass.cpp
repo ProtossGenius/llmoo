@@ -798,6 +798,25 @@ void pass_build_fused_exec_plan(CompiledIR&               compiled,
         }
     };
 
+    auto is_router_score_op = [&](const OpNode& op) -> bool {
+        if (is_elem_chain_op(op)) return true;
+        if (op.op == OpType::SOFTMAX && (op.attr.axis == -1 || op.attr.axis == 1) && !op.in0.empty()) {
+            return true;
+        }
+        if (op.op == OpType::LOGIT_SOFTCAP && !op.in0.empty()) return true;
+        return false;
+    };
+
+    bool want_fuse_router_topk = false;
+    if (caps.fuse_moe_router_topk) {
+        for (const auto& ms : compiled.moe_schedules) {
+            if (ms.fuse_router_topk) {
+                want_fuse_router_topk = true;
+                break;
+            }
+        }
+    }
+
     auto fast_quant_allows = [&](DType dt) {
         if (caps.fast_quant_mask == 0 || dt == DType::UNKNOWN) return true;
         return caps.has_fast_quant(dt);
@@ -930,6 +949,35 @@ void pass_build_fused_exec_plan(CompiledIR&               compiled,
             }
         }
 
+        // 5b. FusedMoeRouterTopK: @optimize(moe) router scoring chain + TOPK fused in ONE kernel
+        if (want_fuse_router_topk && is_router_score_op(ops[static_cast<size_t>(i)])) {
+            const auto& first = ops[static_cast<size_t>(i)];
+            std::unordered_set<std::string> wset;
+            if (!first.weight.empty()) wset.insert(first.weight);
+            int end = i + 1;
+            int fused_topk_end = -1;
+            while (end < n && !crosses_slice(i, end + 1)) {
+                const auto& prev = ops[static_cast<size_t>(end - 1)];
+                const auto& cur  = ops[static_cast<size_t>(end)];
+                if (cur.layer_idx != first.layer_idx) break;
+                if (cur.in0 != prev.out || prev.out == "logits") break;
+                if (slot_read_after(ops, end, prev.out)) break;
+                if (cur.op == OpType::TOPK) {
+                    fused_topk_end = end + 1;
+                    break;
+                }
+                if (!is_router_score_op(cur)) break;
+                if (!cur.weight.empty() && !wset.count(cur.weight) && wset.size() >= 4u) break;
+                if (!cur.weight.empty()) wset.insert(cur.weight);
+                ++end;
+            }
+            if (fused_topk_end > i + 1) {
+                compiled.exec_plan.push_back({FusedStepKind::FusedMoeRouterTopK, i, fused_topk_end, DType::F32, -1, -1});
+                i = fused_topk_end;
+                continue;
+            }
+        }
+
         // 6. FusedElemChain: contiguous run (len >= 2) of pure single-input pointwise ops
         //    (including 1D-weight broadcast EW_ADD/EW_SUB/EW_MUL/EW_DIV & SCALE) with dying intermediates
         //    and at most 4 distinct weight buffers (fits cleanly within WebGPU's 8-storage-buffer limit).
@@ -1058,6 +1106,16 @@ void pass_allocate_phys_bufs_post_fusion(CompiledIR& compiled) {
                 touch(last.out, si);
                 break;
             }
+            case FusedStepKind::FusedMoeRouterTopK: {
+                // Fused-away router score intermediates need ZERO physical buffers!
+                const auto& first = ops[static_cast<size_t>(step.op_begin)];
+                const auto& last  = ops[static_cast<size_t>(step.op_end - 1)];
+                touch(first.in0, si);
+                touch(last.out, si);
+                touch(last.out2, si);
+                for (const auto& eo : last.extra_outs) touch(eo, si);
+                break;
+            }
             case FusedStepKind::FusedQKV:
             case FusedStepKind::FusedParallelLinear:
             case FusedStepKind::SingleOp: {
@@ -1181,8 +1239,10 @@ bool compile_ir(const ModelIR&            ir,
                 CompiledIR&               out_compiled,
                 std::string*              out_error) {
     CompiledIR result;
-    result.ir          = ir;
-    result.target_caps = caps;
+    result.ir               = ir;
+    result.target_caps      = caps;
+    result.moe_schedules    = ir.moe_schedules;
+    result.serving_schedule = ir.serving_schedule;
 
     auto fail = [&](const std::string& msg) {
         if (out_error) *out_error = msg;
@@ -1211,6 +1271,33 @@ bool compile_ir(const ModelIR&            ir,
 
     // Pass 2: General DAG Def-Use N-Way same-input LINEAR hoisting (N >= 2)
     pass_hoist_independent_linears(result.ir.ops);
+
+    // Pass 2b: Propagate @optimize(<moe_fn>) MoeScheduleSpec attributes onto MOE_DISPATCH nodes
+    if (!result.moe_schedules.empty()) {
+        const auto& default_sched = result.moe_schedules.front();
+        for (auto& node : result.ir.ops) {
+            if (node.op != OpType::MOE_DISPATCH) continue;
+            const MoeScheduleSpec* matched = &default_sched;
+            for (const auto& ms : result.moe_schedules) {
+                if (!ms.target_fn.empty() && !node.weight.empty() &&
+                    node.weight.find(ms.target_fn) != std::string::npos) {
+                    matched = &ms;
+                    break;
+                }
+            }
+            if (matched->block_m > 0) {
+                node.attr.moe_block_m = matched->block_m;
+            }
+            const bool is_ref = (matched->strategy == "reference" ||
+                                 matched->strategy == "loop" ||
+                                 matched->strategy == "naive");
+            node.attr.moe_grouped_gemm  = !is_ref;
+            node.attr.moe_fuse_gate_up  = matched->fuse_gate_up_act;
+            if (matched->strategy.find("capacity_drop") != std::string::npos) {
+                node.attr.moe_capacity_drop = true;
+            }
+        }
+    }
 
     const int   cfg_n_ctx     = cfg.get_int("n_ctx", 512);
     const int   cfg_n_embd    = cfg.get_int("n_embd", 0);
@@ -1564,6 +1651,32 @@ bool compile_ir(const ModelIR&            ir,
                 }
                 break;
             }
+            case OpType::TOPK: {
+                const int E = sh.in0_dim;
+                const int K = (E > 0) ? std::clamp(node.attr.top_k, 1, E) : std::max(1, node.attr.top_k);
+                set_slot_dim(node.out, K);
+                sh.out_dim = K;
+                const std::string idx_out = !node.out2.empty()
+                                                ? node.out2
+                                                : (!node.extra_outs.empty() ? node.extra_outs[0] : std::string());
+                if (!idx_out.empty()) {
+                    set_slot_dim(idx_out, K);
+                    sh.extra_out_dims.push_back(K);
+                }
+                break;
+            }
+            case OpType::MOE_DISPATCH: {
+                if (sh.in1_dim > 0 && sh.in2_dim > 0 && sh.in1_dim != sh.in2_dim) {
+                    return fail("Op MOE_DISPATCH #" + std::to_string(idx) +
+                                " top_k mismatch between probs (" + std::to_string(sh.in1_dim) +
+                                ") and indices (" + std::to_string(sh.in2_dim) + ")");
+                }
+                if (sh.in0_dim > 0) {
+                    set_slot_dim(node.out, sh.in0_dim);
+                    sh.out_dim = sh.in0_dim;
+                }
+                break;
+            }
             case OpType::SLICE_QKV: {
                 if (sh.in0_dim > 0) {
                     if (sh.in0_dim % 3 != 0) {
@@ -1750,6 +1863,45 @@ bool compile_ir(const ModelIR&            ir,
     }
     result.total_cache_bytes = total_bytes;
 
+    // Pass 3b: Validate @optimize(forward) ServingSchedule cache-algebra soundness
+    if (result.serving_schedule.enabled || !result.serving_schedule.cache_specs.empty()) {
+        for (auto& vs : result.serving_schedule.cache_specs) {
+            const ResolvedCacheSpec* rc = result.find_cache(vs.cache_name);
+            if (!rc) {
+                return fail("ServingSchedule references undeclared cached_var '" + vs.cache_name + "'");
+            }
+            if (vs.kind == VirtualCacheKind::PagedAppend) {
+                if (rc->mode != CacheMode::Append) {
+                    return fail("Cache-algebra soundness error: PagedAppend cannot be applied to cache '" +
+                                vs.cache_name + "' with mode " + std::string(cache_mode_name(rc->mode)) +
+                                " (requires Append; use PagedRing for Ring or SlotState for Set/Ring)");
+                }
+                if (vs.page_size <= 0) {
+                    return fail("ServingSchedule PagedAppend cache '" + vs.cache_name + "' requires page_size > 0");
+                }
+            } else if (vs.kind == VirtualCacheKind::PagedRing) {
+                if (rc->mode != CacheMode::Ring) {
+                    return fail("Cache-algebra soundness error: PagedRing cannot be applied to cache '" +
+                                vs.cache_name + "' with mode " + std::string(cache_mode_name(rc->mode)) +
+                                " (requires Ring)");
+                }
+                if (vs.page_size <= 0) {
+                    return fail("ServingSchedule PagedRing cache '" + vs.cache_name + "' requires page_size > 0");
+                }
+                if (vs.window <= 0) vs.window = rc->length;
+            } else if (vs.kind == VirtualCacheKind::SlotState) {
+                if (rc->mode != CacheMode::Set && rc->mode != CacheMode::Ring) {
+                    return fail("Cache-algebra soundness error: SlotState cannot be applied to cache '" +
+                                vs.cache_name + "' with mode " + std::string(cache_mode_name(rc->mode)) +
+                                " (requires Set or Ring)");
+                }
+                if (vs.max_concurrent_seqs <= 0) {
+                    return fail("ServingSchedule SlotState cache '" + vs.cache_name + "' requires max_concurrent_seqs > 0");
+                }
+            }
+        }
+    }
+
     // Pass 4: OpTraits-driven Prefill Last-Token Slice Analysis
     if (uses_tokens && last_cross_token_op >= 0 &&
         static_cast<size_t>(last_cross_token_op + 1) < result.ir.ops.size()) {
@@ -1853,6 +2005,7 @@ std::string format_compiled_ir_xray_json(const CompiledIR& compiled) {
             case FusedStepKind::FusedResidualNorm:   return "FusedResidualNorm";
             case FusedStepKind::FusedLinearResidual: return "FusedLinearResidual";
             case FusedStepKind::FusedElemChain:      return "FusedElemChain";
+            case FusedStepKind::FusedMoeRouterTopK:  return "FusedMoeRouterTopK";
         }
         return "Unknown";
     };
@@ -1867,6 +2020,7 @@ std::string format_compiled_ir_xray_json(const CompiledIR& compiled) {
         {"FusedResidualNorm",   0},
         {"FusedLinearResidual", 0},
         {"FusedElemChain",      0},
+        {"FusedMoeRouterTopK",  0},
     };
     int total_fused_steps = 0;
     for (const auto& st : compiled.exec_plan) {
@@ -1887,7 +2041,8 @@ std::string format_compiled_ir_xray_json(const CompiledIR& compiled) {
     std::ostringstream breakdown;
     bool first_b = true;
     for (const char* k : {"FusedQKV", "FusedParallelLinear", "FusedGateUpSwiGLU", "FusedGateUpGeGLU",
-                          "FusedRopeCache", "FusedResidualNorm", "FusedLinearResidual", "FusedElemChain"}) {
+                          "FusedRopeCache", "FusedResidualNorm", "FusedLinearResidual",
+                          "FusedElemChain", "FusedMoeRouterTopK"}) {
         const int c = fused_counts[k].get<int>();
         if (c > 0) {
             if (!first_b) breakdown << ", ";
@@ -1919,12 +2074,67 @@ std::string format_compiled_ir_xray_json(const CompiledIR& compiled) {
        << compiled.total_phys_buf_elems_per_tok << " floats/tok), persistent cache "
        << compiled.total_cache_bytes << " B";
 
+    nlohmann::json moe_sched_json = nlohmann::json::array();
+    for (const auto& ms : compiled.moe_schedules) {
+        moe_sched_json.push_back({
+            {"target_fn",        ms.target_fn},
+            {"strategy",         ms.strategy},
+            {"block_m",          ms.block_m},
+            {"fuse_router_topk", ms.fuse_router_topk},
+            {"fuse_gate_up_act", ms.fuse_gate_up_act},
+            {"combine_epilogue", ms.combine_epilogue},
+        });
+    }
+    if (!compiled.moe_schedules.empty()) {
+        const auto& ms0 = compiled.moe_schedules.front();
+        zh << "\n• @optimize(moe) 调度: " << compiled.moe_schedules.size() << " 项 ("
+           << ms0.strategy << ", block_m=" << ms0.block_m
+           << ", fuse_router_topk=" << (ms0.fuse_router_topk ? "true" : "false") << ")";
+        en << "\n• @optimize(moe) Schedules: " << compiled.moe_schedules.size() << " ("
+           << ms0.strategy << ", block_m=" << ms0.block_m
+           << ", fuse_router_topk=" << (ms0.fuse_router_topk ? "true" : "false") << ")";
+    }
+
+    nlohmann::json serving_json = nlohmann::json::object();
+    serving_json["enabled"]            = compiled.serving_schedule.enabled;
+    serving_json["ragged_batch"]       = compiled.serving_schedule.ragged_batch;
+    serving_json["max_total_tokens"]   = compiled.serving_schedule.max_total_tokens;
+    serving_json["explicit_pos_ids"]   = compiled.serving_schedule.explicit_pos_ids;
+    serving_json["prefill_kernel"]     = compiled.serving_schedule.prefill_kernel;
+    serving_json["decode_kernel"]      = compiled.serving_schedule.decode_kernel;
+    serving_json["radix_prefix_cache"] = compiled.serving_schedule.radix_prefix_cache;
+    nlohmann::json cache_specs_json    = nlohmann::json::array();
+    for (const auto& cs : compiled.serving_schedule.cache_specs) {
+        cache_specs_json.push_back({
+            {"cache_name",          cs.cache_name},
+            {"kind",                virtual_cache_kind_name(cs.kind)},
+            {"page_size",           cs.page_size},
+            {"window",              cs.window},
+            {"max_concurrent_seqs", cs.max_concurrent_seqs},
+        });
+    }
+    serving_json["cache_specs"] = cache_specs_json;
+    if (compiled.serving_schedule.enabled) {
+        zh << "\n• @optimize(forward) 推理调度: ragged_batch="
+           << (compiled.serving_schedule.ragged_batch ? "true" : "false")
+           << ", max_total_tokens=" << compiled.serving_schedule.max_total_tokens
+           << ", radix_prefix_cache=" << (compiled.serving_schedule.radix_prefix_cache ? "true" : "false")
+           << ", virtual_caches=" << compiled.serving_schedule.cache_specs.size();
+        en << "\n• @optimize(forward) Serving Schedule: ragged_batch="
+           << (compiled.serving_schedule.ragged_batch ? "true" : "false")
+           << ", max_total_tokens=" << compiled.serving_schedule.max_total_tokens
+           << ", radix_prefix_cache=" << (compiled.serving_schedule.radix_prefix_cache ? "true" : "false")
+           << ", virtual_caches=" << compiled.serving_schedule.cache_specs.size();
+    }
+
     nlohmann::json j = nlohmann::json::object();
     j["raw_ops_before_opt"]           = raw_ops;
     j["post_opt_op_count"]            = post_ops;
     j["folded_custom_blocks"]         = compiled.folded_custom_blocks;
     j["exec_step_count"]              = exec_cnt;
     j["fused_counts"]                 = fused_counts;
+    j["moe_schedules"]                = moe_sched_json;
+    j["serving_schedule"]             = serving_json;
     j["prefill_last_token_slice_op"]  = compiled.prefill_last_token_slice_op;
     j["virtual_slot_count"]           = v_slots;
     j["physical_buf_count"]           = p_bufs;

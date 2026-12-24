@@ -68,6 +68,11 @@ public:
                         int                         n_past,
                         int32_t&                    out_next_token) override;
 
+    bool execute_ragged_paged(const CompiledIR&          compiled,
+                              const RaggedBatchEnvelope& env,
+                              PagedKvPool&               pool,
+                              std::vector<float>&        out_seq_last_logits) override;
+
     bool forward_batch(const CompiledIR&         compiled,
                        const std::vector<float>& inputs,
                        int                       batch_size,

@@ -296,6 +296,19 @@ struct alignas(16) AttnBwdParams   { uint32_t L, n_head, n_head_kv, head_dim, ca
 struct alignas(16) GradNormParams  { uint32_t n, pad0, pad1, pad2; };
 struct alignas(16) AdamWParams     { uint32_t n, pad0; float lr, wd, beta1, beta2, eps, bc1, bc2, grad_scale; uint32_t pad1, pad2; };
 struct alignas(16) SgdParams       { uint32_t n, use_momentum; float lr, wd, momentum, grad_scale; uint32_t pad0, pad1; };
+struct alignas(16) TopKParams      { uint32_t rows, E, K, norm_topk; float routed_scale; uint32_t pad0, pad1, pad2; };
+struct alignas(16) FusedRouterTopKParams { uint32_t rows, E, K, norm_topk; float routed_scale; uint32_t pad0, pad1, pad2; float c[16]; };
+struct alignas(16) MoeRefStage1Params { uint32_t T, D, FF, E, K, act_mode, gate_gguf, up_gguf, packed_gu, has_up, pad0, pad1; };
+struct alignas(16) MoeRefDownParams   { uint32_t T, D, FF, E, K, down_gguf, pad0, pad1; };
+struct alignas(16) MoeBucketParams    { uint32_t T, K, E, block_m, max_tiles, max_m_padded, pad0, pad1; };
+struct alignas(16) MoeGatherParams    { uint32_t max_m_padded, D, pad0, pad1; };
+struct alignas(16) MoeGroupedGateUpParams { uint32_t D, FF, E, block_m, act_mode, gate_gguf, up_gguf, packed_gu, has_up, pad0, pad1, pad2; };
+struct alignas(16) MoeGroupedDownParams   { uint32_t D, FF, E, block_m, down_gguf, pad0, pad1, pad2; };
+struct alignas(16) MoeCombineParams       { uint32_t T, D, K, pad0; };
+struct alignas(16) RopeRaggedParams       { uint32_t L, n_head, head_dim, rope_dim, interleaved, has_freqs, freqs_len, pad0; float freq_base, freq_scale; uint32_t pad1, pad2; };
+struct alignas(16) PagedKvScatterParams   { uint32_t T_total, D, page_size, max_pages_per_seq; };
+struct alignas(16) VarlenPagedAttnParams  { uint32_t T_total, n_head, n_head_kv, head_dim, page_size, max_pages_per_seq, window, max_steps; float scale, softcap; uint32_t pad1, pad2; };
+struct alignas(16) SlotStateWriteParams   { uint32_t B, state_len, D, pad0; };
 
 } // namespace
 
@@ -310,6 +323,38 @@ struct WgpuBackend::Impl {
     std::unordered_map<std::string, BufferHandle>    adam_v;
     int                                              adam_step = 0;
 
+    struct PackedMoeCache {
+        int          E  = 0;
+        int          FF = 0;
+        int          D  = 0;
+        BufferHandle w_gate{};
+        BufferHandle w_up{};
+        BufferHandle w_down{};
+        bool         has_up = false;
+    };
+    std::unordered_map<std::string, PackedMoeCache>  packed_moe_cache;
+
+    // Device-resident PagedKvPool mirrors keyed by pool_id (owned by WgpuBackend::Impl, safe lifetime!)
+    struct WgpuPagedBank {
+        std::vector<BufferHandle> layers;
+        int                       page_size   = 16;
+        int                       num_pages   = 0;
+        int                       feature_dim = 0;
+        int                       window      = 0;
+    };
+    struct WgpuSlotBank {
+        std::vector<BufferHandle> layers;
+        int                       max_concurrent_seqs = 256;
+        int                       state_len           = 1;
+        int                       feature_dim         = 0;
+    };
+    struct WgpuPagedPoolState {
+        uint64_t                                      reset_generation = 0;
+        std::unordered_map<std::string, WgpuPagedBank> paged_banks;
+        std::unordered_map<std::string, WgpuSlotBank>  slot_banks;
+    };
+    std::unordered_map<uint64_t, WgpuPagedPoolState> paged_pools;
+
     ScratchPool scratch;
 
     // Persistent host-upload / readback helper buffers
@@ -321,16 +366,40 @@ struct WgpuBackend::Impl {
     BufferHandle d_corrects{};
     BufferHandle d_argmax{};
     BufferHandle d_norm_part{};
+    BufferHandle d_pos_ids{};
+    BufferHandle d_seq_ids{};
+    BufferHandle d_page_table{};
+    BufferHandle d_cu_seqlens{};
+    BufferHandle d_state_slots{};
+
+    struct PagedCacheRef {
+        std::string  cache_name;
+        int          layer_idx = 0;
+        int          window    = 0;
+        BufferHandle buf{};
+    };
 
     struct ExecCtx {
-        int                                        batch       = 1;
-        int                                        n_past      = 0;
-        bool                                       is_training = false;
-        BufferHandle                               tokens_buf{};
-        int                                        n_tokens    = 0;
-        const CompiledIR*                          compiled    = nullptr;
-        size_t                                     op_idx      = 0;
-        std::unordered_map<std::string, GpuTensor> slots;
+        int                                            batch             = 1;
+        int                                            n_past            = 0;
+        bool                                           is_training       = false;
+        BufferHandle                                   tokens_buf{};
+        int                                            n_tokens          = 0;
+        const CompiledIR*                              compiled          = nullptr;
+        size_t                                         op_idx            = 0;
+        std::unordered_map<std::string, GpuTensor>     slots;
+        // Phase 3B ragged/paged execution context
+        const RaggedBatchEnvelope*                     ragged_env        = nullptr;
+        PagedKvPool*                                   paged_pool        = nullptr;
+        WgpuPagedPoolState*                            paged_state       = nullptr;
+        BufferHandle                                   pos_ids_buf{};
+        BufferHandle                                   seq_ids_buf{};
+        BufferHandle                                   page_table_buf{};
+        BufferHandle                                   cu_seqlens_buf{};
+        BufferHandle                                   state_slots_buf{};
+        int                                            max_pages_per_seq = 1;
+        int                                            max_k_steps       = 1;
+        std::unordered_map<std::string, PagedCacheRef> paged_refs;
     };
 
     Impl() {
@@ -355,6 +424,12 @@ struct WgpuBackend::Impl {
         adam_m.clear();
         adam_v.clear();
         adam_step = 0;
+        for (auto& [_, pm] : packed_moe_cache) {
+            hal.destroy_buffer(pm.w_gate);
+            hal.destroy_buffer(pm.w_up);
+            hal.destroy_buffer(pm.w_down);
+        }
+        packed_moe_cache.clear();
     }
 
     void release_caches() {
@@ -364,8 +439,68 @@ struct WgpuBackend::Impl {
         caches.clear();
     }
 
+    void release_paged_pools() {
+        for (auto& [_, ps] : paged_pools) {
+            for (auto& [__, pb] : ps.paged_banks) {
+                for (auto& b : pb.layers) hal.destroy_buffer(b);
+            }
+            for (auto& [__, sb] : ps.slot_banks) {
+                for (auto& b : sb.layers) hal.destroy_buffer(b);
+            }
+        }
+        paged_pools.clear();
+    }
+
+    WgpuPagedPoolState& ensure_paged_pool(const PagedKvPool& pool) {
+        auto& st = paged_pools[pool.pool_id()];
+        if (st.reset_generation == pool.reset_generation() &&
+            st.paged_banks.size() == pool.paged_banks().size() &&
+            st.slot_banks.size() == pool.slot_banks().size()) {
+            return st;
+        }
+        for (auto& [__, pb] : st.paged_banks) for (auto& b : pb.layers) hal.destroy_buffer(b);
+        for (auto& [__, sb] : st.slot_banks)  for (auto& b : sb.layers) hal.destroy_buffer(b);
+        st.paged_banks.clear();
+        st.slot_banks.clear();
+        st.reset_generation = pool.reset_generation();
+
+        for (const auto& [name, pb] : pool.paged_banks()) {
+            WgpuPagedBank wb;
+            wb.page_size   = pb.page_size;
+            wb.num_pages   = pb.num_pages;
+            wb.feature_dim = pb.feature_dim;
+            wb.window      = pb.window;
+            const size_t bytes = static_cast<size_t>(pb.num_pages) * static_cast<size_t>(pb.page_size) *
+                                 static_cast<size_t>(pb.feature_dim) * sizeof(float);
+            wb.layers.resize(static_cast<size_t>(pb.n_layers));
+            for (int l = 0; l < pb.n_layers; ++l) {
+                wb.layers[static_cast<size_t>(l)] =
+                    hal.create_buffer(std::max<size_t>(256, bytes), wgpu_hal::BUF_DEFAULT, name.c_str());
+                hal.clear_buffer(wb.layers[static_cast<size_t>(l)]);
+            }
+            st.paged_banks.emplace(name, std::move(wb));
+        }
+        for (const auto& [name, sb] : pool.slot_banks()) {
+            WgpuSlotBank wb;
+            wb.max_concurrent_seqs = sb.max_concurrent_seqs;
+            wb.state_len           = sb.state_len;
+            wb.feature_dim         = sb.feature_dim;
+            const size_t bytes = static_cast<size_t>(sb.max_concurrent_seqs) * static_cast<size_t>(sb.state_len) *
+                                 static_cast<size_t>(sb.feature_dim) * sizeof(float);
+            wb.layers.resize(static_cast<size_t>(sb.n_layers));
+            for (int l = 0; l < sb.n_layers; ++l) {
+                wb.layers[static_cast<size_t>(l)] =
+                    hal.create_buffer(std::max<size_t>(256, bytes), wgpu_hal::BUF_DEFAULT, name.c_str());
+                hal.clear_buffer(wb.layers[static_cast<size_t>(l)]);
+            }
+            st.slot_banks.emplace(name, std::move(wb));
+        }
+        return st;
+    }
+
     void release_all() {
         scratch.destroy_all(hal);
+        release_paged_pools();
         release_caches();
         release_weights_and_opt();
         hal.destroy_buffer(d_tokens);
@@ -376,6 +511,11 @@ struct WgpuBackend::Impl {
         hal.destroy_buffer(d_corrects);
         hal.destroy_buffer(d_argmax);
         hal.destroy_buffer(d_norm_part);
+        hal.destroy_buffer(d_pos_ids);
+        hal.destroy_buffer(d_seq_ids);
+        hal.destroy_buffer(d_page_table);
+        hal.destroy_buffer(d_cu_seqlens);
+        hal.destroy_buffer(d_state_slots);
     }
 
     BufferHandle ensure_buf(BufferHandle& buf, size_t needed_bytes, const char* label) {
@@ -577,6 +717,26 @@ struct WgpuBackend::Impl {
             return;
         }
 
+        if (c.ragged_env && c.pos_ids_buf.valid()) {
+            RopeRaggedParams rp{
+                static_cast<uint32_t>(x.rows),
+                static_cast<uint32_t>(nh),
+                static_cast<uint32_t>(hd),
+                static_cast<uint32_t>(rope_dims),
+                node.attr.rope_interleaved ? 1u : 0u,
+                freqs ? 1u : 0u,
+                freqs ? static_cast<uint32_t>(freqs->numel) : 0u,
+                0u,
+                rbase,
+                fscale,
+                0u, 0u
+            };
+            hal.dispatch(pipe("rope_ragged", wgpu_shaders::kRopeRagged),
+                         {x.buf, fbuf, c.pos_ids_buf, y.buf}, &rp, sizeof(rp), grid_1d_256(total_pairs));
+            c.slots[node.out] = y;
+            return;
+        }
+
         RopeParams p{
             static_cast<uint32_t>(x.rows),
             static_cast<uint32_t>(nh),
@@ -600,6 +760,24 @@ struct WgpuBackend::Impl {
             c.slots[node.out] = src;
             return;
         }
+        if (c.ragged_env && c.paged_state) {
+            auto bit = c.paged_state->paged_banks.find(node.weight);
+            if (bit == c.paged_state->paged_banks.end()) return;
+            auto& wb = bit->second;
+            const int l = std::clamp(node.layer_idx, 0, static_cast<int>(wb.layers.size()) - 1);
+            PagedKvScatterParams sp{
+                static_cast<uint32_t>(src.rows),
+                static_cast<uint32_t>(wb.feature_dim),
+                static_cast<uint32_t>(wb.page_size),
+                static_cast<uint32_t>(c.max_pages_per_seq)
+            };
+            hal.dispatch(pipe("paged_kv_scatter", wgpu_shaders::kPagedKvScatter),
+                         {src.buf, c.pos_ids_buf, c.seq_ids_buf, c.page_table_buf, wb.layers[static_cast<size_t>(l)]},
+                         &sp, sizeof(sp), grid_1d_256(static_cast<uint32_t>(src.rows * wb.feature_dim)));
+            c.paged_refs[node.out] = PagedCacheRef{node.weight, l, 0, wb.layers[static_cast<size_t>(l)]};
+            c.slots[node.out]      = src;
+            return;
+        }
         auto& bank = caches.at(node.weight);
         const size_t l = static_cast<size_t>(bank.spec.per_layer ? std::max(0, node.layer_idx) : 0);
         const uint32_t D = static_cast<uint32_t>(bank.spec.feature_dim);
@@ -617,6 +795,25 @@ struct WgpuBackend::Impl {
         const auto& src = c.slots.at(node.in0);
         if (c.is_training) {
             c.slots[node.out] = src;
+            return;
+        }
+        if (c.ragged_env && c.paged_state) {
+            auto bit = c.paged_state->paged_banks.find(node.weight);
+            if (bit == c.paged_state->paged_banks.end()) return;
+            auto& wb = bit->second;
+            const int l = std::clamp(node.layer_idx, 0, static_cast<int>(wb.layers.size()) - 1);
+            PagedKvScatterParams sp{
+                static_cast<uint32_t>(src.rows),
+                static_cast<uint32_t>(wb.feature_dim),
+                static_cast<uint32_t>(wb.page_size),
+                static_cast<uint32_t>(c.max_pages_per_seq)
+            };
+            hal.dispatch(pipe("paged_kv_scatter", wgpu_shaders::kPagedKvScatter),
+                         {src.buf, c.pos_ids_buf, c.seq_ids_buf, c.page_table_buf, wb.layers[static_cast<size_t>(l)]},
+                         &sp, sizeof(sp), grid_1d_256(static_cast<uint32_t>(src.rows * wb.feature_dim)));
+            const int win = (wb.window > 0) ? wb.window : node.attr.ring_len;
+            c.paged_refs[node.out] = PagedCacheRef{node.weight, l, win, wb.layers[static_cast<size_t>(l)]};
+            c.slots[node.out]      = src;
             return;
         }
         auto& bank = caches.at(node.weight);
@@ -639,30 +836,79 @@ struct WgpuBackend::Impl {
             c.slots[node.out] = src;
             return;
         }
+        if (c.ragged_env && c.paged_state) {
+            auto sit = c.paged_state->slot_banks.find(node.weight);
+            if (sit != c.paged_state->slot_banks.end()) {
+                auto& sb = sit->second;
+                const int l = std::clamp(node.layer_idx, 0, static_cast<int>(sb.layers.size()) - 1);
+                const uint32_t B = static_cast<uint32_t>(c.ragged_env->cu_seqlens.size() - 1);
+                SlotStateWriteParams sp{
+                    B,
+                    static_cast<uint32_t>(sb.state_len),
+                    static_cast<uint32_t>(sb.feature_dim),
+                    0u
+                };
+                hal.dispatch(pipe("slot_state_write", wgpu_shaders::kSlotStateWrite),
+                             {src.buf, c.cu_seqlens_buf, c.state_slots_buf, sb.layers[static_cast<size_t>(l)]},
+                             &sp, sizeof(sp), grid_1d_256(B * sp.state_len * sp.D));
+            }
+            c.slots[node.out] = src;
+            return;
+        }
         auto& bank = caches.at(node.weight);
         const size_t l = static_cast<size_t>(bank.spec.per_layer ? std::max(0, node.layer_idx) : 0);
-        const uint32_t D = static_cast<uint32_t>(bank.spec.feature_dim);
-        const uint32_t L = static_cast<uint32_t>(std::min(src.rows, bank.spec.length));
-        CacheParams p{L, D, 0u, static_cast<uint32_t>(bank.spec.length), 2u, 0u, 0u, 0u};
-        hal.dispatch(pipe("cache_write", wgpu_shaders::kCacheWrite), {src.buf, bank.layers[l]},
-                     &p, sizeof(p), grid_1d_256(L * D));
-        bank.filled[l] = static_cast<int>(L);
-        c.slots[node.out] = GpuTensor{bank.spec.feature_dim, static_cast<int>(L), bank.layers[l], true, 0};
+        const int D = bank.spec.feature_dim;
+        const int rows = std::min(src.rows, bank.spec.length);
+        const int src_start = std::max(0, src.rows - rows);
+        const size_t copy_bytes = static_cast<size_t>(rows) * static_cast<size_t>(D) * sizeof(float);
+        const size_t src_off    = static_cast<size_t>(src_start) * static_cast<size_t>(D) * sizeof(float);
+        hal.copy_buffer(src.buf, src_off, bank.layers[l], 0, copy_bytes);
+        bank.filled[l] = rows;
+        c.slots[node.out] = src;
     }
 
     void op_GQA_ATTENTION(const OpNode& node, ExecCtx& c) {
         const auto& q = c.slots.at(node.in0);
-        const auto& k = c.slots.at(node.in1);
-        const auto& v = c.slots.at(node.in2);
         const OpShapeInfo* sh = (c.compiled && c.op_idx < c.compiled->op_shapes.size())
                                     ? &c.compiled->op_shapes[c.op_idx] : nullptr;
         const int nh   = (sh && sh->n_head > 0) ? sh->n_head : std::max(1, cfg.get_int("n_head", 1));
         const int nkv  = (sh && sh->n_head_kv > 0) ? sh->n_head_kv : std::max(1, cfg.get_int("n_head_kv", 1));
         const int hd   = (sh && sh->head_dim > 0) ? sh->head_dim : (q.cols / nh);
         const float sc = (sh && sh->scale > 0.0f) ? sh->scale : (1.0f / std::sqrt(static_cast<float>(hd)));
+        const float cap = (sh && sh->softcap > 0.0f) ? sh->softcap : node.attr.softcap;
+
+        if (c.ragged_env && c.paged_state &&
+            c.paged_refs.count(node.in1) && c.paged_refs.count(node.in2)) {
+            const auto& kref = c.paged_refs.at(node.in1);
+            const auto& vref = c.paged_refs.at(node.in2);
+            const auto& kwb  = c.paged_state->paged_banks.at(kref.cache_name);
+            const int win    = (kref.window > 0) ? kref.window
+                             : ((node.attr.ring_len > 0) ? node.attr.ring_len
+                                                         : ((sh && sh->ring_len > 0) ? sh->ring_len : 0));
+            const int max_steps = (win > 0) ? std::min(c.max_k_steps, win) : c.max_k_steps;
+            GpuTensor out = alloc_tensor(nh * hd, q.rows);
+            VarlenPagedAttnParams ap{
+                static_cast<uint32_t>(q.rows),
+                static_cast<uint32_t>(nh),
+                static_cast<uint32_t>(nkv),
+                static_cast<uint32_t>(hd),
+                static_cast<uint32_t>(kwb.page_size),
+                static_cast<uint32_t>(c.max_pages_per_seq),
+                static_cast<uint32_t>(std::max(0, win)),
+                static_cast<uint32_t>(std::max(1, max_steps)),
+                sc, cap, 0u, 0u
+            };
+            hal.dispatch(pipe("varlen_paged_gqa_attention", wgpu_shaders::kVarlenPagedGqaAttention),
+                         {q.buf, kref.buf, vref.buf, c.pos_ids_buf, c.seq_ids_buf, c.page_table_buf, out.buf},
+                         &ap, sizeof(ap), static_cast<uint32_t>(nh), static_cast<uint32_t>(q.rows), 1u);
+            c.slots[node.out] = out;
+            return;
+        }
+
+        const auto& k = c.slots.at(node.in1);
+        const auto& v = c.slots.at(node.in2);
         const int rlen = (node.attr.ring_len > 0) ? node.attr.ring_len
                        : ((sh && sh->ring_len > 0) ? sh->ring_len : k.ring_len);
-        const float cap = (sh && sh->softcap > 0.0f) ? sh->softcap : node.attr.softcap;
 
         GpuTensor out = alloc_tensor(nh * hd, q.rows);
         AttnParams p{
@@ -1365,6 +1611,565 @@ struct WgpuBackend::Impl {
         c.slots[node.out] = y;
     }
 
+    static bool resolve_moe_3d_gate_layout(const std::vector<int64_t>& dims,
+                                           int                         D,
+                                           int                         attr_e,
+                                           int&                        out_E,
+                                           int&                        out_FF,
+                                           bool&                       out_is_gguf) {
+        if (dims.size() != 3) return false;
+        const int d0 = static_cast<int>(dims[0]);
+        const int d1 = static_cast<int>(dims[1]);
+        const int d2 = static_cast<int>(dims[2]);
+        const bool match_gguf = (d0 == D) && (attr_e <= 0 || d2 == attr_e);
+        const bool match_lead = (d1 == D) && (attr_e <= 0 || d0 == attr_e);
+        if (match_gguf && (!match_lead || (d2 == attr_e && d1 != D) || (attr_e <= 0 && d1 != D))) {
+            out_E       = d2;
+            out_FF      = d1;
+            out_is_gguf = true;
+            return true;
+        }
+        if (match_lead) {
+            out_E       = d0;
+            out_FF      = d2;
+            out_is_gguf = false;
+            return true;
+        }
+        out_E       = d2;
+        out_FF      = d1;
+        out_is_gguf = true;
+        return true;
+    }
+
+    static bool resolve_moe_3d_down_layout(const std::vector<int64_t>& dims,
+                                           int                         E,
+                                           int                         FF,
+                                           int                         D) {
+        if (dims.size() != 3) return true;
+        if (dims[0] == FF && dims[1] == D && dims[2] == E) return true;
+        if (dims[0] == E && dims[1] == FF && dims[2] == D) return false;
+        return dims[2] == E;
+    }
+
+    void op_TOPK(const OpNode& node, ExecCtx& c) {
+        const auto& scores = c.slots.at(node.in0);
+        const int rows     = scores.rows;
+        const int E        = scores.cols;
+        const int K        = std::clamp(node.attr.top_k, 1, std::max(1, E));
+        GpuTensor probs    = alloc_tensor(K, rows);
+        GpuTensor inds     = alloc_tensor(K, rows);
+        TopKParams p{
+            static_cast<uint32_t>(rows),
+            static_cast<uint32_t>(E),
+            static_cast<uint32_t>(K),
+            node.attr.norm_topk ? 1u : 0u,
+            node.attr.routed_scale,
+            0u, 0u, 0u
+        };
+        hal.dispatch(pipe("topk", wgpu_shaders::kTopK), {scores.buf, probs.buf, inds.buf},
+                     &p, sizeof(p), static_cast<uint32_t>(rows), 1u, 1u);
+        c.slots[node.out] = probs;
+        const std::string idx_out = !node.out2.empty()
+                                        ? node.out2
+                                        : (!node.extra_outs.empty() ? node.extra_outs[0] : std::string());
+        if (!idx_out.empty()) {
+            c.slots[idx_out] = inds;
+        }
+    }
+
+    void op_MOE_DISPATCH(const OpNode& node, ExecCtx& c) {
+        const auto& x     = c.slots.at(node.in0);
+        const auto& probs = c.slots.at(node.in1);
+        const auto& inds  = c.slots.at(node.in2);
+        const int T       = x.rows;
+        const int D       = x.cols;
+        const int K       = std::min(probs.cols, inds.cols);
+        const int act     = node.attr.moe_act;
+
+        int E = node.attr.n_experts;
+        int FF = 0;
+        BufferHandle w_gate_buf{}, w_up_buf{}, w_down_buf{};
+        bool gate_gguf = true, up_gguf = true, down_gguf = true;
+        bool packed_gu = false;
+        bool has_up    = false;
+
+        if (node.cache_refs.size() >= 2) {
+            const GpuWeight* wg = find_weight(node.weight);
+            const GpuWeight* wu = node.cache_refs[0].empty() ? nullptr : find_weight(node.cache_refs[0]);
+            const GpuWeight* wd = find_weight(node.cache_refs[1]);
+            if (wg && wd) {
+                resolve_moe_3d_gate_layout(wg->dims, D, E, E, FF, gate_gguf);
+                w_gate_buf = wg->buf;
+                if (wu) {
+                    int te = E, tff = FF;
+                    resolve_moe_3d_gate_layout(wu->dims, D, E, te, tff, up_gguf);
+                    w_up_buf = wu->buf;
+                    has_up   = true;
+                }
+                down_gguf  = resolve_moe_3d_down_layout(wd->dims, E, FF, D);
+                w_down_buf = wd->buf;
+            }
+        } else {
+            const std::string& pfx = node.weight;
+            auto try_packed3 = [&](const std::string& gk, const std::string& uk, const std::string& dk) -> bool {
+                const GpuWeight* wg = find_weight(gk);
+                const GpuWeight* wd = find_weight(dk);
+                if (!wg || !wd) return false;
+                const GpuWeight* wu = find_weight(uk);
+                resolve_moe_3d_gate_layout(wg->dims, D, E, E, FF, gate_gguf);
+                w_gate_buf = wg->buf;
+                if (wu) {
+                    int te = E, tff = FF;
+                    resolve_moe_3d_gate_layout(wu->dims, D, E, te, tff, up_gguf);
+                    w_up_buf = wu->buf;
+                    has_up   = true;
+                }
+                down_gguf  = resolve_moe_3d_down_layout(wd->dims, E, FF, D);
+                w_down_buf = wd->buf;
+                return true;
+            };
+            if (!try_packed3(pfx + ".gate_proj.weight", pfx + ".up_proj.weight", pfx + ".down_proj.weight") &&
+                !try_packed3(pfx + ".switch_mlp.gate_proj.weight", pfx + ".switch_mlp.up_proj.weight", pfx + ".switch_mlp.down_proj.weight")) {
+                const GpuWeight* guw = find_weight(pfx + ".gate_up_proj.weight");
+                const GpuWeight* dnw = find_weight(pfx + ".down_proj.weight");
+                if (guw && dnw) {
+                    int ff2 = 0;
+                    resolve_moe_3d_gate_layout(guw->dims, D, E, E, ff2, gate_gguf);
+                    up_gguf    = gate_gguf;
+                    FF         = ff2 / 2;
+                    w_gate_buf = guw->buf;
+                    w_up_buf   = guw->buf;
+                    packed_gu  = true;
+                    has_up     = true;
+                    down_gguf  = resolve_moe_3d_down_layout(dnw->dims, E, FF, D);
+                    w_down_buf = dnw->buf;
+                } else {
+                    // Pack per-expert 2D weights on GPU once into cached [E, out, in] buffers (zero host readback!)
+                    auto pit = packed_moe_cache.find(pfx);
+                    if (pit == packed_moe_cache.end()) {
+                        std::vector<const GpuWeight*> eg, eu, ed;
+                        const int max_probe = (E > 0) ? E : 1024;
+                        for (int e = 0; e < max_probe; ++e) {
+                            const std::string es = std::to_string(e);
+                            const GpuWeight* wg = find_weight(pfx + ".experts." + es + ".gate_proj.weight");
+                            const GpuWeight* wu = find_weight(pfx + ".experts." + es + ".up_proj.weight");
+                            const GpuWeight* wd = find_weight(pfx + ".experts." + es + ".down_proj.weight");
+                            if (!wg) {
+                                wg = find_weight(pfx + ".ffn_gate." + es + ".weight");
+                                wu = find_weight(pfx + ".ffn_up." + es + ".weight");
+                                wd = find_weight(pfx + ".ffn_down." + es + ".weight");
+                            }
+                            if (!wg || !wd) break;
+                            eg.push_back(wg);
+                            eu.push_back(wu);
+                            ed.push_back(wd);
+                        }
+                        if (!eg.empty()) {
+                            PackedMoeCache pm;
+                            pm.E      = static_cast<int>(eg.size());
+                            pm.FF     = eg[0]->rows;
+                            pm.D      = D;
+                            pm.has_up = (eu[0] != nullptr);
+                            const size_t gu_each = static_cast<size_t>(pm.FF) * static_cast<size_t>(D) * sizeof(float);
+                            const size_t dn_each = static_cast<size_t>(D) * static_cast<size_t>(pm.FF) * sizeof(float);
+                            pm.w_gate = hal.create_buffer(gu_each * static_cast<size_t>(pm.E), wgpu_hal::BUF_DEFAULT, "moe_pack_g");
+                            pm.w_down = hal.create_buffer(dn_each * static_cast<size_t>(pm.E), wgpu_hal::BUF_DEFAULT, "moe_pack_d");
+                            if (pm.has_up) {
+                                pm.w_up = hal.create_buffer(gu_each * static_cast<size_t>(pm.E), wgpu_hal::BUF_DEFAULT, "moe_pack_u");
+                            }
+                            for (int e = 0; e < pm.E; ++e) {
+                                hal.copy_buffer(eg[static_cast<size_t>(e)]->buf, 0, pm.w_gate, static_cast<size_t>(e) * gu_each, gu_each);
+                                hal.copy_buffer(ed[static_cast<size_t>(e)]->buf, 0, pm.w_down, static_cast<size_t>(e) * dn_each, dn_each);
+                                if (pm.has_up && eu[static_cast<size_t>(e)]) {
+                                    hal.copy_buffer(eu[static_cast<size_t>(e)]->buf, 0, pm.w_up, static_cast<size_t>(e) * gu_each, gu_each);
+                                }
+                            }
+                            pit = packed_moe_cache.emplace(pfx, pm).first;
+                        }
+                    }
+                    if (pit != packed_moe_cache.end()) {
+                        E          = pit->second.E;
+                        FF         = pit->second.FF;
+                        w_gate_buf = pit->second.w_gate;
+                        w_up_buf   = pit->second.w_up;
+                        w_down_buf = pit->second.w_down;
+                        has_up     = pit->second.has_up;
+                        gate_gguf = up_gguf = down_gguf = true;
+                    }
+                }
+            }
+        }
+
+        GpuTensor out = alloc_tensor(D, T);
+        if (E <= 0 || FF <= 0 || T <= 0 || K <= 0 || !w_gate_buf.valid() || !w_down_buf.valid()) {
+            hal.clear_buffer(out.buf, 0, out.numel() * sizeof(float));
+            c.slots[node.out] = out;
+            return;
+        }
+        BufferHandle safe_up_buf = has_up && w_up_buf.valid() ? w_up_buf : hal.dummy_buffer();
+
+        if (!node.attr.moe_grouped_gemm) {
+            // Unscheduled Reference GPU Execution (2 dispatches: Stage 1 + DownCombine)
+            GpuTensor h_tmp = alloc_tensor(FF, T * K);
+            MoeRefStage1Params sp{
+                static_cast<uint32_t>(T),
+                static_cast<uint32_t>(D),
+                static_cast<uint32_t>(FF),
+                static_cast<uint32_t>(E),
+                static_cast<uint32_t>(K),
+                static_cast<uint32_t>(act),
+                gate_gguf ? 1u : 0u,
+                up_gguf ? 1u : 0u,
+                packed_gu ? 1u : 0u,
+                has_up ? 1u : 0u,
+                0u, 0u
+            };
+            hal.dispatch(pipe("moe_ref_stage1", wgpu_shaders::kMoeRefStage1),
+                         {x.buf, inds.buf, w_gate_buf, safe_up_buf, h_tmp.buf},
+                         &sp, sizeof(sp), div_ceil_u32(static_cast<uint32_t>(FF), 64u),
+                         static_cast<uint32_t>(K), static_cast<uint32_t>(T));
+
+            MoeRefDownParams dp{
+                static_cast<uint32_t>(T),
+                static_cast<uint32_t>(D),
+                static_cast<uint32_t>(FF),
+                static_cast<uint32_t>(E),
+                static_cast<uint32_t>(K),
+                down_gguf ? 1u : 0u,
+                0u, 0u
+            };
+            hal.dispatch(pipe("moe_ref_down_combine", wgpu_shaders::kMoeRefDownCombine),
+                         {h_tmp.buf, probs.buf, inds.buf, w_down_buf, out.buf},
+                         &dp, sizeof(dp), div_ceil_u32(static_cast<uint32_t>(D), 64u),
+                         static_cast<uint32_t>(T), 1u);
+            c.slots[node.out] = out;
+            return;
+        }
+
+        // @optimize(moe) Zero-Readback GPU Token-Bucketed Grouped GEMM with tile_align(block_m) + Weighted Combine
+        const uint32_t block_m      = static_cast<uint32_t>(std::max(1, node.attr.moe_block_m));
+        const uint32_t total_assign = static_cast<uint32_t>(T * K);
+        const uint32_t max_tiles    = std::max<uint32_t>(1u, total_assign / block_m + std::min<uint32_t>(static_cast<uint32_t>(E), total_assign));
+        const uint32_t max_m_padded = max_tiles * block_m;
+
+        BufferHandle meta_counts = scratch.acquire(hal, static_cast<size_t>(2 * E) * sizeof(uint32_t));
+        BufferHandle tile_expert = scratch.acquire(hal, static_cast<size_t>(max_tiles) * sizeof(uint32_t));
+        BufferHandle bucket_tok  = scratch.acquire(hal, static_cast<size_t>(max_m_padded) * sizeof(int32_t));
+        BufferHandle inv_pos     = scratch.acquire(hal, static_cast<size_t>(total_assign) * sizeof(uint32_t));
+        BufferHandle x_bucket    = scratch.acquire(hal, static_cast<size_t>(max_m_padded) * static_cast<size_t>(D) * sizeof(float));
+        BufferHandle h_bucket    = scratch.acquire(hal, static_cast<size_t>(max_m_padded) * static_cast<size_t>(FF) * sizeof(float));
+        BufferHandle y_bucket    = scratch.acquire(hal, static_cast<size_t>(max_m_padded) * static_cast<size_t>(D) * sizeof(float));
+
+        MoeBucketParams bp{
+            static_cast<uint32_t>(T),
+            static_cast<uint32_t>(K),
+            static_cast<uint32_t>(E),
+            block_m, max_tiles, max_m_padded, 0u, 0u
+        };
+        hal.dispatch(pipe("moe_build_buckets", wgpu_shaders::kMoeBuildBuckets),
+                     {inds.buf, meta_counts, tile_expert, bucket_tok, inv_pos},
+                     &bp, sizeof(bp), 1u, 1u, 1u);
+
+        MoeGatherParams gp{max_m_padded, static_cast<uint32_t>(D), 0u, 0u};
+        hal.dispatch(pipe("moe_gather", wgpu_shaders::kMoeGather),
+                     {x.buf, bucket_tok, x_bucket},
+                     &gp, sizeof(gp), grid_1d_256(max_m_padded * static_cast<uint32_t>(D)));
+
+        MoeGroupedGateUpParams gup{
+            static_cast<uint32_t>(D),
+            static_cast<uint32_t>(FF),
+            static_cast<uint32_t>(E),
+            block_m,
+            static_cast<uint32_t>(act),
+            gate_gguf ? 1u : 0u,
+            up_gguf ? 1u : 0u,
+            packed_gu ? 1u : 0u,
+            has_up ? 1u : 0u,
+            0u, 0u, 0u
+        };
+        hal.dispatch(pipe("moe_grouped_gemm_gu_act", wgpu_shaders::kMoeGroupedGemmGateUpAct),
+                     {x_bucket, tile_expert, w_gate_buf, safe_up_buf, h_bucket},
+                     &gup, sizeof(gup),
+                     div_ceil_u32(static_cast<uint32_t>(FF), 16u),
+                     div_ceil_u32(block_m, 16u),
+                     max_tiles);
+
+        MoeGroupedDownParams gdp{
+            static_cast<uint32_t>(D),
+            static_cast<uint32_t>(FF),
+            static_cast<uint32_t>(E),
+            block_m,
+            down_gguf ? 1u : 0u,
+            0u, 0u, 0u
+        };
+        hal.dispatch(pipe("moe_grouped_gemm_down", wgpu_shaders::kMoeGroupedGemmDown),
+                     {h_bucket, tile_expert, w_down_buf, y_bucket},
+                     &gdp, sizeof(gdp),
+                     div_ceil_u32(static_cast<uint32_t>(D), 16u),
+                     div_ceil_u32(block_m, 16u),
+                     max_tiles);
+
+        MoeCombineParams cp{static_cast<uint32_t>(T), static_cast<uint32_t>(D), static_cast<uint32_t>(K), 0u};
+        hal.dispatch(pipe("moe_weighted_combine", wgpu_shaders::kMoeWeightedCombine),
+                     {y_bucket, probs.buf, inv_pos, out.buf},
+                     &cp, sizeof(cp), grid_1d_256(static_cast<uint32_t>(T * D)));
+
+        c.slots[node.out] = out;
+    }
+
+    // Dynamic Cached Single-Dispatch WGSL Kernel for FusedStepKind::FusedMoeRouterTopK
+    // Fuses router scoring chain (softmax / sigmoid + bias / scale / softcap / pointwise) + Top-K in ONE GPU dispatch!
+    void exec_fused_moe_router_topk(const CompiledIR& compiled, const FusedExecStep& step, ExecCtx& c) {
+        const auto& ops     = compiled.ir.ops;
+        const auto& first   = ops[static_cast<size_t>(step.op_begin)];
+        const auto& topk_nd = ops[static_cast<size_t>(step.op_end - 1)];
+        const auto& x       = c.slots.at(first.in0);
+        const int   rows    = x.rows;
+        const int   E       = x.cols;
+        const int   K       = std::clamp(topk_nd.attr.top_k, 1, std::max(1, E));
+
+        if (E > 512 || K > 64) {
+            for (int oi = step.op_begin; oi < step.op_end; ++oi) {
+                c.op_idx = static_cast<size_t>(oi);
+                dispatch_op(*this, ops[static_cast<size_t>(oi)], c);
+            }
+            return;
+        }
+
+        GpuTensor probs = alloc_tensor(K, rows);
+        GpuTensor inds  = alloc_tensor(K, rows);
+
+        FusedRouterTopKParams params{};
+        params.rows         = static_cast<uint32_t>(rows);
+        params.E            = static_cast<uint32_t>(E);
+        params.K            = static_cast<uint32_t>(K);
+        params.norm_topk    = topk_nd.attr.norm_topk ? 1u : 0u;
+        params.routed_scale = topk_nd.attr.routed_scale;
+
+        std::unordered_map<std::string, int> weight_slot;
+        std::vector<BufferHandle>            weight_bufs;
+        std::vector<bool>                    weight_is_scalar;
+        int                                  const_idx = 0;
+
+        auto bind_weight = [&](const std::string& wname) -> int {
+            auto it = weight_slot.find(wname);
+            if (it != weight_slot.end()) return it->second;
+            const GpuWeight* gw = find_weight(wname);
+            if (!gw) return -1;
+            const int idx = static_cast<int>(weight_bufs.size());
+            weight_slot[wname] = idx;
+            weight_bufs.push_back(gw->buf);
+            weight_is_scalar.push_back(gw->numel <= 1u);
+            return idx;
+        };
+
+        auto emit_const = [&](float val, std::string& key_out) -> std::string {
+            if (const_idx < 16) {
+                const int ci = const_idx++;
+                params.c[ci] = val;
+                static constexpr const char kComp[4] = {'x', 'y', 'z', 'w'};
+                return std::string("params.c") + std::to_string(ci / 4) + "." + kComp[ci % 4];
+            }
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%.9g", static_cast<double>(val));
+            std::string s(buf);
+            if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos) {
+                s += ".0";
+            }
+            key_out += "#" + s;
+            return s;
+        };
+
+        std::string key = "frouter_topk";
+        std::ostringstream body;
+
+        for (int oi = step.op_begin; oi < step.op_end - 1; ++oi) {
+            const auto& nd = ops[static_cast<size_t>(oi)];
+            key += "_" + std::to_string(static_cast<int>(nd.op));
+            auto w_expr = [&](const std::string& wname) -> std::string {
+                const int wi = bind_weight(wname);
+                if (wi < 0) return "0.0";
+                const bool is_sc = weight_is_scalar[static_cast<size_t>(wi)];
+                key += (is_sc ? "s" : "v") + std::to_string(wi);
+                return "w" + std::to_string(wi) + (is_sc ? "[0u]" : "[e]");
+            };
+
+            if (nd.op == OpType::SOFTMAX) {
+                body << "    {\n"
+                     << "        var lmax: f32 = -3.4028234e38;\n"
+                     << "        var e: u32 = lid.x;\n"
+                     << "        while (e < E) { lmax = max(lmax, smem_scores[e]); e = e + 64u; }\n"
+                     << "        smem_val[lid.x] = lmax;\n"
+                     << "        workgroupBarrier();\n"
+                     << "        for (var s: u32 = 32u; s > 0u; s = s >> 1u) {\n"
+                     << "            if (lid.x < s) { smem_val[lid.x] = max(smem_val[lid.x], smem_val[lid.x + s]); }\n"
+                     << "            workgroupBarrier();\n"
+                     << "        }\n"
+                     << "        let rmax = smem_val[0];\n"
+                     << "        var lsum: f32 = 0.0;\n"
+                     << "        e = lid.x;\n"
+                     << "        while (e < E) {\n"
+                     << "            let ev = exp(smem_scores[e] - rmax);\n"
+                     << "            smem_scores[e] = ev;\n"
+                     << "            lsum = lsum + ev;\n"
+                     << "            e = e + 64u;\n"
+                     << "        }\n"
+                     << "        smem_val[lid.x] = lsum;\n"
+                     << "        workgroupBarrier();\n"
+                     << "        for (var s: u32 = 32u; s > 0u; s = s >> 1u) {\n"
+                     << "            if (lid.x < s) { smem_val[lid.x] = smem_val[lid.x] + smem_val[lid.x + s]; }\n"
+                     << "            workgroupBarrier();\n"
+                     << "        }\n"
+                     << "        let inv_s = select(0.0, 1.0 / smem_val[0], smem_val[0] > 0.0);\n"
+                     << "        e = lid.x;\n"
+                     << "        while (e < E) { smem_scores[e] = smem_scores[e] * inv_s; e = e + 64u; }\n"
+                     << "        workgroupBarrier();\n"
+                     << "    }\n";
+                continue;
+            }
+
+            body << "    {\n"
+                 << "        var e: u32 = lid.x;\n"
+                 << "        while (e < E) {\n"
+                 << "            var v: f32 = smem_scores[e];\n";
+            switch (nd.op) {
+                case OpType::RELU:       body << "            v = max(v, 0.0);\n"; break;
+                case OpType::GELU:       body << "            { let gc = 0.7978845608 * (v + 0.044715 * v * v * v); v = 0.5 * v * (1.0 + tanh(clamp(gc, -15.0, 15.0))); }\n"; break;
+                case OpType::SILU:       body << "            v = v / (1.0 + exp(-clamp(v, -80.0, 80.0)));\n"; break;
+                case OpType::SIGMOID:    body << "            v = 1.0 / (1.0 + exp(-clamp(v, -80.0, 80.0)));\n"; break;
+                case OpType::TANH:       body << "            v = tanh(clamp(v, -15.0, 15.0));\n"; break;
+                case OpType::EXP:        body << "            v = exp(v);\n"; break;
+                case OpType::LOG:        body << "            v = log(max(v, 1.0e-20));\n"; break;
+                case OpType::SQRT:       body << "            v = sqrt(max(v, 0.0));\n"; break;
+                case OpType::RSQRT:      body << "            v = inverseSqrt(max(v, 1.0e-20));\n"; break;
+                case OpType::SQR:        body << "            v = v * v;\n"; break;
+                case OpType::ABS:        body << "            v = abs(v);\n"; break;
+                case OpType::NEG:        body << "            v = -v;\n"; break;
+                case OpType::COS:        body << "            v = cos(v);\n"; break;
+                case OpType::SIN:        body << "            v = sin(v);\n"; break;
+                case OpType::CLAMP: {
+                    const std::string lo = emit_const(nd.attr.clamp_min, key);
+                    const std::string hi = emit_const(nd.attr.clamp_max, key);
+                    body << "            v = clamp(v, " << lo << ", " << hi << ");\n";
+                    break;
+                }
+                case OpType::SOFTPLUS:   body << "            v = select(log(1.0 + exp(min(v, 20.0))), v, v > 20.0);\n"; break;
+                case OpType::ADD_SCALAR: {
+                    const std::string sc = emit_const(nd.attr.scalar, key);
+                    body << "            v = v + " << sc << ";\n";
+                    break;
+                }
+                case OpType::SCALE: {
+                    if (!nd.weight.empty()) body << "            v = v * " << w_expr(nd.weight) << ";\n";
+                    else body << "            v = v * " << emit_const(nd.attr.scale, key) << ";\n";
+                    break;
+                }
+                case OpType::LOGIT_SOFTCAP: {
+                    const std::string cap = emit_const((nd.attr.softcap > 0.0f) ? nd.attr.softcap : 30.0f, key);
+                    body << "            v = " << cap << " * tanh(v / " << cap << ");\n";
+                    break;
+                }
+                case OpType::EW_ADD: body << "            v = v + " << w_expr(nd.weight) << ";\n"; break;
+                case OpType::EW_SUB: body << "            v = v - " << w_expr(nd.weight) << ";\n"; break;
+                case OpType::EW_MUL: body << "            v = v * " << w_expr(nd.weight) << ";\n"; break;
+                case OpType::EW_DIV: body << "            v = v / " << w_expr(nd.weight) << ";\n"; break;
+                default: break;
+            }
+            body << "            smem_scores[e] = v;\n"
+                 << "            e = e + 64u;\n"
+                 << "        }\n"
+                 << "        workgroupBarrier();\n"
+                 << "    }\n";
+        }
+
+        std::ostringstream wgsl;
+        wgsl << "struct Params {\n"
+             << "    rows: u32, E: u32, K: u32, norm_topk: u32,\n"
+             << "    routed_scale: f32, pad0: u32, pad1: u32, pad2: u32,\n"
+             << "    c0: vec4<f32>, c1: vec4<f32>, c2: vec4<f32>, c3: vec4<f32>,\n"
+             << "};\n"
+             << "@group(0) @binding(0) var<uniform> params: Params;\n"
+             << "@group(0) @binding(1) var<storage, read> x: array<f32>;\n"
+             << "@group(0) @binding(2) var<storage, read_write> out_probs: array<f32>;\n"
+             << "@group(0) @binding(3) var<storage, read_write> out_idx: array<f32>;\n";
+        for (size_t wi = 0; wi < weight_bufs.size(); ++wi) {
+            wgsl << "@group(0) @binding(" << (4 + wi) << ") var<storage, read> w" << wi << ": array<f32>;\n";
+        }
+        wgsl << "\nvar<workgroup> smem_scores: array<f32, 512>;\n"
+             << "var<workgroup> smem_val: array<f32, 64>;\n"
+             << "var<workgroup> smem_idx: array<u32, 64>;\n"
+             << "var<workgroup> smem_sel_val: array<f32, 64>;\n"
+             << "var<workgroup> smem_sel_idx: array<u32, 64>;\n\n"
+             << "@compute @workgroup_size(64)\n"
+             << "fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {\n"
+             << "    let r = wg.x;\n"
+             << "    let E = min(params.E, 512u);\n"
+             << "    let K = min(params.K, 64u);\n"
+             << "    let row_off = r * params.E;\n"
+             << "    var ld: u32 = lid.x;\n"
+             << "    while (ld < E) { smem_scores[ld] = x[row_off + ld]; ld = ld + 64u; }\n"
+             << "    workgroupBarrier();\n"
+             << body.str()
+             << "    for (var k: u32 = 0u; k < K; k = k + 1u) {\n"
+             << "        var best_v: f32 = -3.4028234e38;\n"
+             << "        var best_e: u32 = 0xFFFFFFFFu;\n"
+             << "        var e: u32 = lid.x;\n"
+             << "        while (e < E) {\n"
+             << "            var already = false;\n"
+             << "            for (var p: u32 = 0u; p < k; p = p + 1u) { if (smem_sel_idx[p] == e) { already = true; } }\n"
+             << "            if (!already) {\n"
+             << "                let v = smem_scores[e];\n"
+             << "                if (best_e == 0xFFFFFFFFu || v > best_v || (v == best_v && e < best_e)) { best_v = v; best_e = e; }\n"
+             << "            }\n"
+             << "            e = e + 64u;\n"
+             << "        }\n"
+             << "        smem_val[lid.x] = best_v;\n"
+             << "        smem_idx[lid.x] = best_e;\n"
+             << "        workgroupBarrier();\n"
+             << "        for (var s: u32 = 32u; s > 0u; s = s >> 1u) {\n"
+             << "            if (lid.x < s) {\n"
+             << "                let va = smem_val[lid.x]; let ia = smem_idx[lid.x];\n"
+             << "                let vb = smem_val[lid.x + s]; let ib = smem_idx[lid.x + s];\n"
+             << "                let take_b = (ib != 0xFFFFFFFFu) && ((ia == 0xFFFFFFFFu) || (vb > va) || (vb == va && ib < ia));\n"
+             << "                if (take_b) { smem_val[lid.x] = vb; smem_idx[lid.x] = ib; }\n"
+             << "            }\n"
+             << "            workgroupBarrier();\n"
+             << "        }\n"
+             << "        if (lid.x == 0u) {\n"
+             << "            smem_sel_val[k] = select(smem_val[0], 0.0, smem_idx[0] == 0xFFFFFFFFu);\n"
+             << "            smem_sel_idx[k] = select(smem_idx[0], 0u, smem_idx[0] == 0xFFFFFFFFu);\n"
+             << "        }\n"
+             << "        workgroupBarrier();\n"
+             << "    }\n"
+             << "    var sum_v: f32 = 0.0;\n"
+             << "    for (var k: u32 = 0u; k < K; k = k + 1u) { sum_v = sum_v + smem_sel_val[k]; }\n"
+             << "    if (lid.x < K) {\n"
+             << "        var w = smem_sel_val[lid.x];\n"
+             << "        if (params.norm_topk != 0u) { w = select(1.0 / f32(max(1u, K)), w / sum_v, sum_v > 1.0e-12); }\n"
+             << "        out_probs[r * K + lid.x] = w * params.routed_scale;\n"
+             << "        out_idx[r * K + lid.x]   = f32(smem_sel_idx[lid.x]);\n"
+             << "    }\n"
+             << "}\n";
+
+        const std::string wgsl_src = wgsl.str();
+        PipelineHandle ph = hal.get_or_create_pipeline(key, wgsl_src.c_str(), "main");
+        std::vector<BufferHandle> bufs;
+        bufs.reserve(3 + weight_bufs.size());
+        bufs.push_back(x.buf);
+        bufs.push_back(probs.buf);
+        bufs.push_back(inds.buf);
+        for (const auto& wb : weight_bufs) bufs.push_back(wb);
+        hal.dispatch(ph, bufs, &params, sizeof(params), static_cast<uint32_t>(rows), 1u, 1u);
+
+        c.slots[topk_nd.out] = probs;
+        const std::string idx_out = !topk_nd.out2.empty()
+                                        ? topk_nd.out2
+                                        : (!topk_nd.extra_outs.empty() ? topk_nd.extra_outs[0] : std::string());
+        if (!idx_out.empty()) {
+            c.slots[idx_out] = inds;
+        }
+    }
+
     // Dynamic Cached WGSL Pointwise Shader Fusion for FusedStepKind::FusedElemChain
     // Evaluates an arbitrary chain of single-input pointwise ops (+ up to 4 1D/scalar weights)
     // entirely in registers in ONE GPU compute dispatch! Works identically on Native & WASM WebGPU.
@@ -1591,6 +2396,11 @@ struct WgpuBackend::Impl {
             if (step.kind == FusedStepKind::FusedElemChain) {
                 ctx.op_idx = static_cast<size_t>(step.op_begin);
                 exec_fused_elem_chain(compiled, step, ctx);
+                continue;
+            }
+            if (step.kind == FusedStepKind::FusedMoeRouterTopK) {
+                ctx.op_idx = static_cast<size_t>(step.op_begin);
+                exec_fused_moe_router_topk(compiled, step, ctx);
                 continue;
             }
             for (int oi = step.op_begin; oi < step.op_end; ++oi) {
@@ -2126,8 +2936,11 @@ TargetCapabilities WgpuBackend::capabilities() const {
     caps.allow_op(OpType::CONV2D);
     caps.allow_op(OpType::GROUP_NORM);
     caps.allow_op(OpType::SPATIAL_2D);
-    caps.fuse_elem_chain    = true;
-    caps.preferred_kv_dtype = DType::F32;
+    caps.allow_op(OpType::TOPK);
+    caps.allow_op(OpType::MOE_DISPATCH);
+    caps.fuse_elem_chain      = true;
+    caps.fuse_moe_router_topk = true;
+    caps.preferred_kv_dtype   = DType::F32;
     caps.fast_quant_mask    = dtype_bit(DType::F32) | dtype_bit(DType::F16) | dtype_bit(DType::BF16) |
                               dtype_bit(DType::Q8_0) | dtype_bit(DType::Q4_0) |
                               dtype_bit(DType::Q4_K) | dtype_bit(DType::Q6_K);
@@ -2446,6 +3259,124 @@ bool WgpuBackend::execute_greedy(const CompiledIR&           compiled,
     impl_->scratch.release_all();
     if (!ok || impl_->hal.has_error()) return false;
     out_next_token = best;
+    return true;
+}
+
+bool WgpuBackend::execute_ragged_paged(const CompiledIR&          compiled,
+                                       const RaggedBatchEnvelope& env,
+                                       PagedKvPool&               pool,
+                                       std::vector<float>&        out_seq_last_logits) {
+    if (!impl_->hal.is_ready()) return false;
+    const int B = static_cast<int>(env.cu_seqlens.size()) - 1;
+    const int T = static_cast<int>(env.tokens_flat.size());
+    if (B <= 0 || T <= 0) return false;
+    if (static_cast<int>(env.pos_ids.size()) != T ||
+        static_cast<int>(env.seq_ids.size()) != T ||
+        static_cast<int>(env.context_lens.size()) != B ||
+        env.cu_seqlens.back() != T) {
+        return false;
+    }
+
+    impl_->hal.clear_error();
+    auto& paged_state = impl_->ensure_paged_pool(pool);
+
+    int max_pages_per_seq = 1;
+    for (const auto& pt : env.page_tables) {
+        max_pages_per_seq = std::max(max_pages_per_seq, static_cast<int>(pt.size()));
+    }
+    std::vector<int32_t> pt_flat(static_cast<size_t>(B) * static_cast<size_t>(max_pages_per_seq), 0);
+    for (int b = 0; b < B && b < static_cast<int>(env.page_tables.size()); ++b) {
+        const auto& pt = env.page_tables[static_cast<size_t>(b)];
+        for (size_t p = 0; p < pt.size(); ++p) {
+            pt_flat[static_cast<size_t>(b) * static_cast<size_t>(max_pages_per_seq) + p] = static_cast<int32_t>(pt[p]);
+        }
+    }
+
+    std::vector<int32_t> state_slots_vec(static_cast<size_t>(B), 0);
+    for (int b = 0; b < B; ++b) {
+        state_slots_vec[static_cast<size_t>(b)] =
+            (b < static_cast<int>(env.state_slots.size())) ? env.state_slots[static_cast<size_t>(b)] : b;
+    }
+
+    int max_k_steps = 1;
+    for (int pos : env.pos_ids) max_k_steps = std::max(max_k_steps, pos + 1);
+
+    impl_->ensure_buf(impl_->d_tokens,      static_cast<size_t>(T) * sizeof(int32_t), "llmoo_rag_toks");
+    impl_->ensure_buf(impl_->d_pos_ids,     static_cast<size_t>(T) * sizeof(int32_t), "llmoo_rag_pos");
+    impl_->ensure_buf(impl_->d_seq_ids,     static_cast<size_t>(T) * sizeof(int32_t), "llmoo_rag_seq");
+    impl_->ensure_buf(impl_->d_page_table,  pt_flat.size() * sizeof(int32_t),         "llmoo_rag_pt");
+    impl_->ensure_buf(impl_->d_cu_seqlens,  env.cu_seqlens.size() * sizeof(int32_t),  "llmoo_rag_cu");
+    impl_->ensure_buf(impl_->d_state_slots, state_slots_vec.size() * sizeof(int32_t), "llmoo_rag_slots");
+
+    if (!impl_->hal.write_buffer(impl_->d_tokens,      env.tokens_flat.data(),   static_cast<size_t>(T) * sizeof(int32_t), 0) ||
+        !impl_->hal.write_buffer(impl_->d_pos_ids,     env.pos_ids.data(),       static_cast<size_t>(T) * sizeof(int32_t), 0) ||
+        !impl_->hal.write_buffer(impl_->d_seq_ids,     env.seq_ids.data(),       static_cast<size_t>(T) * sizeof(int32_t), 0) ||
+        !impl_->hal.write_buffer(impl_->d_page_table,  pt_flat.data(),           pt_flat.size() * sizeof(int32_t), 0) ||
+        !impl_->hal.write_buffer(impl_->d_cu_seqlens,  env.cu_seqlens.data(),    env.cu_seqlens.size() * sizeof(int32_t), 0) ||
+        !impl_->hal.write_buffer(impl_->d_state_slots, state_slots_vec.data(),   state_slots_vec.size() * sizeof(int32_t), 0)) {
+        return false;
+    }
+
+    Impl::ExecCtx ctx;
+    ctx.batch             = T;
+    ctx.n_past            = 0;
+    ctx.tokens_buf        = impl_->d_tokens;
+    ctx.n_tokens          = T;
+    ctx.compiled          = &compiled;
+    ctx.ragged_env        = &env;
+    ctx.paged_pool        = &pool;
+    ctx.paged_state       = &paged_state;
+    ctx.pos_ids_buf       = impl_->d_pos_ids;
+    ctx.seq_ids_buf       = impl_->d_seq_ids;
+    ctx.page_table_buf    = impl_->d_page_table;
+    ctx.cu_seqlens_buf    = impl_->d_cu_seqlens;
+    ctx.state_slots_buf   = impl_->d_state_slots;
+    ctx.max_pages_per_seq = max_pages_per_seq;
+    ctx.max_k_steps       = max_k_steps;
+
+    // All is_cross_token == false ops execute directly on flattened [T_total, D] with ZERO duplication!
+    impl_->execute_compiled_plan(compiled, ctx, -1);
+
+    auto lit = ctx.slots.find("logits");
+    if (lit == ctx.slots.end() || lit->second.rows < T || lit->second.cols <= 0) {
+        impl_->scratch.release_all();
+        return false;
+    }
+
+    const int V = lit->second.cols;
+    std::vector<float> all_logits(static_cast<size_t>(T) * static_cast<size_t>(V), 0.0f);
+    bool ok = impl_->hal.read_buffer(lit->second.buf, all_logits.data(), all_logits.size() * sizeof(float), 0);
+
+    // Sync isolated SlotState buffers back to PagedKvPool host mirror for inspectability
+    if (ok) {
+        for (const auto& [name, wb] : paged_state.slot_banks) {
+            if (auto* host_sb = pool.find_slot_bank(name)) {
+                const size_t stride_elems = static_cast<size_t>(wb.state_len) * static_cast<size_t>(wb.feature_dim);
+                const size_t stride_bytes = stride_elems * sizeof(float);
+                for (int l = 0; l < static_cast<int>(wb.layers.size()) && l < host_sb->n_layers; ++l) {
+                    for (int b = 0; b < B; ++b) {
+                        const int32_t slot = state_slots_vec[static_cast<size_t>(b)];
+                        if (slot < 0 || slot >= host_sb->max_concurrent_seqs) continue;
+                        const size_t off_elems = static_cast<size_t>(slot) * stride_elems;
+                        ok = ok && impl_->hal.read_buffer(
+                            wb.layers[static_cast<size_t>(l)],
+                            host_sb->layers[static_cast<size_t>(l)].data() + off_elems,
+                            stride_bytes, off_elems * sizeof(float));
+                    }
+                }
+            }
+        }
+    }
+
+    impl_->scratch.release_all();
+    if (!ok || impl_->hal.has_error()) return false;
+
+    out_seq_last_logits.assign(static_cast<size_t>(B) * static_cast<size_t>(V), 0.0f);
+    for (int b = 0; b < B; ++b) {
+        const int last_t = env.cu_seqlens[static_cast<size_t>(b + 1)] - 1;
+        std::copy_n(all_logits.data() + static_cast<size_t>(last_t) * static_cast<size_t>(V),
+                    V, out_seq_last_logits.data() + static_cast<size_t>(b) * static_cast<size_t>(V));
+    }
     return true;
 }
 

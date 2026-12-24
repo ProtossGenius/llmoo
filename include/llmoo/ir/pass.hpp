@@ -10,11 +10,14 @@
 namespace llmoo {
 
 #define LLMOO_HAS_IR_XRAY 1
+#ifndef LLMOO_HAS_SERVING_SCHEDULE
+#define LLMOO_HAS_SERVING_SCHEDULE 1
+#endif
 
 // 目标后端硬件与算子能力描述：模型侧保持朴素 IR，由 compile_ir 依据此能力集校验、降级与融合
 struct TargetCapabilities {
     std::string target_name          = "generic";
-    uint64_t    supported_ops_mask   = all_ops_mask();
+    OpMask      supported_ops_mask   = all_ops_mask();
     int         compute_major        = 0;
     int         compute_minor        = 0;
     bool        has_int8_dp4a        = false;
@@ -28,6 +31,7 @@ struct TargetCapabilities {
     bool        fuse_rope_cache          = false;
     bool        fuse_linear_residual     = false; // LINEAR + (RESIDUAL_ADD | EW_ADD) 尾融合 epilogue
     bool        fuse_elem_chain          = true;  // 连续单输入逐元素算子链融合为单次 FusedElemChain 核
+    bool        fuse_moe_router_topk     = true;  // @optimize(moe) 路由打分链 + TOPK 融合为 FusedMoeRouterTopK
     bool        allow_mixed_quant_fusion = false; // 若为 false，仅当参与融合的权重具有相同量化格式时才合并
     uint32_t    fast_quant_mask          = 0u;    // 后端具备专用高速核函数（如 DP4A/TensorCore/MMQ）的量化格式位掩码
     DType       preferred_kv_dtype       = DType::F16;
@@ -64,6 +68,7 @@ enum class FusedStepKind : uint8_t {
     FusedResidualNorm,   // (RESIDUAL_ADD | EW_ADD) + RMS_NORM (含 add_one_weight): [op_begin, op_begin + 2)
     FusedLinearResidual, // LINEAR + (RESIDUAL_ADD | EW_ADD) epilogue: [op_begin, op_begin + 2)
     FusedElemChain,      // 连续单输入逐元素算子链（含 1D 权重广播）寄存器级融合: [op_begin, op_end)
+    FusedMoeRouterTopK,  // @optimize(moe) 路由打分链 + TOPK 单核融合: [op_begin, op_end)
 };
 
 struct FusedExecStep {
@@ -125,6 +130,8 @@ struct CompiledIR {
     // 目标感知优化结果：根据后端 TargetCapabilities 生成的融合执行计划
     TargetCapabilities                               target_caps;
     std::vector<FusedExecStep>                       exec_plan;
+    std::vector<MoeScheduleSpec>                     moe_schedules;
+    ServingScheduleSpec                              serving_schedule;
 
     // 代数折叠与 IR X-Ray 诊断信息
     int                                              raw_ops_before_opt = 0;

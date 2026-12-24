@@ -9,10 +9,59 @@
 
 namespace llmoo {
 
+#define LLMOO_HAS_SERVING_SCHEDULE 1
+
+struct MoeScheduleSpec {
+    std::string target_fn;
+    std::string strategy         = "dropless_grouped_gemm";
+    int         block_m          = 64;
+    bool        fuse_router_topk = true;
+    bool        fuse_gate_up_act = true;
+    std::string combine_epilogue = "weighted_reduce";
+};
+
+enum class VirtualCacheKind : uint8_t {
+    Direct      = 0,
+    PagedAppend = 1,
+    PagedRing   = 2,
+    SlotState   = 3,
+};
+
+constexpr const char* virtual_cache_kind_name(VirtualCacheKind kind) noexcept {
+    switch (kind) {
+        case VirtualCacheKind::Direct:      return "Direct";
+        case VirtualCacheKind::PagedAppend: return "PagedAppend";
+        case VirtualCacheKind::PagedRing:   return "PagedRing";
+        case VirtualCacheKind::SlotState:   return "SlotState";
+    }
+    return "UNKNOWN";
+}
+
+struct CacheVirtualSpec {
+    std::string      cache_name;
+    VirtualCacheKind kind                = VirtualCacheKind::Direct;
+    int              page_size           = 16;
+    int              window              = 0;
+    int              max_concurrent_seqs = 256;
+};
+
+struct ServingScheduleSpec {
+    bool                          enabled            = false;
+    bool                          ragged_batch       = false;
+    int                           max_total_tokens   = 8192;
+    bool                          explicit_pos_ids   = true;
+    std::string                   prefill_kernel     = "ragged_flash_varlen";
+    std::string                   decode_kernel      = "paged_split_kv";
+    bool                          radix_prefix_cache = true;
+    std::vector<CacheVirtualSpec> cache_specs;
+};
+
 struct ModelIR {
-    std::string                arch_name;
-    std::vector<CachedVarDecl> cached_vars;
-    std::vector<OpNode>        ops;
+    std::string                  arch_name;
+    std::vector<CachedVarDecl>   cached_vars;
+    std::vector<OpNode>          ops;
+    std::vector<MoeScheduleSpec> moe_schedules;
+    ServingScheduleSpec          serving_schedule;
 };
 
 struct GraphBuilder;
@@ -94,6 +143,15 @@ struct WhereDesc        { std::string true_slot; std::string false_slot; float s
 struct Conv2dDesc       { std::string weight; std::string bias; OpAttr attr{}; };
 struct GroupNormDesc    { std::string weight; std::string bias; OpAttr attr{}; };
 struct Spatial2dDesc    { OpAttr attr{}; };
+struct TopkDesc         { std::string idx_out_slot; OpAttr attr{}; };
+struct MoeDispatchDesc  {
+    std::string probs_slot;
+    std::string idx_slot;
+    std::string weight;
+    std::string up_weight;
+    std::string down_weight;
+    OpAttr      attr{};
+};
 
 inline EmbeddingDesc    embedding(std::string w) { return {std::move(w)}; }
 inline RmsNormDesc      rmsnorm(std::string w, OpAttr attr = {}) { return {std::move(w), attr}; }
@@ -215,6 +273,39 @@ inline Spatial2dDesc    upsample2d(int scale_factor = 2, int in_h = 0, int in_w 
     a.spatial_mode = 2; a.scale_factor = scale_factor; a.in_h = in_h; a.in_w = in_w;
     return {a};
 }
+inline TopkDesc         topk(const Slot& idx_out, int k = 2, bool normalize = true, float routed_scale = 1.0f) {
+    OpAttr a{};
+    a.top_k        = k;
+    a.norm_topk    = normalize;
+    a.routed_scale = routed_scale;
+    return {idx_out.name, a};
+}
+inline MoeDispatchDesc  moe_dispatch_packed(const Slot& probs,
+                                            const Slot& idx,
+                                            std::string gate_w,
+                                            std::string up_w,
+                                            std::string down_w,
+                                            int         moe_act   = 0,
+                                            int         n_experts = 0,
+                                            int         block_m   = 64) {
+    OpAttr a{};
+    a.moe_act     = moe_act;
+    a.n_experts   = n_experts;
+    a.moe_block_m = block_m;
+    return {probs.name, idx.name, std::move(gate_w), std::move(up_w), std::move(down_w), a};
+}
+inline MoeDispatchDesc  moe_dispatch_prefix(const Slot& probs,
+                                            const Slot& idx,
+                                            std::string prefix,
+                                            int         moe_act   = 0,
+                                            int         n_experts = 0,
+                                            int         block_m   = 64) {
+    OpAttr a{};
+    a.moe_act     = moe_act;
+    a.n_experts   = n_experts;
+    a.moe_block_m = block_m;
+    return {probs.name, idx.name, std::move(prefix), "", "", a};
+}
 
 // ============================================================================
 // GraphBuilder：声明式构图器
@@ -259,6 +350,14 @@ struct GraphBuilder {
             fn(i);
         }
         current_layer = -1;
+    }
+
+    void add_moe_schedule(MoeScheduleSpec spec) {
+        ir.moe_schedules.push_back(std::move(spec));
+    }
+
+    void set_serving_schedule(ServingScheduleSpec spec) {
+        ir.serving_schedule = std::move(spec);
     }
 
     ModelIR build() const { return ir; }
@@ -506,6 +605,24 @@ inline Slot operator>>(const PendingOp<GroupNormDesc>& p, const Slot& out) {
 
 inline Slot operator>>(const PendingOp<Spatial2dDesc>& p, const Slot& out) {
     OpNode n{OpType::SPATIAL_2D, -1, p.in.name, "", "", out.name, "", "", "", {}};
+    n.attr = p.desc.attr;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<TopkDesc>& p, const Slot& probs_out) {
+    OpNode n{OpType::TOPK, -1, p.in.name, "", "", probs_out.name, "", "", p.desc.idx_out_slot, {}};
+    n.attr = p.desc.attr;
+    p.in.graph->emit(std::move(n));
+    return probs_out;
+}
+
+inline Slot operator>>(const PendingOp<MoeDispatchDesc>& p, const Slot& out) {
+    OpNode n{OpType::MOE_DISPATCH, -1, p.in.name, p.desc.probs_slot, p.desc.idx_slot, out.name,
+             p.desc.weight, "", "", {}};
+    if (!p.desc.up_weight.empty() || !p.desc.down_weight.empty()) {
+        n.cache_refs = {p.desc.up_weight, p.desc.down_weight};
+    }
     n.attr = p.desc.attr;
     p.in.graph->emit(std::move(n));
     return out;

@@ -5,14 +5,337 @@
 #include "llmoo/io/model_io.hpp"
 #include "llmoo/ir/pass.hpp"
 #include "llmoo/ir/shared_prefix.hpp"
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace llmoo {
+
+// ============================================================================
+// Phase 3B: Continuous Ragged Batching & PagedAttention / Hybrid Slot-State Pool
+// ============================================================================
+struct RaggedBatchEnvelope {
+    std::vector<int32_t>          tokens_flat;   // [T_total]
+    std::vector<int32_t>          pos_ids;       // [T_total] explicit position ID for each token
+    std::vector<int32_t>          seq_ids;       // [T_total] sequence index in [0..B-1]
+    std::vector<int32_t>          cu_seqlens;    // [B + 1] cumulative token offsets
+    std::vector<int32_t>          context_lens;  // [B] total context length AFTER appending this batch
+    std::vector<std::vector<int>> page_tables;   // [B][num_pages] logical page -> physical page ID
+    std::vector<int32_t>          state_slots;   // [B] physical slot index for Set/SSM state caches
+};
+
+class PagedKvPool {
+public:
+    struct PagedBank {
+        std::string                     name;
+        VirtualCacheKind                kind        = VirtualCacheKind::PagedAppend;
+        int                             n_layers    = 1;
+        int                             feature_dim = 0;
+        int                             page_size   = 16;
+        int                             num_pages   = 0;
+        int                             window      = 0; // PagedRing sliding window (0 => full Append)
+        std::vector<std::vector<float>> layers;          // [n_layers][num_pages * page_size * feature_dim]
+    };
+
+    struct SlotStateBank {
+        std::string                     name;
+        int                             n_layers            = 1;
+        int                             feature_dim         = 0;
+        int                             state_len           = 1;
+        int                             max_concurrent_seqs = 256;
+        std::vector<std::vector<float>> layers;             // [n_layers][max_concurrent_seqs * state_len * feature_dim]
+    };
+
+    PagedKvPool() : pool_id_(next_pool_id()) {}
+
+    bool init(const CompiledIR& compiled,
+              int               num_pages           = 256,
+              int               default_page_size   = 16,
+              int               max_concurrent_seqs = 256) {
+        if (num_pages <= 0 || default_page_size <= 0 || max_concurrent_seqs <= 0) return false;
+        num_pages_           = num_pages;
+        page_size_           = default_page_size;
+        max_concurrent_seqs_ = max_concurrent_seqs;
+
+        // Apply ServingSchedule page_size / max_concurrent_seqs overrides if present
+        std::unordered_map<std::string, CacheVirtualSpec> spec_map;
+        for (const auto& cs : compiled.serving_schedule.cache_specs) {
+            spec_map[cs.cache_name] = cs;
+            if ((cs.kind == VirtualCacheKind::PagedAppend || cs.kind == VirtualCacheKind::PagedRing) &&
+                cs.page_size > 0) {
+                page_size_ = cs.page_size;
+            }
+            if (cs.kind == VirtualCacheKind::SlotState && cs.max_concurrent_seqs > 0) {
+                max_concurrent_seqs_ = std::max(max_concurrent_seqs_, cs.max_concurrent_seqs);
+            }
+        }
+
+        paged_banks_.clear();
+        slot_banks_.clear();
+        for (const auto& rc : compiled.caches) {
+            VirtualCacheKind kind = VirtualCacheKind::PagedAppend;
+            int p_sz   = page_size_;
+            int window = (rc.mode == CacheMode::Ring) ? rc.length : 0;
+            int m_seqs = max_concurrent_seqs_;
+            if (auto it = spec_map.find(rc.name); it != spec_map.end()) {
+                kind = it->second.kind;
+                if (it->second.page_size > 0) p_sz = it->second.page_size;
+                if (it->second.window > 0) window = it->second.window;
+                if (it->second.max_concurrent_seqs > 0) m_seqs = it->second.max_concurrent_seqs;
+            } else {
+                if (rc.mode == CacheMode::Ring) kind = VirtualCacheKind::PagedRing;
+                else if (rc.mode == CacheMode::Set) kind = VirtualCacheKind::SlotState;
+                else kind = VirtualCacheKind::PagedAppend;
+            }
+
+            if (kind == VirtualCacheKind::SlotState) {
+                SlotStateBank sb;
+                sb.name                = rc.name;
+                sb.n_layers            = std::max(1, rc.n_layers);
+                sb.feature_dim         = rc.feature_dim;
+                sb.state_len           = std::max(1, rc.length);
+                sb.max_concurrent_seqs = m_seqs;
+                const size_t elems = static_cast<size_t>(sb.max_concurrent_seqs) *
+                                     static_cast<size_t>(sb.state_len) *
+                                     static_cast<size_t>(sb.feature_dim);
+                sb.layers.assign(static_cast<size_t>(sb.n_layers), std::vector<float>(elems, 0.0f));
+                slot_banks_.emplace(rc.name, std::move(sb));
+            } else {
+                PagedBank pb;
+                pb.name        = rc.name;
+                pb.kind        = kind;
+                pb.n_layers    = std::max(1, rc.n_layers);
+                pb.feature_dim = rc.feature_dim;
+                pb.page_size   = p_sz;
+                pb.num_pages   = num_pages_;
+                pb.window      = (kind == VirtualCacheKind::PagedRing) ? window : 0;
+                const size_t elems = static_cast<size_t>(pb.num_pages) *
+                                     static_cast<size_t>(pb.page_size) *
+                                     static_cast<size_t>(pb.feature_dim);
+                pb.layers.assign(static_cast<size_t>(pb.n_layers), std::vector<float>(elems, 0.0f));
+                paged_banks_.emplace(rc.name, std::move(pb));
+            }
+        }
+
+        reset();
+        return true;
+    }
+
+    void reset() {
+        free_pages_.clear();
+        free_pages_.reserve(static_cast<size_t>(num_pages_));
+        for (int p = num_pages_ - 1; p >= 0; --p) free_pages_.push_back(p);
+        page_ref_count_.assign(static_cast<size_t>(num_pages_), 0);
+        radix_pinned_.assign(static_cast<size_t>(num_pages_), false);
+        radix_root_ = std::make_unique<RadixNode>();
+
+        free_state_slots_.clear();
+        free_state_slots_.reserve(static_cast<size_t>(max_concurrent_seqs_));
+        for (int s = max_concurrent_seqs_ - 1; s >= 0; --s) free_state_slots_.push_back(s);
+
+        for (auto& [_, pb] : paged_banks_) {
+            for (auto& buf : pb.layers) std::fill(buf.begin(), buf.end(), 0.0f);
+        }
+        for (auto& [_, sb] : slot_banks_) {
+            for (auto& buf : sb.layers) std::fill(buf.begin(), buf.end(), 0.0f);
+        }
+        ++reset_generation_;
+    }
+
+    uint64_t pool_id() const noexcept { return pool_id_; }
+    uint64_t reset_generation() const noexcept { return reset_generation_; }
+    int      page_size() const noexcept { return page_size_; }
+    int      num_pages() const noexcept { return num_pages_; }
+    int      max_concurrent_seqs() const noexcept { return max_concurrent_seqs_; }
+    int      num_free_pages() const noexcept { return static_cast<int>(free_pages_.size()); }
+    int      num_free_state_slots() const noexcept { return static_cast<int>(free_state_slots_.size()); }
+
+    int page_ref_count(int phys_page) const noexcept {
+        if (phys_page < 0 || phys_page >= num_pages_) return 0;
+        return page_ref_count_[static_cast<size_t>(phys_page)];
+    }
+
+    // Radix Prefix Tree: match full page_size blocks from the start of token_ids.
+    // Shares matching physical pages zero-copy (increments refcount) and returns out_matched_tokens.
+    void acquire_prefix_pages(const std::vector<int32_t>& token_ids,
+                              std::vector<int>&           out_page_table,
+                              int&                        out_matched_tokens) {
+        out_page_table.clear();
+        out_matched_tokens = 0;
+        if (!radix_root_ || page_size_ <= 0) return;
+
+        RadixNode* cur = radix_root_.get();
+        const int n_full_blocks = static_cast<int>(token_ids.size()) / page_size_;
+        for (int b = 0; b < n_full_blocks; ++b) {
+            std::vector<int32_t> key(
+                token_ids.begin() + static_cast<std::ptrdiff_t>(b * page_size_),
+                token_ids.begin() + static_cast<std::ptrdiff_t>((b + 1) * page_size_));
+            auto it = cur->children.find(key);
+            if (it == cur->children.end() || it->second->phys_page < 0) break;
+            const int phys = it->second->phys_page;
+            if (phys >= num_pages_ || page_ref_count_[static_cast<size_t>(phys)] <= 0) break;
+            page_ref_count_[static_cast<size_t>(phys)] += 1;
+            out_page_table.push_back(phys);
+            out_matched_tokens += page_size_;
+            cur = it->second.get();
+        }
+    }
+
+    // Register all complete page_size blocks of token_ids into the Radix Prefix Tree for future zero-copy sharing.
+    void register_prefix_pages(const std::vector<int32_t>& token_ids,
+                               const std::vector<int>&     page_table) {
+        if (!radix_root_ || page_size_ <= 0) return;
+        RadixNode* cur = radix_root_.get();
+        const int n_full_blocks = std::min(static_cast<int>(token_ids.size()) / page_size_,
+                                           static_cast<int>(page_table.size()));
+        for (int b = 0; b < n_full_blocks; ++b) {
+            const int phys = page_table[static_cast<size_t>(b)];
+            if (phys < 0 || phys >= num_pages_) break;
+            std::vector<int32_t> key(
+                token_ids.begin() + static_cast<std::ptrdiff_t>(b * page_size_),
+                token_ids.begin() + static_cast<std::ptrdiff_t>((b + 1) * page_size_));
+            auto& child = cur->children[key];
+            if (!child) {
+                child = std::make_unique<RadixNode>();
+                child->phys_page = phys;
+                if (!radix_pinned_[static_cast<size_t>(phys)]) {
+                    radix_pinned_[static_cast<size_t>(phys)] = true;
+                    page_ref_count_[static_cast<size_t>(phys)] += 1;
+                }
+            }
+            cur = child.get();
+        }
+    }
+
+    // Allocate fresh physical pages until page_table covers required_context_len tokens.
+    bool ensure_seq_pages(std::vector<int>& page_table, int required_context_len) {
+        if (required_context_len <= 0) return true;
+        const int needed = (required_context_len + page_size_ - 1) / page_size_;
+        while (static_cast<int>(page_table.size()) < needed) {
+            if (free_pages_.empty()) {
+                evict_unused_radix_pages();
+                if (free_pages_.empty()) return false;
+            }
+            const int phys = free_pages_.back();
+            free_pages_.pop_back();
+            page_ref_count_[static_cast<size_t>(phys)] = 1;
+            page_table.push_back(phys);
+        }
+        return true;
+    }
+
+    // Acquire a dedicated physical state slot for Set/SSM caches.
+    int32_t acquire_state_slot() {
+        if (free_state_slots_.empty()) return -1;
+        const int32_t slot = free_state_slots_.back();
+        free_state_slots_.pop_back();
+        // Zero host state buffers for the freshly acquired slot
+        for (auto& [_, sb] : slot_banks_) {
+            const size_t stride = static_cast<size_t>(sb.state_len) * static_cast<size_t>(sb.feature_dim);
+            for (auto& buf : sb.layers) {
+                std::fill_n(buf.data() + static_cast<size_t>(slot) * stride, stride, 0.0f);
+            }
+        }
+        return slot;
+    }
+
+    void release_state_slot(int32_t slot) {
+        if (slot < 0 || slot >= max_concurrent_seqs_) return;
+        free_state_slots_.push_back(slot);
+    }
+
+    // Release a sequence's page references (and optional SlotState slot).
+    void release_seq(const std::vector<int>& page_table, int32_t state_slot = -1) {
+        for (int phys : page_table) {
+            if (phys < 0 || phys >= num_pages_) continue;
+            auto& rc = page_ref_count_[static_cast<size_t>(phys)];
+            if (rc > 0) --rc;
+            if (rc == 0) {
+                radix_pinned_[static_cast<size_t>(phys)] = false;
+                free_pages_.push_back(phys);
+            }
+        }
+        if (state_slot >= 0) release_state_slot(state_slot);
+    }
+
+    // Unpin and reclaim any Radix-cached pages that have no active sequence references (refcount == 1).
+    void evict_unused_radix_pages() {
+        if (!radix_root_) return;
+        evict_radix_dfs(radix_root_.get());
+    }
+
+    PagedBank*       find_paged_bank(const std::string& name)       { auto it = paged_banks_.find(name); return it == paged_banks_.end() ? nullptr : &it->second; }
+    const PagedBank* find_paged_bank(const std::string& name) const { auto it = paged_banks_.find(name); return it == paged_banks_.end() ? nullptr : &it->second; }
+
+    SlotStateBank*       find_slot_bank(const std::string& name)       { auto it = slot_banks_.find(name); return it == slot_banks_.end() ? nullptr : &it->second; }
+    const SlotStateBank* find_slot_bank(const std::string& name) const { auto it = slot_banks_.find(name); return it == slot_banks_.end() ? nullptr : &it->second; }
+
+    const std::unordered_map<std::string, PagedBank>&     paged_banks() const noexcept { return paged_banks_; }
+    const std::unordered_map<std::string, SlotStateBank>& slot_banks()  const noexcept { return slot_banks_; }
+
+    // Inspect a sequence's isolated SlotState buffer (host copy, synced by backends)
+    std::vector<float> read_slot_state(const std::string& cache_name, int layer_idx, int32_t slot) const {
+        const auto* sb = find_slot_bank(cache_name);
+        if (!sb || slot < 0 || slot >= sb->max_concurrent_seqs) return {};
+        const int l = std::clamp(layer_idx, 0, sb->n_layers - 1);
+        const size_t stride = static_cast<size_t>(sb->state_len) * static_cast<size_t>(sb->feature_dim);
+        const auto& buf = sb->layers[static_cast<size_t>(l)];
+        return std::vector<float>(buf.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(slot) * stride),
+                                  buf.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(slot + 1) * stride));
+    }
+
+private:
+    struct RadixNode {
+        int                                                      phys_page = -1;
+        std::map<std::vector<int32_t>, std::unique_ptr<RadixNode>> children;
+    };
+
+    bool evict_radix_dfs(RadixNode* node) {
+        for (auto it = node->children.begin(); it != node->children.end(); ) {
+            if (evict_radix_dfs(it->second.get())) {
+                it = node->children.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (node != radix_root_.get() && node->children.empty() && node->phys_page >= 0) {
+            const int phys = node->phys_page;
+            if (radix_pinned_[static_cast<size_t>(phys)] && page_ref_count_[static_cast<size_t>(phys)] == 1) {
+                radix_pinned_[static_cast<size_t>(phys)] = false;
+                page_ref_count_[static_cast<size_t>(phys)] = 0;
+                free_pages_.push_back(phys);
+                node->phys_page = -1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static uint64_t next_pool_id() noexcept {
+        static std::atomic<uint64_t> counter{1};
+        return counter.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    uint64_t                                       pool_id_             = 0;
+    uint64_t                                       reset_generation_    = 0;
+    int                                            num_pages_           = 0;
+    int                                            page_size_           = 16;
+    int                                            max_concurrent_seqs_ = 256;
+    std::vector<int>                               free_pages_;
+    std::vector<int>                               page_ref_count_;
+    std::vector<bool>                              radix_pinned_;
+    std::unique_ptr<RadixNode>                     radix_root_;
+    std::vector<int32_t>                           free_state_slots_;
+    std::unordered_map<std::string, PagedBank>     paged_banks_;
+    std::unordered_map<std::string, SlotStateBank> slot_banks_;
+};
 
 class Backend {
 public:
@@ -337,6 +660,17 @@ public:
         out_result.suffix_prefill_ms = sum_suf_ms;
         out_result.decode_ms         = sum_dec_ms;
         return true;
+    }
+
+    // 11. Phase 3B: Continuous Ragged Batching + PagedAttention / Hybrid Set Slot-State Execution
+    //     Flattens B variable-length mixed prefill/decode sequences into [T_total, D], scatters KV into
+    //     PagedKvPool physical pages, runs varlen paged GQA (Append + Ring) & isolated Set SlotStates,
+    //     and outputs out_seq_last_logits of shape [B, n_vocab].
+    virtual bool execute_ragged_paged(const CompiledIR&          /*compiled*/,
+                                      const RaggedBatchEnvelope& /*env*/,
+                                      PagedKvPool&               /*pool*/,
+                                      std::vector<float>&        /*out_seq_last_logits*/) {
+        return false;
     }
 };
 

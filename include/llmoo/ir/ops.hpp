@@ -7,6 +7,7 @@
 namespace llmoo {
 
 #define LLMOO_HAS_EXTENDED_OPS 1
+#define LLMOO_HAS_OPTIMIZE_OPS 1
 
 // ============================================================================
 // 算子统一清单（X-Macro：所有后端必须实现每个 op_*，编译期强制完备性）
@@ -75,7 +76,9 @@ namespace llmoo {
     X(WHERE)             \
     X(CONV2D)            \
     X(GROUP_NORM)        \
-    X(SPATIAL_2D)
+    X(SPATIAL_2D)        \
+    X(TOPK)              \
+    X(MOE_DISPATCH)
 
 enum class OpType : uint8_t {
 #define LLMOO_ENUM_ITEM(NAME) NAME,
@@ -89,15 +92,45 @@ constexpr size_t kOpTypeCount = 0
 #undef LLMOO_OP_COUNT
     ;
 
-static_assert(kOpTypeCount <= 64, "OpType must fit in 64-bit mask");
+static_assert(kOpTypeCount <= 128, "OpType must fit in 128-bit OpMask");
 
-constexpr uint64_t op_bit(OpType op) noexcept {
+// Backwards-compatible 128-bit operator bitmask (supports legacy `= 0`, `= ~0ULL`, `&= ~(1ULL << ...)`).
+struct OpMask {
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+
+    constexpr OpMask() noexcept = default;
+    constexpr OpMask(uint64_t l, uint64_t h) noexcept : lo(l), hi(h) {}
+    constexpr OpMask(uint64_t v) noexcept
+        : lo(v), hi((v == ~uint64_t{0}) ? ~uint64_t{0} : uint64_t{0}) {}
+
+    constexpr bool any() const noexcept { return (lo | hi) != 0; }
+    constexpr explicit operator bool() const noexcept { return any(); }
+
+    constexpr OpMask operator~() const noexcept { return OpMask{~lo, ~hi}; }
+    constexpr OpMask operator|(const OpMask& rhs) const noexcept { return OpMask{lo | rhs.lo, hi | rhs.hi}; }
+    constexpr OpMask operator&(const OpMask& rhs) const noexcept { return OpMask{lo & rhs.lo, hi & rhs.hi}; }
+    constexpr OpMask operator^(const OpMask& rhs) const noexcept { return OpMask{lo ^ rhs.lo, hi ^ rhs.hi}; }
+
+    constexpr OpMask& operator|=(const OpMask& rhs) noexcept { lo |= rhs.lo; hi |= rhs.hi; return *this; }
+    constexpr OpMask& operator&=(const OpMask& rhs) noexcept { lo &= rhs.lo; hi &= rhs.hi; return *this; }
+    constexpr OpMask& operator^=(const OpMask& rhs) noexcept { lo ^= rhs.lo; hi ^= rhs.hi; return *this; }
+
+    constexpr bool operator==(const OpMask& rhs) const noexcept { return lo == rhs.lo && hi == rhs.hi; }
+    constexpr bool operator!=(const OpMask& rhs) const noexcept { return !(*this == rhs); }
+    constexpr bool operator==(uint64_t v) const noexcept { return *this == OpMask(v); }
+    constexpr bool operator!=(uint64_t v) const noexcept { return !(*this == OpMask(v)); }
+};
+
+constexpr OpMask op_bit(OpType op) noexcept {
     const uint8_t idx = static_cast<uint8_t>(op);
-    return (idx < 64u) ? (uint64_t{1} << idx) : uint64_t{0};
+    if (idx < 64u)  return OpMask{uint64_t{1} << idx, uint64_t{0}};
+    if (idx < 128u) return OpMask{uint64_t{0}, uint64_t{1} << (idx - 64u)};
+    return OpMask{};
 }
 
-constexpr uint64_t all_ops_mask() noexcept {
-    return (kOpTypeCount >= 64) ? ~uint64_t{0} : ((uint64_t{1} << kOpTypeCount) - 1);
+constexpr OpMask all_ops_mask() noexcept {
+    return OpMask{~uint64_t{0}, ~uint64_t{0}};
 }
 
 constexpr const char* op_type_name(OpType op) noexcept {
@@ -146,6 +179,8 @@ constexpr OpTraits op_traits(OpType op) noexcept {
         case OpType::REDUCE_MAX:
         case OpType::CONCAT:
         case OpType::REPEAT:
+        case OpType::TOPK:
+        case OpType::MOE_DISPATCH:
             return {false, false, false, false, false};
         case OpType::SOFTMAX:
         case OpType::L2_NORM:
@@ -249,6 +284,15 @@ struct OpAttr {
     int   scale_factor   = 2;      // SPATIAL_2D upsample factor
     int   spatial_mode   = 0;      // SPATIAL_2D: 0 = avg_pool2d, 1 = max_pool2d, 2 = upsample2d_nearest
     bool  rope_2d        = false;  // ROPE_NEOX: 2D spatial (H, W) rotary embedding mode
+    int   top_k             = 2;     // TOPK: number of selected experts K
+    bool  norm_topk         = true;  // TOPK: normalize selected weights to sum to 1
+    float routed_scale      = 1.0f;  // TOPK: scaling multiplier on selected weights
+    int   n_experts         = 0;     // MOE_DISPATCH: expert count E (0 => infer from weight shape)
+    int   moe_block_m       = 64;    // MOE_DISPATCH: tile alignment for bucketed grouped GEMM
+    int   moe_act           = 0;     // MOE_DISPATCH: 0 = swiglu, 1 = geglu, 2 = gelu, 3 = relu
+    bool  moe_capacity_drop = false;
+    bool  moe_grouped_gemm  = false; // MOE_DISPATCH: true when scheduled via MoeScheduleSpec grouped GEMM
+    bool  moe_fuse_gate_up  = false; // MOE_DISPATCH: true when scheduled with fuse_gate_up_act
 };
 
 struct OpNode {

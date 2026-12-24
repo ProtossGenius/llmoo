@@ -314,6 +314,7 @@ public:
         FusedResidualRmsNorm,
         FusedHcInjectPreMix,
         FusedElemChain,
+        FusedMoeRouterTopK,
     };
 
     struct FusedElemChainPlan {
@@ -321,6 +322,15 @@ public:
         int                           op_end   = 0;
         int                           in_slot  = -1;
         int                           out_slot = -1;
+        std::vector<const mx::array*> weights;
+    };
+
+    struct FusedRouterTopKPlan {
+        int                           op_begin   = 0;
+        int                           op_end     = 0;
+        int                           in_slot    = -1;
+        int                           probs_slot = -1;
+        int                           idx_slot   = -1;
         std::vector<const mx::array*> weights;
     };
 
@@ -348,6 +358,33 @@ public:
         size_t             fused_idx        = 0;
     };
 
+    struct MlxPagedBank {
+        std::vector<mx::array> layers; // each [num_pages * page_size, feature_dim]
+        int                    page_size   = 16;
+        int                    num_pages   = 0;
+        int                    feature_dim = 0;
+        int                    window      = 0;
+    };
+
+    struct MlxSlotBank {
+        std::vector<mx::array> layers; // each [max_concurrent_seqs, state_len, feature_dim]
+        int                    max_concurrent_seqs = 256;
+        int                    state_len           = 1;
+        int                    feature_dim         = 0;
+    };
+
+    struct MlxPagedPoolState {
+        uint64_t                                     reset_generation = 0;
+        std::unordered_map<std::string, MlxPagedBank> paged_banks;
+        std::unordered_map<std::string, MlxSlotBank>  slot_banks;
+    };
+
+    struct MlxPagedCacheRef {
+        std::string cache_name;
+        int         layer_idx = 0;
+        int         window    = 0;
+    };
+
     struct ExecCtx {
         int                                        n_tokens = 1;
         int                                        n_past   = 0;
@@ -359,6 +396,8 @@ public:
     MlxBackend() {
         // 避免过大的单命令缓冲（如 4096 MB）在长 prefill 时长时间占满 GPU 导致 WindowServer/watchdogd 超时
         setenv("MLX_MAX_MB_PER_BUFFER", "512", /*overwrite=*/0);
+        // 保证 F32 算子严格遵循 IEEE FP32 精度（BF16/FP16/量化推理仍 100% 走 Apple Silicon NAX 加速）
+        setenv("MLX_ENABLE_TF32", "0", /*overwrite=*/0);
         mx::set_default_device(mx::Device::gpu);
         const auto& info = mx::device_info();
         size_t max_ws = 0;
@@ -2800,6 +2839,282 @@ public:
         c.slots.insert_or_assign(node.out, apply_spatial_2d_mlx(c.slots.at(node.in0), node));
     }
 
+    static std::pair<mx::array, mx::array> apply_topk_mlx(const mx::array& scores, const OpNode& node) {
+        const int E = scores.shape(-1);
+        const int K = std::clamp(node.attr.top_k, 1, std::max(1, E));
+        const int nd = scores.ndim();
+
+        // Negate in F32 + argsort gives descending value order with deterministic smaller-index tie breaking
+        mx::array scores_f32 = (scores.dtype() == mx::float32) ? scores : mx::astype(scores, mx::float32);
+        mx::array order      = mx::argsort(mx::negative(scores_f32), -1);
+        mx::Shape st(static_cast<size_t>(nd), 0);
+        mx::Shape ed = order.shape();
+        ed.back()    = K;
+        mx::array top_idx = mx::slice(order, st, ed);
+        mx::array top_val = mx::take_along_axis(scores_f32, top_idx, -1);
+
+        if (node.attr.norm_topk) {
+            mx::array sum_v    = mx::sum(top_val, -1, true);
+            mx::array valid    = mx::greater(sum_v, mx::array(1e-12f, mx::float32));
+            mx::array safe_den = mx::where(valid, sum_v, mx::array(1.0f, mx::float32));
+            mx::array unif     = mx::full(top_val.shape(), 1.0f / static_cast<float>(K), mx::float32);
+            top_val = mx::where(valid, mx::divide(top_val, safe_den), unif);
+        }
+        if (node.attr.routed_scale != 1.0f) {
+            top_val = mx::multiply(top_val, mx::array(node.attr.routed_scale, mx::float32));
+        }
+        if (scores.dtype() != mx::float32) {
+            top_val = mx::astype(top_val, scores.dtype());
+        }
+        mx::array idx_f32 = mx::astype(top_idx, mx::float32);
+        return {std::move(top_val), std::move(idx_f32)};
+    }
+
+    static mx::array apply_router_step_mlx(const mx::array& v, const OpNode& nd, const mx::array* w) {
+        if (nd.op == OpType::SOFTMAX) {
+            return mx::softmax(v, -1, /*precise=*/true);
+        }
+        if (nd.op == OpType::LOGIT_SOFTCAP) {
+            const float cap = (nd.attr.softcap > 0.0f) ? nd.attr.softcap : 30.0f;
+            mx::array ca = mx::array(cap, v.dtype());
+            return mx::multiply(ca, mx::tanh(mx::divide(v, ca)));
+        }
+        return apply_pointwise_mlx(v, nd, w);
+    }
+
+    static mx::array normalize_moe_gate_weight_mlx(const mx::array& w, int D, int attr_e, int& out_E, int& out_FF) {
+        // MLX 3D shape is reversed from ParamSpec:
+        //   GGUF [D, FF, E]      -> MLX [E, FF, D]  (s2 == D, s0 == E)
+        //   Leading-E [E, D, FF] -> MLX [FF, D, E]  (s1 == D, s2 == E)
+        const int s0 = w.shape(0);
+        const int s1 = w.shape(1);
+        const int s2 = w.shape(2);
+        const bool match_gguf = (s2 == D) && (attr_e <= 0 || s0 == attr_e);
+        const bool match_lead = (s1 == D) && (attr_e <= 0 || s2 == attr_e);
+        if (match_gguf && (!match_lead || (s0 == attr_e && s1 != D) || (attr_e <= 0 && s1 != D))) {
+            out_E  = s0;
+            out_FF = s1;
+            return w;
+        }
+        if (match_lead) {
+            out_E  = s2;
+            out_FF = s0;
+            return mx::transpose(w, {2, 0, 1});
+        }
+        out_E  = s0;
+        out_FF = s1;
+        return w;
+    }
+
+    static mx::array normalize_moe_down_weight_mlx(const mx::array& w, int E, int FF, int D) {
+        const int s0 = w.shape(0);
+        const int s1 = w.shape(1);
+        const int s2 = w.shape(2);
+        if (s0 == E && s1 == D && s2 == FF) return w;
+        if (s0 == D && s1 == FF && s2 == E) return mx::transpose(w, {2, 0, 1});
+        return (s0 == E) ? w : mx::transpose(w, {2, 0, 1});
+    }
+
+    static mx::array apply_moe_act_mlx(const mx::array& g, const std::optional<mx::array>& u, int act_mode) {
+        switch (act_mode) {
+            case 0: { // swiglu
+                mx::array silu = mx::multiply(g, mx::sigmoid(g));
+                return u.has_value() ? mx::multiply(silu, *u) : silu;
+            }
+            case 1: { // geglu (tanh approx matching CPU/WGPU)
+                mx::array half = mx::array(0.5f, g.dtype());
+                mx::array c0   = mx::array(0.7978845608f, g.dtype());
+                mx::array c1   = mx::array(0.044715f, g.dtype());
+                mx::array g3   = mx::multiply(mx::multiply(g, g), g);
+                mx::array gelu = mx::multiply(mx::multiply(half, g),
+                                              mx::add(mx::array(1.0f, g.dtype()), mx::tanh(mx::multiply(c0, mx::add(g, mx::multiply(c1, g3))))));
+                return u.has_value() ? mx::multiply(gelu, *u) : gelu;
+            }
+            case 2: { // gelu
+                mx::array half = mx::array(0.5f, g.dtype());
+                mx::array c0   = mx::array(0.7978845608f, g.dtype());
+                mx::array c1   = mx::array(0.044715f, g.dtype());
+                mx::array g3   = mx::multiply(mx::multiply(g, g), g);
+                return mx::multiply(mx::multiply(half, g),
+                                    mx::add(mx::array(1.0f, g.dtype()), mx::tanh(mx::multiply(c0, mx::add(g, mx::multiply(c1, g3))))));
+            }
+            case 3: // relu
+                return mx::maximum(g, mx::array(0.0f, g.dtype()));
+            default: {
+                mx::array silu = mx::multiply(g, mx::sigmoid(g));
+                return u.has_value() ? mx::multiply(silu, *u) : silu;
+            }
+        }
+    }
+
+    mx::array apply_moe_dispatch_mlx(const mx::array& x,
+                                     const mx::array& probs,
+                                     const mx::array& idx_f,
+                                     const OpNode&    node,
+                                     const ExecCtx*   ectx = nullptr) {
+        const bool was2d = (x.ndim() == 2);
+        const int  T     = x.shape(x.ndim() - 2);
+        const int  D     = x.shape(-1);
+        const int  K     = probs.shape(-1);
+        const int  act   = node.attr.moe_act;
+        const bool gated = (act == 0 || act == 1);
+
+        auto lookup_w = [&](const std::string& wname) -> const mx::array* {
+            if (wname.empty()) return nullptr;
+            if (ectx) return try_lookup_dense(wname, *ectx);
+            return try_lookup_dense_raw(wname);
+        };
+
+        int E = node.attr.n_experts;
+        int FF = 0;
+        std::optional<mx::array> w_gate, w_up, w_down;
+
+        if (node.cache_refs.size() >= 2) {
+            const mx::array* wg = lookup_w(node.weight);
+            const mx::array* wu = lookup_w(node.cache_refs[0]);
+            const mx::array* wd = lookup_w(node.cache_refs[1]);
+            if (wg && wd) {
+                w_gate = normalize_moe_gate_weight_mlx(*wg, D, E, E, FF);
+                if (wu) {
+                    int te = E, tff = FF;
+                    w_up = normalize_moe_gate_weight_mlx(*wu, D, E, te, tff);
+                }
+                w_down = normalize_moe_down_weight_mlx(*wd, E, FF, D);
+            }
+        } else {
+            const std::string& pfx = node.weight;
+            auto try_packed3 = [&](const std::string& gk, const std::string& uk, const std::string& dk) -> bool {
+                const mx::array* wg = lookup_w(gk);
+                const mx::array* wd = lookup_w(dk);
+                if (!wg || !wd) return false;
+                const mx::array* wu = lookup_w(uk);
+                w_gate = normalize_moe_gate_weight_mlx(*wg, D, E, E, FF);
+                if (wu) {
+                    int te = E, tff = FF;
+                    w_up = normalize_moe_gate_weight_mlx(*wu, D, E, te, tff);
+                }
+                w_down = normalize_moe_down_weight_mlx(*wd, E, FF, D);
+                return true;
+            };
+            if (!try_packed3(pfx + ".gate_proj.weight", pfx + ".up_proj.weight", pfx + ".down_proj.weight") &&
+                !try_packed3(pfx + ".switch_mlp.gate_proj.weight", pfx + ".switch_mlp.up_proj.weight", pfx + ".switch_mlp.down_proj.weight")) {
+                const mx::array* guw = lookup_w(pfx + ".gate_up_proj.weight");
+                const mx::array* dnw = lookup_w(pfx + ".down_proj.weight");
+                if (guw && dnw) {
+                    int ff2 = 0;
+                    mx::array gu = normalize_moe_gate_weight_mlx(*guw, D, E, E, ff2);
+                    FF = ff2 / 2;
+                    auto parts = mx::split(gu, 2, 1);
+                    w_gate = std::move(parts[0]);
+                    w_up   = std::move(parts[1]);
+                    w_down = normalize_moe_down_weight_mlx(*dnw, E, FF, D);
+                } else {
+                    std::vector<mx::array> gs, us, ds;
+                    const int max_probe = (E > 0) ? E : 1024;
+                    for (int e = 0; e < max_probe; ++e) {
+                        const std::string es = std::to_string(e);
+                        const mx::array* wg = lookup_w(pfx + ".experts." + es + ".gate_proj.weight");
+                        const mx::array* wu = lookup_w(pfx + ".experts." + es + ".up_proj.weight");
+                        const mx::array* wd = lookup_w(pfx + ".experts." + es + ".down_proj.weight");
+                        if (!wg) {
+                            wg = lookup_w(pfx + ".ffn_gate." + es + ".weight");
+                            wu = lookup_w(pfx + ".ffn_up." + es + ".weight");
+                            wd = lookup_w(pfx + ".ffn_down." + es + ".weight");
+                        }
+                        if (!wg || !wd) break;
+                        gs.push_back(*wg);
+                        if (wu) us.push_back(*wu);
+                        ds.push_back(*wd);
+                    }
+                    if (!gs.empty()) {
+                        E      = static_cast<int>(gs.size());
+                        FF     = gs[0].shape(0);
+                        w_gate = mx::stack(gs, 0);
+                        if (us.size() == gs.size()) w_up = mx::stack(us, 0);
+                        w_down = mx::stack(ds, 0);
+                    }
+                }
+            }
+        }
+
+        if (!w_gate.has_value() || !w_down.has_value() || E <= 0 || FF <= 0 || T <= 0 || K <= 0) {
+            return mx::zeros_like(x);
+        }
+
+        mx::array x2d     = mx::reshape(x, {T, D});
+        mx::array probs2d = mx::reshape(probs, {T, K});
+        if (probs2d.dtype() != x2d.dtype()) probs2d = mx::astype(probs2d, x2d.dtype());
+        mx::array inds2d  = mx::clip(mx::astype(mx::round(mx::reshape(idx_f, {T, K})), mx::uint32),
+                                     mx::array(0u, mx::uint32), mx::array(static_cast<uint32_t>(E - 1), mx::uint32));
+
+        mx::array wg = (w_gate->dtype() == x2d.dtype()) ? *w_gate : mx::astype(*w_gate, x2d.dtype());
+        mx::array wd = (w_down->dtype() == x2d.dtype()) ? *w_down : mx::astype(*w_down, x2d.dtype());
+        std::optional<mx::array> wu;
+        if (gated && w_up.has_value()) {
+            wu = (w_up->dtype() == x2d.dtype()) ? *w_up : mx::astype(*w_up, x2d.dtype());
+        }
+
+        mx::array y_tk = mx::array(0.0f);
+        if (!node.attr.moe_grouped_gemm) {
+            // Unscheduled Reference Path via unsorted gather_mm
+            mx::array x_exp = mx::reshape(x2d, {T, 1, 1, D});
+            mx::array g = mx::squeeze(mx::gather_mm(x_exp, mx::swapaxes(wg, -1, -2), std::nullopt, inds2d, false), -2);
+            std::optional<mx::array> u;
+            if (wu.has_value()) {
+                u = mx::squeeze(mx::gather_mm(x_exp, mx::swapaxes(*wu, -1, -2), std::nullopt, inds2d, false), -2);
+            }
+            mx::array h = apply_moe_act_mlx(g, u, act);
+            y_tk = mx::squeeze(mx::gather_mm(mx::expand_dims(h, -2), mx::swapaxes(wd, -1, -2), std::nullopt, inds2d, false), -2);
+        } else {
+            // @optimize(moe) Token-Bucketed Sorted Grouped GEMM + Fused Gate/Up + Weighted Combine
+            mx::array flat_inds  = mx::reshape(inds2d, {T * K});
+            mx::array order      = mx::argsort(flat_inds);
+            mx::array inv_order  = mx::argsort(order);
+            mx::array tok_order  = mx::floor_divide(order, mx::array(K, order.dtype()));
+            mx::array idx_sorted = mx::take(flat_inds, order, 0);
+            mx::array x_sorted   = mx::expand_dims(mx::take(x2d, tok_order, 0), 1); // [T*K, 1, D]
+
+            // Note: on Apple M5 NAX, sorted_indices=true with M=1 & float32 truncates to TF32 (10-bit mantissa);
+            // keep full IEEE FP32 precision for float32 while enabling NAX sorted path for F16/BF16 inference.
+            const bool use_sorted_rhs = (x2d.dtype() != mx::float32);
+            mx::array h_sorted = mx::array(0.0f);
+            if (wu.has_value() && node.attr.moe_fuse_gate_up) {
+                mx::array w_gu = mx::concatenate({wg, *wu}, 1); // [E, 2*FF, D]
+                mx::array gu   = mx::gather_mm(x_sorted, mx::swapaxes(w_gu, -1, -2), std::nullopt, idx_sorted, use_sorted_rhs);
+                auto parts     = mx::split(gu, 2, -1);
+                h_sorted       = apply_moe_act_mlx(parts[0], parts[1], act);
+            } else {
+                mx::array g = mx::gather_mm(x_sorted, mx::swapaxes(wg, -1, -2), std::nullopt, idx_sorted, use_sorted_rhs);
+                std::optional<mx::array> u;
+                if (wu.has_value()) {
+                    u = mx::gather_mm(x_sorted, mx::swapaxes(*wu, -1, -2), std::nullopt, idx_sorted, use_sorted_rhs);
+                }
+                h_sorted = apply_moe_act_mlx(g, u, act);
+            }
+            mx::array y_sorted = mx::squeeze(mx::gather_mm(h_sorted, mx::swapaxes(wd, -1, -2), std::nullopt, idx_sorted, use_sorted_rhs), 1);
+            y_tk = mx::reshape(mx::take(y_sorted, inv_order, 0), {T, K, D});
+        }
+
+        mx::array out2d = mx::sum(mx::multiply(y_tk, mx::expand_dims(probs2d, -1)), 1);
+        return was2d ? out2d : mx::expand_dims(out2d, 0);
+    }
+
+    void op_TOPK(const OpNode& node, ExecCtx& c) {
+        auto [probs, inds] = apply_topk_mlx(c.slots.at(node.in0), node);
+        c.slots.insert_or_assign(node.out, std::move(probs));
+        const std::string idx_out = !node.out2.empty()
+                                        ? node.out2
+                                        : (!node.extra_outs.empty() ? node.extra_outs[0] : std::string());
+        if (!idx_out.empty()) {
+            c.slots.insert_or_assign(idx_out, std::move(inds));
+        }
+    }
+
+    void op_MOE_DISPATCH(const OpNode& node, ExecCtx& c) {
+        mx::array out = apply_moe_dispatch_mlx(c.slots.at(node.in0), c.slots.at(node.in1), c.slots.at(node.in2), node, &c);
+        c.slots.insert_or_assign(node.out, std::move(out));
+    }
+
 private:
     int resolve_head_dim() const noexcept {
         const int hd = cfg_.get_int("head_dim", 0);
@@ -5157,20 +5472,28 @@ private:
         if (src.ndim() == 4) {
             src = mx::reshape(mx::transpose(src, {0, 2, 1, 3}), {1, n_tokens, bank.spec.feature_dim});
         }
-        const int pos = n_past % bank.spec.length;
-        const int end = std::min(bank.spec.length, pos + n_tokens);
-        const int len = end - pos;
-        mx::array chunk = mx::slice(src, {0, 0, 0}, {1, len, bank.spec.feature_dim});
-        bank.layers[l]  = mx::slice_update(bank.layers[l], chunk, {0, pos, 0}, {1, end, bank.spec.feature_dim});
+        const int rlen = std::max(1, bank.spec.length);
+        // Handle arbitrary wrap-around cleanly across ring boundary
+        int written = 0;
+        while (written < n_tokens) {
+            const int pos   = (n_past + written) % rlen;
+            const int chunk = std::min(n_tokens - written, rlen - pos);
+            mx::array sub = mx::slice(src, {0, written, 0}, {1, written + chunk, bank.spec.feature_dim});
+            bank.layers[l] = mx::slice_update(bank.layers[l], sub, {0, pos, 0}, {1, pos + chunk, bank.spec.feature_dim});
+            written += chunk;
+        }
         return bank.layers[l];
     }
 
     mx::array update_cache_set(CacheBank& bank, int layer_idx, mx::array src, int n_tokens) {
         const size_t l = static_cast<size_t>(bank.spec.per_layer ? layer_idx : 0);
-        if (src.dtype() != bank.dtype) src = mx::astype(src, bank.dtype);
-        bank.layers[l] = mx::slice_update(bank.layers[l], src, {0, 0, 0},
-                                          {1, std::min(n_tokens, bank.spec.length), bank.spec.feature_dim});
-        return bank.layers[l];
+        mx::array src_c = (src.dtype() == bank.dtype) ? src : mx::astype(src, bank.dtype);
+        const int copy_rows = std::min(n_tokens, bank.spec.length);
+        const int src_start = std::max(0, n_tokens - copy_rows);
+        mx::array sub = mx::slice(src_c, {0, src_start, 0}, {1, src_start + copy_rows, bank.spec.feature_dim});
+        bank.layers[l] = mx::slice_update(bank.layers[l], sub, {0, 0, 0},
+                                          {1, copy_rows, bank.spec.feature_dim});
+        return src;
     }
 
     // ========================================================================
@@ -5257,11 +5580,14 @@ private:
             return idx;
         };
 
-        // Pre-index FusedElemChain spans from compiled.exec_plan so LLM execution fuses them lazily too
+        // Pre-index FusedElemChain & FusedMoeRouterTopK spans from compiled.exec_plan so LLM execution fuses them lazily too
         std::unordered_map<size_t, size_t> elem_chain_end;
+        std::unordered_map<size_t, size_t> router_topk_end;
         for (const auto& es : compiled.exec_plan) {
             if (es.kind == FusedStepKind::FusedElemChain && es.op_end - es.op_begin >= 2) {
                 elem_chain_end[static_cast<size_t>(es.op_begin)] = static_cast<size_t>(es.op_end);
+            } else if (es.kind == FusedStepKind::FusedMoeRouterTopK && es.op_end - es.op_begin >= 2) {
+                router_topk_end[static_cast<size_t>(es.op_begin)] = static_cast<size_t>(es.op_end);
             }
         }
 
@@ -5269,6 +5595,32 @@ private:
             if (compiled.prefill_last_token_slice_op >= 0 &&
                 static_cast<int>(i) == compiled.prefill_last_token_slice_op) {
                 plan_slice_step_idx_ = static_cast<int>(plan_.size());
+            }
+
+            if (auto rtit = router_topk_end.find(i); rtit != router_topk_end.end()) {
+                const size_t end_i = rtit->second;
+                const OpNode& topk_nd = ops[end_i - 1];
+                const std::string idx_name = !topk_nd.out2.empty()
+                                                 ? topk_nd.out2
+                                                 : (!topk_nd.extra_outs.empty() ? topk_nd.extra_outs[0] : std::string());
+                FusedRouterTopKPlan rp;
+                rp.op_begin   = static_cast<int>(i);
+                rp.op_end     = static_cast<int>(end_i);
+                rp.in_slot    = get_slot_id(ops[i].in0);
+                rp.probs_slot = get_slot_id(topk_nd.out);
+                rp.idx_slot   = get_slot_id(idx_name);
+                rp.weights.reserve(end_i - i - 1);
+                for (size_t k = i; k + 1 < end_i; ++k) {
+                    rp.weights.push_back(ops[k].weight.empty() ? nullptr : try_lookup_dense_raw(ops[k].weight));
+                }
+                CompiledStep st;
+                st.kind        = StepKind::FusedMoeRouterTopK;
+                st.orig_op_idx = i;
+                st.fused_idx   = router_topk_plans_.size();
+                router_topk_plans_.push_back(std::move(rp));
+                plan_.push_back(st);
+                i = end_i;
+                continue;
             }
 
             if (auto ecit = elem_chain_end.find(i); ecit != elem_chain_end.end()) {
@@ -5434,6 +5786,8 @@ private:
             if (node.op == OpType::SLICE_QKV && node.extra_outs.size() >= 2) {
                 st.out2 = get_slot_id(node.extra_outs[0]);
                 st.out3 = get_slot_id(node.extra_outs[1]);
+            } else if (node.op == OpType::TOPK && st.out2 < 0 && !node.extra_outs.empty()) {
+                st.out2 = get_slot_id(node.extra_outs[0]);
             }
 
             if (node.op == OpType::HC_PRE_MIX) {
@@ -6688,6 +7042,19 @@ private:
                 continue;
             }
 
+            if (st.kind == StepKind::FusedMoeRouterTopK) {
+                const auto& rp = router_topk_plans_[st.fused_idx];
+                mx::array v = *slots[static_cast<size_t>(rp.in_slot)];
+                for (int oi = rp.op_begin; oi < rp.op_end - 1; ++oi) {
+                    const mx::array* w = rp.weights[static_cast<size_t>(oi - rp.op_begin)];
+                    v = apply_router_step_mlx(v, compiled.ir.ops[static_cast<size_t>(oi)], w);
+                }
+                auto [probs, inds] = apply_topk_mlx(v, compiled.ir.ops[static_cast<size_t>(rp.op_end - 1)]);
+                slots[static_cast<size_t>(rp.probs_slot)] = std::move(probs);
+                if (rp.idx_slot >= 0) slots[static_cast<size_t>(rp.idx_slot)] = std::move(inds);
+                continue;
+            }
+
             const OpNode&      orig = compiled.ir.ops[st.orig_op_idx];
             const OpShapeInfo& sh   = compiled.op_shapes[st.orig_op_idx];
 
@@ -6779,6 +7146,8 @@ private:
                     const int n_kv = (sh.n_head_kv > 0) ? sh.n_head_kv : cfg_.get_int("n_head_kv", 1);
                     const int out_d = (sh.out_dim > 0) ? sh.out_dim : (n_h * hd);
                     const float sc = (sh.scale > 0.0f) ? sh.scale : attn_scale;
+                    const int rlen = (orig.attr.ring_len > 0) ? orig.attr.ring_len : sh.ring_len;
+                    const float cap = (sh.softcap > 0.0f) ? sh.softcap : orig.attr.softcap;
                     auto ensure4 = [&](const mx::array& t, int heads) {
                         if (t.ndim() == 4) return t;
                         return mx::transpose(mx::reshape(t, {1, t.shape(1), heads, hd}), {0, 2, 1, 3});
@@ -6786,10 +7155,60 @@ private:
                     mx::array q4 = ensure4(*slots[static_cast<size_t>(st.in0)], n_h);
                     mx::array k4 = ensure4(*slots[static_cast<size_t>(st.in1)], n_kv);
                     mx::array v4 = ensure4(*slots[static_cast<size_t>(st.in2)], n_kv);
-                    mx::array attn = mx::fast::scaled_dot_product_attention(
-                        q4, k4, v4, sc, -1, n_tokens > 1 ? "causal" : "");
-                    slots[static_cast<size_t>(st.out)] =
-                        mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {1, n_tokens, out_d});
+                    if (rlen > 0 || cap > 0.0f) {
+                        mx::array k_use = k4;
+                        mx::array v_use = v4;
+                        int k_start = 0;
+                        int k_len   = k4.shape(2);
+                        if (rlen > 0) {
+                            const int total_end = n_past + n_tokens;
+                            k_start = std::max(0, n_past + 1 - rlen);
+                            k_len   = std::max(1, total_end - k_start);
+                            std::vector<int32_t> take_idx(static_cast<size_t>(k_len));
+                            for (int ji = 0; ji < k_len; ++ji) {
+                                take_idx[static_cast<size_t>(ji)] = (k_start + ji) % rlen;
+                            }
+                            mx::array tidx(take_idx.data(), {k_len}, mx::int32);
+                            k_use = mx::take(k4, tidx, 2);
+                            v_use = mx::take(v4, tidx, 2);
+                        }
+                        if (n_h != n_kv) {
+                            const int grp = std::max(1, n_h / std::max(1, n_kv));
+                            k_use = mx::repeat(k_use, grp, 1);
+                            v_use = mx::repeat(v_use, grp, 1);
+                        }
+                        mx::array scores = mx::multiply(mx::matmul(mx::astype(q4, mx::float32),
+                                                                   mx::swapaxes(mx::astype(k_use, mx::float32), -1, -2)),
+                                                        mx::array(sc, mx::float32));
+                        if (cap > 0.0f) {
+                            mx::array ca = mx::array(cap, mx::float32);
+                            scores = mx::multiply(ca, mx::tanh(mx::divide(scores, ca)));
+                        }
+                        if (n_tokens > 1) {
+                            std::vector<float> mask_h(static_cast<size_t>(n_tokens) * static_cast<size_t>(k_len), -1e9f);
+                            for (int qi = 0; qi < n_tokens; ++qi) {
+                                const int q_pos = n_past + qi;
+                                const int lo    = (rlen > 0) ? std::max(0, q_pos + 1 - rlen) : 0;
+                                for (int ji = 0; ji < k_len; ++ji) {
+                                    const int k_pos = k_start + ji;
+                                    if (k_pos >= lo && k_pos <= q_pos) {
+                                        mask_h[static_cast<size_t>(qi) * static_cast<size_t>(k_len) + static_cast<size_t>(ji)] = 0.0f;
+                                    }
+                                }
+                            }
+                            mx::array m_arr(mask_h.data(), {1, 1, n_tokens, k_len}, mx::float32);
+                            scores = mx::add(scores, m_arr);
+                        }
+                        mx::array probs = mx::softmax(scores, -1, /*precise=*/true);
+                        mx::array attn  = mx::astype(mx::matmul(probs, mx::astype(v_use, mx::float32)), q4.dtype());
+                        slots[static_cast<size_t>(st.out)] =
+                            mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {1, n_tokens, out_d});
+                    } else {
+                        mx::array attn = mx::fast::scaled_dot_product_attention(
+                            q4, k4, v4, sc, -1, n_tokens > 1 ? "causal" : "");
+                        slots[static_cast<size_t>(st.out)] =
+                            mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {1, n_tokens, out_d});
+                    }
                     break;
                 }
                 case OpType::BIDIR_ATTENTION: {
@@ -7119,6 +7538,20 @@ private:
                     break;
                 }
                 case OpType::CASCADE_GQA_ATTENTION: {
+                    break;
+                }
+                case OpType::TOPK: {
+                    auto [probs, inds] = apply_topk_mlx(*slots[static_cast<size_t>(st.in0)], orig);
+                    slots[static_cast<size_t>(st.out)] = std::move(probs);
+                    if (st.out2 >= 0) slots[static_cast<size_t>(st.out2)] = std::move(inds);
+                    break;
+                }
+                case OpType::MOE_DISPATCH: {
+                    slots[static_cast<size_t>(st.out)] = apply_moe_dispatch_mlx(
+                        *slots[static_cast<size_t>(st.in0)],
+                        *slots[static_cast<size_t>(st.in1)],
+                        *slots[static_cast<size_t>(st.in2)],
+                        orig, nullptr);
                     break;
                 }
             }
@@ -7575,6 +8008,382 @@ private:
         return mx::reshape(mx::astype(mx::argmax(mx::reshape(logits, {cfg_.get_int("n_vocab", 0)}), -1), mx::int32), {1});
     }
 
+    MlxPagedPoolState& ensure_mlx_paged_pool(const PagedKvPool& pool) {
+        auto& st = paged_pools_[pool.pool_id()];
+        if (st.reset_generation == pool.reset_generation() &&
+            st.paged_banks.size() == pool.paged_banks().size() &&
+            st.slot_banks.size() == pool.slot_banks().size()) {
+            return st;
+        }
+        st.paged_banks.clear();
+        st.slot_banks.clear();
+        st.reset_generation = pool.reset_generation();
+
+        std::vector<mx::array> to_eval;
+        for (const auto& [name, pb] : pool.paged_banks()) {
+            MlxPagedBank mb;
+            mb.page_size   = pb.page_size;
+            mb.num_pages   = pb.num_pages;
+            mb.feature_dim = pb.feature_dim;
+            mb.window      = pb.window;
+            mb.layers.reserve(static_cast<size_t>(pb.n_layers));
+            for (int l = 0; l < pb.n_layers; ++l) {
+                mx::array arr = mx::zeros({pb.num_pages * pb.page_size, pb.feature_dim}, mx::float32);
+                to_eval.push_back(arr);
+                mb.layers.push_back(std::move(arr));
+            }
+            st.paged_banks.emplace(name, std::move(mb));
+        }
+        for (const auto& [name, sb] : pool.slot_banks()) {
+            MlxSlotBank mb;
+            mb.max_concurrent_seqs = sb.max_concurrent_seqs;
+            mb.state_len           = sb.state_len;
+            mb.feature_dim         = sb.feature_dim;
+            mb.layers.reserve(static_cast<size_t>(sb.n_layers));
+            for (int l = 0; l < sb.n_layers; ++l) {
+                mx::array arr = mx::zeros({sb.max_concurrent_seqs, sb.state_len, sb.feature_dim}, mx::float32);
+                to_eval.push_back(arr);
+                mb.layers.push_back(std::move(arr));
+            }
+            st.slot_banks.emplace(name, std::move(mb));
+        }
+        if (!to_eval.empty()) mx::eval(to_eval);
+        return st;
+    }
+
+    static mx::array apply_rope_ragged_mlx(const mx::array&            x2d,
+                                           const std::vector<int32_t>& pos_ids,
+                                           int                         hd,
+                                           int                         nh,
+                                           int                         rope_dims,
+                                           float                       rbase,
+                                           bool                        interleaved,
+                                           const mx::array*            freqs) {
+        const int T      = x2d.shape(0);
+        const int half_r = rope_dims / 2;
+        std::vector<float> inv_freq(static_cast<size_t>(half_r));
+        std::vector<float> freqs_host;
+        if (freqs) {
+            mx::array ff = mx::astype(*freqs, mx::float32);
+            mx::eval(ff);
+            freqs_host.assign(ff.data<float>(), ff.data<float>() + ff.size());
+        }
+        for (int i = 0; i < half_r; ++i) {
+            double f = std::pow(static_cast<double>(rbase), -2.0 * i / rope_dims);
+            if (static_cast<size_t>(i) < freqs_host.size() && freqs_host[static_cast<size_t>(i)] != 0.0f) {
+                f /= static_cast<double>(freqs_host[static_cast<size_t>(i)]);
+            }
+            inv_freq[static_cast<size_t>(i)] = static_cast<float>(f);
+        }
+        std::vector<float> cos_h(static_cast<size_t>(T) * static_cast<size_t>(half_r));
+        std::vector<float> sin_h(static_cast<size_t>(T) * static_cast<size_t>(half_r));
+        for (int t = 0; t < T; ++t) {
+            const double p = static_cast<double>(pos_ids[static_cast<size_t>(t)]);
+            for (int i = 0; i < half_r; ++i) {
+                const double ang = p * static_cast<double>(inv_freq[static_cast<size_t>(i)]);
+                cos_h[static_cast<size_t>(t) * static_cast<size_t>(half_r) + static_cast<size_t>(i)] = static_cast<float>(std::cos(ang));
+                sin_h[static_cast<size_t>(t) * static_cast<size_t>(half_r) + static_cast<size_t>(i)] = static_cast<float>(std::sin(ang));
+            }
+        }
+        mx::array cs = mx::astype(mx::array(cos_h.data(), {T, 1, half_r}, mx::float32), x2d.dtype());
+        mx::array sn = mx::astype(mx::array(sin_h.data(), {T, 1, half_r}, mx::float32), x2d.dtype());
+        mx::array x3 = mx::reshape(x2d, {T, nh, hd});
+        mx::array rot_in = (rope_dims < hd) ? mx::slice(x3, {0, 0, 0}, {T, nh, rope_dims}) : x3;
+        mx::array rot_out = mx::array(0.0f);
+        if (interleaved) {
+            mx::array pairs = mx::reshape(rot_in, {T, nh, half_r, 2});
+            mx::array x0 = mx::squeeze(mx::slice(pairs, {0, 0, 0, 0}, {T, nh, half_r, 1}), -1);
+            mx::array x1 = mx::squeeze(mx::slice(pairs, {0, 0, 0, 1}, {T, nh, half_r, 2}), -1);
+            mx::array y0 = mx::subtract(mx::multiply(x0, cs), mx::multiply(x1, sn));
+            mx::array y1 = mx::add(mx::multiply(x0, sn), mx::multiply(x1, cs));
+            rot_out = mx::reshape(mx::stack({y0, y1}, -1), {T, nh, rope_dims});
+        } else {
+            mx::array x0 = mx::slice(rot_in, {0, 0, 0}, {T, nh, half_r});
+            mx::array x1 = mx::slice(rot_in, {0, 0, half_r}, {T, nh, rope_dims});
+            mx::array y0 = mx::subtract(mx::multiply(x0, cs), mx::multiply(x1, sn));
+            mx::array y1 = mx::add(mx::multiply(x0, sn), mx::multiply(x1, cs));
+            rot_out = mx::concatenate({y0, y1}, -1);
+        }
+        mx::array y3 = (rope_dims < hd)
+                           ? mx::concatenate({rot_out, mx::slice(x3, {0, 0, rope_dims}, {T, nh, hd})}, -1)
+                           : rot_out;
+        return mx::reshape(y3, {T, nh * hd});
+    }
+
+    bool execute_ragged_paged(const CompiledIR&          compiled,
+                              const RaggedBatchEnvelope& env,
+                              PagedKvPool&               pool,
+                              std::vector<float>&        out_seq_last_logits) override {
+        const int B = static_cast<int>(env.cu_seqlens.size()) - 1;
+        const int T = static_cast<int>(env.tokens_flat.size());
+        if (B <= 0 || T <= 0) return false;
+        if (static_cast<int>(env.pos_ids.size()) != T ||
+            static_cast<int>(env.seq_ids.size()) != T ||
+            static_cast<int>(env.context_lens.size()) != B ||
+            env.cu_seqlens.back() != T) {
+            return false;
+        }
+
+        auto& pstate = ensure_mlx_paged_pool(pool);
+        const int default_hd = resolve_head_dim();
+
+        ExecCtx ectx;
+        ectx.n_tokens = T;
+        ectx.n_past   = 0;
+        ectx.head_dim = default_hd;
+
+        mx::array tok_ids(env.tokens_flat.data(), {T}, mx::int32);
+        ectx.slots.emplace("tokens", tok_ids);
+        std::unordered_map<std::string, MlxPagedCacheRef> paged_refs;
+
+        // Precompute flat scatter indices per page_size for PagedAppend / PagedRing caches
+        auto make_flat_scatter_indices = [&](int ps) -> mx::array {
+            std::vector<int32_t> dest(static_cast<size_t>(T));
+            for (int t = 0; t < T; ++t) {
+                const int b    = env.seq_ids[static_cast<size_t>(t)];
+                const int pos  = env.pos_ids[static_cast<size_t>(t)];
+                const int phys = env.page_tables[static_cast<size_t>(b)][static_cast<size_t>(pos / ps)];
+                dest[static_cast<size_t>(t)] = phys * ps + (pos % ps);
+            }
+            return mx::array(dest.data(), {T}, mx::int32);
+        };
+
+        auto exec_one_op = [&](size_t oi) {
+            const OpNode&      node = compiled.ir.ops[oi];
+            const OpShapeInfo& sh   = compiled.op_shapes[oi];
+
+            if (node.op == OpType::EMBEDDING) {
+                const QuantWeight* qw = lookup_quant(node.weight);
+                if (qw) {
+                    mx::array emb = mx::dequantize(mx::take(qw->w, tok_ids, 0),
+                                                   mx::take(qw->scales, tok_ids, 0),
+                                                   mx::take(qw->biases, tok_ids, 0),
+                                                   qw->group_size, qw->bits, qw->mode);
+                    ectx.slots.insert_or_assign(node.out, std::move(emb));
+                } else {
+                    ectx.slots.insert_or_assign(node.out, mx::take(lookup_dense(node.weight, ectx), tok_ids, 0));
+                }
+                return;
+            }
+            if (node.op == OpType::ROPE_NEOX && !node.attr.rope_2d) {
+                const mx::array& in = ectx.slots.at(node.in0);
+                const int hd = (sh.head_dim > 0) ? sh.head_dim
+                             : ((node.attr.head_dim > 0) ? node.attr.head_dim : default_hd);
+                const int nh = (sh.n_head > 0) ? sh.n_head : (in.shape(-1) / std::max(1, hd));
+                const int rope_dims = std::max(2, static_cast<int>(std::lround(static_cast<float>(hd) * node.attr.rope_rotary)));
+                const float rbase   = (sh.rope_base > 0.0f) ? sh.rope_base : cfg_.get_float("rope_base", 10000.0f);
+                const mx::array* freqs = node.weight.empty() ? nullptr : try_lookup_dense(node.weight, ectx);
+                mx::array x2d = (in.ndim() == 2) ? in : mx::reshape(in, {T, nh * hd});
+                ectx.slots.insert_or_assign(
+                    node.out,
+                    apply_rope_ragged_mlx(x2d, env.pos_ids, hd, nh, rope_dims, rbase, node.attr.rope_interleaved, freqs));
+                return;
+            }
+            if (node.op == OpType::CACHE_APPEND || node.op == OpType::CACHE_RING) {
+                auto bit = pstate.paged_banks.find(node.weight);
+                if (bit == pstate.paged_banks.end()) return;
+                auto& mb = bit->second;
+                const int l = std::clamp(node.layer_idx, 0, static_cast<int>(mb.layers.size()) - 1);
+                mx::array src2d = ectx.slots.at(node.in0);
+                if (src2d.ndim() != 2) src2d = mx::reshape(src2d, {T, mb.feature_dim});
+                if (src2d.dtype() != mb.layers[static_cast<size_t>(l)].dtype()) {
+                    src2d = mx::astype(src2d, mb.layers[static_cast<size_t>(l)].dtype());
+                }
+                mx::array flat_dest = make_flat_scatter_indices(mb.page_size);
+                mb.layers[static_cast<size_t>(l)] =
+                    mx::scatter(mb.layers[static_cast<size_t>(l)], flat_dest, mx::expand_dims(src2d, 1), 0);
+                const int win = (node.op == OpType::CACHE_RING)
+                                    ? ((mb.window > 0) ? mb.window : node.attr.ring_len)
+                                    : 0;
+                paged_refs[node.out] = MlxPagedCacheRef{node.weight, l, win};
+                ectx.slots.insert_or_assign(node.out, std::move(src2d));
+                return;
+            }
+            if (node.op == OpType::CACHE_SET) {
+                mx::array src = ectx.slots.at(node.in0);
+                auto sit = pstate.slot_banks.find(node.weight);
+                if (sit != pstate.slot_banks.end()) {
+                    auto& sb = sit->second;
+                    const int l = std::clamp(node.layer_idx, 0, static_cast<int>(sb.layers.size()) - 1);
+                    mx::array src2d = (src.ndim() == 2) ? src : mx::reshape(src, {T, sb.feature_dim});
+                    mx::array src_f32 = (src2d.dtype() == mx::float32) ? src2d : mx::astype(src2d, mx::float32);
+                    for (int b = 0; b < B; ++b) {
+                        const int slot = (b < static_cast<int>(env.state_slots.size()))
+                                             ? env.state_slots[static_cast<size_t>(b)] : b;
+                        if (slot < 0 || slot >= sb.max_concurrent_seqs) continue;
+                        const int t0 = env.cu_seqlens[static_cast<size_t>(b)];
+                        const int t1 = env.cu_seqlens[static_cast<size_t>(b + 1)];
+                        const int seq_len = t1 - t0;
+                        if (seq_len <= 0) continue;
+                        const int copy_rows = std::min(seq_len, sb.state_len);
+                        const int src_start = t1 - copy_rows;
+                        mx::array sub = mx::expand_dims(mx::slice(src_f32, {src_start, 0}, {t1, sb.feature_dim}), 0);
+                        sb.layers[static_cast<size_t>(l)] =
+                            mx::slice_update(sb.layers[static_cast<size_t>(l)], sub,
+                                             {slot, 0, 0}, {slot + 1, copy_rows, sb.feature_dim});
+                    }
+                }
+                ectx.slots.insert_or_assign(node.out, std::move(src));
+                return;
+            }
+            if (node.op == OpType::GQA_ATTENTION &&
+                paged_refs.count(node.in1) && paged_refs.count(node.in2)) {
+                const auto& kref = paged_refs.at(node.in1);
+                const auto& vref = paged_refs.at(node.in2);
+                const auto& kb   = pstate.paged_banks.at(kref.cache_name);
+                const auto& vb   = pstate.paged_banks.at(vref.cache_name);
+                const mx::array& k_flat = kb.layers[static_cast<size_t>(kref.layer_idx)];
+                const mx::array& v_flat = vb.layers[static_cast<size_t>(vref.layer_idx)];
+
+                const mx::array& q_all = ectx.slots.at(node.in0);
+                const int nh   = (sh.n_head > 0) ? sh.n_head : std::max(1, cfg_.get_int("n_head", 1));
+                const int nkv  = (sh.n_head_kv > 0) ? sh.n_head_kv : std::max(1, cfg_.get_int("n_head_kv", 1));
+                const int hd   = (sh.head_dim > 0) ? sh.head_dim : (q_all.shape(-1) / nh);
+                const float sc = (sh.scale > 0.0f) ? sh.scale : (1.0f / std::sqrt(static_cast<float>(hd)));
+                const float cap = (sh.softcap > 0.0f) ? sh.softcap : node.attr.softcap;
+                const int ps   = kb.page_size;
+                const int win  = (kref.window > 0) ? kref.window
+                               : ((node.attr.ring_len > 0) ? node.attr.ring_len : sh.ring_len);
+                const int grp  = std::max(1, nh / std::max(1, nkv));
+
+                mx::array q2d = (q_all.ndim() == 2) ? q_all : mx::reshape(q_all, {T, nh * hd});
+                std::vector<mx::array> seq_outs;
+                seq_outs.reserve(static_cast<size_t>(B));
+
+                for (int b = 0; b < B; ++b) {
+                    const int t0   = env.cu_seqlens[static_cast<size_t>(b)];
+                    const int t1   = env.cu_seqlens[static_cast<size_t>(b + 1)];
+                    const int lq   = t1 - t0;
+                    if (lq <= 0) continue;
+                    const int ctx_len = env.context_lens[static_cast<size_t>(b)];
+                    const int min_q_pos = env.pos_ids[static_cast<size_t>(t0)];
+                    const int max_q_pos = env.pos_ids[static_cast<size_t>(t1 - 1)];
+                    const int k_st  = (win > 0) ? std::max(0, min_q_pos + 1 - win) : 0;
+                    const int k_end = std::min(ctx_len, max_q_pos + 1);
+                    const int k_cnt = std::max(1, k_end - k_st);
+
+                    std::vector<int32_t> kv_rows(static_cast<size_t>(k_cnt));
+                    const auto& pt = env.page_tables[static_cast<size_t>(b)];
+                    for (int ji = 0; ji < k_cnt; ++ji) {
+                        const int j = k_st + ji;
+                        kv_rows[static_cast<size_t>(ji)] = pt[static_cast<size_t>(j / ps)] * ps + (j % ps);
+                    }
+                    mx::array ridx(kv_rows.data(), {k_cnt}, mx::int32);
+                    mx::array kb_s = mx::transpose(mx::reshape(mx::take(k_flat, ridx, 0), {1, k_cnt, nkv, hd}), {0, 2, 1, 3});
+                    mx::array vb_s = mx::transpose(mx::reshape(mx::take(v_flat, ridx, 0), {1, k_cnt, nkv, hd}), {0, 2, 1, 3});
+                    mx::array qb_s = mx::transpose(mx::reshape(mx::slice(q2d, {t0, 0}, {t1, nh * hd}), {1, lq, nh, hd}), {0, 2, 1, 3});
+                    if (grp > 1) {
+                        kb_s = mx::repeat(kb_s, grp, 1);
+                        vb_s = mx::repeat(vb_s, grp, 1);
+                    }
+                    mx::array scores = mx::multiply(
+                        mx::matmul(mx::astype(qb_s, mx::float32), mx::swapaxes(mx::astype(kb_s, mx::float32), -1, -2)),
+                        mx::array(sc, mx::float32));
+                    if (cap > 0.0f) {
+                        mx::array ca = mx::array(cap, mx::float32);
+                        scores = mx::multiply(ca, mx::tanh(mx::divide(scores, ca)));
+                    }
+                    std::vector<float> mask_h(static_cast<size_t>(lq) * static_cast<size_t>(k_cnt), -1e9f);
+                    for (int qi = 0; qi < lq; ++qi) {
+                        const int q_pos = env.pos_ids[static_cast<size_t>(t0 + qi)];
+                        const int lo    = (win > 0) ? std::max(0, q_pos + 1 - win) : 0;
+                        for (int ji = 0; ji < k_cnt; ++ji) {
+                            const int k_pos = k_st + ji;
+                            if (k_pos >= lo && k_pos <= q_pos) {
+                                mask_h[static_cast<size_t>(qi) * static_cast<size_t>(k_cnt) + static_cast<size_t>(ji)] = 0.0f;
+                            }
+                        }
+                    }
+                    scores = mx::add(scores, mx::array(mask_h.data(), {1, 1, lq, k_cnt}, mx::float32));
+                    mx::array probs = mx::softmax(scores, -1, /*precise=*/true);
+                    mx::array attn  = mx::astype(mx::matmul(probs, mx::astype(vb_s, mx::float32)), q2d.dtype());
+                    seq_outs.push_back(mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {lq, nh * hd}));
+                }
+                mx::array merged = (seq_outs.size() == 1u) ? std::move(seq_outs[0]) : mx::concatenate(seq_outs, 0);
+                ectx.slots.insert_or_assign(node.out, std::move(merged));
+                return;
+            }
+            // All remaining is_cross_token == false ops execute directly on flattened [T_total, D]!
+            dispatch_op(*this, node, ectx);
+        };
+
+        if (!compiled.exec_plan.empty()) {
+            for (const auto& step : compiled.exec_plan) {
+                if (step.kind == FusedStepKind::FusedElemChain) {
+                    const auto& first = compiled.ir.ops[static_cast<size_t>(step.op_begin)];
+                    const auto& last  = compiled.ir.ops[static_cast<size_t>(step.op_end - 1)];
+                    mx::array v = ectx.slots.at(first.in0);
+                    for (int oi = step.op_begin; oi < step.op_end; ++oi) {
+                        const auto& nd = compiled.ir.ops[static_cast<size_t>(oi)];
+                        const mx::array* w = nd.weight.empty() ? nullptr : try_lookup_dense(nd.weight, ectx);
+                        v = apply_pointwise_mlx(v, nd, w);
+                    }
+                    ectx.slots.insert_or_assign(last.out, std::move(v));
+                    continue;
+                }
+                if (step.kind == FusedStepKind::FusedMoeRouterTopK) {
+                    const auto& first   = compiled.ir.ops[static_cast<size_t>(step.op_begin)];
+                    const auto& topk_nd = compiled.ir.ops[static_cast<size_t>(step.op_end - 1)];
+                    mx::array v = ectx.slots.at(first.in0);
+                    for (int oi = step.op_begin; oi < step.op_end - 1; ++oi) {
+                        const auto& nd = compiled.ir.ops[static_cast<size_t>(oi)];
+                        const mx::array* w = nd.weight.empty() ? nullptr : try_lookup_dense(nd.weight, ectx);
+                        v = apply_router_step_mlx(v, nd, w);
+                    }
+                    auto [probs, inds] = apply_topk_mlx(v, topk_nd);
+                    ectx.slots.insert_or_assign(topk_nd.out, std::move(probs));
+                    const std::string idx_out = !topk_nd.out2.empty()
+                                                    ? topk_nd.out2
+                                                    : (!topk_nd.extra_outs.empty() ? topk_nd.extra_outs[0] : std::string());
+                    if (!idx_out.empty()) ectx.slots.insert_or_assign(idx_out, std::move(inds));
+                    continue;
+                }
+                for (int oi = step.op_begin; oi < step.op_end; ++oi) {
+                    exec_one_op(static_cast<size_t>(oi));
+                }
+            }
+        } else {
+            for (size_t oi = 0; oi < compiled.ir.ops.size(); ++oi) {
+                exec_one_op(oi);
+            }
+        }
+
+        auto lit = ectx.slots.find("logits");
+        if (lit == ectx.slots.end()) return false;
+        mx::array logits_all = mx::astype(lit->second, mx::float32);
+        if (logits_all.ndim() == 3) logits_all = mx::squeeze(logits_all, 0);
+
+        std::vector<int32_t> last_indices(static_cast<size_t>(B));
+        for (int b = 0; b < B; ++b) {
+            last_indices[static_cast<size_t>(b)] = env.cu_seqlens[static_cast<size_t>(b + 1)] - 1;
+        }
+        mx::array last_logits = mx::take(logits_all, mx::array(last_indices.data(), {B}, mx::int32), 0);
+
+        // Evaluate last logits + updated paged/slot banks in ONE Metal batch
+        std::vector<mx::array> eval_list;
+        eval_list.push_back(last_logits);
+        for (auto& [_, mb] : pstate.paged_banks) for (auto& a : mb.layers) eval_list.push_back(a);
+        for (auto& [_, sb] : pstate.slot_banks)  for (auto& a : sb.layers) eval_list.push_back(a);
+        mx::eval(eval_list);
+
+        // Mirror SlotState buffers into PagedKvPool host view for inspection
+        for (const auto& [name, sb] : pstate.slot_banks) {
+            if (auto* host_sb = pool.find_slot_bank(name)) {
+                for (int l = 0; l < static_cast<int>(sb.layers.size()) && l < host_sb->n_layers; ++l) {
+                    const float* p = sb.layers[static_cast<size_t>(l)].data<float>();
+                    const size_t n = sb.layers[static_cast<size_t>(l)].size();
+                    if (host_sb->layers[static_cast<size_t>(l)].size() == n) {
+                        std::copy_n(p, n, host_sb->layers[static_cast<size_t>(l)].data());
+                    }
+                }
+            }
+        }
+
+        const int V = last_logits.shape(-1);
+        out_seq_last_logits.assign(last_logits.data<float>(), last_logits.data<float>() + static_cast<size_t>(B * V));
+        return true;
+    }
+
     mx::array run_dense_forward(const CompiledIR& compiled,
                                 const mx::array&  x,
                                 const std::unordered_map<std::string, mx::array>* param_override) {
@@ -7597,6 +8406,23 @@ private:
                     ectx.slots.insert_or_assign(last.out, std::move(v));
                     continue;
                 }
+                if (step.kind == FusedStepKind::FusedMoeRouterTopK) {
+                    const auto& first   = compiled.ir.ops[static_cast<size_t>(step.op_begin)];
+                    const auto& topk_nd = compiled.ir.ops[static_cast<size_t>(step.op_end - 1)];
+                    mx::array v = ectx.slots.at(first.in0);
+                    for (int oi = step.op_begin; oi < step.op_end - 1; ++oi) {
+                        const auto& nd = compiled.ir.ops[static_cast<size_t>(oi)];
+                        const mx::array* w = nd.weight.empty() ? nullptr : try_lookup_dense(nd.weight, ectx);
+                        v = apply_router_step_mlx(v, nd, w);
+                    }
+                    auto [probs, inds] = apply_topk_mlx(v, topk_nd);
+                    ectx.slots.insert_or_assign(topk_nd.out, std::move(probs));
+                    const std::string idx_out = !topk_nd.out2.empty()
+                                                    ? topk_nd.out2
+                                                    : (!topk_nd.extra_outs.empty() ? topk_nd.extra_outs[0] : std::string());
+                    if (!idx_out.empty()) ectx.slots.insert_or_assign(idx_out, std::move(inds));
+                    continue;
+                }
                 for (int oi = step.op_begin; oi < step.op_end; ++oi) {
                     dispatch_op(*this, compiled.ir.ops[static_cast<size_t>(oi)], ectx);
                 }
@@ -7613,6 +8439,7 @@ private:
         plan_.clear();
         fused_linears_.clear();
         elem_chain_plans_.clear();
+        router_topk_plans_.clear();
         hc_plans_.clear();
         ple_plans_.clear();
         gdn_plans_.clear();
@@ -7641,6 +8468,7 @@ private:
         adam_v_.clear();
         adam_step_ = 0;
         cache_banks_.clear();
+        paged_pools_.clear();
         ple_tables_.clear();
         ple_prefix_to_table_.clear();
         is_quantized_llm_ = false;
@@ -7657,6 +8485,7 @@ private:
     std::unordered_map<std::string, mx::array>         adam_v_;
     int                                                adam_step_ = 0;
     std::unordered_map<std::string, CacheBank>         cache_banks_;
+    std::unordered_map<uint64_t, MlxPagedPoolState>    paged_pools_;
 
     // Qwen4 PLE 128-shard N-gram 查表实例
     std::vector<mlx_detail::Qwen4PleTable>             ple_tables_;
@@ -7666,6 +8495,7 @@ private:
     std::vector<CompiledStep>                          plan_;
     std::vector<FusedLinear>                           fused_linears_;
     std::vector<FusedElemChainPlan>                    elem_chain_plans_;
+    std::vector<FusedRouterTopKPlan>                   router_topk_plans_;
     std::vector<HcPreMixPlan>                          hc_plans_;
     std::vector<PlePlan>                               ple_plans_;
     std::vector<GatedDeltaPlan>                        gdn_plans_;

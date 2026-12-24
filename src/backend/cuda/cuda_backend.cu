@@ -1647,6 +1647,9 @@ public:
                             if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
                             break;
                         }
+                        case OpType::TOPK:
+                        case OpType::MOE_DISPATCH:
+                            return false;
                         default:
                             return false;
                     }
@@ -2295,7 +2298,8 @@ private:
 
             // SingleOp（100% 消费编译期静态 OpShapeInfo，零运行期猜测）
             const int s_begin = step.op_begin;
-            const int s_end   = (step.kind == FusedStepKind::FusedElemChain) ? step.op_end : (step.op_begin + 1);
+            const int s_end   = (step.kind == FusedStepKind::FusedElemChain || step.kind == FusedStepKind::FusedMoeRouterTopK)
+                                    ? step.op_end : (step.op_begin + 1);
             for (int op_i = s_begin; op_i < s_end; ++op_i) {
             const auto& node = ops[static_cast<size_t>(op_i)];
             const auto& sh   = compiled.op_shapes[static_cast<size_t>(op_i)];
@@ -2594,6 +2598,9 @@ private:
                         slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n);
                     break;
                 }
+                case OpType::TOPK:
+                case OpType::MOE_DISPATCH:
+                    return false;
                 default:
                     return false;
             }
