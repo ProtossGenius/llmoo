@@ -1152,3 +1152,740 @@ TEST(OomLspAndUseTest, CompletionSnippetsPlaceCursorInsideParenthesesForRequired
     }
     EXPECT_TRUE(found_cfg_int_snip) << cfg_items.dump(2);
 }
+
+// ============================================================================
+// 9. Leading-Rank Ellipsis `..`, Scalar Inheritance, Loop Mapping/Cache & W002
+// ============================================================================
+
+TEST(OomLspAndUseTest, LeadingEllipsisPolymorphismAndParentScalarInheritance) {
+    // Ensure build-time embedded `arch/**/*.oom` virtual registry is initialized (even when CWD != source_root)
+    (void)llmoo::ArchRegistry::instance();
+
+    // 9a. 2D graph inheriting parent `let n_embd = 64; let n_ff = 128;` into unified `arch/blocks/swiglu_ffn.oom`
+    const std::string doc_2d = R"oom(
+@arch("inherit_2d")
+
+import "arch/blocks/swiglu_ffn.oom" as ffn
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd = 64;
+    let n_ff   = 128;
+
+    weight w_in("in.weight"):   f32[16, n_embd] init(he_normal);
+    weight w_out("out.weight"): f32[n_embd, 4]  init(xavier_uniform);
+}
+
+fn forward(a: Arch, x: f32[B, 16]) -> f32[B, 4] {
+    let h1 = x >> linear(a.w_in);
+    let h2 = h1 >> ffn();
+    return h2 >> linear(a.w_out);
+}
+)oom";
+
+    {
+        llmoo::oom::OomLspSession session;
+        auto res = session.analyze_document("vfs:///inherit_2d.oom", doc_2d);
+        EXPECT_TRUE(res.ok) << res.formatted_diagnostics;
+        EXPECT_TRUE(res.diagnostics.empty()) << res.formatted_diagnostics;
+
+        // Verify inferred inlay hint on `h2` is concrete 2D `f32[B, 64]` (captured `[B]` from `..`)
+        bool found_h2_2d = false;
+        for (const auto& ih : res.inlay_hints) {
+            if (ih.label == ": f32[B, 64]") found_h2_2d = true;
+        }
+        EXPECT_TRUE(found_h2_2d);
+
+        // Verify compiler ParamSpecs agree 100% with inherited dims (64, 128) & swiglu_ffn init defaults!
+        std::vector<llmoo::ParamSpec> specs;
+        std::string err;
+        ASSERT_TRUE(llmoo::oom::extract_oom_param_specs(doc_2d, {}, specs, &err)) << err;
+        std::unordered_map<std::string, llmoo::ParamSpec> spec_map;
+        for (const auto& sp : specs) spec_map[sp.name] = sp;
+
+        ASSERT_TRUE(spec_map.count("ffn_norm.weight"));
+        ASSERT_TRUE(spec_map.count("ffn_gate.weight"));
+        ASSERT_TRUE(spec_map.count("ffn_up.weight"));
+        ASSERT_TRUE(spec_map.count("ffn_down.weight"));
+        EXPECT_EQ(spec_map["ffn_norm.weight"].shape, (std::vector<int64_t>{64}));
+        EXPECT_EQ(spec_map["ffn_norm.weight"].init,  llmoo::InitType::Ones);
+        EXPECT_EQ(spec_map["ffn_gate.weight"].shape, (std::vector<int64_t>{64, 128}));
+        EXPECT_EQ(spec_map["ffn_gate.weight"].init,  llmoo::InitType::HeNormal);
+        EXPECT_EQ(spec_map["ffn_up.weight"].shape,   (std::vector<int64_t>{64, 128}));
+        EXPECT_EQ(spec_map["ffn_up.weight"].init,    llmoo::InitType::HeNormal);
+        EXPECT_EQ(spec_map["ffn_down.weight"].shape, (std::vector<int64_t>{128, 64}));
+        EXPECT_EQ(spec_map["ffn_down.weight"].init,  llmoo::InitType::XavierUniform);
+    }
+
+    // 9b. 3D graph inheriting `let n_embd = 32; let n_ff = 64;` AND call-site override `n_embd=48, n_ff=96`
+    const std::string doc_3d = R"oom(
+@arch("inherit_3d")
+
+import "arch/blocks/swiglu_ffn.oom" as ffn
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd = 32;
+    let n_ff   = 64;
+
+    weight w_up("up.weight"): f32[32, 48] init(he_normal);
+}
+
+fn forward(a: Arch, x: f32[B, L, 32]) -> f32[B, L, 48] {
+    let h1 = x >> ffn();
+    let h2 = h1 >> linear(a.w_up) >> ffn(prefix="stage2.", n_embd=48, n_ff=96);
+    return h2;
+}
+)oom";
+
+    {
+        llmoo::oom::OomLspSession session;
+        auto res = session.analyze_document("vfs:///inherit_3d.oom", doc_3d);
+        EXPECT_TRUE(res.ok) << res.formatted_diagnostics;
+        EXPECT_TRUE(res.diagnostics.empty()) << res.formatted_diagnostics;
+
+        bool found_h1_3d = false, found_h2_3d = false;
+        for (const auto& ih : res.inlay_hints) {
+            if (ih.label == ": f32[B, L, 32]") found_h1_3d = true;
+            if (ih.label == ": f32[B, L, 48]") found_h2_3d = true;
+        }
+        EXPECT_TRUE(found_h1_3d);
+        EXPECT_TRUE(found_h2_3d);
+
+        std::vector<llmoo::ParamSpec> specs;
+        std::string err;
+        ASSERT_TRUE(llmoo::oom::extract_oom_param_specs(doc_3d, {}, specs, &err)) << err;
+        std::unordered_map<std::string, llmoo::ParamSpec> spec_map;
+        for (const auto& sp : specs) spec_map[sp.name] = sp;
+        ASSERT_TRUE(spec_map.count("ffn_gate.weight"));
+        ASSERT_TRUE(spec_map.count("stage2.ffn_gate.weight"));
+        EXPECT_EQ(spec_map["ffn_gate.weight"].shape,        (std::vector<int64_t>{32, 64}));
+        EXPECT_EQ(spec_map["stage2.ffn_gate.weight"].shape, (std::vector<int64_t>{48, 96}));
+    }
+
+    // 9b2. 1D `[64]` and 4D `[B, H, L, 64]` also bind cleanly through `f32[.., a.n_embd]`,
+    //      and Priority 3 (`ModelConfig` `cfg`) applies when parent does NOT declare `n_embd`.
+    {
+        const std::string doc_1d_4d = R"oom(
+import "arch/blocks/swiglu_ffn.oom" as ffn
+fn arch(cfg: Config) -> Arch {
+    let n_embd = 64;
+    let n_ff   = 128;
+}
+fn forward(a: Arch, x: f32[B, H, L, 64]) -> f32[B, H, L, 64] {
+    let y = x >> ffn();
+    return y;
+}
+)oom";
+        llmoo::oom::OomLspSession session;
+        auto res4 = session.analyze_document("vfs:///rank4.oom", doc_1d_4d);
+        EXPECT_TRUE(res4.ok) << res4.formatted_diagnostics;
+        EXPECT_TRUE(res4.diagnostics.empty()) << res4.formatted_diagnostics;
+        bool found_4d = false;
+        for (const auto& ih : res4.inlay_hints) {
+            if (ih.label == ": f32[B, H, L, 64]") found_4d = true;
+        }
+        EXPECT_TRUE(found_4d);
+
+        const std::string doc_1d = R"oom(
+import "arch/blocks/swiglu_ffn.oom" as ffn
+fn arch(cfg: Config) -> Arch {
+    let n_embd = 64;
+    let n_ff   = 128;
+}
+fn forward(a: Arch, x: f32[64]) -> f32[64] {
+    let y = x >> ffn();
+    return y;
+}
+)oom";
+        auto res1 = session.analyze_document("vfs:///rank1.oom", doc_1d);
+        EXPECT_TRUE(res1.ok) << res1.formatted_diagnostics;
+        EXPECT_TRUE(res1.diagnostics.empty()) << res1.formatted_diagnostics;
+        bool found_1d = false;
+        for (const auto& ih : res1.inlay_hints) {
+            if (ih.label == ": f32[64]") found_1d = true;
+        }
+        EXPECT_TRUE(found_1d);
+
+        // Priority 3: parent omits `n_embd`/`n_ff`, runtime `ModelConfig` supplies them
+        const std::string doc_cfg_p3 = R"oom(
+import "arch/blocks/swiglu_ffn.oom" as ffn
+fn arch(cfg: Config) -> Arch {}
+fn forward(a: Arch, x: f32[B, 40]) -> f32[B, 40] {
+    return x >> ffn();
+}
+)oom";
+        llmoo::ModelConfig mcfg;
+        mcfg.set("n_embd", 40);
+        mcfg.set("n_ff", 80);
+        std::vector<llmoo::ParamSpec> specs;
+        std::string err;
+        ASSERT_TRUE(llmoo::oom::extract_oom_param_specs(doc_cfg_p3, mcfg, specs, &err)) << err;
+        std::unordered_map<std::string, llmoo::ParamSpec> smap;
+        for (const auto& s : specs) smap[s.name] = s;
+        ASSERT_TRUE(smap.count("ffn_gate.weight"));
+        EXPECT_EQ(smap["ffn_gate.weight"].shape, (std::vector<int64_t>{40, 80}));
+    }
+
+    // 9c. Reject mismatched trailing dim against `f32[.., a.n_embd]`
+    const std::string bad_trailing = R"oom(
+import "arch/blocks/swiglu_ffn.oom" as ffn
+fn arch(cfg: Config) -> Arch {
+    let n_embd = 64;
+    let n_ff   = 128;
+}
+fn forward(a: Arch, x: f32[B, 32]) -> f32[B, 32] {
+    return x >> ffn();
+}
+)oom";
+    {
+        llmoo::oom::OomModule mod;
+        std::vector<llmoo::oom::Diagnostic> pdiags;
+        ASSERT_TRUE(llmoo::oom::parse_oom(bad_trailing, mod, pdiags));
+        auto tc = llmoo::oom::typecheck_oom(mod);
+        EXPECT_FALSE(tc.ok);
+        bool saw_e032 = false;
+        for (const auto& d : tc.diagnostics) {
+            if (d.code == "E032") saw_e032 = true;
+        }
+        EXPECT_TRUE(saw_e032) << llmoo::oom::format_oom_diagnostics_human(bad_trailing, tc.diagnostics);
+    }
+
+    // 9d. Reject non-leading `..` and `..` in weight shape
+    {
+        llmoo::oom::OomModule mod;
+        std::vector<llmoo::oom::Diagnostic> pdiags;
+        EXPECT_FALSE(llmoo::oom::parse_oom(
+            "fn arch(cfg: Config) -> Arch {}\n"
+            "fn forward(a: Arch, x: f32[B, .., 64]) -> f32[B, 64] { return x; }\n",
+            mod, pdiags));
+        ASSERT_FALSE(pdiags.empty());
+        EXPECT_EQ(pdiags[0].code, "E014");
+
+        pdiags.clear();
+        ASSERT_TRUE(llmoo::oom::parse_oom(
+            "fn arch(cfg: Config) -> Arch { weight w(\"w\"): f32[.., 64]; }\n"
+            "fn forward(a: Arch, x: f32[B, 64]) -> f32[B, 64] { return x; }\n",
+            mod, pdiags));
+        auto tc = llmoo::oom::typecheck_oom(mod);
+        EXPECT_FALSE(tc.ok);
+        bool saw_e014 = false;
+        for (const auto& d : tc.diagnostics) {
+            if (d.code == "E014") saw_e014 = true;
+        }
+        EXPECT_TRUE(saw_e014);
+    }
+
+    // 9e. Formatter preserves `f32[.., a.n_embd]` cleanly and idempotently
+    {
+        llmoo::oom::OomLspSession session;
+        const std::string messy_ell =
+            "fn arch(cfg:Config)->Arch{\n"
+            "let n_embd=cfg.int(\"n_embd\",64);\n"
+            "weight n(\"n.weight\"):f32[n_embd] init(ones);\n"
+            "}\n"
+            "fn forward(a:Arch,x:f32[..,a.n_embd])->f32[..,a.n_embd]{\n"
+            "return x>>rmsnorm(a.n);\n"
+            "}\n";
+        const std::string fmt1 = format_via_lsp(session, "vfs:///ell_fmt.oom", messy_ell);
+        EXPECT_NE(fmt1.find("fn forward(a: Arch, x: f32[.., a.n_embd]) -> f32[.., a.n_embd]"), std::string::npos) << fmt1;
+        EXPECT_EQ(format_via_lsp(session, "vfs:///ell_fmt.oom", fmt1), fmt1);
+    }
+}
+
+TEST(OomLspAndUseTest, LoopImportAllEnclosingVarsPrefixCompositionCacheScopingAndW002) {
+    // Ensure build-time embedded `arch/**/*.oom` virtual registry is initialized
+    (void)llmoo::ArchRegistry::instance();
+
+    // 10a. `for b in 0..2` with `{b}` placeholder in mapping -> distinct `res.0.*` and `res.1.*`, 0 warnings
+    {
+        const std::string loop_b_src = R"oom(
+@arch("loop_b_demo")
+
+import "arch/blocks/swiglu_ffn.oom" as ffn mapping {
+    "ffn_norm.weight": "res.{b}.norm.weight",
+    "ffn_gate.weight": "res.{b}.gate.weight",
+    "ffn_up.weight":   "res.{b}.up.weight",
+    "ffn_down.weight": "res.{b}.down.weight"
+}
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd = 64;
+    let n_ff   = 128;
+    let n_blk  = 2;
+}
+
+fn forward(a: Arch, x: f32[B, 64]) -> f32[B, 64] {
+    let mut h = x;
+    for b in 0..a.n_blk {
+        h = h >> ffn();
+    }
+    return h;
+}
+)oom";
+        llmoo::oom::OomLspSession session;
+        auto tc = session.analyze_document("vfs:///loop_b.oom", loop_b_src);
+        EXPECT_TRUE(tc.ok) << tc.formatted_diagnostics;
+        EXPECT_TRUE(tc.diagnostics.empty()) << tc.formatted_diagnostics;
+
+        std::vector<llmoo::ParamSpec> specs;
+        std::string err;
+        ASSERT_TRUE(llmoo::oom::extract_oom_param_specs(loop_b_src, {}, specs, &err)) << err;
+        std::set<std::string> names;
+        for (const auto& sp : specs) names.insert(sp.name);
+        EXPECT_TRUE(names.count("res.0.norm.weight"));
+        EXPECT_TRUE(names.count("res.0.gate.weight"));
+        EXPECT_TRUE(names.count("res.0.up.weight"));
+        EXPECT_TRUE(names.count("res.0.down.weight"));
+        EXPECT_TRUE(names.count("res.1.norm.weight"));
+        EXPECT_TRUE(names.count("res.1.gate.weight"));
+        EXPECT_TRUE(names.count("res.1.up.weight"));
+        EXPECT_TRUE(names.count("res.1.down.weight"));
+        EXPECT_EQ(names.size(), 8u);
+    }
+
+    // 10b. Nested loops `for s in 0..2 { for b in 0..2 { ... } }` expand BOTH `{s}` and `{b}`!
+    {
+        const std::string nested_src = R"oom(
+import "arch/blocks/swiglu_ffn.oom" as ffn mapping {
+    "ffn_norm.weight": "s{s}.b{b}.norm.weight",
+    "ffn_gate.weight": "s{s}.b{b}.gate.weight",
+    "ffn_up.weight":   "s{s}.b{b}.up.weight",
+    "ffn_down.weight": "s{s}.b{b}.down.weight"
+}
+fn arch(cfg: Config) -> Arch {
+    let n_embd = 32;
+    let n_ff   = 64;
+}
+fn forward(a: Arch, x: f32[B, 32]) -> f32[B, 32] {
+    let mut h = x;
+    for s in 0..2 {
+        for b in 0..2 {
+            h = h >> ffn();
+        }
+    }
+    return h;
+}
+)oom";
+        std::vector<llmoo::ParamSpec> specs;
+        std::string err;
+        ASSERT_TRUE(llmoo::oom::extract_oom_param_specs(nested_src, {}, specs, &err)) << err;
+        std::set<std::string> names;
+        for (const auto& sp : specs) names.insert(sp.name);
+        EXPECT_TRUE(names.count("s0.b0.gate.weight"));
+        EXPECT_TRUE(names.count("s0.b1.gate.weight"));
+        EXPECT_TRUE(names.count("s1.b0.gate.weight"));
+        EXPECT_TRUE(names.count("s1.b1.gate.weight"));
+    }
+
+    // 10c. `for l in 0..2 { x = x >> ffn(l); }` WITH relative `mapping` composes `blk.0.mlp.gate.weight` & `blk.1.mlp.gate.weight`!
+    {
+        const std::string compose_src = R"oom(
+@arch("compose_prefix_map")
+
+import "arch/blocks/swiglu_ffn.oom" as ffn mapping {
+    "ffn_gate.weight": "mlp.gate.weight",
+    "ffn_up.weight":   "{prefix}mlp.up.weight"
+}
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd = 32;
+    let n_ff   = 64;
+}
+
+fn forward(a: Arch, x: f32[B, 32]) -> f32[B, 32] {
+    let mut h = x;
+    for l in 0..2 {
+        h = h >> ffn(l);
+    }
+    return h;
+}
+)oom";
+        llmoo::oom::OomLspSession session;
+        auto tc = session.analyze_document("vfs:///compose.oom", compose_src);
+        EXPECT_TRUE(tc.ok) << tc.formatted_diagnostics;
+        EXPECT_TRUE(tc.diagnostics.empty()) << tc.formatted_diagnostics;
+
+        std::vector<llmoo::ParamSpec> specs;
+        std::string err;
+        ASSERT_TRUE(llmoo::oom::extract_oom_param_specs(compose_src, {}, specs, &err)) << err;
+        std::set<std::string> names;
+        for (const auto& sp : specs) names.insert(sp.name);
+        EXPECT_TRUE(names.count("blk.0.mlp.gate.weight"));
+        EXPECT_TRUE(names.count("blk.1.mlp.gate.weight"));
+        EXPECT_TRUE(names.count("blk.0.mlp.up.weight"));
+        EXPECT_TRUE(names.count("blk.1.mlp.up.weight"));
+        EXPECT_TRUE(names.count("blk.0.ffn_norm.weight"));
+        EXPECT_TRUE(names.count("blk.1.ffn_norm.weight"));
+        EXPECT_TRUE(names.count("blk.0.ffn_down.weight"));
+        EXPECT_TRUE(names.count("blk.1.ffn_down.weight"));
+        EXPECT_FALSE(names.count("mlp.gate.weight")) << "Relative mapping collapsed without call_prefix!";
+
+        llmoo::ModelIR ir;
+        ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(compose_src, {}, {}, ir, &err)) << err;
+        bool saw_b0_gate = false, saw_b1_gate = false;
+        for (const auto& op : ir.ops) {
+            if (op.weight == "blk.0.mlp.gate.weight") saw_b0_gate = true;
+            if (op.weight == "blk.1.mlp.gate.weight") saw_b1_gate = true;
+        }
+        EXPECT_TRUE(saw_b0_gate);
+        EXPECT_TRUE(saw_b1_gate);
+
+        // Verify `{b}` in `call_prefix` string (`>> ffn("res.{b}.")`) AND no double-prefix when mapping already expands `{l}`
+        const std::string prefix_interp_src = R"oom(
+import "arch/blocks/swiglu_ffn.oom" as ffn mapping {
+    "ffn_gate.weight": "explicit.{l}.gate.weight"
+}
+fn arch(cfg: Config) -> Arch {
+    let n_embd = 16;
+    let n_ff   = 32;
+}
+fn forward(a: Arch, x: f32[B, 16]) -> f32[B, 16] {
+    let mut h = x;
+    for b in 0..2 {
+        h = h >> ffn("res.{b}.");
+    }
+    return h;
+}
+)oom";
+        std::vector<llmoo::ParamSpec> pspecs;
+        ASSERT_TRUE(llmoo::oom::extract_oom_param_specs(prefix_interp_src, {}, pspecs, &err)) << err;
+        std::set<std::string> pnames;
+        for (const auto& sp : pspecs) pnames.insert(sp.name);
+        EXPECT_TRUE(pnames.count("res.0.ffn_norm.weight"));
+        EXPECT_TRUE(pnames.count("res.1.ffn_norm.weight"));
+        EXPECT_TRUE(pnames.count("explicit.0.gate.weight"));
+        EXPECT_TRUE(pnames.count("explicit.1.gate.weight"));
+        EXPECT_FALSE(pnames.count("res.0.explicit.0.gate.weight")) << "Should not double-prefix mapping with explicit {l}";
+
+        // End-to-end Model::init_empty + forward_batch on 2D looped `arch/blocks/swiglu_ffn.oom`!
+        llmoo::ArchRegistry::instance().register_oom_arch("compose_prefix_map", compose_src);
+        llmoo::ModelConfig e2e_cfg;
+        e2e_cfg.arch = "compose_prefix_map";
+        e2e_cfg.set("in_dim", 32);
+        llmoo::Model e2e_model;
+        ASSERT_TRUE(e2e_model.init_empty(e2e_cfg, /*seed=*/17));
+        std::vector<float> e2e_in(32, 0.25f), e2e_out;
+        ASSERT_TRUE(e2e_model.forward_batch(e2e_in, 1, e2e_out));
+        ASSERT_EQ(e2e_out.size(), 32u);
+        for (float v : e2e_out) EXPECT_TRUE(std::isfinite(v));
+    }
+
+    // 10d. `for b in 0..2 { x = x >> ffn(); }` with NO prefix and NO `{b}`/`{l}` emits `W002` warning!
+    {
+        const std::string shared_warn_src = R"oom(
+import "arch/blocks/swiglu_ffn.oom" as ffn
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd = 32;
+    let n_ff   = 64;
+}
+
+fn forward(a: Arch, x: f32[B, 32]) -> f32[B, 32] {
+    let mut h = x;
+    for b in 0..2 {
+        h = h >> ffn();
+    }
+    return h;
+}
+)oom";
+        llmoo::oom::OomLspSession session;
+        auto tc = session.analyze_document("vfs:///shared_warn.oom", shared_warn_src);
+        EXPECT_TRUE(tc.ok) << tc.formatted_diagnostics; // Warning, not error
+        bool saw_w002 = false;
+        for (const auto& d : tc.diagnostics) {
+            if (d.code == "W002" && d.severity == llmoo::oom::Diagnostic::Severity::Warning) {
+                saw_w002 = true;
+            }
+        }
+        EXPECT_TRUE(saw_w002) << tc.formatted_diagnostics;
+    }
+
+    // 10e. Imported `cache` inside a loop gets distinct per-layer cache keys (both `>> attn(l)` and `{b}` mapping)
+    {
+        const std::string cache_block = R"oom(
+fn arch(cfg: Config) -> Arch {
+    let n_embd   = cfg.int("n_embd", 32);
+    let head_dim = cfg.int("head_dim", 16);
+    weight wq("wq.weight"): f32[n_embd, n_embd];
+    weight wk("wk.weight"): f32[n_embd, n_embd];
+    weight wv("wv.weight"): f32[n_embd, n_embd];
+    weight wo("wo.weight"): f32[n_embd, n_embd];
+    cache k_cache: Append<f16>[0, n_embd];
+    cache v_cache: Append<f16>[0, n_embd];
+}
+fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> f32[B, L, a.n_embd] {
+    let q = x >> linear(a.wq);
+    let k = x >> linear(a.wk) >> cache_append(a.k_cache);
+    let v = x >> linear(a.wv) >> cache_append(a.v_cache);
+    return q >> gqa_attention(k, v, n_head=2, n_head_kv=2, head_dim=a.head_dim) >> linear(a.wo) >> add(x);
+}
+)oom";
+        llmoo::oom::register_virtual_oom_file("test_cached_attn.oom", cache_block);
+
+        // Variant 1: `attn(l)` prefix scoping
+        const std::string parent_pfx = R"oom(
+import "test_cached_attn.oom" as attn
+fn arch(cfg: Config) -> Arch {
+    let n_embd = 32;
+    let head_dim = 16;
+    weight emb("emb.weight"): f32[n_embd, 16];
+    weight head("head.weight"): f32[n_embd, 16];
+}
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, 16] {
+    let mut x = tokens >> embedding(a.emb);
+    for l in 0..2 {
+        x = x >> attn(l);
+    }
+    return x >> linear(a.head);
+}
+)oom";
+        llmoo::ModelConfig cfg;
+        cfg.set("n_ctx", 32);
+        llmoo::ModelIR ir1;
+        std::string err;
+        ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(parent_pfx, cfg, {}, ir1, &err)) << err;
+        std::set<std::string> cache_names1;
+        for (const auto& c : ir1.cached_vars) cache_names1.insert(c.name);
+        EXPECT_TRUE(cache_names1.count("blk.0.attn.k_cache"));
+        EXPECT_TRUE(cache_names1.count("blk.1.attn.k_cache"));
+        EXPECT_TRUE(cache_names1.count("blk.0.attn.v_cache"));
+        EXPECT_TRUE(cache_names1.count("blk.1.attn.v_cache"));
+        EXPECT_EQ(cache_names1.size(), 4u);
+
+        // Variant 2: explicit `{b}` mapping on caches
+        const std::string parent_map = R"oom(
+import "test_cached_attn.oom" as attn mapping {
+    "wq.weight": "l{b}.wq.weight",
+    "wk.weight": "l{b}.wk.weight",
+    "wv.weight": "l{b}.wv.weight",
+    "wo.weight": "l{b}.wo.weight",
+    "k_cache":   "l{b}.k_cache",
+    "v_cache":   "l{b}.v_cache"
+}
+fn arch(cfg: Config) -> Arch {
+    let n_embd = 32;
+    let head_dim = 16;
+    weight emb("emb.weight"): f32[n_embd, 16];
+    weight head("head.weight"): f32[n_embd, 16];
+}
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, 16] {
+    let mut x = tokens >> embedding(a.emb);
+    for b in 0..2 {
+        x = x >> attn();
+    }
+    return x >> linear(a.head);
+}
+)oom";
+        llmoo::ModelIR ir2;
+        ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(parent_map, cfg, {}, ir2, &err)) << err;
+        std::set<std::string> cache_names2;
+        for (const auto& c : ir2.cached_vars) cache_names2.insert(c.name);
+        EXPECT_TRUE(cache_names2.count("l0.k_cache"));
+        EXPECT_TRUE(cache_names2.count("l1.k_cache"));
+        EXPECT_TRUE(cache_names2.count("l0.v_cache"));
+        EXPECT_TRUE(cache_names2.count("l1.v_cache"));
+        EXPECT_EQ(cache_names2.size(), 4u);
+
+        llmoo::oom::unregister_virtual_oom_file("test_cached_attn.oom");
+    }
+}
+
+// ============================================================================
+// 10. Enhanced `OomLspSession` `textDocument/definition` Across Native & VFS URIs
+// ============================================================================
+
+TEST(OomLspAndUseTest, EnhancedGoToDefinitionForImportCallsArchMembersAndLocalVars) {
+    const fs::path swiglu_disk = fs::path(source_root()) / "arch" / "blocks" / "swiglu_ffn.oom";
+    const std::string swiglu_src = read_text_file(swiglu_disk);
+
+    // Find the exact 0-indexed line of `fn forward` in `arch/blocks/swiglu_ffn.oom`
+    int expected_fwd_line = -1;
+    {
+        std::istringstream iss(swiglu_src);
+        std::string ln;
+        int idx = 0;
+        while (std::getline(iss, ln)) {
+            if (ln.find("fn forward(") != std::string::npos) {
+                expected_fwd_line = idx;
+                break;
+            }
+            ++idx;
+        }
+    }
+    ASSERT_GT(expected_fwd_line, 0);
+
+    const std::string doc =
+        "import \"arch/blocks/swiglu_ffn.oom\" as ffn\n"   // line 0
+        "fn arch(cfg: Config) -> Arch {\n"                 // line 1
+        "    let n_embd = 64;\n"                           // line 2
+        "    let n_ff   = 128;\n"                          // line 3
+        "    weight w_in(\"in.weight\"): f32[16, n_embd];\n" // line 4
+        "}\n"                                              // line 5
+        "fn forward(a: Arch, x: f32[B, 16]) -> f32[B, 64] {\n" // line 6
+        "    let mut h = x >> linear(a.w_in);\n"           // line 7
+        "    for l in 0..2 {\n"                            // line 8
+        "        h = h >> ffn(l);\n"                       // line 9
+        "    }\n"                                          // line 10
+        "    return h;\n"                                  // line 11
+        "}\n";                                             // line 12
+
+    auto check_doc_uri = [&](const std::string& doc_uri, const std::string& expected_import_uri) {
+        llmoo::oom::OomLspSession session;
+        session.set_virtual_file("arch/blocks/swiglu_ffn.oom", swiglu_src);
+
+        std::vector<std::string> notifs;
+        (void)session.handle_message(json({
+            {"jsonrpc", "2.0"}, {"method", "textDocument/didOpen"},
+            {"params", {{"textDocument", {{"uri", doc_uri}, {"languageId", "oom"}, {"version", 1}, {"text", doc}}}}},
+        }).dump(), notifs);
+
+        auto req_def = [&](int id, int line, int col) -> json {
+            auto resp_opt = session.handle_message(json({
+                {"jsonrpc", "2.0"}, {"id", id}, {"method", "textDocument/definition"},
+                {"params", {{"textDocument", {{"uri", doc_uri}}}, {"position", {{"line", line}, {"character", col}}}}},
+            }).dump(), notifs);
+            EXPECT_TRUE(resp_opt.has_value());
+            return resp_opt.has_value() ? json::parse(*resp_opt)["result"] : json();
+        };
+
+        // 1) Cursor on import path string `"arch/blocks/swiglu_ffn.oom"` (line 0, col 12) -> line 0 col 0
+        json d_path = req_def(1, 0, 12);
+        ASSERT_FALSE(d_path.is_null()) << "URI: " << doc_uri;
+        EXPECT_EQ(d_path["uri"], expected_import_uri);
+        EXPECT_EQ(d_path["range"]["start"]["line"], 0);
+        EXPECT_EQ(d_path["range"]["start"]["character"], 0);
+
+        // 2) Cursor on `>> ffn(l)` call site (line 9, col 19) -> DIRECTLY to `fn forward` inside swiglu_ffn.oom!
+        json d_call = req_def(2, 9, 19);
+        ASSERT_FALSE(d_call.is_null()) << "URI: " << doc_uri;
+        EXPECT_EQ(d_call["uri"], expected_import_uri);
+        EXPECT_EQ(d_call["range"]["start"]["line"], expected_fwd_line);
+
+        // 3) Cursor on `a.w_in` (line 7, col 33) -> `weight w_in` at line 4 in `fn arch`
+        json d_w = req_def(3, 7, 33);
+        ASSERT_FALSE(d_w.is_null()) << "URI: " << doc_uri;
+        EXPECT_EQ(d_w["uri"], doc_uri);
+        EXPECT_EQ(d_w["range"]["start"]["line"], 4);
+
+        // 4) Cursor on `a` in `a.w_in` (line 7, col 29) -> `a: Arch` param at line 6
+        json d_a = req_def(4, 7, 29);
+        ASSERT_FALSE(d_a.is_null()) << "URI: " << doc_uri;
+        EXPECT_EQ(d_a["uri"], doc_uri);
+        EXPECT_EQ(d_a["range"]["start"]["line"], 6);
+
+        // 5) Cursor on `l` in `ffn(l)` (line 9, col 22) -> `for l in 0..2` at line 8
+        json d_l = req_def(5, 9, 22);
+        ASSERT_FALSE(d_l.is_null()) << "URI: " << doc_uri;
+        EXPECT_EQ(d_l["uri"], doc_uri);
+        EXPECT_EQ(d_l["range"]["start"]["line"], 8);
+
+        // 6) Cursor on `h` in `return h;` (line 11, col 11) -> `let mut h` at line 7
+        json d_h = req_def(6, 11, 11);
+        ASSERT_FALSE(d_h.is_null()) << "URI: " << doc_uri;
+        EXPECT_EQ(d_h["uri"], doc_uri);
+        EXPECT_EQ(d_h["range"]["start"]["line"], 7);
+
+        // 7) Cursor on `Arch` type annotation in `fn forward(a: Arch, ...)` (line 6, col 15) -> `fn arch` at line 1
+        json d_arch = req_def(7, 6, 15);
+        ASSERT_FALSE(d_arch.is_null()) << "URI: " << doc_uri;
+        EXPECT_EQ(d_arch["uri"], doc_uri);
+        EXPECT_EQ(d_arch["range"]["start"]["line"], 1);
+    };
+
+    // Test all URI conventions: file:///workspace/..., file:///..., vfs:///..., and bare /...
+    check_doc_uri("file:///workspace/level_04.oom", "file:///workspace/arch/blocks/swiglu_ffn.oom");
+    check_doc_uri("file:///level_04.oom",           "file:///arch/blocks/swiglu_ffn.oom");
+    check_doc_uri("vfs:///level_04.oom",            "vfs:///arch/blocks/swiglu_ffn.oom");
+    check_doc_uri("/level_04.oom",                  "/arch/blocks/swiglu_ffn.oom");
+
+    // Also test native disk file `arch/qwen3.oom` jumping from `>> swiglu_ffn(b)` directly to `arch/blocks/swiglu_ffn.oom` fn forward!
+    {
+        const fs::path qwen3_disk = fs::path(source_root()) / "arch" / "qwen3.oom";
+        const std::string qwen3_src = read_text_file(qwen3_disk);
+        const std::string qwen3_uri = "file://" + qwen3_disk.string();
+
+        llmoo::oom::OomLspSession session;
+        std::vector<std::string> notifs;
+        (void)session.handle_message(json({
+            {"jsonrpc", "2.0"}, {"method", "textDocument/didOpen"},
+            {"params", {{"textDocument", {{"uri", qwen3_uri}, {"languageId", "oom"}, {"version", 1}, {"text", qwen3_src}}}}},
+        }).dump(), notifs);
+
+        // Find line & col of `swiglu_ffn(b)` in `arch/qwen3.oom`
+        int call_line = -1, call_col = -1;
+        {
+            std::istringstream iss(qwen3_src);
+            std::string ln;
+            int idx = 0;
+            while (std::getline(iss, ln)) {
+                auto pos = ln.find("swiglu_ffn(b)");
+                if (pos != std::string::npos) {
+                    call_line = idx;
+                    call_col  = static_cast<int>(pos) + 2;
+                    break;
+                }
+                ++idx;
+            }
+        }
+        ASSERT_GE(call_line, 0);
+
+        auto resp_opt = session.handle_message(json({
+            {"jsonrpc", "2.0"}, {"id", 99}, {"method", "textDocument/definition"},
+            {"params", {{"textDocument", {{"uri", qwen3_uri}}}, {"position", {{"line", call_line}, {"character", call_col}}}}},
+        }).dump(), notifs);
+        ASSERT_TRUE(resp_opt.has_value());
+        json res = json::parse(*resp_opt)["result"];
+        ASSERT_FALSE(res.is_null());
+        EXPECT_NE(res["uri"].get<std::string>().find("arch/blocks/swiglu_ffn.oom"), std::string::npos) << res.dump();
+        EXPECT_EQ(res["range"]["start"]["line"], expected_fwd_line);
+    }
+
+    // Also test go-to-definition inside `arch/blocks/swiglu_ffn.oom` itself (`a.ffn_gate` & `a.n_embd` inside `f32[.., a.n_embd]`)
+    {
+        const std::string swiglu_uri = "file://" + swiglu_disk.string();
+        llmoo::oom::OomLspSession session;
+        std::vector<std::string> notifs;
+        (void)session.handle_message(json({
+            {"jsonrpc", "2.0"}, {"method", "textDocument/didOpen"},
+            {"params", {{"textDocument", {{"uri", swiglu_uri}, {"languageId", "oom"}, {"version", 1}, {"text", swiglu_src}}}}},
+        }).dump(), notifs);
+
+        int gate_def_line = -1, gate_use_line = -1, gate_use_col = -1;
+        int embd_def_line = -1, embd_use_line = -1, embd_use_col = -1;
+        {
+            std::istringstream iss(swiglu_src);
+            std::string ln;
+            int idx = 0;
+            while (std::getline(iss, ln)) {
+                if (ln.find("let n_embd") != std::string::npos) embd_def_line = idx;
+                if (ln.find("weight ffn_gate") != std::string::npos) gate_def_line = idx;
+                if (auto p = ln.find("a.n_embd"); p != std::string::npos && embd_use_line < 0) {
+                    embd_use_line = idx;
+                    embd_use_col  = static_cast<int>(p) + 4;
+                }
+                if (auto p = ln.find("a.ffn_gate"); p != std::string::npos && gate_use_line < 0) {
+                    gate_use_line = idx;
+                    gate_use_col  = static_cast<int>(p) + 4;
+                }
+                ++idx;
+            }
+        }
+        ASSERT_GE(gate_def_line, 0);
+        ASSERT_GE(gate_use_line, 0);
+        ASSERT_GE(embd_def_line, 0);
+        ASSERT_GE(embd_use_line, 0);
+
+        auto r_gate = session.handle_message(json({
+            {"jsonrpc", "2.0"}, {"id", 101}, {"method", "textDocument/definition"},
+            {"params", {{"textDocument", {{"uri", swiglu_uri}}}, {"position", {{"line", gate_use_line}, {"character", gate_use_col}}}}},
+        }).dump(), notifs);
+        ASSERT_TRUE(r_gate.has_value());
+        EXPECT_EQ(json::parse(*r_gate)["result"]["range"]["start"]["line"], gate_def_line);
+
+        auto r_embd = session.handle_message(json({
+            {"jsonrpc", "2.0"}, {"id", 102}, {"method", "textDocument/definition"},
+            {"params", {{"textDocument", {{"uri", swiglu_uri}}}, {"position", {{"line", embd_use_line}, {"character", embd_use_col}}}}},
+        }).dump(), notifs);
+        ASSERT_TRUE(r_embd.has_value());
+        EXPECT_EQ(json::parse(*r_embd)["result"]["range"]["start"]["line"], embd_def_line);
+    }
+}

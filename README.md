@@ -1,5 +1,9 @@
 # llmoo
 
+> **在线体验 WebGPU Studio（零安装、纯浏览器 WASM + WebGPU 训练/推理与 9 关深度学习闯关）**：
+> - **Cloudflare Pages**：[https://www.liedown.top/llmoo/](https://www.liedown.top/llmoo/)
+> - **GitHub Pages**：[https://protossgenius.github.io/llmoo/](https://protossgenius.github.io/llmoo/)
+
 `llmoo` 是一个轻量级、现代 C++20 多后端深度学习推理与训练框架，采用强类型 `.oom` 声明式图与训练 DSL + 策略驱动 6-Pass IR 优化器 + 零 `ggml` 依赖多格式模型 I/O 架构，原生支持 **WebGPU (`WGPU`，默认后端，Native `wgpu-native` + Browser WASM 共享 53 个 WGSL 计算着色器)**、**Apple Silicon MLX C++ (Metal 4 NAX)**、**AMD ROCm / HIP (`gfx1100`)**、**NVIDIA CUDA** 与 **纯 CPU** 五套后端。
 
 ## 核心特性
@@ -28,7 +32,9 @@
   - `Model::init_empty(...)` 支持直接从 `.oom` `fn arch` 随机初始化空模型（Kaiming/He 与 Xavier 初始化），通过 `Model::train(...)` / `Model::train_step_tokens(...)`（AdamW / SGD + Cross-Entropy / MSE）完成端到端 GPU/CPU 训练，并支持 `Model::save(...)` / `Model::save_to_memory(...)` 多格式导出（GGUF / Safetensors / Llama2C / LlmooNative）与跨后端（`WGPU` ↔ `MLX` ↔ `CPU`）无损加载推理。
   - 内置标准 **MNIST 手写数字识别**训练/评测程序（`train_mnist`，支持 `--oom` 提取 `fn train` 规范与 `--format` 指定导出格式）。
 - **纯前端 WebGPU Studio 与 9 关深度学习闯关课程（`web/`）**
+  - **在线访问**：[Cloudflare Pages (`https://www.liedown.top/llmoo/`)](https://www.liedown.top/llmoo/) ｜ [GitHub Pages (`https://protossgenius.github.io/llmoo/`)](https://protossgenius.github.io/llmoo/)
   - 基于 Emscripten WASM + WebGPU（`wgpu_hal_wasm.cpp`）+ 离线打包的 CodeMirror 6（`web/vendor/codemirror6.min.js`，内置 Vim 模式）+ JSZip（`web/vendor/jszip.min.js`）+ 实时内存态 `OomLspSession` 构建零后端、零安装的浏览器 `.oom` IDE + GPU 训练/推理工作台。
+  - **GitHub Pages 自动部署**：仓库内置 [`.github/workflows/pages.yml`](.github/workflows/pages.yml)，推送至 `master` / `main` 或手动触发 `workflow_dispatch` 即可自动编译 Emscripten WASM 产物并发布 `web/dist`；首次启用请在 GitHub 仓库页面配置 **`Settings -> Pages -> Source: GitHub Actions`**。
   - 内置 **9 关循序渐进的深度学习闯关游戏**（`web/levels/curriculum.min.js` + `web/assets/levels/*`，全部在真实 `WgpuBackend` 上验证通过）：
     1. **Lv 1 线性变换与单层感知机**（`linear`）
     2. **Lv 2 多层感知机与非线性激活**（`linear` + `relu` 突破线性分类上限）
@@ -341,7 +347,7 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
 
 ### 2. 强类型符号张量、`@use("...")` 自动合成、8 种权重初始化与缓存模式
 
-- **多维符号张量类型（`f32[B, L, a.n_embd]`）**：`dtype[dim0, dim1, ...]`，支持 `f32`、`f16`、`bf16`、`i32`、`i64`、`q8_0`、`q4_0`、`q4_1`、`q5_0`、`q4_k`、`q6_k`、`iq4_xs`。维度可为常量、`a.n_embd` / `n_head * head_dim` 符号表达式、自由批/序列维度（`B`, `L`）或通配符 `_`。若 `linear` / `add` / `cache_append` / `return` 的维度、秩或数据类型不匹配，编译器与 `oom-lsp` 会在静态检查阶段直接报错，并在补全/悬停中展示 `[2D Tensor]`、`[3D Tensor]`、`[2D Weight]`、`[Quant 2D Weight]`、`[KV Cache]` 等具体领域类型。
+- **多维符号张量类型与前置任意秩通配符（`f32[.., a.n_embd]`）**：`dtype[dim0, dim1, ...]` 支持 `f32`、`f16`、`bf16`、`i32`、`i64`、`q8_0`、`q4_0`、`q4_1`、`q5_0`、`q4_k`、`q6_k`、`iq4_xs`。维度可为常量、`a.n_embd` / `n_head * head_dim` 符号表达式、自由批/序列维度（`B`, `L`）、单轴通配符 `_`，以及**首位前置任意秩通配符 `..`**（例如 `fn forward(a: Arch, x: f32[.., a.n_embd]) -> f32[.., a.n_embd]`，可同时匹配 1D `[D]`、2D `[B, D]`、3D `[B, L, D]`、4D `[B, H, L, D]` 并自动将调用方捕获的前导维度绑定至输出张量类型，同时严格校验尾部固定维度）。若 `linear` / `add` / `cache_append` / `return` 的维度、秩或数据类型不匹配，编译器与 `oom-lsp` 会在静态检查阶段直接报错，并在补全/悬停中展示 `[2D Tensor]`、`[3D Tensor]`、`[N-D Tensor]`、`[2D Weight]`、`[Quant 2D Weight]`、`[KV Cache]` 等具体领域类型。
 - **`@use("...")` 仅读文件头自动合成 `fn arch`**：在文件顶部或 `fn arch` 上方/内部写入 `@use("models/qwen2.5-0.5b-instruct-q8_0.gguf")`（支持 GGUF / Safetensors 单文件或分片目录 / Llama2C `.bin` / LlmooNative `.llmoo`），`oom-lsp` 会毫秒级仅解析文件头虚拟合成 `fn arch` 以提供实时 `a.`/`b.` 补全与类型检查，并在保存（Neovim `BufWritePre` / `:OomExpandUse` -> `oom/expandUse`）或编译时自动展开 `fn arch` 并移除 `@use(...)`。
 - **配置读取（`cfg`）**：`cfg.int("key", default)`、`cfg.float(...)`、`cfg.bool(...)`、`cfg.str(...)`、`cfg.int_list(...)`、`cfg.str_list(...)`、`cfg.has(...)`。
 - **权重修饰符与 8 种 `init(...)` 初始化器**：支持 `optional`、`fallback(other_weight)`、`frozen` 与 `init(...)`（在编辑器输入 `init(` 即弹出全部 8 种初始化器及公式说明，WGPU/MLX/CPU/CUDA/ROCm 五端完全一致）：
@@ -377,6 +383,16 @@ import "xxx.oom" as xxx mapping {"xxx.weight": "new.weight", ...}
   - `mapping { ... }` **可省略**：省略时保持被导入模块内的原始权重名称（也可在调用点传入层对象 `b = a.blk[l]` 或 `prefix="blk.0."` 自动拼接层前缀）。
   - `as xxx` **可省略**：省略时默认使用被导入文件的文件名（去掉目录路径和 `.oom` 后缀，例如 `import "blocks/swiglu_ffn.oom"` 默认注册为 `swiglu_ffn`）。
   - **标识符命名规范约束**：如果省略 `as`，文件名主干必须满足 `.oom` 合法标识符规范（以 `[A-Za-z_]` 开头、仅包含 `[A-Za-z0-9_]` 且不为关键字/数据类型名）；对于 `"my-block.oom"`、`"2layer.oom"` 等不符合规范的文件名，**不能省略 `as`**，必须显式写为 `import "my-block.oom" as my_block`，否则静态检查器与 `oom-lsp` 会报错。
+- **父模块 `fn arch` 标量 `let` 继承与调用点覆写**：被导入子模块（如 `arch/blocks/swiglu_ffn.oom`）在编译与静态类型检查阶段按以下优先级解析 `cfg.int(...)` / `cfg.float(...)`：
+  1. **调用点具名标量覆写**：如 `>> ffn(b, n_embd=64, n_ff=128)`；
+  2. **父模块 `fn arch` 中的标量 `let` 绑定**：如父 `fn arch` 声明了 `let n_embd = 64; let n_ff = 128;`，子模块的 `cfg.int("n_embd", 2560)` 自动继承 `64`，无需额外配置；
+  3. **运行期模型元数据 `ModelConfig` (`cfg`)**；
+  4. **子模块回退默认值**（如 `2560` / `9728`）。
+- **循环内 `import ... mapping` 作用域与静态防共享告警（`W002`）**：
+  - **全量外层循环变量插值**：追踪所有嵌套 `for <var> in ...` 循环变量，同时在 `mapping` 目标串与调用前缀串中展开任意 `{<var>}`（如 `{b}`、`{s}`，且 `{l}` 向后兼容最内层循环变量）。
+  - **前缀与 `mapping` 正确组合 + `{prefix}` 占位符**：调用传入层/索引/前缀参数（如 `>> ffn(b)`、`>> ffn(l)` 或 `>> ffn("res.{b}.")`）时，相对 `mapping` 目标（如 `"ffn_gate.weight": "mlp.gate.weight"`）会自动拼接 `call_prefix` 生成 `blk.0.mlp.gate.weight`、`blk.1.mlp.gate.weight`（除非目标已显式使用 `{prefix}`、已展开 `{<var>}`/`{l}`、已以 `call_prefix` 开头或为绝对路径）。
+  - **循环内子模块 `cache` 独立作用域**：子模块内部声明的 `cache` 同样应用 `call_prefix` / `{<var>}` 插值，避免循环多层的 KV Cache 相互覆盖。
+  - **静态警告 `W002`**：若含 `weight` 或 `cache` 的导入算子在 `for <var> in ...` 循环内调用时既未传入层/前缀参数，又未在 `mapping` 中使用 `{<var>}` / `{l}`，类型检查器与 `oom-lsp` 会立即发出 `W002` 警告提示所有迭代将共享同一组权重。
 - **多实例复用与权重重映射示例**：
   ```oom
   // 1) 完整写法：显式指定算子名与权重重映射（可将同一份 .oom 复用为多个不同权重的阶段）
@@ -387,15 +403,16 @@ import "xxx.oom" as xxx mapping {"xxx.weight": "new.weight", ...}
       "ffn_down.weight": "enc.down.weight"
   }
 
-  // 2) 在 for l in 0..a.n_layer 层循环中支持 {l} 模板占位符或前缀映射（如 "blk.": "vision.blk."）
+  // 2) 在任意 for b in 0..a.n_blocks 循环中支持 {b}/{l}/{prefix} 占位符或前缀映射（如 "blk.": "vision.blk."）
   import "blocks/swiglu_ffn.oom" as layer_ffn mapping {
-      "ffn_norm.weight": "layers.{l}.norm.weight",
-      "ffn_gate.weight": "layers.{l}.gate.weight",
-      "ffn_up.weight":   "layers.{l}.up.weight",
-      "ffn_down.weight": "layers.{l}.down.weight"
+      "ffn_norm.weight": "layers.{b}.norm.weight",
+      "ffn_gate.weight": "layers.{b}.gate.weight",
+      "ffn_up.weight":   "layers.{b}.up.weight",
+      "ffn_down.weight": "layers.{b}.down.weight"
   }
 
-  // 3) 省略 as 与 mapping：默认算子名为 swiglu_ffn，调用时传层实例 b = a.blk[l] 自动拼接 blk.{l}. 前缀
+  // 3) 省略 as 与 mapping：arch/blocks/swiglu_ffn.oom 使用 f32[.., a.n_embd] 通用签名并内置 init(...)，
+  //    同时适配 2D [B, 64] 与 3D [B, L, D]；调用时传层实例 b = a.blk[l] 或循环索引 l 自动拼接 blk.{l}. 前缀
   import "blocks/swiglu_ffn.oom"
   ```
 - **零抽象损耗融合**：`import` 子图在 IR 降低阶段直接展开为父图的扁平 SSA 算子流（且自动收集 `ParamSpec` 供 `Model::init_empty` / 训练使用），后端 6-Pass IR 优化器会无缝执行跨子图边界的 `FusedResidualNorm`、`FusedGateUpSwiGLU` 与 Liveness 显存复用，与手写内联代码性能完全等价。

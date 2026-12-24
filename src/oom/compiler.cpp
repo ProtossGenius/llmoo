@@ -582,11 +582,43 @@ struct ImportedModuleEntry {
     std::string resolved_id;
 };
 
-std::string remap_imported_name(const std::string& raw,
-                                const ImportDecl*  imp,
-                                int                current_layer,
-                                const std::string& call_prefix,
-                                bool               is_cache) {
+using LoopVarStack = std::vector<std::pair<std::string, int64_t>>;
+
+std::string substitute_loop_vars(std::string         s,
+                                 const LoopVarStack& active_loop_vars,
+                                 int                 current_layer,
+                                 bool*               out_did_subst = nullptr) {
+    if (out_did_subst) *out_did_subst = false;
+    if (s.find('{') == std::string::npos) return s;
+
+    std::unordered_set<std::string> seen;
+    for (auto it = active_loop_vars.rbegin(); it != active_loop_vars.rend(); ++it) {
+        if (!seen.insert(it->first).second) continue;
+        const std::string ph = "{" + it->first + "}";
+        if (s.find(ph) != std::string::npos) {
+            s = replace_all(std::move(s), ph, std::to_string(it->second));
+            if (out_did_subst) *out_did_subst = true;
+        }
+    }
+    // Backwards-compatible `{l}` expands to the innermost active loop variable (or current_layer >= 0)
+    if (s.find("{l}") != std::string::npos) {
+        if (!active_loop_vars.empty()) {
+            s = replace_all(std::move(s), "{l}", std::to_string(active_loop_vars.back().second));
+            if (out_did_subst) *out_did_subst = true;
+        } else if (current_layer >= 0) {
+            s = replace_all(std::move(s), "{l}", std::to_string(current_layer));
+            if (out_did_subst) *out_did_subst = true;
+        }
+    }
+    return s;
+}
+
+std::string remap_imported_name(const std::string&  raw,
+                                const ImportDecl*   imp,
+                                const LoopVarStack& active_loop_vars,
+                                int                 current_layer,
+                                const std::string&  call_prefix,
+                                bool                is_cache) {
     if (!imp) return raw;
     std::string out = raw;
     bool matched = false;
@@ -620,22 +652,29 @@ std::string remap_imported_name(const std::string& raw,
         }
     }
 
-    if (is_cache) {
-        if (!matched) {
-            out = imp->alias + "." + out;
-        }
-    } else {
-        if (!call_prefix.empty()) {
-            if (out.find("{prefix}") != std::string::npos) {
-                out = replace_all(out, "{prefix}", call_prefix);
-            } else if (!matched) {
-                out = call_prefix + out;
-            }
-        }
-        if (current_layer >= 0 && out.find("{l}") != std::string::npos) {
-            out = replace_all(out, "{l}", std::to_string(current_layer));
+    // Namespace unmapped caches by alias so sibling imported modules never collide
+    if (is_cache && !matched) {
+        out = imp->alias + "." + out;
+    }
+
+    const std::string eff_prefix = substitute_loop_vars(call_prefix, active_loop_vars, current_layer);
+
+    const bool used_prefix_placeholder = (out.find("{prefix}") != std::string::npos);
+    if (used_prefix_placeholder) {
+        out = replace_all(std::move(out), "{prefix}", eff_prefix);
+    }
+
+    bool expanded_loop_var = false;
+    out = substitute_loop_vars(std::move(out), active_loop_vars, current_layer, &expanded_loop_var);
+
+    if (!eff_prefix.empty()) {
+        const bool already_prefixed = (out.rfind(eff_prefix, 0) == 0);
+        const bool is_abs_path      = (matched && !out.empty() && out.front() == '/');
+        if (!used_prefix_placeholder && !(matched && expanded_loop_var) && !already_prefixed && !is_abs_path) {
+            out = eff_prefix + out;
         }
     }
+
     return out;
 }
 
@@ -655,18 +694,21 @@ public:
           builder_(owned_builder_),
           declared_caches_(owned_caches_) {}
 
-    OomEvaluator(const OomModule&                 mod,
-                 const ModelConfig&               cfg,
-                 const TensorShapeMap&            shapes,
-                 GraphBuilder&                    shared_builder,
-                 std::vector<CachedVarDecl>&      shared_caches,
-                 std::string                      base_dir,
-                 std::vector<std::string>         import_stack,
-                 const ImportDecl*                import_decl,
-                 int                              parent_layer_idx,
-                 std::string                      call_prefix,
-                 std::vector<ParamSpec>*          collect_params,
-                 std::unordered_set<std::string>* seen_params)
+    OomEvaluator(const OomModule&                       mod,
+                 const ModelConfig&                     cfg,
+                 const TensorShapeMap&                  shapes,
+                 GraphBuilder&                          shared_builder,
+                 std::vector<CachedVarDecl>&            shared_caches,
+                 std::string                            base_dir,
+                 std::vector<std::string>               import_stack,
+                 const ImportDecl*                      import_decl,
+                 int                                    parent_layer_idx,
+                 std::string                            call_prefix,
+                 std::vector<ParamSpec>*                collect_params,
+                 std::unordered_set<std::string>*       seen_params,
+                 LoopVarStack                           active_loop_vars      = {},
+                 std::unordered_map<std::string, RtVal> parent_arch_scalars   = {},
+                 std::unordered_map<std::string, RtVal> call_scalar_overrides = {})
         : mod_(mod), cfg_(cfg), shapes_(shapes),
           base_dir_(std::move(base_dir)),
           import_stack_(std::move(import_stack)),
@@ -677,6 +719,9 @@ public:
           import_decl_(import_decl),
           parent_layer_idx_(parent_layer_idx),
           call_prefix_(std::move(call_prefix)),
+          active_loop_vars_(std::move(active_loop_vars)),
+          parent_arch_scalars_(std::move(parent_arch_scalars)),
+          call_scalar_overrides_(std::move(call_scalar_overrides)),
           collect_param_specs_(collect_params),
           seen_param_names_(seen_params) {}
 
@@ -686,11 +731,11 @@ public:
     }
 
     std::string remap_weight_name(const std::string& raw) const {
-        return remap_imported_name(raw, import_decl_, parent_layer_idx_, call_prefix_, /*is_cache=*/false);
+        return remap_imported_name(raw, import_decl_, active_loop_vars_, parent_layer_idx_, call_prefix_, /*is_cache=*/false);
     }
 
     std::string remap_cache_name(const std::string& raw) const {
-        return remap_imported_name(raw, import_decl_, parent_layer_idx_, call_prefix_, /*is_cache=*/true);
+        return remap_imported_name(raw, import_decl_, active_loop_vars_, parent_layer_idx_, call_prefix_, /*is_cache=*/true);
     }
 
     bool load_imports(std::string& err) {
@@ -715,7 +760,9 @@ public:
             ImportedModuleEntry entry;
             entry.decl        = imp;
             entry.mod         = std::move(sub_mod);
-            entry.base_dir    = disk_path.empty() ? base_dir_ : fs::path(strip_vfs_scheme(disk_path)).parent_path().string();
+            entry.base_dir    = (disk_path.empty() || disk_path.rfind("virtual://", 0) == 0)
+                                    ? base_dir_
+                                    : fs::path(strip_vfs_scheme(disk_path)).parent_path().string();
             entry.resolved_id = std::move(resolved_id);
             imported_modules_[imp.alias] = std::move(entry);
         }
@@ -1188,14 +1235,17 @@ private:
                     if (!in_train_eval_) builder_.current_layer = static_cast<int>(i);
                     push_scope();
                     set_var(st->name, RtVal::make_int(i));
+                    active_loop_vars_.push_back({st->name, i});
                     for (const auto& sub : st->body) {
                         if (!eval_fwd_stmt(sub, err)) {
+                            active_loop_vars_.pop_back();
                             pop_scope();
                             builder_.current_layer = prev_layer;
                             return false;
                         }
                         if (returned_) break;
                     }
+                    active_loop_vars_.pop_back();
                     pop_scope();
                     if (returned_) break;
                 }
@@ -1497,31 +1547,73 @@ private:
             if (obj.kind == RtVal::Kind::Config) {
                 RtVal key = call->args.empty() ? RtVal::make_str("") : eval_expr(call->args[0].value, err);
                 if (!err.empty()) return {};
-                if (m == "has") return RtVal::make_bool(cfg_.has(key.s_val));
+
+                // Priority order for imported submodules:
+                // 1) Call-site named scalar overrides
+                // 2) Parent `fn arch` `let` scalar bindings
+                // 3) Model metadata `Config` (`cfg_`)
+                // 4) Submodule fallback default
+                auto lookup_scoped = [&](const std::string& k) -> const RtVal* {
+                    if (auto it = call_scalar_overrides_.find(k); it != call_scalar_overrides_.end()) {
+                        return &it->second;
+                    }
+                    if (auto it = parent_arch_scalars_.find(k); it != parent_arch_scalars_.end()) {
+                        return &it->second;
+                    }
+                    return nullptr;
+                };
+
+                if (m == "has") {
+                    return RtVal::make_bool(lookup_scoped(key.s_val) != nullptr || cfg_.has(key.s_val));
+                }
                 if (m == "int") {
                     int64_t def = (call->args.size() >= 2) ? eval_expr(call->args[1].value, err).as_int() : 0;
+                    if (!err.empty()) return {};
+                    if (const RtVal* ov = lookup_scoped(key.s_val);
+                        ov && (ov->kind == RtVal::Kind::Int || ov->kind == RtVal::Kind::Bool)) {
+                        return RtVal::make_int(ov->as_int());
+                    }
                     int64_t val = cfg_.get_i64(key.s_val, def);
                     return RtVal::make_int(val);
                 }
                 if (m == "float") {
                     double def = (call->args.size() >= 2) ? eval_expr(call->args[1].value, err).as_double() : 0.0;
+                    if (!err.empty()) return {};
+                    if (const RtVal* ov = lookup_scoped(key.s_val);
+                        ov && (ov->kind == RtVal::Kind::Float || ov->kind == RtVal::Kind::Int)) {
+                        return RtVal::make_float(ov->as_double());
+                    }
                     return RtVal::make_float(cfg_.get_double(key.s_val, def));
                 }
                 if (m == "bool") {
                     bool def = (call->args.size() >= 2) ? eval_expr(call->args[1].value, err).b_val : false;
+                    if (!err.empty()) return {};
+                    if (const RtVal* ov = lookup_scoped(key.s_val); ov && ov->kind == RtVal::Kind::Bool) {
+                        return RtVal::make_bool(ov->b_val);
+                    }
                     return RtVal::make_bool(cfg_.get_bool(key.s_val, def));
                 }
                 if (m == "str") {
                     std::string def = (call->args.size() >= 2) ? eval_expr(call->args[1].value, err).s_val : "";
+                    if (!err.empty()) return {};
+                    if (const RtVal* ov = lookup_scoped(key.s_val); ov && ov->kind == RtVal::Kind::String) {
+                        return RtVal::make_str(ov->s_val);
+                    }
                     return RtVal::make_str(cfg_.get_str(key.s_val, def));
                 }
                 if (m == "int_list") {
+                    if (const RtVal* ov = lookup_scoped(key.s_val); ov && ov->kind == RtVal::Kind::IntList) {
+                        return *ov;
+                    }
                     RtVal r;
                     r.kind = RtVal::Kind::IntList;
                     for (int x : cfg_.get_int_vec(key.s_val)) r.ilist.push_back(x);
                     return r;
                 }
                 if (m == "str_list") {
+                    if (const RtVal* ov = lookup_scoped(key.s_val); ov && ov->kind == RtVal::Kind::StrList) {
+                        return *ov;
+                    }
                     RtVal r;
                     r.kind = RtVal::Kind::StrList;
                     r.slist = cfg_.get_str_vec(key.s_val);
@@ -2144,28 +2236,59 @@ private:
             std::string call_prefix;
             std::vector<std::string> extra_slots;
             std::unordered_map<std::string, std::string> named_slots;
+            std::unordered_map<std::string, RtVal> call_overrides;
             bool saw_prefix = false;
+
+            auto is_extra_tensor_param = [&](const std::string& name) -> bool {
+                size_t tidx = 0;
+                for (const auto& p : entry.mod.forward_fn.params) {
+                    if (p.is_arch) continue;
+                    if (tidx > 0 && p.name == name) return true;
+                    ++tidx;
+                }
+                return false;
+            };
+            auto is_scalar_rtval = [](RtVal::Kind k) -> bool {
+                return k == RtVal::Kind::Int || k == RtVal::Kind::Float || k == RtVal::Kind::Bool ||
+                       k == RtVal::Kind::String || k == RtVal::Kind::IntList ||
+                       k == RtVal::Kind::FloatList || k == RtVal::Kind::StrList;
+            };
+            auto prefix_from_rtval = [](const RtVal& av) -> std::string {
+                if (av.kind == RtVal::Kind::LayerInst) return av.layer_prefix;
+                if (av.kind == RtVal::Kind::Int)       return "blk." + std::to_string(av.as_int()) + ".";
+                return av.s_val;
+            };
 
             for (const auto& a : call->args) {
                 RtVal av = eval_expr(a.value, err);
                 if (!err.empty()) return {};
                 if (a.name == "prefix" || a.name == "layer") {
                     saw_prefix  = true;
-                    call_prefix = (av.kind == RtVal::Kind::LayerInst) ? av.layer_prefix : av.s_val;
+                    call_prefix = prefix_from_rtval(av);
                 } else if (a.name.empty() && !saw_prefix &&
                            (av.kind == RtVal::Kind::LayerInst || av.kind == RtVal::Kind::Prefix ||
-                            av.kind == RtVal::Kind::String)) {
+                            av.kind == RtVal::Kind::String || av.kind == RtVal::Kind::Int)) {
                     saw_prefix  = true;
-                    call_prefix = (av.kind == RtVal::Kind::LayerInst) ? av.layer_prefix : av.s_val;
+                    call_prefix = prefix_from_rtval(av);
                 } else if (a.name.empty()) {
                     extra_slots.push_back(av.s_val);
+                } else if (is_extra_tensor_param(a.name)) {
+                    named_slots[a.name] = av.s_val;
+                } else if (is_scalar_rtval(av.kind)) {
+                    call_overrides[a.name] = std::move(av);
                 } else {
                     named_slots[a.name] = av.s_val;
                 }
             }
 
-            if (builder_.current_layer >= 0 && call_prefix.find("{l}") != std::string::npos) {
-                call_prefix = replace_all(call_prefix, "{l}", std::to_string(builder_.current_layer));
+            call_prefix = substitute_loop_vars(std::move(call_prefix), active_loop_vars_, builder_.current_layer);
+
+            // Propagate parent `fn arch` `let` scalar bindings (overlaid on any ancestor bindings)
+            std::unordered_map<std::string, RtVal> child_parent_scalars = parent_arch_scalars_;
+            for (const auto& [k, v] : arch_members_) {
+                if (is_scalar_rtval(v.kind)) {
+                    child_parent_scalars[k] = v;
+                }
             }
 
             auto next_stack = import_stack_;
@@ -2174,7 +2297,8 @@ private:
             OomEvaluator sub_eval(entry.mod, cfg_, shapes_, builder_, declared_caches_,
                                   entry.base_dir, std::move(next_stack),
                                   &entry.decl, builder_.current_layer, call_prefix,
-                                  collect_param_specs_, seen_param_names_);
+                                  collect_param_specs_, seen_param_names_,
+                                  active_loop_vars_, std::move(child_parent_scalars), std::move(call_overrides));
             if (!sub_eval.eval_arch(nullptr, err)) return {};
             RtVal sub_out;
             if (!sub_eval.eval_sub_forward(lhs.s_val, extra_slots, named_slots, sub_out, err)) return {};
@@ -2204,6 +2328,9 @@ private:
     const ImportDecl*                                    import_decl_      = nullptr;
     int                                                  parent_layer_idx_ = -1;
     std::string                                          call_prefix_;
+    LoopVarStack                                         active_loop_vars_;
+    std::unordered_map<std::string, RtVal>               parent_arch_scalars_;
+    std::unordered_map<std::string, RtVal>               call_scalar_overrides_;
     RtVal                                                sub_return_val_;
     RtVal                                                train_return_val_;
     std::vector<ParamSpec>*                              collect_param_specs_ = nullptr;

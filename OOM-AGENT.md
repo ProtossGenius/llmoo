@@ -67,14 +67,15 @@ fn train(a: Arch, cfg: Config) -> TrainSpec { // Optional: declarative training 
 
 ## 3. Type System & Symbolic Shape Inference
 
-### Tensor Types (`dtype[dim0, dim1, ...]`)
+### Tensor Types (`dtype[dim0, dim1, ...]`) & Leading-Rank Ellipsis (`..`)
 In `.oom`, multi-dimensional tensors are written directly as **symbolic tensor types `dtype[dim0, dim1, ...]`** (for example `f32[B, L, a.n_embd]`, corresponding conceptually to `Tensor<dtype, rank>`):
 - Rank-1 `Tensor<i32, 1>`: `i32[L]`
 - Rank-2 `Tensor<f32, 2>`: `f32[B, a.in_dim]` (e.g., MLP batch inputs/logits)
 - Rank-2 `Tensor<i32, 2>`: `i32[B, L]` (e.g., batched token IDs)
 - Rank-3 `Tensor<f32, 3>`: `f32[B, L, a.n_embd]` (hidden states) and `f32[B, L, a.n_vocab]` (Transformer logits)
+- **Rank-polymorphic leading ellipsis `..`**: `f32[.., a.n_embd]` (valid **only** as the first dimension token in tensor annotations, never in `weight` shapes). `..` matches zero or more leading dimensions (`[D]`, `[B, D]`, `[B, L, D]`, `[B, H, L, D]`). When an imported submodule declares `f32[.., a.n_embd] -> f32[.., a.n_embd]`, calling it with `f32[B, 64]` captures `[B]` and returns `f32[B, 64]`, while calling it with `f32[B, L, 32]` captures `[B, L]` and returns `f32[B, L, 32]` — still validating that trailing fixed dimensions (like `a.n_embd`) match!
 
-`oom-lsp` surfaces concrete domain types directly in completions, hovers, and symbols (e.g. `[2D Tensor]`, `[3D Tensor]`, `[2D Weight]`, `[Quant 2D Weight]`, `[KV Cache]`, `[LayerStack]`, `[Initializer]`, `[Op]`, `[Model File]`, `[Folder]`) alongside exact symbolic shapes like `f32[B, L, a.n_embd]`.
+`oom-lsp` surfaces concrete domain types directly in completions, hovers, and symbols (e.g. `[2D Tensor]`, `[3D Tensor]`, `[N-D Tensor]`, `[2D Weight]`, `[Quant 2D Weight]`, `[KV Cache]`, `[LayerStack]`, `[Initializer]`, `[Op]`, `[Model File]`, `[Folder]`) alongside exact symbolic shapes like `f32[B, L, a.n_embd]` or `f32[.., a.n_embd]`.
 
 #### Supported Element DTypes
 | DType | Description | Trainable? |
@@ -110,23 +111,39 @@ In `.oom`, multi-dimensional tensors are written directly as **symbolic tensor t
 
 ## 4. `import` Modular Sub-Graph Operators
 
-Reusable sub-graphs live in separate `.oom` files (e.g. `arch/blocks/swiglu_ffn.oom`) and are imported at top level:
+Reusable sub-graphs live in separate `.oom` files (e.g. the unified rank-polymorphic `arch/blocks/swiglu_ffn.oom`) and are imported at top level:
 
 ```oom
 import "<path.oom>" [as <alias>] [mapping { "<from>": "<to>", ... }]
 ```
 
 - **Resolution order**:
-  1. Session virtual files (Browser WASM VFS / `OomLspSession::set_virtual_file`)
+  1. Session virtual files (Browser WASM VFS / `OomLspSession::set_virtual_file`, trying relative to current dir first, then workspace root `/workspace/` or `/`, plus `arch/` prefixes)
   2. Absolute path on disk
   3. Relative to the importing `.oom` file's directory
-  4. Build-time embedded `arch/**/*.oom` virtual registry
-  5. Local `arch/<path>` fallback
+  4. Build-time embedded `arch/**/*.oom` virtual registry (supports both `"blocks/swiglu_ffn.oom"` and `"arch/blocks/swiglu_ffn.oom"`)
+  5. Workspace-relative path / local `arch/<path>` fallback
 - **`as <alias>` (optional)**: Defaults to the filename stem (e.g. `"blocks/swiglu_ffn.oom"` -> `swiglu_ffn`) **only if** the stem is a valid `.oom` identifier (`[A-Za-z_][A-Za-z0-9_]*`, not a keyword or dtype). Filenames with hyphens or leading digits (`"my-block.oom"`, `"2layer.oom"`) **must** specify `as <alias>` explicitly (otherwise `E013`).
-- **`mapping { ... }` (optional)**:
-  - Exact remap: `"ffn_gate.weight": "layers.{l}.gate.weight"` (`{l}` expands to the enclosing `for` loop index).
-  - Prefix remap: `"ffn_": "mlp_"` or `"blk.*": "vision.blk.*"` (trailing `.` or `*`).
-  - Call-site prefix: If unmapped, pass a layer instance `x >> swiglu_ffn(b)` or `prefix="blk.0."` to prepend the layer prefix automatically.
+- **Parent `fn arch` Scalar `let` Inheritance & Call-Site Overrides**:
+  When typechecking and compiling an imported submodule, `cfg.int("key", default)` / `cfg.float(...)` / `cfg.bool(...)` / `cfg.str(...)` resolve in strict priority order:
+  1. **Call-site named scalar overrides**: e.g. `x >> ffn(b, n_embd=64, n_ff=128)`
+  2. **Parent `fn arch` `let` scalar bindings**: e.g. if parent `fn arch` declares `let n_embd = 64; let n_ff = 128;`, then `arch/blocks/swiglu_ffn.oom`'s `cfg.int("n_embd", 2560)` automatically resolves to `64` and `cfg.int("n_ff", 9728)` to `128` in both compiler and LSP typechecker.
+  3. **Model metadata `Config` (`cfg`)**
+  4. **Submodule fallback default** (`2560` / `9728`)
+- **Unified `arch/blocks/swiglu_ffn.oom` across 2D & 3D graphs**:
+  `arch/blocks/swiglu_ffn.oom` declares `fn forward(a: Arch, x: f32[.., a.n_embd]) -> f32[.., a.n_embd]` with sensible `init(...)` defaults (`ones`, `he_normal`, `he_normal`, `xavier_uniform`), so the exact same block can be reused seamlessly in 2D MLP/ResNet graphs (`f32[B, 64]`), 3D Transformers (`f32[B, L, a.n_embd]`), and training pipelines.
+- **Loop `import ... mapping`, `call_prefix` Composition, Cache Scoping, & `W002`**:
+  - **All enclosing loop variables**: Every active enclosing `for <var> in ...` loop variable is interpolated via `{<var>}` (e.g. `{b}`, `{s}`, `{l}`) in both `mapping` targets and call-site prefix strings; `{l}` also expands to the innermost active loop variable for backwards compatibility.
+  - **`call_prefix` + `mapping` composition & `{prefix}`**: Passing a layer instance (`>> ffn(b)`), an integer loop index (`>> ffn(l)`, producing `blk.<l>.`), or a string prefix (`>> ffn("res.{b}.")`) prepends `call_prefix` to BOTH unmapped and mapped relative targets (e.g. `mapping {"ffn_gate.weight": "mlp.gate.weight"}` + `ffn(l)` -> `blk.0.mlp.gate.weight`, `blk.1.mlp.gate.weight`), **unless** the mapping target already used `{prefix}`, explicitly expanded an enclosing `{<loop_var>}`/`{l}`, already starts with `call_prefix`, or is an absolute path (`/...`).
+  - **Prefix remap**: Trailing `.` or `*` matches prefixes (`"ffn_": "mlp_"` or `"blk.*": "vision.blk.*"`).
+  - **Looped `cache` scoping**: Imported `cache` declarations inside loops apply the exact same `call_prefix` / `{prefix}` / `{<loop_var>}` interpolation as weights, ensuring per-layer distinct cache keys (no layer-0 overwrite).
+  - **Static warning `W002`**: Invoking an imported operator that declares any `weight` or `cache` inside a `for <var> in ...` loop with **no** layer/prefix argument AND no `{<var>}`/`{l}` placeholder in `mapping` emits **`W002`** warning that all iterations will share identical weights/caches.
+- **LSP Go-to-Definition (`textDocument/definition`) Jump Rules**:
+  - Cursor on `import "arch/blocks/swiglu_ffn.oom"` path string -> jumps to imported file at `line 0, col 0` (preserving document URI scheme/prefix such as `file:///workspace/...`, `file:///...`, `vfs:///...`, or `/...`).
+  - Cursor on an imported operator call `>> swiglu_ffn(...)` or `>> ffn(...)` (or explicit `as ffn` alias) -> jumps **directly to `fn forward`** inside the imported `.oom` file.
+  - Cursor on `a.<weight_or_let>`, `b.<layer_weight>`, or `fallback(w)` -> jumps to the declaration in `fn arch`.
+  - Cursor on a local variable (`let`, `for` index, function param) -> jumps to its declaration in the current function.
+  - Cursor on `Arch` type annotations or `arch`/`forward`/`train` -> jumps to the corresponding top-level function definition.
 - **Zero-cost fusion & ParamSpec collection**: Imported modules inline directly into the parent `GraphBuilder` and automatically emit `ParamSpec`s during `extract_oom_param_specs(...)` / `Model::init_empty(...)`.
 
 ---
@@ -385,6 +402,7 @@ error[E034]: Pipeline operator 'linear' must be called with '>>', not as a stand
 | `E054` | Training | Invalid `checkpoint(...)` arguments (unknown `format`, negative `save_every_epochs`, unknown key) |
 | `E055` | Training | Invalid `train_spec(...)` arguments (missing `data=`, wrong spec type, unknown `loss`, `epochs <= 0` or `batch_size <= 0`) |
 | `W001` | Training (Warning) | Non-attention inference-only `cache_append`/`cache_ring`/`cache_set` used in `fn forward` while `fn train` is present (autoregressive `causal_lm` Transformers pairing `gqa_attention` + `cache_append` emit 0 warnings) |
+| `W002` | Imports (Warning) | Imported operator declaring weights/caches called inside `for <var> in ...` with no layer/prefix argument and no `{<var>}`/`{l}` placeholder in `mapping` -> pass a layer/index/prefix arg (e.g. `>> op(l)` / `>> op(b)`) or add `{<var>}` to `mapping` |
 
 ### Agent Pre-Flight Troubleshooting Checklist
 1. Did you pipe tensors with `>>` (`x >> linear(a.w)`) instead of C-style calls (`linear(x, a.w)`)?
@@ -553,21 +571,21 @@ fn train(a: Arch, cfg: Config) -> TrainSpec {
 }
 ```
 
-### Example 3: Modular SwiGLU Sub-Graph `import` with Weight Mapping
+### Example 3: Modular SwiGLU Sub-Graph `import` with `..`, Scalar Inheritance & Weight Mapping
 
-Reusable block (`blocks/swiglu_ffn.oom`):
+Reusable block (`arch/blocks/swiglu_ffn.oom`):
 ```oom
 fn arch(cfg: Config) -> Arch {
     let n_embd = cfg.int("n_embd", 2560);
     let n_ff   = cfg.int("n_ff", 9728);
 
-    weight ffn_norm("ffn_norm.weight"): f32[n_embd];
-    weight ffn_gate("ffn_gate.weight"): f32[n_embd, n_ff];
-    weight ffn_up("ffn_up.weight"):     f32[n_embd, n_ff];
-    weight ffn_down("ffn_down.weight"): f32[n_ff, n_embd];
+    weight ffn_norm("ffn_norm.weight"): f32[n_embd]       init(ones);
+    weight ffn_gate("ffn_gate.weight"): f32[n_embd, n_ff] init(he_normal);
+    weight ffn_up("ffn_up.weight"):     f32[n_embd, n_ff] init(he_normal);
+    weight ffn_down("ffn_down.weight"): f32[n_ff, n_embd] init(xavier_uniform);
 }
 
-fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> f32[B, L, a.n_embd] {
+fn forward(a: Arch, x: f32[.., a.n_embd]) -> f32[.., a.n_embd] {
     let fh   = x >> rmsnorm(a.ffn_norm);
     let gate = fh >> linear(a.ffn_gate);
     let up   = fh >> linear(a.ffn_up);

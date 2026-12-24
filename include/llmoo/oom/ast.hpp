@@ -19,6 +19,7 @@ using StmtPtr = std::shared_ptr<Stmt>;
 
 struct DimExpr {
     bool    is_wildcard = false; // `_` (auto-inferred from weight / upstream)
+    bool    is_ellipsis = false; // `..` (leading rank wildcard matching zero or more dims)
     ExprPtr expr;                // concrete or symbolic scalar expression
     ExprPtr default_expr;        // optional `_(default)` fallback for wildcard
     SourceSpan span;
@@ -150,6 +151,7 @@ struct ForwardParam {
     std::string                   name;
     SourceSpan                    name_span;
     bool                          is_arch = false;
+    SourceSpan                    arch_type_span;
     std::optional<TensorTypeNode> tensor_type;
     SourceSpan                    span;
 };

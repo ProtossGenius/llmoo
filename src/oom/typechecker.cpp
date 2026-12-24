@@ -85,6 +85,9 @@ std::string OomType::human_type_label() const {
         case Kind::Tensor: {
             const bool is_token = (dtype == DType::I32 || dtype == DType::I64);
             if (dims.empty()) return is_token ? "Token Tensor" : "Tensor";
+            if (dims.front().is_ellipsis) {
+                return is_token ? "N-D Token Tensor" : "N-D Tensor";
+            }
             return std::to_string(dims.size()) + (is_token ? "D Token Tensor" : "D Tensor");
         }
         case Kind::Tuple:          return "Tuple";
@@ -356,10 +359,28 @@ struct VarBinding {
     std::optional<std::string> const_str;
 };
 
+struct InheritedScalar {
+    OomType                    type;
+    std::string                sym_expr;
+    std::optional<int64_t>     const_int;
+    std::optional<double>      const_double;
+    std::optional<std::string> const_str;
+    bool                       is_from_parent_arch = false;
+};
+
 struct ImportedOpInfo {
     std::string                                  alias;
     std::string                                  path;
     std::string                                  disk_path;
+    std::string                                  target_path;
+    std::string                                  sub_base_dir;
+    std::string                                  resolved_id;
+    OomModule                                    sub_mod;
+    SourceSpan                                   forward_name_span;
+    bool                                         has_weights_or_caches = false;
+    std::vector<WeightMapEntry>                  mapping;
+    std::unordered_map<std::string, OomType>     cfg_keys;
+    std::unordered_set<std::string>              arch_dim_names;
     size_t                                       symbol_idx = 0;
     OomType                                      input_type;
     std::vector<std::pair<std::string, OomType>> extra_tensor_params;
@@ -369,14 +390,16 @@ struct ImportedOpInfo {
 
 class TypeChecker {
 public:
-    TypeChecker(const OomModule&         mod,
-                std::string              base_dir     = "",
-                std::vector<std::string> import_stack = {})
-        : mod_(mod), base_dir_(std::move(base_dir)), import_stack_(std::move(import_stack)) {}
+    TypeChecker(const OomModule&                                        mod,
+                std::string                                             base_dir          = "",
+                std::vector<std::string>                                import_stack      = {},
+                std::unordered_map<std::string, InheritedScalar>        inherited_scalars = {})
+        : mod_(mod),
+          base_dir_(std::move(base_dir)),
+          import_stack_(std::move(import_stack)),
+          inherited_scalars_(std::move(inherited_scalars)) {}
 
     TypeCheckResult run() {
-        check_imports();
-
         if (!mod_.arch_fn.present) {
             error({0, 0, 0, 0},
                   "Missing required 'fn arch(cfg: Config) -> Arch' definition",
@@ -392,9 +415,11 @@ public:
                   "define `fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] { ... }`");
         }
 
+        // Check `fn arch` BEFORE imports so parent `let` scalar bindings are available to imported submodules
         if (mod_.arch_fn.present) {
             check_arch_fn();
         }
+        check_imports();
         if (mod_.forward_fn.present) {
             check_forward_fn();
         }
@@ -439,8 +464,17 @@ private:
         return name == "dataset" || name == "optimizer" || name == "checkpoint" || name == "train_spec";
     }
 
+    std::unordered_map<std::string, InheritedScalar> effective_arch_scalars() const {
+        auto out = inherited_scalars_;
+        for (const auto& [k, v] : own_arch_scalars_) {
+            out[k] = v;
+        }
+        return out;
+    }
+
     void check_imports() {
         namespace fs = std::filesystem;
+        const auto parent_scalars = effective_arch_scalars();
         for (const auto& imp : mod_.imports) {
             if (imp.alias.empty() || !is_valid_oom_ident(imp.alias)) {
                 // Parser already emitted E013 if alias is invalid.
@@ -495,13 +529,13 @@ private:
             }
 
             std::string sub_base_dir = base_dir_;
-            if (!disk_path.empty()) {
+            if (!disk_path.empty() && disk_path.rfind("virtual://", 0) != 0) {
                 sub_base_dir = fs::path(strip_vfs_scheme(disk_path)).parent_path().string();
             }
             auto next_stack = import_stack_;
             next_stack.push_back(resolved_id);
 
-            TypeChecker sub_tc(sub_mod, sub_base_dir, std::move(next_stack));
+            TypeChecker sub_tc(sub_mod, sub_base_dir, next_stack, parent_scalars);
             TypeCheckResult sub_res = sub_tc.run();
             if (!sub_res.ok) {
                 std::string first_msg = "type error";
@@ -531,11 +565,31 @@ private:
             }
 
             ImportedOpInfo info;
-            info.alias       = imp.alias;
-            info.path        = imp.path;
-            info.disk_path   = disk_path;
-            info.input_type  = sub_res.forward_tensor_params[0].second;
-            info.return_type = sub_res.forward_return_type;
+            info.alias                 = imp.alias;
+            info.path                  = imp.path;
+            info.disk_path             = disk_path;
+            info.target_path           = !disk_path.empty() ? disk_path : resolved_id;
+            info.sub_base_dir          = sub_base_dir;
+            info.resolved_id           = resolved_id;
+            info.forward_name_span     = sub_mod.forward_fn.present ? sub_mod.forward_fn.name_span : SourceSpan{0, 0, 0, 0};
+            info.sub_mod               = std::move(sub_mod);
+            info.has_weights_or_caches = sub_res.has_weights_or_caches;
+            info.mapping               = imp.mapping;
+            info.cfg_keys              = sub_res.cfg_keys;
+            info.input_type            = sub_res.forward_tensor_params[0].second;
+            info.return_type           = sub_res.forward_return_type;
+            for (const auto& [mname, msym] : sub_res.arch_members) {
+                if (msym.type.kind == OomType::Kind::Int) {
+                    info.arch_dim_names.insert(mname);
+                }
+            }
+
+            if (sub_res.has_weights_or_caches) {
+                res_.has_weights_or_caches = true;
+            }
+            for (const auto& [ck, cty] : sub_res.cfg_keys) {
+                res_.cfg_keys.emplace(ck, cty);
+            }
 
             std::string arg_sig;
             std::vector<std::string> param_names;
@@ -547,7 +601,7 @@ private:
                 param_names.push_back(sub_res.forward_tensor_params[i].first);
             }
             if (!arg_sig.empty()) arg_sig += ", ";
-            arg_sig += "prefix?: Layer|string";
+            arg_sig += "prefix?: Layer|int|string";
             param_names.push_back("prefix?");
 
             info.doc.name      = imp.alias;
@@ -571,10 +625,10 @@ private:
                            info.doc.summary + "\n```oom\n" + info.doc.signature + "\n```", imp.alias_span};
             info.symbol_idx = add_symbol(sym);
             add_hover(imp.path_span, "```oom\n" + info.doc.signature + "\n```\n" + info.doc.summary);
-            if (!disk_path.empty()) {
-                res_.import_links.push_back({imp.path_span, disk_path});
+            if (!info.target_path.empty()) {
+                res_.import_links.push_back({imp.path_span, info.target_path, imp.path, {0, 0, 0, 0}});
                 if (imp.has_explicit_alias) {
-                    res_.import_links.push_back({imp.alias_span, disk_path});
+                    res_.import_links.push_back({imp.alias_span, info.target_path, imp.path, info.forward_name_span});
                 }
             }
             res_.imported_op_docs.push_back(info.doc);
@@ -740,6 +794,21 @@ private:
         return out;
     }
 
+    bool is_cfg_method_call(const ExprPtr& e, const char* method_name, std::string& out_key) {
+        if (!e || e->kind != Expr::Kind::Call || !e->lhs || e->lhs->kind != Expr::Kind::Member) {
+            return false;
+        }
+        if (e->lhs->str_val != method_name || e->args.empty()) return false;
+        const ExprPtr& obj = e->lhs->lhs;
+        if (!obj || obj->kind != Expr::Kind::Ident) return false;
+        auto* vb = lookup_var(obj->str_val);
+        if (!vb || vb->type.kind != OomType::Kind::Config) return false;
+        auto key_opt = try_const_str(e->args[0].value);
+        if (!key_opt.has_value() || key_opt->empty()) return false;
+        out_key = *key_opt;
+        return true;
+    }
+
     std::optional<double> try_const_double(const ExprPtr& e) {
         if (!e) return std::nullopt;
         if (e->kind == Expr::Kind::IntLit) return static_cast<double>(e->int_val);
@@ -752,6 +821,17 @@ private:
             if (auto* vb = lookup_var(e->str_val)) {
                 if (vb->const_double.has_value()) return vb->const_double;
                 if (vb->const_int.has_value()) return static_cast<double>(*vb->const_int);
+            }
+        }
+        std::string cfg_key;
+        if (is_cfg_method_call(e, "float", cfg_key)) {
+            if (auto it = inherited_scalars_.find(cfg_key); it != inherited_scalars_.end()) {
+                if (it->second.const_double.has_value()) return it->second.const_double;
+                if (it->second.const_int.has_value()) return static_cast<double>(*it->second.const_int);
+            }
+        } else if (is_cfg_method_call(e, "int", cfg_key)) {
+            if (auto it = inherited_scalars_.find(cfg_key); it != inherited_scalars_.end()) {
+                if (it->second.const_int.has_value()) return static_cast<double>(*it->second.const_int);
             }
         }
         return std::nullopt;
@@ -769,6 +849,12 @@ private:
                 if (vb->const_int.has_value()) return vb->const_int;
             }
         }
+        std::string cfg_key;
+        if (is_cfg_method_call(e, "int", cfg_key)) {
+            if (auto it = inherited_scalars_.find(cfg_key); it != inherited_scalars_.end()) {
+                if (it->second.const_int.has_value()) return it->second.const_int;
+            }
+        }
         return std::nullopt;
     }
 
@@ -778,6 +864,12 @@ private:
         if (e->kind == Expr::Kind::Ident) {
             if (auto* vb = lookup_var(e->str_val)) {
                 if (vb->const_str.has_value()) return vb->const_str;
+            }
+        }
+        std::string cfg_key;
+        if (is_cfg_method_call(e, "str", cfg_key)) {
+            if (auto it = inherited_scalars_.find(cfg_key); it != inherited_scalars_.end()) {
+                if (it->second.const_str.has_value()) return it->second.const_str;
             }
         }
         return std::nullopt;
@@ -797,6 +889,9 @@ private:
                 if (auto it = arch_const_ints_.find(e->str_val); it != arch_const_ints_.end()) {
                     if (out_const) *out_const = it->second;
                 }
+                if (auto oit = inherited_sym_overrides_.find(e->str_val); oit != inherited_sym_overrides_.end()) {
+                    return oit->second;
+                }
                 return e->str_val;
             }
             case Expr::Kind::Member: {
@@ -804,9 +899,27 @@ private:
                     if (auto it = arch_const_ints_.find(e->str_val); it != arch_const_ints_.end()) {
                         if (out_const) *out_const = it->second;
                     }
+                    if (auto oit = inherited_sym_overrides_.find(e->str_val); oit != inherited_sym_overrides_.end()) {
+                        return oit->second;
+                    }
                     return e->str_val;
                 }
                 return expr_to_sym(e->lhs) + "." + e->str_val;
+            }
+            case Expr::Kind::Call: {
+                std::string cfg_key;
+                if (is_cfg_method_call(e, "int", cfg_key)) {
+                    if (auto it = inherited_scalars_.find(cfg_key); it != inherited_scalars_.end()) {
+                        if (it->second.const_int.has_value()) {
+                            if (out_const) *out_const = it->second.const_int;
+                            return std::to_string(*it->second.const_int);
+                        }
+                        if (!it->second.sym_expr.empty() && it->second.sym_expr != "_") {
+                            return it->second.sym_expr;
+                        }
+                    }
+                }
+                return "_";
             }
             case Expr::Kind::Unary: {
                 std::optional<int64_t> sub_c;
@@ -854,6 +967,9 @@ private:
     }
 
     SymDim eval_dim_expr(const DimExpr& de, bool allow_free_dim_symbols) {
+        if (de.is_ellipsis) {
+            return SymDim::ellipsis();
+        }
         if (de.is_wildcard) {
             if (de.default_expr) {
                 (void)check_expr(de.default_expr);
@@ -874,11 +990,17 @@ private:
                           "use an integer constant, `cfg.int(...)`, or symbolic batch/seq dim like 'B' or 'L'");
                 }
                 if (vb->const_int.has_value()) return SymDim::constant(*vb->const_int);
+                if (auto oit = inherited_sym_overrides_.find(nm); oit != inherited_sym_overrides_.end()) {
+                    return SymDim::symbol(oit->second);
+                }
                 return SymDim::symbol(nm);
             }
             if (auto ait = res_.arch_members.find(nm); ait != res_.arch_members.end()) {
                 if (auto cit = arch_const_ints_.find(nm); cit != arch_const_ints_.end()) {
                     return SymDim::constant(cit->second);
+                }
+                if (auto oit = inherited_sym_overrides_.find(nm); oit != inherited_sym_overrides_.end()) {
+                    return SymDim::symbol(oit->second);
                 }
                 return SymDim::symbol(nm);
             }
@@ -964,12 +1086,56 @@ private:
         return false;
     }
 
+    static bool has_leading_ellipsis(const OomType& t) {
+        return t.kind == OomType::Kind::Tensor && !t.dims.empty() && t.dims.front().is_ellipsis;
+    }
+
     SymDim unify_dim(const SymDim& a, const SymDim& b) const {
         if (a.is_unknown) return b;
         if (b.is_unknown) return a;
         if (a.concrete.has_value()) return a;
         if (b.concrete.has_value()) return b;
         return a;
+    }
+
+    std::vector<SymDim> unify_tensor_dims(const OomType& a, const OomType& b) const {
+        const bool a_ell = has_leading_ellipsis(a);
+        const bool b_ell = has_leading_ellipsis(b);
+        if (!a_ell && !b_ell) {
+            std::vector<SymDim> unified;
+            const size_t n = std::min(a.dims.size(), b.dims.size());
+            unified.reserve(n);
+            for (size_t i = 0; i < n; ++i) {
+                unified.push_back(unify_dim(a.dims[i], b.dims[i]));
+            }
+            return unified;
+        }
+        if (a_ell && !b_ell) {
+            std::vector<SymDim> unified = b.dims;
+            const size_t tail = std::min(a.dims.size() - 1, b.dims.size());
+            for (size_t k = 0; k < tail; ++k) {
+                unified[b.dims.size() - tail + k] =
+                    unify_dim(a.dims[a.dims.size() - tail + k], b.dims[b.dims.size() - tail + k]);
+            }
+            return unified;
+        }
+        if (!a_ell && b_ell) {
+            std::vector<SymDim> unified = a.dims;
+            const size_t tail = std::min(b.dims.size() - 1, a.dims.size());
+            for (size_t k = 0; k < tail; ++k) {
+                unified[a.dims.size() - tail + k] =
+                    unify_dim(a.dims[a.dims.size() - tail + k], b.dims[b.dims.size() - tail + k]);
+            }
+            return unified;
+        }
+        // Both have leading `..`
+        std::vector<SymDim> unified = (a.dims.size() >= b.dims.size()) ? a.dims : b.dims;
+        const size_t tail = std::min(a.dims.size() - 1, b.dims.size() - 1);
+        for (size_t k = 0; k < tail; ++k) {
+            unified[unified.size() - tail + k] =
+                unify_dim(a.dims[a.dims.size() - tail + k], b.dims[b.dims.size() - tail + k]);
+        }
+        return unified;
     }
 
     bool tensors_compatible(const OomType& expected, const OomType& actual,
@@ -994,6 +1160,59 @@ private:
                   "align the tensor element dtype or update the type annotation to '" + oom_dtype_str(actual.dtype) + "'");
             return false;
         }
+
+        const bool exp_ell = has_leading_ellipsis(expected);
+        const bool act_ell = has_leading_ellipsis(actual);
+        if (exp_ell || act_ell) {
+            const size_t exp_tail = exp_ell ? (expected.dims.size() - 1) : expected.dims.size();
+            const size_t act_tail = act_ell ? (actual.dims.size() - 1) : actual.dims.size();
+            if (exp_ell && !act_ell && actual.dims.size() < exp_tail) {
+                error(sp,
+                      ctx + ": tensor rank mismatch (expected at least " + std::to_string(exp_tail) +
+                          "D matching " + expected.to_string() + ", got " + std::to_string(actual.dims.size()) +
+                          "D " + actual.to_string() + ")",
+                      "E031",
+                      "rank too small for " + expected.to_string(),
+                      "provide a tensor with at least " + std::to_string(exp_tail) + " trailing dimensions");
+                return false;
+            }
+            if (!exp_ell && act_ell && expected.dims.size() < act_tail) {
+                error(sp,
+                      ctx + ": tensor rank mismatch (expected " + std::to_string(expected.dims.size()) +
+                          "D " + expected.to_string() + ", got " + actual.to_string() + ")",
+                      "E031",
+                      "incompatible tensor rank",
+                      "align tensor ranks");
+                return false;
+            }
+            if (exp_ell && act_ell && act_tail < exp_tail) {
+                error(sp,
+                      ctx + ": tensor rank mismatch (expected " + expected.to_string() +
+                          ", got " + actual.to_string() + ")",
+                      "E031",
+                      "insufficient fixed trailing dims for " + expected.to_string(),
+                      "align trailing dimensions");
+                return false;
+            }
+            const size_t cmp_tail = std::min(exp_tail, act_tail);
+            for (size_t k = 0; k < cmp_tail; ++k) {
+                const size_t ei = expected.dims.size() - cmp_tail + k;
+                const size_t ai = actual.dims.size() - cmp_tail + k;
+                if (!sym_dims_compatible(expected.dims[ei], actual.dims[ai])) {
+                    error(sp,
+                          ctx + ": trailing dimension mismatch (expected " +
+                              expected.dims[ei].to_string() + ", got " + actual.dims[ai].to_string() +
+                              "; full types " + expected.to_string() + " vs " + actual.to_string() + ")",
+                          "E032",
+                          "dim is " + actual.dims[ai].to_string() + ", expected " + expected.dims[ei].to_string(),
+                          "project with `>> linear(...)` to match dimension " + expected.dims[ei].to_string() +
+                              " or update the weight / return shape");
+                    return false;
+                }
+            }
+            return true;
+        }
+
         if (expected.dims.size() != actual.dims.size()) {
             error(sp,
                   ctx + ": tensor rank mismatch (expected " + std::to_string(expected.dims.size()) +
@@ -1029,8 +1248,8 @@ private:
         in_arch_ = true;
         push_scope();
 
-        add_symbol({"arch", "", SymbolInfo::Kind::Function, OomType::scalar(OomType::Kind::Arch),
-                    "Architecture specification", mod_.arch_fn.name_span});
+        arch_fn_sym_idx_ = add_symbol({"arch", "", SymbolInfo::Kind::Function, OomType::scalar(OomType::Kind::Arch),
+                                       "Architecture specification", mod_.arch_fn.name_span});
 
         OomType cfg_ty = OomType::scalar(OomType::Kind::Config);
         size_t cfg_sym = add_symbol({mod_.arch_fn.cfg_param, "arch", SymbolInfo::Kind::Param, cfg_ty,
@@ -1058,6 +1277,9 @@ private:
                           sug.empty()
                               ? "declare the fallback weight in 'fn arch' (e.g. `weight token_embd(...): ...;`)"
                               : ("did you mean `fallback(" + sug + ")`?"));
+                } else if (auto sit = arch_member_sym_idx_.find(st->weight_decl.fallback_weight);
+                           sit != arch_member_sym_idx_.end()) {
+                    add_ref(st->weight_decl.fallback_span, sit->second);
                 }
             }
         }
@@ -1092,6 +1314,12 @@ private:
                         arch_const_ints_[st->name] = *cval;
                     } else if (!sym_str.empty() && sym_str != "_") {
                         arch_sym_aliases_[st->name] = sym_str;
+                        // If a `cfg.int("key", ...)` directly inherited a parent symbolic dim under a different name,
+                        // propagate that canonical symbol name so shape checks match the caller's arch symbol.
+                        std::string cfg_key;
+                        if (is_cfg_method_call(st->expr, "int", cfg_key) && sym_str != st->name) {
+                            inherited_sym_overrides_[st->name] = sym_str;
+                        }
                     }
                     if (expr_uses_dynamic_dim(st->expr)) {
                         arch_dynamic_dims_.insert(st->name);
@@ -1105,10 +1333,25 @@ private:
                 arch_member_sym_idx_[st->name] = sidx;
                 define_var(st->name, {val_ty, st->is_mut, sidx, sym_str, cval, cflt, cstr});
                 add_inlay(st->name_span, val_ty);
+
+                if (val_ty.kind == OomType::Kind::Int || val_ty.kind == OomType::Kind::Float ||
+                    val_ty.kind == OomType::Kind::Bool || val_ty.kind == OomType::Kind::String ||
+                    val_ty.kind == OomType::Kind::IntList || val_ty.kind == OomType::Kind::FloatList ||
+                    val_ty.kind == OomType::Kind::StrList) {
+                    InheritedScalar sc;
+                    sc.type                = val_ty;
+                    sc.sym_expr            = cval.has_value() ? std::to_string(*cval) : st->name;
+                    sc.const_int           = cval;
+                    sc.const_double        = cflt;
+                    sc.const_str           = cstr;
+                    sc.is_from_parent_arch = true;
+                    own_arch_scalars_[st->name] = std::move(sc);
+                }
                 break;
             }
             case Stmt::Kind::Weight: {
                 const auto& wd = st->weight_decl;
+                res_.has_weights_or_caches = true;
                 OomType tn_ty = check_expr(wd.tensor_name_expr);
                 if (tn_ty.kind != OomType::Kind::String && tn_ty.kind != OomType::Kind::Error) {
                     error(wd.tensor_name_expr->span,
@@ -1116,6 +1359,13 @@ private:
                           "E033",
                           "expected string tensor name",
                           "pass a quoted tensor name, e.g. `weight " + wd.name + "(\"fc1.weight\"): f32[...];`");
+                }
+                if (!wd.type.dims.empty() && wd.type.dims.front().is_ellipsis) {
+                    error(wd.type.dims.front().span,
+                          "Weight '" + wd.name + "' cannot use rank ellipsis '..'; weights must have fixed rank",
+                          "E014",
+                          "ellipsis not allowed in weight shape",
+                          "specify explicit weight dimensions, e.g. `f32[n_embd, n_ff]`");
                 }
                 check_trainable_weight_dtype(wd);
                 OomType wt;
@@ -1136,6 +1386,7 @@ private:
             }
             case Stmt::Kind::Prefix: {
                 const auto& pd = st->prefix_decl;
+                res_.has_weights_or_caches = true;
                 OomType pt = check_expr(pd.prefix_expr);
                 if (pt.kind != OomType::Kind::String && pt.kind != OomType::Kind::Error) {
                     error(pd.prefix_expr->span,
@@ -1155,6 +1406,7 @@ private:
             }
             case Stmt::Kind::Cache: {
                 const auto& cd = st->cache_decl;
+                res_.has_weights_or_caches = true;
                 OomType lt = check_expr(cd.len_expr);
                 if (lt.kind != OomType::Kind::Int && lt.kind != OomType::Kind::Error) {
                     error(cd.len_expr->span,
@@ -1214,6 +1466,9 @@ private:
 
                 auto& members = res_.layer_members[ld.name];
                 auto& midx_map = layer_member_sym_idx_[ld.name];
+                if (!ld.weights.empty() || !ld.prefixes.empty()) {
+                    res_.has_weights_or_caches = true;
+                }
                 for (const auto& wd : ld.weights) {
                     OomType tn_ty = check_expr(wd.tensor_name_expr);
                     if (tn_ty.kind != OomType::Kind::String && tn_ty.kind != OomType::Kind::Error) {
@@ -1222,6 +1477,13 @@ private:
                               "E033",
                               "expected string tensor name",
                               "use a quoted suffix like `\"attn_q.weight\"`");
+                    }
+                    if (!wd.type.dims.empty() && wd.type.dims.front().is_ellipsis) {
+                        error(wd.type.dims.front().span,
+                              "Layer weight '" + wd.name + "' cannot use rank ellipsis '..'; weights must have fixed rank",
+                              "E014",
+                              "ellipsis not allowed in weight shape",
+                              "specify explicit weight dimensions, e.g. `f32[n_embd, q_dim]`");
                     }
                     check_trainable_weight_dtype(wd);
                     OomType wt;
@@ -1289,6 +1551,9 @@ private:
                 size_t sidx = add_symbol({p.name, "forward", SymbolInfo::Kind::Param, at,
                                           "Architecture instance", p.name_span});
                 define_var(p.name, {at, false, sidx, "", std::nullopt, std::nullopt, std::nullopt});
+                if (arch_fn_sym_idx_.has_value() && p.arch_type_span.end_col > p.arch_type_span.col) {
+                    add_ref(p.arch_type_span, *arch_fn_sym_idx_);
+                }
             } else if (p.tensor_type.has_value()) {
                 has_tensor_input = true;
                 OomType tt = OomType::tensor(p.tensor_type->dtype,
@@ -1382,6 +1647,9 @@ private:
                 size_t sidx = add_symbol({p.name, "train", SymbolInfo::Kind::Param, at,
                                           "Architecture instance", p.name_span});
                 define_var(p.name, {at, false, sidx, "", std::nullopt, std::nullopt, std::nullopt});
+                if (arch_fn_sym_idx_.has_value() && p.type_span.end_col > p.type_span.col) {
+                    add_ref(p.type_span, *arch_fn_sym_idx_);
+                }
             } else if (p.is_config) {
                 if (seen_cfg) {
                     error(p.span,
@@ -1585,9 +1853,11 @@ private:
                 size_t sidx = add_symbol({st->name, container, SymbolInfo::Kind::LoopVar, lt, "layer loop index", st->name_span});
                 define_var(st->name, {lt, false, sidx, st->name, std::nullopt, std::nullopt, std::nullopt});
                 arch_dynamic_dims_.insert(st->name);
+                active_loop_vars_.push_back(st->name);
                 for (const auto& sub : st->body) {
                     check_fwd_stmt(sub, container);
                 }
+                active_loop_vars_.pop_back();
                 pop_scope();
                 break;
             }
@@ -1870,7 +2140,7 @@ private:
                 if (tt.kind == OomType::Kind::Error) return ft;
                 if (ft.kind == OomType::Kind::Error) return tt;
                 if (tt.kind == OomType::Kind::Tensor && ft.kind == OomType::Kind::Tensor) {
-                    if (tt.dims.size() != ft.dims.size()) {
+                    if (!has_leading_ellipsis(tt) && !has_leading_ellipsis(ft) && tt.dims.size() != ft.dims.size()) {
                         error(e->span,
                               "Ternary branch tensor rank mismatch: " + tt.to_string() + " vs " + ft.to_string(),
                               "E031",
@@ -1878,11 +2148,7 @@ private:
                               "ensure both branches of `? :` produce tensors with the same rank");
                         return tt;
                     }
-                    std::vector<SymDim> unified;
-                    for (size_t i = 0; i < tt.dims.size(); ++i) {
-                        unified.push_back(unify_dim(tt.dims[i], ft.dims[i]));
-                    }
-                    return OomType::tensor(tt.dtype, std::move(unified));
+                    return OomType::tensor(tt.dtype, unify_tensor_dims(tt, ft));
                 }
                 if ((tt.kind == OomType::Kind::Int && ft.kind == OomType::Kind::Float) ||
                     (tt.kind == OomType::Kind::Float && ft.kind == OomType::Kind::Int)) {
@@ -2383,12 +2649,21 @@ private:
             for (const auto& a : call->args) (void)check_expr(a.value);
 
             if (obj.kind == OomType::Kind::Config) {
-                if (m == "int")      return OomType::scalar(OomType::Kind::Int);
-                if (m == "float")    return OomType::scalar(OomType::Kind::Float);
-                if (m == "bool")     return OomType::scalar(OomType::Kind::Bool);
-                if (m == "str")      return OomType::scalar(OomType::Kind::String);
-                if (m == "int_list") return OomType::scalar(OomType::Kind::IntList);
-                if (m == "str_list") return OomType::scalar(OomType::Kind::StrList);
+                auto record_cfg_key = [&](OomType::Kind k) -> OomType {
+                    OomType rt = OomType::scalar(k);
+                    if (!call->args.empty()) {
+                        if (auto key_s = try_const_str(call->args[0].value); key_s.has_value() && !key_s->empty()) {
+                            res_.cfg_keys.emplace(*key_s, rt);
+                        }
+                    }
+                    return rt;
+                };
+                if (m == "int")      return record_cfg_key(OomType::Kind::Int);
+                if (m == "float")    return record_cfg_key(OomType::Kind::Float);
+                if (m == "bool")     return record_cfg_key(OomType::Kind::Bool);
+                if (m == "str")      return record_cfg_key(OomType::Kind::String);
+                if (m == "int_list") return record_cfg_key(OomType::Kind::IntList);
+                if (m == "str_list") return record_cfg_key(OomType::Kind::StrList);
                 if (m == "has")      return OomType::scalar(OomType::Kind::Bool);
                 std::string sug = suggest_closest(m, {"int", "float", "bool", "str", "int_list", "str_list", "has"});
                 error(call->span,
@@ -2655,7 +2930,8 @@ private:
                       "llmoo linear weights use [in_features, out_features] layout");
                 return OomType::scalar(OomType::Kind::Error);
             }
-            if (!in_ty.dims.empty() && !sym_dims_compatible(in_ty.dims.back(), wt->dims[0])) {
+            if (!in_ty.dims.empty() && !in_ty.dims.back().is_ellipsis &&
+                !sym_dims_compatible(in_ty.dims.back(), wt->dims[0])) {
                 error(call->span,
                       "linear() input feature dim mismatch: input has " + in_ty.dims.back().to_string() +
                           ", but weight '" + wt->ref_name + "' expects " + wt->dims[0].to_string(),
@@ -2681,7 +2957,10 @@ private:
                 }
             }
             std::vector<SymDim> out_dims = in_ty.dims;
-            if (!out_dims.empty()) out_dims.back() = wt->dims[1];
+            if (!out_dims.empty()) {
+                if (out_dims.back().is_ellipsis) out_dims.push_back(wt->dims[1]);
+                else out_dims.back() = wt->dims[1];
+            }
             return OomType::tensor(compute_float_dt(in_ty.dtype), std::move(out_dims));
         }
 
@@ -2796,7 +3075,8 @@ private:
                       "example: `q >> " + op + "(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim)`");
                 return OomType::scalar(OomType::Kind::Error);
             }
-            if (kt->dims.size() != in_ty.dims.size() || vt->dims.size() != in_ty.dims.size()) {
+            if (!has_leading_ellipsis(in_ty) && !has_leading_ellipsis(*kt) && !has_leading_ellipsis(*vt) &&
+                (kt->dims.size() != in_ty.dims.size() || vt->dims.size() != in_ty.dims.size())) {
                 error(call->span,
                       op + "(k, v) Q/K/V tensor ranks must match (Q is " + std::to_string(in_ty.dims.size()) +
                           "D, K is " + std::to_string(kt->dims.size()) + "D, V is " + std::to_string(vt->dims.size()) + "D)",
@@ -2837,11 +3117,7 @@ private:
                 return OomType::scalar(OomType::Kind::Error);
             }
             tensors_compatible(in_ty, *ot, call->span, op + "()");
-            std::vector<SymDim> unified;
-            for (size_t i = 0; i < std::min(in_ty.dims.size(), ot->dims.size()); ++i) {
-                unified.push_back(unify_dim(in_ty.dims[i], ot->dims[i]));
-            }
-            return OomType::tensor(in_ty.dtype, std::move(unified));
+            return OomType::tensor(in_ty.dtype, unify_tensor_dims(in_ty, *ot));
         }
 
         if (op == "relu" || op == "gelu" || op == "silu" || op == "sigmoid" || op == "logit_softcap" || op == "l2_norm") {
@@ -2976,14 +3252,18 @@ private:
         }
 
         if (op == "mean_pool") {
-            if (in_ty.dims.size() < 2) {
+            if (!has_leading_ellipsis(in_ty) && in_ty.dims.size() < 2) {
                 error(call->span,
                       "mean_pool() requires at least a 2D tensor [.., L, D], got " + in_ty.to_string(),
                       "E031", "rank must be >= 2", "apply `mean_pool()` to a sequence tensor [B, L, D]");
                 return OomType::scalar(OomType::Kind::Error);
             }
             std::vector<SymDim> out_dims = in_ty.dims;
-            out_dims.erase(out_dims.end() - 2);
+            if (has_leading_ellipsis(in_ty)) {
+                if (out_dims.size() >= 3) out_dims.erase(out_dims.end() - 2);
+            } else {
+                out_dims.erase(out_dims.end() - 2);
+            }
             return OomType::tensor(in_ty.dtype, std::move(out_dims));
         }
 
@@ -3057,72 +3337,34 @@ private:
             const auto& info = iit->second;
             if (call->lhs) {
                 add_ref(call->lhs->span, info.symbol_idx);
-                add_hover(call->lhs->span, "```oom\n" + info.doc.signature + "\n```\n" + info.doc.summary);
-            }
-
-            const OomType& sub_in = info.input_type;
-            if (in_ty.dtype != sub_in.dtype && sub_in.dtype != DType::UNKNOWN && in_ty.dtype != DType::UNKNOWN) {
-                error(call->span,
-                      "Imported operator '" + op + "' expects input dtype " +
-                          oom_dtype_str(sub_in.dtype) + ", got " + oom_dtype_str(in_ty.dtype),
-                      "E030", "input dtype mismatch",
-                      "check the first tensor parameter of '" + info.path + "'");
-            }
-            if (in_ty.dims.size() != sub_in.dims.size()) {
-                error(call->span,
-                      "Imported operator '" + op + "' expects " +
-                          std::to_string(sub_in.dims.size()) + "D input (" + sub_in.to_string() +
-                          "), got " + std::to_string(in_ty.dims.size()) + "D (" + in_ty.to_string() + ")",
-                      "E031", "input rank mismatch",
-                      "match the input tensor rank expected by '" + info.path + "'");
-            }
-
-            std::unordered_map<std::string, SymDim> dim_subst;
-            const size_t min_rank = std::min(in_ty.dims.size(), sub_in.dims.size());
-            for (size_t d = 0; d < min_rank; ++d) {
-                const SymDim& exp_d = sub_in.dims[d];
-                const SymDim& act_d = in_ty.dims[d];
-                if (exp_d.is_unknown) continue;
-                if (exp_d.concrete.has_value()) {
-                    if (!sym_dims_compatible(exp_d, act_d)) {
-                        error(call->span,
-                              "Imported operator '" + op + "' input dim " + std::to_string(d) +
-                                  " mismatch: expected " + exp_d.to_string() + ", got " + act_d.to_string(),
-                              "E032", "input dim mismatch",
-                              "ensure dim " + std::to_string(d) + " matches " + exp_d.to_string());
-                    }
-                } else if (!exp_d.expr_str.empty()) {
-                    auto sit = dim_subst.find(exp_d.expr_str);
-                    if (sit == dim_subst.end()) {
-                        dim_subst[exp_d.expr_str] = act_d;
-                    } else if (!sym_dims_compatible(sit->second, act_d)) {
-                        error(call->span,
-                              "Imported operator '" + op + "' symbolic dim '" + exp_d.expr_str +
-                                  "' mismatch: " + sit->second.to_string() + " vs " + act_d.to_string(),
-                              "E032", "symbolic dim mismatch",
-                              "ensure repeated symbolic dimensions agree");
-                    }
+                if (!info.target_path.empty()) {
+                    res_.import_links.push_back({call->lhs->span, info.target_path, info.path, info.forward_name_span});
                 }
             }
 
+            // 1. Classify call arguments: prefix/layer, extra tensor args, and call-site scalar config overrides
             std::vector<OomType> extra_tensor_args;
+            std::unordered_map<std::string, OomType> named_tensor_args;
+            std::unordered_map<std::string, InheritedScalar> call_scalar_overrides;
             bool saw_prefix = false;
+
             for (size_t i = 0; i < call->args.size(); ++i) {
                 const auto& a   = call->args[i];
                 const auto& aty = arg_tys[i];
                 if (a.name == "prefix" || a.name == "layer") {
                     saw_prefix = true;
                     if (aty.kind != OomType::Kind::String && aty.kind != OomType::Kind::Prefix &&
-                        aty.kind != OomType::Kind::LayerRef && aty.kind != OomType::Kind::Error) {
+                        aty.kind != OomType::Kind::LayerRef && aty.kind != OomType::Kind::Int &&
+                        aty.kind != OomType::Kind::Error) {
                         error(a.value->span,
                               "Imported operator '" + op + "' " + a.name +
-                                  "= argument must be a layer, prefix, or string, got " + aty.to_string(),
+                                  "= argument must be a layer, layer index (int), prefix, or string, got " + aty.to_string(),
                               "E033", "invalid prefix argument",
-                              "pass a layer reference like `b` or a string prefix like `\"blk.0.\"`");
+                              "pass a layer reference like `b`, a loop index `l`, or a string prefix like `\"blk.0.\"`");
                     }
                 } else if (a.name.empty() && !saw_prefix &&
                            (aty.kind == OomType::Kind::LayerRef || aty.kind == OomType::Kind::Prefix ||
-                            aty.kind == OomType::Kind::String)) {
+                            aty.kind == OomType::Kind::String || aty.kind == OomType::Kind::Int)) {
                     saw_prefix = true;
                 } else if (a.name.empty()) {
                     extra_tensor_args.push_back(aty);
@@ -3133,6 +3375,7 @@ private:
                         pnames.push_back(pname);
                         if (pname == a.name) {
                             matched_param = true;
+                            named_tensor_args[pname] = aty;
                             if (aty.kind != OomType::Kind::Tensor && aty.kind != OomType::Kind::Error) {
                                 error(a.value->span,
                                       "Imported operator '" + op + "' parameter '" + pname +
@@ -3140,6 +3383,41 @@ private:
                                       "E033", "expected tensor", "pass a tensor of type " + pty.to_string());
                             }
                             break;
+                        }
+                    }
+                    if (!matched_param) {
+                        for (const auto& [ckey, cty] : info.cfg_keys) {
+                            pnames.push_back(ckey);
+                        }
+                        auto ckit = info.cfg_keys.find(a.name);
+                        if (ckit != info.cfg_keys.end()) {
+                            matched_param = true;
+                            const OomType& exp_cty = ckit->second;
+                            const bool compat =
+                                (aty.kind == OomType::Kind::Error || aty.kind == OomType::Kind::Unknown ||
+                                 aty.kind == exp_cty.kind ||
+                                 (exp_cty.kind == OomType::Kind::Float && aty.kind == OomType::Kind::Int));
+                            if (!compat) {
+                                error(a.value->span,
+                                      "Imported operator '" + op + "' config override '" + a.name +
+                                          "' expects " + exp_cty.to_string() + ", got " + aty.to_string(),
+                                      "E033", "config override type mismatch",
+                                      "pass a value of type " + exp_cty.to_string() + " for '" + a.name + "='");
+                            } else {
+                                InheritedScalar ov;
+                                ov.type = exp_cty;
+                                if (exp_cty.kind == OomType::Kind::Int) {
+                                    std::optional<int64_t> cv;
+                                    std::string sym = expr_to_sym(a.value, &cv);
+                                    ov.const_int = cv;
+                                    ov.sym_expr  = cv.has_value() ? std::to_string(*cv) : sym;
+                                } else if (exp_cty.kind == OomType::Kind::Float) {
+                                    ov.const_double = try_const_double(a.value);
+                                } else if (exp_cty.kind == OomType::Kind::String) {
+                                    ov.const_str = try_const_str(a.value);
+                                }
+                                call_scalar_overrides[a.name] = std::move(ov);
+                            }
                         }
                     }
                     if (!matched_param) {
@@ -3152,35 +3430,230 @@ private:
                     }
                 }
             }
-            if (extra_tensor_args.size() > info.extra_tensor_params.size()) {
-                error(call->span,
-                      "Too many positional tensor arguments for imported operator '" + op +
-                          "' (expected " + std::to_string(info.extra_tensor_params.size()) +
-                          ", got " + std::to_string(extra_tensor_args.size()) + ")",
-                      "E035", "too many arguments",
-                      "remove extra positional arguments");
-            } else {
-                for (size_t i = 0; i < extra_tensor_args.size(); ++i) {
-                    const auto& act = extra_tensor_args[i];
-                    const auto& exp = info.extra_tensor_params[i].second;
-                    if (act.kind != OomType::Kind::Tensor && act.kind != OomType::Kind::Error) {
-                        error(call->span,
-                              "Imported operator '" + op + "' argument " + std::to_string(i + 1) +
-                                  " expects tensor " + exp.to_string() + ", got " + act.to_string(),
-                              "E033", "expected tensor", "pass a tensor matching " + exp.to_string());
-                    } else if (act.kind == OomType::Kind::Tensor && act.dims.size() != exp.dims.size()) {
-                        error(call->span,
-                              "Imported operator '" + op + "' argument " + std::to_string(i + 1) +
-                                  " rank mismatch: expected " + exp.to_string() + ", got " + act.to_string(),
-                              "E031", "argument rank mismatch", "pass a " + std::to_string(exp.dims.size()) + "D tensor");
+
+            // 2. W002: warn on accidental weight/cache sharing inside a `for` loop
+            if (!active_loop_vars_.empty() && info.has_weights_or_caches && !saw_prefix) {
+                bool mapping_has_loop_placeholder = false;
+                for (const auto& m : info.mapping) {
+                    if (m.to.find("{l}") != std::string::npos) {
+                        mapping_has_loop_placeholder = true;
+                        break;
+                    }
+                    for (const auto& lv : active_loop_vars_) {
+                        if (m.to.find("{" + lv + "}") != std::string::npos) {
+                            mapping_has_loop_placeholder = true;
+                            break;
+                        }
+                    }
+                    if (mapping_has_loop_placeholder) break;
+                }
+                if (!mapping_has_loop_placeholder) {
+                    const std::string& inner_var = active_loop_vars_.back();
+                    warn(call->span,
+                         "Imported operator '" + op + "' declares weights/caches and is called inside 'for " +
+                             inner_var + " in ...' with no layer/prefix argument and no '{" + inner_var +
+                             "}'/'{l}' placeholder in mapping; all loop iterations will share the same weights",
+                         "W002",
+                         "loop iterations share identical weights/caches",
+                         "pass a layer index/prefix argument (e.g. `>> " + op + "(" + inner_var +
+                             ")` or `>> " + op + "(b)`) or include `{" + inner_var + "}` in the import's `mapping { ... }`");
+                }
+            }
+
+            // 3. Instantiate submodule signature with call-site scalar overrides (priority 1 > parent arch > cfg > default)
+            OomType                                      eff_sub_in    = info.input_type;
+            OomType                                      eff_sub_ret   = info.return_type;
+            std::vector<std::pair<std::string, OomType>> eff_extra_pts = info.extra_tensor_params;
+            if (!call_scalar_overrides.empty()) {
+                auto merged_scalars = effective_arch_scalars();
+                for (const auto& [k, v] : call_scalar_overrides) {
+                    merged_scalars[k] = v;
+                }
+                auto next_stack = import_stack_;
+                next_stack.push_back(info.resolved_id);
+                TypeChecker inst_tc(info.sub_mod, info.sub_base_dir, std::move(next_stack), std::move(merged_scalars));
+                TypeCheckResult inst_res = inst_tc.run();
+                if (!inst_res.ok) {
+                    std::string first_msg = "type error with call-site overrides";
+                    for (const auto& d : inst_res.diagnostics) {
+                        if (d.severity == Diagnostic::Severity::Error) {
+                            first_msg = d.message;
+                            break;
+                        }
+                    }
+                    error(call->span,
+                          "Imported operator '" + op + "' failed type checking with call-site overrides: " + first_msg,
+                          "E023", "override type error",
+                          "verify the scalar override values match '" + info.path + "'");
+                } else if (!inst_res.forward_tensor_params.empty() &&
+                           inst_res.forward_return_type.kind == OomType::Kind::Tensor) {
+                    eff_sub_in  = inst_res.forward_tensor_params[0].second;
+                    eff_sub_ret = inst_res.forward_return_type;
+                    eff_extra_pts.clear();
+                    for (size_t k = 1; k < inst_res.forward_tensor_params.size(); ++k) {
+                        eff_extra_pts.push_back(inst_res.forward_tensor_params[k]);
                     }
                 }
             }
 
+            // 4. Match caller tensor against `eff_sub_in` (supporting leading-rank ellipsis `..`)
+            if (in_ty.dtype != eff_sub_in.dtype && eff_sub_in.dtype != DType::UNKNOWN && in_ty.dtype != DType::UNKNOWN) {
+                error(call->span,
+                      "Imported operator '" + op + "' expects input dtype " +
+                          oom_dtype_str(eff_sub_in.dtype) + ", got " + oom_dtype_str(in_ty.dtype),
+                      "E030", "input dtype mismatch",
+                      "check the first tensor parameter of '" + info.path + "'");
+            }
+
+            const bool sub_in_ell = has_leading_ellipsis(eff_sub_in);
+            const bool act_in_ell = has_leading_ellipsis(in_ty);
+            std::vector<SymDim> captured_leading_dims;
+            std::unordered_map<std::string, SymDim> dim_subst;
+
+            auto match_dim_pair = [&](const SymDim& exp_d, const SymDim& act_d, size_t dim_label_idx) {
+                if (exp_d.is_unknown || exp_d.is_ellipsis || act_d.is_ellipsis) return;
+                if (exp_d.concrete.has_value()) {
+                    if (!sym_dims_compatible(exp_d, act_d)) {
+                        error(call->span,
+                              "Imported operator '" + op + "' input dim " + std::to_string(dim_label_idx) +
+                                  " mismatch: expected " + exp_d.to_string() + ", got " + act_d.to_string(),
+                              "E032", "input dim mismatch",
+                              "ensure dim " + std::to_string(dim_label_idx) + " matches " + exp_d.to_string());
+                    }
+                } else if (!exp_d.expr_str.empty()) {
+                    const bool shared_parent_arch_dim =
+                        (res_.arch_members.count(exp_d.expr_str) > 0 &&
+                         (info.arch_dim_names.count(exp_d.expr_str) > 0 || !call_scalar_overrides.empty()));
+                    if (shared_parent_arch_dim) {
+                        if (!sym_dims_compatible(exp_d, act_d)) {
+                            error(call->span,
+                                  "Imported operator '" + op + "' input dim " + std::to_string(dim_label_idx) +
+                                      " mismatch: expected " + exp_d.to_string() + ", got " + act_d.to_string(),
+                                  "E032", "input dim mismatch",
+                                  "ensure dim " + std::to_string(dim_label_idx) + " matches " + exp_d.to_string());
+                        }
+                        dim_subst[exp_d.expr_str] = act_d;
+                    } else {
+                        auto sit = dim_subst.find(exp_d.expr_str);
+                        if (sit == dim_subst.end()) {
+                            dim_subst[exp_d.expr_str] = act_d;
+                        } else if (!sym_dims_compatible(sit->second, act_d)) {
+                            error(call->span,
+                                  "Imported operator '" + op + "' symbolic dim '" + exp_d.expr_str +
+                                      "' mismatch: " + sit->second.to_string() + " vs " + act_d.to_string(),
+                                  "E032", "symbolic dim mismatch",
+                                  "ensure repeated symbolic dimensions agree");
+                        }
+                    }
+                }
+            };
+
+            if (sub_in_ell) {
+                const size_t tail_len = eff_sub_in.dims.size() - 1;
+                const size_t act_fixed = act_in_ell ? (in_ty.dims.size() - 1) : in_ty.dims.size();
+                if (act_fixed < tail_len) {
+                    error(call->span,
+                          "Imported operator '" + op + "' expects at least " +
+                              std::to_string(tail_len) + "D input (" + eff_sub_in.to_string() +
+                              "), got " + std::to_string(act_fixed) + "D (" + in_ty.to_string() + ")",
+                          "E031", "input rank mismatch",
+                          "match the trailing dimensions expected by '" + info.path + "'");
+                } else {
+                    const size_t lead_len = in_ty.dims.size() - tail_len;
+                    captured_leading_dims.assign(in_ty.dims.begin(), in_ty.dims.begin() + static_cast<ptrdiff_t>(lead_len));
+                    for (size_t k = 0; k < tail_len; ++k) {
+                        match_dim_pair(eff_sub_in.dims[1 + k], in_ty.dims[lead_len + k], lead_len + k);
+                    }
+                }
+            } else if (act_in_ell) {
+                const size_t act_tail = in_ty.dims.size() - 1;
+                if (act_tail > eff_sub_in.dims.size()) {
+                    error(call->span,
+                          "Imported operator '" + op + "' expects " +
+                              std::to_string(eff_sub_in.dims.size()) + "D input (" + eff_sub_in.to_string() +
+                              "), got " + in_ty.to_string(),
+                          "E031", "input rank mismatch",
+                          "match the input tensor rank expected by '" + info.path + "'");
+                } else {
+                    for (size_t k = 0; k < act_tail; ++k) {
+                        const size_t ei = eff_sub_in.dims.size() - act_tail + k;
+                        match_dim_pair(eff_sub_in.dims[ei], in_ty.dims[1 + k], ei);
+                    }
+                }
+            } else {
+                if (in_ty.dims.size() != eff_sub_in.dims.size()) {
+                    error(call->span,
+                          "Imported operator '" + op + "' expects " +
+                              std::to_string(eff_sub_in.dims.size()) + "D input (" + eff_sub_in.to_string() +
+                              "), got " + std::to_string(in_ty.dims.size()) + "D (" + in_ty.to_string() + ")",
+                          "E031", "input rank mismatch",
+                          "match the input tensor rank expected by '" + info.path + "'");
+                }
+                const size_t min_rank = std::min(in_ty.dims.size(), eff_sub_in.dims.size());
+                for (size_t d = 0; d < min_rank; ++d) {
+                    match_dim_pair(eff_sub_in.dims[d], in_ty.dims[d], d);
+                }
+            }
+
+            // 5. Validate extra tensor arguments (positional + named)
+            if (extra_tensor_args.size() > eff_extra_pts.size()) {
+                error(call->span,
+                      "Too many positional tensor arguments for imported operator '" + op +
+                          "' (expected " + std::to_string(eff_extra_pts.size()) +
+                          ", got " + std::to_string(extra_tensor_args.size()) + ")",
+                      "E035", "too many arguments",
+                      "remove extra positional arguments");
+            } else {
+                auto check_extra_tensor = [&](const OomType& act, const OomType& exp, const std::string& label) {
+                    if (act.kind != OomType::Kind::Tensor && act.kind != OomType::Kind::Error) {
+                        error(call->span,
+                              "Imported operator '" + op + "' " + label +
+                                  " expects tensor " + exp.to_string() + ", got " + act.to_string(),
+                              "E033", "expected tensor", "pass a tensor matching " + exp.to_string());
+                    } else if (act.kind == OomType::Kind::Tensor) {
+                        const bool exp_ell = has_leading_ellipsis(exp);
+                        const bool act_ell = has_leading_ellipsis(act);
+                        if (!exp_ell && !act_ell && act.dims.size() != exp.dims.size()) {
+                            error(call->span,
+                                  "Imported operator '" + op + "' " + label +
+                                      " rank mismatch: expected " + exp.to_string() + ", got " + act.to_string(),
+                                  "E031", "argument rank mismatch", "pass a " + std::to_string(exp.dims.size()) + "D tensor");
+                        } else if (exp_ell && !act_ell && act.dims.size() < exp.dims.size() - 1) {
+                            error(call->span,
+                                  "Imported operator '" + op + "' " + label +
+                                      " rank mismatch: expected " + exp.to_string() + ", got " + act.to_string(),
+                                  "E031", "argument rank mismatch",
+                                  "pass a tensor with at least " + std::to_string(exp.dims.size() - 1) + " dimensions");
+                        }
+                    }
+                };
+                for (size_t i = 0; i < extra_tensor_args.size(); ++i) {
+                    check_extra_tensor(extra_tensor_args[i], eff_extra_pts[i].second,
+                                       "argument " + std::to_string(i + 1));
+                }
+                for (const auto& [pname, pty] : eff_extra_pts) {
+                    auto nit = named_tensor_args.find(pname);
+                    if (nit != named_tensor_args.end()) {
+                        check_extra_tensor(nit->second, pty, "parameter '" + pname + "'");
+                    }
+                }
+            }
+
+            // 6. Reconstruct concrete output tensor type (expanding leading `..` with captured leading dims!)
             std::vector<SymDim> out_dims;
-            out_dims.reserve(info.return_type.dims.size());
-            for (const auto& od : info.return_type.dims) {
-                if (od.is_unknown || od.concrete.has_value()) {
+            const bool sub_ret_ell = has_leading_ellipsis(eff_sub_ret);
+            size_t ret_start = 0;
+            if (sub_ret_ell) {
+                ret_start = 1;
+                if (sub_in_ell) {
+                    out_dims.insert(out_dims.end(), captured_leading_dims.begin(), captured_leading_dims.end());
+                } else {
+                    out_dims.push_back(SymDim::ellipsis());
+                }
+            }
+            for (size_t k = ret_start; k < eff_sub_ret.dims.size(); ++k) {
+                const auto& od = eff_sub_ret.dims[k];
+                if (od.is_unknown || od.concrete.has_value() || od.is_ellipsis) {
                     out_dims.push_back(od);
                 } else if (auto sit = dim_subst.find(od.expr_str); sit != dim_subst.end()) {
                     out_dims.push_back(sit->second);
@@ -3190,7 +3663,16 @@ private:
                     out_dims.push_back(SymDim::unknown());
                 }
             }
-            return OomType::tensor(info.return_type.dtype, std::move(out_dims));
+            OomType resolved_out = OomType::tensor(eff_sub_ret.dtype, std::move(out_dims));
+            if (call->lhs) {
+                std::string hover_md = "```oom\n" + info.doc.signature + "\n```\n" + info.doc.summary;
+                if (sub_in_ell || sub_ret_ell || !call_scalar_overrides.empty()) {
+                    hover_md += "\n\nResolved: `" + in_ty.to_string() + " >> " + op + "(...) -> " +
+                                resolved_out.to_string() + "`";
+                }
+                add_hover(call->lhs->span, hover_md);
+            }
+            return resolved_out;
         }
 
         std::vector<std::string> op_cands;
@@ -3212,6 +3694,9 @@ private:
     const OomModule&                                                         mod_;
     std::string                                                              base_dir_;
     std::vector<std::string>                                                 import_stack_;
+    std::unordered_map<std::string, InheritedScalar>                         inherited_scalars_;
+    std::unordered_map<std::string, InheritedScalar>                         own_arch_scalars_;
+    std::unordered_map<std::string, std::string>                             inherited_sym_overrides_;
     std::unordered_map<std::string, ImportedOpInfo>                          imported_ops_;
     TypeCheckResult                                                          res_;
     std::vector<std::unordered_map<std::string, VarBinding>>                 scopes_;
@@ -3221,6 +3706,8 @@ private:
     std::unordered_map<std::string, std::string>                             arch_sym_aliases_;
     std::unordered_set<std::string>                                          arch_dynamic_dims_;
     std::unordered_set<std::string>                                          free_dim_symbols_;
+    std::vector<std::string>                                                 active_loop_vars_;
+    std::optional<size_t>                                                    arch_fn_sym_idx_;
     std::string                                                              arch_param_name_ = "a";
     OomType                                                                  expected_return_type_;
     bool                                                                     in_arch_         = false;

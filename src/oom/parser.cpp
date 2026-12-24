@@ -412,8 +412,9 @@ private:
                            "annotate every 'fn forward' parameter with ': Arch' or ': dtype[dims...]'");
                     if (check(TokenKind::Ident) && peek().text == "Arch") {
                         Token at = advance();
-                        fp.is_arch = true;
-                        fp.span    = merge_span(pn.span, at.span);
+                        fp.is_arch        = true;
+                        fp.arch_type_span = at.span;
+                        fp.span           = merge_span(pn.span, at.span);
                     } else {
                         TensorTypeNode tt;
                         if (parse_tensor_type(tt)) {
@@ -590,9 +591,25 @@ private:
         if (!check(TokenKind::RBracket)) {
             do {
                 if (check(TokenKind::RBracket)) break;
-                DimExpr de;
-                if (parse_dim_expr(de)) {
-                    out.dims.push_back(std::move(de));
+                if (check(TokenKind::DotDot)) {
+                    Token dd = advance();
+                    if (!out.dims.empty()) {
+                        error(dd.span,
+                              "Rank ellipsis '..' may only appear as the first dimension in a tensor type",
+                              "E014",
+                              "invalid '..' position",
+                              "place '..' first to match zero or more leading dimensions, e.g. `" + dt.text + "[.., a.n_embd]`");
+                    } else {
+                        DimExpr de;
+                        de.is_ellipsis = true;
+                        de.span        = dd.span;
+                        out.dims.push_back(std::move(de));
+                    }
+                } else {
+                    DimExpr de;
+                    if (parse_dim_expr(de)) {
+                        out.dims.push_back(std::move(de));
+                    }
                 }
             } while (match(TokenKind::Comma));
         }
@@ -1134,7 +1151,12 @@ private:
                     do {
                         if (check(TokenKind::RParen)) break; // allow trailing comma in multi-line calls
                         NamedArg arg;
-                        if (check(TokenKind::Ident) && check(TokenKind::Eq, 1)) {
+                        const TokenKind k0 = peek().kind;
+                        const bool is_arg_key =
+                            (k0 == TokenKind::Ident || k0 == TokenKind::KwPrefix || k0 == TokenKind::KwLayer ||
+                             k0 == TokenKind::KwWeight || k0 == TokenKind::KwCache || k0 == TokenKind::KwInit ||
+                             k0 == TokenKind::KwFallback || k0 == TokenKind::KwOptional || k0 == TokenKind::KwFrozen);
+                        if (is_arg_key && check(TokenKind::Eq, 1)) {
                             Token kn = advance();
                             advance(); // '='
                             arg.name      = kn.text;
@@ -1285,11 +1307,24 @@ bool resolve_oom_import(const std::string& import_path,
             candidates.push_back(rel);
             candidates.push_back(strip_leading_slashes(rel));
         }
+        // If base_dir is under a `/workspace` root, also try resolving relative to `/workspace`
+        if (base_dir == "/workspace" || base_dir.rfind("/workspace/", 0) == 0 ||
+            base_dir == "workspace" || base_dir.rfind("workspace/", 0) == 0) {
+            std::string ws_rel = normalize_virtual_path((fs::path("/workspace") / raw_p).lexically_normal().string());
+            candidates.push_back(ws_rel);
+            candidates.push_back(strip_leading_slashes(ws_rel));
+        }
         candidates.push_back(norm_virt);
         candidates.push_back(strip_leading_slashes(norm_virt));
         if (!norm_virt.empty() && norm_virt.front() != '/') {
             candidates.push_back("/" + norm_virt);
             candidates.push_back("arch/" + norm_virt);
+            candidates.push_back("/arch/" + norm_virt);
+        }
+        if (norm_virt.rfind("arch/", 0) == 0) {
+            std::string no_arch = norm_virt.substr(5);
+            candidates.push_back(no_arch);
+            candidates.push_back("/" + no_arch);
         }
         for (const auto& cand : candidates) {
             auto it = g_scoped_virtual_overlay->find(cand);
@@ -1330,35 +1365,55 @@ bool resolve_oom_import(const std::string& import_path,
     // 3. Embedded / test virtual .oom file registry
     {
         std::lock_guard<std::mutex> lk(virtual_oom_mutex());
-        auto it = virtual_oom_files().find(norm_virt);
-        if (it != virtual_oom_files().end()) {
+        auto& vfiles = virtual_oom_files();
+        std::string matched_key;
+        auto it = vfiles.find(norm_virt);
+        if (it != vfiles.end()) {
+            matched_key = norm_virt;
+        } else if (norm_virt.rfind("arch/", 0) == 0) {
+            std::string stripped = norm_virt.substr(5);
+            it = vfiles.find(stripped);
+            if (it != vfiles.end()) matched_key = stripped;
+        }
+        if (it != vfiles.end()) {
             out_source      = it->second;
-            out_resolved_id = "virtual://" + norm_virt;
+            out_resolved_id = "virtual://" + matched_key;
             if (out_disk_path) {
                 std::error_code ec;
-                fs::path arch_cand = fs::path("arch") / norm_virt;
+                fs::path arch_cand = fs::path("arch") / matched_key;
+                fs::path direct_cand(norm_virt);
                 if (fs::is_regular_file(arch_cand, ec)) {
                     *out_disk_path = fs::weakly_canonical(arch_cand, ec).string();
+                } else if (fs::is_regular_file(direct_cand, ec)) {
+                    *out_disk_path = fs::weakly_canonical(direct_cand, ec).string();
                 } else {
-                    out_disk_path->clear();
+                    *out_disk_path = "virtual://" + matched_key;
                 }
             }
             return true;
         }
     }
 
-    // 4. Fallback to local `arch/<import_path>` on disk
+    // 4. Fallback to workspace-relative path or local `arch/<import_path>` on disk
     {
-        fs::path arch_cand = (fs::path("arch") / raw_p).lexically_normal();
-        std::string src;
-        if (read_disk_file(arch_cand, src)) {
-            std::error_code ec;
-            std::string norm = fs::weakly_canonical(arch_cand, ec).string();
-            if (norm.empty()) norm = arch_cand.string();
-            out_source      = std::move(src);
-            out_resolved_id = norm;
-            if (out_disk_path) *out_disk_path = norm;
-            return true;
+        std::vector<fs::path> disk_cands = {
+            raw_p.lexically_normal(),
+            (fs::path("arch") / raw_p).lexically_normal(),
+        };
+        if (norm_virt.rfind("arch/", 0) == 0) {
+            disk_cands.push_back((fs::path("arch") / norm_virt.substr(5)).lexically_normal());
+        }
+        for (const auto& cand : disk_cands) {
+            std::string src;
+            if (read_disk_file(cand, src)) {
+                std::error_code ec;
+                std::string norm = fs::weakly_canonical(cand, ec).string();
+                if (norm.empty()) norm = cand.string();
+                out_source      = std::move(src);
+                out_resolved_id = norm;
+                if (out_disk_path) *out_disk_path = norm;
+                return true;
+            }
         }
     }
 

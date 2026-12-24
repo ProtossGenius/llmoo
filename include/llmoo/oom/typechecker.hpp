@@ -11,15 +11,18 @@ namespace llmoo::oom {
 
 // Symbolic dimension value for static shape checking & automatic inference
 struct SymDim {
-    bool                    is_unknown = true;
+    bool                    is_unknown  = true;
+    bool                    is_ellipsis = false; // `..` matching zero or more leading dimensions
     std::optional<int64_t>  concrete;
     std::string             expr_str; // normalized symbolic expression (e.g. "a.n_embd", "B", "L", "a.n_head * a.head_dim")
 
-    static SymDim unknown() { return SymDim{true, std::nullopt, "_"}; }
-    static SymDim constant(int64_t v) { return SymDim{false, v, std::to_string(v)}; }
-    static SymDim symbol(std::string s) { return SymDim{false, std::nullopt, std::move(s)}; }
+    static SymDim unknown() { return SymDim{true, false, std::nullopt, "_"}; }
+    static SymDim ellipsis() { return SymDim{false, true, std::nullopt, ".."}; }
+    static SymDim constant(int64_t v) { return SymDim{false, false, v, std::to_string(v)}; }
+    static SymDim symbol(std::string s) { return SymDim{false, false, std::nullopt, std::move(s)}; }
 
     std::string to_string() const {
+        if (is_ellipsis) return "..";
         if (is_unknown) return "_";
         if (concrete.has_value()) return std::to_string(*concrete);
         return expr_str.empty() ? "_" : expr_str;
@@ -118,6 +121,8 @@ struct BuiltinOpDoc {
 struct ImportLink {
     SourceSpan  span;
     std::string target_path;
+    std::string raw_import_path;
+    SourceSpan  target_span; // {0,0,0,0} for import path; imported `fn forward` name_span for calls/alias
 };
 
 struct TypeCheckResult {
@@ -133,7 +138,9 @@ struct TypeCheckResult {
     std::vector<ImportLink>                                  import_links;
     std::vector<std::pair<std::string, OomType>>             forward_tensor_params;
     OomType                                                  forward_return_type;
-    bool                                                     has_train_fn = false;
+    bool                                                     has_train_fn          = false;
+    bool                                                     has_weights_or_caches = false;
+    std::unordered_map<std::string, OomType>                 cfg_keys;
 };
 
 // Static strong type + symbolic shape inference & diagnostics (works without concrete weights, shared by LSP & compiler)

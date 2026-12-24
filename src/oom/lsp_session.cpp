@@ -290,6 +290,77 @@ std::string file_path_to_uri(const std::string& path) {
     return "file://" + norm;
 }
 
+std::string resolve_import_target_uri(const std::string& doc_uri, const ImportLink& link) {
+    if (link.target_path.empty()) return "";
+
+    const bool doc_is_vfs      = (doc_uri.rfind("vfs://", 0) == 0);
+    const bool doc_is_file     = (doc_uri.rfind("file://", 0) == 0);
+    const bool doc_is_bare_abs = (!doc_is_vfs && !doc_is_file && !doc_uri.empty() && doc_uri.front() == '/');
+
+    std::string doc_path = uri_to_file_path(doc_uri);
+    if (doc_path.empty()) doc_path = doc_uri;
+    const std::string ws_prefix =
+        (doc_path.rfind("/workspace/", 0) == 0) ? "/workspace/" : "";
+
+    auto format_virtual_rel = [&](std::string vrel) -> std::string {
+        vrel = canonical_vkey(std::move(vrel));
+        if (doc_is_vfs) {
+            return "vfs:///" + vrel;
+        }
+        if (doc_is_file) {
+            if (!ws_prefix.empty() && vrel.rfind("workspace/", 0) != 0) {
+                return "file://" + ws_prefix + vrel;
+            }
+            return "file:///" + vrel;
+        }
+        if (doc_is_bare_abs) {
+            if (!ws_prefix.empty() && vrel.rfind("workspace/", 0) != 0) {
+                return ws_prefix + vrel;
+            }
+            return "/" + vrel;
+        }
+        return file_path_to_uri(vrel);
+    };
+
+    // 1. Virtual overlay target (`vfs:///...` or `vfs://...`)
+    if (link.target_path.rfind("vfs://", 0) == 0) {
+        std::string vrel = link.target_path.substr(6);
+        return format_virtual_rel(std::move(vrel));
+    }
+
+    // 2. Embedded virtual registry target (`virtual://...`)
+    if (link.target_path.rfind("virtual://", 0) == 0) {
+        std::string vrel = canonical_vkey(link.target_path.substr(10));
+        const std::string raw_norm = canonical_vkey(link.raw_import_path);
+        if (raw_norm.rfind("arch/", 0) == 0 && vrel.rfind("arch/", 0) != 0) {
+            vrel = "arch/" + vrel;
+        }
+        return format_virtual_rel(std::move(vrel));
+    }
+
+    // 3. Real filesystem target path
+    if (doc_is_vfs) {
+        std::string raw_rel = canonical_vkey(link.raw_import_path);
+        if (!raw_rel.empty()) return "vfs:///" + raw_rel;
+    }
+    if (doc_is_file && !ws_prefix.empty()) {
+        std::error_code ec;
+        if (!std::filesystem::exists(doc_path, ec) && link.target_path.rfind("/workspace/", 0) != 0) {
+            std::string raw_rel = canonical_vkey(link.raw_import_path);
+            if (!raw_rel.empty()) return format_virtual_rel(std::move(raw_rel));
+        }
+    }
+    if (doc_is_bare_abs) {
+        std::error_code ec;
+        if (!std::filesystem::exists(doc_path, ec)) {
+            std::string raw_rel = canonical_vkey(link.raw_import_path);
+            if (!raw_rel.empty()) return "/" + raw_rel;
+        }
+        return link.target_path;
+    }
+    return file_path_to_uri(link.target_path);
+}
+
 int span_size(const SourceSpan& sp) {
     return (sp.end_line - sp.line) * 10000 + std::max(0, sp.end_col - sp.col);
 }
@@ -1447,6 +1518,7 @@ LspAnalysisResult OomLspSession::analyze_internal(const std::string& uri, const 
     for (const auto& [doc_uri, doc_st] : docs_) {
         if (doc_uri == uri) continue;
         std::string dp = uri_to_file_path(doc_uri);
+        if (dp.empty() && !doc_uri.empty()) dp = doc_uri;
         if (!dp.empty()) {
             std::string norm = normalize_vpath(dp);
             merged_vfs.emplace(norm, doc_st.text);
@@ -1594,13 +1666,31 @@ LspAnalysisResult OomLspSession::analyze_document(const std::string& uri, const 
 }
 
 std::optional<size_t> OomLspSession::find_symbol_at(const DocState& doc, int line, int col) const {
+    std::optional<size_t> best_ref;
+    int best_ref_sz = 1000000000;
     for (const auto& r : doc.tc.references) {
-        if (r.span.contains(line, col)) return r.symbol_idx;
+        if (r.span.contains(line, col)) {
+            int sz = span_size(r.span);
+            if (sz < best_ref_sz) {
+                best_ref_sz = sz;
+                best_ref    = r.symbol_idx;
+            }
+        }
     }
+    if (best_ref.has_value()) return best_ref;
+
+    std::optional<size_t> best_def;
+    int best_def_sz = 1000000000;
     for (size_t i = 0; i < doc.tc.symbols.size(); ++i) {
-        if (doc.tc.symbols[i].def_span.contains(line, col)) return i;
+        if (doc.tc.symbols[i].def_span.contains(line, col)) {
+            int sz = span_size(doc.tc.symbols[i].def_span);
+            if (sz < best_def_sz) {
+                best_def_sz = sz;
+                best_def    = i;
+            }
+        }
     }
-    return std::nullopt;
+    return best_def;
 }
 
 std::optional<std::string> OomLspSession::handle_message(const std::string&        jsonrpc_msg,
@@ -2337,14 +2427,25 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
         if (it == docs_.end()) return make_resp(nullptr);
         const int line = params["position"].value("line", 0);
         const int col  = params["position"].value("character", 0);
+
+        const ImportLink* best_link = nullptr;
+        int best_link_sz = 1000000000;
         for (const auto& link : it->second.tc.import_links) {
             if (link.span.contains(line, col) && !link.target_path.empty()) {
-                return make_resp({
-                    {"uri",   file_path_to_uri(link.target_path)},
-                    {"range", span_to_range({0, 0, 0, 0})},
-                });
+                int sz = span_size(link.span);
+                if (sz < best_link_sz) {
+                    best_link_sz = sz;
+                    best_link    = &link;
+                }
             }
         }
+        if (best_link) {
+            return make_resp({
+                {"uri",   resolve_import_target_uri(uri, *best_link)},
+                {"range", span_to_range(best_link->target_span)},
+            });
+        }
+
         auto sym_idx = find_symbol_at(it->second, line, col);
         if (!sym_idx.has_value()) return make_resp(nullptr);
         return make_resp({
