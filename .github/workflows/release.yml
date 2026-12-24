@@ -1,0 +1,197 @@
+name: Build & Publish Per-Backend Releases
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (defaults to git ref name)"
+        required: false
+        default: ""
+      build_cuda:
+        description: "Also build Linux x86_64 CUDA release tarball"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: macOS arm64 (${{ matrix.backend }})
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [mlx, wgpu, cpu, tpu]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          brew update
+          brew install cmake ninja nlohmann-json
+          if [ "${{ matrix.backend }}" = "wgpu" ]; then
+            brew install wgpu-native
+          fi
+
+      - name: Package macOS release tarball
+        run: |
+          VER="${{ inputs.version }}"
+          [ -z "$VER" ] && VER="${GITHUB_REF_NAME#v}"
+          bash scripts/package_releases.sh \
+            --targets native \
+            --backends "${{ matrix.backend }}" \
+            --version "${VER}" \
+            --out-dir dist/releases
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64-${{ matrix.backend }}
+          path: dist/releases/llmoo-*.tar.gz
+
+  build-linux:
+    name: Linux x86_64 (${{ matrix.backend }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [cpu, tpu, wgpu]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build nlohmann-json3-dev patchelf python3 curl unzip
+
+      - name: Install wgpu-native (WGPU backend)
+        if: matrix.backend == 'wgpu'
+        run: |
+          mkdir -p /tmp/wgpu-native
+          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/latest/download/wgpu-linux-x86_64-release.zip" -o /tmp/wgpu.zip
+          unzip -q /tmp/wgpu.zip -d /tmp/wgpu-native
+          echo "WGPU_NATIVE_ROOT=/tmp/wgpu-native" >> "$GITHUB_ENV"
+
+      - name: Package Linux release tarball
+        run: |
+          VER="${{ inputs.version }}"
+          [ -z "$VER" ] && VER="${GITHUB_REF_NAME#v}"
+          bash scripts/package_releases.sh \
+            --targets native \
+            --backends "${{ matrix.backend }}" \
+            --version "${VER}" \
+            --out-dir dist/releases
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64-${{ matrix.backend }}
+          path: dist/releases/llmoo-*.tar.gz
+
+  build-linux-cuda:
+    name: Linux x86_64 (cuda)
+    runs-on: ubuntu-latest
+    if: inputs.build_cuda == true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install CUDA Toolkit & build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build nlohmann-json3-dev patchelf python3 nvidia-cuda-toolkit
+
+      - name: Package Linux CUDA release tarball
+        env:
+          CMAKE_CUDA_ARCHITECTURES: "75;80;86;89;90"
+        run: |
+          VER="${{ inputs.version }}"
+          [ -z "$VER" ] && VER="${GITHUB_REF_NAME#v}"
+          bash scripts/package_releases.sh \
+            --targets native \
+            --backends cuda \
+            --version "${VER}" \
+            --out-dir dist/releases
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64-cuda
+          path: dist/releases/llmoo-*.tar.gz
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/incoming
+          merge-multiple: true
+
+      - name: Assemble final release assets, SHA256SUMS & manifest.json
+        run: |
+          mkdir -p dist/final
+          cp -f dist/incoming/llmoo-*.tar.gz dist/final/ 2>/dev/null || true
+          cp -f scripts/llmoo-installer.sh dist/final/llmoo-installer.sh
+          chmod +x dist/final/llmoo-installer.sh
+          (
+            cd dist/final
+            sha256sum llmoo-*.tar.gz llmoo-installer.sh > SHA256SUMS
+          )
+          VER="${{ inputs.version }}"
+          [ -z "$VER" ] && VER="${GITHUB_REF_NAME#v}"
+          python3 - dist/final "$VER" "${GITHUB_SHA}" <<'PYEOF'
+          import hashlib, json, os, re, sys, datetime
+          out_dir, ver, sha = sys.argv[1:4]
+          arts = []
+          for fn in sorted(os.listdir(out_dir)):
+              m = re.match(r"^llmoo-([a-z0-9_]+)-([a-z0-9_]+)-([a-z0-9_]+)\.tar\.gz$", fn)
+              if not m:
+                  continue
+              p = os.path.join(out_dir, fn)
+              h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+              arts.append({
+                  "file": fn, "os": m.group(1), "arch": m.group(2), "backend": m.group(3),
+                  "size_bytes": os.path.getsize(p), "sha256": h
+              })
+          with open(os.path.join(out_dir, "manifest.json"), "w") as f:
+              json.dump({
+                  "version": ver,
+                  "git_sha": sha[:12],
+                  "built_at": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "installer": "llmoo-installer.sh",
+                  "artifacts": arts,
+              }, f, indent=2)
+          PYEOF
+          ls -lh dist/final
+
+      - name: Publish Release Assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/final/llmoo-*.tar.gz
+            dist/final/llmoo-installer.sh
+            dist/final/SHA256SUMS
+            dist/final/manifest.json
+          generate_release_notes: true

@@ -34,11 +34,12 @@ This document is the engineering guide for developers and AI agents working on `
         llmoo::CompiledIR
                 │
                 ▼
-     Backend (WGPU [default] | MLX | CUDA | ROCm | CPU)
+     Backend (WGPU [default] | MLX | TPU [PJRT/StableHLO] | CUDA | ROCm | CPU)
        ├─ Unified Model I/O (llmoo::io): zero-ggml GGUF, Safetensors, Llama2C (.bin + tokenizer.bin), LlmooNative (.llmoo)
        ├─ WGPU: cross-platform WebGPU (Native wgpu-native Metal/Vulkan/DX12 + Browser WASM) with 53 shared WGSL compute shaders & full GPU training
+       ├─ TPU: OpenXLA PJRT C API (dlopen("libtpu.so")) + whole-graph StableHLO MLIR emitter
        ├─ CUDA / ROCm: zero-guess op_shapes execution + Liveness phys_bufs_ + GPU Graph Decode + native Q4_0/Q4_K/Q6_K/Q8_0
-       └─ execute / execute_greedy / decode_greedy_steps / forward_batch / train_step / train_step_tokens / train_step_mse
+       └─ llmoo_server Multi-Model Pool: zero-cost cross-process reuse, 900s (15-min) idle TTL cache, HTML dashboard & Model auto-proxy
 ```
 
 > **Note for `.oom` DSL authoring & training**: See [`OOM-AGENT.md`](OOM-AGENT.md) for the complete `.oom` language reference (persistent `@use("...")` + `--apply-use`, `fn arch`, `fn forward`, infix tensor arithmetic, 27 mainstream ops, 8 `arch/blocks/*.oom` custom blocks, optional `fn train`, diagnostic codes `E001`–`E057`/`W001`–`W002`, `DatasetLoaderRegistry`, `OomLspSession`, and the [`ProtossGenius/llmoo-nvim`](https://github.com/ProtossGenius/llmoo-nvim) Neovim plugin).
@@ -54,7 +55,9 @@ This document is the engineering guide for developers and AI agents working on `
 | `include/llmoo/ir/graph.hpp` | `GraphBuilder`, `Slot`, `CachedVar`, unified `operator>>` pipeline DSL & auto-SSA `PendingOp::operator Slot()` |
 | `include/llmoo/ir/pass.hpp` & `src/ir/pass.cpp` | `compile_ir(...)`: `op_shapes` static validation, cache resolution, Liveness buffer aliasing, fusion `exec_plan` |
 | `include/llmoo/ir/shared_prefix.hpp` & `src/ir/shared_prefix.cpp` | `compile_shared_prefix_ir(...)`: automatic IR-to-IR 2-phase shared-prefix + `CASCADE_GQA_ATTENTION` graph pass |
-| `include/llmoo/server/openai_api.hpp` & `src/server/openai_api.cpp` | OpenAI-compatible HTTP/SSE & `/v1/shared_prefix/*` routes built on `third_party/cpp-httplib` |
+| `include/llmoo/server/{openai_api,model_pool,remote_client}.hpp` & `src/server/*` | Multi-model zero-cost pool (`ServerModelPool`, 900s idle TTL sweeper, dead-PID lease reaping), transparent `RemoteModelClient` auto-proxy (`~/.llmoo/server.json` / `$LLMOO_SERVER_URL`), self-contained HTML Control Dashboard (`admin_dashboard_html.hpp`), OpenAI multimodal & `/api/v1/*` routes |
+| `apps/llmoo_cli.cpp` (`llmoo`) & `apps/llmoo_server.cpp` | Unified `llmoo` CLI (direct `#!llmoo` / `#!/usr/bin/env llmoo` shebang execution, `@use` auto model loading, stdin piping/redirection, `server`/`status`/`load`/`unload`/`train`/`bench`/`inspect`) & multi-model daemon |
+| `scripts/llmoo-installer.sh`, `scripts/package_releases.sh`, `.github/workflows/release.yml` | macOS & Linux installer/updater/uninstaller (auto hardware detection, custom `LLMOO_ARCH`, model-preserving cleanup) and per-backend release packager |
 | `include/llmoo/io/model_io.hpp` & `src/io/model_io.cpp` | Zero-ggml multi-format file & in-memory model I/O: **GGUF** v2/v3 (F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q4_K/Q6_K/IQ4_XS), **Safetensors** (HF name norm + PyTorch shape order + `__metadata__`), **Llama2C** (v0 legacy + `ak42` v1/v2 + `tokenizer.bin` SPM BPE), and **LlmooNative** (`LLMOO001`, 64B aligned) |
 | `include/llmoo/data/dataset_registry.hpp` & `src/data/dataset_registry.cpp` | Plugin `DatasetLoaderRegistry` with VFS-friendly `FileReadProvider` (`idx`, `token_bin`, `text_tokens`, `csv`, `jsonl`, custom plugin loaders) and `format_train_log_line(...)` |
 | `include/llmoo/oom/*` & `src/oom/*` | Strongly-typed `.oom` DSL frontend (`llmoo_oom`: lexer, parser, symbolic shape typechecker, IR / `ParamSpec` / `CompiledTrainSpec` compiler, human-readable diagnostics, and reusable in-memory `OomLspSession` with VFS `import` overlay) |
@@ -311,6 +314,14 @@ ctest --test-dir build_cpu --output-on-failure
 # Qwen2.5-0.5B & Llama2C parity checks
 ./build/verify_qwen web/assets/llama2c/stories260K.bin "Once upon a time" 48
 ./build_mlx/verify_qwen models/qwen2.5-0.5b-instruct-q8_0.gguf
+
+# Unified `llmoo` CLI, multi-model daemon, and installer
+./build/llmoo --help
+./build/llmoo server --port 8080 --cache-ttl 900          # Starts daemon + HTML dashboard at http://127.0.0.1:8080/
+./build/llmoo status                                       # Live table of resident/idle models, VRAM & TTL countdown
+./build/llmoo arch/llama2c.oom -n 48 "Once upon a time"    # Transparently reuses running llmoo_server (0 extra VRAM)
+./build/bench_llmoo --help                                 # Roofline Prefill/Decode benchmark tool help
+bash scripts/llmoo-installer.sh -h                         # Interactive/CLI macOS & Linux installer
 
 # MNIST .oom-driven training with multi-format export (--format gguf|safetensors|llmoo)
 ./build/train_mnist --oom arch/mnist_mlp.oom --format safetensors web/assets/mnist_subset

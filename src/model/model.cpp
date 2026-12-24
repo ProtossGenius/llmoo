@@ -2,19 +2,143 @@
 #include "llmoo/model/model.hpp"
 #include "llmoo/io/model_io.hpp"
 #include "llmoo/ir/registry.hpp"
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+#include "llmoo/server/remote_client.hpp"
+#endif
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <unordered_map>
 
 namespace llmoo {
+
+namespace {
+
+std::atomic<bool> g_in_server_process{false};
+std::atomic<bool> g_disable_server_proxy{false};
+thread_local bool tl_disable_server_proxy = false;
+std::mutex        g_proxy_url_mu;
+std::string       g_proxy_url_override;
+
+#ifndef LLMOO_HAS_SHEBANG_AND_ARCH_ENV
+// Standalone Wave-1 fallback: strip `#` line comments & `#!` shebangs outside strings and `/* ... */`
+// so `.oom` scripts with `#!llmoo` / `#` comments compile cleanly before sibling `oom-cli-shebang` merges.
+std::string strip_hash_comments_compat(const std::string& src) {
+    std::string out;
+    out.reserve(src.size());
+    bool in_str     = false;
+    bool in_block   = false;
+    bool in_line_sl = false;
+    for (size_t i = 0; i < src.size(); ++i) {
+        const char c    = src[i];
+        const char next = (i + 1 < src.size()) ? src[i + 1] : '\0';
+        if (in_line_sl) {
+            out.push_back(c);
+            if (c == '\n') in_line_sl = false;
+            continue;
+        }
+        if (in_block) {
+            out.push_back(c);
+            if (c == '*' && next == '/') {
+                out.push_back('/');
+                ++i;
+                in_block = false;
+            }
+            continue;
+        }
+        if (in_str) {
+            out.push_back(c);
+            if (c == '\\' && i + 1 < src.size()) {
+                out.push_back(src[++i]);
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+            out.push_back(c);
+        } else if (c == '/' && next == '/') {
+            in_line_sl = true;
+            out.push_back(c);
+            out.push_back(next);
+            ++i;
+        } else if (c == '/' && next == '*') {
+            in_block = true;
+            out.push_back(c);
+            out.push_back(next);
+            ++i;
+        } else if (c == '#') {
+            // Convert '#' line comment (including '#!' shebang) to spaces up to '\n' to preserve line numbers
+            while (i < src.size() && src[i] != '\n') {
+                out.push_back(' ');
+                ++i;
+            }
+            if (i < src.size() && src[i] == '\n') out.push_back('\n');
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+#endif
+
+} // namespace
+
+void set_in_server_process(bool in_server) noexcept {
+    g_in_server_process.store(in_server, std::memory_order_relaxed);
+}
+
+bool is_in_server_process() noexcept {
+    return g_in_server_process.load(std::memory_order_relaxed);
+}
+
+void set_disable_server_proxy(bool disable) noexcept {
+    g_disable_server_proxy.store(disable, std::memory_order_relaxed);
+}
+
+void set_thread_disable_server_proxy(bool disable) noexcept {
+    tl_disable_server_proxy = disable;
+}
+
+bool is_server_proxy_disabled() noexcept {
+    if (tl_disable_server_proxy) return true;
+    if (g_disable_server_proxy.load(std::memory_order_relaxed)) return true;
+    if (const char* env = std::getenv("LLMOO_NO_SERVER_PROXY")) {
+        if (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 || std::strcmp(env, "TRUE") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void set_server_proxy_url(const std::string& url) {
+    std::lock_guard<std::mutex> lk(g_proxy_url_mu);
+    g_proxy_url_override = url;
+}
+
+std::string get_server_proxy_url() {
+    std::lock_guard<std::mutex> lk(g_proxy_url_mu);
+    return g_proxy_url_override;
+}
+
+struct Model::RemoteProxyState {
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    RemoteModelClient client;
+#endif
+};
 
 namespace {
 
@@ -226,18 +350,130 @@ bool validate_ir_and_spec(const ModelIR&                ir,
 
 } // namespace
 
-Model::Model() : backend_(create_backend()) {}
+Model::Model() {
+#if defined(__EMSCRIPTEN__) || !defined(LLMOO_HAS_SERVER_POOL)
+    backend_ = create_backend();
+#endif
+}
+
 Model::~Model() = default;
 Model::Model(Model&&) noexcept = default;
 Model& Model::operator=(Model&&) noexcept = default;
 
+void Model::ensure_local_backend() {
+    if (!backend_) {
+        backend_ = create_backend();
+        if (backend_ && mtp_enabled_) {
+            backend_->set_mtp_config(mtp_enabled_, mtp_n_drafts_);
+        }
+    }
+}
+
+bool Model::try_init_remote(const char* model_path, const char* oom_path, int max_ctx) {
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    if (!model_path || model_path[0] == '\0') return false;
+    if (is_in_server_process() || is_server_proxy_disabled()) return false;
+    const std::string srv_url = discover_running_server_url();
+    if (srv_url.empty()) return false;
+
+    auto state = std::make_unique<RemoteProxyState>();
+    ModelConfig remote_cfg;
+    std::string err;
+    if (!state->client.acquire(srv_url,
+                               model_path,
+                               oom_path ? std::string(oom_path) : std::string(),
+                               max_ctx,
+                               mtp_enabled_,
+                               mtp_n_drafts_,
+                               remote_cfg,
+                               &err)) {
+        return false;
+    }
+
+    // Zero local GPU VRAM: drop any local backend and hold only the remote session handle
+    backend_.reset();
+    remote_        = std::move(state);
+    cfg_           = std::move(remote_cfg);
+    weight_shapes_.clear();
+    vocab_         = VocabData{};
+    model_path_    = model_path;
+    backup_policy_ = BackupPolicy::none();
+    return true;
+#else
+    (void)model_path;
+    (void)oom_path;
+    (void)max_ctx;
+    return false;
+#endif
+}
+
+void Model::release_unused_cache() {
+    if (backend_) backend_->release_unused_cache();
+}
+
+bool Model::is_remote_proxied() const noexcept {
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    return remote_ && remote_->client.is_connected();
+#else
+    return false;
+#endif
+}
+
+bool Model::remote_reused() const noexcept {
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    return remote_ && remote_->client.reused();
+#else
+    return false;
+#endif
+}
+
+std::string Model::remote_session_id() const {
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    return remote_ ? remote_->client.session_id() : std::string();
+#else
+    return {};
+#endif
+}
+
+std::string Model::remote_model_id() const {
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    return remote_ ? remote_->client.model_id() : std::string();
+#else
+    return {};
+#endif
+}
+
+const char* Model::backend_name() const noexcept {
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    if (remote_ && remote_->client.is_connected()) {
+        return remote_->client.backend_name().c_str();
+    }
+#endif
+    return backend_ ? backend_->name() : "NONE";
+}
+
+bool Model::has_mtp() const noexcept {
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    if (remote_ && remote_->client.is_connected()) {
+        return remote_->client.has_mtp();
+    }
+#endif
+    return backend_ && backend_->has_mtp();
+}
+
 bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
+    remote_.reset();
     weight_shapes_.clear();
     cfg_.clear();
     vocab_         = VocabData{};
     model_path_    = gguf_path ? std::string(gguf_path) : std::string();
     backup_policy_ = BackupPolicy::none();
 
+    if (custom_ir.ops.empty() && try_init_remote(gguf_path, nullptr, max_ctx)) {
+        return true;
+    }
+
+    ensure_local_backend();
     if (!load_path_into_backend(*backend_, gguf_path, max_ctx, cfg_, vocab_, weight_shapes_)) {
         return false;
     }
@@ -289,12 +525,18 @@ bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
 
 bool Model::init_from_oom(const char* model_path, const char* oom_path, int max_ctx) {
     if (!model_path || !oom_path) return false;
+    remote_.reset();
     weight_shapes_.clear();
     cfg_.clear();
     vocab_         = VocabData{};
     model_path_    = std::string(model_path);
     backup_policy_ = BackupPolicy::none();
 
+    if (try_init_remote(model_path, oom_path, max_ctx)) {
+        return true;
+    }
+
+    ensure_local_backend();
     if (!load_path_into_backend(*backend_, model_path, max_ctx, cfg_, vocab_, weight_shapes_)) {
         return false;
     }
@@ -312,10 +554,28 @@ bool Model::init_from_oom(const char* model_path, const char* oom_path, int max_
 
     ModelIR ir;
     std::string err;
+#ifdef LLMOO_HAS_SHEBANG_AND_ARCH_ENV
     if (!oom::compile_oom_file_to_ir(oom_path, cfg_, weight_shapes_, ir, &err)) {
         std::fprintf(stderr, "[llmoo] Failed to compile .oom script '%s': %s\n", oom_path, err.c_str());
         return false;
     }
+#else
+    {
+        std::ifstream ifs(oom_path);
+        if (!ifs.is_open()) {
+            std::fprintf(stderr, "[llmoo] Failed to open .oom script '%s'\n", oom_path);
+            return false;
+        }
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        const std::string cleaned = strip_hash_comments_compat(oss.str());
+        const std::string base_dir = std::filesystem::path(oom_path).parent_path().string();
+        if (!oom::compile_oom_to_ir(cleaned, cfg_, weight_shapes_, ir, &err, base_dir)) {
+            std::fprintf(stderr, "[llmoo] Failed to compile .oom script '%s': %s\n", oom_path, err.c_str());
+            return false;
+        }
+    }
+#endif
 
     const TargetCapabilities caps = backend_->capabilities();
     if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
@@ -332,6 +592,8 @@ bool Model::init_from_memory(const uint8_t*     data,
                              const uint8_t*     tok_data,
                              size_t             tok_size,
                              const std::string& hint_path) {
+    remote_.reset();
+    ensure_local_backend();
     if (!backend_ || !data || size == 0) return false;
     weight_shapes_.clear();
     cfg_.clear();
@@ -378,6 +640,8 @@ bool Model::init(ModelConfig&       cfg,
                  BackupPolicy       backup_policy,
                  uint64_t           seed,
                  const ModelIR&     custom_ir) {
+    remote_.reset();
+    ensure_local_backend();
     model_path_    = model_path;
     backup_policy_ = backup_policy;
     weight_shapes_.clear();
@@ -510,6 +774,8 @@ bool Model::init_empty(const ModelConfig& cfg,
 bool Model::init_empty(const ModelConfig& cfg,
                        uint64_t           seed,
                        const std::string& oom_path) {
+    remote_.reset();
+    ensure_local_backend();
     cfg_ = cfg;
     model_path_.clear();
     backup_policy_ = BackupPolicy::none();
@@ -617,10 +883,19 @@ void Model::set_generation_params(float temperature, int max_new_tokens) {
 }
 
 void Model::set_mtp_enabled(bool enabled, int n_drafts) {
+    mtp_enabled_  = enabled;
+    mtp_n_drafts_ = n_drafts;
     if (backend_) backend_->set_mtp_config(enabled, n_drafts);
 }
 
 std::vector<int32_t> Model::encode(const String& text) const {
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    if (remote_ && remote_->client.is_connected()) {
+        std::vector<int32_t> ids;
+        (void)remote_->client.encode(text.c_str(), ids);
+        return ids;
+    }
+#endif
     auto ids = tokenizer_.encode(text);
     if (cfg_.get_int("tokenizer.ggml.add_bos_token", 0) != 0) {
         const int bos_id = cfg_.get_int("bos_id", -1);
@@ -632,10 +907,24 @@ std::vector<int32_t> Model::encode(const String& text) const {
 }
 
 String Model::decode_token(int32_t token_id) const {
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    if (remote_ && remote_->client.is_connected()) {
+        std::string piece;
+        if (remote_->client.decode_token(token_id, piece)) {
+            return String(piece);
+        }
+        return String();
+    }
+#endif
     return tokenizer_.decode_token(token_id);
 }
 
 int Model::vocab_size() const noexcept {
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    if (remote_ && remote_->client.is_connected() && remote_->client.vocab_size() > 0) {
+        return remote_->client.vocab_size();
+    }
+#endif
     int n_vocab = cfg_.get_int("n_vocab", 0);
     if (n_vocab > 0) return n_vocab;
     return static_cast<int>(vocab_.tokens.size());
@@ -650,6 +939,12 @@ bool Model::is_stop_token(int32_t token_id) const noexcept {
 }
 
 void Model::reset_caches() {
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    if (remote_ && remote_->client.is_connected()) {
+        (void)remote_->client.reset_caches();
+        return;
+    }
+#endif
     if (backend_) backend_->reset_caches();
 }
 
@@ -660,16 +955,33 @@ void Model::set_kv_cache_dir(const std::string& dir) {
 }
 
 void Model::truncate_caches(int n_past) {
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    if (remote_ && remote_->client.is_connected()) {
+        (void)remote_->client.truncate_caches(n_past);
+        return;
+    }
+#endif
     if (backend_) backend_->truncate_caches(n_past);
 }
 
 bool Model::forward_tokens(const std::vector<int32_t>& tokens, int n_past, std::vector<float>& out_logits) {
-    return backend_->execute(compiled_, tokens, n_past, out_logits);
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    if (remote_ && remote_->client.is_connected()) {
+        return remote_->client.forward_tokens(tokens, n_past, out_logits);
+    }
+#endif
+    return backend_ && backend_->execute(compiled_, tokens, n_past, out_logits);
 }
 
 bool Model::prefill_fast_forward(const std::vector<int32_t>& forced_tokens,
                                  int                         n_past,
                                  std::vector<float>&         out_logits) {
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    if (remote_ && remote_->client.is_connected()) {
+        if (forced_tokens.empty()) return false;
+        return remote_->client.forward_tokens(forced_tokens, n_past, out_logits);
+    }
+#endif
     if (!backend_ || forced_tokens.empty()) return false;
     return backend_->execute(compiled_, forced_tokens, n_past, out_logits);
 }
@@ -686,10 +998,21 @@ bool Model::verify_draft_tokens(int32_t                     anchor_token,
 }
 
 bool Model::forward_tokens_greedy(const std::vector<int32_t>& tokens, int n_past, int32_t& out_next_token) {
-    return backend_->execute_greedy(compiled_, tokens, n_past, out_next_token);
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    if (remote_ && remote_->client.is_connected()) {
+        return remote_->client.forward_tokens_greedy(tokens, n_past, out_next_token);
+    }
+#endif
+    return backend_ && backend_->execute_greedy(compiled_, tokens, n_past, out_next_token);
 }
 
 bool Model::decode_greedy_steps(int32_t first_token, int n_past, int n_steps, bool stop_on_eos, std::vector<int32_t>& out_tokens) {
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    if (remote_ && remote_->client.is_connected()) {
+        return remote_->client.decode_greedy_steps(first_token, n_past, n_steps, stop_on_eos, out_tokens);
+    }
+#endif
+    if (!backend_) return false;
     const int eos_id = cfg_.get_int("eos_id", 151645);
     const int bos_id = cfg_.get_int("bos_id", 151643);
     return backend_->decode_greedy_steps(compiled_, first_token, n_past, n_steps, eos_id, bos_id, stop_on_eos, out_tokens);
@@ -710,6 +1033,16 @@ int32_t Model::sample_greedy(const std::vector<float>& logits) const {
 void Model::generate(const String& prompt, String& output, std::vector<int32_t>* out_tokens) {
     output.clear();
     if (out_tokens) out_tokens->clear();
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    if (remote_ && remote_->client.is_connected()) {
+        std::string txt;
+        if (remote_->client.generate(prompt.c_str(), temperature_, max_new_tokens_, txt, out_tokens)) {
+            output = String(txt);
+        }
+        return;
+    }
+#endif
+    if (!backend_) return;
     backend_->reset_caches();
 
     std::vector<int32_t> prompt_ids = encode(prompt);
@@ -896,6 +1229,13 @@ GenerateStats Model::generate_stream(const String&              prompt,
                                      const GenerateOptions&     opts,
                                      const TokenStreamCallback& on_token) {
     GenerateStats stats;
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    if (remote_ && remote_->client.is_connected()) {
+        (void)remote_->client.generate_stream(prompt.c_str(), opts, on_token, stats);
+        return stats;
+    }
+#endif
+    if (!backend_) return stats;
     backend_->reset_caches();
 
     const int  n_ctx   = cfg_.get_int("n_ctx", 512);
@@ -1284,7 +1624,12 @@ bool Model::generate_shared_prefix(const String&              prefix,
 }
 
 bool Model::forward_batch(const std::vector<float>& inputs, int batch_size, std::vector<float>& out_logits) {
-    return backend_->forward_batch(compiled_, inputs, batch_size, out_logits);
+#if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    if (remote_ && remote_->client.is_connected()) {
+        return remote_->client.forward_batch(inputs, batch_size, out_logits);
+    }
+#endif
+    return backend_ && backend_->forward_batch(compiled_, inputs, batch_size, out_logits);
 }
 
 int32_t Model::predict_class(const std::vector<float>& single_input) {

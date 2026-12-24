@@ -48,9 +48,47 @@ bool apply_oom_use_on_disk(const std::string& oom_path, const char* model_path) 
     return true;
 }
 
+void print_bench_help(const char* prog) {
+    std::printf(
+        "bench_llmoo — Roofline Physical-Wall Prefill & Decode Throughput Benchmark Tool\n"
+        "\n"
+        "NOTE: bench_llmoo is the dedicated Roofline throughput benchmark tool.\n"
+        "      For general inference, executable .oom scripts, server pool management, and\n"
+        "      training, use the main 'llmoo' CLI (run 'llmoo --help').\n"
+        "\n"
+        "USAGE:\n"
+        "  %s [options] <model_path> [n_prompt=128] [n_gen=64] [runs=3]\n"
+        "\n"
+        "OPTIONS:\n"
+        "  --oom <script.oom>    Override built-in architecture with external .oom script\n"
+        "  --apply-use           Resolve @use E056 conflict by syncing latest model header\n"
+        "  --mtp                 Enable MTP speculative decoding (Qwen4 MLX)\n"
+        "  --drafts <K>          MTP draft token count (0=auto[1..3], 1..8=fixed)\n"
+        "  --continue            Decode continuously after realistic Prefill context\n"
+        "                        (evaluates realistic MTP acceptance rate & decode speed)\n"
+        "  -h, --help            Show this help message\n"
+        "\n"
+        "POSITIONAL ARGUMENTS:\n"
+        "  <model_path>          GGUF file, Safetensors directory, Llama2C .bin, or .llmoo\n"
+        "  [n_prompt]            Prompt length in tokens for Prefill benchmark (default: 128)\n"
+        "  [n_gen]               Generated tokens per run for Decode benchmark (default: 64)\n"
+        "  [runs]                Number of timed iterations to average (default: 3)\n"
+        "\n"
+        "OUTPUT METRICS:\n"
+        "  Reports BACKEND, PHYS_WALL_BW_GBPS, ACTIVE_BYTES_PER_TOK, THEO_PREFILL_ROOFLINE_TPS,\n"
+        "  THEO_DECODE_WALL_TPS, PREFILL_TPS/PREFILL_WALL_PCT, and DECODE_TPS/DECODE_WALL_PCT.\n"
+        "\n"
+        "EXAMPLES:\n"
+        "  %s web/assets/llama2c/stories260K.bin 64 32 3\n"
+        "  %s --mtp --continue ~/.omlx/models/Qwen4-35B-A3B-oQ8e-mtp 583 128 3\n",
+        prog, prog, prog);
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
+    llmoo::set_disable_server_proxy(true); // Always benchmark local backend directly
+
     bool use_mtp      = false;
     bool apply_use    = false;
     bool cont_decode  = false; // 在真实自然语言 Prefill 之后连续解码（评估真实 MTP 接受率与速度）
@@ -58,7 +96,10 @@ int main(int argc, char* argv[]) {
     std::string oom_path;
     std::vector<const char*> pos;
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--mtp") == 0) {
+        if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
+            print_bench_help(argv[0]);
+            return 0;
+        } else if (std::strcmp(argv[i], "--mtp") == 0) {
             use_mtp = true;
         } else if (std::strcmp(argv[i], "--apply-use") == 0) {
             apply_use = true;
@@ -73,7 +114,7 @@ int main(int argc, char* argv[]) {
         }
     }
     if (pos.empty()) {
-        std::fprintf(stderr, "Usage: %s [--oom script.oom] [--apply-use] [--mtp] [--drafts K] [--continue] <model> [n_prompt=128] [n_gen=64] [runs=3]\n", argv[0]);
+        print_bench_help(argv[0]);
         return 1;
     }
 

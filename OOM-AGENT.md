@@ -21,9 +21,11 @@ This manual is the authoritative reference for authoring, debugging, importing, 
 ## 2. File Structure & Syntax Basics
 
 ```oom
+#!/usr/bin/env llmoo                    # Optional line-1 shebang for direct execution (chmod +x)
+
 @arch("my_model", "my_model_alias")     // Optional architecture registry name(s)
 
-import "blocks/swiglu_ffn.oom"          // Optional sub-graph module imports
+import "blocks/swiglu_ffn.oom"          // Optional sub-graph module imports (resolves local + $LLMOO_ARCH + embedded)
 
 @use("models/qwen2.5-0.5b.gguf")        // Optional: persistent model header link (strictly directly above fn arch; NEVER deleted!)
 fn arch(cfg: Config) -> Arch {
@@ -44,8 +46,14 @@ fn train(a: Arch, cfg: Config) -> TrainSpec { // Optional: declarative training 
 
 > **Default 3-Function Skeleton**: Creating a new `*.oom` file with the [`ProtossGenius/llmoo-nvim`](https://github.com/ProtossGenius/llmoo-nvim) Neovim plugin (or calling `default_oom_skeleton()` in C++/Web Studio) populates a valid zero-diagnostic 3-function template (`@arch`, `fn arch`, `fn forward`, `fn train`).
 
-### Comments & Literals
-- Line comments: `// ...` (do **not** use `#`)
+### Comments, Shebang Execution & Literals
+- Line comments: `// ...` and `# ...` (outside strings and `/* ... */`)
+- Executable shebang (line 1): `#!/usr/bin/env llmoo` or `#!llmoo` — with `chmod +x` and `$LLMOO_ARCH` on `$PATH`, run scripts directly:
+  - `qwen4.oom "Why is the sky blue?"` (auto-loads `@use("...")` checkpoint, transparently reusing `llmoo_server` if running!)
+  - `qwen4.oom -m /path/to/model.gguf "Hello"` (overrides `@use("...")`)
+  - `qwen4.oom < prompt.txt` / `echo "Hello" | qwen4.oom` / `cat foo.cpp | qwen4.oom "Explain this"` (stdin redirection & piping)
+- `$LLMOO_ARCH` module resolution: `import "blocks/..."` searches (1) VFS/LSP overlay, (2) script dir & CWD, (3) colon-separated `$LLMOO_ARCH` dirs (matching both `<dir>/<path>` and stripped `arch/` prefix), and (4) build-time embedded `arch/`.
+- `@optimize(...)` schedules: optional `@optimize(<moe_fn>)` (`MoeSchedule` for custom MoE grouped GEMM + router/TopK fusion) and `@optimize(forward)` (`ServingSchedule` for continuous ragged batching, PagedAttention over `Append`/`Ring` caches, and `SlotState` virtualization for hybrid `Set` states).
 - Block comments: `/* ... */`
 - Strings: double quotes `"..."` with `\n`, `\t`, `\r`, `\\`, `\"` escapes (do **not** use single quotes `'...'`)
 - Numbers: integers (`42`, `-1`), floats (`0.002`, `1e-5`, `2.5e3`)
@@ -659,9 +667,9 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
 
 ---
 
-## 11. Interactive 10-Level ML Progression Game (WebGPU Studio)
+## 11. Interactive 11-Level ML Progression Game (WebGPU Studio)
 
-`llmoo` Web Studio (`web/levels/curriculum.min.js` + `web/assets/levels/*`) embeds a **10-level beginner-friendly guided deep learning progression** running 100% client-side on WebGPU + WASM with offline CodeMirror 6 (`web/vendor/codemirror6.min.js`), editable `editor.json` hot-reload, offline Temml MathML, Go-to-Definition, and live `oom-lsp`:
+`llmoo` Web Studio (`web/levels/curriculum.min.js` + `web/assets/levels/*`) embeds an **11-level beginner-friendly guided deep learning progression** (including Lv 11 Red Boss IR X-Ray) running 100% client-side on WebGPU + WASM with offline CodeMirror 6 (`web/vendor/codemirror6.min.js`), editable `editor.json` hot-reload, offline Temml MathML, Go-to-Definition, zero-upload streaming `pread`, and live `oom-lsp`:
 
 | Level | Title | Core `.oom` Concepts & Operators | Dataset / Challenge Asset |
 | :---: | :--- | :--- | :--- |
@@ -675,3 +683,4 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
 | **Lv 8** | Challenge: Whisper ASR 语音识别 | `conv1d`, `bidir_attention`, `cross_attention`, 80-Mel DSP | `tiny_whisper.safetensors`, `hello_sample.wav` |
 | **Lv 9** | Challenge: Codec-TTS 语音合成与变声 | Neural audio vocoder & voice conversion (`arch/codec_tts.oom`) | `tiny_codec_tts.safetensors` -> playable PCM16 WAV |
 | **Lv 10** | Challenge: Diffusion Transformer (DiT) 文生图 | Patch-based DiT (`arch/image_gen.oom`) -> 128×128 RGB PNG | `tiny_dit_art.safetensors` (`aurora`/`sunset`/`mandala`/`neon`) |
+| **Lv 11** | Red Boss: Custom Block Algebraic Folding & IR X-Ray | Pure `.oom` primitive blocks (`arch/blocks/*.oom`), infix tensor math, 6-Pass IR X-Ray | Live IR X-Ray inspector & folded execution parity |

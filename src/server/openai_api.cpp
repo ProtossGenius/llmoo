@@ -2,6 +2,7 @@
 #include "llmoo/server/chat_template.hpp"
 #include "llmoo/media/audio_dsp.hpp"
 #include "llmoo/media/image_io.hpp"
+#include "admin_dashboard_html.hpp"
 #include "httplib.h"
 
 #include <algorithm>
@@ -9,6 +10,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <functional>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -1046,9 +1050,44 @@ std::string format_shared_prefix_response(const std::string&       req_id,
     return os.str();
 }
 
-} // namespace
+struct ResolvedTarget {
+    Model*                             model = nullptr;
+    std::mutex*                        mu    = nullptr;
+    std::string                        model_id;
+    std::shared_ptr<ManagedModelEntry> pool_ref;
+    ServerModelPool*                   pool  = nullptr;
 
-void register_shared_prefix_routes(httplib::Server& svr, OpenAiServerContext& ctx, bool include_meta_routes) {
+    explicit operator bool() const noexcept { return model != nullptr && mu != nullptr; }
+    void touch() const {
+        if (pool && pool_ref) pool->touch_model(pool_ref);
+    }
+};
+
+using TargetResolver = std::function<ResolvedTarget(const std::string&)>;
+using ModelsListFn   = std::function<std::vector<std::string>()>;
+
+std::string encode_f32_vec_b64(const std::vector<float>& vals) {
+    if (vals.empty()) return {};
+    std::string raw(reinterpret_cast<const char*>(vals.data()), vals.size() * sizeof(float));
+    return media::base64_encode(raw);
+}
+
+bool decode_f32_vec_b64(const std::string& b64, std::vector<float>& out) {
+    out.clear();
+    if (b64.empty()) return true;
+    std::string raw;
+    if (!media::base64_decode(b64, raw)) return false;
+    if ((raw.size() % sizeof(float)) != 0) return false;
+    out.resize(raw.size() / sizeof(float));
+    if (!out.empty()) std::memcpy(out.data(), raw.data(), raw.size());
+    return true;
+}
+
+void register_shared_prefix_routes_impl(httplib::Server& svr,
+                                        TargetResolver   resolve,
+                                        ModelsListFn     list_models,
+                                        ServerModelPool* pool_ptr,
+                                        bool             include_meta_routes) {
     if (include_meta_routes) {
         svr.set_default_headers({
             {"Access-Control-Allow-Origin", "*"},
@@ -1058,29 +1097,42 @@ void register_shared_prefix_routes(httplib::Server& svr, OpenAiServerContext& ct
         svr.Options(R"(/.*)", [](const httplib::Request&, httplib::Response& res) {
             res.status = 204;
         });
-        svr.Get("/health", [&ctx](const httplib::Request&, httplib::Response& res) {
+        svr.Get("/health", [resolve, pool_ptr](const httplib::Request&, httplib::Response& res) {
+            auto target = resolve("");
             std::ostringstream os;
-            os << "{\"status\":\"ok\",\"mode\":\"shared_prefix\""
-               << ",\"backend\":" << json_quote(ctx.model.backend_name())
-               << ",\"model\":" << json_quote(ctx.model_id)
-               << ",\"arch\":" << json_quote(ctx.model.config().arch)
-               << ",\"n_ctx\":" << ctx.model.config().get_int("n_ctx", 0)
-               << ",\"mtp\":" << (ctx.model.has_mtp() ? "true" : "false")
-               << "}";
+            os << "{\"status\":\"ok\",\"mode\":\"shared_prefix\"";
+            if (target) {
+                os << ",\"backend\":" << json_quote(target.model->backend_name())
+                   << ",\"model\":" << json_quote(target.model_id)
+                   << ",\"arch\":" << json_quote(target.model->config().arch)
+                   << ",\"n_ctx\":" << target.model->config().get_int("n_ctx", 0)
+                   << ",\"mtp\":" << (target.model->has_mtp() ? "true" : "false");
+            } else if (pool_ptr) {
+                auto h = pool_ptr->health_snapshot();
+                os << ",\"backend\":" << json_quote(h.backend) << ",\"loaded_models\":" << h.loaded_models;
+            }
+            os << "}";
             res.set_content(os.str(), "application/json");
         });
-        svr.Get("/v1/models", [&ctx](const httplib::Request&, httplib::Response& res) {
+        svr.Get("/v1/models", [list_models](const httplib::Request&, httplib::Response& res) {
+            const int64_t now = unix_timestamp_now();
+            const auto ids = list_models();
             std::ostringstream os;
-            os << "{\"object\":\"list\",\"data\":[{\"id\":" << json_quote(ctx.model_id)
-               << ",\"object\":\"model\",\"created\":" << unix_timestamp_now()
-               << ",\"owned_by\":\"llmoo\"}]}";
+            os << "{\"object\":\"list\",\"data\":[";
+            for (size_t i = 0; i < ids.size(); ++i) {
+                if (i > 0) os << ",";
+                os << "{\"id\":" << json_quote(ids[i])
+                   << ",\"object\":\"model\",\"created\":" << now
+                   << ",\"owned_by\":\"llmoo\"}";
+            }
+            os << "]}";
             res.set_content(os.str(), "application/json");
         });
     }
 
     // POST /v1/shared_prefix/completions
     // 请求体: {"prefix": "...", "suffixes": ["...", ...], "max_tokens": 64, "model": "..."}
-    svr.Post("/v1/shared_prefix/completions", [&ctx](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/shared_prefix/completions", [resolve](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -1100,6 +1152,15 @@ void register_shared_prefix_routes(httplib::Server& svr, OpenAiServerContext& ct
             return;
         }
 
+        const std::string req_model = body["model"].is_string() ? body["model"].as_string() : "";
+        auto target = resolve(req_model);
+        if (!target) {
+            res.status = 503;
+            res.set_content(make_error_json("No model loaded on llmoo_server", "service_unavailable"), "application/json");
+            return;
+        }
+        target.touch();
+
         std::vector<String> suffixes;
         suffixes.reserve(body["suffixes"].as_array().size());
         for (const auto& item : body["suffixes"].as_array()) {
@@ -1112,15 +1173,13 @@ void register_shared_prefix_routes(httplib::Server& svr, OpenAiServerContext& ct
         }
 
         GenerateOptions opts = parse_generate_options(body, 64);
-        const std::string model_name = body["model"].is_string() && !body["model"].as_string().empty()
-                                           ? body["model"].as_string()
-                                           : ctx.model_id;
+        const std::string model_name = !req_model.empty() ? req_model : target.model_id;
 
         SharedPrefixOutput sp_out;
         bool ok = false;
         {
-            std::lock_guard<std::mutex> lk(ctx.mu);
-            ok = ctx.model.generate_shared_prefix(String(body["prefix"].as_string()), suffixes, opts, sp_out);
+            std::lock_guard<std::mutex> lk(*target.mu);
+            ok = target.model->generate_shared_prefix(String(body["prefix"].as_string()), suffixes, opts, sp_out);
         }
         if (!ok) {
             res.status = 500;
@@ -1136,7 +1195,7 @@ void register_shared_prefix_routes(httplib::Server& svr, OpenAiServerContext& ct
 
     // POST /v1/shared_prefix/chat/completions
     // 请求体: {"shared_messages": [...], "requests": [{"messages": [...]}, ...], "max_tokens": 64}
-    svr.Post("/v1/shared_prefix/chat/completions", [&ctx](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/shared_prefix/chat/completions", [resolve](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -1156,7 +1215,16 @@ void register_shared_prefix_routes(httplib::Server& svr, OpenAiServerContext& ct
             return;
         }
 
-        const std::string arch = ctx.model.config().arch;
+        const std::string req_model = body["model"].is_string() ? body["model"].as_string() : "";
+        auto target = resolve(req_model);
+        if (!target) {
+            res.status = 503;
+            res.set_content(make_error_json("No model loaded on llmoo_server", "service_unavailable"), "application/json");
+            return;
+        }
+        target.touch();
+
+        const std::string arch = target.model->config().arch;
         const std::string shared_prefix = format_chat_prompt_for_arch(arch, body["shared_messages"], /*add_generation_prompt=*/false);
         std::vector<String> suffixes;
         suffixes.reserve(body["requests"].as_array().size());
@@ -1175,15 +1243,13 @@ void register_shared_prefix_routes(httplib::Server& svr, OpenAiServerContext& ct
         }
 
         GenerateOptions opts = parse_generate_options(body, 64);
-        const std::string model_name = body["model"].is_string() && !body["model"].as_string().empty()
-                                           ? body["model"].as_string()
-                                           : ctx.model_id;
+        const std::string model_name = !req_model.empty() ? req_model : target.model_id;
 
         SharedPrefixOutput sp_out;
         bool ok = false;
         {
-            std::lock_guard<std::mutex> lk(ctx.mu);
-            ok = ctx.model.generate_shared_prefix(String(shared_prefix), suffixes, opts, sp_out);
+            std::lock_guard<std::mutex> lk(*target.mu);
+            ok = target.model->generate_shared_prefix(String(shared_prefix), suffixes, opts, sp_out);
         }
         if (!ok) {
             res.status = 500;
@@ -1198,7 +1264,10 @@ void register_shared_prefix_routes(httplib::Server& svr, OpenAiServerContext& ct
     });
 }
 
-void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
+void register_openai_routes_impl(httplib::Server& svr,
+                                 TargetResolver   resolve,
+                                 ModelsListFn     list_models,
+                                 ServerModelPool* pool_ptr) {
     svr.set_default_headers({
         {"Access-Control-Allow-Origin", "*"},
         {"Access-Control-Allow-Methods", "GET, POST, OPTIONS"},
@@ -1210,33 +1279,50 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
     });
 
     // GET /health
-    svr.Get("/health", [&ctx](const httplib::Request&, httplib::Response& res) {
+    svr.Get("/health", [resolve, pool_ptr](const httplib::Request&, httplib::Response& res) {
+        auto target = resolve("");
         std::ostringstream os;
-        os << "{\"status\":\"ok\""
-           << ",\"backend\":" << json_quote(ctx.model.backend_name())
-           << ",\"model\":" << json_quote(ctx.model_id)
-           << ",\"arch\":" << json_quote(ctx.model.config().arch)
-           << ",\"n_ctx\":" << ctx.model.config().get_int("n_ctx", 0)
-           << ",\"mtp\":" << (ctx.model.has_mtp() ? "true" : "false")
-           << "}";
+        os << "{\"status\":\"ok\"";
+        if (target) {
+            os << ",\"backend\":" << json_quote(target.model->backend_name())
+               << ",\"model\":" << json_quote(target.model_id)
+               << ",\"arch\":" << json_quote(target.model->config().arch)
+               << ",\"n_ctx\":" << target.model->config().get_int("n_ctx", 0)
+               << ",\"mtp\":" << (target.model->has_mtp() ? "true" : "false");
+        }
+        if (pool_ptr) {
+            auto h = pool_ptr->health_snapshot();
+            if (!target) {
+                os << ",\"backend\":" << json_quote(h.backend);
+            }
+            os << ",\"loaded_models\":" << h.loaded_models
+               << ",\"default_ttl_seconds\":" << h.default_ttl_sec;
+        }
+        os << "}";
         res.set_content(os.str(), "application/json");
     });
 
     // GET /v1/models
-    svr.Get("/v1/models", [&ctx](const httplib::Request&, httplib::Response& res) {
+    svr.Get("/v1/models", [list_models](const httplib::Request&, httplib::Response& res) {
         const int64_t now = unix_timestamp_now();
+        const auto ids = list_models();
         std::ostringstream os;
-        os << "{\"object\":\"list\",\"data\":[{"
-           << "\"id\":" << json_quote(ctx.model_id)
-           << ",\"object\":\"model\""
-           << ",\"created\":" << now
-           << ",\"owned_by\":\"llmoo\""
-           << "}]}";
+        os << "{\"object\":\"list\",\"data\":[";
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (i > 0) os << ",";
+            os << "{"
+               << "\"id\":" << json_quote(ids[i])
+               << ",\"object\":\"model\""
+               << ",\"created\":" << now
+               << ",\"owned_by\":\"llmoo\""
+               << "}";
+        }
+        os << "]}";
         res.set_content(os.str(), "application/json");
     });
 
     // POST /v1/responses (OpenAI Responses API, compatible with Codex CLI + Qwen tool calls + MTP)
-    svr.Post("/v1/responses", [&ctx](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/responses", [resolve](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -1251,17 +1337,24 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
             return;
         }
 
+        const std::string req_model = body["model"].is_string() ? body["model"].as_string() : "";
+        auto target = resolve(req_model);
+        if (!target) {
+            res.status = 503;
+            res.set_content(make_error_json("No model loaded on llmoo_server", "service_unavailable"), "application/json");
+            return;
+        }
+        target.touch();
+
         std::unordered_set<std::string> custom_tools;
-        const std::string arch    = ctx.model.config().arch;
+        const std::string arch    = target.model->config().arch;
         const bool        is_muse = is_muse_glimmer_arch(arch);
         const std::string prompt  = format_responses_prompt(arch, body, custom_tools);
         const bool        stream  = body["stream"].as_bool(false);
         GenerateOptions   opts    = parse_generate_options(body, 65536);
         const std::string resp_id = next_request_id("resp");
         const int64_t     created = unix_timestamp_now();
-        const std::string model_name = body["model"].is_string() && !body["model"].as_string().empty()
-                                           ? body["model"].as_string()
-                                           : ctx.model_id;
+        const std::string model_name = !req_model.empty() ? req_model : target.model_id;
 
         std::printf("\n[llmoo/resp] START id=%s stream=%s effort=%s custom_tools=%zu prompt_bytes=%zu max_new=%d\n",
                     resp_id.c_str(), stream ? "true" : "false", resolve_reasoning_effort(body).c_str(),
@@ -1273,8 +1366,8 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
             GenerateStats stats;
             std::printf("[llmoo/resp] DECODE(%s) >>>\n", resp_id.c_str());
             {
-                std::lock_guard<std::mutex> lk(ctx.mu);
-                stats = ctx.model.generate_stream(
+                std::lock_guard<std::mutex> lk(*target.mu);
+                stats = target.model->generate_stream(
                     String(prompt), opts,
                     [&](const std::string& delta, int32_t) -> bool {
                         raw_text += delta;
@@ -1306,7 +1399,7 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
         res.set_header("Connection", "keep-alive");
         res.set_chunked_content_provider(
             "text/event-stream",
-            [&ctx, prompt, opts, resp_id, created, model_name, custom_tools, is_muse](size_t, httplib::DataSink& sink) {
+            [target, prompt, opts, resp_id, created, model_name, custom_tools, is_muse](size_t, httplib::DataSink& sink) {
                 auto send_event = [&](const char* event_name, const std::string& json_payload) -> bool {
                     if (!sink.is_writable()) return false;
                     std::string frame = std::string("event: ") + event_name + "\ndata: " + json_payload + "\n\n";
@@ -1359,8 +1452,8 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
                 std::printf("[llmoo/resp] DECODE(%s) >>>\n", resp_id.c_str());
                 std::fflush(stdout);
                 {
-                    std::lock_guard<std::mutex> lk(ctx.mu);
-                    stats = ctx.model.generate_stream(
+                    std::lock_guard<std::mutex> lk(*target.mu);
+                    stats = target.model->generate_stream(
                         String(prompt), opts,
                         [&](const std::string& delta, int32_t) -> bool {
                             raw_text += delta;
@@ -1526,7 +1619,7 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
     });
 
     // POST /v1/chat/completions
-    svr.Post("/v1/chat/completions", [&ctx](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/chat/completions", [resolve](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -1541,7 +1634,16 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
             return;
         }
 
-        const std::string arch    = ctx.model.config().arch;
+        const std::string req_model = body["model"].is_string() ? body["model"].as_string() : "";
+        auto target = resolve(req_model);
+        if (!target) {
+            res.status = 503;
+            res.set_content(make_error_json("No model loaded on llmoo_server", "service_unavailable"), "application/json");
+            return;
+        }
+        target.touch();
+
+        const std::string arch    = target.model->config().arch;
         const std::string prompt  = format_chat_prompt_for_arch(arch, body["messages"], /*add_generation_prompt=*/true);
         const bool        stream  = body["stream"].as_bool(false);
         GenerateOptions   opts    = parse_generate_options(body, 256);
@@ -1550,16 +1652,14 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
         }
         const std::string req_id  = next_request_id("chatcmpl");
         const int64_t     created = unix_timestamp_now();
-        const std::string model_name = body["model"].is_string() && !body["model"].as_string().empty()
-                                           ? body["model"].as_string()
-                                           : ctx.model_id;
+        const std::string model_name = !req_model.empty() ? req_model : target.model_id;
 
         if (!stream) {
             std::string full_text;
             GenerateStats stats;
             {
-                std::lock_guard<std::mutex> lk(ctx.mu);
-                stats = ctx.model.generate_stream(
+                std::lock_guard<std::mutex> lk(*target.mu);
+                stats = target.model->generate_stream(
                     String(prompt), opts,
                     [&](const std::string& delta, int32_t) -> bool {
                         full_text += delta;
@@ -1588,7 +1688,7 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
         res.set_header("Connection", "keep-alive");
         res.set_chunked_content_provider(
             "text/event-stream",
-            [&ctx, prompt, opts, req_id, created, model_name](size_t, httplib::DataSink& sink) {
+            [target, prompt, opts, req_id, created, model_name](size_t, httplib::DataSink& sink) {
                 auto send_sse = [&](const std::string& json_payload) -> bool {
                     if (!sink.is_writable()) return false;
                     std::string frame = "data: " + json_payload + "\n\n";
@@ -1611,8 +1711,8 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
 
                 GenerateStats stats;
                 {
-                    std::lock_guard<std::mutex> lk(ctx.mu);
-                    stats = ctx.model.generate_stream(
+                    std::lock_guard<std::mutex> lk(*target.mu);
+                    stats = target.model->generate_stream(
                         String(prompt), opts,
                         [&](const std::string& delta, int32_t) -> bool {
                             std::ostringstream os;
@@ -1652,7 +1752,7 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
     });
 
     // POST /v1/completions
-    svr.Post("/v1/completions", [&ctx](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/completions", [resolve](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -1667,21 +1767,28 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
             return;
         }
 
+        const std::string req_model = body["model"].is_string() ? body["model"].as_string() : "";
+        auto target = resolve(req_model);
+        if (!target) {
+            res.status = 503;
+            res.set_content(make_error_json("No model loaded on llmoo_server", "service_unavailable"), "application/json");
+            return;
+        }
+        target.touch();
+
         const std::string prompt  = body["prompt"].as_string();
         const bool        stream  = body["stream"].as_bool(false);
         GenerateOptions   opts    = parse_generate_options(body, 128);
         const std::string req_id  = next_request_id("cmpl");
         const int64_t     created = unix_timestamp_now();
-        const std::string model_name = body["model"].is_string() && !body["model"].as_string().empty()
-                                           ? body["model"].as_string()
-                                           : ctx.model_id;
+        const std::string model_name = !req_model.empty() ? req_model : target.model_id;
 
         if (!stream) {
             std::string full_text;
             GenerateStats stats;
             {
-                std::lock_guard<std::mutex> lk(ctx.mu);
-                stats = ctx.model.generate_stream(
+                std::lock_guard<std::mutex> lk(*target.mu);
+                stats = target.model->generate_stream(
                     String(prompt), opts,
                     [&](const std::string& delta, int32_t) -> bool {
                         full_text += delta;
@@ -1709,7 +1816,7 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
         res.set_header("Connection", "keep-alive");
         res.set_chunked_content_provider(
             "text/event-stream",
-            [&ctx, prompt, opts, req_id, created, model_name](size_t, httplib::DataSink& sink) {
+            [target, prompt, opts, req_id, created, model_name](size_t, httplib::DataSink& sink) {
                 auto send_sse = [&](const std::string& json_payload) -> bool {
                     if (!sink.is_writable()) return false;
                     std::string frame = "data: " + json_payload + "\n\n";
@@ -1718,8 +1825,8 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
 
                 GenerateStats stats;
                 {
-                    std::lock_guard<std::mutex> lk(ctx.mu);
-                    stats = ctx.model.generate_stream(
+                    std::lock_guard<std::mutex> lk(*target.mu);
+                    stats = target.model->generate_stream(
                         String(prompt), opts,
                         [&](const std::string& delta, int32_t) -> bool {
                             std::ostringstream os;
@@ -1758,7 +1865,7 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
     });
 
     // POST /v1/embeddings
-    svr.Post("/v1/embeddings", [&ctx](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/embeddings", [resolve](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -1787,9 +1894,16 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
             return;
         }
 
-        const std::string model_name = body["model"].is_string() && !body["model"].as_string().empty()
-                                           ? body["model"].as_string()
-                                           : ctx.model_id;
+        const std::string req_model = body["model"].is_string() ? body["model"].as_string() : "";
+        auto target = resolve(req_model);
+        if (!target) {
+            res.status = 503;
+            res.set_content(make_error_json("No model loaded on llmoo_server", "service_unavailable"), "application/json");
+            return;
+        }
+        target.touch();
+
+        const std::string model_name = !req_model.empty() ? req_model : target.model_id;
         int total_tokens = 0;
         std::ostringstream os;
         os << "{\"object\":\"list\",\"data\":[";
@@ -1798,18 +1912,18 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
             std::vector<float> vec;
             int n_tok = 0;
             {
-                std::lock_guard<std::mutex> lk(ctx.mu);
-                auto toks = ctx.model.encode(String(inputs[idx]));
+                std::lock_guard<std::mutex> lk(*target.mu);
+                auto toks = target.model->encode(String(inputs[idx]));
                 if (toks.empty()) {
-                    const int vcap = std::max(2, ctx.model.config().get_int("n_vocab", 256));
+                    const int vcap = std::max(2, target.model->config().get_int("n_vocab", 256));
                     for (unsigned char c : inputs[idx]) toks.push_back(static_cast<int32_t>(c % vcap));
                     if (toks.empty()) toks.push_back(1);
                 }
                 n_tok = static_cast<int>(toks.size());
                 total_tokens += n_tok;
-                ctx.model.reset_caches();
+                target.model->reset_caches();
                 std::vector<float> out;
-                if (ctx.model.forward_tokens(toks, 0, out) && !out.empty()) {
+                if (target.model->forward_tokens(toks, 0, out) && !out.empty()) {
                     // Cap embedding dimensionality cleanly if running against a full vocab LM head
                     const size_t dim = std::min<size_t>(out.size(), 1024u);
                     vec.assign(out.begin(), out.begin() + static_cast<ptrdiff_t>(dim));
@@ -1843,15 +1957,19 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
     });
 
     // POST /v1/audio/transcriptions (Whisper / ASR, multipart WAV or JSON audio_b64)
-    svr.Post("/v1/audio/transcriptions", [&ctx](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/audio/transcriptions", [resolve](const httplib::Request& req, httplib::Response& res) {
         std::string wav_bytes;
         std::string prompt_hint;
+        std::string req_model;
         if (req.is_multipart_form_data()) {
             if (req.form.has_file("file")) {
                 wav_bytes = req.form.get_file("file").content;
             }
             if (req.form.has_field("prompt")) {
                 prompt_hint = req.form.get_field("prompt");
+            }
+            if (req.form.has_field("model")) {
+                req_model = req.form.get_field("model");
             }
         } else {
             try {
@@ -1861,6 +1979,7 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
                         (void)media::base64_decode(body["audio_b64"].as_string(), wav_bytes);
                     }
                     if (body["prompt"].is_string()) prompt_hint = body["prompt"].as_string();
+                    if (body["model"].is_string()) req_model = body["model"].as_string();
                 }
             } catch (...) {}
         }
@@ -1875,17 +1994,18 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
         int n_frames = 0;
         std::vector<float> mel = media::compute_log_mel_80(wav.samples, n_frames, wav.sample_rate);
         std::string transcript;
-        {
-            std::lock_guard<std::mutex> lk(ctx.mu);
-            if (ctx.model.config().arch == "whisper" || ctx.model.config().arch == "whisper_asr") {
+        if (auto target = resolve(req_model)) {
+            target.touch();
+            std::lock_guard<std::mutex> lk(*target.mu);
+            if (target.model->config().arch == "whisper" || target.model->config().arch == "whisper_asr") {
                 std::vector<float> logits;
-                if (ctx.model.forward_batch(mel, n_frames, logits) && !logits.empty()) {
-                    const int vocab = std::max(1, ctx.model.config().get_int("n_vocab", 1));
+                if (target.model->forward_batch(mel, n_frames, logits) && !logits.empty()) {
+                    const int vocab = std::max(1, target.model->config().get_int("n_vocab", 1));
                     const int out_steps = std::max(1, static_cast<int>(logits.size()) / vocab);
                     for (int t = 0; t < std::min(out_steps, 64); ++t) {
                         const float* row = logits.data() + static_cast<size_t>(t) * vocab;
                         int best = static_cast<int>(std::max_element(row, row + vocab) - row);
-                        transcript += ctx.model.decode_token(best).c_str();
+                        transcript += target.model->decode_token(best).c_str();
                     }
                 }
             }
@@ -1909,7 +2029,7 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
     });
 
     // POST /v1/audio/speech (TTS -> PCM16 WAV)
-    svr.Post("/v1/audio/speech", [&ctx](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/audio/speech", [resolve](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -1927,18 +2047,20 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
         const std::string text  = body["input"].as_string();
         const std::string voice = body["voice"].is_string() ? body["voice"].as_string() : "alloy";
         const float       speed = static_cast<float>(body["speed"].as_double(1.0));
+        const std::string req_model = body["model"].is_string() ? body["model"].as_string() : "";
 
         std::vector<float> mel_frames;
         int n_frames = 0;
-        {
-            std::lock_guard<std::mutex> lk(ctx.mu);
-            if (ctx.model.config().arch == "codec_tts" || ctx.model.config().arch == "voice_conv") {
-                auto toks = ctx.model.encode(String(text));
+        if (auto target = resolve(req_model)) {
+            target.touch();
+            std::lock_guard<std::mutex> lk(*target.mu);
+            if (target.model->config().arch == "codec_tts" || target.model->config().arch == "voice_conv") {
+                auto toks = target.model->encode(String(text));
                 if (toks.empty()) {
-                    const int vcap = std::max(2, ctx.model.config().get_int("n_vocab", 256));
+                    const int vcap = std::max(2, target.model->config().get_int("n_vocab", 256));
                     for (unsigned char c : text) toks.push_back(static_cast<int32_t>(c % vcap));
                 }
-                if (ctx.model.forward_tokens(toks, 0, mel_frames) && !mel_frames.empty()) {
+                if (target.model->forward_tokens(toks, 0, mel_frames) && !mel_frames.empty()) {
                     n_frames = std::max(1, static_cast<int>(mel_frames.size()) / 80);
                 }
             }
@@ -1991,7 +2113,7 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
     });
 
     // POST /v1/images/generations (Text-to-Image DiT -> PNG b64_json)
-    svr.Post("/v1/images/generations", [&ctx](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/images/generations", [resolve](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -2007,6 +2129,8 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
         }
 
         const std::string prompt = body["prompt"].as_string();
+        const std::string req_model = body["model"].is_string() ? body["model"].as_string() : "";
+        auto target = resolve(req_model);
         const int n_images = std::max(1, std::min(4, static_cast<int>(body["n"].as_int(1))));
         int width = 64, height = 64;
         if (body["size"].is_string()) {
@@ -2049,13 +2173,14 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
 
             std::vector<float> patch_out;
             bool ran_loaded = false;
-            {
-                std::lock_guard<std::mutex> lk(ctx.mu);
-                if (ctx.model.config().arch == "image_gen" || ctx.model.config().arch == "dit") {
-                    const int m_in = ctx.model.config().get_int("input_dim", in_dim);
+            if (target) {
+                target.touch();
+                std::lock_guard<std::mutex> lk(*target.mu);
+                if (target.model->config().arch == "image_gen" || target.model->config().arch == "dit") {
+                    const int m_in = target.model->config().get_int("input_dim", in_dim);
                     std::vector<float> m_lat(static_cast<size_t>(n_patches) * m_in, 0.0f);
                     for (size_t k = 0; k < m_lat.size(); ++k) m_lat[k] = latents[k % latents.size()];
-                    ran_loaded = ctx.model.forward_batch(m_lat, n_patches, patch_out);
+                    ran_loaded = target.model->forward_batch(m_lat, n_patches, patch_out);
                 }
             }
             if (!ran_loaded || patch_out.empty()) {
@@ -2085,7 +2210,647 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
     });
 
     // 同时在主 OpenAI 服务上暴露同头多请求扩展路由
-    register_shared_prefix_routes(svr, ctx, /*include_meta_routes=*/false);
+    register_shared_prefix_routes_impl(svr, resolve, list_models, pool_ptr, /*include_meta_routes=*/false);
+}
+
+} // namespace
+
+void register_shared_prefix_routes(httplib::Server& svr, OpenAiServerContext& ctx, bool include_meta_routes) {
+    TargetResolver resolver = [&ctx](const std::string&) -> ResolvedTarget {
+        return ResolvedTarget{&ctx.model, &ctx.mu, ctx.model_id, nullptr, nullptr};
+    };
+    ModelsListFn list_fn = [&ctx]() -> std::vector<std::string> {
+        return {ctx.model_id};
+    };
+    register_shared_prefix_routes_impl(svr, std::move(resolver), std::move(list_fn), nullptr, include_meta_routes);
+}
+
+void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
+    TargetResolver resolver = [&ctx](const std::string&) -> ResolvedTarget {
+        return ResolvedTarget{&ctx.model, &ctx.mu, ctx.model_id, nullptr, nullptr};
+    };
+    ModelsListFn list_fn = [&ctx]() -> std::vector<std::string> {
+        return {ctx.model_id};
+    };
+    register_openai_routes_impl(svr, std::move(resolver), std::move(list_fn), nullptr);
+}
+
+void register_server_pool_routes(httplib::Server& svr, ServerModelPool& pool) {
+    TargetResolver resolver = [&pool](const std::string& req_model) -> ResolvedTarget {
+        auto entry = pool.resolve_model(req_model);
+        if (!entry || !entry->model) return ResolvedTarget{};
+        return ResolvedTarget{entry->model.get(), &entry->exec_mu, entry->model_id, entry, &pool};
+    };
+    ModelsListFn list_fn = [&pool]() -> std::vector<std::string> {
+        std::vector<std::string> ids;
+        for (const auto& s : pool.list_models()) ids.push_back(s.model_id);
+        return ids;
+    };
+
+    // 1. Mount all standard OpenAI & Shared-Prefix routes backed by the multi-model pool
+    register_openai_routes_impl(svr, std::move(resolver), std::move(list_fn), &pool);
+
+    // 2. Self-Contained HTML Control Dashboard (GET / and GET /admin)
+    auto serve_dashboard = [](const httplib::Request&, httplib::Response& res) {
+        res.set_content(kAdminDashboardHtml, "text/html; charset=utf-8");
+    };
+    svr.Get("/", serve_dashboard);
+    svr.Get("/admin", serve_dashboard);
+
+    // 3. GET /api/v1/health
+    svr.Get("/api/v1/health", [&pool](const httplib::Request&, httplib::Response& res) {
+        const auto h = pool.health_snapshot();
+        std::ostringstream os;
+        os << "{\"status\":\"ok\""
+           << ",\"pid\":" << h.pid
+           << ",\"host\":" << json_quote(h.host)
+           << ",\"port\":" << h.port
+           << ",\"backend\":" << json_quote(h.backend)
+           << ",\"default_ttl_seconds\":" << h.default_ttl_sec
+           << ",\"loaded_models\":" << h.loaded_models
+           << ",\"active_models\":" << h.active_models
+           << ",\"idle_models\":" << h.idle_models
+           << ",\"pinned_models\":" << h.pinned_models
+           << ",\"total_weight_bytes\":" << h.total_weight_bytes
+           << ",\"total_cache_bytes\":" << h.total_cache_bytes
+           << ",\"total_vram_bytes\":" << (h.total_weight_bytes + h.total_cache_bytes)
+           << ",\"started_at\":" << h.started_at
+           << ",\"uptime_sec\":" << h.uptime_sec
+           << ",\"serving_schedule_supported\":" << (h.serving_schedule_supported ? "true" : "false")
+           << "}";
+        res.set_content(os.str(), "application/json");
+    });
+
+    // 4. GET /api/v1/models
+    svr.Get("/api/v1/models", [&pool](const httplib::Request&, httplib::Response& res) {
+        const auto list = pool.list_models();
+        std::ostringstream os;
+        os << "{\"default_ttl_seconds\":" << pool.default_ttl_seconds() << ",\"models\":[";
+        for (size_t i = 0; i < list.size(); ++i) {
+            const auto& m = list[i];
+            if (i > 0) os << ",";
+            os << "{\"model_id\":" << json_quote(m.model_id)
+               << ",\"model_path\":" << json_quote(m.model_path)
+               << ",\"oom_path\":" << json_quote(m.oom_path)
+               << ",\"backend\":" << json_quote(m.backend)
+               << ",\"arch\":" << json_quote(m.arch)
+               << ",\"n_ctx\":" << m.n_ctx
+               << ",\"vocab_size\":" << m.vocab_size
+               << ",\"weight_bytes\":" << m.weight_bytes
+               << ",\"cache_bytes\":" << m.cache_bytes
+               << ",\"vram_bytes\":" << (m.weight_bytes + m.cache_bytes)
+               << ",\"pinned\":" << (m.pinned ? "true" : "false")
+               << ",\"has_mtp\":" << (m.has_mtp ? "true" : "false")
+               << ",\"serving_schedule\":" << (m.serving_schedule ? "true" : "false")
+               << ",\"status\":" << json_quote(m.status)
+               << ",\"active_leases\":" << m.active_leases
+               << ",\"client_pids\":[";
+            for (size_t k = 0; k < m.client_pids.size(); ++k) {
+                if (k > 0) os << ",";
+                os << m.client_pids[k];
+            }
+            os << "],\"client_cmds\":[";
+            for (size_t k = 0; k < m.client_cmds.size(); ++k) {
+                if (k > 0) os << ",";
+                os << json_quote(m.client_cmds[k]);
+            }
+            os << "],\"ttl_seconds\":" << m.ttl_seconds
+               << ",\"remaining_ttl_sec\":" << m.remaining_ttl_sec
+               << ",\"loaded_at\":" << m.loaded_at
+               << ",\"last_used_at\":" << m.last_used_at
+               << ",\"idle_since\":" << m.idle_since
+               << ",\"request_count\":" << m.request_count
+               << "}";
+        }
+        os << "]}";
+        res.set_content(os.str(), "application/json");
+    });
+
+    // 5. POST /api/v1/models/load
+    svr.Post("/api/v1/models/load", [&pool](const httplib::Request& req, httplib::Response& res) {
+        JsonValue body;
+        try {
+            body = JsonValue::parse(req.body);
+        } catch (const std::exception& ex) {
+            res.status = 400;
+            res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+            return;
+        }
+        if (!body.is_object() || !body["model_path"].is_string() || body["model_path"].as_string().empty()) {
+            res.status = 400;
+            res.set_content(make_error_json("Field 'model_path' is required"), "application/json");
+            return;
+        }
+        ModelLoadRequest lreq;
+        lreq.model_path  = body["model_path"].as_string();
+        lreq.oom_path    = body["oom_path"].as_string();
+        lreq.model_id    = body["model_id"].as_string();
+        lreq.max_ctx     = static_cast<int>(body["max_ctx"].as_int(4096));
+        lreq.pin         = body["pin"].as_bool(false);
+        lreq.use_mtp     = body["use_mtp"].as_bool(false);
+        lreq.n_drafts    = static_cast<int>(body["n_drafts"].as_int(0));
+        lreq.apply_use   = body["apply_use"].as_bool(false);
+        lreq.ttl_seconds = static_cast<int>(body["ttl_seconds"].as_int(0));
+
+        std::string model_id;
+        bool reused = false;
+        std::string err;
+        if (!pool.load_model(lreq, model_id, reused, &err)) {
+            res.status = 500;
+            res.set_content(make_error_json(err.empty() ? "Failed to load model" : err, "server_error"),
+                            "application/json");
+            return;
+        }
+        auto entry = pool.resolve_model(model_id);
+        std::ostringstream os;
+        os << "{\"ok\":true"
+           << ",\"model_id\":" << json_quote(model_id)
+           << ",\"reused\":" << (reused ? "true" : "false");
+        if (entry && entry->model) {
+            os << ",\"backend\":" << json_quote(entry->model->backend_name())
+               << ",\"arch\":" << json_quote(entry->model->config().arch)
+               << ",\"weight_bytes\":" << entry->weight_bytes
+               << ",\"cache_bytes\":" << entry->cache_bytes
+               << ",\"pinned\":" << (entry->pinned ? "true" : "false")
+               << ",\"ttl_seconds\":" << entry->ttl_seconds;
+        }
+        os << "}";
+        res.set_content(os.str(), "application/json");
+    });
+
+    // 6. POST /api/v1/models/unload
+    svr.Post("/api/v1/models/unload", [&pool](const httplib::Request& req, httplib::Response& res) {
+        JsonValue body;
+        try {
+            body = JsonValue::parse(req.body);
+        } catch (const std::exception& ex) {
+            res.status = 400;
+            res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+            return;
+        }
+        if (!body.is_object()) {
+            res.status = 400;
+            res.set_content(make_error_json("JSON object required"), "application/json");
+            return;
+        }
+        if (body["all_idle"].as_bool(false)) {
+            std::vector<std::string> ids;
+            const size_t n = pool.unload_all_idle(&ids);
+            std::ostringstream os;
+            os << "{\"ok\":true,\"unloaded_count\":" << n << ",\"unloaded_ids\":[";
+            for (size_t i = 0; i < ids.size(); ++i) {
+                if (i > 0) os << ",";
+                os << json_quote(ids[i]);
+            }
+            os << "]}";
+            res.set_content(os.str(), "application/json");
+            return;
+        }
+        const std::string model_id = body["model_id"].as_string();
+        if (model_id.empty()) {
+            res.status = 400;
+            res.set_content(make_error_json("Provide 'model_id' or 'all_idle': true"), "application/json");
+            return;
+        }
+        const bool force = body["force"].as_bool(true);
+        std::string err;
+        if (!pool.unload_model(model_id, force, &err)) {
+            res.status = 404;
+            res.set_content(make_error_json(err), "application/json");
+            return;
+        }
+        std::ostringstream os;
+        os << "{\"ok\":true,\"unloaded_count\":1,\"unloaded_ids\":[" << json_quote(model_id) << "]}";
+        res.set_content(os.str(), "application/json");
+    });
+
+    // 7. POST /api/v1/models/pin
+    svr.Post("/api/v1/models/pin", [&pool](const httplib::Request& req, httplib::Response& res) {
+        JsonValue body;
+        try {
+            body = JsonValue::parse(req.body);
+        } catch (const std::exception& ex) {
+            res.status = 400;
+            res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+            return;
+        }
+        const std::string model_id = body["model_id"].as_string();
+        if (model_id.empty()) {
+            res.status = 400;
+            res.set_content(make_error_json("Field 'model_id' is required"), "application/json");
+            return;
+        }
+        const bool pinned = body["pinned"].as_bool(true);
+        std::string err;
+        if (!pool.set_pin(model_id, pinned, &err)) {
+            res.status = 404;
+            res.set_content(make_error_json(err), "application/json");
+            return;
+        }
+        std::ostringstream os;
+        os << "{\"ok\":true,\"model_id\":" << json_quote(model_id)
+           << ",\"pinned\":" << (pinned ? "true" : "false") << "}";
+        res.set_content(os.str(), "application/json");
+    });
+
+    // 8. POST /api/v1/models/ttl
+    svr.Post("/api/v1/models/ttl", [&pool](const httplib::Request& req, httplib::Response& res) {
+        JsonValue body;
+        try {
+            body = JsonValue::parse(req.body);
+        } catch (const std::exception& ex) {
+            res.status = 400;
+            res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+            return;
+        }
+        const std::string model_id    = body["model_id"].as_string();
+        const int         ttl_sec     = static_cast<int>(body["ttl_seconds"].as_int(0));
+        const bool        reset_timer = body["reset_timer"].as_bool(true);
+        std::string err;
+        if (!pool.set_ttl(model_id, ttl_sec, reset_timer, &err)) {
+            res.status = 404;
+            res.set_content(make_error_json(err), "application/json");
+            return;
+        }
+        std::ostringstream os;
+        os << "{\"ok\":true,\"default_ttl_seconds\":" << pool.default_ttl_seconds()
+           << ",\"model_id\":" << json_quote(model_id)
+           << ",\"ttl_seconds\":" << (ttl_sec > 0 ? ttl_sec : pool.default_ttl_seconds()) << "}";
+        res.set_content(os.str(), "application/json");
+    });
+
+    // 9. POST /api/v1/sessions/acquire
+    svr.Post("/api/v1/sessions/acquire", [&pool](const httplib::Request& req, httplib::Response& res) {
+        JsonValue body;
+        try {
+            body = JsonValue::parse(req.body);
+        } catch (const std::exception& ex) {
+            res.status = 400;
+            res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+            return;
+        }
+        if (!body.is_object() || !body["model_path"].is_string() || body["model_path"].as_string().empty()) {
+            res.status = 400;
+            res.set_content(make_error_json("Field 'model_path' is required"), "application/json");
+            return;
+        }
+        SessionAcquireRequest areq;
+        areq.model_path = body["model_path"].as_string();
+        areq.oom_path   = body["oom_path"].as_string();
+        areq.model_id   = body["model_id"].as_string();
+        areq.max_ctx    = static_cast<int>(body["max_ctx"].as_int(4096));
+        areq.client_pid = body["client_pid"].as_int(0);
+        areq.client_cmd = body["client_cmd"].as_string();
+        areq.use_mtp    = body["use_mtp"].as_bool(false);
+        areq.n_drafts   = static_cast<int>(body["n_drafts"].as_int(0));
+        areq.apply_use  = body["apply_use"].as_bool(false);
+
+        const auto ares = pool.acquire_session(areq);
+        if (!ares.ok) {
+            res.status = 500;
+            res.set_content(make_error_json(ares.error.empty() ? "Failed to acquire model session" : ares.error,
+                                            "server_error"),
+                            "application/json");
+            return;
+        }
+        std::ostringstream os;
+        os << "{\"ok\":true"
+           << ",\"session_id\":" << json_quote(ares.session_id)
+           << ",\"model_id\":" << json_quote(ares.model_id)
+           << ",\"reused\":" << (ares.reused ? "true" : "false")
+           << ",\"backend\":" << json_quote(ares.backend)
+           << ",\"arch\":" << json_quote(ares.arch)
+           << ",\"n_ctx\":" << ares.n_ctx
+           << ",\"vocab_size\":" << ares.vocab_size
+           << ",\"weight_bytes\":" << ares.weight_bytes
+           << ",\"cache_bytes\":" << ares.cache_bytes
+           << ",\"ttl_seconds\":" << ares.ttl_seconds
+           << ",\"has_mtp\":" << (ares.has_mtp ? "true" : "false")
+           << ",\"config_json\":" << json_quote(ares.config_json)
+           << "}";
+        res.set_content(os.str(), "application/json");
+    });
+
+    // 10. POST /api/v1/sessions/release
+    svr.Post("/api/v1/sessions/release", [&pool](const httplib::Request& req, httplib::Response& res) {
+        JsonValue body;
+        try {
+            body = JsonValue::parse(req.body);
+        } catch (const std::exception& ex) {
+            res.status = 400;
+            res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+            return;
+        }
+        const std::string sid = body["session_id"].as_string();
+        int rem_leases = 0;
+        int ttl_sec    = pool.default_ttl_seconds();
+        const bool released = pool.release_session(sid, &rem_leases, &ttl_sec);
+        std::ostringstream os;
+        os << "{\"ok\":true,\"released\":" << (released ? "true" : "false")
+           << ",\"active_leases\":" << rem_leases
+           << ",\"ttl_seconds\":" << ttl_sec << "}";
+        res.set_content(os.str(), "application/json");
+    });
+
+    // 11. POST /api/v1/sessions/generate (streaming SSE + non-streaming)
+    svr.Post("/api/v1/sessions/generate", [&pool](const httplib::Request& req, httplib::Response& res) {
+        JsonValue body;
+        try {
+            body = JsonValue::parse(req.body);
+        } catch (const std::exception& ex) {
+            res.status = 400;
+            res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+            return;
+        }
+        const std::string sid = body["session_id"].as_string();
+        auto entry = pool.resolve_session(sid);
+        if (!entry || !entry->model) {
+            res.status = 404;
+            res.set_content(make_error_json("Unknown or expired session_id"), "application/json");
+            return;
+        }
+        const std::string prompt = body["prompt"].as_string();
+        const bool        stream = body["stream"].as_bool(false);
+
+        GenerateOptions opts;
+        opts.max_new_tokens = std::max(1, static_cast<int>(body["max_new_tokens"].as_int(
+            body["max_tokens"].as_int(256))));
+        opts.temperature = static_cast<float>(body["temperature"].as_double(0.0));
+        opts.top_p       = static_cast<float>(body["top_p"].as_double(1.0));
+        opts.seed        = static_cast<uint64_t>(std::max<int64_t>(0, body["seed"].as_int(0)));
+        if (body["stop_sequences"].is_array()) {
+            for (const auto& s : body["stop_sequences"].as_array()) {
+                if (s.is_string() && !s.as_string().empty()) opts.stop_sequences.push_back(s.as_string());
+            }
+        }
+
+        if (!stream) {
+            std::string full_text;
+            std::vector<int32_t> tok_ids;
+            GenerateStats stats;
+            {
+                std::lock_guard<std::mutex> lk(entry->exec_mu);
+                stats = entry->model->generate_stream(
+                    String(prompt), opts,
+                    [&](const std::string& delta, int32_t tid) -> bool {
+                        full_text += delta;
+                        if (tid >= 0) tok_ids.push_back(tid);
+                        return true;
+                    });
+            }
+            std::ostringstream os;
+            os << "{\"ok\":true,\"text\":" << json_quote(full_text) << ",\"token_ids\":[";
+            for (size_t i = 0; i < tok_ids.size(); ++i) {
+                if (i > 0) os << ",";
+                os << tok_ids[i];
+            }
+            os << "],\"stats\":{\"prompt_tokens\":" << stats.prompt_tokens
+               << ",\"completion_tokens\":" << stats.completion_tokens
+               << ",\"prefill_ms\":" << stats.prefill_ms
+               << ",\"decode_ms\":" << stats.decode_ms
+               << ",\"finish_reason\":" << json_quote(stats.finish_reason) << "}}";
+            res.set_content(os.str(), "application/json");
+            return;
+        }
+
+        res.set_header("Cache-Control", "no-cache");
+        res.set_header("Connection", "keep-alive");
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [entry, prompt, opts](size_t, httplib::DataSink& sink) {
+                auto send_ev = [&](const std::string& payload) -> bool {
+                    if (!sink.is_writable()) return false;
+                    std::string frame = "data: " + payload + "\n\n";
+                    return sink.write(frame.data(), frame.size());
+                };
+                GenerateStats stats;
+                {
+                    std::lock_guard<std::mutex> lk(entry->exec_mu);
+                    stats = entry->model->generate_stream(
+                        String(prompt), opts,
+                        [&](const std::string& delta, int32_t tid) -> bool {
+                            std::ostringstream os;
+                            os << "{\"type\":\"token\",\"delta\":" << json_quote(delta)
+                               << ",\"token_id\":" << tid << "}";
+                            return send_ev(os.str());
+                        });
+                }
+                {
+                    std::ostringstream os;
+                    os << "{\"type\":\"done\",\"stats\":{\"prompt_tokens\":" << stats.prompt_tokens
+                       << ",\"completion_tokens\":" << stats.completion_tokens
+                       << ",\"prefill_ms\":" << stats.prefill_ms
+                       << ",\"decode_ms\":" << stats.decode_ms
+                       << ",\"finish_reason\":" << json_quote(stats.finish_reason) << "}}";
+                    send_ev(os.str());
+                }
+                sink.done();
+                return true;
+            });
+    });
+
+    // 12. POST /api/v1/sessions/forward
+    svr.Post("/api/v1/sessions/forward", [&pool](const httplib::Request& req, httplib::Response& res) {
+        JsonValue body;
+        try {
+            body = JsonValue::parse(req.body);
+        } catch (const std::exception& ex) {
+            res.status = 400;
+            res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+            return;
+        }
+        const std::string sid = body["session_id"].as_string();
+        auto entry = pool.resolve_session(sid);
+        if (!entry || !entry->model) {
+            res.status = 404;
+            res.set_content(make_error_json("Unknown or expired session_id"), "application/json");
+            return;
+        }
+        const std::string mode = body["mode"].is_string() ? body["mode"].as_string() : "tokens";
+
+        if (mode == "reset_caches") {
+            std::lock_guard<std::mutex> lk(entry->exec_mu);
+            entry->model->reset_caches();
+            res.set_content("{\"ok\":true}", "application/json");
+            return;
+        }
+        if (mode == "truncate_caches") {
+            const int n_past = static_cast<int>(body["n_past"].as_int(0));
+            std::lock_guard<std::mutex> lk(entry->exec_mu);
+            entry->model->truncate_caches(n_past);
+            res.set_content("{\"ok\":true}", "application/json");
+            return;
+        }
+        if (mode == "batch") {
+            const int batch_size = static_cast<int>(body["batch_size"].as_int(1));
+            std::vector<float> inputs;
+            if (!decode_f32_vec_b64(body["inputs_f32_b64"].as_string(), inputs)) {
+                res.status = 400;
+                res.set_content(make_error_json("Invalid inputs_f32_b64"), "application/json");
+                return;
+            }
+            std::vector<float> logits;
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> lk(entry->exec_mu);
+                ok = entry->model->forward_batch(inputs, batch_size, logits);
+            }
+            if (!ok) {
+                res.status = 500;
+                res.set_content(make_error_json("forward_batch failed", "server_error"), "application/json");
+                return;
+            }
+            std::ostringstream os;
+            os << "{\"ok\":true,\"n_logits\":" << logits.size()
+               << ",\"logits_f32_b64\":" << json_quote(encode_f32_vec_b64(logits)) << "}";
+            res.set_content(os.str(), "application/json");
+            return;
+        }
+        if (mode == "decode_greedy_steps") {
+            const int32_t first_token = static_cast<int32_t>(body["first_token"].as_int(0));
+            const int     n_past      = static_cast<int>(body["n_past"].as_int(0));
+            const int     n_steps     = static_cast<int>(body["n_steps"].as_int(1));
+            const bool    stop_on_eos = body["stop_on_eos"].as_bool(true);
+            std::vector<int32_t> out_tokens;
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> lk(entry->exec_mu);
+                ok = entry->model->decode_greedy_steps(first_token, n_past, n_steps, stop_on_eos, out_tokens);
+            }
+            if (!ok) {
+                res.status = 500;
+                res.set_content(make_error_json("decode_greedy_steps failed", "server_error"), "application/json");
+                return;
+            }
+            std::ostringstream os;
+            os << "{\"ok\":true,\"tokens\":[";
+            for (size_t i = 0; i < out_tokens.size(); ++i) {
+                if (i > 0) os << ",";
+                os << out_tokens[i];
+            }
+            os << "]}";
+            res.set_content(os.str(), "application/json");
+            return;
+        }
+
+        std::vector<int32_t> tokens;
+        if (body["tokens"].is_array()) {
+            for (const auto& t : body["tokens"].as_array()) {
+                tokens.push_back(static_cast<int32_t>(t.as_int(0)));
+            }
+        }
+        const int n_past = static_cast<int>(body["n_past"].as_int(0));
+        if (mode == "greedy") {
+            int32_t next_tok = 0;
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> lk(entry->exec_mu);
+                ok = entry->model->forward_tokens_greedy(tokens, n_past, next_tok);
+            }
+            if (!ok) {
+                res.status = 500;
+                res.set_content(make_error_json("forward_tokens_greedy failed", "server_error"), "application/json");
+                return;
+            }
+            std::ostringstream os;
+            os << "{\"ok\":true,\"next_token\":" << next_tok << "}";
+            res.set_content(os.str(), "application/json");
+            return;
+        }
+
+        // Default: mode == "tokens"
+        std::vector<float> logits;
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lk(entry->exec_mu);
+            ok = entry->model->forward_tokens(tokens, n_past, logits);
+        }
+        if (!ok) {
+            res.status = 500;
+            res.set_content(make_error_json("forward_tokens failed", "server_error"), "application/json");
+            return;
+        }
+        std::ostringstream os;
+        os << "{\"ok\":true,\"n_logits\":" << logits.size()
+           << ",\"logits_f32_b64\":" << json_quote(encode_f32_vec_b64(logits)) << "}";
+        res.set_content(os.str(), "application/json");
+    });
+
+    // 13. POST /api/v1/sessions/encode
+    svr.Post("/api/v1/sessions/encode", [&pool](const httplib::Request& req, httplib::Response& res) {
+        JsonValue body;
+        try {
+            body = JsonValue::parse(req.body);
+        } catch (const std::exception& ex) {
+            res.status = 400;
+            res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+            return;
+        }
+        const std::string sid = body["session_id"].as_string();
+        auto entry = pool.resolve_session(sid);
+        if (!entry || !entry->model) {
+            res.status = 404;
+            res.set_content(make_error_json("Unknown or expired session_id"), "application/json");
+            return;
+        }
+        const std::string action = body["action"].is_string() ? body["action"].as_string() : "encode";
+        if (action == "decode_token") {
+            const int32_t tid = static_cast<int32_t>(body["token_id"].as_int(0));
+            String piece;
+            {
+                std::lock_guard<std::mutex> lk(entry->exec_mu);
+                piece = entry->model->decode_token(tid);
+            }
+            std::ostringstream os;
+            os << "{\"ok\":true,\"text\":" << json_quote(piece.c_str()) << "}";
+            res.set_content(os.str(), "application/json");
+            return;
+        }
+
+        const std::string text = body["text"].as_string();
+        std::vector<int32_t> toks;
+        {
+            std::lock_guard<std::mutex> lk(entry->exec_mu);
+            toks = entry->model->encode(String(text));
+        }
+        std::ostringstream os;
+        os << "{\"ok\":true,\"tokens\":[";
+        for (size_t i = 0; i < toks.size(); ++i) {
+            if (i > 0) os << ",";
+            os << toks[i];
+        }
+        os << "]}";
+        res.set_content(os.str(), "application/json");
+    });
+
+    // 14. GET /api/v1/arch_presets
+    svr.Get("/api/v1/arch_presets", [](const httplib::Request&, httplib::Response& res) {
+        std::vector<std::string> arch_dirs;
+        std::vector<ArchPresetFile> files;
+        std::vector<std::string> embedded;
+        ServerModelPool::list_arch_presets(arch_dirs, files, embedded);
+
+        std::ostringstream os;
+        os << "{\"arch_dirs\":[";
+        for (size_t i = 0; i < arch_dirs.size(); ++i) {
+            if (i > 0) os << ",";
+            os << json_quote(arch_dirs[i]);
+        }
+        os << "],\"files\":[";
+        for (size_t i = 0; i < files.size(); ++i) {
+            if (i > 0) os << ",";
+            os << "{\"name\":" << json_quote(files[i].name)
+               << ",\"path\":" << json_quote(files[i].path)
+               << ",\"source\":" << json_quote(files[i].source) << "}";
+        }
+        os << "],\"embedded\":[";
+        for (size_t i = 0; i < embedded.size(); ++i) {
+            if (i > 0) os << ",";
+            os << json_quote(embedded[i]);
+        }
+        os << "]}";
+        res.set_content(os.str(), "application/json");
+    });
 }
 
 } // namespace llmoo

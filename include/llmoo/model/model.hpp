@@ -15,6 +15,16 @@
 
 namespace llmoo {
 
+// Process-wide server auto-proxy control (transparently reuses a running llmoo_server daemon).
+// On Emscripten WASM these are lightweight no-ops and local execution is always used.
+void        set_in_server_process(bool in_server) noexcept;
+bool        is_in_server_process() noexcept;
+void        set_disable_server_proxy(bool disable) noexcept;
+bool        is_server_proxy_disabled() noexcept;
+void        set_thread_disable_server_proxy(bool disable) noexcept;
+void        set_server_proxy_url(const std::string& url);
+std::string get_server_proxy_url();
+
 struct GenerateOptions {
     float                    temperature    = 0.0f;
     float                    top_p          = 1.0f;
@@ -99,6 +109,25 @@ public:
     void set_mtp_enabled(bool enabled, int n_drafts = 0);
     void set_kv_cache_dir(const std::string& dir);
     const std::string& kv_cache_dir() const noexcept { return kv_cache_dir_; }
+    void release_unused_cache();
+
+    // Transparent llmoo_server remote-proxy inspection
+    bool        is_remote_proxied() const noexcept;
+    bool        remote_reused() const noexcept;
+    std::string remote_session_id() const;
+    std::string remote_model_id() const;
+
+#ifdef LLMOO_HAS_SERVING_SCHEDULE
+    bool has_serving_schedule() const noexcept {
+        return compiled_.serving_schedule.enabled && compiled_.serving_schedule.ragged_batch;
+    }
+    bool execute_ragged_paged(const RaggedBatchEnvelope& env,
+                              PagedKvPool&               pool,
+                              std::vector<float>&        out_seq_last_logits) {
+        if (!backend_) return false;
+        return backend_->execute_ragged_paged(compiled_, env, pool, out_seq_last_logits);
+    }
+#endif
 
     const ModelConfig&    config() const noexcept { return cfg_; }
     const CompiledIR&     compiled_ir() const noexcept { return compiled_; }
@@ -107,8 +136,8 @@ public:
     ModelTrafficStats     compute_roofline(int prefill_len = 512, int decode_ctx = 64) const {
         return compute_physical_wall(compiled_, cfg_, weight_shapes_, hardware_spec(), prefill_len, decode_ctx);
     }
-    const char*           backend_name() const noexcept { return backend_ ? backend_->name() : "NONE"; }
-    bool               has_mtp() const noexcept { return backend_ && backend_->has_mtp(); }
+    const char*        backend_name() const noexcept;
+    bool               has_mtp() const noexcept;
     Backend::MtpStats  mtp_stats() const noexcept { return backend_ ? backend_->mtp_stats() : Backend::MtpStats{}; }
     void               reset_mtp_stats() noexcept { if (backend_) backend_->reset_mtp_stats(); }
 
@@ -184,7 +213,9 @@ public:
                EpochCallback      on_epoch = nullptr);
 
 private:
-    std::unique_ptr<Backend> backend_;
+    struct RemoteProxyState;
+    std::unique_ptr<Backend>          backend_;
+    std::unique_ptr<RemoteProxyState> remote_;
     ModelConfig              cfg_;
     VocabData                vocab_;
     ByteBpeTokenizer         tokenizer_;
@@ -192,6 +223,8 @@ private:
     CompiledIR               compiled_;
     float                    temperature_    = 0.0f;
     int                      max_new_tokens_ = 64;
+    bool                     mtp_enabled_    = false;
+    int                      mtp_n_drafts_   = 0;
     std::string              model_path_;
     BackupPolicy             backup_policy_  = {};
     std::string              kv_cache_dir_;
@@ -204,6 +237,8 @@ private:
     std::vector<KvCacheEntry> kv_cache_entries_;
     uint64_t                  kv_cache_tick_ = 0;
 
+    void    ensure_local_backend();
+    bool    try_init_remote(const char* model_path, const char* oom_path, int max_ctx);
     int32_t sample_greedy(const std::vector<float>& logits) const;
     bool    save_no_backup(const char* path, io::ModelFileFormat fmt) const;
 };

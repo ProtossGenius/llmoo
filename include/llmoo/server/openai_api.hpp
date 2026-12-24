@@ -2,6 +2,7 @@
 
 #include "llmoo/core/json.hpp"
 #include "llmoo/model/model.hpp"
+#include "llmoo/server/model_pool.hpp"
 #include <mutex>
 #include <string>
 #include <unordered_set>
@@ -53,5 +54,8 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx);
 
 // 仅挂载健康检查、模型查询与同头多请求专用路由（供独立 llmoo_shared_prefix_server 使用）
 void register_shared_prefix_routes(httplib::Server& svr, OpenAiServerContext& ctx, bool include_meta_routes = true);
+
+// 挂载多模型零拷贝池 OpenAI 兼容路由 + 管理/会话 API (/api/v1/*) + HTML 控制面板 (GET /, GET /admin)
+void register_server_pool_routes(httplib::Server& svr, ServerModelPool& pool);
 
 } // namespace llmoo
