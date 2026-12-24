@@ -68,6 +68,15 @@ public:
                         int                         n_past,
                         int32_t&                    out_next_token) override;
 
+    bool decode_greedy_steps(const CompiledIR&     compiled,
+                             int32_t               first_token,
+                             int                   n_past,
+                             int                   n_steps,
+                             int                   eos_id,
+                             int                   bos_id,
+                             bool                  stop_on_eos,
+                             std::vector<int32_t>& out_tokens) override;
+
     bool execute_ragged_paged(const CompiledIR&          compiled,
                               const RaggedBatchEnvelope& env,
                               PagedKvPool&               pool,

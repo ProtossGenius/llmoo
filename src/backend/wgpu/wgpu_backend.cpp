@@ -12,6 +12,10 @@
 #include <sstream>
 #include <unordered_map>
 
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+
 namespace llmoo {
 
 namespace {
@@ -28,6 +32,29 @@ inline uint32_t div_ceil_u32(uint32_t a, uint32_t b) noexcept {
 inline uint32_t grid_1d_256(uint32_t n, uint32_t max_wg = 65535u) noexcept {
     if (n == 0u) return 0u;
     return std::min(div_ceil_u32(n, 256u), max_wg);
+}
+
+inline size_t align_up_16(size_t n) noexcept {
+    return (n + 15u) & ~size_t(15u);
+}
+
+inline uint16_t fp32_to_fp16(float f) noexcept {
+    uint32_t x = 0;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const uint32_t exp  = (x >> 23) & 0xFFu;
+    const uint32_t mant = x & 0x007FFFFFu;
+    if (exp == 0xFFu) {
+        return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+    }
+    const int32_t new_exp = static_cast<int32_t>(exp) - 127 + 15;
+    if (new_exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (new_exp <= 0) {
+        if (new_exp < -10) return static_cast<uint16_t>(sign);
+        const uint32_t m = (mant | 0x00800000u) >> static_cast<uint32_t>(1 - new_exp);
+        return static_cast<uint16_t>(sign | ((m + 0x00001000u) >> 13));
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(new_exp) << 10) | ((mant + 0x00001000u) >> 13));
 }
 
 inline float fp16_to_fp32(uint16_t h) noexcept {
@@ -190,6 +217,7 @@ struct GpuTensor {
     BufferHandle buf      = {};
     bool         is_cache = false;
     int          ring_len = 0;
+    bool         is_f16   = false;
 
     size_t numel() const noexcept {
         return (rows > 0 && cols > 0) ? static_cast<size_t>(rows) * static_cast<size_t>(cols) : 0u;
@@ -199,19 +227,144 @@ struct GpuTensor {
 struct GpuWeight {
     std::string          name;
     std::vector<int64_t> dims;
-    DType                dtype     = DType::F32;
-    int                  cols      = 0; // in_features
-    int                  rows      = 0; // out_features
-    size_t               numel     = 0;
-    size_t               raw_bytes = 0;
-    BufferHandle         buf       = {};
+    DType                dtype             = DType::F32;
+    int                  cols              = 0; // in_features (K)
+    int                  rows              = 0; // out_features (N)
+    size_t               numel             = 0;
+    size_t               raw_bytes         = 0; // total compressed weight bytes (for roofline reporting)
+    size_t               qs_bytes          = 0; // byte length of buf (qs / raw weights)
+    BufferHandle         buf               = {};
+    BufferHandle         scales_buf        = {};
+    BufferHandle         biases_buf        = {};
+    uint32_t             row_scale_u32     = 0; // u32 words per row in scales_buf / biases_buf
+    bool                 is_split_quant    = false;
+    bool                 is_mlx_affine     = false;
+    int                  mlx_bits          = 0;
+    int                  mlx_group_size    = 0;
+    bool                 mlx_scale_is_bf16 = false;
 };
 
 struct GpuCacheBank {
     ResolvedCacheSpec         spec;
     std::vector<BufferHandle> layers;
     std::vector<int>          filled;
+    bool                      is_f16 = false;
 };
+
+inline float rd_packed_half(const uint32_t* words, size_t row_u32, size_t r, size_t g, bool is_bf16) noexcept {
+    const uint32_t w = words[r * row_u32 + (g >> 1)];
+    const uint16_t h = static_cast<uint16_t>((g & 1u) ? (w >> 16) : (w & 0xFFFFu));
+    return is_bf16 ? bf16_to_fp32(h) : fp16_to_fp32(h);
+}
+
+bool dequantize_split_quant_host_to_f32(DType dtype,
+                                        int rows,
+                                        int cols,
+                                        uint32_t row_scale_u32,
+                                        const uint8_t* qs,
+                                        const uint32_t* scales,
+                                        std::vector<float>& out) {
+    const size_t numel = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    out.resize(numel);
+    if (numel == 0) return true;
+    if (dtype == DType::Q8_0) {
+        const size_t n_blk = static_cast<size_t>(cols) / 32u;
+        for (int r = 0; r < rows; ++r) {
+            const int8_t* rq = reinterpret_cast<const int8_t*>(qs + static_cast<size_t>(r) * static_cast<size_t>(cols));
+            float* dst = out.data() + static_cast<size_t>(r) * static_cast<size_t>(cols);
+            for (size_t b = 0; b < n_blk; ++b) {
+                const float d = rd_packed_half(scales, row_scale_u32, static_cast<size_t>(r), b, false);
+                for (size_t i = 0; i < 32u; ++i) {
+                    dst[b * 32u + i] = d * static_cast<float>(rq[b * 32u + i]);
+                }
+            }
+        }
+        return true;
+    }
+    if (dtype == DType::Q4_0) {
+        const size_t n_blk = static_cast<size_t>(cols) / 32u;
+        for (int r = 0; r < rows; ++r) {
+            const uint8_t* rq = qs + static_cast<size_t>(r) * n_blk * 16u;
+            float* dst = out.data() + static_cast<size_t>(r) * static_cast<size_t>(cols);
+            for (size_t b = 0; b < n_blk; ++b) {
+                const float d = rd_packed_half(scales, row_scale_u32, static_cast<size_t>(r), b, false);
+                const uint8_t* bp = rq + b * 16u;
+                for (size_t j = 0; j < 16u; ++j) {
+                    dst[b * 32u + j]       = d * static_cast<float>(static_cast<int>(bp[j] & 0xFu) - 8);
+                    dst[b * 32u + j + 16u] = d * static_cast<float>(static_cast<int>(bp[j] >> 4u) - 8);
+                }
+            }
+        }
+        return true;
+    }
+    if (dtype == DType::Q6_K) {
+        const size_t n_sb = static_cast<size_t>(cols) / 256u;
+        for (int r = 0; r < rows; ++r) {
+            const uint8_t* rq = qs + static_cast<size_t>(r) * n_sb * 208u;
+            float* dst = out.data() + static_cast<size_t>(r) * static_cast<size_t>(cols);
+            for (size_t sb = 0; sb < n_sb; ++sb) {
+                const uint8_t* bp = rq + sb * 208u;
+                const uint8_t* ql = bp;
+                const uint8_t* qh = bp + 128u;
+                const int8_t*  sc = reinterpret_cast<const int8_t*>(bp + 192u);
+                const float    d  = rd_packed_half(scales, row_scale_u32, static_cast<size_t>(r), sb, false);
+                for (int n = 0; n < 2; ++n) {
+                    const uint8_t* ql_p = ql + n * 64;
+                    const uint8_t* qh_p = qh + n * 32;
+                    const int8_t*  sc_p = sc + n * 8;
+                    float* on = dst + sb * 256u + static_cast<size_t>(n) * 128u;
+                    for (int l = 0; l < 32; ++l) {
+                        const int is = l >> 4;
+                        const uint8_t qlo0 = ql_p[l];
+                        const uint8_t qlo1 = ql_p[l + 32];
+                        const uint8_t qhi  = qh_p[l];
+                        const int q1 = static_cast<int>((qlo0 & 0xF) | (((qhi >> 0) & 3) << 4)) - 32;
+                        const int q2 = static_cast<int>((qlo1 & 0xF) | (((qhi >> 2) & 3) << 4)) - 32;
+                        const int q3 = static_cast<int>((qlo0 >> 4)  | (((qhi >> 4) & 3) << 4)) - 32;
+                        const int q4 = static_cast<int>((qlo1 >> 4)  | (((qhi >> 6) & 3) << 4)) - 32;
+                        on[l +  0] = d * sc_p[is + 0] * q1;
+                        on[l + 32] = d * sc_p[is + 2] * q2;
+                        on[l + 64] = d * sc_p[is + 4] * q3;
+                        on[l + 96] = d * sc_p[is + 6] * q4;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+bool dequantize_mlx_affine_host_to_f32(int rows,
+                                       int cols,
+                                       int bits,
+                                       int group_size,
+                                       uint32_t row_scale_u32,
+                                       bool is_bf16,
+                                       const uint32_t* qs,
+                                       const uint32_t* scales,
+                                       const uint32_t* biases,
+                                       std::vector<float>& out) {
+    const size_t numel = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    out.resize(numel);
+    if (numel == 0) return true;
+    const int vals_per_u32 = 32 / std::max(1, bits);
+    const size_t row_u32   = static_cast<size_t>(cols) / static_cast<size_t>(vals_per_u32);
+    const uint32_t mask    = (bits == 4) ? 0xFu : 0xFFu;
+    for (int r = 0; r < rows; ++r) {
+        const uint32_t* rq = qs + static_cast<size_t>(r) * row_u32;
+        float* dst = out.data() + static_cast<size_t>(r) * static_cast<size_t>(cols);
+        for (int c = 0; c < cols; ++c) {
+            const size_t g = static_cast<size_t>(c / group_size);
+            const float sc = rd_packed_half(scales, row_scale_u32, static_cast<size_t>(r), g, is_bf16);
+            const float bi = rd_packed_half(biases, row_scale_u32, static_cast<size_t>(r), g, is_bf16);
+            const uint32_t word = rq[static_cast<size_t>(c / vals_per_u32)];
+            const uint32_t q    = (word >> static_cast<uint32_t>((c % vals_per_u32) * bits)) & mask;
+            dst[c] = static_cast<float>(q) * sc + bi;
+        }
+    }
+    return true;
+}
 
 // Bucketed GPU scratch buffer pool to avoid per-step GPU allocation overhead
 struct ScratchPool {
@@ -319,6 +472,14 @@ struct alignas(16) RopeRaggedParams       { uint32_t L, n_head, head_dim, rope_d
 struct alignas(16) PagedKvScatterParams   { uint32_t T_total, D, page_size, max_pages_per_seq; };
 struct alignas(16) VarlenPagedAttnParams  { uint32_t T_total, n_head, n_head_kv, head_dim, page_size, max_pages_per_seq, window, max_steps; float scale, softcap; uint32_t pad1, pad2; };
 struct alignas(16) SlotStateWriteParams   { uint32_t B, state_len, D, pad0; };
+struct alignas(16) LinearExtParams        { uint32_t M, N, K, has_bias, has_residual, grid_x, extra0, extra1; };
+struct alignas(16) QkvParams              { uint32_t M, Nq, Nk, Nv, K, has_bias, grid_x, extra0, extra1, pad0, pad1, pad2; };
+struct alignas(16) GateUpParams           { uint32_t M, N, K, act_mode, grid_x, extra0, extra1, pad0; };
+struct alignas(16) EmbQuantParams         { uint32_t L, D, vocab_size, extra0, extra1, pad0, pad1, pad2; };
+struct alignas(16) FusedResidualRmsParams { uint32_t rows, cols, has_weight, add_one; float eps; uint32_t pad0, pad1, pad2; };
+struct alignas(16) RopeCacheParams        { uint32_t L, n_head, head_dim, rope_dim, n_past, interleaved, has_freqs, freqs_len; float freq_base, freq_scale; uint32_t cache_len, cache_mode, ring_len, pad0, pad1, pad2; };
+struct alignas(16) Split3Params           { uint32_t M, Nq, Nk, Nv, pad0, pad1, pad2, pad3; };
+struct alignas(16) ArgmaxStageParams      { uint32_t offset, len, n_wg, pad0; };
 
 } // namespace
 
@@ -343,6 +504,15 @@ struct WgpuBackend::Impl {
         bool         has_up = false;
     };
     std::unordered_map<std::string, PackedMoeCache>  packed_moe_cache;
+
+    struct FusedQkvEntry {
+        GpuWeight    w;
+        BufferHandle bias_buf{};
+        bool         has_bias = false;
+        uint32_t     Nq = 0, Nk = 0, Nv = 0;
+    };
+    std::unordered_map<std::string, FusedQkvEntry>   fused_qkv_cache;
+    size_t                                           fused_qkv_bytes = 0;
 
     // Device-resident PagedKvPool mirrors keyed by pool_id (owned by WgpuBackend::Impl, safe lifetime!)
     struct WgpuPagedBank {
@@ -375,6 +545,9 @@ struct WgpuBackend::Impl {
     BufferHandle d_losses{};
     BufferHandle d_corrects{};
     BufferHandle d_argmax{};
+    BufferHandle d_argmax_val{};
+    BufferHandle d_argmax_idx{};
+    BufferHandle d_gen_tokens{};
     BufferHandle d_norm_part{};
     BufferHandle d_pos_ids{};
     BufferHandle d_seq_ids{};
@@ -414,8 +587,10 @@ struct WgpuBackend::Impl {
 
     Impl() {
         if (hal.init()) {
-            name_str = hal.device_name();
-            d_argmax = hal.create_buffer(16, wgpu_hal::BUF_DEFAULT, "llmoo_argmax");
+            name_str     = hal.device_name();
+            d_argmax     = hal.create_buffer(16,  wgpu_hal::BUF_DEFAULT, "llmoo_argmax");
+            d_argmax_val = hal.create_buffer(256, wgpu_hal::BUF_DEFAULT, "llmoo_argmax_val");
+            d_argmax_idx = hal.create_buffer(256, wgpu_hal::BUF_DEFAULT, "llmoo_argmax_idx");
         } else {
             name_str = "WGPU(unavailable)";
         }
@@ -426,9 +601,21 @@ struct WgpuBackend::Impl {
     }
 
     void release_weights_and_opt() {
-        for (auto& [_, w] : weights) hal.destroy_buffer(w.buf);
+        for (auto& [_, w] : weights) {
+            hal.destroy_buffer(w.buf);
+            hal.destroy_buffer(w.scales_buf);
+            hal.destroy_buffer(w.biases_buf);
+        }
         weights.clear();
         weight_order.clear();
+        for (auto& [_, fq] : fused_qkv_cache) {
+            hal.destroy_buffer(fq.w.buf);
+            hal.destroy_buffer(fq.w.scales_buf);
+            hal.destroy_buffer(fq.w.biases_buf);
+            hal.destroy_buffer(fq.bias_buf);
+        }
+        fused_qkv_cache.clear();
+        fused_qkv_bytes = 0;
         for (auto& [_, b] : adam_m) hal.destroy_buffer(b);
         for (auto& [_, b] : adam_v) hal.destroy_buffer(b);
         adam_m.clear();
@@ -520,6 +707,9 @@ struct WgpuBackend::Impl {
         hal.destroy_buffer(d_losses);
         hal.destroy_buffer(d_corrects);
         hal.destroy_buffer(d_argmax);
+        hal.destroy_buffer(d_argmax_val);
+        hal.destroy_buffer(d_argmax_idx);
+        hal.destroy_buffer(d_gen_tokens);
         hal.destroy_buffer(d_norm_part);
         hal.destroy_buffer(d_pos_ids);
         hal.destroy_buffer(d_seq_ids);
@@ -529,16 +719,17 @@ struct WgpuBackend::Impl {
     }
 
     BufferHandle ensure_buf(BufferHandle& buf, size_t needed_bytes, const char* label) {
-        if (buf.valid() && buf.size >= needed_bytes) return buf;
+        const size_t alloc_bytes = align_up_16(std::max<size_t>(256, needed_bytes));
+        if (buf.valid() && buf.size >= alloc_bytes) return buf;
         hal.destroy_buffer(buf);
-        buf = hal.create_buffer(std::max<size_t>(256, needed_bytes), wgpu_hal::BUF_DEFAULT, label);
+        buf = hal.create_buffer(alloc_bytes, wgpu_hal::BUF_DEFAULT, label);
         return buf;
     }
 
     GpuTensor alloc_tensor(int cols, int rows) {
         const size_t nbytes = static_cast<size_t>(std::max(1, rows)) *
                               static_cast<size_t>(std::max(1, cols)) * sizeof(float);
-        return GpuTensor{cols, rows, scratch.acquire(hal, nbytes), false, 0};
+        return GpuTensor{cols, rows, scratch.acquire(hal, nbytes), false, 0, false};
     }
 
     const GpuWeight* find_weight(const std::string& wname) const {
@@ -546,6 +737,10 @@ struct WgpuBackend::Impl {
         if (it != weights.end()) return &it->second;
         if (wname == "output.weight") {
             auto e = weights.find("token_embd.weight");
+            if (e != weights.end()) return &e->second;
+        }
+        if (wname == "lm_head.weight") {
+            auto e = weights.find("model.embed_tokens.weight");
             if (e != weights.end()) return &e->second;
         }
         return nullptr;
@@ -583,22 +778,49 @@ struct WgpuBackend::Impl {
     }
 
     void dispatch_matmul_f32(BufferHandle x, BufferHandle w, BufferHandle bias, BufferHandle y,
-                             uint32_t M, uint32_t N, uint32_t K, bool has_bias, bool transpose_b) {
+                             uint32_t M, uint32_t N, uint32_t K, bool has_bias, bool transpose_b,
+                             BufferHandle residual = {}, bool has_residual = false) {
         BufferHandle bbuf = (has_bias && bias.valid()) ? bias : hal.dummy_buffer();
-        if (M == 1u) {
-            const uint32_t gx = std::min<uint32_t>(N, 32768u);
-            const uint32_t gy = div_ceil_u32(N, gx);
-            MatmulParams p{M, N, K, (has_bias && bias.valid()) ? 1u : 0u, transpose_b ? 1u : 0u, gx, 0u, 0u};
-            hal.dispatch(pipe("gemv_f32", wgpu_shaders::kGemvF32), {x, w, bbuf, y}, &p, sizeof(p), gx, gy, 1u);
+        BufferHandle rbuf = (has_residual && residual.valid()) ? residual : hal.dummy_buffer();
+        const uint32_t hb = (has_bias && bias.valid()) ? 1u : 0u;
+        const uint32_t hr = (has_residual && residual.valid()) ? 1u : 0u;
+        if (M <= 3u && transpose_b && (K & 3u) == 0u) {
+            const uint32_t n_wg = div_ceil_u32(N, 8u);
+            const uint32_t gx   = std::min<uint32_t>(n_wg, 32768u);
+            const uint32_t gy   = div_ceil_u32(n_wg, gx);
+            LinearExtParams p{M, N, K, hb, hr, gx, 1u, 0u};
+            hal.dispatch(pipe("gemv_f32_vec4", wgpu_shaders::kGemvF32Vec4),
+                         {x, w, bbuf, rbuf, y}, &p, sizeof(p), gx, gy, M);
+        } else if (M >= 64u && transpose_b && (K & 15u) == 0u &&
+                   (div_ceil_u32(M, 64u) * div_ceil_u32(N, 64u) >= 64u)) {
+            LinearExtParams p{M, N, K, hb, hr, 0u, 1u, 0u};
+            hal.dispatch(pipe("gemm_f32_tiled64x64", wgpu_shaders::kGemmF32Tiled64x64),
+                         {x, w, bbuf, rbuf, y}, &p, sizeof(p),
+                         div_ceil_u32(N, 64u), div_ceil_u32(M, 64u), 1u);
+        } else if (M >= 4u) {
+            LinearExtParams p{M, N, K, hb, hr, 0u, transpose_b ? 1u : 0u, 0u};
+            hal.dispatch(pipe("gemm_f32_tiled32x64", wgpu_shaders::kGemmF32Tiled32x64),
+                         {x, w, bbuf, rbuf, y}, &p, sizeof(p),
+                         div_ceil_u32(N, 64u), div_ceil_u32(M, 32u), 1u);
         } else {
-            MatmulParams p{M, N, K, (has_bias && bias.valid()) ? 1u : 0u, transpose_b ? 1u : 0u, 0u, 0u, 0u};
-            hal.dispatch(pipe("matmul_f32_tiled", wgpu_shaders::kMatmulF32Tiled),
-                         {x, w, bbuf, y}, &p, sizeof(p), div_ceil_u32(N, 16u), div_ceil_u32(M, 16u), 1u);
+            if (M == 1u) {
+                const uint32_t gx = std::min<uint32_t>(N, 32768u);
+                const uint32_t gy = div_ceil_u32(N, gx);
+                MatmulParams p{M, N, K, hb, transpose_b ? 1u : 0u, gx, 0u, 0u};
+                hal.dispatch(pipe("gemv_f32", wgpu_shaders::kGemvF32), {x, w, bbuf, y}, &p, sizeof(p), gx, gy, 1u);
+            } else {
+                MatmulParams p{M, N, K, hb, transpose_b ? 1u : 0u, 0u, 0u, 0u};
+                hal.dispatch(pipe("matmul_f32_tiled", wgpu_shaders::kMatmulF32Tiled),
+                             {x, w, bbuf, y}, &p, sizeof(p), div_ceil_u32(N, 16u), div_ceil_u32(M, 16u), 1u);
+            }
+            if (hr != 0u) {
+                dispatch_add_inplace(residual, y, M * N, 1.0f);
+            }
         }
     }
 
-    void dispatch_linear_quant(DType dt, BufferHandle x, BufferHandle w, BufferHandle bias, BufferHandle y,
-                               uint32_t M, uint32_t N, uint32_t K, bool has_bias) {
+    void dispatch_linear_quant_legacy(DType dt, BufferHandle x, BufferHandle w, BufferHandle bias, BufferHandle y,
+                                      uint32_t M, uint32_t N, uint32_t K, bool has_bias) {
         BufferHandle bbuf = (has_bias && bias.valid()) ? bias : hal.dummy_buffer();
         const uint32_t gx = std::min<uint32_t>(N, 32768u);
         const uint32_t gy = div_ceil_u32(N, gx);
@@ -616,6 +838,432 @@ struct WgpuBackend::Impl {
         hal.dispatch(ph, {x, w, bbuf, y}, &p, sizeof(p), gx, gy, M);
     }
 
+    void dispatch_linear_ex(const GpuWeight& w,
+                            BufferHandle x,
+                            BufferHandle bias,
+                            BufferHandle residual,
+                            BufferHandle y,
+                            uint32_t M,
+                            uint32_t N,
+                            uint32_t K,
+                            bool has_bias,
+                            bool has_residual) {
+        BufferHandle bbuf = (has_bias && bias.valid()) ? bias : hal.dummy_buffer();
+        BufferHandle rbuf = (has_residual && residual.valid()) ? residual : hal.dummy_buffer();
+        const uint32_t hb = (has_bias && bias.valid()) ? 1u : 0u;
+        const uint32_t hr = (has_residual && residual.valid()) ? 1u : 0u;
+
+        // 1. MLX Affine 4-bit / 8-bit native kernels
+        if (w.is_mlx_affine) {
+            const uint32_t extra0 = static_cast<uint32_t>(w.mlx_group_size);
+            const uint32_t extra1 = (w.row_scale_u32 << 1u) | (w.mlx_scale_is_bf16 ? 1u : 0u);
+            if (w.mlx_bits == 8) {
+                if (M >= 64u && (K & 15u) == 0u &&
+                    (div_ceil_u32(M, 64u) * div_ceil_u32(N, 64u) >= 64u)) {
+                    LinearExtParams p{M, N, K, hb, hr, 0u, extra0, extra1};
+                    hal.dispatch(pipe("gemm_mlx8_tiled64x64", wgpu_shaders::kGemmMlx8Tiled64x64),
+                                 {x, w.buf, w.scales_buf, w.biases_buf, bbuf, rbuf, y},
+                                 &p, sizeof(p), div_ceil_u32(N, 64u), div_ceil_u32(M, 64u), 1u);
+                } else if (M >= 4u && (K & 31u) == 0u) {
+                    LinearExtParams p{M, N, K, hb, hr, 0u, extra0, extra1};
+                    hal.dispatch(pipe("gemm_mlx8_tiled32x64", wgpu_shaders::kGemmMlx8Tiled32x64),
+                                 {x, w.buf, w.scales_buf, w.biases_buf, bbuf, rbuf, y},
+                                 &p, sizeof(p), div_ceil_u32(N, 64u), div_ceil_u32(M, 32u), 1u);
+                } else {
+                    const uint32_t n_wg = div_ceil_u32(N, 8u);
+                    const uint32_t gx   = std::min<uint32_t>(n_wg, 32768u);
+                    const uint32_t gy   = div_ceil_u32(n_wg, gx);
+                    LinearExtParams p{M, N, K, hb, hr, gx, extra0, extra1};
+                    hal.dispatch(pipe("gemv_mlx8_vec4", wgpu_shaders::kGemvMlx8Vec4),
+                                 {x, w.buf, w.scales_buf, w.biases_buf, bbuf, rbuf, y},
+                                 &p, sizeof(p), gx, gy, M);
+                }
+                return;
+            }
+            if (w.mlx_bits == 4) {
+                if (M >= 64u && (K & 31u) == 0u &&
+                    (div_ceil_u32(M, 64u) * div_ceil_u32(N, 64u) >= 64u)) {
+                    LinearExtParams p{M, N, K, hb, hr, 0u, extra0, extra1};
+                    hal.dispatch(pipe("gemm_mlx4_tiled64x64", wgpu_shaders::kGemmMlx4Tiled64x64),
+                                 {x, w.buf, w.scales_buf, w.biases_buf, bbuf, rbuf, y},
+                                 &p, sizeof(p), div_ceil_u32(N, 64u), div_ceil_u32(M, 64u), 1u);
+                } else if (M >= 4u && (K & 31u) == 0u) {
+                    LinearExtParams p{M, N, K, hb, hr, 0u, extra0, extra1};
+                    hal.dispatch(pipe("gemm_mlx4_tiled32x64", wgpu_shaders::kGemmMlx4Tiled32x64),
+                                 {x, w.buf, w.scales_buf, w.biases_buf, bbuf, rbuf, y},
+                                 &p, sizeof(p), div_ceil_u32(N, 64u), div_ceil_u32(M, 32u), 1u);
+                } else {
+                    const uint32_t n_wg = div_ceil_u32(N, 8u);
+                    const uint32_t gx   = std::min<uint32_t>(n_wg, 32768u);
+                    const uint32_t gy   = div_ceil_u32(n_wg, gx);
+                    LinearExtParams p{M, N, K, hb, hr, gx, extra0, extra1};
+                    hal.dispatch(pipe("gemv_mlx4_vec4", wgpu_shaders::kGemvMlx4Vec4),
+                                 {x, w.buf, w.scales_buf, w.biases_buf, bbuf, rbuf, y},
+                                 &p, sizeof(p), gx, gy, M);
+                }
+                return;
+            }
+        }
+
+        // 2. F32
+        if (w.dtype == DType::F32) {
+            dispatch_matmul_f32(x, w.buf, bias, y, M, N, K, has_bias, true, residual, has_residual);
+            return;
+        }
+
+        // 3. F16 / BF16
+        if (w.dtype == DType::F16 && (K & 7u) == 0u) {
+            if (M >= 64u && (K & 15u) == 0u &&
+                (div_ceil_u32(M, 64u) * div_ceil_u32(N, 64u) >= 64u)) {
+                LinearExtParams p{M, N, K, hb, hr, 0u, 0u, 0u};
+                hal.dispatch(pipe("gemm_f16_tiled64x64", wgpu_shaders::kGemmF16Tiled64x64),
+                             {x, w.buf, bbuf, rbuf, y}, &p, sizeof(p),
+                             div_ceil_u32(N, 64u), div_ceil_u32(M, 64u), 1u);
+            } else if (M >= 4u) {
+                LinearExtParams p{M, N, K, hb, hr, 0u, 0u, 0u};
+                hal.dispatch(pipe("gemm_f16_tiled32x64", wgpu_shaders::kGemmF16Tiled32x64),
+                             {x, w.buf, bbuf, rbuf, y}, &p, sizeof(p),
+                             div_ceil_u32(N, 64u), div_ceil_u32(M, 32u), 1u);
+            } else {
+                const uint32_t n_wg = div_ceil_u32(N, 8u);
+                const uint32_t gx   = std::min<uint32_t>(n_wg, 32768u);
+                const uint32_t gy   = div_ceil_u32(n_wg, gx);
+                LinearExtParams p{M, N, K, hb, hr, gx, 0u, 0u};
+                hal.dispatch(pipe("gemv_f16_vec4", wgpu_shaders::kGemvF16Vec4),
+                             {x, w.buf, bbuf, rbuf, y}, &p, sizeof(p), gx, gy, M);
+            }
+            return;
+        }
+        if (w.dtype == DType::BF16 && (K & 7u) == 0u) {
+            if (M >= 4u) {
+                LinearExtParams p{M, N, K, hb, hr, 0u, 0u, 0u};
+                hal.dispatch(pipe("gemm_bf16_tiled32x64", wgpu_shaders::kGemmBF16Tiled32x64),
+                             {x, w.buf, bbuf, rbuf, y}, &p, sizeof(p),
+                             div_ceil_u32(N, 64u), div_ceil_u32(M, 32u), 1u);
+            } else {
+                const uint32_t n_wg = div_ceil_u32(N, 8u);
+                const uint32_t gx   = std::min<uint32_t>(n_wg, 32768u);
+                const uint32_t gy   = div_ceil_u32(n_wg, gx);
+                LinearExtParams p{M, N, K, hb, hr, gx, 0u, 0u};
+                hal.dispatch(pipe("gemv_bf16_vec4", wgpu_shaders::kGemvBF16Vec4),
+                             {x, w.buf, bbuf, rbuf, y}, &p, sizeof(p), gx, gy, M);
+            }
+            return;
+        }
+
+        // 4. Split Q8_0 / Q4_0 / Q6_K + Packed Q4_K (all 128-bit vec4<u32> aligned!)
+        if (w.dtype == DType::Q8_0 && w.is_split_quant && (K & 31u) == 0u) {
+            if (M >= 64u && (div_ceil_u32(M, 64u) * div_ceil_u32(N, 64u) >= 64u)) {
+                LinearExtParams p{M, N, K, hb, hr, 0u, w.row_scale_u32, 0u};
+                hal.dispatch(pipe("gemm_q8_0_tiled64x64", wgpu_shaders::kGemmQ8_0Tiled64x64),
+                             {x, w.buf, w.scales_buf, bbuf, rbuf, y}, &p, sizeof(p),
+                             div_ceil_u32(N, 64u), div_ceil_u32(M, 64u), 1u);
+            } else if (M >= 4u) {
+                LinearExtParams p{M, N, K, hb, hr, 0u, w.row_scale_u32, 0u};
+                hal.dispatch(pipe("gemm_q8_0_tiled32x64", wgpu_shaders::kGemmQ8_0Tiled32x64),
+                             {x, w.buf, w.scales_buf, bbuf, rbuf, y}, &p, sizeof(p),
+                             div_ceil_u32(N, 64u), div_ceil_u32(M, 32u), 1u);
+            } else {
+                const uint32_t n_wg = div_ceil_u32(N, 8u);
+                const uint32_t gx   = std::min<uint32_t>(n_wg, 32768u);
+                const uint32_t gy   = div_ceil_u32(n_wg, gx);
+                LinearExtParams p{M, N, K, hb, hr, gx, w.row_scale_u32, 0u};
+                hal.dispatch(pipe("gemv_q8_0_vec4", wgpu_shaders::kGemvQ8_0Vec4),
+                             {x, w.buf, w.scales_buf, bbuf, rbuf, y}, &p, sizeof(p), gx, gy, M);
+            }
+            return;
+        }
+        if (w.dtype == DType::Q4_0 && w.is_split_quant && (K & 31u) == 0u) {
+            if (M >= 4u) {
+                LinearExtParams p{M, N, K, hb, hr, 0u, w.row_scale_u32, 0u};
+                hal.dispatch(pipe("gemm_q4_0_tiled32x64", wgpu_shaders::kGemmQ4_0Tiled32x64),
+                             {x, w.buf, w.scales_buf, bbuf, rbuf, y}, &p, sizeof(p),
+                             div_ceil_u32(N, 64u), div_ceil_u32(M, 32u), 1u);
+            } else {
+                const uint32_t n_wg = div_ceil_u32(N, 8u);
+                const uint32_t gx   = std::min<uint32_t>(n_wg, 32768u);
+                const uint32_t gy   = div_ceil_u32(n_wg, gx);
+                LinearExtParams p{M, N, K, hb, hr, gx, w.row_scale_u32, 0u};
+                hal.dispatch(pipe("gemv_q4_0_vec4", wgpu_shaders::kGemvQ4_0Vec4),
+                             {x, w.buf, w.scales_buf, bbuf, rbuf, y}, &p, sizeof(p), gx, gy, M);
+            }
+            return;
+        }
+        if (w.dtype == DType::Q4_K && (K & 255u) == 0u) {
+            if (M >= 4u) {
+                LinearExtParams p{M, N, K, hb, hr, 0u, 0u, 0u};
+                hal.dispatch(pipe("gemm_q4_k_tiled32x64", wgpu_shaders::kGemmQ4_KTiled32x64),
+                             {x, w.buf, bbuf, rbuf, y}, &p, sizeof(p),
+                             div_ceil_u32(N, 64u), div_ceil_u32(M, 32u), 1u);
+            } else {
+                const uint32_t n_wg = div_ceil_u32(N, 8u);
+                const uint32_t gx   = std::min<uint32_t>(n_wg, 32768u);
+                const uint32_t gy   = div_ceil_u32(n_wg, gx);
+                LinearExtParams p{M, N, K, hb, hr, gx, 0u, 0u};
+                hal.dispatch(pipe("gemv_q4_k_vec4", wgpu_shaders::kGemvQ4_KVec4),
+                             {x, w.buf, bbuf, rbuf, y}, &p, sizeof(p), gx, gy, M);
+            }
+            return;
+        }
+        if (w.dtype == DType::Q6_K && w.is_split_quant && (K & 255u) == 0u) {
+            if (M >= 4u) {
+                LinearExtParams p{M, N, K, hb, hr, 0u, w.row_scale_u32, 0u};
+                hal.dispatch(pipe("gemm_q6_k_tiled32x64", wgpu_shaders::kGemmQ6_KTiled32x64),
+                             {x, w.buf, w.scales_buf, bbuf, rbuf, y}, &p, sizeof(p),
+                             div_ceil_u32(N, 64u), div_ceil_u32(M, 32u), 1u);
+            } else {
+                const uint32_t n_wg = div_ceil_u32(N, 8u);
+                const uint32_t gx   = std::min<uint32_t>(n_wg, 32768u);
+                const uint32_t gy   = div_ceil_u32(n_wg, gx);
+                LinearExtParams p{M, N, K, hb, hr, gx, w.row_scale_u32, 0u};
+                hal.dispatch(pipe("gemv_q6_k_vec4", wgpu_shaders::kGemvQ6_KVec4),
+                             {x, w.buf, w.scales_buf, bbuf, rbuf, y}, &p, sizeof(p), gx, gy, M);
+            }
+            return;
+        }
+
+        // Legacy fallback for unaligned K
+        dispatch_linear_quant_legacy(w.dtype, x, w.buf, bias, y, M, N, K, has_bias);
+        if (hr != 0u) {
+            dispatch_add_inplace(residual, y, M * N, 1.0f);
+        }
+    }
+
+    void dispatch_argmax(BufferHandle logits_buf, uint32_t offset, uint32_t len, BufferHandle out_idx_buf) {
+        if (len > 4096u) {
+            constexpr uint32_t kWg = 64u;
+            ArgmaxStageParams ap{offset, len, kWg, 0u};
+            hal.dispatch(pipe("argmax_stage1", wgpu_shaders::kArgmaxStage1),
+                         {logits_buf, d_argmax_val, d_argmax_idx}, &ap, sizeof(ap), kWg, 1u, 1u);
+            hal.dispatch(pipe("argmax_stage2", wgpu_shaders::kArgmaxStage2),
+                         {d_argmax_val, d_argmax_idx, out_idx_buf}, &ap, sizeof(ap), 1u, 1u, 1u);
+        } else {
+            ArgmaxParams ap{offset, len, 0u, 0u};
+            hal.dispatch(pipe("argmax", wgpu_shaders::kArgmax),
+                         {logits_buf, out_idx_buf}, &ap, sizeof(ap), 1u, 1u, 1u);
+        }
+    }
+
+    // Upload a single RawTensorData (GGUF / Safetensors / MLX Affine / Llama2C) directly to GPU
+    // with 16-byte aligned split quantized buffers and zero FP32 expansion of MLX affine weights!
+    bool upload_raw_tensor(const io::RawTensorData& td, TensorShapeMap& out_weight_shapes) {
+        if (td.name.empty() || td.dims.empty()) return false;
+        GpuWeight gw;
+        gw.name = td.name;
+        gw.dims = td.dims;
+        int64_t numel64 = 1;
+        for (int64_t d : td.dims) numel64 *= d;
+        gw.numel = static_cast<size_t>(std::max<int64_t>(0, numel64));
+
+        if (td.dims.size() == 1) {
+            gw.cols = static_cast<int>(td.dims[0]);
+            gw.rows = 1;
+        } else if (td.dims.size() == 2) {
+            gw.cols = static_cast<int>(td.dims[0]);
+            gw.rows = static_cast<int>(td.dims[1]);
+        } else if (td.dims.size() == 3) {
+            gw.cols = static_cast<int>(td.dims[0] * td.dims[1]);
+            gw.rows = static_cast<int>(td.dims[2]);
+        } else if (td.dims.size() == 4) {
+            gw.cols = static_cast<int>(td.dims[0] * td.dims[1] * td.dims[2]);
+            gw.rows = static_cast<int>(td.dims[3]);
+        } else {
+            return false;
+        }
+
+        const size_t K = static_cast<size_t>(gw.cols);
+        const size_t N = static_cast<size_t>(gw.rows);
+
+        // Path A: Native MLX Affine 4-bit / 8-bit quantized 2D weight
+        if (td.mlx_affine.enabled) {
+            const int bits = td.mlx_affine.bits;
+            const int gs   = td.mlx_affine.group_size;
+            const size_t k_align = (bits == 4) ? 32u : 16u;
+            const bool can_native_mlx =
+                (td.dims.size() == 2) &&
+                (bits == 4 || bits == 8) &&
+                (gs >= static_cast<int>(k_align)) &&
+                ((gs % static_cast<int>(k_align)) == 0) &&
+                ((K % k_align) == 0u) &&
+                ((K % static_cast<size_t>(gs)) == 0u) &&
+                !td.bytes.empty() &&
+                !td.mlx_affine.scales.empty() &&
+                !td.mlx_affine.biases.empty();
+            if (can_native_mlx) {
+                const size_t n_groups   = K / static_cast<size_t>(gs);
+                const uint32_t row_sc   = static_cast<uint32_t>((n_groups + 1u) / 2u);
+                const size_t sc_bytes   = N * static_cast<size_t>(row_sc) * sizeof(uint32_t);
+                const size_t qs_alloc   = align_up_16(std::max<size_t>(16u, td.bytes.size()));
+                const size_t sc_alloc   = align_up_16(std::max<size_t>(16u, sc_bytes));
+
+                gw.buf = hal.create_buffer(qs_alloc, wgpu_hal::BUF_DEFAULT, td.name.c_str());
+                if (!gw.buf.valid() || !hal.write_buffer(gw.buf, td.bytes.data(), td.bytes.size(), 0)) {
+                    return false;
+                }
+
+                gw.scales_buf = hal.create_buffer(sc_alloc, wgpu_hal::BUF_DEFAULT, "llmoo_mlx_sc");
+                gw.biases_buf = hal.create_buffer(sc_alloc, wgpu_hal::BUF_DEFAULT, "llmoo_mlx_bi");
+                if (!gw.scales_buf.valid() || !gw.biases_buf.valid()) return false;
+
+                const DType sdt = td.mlx_affine.scale_dtype;
+                const bool direct_half = ((sdt == DType::BF16 || sdt == DType::F16) && ((n_groups & 1u) == 0u) &&
+                                          td.mlx_affine.scales.size() >= sc_bytes &&
+                                          td.mlx_affine.biases.size() >= sc_bytes);
+                if (direct_half) {
+                    gw.mlx_scale_is_bf16 = (sdt == DType::BF16);
+                    if (!hal.write_buffer(gw.scales_buf, td.mlx_affine.scales.data(), sc_bytes, 0) ||
+                        !hal.write_buffer(gw.biases_buf, td.mlx_affine.biases.data(), sc_bytes, 0)) {
+                        return false;
+                    }
+                } else {
+                    const bool out_bf16 = (sdt == DType::BF16);
+                    gw.mlx_scale_is_bf16 = out_bf16;
+                    std::vector<uint32_t> sc_u32(N * static_cast<size_t>(row_sc), 0u);
+                    std::vector<uint32_t> bi_u32(N * static_cast<size_t>(row_sc), 0u);
+                    auto read_h16 = [&](const std::vector<uint8_t>& src, size_t idx) -> uint16_t {
+                        if (sdt == DType::F32) {
+                            float v = 0.0f;
+                            std::memcpy(&v, src.data() + idx * 4u, 4u);
+                            return fp32_to_fp16(v);
+                        }
+                        return static_cast<uint16_t>(src[idx * 2u]) |
+                               (static_cast<uint16_t>(src[idx * 2u + 1u]) << 8);
+                    };
+                    for (size_t r = 0; r < N; ++r) {
+                        for (size_t g = 0; g < n_groups; g += 2u) {
+                            const uint16_t s0 = read_h16(td.mlx_affine.scales, r * n_groups + g);
+                            const uint16_t s1 = (g + 1u < n_groups) ? read_h16(td.mlx_affine.scales, r * n_groups + g + 1u) : 0u;
+                            const uint16_t b0 = read_h16(td.mlx_affine.biases, r * n_groups + g);
+                            const uint16_t b1 = (g + 1u < n_groups) ? read_h16(td.mlx_affine.biases, r * n_groups + g + 1u) : 0u;
+                            sc_u32[r * row_sc + (g >> 1u)] = static_cast<uint32_t>(s0) | (static_cast<uint32_t>(s1) << 16);
+                            bi_u32[r * row_sc + (g >> 1u)] = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+                        }
+                    }
+                    if (!hal.write_buffer(gw.scales_buf, sc_u32.data(), sc_bytes, 0) ||
+                        !hal.write_buffer(gw.biases_buf, bi_u32.data(), sc_bytes, 0)) {
+                        return false;
+                    }
+                }
+
+                gw.dtype          = (bits <= 4) ? DType::Q4_0 : DType::Q8_0;
+                gw.qs_bytes       = td.bytes.size();
+                gw.raw_bytes      = td.bytes.size() + td.mlx_affine.scales.size() + td.mlx_affine.biases.size();
+                gw.row_scale_u32  = row_sc;
+                gw.is_mlx_affine  = true;
+                gw.mlx_bits       = bits;
+                gw.mlx_group_size = gs;
+
+                out_weight_shapes[td.name] = TensorShape{td.dims, gw.dtype, gw.raw_bytes};
+                weight_order.push_back(td.name);
+                weights[td.name] = std::move(gw);
+                return true;
+            }
+            // Fallback for non-standard MLX affine shapes: decode to F32
+            std::vector<float> f32_tmp;
+            std::string dec_err;
+            if (!io::decode_tensor_f32(td, f32_tmp, &dec_err)) return false;
+            gw.dtype     = DType::F32;
+            gw.qs_bytes  = f32_tmp.size() * sizeof(float);
+            gw.raw_bytes = gw.qs_bytes;
+            gw.buf       = hal.create_buffer(align_up_16(std::max<size_t>(16u, gw.raw_bytes)), wgpu_hal::BUF_DEFAULT, td.name.c_str());
+            if (!gw.buf.valid() || (gw.raw_bytes > 0 && !hal.write_buffer(gw.buf, f32_tmp.data(), gw.raw_bytes, 0))) return false;
+            out_weight_shapes[td.name] = TensorShape{td.dims, gw.dtype, gw.raw_bytes};
+            weight_order.push_back(td.name);
+            weights[td.name] = std::move(gw);
+            return true;
+        }
+
+        const size_t expected_bytes = !td.bytes.empty() ? td.bytes.size() : dtype_nbytes(td.dtype, gw.numel);
+        const uint8_t* raw_ptr = td.bytes.empty() ? nullptr : td.bytes.data();
+
+        // Path B: 16-byte-aligned Split Q8_0 / Q4_0 / Q6_K (0% extra VRAM, lossless!)
+        if (td.dims.size() == 2 && raw_ptr != nullptr &&
+            ((td.dtype == DType::Q8_0 && (K % 32u) == 0u) ||
+             (td.dtype == DType::Q4_0 && (K % 32u) == 0u) ||
+             (td.dtype == DType::Q6_K && (K % 256u) == 0u))) {
+            const size_t blk_elems  = (td.dtype == DType::Q6_K) ? 256u : 32u;
+            const size_t blk_stride = (td.dtype == DType::Q8_0) ? 34u : ((td.dtype == DType::Q4_0) ? 18u : 210u);
+            const size_t qs_per_blk = (td.dtype == DType::Q8_0) ? 32u : ((td.dtype == DType::Q4_0) ? 16u : 208u);
+            const size_t d_off      = (td.dtype == DType::Q6_K) ? 208u : 0u;
+            const size_t qs_off     = (td.dtype == DType::Q6_K) ? 0u : 2u;
+            const size_t n_blk      = K / blk_elems;
+            const uint32_t row_sc   = static_cast<uint32_t>((n_blk + 1u) / 2u);
+            const size_t qs_total   = N * n_blk * qs_per_blk;
+            const size_t sc_total   = N * static_cast<size_t>(row_sc) * sizeof(uint32_t);
+
+            std::vector<uint8_t>  qs_buf_host(qs_total);
+            std::vector<uint32_t> sc_buf_host(N * static_cast<size_t>(row_sc), 0u);
+            for (size_t r = 0; r < N; ++r) {
+                const uint8_t* row_src = raw_ptr + r * n_blk * blk_stride;
+                uint8_t*       row_qs  = qs_buf_host.data() + r * n_blk * qs_per_blk;
+                uint32_t*      row_s   = sc_buf_host.data() + r * row_sc;
+                for (size_t b = 0; b < n_blk; ++b) {
+                    const uint8_t* bp = row_src + b * blk_stride;
+                    std::memcpy(row_qs + b * qs_per_blk, bp + qs_off, qs_per_blk);
+                    const uint16_t d16 = static_cast<uint16_t>(bp[d_off]) |
+                                         (static_cast<uint16_t>(bp[d_off + 1u]) << 8);
+                    if ((b & 1u) == 0u) {
+                        row_s[b >> 1u] = static_cast<uint32_t>(d16);
+                    } else {
+                        row_s[b >> 1u] |= (static_cast<uint32_t>(d16) << 16);
+                    }
+                }
+            }
+
+            gw.dtype          = td.dtype;
+            gw.raw_bytes      = expected_bytes;
+            gw.qs_bytes       = qs_total;
+            gw.row_scale_u32  = row_sc;
+            gw.is_split_quant = true;
+            gw.buf            = hal.create_buffer(align_up_16(std::max<size_t>(16u, qs_total)), wgpu_hal::BUF_DEFAULT, td.name.c_str());
+            gw.scales_buf     = hal.create_buffer(align_up_16(std::max<size_t>(16u, sc_total)), wgpu_hal::BUF_DEFAULT, "llmoo_q_sc");
+            if (!gw.buf.valid() || !gw.scales_buf.valid() ||
+                (qs_total > 0 && !hal.write_buffer(gw.buf, qs_buf_host.data(), qs_total, 0)) ||
+                (sc_total > 0 && !hal.write_buffer(gw.scales_buf, sc_buf_host.data(), sc_total, 0))) {
+                return false;
+            }
+            out_weight_shapes[td.name] = TensorShape{td.dims, gw.dtype, gw.raw_bytes};
+            weight_order.push_back(td.name);
+            weights[td.name] = std::move(gw);
+            return true;
+        }
+
+        // Path C: Other 2D native dtypes (F32, F16, BF16, Q4_K)
+        const bool keep_native_2d = (td.dims.size() == 2) &&
+                                    (td.dtype == DType::F32 || td.dtype == DType::F16 ||
+                                     td.dtype == DType::BF16 || td.dtype == DType::Q4_K);
+        if (keep_native_2d) {
+            gw.dtype     = td.dtype;
+            gw.raw_bytes = expected_bytes;
+            gw.qs_bytes  = expected_bytes;
+            gw.buf       = hal.create_buffer(align_up_16(std::max<size_t>(16u, expected_bytes)), wgpu_hal::BUF_DEFAULT, td.name.c_str());
+            if (!gw.buf.valid() || (expected_bytes > 0 && !hal.write_buffer(gw.buf, raw_ptr, expected_bytes, 0))) {
+                return false;
+            }
+        } else {
+            // Path D: 1D/3D/4D or exotic quant -> decode to F32 on host
+            std::vector<float> f32_tmp;
+            std::string dec_err;
+            if (!io::decode_tensor_f32(td, f32_tmp, &dec_err)) {
+                if (!raw_ptr || !dequantize_host_to_f32(td.dtype, raw_ptr, gw.numel, f32_tmp)) {
+                    return false;
+                }
+            }
+            gw.dtype     = DType::F32;
+            gw.raw_bytes = gw.numel * sizeof(float);
+            gw.qs_bytes  = gw.raw_bytes;
+            gw.buf       = hal.create_buffer(align_up_16(std::max<size_t>(16u, gw.raw_bytes)), wgpu_hal::BUF_DEFAULT, td.name.c_str());
+            if (!gw.buf.valid() || (gw.raw_bytes > 0 && !hal.write_buffer(gw.buf, f32_tmp.data(), gw.raw_bytes, 0))) {
+                return false;
+            }
+        }
+
+        out_weight_shapes[td.name] = TensorShape{td.dims, gw.dtype, gw.raw_bytes};
+        weight_order.push_back(td.name);
+        weights[td.name] = std::move(gw);
+        return true;
+    }
+
     // ========================================================================
     // Universal Op Dispatch (ALL 37 LLMOO_OP_LIST entries)
     // ========================================================================
@@ -627,6 +1275,29 @@ struct WgpuBackend::Impl {
         const uint32_t D = static_cast<uint32_t>(w->cols);
         const uint32_t V = static_cast<uint32_t>(w->rows);
         GpuTensor out = alloc_tensor(w->cols, c.n_tokens);
+        if (w->is_mlx_affine) {
+            const uint32_t extra0 = static_cast<uint32_t>(w->mlx_group_size);
+            const uint32_t extra1 = (w->row_scale_u32 << 2u) |
+                                    ((w->mlx_bits == 4 ? 1u : 0u) << 1u) |
+                                    (w->mlx_scale_is_bf16 ? 1u : 0u);
+            EmbQuantParams p{L, D, V, extra0, extra1, 0u, 0u, 0u};
+            hal.dispatch(pipe("emb_mlx_affine", wgpu_shaders::kEmbeddingMlxAffine),
+                         {w->buf, w->scales_buf, w->biases_buf, c.tokens_buf, out.buf},
+                         &p, sizeof(p), div_ceil_u32(D, 256u), L, 1u);
+            c.slots[node.out] = out;
+            return;
+        }
+        if (w->is_split_quant) {
+            EmbQuantParams p{L, D, V, w->row_scale_u32, 0u, 0u, 0u, 0u};
+            PipelineHandle ph{};
+            if (w->dtype == DType::Q8_0)      ph = pipe("emb_q8_0_split", wgpu_shaders::kEmbeddingQ8_0Split);
+            else if (w->dtype == DType::Q4_0) ph = pipe("emb_q4_0_split", wgpu_shaders::kEmbeddingQ4_0Split);
+            else                              ph = pipe("emb_q6_k_split", wgpu_shaders::kEmbeddingQ6_KSplit);
+            hal.dispatch(ph, {w->buf, w->scales_buf, c.tokens_buf, out.buf},
+                         &p, sizeof(p), div_ceil_u32(D, 256u), L, 1u);
+            c.slots[node.out] = out;
+            return;
+        }
         EmbParams p{L, D, V, 0u};
         PipelineHandle ph{};
         switch (w->dtype) {
@@ -674,11 +1345,7 @@ struct WgpuBackend::Impl {
         const uint32_t M   = static_cast<uint32_t>(x.rows);
         const uint32_t N   = static_cast<uint32_t>(w->rows);
         const uint32_t K   = static_cast<uint32_t>(w->cols);
-        if (w->dtype == DType::F32) {
-            dispatch_matmul_f32(x.buf, w->buf, b ? b->buf : BufferHandle{}, y.buf, M, N, K, b != nullptr, true);
-        } else {
-            dispatch_linear_quant(w->dtype, x.buf, w->buf, b ? b->buf : BufferHandle{}, y.buf, M, N, K, b != nullptr);
-        }
+        dispatch_linear_ex(*w, x.buf, b ? b->buf : BufferHandle{}, BufferHandle{}, y.buf, M, N, K, b != nullptr, false);
         c.slots[node.out] = y;
     }
 
@@ -794,11 +1461,16 @@ struct WgpuBackend::Impl {
         const uint32_t L = static_cast<uint32_t>(src.rows);
         CacheParams p{L, D, static_cast<uint32_t>(std::max(0, c.n_past)),
                       static_cast<uint32_t>(bank.spec.length), 0u, 0u, 0u, 0u};
-        hal.dispatch(pipe("cache_write", wgpu_shaders::kCacheWrite), {src.buf, bank.layers[l]},
-                     &p, sizeof(p), grid_1d_256(L * D));
+        if (bank.is_f16) {
+            hal.dispatch(pipe("cache_write_f16", wgpu_shaders::kCacheWriteF16), {src.buf, bank.layers[l]},
+                         &p, sizeof(p), grid_1d_256(L * (D >> 1u)));
+        } else {
+            hal.dispatch(pipe("cache_write", wgpu_shaders::kCacheWrite), {src.buf, bank.layers[l]},
+                         &p, sizeof(p), grid_1d_256(L * D));
+        }
         const int total_len = std::min(bank.spec.length, c.n_past + src.rows);
         bank.filled[l] = total_len;
-        c.slots[node.out] = GpuTensor{bank.spec.feature_dim, total_len, bank.layers[l], true, 0};
+        c.slots[node.out] = GpuTensor{bank.spec.feature_dim, total_len, bank.layers[l], true, 0, bank.is_f16};
     }
 
     void op_CACHE_RING(const OpNode& node, ExecCtx& c) {
@@ -833,11 +1505,16 @@ struct WgpuBackend::Impl {
         const uint32_t L = static_cast<uint32_t>(src.rows);
         CacheParams p{L, D, static_cast<uint32_t>(std::max(0, c.n_past)),
                       static_cast<uint32_t>(bank.spec.length), 1u, static_cast<uint32_t>(rlen), 0u, 0u};
-        hal.dispatch(pipe("cache_write", wgpu_shaders::kCacheWrite), {src.buf, bank.layers[l]},
-                     &p, sizeof(p), grid_1d_256(L * D));
+        if (bank.is_f16) {
+            hal.dispatch(pipe("cache_write_f16", wgpu_shaders::kCacheWriteF16), {src.buf, bank.layers[l]},
+                         &p, sizeof(p), grid_1d_256(L * (D >> 1u)));
+        } else {
+            hal.dispatch(pipe("cache_write", wgpu_shaders::kCacheWrite), {src.buf, bank.layers[l]},
+                         &p, sizeof(p), grid_1d_256(L * D));
+        }
         const int total_len = c.n_past + src.rows;
         bank.filled[l] = std::min(rlen, total_len);
-        c.slots[node.out] = GpuTensor{bank.spec.feature_dim, total_len, bank.layers[l], true, rlen};
+        c.slots[node.out] = GpuTensor{bank.spec.feature_dim, total_len, bank.layers[l], true, rlen, bank.is_f16};
     }
 
     void op_CACHE_SET(const OpNode& node, ExecCtx& c) {
@@ -875,6 +1552,28 @@ struct WgpuBackend::Impl {
         hal.copy_buffer(src.buf, src_off, bank.layers[l], 0, copy_bytes);
         bank.filled[l] = rows;
         c.slots[node.out] = src;
+    }
+
+    void dispatch_attention_kernel(const GpuTensor& q,
+                                   const GpuTensor& k,
+                                   const GpuTensor& v,
+                                   const GpuTensor& out,
+                                   const AttnParams& p,
+                                   int nh,
+                                   int hd) {
+        if (k.is_f16 && v.is_f16 && hd > 0 && hd <= 256 && (hd & 3) == 0) {
+            hal.dispatch(pipe("attention_fast_f16", wgpu_shaders::kAttentionFastF16),
+                         {q.buf, k.buf, v.buf, out.buf}, &p, sizeof(p),
+                         static_cast<uint32_t>(nh), static_cast<uint32_t>(q.rows), 1u);
+        } else if (!k.is_f16 && !v.is_f16 && hd > 0 && hd <= 256 && (hd & 3) == 0) {
+            hal.dispatch(pipe("attention_fast_f32", wgpu_shaders::kAttentionFastF32),
+                         {q.buf, k.buf, v.buf, out.buf}, &p, sizeof(p),
+                         static_cast<uint32_t>(nh), static_cast<uint32_t>(q.rows), 1u);
+        } else {
+            hal.dispatch(pipe("attention", wgpu_shaders::kAttention),
+                         {q.buf, k.buf, v.buf, out.buf}, &p, sizeof(p),
+                         static_cast<uint32_t>(nh), static_cast<uint32_t>(q.rows), 1u);
+        }
     }
 
     void op_GQA_ATTENTION(const OpNode& node, ExecCtx& c) {
@@ -932,8 +1631,7 @@ struct WgpuBackend::Impl {
             0u,
             sc, cap, 0u, 0u
         };
-        hal.dispatch(pipe("attention", wgpu_shaders::kAttention), {q.buf, k.buf, v.buf, out.buf},
-                     &p, sizeof(p), static_cast<uint32_t>(nh), static_cast<uint32_t>(q.rows), 1u);
+        dispatch_attention_kernel(q, k, v, out, p, nh, hd);
         c.slots[node.out] = out;
     }
 
@@ -956,8 +1654,7 @@ struct WgpuBackend::Impl {
             0u, 0u, 1u,
             sc, node.attr.softcap, 0u, 0u
         };
-        hal.dispatch(pipe("attention", wgpu_shaders::kAttention), {q.buf, k.buf, v.buf, out.buf},
-                     &p, sizeof(p), static_cast<uint32_t>(nh), static_cast<uint32_t>(q.rows), 1u);
+        dispatch_attention_kernel(q, k, v, out, p, nh, hd);
         c.slots[node.out] = out;
     }
 
@@ -980,8 +1677,7 @@ struct WgpuBackend::Impl {
             0u, 0u, 2u,
             sc, node.attr.softcap, 0u, 0u
         };
-        hal.dispatch(pipe("attention", wgpu_shaders::kAttention), {q.buf, k.buf, v.buf, out.buf},
-                     &p, sizeof(p), static_cast<uint32_t>(nh), static_cast<uint32_t>(q.rows), 1u);
+        dispatch_attention_kernel(q, k, v, out, p, nh, hd);
         c.slots[node.out] = out;
     }
 
@@ -2375,6 +3071,437 @@ struct WgpuBackend::Impl {
         c.slots[last.out] = y;
     }
 
+    static bool weights_same_format(const GpuWeight& a, const GpuWeight& b) noexcept {
+        return a.dtype == b.dtype &&
+               a.is_split_quant == b.is_split_quant &&
+               a.is_mlx_affine == b.is_mlx_affine &&
+               a.mlx_bits == b.mlx_bits &&
+               a.mlx_group_size == b.mlx_group_size &&
+               a.mlx_scale_is_bf16 == b.mlx_scale_is_bf16 &&
+               a.row_scale_u32 == b.row_scale_u32;
+    }
+
+    bool exec_fused_residual_norm(const CompiledIR& compiled, const FusedExecStep& step, ExecCtx& c) {
+        const auto& r  = compiled.ir.ops[static_cast<size_t>(step.op_begin)];
+        const auto& rn = compiled.ir.ops[static_cast<size_t>(step.op_begin + 1)];
+        if (r.in0.empty() || r.in1.empty() || !c.slots.count(r.in0) || !c.slots.count(r.in1)) return false;
+        const auto& a = c.slots.at(r.in0);
+        const auto& b = c.slots.at(r.in1);
+        if (a.rows != b.rows || a.cols != b.cols || a.rows <= 0 || a.cols <= 0) return false;
+        const GpuWeight* w = rn.weight.empty() ? nullptr : find_weight(rn.weight);
+        if (w && w->cols != a.cols) return false;
+        if (rn.attr.head_dim > 0 && rn.attr.head_dim != a.cols) return false;
+
+        const float eps = (rn.attr.eps > 0.0f) ? rn.attr.eps : cfg.get_float("rms_eps", 1e-6f);
+        GpuTensor out_res  = alloc_tensor(a.cols, a.rows);
+        GpuTensor out_norm = alloc_tensor(a.cols, a.rows);
+        FusedResidualRmsParams p{
+            static_cast<uint32_t>(a.rows),
+            static_cast<uint32_t>(a.cols),
+            w ? 1u : 0u,
+            rn.attr.add_one_weight ? 1u : 0u,
+            eps, 0u, 0u, 0u
+        };
+        hal.dispatch(pipe("fused_residual_rmsnorm", wgpu_shaders::kFusedResidualRmsNorm),
+                     {a.buf, b.buf, w ? w->buf : hal.dummy_buffer(), out_res.buf, out_norm.buf},
+                     &p, sizeof(p), static_cast<uint32_t>(a.rows), 1u, 1u);
+        c.slots[r.out]  = out_res;
+        c.slots[rn.out] = out_norm;
+        return true;
+    }
+
+    bool exec_fused_rope_cache(const CompiledIR& compiled, const FusedExecStep& step, ExecCtx& c) {
+        if (c.is_training || c.ragged_env != nullptr) return false;
+        const auto& r  = compiled.ir.ops[static_cast<size_t>(step.op_begin)];
+        const auto& ca = compiled.ir.ops[static_cast<size_t>(step.op_begin + 1)];
+        if (r.attr.rope_2d || !c.slots.count(r.in0)) return false;
+        auto bit = caches.find(ca.weight);
+        if (bit == caches.end()) return false;
+
+        const auto& x = c.slots.at(r.in0);
+        const OpShapeInfo* sh = (static_cast<size_t>(step.op_begin) < compiled.op_shapes.size())
+                                    ? &compiled.op_shapes[static_cast<size_t>(step.op_begin)] : nullptr;
+        const int hd = (sh && sh->head_dim > 0) ? sh->head_dim
+                     : ((r.attr.head_dim > 0) ? r.attr.head_dim : cfg.get_int("head_dim", 64));
+        if (hd <= 0 || (x.cols % hd) != 0) return false;
+        const int nh        = x.cols / hd;
+        const int rope_dims = std::max(2, static_cast<int>(std::lround(static_cast<float>(hd) * r.attr.rope_rotary)));
+        auto& bank          = bit->second;
+        if (bank.spec.feature_dim != x.cols) return false;
+        if (bank.is_f16) {
+            if ((hd & 3) != 0 || (rope_dims & 3) != 0) return false;
+        } else {
+            if ((hd & 1) != 0 || (rope_dims & 1) != 0) return false;
+        }
+
+        const float rbase       = (sh && sh->rope_base > 0.0f) ? sh->rope_base : cfg.get_float("rope_base", 10000.0f);
+        const float fscale      = cfg.get_float("rope_freq_scale", 1.0f);
+        const GpuWeight* freqs  = r.weight.empty() ? nullptr : find_weight(r.weight);
+        const size_t l          = static_cast<size_t>(bank.spec.per_layer ? std::max(0, ca.layer_idx) : 0);
+        const bool is_ring      = (ca.op == OpType::CACHE_RING);
+        const int rlen          = is_ring ? ((ca.attr.ring_len > 0) ? ca.attr.ring_len : bank.spec.length) : 0;
+
+        RopeCacheParams p{
+            static_cast<uint32_t>(x.rows),
+            static_cast<uint32_t>(nh),
+            static_cast<uint32_t>(hd),
+            static_cast<uint32_t>(rope_dims),
+            static_cast<uint32_t>(std::max(0, c.n_past)),
+            r.attr.rope_interleaved ? 1u : 0u,
+            freqs ? 1u : 0u,
+            freqs ? static_cast<uint32_t>(freqs->numel) : 0u,
+            rbase,
+            fscale,
+            static_cast<uint32_t>(bank.spec.length),
+            is_ring ? 1u : 0u,
+            static_cast<uint32_t>(rlen),
+            0u, 0u, 0u
+        };
+        BufferHandle fbuf = freqs ? freqs->buf : hal.dummy_buffer();
+        if (bank.is_f16) {
+            const uint32_t total = static_cast<uint32_t>(x.rows * nh * (hd / 4));
+            hal.dispatch(pipe("rope_cache_f16", wgpu_shaders::kRopeCacheF16),
+                         {x.buf, fbuf, bank.layers[l]}, &p, sizeof(p), grid_1d_256(total));
+        } else {
+            const uint32_t total = static_cast<uint32_t>(x.rows * nh * (hd / 2));
+            hal.dispatch(pipe("rope_cache_f32", wgpu_shaders::kRopeCacheF32),
+                         {x.buf, fbuf, bank.layers[l]}, &p, sizeof(p), grid_1d_256(total));
+        }
+
+        const int total_len = is_ring ? (c.n_past + x.rows) : std::min(bank.spec.length, c.n_past + x.rows);
+        bank.filled[l]      = is_ring ? std::min(rlen, total_len) : total_len;
+        c.slots[ca.out]     = GpuTensor{bank.spec.feature_dim, total_len, bank.layers[l], true, rlen, bank.is_f16};
+        return true;
+    }
+
+    bool exec_fused_linear_residual(const CompiledIR& compiled, const FusedExecStep& step, ExecCtx& c) {
+        const auto& lin = compiled.ir.ops[static_cast<size_t>(step.op_begin)];
+        const auto& add = compiled.ir.ops[static_cast<size_t>(step.op_begin + 1)];
+        const std::string& res_slot = (add.in0 == lin.out) ? add.in1 : add.in0;
+        if (res_slot.empty() || !c.slots.count(lin.in0) || !c.slots.count(res_slot)) return false;
+        const auto& x   = c.slots.at(lin.in0);
+        const auto& res = c.slots.at(res_slot);
+        const GpuWeight* w = find_weight(lin.weight);
+        if (!w || res.rows != x.rows || res.cols != w->rows) return false;
+        const GpuWeight* b = (!lin.bias.empty()) ? find_weight(lin.bias) : nullptr;
+        GpuTensor y = alloc_tensor(w->rows, x.rows);
+        dispatch_linear_ex(*w, x.buf, b ? b->buf : BufferHandle{}, res.buf, y.buf,
+                           static_cast<uint32_t>(x.rows), static_cast<uint32_t>(w->rows),
+                           static_cast<uint32_t>(w->cols), b != nullptr, true);
+        c.slots[add.out] = y;
+        return true;
+    }
+
+    bool exec_fused_gate_up(const CompiledIR& compiled, const FusedExecStep& step, ExecCtx& c) {
+        const int g_idx = (step.gate_op_idx >= step.op_begin && step.gate_op_idx < step.op_end)
+                              ? step.gate_op_idx : step.op_begin;
+        const int u_idx = (step.up_op_idx >= step.op_begin && step.up_op_idx < step.op_end)
+                              ? step.up_op_idx : (step.op_begin + 1);
+        const auto& gate_nd = compiled.ir.ops[static_cast<size_t>(g_idx)];
+        const auto& up_nd   = compiled.ir.ops[static_cast<size_t>(u_idx)];
+        const auto& act_nd  = compiled.ir.ops[static_cast<size_t>(step.op_begin + 2)];
+        if (!gate_nd.bias.empty() || !up_nd.bias.empty()) return false;
+        if (!c.slots.count(gate_nd.in0)) return false;
+
+        const auto& x       = c.slots.at(gate_nd.in0);
+        const GpuWeight* wg = find_weight(gate_nd.weight);
+        const GpuWeight* wu = find_weight(up_nd.weight);
+        if (!wg || !wu || wg->rows != wu->rows || wg->cols != wu->cols) return false;
+        if (!weights_same_format(*wg, *wu)) return false;
+
+        const uint32_t M        = static_cast<uint32_t>(x.rows);
+        const uint32_t N        = static_cast<uint32_t>(wg->rows);
+        const uint32_t K        = static_cast<uint32_t>(wg->cols);
+        const uint32_t act_mode = (step.kind == FusedStepKind::FusedGateUpSwiGLU) ? 0u : 1u;
+
+        auto dispatch_gu = [&](PipelineHandle ph_gemv, PipelineHandle ph_gemm,
+                               const std::vector<BufferHandle>& bufs,
+                               uint32_t extra0, uint32_t extra1, bool allow_gemm) -> bool {
+            if (M >= 4u && allow_gemm) {
+                GateUpParams p{M, N, K, act_mode, 0u, extra0, extra1, 0u};
+                hal.dispatch(ph_gemm, bufs, &p, sizeof(p),
+                             div_ceil_u32(N, 32u), div_ceil_u32(M, 32u), 1u);
+            } else {
+                const uint32_t n_wg = div_ceil_u32(N, 4u);
+                const uint32_t gx   = std::min<uint32_t>(n_wg, 32768u);
+                const uint32_t gy   = div_ceil_u32(n_wg, gx);
+                GateUpParams p{M, N, K, act_mode, gx, extra0, extra1, 0u};
+                hal.dispatch(ph_gemv, bufs, &p, sizeof(p), gx, gy, M);
+            }
+            return true;
+        };
+
+        GpuTensor y = alloc_tensor(static_cast<int>(N), static_cast<int>(M));
+
+        if (wg->is_mlx_affine) {
+            const uint32_t extra0 = static_cast<uint32_t>(wg->mlx_group_size);
+            const uint32_t extra1 = (wg->row_scale_u32 << 1u) | (wg->mlx_scale_is_bf16 ? 1u : 0u);
+            if (wg->mlx_bits == 8 && (K & 15u) == 0u) {
+                if (M >= 32u) {
+                    GateUpParams p{M, N, K, act_mode, 0u, extra0, extra1, 0u};
+                    hal.dispatch(pipe("fused_gu_gemm64x32_mlx8", wgpu_shaders::kFusedGateUpGemm64x32Mlx8),
+                                 {x.buf, wg->buf, wg->scales_buf, wg->biases_buf,
+                                  wu->buf, wu->scales_buf, wu->biases_buf, y.buf},
+                                 &p, sizeof(p), div_ceil_u32(N, 32u), div_ceil_u32(M, 64u), 1u);
+                } else {
+                    dispatch_gu(pipe("fused_gu_gemv_mlx8", wgpu_shaders::kFusedGateUpGemvMlx8),
+                                pipe("fused_gu_gemm_mlx8", wgpu_shaders::kFusedGateUpGemmMlx8),
+                                {x.buf, wg->buf, wg->scales_buf, wg->biases_buf,
+                                 wu->buf, wu->scales_buf, wu->biases_buf, y.buf},
+                                extra0, extra1, (K & 31u) == 0u);
+                }
+                c.slots[act_nd.out] = y;
+                return true;
+            }
+            if (wg->mlx_bits == 4 && (K & 31u) == 0u) {
+                if (M >= 32u) {
+                    GateUpParams p{M, N, K, act_mode, 0u, extra0, extra1, 0u};
+                    hal.dispatch(pipe("fused_gu_gemm64x32_mlx4", wgpu_shaders::kFusedGateUpGemm64x32Mlx4),
+                                 {x.buf, wg->buf, wg->scales_buf, wg->biases_buf,
+                                  wu->buf, wu->scales_buf, wu->biases_buf, y.buf},
+                                 &p, sizeof(p), div_ceil_u32(N, 32u), div_ceil_u32(M, 64u), 1u);
+                } else {
+                    dispatch_gu(pipe("fused_gu_gemv_mlx4", wgpu_shaders::kFusedGateUpGemvMlx4),
+                                pipe("fused_gu_gemm_mlx4", wgpu_shaders::kFusedGateUpGemmMlx4),
+                                {x.buf, wg->buf, wg->scales_buf, wg->biases_buf,
+                                 wu->buf, wu->scales_buf, wu->biases_buf, y.buf},
+                                extra0, extra1, true);
+                }
+                c.slots[act_nd.out] = y;
+                return true;
+            }
+            return false;
+        }
+        if (wg->dtype == DType::F32 && (M >= 4u || (K & 3u) == 0u)) {
+            dispatch_gu(pipe("fused_gu_gemv_f32", wgpu_shaders::kFusedGateUpGemvF32),
+                        pipe("fused_gu_gemm_f32", wgpu_shaders::kFusedGateUpGemmF32),
+                        {x.buf, wg->buf, wu->buf, y.buf}, 0u, 0u, true);
+            c.slots[act_nd.out] = y;
+            return true;
+        }
+        if (wg->dtype == DType::F16 && (K & 7u) == 0u) {
+            dispatch_gu(pipe("fused_gu_gemv_f16", wgpu_shaders::kFusedGateUpGemvF16),
+                        pipe("fused_gu_gemm_f16", wgpu_shaders::kFusedGateUpGemmF16),
+                        {x.buf, wg->buf, wu->buf, y.buf}, 0u, 0u, true);
+            c.slots[act_nd.out] = y;
+            return true;
+        }
+        if (wg->dtype == DType::BF16 && (K & 7u) == 0u) {
+            dispatch_gu(pipe("fused_gu_gemv_bf16", wgpu_shaders::kFusedGateUpGemvBF16),
+                        pipe("fused_gu_gemm_bf16", wgpu_shaders::kFusedGateUpGemmBF16),
+                        {x.buf, wg->buf, wu->buf, y.buf}, 0u, 0u, true);
+            c.slots[act_nd.out] = y;
+            return true;
+        }
+        if (wg->dtype == DType::Q8_0 && wg->is_split_quant && (K & 31u) == 0u) {
+            if (M >= 32u) {
+                GateUpParams p{M, N, K, act_mode, 0u, wg->row_scale_u32, 0u, 0u};
+                hal.dispatch(pipe("fused_gu_gemm64x32_q8_0", wgpu_shaders::kFusedGateUpGemm64x32Q8_0),
+                             {x.buf, wg->buf, wg->scales_buf, wu->buf, wu->scales_buf, y.buf},
+                             &p, sizeof(p), div_ceil_u32(N, 32u), div_ceil_u32(M, 64u), 1u);
+            } else {
+                dispatch_gu(pipe("fused_gu_gemv_q8_0", wgpu_shaders::kFusedGateUpGemvQ8_0),
+                            pipe("fused_gu_gemm_q8_0", wgpu_shaders::kFusedGateUpGemmQ8_0),
+                            {x.buf, wg->buf, wg->scales_buf, wu->buf, wu->scales_buf, y.buf},
+                            wg->row_scale_u32, 0u, true);
+            }
+            c.slots[act_nd.out] = y;
+            return true;
+        }
+        if (wg->dtype == DType::Q4_0 && wg->is_split_quant && (K & 31u) == 0u) {
+            dispatch_gu(pipe("fused_gu_gemv_q4_0", wgpu_shaders::kFusedGateUpGemvQ4_0),
+                        pipe("fused_gu_gemm_q4_0", wgpu_shaders::kFusedGateUpGemmQ4_0),
+                        {x.buf, wg->buf, wg->scales_buf, wu->buf, wu->scales_buf, y.buf},
+                        wg->row_scale_u32, 0u, true);
+            c.slots[act_nd.out] = y;
+            return true;
+        }
+        if (wg->dtype == DType::Q4_K && (K & 255u) == 0u) {
+            dispatch_gu(pipe("fused_gu_gemv_q4_k", wgpu_shaders::kFusedGateUpGemvQ4_K),
+                        pipe("fused_gu_gemm_q4_k", wgpu_shaders::kFusedGateUpGemmQ4_K),
+                        {x.buf, wg->buf, wu->buf, y.buf}, 0u, 0u, true);
+            c.slots[act_nd.out] = y;
+            return true;
+        }
+        if (wg->dtype == DType::Q6_K && wg->is_split_quant && (K & 255u) == 0u) {
+            dispatch_gu(pipe("fused_gu_gemv_q6_k", wgpu_shaders::kFusedGateUpGemvQ6_K),
+                        pipe("fused_gu_gemm_q6_k", wgpu_shaders::kFusedGateUpGemmQ6_K),
+                        {x.buf, wg->buf, wg->scales_buf, wu->buf, wu->scales_buf, y.buf},
+                        wg->row_scale_u32, 0u, true);
+            c.slots[act_nd.out] = y;
+            return true;
+        }
+        return false;
+    }
+
+    const FusedQkvEntry* get_or_build_fused_qkv(const OpNode& nq, const OpNode& nk, const OpNode& nv) {
+        const GpuWeight* wq = find_weight(nq.weight);
+        const GpuWeight* wk = find_weight(nk.weight);
+        const GpuWeight* wv = find_weight(nv.weight);
+        if (!wq || !wk || !wv) return nullptr;
+        if (wq->cols != wk->cols || wq->cols != wv->cols) return nullptr;
+        if (!weights_same_format(*wq, *wk) || !weights_same_format(*wq, *wv)) return nullptr;
+        if ((wq->qs_bytes & 3u) != 0u || (wk->qs_bytes & 3u) != 0u || (wv->qs_bytes & 3u) != 0u) return nullptr;
+
+        const std::string key = nq.weight + "|" + nk.weight + "|" + nv.weight + "|" +
+                                nq.bias + "|" + nk.bias + "|" + nv.bias;
+        if (auto it = fused_qkv_cache.find(key); it != fused_qkv_cache.end()) {
+            return &it->second;
+        }
+
+        const size_t tot_qs = wq->qs_bytes + wk->qs_bytes + wv->qs_bytes;
+        const size_t max_sb = hal.limits().max_storage_buffer_binding_size;
+        constexpr size_t kMaxFusedQkvBudget = 1536ULL * 1024ULL * 1024ULL; // 1.5 GiB cap
+        if (tot_qs == 0 || tot_qs > max_sb || fused_qkv_bytes + tot_qs > kMaxFusedQkvBudget) {
+            return nullptr;
+        }
+
+        FusedQkvEntry ent;
+        ent.Nq = static_cast<uint32_t>(wq->rows);
+        ent.Nk = static_cast<uint32_t>(wk->rows);
+        ent.Nv = static_cast<uint32_t>(wv->rows);
+        ent.w  = *wq;
+        ent.w.name      = key;
+        ent.w.rows      = static_cast<int>(ent.Nq + ent.Nk + ent.Nv);
+        ent.w.numel     = static_cast<size_t>(ent.w.rows) * static_cast<size_t>(ent.w.cols);
+        ent.w.qs_bytes  = tot_qs;
+        ent.w.raw_bytes = wq->raw_bytes + wk->raw_bytes + wv->raw_bytes;
+        ent.w.buf       = hal.create_buffer(align_up_16(tot_qs), wgpu_hal::BUF_DEFAULT, "llmoo_qkv_qs");
+        if (!ent.w.buf.valid()) return nullptr;
+        hal.copy_buffer(wq->buf, 0, ent.w.buf, 0, wq->qs_bytes);
+        hal.copy_buffer(wk->buf, 0, ent.w.buf, wq->qs_bytes, wk->qs_bytes);
+        hal.copy_buffer(wv->buf, 0, ent.w.buf, wq->qs_bytes + wk->qs_bytes, wv->qs_bytes);
+
+        size_t added_bytes = align_up_16(tot_qs);
+        if (wq->scales_buf.valid()) {
+            const size_t row_sc_bytes = static_cast<size_t>(wq->row_scale_u32) * sizeof(uint32_t);
+            const size_t sq_b = static_cast<size_t>(ent.Nq) * row_sc_bytes;
+            const size_t sk_b = static_cast<size_t>(ent.Nk) * row_sc_bytes;
+            const size_t sv_b = static_cast<size_t>(ent.Nv) * row_sc_bytes;
+            const size_t stot = sq_b + sk_b + sv_b;
+            ent.w.scales_buf = hal.create_buffer(align_up_16(stot), wgpu_hal::BUF_DEFAULT, "llmoo_qkv_sc");
+            if (!ent.w.scales_buf.valid()) {
+                hal.destroy_buffer(ent.w.buf);
+                return nullptr;
+            }
+            hal.copy_buffer(wq->scales_buf, 0, ent.w.scales_buf, 0, sq_b);
+            hal.copy_buffer(wk->scales_buf, 0, ent.w.scales_buf, sq_b, sk_b);
+            hal.copy_buffer(wv->scales_buf, 0, ent.w.scales_buf, sq_b + sk_b, sv_b);
+            added_bytes += align_up_16(stot);
+
+            if (wq->biases_buf.valid()) {
+                ent.w.biases_buf = hal.create_buffer(align_up_16(stot), wgpu_hal::BUF_DEFAULT, "llmoo_qkv_bi");
+                if (!ent.w.biases_buf.valid()) {
+                    hal.destroy_buffer(ent.w.buf);
+                    hal.destroy_buffer(ent.w.scales_buf);
+                    return nullptr;
+                }
+                hal.copy_buffer(wq->biases_buf, 0, ent.w.biases_buf, 0, sq_b);
+                hal.copy_buffer(wk->biases_buf, 0, ent.w.biases_buf, sq_b, sk_b);
+                hal.copy_buffer(wv->biases_buf, 0, ent.w.biases_buf, sq_b + sk_b, sv_b);
+                added_bytes += align_up_16(stot);
+            }
+        }
+
+        const GpuWeight* bq = nq.bias.empty() ? nullptr : find_weight(nq.bias);
+        const GpuWeight* bk = nk.bias.empty() ? nullptr : find_weight(nk.bias);
+        const GpuWeight* bv = nv.bias.empty() ? nullptr : find_weight(nv.bias);
+        if (bq || bk || bv) {
+            const size_t btot = static_cast<size_t>(ent.Nq + ent.Nk + ent.Nv) * sizeof(float);
+            ent.bias_buf = hal.create_buffer(align_up_16(btot), wgpu_hal::BUF_DEFAULT, "llmoo_qkv_bias");
+            if (!ent.bias_buf.valid()) {
+                hal.destroy_buffer(ent.w.buf);
+                hal.destroy_buffer(ent.w.scales_buf);
+                hal.destroy_buffer(ent.w.biases_buf);
+                return nullptr;
+            }
+            hal.clear_buffer(ent.bias_buf, 0, align_up_16(btot));
+            if (bq) hal.copy_buffer(bq->buf, 0, ent.bias_buf, 0, static_cast<size_t>(ent.Nq) * sizeof(float));
+            if (bk) hal.copy_buffer(bk->buf, 0, ent.bias_buf, static_cast<size_t>(ent.Nq) * sizeof(float), static_cast<size_t>(ent.Nk) * sizeof(float));
+            if (bv) hal.copy_buffer(bv->buf, 0, ent.bias_buf, static_cast<size_t>(ent.Nq + ent.Nk) * sizeof(float), static_cast<size_t>(ent.Nv) * sizeof(float));
+            ent.has_bias = true;
+            added_bytes += align_up_16(btot);
+        }
+
+        fused_qkv_bytes += added_bytes;
+        auto [ins, _] = fused_qkv_cache.emplace(key, std::move(ent));
+        return &ins->second;
+    }
+
+    bool exec_fused_qkv(const CompiledIR& compiled, const FusedExecStep& step, ExecCtx& c) {
+        const auto& nq = compiled.ir.ops[static_cast<size_t>(step.op_begin)];
+        const auto& nk = compiled.ir.ops[static_cast<size_t>(step.op_begin + 1)];
+        const auto& nv = compiled.ir.ops[static_cast<size_t>(step.op_begin + 2)];
+        if (!c.slots.count(nq.in0)) return false;
+
+        const FusedQkvEntry* fq = get_or_build_fused_qkv(nq, nk, nv);
+        if (!fq) return false;
+
+        const auto& x    = c.slots.at(nq.in0);
+        const uint32_t M = static_cast<uint32_t>(x.rows);
+        const uint32_t K = static_cast<uint32_t>(fq->w.cols);
+        const uint32_t Ntot = fq->Nq + fq->Nk + fq->Nv;
+
+        GpuTensor yq = alloc_tensor(static_cast<int>(fq->Nq), static_cast<int>(M));
+        GpuTensor yk = alloc_tensor(static_cast<int>(fq->Nk), static_cast<int>(M));
+        GpuTensor yv = alloc_tensor(static_cast<int>(fq->Nv), static_cast<int>(M));
+
+        // Direct 3-output decode GEMV (1 dispatch, 0 split pass!) for Q8_0 / MLX8 / MLX4
+        if (M <= 3u) {
+            BufferHandle bbuf = fq->has_bias ? fq->bias_buf : hal.dummy_buffer();
+            const uint32_t n_wg = div_ceil_u32(Ntot, 8u);
+            const uint32_t gx   = std::min<uint32_t>(n_wg, 32768u);
+            const uint32_t gy   = div_ceil_u32(n_wg, gx);
+            if (fq->w.is_mlx_affine && fq->w.mlx_bits == 8 && (K & 15u) == 0u) {
+                const uint32_t extra0 = static_cast<uint32_t>(fq->w.mlx_group_size);
+                const uint32_t extra1 = (fq->w.row_scale_u32 << 1u) | (fq->w.mlx_scale_is_bf16 ? 1u : 0u);
+                QkvParams p{M, fq->Nq, fq->Nk, fq->Nv, K, fq->has_bias ? 1u : 0u, gx, extra0, extra1, 0u, 0u, 0u};
+                hal.dispatch(pipe("gemv_qkv_mlx8_vec4", wgpu_shaders::kGemvQkvMlx8Vec4),
+                             {x.buf, fq->w.buf, fq->w.scales_buf, fq->w.biases_buf, bbuf, yq.buf, yk.buf, yv.buf},
+                             &p, sizeof(p), gx, gy, M);
+                c.slots[nq.out] = yq;
+                c.slots[nk.out] = yk;
+                c.slots[nv.out] = yv;
+                return true;
+            }
+            if (fq->w.is_mlx_affine && fq->w.mlx_bits == 4 && (K & 31u) == 0u) {
+                const uint32_t extra0 = static_cast<uint32_t>(fq->w.mlx_group_size);
+                const uint32_t extra1 = (fq->w.row_scale_u32 << 1u) | (fq->w.mlx_scale_is_bf16 ? 1u : 0u);
+                QkvParams p{M, fq->Nq, fq->Nk, fq->Nv, K, fq->has_bias ? 1u : 0u, gx, extra0, extra1, 0u, 0u, 0u};
+                hal.dispatch(pipe("gemv_qkv_mlx4_vec4", wgpu_shaders::kGemvQkvMlx4Vec4),
+                             {x.buf, fq->w.buf, fq->w.scales_buf, fq->w.biases_buf, bbuf, yq.buf, yk.buf, yv.buf},
+                             &p, sizeof(p), gx, gy, M);
+                c.slots[nq.out] = yq;
+                c.slots[nk.out] = yk;
+                c.slots[nv.out] = yv;
+                return true;
+            }
+            if (!fq->w.is_mlx_affine && fq->w.dtype == DType::Q8_0 && fq->w.is_split_quant && (K & 31u) == 0u) {
+                QkvParams p{M, fq->Nq, fq->Nk, fq->Nv, K, fq->has_bias ? 1u : 0u, gx, fq->w.row_scale_u32, 0u, 0u, 0u, 0u};
+                hal.dispatch(pipe("gemv_qkv_q8_0_vec4", wgpu_shaders::kGemvQkvQ8_0Vec4),
+                             {x.buf, fq->w.buf, fq->w.scales_buf, bbuf, yq.buf, yk.buf, yv.buf},
+                             &p, sizeof(p), gx, gy, M);
+                c.slots[nq.out] = yq;
+                c.slots[nk.out] = yk;
+                c.slots[nv.out] = yv;
+                return true;
+            }
+        }
+
+        // Prefill (M >= 4) or other dtypes: 1 fused GEMM/GEMV + 1 lightweight kSplit3
+        GpuTensor y_all = alloc_tensor(static_cast<int>(Ntot), static_cast<int>(M));
+        dispatch_linear_ex(fq->w, x.buf, fq->bias_buf, BufferHandle{}, y_all.buf,
+                           M, Ntot, K, fq->has_bias, false);
+        Split3Params sp{M, fq->Nq, fq->Nk, fq->Nv, 0u, 0u, 0u, 0u};
+        hal.dispatch(pipe("split3", wgpu_shaders::kSplit3),
+                     {y_all.buf, yq.buf, yk.buf, yv.buf}, &sp, sizeof(sp),
+                     grid_1d_256(M * Ntot));
+        c.slots[nq.out] = yq;
+        c.slots[nk.out] = yk;
+        c.slots[nv.out] = yv;
+        return true;
+    }
+
     void execute_compiled_plan(const CompiledIR& compiled, ExecCtx& ctx, int slice_op = -1) {
         auto maybe_slice = [&](int op_i) {
             if (slice_op > 0 && op_i == slice_op) {
@@ -2403,14 +3530,34 @@ struct WgpuBackend::Impl {
         }
         for (const auto& step : compiled.exec_plan) {
             maybe_slice(step.op_begin);
+            ctx.op_idx = static_cast<size_t>(step.op_begin);
             if (step.kind == FusedStepKind::FusedElemChain) {
-                ctx.op_idx = static_cast<size_t>(step.op_begin);
                 exec_fused_elem_chain(compiled, step, ctx);
                 continue;
             }
             if (step.kind == FusedStepKind::FusedMoeRouterTopK) {
-                ctx.op_idx = static_cast<size_t>(step.op_begin);
                 exec_fused_moe_router_topk(compiled, step, ctx);
+                continue;
+            }
+            if (step.kind == FusedStepKind::FusedResidualNorm &&
+                exec_fused_residual_norm(compiled, step, ctx)) {
+                continue;
+            }
+            if (step.kind == FusedStepKind::FusedRopeCache &&
+                exec_fused_rope_cache(compiled, step, ctx)) {
+                continue;
+            }
+            if (step.kind == FusedStepKind::FusedLinearResidual &&
+                exec_fused_linear_residual(compiled, step, ctx)) {
+                continue;
+            }
+            if ((step.kind == FusedStepKind::FusedGateUpSwiGLU ||
+                 step.kind == FusedStepKind::FusedGateUpGeGLU) &&
+                exec_fused_gate_up(compiled, step, ctx)) {
+                continue;
+            }
+            if (step.kind == FusedStepKind::FusedQKV &&
+                exec_fused_qkv(compiled, step, ctx)) {
                 continue;
             }
             for (int oi = step.op_begin; oi < step.op_end; ++oi) {
@@ -3567,9 +4714,16 @@ TargetCapabilities WgpuBackend::capabilities() const {
     caps.allow_op(OpType::SPATIAL_2D);
     caps.allow_op(OpType::TOPK);
     caps.allow_op(OpType::MOE_DISPATCH);
+    caps.fuse_qkv             = true;
+    caps.fuse_parallel_linear = true;
+    caps.fuse_gate_up_swiglu  = true;
+    caps.fuse_gate_up_geglu   = true;
+    caps.fuse_residual_norm   = true;
+    caps.fuse_rope_cache      = true;
+    caps.fuse_linear_residual = true;
     caps.fuse_elem_chain      = true;
     caps.fuse_moe_router_topk = true;
-    caps.preferred_kv_dtype   = DType::F32;
+    caps.preferred_kv_dtype   = DType::F16;
     caps.fast_quant_mask    = dtype_bit(DType::F32) | dtype_bit(DType::F16) | dtype_bit(DType::BF16) |
                               dtype_bit(DType::Q8_0) | dtype_bit(DType::Q4_0) |
                               dtype_bit(DType::Q4_K) | dtype_bit(DType::Q6_K);
@@ -3584,6 +4738,49 @@ HardwareSpec WgpuBackend::hardware_spec() const {
     hw.peak_compute_tflops = 10.0;
     hw.compute_units       = 16;
     hw.vram_bytes          = impl_->hal.limits().max_buffer_size;
+
+    std::string detect_name = impl_->name_str;
+#ifdef __APPLE__
+    char brand[256] = {};
+    size_t blen = sizeof(brand) - 1;
+    if (sysctlbyname("machdep.cpu.brand_string", brand, &blen, nullptr, 0) == 0 && brand[0] != '\0') {
+        detect_name = std::string(brand) + " " + impl_->name_str;
+    }
+    uint64_t memsize = 0;
+    size_t mlen = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &mlen, nullptr, 0) == 0 && memsize > 0) {
+        hw.vram_bytes = std::max<size_t>(hw.vram_bytes, static_cast<size_t>((memsize * 3ULL) / 4ULL));
+    }
+#endif
+    if (detect_name.find("Apple") != std::string::npos) {
+        if (detect_name.find("M5 Max") != std::string::npos) {
+            hw.peak_bw_gbps = 614.4; hw.sustained_bw_gbps = 553.6; hw.peak_compute_tflops = 128.0; hw.compute_units = 40;
+        } else if (detect_name.find("M5 Pro") != std::string::npos) {
+            hw.peak_bw_gbps = 307.2; hw.sustained_bw_gbps = 275.0; hw.peak_compute_tflops = 64.0;  hw.compute_units = 20;
+        } else if (detect_name.find("M5") != std::string::npos) {
+            hw.peak_bw_gbps = 153.6; hw.sustained_bw_gbps = 138.0; hw.peak_compute_tflops = 32.0;  hw.compute_units = 10;
+        } else if (detect_name.find("M4 Max") != std::string::npos) {
+            hw.peak_bw_gbps = 546.0; hw.sustained_bw_gbps = 490.0; hw.peak_compute_tflops = 56.0;  hw.compute_units = 40;
+        } else if (detect_name.find("M4 Pro") != std::string::npos) {
+            hw.peak_bw_gbps = 273.0; hw.sustained_bw_gbps = 245.0; hw.peak_compute_tflops = 28.0;  hw.compute_units = 20;
+        } else if (detect_name.find("M4") != std::string::npos) {
+            hw.peak_bw_gbps = 120.0; hw.sustained_bw_gbps = 108.0; hw.peak_compute_tflops = 14.0;  hw.compute_units = 10;
+        } else if (detect_name.find("M3 Max") != std::string::npos) {
+            hw.peak_bw_gbps = 400.0; hw.sustained_bw_gbps = 360.0; hw.peak_compute_tflops = 40.0;  hw.compute_units = 40;
+        } else if (detect_name.find("M3 Pro") != std::string::npos) {
+            hw.peak_bw_gbps = 150.0; hw.sustained_bw_gbps = 135.0; hw.peak_compute_tflops = 18.0;  hw.compute_units = 18;
+        } else if (detect_name.find("M2 Ultra") != std::string::npos || detect_name.find("M1 Ultra") != std::string::npos) {
+            hw.peak_bw_gbps = 800.0; hw.sustained_bw_gbps = 700.0; hw.peak_compute_tflops = 54.0;  hw.compute_units = 64;
+        } else if (detect_name.find("Ultra") != std::string::npos) {
+            hw.peak_bw_gbps = 800.0; hw.sustained_bw_gbps = 720.0; hw.peak_compute_tflops = 112.0; hw.compute_units = 64;
+        } else if (detect_name.find("Max") != std::string::npos) {
+            hw.peak_bw_gbps = 400.0; hw.sustained_bw_gbps = 360.0; hw.peak_compute_tflops = 40.0;  hw.compute_units = 32;
+        } else if (detect_name.find("Pro") != std::string::npos) {
+            hw.peak_bw_gbps = 200.0; hw.sustained_bw_gbps = 180.0; hw.peak_compute_tflops = 18.0;  hw.compute_units = 16;
+        } else {
+            hw.peak_bw_gbps = 150.0; hw.sustained_bw_gbps = 130.0; hw.peak_compute_tflops = 16.0;  hw.compute_units = 10;
+        }
+    }
     return hw;
 }
 
@@ -3592,45 +4789,20 @@ bool WgpuBackend::load_parsed_model(const io::ParsedModel& parsed,
                                     VocabData&             out_vocab,
                                     TensorShapeMap&        out_weight_shapes) {
     if (!impl_->hal.is_ready()) return false;
+    impl_->cfg = parsed.cfg;
+    impl_->release_weights_and_opt();
     out_cfg   = parsed.cfg;
     out_vocab = parsed.vocab;
-
-    std::vector<WgpuRawTensorDesc>  descs;
-    descs.reserve(parsed.tensors.size());
-    std::deque<std::vector<float>>  decoded_f32;
+    out_weight_shapes.clear();
 
     for (const auto& t : parsed.tensors) {
-        const bool natively_supported =
-            (t.dtype == DType::F32 || t.dtype == DType::F16 || t.dtype == DType::BF16 ||
-             t.dtype == DType::Q8_0 || t.dtype == DType::Q4_0 ||
-             t.dtype == DType::Q4_K || t.dtype == DType::Q6_K);
-        if (natively_supported) {
-            descs.push_back(WgpuRawTensorDesc{
-                t.name,
-                t.dims,
-                t.dtype,
-                t.bytes.empty() ? nullptr : t.bytes.data(),
-                t.bytes.size()
-            });
-        } else {
-            decoded_f32.emplace_back();
-            std::string dec_err;
-            if (!io::decode_tensor_f32(t, decoded_f32.back(), &dec_err)) {
-                std::fprintf(stderr, "[llmoo/wgpu] Failed to decode tensor '%s': %s\n",
-                             t.name.c_str(), dec_err.c_str());
-                return false;
-            }
-            const auto& f32v = decoded_f32.back();
-            descs.push_back(WgpuRawTensorDesc{
-                t.name,
-                t.dims,
-                DType::F32,
-                f32v.empty() ? nullptr : f32v.data(),
-                f32v.size() * sizeof(float)
-            });
+        if (!impl_->upload_raw_tensor(t, out_weight_shapes)) {
+            std::fprintf(stderr, "[llmoo/wgpu] Failed to upload tensor '%s'\n", t.name.c_str());
+            impl_->release_weights_and_opt();
+            return false;
         }
     }
-    return load_raw_tensors(parsed.cfg, descs, out_weight_shapes);
+    return impl_->hal.submit(false);
 }
 
 bool WgpuBackend::load_gguf(const char*     gguf_path,
@@ -3639,13 +4811,25 @@ bool WgpuBackend::load_gguf(const char*     gguf_path,
                             VocabData&      out_vocab,
                             TensorShapeMap& out_weight_shapes) {
     if (!impl_->hal.is_ready() || !gguf_path) return false;
-    io::ParsedModel parsed;
+    impl_->release_weights_and_opt();
+    impl_->release_caches();
+    out_weight_shapes.clear();
+
+    TensorShapeMap streamed_shapes;
     std::string err;
-    if (!io::load_model_file(gguf_path, max_ctx, parsed, &err)) {
+    auto on_tensor = [&](io::RawTensorData&& t) -> bool {
+        return impl_->upload_raw_tensor(t, streamed_shapes);
+    };
+    if (!io::load_model_file_streaming(gguf_path, max_ctx, out_cfg, out_vocab, out_weight_shapes, on_tensor, &err)) {
         std::fprintf(stderr, "[llmoo/wgpu] Failed to load model '%s': %s\n", gguf_path, err.c_str());
+        impl_->release_weights_and_opt();
         return false;
     }
-    return load_parsed_model(parsed, out_cfg, out_vocab, out_weight_shapes);
+    impl_->cfg = out_cfg;
+    for (auto& [k, v] : streamed_shapes) {
+        out_weight_shapes[k] = std::move(v);
+    }
+    return impl_->hal.submit(false);
 }
 
 bool WgpuBackend::load_raw_tensors(const ModelConfig&                    cfg,
@@ -3656,57 +4840,24 @@ bool WgpuBackend::load_raw_tensors(const ModelConfig&                    cfg,
     impl_->release_weights_and_opt();
     out_weight_shapes.clear();
 
-    std::vector<float> f32_tmp;
     for (const auto& td : tensors) {
         if (td.name.empty() || td.dims.empty() || (!td.data && td.nbytes > 0)) return false;
-        GpuWeight gw;
-        gw.name = td.name;
-        gw.dims = td.dims;
         int64_t numel64 = 1;
         for (int64_t d : td.dims) numel64 *= d;
-        gw.numel = static_cast<size_t>(std::max<int64_t>(0, numel64));
-
-        if (td.dims.size() == 1) {
-            gw.cols = static_cast<int>(td.dims[0]);
-            gw.rows = 1;
-        } else if (td.dims.size() == 2) {
-            gw.cols = static_cast<int>(td.dims[0]);
-            gw.rows = static_cast<int>(td.dims[1]);
-        } else if (td.dims.size() == 3) {
-            gw.cols = static_cast<int>(td.dims[0] * td.dims[1]);
-            gw.rows = static_cast<int>(td.dims[2]);
-        } else if (td.dims.size() == 4) {
-            gw.cols = static_cast<int>(td.dims[0] * td.dims[1] * td.dims[2]);
-            gw.rows = static_cast<int>(td.dims[3]);
-        } else {
-            return false;
+        const size_t expected_bytes = (td.nbytes > 0)
+                                          ? td.nbytes
+                                          : dtype_nbytes(td.dtype, static_cast<size_t>(std::max<int64_t>(0, numel64)));
+        io::RawTensorData rt;
+        rt.name  = td.name;
+        rt.dims  = td.dims;
+        rt.dtype = td.dtype;
+        if (expected_bytes > 0 && td.data) {
+            rt.bytes.resize(expected_bytes);
+            std::memcpy(rt.bytes.data(), td.data, expected_bytes);
         }
-
-        const size_t expected_bytes = (td.nbytes > 0) ? td.nbytes : dtype_nbytes(td.dtype, gw.numel);
-        const bool keep_native_quant = (td.dims.size() == 2) &&
-                                       (td.dtype == DType::F32 || td.dtype == DType::F16 || td.dtype == DType::BF16 ||
-                                        td.dtype == DType::Q8_0 || td.dtype == DType::Q4_0 ||
-                                        td.dtype == DType::Q4_K || td.dtype == DType::Q6_K);
-        if (keep_native_quant) {
-            gw.dtype     = td.dtype;
-            gw.raw_bytes = expected_bytes;
-            gw.buf       = impl_->hal.create_buffer(expected_bytes, wgpu_hal::BUF_DEFAULT, td.name.c_str());
-            if (!gw.buf.valid() || !impl_->hal.write_buffer(gw.buf, td.data, expected_bytes, 0)) return false;
-        } else {
-            if (!dequantize_host_to_f32(td.dtype, static_cast<const uint8_t*>(td.data), gw.numel, f32_tmp)) {
-                return false;
-            }
-            gw.dtype     = DType::F32;
-            gw.raw_bytes = gw.numel * sizeof(float);
-            gw.buf       = impl_->hal.create_buffer(gw.raw_bytes, wgpu_hal::BUF_DEFAULT, td.name.c_str());
-            if (!gw.buf.valid() || !impl_->hal.write_buffer(gw.buf, f32_tmp.data(), gw.raw_bytes, 0)) return false;
-        }
-
-        out_weight_shapes[td.name] = TensorShape{td.dims, gw.dtype, gw.raw_bytes};
-        impl_->weight_order.push_back(td.name);
-        impl_->weights[td.name] = std::move(gw);
+        if (!impl_->upload_raw_tensor(rt, out_weight_shapes)) return false;
     }
-    return true;
+    return impl_->hal.submit(false);
 }
 
 bool WgpuBackend::read_all_weights_f32(
@@ -3715,13 +4866,43 @@ bool WgpuBackend::read_all_weights_f32(
     if (!impl_->hal.is_ready() || impl_->weight_order.empty()) return false;
     out.reserve(impl_->weight_order.size());
 
-    std::vector<uint8_t> raw_tmp;
+    std::vector<uint8_t>  raw_tmp;
+    std::vector<uint32_t> sc_tmp;
+    std::vector<uint32_t> bi_tmp;
     for (const auto& wname : impl_->weight_order) {
         auto it = impl_->weights.find(wname);
         if (it == impl_->weights.end()) return false;
         const auto& gw = it->second;
         std::vector<float> vals(gw.numel, 0.0f);
-        if (gw.dtype == DType::F32) {
+        if (gw.is_mlx_affine) {
+            const size_t n_sc_u32 = static_cast<size_t>(gw.rows) * static_cast<size_t>(gw.row_scale_u32);
+            raw_tmp.resize(gw.qs_bytes);
+            sc_tmp.resize(n_sc_u32);
+            bi_tmp.resize(n_sc_u32);
+            if ((gw.qs_bytes > 0 && !impl_->hal.read_buffer(gw.buf, raw_tmp.data(), gw.qs_bytes, 0)) ||
+                (n_sc_u32 > 0 && !impl_->hal.read_buffer(gw.scales_buf, sc_tmp.data(), n_sc_u32 * sizeof(uint32_t), 0)) ||
+                (n_sc_u32 > 0 && !impl_->hal.read_buffer(gw.biases_buf, bi_tmp.data(), n_sc_u32 * sizeof(uint32_t), 0))) {
+                return false;
+            }
+            if (!dequantize_mlx_affine_host_to_f32(gw.rows, gw.cols, gw.mlx_bits, gw.mlx_group_size,
+                                                   gw.row_scale_u32, gw.mlx_scale_is_bf16,
+                                                   reinterpret_cast<const uint32_t*>(raw_tmp.data()),
+                                                   sc_tmp.data(), bi_tmp.data(), vals)) {
+                return false;
+            }
+        } else if (gw.is_split_quant) {
+            const size_t n_sc_u32 = static_cast<size_t>(gw.rows) * static_cast<size_t>(gw.row_scale_u32);
+            raw_tmp.resize(gw.qs_bytes);
+            sc_tmp.resize(n_sc_u32);
+            if ((gw.qs_bytes > 0 && !impl_->hal.read_buffer(gw.buf, raw_tmp.data(), gw.qs_bytes, 0)) ||
+                (n_sc_u32 > 0 && !impl_->hal.read_buffer(gw.scales_buf, sc_tmp.data(), n_sc_u32 * sizeof(uint32_t), 0))) {
+                return false;
+            }
+            if (!dequantize_split_quant_host_to_f32(gw.dtype, gw.rows, gw.cols, gw.row_scale_u32,
+                                                    raw_tmp.data(), sc_tmp.data(), vals)) {
+                return false;
+            }
+        } else if (gw.dtype == DType::F32) {
             if (gw.numel > 0 && !impl_->hal.read_buffer(gw.buf, vals.data(), gw.numel * sizeof(float), 0)) {
                 return false;
             }
@@ -3801,8 +4982,9 @@ bool WgpuBackend::init_empty(const ModelConfig&            cfg,
             for (float& v : host_data) v = dist(rng);
         }
 
-        gw.buf = impl_->hal.create_buffer(gw.raw_bytes, wgpu_hal::BUF_DEFAULT, p.name.c_str());
-        if (!gw.buf.valid() || !impl_->hal.write_buffer(gw.buf, host_data.data(), gw.raw_bytes, 0)) {
+        gw.qs_bytes = gw.raw_bytes;
+        gw.buf = impl_->hal.create_buffer(align_up_16(std::max<size_t>(16u, gw.raw_bytes)), wgpu_hal::BUF_DEFAULT, p.name.c_str());
+        if (!gw.buf.valid() || (gw.raw_bytes > 0 && !impl_->hal.write_buffer(gw.buf, host_data.data(), gw.raw_bytes, 0))) {
             return false;
         }
 
@@ -3816,11 +4998,32 @@ bool WgpuBackend::init_empty(const ModelConfig&            cfg,
 bool WgpuBackend::init_caches(const CompiledIR& compiled) {
     if (!impl_->hal.is_ready()) return false;
     impl_->release_caches();
+
+    // Verify all attention ops support F16 KV cache (head_dim <= 256 && head_dim % 4 == 0)
+    bool attn_f16_ok = true;
+    for (size_t i = 0; i < compiled.ir.ops.size() && i < compiled.op_shapes.size(); ++i) {
+        const auto op = compiled.ir.ops[i].op;
+        if (op == OpType::GQA_ATTENTION || op == OpType::BIDIR_ATTENTION || op == OpType::CROSS_ATTENTION) {
+            const int hd = compiled.op_shapes[i].head_dim;
+            if (hd > 0 && (hd > 256 || (hd & 3) != 0)) {
+                attn_f16_ok = false;
+                break;
+            }
+        }
+    }
+
     for (const auto& spec : compiled.caches) {
         GpuCacheBank bank;
         bank.spec = spec;
-        const size_t layer_bytes = static_cast<size_t>(spec.length) *
-                                   static_cast<size_t>(spec.feature_dim) * sizeof(float);
+        const bool use_f16 = attn_f16_ok &&
+                             (spec.mode == CacheMode::Append || spec.mode == CacheMode::Ring) &&
+                             (spec.dtype != DType::F32) &&
+                             spec.feature_dim >= 4 &&
+                             ((spec.feature_dim & 3) == 0);
+        bank.is_f16 = use_f16;
+        const size_t elem_bytes  = use_f16 ? 2u : 4u;
+        const size_t layer_bytes = align_up_16(std::max<size_t>(
+            16u, static_cast<size_t>(spec.length) * static_cast<size_t>(spec.feature_dim) * elem_bytes));
         bank.layers.resize(static_cast<size_t>(spec.n_layers));
         bank.filled.assign(static_cast<size_t>(spec.n_layers), 0);
         for (int l = 0; l < spec.n_layers; ++l) {
@@ -3880,15 +5083,74 @@ bool WgpuBackend::execute_greedy(const CompiledIR&           compiled,
     }
     const uint32_t off = static_cast<uint32_t>((logits_t.rows - 1) * logits_t.cols);
     const uint32_t len = static_cast<uint32_t>(logits_t.cols);
-    ArgmaxParams ap{off, len, 0u, 0u};
-    impl_->hal.dispatch(impl_->pipe("argmax", wgpu_shaders::kArgmax),
-                        {logits_t.buf, impl_->d_argmax}, &ap, sizeof(ap), 1u, 1u, 1u);
+    impl_->dispatch_argmax(logits_t.buf, off, len, impl_->d_argmax);
     int32_t best = 0;
     const bool ok = impl_->hal.read_buffer(impl_->d_argmax, &best, sizeof(int32_t), 0);
     impl_->scratch.release_all();
     if (!ok || impl_->hal.has_error()) return false;
     out_next_token = best;
     return true;
+}
+
+bool WgpuBackend::decode_greedy_steps(const CompiledIR&     compiled,
+                                      int32_t               first_token,
+                                      int                   n_past,
+                                      int                   n_steps,
+                                      int                   eos_id,
+                                      int                   bos_id,
+                                      bool                  stop_on_eos,
+                                      std::vector<int32_t>& out_tokens) {
+    if (n_steps <= 0) {
+        out_tokens.clear();
+        return true;
+    }
+    if (stop_on_eos || n_steps == 1 || !impl_->hal.is_ready()) {
+        return Backend::decode_greedy_steps(compiled, first_token, n_past, n_steps,
+                                            eos_id, bos_id, stop_on_eos, out_tokens);
+    }
+
+    // Zero-inter-token-sync GPU-chained greedy decode:
+    // Each step copies d_argmax -> d_tokens & d_gen_tokens[s] on GPU and async-submits
+    // (100% WGPUBindGroup cache hit rate, zero CPU-GPU stall between steps, 1 tiny readback at end).
+    impl_->hal.clear_error();
+    const size_t gen_bytes = static_cast<size_t>(n_steps) * sizeof(int32_t);
+    impl_->ensure_buf(impl_->d_tokens, sizeof(int32_t), "llmoo_tokens");
+    impl_->ensure_buf(impl_->d_gen_tokens, gen_bytes, "llmoo_gen_tokens");
+    if (!impl_->hal.write_buffer(impl_->d_tokens, &first_token, sizeof(int32_t), 0)) {
+        return false;
+    }
+
+    for (int s = 0; s < n_steps; ++s) {
+        Impl::ExecCtx ctx;
+        ctx.batch      = 1;
+        ctx.n_past     = n_past + s;
+        ctx.tokens_buf = impl_->d_tokens;
+        ctx.n_tokens   = 1;
+        ctx.compiled   = &compiled;
+
+        impl_->execute_compiled_plan(compiled, ctx, -1);
+
+        auto it = ctx.slots.find("logits");
+        if (it == ctx.slots.end() || it->second.rows <= 0 || it->second.cols <= 0) {
+            impl_->scratch.release_all();
+            return false;
+        }
+        const GpuTensor& lt = it->second;
+        const uint32_t off  = static_cast<uint32_t>((lt.rows - 1) * lt.cols);
+        const uint32_t len  = static_cast<uint32_t>(lt.cols);
+        impl_->dispatch_argmax(lt.buf, off, len, impl_->d_argmax);
+        impl_->hal.copy_buffer(impl_->d_argmax, 0, impl_->d_gen_tokens,
+                               static_cast<size_t>(s) * sizeof(int32_t), sizeof(int32_t));
+        if (s + 1 < n_steps) {
+            impl_->hal.copy_buffer(impl_->d_argmax, 0, impl_->d_tokens, 0, sizeof(int32_t));
+            impl_->hal.submit(false);
+        }
+        impl_->scratch.release_all();
+    }
+
+    out_tokens.resize(static_cast<size_t>(n_steps));
+    const bool ok = impl_->hal.read_buffer(impl_->d_gen_tokens, out_tokens.data(), gen_bytes, 0);
+    return ok && !impl_->hal.has_error();
 }
 
 bool WgpuBackend::execute_ragged_paged(const CompiledIR&          compiled,

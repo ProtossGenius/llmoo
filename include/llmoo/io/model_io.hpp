@@ -20,11 +20,21 @@ const char*     model_format_extension(ModelFileFormat fmt);
 ModelFileFormat detect_model_format_from_bytes(const uint8_t* data, size_t size, const std::string& hint_path = "");
 ModelFileFormat detect_model_format_from_path(const std::string& path);
 
+struct MlxAffineQuantMeta {
+    bool                 enabled     = false;
+    int                  bits        = 8;           // 4 or 8
+    int                  group_size  = 64;          // e.g. 32, 64, 128
+    DType                scale_dtype = DType::BF16; // F16, BF16, or F32
+    std::vector<uint8_t> scales;                    // [out_features, in_features / group_size]
+    std::vector<uint8_t> biases;                    // [out_features, in_features / group_size]
+};
+
 struct RawTensorData {
     std::string          name;
     std::vector<int64_t> dims;  // llmoo convention: 2D linear [in_features, out_features], 1D [dim]
     DType                dtype = DType::F32;
-    std::vector<uint8_t> bytes; // raw encoded payload matching dtype
+    std::vector<uint8_t> bytes; // raw encoded payload matching dtype (for MLX affine: packed U32 qs)
+    MlxAffineQuantMeta   mlx_affine;
 };
 
 struct ParsedModel {
@@ -34,6 +44,18 @@ struct ParsedModel {
     TensorShapeMap             weight_shapes;
     std::vector<RawTensorData> tensors;
 };
+
+using TensorStreamCallback = std::function<bool(RawTensorData&&)>;
+
+// Low-peak-RAM streaming loader: reads and emits one tensor (or MLX affine triplet) at a time.
+bool load_model_file_streaming(const std::string&          path,
+                               int                         max_ctx,
+                               ModelConfig&                out_cfg,
+                               VocabData&                  out_vocab,
+                               TensorShapeMap&             out_weight_shapes,
+                               const TensorStreamCallback& on_tensor,
+                               std::string*                err            = nullptr,
+                               const std::string&          tokenizer_path = "");
 
 bool load_model_file(const std::string& path,
                      int                max_ctx,
