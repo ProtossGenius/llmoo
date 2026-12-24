@@ -738,7 +738,7 @@ button, select, input, textarea {
 }
 
 .game-level-list {
-  max-height: 258px;
+  max-height: 292px;
   overflow-y: auto;
   border-bottom: 1px solid var(--border);
   padding: 3px 4px;
