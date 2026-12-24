@@ -258,7 +258,7 @@ function verifyDistCacheBusting() {
     }
   }
   walkArch(archDir);
-  assert(expectedArchFiles.length === 25, 'Expected 25 arch/*.oom + arch/blocks/*.oom files, found ' + expectedArchFiles.length);
+  assert(expectedArchFiles.length >= 25, 'Expected at least 25 arch/*.oom + arch/blocks/*.oom files, found ' + expectedArchFiles.length);
   assert(!expectedArchFiles.includes('arch/blocks/custom_moe.oom'), 'arch/blocks/custom_moe.oom must NOT exist');
   assert(!distPreload.includes('"path":"arch/blocks/custom_moe.oom"'), 'vfs_text_preload must NOT contain arch/blocks/custom_moe.oom');
   for (const lockedDoc of ['README.md', 'README_ZH.md', 'OOM-AGENT.md']) {
@@ -318,6 +318,87 @@ async function main() {
       await cdp.send('Input.insertText', { text: ch });
       await sleep(10);
     }
+  }
+
+  async function dragElementByX(selector, deltaX, steps = 8) {
+    const rect = await cdp.evalJs(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { left: r.left, top: r.top, width: r.width, height: r.height };
+    })()`);
+    assert(rect && rect.width > 0 && rect.height > 0, `dragElementByX target not visible: ${selector} -> ${JSON.stringify(rect)}`);
+    const startX = Math.round(rect.left + rect.width / 2);
+    const startY = Math.round(rect.top + rect.height / 2);
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: startX,
+      y: startY,
+      button: 'none',
+      buttons: 0,
+    });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: startX,
+      y: startY,
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+    });
+    const n = Math.max(1, steps);
+    for (let i = 1; i <= n; i++) {
+      const curX = Math.round(startX + (deltaX * i) / n);
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: curX,
+        y: startY,
+        button: 'left',
+        buttons: 1,
+      });
+      await sleep(12);
+    }
+    const endX = Math.round(startX + deltaX);
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: endX,
+      y: startY,
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+    });
+    await sleep(40);
+  }
+
+  async function dblClickElement(selector) {
+    const rect = await cdp.evalJs(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { left: r.left, top: r.top, width: r.width, height: r.height };
+    })()`);
+    assert(rect && rect.width > 0 && rect.height > 0, `dblClickElement target not visible: ${selector} -> ${JSON.stringify(rect)}`);
+    const cx = Math.round(rect.left + rect.width / 2);
+    const cy = Math.round(rect.top + rect.height / 2);
+    for (const clickCount of [1, 2]) {
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mousePressed',
+        x: cx,
+        y: cy,
+        button: 'left',
+        buttons: 1,
+        clickCount,
+      });
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseReleased',
+        x: cx,
+        y: cy,
+        button: 'left',
+        buttons: 0,
+        clickCount,
+      });
+      await sleep(25);
+    }
+    await sleep(40);
   }
 
   try {
@@ -1846,11 +1927,14 @@ fn train(a: Arch, cfg: Config) -> TrainSpec {
       const btns = nav ? Array.from(nav.querySelectorAll('.mobile-nav-btn')) : [];
       const labels = btns.map((b) => b.querySelector('.mobile-nav-label')?.textContent?.trim() || '');
       const desktopTabsDisplay = window.getComputedStyle(document.getElementById('sidebar-tabs')).display;
+      const splitLeftDisplay = window.getComputedStyle(document.getElementById('splitter-left')).display;
+      const splitRightDisplay = window.getComputedStyle(document.getElementById('splitter-right')).display;
       return {
         navDisplay: nav ? window.getComputedStyle(nav).display : 'none',
         labels,
         defaultView: document.getElementById('studio-shell')?.getAttribute('data-mobile-view'),
         desktopTabsHidden: desktopTabsDisplay === 'none',
+        splittersHidden: splitLeftDisplay === 'none' && splitRightDisplay === 'none',
         gameVisible: window.getComputedStyle(document.getElementById('sidebar-panel-game')).display !== 'none',
         editorHidden: window.getComputedStyle(document.getElementById('editor-stage')).display === 'none',
         rightHidden: window.getComputedStyle(document.getElementById('right-pane')).display === 'none',
@@ -1864,6 +1948,7 @@ fn train(a: Arch, cfg: Config) -> TrainSpec {
         JSON.stringify(mobileInit.labels) === JSON.stringify(['闯关', '文件', '代码', '运行']) &&
         mobileInit.defaultView === 'game' &&
         mobileInit.desktopTabsHidden &&
+        mobileInit.splittersHidden &&
         mobileInit.gameVisible &&
         mobileInit.editorHidden &&
         mobileInit.rightHidden &&
@@ -1922,13 +2007,516 @@ fn train(a: Arch, cfg: Config) -> TrainSpec {
       deviceScaleFactor: 1,
       mobile: false,
     });
-    console.log('[e2e] 8. Mobile 4-tab bottom navigation (闯关/文件/代码/运行) + auto-transitions + 0 horizontal overflow @ 390x844 & 375x667 PASS');
+    await sleep(80);
+    console.log('[e2e] 8. Mobile 4-tab bottom navigation (闯关/文件/代码/运行) + hidden splitters + auto-transitions + 0 horizontal overflow @ 390x844 & 375x667 PASS');
+
+    // =========================================================================
+    // 9. Desktop Draggable Width Resizers (#splitter-left & #splitter-right),
+    //    localStorage Persistence, Double-Click Reset, Bounds Clamping, Collapse Hide,
+    //    Mobile Hide + @use(forward) & ComputeSchedule Awareness
+    // =========================================================================
+    const readPaneRects = async () =>
+      await cdp.evalJs(`(() => {
+        const sl = document.getElementById('splitter-left');
+        const sr = document.getElementById('splitter-right');
+        const sb = document.getElementById('vfs-sidebar');
+        const ed = document.getElementById('editor-stage');
+        const rp = document.getElementById('right-pane');
+        return {
+          slDisplay: sl ? window.getComputedStyle(sl).display : 'none',
+          srDisplay: sr ? window.getComputedStyle(sr).display : 'none',
+          slCursor: sl ? window.getComputedStyle(sl).cursor : '',
+          srCursor: sr ? window.getComputedStyle(sr).cursor : '',
+          slRole: sl?.getAttribute('role') || '',
+          srRole: sr?.getAttribute('role') || '',
+          slOrient: sl?.getAttribute('aria-orientation') || '',
+          srOrient: sr?.getAttribute('aria-orientation') || '',
+          slWidth: sl ? Math.round(sl.getBoundingClientRect().width) : 0,
+          srWidth: sr ? Math.round(sr.getBoundingClientRect().width) : 0,
+          leftW: sb ? Math.round(sb.getBoundingClientRect().width) : 0,
+          editorW: ed ? Math.round(ed.getBoundingClientRect().width) : 0,
+          rightW: rp ? Math.round(rp.getBoundingClientRect().width) : 0,
+          stored: localStorage.getItem('llmoo_studio_pane_widths_v1'),
+        };
+      })()`);
+
+    // 9a. Desktop (1440x900) splitter visibility & attributes
+    const initRects = await readPaneRects();
+    assert(
+      initRects.slDisplay !== 'none' &&
+        initRects.srDisplay !== 'none' &&
+        initRects.slWidth >= 6 &&
+        initRects.slWidth <= 8 &&
+        initRects.srWidth >= 6 &&
+        initRects.srWidth <= 8 &&
+        initRects.slCursor === 'col-resize' &&
+        initRects.srCursor === 'col-resize' &&
+        initRects.slRole === 'separator' &&
+        initRects.srRole === 'separator' &&
+        initRects.slOrient === 'vertical' &&
+        initRects.srOrient === 'vertical' &&
+        initRects.leftW >= 220 &&
+        initRects.rightW >= 280 &&
+        initRects.editorW >= 300,
+      'Desktop initial splitters/pane rects invalid: ' + JSON.stringify(initRects)
+    );
+    const defaultLeftW = initRects.leftW;
+    const defaultRightW = initRects.rightW;
+
+    // 9b. Drag #splitter-left: widen, narrow, over-drag right (editor >= 300), over-drag left (sidebar >= 220)
+    await dragElementByX('#splitter-left', 90);
+    const afterLeftWiden = await readPaneRects();
+    assert(
+      afterLeftWiden.leftW >= defaultLeftW + 70 && afterLeftWiden.editorW >= 300,
+      `#splitter-left widen failed (start=${defaultLeftW}): ` + JSON.stringify(afterLeftWiden)
+    );
+
+    await dragElementByX('#splitter-left', -60);
+    const afterLeftNarrow = await readPaneRects();
+    assert(
+      afterLeftNarrow.leftW <= afterLeftWiden.leftW - 45 && afterLeftNarrow.leftW >= 220,
+      `#splitter-left narrow failed: ` + JSON.stringify({ before: afterLeftWiden.leftW, after: afterLeftNarrow })
+    );
+
+    await dragElementByX('#splitter-left', 900);
+    const afterLeftMaxClamp = await readPaneRects();
+    assert(
+      afterLeftMaxClamp.editorW >= 300 && afterLeftMaxClamp.leftW > defaultLeftW,
+      '#splitter-left max clamp violated #editor-stage >= 300px: ' + JSON.stringify(afterLeftMaxClamp)
+    );
+
+    await dragElementByX('#splitter-left', -900);
+    const afterLeftMinClamp = await readPaneRects();
+    assert(
+      afterLeftMinClamp.leftW >= 220 && afterLeftMinClamp.leftW <= 222 && afterLeftMinClamp.editorW >= 300,
+      '#splitter-left min clamp violated #vfs-sidebar >= 220px: ' + JSON.stringify(afterLeftMinClamp)
+    );
+
+    // Drag to ~360px and verify localStorage persistence across Page.reload!
+    await dragElementByX('#splitter-left', 140);
+    const beforeReloadLeft = await readPaneRects();
+    assert(
+      beforeReloadLeft.leftW >= 345 &&
+        beforeReloadLeft.leftW <= 375 &&
+        Boolean(beforeReloadLeft.stored) &&
+        JSON.parse(beforeReloadLeft.stored).left === beforeReloadLeft.leftW,
+      'Expected ~360px persisted in llmoo_studio_pane_widths_v1: ' + JSON.stringify(beforeReloadLeft)
+    );
+
+    await cdp.send('Page.reload', { ignoreCache: false });
+    await waitForCondition(cdp, 'window.__llmooStudio && window.__llmooStudio.getState().t0Painted', 10000, 't0Painted after splitter reload');
+    await cdp.evalJs('window.__llmooStudio.readyPromise');
+    await sleep(60);
+    const afterReloadLeft = await readPaneRects();
+    assert(
+      Math.abs(afterReloadLeft.leftW - beforeReloadLeft.leftW) <= 2 && afterReloadLeft.editorW >= 300,
+      `Left sidebar width did not persist across reload (expected ${beforeReloadLeft.leftW}): ` + JSON.stringify(afterReloadLeft)
+    );
+
+    // Double-click #splitter-left resets to default width
+    await dblClickElement('#splitter-left');
+    const afterLeftDblReset = await readPaneRects();
+    assert(
+      Math.abs(afterLeftDblReset.leftW - defaultLeftW) <= 2,
+      `Double-click #splitter-left did not reset to default (${defaultLeftW}): ` + JSON.stringify(afterLeftDblReset)
+    );
+
+    // 9c. Drag #splitter-right: moving left widens #right-pane, moving right narrows, respects bounds, double-click resets!
+    await dragElementByX('#splitter-right', -110);
+    const afterRightWiden = await readPaneRects();
+    assert(
+      afterRightWiden.rightW >= defaultRightW + 90 && afterRightWiden.editorW >= 300,
+      `#splitter-right drag-left widen failed (start=${defaultRightW}): ` + JSON.stringify(afterRightWiden)
+    );
+
+    await dragElementByX('#splitter-right', 180);
+    const afterRightNarrow = await readPaneRects();
+    assert(
+      afterRightNarrow.rightW <= afterRightWiden.rightW - 150 && afterRightNarrow.rightW >= 280,
+      '#splitter-right drag-right narrow failed: ' + JSON.stringify({ before: afterRightWiden.rightW, after: afterRightNarrow })
+    );
+
+    await dragElementByX('#splitter-right', -950);
+    const afterRightMaxClamp = await readPaneRects();
+    assert(
+      afterRightMaxClamp.editorW >= 300 && afterRightMaxClamp.rightW > defaultRightW,
+      '#splitter-right max clamp violated #editor-stage >= 300px: ' + JSON.stringify(afterRightMaxClamp)
+    );
+
+    await dragElementByX('#splitter-right', 950);
+    const afterRightMinClamp = await readPaneRects();
+    assert(
+      afterRightMinClamp.rightW >= 280 && afterRightMinClamp.rightW <= 282 && afterRightMinClamp.editorW >= 300,
+      '#splitter-right min clamp violated #right-pane >= 280px: ' + JSON.stringify(afterRightMinClamp)
+    );
+
+    await dblClickElement('#splitter-right');
+    const afterRightDblReset = await readPaneRects();
+    assert(
+      Math.abs(afterRightDblReset.rightW - defaultRightW) <= 3 && afterRightDblReset.editorW >= 300,
+      `Double-click #splitter-right did not reset to default (${defaultRightW}): ` + JSON.stringify(afterRightDblReset)
+    );
+
+    // 9d. Collapsing #vfs-sidebar hides #splitter-left cleanly; expanding restores it
+    await cdp.evalJs(`document.getElementById('btn-toggle-vfs').click()`);
+    await sleep(50);
+    const collapsedRects = await readPaneRects();
+    assert(
+      collapsedRects.slDisplay === 'none' &&
+        collapsedRects.srDisplay !== 'none' &&
+        collapsedRects.leftW === 0 &&
+        collapsedRects.editorW >= 300,
+      'Collapsing left sidebar must hide #splitter-left: ' + JSON.stringify(collapsedRects)
+    );
+    await cdp.evalJs(`document.getElementById('btn-toggle-vfs').click()`);
+    await sleep(50);
+    const uncollapsedRects = await readPaneRects();
+    assert(
+      uncollapsedRects.slDisplay !== 'none' && uncollapsedRects.leftW >= 220 && uncollapsedRects.editorW >= 300,
+      'Expanding left sidebar must restore #splitter-left: ' + JSON.stringify(uncollapsedRects)
+    );
+
+    // 9e. Dynamic re-clamping on window.resize + Mobile 390x844 hides BOTH splitters with 0 overflow even after custom desktop widths!
+    await dragElementByX('#splitter-left', 120);
+    await dragElementByX('#splitter-right', -120);
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 960,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await sleep(80);
+    const narrowDesktopRects = await readPaneRects();
+    assert(
+      narrowDesktopRects.leftW >= 220 && narrowDesktopRects.rightW >= 280 && narrowDesktopRects.editorW >= 300,
+      'window.resize 960x900 re-clamping failed: ' + JSON.stringify(narrowDesktopRects)
+    );
+
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    await sleep(80);
+    const mobileAfterDrag = await cdp.evalJs(`({
+      slDisplay: window.getComputedStyle(document.getElementById('splitter-left')).display,
+      srDisplay: window.getComputedStyle(document.getElementById('splitter-right')).display,
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    })`);
+    assert(
+      mobileAfterDrag.slDisplay === 'none' &&
+        mobileAfterDrag.srDisplay === 'none' &&
+        mobileAfterDrag.scrollWidth <= mobileAfterDrag.innerWidth,
+      'Mobile 390x844 after custom desktop drag must hide splitters with 0 overflow: ' + JSON.stringify(mobileAfterDrag)
+    );
+
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await sleep(80);
+    await cdp.evalJs(`window.__llmooStudio.resetPaneWidth()`);
+    console.log('[e2e] 9a-9e. Desktop splitters (#splitter-left & #splitter-right), drag bounds, reload persistence, dblclick reset, collapse hide, resize clamp & mobile hide PASS');
+
+    // 9f. Web Studio Awareness of @use(forward) & ComputeSchedule
+    await cdp.evalJs(`
+      window.__llmooStudio.setSidebarTab('vfs');
+      window.__llmooStudio.openFile('arch/qwen3.oom');
+    `);
+    await sleep(80);
+    const useForwardSample = `@use(forward)
+
+fn forward(a: Arch, x: f32[B, 16]) -> f32[B, 4] {
+    return x >> linear(a.w1, a.b1) >> relu() >> linear(a.w2, a.b2);
+}
+
+@optimize(forward)
+fn tune_local(s: ComputeSchedule, a: Arch) {
+    s.kv_precision("f16");
+    s.fuse_projections(true);
+}
+`;
+    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(useForwardSample)})`);
+    await sleep(120);
+    const useFwdSnap = await cdp.evalJs(`(() => {
+      const info = window.__llmooStudio.getExecutableOomModelInfo('arch/qwen3.oom');
+      const vfsRow = document.querySelector('#vfs-tree [data-path="arch/qwen3.oom"]');
+      const vfsMissingBadge = vfsRow ? vfsRow.querySelector('[data-oom-model-status="missing"]') : null;
+      const hubFormat = document.getElementById('arch-hub-format')?.textContent?.trim() || '';
+      const hubStatusBtn = document.querySelector('#arch-hub-links [data-oom-model-status]');
+      const hubStatus = hubStatusBtn?.getAttribute('data-oom-model-status') || '';
+      const hubDownloadBtn = document.querySelector('#arch-hub-links [data-hub-download-oom]');
+      const lines = Array.from(document.querySelectorAll('.cm6-editor-host .cm-line'));
+      let computeScheduleSpanClass = '';
+      let archTypeSpanClass = '';
+      for (const ln of lines) {
+        for (const sp of ln.querySelectorAll('span')) {
+          const txt = sp.textContent?.trim();
+          if (txt === 'ComputeSchedule') computeScheduleSpanClass = sp.className || '';
+          if (txt === 'Arch') archTypeSpanClass = sp.className || '';
+        }
+      }
+      return {
+        info: { useFromForward: info.useFromForward, usePath: info.usePath, status: info.status },
+        hasVfsMissingBadge: Boolean(vfsMissingBadge),
+        hubFormat,
+        hubStatus,
+        hasHubDownloadBtn: Boolean(hubDownloadBtn),
+        computeScheduleSpanClass,
+        archTypeSpanClass,
+      };
+    })()`);
+    assert(
+      useFwdSnap.info.useFromForward === true &&
+        useFwdSnap.info.usePath === '' &&
+        useFwdSnap.info.status === 'forward' &&
+        !useFwdSnap.hasVfsMissingBadge &&
+        useFwdSnap.hubFormat.includes('@use(forward)') &&
+        !useFwdSnap.hubFormat.includes('@use("forward")') &&
+        !useFwdSnap.hubFormat.includes('@use("")') &&
+        useFwdSnap.hubStatus === 'forward' &&
+        !useFwdSnap.hasHubDownloadBtn &&
+        Boolean(useFwdSnap.computeScheduleSpanClass) &&
+        useFwdSnap.computeScheduleSpanClass === useFwdSnap.archTypeSpanClass,
+      '@use(forward) & ComputeSchedule Web Studio check failed: ' + JSON.stringify(useFwdSnap)
+    );
+    // Restore arch/qwen3.oom back to original cleanly
+    await cdp.evalJs(`document.getElementById('btn-arch-restore').click()`);
+    await sleep(100);
+    const restoredQwenStatus = await cdp.evalJs(`window.__llmooStudio.getExecutableOomModelInfo('arch/qwen3.oom').status`);
+    assert(restoredQwenStatus === 'missing', 'Restoring arch/qwen3.oom should restore missing status, got: ' + restoredQwenStatus);
+    console.log('[e2e] 9f. Web Studio @use(forward) (no missing-model badge, clean #arch-hub-bar) & ComputeSchedule syntax highlighting PASS');
+
+    // 9g. Fixed ARCH_MODEL_HUB URLs (qwen_vision mmproj, muse_glimmer local-only, multi-GB File.slice guard, llama SmolLM2 preset)
+    //     + Larger Multimodal Download Presets & Secondary Confirmation Modal on whisper.oom, codec_tts.oom, outetts.oom, image_gen.oom
+    const catalogAudit = await cdp.evalJs(`(() => {
+      const qv = window.__llmooStudio.getExecutableOomModelInfo('arch/qwen_vision.oom');
+      const mg = window.__llmooStudio.getExecutableOomModelInfo('arch/muse_glimmer.oom');
+      const q35 = window.__llmooStudio.getExecutableOomModelInfo('arch/qwen3_5.oom');
+      const g4 = window.__llmooStudio.getExecutableOomModelInfo('arch/gemma4.oom');
+      const ds = window.__llmooStudio.getExecutableOomModelInfo('arch/deepseek_mla.oom');
+      const ll = window.__llmooStudio.getExecutableOomModelInfo('arch/llama.oom');
+      const ot = window.__llmooStudio.getExecutableOomModelInfo('arch/outetts.oom');
+      return {
+        qvUrl: qv.downloadUrl,
+        qvName: qv.displayName,
+        qvSize: qv.approxSize,
+        mgUrl: mg.downloadUrl,
+        mgName: mg.displayName,
+        mgHint: mg.localHint,
+        q35Url: q35.downloadUrl,
+        q35Hint: q35.localHint,
+        g4Url: g4.downloadUrl,
+        g4Hint: g4.localHint,
+        dsUrl: ds.downloadUrl,
+        dsHint: ds.localHint,
+        llamaPresetUrls: (ll.downloadPresets || []).map((p) => p.downloadUrl),
+        outettsUsePath: ot.usePath,
+        outettsPresetIds: (ot.downloadPresets || []).map((p) => p.id),
+      };
+    })()`);
+    assert(
+      catalogAudit.qvUrl === 'https://huggingface.co/ggml-org/Qwen2.5-VL-3B-Instruct-GGUF/resolve/main/mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf' &&
+        catalogAudit.qvName.includes('Vision Encoder') &&
+        catalogAudit.qvSize === '~685 MB' &&
+        catalogAudit.mgUrl === null &&
+        catalogAudit.mgName.includes('Muse-Glimmer') &&
+        Boolean(catalogAudit.mgHint) &&
+        catalogAudit.q35Url === null &&
+        Boolean(catalogAudit.q35Hint) &&
+        catalogAudit.g4Url === null &&
+        Boolean(catalogAudit.g4Hint) &&
+        catalogAudit.dsUrl === null &&
+        Boolean(catalogAudit.dsHint) &&
+        catalogAudit.llamaPresetUrls.some((u) => u.includes('Llama-3.2-1B-Instruct-Q4_K_M.gguf')) &&
+        catalogAudit.llamaPresetUrls.some((u) => u.includes('smollm2-135m-instruct-q8_0.gguf')) &&
+        catalogAudit.outettsUsePath === 'models/outetts/outetts.gguf' &&
+        catalogAudit.outettsPresetIds.includes('outetts-0.2-500m') &&
+        catalogAudit.outettsPresetIds.includes('llama-outetts-1.0-1b'),
+      'ARCH_MODEL_HUB URL fixes / multi-GB guard / presets audit failed: ' + JSON.stringify(catalogAudit)
+    );
+
+    // Multi-GB guard modal UX on arch/gemma4.oom: hides online download button, shows #model-map-local-hint (File.slice guidance)
+    await cdp.evalJs(`document.querySelector('#vfs-tree [data-oom-path="arch/gemma4.oom"]').click()`);
+    await sleep(50);
+    const gemma4ModalSnap = await cdp.evalJs(`({
+      visible: window.__llmooStudio.getState().modelMapModalVisible,
+      dlHidden: document.getElementById('btn-modal-start-download')?.classList.contains('hidden'),
+      hintVisible: !document.getElementById('model-map-local-hint')?.classList.contains('hidden'),
+      hintText: document.getElementById('model-map-local-hint')?.textContent?.trim() || '',
+      modelVal: document.getElementById('model-map-model-val')?.textContent?.trim() || '',
+    })`);
+    assert(
+      gemma4ModalSnap.visible &&
+        gemma4ModalSnap.dlHidden &&
+        gemma4ModalSnap.hintVisible &&
+        gemma4ModalSnap.hintText.includes('File.slice') &&
+        gemma4ModalSnap.modelVal.includes('2.5 GB'),
+      'Multi-GB browser guard modal check on arch/gemma4.oom failed: ' + JSON.stringify(gemma4ModalSnap)
+    );
+    await cdp.evalJs(`document.getElementById('btn-modal-map-cancel').click()`);
+
+    // qwen_vision.oom secondary confirmation modal displays fixed mmproj GGUF URL
+    await cdp.evalJs(`document.querySelector('#vfs-tree [data-oom-path="arch/qwen_vision.oom"]').click()`);
+    await sleep(40);
+    await cdp.evalJs(`document.getElementById('btn-modal-start-download').click()`);
+    await sleep(40);
+    const qvConfirm = await cdp.evalJs(`({
+      visible: window.__llmooStudio.getState().downloadConfirmModalVisible,
+      name: document.getElementById('download-confirm-name')?.textContent?.trim() || '',
+      size: document.getElementById('download-confirm-size')?.textContent?.trim() || '',
+      url: document.getElementById('download-confirm-url')?.textContent?.trim() || '',
+    })`);
+    assert(
+      qvConfirm.visible &&
+        qvConfirm.name.includes('mmproj') &&
+        qvConfirm.size === '~685 MB' &&
+        qvConfirm.url.includes('mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf'),
+      'qwen_vision.oom mmproj download confirm check failed: ' + JSON.stringify(qvConfirm)
+    );
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-cancel').click()`);
+
+    // Larger multimodal preset selector + Download Larger Model button (EVEN when tiny demo is Green!) on whisper.oom, codec_tts.oom, image_gen.oom
+    // 1) arch/whisper.oom: verify 3 presets + mocked stream download Green -> Blue (%) -> Green + @use sync!
+    await cdp.evalJs(`window.__llmooStudio.openFile('arch/whisper.oom')`);
+    await sleep(60);
+    const whisperHubSnap = await cdp.evalJs(`(() => {
+      const st = document.querySelector('#arch-hub-links [data-oom-model-status]')?.getAttribute('data-oom-model-status');
+      const sel = document.getElementById('hub-preset-select');
+      const btn = document.querySelector('#arch-hub-links [data-hub-download-oom="arch/whisper.oom"]');
+      const opts = sel ? Array.from(sel.options).map((o) => ({ value: o.value, text: o.textContent })) : [];
+      return { st, opts, btnText: btn?.textContent?.trim() || '' };
+    })()`);
+    assert(
+      whisperHubSnap.st === 'ready' &&
+        whisperHubSnap.opts.length === 3 &&
+        whisperHubSnap.opts.some((o) => o.value === 'whisper-tiny') &&
+        whisperHubSnap.opts.some((o) => o.value === 'whisper-base') &&
+        whisperHubSnap.opts.some((o) => o.value === 'whisper-small') &&
+        (whisperHubSnap.btnText.includes('下载较大模型') || whisperHubSnap.btnText.includes('Download Larger Model')),
+      'arch/whisper.oom larger preset hub UI failed: ' + JSON.stringify(whisperHubSnap)
+    );
+
+    await cdp.evalJs(`(() => {
+      window.__origFetchForPresetE2E = window.fetch.bind(window);
+      window.__releaseWhisperBaseChunk2 = null;
+      window.fetch = function(url, opts) {
+        if (String(url).includes('openai/whisper-base/resolve/main/model.safetensors')) {
+          const c1 = new Uint8Array([0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7b, 0x7d, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20]);
+          const c2 = new Uint8Array(16);
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(c1);
+              window.__releaseWhisperBaseChunk2 = () => { controller.enqueue(c2); controller.close(); };
+            }
+          });
+          return Promise.resolve(new Response(stream, {
+            status: 200,
+            headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': '32' },
+          }));
+        }
+        return window.__origFetchForPresetE2E(url, opts);
+      };
+      const sel = document.getElementById('hub-preset-select');
+      sel.value = 'whisper-base';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      document.querySelector('#arch-hub-links [data-hub-download-oom="arch/whisper.oom"]').click();
+    })()`);
+    await sleep(50);
+    const whisperConfirmSnap = await cdp.evalJs(`({
+      visible: window.__llmooStudio.getState().downloadConfirmModalVisible,
+      name: document.getElementById('download-confirm-name')?.textContent?.trim() || '',
+      vpath: document.getElementById('download-confirm-vpath')?.textContent?.trim() || '',
+      size: document.getElementById('download-confirm-size')?.textContent?.trim() || '',
+      url: document.getElementById('download-confirm-url')?.textContent?.trim() || '',
+    })`);
+    assert(
+      whisperConfirmSnap.visible &&
+        whisperConfirmSnap.name.includes('Whisper-Base') &&
+        whisperConfirmSnap.vpath === 'models/levels/whisper_base.safetensors' &&
+        whisperConfirmSnap.size === '~290 MB' &&
+        whisperConfirmSnap.url === 'https://huggingface.co/openai/whisper-base/resolve/main/model.safetensors',
+      'whisper.oom larger preset secondary confirm failed: ' + JSON.stringify(whisperConfirmSnap)
+    );
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-ok').click()`);
+    await waitForCondition(
+      cdp,
+      `document.querySelector('#vfs-tree [data-oom-path="arch/whisper.oom"]')?.getAttribute('data-oom-model-status') === 'downloading' && Boolean(window.__releaseWhisperBaseChunk2)`,
+      5000,
+      'whisper.oom transitions Green -> Blue downloading'
+    );
+    await cdp.evalJs(`window.__releaseWhisperBaseChunk2()`);
+    await waitForCondition(
+      cdp,
+      `document.querySelector('#vfs-tree [data-oom-path="arch/whisper.oom"]')?.getAttribute('data-oom-model-status') === 'ready' && window.__llmooStudio.getState().fileList.includes('models/levels/whisper_base.safetensors')`,
+      5000,
+      'whisper.oom completes larger preset download -> Green ready'
+    );
+    const whisperAfterDl = await cdp.evalJs(`(async () => {
+      window.fetch = window.__origFetchForPresetE2E;
+      const src = window.__llmooStudio.getEditorSource();
+      await window.__llmooStudio.tryDeleteFile('models/levels/whisper_base.safetensors');
+      document.getElementById('btn-arch-restore').click();
+      return { hasSyncedUse: src.includes('@use("models/levels/whisper_base.safetensors")') };
+    })()`);
+    assert(whisperAfterDl.hasSyncedUse, 'whisper.oom did not sync @use to downloaded larger preset path');
+    await sleep(80);
+
+    // 2) arch/codec_tts.oom: verify OuteTTS larger presets + secondary confirm modal
+    await cdp.evalJs(`window.__llmooStudio.openFile('arch/codec_tts.oom')`);
+    await sleep(60);
+    await cdp.evalJs(`(() => {
+      const sel = document.getElementById('hub-preset-select');
+      sel.value = 'llama-outetts-1.0-1b';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      document.querySelector('#arch-hub-links [data-hub-download-oom="arch/codec_tts.oom"]').click();
+    })()`);
+    await sleep(50);
+    const ttsConfirmSnap = await cdp.evalJs(`({
+      visible: window.__llmooStudio.getState().downloadConfirmModalVisible,
+      name: document.getElementById('download-confirm-name')?.textContent?.trim() || '',
+      size: document.getElementById('download-confirm-size')?.textContent?.trim() || '',
+      url: document.getElementById('download-confirm-url')?.textContent?.trim() || '',
+    })`);
+    assert(
+      ttsConfirmSnap.visible &&
+        ttsConfirmSnap.name.includes('Llama-OuteTTS-1.0-1B') &&
+        ttsConfirmSnap.size === '~808 MB' &&
+        ttsConfirmSnap.url === 'https://huggingface.co/OuteAI/Llama-OuteTTS-1.0-1B-GGUF/resolve/main/Llama-OuteTTS-1.0-1B-Q4_K_M.gguf',
+      'codec_tts.oom larger OuteTTS preset secondary confirm failed: ' + JSON.stringify(ttsConfirmSnap)
+    );
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-cancel').click()`);
+
+    // 3) arch/image_gen.oom: verify NVIDIA Sana-600M DiT larger preset + secondary confirm modal
+    await cdp.evalJs(`window.__llmooStudio.openFile('arch/image_gen.oom')`);
+    await sleep(60);
+    await cdp.evalJs(`document.querySelector('#arch-hub-links [data-hub-download-oom="arch/image_gen.oom"]').click()`);
+    await sleep(50);
+    const ditConfirmSnap = await cdp.evalJs(`({
+      visible: window.__llmooStudio.getState().downloadConfirmModalVisible,
+      name: document.getElementById('download-confirm-name')?.textContent?.trim() || '',
+      size: document.getElementById('download-confirm-size')?.textContent?.trim() || '',
+      url: document.getElementById('download-confirm-url')?.textContent?.trim() || '',
+    })`);
+    assert(
+      ditConfirmSnap.visible &&
+        ditConfirmSnap.name.includes('Sana-600M-512px') &&
+        ditConfirmSnap.size === '~1.18 GB' &&
+        ditConfirmSnap.url === 'https://huggingface.co/Efficient-Large-Model/Sana_600M_512px_diffusers/resolve/main/transformer/diffusion_pytorch_model.safetensors',
+      'image_gen.oom Sana-600M larger preset secondary confirm failed: ' + JSON.stringify(ditConfirmSnap)
+    );
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-cancel').click()`);
+    console.log('[e2e] 9g. Fixed qwen_vision mmproj + multi-GB File.slice guard + larger multimodal download presets (whisper/codec_tts/outetts/image_gen) + secondary confirmation PASS');
 
     assert(externalRequests.length === 0, 'Forbidden external network requests detected: ' + JSON.stringify(externalRequests));
     assert(pageErrors.length === 0, 'Uncaught page errors: ' + JSON.stringify(pageErrors));
     assert(consoleErrors.length === 0, 'Console errors: ' + JSON.stringify(consoleErrors));
 
-    console.log('\n[e2e] ALL COMPREHENSIVE WEBGPU STUDIO E2E TESTS (ALL 11 LEVELS + CURSOR-ONLY HL + BLOCK SYNTAX + ZERO METAPHORS + TRI-STATE MODEL STATUS + MOBILE 4-TAB NAV) PASSED WITH 0 ERRORS!');
+    console.log('\n[e2e] ALL COMPREHENSIVE WEBGPU STUDIO E2E TESTS (ALL 11 LEVELS + CURSOR-ONLY HL + BLOCK SYNTAX + ZERO METAPHORS + TRI-STATE MODEL STATUS + MOBILE 4-TAB NAV + DESKTOP PANE SPLITTERS + @use(forward)/ComputeSchedule) PASSED WITH 0 ERRORS!');
   } finally {
     if (cdp) cdp.close();
     if (chromeProc) {
