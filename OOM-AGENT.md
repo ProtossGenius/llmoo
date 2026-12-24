@@ -626,18 +626,19 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
 
 ---
 
-## 11. Interactive 9-Level ML Progression Game (WebGPU Studio)
+## 11. Interactive 10-Level ML Progression Game (WebGPU Studio)
 
-`llmoo` Web Studio (`web/levels/curriculum.min.js` + `web/assets/levels/*`) embeds a **9-level guided deep learning progression** running 100% client-side on WebGPU + WASM with offline CodeMirror 6 (`web/vendor/codemirror6.min.js`) and live `oom-lsp`:
+`llmoo` Web Studio (`web/levels/curriculum.min.js` + `web/assets/levels/*`) embeds a **10-level beginner-friendly guided deep learning progression** running 100% client-side on WebGPU + WASM with offline CodeMirror 6 (`web/vendor/codemirror6.min.js`), editable `editor.json` hot-reload, offline Temml MathML, Go-to-Definition, and live `oom-lsp`:
 
 | Level | Title | Core `.oom` Concepts & Operators | Dataset / Challenge Asset |
 | :---: | :--- | :--- | :--- |
 | **Lv 1** | 线性变换与单层感知机 | `linear`, `f32[B, a.in_dim]`, `init(xavier_uniform)` | `lv1_linear_blobs.csv` (GPU train >=92% val acc) |
 | **Lv 2** | 多层感知机与非线性激活 | Multi-layer MLP, `relu`, `init(he_normal)` | `lv2_xor_rings.csv` (breaks linear ceiling >=90%) |
 | **Lv 3** | 深层归一化与 MNIST 手写数字 | `rmsnorm`, deep MLP stabilization | Real MNIST IDX subset (`>=93%` train / `>=88%` val) |
-| **Lv 4** | 残差连接、SwiGLU 与 `import` 子算子复用 | `import "levels/blocks/gated_ffn.oom"`, `swiglu`, `add` | `lv4_deep_manifolds.csv` (`>=92%` val acc) |
+| **Lv 4** | 残差连接、SwiGLU 与 `import` 子算子复用 | `import "arch/blocks/swiglu_ffn.oom" as ffn mapping {...}`, `swiglu`, `add` | `lv4_deep_manifolds.csv` (`>=92%` val acc) |
 | **Lv 5** | 波形频谱识别：LayerNorm 与平滑激活 GELU | `layernorm`, `gelu`, `add` temporal signal encoder | `lv5_wave_motifs.csv` (32D waveforms, `>=92%`) |
-| **Lv 6** | 亲手训练自回归 Transformer | `embedding`, `rope_neox`, `gqa_attention`, `swiglu` + `import` | `lv6_tiny_patterns.txt` (`loss<=1.2`, `acc>=70%`) |
+| **Lv 6** | 亲手训练自回归 Transformer | `embedding`, `rope_neox`, `gqa_attention`, `import "arch/blocks/swiglu_ffn.oom"` | `lv6_tiny_patterns.txt` (`loss<=1.2`, `acc>=70%`) |
 | **Lv 7** | Challenge: Karpathy `llama2.c` 故事大模型 | KV-cached autoregressive LLM (`arch/llama2c.oom`) | `stories260K.bin` + `tokenizer.bin` story generation |
-| **Lv 8** | Challenge: Whisper ASR & Codec-TTS 语音合成 | `conv1d`, `bidir_attention`, `cross_attention`, 80-Mel DSP | `tiny_whisper.safetensors`, `tiny_codec_tts.safetensors`, `hello_sample.wav` |
-| **Lv 9** | Challenge: Diffusion Transformer (DiT) 文生图 | Patch-based DiT (`arch/image_gen.oom`) -> 128×128 RGB PNG | `tiny_dit_art.safetensors` (`aurora`/`sunset`/`mandala`/`neon`) |
+| **Lv 8** | Challenge: Whisper ASR 语音识别 | `conv1d`, `bidir_attention`, `cross_attention`, 80-Mel DSP | `tiny_whisper.safetensors`, `hello_sample.wav` |
+| **Lv 9** | Challenge: Codec-TTS 语音合成与变声 | Neural audio vocoder & voice conversion (`arch/codec_tts.oom`) | `tiny_codec_tts.safetensors` -> playable PCM16 WAV |
+| **Lv 10** | Challenge: Diffusion Transformer (DiT) 文生图 | Patch-based DiT (`arch/image_gen.oom`) -> 128×128 RGB PNG | `tiny_dit_art.safetensors` (`aurora`/`sunset`/`mandala`/`neon`) |

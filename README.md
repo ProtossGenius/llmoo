@@ -1,6 +1,6 @@
 # llmoo
 
-> **在线体验 WebGPU Studio（零安装、纯浏览器 WASM + WebGPU 训练/推理与 9 关深度学习闯关）**：
+> **在线体验 WebGPU Studio（零安装、纯浏览器 WASM + WebGPU 训练/推理与 10 关零基础深度学习闯关）**：
 > - **Cloudflare Pages**：[https://www.liedown.top/llmoo/](https://www.liedown.top/llmoo/)
 > - **GitHub Pages**：[https://protossgenius.github.io/llmoo/](https://protossgenius.github.io/llmoo/)
 
@@ -31,20 +31,21 @@
   - `llmoo::data::DatasetLoaderRegistry` 统一抽象 `FileReadProvider`（原生磁盘与浏览器 WASM VFS 共用一套加载器），内置 `idx`、`token_bin`、`text_tokens`、`csv`、`jsonl` 五种格式加载器并支持用户自定义 `register_loader(...)` 插件及 `format_train_log_line(...)` 自定义日志模板。
   - `Model::init_empty(...)` 支持直接从 `.oom` `fn arch` 随机初始化空模型（Kaiming/He 与 Xavier 初始化），通过 `Model::train(...)` / `Model::train_step_tokens(...)`（AdamW / SGD + Cross-Entropy / MSE）完成端到端 GPU/CPU 训练，并支持 `Model::save(...)` / `Model::save_to_memory(...)` 多格式导出（GGUF / Safetensors / Llama2C / LlmooNative）与跨后端（`WGPU` ↔ `MLX` ↔ `CPU`）无损加载推理。
   - 内置标准 **MNIST 手写数字识别**训练/评测程序（`train_mnist`，支持 `--oom` 提取 `fn train` 规范与 `--format` 指定导出格式）。
-- **纯前端 WebGPU Studio 与 9 关深度学习闯关课程（`web/`）**
+- **纯前端 WebGPU Studio 与 10 关零基础深度学习闯关课程（`web/`）**
   - **在线访问**：[Cloudflare Pages (`https://www.liedown.top/llmoo/`)](https://www.liedown.top/llmoo/) ｜ [GitHub Pages (`https://protossgenius.github.io/llmoo/`)](https://protossgenius.github.io/llmoo/)
-  - 基于 Emscripten WASM + WebGPU（`wgpu_hal_wasm.cpp`）+ 离线打包的 CodeMirror 6（`web/vendor/codemirror6.min.js`，内置 Vim 模式）+ JSZip（`web/vendor/jszip.min.js`）+ 实时内存态 `OomLspSession` 构建零后端、零安装的浏览器 `.oom` IDE + GPU 训练/推理工作台。
+  - 基于 Emscripten WASM + WebGPU（`wgpu_hal_wasm.cpp`）+ 离线打包的 CodeMirror 6（`web/vendor/codemirror6.min.js`，完整 Vim 键位 `jj`/`u`/`Ctrl-r`/`gd`、跨文件 `Ctrl+]`/`Ctrl+Click` Go-to-Definition + `Ctrl-o` 返回与可热重载 `editor.json`）+ 离线 Temml MathML + JSZip（`web/vendor/jszip.min.js`）+ 实时内存态 `OomLspSession` 构建零后端、零安装的浏览器 `.oom` IDE + GPU 训练/推理工作台。
   - **GitHub Pages 自动部署**：仓库内置 [`.github/workflows/pages.yml`](.github/workflows/pages.yml)，推送至 `master` / `main` 或手动触发 `workflow_dispatch` 即可自动编译 Emscripten WASM 产物并发布 `web/dist`；首次启用请在 GitHub 仓库页面配置 **`Settings -> Pages -> Source: GitHub Actions`**。
-  - 内置 **9 关循序渐进的深度学习闯关游戏**（`web/levels/curriculum.min.js` + `web/assets/levels/*`，全部在真实 `WgpuBackend` 上验证通过）：
+  - 内置 **10 关循序渐进的零基础深度学习闯关游戏**（`web/levels/curriculum.min.js` + `web/assets/levels/*`，全部在真实 `WgpuBackend` 上验证通过，支持逐样例测试集评测与草稿自动保留）：
     1. **Lv 1 线性变换与单层感知机**（`linear`）
     2. **Lv 2 多层感知机与非线性激活**（`linear` + `relu` 突破线性分类上限）
     3. **Lv 3 深层归一化与真实 MNIST 手写数字**（`rmsnorm` + 真实 IDX 数据集）
-    4. **Lv 4 残差连接、SwiGLU 与 `import` 子算子复用**（`import "levels/blocks/gated_ffn.oom"` + `swiglu` + `add`）
+    4. **Lv 4 残差连接、SwiGLU 与 `import` 子算子复用**（`import "arch/blocks/swiglu_ffn.oom" as ffn mapping {...}` + `swiglu` + `add`）
     5. **Lv 5 波形频谱识别**（`layernorm` + `gelu` + `add` 32D 时序信号分类）
-    6. **Lv 6 亲手训练自回归 Transformer**（`embedding` + `rope_neox` + `gqa_attention` + `swiglu` Causal LM）
+    6. **Lv 6 亲手训练自回归 Transformer**（`embedding` + `rope_neox` + `gqa_attention` + 复用 `arch/blocks/swiglu_ffn.oom` 的 Causal LM）
     7. **Lv 7 Challenge：`llama2.c` 故事大模型**（`stories260K.bin` + KV-Cache 自回归文本生成）
-    8. **Lv 8 Challenge：Whisper ASR & Codec-TTS 语音合成**（`conv1d` + `bidir_attention` + `cross_attention`，输入 WAV 识别与生成可播放 PCM16 WAV）
-    9. **Lv 9 Challenge：Diffusion Transformer (DiT) 文生图**（`tiny_dit_art.safetensors` + `arch/image_gen.oom` 生成 128×128 RGB PNG 艺术画）
+    8. **Lv 8 Challenge：Whisper ASR 语音识别**（`conv1d` + `bidir_attention` + `cross_attention`，输入 WAV 实时转录文本）
+    9. **Lv 9 Challenge：Codec-TTS 语音合成与变声**（`arch/codec_tts.oom`，输入文本或 WAV 生成可播放 PCM16 WAV）
+    10. **Lv 10 Challenge：Diffusion Transformer (DiT) 文生图**（`tiny_dit_art.safetensors` + `arch/image_gen.oom` 生成 128×128 RGB PNG 艺术画）
 - **开发者与 Agent 指南**
   - 完整算子清单（`LLMOO_OP_LIST`）、`cached_var` 编译 Pass、新模型接入步骤、新算子开发流程与后端优化规范详见 [`AGENT.md`](AGENT.md)；`.oom` 语法与 `fn train` 训练 DSL 完整指南详见 [`OOM-AGENT.md`](OOM-AGENT.md)。
 
@@ -60,7 +61,7 @@ llmoo/
 ├── CMakePresets.json           # wgpu-release / mlx-release / cuda-release / rocm-release / cpu-release 预设
 ├── Makefile                    # 快捷构建与测试入口
 ├── arch/                       # 全部模型架构的强类型 .oom 脚本（qwen2/qwen3/qwen4/llama2c/gemma4/mnist_mlp.oom 等）
-├── web/                        # 纯前端 WebGPU Studio（WASM 桥接、离线 CodeMirror6/JSZip、9 关闯关课程与内置演示资产）
+├── web/                        # 纯前端 WebGPU Studio（WASM 桥接、离线 CodeMirror6/Temml/JSZip、10 关闯关课程与内置演示资产）
 ├── tools/oom_lsp/              # 强类型 .oom LSP 语言服务器 stdio 包装（核心引擎在 src/oom/lsp_session.cpp）
 ├── cmake/                      # embed_oom.py（自动嵌入 .oom）
 ├── include/llmoo/
