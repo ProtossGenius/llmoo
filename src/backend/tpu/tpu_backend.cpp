@@ -6421,14 +6421,139 @@ bool TpuBackend::run_train_common(const CompiledIR&           compiled,
     return true;
 }
 
+static bool tpu_check_differentiable_ir(const CompiledIR& compiled) {
+    for (size_t i = 0; i < compiled.ir.ops.size(); ++i) {
+        const auto op = compiled.ir.ops[i].op;
+        switch (op) {
+            case OpType::WHERE:
+            case OpType::TOPK:
+            case OpType::MOE_DISPATCH:
+            case OpType::SPARSE_MOE:
+            case OpType::QSA_ATTENTION:
+            case OpType::GATED_DELTANET:
+            case OpType::PLE_LAYER:
+            case OpType::HC_EXPAND:
+            case OpType::HC_PRE_MIX:
+            case OpType::HC_INJECT:
+            case OpType::CASCADE_GQA_ATTENTION:
+                std::fprintf(stderr,
+                             "[llmoo/tpu] Backward error: operator '%s' (op #%zu) is non-differentiable or unsupported in autograd\n",
+                             op_type_name(op), i);
+                return false;
+            default:
+                break;
+        }
+    }
+    return true;
+}
+
+static bool tpu_can_emit_native_backward(const CompiledIR& compiled) {
+    for (const auto& nd : compiled.ir.ops) {
+        switch (nd.op) {
+            case OpType::LINEAR:
+            case OpType::EMBEDDING:
+            case OpType::RELU:
+            case OpType::SILU:
+            case OpType::SIGMOID:
+            case OpType::TANH:
+            case OpType::GELU:
+            case OpType::SWIGLU:
+            case OpType::GEGLU:
+            case OpType::RESIDUAL_ADD:
+            case OpType::LOGIT_SOFTCAP:
+            case OpType::RMS_NORM:
+            case OpType::ROPE_NEOX:
+            case OpType::CACHE_APPEND:
+            case OpType::CACHE_RING:
+            case OpType::CACHE_SET:
+            case OpType::GQA_ATTENTION:
+            case OpType::BIDIR_ATTENTION:
+                break;
+            case OpType::EW_ADD:
+            case OpType::EW_SUB:
+            case OpType::EW_MUL:
+            case OpType::SCALE:
+                // Learned-weight or broadcast EW ops use full-coverage reverse autodiff path
+                if (!nd.weight.empty()) return false;
+                break;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
+
+bool TpuBackend::sync_cpu_train_fallback(const CompiledIR& compiled) {
+    if (!pjrt_ready_) return false;
+    if (!cpu_train_fallback_ || cpu_fallback_gen_ != weight_generation_) {
+        std::vector<io::ExportTensorF32> cur_weights;
+        if (!export_weights_f32(cur_weights)) return false;
+        io::ParsedModel pm;
+        pm.format = io::ModelFileFormat::LlmooNative;
+        pm.cfg    = cfg_;
+        for (const auto& t : cur_weights) {
+            io::RawTensorData rt;
+            rt.name  = t.name;
+            rt.dims  = t.dims;
+            rt.dtype = DType::F32;
+            rt.bytes.resize(t.data.size() * sizeof(float));
+            if (!t.data.empty()) std::memcpy(rt.bytes.data(), t.data.data(), rt.bytes.size());
+            pm.tensors.push_back(std::move(rt));
+        }
+        cpu_train_fallback_ = create_cpu_backend();
+        if (!cpu_train_fallback_) return false;
+        ModelConfig oc;
+        VocabData ov;
+        TensorShapeMap os;
+        if (!cpu_train_fallback_->load_parsed_model(pm, oc, ov, os)) return false;
+        if (!cpu_train_fallback_->init_caches(compiled)) return false;
+        cpu_fallback_gen_ = weight_generation_;
+    }
+    return true;
+}
+
+bool TpuBackend::upload_updated_weights_from_cpu() {
+    if (!cpu_train_fallback_) return false;
+    std::vector<io::ExportTensorF32> updated;
+    if (!cpu_train_fallback_->export_weights_f32(updated)) return false;
+    for (const auto& t : updated) {
+        auto it = weights_.find(t.name);
+        if (it == weights_.end()) continue;
+        auto& wb = it->second;
+        std::vector<int64_t> bdims = (wb.logical_dims.size() == 1)
+                                         ? std::vector<int64_t>{wb.cols}
+                                         : std::vector<int64_t>{wb.rows, wb.cols};
+        PJRT_Buffer* new_buf = nullptr;
+        if (wb.pjrt_dtype == PJRT_Buffer_Type_BF16) {
+            std::vector<uint16_t> bf16(t.data.size());
+            for (size_t k = 0; k < t.data.size(); ++k) bf16[k] = tpu::f32_to_bf16(t.data[k]);
+            new_buf = upload_buffer(bf16.data(), PJRT_Buffer_Type_BF16, bdims);
+        } else {
+            new_buf = upload_buffer(t.data.data(), PJRT_Buffer_Type_F32, bdims);
+            wb.pjrt_dtype = PJRT_Buffer_Type_F32;
+            if (wb.scale_buf) destroy_buffer(wb.scale_buf);
+        }
+        if (!new_buf) return false;
+        destroy_buffer(wb.device_buf);
+        wb.device_buf = new_buf;
+    }
+    return true;
+}
+
 bool TpuBackend::train_step(const CompiledIR&           compiled,
                             const std::vector<float>&   inputs,
                             const std::vector<int32_t>& labels,
                             int                         batch_size,
                             const TrainConfig&          train_cfg,
                             TrainMetrics&               out_metrics) {
+    if (!tpu_check_differentiable_ir(compiled)) return false;
     const int in_dim = resolve_input_dim(compiled);
     if (batch_size <= 0 || in_dim <= 0) return false;
+    if (!tpu_can_emit_native_backward(compiled)) {
+        if (!sync_cpu_train_fallback(compiled)) return false;
+        if (!cpu_train_fallback_->train_step(compiled, inputs, labels, batch_size, train_cfg, out_metrics)) return false;
+        return upload_updated_weights_from_cpu();
+    }
     return run_train_common(compiled,
                             inputs.data(), PJRT_Buffer_Type_F32, {batch_size, in_dim},
                             labels.data(), PJRT_Buffer_Type_S32, {batch_size},
@@ -6441,7 +6566,13 @@ bool TpuBackend::train_step_tokens(const CompiledIR&           compiled,
                                    const TrainConfig&          train_cfg,
                                    TrainMetrics&               out_metrics,
                                    float                       max_grad_norm) {
+    if (!tpu_check_differentiable_ir(compiled)) return false;
     if (tokens.empty() || tokens.size() != targets.size()) return false;
+    if (!tpu_can_emit_native_backward(compiled)) {
+        if (!sync_cpu_train_fallback(compiled)) return false;
+        if (!cpu_train_fallback_->train_step_tokens(compiled, tokens, targets, train_cfg, out_metrics, max_grad_norm)) return false;
+        return upload_updated_weights_from_cpu();
+    }
     const int L = static_cast<int>(tokens.size());
     return run_train_common(compiled,
                             tokens.data(), PJRT_Buffer_Type_S32, {L},
@@ -6456,8 +6587,15 @@ bool TpuBackend::train_step_mse(const CompiledIR&         compiled,
                                 const TrainConfig&        train_cfg,
                                 TrainMetrics&             out_metrics,
                                 float                     max_grad_norm) {
+    if (!tpu_check_differentiable_ir(compiled)) return false;
     const int in_dim = resolve_input_dim(compiled);
     if (batch_size <= 0 || in_dim <= 0 || targets.empty()) return false;
+    if (!tpu_can_emit_native_backward(compiled) ||
+        (targets.size() % static_cast<size_t>(batch_size) != 0)) {
+        if (!sync_cpu_train_fallback(compiled)) return false;
+        if (!cpu_train_fallback_->train_step_mse(compiled, inputs, targets, batch_size, train_cfg, out_metrics, max_grad_norm)) return false;
+        return upload_updated_weights_from_cpu();
+    }
     const int out_dim = static_cast<int>(targets.size()) / batch_size;
     return run_train_common(compiled,
                             inputs.data(), PJRT_Buffer_Type_F32, {batch_size, in_dim},

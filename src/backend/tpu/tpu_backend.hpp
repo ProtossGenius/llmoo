@@ -327,6 +327,9 @@ private:
                           float                       max_grad_norm,
                           TrainMetrics&               out_metrics);
 
+    bool sync_cpu_train_fallback(const CompiledIR& compiled);
+    bool upload_updated_weights_from_cpu();
+
     void*           dl_handle_           = nullptr;
     const PJRT_Api* api_                 = nullptr;
     PJRT_Client*    client_              = nullptr;
@@ -356,6 +359,8 @@ private:
     std::unordered_map<uint64_t, CompiledTrainEntry>      train_cache_;
     uint64_t                                     weight_generation_ = 1;
     int                                          adam_step_         = 0;
+    std::unique_ptr<Backend>                     cpu_train_fallback_;
+    uint64_t                                     cpu_fallback_gen_  = 0;
 };
 
 } // namespace llmoo

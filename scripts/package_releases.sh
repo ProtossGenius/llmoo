@@ -226,7 +226,7 @@ for item in "${PLAN[@]}"; do
       echo "[package_releases] Skipping ${tar_name}: zig not installed" >&2
       continue
     fi
-    zig_triple="$( [ "${arch_t}" = "arm64" ] && echo "aarch64-linux-gnu" || echo "x86_64-linux-gnu" )"
+    zig_triple="$( [ "${arch_t}" = "arm64" ] && echo "aarch64-linux-gnu.2.35" || echo "x86_64-linux-gnu.2.35" )"
     zig_cc="${bdir}/zig_cc.sh"
     zig_cxx="${bdir}/zig_cxx.sh"
     zig_ar="${bdir}/zig_ar.sh"
@@ -243,7 +243,7 @@ for item in "${PLAN[@]}"; do
       -DCMAKE_CXX_COMPILER="${zig_cxx}"
       -DCMAKE_AR="${zig_ar}"
       -DCMAKE_RANLIB="${zig_ranlib}"
-      -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath,\$ORIGIN/../lib"
+      -DCMAKE_EXE_LINKER_FLAGS="-s -Wl,-rpath,\$ORIGIN/../lib"
     )
   elif [ "${os_t}" = "linux" ]; then
     cmake_args+=(-DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath,\$ORIGIN/../lib")

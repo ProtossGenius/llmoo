@@ -881,6 +881,9 @@ async function main() {
         brightHidden1.uniqueBgCount >= 6,
       'Cursor on hidden1 bright highlight check failed: ' + JSON.stringify(brightHidden1)
     );
+    if (SHOT_DIR) {
+      await cdp.screenshot(path.join(SHOT_DIR, 'shot_arch_highlight.png'));
+    }
 
     // Cursor on `fc1` (and on `"fc1.weight"` trigger string!) -> brightens {fc1, hidden1, in_dim}
     const fc1Pos = origMnist.indexOf('weight fc1(') + 8;
