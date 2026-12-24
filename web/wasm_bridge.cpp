@@ -281,8 +281,13 @@ bool inspect_mapped_local_metadata(const std::string&      vpath,
     llmoo::io::PreadFn pread = [vpath, total_size](size_t offset, uint8_t* dst, size_t nbytes) -> bool {
         return local_pread_slice(vpath, total_size, static_cast<uint64_t>(offset), dst, nbytes);
     };
-    return llmoo::io::inspect_model_metadata_pread(
+    const bool ok = llmoo::io::inspect_model_metadata_pread(
         pread, static_cast<size_t>(std::min<uint64_t>(total_size, std::numeric_limits<size_t>::max())), out_meta, err, vpath);
+    if (ok && out_meta.tensors.empty() && out_meta.weight_shapes.empty()) {
+        if (err) *err = "Model header contains 0 tensors: " + vpath;
+        return false;
+    }
+    return ok;
 #else
     // Pre-Wave-2 zero-upload fallback: read ONLY the header window via FileReaderSync pread (never into g_vfs_bytes!)
     uint8_t probe[16] = {};
@@ -340,8 +345,13 @@ llmoo::oom::ModelHeaderReadFn make_vfs_model_header_reader(const std::string& ba
         if (!vfs_read_bytes_any(resolved_path, base_dir, bytes) || bytes.empty()) {
             return false;
         }
-        return llmoo::io::inspect_model_metadata_memory(
+        const bool ok = llmoo::io::inspect_model_metadata_memory(
             bytes.data(), bytes.size(), out_meta, err, norm_vpath(resolved_path));
+        if (ok && out_meta.tensors.empty() && out_meta.weight_shapes.empty()) {
+            if (err) *err = "Model header contains 0 tensors: " + norm_vpath(resolved_path);
+            return false;
+        }
+        return ok;
     };
 }
 
@@ -1090,13 +1100,29 @@ bool init_model_from_oom_internal(const std::string& path_norm,
     const std::string base_dir = vpath_parent(path_norm);
     llmoo::oom::ScopedVirtualOomOverlay overlay(&g_vfs_text);
 
+    auto reader = make_vfs_model_header_reader(base_dir);
+    auto sync   = run_oom_use_sync(source, /*apply_conflict=*/true, base_dir, reader);
+    if (!sync.ok) {
+        out_json = {
+            {"ok", false},
+            {"error", sync.error_message},
+            {"human_error", sync.error_message},
+        };
+        return false;
+    }
+    const std::string eff_source = (sync.changed && !sync.new_source.empty()) ? sync.new_source : source;
+    if (sync.changed && !g_locked_paths.count(path_norm) && ends_with(path_norm, ".oom")) {
+        g_vfs_bytes[path_norm].assign(eff_source.begin(), eff_source.end());
+        sync_lsp_virtual_path(path_norm, eff_source);
+    }
+
     llmoo::oom::OomModule mod;
     std::vector<llmoo::oom::Diagnostic> parse_diags;
-    if (!llmoo::oom::parse_oom(source, mod, parse_diags)) {
+    if (!llmoo::oom::parse_oom(eff_source, mod, parse_diags)) {
         out_json = {
             {"ok", false},
             {"error", "Parse error in " + path_norm},
-            {"human_error", llmoo::oom::format_oom_diagnostics_human(source, parse_diags, path_norm)},
+            {"human_error", llmoo::oom::format_oom_diagnostics_human(eff_source, parse_diags, path_norm)},
         };
         return false;
     }
@@ -1105,7 +1131,7 @@ bool init_model_from_oom_internal(const std::string& path_norm,
         out_json = {
             {"ok", false},
             {"error", "Typecheck error in " + path_norm},
-            {"human_error", llmoo::oom::format_oom_diagnostics_human(source, tc.diagnostics, path_norm)},
+            {"human_error", llmoo::oom::format_oom_diagnostics_human(eff_source, tc.diagnostics, path_norm)},
         };
         return false;
     }
@@ -1118,7 +1144,7 @@ bool init_model_from_oom_internal(const std::string& path_norm,
     if (!cfg.has("n_ctx")) cfg.set("n_ctx", 256);
 
     std::vector<llmoo::ParamSpec> params;
-    if (!llmoo::oom::extract_oom_param_specs(source, cfg, params, &err, base_dir)) {
+    if (!llmoo::oom::extract_oom_param_specs(eff_source, cfg, params, &err, base_dir)) {
         out_json = {{"ok", false}, {"error", err}, {"human_error", err}};
         return false;
     }
@@ -1144,7 +1170,7 @@ bool init_model_from_oom_internal(const std::string& path_norm,
 
     // Register current live `.oom` source under a studio arch key (and its declared arch name)
     const std::string reg_arch = arch_name;
-    llmoo::ArchRegistry::instance().register_oom_arch(reg_arch, source, base_dir);
+    llmoo::ArchRegistry::instance().register_oom_arch(reg_arch, eff_source, base_dir);
     cfg.arch = reg_arch;
     cfg.set("arch", reg_arch);
 
@@ -1163,23 +1189,24 @@ bool init_model_from_oom_internal(const std::string& path_norm,
     g_meta.ready       = true;
     g_meta.arch        = reg_arch;
     g_meta.oom_path    = path_norm;
-    g_meta.oom_source  = source;
+    g_meta.oom_source  = eff_source;
     g_meta.param_count = count_weight_params(g_model->weight_shapes());
     detect_io_from_compiled(g_model->compiled_ir(), g_model->config(), g_meta.input_mode, g_meta.in_dim, g_meta.out_dim);
     g_meta.ir_text = format_compiled_ir_text(g_model->compiled_ir(), &params, g_meta.param_count, mod.train_fn.present);
 
     out_json = {
-        {"ok",           true},
-        {"arch",         g_meta.arch},
-        {"backend_kind", g_backend_kind},
-        {"backend_name", g_model->backend_name()},
-        {"param_count",  g_meta.param_count},
-        {"input_mode",   g_meta.input_mode},
-        {"modality",     detect_modality(g_meta.arch, g_meta.input_mode)},
-        {"in_dim",       g_meta.in_dim},
-        {"out_dim",      g_meta.out_dim},
-        {"has_train_fn", mod.train_fn.present},
-        {"ir_text",      g_meta.ir_text},
+        {"ok",             true},
+        {"arch",           g_meta.arch},
+        {"backend_kind",   g_backend_kind},
+        {"backend_name",   g_model->backend_name()},
+        {"param_count",    g_meta.param_count},
+        {"input_mode",     g_meta.input_mode},
+        {"modality",       detect_modality(g_meta.arch, g_meta.input_mode)},
+        {"in_dim",         g_meta.in_dim},
+        {"out_dim",        g_meta.out_dim},
+        {"has_train_fn",   mod.train_fn.present},
+        {"updated_source", sync.changed ? json(eff_source) : json(nullptr)},
+        {"ir_text",        g_meta.ir_text},
     };
     return true;
 }
@@ -1635,6 +1662,19 @@ const char* llmoo_compile_oom(const char* path, const char* source, const char* 
     }
 
     llmoo::ModelConfig cfg;
+    llmoo::TensorShapeMap use_shapes;
+    bool has_use_meta = false;
+    if (mod.has_use_directive && !mod.use_from_forward && !mod.use_model_path.empty()) {
+        llmoo::io::ParsedModel use_meta;
+        if (reader && reader(mod.use_model_path, use_meta, nullptr)) {
+            cfg.merge_from(use_meta.cfg, /*overwrite=*/true);
+            if (!use_meta.weight_shapes.empty()) {
+                use_shapes   = std::move(use_meta.weight_shapes);
+                has_use_meta = true;
+            }
+        }
+    }
+
     std::string cfg_err;
     if (!parse_cfg_json_into(cfg_json, cfg, cfg_err)) {
         return ret_json({
@@ -1674,8 +1714,12 @@ const char* llmoo_compile_oom(const char* path, const char* source, const char* 
     }
 
     llmoo::TensorShapeMap shapes;
-    for (const auto& p : params) {
-        shapes[p.name] = llmoo::TensorShape{p.shape, p.dtype, 0};
+    if (has_use_meta && !use_shapes.empty()) {
+        shapes = std::move(use_shapes);
+    } else {
+        for (const auto& p : params) {
+            shapes[p.name] = llmoo::TensorShape{p.shape, p.dtype, 0};
+        }
     }
 
     llmoo::ModelIR ir;
@@ -1739,7 +1783,9 @@ const char* llmoo_compile_oom(const char* path, const char* source, const char* 
         }
     }
 
-    const uint64_t param_count = count_param_specs(params);
+    const uint64_t param_count = (has_use_meta && !shapes.empty())
+                                     ? count_weight_params(shapes)
+                                     : count_param_specs(params);
     std::string input_mode;
     int in_dim = 0, out_dim = 0;
     detect_io_from_compiled(compiled, cfg, input_mode, in_dim, out_dim);
@@ -1790,6 +1836,7 @@ const char* llmoo_compile_oom(const char* path, const char* source, const char* 
         {"used_ops",          j_used_ops},
         {"used_imports",      j_used_imports},
         {"has_use_directive", mod.has_use_directive},
+        {"use_from_forward",  mod.use_from_forward},
         {"use_model_path",    mod.use_model_path},
         {"has_train_fn",      mod.train_fn.present},
         {"train_spec",        mod.train_fn.present ? train_spec_to_json(train_spec) : json(nullptr)},
@@ -1827,7 +1874,8 @@ EMSCRIPTEN_KEEPALIVE
 const char* llmoo_load_model_from_vfs(const char* model_path,
                                       const char* tok_path,
                                       const char* oom_path,
-                                      int         max_ctx) {
+                                      int         max_ctx,
+                                      const char* oom_source_override) {
     g_train.active = false;
     std::string err;
     if (!ensure_active_model(err)) {
@@ -1885,7 +1933,9 @@ const char* llmoo_load_model_from_vfs(const char* model_path,
 
     std::string oom_src;
     const std::string o_norm = norm_vpath(oom_path ? oom_path : "");
-    if (!o_norm.empty()) {
+    if (oom_source_override && oom_source_override[0] != '\0') {
+        oom_src = std::string(oom_source_override);
+    } else if (!o_norm.empty()) {
         auto it = g_vfs_text.find(o_norm);
         if (it != g_vfs_text.end()) {
             oom_src = it->second;
@@ -1894,6 +1944,31 @@ const char* llmoo_load_model_from_vfs(const char* model_path,
             if (vfs_read_bytes_any(o_norm, "", ob)) {
                 oom_src.assign(reinterpret_cast<const char*>(ob.data()), ob.size());
             }
+        }
+    }
+
+    bool oom_src_changed = false;
+    if (!oom_src.empty()) {
+        const std::string base_dir = !o_norm.empty() ? vpath_parent(o_norm) : "arch";
+        auto fallback_reader       = make_vfs_model_header_reader(base_dir);
+        llmoo::oom::ModelHeaderReadFn target_reader =
+            [&](const std::string& resolved_path, llmoo::io::ParsedModel& out_meta, std::string* rerr) -> bool {
+                if (!model_bytes.empty() &&
+                    llmoo::io::inspect_model_metadata_memory(
+                        model_bytes.data(), model_bytes.size(), out_meta, rerr, m_norm)) {
+                    return true;
+                }
+                return fallback_reader ? fallback_reader(resolved_path, out_meta, rerr) : false;
+            };
+        auto sync = run_oom_use_sync(oom_src, /*apply_conflict=*/true, base_dir, target_reader);
+        if (sync.ok && sync.changed && !sync.new_source.empty()) {
+            oom_src         = sync.new_source;
+            oom_src_changed = true;
+        }
+        if ((oom_src_changed || (oom_source_override && oom_source_override[0] != '\0')) &&
+            !o_norm.empty() && !g_locked_paths.count(o_norm) && ends_with(o_norm, ".oom")) {
+            g_vfs_bytes[o_norm].assign(oom_src.begin(), oom_src.end());
+            sync_lsp_virtual_path(o_norm, oom_src);
         }
     }
 
@@ -1942,6 +2017,7 @@ const char* llmoo_load_model_from_vfs(const char* model_path,
         {"out_dim",                g_meta.out_dim},
         {"model_path",             m_norm},
         {"loaded_via_local_pread", loaded_via_local_pread},
+        {"updated_source",         oom_src_changed ? json(oom_src) : json(nullptr)},
         {"ir_text",                g_meta.ir_text},
     });
 }

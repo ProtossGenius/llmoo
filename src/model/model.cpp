@@ -694,7 +694,38 @@ bool Model::init_from_memory(const uint8_t*     data,
     ModelIR ir;
     std::string err;
     if (!oom_source.empty()) {
-        if (!oom::compile_oom_to_ir(oom_source, cfg_, weight_shapes_, ir, &err)) {
+        oom::OomCompileOptions copts;
+        copts.apply_use     = true;
+        copts.base_dir      = "arch";
+        copts.source_name   = hint_path.empty() ? "<memory.oom>" : hint_path;
+        copts.header_reader = [&](const std::string&, io::ParsedModel& out_meta, std::string*) -> bool {
+            out_meta.format = parsed.format;
+            out_meta.cfg    = parsed.cfg;
+            out_meta.cfg.merge_from(cfg_, /*overwrite=*/true);
+            out_meta.weight_shapes = !weight_shapes_.empty() ? weight_shapes_ : parsed.weight_shapes;
+            out_meta.tensors.clear();
+            if (!parsed.tensors.empty()) {
+                out_meta.tensors.reserve(parsed.tensors.size());
+                for (const auto& t : parsed.tensors) {
+                    io::RawTensorData desc;
+                    desc.name  = t.name;
+                    desc.dims  = t.dims;
+                    desc.dtype = t.dtype;
+                    out_meta.tensors.push_back(std::move(desc));
+                }
+            } else {
+                out_meta.tensors.reserve(out_meta.weight_shapes.size());
+                for (const auto& [tname, tsh] : out_meta.weight_shapes) {
+                    io::RawTensorData desc;
+                    desc.name  = tname;
+                    desc.dims  = tsh.dims;
+                    desc.dtype = tsh.dtype;
+                    out_meta.tensors.push_back(std::move(desc));
+                }
+            }
+            return true;
+        };
+        if (!oom::compile_oom_to_ir_ex(oom_source, cfg_, weight_shapes_, ir, copts, &err)) {
             last_error_ = "init_from_memory .oom compile failed: " + err;
             std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
             return false;

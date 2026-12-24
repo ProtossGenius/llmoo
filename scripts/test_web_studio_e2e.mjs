@@ -490,6 +490,11 @@ async function main() {
         vimDefault: st.vimEnabled,
         validateInRunBar: Boolean(document.querySelector('#run-bar #btn-validate-dataset')),
         validateInGameDetail: Boolean(document.querySelector('#game-level-detail #btn-validate-dataset')),
+        presetSelectGone: document.getElementById('preset-select') === null,
+        btnLoadPresetGone: document.getElementById('btn-load-preset') === null,
+        saveFormatInRunBar: Boolean(document.querySelector('#run-bar #save-format-select')),
+        runControlBtnIds: Array.from(document.querySelectorAll('#run-bar .run-controls button')).map((b) => b.id),
+        exportBtnText: document.getElementById('btn-export')?.textContent?.trim(),
         levelCount: window.LLMOO_CURRICULUM?.length || 0,
         lv1EnTitle: document.querySelector('#game-level-detail .lvl-title')?.textContent?.trim(),
         originalArchCount: (st.originalArchKeys || []).length,
@@ -508,8 +513,20 @@ async function main() {
         t0Snap.activePathDefault === 'levels/lv1_perceptron.oom',
       '#sidebar-tab-game must be left of #sidebar-tab-vfs and active by default loading active level: ' + JSON.stringify(t0Snap)
     );
-    assert(t0Snap.lang === 'en' && t0Snap.htmlLang === 'en' && t0Snap.compileText.includes('Compile') && t0Snap.formatText === 'Format' && t0Snap.lv1EnTitle === 'Linear Classifier',
+    assert(t0Snap.lang === 'en' && t0Snap.htmlLang === 'en' && t0Snap.compileText.includes('Compile & Load') && t0Snap.exportBtnText.includes('Export Model') && t0Snap.formatText === 'Format' && t0Snap.lv1EnTitle === 'Linear Classifier',
       '?lang=en initial English UI & curriculum boot failed: ' + JSON.stringify(t0Snap));
+    assert(
+      t0Snap.presetSelectGone &&
+        t0Snap.btnLoadPresetGone &&
+        !t0Snap.saveFormatInRunBar &&
+        JSON.stringify(t0Snap.runControlBtnIds) === JSON.stringify(['btn-compile', 'btn-train', 'btn-export']),
+      'Simplified 3-button #run-bar assertion failed: ' + JSON.stringify({
+        presetSelectGone: t0Snap.presetSelectGone,
+        btnLoadPresetGone: t0Snap.btnLoadPresetGone,
+        saveFormatInRunBar: t0Snap.saveFormatInRunBar,
+        runControlBtnIds: t0Snap.runControlBtnIds,
+      })
+    );
     assert(t0Snap.t0Painted && t0Snap.hasReadme && t0Snap.hasReadmeZh && t0Snap.hasOomAgent && t0Snap.hasEditorJson && t0Snap.hasCm6 && t0Snap.hasTemml,
       'Instant t=0 VFS, editor.json, CodeMirror 6 & Temml paint failed: ' + JSON.stringify(t0Snap));
     assert(t0Snap.githubHref === 'https://github.com/ProtossGenius/llmoo' && t0Snap.githubTarget === '_blank' && t0Snap.githubHasSvg,
@@ -601,17 +618,20 @@ async function main() {
       lang: window.__llmooStudio.getState().lang,
       search: window.location.search,
       compileText: document.getElementById('btn-compile')?.textContent?.trim(),
+      exportText: document.getElementById('btn-export')?.textContent?.trim(),
       formatText: document.getElementById('btn-format-oom')?.textContent?.trim(),
       backendWgpuOptZh: document.querySelector('#backend-select option[value="wgpu"]')?.textContent?.trim(),
     })`);
     assert(afterLangToggle.sentinel === 777 && afterLangToggle.lang === 'zh' &&
-      afterLangToggle.search.includes('lang=zh') && afterLangToggle.compileText.includes('编译') &&
+      afterLangToggle.search.includes('lang=zh') && afterLangToggle.compileText.includes('编译加载') &&
+      afterLangToggle.exportText.includes('导出模型') &&
       afterLangToggle.formatText === '格式化' && afterLangToggle.backendWgpuOptZh === 'WebGPU (默认)',
       'Live #btn-lang-toggle EN -> ZH switch failed: ' + JSON.stringify(afterLangToggle));
     await cdp.evalJs(`window.__llmooStudio.setSidebarTab('vfs')`);
 
     const bootRes = await cdp.evalJs('window.__llmooStudio.readyPromise');
-    console.log('[e2e] 1. ?lang=en boot + ALL 11 EN MathML + live ?lang=zh toggle + ?v=<sha256_8> + WebGPU Boot PASS:', JSON.stringify(bootRes));
+    await cdp.evalJs('window.__llmooStudio.assetsSyncPromise()');
+    console.log('[e2e] 1. ?lang=en boot + simplified 3-button #run-bar + ALL 11 EN MathML + live ?lang=zh toggle + ?v=<sha256_8> + WebGPU Boot PASS:', JSON.stringify(bootRes));
     assert(bootRes && bootRes.ok && bootRes.wgpuReady === true, 'WebGPU boot failed: ' + JSON.stringify(bootRes));
 
     // Verify Global Progress Bar captured streaming WASM & asset phases
@@ -1665,16 +1685,53 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
     const predRes = await cdp.evalJs(`window.__llmooStudio.getState().lastComputeResult`);
     assert(predRes.predicted_class === sample0, `Expected digit ${sample0}, got ${predRes.predicted_class}`);
 
-    await cdp.evalJs(`document.getElementById('save-format-select').value = 'gguf'; document.getElementById('btn-export').click();`);
-    await waitForCondition(cdp, `window.__llmooStudio.getState().lastExport?.requestedFormat === 'gguf'`, 15000, 'gguf export');
+    // Format-only #export-model-modal (read-only #export-modal-arch, NO architecture <select>, GGUF & Safetensors export)
+    await cdp.evalJs(`document.getElementById('btn-export').click()`);
+    await waitForCondition(cdp, `window.__llmooStudio.getState().exportModelModalVisible === true`, 5000, 'export modal opens');
+    const expModalSnap = await cdp.evalJs(`(() => {
+      const modal = document.getElementById('export-model-modal');
+      const selects = modal ? Array.from(modal.querySelectorAll('select')).map((s) => s.id) : [];
+      return {
+        visible: window.__llmooStudio.getState().exportModelModalVisible,
+        archText: document.getElementById('export-modal-arch')?.textContent?.trim() || '',
+        selectIds: selects,
+        formatVal: document.getElementById('save-format-select')?.value || '',
+      };
+    })()`);
+    assert(
+      expModalSnap.visible &&
+        expModalSnap.archText.includes('mnist_mlp') &&
+        JSON.stringify(expModalSnap.selectIds) === JSON.stringify(['save-format-select']) &&
+        expModalSnap.formatVal === 'gguf',
+      'Format-only #export-model-modal validation failed: ' + JSON.stringify(expModalSnap)
+    );
+    // Test Escape closes modal cleanly, then reopen and export GGUF
+    await sendKey('Escape', 'Escape', '', 27);
+    await waitForCondition(cdp, `!window.__llmooStudio.getState().exportModelModalVisible`, 3000, 'export modal closes on Escape');
+    await cdp.evalJs(`document.getElementById('btn-export').click()`);
+    await waitForCondition(cdp, `window.__llmooStudio.getState().exportModelModalVisible === true`, 3000, 'export modal reopens');
+    await cdp.evalJs(`document.getElementById('save-format-select').value = 'gguf'; document.getElementById('btn-export-modal-ok').click();`);
+    await waitForCondition(
+      cdp,
+      `!window.__llmooStudio.getState().exportModelModalVisible && window.__llmooStudio.getState().lastExport?.requestedFormat === 'gguf'`,
+      15000,
+      'gguf export via modal'
+    );
     const expGguf = await cdp.evalJs(`window.__llmooStudio.getState().lastExport`);
     assert(expGguf.ok && expGguf.size > 100000 && expGguf.magicHex.startsWith('47 47 55 46'), 'GGUF export invalid: ' + JSON.stringify(expGguf));
 
-    await cdp.evalJs(`document.getElementById('save-format-select').value = 'safetensors'; document.getElementById('btn-export').click();`);
-    await waitForCondition(cdp, `window.__llmooStudio.getState().lastExport?.requestedFormat === 'safetensors'`, 15000, 'safetensors export');
+    await cdp.evalJs(`document.getElementById('btn-export').click()`);
+    await waitForCondition(cdp, `window.__llmooStudio.getState().exportModelModalVisible === true`, 3000, 'export modal opens for safetensors');
+    await cdp.evalJs(`document.getElementById('save-format-select').value = 'safetensors'; document.getElementById('btn-export-modal-ok').click();`);
+    await waitForCondition(
+      cdp,
+      `!window.__llmooStudio.getState().exportModelModalVisible && window.__llmooStudio.getState().lastExport?.requestedFormat === 'safetensors'`,
+      15000,
+      'safetensors export via modal'
+    );
     const expSt = await cdp.evalJs(`window.__llmooStudio.getState().lastExport`);
     assert(expSt.ok && expSt.size > 100000, 'Safetensors export invalid: ' + JSON.stringify(expSt));
-    console.log(`[e2e] 6. Mid-training Modal + MNIST Compute + Export (GGUF=${expGguf.size}B, ST=${expSt.size}B) PASS`);
+    console.log(`[e2e] 6. Mid-training Modal + MNIST Compute + Format-Only Export Modal (GGUF=${expGguf.size}B, ST=${expSt.size}B) PASS`);
 
     // =========================================================================
     // 7. Multi-Backend Runtime Switch (WebGPU Default <-> CPU WASM)
@@ -3094,6 +3151,311 @@ fn tune_local(s: ComputeSchedule, a: Arch) {
     });
     await sleep(60);
     console.log('[e2e] 9h. Dual-choice download modal (Local + Web Memory w/ ephemeral warning, 0 overflow @ 1440/390/375) + Desktop & Android local download + Android web-memory download & reload disappearance PASS');
+
+    // =========================================================================
+    // 9i. One-Click 「⚙ 编译加载」 + Zero False E056 on Untouched arch/*.oom + E056 on Mutated fn arch
+    //     + Stale v2 localStorage Arch Snapshot Expiry + Resilient Fetch Retry & Non-Fatal Binary Preload
+    //     + HF Mirror Fallback + Desktop 1440x900 Screenshot of Simplified Run Bar + Export Modal
+    // =========================================================================
+    await cdp.evalJs('window.__llmooStudio.assetsSyncPromise()');
+
+    // 9i-1. One-click `#btn-compile` (`编译加载`) on @use weight models (`arch/llama2c.oom`, `arch/whisper.oom`)
+    //       AND trainable script (`arch/mnist_mlp.oom`) compiles & loads `state.activeModel` in ONE click!
+    await cdp.evalJs(`window.__llmooStudio.setSidebarTab('vfs'); window.__llmooStudio.openFile('arch/llama2c.oom');`);
+    await sleep(60);
+    await cdp.evalJs(`document.getElementById('btn-compile').click()`);
+    await waitForCondition(
+      cdp,
+      `window.__llmooStudio.getState().activeModel?.arch === 'llama2c' && window.__llmooStudio.getState().activeModel?.modelPath === 'models/llama2c/stories260K.bin'`,
+      15000,
+      'one-click compile+load arch/llama2c.oom'
+    );
+    const compileLoadLlama = await cdp.evalJs(`({
+      activePath: window.__llmooStudio.getState().activePath,
+      activeModel: window.__llmooStudio.getState().activeModel,
+      irTextLen: (document.getElementById('output-ir')?.textContent || '').length,
+      useConflictVisible: window.__llmooStudio.getState().useConflictVisible,
+    })`);
+    assert(
+      compileLoadLlama.activePath === 'arch/llama2c.oom' &&
+        compileLoadLlama.activeModel.arch === 'llama2c' &&
+        compileLoadLlama.irTextLen > 100 &&
+        !compileLoadLlama.useConflictVisible,
+      'One-click compile+load on arch/llama2c.oom failed: ' + JSON.stringify(compileLoadLlama)
+    );
+
+    await cdp.evalJs(`window.__llmooStudio.openFile('arch/whisper.oom');`);
+    await sleep(60);
+    await cdp.evalJs(`document.getElementById('btn-compile').click()`);
+    await waitForCondition(
+      cdp,
+      `window.__llmooStudio.getState().activeModel?.arch === 'whisper' && window.__llmooStudio.getState().activeModel?.modelPath === 'models/levels/tiny_whisper.safetensors'`,
+      15000,
+      'one-click compile+load arch/whisper.oom'
+    );
+
+    await cdp.evalJs(`window.__llmooStudio.openFile('arch/mnist_mlp.oom');`);
+    await sleep(60);
+    await cdp.evalJs(`document.getElementById('btn-compile').click()`);
+    await waitForCondition(
+      cdp,
+      `window.__llmooStudio.getState().activeModel?.arch === 'mnist_mlp'`,
+      15000,
+      'one-click compile+load arch/mnist_mlp.oom'
+    );
+
+    // Open `#export-model-modal` on 1440x900 desktop & capture verification screenshot when LLMOO_SHOT_DIR is set!
+    await cdp.evalJs(`document.getElementById('btn-export').click()`);
+    await waitForCondition(cdp, `window.__llmooStudio.getState().exportModelModalVisible === true`, 5000, 'export modal visible for screenshot');
+    await sleep(120);
+    const runbarModalShotCheck = await cdp.evalJs(`(() => {
+      const modal = document.getElementById('export-model-modal');
+      return {
+        presetGone: document.getElementById('preset-select') === null,
+        loadPresetGone: document.getElementById('btn-load-preset') === null,
+        saveFmtInRunBar: Boolean(document.querySelector('#run-bar #save-format-select')),
+        runBtns: Array.from(document.querySelectorAll('#run-bar .run-controls button')).map((b) => ({ id: b.id, txt: b.textContent.trim() })),
+        modalSelectIds: modal ? Array.from(modal.querySelectorAll('select')).map((s) => s.id) : [],
+        modalArch: document.getElementById('export-modal-arch')?.textContent?.trim() || '',
+      };
+    })()`);
+    assert(
+      runbarModalShotCheck.presetGone &&
+        runbarModalShotCheck.loadPresetGone &&
+        !runbarModalShotCheck.saveFmtInRunBar &&
+        runbarModalShotCheck.runBtns.length === 3 &&
+        runbarModalShotCheck.runBtns[0].txt.includes('编译加载') &&
+        JSON.stringify(runbarModalShotCheck.modalSelectIds) === JSON.stringify(['save-format-select']) &&
+        runbarModalShotCheck.modalArch.includes('mnist_mlp'),
+      'Simplified run bar + export modal check failed: ' + JSON.stringify(runbarModalShotCheck)
+    );
+    if (SHOT_DIR) {
+      await cdp.screenshot(path.join(SHOT_DIR, 'shot_v9_runbar_export_modal.png'));
+    }
+    await cdp.evalJs(`document.getElementById('btn-export-modal-cancel').click()`);
+    await waitForCondition(cdp, `!window.__llmooStudio.getState().exportModelModalVisible`, 3000, 'export modal closed via cancel');
+
+    // 9i-2. Untouched built-in `arch/llama2c.oom` pointing to a DIFFERENT-SIZED @use model (2 layers, dim=32):
+    //       auto-syncs fn arch with 0 false E056 AND loads in one click; while manually mutated fn arch STILL triggers E056 + Apply Latest!
+    const archVariantSyncRes = await cdp.evalJs(`(async () => {
+      // Build a real, valid 2-layer tiny llama2.c binary (dim=32, hidden_dim=64, n_layers=2, n_heads=4, n_kv_heads=2, vocab_size=64, seq_len=32)
+      const dim = 32, hidden = 64, nLayers = 2, nHeads = 4, nKvHeads = 2, vocab = 64, seqLen = 32;
+      const headSize = dim / nHeads;
+      const kvDim = nKvHeads * headSize;
+      const nFloats =
+        vocab * dim +
+        nLayers * dim +
+        nLayers * dim * dim +
+        nLayers * dim * kvDim +
+        nLayers * dim * kvDim +
+        nLayers * dim * dim +
+        nLayers * dim +
+        nLayers * dim * hidden +
+        nLayers * hidden * dim +
+        nLayers * dim * hidden +
+        dim +
+        (seqLen * headSize) / 2 +
+        (seqLen * headSize) / 2;
+      const buf = new ArrayBuffer(28 + nFloats * 4);
+      const dv = new DataView(buf);
+      dv.setInt32(0, dim, true);
+      dv.setInt32(4, hidden, true);
+      dv.setInt32(8, nLayers, true);
+      dv.setInt32(12, nHeads, true);
+      dv.setInt32(16, nKvHeads, true);
+      dv.setInt32(20, vocab, true);
+      dv.setInt32(24, seqLen, true);
+      const f32 = new Float32Array(buf, 28);
+      for (let i = 0; i < f32.length; i++) f32[i] = ((i % 17) - 8) * 0.005;
+      const miniBytes = new Uint8Array(buf);
+      const miniFile = new File([miniBytes], 'mini2layer.bin', { type: 'application/octet-stream' });
+
+      // Open built-in arch/llama2c.oom (restore original first to ensure untouched fn arch!)
+      window.__llmooStudio.openFile('arch/llama2c.oom');
+      await window.__llmooStudio.restoreActiveArchOriginal();
+      await window.__llmooStudio.mapLocalFile(miniFile, 'models/llama2c/mini2layer.bin');
+      const origSrc = window.__llmooStudio.getEditorSource();
+      // Point @use to the 2-layer model while leaving fn arch untouched (still n_layer=5 from ORIGINAL_ARCH_CONTENT)
+      const switchedUseSrc = origSrc.replace('@use("models/llama2c/stories260K.bin")', '@use("models/llama2c/mini2layer.bin")');
+      window.__llmooStudio.setEditorSource(switchedUseSrc);
+
+      const compAuto = await window.__llmooStudio.compileCurrent();
+      const afterAutoSrc = window.__llmooStudio.getEditorSource();
+      const afterAutoModel = window.__llmooStudio.getState().activeModel;
+      const autoConflictVis = window.__llmooStudio.getState().useConflictVisible;
+
+      // Now MANUALLY mutate fn arch away from ORIGINAL_ARCH_CONTENT (n_layer=2 -> n_layer=77) -> MUST trigger E056!
+      const mutatedSrc = afterAutoSrc.replace('cfg.int("n_layer", 2)', 'cfg.int("n_layer", 77)');
+      window.__llmooStudio.setEditorSource(mutatedSrc);
+      const compMut = await window.__llmooStudio.compileCurrent();
+      const mutConflictVis = window.__llmooStudio.getState().useConflictVisible;
+
+      // Click #btn-apply-use-conflict -> resolves E056 AND loads the 2-layer model in one click!
+      document.getElementById('btn-apply-use-conflict').click();
+      return {
+        compAutoOk: Boolean(compAuto && compAuto.ok),
+        autoConflictVis,
+        afterAutoHasNLayer2: afterAutoSrc.includes('cfg.int("n_layer", 2)') && afterAutoSrc.includes('cfg.int("n_embd", 32)'),
+        afterAutoModelPath: afterAutoModel ? afterAutoModel.modelPath : '',
+        compMutOk: Boolean(compMut && compMut.ok),
+        compMutStatus: compMut && compMut.use_sync ? compMut.use_sync.status : '',
+        mutConflictVis,
+      };
+    })()`);
+    assert(
+      archVariantSyncRes.compAutoOk &&
+        !archVariantSyncRes.autoConflictVis &&
+        archVariantSyncRes.afterAutoHasNLayer2 &&
+        archVariantSyncRes.afterAutoModelPath === 'models/llama2c/mini2layer.bin' &&
+        !archVariantSyncRes.compMutOk &&
+        archVariantSyncRes.compMutStatus === 'conflict' &&
+        archVariantSyncRes.mutConflictVis,
+      'Untouched arch auto-sync vs mutated fn arch E056 guard failed: ' + JSON.stringify(archVariantSyncRes)
+    );
+    await waitForCondition(
+      cdp,
+      `!window.__llmooStudio.getState().useConflictVisible && window.__llmooStudio.getState().lastCompileResult?.ok === true && window.__llmooStudio.getState().activeModel?.modelPath === 'models/llama2c/mini2layer.bin'`,
+      10000,
+      'btn-apply-use-conflict resolves E056 and loads mini2layer.bin'
+    );
+    await cdp.evalJs(`(async () => {
+      await window.__llmooStudio.tryDeleteFile('models/llama2c/mini2layer.bin');
+      await window.__llmooStudio.restoreActiveArchOriginal();
+    })()`);
+
+    // 9i-3. Resilient fetch retry (`fetchAssetGuarded` retries transient network errors) +
+    //       Non-fatal optional binary preload failure + lazy on-demand recovery + HF mirror fallback!
+    const resilientNetRes = await cdp.evalJs(`(async () => {
+      const origFetch = window.fetch;
+      let retryCalls = 0;
+      const seenCaches = [];
+      try {
+        window.fetch = function(url, opts) {
+          if (String(url).includes('lv1_linear_blobs.csv')) {
+            retryCalls++;
+            seenCaches.push(opts && opts.cache);
+            if (retryCalls <= 2) {
+              return Promise.reject(new TypeError('network error'));
+            }
+          }
+          return origFetch.call(this, url, opts);
+        };
+        const fetched = await window.__llmooStudio.fetchAssetGuarded('./assets/levels/lv1_linear_blobs.csv', false);
+
+        // Now simulate an optional binary asset failing all 3 attempts during syncAllVfsAssetsToWorker
+        await window.__llmooStudio.tryDeleteFile('data/levels/hello_sample.wav');
+        let wavFailCalls = 0;
+        window.fetch = function(url, opts) {
+          if (String(url).includes('hello_sample.wav')) {
+            wavFailCalls++;
+            return Promise.reject(new TypeError('Failed to fetch'));
+          }
+          return origFetch.call(this, url, opts);
+        };
+        const syncRes = await window.__llmooStudio.syncAllVfsAssetsToWorker(false, { skipTextSync: true });
+        const badgeAfterFail = document.getElementById('wgpu-badge-text')?.textContent || '';
+        const failedListBefore = window.__llmooStudio.getState().failedPreloadAssets;
+
+        // Restore fetch -> ensureVfsAssetLoaded lazily recovers the deferred asset!
+        window.fetch = origFetch;
+        const recovered = await window.__llmooStudio.ensureVfsAssetLoaded('data/levels/hello_sample.wav');
+        const failedListAfter = window.__llmooStudio.getState().failedPreloadAssets;
+
+        // Verify startModelDownload retries https://huggingface.co/... via https://hf-mirror.com/... on network error!
+        const dlUrls = [];
+        window.fetch = function(url, opts) {
+          const s = String(url);
+          if (s.startsWith('https://huggingface.co/')) {
+            dlUrls.push(s);
+            return Promise.reject(new TypeError('network error'));
+          }
+          if (s.startsWith('https://hf-mirror.com/')) {
+            dlUrls.push(s);
+            const ggufBytes = new Uint8Array([
+              0x47, 0x47, 0x55, 0x46, 0x03, 0x00, 0x00, 0x00,
+              0, 0, 0, 0, 0, 0, 0, 0,
+              0, 0, 0, 0, 0, 0, 0, 0,
+              0, 0, 0, 0, 0, 0, 0, 0,
+            ]);
+            return Promise.resolve(new Response(ggufBytes, {
+              status: 200,
+              headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': '32' },
+            }));
+          }
+          return origFetch.call(this, url, opts);
+        };
+        const mirrorRes = await window.__llmooStudio.startModelDownload({
+          oomPath: 'arch/qwen3.oom',
+          usePath: 'models/qwen3/qwen3_mirror_test.gguf',
+          displayName: 'Qwen3 Mirror Test',
+          approxSize: '32 B',
+          downloadUrl: 'https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf',
+          syncUseOnComplete: false,
+        });
+        await window.__llmooStudio.tryDeleteFile('models/qwen3/qwen3_mirror_test.gguf');
+
+        return {
+          retryCalls,
+          seenCaches,
+          csvLen: fetched && fetched.text ? fetched.text.length : 0,
+          wavFailCalls,
+          syncOk: Boolean(syncRes && syncRes.ok),
+          badgeHasFatalInitErr: badgeAfterFail.includes('初始化失败'),
+          failedListBefore,
+          recovered,
+          failedListAfter,
+          dlUrls,
+          mirrorOk: Boolean(mirrorRes && mirrorRes.ok && mirrorRes.size === 32),
+        };
+      } finally {
+        window.fetch = origFetch;
+      }
+    })()`);
+    assert(
+      resilientNetRes.retryCalls === 3 &&
+        resilientNetRes.seenCaches[0] === 'default' &&
+        resilientNetRes.csvLen > 50 &&
+        resilientNetRes.wavFailCalls === 3 &&
+        resilientNetRes.syncOk &&
+        !resilientNetRes.badgeHasFatalInitErr &&
+        resilientNetRes.failedListBefore.includes('data/levels/hello_sample.wav') &&
+        resilientNetRes.recovered === true &&
+        !resilientNetRes.failedListAfter.includes('data/levels/hello_sample.wav') &&
+        resilientNetRes.dlUrls.length === 2 &&
+        resilientNetRes.dlUrls[0].startsWith('https://huggingface.co/') &&
+        resilientNetRes.dlUrls[1].startsWith('https://hf-mirror.com/') &&
+        resilientNetRes.mirrorOk,
+      'Resilient retry / non-fatal preload / HF mirror fallback failed: ' + JSON.stringify(resilientNetRes)
+    );
+
+    // 9i-4. Stale v2 localStorage arch snapshot expiration (`llmoo_studio_arch_code_v2:` with mismatched origHash)
+    await cdp.evalJs(`(() => {
+      localStorage.setItem(
+        'llmoo_studio_arch_code_v2:arch/qwen3.oom',
+        JSON.stringify({ origHash: 'stale:0', text: '// STALE_PRE_FIX_SNAPSHOT' })
+      );
+    })()`);
+    await cdp.send('Page.reload', { ignoreCache: false });
+    await waitForCondition(cdp, 'window.__llmooStudio && window.__llmooStudio.getState().t0Painted', 10000, 't0Painted after stale snapshot reload');
+    await cdp.evalJs('window.__llmooStudio.readyPromise');
+    await cdp.evalJs('window.__llmooStudio.assetsSyncPromise()');
+    const staleExpiryRes = await cdp.evalJs(`(() => {
+      window.__llmooStudio.openFile('arch/qwen3.oom');
+      return {
+        src: window.__llmooStudio.getEditorSource(),
+        storedRaw: localStorage.getItem('llmoo_studio_arch_code_v2:arch/qwen3.oom'),
+      };
+    })()`);
+    assert(
+      !staleExpiryRes.src.includes('STALE_PRE_FIX_SNAPSHOT') &&
+        staleExpiryRes.src.includes('@arch("qwen3")') &&
+        staleExpiryRes.storedRaw === null,
+      'Stale v2 localStorage arch snapshot did not auto-expire: ' + JSON.stringify({
+        hasStale: staleExpiryRes.src.includes('STALE_PRE_FIX_SNAPSHOT'),
+        storedRaw: staleExpiryRes.storedRaw,
+      })
+    );
+    console.log('[e2e] 9i. One-click 「⚙ 编译加载」 + Zero False E056 Auto-Sync / Mutated E056 Guard + Resilient Retry / Non-Fatal Preload / HF Mirror Fallback + Stale v2 Snapshot Expiry PASS');
 
     assert(externalRequests.length === 0, 'Forbidden external network requests detected: ' + JSON.stringify(externalRequests));
     assert(pageErrors.length === 0, 'Uncaught page errors: ' + JSON.stringify(pageErrors));

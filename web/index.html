@@ -235,34 +235,17 @@
             </div>
 
             <div class="run-controls">
-              <button id="btn-compile" class="btn btn-primary" title="编译当前 .oom 脚本（自动展开 @use）">
-                <span>⚙ 编译</span>
+              <button id="btn-compile" class="btn btn-primary" title="编译当前 .oom 脚本并自动加载或初始化模型（同步 @use）">
+                <span>⚙ 编译加载</span>
               </button>
 
               <button id="btn-train" class="btn btn-train" title="使用当前 .oom 中的 fn train 在 WebGPU 上训练">
                 <span>▶ 训练</span>
               </button>
 
-              <div class="control-group">
-                <select id="preset-select" class="select-ctrl" aria-label="模型预设与权重选择">
-                  <option value="init_current">初始化当前 .oom</option>
-                  <option value="load_llama2c">加载 stories260K.bin (llama2.c)</option>
-                  <option value="load_tts">加载 tiny_codec_tts (语音合成)</option>
-                  <option value="load_whisper">加载 tiny_whisper (语音识别)</option>
-                  <option value="load_dit">加载 tiny_dit_art (文生图 DiT)</option>
-                </select>
-                <button id="btn-load-preset" class="btn btn-secondary" title="初始化空模型或从 VFS 加载权重">运行/加载</button>
-              </div>
-
-              <div class="control-group">
-                <select id="save-format-select" class="select-ctrl select-compact" aria-label="模型导出格式">
-                  <option value="gguf">gguf</option>
-                  <option value="safetensors">safetensors</option>
-                  <option value="llama2c">llama2c</option>
-                  <option value="llmoo">llmoo</option>
-                </select>
-                <button id="btn-export" class="btn btn-secondary" title="将当前模型权重导出并下载">⬇ 导出模型</button>
-              </div>
+              <button id="btn-export" class="btn btn-secondary" title="选择格式并将当前模型权重导出下载">
+                <span>⬇ 导出模型</span>
+              </button>
             </div>
           </div>
         </header>
@@ -663,6 +646,36 @@
       <div class="modal-actions">
         <button id="btn-copy-formula-latex" class="btn btn-accent-soft" type="button">📋 复制 LaTeX</button>
         <button id="btn-close-formula-modal" class="btn btn-secondary" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Export Model Format-Only Modal (Architecture is Read-Only from Active Model) -->
+  <div id="export-model-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="export-model-modal-title">
+    <div class="modal-dialog model-modal-dialog export-modal-dialog">
+      <div class="modal-header">
+        <span class="modal-info-icon">⬇</span>
+        <h3 id="export-model-modal-title">导出模型权重</h3>
+      </div>
+      <div class="model-modal-meta">
+        <div class="model-meta-row">
+          <span id="export-modal-arch-label" class="model-meta-key">当前模型架构</span>
+          <code id="export-modal-arch" class="model-meta-val">—</code>
+        </div>
+      </div>
+      <div class="model-preset-wrap">
+        <label id="export-modal-format-label" class="modal-field-label" for="save-format-select">选择导出格式</label>
+        <select id="save-format-select" class="select-ctrl model-preset-select" aria-label="模型导出格式">
+          <option value="gguf">GGUF (.gguf)</option>
+          <option value="safetensors">Safetensors (.safetensors)</option>
+          <option value="llama2c">llama2.c (.bin)</option>
+          <option value="llmoo">llmoo Native (.llmoo)</option>
+        </select>
+      </div>
+      <p id="export-modal-note" class="export-modal-note">模型架构已由当前编译/加载的模型决定，仅需选择导出文件格式。</p>
+      <div class="modal-actions">
+        <button id="btn-export-modal-cancel" class="btn btn-secondary" type="button">取消</button>
+        <button id="btn-export-modal-ok" class="btn btn-primary" type="button">⬇ 确认导出</button>
       </div>
     </div>
   </div>
