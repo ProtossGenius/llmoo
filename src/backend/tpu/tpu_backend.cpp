@@ -3193,9 +3193,13 @@ public:
         SsaVal probs = mb.concatenate(prob_cols, 1);
         SsaVal idxs  = mb.concatenate(idx_cols, 1);
         if (node.attr.norm_topk) {
-            SsaVal sm = mb.reduce(probs, mb.const_f32(0.0f), "stablehlo.add", {1});
-            SsaVal safe_sm = mb.binary("stablehlo.maximum", sm, mb.const_f32(1e-20f, {R}));
-            probs = mb.binary("stablehlo.divide", probs, mb.broadcast_in_dim(safe_sm, {R, K}, {0}));
+            SsaVal sm      = mb.reduce(probs, mb.const_f32(0.0f), "stablehlo.add", {1});
+            SsaVal sm_rk   = mb.broadcast_in_dim(sm, {R, K}, {0});
+            SsaVal pos     = mb.compare("GT", sm_rk, mb.const_f32(1e-20f, {R, K}), "FLOAT");
+            SsaVal safe_sm = mb.binary("stablehlo.maximum", sm_rk, mb.const_f32(1e-20f, {R, K}));
+            SsaVal normed  = mb.binary("stablehlo.divide", probs, safe_sm);
+            SsaVal unif    = mb.const_f32(1.0f / static_cast<float>(K), {R, K});
+            probs          = mb.select(pos, normed, unif);
         }
         if (node.attr.routed_scale != 1.0f && node.attr.routed_scale != 0.0f) {
             probs = mb.binary("stablehlo.multiply", probs, mb.const_f32(node.attr.routed_scale, {R, K}));
@@ -3219,13 +3223,39 @@ public:
                                 find_wmeta(node.cache_refs[0]) && find_wmeta(node.cache_refs[1]));
         SsaVal g_all, u_all, d_all;
         int64_t ff = 0;
+        bool gate_gguf = true, up_gguf = true, down_gguf = true;
         if (packed_3d) {
             const auto* gw = find_wmeta(node.weight);
+            const auto* uw = find_wmeta(node.cache_refs[0]);
+            const auto* dw = find_wmeta(node.cache_refs[1]);
+            auto resolve_gate_layout = [&](const std::vector<int64_t>& dims, int64_t& out_e, int64_t& out_ff, bool& out_gguf) {
+                if (dims.size() != 3) return;
+                const int64_t d0 = dims[0], d1 = dims[1], d2 = dims[2];
+                const int64_t ae = node.attr.n_experts;
+                const bool match_gguf = (d0 == D) && (ae <= 0 || d2 == ae);
+                const bool match_lead = (d1 == D) && (ae <= 0 || d0 == ae);
+                if (match_gguf && (!match_lead || (d2 == ae && d1 != D) || (ae <= 0 && d1 != D))) {
+                    out_e = d2; out_ff = d1; out_gguf = true;
+                } else if (match_lead) {
+                    out_e = d0; out_ff = d2; out_gguf = false;
+                } else {
+                    out_e = d2; out_ff = d1; out_gguf = true;
+                }
+            };
             if (gw->logical_dims.size() >= 3) {
-                E  = gw->logical_dims[2];
-                ff = gw->logical_dims[1];
+                resolve_gate_layout(gw->logical_dims, E, ff, gate_gguf);
             } else {
                 ff = gw->rows / std::max<int64_t>(1, E);
+            }
+            if (uw && uw->logical_dims.size() >= 3) {
+                int64_t te = E, tff = ff;
+                resolve_gate_layout(uw->logical_dims, te, tff, up_gguf);
+            }
+            if (dw && dw->logical_dims.size() >= 3) {
+                const auto& dd = dw->logical_dims;
+                if (dd[0] == ff && dd[1] == D && dd[2] == E) down_gguf = true;
+                else if (dd[0] == E && dd[1] == ff && dd[2] == D) down_gguf = false;
+                else down_gguf = (dd[2] == E);
             }
             g_all = get_weight_f32(node.weight);
             u_all = get_weight_f32(node.cache_refs[0]);
@@ -3240,12 +3270,21 @@ public:
 
             SsaVal wg, wu, wd;
             if (packed_3d) {
-                wg = mb.slice(mb.reshape(g_all, {E, ff, D}), {e, 0, 0}, {e + 1, ff, D});
-                wg = mb.reshape(wg, {ff, D});
-                wu = mb.slice(mb.reshape(u_all, {E, ff, D}), {e, 0, 0}, {e + 1, ff, D});
-                wu = mb.reshape(wu, {ff, D});
-                wd = mb.slice(mb.reshape(d_all, {E, D, ff}), {e, 0, 0}, {e + 1, D, ff});
-                wd = mb.reshape(wd, {D, ff});
+                if (gate_gguf) {
+                    wg = mb.reshape(mb.slice(mb.reshape(g_all, {E, ff, D}), {e, 0, 0}, {e + 1, ff, D}), {ff, D});
+                } else {
+                    wg = mb.reshape(mb.slice(mb.reshape(g_all, {ff, D, E}), {0, 0, e}, {ff, D, e + 1}), {ff, D});
+                }
+                if (up_gguf) {
+                    wu = mb.reshape(mb.slice(mb.reshape(u_all, {E, ff, D}), {e, 0, 0}, {e + 1, ff, D}), {ff, D});
+                } else {
+                    wu = mb.reshape(mb.slice(mb.reshape(u_all, {ff, D, E}), {0, 0, e}, {ff, D, e + 1}), {ff, D});
+                }
+                if (down_gguf) {
+                    wd = mb.reshape(mb.slice(mb.reshape(d_all, {E, D, ff}), {e, 0, 0}, {e + 1, D, ff}), {D, ff});
+                } else {
+                    wd = mb.reshape(mb.slice(mb.reshape(d_all, {D, ff, E}), {0, 0, e}, {D, ff, e + 1}), {D, ff});
+                }
             } else {
                 std::string ep = node.weight + ".experts." + std::to_string(e) + ".";
                 if (!find_wmeta(ep + "gate_proj.weight") || !find_wmeta(ep + "down_proj.weight")) continue;
@@ -5208,7 +5247,7 @@ bool TpuBackend::save_gguf(const char* gguf_path, const ModelConfig& cfg) const 
 #ifdef LLMOO_HAS_SERVING_SCHEDULE
 bool TpuBackend::execute_ragged_paged(const CompiledIR&          compiled,
                                       const RaggedBatchEnvelope& env,
-                                      PagedKvPool&               /*pool*/,
+                                      PagedKvPool&               pool,
                                       std::vector<float>&        out_seq_last_logits) {
     if (!pjrt_ready_ || env.cu_seqlens.size() < 2) return false;
     const size_t B = env.cu_seqlens.size() - 1;
@@ -5218,46 +5257,144 @@ bool TpuBackend::execute_ragged_paged(const CompiledIR&          compiled,
         const int32_t t0 = env.cu_seqlens[b];
         const int32_t t1 = env.cu_seqlens[b + 1];
         if (t1 <= t0) continue;
-        std::vector<int32_t> seq_toks(env.tokens_flat.begin() + t0, env.tokens_flat.begin() + t1);
-        const int n_past = (static_cast<size_t>(t0) < env.pos_ids.size()) ? env.pos_ids[static_cast<size_t>(t0)] : 0;
-        const int64_t seq_key = (b < env.page_tables.size() && !env.page_tables[b].empty())
-                                    ? static_cast<int64_t>(env.page_tables[b][0])
-                                    : static_cast<int64_t>(b);
+        const int n_past_start = (static_cast<size_t>(t0) < env.pos_ids.size())
+                                     ? env.pos_ids[static_cast<size_t>(t0)]
+                                     : 0;
+        const std::vector<int> empty_pt;
+        const auto& pt = (b < env.page_tables.size()) ? env.page_tables[b] : empty_pt;
+        const int32_t state_slot = (b < env.state_slots.size()) ? env.state_slots[b] : -1;
 
-        // Restore sequence HBM caches if previously snapshotted; otherwise clear for fresh sequence
-        auto sit = seq_cache_snapshots_.find(seq_key);
-        if (n_past == 0 || sit == seq_cache_snapshots_.end()) {
-            reset_caches();
-        } else {
-            for (auto& [cname, bank] : caches_) {
-                auto dit = sit->second.data.find(cname);
-                if (dit == sit->second.data.end()) continue;
-                for (size_t l = 0; l < bank.layer_bufs.size() && l < dit->second.size(); ++l) {
+        // 1. Hydrate TPU HBM caches directly from PagedKvPool physical pages & SlotState!
+        for (auto& [cname, bank] : caches_) {
+            const int C = bank.spec.length;
+            const int D = bank.spec.feature_dim;
+            const size_t n_elems = static_cast<size_t>(C) * static_cast<size_t>(D);
+
+            if (auto* pb = pool.find_paged_bank(cname)) {
+                const int ps = pb->page_size;
+                for (size_t l = 0; l < bank.layer_bufs.size() && l < pb->layers.size(); ++l) {
+                    std::vector<float> host_buf(n_elems, 0.0f);
+                    if (bank.spec.mode == CacheMode::Ring || pb->kind == VirtualCacheKind::PagedRing) {
+                        const int p_begin = std::max(0, n_past_start - C);
+                        for (int p = p_begin; p < n_past_start; ++p) {
+                            const int lp  = p / ps;
+                            const int off = p % ps;
+                            if (lp >= 0 && static_cast<size_t>(lp) < pt.size() && pt[static_cast<size_t>(lp)] >= 0) {
+                                const int phys = pt[static_cast<size_t>(lp)];
+                                const float* src = pb->layers[l].data() +
+                                                   (static_cast<size_t>(phys) * static_cast<size_t>(ps) + static_cast<size_t>(off)) * static_cast<size_t>(D);
+                                std::copy_n(src, D, host_buf.data() + static_cast<size_t>(p % C) * static_cast<size_t>(D));
+                            }
+                        }
+                        if (l < bank.filled.size()) bank.filled[l] = std::min(n_past_start, C);
+                    } else {
+                        const int p_end = std::min(n_past_start, C);
+                        for (int p = 0; p < p_end; ++p) {
+                            const int lp  = p / ps;
+                            const int off = p % ps;
+                            if (lp >= 0 && static_cast<size_t>(lp) < pt.size() && pt[static_cast<size_t>(lp)] >= 0) {
+                                const int phys = pt[static_cast<size_t>(lp)];
+                                const float* src = pb->layers[l].data() +
+                                                   (static_cast<size_t>(phys) * static_cast<size_t>(ps) + static_cast<size_t>(off)) * static_cast<size_t>(D);
+                                std::copy_n(src, D, host_buf.data() + static_cast<size_t>(p) * static_cast<size_t>(D));
+                            }
+                        }
+                        if (l < bank.filled.size()) bank.filled[l] = p_end;
+                    }
                     destroy_buffer(bank.layer_bufs[l]);
-                    bank.layer_bufs[l] = upload_buffer(dit->second[l].data(), PJRT_Buffer_Type_F32,
-                                                       {bank.spec.length, bank.spec.feature_dim});
+                    bank.layer_bufs[l] = upload_buffer(host_buf.data(), PJRT_Buffer_Type_F32, {C, D});
                 }
-                if (auto fit = sit->second.filled.find(cname); fit != sit->second.filled.end()) {
-                    bank.filled = fit->second;
+            } else if (auto* sb = pool.find_slot_bank(cname);
+                       sb && state_slot >= 0 && state_slot < sb->max_concurrent_seqs) {
+                const int slen = std::min(C, sb->state_len);
+                const size_t stride = static_cast<size_t>(sb->state_len) * static_cast<size_t>(D);
+                for (size_t l = 0; l < bank.layer_bufs.size() && l < sb->layers.size(); ++l) {
+                    std::vector<float> host_buf(n_elems, 0.0f);
+                    std::copy_n(sb->layers[l].data() + static_cast<size_t>(state_slot) * stride,
+                                static_cast<size_t>(slen) * static_cast<size_t>(D), host_buf.data());
+                    destroy_buffer(bank.layer_bufs[l]);
+                    bank.layer_bufs[l] = upload_buffer(host_buf.data(), PJRT_Buffer_Type_F32, {C, D});
+                    if (l < bank.filled.size()) bank.filled[l] = (n_past_start > 0) ? C : 0;
+                }
+            } else {
+                std::vector<float> zeros(n_elems, 0.0f);
+                for (size_t l = 0; l < bank.layer_bufs.size(); ++l) {
+                    destroy_buffer(bank.layer_bufs[l]);
+                    bank.layer_bufs[l] = upload_buffer(zeros.data(), PJRT_Buffer_Type_F32, {C, D});
+                    if (l < bank.filled.size()) bank.filled[l] = 0;
                 }
             }
         }
 
+        // 2. Execute tokens for sequence b (reusing cached L=1 PJRT_LoadedExecutable) and sync Ring pages per step
         std::vector<float> seq_logits;
-        if (!execute(compiled, seq_toks, n_past, seq_logits)) return false;
+        for (int32_t t = t0; t < t1; ++t) {
+            const int pos = (static_cast<size_t>(t) < env.pos_ids.size())
+                                ? env.pos_ids[static_cast<size_t>(t)]
+                                : (n_past_start + (t - t0));
+            if (!execute(compiled, {env.tokens_flat[static_cast<size_t>(t)]}, pos, seq_logits)) {
+                return false;
+            }
+            // Write Ring cache row for `pos` into PagedKvPool before later positions overwrite ring slot `pos % C`
+            for (const auto& [cname, bank] : caches_) {
+                if (bank.spec.mode != CacheMode::Ring) continue;
+                auto* pb = pool.find_paged_bank(cname);
+                if (!pb) continue;
+                const int C  = bank.spec.length;
+                const int D  = bank.spec.feature_dim;
+                const int ps = pb->page_size;
+                const int lp = pos / ps;
+                const int off = pos % ps;
+                if (lp < 0 || static_cast<size_t>(lp) >= pt.size() || pt[static_cast<size_t>(lp)] < 0) continue;
+                const int phys = pt[static_cast<size_t>(lp)];
+                std::vector<float> host_buf(static_cast<size_t>(C) * static_cast<size_t>(D));
+                for (size_t l = 0; l < bank.layer_bufs.size() && l < pb->layers.size(); ++l) {
+                    download_buffer(bank.layer_bufs[l], host_buf.data(), host_buf.size() * sizeof(float));
+                    float* dst = pb->layers[l].data() +
+                                 (static_cast<size_t>(phys) * static_cast<size_t>(ps) + static_cast<size_t>(off)) * static_cast<size_t>(D);
+                    std::copy_n(host_buf.data() + static_cast<size_t>(pos % C) * static_cast<size_t>(D), D, dst);
+                }
+            }
+        }
         out_seq_last_logits.insert(out_seq_last_logits.end(), seq_logits.begin(), seq_logits.end());
 
-        // Snapshot updated HBM caches back for this sequence
-        auto& snap = seq_cache_snapshots_[seq_key];
+        // 3. Scatter newly written Append pages & SlotState back into PagedKvPool
         for (const auto& [cname, bank] : caches_) {
-            auto& layers = snap.data[cname];
-            layers.resize(bank.layer_bufs.size());
-            const size_t n = static_cast<size_t>(bank.spec.length) * static_cast<size_t>(bank.spec.feature_dim);
-            for (size_t l = 0; l < bank.layer_bufs.size(); ++l) {
-                layers[l].resize(n);
-                download_buffer(bank.layer_bufs[l], layers[l].data(), n * sizeof(float));
+            const int C = bank.spec.length;
+            const int D = bank.spec.feature_dim;
+            const size_t n_elems = static_cast<size_t>(C) * static_cast<size_t>(D);
+
+            if (auto* pb = pool.find_paged_bank(cname)) {
+                if (bank.spec.mode == CacheMode::Ring) continue; // already synced per token
+                const int ps = pb->page_size;
+                std::vector<float> host_buf(n_elems);
+                for (size_t l = 0; l < bank.layer_bufs.size() && l < pb->layers.size(); ++l) {
+                    download_buffer(bank.layer_bufs[l], host_buf.data(), n_elems * sizeof(float));
+                    for (int32_t t = t0; t < t1; ++t) {
+                        const int pos = (static_cast<size_t>(t) < env.pos_ids.size())
+                                            ? env.pos_ids[static_cast<size_t>(t)]
+                                            : (n_past_start + (t - t0));
+                        if (pos < 0 || pos >= C) continue;
+                        const int lp  = pos / ps;
+                        const int off = pos % ps;
+                        if (lp < 0 || static_cast<size_t>(lp) >= pt.size() || pt[static_cast<size_t>(lp)] < 0) continue;
+                        const int phys = pt[static_cast<size_t>(lp)];
+                        float* dst = pb->layers[l].data() +
+                                     (static_cast<size_t>(phys) * static_cast<size_t>(ps) + static_cast<size_t>(off)) * static_cast<size_t>(D);
+                        std::copy_n(host_buf.data() + static_cast<size_t>(pos) * static_cast<size_t>(D), D, dst);
+                    }
+                }
+            } else if (auto* sb = pool.find_slot_bank(cname);
+                       sb && state_slot >= 0 && state_slot < sb->max_concurrent_seqs) {
+                const int slen = std::min(C, sb->state_len);
+                const size_t stride = static_cast<size_t>(sb->state_len) * static_cast<size_t>(D);
+                std::vector<float> host_buf(n_elems);
+                for (size_t l = 0; l < bank.layer_bufs.size() && l < sb->layers.size(); ++l) {
+                    download_buffer(bank.layer_bufs[l], host_buf.data(), n_elems * sizeof(float));
+                    std::copy_n(host_buf.data(), static_cast<size_t>(slen) * static_cast<size_t>(D),
+                                sb->layers[l].data() + static_cast<size_t>(state_slot) * stride);
+                }
             }
-            snap.filled[cname] = bank.filled;
         }
     }
     return true;

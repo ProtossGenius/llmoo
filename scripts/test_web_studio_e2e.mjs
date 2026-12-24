@@ -370,6 +370,7 @@ async function main() {
         tabGameText: document.getElementById('sidebar-tab-game')?.textContent?.trim(),
         t0Painted: st.t0Painted,
         hasReadme: Boolean(document.querySelector('[data-path="README.md"]')),
+        hasReadmeZh: Boolean(document.querySelector('[data-path="README_ZH.md"]')),
         hasOomAgent: Boolean(document.querySelector('[data-path="OOM-AGENT.md"]')),
         hasEditorJson: Boolean(document.querySelector('[data-path="editor.json"]')),
         hasCm6: Boolean(document.querySelector('.cm-editor')),
@@ -390,7 +391,7 @@ async function main() {
     })()`);
     assert(t0Snap.lang === 'en' && t0Snap.htmlLang === 'en' && t0Snap.compileText.includes('Compile') && t0Snap.formatText === 'Format' && t0Snap.lv1EnTitle === 'Linear Classifier',
       '?lang=en initial English UI & curriculum boot failed: ' + JSON.stringify(t0Snap));
-    assert(t0Snap.t0Painted && t0Snap.hasReadme && t0Snap.hasOomAgent && t0Snap.hasEditorJson && t0Snap.hasCm6 && t0Snap.hasTemml,
+    assert(t0Snap.t0Painted && t0Snap.hasReadme && t0Snap.hasReadmeZh && t0Snap.hasOomAgent && t0Snap.hasEditorJson && t0Snap.hasCm6 && t0Snap.hasTemml,
       'Instant t=0 VFS, editor.json, CodeMirror 6 & Temml paint failed: ' + JSON.stringify(t0Snap));
     assert(t0Snap.githubHref === 'https://github.com/ProtossGenius/llmoo' && t0Snap.githubTarget === '_blank' && t0Snap.githubHasSvg,
       'GitHub repo link invalid: ' + JSON.stringify(t0Snap));
@@ -454,10 +455,13 @@ async function main() {
     // 2. Hierarchical VFS: Locked README/OOM-AGENT, New Folder, New 3-fn .oom Skeleton, .zip JSZip Import
     // =========================================================================
     const delReadme = await cdp.evalJs(`window.__llmooStudio.tryDeleteFile('README.md')`);
+    const delReadmeZh = await cdp.evalJs(`window.__llmooStudio.tryDeleteFile('README_ZH.md')`);
     const delAgent = await cdp.evalJs(`window.__llmooStudio.tryDeleteFile('OOM-AGENT.md')`);
     assert(delReadme.ok === false && delReadme.reason === 'locked', 'README.md must be locked');
+    assert(delReadmeZh.ok === false && delReadmeZh.reason === 'locked', 'README_ZH.md must be locked');
     assert(delAgent.ok === false && delAgent.reason === 'locked', 'OOM-AGENT.md must be locked');
     assert(!(await cdp.evalJs(`Boolean(document.querySelector('[data-del-path="README.md"]'))`)), 'README.md must have no delete btn');
+    assert(!(await cdp.evalJs(`Boolean(document.querySelector('[data-del-path="README_ZH.md"]'))`)), 'README_ZH.md must have no delete btn');
 
     await cdp.evalJs(`document.querySelector('[data-path="OOM-AGENT.md"]').click()`);
     const agentText = await cdp.evalJs(`document.getElementById('markdown-content').innerText`);

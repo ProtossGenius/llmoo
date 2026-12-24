@@ -4,13 +4,16 @@
 #include "llmoo/ir/graph.hpp"
 #include "llmoo/ir/ops.hpp"
 #include "llmoo/ir/pass.hpp"
+#include "llmoo/oom/compiler.hpp"
 
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <memory>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -842,6 +845,258 @@ TEST(OptimizeMoeAndPagedTest, Phase3B_MixedPrefillDecodeRaggedPagedHybridAndRadi
     pool.evict_unused_radix_pages();
     EXPECT_EQ(pool.num_free_pages(), pool.num_pages());
     EXPECT_EQ(pool.num_free_state_slots(), pool.max_concurrent_seqs());
+}
+
+TEST(OptimizeMoeAndPagedTest, EndToEndOomOptimizeCustomMoeAndPagedServing) {
+    const std::string repo_root =
+#ifdef LLMOO_SOURCE_DIR
+        std::string(LLMOO_SOURCE_DIR);
+#else
+        std::string(".");
+#endif
+
+    // 1. Load arch/blocks/custom_moe.oom directly from disk -> compile_oom_to_ir -> compile_ir -> execute
+    {
+        std::ifstream ifs(repo_root + "/arch/blocks/custom_moe.oom");
+        ASSERT_TRUE(ifs.good()) << "Failed to open arch/blocks/custom_moe.oom";
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        const std::string oom_src = oss.str();
+
+        ModelConfig cfg;
+        cfg.arch = "custom_moe";
+        cfg.set("n_embd", 32);
+        cfg.set("n_ff", 48);
+        cfg.set("n_experts", 6);
+        cfg.set("n_experts_used", 2);
+        cfg.set("routed_scaling_factor", 1.25f);
+        cfg.set("input_dim", 32);
+
+        std::vector<ParamSpec> params;
+        std::string err;
+        ASSERT_TRUE(oom::extract_oom_param_specs(oom_src, cfg, params, &err, repo_root + "/arch")) << err;
+        ASSERT_GE(params.size(), 6u);
+
+        auto backend = create_backend();
+        ASSERT_NE(backend, nullptr);
+        TensorShapeMap shapes;
+        ASSERT_TRUE(backend->init_empty(cfg, params, 7771, shapes));
+
+        ModelIR ir;
+        ASSERT_TRUE(oom::compile_oom_to_ir(oom_src, cfg, shapes, ir, &err, repo_root + "/arch")) << err;
+        ASSERT_EQ(ir.moe_schedules.size(), 1u);
+        EXPECT_EQ(ir.moe_schedules[0].target_fn, "custom_moe");
+        EXPECT_EQ(ir.moe_schedules[0].strategy, "dropless_grouped_gemm");
+        EXPECT_EQ(ir.moe_schedules[0].block_m, 64);
+        EXPECT_TRUE(ir.moe_schedules[0].fuse_router_topk);
+        EXPECT_TRUE(ir.moe_schedules[0].fuse_gate_up_act);
+
+        CompiledIR comp_opt;
+        ASSERT_TRUE(compile_ir(ir, cfg, shapes, backend->capabilities(), comp_opt, &err)) << err;
+        int fused_rt = 0;
+        for (const auto& st : comp_opt.exec_plan) {
+            if (st.kind == FusedStepKind::FusedMoeRouterTopK) ++fused_rt;
+        }
+        EXPECT_EQ(fused_rt, 1);
+
+        // Compare @optimize schedule vs reference (schedule cleared)
+        ModelIR ir_ref = ir;
+        ir_ref.moe_schedules.clear();
+        CompiledIR comp_ref;
+        ASSERT_TRUE(compile_ir(ir_ref, cfg, shapes, backend->capabilities(), comp_ref, &err)) << err;
+
+        constexpr int T = 7;
+        const auto x_in = make_random_vec(static_cast<size_t>(T * 32), 9901, -0.75f, 0.75f);
+        std::vector<float> out_ref, out_opt;
+        ASSERT_TRUE(backend->forward_batch(comp_ref, x_in, T, out_ref));
+        ASSERT_TRUE(backend->forward_batch(comp_opt, x_in, T, out_opt));
+        ASSERT_EQ(out_opt.size(), static_cast<size_t>(T * 32));
+        for (float v : out_opt) ASSERT_TRUE(std::isfinite(v));
+        const float diff = max_abs_diff(out_ref, out_opt);
+        EXPECT_LT(diff, 1e-4f);
+        std::printf("[E2E .oom custom_moe %s] max_diff=%.3e\n", backend->name(), diff);
+    }
+
+    // 2. End-to-end .oom with @optimize(forward) ServingSchedule + @optimize(moe_layer) -> execute_ragged_paged
+    {
+        const std::string oom_src = R"(
+fn arch(cfg: Config) -> Arch {
+    let n_vocab  = cfg.int("n_vocab", 48);
+    let n_embd   = cfg.int("n_embd", 32);
+    let n_head   = cfg.int("n_head", 4);
+    let n_kv     = cfg.int("n_kv", 2);
+    let head_dim = cfg.int("head_dim", 8);
+    let kv_dim   = cfg.int("kv_dim", 16);
+    let n_ff     = cfg.int("n_ff", 48);
+    let n_exp    = cfg.int("n_experts", 4);
+    let n_used   = cfg.int("n_experts_used", 2);
+    let n_ctx    = cfg.int("n_ctx", 64);
+    let swa_win  = cfg.int("swa_window", 8);
+
+    weight emb("token_embd.weight"):          f32[n_embd, n_vocab]       init(normal);
+    weight norm0("blk.0.norm.weight"):        f32[n_embd]                init(ones);
+    weight wq0("blk.0.wq.weight"):            f32[n_embd, n_embd]        init(xavier_uniform);
+    weight wk0("blk.0.wk.weight"):            f32[n_embd, kv_dim]        init(xavier_uniform);
+    weight wv0("blk.0.wv.weight"):            f32[n_embd, kv_dim]        init(xavier_uniform);
+    weight wo0("blk.0.wo.weight"):            f32[n_embd, n_embd]        init(xavier_uniform);
+    weight swa_n("blk.0.swa_norm.weight"):    f32[n_embd]                init(ones);
+    weight swq("blk.0.swa_wq.weight"):        f32[n_embd, n_embd]        init(xavier_uniform);
+    weight swk("blk.0.swa_wk.weight"):        f32[n_embd, kv_dim]        init(xavier_uniform);
+    weight swv("blk.0.swa_wv.weight"):        f32[n_embd, kv_dim]        init(xavier_uniform);
+    weight swo("blk.0.swa_wo.weight"):        f32[n_embd, n_embd]        init(xavier_uniform);
+    weight ssm_w("blk.0.ssm.weight"):         f32[n_embd, n_embd]        init(xavier_uniform);
+    weight ffn_n("blk.0.ffn_norm.weight"):    f32[n_embd]                init(ones);
+    weight gate("blk.0.router.weight"):       f32[n_embd, n_exp]         init(xavier_uniform);
+    weight egate("blk.0.exp_gate.weight"):    f32[n_exp, n_embd, n_ff]   init(he_normal);
+    weight eup("blk.0.exp_up.weight"):        f32[n_exp, n_embd, n_ff]   init(he_normal);
+    weight edown("blk.0.exp_down.weight"):    f32[n_exp, n_ff, n_embd]   init(xavier_uniform);
+    weight out_n("output_norm.weight"):       f32[n_embd]                init(ones);
+    weight lm_head("output.weight"):          f32[n_embd, n_vocab]       init(xavier_uniform);
+
+    cache k_cache:   Append<f32>[n_ctx, kv_dim];
+    cache v_cache:   Append<f32>[n_ctx, kv_dim];
+    cache swa_k:     Ring<f32>[swa_win, kv_dim];
+    cache swa_v:     Ring<f32>[swa_win, kv_dim];
+    cache ssm_state: Set<f32>[1, n_embd];
+}
+
+fn moe_blk(a: Arch, x: f32[.., a.n_embd]) -> f32[.., a.n_embd] {
+    let h = x >> rmsnorm(a.ffn_n);
+    let scores = h >> linear(a.gate) >> softmax(-1);
+    let (probs, idx) = scores >> topk(k=a.n_used, normalize=true, scale=1.0);
+    return h >> dispatch_experts(idx, probs, a.egate, a.eup, a.edown, act="swiglu") >> add(x);
+}
+
+@optimize(moe_blk)
+fn opt_moe(s: MoeSchedule) {
+    s.strategy("dropless_grouped_gemm");
+    s.tile_align(block_m=32);
+    s.fuse_router_topk(true);
+    s.fuse_gate_up_act(true);
+}
+
+fn forward(a: Arch, tokens: i32[.., L]) -> f32[.., L, a.n_vocab] {
+    let h = tokens >> embedding(a.emb);
+    let n0 = h >> rmsnorm(a.norm0);
+    let q = n0 >> linear(a.wq0) >> rope_neox(n_head=a.n_head, head_dim=a.head_dim);
+    let k = n0 >> linear(a.wk0) >> rope_neox(n_head=a.n_kv, head_dim=a.head_dim) >> cache_append(a.k_cache);
+    let v = n0 >> linear(a.wv0) >> cache_append(a.v_cache);
+    let h = (q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_kv, head_dim=a.head_dim) >> linear(a.wo0)) + h;
+
+    let sn = h >> rmsnorm(a.swa_n);
+    let sq = sn >> linear(a.swq) >> rope_neox(n_head=a.n_head, head_dim=a.head_dim);
+    let sk = sn >> linear(a.swk) >> rope_neox(n_head=a.n_kv, head_dim=a.head_dim) >> cache_ring(a.swa_k);
+    let sv = sn >> linear(a.swv) >> cache_ring(a.swa_v);
+    let h = (sq >> gqa_attention(sk, sv, n_head=a.n_head, n_head_kv=a.n_kv, head_dim=a.head_dim) >> linear(a.swo)) + h;
+
+    let _st = h >> linear(a.ssm_w) >> cache_set(a.ssm_state);
+    let h = h >> moe_blk(a);
+    return h >> rmsnorm(a.out_n) >> linear(a.lm_head);
+}
+
+@optimize(forward)
+fn opt_serving(s: ServingSchedule, a: Arch) {
+    s.ragged_batch(flatten=true, max_total_tokens=256, explicit_pos_ids=true);
+    s.page_cache(a.k_cache, a.v_cache, page_size=16);
+    s.page_ring_cache(a.swa_k, a.swa_v, page_size=16, window=a.swa_win);
+    s.slot_state_cache(a.ssm_state, max_concurrent_seqs=32);
+    s.attention_kernel(prefill="ragged_flash_varlen", decode="paged_split_kv", radix_prefix_cache=true);
+}
+)";
+
+        ModelConfig cfg;
+        cfg.arch = "e2e_serving_oom";
+        cfg.set("n_vocab", 48);
+        cfg.set("n_embd", 32);
+        cfg.set("n_head", 4);
+        cfg.set("n_kv", 2);
+        cfg.set("head_dim", 8);
+        cfg.set("kv_dim", 16);
+        cfg.set("n_ff", 48);
+        cfg.set("n_experts", 4);
+        cfg.set("n_experts_used", 2);
+        cfg.set("n_ctx", 64);
+        cfg.set("swa_window", 8);
+
+        std::vector<ParamSpec> params;
+        std::string err;
+        ASSERT_TRUE(oom::extract_oom_param_specs(oom_src, cfg, params, &err, repo_root + "/arch")) << err;
+
+        auto backend = create_backend();
+        ASSERT_NE(backend, nullptr);
+        TensorShapeMap shapes;
+        ASSERT_TRUE(backend->init_empty(cfg, params, 202605, shapes));
+
+        ModelIR ir;
+        ASSERT_TRUE(oom::compile_oom_to_ir(oom_src, cfg, shapes, ir, &err, repo_root + "/arch")) << err;
+        ASSERT_TRUE(ir.serving_schedule.enabled);
+        EXPECT_TRUE(ir.serving_schedule.ragged_batch);
+        EXPECT_TRUE(ir.serving_schedule.radix_prefix_cache);
+        EXPECT_EQ(ir.serving_schedule.cache_specs.size(), 5u);
+
+        CompiledIR compiled;
+        ASSERT_TRUE(compile_ir(ir, cfg, shapes, backend->capabilities(), compiled, &err)) << err;
+        ASSERT_TRUE(compiled.serving_schedule.enabled);
+        ASSERT_TRUE(backend->init_caches(compiled));
+
+        const std::vector<int32_t> s0 = {3, 7, 11, 15, 19, 23};
+        const std::vector<int32_t> s1 = {2, 4, 6, 8};
+
+        // Sequential B=1 reference
+        auto run_ref = [&](const std::vector<int32_t>& toks) {
+            backend->reset_caches();
+            std::vector<float> logits;
+            for (size_t i = 0; i < toks.size(); ++i) {
+                EXPECT_TRUE(backend->execute(compiled, {toks[i]}, static_cast<int>(i), logits));
+            }
+            return logits;
+        };
+        const auto ref0 = run_ref(s0);
+        const auto ref1 = run_ref(s1);
+
+        // Ragged paged execution from .oom-compiled ServingSchedule
+        PagedKvPool pool;
+        ASSERT_TRUE(pool.init(compiled, 16, 16, 32));
+        std::vector<int> pt0, pt1;
+        ASSERT_TRUE(pool.ensure_seq_pages(pt0, static_cast<int>(s0.size())));
+        ASSERT_TRUE(pool.ensure_seq_pages(pt1, static_cast<int>(s1.size())));
+        int32_t sl0 = pool.acquire_state_slot();
+        int32_t sl1 = pool.acquire_state_slot();
+        ASSERT_GE(sl0, 0);
+        ASSERT_GE(sl1, 0);
+
+        RaggedBatchEnvelope env;
+        env.cu_seqlens = {0};
+        for (size_t i = 0; i < s0.size(); ++i) {
+            env.tokens_flat.push_back(s0[i]);
+            env.pos_ids.push_back(static_cast<int32_t>(i));
+            env.seq_ids.push_back(0);
+        }
+        env.cu_seqlens.push_back(static_cast<int32_t>(env.tokens_flat.size()));
+        for (size_t i = 0; i < s1.size(); ++i) {
+            env.tokens_flat.push_back(s1[i]);
+            env.pos_ids.push_back(static_cast<int32_t>(i));
+            env.seq_ids.push_back(1);
+        }
+        env.cu_seqlens.push_back(static_cast<int32_t>(env.tokens_flat.size()));
+        env.context_lens = {static_cast<int32_t>(s0.size()), static_cast<int32_t>(s1.size())};
+        env.page_tables  = {pt0, pt1};
+        env.state_slots  = {sl0, sl1};
+
+        std::vector<float> ragged_logits;
+        ASSERT_TRUE(backend->execute_ragged_paged(compiled, env, pool, ragged_logits));
+        ASSERT_EQ(ragged_logits.size(), static_cast<size_t>(2 * 48));
+        std::vector<float> got0(ragged_logits.begin(), ragged_logits.begin() + 48);
+        std::vector<float> got1(ragged_logits.begin() + 48, ragged_logits.end());
+        const float d0 = max_abs_diff(got0, ref0);
+        const float d1 = max_abs_diff(got1, ref1);
+        EXPECT_LT(d0, 1e-4f);
+        EXPECT_LT(d1, 1e-4f);
+        std::printf("[E2E .oom @optimize(forward) %s] d0=%.3e d1=%.3e\n", backend->name(), d0, d1);
+
+        pool.release_seq(pt0, sl0);
+        pool.release_seq(pt1, sl1);
+    }
 }
 
 } // namespace

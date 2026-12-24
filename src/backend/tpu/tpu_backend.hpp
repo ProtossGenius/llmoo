@@ -304,15 +304,6 @@ private:
     std::unordered_map<uint64_t, CompiledTrainEntry> train_cache_;
     uint64_t                                     weight_generation_ = 1;
     int                                          adam_step_         = 0;
-
-#ifdef LLMOO_HAS_SERVING_SCHEDULE
-    // Per-sequence host-mirrored cache snapshots for ragged paged serving compatibility
-    struct SeqCacheSnapshot {
-        std::unordered_map<std::string, std::vector<std::vector<float>>> data;
-        std::unordered_map<std::string, std::vector<int>>                filled;
-    };
-    std::unordered_map<int64_t, SeqCacheSnapshot> seq_cache_snapshots_;
-#endif
 };
 
 } // namespace llmoo

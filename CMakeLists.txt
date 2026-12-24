@@ -19,8 +19,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-set(LLMOO_BACKEND "WGPU" CACHE STRING "llmoo compute backend: WGPU | MLX | CUDA | ROCM | CPU")
-set_property(CACHE LLMOO_BACKEND PROPERTY STRINGS "WGPU" "MLX" "CUDA" "ROCM" "CPU")
+set(LLMOO_BACKEND "WGPU" CACHE STRING "llmoo compute backend: WGPU | MLX | CUDA | ROCM | CPU | TPU")
+set_property(CACHE LLMOO_BACKEND PROPERTY STRINGS "WGPU" "MLX" "CUDA" "ROCM" "CPU" "TPU")
 
 option(LLMOO_BUILD_APPS        "Build llmoo CLI tools, benchmarks, and MNIST trainer" ON)
 option(LLMOO_BUILD_SERVER      "Build llmoo OpenAI-compatible HTTP server (via third_party/cpp-httplib)" ON)
@@ -48,6 +48,8 @@ endif()
 # ----------------------------------------------------------------------------
 set(LLMOO_BACKEND_SOURCES "")
 set(LLMOO_BACKEND_MACRO "")
+
+include(cmake/tpu_backend.cmake)
 
 if(LLMOO_BACKEND STREQUAL "MLX")
     if(LLMOO_MLX_USE_SUBMODULE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mlx/CMakeLists.txt")
@@ -95,6 +97,8 @@ elseif(LLMOO_BACKEND STREQUAL "ROCM")
 elseif(LLMOO_BACKEND STREQUAL "CPU")
     list(APPEND LLMOO_BACKEND_SOURCES src/backend/cpu/cpu_backend.cpp)
     set(LLMOO_BACKEND_MACRO LLMOO_BACKEND_CPU)
+elseif(LLMOO_BACKEND STREQUAL "TPU")
+    # Configured via cmake/tpu_backend.cmake (PJRT C API + StableHLO MLIR)
 elseif(LLMOO_BACKEND STREQUAL "WGPU")
     if(EMSCRIPTEN)
         list(APPEND LLMOO_BACKEND_SOURCES
@@ -124,7 +128,7 @@ elseif(LLMOO_BACKEND STREQUAL "WGPU")
     endif()
     set(LLMOO_BACKEND_MACRO LLMOO_BACKEND_WGPU)
 else()
-    message(FATAL_ERROR "Unsupported LLMOO_BACKEND='${LLMOO_BACKEND}'. Choose WGPU, MLX, CUDA, ROCM, or CPU.")
+    message(FATAL_ERROR "Unsupported LLMOO_BACKEND='${LLMOO_BACKEND}'. Choose WGPU, MLX, CUDA, ROCM, CPU, or TPU.")
 endif()
 
 # ----------------------------------------------------------------------------
@@ -308,6 +312,7 @@ if(LLMOO_BUILD_TESTS)
 
     llmoo_add_gtest(test_ir_pass     tests/test_ir_pass.cpp     llmoo::llmoo)
     llmoo_add_gtest(test_optimize_moe_and_paged tests/test_optimize_moe_and_paged.cpp llmoo::llmoo)
+    target_compile_definitions(test_optimize_moe_and_paged PRIVATE LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     llmoo_add_gtest(test_ir_custom_blocks tests/test_ir_custom_blocks.cpp llmoo::llmoo)
     target_compile_definitions(test_ir_custom_blocks PRIVATE LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     llmoo_add_gtest(test_oom_dsl     tests/test_oom_dsl.cpp     llmoo::llmoo)
@@ -331,3 +336,5 @@ if(LLMOO_BUILD_TESTS)
     endif()
     llmoo_add_gtest(test_edit_agent  tests/test_edit_agent.cpp  llmoo_edit)
 endif()
+
+include(cmake/server_and_cli.cmake)

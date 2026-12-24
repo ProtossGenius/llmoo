@@ -205,6 +205,7 @@ cp -f "${ROOT_DIR}/web/levels/curriculum.min.js"  "${DIST_DIR}/levels/curriculum
 
 # Immutable bundled documentation
 cp -f "${ROOT_DIR}/README.md"    "${DIST_DIR}/assets/docs/README.md"
+cp -f "${ROOT_DIR}/README_ZH.md" "${DIST_DIR}/assets/docs/README_ZH.md"
 cp -f "${ROOT_DIR}/OOM-AGENT.md" "${DIST_DIR}/assets/docs/OOM-AGENT.md"
 
 # Built-in editable (indeletable) .oom architecture scripts — dynamically discover ALL arch/*.oom & arch/blocks/*.oom!
@@ -237,6 +238,7 @@ out_path = sys.argv[2]
 
 entries_spec = [
     ("README.md", "README.md", "doc", True),
+    ("README_ZH.md", "README_ZH.md", "doc", True),
     ("OOM-AGENT.md", "OOM-AGENT.md", "doc", True),
 ]
 

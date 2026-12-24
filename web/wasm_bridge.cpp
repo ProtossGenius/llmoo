@@ -92,7 +92,7 @@ std::unordered_map<std::string, std::string>    g_vfs_text;
 std::unordered_map<std::string, uint64_t>       g_mapped_local_files;
 uint64_t                                        g_local_pread_calls = 0;
 uint64_t                                        g_local_pread_bytes = 0;
-std::unordered_set<std::string>                 g_locked_paths = {"README.md", "OOM-AGENT.md"};
+std::unordered_set<std::string>                 g_locked_paths = {"README.md", "README_ZH.md", "OOM-AGENT.md"};
 ActiveModelMeta                                 g_meta;
 TrainSession                                    g_train;
 std::vector<uint8_t>                            g_export_buf;
@@ -433,6 +433,9 @@ const char* fused_kind_name(llmoo::FusedStepKind k) {
         case K::FusedLinearResidual: return "FusedLinearResidual";
 #ifdef LLMOO_HAS_IR_XRAY
         case K::FusedElemChain:      return "FusedElemChain";
+#endif
+#ifdef LLMOO_HAS_OPTIMIZE_OPS
+        case K::FusedMoeRouterTopK:  return "FusedMoeRouterTopK";
 #endif
     }
     return "SingleOp";

@@ -131,7 +131,7 @@ add_plan_for_target() {
 
 if [ "${TARGETS_CSV}" = "all" ]; then
   add_plan_for_target "native" "${BACKENDS_CSV}"
-  if command -v zig >/dev/null 2>&1; then
+  if command -v zig >/dev/null 2>&1 || [ -x /opt/homebrew/bin/zig ]; then
     [ "${HOST_OS}:${HOST_ARCH}" != "linux:x86_64" ] && add_plan_for_target "linux-x86_64" "${BACKENDS_CSV}"
     [ "${HOST_OS}:${HOST_ARCH}" != "linux:arm64" ]  && add_plan_for_target "linux-arm64"  "${BACKENDS_CSV}"
   fi
@@ -167,11 +167,13 @@ fix_macos_rpaths() {
         if [ -f "${dep}" ] && [ ! -f "${lib_dir}/${base}" ]; then
           cp -fL "${dep}" "${lib_dir}/${base}"
           install_name_tool -id "@rpath/${base}" "${lib_dir}/${base}" 2>/dev/null || true
+          codesign -s - -f "${lib_dir}/${base}" >/dev/null 2>&1 || true
         fi
         install_name_tool -change "${dep}" "@rpath/${base}" "${bin_path}" 2>/dev/null || true
         ;;
     esac
   done < <(otool -L "${bin_path}" | awk 'NR>1 {print $1}')
+  codesign -s - -f "${bin_path}" >/dev/null 2>&1 || true
 }
 
 fix_linux_rpaths() {
@@ -219,15 +221,16 @@ for item in "${PLAN[@]}"; do
   fi
 
   if [ "${mode_t}" = "zig" ]; then
-    if ! command -v zig >/dev/null 2>&1; then
+    zig_bin="${ZIG_BIN:-$(command -v zig 2>/dev/null || echo /opt/homebrew/bin/zig)}"
+    if [ ! -x "${zig_bin}" ]; then
       echo "[package_releases] Skipping ${tar_name}: zig not installed" >&2
       continue
     fi
     zig_triple="$( [ "${arch_t}" = "arm64" ] && echo "aarch64-linux-gnu" || echo "x86_64-linux-gnu" )"
     zig_cc="${bdir}/zig_cc.sh"
     zig_cxx="${bdir}/zig_cxx.sh"
-    printf '#!/usr/bin/env bash\nexec zig cc -target %s "$@"\n' "${zig_triple}" > "${zig_cc}"
-    printf '#!/usr/bin/env bash\nexec zig c++ -target %s "$@"\n' "${zig_triple}" > "${zig_cxx}"
+    printf '#!/usr/bin/env bash\nexec "%s" cc -target %s "$@"\n' "${zig_bin}" "${zig_triple}" > "${zig_cc}"
+    printf '#!/usr/bin/env bash\nexec "%s" c++ -target %s "$@"\n' "${zig_bin}" "${zig_triple}" > "${zig_cxx}"
     chmod +x "${zig_cc}" "${zig_cxx}"
     cmake_args+=(
       -DCMAKE_SYSTEM_NAME=Linux

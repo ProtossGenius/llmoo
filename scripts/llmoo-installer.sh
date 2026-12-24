@@ -425,6 +425,7 @@ clean_managed_install() {
     llmoo_shared_prefix_server
     verify_qwen
     train_mnist
+    mlx.metallib
   )
   if [ "${remove_self}" -eq 1 ]; then
     managed_bins+=(llmoo-installer)
@@ -491,6 +492,7 @@ install_from_extracted_dir() {
   local copied_bins=0
   for b in llmoo llmoo_server oom-lsp bench_llmoo llmoo_shared_prefix llmoo_shared_prefix_server verify_qwen train_mnist; do
     if [ -f "${bin_src}/${b}" ]; then
+      rm -f "${FINAL_BIN_DIR}/${b}"
       cp -f "${bin_src}/${b}" "${FINAL_BIN_DIR}/${b}"
       chmod +x "${FINAL_BIN_DIR}/${b}"
       copied_bins=$((copied_bins + 1))
@@ -501,6 +503,15 @@ install_from_extracted_dir() {
   if [ -d "${stage}/lib" ]; then
     mkdir -p "${FINAL_PREFIX}/lib"
     cp -Rf "${stage}/lib/." "${FINAL_PREFIX}/lib/"
+  fi
+
+  # Colocate mlx.metallib alongside installed binaries so MLX finds Metal shaders standalone
+  if [ -f "${bin_src}/mlx.metallib" ]; then
+    rm -f "${FINAL_BIN_DIR}/mlx.metallib"
+    cp -f "${bin_src}/mlx.metallib" "${FINAL_BIN_DIR}/mlx.metallib"
+  elif [ -f "${stage}/lib/mlx.metallib" ]; then
+    rm -f "${FINAL_BIN_DIR}/mlx.metallib"
+    cp -f "${stage}/lib/mlx.metallib" "${FINAL_BIN_DIR}/mlx.metallib"
   fi
 
   # Copy arch/*.oom (chmod +x for shebang execution) & arch/blocks/*.oom
