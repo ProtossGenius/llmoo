@@ -4,7 +4,7 @@
 // Shared WGSL 1.0 Compute Shaders for llmoo WebGPU Backend
 // 100% identical across Native (wgpu-native Metal/Vulkan/DX12) & Browser WASM!
 // Rules enforced:
-// - Pure core WGSL 1.0 (zero required extensions; FP16 via unpack2x16float)
+// - Pure core WGSL 1.0 (zero required extensions; FTZ-safe IEEE-754 FP16 unpack/pack)
 // - Every @group(0) @binding(k) statically referenced in entry point
 // - Every workgroupBarrier() strictly in uniform control flow
 // - Every uniform struct padded to a multiple of 16 bytes
@@ -65,6 +65,17 @@ struct Params {
 @group(0) @binding(2) var<storage, read> tokens: array<i32>;
 @group(0) @binding(3) var<storage, read_write> out_buf: array<f32>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = gid.y;
@@ -78,7 +89,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         tok = u32(clamped_tok) - params.pad0;
     }
     let elem = tok * params.D + c;
-    let pair = unpack2x16float(w_u32[elem >> 1u]);
+    let pair = unpack_f16x2_ieee(w_u32[elem >> 1u]);
     out_buf[t * params.D + c] = select(pair.x, pair.y, (elem & 1u) != 0u);
 }
 )wgsl";
@@ -137,10 +148,20 @@ struct Params {
 fn rd_u8(off: u32) -> u32 {
     return (w_raw[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
 }
+fn f16_to_f32_ieee(h_in: u32) -> f32 {
+    let h = h_in & 0xFFFFu;
+    let s = (h & 0x8000u) << 16u;
+    let e = (h >> 10u) & 0x1Fu;
+    let m = h & 0x3FFu;
+    let ne = select(e + 112u, 255u, e == 31u);
+    let nf = bitcast<f32>(s | (ne << 23u) | (m << 13u));
+    let sf = bitcast<f32>(s | bitcast<u32>(f32(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == 0u);
+}
 fn rd_f16(off: u32) -> f32 {
     let lo = rd_u8(off);
     let hi = rd_u8(off + 1u);
-    return unpack2x16float(lo | (hi << 8u)).x;
+    return f16_to_f32_ieee(lo | (hi << 8u));
 }
 fn u8_f32_s(b: u32) -> f32 {
     return f32((b & 0xFFu) ^ 0x80u) - 128.0;
@@ -187,10 +208,20 @@ struct Params {
 fn rd_u8(off: u32) -> u32 {
     return (w_raw[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
 }
+fn f16_to_f32_ieee(h_in: u32) -> f32 {
+    let h = h_in & 0xFFFFu;
+    let s = (h & 0x8000u) << 16u;
+    let e = (h >> 10u) & 0x1Fu;
+    let m = h & 0x3FFu;
+    let ne = select(e + 112u, 255u, e == 31u);
+    let nf = bitcast<f32>(s | (ne << 23u) | (m << 13u));
+    let sf = bitcast<f32>(s | bitcast<u32>(f32(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == 0u);
+}
 fn rd_f16(off: u32) -> f32 {
     let lo = rd_u8(off);
     let hi = rd_u8(off + 1u);
-    return unpack2x16float(lo | (hi << 8u)).x;
+    return f16_to_f32_ieee(lo | (hi << 8u));
 }
 
 @compute @workgroup_size(256)
@@ -235,10 +266,20 @@ struct Params {
 fn rd_u8(off: u32) -> u32 {
     return (w_raw[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
 }
+fn f16_to_f32_ieee(h_in: u32) -> f32 {
+    let h = h_in & 0xFFFFu;
+    let s = (h & 0x8000u) << 16u;
+    let e = (h >> 10u) & 0x1Fu;
+    let m = h & 0x3FFu;
+    let ne = select(e + 112u, 255u, e == 31u);
+    let nf = bitcast<f32>(s | (ne << 23u) | (m << 13u));
+    let sf = bitcast<f32>(s | bitcast<u32>(f32(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == 0u);
+}
 fn rd_f16(off: u32) -> f32 {
     let lo = rd_u8(off);
     let hi = rd_u8(off + 1u);
-    return unpack2x16float(lo | (hi << 8u)).x;
+    return f16_to_f32_ieee(lo | (hi << 8u));
 }
 fn get_scale_min_k4(j: u32, sc_off: u32) -> vec2<u32> {
     if (j < 4u) {
@@ -297,10 +338,20 @@ struct Params {
 fn rd_u8(off: u32) -> u32 {
     return (w_raw[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
 }
+fn f16_to_f32_ieee(h_in: u32) -> f32 {
+    let h = h_in & 0xFFFFu;
+    let s = (h & 0x8000u) << 16u;
+    let e = (h >> 10u) & 0x1Fu;
+    let m = h & 0x3FFu;
+    let ne = select(e + 112u, 255u, e == 31u);
+    let nf = bitcast<f32>(s | (ne << 23u) | (m << 13u));
+    let sf = bitcast<f32>(s | bitcast<u32>(f32(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == 0u);
+}
 fn rd_f16(off: u32) -> f32 {
     let lo = rd_u8(off);
     let hi = rd_u8(off + 1u);
-    return unpack2x16float(lo | (hi << 8u)).x;
+    return f16_to_f32_ieee(lo | (hi << 8u));
 }
 fn u8_f32_s(b: u32) -> f32 {
     return f32((b & 0xFFu) ^ 0x80u) - 128.0;
@@ -366,10 +417,20 @@ struct Params {
 fn rd_u8(off: u32) -> u32 {
     return (w_raw[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
 }
+fn f16_to_f32_ieee(h_in: u32) -> f32 {
+    let h = h_in & 0xFFFFu;
+    let s = (h & 0x8000u) << 16u;
+    let e = (h >> 10u) & 0x1Fu;
+    let m = h & 0x3FFu;
+    let ne = select(e + 112u, 255u, e == 31u);
+    let nf = bitcast<f32>(s | (ne << 23u) | (m << 13u));
+    let sf = bitcast<f32>(s | bitcast<u32>(f32(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == 0u);
+}
 fn rd_f16(off: u32) -> f32 {
     let lo = rd_u8(off);
     let hi = rd_u8(off + 1u);
-    return unpack2x16float(lo | (hi << 8u)).x;
+    return f16_to_f32_ieee(lo | (hi << 8u));
 }
 fn get_scale_min_k4(j: u32, sc_off: u32) -> vec2<u32> {
     if (j < 4u) {
@@ -565,6 +626,17 @@ struct Params {
 
 var<workgroup> smem: array<f32, 64>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) wg: vec3<u32>,
         @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -578,7 +650,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
         var k = lid.x;
         while (k < params.K) {
             let e = w_elem_base + k;
-            let p = unpack2x16float(w_u32[e >> 1u]);
+            let p = unpack_f16x2_ieee(w_u32[e >> 1u]);
             let wv = select(p.x, p.y, (e & 1u) != 0u);
             acc = fma(x[x_off + k], wv, acc);
             k = k + 64u;
@@ -674,10 +746,20 @@ var<workgroup> smem: array<f32, 64>;
 fn rd_u8(off: u32) -> u32 {
     return (w_raw[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
 }
+fn f16_to_f32_ieee(h_in: u32) -> f32 {
+    let h = h_in & 0xFFFFu;
+    let s = (h & 0x8000u) << 16u;
+    let e = (h >> 10u) & 0x1Fu;
+    let m = h & 0x3FFu;
+    let ne = select(e + 112u, 255u, e == 31u);
+    let nf = bitcast<f32>(s | (ne << 23u) | (m << 13u));
+    let sf = bitcast<f32>(s | bitcast<u32>(f32(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == 0u);
+}
 fn rd_f16(off: u32) -> f32 {
     let lo = rd_u8(off);
     let hi = rd_u8(off + 1u);
-    return unpack2x16float(lo | (hi << 8u)).x;
+    return f16_to_f32_ieee(lo | (hi << 8u));
 }
 fn u8_i32(b: u32) -> i32 {
     return select(i32(b), i32(b) - 256, b >= 128u);
@@ -744,10 +826,20 @@ var<workgroup> smem: array<f32, 64>;
 fn rd_u8(off: u32) -> u32 {
     return (w_raw[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
 }
+fn f16_to_f32_ieee(h_in: u32) -> f32 {
+    let h = h_in & 0xFFFFu;
+    let s = (h & 0x8000u) << 16u;
+    let e = (h >> 10u) & 0x1Fu;
+    let m = h & 0x3FFu;
+    let ne = select(e + 112u, 255u, e == 31u);
+    let nf = bitcast<f32>(s | (ne << 23u) | (m << 13u));
+    let sf = bitcast<f32>(s | bitcast<u32>(f32(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == 0u);
+}
 fn rd_f16(off: u32) -> f32 {
     let lo = rd_u8(off);
     let hi = rd_u8(off + 1u);
-    return unpack2x16float(lo | (hi << 8u)).x;
+    return f16_to_f32_ieee(lo | (hi << 8u));
 }
 
 @compute @workgroup_size(64)
@@ -815,10 +907,20 @@ var<workgroup> smem: array<f32, 64>;
 fn rd_u8(off: u32) -> u32 {
     return (w_raw[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
 }
+fn f16_to_f32_ieee(h_in: u32) -> f32 {
+    let h = h_in & 0xFFFFu;
+    let s = (h & 0x8000u) << 16u;
+    let e = (h >> 10u) & 0x1Fu;
+    let m = h & 0x3FFu;
+    let ne = select(e + 112u, 255u, e == 31u);
+    let nf = bitcast<f32>(s | (ne << 23u) | (m << 13u));
+    let sf = bitcast<f32>(s | bitcast<u32>(f32(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == 0u);
+}
 fn rd_f16(off: u32) -> f32 {
     let lo = rd_u8(off);
     let hi = rd_u8(off + 1u);
-    return unpack2x16float(lo | (hi << 8u)).x;
+    return f16_to_f32_ieee(lo | (hi << 8u));
 }
 fn get_scale_min_k4(j: u32, sc_off: u32) -> vec2<u32> {
     if (j < 4u) {
@@ -902,10 +1004,20 @@ var<workgroup> smem: array<f32, 64>;
 fn rd_u8(off: u32) -> u32 {
     return (w_raw[off >> 2u] >> ((off & 3u) * 8u)) & 0xFFu;
 }
+fn f16_to_f32_ieee(h_in: u32) -> f32 {
+    let h = h_in & 0xFFFFu;
+    let s = (h & 0x8000u) << 16u;
+    let e = (h >> 10u) & 0x1Fu;
+    let m = h & 0x3FFu;
+    let ne = select(e + 112u, 255u, e == 31u);
+    let nf = bitcast<f32>(s | (ne << 23u) | (m << 13u));
+    let sf = bitcast<f32>(s | bitcast<u32>(f32(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == 0u);
+}
 fn rd_f16(off: u32) -> f32 {
     let lo = rd_u8(off);
     let hi = rd_u8(off + 1u);
-    return unpack2x16float(lo | (hi << 8u)).x;
+    return f16_to_f32_ieee(lo | (hi << 8u));
 }
 fn u8_i32(b: u32) -> i32 {
     return select(i32(b), i32(b) - 256, b >= 128u);
@@ -1314,8 +1426,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
             }
         } else if (params.mode == 1u) {
             let rlen = max(1u, select(params.cache_len, params.ring_len, params.ring_len > 0u));
-            let pos = (params.n_past + t) % rlen;
-            cache_buf[pos * params.D + d] = src[idx];
+            if (t + rlen >= params.L) {
+                let pos = (params.n_past + t) % rlen;
+                cache_buf[pos * params.D + d] = src[idx];
+            }
         } else {
             if (t < params.cache_len) {
                 cache_buf[t * params.D + d] = src[idx];
@@ -5244,6 +5358,17 @@ struct Params {
 @group(0) @binding(3) var<storage, read> tokens: array<i32>;
 @group(0) @binding(4) var<storage, read_write> out_buf: array<f32>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = gid.y;
@@ -5258,7 +5383,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let b = c >> 5u;
     let sc_word = w_scales[tok * params.extra0 + (b >> 1u)];
-    let sc_pair = unpack2x16float(sc_word);
+    let sc_pair = unpack_f16x2_ieee(sc_word);
     let d = select(sc_pair.x, sc_pair.y, (b & 1u) != 0u);
     let elem = tok * params.D + c;
     let word = w_qs[elem >> 2u];
@@ -5287,6 +5412,17 @@ struct Params {
 @group(0) @binding(3) var<storage, read> tokens: array<i32>;
 @group(0) @binding(4) var<storage, read_write> out_buf: array<f32>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = gid.y;
@@ -5303,7 +5439,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let b = c >> 5u;
     let l = c & 31u;
     let sc_word = w_scales[tok * params.extra0 + (b >> 1u)];
-    let sc_pair = unpack2x16float(sc_word);
+    let sc_pair = unpack_f16x2_ieee(sc_word);
     let d = select(sc_pair.x, sc_pair.y, (b & 1u) != 0u);
     let blk_u32 = (tok * n_blk + b) * 4u;
     let byte_idx = l & 15u;
@@ -5334,6 +5470,17 @@ struct Params {
 @group(0) @binding(3) var<storage, read> tokens: array<i32>;
 @group(0) @binding(4) var<storage, read_write> out_buf: array<f32>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = gid.y;
@@ -5352,7 +5499,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let meta_base = tok * params.extra0;
     let qh = w_meta[meta_base + b];
     let sc_word = w_meta[meta_base + n_blk + (b >> 1u)];
-    let sc_pair = unpack2x16float(sc_word);
+    let sc_pair = unpack_f16x2_ieee(sc_word);
     let d = select(sc_pair.x, sc_pair.y, (b & 1u) != 0u);
     let blk_u32 = (tok * n_blk + b) * 4u;
     let byte_idx = l & 15u;
@@ -5382,6 +5529,17 @@ struct Params {
 @group(0) @binding(2) var<storage, read> w_scales: array<u32>;
 @group(0) @binding(3) var<storage, read> tokens: array<i32>;
 @group(0) @binding(4) var<storage, read_write> out_buf: array<f32>;
+
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
 
 fn rd_qs_u8(byte_off: u32) -> u32 {
     return (w_qs[byte_off >> 2u] >> ((byte_off & 3u) * 8u)) & 0xFFu;
@@ -5414,7 +5572,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let qh_off = bp + 128u + n * 32u;
     let sc_off = bp + 192u + n * 8u;
     let d_word = w_scales[tok * params.extra0 + (sb >> 1u)];
-    let d_pair = unpack2x16float(d_word);
+    let d_pair = unpack_f16x2_ieee(d_word);
     let d = select(d_pair.x, d_pair.y, (sb & 1u) != 0u);
     let is_idx = l >> 4u;
     let qh = rd_qs_u8(qh_off + l);
@@ -5454,12 +5612,23 @@ struct Params {
 @group(0) @binding(4) var<storage, read> tokens: array<i32>;
 @group(0) @binding(5) var<storage, read_write> out_buf: array<f32>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn rd_half(word: u32, is_hi: bool, is_bf16: bool) -> f32 {
     if (is_bf16) {
         let bits = select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, is_hi);
         return bitcast<f32>(bits);
     }
-    let p = unpack2x16float(word);
+    let p = unpack_f16x2_ieee(word);
     return select(p.x, p.y, is_hi);
 }
 
@@ -5585,6 +5754,16 @@ struct Params {
 @group(0) @binding(1) var<storage, read> src: array<f32>;
 @group(0) @binding(2) var<storage, read_write> cache_u32: array<u32>;
 
+fn pack_f16x2_safe(v: vec2<f32>) -> u32 {
+    let bits = bitcast<vec2<u32>>(v);
+    let abs_b = bits & vec2<u32>(0x7FFFFFFFu);
+    let is_nan = abs_b > vec2<u32>(0x7F800000u);
+    let is_huge = abs_b >= vec2<u32>(0x477FE000u);
+    let clamped = bitcast<vec2<f32>>((bits & vec2<u32>(0x80000000u)) | vec2<u32>(0x477FE000u));
+    let clean = select(select(v, clamped, is_huge), vec2<f32>(0.0), is_nan);
+    return pack2x16float(clean);
+}
+
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>,
         @builtin(num_workgroups) num_wg: vec3<u32>) {
@@ -5596,7 +5775,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
         let t = idx / d_u32;
         let p = idx - t * d_u32;
         let src_base = t * params.D + p * 2u;
-        let packed = pack2x16float(vec2<f32>(src[src_base], src[src_base + 1u]));
+        let packed = pack_f16x2_safe(vec2<f32>(src[src_base], src[src_base + 1u]));
         if (params.mode == 0u) {
             let pos = params.n_past + t;
             if (pos < params.cache_len) {
@@ -5604,8 +5783,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
             }
         } else {
             let rlen = max(1u, select(params.cache_len, params.ring_len, params.ring_len > 0u));
-            let pos = (params.n_past + t) % rlen;
-            cache_u32[pos * d_u32 + p] = packed;
+            if (t + rlen >= params.L) {
+                let pos = (params.n_past + t) % rlen;
+                cache_u32[pos * d_u32 + p] = packed;
+            }
         }
         idx = idx + stride;
     }
@@ -5659,6 +5840,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
             in_bounds = dst_pos < params.cache_len;
         } else {
             let rlen = max(1u, select(params.cache_len, params.ring_len, params.ring_len > 0u));
+            in_bounds = (t + rlen >= params.L);
             dst_pos = dst_pos % rlen;
         }
         if (in_bounds) {
@@ -5722,6 +5904,16 @@ struct Params {
 @group(0) @binding(2) var<storage, read> freqs: array<f32>;
 @group(0) @binding(3) var<storage, read_write> cache_u32: array<u32>;
 
+fn pack_f16x2_safe(v: vec2<f32>) -> u32 {
+    let bits = bitcast<vec2<u32>>(v);
+    let abs_b = bits & vec2<u32>(0x7FFFFFFFu);
+    let is_nan = abs_b > vec2<u32>(0x7F800000u);
+    let is_huge = abs_b >= vec2<u32>(0x477FE000u);
+    let clamped = bitcast<vec2<f32>>((bits & vec2<u32>(0x80000000u)) | vec2<u32>(0x477FE000u));
+    let clean = select(select(v, clamped, is_huge), vec2<f32>(0.0), is_nan);
+    return pack2x16float(clean);
+}
+
 fn calc_freq(i: u32) -> f32 {
     var freq = exp(-2.0 * f32(i) / f32(params.rope_dim) * log(params.freq_base));
     if (params.has_freqs != 0u && i < params.freqs_len) {
@@ -5754,6 +5946,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
             in_bounds = dst_pos < params.cache_len;
         } else {
             let rlen = max(1u, select(params.cache_len, params.ring_len, params.ring_len > 0u));
+            in_bounds = (t + rlen >= params.L);
             dst_pos = dst_pos % rlen;
         }
         if (in_bounds) {
@@ -5771,8 +5964,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
                     let b0 = x[src_base + 2u * i0 + 1u];
                     let a1 = x[src_base + 2u * i1];
                     let b1 = x[src_base + 2u * i1 + 1u];
-                    cache_u32[dst_u32_base + i0] = pack2x16float(vec2<f32>(a0 * c0 - b0 * s0, a0 * s0 + b0 * c0));
-                    cache_u32[dst_u32_base + i1] = pack2x16float(vec2<f32>(a1 * c1 - b1 * s1, a1 * s1 + b1 * c1));
+                    cache_u32[dst_u32_base + i0] = pack_f16x2_safe(vec2<f32>(a0 * c0 - b0 * s0, a0 * s0 + b0 * c0));
+                    cache_u32[dst_u32_base + i1] = pack_f16x2_safe(vec2<f32>(a1 * c1 - b1 * s1, a1 * s1 + b1 * c1));
                 } else {
                     let a0 = x[src_base + i0];
                     let b0 = x[src_base + i0 + half_rope];
@@ -5782,14 +5975,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>,
                     let y_hi0 = a0 * s0 + b0 * c0;
                     let y_lo1 = a1 * c1 - b1 * s1;
                     let y_hi1 = a1 * s1 + b1 * c1;
-                    cache_u32[dst_u32_base + p]                = pack2x16float(vec2<f32>(y_lo0, y_lo1));
-                    cache_u32[dst_u32_base + q_rope + p]       = pack2x16float(vec2<f32>(y_hi0, y_hi1));
+                    cache_u32[dst_u32_base + p]                = pack_f16x2_safe(vec2<f32>(y_lo0, y_lo1));
+                    cache_u32[dst_u32_base + q_rope + p]       = pack_f16x2_safe(vec2<f32>(y_hi0, y_hi1));
                 }
             } else {
                 let d0 = params.rope_dim + (p - q_rope) * 4u;
                 let u_off = d0 >> 1u;
-                cache_u32[dst_u32_base + u_off]      = pack2x16float(vec2<f32>(x[src_base + d0],      x[src_base + d0 + 1u]));
-                cache_u32[dst_u32_base + u_off + 1u] = pack2x16float(vec2<f32>(x[src_base + d0 + 2u], x[src_base + d0 + 3u]));
+                cache_u32[dst_u32_base + u_off]      = pack_f16x2_safe(vec2<f32>(x[src_base + d0],      x[src_base + d0 + 1u]));
+                cache_u32[dst_u32_base + u_off + 1u] = pack_f16x2_safe(vec2<f32>(x[src_base + d0 + 2u], x[src_base + d0 + 3u]));
             }
         }
         idx = idx + stride;
@@ -5979,6 +6172,17 @@ var<workgroup> smem_part: array<f32, 128>;
 var<workgroup> smem_scores: array<f32, 32>;
 var<workgroup> smem_p: array<f32, 32>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 @compute @workgroup_size(128)
 fn main(@builtin(workgroup_id) wg: vec3<u32>,
         @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -6032,8 +6236,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             while (v < hd_v4) {
                 let d0 = v * 4u;
                 let qv = vec4<f32>(sq[d0], sq[d0 + 1u], sq[d0 + 2u], sq[d0 + 3u]);
-                let p0 = unpack2x16float(k_u32[k_base + v * 2u]);
-                let p1 = unpack2x16float(k_u32[k_base + v * 2u + 1u]);
+                let p0 = unpack_f16x2_ieee(k_u32[k_base + v * 2u]);
+                let p1 = unpack_f16x2_ieee(k_u32[k_base + v * 2u + 1u]);
                 psum = psum + dot(qv, vec4<f32>(p0.x, p0.y, p1.x, p1.y));
                 v = v + 4u;
             }
@@ -6082,11 +6286,11 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             let slot_j = select(jj, jj % safe_ring, params.attn_mode == 0u && params.ring_len > 0u);
             let v_base = slot_j * kv_u32 + kvh * hd_u32;
             if (lid.x < hd) {
-                let vp0 = unpack2x16float(v_u32[v_base + d0_u]);
+                let vp0 = unpack_f16x2_ieee(v_u32[v_base + d0_u]);
                 acc0 = fma(p, select(vp0.x, vp0.y, d0_hi), acc0);
             }
             if (lid.x + 128u < hd) {
-                let vp1 = unpack2x16float(v_u32[v_base + d1_u]);
+                let vp1 = unpack_f16x2_ieee(v_u32[v_base + d1_u]);
                 acc1 = fma(p, select(vp1.x, vp1.y, d0_hi), acc1);
             }
         }
@@ -6345,11 +6549,22 @@ struct Params {
 
 var<workgroup> smem: array<f32, 264>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn dot_f16_v4(qv: vec4<u32>, x0: vec4<f32>, x1: vec4<f32>) -> f32 {
-    let p0 = unpack2x16float(qv.x);
-    let p1 = unpack2x16float(qv.y);
-    let p2 = unpack2x16float(qv.z);
-    let p3 = unpack2x16float(qv.w);
+    let p0 = unpack_f16x2_ieee(qv.x);
+    let p1 = unpack_f16x2_ieee(qv.y);
+    let p2 = unpack_f16x2_ieee(qv.z);
+    let p3 = unpack_f16x2_ieee(qv.w);
     return dot(vec4<f32>(p0.x, p0.y, p1.x, p1.y), x0) + dot(vec4<f32>(p2.x, p2.y, p3.x, p3.y), x1);
 }
 
@@ -6524,6 +6739,17 @@ struct Params {
 
 var<workgroup> smem: array<f32, 264>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn unpack_s8x4(u: u32) -> vec4<f32> {
     let b = vec4<u32>(u, u >> 8u, u >> 16u, u >> 24u) & vec4<u32>(0xFFu);
     return vec4<f32>(b ^ vec4<u32>(0x80u)) - vec4<f32>(128.0);
@@ -6572,13 +6798,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             let xv2 = x[x_base + v * 4u + 2u];
             let xv3 = x[x_base + v * 4u + 3u];
 
-            let sp0 = unpack2x16float(w_scales[s0 + b_u]);
+            let sp0 = unpack_f16x2_ieee(w_scales[s0 + b_u]);
             acc0 = fma(select(sp0.x, sp0.y, b_hi), dot_q8_v4(w_qs[w0 + v], xv0, xv1, xv2, xv3), acc0);
-            let sp1 = unpack2x16float(w_scales[s1 + b_u]);
+            let sp1 = unpack_f16x2_ieee(w_scales[s1 + b_u]);
             acc1 = fma(select(sp1.x, sp1.y, b_hi), dot_q8_v4(w_qs[w1 + v], xv0, xv1, xv2, xv3), acc1);
-            let sp2 = unpack2x16float(w_scales[s2 + b_u]);
+            let sp2 = unpack_f16x2_ieee(w_scales[s2 + b_u]);
             acc2 = fma(select(sp2.x, sp2.y, b_hi), dot_q8_v4(w_qs[w2 + v], xv0, xv1, xv2, xv3), acc2);
-            let sp3 = unpack2x16float(w_scales[s3 + b_u]);
+            let sp3 = unpack_f16x2_ieee(w_scales[s3 + b_u]);
             acc3 = fma(select(sp3.x, sp3.y, b_hi), dot_q8_v4(w_qs[w3 + v], xv0, xv1, xv2, xv3), acc3);
             v = v + 32u;
         }
@@ -6624,6 +6850,17 @@ struct Params {
 @group(0) @binding(6) var<storage, read_write> y: array<f32>;
 
 var<workgroup> smem: array<f32, 264>;
+
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
 
 fn lo_nib4(u: u32) -> vec4<f32> {
     return vec4<f32>(f32(u & 0xFu), f32((u >> 8u) & 0xFu), f32((u >> 16u) & 0xFu), f32((u >> 24u) & 0xFu));
@@ -6678,13 +6915,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             let xs = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
             let x_sum8 = 8.0 * (xs.x + xs.y + xs.z + xs.w);
 
-            let sp0 = unpack2x16float(w_scales[s0 + b_u]);
+            let sp0 = unpack_f16x2_ieee(w_scales[s0 + b_u]);
             acc0 = fma(select(sp0.x, sp0.y, b_hi), dot_q4_blk(w_qs[w0 + b], x0, x1, x2, x3, x4, x5, x6, x7, x_sum8), acc0);
-            let sp1 = unpack2x16float(w_scales[s1 + b_u]);
+            let sp1 = unpack_f16x2_ieee(w_scales[s1 + b_u]);
             acc1 = fma(select(sp1.x, sp1.y, b_hi), dot_q4_blk(w_qs[w1 + b], x0, x1, x2, x3, x4, x5, x6, x7, x_sum8), acc1);
-            let sp2 = unpack2x16float(w_scales[s2 + b_u]);
+            let sp2 = unpack_f16x2_ieee(w_scales[s2 + b_u]);
             acc2 = fma(select(sp2.x, sp2.y, b_hi), dot_q4_blk(w_qs[w2 + b], x0, x1, x2, x3, x4, x5, x6, x7, x_sum8), acc2);
-            let sp3 = unpack2x16float(w_scales[s3 + b_u]);
+            let sp3 = unpack_f16x2_ieee(w_scales[s3 + b_u]);
             acc3 = fma(select(sp3.x, sp3.y, b_hi), dot_q4_blk(w_qs[w3 + b], x0, x1, x2, x3, x4, x5, x6, x7, x_sum8), acc3);
             b = b + 32u;
         }
@@ -6729,6 +6966,17 @@ struct Params {
 @group(0) @binding(5) var<storage, read_write> y: array<f32>;
 
 var<workgroup> smem: array<f32, 264>;
+
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
 
 fn lo_nib4(u: u32) -> vec4<f32> {
     return vec4<f32>(f32(u & 0xFu), f32((u >> 8u) & 0xFu), f32((u >> 16u) & 0xFu), f32((u >> 24u) & 0xFu));
@@ -6793,7 +7041,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             {
                 let base_v4 = (r0 * n_sb + sb) * 9u;
                 let v0 = w_v4[base_v4];
-                let dm = unpack2x16float(v0.x);
+                let dm = unpack_f16x2_ieee(v0.x);
                 let sm0 = get_sm_k4(2u * g, v0.y, v0.z, v0.w);
                 let sm1 = get_sm_k4(2u * g + 1u, v0.y, v0.z, v0.w);
                 let q = w_v4[base_v4 + 1u + rem8];
@@ -6805,7 +7053,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             {
                 let base_v4 = (r1 * n_sb + sb) * 9u;
                 let v0 = w_v4[base_v4];
-                let dm = unpack2x16float(v0.x);
+                let dm = unpack_f16x2_ieee(v0.x);
                 let sm0 = get_sm_k4(2u * g, v0.y, v0.z, v0.w);
                 let sm1 = get_sm_k4(2u * g + 1u, v0.y, v0.z, v0.w);
                 let q = w_v4[base_v4 + 1u + rem8];
@@ -6817,7 +7065,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             {
                 let base_v4 = (r2 * n_sb + sb) * 9u;
                 let v0 = w_v4[base_v4];
-                let dm = unpack2x16float(v0.x);
+                let dm = unpack_f16x2_ieee(v0.x);
                 let sm0 = get_sm_k4(2u * g, v0.y, v0.z, v0.w);
                 let sm1 = get_sm_k4(2u * g + 1u, v0.y, v0.z, v0.w);
                 let q = w_v4[base_v4 + 1u + rem8];
@@ -6829,7 +7077,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             {
                 let base_v4 = (r3 * n_sb + sb) * 9u;
                 let v0 = w_v4[base_v4];
-                let dm = unpack2x16float(v0.x);
+                let dm = unpack_f16x2_ieee(v0.x);
                 let sm0 = get_sm_k4(2u * g, v0.y, v0.z, v0.w);
                 let sm1 = get_sm_k4(2u * g + 1u, v0.y, v0.z, v0.w);
                 let q = w_v4[base_v4 + 1u + rem8];
@@ -6881,6 +7129,17 @@ struct Params {
 @group(0) @binding(6) var<storage, read_write> y: array<f32>;
 
 var<workgroup> smem: array<f32, 264>;
+
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
 
 fn q6_unpack4(ql_w: u32, qh_w: u32, ql_sh: u32, qh_sh: u32) -> vec4<f32> {
     let q0 = ((ql_w >> ql_sh) & 0xFu) | (((qh_w >> qh_sh) & 3u) << 4u);
@@ -6952,25 +7211,25 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
 
             {
                 let b0 = (r0 * n_sb + sb) * 13u;
-                let dp = unpack2x16float(w_scales[r0 * row_sc + sb_u]);
+                let dp = unpack_f16x2_ieee(w_scales[r0 * row_sc + sb_u]);
                 let ds = select(dp.x, dp.y, sb_hi) * rd_sc_i8(w_qs[b0 + 12u], sc_idx);
                 acc0 = fma(ds, dot_q6_16(w_qs[b0 + ql_off], w_qs[b0 + qh_off], ql_sh, qh_sh, x0, x1, x2, x3, xsum32), acc0);
             }
             {
                 let b1 = (r1 * n_sb + sb) * 13u;
-                let dp = unpack2x16float(w_scales[r1 * row_sc + sb_u]);
+                let dp = unpack_f16x2_ieee(w_scales[r1 * row_sc + sb_u]);
                 let ds = select(dp.x, dp.y, sb_hi) * rd_sc_i8(w_qs[b1 + 12u], sc_idx);
                 acc1 = fma(ds, dot_q6_16(w_qs[b1 + ql_off], w_qs[b1 + qh_off], ql_sh, qh_sh, x0, x1, x2, x3, xsum32), acc1);
             }
             {
                 let b2 = (r2 * n_sb + sb) * 13u;
-                let dp = unpack2x16float(w_scales[r2 * row_sc + sb_u]);
+                let dp = unpack_f16x2_ieee(w_scales[r2 * row_sc + sb_u]);
                 let ds = select(dp.x, dp.y, sb_hi) * rd_sc_i8(w_qs[b2 + 12u], sc_idx);
                 acc2 = fma(ds, dot_q6_16(w_qs[b2 + ql_off], w_qs[b2 + qh_off], ql_sh, qh_sh, x0, x1, x2, x3, xsum32), acc2);
             }
             {
                 let b3 = (r3 * n_sb + sb) * 13u;
-                let dp = unpack2x16float(w_scales[r3 * row_sc + sb_u]);
+                let dp = unpack_f16x2_ieee(w_scales[r3 * row_sc + sb_u]);
                 let ds = select(dp.x, dp.y, sb_hi) * rd_sc_i8(w_qs[b3 + 12u], sc_idx);
                 acc3 = fma(ds, dot_q6_16(w_qs[b3 + ql_off], w_qs[b3 + qh_off], ql_sh, qh_sh, x0, x1, x2, x3, xsum32), acc3);
             }
@@ -7021,6 +7280,17 @@ struct Params {
 
 var<workgroup> smem: array<f32, 264>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn unpack_u8x4(u: u32) -> vec4<f32> {
     return vec4<f32>(f32(u & 0xFFu), f32((u >> 8u) & 0xFFu), f32((u >> 16u) & 0xFFu), f32(u >> 24u));
 }
@@ -7033,7 +7303,7 @@ fn rd_half(word: u32, is_hi: bool, is_bf16: bool) -> f32 {
         let bits = select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, is_hi);
         return bitcast<f32>(bits);
     }
-    let p = unpack2x16float(word);
+    let p = unpack_f16x2_ieee(word);
     return select(p.x, p.y, is_hi);
 }
 
@@ -7133,6 +7403,17 @@ struct Params {
 
 var<workgroup> smem: array<f32, 264>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn mlx4_lo(u: u32) -> vec4<f32> {
     return vec4<f32>(f32(u & 0xFu), f32((u >> 4u) & 0xFu), f32((u >> 8u) & 0xFu), f32((u >> 12u) & 0xFu));
 }
@@ -7152,7 +7433,7 @@ fn rd_half(word: u32, is_hi: bool, is_bf16: bool) -> f32 {
         let bits = select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, is_hi);
         return bitcast<f32>(bits);
     }
-    let p = unpack2x16float(word);
+    let p = unpack_f16x2_ieee(word);
     return select(p.x, p.y, is_hi);
 }
 
@@ -7255,6 +7536,17 @@ struct Params {
 
 var<workgroup> smem: array<f32, 264>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn unpack_s8x4(u: u32) -> vec4<f32> {
     let b = vec4<u32>(u, u >> 8u, u >> 16u, u >> 24u) & vec4<u32>(0xFFu);
     return vec4<f32>(b ^ vec4<u32>(0x80u)) - vec4<f32>(128.0);
@@ -7294,13 +7586,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             let b = v >> 1u; let b_u = b >> 1u; let b_hi = (b & 1u) != 0u;
             let xv0 = x[x_base + v * 4u + 0u]; let xv1 = x[x_base + v * 4u + 1u];
             let xv2 = x[x_base + v * 4u + 2u]; let xv3 = x[x_base + v * 4u + 3u];
-            let sp0 = unpack2x16float(w_scales[s0 + b_u]);
+            let sp0 = unpack_f16x2_ieee(w_scales[s0 + b_u]);
             acc0 = fma(select(sp0.x, sp0.y, b_hi), dot_q8_v4(w_qs[w0 + v], xv0, xv1, xv2, xv3), acc0);
-            let sp1 = unpack2x16float(w_scales[s1 + b_u]);
+            let sp1 = unpack_f16x2_ieee(w_scales[s1 + b_u]);
             acc1 = fma(select(sp1.x, sp1.y, b_hi), dot_q8_v4(w_qs[w1 + v], xv0, xv1, xv2, xv3), acc1);
-            let sp2 = unpack2x16float(w_scales[s2 + b_u]);
+            let sp2 = unpack_f16x2_ieee(w_scales[s2 + b_u]);
             acc2 = fma(select(sp2.x, sp2.y, b_hi), dot_q8_v4(w_qs[w2 + v], xv0, xv1, xv2, xv3), acc2);
-            let sp3 = unpack2x16float(w_scales[s3 + b_u]);
+            let sp3 = unpack_f16x2_ieee(w_scales[s3 + b_u]);
             acc3 = fma(select(sp3.x, sp3.y, b_hi), dot_q8_v4(w_qs[w3 + v], xv0, xv1, xv2, xv3), acc3);
             v = v + 32u;
         }
@@ -7352,6 +7644,17 @@ struct Params {
 
 var<workgroup> smem: array<f32, 264>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn unpack_u8x4(u: u32) -> vec4<f32> {
     return vec4<f32>(f32(u & 0xFFu), f32((u >> 8u) & 0xFFu), f32((u >> 16u) & 0xFFu), f32(u >> 24u));
 }
@@ -7364,7 +7667,7 @@ fn rd_half(word: u32, is_hi: bool, is_bf16: bool) -> f32 {
         let bits = select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, is_hi);
         return bitcast<f32>(bits);
     }
-    let p = unpack2x16float(word);
+    let p = unpack_f16x2_ieee(word);
     return select(p.x, p.y, is_hi);
 }
 
@@ -7461,6 +7764,17 @@ struct Params {
 
 var<workgroup> smem: array<f32, 264>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn mlx4_lo(u: u32) -> vec4<f32> {
     return vec4<f32>(f32(u & 0xFu), f32((u >> 4u) & 0xFu), f32((u >> 8u) & 0xFu), f32((u >> 12u) & 0xFu));
 }
@@ -7480,7 +7794,7 @@ fn rd_half(word: u32, is_hi: bool, is_bf16: bool) -> f32 {
         let bits = select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, is_hi);
         return bitcast<f32>(bits);
     }
-    let p = unpack2x16float(word);
+    let p = unpack_f16x2_ieee(word);
     return select(p.x, p.y, is_hi);
 }
 
@@ -7709,9 +8023,20 @@ struct Params {
 var<workgroup> tileA: array<f32, 1024>;
 var<workgroup> tileB: array<f32, 2048>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn store_b8_f16(k0: u32, col: u32, q: vec4<u32>) {
-    let p0 = unpack2x16float(q.x); let p1 = unpack2x16float(q.y);
-    let p2 = unpack2x16float(q.z); let p3 = unpack2x16float(q.w);
+    let p0 = unpack_f16x2_ieee(q.x); let p1 = unpack_f16x2_ieee(q.y);
+    let p2 = unpack_f16x2_ieee(q.z); let p3 = unpack_f16x2_ieee(q.w);
     tileB[(k0 + 0u) * 64u + col] = p0.x; tileB[(k0 + 1u) * 64u + col] = p0.y;
     tileB[(k0 + 2u) * 64u + col] = p1.x; tileB[(k0 + 3u) * 64u + col] = p1.y;
     tileB[(k0 + 4u) * 64u + col] = p2.x; tileB[(k0 + 5u) * 64u + col] = p2.y;
@@ -7946,6 +8271,17 @@ struct Params {
 var<workgroup> tileA: array<f32, 1024>;
 var<workgroup> tileB: array<f32, 2048>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn unpack_s8x4(u: u32) -> vec4<f32> {
     let b = vec4<u32>(u, u >> 8u, u >> 16u, u >> 24u) & vec4<u32>(0xFFu);
     return vec4<f32>(b ^ vec4<u32>(0x80u)) - vec4<f32>(128.0);
@@ -7999,7 +8335,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
         }
 
         if (gn < params.N) {
-            let sp = unpack2x16float(w_scales[gn * row_sc + (b >> 1u)]);
+            let sp = unpack_f16x2_ieee(w_scales[gn * row_sc + (b >> 1u)]);
             let d = select(sp.x, sp.y, (b & 1u) != 0u);
             let q = w_qs[gn * n_v4 + b * 2u + b_half];
             store_b4(k_off_b + 0u,  b_row, unpack_s8x4(q.x) * d);
@@ -8058,6 +8394,17 @@ struct Params {
 var<workgroup> tileA: array<f32, 1024>;
 var<workgroup> tileB: array<f32, 2048>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn nib4_sel(u: u32, is_hi: bool) -> vec4<f32> {
     let sh = select(0u, 4u, is_hi);
     return vec4<f32>(f32((u >> sh) & 0xFu), f32((u >> (8u + sh)) & 0xFu),
@@ -8112,7 +8459,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
         }
 
         if (gn < params.N) {
-            let sp = unpack2x16float(w_scales[gn * row_sc + (b >> 1u)]);
+            let sp = unpack_f16x2_ieee(w_scales[gn * row_sc + (b >> 1u)]);
             let d = select(sp.x, sp.y, (b & 1u) != 0u);
             let q = w_qs[gn * n_blk + b];
             store_b4(k_off_b + 0u,  b_row, nib4_sel(q.x, is_hi) * d);
@@ -8169,6 +8516,17 @@ struct Params {
 
 var<workgroup> tileA: array<f32, 1024>;
 var<workgroup> tileB: array<f32, 2048>;
+
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
 
 fn nib4_sel(u: u32, is_hi: bool) -> vec4<f32> {
     let sh = select(0u, 4u, is_hi);
@@ -8237,7 +8595,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             let is_hi = (sub_idx & 1u) != 0u;
             let sb_v4 = (gn * n_sb + sb) * 9u;
             let v0 = w_v4[sb_v4];
-            let dm = unpack2x16float(v0.x);
+            let dm = unpack_f16x2_ieee(v0.x);
             let sm = get_sm_k4(sub_idx, v0.y, v0.z, v0.w);
             let d_eff = vec4<f32>(dm.x * sm.x);
             let m_eff = vec4<f32>(-dm.y * sm.y);
@@ -8297,6 +8655,17 @@ struct Params {
 
 var<workgroup> tileA: array<f32, 1024>;
 var<workgroup> tileB: array<f32, 2048>;
+
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
 
 fn q6_unpack4(ql_w: u32, qh_w: u32, ql_sh: u32, qh_sh: u32) -> vec4<f32> {
     let q0 = ((ql_w >> ql_sh) & 0xFu) | (((qh_w >> qh_sh) & 3u) << 4u);
@@ -8363,7 +8732,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             let half_blk = sub32 >> 2u;
             let qgrp = sub32 & 3u;
             let sb_v4 = (gn * n_sb + sb) * 13u;
-            let dp = unpack2x16float(w_scales[gn * row_sc + (sb >> 1u)]);
+            let dp = unpack_f16x2_ieee(w_scales[gn * row_sc + (sb >> 1u)]);
             let d = select(dp.x, dp.y, (sb & 1u) != 0u);
             let sc_idx = half_blk * 8u + b_half + qgrp * 2u;
             let ds = d * rd_sc_i8(w_qs[sb_v4 + 12u], sc_idx);
@@ -8428,6 +8797,17 @@ struct Params {
 var<workgroup> tileA: array<f32, 1024>;
 var<workgroup> tileB: array<f32, 2048>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn unpack_u8x4(u: u32) -> vec4<f32> {
     return vec4<f32>(f32(u & 0xFFu), f32((u >> 8u) & 0xFFu), f32((u >> 16u) & 0xFFu), f32(u >> 24u));
 }
@@ -8436,7 +8816,7 @@ fn rd_half(word: u32, is_hi: bool, is_bf16: bool) -> f32 {
         let bits = select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, is_hi);
         return bitcast<f32>(bits);
     }
-    let p = unpack2x16float(word);
+    let p = unpack_f16x2_ieee(word);
     return select(p.x, p.y, is_hi);
 }
 fn store_b4(k0: u32, col: u32, v: vec4<f32>) {
@@ -8552,6 +8932,17 @@ struct Params {
 var<workgroup> tileA: array<f32, 1024>;
 var<workgroup> tileB: array<f32, 2048>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn mlx4_lo(u: u32) -> vec4<f32> {
     return vec4<f32>(f32(u & 0xFu), f32((u >> 4u) & 0xFu), f32((u >> 8u) & 0xFu), f32((u >> 12u) & 0xFu));
 }
@@ -8563,7 +8954,7 @@ fn rd_half(word: u32, is_hi: bool, is_bf16: bool) -> f32 {
         let bits = select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, is_hi);
         return bitcast<f32>(bits);
     }
-    let p = unpack2x16float(word);
+    let p = unpack_f16x2_ieee(word);
     return select(p.x, p.y, is_hi);
 }
 fn store_b4(k0: u32, col: u32, v: vec4<f32>) {
@@ -8752,9 +9143,20 @@ struct Params {
 
 var<workgroup> smem: array<f32, 264>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn dot_f16_v4(qv: vec4<u32>, x0: vec4<f32>, x1: vec4<f32>) -> f32 {
-    let p0 = unpack2x16float(qv.x); let p1 = unpack2x16float(qv.y);
-    let p2 = unpack2x16float(qv.z); let p3 = unpack2x16float(qv.w);
+    let p0 = unpack_f16x2_ieee(qv.x); let p1 = unpack_f16x2_ieee(qv.y);
+    let p2 = unpack_f16x2_ieee(qv.z); let p3 = unpack_f16x2_ieee(qv.w);
     return dot(vec4<f32>(p0.x, p0.y, p1.x, p1.y), x0) + dot(vec4<f32>(p2.x, p2.y, p3.x, p3.y), x1);
 }
 fn glu_act(g: f32, u: f32, mode: u32) -> f32 {
@@ -8905,6 +9307,17 @@ struct Params {
 
 var<workgroup> smem: array<f32, 264>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn unpack_s8x4(u: u32) -> vec4<f32> {
     let b = vec4<u32>(u, u >> 8u, u >> 16u, u >> 24u) & vec4<u32>(0xFFu);
     return vec4<f32>(b ^ vec4<u32>(0x80u)) - vec4<f32>(128.0);
@@ -8945,13 +9358,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             let b = v >> 1u; let b_u = b >> 1u; let b_hi = (b & 1u) != 0u;
             let x0 = x[x_base + v * 4u + 0u]; let x1 = x[x_base + v * 4u + 1u];
             let x2 = x[x_base + v * 4u + 2u]; let x3 = x[x_base + v * 4u + 3u];
-            let gp0 = unpack2x16float(wg_sc[s0 + b_u]);
+            let gp0 = unpack_f16x2_ieee(wg_sc[s0 + b_u]);
             g0 = fma(select(gp0.x, gp0.y, b_hi), dot_q8_v4(wg_qs[w0 + v], x0, x1, x2, x3), g0);
-            let up0 = unpack2x16float(wu_sc[s0 + b_u]);
+            let up0 = unpack_f16x2_ieee(wu_sc[s0 + b_u]);
             u0 = fma(select(up0.x, up0.y, b_hi), dot_q8_v4(wu_qs[w0 + v], x0, x1, x2, x3), u0);
-            let gp1 = unpack2x16float(wg_sc[s1 + b_u]);
+            let gp1 = unpack_f16x2_ieee(wg_sc[s1 + b_u]);
             g1 = fma(select(gp1.x, gp1.y, b_hi), dot_q8_v4(wg_qs[w1 + v], x0, x1, x2, x3), g1);
-            let up1 = unpack2x16float(wu_sc[s1 + b_u]);
+            let up1 = unpack_f16x2_ieee(wu_sc[s1 + b_u]);
             u1 = fma(select(up1.x, up1.y, b_hi), dot_q8_v4(wu_qs[w1 + v], x0, x1, x2, x3), u1);
             v = v + 32u;
         }
@@ -8993,6 +9406,17 @@ struct Params {
 @group(0) @binding(6) var<storage, read_write> y: array<f32>;
 
 var<workgroup> smem: array<f32, 264>;
+
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
 
 fn lo_nib4(u: u32) -> vec4<f32> {
     return vec4<f32>(f32(u & 0xFu), f32((u >> 8u) & 0xFu), f32((u >> 16u) & 0xFu), f32((u >> 24u) & 0xFu));
@@ -9042,13 +9466,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             let x4 = x[xb + 4u]; let x5 = x[xb + 5u]; let x6 = x[xb + 6u]; let x7 = x[xb + 7u];
             let xs = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
             let xsum8 = 8.0 * (xs.x + xs.y + xs.z + xs.w);
-            let gp0 = unpack2x16float(wg_sc[s0 + b_u]);
+            let gp0 = unpack_f16x2_ieee(wg_sc[s0 + b_u]);
             g0 = fma(select(gp0.x, gp0.y, b_hi), dot_q4_blk(wg_qs[w0 + b], x0, x1, x2, x3, x4, x5, x6, x7, xsum8), g0);
-            let up0 = unpack2x16float(wu_sc[s0 + b_u]);
+            let up0 = unpack_f16x2_ieee(wu_sc[s0 + b_u]);
             u0 = fma(select(up0.x, up0.y, b_hi), dot_q4_blk(wu_qs[w0 + b], x0, x1, x2, x3, x4, x5, x6, x7, xsum8), u0);
-            let gp1 = unpack2x16float(wg_sc[s1 + b_u]);
+            let gp1 = unpack_f16x2_ieee(wg_sc[s1 + b_u]);
             g1 = fma(select(gp1.x, gp1.y, b_hi), dot_q4_blk(wg_qs[w1 + b], x0, x1, x2, x3, x4, x5, x6, x7, xsum8), g1);
-            let up1 = unpack2x16float(wu_sc[s1 + b_u]);
+            let up1 = unpack_f16x2_ieee(wu_sc[s1 + b_u]);
             u1 = fma(select(up1.x, up1.y, b_hi), dot_q4_blk(wu_qs[w1 + b], x0, x1, x2, x3, x4, x5, x6, x7, xsum8), u1);
             b = b + 32u;
         }
@@ -9088,6 +9512,17 @@ struct Params {
 @group(0) @binding(4) var<storage, read_write> y: array<f32>;
 
 var<workgroup> smem: array<f32, 264>;
+
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
 
 fn lo_nib4(u: u32) -> vec4<f32> {
     return vec4<f32>(f32(u & 0xFu), f32((u >> 8u) & 0xFu), f32((u >> 16u) & 0xFu), f32((u >> 24u) & 0xFu));
@@ -9139,14 +9574,14 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
 
             {
                 let b0 = (r0 * n_sb + sb) * 9u;
-                let vg = wg_v4[b0]; let dmg = unpack2x16float(vg.x);
+                let vg = wg_v4[b0]; let dmg = unpack_f16x2_ieee(vg.x);
                 let sm0g = get_sm_k4(2u * g, vg.y, vg.z, vg.w); let sm1g = get_sm_k4(2u * g + 1u, vg.y, vg.z, vg.w);
                 let qg = wg_v4[b0 + 1u + rem8];
                 let dlo = dot(lo_nib4(qg.x), xl0) + dot(lo_nib4(qg.y), xl1) + dot(lo_nib4(qg.z), xl2) + dot(lo_nib4(qg.w), xl3);
                 let dhi = dot(hi_nib4(qg.x), xh0) + dot(hi_nib4(qg.y), xh1) + dot(hi_nib4(qg.z), xh2) + dot(hi_nib4(qg.w), xh3);
                 g0 = fma(dmg.x * sm0g.x, dlo, fma(-dmg.y * sm0g.y, xsum_lo, fma(dmg.x * sm1g.x, dhi, fma(-dmg.y * sm1g.y, xsum_hi, g0))));
 
-                let vu = wu_v4[b0]; let dmu = unpack2x16float(vu.x);
+                let vu = wu_v4[b0]; let dmu = unpack_f16x2_ieee(vu.x);
                 let sm0u = get_sm_k4(2u * g, vu.y, vu.z, vu.w); let sm1u = get_sm_k4(2u * g + 1u, vu.y, vu.z, vu.w);
                 let qu = wu_v4[b0 + 1u + rem8];
                 let ulo = dot(lo_nib4(qu.x), xl0) + dot(lo_nib4(qu.y), xl1) + dot(lo_nib4(qu.z), xl2) + dot(lo_nib4(qu.w), xl3);
@@ -9155,14 +9590,14 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             }
             {
                 let b1 = (r1 * n_sb + sb) * 9u;
-                let vg = wg_v4[b1]; let dmg = unpack2x16float(vg.x);
+                let vg = wg_v4[b1]; let dmg = unpack_f16x2_ieee(vg.x);
                 let sm0g = get_sm_k4(2u * g, vg.y, vg.z, vg.w); let sm1g = get_sm_k4(2u * g + 1u, vg.y, vg.z, vg.w);
                 let qg = wg_v4[b1 + 1u + rem8];
                 let dlo = dot(lo_nib4(qg.x), xl0) + dot(lo_nib4(qg.y), xl1) + dot(lo_nib4(qg.z), xl2) + dot(lo_nib4(qg.w), xl3);
                 let dhi = dot(hi_nib4(qg.x), xh0) + dot(hi_nib4(qg.y), xh1) + dot(hi_nib4(qg.z), xh2) + dot(hi_nib4(qg.w), xh3);
                 g1 = fma(dmg.x * sm0g.x, dlo, fma(-dmg.y * sm0g.y, xsum_lo, fma(dmg.x * sm1g.x, dhi, fma(-dmg.y * sm1g.y, xsum_hi, g1))));
 
-                let vu = wu_v4[b1]; let dmu = unpack2x16float(vu.x);
+                let vu = wu_v4[b1]; let dmu = unpack_f16x2_ieee(vu.x);
                 let sm0u = get_sm_k4(2u * g, vu.y, vu.z, vu.w); let sm1u = get_sm_k4(2u * g + 1u, vu.y, vu.z, vu.w);
                 let qu = wu_v4[b1 + 1u + rem8];
                 let ulo = dot(lo_nib4(qu.x), xl0) + dot(lo_nib4(qu.y), xl1) + dot(lo_nib4(qu.z), xl2) + dot(lo_nib4(qu.w), xl3);
@@ -9209,6 +9644,17 @@ struct Params {
 @group(0) @binding(6) var<storage, read_write> y: array<f32>;
 
 var<workgroup> smem: array<f32, 264>;
+
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
 
 fn q6_unpack4(ql_w: u32, qh_w: u32, ql_sh: u32, qh_sh: u32) -> vec4<f32> {
     let q0 = ((ql_w >> ql_sh) & 0xFu) | (((qh_w >> qh_sh) & 3u) << 4u);
@@ -9272,19 +9718,19 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
 
             {
                 let b0 = (r0 * n_sb + sb) * 13u;
-                let dpg = unpack2x16float(wg_sc[r0 * row_sc + sb_u]);
+                let dpg = unpack_f16x2_ieee(wg_sc[r0 * row_sc + sb_u]);
                 let dsg = select(dpg.x, dpg.y, sb_hi) * rd_sc_i8(wg_qs[b0 + 12u], sc_idx);
                 g0 = fma(dsg, dot_q6_16(wg_qs[b0 + ql_off], wg_qs[b0 + qh_off], ql_sh, qh_sh, x0, x1, x2, x3, xsum32), g0);
-                let dpu = unpack2x16float(wu_sc[r0 * row_sc + sb_u]);
+                let dpu = unpack_f16x2_ieee(wu_sc[r0 * row_sc + sb_u]);
                 let dsu = select(dpu.x, dpu.y, sb_hi) * rd_sc_i8(wu_qs[b0 + 12u], sc_idx);
                 u0 = fma(dsu, dot_q6_16(wu_qs[b0 + ql_off], wu_qs[b0 + qh_off], ql_sh, qh_sh, x0, x1, x2, x3, xsum32), u0);
             }
             {
                 let b1 = (r1 * n_sb + sb) * 13u;
-                let dpg = unpack2x16float(wg_sc[r1 * row_sc + sb_u]);
+                let dpg = unpack_f16x2_ieee(wg_sc[r1 * row_sc + sb_u]);
                 let dsg = select(dpg.x, dpg.y, sb_hi) * rd_sc_i8(wg_qs[b1 + 12u], sc_idx);
                 g1 = fma(dsg, dot_q6_16(wg_qs[b1 + ql_off], wg_qs[b1 + qh_off], ql_sh, qh_sh, x0, x1, x2, x3, xsum32), g1);
-                let dpu = unpack2x16float(wu_sc[r1 * row_sc + sb_u]);
+                let dpu = unpack_f16x2_ieee(wu_sc[r1 * row_sc + sb_u]);
                 let dsu = select(dpu.x, dpu.y, sb_hi) * rd_sc_i8(wu_qs[b1 + 12u], sc_idx);
                 u1 = fma(dsu, dot_q6_16(wu_qs[b1 + ql_off], wu_qs[b1 + qh_off], ql_sh, qh_sh, x0, x1, x2, x3, xsum32), u1);
             }
@@ -9331,6 +9777,17 @@ struct Params {
 
 var<workgroup> smem: array<f32, 264>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn unpack_u8x4(u: u32) -> vec4<f32> {
     return vec4<f32>(f32(u & 0xFFu), f32((u >> 8u) & 0xFFu), f32((u >> 16u) & 0xFFu), f32(u >> 24u));
 }
@@ -9343,7 +9800,7 @@ fn rd_half(word: u32, is_hi: bool, is_bf16: bool) -> f32 {
         let bits = select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, is_hi);
         return bitcast<f32>(bits);
     }
-    let p = unpack2x16float(word);
+    let p = unpack_f16x2_ieee(word);
     return select(p.x, p.y, is_hi);
 }
 fn glu_act(g: f32, u: f32, mode: u32) -> f32 {
@@ -9434,6 +9891,17 @@ struct Params {
 
 var<workgroup> smem: array<f32, 264>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn mlx4_lo(u: u32) -> vec4<f32> {
     return vec4<f32>(f32(u & 0xFu), f32((u >> 4u) & 0xFu), f32((u >> 8u) & 0xFu), f32((u >> 12u) & 0xFu));
 }
@@ -9453,7 +9921,7 @@ fn rd_half(word: u32, is_hi: bool, is_bf16: bool) -> f32 {
         let bits = select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, is_hi);
         return bitcast<f32>(bits);
     }
-    let p = unpack2x16float(word);
+    let p = unpack_f16x2_ieee(word);
     return select(p.x, p.y, is_hi);
 }
 fn glu_act(g: f32, u: f32, mode: u32) -> f32 {
@@ -9664,17 +10132,28 @@ var<workgroup> tileA: array<f32, 1024>;
 var<workgroup> tileBg: array<f32, 1024>;
 var<workgroup> tileBu: array<f32, 1024>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn store_bg8(k0: u32, col: u32, q: vec4<u32>) {
-    let p0 = unpack2x16float(q.x); let p1 = unpack2x16float(q.y);
-    let p2 = unpack2x16float(q.z); let p3 = unpack2x16float(q.w);
+    let p0 = unpack_f16x2_ieee(q.x); let p1 = unpack_f16x2_ieee(q.y);
+    let p2 = unpack_f16x2_ieee(q.z); let p3 = unpack_f16x2_ieee(q.w);
     tileBg[(k0 + 0u) * 32u + col] = p0.x; tileBg[(k0 + 1u) * 32u + col] = p0.y;
     tileBg[(k0 + 2u) * 32u + col] = p1.x; tileBg[(k0 + 3u) * 32u + col] = p1.y;
     tileBg[(k0 + 4u) * 32u + col] = p2.x; tileBg[(k0 + 5u) * 32u + col] = p2.y;
     tileBg[(k0 + 6u) * 32u + col] = p3.x; tileBg[(k0 + 7u) * 32u + col] = p3.y;
 }
 fn store_bu8(k0: u32, col: u32, q: vec4<u32>) {
-    let p0 = unpack2x16float(q.x); let p1 = unpack2x16float(q.y);
-    let p2 = unpack2x16float(q.z); let p3 = unpack2x16float(q.w);
+    let p0 = unpack_f16x2_ieee(q.x); let p1 = unpack_f16x2_ieee(q.y);
+    let p2 = unpack_f16x2_ieee(q.z); let p3 = unpack_f16x2_ieee(q.w);
     tileBu[(k0 + 0u) * 32u + col] = p0.x; tileBu[(k0 + 1u) * 32u + col] = p0.y;
     tileBu[(k0 + 2u) * 32u + col] = p1.x; tileBu[(k0 + 3u) * 32u + col] = p1.y;
     tileBu[(k0 + 4u) * 32u + col] = p2.x; tileBu[(k0 + 5u) * 32u + col] = p2.y;
@@ -9901,6 +10380,17 @@ var<workgroup> tileA: array<f32, 1024>;
 var<workgroup> tileBg: array<f32, 1024>;
 var<workgroup> tileBu: array<f32, 1024>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn unpack_s8x4(u: u32) -> vec4<f32> {
     let b = vec4<u32>(u, u >> 8u, u >> 16u, u >> 24u) & vec4<u32>(0xFFu);
     return vec4<f32>(b ^ vec4<u32>(0x80u)) - vec4<f32>(128.0);
@@ -9954,7 +10444,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
         }
         if (!is_up) {
             if (gn < params.N) {
-                let sp = unpack2x16float(wg_sc[gn * row_sc + (b >> 1u)]);
+                let sp = unpack_f16x2_ieee(wg_sc[gn * row_sc + (b >> 1u)]);
                 let d = select(sp.x, sp.y, (b & 1u) != 0u);
                 let q = wg_qs[gn * n_v4 + b * 2u + b_half];
                 store_bg4(k_off_b + 0u,  b_row, unpack_s8x4(q.x) * d);
@@ -9964,7 +10454,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             } else { for (var i: u32 = 0u; i < 16u; i = i + 1u) { tileBg[(k_off_b + i) * 32u + b_row] = 0.0; } }
         } else {
             if (gn < params.N) {
-                let sp = unpack2x16float(wu_sc[gn * row_sc + (b >> 1u)]);
+                let sp = unpack_f16x2_ieee(wu_sc[gn * row_sc + (b >> 1u)]);
                 let d = select(sp.x, sp.y, (b & 1u) != 0u);
                 let q = wu_qs[gn * n_v4 + b * 2u + b_half];
                 store_bu4(k_off_b + 0u,  b_row, unpack_s8x4(q.x) * d);
@@ -10015,6 +10505,17 @@ struct Params {
 var<workgroup> tileA: array<f32, 1024>;
 var<workgroup> tileBg: array<f32, 1024>;
 var<workgroup> tileBu: array<f32, 1024>;
+
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
 
 fn nib4_sel(u: u32, is_hi: bool) -> vec4<f32> {
     let sh = select(0u, 4u, is_hi);
@@ -10070,7 +10571,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
         }
         if (!is_up) {
             if (gn < params.N) {
-                let sp = unpack2x16float(wg_sc[gn * row_sc + (b >> 1u)]);
+                let sp = unpack_f16x2_ieee(wg_sc[gn * row_sc + (b >> 1u)]);
                 let d = select(sp.x, sp.y, (b & 1u) != 0u);
                 let q = wg_qs[gn * n_blk + b];
                 store_bg4(k_off_b + 0u,  b_row, nib4_sel(q.x, is_hi) * d);
@@ -10080,7 +10581,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             } else { for (var i: u32 = 0u; i < 16u; i = i + 1u) { tileBg[(k_off_b + i) * 32u + b_row] = 0.0; } }
         } else {
             if (gn < params.N) {
-                let sp = unpack2x16float(wu_sc[gn * row_sc + (b >> 1u)]);
+                let sp = unpack_f16x2_ieee(wu_sc[gn * row_sc + (b >> 1u)]);
                 let d = select(sp.x, sp.y, (b & 1u) != 0u);
                 let q = wu_qs[gn * n_blk + b];
                 store_bu4(k_off_b + 0u,  b_row, nib4_sel(q.x, is_hi) * d);
@@ -10129,6 +10630,17 @@ struct Params {
 var<workgroup> tileA: array<f32, 1024>;
 var<workgroup> tileBg: array<f32, 1024>;
 var<workgroup> tileBu: array<f32, 1024>;
+
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
 
 fn nib4_sel(u: u32, is_hi: bool) -> vec4<f32> {
     let sh = select(0u, 4u, is_hi);
@@ -10191,7 +10703,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
         if (!is_up) {
             if (gn < params.N) {
                 let sb_v4 = (gn * n_sb + sb) * 9u;
-                let v0 = wg_v4[sb_v4]; let dm = unpack2x16float(v0.x);
+                let v0 = wg_v4[sb_v4]; let dm = unpack_f16x2_ieee(v0.x);
                 let sm = get_sm_k4(sub_idx, v0.y, v0.z, v0.w);
                 let de = vec4<f32>(dm.x * sm.x); let me = vec4<f32>(-dm.y * sm.y);
                 let q = wg_v4[sb_v4 + 1u + g * 2u + b_half];
@@ -10203,7 +10715,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
         } else {
             if (gn < params.N) {
                 let sb_v4 = (gn * n_sb + sb) * 9u;
-                let v0 = wu_v4[sb_v4]; let dm = unpack2x16float(v0.x);
+                let v0 = wu_v4[sb_v4]; let dm = unpack_f16x2_ieee(v0.x);
                 let sm = get_sm_k4(sub_idx, v0.y, v0.z, v0.w);
                 let de = vec4<f32>(dm.x * sm.x); let me = vec4<f32>(-dm.y * sm.y);
                 let q = wu_v4[sb_v4 + 1u + g * 2u + b_half];
@@ -10255,6 +10767,17 @@ struct Params {
 var<workgroup> tileA: array<f32, 1024>;
 var<workgroup> tileBg: array<f32, 1024>;
 var<workgroup> tileBu: array<f32, 1024>;
+
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
 
 fn q6_unpack4(ql_w: u32, qh_w: u32, ql_sh: u32, qh_sh: u32) -> vec4<f32> {
     let q0 = ((ql_w >> ql_sh) & 0xFu) | (((qh_w >> qh_sh) & 3u) << 4u);
@@ -10324,7 +10847,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
         if (!is_up) {
             if (gn < params.N) {
                 let sb_v4 = (gn * n_sb + sb) * 13u;
-                let dp = unpack2x16float(wg_sc[gn * row_sc + (sb >> 1u)]);
+                let dp = unpack_f16x2_ieee(wg_sc[gn * row_sc + (sb >> 1u)]);
                 let ds = select(dp.x, dp.y, (sb & 1u) != 0u) * rd_sc_i8(wg_qs[sb_v4 + 12u], sc_idx);
                 let ql = wg_qs[sb_v4 + ql_off]; let qh = wg_qs[sb_v4 + qh_off];
                 store_bg4(k_off_b + 0u,  b_row, q6_unpack4(ql.x, qh.x, ql_sh, qh_sh) * ds);
@@ -10335,7 +10858,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
         } else {
             if (gn < params.N) {
                 let sb_v4 = (gn * n_sb + sb) * 13u;
-                let dp = unpack2x16float(wu_sc[gn * row_sc + (sb >> 1u)]);
+                let dp = unpack_f16x2_ieee(wu_sc[gn * row_sc + (sb >> 1u)]);
                 let ds = select(dp.x, dp.y, (sb & 1u) != 0u) * rd_sc_i8(wu_qs[sb_v4 + 12u], sc_idx);
                 let ql = wu_qs[sb_v4 + ql_off]; let qh = wu_qs[sb_v4 + qh_off];
                 store_bu4(k_off_b + 0u,  b_row, q6_unpack4(ql.x, qh.x, ql_sh, qh_sh) * ds);
@@ -10389,6 +10912,17 @@ var<workgroup> tileA: array<f32, 1024>;
 var<workgroup> tileBg: array<f32, 1024>;
 var<workgroup> tileBu: array<f32, 1024>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn unpack_u8x4(u: u32) -> vec4<f32> {
     return vec4<f32>(f32(u & 0xFFu), f32((u >> 8u) & 0xFFu), f32((u >> 16u) & 0xFFu), f32(u >> 24u));
 }
@@ -10397,7 +10931,7 @@ fn rd_half(word: u32, is_hi: bool, is_bf16: bool) -> f32 {
         let bits = select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, is_hi);
         return bitcast<f32>(bits);
     }
-    let p = unpack2x16float(word);
+    let p = unpack_f16x2_ieee(word);
     return select(p.x, p.y, is_hi);
 }
 fn store_bg4(k0: u32, col: u32, v: vec4<f32>) {
@@ -10520,6 +11054,17 @@ var<workgroup> tileA: array<f32, 1024>;
 var<workgroup> tileBg: array<f32, 1024>;
 var<workgroup> tileBu: array<f32, 1024>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn mlx4_lo(u: u32) -> vec4<f32> {
     return vec4<f32>(f32(u & 0xFu), f32((u >> 4u) & 0xFu), f32((u >> 8u) & 0xFu), f32((u >> 12u) & 0xFu));
 }
@@ -10531,7 +11076,7 @@ fn rd_half(word: u32, is_hi: bool, is_bf16: bool) -> f32 {
         let bits = select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, is_hi);
         return bitcast<f32>(bits);
     }
-    let p = unpack2x16float(word);
+    let p = unpack_f16x2_ieee(word);
     return select(p.x, p.y, is_hi);
 }
 fn store_bg4(k0: u32, col: u32, v: vec4<f32>) {
@@ -10662,6 +11207,17 @@ struct Params {
 var<workgroup> tileA: array<vec4<f32>, 256>;
 var<workgroup> tileB: array<vec4<f32>, 256>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn unpack_s8x4(u: u32) -> vec4<f32> {
     let b = vec4<u32>(u, u >> 8u, u >> 16u, u >> 24u) & vec4<u32>(0xFFu);
     return vec4<f32>(b ^ vec4<u32>(0x80u)) - vec4<f32>(128.0);
@@ -10669,7 +11225,7 @@ fn unpack_s8x4(u: u32) -> vec4<f32> {
 
 fn load_q8_4(gn: u32, row_u32: u32, u_idx: u32, row_sc: u32, blk: u32) -> vec4<f32> {
     if (gn >= params.N) { return vec4<f32>(0.0); }
-    let sp = unpack2x16float(w_scales[gn * row_sc + (blk >> 1u)]);
+    let sp = unpack_f16x2_ieee(w_scales[gn * row_sc + (blk >> 1u)]);
     let d = select(sp.x, sp.y, (blk & 1u) != 0u);
     return unpack_s8x4(w_qs[gn * row_u32 + u_idx]) * d;
 }
@@ -10800,6 +11356,17 @@ struct Params {
 var<workgroup> tileA: array<vec4<f32>, 256>;
 var<workgroup> tileB: array<vec4<f32>, 256>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn unpack_u8x4(u: u32) -> vec4<f32> {
     return vec4<f32>(f32(u & 0xFFu), f32((u >> 8u) & 0xFFu), f32((u >> 16u) & 0xFFu), f32(u >> 24u));
 }
@@ -10808,7 +11375,7 @@ fn rd_half(word: u32, is_hi: bool, is_bf16: bool) -> f32 {
         let bits = select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, is_hi);
         return bitcast<f32>(bits);
     }
-    let p = unpack2x16float(word);
+    let p = unpack_f16x2_ieee(word);
     return select(p.x, p.y, is_hi);
 }
 fn load_mlx8_4(gn: u32, row_u32: u32, u_idx: u32, row_sc: u32, g: u32, is_bf16: bool) -> vec4<f32> {
@@ -10966,6 +11533,17 @@ struct Params {
 var<workgroup> tileA: array<vec4<f32>, 256>;
 var<workgroup> tileB: array<vec4<f32>, 256>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn unpack_u4x4(u: u32, is_hi: bool) -> vec4<f32> {
     let v = select(u, u >> 16u, is_hi);
     return vec4<f32>(f32(v & 0xFu), f32((v >> 4u) & 0xFu), f32((v >> 8u) & 0xFu), f32((v >> 12u) & 0xFu));
@@ -10975,7 +11553,7 @@ fn rd_half(word: u32, is_hi: bool, is_bf16: bool) -> f32 {
         let bits = select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, is_hi);
         return bitcast<f32>(bits);
     }
-    let p = unpack2x16float(word);
+    let p = unpack_f16x2_ieee(word);
     return select(p.x, p.y, is_hi);
 }
 fn load_mlx4_4(gn: u32, row_u32: u32, u_idx: u32, is_hi: bool, row_sc: u32, g: u32, is_bf16: bool) -> vec4<f32> {
@@ -11115,11 +11693,22 @@ struct Params {
 var<workgroup> tileA: array<vec4<f32>, 256>;
 var<workgroup> tileB: array<vec4<f32>, 256>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn load_f16_4(gn: u32, row_u32: u32, u0: u32) -> vec4<f32> {
     if (gn >= params.N) { return vec4<f32>(0.0); }
     let base = gn * row_u32 + u0;
-    let p0 = unpack2x16float(w[base]);
-    let p1 = unpack2x16float(w[base + 1u]);
+    let p0 = unpack_f16x2_ieee(w[base]);
+    let p1 = unpack_f16x2_ieee(w[base + 1u]);
     return vec4<f32>(p0.x, p0.y, p1.x, p1.y);
 }
 fn write_row4(row: u32, cn0: u32, v: vec4<f32>) {
@@ -11372,6 +11961,17 @@ var<workgroup> tileA:  array<vec4<f32>, 256>;
 var<workgroup> tileBg: array<vec4<f32>, 128>;
 var<workgroup> tileBu: array<vec4<f32>, 128>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn unpack_s8x4(u: u32) -> vec4<f32> {
     let b = vec4<u32>(u, u >> 8u, u >> 16u, u >> 24u) & vec4<u32>(0xFFu);
     return vec4<f32>(b ^ vec4<u32>(0x80u)) - vec4<f32>(128.0);
@@ -11439,19 +12039,19 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
         var b0 = vec4<f32>(0.0); var b1 = vec4<f32>(0.0);
         var b2 = vec4<f32>(0.0); var b3 = vec4<f32>(0.0);
         if (!is_up) {
-            if (n0 + 0u < params.N) { let sp = unpack2x16float(wg_sc[(n0 + 0u) * row_sc + (blk >> 1u)]); b0 = unpack_s8x4(wg_qs[(n0 + 0u) * k_v4 + v_idx]) * select(sp.x, sp.y, blk_hi); }
-            if (n0 + 1u < params.N) { let sp = unpack2x16float(wg_sc[(n0 + 1u) * row_sc + (blk >> 1u)]); b1 = unpack_s8x4(wg_qs[(n0 + 1u) * k_v4 + v_idx]) * select(sp.x, sp.y, blk_hi); }
-            if (n0 + 2u < params.N) { let sp = unpack2x16float(wg_sc[(n0 + 2u) * row_sc + (blk >> 1u)]); b2 = unpack_s8x4(wg_qs[(n0 + 2u) * k_v4 + v_idx]) * select(sp.x, sp.y, blk_hi); }
-            if (n0 + 3u < params.N) { let sp = unpack2x16float(wg_sc[(n0 + 3u) * row_sc + (blk >> 1u)]); b3 = unpack_s8x4(wg_qs[(n0 + 3u) * k_v4 + v_idx]) * select(sp.x, sp.y, blk_hi); }
+            if (n0 + 0u < params.N) { let sp = unpack_f16x2_ieee(wg_sc[(n0 + 0u) * row_sc + (blk >> 1u)]); b0 = unpack_s8x4(wg_qs[(n0 + 0u) * k_v4 + v_idx]) * select(sp.x, sp.y, blk_hi); }
+            if (n0 + 1u < params.N) { let sp = unpack_f16x2_ieee(wg_sc[(n0 + 1u) * row_sc + (blk >> 1u)]); b1 = unpack_s8x4(wg_qs[(n0 + 1u) * k_v4 + v_idx]) * select(sp.x, sp.y, blk_hi); }
+            if (n0 + 2u < params.N) { let sp = unpack_f16x2_ieee(wg_sc[(n0 + 2u) * row_sc + (blk >> 1u)]); b2 = unpack_s8x4(wg_qs[(n0 + 2u) * k_v4 + v_idx]) * select(sp.x, sp.y, blk_hi); }
+            if (n0 + 3u < params.N) { let sp = unpack_f16x2_ieee(wg_sc[(n0 + 3u) * row_sc + (blk >> 1u)]); b3 = unpack_s8x4(wg_qs[(n0 + 3u) * k_v4 + v_idx]) * select(sp.x, sp.y, blk_hi); }
             tileBg[(lk0 + 0u) * 8u + c4] = vec4<f32>(b0.x, b1.x, b2.x, b3.x);
             tileBg[(lk0 + 1u) * 8u + c4] = vec4<f32>(b0.y, b1.y, b2.y, b3.y);
             tileBg[(lk0 + 2u) * 8u + c4] = vec4<f32>(b0.z, b1.z, b2.z, b3.z);
             tileBg[(lk0 + 3u) * 8u + c4] = vec4<f32>(b0.w, b1.w, b2.w, b3.w);
         } else {
-            if (n0 + 0u < params.N) { let sp = unpack2x16float(wu_sc[(n0 + 0u) * row_sc + (blk >> 1u)]); b0 = unpack_s8x4(wu_qs[(n0 + 0u) * k_v4 + v_idx]) * select(sp.x, sp.y, blk_hi); }
-            if (n0 + 1u < params.N) { let sp = unpack2x16float(wu_sc[(n0 + 1u) * row_sc + (blk >> 1u)]); b1 = unpack_s8x4(wu_qs[(n0 + 1u) * k_v4 + v_idx]) * select(sp.x, sp.y, blk_hi); }
-            if (n0 + 2u < params.N) { let sp = unpack2x16float(wu_sc[(n0 + 2u) * row_sc + (blk >> 1u)]); b2 = unpack_s8x4(wu_qs[(n0 + 2u) * k_v4 + v_idx]) * select(sp.x, sp.y, blk_hi); }
-            if (n0 + 3u < params.N) { let sp = unpack2x16float(wu_sc[(n0 + 3u) * row_sc + (blk >> 1u)]); b3 = unpack_s8x4(wu_qs[(n0 + 3u) * k_v4 + v_idx]) * select(sp.x, sp.y, blk_hi); }
+            if (n0 + 0u < params.N) { let sp = unpack_f16x2_ieee(wu_sc[(n0 + 0u) * row_sc + (blk >> 1u)]); b0 = unpack_s8x4(wu_qs[(n0 + 0u) * k_v4 + v_idx]) * select(sp.x, sp.y, blk_hi); }
+            if (n0 + 1u < params.N) { let sp = unpack_f16x2_ieee(wu_sc[(n0 + 1u) * row_sc + (blk >> 1u)]); b1 = unpack_s8x4(wu_qs[(n0 + 1u) * k_v4 + v_idx]) * select(sp.x, sp.y, blk_hi); }
+            if (n0 + 2u < params.N) { let sp = unpack_f16x2_ieee(wu_sc[(n0 + 2u) * row_sc + (blk >> 1u)]); b2 = unpack_s8x4(wu_qs[(n0 + 2u) * k_v4 + v_idx]) * select(sp.x, sp.y, blk_hi); }
+            if (n0 + 3u < params.N) { let sp = unpack_f16x2_ieee(wu_sc[(n0 + 3u) * row_sc + (blk >> 1u)]); b3 = unpack_s8x4(wu_qs[(n0 + 3u) * k_v4 + v_idx]) * select(sp.x, sp.y, blk_hi); }
             tileBu[(lk0 + 0u) * 8u + c4] = vec4<f32>(b0.x, b1.x, b2.x, b3.x);
             tileBu[(lk0 + 1u) * 8u + c4] = vec4<f32>(b0.y, b1.y, b2.y, b3.y);
             tileBu[(lk0 + 2u) * 8u + c4] = vec4<f32>(b0.z, b1.z, b2.z, b3.z);
@@ -11511,6 +12111,17 @@ var<workgroup> tileA:  array<vec4<f32>, 256>;
 var<workgroup> tileBg: array<vec4<f32>, 128>;
 var<workgroup> tileBu: array<vec4<f32>, 128>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn unpack_u8x4(u: u32) -> vec4<f32> {
     return vec4<f32>(f32(u & 0xFFu), f32((u >> 8u) & 0xFFu), f32((u >> 16u) & 0xFFu), f32(u >> 24u));
 }
@@ -11519,7 +12130,7 @@ fn rd_half(word: u32, is_hi: bool, is_bf16: bool) -> f32 {
         let bits = select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, is_hi);
         return bitcast<f32>(bits);
     }
-    let p = unpack2x16float(word);
+    let p = unpack_f16x2_ieee(word);
     return select(p.x, p.y, is_hi);
 }
 fn act_glu4(g: vec4<f32>, u: vec4<f32>) -> vec4<f32> {
@@ -11682,6 +12293,17 @@ var<workgroup> tileA:  array<vec4<f32>, 256>;
 var<workgroup> tileBg: array<vec4<f32>, 128>;
 var<workgroup> tileBu: array<vec4<f32>, 128>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn unpack_u4x4(u: u32, is_hi: bool) -> vec4<f32> {
     let v = select(u, u >> 16u, is_hi);
     return vec4<f32>(f32(v & 0xFu), f32((v >> 4u) & 0xFu), f32((v >> 8u) & 0xFu), f32((v >> 12u) & 0xFu));
@@ -11691,7 +12313,7 @@ fn rd_half(word: u32, is_hi: bool, is_bf16: bool) -> f32 {
         let bits = select((word & 0xFFFFu) << 16u, word & 0xFFFF0000u, is_hi);
         return bitcast<f32>(bits);
     }
-    let p = unpack2x16float(word);
+    let p = unpack_f16x2_ieee(word);
     return select(p.x, p.y, is_hi);
 }
 fn act_glu4(g: vec4<f32>, u: vec4<f32>) -> vec4<f32> {
@@ -11877,6 +12499,17 @@ struct Params {
 
 var<workgroup> smem: array<f32, 264>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn q5_lo4(u: u32, qh4: u32) -> vec4<f32> {
     return vec4<f32>(
         f32((u & 0xFu) | ((qh4 & 1u) << 4u)),
@@ -11944,13 +12577,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             let xs = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
             let x_sum16 = 16.0 * (xs.x + xs.y + xs.z + xs.w);
 
-            let sp0 = unpack2x16float(w_meta[s0 + b_u]);
+            let sp0 = unpack_f16x2_ieee(w_meta[s0 + b_u]);
             acc0 = fma(select(sp0.x, sp0.y, b_hi), dot_q5_blk(w_qs[w0 + b], w_meta[s0 + b], x0, x1, x2, x3, x4, x5, x6, x7, x_sum16), acc0);
-            let sp1 = unpack2x16float(w_meta[s1 + b_u]);
+            let sp1 = unpack_f16x2_ieee(w_meta[s1 + b_u]);
             acc1 = fma(select(sp1.x, sp1.y, b_hi), dot_q5_blk(w_qs[w1 + b], w_meta[s1 + b], x0, x1, x2, x3, x4, x5, x6, x7, x_sum16), acc1);
-            let sp2 = unpack2x16float(w_meta[s2 + b_u]);
+            let sp2 = unpack_f16x2_ieee(w_meta[s2 + b_u]);
             acc2 = fma(select(sp2.x, sp2.y, b_hi), dot_q5_blk(w_qs[w2 + b], w_meta[s2 + b], x0, x1, x2, x3, x4, x5, x6, x7, x_sum16), acc2);
-            let sp3 = unpack2x16float(w_meta[s3 + b_u]);
+            let sp3 = unpack_f16x2_ieee(w_meta[s3 + b_u]);
             acc3 = fma(select(sp3.x, sp3.y, b_hi), dot_q5_blk(w_qs[w3 + b], w_meta[s3 + b], x0, x1, x2, x3, x4, x5, x6, x7, x_sum16), acc3);
             b = b + 32u;
         }
@@ -11997,6 +12630,17 @@ struct Params {
 
 var<workgroup> tileA: array<f32, 1024>;
 var<workgroup> tileB: array<f32, 2048>;
+
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
 
 fn q5_sel4(u: u32, qh4: u32, is_hi: bool) -> vec4<f32> {
     let sh = select(0u, 4u, is_hi);
@@ -12056,7 +12700,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             let mbase = gn * row_meta;
             let qh_raw = w_meta[mbase + b];
             let qh_h = select(qh_raw, qh_raw >> 16u, is_hi);
-            let sp = unpack2x16float(w_meta[mbase + n_blk + (b >> 1u)]);
+            let sp = unpack_f16x2_ieee(w_meta[mbase + n_blk + (b >> 1u)]);
             let d = select(sp.x, sp.y, (b & 1u) != 0u);
             let q = w_qs[gn * n_blk + b];
             store_b4(k_off_b + 0u,  b_row, q5_sel4(q.x, qh_h, is_hi) * d);
@@ -12112,6 +12756,17 @@ struct Params {
 @group(0) @binding(6) var<storage, read_write> y: array<f32>;
 
 var<workgroup> smem: array<f32, 264>;
+
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
 
 fn q5_lo4(u: u32, qh4: u32) -> vec4<f32> {
     return vec4<f32>(
@@ -12177,13 +12832,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             let xs = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
             let xsum16 = 16.0 * (xs.x + xs.y + xs.z + xs.w);
 
-            let gp0 = unpack2x16float(wg_meta[s0 + b_u]);
+            let gp0 = unpack_f16x2_ieee(wg_meta[s0 + b_u]);
             g0 = fma(select(gp0.x, gp0.y, b_hi), dot_q5_blk(wg_qs[w0 + b], wg_meta[s0 + b], x0, x1, x2, x3, x4, x5, x6, x7, xsum16), g0);
-            let up0 = unpack2x16float(wu_meta[s0 + b_u]);
+            let up0 = unpack_f16x2_ieee(wu_meta[s0 + b_u]);
             u0 = fma(select(up0.x, up0.y, b_hi), dot_q5_blk(wu_qs[w0 + b], wu_meta[s0 + b], x0, x1, x2, x3, x4, x5, x6, x7, xsum16), u0);
-            let gp1 = unpack2x16float(wg_meta[s1 + b_u]);
+            let gp1 = unpack_f16x2_ieee(wg_meta[s1 + b_u]);
             g1 = fma(select(gp1.x, gp1.y, b_hi), dot_q5_blk(wg_qs[w1 + b], wg_meta[s1 + b], x0, x1, x2, x3, x4, x5, x6, x7, xsum16), g1);
-            let up1 = unpack2x16float(wu_meta[s1 + b_u]);
+            let up1 = unpack_f16x2_ieee(wu_meta[s1 + b_u]);
             u1 = fma(select(up1.x, up1.y, b_hi), dot_q5_blk(wu_qs[w1 + b], wu_meta[s1 + b], x0, x1, x2, x3, x4, x5, x6, x7, xsum16), u1);
             b = b + 32u;
         }
@@ -12227,6 +12882,17 @@ struct Params {
 var<workgroup> tileA: array<f32, 1024>;
 var<workgroup> tileBg: array<f32, 1024>;
 var<workgroup> tileBu: array<f32, 1024>;
+
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
 
 fn q5_sel4(u: u32, qh4: u32, is_hi: bool) -> vec4<f32> {
     let sh = select(0u, 4u, is_hi);
@@ -12288,7 +12954,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
                 let mbase = gn * row_meta;
                 let qh_raw = wg_meta[mbase + b];
                 let qh_h = select(qh_raw, qh_raw >> 16u, is_hi);
-                let sp = unpack2x16float(wg_meta[mbase + n_blk + (b >> 1u)]);
+                let sp = unpack_f16x2_ieee(wg_meta[mbase + n_blk + (b >> 1u)]);
                 let d = select(sp.x, sp.y, (b & 1u) != 0u);
                 let q = wg_qs[gn * n_blk + b];
                 store_bg4(k_off_b + 0u,  b_row, q5_sel4(q.x, qh_h, is_hi) * d);
@@ -12301,7 +12967,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
                 let mbase = gn * row_meta;
                 let qh_raw = wu_meta[mbase + b];
                 let qh_h = select(qh_raw, qh_raw >> 16u, is_hi);
-                let sp = unpack2x16float(wu_meta[mbase + n_blk + (b >> 1u)]);
+                let sp = unpack_f16x2_ieee(wu_meta[mbase + n_blk + (b >> 1u)]);
                 let d = select(sp.x, sp.y, (b & 1u) != 0u);
                 let q = wu_qs[gn * n_blk + b];
                 store_bu4(k_off_b + 0u,  b_row, q5_sel4(q.x, qh_h, is_hi) * d);
@@ -12352,6 +13018,17 @@ struct Params {
 @group(0) @binding(7) var<storage, read_write> yv: array<f32>;
 
 var<workgroup> smem: array<f32, 264>;
+
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
 
 fn q5_lo4(u: u32, qh4: u32) -> vec4<f32> {
     return vec4<f32>(
@@ -12416,13 +13093,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             let xs = (x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7);
             let xsum16 = 16.0 * (xs.x + xs.y + xs.z + xs.w);
 
-            let sp0 = unpack2x16float(w_meta[s0 + b_u]);
+            let sp0 = unpack_f16x2_ieee(w_meta[s0 + b_u]);
             acc0 = fma(select(sp0.x, sp0.y, b_hi), dot_q5_blk(w_qs[w0 + b], w_meta[s0 + b], x0, x1, x2, x3, x4, x5, x6, x7, xsum16), acc0);
-            let sp1 = unpack2x16float(w_meta[s1 + b_u]);
+            let sp1 = unpack_f16x2_ieee(w_meta[s1 + b_u]);
             acc1 = fma(select(sp1.x, sp1.y, b_hi), dot_q5_blk(w_qs[w1 + b], w_meta[s1 + b], x0, x1, x2, x3, x4, x5, x6, x7, xsum16), acc1);
-            let sp2 = unpack2x16float(w_meta[s2 + b_u]);
+            let sp2 = unpack_f16x2_ieee(w_meta[s2 + b_u]);
             acc2 = fma(select(sp2.x, sp2.y, b_hi), dot_q5_blk(w_qs[w2 + b], w_meta[s2 + b], x0, x1, x2, x3, x4, x5, x6, x7, xsum16), acc2);
-            let sp3 = unpack2x16float(w_meta[s3 + b_u]);
+            let sp3 = unpack_f16x2_ieee(w_meta[s3 + b_u]);
             acc3 = fma(select(sp3.x, sp3.y, b_hi), dot_q5_blk(w_qs[w3 + b], w_meta[s3 + b], x0, x1, x2, x3, x4, x5, x6, x7, xsum16), acc3);
             b = b + 32u;
         }
@@ -12471,6 +13148,17 @@ struct Params {
 @group(0) @binding(5) var<storage, read_write> y: array<f32>;
 
 var<workgroup> smem: array<f32, 264>;
+
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
 
 fn q5k_unpack4(q_w: u32, qh_w: u32, nib_sh: u32, hb_sh: u32) -> vec4<f32> {
     let q0 = ((q_w >> nib_sh) & 0xFu)         | (((qh_w >> hb_sh) & 1u) << 4u);
@@ -12536,7 +13224,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             {
                 let base_v4 = (r0 * n_sb + sb) * 11u;
                 let v0 = w_v4[base_v4];
-                let dm = unpack2x16float(v0.x);
+                let dm = unpack_f16x2_ieee(v0.x);
                 let sm0 = get_sm_k4(sub0, v0.y, v0.z, v0.w);
                 let sm1 = get_sm_k4(sub1, v0.y, v0.z, v0.w);
                 let qh = w_v4[base_v4 + 1u + half];
@@ -12550,7 +13238,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             {
                 let base_v4 = (r1 * n_sb + sb) * 11u;
                 let v0 = w_v4[base_v4];
-                let dm = unpack2x16float(v0.x);
+                let dm = unpack_f16x2_ieee(v0.x);
                 let sm0 = get_sm_k4(sub0, v0.y, v0.z, v0.w);
                 let sm1 = get_sm_k4(sub1, v0.y, v0.z, v0.w);
                 let qh = w_v4[base_v4 + 1u + half];
@@ -12564,7 +13252,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             {
                 let base_v4 = (r2 * n_sb + sb) * 11u;
                 let v0 = w_v4[base_v4];
-                let dm = unpack2x16float(v0.x);
+                let dm = unpack_f16x2_ieee(v0.x);
                 let sm0 = get_sm_k4(sub0, v0.y, v0.z, v0.w);
                 let sm1 = get_sm_k4(sub1, v0.y, v0.z, v0.w);
                 let qh = w_v4[base_v4 + 1u + half];
@@ -12578,7 +13266,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             {
                 let base_v4 = (r3 * n_sb + sb) * 11u;
                 let v0 = w_v4[base_v4];
-                let dm = unpack2x16float(v0.x);
+                let dm = unpack_f16x2_ieee(v0.x);
                 let sm0 = get_sm_k4(sub0, v0.y, v0.z, v0.w);
                 let sm1 = get_sm_k4(sub1, v0.y, v0.z, v0.w);
                 let qh = w_v4[base_v4 + 1u + half];
@@ -12633,6 +13321,17 @@ struct Params {
 
 var<workgroup> tileA: array<f32, 1024>;
 var<workgroup> tileB: array<f32, 2048>;
+
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
 
 fn q5k_unpack4(q_w: u32, qh_w: u32, nib_sh: u32, hb_sh: u32) -> vec4<f32> {
     let q0 = ((q_w >> nib_sh) & 0xFu)         | (((qh_w >> hb_sh) & 1u) << 4u);
@@ -12703,7 +13402,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             let nib_sh = select(0u, 4u, (sub_idx & 1u) != 0u);
             let sb_v4 = (gn * n_sb + sb) * 11u;
             let v0 = w_v4[sb_v4];
-            let dm = unpack2x16float(v0.x);
+            let dm = unpack_f16x2_ieee(v0.x);
             let sm = get_sm_k4(sub_idx, v0.y, v0.z, v0.w);
             let d_eff = vec4<f32>(dm.x * sm.x);
             let m_eff = vec4<f32>(-dm.y * sm.y);
@@ -12761,6 +13460,17 @@ struct Params {
 
 var<workgroup> smem: array<f32, 264>;
 
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
+
 fn q5k_unpack4(q_w: u32, qh_w: u32, nib_sh: u32, hb_sh: u32) -> vec4<f32> {
     let q0 = ((q_w >> nib_sh) & 0xFu)         | (((qh_w >> hb_sh) & 1u) << 4u);
     let q1 = ((q_w >> (8u + nib_sh)) & 0xFu)  | (((qh_w >> (8u + hb_sh)) & 1u) << 4u);
@@ -12813,7 +13523,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
 
             {
                 let b0 = (r0 * n_sb + sb) * 11u;
-                let vg = wg_v4[b0]; let dmg = unpack2x16float(vg.x);
+                let vg = wg_v4[b0]; let dmg = unpack_f16x2_ieee(vg.x);
                 let sm0g = get_sm_k4(sub0, vg.y, vg.z, vg.w); let sm1g = get_sm_k4(sub1, vg.y, vg.z, vg.w);
                 let qhg = wg_v4[b0 + 1u + half]; let qg = wg_v4[b0 + 3u + rem8];
                 let dlo = dot(q5k_unpack4(qg.x, qhg.x, 0u, sub0), xl0) + dot(q5k_unpack4(qg.y, qhg.y, 0u, sub0), xl1)
@@ -12822,7 +13532,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
                         + dot(q5k_unpack4(qg.z, qhg.z, 4u, sub1), xh2) + dot(q5k_unpack4(qg.w, qhg.w, 4u, sub1), xh3);
                 g0 = fma(dmg.x * sm0g.x, dlo, fma(-dmg.y * sm0g.y, xsum_lo, fma(dmg.x * sm1g.x, dhi, fma(-dmg.y * sm1g.y, xsum_hi, g0))));
 
-                let vu = wu_v4[b0]; let dmu = unpack2x16float(vu.x);
+                let vu = wu_v4[b0]; let dmu = unpack_f16x2_ieee(vu.x);
                 let sm0u = get_sm_k4(sub0, vu.y, vu.z, vu.w); let sm1u = get_sm_k4(sub1, vu.y, vu.z, vu.w);
                 let qhu = wu_v4[b0 + 1u + half]; let qu = wu_v4[b0 + 3u + rem8];
                 let ulo = dot(q5k_unpack4(qu.x, qhu.x, 0u, sub0), xl0) + dot(q5k_unpack4(qu.y, qhu.y, 0u, sub0), xl1)
@@ -12833,7 +13543,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
             }
             {
                 let b1 = (r1 * n_sb + sb) * 11u;
-                let vg = wg_v4[b1]; let dmg = unpack2x16float(vg.x);
+                let vg = wg_v4[b1]; let dmg = unpack_f16x2_ieee(vg.x);
                 let sm0g = get_sm_k4(sub0, vg.y, vg.z, vg.w); let sm1g = get_sm_k4(sub1, vg.y, vg.z, vg.w);
                 let qhg = wg_v4[b1 + 1u + half]; let qg = wg_v4[b1 + 3u + rem8];
                 let dlo = dot(q5k_unpack4(qg.x, qhg.x, 0u, sub0), xl0) + dot(q5k_unpack4(qg.y, qhg.y, 0u, sub0), xl1)
@@ -12842,7 +13552,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
                         + dot(q5k_unpack4(qg.z, qhg.z, 4u, sub1), xh2) + dot(q5k_unpack4(qg.w, qhg.w, 4u, sub1), xh3);
                 g1 = fma(dmg.x * sm0g.x, dlo, fma(-dmg.y * sm0g.y, xsum_lo, fma(dmg.x * sm1g.x, dhi, fma(-dmg.y * sm1g.y, xsum_hi, g1))));
 
-                let vu = wu_v4[b1]; let dmu = unpack2x16float(vu.x);
+                let vu = wu_v4[b1]; let dmu = unpack_f16x2_ieee(vu.x);
                 let sm0u = get_sm_k4(sub0, vu.y, vu.z, vu.w); let sm1u = get_sm_k4(sub1, vu.y, vu.z, vu.w);
                 let qhu = wu_v4[b1 + 1u + half]; let qu = wu_v4[b1 + 3u + rem8];
                 let ulo = dot(q5k_unpack4(qu.x, qhu.x, 0u, sub0), xl0) + dot(q5k_unpack4(qu.y, qhu.y, 0u, sub0), xl1)
@@ -12891,6 +13601,17 @@ struct Params {
 var<workgroup> tileA: array<f32, 1024>;
 var<workgroup> tileBg: array<f32, 1024>;
 var<workgroup> tileBu: array<f32, 1024>;
+
+fn unpack_f16x2_ieee(u: u32) -> vec2<f32> {
+    let h = vec2<u32>(u & 0xFFFFu, u >> 16u);
+    let s = (h & vec2<u32>(0x8000u)) << vec2<u32>(16u);
+    let e = (h >> vec2<u32>(10u)) & vec2<u32>(0x1Fu);
+    let m = h & vec2<u32>(0x3FFu);
+    let ne = select(e + vec2<u32>(112u), vec2<u32>(255u), e == vec2<u32>(31u));
+    let nf = bitcast<vec2<f32>>(s | (ne << vec2<u32>(23u)) | (m << vec2<u32>(13u)));
+    let sf = bitcast<vec2<f32>>(s | bitcast<vec2<u32>>(vec2<f32>(m) * bitcast<f32>(0x33800000u)));
+    return select(nf, sf, e == vec2<u32>(0u));
+}
 
 fn q5k_unpack4(q_w: u32, qh_w: u32, nib_sh: u32, hb_sh: u32) -> vec4<f32> {
     let q0 = ((q_w >> nib_sh) & 0xFu)         | (((qh_w >> hb_sh) & 1u) << 4u);
@@ -12956,7 +13677,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
         if (!is_up) {
             if (gn < params.N) {
                 let sb_v4 = (gn * n_sb + sb) * 11u;
-                let v0 = wg_v4[sb_v4]; let dm = unpack2x16float(v0.x);
+                let v0 = wg_v4[sb_v4]; let dm = unpack_f16x2_ieee(v0.x);
                 let sm = get_sm_k4(sub_idx, v0.y, v0.z, v0.w);
                 let de = vec4<f32>(dm.x * sm.x); let me = vec4<f32>(-dm.y * sm.y);
                 let qh = wg_v4[sb_v4 + 1u + b_half];
@@ -12969,7 +13690,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>,
         } else {
             if (gn < params.N) {
                 let sb_v4 = (gn * n_sb + sb) * 11u;
-                let v0 = wu_v4[sb_v4]; let dm = unpack2x16float(v0.x);
+                let v0 = wu_v4[sb_v4]; let dm = unpack_f16x2_ieee(v0.x);
                 let sm = get_sm_k4(sub_idx, v0.y, v0.z, v0.w);
                 let de = vec4<f32>(dm.x * sm.x); let me = vec4<f32>(-dm.y * sm.y);
                 let qh = wu_v4[sb_v4 + 1u + b_half];

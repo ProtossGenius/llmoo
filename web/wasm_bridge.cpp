@@ -9,6 +9,7 @@
 #include "llmoo/oom/compiler.hpp"
 #include "llmoo/oom/lsp_session.hpp"
 #include "llmoo/oom/typechecker.hpp"
+#include "llmoo/server/chat_template.hpp"
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
@@ -109,8 +110,54 @@ std::string                                     g_result_json;
 bool                                            g_lsp_reader_installed = false;
 
 const char* ret_json(const json& j) {
-    g_result_json = j.dump();
+    // Use UTF-8 replacement error handler so truncated multi-byte sequences at max_tokens
+    // boundaries can never throw nlohmann::json::type_error in browser WASM.
+    g_result_json = j.dump(-1, ' ', false, json::error_handler_t::replace);
     return g_result_json.c_str();
+}
+
+size_t incomplete_utf8_tail_len(const std::string& s) {
+    if (s.empty()) return 0;
+    const size_t n = s.size();
+    size_t i = n;
+    while (i > 0 && (static_cast<unsigned char>(s[i - 1]) & 0xC0u) == 0x80u) {
+        --i;
+        if (n - i >= 4) return 0;
+    }
+    if (i == 0) return 0;
+    const unsigned char lead = static_cast<unsigned char>(s[i - 1]);
+    size_t expected = 1;
+    if ((lead & 0x80u) == 0x00u)      expected = 1;
+    else if ((lead & 0xE0u) == 0xC0u) expected = 2;
+    else if ((lead & 0xF0u) == 0xE0u) expected = 3;
+    else if ((lead & 0xF8u) == 0xF0u) expected = 4;
+    else return 0;
+    const size_t have = n - (i - 1);
+    return (have < expected) ? have : 0;
+}
+
+bool is_instruct_chat_model(const llmoo::ModelConfig& cfg) {
+    if (!cfg.get_str("tokenizer.chat_template").empty()) return true;
+    std::string ft = cfg.get_str("general.finetune");
+    std::transform(ft.begin(), ft.end(), ft.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return ft == "it" || ft == "instruct" || ft == "chat" ||
+           ft.find("instruct") != std::string::npos || ft.find("chat") != std::string::npos;
+}
+
+bool has_explicit_chat_markers(const std::string& s) {
+    static const char* const kMarkers[] = {
+        "<start_of_turn>", "<end_of_turn>",
+        "<|im_start|>", "<|im_end|>",
+        "<|start_header_id|>", "<|header_start|>",
+        "<|eot_id|>", "<|eot|>",
+        "[INST]", "<|User|>", "<\xef\xbd\x9cUser\xef\xbd\x9c>",
+        "<|start|>", "<|extra_0|>",
+    };
+    for (const char* m : kMarkers) {
+        if (s.find(m) != std::string::npos) return true;
+    }
+    return false;
 }
 
 std::string norm_vpath(std::string p) {
@@ -2754,6 +2801,19 @@ const char* llmoo_compute_text(const char* prompt, int max_tokens, float tempera
     opts.top_p          = 0.9f;
     opts.seed           = 42;
 
+    std::string effective_prompt = p_str;
+    bool used_chat_template = false;
+    const auto& cfg = g_model->config();
+    if (!p_str.empty() && is_instruct_chat_model(cfg) && !has_explicit_chat_markers(p_str)) {
+        std::string tpl_arch = cfg.get_str("general.architecture");
+        if (tpl_arch.empty()) tpl_arch = cfg.arch;
+        if (tpl_arch.empty()) tpl_arch = g_meta.arch;
+        effective_prompt = llmoo::format_model_chat_prompt(
+            tpl_arch, {llmoo::ChatMessage{"user", p_str}}, /*add_generation_prompt=*/true);
+        opts.stop_sequences = llmoo::default_chat_stop_sequences(tpl_arch);
+        used_chat_template = true;
+    }
+
     std::string completion;
     std::vector<int32_t> out_ids;
     int32_t stream_count = 0;
@@ -2762,9 +2822,16 @@ const char* llmoo_compute_text(const char* prompt, int max_tokens, float tempera
     std::chrono::steady_clock::time_point first_tok_t{};
 
     const auto stats = g_model->generate_stream(
-        llmoo::String(p_str),
+        llmoo::String(effective_prompt),
         opts,
-        [&](const std::string& delta, int32_t tid) -> bool {
+        [&](const std::string& raw_delta, int32_t tid) -> bool {
+            std::string delta = raw_delta;
+            // On final flush (tid < 0), drop trailing incomplete multi-byte UTF-8 fragment
+            // (e.g. truncated mid-character at max_tokens) to avoid U+FFFD replacement chars.
+            if (tid < 0 && !delta.empty()) {
+                const size_t tail = incomplete_utf8_tail_len(delta);
+                if (tail > 0) delta.resize(delta.size() - tail);
+            }
             completion += delta;
             if (tid >= 0) out_ids.push_back(tid);
             if (!delta.empty()) {
@@ -2783,11 +2850,16 @@ const char* llmoo_compute_text(const char* prompt, int max_tokens, float tempera
             return true;
         });
 
+    const std::string full_text =
+        (used_chat_template && !p_str.empty() && p_str.back() != '\n')
+            ? (p_str + "\n\n" + completion)
+            : (p_str + completion);
+
     return ret_json({
         {"ok",                true},
         {"prompt",            p_str},
         {"completion",        completion},
-        {"full_text",         p_str + completion},
+        {"full_text",         full_text},
         {"token_ids",         out_ids},
         {"prompt_tokens",     stats.prompt_tokens},
         {"completion_tokens", stats.completion_tokens},
@@ -2846,6 +2918,7 @@ const char* llmoo_compute_tokens(const int32_t* tokens, int n_tokens, int max_to
 
     std::vector<int32_t> gen_toks;
     std::string decoded;
+    std::string utf8_pending;
     int32_t next_id = pick_next(logits);
     int n_past = n_tokens;
     int32_t stream_count = 0;
@@ -2858,19 +2931,25 @@ const char* llmoo_compute_tokens(const int32_t* tokens, int n_tokens, int max_to
         gen_toks.push_back(next_id);
         if (!g_model->tokenizer().empty()) {
             llmoo::String piece = g_model->decode_token(next_id);
-            const std::string piece_str(piece.c_str(), piece.size());
-            decoded.append(piece_str);
-            if (n_gen > 1 && !piece_str.empty()) {
-                const auto now = std::chrono::steady_clock::now();
-                if (!has_first_tok) {
-                    first_tok_t   = now;
-                    has_first_tok = true;
-                }
-                ++stream_count;
-                const double decode_ms = std::chrono::duration<double, std::milli>(now - first_tok_t).count();
-                if (llmoo_js_emit_stream_token(piece_str.c_str(), next_id, stream_count, decode_ms) == 0) {
-                    was_aborted = true;
-                    break;
+            utf8_pending.append(piece.c_str(), piece.size());
+            const size_t tail = incomplete_utf8_tail_len(utf8_pending);
+            const size_t ready_n = utf8_pending.size() - tail;
+            if (ready_n > 0) {
+                const std::string chunk = utf8_pending.substr(0, ready_n);
+                utf8_pending.erase(0, ready_n);
+                decoded.append(chunk);
+                if (n_gen > 1) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!has_first_tok) {
+                        first_tok_t   = now;
+                        has_first_tok = true;
+                    }
+                    ++stream_count;
+                    const double decode_ms = std::chrono::duration<double, std::milli>(now - first_tok_t).count();
+                    if (llmoo_js_emit_stream_token(chunk.c_str(), next_id, stream_count, decode_ms) == 0) {
+                        was_aborted = true;
+                        break;
+                    }
                 }
             }
         }
