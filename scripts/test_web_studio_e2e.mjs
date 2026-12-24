@@ -3780,6 +3780,11 @@ fn tune_local(s: ComputeSchedule, a: Arch) {
           !gemmaStreamRes.hasGibberishScript,
         'Real Gemma3 Chrome WebGPU check failed: ' + JSON.stringify(gemmaStreamRes)
       );
+      if (SHOT_DIR) {
+        await cdp.evalJs(`(() => { const tc = document.getElementById('toast-container'); if (tc) tc.innerHTML = ''; })()`);
+        await sleep(60);
+        await cdp.screenshot(path.join(SHOT_DIR, 'shot_v9_gemma3_live_streaming.png'));
+      }
     }
 
     assert(externalRequests.length === 0, 'Forbidden external network requests detected: ' + JSON.stringify(externalRequests));
