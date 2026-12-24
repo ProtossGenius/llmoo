@@ -24,6 +24,7 @@ This manual is the authoritative reference for authoring, debugging, importing, 
 #!/usr/bin/env llmoo                    # Optional line-1 shebang for direct execution (chmod +x)
 
 @arch("my_model", "my_model_alias")     // Optional architecture registry name(s)
+@config(llm_end_flag, "<|im_end|>", "<|endoftext|>") // Optional: model-level LLM end/stop flags (header directive)
 
 import "blocks/swiglu_ffn.oom"          // Optional sub-graph module imports (resolves local + $LLMOO_ARCH + embedded)
 
@@ -54,6 +55,10 @@ fn train(a: Arch, cfg: Config) -> TrainSpec { // Optional: declarative training 
   - `qwen4.oom < prompt.txt` / `echo "Hello" | qwen4.oom` / `cat foo.cpp | qwen4.oom "Explain this"` (stdin redirection & piping)
 - `$LLMOO_ARCH` module resolution: `import "blocks/..."` searches (1) VFS/LSP overlay, (2) script dir & CWD, (3) colon-separated `$LLMOO_ARCH` dirs (matching both `<dir>/<path>` and stripped `arch/` prefix), and (4) build-time embedded `arch/`.
 - `@optimize(...)` schedules: optional `@optimize(forward)` (`ComputeSchedule` for single-machine KV precision, prefill last-token slicing, projection/epilogue fusion, and flash attention `block_k`; or `ServingSchedule` for continuous ragged batching and paged KV / slot-state virtualization) and `@optimize(<moe_fn>)` (`MoeSchedule` for custom MoE grouped GEMM + router/TopK fusion).
+- **`@config(llm_end_flag, "flag1", "flag2", ...)`** (Top-Level Header Directive): Declares default LLM end/stop tokens and multi-token text stop sequences directly in `.oom` files:
+  - Placed in the top-level module header (before/after `@arch(...)` and `import`, and **above** `@use(...)` so `@use` remains directly above `fn arch`). Multiple `@config(llm_end_flag, ...)` directives merge & deduplicate in order, optional trailing commas are accepted, and `@use` sync / `--apply-use` always preserves `@config(...)` untouched.
+  - **Zero-overhead single-token promotion**: Any flag string matching an exact vocabulary token (e.g. `"<end_of_turn>"` -> `106` in Gemma 3, `"<|im_end|>"` -> `151645` in Qwen, `"<|eot_id|>"` -> `128009` in Llama 3) or exact single-token `tokenizer.encode(flag, false)` roundtrip is promoted into `cfg.eos_ids` and `CompiledIR::eos_ids` so GPU/MLX/CPU greedy decode loops stop immediately.
+  - **Multi-token & arbitrary text stop enforcement**: All configured flags are propagated from `OomModule` -> `ModelIR::llm_end_flags` -> `ModelConfig["llm_end_flags"]` and merged into default `stop_sequences` with holdback truncation (preventing any stop-flag leakage) across `Model::generate`, `Model::generate_stream`, `llmoo` CLI, OpenAI HTTP server, and Web Studio (`llmoo_compute_text` & `llmoo_compute_tokens`).
 - Block comments: `/* ... */`
 - Strings: double quotes `"..."` with `\n`, `\t`, `\r`, `\\`, `\"` escapes (do **not** use single quotes `'...'`)
 - Numbers: integers (`42`, `-1`), floats (`0.002`, `1e-5`, `2.5e3`)
@@ -501,7 +506,7 @@ error[E034]: Pipeline operator 'linear' must be called with '>>', not as a stand
 | `E003` | Lexer | Unexpected character -> use `"..."` (not `'...'`), `&&`/`||`/`>>` |
 | `E004` | Lexer | Malformed float exponent (e.g. `1e-`) -> supply exponent digits (`1e-5`) |
 | `E010` | Parser | Missing delimiter (`;`, `)`, `}`, `]`, `,`, `:`, `=`) or unexpected expression token |
-| `E011` | Parser | Unknown top-level attribute or function -> only `@arch`, `@use`, `@optimize`, `import`, `fn arch`, `fn forward`, `fn train`, helper `fn` |
+| `E011` | Parser | Unknown top-level attribute, `@config` key, or function -> only `@arch`, `@config(llm_end_flag, ...)`, `@use`, `@optimize`, `import`, `fn arch`, `fn forward`, `fn train`, helper `fn` |
 | `E012` | Parser | Duplicate `fn arch`, `fn forward`, or `fn train` |
 | `E013` | Parser | Invalid `import` syntax, non-identifier stem without `as <alias>`, or `mapping` placed on top-level `import` instead of a `block` declaration inside `fn arch` |
 | `E014` | Parser | Unknown tensor/cache dtype -> use `f32`, `f16`, `bf16`, `i32`, `i64`, `q8_0`, `q4_0`, `q4_k`, `q6_k` |
@@ -516,7 +521,7 @@ error[E034]: Pipeline operator 'linear' must be called with '>>', not as a stand
 | `E052` | Training | Invalid `dataset(...)` arguments (missing `format="..."`, positional extra args, unsupported value type) |
 | `E053` | Training | Invalid `optimizer(...)` arguments (unknown `type`/`schedule`, `lr <= 0`, `beta1`/`beta2` outside `(0, 1)`, unknown key) |
 | `E054` | Training | Invalid `checkpoint(...)` arguments (unknown `format`, negative `save_every_epochs`, unknown key) |
-| `E055` | `@use` / Training | Invalid `@use(...)` placement (must be directly above `fn arch`, never inside `fn arch` or separated by `import`/`@arch`), or invalid `train_spec(...)` arguments |
+| `E055` | `@use` / Training | Invalid `@use(...)` placement (must be directly above `fn arch`, never inside `fn arch` or separated by `import`/`@arch`/`@config`), or invalid `train_spec(...)` arguments |
 | `E056` | `@use` Sync | `fn arch` conflicts with existing `@use("...")` target model header -> pass `--apply-use` (CLI) or choose **Apply** in Neovim/Web Studio to overwrite `fn arch` while keeping `@use` |
 | `E057` | `@use` Sync | `@use("...")` target model file not found AND no `fn arch` is defined in the script |
 | `E060` | `@optimize` | Cache-algebra soundness error in `@optimize(forward)` (`ServingSchedule`): e.g. `s.page_cache(...)` on a `Set`/`Ring` cache or `s.slot_state_cache(...)` on an `Append` cache |

@@ -1,6 +1,7 @@
 #!/usr/bin/env llmoo
 
 @arch("hunyuan_v1_dense", "hunyuan")
+@config(llm_end_flag, "<|eos|>", "<|im_end|>", "</s>")
 
 @use("models/hunyuan/hunyuan.safetensors")
 fn arch(cfg: Config) -> Arch {

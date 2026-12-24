@@ -20,8 +20,9 @@ public:
     bool load_tiktoken(const std::string& model_dir);
     bool load_hf_tokenizer_json(const std::string& model_dir_or_file);
 
-    std::vector<int32_t> encode(const String& text) const;
+    std::vector<int32_t> encode(const String& text, bool add_bos = true) const;
     String               decode_token(int32_t token_id) const;
+    int32_t              find_exact_token_id(const std::string& token) const;
 
     bool empty() const noexcept { return vocab_tokens_.empty() && tiktoken_id_to_bytes_.empty(); }
 

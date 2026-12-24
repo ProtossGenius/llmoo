@@ -1047,3 +1047,335 @@ fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] {
         EXPECT_FALSE(ocomp.ir.ops.empty());
     }
 }
+
+namespace {
+
+class ScriptedTokenBackend final : public llmoo::Backend {
+public:
+    explicit ScriptedTokenBackend(int n_vocab) : n_vocab_(n_vocab) {}
+
+    void set_script(std::vector<int32_t> seq) {
+        script_ = std::move(seq);
+        cursor_ = 0;
+        exec_calls_ = 0;
+    }
+
+    int exec_calls() const noexcept { return exec_calls_; }
+
+    const char* name() const override { return "SCRIPTED_TEST"; }
+
+    bool load_gguf(const char*, int, llmoo::ModelConfig&, llmoo::VocabData&, llmoo::TensorShapeMap&) override {
+        return false;
+    }
+
+    bool load_parsed_model(const llmoo::io::ParsedModel& parsed,
+                           llmoo::ModelConfig&           out_cfg,
+                           llmoo::VocabData&             out_vocab,
+                           llmoo::TensorShapeMap&        out_weight_shapes) override {
+        out_cfg           = parsed.cfg;
+        out_vocab         = parsed.vocab;
+        out_weight_shapes = parsed.weight_shapes;
+        if (out_cfg.has("n_vocab")) n_vocab_ = out_cfg.get_int("n_vocab", n_vocab_);
+        return true;
+    }
+
+    bool init_empty(const llmoo::ModelConfig&, const std::vector<llmoo::ParamSpec>&, uint64_t, llmoo::TensorShapeMap&) override {
+        return true;
+    }
+
+    bool init_caches(const llmoo::CompiledIR&) override { return true; }
+
+    void reset_caches() override {
+        cursor_ = 0;
+        exec_calls_ = 0;
+    }
+
+    bool execute(const llmoo::CompiledIR&,
+                 const std::vector<int32_t>&,
+                 int,
+                 std::vector<float>& out_logits) override {
+        ++exec_calls_;
+        out_logits.assign(static_cast<size_t>(n_vocab_), -100.0f);
+        int32_t tok = 1;
+        if (cursor_ < script_.size()) {
+            tok = script_[cursor_++];
+        }
+        if (tok >= 0 && tok < n_vocab_) {
+            out_logits[static_cast<size_t>(tok)] = 100.0f;
+        }
+        return true;
+    }
+
+    bool forward_batch(const llmoo::CompiledIR&, const std::vector<float>&, int, std::vector<float>&) override {
+        return false;
+    }
+
+    bool train_step(const llmoo::CompiledIR&, const std::vector<float>&, const std::vector<int32_t>&, int,
+                    const llmoo::TrainConfig&, llmoo::TrainMetrics&) override {
+        return false;
+    }
+
+    bool save_gguf(const char*, const llmoo::ModelConfig&) const override { return false; }
+
+private:
+    int                  n_vocab_ = 16;
+    std::vector<int32_t> script_;
+    size_t               cursor_     = 0;
+    int                  exec_calls_ = 0;
+};
+
+} // namespace
+
+TEST(OomDslTest, ConfigLlmEndFlagParserDiagnosticsAndIrPropagation) {
+    // 1. Valid single + multiple @config(llm_end_flag, ...), string-literal key, trailing comma, deduplication, header ordering with @use
+    const std::string valid_src = R"oom(
+@config(llm_end_flag, "<end_of_turn>", "<eos>",)
+@arch("cfg_test_llm")
+@config("llm_end_flag", "<eos>", "###", "\nUser:")
+
+@use("models/nonexistent_cfg_test.gguf")
+fn arch(cfg: Config) -> Arch {
+    let n_embd  = cfg.int("n_embd", 16);
+    let n_vocab = cfg.int("n_vocab", 32);
+    weight token_embd("token_embd.weight"): f32[n_embd, n_vocab];
+    weight output("output.weight"):         f32[n_embd, n_vocab];
+}
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
+    return tokens >> embedding(a.token_embd) >> linear(a.output);
+}
+)oom";
+
+    llmoo::oom::OomModule mod;
+    std::vector<llmoo::oom::Diagnostic> pdiags;
+    ASSERT_TRUE(llmoo::oom::parse_oom(valid_src, mod, pdiags))
+        << llmoo::oom::format_oom_diagnostics_human(valid_src, pdiags);
+    EXPECT_TRUE(pdiags.empty());
+    EXPECT_TRUE(mod.use_valid_placement);
+    ASSERT_EQ(mod.config_directives.size(), 2u);
+    EXPECT_EQ(mod.config_directives[0].key, "llm_end_flag");
+    EXPECT_EQ(mod.config_directives[1].key, "llm_end_flag");
+    const std::vector<std::string> expected_flags = {"<end_of_turn>", "<eos>", "###", "\nUser:"};
+    EXPECT_EQ(mod.llm_end_flags, expected_flags);
+
+    auto tc = llmoo::oom::typecheck_oom(mod);
+    EXPECT_TRUE(tc.ok) << llmoo::oom::format_oom_diagnostics_human(valid_src, tc.diagnostics);
+    EXPECT_TRUE(tc.diagnostics.empty());
+
+    llmoo::ModelConfig cfg;
+    cfg.arch = "cfg_test_llm";
+    cfg.set("n_embd", 16);
+    cfg.set("n_vocab", 32);
+    llmoo::TensorShapeMap shapes;
+    shapes["token_embd.weight"] = {{16, 32}, llmoo::DType::F32};
+    shapes["output.weight"]     = {{16, 32}, llmoo::DType::F32};
+
+    llmoo::ModelIR ir;
+    std::string err;
+    ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(valid_src, cfg, shapes, ir, &err)) << err;
+    EXPECT_EQ(ir.llm_end_flags, expected_flags);
+    llmoo::ArchRegistry::apply_ir_config(ir, cfg);
+    EXPECT_EQ(cfg.get_str_vec("llm_end_flags"), expected_flags);
+
+    // 2. Placement between @use(...) and fn arch MUST still be rejected with E055
+    const std::string bad_between_use = R"oom(
+@arch("bad_order")
+@use("models/nonexistent.gguf")
+@config(llm_end_flag, "<eos>")
+fn arch(cfg: Config) -> Arch {
+    let n_embd = cfg.int("n_embd", 16);
+    weight w("w.weight"): f32[n_embd, n_embd];
+}
+fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, a.n_embd] { return x >> linear(a.w); }
+)oom";
+    {
+        llmoo::oom::OomModule bmod;
+        std::vector<llmoo::oom::Diagnostic> bdiags;
+        EXPECT_FALSE(llmoo::oom::parse_oom(bad_between_use, bmod, bdiags));
+        EXPECT_FALSE(bmod.use_valid_placement);
+        bool saw_e055 = false;
+        for (const auto& d : bdiags) if (d.code == "E055") saw_e055 = true;
+        EXPECT_TRUE(saw_e055) << llmoo::oom::format_oom_diagnostics_human(bad_between_use, bdiags);
+    }
+
+    // 3. Diagnostics with fix hints for missing args, non-string values, empty string, unknown key, inside fn arch
+    const std::vector<std::pair<std::string, std::string>> bad_cases = {
+        {"@config()\n", "Missing arguments"},
+        {"@config(llm_end_flag)\n", "Missing value"},
+        {"@config(llm_end_flag, )\n", "at least one string"},
+        {"@config(llm_end_flag, 42)\n", "Expected string literal"},
+        {"@config(llm_end_flag, \"\")\n", "Empty string literal"},
+        {"@config(unknown_opt, \"<eos>\")\n", "Unknown @config key"},
+        {"fn arch(cfg: Config) -> Arch { @config(llm_end_flag, \"<eos>\") }\n", "not allowed inside"},
+    };
+    for (const auto& [src, expect_substr] : bad_cases) {
+        llmoo::oom::OomModule bm;
+        std::vector<llmoo::oom::Diagnostic> bds;
+        EXPECT_FALSE(llmoo::oom::parse_oom(src, bm, bds)) << "Expected failure for: " << src;
+        ASSERT_FALSE(bds.empty()) << "Expected diagnostic for: " << src;
+        EXPECT_NE(bds.front().message.find(expect_substr), std::string::npos)
+            << "Actual: " << bds.front().message << " for: " << src;
+        EXPECT_FALSE(bds.front().hint.empty()) << "Missing fix hint for: " << src;
+    }
+
+    // 4. Built-in arch/*.oom causal LLM architectures expose expected llm_end_flags
+    const auto& reg = llmoo::ArchRegistry::instance();
+    EXPECT_EQ(reg.get_llm_end_flags("gemma3"), (std::vector<std::string>{"<end_of_turn>", "<eos>"}));
+    EXPECT_EQ(reg.get_llm_end_flags("gemma4"), (std::vector<std::string>{"<end_of_turn>", "<eos>"}));
+    EXPECT_EQ(reg.get_llm_end_flags("qwen2"), (std::vector<std::string>{"<|im_end|>", "<|endoftext|>"}));
+    EXPECT_EQ(reg.get_llm_end_flags("qwen3"), (std::vector<std::string>{"<|im_end|>", "<|endoftext|>"}));
+    EXPECT_EQ(reg.get_llm_end_flags("qwen3_moe"), (std::vector<std::string>{"<|im_end|>", "<|endoftext|>"}));
+    EXPECT_EQ(reg.get_llm_end_flags("qwen3_5"), (std::vector<std::string>{"<|im_end|>", "<|endoftext|>"}));
+    EXPECT_EQ(reg.get_llm_end_flags("qwen4_moe"), (std::vector<std::string>{"<|im_end|>", "<|endoftext|>"}));
+    EXPECT_EQ(reg.get_llm_end_flags("llama"), (std::vector<std::string>{"<|eot_id|>", "<|end_of_text|>", "</s>"}));
+    EXPECT_EQ(reg.get_llm_end_flags("deepseek_v3"),
+              (std::vector<std::string>{"<\xef\xbd\x9c" "end\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>", "<|eos|>", "</s>"}));
+    EXPECT_EQ(reg.get_llm_end_flags("hunyuan"), (std::vector<std::string>{"<|eos|>", "<|im_end|>", "</s>"}));
+    EXPECT_EQ(reg.get_llm_end_flags("muse-glimmer"), (std::vector<std::string>{"<|eot|>", "<|im_end|>", "<|endoftext|>"}));
+}
+
+TEST(OomDslTest, RuntimeLlmEndFlagSingleTokenPromotionAndMultiTokenTruncation) {
+    const std::string oom_src = R"oom(
+@arch("tiny_stop_lm")
+@config(llm_end_flag, "<end_of_turn>", "!", "###", "\nUser:")
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd  = cfg.int("n_embd", 8);
+    let n_vocab = cfg.int("n_vocab", 14);
+    weight token_embd("token_embd.weight"): f32[n_embd, n_vocab];
+    weight output("output.weight"):         f32[n_embd, n_vocab];
+}
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
+    return tokens >> embedding(a.token_embd) >> linear(a.output);
+}
+)oom";
+
+    llmoo::ModelConfig mcfg;
+    mcfg.arch = "tiny_stop_lm";
+    mcfg.set("n_embd", 8);
+    mcfg.set("n_vocab", 14);
+    mcfg.set("n_ctx", 64);
+    mcfg.set("bos_id", 0);
+    mcfg.set("eos_id", 1);
+
+    llmoo::VocabData vocab;
+    vocab.bos_id = 0;
+    vocab.eos_id = 1;
+    // Notice GPT-2 space glyph Ġ (\xc4\xa0) decodes to ' ', Ċ (\xc4\x8a) decodes to '\n'
+    vocab.tokens = {
+        "<bos>",         // 0
+        "<eos>",         // 1
+        "Hello",         // 2
+        "\xc4\xa0" "world", // 3 -> " world"
+        "<end_of_turn>",    // 4 (exact raw vocab match -> promoted to eos_ids!)
+        "#",                // 5 (part of multi-token "###")
+        "\xc4\x8a",         // 6 -> "\n" (part of multi-token "\nUser:")
+        "User",             // 7
+        ":",                // 8
+        "\xc4\xa0" "extra", // 9 -> " extra"
+        "A",             // 10
+        "B",             // 11
+        "!",             // 12 (exact single-token -> promoted to eos_ids!)
+        "Hi",            // 13
+    };
+
+    std::vector<llmoo::io::ExportTensorF32> tensors;
+    tensors.push_back({"token_embd.weight", {8, 14}, std::vector<float>(8 * 14, 0.0f)});
+    tensors.push_back({"output.weight",     {8, 14}, std::vector<float>(8 * 14, 0.0f)});
+
+    std::vector<uint8_t> mem_bytes;
+    std::string io_err;
+    ASSERT_TRUE(llmoo::io::save_model_memory(llmoo::io::ModelFileFormat::LlmooNative,
+                                             mcfg, vocab, tensors, mem_bytes, &io_err))
+        << io_err;
+
+    auto be_ptr = std::make_unique<ScriptedTokenBackend>(14);
+    auto* be    = be_ptr.get();
+
+    llmoo::Model model(std::move(be_ptr));
+    ASSERT_TRUE(model.init_from_memory(mem_bytes.data(), mem_bytes.size(), oom_src, 64))
+        << model.last_error();
+
+    // 1. Config propagation & single-token exact promotion
+    EXPECT_EQ(model.config().get_str_vec("llm_end_flags"),
+              (std::vector<std::string>{"<end_of_turn>", "!", "###", "\nUser:"}));
+    EXPECT_EQ(model.llm_end_flags(),
+              (std::vector<std::string>{"<end_of_turn>", "!", "###", "\nUser:"}));
+    EXPECT_TRUE(model.is_stop_token(1));  // base eos_id
+    EXPECT_TRUE(model.is_stop_token(4));  // promoted "<end_of_turn>"
+    EXPECT_TRUE(model.is_stop_token(12)); // promoted "!"
+    EXPECT_FALSE(model.is_stop_token(5)); // "#" is NOT a stop token by itself
+    EXPECT_FALSE(model.is_stop_token(6)); // "\n" is NOT a stop token by itself
+
+    const auto& comp_eos = model.compiled_ir().eos_ids;
+    EXPECT_NE(std::find(comp_eos.begin(), comp_eos.end(), 4), comp_eos.end());
+    EXPECT_NE(std::find(comp_eos.begin(), comp_eos.end(), 12), comp_eos.end());
+
+    // 2. GPU/backend greedy decode loop stops immediately on promoted token 4 ("<end_of_turn>")
+    be->set_script({2, 3, 4, 9, 9});
+    std::vector<int32_t> greedy_ids;
+    ASSERT_TRUE(model.decode_greedy_steps(13, 1, 10, /*stop_on_eos=*/true, greedy_ids));
+    EXPECT_EQ(greedy_ids, (std::vector<int32_t>{2, 3, 4}));
+    EXPECT_EQ(be->exec_calls(), 3); // stopped immediately at token 4 without executing step 4/5!
+
+    // 3. Model::generate (greedy & sampled) stops on single-token "<end_of_turn>" with zero leak
+    for (float temp : {0.0f, 0.25f}) {
+        model.set_generation_params(temp, 16);
+        be->set_script({2, 3, 4, 9, 9});
+        llmoo::String out;
+        std::vector<int32_t> toks;
+        model.generate(llmoo::String("Hi"), out, &toks);
+        EXPECT_EQ(std::string(out.c_str(), out.size()), "Hello world") << "temp=" << temp;
+        EXPECT_EQ(toks, (std::vector<int32_t>{2, 3})) << "temp=" << temp;
+    }
+
+    // 4. Model::generate (greedy & sampled) stops on multi-token "###" with zero leak & trimmed tokens
+    for (float temp : {0.0f, 0.25f}) {
+        model.set_generation_params(temp, 16);
+        be->set_script({2, 3, 5, 5, 5, 9, 9});
+        llmoo::String out;
+        std::vector<int32_t> toks;
+        model.generate(llmoo::String("Hi"), out, &toks);
+        EXPECT_EQ(std::string(out.c_str(), out.size()), "Hello world") << "temp=" << temp;
+        EXPECT_EQ(toks, (std::vector<int32_t>{2, 3})) << "temp=" << temp;
+        EXPECT_EQ(be->exec_calls(), 5) << "temp=" << temp; // stopped right when 3rd '#' completed "###"
+    }
+
+    // 5. Model::generate_stream (greedy & sampled) enforces multi-token "\nUser:" with zero holdback leak
+    for (float temp : {0.0f, 0.25f}) {
+        be->set_script({2, 3, 6, 7, 8, 9, 9});
+        llmoo::GenerateOptions opts;
+        opts.temperature    = temp;
+        opts.max_new_tokens = 16;
+        opts.seed           = 7;
+        std::string streamed;
+        auto stats = model.generate_stream(
+            llmoo::String("Hi"), opts,
+            [&](const std::string& delta, int32_t) -> bool {
+                streamed += delta;
+                return true;
+            });
+        EXPECT_EQ(streamed, "Hello world") << "temp=" << temp;
+        EXPECT_EQ(stats.finish_reason, "stop") << "temp=" << temp;
+        EXPECT_EQ(streamed.find("User"), std::string::npos) << "Leaked stop sequence! temp=" << temp;
+        EXPECT_EQ(streamed.find('\n'), std::string::npos) << "Leaked stop prefix! temp=" << temp;
+    }
+
+    // 6. Partial prefix "##" followed by non-stop " world" + "<end_of_turn>" flushes cleanly without losing "##"
+    {
+        be->set_script({2, 5, 5, 3, 4, 9});
+        llmoo::GenerateOptions opts;
+        opts.temperature    = 0.0f;
+        opts.max_new_tokens = 16;
+        std::string streamed;
+        auto stats = model.generate_stream(
+            llmoo::String("Hi"), opts,
+            [&](const std::string& delta, int32_t) -> bool {
+                streamed += delta;
+                return true;
+            });
+        EXPECT_EQ(streamed, "Hello## world");
+        EXPECT_EQ(stats.finish_reason, "stop");
+    }
+}

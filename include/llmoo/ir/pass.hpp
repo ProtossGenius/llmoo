@@ -134,6 +134,9 @@ struct CompiledIR {
     ServingScheduleSpec                              serving_schedule;
     ComputeScheduleSpec                              compute_schedule;
 
+    // 编译期合并的额外停止 token ID 列表（来自 ModelConfig `eos_ids` + `.oom` `@config(llm_end_flag, ...)` 单 token 提升）
+    std::vector<int32_t>                             eos_ids;
+
     // 代数折叠与 IR X-Ray 诊断信息
     int                                              raw_ops_before_opt = 0;
     std::vector<std::string>                         folded_custom_blocks;

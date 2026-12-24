@@ -164,18 +164,18 @@ public:
                 ++top_item_idx;
             } else {
                 error(peek().span,
-                      "Expected '@arch(...)', '@use(...)', '@optimize(...)', 'import', or 'fn ...' at top level, got " +
+                      "Expected '@arch(...)', '@config(...)', '@use(...)', '@optimize(...)', 'import', or 'fn ...' at top level, got " +
                           describe_token(peek()),
                       "E011",
                       "unexpected top-level item",
-                      "top-level declarations in .oom must be @arch(\"...\"), @use(\"...\"), @optimize(...), import \"...\", or fn declarations");
+                      "top-level declarations in .oom must be @arch(\"...\"), @config(llm_end_flag, \"...\"), @use(\"...\"), @optimize(...), import \"...\", or fn declarations");
                 advance();
             }
         }
 
         // Strict @use(...) placement validation (E055):
         // ONLY permitted directly above `fn arch`, or at top-level right before `fn forward`/`fn train`/helper/EOF
-        // when `fn arch` hasn't been written yet (no `import` or `@arch` allowed after `@use`).
+        // when `fn arch` hasn't been written yet (no `import`, `@arch`, or `@config` allowed after `@use`).
         if (mod.has_use_directive) {
             const std::string use_repr = mod.use_from_forward
                                              ? "@use(forward)"
@@ -193,7 +193,7 @@ public:
                 if (use_item_idx < 0 || use_item_idx + 1 != arch_fn_item_idx) {
                     mod.use_valid_placement = false;
                     mod.use_placement_error =
-                        "'@use(...)' must be placed directly above 'fn arch' (with no 'import', '@arch', or other function in between)";
+                        "'@use(...)' must be placed directly above 'fn arch' (with no 'import', '@arch', '@config', or other function in between)";
                     error(mod.use_attr_span,
                           mod.use_placement_error,
                           "E055",
@@ -209,12 +209,12 @@ public:
                 if (!ok_no_arch) {
                     mod.use_valid_placement = false;
                     mod.use_placement_error =
-                        "'@use(...)' must be placed directly above 'fn arch' (or right before 'fn forward' / EOF when 'fn arch' is omitted, with no 'import' or '@arch' after it)";
+                        "'@use(...)' must be placed directly above 'fn arch' (or right before 'fn forward' / EOF when 'fn arch' is omitted, with no 'import', '@arch', or '@config' after it)";
                     error(mod.use_attr_span,
                           mod.use_placement_error,
                           "E055",
                           "invalid @use placement",
-                          "place `" + use_repr + "` after `@arch(...)` and `import` declarations, directly above `fn arch` or `fn forward`");
+                          "place `" + use_repr + "` after `@arch(...)`, `@config(...)`, and `import` declarations, directly above `fn arch` or `fn forward`");
                 }
             }
         }
@@ -351,10 +351,140 @@ private:
         mod.optimize_fns.push_back(std::move(opt));
     }
 
+    void parse_config_attr(OomModule& mod, const SourceSpan& start) {
+        Token lp = expect(TokenKind::LParen, "Expected '(' after '@config'", "E010",
+                          "example: @config(llm_end_flag, \"<end_of_turn>\", \"<eos>\")");
+        if (lp.kind != TokenKind::LParen) return;
+
+        if (check(TokenKind::RParen)) {
+            Token rp = advance();
+            SourceSpan end = rp.span;
+            if (check(TokenKind::Semi)) end = advance().span;
+            error(merge_span(start, end),
+                  "Missing arguments in '@config(...)' (expected key 'llm_end_flag' and at least one string literal)",
+                  "E010",
+                  "missing @config key and values",
+                  "example: @config(llm_end_flag, \"<end_of_turn>\", \"<eos>\")");
+            return;
+        }
+
+        ConfigDirective cd;
+        Token key_tok;
+        if (check(TokenKind::Ident) || check(TokenKind::StringLit)) {
+            key_tok     = advance();
+            cd.key      = key_tok.text;
+            cd.key_span = key_tok.span;
+        } else {
+            Token bad = advance();
+            error(bad.span,
+                  "Expected config key identifier (e.g. 'llm_end_flag') as first argument to '@config(...)', got " +
+                      describe_token(bad),
+                  "E010",
+                  "invalid @config key",
+                  "example: @config(llm_end_flag, \"<end_of_turn>\", \"<eos>\")");
+            while (!check(TokenKind::RParen) && !check(TokenKind::Eof)) advance();
+            if (check(TokenKind::RParen)) advance();
+            if (check(TokenKind::Semi)) advance();
+            return;
+        }
+
+        const bool known_key = (cd.key == "llm_end_flag");
+        if (!known_key) {
+            error(cd.key_span,
+                  "Unknown @config key '" + cd.key + "' (supported keys: 'llm_end_flag')",
+                  "E011",
+                  "unrecognized @config key",
+                  "replace '" + cd.key + "' with 'llm_end_flag', e.g. @config(llm_end_flag, \"<end_of_turn>\", \"<eos>\")");
+        }
+
+        if (!match(TokenKind::Comma)) {
+            if (check(TokenKind::RParen)) {
+                Token rp = advance();
+                SourceSpan end = rp.span;
+                if (check(TokenKind::Semi)) end = advance().span;
+                if (known_key) {
+                    error(merge_span(start, end),
+                          "Missing value(s) in '@config(" + cd.key + ")' (expected at least one string literal)",
+                          "E010",
+                          "expected ',' and at least one string literal value",
+                          "example: @config(llm_end_flag, \"<end_of_turn>\", \"<eos>\")");
+                }
+                return;
+            }
+            expect(TokenKind::Comma,
+                   "Expected ',' after @config key '" + cd.key + "'",
+                   "E010",
+                   "example: @config(llm_end_flag, \"<end_of_turn>\", \"<eos>\")");
+        }
+
+        bool saw_any_value_tok = false;
+        while (!check(TokenKind::RParen) && !check(TokenKind::Eof)) {
+            saw_any_value_tok = true;
+            if (check(TokenKind::StringLit)) {
+                Token v = advance();
+                if (v.text.empty()) {
+                    error(v.span,
+                          "Empty string literal is not allowed in '@config(" + cd.key + ", ...)'",
+                          "E010",
+                          "empty stop flag string",
+                          "provide a non-empty stop token or sequence, e.g. \"<end_of_turn>\"");
+                } else {
+                    cd.str_values.push_back(v.text);
+                    cd.value_spans.push_back(v.span);
+                }
+            } else {
+                Token bad = advance();
+                error(bad.span,
+                      "Expected string literal value inside '@config(" + cd.key + ", ...)', got " +
+                          describe_token(bad),
+                      "E010",
+                      "non-string @config value",
+                      "wrap each end/stop flag in double quotes, e.g. @config(llm_end_flag, \"<end_of_turn>\", \"<eos>\")");
+            }
+            if (!match(TokenKind::Comma)) {
+                break;
+            }
+            // Allow optional trailing comma before ')'
+            if (check(TokenKind::RParen)) {
+                break;
+            }
+        }
+
+        Token rp = expect(TokenKind::RParen, "Expected ')' to close @config(...)", "E010",
+                          "add closing ')' after the @config value list");
+        SourceSpan end = (rp.kind == TokenKind::RParen) ? rp.span : cd.key_span;
+        if (check(TokenKind::Semi)) {
+            end = advance().span;
+        }
+        cd.span = merge_span(start, end);
+
+        if (!saw_any_value_tok && known_key) {
+            error(cd.span,
+                  "Expected at least one string literal value in '@config(" + cd.key + ", ...)'",
+                  "E010",
+                  "missing @config values",
+                  "example: @config(llm_end_flag, \"<end_of_turn>\", \"<eos>\")");
+            return;
+        }
+
+        if (known_key) {
+            for (const auto& s : cd.str_values) {
+                if (std::find(mod.llm_end_flags.begin(), mod.llm_end_flags.end(), s) == mod.llm_end_flags.end()) {
+                    mod.llm_end_flags.push_back(s);
+                }
+            }
+        }
+        mod.config_directives.push_back(std::move(cd));
+    }
+
     void parse_top_attr(OomModule& mod) {
         SourceSpan start = advance().span;
         Token attr_name = expect(TokenKind::Ident, "Expected attribute name after '@'", "E011",
-                                 "write @arch(\"model_name\"), @use(\"path/to/model.gguf\"), or @optimize(target_fn)");
+                                 "write @arch(\"model_name\"), @config(llm_end_flag, \"...\"), @use(\"path/to/model.gguf\"), or @optimize(target_fn)");
+        if (attr_name.kind == TokenKind::Ident && attr_name.text == "config") {
+            parse_config_attr(mod, start);
+            return;
+        }
         if (attr_name.kind == TokenKind::Ident && attr_name.text == "use") {
             parse_use_attr_args(mod, start, /*inside_arch=*/false);
             return;
@@ -365,10 +495,10 @@ private:
         }
         if (attr_name.kind == TokenKind::Ident && attr_name.text != "arch") {
             error(attr_name.span,
-                  "Unknown top-level attribute '@" + attr_name.text + "' (expected '@arch', '@use', or '@optimize')",
+                  "Unknown top-level attribute '@" + attr_name.text + "' (expected '@arch', '@config', '@use', or '@optimize')",
                   "E011",
                   "unrecognized attribute",
-                  "replace '@" + attr_name.text + "' with '@arch(\"...\")', '@use(\"...\")', or '@optimize(target_fn)'");
+                  "replace '@" + attr_name.text + "' with '@arch(\"...\")', '@config(llm_end_flag, \"...\")', '@use(\"...\")', or '@optimize(target_fn)'");
         }
         expect(TokenKind::LParen, "Expected '(' after '@arch'", "E010",
                "example: @arch(\"my_model\")");
@@ -560,12 +690,19 @@ private:
                                       "example: @use(\"models/model.gguf\")");
                     if (an.kind == TokenKind::Ident && an.text == "use") {
                         parse_use_attr_args(mod, at_sp, /*inside_arch=*/true);
+                    } else if (an.kind == TokenKind::Ident && an.text == "config") {
+                        error(an.span,
+                              "'@config(...)' is a top-level header directive and is not allowed inside 'fn arch'",
+                              "E011",
+                              "@config is not allowed inside fn arch",
+                              "move `@config(llm_end_flag, \"...\")` to the top-level module header above `@use(...)` / `fn arch`");
+                        sync_stmt();
                     } else {
                         error(an.span,
                               "Unknown attribute '@" + an.text + "' inside 'fn arch' (expected '@use')",
                               "E011",
                               "unrecognized attribute in 'fn arch'",
-                              "use '@use(\"path/to/model.gguf\")' inside 'fn arch' to auto-synthesize weights");
+                              "place top-level directives like `@arch(...)`, `@config(...)`, and `@use(...)` outside `fn arch`");
                         sync_stmt();
                     }
                     continue;

@@ -1,6 +1,7 @@
 #!/usr/bin/env llmoo
 
 @arch("qwen3_moe")
+@config(llm_end_flag, "<|im_end|>", "<|endoftext|>")
 
 @use("models/qwen3_moe/qwen3_moe.gguf")
 fn arch(cfg: Config) -> Arch {

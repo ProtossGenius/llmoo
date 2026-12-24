@@ -905,6 +905,13 @@ public:
         }
 
         out_tokens.reserve(static_cast<size_t>(n_steps));
+        auto is_eos_tok = [&](int32_t tid) {
+            if (tid == eos_id || tid == bos_id) return true;
+            for (int32_t e : compiled.eos_ids) {
+                if (tid == e) return true;
+            }
+            return false;
+        };
         for (int s = 0; s < n_steps; ++s) {
             LLMOO_CUDA_CHECK(cudaGraphLaunch(decode_graph_exec_argmax_, stream_));
             cuda_kernels::advance_decode_state_kernel<<<1, 1, 0, stream_>>>(
@@ -913,7 +920,7 @@ public:
             LLMOO_CUDA_CHECK(cudaStreamSynchronize(stream_));
             const int32_t tok = *h_tok_pinned_;
             out_tokens.push_back(tok);
-            if (tok == eos_id || tok == bos_id) break;
+            if (is_eos_tok(tok)) break;
         }
         return true;
     }

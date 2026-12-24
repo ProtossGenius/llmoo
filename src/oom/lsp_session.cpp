@@ -1316,7 +1316,7 @@ std::string format_oom_source(const std::string& src) {
     }
     if (first_nonblank == scanned.size()) return "";
 
-    enum class TopKind : uint8_t { None, Shebang, Comment, ArchAttr, UseAttr, OptimizeAttr, Import, FnEnd };
+    enum class TopKind : uint8_t { None, Shebang, Comment, ArchAttr, ConfigAttr, UseAttr, OptimizeAttr, Import, FnEnd };
 
     std::vector<FmtLine> lines;
     lines.reserve(last_nonblank - first_nonblank + 16);
@@ -1359,13 +1359,14 @@ std::string format_oom_source(const std::string& src) {
 
         // Enforce clean top-level section spacing:
         // - Line-1 `#!` shebang stays pinned at line 0 col 0 followed by 1 blank line
-        // - `@arch(...)` gets 1 blank line before `import`, `@use`, `@optimize`, `fn`, or comments
+        // - `@arch(...)` / `@config(...)` stay grouped cleanly in the module header, with 1 blank line before `import`, `@use`, `@optimize`, `fn`, or comments
         // - `@use(...)` sits on the line DIRECTLY above `fn arch(...)` (0 blank lines between them)
         // - `@optimize(...)` sits on the line DIRECTLY above its `fn ...` (0 blank lines between them)
         if (brace_d == 0 && paren_d == 0 && bracket_d == 0 && !sl.starts_in_block_comment) {
             bool need_blank = false;
             const size_t fc_u = comment_only ? 0 : static_cast<size_t>(first_code);
             const bool is_attr = (!comment_only && is_op(sl.tokens[fc_u], "@"));
+            const bool is_config_attr = (is_attr && fc_u + 1 < sl.tokens.size() && is_ident(sl.tokens[fc_u + 1], "config"));
             const bool is_use_attr = (is_attr && fc_u + 1 < sl.tokens.size() && is_ident(sl.tokens[fc_u + 1], "use"));
             const bool is_opt_attr = (is_attr && fc_u + 1 < sl.tokens.size() && is_ident(sl.tokens[fc_u + 1], "optimize"));
             const bool is_import = (!comment_only && is_ident(sl.tokens[fc_u], "import"));
@@ -1386,13 +1387,14 @@ std::string format_oom_source(const std::string& src) {
                 need_blank = true;
             } else if (prev_top_kind == TopKind::FnEnd) {
                 need_blank = true;
-            } else if (prev_top_kind == TopKind::ArchAttr) {
+            } else if (prev_top_kind == TopKind::ArchAttr || prev_top_kind == TopKind::ConfigAttr) {
                 if (is_import || is_fn || is_use_attr || is_opt_attr || comment_only) need_blank = true;
             } else if (prev_top_kind == TopKind::UseAttr || prev_top_kind == TopKind::OptimizeAttr) {
                 if (is_fn || is_import || is_attr) need_blank = true;
             } else if (prev_top_kind == TopKind::Import) {
                 if (is_fn || is_attr) need_blank = true;
             }
+            (void)is_config_attr;
 
             if (need_blank && !lines.empty() && !lines.back().is_blank) {
                 FmtLine bl;
@@ -1423,12 +1425,14 @@ std::string format_oom_source(const std::string& src) {
             fl.rendered = render_token_slice(fl.tokens, 0, fl.tokens.size(), fl.flags);
         }
 
-        // Track entering top-level `import ... mapping {`, `@arch`, `@use`, `@optimize`, `fn`
+        // Track entering top-level `import ... mapping {`, `@arch`, `@config`, `@use`, `@optimize`, `fn`
         const size_t fc_u = comment_only ? 0 : static_cast<size_t>(first_code);
         const bool starts_top_import = (brace_d == 0 && paren_d == 0 && bracket_d == 0 && !comment_only &&
                                         is_ident(fl.tokens[fc_u], "import"));
         const bool starts_top_attr   = (brace_d == 0 && paren_d == 0 && bracket_d == 0 && !comment_only &&
                                         is_op(fl.tokens[fc_u], "@"));
+        const bool starts_top_config = (starts_top_attr && fc_u + 1 < fl.tokens.size() &&
+                                        is_ident(fl.tokens[fc_u + 1], "config"));
         const bool starts_top_use    = (starts_top_attr && fc_u + 1 < fl.tokens.size() &&
                                         is_ident(fl.tokens[fc_u + 1], "use"));
         const bool starts_top_opt    = (starts_top_attr && fc_u + 1 < fl.tokens.size() &&
@@ -1458,6 +1462,8 @@ std::string format_oom_source(const std::string& src) {
             } else if (in_multiline_import) {
                 prev_top_kind = TopKind::Import;
                 in_multiline_import = false;
+            } else if (starts_top_config) {
+                prev_top_kind = TopKind::ConfigAttr;
             } else if (starts_top_use) {
                 prev_top_kind = TopKind::UseAttr;
             } else if (starts_top_opt) {
@@ -2408,7 +2414,7 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
         std::string before = prefix.substr(0, id_start);
         while (!before.empty() && std::isspace(static_cast<unsigned char>(before.back()))) before.pop_back();
 
-        // 0b2. `@use(forward)` completion right inside `@use(` (before any opening quote)
+        // 0b2. `@use(forward)` and `@config(llm_end_flag, ...)` completion right inside `(`
         if (!before.empty() && before.back() == '(') {
             size_t j = before.size() - 1;
             while (j > 0 && std::isspace(static_cast<unsigned char>(before[j - 1]))) --j;
@@ -2428,6 +2434,23 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                     return make_resp(items);
                 }
             }
+            if (j >= 6 && before.compare(j - 6, 6, "config") == 0) {
+                size_t k = j - 6;
+                while (k > 0 && std::isspace(static_cast<unsigned char>(before[k - 1]))) --k;
+                if (k > 0 && before[k - 1] == '@') {
+                    items.push_back({
+                        {"label",            "llm_end_flag"},
+                        {"kind",             14}, // CompletionItemKind::Keyword
+                        {"detail",           "@config(llm_end_flag, \"<end_of_turn>\", \"<eos>\")"},
+                        {"documentation",    "Declare default LLM stop tokens / text end sequences. Single-token vocab matches are promoted to eos_ids; multi-token text sequences are enforced as default stop_sequences."},
+                        {"insertText",       "llm_end_flag, \"${1:<end_of_turn>}\""},
+                        {"insertTextFormat", 2},
+                        {"labelDetails",     {{"detail", ", \"<end_of_turn>\", ..."}, {"description", "Config Key"}}},
+                        {"data",             {{"oomTypeLabel", "Config Key"}}},
+                    });
+                    return make_resp(items);
+                }
+            }
         }
 
         // 0c. Attribute completion right after `@`
@@ -2440,6 +2463,16 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                 {"insertText",       "arch(\"${1:custom_model}\")"},
                 {"insertTextFormat", 2},
                 {"labelDetails",     {{"detail", "(\"name\")"}, {"description", "Attribute"}}},
+                {"data",             {{"oomTypeLabel", "Attribute"}}},
+            });
+            items.push_back({
+                {"label",            "config"},
+                {"kind",             14}, // Keyword
+                {"detail",           "@config(llm_end_flag, \"<end_of_turn>\", ...)"},
+                {"documentation",    "Configure model-level metadata such as LLM end/stop flags (`llm_end_flag`). Single-token flags are promoted to `eos_ids`; multi-token flags are enforced as default `stop_sequences`."},
+                {"insertText",       "config(llm_end_flag, \"${1:<end_of_turn>}\")"},
+                {"insertTextFormat", 2},
+                {"labelDetails",     {{"detail", "(llm_end_flag, \"...\")"}, {"description", "Attribute"}}},
                 {"data",             {{"oomTypeLabel", "Attribute"}}},
             });
             items.push_back({
@@ -2819,6 +2852,16 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
             {"insertText",       "@arch(\"${1:custom_model}\")"},
             {"insertTextFormat", 2},
             {"labelDetails",     {{"detail", "(\"name\")"}, {"description", "Attribute"}}},
+            {"data",             {{"oomTypeLabel", "Attribute"}}},
+        });
+        items.push_back({
+            {"label",            "@config"},
+            {"kind",             14}, // Keyword
+            {"detail",           "@config(llm_end_flag, \"<end_of_turn>\", ...)"},
+            {"documentation",    "Configure model-level metadata such as LLM end/stop flags (`llm_end_flag`). Single-token flags are promoted to `eos_ids`; multi-token flags are enforced as default `stop_sequences`."},
+            {"insertText",       "@config(llm_end_flag, \"${1:<end_of_turn>}\")"},
+            {"insertTextFormat", 2},
+            {"labelDetails",     {{"detail", "(llm_end_flag, \"...\")"}, {"description", "Attribute"}}},
             {"data",             {{"oomTypeLabel", "Attribute"}}},
         });
         items.push_back({

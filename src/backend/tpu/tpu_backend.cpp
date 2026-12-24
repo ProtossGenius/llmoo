@@ -6123,12 +6123,20 @@ bool TpuBackend::decode_greedy_steps(const CompiledIR&     compiled,
         }
         if (!dl_ok) return false;
 
+        auto is_eos_tok = [&](int32_t tid) {
+            if (tid == eos_id || tid == bos_id) return true;
+            for (int32_t e : compiled.eos_ids) {
+                if (tid == e) return true;
+            }
+            return false;
+        };
+
         bool hit_eos = false;
         for (int s = 0; s < actual_steps; ++s) {
             const int32_t t = host_packed[static_cast<size_t>(1 + s)];
             out_tokens.push_back(t);
             cur_tok = t;
-            if (stop_on_eos && (t == eos_id || t == bos_id)) {
+            if (stop_on_eos && is_eos_tok(t)) {
                 hit_eos = true;
                 break;
             }

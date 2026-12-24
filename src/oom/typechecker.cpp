@@ -963,6 +963,8 @@ public:
                   "define `fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] { ... }`");
         }
 
+        check_config_directives();
+
         // Check `fn arch` non-block declarations BEFORE imports so parent `let` scalar bindings
         // are available to imported submodules, then resolve `import`s, then validate `block` decls
         // inside `fn arch` / `layer` and fallbacks.
@@ -998,6 +1000,45 @@ public:
     }
 
 private:
+    static std::string escape_hover_str(const std::string& s) {
+        std::string out;
+        out.reserve(s.size() + 4);
+        for (char c : s) {
+            if (c == '\\') out += "\\\\";
+            else if (c == '"') out += "\\\"";
+            else if (c == '\n') out += "\\n";
+            else if (c == '\r') out += "\\r";
+            else if (c == '\t') out += "\\t";
+            else out.push_back(c);
+        }
+        return out;
+    }
+
+    void check_config_directives() {
+        for (const auto& cd : mod_.config_directives) {
+            if (cd.key != "llm_end_flag") continue;
+            std::string sig = "@config(llm_end_flag";
+            for (const auto& v : cd.str_values) {
+                sig += ", \"" + escape_hover_str(v) + "\"";
+            }
+            sig += ")";
+
+            std::string md = "```oom\n" + sig + "\n```\n"
+                             "**LLM End / Stop Flags** (`@config(llm_end_flag, ...)`)\n\n"
+                             "Configures default stop tokens and text stop sequences for this model architecture:\n"
+                             "- Single-token flags matching the model vocabulary are promoted to `eos_ids` for zero-overhead greedy decode stopping.\n"
+                             "- Multi-token / text flags are merged into default `stop_sequences` with holdback truncation across `Model::generate`, `Model::generate_stream`, CLI, OpenAI server, and Web Studio.";
+            if (!mod_.llm_end_flags.empty()) {
+                md += "\n\n**Effective merged flags:** ";
+                for (size_t i = 0; i < mod_.llm_end_flags.size(); ++i) {
+                    if (i > 0) md += ", ";
+                    md += "`\"" + escape_hover_str(mod_.llm_end_flags[i]) + "\"`";
+                }
+            }
+            res_.hovers.push_back({cd.span, std::move(md)});
+        }
+    }
+
     static bool is_non_differentiable_op_name(const std::string& name) {
         static const std::unordered_set<std::string> kNonDiff = {
             "topk",

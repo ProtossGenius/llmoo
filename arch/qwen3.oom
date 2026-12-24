@@ -1,6 +1,7 @@
 #!/usr/bin/env llmoo
 
 @arch("qwen3")
+@config(llm_end_flag, "<|im_end|>", "<|endoftext|>")
 
 import "blocks/swiglu_ffn.oom"
 

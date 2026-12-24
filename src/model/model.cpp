@@ -374,6 +374,44 @@ bool validate_ir_and_spec(const ModelIR&                ir,
     return true;
 }
 
+void append_unique_stop_flags(std::vector<std::string>& dst, const std::vector<std::string>& src) {
+    for (const auto& s : src) {
+        if (!s.empty() && std::find(dst.begin(), dst.end(), s) == dst.end()) {
+            dst.push_back(s);
+        }
+    }
+}
+
+size_t find_earliest_stop_pos(const std::string& text, const std::vector<std::string>& stops) {
+    size_t best_pos = std::string::npos;
+    for (const auto& st : stops) {
+        if (st.empty()) continue;
+        const size_t pos = text.find(st);
+        if (pos != std::string::npos && (best_pos == std::string::npos || pos < best_pos)) {
+            best_pos = pos;
+        }
+    }
+    return best_pos;
+}
+
+// Compute the exact minimum tail length in `buf` that is a proper prefix of any stop sequence in `stops`.
+// Guarantees zero stop-flag leakage during streaming while adding zero latency to non-matching text.
+size_t compute_stop_holdback(const std::string& buf, const std::vector<std::string>& stops) {
+    size_t hold = 0;
+    const size_t n = buf.size();
+    for (const auto& st : stops) {
+        if (st.size() <= 1) continue;
+        const size_t max_k = std::min(n, st.size() - 1);
+        for (size_t k = max_k; k > hold; --k) {
+            if (buf.compare(n - k, k, st, 0, k) == 0) {
+                hold = k;
+                break;
+            }
+        }
+    }
+    return hold;
+}
+
 } // namespace
 
 Model::Model() {
@@ -406,6 +444,72 @@ void Model::ensure_local_backend() {
             backend_->set_mtp_config(mtp_enabled_, mtp_n_drafts_);
         }
     }
+}
+
+void Model::apply_ir_llm_end_flags(const ModelIR& ir) {
+    std::vector<std::string> flags;
+    if (!ir.llm_end_flags.empty()) {
+        append_unique_stop_flags(flags, ir.llm_end_flags);
+        cfg_.set("llm_end_flags", flags);
+    } else {
+        append_unique_stop_flags(flags, cfg_.get_str_vec("llm_end_flags"));
+    }
+    if (flags.empty()) return;
+
+    const int n_vocab = cfg_.get_int("n_vocab", static_cast<int>(vocab_.tokens.size()));
+    std::vector<int> eos_ids = cfg_.get_int_vec("eos_ids");
+    const int base_eos = cfg_.get_int("eos_id", -1);
+    if (base_eos >= 0 && (n_vocab <= 0 || base_eos < n_vocab) &&
+        std::find(eos_ids.begin(), eos_ids.end(), base_eos) == eos_ids.end()) {
+        eos_ids.push_back(base_eos);
+    }
+
+    bool added_any = false;
+    for (const auto& s : flags) {
+        int32_t matched_id = -1;
+
+        // 1. Exact match in raw vocab_.tokens (e.g. "<end_of_turn>" -> 106 in Gemma 3, "<|im_end|>" -> 151645 in Qwen)
+        for (size_t i = 0; i < vocab_.tokens.size(); ++i) {
+            if (vocab_.tokens[i] == s) {
+                matched_id = static_cast<int32_t>(i);
+                break;
+            }
+        }
+
+        // 2. Exact match in tokenizer special/vocab tables (covers tiktoken & HF tokenizer.json)
+        if (matched_id < 0 && !tokenizer_.empty()) {
+            matched_id = tokenizer_.find_exact_token_id(s);
+        }
+
+        // 3. Single-token exact roundtrip via tokenizer_.encode(s, false)
+        if (matched_id < 0 && !tokenizer_.empty()) {
+            const auto ids = tokenizer_.encode(String(s), /*add_bos=*/false);
+            if (ids.size() == 1 && ids[0] >= 0) {
+                const String rt = tokenizer_.decode_token(ids[0]);
+                if (std::string(rt.c_str(), rt.size()) == s) {
+                    matched_id = ids[0];
+                }
+            }
+        }
+
+        if (matched_id >= 0 && (n_vocab <= 0 || matched_id < n_vocab)) {
+            if (std::find(eos_ids.begin(), eos_ids.end(), matched_id) == eos_ids.end()) {
+                eos_ids.push_back(matched_id);
+                added_any = true;
+            }
+        }
+    }
+
+    if (added_any || (!eos_ids.empty() && !cfg_.has("eos_ids"))) {
+        cfg_.set("eos_ids", eos_ids);
+    }
+}
+
+std::vector<std::string> Model::llm_end_flags() const {
+    std::vector<std::string> out;
+    append_unique_stop_flags(out, compiled_.ir.llm_end_flags);
+    append_unique_stop_flags(out, cfg_.get_str_vec("llm_end_flags"));
+    return out;
 }
 
 bool Model::try_init_remote(const char* model_path, const char* oom_path, int max_ctx) {
@@ -559,6 +663,8 @@ bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
         }
     }
 
+    apply_ir_llm_end_flags(ir);
+
     std::string err;
     const TargetCapabilities caps = backend_->capabilities();
     if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
@@ -638,6 +744,8 @@ bool Model::init_from_oom(const char* model_path, const char* oom_path, int max_
         }
     }
 #endif
+
+    apply_ir_llm_end_flags(ir);
 
     const TargetCapabilities caps = backend_->capabilities();
     if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
@@ -736,6 +844,8 @@ bool Model::init_from_memory(const uint8_t*     data,
         return false;
     }
 
+    apply_ir_llm_end_flags(ir);
+
     const TargetCapabilities caps = backend_->capabilities();
     if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
         last_error_ = "IR compile failed (init_from_memory): " + err;
@@ -812,6 +922,8 @@ bool Model::init_from_pread(const io::PreadFn& pread,
         std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
+
+    apply_ir_llm_end_flags(ir);
 
     const TargetCapabilities caps = backend_->capabilities();
     if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
@@ -906,6 +1018,9 @@ bool Model::init(ModelConfig&       cfg,
             return false;
         }
 
+        apply_ir_llm_end_flags(ir);
+        cfg = cfg_;
+
         const TargetCapabilities caps = backend_->capabilities();
         if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
             last_error_ = "IR compile failed: " + err;
@@ -954,6 +1069,9 @@ bool Model::init(ModelConfig&       cfg,
         last_error_ = std::string("Backend '") + backend_->name() + "' failed to initialize empty parameters";
         return false;
     }
+
+    apply_ir_llm_end_flags(ir);
+    cfg = cfg_;
 
     const TargetCapabilities caps = backend_->capabilities();
     if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
@@ -1045,6 +1163,7 @@ bool Model::init_empty(const ModelConfig& cfg,
         std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
+    apply_ir_llm_end_flags(ir);
     const TargetCapabilities caps = backend_->capabilities();
     if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
         last_error_ = "IR compile failed: " + err;
@@ -1289,10 +1408,40 @@ void Model::generate(const String& prompt, String& output, std::vector<int32_t>*
     const int bos_id  = cfg_.get_int("bos_id", 151643);
     const int n_ctx   = cfg_.get_int("n_ctx", 512);
     const auto eos_ids = cfg_.get_int_vec("eos_ids");
+    const auto stop_seqs = llm_end_flags();
 
     auto is_stop_id = [&](int32_t tid) {
         if (tid == eos_id || tid == bos_id) return true;
         return std::find(eos_ids.begin(), eos_ids.end(), tid) != eos_ids.end();
+    };
+
+    std::string accum;
+    std::vector<size_t> tok_starts;
+    bool stopped_by_seq = false;
+
+    auto emit_tok = [&](int32_t tid) -> bool {
+        const size_t start_off = accum.size();
+        String piece = decode_token(tid);
+        accum.append(piece.c_str(), piece.size());
+        if (out_tokens) {
+            out_tokens->push_back(tid);
+            tok_starts.push_back(start_off);
+        }
+        if (!stop_seqs.empty()) {
+            const size_t stop_pos = find_earliest_stop_pos(accum, stop_seqs);
+            if (stop_pos != std::string::npos) {
+                accum.resize(stop_pos);
+                if (out_tokens) {
+                    while (!tok_starts.empty() && tok_starts.back() >= stop_pos) {
+                        tok_starts.pop_back();
+                        out_tokens->pop_back();
+                    }
+                }
+                stopped_by_seq = true;
+                return false;
+            }
+        }
+        return true;
     };
 
     int     n_past  = static_cast<int>(prompt_ids.size());
@@ -1304,24 +1453,33 @@ void Model::generate(const String& prompt, String& output, std::vector<int32_t>*
         }
         if (max_new_tokens_ <= 0 || is_stop_id(next_id)) return;
 
-        auto emit_tok = [&](int32_t tid) {
-            if (out_tokens) out_tokens->push_back(tid);
-            String piece = decode_token(tid);
-            output.append(piece.c_str(), piece.size());
-        };
-        emit_tok(next_id);
+        if (!emit_tok(next_id)) {
+            output = String(accum);
+            return;
+        }
 
         const int remaining = std::min(max_new_tokens_ - 1, std::max(0, n_ctx - n_past));
         if (remaining > 0) {
-            std::vector<int32_t> rest;
-            if (backend_->decode_greedy_steps(compiled_, next_id, n_past, remaining,
-                                              eos_id, bos_id, /*stop_on_eos=*/true, rest)) {
-                for (int32_t tid : rest) {
-                    if (is_stop_id(tid)) break;
-                    emit_tok(tid);
+            if (stop_seqs.empty()) {
+                std::vector<int32_t> rest;
+                if (backend_->decode_greedy_steps(compiled_, next_id, n_past, remaining,
+                                                  eos_id, bos_id, /*stop_on_eos=*/true, rest)) {
+                    for (int32_t tid : rest) {
+                        if (is_stop_id(tid)) break;
+                        if (!emit_tok(tid)) break;
+                    }
                 }
+            } else {
+                backend_->decode_greedy_steps_stream(
+                    compiled_, next_id, n_past, remaining,
+                    eos_id, bos_id, /*stop_on_eos=*/true,
+                    [&](int32_t tid) -> bool {
+                        if (is_stop_id(tid)) return false;
+                        return emit_tok(tid);
+                    });
             }
         }
+        output = String(accum);
         return;
     }
 
@@ -1371,10 +1529,7 @@ void Model::generate(const String& prompt, String& output, std::vector<int32_t>*
 
     for (int step = 0; step < max_new_tokens_; ++step) {
         if (is_stop_id(next_id)) break;
-
-        if (out_tokens) out_tokens->push_back(next_id);
-        String piece = decode_token(next_id);
-        output.append(piece.c_str(), piece.size());
+        if (!emit_tok(next_id)) break;
 
         if (n_past >= n_ctx) break;
         std::vector<int32_t> cur = {next_id};
@@ -1382,6 +1537,8 @@ void Model::generate(const String& prompt, String& output, std::vector<int32_t>*
         n_past += 1;
         next_id = sample_temp(logits, rng);
     }
+    (void)stopped_by_seq;
+    output = String(accum);
 }
 
 namespace {
@@ -1466,9 +1623,15 @@ GenerateStats Model::generate_stream(const String&              prompt,
                                      const GenerateOptions&     opts,
                                      const TokenStreamCallback& on_token) {
     GenerateStats stats;
+    std::vector<std::string> effective_stops;
+    append_unique_stop_flags(effective_stops, opts.stop_sequences);
+    append_unique_stop_flags(effective_stops, llm_end_flags());
+
 #if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
     if (remote_ && remote_->client.is_connected()) {
-        (void)remote_->client.generate_stream(prompt.c_str(), opts, on_token, stats);
+        GenerateOptions eff_opts = opts;
+        eff_opts.stop_sequences  = effective_stops;
+        (void)remote_->client.generate_stream(prompt.c_str(), eff_opts, on_token, stats);
         return stats;
     }
 #endif
@@ -1492,11 +1655,6 @@ GenerateStats Model::generate_stream(const String&              prompt,
         return std::find(eos_ids.begin(), eos_ids.end(), tid) != eos_ids.end();
     };
 
-    size_t max_stop_len = 0;
-    for (const auto& s : opts.stop_sequences) {
-        if (!s.empty()) max_stop_len = std::max(max_stop_len, s.size());
-    }
-
     std::string pending;
     bool stopped_by_seq = false;
     bool aborted        = false;
@@ -1506,21 +1664,18 @@ GenerateStats Model::generate_stream(const String&              prompt,
         String piece = decode_token(tid);
         pending.append(piece.c_str(), piece.size());
 
-        // 停止词匹配
-        for (const auto& st : opts.stop_sequences) {
-            if (st.empty()) continue;
-            size_t pos = pending.find(st);
-            if (pos != std::string::npos) {
-                std::string head = pending.substr(0, pos);
-                pending.clear();
-                stopped_by_seq = true;
-                if (!head.empty() && on_token) on_token(head, tid);
-                return false;
-            }
+        // 停止词匹配（取全部停止序列中最早命中位置，杜绝泄漏）
+        const size_t best_pos = find_earliest_stop_pos(pending, effective_stops);
+        if (best_pos != std::string::npos) {
+            std::string head = pending.substr(0, best_pos);
+            pending.clear();
+            stopped_by_seq = true;
+            if (!head.empty() && on_token) on_token(head, tid);
+            return false;
         }
 
-        // 保留尾部可能匹配停止词的后缀 + 末尾不完整 UTF-8 字节
-        const size_t hold_stop = (max_stop_len > 1) ? (max_stop_len - 1) : 0;
+        // 仅保留尾部与任意停止序列前缀重叠的最小后缀 + 末尾不完整 UTF-8 字节
+        const size_t hold_stop = compute_stop_holdback(pending, effective_stops);
         const size_t safe_len  = (pending.size() > hold_stop) ? (pending.size() - hold_stop) : 0;
         if (safe_len > 0) {
             std::string prefix = pending.substr(0, safe_len);
@@ -1838,6 +1993,10 @@ bool Model::generate_shared_prefix(const String&              prefix,
     }
 
     const size_t B = suffixes.size();
+    std::vector<std::string> effective_stops;
+    append_unique_stop_flags(effective_stops, opts.stop_sequences);
+    append_unique_stop_flags(effective_stops, llm_end_flags());
+
     out_output.token_ids      = out_output.stats.token_ids;
     out_output.finish_reasons = out_output.stats.finish_reasons;
     out_output.texts.resize(B);
@@ -1847,13 +2006,10 @@ bool Model::generate_shared_prefix(const String&              prefix,
             String piece = decode_token(tid);
             text.append(piece.c_str(), piece.size());
         }
-        for (const auto& st : opts.stop_sequences) {
-            if (st.empty()) continue;
-            size_t pos = text.find(st);
-            if (pos != std::string::npos) {
-                text.resize(pos);
-                out_output.finish_reasons[b] = "stop";
-            }
+        const size_t pos = find_earliest_stop_pos(text, effective_stops);
+        if (pos != std::string::npos) {
+            text.resize(pos);
+            out_output.finish_reasons[b] = "stop";
         }
         out_output.texts[b] = std::move(text);
     }

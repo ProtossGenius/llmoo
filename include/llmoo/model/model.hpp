@@ -162,6 +162,7 @@ public:
     String               decode_token(int32_t token_id) const;
     int                  vocab_size() const noexcept;
     bool                 is_stop_token(int32_t token_id) const noexcept;
+    std::vector<std::string> llm_end_flags() const;
 
     // 清空/回滚持久化缓存
     void reset_caches();
@@ -255,6 +256,7 @@ private:
     uint64_t                  kv_cache_tick_ = 0;
 
     void    ensure_local_backend();
+    void    apply_ir_llm_end_flags(const ModelIR& ir);
     bool    try_init_remote(const char* model_path, const char* oom_path, int max_ctx);
     int32_t sample_greedy(const std::vector<float>& logits) const;
     bool    save_no_backup(const char* path, io::ModelFileFormat fmt) const;
