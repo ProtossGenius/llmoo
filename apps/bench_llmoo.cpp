@@ -131,75 +131,119 @@ int main(int argc, char* argv[]) {
 
     llmoo::Model model;
     if (use_mtp) model.set_mtp_enabled(true, n_drafts);
+    auto t_load0 = std::chrono::steady_clock::now();
     const bool init_ok = oom_path.empty()
                              ? model.init(model_path, max_ctx)
                              : model.init_from_oom(model_path, oom_path.c_str(), max_ctx);
+    auto t_load1 = std::chrono::steady_clock::now();
+    const double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
     if (!init_ok) {
         std::fprintf(stderr, "[bench_llmoo] Failed to init model: %s\n", model_path);
         return 1;
     }
 
-    const char* realistic_prompt =
-        "Write a detailed, well-structured technical explanation of how modern Apple Silicon unified memory "
-        "architecture accelerates sparse Mixture-of-Experts (MoE) large language model inference, covering "
-        "memory bandwidth bottlenecks, quantized matrix-vector multiplication, speculative Multi-Token Prediction, "
-        "and Metal GPU command buffer pipelining. Begin with an architectural overview:\n\n"
-        "1. Unified Memory and Bandwidth Constraints:\n"
-        "Modern large language models with tens of billions of parameters are fundamentally memory-bandwidth bound "
-        "during autoregressive decoding because each generated token must stream all active weights from DRAM into "
-        "the compute units. On Apple Silicon, CPU and GPU share a single high-bandwidth LPDDR5X memory pool, "
-        "eliminating PCIe copy overhead and enabling zero-copy handoff between host-side N-gram lookups and GPU "
-        "kernels. Let us analyze each subsystem in detail:\n\n";
-
-    std::vector<int32_t> seed = model.encode(llmoo::String(
-        cont_decode ? realistic_prompt : "The quick brown fox jumps over the lazy dog. "));
-    if (seed.empty()) seed.push_back(1);
-    std::vector<int32_t> prompt_ids(static_cast<size_t>(n_prompt));
-    for (int i = 0; i < n_prompt; ++i) {
-        prompt_ids[static_cast<size_t>(i)] = seed[static_cast<size_t>(i) % seed.size()];
-    }
-
-    int32_t next_id = 0;
-    std::vector<int32_t> gen_tokens;
-
-    // 完整预热：同时预热 Prefill（n_prompt）与 Decode 流水线（含 MTP 草案与验证路径）
-    model.reset_caches();
-    if (!model.forward_tokens_greedy(prompt_ids, 0, next_id)) {
-        std::fprintf(stderr, "[bench_llmoo] Prefill warmup failed\n");
-        return 1;
-    }
-    if (!model.decode_greedy_steps(next_id, n_prompt, 8, false, gen_tokens)) {
-        std::fprintf(stderr, "[bench_llmoo] Decode warmup failed\n");
-        return 1;
+    bool uses_float_inputs = false;
+    for (const auto& op : model.compiled_ir().ir.ops) {
+        if (op.in0 == "inputs" || op.in1 == "inputs" || op.in2 == "inputs") {
+            uses_float_inputs = true;
+            break;
+        }
     }
 
     double total_prefill_ms = 0.0;
     double total_decode_ms  = 0.0;
-    model.reset_mtp_stats();
 
-    for (int r = 0; r < runs; ++r) {
+    if (uses_float_inputs) {
+        int in_dim = model.config().get_any_or<int>({"input_dim", "in_dim", "n_mels", "n_embd"}, 16);
+        if (auto it = model.compiled_ir().slot_feature_dims.find("inputs");
+            it != model.compiled_ir().slot_feature_dims.end() && it->second > 0) {
+            in_dim = it->second;
+        }
+        std::vector<float> batch_in(static_cast<size_t>(n_prompt) * static_cast<size_t>(in_dim), 0.1f);
+        std::vector<float> single_in(static_cast<size_t>(in_dim), 0.1f);
+        std::vector<float> out_buf;
+
+        // Warmup
+        if (!model.forward_batch(batch_in, n_prompt, out_buf) ||
+            !model.forward_batch(single_in, 1, out_buf)) {
+            std::fprintf(stderr, "[bench_llmoo] Float-input warmup failed\n");
+            return 1;
+        }
+
+        for (int r = 0; r < runs; ++r) {
+            auto t0 = std::chrono::steady_clock::now();
+            model.forward_batch(batch_in, n_prompt, out_buf);
+            auto t1 = std::chrono::steady_clock::now();
+            total_prefill_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+            auto t2 = std::chrono::steady_clock::now();
+            for (int s = 0; s < n_gen; ++s) {
+                model.forward_batch(single_in, 1, out_buf);
+            }
+            auto t3 = std::chrono::steady_clock::now();
+            total_decode_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
+        }
+    } else {
+        const char* realistic_prompt =
+            "Write a detailed, well-structured technical explanation of how modern Apple Silicon unified memory "
+            "architecture accelerates sparse Mixture-of-Experts (MoE) large language model inference, covering "
+            "memory bandwidth bottlenecks, quantized matrix-vector multiplication, speculative Multi-Token Prediction, "
+            "and Metal GPU command buffer pipelining. Begin with an architectural overview:\n\n"
+            "1. Unified Memory and Bandwidth Constraints:\n"
+            "Modern large language models with tens of billions of parameters are fundamentally memory-bandwidth bound "
+            "during autoregressive decoding because each generated token must stream all active weights from DRAM into "
+            "the compute units. On Apple Silicon, CPU and GPU share a single high-bandwidth LPDDR5X memory pool, "
+            "eliminating PCIe copy overhead and enabling zero-copy handoff between host-side N-gram lookups and GPU "
+            "kernels. Let us analyze each subsystem in detail:\n\n";
+
+        std::vector<int32_t> seed = model.encode(llmoo::String(
+            cont_decode ? realistic_prompt : "The quick brown fox jumps over the lazy dog. "));
+        if (seed.empty()) seed.push_back(1);
+        std::vector<int32_t> prompt_ids(static_cast<size_t>(n_prompt));
+        for (int i = 0; i < n_prompt; ++i) {
+            prompt_ids[static_cast<size_t>(i)] = seed[static_cast<size_t>(i) % seed.size()];
+        }
+
+        int32_t next_id = 0;
+        std::vector<int32_t> gen_tokens;
+
+        // 完整预热：同时预热 Prefill（n_prompt）与 Decode 流水线（含 MTP 草案与验证路径）
         model.reset_caches();
+        if (!model.forward_tokens_greedy(prompt_ids, 0, next_id)) {
+            std::fprintf(stderr, "[bench_llmoo] Prefill warmup failed\n");
+            return 1;
+        }
+        if (!model.decode_greedy_steps(next_id, n_prompt, 8, false, gen_tokens)) {
+            std::fprintf(stderr, "[bench_llmoo] Decode warmup failed\n");
+            return 1;
+        }
 
-        // 1. Prefill 计时
-        auto t0 = std::chrono::steady_clock::now();
-        model.forward_tokens_greedy(prompt_ids, 0, next_id);
-        auto t1 = std::chrono::steady_clock::now();
-        total_prefill_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        model.reset_mtp_stats();
 
-        // 2. Decode 计时
-        if (cont_decode) {
-            // 在真实 Prefill 上下文后连续解码 n_gen 步（避免 reset_caches 后单 token 人工循环失真）
-            auto t2 = std::chrono::steady_clock::now();
-            model.decode_greedy_steps(next_id, n_prompt, n_gen, false, gen_tokens);
-            auto t3 = std::chrono::steady_clock::now();
-            total_decode_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
-        } else {
-            // 与 llama-bench -n N 对齐：从 n_past = 0 连续生成 n_gen 步
+        for (int r = 0; r < runs; ++r) {
             model.reset_caches();
-            auto t2 = std::chrono::steady_clock::now();
-            model.decode_greedy_steps(prompt_ids[0], 0, n_gen, false, gen_tokens);
-            auto t3 = std::chrono::steady_clock::now();
-            total_decode_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
+
+            // 1. Prefill 计时
+            auto t0 = std::chrono::steady_clock::now();
+            model.forward_tokens_greedy(prompt_ids, 0, next_id);
+            auto t1 = std::chrono::steady_clock::now();
+            total_prefill_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+            // 2. Decode 计时
+            if (cont_decode) {
+                // 在真实 Prefill 上下文后连续解码 n_gen 步（避免 reset_caches 后单 token 人工循环失真）
+                auto t2 = std::chrono::steady_clock::now();
+                model.decode_greedy_steps(next_id, n_prompt, n_gen, false, gen_tokens);
+                auto t3 = std::chrono::steady_clock::now();
+                total_decode_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
+            } else {
+                // 与 llama-bench -n N 对齐：从 n_past = 0 连续生成 n_gen 步
+                model.reset_caches();
+                auto t2 = std::chrono::steady_clock::now();
+                model.decode_greedy_steps(prompt_ids[0], 0, n_gen, false, gen_tokens);
+                auto t3 = std::chrono::steady_clock::now();
+                total_decode_ms += std::chrono::duration<double, std::milli>(t3 - t2).count();
+            }
         }
     }
 
@@ -217,6 +261,7 @@ int main(int argc, char* argv[]) {
     std::printf("BACKEND=%s\n", model.backend_name());
     std::printf("MTP=%s\n", model.has_mtp() ? "ON" : "OFF");
     std::printf("CACHE_BYTES=%zu\n", model.compiled_ir().total_cache_bytes);
+    std::printf("LOAD_MS=%.2f (excluded from PREFILL/DECODE timers)\n", load_ms);
     std::printf("PHYS_WALL_BW_GBPS=%.1f PEAK_BW_GBPS=%.1f COMPUTE_TFLOPS=%.1f\n",
                 hw.sustained_bw_gbps, hw.peak_bw_gbps, hw.peak_compute_tflops);
     std::printf("ACTIVE_BYTES_PER_TOK=%zu (%.2f MB) KV_READ_BYTES=%zu STATE_RW_BYTES=%zu\n",

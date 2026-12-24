@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -90,6 +91,16 @@ bool starts_with(const std::string& s, const char* prefix) {
 
 int pad_up(int value, int align) {
     return ((value + align - 1) / align) * align;
+}
+
+inline void get_scale_min_k4_mlx(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+    if (j < 4) {
+        d = static_cast<uint8_t>(q[j] & 63u);
+        m = static_cast<uint8_t>(q[j + 4] & 63u);
+    } else {
+        d = static_cast<uint8_t>((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
+        m = static_cast<uint8_t>((q[j + 4] >> 4)    | ((q[j]     >> 6) << 4));
+    }
 }
 
 mx::Dtype to_mlx_dtype(DType dt) {
@@ -186,6 +197,15 @@ public:
         mx::Shape                split_indices;
         int                      uniform_splits = 0;
         QuantWeight              qw;
+        std::optional<mx::array> bias;
+    };
+
+    struct FusedDenseLinear {
+        int                      in_slot  = -1;
+        std::vector<int>         out_slots;
+        mx::Shape                split_indices;
+        int                      uniform_splits = 0;
+        mx::array                w = mx::array(0.0f); // [N_total, K]
         std::optional<mx::array> bias;
     };
 
@@ -311,6 +331,7 @@ public:
     enum class StepKind : uint8_t {
         Op,
         FusedLinear,
+        FusedDenseLinear,
         FusedResidualRmsNorm,
         FusedHcInjectPreMix,
         FusedElemChain,
@@ -492,6 +513,402 @@ public:
     MtpStats mtp_stats() const noexcept override { return mtp_stats_; }
     void     reset_mtp_stats() noexcept override { mtp_stats_ = {}; }
 
+    bool upload_raw_tensor_mlx(const io::RawTensorData& raw_t,
+                               std::vector<mx::array>&  to_eval,
+                               TensorShapeMap&          out_weight_shapes) {
+        if (raw_t.dims.empty()) return true;
+
+        const size_t nd = raw_t.dims.size();
+        const int64_t in_f  = raw_t.dims[0];
+        const int64_t out_f = (nd >= 2) ? raw_t.dims[1] : 1;
+        int64_t outer_rows  = 1;
+        for (size_t d = 2; d < nd; ++d) outer_rows *= raw_t.dims[d];
+        const int64_t total_rows = out_f * outer_rows;
+
+        auto make_leading_shape = [&]() -> mx::Shape {
+            mx::Shape s;
+            s.reserve(nd);
+            for (size_t d = nd; d-- > 1; ) {
+                s.push_back(static_cast<int>(raw_t.dims[d]));
+            }
+            return s;
+        };
+
+        auto commit_quant = [&](mx::array qw_w, mx::array qw_s, mx::array qw_b,
+                                int gs, int bits, const std::string& mode,
+                                size_t storage_bytes) {
+            if (nd == 2 && cfg_.get_bool("attn_output_gate", false) &&
+                ends_with(raw_t.name, "self_attn.q_proj.weight")) {
+                const int nh = cfg_.get_int("n_head", 0);
+                const int hd = cfg_.get_int("head_dim", 0);
+                if (nh > 0 && hd > 0 && out_f == 2 * static_cast<int64_t>(nh) * hd) {
+                    auto deinterleave = [&](const mx::array& m) {
+                        const int cols = m.shape(1);
+                        return mx::reshape(
+                            mx::transpose(mx::reshape(m, {nh, 2, hd, cols}), {1, 0, 2, 3}),
+                            {static_cast<int>(out_f), cols});
+                    };
+                    qw_w = deinterleave(qw_w);
+                    qw_s = deinterleave(qw_s);
+                    qw_b = deinterleave(qw_b);
+                }
+            }
+            QuantWeight qw{
+                std::move(qw_w),
+                std::move(qw_s),
+                std::move(qw_b),
+                gs,
+                bits,
+                static_cast<int>(out_f),
+                static_cast<int>(in_f),
+                mode
+            };
+            to_eval.push_back(qw.w);
+            to_eval.push_back(qw.scales);
+            to_eval.push_back(qw.biases);
+            out_weight_shapes[raw_t.name] = TensorShape{raw_t.dims, raw_t.dtype, storage_bytes};
+            qweights_.emplace(raw_t.name, std::move(qw));
+        };
+
+        // 1. Native lossless MLX affine quantized weights (2D/3D+)
+        if (nd >= 2 && raw_t.mlx_affine.enabled) {
+            const int bits = raw_t.mlx_affine.bits;
+            const int gs   = raw_t.mlx_affine.group_size;
+            if (bits > 0 && gs > 0 && in_f > 0 && total_rows > 0 &&
+                (in_f % gs) == 0 && ((in_f * bits) % 32) == 0) {
+                const int64_t packed_in = (in_f * bits) / 32;
+                const int64_t n_groups  = in_f / gs;
+                const size_t  need_w    = static_cast<size_t>(total_rows * packed_in) * sizeof(uint32_t);
+                const size_t  sb_esz    = (raw_t.mlx_affine.scale_dtype == DType::F32) ? 4u : 2u;
+                const size_t  need_sb   = static_cast<size_t>(total_rows * n_groups) * sb_esz;
+                if (raw_t.bytes.size() >= need_w &&
+                    raw_t.mlx_affine.scales.size() >= need_sb &&
+                    raw_t.mlx_affine.biases.size() >= need_sb) {
+                    mx::Shape w_shape  = make_leading_shape();
+                    mx::Shape sb_shape = w_shape;
+                    w_shape.push_back(static_cast<int>(packed_in));
+                    sb_shape.push_back(static_cast<int>(n_groups));
+
+                    mx::array w_arr(reinterpret_cast<const uint32_t*>(raw_t.bytes.data()), w_shape, mx::uint32);
+                    mx::array s_arr = [&]() -> mx::array {
+                        if (raw_t.mlx_affine.scale_dtype == DType::BF16) {
+                            return mx::array(reinterpret_cast<const mx::bfloat16_t*>(raw_t.mlx_affine.scales.data()), sb_shape, mx::bfloat16);
+                        }
+                        if (raw_t.mlx_affine.scale_dtype == DType::F16) {
+                            return mx::array(reinterpret_cast<const mx::float16_t*>(raw_t.mlx_affine.scales.data()), sb_shape, mx::float16);
+                        }
+                        return mx::array(reinterpret_cast<const float*>(raw_t.mlx_affine.scales.data()), sb_shape, mx::float32);
+                    }();
+                    mx::array b_arr = [&]() -> mx::array {
+                        if (raw_t.mlx_affine.scale_dtype == DType::BF16) {
+                            return mx::array(reinterpret_cast<const mx::bfloat16_t*>(raw_t.mlx_affine.biases.data()), sb_shape, mx::bfloat16);
+                        }
+                        if (raw_t.mlx_affine.scale_dtype == DType::F16) {
+                            return mx::array(reinterpret_cast<const mx::float16_t*>(raw_t.mlx_affine.biases.data()), sb_shape, mx::float16);
+                        }
+                        return mx::array(reinterpret_cast<const float*>(raw_t.mlx_affine.biases.data()), sb_shape, mx::float32);
+                    }();
+                    const size_t storage_bytes = raw_t.bytes.size() + raw_t.mlx_affine.scales.size() + raw_t.mlx_affine.biases.size();
+                    commit_quant(std::move(w_arr), std::move(s_arr), std::move(b_arr), gs, bits, "affine", storage_bytes);
+                    return true;
+                }
+            }
+        }
+
+        // 2. Bit-exact lossless GGUF quantized conversion -> MLX QuantWeight (mode="affine")
+        if (nd >= 2 && in_f > 0 && total_rows > 0) {
+            if (raw_t.dtype == DType::Q8_0 && (in_f % 32) == 0) {
+                const int64_t n_groups = in_f / 32;
+                const size_t  n_blocks = static_cast<size_t>(total_rows * n_groups);
+                if (raw_t.bytes.size() >= n_blocks * 34u) {
+                    std::vector<uint32_t>      w_u32(n_blocks * 8u);
+                    std::vector<mx::float16_t> scales(n_blocks);
+                    std::vector<mx::float16_t> biases(n_blocks);
+                    const uint8_t* src = raw_t.bytes.data();
+                    for (size_t b = 0; b < n_blocks; ++b) {
+                        const uint8_t* bp = src + b * 34u;
+                        mx::float16_t d_f16;
+                        std::memcpy(&d_f16, bp, 2);
+                        scales[b] = d_f16;
+                        biases[b] = mx::float16_t(-128.0f * static_cast<float>(d_f16));
+                        const uint8_t* qs = bp + 2;
+                        uint32_t* wp = w_u32.data() + b * 8u;
+                        for (int w = 0; w < 8; ++w) {
+                            uint32_t word = 0;
+                            std::memcpy(&word, qs + w * 4, 4);
+                            wp[w] = word ^ 0x80808080u;
+                        }
+                    }
+                    mx::Shape w_shape  = make_leading_shape();
+                    mx::Shape sb_shape = w_shape;
+                    w_shape.push_back(static_cast<int>(in_f / 4));
+                    sb_shape.push_back(static_cast<int>(n_groups));
+                    commit_quant(mx::array(w_u32.data(), w_shape, mx::uint32),
+                                 mx::array(scales.data(), sb_shape, mx::float16),
+                                 mx::array(biases.data(), sb_shape, mx::float16),
+                                 32, 8, "affine", raw_t.bytes.size());
+                    return true;
+                }
+            } else if (raw_t.dtype == DType::Q4_0 && (in_f % 32) == 0) {
+                const int64_t n_groups = in_f / 32;
+                const size_t  n_blocks = static_cast<size_t>(total_rows * n_groups);
+                if (raw_t.bytes.size() >= n_blocks * 18u) {
+                    std::vector<uint32_t>      w_u32(n_blocks * 4u);
+                    std::vector<mx::float16_t> scales(n_blocks);
+                    std::vector<mx::float16_t> biases(n_blocks);
+                    const uint8_t* src = raw_t.bytes.data();
+                    for (size_t b = 0; b < n_blocks; ++b) {
+                        const uint8_t* bp = src + b * 18u;
+                        mx::float16_t d_f16;
+                        std::memcpy(&d_f16, bp, 2);
+                        scales[b] = d_f16;
+                        biases[b] = mx::float16_t(-8.0f * static_cast<float>(d_f16));
+                        const uint8_t* qs = bp + 2;
+                        uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+                        for (int k = 0; k < 8; ++k) {
+                            w0 |= static_cast<uint32_t>(qs[k] & 0x0Fu) << (4 * k);
+                            w1 |= static_cast<uint32_t>(qs[8 + k] & 0x0Fu) << (4 * k);
+                            w2 |= static_cast<uint32_t>(qs[k] >> 4) << (4 * k);
+                            w3 |= static_cast<uint32_t>(qs[8 + k] >> 4) << (4 * k);
+                        }
+                        uint32_t* wp = w_u32.data() + b * 4u;
+                        wp[0] = w0; wp[1] = w1; wp[2] = w2; wp[3] = w3;
+                    }
+                    mx::Shape w_shape  = make_leading_shape();
+                    mx::Shape sb_shape = w_shape;
+                    w_shape.push_back(static_cast<int>(in_f / 8));
+                    sb_shape.push_back(static_cast<int>(n_groups));
+                    commit_quant(mx::array(w_u32.data(), w_shape, mx::uint32),
+                                 mx::array(scales.data(), sb_shape, mx::float16),
+                                 mx::array(biases.data(), sb_shape, mx::float16),
+                                 32, 4, "affine", raw_t.bytes.size());
+                    return true;
+                }
+            } else if (raw_t.dtype == DType::Q4_1 && (in_f % 32) == 0) {
+                const int64_t n_groups = in_f / 32;
+                const size_t  n_blocks = static_cast<size_t>(total_rows * n_groups);
+                if (raw_t.bytes.size() >= n_blocks * 20u) {
+                    std::vector<uint32_t>      w_u32(n_blocks * 4u);
+                    std::vector<mx::float16_t> scales(n_blocks);
+                    std::vector<mx::float16_t> biases(n_blocks);
+                    const uint8_t* src = raw_t.bytes.data();
+                    for (size_t b = 0; b < n_blocks; ++b) {
+                        const uint8_t* bp = src + b * 20u;
+                        mx::float16_t d_f16, m_f16;
+                        std::memcpy(&d_f16, bp, 2);
+                        std::memcpy(&m_f16, bp + 2, 2);
+                        scales[b] = d_f16;
+                        biases[b] = m_f16;
+                        const uint8_t* qs = bp + 4;
+                        uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+                        for (int k = 0; k < 8; ++k) {
+                            w0 |= static_cast<uint32_t>(qs[k] & 0x0Fu) << (4 * k);
+                            w1 |= static_cast<uint32_t>(qs[8 + k] & 0x0Fu) << (4 * k);
+                            w2 |= static_cast<uint32_t>(qs[k] >> 4) << (4 * k);
+                            w3 |= static_cast<uint32_t>(qs[8 + k] >> 4) << (4 * k);
+                        }
+                        uint32_t* wp = w_u32.data() + b * 4u;
+                        wp[0] = w0; wp[1] = w1; wp[2] = w2; wp[3] = w3;
+                    }
+                    mx::Shape w_shape  = make_leading_shape();
+                    mx::Shape sb_shape = w_shape;
+                    w_shape.push_back(static_cast<int>(in_f / 8));
+                    sb_shape.push_back(static_cast<int>(n_groups));
+                    commit_quant(mx::array(w_u32.data(), w_shape, mx::uint32),
+                                 mx::array(scales.data(), sb_shape, mx::float16),
+                                 mx::array(biases.data(), sb_shape, mx::float16),
+                                 32, 4, "affine", raw_t.bytes.size());
+                    return true;
+                }
+            } else if (raw_t.dtype == DType::Q5_0 && (in_f % 32) == 0) {
+                const int64_t n_groups = in_f / 32;
+                const size_t  n_blocks = static_cast<size_t>(total_rows * n_groups);
+                if (raw_t.bytes.size() >= n_blocks * 22u) {
+                    std::vector<uint32_t>      w_u32(n_blocks * 8u);
+                    std::vector<mx::float16_t> scales(n_blocks);
+                    std::vector<mx::float16_t> biases(n_blocks);
+                    const uint8_t* src = raw_t.bytes.data();
+                    for (size_t b = 0; b < n_blocks; ++b) {
+                        const uint8_t* bp = src + b * 22u;
+                        mx::float16_t d_f16;
+                        std::memcpy(&d_f16, bp, 2);
+                        uint32_t qh = 0;
+                        std::memcpy(&qh, bp + 2, 4);
+                        const uint8_t* qs = bp + 6;
+                        scales[b] = d_f16;
+                        biases[b] = mx::float16_t(-16.0f * static_cast<float>(d_f16));
+                        uint8_t u8[32];
+                        for (int j = 0; j < 16; ++j) {
+                            u8[j]      = static_cast<uint8_t>((qs[j] & 0x0Fu) | (((qh >> j) & 1u) << 4));
+                            u8[16 + j] = static_cast<uint8_t>((qs[j] >> 4)    | (((qh >> (j + 16)) & 1u) << 4));
+                        }
+                        std::memcpy(w_u32.data() + b * 8u, u8, 32);
+                    }
+                    mx::Shape w_shape  = make_leading_shape();
+                    mx::Shape sb_shape = w_shape;
+                    w_shape.push_back(static_cast<int>(in_f / 4));
+                    sb_shape.push_back(static_cast<int>(n_groups));
+                    commit_quant(mx::array(w_u32.data(), w_shape, mx::uint32),
+                                 mx::array(scales.data(), sb_shape, mx::float16),
+                                 mx::array(biases.data(), sb_shape, mx::float16),
+                                 32, 8, "affine", raw_t.bytes.size());
+                    return true;
+                }
+            } else if (raw_t.dtype == DType::Q4_K && (in_f % 256) == 0) {
+                const int64_t n_sb_row = in_f / 256;
+                const int64_t n_groups = in_f / 32;
+                const size_t  n_sb     = static_cast<size_t>(total_rows * n_sb_row);
+                const size_t  n_blocks = n_sb * 8u;
+                if (raw_t.bytes.size() >= n_sb * 144u) {
+                    std::vector<uint32_t>      w_u32(n_blocks * 4u);
+                    std::vector<mx::float16_t> scales(n_blocks);
+                    std::vector<mx::float16_t> biases(n_blocks);
+                    const uint8_t* src = raw_t.bytes.data();
+                    for (size_t sb = 0; sb < n_sb; ++sb) {
+                        const uint8_t* bp = src + sb * 144u;
+                        mx::float16_t d_h, dm_h;
+                        std::memcpy(&d_h, bp, 2);
+                        std::memcpy(&dm_h, bp + 2, 2);
+                        const float d    = static_cast<float>(d_h);
+                        const float dmin = static_cast<float>(dm_h);
+                        const uint8_t* sc_raw = bp + 4;
+                        const uint8_t* qs     = bp + 16;
+                        for (int chunk = 0; chunk < 4; ++chunk) {
+                            const uint8_t* q64 = qs + chunk * 32;
+                            uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
+                            get_scale_min_k4_mlx(2 * chunk + 0, sc_raw, sc0, m0);
+                            get_scale_min_k4_mlx(2 * chunk + 1, sc_raw, sc1, m1);
+                            const size_t g0 = sb * 8u + static_cast<size_t>(2 * chunk + 0);
+                            const size_t g1 = sb * 8u + static_cast<size_t>(2 * chunk + 1);
+                            scales[g0] = mx::float16_t(d * static_cast<float>(sc0));
+                            biases[g0] = mx::float16_t(-dmin * static_cast<float>(m0));
+                            scales[g1] = mx::float16_t(d * static_cast<float>(sc1));
+                            biases[g1] = mx::float16_t(-dmin * static_cast<float>(m1));
+                            uint32_t* wp0 = w_u32.data() + g0 * 4u;
+                            uint32_t* wp1 = w_u32.data() + g1 * 4u;
+                            for (int w = 0; w < 4; ++w) {
+                                uint32_t lo_w = 0, hi_w = 0;
+                                for (int k = 0; k < 8; ++k) {
+                                    const uint8_t q = q64[w * 8 + k];
+                                    lo_w |= static_cast<uint32_t>(q & 0x0Fu) << (4 * k);
+                                    hi_w |= static_cast<uint32_t>(q >> 4)    << (4 * k);
+                                }
+                                wp0[w] = lo_w;
+                                wp1[w] = hi_w;
+                            }
+                        }
+                    }
+                    mx::Shape w_shape  = make_leading_shape();
+                    mx::Shape sb_shape = w_shape;
+                    w_shape.push_back(static_cast<int>(in_f / 8));
+                    sb_shape.push_back(static_cast<int>(n_groups));
+                    commit_quant(mx::array(w_u32.data(), w_shape, mx::uint32),
+                                 mx::array(scales.data(), sb_shape, mx::float16),
+                                 mx::array(biases.data(), sb_shape, mx::float16),
+                                 32, 4, "affine", raw_t.bytes.size());
+                    return true;
+                }
+            }
+        }
+
+        // 3. Dense / fallback path (F32/F16/BF16 direct; Q6_K or non-divisible quant -> F16 dense)
+        mx::Shape mlx_shape;
+        mlx_shape.reserve(nd);
+        if (nd == 1) {
+            mlx_shape.push_back(static_cast<int>(raw_t.dims[0]));
+        } else if (nd == 4) {
+            // [Cin_g, Kh, Kw, Cout] -> MLX conv2d OHWI [Cout, Kh, Kw, Cin_g]
+            mlx_shape = {
+                static_cast<int>(raw_t.dims[3]),
+                static_cast<int>(raw_t.dims[1]),
+                static_cast<int>(raw_t.dims[2]),
+                static_cast<int>(raw_t.dims[0]),
+            };
+        } else {
+            for (auto it = raw_t.dims.rbegin(); it != raw_t.dims.rend(); ++it) {
+                mlx_shape.push_back(static_cast<int>(*it));
+            }
+        }
+
+        mx::array arr = [&]() -> mx::array {
+            if (raw_t.dtype == DType::F32) {
+                return mx::array(reinterpret_cast<const float*>(raw_t.bytes.data()), mlx_shape, mx::float32);
+            }
+            if (raw_t.dtype == DType::F16) {
+                return mx::array(reinterpret_cast<const mx::float16_t*>(raw_t.bytes.data()), mlx_shape, mx::float16);
+            }
+            if (raw_t.dtype == DType::BF16) {
+                return mx::array(reinterpret_cast<const mx::bfloat16_t*>(raw_t.bytes.data()), mlx_shape, mx::bfloat16);
+            }
+            std::vector<float> f32;
+            std::string dec_err;
+            if (!io::decode_tensor_f32(raw_t, f32, &dec_err)) {
+                std::fprintf(stderr, "[llmoo/mlx] Failed to decode tensor '%s': %s\n",
+                             raw_t.name.c_str(), dec_err.c_str());
+                return mx::zeros(mlx_shape, mx::float32);
+            }
+            mx::array a(f32.data(), mlx_shape, mx::float32);
+            if (dtype_is_quantized(raw_t.dtype) && nd >= 2) {
+                a = mx::astype(a, mx::float16);
+            }
+            return a;
+        }();
+
+        to_eval.push_back(arr);
+        const DType stored_dt = (arr.dtype() == mx::bfloat16) ? DType::BF16
+                              : (arr.dtype() == mx::float16 ? DType::F16 : DType::F32);
+        const size_t nbytes = arr.nbytes();
+        dense_weights_.emplace(raw_t.name, std::move(arr));
+        param_order_.push_back(raw_t.name);
+        out_weight_shapes[raw_t.name] = TensorShape{raw_t.dims, stored_dt, nbytes};
+        return true;
+    }
+
+    void finalize_loaded_weights_mlx(std::vector<mx::array>& to_eval) {
+        is_quantized_llm_ = !qweights_.empty();
+        if (!to_eval.empty()) {
+            mx::eval(to_eval);
+            to_eval.clear();
+        }
+    }
+
+    bool load_file_streaming_mlx(const char*     path,
+                                 int             max_ctx,
+                                 ModelConfig&    out_cfg,
+                                 VocabData&      out_vocab,
+                                 TensorShapeMap& out_weight_shapes) {
+        reset_all();
+        out_weight_shapes.clear();
+
+        TensorShapeMap uploaded_shapes;
+        std::vector<mx::array> to_eval;
+        std::string err;
+        auto on_tensor = [&](io::RawTensorData&& raw_t) -> bool {
+            if (!upload_raw_tensor_mlx(raw_t, to_eval, uploaded_shapes)) return false;
+            if (to_eval.size() >= 64) {
+                mx::eval(to_eval);
+                to_eval.clear();
+            }
+            return true;
+        };
+
+        if (!io::load_model_file_streaming(path ? std::string(path) : std::string(),
+                                           max_ctx, out_cfg, out_vocab, out_weight_shapes,
+                                           on_tensor, &err)) {
+            std::fprintf(stderr, "[llmoo/mlx] Streaming load failed for '%s': %s\n",
+                         path ? path : "", err.c_str());
+            reset_all();
+            return false;
+        }
+
+        cfg_ = out_cfg;
+        for (auto& [k, v] : uploaded_shapes) {
+            out_weight_shapes[k] = std::move(v);
+        }
+        finalize_loaded_weights_mlx(to_eval);
+        return true;
+    }
+
     bool load_parsed_model(const io::ParsedModel& parsed,
                            ModelConfig&           out_cfg,
                            VocabData&             out_vocab,
@@ -506,60 +923,13 @@ public:
         to_eval.reserve(parsed.tensors.size());
 
         for (const auto& raw_t : parsed.tensors) {
-            if (raw_t.dims.empty()) continue;
-            mx::Shape mlx_shape;
-            mlx_shape.reserve(raw_t.dims.size());
-            if (raw_t.dims.size() == 1) {
-                mlx_shape.push_back(static_cast<int>(raw_t.dims[0]));
-            } else if (raw_t.dims.size() == 4) {
-                // [Cin_g, Kh, Kw, Cout] -> MLX conv2d OHWI [Cout, Kh, Kw, Cin_g]
-                mlx_shape = {
-                    static_cast<int>(raw_t.dims[3]),
-                    static_cast<int>(raw_t.dims[1]),
-                    static_cast<int>(raw_t.dims[2]),
-                    static_cast<int>(raw_t.dims[0]),
-                };
-            } else {
-                for (auto it = raw_t.dims.rbegin(); it != raw_t.dims.rend(); ++it) {
-                    mlx_shape.push_back(static_cast<int>(*it));
-                }
+            if (!upload_raw_tensor_mlx(raw_t, to_eval, out_weight_shapes)) {
+                reset_all();
+                return false;
             }
-
-            mx::array arr = [&]() -> mx::array {
-                if (raw_t.dtype == DType::F32) {
-                    return mx::array(reinterpret_cast<const float*>(raw_t.bytes.data()), mlx_shape, mx::float32);
-                }
-                if (raw_t.dtype == DType::F16) {
-                    return mx::array(reinterpret_cast<const mx::float16_t*>(raw_t.bytes.data()), mlx_shape, mx::float16);
-                }
-                if (raw_t.dtype == DType::BF16) {
-                    return mx::array(reinterpret_cast<const mx::bfloat16_t*>(raw_t.bytes.data()), mlx_shape, mx::bfloat16);
-                }
-                std::vector<float> f32;
-                std::string dec_err;
-                if (!io::decode_tensor_f32(raw_t, f32, &dec_err)) {
-                    std::fprintf(stderr, "[llmoo/mlx] Failed to decode tensor '%s': %s\n",
-                                 raw_t.name.c_str(), dec_err.c_str());
-                    return mx::zeros(mlx_shape, mx::float32);
-                }
-                mx::array a(f32.data(), mlx_shape, mx::float32);
-                if (dtype_is_quantized(raw_t.dtype) && raw_t.dims.size() >= 2) {
-                    a = mx::astype(a, mx::float16);
-                }
-                return a;
-            }();
-
-            to_eval.push_back(arr);
-            const DType stored_dt = (arr.dtype() == mx::bfloat16) ? DType::BF16
-                                  : (arr.dtype() == mx::float16 ? DType::F16 : DType::F32);
-            const size_t nbytes = arr.nbytes();
-            dense_weights_.emplace(raw_t.name, std::move(arr));
-            param_order_.push_back(raw_t.name);
-            out_weight_shapes[raw_t.name] = TensorShape{raw_t.dims, stored_dt, nbytes};
         }
 
-        is_quantized_llm_ = false;
-        if (!to_eval.empty()) mx::eval(to_eval);
+        finalize_loaded_weights_mlx(to_eval);
         return true;
     }
 
@@ -568,133 +938,16 @@ public:
                    ModelConfig&    out_cfg,
                    VocabData&      out_vocab,
                    TensorShapeMap& out_weight_shapes) override {
-        if (std::filesystem::is_directory(path)) {
-            return load_safetensors_dir(path, max_ctx, out_cfg, out_vocab, out_weight_shapes);
-        }
-
-        reset_all();
-
-        mx::GGUFLoad loaded;
-        try {
-            loaded = mx::load_gguf(path);
-        } catch (const std::exception& ex) {
-            std::fprintf(stderr, "[llmoo/mlx] mx::load_gguf failed for '%s': %s\n", path, ex.what());
-            return false;
-        }
-
-        auto& [tensors, meta] = loaded;
-
-        cfg_      = ModelConfig{};
-        cfg_.arch = get_meta_str(meta, "general.architecture", "qwen2");
-        for (const auto& [k, v] : meta) {
-            if (k == "tokenizer.ggml.tokens" || k == "tokenizer.ggml.merges" ||
-                k == "tokenizer.ggml.scores" || k == "tokenizer.ggml.token_type") {
-                continue;
+        if (!path || path[0] == '\0') return false;
+        std::error_code ec;
+        if (std::filesystem::is_directory(path, ec)) {
+            if (load_safetensors_dir(path, max_ctx, out_cfg, out_vocab, out_weight_shapes) &&
+                (!qweights_.empty() || !dense_weights_.empty())) {
+                return true;
             }
-            if (const auto* s = std::get_if<std::string>(&v)) {
-                cfg_.set(k, *s);
-            } else if (const auto* arr = std::get_if<mx::array>(&v)) {
-                if (arr->size() == 1) {
-                    mx::array a = *arr;
-                    mx::eval(a);
-                    auto dt = a.dtype();
-                    if (dt == mx::bool_) {
-                        cfg_.set(k, a.item<bool>());
-                    } else if (dt == mx::float32) {
-                        cfg_.set(k, static_cast<double>(a.item<float>()));
-                    } else if (dt == mx::float16 || dt == mx::bfloat16) {
-                        mx::array af = mx::astype(a, mx::float32);
-                        mx::eval(af);
-                        cfg_.set(k, static_cast<double>(af.item<float>()));
-                    } else if (dt == mx::int64) {
-                        cfg_.set(k, static_cast<int64_t>(a.item<int64_t>()));
-                    } else if (dt == mx::uint64) {
-                        cfg_.set(k, static_cast<int64_t>(a.item<uint64_t>()));
-                    } else if (dt == mx::uint32) {
-                        cfg_.set(k, static_cast<int64_t>(a.item<uint32_t>()));
-                    } else if (dt == mx::int32) {
-                        cfg_.set(k, static_cast<int64_t>(a.item<int32_t>()));
-                    } else {
-                        mx::array ai = mx::astype(a, mx::int64);
-                        mx::eval(ai);
-                        cfg_.set(k, static_cast<int64_t>(ai.item<int64_t>()));
-                    }
-                }
-            }
+            return load_file_streaming_mlx(path, max_ctx, out_cfg, out_vocab, out_weight_shapes);
         }
-        normalize_gguf_config(cfg_, pad_up(std::max(32, max_ctx), 32));
-
-        out_vocab = VocabData{};
-        if (auto it = meta.find("tokenizer.ggml.tokens"); it != meta.end()) {
-            if (const auto* toks = std::get_if<std::vector<std::string>>(&it->second)) {
-                out_vocab.tokens = *toks;
-                if (cfg_.get_int("n_vocab", 0) <= 0) cfg_.set("n_vocab", static_cast<int>(toks->size()));
-            }
-        }
-        if (auto it = meta.find("tokenizer.ggml.merges"); it != meta.end()) {
-            if (const auto* merges = std::get_if<std::vector<std::string>>(&it->second)) {
-                out_vocab.merges = *merges;
-            }
-        }
-        out_vocab.bos_id = cfg_.get_int("bos_id", 151643);
-        out_vocab.eos_id = cfg_.get_int("eos_id", 151645);
-        out_cfg          = cfg_;
-
-        out_weight_shapes.clear();
-        std::vector<mx::array> to_eval;
-
-        for (const auto& [tname, arr] : tensors) {
-            if (ends_with(tname, ".scales") || ends_with(tname, ".biases")) continue;
-
-            std::string base = strip_weight_suffix(tname);
-            auto sit = tensors.find(base + ".scales");
-            auto bit = tensors.find(base + ".biases");
-            if (sit != tensors.end() && bit != tensors.end()) {
-                QuantWeight qw{
-                    arr,
-                    sit->second,
-                    bit->second,
-                    32,
-                    8,
-                    static_cast<int>(arr.shape(0)),
-                    static_cast<int>(sit->second.shape(1)) * 32,
-                    "affine"
-                };
-                if (qw.in_features > 0) {
-                    qw.bits = static_cast<int>((static_cast<int64_t>(arr.shape(1)) * 32) / qw.in_features);
-                }
-                to_eval.push_back(qw.w);
-                to_eval.push_back(qw.scales);
-                to_eval.push_back(qw.biases);
-                const DType qdt = (qw.bits <= 4) ? DType::Q4_0 : (qw.bits <= 6 ? DType::Q6_K : DType::Q8_0);
-                const size_t qbytes = qw.w.nbytes() + qw.scales.nbytes() + qw.biases.nbytes();
-                out_weight_shapes[tname] = TensorShape{{qw.in_features, qw.out_features}, qdt, qbytes};
-                qweights_.emplace(tname, std::move(qw));
-            } else {
-                dense_weights_.emplace(tname, arr);
-                param_order_.push_back(tname);
-                const DType ddt = (arr.dtype() == mx::bfloat16) ? DType::BF16
-                                : (arr.dtype() == mx::float16 ? DType::F16 : DType::F32);
-                if (arr.ndim() == 2) {
-                    out_weight_shapes[tname] = TensorShape{{arr.shape(1), arr.shape(0)}, ddt, arr.nbytes()};
-                } else if (arr.ndim() == 1) {
-                    out_weight_shapes[tname] = TensorShape{{arr.shape(0)}, ddt, arr.nbytes()};
-                }
-            }
-        }
-
-        is_quantized_llm_ = !qweights_.empty();
-        if (is_quantized_llm_) {
-            for (auto& [k, a] : dense_weights_) {
-                if (a.dtype() == mx::float32) a = mx::astype(a, mx::float16);
-                to_eval.push_back(a);
-            }
-        } else {
-            for (auto& [k, a] : dense_weights_) to_eval.push_back(a);
-        }
-
-        if (!to_eval.empty()) mx::eval(to_eval);
-        return true;
+        return load_file_streaming_mlx(path, max_ctx, out_cfg, out_vocab, out_weight_shapes);
     }
 
     bool init_empty(const ModelConfig&            cfg,
@@ -1374,7 +1627,7 @@ public:
                                    &one_tok, n_past + s, nt_next, /*can_slice_tail=*/false);
                 mx::array logits = *next_slots[static_cast<size_t>(logits_slot_id_)];
                 mx::array nxt_tok = mx::reshape(
-                    mx::astype(mx::argmax(mx::reshape(logits, {cfg_.get_int("n_vocab", 0)}), -1), mx::int32), {1});
+                    mx::astype(mx::argmax(mx::reshape(logits, {-1}), -1), mx::int32), {1});
                 mx::async_eval(nxt_tok);
                 cur_tok = std::move(nxt_tok);
             }
@@ -1774,9 +2027,9 @@ public:
                                             const std::vector<mx::array>& prefix_v,
                                             std::vector<mx::array>&   priv_k,
                                             std::vector<mx::array>&   priv_v) {
-        const int hdim     = resolve_head_dim();
-        const int n_head   = cfg_.get_int("n_head", 0);
-        const int n_kv     = cfg_.get_int("n_head_kv", 0);
+        const int hdim     = cached_head_dim_;
+        const int n_head   = cached_n_head_;
+        const int n_kv     = cached_n_head_kv_;
         const int gqa      = n_head / std::max(1, n_kv);
         const int tile_p   = (hdim <= 128) ? 16 : 8;
         const int p_len    = prefix_k[0].shape(2);
@@ -1821,6 +2074,20 @@ public:
                 continue;
             }
 
+            if (st.kind == StepKind::FusedDenseLinear) {
+                const auto& fl = fused_dense_linears_[st.fused_idx];
+                const mx::array& x = *slots[static_cast<size_t>(fl.in_slot)];
+                mx::array merged = mx::matmul(x, mx::transpose(fl.w));
+                if (fl.bias.has_value()) merged = mx::add(merged, *fl.bias);
+                auto parts = (fl.uniform_splits > 0)
+                                 ? mx::split(merged, fl.uniform_splits, -1)
+                                 : mx::split(merged, fl.split_indices, -1);
+                for (size_t k = 0; k < fl.out_slots.size(); ++k) {
+                    slots[static_cast<size_t>(fl.out_slots[k])] = std::move(parts[k]);
+                }
+                continue;
+            }
+
             if (st.kind == StepKind::FusedResidualRmsNorm) {
                 auto res = compiled_add_rmsnorm_({
                     *slots[static_cast<size_t>(st.in0)],
@@ -1847,7 +2114,7 @@ public:
                     break;
                 }
                 case OpType::RMS_NORM: {
-                    const float eps = cfg_.get_float("rms_eps", 1e-6f);
+                    const float eps = cached_rms_eps_;
                     std::optional<mx::array> w_opt = st.dw ? std::optional<mx::array>(*st.dw) : std::nullopt;
                     slots[static_cast<size_t>(st.out)] =
                         mx::fast::rms_norm(*slots[static_cast<size_t>(st.in0)], w_opt, eps);
@@ -1868,7 +2135,7 @@ public:
                     const int n_h = in.shape(2) / hdim;
                     mx::array x4  = mx::transpose(mx::reshape(in, {B, cur_L, n_h, hdim}), {0, 2, 1, 3});
                     slots[static_cast<size_t>(st.out)] =
-                        mx::fast::rope(x4, hdim, false, cfg_.get_float("rope_base", 1000000.0f), 1.0f, pos_offsets_1d);
+                        mx::fast::rope(x4, hdim, false, cached_rope_base_, 1.0f, pos_offsets_1d);
                     break;
                 }
                 case OpType::CACHE_APPEND: {
@@ -2082,6 +2349,7 @@ public:
         }
 
         mx::eval(eval_list);
+        plan_built_ = false;
         out_metrics.total    = batch_size;
         out_metrics.loss     = static_cast<double>(loss.item<float>());
         out_metrics.correct  = static_cast<int>(corr.item<uint32_t>());
@@ -2184,6 +2452,7 @@ public:
         }
 
         mx::eval(eval_list);
+        plan_built_ = false;
         out_metrics.total    = batch_size;
         out_metrics.loss     = static_cast<double>(loss.item<float>());
         out_metrics.correct  = 0;
@@ -2310,6 +2579,7 @@ public:
         }
 
         mx::eval(eval_list);
+        plan_built_ = false;
         out_metrics.total    = seq_len;
         out_metrics.loss     = static_cast<double>(loss.item<float>());
         out_metrics.correct  = static_cast<int>(corr.item<uint32_t>());
@@ -2411,6 +2681,7 @@ public:
     }
 
     void op_RMS_NORM(const OpNode& node, ExecCtx& c) {
+        const mx::array& in = c.slots.at(node.in0);
         const float eps = (node.attr.eps > 0.0f) ? node.attr.eps : cfg_.get_float("rms_eps", 1e-6f);
         std::optional<mx::array> w_opt;
         if (!node.weight.empty()) {
@@ -2418,7 +2689,18 @@ public:
             if (node.attr.add_one_weight) w = mx::add(mx::array(1.0f, w.dtype()), w);
             w_opt = std::move(w);
         }
-        c.slots.insert_or_assign(node.out, mx::fast::rms_norm(c.slots.at(node.in0), w_opt, eps));
+        const int last_d = in.shape(-1);
+        const int ndim_w = w_opt ? w_opt->shape(0)
+                                 : ((node.attr.head_dim > 0) ? node.attr.head_dim : last_d);
+        if (ndim_w > 0 && last_d > ndim_w && (last_d % ndim_w) == 0) {
+            mx::Shape rsh = in.shape();
+            rsh.back() = last_d / ndim_w;
+            rsh.push_back(ndim_w);
+            mx::array y = mx::fast::rms_norm(mx::reshape(in, rsh), w_opt, eps);
+            c.slots.insert_or_assign(node.out, mx::reshape(y, in.shape()));
+        } else {
+            c.slots.insert_or_assign(node.out, mx::fast::rms_norm(in, w_opt, eps));
+        }
     }
 
     void op_LINEAR(const OpNode& node, ExecCtx& c) {
@@ -3377,6 +3659,59 @@ private:
         return (nh > 0) ? (cfg_.get_int("n_embd", 0) / nh) : 64;
     }
 
+    void ensure_compiled_add_rmsnorm(float eps) {
+        if (compiled_add_rmsnorm_ && compiled_add_rmsnorm_eps_ == eps) return;
+        compiled_add_rmsnorm_eps_ = eps;
+        compiled_add_rmsnorm_ = mx::compile(
+            [eps](const std::vector<mx::array>& in) -> std::vector<mx::array> {
+                mx::array x = mx::add(in[0], in[1]);
+                mx::array h = mx::fast::rms_norm(x, in[2], eps);
+                return {std::move(x), std::move(h)};
+            },
+            /*shapeless=*/true);
+    }
+
+    void ensure_compiled_model_kernels() {
+        ensure_compiled_add_rmsnorm(cached_rms_eps_);
+        if (!compiled_rmsnorm_gated_sigmoid_ || compiled_rmsnorm_gated_eps_ != cached_rms_eps_) {
+            const float eps = cached_rms_eps_;
+            compiled_rmsnorm_gated_eps_ = eps;
+            compiled_rmsnorm_gated_sigmoid_ = mx::compile(
+                [eps](const std::vector<mx::array>& in) -> std::vector<mx::array> {
+                    mx::array yn = mx::astype(mx::fast::rms_norm(in[0], in[2], eps), mx::float32);
+                    mx::array gn = mx::sigmoid(mx::astype(in[1], mx::float32));
+                    return {mx::astype(mx::multiply(yn, gn), in[0].dtype())};
+                },
+                /*shapeless=*/true);
+        }
+        if (!compiled_hc_activate_ || compiled_hc_count_ != cached_hc_count_ || compiled_hc_n_embd_ != cached_n_embd_) {
+            const int hc = std::max(1, cached_hc_count_);
+            const int d  = cached_n_embd_;
+            compiled_hc_count_  = hc;
+            compiled_hc_n_embd_ = d;
+            compiled_hc_activate_ = mx::compile(
+                [hc](const std::vector<mx::array>& in) -> std::vector<mx::array> {
+                    mx::array s = mx::multiply(in[0], mx::array(1.0f / static_cast<float>(hc), in[0].dtype()));
+                    return {mx::multiply(s, mx::sigmoid(s))};
+                },
+                /*shapeless=*/true);
+            compiled_hc_inject_gate_ = mx::compile(
+                [hc](const std::vector<mx::array>& in) -> std::vector<mx::array> {
+                    mx::array s = mx::multiply(in[0], mx::array(1.0f / static_cast<float>(hc), in[0].dtype()));
+                    return {mx::multiply(mx::array(2.0f, in[0].dtype()), mx::sigmoid(s))};
+                },
+                /*shapeless=*/true);
+            compiled_hc_inject_ = mx::compile(
+                [hc, d](const std::vector<mx::array>& in) -> std::vector<mx::array> {
+                    mx::array b4 = mx::expand_dims(in[1], -2); // [1,L,1,D]
+                    mx::array w4 = mx::expand_dims(in[2], -1); // [1,L,hc,1]
+                    mx::array inj = mx::reshape(mx::multiply(b4, w4), {1, -1, hc * d});
+                    return {mx::add(in[0], inj)};
+                },
+                /*shapeless=*/true);
+        }
+    }
+
     void init_compiled_kernels() {
         compiled_swiglu_ = mx::compile(
             [](const std::vector<mx::array>& in) -> std::vector<mx::array> {
@@ -3386,39 +3721,7 @@ private:
             },
             /*shapeless=*/true);
 
-        compiled_add_rmsnorm_ = mx::compile(
-            [this](const std::vector<mx::array>& in) -> std::vector<mx::array> {
-                mx::array x = mx::add(in[0], in[1]);
-                mx::array h = mx::fast::rms_norm(x, in[2], cfg_.get_float("rms_eps", 1e-6f));
-                return {std::move(x), std::move(h)};
-            },
-            /*shapeless=*/true);
-
-        compiled_hc_activate_ = mx::compile(
-            [this](const std::vector<mx::array>& in) -> std::vector<mx::array> {
-                mx::array s = mx::multiply(in[0], mx::array(1.0f / static_cast<float>(std::max(1, cfg_.get_int("hc_count", 1))), in[0].dtype()));
-                return {mx::multiply(s, mx::sigmoid(s))};
-            },
-            /*shapeless=*/true);
-
-        compiled_hc_inject_gate_ = mx::compile(
-            [this](const std::vector<mx::array>& in) -> std::vector<mx::array> {
-                mx::array s = mx::multiply(in[0], mx::array(1.0f / static_cast<float>(std::max(1, cfg_.get_int("hc_count", 1))), in[0].dtype()));
-                return {mx::multiply(mx::array(2.0f, in[0].dtype()), mx::sigmoid(s))};
-            },
-            /*shapeless=*/true);
-
-        compiled_hc_inject_ = mx::compile(
-            [this](const std::vector<mx::array>& in) -> std::vector<mx::array> {
-                // in[0]=hyper [1,L,hc*D], in[1]=branch [1,L,D], in[2]=w [1,L,hc]
-                const int hc = std::max(1, cfg_.get_int("hc_count", 1));
-                const int d  = cfg_.get_int("n_embd", 0);
-                mx::array b4 = mx::expand_dims(in[1], -2); // [1,L,1,D]
-                mx::array w4 = mx::expand_dims(in[2], -1); // [1,L,hc,1]
-                mx::array inj = mx::reshape(mx::multiply(b4, w4), {1, -1, hc * d});
-                return {mx::add(in[0], inj)};
-            },
-            /*shapeless=*/true);
+        ensure_compiled_add_rmsnorm(1e-6f);
 
         compiled_delta_g_beta_ = mx::compile(
             [](const std::vector<mx::array>& in) -> std::vector<mx::array> {
@@ -3431,14 +3734,7 @@ private:
             },
             /*shapeless=*/true);
 
-        compiled_rmsnorm_gated_sigmoid_ = mx::compile(
-            [this](const std::vector<mx::array>& in) -> std::vector<mx::array> {
-                // in[0]=y [1,L,Hv,Dv], in[1]=z [1,L,Hv,Dv], in[2]=weight [Dv]
-                mx::array yn = mx::astype(mx::fast::rms_norm(in[0], in[2], cfg_.get_float("rms_eps", 1e-6f)), mx::float32);
-                mx::array gn = mx::sigmoid(mx::astype(in[1], mx::float32));
-                return {mx::astype(mx::multiply(yn, gn), in[0].dtype())};
-            },
-            /*shapeless=*/true);
+        ensure_compiled_model_kernels();
 
         compiled_mul_sigmoid_ = mx::compile(
             [](const std::vector<mx::array>& in) -> std::vector<mx::array> {
@@ -3650,11 +3946,11 @@ private:
                 uint idx = thread_position_in_grid.x;
                 uint t   = idx / D;
                 uint c   = idx % D;
-                const device bfloat16_t* m = moe_out + size_t(t) * (K * D) + c;
-                const device bfloat16_t* s = scores  + size_t(t) * K;
+                size_t m_base = size_t(t) * (K * D) + c;
+                size_t s_base = size_t(t) * K;
                 float acc = 0.0f;
                 for (int k = 0; k < K; ++k) {
-                    acc += float(m[size_t(k) * D]) * float(s[k]);
+                    acc += float(moe_out[m_base + size_t(k) * D]) * float(scores[s_base + k]);
                 }
                 acc += float(sh_scale[t]) * float(sh_out[idx]);
                 out[idx] = bfloat16_t(acc);
@@ -5279,10 +5575,19 @@ private:
         if (cfg_.arch.empty()) cfg_.arch = tc["model_type"].as_string();
         if (cfg_.arch == "qwen4_moe_text") cfg_.arch = "qwen4_moe";
 
-        const int n_embd = static_cast<int>(tc["hidden_size"].as_int(2048));
-        const int n_head = static_cast<int>(tc["num_attention_heads"].as_int(16));
+        const int n_embd = static_cast<int>(
+            tc.contains("hidden_size") ? tc["hidden_size"].as_int(2048)
+                                       : (tc.contains("d_model") ? tc["d_model"].as_int(2048) : 2048));
+        const int n_head = static_cast<int>(
+            tc.contains("num_attention_heads") ? tc["num_attention_heads"].as_int(16)
+                                               : (tc.contains("encoder_attention_heads") ? tc["encoder_attention_heads"].as_int(16)
+                                                                                         : (tc.contains("num_heads") ? tc["num_heads"].as_int(16) : 16)));
+        const int n_layer = static_cast<int>(
+            tc.contains("num_hidden_layers") ? tc["num_hidden_layers"].as_int(40)
+                                             : (tc.contains("encoder_layers") ? tc["encoder_layers"].as_int(40)
+                                                                              : (tc.contains("depth") ? tc["depth"].as_int(40) : 40)));
         cfg_.set("n_embd", n_embd);
-        cfg_.set("n_layer", static_cast<int>(tc["num_hidden_layers"].as_int(40)));
+        cfg_.set("n_layer", n_layer);
         cfg_.set("n_head", n_head);
         cfg_.set("n_head_kv", static_cast<int>(tc["num_key_value_heads"].as_int(2)));
         cfg_.set("head_dim", static_cast<int>(tc["head_dim"].as_int(n_embd / std::max(1, n_head))));
@@ -5290,12 +5595,85 @@ private:
         cfg_.set("rms_eps", static_cast<float>(tc["rms_norm_eps"].as_double(1e-6)));
         cfg_.set("n_ctx", pad_up(std::max(32, max_ctx), 32));
 
+        // Enriched standard HuggingFace keys (dense FFN, SWA/Gemma, softcap, DeepSeek MLA, Whisper, DiT)
+        if (tc.contains("intermediate_size")) {
+            cfg_.set("n_ff", static_cast<int>(tc["intermediate_size"].as_int()));
+        } else if (tc.contains("encoder_ffn_dim")) {
+            cfg_.set("n_ff", static_cast<int>(tc["encoder_ffn_dim"].as_int()));
+        }
+        if (tc.contains("sliding_window") && tc["sliding_window"].is_number()) {
+            cfg_.set("sliding_window", static_cast<int>(tc["sliding_window"].as_int()));
+        }
+        if (tc.contains("rope_local_base_freq") && tc["rope_local_base_freq"].is_number()) {
+            const float local_base = static_cast<float>(tc["rope_local_base_freq"].as_double());
+            cfg_.set("rope_local_base_freq", local_base);
+            cfg_.set("swa_rope_base", local_base);
+        }
+        if (tc.contains("attn_logit_softcapping") && tc["attn_logit_softcapping"].is_number()) {
+            cfg_.set("attn_logit_softcapping", static_cast<float>(tc["attn_logit_softcapping"].as_double()));
+        }
+        if (tc.contains("final_logit_softcapping") && tc["final_logit_softcapping"].is_number()) {
+            cfg_.set("final_logit_softcapping", static_cast<float>(tc["final_logit_softcapping"].as_double()));
+        }
+        if (tc.contains("q_lora_rank") && tc["q_lora_rank"].is_number()) {
+            const int v = static_cast<int>(tc["q_lora_rank"].as_int());
+            cfg_.set("q_lora_rank", v);
+            cfg_.set("attention.q_lora_rank", v);
+        }
+        if (tc.contains("kv_lora_rank") && tc["kv_lora_rank"].is_number()) {
+            const int v = static_cast<int>(tc["kv_lora_rank"].as_int());
+            cfg_.set("kv_lora_rank", v);
+            cfg_.set("attention.kv_lora_rank", v);
+        }
+        if (tc.contains("qk_nope_head_dim") && tc["qk_nope_head_dim"].is_number()) {
+            const int v = static_cast<int>(tc["qk_nope_head_dim"].as_int());
+            cfg_.set("qk_nope_head_dim", v);
+            cfg_.set("attention.key_length_mla", v);
+        }
+        if (tc.contains("qk_rope_head_dim") && tc["qk_rope_head_dim"].is_number()) {
+            const int v = static_cast<int>(tc["qk_rope_head_dim"].as_int());
+            cfg_.set("qk_rope_head_dim", v);
+            cfg_.set("rope.dimension_count", v);
+        }
+        if (tc.contains("v_head_dim") && tc["v_head_dim"].is_number()) {
+            cfg_.set("v_head_dim", static_cast<int>(tc["v_head_dim"].as_int()));
+        }
+        if (tc.contains("num_mel_bins") && tc["num_mel_bins"].is_number()) {
+            cfg_.set("n_mels", static_cast<int>(tc["num_mel_bins"].as_int()));
+        } else if (tc.contains("n_mels") && tc["n_mels"].is_number()) {
+            cfg_.set("n_mels", static_cast<int>(tc["n_mels"].as_int()));
+        }
+        if (tc.contains("input_dim") && tc["input_dim"].is_number()) {
+            cfg_.set("input_dim", static_cast<int>(tc["input_dim"].as_int()));
+        }
+        if (tc.contains("patch_dim") && tc["patch_dim"].is_number()) {
+            cfg_.set("patch_dim", static_cast<int>(tc["patch_dim"].as_int()));
+        }
+        if (tc.contains("patch_size") && tc["patch_size"].is_number()) {
+            cfg_.set("patch_size", static_cast<int>(tc["patch_size"].as_int()));
+        }
+        if (tc.contains("in_channels") && tc["in_channels"].is_number()) {
+            cfg_.set("in_channels", static_cast<int>(tc["in_channels"].as_int()));
+        }
+        if (tc.contains("n_routed_experts") && tc["n_routed_experts"].is_number()) {
+            cfg_.set("n_experts", static_cast<int>(tc["n_routed_experts"].as_int()));
+        } else if (tc.contains("num_experts") && tc["num_experts"].is_number()) {
+            cfg_.set("n_experts", static_cast<int>(tc["num_experts"].as_int()));
+        }
+        if (tc.contains("num_experts_per_tok") && tc["num_experts_per_tok"].is_number()) {
+            cfg_.set("n_experts_used", static_cast<int>(tc["num_experts_per_tok"].as_int()));
+        }
+
         if (tc.contains("rope_parameters") && tc["rope_parameters"].is_object()) {
             const auto& rp = tc["rope_parameters"];
-            cfg_.set("rope_base", static_cast<float>(rp["rope_theta"].as_double(10000000.0)));
+            const float rb = static_cast<float>(rp["rope_theta"].as_double(10000000.0));
+            cfg_.set("rope_base", rb);
+            cfg_.set("global_rope_base", rb);
             cfg_.set("partial_rotary_factor", static_cast<float>(rp["partial_rotary_factor"].as_double(0.25)));
         } else {
-            cfg_.set("rope_base", static_cast<float>(tc["rope_theta"].as_double(10000000.0)));
+            const float rb = static_cast<float>(tc["rope_theta"].as_double(10000000.0));
+            cfg_.set("rope_base", rb);
+            cfg_.set("global_rope_base", rb);
             cfg_.set("partial_rotary_factor", static_cast<float>(tc["partial_rotary_factor"].as_double(0.25)));
         }
 
@@ -5674,6 +6052,15 @@ private:
                 src = mx::transpose(mx::reshape(src, {1, n_tokens, bank.n_head_kv, bank.head_dim}), {0, 2, 1, 3});
             }
             if (n_past == 0) {
+                if (bank.spec.length > new_len) {
+                    const int target_cap = std::min(bank.spec.length, std::max(pad_up(new_len, 256), 256));
+                    bank.layers[l] = mx::zeros({1, bank.n_head_kv, target_cap, bank.head_dim}, bank.dtype);
+                    bank.layer_capacity[l] = target_cap;
+                    bank.layers[l] = mx::slice_update(bank.layers[l], src,
+                                                      {0, 0, 0, 0},
+                                                      {1, bank.n_head_kv, new_len, bank.head_dim});
+                    return mx::slice(bank.layers[l], {0, 0, 0, 0}, {1, bank.n_head_kv, new_len, bank.head_dim});
+                }
                 bank.layers[l]         = src;
                 bank.layer_capacity[l] = new_len;
                 return bank.layers[l];
@@ -5698,6 +6085,15 @@ private:
                 src = mx::reshape(mx::transpose(src, {0, 2, 1, 3}), {1, n_tokens, bank.spec.feature_dim});
             }
             if (n_past == 0) {
+                if (bank.spec.length > new_len) {
+                    const int target_cap = std::min(bank.spec.length, std::max(pad_up(new_len, 256), 256));
+                    bank.layers[l] = mx::zeros({1, target_cap, bank.spec.feature_dim}, bank.dtype);
+                    bank.layer_capacity[l] = target_cap;
+                    bank.layers[l] = mx::slice_update(bank.layers[l], src,
+                                                      {0, 0, 0},
+                                                      {1, new_len, bank.spec.feature_dim});
+                    return mx::slice(bank.layers[l], {0, 0, 0}, {1, new_len, bank.spec.feature_dim});
+                }
                 bank.layers[l]         = src;
                 bank.layer_capacity[l] = new_len;
                 return bank.layers[l];
@@ -5757,6 +6153,56 @@ private:
         clear_plans();
         plan_built_ = true;
 
+        // Cache scalar config fields once for hot decode paths
+        cached_n_vocab_   = cfg_.get_int("n_vocab", 0);
+        cached_n_head_    = cfg_.get_int("n_head", 0);
+        cached_n_head_kv_ = cfg_.get_int("n_head_kv", 0);
+        cached_head_dim_  = resolve_head_dim();
+        cached_rms_eps_   = cfg_.get_float("rms_eps", 1e-6f);
+        cached_rope_base_ = cfg_.get_float("rope_base", 10000.0f);
+        cached_hc_count_  = std::max(1, cfg_.get_int("hc_count", 1));
+        cached_n_embd_    = cfg_.get_int("n_embd", 0);
+        ensure_compiled_model_kernels();
+
+        // Determine inference compute dtype without mutating dense_weights_ (preserves F32 for training/export)
+        if (!qweights_.empty()) {
+            size_t bf16_q = 0, f16_q = 0;
+            for (const auto& [k, qw] : qweights_) {
+                if (starts_with(k, "mtp.")) continue;
+                if (qw.scales.dtype() == mx::bfloat16) ++bf16_q;
+                else if (qw.scales.dtype() == mx::float16) ++f16_q;
+            }
+            if (bf16_q == 0 && f16_q == 0) {
+                for (const auto& [_, qw] : qweights_) {
+                    if (qw.scales.dtype() == mx::bfloat16) ++bf16_q;
+                    else if (qw.scales.dtype() == mx::float16) ++f16_q;
+                }
+            }
+            plan_compute_dtype_ = (bf16_q > 0 && bf16_q >= f16_q) ? mx::bfloat16 : mx::float16;
+        } else {
+            size_t f16_d = 0, bf16_d = 0, f32_d = 0;
+            for (const auto& [_, arr] : dense_weights_) {
+                if (arr.ndim() < 2) continue;
+                if (arr.dtype() == mx::bfloat16) ++bf16_d;
+                else if (arr.dtype() == mx::float16) ++f16_d;
+                else if (arr.dtype() == mx::float32) ++f32_d;
+            }
+            if (f16_d + bf16_d > f32_d) {
+                plan_compute_dtype_ = (bf16_d > f16_d) ? mx::bfloat16 : mx::float16;
+            } else {
+                plan_compute_dtype_ = mx::float32;
+            }
+        }
+
+        const bool allow_fuse_projections =
+            !(compiled.compute_schedule.enabled &&
+              compiled.compute_schedule.fuse_projections.has_value() &&
+              !*compiled.compute_schedule.fuse_projections);
+        const bool allow_fuse_epilogues =
+            !(compiled.compute_schedule.enabled &&
+              compiled.compute_schedule.fuse_epilogues.has_value() &&
+              !*compiled.compute_schedule.fuse_epilogues);
+
         auto get_slot_id = [&](const std::string& name) -> int {
             if (name.empty()) return -1;
             auto it = slot_ids_.find(name);
@@ -5776,10 +6222,54 @@ private:
         const auto& ops = compiled.ir.ops;
         std::vector<mx::array> to_eval;
         plan_slice_step_idx_ = -1;
-        eps_arr_ = mx::array({cfg_.get_float("rms_eps", 1e-6f)}, {1}, mx::float32);
+        eps_arr_ = mx::array({cached_rms_eps_}, {1}, mx::float32);
         to_eval.push_back(eps_arr_);
 
-        const int hdim     = resolve_head_dim();
+        // Plan-owned pre-cast / pre-shifted array helpers (deque guarantees stable pointers!)
+        auto own_plan_array = [&](mx::array arr) -> const mx::array* {
+            to_eval.push_back(arr);
+            plan_owned_arrays_.push_back(std::move(arr));
+            return &plan_owned_arrays_.back();
+        };
+
+        std::unordered_map<std::string, const mx::array*> plan_cast_cache;
+        auto bind_plan_dense = [&](const std::string& name, bool align_dtype) -> const mx::array* {
+            if (name.empty()) return nullptr;
+            const mx::array* raw = try_lookup_dense_raw(name);
+            if (!raw) return nullptr;
+            if (!align_dtype || plan_compute_dtype_ == mx::float32 || raw->dtype() == plan_compute_dtype_) {
+                return raw;
+            }
+            if (raw->dtype() == mx::float32 || raw->dtype() == mx::float16 || raw->dtype() == mx::bfloat16) {
+                auto it = plan_cast_cache.find(name);
+                if (it != plan_cast_cache.end()) return it->second;
+                const mx::array* p = own_plan_array(mx::astype(*raw, plan_compute_dtype_));
+                plan_cast_cache.emplace(name, p);
+                return p;
+            }
+            return raw;
+        };
+
+        std::unordered_map<std::string, const mx::array*> plan_add_one_cache;
+        auto bind_plan_rmsnorm_weight = [&](const std::string& name, bool add_one) -> const mx::array* {
+            if (name.empty()) return nullptr;
+            if (!add_one) return bind_plan_dense(name, true);
+            auto it = plan_add_one_cache.find(name);
+            if (it != plan_add_one_cache.end()) return it->second;
+            const mx::array* raw = try_lookup_dense_raw(name);
+            if (!raw) return nullptr;
+            mx::array w1 = mx::add(mx::array(1.0f, mx::float32), mx::astype(*raw, mx::float32));
+            if (plan_compute_dtype_ != mx::float32) {
+                w1 = mx::astype(w1, plan_compute_dtype_);
+            }
+            const mx::array* p = own_plan_array(std::move(w1));
+            plan_add_one_cache.emplace(name, p);
+            return p;
+        };
+
+        float plan_add_rmsnorm_eps = -1.0f;
+
+        const int hdim     = cached_head_dim_;
         const int rope_dim = std::max(2, static_cast<int>(std::lround(static_cast<float>(hdim) * cfg_.get_float("partial_rotary_factor", 1.0f))));
         const int half_r   = rope_dim / 2;
         std::vector<float> inv_freq_host(static_cast<size_t>(half_r));
@@ -5898,12 +6388,13 @@ private:
                 continue;
             }
 
-            // 1. 尝试融合共享输入的连续量化 Linear（如 Qwen2 Q/K/V 与 Gate/Up）
-            if (is_quantized_llm_ && ops[i].op == OpType::LINEAR) {
+            // 1. 尝试融合共享输入的连续量化或密集 Linear（如 Q/K/V 与 Gate/Up）
+            if (allow_fuse_projections && ops[i].op == OpType::LINEAR) {
                 if (const QuantWeight* first_qw = lookup_quant(ops[i].weight)) {
                     size_t j = i + 1;
                     const std::string& shared_in = ops[i].in0;
-                    bool all_bias  = !ops[i].bias.empty() && dense_weights_.count(ops[i].bias);
+                    const mx::array* first_b = bind_plan_dense(ops[i].bias, true);
+                    bool all_bias  = (first_b != nullptr);
                     bool none_bias = ops[i].bias.empty();
 
                     while (j < ops.size() &&
@@ -5914,10 +6405,11 @@ private:
                            static_cast<int>(j) != compiled.prefill_last_token_slice_op) {
                         const QuantWeight* qj = lookup_quant(ops[j].weight);
                         if (!qj || qj->bits != first_qw->bits || qj->group_size != first_qw->group_size ||
-                            qj->mode != first_qw->mode || qj->in_features != first_qw->in_features) {
+                            qj->mode != first_qw->mode || qj->in_features != first_qw->in_features ||
+                            qj->scales.dtype() != first_qw->scales.dtype()) {
                             break;
                         }
-                        bool has_b = !ops[j].bias.empty() && dense_weights_.count(ops[j].bias);
+                        const bool has_b = (bind_plan_dense(ops[j].bias, true) != nullptr);
                         if ((all_bias && !has_b) || (none_bias && has_b)) break;
                         ++j;
                     }
@@ -5934,7 +6426,7 @@ private:
                             ws.push_back(qk->w);
                             ss.push_back(qk->scales);
                             bs.push_back(qk->biases);
-                            if (all_bias) biases.push_back(dense_weights_.at(ops[k].bias));
+                            if (all_bias) biases.push_back(*bind_plan_dense(ops[k].bias, true));
                             out_ids.push_back(get_slot_id(ops[k].out));
                             offset += qk->out_features;
                             if (k + 1 < j) split_indices.push_back(offset);
@@ -5973,30 +6465,108 @@ private:
                         i = j;
                         continue;
                     }
+                } else if (const mx::array* first_dw = bind_plan_dense(ops[i].weight, true);
+                           first_dw && first_dw->ndim() == 2) {
+                    size_t j = i + 1;
+                    const std::string& shared_in = ops[i].in0;
+                    const mx::array* first_b = bind_plan_dense(ops[i].bias, true);
+                    bool all_bias  = (first_b != nullptr);
+                    bool none_bias = ops[i].bias.empty();
+
+                    while (j < ops.size() &&
+                           ops[j].op == OpType::LINEAR &&
+                           ops[j].in0 == shared_in &&
+                           ops[j].out != shared_in &&
+                           ops[j - 1].out != shared_in &&
+                           static_cast<int>(j) != compiled.prefill_last_token_slice_op &&
+                           lookup_quant(ops[j].weight) == nullptr) {
+                        const mx::array* dj = bind_plan_dense(ops[j].weight, true);
+                        if (!dj || dj->ndim() != 2 || dj->dtype() != first_dw->dtype() ||
+                            dj->shape(1) != first_dw->shape(1)) {
+                            break;
+                        }
+                        const bool has_b = (bind_plan_dense(ops[j].bias, true) != nullptr);
+                        if ((all_bias && !has_b) || (none_bias && has_b)) break;
+                        ++j;
+                    }
+
+                    if (j - i >= 2) {
+                        std::vector<mx::array> ws, biases;
+                        std::vector<int> out_ids;
+                        mx::Shape split_indices;
+                        int offset     = 0;
+                        bool all_equal = true;
+                        for (size_t k = i; k < j; ++k) {
+                            const mx::array* dk = bind_plan_dense(ops[k].weight, true);
+                            if (dk->shape(0) != first_dw->shape(0)) all_equal = false;
+                            ws.push_back(*dk);
+                            if (all_bias) biases.push_back(*bind_plan_dense(ops[k].bias, true));
+                            out_ids.push_back(get_slot_id(ops[k].out));
+                            offset += dk->shape(0);
+                            if (k + 1 < j) split_indices.push_back(offset);
+                        }
+
+                        mx::array fw = mx::concatenate(ws, 0);
+                        to_eval.push_back(fw);
+
+                        std::optional<mx::array> opt_bias;
+                        if (all_bias) {
+                            mx::array fbias = mx::concatenate(biases, 0);
+                            to_eval.push_back(fbias);
+                            opt_bias = std::move(fbias);
+                        }
+
+                        size_t fidx = fused_dense_linears_.size();
+                        fused_dense_linears_.push_back(FusedDenseLinear{
+                            get_slot_id(shared_in),
+                            std::move(out_ids),
+                            std::move(split_indices),
+                            all_equal ? static_cast<int>(j - i) : 0,
+                            std::move(fw),
+                            std::move(opt_bias)
+                        });
+
+                        CompiledStep st;
+                        st.kind        = StepKind::FusedDenseLinear;
+                        st.orig_op_idx = i;
+                        st.fused_idx   = fidx;
+                        plan_.push_back(st);
+                        i = j;
+                        continue;
+                    }
                 }
             }
 
-            // 2. 尝试融合 RESIDUAL_ADD(x, src) -> x + RMS_NORM(x, w) -> xb（跳过 add_one_weight 或每头 norm）
-            if (is_quantized_llm_ &&
+            // 2. 尝试融合 RESIDUAL_ADD(x, src) -> x + RMS_NORM(x, w) -> xb（量化与密集模型通用，支持 add_one_weight 预计算 1+w）
+            if (allow_fuse_epilogues &&
                 ops[i].op == OpType::RESIDUAL_ADD &&
                 i + 1 < ops.size() &&
                 ops[i + 1].op == OpType::RMS_NORM &&
-                !ops[i + 1].attr.add_one_weight &&
                 ops[i + 1].attr.head_dim == 0 &&
+                !ops[i + 1].weight.empty() &&
                 ops[i + 1].in0 == ops[i].out &&
                 static_cast<int>(i + 1) != compiled.prefill_last_token_slice_op) {
-                if (const mx::array* nw = try_lookup_dense_raw(ops[i + 1].weight)) {
-                    CompiledStep st;
-                    st.kind        = StepKind::FusedResidualRmsNorm;
-                    st.orig_op_idx = i;
-                    st.in0         = get_slot_id(ops[i].in0);
-                    st.in1         = get_slot_id(ops[i].in1);
-                    st.out         = get_slot_id(ops[i].out);
-                    st.out2        = get_slot_id(ops[i + 1].out);
-                    st.dw          = nw;
-                    plan_.push_back(st);
-                    i += 2;
-                    continue;
+                const float norm_eps = (i + 1 < compiled.op_shapes.size() && compiled.op_shapes[i + 1].eps > 0.0f)
+                                           ? compiled.op_shapes[i + 1].eps
+                                           : ((ops[i + 1].attr.eps > 0.0f) ? ops[i + 1].attr.eps : cached_rms_eps_);
+                if (plan_add_rmsnorm_eps < 0.0f) {
+                    plan_add_rmsnorm_eps = norm_eps;
+                    ensure_compiled_add_rmsnorm(norm_eps);
+                }
+                if (std::fabs(norm_eps - plan_add_rmsnorm_eps) <= 1e-12f) {
+                    if (const mx::array* nw = bind_plan_rmsnorm_weight(ops[i + 1].weight, ops[i + 1].attr.add_one_weight)) {
+                        CompiledStep st;
+                        st.kind        = StepKind::FusedResidualRmsNorm;
+                        st.orig_op_idx = i;
+                        st.in0         = get_slot_id(ops[i].in0);
+                        st.in1         = get_slot_id(ops[i].in1);
+                        st.out         = get_slot_id(ops[i].out);
+                        st.out2        = get_slot_id(ops[i + 1].out);
+                        st.dw          = nw;
+                        plan_.push_back(st);
+                        i += 2;
+                        continue;
+                    }
                 }
             }
 
@@ -6200,13 +6770,17 @@ private:
                     if (node.op == OpType::CACHE_APPEND || node.op == OpType::CACHE_RING || node.op == OpType::CACHE_SET) {
                         auto cit = cache_banks_.find(node.weight);
                         if (cit != cache_banks_.end()) st.cache = &cit->second;
+                    } else if (node.op == OpType::RMS_NORM) {
+                        st.dw = bind_plan_rmsnorm_weight(node.weight, node.attr.add_one_weight);
+                    } else if (node.op == OpType::ROPE_NEOX) {
+                        st.dw = try_lookup_dense_raw(node.weight);
                     } else {
                         st.qw = lookup_quant(node.weight);
-                        if (!st.qw) st.dw = try_lookup_dense_raw(node.weight);
+                        if (!st.qw) st.dw = bind_plan_dense(node.weight, true);
                     }
                 }
                 if (!node.bias.empty()) {
-                    st.dbias = try_lookup_dense_raw(node.bias);
+                    st.dbias = bind_plan_dense(node.bias, true);
                 }
             }
 
@@ -7205,8 +7779,9 @@ private:
                             int&                                   n_tokens,
                             bool                                   can_slice_tail,
                             bool                                   save_verify = false) {
-        const int   head_dim   = resolve_head_dim();
-        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        const int   head_dim      = cached_head_dim_;
+        const float attn_scale    = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        const int   total_end_all = n_past + n_tokens;
 
         for (size_t sidx = start_sidx; sidx < end_sidx; ++sidx) {
             if (can_slice_tail && static_cast<int>(sidx) == plan_slice_step_idx_) {
@@ -7230,6 +7805,22 @@ private:
                 mx::array merged = mx::quantized_matmul(
                     x, fl.qw.w, fl.qw.scales, fl.qw.biases,
                     true, fl.qw.group_size, fl.qw.bits, fl.qw.mode);
+                if (fl.bias.has_value()) {
+                    merged = mx::add(merged, *fl.bias);
+                }
+                auto parts = (fl.uniform_splits > 0)
+                                 ? mx::split(merged, fl.uniform_splits, -1)
+                                 : mx::split(merged, fl.split_indices, -1);
+                for (size_t k = 0; k < fl.out_slots.size(); ++k) {
+                    slots[static_cast<size_t>(fl.out_slots[k])] = std::move(parts[k]);
+                }
+                continue;
+            }
+
+            if (st.kind == StepKind::FusedDenseLinear) {
+                const auto& fl = fused_dense_linears_[st.fused_idx];
+                const mx::array& x = *slots[static_cast<size_t>(fl.in_slot)];
+                mx::array merged = mx::matmul(x, mx::transpose(fl.w));
                 if (fl.bias.has_value()) {
                     merged = mx::add(merged, *fl.bias);
                 }
@@ -7266,8 +7857,8 @@ private:
                 }
                 const mx::array& hyper_in = *slots[static_cast<size_t>(st.in0)];
                 const int L  = hyper_in.shape(1);
-                const int hc = std::max(1, cfg_.get_int("hc_count", 1));
-                const int d  = cfg_.get_int("n_embd", 0);
+                const int hc = cached_hc_count_;
+                const int d  = cached_n_embd_;
                 auto res = kernel_hc_inject_rmsnorm_(
                     {hyper_in,
                      *slots[static_cast<size_t>(st.in1)],
@@ -7328,13 +7919,8 @@ private:
                 }
                 case OpType::RMS_NORM: {
                     const mx::array& in = *slots[static_cast<size_t>(st.in0)];
-                    const float eps = (sh.eps > 0.0f) ? sh.eps : cfg_.get_float("rms_eps", 1e-6f);
-                    std::optional<mx::array> w_opt;
-                    if (st.dw) {
-                        w_opt = orig.attr.add_one_weight
-                                    ? mx::add(mx::array(1.0f, st.dw->dtype()), *st.dw)
-                                    : *st.dw;
-                    }
+                    const float eps = (sh.eps > 0.0f) ? sh.eps : cached_rms_eps_;
+                    std::optional<mx::array> w_opt = st.dw ? std::optional<mx::array>(*st.dw) : std::nullopt;
                     const int last_d = in.shape(-1);
                     const int ndim_w = w_opt ? w_opt->shape(0)
                                              : ((orig.attr.head_dim > 0) ? orig.attr.head_dim : last_d);
@@ -7362,7 +7948,7 @@ private:
                     const mx::array& in = *slots[static_cast<size_t>(st.in0)];
                     const int hd = (sh.head_dim > 0) ? sh.head_dim : head_dim;
                     const int n_h = (sh.n_head > 0) ? sh.n_head : (in.shape(-1) / std::max(1, hd));
-                    const float rbase = (sh.rope_base > 0.0f) ? sh.rope_base : cfg_.get_float("rope_base", 10000.0f);
+                    const float rbase = (sh.rope_base > 0.0f) ? sh.rope_base : cached_rope_base_;
                     if (orig.attr.rope_2d) {
                         slots[static_cast<size_t>(st.out)] = apply_rope_2d_mlx(in, orig, hd, n_h, rbase, st.dw);
                         break;
@@ -7396,8 +7982,8 @@ private:
                 }
                 case OpType::GQA_ATTENTION: {
                     const int hd   = (sh.head_dim > 0) ? sh.head_dim : head_dim;
-                    const int n_h  = (sh.n_head > 0) ? sh.n_head : cfg_.get_int("n_head", 1);
-                    const int n_kv = (sh.n_head_kv > 0) ? sh.n_head_kv : cfg_.get_int("n_head_kv", 1);
+                    const int n_h  = (sh.n_head > 0) ? sh.n_head : std::max(1, cached_n_head_);
+                    const int n_kv = (sh.n_head_kv > 0) ? sh.n_head_kv : std::max(1, cached_n_head_kv_);
                     const int out_d = (sh.out_dim > 0) ? sh.out_dim : (n_h * hd);
                     const float sc = (sh.scale > 0.0f) ? sh.scale : attn_scale;
                     const int rlen = (orig.attr.ring_len > 0) ? orig.attr.ring_len : sh.ring_len;
@@ -7409,14 +7995,31 @@ private:
                     mx::array q4 = ensure4(*slots[static_cast<size_t>(st.in0)], n_h);
                     mx::array k4 = ensure4(*slots[static_cast<size_t>(st.in1)], n_kv);
                     mx::array v4 = ensure4(*slots[static_cast<size_t>(st.in2)], n_kv);
-                    if (rlen > 0 || cap > 0.0f) {
+                    if (rlen > 0 && cap <= 0.0f && n_tokens == 1) {
                         mx::array k_use = k4;
                         mx::array v_use = v4;
+                        const int k_dim2    = k4.shape(2);
+                        const int total_end = total_end_all;
+                        if (k_dim2 > rlen) {
+                            const int s0 = k_dim2 - rlen;
+                            k_use = mx::slice(k4, {0, 0, s0, 0}, {1, n_kv, k_dim2, hd});
+                            v_use = mx::slice(v4, {0, 0, s0, 0}, {1, n_kv, k_dim2, hd});
+                        } else if (total_end < k_dim2) {
+                            k_use = mx::slice(k4, {0, 0, 0, 0}, {1, n_kv, total_end, hd});
+                            v_use = mx::slice(v4, {0, 0, 0, 0}, {1, n_kv, total_end, hd});
+                        }
+                        mx::array attn = mx::fast::scaled_dot_product_attention(q4, k_use, v_use, sc, -1, "");
+                        slots[static_cast<size_t>(st.out)] =
+                            mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {1, 1, out_d});
+                    } else if (rlen > 0 || cap > 0.0f) {
+                        mx::array k_use = k4;
+                        mx::array v_use = v4;
+                        const int eff_n_past = total_end_all - n_tokens;
                         int k_start = 0;
                         int k_len   = k4.shape(2);
                         if (rlen > 0) {
-                            const int total_end = n_past + n_tokens;
-                            k_start = std::max(0, n_past + 1 - rlen);
+                            const int total_end = total_end_all;
+                            k_start = std::max(0, eff_n_past + 1 - rlen);
                             k_len   = std::max(1, total_end - k_start);
                             std::vector<int32_t> take_idx(static_cast<size_t>(k_len));
                             for (int ji = 0; ji < k_len; ++ji) {
@@ -7441,7 +8044,7 @@ private:
                         if (n_tokens > 1) {
                             std::vector<float> mask_h(static_cast<size_t>(n_tokens) * static_cast<size_t>(k_len), -1e9f);
                             for (int qi = 0; qi < n_tokens; ++qi) {
-                                const int q_pos = n_past + qi;
+                                const int q_pos = eff_n_past + qi;
                                 const int lo    = (rlen > 0) ? std::max(0, q_pos + 1 - rlen) : 0;
                                 for (int ji = 0; ji < k_len; ++ji) {
                                     const int k_pos = k_start + ji;
@@ -7467,7 +8070,7 @@ private:
                 }
                 case OpType::BIDIR_ATTENTION: {
                     const int hd  = (sh.head_dim > 0) ? sh.head_dim : head_dim;
-                    const int n_h = (sh.n_head > 0) ? sh.n_head : cfg_.get_int("n_head", 1);
+                    const int n_h = (sh.n_head > 0) ? sh.n_head : std::max(1, cached_n_head_);
                     const float sc = (sh.scale > 0.0f) ? sh.scale : (1.0f / std::sqrt(static_cast<float>(hd)));
                     auto ensure4 = [&](const mx::array& t) {
                         if (t.ndim() == 4) return t;
@@ -7660,7 +8263,7 @@ private:
                     const mx::array& q = *slots[static_cast<size_t>(st.in0)];
                     const mx::array& k = *slots[static_cast<size_t>(st.in1)];
                     const mx::array& v = *slots[static_cast<size_t>(st.in2)];
-                    const int nh  = (sh.n_head > 0) ? sh.n_head : std::max(1, cfg_.get_int("n_head", 1));
+                    const int nh  = (sh.n_head > 0) ? sh.n_head : std::max(1, cached_n_head_);
                     const int hd  = (sh.head_dim > 0) ? sh.head_dim : std::max(1, q.shape(-1) / nh);
                     const int nkv = (sh.n_head_kv > 0) ? sh.n_head_kv : std::max(1, k.shape(-1) / hd);
                     const int lq  = q.shape(1);
@@ -7704,15 +8307,15 @@ private:
                 }
                 case OpType::HC_EXPAND: {
                     slots[static_cast<size_t>(st.out)] =
-                        mx::tile(*slots[static_cast<size_t>(st.in0)], {1, 1, std::max(1, cfg_.get_int("hc_count", 1))});
+                        mx::tile(*slots[static_cast<size_t>(st.in0)], {1, 1, cached_hc_count_});
                     break;
                 }
                 case OpType::HC_PRE_MIX: {
                     const auto& hp = hc_plans_[st.fused_idx];
                     const mx::array& hyper_in = *slots[static_cast<size_t>(st.in0)];
                     const int L  = hyper_in.shape(1);
-                    const int hc = std::max(1, cfg_.get_int("hc_count", 1));
-                    const int d  = cfg_.get_int("n_embd", 0);
+                    const int hc = cached_hc_count_;
+                    const int d  = cached_n_embd_;
                     mx::array normed = run_qwen4_rmsnorm(hyper_in, hp.norm_w1, {1, L, hc * d}, d, hc, d);
                     run_hc_pre_mix_body(hp, normed, L, st.out, st.out2, slots);
                     break;
@@ -8259,7 +8862,7 @@ private:
                                    const std::vector<int32_t>* host_tokens,
                                    int                         n_past) {
         mx::array logits = run_llm_plan(compiled, token_ids, host_tokens, n_past);
-        return mx::reshape(mx::astype(mx::argmax(mx::reshape(logits, {cfg_.get_int("n_vocab", 0)}), -1), mx::int32), {1});
+        return mx::reshape(mx::astype(mx::argmax(mx::reshape(logits, {-1}), -1), mx::int32), {1});
     }
 
     MlxPagedPoolState& ensure_mlx_paged_pool(const PagedKvPool& pool) {
@@ -8692,6 +9295,8 @@ private:
     void clear_plans() {
         plan_.clear();
         fused_linears_.clear();
+        fused_dense_linears_.clear();
+        plan_owned_arrays_.clear();
         elem_chain_plans_.clear();
         router_topk_plans_.clear();
         hc_plans_.clear();
@@ -8709,6 +9314,8 @@ private:
         final_hc_step_idx_   = -1;
         final_hyper_slot_id_ = -1;
         can_pipe_l0_         = false;
+        plan_slice_step_idx_ = -1;
+        plan_compute_dtype_  = mx::float32;
         mtp_                 = MtpPlan{};
         plan_built_          = false;
     }
@@ -8746,8 +9353,11 @@ private:
     std::unordered_map<std::string, size_t>            ple_prefix_to_table_;
 
     // 扁平化热路径执行计划
+    mx::Dtype                                          plan_compute_dtype_  = mx::float32;
+    std::deque<mx::array>                              plan_owned_arrays_;
     std::vector<CompiledStep>                          plan_;
     std::vector<FusedLinear>                           fused_linears_;
+    std::vector<FusedDenseLinear>                      fused_dense_linears_;
     std::vector<FusedElemChainPlan>                    elem_chain_plans_;
     std::vector<FusedRouterTopKPlan>                   router_topk_plans_;
     std::vector<HcPreMixPlan>                          hc_plans_;
@@ -8769,6 +9379,20 @@ private:
     int                                                final_hyper_slot_id_ = -1;
     bool                                               can_pipe_l0_         = false;
     int                                                plan_slice_step_idx_ = -1;
+
+    // 热路径缓存的标量超参数（在 build_exec_plan 一次性解析，消除逐 token JSON 查找）
+    int                                                cached_n_vocab_      = 0;
+    int                                                cached_n_head_       = 0;
+    int                                                cached_n_head_kv_    = 0;
+    int                                                cached_head_dim_     = 64;
+    float                                              cached_rms_eps_      = 1e-6f;
+    float                                              cached_rope_base_    = 10000.0f;
+    int                                                cached_hc_count_     = 1;
+    int                                                cached_n_embd_       = 0;
+    float                                              compiled_add_rmsnorm_eps_   = -1.0f;
+    float                                              compiled_rmsnorm_gated_eps_ = -1.0f;
+    int                                                compiled_hc_count_          = -1;
+    int                                                compiled_hc_n_embd_         = -1;
 
     // Qwen4 MTP 投机解码计划与统计
     bool                                               mtp_requested_       = false;
