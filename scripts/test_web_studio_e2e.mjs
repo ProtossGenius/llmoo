@@ -2722,28 +2722,13 @@ fn tune_local(s: ComputeSchedule, a: Arch) {
     console.log('[e2e] 9g. Fixed qwen_vision mmproj + multi-GB File.slice guard + larger multimodal download presets (whisper/codec_tts/outetts/image_gen) + secondary confirmation PASS');
 
     // =========================================================================
-    // 9h. Android Local-Only Model Download (Browser Download Manager, 0 fetch / 0 in-memory VFS)
-    //     + Step-2 Zero-Upload Local File Selection (File.slice) & Preset @use Auto-Sync
+    // 9h. Dual-Choice Download Mode on BOTH Desktop & Mobile (Android UA):
+    //     1) #download-confirm-modal shows BOTH #btn-download-confirm-local & #btn-download-confirm-ok
+    //        with explicit memory-only notice (ZH + EN) and 0 horizontal overflow @ 1440x900, 390x844, 375x667
+    //     2) #btn-download-confirm-local -> <a download> (0 fetch / 0 VFS) -> Step-2 File.slice map + @use sync (Desktop + Android)
+    //     3) #btn-download-confirm-ok ("下载到网页 (仅内存)") works on Android UA too, shows ephemeral toast,
+    //        turns status Green (ready), and disappears after Page.reload!
     // =========================================================================
-    const androidUa =
-      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
-    await cdp.send('Emulation.setUserAgentOverride', { userAgent: androidUa });
-    await cdp.evalJs(`(() => {
-      window.__origFetchForAndroidE2E = window.fetch.bind(window);
-      window.__androidFetchCalls = 0;
-      window.__androidDlEvents = [];
-      window.fetch = function(url, opts) {
-        if (String(url).includes('huggingface.co')) {
-          window.__androidFetchCalls++;
-        }
-        return window.__origFetchForAndroidE2E(url, opts);
-      };
-      window.__llmooAndroidDownloadInterceptor = function(payload) {
-        window.__androidDlEvents.push(payload);
-      };
-    })()`);
-
-    // Verify #local-map-file-input has NO restrictive accept attribute so Android Files app allows .gguf/.safetensors/.bin
     const localInputAccept = await cdp.evalJs(`(() => {
       const inp = document.getElementById('local-map-file-input');
       return { exists: Boolean(inp), hasAccept: Boolean(inp && inp.hasAttribute('accept')) };
@@ -2753,135 +2738,90 @@ fn tune_local(s: ComputeSchedule, a: Arch) {
       '#local-map-file-input must NOT have a restrictive accept attribute: ' + JSON.stringify(localInputAccept)
     );
 
-    // Scenario A: Missing model arch/qwen3.oom on Android -> local-only download -> Step-2 zero-upload local file map
+    // 9h-1. Desktop (1440x900): Challenge hf-guide-card has BOTH Download & Select Local buttons;
+    //       #download-confirm-modal shows BOTH modes + explicit memory-only warning in ZH & EN!
+    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv7', false)`);
+    await sleep(50);
+    const desktopGuideBtns = await cdp.evalJs(`({
+      dlText: document.querySelector('#game-level-detail [data-guide-download-idx="0"]')?.textContent?.trim() || '',
+      localText: document.querySelector('#game-level-detail [data-guide-select-local-idx="0"]')?.textContent?.trim() || '',
+    })`);
+    assert(
+      desktopGuideBtns.dlText.includes('下载模型') && desktopGuideBtns.localText.includes('选择本地模型'),
+      'Desktop Challenge hf-guide-card must show BOTH Download & Select Local buttons: ' + JSON.stringify(desktopGuideBtns)
+    );
+
     await cdp.evalJs(`window.__llmooStudio.openFile('arch/qwen3.oom')`);
     await sleep(60);
-    const androidQwenHub = await cdp.evalJs(`({
-      isAndroid: window.__llmooStudio.detectMobileModelMappingEnv().isAndroid,
-      dlBtnText: document.querySelector('#arch-hub-links [data-hub-download-oom="arch/qwen3.oom"]')?.textContent?.trim() || '',
-      dirBtnHidden: document.getElementById('btn-map-local-dir')?.classList.contains('hidden'),
-    })`);
-    assert(
-      androidQwenHub.isAndroid &&
-        androidQwenHub.dlBtnText.includes('下载模型到本地') &&
-        androidQwenHub.dirBtnHidden,
-      'Android arch/qwen3.oom hub bar copy/visibility failed: ' + JSON.stringify(androidQwenHub)
-    );
-
-    await cdp.evalJs(`document.querySelector('#vfs-tree [data-oom-path="arch/qwen3.oom"]').click()`);
+    await cdp.evalJs(`document.querySelector('#arch-hub-links [data-hub-download-oom="arch/qwen3.oom"]').click()`);
     await sleep(50);
-    const androidQwenMapModal = await cdp.evalJs(`({
-      visible: window.__llmooStudio.getState().modelMapModalVisible,
-      dlBtnText: document.getElementById('btn-modal-start-download')?.textContent?.trim() || '',
-      noteText: document.getElementById('model-map-platform-note')?.textContent?.trim() || '',
-      dirHidden: document.getElementById('btn-modal-map-dir')?.classList.contains('hidden'),
-    })`);
-    assert(
-      androidQwenMapModal.visible &&
-        androidQwenMapModal.dlBtnText.includes('下载模型到本地') &&
-        androidQwenMapModal.noteText.includes('手机本地存储') &&
-        androidQwenMapModal.noteText.includes('选择本地模型文件') &&
-        androidQwenMapModal.dirHidden,
-      'Android #model-map-modal check failed: ' + JSON.stringify(androidQwenMapModal)
-    );
-
-    await cdp.evalJs(`document.getElementById('btn-modal-start-download').click()`);
-    await sleep(50);
-    const androidQwenConfirm = await cdp.evalJs(`({
-      visible: window.__llmooStudio.getState().downloadConfirmModalVisible,
-      title: document.getElementById('download-confirm-title')?.textContent?.trim() || '',
-      vpathLabel: document.getElementById('download-confirm-vpath-label')?.textContent?.trim() || '',
-      vpath: document.getElementById('download-confirm-vpath')?.textContent?.trim() || '',
-      note: document.getElementById('download-confirm-note')?.textContent?.trim() || '',
-      okText: document.getElementById('btn-download-confirm-ok')?.textContent?.trim() || '',
-    })`);
-    assert(
-      androidQwenConfirm.visible &&
-        androidQwenConfirm.title === '确认下载模型到本地存储？' &&
-        androidQwenConfirm.vpathLabel === '本地文件名（对应 @use 路径）' &&
-        androidQwenConfirm.vpath === 'qwen3.gguf → models/qwen3/qwen3.gguf' &&
-        androidQwenConfirm.note.includes('手机本地存储') &&
-        androidQwenConfirm.note.includes('不写入网页内存 VFS') &&
-        androidQwenConfirm.okText.includes('下载到本地'),
-      'Android #download-confirm-modal copy failed: ' + JSON.stringify(androidQwenConfirm)
-    );
-
-    // Confirm download -> invokes <a download> interceptor, 0 fetch(), 0 VFS writes, 0 modelDownloads, opens Step-2 modal!
-    await cdp.evalJs(`document.getElementById('btn-download-confirm-ok').click()`);
-    await sleep(60);
-    const androidQwenAfterConfirm = await cdp.evalJs(`({
-      dlEvents: window.__androidDlEvents,
-      fetchCalls: window.__androidFetchCalls,
-      vfsEntry: window.__llmooStudio.getFileEntry('models/qwen3/qwen3.gguf'),
-      activeDownloads: window.__llmooStudio.getState().activeDownloads,
-      lastAndroidDl: window.__llmooStudio.getState().lastAndroidLocalDownload,
-      step2ModalVisible: window.__llmooStudio.getState().modelMapModalVisible,
-      step2FileBtnVisible: !document.getElementById('btn-modal-map-file')?.classList.contains('hidden'),
-      step2LocalStatus: document.getElementById('model-map-local-status')?.textContent?.trim() || '',
-    })`);
-    assert(
-      androidQwenAfterConfirm.dlEvents.length === 1 &&
-        androidQwenAfterConfirm.dlEvents[0].url.includes('Qwen3-0.6B-Q8_0.gguf') &&
-        androidQwenAfterConfirm.dlEvents[0].fileName === 'qwen3.gguf' &&
-        androidQwenAfterConfirm.dlEvents[0].anchor?.download === 'qwen3.gguf' &&
-        androidQwenAfterConfirm.dlEvents[0].anchor?.dataAndroidLocalDl === '1' &&
-        androidQwenAfterConfirm.fetchCalls === 0 &&
-        androidQwenAfterConfirm.vfsEntry === null &&
-        androidQwenAfterConfirm.activeDownloads.length === 0 &&
-        androidQwenAfterConfirm.lastAndroidDl?.fileName === 'qwen3.gguf' &&
-        androidQwenAfterConfirm.step2ModalVisible &&
-        androidQwenAfterConfirm.step2FileBtnVisible &&
-        androidQwenAfterConfirm.step2LocalStatus.includes('qwen3.gguf'),
-      'Android local download handoff (0 fetch / 0 VFS / Step-2 modal) failed: ' + JSON.stringify(androidQwenAfterConfirm)
-    );
-
-    // Step 2: Select local model file via #btn-modal-map-file + #local-map-file-input -> zero-upload map -> Green ready!
-    await cdp.evalJs(`(async () => {
-      document.getElementById('btn-modal-map-file').click();
-      const inp = document.getElementById('local-map-file-input');
-      const dt = new DataTransfer();
-      const fakeGguf = new File(
-        [new Uint8Array([0x47, 0x47, 0x55, 0x46, 0x03, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0])],
-        'Qwen3-0.6B-Q8_0.gguf',
-        { type: 'application/octet-stream' }
-      );
-      dt.items.add(fakeGguf);
-      inp.files = dt.files;
-      inp.dispatchEvent(new Event('change', { bubbles: true }));
+    const desktopDualZh = await cdp.evalJs(`(() => {
+      const localBtn = document.getElementById('btn-download-confirm-local');
+      const webBtn = document.getElementById('btn-download-confirm-ok');
+      const note = document.getElementById('download-confirm-note')?.textContent || '';
+      return {
+        visible: window.__llmooStudio.getState().downloadConfirmModalVisible,
+        localVisible: Boolean(localBtn && !localBtn.classList.contains('hidden')),
+        webVisible: Boolean(webBtn && !webBtn.classList.contains('hidden')),
+        localText: localBtn?.textContent?.trim() || '',
+        webText: webBtn?.textContent?.trim() || '',
+        note,
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      };
     })()`);
-    await waitForCondition(
-      cdp,
-      `window.__llmooStudio.getExecutableOomModelInfo('arch/qwen3.oom').status === 'ready'`,
-      5000,
-      'arch/qwen3.oom turns green ready after Android local file mapping'
+    assert(
+      desktopDualZh.visible &&
+        desktopDualZh.localVisible &&
+        desktopDualZh.webVisible &&
+        desktopDualZh.localText.includes('下载到本地') &&
+        desktopDualZh.webText.includes('下载到网页') &&
+        desktopDualZh.note.includes('只存在于内存中') &&
+        desktopDualZh.note.includes('不占用本地硬盘') &&
+        desktopDualZh.note.includes('刷新页面后就会消失') &&
+        desktopDualZh.scrollWidth <= desktopDualZh.innerWidth,
+      'Desktop ZH dual-choice #download-confirm-modal failed: ' + JSON.stringify(desktopDualZh)
     );
-    const androidQwenAfterMap = await cdp.evalJs(`({
-      entry: window.__llmooStudio.getFileEntry('models/qwen3/qwen3.gguf'),
-      vfsStatus: document.querySelector('#vfs-tree [data-oom-path="arch/qwen3.oom"]')?.getAttribute('data-oom-model-status'),
-      hubStatus: document.querySelector('#arch-hub-links [data-oom-model-status]')?.getAttribute('data-oom-model-status'),
-      pendingLocal: window.__llmooStudio.getState().pendingLocalDownloads,
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-cancel').click()`);
+
+    // Check EN copy on #download-confirm-modal via live #btn-lang-toggle, then restore ZH
+    await cdp.evalJs(`document.getElementById('btn-lang-toggle').click()`);
+    await sleep(60);
+    await cdp.evalJs(`document.querySelector('#arch-hub-links [data-hub-download-oom="arch/qwen3.oom"]').click()`);
+    await sleep(50);
+    const desktopDualEn = await cdp.evalJs(`({
+      localText: document.getElementById('btn-download-confirm-local')?.textContent?.trim() || '',
+      webText: document.getElementById('btn-download-confirm-ok')?.textContent?.trim() || '',
+      note: document.getElementById('download-confirm-note')?.textContent || '',
     })`);
     assert(
-      androidQwenAfterMap.entry &&
-        androidQwenAfterMap.entry.isLocalMapped === true &&
-        androidQwenAfterMap.entry.byteLength === 0 &&
-        androidQwenAfterMap.entry.localSize === 16 &&
-        androidQwenAfterMap.vfsStatus === 'ready' &&
-        androidQwenAfterMap.hubStatus === 'ready' &&
-        androidQwenAfterMap.pendingLocal.length === 0,
-      'Android Step-2 zero-upload local mapping for arch/qwen3.oom failed: ' + JSON.stringify(androidQwenAfterMap)
+      desktopDualEn.localText.includes('Download to Local') &&
+        desktopDualEn.webText.includes('Download to Web') &&
+        desktopDualEn.note.includes('Exists only in browser memory') &&
+        desktopDualEn.note.includes('zero local disk space') &&
+        desktopDualEn.note.includes('disappear when you refresh'),
+      'Desktop EN dual-choice #download-confirm-modal failed: ' + JSON.stringify(desktopDualEn)
     );
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-cancel').click(); document.getElementById('btn-lang-toggle').click();`);
+    await sleep(60);
 
-    // Scenario B: Larger preset on arch/whisper.oom (whisper-base) on Android -> local-only download -> Step-2 map -> auto-sync @use!
+    // 9h-2. Desktop: #btn-download-confirm-local -> <a download> (0 fetch / 0 VFS) -> Step-2 map + preset @use sync!
+    await cdp.evalJs(`(() => {
+      window.__origFetchForDualE2E = window.fetch.bind(window);
+      window.__origShowOpenFilePickerForDualE2E = window.showOpenFilePicker;
+      window.__dualFetchCalls = 0;
+      window.__dualLocalDlEvents = [];
+      window.fetch = function(url, opts) {
+        if (String(url).includes('huggingface.co')) window.__dualFetchCalls++;
+        return window.__origFetchForDualE2E(url, opts);
+      };
+      window.__llmooLocalDownloadInterceptor = function(payload) {
+        window.__dualLocalDlEvents.push(payload);
+      };
+    })()`);
+
     await cdp.evalJs(`window.__llmooStudio.openFile('arch/whisper.oom')`);
     await sleep(60);
-    const androidWhisperHubBtn = await cdp.evalJs(
-      `document.querySelector('#arch-hub-links [data-hub-download-oom="arch/whisper.oom"]')?.textContent?.trim() || ''`
-    );
-    assert(
-      androidWhisperHubBtn.includes('下载较大模型到本地'),
-      'Android arch/whisper.oom hub button must say 下载较大模型到本地, got: ' + androidWhisperHubBtn
-    );
     await cdp.evalJs(`(() => {
       const sel = document.getElementById('hub-preset-select');
       sel.value = 'whisper-base';
@@ -2889,37 +2829,48 @@ fn tune_local(s: ComputeSchedule, a: Arch) {
       document.querySelector('#arch-hub-links [data-hub-download-oom="arch/whisper.oom"]').click();
     })()`);
     await sleep(50);
-    await cdp.evalJs(`document.getElementById('btn-download-confirm-ok').click()`);
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-local').click()`);
     await sleep(60);
-    const androidWhisperAfterConfirm = await cdp.evalJs(`({
-      lastEvent: window.__androidDlEvents[window.__androidDlEvents.length - 1],
-      fetchCalls: window.__androidFetchCalls,
+    const desktopLocalAfterClick = await cdp.evalJs(`({
+      events: window.__dualLocalDlEvents,
+      fetchCalls: window.__dualFetchCalls,
       vfsEntry: window.__llmooStudio.getFileEntry('models/levels/whisper_base.safetensors'),
       activeDownloads: window.__llmooStudio.getState().activeDownloads,
+      lastLocalDl: window.__llmooStudio.getState().lastLocalBrowserDownload,
       step2ModalVisible: window.__llmooStudio.getState().modelMapModalVisible,
+      step2DirVisible: !document.getElementById('btn-modal-map-dir')?.classList.contains('hidden'),
+      step2FileVisible: !document.getElementById('btn-modal-map-file')?.classList.contains('hidden'),
       step2UsePath: document.getElementById('model-map-use-path')?.textContent?.trim() || '',
+      step2Status: document.getElementById('model-map-local-status')?.textContent?.trim() || '',
     })`);
     assert(
-      androidWhisperAfterConfirm.lastEvent?.url === 'https://huggingface.co/openai/whisper-base/resolve/main/model.safetensors' &&
-        androidWhisperAfterConfirm.lastEvent?.fileName === 'whisper_base.safetensors' &&
-        androidWhisperAfterConfirm.fetchCalls === 0 &&
-        androidWhisperAfterConfirm.vfsEntry === null &&
-        androidWhisperAfterConfirm.activeDownloads.length === 0 &&
-        androidWhisperAfterConfirm.step2ModalVisible &&
-        androidWhisperAfterConfirm.step2UsePath === 'models/levels/whisper_base.safetensors',
-      'Android larger preset local download handoff on arch/whisper.oom failed: ' + JSON.stringify(androidWhisperAfterConfirm)
+      desktopLocalAfterClick.events.length === 1 &&
+        desktopLocalAfterClick.events[0].url === 'https://huggingface.co/openai/whisper-base/resolve/main/model.safetensors' &&
+        desktopLocalAfterClick.events[0].fileName === 'whisper_base.safetensors' &&
+        desktopLocalAfterClick.events[0].anchor?.download === 'whisper_base.safetensors' &&
+        desktopLocalAfterClick.events[0].anchor?.dataLocalDl === '1' &&
+        desktopLocalAfterClick.fetchCalls === 0 &&
+        desktopLocalAfterClick.vfsEntry === null &&
+        desktopLocalAfterClick.activeDownloads.length === 0 &&
+        desktopLocalAfterClick.lastLocalDl?.fileName === 'whisper_base.safetensors' &&
+        desktopLocalAfterClick.step2ModalVisible &&
+        desktopLocalAfterClick.step2DirVisible &&
+        desktopLocalAfterClick.step2FileVisible &&
+        desktopLocalAfterClick.step2UsePath === 'models/levels/whisper_base.safetensors' &&
+        desktopLocalAfterClick.step2Status.includes('whisper_base.safetensors'),
+      'Desktop #btn-download-confirm-local handoff failed: ' + JSON.stringify(desktopLocalAfterClick)
     );
 
     await cdp.evalJs(`(() => {
+      window.showOpenFilePicker = undefined;
       document.getElementById('btn-modal-map-file').click();
       const inp = document.getElementById('local-map-file-input');
       const dt = new DataTransfer();
-      const fakeSt = new File(
+      dt.items.add(new File(
         [new Uint8Array([0x08, 0, 0, 0, 0, 0, 0, 0, 0x7b, 0x7d, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20])],
         'model.safetensors',
         { type: 'application/octet-stream' }
-      );
-      dt.items.add(fakeSt);
+      ));
       inp.files = dt.files;
       inp.dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
@@ -2927,49 +2878,222 @@ fn tune_local(s: ComputeSchedule, a: Arch) {
       cdp,
       `window.__llmooStudio.getEditorSource().includes('@use("models/levels/whisper_base.safetensors")') && window.__llmooStudio.getExecutableOomModelInfo('arch/whisper.oom').status === 'ready'`,
       5000,
-      'arch/whisper.oom syncs @use and turns ready after Android Step-2 local map'
+      'Desktop Step-2 local map syncs @use on arch/whisper.oom'
     );
-    const androidWhisperAfterMap = await cdp.evalJs(`({
-      entry: window.__llmooStudio.getFileEntry('models/levels/whisper_base.safetensors'),
-      hasSyncedUse: window.__llmooStudio.getEditorSource().includes('@use("models/levels/whisper_base.safetensors")'),
-      status: window.__llmooStudio.getExecutableOomModelInfo('arch/whisper.oom').status,
-      fetchCalls: window.__androidFetchCalls,
-    })`);
-    assert(
-      androidWhisperAfterMap.entry &&
-        androidWhisperAfterMap.entry.isLocalMapped === true &&
-        androidWhisperAfterMap.entry.byteLength === 0 &&
-        androidWhisperAfterMap.hasSyncedUse &&
-        androidWhisperAfterMap.status === 'ready' &&
-        androidWhisperAfterMap.fetchCalls === 0,
-      'Android Step-2 preset local map + @use sync failed: ' + JSON.stringify(androidWhisperAfterMap)
-    );
-
-    // Scenario C: Challenge hf-guide-card on Android shows BOTH 下载模型到本地 & 选择本地模型 buttons
-    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv7', false)`);
-    await sleep(50);
-    const androidGuideBtns = await cdp.evalJs(`({
-      dlText: document.querySelector('#game-level-detail [data-guide-download-idx="0"]')?.textContent?.trim() || '',
-      localText: document.querySelector('#game-level-detail [data-guide-select-local-idx="0"]')?.textContent?.trim() || '',
-    })`);
-    assert(
-      androidGuideBtns.dlText.includes('下载模型到本地') &&
-        androidGuideBtns.localText.includes('选择本地模型'),
-      'Android Challenge hf-guide-card buttons failed: ' + JSON.stringify(androidGuideBtns)
-    );
-
-    // Cleanup Android E2E spies, UA & mapped temporary files
-    await cdp.evalJs(`(async () => {
-      window.fetch = window.__origFetchForAndroidE2E;
-      delete window.__llmooAndroidDownloadInterceptor;
-      await window.__llmooStudio.tryDeleteFile('models/qwen3/qwen3.gguf');
+    const desktopLocalAfterMap = await cdp.evalJs(`(async () => {
+      window.showOpenFilePicker = window.__origShowOpenFilePickerForDualE2E;
+      const entry = window.__llmooStudio.getFileEntry('models/levels/whisper_base.safetensors');
+      const hasSyncedUse = window.__llmooStudio.getEditorSource().includes('@use("models/levels/whisper_base.safetensors")');
       await window.__llmooStudio.tryDeleteFile('models/levels/whisper_base.safetensors');
+      document.getElementById('btn-arch-restore').click();
+      return { entry, hasSyncedUse };
+    })()`);
+    assert(
+      desktopLocalAfterMap.entry &&
+        desktopLocalAfterMap.entry.isLocalMapped === true &&
+        desktopLocalAfterMap.entry.byteLength === 0 &&
+        desktopLocalAfterMap.hasSyncedUse,
+      'Desktop Step-2 zero-upload File.slice map + @use sync failed: ' + JSON.stringify(desktopLocalAfterMap)
+    );
+    await sleep(60);
+
+    // 9h-3. Mobile / Android UA (390x844 & 375x667): BOTH #btn-download-confirm-local AND #btn-download-confirm-ok work!
+    const androidUa =
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+    await cdp.send('Emulation.setUserAgentOverride', { userAgent: androidUa });
+
+    for (const [w, h] of [[390, 844], [375, 667]]) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: w,
+        height: h,
+        deviceScaleFactor: 2,
+        mobile: true,
+      });
+      await cdp.evalJs(`window.__llmooStudio.openFile('arch/qwen3.oom'); window.__llmooStudio.setMobileTab('code');`);
+      await sleep(60);
+      await cdp.evalJs(`document.querySelector('#arch-hub-links [data-hub-download-oom="arch/qwen3.oom"]').click()`);
+      await sleep(50);
+      const mobDualSnap = await cdp.evalJs(`(() => {
+        const dlg = document.querySelector('#download-confirm-modal .modal-dialog');
+        const localBtn = document.getElementById('btn-download-confirm-local');
+        const webBtn = document.getElementById('btn-download-confirm-ok');
+        const rDlg = dlg?.getBoundingClientRect();
+        const rLocal = localBtn?.getBoundingClientRect();
+        const rWeb = webBtn?.getBoundingClientRect();
+        return {
+          visible: window.__llmooStudio.getState().downloadConfirmModalVisible,
+          localText: localBtn?.textContent?.trim() || '',
+          webText: webBtn?.textContent?.trim() || '',
+          note: document.getElementById('download-confirm-note')?.textContent || '',
+          scrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+          dlgRightOk: Boolean(rDlg && rDlg.left >= 0 && rDlg.right <= window.innerWidth + 1),
+          btnsInsideDlg: Boolean(rDlg && rLocal && rWeb && rLocal.right <= rDlg.right + 1 && rWeb.right <= rDlg.right + 1),
+        };
+      })()`);
+      assert(
+        mobDualSnap.visible &&
+          mobDualSnap.localText.includes('下载到本地') &&
+          mobDualSnap.webText.includes('下载到网页') &&
+          mobDualSnap.note.includes('只存在于内存中') &&
+          mobDualSnap.note.includes('不占用本地硬盘') &&
+          mobDualSnap.note.includes('刷新页面后就会消失') &&
+          mobDualSnap.scrollWidth <= mobDualSnap.innerWidth &&
+          mobDualSnap.dlgRightOk &&
+          mobDualSnap.btnsInsideDlg,
+        `Android ${w}x${h} dual-choice #download-confirm-modal failed: ` + JSON.stringify(mobDualSnap)
+      );
+      if (SHOT_DIR && w === 390 && h === 844) {
+        await cdp.evalJs(`(() => { const tc = document.getElementById('toast-container'); if (tc) tc.innerHTML = ''; })()`);
+        await sleep(30);
+        await cdp.screenshot(path.join(SHOT_DIR, 'shot_v8_dual_download_modal.png'));
+      }
+      await cdp.evalJs(`document.getElementById('btn-download-confirm-cancel').click()`);
+      await sleep(40);
+    }
+
+    // Android Mode 1 (#btn-download-confirm-local) on 390x844 -> <a download> + Step-2 zero-upload local map + @use sync
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    await cdp.evalJs(`(() => {
+      window.__dualLocalDlEvents = [];
+      window.__dualFetchCalls = 0;
       window.__llmooStudio.openFile('arch/whisper.oom');
+      window.__llmooStudio.setMobileTab('code');
+    })()`);
+    await sleep(60);
+    await cdp.evalJs(`(() => {
+      const sel = document.getElementById('hub-preset-select');
+      sel.value = 'whisper-base';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      document.querySelector('#arch-hub-links [data-hub-download-oom="arch/whisper.oom"]').click();
+    })()`);
+    await sleep(50);
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-local').click()`);
+    await sleep(60);
+    const androidLocalRes = await cdp.evalJs(`({
+      events: window.__dualLocalDlEvents,
+      fetchCalls: window.__dualFetchCalls,
+      vfsEntry: window.__llmooStudio.getFileEntry('models/levels/whisper_base.safetensors'),
+      step2ModalVisible: window.__llmooStudio.getState().modelMapModalVisible,
+      step2DirHidden: document.getElementById('btn-modal-map-dir')?.classList.contains('hidden'),
+      step2FileVisible: !document.getElementById('btn-modal-map-file')?.classList.contains('hidden'),
+    })`);
+    assert(
+      androidLocalRes.events.length === 1 &&
+        androidLocalRes.events[0].fileName === 'whisper_base.safetensors' &&
+        androidLocalRes.fetchCalls === 0 &&
+        androidLocalRes.vfsEntry === null &&
+        androidLocalRes.step2ModalVisible &&
+        androidLocalRes.step2DirHidden &&
+        androidLocalRes.step2FileVisible,
+      'Android Mode 1 (#btn-download-confirm-local) handoff failed: ' + JSON.stringify(androidLocalRes)
+    );
+    await cdp.evalJs(`(() => {
+      document.getElementById('btn-modal-map-file').click();
+      const inp = document.getElementById('local-map-file-input');
+      const dt = new DataTransfer();
+      dt.items.add(new File(
+        [new Uint8Array([0x08, 0, 0, 0, 0, 0, 0, 0, 0x7b, 0x7d, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20])],
+        'model.safetensors',
+        { type: 'application/octet-stream' }
+      ));
+      inp.files = dt.files;
+      inp.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await waitForCondition(
+      cdp,
+      `window.__llmooStudio.getEditorSource().includes('@use("models/levels/whisper_base.safetensors")')`,
+      5000,
+      'Android Mode 1 local map syncs @use on arch/whisper.oom'
+    );
+    await cdp.evalJs(`(async () => {
+      await window.__llmooStudio.tryDeleteFile('models/levels/whisper_base.safetensors');
       document.getElementById('btn-arch-restore').click();
     })()`);
-    await cdp.send('Emulation.setUserAgentOverride', { userAgent: '' });
     await sleep(60);
-    console.log('[e2e] 9h. Android local-only model download (0 fetch / 0 VFS, <a download> handoff, Step-2 File.slice local mapping & preset @use sync, Challenge guide local btn) PASS');
+
+    // Android Mode 2 (#btn-download-confirm-ok -> "🌐 下载到网页 (仅内存)"):
+    // Works on Android UA, saves to in-memory VFS, shows ephemeral memory-only toast, turns Green (ready),
+    // and DISAPPEARS after Page.reload!
+    await cdp.evalJs(`(() => {
+      window.__androidWebFetchCalls = 0;
+      window.fetch = function(url, opts) {
+        if (String(url).includes('Qwen3-0.6B-Q8_0.gguf')) {
+          window.__androidWebFetchCalls++;
+          const ggufBytes = new Uint8Array([
+            0x47, 0x47, 0x55, 0x46, 0x03, 0x00, 0x00, 0x00,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+          ]);
+          return Promise.resolve(new Response(ggufBytes, {
+            status: 200,
+            headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': '32' },
+          }));
+        }
+        return window.__origFetchForDualE2E(url, opts);
+      };
+      const tc = document.getElementById('toast-container');
+      if (tc) tc.innerHTML = '';
+      window.__llmooStudio.openFile('arch/qwen3.oom');
+      window.__llmooStudio.setMobileTab('code');
+    })()`);
+    await sleep(60);
+    await cdp.evalJs(`document.querySelector('#arch-hub-links [data-hub-download-oom="arch/qwen3.oom"]').click()`);
+    await sleep(50);
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-ok').click()`);
+    await waitForCondition(
+      cdp,
+      `window.__llmooStudio.getExecutableOomModelInfo('arch/qwen3.oom').status === 'ready'`,
+      5000,
+      'Android Mode 2 web-memory download completes and turns arch/qwen3.oom green ready'
+    );
+    const androidWebDlSnap = await cdp.evalJs(`({
+      fetchCalls: window.__androidWebFetchCalls,
+      entry: window.__llmooStudio.getFileEntry('models/qwen3/qwen3.gguf'),
+      status: window.__llmooStudio.getExecutableOomModelInfo('arch/qwen3.oom').status,
+      toastText: document.getElementById('toast-container')?.textContent || '',
+    })`);
+    assert(
+      androidWebDlSnap.fetchCalls === 1 &&
+        androidWebDlSnap.entry &&
+        androidWebDlSnap.entry.isLocalMapped === false &&
+        androidWebDlSnap.entry.byteLength === 32 &&
+        androidWebDlSnap.status === 'ready' &&
+        androidWebDlSnap.toastText.includes('只存在于内存中') &&
+        androidWebDlSnap.toastText.includes('刷新页面后将消失'),
+      'Android Mode 2 (#btn-download-confirm-ok web-memory download) failed: ' + JSON.stringify(androidWebDlSnap)
+    );
+
+    // Reload page -> verify in-memory web download disappears cleanly!
+    await cdp.send('Page.reload', { ignoreCache: false });
+    await waitForCondition(cdp, 'window.__llmooStudio && window.__llmooStudio.getState().t0Painted', 10000, 't0Painted after web-memory reload check');
+    await cdp.evalJs('window.__llmooStudio.readyPromise');
+    await sleep(60);
+    const afterReloadEphemeral = await cdp.evalJs(`({
+      entry: window.__llmooStudio.getFileEntry('models/qwen3/qwen3.gguf'),
+      status: window.__llmooStudio.getExecutableOomModelInfo('arch/qwen3.oom').status,
+    })`);
+    assert(
+      afterReloadEphemeral.entry === null && afterReloadEphemeral.status === 'missing',
+      'Web-memory downloaded model must disappear after page reload: ' + JSON.stringify(afterReloadEphemeral)
+    );
+
+    // Restore desktop UA & viewport cleanly
+    await cdp.send('Emulation.setUserAgentOverride', { userAgent: '' });
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await sleep(60);
+    console.log('[e2e] 9h. Dual-choice download modal (Local + Web Memory w/ ephemeral warning, 0 overflow @ 1440/390/375) + Desktop & Android local download + Android web-memory download & reload disappearance PASS');
 
     assert(externalRequests.length === 0, 'Forbidden external network requests detected: ' + JSON.stringify(externalRequests));
     assert(pageErrors.length === 0, 'Uncaught page errors: ' + JSON.stringify(pageErrors));
