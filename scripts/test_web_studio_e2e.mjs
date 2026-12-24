@@ -646,21 +646,65 @@ async function main() {
       sel.dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
 
-    // 3.5d. Formatting via WASM oom-lsp preserves cursor line/col cleanly
-    const messyOom = origMnist.replace('    let in_dim', 'let in_dim');
+    // 3.5d. Formatting via WASM oom-lsp (`#btn-format-oom`) handles messy unindented multi-line dataset(...)
+    //       with 8-space inner indent, aligns weight/let columns, and preserves cursor line cleanly!
+    const messyOom = origMnist
+      .split('\n')
+      .map((l) => l.trim().replace(/\s*=\s*/g, '=').replace(/\s+init\(/g, ' init('))
+      .join('\n');
     await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(messyOom)});`);
-    const fmtRes = await cdp.evalJs(`(async () => {
-      // Place cursor on line 6 (0-indexed 5)
+    // Place cursor on line 6 (0-indexed 5) and click the real UI 「格式化」 button (`#btn-format-oom`)
+    await cdp.evalJs(`(() => {
       const lines = window.__llmooStudio.getEditorSource().split('\\n');
       let off = 0;
       for (let i = 0; i < 5; i++) off += lines[i].length + 1;
       window.__llmooStudio.setEditorSelection(off + 4, off + 4);
-      const res = await window.__llmooStudio.formatOom();
-      return { res, src: window.__llmooStudio.getEditorSource(), sel: window.__llmooStudio.getEditorSelection() };
+      document.getElementById('btn-format-oom').click();
     })()`);
-    assert(fmtRes.res.ok && fmtRes.src.includes('    let in_dim') && fmtRes.sel.line === 5,
-      'WASM oom-lsp formatting failed or lost cursor line: ' + JSON.stringify({ res: fmtRes.res, sel: fmtRes.sel }));
-    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(origMnist)});`);
+    await waitForCondition(
+      cdp,
+      `window.__llmooStudio.getEditorSource().includes('        format="idx",')`,
+      8000,
+      'btn-format-oom formats multi-line dataset with 8-space inner indent'
+    );
+    const fmtRes = await cdp.evalJs(`({
+      src: window.__llmooStudio.getEditorSource(),
+      sel: window.__llmooStudio.getEditorSelection(),
+    })`);
+    assert(
+      fmtRes.src.includes('    let in_dim  = cfg.int("in_dim", 784);') &&
+        fmtRes.src.includes('    weight w1("fc1.weight"): f32[in_dim, hidden1]  init(he_normal);') &&
+        fmtRes.src.includes('    weight b1("fc1.bias"):   f32[hidden1]          init(zeros);') &&
+        fmtRes.src.includes('        format="idx",') &&
+        fmtRes.src.includes('        images="data/mnist/train-images-idx3-ubyte",') &&
+        fmtRes.sel.line === 5,
+      'WASM oom-lsp #btn-format-oom pretty formatting check failed: ' + JSON.stringify({ sel: fmtRes.sel, src: fmtRes.src.slice(0, 600) })
+    );
+
+    // Capture Shot 1 (when SHOT_DIR set): Pretty-formatted .oom + linear(w) w selected + 补全键: Tab + GitHub + Vim INSERT (jj→NORMAL)
+    if (SHOT_DIR) {
+      const shot1Src = fmtRes.src.replace(
+        'let h1 = x >> linear(a.w1, a.b1) >> relu();',
+        'let h1 = x >> lin'
+      );
+      const s1Line = shot1Src.split('\n').findIndex((l) => l.includes('let h1 = x >> lin'));
+      const s1Col = shot1Src.split('\n')[s1Line].indexOf('>> lin') + 6;
+      await cdp.evalJs(`(() => {
+        window.__llmooStudio.setSidebarTab('vfs');
+        window.__llmooStudio.setEditorSource(${JSON.stringify(shot1Src)});
+        window.__llmooStudio.setVimEnabled(true);
+      })()`);
+      await sleep(80);
+      await cdp.evalJs(`document.querySelector('.cm6-editor-host .cm-content').focus()`);
+      await sendKey('i', 'KeyI', 'i', 73);
+      await sleep(80);
+      await cdp.evalJs(`window.__llmooStudio.triggerCompletionAt(${s1Line}, ${s1Col})`);
+      await sendKey('Tab', 'Tab', '', 9);
+      await sleep(100);
+      await cdp.screenshot(path.join(SHOT_DIR, 'shot1_pretty_format_snippet_vim_header.png'));
+      await cdp.evalJs(`window.__llmooStudio.setVimEnabled(false);`);
+    }
+    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(origMnist)}); window.__llmooStudio.setEditorSelection(0, 0);`);
 
     // 3.5e. Offline MathML LaTeX formula rendering across ALL levels with math!
     await cdp.evalJs(`window.__llmooStudio.setSidebarTab('game')`);
@@ -694,8 +738,8 @@ async function main() {
         const box = document.querySelector('#game-level-detail .lvl-doc-box');
         if (box) box.scrollIntoView({ block: 'center' });
       })()`);
-      await sleep(60);
-      await cdp.screenshot(path.join(SHOT_DIR, '06_lv3_mathml_formula.png'));
+      await sleep(80);
+      await cdp.screenshot(path.join(SHOT_DIR, 'shot2_lv3_mathml_rmsnorm.png'));
     }
     console.log('[e2e] 3.5. UX Polish Suite (Copy/Cut/Paste Std+Vim, Vim yy+jj->NORMAL, Ctrl+Shift+C/V, Tab/Enter accept + snippet selection, LSP Format cursor, Offline MathML) PASS');
 
@@ -818,6 +862,18 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
           'Lv 1 pass MUST auto-advance to lv2! Got: ' + JSON.stringify(afterLv1)
         );
         console.log('[e2e] 5b-auto. Lv 1 pass auto-advanced to lv2 (levels/lv2_mlp_relu.oom) PASS');
+        if (SHOT_DIR) {
+          // Run right-side 「✓ 验证数据集」 on the auto-advanced Lv 2 free starter code so both auto-advance & dataset report show cleanly!
+          await cdp.evalJs(`document.getElementById('btn-validate-dataset').click()`);
+          await waitForCondition(
+            cdp,
+            `window.__llmooStudio.getState().lastDatasetValidation?.ok === true && document.getElementById('output-text').textContent.includes('数据集验证结果')`,
+            45000,
+            'shot3 validate dataset report ready'
+          );
+          await sleep(100);
+          await cdp.screenshot(path.join(SHOT_DIR, 'shot3_validate_dataset_autoadvance.png'));
+        }
       }
       trainLevelSummary[lvId] = {
         ms,
