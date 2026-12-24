@@ -4,6 +4,15 @@
 
 #include <mlx/mlx.h>
 
+#if __has_include("mlx/backend/metal/device.h") && __has_include("mlx/primitives.h")
+#define LLMOO_MLX_DIRECT_METAL 1
+#include "mlx/primitives.h"
+#include "mlx/backend/metal/device.h"
+#include "mlx/backend/metal/metal.h"
+#else
+#define LLMOO_MLX_DIRECT_METAL 0
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -159,6 +168,4242 @@ void init_host_weights(std::vector<float>& buf,
     }
 }
 
+constexpr int gguf_fmt_id(DType dt) noexcept {
+    switch (dt) {
+        case DType::Q8_0:   return 0;
+        case DType::Q5_0:   return 1;
+        case DType::Q5_1:   return 2;
+        case DType::Q4_0:   return 3;
+        case DType::Q4_1:   return 4;
+        case DType::Q4_K:   return 5;
+        case DType::Q5_K:   return 6;
+        case DType::Q6_K:   return 7;
+        case DType::IQ4_XS: return 8;
+        // Clean hooks reserved for Q2_K(9), Q3_K(10), IQ4_NL(11) once added to DType
+        default:            return -1;
+    }
+}
+
+constexpr bool gguf_fmt_is_32(int fmt) noexcept {
+    return fmt >= 0 && fmt <= 4;
+}
+
+constexpr const char* kGgufMetalHeader = R"METAL(
+constant int8_t kvalues_iq4nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+};
+
+inline float gguf_geglu(float g, float u) {
+    float c = 0.7978845608f * (g + 0.044715f * g * g * g);
+    float tc = metal::tanh(metal::clamp(c, -15.0f, 15.0f));
+    return (0.5f * g * (1.0f + tc)) * u;
+}
+
+inline float gguf_swiglu(float g, float u) {
+    return (g / (1.0f + metal::exp(-g))) * u;
+}
+
+inline void gguf_k4_scale_min(uint j, uint32_t s0, uint32_t s1, uint32_t s2,
+                              thread uint& sc, thread uint& mn) {
+    if (j < 4u) {
+        sc = (s0 >> (8u * j)) & 63u;
+        mn = (s1 >> (8u * j)) & 63u;
+    } else {
+        uint k = j - 4u;
+        sc = ((s2 >> (8u * k)) & 0xFu) | (((s0 >> (8u * k + 6u)) & 3u) << 4);
+        mn = ((s2 >> (8u * k + 4u)) & 0xFu) | (((s1 >> (8u * k + 6u)) & 3u) << 4);
+    }
+}
+
+// 32-elem block dot helpers (4 lanes/block: sub = lane & 3u, covers 8 elems/lane)
+inline float gguf_dot_q8_0(const device char4* qs_row,
+                           const device half*  d_row,
+                           float4 x0, float4 x1,
+                           uint blk, uint sub) {
+    ulong q8 = ((const device ulong*)qs_row)[blk * 4u + sub];
+    char4 c0 = as_type<char4>(uint(q8));
+    char4 c1 = as_type<char4>(uint(q8 >> 32));
+    float dv = float(d_row[blk]);
+    return dv * (metal::dot(x0, float4(c0)) + metal::dot(x1, float4(c1)));
+}
+
+inline float gguf_dot_q5_0(const device uint32_t* w_row,
+                           float4 xl, float4 xh, float xsum,
+                           uint blk, uint sub) {
+    const device uint32_t* bp = w_row + (blk >> 1) * 11u;
+    uint hp      = blk & 1u;
+    uint32_t q4  = bp[hp * 4u + sub];
+    uint32_t qhb = bp[8u + hp];
+    half2 dd     = as_type<half2>(bp[10u]);
+    float dv     = float(hp == 0u ? dd.x : dd.y);
+    uint hb_lo   = qhb >> (sub * 4u);
+    uint hb_hi   = qhb >> (16u + sub * 4u);
+    float4 ql = float4(
+        float(((q4 >>  0u) & 0xFu) | ((hb_lo & 1u) << 4)),
+        float(((q4 >>  8u) & 0xFu) | ((hb_lo & 2u) << 3)),
+        float(((q4 >> 16u) & 0xFu) | ((hb_lo & 4u) << 2)),
+        float(((q4 >> 24u) & 0xFu) | ((hb_lo & 8u) << 1)));
+    float4 qh_v = float4(
+        float(((q4 >>  4u) & 0xFu) | ((hb_hi & 1u) << 4)),
+        float(((q4 >> 12u) & 0xFu) | ((hb_hi & 2u) << 3)),
+        float(((q4 >> 20u) & 0xFu) | ((hb_hi & 4u) << 2)),
+        float(((q4 >> 28u) & 0xFu) | ((hb_hi & 8u) << 1)));
+    return dv * (metal::dot(xl, ql) + metal::dot(xh, qh_v) - 16.0f * xsum);
+}
+
+inline float gguf_dot_q5_1(const device uint32_t* qs_row,
+                           const device uint32_t* qh_row,
+                           const device half2*    dm_row,
+                           float4 xl, float4 xh, float xsum,
+                           uint blk, uint sub) {
+    uint32_t q4  = qs_row[blk * 4u + sub];
+    uint32_t qhb = qh_row[blk];
+    uint hb_lo   = qhb >> (sub * 4u);
+    uint hb_hi   = qhb >> (16u + sub * 4u);
+    float4 ql = float4(
+        float(((q4 >>  0u) & 0xFu) | ((hb_lo & 1u) << 4)),
+        float(((q4 >>  8u) & 0xFu) | ((hb_lo & 2u) << 3)),
+        float(((q4 >> 16u) & 0xFu) | ((hb_lo & 4u) << 2)),
+        float(((q4 >> 24u) & 0xFu) | ((hb_lo & 8u) << 1)));
+    float4 qh_v = float4(
+        float(((q4 >>  4u) & 0xFu) | ((hb_hi & 1u) << 4)),
+        float(((q4 >> 12u) & 0xFu) | ((hb_hi & 2u) << 3)),
+        float(((q4 >> 20u) & 0xFu) | ((hb_hi & 4u) << 2)),
+        float(((q4 >> 28u) & 0xFu) | ((hb_hi & 8u) << 1)));
+    half2 dm = dm_row[blk];
+    return float(dm.x) * (metal::dot(xl, ql) + metal::dot(xh, qh_v)) + float(dm.y) * xsum;
+}
+
+inline float gguf_dot_q4_0(const device uint32_t* qs_row,
+                           const device half*     d_row,
+                           float4 xl, float4 xh, float xsum,
+                           uint blk, uint sub) {
+    uint32_t q4 = qs_row[blk * 4u + sub];
+    float4 ql = float4(
+        float((q4 >>  0u) & 0xFu), float((q4 >>  8u) & 0xFu),
+        float((q4 >> 16u) & 0xFu), float((q4 >> 24u) & 0xFu));
+    float4 qh_v = float4(
+        float((q4 >>  4u) & 0xFu), float((q4 >> 12u) & 0xFu),
+        float((q4 >> 20u) & 0xFu), float((q4 >> 28u) & 0xFu));
+    return float(d_row[blk]) * (metal::dot(xl, ql) + metal::dot(xh, qh_v) - 8.0f * xsum);
+}
+
+inline float gguf_dot_q4_1(const device uint32_t* qs_row,
+                           const device half2*    dm_row,
+                           float4 xl, float4 xh, float xsum,
+                           uint blk, uint sub) {
+    uint32_t q4 = qs_row[blk * 4u + sub];
+    float4 ql = float4(
+        float((q4 >>  0u) & 0xFu), float((q4 >>  8u) & 0xFu),
+        float((q4 >> 16u) & 0xFu), float((q4 >> 24u) & 0xFu));
+    float4 qh_v = float4(
+        float((q4 >>  4u) & 0xFu), float((q4 >> 12u) & 0xFu),
+        float((q4 >> 20u) & 0xFu), float((q4 >> 28u) & 0xFu));
+    half2 dm = dm_row[blk];
+    return float(dm.x) * (metal::dot(xl, ql) + metal::dot(xh, qh_v)) + float(dm.y) * xsum;
+}
+
+// 256-elem super-block dot helpers (32 lanes/super-block = 8 elems/lane, 128B coalesced!)
+inline float gguf_dot_q4_k(const device uint32_t* sb,
+                           float4 xl, float4 xh, float xl_sum, float xh_sum,
+                           uint lane) {
+    half2 dm = as_type<half2>(sb[0]);
+    uint32_t s0 = sb[1], s1 = sb[2], s2 = sb[3];
+    uint g = lane >> 3;
+    uint sc0, m0, sc1, m1;
+    gguf_k4_scale_min(2u * g,      s0, s1, s2, sc0, m0);
+    gguf_k4_scale_min(2u * g + 1u, s0, s1, s2, sc1, m1);
+    uint32_t q4 = sb[4u + lane];
+    float4 ql = float4(
+        float((q4 >>  0u) & 0xFu), float((q4 >>  8u) & 0xFu),
+        float((q4 >> 16u) & 0xFu), float((q4 >> 24u) & 0xFu));
+    float4 qh_v = float4(
+        float((q4 >>  4u) & 0xFu), float((q4 >> 12u) & 0xFu),
+        float((q4 >> 20u) & 0xFu), float((q4 >> 28u) & 0xFu));
+    return float(dm.x) * (float(sc0) * metal::dot(xl, ql) + float(sc1) * metal::dot(xh, qh_v))
+         - float(dm.y) * (float(m0) * xl_sum + float(m1) * xh_sum);
+}
+
+inline float gguf_dot_q5_k(const device uint32_t* sb,
+                           float4 xl, float4 xh, float xl_sum, float xh_sum,
+                           uint lane) {
+    half2 dm = as_type<half2>(sb[0]);
+    uint32_t s0 = sb[1], s1 = sb[2], s2 = sb[3];
+    uint g   = lane >> 3;
+    uint sub = lane & 7u;
+    uint sc0, m0, sc1, m1;
+    gguf_k4_scale_min(2u * g,      s0, s1, s2, sc0, m0);
+    gguf_k4_scale_min(2u * g + 1u, s0, s1, s2, sc1, m1);
+    uint32_t qh4 = sb[4u + sub];
+    uint32_t q4  = sb[12u + lane];
+    uint sh0 = 2u * g;
+    uint sh1 = sh0 + 1u;
+    float4 ql = float4(
+        float(((q4 >>  0u) & 0xFu) | (((qh4 >> ( 0u + sh0)) & 1u) << 4)),
+        float(((q4 >>  8u) & 0xFu) | (((qh4 >> ( 8u + sh0)) & 1u) << 4)),
+        float(((q4 >> 16u) & 0xFu) | (((qh4 >> (16u + sh0)) & 1u) << 4)),
+        float(((q4 >> 24u) & 0xFu) | (((qh4 >> (24u + sh0)) & 1u) << 4)));
+    float4 qh_v = float4(
+        float(((q4 >>  4u) & 0xFu) | (((qh4 >> ( 0u + sh1)) & 1u) << 4)),
+        float(((q4 >> 12u) & 0xFu) | (((qh4 >> ( 8u + sh1)) & 1u) << 4)),
+        float(((q4 >> 20u) & 0xFu) | (((qh4 >> (16u + sh1)) & 1u) << 4)),
+        float(((q4 >> 28u) & 0xFu) | (((qh4 >> (24u + sh1)) & 1u) << 4)));
+    return float(dm.x) * (float(sc0) * metal::dot(xl, ql) + float(sc1) * metal::dot(xh, qh_v))
+         - float(dm.y) * (float(m0) * xl_sum + float(m1) * xh_sum);
+}
+
+inline float gguf_dot_q6_k(const device uint32_t* sb,
+                           half d_val,
+                           float4 xl, float4 xh, float xl_sum, float xh_sum,
+                           uint lane) {
+    uint blk   = lane >> 4;
+    uint qpair = (lane >> 3) & 1u;
+    uint sub   = lane & 7u;
+    uint is    = sub >> 2;
+    uint qh_sh = qpair * 2u;
+    uint32_t ql4 = sb[lane];
+    uint32_t qh4 = sb[32u + blk * 8u + sub];
+    const device int8_t* sc_ptr = (const device int8_t*)(sb + 48u);
+    float sc_lo = float(sc_ptr[blk * 8u + qpair * 2u + is]);
+    float sc_hi = float(sc_ptr[blk * 8u + qpair * 2u + 4u + is]);
+    uint32_t qh_lo_b = qh4 >> qh_sh;
+    uint32_t qh_hi_b = qh4 >> (qh_sh + 4u);
+    float4 q_lo = float4(
+        float(((ql4 >>  0u) & 0xFu) | (((qh_lo_b >>  0u) & 3u) << 4)),
+        float(((ql4 >>  8u) & 0xFu) | (((qh_lo_b >>  8u) & 3u) << 4)),
+        float(((ql4 >> 16u) & 0xFu) | (((qh_lo_b >> 16u) & 3u) << 4)),
+        float(((ql4 >> 24u) & 0xFu) | (((qh_lo_b >> 24u) & 3u) << 4)));
+    float4 q_hi = float4(
+        float(((ql4 >>  4u) & 0xFu) | (((qh_hi_b >>  0u) & 3u) << 4)),
+        float(((ql4 >> 12u) & 0xFu) | (((qh_hi_b >>  8u) & 3u) << 4)),
+        float(((ql4 >> 20u) & 0xFu) | (((qh_hi_b >> 16u) & 3u) << 4)),
+        float(((ql4 >> 28u) & 0xFu) | (((qh_hi_b >> 24u) & 3u) << 4)));
+    return float(d_val) * (
+        sc_lo * (metal::dot(xl, q_lo) - 32.0f * xl_sum) +
+        sc_hi * (metal::dot(xh, q_hi) - 32.0f * xh_sum));
+}
+
+inline float gguf_dot_iq4_xs(const device uint32_t* sb,
+                             float4 xl, float4 xh,
+                             uint lane) {
+    uint ib = lane >> 2;
+    uint32_t hdr0 = sb[0];
+    uint32_t sl   = sb[1];
+    float d_val = float(as_type<half>(ushort(hdr0 & 0xFFFFu)));
+    uint sh     = hdr0 >> 16;
+    uint ls     = ((sl >> (4u * ib)) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
+    float dl    = d_val * float(int(ls) - 32);
+    uint32_t q4 = sb[2u + lane];
+    float4 ql = float4(
+        float(kvalues_iq4nl[(q4 >>  0u) & 0xFu]),
+        float(kvalues_iq4nl[(q4 >>  8u) & 0xFu]),
+        float(kvalues_iq4nl[(q4 >> 16u) & 0xFu]),
+        float(kvalues_iq4nl[(q4 >> 24u) & 0xFu]));
+    float4 qh_v = float4(
+        float(kvalues_iq4nl[(q4 >>  4u) & 0xFu]),
+        float(kvalues_iq4nl[(q4 >> 12u) & 0xFu]),
+        float(kvalues_iq4nl[(q4 >> 20u) & 0xFu]),
+        float(kvalues_iq4nl[(q4 >> 28u) & 0xFu]));
+    return dl * (metal::dot(xl, ql) + metal::dot(xh, qh_v));
+}
+)METAL";
+
+#if LLMOO_MLX_DIRECT_METAL
+
+struct FdEmbedParams {
+    uint32_t fmt;
+    uint32_t K;
+    uint32_t has_norm;
+    uint32_t pad0;
+    float    scale;
+    float    eps;
+};
+
+struct FdGemvParams {
+    uint32_t fmt;
+    uint32_t K;
+    uint32_t N;
+    uint32_t has_bias;
+    uint32_t rows_per_tg;
+    uint32_t act_mode;
+    uint32_t n_q;
+    uint32_t n_k;
+    uint32_t n_v;
+    uint32_t het_q50_q80;
+    uint32_t n_sq;
+    float    eps;
+};
+
+struct FdNormParams {
+    uint32_t D;
+    uint32_t pad0;
+    float    eps;
+    float    softcap;
+};
+
+struct FdAttnParams {
+    uint32_t n_head;
+    uint32_t n_kv;
+    uint32_t gqa_group;
+    uint32_t rope_dim;
+    uint32_t has_qk_norm;
+    uint32_t interleaved;
+    uint32_t is_ring;
+    uint32_t ring_len;
+    uint32_t kv_cap;
+    uint32_t pos;
+    float    eps;
+    float    attn_scale;
+};
+
+struct FdDequantParams {
+    uint32_t fmt;
+    uint32_t N;
+    uint32_t K;
+    uint32_t row_off;
+    uint32_t k_tiles;
+    uint32_t pad0;
+};
+
+struct FdQmmParams {
+    uint32_t fmt;
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t has_bias;
+    uint32_t pad0;
+};
+
+static const char* const kLlmooDirectMetalKernels = R"METAL(
+constant uint kFmt [[function_constant(0)]];
+constant uint kAux [[function_constant(1)]];
+
+struct FdEmbedParams {
+    uint fmt;
+    uint K;
+    uint has_norm;
+    uint pad0;
+    float scale;
+    float eps;
+};
+
+struct FdGemvParams {
+    uint fmt;
+    uint K;
+    uint N;
+    uint has_bias;
+    uint rows_per_tg;
+    uint act_mode;
+    uint n_q;
+    uint n_k;
+    uint n_v;
+    uint het_q50_q80;
+    uint n_sq;
+    float eps;
+};
+
+struct FdNormParams {
+    uint D;
+    uint pad0;
+    float eps;
+    float softcap;
+};
+
+struct FdAttnParams {
+    uint n_head;
+    uint n_kv;
+    uint gqa_group;
+    uint rope_dim;
+    uint has_qk_norm;
+    uint interleaved;
+    uint is_ring;
+    uint ring_len;
+    uint kv_cap;
+    uint pos;
+    float eps;
+    float attn_scale;
+};
+
+struct FdDequantParams {
+    uint fmt;
+    uint N;
+    uint K;
+    uint row_off;
+    uint k_tiles;
+    uint pad0;
+};
+
+struct FdQmmParams {
+    uint fmt;
+    uint M;
+    uint N;
+    uint K;
+    uint has_bias;
+    uint pad0;
+};
+
+// ============================================================================
+// 1. Fused Embed + Scale + Optional First RMSNorm (1 TG of 256 threads)
+// ============================================================================
+kernel void llmoo_fd_embed_scale_norm(
+    const device int*       ids    [[buffer(0)]],
+    const device uint32_t*  buf0   [[buffer(1)]],
+    const device uint32_t*  buf1   [[buffer(2)]],
+    const device uint32_t*  buf2   [[buffer(3)]],
+    const device half*      w_norm [[buffer(4)]],
+    device half*            x_out  [[buffer(5)]],
+    device half*            h_out  [[buffer(6)]],
+    constant FdEmbedParams& p      [[buffer(7)]],
+    uint lid                       [[thread_position_in_threadgroup]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]])
+{
+    uint row = uint(ids[0]);
+    uint K   = p.K;
+    uint fmt = p.fmt;
+    threadgroup float sg_sums[8];
+    float acc_sq = 0.0f;
+
+    if (fmt == 99u) {
+        const device half* src = (const device half*)buf0 + size_t(row) * K;
+        for (uint c = lid; c < K; c += 256u) {
+            half xv = half(float(src[c]) * p.scale);
+            x_out[c] = xv;
+            float xf = float(xv);
+            acc_sq += xf * xf;
+        }
+    } else {
+        uint n_g8 = K >> 3;
+        for (uint tid_x = lid; tid_x < n_g8; tid_x += 256u) {
+            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            float v4 = 0.0f, v5 = 0.0f, v6 = 0.0f, v7 = 0.0f;
+            uint ol = 0u, oh = 0u;
+            if (fmt == 0u) {
+                uint n_blk = K >> 5;
+                uint blk   = tid_x >> 2;
+                uint sub   = tid_x & 3u;
+                float dv   = float(((const device half*)buf1)[size_t(row) * n_blk + blk]);
+                const device char4* qs = (const device char4*)buf0 + size_t(row) * (K >> 2);
+                char4 c0 = qs[blk * 8u + sub * 2u];
+                char4 c1 = qs[blk * 8u + sub * 2u + 1u];
+                ol = blk * 32u + sub * 8u;
+                oh = ol + 4u;
+                v0 = float(c0.x)*dv; v1 = float(c0.y)*dv; v2 = float(c0.z)*dv; v3 = float(c0.w)*dv;
+                v4 = float(c1.x)*dv; v5 = float(c1.y)*dv; v6 = float(c1.z)*dv; v7 = float(c1.w)*dv;
+            } else if (fmt == 1u) {
+                uint blk = tid_x >> 2;
+                uint sub = tid_x & 3u;
+                const device uint32_t* bp = buf0 + (size_t(row) * (K >> 6) + (blk >> 1)) * 11u;
+                uint hp      = blk & 1u;
+                uint32_t q4  = bp[hp * 4u + sub];
+                uint32_t qhb = bp[8u + hp];
+                half2 dd     = as_type<half2>(bp[10u]);
+                float dv     = float(hp == 0u ? dd.x : dd.y);
+                float mv     = -16.0f * dv;
+                uint hb_lo   = qhb >> (sub * 4u);
+                uint hb_hi   = qhb >> (16u + sub * 4u);
+                ol = blk * 32u + sub * 4u; oh = ol + 16u;
+                v0 = float(((q4>> 0u)&0xFu)|((hb_lo&1u)<<4))*dv+mv;
+                v1 = float(((q4>> 8u)&0xFu)|((hb_lo&2u)<<3))*dv+mv;
+                v2 = float(((q4>>16u)&0xFu)|((hb_lo&4u)<<2))*dv+mv;
+                v3 = float(((q4>>24u)&0xFu)|((hb_lo&8u)<<1))*dv+mv;
+                v4 = float(((q4>> 4u)&0xFu)|((hb_hi&1u)<<4))*dv+mv;
+                v5 = float(((q4>>12u)&0xFu)|((hb_hi&2u)<<3))*dv+mv;
+                v6 = float(((q4>>20u)&0xFu)|((hb_hi&4u)<<2))*dv+mv;
+                v7 = float(((q4>>28u)&0xFu)|((hb_hi&8u)<<1))*dv+mv;
+            } else if (fmt == 2u) {
+                uint n_blk = K >> 5;
+                uint blk   = tid_x >> 2;
+                uint sub   = tid_x & 3u;
+                const device uint32_t* qs = buf0 + size_t(row) * (K >> 3);
+                const device uint32_t* qh = buf1 + size_t(row) * n_blk;
+                uint32_t q4  = qs[blk * 4u + sub];
+                uint32_t qhb = qh[blk];
+                uint hb_lo   = qhb >> (sub * 4u);
+                uint hb_hi   = qhb >> (16u + sub * 4u);
+                half2 dm = ((const device half2*)buf2)[size_t(row) * n_blk + blk];
+                float dv = float(dm.x), mv = float(dm.y);
+                ol = blk * 32u + sub * 4u; oh = ol + 16u;
+                v0 = float(((q4>> 0u)&0xFu)|((hb_lo&1u)<<4))*dv+mv;
+                v1 = float(((q4>> 8u)&0xFu)|((hb_lo&2u)<<3))*dv+mv;
+                v2 = float(((q4>>16u)&0xFu)|((hb_lo&4u)<<2))*dv+mv;
+                v3 = float(((q4>>24u)&0xFu)|((hb_lo&8u)<<1))*dv+mv;
+                v4 = float(((q4>> 4u)&0xFu)|((hb_hi&1u)<<4))*dv+mv;
+                v5 = float(((q4>>12u)&0xFu)|((hb_hi&2u)<<3))*dv+mv;
+                v6 = float(((q4>>20u)&0xFu)|((hb_hi&4u)<<2))*dv+mv;
+                v7 = float(((q4>>28u)&0xFu)|((hb_hi&8u)<<1))*dv+mv;
+            } else if (fmt == 3u || fmt == 4u) {
+                uint n_blk = K >> 5;
+                uint blk   = tid_x >> 2;
+                uint sub   = tid_x & 3u;
+                const device uint32_t* qs = buf0 + size_t(row) * (K >> 3);
+                uint32_t q4 = qs[blk * 4u + sub];
+                float dv, mv;
+                if (fmt == 3u) {
+                    dv = float(((const device half*)buf1)[size_t(row) * n_blk + blk]);
+                    mv = -8.0f * dv;
+                } else {
+                    half2 dm = ((const device half2*)buf1)[size_t(row) * n_blk + blk];
+                    dv = float(dm.x); mv = float(dm.y);
+                }
+                ol = blk * 32u + sub * 4u; oh = ol + 16u;
+                v0 = float((q4>> 0u)&0xFu)*dv+mv; v1 = float((q4>> 8u)&0xFu)*dv+mv;
+                v2 = float((q4>>16u)&0xFu)*dv+mv; v3 = float((q4>>24u)&0xFu)*dv+mv;
+                v4 = float((q4>> 4u)&0xFu)*dv+mv; v5 = float((q4>>12u)&0xFu)*dv+mv;
+                v6 = float((q4>>20u)&0xFu)*dv+mv; v7 = float((q4>>28u)&0xFu)*dv+mv;
+            } else if (fmt == 5u) {
+                uint n_sb = K >> 8;
+                uint sbi  = tid_x >> 5;
+                uint ln   = tid_x & 31u;
+                uint g    = ln >> 3;
+                uint sub  = ln & 7u;
+                const device uint32_t* sb = buf0 + (size_t(row) * n_sb + sbi) * 36u;
+                half2 dm = as_type<half2>(sb[0]);
+                uint sc0, m0, sc1, m1;
+                gguf_k4_scale_min(2u*g,      sb[1], sb[2], sb[3], sc0, m0);
+                gguf_k4_scale_min(2u*g + 1u, sb[1], sb[2], sb[3], sc1, m1);
+                float d0 = float(dm.x)*float(sc0), mn0 = float(dm.y)*float(m0);
+                float d1 = float(dm.x)*float(sc1), mn1 = float(dm.y)*float(m1);
+                uint32_t q4 = sb[4u + ln];
+                ol = sbi*256u + (2u*g)*32u + sub*4u; oh = ol + 32u;
+                v0 = d0*float((q4>> 0u)&0xFu)-mn0; v1 = d0*float((q4>> 8u)&0xFu)-mn0;
+                v2 = d0*float((q4>>16u)&0xFu)-mn0; v3 = d0*float((q4>>24u)&0xFu)-mn0;
+                v4 = d1*float((q4>> 4u)&0xFu)-mn1; v5 = d1*float((q4>>12u)&0xFu)-mn1;
+                v6 = d1*float((q4>>20u)&0xFu)-mn1; v7 = d1*float((q4>>28u)&0xFu)-mn1;
+            } else if (fmt == 6u) {
+                uint n_sb = K >> 8;
+                uint sbi  = tid_x >> 5;
+                uint ln   = tid_x & 31u;
+                uint g    = ln >> 3;
+                uint sub  = ln & 7u;
+                const device uint32_t* sb = buf0 + (size_t(row) * n_sb + sbi) * 44u;
+                half2 dm = as_type<half2>(sb[0]);
+                uint sc0, m0, sc1, m1;
+                gguf_k4_scale_min(2u*g,      sb[1], sb[2], sb[3], sc0, m0);
+                gguf_k4_scale_min(2u*g + 1u, sb[1], sb[2], sb[3], sc1, m1);
+                float d0 = float(dm.x)*float(sc0), mn0 = float(dm.y)*float(m0);
+                float d1 = float(dm.x)*float(sc1), mn1 = float(dm.y)*float(m1);
+                uint32_t qh4 = sb[4u + sub];
+                uint32_t q4  = sb[12u + ln];
+                uint sh0 = 2u*g, sh1 = sh0 + 1u;
+                ol = sbi*256u + (2u*g)*32u + sub*4u; oh = ol + 32u;
+                v0 = d0*float(((q4>> 0u)&0xFu)|(((qh4>>( 0u+sh0))&1u)<<4))-mn0;
+                v1 = d0*float(((q4>> 8u)&0xFu)|(((qh4>>( 8u+sh0))&1u)<<4))-mn0;
+                v2 = d0*float(((q4>>16u)&0xFu)|(((qh4>>(16u+sh0))&1u)<<4))-mn0;
+                v3 = d0*float(((q4>>24u)&0xFu)|(((qh4>>(24u+sh0))&1u)<<4))-mn0;
+                v4 = d1*float(((q4>> 4u)&0xFu)|(((qh4>>( 0u+sh1))&1u)<<4))-mn1;
+                v5 = d1*float(((q4>>12u)&0xFu)|(((qh4>>( 8u+sh1))&1u)<<4))-mn1;
+                v6 = d1*float(((q4>>20u)&0xFu)|(((qh4>>(16u+sh1))&1u)<<4))-mn1;
+                v7 = d1*float(((q4>>28u)&0xFu)|(((qh4>>(24u+sh1))&1u)<<4))-mn1;
+            } else if (fmt == 7u) {
+                uint n_sb  = K >> 8;
+                uint sbi   = tid_x >> 5;
+                uint ln    = tid_x & 31u;
+                uint blk   = ln >> 4;
+                uint qpair = (ln >> 3) & 1u;
+                uint sub   = ln & 7u;
+                uint is    = sub >> 2;
+                uint qh_sh = qpair * 2u;
+                const device uint32_t* sb = buf0 + (size_t(row) * n_sb + sbi) * 52u;
+                float dv = float(((const device half*)buf1)[size_t(row) * n_sb + sbi]);
+                uint32_t ql4 = sb[ln];
+                uint32_t qh4 = sb[32u + blk*8u + sub];
+                const device int8_t* sc_ptr = (const device int8_t*)(sb + 48u);
+                float d_lo = dv * float(sc_ptr[blk*8u + qpair*2u + is]);
+                float d_hi = dv * float(sc_ptr[blk*8u + qpair*2u + 4u + is]);
+                uint32_t qh_lo_b = qh4 >> qh_sh;
+                uint32_t qh_hi_b = qh4 >> (qh_sh + 4u);
+                ol = sbi*256u + blk*128u + qpair*32u + sub*4u; oh = ol + 64u;
+                v0 = d_lo*(float(((ql4>> 0u)&0xFu)|(((qh_lo_b>> 0u)&3u)<<4))-32.0f);
+                v1 = d_lo*(float(((ql4>> 8u)&0xFu)|(((qh_lo_b>> 8u)&3u)<<4))-32.0f);
+                v2 = d_lo*(float(((ql4>>16u)&0xFu)|(((qh_lo_b>>16u)&3u)<<4))-32.0f);
+                v3 = d_lo*(float(((ql4>>24u)&0xFu)|(((qh_lo_b>>24u)&3u)<<4))-32.0f);
+                v4 = d_hi*(float(((ql4>> 4u)&0xFu)|(((qh_hi_b>> 0u)&3u)<<4))-32.0f);
+                v5 = d_hi*(float(((ql4>>12u)&0xFu)|(((qh_hi_b>> 8u)&3u)<<4))-32.0f);
+                v6 = d_hi*(float(((ql4>>20u)&0xFu)|(((qh_hi_b>>16u)&3u)<<4))-32.0f);
+                v7 = d_hi*(float(((ql4>>28u)&0xFu)|(((qh_hi_b>>24u)&3u)<<4))-32.0f);
+            } else {
+                uint n_sb = K >> 8;
+                uint sbi  = tid_x >> 5;
+                uint ln   = tid_x & 31u;
+                uint ib   = ln >> 2;
+                uint sub  = ln & 3u;
+                const device uint32_t* sb = buf0 + (size_t(row) * n_sb + sbi) * 34u;
+                uint32_t hdr0 = sb[0], sl = sb[1];
+                float d_val = float(as_type<half>(ushort(hdr0 & 0xFFFFu)));
+                uint sh = hdr0 >> 16;
+                uint ls = ((sl >> (4u * ib)) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
+                float dl = d_val * float(int(ls) - 32);
+                uint32_t q4 = sb[2u + ln];
+                ol = sbi*256u + ib*32u + sub*4u; oh = ol + 16u;
+                v0 = dl*float(kvalues_iq4nl[(q4>> 0u)&0xFu]); v1 = dl*float(kvalues_iq4nl[(q4>> 8u)&0xFu]);
+                v2 = dl*float(kvalues_iq4nl[(q4>>16u)&0xFu]); v3 = dl*float(kvalues_iq4nl[(q4>>24u)&0xFu]);
+                v4 = dl*float(kvalues_iq4nl[(q4>> 4u)&0xFu]); v5 = dl*float(kvalues_iq4nl[(q4>>12u)&0xFu]);
+                v6 = dl*float(kvalues_iq4nl[(q4>>20u)&0xFu]); v7 = dl*float(kvalues_iq4nl[(q4>>28u)&0xFu]);
+            }
+            half4 hlo = half4(half(half(v0)*half(p.scale)), half(half(v1)*half(p.scale)),
+                              half(half(v2)*half(p.scale)), half(half(v3)*half(p.scale)));
+            half4 hhi = half4(half(half(v4)*half(p.scale)), half(half(v5)*half(p.scale)),
+                              half(half(v6)*half(p.scale)), half(half(v7)*half(p.scale)));
+            if (p.scale == 1.0f) {
+                hlo = half4(half(v0), half(v1), half(v2), half(v3));
+                hhi = half4(half(v4), half(v5), half(v6), half(v7));
+            }
+            ((device half4*)x_out)[ol >> 2] = hlo;
+            ((device half4*)x_out)[oh >> 2] = hhi;
+            float4 flo = float4(hlo), fhi = float4(hhi);
+            acc_sq += metal::dot(flo, flo) + metal::dot(fhi, fhi);
+        }
+    }
+
+    if (p.has_norm != 0u) {
+        acc_sq = simd_sum(acc_sq);
+        if (lane == 0u) sg_sums[sg] = acc_sq;
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        float tot = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        float inv = metal::precise::rsqrt(tot / float(K) + p.eps);
+        for (uint c = lid; c < K; c += 256u) {
+            h_out[c] = half(float(x_out[c]) * inv * float(w_norm[c]));
+        }
+    }
+}
+
+// ============================================================================
+// 2. High-Occupancy Split-K=2 & NR0=2 GEMV for 32-elem GGUF (compile-time kFmt/kAux!)
+// ============================================================================
+kernel void llmoo_fd_gemv_32_sk2(
+    const device half*     x       [[buffer(0)]],
+    const device uint32_t* buf0    [[buffer(1)]],
+    const device uint32_t* buf1    [[buffer(2)]],
+    const device uint32_t* buf2    [[buffer(3)]],
+    const device half*     bias    [[buffer(4)]],
+    const device half*     x_res   [[buffer(5)]],
+    const device half*     w_post  [[buffer(6)]],
+    device half*           y       [[buffer(7)]],
+    device float4*         part_sq [[buffer(8)]],
+    constant FdGemvParams& p       [[buffer(9)]],
+    uint tg_id                     [[threadgroup_position_in_grid]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]])
+{
+    const bool has_bias = ((kAux & 1u) != 0u);
+    const uint sq_mode  = (kAux >> 1);
+    uint pair   = sg >> 1;
+    uint k_half = sg & 1u;
+    uint r0     = tg_id * 8u + pair * 2u;
+    uint r1     = r0 + 1u;
+    bool valid0 = (r0 < p.N);
+    bool valid1 = (r1 < p.N);
+    uint r1_c   = metal::min(r1, p.N - 1u);
+
+    uint n_blk  = p.K >> 5;
+    uint mid    = n_blk >> 1;
+    uint b_beg  = (k_half == 0u) ? 0u : mid;
+    uint b_end  = (k_half == 0u) ? mid : n_blk;
+    uint blk_in = lane >> 2;
+    uint sub    = lane & 3u;
+
+    const device half4* xv4 = (const device half4*)x;
+    float a0 = 0.0f, a1 = 0.0f;
+
+    if (valid0) {
+        if (kFmt == 0u) {
+            const device char4* q0 = (const device char4*)buf0 + size_t(r0) * (p.K >> 2);
+            const device char4* q1 = (const device char4*)buf0 + size_t(r1_c) * (p.K >> 2);
+            const device half*  d0 = (const device half*)buf1  + size_t(r0) * n_blk;
+            const device half*  d1 = (const device half*)buf1  + size_t(r1_c) * n_blk;
+            for (uint b0 = b_beg; b0 < b_end; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                if (blk < b_end) {
+                    uint xi = blk * 8u + sub * 2u;
+                    float4 x0 = float4(xv4[xi]), x1 = float4(xv4[xi + 1u]);
+                    a0 += gguf_dot_q8_0(q0, d0, x0, x1, blk, sub);
+                    a1 += gguf_dot_q8_0(q1, d1, x0, x1, blk, sub);
+                }
+            }
+        } else if (kFmt == 1u) {
+            size_t rw = size_t(p.K >> 6) * 11u;
+            const device uint32_t* w0 = buf0 + size_t(r0) * rw;
+            const device uint32_t* w1 = buf0 + size_t(r1_c) * rw;
+            for (uint b0 = b_beg; b0 < b_end; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                if (blk < b_end) {
+                    float4 xl = float4(xv4[blk * 8u + sub]);
+                    float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                    float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                    a0 += gguf_dot_q5_0(w0, xl, xh, xs, blk, sub);
+                    a1 += gguf_dot_q5_0(w1, xl, xh, xs, blk, sub);
+                }
+            }
+        } else if (kFmt == 2u) {
+            const device uint32_t* q0 = buf0 + size_t(r0) * (p.K >> 3);
+            const device uint32_t* q1 = buf0 + size_t(r1_c) * (p.K >> 3);
+            const device uint32_t* h0 = buf1 + size_t(r0) * n_blk;
+            const device uint32_t* h1 = buf1 + size_t(r1_c) * n_blk;
+            const device half2*    m0 = (const device half2*)buf2 + size_t(r0) * n_blk;
+            const device half2*    m1 = (const device half2*)buf2 + size_t(r1_c) * n_blk;
+            for (uint b0 = b_beg; b0 < b_end; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                if (blk < b_end) {
+                    float4 xl = float4(xv4[blk * 8u + sub]);
+                    float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                    float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                    a0 += gguf_dot_q5_1(q0, h0, m0, xl, xh, xs, blk, sub);
+                    a1 += gguf_dot_q5_1(q1, h1, m1, xl, xh, xs, blk, sub);
+                }
+            }
+        } else if (kFmt == 3u) {
+            const device uint32_t* q0 = buf0 + size_t(r0) * (p.K >> 3);
+            const device uint32_t* q1 = buf0 + size_t(r1_c) * (p.K >> 3);
+            const device half*     d0 = (const device half*)buf1 + size_t(r0) * n_blk;
+            const device half*     d1 = (const device half*)buf1 + size_t(r1_c) * n_blk;
+            for (uint b0 = b_beg; b0 < b_end; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                if (blk < b_end) {
+                    float4 xl = float4(xv4[blk * 8u + sub]);
+                    float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                    float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                    a0 += gguf_dot_q4_0(q0, d0, xl, xh, xs, blk, sub);
+                    a1 += gguf_dot_q4_0(q1, d1, xl, xh, xs, blk, sub);
+                }
+            }
+        } else {
+            const device uint32_t* q0 = buf0 + size_t(r0) * (p.K >> 3);
+            const device uint32_t* q1 = buf0 + size_t(r1_c) * (p.K >> 3);
+            const device half2*    m0 = (const device half2*)buf1 + size_t(r0) * n_blk;
+            const device half2*    m1 = (const device half2*)buf1 + size_t(r1_c) * n_blk;
+            for (uint b0 = b_beg; b0 < b_end; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                if (blk < b_end) {
+                    float4 xl = float4(xv4[blk * 8u + sub]);
+                    float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                    float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                    a0 += gguf_dot_q4_1(q0, m0, xl, xh, xs, blk, sub);
+                    a1 += gguf_dot_q4_1(q1, m1, xl, xh, xs, blk, sub);
+                }
+            }
+        }
+    }
+
+    float s0 = simd_sum(a0);
+    float s1 = simd_sum(a1);
+    threadgroup float2 tg_part[8];
+    threadgroup float4 tg_sq[4];
+    if (lane == 0u) tg_part[sg] = float2(s0, s1);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_half == 0u && lane == 0u) {
+        float4 sq_p = float4(0.0f);
+        float2 tot  = tg_part[sg] + tg_part[sg + 1u];
+        if (valid0) {
+            half bv0 = half(has_bias ? (tot.x + float(bias[r0])) : tot.x);
+            half ov0 = (sq_mode == 1u) ? half(float(x_res[r0]) + float(bv0)) : bv0;
+            y[r0] = ov0;
+            if (sq_mode == 1u) {
+                float f0 = float(ov0);
+                sq_p.x += f0 * f0;
+            } else if (sq_mode == 2u) {
+                float brf = float(ov0), xrf = float(x_res[r0]), bwf = brf * float(w_post[r0]);
+                sq_p += float4(brf * brf, xrf * xrf, xrf * bwf, bwf * bwf);
+            }
+        }
+        if (valid1) {
+            half bv1 = half(has_bias ? (tot.y + float(bias[r1])) : tot.y);
+            half ov1 = (sq_mode == 1u) ? half(float(x_res[r1]) + float(bv1)) : bv1;
+            y[r1] = ov1;
+            if (sq_mode == 1u) {
+                float f1 = float(ov1);
+                sq_p.x += f1 * f1;
+            } else if (sq_mode == 2u) {
+                float brf = float(ov1), xrf = float(x_res[r1]), bwf = brf * float(w_post[r1]);
+                sq_p += float4(brf * brf, xrf * xrf, xrf * bwf, bwf * bwf);
+            }
+        }
+        if (sq_mode != 0u) tg_sq[pair] = sq_p;
+    }
+    if (sq_mode != 0u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u && lane == 0u) {
+            part_sq[tg_id] = (tg_sq[0] + tg_sq[1]) + (tg_sq[2] + tg_sq[3]);
+        }
+    }
+}
+
+kernel void llmoo_fd_gemv_32_nr2(
+    const device half*     x       [[buffer(0)]],
+    const device uint32_t* buf0    [[buffer(1)]],
+    const device uint32_t* buf1    [[buffer(2)]],
+    const device uint32_t* buf2    [[buffer(3)]],
+    const device half*     bias    [[buffer(4)]],
+    const device half*     x_res   [[buffer(5)]],
+    const device half*     w_post  [[buffer(6)]],
+    device half*           y       [[buffer(7)]],
+    device float4*         part_sq [[buffer(8)]],
+    constant FdGemvParams& p       [[buffer(9)]],
+    uint tg_id                     [[threadgroup_position_in_grid]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]])
+{
+    const bool has_bias = ((kAux & 1u) != 0u);
+    const uint sq_mode  = (kAux >> 1);
+    uint out_row = (tg_id * 2u + sg) * 2u;
+    bool valid0  = (out_row < p.N);
+    bool valid1  = (out_row + 1u < p.N);
+    uint r0 = valid0 ? out_row : (p.N - 1u);
+    uint r1 = metal::min(out_row + 1u, p.N - 1u);
+
+    uint n_blk       = p.K >> 5;
+    uint aligned_blk = n_blk & ~7u;
+    uint blk_in      = lane >> 2;
+    uint sub         = lane & 3u;
+    const device half4* xv4 = (const device half4*)x;
+    float a0 = 0.0f, a1 = 0.0f;
+
+    if (valid0) {
+        if (kFmt == 0u) {
+            const device char4* q0 = (const device char4*)buf0 + size_t(r0) * (p.K >> 2);
+            const device char4* q1 = (const device char4*)buf0 + size_t(r1) * (p.K >> 2);
+            const device half*  d0 = (const device half*)buf1  + size_t(r0) * n_blk;
+            const device half*  d1 = (const device half*)buf1  + size_t(r1) * n_blk;
+            for (uint b0 = 0u; b0 < aligned_blk; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                uint xi  = blk * 8u + sub * 2u;
+                float4 x0 = float4(xv4[xi]), x1 = float4(xv4[xi + 1u]);
+                a0 += gguf_dot_q8_0(q0, d0, x0, x1, blk, sub);
+                a1 += gguf_dot_q8_0(q1, d1, x0, x1, blk, sub);
+            }
+            if (aligned_blk + blk_in < n_blk) {
+                uint blk = aligned_blk + blk_in;
+                uint xi  = blk * 8u + sub * 2u;
+                float4 x0 = float4(xv4[xi]), x1 = float4(xv4[xi + 1u]);
+                a0 += gguf_dot_q8_0(q0, d0, x0, x1, blk, sub);
+                a1 += gguf_dot_q8_0(q1, d1, x0, x1, blk, sub);
+            }
+        } else if (kFmt == 1u) {
+            size_t rw = size_t(p.K >> 6) * 11u;
+            const device uint32_t* w0 = buf0 + size_t(r0) * rw;
+            const device uint32_t* w1 = buf0 + size_t(r1) * rw;
+            for (uint b0 = 0u; b0 < aligned_blk; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                float4 xl = float4(xv4[blk * 8u + sub]);
+                float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                a0 += gguf_dot_q5_0(w0, xl, xh, xs, blk, sub);
+                a1 += gguf_dot_q5_0(w1, xl, xh, xs, blk, sub);
+            }
+            if (aligned_blk + blk_in < n_blk) {
+                uint blk = aligned_blk + blk_in;
+                float4 xl = float4(xv4[blk * 8u + sub]);
+                float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                a0 += gguf_dot_q5_0(w0, xl, xh, xs, blk, sub);
+                a1 += gguf_dot_q5_0(w1, xl, xh, xs, blk, sub);
+            }
+        } else if (kFmt == 2u) {
+            const device uint32_t* q0 = buf0 + size_t(r0) * (p.K >> 3);
+            const device uint32_t* q1 = buf0 + size_t(r1) * (p.K >> 3);
+            const device uint32_t* h0 = buf1 + size_t(r0) * n_blk;
+            const device uint32_t* h1 = buf1 + size_t(r1) * n_blk;
+            const device half2*    m0 = (const device half2*)buf2 + size_t(r0) * n_blk;
+            const device half2*    m1 = (const device half2*)buf2 + size_t(r1) * n_blk;
+            for (uint b0 = 0u; b0 < n_blk; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                if (blk < n_blk) {
+                    float4 xl = float4(xv4[blk * 8u + sub]);
+                    float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                    float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                    a0 += gguf_dot_q5_1(q0, h0, m0, xl, xh, xs, blk, sub);
+                    a1 += gguf_dot_q5_1(q1, h1, m1, xl, xh, xs, blk, sub);
+                }
+            }
+        } else if (kFmt == 3u) {
+            const device uint32_t* q0 = buf0 + size_t(r0) * (p.K >> 3);
+            const device uint32_t* q1 = buf0 + size_t(r1) * (p.K >> 3);
+            const device half*     d0 = (const device half*)buf1 + size_t(r0) * n_blk;
+            const device half*     d1 = (const device half*)buf1 + size_t(r1) * n_blk;
+            for (uint b0 = 0u; b0 < n_blk; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                if (blk < n_blk) {
+                    float4 xl = float4(xv4[blk * 8u + sub]);
+                    float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                    float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                    a0 += gguf_dot_q4_0(q0, d0, xl, xh, xs, blk, sub);
+                    a1 += gguf_dot_q4_0(q1, d1, xl, xh, xs, blk, sub);
+                }
+            }
+        } else {
+            const device uint32_t* q0 = buf0 + size_t(r0) * (p.K >> 3);
+            const device uint32_t* q1 = buf0 + size_t(r1) * (p.K >> 3);
+            const device half2*    m0 = (const device half2*)buf1 + size_t(r0) * n_blk;
+            const device half2*    m1 = (const device half2*)buf1 + size_t(r1) * n_blk;
+            for (uint b0 = 0u; b0 < n_blk; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                if (blk < n_blk) {
+                    float4 xl = float4(xv4[blk * 8u + sub]);
+                    float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                    float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                    a0 += gguf_dot_q4_1(q0, m0, xl, xh, xs, blk, sub);
+                    a1 += gguf_dot_q4_1(q1, m1, xl, xh, xs, blk, sub);
+                }
+            }
+        }
+    }
+    float t0 = simd_sum(a0), t1 = simd_sum(a1);
+    threadgroup float4 tg_sq[2];
+    if (lane == 0u) {
+        float4 sq_sg = float4(0.0f);
+        if (valid0) {
+            half bv0 = half(has_bias ? (t0 + float(bias[r0])) : t0);
+            half ov0 = (sq_mode == 1u) ? half(float(x_res[r0]) + float(bv0)) : bv0;
+            y[r0] = ov0;
+            if (sq_mode == 1u) {
+                float f0 = float(ov0);
+                sq_sg.x += f0 * f0;
+            } else if (sq_mode == 2u) {
+                float brf = float(ov0), xrf = float(x_res[r0]), bwf = brf * float(w_post[r0]);
+                sq_sg += float4(brf * brf, xrf * xrf, xrf * bwf, bwf * bwf);
+            }
+        }
+        if (valid1) {
+            uint r1_w = out_row + 1u;
+            half bv1 = half(has_bias ? (t1 + float(bias[r1_w])) : t1);
+            half ov1 = (sq_mode == 1u) ? half(float(x_res[r1_w]) + float(bv1)) : bv1;
+            y[r1_w] = ov1;
+            if (sq_mode == 1u) {
+                float f1 = float(ov1);
+                sq_sg.x += f1 * f1;
+            } else if (sq_mode == 2u) {
+                float brf = float(ov1), xrf = float(x_res[r1_w]), bwf = brf * float(w_post[r1_w]);
+                sq_sg += float4(brf * brf, xrf * xrf, xrf * bwf, bwf * bwf);
+            }
+        }
+        if (sq_mode != 0u) tg_sq[sg] = sq_sg;
+    }
+    if (sq_mode != 0u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u && lane == 0u) part_sq[tg_id] = tg_sq[0] + tg_sq[1];
+    }
+}
+
+// ============================================================================
+// 3. Large-N 4-Row/SG GEMV for 32-elem GGUF (2 SGs/TG = 8 rows/TG -> 576+ GB/s!)
+// ============================================================================
+kernel void llmoo_fd_gemv_32_nr4(
+    const device half*     x    [[buffer(0)]],
+    const device uint32_t* buf0 [[buffer(1)]],
+    const device uint32_t* buf1 [[buffer(2)]],
+    const device uint32_t* buf2 [[buffer(3)]],
+    const device half*     bias [[buffer(4)]],
+    device half*           y    [[buffer(5)]],
+    constant FdGemvParams& p    [[buffer(6)]],
+    uint tg_id                  [[threadgroup_position_in_grid]],
+    uint sg                     [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]])
+{
+    uint out_row = (tg_id * 2u + sg) * 4u;
+    if (out_row >= p.N) return;
+    uint r0 = out_row;
+    uint r1 = metal::min(out_row + 1u, p.N - 1u);
+    uint r2 = metal::min(out_row + 2u, p.N - 1u);
+    uint r3 = metal::min(out_row + 3u, p.N - 1u);
+
+    uint n_blk       = p.K >> 5;
+    uint aligned_blk = n_blk & ~7u;
+    uint blk_in      = lane >> 2;
+    uint sub         = lane & 3u;
+    const device half4* xv4 = (const device half4*)x;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    if (kFmt == 0u) {
+        const device char4* q0 = (const device char4*)buf0 + size_t(r0) * (p.K >> 2);
+        const device char4* q1 = (const device char4*)buf0 + size_t(r1) * (p.K >> 2);
+        const device char4* q2 = (const device char4*)buf0 + size_t(r2) * (p.K >> 2);
+        const device char4* q3 = (const device char4*)buf0 + size_t(r3) * (p.K >> 2);
+        const device half*  d0 = (const device half*)buf1  + size_t(r0) * n_blk;
+        const device half*  d1 = (const device half*)buf1  + size_t(r1) * n_blk;
+        const device half*  d2 = (const device half*)buf1  + size_t(r2) * n_blk;
+        const device half*  d3 = (const device half*)buf1  + size_t(r3) * n_blk;
+        for (uint b0 = 0u; b0 < aligned_blk; b0 += 8u) {
+            uint blk = b0 + blk_in;
+            uint xi  = blk * 8u + sub * 2u;
+            float4 x0 = float4(xv4[xi]), x1 = float4(xv4[xi + 1u]);
+            a0 += gguf_dot_q8_0(q0, d0, x0, x1, blk, sub);
+            a1 += gguf_dot_q8_0(q1, d1, x0, x1, blk, sub);
+            a2 += gguf_dot_q8_0(q2, d2, x0, x1, blk, sub);
+            a3 += gguf_dot_q8_0(q3, d3, x0, x1, blk, sub);
+        }
+        if (aligned_blk + blk_in < n_blk) {
+            uint blk = aligned_blk + blk_in;
+            uint xi  = blk * 8u + sub * 2u;
+            float4 x0 = float4(xv4[xi]), x1 = float4(xv4[xi + 1u]);
+            a0 += gguf_dot_q8_0(q0, d0, x0, x1, blk, sub);
+            a1 += gguf_dot_q8_0(q1, d1, x0, x1, blk, sub);
+            a2 += gguf_dot_q8_0(q2, d2, x0, x1, blk, sub);
+            a3 += gguf_dot_q8_0(q3, d3, x0, x1, blk, sub);
+        }
+    } else if (kFmt == 1u) {
+        size_t rw = size_t(p.K >> 6) * 11u;
+        const device uint32_t* w0 = buf0 + size_t(r0) * rw;
+        const device uint32_t* w1 = buf0 + size_t(r1) * rw;
+        const device uint32_t* w2 = buf0 + size_t(r2) * rw;
+        const device uint32_t* w3 = buf0 + size_t(r3) * rw;
+        for (uint b0 = 0u; b0 < n_blk; b0 += 8u) {
+            uint blk = b0 + blk_in;
+            if (blk < n_blk) {
+                float4 xl = float4(xv4[blk * 8u + sub]);
+                float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                a0 += gguf_dot_q5_0(w0, xl, xh, xs, blk, sub);
+                a1 += gguf_dot_q5_0(w1, xl, xh, xs, blk, sub);
+                a2 += gguf_dot_q5_0(w2, xl, xh, xs, blk, sub);
+                a3 += gguf_dot_q5_0(w3, xl, xh, xs, blk, sub);
+            }
+        }
+    } else if (kFmt == 2u) {
+        const device uint32_t* q0 = buf0 + size_t(r0) * (p.K >> 3);
+        const device uint32_t* q1 = buf0 + size_t(r1) * (p.K >> 3);
+        const device uint32_t* q2 = buf0 + size_t(r2) * (p.K >> 3);
+        const device uint32_t* q3 = buf0 + size_t(r3) * (p.K >> 3);
+        const device uint32_t* h0 = buf1 + size_t(r0) * n_blk;
+        const device uint32_t* h1 = buf1 + size_t(r1) * n_blk;
+        const device uint32_t* h2 = buf1 + size_t(r2) * n_blk;
+        const device uint32_t* h3 = buf1 + size_t(r3) * n_blk;
+        const device half2*    m0 = (const device half2*)buf2 + size_t(r0) * n_blk;
+        const device half2*    m1 = (const device half2*)buf2 + size_t(r1) * n_blk;
+        const device half2*    m2 = (const device half2*)buf2 + size_t(r2) * n_blk;
+        const device half2*    m3 = (const device half2*)buf2 + size_t(r3) * n_blk;
+        for (uint b0 = 0u; b0 < n_blk; b0 += 8u) {
+            uint blk = b0 + blk_in;
+            if (blk < n_blk) {
+                float4 xl = float4(xv4[blk * 8u + sub]);
+                float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                a0 += gguf_dot_q5_1(q0, h0, m0, xl, xh, xs, blk, sub);
+                a1 += gguf_dot_q5_1(q1, h1, m1, xl, xh, xs, blk, sub);
+                a2 += gguf_dot_q5_1(q2, h2, m2, xl, xh, xs, blk, sub);
+                a3 += gguf_dot_q5_1(q3, h3, m3, xl, xh, xs, blk, sub);
+            }
+        }
+    } else if (kFmt == 3u) {
+        const device uint32_t* q0 = buf0 + size_t(r0) * (p.K >> 3);
+        const device uint32_t* q1 = buf0 + size_t(r1) * (p.K >> 3);
+        const device uint32_t* q2 = buf0 + size_t(r2) * (p.K >> 3);
+        const device uint32_t* q3 = buf0 + size_t(r3) * (p.K >> 3);
+        const device half*     d0 = (const device half*)buf1 + size_t(r0) * n_blk;
+        const device half*     d1 = (const device half*)buf1 + size_t(r1) * n_blk;
+        const device half*     d2 = (const device half*)buf1 + size_t(r2) * n_blk;
+        const device half*     d3 = (const device half*)buf1 + size_t(r3) * n_blk;
+        for (uint b0 = 0u; b0 < n_blk; b0 += 8u) {
+            uint blk = b0 + blk_in;
+            if (blk < n_blk) {
+                float4 xl = float4(xv4[blk * 8u + sub]);
+                float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                a0 += gguf_dot_q4_0(q0, d0, xl, xh, xs, blk, sub);
+                a1 += gguf_dot_q4_0(q1, d1, xl, xh, xs, blk, sub);
+                a2 += gguf_dot_q4_0(q2, d2, xl, xh, xs, blk, sub);
+                a3 += gguf_dot_q4_0(q3, d3, xl, xh, xs, blk, sub);
+            }
+        }
+    } else {
+        const device uint32_t* q0 = buf0 + size_t(r0) * (p.K >> 3);
+        const device uint32_t* q1 = buf0 + size_t(r1) * (p.K >> 3);
+        const device uint32_t* q2 = buf0 + size_t(r2) * (p.K >> 3);
+        const device uint32_t* q3 = buf0 + size_t(r3) * (p.K >> 3);
+        const device half2*    m0 = (const device half2*)buf1 + size_t(r0) * n_blk;
+        const device half2*    m1 = (const device half2*)buf1 + size_t(r1) * n_blk;
+        const device half2*    m2 = (const device half2*)buf1 + size_t(r2) * n_blk;
+        const device half2*    m3 = (const device half2*)buf1 + size_t(r3) * n_blk;
+        for (uint b0 = 0u; b0 < n_blk; b0 += 8u) {
+            uint blk = b0 + blk_in;
+            if (blk < n_blk) {
+                float4 xl = float4(xv4[blk * 8u + sub]);
+                float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                a0 += gguf_dot_q4_1(q0, m0, xl, xh, xs, blk, sub);
+                a1 += gguf_dot_q4_1(q1, m1, xl, xh, xs, blk, sub);
+                a2 += gguf_dot_q4_1(q2, m2, xl, xh, xs, blk, sub);
+                a3 += gguf_dot_q4_1(q3, m3, xl, xh, xs, blk, sub);
+            }
+        }
+    }
+
+    float t0 = simd_sum(a0), t1 = simd_sum(a1), t2 = simd_sum(a2), t3 = simd_sum(a3);
+    if (lane == 0u) {
+        y[r0] = half((kAux != 0u) ? (t0 + float(bias[r0])) : t0);
+        if (out_row + 1u < p.N) y[out_row + 1u] = half((kAux != 0u) ? (t1 + float(bias[out_row + 1u])) : t1);
+        if (out_row + 2u < p.N) y[out_row + 2u] = half((kAux != 0u) ? (t2 + float(bias[out_row + 2u])) : t2);
+        if (out_row + 3u < p.N) y[out_row + 3u] = half((kAux != 0u) ? (t3 + float(bias[out_row + 3u])) : t3);
+    }
+}
+
+// ============================================================================
+// 4. High-Occupancy Split-K=2 & NR0=2 GEMV for 256-elem GGUF (compile-time kFmt!)
+// ============================================================================
+kernel void llmoo_fd_gemv_256_sk2(
+    const device half*     x       [[buffer(0)]],
+    const device uint32_t* buf0    [[buffer(1)]],
+    const device uint32_t* buf1    [[buffer(2)]],
+    const device half*     bias    [[buffer(3)]],
+    const device half*     x_res   [[buffer(4)]],
+    const device half*     w_post  [[buffer(5)]],
+    device half*           y       [[buffer(6)]],
+    device float4*         part_sq [[buffer(7)]],
+    constant FdGemvParams& p       [[buffer(8)]],
+    uint tg_id                     [[threadgroup_position_in_grid]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]])
+{
+    const bool has_bias = ((kAux & 1u) != 0u);
+    const uint sq_mode  = (kAux >> 1);
+    uint pair   = sg >> 1;
+    uint k_half = sg & 1u;
+    uint r0     = tg_id * 8u + pair * 2u;
+    uint r1     = r0 + 1u;
+    bool valid0 = (r0 < p.N);
+    bool valid1 = (r1 < p.N);
+    uint r1_c   = metal::min(r1, p.N - 1u);
+
+    uint n_sb   = p.K >> 8;
+    uint sb_u32 = (kFmt == 5u) ? 36u : ((kFmt == 6u) ? 44u : ((kFmt == 7u) ? 52u : 34u));
+    uint x_lo_v4, x_hi_v4;
+    if (kFmt == 5u || kFmt == 6u) {
+        uint g = lane >> 3, sub = lane & 7u;
+        x_lo_v4 = (2u * g) * 8u + sub; x_hi_v4 = x_lo_v4 + 8u;
+    } else if (kFmt == 7u) {
+        uint blk = lane >> 4, qpair = (lane >> 3) & 1u, sub = lane & 7u;
+        x_lo_v4 = blk * 32u + qpair * 8u + sub; x_hi_v4 = x_lo_v4 + 16u;
+    } else {
+        uint ib = lane >> 2, sub = lane & 3u;
+        x_lo_v4 = ib * 8u + sub; x_hi_v4 = x_lo_v4 + 4u;
+    }
+
+    const device half4* xv4 = (const device half4*)x;
+    float a0 = 0.0f, a1 = 0.0f;
+    if (valid0) {
+        uint mid   = n_sb >> 1;
+        uint b_beg = (k_half == 0u) ? 0u : mid;
+        uint b_end = (k_half == 0u) ? mid : n_sb;
+        const device uint32_t* w0 = buf0 + size_t(r0) * n_sb * sb_u32;
+        const device uint32_t* w1 = buf0 + size_t(r1_c) * n_sb * sb_u32;
+        const device half*     d0 = (const device half*)buf1 + size_t(r0) * n_sb;
+        const device half*     d1 = (const device half*)buf1 + size_t(r1_c) * n_sb;
+        for (uint sbi = b_beg; sbi < b_end; ++sbi) {
+            float4 xl = float4(xv4[sbi * 64u + x_lo_v4]);
+            float4 xh = float4(xv4[sbi * 64u + x_hi_v4]);
+            float xl_s = xl.x + xl.y + xl.z + xl.w;
+            float xh_s = xh.x + xh.y + xh.z + xh.w;
+            if (kFmt == 5u) {
+                a0 += gguf_dot_q4_k(w0 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
+                a1 += gguf_dot_q4_k(w1 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
+            } else if (kFmt == 6u) {
+                a0 += gguf_dot_q5_k(w0 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                a1 += gguf_dot_q5_k(w1 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+            } else if (kFmt == 7u) {
+                a0 += gguf_dot_q6_k(w0 + sbi * 52u, d0[sbi], xl, xh, xl_s, xh_s, lane);
+                a1 += gguf_dot_q6_k(w1 + sbi * 52u, d1[sbi], xl, xh, xl_s, xh_s, lane);
+            } else {
+                a0 += gguf_dot_iq4_xs(w0 + sbi * 34u, xl, xh, lane);
+                a1 += gguf_dot_iq4_xs(w1 + sbi * 34u, xl, xh, lane);
+            }
+        }
+    }
+
+    float s0 = simd_sum(a0);
+    float s1 = simd_sum(a1);
+    threadgroup float2 tg_part[8];
+    threadgroup float4 tg_sq[4];
+    if (lane == 0u) tg_part[sg] = float2(s0, s1);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_half == 0u && lane == 0u) {
+        float4 sq_p = float4(0.0f);
+        float2 tot  = tg_part[sg] + tg_part[sg + 1u];
+        if (valid0) {
+            half bv0 = half(has_bias ? (tot.x + float(bias[r0])) : tot.x);
+            half ov0 = (sq_mode == 1u) ? half(float(x_res[r0]) + float(bv0)) : bv0;
+            y[r0] = ov0;
+            if (sq_mode == 1u) {
+                float f0 = float(ov0);
+                sq_p.x += f0 * f0;
+            } else if (sq_mode == 2u) {
+                float brf = float(ov0), xrf = float(x_res[r0]), bwf = brf * float(w_post[r0]);
+                sq_p += float4(brf * brf, xrf * xrf, xrf * bwf, bwf * bwf);
+            }
+        }
+        if (valid1) {
+            half bv1 = half(has_bias ? (tot.y + float(bias[r1])) : tot.y);
+            half ov1 = (sq_mode == 1u) ? half(float(x_res[r1]) + float(bv1)) : bv1;
+            y[r1] = ov1;
+            if (sq_mode == 1u) {
+                float f1 = float(ov1);
+                sq_p.x += f1 * f1;
+            } else if (sq_mode == 2u) {
+                float brf = float(ov1), xrf = float(x_res[r1]), bwf = brf * float(w_post[r1]);
+                sq_p += float4(brf * brf, xrf * xrf, xrf * bwf, bwf * bwf);
+            }
+        }
+        if (sq_mode != 0u) tg_sq[pair] = sq_p;
+    }
+    if (sq_mode != 0u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u && lane == 0u) {
+            part_sq[tg_id] = (tg_sq[0] + tg_sq[1]) + (tg_sq[2] + tg_sq[3]);
+        }
+    }
+}
+
+kernel void llmoo_fd_gemv_256_nr2(
+    const device half*     x       [[buffer(0)]],
+    const device uint32_t* buf0    [[buffer(1)]],
+    const device uint32_t* buf1    [[buffer(2)]],
+    const device half*     bias    [[buffer(3)]],
+    const device half*     x_res   [[buffer(4)]],
+    const device half*     w_post  [[buffer(5)]],
+    device half*           y       [[buffer(6)]],
+    device float4*         part_sq [[buffer(7)]],
+    constant FdGemvParams& p       [[buffer(8)]],
+    uint tg_id                     [[threadgroup_position_in_grid]],
+    uint sg                        [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]])
+{
+    const bool has_bias = ((kAux & 1u) != 0u);
+    const uint sq_mode  = (kAux >> 1);
+    uint out_row = (tg_id * 2u + sg) * 2u;
+    bool valid0  = (out_row < p.N);
+    bool valid1  = (out_row + 1u < p.N);
+    uint r0 = valid0 ? out_row : (p.N - 1u);
+    uint r1 = metal::min(out_row + 1u, p.N - 1u);
+
+    uint n_sb   = p.K >> 8;
+    uint sb_u32 = (kFmt == 5u) ? 36u : ((kFmt == 6u) ? 44u : ((kFmt == 7u) ? 52u : 34u));
+    uint x_lo_v4, x_hi_v4;
+    if (kFmt == 5u || kFmt == 6u) {
+        uint g = lane >> 3, sub = lane & 7u;
+        x_lo_v4 = (2u * g) * 8u + sub; x_hi_v4 = x_lo_v4 + 8u;
+    } else if (kFmt == 7u) {
+        uint blk = lane >> 4, qpair = (lane >> 3) & 1u, sub = lane & 7u;
+        x_lo_v4 = blk * 32u + qpair * 8u + sub; x_hi_v4 = x_lo_v4 + 16u;
+    } else {
+        uint ib = lane >> 2, sub = lane & 3u;
+        x_lo_v4 = ib * 8u + sub; x_hi_v4 = x_lo_v4 + 4u;
+    }
+
+    const device half4* xv4 = (const device half4*)x;
+    float a0 = 0.0f, a1 = 0.0f;
+    if (valid0) {
+        const device uint32_t* w0 = buf0 + size_t(r0) * n_sb * sb_u32;
+        const device uint32_t* w1 = buf0 + size_t(r1) * n_sb * sb_u32;
+        const device half*     d0 = (const device half*)buf1 + size_t(r0) * n_sb;
+        const device half*     d1 = (const device half*)buf1 + size_t(r1) * n_sb;
+        for (uint sbi = 0u; sbi < n_sb; ++sbi) {
+            float4 xl = float4(xv4[sbi * 64u + x_lo_v4]);
+            float4 xh = float4(xv4[sbi * 64u + x_hi_v4]);
+            float xl_s = xl.x + xl.y + xl.z + xl.w;
+            float xh_s = xh.x + xh.y + xh.z + xh.w;
+            if (kFmt == 5u) {
+                a0 += gguf_dot_q4_k(w0 + sbi*36u, xl, xh, xl_s, xh_s, lane);
+                a1 += gguf_dot_q4_k(w1 + sbi*36u, xl, xh, xl_s, xh_s, lane);
+            } else if (kFmt == 6u) {
+                a0 += gguf_dot_q5_k(w0 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+                a1 += gguf_dot_q5_k(w1 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+            } else if (kFmt == 7u) {
+                a0 += gguf_dot_q6_k(w0 + sbi*52u, d0[sbi], xl, xh, xl_s, xh_s, lane);
+                a1 += gguf_dot_q6_k(w1 + sbi*52u, d1[sbi], xl, xh, xl_s, xh_s, lane);
+            } else {
+                a0 += gguf_dot_iq4_xs(w0 + sbi*34u, xl, xh, lane);
+                a1 += gguf_dot_iq4_xs(w1 + sbi*34u, xl, xh, lane);
+            }
+        }
+    }
+    float t0 = simd_sum(a0), t1 = simd_sum(a1);
+    threadgroup float4 tg_sq[2];
+    if (lane == 0u) {
+        float4 sq_sg = float4(0.0f);
+        if (valid0) {
+            half bv0 = half(has_bias ? (t0 + float(bias[r0])) : t0);
+            half ov0 = (sq_mode == 1u) ? half(float(x_res[r0]) + float(bv0)) : bv0;
+            y[r0] = ov0;
+            if (sq_mode == 1u) {
+                float f0 = float(ov0);
+                sq_sg.x += f0 * f0;
+            } else if (sq_mode == 2u) {
+                float brf = float(ov0), xrf = float(x_res[r0]), bwf = brf * float(w_post[r0]);
+                sq_sg += float4(brf * brf, xrf * xrf, xrf * bwf, bwf * bwf);
+            }
+        }
+        if (valid1) {
+            uint r1_w = out_row + 1u;
+            half bv1 = half(has_bias ? (t1 + float(bias[r1_w])) : t1);
+            half ov1 = (sq_mode == 1u) ? half(float(x_res[r1_w]) + float(bv1)) : bv1;
+            y[r1_w] = ov1;
+            if (sq_mode == 1u) {
+                float f1 = float(ov1);
+                sq_sg.x += f1 * f1;
+            } else if (sq_mode == 2u) {
+                float brf = float(ov1), xrf = float(x_res[r1_w]), bwf = brf * float(w_post[r1_w]);
+                sq_sg += float4(brf * brf, xrf * xrf, xrf * bwf, bwf * bwf);
+            }
+        }
+        if (sq_mode != 0u) tg_sq[sg] = sq_sg;
+    }
+    if (sq_mode != 0u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u && lane == 0u) part_sq[tg_id] = tg_sq[0] + tg_sq[1];
+    }
+}
+
+// ============================================================================
+// 5. Large-N 4-Row/SG GEMV for 256-elem GGUF (2 SGs/TG = 8 rows/TG)
+// ============================================================================
+kernel void llmoo_fd_gemv_256_nr4(
+    const device half*     x    [[buffer(0)]],
+    const device uint32_t* buf0 [[buffer(1)]],
+    const device uint32_t* buf1 [[buffer(2)]],
+    const device half*     bias [[buffer(3)]],
+    device half*           y    [[buffer(4)]],
+    constant FdGemvParams& p    [[buffer(5)]],
+    uint tg_id                  [[threadgroup_position_in_grid]],
+    uint sg                     [[simdgroup_index_in_threadgroup]],
+    uint lane                   [[thread_index_in_simdgroup]])
+{
+    uint out_row = (tg_id * 2u + sg) * 4u;
+    if (out_row >= p.N) return;
+    uint r0 = out_row;
+    uint r1 = metal::min(out_row + 1u, p.N - 1u);
+    uint r2 = metal::min(out_row + 2u, p.N - 1u);
+    uint r3 = metal::min(out_row + 3u, p.N - 1u);
+
+    uint n_sb   = p.K >> 8;
+    uint sb_u32 = (kFmt == 5u) ? 36u : ((kFmt == 6u) ? 44u : ((kFmt == 7u) ? 52u : 34u));
+    uint x_lo_v4, x_hi_v4;
+    if (kFmt == 5u || kFmt == 6u) {
+        uint g = lane >> 3, sub = lane & 7u;
+        x_lo_v4 = (2u * g) * 8u + sub; x_hi_v4 = x_lo_v4 + 8u;
+    } else if (kFmt == 7u) {
+        uint blk = lane >> 4, qpair = (lane >> 3) & 1u, sub = lane & 7u;
+        x_lo_v4 = blk * 32u + qpair * 8u + sub; x_hi_v4 = x_lo_v4 + 16u;
+    } else {
+        uint ib = lane >> 2, sub = lane & 3u;
+        x_lo_v4 = ib * 8u + sub; x_hi_v4 = x_lo_v4 + 4u;
+    }
+
+    const device half4*    xv4 = (const device half4*)x;
+    const device uint32_t* w0  = buf0 + size_t(r0) * n_sb * sb_u32;
+    const device uint32_t* w1  = buf0 + size_t(r1) * n_sb * sb_u32;
+    const device uint32_t* w2  = buf0 + size_t(r2) * n_sb * sb_u32;
+    const device uint32_t* w3  = buf0 + size_t(r3) * n_sb * sb_u32;
+    const device half*     d0  = (const device half*)buf1 + size_t(r0) * n_sb;
+    const device half*     d1  = (const device half*)buf1 + size_t(r1) * n_sb;
+    const device half*     d2  = (const device half*)buf1 + size_t(r2) * n_sb;
+    const device half*     d3  = (const device half*)buf1 + size_t(r3) * n_sb;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint sbi = 0u; sbi < n_sb; ++sbi) {
+        float4 xl = float4(xv4[sbi * 64u + x_lo_v4]);
+        float4 xh = float4(xv4[sbi * 64u + x_hi_v4]);
+        float xl_s = xl.x + xl.y + xl.z + xl.w;
+        float xh_s = xh.x + xh.y + xh.z + xh.w;
+        if (kFmt == 5u) {
+            a0 += gguf_dot_q4_k(w0 + sbi*36u, xl, xh, xl_s, xh_s, lane);
+            a1 += gguf_dot_q4_k(w1 + sbi*36u, xl, xh, xl_s, xh_s, lane);
+            a2 += gguf_dot_q4_k(w2 + sbi*36u, xl, xh, xl_s, xh_s, lane);
+            a3 += gguf_dot_q4_k(w3 + sbi*36u, xl, xh, xl_s, xh_s, lane);
+        } else if (kFmt == 6u) {
+            a0 += gguf_dot_q5_k(w0 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+            a1 += gguf_dot_q5_k(w1 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+            a2 += gguf_dot_q5_k(w2 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+            a3 += gguf_dot_q5_k(w3 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+        } else if (kFmt == 7u) {
+            a0 += gguf_dot_q6_k(w0 + sbi*52u, d0[sbi], xl, xh, xl_s, xh_s, lane);
+            a1 += gguf_dot_q6_k(w1 + sbi*52u, d1[sbi], xl, xh, xl_s, xh_s, lane);
+            a2 += gguf_dot_q6_k(w2 + sbi*52u, d2[sbi], xl, xh, xl_s, xh_s, lane);
+            a3 += gguf_dot_q6_k(w3 + sbi*52u, d3[sbi], xl, xh, xl_s, xh_s, lane);
+        } else {
+            a0 += gguf_dot_iq4_xs(w0 + sbi*34u, xl, xh, lane);
+            a1 += gguf_dot_iq4_xs(w1 + sbi*34u, xl, xh, lane);
+            a2 += gguf_dot_iq4_xs(w2 + sbi*34u, xl, xh, lane);
+            a3 += gguf_dot_iq4_xs(w3 + sbi*34u, xl, xh, lane);
+        }
+    }
+    float t0 = simd_sum(a0), t1 = simd_sum(a1), t2 = simd_sum(a2), t3 = simd_sum(a3);
+    if (lane == 0u) {
+        y[r0] = half((kAux != 0u) ? (t0 + float(bias[r0])) : t0);
+        if (out_row + 1u < p.N) y[out_row + 1u] = half((kAux != 0u) ? (t1 + float(bias[out_row + 1u])) : t1);
+        if (out_row + 2u < p.N) y[out_row + 2u] = half((kAux != 0u) ? (t2 + float(bias[out_row + 2u])) : t2);
+        if (out_row + 3u < p.N) y[out_row + 3u] = half((kAux != 0u) ? (t3 + float(bias[out_row + 3u])) : t3);
+    }
+}
+
+// ============================================================================
+// 6. Zero-TG-Blocker On-The-Fly Norm Prologue Helper (16B TG mem, 0 bank conflicts!)
+// ============================================================================
+inline float4 fd_load_h4(uint prologue_mode, uint idx,
+                         const device half4* xv4,
+                         const device half4* xr_in4,
+                         const device half4* wpo4,
+                         const device half4* wpr4,
+                         float inv_post, float inv_pre) {
+    if (prologue_mode == 0u) {
+        return float4(xv4[idx]);
+    } else if (prologue_mode == 1u) {
+        return float4(xv4[idx]) * (float4(wpr4[idx]) * inv_pre);
+    } else {
+        float4 x_new4 = metal::fma(float4(xv4[idx]) * inv_post, float4(wpo4[idx]), float4(xr_in4[idx]));
+        return x_new4 * (float4(wpr4[idx]) * inv_pre);
+    }
+}
+
+// ============================================================================
+// 6b. Fused Gate + Up + (SwiGLU | GeGLU) + On-The-Fly Norm Prologue (N_SG=2, 4 rows/TG, 16B TG mem!)
+//    kAux bit 0 = act_mode (0=SwiGLU, 1=GeGLU), bits 1..2 = prologue_mode (0=none, 1=ResRmsNorm, 2=PostNormResPreNorm)
+// ============================================================================
+kernel void llmoo_fd_gateup_32(
+    const device half*     x         [[buffer(0)]],
+    const device uint32_t* g0        [[buffer(1)]],
+    const device uint32_t* g1        [[buffer(2)]],
+    const device uint32_t* g2        [[buffer(3)]],
+    const device uint32_t* u0        [[buffer(4)]],
+    const device uint32_t* u1        [[buffer(5)]],
+    const device uint32_t* u2        [[buffer(6)]],
+    const device half*     x_res_in  [[buffer(7)]],
+    const device half*     w_post    [[buffer(8)]],
+    const device half*     w_pre     [[buffer(9)]],
+    const device float4*   part_sq   [[buffer(10)]],
+    device half*           x_res_out [[buffer(11)]],
+    device half*           y         [[buffer(12)]],
+    constant FdGemvParams& p         [[buffer(13)]],
+    uint tg_id                       [[threadgroup_position_in_grid]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint act_mode      = kAux & 1u;
+    const uint prologue_mode = kAux >> 1;
+
+    threadgroup float4 tg_red4[4];
+    float inv_post = 1.0f;
+    float inv_pre  = 1.0f;
+
+    const device half4* xv4    = (const device half4*)x;
+    const device half4* xr_in4 = (const device half4*)x_res_in;
+    const device half4* wpo4   = (const device half4*)w_post;
+    const device half4* wpr4   = (const device half4*)w_pre;
+
+    if (prologue_mode == 1u) {
+        uint lid = sg * 32u + lane;
+        float acc = 0.0f;
+        for (uint i = lid; i < p.n_sq; i += 128u) acc += part_sq[i].x;
+        acc = simd_sum(acc);
+        if (lane == 0u) tg_red4[sg].x = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = (tg_red4[0].x + tg_red4[1].x) + (tg_red4[2].x + tg_red4[3].x);
+        inv_pre = metal::precise::rsqrt(tot / float(p.K) + p.eps);
+    } else if (prologue_mode == 2u) {
+        uint lid = sg * 32u + lane;
+        float4 acc4 = float4(0.0f);
+        for (uint i = lid; i < p.n_sq; i += 128u) acc4 += part_sq[i];
+        acc4 = float4(simd_sum(acc4.x), simd_sum(acc4.y), simd_sum(acc4.z), simd_sum(acc4.w));
+        if (lane == 0u) tg_red4[sg] = acc4;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 tot4 = (tg_red4[0] + tg_red4[1]) + (tg_red4[2] + tg_red4[3]);
+        inv_post = metal::precise::rsqrt(tot4.x / float(p.K) + p.eps);
+        float tot_pre = metal::max(tot4.y + 2.0f * inv_post * tot4.z + (inv_post * inv_post) * tot4.w, 0.0f);
+        inv_pre  = metal::precise::rsqrt(tot_pre / float(p.K) + p.eps);
+        if (tg_id == 0u) {
+            uint k4 = p.K >> 2;
+            device half4* xr_o4 = (device half4*)x_res_out;
+            for (uint c4 = lid; c4 < k4; c4 += 128u) {
+                half4 post4 = half4(float4(xv4[c4]) * inv_post * float4(wpo4[c4]));
+                xr_o4[c4] = half4(float4(xr_in4[c4]) + float4(post4));
+            }
+        }
+    }
+
+    uint out_row = (tg_id * 4u + sg) * 2u;
+    if (out_row >= p.N) return;
+
+    uint n_blk       = p.K >> 5;
+    uint aligned_blk = n_blk & ~7u;
+    uint blk_in      = lane >> 2;
+    uint sub         = lane & 3u;
+
+    {
+        uint r0 = out_row;
+        uint r1 = metal::min(out_row + 1u, p.N - 1u);
+        float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
+
+        if (kFmt == 0u) {
+            size_t s4 = size_t(p.K >> 2);
+            const device char4* gq0 = (const device char4*)g0 + size_t(r0) * s4;
+            const device char4* gq1 = (const device char4*)g0 + size_t(r1) * s4;
+            const device half*  gd0 = (const device half*)g1  + size_t(r0) * n_blk;
+            const device half*  gd1 = (const device half*)g1  + size_t(r1) * n_blk;
+            const device char4* uq0 = (const device char4*)u0 + size_t(r0) * s4;
+            const device char4* uq1 = (const device char4*)u0 + size_t(r1) * s4;
+            const device half*  ud0 = (const device half*)u1  + size_t(r0) * n_blk;
+            const device half*  ud1 = (const device half*)u1  + size_t(r1) * n_blk;
+            for (uint b0 = 0u; b0 < aligned_blk; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                uint xi  = blk * 8u + sub * 2u;
+                float4 x0 = fd_load_h4(prologue_mode, xi,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float4 x1 = fd_load_h4(prologue_mode, xi + 1u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                ag0 += gguf_dot_q8_0(gq0, gd0, x0, x1, blk, sub);
+                au0 += gguf_dot_q8_0(uq0, ud0, x0, x1, blk, sub);
+                ag1 += gguf_dot_q8_0(gq1, gd1, x0, x1, blk, sub);
+                au1 += gguf_dot_q8_0(uq1, ud1, x0, x1, blk, sub);
+            }
+            if (aligned_blk + blk_in < n_blk) {
+                uint blk = aligned_blk + blk_in;
+                uint xi  = blk * 8u + sub * 2u;
+                float4 x0 = fd_load_h4(prologue_mode, xi,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float4 x1 = fd_load_h4(prologue_mode, xi + 1u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                ag0 += gguf_dot_q8_0(gq0, gd0, x0, x1, blk, sub);
+                au0 += gguf_dot_q8_0(uq0, ud0, x0, x1, blk, sub);
+                ag1 += gguf_dot_q8_0(gq1, gd1, x0, x1, blk, sub);
+                au1 += gguf_dot_q8_0(uq1, ud1, x0, x1, blk, sub);
+            }
+        } else if (kFmt == 1u) {
+            size_t rw = size_t(p.K >> 6) * 11u;
+            const device uint32_t* gw0 = g0 + size_t(r0) * rw;
+            const device uint32_t* gw1 = g0 + size_t(r1) * rw;
+            const device uint32_t* uw0 = u0 + size_t(r0) * rw;
+            const device uint32_t* uw1 = u0 + size_t(r1) * rw;
+            for (uint b0 = 0u; b0 < aligned_blk; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                uint il  = blk * 8u + sub;
+                float4 xl = fd_load_h4(prologue_mode, il,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float4 xh = fd_load_h4(prologue_mode, il + 4u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                ag0 += gguf_dot_q5_0(gw0, xl, xh, xs, blk, sub);
+                au0 += gguf_dot_q5_0(uw0, xl, xh, xs, blk, sub);
+                ag1 += gguf_dot_q5_0(gw1, xl, xh, xs, blk, sub);
+                au1 += gguf_dot_q5_0(uw1, xl, xh, xs, blk, sub);
+            }
+            if (aligned_blk + blk_in < n_blk) {
+                uint blk = aligned_blk + blk_in;
+                uint il  = blk * 8u + sub;
+                float4 xl = fd_load_h4(prologue_mode, il,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float4 xh = fd_load_h4(prologue_mode, il + 4u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                ag0 += gguf_dot_q5_0(gw0, xl, xh, xs, blk, sub);
+                au0 += gguf_dot_q5_0(uw0, xl, xh, xs, blk, sub);
+                ag1 += gguf_dot_q5_0(gw1, xl, xh, xs, blk, sub);
+                au1 += gguf_dot_q5_0(uw1, xl, xh, xs, blk, sub);
+            }
+        } else if (kFmt == 2u) {
+            size_t s8 = size_t(p.K >> 3);
+            for (uint b0 = 0u; b0 < n_blk; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                if (blk < n_blk) {
+                    uint il = blk * 8u + sub;
+                    float4 xl = fd_load_h4(prologue_mode, il,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                    float4 xh = fd_load_h4(prologue_mode, il + 4u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                    float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                    ag0 += gguf_dot_q5_1(g0+size_t(r0)*s8, g1+size_t(r0)*n_blk, (const device half2*)g2+size_t(r0)*n_blk, xl, xh, xs, blk, sub);
+                    au0 += gguf_dot_q5_1(u0+size_t(r0)*s8, u1+size_t(r0)*n_blk, (const device half2*)u2+size_t(r0)*n_blk, xl, xh, xs, blk, sub);
+                    ag1 += gguf_dot_q5_1(g0+size_t(r1)*s8, g1+size_t(r1)*n_blk, (const device half2*)g2+size_t(r1)*n_blk, xl, xh, xs, blk, sub);
+                    au1 += gguf_dot_q5_1(u0+size_t(r1)*s8, u1+size_t(r1)*n_blk, (const device half2*)u2+size_t(r1)*n_blk, xl, xh, xs, blk, sub);
+                }
+            }
+        } else if (kFmt == 3u) {
+            size_t s8 = size_t(p.K >> 3);
+            for (uint b0 = 0u; b0 < n_blk; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                if (blk < n_blk) {
+                    uint il = blk * 8u + sub;
+                    float4 xl = fd_load_h4(prologue_mode, il,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                    float4 xh = fd_load_h4(prologue_mode, il + 4u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                    float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                    ag0 += gguf_dot_q4_0(g0+size_t(r0)*s8, (const device half*)g1+size_t(r0)*n_blk, xl, xh, xs, blk, sub);
+                    au0 += gguf_dot_q4_0(u0+size_t(r0)*s8, (const device half*)u1+size_t(r0)*n_blk, xl, xh, xs, blk, sub);
+                    ag1 += gguf_dot_q4_0(g0+size_t(r1)*s8, (const device half*)g1+size_t(r1)*n_blk, xl, xh, xs, blk, sub);
+                    au1 += gguf_dot_q4_0(u0+size_t(r1)*s8, (const device half*)u1+size_t(r1)*n_blk, xl, xh, xs, blk, sub);
+                }
+            }
+        } else {
+            size_t s8 = size_t(p.K >> 3);
+            for (uint b0 = 0u; b0 < n_blk; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                if (blk < n_blk) {
+                    uint il = blk * 8u + sub;
+                    float4 xl = fd_load_h4(prologue_mode, il,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                    float4 xh = fd_load_h4(prologue_mode, il + 4u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                    float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                    ag0 += gguf_dot_q4_1(g0+size_t(r0)*s8, (const device half2*)g1+size_t(r0)*n_blk, xl, xh, xs, blk, sub);
+                    au0 += gguf_dot_q4_1(u0+size_t(r0)*s8, (const device half2*)u1+size_t(r0)*n_blk, xl, xh, xs, blk, sub);
+                    ag1 += gguf_dot_q4_1(g0+size_t(r1)*s8, (const device half2*)g1+size_t(r1)*n_blk, xl, xh, xs, blk, sub);
+                    au1 += gguf_dot_q4_1(u0+size_t(r1)*s8, (const device half2*)u1+size_t(r1)*n_blk, xl, xh, xs, blk, sub);
+                }
+            }
+        }
+
+        float gv0 = simd_sum(ag0), uv0 = simd_sum(au0);
+        float gv1 = simd_sum(ag1), uv1 = simd_sum(au1);
+        if (lane == 0u) {
+            y[r0] = half((act_mode == 1u) ? gguf_geglu(gv0, uv0) : gguf_swiglu(gv0, uv0));
+            if (out_row + 1u < p.N) y[out_row + 1u] = half((act_mode == 1u) ? gguf_geglu(gv1, uv1) : gguf_swiglu(gv1, uv1));
+        }
+    }
+}
+
+// ============================================================================
+// 7. Fused Gate + Up + (SwiGLU | GeGLU) + On-The-Fly Norm Prologue for 256-elem GGUF (N_SG=2, 16B TG mem!)
+// ============================================================================
+kernel void llmoo_fd_gateup_256(
+    const device half*     x         [[buffer(0)]],
+    const device uint32_t* g0        [[buffer(1)]],
+    const device uint32_t* g1        [[buffer(2)]],
+    const device uint32_t* u0        [[buffer(3)]],
+    const device uint32_t* u1        [[buffer(4)]],
+    const device half*     x_res_in  [[buffer(5)]],
+    const device half*     w_post    [[buffer(6)]],
+    const device half*     w_pre     [[buffer(7)]],
+    const device float4*   part_sq   [[buffer(8)]],
+    device half*           x_res_out [[buffer(9)]],
+    device half*           y         [[buffer(10)]],
+    constant FdGemvParams& p         [[buffer(11)]],
+    uint tg_id                       [[threadgroup_position_in_grid]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint act_mode      = kAux & 1u;
+    const uint prologue_mode = kAux >> 1;
+
+    threadgroup float4 tg_red4[4];
+    float inv_post = 1.0f;
+    float inv_pre  = 1.0f;
+
+    const device half4* xv4    = (const device half4*)x;
+    const device half4* xr_in4 = (const device half4*)x_res_in;
+    const device half4* wpo4   = (const device half4*)w_post;
+    const device half4* wpr4   = (const device half4*)w_pre;
+
+    if (prologue_mode == 1u) {
+        uint lid = sg * 32u + lane;
+        float acc = 0.0f;
+        for (uint i = lid; i < p.n_sq; i += 128u) acc += part_sq[i].x;
+        acc = simd_sum(acc);
+        if (lane == 0u) tg_red4[sg].x = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = (tg_red4[0].x + tg_red4[1].x) + (tg_red4[2].x + tg_red4[3].x);
+        inv_pre = metal::precise::rsqrt(tot / float(p.K) + p.eps);
+    } else if (prologue_mode == 2u) {
+        uint lid = sg * 32u + lane;
+        float4 acc4 = float4(0.0f);
+        for (uint i = lid; i < p.n_sq; i += 128u) acc4 += part_sq[i];
+        acc4 = float4(simd_sum(acc4.x), simd_sum(acc4.y), simd_sum(acc4.z), simd_sum(acc4.w));
+        if (lane == 0u) tg_red4[sg] = acc4;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 tot4 = (tg_red4[0] + tg_red4[1]) + (tg_red4[2] + tg_red4[3]);
+        inv_post = metal::precise::rsqrt(tot4.x / float(p.K) + p.eps);
+        float tot_pre = metal::max(tot4.y + 2.0f * inv_post * tot4.z + (inv_post * inv_post) * tot4.w, 0.0f);
+        inv_pre  = metal::precise::rsqrt(tot_pre / float(p.K) + p.eps);
+        if (tg_id == 0u) {
+            uint k4 = p.K >> 2;
+            device half4* xr_o4 = (device half4*)x_res_out;
+            for (uint c4 = lid; c4 < k4; c4 += 128u) {
+                half4 post4 = half4(float4(xv4[c4]) * inv_post * float4(wpo4[c4]));
+                xr_o4[c4] = half4(float4(xr_in4[c4]) + float4(post4));
+            }
+        }
+    }
+
+    uint out_row = (tg_id * 4u + sg) * 2u;
+    if (out_row >= p.N) return;
+
+    uint n_sb   = p.K >> 8;
+    uint sb_u32 = (kFmt == 5u) ? 36u : ((kFmt == 6u) ? 44u : ((kFmt == 7u) ? 52u : 34u));
+    uint x_lo_v4, x_hi_v4;
+    if (kFmt == 5u || kFmt == 6u) {
+        uint g = lane >> 3, sub = lane & 7u;
+        x_lo_v4 = (2u * g) * 8u + sub; x_hi_v4 = x_lo_v4 + 8u;
+    } else if (kFmt == 7u) {
+        uint blk = lane >> 4, qpair = (lane >> 3) & 1u, sub = lane & 7u;
+        x_lo_v4 = blk * 32u + qpair * 8u + sub; x_hi_v4 = x_lo_v4 + 16u;
+    } else {
+        uint ib = lane >> 2, sub = lane & 3u;
+        x_lo_v4 = ib * 8u + sub; x_hi_v4 = x_lo_v4 + 4u;
+    }
+    {
+        uint r0 = out_row;
+        uint r1 = metal::min(out_row + 1u, p.N - 1u);
+        const device uint32_t* gw0 = g0 + size_t(r0) * n_sb * sb_u32;
+        const device uint32_t* gw1 = g0 + size_t(r1) * n_sb * sb_u32;
+        const device uint32_t* uw0 = u0 + size_t(r0) * n_sb * sb_u32;
+        const device uint32_t* uw1 = u0 + size_t(r1) * n_sb * sb_u32;
+        const device half*     gd0 = (const device half*)g1 + size_t(r0) * n_sb;
+        const device half*     gd1 = (const device half*)g1 + size_t(r1) * n_sb;
+        const device half*     ud0 = (const device half*)u1 + size_t(r0) * n_sb;
+        const device half*     ud1 = (const device half*)u1 + size_t(r1) * n_sb;
+        float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
+        for (uint sbi = 0u; sbi < n_sb; ++sbi) {
+            uint il = sbi * 64u + x_lo_v4;
+            uint ih = sbi * 64u + x_hi_v4;
+            float4 xl = fd_load_h4(prologue_mode, il, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+            float4 xh = fd_load_h4(prologue_mode, ih, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+            float xl_s = xl.x + xl.y + xl.z + xl.w;
+            float xh_s = xh.x + xh.y + xh.z + xh.w;
+            if (kFmt == 5u) {
+                ag0 += gguf_dot_q4_k(gw0 + sbi*36u, xl, xh, xl_s, xh_s, lane);
+                au0 += gguf_dot_q4_k(uw0 + sbi*36u, xl, xh, xl_s, xh_s, lane);
+                ag1 += gguf_dot_q4_k(gw1 + sbi*36u, xl, xh, xl_s, xh_s, lane);
+                au1 += gguf_dot_q4_k(uw1 + sbi*36u, xl, xh, xl_s, xh_s, lane);
+            } else if (kFmt == 6u) {
+                ag0 += gguf_dot_q5_k(gw0 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+                au0 += gguf_dot_q5_k(uw0 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+                ag1 += gguf_dot_q5_k(gw1 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+                au1 += gguf_dot_q5_k(uw1 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+            } else if (kFmt == 7u) {
+                ag0 += gguf_dot_q6_k(gw0 + sbi*52u, gd0[sbi], xl, xh, xl_s, xh_s, lane);
+                au0 += gguf_dot_q6_k(uw0 + sbi*52u, ud0[sbi], xl, xh, xl_s, xh_s, lane);
+                ag1 += gguf_dot_q6_k(gw1 + sbi*52u, gd1[sbi], xl, xh, xl_s, xh_s, lane);
+                au1 += gguf_dot_q6_k(uw1 + sbi*52u, ud1[sbi], xl, xh, xl_s, xh_s, lane);
+            } else {
+                ag0 += gguf_dot_iq4_xs(gw0 + sbi*34u, xl, xh, lane);
+                au0 += gguf_dot_iq4_xs(uw0 + sbi*34u, xl, xh, lane);
+                ag1 += gguf_dot_iq4_xs(gw1 + sbi*34u, xl, xh, lane);
+                au1 += gguf_dot_iq4_xs(uw1 + sbi*34u, xl, xh, lane);
+            }
+        }
+        float gv0 = simd_sum(ag0), uv0 = simd_sum(au0);
+        float gv1 = simd_sum(ag1), uv1 = simd_sum(au1);
+        if (lane == 0u) {
+            y[r0] = half((act_mode == 1u) ? gguf_geglu(gv0, uv0) : gguf_swiglu(gv0, uv0));
+            if (out_row + 1u < p.N) {
+                y[out_row + 1u] = half((act_mode == 1u) ? gguf_geglu(gv1, uv1) : gguf_swiglu(gv1, uv1));
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 8. High-Occupancy Fused QKV GEMV + On-The-Fly Norm Prologue (N_SG=2, 4 rows/TG, 16B TG mem!)
+//    kAux bit 0 = het_q50_q80, bits 1..2 = prologue_mode (0=none, 1=ResRmsNorm, 2=PostNormResPreNorm)
+// ============================================================================
+kernel void llmoo_fd_qkv_32(
+    const device half*     x         [[buffer(0)]],
+    const device uint32_t* qk0       [[buffer(1)]],
+    const device uint32_t* qk1       [[buffer(2)]],
+    const device uint32_t* qk2       [[buffer(3)]],
+    const device uint32_t* v0        [[buffer(4)]],
+    const device uint32_t* v1        [[buffer(5)]],
+    const device half*     bias      [[buffer(6)]],
+    const device half*     x_res_in  [[buffer(7)]],
+    const device half*     w_post    [[buffer(8)]],
+    const device half*     w_pre     [[buffer(9)]],
+    const device float4*   part_sq   [[buffer(10)]],
+    device half*           x_res_out [[buffer(11)]],
+    device half*           q_out     [[buffer(12)]],
+    device half*           k_out     [[buffer(13)]],
+    device half*           v_out     [[buffer(14)]],
+    constant FdGemvParams& p         [[buffer(15)]],
+    uint tg_id                       [[threadgroup_position_in_grid]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint het_v         = kAux & 1u;
+    const uint prologue_mode = kAux >> 1;
+
+    threadgroup float4 tg_red4[4];
+    float inv_post = 1.0f;
+    float inv_pre  = 1.0f;
+
+    const device half4* xv4    = (const device half4*)x;
+    const device half4* xr_in4 = (const device half4*)x_res_in;
+    const device half4* wpo4   = (const device half4*)w_post;
+    const device half4* wpr4   = (const device half4*)w_pre;
+
+    if (prologue_mode == 1u) {
+        uint lid = sg * 32u + lane;
+        float acc = 0.0f;
+        for (uint i = lid; i < p.n_sq; i += 128u) acc += part_sq[i].x;
+        acc = simd_sum(acc);
+        if (lane == 0u) tg_red4[sg].x = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = (tg_red4[0].x + tg_red4[1].x) + (tg_red4[2].x + tg_red4[3].x);
+        inv_pre = metal::precise::rsqrt(tot / float(p.K) + p.eps);
+    } else if (prologue_mode == 2u) {
+        uint lid = sg * 32u + lane;
+        float4 acc4 = float4(0.0f);
+        for (uint i = lid; i < p.n_sq; i += 128u) acc4 += part_sq[i];
+        acc4 = float4(simd_sum(acc4.x), simd_sum(acc4.y), simd_sum(acc4.z), simd_sum(acc4.w));
+        if (lane == 0u) tg_red4[sg] = acc4;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 tot4 = (tg_red4[0] + tg_red4[1]) + (tg_red4[2] + tg_red4[3]);
+        inv_post = metal::precise::rsqrt(tot4.x / float(p.K) + p.eps);
+        float tot_pre = metal::max(tot4.y + 2.0f * inv_post * tot4.z + (inv_post * inv_post) * tot4.w, 0.0f);
+        inv_pre  = metal::precise::rsqrt(tot_pre / float(p.K) + p.eps);
+        if (tg_id == 0u) {
+            uint k4 = p.K >> 2;
+            device half4* xr_o4 = (device half4*)x_res_out;
+            for (uint c4 = lid; c4 < k4; c4 += 128u) {
+                half4 post4 = half4(float4(xv4[c4]) * inv_post * float4(wpo4[c4]));
+                xr_o4[c4] = half4(float4(xr_in4[c4]) + float4(post4));
+            }
+        }
+    }
+
+    uint out_row = (tg_id * 4u + sg) * 2u;
+    uint n_qk    = p.n_q + p.n_k;
+    uint n_tot   = n_qk + p.n_v;
+    if (out_row >= n_tot) return;
+
+    uint n_blk       = p.K >> 5;
+    uint aligned_blk = n_blk & ~7u;
+    uint blk_in      = lane >> 2;
+    uint sub         = lane & 3u;
+    float a0 = 0.0f, a1 = 0.0f;
+
+    const bool use_het_v = (het_v != 0u && out_row >= n_qk);
+    if (use_het_v || (het_v == 0u && kFmt == 0u)) {
+        uint vr0 = use_het_v ? (out_row - n_qk) : out_row;
+        uint vr1 = use_het_v ? metal::min(vr0 + 1u, p.n_v - 1u) : metal::min(vr0 + 1u, n_tot - 1u);
+        const device char4* q0 = (use_het_v ? (const device char4*)v0 : (const device char4*)qk0) + size_t(vr0) * (p.K >> 2);
+        const device char4* q1 = (use_het_v ? (const device char4*)v0 : (const device char4*)qk0) + size_t(vr1) * (p.K >> 2);
+        const device half*  d0 = (use_het_v ? (const device half*)v1  : (const device half*)qk1)  + size_t(vr0) * n_blk;
+        const device half*  d1 = (use_het_v ? (const device half*)v1  : (const device half*)qk1)  + size_t(vr1) * n_blk;
+        for (uint b0 = 0u; b0 < aligned_blk; b0 += 8u) {
+            uint blk = b0 + blk_in;
+            uint xi  = blk * 8u + sub * 2u;
+            float4 x0 = fd_load_h4(prologue_mode, xi,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+            float4 x1 = fd_load_h4(prologue_mode, xi + 1u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+            a0 += gguf_dot_q8_0(q0, d0, x0, x1, blk, sub);
+            a1 += gguf_dot_q8_0(q1, d1, x0, x1, blk, sub);
+        }
+        if (aligned_blk + blk_in < n_blk) {
+            uint blk = aligned_blk + blk_in;
+            uint xi  = blk * 8u + sub * 2u;
+            float4 x0 = fd_load_h4(prologue_mode, xi,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+            float4 x1 = fd_load_h4(prologue_mode, xi + 1u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+            a0 += gguf_dot_q8_0(q0, d0, x0, x1, blk, sub);
+            a1 += gguf_dot_q8_0(q1, d1, x0, x1, blk, sub);
+        }
+    } else if (kFmt == 1u) {
+        uint max_r = (het_v != 0u) ? (n_qk - 1u) : (n_tot - 1u);
+        uint r0 = out_row;
+        uint r1 = metal::min(out_row + 1u, max_r);
+        size_t rw = size_t(p.K >> 6) * 11u;
+        const device uint32_t* w0 = qk0 + size_t(r0) * rw;
+        const device uint32_t* w1 = qk0 + size_t(r1) * rw;
+        for (uint b0 = 0u; b0 < aligned_blk; b0 += 8u) {
+            uint blk = b0 + blk_in;
+            uint il  = blk * 8u + sub;
+            float4 xl = fd_load_h4(prologue_mode, il,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+            float4 xh = fd_load_h4(prologue_mode, il + 4u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+            float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+            a0 += gguf_dot_q5_0(w0, xl, xh, xs, blk, sub);
+            a1 += gguf_dot_q5_0(w1, xl, xh, xs, blk, sub);
+        }
+        if (aligned_blk + blk_in < n_blk) {
+            uint blk = aligned_blk + blk_in;
+            uint il  = blk * 8u + sub;
+            float4 xl = fd_load_h4(prologue_mode, il,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+            float4 xh = fd_load_h4(prologue_mode, il + 4u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+            float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+            a0 += gguf_dot_q5_0(w0, xl, xh, xs, blk, sub);
+            a1 += gguf_dot_q5_0(w1, xl, xh, xs, blk, sub);
+        }
+    } else if (kFmt == 2u) {
+        uint r0 = out_row, r1 = metal::min(out_row + 1u, n_tot - 1u);
+        const device uint32_t* q0 = qk0 + size_t(r0) * (p.K >> 3);
+        const device uint32_t* q1 = qk0 + size_t(r1) * (p.K >> 3);
+        const device uint32_t* h0 = qk1 + size_t(r0) * n_blk;
+        const device uint32_t* h1 = qk1 + size_t(r1) * n_blk;
+        const device half2*    m0 = (const device half2*)qk2 + size_t(r0) * n_blk;
+        const device half2*    m1 = (const device half2*)qk2 + size_t(r1) * n_blk;
+        for (uint b0 = 0u; b0 < n_blk; b0 += 8u) {
+            uint blk = b0 + blk_in;
+            if (blk < n_blk) {
+                uint il = blk * 8u + sub;
+                float4 xl = fd_load_h4(prologue_mode, il,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float4 xh = fd_load_h4(prologue_mode, il + 4u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                a0 += gguf_dot_q5_1(q0, h0, m0, xl, xh, xs, blk, sub);
+                a1 += gguf_dot_q5_1(q1, h1, m1, xl, xh, xs, blk, sub);
+            }
+        }
+    } else if (kFmt == 3u) {
+        uint r0 = out_row, r1 = metal::min(out_row + 1u, n_tot - 1u);
+        const device uint32_t* q0 = qk0 + size_t(r0) * (p.K >> 3);
+        const device uint32_t* q1 = qk0 + size_t(r1) * (p.K >> 3);
+        const device half*     d0 = (const device half*)qk1 + size_t(r0) * n_blk;
+        const device half*     d1 = (const device half*)qk1 + size_t(r1) * n_blk;
+        for (uint b0 = 0u; b0 < n_blk; b0 += 8u) {
+            uint blk = b0 + blk_in;
+            if (blk < n_blk) {
+                uint il = blk * 8u + sub;
+                float4 xl = fd_load_h4(prologue_mode, il,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float4 xh = fd_load_h4(prologue_mode, il + 4u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                a0 += gguf_dot_q4_0(q0, d0, xl, xh, xs, blk, sub);
+                a1 += gguf_dot_q4_0(q1, d1, xl, xh, xs, blk, sub);
+            }
+        }
+    } else {
+        uint r0 = out_row, r1 = metal::min(out_row + 1u, n_tot - 1u);
+        const device uint32_t* q0 = qk0 + size_t(r0) * (p.K >> 3);
+        const device uint32_t* q1 = qk0 + size_t(r1) * (p.K >> 3);
+        const device half2*    m0 = (const device half2*)qk1 + size_t(r0) * n_blk;
+        const device half2*    m1 = (const device half2*)qk1 + size_t(r1) * n_blk;
+        for (uint b0 = 0u; b0 < n_blk; b0 += 8u) {
+            uint blk = b0 + blk_in;
+            if (blk < n_blk) {
+                uint il = blk * 8u + sub;
+                float4 xl = fd_load_h4(prologue_mode, il,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float4 xh = fd_load_h4(prologue_mode, il + 4u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                a0 += gguf_dot_q4_1(q0, m0, xl, xh, xs, blk, sub);
+                a1 += gguf_dot_q4_1(q1, m1, xl, xh, xs, blk, sub);
+            }
+        }
+    }
+
+    float t0 = simd_sum(a0), t1 = simd_sum(a1);
+    if (lane == 0u) {
+        half ov0 = half((p.has_bias != 0u) ? (t0 + float(bias[out_row])) : t0);
+        if (out_row < p.n_q)      q_out[out_row] = ov0;
+        else if (out_row < n_qk)  k_out[out_row - p.n_q] = ov0;
+        else                      v_out[out_row - n_qk]  = ov0;
+        uint r1 = out_row + 1u;
+        if (r1 < n_tot) {
+            half ov1 = half((p.has_bias != 0u) ? (t1 + float(bias[r1])) : t1);
+            if (r1 < p.n_q)      q_out[r1] = ov1;
+            else if (r1 < n_qk)  k_out[r1 - p.n_q] = ov1;
+            else                 v_out[r1 - n_qk]  = ov1;
+        }
+    }
+}
+
+// ============================================================================
+// 9. MEGA-KERNEL: Fused Q-RMSNorm + K-RMSNorm + RoPE + In-Place KV Write + Flash-GQA
+//    Replaces 8 separate ops & eliminates 100% of KV buffer copies (512KB x 26)!
+// ============================================================================
+template <uint HD>
+[[kernel]] void fd_qk_rope_kv_gqa_tmpl(
+    const device half*     q_raw    [[buffer(0)]],
+    const device half*     k_raw    [[buffer(1)]],
+    const device half*     v_raw    [[buffer(2)]],
+    const device half*     q_w      [[buffer(3)]],
+    const device half*     k_w      [[buffer(4)]],
+    const device float*    inv_freq [[buffer(5)]],
+    device half*           kv_cache [[buffer(6)]],
+    device half*           attn_out [[buffer(7)]],
+    constant FdAttnParams& p        [[buffer(8)]],
+    uint qh                         [[threadgroup_position_in_grid]],
+    uint lid                        [[thread_position_in_threadgroup]],
+    uint sg                         [[simdgroup_index_in_threadgroup]],
+    uint lane                       [[thread_index_in_simdgroup]])
+{
+    constexpr uint E       = HD / 32u;
+    constexpr uint N_SG_HD = HD / 32u;
+
+    threadgroup float tg_q[HD];
+    threadgroup float tg_k[HD];
+    threadgroup float tg_v[HD];
+    threadgroup float tg_q_rot[HD];
+    threadgroup float tg_k_rot[HD];
+    threadgroup float sg_sum_q[8];
+    threadgroup float sg_sum_k[8];
+    threadgroup float tg_m[8];
+    threadgroup float tg_l[8];
+    threadgroup float tg_o[8u * HD];
+
+    uint kv_h      = qh / p.gqa_group;
+    uint write_pos = (p.is_ring != 0u) ? (p.pos % p.ring_len) : p.pos;
+    bool active    = (lid < HD);
+
+    float qv = active ? float(q_raw[qh * HD + lid]) : 0.0f;
+    float kv = active ? float(k_raw[kv_h * HD + lid]) : 0.0f;
+    float vv = active ? float(v_raw[kv_h * HD + lid]) : 0.0f;
+
+    if (p.has_qk_norm != 0u) {
+        float qs = simd_sum(qv * qv);
+        float ks = simd_sum(kv * kv);
+        if (lane == 0u && sg < N_SG_HD) {
+            sg_sum_q[sg] = qs;
+            sg_sum_k[sg] = ks;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot_q = simd_sum((lane < N_SG_HD) ? sg_sum_q[lane] : 0.0f);
+        float tot_k = simd_sum((lane < N_SG_HD) ? sg_sum_k[lane] : 0.0f);
+        float inv_q = metal::precise::rsqrt(tot_q / float(HD) + p.eps);
+        float inv_k = metal::precise::rsqrt(tot_k / float(HD) + p.eps);
+        if (active) {
+            qv = float(half(qv * inv_q * float(q_w[lid])));
+            kv = float(half(kv * inv_k * float(k_w[lid])));
+        }
+    }
+
+    if (active) {
+        tg_q[lid] = qv;
+        tg_k[lid] = kv;
+        tg_v[lid] = float(half(vv));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (active) {
+        uint rope_dim = p.rope_dim;
+        uint half_r   = rope_dim >> 1;
+        float q_rot = qv, k_rot = kv;
+        if (lid < rope_dim) {
+            if (p.interleaved != 0u) {
+                uint pair = lid >> 1;
+                float theta = float(p.pos) * inv_freq[pair];
+                float cs = metal::cos(theta);
+                float sn = metal::sin(theta);
+                float qa = tg_q[pair * 2u], qb = tg_q[pair * 2u + 1u];
+                float ka = tg_k[pair * 2u], kb = tg_k[pair * 2u + 1u];
+                q_rot = ((lid & 1u) == 0u) ? (qa * cs - qb * sn) : (qa * sn + qb * cs);
+                k_rot = ((lid & 1u) == 0u) ? (ka * cs - kb * sn) : (ka * sn + kb * cs);
+            } else {
+                uint pair = (lid < half_r) ? lid : (lid - half_r);
+                float theta = float(p.pos) * inv_freq[pair];
+                float cs = metal::cos(theta);
+                float sn = metal::sin(theta);
+                float qa = tg_q[pair], qb = tg_q[pair + half_r];
+                float ka = tg_k[pair], kb = tg_k[pair + half_r];
+                q_rot = (lid < half_r) ? (qa * cs - qb * sn) : (qb * cs + qa * sn);
+                k_rot = (lid < half_r) ? (ka * cs - kb * sn) : (kb * cs + ka * sn);
+            }
+        }
+        half q_h = half(q_rot);
+        half k_h = half(k_rot);
+        half v_h = half(vv);
+        tg_q_rot[lid] = float(q_h) * (p.attn_scale * 1.4426950408889634f);
+        tg_k_rot[lid] = float(k_h);
+        // Race-free direct in-place KV cache write by the first query head of each KV group!
+        if (qh == kv_h * p.gqa_group) {
+            size_t k_off = (size_t(kv_h) * p.kv_cap + write_pos) * HD + lid;
+            size_t v_off = (size_t(p.n_kv + kv_h) * p.kv_cap + write_pos) * HD + lid;
+            kv_cache[k_off] = k_h;
+            kv_cache[v_off] = v_h;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Stage 2: Online Flash-GQA across all 8 simdgroups (256 threads, hardware exp2 + float4 FMA!)
+    uint kv_len = (p.is_ring != 0u) ? metal::min(p.pos + 1u, p.ring_len) : (p.pos + 1u);
+    const device half* k_base = kv_cache + size_t(kv_h) * p.kv_cap * HD;
+    const device half* v_base = kv_cache + size_t(p.n_kv + kv_h) * p.kv_cap * HD;
+
+    float m_sg = -INFINITY;
+    float l_sg = 0.0f;
+
+    if (E == 8u) {
+        const threadgroup float4* qr4 = (const threadgroup float4*)tg_q_rot;
+        const threadgroup float4* kr4 = (const threadgroup float4*)tg_k_rot;
+        const threadgroup float4* vr4 = (const threadgroup float4*)tg_v;
+        float4 q0 = qr4[lane * 2u], q1 = qr4[lane * 2u + 1u];
+        float4 o0 = float4(0.0f), o1 = float4(0.0f);
+        for (uint t = sg; t < kv_len; t += 8u) {
+            float4 k0, k1, v0, v1;
+            if (t == write_pos) {
+                k0 = kr4[lane * 2u]; k1 = kr4[lane * 2u + 1u];
+                v0 = vr4[lane * 2u]; v1 = vr4[lane * 2u + 1u];
+            } else {
+                const device half4* kr = (const device half4*)(k_base + size_t(t) * HD + lane * 8u);
+                const device half4* vr = (const device half4*)(v_base + size_t(t) * HD + lane * 8u);
+                k0 = float4(kr[0]); k1 = float4(kr[1]);
+                v0 = float4(vr[0]); v1 = float4(vr[1]);
+            }
+            float dot   = simd_sum(metal::dot(q0, k0) + metal::dot(q1, k1));
+            float m_new = metal::max(m_sg, dot);
+            float alpha = (m_sg == -INFINITY) ? 0.0f : metal::exp2(m_sg - m_new);
+            float w     = metal::exp2(dot - m_new);
+            l_sg = l_sg * alpha + w;
+            m_sg = m_new;
+            o0 = metal::fma(float4(w), v0, o0 * alpha);
+            o1 = metal::fma(float4(w), v1, o1 * alpha);
+        }
+        threadgroup float4* to4 = (threadgroup float4*)(tg_o + sg * HD);
+        to4[lane * 2u]      = o0;
+        to4[lane * 2u + 1u] = o1;
+    } else if (E == 4u) {
+        const threadgroup float4* qr4 = (const threadgroup float4*)tg_q_rot;
+        const threadgroup float4* kr4 = (const threadgroup float4*)tg_k_rot;
+        const threadgroup float4* vr4 = (const threadgroup float4*)tg_v;
+        float4 q0 = qr4[lane];
+        float4 o0 = float4(0.0f);
+        for (uint t = sg; t < kv_len; t += 8u) {
+            float4 k0, v0;
+            if (t == write_pos) {
+                k0 = kr4[lane]; v0 = vr4[lane];
+            } else {
+                k0 = float4(((const device half4*)(k_base + size_t(t) * HD + lane * 4u))[0]);
+                v0 = float4(((const device half4*)(v_base + size_t(t) * HD + lane * 4u))[0]);
+            }
+            float dot   = simd_sum(metal::dot(q0, k0));
+            float m_new = metal::max(m_sg, dot);
+            float alpha = (m_sg == -INFINITY) ? 0.0f : metal::exp2(m_sg - m_new);
+            float w     = metal::exp2(dot - m_new);
+            l_sg = l_sg * alpha + w;
+            m_sg = m_new;
+            o0 = metal::fma(float4(w), v0, o0 * alpha);
+        }
+        ((threadgroup float4*)(tg_o + sg * HD))[lane] = o0;
+    } else {
+        float2 q0 = float2(tg_q_rot[lane * 2u], tg_q_rot[lane * 2u + 1u]);
+        float2 o0 = float2(0.0f);
+        for (uint t = sg; t < kv_len; t += 8u) {
+            float2 k0, v0;
+            if (t == write_pos) {
+                k0 = float2(tg_k_rot[lane * 2u], tg_k_rot[lane * 2u + 1u]);
+                v0 = float2(tg_v[lane * 2u],     tg_v[lane * 2u + 1u]);
+            } else {
+                k0 = float2(((const device half2*)(k_base + size_t(t) * HD + lane * 2u))[0]);
+                v0 = float2(((const device half2*)(v_base + size_t(t) * HD + lane * 2u))[0]);
+            }
+            float dot   = simd_sum(metal::dot(q0, k0));
+            float m_new = metal::max(m_sg, dot);
+            float alpha = (m_sg == -INFINITY) ? 0.0f : metal::exp2(m_sg - m_new);
+            float w     = metal::exp2(dot - m_new);
+            l_sg = l_sg * alpha + w;
+            m_sg = m_new;
+            o0 = metal::fma(float2(w), v0, o0 * alpha);
+        }
+        tg_o[sg * HD + lane * 2u]      = o0.x;
+        tg_o[sg * HD + lane * 2u + 1u] = o0.y;
+    }
+
+    if (lane == 0u) {
+        tg_m[sg] = m_sg;
+        tg_l[sg] = l_sg;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (active) {
+        float m_glob = -INFINITY;
+        for (uint s = 0u; s < 8u; ++s) m_glob = metal::max(m_glob, tg_m[s]);
+        float l_glob = 0.0f;
+        float acc    = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) {
+            if (tg_l[s] > 0.0f) {
+                float sc = metal::exp2(tg_m[s] - m_glob);
+                l_glob += tg_l[s] * sc;
+                acc    += tg_o[s * HD + lid] * sc;
+            }
+        }
+        attn_out[qh * HD + lid] = half(acc / l_glob);
+    }
+}
+
+template [[host_name("llmoo_fd_qk_rope_kv_gqa_hd64")]]  [[kernel]] decltype(fd_qk_rope_kv_gqa_tmpl<64u>)  fd_qk_rope_kv_gqa_tmpl<64u>;
+template [[host_name("llmoo_fd_qk_rope_kv_gqa_hd128")]] [[kernel]] decltype(fd_qk_rope_kv_gqa_tmpl<128u>) fd_qk_rope_kv_gqa_tmpl<128u>;
+template [[host_name("llmoo_fd_qk_rope_kv_gqa_hd256")]] [[kernel]] decltype(fd_qk_rope_kv_gqa_tmpl<256u>) fd_qk_rope_kv_gqa_tmpl<256u>;
+
+// ============================================================================
+// 10. Fused Norms: Sandwich Norm, Residual+RMSNorm, Standalone RMSNorm, Softcap
+// ============================================================================
+kernel void llmoo_fd_postnorm_res_prenorm(
+    const device half*     x      [[buffer(0)]],
+    const device half*     branch [[buffer(1)]],
+    const device half*     w_post [[buffer(2)]],
+    const device half*     w_pre  [[buffer(3)]],
+    device half*           x_out  [[buffer(4)]],
+    device half*           h_out  [[buffer(5)]],
+    constant FdNormParams& p      [[buffer(6)]],
+    uint lid                      [[thread_position_in_threadgroup]],
+    uint sg                       [[simdgroup_index_in_threadgroup]],
+    uint lane                     [[thread_index_in_simdgroup]])
+{
+    threadgroup float sg_sum_post[8];
+    threadgroup float sg_sum_pre[8];
+    uint D = p.D;
+
+    float acc_post = 0.0f;
+    for (uint c = lid; c < D; c += 256u) {
+        float bv = float(branch[c]);
+        acc_post += bv * bv;
+    }
+    acc_post = simd_sum(acc_post);
+    if (lane == 0u) sg_sum_post[sg] = acc_post;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot_post = simd_sum((lane < 8u) ? sg_sum_post[lane] : 0.0f);
+    float inv_post = metal::precise::rsqrt(tot_post / float(D) + p.eps);
+
+    float acc_pre = 0.0f;
+    for (uint c = lid; c < D; c += 256u) {
+        float post_v = float(half(float(branch[c]) * inv_post * float(w_post[c])));
+        half x_new   = half(float(x[c]) + post_v);
+        x_out[c]     = x_new;
+        float xf     = float(x_new);
+        acc_pre     += xf * xf;
+    }
+    acc_pre = simd_sum(acc_pre);
+    if (lane == 0u) sg_sum_pre[sg] = acc_pre;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot_pre = simd_sum((lane < 8u) ? sg_sum_pre[lane] : 0.0f);
+    float inv_pre = metal::precise::rsqrt(tot_pre / float(D) + p.eps);
+
+    for (uint c = lid; c < D; c += 256u) {
+        h_out[c] = half(float(x_out[c]) * inv_pre * float(w_pre[c]));
+    }
+}
+
+kernel void llmoo_fd_res_rmsnorm(
+    const device half*     x      [[buffer(0)]],
+    const device half*     branch [[buffer(1)]],
+    const device half*     w_pre  [[buffer(2)]],
+    device half*           x_out  [[buffer(3)]],
+    device half*           h_out  [[buffer(4)]],
+    constant FdNormParams& p      [[buffer(5)]],
+    uint lid                      [[thread_position_in_threadgroup]],
+    uint sg                       [[simdgroup_index_in_threadgroup]],
+    uint lane                     [[thread_index_in_simdgroup]])
+{
+    threadgroup float sg_sums[8];
+    uint D = p.D;
+    float acc = 0.0f;
+    for (uint c = lid; c < D; c += 256u) {
+        half x_new = half(float(x[c]) + float(branch[c]));
+        x_out[c]   = x_new;
+        float xf   = float(x_new);
+        acc       += xf * xf;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) sg_sums[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+    float inv = metal::precise::rsqrt(tot / float(D) + p.eps);
+    for (uint c = lid; c < D; c += 256u) {
+        h_out[c] = half(float(x_out[c]) * inv * float(w_pre[c]));
+    }
+}
+
+kernel void llmoo_fd_rmsnorm(
+    const device half*     x     [[buffer(0)]],
+    const device half*     w_pre [[buffer(1)]],
+    device half*           h_out [[buffer(2)]],
+    constant FdNormParams& p     [[buffer(3)]],
+    uint lid                     [[thread_position_in_threadgroup]],
+    uint sg                      [[simdgroup_index_in_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]])
+{
+    threadgroup float sg_sums[8];
+    uint D = p.D;
+    float acc = 0.0f;
+    for (uint c = lid; c < D; c += 256u) {
+        float xf = float(x[c]);
+        acc += xf * xf;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) sg_sums[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+    float inv = metal::precise::rsqrt(tot / float(D) + p.eps);
+    for (uint c = lid; c < D; c += 256u) {
+        h_out[c] = half(float(x[c]) * inv * float(w_pre[c]));
+    }
+}
+
+kernel void llmoo_fd_logit_softcap(
+    device half*           logits [[buffer(0)]],
+    constant FdNormParams& p      [[buffer(1)]],
+    uint gid                      [[thread_position_in_grid]])
+{
+    if (gid < p.D) {
+        float v = float(logits[gid]);
+        logits[gid] = half(p.softcap * metal::tanh(v / p.softcap));
+    }
+}
+
+// ============================================================================
+// 11. Tuned LMHead + Partial Argmax (compile-time kFmt/kAux, N_SG=2, NR0=4 -> 576+ GB/s!)
+// ============================================================================
+kernel void llmoo_fd_lmhead_argmax_32(
+    const device half*     x        [[buffer(0)]],
+    const device uint32_t* buf0     [[buffer(1)]],
+    const device uint32_t* buf1     [[buffer(2)]],
+    const device uint32_t* buf2     [[buffer(3)]],
+    const device half*     bias     [[buffer(4)]],
+    device float*          part_val [[buffer(5)]],
+    device uint*           part_idx [[buffer(6)]],
+    constant FdGemvParams& p        [[buffer(7)]],
+    uint tg_id                      [[threadgroup_position_in_grid]],
+    uint sg                         [[simdgroup_index_in_threadgroup]],
+    uint lane                       [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_val[2];
+    threadgroup uint  tg_idx[2];
+
+    uint n_blk       = p.K >> 5;
+    uint aligned_blk = n_blk & ~7u;
+    uint blk_in      = lane >> 2;
+    uint sub         = lane & 3u;
+    const device half4* xv4 = (const device half4*)x;
+
+    float best_v = -INFINITY;
+    uint  best_i = 0xFFFFFFFFu;
+    uint chunk_start = tg_id * p.rows_per_tg + sg * 4u;
+    uint chunk_end   = metal::min((tg_id + 1u) * p.rows_per_tg, p.N);
+
+    for (uint out_row = chunk_start; out_row < chunk_end; out_row += 8u) {
+        uint r0 = out_row;
+        uint r1 = metal::min(out_row + 1u, p.N - 1u);
+        uint r2 = metal::min(out_row + 2u, p.N - 1u);
+        uint r3 = metal::min(out_row + 3u, p.N - 1u);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+        if (kFmt == 0u) {
+            const device char4* q0 = (const device char4*)buf0 + size_t(r0) * (p.K >> 2);
+            const device char4* q1 = (const device char4*)buf0 + size_t(r1) * (p.K >> 2);
+            const device char4* q2 = (const device char4*)buf0 + size_t(r2) * (p.K >> 2);
+            const device char4* q3 = (const device char4*)buf0 + size_t(r3) * (p.K >> 2);
+            const device half*  d0 = (const device half*)buf1  + size_t(r0) * n_blk;
+            const device half*  d1 = (const device half*)buf1  + size_t(r1) * n_blk;
+            const device half*  d2 = (const device half*)buf1  + size_t(r2) * n_blk;
+            const device half*  d3 = (const device half*)buf1  + size_t(r3) * n_blk;
+            for (uint b0 = 0u; b0 < aligned_blk; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                uint xi  = blk * 8u + sub * 2u;
+                float4 x0 = float4(xv4[xi]), x1 = float4(xv4[xi + 1u]);
+                a0 += gguf_dot_q8_0(q0, d0, x0, x1, blk, sub);
+                a1 += gguf_dot_q8_0(q1, d1, x0, x1, blk, sub);
+                a2 += gguf_dot_q8_0(q2, d2, x0, x1, blk, sub);
+                a3 += gguf_dot_q8_0(q3, d3, x0, x1, blk, sub);
+            }
+            if (aligned_blk + blk_in < n_blk) {
+                uint blk = aligned_blk + blk_in;
+                uint xi  = blk * 8u + sub * 2u;
+                float4 x0 = float4(xv4[xi]), x1 = float4(xv4[xi + 1u]);
+                a0 += gguf_dot_q8_0(q0, d0, x0, x1, blk, sub);
+                a1 += gguf_dot_q8_0(q1, d1, x0, x1, blk, sub);
+                a2 += gguf_dot_q8_0(q2, d2, x0, x1, blk, sub);
+                a3 += gguf_dot_q8_0(q3, d3, x0, x1, blk, sub);
+            }
+        } else if (kFmt == 1u) {
+            size_t rw = size_t(p.K >> 6) * 11u;
+            const device uint32_t* w0 = buf0 + size_t(r0) * rw;
+            const device uint32_t* w1 = buf0 + size_t(r1) * rw;
+            const device uint32_t* w2 = buf0 + size_t(r2) * rw;
+            const device uint32_t* w3 = buf0 + size_t(r3) * rw;
+            for (uint b0 = 0u; b0 < n_blk; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                if (blk < n_blk) {
+                    float4 xl = float4(xv4[blk * 8u + sub]);
+                    float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                    float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                    a0 += gguf_dot_q5_0(w0, xl, xh, xs, blk, sub);
+                    a1 += gguf_dot_q5_0(w1, xl, xh, xs, blk, sub);
+                    a2 += gguf_dot_q5_0(w2, xl, xh, xs, blk, sub);
+                    a3 += gguf_dot_q5_0(w3, xl, xh, xs, blk, sub);
+                }
+            }
+        } else if (kFmt == 2u) {
+            const device uint32_t* q0 = buf0 + size_t(r0) * (p.K >> 3);
+            const device uint32_t* q1 = buf0 + size_t(r1) * (p.K >> 3);
+            const device uint32_t* q2 = buf0 + size_t(r2) * (p.K >> 3);
+            const device uint32_t* q3 = buf0 + size_t(r3) * (p.K >> 3);
+            const device uint32_t* h0 = buf1 + size_t(r0) * n_blk;
+            const device uint32_t* h1 = buf1 + size_t(r1) * n_blk;
+            const device uint32_t* h2 = buf1 + size_t(r2) * n_blk;
+            const device uint32_t* h3 = buf1 + size_t(r3) * n_blk;
+            const device half2*    m0 = (const device half2*)buf2 + size_t(r0) * n_blk;
+            const device half2*    m1 = (const device half2*)buf2 + size_t(r1) * n_blk;
+            const device half2*    m2 = (const device half2*)buf2 + size_t(r2) * n_blk;
+            const device half2*    m3 = (const device half2*)buf2 + size_t(r3) * n_blk;
+            for (uint b0 = 0u; b0 < n_blk; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                if (blk < n_blk) {
+                    float4 xl = float4(xv4[blk * 8u + sub]);
+                    float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                    float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                    a0 += gguf_dot_q5_1(q0, h0, m0, xl, xh, xs, blk, sub);
+                    a1 += gguf_dot_q5_1(q1, h1, m1, xl, xh, xs, blk, sub);
+                    a2 += gguf_dot_q5_1(q2, h2, m2, xl, xh, xs, blk, sub);
+                    a3 += gguf_dot_q5_1(q3, h3, m3, xl, xh, xs, blk, sub);
+                }
+            }
+        } else if (kFmt == 3u) {
+            const device uint32_t* q0 = buf0 + size_t(r0) * (p.K >> 3);
+            const device uint32_t* q1 = buf0 + size_t(r1) * (p.K >> 3);
+            const device uint32_t* q2 = buf0 + size_t(r2) * (p.K >> 3);
+            const device uint32_t* q3 = buf0 + size_t(r3) * (p.K >> 3);
+            const device half*     d0 = (const device half*)buf1 + size_t(r0) * n_blk;
+            const device half*     d1 = (const device half*)buf1 + size_t(r1) * n_blk;
+            const device half*     d2 = (const device half*)buf1 + size_t(r2) * n_blk;
+            const device half*     d3 = (const device half*)buf1 + size_t(r3) * n_blk;
+            for (uint b0 = 0u; b0 < n_blk; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                if (blk < n_blk) {
+                    float4 xl = float4(xv4[blk * 8u + sub]);
+                    float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                    float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                    a0 += gguf_dot_q4_0(q0, d0, xl, xh, xs, blk, sub);
+                    a1 += gguf_dot_q4_0(q1, d1, xl, xh, xs, blk, sub);
+                    a2 += gguf_dot_q4_0(q2, d2, xl, xh, xs, blk, sub);
+                    a3 += gguf_dot_q4_0(q3, d3, xl, xh, xs, blk, sub);
+                }
+            }
+        } else {
+            const device uint32_t* q0 = buf0 + size_t(r0) * (p.K >> 3);
+            const device uint32_t* q1 = buf0 + size_t(r1) * (p.K >> 3);
+            const device uint32_t* q2 = buf0 + size_t(r2) * (p.K >> 3);
+            const device uint32_t* q3 = buf0 + size_t(r3) * (p.K >> 3);
+            const device half2*    m0 = (const device half2*)buf1 + size_t(r0) * n_blk;
+            const device half2*    m1 = (const device half2*)buf1 + size_t(r1) * n_blk;
+            const device half2*    m2 = (const device half2*)buf1 + size_t(r2) * n_blk;
+            const device half2*    m3 = (const device half2*)buf1 + size_t(r3) * n_blk;
+            for (uint b0 = 0u; b0 < n_blk; b0 += 8u) {
+                uint blk = b0 + blk_in;
+                if (blk < n_blk) {
+                    float4 xl = float4(xv4[blk * 8u + sub]);
+                    float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                    float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                    a0 += gguf_dot_q4_1(q0, m0, xl, xh, xs, blk, sub);
+                    a1 += gguf_dot_q4_1(q1, m1, xl, xh, xs, blk, sub);
+                    a2 += gguf_dot_q4_1(q2, m2, xl, xh, xs, blk, sub);
+                    a3 += gguf_dot_q4_1(q3, m3, xl, xh, xs, blk, sub);
+                }
+            }
+        }
+        float t0 = simd_sum(a0), t1 = simd_sum(a1), t2 = simd_sum(a2), t3 = simd_sum(a3);
+        if (lane == 0u) {
+            float v0 = float(half((kAux != 0u) ? (t0 + float(bias[r0])) : t0));
+            if (v0 > best_v || (v0 == best_v && r0 < best_i)) { best_v = v0; best_i = r0; }
+            if (out_row + 1u < chunk_end) {
+                float v1 = float(half((kAux != 0u) ? (t1 + float(bias[out_row + 1u])) : t1));
+                if (v1 > best_v || (v1 == best_v && (out_row + 1u) < best_i)) { best_v = v1; best_i = out_row + 1u; }
+            }
+            if (out_row + 2u < chunk_end) {
+                float v2 = float(half((kAux != 0u) ? (t2 + float(bias[out_row + 2u])) : t2));
+                if (v2 > best_v || (v2 == best_v && (out_row + 2u) < best_i)) { best_v = v2; best_i = out_row + 2u; }
+            }
+            if (out_row + 3u < chunk_end) {
+                float v3 = float(half((kAux != 0u) ? (t3 + float(bias[out_row + 3u])) : t3));
+                if (v3 > best_v || (v3 == best_v && (out_row + 3u) < best_i)) { best_v = v3; best_i = out_row + 3u; }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        tg_val[sg] = best_v;
+        tg_idx[sg] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane == 0u) {
+        float v0 = tg_val[0], v1 = tg_val[1];
+        uint  i0 = tg_idx[0], i1 = tg_idx[1];
+        bool pick1 = (v1 > v0) || (v1 == v0 && i1 < i0);
+        part_val[tg_id] = pick1 ? v1 : v0;
+        part_idx[tg_id] = pick1 ? i1 : i0;
+    }
+}
+
+kernel void llmoo_fd_lmhead_argmax_256(
+    const device half*     x        [[buffer(0)]],
+    const device uint32_t* buf0     [[buffer(1)]],
+    const device uint32_t* buf1     [[buffer(2)]],
+    const device half*     bias     [[buffer(3)]],
+    device float*          part_val [[buffer(4)]],
+    device uint*           part_idx [[buffer(5)]],
+    constant FdGemvParams& p        [[buffer(6)]],
+    uint tg_id                      [[threadgroup_position_in_grid]],
+    uint sg                         [[simdgroup_index_in_threadgroup]],
+    uint lane                       [[thread_index_in_simdgroup]])
+{
+    threadgroup float tg_val[2];
+    threadgroup uint  tg_idx[2];
+
+    uint n_sb   = p.K >> 8;
+    uint sb_u32 = (kFmt == 5u) ? 36u : ((kFmt == 6u) ? 44u : ((kFmt == 7u) ? 52u : 34u));
+    uint x_lo_v4, x_hi_v4;
+    if (kFmt == 5u || kFmt == 6u) {
+        uint g = lane >> 3, sub = lane & 7u;
+        x_lo_v4 = (2u * g) * 8u + sub; x_hi_v4 = x_lo_v4 + 8u;
+    } else if (kFmt == 7u) {
+        uint blk = lane >> 4, qpair = (lane >> 3) & 1u, sub = lane & 7u;
+        x_lo_v4 = blk * 32u + qpair * 8u + sub; x_hi_v4 = x_lo_v4 + 16u;
+    } else {
+        uint ib = lane >> 2, sub = lane & 3u;
+        x_lo_v4 = ib * 8u + sub; x_hi_v4 = x_lo_v4 + 4u;
+    }
+    const device half4* xv4 = (const device half4*)x;
+    float best_v = -INFINITY;
+    uint  best_i = 0xFFFFFFFFu;
+    uint chunk_start = tg_id * p.rows_per_tg + sg * 4u;
+    uint chunk_end   = metal::min((tg_id + 1u) * p.rows_per_tg, p.N);
+
+    for (uint out_row = chunk_start; out_row < chunk_end; out_row += 8u) {
+        uint r0 = out_row;
+        uint r1 = metal::min(out_row + 1u, p.N - 1u);
+        uint r2 = metal::min(out_row + 2u, p.N - 1u);
+        uint r3 = metal::min(out_row + 3u, p.N - 1u);
+        const device uint32_t* w0 = buf0 + size_t(r0) * n_sb * sb_u32;
+        const device uint32_t* w1 = buf0 + size_t(r1) * n_sb * sb_u32;
+        const device uint32_t* w2 = buf0 + size_t(r2) * n_sb * sb_u32;
+        const device uint32_t* w3 = buf0 + size_t(r3) * n_sb * sb_u32;
+        const device half*     d0 = (const device half*)buf1 + size_t(r0) * n_sb;
+        const device half*     d1 = (const device half*)buf1 + size_t(r1) * n_sb;
+        const device half*     d2 = (const device half*)buf1 + size_t(r2) * n_sb;
+        const device half*     d3 = (const device half*)buf1 + size_t(r3) * n_sb;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint sbi = 0u; sbi < n_sb; ++sbi) {
+            float4 xl = float4(xv4[sbi * 64u + x_lo_v4]);
+            float4 xh = float4(xv4[sbi * 64u + x_hi_v4]);
+            float xl_s = xl.x + xl.y + xl.z + xl.w;
+            float xh_s = xh.x + xh.y + xh.z + xh.w;
+            if (kFmt == 5u) {
+                a0 += gguf_dot_q4_k(w0 + sbi*36u, xl, xh, xl_s, xh_s, lane);
+                a1 += gguf_dot_q4_k(w1 + sbi*36u, xl, xh, xl_s, xh_s, lane);
+                a2 += gguf_dot_q4_k(w2 + sbi*36u, xl, xh, xl_s, xh_s, lane);
+                a3 += gguf_dot_q4_k(w3 + sbi*36u, xl, xh, xl_s, xh_s, lane);
+            } else if (kFmt == 6u) {
+                a0 += gguf_dot_q5_k(w0 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+                a1 += gguf_dot_q5_k(w1 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+                a2 += gguf_dot_q5_k(w2 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+                a3 += gguf_dot_q5_k(w3 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+            } else if (kFmt == 7u) {
+                a0 += gguf_dot_q6_k(w0 + sbi*52u, d0[sbi], xl, xh, xl_s, xh_s, lane);
+                a1 += gguf_dot_q6_k(w1 + sbi*52u, d1[sbi], xl, xh, xl_s, xh_s, lane);
+                a2 += gguf_dot_q6_k(w2 + sbi*52u, d2[sbi], xl, xh, xl_s, xh_s, lane);
+                a3 += gguf_dot_q6_k(w3 + sbi*52u, d3[sbi], xl, xh, xl_s, xh_s, lane);
+            } else {
+                a0 += gguf_dot_iq4_xs(w0 + sbi*34u, xl, xh, lane);
+                a1 += gguf_dot_iq4_xs(w1 + sbi*34u, xl, xh, lane);
+                a2 += gguf_dot_iq4_xs(w2 + sbi*34u, xl, xh, lane);
+                a3 += gguf_dot_iq4_xs(w3 + sbi*34u, xl, xh, lane);
+            }
+        }
+        float t0 = simd_sum(a0), t1 = simd_sum(a1), t2 = simd_sum(a2), t3 = simd_sum(a3);
+        if (lane == 0u) {
+            float v0 = float(half((kAux != 0u) ? (t0 + float(bias[r0])) : t0));
+            if (v0 > best_v || (v0 == best_v && r0 < best_i)) { best_v = v0; best_i = r0; }
+            if (out_row + 1u < chunk_end) {
+                float v1 = float(half((kAux != 0u) ? (t1 + float(bias[out_row + 1u])) : t1));
+                if (v1 > best_v || (v1 == best_v && (out_row + 1u) < best_i)) { best_v = v1; best_i = out_row + 1u; }
+            }
+            if (out_row + 2u < chunk_end) {
+                float v2 = float(half((kAux != 0u) ? (t2 + float(bias[out_row + 2u])) : t2));
+                if (v2 > best_v || (v2 == best_v && (out_row + 2u) < best_i)) { best_v = v2; best_i = out_row + 2u; }
+            }
+            if (out_row + 3u < chunk_end) {
+                float v3 = float(half((kAux != 0u) ? (t3 + float(bias[out_row + 3u])) : t3));
+                if (v3 > best_v || (v3 == best_v && (out_row + 3u) < best_i)) { best_v = v3; best_i = out_row + 3u; }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        tg_val[sg] = best_v;
+        tg_idx[sg] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane == 0u) {
+        float v0 = tg_val[0], v1 = tg_val[1];
+        uint  i0 = tg_idx[0], i1 = tg_idx[1];
+        bool pick1 = (v1 > v0) || (v1 == v0 && i1 < i0);
+        part_val[tg_id] = pick1 ? v1 : v0;
+        part_idx[tg_id] = pick1 ? i1 : i0;
+    }
+}
+
+kernel void llmoo_fd_argmax_final(
+    const device float* part_val [[buffer(0)]],
+    const device uint*  part_idx [[buffer(1)]],
+    device int*         out_tok  [[buffer(2)]],
+    constant uint&      n_part   [[buffer(3)]],
+    uint lid                     [[thread_position_in_threadgroup]],
+    uint sg                      [[simdgroup_index_in_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]])
+{
+    threadgroup float sg_val[8];
+    threadgroup uint  sg_idx[8];
+    float best_v = -INFINITY;
+    uint  best_i = 0xFFFFFFFFu;
+    for (uint i = lid; i < n_part; i += 256u) {
+        float v = part_val[i];
+        uint  idx = part_idx[i];
+        if (v > best_v || (v == best_v && idx < best_i)) {
+            best_v = v;
+            best_i = idx;
+        }
+    }
+    float sm = simd_max(best_v);
+    uint  si = simd_min((best_v == sm) ? best_i : 0xFFFFFFFFu);
+    if (lane == 0u) { sg_val[sg] = sm; sg_idx[sg] = si; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float gv = (lane < 8u) ? sg_val[lane] : -INFINITY;
+        uint  gi = (lane < 8u) ? sg_idx[lane] : 0xFFFFFFFFu;
+        float gm = simd_max(gv);
+        uint  wi = simd_min((gv == gm) ? gi : 0xFFFFFFFFu);
+        if (lane == 0u) out_tok[0] = int(wi);
+    }
+}
+
+// ============================================================================
+// 12. 550+ GB/s Vectorized half4 Direct Metal Dequant (Prefill M > 1 -> Apple M5 NAX mx::matmul!)
+//     4 SGs/TG = 128 threads = 4 rows/TG, compile-time kFmt, 100% coalesced reads + half4 writes!
+// ============================================================================
+kernel void llmoo_gguf_dequant_f16_fast(
+    const device uint32_t*  buf0 [[buffer(0)]],
+    const device uint32_t*  buf1 [[buffer(1)]],
+    const device uint32_t*  buf2 [[buffer(2)]],
+    device half*            Y    [[buffer(3)]],
+    constant FdDequantParams& p  [[buffer(4)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint  sg                     [[simdgroup_index_in_threadgroup]],
+    uint  lane                   [[thread_index_in_simdgroup]])
+{
+    uint local_row = tgid.y * 4u + sg;
+    if (local_row >= p.N) return;
+    uint row    = p.row_off + local_row;
+    uint K      = p.K;
+    uint n_g8   = K >> 3;
+    uint tile_g8 = ((n_g8 + p.k_tiles - 1u) / p.k_tiles + 31u) & ~31u;
+    uint t_beg  = tgid.x * tile_g8;
+    uint t_end  = metal::min(t_beg + tile_g8, n_g8);
+    if (t_beg >= t_end) return;
+
+    device half4* y4 = (device half4*)(Y + size_t(local_row) * K);
+
+    if (kFmt == 0u) {
+        uint n_blk = K >> 5;
+        const device char4* qs = (const device char4*)buf0 + size_t(row) * (K >> 2);
+        const device half*  ds = (const device half*)buf1  + size_t(row) * n_blk;
+        for (uint tid_x = t_beg + lane; tid_x < t_end; tid_x += 32u) {
+            uint blk = tid_x >> 2;
+            uint sub = tid_x & 3u;
+            float dv = float(ds[blk]);
+            char4 c0 = qs[blk * 8u + sub * 2u];
+            char4 c1 = qs[blk * 8u + sub * 2u + 1u];
+            uint o4  = blk * 8u + sub * 2u;
+            y4[o4]      = half4(float4(c0) * dv);
+            y4[o4 + 1u] = half4(float4(c1) * dv);
+        }
+    } else if (kFmt == 1u) {
+        const device uint32_t* w_row = buf0 + size_t(row) * (K >> 6) * 11u;
+        for (uint tid_x = t_beg + lane; tid_x < t_end; tid_x += 32u) {
+            uint blk = tid_x >> 2;
+            uint sub = tid_x & 3u;
+            const device uint32_t* bp = w_row + (blk >> 1) * 11u;
+            uint hp      = blk & 1u;
+            uint32_t q4  = bp[hp * 4u + sub];
+            uint32_t qhb = bp[8u + hp];
+            half2 dd     = as_type<half2>(bp[10u]);
+            float dv     = float(hp == 0u ? dd.x : dd.y);
+            float mv     = -16.0f * dv;
+            uint hb_lo = qhb >> (sub * 4u);
+            uint hb_hi = qhb >> (16u + sub * 4u);
+            float4 vlo = float4(
+                float(((q4>> 0u)&0xFu)|((hb_lo&1u)<<4)),
+                float(((q4>> 8u)&0xFu)|((hb_lo&2u)<<3)),
+                float(((q4>>16u)&0xFu)|((hb_lo&4u)<<2)),
+                float(((q4>>24u)&0xFu)|((hb_lo&8u)<<1))) * dv + mv;
+            float4 vhi = float4(
+                float(((q4>> 4u)&0xFu)|((hb_hi&1u)<<4)),
+                float(((q4>>12u)&0xFu)|((hb_hi&2u)<<3)),
+                float(((q4>>20u)&0xFu)|((hb_hi&4u)<<2)),
+                float(((q4>>28u)&0xFu)|((hb_hi&8u)<<1))) * dv + mv;
+            uint o4 = blk * 8u + sub;
+            y4[o4]      = half4(vlo);
+            y4[o4 + 4u] = half4(vhi);
+        }
+    } else if (kFmt == 2u) {
+        uint n_blk = K >> 5;
+        const device uint32_t* qs = buf0 + size_t(row) * (K >> 3);
+        const device uint32_t* qh = buf1 + size_t(row) * n_blk;
+        for (uint tid_x = t_beg + lane; tid_x < t_end; tid_x += 32u) {
+            uint blk = tid_x >> 2;
+            uint sub = tid_x & 3u;
+            uint32_t q4  = qs[blk * 4u + sub];
+            uint32_t qhb = qh[blk];
+            uint hb_lo = qhb >> (sub * 4u);
+            uint hb_hi = qhb >> (16u + sub * 4u);
+            half2 dm = ((const device half2*)buf2)[size_t(row) * n_blk + blk];
+            float dv = float(dm.x), mv = float(dm.y);
+            float4 vlo = float4(
+                float(((q4>> 0u)&0xFu)|((hb_lo&1u)<<4)),
+                float(((q4>> 8u)&0xFu)|((hb_lo&2u)<<3)),
+                float(((q4>>16u)&0xFu)|((hb_lo&4u)<<2)),
+                float(((q4>>24u)&0xFu)|((hb_lo&8u)<<1))) * dv + mv;
+            float4 vhi = float4(
+                float(((q4>> 4u)&0xFu)|((hb_hi&1u)<<4)),
+                float(((q4>>12u)&0xFu)|((hb_hi&2u)<<3)),
+                float(((q4>>20u)&0xFu)|((hb_hi&4u)<<2)),
+                float(((q4>>28u)&0xFu)|((hb_hi&8u)<<1))) * dv + mv;
+            uint o4 = blk * 8u + sub;
+            y4[o4]      = half4(vlo);
+            y4[o4 + 4u] = half4(vhi);
+        }
+    } else if (kFmt == 3u || kFmt == 4u) {
+        uint n_blk = K >> 5;
+        const device uint32_t* qs = buf0 + size_t(row) * (K >> 3);
+        for (uint tid_x = t_beg + lane; tid_x < t_end; tid_x += 32u) {
+            uint blk = tid_x >> 2;
+            uint sub = tid_x & 3u;
+            uint32_t q4 = qs[blk * 4u + sub];
+            float dv, mv;
+            if (kFmt == 3u) {
+                dv = float(((const device half*)buf1)[size_t(row) * n_blk + blk]);
+                mv = -8.0f * dv;
+            } else {
+                half2 dm = ((const device half2*)buf1)[size_t(row) * n_blk + blk];
+                dv = float(dm.x); mv = float(dm.y);
+            }
+            float4 vlo = float4(float((q4>>0u)&0xFu), float((q4>>8u)&0xFu),
+                                float((q4>>16u)&0xFu), float((q4>>24u)&0xFu)) * dv + mv;
+            float4 vhi = float4(float((q4>>4u)&0xFu), float((q4>>12u)&0xFu),
+                                float((q4>>20u)&0xFu), float((q4>>28u)&0xFu)) * dv + mv;
+            uint o4 = blk * 8u + sub;
+            y4[o4]      = half4(vlo);
+            y4[o4 + 4u] = half4(vhi);
+        }
+    } else if (kFmt == 5u) {
+        uint n_sb = K >> 8;
+        const device uint32_t* w0 = buf0 + size_t(row) * n_sb * 36u;
+        uint g = lane >> 3, sub = lane & 7u;
+        for (uint tid_x = t_beg + lane; tid_x < t_end; tid_x += 32u) {
+            uint sbi = tid_x >> 5;
+            const device uint32_t* sb = w0 + sbi * 36u;
+            half2 dm = as_type<half2>(sb[0]);
+            uint sc0, m0, sc1, m1;
+            gguf_k4_scale_min(2u * g,      sb[1], sb[2], sb[3], sc0, m0);
+            gguf_k4_scale_min(2u * g + 1u, sb[1], sb[2], sb[3], sc1, m1);
+            float d0 = float(dm.x) * float(sc0), mn0 = float(dm.y) * float(m0);
+            float d1 = float(dm.x) * float(sc1), mn1 = float(dm.y) * float(m1);
+            uint32_t q4 = sb[4u + lane];
+            float4 vlo = float4(float((q4>>0u)&0xFu), float((q4>>8u)&0xFu),
+                                float((q4>>16u)&0xFu), float((q4>>24u)&0xFu)) * d0 - mn0;
+            float4 vhi = float4(float((q4>>4u)&0xFu), float((q4>>12u)&0xFu),
+                                float((q4>>20u)&0xFu), float((q4>>28u)&0xFu)) * d1 - mn1;
+            uint o4 = sbi * 64u + (2u * g) * 8u + sub;
+            y4[o4]      = half4(vlo);
+            y4[o4 + 8u] = half4(vhi);
+        }
+    } else if (kFmt == 6u) {
+        uint n_sb = K >> 8;
+        const device uint32_t* w0 = buf0 + size_t(row) * n_sb * 44u;
+        uint g = lane >> 3, sub = lane & 7u;
+        uint sh0 = 2u * g, sh1 = sh0 + 1u;
+        for (uint tid_x = t_beg + lane; tid_x < t_end; tid_x += 32u) {
+            uint sbi = tid_x >> 5;
+            const device uint32_t* sb = w0 + sbi * 44u;
+            half2 dm = as_type<half2>(sb[0]);
+            uint sc0, m0, sc1, m1;
+            gguf_k4_scale_min(sh0, sb[1], sb[2], sb[3], sc0, m0);
+            gguf_k4_scale_min(sh1, sb[1], sb[2], sb[3], sc1, m1);
+            float d0 = float(dm.x) * float(sc0), mn0 = float(dm.y) * float(m0);
+            float d1 = float(dm.x) * float(sc1), mn1 = float(dm.y) * float(m1);
+            uint32_t qh4 = sb[4u + sub];
+            uint32_t q4  = sb[12u + lane];
+            float4 vlo = float4(
+                float(((q4>> 0u)&0xFu)|(((qh4>>( 0u+sh0))&1u)<<4)),
+                float(((q4>> 8u)&0xFu)|(((qh4>>( 8u+sh0))&1u)<<4)),
+                float(((q4>>16u)&0xFu)|(((qh4>>(16u+sh0))&1u)<<4)),
+                float(((q4>>24u)&0xFu)|(((qh4>>(24u+sh0))&1u)<<4))) * d0 - mn0;
+            float4 vhi = float4(
+                float(((q4>> 4u)&0xFu)|(((qh4>>( 0u+sh1))&1u)<<4)),
+                float(((q4>>12u)&0xFu)|(((qh4>>( 8u+sh1))&1u)<<4)),
+                float(((q4>>20u)&0xFu)|(((qh4>>(16u+sh1))&1u)<<4)),
+                float(((q4>>28u)&0xFu)|(((qh4>>(24u+sh1))&1u)<<4))) * d1 - mn1;
+            uint o4 = sbi * 64u + sh0 * 8u + sub;
+            y4[o4]      = half4(vlo);
+            y4[o4 + 8u] = half4(vhi);
+        }
+    } else if (kFmt == 7u) {
+        uint n_sb  = K >> 8;
+        const device uint32_t* w0 = buf0 + size_t(row) * n_sb * 52u;
+        const device half*     ds = (const device half*)buf1 + size_t(row) * n_sb;
+        uint blk   = lane >> 4;
+        uint qpair = (lane >> 3) & 1u;
+        uint sub   = lane & 7u;
+        uint is    = sub >> 2;
+        uint qh_sh = qpair * 2u;
+        for (uint tid_x = t_beg + lane; tid_x < t_end; tid_x += 32u) {
+            uint sbi = tid_x >> 5;
+            const device uint32_t* sb = w0 + sbi * 52u;
+            float dv = float(ds[sbi]);
+            uint32_t ql4 = sb[lane];
+            uint32_t qh4 = sb[32u + blk * 8u + sub];
+            const device int8_t* sc_ptr = (const device int8_t*)(sb + 48u);
+            float d_lo = dv * float(sc_ptr[blk * 8u + qpair * 2u + is]);
+            float d_hi = dv * float(sc_ptr[blk * 8u + qpair * 2u + 4u + is]);
+            uint32_t qh_lo_b = qh4 >> qh_sh;
+            uint32_t qh_hi_b = qh4 >> (qh_sh + 4u);
+            float4 vlo = (float4(
+                float(((ql4>> 0u)&0xFu)|(((qh_lo_b>> 0u)&3u)<<4)),
+                float(((ql4>> 8u)&0xFu)|(((qh_lo_b>> 8u)&3u)<<4)),
+                float(((ql4>>16u)&0xFu)|(((qh_lo_b>>16u)&3u)<<4)),
+                float(((ql4>>24u)&0xFu)|(((qh_lo_b>>24u)&3u)<<4))) - 32.0f) * d_lo;
+            float4 vhi = (float4(
+                float(((ql4>> 4u)&0xFu)|(((qh_hi_b>> 0u)&3u)<<4)),
+                float(((ql4>>12u)&0xFu)|(((qh_hi_b>> 8u)&3u)<<4)),
+                float(((ql4>>20u)&0xFu)|(((qh_hi_b>>16u)&3u)<<4)),
+                float(((ql4>>28u)&0xFu)|(((qh_hi_b>>24u)&3u)<<4))) - 32.0f) * d_hi;
+            uint o4 = sbi * 64u + blk * 32u + qpair * 8u + sub;
+            y4[o4]       = half4(vlo);
+            y4[o4 + 16u] = half4(vhi);
+        }
+    } else {
+        uint n_sb = K >> 8;
+        const device uint32_t* w0 = buf0 + size_t(row) * n_sb * 34u;
+        uint ib = lane >> 2, sub = lane & 3u;
+        for (uint tid_x = t_beg + lane; tid_x < t_end; tid_x += 32u) {
+            uint sbi = tid_x >> 5;
+            const device uint32_t* sb = w0 + sbi * 34u;
+            uint32_t hdr0 = sb[0], sl = sb[1];
+            float d_val = float(as_type<half>(ushort(hdr0 & 0xFFFFu)));
+            uint sh = hdr0 >> 16;
+            uint ls = ((sl >> (4u * ib)) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
+            float dl = d_val * float(int(ls) - 32);
+            uint32_t q4 = sb[2u + lane];
+            float4 vlo = float4(
+                float(kvalues_iq4nl[(q4>> 0u)&0xFu]),
+                float(kvalues_iq4nl[(q4>> 8u)&0xFu]),
+                float(kvalues_iq4nl[(q4>>16u)&0xFu]),
+                float(kvalues_iq4nl[(q4>>24u)&0xFu])) * dl;
+            float4 vhi = float4(
+                float(kvalues_iq4nl[(q4>> 4u)&0xFu]),
+                float(kvalues_iq4nl[(q4>>12u)&0xFu]),
+                float(kvalues_iq4nl[(q4>>20u)&0xFu]),
+                float(kvalues_iq4nl[(q4>>28u)&0xFu])) * dl;
+            uint o4 = sbi * 64u + ib * 8u + sub;
+            y4[o4]      = half4(vlo);
+            y4[o4 + 4u] = half4(vhi);
+        }
+    }
+}
+
+// ============================================================================
+// 13. Native Apple M5 Metal 4.0 NAX 64x64x32 Quantized Matmul (128 TFLOPS NAX, 0 DRAM FP16 writes!)
+//     4 SGs/TG = 128 threads, 16x64 per SG (4 NAX frags), ONLY 5 KB TG mem (Ws4[64][10]), 0 epilogue barriers!
+// ============================================================================
+#if __METAL_VERSION__ >= 400
+inline void llmoo_nax_mma_16x32x16(
+    thread metal::vec<float, 8>& Cn0,
+    thread metal::vec<float, 8>& Cn1,
+    const thread metal::vec<half, 8>& A,
+    const thread metal::vec<half, 8>& Bn0,
+    const thread metal::vec<half, 8>& Bn1)
+{
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> gemm_op;
+    auto ct_a = gemm_op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto ct_b = gemm_op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto ct_c = gemm_op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(ct_a)>,
+        metal::remove_addrspace_t<decltype(ct_b)>,
+        float>();
+    for (short i = 0; i < 8; ++i) ct_a[i] = A[i];
+    for (short i = 0; i < 8; ++i) { ct_b[i] = Bn0[i]; ct_b[8 + i] = Bn1[i]; }
+    for (short i = 0; i < 8; ++i) { ct_c[i] = Cn0[i]; ct_c[8 + i] = Cn1[i]; }
+    gemm_op.run(ct_a, ct_b, ct_c);
+    for (short i = 0; i < 8; ++i) { Cn0[i] = ct_c[i]; Cn1[i] = ct_c[8 + i]; }
+}
+#endif
+
+kernel void llmoo_gguf_qmm_64x64(
+    const device half*     X    [[buffer(0)]],
+    const device uint32_t* buf0 [[buffer(1)]],
+    const device uint32_t* buf1 [[buffer(2)]],
+    const device uint32_t* buf2 [[buffer(3)]],
+    const device half*     bias [[buffer(4)]],
+    device half*           Y    [[buffer(5)]],
+    constant FdQmmParams&  p    [[buffer(6)]],
+    uint2 tgid                  [[threadgroup_position_in_grid]],
+    uint  lid                   [[thread_index_in_threadgroup]],
+    uint  sg                    [[simdgroup_index_in_threadgroup]],
+    uint  lane                  [[thread_index_in_simdgroup]])
+{
+#if __METAL_VERSION__ >= 400
+    const bool has_bias  = ((kAux & 1u) != 0u);
+    const bool use_bm128 = ((kAux & 2u) != 0u);
+    uint n0 = tgid.x * 64u;
+    uint m0 = tgid.y * (use_bm128 ? 128u : 64u);
+    if (m0 >= p.M || n0 >= p.N) return;
+
+    // BK = 64: 64 x 72 halves = 9,216 bytes (2x fewer barriers + 2x weight reuse in BM=128!)
+    threadgroup half4 Ws4[64][18];
+
+    metal::vec<float, 8> C00(0.0f), C01(0.0f), C02(0.0f), C03(0.0f);
+    metal::vec<float, 8> C10(0.0f), C11(0.0f), C12(0.0f), C13(0.0f);
+
+    uint qid    = lane >> 2;
+    uint fm     = ((qid & 4u) | ((lane >> 1) & 3u)); // 0..7
+    uint fn     = ((qid & 2u) | (lane & 1u)) * 4u;   // 0, 4, 8, 12
+    uint fn4    = fn >> 2;                           // 0, 1, 2, 3
+    uint sg_off = sg * (use_bm128 ? 32u : 16u);
+    uint r0_m   = m0 + sg_off + fm;
+    uint r1_m   = r0_m + 8u;
+    uint r2_m   = r0_m + 16u;
+    uint r3_m   = r0_m + 24u;
+    bool v_r0   = (r0_m < p.M);
+    bool v_r1   = (r1_m < p.M);
+    bool v_r2   = use_bm128 && (r2_m < p.M);
+    bool v_r3   = use_bm128 && (r3_m < p.M);
+
+    uint r_b    = lid >> 2;  // 0..31
+    uint sub    = lid & 3u;  // 0..3
+    uint K      = p.K;
+    uint n_blk  = K >> 5;
+    uint n_sb   = K >> 8;
+
+    const device half4* x_row0 = (const device half4*)(X + size_t(v_r0 ? r0_m : 0u) * K);
+    const device half4* x_row1 = (const device half4*)(X + size_t(v_r1 ? r1_m : 0u) * K);
+    const device half4* x_row2 = (const device half4*)(X + size_t(v_r2 ? r2_m : 0u) * K);
+    const device half4* x_row3 = (const device half4*)(X + size_t(v_r3 ? r3_m : 0u) * K);
+
+    for (uint k0 = 0u; k0 < K; k0 += 64u) {
+        // 1. Dequantize 64 rows x 64 elems directly into Ws4[64][0..15] with vectorized half4 stores!
+        uint blk0 = k0 >> 5;
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            uint n_loc = r_b + pass * 32u;
+            uint row_w = metal::min(n0 + n_loc, p.N - 1u);
+            if (kFmt == 5u) {
+                // Q4_K: single read decodes BOTH 32-elem halves (low & high nibbles of the same uint32!)
+                uint sbi = k0 >> 8;
+                uint g   = (blk0 & 7u) >> 1; // 0..3
+                const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 36u;
+                half2 dm = as_type<half2>(sb[0]);
+                uint sc0, mn0, sc1, mn1;
+                gguf_k4_scale_min(2u * g,      sb[1], sb[2], sb[3], sc0, mn0);
+                gguf_k4_scale_min(2u * g + 1u, sb[1], sb[2], sb[3], sc1, mn1);
+                float d0 = float(dm.x) * float(sc0), m0v = float(dm.y) * float(mn0);
+                float d1 = float(dm.x) * float(sc1), m1v = float(dm.y) * float(mn1);
+                uint32_t q0 = sb[4u + g * 8u + sub * 2u];
+                uint32_t q1 = sb[4u + g * 8u + sub * 2u + 1u];
+                Ws4[n_loc][sub * 2u]      = half4(float4(float((q0>>0u)&0xFu), float((q0>>8u)&0xFu), float((q0>>16u)&0xFu), float((q0>>24u)&0xFu)) * d0 - m0v);
+                Ws4[n_loc][sub * 2u + 1u] = half4(float4(float((q1>>0u)&0xFu), float((q1>>8u)&0xFu), float((q1>>16u)&0xFu), float((q1>>24u)&0xFu)) * d0 - m0v);
+                Ws4[n_loc][8u + sub * 2u] = half4(float4(float((q0>>4u)&0xFu), float((q0>>12u)&0xFu), float((q0>>20u)&0xFu), float((q0>>28u)&0xFu)) * d1 - m1v);
+                Ws4[n_loc][9u + sub * 2u] = half4(float4(float((q1>>4u)&0xFu), float((q1>>12u)&0xFu), float((q1>>20u)&0xFu), float((q1>>28u)&0xFu)) * d1 - m1v);
+            } else if (kFmt == 6u) {
+                uint sbi = k0 >> 8;
+                uint g   = (blk0 & 7u) >> 1;
+                uint sh0 = 2u * g, sh1 = sh0 + 1u;
+                const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 44u;
+                half2 dm = as_type<half2>(sb[0]);
+                uint sc0, mn0, sc1, mn1;
+                gguf_k4_scale_min(sh0, sb[1], sb[2], sb[3], sc0, mn0);
+                gguf_k4_scale_min(sh1, sb[1], sb[2], sb[3], sc1, mn1);
+                float d0 = float(dm.x) * float(sc0), m0v = float(dm.y) * float(mn0);
+                float d1 = float(dm.x) * float(sc1), m1v = float(dm.y) * float(mn1);
+                uint32_t qh0 = sb[4u  + sub * 2u];
+                uint32_t qh1 = sb[4u  + sub * 2u + 1u];
+                uint32_t q0  = sb[12u + g * 8u + sub * 2u];
+                uint32_t q1  = sb[12u + g * 8u + sub * 2u + 1u];
+                Ws4[n_loc][sub * 2u] = half4(float4(
+                    float(((q0>> 0u)&0xFu)|(((qh0>>( 0u+sh0))&1u)<<4)),
+                    float(((q0>> 8u)&0xFu)|(((qh0>>( 8u+sh0))&1u)<<4)),
+                    float(((q0>>16u)&0xFu)|(((qh0>>(16u+sh0))&1u)<<4)),
+                    float(((q0>>24u)&0xFu)|(((qh0>>(24u+sh0))&1u)<<4))) * d0 - m0v);
+                Ws4[n_loc][sub * 2u + 1u] = half4(float4(
+                    float(((q1>> 0u)&0xFu)|(((qh1>>( 0u+sh0))&1u)<<4)),
+                    float(((q1>> 8u)&0xFu)|(((qh1>>( 8u+sh0))&1u)<<4)),
+                    float(((q1>>16u)&0xFu)|(((qh1>>(16u+sh0))&1u)<<4)),
+                    float(((q1>>24u)&0xFu)|(((qh1>>(24u+sh0))&1u)<<4))) * d0 - m0v);
+                Ws4[n_loc][8u + sub * 2u] = half4(float4(
+                    float(((q0>> 4u)&0xFu)|(((qh0>>( 0u+sh1))&1u)<<4)),
+                    float(((q0>>12u)&0xFu)|(((qh0>>( 8u+sh1))&1u)<<4)),
+                    float(((q0>>20u)&0xFu)|(((qh0>>(16u+sh1))&1u)<<4)),
+                    float(((q0>>28u)&0xFu)|(((qh0>>(24u+sh1))&1u)<<4))) * d1 - m1v);
+                Ws4[n_loc][9u + sub * 2u] = half4(float4(
+                    float(((q1>> 4u)&0xFu)|(((qh1>>( 0u+sh1))&1u)<<4)),
+                    float(((q1>>12u)&0xFu)|(((qh1>>( 8u+sh1))&1u)<<4)),
+                    float(((q1>>20u)&0xFu)|(((qh1>>(16u+sh1))&1u)<<4)),
+                    float(((q1>>28u)&0xFu)|(((qh1>>(24u+sh1))&1u)<<4))) * d1 - m1v);
+            } else {
+                for (uint bk_h = 0u; bk_h < 2u; ++bk_h) {
+                    uint blk  = blk0 + bk_h;
+                    uint woff = bk_h * 8u;
+                    if (kFmt == 0u) {
+                        float dv = float(((const device half*)buf1)[size_t(row_w) * n_blk + blk]);
+                        const device ulong* qs8 = (const device ulong*)buf0 + size_t(row_w) * (K >> 3);
+                        ulong q8 = qs8[blk * 4u + sub];
+                        Ws4[n_loc][woff + sub * 2u]      = half4(float4(as_type<char4>(uint(q8))) * dv);
+                        Ws4[n_loc][woff + sub * 2u + 1u] = half4(float4(as_type<char4>(uint(q8 >> 32))) * dv);
+                    } else if (kFmt == 1u) {
+                        const device uint32_t* bp = buf0 + (size_t(row_w) * (K >> 6) + (blk >> 1)) * 11u;
+                        uint hp      = blk & 1u;
+                        uint32_t q4  = bp[hp * 4u + sub];
+                        uint32_t qhb = bp[8u + hp];
+                        half2 dd     = as_type<half2>(bp[10u]);
+                        float dv     = float(hp == 0u ? dd.x : dd.y);
+                        float mv     = -16.0f * dv;
+                        uint hb_lo = qhb >> (sub * 4u);
+                        uint hb_hi = qhb >> (16u + sub * 4u);
+                        Ws4[n_loc][woff + sub] = half4(float4(
+                            float(((q4>> 0u)&0xFu)|((hb_lo&1u)<<4)),
+                            float(((q4>> 8u)&0xFu)|((hb_lo&2u)<<3)),
+                            float(((q4>>16u)&0xFu)|((hb_lo&4u)<<2)),
+                            float(((q4>>24u)&0xFu)|((hb_lo&8u)<<1))) * dv + mv);
+                        Ws4[n_loc][woff + sub + 4u] = half4(float4(
+                            float(((q4>> 4u)&0xFu)|((hb_hi&1u)<<4)),
+                            float(((q4>>12u)&0xFu)|((hb_hi&2u)<<3)),
+                            float(((q4>>20u)&0xFu)|((hb_hi&4u)<<2)),
+                            float(((q4>>28u)&0xFu)|((hb_hi&8u)<<1))) * dv + mv);
+                    } else if (kFmt == 2u) {
+                        uint32_t q4  = buf0[size_t(row_w) * (K >> 3) + blk * 4u + sub];
+                        uint32_t qhb = buf1[size_t(row_w) * n_blk + blk];
+                        uint hb_lo = qhb >> (sub * 4u);
+                        uint hb_hi = qhb >> (16u + sub * 4u);
+                        half2 dm = ((const device half2*)buf2)[size_t(row_w) * n_blk + blk];
+                        float dv = float(dm.x), mv = float(dm.y);
+                        Ws4[n_loc][woff + sub] = half4(float4(
+                            float(((q4>> 0u)&0xFu)|((hb_lo&1u)<<4)),
+                            float(((q4>> 8u)&0xFu)|((hb_lo&2u)<<3)),
+                            float(((q4>>16u)&0xFu)|((hb_lo&4u)<<2)),
+                            float(((q4>>24u)&0xFu)|((hb_lo&8u)<<1))) * dv + mv);
+                        Ws4[n_loc][woff + sub + 4u] = half4(float4(
+                            float(((q4>> 4u)&0xFu)|((hb_hi&1u)<<4)),
+                            float(((q4>>12u)&0xFu)|((hb_hi&2u)<<3)),
+                            float(((q4>>20u)&0xFu)|((hb_hi&4u)<<2)),
+                            float(((q4>>28u)&0xFu)|((hb_hi&8u)<<1))) * dv + mv);
+                    } else if (kFmt == 3u || kFmt == 4u) {
+                        uint32_t q4 = buf0[size_t(row_w) * (K >> 3) + blk * 4u + sub];
+                        float dv, mv;
+                        if (kFmt == 3u) {
+                            dv = float(((const device half*)buf1)[size_t(row_w) * n_blk + blk]);
+                            mv = -8.0f * dv;
+                        } else {
+                            half2 dm = ((const device half2*)buf1)[size_t(row_w) * n_blk + blk];
+                            dv = float(dm.x); mv = float(dm.y);
+                        }
+                        Ws4[n_loc][woff + sub] = half4(float4(
+                            float((q4>> 0u)&0xFu), float((q4>> 8u)&0xFu),
+                            float((q4>>16u)&0xFu), float((q4>>24u)&0xFu)) * dv + mv);
+                        Ws4[n_loc][woff + sub + 4u] = half4(float4(
+                            float((q4>> 4u)&0xFu), float((q4>>12u)&0xFu),
+                            float((q4>>20u)&0xFu), float((q4>>28u)&0xFu)) * dv + mv);
+                    } else if (kFmt == 7u) {
+                        uint sbi    = k0 >> 8;
+                        uint sb_sub = blk & 7u;
+                        uint half_b = sb_sub >> 2;
+                        uint qpart  = sb_sub & 3u;
+                        uint ql_row = half_b * 16u + (qpart & 1u) * 8u;
+                        uint ql_sh  = (qpart >> 1) * 4u;
+                        uint qh_sh  = qpart * 2u;
+                        const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 52u;
+                        float dv = float(((const device half*)buf1)[size_t(row_w) * n_sb + sbi]);
+                        const device int8_t* sc_ptr = (const device int8_t*)(sb + 48u);
+                        float d_sc = dv * float(sc_ptr[sb_sub * 2u + (sub >> 1)]);
+                        uint32_t ql0 = sb[ql_row + sub * 2u];
+                        uint32_t ql1 = sb[ql_row + sub * 2u + 1u];
+                        uint32_t qh0 = sb[32u + half_b * 8u + sub * 2u] >> qh_sh;
+                        uint32_t qh1 = sb[32u + half_b * 8u + sub * 2u + 1u] >> qh_sh;
+                        Ws4[n_loc][woff + sub * 2u] = half4((float4(
+                            float(((ql0>>( 0u+ql_sh))&0xFu)|(((qh0>> 0u)&3u)<<4)),
+                            float(((ql0>>( 8u+ql_sh))&0xFu)|(((qh0>> 8u)&3u)<<4)),
+                            float(((ql0>>(16u+ql_sh))&0xFu)|(((qh0>>16u)&3u)<<4)),
+                            float(((ql0>>(24u+ql_sh))&0xFu)|(((qh0>>24u)&3u)<<4))) - 32.0f) * d_sc);
+                        Ws4[n_loc][woff + sub * 2u + 1u] = half4((float4(
+                            float(((ql1>>( 0u+ql_sh))&0xFu)|(((qh1>> 0u)&3u)<<4)),
+                            float(((ql1>>( 8u+ql_sh))&0xFu)|(((qh1>> 8u)&3u)<<4)),
+                            float(((ql1>>(16u+ql_sh))&0xFu)|(((qh1>>16u)&3u)<<4)),
+                            float(((ql1>>(24u+ql_sh))&0xFu)|(((qh1>>24u)&3u)<<4))) - 32.0f) * d_sc);
+                    } else {
+                        uint sbi = k0 >> 8;
+                        uint ib  = blk & 7u;
+                        const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 34u;
+                        uint32_t hdr0 = sb[0], sl = sb[1];
+                        float d_val = float(as_type<half>(ushort(hdr0 & 0xFFFFu)));
+                        uint sh = hdr0 >> 16;
+                        uint ls = ((sl >> (4u * ib)) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
+                        float dl = d_val * float(int(ls) - 32);
+                        uint32_t q4 = sb[2u + ib * 4u + sub];
+                        Ws4[n_loc][woff + sub] = half4(float4(
+                            float(kvalues_iq4nl[(q4>> 0u)&0xFu]),
+                            float(kvalues_iq4nl[(q4>> 8u)&0xFu]),
+                            float(kvalues_iq4nl[(q4>>16u)&0xFu]),
+                            float(kvalues_iq4nl[(q4>>24u)&0xFu])) * dl);
+                        Ws4[n_loc][woff + sub + 4u] = half4(float4(
+                            float(kvalues_iq4nl[(q4>> 4u)&0xFu]),
+                            float(kvalues_iq4nl[(q4>>12u)&0xFu]),
+                            float(kvalues_iq4nl[(q4>>20u)&0xFu]),
+                            float(kvalues_iq4nl[(q4>>28u)&0xFu])) * dl);
+                    }
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2. Native Apple M5 Metal 4.0 NAX 16x32x16 matmul2d (simdgroup-uniform guard!)
+        if (m0 + sg_off < p.M) {
+            uint k4 = k0 >> 2;
+            for (uint s = 0u; s < 4u; ++s) {
+                uint ks4 = s * 4u + fn4;
+                half4 a0 = v_r0 ? x_row0[k4 + ks4] : half4(0.0h);
+                half4 a1 = v_r1 ? x_row1[k4 + ks4] : half4(0.0h);
+                metal::vec<half, 8> A0;
+                A0[0]=a0.x; A0[1]=a0.y; A0[2]=a0.z; A0[3]=a0.w;
+                A0[4]=a1.x; A0[5]=a1.y; A0[6]=a1.z; A0[7]=a1.w;
+
+                metal::vec<half, 8> A1;
+                if (use_bm128) {
+                    half4 a2 = v_r2 ? x_row2[k4 + ks4] : half4(0.0h);
+                    half4 a3 = v_r3 ? x_row3[k4 + ks4] : half4(0.0h);
+                    A1[0]=a2.x; A1[1]=a2.y; A1[2]=a2.z; A1[3]=a2.w;
+                    A1[4]=a3.x; A1[5]=a3.y; A1[6]=a3.z; A1[7]=a3.w;
+                }
+
+                half4 b00 = Ws4[ 0u + fm][ks4], b01 = Ws4[ 8u + fm][ks4];
+                half4 b10 = Ws4[16u + fm][ks4], b11 = Ws4[24u + fm][ks4];
+                metal::vec<half, 8> B0, B1;
+                B0[0]=b00.x; B0[1]=b00.y; B0[2]=b00.z; B0[3]=b00.w;
+                B0[4]=b01.x; B0[5]=b01.y; B0[6]=b01.z; B0[7]=b01.w;
+                B1[0]=b10.x; B1[1]=b10.y; B1[2]=b10.z; B1[3]=b10.w;
+                B1[4]=b11.x; B1[5]=b11.y; B1[6]=b11.z; B1[7]=b11.w;
+                llmoo_nax_mma_16x32x16(C00, C01, A0, B0, B1);
+                if (use_bm128) llmoo_nax_mma_16x32x16(C10, C11, A1, B0, B1);
+
+                half4 b20 = Ws4[32u + fm][ks4], b21 = Ws4[40u + fm][ks4];
+                half4 b30 = Ws4[48u + fm][ks4], b31 = Ws4[56u + fm][ks4];
+                metal::vec<half, 8> B2, B3;
+                B2[0]=b20.x; B2[1]=b20.y; B2[2]=b20.z; B2[3]=b20.w;
+                B2[4]=b21.x; B2[5]=b21.y; B2[6]=b21.z; B2[7]=b21.w;
+                B3[0]=b30.x; B3[1]=b30.y; B3[2]=b30.z; B3[3]=b30.w;
+                B3[4]=b31.x; B3[5]=b31.y; B3[6]=b31.z; B3[7]=b31.w;
+                llmoo_nax_mma_16x32x16(C02, C03, A0, B2, B3);
+                if (use_bm128) llmoo_nax_mma_16x32x16(C12, C13, A1, B2, B3);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 3. Zero-TG-mem, zero-barrier direct register epilogue!
+    #define LLMOO_NAX_STORE(CFRAG, JIDX, RM0, VR0, RM1, VR1) do { \
+        uint c_base = n0 + (JIDX) * 16u + fn; \
+        for (uint c = 0u; c < 4u; ++c) { \
+            uint gn = c_base + c; \
+            if (gn < p.N) { \
+                float bv = has_bias ? float(bias[gn]) : 0.0f; \
+                if (VR0) Y[size_t(RM0) * p.N + gn] = half((CFRAG)[c] + bv); \
+                if (VR1) Y[size_t(RM1) * p.N + gn] = half((CFRAG)[4u + c] + bv); \
+            } \
+        } \
+    } while (0)
+
+    LLMOO_NAX_STORE(C00, 0u, r0_m, v_r0, r1_m, v_r1);
+    LLMOO_NAX_STORE(C01, 1u, r0_m, v_r0, r1_m, v_r1);
+    LLMOO_NAX_STORE(C02, 2u, r0_m, v_r0, r1_m, v_r1);
+    LLMOO_NAX_STORE(C03, 3u, r0_m, v_r0, r1_m, v_r1);
+    if (use_bm128) {
+        LLMOO_NAX_STORE(C10, 0u, r2_m, v_r2, r3_m, v_r3);
+        LLMOO_NAX_STORE(C11, 1u, r2_m, v_r2, r3_m, v_r3);
+        LLMOO_NAX_STORE(C12, 2u, r2_m, v_r2, r3_m, v_r3);
+        LLMOO_NAX_STORE(C13, 3u, r2_m, v_r2, r3_m, v_r3);
+    }
+    #undef LLMOO_NAX_STORE
+#else
+    (void)X; (void)buf0; (void)buf1; (void)buf2; (void)bias; (void)Y;
+    (void)p; (void)tgid; (void)lid; (void)sg; (void)lane;
+#endif
+}
+
+// High-occupancy BM=64, BN=32, BK=64 NAX QMM for N <= 2048 (saturates all 40 cores on attn_o & ffn_down!)
+kernel void llmoo_gguf_qmm_64x32(
+    const device half*     X    [[buffer(0)]],
+    const device uint32_t* buf0 [[buffer(1)]],
+    const device uint32_t* buf1 [[buffer(2)]],
+    const device uint32_t* buf2 [[buffer(3)]],
+    const device half*     bias [[buffer(4)]],
+    device half*           Y    [[buffer(5)]],
+    constant FdQmmParams&  p    [[buffer(6)]],
+    uint2 tgid                  [[threadgroup_position_in_grid]],
+    uint  lid                   [[thread_index_in_threadgroup]],
+    uint  sg                    [[simdgroup_index_in_threadgroup]],
+    uint  lane                  [[thread_index_in_simdgroup]])
+{
+#if __METAL_VERSION__ >= 400
+    const bool has_bias = ((kAux & 1u) != 0u);
+    uint n0 = tgid.x * 32u;
+    uint m0 = tgid.y * 64u;
+    if (m0 >= p.M || n0 >= p.N) return;
+
+    threadgroup half4 Ws4[32][18]; // ONLY 4,608 bytes TG mem -> 6+ TGs/core!
+    metal::vec<float, 8> C0(0.0f), C1(0.0f);
+
+    uint qid    = lane >> 2;
+    uint fm     = ((qid & 4u) | ((lane >> 1) & 3u));
+    uint fn     = ((qid & 2u) | (lane & 1u)) * 4u;
+    uint fn4    = fn >> 2;
+    uint sg_off = sg * 16u;
+    uint r0_m   = m0 + sg_off + fm;
+    uint r1_m   = r0_m + 8u;
+    bool v_r0   = (r0_m < p.M);
+    bool v_r1   = (r1_m < p.M);
+
+    uint n_loc  = lid >> 2;  // 0..31 (1 pass covers ALL 32 rows!)
+    uint sub    = lid & 3u;
+    uint row_w  = metal::min(n0 + n_loc, p.N - 1u);
+    uint K      = p.K;
+    uint n_blk  = K >> 5;
+    uint n_sb   = K >> 8;
+
+    const device half4* x_row0 = (const device half4*)(X + size_t(v_r0 ? r0_m : 0u) * K);
+    const device half4* x_row1 = (const device half4*)(X + size_t(v_r1 ? r1_m : 0u) * K);
+
+    for (uint k0 = 0u; k0 < K; k0 += 64u) {
+        uint blk0 = k0 >> 5;
+        if (kFmt == 5u) {
+            uint sbi = k0 >> 8;
+            uint g   = (blk0 & 7u) >> 1;
+            const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 36u;
+            half2 dm = as_type<half2>(sb[0]);
+            uint sc0, mn0, sc1, mn1;
+            gguf_k4_scale_min(2u * g,      sb[1], sb[2], sb[3], sc0, mn0);
+            gguf_k4_scale_min(2u * g + 1u, sb[1], sb[2], sb[3], sc1, mn1);
+            float d0 = float(dm.x) * float(sc0), m0v = float(dm.y) * float(mn0);
+            float d1 = float(dm.x) * float(sc1), m1v = float(dm.y) * float(mn1);
+            uint32_t q0 = sb[4u + g * 8u + sub * 2u];
+            uint32_t q1 = sb[4u + g * 8u + sub * 2u + 1u];
+            Ws4[n_loc][sub * 2u]      = half4(float4(float((q0>>0u)&0xFu), float((q0>>8u)&0xFu), float((q0>>16u)&0xFu), float((q0>>24u)&0xFu)) * d0 - m0v);
+            Ws4[n_loc][sub * 2u + 1u] = half4(float4(float((q1>>0u)&0xFu), float((q1>>8u)&0xFu), float((q1>>16u)&0xFu), float((q1>>24u)&0xFu)) * d0 - m0v);
+            Ws4[n_loc][8u + sub * 2u] = half4(float4(float((q0>>4u)&0xFu), float((q0>>12u)&0xFu), float((q0>>20u)&0xFu), float((q0>>28u)&0xFu)) * d1 - m1v);
+            Ws4[n_loc][9u + sub * 2u] = half4(float4(float((q1>>4u)&0xFu), float((q1>>12u)&0xFu), float((q1>>20u)&0xFu), float((q1>>28u)&0xFu)) * d1 - m1v);
+        } else if (kFmt == 6u) {
+            uint sbi = k0 >> 8;
+            uint g   = (blk0 & 7u) >> 1;
+            uint sh0 = 2u * g, sh1 = sh0 + 1u;
+            const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 44u;
+            half2 dm = as_type<half2>(sb[0]);
+            uint sc0, mn0, sc1, mn1;
+            gguf_k4_scale_min(sh0, sb[1], sb[2], sb[3], sc0, mn0);
+            gguf_k4_scale_min(sh1, sb[1], sb[2], sb[3], sc1, mn1);
+            float d0 = float(dm.x) * float(sc0), m0v = float(dm.y) * float(mn0);
+            float d1 = float(dm.x) * float(sc1), m1v = float(dm.y) * float(mn1);
+            uint32_t qh0 = sb[4u  + sub * 2u];
+            uint32_t qh1 = sb[4u  + sub * 2u + 1u];
+            uint32_t q0  = sb[12u + g * 8u + sub * 2u];
+            uint32_t q1  = sb[12u + g * 8u + sub * 2u + 1u];
+            Ws4[n_loc][sub * 2u] = half4(float4(
+                float(((q0>> 0u)&0xFu)|(((qh0>>( 0u+sh0))&1u)<<4)),
+                float(((q0>> 8u)&0xFu)|(((qh0>>( 8u+sh0))&1u)<<4)),
+                float(((q0>>16u)&0xFu)|(((qh0>>(16u+sh0))&1u)<<4)),
+                float(((q0>>24u)&0xFu)|(((qh0>>(24u+sh0))&1u)<<4))) * d0 - m0v);
+            Ws4[n_loc][sub * 2u + 1u] = half4(float4(
+                float(((q1>> 0u)&0xFu)|(((qh1>>( 0u+sh0))&1u)<<4)),
+                float(((q1>> 8u)&0xFu)|(((qh1>>( 8u+sh0))&1u)<<4)),
+                float(((q1>>16u)&0xFu)|(((qh1>>(16u+sh0))&1u)<<4)),
+                float(((q1>>24u)&0xFu)|(((qh1>>(24u+sh0))&1u)<<4))) * d0 - m0v);
+            Ws4[n_loc][8u + sub * 2u] = half4(float4(
+                float(((q0>> 4u)&0xFu)|(((qh0>>( 0u+sh1))&1u)<<4)),
+                float(((q0>>12u)&0xFu)|(((qh0>>( 8u+sh1))&1u)<<4)),
+                float(((q0>>20u)&0xFu)|(((qh0>>(16u+sh1))&1u)<<4)),
+                float(((q0>>28u)&0xFu)|(((qh0>>(24u+sh1))&1u)<<4))) * d1 - m1v);
+            Ws4[n_loc][9u + sub * 2u] = half4(float4(
+                float(((q1>> 4u)&0xFu)|(((qh1>>( 0u+sh1))&1u)<<4)),
+                float(((q1>>12u)&0xFu)|(((qh1>>( 8u+sh1))&1u)<<4)),
+                float(((q1>>20u)&0xFu)|(((qh1>>(16u+sh1))&1u)<<4)),
+                float(((q1>>28u)&0xFu)|(((qh1>>(24u+sh1))&1u)<<4))) * d1 - m1v);
+        } else {
+            for (uint bk_h = 0u; bk_h < 2u; ++bk_h) {
+                uint blk  = blk0 + bk_h;
+                uint woff = bk_h * 8u;
+                if (kFmt == 0u) {
+                    float dv = float(((const device half*)buf1)[size_t(row_w) * n_blk + blk]);
+                    const device ulong* qs8 = (const device ulong*)buf0 + size_t(row_w) * (K >> 3);
+                    ulong q8 = qs8[blk * 4u + sub];
+                    Ws4[n_loc][woff + sub * 2u]      = half4(float4(as_type<char4>(uint(q8))) * dv);
+                    Ws4[n_loc][woff + sub * 2u + 1u] = half4(float4(as_type<char4>(uint(q8 >> 32))) * dv);
+                } else if (kFmt == 1u) {
+                    const device uint32_t* bp = buf0 + (size_t(row_w) * (K >> 6) + (blk >> 1)) * 11u;
+                    uint hp      = blk & 1u;
+                    uint32_t q4  = bp[hp * 4u + sub];
+                    uint32_t qhb = bp[8u + hp];
+                    half2 dd     = as_type<half2>(bp[10u]);
+                    float dv     = float(hp == 0u ? dd.x : dd.y);
+                    float mv     = -16.0f * dv;
+                    uint hb_lo = qhb >> (sub * 4u);
+                    uint hb_hi = qhb >> (16u + sub * 4u);
+                    Ws4[n_loc][woff + sub] = half4(float4(
+                        float(((q4>> 0u)&0xFu)|((hb_lo&1u)<<4)),
+                        float(((q4>> 8u)&0xFu)|((hb_lo&2u)<<3)),
+                        float(((q4>>16u)&0xFu)|((hb_lo&4u)<<2)),
+                        float(((q4>>24u)&0xFu)|((hb_lo&8u)<<1))) * dv + mv);
+                    Ws4[n_loc][woff + sub + 4u] = half4(float4(
+                        float(((q4>> 4u)&0xFu)|((hb_hi&1u)<<4)),
+                        float(((q4>>12u)&0xFu)|((hb_hi&2u)<<3)),
+                        float(((q4>>20u)&0xFu)|((hb_hi&4u)<<2)),
+                        float(((q4>>28u)&0xFu)|((hb_hi&8u)<<1))) * dv + mv);
+                } else if (kFmt == 2u) {
+                    uint32_t q4  = buf0[size_t(row_w) * (K >> 3) + blk * 4u + sub];
+                    uint32_t qhb = buf1[size_t(row_w) * n_blk + blk];
+                    uint hb_lo = qhb >> (sub * 4u);
+                    uint hb_hi = qhb >> (16u + sub * 4u);
+                    half2 dm = ((const device half2*)buf2)[size_t(row_w) * n_blk + blk];
+                    float dv = float(dm.x), mv = float(dm.y);
+                    Ws4[n_loc][woff + sub] = half4(float4(
+                        float(((q4>> 0u)&0xFu)|((hb_lo&1u)<<4)),
+                        float(((q4>> 8u)&0xFu)|((hb_lo&2u)<<3)),
+                        float(((q4>>16u)&0xFu)|((hb_lo&4u)<<2)),
+                        float(((q4>>24u)&0xFu)|((hb_lo&8u)<<1))) * dv + mv);
+                    Ws4[n_loc][woff + sub + 4u] = half4(float4(
+                        float(((q4>> 4u)&0xFu)|((hb_hi&1u)<<4)),
+                        float(((q4>>12u)&0xFu)|((hb_hi&2u)<<3)),
+                        float(((q4>>20u)&0xFu)|((hb_hi&4u)<<2)),
+                        float(((q4>>28u)&0xFu)|((hb_hi&8u)<<1))) * dv + mv);
+                } else if (kFmt == 3u || kFmt == 4u) {
+                    uint32_t q4 = buf0[size_t(row_w) * (K >> 3) + blk * 4u + sub];
+                    float dv, mv;
+                    if (kFmt == 3u) {
+                        dv = float(((const device half*)buf1)[size_t(row_w) * n_blk + blk]);
+                        mv = -8.0f * dv;
+                    } else {
+                        half2 dm = ((const device half2*)buf1)[size_t(row_w) * n_blk + blk];
+                        dv = float(dm.x); mv = float(dm.y);
+                    }
+                    Ws4[n_loc][woff + sub] = half4(float4(
+                        float((q4>> 0u)&0xFu), float((q4>> 8u)&0xFu),
+                        float((q4>>16u)&0xFu), float((q4>>24u)&0xFu)) * dv + mv);
+                    Ws4[n_loc][woff + sub + 4u] = half4(float4(
+                        float((q4>> 4u)&0xFu), float((q4>>12u)&0xFu),
+                        float((q4>>20u)&0xFu), float((q4>>28u)&0xFu)) * dv + mv);
+                } else if (kFmt == 7u) {
+                    uint sbi    = k0 >> 8;
+                    uint sb_sub = blk & 7u;
+                    uint half_b = sb_sub >> 2;
+                    uint qpart  = sb_sub & 3u;
+                    uint ql_row = half_b * 16u + (qpart & 1u) * 8u;
+                    uint ql_sh  = (qpart >> 1) * 4u;
+                    uint qh_sh  = qpart * 2u;
+                    const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 52u;
+                    float dv = float(((const device half*)buf1)[size_t(row_w) * n_sb + sbi]);
+                    const device int8_t* sc_ptr = (const device int8_t*)(sb + 48u);
+                    float d_sc = dv * float(sc_ptr[sb_sub * 2u + (sub >> 1)]);
+                    uint32_t ql0 = sb[ql_row + sub * 2u];
+                    uint32_t ql1 = sb[ql_row + sub * 2u + 1u];
+                    uint32_t qh0 = sb[32u + half_b * 8u + sub * 2u] >> qh_sh;
+                    uint32_t qh1 = sb[32u + half_b * 8u + sub * 2u + 1u] >> qh_sh;
+                    Ws4[n_loc][woff + sub * 2u] = half4((float4(
+                        float(((ql0>>( 0u+ql_sh))&0xFu)|(((qh0>> 0u)&3u)<<4)),
+                        float(((ql0>>( 8u+ql_sh))&0xFu)|(((qh0>> 8u)&3u)<<4)),
+                        float(((ql0>>(16u+ql_sh))&0xFu)|(((qh0>>16u)&3u)<<4)),
+                        float(((ql0>>(24u+ql_sh))&0xFu)|(((qh0>>24u)&3u)<<4))) - 32.0f) * d_sc);
+                    Ws4[n_loc][woff + sub * 2u + 1u] = half4((float4(
+                        float(((ql1>>( 0u+ql_sh))&0xFu)|(((qh1>> 0u)&3u)<<4)),
+                        float(((ql1>>( 8u+ql_sh))&0xFu)|(((qh1>> 8u)&3u)<<4)),
+                        float(((ql1>>(16u+ql_sh))&0xFu)|(((qh1>>16u)&3u)<<4)),
+                        float(((ql1>>(24u+ql_sh))&0xFu)|(((qh1>>24u)&3u)<<4))) - 32.0f) * d_sc);
+                } else {
+                    uint sbi = k0 >> 8;
+                    uint ib  = blk & 7u;
+                    const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 34u;
+                    uint32_t hdr0 = sb[0], sl = sb[1];
+                    float d_val = float(as_type<half>(ushort(hdr0 & 0xFFFFu)));
+                    uint sh = hdr0 >> 16;
+                    uint ls = ((sl >> (4u * ib)) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
+                    float dl = d_val * float(int(ls) - 32);
+                    uint32_t q4 = sb[2u + ib * 4u + sub];
+                    Ws4[n_loc][woff + sub] = half4(float4(
+                        float(kvalues_iq4nl[(q4>> 0u)&0xFu]),
+                        float(kvalues_iq4nl[(q4>> 8u)&0xFu]),
+                        float(kvalues_iq4nl[(q4>>16u)&0xFu]),
+                        float(kvalues_iq4nl[(q4>>24u)&0xFu])) * dl);
+                    Ws4[n_loc][woff + sub + 4u] = half4(float4(
+                        float(kvalues_iq4nl[(q4>> 4u)&0xFu]),
+                        float(kvalues_iq4nl[(q4>>12u)&0xFu]),
+                        float(kvalues_iq4nl[(q4>>20u)&0xFu]),
+                        float(kvalues_iq4nl[(q4>>28u)&0xFu])) * dl);
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (m0 + sg_off < p.M) {
+            uint k4 = k0 >> 2;
+            for (uint s = 0u; s < 4u; ++s) {
+                uint ks4 = s * 4u + fn4;
+                half4 a0 = v_r0 ? x_row0[k4 + ks4] : half4(0.0h);
+                half4 a1 = v_r1 ? x_row1[k4 + ks4] : half4(0.0h);
+                metal::vec<half, 8> A;
+                A[0]=a0.x; A[1]=a0.y; A[2]=a0.z; A[3]=a0.w;
+                A[4]=a1.x; A[5]=a1.y; A[6]=a1.z; A[7]=a1.w;
+
+                half4 b00 = Ws4[ 0u + fm][ks4], b01 = Ws4[ 8u + fm][ks4];
+                half4 b10 = Ws4[16u + fm][ks4], b11 = Ws4[24u + fm][ks4];
+                metal::vec<half, 8> B0, B1;
+                B0[0]=b00.x; B0[1]=b00.y; B0[2]=b00.z; B0[3]=b00.w;
+                B0[4]=b01.x; B0[5]=b01.y; B0[6]=b01.z; B0[7]=b01.w;
+                B1[0]=b10.x; B1[1]=b10.y; B1[2]=b10.z; B1[3]=b10.w;
+                B1[4]=b11.x; B1[5]=b11.y; B1[6]=b11.z; B1[7]=b11.w;
+                llmoo_nax_mma_16x32x16(C0, C1, A, B0, B1);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint j = 0u; j < 2u; ++j) {
+        uint c_base = n0 + j * 16u + fn;
+        metal::vec<float, 8> cf = (j == 0u) ? C0 : C1;
+        for (uint c = 0u; c < 4u; ++c) {
+            uint gn = c_base + c;
+            if (gn < p.N) {
+                float bv = has_bias ? float(bias[gn]) : 0.0f;
+                if (v_r0) Y[size_t(r0_m) * p.N + gn] = half(cf[c] + bv);
+                if (v_r1) Y[size_t(r1_m) * p.N + gn] = half(cf[4u + c] + bv);
+            }
+        }
+    }
+#else
+    (void)X; (void)buf0; (void)buf1; (void)buf2; (void)bias; (void)Y;
+    (void)p; (void)tgid; (void)lid; (void)sg; (void)lane;
+#endif
+}
+)METAL";
+
+struct LlmooDirectMetalPipelines {
+    MTL::Library*              lib                 = nullptr;
+    MTL::ComputePipelineState* embed_scale_norm    = nullptr;
+    MTL::ComputePipelineState* qk_rope_kv_gqa_64   = nullptr;
+    MTL::ComputePipelineState* qk_rope_kv_gqa_128  = nullptr;
+    MTL::ComputePipelineState* qk_rope_kv_gqa_256  = nullptr;
+    MTL::ComputePipelineState* postnorm_res_prenorm = nullptr;
+    MTL::ComputePipelineState* res_rmsnorm         = nullptr;
+    MTL::ComputePipelineState* rmsnorm             = nullptr;
+    MTL::ComputePipelineState* logit_softcap       = nullptr;
+    MTL::ComputePipelineState* argmax_final        = nullptr;
+
+    mutable std::mutex mtx_;
+    mutable std::unordered_map<uint64_t, MTL::ComputePipelineState*> spec_cache_;
+
+    MTL::ComputePipelineState* get_spec(mx::Stream s, const char* base, uint32_t kind_tag, uint32_t fmt, uint32_t aux) const {
+        const uint64_t key = (static_cast<uint64_t>(kind_tag) << 16) | (static_cast<uint64_t>(fmt) << 8) | aux;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = spec_cache_.find(key);
+            if (it != spec_cache_.end()) return it->second;
+        }
+        auto& d = mx::metal::device(s.device);
+        std::string hname = std::string(base) + "_f" + std::to_string(fmt) + "_a" + std::to_string(aux);
+        mx::metal::MTLFCList fc = {
+            {&fmt, MTL::DataType::DataTypeUInt, 0},
+            {&aux, MTL::DataType::DataTypeUInt, 1}
+        };
+        MTL::ComputePipelineState* pso = d.get_kernel(base, lib, hname, fc);
+        std::lock_guard<std::mutex> lk(mtx_);
+        spec_cache_[key] = pso;
+        return pso;
+    }
+
+    MTL::ComputePipelineState* get_gemv_sk2(mx::Stream s, uint32_t fmt, uint32_t has_bias, uint32_t sq_mode = 0u) const {
+        return get_spec(s, (fmt <= 4u) ? "llmoo_fd_gemv_32_sk2" : "llmoo_fd_gemv_256_sk2", 1u, fmt, (sq_mode << 1) | has_bias);
+    }
+    MTL::ComputePipelineState* get_gemv_nr2(mx::Stream s, uint32_t fmt, uint32_t has_bias, uint32_t sq_mode = 0u) const {
+        return get_spec(s, (fmt <= 4u) ? "llmoo_fd_gemv_32_nr2" : "llmoo_fd_gemv_256_nr2", 2u, fmt, (sq_mode << 1) | has_bias);
+    }
+    MTL::ComputePipelineState* get_gemv_nr4(mx::Stream s, uint32_t fmt, uint32_t has_bias) const {
+        return get_spec(s, (fmt <= 4u) ? "llmoo_fd_gemv_32_nr4" : "llmoo_fd_gemv_256_nr4", 3u, fmt, has_bias);
+    }
+    MTL::ComputePipelineState* get_gateup(mx::Stream s, uint32_t fmt, uint32_t act_mode, uint32_t prologue_mode = 0u) const {
+        return get_spec(s, (fmt <= 4u) ? "llmoo_fd_gateup_32" : "llmoo_fd_gateup_256", 4u, fmt, (prologue_mode << 1) | act_mode);
+    }
+    MTL::ComputePipelineState* get_qkv_32(mx::Stream s, uint32_t fmt, uint32_t het, uint32_t prologue_mode = 0u) const {
+        return get_spec(s, "llmoo_fd_qkv_32", 5u, fmt, (prologue_mode << 1) | het);
+    }
+    MTL::ComputePipelineState* get_lmhead_argmax(mx::Stream s, uint32_t fmt, uint32_t has_bias) const {
+        return get_spec(s, (fmt <= 4u) ? "llmoo_fd_lmhead_argmax_32" : "llmoo_fd_lmhead_argmax_256", 6u, fmt, has_bias);
+    }
+    MTL::ComputePipelineState* get_dequant_f16(mx::Stream s, uint32_t fmt) const {
+        return get_spec(s, "llmoo_gguf_dequant_f16_fast", 7u, fmt, 0u);
+    }
+    MTL::ComputePipelineState* get_qmm_64x64(mx::Stream s, uint32_t fmt, uint32_t has_bias, uint32_t use_bm128 = 0u) const {
+        return get_spec(s, "llmoo_gguf_qmm_64x64", 8u, fmt, (use_bm128 << 1) | has_bias);
+    }
+    MTL::ComputePipelineState* get_qmm_64x32(mx::Stream s, uint32_t fmt, uint32_t has_bias) const {
+        return get_spec(s, "llmoo_gguf_qmm_64x32", 9u, fmt, has_bias);
+    }
+
+    static const LlmooDirectMetalPipelines& get(mx::Stream s) {
+        static LlmooDirectMetalPipelines p;
+        static std::once_flag once;
+        std::call_once(once, [&]() {
+            auto& d = mx::metal::device(s.device);
+            p.lib = d.get_library("llmoo_fast_decode_v15", []() {
+                std::string src;
+                src.reserve(78000);
+                src += "#include <metal_stdlib>\n#include <metal_simdgroup>\n";
+                src += "#if __METAL_VERSION__ >= 400\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n#endif\n";
+                src += "using namespace metal;\n";
+                src += kGgufMetalHeader;
+                src += kLlmooDirectMetalKernels;
+                return src;
+            });
+            p.embed_scale_norm     = d.get_kernel("llmoo_fd_embed_scale_norm", p.lib);
+            p.qk_rope_kv_gqa_64    = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd64", p.lib);
+            p.qk_rope_kv_gqa_128   = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd128", p.lib);
+            p.qk_rope_kv_gqa_256   = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd256", p.lib);
+            p.postnorm_res_prenorm = d.get_kernel("llmoo_fd_postnorm_res_prenorm", p.lib);
+            p.res_rmsnorm          = d.get_kernel("llmoo_fd_res_rmsnorm", p.lib);
+            p.rmsnorm              = d.get_kernel("llmoo_fd_rmsnorm", p.lib);
+            p.logit_softcap        = d.get_kernel("llmoo_fd_logit_softcap", p.lib);
+            p.argmax_final         = d.get_kernel("llmoo_fd_argmax_final", p.lib);
+        });
+        return p;
+    }
+};
+
+class LlmooGgufDequantPrimitive final : public mx::Primitive {
+public:
+    LlmooGgufDequantPrimitive(mx::Stream s, FdDequantParams params)
+        : mx::Primitive(s), params_(params) {}
+
+    void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+        throw std::runtime_error("LlmooGgufDequantPrimitive is GPU-only");
+    }
+
+    void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+        auto& out = outputs[0];
+        out.set_data(mx::allocator::malloc(out.nbytes()));
+        const auto& pipes = LlmooDirectMetalPipelines::get(stream());
+        auto& enc = mx::metal::get_command_encoder(stream());
+        enc.set_compute_pipeline_state(pipes.get_dequant_f16(stream(), params_.fmt));
+        enc.set_input_array(inputs[0], 0); // buf0
+        enc.set_input_array(inputs[1], 1); // buf1
+        enc.set_input_array(inputs[2], 2); // buf2
+        enc.set_output_array(out, 3);
+        enc.set_bytes(params_, 4);
+        const uint32_t gn = (params_.N + 3u) / 4u;
+        enc.dispatch_threadgroups(MTL::Size(params_.k_tiles, gn, 1), MTL::Size(128, 1, 1));
+    }
+
+    const char* name() const override { return "LlmooGgufDequantF16"; }
+
+private:
+    FdDequantParams params_;
+};
+
+class LlmooGgufQmmPrimitive final : public mx::Primitive {
+public:
+    LlmooGgufQmmPrimitive(mx::Stream s, FdQmmParams params)
+        : mx::Primitive(s), params_(params) {}
+
+    void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+        throw std::runtime_error("LlmooGgufQmmPrimitive is GPU-only");
+    }
+
+    void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+        auto& out = outputs[0];
+        out.set_data(mx::allocator::malloc(out.nbytes()));
+        const auto& pipes = LlmooDirectMetalPipelines::get(stream());
+        auto& enc = mx::metal::get_command_encoder(stream());
+        const bool use_64x32 = (params_.N <= 2048u);
+        if (use_64x32) {
+            enc.set_compute_pipeline_state(pipes.get_qmm_64x32(stream(), params_.fmt, params_.has_bias));
+            enc.set_input_array(inputs[0], 0);
+            enc.set_input_array(inputs[1], 1);
+            enc.set_input_array(inputs[2], 2);
+            enc.set_input_array(inputs[3], 3);
+            enc.set_input_array(inputs[4], 4);
+            enc.set_output_array(out, 5);
+            enc.set_bytes(params_, 6);
+            const uint32_t gn = (params_.N + 31u) / 32u;
+            const uint32_t gm = (params_.M + 63u) / 64u;
+            enc.dispatch_threadgroups(MTL::Size(gn, gm, 1), MTL::Size(128, 1, 1));
+        } else {
+            const uint32_t use_bm128 = (params_.M > 64u && params_.N >= 2560u) ? 1u : 0u;
+            enc.set_compute_pipeline_state(pipes.get_qmm_64x64(stream(), params_.fmt, params_.has_bias, use_bm128));
+            enc.set_input_array(inputs[0], 0);
+            enc.set_input_array(inputs[1], 1);
+            enc.set_input_array(inputs[2], 2);
+            enc.set_input_array(inputs[3], 3);
+            enc.set_input_array(inputs[4], 4);
+            enc.set_output_array(out, 5);
+            enc.set_bytes(params_, 6);
+            const uint32_t gn = (params_.N + 63u) / 64u;
+            const uint32_t gm = use_bm128 ? ((params_.M + 127u) / 128u) : ((params_.M + 63u) / 64u);
+            enc.dispatch_threadgroups(MTL::Size(gn, gm, 1), MTL::Size(128, 1, 1));
+        }
+    }
+
+    const char* name() const override { return "LlmooGgufQmm64x64"; }
+
+private:
+    FdQmmParams params_;
+};
+
+// Direct Single-Command-Encoder L=1 Decode Primitive: encodes ALL layers + LMHead in ONE MTLComputeCommandEncoder!
+enum class FdOpKind : uint8_t {
+    EmbedScaleNorm,
+    RmsNorm,
+    QKV32,
+    QKNormRopeKVGQA,
+    Linear,
+    PostNormResPreNorm,
+    ResRmsNorm,
+    GateUp,
+    LMHeadArgmax,
+    LogitSoftcap,
+};
+
+struct FdCompiledOp {
+    FdOpKind                   kind          = FdOpKind::Linear;
+    MTL::ComputePipelineState* pso           = nullptr;
+    MTL::ComputePipelineState* pso_alt       = nullptr; // full-logits PSO for LMHeadArgmax
+    uint32_t                   use_sk2       = 0;
+    uint32_t                   sq_mode       = 0;       // 0=none, 1=ResRmsNorm epilogue, 2=PostNormResPreNorm epilogue
+    uint32_t                   prologue_mode = 0;       // 0=none, 1=ResRmsNorm prologue, 2=PostNormResPreNorm prologue
+    uint32_t                   n_sq          = 0;
+    int                        in0           = -1;
+    int                        in1           = -1;
+    int                        out0          = -1;
+    int                        out1          = -1;
+    int                        out2          = -1;
+    int                        x_res_in      = -1;
+    int                        x_res_out     = -1;
+    const mx::array*           w0            = nullptr;
+    const mx::array*           w1            = nullptr;
+    const mx::array*           w2            = nullptr;
+    const mx::array*           w3            = nullptr;
+    const mx::array*           w4            = nullptr;
+    const mx::array*           w5            = nullptr;
+    const mx::array*           w_post        = nullptr;
+    const mx::array*           w_pre         = nullptr;
+    const mx::array*           bias          = nullptr;
+    const mx::array*           inv_freq      = nullptr;
+    mx::array*                 kv_layer_ptr  = nullptr;
+    uint32_t                   fmt           = 0;
+    uint32_t                   K             = 0;
+    uint32_t                   N             = 0;
+    uint32_t                   n_q           = 0;
+    uint32_t                   n_k           = 0;
+    uint32_t                   n_v           = 0;
+    uint32_t                   act_mode      = 0;
+    uint32_t                   het_q50_q80   = 0;
+    uint32_t                   n_head        = 0;
+    uint32_t                   n_kv          = 0;
+    uint32_t                   head_dim      = 0;
+    uint32_t                   rope_dim      = 0;
+    uint32_t                   has_qk_norm   = 0;
+    uint32_t                   interleaved   = 0;
+    uint32_t                   is_ring       = 0;
+    uint32_t                   ring_len      = 0;
+    float                      scale         = 1.0f;
+    float                      eps           = 1e-6f;
+    float                      softcap       = 0.0f;
+};
+
+struct FdGraphState {
+    std::vector<FdCompiledOp> ops;
+    std::vector<mx::array>    slot_bufs; // indexed by slot id
+    mx::array                 part_val = mx::array(0.0f);
+    mx::array                 part_idx = mx::array(0u);
+    mx::array                 part_sq  = mx::array(0.0f);
+    const mx::array*          dummy_f16 = nullptr;
+    int                       logits_slot_id = -1;
+    NS::SharedPtr<MTL::Event> sync_ev;
+    uint64_t                  sync_val = 0;
+};
+
+class LlmooFastDecodePrimitive final : public mx::Primitive {
+public:
+    LlmooFastDecodePrimitive(mx::Stream s, std::shared_ptr<FdGraphState> state, uint32_t pos, bool greedy)
+        : mx::Primitive(s), state_(std::move(state)), pos_(pos), greedy_(greedy) {}
+
+    void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+        throw std::runtime_error("LlmooFastDecodePrimitive is GPU-only");
+    }
+
+    void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+        auto& out = outputs[0];
+        out.set_data(mx::allocator::malloc(out.nbytes()));
+
+        const auto& pipes = LlmooDirectMetalPipelines::get(stream());
+        auto& enc = mx::metal::get_command_encoder(stream());
+        const mx::array& tok_ids = inputs[0];
+        const mx::array& dummy   = *state_->dummy_f16;
+        auto& bufs               = state_->slot_bufs;
+
+        const bool use_raw_enc = greedy_ &&
+                                 state_->ops.size() >= 3 && state_->sync_ev.get() != nullptr &&
+                                 state_->ops.front().kind == FdOpKind::EmbedScaleNorm &&
+                                 (state_->ops.back().kind == FdOpKind::LMHeadArgmax ||
+                                  (state_->ops.size() >= 4 && state_->ops.back().kind == FdOpKind::LogitSoftcap &&
+                                   state_->ops[state_->ops.size() - 2].kind == FdOpKind::LMHeadArgmax));
+
+        if (use_raw_enc) {
+            // 1. Op 0 (EmbedScaleNorm) on MLX CommandEncoder so MLX waits on prior token & prefill fences!
+            {
+                const auto& op = state_->ops[0];
+                FdEmbedParams ep{op.fmt, op.K, (op.out1 >= 0) ? 1u : 0u, 0u, op.scale, op.eps};
+                enc.set_compute_pipeline_state(op.pso);
+                enc.set_input_array(tok_ids, 0);
+                enc.set_input_array(*op.w0, 1);
+                enc.set_input_array(op.w1 ? *op.w1 : dummy, 2);
+                enc.set_input_array(op.w2 ? *op.w2 : dummy, 3);
+                enc.set_input_array(op.w3 ? *op.w3 : dummy, 4);
+                enc.set_output_array(bufs[static_cast<size_t>(op.out0)], 5);
+                enc.set_output_array((op.out1 >= 0) ? bufs[static_cast<size_t>(op.out1)] : bufs[static_cast<size_t>(op.out0)], 6);
+                enc.set_bytes(ep, 7);
+                enc.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+            }
+            enc.end_encoding(/*wait_in_flight=*/true);
+
+            MTL::CommandBuffer* cb = enc.get_command_buffer();
+            const uint64_t ev1 = ++state_->sync_val;
+            cb->encodeSignalEvent(state_->sync_ev.get(), ev1);
+            cb->encodeWait(state_->sync_ev.get(), ev1);
+
+            MTL::ComputeCommandEncoder* renc = cb->computeCommandEncoder(MTL::DispatchTypeSerial);
+
+            auto set_buf = [&](const mx::array& a, NS::UInteger idx) {
+                renc->setBuffer(static_cast<const MTL::Buffer*>(a.buffer().ptr()), a.offset(), idx);
+            };
+
+            uint32_t final_n_tg = 1u;
+            for (size_t oi = 1; oi < state_->ops.size(); ++oi) {
+                const auto& op = state_->ops[oi];
+                if (op.kind == FdOpKind::LogitSoftcap) continue;
+                switch (op.kind) {
+                    case FdOpKind::RmsNorm: {
+                        FdNormParams np{op.K, 0u, op.eps, 0.0f};
+                        renc->setComputePipelineState(op.pso);
+                        set_buf(bufs[static_cast<size_t>(op.in0)], 0);
+                        set_buf(*op.w0, 1);
+                        set_buf(bufs[static_cast<size_t>(op.out0)], 2);
+                        renc->setBytes(&np, sizeof(np), 3);
+                        renc->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+                        break;
+                    }
+                    case FdOpKind::QKV32: {
+                        FdGemvParams gp{op.fmt, op.K, op.n_q + op.n_k + op.n_v,
+                                        op.bias ? 1u : 0u, 8u, 0u, op.n_q, op.n_k, op.n_v, op.het_q50_q80,
+                                        op.n_sq, op.eps};
+                        renc->setComputePipelineState(op.pso);
+                        set_buf(bufs[static_cast<size_t>(op.in0)], 0);
+                        set_buf(*op.w0, 1);
+                        set_buf(op.w1 ? *op.w1 : dummy, 2);
+                        set_buf(op.w2 ? *op.w2 : dummy, 3);
+                        set_buf(op.w3 ? *op.w3 : *op.w0, 4);
+                        set_buf(op.w4 ? *op.w4 : (op.w1 ? *op.w1 : dummy), 5);
+                        set_buf(op.bias ? *op.bias : dummy, 6);
+                        set_buf((op.prologue_mode == 2u) ? bufs[static_cast<size_t>(op.x_res_in)] : dummy, 7);
+                        set_buf((op.prologue_mode == 2u) ? *op.w_post : dummy, 8);
+                        set_buf((op.prologue_mode != 0u) ? *op.w_pre : dummy, 9);
+                        set_buf((op.prologue_mode != 0u) ? state_->part_sq : dummy, 10);
+                        set_buf((op.prologue_mode == 2u) ? bufs[static_cast<size_t>(op.x_res_out)] : dummy, 11);
+                        set_buf(bufs[static_cast<size_t>(op.out0)], 12);
+                        set_buf(bufs[static_cast<size_t>(op.out1)], 13);
+                        set_buf(bufs[static_cast<size_t>(op.out2)], 14);
+                        renc->setBytes(&gp, sizeof(gp), 15);
+                        renc->dispatchThreadgroups(MTL::Size((gp.N + 7u) / 8u, 1, 1), MTL::Size(128, 1, 1));
+                        break;
+                    }
+                    case FdOpKind::QKNormRopeKVGQA: {
+                        mx::array& kv_arr = *op.kv_layer_ptr;
+                        FdAttnParams ap{
+                            op.n_head, op.n_kv, std::max(1u, op.n_head / std::max(1u, op.n_kv)),
+                            op.rope_dim, op.has_qk_norm, op.interleaved, op.is_ring, op.ring_len,
+                            static_cast<uint32_t>(kv_arr.shape(2)), pos_, op.eps, op.scale
+                        };
+                        renc->setComputePipelineState(op.pso);
+                        set_buf(bufs[static_cast<size_t>(op.in0)], 0);
+                        set_buf(bufs[static_cast<size_t>(op.in1)], 1);
+                        set_buf(bufs[static_cast<size_t>(op.out1)], 2);
+                        set_buf(op.w0 ? *op.w0 : dummy, 3);
+                        set_buf(op.w1 ? *op.w1 : dummy, 4);
+                        set_buf(*op.inv_freq, 5);
+                        set_buf(kv_arr, 6);
+                        set_buf(bufs[static_cast<size_t>(op.out0)], 7);
+                        renc->setBytes(&ap, sizeof(ap), 8);
+                        renc->dispatchThreadgroups(MTL::Size(op.n_head, 1, 1), MTL::Size(256, 1, 1));
+                        break;
+                    }
+                    case FdOpKind::Linear: {
+                        mx::array& y_dst = bufs[static_cast<size_t>(op.out0)];
+                        const bool is_32 = (op.fmt <= 4u);
+                        FdGemvParams gp{op.fmt, op.K, op.N, op.bias ? 1u : 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0.0f};
+                        renc->setComputePipelineState(op.pso);
+                        if (op.use_sk2 == 1u) {
+                            if (is_32) {
+                                set_buf(bufs[static_cast<size_t>(op.in0)], 0);
+                                set_buf(*op.w0, 1);
+                                set_buf(op.w1 ? *op.w1 : dummy, 2);
+                                set_buf(op.w2 ? *op.w2 : dummy, 3);
+                                set_buf(op.bias ? *op.bias : dummy, 4);
+                                set_buf((op.sq_mode != 0u) ? bufs[static_cast<size_t>(op.x_res_in)] : dummy, 5);
+                                set_buf((op.sq_mode == 2u) ? *op.w_post : dummy, 6);
+                                set_buf(y_dst, 7);
+                                set_buf((op.sq_mode != 0u) ? state_->part_sq : dummy, 8);
+                                renc->setBytes(&gp, sizeof(gp), 9);
+                            } else {
+                                set_buf(bufs[static_cast<size_t>(op.in0)], 0);
+                                set_buf(*op.w0, 1);
+                                set_buf(op.w1 ? *op.w1 : dummy, 2);
+                                set_buf(op.bias ? *op.bias : dummy, 3);
+                                set_buf((op.sq_mode != 0u) ? bufs[static_cast<size_t>(op.x_res_in)] : dummy, 4);
+                                set_buf((op.sq_mode == 2u) ? *op.w_post : dummy, 5);
+                                set_buf(y_dst, 6);
+                                set_buf((op.sq_mode != 0u) ? state_->part_sq : dummy, 7);
+                                renc->setBytes(&gp, sizeof(gp), 8);
+                            }
+                            renc->dispatchThreadgroups(MTL::Size((op.N + 7u) / 8u, 1, 1), MTL::Size(256, 1, 1));
+                        } else if (op.N <= 2048u) {
+                            if (is_32) {
+                                set_buf(bufs[static_cast<size_t>(op.in0)], 0);
+                                set_buf(*op.w0, 1);
+                                set_buf(op.w1 ? *op.w1 : dummy, 2);
+                                set_buf(op.w2 ? *op.w2 : dummy, 3);
+                                set_buf(op.bias ? *op.bias : dummy, 4);
+                                set_buf((op.sq_mode != 0u) ? bufs[static_cast<size_t>(op.x_res_in)] : dummy, 5);
+                                set_buf((op.sq_mode == 2u) ? *op.w_post : dummy, 6);
+                                set_buf(y_dst, 7);
+                                set_buf((op.sq_mode != 0u) ? state_->part_sq : dummy, 8);
+                                renc->setBytes(&gp, sizeof(gp), 9);
+                            } else {
+                                set_buf(bufs[static_cast<size_t>(op.in0)], 0);
+                                set_buf(*op.w0, 1);
+                                set_buf(op.w1 ? *op.w1 : dummy, 2);
+                                set_buf(op.bias ? *op.bias : dummy, 3);
+                                set_buf((op.sq_mode != 0u) ? bufs[static_cast<size_t>(op.x_res_in)] : dummy, 4);
+                                set_buf((op.sq_mode == 2u) ? *op.w_post : dummy, 5);
+                                set_buf(y_dst, 6);
+                                set_buf((op.sq_mode != 0u) ? state_->part_sq : dummy, 7);
+                                renc->setBytes(&gp, sizeof(gp), 8);
+                            }
+                            renc->dispatchThreadgroups(MTL::Size((op.N + 3u) / 4u, 1, 1), MTL::Size(64, 1, 1));
+                        } else {
+                            if (is_32) {
+                                set_buf(bufs[static_cast<size_t>(op.in0)], 0);
+                                set_buf(*op.w0, 1);
+                                set_buf(op.w1 ? *op.w1 : dummy, 2);
+                                set_buf(op.w2 ? *op.w2 : dummy, 3);
+                                set_buf(op.bias ? *op.bias : dummy, 4);
+                                set_buf(y_dst, 5);
+                                renc->setBytes(&gp, sizeof(gp), 6);
+                            } else {
+                                set_buf(bufs[static_cast<size_t>(op.in0)], 0);
+                                set_buf(*op.w0, 1);
+                                set_buf(op.w1 ? *op.w1 : dummy, 2);
+                                set_buf(op.bias ? *op.bias : dummy, 3);
+                                set_buf(y_dst, 4);
+                                renc->setBytes(&gp, sizeof(gp), 5);
+                            }
+                            renc->dispatchThreadgroups(MTL::Size((op.N + 7u) / 8u, 1, 1), MTL::Size(64, 1, 1));
+                        }
+                        break;
+                    }
+                    case FdOpKind::PostNormResPreNorm: {
+                        FdNormParams np{op.K, 0u, op.eps, 0.0f};
+                        renc->setComputePipelineState(op.pso);
+                        set_buf(bufs[static_cast<size_t>(op.in0)], 0);
+                        set_buf(bufs[static_cast<size_t>(op.in1)], 1);
+                        set_buf(*op.w0, 2);
+                        set_buf(*op.w1, 3);
+                        set_buf(bufs[static_cast<size_t>(op.out0)], 4);
+                        set_buf(bufs[static_cast<size_t>(op.out1)], 5);
+                        renc->setBytes(&np, sizeof(np), 6);
+                        renc->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+                        break;
+                    }
+                    case FdOpKind::ResRmsNorm: {
+                        FdNormParams np{op.K, 0u, op.eps, 0.0f};
+                        renc->setComputePipelineState(op.pso);
+                        set_buf(bufs[static_cast<size_t>(op.in0)], 0);
+                        set_buf(bufs[static_cast<size_t>(op.in1)], 1);
+                        set_buf(*op.w0, 2);
+                        set_buf(bufs[static_cast<size_t>(op.out0)], 3);
+                        set_buf(bufs[static_cast<size_t>(op.out1)], 4);
+                        renc->setBytes(&np, sizeof(np), 5);
+                        renc->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+                        break;
+                    }
+                    case FdOpKind::GateUp: {
+                        const bool is_32 = (op.fmt <= 4u);
+                        const uint32_t n_tg = (op.N + 7u) / 8u;
+                        FdGemvParams gp{op.fmt, op.K, op.N, 0u, 8u, op.act_mode, 0u, 0u, 0u, 0u, op.n_sq, op.eps};
+                        renc->setComputePipelineState(op.pso);
+                        if (is_32) {
+                            set_buf(bufs[static_cast<size_t>(op.in0)], 0);
+                            set_buf(*op.w0, 1);
+                            set_buf(op.w1 ? *op.w1 : dummy, 2);
+                            set_buf(op.w2 ? *op.w2 : dummy, 3);
+                            set_buf(*op.w3, 4);
+                            set_buf(op.w4 ? *op.w4 : dummy, 5);
+                            set_buf(op.w5 ? *op.w5 : dummy, 6);
+                            set_buf((op.prologue_mode == 2u) ? bufs[static_cast<size_t>(op.x_res_in)] : dummy, 7);
+                            set_buf((op.prologue_mode == 2u) ? *op.w_post : dummy, 8);
+                            set_buf((op.prologue_mode != 0u) ? *op.w_pre : dummy, 9);
+                            set_buf((op.prologue_mode != 0u) ? state_->part_sq : dummy, 10);
+                            set_buf((op.prologue_mode == 2u) ? bufs[static_cast<size_t>(op.x_res_out)] : dummy, 11);
+                            set_buf(bufs[static_cast<size_t>(op.out0)], 12);
+                            renc->setBytes(&gp, sizeof(gp), 13);
+                        } else {
+                            set_buf(bufs[static_cast<size_t>(op.in0)], 0);
+                            set_buf(*op.w0, 1);
+                            set_buf(op.w1 ? *op.w1 : dummy, 2);
+                            set_buf(*op.w3, 3);
+                            set_buf(op.w4 ? *op.w4 : dummy, 4);
+                            set_buf((op.prologue_mode == 2u) ? bufs[static_cast<size_t>(op.x_res_in)] : dummy, 5);
+                            set_buf((op.prologue_mode == 2u) ? *op.w_post : dummy, 6);
+                            set_buf((op.prologue_mode != 0u) ? *op.w_pre : dummy, 7);
+                            set_buf((op.prologue_mode != 0u) ? state_->part_sq : dummy, 8);
+                            set_buf((op.prologue_mode == 2u) ? bufs[static_cast<size_t>(op.x_res_out)] : dummy, 9);
+                            set_buf(bufs[static_cast<size_t>(op.out0)], 10);
+                            renc->setBytes(&gp, sizeof(gp), 11);
+                        }
+                        renc->dispatchThreadgroups(MTL::Size(n_tg, 1, 1), MTL::Size(128, 1, 1));
+                        break;
+                    }
+                    case FdOpKind::LMHeadArgmax: {
+                        const uint32_t rows_per_tg = (op.N >= 16384u) ? 32u : 16u;
+                        final_n_tg = (op.N + rows_per_tg - 1u) / rows_per_tg;
+                        FdGemvParams gp{op.fmt, op.K, op.N, op.bias ? 1u : 0u, rows_per_tg, 0u, 0u, 0u, 0u, 0u, 0u, 0.0f};
+                        renc->setComputePipelineState(op.pso);
+                        if (op.fmt <= 4u) {
+                            set_buf(bufs[static_cast<size_t>(op.in0)], 0);
+                            set_buf(*op.w0, 1);
+                            set_buf(op.w1 ? *op.w1 : dummy, 2);
+                            set_buf(op.w2 ? *op.w2 : dummy, 3);
+                            set_buf(op.bias ? *op.bias : dummy, 4);
+                            set_buf(state_->part_val, 5);
+                            set_buf(state_->part_idx, 6);
+                            renc->setBytes(&gp, sizeof(gp), 7);
+                        } else {
+                            set_buf(bufs[static_cast<size_t>(op.in0)], 0);
+                            set_buf(*op.w0, 1);
+                            set_buf(op.w1 ? *op.w1 : dummy, 2);
+                            set_buf(op.bias ? *op.bias : dummy, 3);
+                            set_buf(state_->part_val, 4);
+                            set_buf(state_->part_idx, 5);
+                            renc->setBytes(&gp, sizeof(gp), 6);
+                        }
+                        renc->dispatchThreadgroups(MTL::Size(final_n_tg, 1, 1), MTL::Size(64, 1, 1));
+                        break;
+                    }
+                    default: break;
+                }
+            }
+            renc->endEncoding();
+
+            const uint64_t ev2 = ++state_->sync_val;
+            cb->encodeSignalEvent(state_->sync_ev.get(), ev2);
+            cb->encodeWait(state_->sync_ev.get(), ev2);
+
+            // Final argmax_final on MLX CommandEncoder so MLX tracks `out` and KV outputs via its fence!
+            enc.set_compute_pipeline_state(pipes.argmax_final);
+            enc.set_input_array(state_->part_val, 0);
+            enc.set_input_array(state_->part_idx, 1);
+            enc.set_output_array(out, 2);
+            enc.set_bytes(final_n_tg, 3);
+            for (const auto& op : state_->ops) {
+                if (op.kind == FdOpKind::QKNormRopeKVGQA && op.kv_layer_ptr) {
+                    enc.register_output_array(*op.kv_layer_ptr);
+                }
+            }
+            enc.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+            return;
+        }
+
+        for (const auto& op : state_->ops) {
+            switch (op.kind) {
+                case FdOpKind::EmbedScaleNorm: {
+                    FdEmbedParams ep{op.fmt, op.K, (op.out1 >= 0) ? 1u : 0u, 0u, op.scale, op.eps};
+                    enc.set_compute_pipeline_state(op.pso);
+                    enc.set_input_array(tok_ids, 0);
+                    enc.set_input_array(*op.w0, 1);
+                    enc.set_input_array(op.w1 ? *op.w1 : dummy, 2);
+                    enc.set_input_array(op.w2 ? *op.w2 : dummy, 3);
+                    enc.set_input_array(op.w3 ? *op.w3 : dummy, 4);
+                    enc.set_output_array(bufs[static_cast<size_t>(op.out0)], 5);
+                    enc.set_output_array((op.out1 >= 0) ? bufs[static_cast<size_t>(op.out1)] : bufs[static_cast<size_t>(op.out0)], 6);
+                    enc.set_bytes(ep, 7);
+                    enc.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+                    break;
+                }
+                case FdOpKind::RmsNorm: {
+                    FdNormParams np{op.K, 0u, op.eps, 0.0f};
+                    enc.set_compute_pipeline_state(op.pso);
+                    enc.set_input_array(bufs[static_cast<size_t>(op.in0)], 0);
+                    enc.set_input_array(*op.w0, 1);
+                    enc.set_output_array(bufs[static_cast<size_t>(op.out0)], 2);
+                    enc.set_bytes(np, 3);
+                    enc.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+                    break;
+                }
+                case FdOpKind::QKV32: {
+                    FdGemvParams gp{op.fmt, op.K, op.n_q + op.n_k + op.n_v,
+                                    op.bias ? 1u : 0u, 8u, 0u, op.n_q, op.n_k, op.n_v, op.het_q50_q80,
+                                    op.n_sq, op.eps};
+                    enc.set_compute_pipeline_state(op.pso);
+                    enc.set_input_array(bufs[static_cast<size_t>(op.in0)], 0);
+                    enc.set_input_array(*op.w0, 1);
+                    enc.set_input_array(op.w1 ? *op.w1 : dummy, 2);
+                    enc.set_input_array(op.w2 ? *op.w2 : dummy, 3);
+                    enc.set_input_array(op.w3 ? *op.w3 : *op.w0, 4);
+                    enc.set_input_array(op.w4 ? *op.w4 : (op.w1 ? *op.w1 : dummy), 5);
+                    enc.set_input_array(op.bias ? *op.bias : dummy, 6);
+                    enc.set_input_array((op.prologue_mode == 2u) ? bufs[static_cast<size_t>(op.x_res_in)] : dummy, 7);
+                    enc.set_input_array((op.prologue_mode == 2u) ? *op.w_post : dummy, 8);
+                    enc.set_input_array((op.prologue_mode != 0u) ? *op.w_pre : dummy, 9);
+                    enc.set_input_array((op.prologue_mode != 0u) ? state_->part_sq : dummy, 10);
+                    if (op.prologue_mode == 2u) {
+                        enc.set_output_array(bufs[static_cast<size_t>(op.x_res_out)], 11);
+                    } else {
+                        enc.set_input_array(dummy, 11);
+                    }
+                    enc.set_output_array(bufs[static_cast<size_t>(op.out0)], 12);
+                    enc.set_output_array(bufs[static_cast<size_t>(op.out1)], 13);
+                    enc.set_output_array(bufs[static_cast<size_t>(op.out2)], 14);
+                    enc.set_bytes(gp, 15);
+                    enc.dispatch_threadgroups(MTL::Size((gp.N + 7u) / 8u, 1, 1), MTL::Size(128, 1, 1));
+                    break;
+                }
+                case FdOpKind::QKNormRopeKVGQA: {
+                    mx::array& kv_arr = *op.kv_layer_ptr;
+                    FdAttnParams ap{
+                        op.n_head, op.n_kv, std::max(1u, op.n_head / std::max(1u, op.n_kv)),
+                        op.rope_dim, op.has_qk_norm, op.interleaved, op.is_ring, op.ring_len,
+                        static_cast<uint32_t>(kv_arr.shape(2)), pos_, op.eps, op.scale
+                    };
+                    enc.set_compute_pipeline_state(op.pso);
+                    enc.set_input_array(bufs[static_cast<size_t>(op.in0)], 0);
+                    enc.set_input_array(bufs[static_cast<size_t>(op.in1)], 1);
+                    enc.set_input_array(bufs[static_cast<size_t>(op.out1)], 2);
+                    enc.set_input_array(op.w0 ? *op.w0 : dummy, 3);
+                    enc.set_input_array(op.w1 ? *op.w1 : dummy, 4);
+                    enc.set_input_array(*op.inv_freq, 5);
+                    enc.set_output_array(kv_arr, 6);
+                    enc.set_output_array(bufs[static_cast<size_t>(op.out0)], 7);
+                    enc.set_bytes(ap, 8);
+                    enc.dispatch_threadgroups(MTL::Size(op.n_head, 1, 1), MTL::Size(256, 1, 1));
+                    break;
+                }
+                case FdOpKind::Linear: {
+                    const bool is_final_logits = (!greedy_ && op.out0 == state_->logits_slot_id);
+                    mx::array& y_dst = is_final_logits ? out : bufs[static_cast<size_t>(op.out0)];
+                    const bool is_32 = (op.fmt <= 4u);
+                    FdGemvParams gp{op.fmt, op.K, op.N, op.bias ? 1u : 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0.0f};
+                    enc.set_compute_pipeline_state(op.pso);
+                    if (op.use_sk2 == 1u) {
+                        if (is_32) {
+                            enc.set_input_array(bufs[static_cast<size_t>(op.in0)], 0);
+                            enc.set_input_array(*op.w0, 1);
+                            enc.set_input_array(op.w1 ? *op.w1 : dummy, 2);
+                            enc.set_input_array(op.w2 ? *op.w2 : dummy, 3);
+                            enc.set_input_array(op.bias ? *op.bias : dummy, 4);
+                            enc.set_input_array((op.sq_mode != 0u) ? bufs[static_cast<size_t>(op.x_res_in)] : dummy, 5);
+                            enc.set_input_array((op.sq_mode == 2u) ? *op.w_post : dummy, 6);
+                            enc.set_output_array(y_dst, 7);
+                            if (op.sq_mode != 0u) enc.set_output_array(state_->part_sq, 8);
+                            else                  enc.set_input_array(dummy, 8);
+                            enc.set_bytes(gp, 9);
+                        } else {
+                            enc.set_input_array(bufs[static_cast<size_t>(op.in0)], 0);
+                            enc.set_input_array(*op.w0, 1);
+                            enc.set_input_array(op.w1 ? *op.w1 : dummy, 2);
+                            enc.set_input_array(op.bias ? *op.bias : dummy, 3);
+                            enc.set_input_array((op.sq_mode != 0u) ? bufs[static_cast<size_t>(op.x_res_in)] : dummy, 4);
+                            enc.set_input_array((op.sq_mode == 2u) ? *op.w_post : dummy, 5);
+                            enc.set_output_array(y_dst, 6);
+                            if (op.sq_mode != 0u) enc.set_output_array(state_->part_sq, 7);
+                            else                  enc.set_input_array(dummy, 7);
+                            enc.set_bytes(gp, 8);
+                        }
+                        enc.dispatch_threadgroups(MTL::Size((op.N + 7u) / 8u, 1, 1), MTL::Size(256, 1, 1));
+                    } else if (op.N <= 2048u) {
+                        if (is_32) {
+                            enc.set_input_array(bufs[static_cast<size_t>(op.in0)], 0);
+                            enc.set_input_array(*op.w0, 1);
+                            enc.set_input_array(op.w1 ? *op.w1 : dummy, 2);
+                            enc.set_input_array(op.w2 ? *op.w2 : dummy, 3);
+                            enc.set_input_array(op.bias ? *op.bias : dummy, 4);
+                            enc.set_input_array((op.sq_mode != 0u) ? bufs[static_cast<size_t>(op.x_res_in)] : dummy, 5);
+                            enc.set_input_array((op.sq_mode == 2u) ? *op.w_post : dummy, 6);
+                            enc.set_output_array(y_dst, 7);
+                            if (op.sq_mode != 0u) enc.set_output_array(state_->part_sq, 8);
+                            else                  enc.set_input_array(dummy, 8);
+                            enc.set_bytes(gp, 9);
+                        } else {
+                            enc.set_input_array(bufs[static_cast<size_t>(op.in0)], 0);
+                            enc.set_input_array(*op.w0, 1);
+                            enc.set_input_array(op.w1 ? *op.w1 : dummy, 2);
+                            enc.set_input_array(op.bias ? *op.bias : dummy, 3);
+                            enc.set_input_array((op.sq_mode != 0u) ? bufs[static_cast<size_t>(op.x_res_in)] : dummy, 4);
+                            enc.set_input_array((op.sq_mode == 2u) ? *op.w_post : dummy, 5);
+                            enc.set_output_array(y_dst, 6);
+                            if (op.sq_mode != 0u) enc.set_output_array(state_->part_sq, 7);
+                            else                  enc.set_input_array(dummy, 7);
+                            enc.set_bytes(gp, 8);
+                        }
+                        enc.dispatch_threadgroups(MTL::Size((op.N + 3u) / 4u, 1, 1), MTL::Size(64, 1, 1));
+                    } else {
+                        if (is_32) {
+                            enc.set_input_array(bufs[static_cast<size_t>(op.in0)], 0);
+                            enc.set_input_array(*op.w0, 1);
+                            enc.set_input_array(op.w1 ? *op.w1 : dummy, 2);
+                            enc.set_input_array(op.w2 ? *op.w2 : dummy, 3);
+                            enc.set_input_array(op.bias ? *op.bias : dummy, 4);
+                            enc.set_output_array(y_dst, 5);
+                            enc.set_bytes(gp, 6);
+                        } else {
+                            enc.set_input_array(bufs[static_cast<size_t>(op.in0)], 0);
+                            enc.set_input_array(*op.w0, 1);
+                            enc.set_input_array(op.w1 ? *op.w1 : dummy, 2);
+                            enc.set_input_array(op.bias ? *op.bias : dummy, 3);
+                            enc.set_output_array(y_dst, 4);
+                            enc.set_bytes(gp, 5);
+                        }
+                        enc.dispatch_threadgroups(MTL::Size((op.N + 7u) / 8u, 1, 1), MTL::Size(64, 1, 1));
+                    }
+                    break;
+                }
+                case FdOpKind::PostNormResPreNorm: {
+                    FdNormParams np{op.K, 0u, op.eps, 0.0f};
+                    enc.set_compute_pipeline_state(op.pso);
+                    if (op.in0 == op.out0) {
+                        enc.set_output_array(bufs[static_cast<size_t>(op.out0)], 0);
+                        enc.set_input_array(bufs[static_cast<size_t>(op.in1)], 1);
+                        enc.set_input_array(*op.w0, 2);
+                        enc.set_input_array(*op.w1, 3);
+                        enc.set_output_array(bufs[static_cast<size_t>(op.out0)], 4);
+                        enc.set_output_array(bufs[static_cast<size_t>(op.out1)], 5);
+                    } else {
+                        enc.set_input_array(bufs[static_cast<size_t>(op.in0)], 0);
+                        enc.set_input_array(bufs[static_cast<size_t>(op.in1)], 1);
+                        enc.set_input_array(*op.w0, 2);
+                        enc.set_input_array(*op.w1, 3);
+                        enc.set_output_array(bufs[static_cast<size_t>(op.out0)], 4);
+                        enc.set_output_array(bufs[static_cast<size_t>(op.out1)], 5);
+                    }
+                    enc.set_bytes(np, 6);
+                    enc.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+                    break;
+                }
+                case FdOpKind::ResRmsNorm: {
+                    FdNormParams np{op.K, 0u, op.eps, 0.0f};
+                    enc.set_compute_pipeline_state(op.pso);
+                    if (op.in0 == op.out0) {
+                        enc.set_output_array(bufs[static_cast<size_t>(op.out0)], 0);
+                        enc.set_input_array(bufs[static_cast<size_t>(op.in1)], 1);
+                        enc.set_input_array(*op.w0, 2);
+                        enc.set_output_array(bufs[static_cast<size_t>(op.out0)], 3);
+                        enc.set_output_array(bufs[static_cast<size_t>(op.out1)], 4);
+                    } else {
+                        enc.set_input_array(bufs[static_cast<size_t>(op.in0)], 0);
+                        enc.set_input_array(bufs[static_cast<size_t>(op.in1)], 1);
+                        enc.set_input_array(*op.w0, 2);
+                        enc.set_output_array(bufs[static_cast<size_t>(op.out0)], 3);
+                        enc.set_output_array(bufs[static_cast<size_t>(op.out1)], 4);
+                    }
+                    enc.set_bytes(np, 5);
+                    enc.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+                    break;
+                }
+                case FdOpKind::GateUp: {
+                    const bool is_32 = (op.fmt <= 4u);
+                    const uint32_t n_tg = (op.N + 7u) / 8u;
+                    FdGemvParams gp{op.fmt, op.K, op.N, 0u, 8u, op.act_mode, 0u, 0u, 0u, 0u, op.n_sq, op.eps};
+                    enc.set_compute_pipeline_state(op.pso);
+                    if (is_32) {
+                        enc.set_input_array(bufs[static_cast<size_t>(op.in0)], 0);
+                        enc.set_input_array(*op.w0, 1);
+                        enc.set_input_array(op.w1 ? *op.w1 : dummy, 2);
+                        enc.set_input_array(op.w2 ? *op.w2 : dummy, 3);
+                        enc.set_input_array(*op.w3, 4);
+                        enc.set_input_array(op.w4 ? *op.w4 : dummy, 5);
+                        enc.set_input_array(op.w5 ? *op.w5 : dummy, 6);
+                        enc.set_input_array((op.prologue_mode == 2u) ? bufs[static_cast<size_t>(op.x_res_in)] : dummy, 7);
+                        enc.set_input_array((op.prologue_mode == 2u) ? *op.w_post : dummy, 8);
+                        enc.set_input_array((op.prologue_mode != 0u) ? *op.w_pre : dummy, 9);
+                        enc.set_input_array((op.prologue_mode != 0u) ? state_->part_sq : dummy, 10);
+                        if (op.prologue_mode == 2u) enc.set_output_array(bufs[static_cast<size_t>(op.x_res_out)], 11);
+                        else                        enc.set_input_array(dummy, 11);
+                        enc.set_output_array(bufs[static_cast<size_t>(op.out0)], 12);
+                        enc.set_bytes(gp, 13);
+                    } else {
+                        enc.set_input_array(bufs[static_cast<size_t>(op.in0)], 0);
+                        enc.set_input_array(*op.w0, 1);
+                        enc.set_input_array(op.w1 ? *op.w1 : dummy, 2);
+                        enc.set_input_array(*op.w3, 3);
+                        enc.set_input_array(op.w4 ? *op.w4 : dummy, 4);
+                        enc.set_input_array((op.prologue_mode == 2u) ? bufs[static_cast<size_t>(op.x_res_in)] : dummy, 5);
+                        enc.set_input_array((op.prologue_mode == 2u) ? *op.w_post : dummy, 6);
+                        enc.set_input_array((op.prologue_mode != 0u) ? *op.w_pre : dummy, 7);
+                        enc.set_input_array((op.prologue_mode != 0u) ? state_->part_sq : dummy, 8);
+                        if (op.prologue_mode == 2u) enc.set_output_array(bufs[static_cast<size_t>(op.x_res_out)], 9);
+                        else                        enc.set_input_array(dummy, 9);
+                        enc.set_output_array(bufs[static_cast<size_t>(op.out0)], 10);
+                        enc.set_bytes(gp, 11);
+                    }
+                    enc.dispatch_threadgroups(MTL::Size(n_tg, 1, 1), MTL::Size(128, 1, 1));
+                    break;
+                }
+                case FdOpKind::LMHeadArgmax: {
+                    if (!greedy_) {
+                        FdGemvParams gp{op.fmt, op.K, op.N, op.bias ? 1u : 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0.0f};
+                        enc.set_compute_pipeline_state(op.pso_alt);
+                        if (op.fmt <= 4u) {
+                            enc.set_input_array(bufs[static_cast<size_t>(op.in0)], 0);
+                            enc.set_input_array(*op.w0, 1);
+                            enc.set_input_array(op.w1 ? *op.w1 : dummy, 2);
+                            enc.set_input_array(op.w2 ? *op.w2 : dummy, 3);
+                            enc.set_input_array(op.bias ? *op.bias : dummy, 4);
+                            enc.set_output_array(out, 5);
+                            enc.set_bytes(gp, 6);
+                        } else {
+                            enc.set_input_array(bufs[static_cast<size_t>(op.in0)], 0);
+                            enc.set_input_array(*op.w0, 1);
+                            enc.set_input_array(op.w1 ? *op.w1 : dummy, 2);
+                            enc.set_input_array(op.bias ? *op.bias : dummy, 3);
+                            enc.set_output_array(out, 4);
+                            enc.set_bytes(gp, 5);
+                        }
+                        enc.dispatch_threadgroups(MTL::Size((op.N + 7u) / 8u, 1, 1), MTL::Size(64, 1, 1));
+                    } else {
+                        const uint32_t rows_per_tg = (op.N >= 16384u) ? 32u : 16u;
+                        const uint32_t n_tg = (op.N + rows_per_tg - 1u) / rows_per_tg;
+                        FdGemvParams gp{op.fmt, op.K, op.N, op.bias ? 1u : 0u, rows_per_tg, 0u, 0u, 0u, 0u, 0u, 0u, 0.0f};
+                        enc.set_compute_pipeline_state(op.pso);
+                        if (op.fmt <= 4u) {
+                            enc.set_input_array(bufs[static_cast<size_t>(op.in0)], 0);
+                            enc.set_input_array(*op.w0, 1);
+                            enc.set_input_array(op.w1 ? *op.w1 : dummy, 2);
+                            enc.set_input_array(op.w2 ? *op.w2 : dummy, 3);
+                            enc.set_input_array(op.bias ? *op.bias : dummy, 4);
+                            enc.set_output_array(state_->part_val, 5);
+                            enc.set_output_array(state_->part_idx, 6);
+                            enc.set_bytes(gp, 7);
+                        } else {
+                            enc.set_input_array(bufs[static_cast<size_t>(op.in0)], 0);
+                            enc.set_input_array(*op.w0, 1);
+                            enc.set_input_array(op.w1 ? *op.w1 : dummy, 2);
+                            enc.set_input_array(op.bias ? *op.bias : dummy, 3);
+                            enc.set_output_array(state_->part_val, 4);
+                            enc.set_output_array(state_->part_idx, 5);
+                            enc.set_bytes(gp, 6);
+                        }
+                        enc.dispatch_threadgroups(MTL::Size(n_tg, 1, 1), MTL::Size(64, 1, 1));
+
+                        enc.set_compute_pipeline_state(pipes.argmax_final);
+                        enc.set_input_array(state_->part_val, 0);
+                        enc.set_input_array(state_->part_idx, 1);
+                        enc.set_output_array(out, 2);
+                        enc.set_bytes(n_tg, 3);
+                        enc.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+                    }
+                    break;
+                }
+                case FdOpKind::LogitSoftcap: {
+                    if (!greedy_) {
+                        FdNormParams np{op.N, 0u, 0.0f, op.softcap};
+                        enc.set_compute_pipeline_state(op.pso);
+                        enc.set_output_array(out, 0);
+                        enc.set_bytes(np, 1);
+                        enc.dispatch_threadgroups(MTL::Size((op.N + 255u) / 256u, 1, 1), MTL::Size(256, 1, 1));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    const char* name() const override { return "LlmooFastDecode"; }
+
+private:
+    std::shared_ptr<FdGraphState> state_;
+    uint32_t                      pos_;
+    bool                          greedy_;
+};
+
+#endif // LLMOO_MLX_DIRECT_METAL
+
 } // namespace
 
 class MlxBackend final : public Backend {
@@ -172,6 +4417,97 @@ public:
         int         out_features = 0;
         int         in_features  = 0;
         std::string mode         = "affine";
+    };
+
+    // Zero-inflation native packed GGUF GPU storage (exact GGUF byte count, 100% natural alignment)
+    struct NativeGgufWeight {
+        DType     dtype         = DType::UNKNOWN;
+        int       fmt           = -1;
+        int       out_features  = 0;
+        int       in_features   = 0;
+        size_t    storage_bytes = 0;
+        mx::array buf0          = mx::array(0u);
+        mx::array buf1          = mx::array(0u);
+        mx::array buf2          = mx::array(0u);
+    };
+
+    struct FusedGgufGateUp {
+        int                     in_slot  = -1;
+        int                     out_slot = -1;
+        int                     act_mode = 0; // 0 = SwiGLU, 1 = GeGLU
+        const NativeGgufWeight* gate_w   = nullptr;
+        const NativeGgufWeight* up_w     = nullptr;
+        const mx::array*        gate_b   = nullptr;
+        const mx::array*        up_b     = nullptr;
+    };
+
+    struct FusedGgufQKV {
+        int                     in_slot      = -1;
+        int                     q_slot       = -1;
+        int                     k_slot       = -1;
+        int                     v_slot       = -1;
+        int                     n_q          = 0;
+        int                     n_k          = 0;
+        int                     n_v          = 0;
+        bool                    homogeneous  = false;
+        bool                    het_q50_q80  = false; // Q/K = Q5_0, V = Q8_0 (Gemma-3 13 layers!)
+        NativeGgufWeight        merged_w;             // homogeneous: Q+K+V; het_q50_q80: Q+K
+        const NativeGgufWeight* v_w          = nullptr;
+        std::optional<mx::array> merged_bias;
+        const mx::array*        q_b          = nullptr;
+        const mx::array*        k_b          = nullptr;
+        const mx::array*        v_b          = nullptr;
+    };
+
+    struct CacheBank;
+
+    struct PairedKvBank {
+        CacheBank*             k_bank    = nullptr;
+        CacheBank*             v_bank    = nullptr;
+        bool                   is_ring   = false;
+        int                    n_head_kv = 0;
+        int                    head_dim  = 0;
+        int                    max_len   = 0;
+        mx::Dtype              dtype     = mx::float16;
+        std::vector<mx::array> layers;         // each [2, n_head_kv, cap, head_dim]
+        std::vector<int>       layer_capacity;
+    };
+
+    struct FusedQKNormRopeKV {
+        int              q_in_slot  = -1;
+        int              k_in_slot  = -1;
+        int              v_in_slot  = -1;
+        int              q_out_slot = -1;
+        int              k_out_slot = -1;
+        int              v_out_slot = -1;
+        int              layer_idx  = 0;
+        int              n_head     = 0;
+        int              n_head_kv  = 0;
+        int              head_dim   = 0;
+        int              rope_dim   = 0;
+        bool             has_qk_norm = false;
+        bool             interleaved = false;
+        float            rope_base   = 10000.0f;
+        float            eps         = 1e-6f;
+        const mx::array* q_norm_w    = nullptr;
+        const mx::array* k_norm_w    = nullptr;
+        const mx::array* inv_freq    = nullptr;
+        const mx::array* eps_arr     = nullptr;
+        size_t           paired_bank_idx = 0;
+        CacheBank*       k_bank      = nullptr;
+        CacheBank*       v_bank      = nullptr;
+        bool             use_paired  = false;
+    };
+
+    struct FusedPostNormResPreNorm {
+        int              x_in_slot    = -1;
+        int              br_in_slot   = -1;
+        int              x_out_slot   = -1;
+        int              h_out_slot   = -1;
+        float            eps          = 1e-6f;
+        const mx::array* w_post       = nullptr;
+        const mx::array* w_pre        = nullptr;
+        const mx::array* eps_arr      = nullptr;
     };
 
     struct LinearRef {
@@ -268,8 +4604,6 @@ public:
         std::optional<mx::array> verify_ssm_states; // MTP 验证回滚用 [L, 1, Hv, Dv, Dk] f32
     };
 
-    struct CacheBank;
-
     struct QsaAttnPlan {
         FusedProj qkv_idx_proj;    // q_proj + k_proj + v_proj + indexer.index_qk_proj
         mx::array q_norm_w1;       // [head_dim] bf16 (1 + weight)
@@ -333,6 +4667,10 @@ public:
         FusedLinear,
         FusedDenseLinear,
         FusedResidualRmsNorm,
+        FusedPostNormResPreNorm,
+        FusedGgufGateUp,
+        FusedGgufQKV,
+        FusedQKNormRopeKV,
         FusedHcInjectPreMix,
         FusedElemChain,
         FusedMoeRouterTopK,
@@ -372,11 +4710,12 @@ public:
         int                hc_hyper_in      = -1;
         int                hc_inj_w_in      = -1;
         int                hc_hyper_out     = -1;
-        const QuantWeight* qw               = nullptr;
-        const mx::array*   dw               = nullptr;
-        const mx::array*   dbias            = nullptr;
-        CacheBank*         cache            = nullptr;
-        size_t             fused_idx        = 0;
+        const QuantWeight*      qw               = nullptr;
+        const NativeGgufWeight* gw               = nullptr;
+        const mx::array*        dw               = nullptr;
+        const mx::array*        dbias            = nullptr;
+        CacheBank*              cache            = nullptr;
+        size_t                  fused_idx        = 0;
     };
 
     struct MlxPagedBank {
@@ -415,8 +4754,8 @@ public:
     };
 
     MlxBackend() {
-        // 避免过大的单命令缓冲（如 4096 MB）在长 prefill 时长时间占满 GPU 导致 WindowServer/watchdogd 超时
-        setenv("MLX_MAX_MB_PER_BUFFER", "512", /*overwrite=*/0);
+        // 保持 1B-3B 单步 Decode 权重完整落在单 Metal 命令缓冲内消除中段同步空泡（长 Prefill 已按 512 tok 分块保障安全）
+        setenv("MLX_MAX_MB_PER_BUFFER", "2048", /*overwrite=*/0);
         // 保证 F32 算子严格遵循 IEEE FP32 精度（BF16/FP16/量化推理仍 100% 走 Apple Silicon NAX 加速）
         setenv("MLX_ENABLE_TF32", "0", /*overwrite=*/0);
         mx::set_default_device(mx::Device::gpu);
@@ -615,197 +4954,144 @@ public:
             }
         }
 
-        // 2. Bit-exact lossless GGUF quantized conversion -> MLX QuantWeight (mode="affine")
-        if (nd >= 2 && in_f > 0 && total_rows > 0) {
-            if (raw_t.dtype == DType::Q8_0 && (in_f % 32) == 0) {
-                const int64_t n_groups = in_f / 32;
-                const size_t  n_blocks = static_cast<size_t>(total_rows * n_groups);
-                if (raw_t.bytes.size() >= n_blocks * 34u) {
-                    std::vector<uint32_t>      w_u32(n_blocks * 8u);
-                    std::vector<mx::float16_t> scales(n_blocks);
-                    std::vector<mx::float16_t> biases(n_blocks);
+        // 2. Zero-inflation Native Packed GGUF GPU storage (0% memory bloat, 100% aligned vector loads!)
+        //    Supports Q8_0, Q5_0, Q5_1, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K, IQ4_XS (clean hooks for Q2_K/Q3_K/IQ4_NL).
+        if (nd == 2 && in_f > 0 && out_f > 0 && dtype_is_quantized(raw_t.dtype)) {
+            const int fmt = gguf_fmt_id(raw_t.dtype);
+            const size_t blk_e = dtype_block_elems(raw_t.dtype);
+            const size_t blk_b = dtype_block_bytes(raw_t.dtype);
+            const bool ok_q50 = (raw_t.dtype != DType::Q5_0 || (static_cast<size_t>(in_f) % 64u) == 0u);
+            if (fmt >= 0 && blk_e > 0 && ok_q50 && (static_cast<size_t>(in_f) % blk_e) == 0) {
+                const size_t n_blk_row = static_cast<size_t>(in_f) / blk_e;
+                const size_t n_blocks  = static_cast<size_t>(out_f) * n_blk_row;
+                const size_t need_bytes = n_blocks * blk_b;
+                if (raw_t.bytes.size() >= need_bytes) {
                     const uint8_t* src = raw_t.bytes.data();
-                    for (size_t b = 0; b < n_blocks; ++b) {
-                        const uint8_t* bp = src + b * 34u;
-                        mx::float16_t d_f16;
-                        std::memcpy(&d_f16, bp, 2);
-                        scales[b] = d_f16;
-                        biases[b] = mx::float16_t(-128.0f * static_cast<float>(d_f16));
-                        const uint8_t* qs = bp + 2;
-                        uint32_t* wp = w_u32.data() + b * 8u;
-                        for (int w = 0; w < 8; ++w) {
-                            uint32_t word = 0;
-                            std::memcpy(&word, qs + w * 4, 4);
-                            wp[w] = word ^ 0x80808080u;
+                    mx::array b0 = mx::array(0u);
+                    mx::array b1 = mx::array(0u);
+                    mx::array b2 = mx::array(0u);
+
+                    if (raw_t.dtype == DType::Q8_0) {
+                        // 34B/32 -> qs [N, K/4] uint32 (32B/blk, 32B aligned) + d [N, K/32] f16 (2B/blk) = 34B
+                        std::vector<uint32_t>      qs(n_blocks * 8u);
+                        std::vector<mx::float16_t> ds(n_blocks);
+                        for (size_t b = 0; b < n_blocks; ++b) {
+                            const uint8_t* bp = src + b * 34u;
+                            std::memcpy(&ds[b], bp, 2);
+                            std::memcpy(qs.data() + b * 8u, bp + 2, 32);
+                        }
+                        b0 = mx::array(qs.data(), {static_cast<int>(out_f), static_cast<int>(in_f / 4)}, mx::uint32);
+                        b1 = mx::array(ds.data(), {static_cast<int>(out_f), static_cast<int>(n_blk_row)}, mx::float16);
+                    } else if (raw_t.dtype == DType::Q5_0) {
+                        // 22B/32 -> single contiguous 4-byte aligned pair-interleaved buffer [N, (K/64)*11] uint32 (0% inflation!)
+                        // Pair layout (44B/64 elems = 11 u32): qs0[0..3], qs1[4..7], qh0[8], qh1[9], half2(d0,d1)[10]
+                        const size_t n_pairs = n_blocks / 2u;
+                        std::vector<uint32_t> packed(n_pairs * 11u);
+                        for (size_t p = 0; p < n_pairs; ++p) {
+                            const uint8_t* bp0 = src + (2u * p) * 22u;
+                            const uint8_t* bp1 = src + (2u * p + 1u) * 22u;
+                            uint32_t* dst = packed.data() + p * 11u;
+                            std::memcpy(dst + 0, bp0 + 6, 16);
+                            std::memcpy(dst + 4, bp1 + 6, 16);
+                            std::memcpy(dst + 8, bp0 + 2, 4);
+                            std::memcpy(dst + 9, bp1 + 2, 4);
+                            uint16_t d01[2];
+                            std::memcpy(&d01[0], bp0, 2);
+                            std::memcpy(&d01[1], bp1, 2);
+                            std::memcpy(dst + 10, d01, 4);
+                        }
+                        b0 = mx::array(packed.data(), {static_cast<int>(out_f), static_cast<int>((in_f / 64) * 11)}, mx::uint32);
+                    } else if (raw_t.dtype == DType::Q5_1) {
+                        // 24B/32 -> qs [N, K/8] uint32 (16B) + qh [N, K/32] uint32 (4B) + dm [N, n_blk*2] f16 (4B) = 24B
+                        std::vector<uint32_t>      qs(n_blocks * 4u);
+                        std::vector<uint32_t>      qh(n_blocks);
+                        std::vector<mx::float16_t> dm(n_blocks * 2u);
+                        for (size_t b = 0; b < n_blocks; ++b) {
+                            const uint8_t* bp = src + b * 24u;
+                            std::memcpy(&dm[b * 2u], bp, 4);
+                            std::memcpy(&qh[b], bp + 4, 4);
+                            std::memcpy(qs.data() + b * 4u, bp + 8, 16);
+                        }
+                        b0 = mx::array(qs.data(), {static_cast<int>(out_f), static_cast<int>(in_f / 8)}, mx::uint32);
+                        b1 = mx::array(qh.data(), {static_cast<int>(out_f), static_cast<int>(n_blk_row)}, mx::uint32);
+                        b2 = mx::array(dm.data(), {static_cast<int>(out_f), static_cast<int>(n_blk_row * 2u)}, mx::float16);
+                    } else if (raw_t.dtype == DType::Q4_0) {
+                        // 18B/32 -> qs [N, K/8] uint32 (16B) + d [N, K/32] f16 (2B) = 18B
+                        std::vector<uint32_t>      qs(n_blocks * 4u);
+                        std::vector<mx::float16_t> ds(n_blocks);
+                        for (size_t b = 0; b < n_blocks; ++b) {
+                            const uint8_t* bp = src + b * 18u;
+                            std::memcpy(&ds[b], bp, 2);
+                            std::memcpy(qs.data() + b * 4u, bp + 2, 16);
+                        }
+                        b0 = mx::array(qs.data(), {static_cast<int>(out_f), static_cast<int>(in_f / 8)}, mx::uint32);
+                        b1 = mx::array(ds.data(), {static_cast<int>(out_f), static_cast<int>(n_blk_row)}, mx::float16);
+                    } else if (raw_t.dtype == DType::Q4_1) {
+                        // 20B/32 -> qs [N, K/8] uint32 (16B) + dm [N, n_blk*2] f16 (4B) = 20B
+                        std::vector<uint32_t>      qs(n_blocks * 4u);
+                        std::vector<mx::float16_t> dm(n_blocks * 2u);
+                        for (size_t b = 0; b < n_blocks; ++b) {
+                            const uint8_t* bp = src + b * 20u;
+                            std::memcpy(&dm[b * 2u], bp, 4);
+                            std::memcpy(qs.data() + b * 4u, bp + 4, 16);
+                        }
+                        b0 = mx::array(qs.data(), {static_cast<int>(out_f), static_cast<int>(in_f / 8)}, mx::uint32);
+                        b1 = mx::array(dm.data(), {static_cast<int>(out_f), static_cast<int>(n_blk_row * 2u)}, mx::float16);
+                    } else if (raw_t.dtype == DType::Q4_K) {
+                        // 144B/256 -> raw [N, n_sb * 36] uint32 (16B aligned, zero CPU repacking!)
+                        b0 = mx::array(reinterpret_cast<const uint32_t*>(src),
+                                       {static_cast<int>(out_f), static_cast<int>(n_blk_row * 36u)}, mx::uint32);
+                    } else if (raw_t.dtype == DType::Q5_K) {
+                        // 176B/256 -> raw [N, n_sb * 44] uint32 (16B aligned, zero CPU repacking!)
+                        b0 = mx::array(reinterpret_cast<const uint32_t*>(src),
+                                       {static_cast<int>(out_f), static_cast<int>(n_blk_row * 44u)}, mx::uint32);
+                    } else if (raw_t.dtype == DType::Q6_K) {
+                        // 210B/256 -> body [N, n_sb * 52] uint32 (208B, 16B aligned) + d [N, n_sb] f16 (2B) = 210B
+                        std::vector<uint32_t>      body(n_blocks * 52u);
+                        std::vector<mx::float16_t> ds(n_blocks);
+                        for (size_t b = 0; b < n_blocks; ++b) {
+                            const uint8_t* bp = src + b * 210u;
+                            std::memcpy(body.data() + b * 52u, bp, 208);
+                            std::memcpy(&ds[b], bp + 208, 2);
+                        }
+                        b0 = mx::array(body.data(), {static_cast<int>(out_f), static_cast<int>(n_blk_row * 52u)}, mx::uint32);
+                        b1 = mx::array(ds.data(), {static_cast<int>(out_f), static_cast<int>(n_blk_row)}, mx::float16);
+                    } else if (raw_t.dtype == DType::IQ4_XS) {
+                        // 136B/256 -> raw [N, n_sb * 34] uint32 (8B aligned, zero CPU repacking!)
+                        b0 = mx::array(reinterpret_cast<const uint32_t*>(src),
+                                       {static_cast<int>(out_f), static_cast<int>(n_blk_row * 34u)}, mx::uint32);
+                    }
+
+                    // Support Qwen3.5 attn_output_gate row deinterleaving if present
+                    if (cfg_.get_bool("attn_output_gate", false) &&
+                        ends_with(raw_t.name, "self_attn.q_proj.weight")) {
+                        const int nh = cfg_.get_int("n_head", 0);
+                        const int hd = cfg_.get_int("head_dim", 0);
+                        if (nh > 0 && hd > 0 && out_f == 2 * static_cast<int64_t>(nh) * hd) {
+                            auto deinterleave = [&](mx::array& m) {
+                                if (m.ndim() != 2 || m.shape(0) != static_cast<int>(out_f)) return;
+                                const int cols = m.shape(1);
+                                m = mx::reshape(
+                                    mx::transpose(mx::reshape(m, {nh, 2, hd, cols}), {1, 0, 2, 3}),
+                                    {static_cast<int>(out_f), cols});
+                            };
+                            deinterleave(b0);
+                            deinterleave(b1);
+                            deinterleave(b2);
                         }
                     }
-                    mx::Shape w_shape  = make_leading_shape();
-                    mx::Shape sb_shape = w_shape;
-                    w_shape.push_back(static_cast<int>(in_f / 4));
-                    sb_shape.push_back(static_cast<int>(n_groups));
-                    commit_quant(mx::array(w_u32.data(), w_shape, mx::uint32),
-                                 mx::array(scales.data(), sb_shape, mx::float16),
-                                 mx::array(biases.data(), sb_shape, mx::float16),
-                                 32, 8, "affine", raw_t.bytes.size());
-                    return true;
-                }
-            } else if (raw_t.dtype == DType::Q4_0 && (in_f % 32) == 0) {
-                const int64_t n_groups = in_f / 32;
-                const size_t  n_blocks = static_cast<size_t>(total_rows * n_groups);
-                if (raw_t.bytes.size() >= n_blocks * 18u) {
-                    std::vector<uint32_t>      w_u32(n_blocks * 4u);
-                    std::vector<mx::float16_t> scales(n_blocks);
-                    std::vector<mx::float16_t> biases(n_blocks);
-                    const uint8_t* src = raw_t.bytes.data();
-                    for (size_t b = 0; b < n_blocks; ++b) {
-                        const uint8_t* bp = src + b * 18u;
-                        mx::float16_t d_f16;
-                        std::memcpy(&d_f16, bp, 2);
-                        scales[b] = d_f16;
-                        biases[b] = mx::float16_t(-8.0f * static_cast<float>(d_f16));
-                        const uint8_t* qs = bp + 2;
-                        uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
-                        for (int k = 0; k < 8; ++k) {
-                            w0 |= static_cast<uint32_t>(qs[k] & 0x0Fu) << (4 * k);
-                            w1 |= static_cast<uint32_t>(qs[8 + k] & 0x0Fu) << (4 * k);
-                            w2 |= static_cast<uint32_t>(qs[k] >> 4) << (4 * k);
-                            w3 |= static_cast<uint32_t>(qs[8 + k] >> 4) << (4 * k);
-                        }
-                        uint32_t* wp = w_u32.data() + b * 4u;
-                        wp[0] = w0; wp[1] = w1; wp[2] = w2; wp[3] = w3;
-                    }
-                    mx::Shape w_shape  = make_leading_shape();
-                    mx::Shape sb_shape = w_shape;
-                    w_shape.push_back(static_cast<int>(in_f / 8));
-                    sb_shape.push_back(static_cast<int>(n_groups));
-                    commit_quant(mx::array(w_u32.data(), w_shape, mx::uint32),
-                                 mx::array(scales.data(), sb_shape, mx::float16),
-                                 mx::array(biases.data(), sb_shape, mx::float16),
-                                 32, 4, "affine", raw_t.bytes.size());
-                    return true;
-                }
-            } else if (raw_t.dtype == DType::Q4_1 && (in_f % 32) == 0) {
-                const int64_t n_groups = in_f / 32;
-                const size_t  n_blocks = static_cast<size_t>(total_rows * n_groups);
-                if (raw_t.bytes.size() >= n_blocks * 20u) {
-                    std::vector<uint32_t>      w_u32(n_blocks * 4u);
-                    std::vector<mx::float16_t> scales(n_blocks);
-                    std::vector<mx::float16_t> biases(n_blocks);
-                    const uint8_t* src = raw_t.bytes.data();
-                    for (size_t b = 0; b < n_blocks; ++b) {
-                        const uint8_t* bp = src + b * 20u;
-                        mx::float16_t d_f16, m_f16;
-                        std::memcpy(&d_f16, bp, 2);
-                        std::memcpy(&m_f16, bp + 2, 2);
-                        scales[b] = d_f16;
-                        biases[b] = m_f16;
-                        const uint8_t* qs = bp + 4;
-                        uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
-                        for (int k = 0; k < 8; ++k) {
-                            w0 |= static_cast<uint32_t>(qs[k] & 0x0Fu) << (4 * k);
-                            w1 |= static_cast<uint32_t>(qs[8 + k] & 0x0Fu) << (4 * k);
-                            w2 |= static_cast<uint32_t>(qs[k] >> 4) << (4 * k);
-                            w3 |= static_cast<uint32_t>(qs[8 + k] >> 4) << (4 * k);
-                        }
-                        uint32_t* wp = w_u32.data() + b * 4u;
-                        wp[0] = w0; wp[1] = w1; wp[2] = w2; wp[3] = w3;
-                    }
-                    mx::Shape w_shape  = make_leading_shape();
-                    mx::Shape sb_shape = w_shape;
-                    w_shape.push_back(static_cast<int>(in_f / 8));
-                    sb_shape.push_back(static_cast<int>(n_groups));
-                    commit_quant(mx::array(w_u32.data(), w_shape, mx::uint32),
-                                 mx::array(scales.data(), sb_shape, mx::float16),
-                                 mx::array(biases.data(), sb_shape, mx::float16),
-                                 32, 4, "affine", raw_t.bytes.size());
-                    return true;
-                }
-            } else if (raw_t.dtype == DType::Q5_0 && (in_f % 32) == 0) {
-                const int64_t n_groups = in_f / 32;
-                const size_t  n_blocks = static_cast<size_t>(total_rows * n_groups);
-                if (raw_t.bytes.size() >= n_blocks * 22u) {
-                    std::vector<uint32_t>      w_u32(n_blocks * 8u);
-                    std::vector<mx::float16_t> scales(n_blocks);
-                    std::vector<mx::float16_t> biases(n_blocks);
-                    const uint8_t* src = raw_t.bytes.data();
-                    for (size_t b = 0; b < n_blocks; ++b) {
-                        const uint8_t* bp = src + b * 22u;
-                        mx::float16_t d_f16;
-                        std::memcpy(&d_f16, bp, 2);
-                        uint32_t qh = 0;
-                        std::memcpy(&qh, bp + 2, 4);
-                        const uint8_t* qs = bp + 6;
-                        scales[b] = d_f16;
-                        biases[b] = mx::float16_t(-16.0f * static_cast<float>(d_f16));
-                        uint8_t u8[32];
-                        for (int j = 0; j < 16; ++j) {
-                            u8[j]      = static_cast<uint8_t>((qs[j] & 0x0Fu) | (((qh >> j) & 1u) << 4));
-                            u8[16 + j] = static_cast<uint8_t>((qs[j] >> 4)    | (((qh >> (j + 16)) & 1u) << 4));
-                        }
-                        std::memcpy(w_u32.data() + b * 8u, u8, 32);
-                    }
-                    mx::Shape w_shape  = make_leading_shape();
-                    mx::Shape sb_shape = w_shape;
-                    w_shape.push_back(static_cast<int>(in_f / 4));
-                    sb_shape.push_back(static_cast<int>(n_groups));
-                    commit_quant(mx::array(w_u32.data(), w_shape, mx::uint32),
-                                 mx::array(scales.data(), sb_shape, mx::float16),
-                                 mx::array(biases.data(), sb_shape, mx::float16),
-                                 32, 8, "affine", raw_t.bytes.size());
-                    return true;
-                }
-            } else if (raw_t.dtype == DType::Q4_K && (in_f % 256) == 0) {
-                const int64_t n_sb_row = in_f / 256;
-                const int64_t n_groups = in_f / 32;
-                const size_t  n_sb     = static_cast<size_t>(total_rows * n_sb_row);
-                const size_t  n_blocks = n_sb * 8u;
-                if (raw_t.bytes.size() >= n_sb * 144u) {
-                    std::vector<uint32_t>      w_u32(n_blocks * 4u);
-                    std::vector<mx::float16_t> scales(n_blocks);
-                    std::vector<mx::float16_t> biases(n_blocks);
-                    const uint8_t* src = raw_t.bytes.data();
-                    for (size_t sb = 0; sb < n_sb; ++sb) {
-                        const uint8_t* bp = src + sb * 144u;
-                        mx::float16_t d_h, dm_h;
-                        std::memcpy(&d_h, bp, 2);
-                        std::memcpy(&dm_h, bp + 2, 2);
-                        const float d    = static_cast<float>(d_h);
-                        const float dmin = static_cast<float>(dm_h);
-                        const uint8_t* sc_raw = bp + 4;
-                        const uint8_t* qs     = bp + 16;
-                        for (int chunk = 0; chunk < 4; ++chunk) {
-                            const uint8_t* q64 = qs + chunk * 32;
-                            uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
-                            get_scale_min_k4_mlx(2 * chunk + 0, sc_raw, sc0, m0);
-                            get_scale_min_k4_mlx(2 * chunk + 1, sc_raw, sc1, m1);
-                            const size_t g0 = sb * 8u + static_cast<size_t>(2 * chunk + 0);
-                            const size_t g1 = sb * 8u + static_cast<size_t>(2 * chunk + 1);
-                            scales[g0] = mx::float16_t(d * static_cast<float>(sc0));
-                            biases[g0] = mx::float16_t(-dmin * static_cast<float>(m0));
-                            scales[g1] = mx::float16_t(d * static_cast<float>(sc1));
-                            biases[g1] = mx::float16_t(-dmin * static_cast<float>(m1));
-                            uint32_t* wp0 = w_u32.data() + g0 * 4u;
-                            uint32_t* wp1 = w_u32.data() + g1 * 4u;
-                            for (int w = 0; w < 4; ++w) {
-                                uint32_t lo_w = 0, hi_w = 0;
-                                for (int k = 0; k < 8; ++k) {
-                                    const uint8_t q = q64[w * 8 + k];
-                                    lo_w |= static_cast<uint32_t>(q & 0x0Fu) << (4 * k);
-                                    hi_w |= static_cast<uint32_t>(q >> 4)    << (4 * k);
-                                }
-                                wp0[w] = lo_w;
-                                wp1[w] = hi_w;
-                            }
-                        }
-                    }
-                    mx::Shape w_shape  = make_leading_shape();
-                    mx::Shape sb_shape = w_shape;
-                    w_shape.push_back(static_cast<int>(in_f / 8));
-                    sb_shape.push_back(static_cast<int>(n_groups));
-                    commit_quant(mx::array(w_u32.data(), w_shape, mx::uint32),
-                                 mx::array(scales.data(), sb_shape, mx::float16),
-                                 mx::array(biases.data(), sb_shape, mx::float16),
-                                 32, 4, "affine", raw_t.bytes.size());
+
+                    NativeGgufWeight gw{
+                        raw_t.dtype, fmt,
+                        static_cast<int>(out_f), static_cast<int>(in_f),
+                        need_bytes,
+                        std::move(b0), std::move(b1), std::move(b2)
+                    };
+                    to_eval.push_back(gw.buf0);
+                    if (gw.buf1.ndim() > 0) to_eval.push_back(gw.buf1);
+                    if (gw.buf2.ndim() > 0) to_eval.push_back(gw.buf2);
+                    out_weight_shapes[raw_t.name] = TensorShape{raw_t.dims, raw_t.dtype, need_bytes};
+                    gguf_weights_.emplace(raw_t.name, std::move(gw));
                     return true;
                 }
             }
@@ -865,7 +5151,7 @@ public:
     }
 
     void finalize_loaded_weights_mlx(std::vector<mx::array>& to_eval) {
-        is_quantized_llm_ = !qweights_.empty();
+        is_quantized_llm_ = !qweights_.empty() || !gguf_weights_.empty();
         if (!to_eval.empty()) {
             mx::eval(to_eval);
             to_eval.clear();
@@ -1010,7 +5296,7 @@ public:
             bank.spec  = spec;
             const int n_head_kv = cfg_.get_int("n_head_kv", 0);
             bank.dtype = to_mlx_dtype(spec.dtype);
-            bank.sdpa_layout = (spec.mode == CacheMode::Append &&
+            bank.sdpa_layout = ((spec.mode == CacheMode::Append || spec.mode == CacheMode::Ring) &&
                                 n_head_kv > 0 && head_dim > 0 &&
                                 spec.feature_dim == n_head_kv * head_dim);
             bank.n_head_kv = n_head_kv;
@@ -1019,8 +5305,11 @@ public:
             bank.layer_capacity.assign(static_cast<size_t>(spec.n_layers), 0);
 
             for (int l = 0; l < spec.n_layers; ++l) {
-                if (bank.sdpa_layout) {
+                if (bank.sdpa_layout && spec.mode == CacheMode::Append) {
                     bank.layers.push_back(mx::zeros({1, bank.n_head_kv, 0, bank.head_dim}, bank.dtype));
+                } else if (bank.sdpa_layout && spec.mode == CacheMode::Ring) {
+                    bank.layers.push_back(mx::zeros({1, bank.n_head_kv, spec.length, bank.head_dim}, bank.dtype));
+                    bank.layer_capacity[static_cast<size_t>(l)] = spec.length;
                 } else if (spec.mode == CacheMode::Append) {
                     // 动态 Append 非 SDPA 缓存（例如 QSA idx_k_cache）：按需增长
                     bank.layers.push_back(mx::zeros({1, 0, spec.feature_dim}, bank.dtype));
@@ -1041,9 +5330,13 @@ public:
         std::vector<mx::array> to_eval;
         for (auto& [_, bank] : cache_banks_) {
             for (size_t l = 0; l < bank.layers.size(); ++l) {
-                if (bank.sdpa_layout) {
+                if (bank.sdpa_layout && bank.spec.mode == CacheMode::Append) {
                     bank.layers[l]         = mx::zeros({1, bank.n_head_kv, 0, bank.head_dim}, bank.dtype);
                     bank.layer_capacity[l] = 0;
+                } else if (bank.sdpa_layout && bank.spec.mode == CacheMode::Ring) {
+                    bank.layers[l]         = mx::zeros({1, bank.n_head_kv, bank.spec.length, bank.head_dim}, bank.dtype);
+                    bank.layer_capacity[l] = bank.spec.length;
+                    to_eval.push_back(bank.layers[l]);
                 } else if (bank.spec.mode == CacheMode::Append) {
                     bank.layers[l]         = mx::zeros({1, 0, bank.spec.feature_dim}, bank.dtype);
                     bank.layer_capacity[l] = 0;
@@ -1051,6 +5344,18 @@ public:
                     bank.layers[l]         = mx::zeros({1, bank.spec.length, bank.spec.feature_dim}, bank.dtype);
                     bank.layer_capacity[l] = bank.spec.length;
                     to_eval.push_back(bank.layers[l]);
+                }
+            }
+        }
+        for (auto& pb : paired_kv_banks_) {
+            for (size_t l = 0; l < pb.layers.size(); ++l) {
+                if (pb.is_ring) {
+                    pb.layers[l]         = mx::zeros({2, pb.n_head_kv, pb.max_len, pb.head_dim}, pb.dtype);
+                    pb.layer_capacity[l] = pb.max_len;
+                    to_eval.push_back(pb.layers[l]);
+                } else {
+                    pb.layers[l]         = mx::zeros({2, pb.n_head_kv, 0, pb.head_dim}, pb.dtype);
+                    pb.layer_capacity[l] = 0;
                 }
             }
         }
@@ -1092,6 +5397,7 @@ public:
         tensors.emplace("meta:tokens", tok_arr);
         to_eval.push_back(tok_arr);
 
+        sync_paired_kv_to_banks();
         for (const auto& [name, bank] : cache_banks_) {
             for (size_t l = 0; l < bank.layers.size(); ++l) {
                 std::string k = "bank:" + name + ":" + std::to_string(l);
@@ -1233,6 +5539,7 @@ public:
                 if (mtp_.qsa.has_value()) mtp_.qsa->cached_block_keys.reset();
             }
             if (!to_eval.empty()) mx::eval(to_eval);
+            sync_banks_to_paired_kv();
             mx::clear_cache();
             return true;
         } catch (const std::exception& e) {
@@ -1637,7 +5944,8 @@ public:
             return true;
         }
 
-        // 标准 LLM（如 Qwen2）：1-step async_eval GPU 流水线，彻底消除 CPU 构图与 GPU 计算空泡
+        // 标准 LLM（如 Qwen2 / Gemma-3）：1-step async_eval GPU 流水线，彻底消除 CPU 构图与 GPU 计算空泡
+        ensure_paired_kv_capacity(n_past + n_steps + 2);
         mx::array cur_tok = run_llm_greedy_array(compiled, mx::array(&first_token, {1}, mx::int32), nullptr, n_past);
         mx::async_eval(cur_tok);
 
@@ -1839,6 +6147,7 @@ public:
         {
             mx::array p_ids(eff_prefix.data(), {P_eff}, mx::int32);
             mx::array p_logits = run_llm_plan(base_compiled, p_ids, &eff_prefix, 0);
+            sync_paired_kv_to_banks();
             std::vector<mx::array> eval_p;
             eval_p.reserve(static_cast<size_t>(n_layers) * 2 + 1);
             eval_p.push_back(p_logits);
@@ -2089,20 +6398,91 @@ public:
             }
 
             if (st.kind == StepKind::FusedResidualRmsNorm) {
-                auto res = compiled_add_rmsnorm_({
-                    *slots[static_cast<size_t>(st.in0)],
-                    *slots[static_cast<size_t>(st.in1)],
-                    *st.dw
-                });
-                slots[static_cast<size_t>(st.out)]  = std::move(res[0]);
-                slots[static_cast<size_t>(st.out2)] = std::move(res[1]);
+                const mx::array& x0 = *slots[static_cast<size_t>(st.in0)];
+                const mx::array& x1 = *slots[static_cast<size_t>(st.in1)];
+                if (st.dbias && x0.dtype() != mx::float32 && x0.shape(-1) <= 8192) {
+                    auto res = run_res_rmsnorm(x0, x1, *st.dw, *st.dbias);
+                    slots[static_cast<size_t>(st.out)]  = std::move(res[0]);
+                    slots[static_cast<size_t>(st.out2)] = std::move(res[1]);
+                } else {
+                    auto res = compiled_add_rmsnorm_({x0, x1, *st.dw});
+                    slots[static_cast<size_t>(st.out)]  = std::move(res[0]);
+                    slots[static_cast<size_t>(st.out2)] = std::move(res[1]);
+                }
+                continue;
+            }
+
+            if (st.kind == StepKind::FusedPostNormResPreNorm) {
+                const auto& fp = fused_postnorm_res_prenorms_[st.fused_idx];
+                const mx::array& x_in  = *slots[static_cast<size_t>(fp.x_in_slot)];
+                const mx::array& br_in = *slots[static_cast<size_t>(fp.br_in_slot)];
+                auto res = run_postnorm_res_prenorm(x_in, br_in, *fp.w_post, *fp.w_pre, *fp.eps_arr);
+                slots[static_cast<size_t>(fp.x_out_slot)] = std::move(res[0]);
+                slots[static_cast<size_t>(fp.h_out_slot)] = std::move(res[1]);
+                continue;
+            }
+
+            if (st.kind == StepKind::FusedGgufQKV) {
+                const auto& fq = fused_gguf_qkvs_[st.fused_idx];
+                const mx::array& x = *slots[static_cast<size_t>(fq.in_slot)];
+                if (fq.homogeneous) {
+                    mx::array merged = apply_gguf_linear(fq.merged_w, x, fq.merged_bias ? &(*fq.merged_bias) : nullptr);
+                    auto parts = mx::split(merged, {fq.n_q, fq.n_q + fq.n_k}, -1);
+                    slots[static_cast<size_t>(fq.q_slot)] = std::move(parts[0]);
+                    slots[static_cast<size_t>(fq.k_slot)] = std::move(parts[1]);
+                    slots[static_cast<size_t>(fq.v_slot)] = std::move(parts[2]);
+                } else {
+                    mx::array qk = apply_gguf_linear(fq.merged_w, x, nullptr);
+                    auto parts = mx::split(qk, mx::Shape{fq.n_q}, -1);
+                    slots[static_cast<size_t>(fq.q_slot)] = fq.q_b ? mx::add(parts[0], *fq.q_b) : std::move(parts[0]);
+                    slots[static_cast<size_t>(fq.k_slot)] = fq.k_b ? mx::add(parts[1], *fq.k_b) : std::move(parts[1]);
+                    slots[static_cast<size_t>(fq.v_slot)] = apply_gguf_linear(*fq.v_w, x, fq.v_b);
+                }
+                continue;
+            }
+
+            if (st.kind == StepKind::FusedGgufGateUp) {
+                const auto& fg = fused_gguf_gateups_[st.fused_idx];
+                const mx::array& x = *slots[static_cast<size_t>(fg.in_slot)];
+                mx::array g = apply_gguf_linear(*fg.gate_w, x, fg.gate_b);
+                mx::array u = apply_gguf_linear(*fg.up_w,   x, fg.up_b);
+                slots[static_cast<size_t>(fg.out_slot)] = (fg.act_mode == 1)
+                    ? compiled_geglu_({g, u})[0]
+                    : compiled_swiglu_({g, u})[0];
+                continue;
+            }
+
+            if (st.kind == StepKind::FusedQKNormRopeKV) {
+                const auto& fr = fused_qk_norm_rope_kvs_[st.fused_idx];
+                mx::array q_in = *slots[static_cast<size_t>(fr.q_in_slot)];
+                mx::array k_in = *slots[static_cast<size_t>(fr.k_in_slot)];
+                mx::array v_in = *slots[static_cast<size_t>(fr.v_in_slot)];
+                if (fr.has_qk_norm) {
+                    q_in = mx::reshape(mx::fast::rms_norm(mx::reshape(q_in, {B, cur_L, fr.n_head, fr.head_dim}), *fr.q_norm_w, fr.eps), {B, cur_L, fr.n_head * fr.head_dim});
+                    k_in = mx::reshape(mx::fast::rms_norm(mx::reshape(k_in, {B, cur_L, fr.n_head_kv, fr.head_dim}), *fr.k_norm_w, fr.eps), {B, cur_L, fr.n_head_kv * fr.head_dim});
+                }
+                mx::array q4 = mx::transpose(mx::reshape(q_in, {B, cur_L, fr.n_head, fr.head_dim}), {0, 2, 1, 3});
+                mx::array k4 = mx::transpose(mx::reshape(k_in, {B, cur_L, fr.n_head_kv, fr.head_dim}), {0, 2, 1, 3});
+                mx::array v4 = mx::transpose(mx::reshape(v_in, {B, cur_L, fr.n_head_kv, fr.head_dim}), {0, 2, 1, 3});
+                q4 = mx::fast::rope(q4, fr.rope_dim, fr.interleaved, fr.rope_base, 1.0f, pos_offsets_1d);
+                k4 = mx::fast::rope(k4, fr.rope_dim, fr.interleaved, fr.rope_base, 1.0f, pos_offsets_1d);
+                if (k4.dtype() != kv_dtype) k4 = mx::astype(k4, kv_dtype);
+                if (v4.dtype() != kv_dtype) v4 = mx::astype(v4, kv_dtype);
+                const size_t l = static_cast<size_t>(fr.layer_idx);
+                priv_k[l] = mx::slice_update(priv_k[l], k4, {0, 0, write_pos, 0}, {B, n_kv, write_pos + cur_L, hdim});
+                priv_v[l] = mx::slice_update(priv_v[l], v4, {0, 0, write_pos, 0}, {B, n_kv, write_pos + cur_L, hdim});
+                slots[static_cast<size_t>(fr.q_out_slot)] = std::move(q4);
+                slots[static_cast<size_t>(fr.k_out_slot)] = priv_k[l];
+                slots[static_cast<size_t>(fr.v_out_slot)] = priv_v[l];
                 continue;
             }
 
             switch (st.op) {
                 case OpType::EMBEDDING: {
                     const mx::array& ids = *slots[static_cast<size_t>(st.in0)];
-                    if (st.qw) {
+                    if (st.gw) {
+                        slots[static_cast<size_t>(st.out)] = apply_gguf_embed(*st.gw, ids);
+                    } else if (st.qw) {
                         slots[static_cast<size_t>(st.out)] = mx::dequantize(
                             mx::take(st.qw->w, ids, 0),
                             mx::take(st.qw->scales, ids, 0),
@@ -2122,11 +6502,13 @@ public:
                 }
                 case OpType::LINEAR: {
                     const mx::array& x = *slots[static_cast<size_t>(st.in0)];
-                    mx::array out = st.qw
-                        ? mx::quantized_matmul(x, st.qw->w, st.qw->scales, st.qw->biases,
-                                               true, st.qw->group_size, st.qw->bits, st.qw->mode)
-                        : mx::matmul(x, mx::transpose(*st.dw));
-                    if (st.dbias) out = mx::add(out, *st.dbias);
+                    mx::array out = st.gw
+                        ? apply_gguf_linear(*st.gw, x, st.dbias)
+                        : (st.qw
+                               ? mx::quantized_matmul(x, st.qw->w, st.qw->scales, st.qw->biases,
+                                                      true, st.qw->group_size, st.qw->bits, st.qw->mode)
+                               : mx::matmul(x, mx::transpose(*st.dw)));
+                    if (!st.gw && st.dbias) out = mx::add(out, *st.dbias);
                     slots[static_cast<size_t>(st.out)] = std::move(out);
                     break;
                 }
@@ -2588,9 +6970,9 @@ public:
     }
 
     bool export_weights_f32(std::vector<io::ExportTensorF32>& out_tensors) const override {
-        if (dense_weights_.empty() && qweights_.empty()) return false;
+        if (dense_weights_.empty() && qweights_.empty() && gguf_weights_.empty()) return false;
         out_tensors.clear();
-        out_tensors.reserve(dense_weights_.size() + qweights_.size());
+        out_tensors.reserve(dense_weights_.size() + qweights_.size() + gguf_weights_.size());
 
         std::unordered_set<std::string> emitted;
         auto push_array = [&](const std::string& name, const mx::array& src) {
@@ -2624,6 +7006,11 @@ public:
         for (const auto& [name, qw] : qweights_) {
             if (emitted.count(name)) continue;
             mx::array dq = mx::dequantize(qw.w, qw.scales, qw.biases, qw.group_size, qw.bits, qw.mode);
+            push_array(name, dq);
+        }
+        for (const auto& [name, gw] : gguf_weights_) {
+            if (emitted.count(name)) continue;
+            mx::array dq = dequant_gguf_f16(gw);
             push_array(name, dq);
         }
         return !out_tensors.empty();
@@ -2669,7 +7056,9 @@ public:
     // ========================================================================
     void op_EMBEDDING(const OpNode& node, ExecCtx& c) {
         const mx::array& ids = c.slots.at(node.in0);
-        if (const QuantWeight* qw = lookup_quant(node.weight)) {
+        if (const NativeGgufWeight* gw = lookup_gguf(node.weight)) {
+            c.slots.insert_or_assign(node.out, mx::expand_dims(apply_gguf_embed(*gw, ids), 0));
+        } else if (const QuantWeight* qw = lookup_quant(node.weight)) {
             mx::array emb = mx::dequantize(mx::take(qw->w, ids, 0),
                                            mx::take(qw->scales, ids, 0),
                                            mx::take(qw->biases, ids, 0),
@@ -2705,13 +7094,16 @@ public:
 
     void op_LINEAR(const OpNode& node, ExecCtx& c) {
         const mx::array& x    = c.slots.at(node.in0);
+        const mx::array* b    = node.bias.empty() ? nullptr : try_lookup_dense(node.bias, c);
+        if (const NativeGgufWeight* gw = lookup_gguf(node.weight)) {
+            c.slots.insert_or_assign(node.out, apply_gguf_linear(*gw, x, b));
+            return;
+        }
         const QuantWeight* qw = lookup_quant(node.weight);
         mx::array out = qw
             ? mx::quantized_matmul(x, qw->w, qw->scales, qw->biases, true, qw->group_size, qw->bits, qw->mode)
             : mx::matmul(x, mx::transpose(lookup_dense(node.weight, c)));
-        if (!node.bias.empty()) {
-            if (const mx::array* b = try_lookup_dense(node.bias, c)) out = mx::add(out, *b);
-        }
+        if (b) out = mx::add(out, *b);
         c.slots.insert_or_assign(node.out, std::move(out));
     }
 
@@ -3133,12 +7525,7 @@ public:
     }
 
     void op_GEGLU(const OpNode& node, ExecCtx& c) {
-        const mx::array& g = c.slots.at(node.in0);
-        const mx::array& u = c.slots.at(node.in1);
-        mx::array half = mx::array(0.5f, g.dtype());
-        mx::array inv_sqrt2 = mx::array(0.70710678f, g.dtype());
-        mx::array ge = mx::multiply(mx::multiply(half, g), mx::add(mx::array(1.0f, g.dtype()), mx::erf(mx::multiply(g, inv_sqrt2))));
-        c.slots.insert_or_assign(node.out, mx::multiply(ge, u));
+        c.slots.insert_or_assign(node.out, compiled_geglu_({c.slots.at(node.in0), c.slots.at(node.in1)})[0]);
     }
 
     void op_LAYER_NORM(const OpNode& node, ExecCtx& c) {
@@ -3718,6 +8105,21 @@ private:
                 const mx::array& g = in[0];
                 const mx::array& u = in[1];
                 return {mx::multiply(mx::multiply(g, mx::sigmoid(g)), u)};
+            },
+            /*shapeless=*/true);
+
+        compiled_geglu_ = mx::compile(
+            [](const std::vector<mx::array>& in) -> std::vector<mx::array> {
+                const mx::array& g = in[0];
+                const mx::array& u = in[1];
+                mx::array c = mx::multiply(mx::array(0.7978845608f, g.dtype()),
+                                           mx::add(g, mx::multiply(mx::array(0.044715f, g.dtype()),
+                                                                   mx::multiply(mx::multiply(g, g), g))));
+                mx::array ge = mx::multiply(
+                    mx::multiply(mx::array(0.5f, g.dtype()), g),
+                    mx::add(mx::array(1.0f, g.dtype()),
+                            mx::tanh(mx::clip(c, mx::array(-15.0f, g.dtype()), mx::array(15.0f, g.dtype())))));
+                return {mx::multiply(ge, u)};
             },
             /*shapeless=*/true);
 
@@ -5540,6 +9942,1520 @@ private:
                 }
             )METAL",
             "", /*ensure_row_contiguous=*/true);
+
+        // ====================================================================
+        // Zero-Inflation Native Packed GGUF & Gemma-3/Qwen2 Metal Microkernels
+        // (Strictly obeys AGENT.md §6: no `half` var names, zero WAR races,
+        //  100% aligned loads, scalar unrolled accumulators, 100% deterministic)
+        // ====================================================================
+
+        // 26. Native GGUF Embedding Lookup (ALL 9 formats: Q8_0..IQ4_XS)
+        kernel_gguf_embed_ = mx::fast::metal_kernel(
+            "llmoo_gguf_embed",
+            {"ids", "buf0", "buf1", "buf2"},
+            {"out"},
+            R"METAL(
+                uint tid_x   = thread_position_in_grid.x;
+                uint tok_idx = threadgroup_position_in_grid.y;
+                if (tid_x >= uint(K / 8)) return;
+                uint row = uint(ids[tok_idx]);
+                device half* y = out + size_t(tok_idx) * uint(K);
+
+                if (FMT == 0) {
+                    uint n_blk = uint(K / 32);
+                    uint blk   = tid_x >> 2;
+                    uint sub   = tid_x & 3u;
+                    const device char4* qs = (const device char4*)buf0 + size_t(row) * uint(K / 4);
+                    const device half*  ds = (const device half*)buf1  + size_t(row) * n_blk;
+                    float dv = float(ds[blk]);
+                    char4 w0 = qs[blk * 8u + sub * 2u];
+                    char4 w1 = qs[blk * 8u + sub * 2u + 1u];
+                    uint o = blk * 32u + sub * 8u;
+                    y[o+0]=half(float(w0.x)*dv); y[o+1]=half(float(w0.y)*dv);
+                    y[o+2]=half(float(w0.z)*dv); y[o+3]=half(float(w0.w)*dv);
+                    y[o+4]=half(float(w1.x)*dv); y[o+5]=half(float(w1.y)*dv);
+                    y[o+6]=half(float(w1.z)*dv); y[o+7]=half(float(w1.w)*dv);
+                } else if (FMT == 1) {
+                    uint blk   = tid_x >> 2;
+                    uint sub   = tid_x & 3u;
+                    const device uint32_t* bp = (const device uint32_t*)buf0 + (size_t(row) * uint(K / 64) + (blk >> 1)) * 11u;
+                    uint hp      = blk & 1u;
+                    uint32_t q4  = bp[hp * 4u + sub];
+                    uint32_t qhb = bp[8u + hp];
+                    half2 dd     = as_type<half2>(bp[10u]);
+                    float dv     = float(hp == 0u ? dd.x : dd.y);
+                    float mv     = -16.0f * dv;
+                    uint hb_lo   = qhb >> (sub * 4u);
+                    uint hb_hi   = qhb >> (16u + sub * 4u);
+                    uint ol = blk * 32u + sub * 4u;
+                    uint oh = ol + 16u;
+                    y[ol+0]=half(float(((q4>> 0u)&0xFu)|((hb_lo&1u)<<4))*dv+mv);
+                    y[ol+1]=half(float(((q4>> 8u)&0xFu)|((hb_lo&2u)<<3))*dv+mv);
+                    y[ol+2]=half(float(((q4>>16u)&0xFu)|((hb_lo&4u)<<2))*dv+mv);
+                    y[ol+3]=half(float(((q4>>24u)&0xFu)|((hb_lo&8u)<<1))*dv+mv);
+                    y[oh+0]=half(float(((q4>> 4u)&0xFu)|((hb_hi&1u)<<4))*dv+mv);
+                    y[oh+1]=half(float(((q4>>12u)&0xFu)|((hb_hi&2u)<<3))*dv+mv);
+                    y[oh+2]=half(float(((q4>>20u)&0xFu)|((hb_hi&4u)<<2))*dv+mv);
+                    y[oh+3]=half(float(((q4>>28u)&0xFu)|((hb_hi&8u)<<1))*dv+mv);
+                } else if (FMT == 2) {
+                    uint n_blk = uint(K / 32);
+                    uint blk   = tid_x >> 2;
+                    uint sub   = tid_x & 3u;
+                    const device uint32_t* qs = (const device uint32_t*)buf0 + size_t(row) * uint(K / 8);
+                    const device uint32_t* qh = (const device uint32_t*)buf1 + size_t(row) * n_blk;
+                    uint32_t q4  = qs[blk * 4u + sub];
+                    uint32_t qhb = qh[blk];
+                    uint hb_lo   = qhb >> (sub * 4u);
+                    uint hb_hi   = qhb >> (16u + sub * 4u);
+                    half2 dm = ((const device half2*)buf2)[size_t(row) * n_blk + blk];
+                    float dv = float(dm.x), mv = float(dm.y);
+                    uint ol = blk * 32u + sub * 4u;
+                    uint oh = ol + 16u;
+                    y[ol+0]=half(float(((q4>> 0u)&0xFu)|((hb_lo&1u)<<4))*dv+mv);
+                    y[ol+1]=half(float(((q4>> 8u)&0xFu)|((hb_lo&2u)<<3))*dv+mv);
+                    y[ol+2]=half(float(((q4>>16u)&0xFu)|((hb_lo&4u)<<2))*dv+mv);
+                    y[ol+3]=half(float(((q4>>24u)&0xFu)|((hb_lo&8u)<<1))*dv+mv);
+                    y[oh+0]=half(float(((q4>> 4u)&0xFu)|((hb_hi&1u)<<4))*dv+mv);
+                    y[oh+1]=half(float(((q4>>12u)&0xFu)|((hb_hi&2u)<<3))*dv+mv);
+                    y[oh+2]=half(float(((q4>>20u)&0xFu)|((hb_hi&4u)<<2))*dv+mv);
+                    y[oh+3]=half(float(((q4>>28u)&0xFu)|((hb_hi&8u)<<1))*dv+mv);
+                } else if (FMT == 3 || FMT == 4) {
+                    uint n_blk = uint(K / 32);
+                    uint blk   = tid_x >> 2;
+                    uint sub   = tid_x & 3u;
+                    const device uint32_t* qs = (const device uint32_t*)buf0 + size_t(row) * uint(K / 8);
+                    uint32_t q4 = qs[blk * 4u + sub];
+                    float dv, mv;
+                    if (FMT == 3) {
+                        dv = float(((const device half*)buf1)[size_t(row) * n_blk + blk]);
+                        mv = -8.0f * dv;
+                    } else {
+                        half2 dm = ((const device half2*)buf1)[size_t(row) * n_blk + blk];
+                        dv = float(dm.x); mv = float(dm.y);
+                    }
+                    uint ol = blk * 32u + sub * 4u;
+                    uint oh = ol + 16u;
+                    y[ol+0]=half(float((q4>> 0u)&0xFu)*dv+mv); y[ol+1]=half(float((q4>> 8u)&0xFu)*dv+mv);
+                    y[ol+2]=half(float((q4>>16u)&0xFu)*dv+mv); y[ol+3]=half(float((q4>>24u)&0xFu)*dv+mv);
+                    y[oh+0]=half(float((q4>> 4u)&0xFu)*dv+mv); y[oh+1]=half(float((q4>>12u)&0xFu)*dv+mv);
+                    y[oh+2]=half(float((q4>>20u)&0xFu)*dv+mv); y[oh+3]=half(float((q4>>28u)&0xFu)*dv+mv);
+                } else if (FMT == 5) {
+                    uint n_sb = uint(K / 256);
+                    uint sbi  = tid_x >> 5;
+                    uint lane = tid_x & 31u;
+                    uint g    = lane >> 3;
+                    uint sub  = lane & 7u;
+                    const device uint32_t* sb = (const device uint32_t*)buf0 + (size_t(row) * n_sb + sbi) * 36u;
+                    half2 dm = as_type<half2>(sb[0]);
+                    uint sc0, m0, sc1, m1;
+                    gguf_k4_scale_min(2u * g,      sb[1], sb[2], sb[3], sc0, m0);
+                    gguf_k4_scale_min(2u * g + 1u, sb[1], sb[2], sb[3], sc1, m1);
+                    float d0 = float(dm.x) * float(sc0), mn0 = float(dm.y) * float(m0);
+                    float d1 = float(dm.x) * float(sc1), mn1 = float(dm.y) * float(m1);
+                    uint32_t q4 = sb[4u + lane];
+                    uint ol = sbi * 256u + (2u * g) * 32u + sub * 4u;
+                    uint oh = ol + 32u;
+                    y[ol+0]=half(d0*float((q4>> 0u)&0xFu)-mn0); y[ol+1]=half(d0*float((q4>> 8u)&0xFu)-mn0);
+                    y[ol+2]=half(d0*float((q4>>16u)&0xFu)-mn0); y[ol+3]=half(d0*float((q4>>24u)&0xFu)-mn0);
+                    y[oh+0]=half(d1*float((q4>> 4u)&0xFu)-mn1); y[oh+1]=half(d1*float((q4>>12u)&0xFu)-mn1);
+                    y[oh+2]=half(d1*float((q4>>20u)&0xFu)-mn1); y[oh+3]=half(d1*float((q4>>28u)&0xFu)-mn1);
+                } else if (FMT == 6) {
+                    uint n_sb = uint(K / 256);
+                    uint sbi  = tid_x >> 5;
+                    uint lane = tid_x & 31u;
+                    uint g    = lane >> 3;
+                    uint sub  = lane & 7u;
+                    const device uint32_t* sb = (const device uint32_t*)buf0 + (size_t(row) * n_sb + sbi) * 44u;
+                    half2 dm = as_type<half2>(sb[0]);
+                    uint sc0, m0, sc1, m1;
+                    gguf_k4_scale_min(2u * g,      sb[1], sb[2], sb[3], sc0, m0);
+                    gguf_k4_scale_min(2u * g + 1u, sb[1], sb[2], sb[3], sc1, m1);
+                    float d0 = float(dm.x) * float(sc0), mn0 = float(dm.y) * float(m0);
+                    float d1 = float(dm.x) * float(sc1), mn1 = float(dm.y) * float(m1);
+                    uint32_t qh4 = sb[4u + sub];
+                    uint32_t q4  = sb[12u + lane];
+                    uint sh0 = 2u * g, sh1 = sh0 + 1u;
+                    uint ol = sbi * 256u + (2u * g) * 32u + sub * 4u;
+                    uint oh = ol + 32u;
+                    y[ol+0]=half(d0*float(((q4>> 0u)&0xFu)|(((qh4>>( 0u+sh0))&1u)<<4))-mn0);
+                    y[ol+1]=half(d0*float(((q4>> 8u)&0xFu)|(((qh4>>( 8u+sh0))&1u)<<4))-mn0);
+                    y[ol+2]=half(d0*float(((q4>>16u)&0xFu)|(((qh4>>(16u+sh0))&1u)<<4))-mn0);
+                    y[ol+3]=half(d0*float(((q4>>24u)&0xFu)|(((qh4>>(24u+sh0))&1u)<<4))-mn0);
+                    y[oh+0]=half(d1*float(((q4>> 4u)&0xFu)|(((qh4>>( 0u+sh1))&1u)<<4))-mn1);
+                    y[oh+1]=half(d1*float(((q4>>12u)&0xFu)|(((qh4>>( 8u+sh1))&1u)<<4))-mn1);
+                    y[oh+2]=half(d1*float(((q4>>20u)&0xFu)|(((qh4>>(16u+sh1))&1u)<<4))-mn1);
+                    y[oh+3]=half(d1*float(((q4>>28u)&0xFu)|(((qh4>>(24u+sh1))&1u)<<4))-mn1);
+                } else if (FMT == 7) {
+                    uint n_sb  = uint(K / 256);
+                    uint sbi   = tid_x >> 5;
+                    uint lane  = tid_x & 31u;
+                    uint blk   = lane >> 4;
+                    uint qpair = (lane >> 3) & 1u;
+                    uint sub   = lane & 7u;
+                    uint is    = sub >> 2;
+                    uint qh_sh = qpair * 2u;
+                    const device uint32_t* sb = (const device uint32_t*)buf0 + (size_t(row) * n_sb + sbi) * 52u;
+                    float dv = float(((const device half*)buf1)[size_t(row) * n_sb + sbi]);
+                    uint32_t ql4 = sb[lane];
+                    uint32_t qh4 = sb[32u + blk * 8u + sub];
+                    const device int8_t* sc_ptr = (const device int8_t*)(sb + 48u);
+                    float d_lo = dv * float(sc_ptr[blk * 8u + qpair * 2u + is]);
+                    float d_hi = dv * float(sc_ptr[blk * 8u + qpair * 2u + 4u + is]);
+                    uint32_t qh_lo_b = qh4 >> qh_sh;
+                    uint32_t qh_hi_b = qh4 >> (qh_sh + 4u);
+                    uint ol = sbi * 256u + blk * 128u + qpair * 32u + sub * 4u;
+                    uint oh = ol + 64u;
+                    y[ol+0]=half(d_lo*(float(((ql4>> 0u)&0xFu)|(((qh_lo_b>> 0u)&3u)<<4))-32.0f));
+                    y[ol+1]=half(d_lo*(float(((ql4>> 8u)&0xFu)|(((qh_lo_b>> 8u)&3u)<<4))-32.0f));
+                    y[ol+2]=half(d_lo*(float(((ql4>>16u)&0xFu)|(((qh_lo_b>>16u)&3u)<<4))-32.0f));
+                    y[ol+3]=half(d_lo*(float(((ql4>>24u)&0xFu)|(((qh_lo_b>>24u)&3u)<<4))-32.0f));
+                    y[oh+0]=half(d_hi*(float(((ql4>> 4u)&0xFu)|(((qh_hi_b>> 0u)&3u)<<4))-32.0f));
+                    y[oh+1]=half(d_hi*(float(((ql4>>12u)&0xFu)|(((qh_hi_b>> 8u)&3u)<<4))-32.0f));
+                    y[oh+2]=half(d_hi*(float(((ql4>>20u)&0xFu)|(((qh_hi_b>>16u)&3u)<<4))-32.0f));
+                    y[oh+3]=half(d_hi*(float(((ql4>>28u)&0xFu)|(((qh_hi_b>>24u)&3u)<<4))-32.0f));
+                } else if (FMT == 8) {
+                    uint n_sb = uint(K / 256);
+                    uint sbi  = tid_x >> 5;
+                    uint lane = tid_x & 31u;
+                    uint ib   = lane >> 2;
+                    uint sub  = lane & 3u;
+                    const device uint32_t* sb = (const device uint32_t*)buf0 + (size_t(row) * n_sb + sbi) * 34u;
+                    uint32_t hdr0 = sb[0], sl = sb[1];
+                    float d_val = float(as_type<half>(ushort(hdr0 & 0xFFFFu)));
+                    uint sh = hdr0 >> 16;
+                    uint ls = ((sl >> (4u * ib)) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
+                    float dl = d_val * float(int(ls) - 32);
+                    uint32_t q4 = sb[2u + lane];
+                    uint ol = sbi * 256u + ib * 32u + sub * 4u;
+                    uint oh = ol + 16u;
+                    y[ol+0]=half(dl*float(kvalues_iq4nl[(q4>> 0u)&0xFu]));
+                    y[ol+1]=half(dl*float(kvalues_iq4nl[(q4>> 8u)&0xFu]));
+                    y[ol+2]=half(dl*float(kvalues_iq4nl[(q4>>16u)&0xFu]));
+                    y[ol+3]=half(dl*float(kvalues_iq4nl[(q4>>24u)&0xFu]));
+                    y[oh+0]=half(dl*float(kvalues_iq4nl[(q4>> 4u)&0xFu]));
+                    y[oh+1]=half(dl*float(kvalues_iq4nl[(q4>>12u)&0xFu]));
+                    y[oh+2]=half(dl*float(kvalues_iq4nl[(q4>>20u)&0xFu]));
+                    y[oh+3]=half(dl*float(kvalues_iq4nl[(q4>>28u)&0xFu]));
+                }
+            )METAL",
+            kGgufMetalHeader, /*ensure_row_contiguous=*/true);
+
+        // 27. Native GGUF GPU Dequant-to-F16 (Prefill L > 1 -> NAX/AMX matmul + export_weights_f32)
+        kernel_gguf_dequant_f16_ = mx::fast::metal_kernel(
+            "llmoo_gguf_dequant_f16",
+            {"buf0", "buf1", "buf2"},
+            {"out"},
+            R"METAL(
+                uint tid_x = thread_position_in_grid.x;
+                uint r_rel = threadgroup_position_in_grid.y;
+                if (tid_x >= uint(K / 8)) return;
+                uint row = uint(ROW_OFF) + r_rel;
+                device half* y = out + size_t(r_rel) * uint(K);
+
+                if (FMT == 0) {
+                    uint n_blk = uint(K / 32);
+                    uint blk   = tid_x >> 2;
+                    uint sub   = tid_x & 3u;
+                    const device char4* qs = (const device char4*)buf0 + size_t(row) * uint(K / 4);
+                    const device half*  ds = (const device half*)buf1  + size_t(row) * n_blk;
+                    float dv = float(ds[blk]);
+                    char4 w0 = qs[blk * 8u + sub * 2u];
+                    char4 w1 = qs[blk * 8u + sub * 2u + 1u];
+                    uint o = blk * 32u + sub * 8u;
+                    y[o+0]=half(float(w0.x)*dv); y[o+1]=half(float(w0.y)*dv);
+                    y[o+2]=half(float(w0.z)*dv); y[o+3]=half(float(w0.w)*dv);
+                    y[o+4]=half(float(w1.x)*dv); y[o+5]=half(float(w1.y)*dv);
+                    y[o+6]=half(float(w1.z)*dv); y[o+7]=half(float(w1.w)*dv);
+                } else if (FMT == 1) {
+                    uint blk   = tid_x >> 2;
+                    uint sub   = tid_x & 3u;
+                    const device uint32_t* bp = (const device uint32_t*)buf0 + (size_t(row) * uint(K / 64) + (blk >> 1)) * 11u;
+                    uint hp      = blk & 1u;
+                    uint32_t q4  = bp[hp * 4u + sub];
+                    uint32_t qhb = bp[8u + hp];
+                    half2 dd     = as_type<half2>(bp[10u]);
+                    float dv     = float(hp == 0u ? dd.x : dd.y);
+                    float mv     = -16.0f * dv;
+                    uint hb_lo   = qhb >> (sub * 4u);
+                    uint hb_hi   = qhb >> (16u + sub * 4u);
+                    uint ol = blk * 32u + sub * 4u;
+                    uint oh = ol + 16u;
+                    y[ol+0]=half(float(((q4>> 0u)&0xFu)|((hb_lo&1u)<<4))*dv+mv);
+                    y[ol+1]=half(float(((q4>> 8u)&0xFu)|((hb_lo&2u)<<3))*dv+mv);
+                    y[ol+2]=half(float(((q4>>16u)&0xFu)|((hb_lo&4u)<<2))*dv+mv);
+                    y[ol+3]=half(float(((q4>>24u)&0xFu)|((hb_lo&8u)<<1))*dv+mv);
+                    y[oh+0]=half(float(((q4>> 4u)&0xFu)|((hb_hi&1u)<<4))*dv+mv);
+                    y[oh+1]=half(float(((q4>>12u)&0xFu)|((hb_hi&2u)<<3))*dv+mv);
+                    y[oh+2]=half(float(((q4>>20u)&0xFu)|((hb_hi&4u)<<2))*dv+mv);
+                    y[oh+3]=half(float(((q4>>28u)&0xFu)|((hb_hi&8u)<<1))*dv+mv);
+                } else if (FMT == 2) {
+                    uint n_blk = uint(K / 32);
+                    uint blk   = tid_x >> 2;
+                    uint sub   = tid_x & 3u;
+                    const device uint32_t* qs = (const device uint32_t*)buf0 + size_t(row) * uint(K / 8);
+                    const device uint32_t* qh = (const device uint32_t*)buf1 + size_t(row) * n_blk;
+                    uint32_t q4  = qs[blk * 4u + sub];
+                    uint32_t qhb = qh[blk];
+                    uint hb_lo   = qhb >> (sub * 4u);
+                    uint hb_hi   = qhb >> (16u + sub * 4u);
+                    half2 dm = ((const device half2*)buf2)[size_t(row) * n_blk + blk];
+                    float dv = float(dm.x), mv = float(dm.y);
+                    uint ol = blk * 32u + sub * 4u;
+                    uint oh = ol + 16u;
+                    y[ol+0]=half(float(((q4>> 0u)&0xFu)|((hb_lo&1u)<<4))*dv+mv);
+                    y[ol+1]=half(float(((q4>> 8u)&0xFu)|((hb_lo&2u)<<3))*dv+mv);
+                    y[ol+2]=half(float(((q4>>16u)&0xFu)|((hb_lo&4u)<<2))*dv+mv);
+                    y[ol+3]=half(float(((q4>>24u)&0xFu)|((hb_lo&8u)<<1))*dv+mv);
+                    y[oh+0]=half(float(((q4>> 4u)&0xFu)|((hb_hi&1u)<<4))*dv+mv);
+                    y[oh+1]=half(float(((q4>>12u)&0xFu)|((hb_hi&2u)<<3))*dv+mv);
+                    y[oh+2]=half(float(((q4>>20u)&0xFu)|((hb_hi&4u)<<2))*dv+mv);
+                    y[oh+3]=half(float(((q4>>28u)&0xFu)|((hb_hi&8u)<<1))*dv+mv);
+                } else if (FMT == 3 || FMT == 4) {
+                    uint n_blk = uint(K / 32);
+                    uint blk   = tid_x >> 2;
+                    uint sub   = tid_x & 3u;
+                    const device uint32_t* qs = (const device uint32_t*)buf0 + size_t(row) * uint(K / 8);
+                    uint32_t q4 = qs[blk * 4u + sub];
+                    float dv, mv;
+                    if (FMT == 3) {
+                        dv = float(((const device half*)buf1)[size_t(row) * n_blk + blk]);
+                        mv = -8.0f * dv;
+                    } else {
+                        half2 dm = ((const device half2*)buf1)[size_t(row) * n_blk + blk];
+                        dv = float(dm.x); mv = float(dm.y);
+                    }
+                    uint ol = blk * 32u + sub * 4u;
+                    uint oh = ol + 16u;
+                    y[ol+0]=half(float((q4>> 0u)&0xFu)*dv+mv); y[ol+1]=half(float((q4>> 8u)&0xFu)*dv+mv);
+                    y[ol+2]=half(float((q4>>16u)&0xFu)*dv+mv); y[ol+3]=half(float((q4>>24u)&0xFu)*dv+mv);
+                    y[oh+0]=half(float((q4>> 4u)&0xFu)*dv+mv); y[oh+1]=half(float((q4>>12u)&0xFu)*dv+mv);
+                    y[oh+2]=half(float((q4>>20u)&0xFu)*dv+mv); y[oh+3]=half(float((q4>>28u)&0xFu)*dv+mv);
+                } else if (FMT == 5) {
+                    uint n_sb = uint(K / 256);
+                    uint sbi  = tid_x >> 5;
+                    uint lane = tid_x & 31u;
+                    uint g    = lane >> 3;
+                    uint sub  = lane & 7u;
+                    const device uint32_t* sb = (const device uint32_t*)buf0 + (size_t(row) * n_sb + sbi) * 36u;
+                    half2 dm = as_type<half2>(sb[0]);
+                    uint sc0, m0, sc1, m1;
+                    gguf_k4_scale_min(2u * g,      sb[1], sb[2], sb[3], sc0, m0);
+                    gguf_k4_scale_min(2u * g + 1u, sb[1], sb[2], sb[3], sc1, m1);
+                    float d0 = float(dm.x) * float(sc0), mn0 = float(dm.y) * float(m0);
+                    float d1 = float(dm.x) * float(sc1), mn1 = float(dm.y) * float(m1);
+                    uint32_t q4 = sb[4u + lane];
+                    uint ol = sbi * 256u + (2u * g) * 32u + sub * 4u;
+                    uint oh = ol + 32u;
+                    y[ol+0]=half(d0*float((q4>> 0u)&0xFu)-mn0); y[ol+1]=half(d0*float((q4>> 8u)&0xFu)-mn0);
+                    y[ol+2]=half(d0*float((q4>>16u)&0xFu)-mn0); y[ol+3]=half(d0*float((q4>>24u)&0xFu)-mn0);
+                    y[oh+0]=half(d1*float((q4>> 4u)&0xFu)-mn1); y[oh+1]=half(d1*float((q4>>12u)&0xFu)-mn1);
+                    y[oh+2]=half(d1*float((q4>>20u)&0xFu)-mn1); y[oh+3]=half(d1*float((q4>>28u)&0xFu)-mn1);
+                } else if (FMT == 6) {
+                    uint n_sb = uint(K / 256);
+                    uint sbi  = tid_x >> 5;
+                    uint lane = tid_x & 31u;
+                    uint g    = lane >> 3;
+                    uint sub  = lane & 7u;
+                    const device uint32_t* sb = (const device uint32_t*)buf0 + (size_t(row) * n_sb + sbi) * 44u;
+                    half2 dm = as_type<half2>(sb[0]);
+                    uint sc0, m0, sc1, m1;
+                    gguf_k4_scale_min(2u * g,      sb[1], sb[2], sb[3], sc0, m0);
+                    gguf_k4_scale_min(2u * g + 1u, sb[1], sb[2], sb[3], sc1, m1);
+                    float d0 = float(dm.x) * float(sc0), mn0 = float(dm.y) * float(m0);
+                    float d1 = float(dm.x) * float(sc1), mn1 = float(dm.y) * float(m1);
+                    uint32_t qh4 = sb[4u + sub];
+                    uint32_t q4  = sb[12u + lane];
+                    uint sh0 = 2u * g, sh1 = sh0 + 1u;
+                    uint ol = sbi * 256u + (2u * g) * 32u + sub * 4u;
+                    uint oh = ol + 32u;
+                    y[ol+0]=half(d0*float(((q4>> 0u)&0xFu)|(((qh4>>( 0u+sh0))&1u)<<4))-mn0);
+                    y[ol+1]=half(d0*float(((q4>> 8u)&0xFu)|(((qh4>>( 8u+sh0))&1u)<<4))-mn0);
+                    y[ol+2]=half(d0*float(((q4>>16u)&0xFu)|(((qh4>>(16u+sh0))&1u)<<4))-mn0);
+                    y[ol+3]=half(d0*float(((q4>>24u)&0xFu)|(((qh4>>(24u+sh0))&1u)<<4))-mn0);
+                    y[oh+0]=half(d1*float(((q4>> 4u)&0xFu)|(((qh4>>( 0u+sh1))&1u)<<4))-mn1);
+                    y[oh+1]=half(d1*float(((q4>>12u)&0xFu)|(((qh4>>( 8u+sh1))&1u)<<4))-mn1);
+                    y[oh+2]=half(d1*float(((q4>>20u)&0xFu)|(((qh4>>(16u+sh1))&1u)<<4))-mn1);
+                    y[oh+3]=half(d1*float(((q4>>28u)&0xFu)|(((qh4>>(24u+sh1))&1u)<<4))-mn1);
+                } else if (FMT == 7) {
+                    uint n_sb  = uint(K / 256);
+                    uint sbi   = tid_x >> 5;
+                    uint lane  = tid_x & 31u;
+                    uint blk   = lane >> 4;
+                    uint qpair = (lane >> 3) & 1u;
+                    uint sub   = lane & 7u;
+                    uint is    = sub >> 2;
+                    uint qh_sh = qpair * 2u;
+                    const device uint32_t* sb = (const device uint32_t*)buf0 + (size_t(row) * n_sb + sbi) * 52u;
+                    float dv = float(((const device half*)buf1)[size_t(row) * n_sb + sbi]);
+                    uint32_t ql4 = sb[lane];
+                    uint32_t qh4 = sb[32u + blk * 8u + sub];
+                    const device int8_t* sc_ptr = (const device int8_t*)(sb + 48u);
+                    float d_lo = dv * float(sc_ptr[blk * 8u + qpair * 2u + is]);
+                    float d_hi = dv * float(sc_ptr[blk * 8u + qpair * 2u + 4u + is]);
+                    uint32_t qh_lo_b = qh4 >> qh_sh;
+                    uint32_t qh_hi_b = qh4 >> (qh_sh + 4u);
+                    uint ol = sbi * 256u + blk * 128u + qpair * 32u + sub * 4u;
+                    uint oh = ol + 64u;
+                    y[ol+0]=half(d_lo*(float(((ql4>> 0u)&0xFu)|(((qh_lo_b>> 0u)&3u)<<4))-32.0f));
+                    y[ol+1]=half(d_lo*(float(((ql4>> 8u)&0xFu)|(((qh_lo_b>> 8u)&3u)<<4))-32.0f));
+                    y[ol+2]=half(d_lo*(float(((ql4>>16u)&0xFu)|(((qh_lo_b>>16u)&3u)<<4))-32.0f));
+                    y[ol+3]=half(d_lo*(float(((ql4>>24u)&0xFu)|(((qh_lo_b>>24u)&3u)<<4))-32.0f));
+                    y[oh+0]=half(d_hi*(float(((ql4>> 4u)&0xFu)|(((qh_hi_b>> 0u)&3u)<<4))-32.0f));
+                    y[oh+1]=half(d_hi*(float(((ql4>>12u)&0xFu)|(((qh_hi_b>> 8u)&3u)<<4))-32.0f));
+                    y[oh+2]=half(d_hi*(float(((ql4>>20u)&0xFu)|(((qh_hi_b>>16u)&3u)<<4))-32.0f));
+                    y[oh+3]=half(d_hi*(float(((ql4>>28u)&0xFu)|(((qh_hi_b>>24u)&3u)<<4))-32.0f));
+                } else if (FMT == 8) {
+                    uint n_sb = uint(K / 256);
+                    uint sbi  = tid_x >> 5;
+                    uint lane = tid_x & 31u;
+                    uint ib   = lane >> 2;
+                    uint sub  = lane & 3u;
+                    const device uint32_t* sb = (const device uint32_t*)buf0 + (size_t(row) * n_sb + sbi) * 34u;
+                    uint32_t hdr0 = sb[0], sl = sb[1];
+                    float d_val = float(as_type<half>(ushort(hdr0 & 0xFFFFu)));
+                    uint sh = hdr0 >> 16;
+                    uint ls = ((sl >> (4u * ib)) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
+                    float dl = d_val * float(int(ls) - 32);
+                    uint32_t q4 = sb[2u + lane];
+                    uint ol = sbi * 256u + ib * 32u + sub * 4u;
+                    uint oh = ol + 16u;
+                    y[ol+0]=half(dl*float(kvalues_iq4nl[(q4>> 0u)&0xFu]));
+                    y[ol+1]=half(dl*float(kvalues_iq4nl[(q4>> 8u)&0xFu]));
+                    y[ol+2]=half(dl*float(kvalues_iq4nl[(q4>>16u)&0xFu]));
+                    y[ol+3]=half(dl*float(kvalues_iq4nl[(q4>>24u)&0xFu]));
+                    y[oh+0]=half(dl*float(kvalues_iq4nl[(q4>> 4u)&0xFu]));
+                    y[oh+1]=half(dl*float(kvalues_iq4nl[(q4>>12u)&0xFu]));
+                    y[oh+2]=half(dl*float(kvalues_iq4nl[(q4>>20u)&0xFu]));
+                    y[oh+3]=half(dl*float(kvalues_iq4nl[(q4>>28u)&0xFu]));
+                }
+            )METAL",
+            kGgufMetalHeader, /*ensure_row_contiguous=*/true);
+
+        // 28. Cooperative Multi-Row SIMD-Group GEMV for 32-elem GGUF formats (Q8_0, Q5_0, Q5_1, Q4_0, Q4_1)
+        kernel_gguf_gemv_32_ = mx::fast::metal_kernel(
+            "llmoo_gguf_gemv_32",
+            {"x", "buf0", "buf1", "buf2", "bias"},
+            {"y"},
+            R"METAL(
+                uint sg       = simdgroup_index_in_threadgroup;
+                uint lane     = thread_index_in_simdgroup;
+                uint out_row  = (threadgroup_position_in_grid.y * uint(N_SG) + sg) * uint(NR0);
+                if (out_row >= uint(N)) return;
+
+                uint r0 = out_row;
+                uint r1 = metal::min(out_row + 1u, uint(N - 1));
+                uint r2 = metal::min(out_row + 2u, uint(N - 1));
+                uint r3 = metal::min(out_row + 3u, uint(N - 1));
+
+                constexpr uint N_BLK       = uint(K / 32);
+                constexpr uint ALIGNED_BLK = (N_BLK / 8u) * 8u;
+                uint blk_in = lane >> 2;
+                uint sub    = lane & 3u;
+
+                const device half4* xv4 = (const device half4*)x;
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+                if (FMT == 0) {
+                    const device char4* q0 = (const device char4*)buf0 + size_t(r0) * uint(K / 4);
+                    const device char4* q1 = (const device char4*)buf0 + size_t(r1) * uint(K / 4);
+                    const device char4* q2 = (const device char4*)buf0 + size_t(r2) * uint(K / 4);
+                    const device char4* q3 = (const device char4*)buf0 + size_t(r3) * uint(K / 4);
+                    const device half*  d0 = (const device half*)buf1  + size_t(r0) * N_BLK;
+                    const device half*  d1 = (const device half*)buf1  + size_t(r1) * N_BLK;
+                    const device half*  d2 = (const device half*)buf1  + size_t(r2) * N_BLK;
+                    const device half*  d3 = (const device half*)buf1  + size_t(r3) * N_BLK;
+                    for (uint b0 = 0u; b0 < ALIGNED_BLK; b0 += 8u) {
+                        uint blk = b0 + blk_in;
+                        uint xi  = blk * 8u + sub * 2u;
+                        float4 x0 = float4(xv4[xi]), x1 = float4(xv4[xi + 1u]);
+                        a0 += gguf_dot_q8_0(q0, d0, x0, x1, blk, sub);
+                        a1 += gguf_dot_q8_0(q1, d1, x0, x1, blk, sub);
+                        if (NR0 == 4) {
+                            a2 += gguf_dot_q8_0(q2, d2, x0, x1, blk, sub);
+                            a3 += gguf_dot_q8_0(q3, d3, x0, x1, blk, sub);
+                        }
+                    }
+                    if (ALIGNED_BLK + blk_in < N_BLK) {
+                        uint blk = ALIGNED_BLK + blk_in;
+                        uint xi  = blk * 8u + sub * 2u;
+                        float4 x0 = float4(xv4[xi]), x1 = float4(xv4[xi + 1u]);
+                        a0 += gguf_dot_q8_0(q0, d0, x0, x1, blk, sub);
+                        a1 += gguf_dot_q8_0(q1, d1, x0, x1, blk, sub);
+                        if (NR0 == 4) {
+                            a2 += gguf_dot_q8_0(q2, d2, x0, x1, blk, sub);
+                            a3 += gguf_dot_q8_0(q3, d3, x0, x1, blk, sub);
+                        }
+                    }
+                } else {
+                    const device uint32_t* p0 = (const device uint32_t*)buf0 + size_t(r0) * uint(K / 64) * 11u;
+                    const device uint32_t* p1 = (const device uint32_t*)buf0 + size_t(r1) * uint(K / 64) * 11u;
+                    const device uint32_t* p2 = (const device uint32_t*)buf0 + size_t(r2) * uint(K / 64) * 11u;
+                    const device uint32_t* p3 = (const device uint32_t*)buf0 + size_t(r3) * uint(K / 64) * 11u;
+                    const device uint32_t* q0 = (const device uint32_t*)buf0 + size_t(r0) * uint(K / 8);
+                    const device uint32_t* q1 = (const device uint32_t*)buf0 + size_t(r1) * uint(K / 8);
+                    const device uint32_t* q2 = (const device uint32_t*)buf0 + size_t(r2) * uint(K / 8);
+                    const device uint32_t* q3 = (const device uint32_t*)buf0 + size_t(r3) * uint(K / 8);
+                    const device uint32_t* h0 = (const device uint32_t*)buf1 + size_t(r0) * N_BLK;
+                    const device uint32_t* h1 = (const device uint32_t*)buf1 + size_t(r1) * N_BLK;
+                    const device uint32_t* h2 = (const device uint32_t*)buf1 + size_t(r2) * N_BLK;
+                    const device uint32_t* h3 = (const device uint32_t*)buf1 + size_t(r3) * N_BLK;
+                    const device half*  d1_0  = (const device half*)buf1  + size_t(r0) * N_BLK;
+                    const device half*  d1_1  = (const device half*)buf1  + size_t(r1) * N_BLK;
+                    const device half*  d1_2  = (const device half*)buf1  + size_t(r2) * N_BLK;
+                    const device half*  d1_3  = (const device half*)buf1  + size_t(r3) * N_BLK;
+                    const device half2* m1_0  = (const device half2*)buf1 + size_t(r0) * N_BLK;
+                    const device half2* m1_1  = (const device half2*)buf1 + size_t(r1) * N_BLK;
+                    const device half2* m1_2  = (const device half2*)buf1 + size_t(r2) * N_BLK;
+                    const device half2* m1_3  = (const device half2*)buf1 + size_t(r3) * N_BLK;
+                    const device half2* m2_0  = (const device half2*)buf2 + size_t(r0) * N_BLK;
+                    const device half2* m2_1  = (const device half2*)buf2 + size_t(r1) * N_BLK;
+                    const device half2* m2_2  = (const device half2*)buf2 + size_t(r2) * N_BLK;
+                    const device half2* m2_3  = (const device half2*)buf2 + size_t(r3) * N_BLK;
+
+                    for (uint b0 = 0u; b0 < ALIGNED_BLK; b0 += 8u) {
+                        uint blk = b0 + blk_in;
+                        float4 xl = float4(xv4[blk * 8u + sub]);
+                        float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                        float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                        if (FMT == 1) {
+                            a0 += gguf_dot_q5_0(p0, xl, xh, xs, blk, sub);
+                            a1 += gguf_dot_q5_0(p1, xl, xh, xs, blk, sub);
+                            if (NR0 == 4) {
+                                a2 += gguf_dot_q5_0(p2, xl, xh, xs, blk, sub);
+                                a3 += gguf_dot_q5_0(p3, xl, xh, xs, blk, sub);
+                            }
+                        } else if (FMT == 2) {
+                            a0 += gguf_dot_q5_1(q0, h0, m2_0, xl, xh, xs, blk, sub);
+                            a1 += gguf_dot_q5_1(q1, h1, m2_1, xl, xh, xs, blk, sub);
+                            if (NR0 == 4) {
+                                a2 += gguf_dot_q5_1(q2, h2, m2_2, xl, xh, xs, blk, sub);
+                                a3 += gguf_dot_q5_1(q3, h3, m2_3, xl, xh, xs, blk, sub);
+                            }
+                        } else if (FMT == 3) {
+                            a0 += gguf_dot_q4_0(q0, d1_0, xl, xh, xs, blk, sub);
+                            a1 += gguf_dot_q4_0(q1, d1_1, xl, xh, xs, blk, sub);
+                            if (NR0 == 4) {
+                                a2 += gguf_dot_q4_0(q2, d1_2, xl, xh, xs, blk, sub);
+                                a3 += gguf_dot_q4_0(q3, d1_3, xl, xh, xs, blk, sub);
+                            }
+                        } else if (FMT == 4) {
+                            a0 += gguf_dot_q4_1(q0, m1_0, xl, xh, xs, blk, sub);
+                            a1 += gguf_dot_q4_1(q1, m1_1, xl, xh, xs, blk, sub);
+                            if (NR0 == 4) {
+                                a2 += gguf_dot_q4_1(q2, m1_2, xl, xh, xs, blk, sub);
+                                a3 += gguf_dot_q4_1(q3, m1_3, xl, xh, xs, blk, sub);
+                            }
+                        }
+                    }
+                    if (ALIGNED_BLK + blk_in < N_BLK) {
+                        uint blk = ALIGNED_BLK + blk_in;
+                        float4 xl = float4(xv4[blk * 8u + sub]);
+                        float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                        float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                        if (FMT == 1) {
+                            a0 += gguf_dot_q5_0(p0, xl, xh, xs, blk, sub);
+                            a1 += gguf_dot_q5_0(p1, xl, xh, xs, blk, sub);
+                            if (NR0 == 4) {
+                                a2 += gguf_dot_q5_0(p2, xl, xh, xs, blk, sub);
+                                a3 += gguf_dot_q5_0(p3, xl, xh, xs, blk, sub);
+                            }
+                        } else if (FMT == 2) {
+                            a0 += gguf_dot_q5_1(q0, h0, m2_0, xl, xh, xs, blk, sub);
+                            a1 += gguf_dot_q5_1(q1, h1, m2_1, xl, xh, xs, blk, sub);
+                            if (NR0 == 4) {
+                                a2 += gguf_dot_q5_1(q2, h2, m2_2, xl, xh, xs, blk, sub);
+                                a3 += gguf_dot_q5_1(q3, h3, m2_3, xl, xh, xs, blk, sub);
+                            }
+                        } else if (FMT == 3) {
+                            a0 += gguf_dot_q4_0(q0, d1_0, xl, xh, xs, blk, sub);
+                            a1 += gguf_dot_q4_0(q1, d1_1, xl, xh, xs, blk, sub);
+                            if (NR0 == 4) {
+                                a2 += gguf_dot_q4_0(q2, d1_2, xl, xh, xs, blk, sub);
+                                a3 += gguf_dot_q4_0(q3, d1_3, xl, xh, xs, blk, sub);
+                            }
+                        } else if (FMT == 4) {
+                            a0 += gguf_dot_q4_1(q0, m1_0, xl, xh, xs, blk, sub);
+                            a1 += gguf_dot_q4_1(q1, m1_1, xl, xh, xs, blk, sub);
+                            if (NR0 == 4) {
+                                a2 += gguf_dot_q4_1(q2, m1_2, xl, xh, xs, blk, sub);
+                                a3 += gguf_dot_q4_1(q3, m1_3, xl, xh, xs, blk, sub);
+                            }
+                        }
+                    }
+                }
+
+                float t0 = simd_sum(a0);
+                float t1 = simd_sum(a1);
+                float t2 = (NR0 == 4) ? simd_sum(a2) : 0.0f;
+                float t3 = (NR0 == 4) ? simd_sum(a3) : 0.0f;
+                if (lane == 0u) {
+                    y[r0] = half(HAS_BIAS ? (t0 + float(bias[r0])) : t0);
+                    if (out_row + 1u < uint(N)) y[out_row + 1u] = half(HAS_BIAS ? (t1 + float(bias[out_row + 1u])) : t1);
+                    if (NR0 == 4) {
+                        if (out_row + 2u < uint(N)) y[out_row + 2u] = half(HAS_BIAS ? (t2 + float(bias[out_row + 2u])) : t2);
+                        if (out_row + 3u < uint(N)) y[out_row + 3u] = half(HAS_BIAS ? (t3 + float(bias[out_row + 3u])) : t3);
+                    }
+                }
+            )METAL",
+            kGgufMetalHeader, /*ensure_row_contiguous=*/true);
+
+        // 29. Cooperative Multi-Row SIMD-Group GEMV for 256-elem GGUF super-block formats (Q4_K, Q5_K, Q6_K, IQ4_XS)
+        kernel_gguf_gemv_256_ = mx::fast::metal_kernel(
+            "llmoo_gguf_gemv_256",
+            {"x", "buf0", "buf1", "bias"},
+            {"y"},
+            R"METAL(
+                uint sg      = simdgroup_index_in_threadgroup;
+                uint lane    = thread_index_in_simdgroup;
+                uint out_row = (threadgroup_position_in_grid.y * uint(N_SG) + sg) * uint(NR0);
+                if (out_row >= uint(N)) return;
+
+                uint r0 = out_row;
+                uint r1 = metal::min(out_row + 1u, uint(N - 1));
+                uint r2 = metal::min(out_row + 2u, uint(N - 1));
+                uint r3 = metal::min(out_row + 3u, uint(N - 1));
+
+                constexpr uint N_SB = uint(K / 256);
+                constexpr uint SB_U32 = (FMT == 5) ? 36u : ((FMT == 6) ? 44u : ((FMT == 7) ? 52u : 34u));
+
+                uint x_lo_v4, x_hi_v4;
+                if (FMT == 5 || FMT == 6) {
+                    uint g = lane >> 3, sub = lane & 7u;
+                    x_lo_v4 = (2u * g) * 8u + sub;
+                    x_hi_v4 = x_lo_v4 + 8u;
+                } else if (FMT == 7) {
+                    uint blk = lane >> 4, qpair = (lane >> 3) & 1u, sub = lane & 7u;
+                    x_lo_v4 = blk * 32u + qpair * 8u + sub;
+                    x_hi_v4 = x_lo_v4 + 16u;
+                } else {
+                    uint ib = lane >> 2, sub = lane & 3u;
+                    x_lo_v4 = ib * 8u + sub;
+                    x_hi_v4 = x_lo_v4 + 4u;
+                }
+
+                const device half4*    xv4 = (const device half4*)x;
+                const device uint32_t* w0  = (const device uint32_t*)buf0 + size_t(r0) * N_SB * SB_U32;
+                const device uint32_t* w1  = (const device uint32_t*)buf0 + size_t(r1) * N_SB * SB_U32;
+                const device uint32_t* w2  = (const device uint32_t*)buf0 + size_t(r2) * N_SB * SB_U32;
+                const device uint32_t* w3  = (const device uint32_t*)buf0 + size_t(r3) * N_SB * SB_U32;
+                const device half*     d0  = (const device half*)buf1 + size_t(r0) * N_SB;
+                const device half*     d1  = (const device half*)buf1 + size_t(r1) * N_SB;
+                const device half*     d2  = (const device half*)buf1 + size_t(r2) * N_SB;
+                const device half*     d3  = (const device half*)buf1 + size_t(r3) * N_SB;
+
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (uint sbi = 0u; sbi < N_SB; ++sbi) {
+                    float4 xl = float4(xv4[sbi * 64u + x_lo_v4]);
+                    float4 xh = float4(xv4[sbi * 64u + x_hi_v4]);
+                    float xl_s = xl.x + xl.y + xl.z + xl.w;
+                    float xh_s = xh.x + xh.y + xh.z + xh.w;
+                    if (FMT == 5) {
+                        a0 += gguf_dot_q4_k(w0 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
+                        a1 += gguf_dot_q4_k(w1 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
+                        if (NR0 == 4) {
+                            a2 += gguf_dot_q4_k(w2 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
+                            a3 += gguf_dot_q4_k(w3 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
+                        }
+                    } else if (FMT == 6) {
+                        a0 += gguf_dot_q5_k(w0 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                        a1 += gguf_dot_q5_k(w1 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                        if (NR0 == 4) {
+                            a2 += gguf_dot_q5_k(w2 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                            a3 += gguf_dot_q5_k(w3 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                        }
+                    } else if (FMT == 7) {
+                        a0 += gguf_dot_q6_k(w0 + sbi * 52u, d0[sbi], xl, xh, xl_s, xh_s, lane);
+                        a1 += gguf_dot_q6_k(w1 + sbi * 52u, d1[sbi], xl, xh, xl_s, xh_s, lane);
+                        if (NR0 == 4) {
+                            a2 += gguf_dot_q6_k(w2 + sbi * 52u, d2[sbi], xl, xh, xl_s, xh_s, lane);
+                            a3 += gguf_dot_q6_k(w3 + sbi * 52u, d3[sbi], xl, xh, xl_s, xh_s, lane);
+                        }
+                    } else {
+                        a0 += gguf_dot_iq4_xs(w0 + sbi * 34u, xl, xh, lane);
+                        a1 += gguf_dot_iq4_xs(w1 + sbi * 34u, xl, xh, lane);
+                        if (NR0 == 4) {
+                            a2 += gguf_dot_iq4_xs(w2 + sbi * 34u, xl, xh, lane);
+                            a3 += gguf_dot_iq4_xs(w3 + sbi * 34u, xl, xh, lane);
+                        }
+                    }
+                }
+
+                float t0 = simd_sum(a0);
+                float t1 = simd_sum(a1);
+                float t2 = (NR0 == 4) ? simd_sum(a2) : 0.0f;
+                float t3 = (NR0 == 4) ? simd_sum(a3) : 0.0f;
+                if (lane == 0u) {
+                    y[r0] = half(HAS_BIAS ? (t0 + float(bias[r0])) : t0);
+                    if (out_row + 1u < uint(N)) y[out_row + 1u] = half(HAS_BIAS ? (t1 + float(bias[out_row + 1u])) : t1);
+                    if (NR0 == 4) {
+                        if (out_row + 2u < uint(N)) y[out_row + 2u] = half(HAS_BIAS ? (t2 + float(bias[out_row + 2u])) : t2);
+                        if (out_row + 3u < uint(N)) y[out_row + 3u] = half(HAS_BIAS ? (t3 + float(bias[out_row + 3u])) : t3);
+                    }
+                }
+            )METAL",
+            kGgufMetalHeader, /*ensure_row_contiguous=*/true);
+
+        // 30. Fused Gate + Up + SwiGLU/GeGLU GEMV for 32-elem GGUF formats (1 K-loop sharing x, activation in registers!)
+        kernel_gguf_gateup_32_ = mx::fast::metal_kernel(
+            "llmoo_gguf_gateup_32",
+            {"x", "g0", "g1", "g2", "u0", "u1", "u2"},
+            {"y"},
+            R"METAL(
+                uint sg      = simdgroup_index_in_threadgroup;
+                uint lane    = thread_index_in_simdgroup;
+                uint out_row = (threadgroup_position_in_grid.y * uint(N_SG) + sg) * 2u;
+                if (out_row >= uint(N)) return;
+
+                uint r0 = out_row;
+                uint r1 = metal::min(out_row + 1u, uint(N - 1));
+                constexpr uint N_BLK       = uint(K / 32);
+                constexpr uint ALIGNED_BLK = (N_BLK / 8u) * 8u;
+                uint blk_in = lane >> 2;
+                uint sub    = lane & 3u;
+
+                const device half4* xv4 = (const device half4*)x;
+                float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
+
+                if (FMT == 0) {
+                    const device char4* gq0 = (const device char4*)g0 + size_t(r0) * uint(K / 4);
+                    const device char4* gq1 = (const device char4*)g0 + size_t(r1) * uint(K / 4);
+                    const device half*  gd0 = (const device half*)g1  + size_t(r0) * N_BLK;
+                    const device half*  gd1 = (const device half*)g1  + size_t(r1) * N_BLK;
+                    const device char4* uq0 = (const device char4*)u0 + size_t(r0) * uint(K / 4);
+                    const device char4* uq1 = (const device char4*)u0 + size_t(r1) * uint(K / 4);
+                    const device half*  ud0 = (const device half*)u1  + size_t(r0) * N_BLK;
+                    const device half*  ud1 = (const device half*)u1  + size_t(r1) * N_BLK;
+                    for (uint b0 = 0u; b0 < ALIGNED_BLK; b0 += 8u) {
+                        uint blk = b0 + blk_in;
+                        uint xi  = blk * 8u + sub * 2u;
+                        float4 x0 = float4(xv4[xi]), x1 = float4(xv4[xi + 1u]);
+                        ag0 += gguf_dot_q8_0(gq0, gd0, x0, x1, blk, sub);
+                        au0 += gguf_dot_q8_0(uq0, ud0, x0, x1, blk, sub);
+                        ag1 += gguf_dot_q8_0(gq1, gd1, x0, x1, blk, sub);
+                        au1 += gguf_dot_q8_0(uq1, ud1, x0, x1, blk, sub);
+                    }
+                    if (ALIGNED_BLK + blk_in < N_BLK) {
+                        uint blk = ALIGNED_BLK + blk_in;
+                        uint xi  = blk * 8u + sub * 2u;
+                        float4 x0 = float4(xv4[xi]), x1 = float4(xv4[xi + 1u]);
+                        ag0 += gguf_dot_q8_0(gq0, gd0, x0, x1, blk, sub);
+                        au0 += gguf_dot_q8_0(uq0, ud0, x0, x1, blk, sub);
+                        ag1 += gguf_dot_q8_0(gq1, gd1, x0, x1, blk, sub);
+                        au1 += gguf_dot_q8_0(uq1, ud1, x0, x1, blk, sub);
+                    }
+                } else {
+                    const device uint32_t* gp0 = (const device uint32_t*)g0 + size_t(r0) * uint(K / 64) * 11u;
+                    const device uint32_t* gp1 = (const device uint32_t*)g0 + size_t(r1) * uint(K / 64) * 11u;
+                    const device uint32_t* up0 = (const device uint32_t*)u0 + size_t(r0) * uint(K / 64) * 11u;
+                    const device uint32_t* up1 = (const device uint32_t*)u0 + size_t(r1) * uint(K / 64) * 11u;
+                    const device uint32_t* gq0 = (const device uint32_t*)g0 + size_t(r0) * uint(K / 8);
+                    const device uint32_t* gq1 = (const device uint32_t*)g0 + size_t(r1) * uint(K / 8);
+                    const device uint32_t* gh0 = (const device uint32_t*)g1 + size_t(r0) * N_BLK;
+                    const device uint32_t* gh1 = (const device uint32_t*)g1 + size_t(r1) * N_BLK;
+                    const device half*     gd1_0 = (const device half*)g1   + size_t(r0) * N_BLK;
+                    const device half*     gd1_1 = (const device half*)g1   + size_t(r1) * N_BLK;
+                    const device half2*    gm1_0 = (const device half2*)g1  + size_t(r0) * N_BLK;
+                    const device half2*    gm1_1 = (const device half2*)g1  + size_t(r1) * N_BLK;
+                    const device half2*    gm2_0 = (const device half2*)g2  + size_t(r0) * N_BLK;
+                    const device half2*    gm2_1 = (const device half2*)g2  + size_t(r1) * N_BLK;
+
+                    const device uint32_t* uq0 = (const device uint32_t*)u0 + size_t(r0) * uint(K / 8);
+                    const device uint32_t* uq1 = (const device uint32_t*)u0 + size_t(r1) * uint(K / 8);
+                    const device uint32_t* uh0 = (const device uint32_t*)u1 + size_t(r0) * N_BLK;
+                    const device uint32_t* uh1 = (const device uint32_t*)u1 + size_t(r1) * N_BLK;
+                    const device half*     ud1_0 = (const device half*)u1   + size_t(r0) * N_BLK;
+                    const device half*     ud1_1 = (const device half*)u1   + size_t(r1) * N_BLK;
+                    const device half2*    um1_0 = (const device half2*)u1  + size_t(r0) * N_BLK;
+                    const device half2*    um1_1 = (const device half2*)u1  + size_t(r1) * N_BLK;
+                    const device half2*    um2_0 = (const device half2*)u2  + size_t(r0) * N_BLK;
+                    const device half2*    um2_1 = (const device half2*)u2  + size_t(r1) * N_BLK;
+
+                    for (uint b0 = 0u; b0 < ALIGNED_BLK; b0 += 8u) {
+                        uint blk = b0 + blk_in;
+                        float4 xl = float4(xv4[blk * 8u + sub]);
+                        float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                        float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                        if (FMT == 1) {
+                            ag0 += gguf_dot_q5_0(gp0, xl, xh, xs, blk, sub);
+                            au0 += gguf_dot_q5_0(up0, xl, xh, xs, blk, sub);
+                            ag1 += gguf_dot_q5_0(gp1, xl, xh, xs, blk, sub);
+                            au1 += gguf_dot_q5_0(up1, xl, xh, xs, blk, sub);
+                        } else if (FMT == 2) {
+                            ag0 += gguf_dot_q5_1(gq0, gh0, gm2_0, xl, xh, xs, blk, sub);
+                            au0 += gguf_dot_q5_1(uq0, uh0, um2_0, xl, xh, xs, blk, sub);
+                            ag1 += gguf_dot_q5_1(gq1, gh1, gm2_1, xl, xh, xs, blk, sub);
+                            au1 += gguf_dot_q5_1(uq1, uh1, um2_1, xl, xh, xs, blk, sub);
+                        } else if (FMT == 3) {
+                            ag0 += gguf_dot_q4_0(gq0, gd1_0, xl, xh, xs, blk, sub);
+                            au0 += gguf_dot_q4_0(uq0, ud1_0, xl, xh, xs, blk, sub);
+                            ag1 += gguf_dot_q4_0(gq1, gd1_1, xl, xh, xs, blk, sub);
+                            au1 += gguf_dot_q4_0(uq1, ud1_1, xl, xh, xs, blk, sub);
+                        } else {
+                            ag0 += gguf_dot_q4_1(gq0, gm1_0, xl, xh, xs, blk, sub);
+                            au0 += gguf_dot_q4_1(uq0, um1_0, xl, xh, xs, blk, sub);
+                            ag1 += gguf_dot_q4_1(gq1, gm1_1, xl, xh, xs, blk, sub);
+                            au1 += gguf_dot_q4_1(uq1, um1_1, xl, xh, xs, blk, sub);
+                        }
+                    }
+                    if (ALIGNED_BLK + blk_in < N_BLK) {
+                        uint blk = ALIGNED_BLK + blk_in;
+                        float4 xl = float4(xv4[blk * 8u + sub]);
+                        float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                        float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                        if (FMT == 1) {
+                            ag0 += gguf_dot_q5_0(gp0, xl, xh, xs, blk, sub);
+                            au0 += gguf_dot_q5_0(up0, xl, xh, xs, blk, sub);
+                            ag1 += gguf_dot_q5_0(gp1, xl, xh, xs, blk, sub);
+                            au1 += gguf_dot_q5_0(up1, xl, xh, xs, blk, sub);
+                        } else if (FMT == 2) {
+                            ag0 += gguf_dot_q5_1(gq0, gh0, gm2_0, xl, xh, xs, blk, sub);
+                            au0 += gguf_dot_q5_1(uq0, uh0, um2_0, xl, xh, xs, blk, sub);
+                            ag1 += gguf_dot_q5_1(gq1, gh1, gm2_1, xl, xh, xs, blk, sub);
+                            au1 += gguf_dot_q5_1(uq1, uh1, um2_1, xl, xh, xs, blk, sub);
+                        } else if (FMT == 3) {
+                            ag0 += gguf_dot_q4_0(gq0, gd1_0, xl, xh, xs, blk, sub);
+                            au0 += gguf_dot_q4_0(uq0, ud1_0, xl, xh, xs, blk, sub);
+                            ag1 += gguf_dot_q4_0(gq1, gd1_1, xl, xh, xs, blk, sub);
+                            au1 += gguf_dot_q4_0(uq1, ud1_1, xl, xh, xs, blk, sub);
+                        } else {
+                            ag0 += gguf_dot_q4_1(gq0, gm1_0, xl, xh, xs, blk, sub);
+                            au0 += gguf_dot_q4_1(uq0, um1_0, xl, xh, xs, blk, sub);
+                            ag1 += gguf_dot_q4_1(gq1, gm1_1, xl, xh, xs, blk, sub);
+                            au1 += gguf_dot_q4_1(uq1, um1_1, xl, xh, xs, blk, sub);
+                        }
+                    }
+                }
+
+                float gv0 = simd_sum(ag0), uv0 = simd_sum(au0);
+                float gv1 = simd_sum(ag1), uv1 = simd_sum(au1);
+                if (lane == 0u) {
+                    y[r0] = half((ACT_MODE == 1) ? gguf_geglu(gv0, uv0) : gguf_swiglu(gv0, uv0));
+                    if (out_row + 1u < uint(N)) {
+                        y[out_row + 1u] = half((ACT_MODE == 1) ? gguf_geglu(gv1, uv1) : gguf_swiglu(gv1, uv1));
+                    }
+                }
+            )METAL",
+            kGgufMetalHeader, /*ensure_row_contiguous=*/true);
+
+        // 31. Fused Gate + Up + SwiGLU/GeGLU GEMV for 256-elem GGUF super-block formats (Q4_K, Q5_K, Q6_K, IQ4_XS)
+        kernel_gguf_gateup_256_ = mx::fast::metal_kernel(
+            "llmoo_gguf_gateup_256",
+            {"x", "g0", "g1", "u0", "u1"},
+            {"y"},
+            R"METAL(
+                uint sg      = simdgroup_index_in_threadgroup;
+                uint lane    = thread_index_in_simdgroup;
+                uint out_row = (threadgroup_position_in_grid.y * uint(N_SG) + sg) * 2u;
+                if (out_row >= uint(N)) return;
+
+                uint r0 = out_row;
+                uint r1 = metal::min(out_row + 1u, uint(N - 1));
+                constexpr uint N_SB   = uint(K / 256);
+                constexpr uint SB_U32 = (FMT == 5) ? 36u : ((FMT == 6) ? 44u : ((FMT == 7) ? 52u : 34u));
+
+                uint x_lo_v4, x_hi_v4;
+                if (FMT == 5 || FMT == 6) {
+                    uint g = lane >> 3, sub = lane & 7u;
+                    x_lo_v4 = (2u * g) * 8u + sub; x_hi_v4 = x_lo_v4 + 8u;
+                } else if (FMT == 7) {
+                    uint blk = lane >> 4, qpair = (lane >> 3) & 1u, sub = lane & 7u;
+                    x_lo_v4 = blk * 32u + qpair * 8u + sub; x_hi_v4 = x_lo_v4 + 16u;
+                } else {
+                    uint ib = lane >> 2, sub = lane & 3u;
+                    x_lo_v4 = ib * 8u + sub; x_hi_v4 = x_lo_v4 + 4u;
+                }
+
+                const device half4*    xv4 = (const device half4*)x;
+                const device uint32_t* gw0 = (const device uint32_t*)g0 + size_t(r0) * N_SB * SB_U32;
+                const device uint32_t* gw1 = (const device uint32_t*)g0 + size_t(r1) * N_SB * SB_U32;
+                const device half*     gd0 = (const device half*)g1     + size_t(r0) * N_SB;
+                const device half*     gd1 = (const device half*)g1     + size_t(r1) * N_SB;
+                const device uint32_t* uw0 = (const device uint32_t*)u0 + size_t(r0) * N_SB * SB_U32;
+                const device uint32_t* uw1 = (const device uint32_t*)u0 + size_t(r1) * N_SB * SB_U32;
+                const device half*     ud0 = (const device half*)u1     + size_t(r0) * N_SB;
+                const device half*     ud1 = (const device half*)u1     + size_t(r1) * N_SB;
+
+                float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
+                for (uint sbi = 0u; sbi < N_SB; ++sbi) {
+                    float4 xl = float4(xv4[sbi * 64u + x_lo_v4]);
+                    float4 xh = float4(xv4[sbi * 64u + x_hi_v4]);
+                    float xl_s = xl.x + xl.y + xl.z + xl.w;
+                    float xh_s = xh.x + xh.y + xh.z + xh.w;
+                    if (FMT == 5) {
+                        ag0 += gguf_dot_q4_k(gw0 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
+                        au0 += gguf_dot_q4_k(uw0 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
+                        ag1 += gguf_dot_q4_k(gw1 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
+                        au1 += gguf_dot_q4_k(uw1 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
+                    } else if (FMT == 6) {
+                        ag0 += gguf_dot_q5_k(gw0 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                        au0 += gguf_dot_q5_k(uw0 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                        ag1 += gguf_dot_q5_k(gw1 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                        au1 += gguf_dot_q5_k(uw1 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                    } else if (FMT == 7) {
+                        ag0 += gguf_dot_q6_k(gw0 + sbi * 52u, gd0[sbi], xl, xh, xl_s, xh_s, lane);
+                        au0 += gguf_dot_q6_k(uw0 + sbi * 52u, ud0[sbi], xl, xh, xl_s, xh_s, lane);
+                        ag1 += gguf_dot_q6_k(gw1 + sbi * 52u, gd1[sbi], xl, xh, xl_s, xh_s, lane);
+                        au1 += gguf_dot_q6_k(uw1 + sbi * 52u, ud1[sbi], xl, xh, xl_s, xh_s, lane);
+                    } else {
+                        ag0 += gguf_dot_iq4_xs(gw0 + sbi * 34u, xl, xh, lane);
+                        au0 += gguf_dot_iq4_xs(uw0 + sbi * 34u, xl, xh, lane);
+                        ag1 += gguf_dot_iq4_xs(gw1 + sbi * 34u, xl, xh, lane);
+                        au1 += gguf_dot_iq4_xs(uw1 + sbi * 34u, xl, xh, lane);
+                    }
+                }
+                float gv0 = simd_sum(ag0), uv0 = simd_sum(au0);
+                float gv1 = simd_sum(ag1), uv1 = simd_sum(au1);
+                if (lane == 0u) {
+                    y[r0] = half((ACT_MODE == 1) ? gguf_geglu(gv0, uv0) : gguf_swiglu(gv0, uv0));
+                    if (out_row + 1u < uint(N)) {
+                        y[out_row + 1u] = half((ACT_MODE == 1) ? gguf_geglu(gv1, uv1) : gguf_swiglu(gv1, uv1));
+                    }
+                }
+            )METAL",
+            kGgufMetalHeader, /*ensure_row_contiguous=*/true);
+
+        // 32. Fused Homogeneous & Heterogeneous QKV GEMV (supports Q5_0 Q/K + Q8_0 V in ONE dispatch, zero split!)
+        kernel_gguf_qkv_32_ = mx::fast::metal_kernel(
+            "llmoo_gguf_qkv_32",
+            {"x", "qk0", "qk1", "qk2", "v0", "v1", "bias"},
+            {"q_out", "k_out", "v_out"},
+            R"METAL(
+                uint sg      = simdgroup_index_in_threadgroup;
+                uint lane    = thread_index_in_simdgroup;
+                uint out_row = (threadgroup_position_in_grid.y * uint(N_SG) + sg) * 2u;
+                constexpr uint N_QK  = uint(N_Q + N_K);
+                constexpr uint N_TOT = uint(N_Q + N_K + N_V);
+                if (out_row >= N_TOT) return;
+
+                constexpr uint N_BLK       = uint(K / 32);
+                constexpr uint ALIGNED_BLK = (N_BLK / 8u) * 8u;
+                uint blk_in = lane >> 2;
+                uint sub    = lane & 3u;
+
+                const device half4* xv4 = (const device half4*)x;
+                float a0 = 0.0f, a1 = 0.0f;
+
+                const bool use_het_v = (HET_Q50_Q80 && out_row >= N_QK);
+                if (use_het_v || (!HET_Q50_Q80 && FMT == 0)) {
+                    uint vr0 = use_het_v ? (out_row - N_QK) : out_row;
+                    uint vr1 = use_het_v ? metal::min(vr0 + 1u, uint(N_V - 1)) : metal::min(vr0 + 1u, N_TOT - 1u);
+                    const device char4* q0 = (use_het_v ? (const device char4*)v0 : (const device char4*)qk0) + size_t(vr0) * uint(K / 4);
+                    const device char4* q1 = (use_het_v ? (const device char4*)v0 : (const device char4*)qk0) + size_t(vr1) * uint(K / 4);
+                    const device half*  d0 = (use_het_v ? (const device half*)v1  : (const device half*)qk1)  + size_t(vr0) * N_BLK;
+                    const device half*  d1 = (use_het_v ? (const device half*)v1  : (const device half*)qk1)  + size_t(vr1) * N_BLK;
+                    for (uint b0 = 0u; b0 < ALIGNED_BLK; b0 += 8u) {
+                        uint blk = b0 + blk_in;
+                        uint xi  = blk * 8u + sub * 2u;
+                        float4 x0 = float4(xv4[xi]), x1 = float4(xv4[xi + 1u]);
+                        a0 += gguf_dot_q8_0(q0, d0, x0, x1, blk, sub);
+                        a1 += gguf_dot_q8_0(q1, d1, x0, x1, blk, sub);
+                    }
+                    if (ALIGNED_BLK + blk_in < N_BLK) {
+                        uint blk = ALIGNED_BLK + blk_in;
+                        uint xi  = blk * 8u + sub * 2u;
+                        float4 x0 = float4(xv4[xi]), x1 = float4(xv4[xi + 1u]);
+                        a0 += gguf_dot_q8_0(q0, d0, x0, x1, blk, sub);
+                        a1 += gguf_dot_q8_0(q1, d1, x0, x1, blk, sub);
+                    }
+                } else {
+                    uint max_r = HET_Q50_Q80 ? (N_QK - 1u) : (N_TOT - 1u);
+                    uint r0 = out_row;
+                    uint r1 = metal::min(out_row + 1u, max_r);
+                    const device uint32_t* p0 = (const device uint32_t*)qk0 + size_t(r0) * uint(K / 64) * 11u;
+                    const device uint32_t* p1 = (const device uint32_t*)qk0 + size_t(r1) * uint(K / 64) * 11u;
+                    const device uint32_t* q0 = (const device uint32_t*)qk0 + size_t(r0) * uint(K / 8);
+                    const device uint32_t* q1 = (const device uint32_t*)qk0 + size_t(r1) * uint(K / 8);
+                    const device uint32_t* h0 = (const device uint32_t*)qk1 + size_t(r0) * N_BLK;
+                    const device uint32_t* h1 = (const device uint32_t*)qk1 + size_t(r1) * N_BLK;
+                    const device half*  d1_0  = (const device half*)qk1  + size_t(r0) * N_BLK;
+                    const device half*  d1_1  = (const device half*)qk1  + size_t(r1) * N_BLK;
+                    const device half2* m1_0  = (const device half2*)qk1 + size_t(r0) * N_BLK;
+                    const device half2* m1_1  = (const device half2*)qk1 + size_t(r1) * N_BLK;
+                    const device half2* m2_0  = (const device half2*)qk2 + size_t(r0) * N_BLK;
+                    const device half2* m2_1  = (const device half2*)qk2 + size_t(r1) * N_BLK;
+
+                    for (uint b0 = 0u; b0 < ALIGNED_BLK; b0 += 8u) {
+                        uint blk = b0 + blk_in;
+                        float4 xl = float4(xv4[blk * 8u + sub]);
+                        float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                        float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                        if (FMT == 1) {
+                            a0 += gguf_dot_q5_0(p0, xl, xh, xs, blk, sub);
+                            a1 += gguf_dot_q5_0(p1, xl, xh, xs, blk, sub);
+                        } else if (FMT == 2) {
+                            a0 += gguf_dot_q5_1(q0, h0, m2_0, xl, xh, xs, blk, sub);
+                            a1 += gguf_dot_q5_1(q1, h1, m2_1, xl, xh, xs, blk, sub);
+                        } else if (FMT == 3) {
+                            a0 += gguf_dot_q4_0(q0, d1_0, xl, xh, xs, blk, sub);
+                            a1 += gguf_dot_q4_0(q1, d1_1, xl, xh, xs, blk, sub);
+                        } else {
+                            a0 += gguf_dot_q4_1(q0, m1_0, xl, xh, xs, blk, sub);
+                            a1 += gguf_dot_q4_1(q1, m1_1, xl, xh, xs, blk, sub);
+                        }
+                    }
+                    if (ALIGNED_BLK + blk_in < N_BLK) {
+                        uint blk = ALIGNED_BLK + blk_in;
+                        float4 xl = float4(xv4[blk * 8u + sub]);
+                        float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                        float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                        if (FMT == 1) {
+                            a0 += gguf_dot_q5_0(p0, xl, xh, xs, blk, sub);
+                            a1 += gguf_dot_q5_0(p1, xl, xh, xs, blk, sub);
+                        } else if (FMT == 2) {
+                            a0 += gguf_dot_q5_1(q0, h0, m2_0, xl, xh, xs, blk, sub);
+                            a1 += gguf_dot_q5_1(q1, h1, m2_1, xl, xh, xs, blk, sub);
+                        } else if (FMT == 3) {
+                            a0 += gguf_dot_q4_0(q0, d1_0, xl, xh, xs, blk, sub);
+                            a1 += gguf_dot_q4_0(q1, d1_1, xl, xh, xs, blk, sub);
+                        } else {
+                            a0 += gguf_dot_q4_1(q0, m1_0, xl, xh, xs, blk, sub);
+                            a1 += gguf_dot_q4_1(q1, m1_1, xl, xh, xs, blk, sub);
+                        }
+                    }
+                }
+
+                float t0 = simd_sum(a0);
+                float t1 = simd_sum(a1);
+                if (lane == 0u) {
+                    float v_0 = HAS_BIAS ? (t0 + float(bias[out_row])) : t0;
+                    if (out_row < uint(N_Q)) q_out[out_row] = half(v_0);
+                    else if (out_row < N_QK) k_out[out_row - uint(N_Q)] = half(v_0);
+                    else v_out[out_row - N_QK] = half(v_0);
+
+                    uint r_next = out_row + 1u;
+                    if (r_next < N_TOT) {
+                        float v_1 = HAS_BIAS ? (t1 + float(bias[r_next])) : t1;
+                        if (r_next < uint(N_Q)) q_out[r_next] = half(v_1);
+                        else if (r_next < N_QK) k_out[r_next - uint(N_Q)] = half(v_1);
+                        else v_out[r_next - N_QK] = half(v_1);
+                    }
+                }
+            )METAL",
+            kGgufMetalHeader, /*ensure_row_contiguous=*/true);
+
+        // 33. Fused LMHead + Partial Argmax (Stage 1 for 32-elem GGUF formats, zero 262k logit materialization!)
+        kernel_gguf_lmhead_argmax_32_ = mx::fast::metal_kernel(
+            "llmoo_gguf_lmhead_argmax_32",
+            {"x", "buf0", "buf1", "buf2", "bias"},
+            {"part_val", "part_idx"},
+            R"METAL(
+                uint tg_id = threadgroup_position_in_grid.y;
+                uint sg    = simdgroup_index_in_threadgroup; // 0..N_SG-1
+                uint lane  = thread_index_in_simdgroup;
+                threadgroup float tg_val[N_SG];
+                threadgroup uint  tg_idx[N_SG];
+
+                constexpr uint N_BLK       = uint(K / 32);
+                constexpr uint ALIGNED_BLK = (N_BLK / 8u) * 8u;
+                uint blk_in = lane >> 2;
+                uint sub    = lane & 3u;
+
+                const device half4* xv4 = (const device half4*)x;
+                float best_v = -INFINITY;
+                uint  best_i = 0xFFFFFFFFu;
+
+                uint chunk_start = tg_id * uint(ROWS_PER_TG) + sg * 4u;
+                uint chunk_end   = metal::min((tg_id + 1u) * uint(ROWS_PER_TG), uint(N));
+
+                for (uint out_row = chunk_start; out_row < chunk_end; out_row += uint(N_SG) * 4u) {
+                    uint r0 = out_row;
+                    uint r1 = metal::min(out_row + 1u, uint(N - 1));
+                    uint r2 = metal::min(out_row + 2u, uint(N - 1));
+                    uint r3 = metal::min(out_row + 3u, uint(N - 1));
+                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+                    if (FMT == 0) {
+                        const device char4* q0 = (const device char4*)buf0 + size_t(r0) * uint(K / 4);
+                        const device char4* q1 = (const device char4*)buf0 + size_t(r1) * uint(K / 4);
+                        const device char4* q2 = (const device char4*)buf0 + size_t(r2) * uint(K / 4);
+                        const device char4* q3 = (const device char4*)buf0 + size_t(r3) * uint(K / 4);
+                        const device half*  d0 = (const device half*)buf1  + size_t(r0) * N_BLK;
+                        const device half*  d1 = (const device half*)buf1  + size_t(r1) * N_BLK;
+                        const device half*  d2 = (const device half*)buf1  + size_t(r2) * N_BLK;
+                        const device half*  d3 = (const device half*)buf1  + size_t(r3) * N_BLK;
+                        for (uint b0 = 0u; b0 < ALIGNED_BLK; b0 += 8u) {
+                            uint blk = b0 + blk_in;
+                            uint xi  = blk * 8u + sub * 2u;
+                            float4 x0 = float4(xv4[xi]), x1 = float4(xv4[xi + 1u]);
+                            a0 += gguf_dot_q8_0(q0, d0, x0, x1, blk, sub);
+                            a1 += gguf_dot_q8_0(q1, d1, x0, x1, blk, sub);
+                            a2 += gguf_dot_q8_0(q2, d2, x0, x1, blk, sub);
+                            a3 += gguf_dot_q8_0(q3, d3, x0, x1, blk, sub);
+                        }
+                        if (ALIGNED_BLK + blk_in < N_BLK) {
+                            uint blk = ALIGNED_BLK + blk_in;
+                            uint xi  = blk * 8u + sub * 2u;
+                            float4 x0 = float4(xv4[xi]), x1 = float4(xv4[xi + 1u]);
+                            a0 += gguf_dot_q8_0(q0, d0, x0, x1, blk, sub);
+                            a1 += gguf_dot_q8_0(q1, d1, x0, x1, blk, sub);
+                            a2 += gguf_dot_q8_0(q2, d2, x0, x1, blk, sub);
+                            a3 += gguf_dot_q8_0(q3, d3, x0, x1, blk, sub);
+                        }
+                    } else {
+                        const device uint32_t* p0 = (const device uint32_t*)buf0 + size_t(r0) * uint(K / 64) * 11u;
+                        const device uint32_t* p1 = (const device uint32_t*)buf0 + size_t(r1) * uint(K / 64) * 11u;
+                        const device uint32_t* p2 = (const device uint32_t*)buf0 + size_t(r2) * uint(K / 64) * 11u;
+                        const device uint32_t* p3 = (const device uint32_t*)buf0 + size_t(r3) * uint(K / 64) * 11u;
+                        const device uint32_t* q0 = (const device uint32_t*)buf0 + size_t(r0) * uint(K / 8);
+                        const device uint32_t* q1 = (const device uint32_t*)buf0 + size_t(r1) * uint(K / 8);
+                        const device uint32_t* q2 = (const device uint32_t*)buf0 + size_t(r2) * uint(K / 8);
+                        const device uint32_t* q3 = (const device uint32_t*)buf0 + size_t(r3) * uint(K / 8);
+                        const device uint32_t* h0 = (const device uint32_t*)buf1 + size_t(r0) * N_BLK;
+                        const device uint32_t* h1 = (const device uint32_t*)buf1 + size_t(r1) * N_BLK;
+                        const device uint32_t* h2 = (const device uint32_t*)buf1 + size_t(r2) * N_BLK;
+                        const device uint32_t* h3 = (const device uint32_t*)buf1 + size_t(r3) * N_BLK;
+                        const device half*  d1_0  = (const device half*)buf1  + size_t(r0) * N_BLK;
+                        const device half*  d1_1  = (const device half*)buf1  + size_t(r1) * N_BLK;
+                        const device half*  d1_2  = (const device half*)buf1  + size_t(r2) * N_BLK;
+                        const device half*  d1_3  = (const device half*)buf1  + size_t(r3) * N_BLK;
+                        const device half2* m1_0  = (const device half2*)buf1 + size_t(r0) * N_BLK;
+                        const device half2* m1_1  = (const device half2*)buf1 + size_t(r1) * N_BLK;
+                        const device half2* m1_2  = (const device half2*)buf1 + size_t(r2) * N_BLK;
+                        const device half2* m1_3  = (const device half2*)buf1 + size_t(r3) * N_BLK;
+                        const device half2* m2_0  = (const device half2*)buf2 + size_t(r0) * N_BLK;
+                        const device half2* m2_1  = (const device half2*)buf2 + size_t(r1) * N_BLK;
+                        const device half2* m2_2  = (const device half2*)buf2 + size_t(r2) * N_BLK;
+                        const device half2* m2_3  = (const device half2*)buf2 + size_t(r3) * N_BLK;
+
+                        for (uint b0 = 0u; b0 < ALIGNED_BLK; b0 += 8u) {
+                            uint blk = b0 + blk_in;
+                            float4 xl = float4(xv4[blk * 8u + sub]);
+                            float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                            float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                            if (FMT == 1) {
+                                a0 += gguf_dot_q5_0(p0, xl, xh, xs, blk, sub);
+                                a1 += gguf_dot_q5_0(p1, xl, xh, xs, blk, sub);
+                                a2 += gguf_dot_q5_0(p2, xl, xh, xs, blk, sub);
+                                a3 += gguf_dot_q5_0(p3, xl, xh, xs, blk, sub);
+                            } else if (FMT == 2) {
+                                a0 += gguf_dot_q5_1(q0, h0, m2_0, xl, xh, xs, blk, sub);
+                                a1 += gguf_dot_q5_1(q1, h1, m2_1, xl, xh, xs, blk, sub);
+                                a2 += gguf_dot_q5_1(q2, h2, m2_2, xl, xh, xs, blk, sub);
+                                a3 += gguf_dot_q5_1(q3, h3, m2_3, xl, xh, xs, blk, sub);
+                            } else if (FMT == 3) {
+                                a0 += gguf_dot_q4_0(q0, d1_0, xl, xh, xs, blk, sub);
+                                a1 += gguf_dot_q4_0(q1, d1_1, xl, xh, xs, blk, sub);
+                                a2 += gguf_dot_q4_0(q2, d1_2, xl, xh, xs, blk, sub);
+                                a3 += gguf_dot_q4_0(q3, d1_3, xl, xh, xs, blk, sub);
+                            } else {
+                                a0 += gguf_dot_q4_1(q0, m1_0, xl, xh, xs, blk, sub);
+                                a1 += gguf_dot_q4_1(q1, m1_1, xl, xh, xs, blk, sub);
+                                a2 += gguf_dot_q4_1(q2, m1_2, xl, xh, xs, blk, sub);
+                                a3 += gguf_dot_q4_1(q3, m1_3, xl, xh, xs, blk, sub);
+                            }
+                        }
+                        if (ALIGNED_BLK + blk_in < N_BLK) {
+                            uint blk = ALIGNED_BLK + blk_in;
+                            float4 xl = float4(xv4[blk * 8u + sub]);
+                            float4 xh = float4(xv4[blk * 8u + 4u + sub]);
+                            float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                            if (FMT == 1) {
+                                a0 += gguf_dot_q5_0(p0, xl, xh, xs, blk, sub);
+                                a1 += gguf_dot_q5_0(p1, xl, xh, xs, blk, sub);
+                                a2 += gguf_dot_q5_0(p2, xl, xh, xs, blk, sub);
+                                a3 += gguf_dot_q5_0(p3, xl, xh, xs, blk, sub);
+                            } else if (FMT == 2) {
+                                a0 += gguf_dot_q5_1(q0, h0, m2_0, xl, xh, xs, blk, sub);
+                                a1 += gguf_dot_q5_1(q1, h1, m2_1, xl, xh, xs, blk, sub);
+                                a2 += gguf_dot_q5_1(q2, h2, m2_2, xl, xh, xs, blk, sub);
+                                a3 += gguf_dot_q5_1(q3, h3, m2_3, xl, xh, xs, blk, sub);
+                            } else if (FMT == 3) {
+                                a0 += gguf_dot_q4_0(q0, d1_0, xl, xh, xs, blk, sub);
+                                a1 += gguf_dot_q4_0(q1, d1_1, xl, xh, xs, blk, sub);
+                                a2 += gguf_dot_q4_0(q2, d1_2, xl, xh, xs, blk, sub);
+                                a3 += gguf_dot_q4_0(q3, d1_3, xl, xh, xs, blk, sub);
+                            } else {
+                                a0 += gguf_dot_q4_1(q0, m1_0, xl, xh, xs, blk, sub);
+                                a1 += gguf_dot_q4_1(q1, m1_1, xl, xh, xs, blk, sub);
+                                a2 += gguf_dot_q4_1(q2, m1_2, xl, xh, xs, blk, sub);
+                                a3 += gguf_dot_q4_1(q3, m1_3, xl, xh, xs, blk, sub);
+                            }
+                        }
+                    }
+
+                    float t0 = simd_sum(a0);
+                    float t1 = simd_sum(a1);
+                    float t2 = simd_sum(a2);
+                    float t3 = simd_sum(a3);
+                    if (lane == 0u) {
+                        float v0 = float(half(HAS_BIAS ? (t0 + float(bias[r0])) : t0));
+                        if (v0 > best_v || (v0 == best_v && r0 < best_i)) { best_v = v0; best_i = r0; }
+                        if (out_row + 1u < chunk_end) {
+                            float v1 = float(half(HAS_BIAS ? (t1 + float(bias[out_row + 1u])) : t1));
+                            if (v1 > best_v || (v1 == best_v && (out_row + 1u) < best_i)) { best_v = v1; best_i = out_row + 1u; }
+                        }
+                        if (out_row + 2u < chunk_end) {
+                            float v2 = float(half(HAS_BIAS ? (t2 + float(bias[out_row + 2u])) : t2));
+                            if (v2 > best_v || (v2 == best_v && (out_row + 2u) < best_i)) { best_v = v2; best_i = out_row + 2u; }
+                        }
+                        if (out_row + 3u < chunk_end) {
+                            float v3 = float(half(HAS_BIAS ? (t3 + float(bias[out_row + 3u])) : t3));
+                            if (v3 > best_v || (v3 == best_v && (out_row + 3u) < best_i)) { best_v = v3; best_i = out_row + 3u; }
+                        }
+                    }
+                }
+
+                if (lane == 0u) {
+                    tg_val[sg] = best_v;
+                    tg_idx[sg] = best_i;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    float gv = (lane < uint(N_SG)) ? tg_val[lane] : -INFINITY;
+                    uint  gi = (lane < uint(N_SG)) ? tg_idx[lane] : 0xFFFFFFFFu;
+                    float gm = simd_max(gv);
+                    uint  wi = simd_min((gv == gm) ? gi : 0xFFFFFFFFu);
+                    if (lane == 0u) {
+                        part_val[tg_id] = gm;
+                        part_idx[tg_id] = wi;
+                    }
+                }
+            )METAL",
+            kGgufMetalHeader, /*ensure_row_contiguous=*/true);
+
+        // 34. Fused LMHead + Partial Argmax (Stage 1 for 256-elem GGUF super-block formats)
+        kernel_gguf_lmhead_argmax_256_ = mx::fast::metal_kernel(
+            "llmoo_gguf_lmhead_argmax_256",
+            {"x", "buf0", "buf1", "bias"},
+            {"part_val", "part_idx"},
+            R"METAL(
+                uint tg_id = threadgroup_position_in_grid.y;
+                uint sg    = simdgroup_index_in_threadgroup;
+                uint lane  = thread_index_in_simdgroup;
+                threadgroup float tg_val[N_SG];
+                threadgroup uint  tg_idx[N_SG];
+
+                constexpr uint N_SB   = uint(K / 256);
+                constexpr uint SB_U32 = (FMT == 5) ? 36u : ((FMT == 6) ? 44u : ((FMT == 7) ? 52u : 34u));
+                uint x_lo_v4, x_hi_v4;
+                if (FMT == 5 || FMT == 6) {
+                    uint g = lane >> 3, sub = lane & 7u;
+                    x_lo_v4 = (2u * g) * 8u + sub; x_hi_v4 = x_lo_v4 + 8u;
+                } else if (FMT == 7) {
+                    uint blk = lane >> 4, qpair = (lane >> 3) & 1u, sub = lane & 7u;
+                    x_lo_v4 = blk * 32u + qpair * 8u + sub; x_hi_v4 = x_lo_v4 + 16u;
+                } else {
+                    uint ib = lane >> 2, sub = lane & 3u;
+                    x_lo_v4 = ib * 8u + sub; x_hi_v4 = x_lo_v4 + 4u;
+                }
+
+                const device half4* xv4 = (const device half4*)x;
+                float best_v = -INFINITY;
+                uint  best_i = 0xFFFFFFFFu;
+
+                uint chunk_start = tg_id * uint(ROWS_PER_TG) + sg * 4u;
+                uint chunk_end   = metal::min((tg_id + 1u) * uint(ROWS_PER_TG), uint(N));
+
+                for (uint out_row = chunk_start; out_row < chunk_end; out_row += uint(N_SG) * 4u) {
+                    uint r0 = out_row;
+                    uint r1 = metal::min(out_row + 1u, uint(N - 1));
+                    uint r2 = metal::min(out_row + 2u, uint(N - 1));
+                    uint r3 = metal::min(out_row + 3u, uint(N - 1));
+                    const device uint32_t* w0 = (const device uint32_t*)buf0 + size_t(r0) * N_SB * SB_U32;
+                    const device uint32_t* w1 = (const device uint32_t*)buf0 + size_t(r1) * N_SB * SB_U32;
+                    const device uint32_t* w2 = (const device uint32_t*)buf0 + size_t(r2) * N_SB * SB_U32;
+                    const device uint32_t* w3 = (const device uint32_t*)buf0 + size_t(r3) * N_SB * SB_U32;
+                    const device half*     d0 = (const device half*)buf1     + size_t(r0) * N_SB;
+                    const device half*     d1 = (const device half*)buf1     + size_t(r1) * N_SB;
+                    const device half*     d2 = (const device half*)buf1     + size_t(r2) * N_SB;
+                    const device half*     d3 = (const device half*)buf1     + size_t(r3) * N_SB;
+
+                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                    for (uint sbi = 0u; sbi < N_SB; ++sbi) {
+                        float4 xl = float4(xv4[sbi * 64u + x_lo_v4]);
+                        float4 xh = float4(xv4[sbi * 64u + x_hi_v4]);
+                        float xl_s = xl.x + xl.y + xl.z + xl.w;
+                        float xh_s = xh.x + xh.y + xh.z + xh.w;
+                        if (FMT == 5) {
+                            a0 += gguf_dot_q4_k(w0 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
+                            a1 += gguf_dot_q4_k(w1 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
+                            a2 += gguf_dot_q4_k(w2 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
+                            a3 += gguf_dot_q4_k(w3 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
+                        } else if (FMT == 6) {
+                            a0 += gguf_dot_q5_k(w0 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                            a1 += gguf_dot_q5_k(w1 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                            a2 += gguf_dot_q5_k(w2 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                            a3 += gguf_dot_q5_k(w3 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                        } else if (FMT == 7) {
+                            a0 += gguf_dot_q6_k(w0 + sbi * 52u, d0[sbi], xl, xh, xl_s, xh_s, lane);
+                            a1 += gguf_dot_q6_k(w1 + sbi * 52u, d1[sbi], xl, xh, xl_s, xh_s, lane);
+                            a2 += gguf_dot_q6_k(w2 + sbi * 52u, d2[sbi], xl, xh, xl_s, xh_s, lane);
+                            a3 += gguf_dot_q6_k(w3 + sbi * 52u, d3[sbi], xl, xh, xl_s, xh_s, lane);
+                        } else {
+                            a0 += gguf_dot_iq4_xs(w0 + sbi * 34u, xl, xh, lane);
+                            a1 += gguf_dot_iq4_xs(w1 + sbi * 34u, xl, xh, lane);
+                            a2 += gguf_dot_iq4_xs(w2 + sbi * 34u, xl, xh, lane);
+                            a3 += gguf_dot_iq4_xs(w3 + sbi * 34u, xl, xh, lane);
+                        }
+                    }
+
+                    float t0 = simd_sum(a0), t1 = simd_sum(a1);
+                    float t2 = simd_sum(a2), t3 = simd_sum(a3);
+                    if (lane == 0u) {
+                        float v0 = float(half(HAS_BIAS ? (t0 + float(bias[r0])) : t0));
+                        if (v0 > best_v || (v0 == best_v && r0 < best_i)) { best_v = v0; best_i = r0; }
+                        if (out_row + 1u < chunk_end) {
+                            float v1 = float(half(HAS_BIAS ? (t1 + float(bias[out_row + 1u])) : t1));
+                            if (v1 > best_v || (v1 == best_v && (out_row + 1u) < best_i)) { best_v = v1; best_i = out_row + 1u; }
+                        }
+                        if (out_row + 2u < chunk_end) {
+                            float v2 = float(half(HAS_BIAS ? (t2 + float(bias[out_row + 2u])) : t2));
+                            if (v2 > best_v || (v2 == best_v && (out_row + 2u) < best_i)) { best_v = v2; best_i = out_row + 2u; }
+                        }
+                        if (out_row + 3u < chunk_end) {
+                            float v3 = float(half(HAS_BIAS ? (t3 + float(bias[out_row + 3u])) : t3));
+                            if (v3 > best_v || (v3 == best_v && (out_row + 3u) < best_i)) { best_v = v3; best_i = out_row + 3u; }
+                        }
+                    }
+                }
+
+                if (lane == 0u) {
+                    tg_val[sg] = best_v;
+                    tg_idx[sg] = best_i;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    float gv = (lane < uint(N_SG)) ? tg_val[lane] : -INFINITY;
+                    uint  gi = (lane < uint(N_SG)) ? tg_idx[lane] : 0xFFFFFFFFu;
+                    float gm = simd_max(gv);
+                    uint  wi = simd_min((gv == gm) ? gi : 0xFFFFFFFFu);
+                    if (lane == 0u) {
+                        part_val[tg_id] = gm;
+                        part_idx[tg_id] = wi;
+                    }
+                }
+            )METAL",
+            kGgufMetalHeader, /*ensure_row_contiguous=*/true);
+
+        // 35. LMHead Partial Argmax Stage 2 (1 TG reduces N_PART pairs -> [1] int32 winning token ID)
+        kernel_argmax_final_ = mx::fast::metal_kernel(
+            "llmoo_argmax_final",
+            {"part_val", "part_idx"},
+            {"out_tok"},
+            R"METAL(
+                uint lid  = thread_position_in_threadgroup.x; // 0..255
+                uint sg   = simdgroup_index_in_threadgroup;   // 0..7
+                uint lane = thread_index_in_simdgroup;
+                threadgroup float sg_val[8];
+                threadgroup uint  sg_idx[8];
+
+                float best_v = -INFINITY;
+                uint  best_i = 0xFFFFFFFFu;
+                for (uint i = lid; i < uint(N_PART); i += 256u) {
+                    float v = part_val[i];
+                    uint  idx = part_idx[i];
+                    if (v > best_v || (v == best_v && idx < best_i)) {
+                        best_v = v;
+                        best_i = idx;
+                    }
+                }
+                float sm = simd_max(best_v);
+                uint  si = simd_min((best_v == sm) ? best_i : 0xFFFFFFFFu);
+                if (lane == 0u) {
+                    sg_val[sg] = sm;
+                    sg_idx[sg] = si;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    float gv = (lane < 8u) ? sg_val[lane] : -INFINITY;
+                    uint  gi = (lane < 8u) ? sg_idx[lane] : 0xFFFFFFFFu;
+                    float gm = simd_max(gv);
+                    uint  wi = simd_min((gv == gm) ? gi : 0xFFFFFFFFu);
+                    if (lane == 0u) {
+                        out_tok[0] = int(wi);
+                    }
+                }
+            )METAL",
+            "", /*ensure_row_contiguous=*/true);
+
+        // 36. Fused Q/K RMSNorm + NeoX/Interleaved RoPE + V-Pack -> (q_out [1, NH, L, HD], kv_out [2, NKV, L, HD])
+        kernel_qk_norm_rope_kv_ = mx::fast::metal_kernel(
+            "llmoo_qk_norm_rope_kv",
+            {"q_raw", "k_raw", "v_raw", "q_w", "k_w", "eps", "inv_freq", "pos"},
+            {"q_out", "kv_out"},
+            R"METAL(
+                uint h    = threadgroup_position_in_grid.y; // 0..NH-1 -> Q, NH..NH+NKV-1 -> K, NH+NKV..NH+2*NKV-1 -> V
+                uint t    = threadgroup_position_in_grid.z; // 0..L_TOK-1
+                uint lid  = thread_position_in_threadgroup.x; // 0..HDIM-1
+                uint lane = thread_index_in_simdgroup;
+                uint sg   = simdgroup_index_in_threadgroup;
+                constexpr uint N_SG   = uint(HDIM / 32);
+                constexpr uint HALF_R = uint(ROPE_DIM / 2);
+                threadgroup float sg_sums[N_SG];
+                threadgroup float tg_v[ROPE_DIM];
+
+                if (h >= uint(N_HEAD + N_KV)) {
+                    uint vh = h - uint(N_HEAD + N_KV);
+                    float vv = float(v_raw[(size_t(t) * uint(N_KV) + vh) * uint(HDIM) + lid]);
+                    size_t dst = ((size_t(N_KV) + vh) * uint(L_TOK) + t) * uint(HDIM) + lid;
+                    kv_out[dst] = KV_T(vv);
+                    return;
+                }
+
+                const bool is_k = (h >= uint(N_HEAD));
+                float v = is_k
+                    ? float(k_raw[(size_t(t) * uint(N_KV) + (h - uint(N_HEAD))) * uint(HDIM) + lid])
+                    : float(q_raw[(size_t(t) * uint(N_HEAD) + h) * uint(HDIM) + lid]);
+
+                float nv = v;
+                if (HAS_QK_NORM) {
+                    float acc = simd_sum(v * v);
+                    if (lane == 0u) sg_sums[sg] = acc;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    float total = simd_sum((lane < N_SG) ? sg_sums[lane] : 0.0f);
+                    float inv_rms = metal::precise::rsqrt(total / float(HDIM) + eps[0]);
+                    float wv = is_k ? float(k_w[lid]) : float(q_w[lid]);
+                    nv = float(T(v * inv_rms * wv));
+                }
+
+                if (lid < uint(ROPE_DIM)) tg_v[lid] = nv;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                float rot_v = nv;
+                if (lid < uint(ROPE_DIM)) {
+                    if (INTERLEAVED) {
+                        uint  pair  = lid >> 1;
+                        float theta = float(pos[0] + int(t)) * inv_freq[pair];
+                        float cs    = metal::cos(theta);
+                        float sn    = metal::sin(theta);
+                        float x_a   = tg_v[pair * 2u];
+                        float x_b   = tg_v[pair * 2u + 1u];
+                        rot_v = ((lid & 1u) == 0u) ? (x_a * cs - x_b * sn) : (x_a * sn + x_b * cs);
+                    } else {
+                        uint  pair  = (lid < HALF_R) ? lid : (lid - HALF_R);
+                        float theta = float(pos[0] + int(t)) * inv_freq[pair];
+                        float cs    = metal::cos(theta);
+                        float sn    = metal::sin(theta);
+                        float x_a   = tg_v[pair];
+                        float x_b   = tg_v[pair + HALF_R];
+                        rot_v = (lid < HALF_R) ? (x_a * cs - x_b * sn) : (x_b * cs + x_a * sn);
+                    }
+                }
+
+                if (is_k) {
+                    size_t dst = (size_t(h - uint(N_HEAD)) * uint(L_TOK) + t) * uint(HDIM) + lid;
+                    kv_out[dst] = KV_T(T(rot_v));
+                } else {
+                    size_t dst = (size_t(h) * uint(L_TOK) + t) * uint(HDIM) + lid;
+                    q_out[dst] = T(rot_v);
+                }
+            )METAL",
+            "", /*ensure_row_contiguous=*/true);
+
+        // 37. Fused Gemma-3 Sandwich Norm: RMS_NORM(branch, w_post) -> ADD(x) -> RMS_NORM(x_new, w_pre)
+        //     Uses two SEPARATE threadgroup arrays (sg_sum_post & sg_sum_pre) -> ZERO WAR races!
+        kernel_postnorm_res_prenorm_ = mx::fast::metal_kernel(
+            "llmoo_postnorm_res_prenorm",
+            {"x", "branch", "w_post", "w_pre", "eps"},
+            {"x_out", "h_out"},
+            R"METAL(
+                uint row  = threadgroup_position_in_grid.y;
+                uint lid  = thread_position_in_threadgroup.x; // 0..255
+                uint lane = thread_index_in_simdgroup;
+                uint sg   = simdgroup_index_in_threadgroup;
+                constexpr uint N_SG    = uint(TG / 32);
+                constexpr int  N_READS = (D + TG - 1) / TG;
+                threadgroup float sg_sum_post[N_SG];
+                threadgroup float sg_sum_pre[N_SG];
+
+                const device T* xr = x      + size_t(row) * uint(D);
+                const device T* br = branch + size_t(row) * uint(D);
+                device T*       xo = x_out  + size_t(row) * uint(D);
+                device T*       ho = h_out  + size_t(row) * uint(D);
+
+                float bvals[N_READS];
+                float acc_post = 0.0f;
+                for (int i = 0; i < N_READS; ++i) {
+                    uint c = uint(i) * uint(TG) + lid;
+                    float bv = (c < uint(D)) ? float(br[c]) : 0.0f;
+                    bvals[i] = bv;
+                    acc_post += bv * bv;
+                }
+                acc_post = simd_sum(acc_post);
+                if (lane == 0u) sg_sum_post[sg] = acc_post;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float tot_post = simd_sum((lane < N_SG) ? sg_sum_post[lane] : 0.0f);
+                float inv_post = metal::precise::rsqrt(tot_post / float(D) + eps[0]);
+
+                float xvals[N_READS];
+                float acc_pre = 0.0f;
+                for (int i = 0; i < N_READS; ++i) {
+                    uint c = uint(i) * uint(TG) + lid;
+                    if (c < uint(D)) {
+                        float post_v = float(T(bvals[i] * inv_post * float(w_post[c])));
+                        T x_new = T(float(xr[c]) + post_v);
+                        xo[c] = x_new;
+                        float xf = float(x_new);
+                        xvals[i] = xf;
+                        acc_pre += xf * xf;
+                    } else {
+                        xvals[i] = 0.0f;
+                    }
+                }
+                acc_pre = simd_sum(acc_pre);
+                if (lane == 0u) sg_sum_pre[sg] = acc_pre;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float tot_pre = simd_sum((lane < N_SG) ? sg_sum_pre[lane] : 0.0f);
+                float inv_pre = metal::precise::rsqrt(tot_pre / float(D) + eps[0]);
+
+                for (int i = 0; i < N_READS; ++i) {
+                    uint c = uint(i) * uint(TG) + lid;
+                    if (c < uint(D)) {
+                        ho[c] = T(xvals[i] * inv_pre * float(w_pre[c]));
+                    }
+                }
+            )METAL",
+            "", /*ensure_row_contiguous=*/true);
+
+        // 38. Fused Residual Add + RMSNorm: x_new = x + branch; h_out = RMS_NORM(x_new, w_pre)
+        kernel_res_rmsnorm_ = mx::fast::metal_kernel(
+            "llmoo_res_rmsnorm",
+            {"x", "branch", "w_pre", "eps"},
+            {"x_out", "h_out"},
+            R"METAL(
+                uint row  = threadgroup_position_in_grid.y;
+                uint lid  = thread_position_in_threadgroup.x; // 0..255
+                uint lane = thread_index_in_simdgroup;
+                uint sg   = simdgroup_index_in_threadgroup;
+                constexpr uint N_SG    = uint(TG / 32);
+                constexpr int  N_READS = (D + TG - 1) / TG;
+                threadgroup float sg_sums[N_SG];
+
+                const device T* xr = x      + size_t(row) * uint(D);
+                const device T* br = branch + size_t(row) * uint(D);
+                device T*       xo = x_out  + size_t(row) * uint(D);
+                device T*       ho = h_out  + size_t(row) * uint(D);
+
+                float xvals[N_READS];
+                float acc = 0.0f;
+                for (int i = 0; i < N_READS; ++i) {
+                    uint c = uint(i) * uint(TG) + lid;
+                    if (c < uint(D)) {
+                        T x_new = T(float(xr[c]) + float(br[c]));
+                        xo[c] = x_new;
+                        float xf = float(x_new);
+                        xvals[i] = xf;
+                        acc += xf * xf;
+                    } else {
+                        xvals[i] = 0.0f;
+                    }
+                }
+                acc = simd_sum(acc);
+                if (lane == 0u) sg_sums[sg] = acc;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float total = simd_sum((lane < N_SG) ? sg_sums[lane] : 0.0f);
+                float inv_rms = metal::precise::rsqrt(total / float(D) + eps[0]);
+
+                for (int i = 0; i < N_READS; ++i) {
+                    uint c = uint(i) * uint(TG) + lid;
+                    if (c < uint(D)) {
+                        ho[c] = T(xvals[i] * inv_rms * float(w_pre[c]));
+                    }
+                }
+            )METAL",
+            "", /*ensure_row_contiguous=*/true);
+
+        mx::eval(dummy_f16_);
     }
 
     // ========================================================================
@@ -5942,6 +11858,421 @@ private:
         return nullptr;
     }
 
+    const NativeGgufWeight* lookup_gguf(const std::string& name) const {
+        auto it = gguf_weights_.find(name);
+        if (it != gguf_weights_.end()) return &it->second;
+        if (name == "output.weight") {
+            auto emb = gguf_weights_.find("token_embd.weight");
+            if (emb != gguf_weights_.end()) return &emb->second;
+        }
+        return nullptr;
+    }
+
+    mx::array apply_gguf_embed(const NativeGgufWeight& gw, const mx::array& ids) const {
+        mx::array ids_i32 = (ids.dtype() == mx::int32) ? ids : mx::astype(ids, mx::int32);
+        const int n_tok = static_cast<int>(ids_i32.size());
+        const int K     = gw.in_features;
+        const int tx    = K / 8;
+        const int tg_x  = 32;
+        const int grid_x = ((tx + tg_x - 1) / tg_x) * tg_x;
+        mx::Shape out_sh = ids_i32.shape();
+        out_sh.push_back(K);
+        mx::array flat = kernel_gguf_embed_(
+            {mx::reshape(ids_i32, {n_tok}), gw.buf0, gw.buf1, gw.buf2},
+            {{n_tok, K}},
+            {mx::float16},
+            {grid_x, n_tok, 1},
+            {tg_x, 1, 1},
+            {{"FMT", gw.fmt}, {"K", K}},
+            std::nullopt, false, {})[0];
+        return (out_sh.size() == 2) ? flat : mx::reshape(flat, out_sh);
+    }
+
+    mx::array dequant_gguf_f16(const NativeGgufWeight& gw, int row_off = 0, int row_cnt = -1) const {
+        const int N = (row_cnt > 0) ? row_cnt : (gw.out_features - row_off);
+        const int K = gw.in_features;
+#if LLMOO_MLX_DIRECT_METAL
+        const uint32_t n_g8    = static_cast<uint32_t>(K >> 3);
+        const uint32_t k_tiles = (N <= 2048 && n_g8 >= 256u) ? 4u : 1u;
+        FdDequantParams dp{
+            static_cast<uint32_t>(gw.fmt),
+            static_cast<uint32_t>(N),
+            static_cast<uint32_t>(K),
+            static_cast<uint32_t>(row_off),
+            k_tiles,
+            0u
+        };
+        return mx::array::make_arrays(
+            {{N, K}},
+            {mx::float16},
+            std::make_shared<LlmooGgufDequantPrimitive>(mx::default_stream(mx::Device::gpu), dp),
+            {gw.buf0, gw.buf1, gw.buf2})[0];
+#else
+        const int tx = K / 8;
+        const int tg_x = 32;
+        const int grid_x = ((tx + tg_x - 1) / tg_x) * tg_x;
+        return kernel_gguf_dequant_f16_(
+            {gw.buf0, gw.buf1, gw.buf2},
+            {{N, K}},
+            {mx::float16},
+            {grid_x, N, 1},
+            {tg_x, 1, 1},
+            {{"FMT", gw.fmt}, {"K", K}, {"ROW_OFF", row_off}},
+            std::nullopt, false, {})[0];
+#endif
+    }
+
+    mx::array apply_gguf_linear(const NativeGgufWeight& gw,
+                                const mx::array&        x,
+                                const mx::array*        bias = nullptr) const {
+        const int K = gw.in_features;
+        const int N = gw.out_features;
+        const int M = static_cast<int>(x.size() / static_cast<size_t>(K));
+        mx::array x16 = (x.dtype() == mx::float16) ? x : mx::astype(x, mx::float16);
+
+        mx::Shape out_sh = x.shape();
+        out_sh.back() = N;
+
+        if (M == 1) {
+            const bool has_bias = (bias != nullptr);
+            mx::array b_arg = has_bias
+                                  ? ((bias->dtype() == mx::float16) ? *bias : mx::astype(*bias, mx::float16))
+                                  : dummy_f16_;
+            const int nr0  = (N <= 2048) ? 2 : 4;
+            const int n_sg = 2;
+            const int rows_per_tg = nr0 * n_sg;
+            const int n_tg = (N + rows_per_tg - 1) / rows_per_tg;
+            mx::array y = gguf_fmt_is_32(gw.fmt)
+                ? kernel_gguf_gemv_32_(
+                      {x16, gw.buf0, gw.buf1, gw.buf2, b_arg},
+                      {out_sh},
+                      {mx::float16},
+                      {n_sg * 32, n_tg, 1},
+                      {n_sg * 32, 1, 1},
+                      {{"FMT", gw.fmt}, {"K", K}, {"N", N}, {"NR0", nr0}, {"N_SG", n_sg}, {"HAS_BIAS", has_bias}},
+                      std::nullopt, false, {})[0]
+                : kernel_gguf_gemv_256_(
+                      {x16, gw.buf0, gw.buf1, b_arg},
+                      {out_sh},
+                      {mx::float16},
+                      {n_sg * 32, n_tg, 1},
+                      {n_sg * 32, 1, 1},
+                      {{"FMT", gw.fmt}, {"K", K}, {"N", N}, {"NR0", nr0}, {"N_SG", n_sg}, {"HAS_BIAS", has_bias}},
+                      std::nullopt, false, {})[0];
+            return y;
+        }
+
+        // Prefill / Batch (M > 1): Native Apple M5 Metal 4.0 NAX 128x64x64 / 64x64x64 quantized matmul (128 TFLOPS, 0 FP16 DRAM writes!)
+#if LLMOO_MLX_DIRECT_METAL
+        if (M > 1 && (K % 64 == 0) && mx::metal::is_nax_available()) {
+            if (!x16.flags().row_contiguous) x16 = mx::copy(x16);
+            const bool has_bias = (bias != nullptr);
+            mx::array b_arg = has_bias
+                                  ? ((bias->dtype() == mx::float16) ? *bias : mx::astype(*bias, mx::float16))
+                                  : dummy_f16_;
+            if (!b_arg.flags().row_contiguous) b_arg = mx::copy(b_arg);
+            FdQmmParams qp{
+                static_cast<uint32_t>(gw.fmt),
+                static_cast<uint32_t>(M),
+                static_cast<uint32_t>(N),
+                static_cast<uint32_t>(K),
+                has_bias ? 1u : 0u,
+                0u
+            };
+            return mx::array::make_arrays(
+                {out_sh},
+                {mx::float16},
+                std::make_shared<LlmooGgufQmmPrimitive>(mx::default_stream(mx::Device::gpu), qp),
+                {x16, gw.buf0, gw.buf1, gw.buf2, b_arg})[0];
+        }
+#endif
+        const size_t f16_bytes = static_cast<size_t>(N) * static_cast<size_t>(K) * 2u;
+        mx::array y = mx::array(0.0f);
+        if (f16_bytes <= (128u << 20)) {
+            mx::array w16 = dequant_gguf_f16(gw);
+            y = mx::matmul(x16, mx::transpose(w16));
+        } else {
+            const int chunk_rows = std::max(1024, static_cast<int>((64u << 20) / (static_cast<size_t>(K) * 2u)));
+            std::vector<mx::array> parts;
+            for (int r0 = 0; r0 < N; r0 += chunk_rows) {
+                const int rc = std::min(chunk_rows, N - r0);
+                mx::array w16 = dequant_gguf_f16(gw, r0, rc);
+                parts.push_back(mx::matmul(x16, mx::transpose(w16)));
+            }
+            y = mx::concatenate(parts, -1);
+        }
+        if (bias) {
+            mx::array b16 = (bias->dtype() == mx::float16) ? *bias : mx::astype(*bias, mx::float16);
+            y = mx::add(y, b16);
+        }
+        return y;
+    }
+
+    mx::array apply_gguf_gateup(const FusedGgufGateUp& fg, const mx::array& x) const {
+        const int K = fg.gate_w->in_features;
+        const int N = fg.gate_w->out_features;
+        const int M = static_cast<int>(x.size() / static_cast<size_t>(K));
+        mx::array x16 = (x.dtype() == mx::float16) ? x : mx::astype(x, mx::float16);
+
+        if (M == 1 && !fg.gate_b && !fg.up_b) {
+            mx::Shape out_sh = x.shape();
+            out_sh.back() = N;
+            const int n_sg = 2;
+            const int rows_per_tg = 2 * n_sg;
+            const int n_tg = (N + rows_per_tg - 1) / rows_per_tg;
+            if (gguf_fmt_is_32(fg.gate_w->fmt)) {
+                return kernel_gguf_gateup_32_(
+                    {x16,
+                     fg.gate_w->buf0, fg.gate_w->buf1, fg.gate_w->buf2,
+                     fg.up_w->buf0,   fg.up_w->buf1,   fg.up_w->buf2},
+                    {out_sh},
+                    {mx::float16},
+                    {n_sg * 32, n_tg, 1},
+                    {n_sg * 32, 1, 1},
+                    {{"FMT", fg.gate_w->fmt}, {"K", K}, {"N", N}, {"N_SG", n_sg}, {"ACT_MODE", fg.act_mode}},
+                    std::nullopt, false, {})[0];
+            }
+            return kernel_gguf_gateup_256_(
+                {x16,
+                 fg.gate_w->buf0, fg.gate_w->buf1,
+                 fg.up_w->buf0,   fg.up_w->buf1},
+                {out_sh},
+                {mx::float16},
+                {n_sg * 32, n_tg, 1},
+                {n_sg * 32, 1, 1},
+                {{"FMT", fg.gate_w->fmt}, {"K", K}, {"N", N}, {"N_SG", n_sg}, {"ACT_MODE", fg.act_mode}},
+                std::nullopt, false, {})[0];
+        }
+
+        // Prefill (M > 1): fast GPU dequant-to-F16 + NAX/AMX matmul + compiled SwiGLU/GeGLU
+        mx::array g = apply_gguf_linear(*fg.gate_w, x16, fg.gate_b);
+        mx::array u = apply_gguf_linear(*fg.up_w,   x16, fg.up_b);
+        return (fg.act_mode == 1) ? compiled_geglu_({g, u})[0] : compiled_swiglu_({g, u})[0];
+    }
+
+    std::vector<mx::array> apply_gguf_qkv(const FusedGgufQKV& fq, const mx::array& x) const {
+        const int K = fq.merged_w.in_features;
+        const int M = static_cast<int>(x.size() / static_cast<size_t>(K));
+        mx::array x16 = (x.dtype() == mx::float16) ? x : mx::astype(x, mx::float16);
+
+        if (M == 1 && (fq.homogeneous || (fq.het_q50_q80 && ((fq.n_q + fq.n_k) % 2 == 0))) && gguf_fmt_is_32(fq.merged_w.fmt)) {
+            const int n_tot = fq.n_q + fq.n_k + fq.n_v;
+            const int n_sg  = 2;
+            const int rows_per_tg = 2 * n_sg;
+            const int n_tg  = (n_tot + rows_per_tg - 1) / rows_per_tg;
+            const bool has_bias = fq.merged_bias.has_value();
+            mx::array b_arg = has_bias ? *fq.merged_bias : dummy_f16_;
+            mx::Shape q_sh = x.shape(); q_sh.back() = fq.n_q;
+            mx::Shape k_sh = x.shape(); k_sh.back() = fq.n_k;
+            mx::Shape v_sh = x.shape(); v_sh.back() = fq.n_v;
+            const mx::array& v0 = fq.het_q50_q80 ? fq.v_w->buf0 : fq.merged_w.buf0;
+            const mx::array& v1 = fq.het_q50_q80 ? fq.v_w->buf1 : fq.merged_w.buf1;
+            return kernel_gguf_qkv_32_(
+                {x16, fq.merged_w.buf0, fq.merged_w.buf1, fq.merged_w.buf2, v0, v1, b_arg},
+                {q_sh, k_sh, v_sh},
+                {mx::float16, mx::float16, mx::float16},
+                {n_sg * 32, n_tg, 1},
+                {n_sg * 32, 1, 1},
+                {{"FMT", fq.merged_w.fmt}, {"HET_Q50_Q80", fq.het_q50_q80},
+                 {"K", K}, {"N_Q", fq.n_q}, {"N_K", fq.n_k}, {"N_V", fq.n_v},
+                 {"N_SG", n_sg}, {"HAS_BIAS", has_bias}},
+                std::nullopt, false, {});
+        }
+
+        if (fq.homogeneous) {
+            mx::array merged = apply_gguf_linear(fq.merged_w, x16, fq.merged_bias ? &(*fq.merged_bias) : nullptr);
+            return mx::split(merged, {fq.n_q, fq.n_q + fq.n_k}, -1);
+        }
+        mx::array qk = apply_gguf_linear(fq.merged_w, x16, nullptr);
+        auto parts = mx::split(qk, mx::Shape{fq.n_q}, -1);
+        mx::array q = fq.q_b ? mx::add(parts[0], *fq.q_b) : std::move(parts[0]);
+        mx::array k = fq.k_b ? mx::add(parts[1], *fq.k_b) : std::move(parts[1]);
+        mx::array v = apply_gguf_linear(*fq.v_w, x16, fq.v_b);
+        return {std::move(q), std::move(k), std::move(v)};
+    }
+
+    mx::array apply_gguf_lmhead_argmax(const NativeGgufWeight& gw,
+                                       const mx::array&        x,
+                                       const mx::array*        bias = nullptr) const {
+        const int K = gw.in_features;
+        const int N = gw.out_features;
+        mx::array x16 = (x.dtype() == mx::float16) ? x : mx::astype(x, mx::float16);
+        const bool has_bias = (bias != nullptr);
+        mx::array b_arg = has_bias
+                              ? ((bias->dtype() == mx::float16) ? *bias : mx::astype(*bias, mx::float16))
+                              : dummy_f16_;
+        const int n_sg = 4;
+        const int rows_per_tg = (N >= 16384) ? 128 : 16;
+        const int n_tg = (N + rows_per_tg - 1) / rows_per_tg;
+        auto stage1 = gguf_fmt_is_32(gw.fmt)
+            ? kernel_gguf_lmhead_argmax_32_(
+                  {x16, gw.buf0, gw.buf1, gw.buf2, b_arg},
+                  {{n_tg}, {n_tg}},
+                  {mx::float32, mx::uint32},
+                  {n_sg * 32, n_tg, 1},
+                  {n_sg * 32, 1, 1},
+                  {{"FMT", gw.fmt}, {"K", K}, {"N", N}, {"N_SG", n_sg},
+                   {"ROWS_PER_TG", rows_per_tg}, {"HAS_BIAS", has_bias}},
+                  std::nullopt, false, {})
+            : kernel_gguf_lmhead_argmax_256_(
+                  {x16, gw.buf0, gw.buf1, b_arg},
+                  {{n_tg}, {n_tg}},
+                  {mx::float32, mx::uint32},
+                  {n_sg * 32, n_tg, 1},
+                  {n_sg * 32, 1, 1},
+                  {{"FMT", gw.fmt}, {"K", K}, {"N", N}, {"N_SG", n_sg},
+                   {"ROWS_PER_TG", rows_per_tg}, {"HAS_BIAS", has_bias}},
+                  std::nullopt, false, {});
+        return kernel_argmax_final_(
+            {stage1[0], stage1[1]},
+            {{1}},
+            {mx::int32},
+            {256, 1, 1},
+            {256, 1, 1},
+            {{"N_PART", n_tg}},
+            std::nullopt, false, {})[0];
+    }
+
+    std::vector<mx::array> run_postnorm_res_prenorm(const mx::array& x,
+                                                    const mx::array& branch,
+                                                    const mx::array& w_post,
+                                                    const mx::array& w_pre,
+                                                    const mx::array& eps_a) const {
+        const int D = x.shape(-1);
+        const int n_rows = static_cast<int>(x.size() / static_cast<size_t>(D));
+        const int tg = 256;
+        mx::array br_c = (branch.dtype() == x.dtype()) ? branch : mx::astype(branch, x.dtype());
+        mx::array wp_c = (w_post.dtype() == x.dtype()) ? w_post : mx::astype(w_post, x.dtype());
+        mx::array wn_c = (w_pre.dtype()  == x.dtype()) ? w_pre  : mx::astype(w_pre,  x.dtype());
+        return kernel_postnorm_res_prenorm_(
+            {x, br_c, wp_c, wn_c, eps_a},
+            {x.shape(), x.shape()},
+            {x.dtype(), x.dtype()},
+            {tg, n_rows, 1},
+            {tg, 1, 1},
+            {{"T", x.dtype()}, {"D", D}, {"TG", tg}},
+            std::nullopt, false, {});
+    }
+
+    std::vector<mx::array> run_res_rmsnorm(const mx::array& x,
+                                           const mx::array& branch,
+                                           const mx::array& w_pre,
+                                           const mx::array& eps_a) const {
+        const int D = x.shape(-1);
+        const int n_rows = static_cast<int>(x.size() / static_cast<size_t>(D));
+        const int tg = 256;
+        mx::array br_c = (branch.dtype() == x.dtype()) ? branch : mx::astype(branch, x.dtype());
+        mx::array wn_c = (w_pre.dtype()  == x.dtype()) ? w_pre  : mx::astype(w_pre,  x.dtype());
+        return kernel_res_rmsnorm_(
+            {x, br_c, wn_c, eps_a},
+            {x.shape(), x.shape()},
+            {x.dtype(), x.dtype()},
+            {tg, n_rows, 1},
+            {tg, 1, 1},
+            {{"T", x.dtype()}, {"D", D}, {"TG", tg}},
+            std::nullopt, false, {});
+    }
+
+    std::pair<mx::array, mx::array> update_paired_kv(PairedKvBank& pb,
+                                                     int           layer_idx,
+                                                     mx::array     kv_new, // [2, n_kv, L, hd]
+                                                     int           n_tokens,
+                                                     int           n_past) {
+        const size_t l = static_cast<size_t>(pb.k_bank->spec.per_layer ? layer_idx : 0);
+        if (kv_new.dtype() != pb.dtype) kv_new = mx::astype(kv_new, pb.dtype);
+
+        if (pb.is_ring) {
+            const int rlen = std::max(1, pb.max_len);
+            if (n_tokens == 1) {
+                const int pos = n_past % rlen;
+                pb.layers[l] = mx::slice_update(pb.layers[l], kv_new,
+                                                {0, 0, pos, 0},
+                                                {2, pb.n_head_kv, pos + 1, pb.head_dim});
+            } else {
+                int written = 0;
+                while (written < n_tokens) {
+                    const int pos   = (n_past + written) % rlen;
+                    const int chunk = std::min(n_tokens - written, rlen - pos);
+                    mx::array sub   = (written == 0 && chunk == n_tokens)
+                                          ? kv_new
+                                          : mx::slice(kv_new, {0, 0, written, 0}, {2, pb.n_head_kv, written + chunk, pb.head_dim});
+                    pb.layers[l] = mx::slice_update(pb.layers[l], sub,
+                                                    {0, 0, pos, 0},
+                                                    {2, pb.n_head_kv, pos + chunk, pb.head_dim});
+                    written += chunk;
+                }
+            }
+            return {
+                mx::slice(pb.layers[l], {0, 0, 0, 0}, {1, pb.n_head_kv, rlen, pb.head_dim}),
+                mx::slice(pb.layers[l], {1, 0, 0, 0}, {2, pb.n_head_kv, rlen, pb.head_dim})
+            };
+        }
+
+        const int new_len = n_past + n_tokens;
+        if (n_past == 0) {
+            if (pb.max_len > new_len) {
+                const int target_cap = std::min(pb.max_len, std::max(pad_up(new_len, 256), 256));
+                pb.layers[l] = mx::zeros({2, pb.n_head_kv, target_cap, pb.head_dim}, pb.dtype);
+                pb.layer_capacity[l] = target_cap;
+                pb.layers[l] = mx::slice_update(pb.layers[l], kv_new,
+                                                {0, 0, 0, 0},
+                                                {2, pb.n_head_kv, new_len, pb.head_dim});
+                return {
+                    mx::slice(pb.layers[l], {0, 0, 0, 0}, {1, pb.n_head_kv, new_len, pb.head_dim}),
+                    mx::slice(pb.layers[l], {1, 0, 0, 0}, {2, pb.n_head_kv, new_len, pb.head_dim})
+                };
+            }
+            pb.layers[l]         = std::move(kv_new);
+            pb.layer_capacity[l] = new_len;
+            return {
+                mx::slice(pb.layers[l], {0, 0, 0, 0}, {1, pb.n_head_kv, new_len, pb.head_dim}),
+                mx::slice(pb.layers[l], {1, 0, 0, 0}, {2, pb.n_head_kv, new_len, pb.head_dim})
+            };
+        }
+        if (new_len > pb.layer_capacity[l]) {
+            const int target_cap = std::min(pb.max_len, pad_up(new_len, 256));
+            const int grow       = target_cap - pb.layer_capacity[l];
+            if (grow > 0) {
+                mx::array pad = mx::zeros({2, pb.n_head_kv, grow, pb.head_dim}, pb.dtype);
+                pb.layers[l]  = (pb.layer_capacity[l] > 0)
+                                    ? mx::concatenate({pb.layers[l], pad}, 2)
+                                    : pad;
+                pb.layer_capacity[l] = target_cap;
+            }
+        }
+        pb.layers[l] = mx::slice_update(pb.layers[l], kv_new,
+                                        {0, 0, n_past, 0},
+                                        {2, pb.n_head_kv, new_len, pb.head_dim});
+        return {
+            mx::slice(pb.layers[l], {0, 0, 0, 0}, {1, pb.n_head_kv, new_len, pb.head_dim}),
+            mx::slice(pb.layers[l], {1, 0, 0, 0}, {2, pb.n_head_kv, new_len, pb.head_dim})
+        };
+    }
+
+    void sync_paired_kv_to_banks() {
+        for (auto& pb : paired_kv_banks_) {
+            for (size_t l = 0; l < pb.layers.size(); ++l) {
+                const int cap = pb.layers[l].shape(2);
+                pb.k_bank->layers[l]         = mx::slice(pb.layers[l], {0, 0, 0, 0}, {1, pb.n_head_kv, cap, pb.head_dim});
+                pb.v_bank->layers[l]         = mx::slice(pb.layers[l], {1, 0, 0, 0}, {2, pb.n_head_kv, cap, pb.head_dim});
+                pb.k_bank->layer_capacity[l] = cap;
+                pb.v_bank->layer_capacity[l] = cap;
+            }
+        }
+    }
+
+    void sync_banks_to_paired_kv() {
+        std::vector<mx::array> to_eval;
+        for (auto& pb : paired_kv_banks_) {
+            for (size_t l = 0; l < pb.layers.size(); ++l) {
+                pb.layers[l] = mx::concatenate({pb.k_bank->layers[l], pb.v_bank->layers[l]}, 0);
+                pb.layer_capacity[l] = pb.layers[l].shape(2);
+                to_eval.push_back(pb.layers[l]);
+            }
+        }
+        if (!to_eval.empty()) mx::eval(to_eval);
+    }
+
     const mx::array* try_lookup_dense(const std::string& name, const ExecCtx& c) const {
         if (c.param_override) {
             auto oit = c.param_override->find(name);
@@ -6119,11 +12450,37 @@ private:
     mx::array update_cache_ring(CacheBank& bank, int layer_idx, mx::array src, int n_tokens, int n_past) {
         const size_t l = static_cast<size_t>(bank.spec.per_layer ? layer_idx : 0);
         if (src.dtype() != bank.dtype) src = mx::astype(src, bank.dtype);
+        const int rlen = std::max(1, bank.spec.length);
+        if (bank.sdpa_layout) {
+            if (src.ndim() == 3) {
+                src = (n_tokens == 1)
+                          ? mx::reshape(src, {1, bank.n_head_kv, 1, bank.head_dim})
+                          : mx::transpose(mx::reshape(src, {1, n_tokens, bank.n_head_kv, bank.head_dim}), {0, 2, 1, 3});
+            }
+            if (n_tokens == 1) {
+                const int pos = n_past % rlen;
+                bank.layers[l] = mx::slice_update(bank.layers[l], src,
+                                                  {0, 0, pos, 0},
+                                                  {1, bank.n_head_kv, pos + 1, bank.head_dim});
+                return bank.layers[l];
+            }
+            int written = 0;
+            while (written < n_tokens) {
+                const int pos   = (n_past + written) % rlen;
+                const int chunk = std::min(n_tokens - written, rlen - pos);
+                mx::array sub   = (written == 0 && chunk == n_tokens)
+                                      ? src
+                                      : mx::slice(src, {0, 0, written, 0}, {1, bank.n_head_kv, written + chunk, bank.head_dim});
+                bank.layers[l] = mx::slice_update(bank.layers[l], sub,
+                                                  {0, 0, pos, 0},
+                                                  {1, bank.n_head_kv, pos + chunk, bank.head_dim});
+                written += chunk;
+            }
+            return bank.layers[l];
+        }
         if (src.ndim() == 4) {
             src = mx::reshape(mx::transpose(src, {0, 2, 1, 3}), {1, n_tokens, bank.spec.feature_dim});
         }
-        const int rlen = std::max(1, bank.spec.length);
-        // Handle arbitrary wrap-around cleanly across ring boundary
         int written = 0;
         while (written < n_tokens) {
             const int pos   = (n_past + written) % rlen;
@@ -6165,7 +12522,9 @@ private:
         ensure_compiled_model_kernels();
 
         // Determine inference compute dtype without mutating dense_weights_ (preserves F32 for training/export)
-        if (!qweights_.empty()) {
+        if (!gguf_weights_.empty()) {
+            plan_compute_dtype_ = mx::float16;
+        } else if (!qweights_.empty()) {
             size_t bf16_q = 0, f16_q = 0;
             for (const auto& [k, qw] : qweights_) {
                 if (starts_with(k, "mtp.")) continue;
@@ -6335,6 +12694,94 @@ private:
             }
         }
 
+        // Helpers for native GGUF & epilogue fusion matchers
+        std::unordered_map<uint32_t, const mx::array*> plan_eps_cache;
+        auto get_or_make_eps_arr = [&](float eps_v) -> const mx::array* {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &eps_v, sizeof(bits));
+            auto it = plan_eps_cache.find(bits);
+            if (it != plan_eps_cache.end()) return it->second;
+            const mx::array* p = own_plan_array(mx::array({eps_v}, {1}, mx::float32));
+            plan_eps_cache.emplace(bits, p);
+            return p;
+        };
+
+        std::unordered_map<uint64_t, const mx::array*> plan_rope_inv_cache;
+        auto get_or_make_rope_inv_freq = [&](int rdim, float rbase) -> const mx::array* {
+            uint32_t bbits = 0;
+            std::memcpy(&bbits, &rbase, sizeof(bbits));
+            uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(rdim)) << 32) | bbits;
+            auto it = plan_rope_inv_cache.find(key);
+            if (it != plan_rope_inv_cache.end()) return it->second;
+            const int hr = std::max(1, rdim / 2);
+            std::vector<float> inv_h(static_cast<size_t>(hr));
+            for (int k = 0; k < hr; ++k) {
+                inv_h[static_cast<size_t>(k)] =
+                    static_cast<float>(1.0 / std::pow(static_cast<double>(rbase),
+                                                      (2.0 * static_cast<double>(k)) / static_cast<double>(rdim)));
+            }
+            const mx::array* p = own_plan_array(mx::array(inv_h.data(), {hr}, mx::float32));
+            plan_rope_inv_cache.emplace(key, p);
+            return p;
+        };
+
+        auto get_or_make_paired_kv_bank = [&](CacheBank* kb, CacheBank* vb) -> size_t {
+            for (size_t idx = 0; idx < paired_kv_banks_.size(); ++idx) {
+                if (paired_kv_banks_[idx].k_bank == kb && paired_kv_banks_[idx].v_bank == vb) {
+                    return idx;
+                }
+            }
+            PairedKvBank pb;
+            pb.k_bank    = kb;
+            pb.v_bank    = vb;
+            pb.is_ring   = (kb->spec.mode == CacheMode::Ring);
+            pb.n_head_kv = kb->n_head_kv;
+            pb.head_dim  = kb->head_dim;
+            pb.max_len   = kb->spec.length;
+            pb.dtype     = kb->dtype;
+            const size_t nl = kb->layers.size();
+            pb.layers.reserve(nl);
+            pb.layer_capacity.assign(nl, 0);
+            for (size_t l = 0; l < nl; ++l) {
+                if (l < vb->layers.size() && kb->layers[l].shape(2) == vb->layers[l].shape(2)) {
+                    mx::array joined = mx::concatenate({kb->layers[l], vb->layers[l]}, 0);
+                    to_eval.push_back(joined);
+                    pb.layer_capacity[l] = joined.shape(2);
+                    pb.layers.push_back(std::move(joined));
+                } else {
+                    const int init_len = pb.is_ring ? std::max(1, pb.max_len) : 0;
+                    mx::array arr = mx::zeros({2, pb.n_head_kv, init_len, pb.head_dim}, pb.dtype);
+                    to_eval.push_back(arr);
+                    pb.layer_capacity[l] = init_len;
+                    pb.layers.push_back(std::move(arr));
+                }
+            }
+            size_t idx = paired_kv_banks_.size();
+            paired_kv_banks_.push_back(std::move(pb));
+            return idx;
+        };
+
+        auto slot_read_after_ir = [&](size_t after_idx, const std::string& slot) -> bool {
+            if (slot.empty()) return false;
+            if (slot == "logits") return true;
+            for (size_t j = after_idx + 1; j < ops.size(); ++j) {
+                const auto& op = ops[j];
+                if (op.in0 == slot || op.in1 == slot || op.in2 == slot) return true;
+                if (op.op != OpType::RESIDUAL_ADD && op.op != OpType::HC_INJECT) {
+                    if (op.out == slot || op.out2 == slot) return false;
+                    for (const auto& eo : op.extra_outs) {
+                        if (eo == slot) return false;
+                    }
+                }
+            }
+            return false;
+        };
+
+        auto is_res_add_op = [](const OpNode& op) -> bool {
+            return op.op == OpType::RESIDUAL_ADD ||
+                   (op.op == OpType::EW_ADD && !op.in1.empty() && op.weight.empty());
+        };
+
         for (size_t i = 0; i < ops.size(); ) {
             if (compiled.prefill_last_token_slice_op >= 0 &&
                 static_cast<int>(i) == compiled.prefill_last_token_slice_op) {
@@ -6386,6 +12833,272 @@ private:
                 plan_.push_back(st);
                 i = end_i;
                 continue;
+            }
+
+            // 0a. Fused Native GGUF Gate + Up + (SwiGLU | GeGLU): 3 ops -> 1 Metal GEMV+Activation dispatch!
+            if (allow_fuse_projections && allow_fuse_epilogues &&
+                i + 2 < ops.size() &&
+                static_cast<int>(i + 1) != compiled.prefill_last_token_slice_op &&
+                static_cast<int>(i + 2) != compiled.prefill_last_token_slice_op &&
+                ops[i].op == OpType::LINEAR &&
+                ops[i + 1].op == OpType::LINEAR &&
+                (ops[i + 2].op == OpType::SWIGLU || ops[i + 2].op == OpType::GEGLU) &&
+                ops[i].in0 == ops[i + 1].in0 &&
+                ops[i].out != ops[i].in0 && ops[i + 1].out != ops[i].in0 &&
+                ops[i].out != ops[i + 1].out &&
+                ops[i].bias.empty() && ops[i + 1].bias.empty()) {
+                const NativeGgufWeight* gw0 = lookup_gguf(ops[i].weight);
+                const NativeGgufWeight* gw1 = lookup_gguf(ops[i + 1].weight);
+                if (gw0 && gw1 &&
+                    gw0->dtype == gw1->dtype &&
+                    gw0->in_features == gw1->in_features &&
+                    gw0->out_features == gw1->out_features) {
+                    const NativeGgufWeight* gate_w = nullptr;
+                    const NativeGgufWeight* up_w   = nullptr;
+                    if (ops[i + 2].in0 == ops[i].out && ops[i + 2].in1 == ops[i + 1].out) {
+                        gate_w = gw0; up_w = gw1;
+                    } else if (ops[i + 2].in0 == ops[i + 1].out && ops[i + 2].in1 == ops[i].out) {
+                        gate_w = gw1; up_w = gw0;
+                    }
+                    const bool dead0 = (ops[i + 2].out == ops[i].out) || !slot_read_after_ir(i + 2, ops[i].out);
+                    const bool dead1 = (ops[i + 2].out == ops[i + 1].out) || !slot_read_after_ir(i + 2, ops[i + 1].out);
+                    if (gate_w && up_w && dead0 && dead1) {
+                        FusedGgufGateUp fg;
+                        fg.in_slot  = get_slot_id(ops[i].in0);
+                        fg.out_slot = get_slot_id(ops[i + 2].out);
+                        fg.act_mode = (ops[i + 2].op == OpType::GEGLU) ? 1 : 0;
+                        fg.gate_w   = gate_w;
+                        fg.up_w     = up_w;
+                        CompiledStep st;
+                        st.kind        = StepKind::FusedGgufGateUp;
+                        st.orig_op_idx = i;
+                        st.layer_idx   = ops[i].layer_idx;
+                        st.fused_idx   = fused_gguf_gateups_.size();
+                        fused_gguf_gateups_.push_back(fg);
+                        plan_.push_back(st);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+
+            // 0b. Fused Native GGUF Q/K/V (homogeneous OR heterogeneous Q5_0 Q/K + Q8_0 V!): 3 ops -> 1 dispatch, zero split!
+            if (allow_fuse_projections &&
+                i + 2 < ops.size() &&
+                static_cast<int>(i + 1) != compiled.prefill_last_token_slice_op &&
+                static_cast<int>(i + 2) != compiled.prefill_last_token_slice_op &&
+                ops[i].op == OpType::LINEAR &&
+                ops[i + 1].op == OpType::LINEAR &&
+                ops[i + 2].op == OpType::LINEAR &&
+                ops[i].in0 == ops[i + 1].in0 && ops[i].in0 == ops[i + 2].in0 &&
+                ops[i].layer_idx == ops[i + 1].layer_idx && ops[i].layer_idx == ops[i + 2].layer_idx &&
+                ops[i].out != ops[i].in0 && ops[i + 1].out != ops[i].in0 && ops[i + 2].out != ops[i].in0 &&
+                ops[i].out != ops[i + 1].out && ops[i].out != ops[i + 2].out && ops[i + 1].out != ops[i + 2].out) {
+                const NativeGgufWeight* gw_q = lookup_gguf(ops[i].weight);
+                const NativeGgufWeight* gw_k = lookup_gguf(ops[i + 1].weight);
+                const NativeGgufWeight* gw_v = lookup_gguf(ops[i + 2].weight);
+                if (gw_q && gw_k && gw_v &&
+                    gw_q->in_features == gw_k->in_features &&
+                    gw_q->in_features == gw_v->in_features) {
+                    const bool is_hom = (gw_q->dtype == gw_k->dtype && gw_k->dtype == gw_v->dtype);
+                    const bool is_het = (!is_hom &&
+                                         gw_q->dtype == DType::Q5_0 &&
+                                         gw_k->dtype == DType::Q5_0 &&
+                                         gw_v->dtype == DType::Q8_0);
+                    const mx::array* qb = bind_plan_dense(ops[i].bias, true);
+                    const mx::array* kb = bind_plan_dense(ops[i + 1].bias, true);
+                    const mx::array* vb = bind_plan_dense(ops[i + 2].bias, true);
+                    const bool all_b  = (qb != nullptr && kb != nullptr && vb != nullptr);
+                    const bool none_b = (ops[i].bias.empty() && ops[i + 1].bias.empty() && ops[i + 2].bias.empty());
+                    if ((is_hom || is_het) && (all_b || none_b)) {
+                        FusedGgufQKV fq;
+                        fq.in_slot     = get_slot_id(ops[i].in0);
+                        fq.q_slot      = get_slot_id(ops[i].out);
+                        fq.k_slot      = get_slot_id(ops[i + 1].out);
+                        fq.v_slot      = get_slot_id(ops[i + 2].out);
+                        fq.n_q         = gw_q->out_features;
+                        fq.n_k         = gw_k->out_features;
+                        fq.n_v         = gw_v->out_features;
+                        fq.homogeneous = is_hom;
+                        fq.het_q50_q80 = is_het;
+                        fq.q_b         = qb;
+                        fq.k_b         = kb;
+                        fq.v_b         = vb;
+
+                        NativeGgufWeight mw;
+                        mw.dtype        = gw_q->dtype;
+                        mw.fmt          = gw_q->fmt;
+                        mw.in_features  = gw_q->in_features;
+                        if (is_hom) {
+                            mw.out_features  = gw_q->out_features + gw_k->out_features + gw_v->out_features;
+                            mw.storage_bytes = gw_q->storage_bytes + gw_k->storage_bytes + gw_v->storage_bytes;
+                            mw.buf0 = mx::concatenate({gw_q->buf0, gw_k->buf0, gw_v->buf0}, 0);
+                            to_eval.push_back(mw.buf0);
+                            if (gw_q->buf1.ndim() == 2) {
+                                mw.buf1 = mx::concatenate({gw_q->buf1, gw_k->buf1, gw_v->buf1}, 0);
+                                to_eval.push_back(mw.buf1);
+                            }
+                            if (gw_q->buf2.ndim() == 2) {
+                                mw.buf2 = mx::concatenate({gw_q->buf2, gw_k->buf2, gw_v->buf2}, 0);
+                                to_eval.push_back(mw.buf2);
+                            }
+                        } else {
+                            mw.out_features  = gw_q->out_features + gw_k->out_features;
+                            mw.storage_bytes = gw_q->storage_bytes + gw_k->storage_bytes;
+                            mw.buf0 = mx::concatenate({gw_q->buf0, gw_k->buf0}, 0);
+                            to_eval.push_back(mw.buf0);
+                            if (gw_q->buf1.ndim() == 2) {
+                                mw.buf1 = mx::concatenate({gw_q->buf1, gw_k->buf1}, 0);
+                                to_eval.push_back(mw.buf1);
+                            }
+                            if (gw_q->buf2.ndim() == 2) {
+                                mw.buf2 = mx::concatenate({gw_q->buf2, gw_k->buf2}, 0);
+                                to_eval.push_back(mw.buf2);
+                            }
+                            fq.v_w = gw_v;
+                        }
+                        fq.merged_w = std::move(mw);
+                        if (all_b) {
+                            mx::array q16 = (qb->dtype() == mx::float16) ? *qb : mx::astype(*qb, mx::float16);
+                            mx::array k16 = (kb->dtype() == mx::float16) ? *kb : mx::astype(*kb, mx::float16);
+                            mx::array v16 = (vb->dtype() == mx::float16) ? *vb : mx::astype(*vb, mx::float16);
+                            mx::array mb  = mx::concatenate({q16, k16, v16}, 0);
+                            to_eval.push_back(mb);
+                            fq.merged_bias = std::move(mb);
+                        }
+                        CompiledStep st;
+                        st.kind        = StepKind::FusedGgufQKV;
+                        st.orig_op_idx = i;
+                        st.layer_idx   = ops[i].layer_idx;
+                        st.fused_idx   = fused_gguf_qkvs_.size();
+                        fused_gguf_qkvs_.push_back(std::move(fq));
+                        plan_.push_back(st);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+
+            // 0c. Fused Q/K RMSNorm + RoPE + Paired O(1) KV Cache Update (6 ops for Gemma-3/Qwen3; 4 ops for Qwen2/Llama)
+            if (allow_fuse_epilogues) {
+                auto try_fuse_qk_rope_kv = [&](bool with_qk_norm) -> bool {
+                    const size_t span = with_qk_norm ? 6u : 4u;
+                    if (i + span > ops.size()) return false;
+                    for (size_t k = 1; k < span; ++k) {
+                        if (static_cast<int>(i + k) == compiled.prefill_last_token_slice_op) return false;
+                    }
+                    const size_t rq_i = with_qk_norm ? (i + 2u) : i;
+                    const size_t rk_i = with_qk_norm ? (i + 3u) : (i + 1u);
+                    const size_t ck_i = with_qk_norm ? (i + 4u) : (i + 2u);
+                    const size_t cv_i = with_qk_norm ? (i + 5u) : (i + 3u);
+
+                    const OpNode& op_rq = ops[rq_i];
+                    const OpNode& op_rk = ops[rk_i];
+                    const OpNode& op_ck = ops[ck_i];
+                    const OpNode& op_cv = ops[cv_i];
+                    if (op_rq.op != OpType::ROPE_NEOX || op_rk.op != OpType::ROPE_NEOX) return false;
+                    if (op_rq.attr.rope_2d || op_rk.attr.rope_2d) return false;
+                    if (!op_rq.weight.empty() || !op_rk.weight.empty()) return false;
+                    if (op_rq.attr.rope_interleaved != op_rk.attr.rope_interleaved) return false;
+                    if (std::fabs(op_rq.attr.rope_rotary - op_rk.attr.rope_rotary) > 1e-6f) return false;
+                    if ((op_ck.op != OpType::CACHE_RING && op_ck.op != OpType::CACHE_APPEND) ||
+                        op_cv.op != op_ck.op || op_ck.layer_idx != op_cv.layer_idx) {
+                        return false;
+                    }
+                    if (op_ck.in0 != op_rk.out) return false;
+                    if (op_ck.out != op_rk.out && slot_read_after_ir(cv_i, op_rk.out)) return false;
+
+                    const OpShapeInfo& shq = compiled.op_shapes[rq_i];
+                    const OpShapeInfo& shk = compiled.op_shapes[rk_i];
+                    const int hd_q = (shq.head_dim > 0) ? shq.head_dim : cached_head_dim_;
+                    const int hd_k = (shk.head_dim > 0) ? shk.head_dim : cached_head_dim_;
+                    if (hd_q != hd_k || (hd_q != 64 && hd_q != 128 && hd_q != 256)) return false;
+                    const int nh  = (shq.n_head > 0) ? shq.n_head : cached_n_head_;
+                    const int nkv = (shk.n_head > 0) ? shk.n_head : cached_n_head_kv_;
+                    if (nh <= 0 || nkv <= 0) return false;
+                    const float rb_q = (shq.rope_base > 0.0f) ? shq.rope_base : cached_rope_base_;
+                    const float rb_k = (shk.rope_base > 0.0f) ? shk.rope_base : cached_rope_base_;
+                    if (std::fabs(rb_q - rb_k) > 1e-3f) return false;
+
+                    auto kit = cache_banks_.find(op_ck.weight);
+                    auto vit = cache_banks_.find(op_cv.weight);
+                    if (kit == cache_banks_.end() || vit == cache_banks_.end()) return false;
+                    CacheBank* kb = &kit->second;
+                    CacheBank* vb = &vit->second;
+                    if (!kb->sdpa_layout || !vb->sdpa_layout ||
+                        kb->n_head_kv != nkv || vb->n_head_kv != nkv ||
+                        kb->head_dim != hd_q || vb->head_dim != hd_q ||
+                        kb->dtype != vb->dtype ||
+                        kb->spec.length != vb->spec.length ||
+                        kb->spec.per_layer != vb->spec.per_layer) {
+                        return false;
+                    }
+
+                    std::string q_in_name = op_rq.in0;
+                    std::string k_in_name = op_rk.in0;
+                    const mx::array* qw_n = nullptr;
+                    const mx::array* kw_n = nullptr;
+                    float qk_eps = cached_rms_eps_;
+                    if (with_qk_norm) {
+                        const OpNode& nq = ops[i];
+                        const OpNode& nk = ops[i + 1u];
+                        if (nq.op != OpType::RMS_NORM || nk.op != OpType::RMS_NORM) return false;
+                        if (nq.weight.empty() || nk.weight.empty()) return false;
+                        if (nq.out != op_rq.in0 || nk.out != op_rk.in0) return false;
+                        if (nq.out != op_rq.out && slot_read_after_ir(cv_i, nq.out)) return false;
+                        if (nk.out != op_ck.out && slot_read_after_ir(cv_i, nk.out)) return false;
+                        const float eq = (compiled.op_shapes[i].eps > 0.0f) ? compiled.op_shapes[i].eps : cached_rms_eps_;
+                        const float ek = (compiled.op_shapes[i + 1u].eps > 0.0f) ? compiled.op_shapes[i + 1u].eps : cached_rms_eps_;
+                        if (std::fabs(eq - ek) > 1e-12f) return false;
+                        qw_n = bind_plan_rmsnorm_weight(nq.weight, nq.attr.add_one_weight);
+                        kw_n = bind_plan_rmsnorm_weight(nk.weight, nk.attr.add_one_weight);
+                        if (!qw_n || !kw_n || qw_n->shape(0) != hd_q || kw_n->shape(0) != hd_q) return false;
+                        q_in_name = nq.in0;
+                        k_in_name = nk.in0;
+                        qk_eps    = eq;
+                    }
+
+                    const int rdim = std::max(2, static_cast<int>(std::lround(static_cast<float>(hd_q) * op_rq.attr.rope_rotary)));
+                    if (rdim > hd_q || (rdim % 2) != 0) return false;
+
+                    FusedQKNormRopeKV fr;
+                    fr.q_in_slot       = get_slot_id(q_in_name);
+                    fr.k_in_slot       = get_slot_id(k_in_name);
+                    fr.v_in_slot       = get_slot_id(op_cv.in0);
+                    fr.q_out_slot      = get_slot_id(op_rq.out);
+                    fr.k_out_slot      = get_slot_id(op_ck.out);
+                    fr.v_out_slot      = get_slot_id(op_cv.out);
+                    fr.layer_idx       = op_ck.layer_idx;
+                    fr.n_head          = nh;
+                    fr.n_head_kv       = nkv;
+                    fr.head_dim        = hd_q;
+                    fr.rope_dim        = rdim;
+                    fr.has_qk_norm     = with_qk_norm;
+                    fr.interleaved     = op_rq.attr.rope_interleaved;
+                    fr.rope_base       = rb_q;
+                    fr.eps             = qk_eps;
+                    fr.q_norm_w        = qw_n;
+                    fr.k_norm_w        = kw_n;
+                    fr.inv_freq        = get_or_make_rope_inv_freq(rdim, rb_q);
+                    fr.eps_arr         = get_or_make_eps_arr(qk_eps);
+                    fr.k_bank          = kb;
+                    fr.v_bank          = vb;
+                    fr.paired_bank_idx = get_or_make_paired_kv_bank(kb, vb);
+                    fr.use_paired      = true;
+
+                    CompiledStep st;
+                    st.kind        = StepKind::FusedQKNormRopeKV;
+                    st.orig_op_idx = i;
+                    st.layer_idx   = op_ck.layer_idx;
+                    st.fused_idx   = fused_qk_norm_rope_kvs_.size();
+                    fused_qk_norm_rope_kvs_.push_back(fr);
+                    plan_.push_back(st);
+                    i += span;
+                    return true;
+                };
+                if (try_fuse_qk_rope_kv(true) || try_fuse_qk_rope_kv(false)) {
+                    continue;
+                }
             }
 
             // 1. 尝试融合共享输入的连续量化或密集 Linear（如 Q/K/V 与 Gate/Up）
@@ -6537,9 +13250,58 @@ private:
                 }
             }
 
-            // 2. 尝试融合 RESIDUAL_ADD(x, src) -> x + RMS_NORM(x, w) -> xb（量化与密集模型通用，支持 add_one_weight 预计算 1+w）
+            // 2a. Fused Gemma-3 Sandwich Norm: RMS_NORM(branch, w_post) -> ADD(x) -> RMS_NORM(x, w_pre) (3 ops -> 1 Metal kernel!)
             if (allow_fuse_epilogues &&
-                ops[i].op == OpType::RESIDUAL_ADD &&
+                i + 2 < ops.size() &&
+                static_cast<int>(i + 1) != compiled.prefill_last_token_slice_op &&
+                static_cast<int>(i + 2) != compiled.prefill_last_token_slice_op &&
+                ops[i].op == OpType::RMS_NORM &&
+                ops[i].attr.head_dim == 0 && !ops[i].weight.empty() &&
+                is_res_add_op(ops[i + 1]) &&
+                ops[i + 2].op == OpType::RMS_NORM &&
+                ops[i + 2].attr.head_dim == 0 && !ops[i + 2].weight.empty() &&
+                ops[i + 2].in0 == ops[i + 1].out) {
+                const std::string& post_out = ops[i].out;
+                std::string x_in_name;
+                if (ops[i + 1].in0 == post_out)      x_in_name = ops[i + 1].in1;
+                else if (ops[i + 1].in1 == post_out) x_in_name = ops[i + 1].in0;
+                const bool post_dead = (ops[i + 1].out == post_out) || !slot_read_after_ir(i + 1, post_out);
+                const float eps0 = (i < compiled.op_shapes.size() && compiled.op_shapes[i].eps > 0.0f)
+                                       ? compiled.op_shapes[i].eps
+                                       : ((ops[i].attr.eps > 0.0f) ? ops[i].attr.eps : cached_rms_eps_);
+                const float eps2 = (i + 2 < compiled.op_shapes.size() && compiled.op_shapes[i + 2].eps > 0.0f)
+                                       ? compiled.op_shapes[i + 2].eps
+                                       : ((ops[i + 2].attr.eps > 0.0f) ? ops[i + 2].attr.eps : cached_rms_eps_);
+                if (!x_in_name.empty() && post_dead && std::fabs(eps0 - eps2) <= 1e-12f) {
+                    const mx::array* w_post = bind_plan_rmsnorm_weight(ops[i].weight, ops[i].attr.add_one_weight);
+                    const mx::array* w_pre  = bind_plan_rmsnorm_weight(ops[i + 2].weight, ops[i + 2].attr.add_one_weight);
+                    if (w_post && w_pre && w_post->ndim() == 1 && w_pre->ndim() == 1 &&
+                        w_post->shape(0) == w_pre->shape(0) && w_post->shape(0) <= 8192) {
+                        FusedPostNormResPreNorm fp;
+                        fp.x_in_slot  = get_slot_id(x_in_name);
+                        fp.br_in_slot = get_slot_id(ops[i].in0);
+                        fp.x_out_slot = get_slot_id(ops[i + 1].out);
+                        fp.h_out_slot = get_slot_id(ops[i + 2].out);
+                        fp.eps        = eps0;
+                        fp.w_post     = w_post;
+                        fp.w_pre      = w_pre;
+                        fp.eps_arr    = get_or_make_eps_arr(eps0);
+                        CompiledStep st;
+                        st.kind        = StepKind::FusedPostNormResPreNorm;
+                        st.orig_op_idx = i;
+                        st.layer_idx   = ops[i].layer_idx;
+                        st.fused_idx   = fused_postnorm_res_prenorms_.size();
+                        fused_postnorm_res_prenorms_.push_back(fp);
+                        plan_.push_back(st);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+
+            // 2. 尝试融合 (RESIDUAL_ADD | EW_ADD)(x, src) -> x + RMS_NORM(x, w) -> xb（量化与密集模型通用，支持 add_one_weight 预计算 1+w）
+            if (allow_fuse_epilogues &&
+                is_res_add_op(ops[i]) &&
                 i + 1 < ops.size() &&
                 ops[i + 1].op == OpType::RMS_NORM &&
                 ops[i + 1].attr.head_dim == 0 &&
@@ -6563,6 +13325,7 @@ private:
                         st.out         = get_slot_id(ops[i].out);
                         st.out2        = get_slot_id(ops[i + 1].out);
                         st.dw          = nw;
+                        st.dbias       = get_or_make_eps_arr(norm_eps);
                         plan_.push_back(st);
                         i += 2;
                         continue;
@@ -6775,8 +13538,9 @@ private:
                     } else if (node.op == OpType::ROPE_NEOX) {
                         st.dw = try_lookup_dense_raw(node.weight);
                     } else {
-                        st.qw = lookup_quant(node.weight);
-                        if (!st.qw) st.dw = bind_plan_dense(node.weight, true);
+                        st.gw = lookup_gguf(node.weight);
+                        if (!st.gw) st.qw = lookup_quant(node.weight);
+                        if (!st.gw && !st.qw) st.dw = bind_plan_dense(node.weight, true);
                     }
                 }
                 if (!node.bias.empty()) {
@@ -6834,6 +13598,7 @@ private:
         // 后处理 Pass 3: 记录 Embed / Final HC / LM Head 索引并构建 Qwen4 MTP 1-Layer 投机草案头
         embed_step_idx_      = -1;
         lm_head_step_idx_    = -1;
+        lm_head_has_softcap_ = false;
         final_hc_step_idx_   = -1;
         final_hyper_slot_id_ = -1;
         for (size_t k = 0; k < plan_.size(); ++k) {
@@ -6842,6 +13607,15 @@ private:
             }
             if (plan_[k].kind == StepKind::Op && plan_[k].op == OpType::LINEAR && plan_[k].out == logits_slot_id_) {
                 lm_head_step_idx_ = static_cast<int>(k);
+            }
+        }
+        if (lm_head_step_idx_ < 0 && plan_.size() >= 2) {
+            const CompiledStep& last = plan_.back();
+            const CompiledStep& prev = plan_[plan_.size() - 2];
+            if (last.kind == StepKind::Op && last.op == OpType::LOGIT_SOFTCAP && last.out == logits_slot_id_ &&
+                prev.kind == StepKind::Op && prev.op == OpType::LINEAR && prev.out == last.in0) {
+                lm_head_step_idx_    = static_cast<int>(plan_.size() - 2);
+                lm_head_has_softcap_ = true;
             }
         }
         if (lm_head_step_idx_ > 0) {
@@ -6994,6 +13768,9 @@ private:
 
         num_slots_ = slot_ids_.size();
         if (!to_eval.empty()) mx::eval(to_eval);
+#if LLMOO_MLX_DIRECT_METAL
+        build_fast_decode_plan(compiled);
+#endif
     }
 
     struct HcInjectFuseTarget {
@@ -7782,6 +14559,7 @@ private:
         const int   head_dim      = cached_head_dim_;
         const float attn_scale    = 1.0f / std::sqrt(static_cast<float>(head_dim));
         const int   total_end_all = n_past + n_tokens;
+        std::optional<mx::array> pos_arr_gpu;
 
         for (size_t sidx = start_sidx; sidx < end_sidx; ++sidx) {
             if (can_slice_tail && static_cast<int>(sidx) == plan_slice_step_idx_) {
@@ -7833,14 +14611,79 @@ private:
                 continue;
             }
 
+            if (st.kind == StepKind::FusedGgufGateUp) {
+                const auto& fg = fused_gguf_gateups_[st.fused_idx];
+                slots[static_cast<size_t>(fg.out_slot)] =
+                    apply_gguf_gateup(fg, *slots[static_cast<size_t>(fg.in_slot)]);
+                continue;
+            }
+
+            if (st.kind == StepKind::FusedGgufQKV) {
+                const auto& fq = fused_gguf_qkvs_[st.fused_idx];
+                auto outs = apply_gguf_qkv(fq, *slots[static_cast<size_t>(fq.in_slot)]);
+                slots[static_cast<size_t>(fq.q_slot)] = std::move(outs[0]);
+                slots[static_cast<size_t>(fq.k_slot)] = std::move(outs[1]);
+                slots[static_cast<size_t>(fq.v_slot)] = std::move(outs[2]);
+                continue;
+            }
+
+            if (st.kind == StepKind::FusedQKNormRopeKV) {
+                const auto& fr = fused_qk_norm_rope_kvs_[st.fused_idx];
+                if (!pos_arr_gpu.has_value()) {
+                    pos_arr_gpu.emplace(mx::array(&n_past, {1}, mx::int32));
+                }
+                const mx::array& q_raw = *slots[static_cast<size_t>(fr.q_in_slot)];
+                const mx::array& k_raw = *slots[static_cast<size_t>(fr.k_in_slot)];
+                const mx::array& v_raw = *slots[static_cast<size_t>(fr.v_in_slot)];
+                mx::array k_in = (k_raw.dtype() == q_raw.dtype()) ? k_raw : mx::astype(k_raw, q_raw.dtype());
+                mx::array v_in = (v_raw.dtype() == q_raw.dtype()) ? v_raw : mx::astype(v_raw, q_raw.dtype());
+                auto& pb = paired_kv_banks_[fr.paired_bank_idx];
+                const mx::array& qw_arg = fr.has_qk_norm ? *fr.q_norm_w : dummy_f16_;
+                const mx::array& kw_arg = fr.has_qk_norm ? *fr.k_norm_w : dummy_f16_;
+                auto res = kernel_qk_norm_rope_kv_(
+                    {q_raw, k_in, v_in, qw_arg, kw_arg, *fr.eps_arr, *fr.inv_freq, *pos_arr_gpu},
+                    {{1, fr.n_head, n_tokens, fr.head_dim}, {2, fr.n_head_kv, n_tokens, fr.head_dim}},
+                    {q_raw.dtype(), pb.dtype},
+                    {fr.head_dim, fr.n_head + 2 * fr.n_head_kv, n_tokens},
+                    {fr.head_dim, 1, 1},
+                    {{"T", q_raw.dtype()}, {"KV_T", pb.dtype},
+                     {"N_HEAD", fr.n_head}, {"N_KV", fr.n_head_kv},
+                     {"HDIM", fr.head_dim}, {"ROPE_DIM", fr.rope_dim},
+                     {"L_TOK", n_tokens}, {"HAS_QK_NORM", fr.has_qk_norm},
+                     {"INTERLEAVED", fr.interleaved}},
+                    std::nullopt, false, {});
+                auto [k_all, v_all] = update_paired_kv(pb, fr.layer_idx, std::move(res[1]), n_tokens, n_past);
+                slots[static_cast<size_t>(fr.q_out_slot)] = std::move(res[0]);
+                slots[static_cast<size_t>(fr.k_out_slot)] = std::move(k_all);
+                slots[static_cast<size_t>(fr.v_out_slot)] = std::move(v_all);
+                continue;
+            }
+
+            if (st.kind == StepKind::FusedPostNormResPreNorm) {
+                const auto& fp = fused_postnorm_res_prenorms_[st.fused_idx];
+                auto res = run_postnorm_res_prenorm(
+                    *slots[static_cast<size_t>(fp.x_in_slot)],
+                    *slots[static_cast<size_t>(fp.br_in_slot)],
+                    *fp.w_post,
+                    *fp.w_pre,
+                    *fp.eps_arr);
+                slots[static_cast<size_t>(fp.x_out_slot)] = std::move(res[0]);
+                slots[static_cast<size_t>(fp.h_out_slot)] = std::move(res[1]);
+                continue;
+            }
+
             if (st.kind == StepKind::FusedResidualRmsNorm) {
-                auto res = compiled_add_rmsnorm_({
-                    *slots[static_cast<size_t>(st.in0)],
-                    *slots[static_cast<size_t>(st.in1)],
-                    *st.dw
-                });
-                slots[static_cast<size_t>(st.out)]  = std::move(res[0]);
-                slots[static_cast<size_t>(st.out2)] = std::move(res[1]);
+                const mx::array& x0 = *slots[static_cast<size_t>(st.in0)];
+                const mx::array& x1 = *slots[static_cast<size_t>(st.in1)];
+                if (st.dbias && x0.dtype() != mx::float32 && x0.shape(-1) <= 8192) {
+                    auto res = run_res_rmsnorm(x0, x1, *st.dw, *st.dbias);
+                    slots[static_cast<size_t>(st.out)]  = std::move(res[0]);
+                    slots[static_cast<size_t>(st.out2)] = std::move(res[1]);
+                } else {
+                    auto res = compiled_add_rmsnorm_({x0, x1, *st.dw});
+                    slots[static_cast<size_t>(st.out)]  = std::move(res[0]);
+                    slots[static_cast<size_t>(st.out2)] = std::move(res[1]);
+                }
                 continue;
             }
 
@@ -7906,7 +14749,9 @@ private:
             switch (st.op) {
                 case OpType::EMBEDDING: {
                     const mx::array& ids = *slots[static_cast<size_t>(st.in0)];
-                    if (st.qw) {
+                    if (st.gw) {
+                        slots[static_cast<size_t>(st.out)] = mx::expand_dims(apply_gguf_embed(*st.gw, ids), 0);
+                    } else if (st.qw) {
                         mx::array emb = mx::dequantize(mx::take(st.qw->w, ids, 0),
                                                        mx::take(st.qw->scales, ids, 0),
                                                        mx::take(st.qw->biases, ids, 0),
@@ -7936,11 +14781,13 @@ private:
                 }
                 case OpType::LINEAR: {
                     const mx::array& x = *slots[static_cast<size_t>(st.in0)];
-                    mx::array out = st.qw
-                        ? mx::quantized_matmul(x, st.qw->w, st.qw->scales, st.qw->biases,
-                                               true, st.qw->group_size, st.qw->bits, st.qw->mode)
-                        : mx::matmul(x, mx::transpose(*st.dw));
-                    if (st.dbias) out = mx::add(out, *st.dbias);
+                    mx::array out = st.gw
+                        ? apply_gguf_linear(*st.gw, x, st.dbias)
+                        : (st.qw
+                               ? mx::quantized_matmul(x, st.qw->w, st.qw->scales, st.qw->biases,
+                                                      true, st.qw->group_size, st.qw->bits, st.qw->mode)
+                               : mx::matmul(x, mx::transpose(*st.dw)));
+                    if (!st.gw && st.dbias) out = mx::add(out, *st.dbias);
                     slots[static_cast<size_t>(st.out)] = std::move(out);
                     break;
                 }
@@ -8011,6 +14858,13 @@ private:
                         mx::array attn = mx::fast::scaled_dot_product_attention(q4, k_use, v_use, sc, -1, "");
                         slots[static_cast<size_t>(st.out)] =
                             mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {1, 1, out_d});
+                    } else if (rlen > 0 && cap <= 0.0f && n_tokens > 1 &&
+                               (total_end_all - n_tokens) == 0 && n_tokens <= rlen && k4.shape(2) >= n_tokens) {
+                        mx::array k_use = mx::slice(k4, {0, 0, 0, 0}, {1, n_kv, n_tokens, hd});
+                        mx::array v_use = mx::slice(v4, {0, 0, 0, 0}, {1, n_kv, n_tokens, hd});
+                        mx::array attn  = mx::fast::scaled_dot_product_attention(q4, k_use, v_use, sc, -1, "causal");
+                        slots[static_cast<size_t>(st.out)] =
+                            mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {1, n_tokens, out_d});
                     } else if (rlen > 0 || cap > 0.0f) {
                         mx::array k_use = k4;
                         mx::array v_use = v4;
@@ -8092,13 +14946,10 @@ private:
                     break;
                 }
                 case OpType::GEGLU: {
-                    const mx::array& g = *slots[static_cast<size_t>(st.in0)];
-                    const mx::array& u = *slots[static_cast<size_t>(st.in1)];
-                    mx::array half = mx::array(0.5f, g.dtype());
-                    mx::array inv_sqrt2 = mx::array(0.70710678f, g.dtype());
-                    mx::array ge = mx::multiply(mx::multiply(half, g),
-                                                mx::add(mx::array(1.0f, g.dtype()), mx::erf(mx::multiply(g, inv_sqrt2))));
-                    slots[static_cast<size_t>(st.out)] = mx::multiply(ge, u);
+                    slots[static_cast<size_t>(st.out)] = compiled_geglu_({
+                        *slots[static_cast<size_t>(st.in0)],
+                        *slots[static_cast<size_t>(st.in1)]
+                    })[0];
                     break;
                 }
                 case OpType::LAYER_NORM: {
@@ -8450,6 +15301,9 @@ private:
 
     mx::array apply_target_embed(const mx::array& ids_1d) {
         const CompiledStep& st = plan_[static_cast<size_t>(embed_step_idx_)];
+        if (st.gw) {
+            return mx::expand_dims(apply_gguf_embed(*st.gw, ids_1d), 0);
+        }
         if (st.qw) {
             mx::array emb = mx::dequantize(mx::take(st.qw->w, ids_1d, 0),
                                            mx::take(st.qw->scales, ids_1d, 0),
@@ -8462,11 +15316,13 @@ private:
 
     mx::array apply_target_lm_head(const mx::array& hidden_3d) {
         const CompiledStep& st = plan_[static_cast<size_t>(lm_head_step_idx_)];
-        mx::array out = st.qw
-            ? mx::quantized_matmul(hidden_3d, st.qw->w, st.qw->scales, st.qw->biases,
-                                   true, st.qw->group_size, st.qw->bits, st.qw->mode)
-            : mx::matmul(hidden_3d, mx::transpose(*st.dw));
-        if (st.dbias) out = mx::add(out, *st.dbias);
+        mx::array out = st.gw
+            ? apply_gguf_linear(*st.gw, hidden_3d, st.dbias)
+            : (st.qw
+                   ? mx::quantized_matmul(hidden_3d, st.qw->w, st.qw->scales, st.qw->biases,
+                                          true, st.qw->group_size, st.qw->bits, st.qw->mode)
+                   : mx::matmul(hidden_3d, mx::transpose(*st.dw)));
+        if (!st.gw && st.dbias) out = mx::add(out, *st.dbias);
         return out;
     }
 
@@ -8842,6 +15698,12 @@ private:
                            int                         n_past) {
         if (!plan_built_) build_exec_plan(compiled);
 
+#if LLMOO_MLX_DIRECT_METAL
+        if (token_ids.shape(0) == 1 && fd_state_) {
+            return run_fast_decode(token_ids, n_past, /*greedy=*/false);
+        }
+#endif
+
         int n_tokens = token_ids.shape(0);
         std::vector<std::optional<mx::array>> slots(num_slots_);
         slots[static_cast<size_t>(tokens_slot_id_)] = token_ids;
@@ -8861,6 +15723,35 @@ private:
                                    const mx::array&            token_ids,
                                    const std::vector<int32_t>* host_tokens,
                                    int                         n_past) {
+        if (!plan_built_) build_exec_plan(compiled);
+
+#if LLMOO_MLX_DIRECT_METAL
+        if (token_ids.shape(0) == 1 && fd_state_) {
+            return run_fast_decode(token_ids, n_past, /*greedy=*/true);
+        }
+#endif
+
+        // Fused LMHead + Partial Argmax fast-path: skips materializing 262,144-element logits + extra argmax pass!
+        // Note: LOGIT_SOFTCAP (cap * tanh(x / cap)) is strictly monotonically increasing, so argmax is invariant!
+        if (lm_head_step_idx_ >= 0) {
+            const size_t lm_idx = static_cast<size_t>(lm_head_step_idx_);
+            const CompiledStep& lm_st = plan_[lm_idx];
+            if (lm_st.kind == StepKind::Op && lm_st.gw != nullptr &&
+                (lm_idx + 1 == plan_.size() || (lm_head_has_softcap_ && lm_idx + 2 == plan_.size()))) {
+                int n_tokens = token_ids.shape(0);
+                std::vector<std::optional<mx::array>> slots(num_slots_);
+                slots[static_cast<size_t>(tokens_slot_id_)] = token_ids;
+                const bool can_slice_tail = (n_tokens > 1 && plan_slice_step_idx_ >= 0);
+                run_llm_plan_range(compiled, slots, 0, lm_idx, host_tokens, n_past, n_tokens, can_slice_tail);
+                mx::array h = *slots[static_cast<size_t>(lm_st.in0)];
+                if (h.ndim() == 3 && h.shape(1) > 1) {
+                    const int last = h.shape(1) - 1;
+                    h = mx::slice(h, {0, last, 0}, {1, last + 1, h.shape(2)});
+                }
+                return apply_gguf_lmhead_argmax(*lm_st.gw, h, lm_st.dbias);
+            }
+        }
+
         mx::array logits = run_llm_plan(compiled, token_ids, host_tokens, n_past);
         return mx::reshape(mx::astype(mx::argmax(mx::reshape(logits, {-1}), -1), mx::int32), {1});
     }
@@ -9010,8 +15901,9 @@ private:
             const OpShapeInfo& sh   = compiled.op_shapes[oi];
 
             if (node.op == OpType::EMBEDDING) {
-                const QuantWeight* qw = lookup_quant(node.weight);
-                if (qw) {
+                if (const NativeGgufWeight* gw = lookup_gguf(node.weight)) {
+                    ectx.slots.insert_or_assign(node.out, apply_gguf_embed(*gw, tok_ids));
+                } else if (const QuantWeight* qw = lookup_quant(node.weight)) {
                     mx::array emb = mx::dequantize(mx::take(qw->w, tok_ids, 0),
                                                    mx::take(qw->scales, tok_ids, 0),
                                                    mx::take(qw->biases, tok_ids, 0),
@@ -9292,10 +16184,609 @@ private:
         return ectx.slots.at("logits");
     }
 
+    void ensure_paired_kv_capacity(int needed_len) {
+        if (paired_kv_banks_.empty()) return;
+        std::vector<mx::array> to_eval;
+        for (auto& pb : paired_kv_banks_) {
+            const size_t nl = pb.layers.size();
+            if (pb.is_ring) {
+                const int rlen = std::max(1, pb.max_len);
+                for (size_t l = 0; l < nl; ++l) {
+                    if (pb.layer_capacity[l] < rlen || pb.layers[l].shape(2) < rlen) {
+                        pb.layers[l] = mx::zeros({2, pb.n_head_kv, rlen, pb.head_dim}, pb.dtype);
+                        pb.layer_capacity[l] = rlen;
+                        to_eval.push_back(pb.layers[l]);
+                    }
+                }
+            } else {
+                for (size_t l = 0; l < nl; ++l) {
+                    if (pb.layer_capacity[l] < needed_len) {
+                        const int target_cap = std::max(pad_up(needed_len, 256), 256);
+                        const int grow       = target_cap - pb.layer_capacity[l];
+                        mx::array pad        = mx::zeros({2, pb.n_head_kv, grow, pb.head_dim}, pb.dtype);
+                        pb.layers[l] = (pb.layer_capacity[l] > 0)
+                                           ? mx::concatenate({pb.layers[l], pad}, 2)
+                                           : std::move(pad);
+                        pb.layer_capacity[l] = target_cap;
+                        to_eval.push_back(pb.layers[l]);
+                    }
+                }
+            }
+        }
+        if (!to_eval.empty()) mx::eval(to_eval);
+    }
+
+#if LLMOO_MLX_DIRECT_METAL
+    void build_fast_decode_plan(const CompiledIR& compiled) {
+        fd_state_.reset();
+        if (plan_compute_dtype_ != mx::float16 || gguf_weights_.empty() ||
+            !ple_tables_.empty() || mtp_.ready ||
+            logits_slot_id_ < 0 || lm_head_step_idx_ < 0) {
+            return;
+        }
+        if (std::getenv("LLMOO_DISABLE_FAST_DECODE") != nullptr) return;
+
+        auto state = std::make_shared<FdGraphState>();
+        state->dummy_f16      = &dummy_f16_;
+        state->logits_slot_id = logits_slot_id_;
+
+        std::vector<int> slot_dims(num_slots_, 0);
+        int max_lm_n = 0;
+        const int head_dim_def = cached_head_dim_;
+        const float attn_scale_def = 1.0f / std::sqrt(static_cast<float>(std::max(1, head_dim_def)));
+
+        size_t sidx = 0;
+        while (sidx < plan_.size()) {
+            const CompiledStep& st = plan_[sidx];
+
+            // 1. EMBEDDING (+ optional SCALE + optional first RMS_NORM)
+            if (st.kind == StepKind::Op && st.op == OpType::EMBEDDING && st.in0 == tokens_slot_id_) {
+                FdCompiledOp fop;
+                fop.kind  = FdOpKind::EmbedScaleNorm;
+                fop.out0  = st.out;
+                fop.scale = 1.0f;
+                if (st.gw) {
+                    fop.fmt = static_cast<uint32_t>(st.gw->fmt);
+                    fop.K   = static_cast<uint32_t>(st.gw->in_features);
+                    fop.w0  = &st.gw->buf0;
+                    fop.w1  = (st.gw->buf1.ndim() > 0) ? &st.gw->buf1 : nullptr;
+                    fop.w2  = (st.gw->buf2.ndim() > 0) ? &st.gw->buf2 : nullptr;
+                } else if (st.dw && st.dw->dtype() == mx::float16 && st.dw->ndim() == 2) {
+                    fop.fmt = 99u;
+                    fop.K   = static_cast<uint32_t>(st.dw->shape(1));
+                    fop.w0  = st.dw;
+                } else {
+                    return;
+                }
+                slot_dims[static_cast<size_t>(fop.out0)] = static_cast<int>(fop.K);
+                ++sidx;
+
+                if (sidx < plan_.size() && plan_[sidx].kind == StepKind::Op &&
+                    plan_[sidx].op == OpType::SCALE && plan_[sidx].in0 == fop.out0 &&
+                    plan_[sidx].dw == nullptr) {
+                    const OpNode& sc_nd = compiled.ir.ops[plan_[sidx].orig_op_idx];
+                    fop.scale *= sc_nd.attr.scale;
+                    fop.out0 = plan_[sidx].out;
+                    slot_dims[static_cast<size_t>(fop.out0)] = static_cast<int>(fop.K);
+                    ++sidx;
+                }
+                if (sidx < plan_.size() && plan_[sidx].kind == StepKind::Op &&
+                    plan_[sidx].op == OpType::RMS_NORM && plan_[sidx].in0 == fop.out0 &&
+                    plan_[sidx].dw != nullptr && plan_[sidx].dw->dtype() == mx::float16 &&
+                    compiled.ir.ops[plan_[sidx].orig_op_idx].attr.head_dim == 0) {
+                    const OpShapeInfo& sh = compiled.op_shapes[plan_[sidx].orig_op_idx];
+                    fop.w3   = plan_[sidx].dw;
+                    fop.out1 = plan_[sidx].out;
+                    fop.eps  = (sh.eps > 0.0f) ? sh.eps : cached_rms_eps_;
+                    slot_dims[static_cast<size_t>(fop.out1)] = static_cast<int>(fop.K);
+                    ++sidx;
+                }
+                state->ops.push_back(fop);
+                continue;
+            }
+
+            // 2. Standalone RMS_NORM
+            if (st.kind == StepKind::Op && st.op == OpType::RMS_NORM &&
+                st.dw != nullptr && st.dw->dtype() == mx::float16 &&
+                compiled.ir.ops[st.orig_op_idx].attr.head_dim == 0) {
+                const OpShapeInfo& sh = compiled.op_shapes[st.orig_op_idx];
+                FdCompiledOp fop;
+                fop.kind = FdOpKind::RmsNorm;
+                fop.in0  = st.in0;
+                fop.out0 = st.out;
+                fop.w0   = st.dw;
+                fop.K    = static_cast<uint32_t>(st.dw->shape(0));
+                fop.eps  = (sh.eps > 0.0f) ? sh.eps : cached_rms_eps_;
+                slot_dims[static_cast<size_t>(fop.out0)] = static_cast<int>(fop.K);
+                state->ops.push_back(fop);
+                ++sidx;
+                continue;
+            }
+
+            // 3. FusedGgufQKV (32-elem homogeneous OR heterogeneous Q5_0 Q/K + Q8_0 V)
+            if (st.kind == StepKind::FusedGgufQKV) {
+                const auto& fq = fused_gguf_qkvs_[st.fused_idx];
+                if (!((fq.homogeneous || (fq.het_q50_q80 && ((fq.n_q + fq.n_k) % 2 == 0))) && gguf_fmt_is_32(fq.merged_w.fmt))) return;
+                FdCompiledOp fop;
+                fop.kind        = FdOpKind::QKV32;
+                fop.in0         = fq.in_slot;
+                fop.out0        = fq.q_slot;
+                fop.out1        = fq.k_slot;
+                fop.out2        = fq.v_slot;
+                fop.fmt         = static_cast<uint32_t>(fq.merged_w.fmt);
+                fop.K           = static_cast<uint32_t>(fq.merged_w.in_features);
+                fop.n_q         = static_cast<uint32_t>(fq.n_q);
+                fop.n_k         = static_cast<uint32_t>(fq.n_k);
+                fop.n_v         = static_cast<uint32_t>(fq.n_v);
+                fop.het_q50_q80 = fq.het_q50_q80 ? 1u : 0u;
+                fop.w0          = &fq.merged_w.buf0;
+                fop.w1          = (fq.merged_w.buf1.ndim() > 0) ? &fq.merged_w.buf1 : nullptr;
+                fop.w2          = (fq.merged_w.buf2.ndim() > 0) ? &fq.merged_w.buf2 : nullptr;
+                fop.w3          = fq.het_q50_q80 ? &fq.v_w->buf0 : nullptr;
+                fop.w4          = fq.het_q50_q80 ? &fq.v_w->buf1 : nullptr;
+                fop.bias        = fq.merged_bias ? &(*fq.merged_bias) : nullptr;
+                slot_dims[static_cast<size_t>(fop.out0)] = fq.n_q;
+                slot_dims[static_cast<size_t>(fop.out1)] = fq.n_k;
+                slot_dims[static_cast<size_t>(fop.out2)] = fq.n_v;
+                state->ops.push_back(fop);
+                ++sidx;
+                continue;
+            }
+
+            // 4. Fused QKNorm + RoPE + In-Place KV Write + Online Flash-GQA
+            if (st.kind == StepKind::FusedQKNormRopeKV && sidx + 1 < plan_.size()) {
+                const CompiledStep& nxt = plan_[sidx + 1];
+                const auto& fr = fused_qk_norm_rope_kvs_[st.fused_idx];
+                if (nxt.kind != StepKind::Op || nxt.op != OpType::GQA_ATTENTION) return;
+                if (nxt.in0 != fr.q_out_slot || nxt.in1 != fr.k_out_slot || nxt.in2 != fr.v_out_slot) return;
+                const OpNode&      gqa_op = compiled.ir.ops[nxt.orig_op_idx];
+                const OpShapeInfo& gqa_sh = compiled.op_shapes[nxt.orig_op_idx];
+                const float cap = (gqa_sh.softcap > 0.0f) ? gqa_sh.softcap : gqa_op.attr.softcap;
+                if (cap > 0.0f) return;
+                auto& pb = paired_kv_banks_[fr.paired_bank_idx];
+                if (pb.dtype != mx::float16) return;
+                if (fr.head_dim != 64 && fr.head_dim != 128 && fr.head_dim != 256) return;
+                const size_t l = static_cast<size_t>(pb.k_bank->spec.per_layer ? fr.layer_idx : 0);
+                if (l >= pb.layers.size()) return;
+                if (fr.has_qk_norm && (fr.q_norm_w->dtype() != mx::float16 || fr.k_norm_w->dtype() != mx::float16)) return;
+
+                FdCompiledOp fop;
+                fop.kind         = FdOpKind::QKNormRopeKVGQA;
+                fop.in0          = fr.q_in_slot;
+                fop.in1          = fr.k_in_slot;
+                fop.out1         = fr.v_in_slot;
+                fop.out0         = nxt.out;
+                fop.w0           = fr.has_qk_norm ? fr.q_norm_w : nullptr;
+                fop.w1           = fr.has_qk_norm ? fr.k_norm_w : nullptr;
+                fop.inv_freq     = fr.inv_freq;
+                fop.kv_layer_ptr = &pb.layers[l];
+                fop.n_head       = static_cast<uint32_t>(fr.n_head);
+                fop.n_kv         = static_cast<uint32_t>(fr.n_head_kv);
+                fop.head_dim     = static_cast<uint32_t>(fr.head_dim);
+                fop.rope_dim     = static_cast<uint32_t>(fr.rope_dim);
+                fop.has_qk_norm  = fr.has_qk_norm ? 1u : 0u;
+                fop.interleaved  = fr.interleaved ? 1u : 0u;
+                fop.is_ring      = pb.is_ring ? 1u : 0u;
+                fop.ring_len     = static_cast<uint32_t>(std::max(1, pb.max_len));
+                fop.eps          = fr.eps;
+                fop.scale        = (gqa_sh.scale > 0.0f) ? gqa_sh.scale : attn_scale_def;
+                slot_dims[static_cast<size_t>(fop.out0)] = fr.n_head * fr.head_dim;
+                state->ops.push_back(fop);
+                sidx += 2;
+                continue;
+            }
+
+            // 5. FusedPostNormResPreNorm
+            if (st.kind == StepKind::FusedPostNormResPreNorm) {
+                const auto& fp = fused_postnorm_res_prenorms_[st.fused_idx];
+                if (fp.w_post->dtype() != mx::float16 || fp.w_pre->dtype() != mx::float16) return;
+                FdCompiledOp fop;
+                fop.kind = FdOpKind::PostNormResPreNorm;
+                fop.in0  = fp.x_in_slot;
+                fop.in1  = fp.br_in_slot;
+                fop.out0 = fp.x_out_slot;
+                fop.out1 = fp.h_out_slot;
+                fop.w0   = fp.w_post;
+                fop.w1   = fp.w_pre;
+                fop.K    = static_cast<uint32_t>(fp.w_post->shape(0));
+                fop.eps  = fp.eps;
+                slot_dims[static_cast<size_t>(fop.out0)] = static_cast<int>(fop.K);
+                slot_dims[static_cast<size_t>(fop.out1)] = static_cast<int>(fop.K);
+                state->ops.push_back(fop);
+                ++sidx;
+                continue;
+            }
+
+            // 6. FusedResidualRmsNorm
+            if (st.kind == StepKind::FusedResidualRmsNorm) {
+                if (!st.dw || st.dw->dtype() != mx::float16) return;
+                const size_t rms_oi = st.orig_op_idx + 1u;
+                const float eps = (rms_oi < compiled.op_shapes.size() && compiled.op_shapes[rms_oi].eps > 0.0f)
+                                      ? compiled.op_shapes[rms_oi].eps
+                                      : cached_rms_eps_;
+                FdCompiledOp fop;
+                fop.kind = FdOpKind::ResRmsNorm;
+                fop.in0  = st.in0;
+                fop.in1  = st.in1;
+                fop.out0 = st.out;
+                fop.out1 = st.out2;
+                fop.w0   = st.dw;
+                fop.K    = static_cast<uint32_t>(st.dw->shape(0));
+                fop.eps  = eps;
+                slot_dims[static_cast<size_t>(fop.out0)] = static_cast<int>(fop.K);
+                slot_dims[static_cast<size_t>(fop.out1)] = static_cast<int>(fop.K);
+                state->ops.push_back(fop);
+                ++sidx;
+                continue;
+            }
+
+            // 7. FusedGgufGateUp
+            if (st.kind == StepKind::FusedGgufGateUp) {
+                const auto& fg = fused_gguf_gateups_[st.fused_idx];
+                if (fg.gate_b || fg.up_b) return;
+                FdCompiledOp fop;
+                fop.kind     = FdOpKind::GateUp;
+                fop.in0      = fg.in_slot;
+                fop.out0     = fg.out_slot;
+                fop.fmt      = static_cast<uint32_t>(fg.gate_w->fmt);
+                fop.K        = static_cast<uint32_t>(fg.gate_w->in_features);
+                fop.N        = static_cast<uint32_t>(fg.gate_w->out_features);
+                fop.act_mode = static_cast<uint32_t>(fg.act_mode);
+                fop.w0       = &fg.gate_w->buf0;
+                fop.w1       = (fg.gate_w->buf1.ndim() > 0) ? &fg.gate_w->buf1 : nullptr;
+                fop.w2       = (fg.gate_w->buf2.ndim() > 0) ? &fg.gate_w->buf2 : nullptr;
+                fop.w3       = &fg.up_w->buf0;
+                fop.w4       = (fg.up_w->buf1.ndim() > 0) ? &fg.up_w->buf1 : nullptr;
+                fop.w5       = (fg.up_w->buf2.ndim() > 0) ? &fg.up_w->buf2 : nullptr;
+                slot_dims[static_cast<size_t>(fop.out0)] = fg.gate_w->out_features;
+                state->ops.push_back(fop);
+                ++sidx;
+                continue;
+            }
+
+            // 8. Native GGUF LINEAR (attn_output, ffn_down, or LMHead)
+            if (st.kind == StepKind::Op && st.op == OpType::LINEAR && st.gw != nullptr) {
+                if (st.dbias && st.dbias->dtype() != mx::float16) return;
+                const bool is_lm = (static_cast<int>(sidx) == lm_head_step_idx_);
+                FdCompiledOp fop;
+                fop.kind = is_lm ? FdOpKind::LMHeadArgmax : FdOpKind::Linear;
+                fop.in0  = st.in0;
+                fop.out0 = st.out;
+                fop.fmt  = static_cast<uint32_t>(st.gw->fmt);
+                fop.K    = static_cast<uint32_t>(st.gw->in_features);
+                fop.N    = static_cast<uint32_t>(st.gw->out_features);
+                fop.w0   = &st.gw->buf0;
+                fop.w1   = (st.gw->buf1.ndim() > 0) ? &st.gw->buf1 : nullptr;
+                fop.w2   = (st.gw->buf2.ndim() > 0) ? &st.gw->buf2 : nullptr;
+                fop.bias = st.dbias;
+                if (is_lm) {
+                    max_lm_n = std::max(max_lm_n, st.gw->out_features);
+                } else {
+                    slot_dims[static_cast<size_t>(fop.out0)] = st.gw->out_features;
+                }
+                state->ops.push_back(fop);
+                ++sidx;
+                continue;
+            }
+
+            // 9. Optional final LOGIT_SOFTCAP
+            if (st.kind == StepKind::Op && st.op == OpType::LOGIT_SOFTCAP &&
+                sidx + 1 == plan_.size() && lm_head_has_softcap_) {
+                const OpShapeInfo& sh = compiled.op_shapes[st.orig_op_idx];
+                FdCompiledOp fop;
+                fop.kind    = FdOpKind::LogitSoftcap;
+                fop.N       = static_cast<uint32_t>(std::max(1, max_lm_n));
+                fop.softcap = (sh.softcap > 0.0f) ? sh.softcap : 30.0f;
+                state->ops.push_back(fop);
+                ++sidx;
+                continue;
+            }
+
+            return;
+        }
+
+        if (max_lm_n <= 0) return;
+
+        // Pass 2: Prologue Fusion — eliminate PostNormResPreNorm & ResRmsNorm dispatches/barriers!
+        // Pattern: [Linear(sk2, N<=2048)] -> [PostNormResPreNorm | ResRmsNorm] -> [GateUp | QKV32]
+        auto slot_is_dead_after = [&](const std::vector<FdCompiledOp>& ops, size_t start_idx, int slot) -> bool {
+            if (slot < 0) return true;
+            for (size_t j = start_idx; j < ops.size(); ++j) {
+                const auto& o = ops[j];
+                bool reads = false;
+                switch (o.kind) {
+                    case FdOpKind::EmbedScaleNorm:
+                    case FdOpKind::LogitSoftcap:
+                        break;
+                    case FdOpKind::QKNormRopeKVGQA:
+                        reads = (o.in0 == slot || o.in1 == slot || o.out1 == slot);
+                        break;
+                    case FdOpKind::PostNormResPreNorm:
+                    case FdOpKind::ResRmsNorm:
+                        reads = (o.in0 == slot || o.in1 == slot);
+                        break;
+                    default:
+                        reads = (o.in0 == slot);
+                        break;
+                }
+                if (reads) return false;
+                bool writes = false;
+                switch (o.kind) {
+                    case FdOpKind::EmbedScaleNorm:
+                        writes = (o.out0 == slot || o.out1 == slot);
+                        break;
+                    case FdOpKind::QKV32:
+                        writes = (o.out0 == slot || o.out1 == slot || o.out2 == slot);
+                        break;
+                    case FdOpKind::PostNormResPreNorm:
+                    case FdOpKind::ResRmsNorm:
+                        writes = (o.out0 == slot || o.out1 == slot);
+                        break;
+                    case FdOpKind::LogitSoftcap:
+                        break;
+                    default:
+                        writes = (o.out0 == slot);
+                        break;
+                }
+                if (writes) return true;
+            }
+            return (slot != logits_slot_id_);
+        };
+
+        std::vector<int> cur_buf(num_slots_);
+        for (size_t sid = 0; sid < num_slots_; ++sid) cur_buf[sid] = static_cast<int>(sid);
+        std::unordered_map<int, int> alt_buf;
+        auto map_in = [&](int s) -> int {
+            return (s >= 0 && static_cast<size_t>(s) < cur_buf.size()) ? cur_buf[static_cast<size_t>(s)] : s;
+        };
+        auto get_distinct_out = [&](int s, int conflict_buf, int dim) -> int {
+            int& cb = cur_buf[static_cast<size_t>(s)];
+            if (cb != conflict_buf) return cb;
+            auto it = alt_buf.find(s);
+            if (it == alt_buf.end()) {
+                const int alt = static_cast<int>(slot_dims.size());
+                slot_dims.push_back(dim);
+                alt_buf[s] = alt;
+                cb = alt;
+            } else {
+                cb = (cb == s) ? it->second : s;
+            }
+            return cb;
+        };
+
+        std::vector<FdCompiledOp> raw_ops = std::move(state->ops);
+        state->ops.clear();
+        state->ops.reserve(raw_ops.size());
+        uint32_t max_part_sq = 1u;
+
+        auto should_use_sk2 = [&](const FdCompiledOp& op) -> bool {
+            const bool is_32 = (op.fmt <= 4u);
+            return (op.N <= 2048u && (is_32 ? (op.K >= 256u) : (op.K >= 512u)));
+        };
+
+        size_t i = 0;
+        while (i < raw_ops.size()) {
+            bool fused = false;
+            if (i + 2 < raw_ops.size()) {
+                const auto& lin = raw_ops[i];
+                const auto& nrm = raw_ops[i + 1];
+                const auto& nxt = raw_ops[i + 2];
+                const bool lin_ok = (lin.kind == FdOpKind::Linear && lin.N <= 2048u);
+                const bool nxt_ok = ((nxt.kind == FdOpKind::GateUp || nxt.kind == FdOpKind::QKV32) &&
+                                     nxt.K == lin.N && nxt.K <= 2048u && (nxt.K % 4u == 0u));
+
+                if (lin_ok && nxt_ok && nrm.kind == FdOpKind::PostNormResPreNorm &&
+                    nrm.in1 == lin.out0 && nrm.in0 != lin.out0 &&
+                    nxt.in0 == nrm.out1 &&
+                    slot_is_dead_after(raw_ops, i + 3, nrm.out1)) {
+                    FdCompiledOp flin = lin;
+                    FdCompiledOp fnxt = nxt;
+                    const int x_in_b  = map_in(nrm.in0);
+                    const int x_out_b = get_distinct_out(nrm.out0, x_in_b, static_cast<int>(nrm.K));
+                    flin.in0      = map_in(lin.in0);
+                    flin.out0     = map_in(lin.out0);
+                    flin.x_res_in = x_in_b;
+                    flin.w_post   = nrm.w0;
+                    flin.sq_mode  = 2u;
+                    flin.use_sk2  = should_use_sk2(flin) ? 1u : 0u;
+                    const uint32_t nsq = flin.use_sk2 ? ((lin.N + 7u) / 8u) : ((lin.N + 3u) / 4u);
+                    max_part_sq = std::max(max_part_sq, nsq);
+
+                    fnxt.in0           = flin.out0; // br
+                    fnxt.out0          = map_in(nxt.out0);
+                    if (fnxt.kind == FdOpKind::QKV32) {
+                        fnxt.out1 = map_in(nxt.out1);
+                        fnxt.out2 = map_in(nxt.out2);
+                    }
+                    fnxt.prologue_mode = 2u;
+                    fnxt.x_res_in      = x_in_b;
+                    fnxt.x_res_out     = x_out_b;
+                    fnxt.w_post        = nrm.w0;
+                    fnxt.w_pre         = nrm.w1;
+                    fnxt.n_sq          = nsq;
+                    fnxt.eps           = nrm.eps;
+
+                    state->ops.push_back(flin);
+                    state->ops.push_back(fnxt);
+                    i += 3;
+                    fused = true;
+                } else if (lin_ok && nxt_ok && nrm.kind == FdOpKind::ResRmsNorm &&
+                           ((nrm.in1 == lin.out0 && nrm.in0 != lin.out0) ||
+                            (nrm.in0 == lin.out0 && nrm.in1 != lin.out0)) &&
+                           nxt.in0 == nrm.out1 &&
+                           slot_is_dead_after(raw_ops, i + 2, lin.out0) &&
+                           slot_is_dead_after(raw_ops, i + 3, nrm.out1)) {
+                    const int x_in_slot = (nrm.in1 == lin.out0) ? nrm.in0 : nrm.in1;
+                    FdCompiledOp flin = lin;
+                    FdCompiledOp fnxt = nxt;
+                    const int x_in_b  = map_in(x_in_slot);
+                    const int x_out_b = get_distinct_out(nrm.out0, x_in_b, static_cast<int>(nrm.K));
+                    flin.use_sk2 = should_use_sk2(flin) ? 1u : 0u;
+                    const uint32_t nsq = flin.use_sk2 ? ((lin.N + 7u) / 8u) : ((lin.N + 3u) / 4u);
+                    max_part_sq = std::max(max_part_sq, nsq);
+
+                    flin.in0      = map_in(lin.in0);
+                    flin.x_res_in = x_in_b;
+                    flin.out0     = x_out_b;
+                    flin.sq_mode  = 1u;
+
+                    fnxt.in0           = x_out_b; // x_new
+                    fnxt.out0          = map_in(nxt.out0);
+                    if (fnxt.kind == FdOpKind::QKV32) {
+                        fnxt.out1 = map_in(nxt.out1);
+                        fnxt.out2 = map_in(nxt.out2);
+                    }
+                    fnxt.prologue_mode = 1u;
+                    fnxt.w_pre         = nrm.w0;
+                    fnxt.n_sq          = nsq;
+                    fnxt.eps           = nrm.eps;
+
+                    state->ops.push_back(flin);
+                    state->ops.push_back(fnxt);
+                    i += 3;
+                    fused = true;
+                }
+            }
+            if (!fused) {
+                FdCompiledOp op = raw_ops[i];
+                switch (op.kind) {
+                    case FdOpKind::EmbedScaleNorm:
+                        op.out0 = map_in(op.out0);
+                        if (op.out1 >= 0) op.out1 = map_in(op.out1);
+                        break;
+                    case FdOpKind::QKNormRopeKVGQA:
+                        op.in0  = map_in(op.in0);
+                        op.in1  = map_in(op.in1);
+                        op.out1 = map_in(op.out1); // v_in
+                        op.out0 = map_in(op.out0);
+                        break;
+                    case FdOpKind::QKV32:
+                        op.in0  = map_in(op.in0);
+                        op.out0 = map_in(op.out0);
+                        op.out1 = map_in(op.out1);
+                        op.out2 = map_in(op.out2);
+                        break;
+                    case FdOpKind::PostNormResPreNorm:
+                    case FdOpKind::ResRmsNorm:
+                        op.in0  = map_in(op.in0);
+                        op.in1  = map_in(op.in1);
+                        op.out0 = map_in(op.out0);
+                        op.out1 = map_in(op.out1);
+                        break;
+                    case FdOpKind::LogitSoftcap:
+                        break;
+                    default:
+                        op.in0  = map_in(op.in0);
+                        op.out0 = map_in(op.out0);
+                        break;
+                }
+                state->ops.push_back(op);
+                ++i;
+            }
+        }
+
+        std::vector<mx::array> allocs;
+        state->slot_bufs.reserve(slot_dims.size());
+        for (size_t sid = 0; sid < slot_dims.size(); ++sid) {
+            const int d = std::max(1, slot_dims[sid]);
+            mx::array buf = mx::zeros({d}, mx::float16);
+            allocs.push_back(buf);
+            state->slot_bufs.push_back(std::move(buf));
+        }
+        const int rows_per_tg = (max_lm_n >= 16384) ? 32 : 16;
+        const int n_part      = (max_lm_n + rows_per_tg - 1) / rows_per_tg;
+        state->part_val = mx::zeros({n_part}, mx::float32);
+        state->part_idx = mx::zeros({n_part}, mx::uint32);
+        state->part_sq  = mx::zeros({static_cast<int>(max_part_sq * 4u)}, mx::float32);
+        allocs.push_back(state->part_val);
+        allocs.push_back(state->part_idx);
+        allocs.push_back(state->part_sq);
+        mx::eval(allocs);
+
+        const auto gpu_s = mx::default_stream(mx::Device::gpu);
+        state->sync_ev = NS::TransferPtr(mx::metal::device(gpu_s.device).mtl_device()->newEvent());
+        const auto& pipes = LlmooDirectMetalPipelines::get(gpu_s);
+        for (auto& op : state->ops) {
+            const uint32_t hb = op.bias ? 1u : 0u;
+            switch (op.kind) {
+                case FdOpKind::EmbedScaleNorm:
+                    op.pso = pipes.embed_scale_norm;
+                    break;
+                case FdOpKind::RmsNorm:
+                    op.pso = pipes.rmsnorm;
+                    break;
+                case FdOpKind::QKV32:
+                    op.pso = pipes.get_qkv_32(gpu_s, op.fmt, op.het_q50_q80, op.prologue_mode);
+                    break;
+                case FdOpKind::QKNormRopeKVGQA:
+                    op.pso = (op.head_dim == 256u)
+                                 ? pipes.qk_rope_kv_gqa_256
+                                 : ((op.head_dim == 128u) ? pipes.qk_rope_kv_gqa_128 : pipes.qk_rope_kv_gqa_64);
+                    break;
+                case FdOpKind::Linear: {
+                    if (should_use_sk2(op)) {
+                        op.use_sk2 = 1u;
+                        op.pso     = pipes.get_gemv_sk2(gpu_s, op.fmt, hb, op.sq_mode);
+                    } else if (op.N <= 2048u) {
+                        op.use_sk2 = 0u;
+                        op.pso     = pipes.get_gemv_nr2(gpu_s, op.fmt, hb, op.sq_mode);
+                    } else {
+                        op.use_sk2 = 0u;
+                        op.pso     = pipes.get_gemv_nr4(gpu_s, op.fmt, hb);
+                    }
+                    break;
+                }
+                case FdOpKind::PostNormResPreNorm:
+                    op.pso = pipes.postnorm_res_prenorm;
+                    break;
+                case FdOpKind::ResRmsNorm:
+                    op.pso = pipes.res_rmsnorm;
+                    break;
+                case FdOpKind::GateUp:
+                    op.pso = pipes.get_gateup(gpu_s, op.fmt, op.act_mode, op.prologue_mode);
+                    break;
+                case FdOpKind::LMHeadArgmax:
+                    op.pso     = pipes.get_lmhead_argmax(gpu_s, op.fmt, hb);
+                    op.pso_alt = pipes.get_gemv_nr4(gpu_s, op.fmt, hb);
+                    break;
+                case FdOpKind::LogitSoftcap:
+                    op.pso = pipes.logit_softcap;
+                    break;
+            }
+        }
+        fd_state_ = std::move(state);
+    }
+
+    mx::array run_fast_decode(const mx::array& token_ids, int n_past, bool greedy) {
+        ensure_paired_kv_capacity(n_past + 1);
+        mx::array ids_i32 = (token_ids.dtype() == mx::int32) ? token_ids : mx::astype(token_ids, mx::int32);
+        if (ids_i32.ndim() != 1 || ids_i32.shape(0) != 1) ids_i32 = mx::reshape(ids_i32, {1});
+        mx::Shape out_sh  = greedy ? mx::Shape{1} : mx::Shape{1, 1, cached_n_vocab_};
+        mx::Dtype out_dt  = greedy ? mx::int32 : mx::float16;
+        return mx::array::make_arrays(
+            {out_sh},
+            {out_dt},
+            std::make_shared<LlmooFastDecodePrimitive>(
+                mx::default_stream(mx::Device::gpu),
+                fd_state_,
+                static_cast<uint32_t>(n_past),
+                greedy),
+            {ids_i32})[0];
+    }
+#endif
+
     void clear_plans() {
+#if LLMOO_MLX_DIRECT_METAL
+        fd_state_.reset();
+#endif
         plan_.clear();
         fused_linears_.clear();
         fused_dense_linears_.clear();
+        fused_gguf_gateups_.clear();
+        fused_gguf_qkvs_.clear();
+        fused_qk_norm_rope_kvs_.clear();
+        fused_postnorm_res_prenorms_.clear();
+        paired_kv_banks_.clear();
         plan_owned_arrays_.clear();
         elem_chain_plans_.clear();
         router_topk_plans_.clear();
@@ -9311,6 +16802,7 @@ private:
         part_sq_slot_id_     = -1;
         embed_step_idx_      = -1;
         lm_head_step_idx_    = -1;
+        lm_head_has_softcap_ = false;
         final_hc_step_idx_   = -1;
         final_hyper_slot_id_ = -1;
         can_pipe_l0_         = false;
@@ -9323,6 +16815,7 @@ private:
     void reset_all() {
         clear_plans();
         qweights_.clear();
+        gguf_weights_.clear();
         dense_weights_.clear();
         param_order_.clear();
         adam_m_.clear();
@@ -9340,6 +16833,7 @@ private:
     bool                                               is_quantized_llm_ = false;
     bool                                               plan_built_       = false;
     std::unordered_map<std::string, QuantWeight>       qweights_;
+    std::unordered_map<std::string, NativeGgufWeight>  gguf_weights_;
     std::unordered_map<std::string, mx::array>         dense_weights_;
     std::vector<std::string>                           param_order_;
     std::unordered_map<std::string, mx::array>         adam_m_;
@@ -9358,6 +16852,14 @@ private:
     std::vector<CompiledStep>                          plan_;
     std::vector<FusedLinear>                           fused_linears_;
     std::vector<FusedDenseLinear>                      fused_dense_linears_;
+    std::vector<FusedGgufGateUp>                       fused_gguf_gateups_;
+    std::vector<FusedGgufQKV>                          fused_gguf_qkvs_;
+    std::vector<FusedQKNormRopeKV>                     fused_qk_norm_rope_kvs_;
+    std::vector<FusedPostNormResPreNorm>               fused_postnorm_res_prenorms_;
+    std::vector<PairedKvBank>                          paired_kv_banks_;
+#if LLMOO_MLX_DIRECT_METAL
+    std::shared_ptr<FdGraphState>                      fd_state_;
+#endif
     std::vector<FusedElemChainPlan>                    elem_chain_plans_;
     std::vector<FusedRouterTopKPlan>                   router_topk_plans_;
     std::vector<HcPreMixPlan>                          hc_plans_;
@@ -9375,6 +16877,7 @@ private:
     int                                                ple_input_slot_      = -1;
     int                                                embed_step_idx_      = -1;
     int                                                lm_head_step_idx_    = -1;
+    bool                                               lm_head_has_softcap_ = false;
     int                                                final_hc_step_idx_   = -1;
     int                                                final_hyper_slot_id_ = -1;
     bool                                               can_pipe_l0_         = false;
@@ -9403,6 +16906,7 @@ private:
     // mx::compile 与自定义 Metal 融合微内核
     using CompiledFn = std::function<std::vector<mx::array>(const std::vector<mx::array>&)>;
     CompiledFn compiled_swiglu_;
+    CompiledFn compiled_geglu_;
     CompiledFn compiled_add_rmsnorm_;
     CompiledFn compiled_hc_activate_;
     CompiledFn compiled_hc_inject_gate_;
@@ -9413,6 +16917,7 @@ private:
 
     mx::array                       eps_arr_       = mx::array({1e-6f}, {1}, mx::float32);
     mx::array                       rope_inv_freq_ = mx::array({1.0f}, {1}, mx::float32);
+    mx::array                       dummy_f16_     = mx::array({mx::float16_t(0.0f)}, {1}, mx::float16);
     mx::fast::CustomKernelFunction  kernel_qwen4_rmsnorm_;
     mx::fast::CustomKernelFunction  kernel_hc_inject_rmsnorm_;
     mx::fast::CustomKernelFunction  kernel_small_proj_gate_;
@@ -9442,6 +16947,19 @@ private:
     mx::fast::CustomKernelFunction  kernel_moe_batch_down_combine_;
     mx::fast::CustomKernelFunction  kernel_cascade_prefix_attn_;
     mx::fast::CustomKernelFunction  kernel_cascade_suffix_merge_;
+    mx::fast::CustomKernelFunction  kernel_gguf_embed_;
+    mx::fast::CustomKernelFunction  kernel_gguf_dequant_f16_;
+    mx::fast::CustomKernelFunction  kernel_gguf_gemv_32_;
+    mx::fast::CustomKernelFunction  kernel_gguf_gemv_256_;
+    mx::fast::CustomKernelFunction  kernel_gguf_gateup_32_;
+    mx::fast::CustomKernelFunction  kernel_gguf_gateup_256_;
+    mx::fast::CustomKernelFunction  kernel_gguf_qkv_32_;
+    mx::fast::CustomKernelFunction  kernel_gguf_lmhead_argmax_32_;
+    mx::fast::CustomKernelFunction  kernel_gguf_lmhead_argmax_256_;
+    mx::fast::CustomKernelFunction  kernel_argmax_final_;
+    mx::fast::CustomKernelFunction  kernel_qk_norm_rope_kv_;
+    mx::fast::CustomKernelFunction  kernel_postnorm_res_prenorm_;
+    mx::fast::CustomKernelFunction  kernel_res_rmsnorm_;
 };
 
 std::unique_ptr<Backend> create_backend() {
