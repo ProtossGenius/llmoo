@@ -390,46 +390,957 @@ const std::vector<InitializerDoc>& oom_initializer_docs() {
     return kInits;
 }
 
-std::string format_oom_source(const std::string& src) {
-    auto lines = split_lines(src);
-    std::ostringstream out;
-    int indent = 0;
-    bool prev_blank = false;
+enum class FmtTokKind : uint8_t {
+    Ident,
+    Number,
+    String,
+    LineComment,
+    BlockComment,
+    Op,
+    Other,
+};
 
-    for (size_t i = 0; i < lines.size(); ++i) {
-        std::string raw = lines[i];
-        size_t a = 0;
-        while (a < raw.size() && (raw[a] == ' ' || raw[a] == '\t')) ++a;
-        size_t b = raw.size();
-        while (b > a && (raw[b - 1] == ' ' || raw[b - 1] == '\t')) --b;
-        std::string trimmed = raw.substr(a, b - a);
+struct FmtToken {
+    FmtTokKind  kind = FmtTokKind::Other;
+    std::string text;
+};
 
-        if (trimmed.empty()) {
-            if (!prev_blank && i + 1 < lines.size()) {
-                out << "\n";
-                prev_blank = true;
+struct ScannedLine {
+    std::vector<FmtToken> tokens;
+    bool                  starts_in_block_comment = false;
+    bool                  ends_in_block_comment   = false;
+};
+
+std::string rtrim_spaces(const std::string& s) {
+    size_t b = s.size();
+    while (b > 0 && (s[b - 1] == ' ' || s[b - 1] == '\t')) --b;
+    return s.substr(0, b);
+}
+
+ScannedLine scan_oom_fmt_line(const std::string& line, bool& in_block_comment) {
+    ScannedLine sl;
+    sl.starts_in_block_comment = in_block_comment;
+    const size_t n = line.size();
+    size_t i = 0;
+
+    if (in_block_comment) {
+        while (i < n && (line[i] == ' ' || line[i] == '\t')) ++i;
+        size_t close = line.find("*/", i);
+        if (close == std::string::npos) {
+            std::string body = rtrim_spaces(line.substr(i));
+            if (!body.empty()) {
+                sl.tokens.push_back({FmtTokKind::BlockComment, std::move(body)});
+            }
+            sl.ends_in_block_comment = true;
+            return sl;
+        }
+        sl.tokens.push_back({FmtTokKind::BlockComment, line.substr(i, (close + 2) - i)});
+        i = close + 2;
+        in_block_comment = false;
+    }
+
+    while (i < n) {
+        char c = line[i];
+        if (c == ' ' || c == '\t') {
+            ++i;
+            continue;
+        }
+        // Line comment
+        if (c == '/' && i + 1 < n && line[i + 1] == '/') {
+            sl.tokens.push_back({FmtTokKind::LineComment, rtrim_spaces(line.substr(i))});
+            break;
+        }
+        // Block comment
+        if (c == '/' && i + 1 < n && line[i + 1] == '*') {
+            size_t close = line.find("*/", i + 2);
+            if (close == std::string::npos) {
+                sl.tokens.push_back({FmtTokKind::BlockComment, rtrim_spaces(line.substr(i))});
+                in_block_comment = true;
+                sl.ends_in_block_comment = true;
+                break;
+            }
+            sl.tokens.push_back({FmtTokKind::BlockComment, line.substr(i, (close + 2) - i)});
+            i = close + 2;
+            continue;
+        }
+        // String literal (preserve raw escapes verbatim)
+        if (c == '"') {
+            size_t start = i++;
+            while (i < n) {
+                if (line[i] == '\\' && i + 1 < n) {
+                    i += 2;
+                    continue;
+                }
+                if (line[i] == '"') {
+                    ++i;
+                    break;
+                }
+                ++i;
+            }
+            sl.tokens.push_back({FmtTokKind::String, line.substr(start, i - start)});
+            continue;
+        }
+        // Number literal (preserving 1e-5, 0.001, and NOT swallowing `..` in `0..a.n_layer`)
+        if (std::isdigit(static_cast<unsigned char>(c))) {
+            size_t start = i;
+            while (i < n && std::isdigit(static_cast<unsigned char>(line[i]))) ++i;
+            if (i < n && line[i] == '.' && (i + 1 < n && line[i + 1] != '.')) {
+                ++i;
+                while (i < n && std::isdigit(static_cast<unsigned char>(line[i]))) ++i;
+            }
+            if (i < n && (line[i] == 'e' || line[i] == 'E')) {
+                size_t exp_pos = i + 1;
+                if (exp_pos < n && (line[exp_pos] == '+' || line[exp_pos] == '-')) ++exp_pos;
+                if (exp_pos < n && std::isdigit(static_cast<unsigned char>(line[exp_pos]))) {
+                    i = exp_pos;
+                    while (i < n && std::isdigit(static_cast<unsigned char>(line[i]))) ++i;
+                }
+            }
+            sl.tokens.push_back({FmtTokKind::Number, line.substr(start, i - start)});
+            continue;
+        }
+        // Identifier or keyword
+        if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
+            size_t start = i;
+            while (i < n && (std::isalnum(static_cast<unsigned char>(line[i])) || line[i] == '_')) ++i;
+            sl.tokens.push_back({FmtTokKind::Ident, line.substr(start, i - start)});
+            continue;
+        }
+        // Two-character operators
+        if (i + 1 < n) {
+            char nxt = line[i + 1];
+            if ((c == '>' && nxt == '>') || (c == '-' && nxt == '>') || (c == '.' && nxt == '.') ||
+                (c == '=' && nxt == '=') || (c == '!' && nxt == '=') || (c == '<' && nxt == '=') ||
+                (c == '>' && nxt == '=') || (c == '&' && nxt == '&') || (c == '|' && nxt == '|')) {
+                sl.tokens.push_back({FmtTokKind::Op, line.substr(i, 2)});
+                i += 2;
+                continue;
+            }
+        }
+        // Single-character operators/punctuation
+        switch (c) {
+            case '@': case '.': case ',': case ':': case ';': case '?':
+            case '(': case ')': case '{': case '}': case '[': case ']':
+            case '+': case '-': case '*': case '/': case '%': case '=':
+            case '<': case '>': case '!':
+                sl.tokens.push_back({FmtTokKind::Op, std::string(1, c)});
+                ++i;
+                continue;
+            default:
+                sl.tokens.push_back({FmtTokKind::Other, std::string(1, c)});
+                ++i;
+                continue;
+        }
+    }
+
+    sl.ends_in_block_comment = in_block_comment;
+    return sl;
+}
+
+bool is_comment_tok(const FmtToken& t) {
+    return t.kind == FmtTokKind::LineComment || t.kind == FmtTokKind::BlockComment;
+}
+
+bool is_op(const FmtToken& t, const char* s) {
+    return t.kind == FmtTokKind::Op && t.text == s;
+}
+
+bool is_ident(const FmtToken& t, const char* s) {
+    return t.kind == FmtTokKind::Ident && t.text == s;
+}
+
+bool is_space_before_lparen_kw(const FmtToken& t) {
+    if (t.kind != FmtTokKind::Ident) return false;
+    return t.text == "let" || t.text == "return" || t.text == "if" || t.text == "else" ||
+           t.text == "in" || t.text == "as" || t.text == "for";
+}
+
+bool is_space_before_lbracket_kw(const FmtToken& t) {
+    if (t.kind != FmtTokKind::Ident) return false;
+    return t.text == "let" || t.text == "return" || t.text == "if" || t.text == "else" ||
+           t.text == "in";
+}
+
+bool is_unary_prev_token(const FmtToken& prev) {
+    if (prev.kind == FmtTokKind::Ident) {
+        return prev.text == "return" || prev.text == "if" || prev.text == "else" || prev.text == "in";
+    }
+    if (prev.kind != FmtTokKind::Op) return false;
+    const std::string& s = prev.text;
+    return s == "(" || s == "[" || s == "{" || s == "," || s == ";" || s == ":" || s == "?" ||
+           s == "=" || s == "==" || s == "!=" || s == "<" || s == "<=" || s == ">" || s == ">=" ||
+           s == "&&" || s == "||" || s == "+" || s == "-" || s == "*" || s == "/" || s == "%" ||
+           s == ">>" || s == "->" || s == ".." || s == "!";
+}
+
+struct TokenRenderFlags {
+    bool is_unary         = false;
+    bool is_named_eq      = false;
+    bool is_ternary_colon = false;
+    bool is_generic_lt    = false;
+    bool is_generic_gt    = false;
+};
+
+std::string render_token_slice(const std::vector<FmtToken>&         toks,
+                               size_t                               begin_idx,
+                               size_t                               end_idx,
+                               const std::vector<TokenRenderFlags>& flags) {
+    auto is_binary = [&](size_t idx) -> bool {
+        const FmtToken& t = toks[idx];
+        const auto& f = flags[idx];
+        if (t.kind != FmtTokKind::Op) return false;
+        const std::string& s = t.text;
+        if (s == ">>" || s == "->" || s == "==" || s == "!=" || s == "<=" || s == ">=" ||
+            s == "&&" || s == "||" || s == "*" || s == "/" || s == "%" || s == "?") {
+            return true;
+        }
+        if (s == "+" || s == "-") return !f.is_unary;
+        if (s == "=") return !f.is_named_eq;
+        if (s == "<") return !f.is_generic_lt;
+        if (s == ">") return !f.is_generic_gt;
+        if (s == ":") return f.is_ternary_colon;
+        return false;
+    };
+
+    auto needs_space = [&](size_t pi, size_t ci) -> bool {
+        const FmtToken& prev = toks[pi];
+        const FmtToken& cur  = toks[ci];
+        const auto& pf = flags[pi];
+        const auto& cf = flags[ci];
+
+        // Comments
+        if (is_comment_tok(cur)) {
+            if (is_op(prev, "(") || is_op(prev, "[")) return false;
+            return true;
+        }
+        if (is_comment_tok(prev)) {
+            if (is_op(cur, ",") || is_op(cur, ";") || is_op(cur, ")") || is_op(cur, "]")) return false;
+            return true;
+        }
+
+        // Tightly bound AFTER prev
+        if (is_op(prev, "@") || is_op(prev, ".") || is_op(prev, "..") ||
+            is_op(prev, "(") || is_op(prev, "[") || is_op(prev, "!")) {
+            return false;
+        }
+        if (is_op(prev, "{")) {
+            if (is_op(cur, "}") || cur.kind == FmtTokKind::String) return false;
+            return true;
+        }
+        if (pf.is_unary && (is_op(prev, "+") || is_op(prev, "-"))) return false;
+        if (pf.is_named_eq) return false;
+        if (pf.is_generic_lt) return false;
+        if (pf.is_generic_gt) {
+            if (is_op(cur, "[") || is_op(cur, ",") || is_op(cur, ";") || is_op(cur, ")") || is_op(cur, "]")) {
+                return false;
+            }
+            return true;
+        }
+
+        // Tightly bound BEFORE cur
+        if (is_op(cur, ".") || is_op(cur, "..") || is_op(cur, ",") || is_op(cur, ";") ||
+            is_op(cur, ")") || is_op(cur, "]")) {
+            return false;
+        }
+        if (is_op(cur, "}")) {
+            if (is_op(prev, "{") || prev.kind == FmtTokKind::String) return false;
+            return true;
+        }
+        if (cf.is_named_eq) return false;
+        if (is_op(cur, ":") && !cf.is_ternary_colon) return false;
+        if (cf.is_generic_lt || cf.is_generic_gt) return false;
+
+        if (is_op(cur, "(")) {
+            if (prev.kind == FmtTokKind::Ident && !is_space_before_lparen_kw(prev)) return false;
+            if (is_op(prev, "]") || is_op(prev, ")")) return false;
+            return true;
+        }
+        if (is_op(cur, "[")) {
+            if (prev.kind == FmtTokKind::Ident && !is_space_before_lbracket_kw(prev)) return false;
+            if (is_op(prev, ")") || is_op(prev, "]") || pf.is_generic_gt) return false;
+            return true;
+        }
+
+        // Spaces after punctuation / binary ops
+        if (is_op(prev, ",") || is_op(prev, ";") || is_op(prev, ":")) return true;
+        if (is_binary(pi)) return true;
+
+        // Spaces before `{` / binary ops / unary prefix ops
+        if (is_op(cur, "{")) return true;
+        if (is_binary(ci)) return true;
+        if (is_op(cur, "!") || (cf.is_unary && (is_op(cur, "+") || is_op(cur, "-")))) return true;
+
+        // Word-like / closing delimiters followed by word-like / `@`
+        const bool prev_atom = (prev.kind == FmtTokKind::Ident || prev.kind == FmtTokKind::Number ||
+                                prev.kind == FmtTokKind::String || is_op(prev, ")") ||
+                                is_op(prev, "]") || is_op(prev, "}"));
+        const bool cur_atom  = (cur.kind == FmtTokKind::Ident || cur.kind == FmtTokKind::Number ||
+                                cur.kind == FmtTokKind::String || is_op(cur, "@"));
+        if (prev_atom && cur_atom) return true;
+
+        return false;
+    };
+
+    std::string out;
+    for (size_t i = begin_idx; i < end_idx; ++i) {
+        if (i > begin_idx && needs_space(i - 1, i)) {
+            out.push_back(' ');
+        }
+        out += toks[i].text;
+    }
+    return out;
+}
+
+std::vector<TokenRenderFlags> compute_line_token_flags(const std::vector<FmtToken>& toks,
+                                                       int                          enter_paren_depth,
+                                                       int&                         ternary_depth) {
+    const size_t n = toks.size();
+    std::vector<TokenRenderFlags> flags(n);
+
+    // 1. Tag cache generic angle brackets: Append<dtype>, Ring<dtype>, Set<dtype>
+    for (size_t i = 0; i < n; ++i) {
+        if (is_op(toks[i], "<") && i > 0 && toks[i - 1].kind == FmtTokKind::Ident &&
+            (toks[i - 1].text == "Append" || toks[i - 1].text == "Ring" || toks[i - 1].text == "Set")) {
+            if (i + 2 < n && toks[i + 1].kind == FmtTokKind::Ident && is_op(toks[i + 2], ">")) {
+                flags[i].is_generic_lt     = true;
+                flags[i + 2].is_generic_gt = true;
+            }
+        }
+    }
+
+    // 2. Track paren depth, unary +/-, named-arg `=`, and ternary `:`
+    int paren_d = enter_paren_depth;
+    bool seen_code_on_line = false;
+    int last_code_idx = -1;
+
+    for (size_t i = 0; i < n; ++i) {
+        const FmtToken& t = toks[i];
+        if (is_comment_tok(t)) continue;
+
+        if (is_op(t, "(")) {
+            ++paren_d;
+        } else if (is_op(t, ")")) {
+            paren_d = std::max(0, paren_d - 1);
+        } else if (is_op(t, "=")) {
+            if (paren_d > 0) {
+                flags[i].is_named_eq = true;
+            }
+        } else if (is_op(t, "+") || is_op(t, "-")) {
+            if (last_code_idx < 0 || is_unary_prev_token(toks[static_cast<size_t>(last_code_idx)])) {
+                flags[i].is_unary = true;
+            }
+        } else if (is_op(t, "?")) {
+            ++ternary_depth;
+        } else if (is_op(t, ":")) {
+            if (!seen_code_on_line || ternary_depth > 0) {
+                flags[i].is_ternary_colon = true;
+                if (ternary_depth > 0) --ternary_depth;
+            }
+        } else if (is_op(t, ";") || is_op(t, "{") || is_op(t, "}")) {
+            ternary_depth = 0;
+        }
+
+        seen_code_on_line = true;
+        last_code_idx = static_cast<int>(i);
+    }
+
+    return flags;
+}
+
+int find_top_level_pipe_offset(const std::string& rendered) {
+    int paren_d = 0;
+    int bracket_d = 0;
+    int brace_d = 0;
+    const size_t n = rendered.size();
+    for (size_t i = 0; i < n; ++i) {
+        char c = rendered[i];
+        if (c == '"') {
+            ++i;
+            while (i < n) {
+                if (rendered[i] == '\\' && i + 1 < n) { i += 2; continue; }
+                if (rendered[i] == '"') break;
+                ++i;
             }
             continue;
         }
-        prev_blank = false;
-
-        int cur_indent = indent;
-        if (!trimmed.empty() && trimmed[0] == '}') {
-            cur_indent = std::max(0, indent - 1);
+        if (c == '/' && i + 1 < n && rendered[i + 1] == '/') break;
+        if (c == '/' && i + 1 < n && rendered[i + 1] == '*') {
+            size_t end = rendered.find("*/", i + 2);
+            if (end == std::string::npos) break;
+            i = end + 1;
+            continue;
         }
-        int extra = (trimmed.rfind(">>", 0) == 0 || trimmed[0] == '?' || trimmed[0] == ':') ? 1 : 0;
+        if (c == '(') ++paren_d;
+        else if (c == ')') paren_d = std::max(0, paren_d - 1);
+        else if (c == '[') ++bracket_d;
+        else if (c == ']') bracket_d = std::max(0, bracket_d - 1);
+        else if (c == '{') ++brace_d;
+        else if (c == '}') brace_d = std::max(0, brace_d - 1);
+        else if (c == '>' && i + 1 < n && rendered[i + 1] == '>' &&
+                 paren_d == 0 && bracket_d == 0 && brace_d == 0) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
 
-        for (int k = 0; k < (cur_indent + extra) * 4; ++k) out << ' ';
-        out << trimmed << "\n";
+enum class FmtAlignKind : uint8_t {
+    None,
+    LetSimple,
+    LetTyped,
+    Weight,
+    Cache,
+    SimpleAssign,
+};
 
-        bool in_str = false;
-        for (size_t j = 0; j < trimmed.size(); ++j) {
-            char c = trimmed[j];
-            if (!in_str && c == '/' && j + 1 < trimmed.size() && trimmed[j + 1] == '/') break;
-            if (c == '"' && (j == 0 || trimmed[j - 1] != '\\')) in_str = !in_str;
-            if (in_str) continue;
-            if (c == '{') ++indent;
-            else if (c == '}') indent = std::max(0, indent - 1);
+struct FmtLine {
+    bool                          is_blank                = false;
+    bool                          is_comment_only         = false;
+    bool                          starts_in_block_comment = false;
+    bool                          ends_in_block_comment   = false;
+    std::vector<FmtToken>         tokens;
+    std::vector<TokenRenderFlags> flags;
+    std::string                   rendered;
+
+    int                           enter_brace_depth   = 0;
+    int                           enter_paren_depth   = 0;
+    int                           enter_bracket_depth = 0;
+    int                           indent              = 0;
+
+    // Alignment decomposition (populated in Pass 1b, applied in Pass 2)
+    FmtAlignKind                  align_kind = FmtAlignKind::None;
+    std::string                   align_p1;
+    std::string                   align_p2;
+    std::string                   align_p3;
+    std::string                   align_p4;
+};
+
+int first_code_tok_idx(const std::vector<FmtToken>& toks) {
+    for (size_t i = 0; i < toks.size(); ++i) {
+        if (!is_comment_tok(toks[i])) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+int last_code_tok_idx(const std::vector<FmtToken>& toks) {
+    for (int i = static_cast<int>(toks.size()) - 1; i >= 0; --i) {
+        if (!is_comment_tok(toks[static_cast<size_t>(i)])) return i;
+    }
+    return -1;
+}
+
+bool is_stmt_starter_token(const FmtToken& t) {
+    if (is_op(t, "@") || is_op(t, "}")) return true;
+    if (t.kind != FmtTokKind::Ident) return false;
+    return t.text == "let" || t.text == "return" || t.text == "for" || t.text == "if" ||
+           t.text == "weight" || t.text == "cache" || t.text == "layer" || t.text == "prefix" ||
+           t.text == "fn" || t.text == "import";
+}
+
+void classify_line_for_alignment(FmtLine& fl) {
+    fl.align_kind = FmtAlignKind::None;
+    if (fl.is_blank || fl.is_comment_only || fl.starts_in_block_comment) return;
+    if (fl.enter_brace_depth < 1 || fl.enter_paren_depth != 0 || fl.enter_bracket_depth != 0) return;
+
+    const auto& toks = fl.tokens;
+    const size_t n = toks.size();
+    if (n < 3) return;
+    if (is_comment_tok(toks[0])) return;
+
+    // 1. `weight <ident>(<name_expr>): <dtype>[<dims...>][ <modifiers>];[ // comment]`
+    if (is_ident(toks[0], "weight") && n >= 8 && toks[1].kind == FmtTokKind::Ident && is_op(toks[2], "(")) {
+        int pd = 0;
+        size_t rp = n;
+        for (size_t i = 2; i < n; ++i) {
+            if (is_op(toks[i], "(")) ++pd;
+            else if (is_op(toks[i], ")")) {
+                --pd;
+                if (pd == 0) { rp = i; break; }
+            }
+        }
+        if (rp + 3 < n && is_op(toks[rp + 1], ":") &&
+            toks[rp + 2].kind == FmtTokKind::Ident && is_op(toks[rp + 3], "[")) {
+            int bd = 0;
+            size_t rb = n;
+            for (size_t i = rp + 3; i < n; ++i) {
+                if (is_op(toks[i], "[")) ++bd;
+                else if (is_op(toks[i], "]")) {
+                    --bd;
+                    if (bd == 0) { rb = i; break; }
+                }
+            }
+            if (rb < n) {
+                size_t semi = n;
+                int mp = 0;
+                for (size_t i = rb + 1; i < n; ++i) {
+                    if (is_comment_tok(toks[i])) break;
+                    if (is_op(toks[i], "(")) ++mp;
+                    else if (is_op(toks[i], ")")) mp = std::max(0, mp - 1);
+                    else if (is_op(toks[i], ";") && mp == 0) { semi = i; break; }
+                }
+                if (semi < n) {
+                    fl.align_p1 = render_token_slice(toks, 0, rp + 2, fl.flags);          // `weight name("..."):`
+                    fl.align_p2 = render_token_slice(toks, rp + 2, rb + 1, fl.flags);     // `f32[...]`
+                    fl.align_p3 = (rb + 1 < semi)
+                                      ? render_token_slice(toks, rb + 1, semi, fl.flags)  // modifiers
+                                      : "";
+                    fl.align_p4 = render_token_slice(toks, semi, n, fl.flags);            // `;` + optional comment
+                    fl.align_kind = FmtAlignKind::Weight;
+                    return;
+                }
+            }
+        }
+    }
+
+    // 2. `cache <ident>: <rest>`
+    if (is_ident(toks[0], "cache") && n >= 4 && toks[1].kind == FmtTokKind::Ident && is_op(toks[2], ":")) {
+        std::string hdr = render_token_slice(toks, 0, 3, fl.flags);
+        if (hdr.size() <= 36) {
+            fl.align_p1   = std::move(hdr);
+            fl.align_p2   = render_token_slice(toks, 3, n, fl.flags);
+            fl.align_kind = FmtAlignKind::Cache;
+            return;
+        }
+    }
+
+    // 3. `let [mut] <ident> = <rhs>` OR `let [mut] <ident>: <type> = <rhs>`
+    if (is_ident(toks[0], "let")) {
+        size_t idx = 1;
+        if (idx < n && is_ident(toks[idx], "mut")) ++idx;
+        if (idx + 2 < n && toks[idx].kind == FmtTokKind::Ident) {
+            if (is_op(toks[idx + 1], "=")) {
+                std::string lhs = render_token_slice(toks, 0, idx + 1, fl.flags);
+                if (lhs.size() <= 32) {
+                    fl.align_p1   = std::move(lhs);
+                    fl.align_p2   = render_token_slice(toks, idx + 1, n, fl.flags);
+                    fl.align_kind = FmtAlignKind::LetSimple;
+                    return;
+                }
+            } else if (is_op(toks[idx + 1], ":") && !fl.flags[idx + 1].is_ternary_colon) {
+                // Find top-level `=`
+                int bd = 0, pd = 0;
+                size_t eq_pos = n;
+                for (size_t i = idx + 2; i < n; ++i) {
+                    if (is_comment_tok(toks[i])) break;
+                    if (is_op(toks[i], "[")) ++bd;
+                    else if (is_op(toks[i], "]")) bd = std::max(0, bd - 1);
+                    else if (is_op(toks[i], "(")) ++pd;
+                    else if (is_op(toks[i], ")")) pd = std::max(0, pd - 1);
+                    else if (is_op(toks[i], "=") && bd == 0 && pd == 0) { eq_pos = i; break; }
+                }
+                if (eq_pos < n && eq_pos > idx + 2) {
+                    std::string p1 = render_token_slice(toks, 0, idx + 2, fl.flags);      // `let mut x:`
+                    std::string p2 = render_token_slice(toks, idx + 2, eq_pos, fl.flags); // `f32[...]`
+                    if (p1.size() <= 32 && p2.size() <= 36) {
+                        fl.align_p1   = std::move(p1);
+                        fl.align_p2   = std::move(p2);
+                        fl.align_p3   = render_token_slice(toks, eq_pos, n, fl.flags);    // `= ...`
+                        fl.align_kind = FmtAlignKind::LetTyped;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. `<ident> = <rhs>` (simple assignment statement)
+    if (toks[0].kind == FmtTokKind::Ident && !is_stmt_starter_token(toks[0]) &&
+        is_op(toks[1], "=") && !fl.flags[1].is_named_eq) {
+        if (toks[0].text.size() <= 24) {
+            fl.align_p1   = toks[0].text;
+            fl.align_p2   = render_token_slice(toks, 1, n, fl.flags);
+            fl.align_kind = FmtAlignKind::SimpleAssign;
+            return;
+        }
+    }
+}
+
+void apply_alignment_blocks(std::vector<FmtLine>& lines) {
+    const size_t n = lines.size();
+    size_t i = 0;
+    while (i < n) {
+        const FmtAlignKind kind = lines[i].align_kind;
+        if (kind == FmtAlignKind::None) {
+            ++i;
+            continue;
+        }
+        const int bdepth = lines[i].enter_brace_depth;
+        size_t j = i + 1;
+        while (j < n && lines[j].align_kind == kind && lines[j].enter_brace_depth == bdepth) {
+            ++j;
+        }
+
+        if (j - i >= 2) {
+            if (kind == FmtAlignKind::LetSimple || kind == FmtAlignKind::SimpleAssign || kind == FmtAlignKind::Cache) {
+                size_t max_p1 = 0;
+                for (size_t k = i; k < j; ++k) max_p1 = std::max(max_p1, lines[k].align_p1.size());
+                for (size_t k = i; k < j; ++k) {
+                    size_t pad = (max_p1 >= lines[k].align_p1.size()) ? (max_p1 - lines[k].align_p1.size() + 1) : 1;
+                    if (pad > 29) pad = 1;
+                    lines[k].rendered = lines[k].align_p1 + std::string(pad, ' ') + lines[k].align_p2;
+                }
+            } else if (kind == FmtAlignKind::LetTyped) {
+                size_t max_p1 = 0, max_p2 = 0;
+                for (size_t k = i; k < j; ++k) {
+                    max_p1 = std::max(max_p1, lines[k].align_p1.size());
+                    max_p2 = std::max(max_p2, lines[k].align_p2.size());
+                }
+                for (size_t k = i; k < j; ++k) {
+                    size_t pad1 = max_p1 - lines[k].align_p1.size() + 1;
+                    size_t pad2 = max_p2 - lines[k].align_p2.size() + 1;
+                    lines[k].rendered = lines[k].align_p1 + std::string(pad1, ' ') +
+                                        lines[k].align_p2 + std::string(pad2, ' ') +
+                                        lines[k].align_p3;
+                }
+            } else if (kind == FmtAlignKind::Weight) {
+                constexpr size_t kMaxWeightHeader = 72;
+                constexpr size_t kMaxWeightType   = 40;
+                size_t max_hdr = 0;
+                size_t max_mod_type = 0;
+                for (size_t k = i; k < j; ++k) {
+                    if (lines[k].align_p1.size() <= kMaxWeightHeader) {
+                        max_hdr = std::max(max_hdr, lines[k].align_p1.size());
+                    }
+                    if (!lines[k].align_p3.empty() && lines[k].align_p2.size() <= kMaxWeightType) {
+                        max_mod_type = std::max(max_mod_type, lines[k].align_p2.size());
+                    }
+                }
+                for (size_t k = i; k < j; ++k) {
+                    const size_t pad1 = (lines[k].align_p1.size() <= max_hdr)
+                                            ? (max_hdr - lines[k].align_p1.size() + 1)
+                                            : 1;
+                    if (lines[k].align_p3.empty()) {
+                        lines[k].rendered = lines[k].align_p1 + std::string(pad1, ' ') +
+                                            lines[k].align_p2 + lines[k].align_p4;
+                    } else {
+                        const size_t pad2 = (lines[k].align_p2.size() <= max_mod_type)
+                                                ? (max_mod_type - lines[k].align_p2.size() + 1)
+                                                : 1;
+                        lines[k].rendered = lines[k].align_p1 + std::string(pad1, ' ') +
+                                            lines[k].align_p2 + std::string(pad2, ' ') +
+                                            lines[k].align_p3 + lines[k].align_p4;
+                    }
+                }
+            }
+        }
+        i = j;
+    }
+}
+
+std::string format_oom_source(const std::string& src) {
+    auto raw_lines = split_lines(src);
+
+    // ------------------------------------------------------------------------
+    // Pass 1: Lossless lexical scan, blank-line / top-level section spacing,
+    //         and normalized intra-line token spacing
+    // ------------------------------------------------------------------------
+    std::vector<ScannedLine> scanned;
+    scanned.reserve(raw_lines.size());
+    bool in_block_comment = false;
+    for (const auto& ln : raw_lines) {
+        scanned.push_back(scan_oom_fmt_line(ln, in_block_comment));
+    }
+
+    // Find first and last non-blank lines
+    size_t first_nonblank = scanned.size();
+    size_t last_nonblank  = 0;
+    for (size_t i = 0; i < scanned.size(); ++i) {
+        if (!scanned[i].tokens.empty()) {
+            if (first_nonblank == scanned.size()) first_nonblank = i;
+            last_nonblank = i;
+        }
+    }
+    if (first_nonblank == scanned.size()) return "";
+
+    enum class TopKind : uint8_t { None, Comment, Attr, Import, FnEnd };
+
+    std::vector<FmtLine> lines;
+    lines.reserve(last_nonblank - first_nonblank + 16);
+
+    int brace_d   = 0;
+    int paren_d   = 0;
+    int bracket_d = 0;
+    int ternary_d = 0;
+    TopKind prev_top_kind = TopKind::None;
+    bool in_multiline_import = false;
+    bool prev_ended_with_lbrace = false;
+    bool prev_was_blank = false;
+
+    for (size_t idx = first_nonblank; idx <= last_nonblank; ++idx) {
+        const auto& sl = scanned[idx];
+        if (sl.tokens.empty()) {
+            if (!prev_was_blank && !prev_ended_with_lbrace) {
+                FmtLine bl;
+                bl.is_blank = true;
+                lines.push_back(std::move(bl));
+                prev_was_blank = true;
+            }
+            continue;
+        }
+
+        const int first_code = first_code_tok_idx(sl.tokens);
+        const int last_code  = last_code_tok_idx(sl.tokens);
+        const bool comment_only = (first_code < 0);
+
+        // Strip blank line immediately before a closing `}`
+        if (!comment_only && is_op(sl.tokens[static_cast<size_t>(first_code)], "}")) {
+            if (!lines.empty() && lines.back().is_blank) {
+                lines.pop_back();
+            }
+        }
+
+        // Enforce exactly 1 blank line between top-level sections (`@arch`/`@use`, `import` block, `fn ...`)
+        if (brace_d == 0 && paren_d == 0 && bracket_d == 0 && !sl.starts_in_block_comment) {
+            bool need_blank = false;
+            const bool is_attr   = (!comment_only && is_op(sl.tokens[static_cast<size_t>(first_code)], "@"));
+            const bool is_import = (!comment_only && is_ident(sl.tokens[static_cast<size_t>(first_code)], "import"));
+            const bool is_fn     = (!comment_only && is_ident(sl.tokens[static_cast<size_t>(first_code)], "fn"));
+
+            if (prev_top_kind == TopKind::FnEnd) {
+                need_blank = true;
+            } else if (prev_top_kind == TopKind::Attr) {
+                if (is_import || is_fn || comment_only) need_blank = true;
+            } else if (prev_top_kind == TopKind::Import) {
+                if (is_fn || is_attr) need_blank = true;
+            }
+
+            if (need_blank && !lines.empty() && !lines.back().is_blank) {
+                FmtLine bl;
+                bl.is_blank = true;
+                lines.push_back(std::move(bl));
+            }
+        }
+
+        FmtLine fl;
+        fl.is_blank                = false;
+        fl.is_comment_only         = comment_only;
+        fl.starts_in_block_comment = sl.starts_in_block_comment;
+        fl.ends_in_block_comment   = sl.ends_in_block_comment;
+        fl.tokens                  = sl.tokens;
+        fl.enter_brace_depth       = brace_d;
+        fl.enter_paren_depth       = paren_d;
+        fl.enter_bracket_depth     = bracket_d;
+
+        if (comment_only) {
+            // Preserve comment token(s) verbatim with single space if multiple block comments
+            for (size_t k = 0; k < fl.tokens.size(); ++k) {
+                if (k > 0) fl.rendered.push_back(' ');
+                fl.rendered += fl.tokens[k].text;
+            }
+        } else {
+            fl.flags    = compute_line_token_flags(fl.tokens, paren_d, ternary_d);
+            fl.rendered = render_token_slice(fl.tokens, 0, fl.tokens.size(), fl.flags);
+        }
+
+        // Track entering top-level `import ... mapping {`
+        const bool starts_top_import = (brace_d == 0 && paren_d == 0 && bracket_d == 0 && !comment_only &&
+                                        is_ident(fl.tokens[static_cast<size_t>(first_code)], "import"));
+        const bool starts_top_attr   = (brace_d == 0 && paren_d == 0 && bracket_d == 0 && !comment_only &&
+                                        is_op(fl.tokens[static_cast<size_t>(first_code)], "@"));
+        const bool starts_top_fn     = (brace_d == 0 && paren_d == 0 && bracket_d == 0 && !comment_only &&
+                                        is_ident(fl.tokens[static_cast<size_t>(first_code)], "fn"));
+
+        // Update brace / paren / bracket nesting across the line
+        for (const auto& t : fl.tokens) {
+            if (is_comment_tok(t)) continue;
+            if (is_op(t, "{"))      ++brace_d;
+            else if (is_op(t, "}")) brace_d = std::max(0, brace_d - 1);
+            else if (is_op(t, "(")) ++paren_d;
+            else if (is_op(t, ")")) paren_d = std::max(0, paren_d - 1);
+            else if (is_op(t, "[")) ++bracket_d;
+            else if (is_op(t, "]")) bracket_d = std::max(0, bracket_d - 1);
+        }
+
+        if (starts_top_import && brace_d > 0) {
+            in_multiline_import = true;
+        }
+
+        // Update top-level section state when back at depth 0
+        if (brace_d == 0 && paren_d == 0 && bracket_d == 0) {
+            if (in_multiline_import) {
+                prev_top_kind = TopKind::Import;
+                in_multiline_import = false;
+            } else if (starts_top_attr) {
+                prev_top_kind = TopKind::Attr;
+            } else if (starts_top_import) {
+                prev_top_kind = TopKind::Import;
+            } else if (starts_top_fn) {
+                // Single-line `fn arch(cfg: Config) -> Arch {}`
+                prev_top_kind = TopKind::FnEnd;
+            } else if (!comment_only && is_op(fl.tokens[static_cast<size_t>(last_code)], "}")) {
+                prev_top_kind = TopKind::FnEnd;
+            } else if (comment_only && fl.enter_brace_depth == 0) {
+                prev_top_kind = TopKind::Comment;
+            }
+        }
+
+        prev_ended_with_lbrace = (!comment_only && is_op(fl.tokens[static_cast<size_t>(last_code)], "{"));
+        prev_was_blank         = false;
+
+        classify_line_for_alignment(fl);
+        lines.push_back(std::move(fl));
+    }
+
+    // ------------------------------------------------------------------------
+    // Pass 2: Column alignment for contiguous declaration blocks
+    // ------------------------------------------------------------------------
+    apply_alignment_blocks(lines);
+
+    // ------------------------------------------------------------------------
+    // Pass 3: Final structural indentation (`{}`, `()`, `[]`, `>>`, `?`/`:`)
+    // ------------------------------------------------------------------------
+    struct DelimFrame {
+        char   kind            = '{';
+        int    base_indent     = 0;
+        int    inner_indent    = 4;
+        int    stmt_header_idx = -1;
+        size_t open_line_idx   = 0;
+    };
+
+    std::vector<DelimFrame> stack;
+    int top_stmt_header_idx  = -1;
+    int block_comment_indent = 0;
+
+    auto current_inner_indent = [&]() -> int {
+        return stack.empty() ? 0 : stack.back().inner_indent;
+    };
+    auto current_stmt_header = [&]() -> int& {
+        return stack.empty() ? top_stmt_header_idx : stack.back().stmt_header_idx;
+    };
+    auto matching_open = [](char close_ch) -> char {
+        if (close_ch == '}') return '{';
+        if (close_ch == ')') return '(';
+        return '[';
+    };
+    auto pop_matching = [&](char close_ch, int& out_base_indent) -> bool {
+        const char want = matching_open(close_ch);
+        for (int k = static_cast<int>(stack.size()) - 1; k >= 0; --k) {
+            if (stack[static_cast<size_t>(k)].kind == want) {
+                out_base_indent = stack[static_cast<size_t>(k)].base_indent;
+                stack.resize(static_cast<size_t>(k));
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (size_t i = 0; i < lines.size(); ++i) {
+        FmtLine& fl = lines[i];
+        if (fl.is_blank) continue;
+
+        // Continuation line inside a multi-line `/* ... */` block comment
+        if (fl.starts_in_block_comment && fl.is_comment_only) {
+            fl.indent = (!fl.rendered.empty() && fl.rendered[0] == '*')
+                            ? (block_comment_indent + 1)
+                            : block_comment_indent;
+            continue;
+        }
+
+        if (fl.is_comment_only) {
+            fl.indent = current_inner_indent();
+            if (fl.ends_in_block_comment) {
+                block_comment_indent = fl.indent;
+            }
+            continue;
+        }
+
+        const int first_code = first_code_tok_idx(fl.tokens);
+        const int last_code  = last_code_tok_idx(fl.tokens);
+        const size_t fc      = static_cast<size_t>(first_code);
+
+        // Step 3a: Pop any leading closing delimiters (`}`, `)`, `]`) to determine outdented column
+        size_t scan_pos = fc;
+        int popped_base = -1;
+        while (scan_pos < fl.tokens.size()) {
+            const auto& t = fl.tokens[scan_pos];
+            if (is_comment_tok(t)) break;
+            if (is_op(t, "}") || is_op(t, ")") || is_op(t, "]")) {
+                int base = 0;
+                if (pop_matching(t.text[0], base)) {
+                    popped_base = base;
+                }
+                ++scan_pos;
+            } else {
+                break;
+            }
+        }
+
+        int cur_indent = (popped_base >= 0) ? popped_base : current_inner_indent();
+
+        // Step 3b: Handle continuation lines (`>>`, `?`, `:`, leading binary ops) when not a leading closer
+        const bool starts_pipe    = (popped_base < 0 && is_op(fl.tokens[fc], ">>"));
+        const bool starts_ternary = (popped_base < 0 && (is_op(fl.tokens[fc], "?") || is_op(fl.tokens[fc], ":")));
+        const bool starts_bincont = (popped_base < 0 && (is_op(fl.tokens[fc], "&&") || is_op(fl.tokens[fc], "||")));
+
+        if (starts_pipe) {
+            const int hdr_idx = current_stmt_header();
+            if (hdr_idx >= 0) {
+                const FmtLine& hdr = lines[static_cast<size_t>(hdr_idx)];
+                const int pipe_off = find_top_level_pipe_offset(hdr.rendered);
+                if (pipe_off >= 0 && hdr.indent + pipe_off <= 36) {
+                    cur_indent = hdr.indent + pipe_off;
+                } else {
+                    cur_indent = hdr.indent + 4;
+                }
+            } else {
+                cur_indent = current_inner_indent() + 4;
+            }
+        } else if (starts_ternary || starts_bincont) {
+            const bool inside_paren_or_bracket = (!stack.empty() && stack.back().kind != '{');
+            if (inside_paren_or_bracket && starts_bincont) {
+                cur_indent = current_inner_indent();
+            } else {
+                const int hdr_idx = current_stmt_header();
+                cur_indent = (hdr_idx >= 0) ? (lines[static_cast<size_t>(hdr_idx)].indent + 4)
+                                            : (current_inner_indent() + 4);
+            }
+        } else if (popped_base < 0) {
+            // Non-continuation line at current block level: start a new statement header if needed
+            if (current_stmt_header() < 0 || is_stmt_starter_token(fl.tokens[fc])) {
+                current_stmt_header() = static_cast<int>(i);
+            }
+        }
+
+        fl.indent = cur_indent;
+        if (fl.ends_in_block_comment) {
+            block_comment_indent = fl.indent;
+        }
+
+        // Step 3c: Process remaining delimiters on this line
+        int line_block_base = cur_indent;
+        for (size_t k = scan_pos; k < fl.tokens.size(); ++k) {
+            const auto& t = fl.tokens[k];
+            if (is_comment_tok(t)) continue;
+            if (is_op(t, "{") || is_op(t, "(") || is_op(t, "[")) {
+                const bool same_line_parent = (!stack.empty() && stack.back().open_line_idx == i);
+                const int  opener_base      = is_op(t, "{") ? line_block_base : cur_indent;
+                const int  next_inner       = same_line_parent ? (stack.back().inner_indent + 4) : (opener_base + 4);
+                stack.push_back({t.text[0], opener_base, next_inner, -1, i});
+            } else if (is_op(t, "}") || is_op(t, ")") || is_op(t, "]")) {
+                int closed_base = 0;
+                if (pop_matching(t.text[0], closed_base)) {
+                    line_block_base = std::min(line_block_base, closed_base);
+                }
+            }
+        }
+
+        // Reset statement header if statement clearly ended on this line
+        const auto& last_tok = fl.tokens[static_cast<size_t>(last_code)];
+        if (is_op(last_tok, ";") || is_op(last_tok, "{") || is_op(last_tok, "}")) {
+            current_stmt_header() = -1;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Emit final formatted text (single trailing newline)
+    // ------------------------------------------------------------------------
+    std::ostringstream out;
+    for (const auto& fl : lines) {
+        if (fl.is_blank) {
+            out << '\n';
+        } else {
+            for (int s = 0; s < fl.indent; ++s) out << ' ';
+            out << fl.rendered << '\n';
         }
     }
     return out.str();
@@ -1096,7 +2007,7 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                 {"kind",             14}, // Keyword
                 {"detail",           "@use(\"path/to/model.gguf\")"},
                 {"documentation",    "Inspect a model file header (.gguf/.safetensors/.bin/.llmoo) to auto-synthesize fn arch and remove @use."},
-                {"insertText",       "use(\"${1:models/model.gguf}\")"},
+                {"insertText",       "use(\"${1:models/}\")"},
                 {"insertTextFormat", 2},
                 {"labelDetails",     {{"detail", "(\"model_path\")"}, {"description", "Attribute"}}},
                 {"data",             {{"oomTypeLabel", "Attribute"}}},
@@ -1142,22 +2053,29 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                 if (tp.is_config && tp.name == obj) is_cfg = true;
             }
             if (is_cfg) {
-                const std::vector<std::pair<const char*, const char*>> kCfgMethods = {
-                    {"int",      "int(\"key\", default) -> int"},
-                    {"float",    "float(\"key\", default) -> float"},
-                    {"bool",     "bool(\"key\", default) -> bool"},
-                    {"str",      "str(\"key\", default) -> string"},
-                    {"int_list", "int_list(\"key\") -> int[]"},
-                    {"str_list", "str_list(\"key\") -> string[]"},
-                    {"has",      "has(\"key\") -> bool"},
+                struct CfgMethodSpec {
+                    const char* name;
+                    const char* sig;
+                    const char* snippet;
                 };
-                for (const auto& [m, sig] : kCfgMethods) {
+                const std::vector<CfgMethodSpec> kCfgMethods = {
+                    {"int",      "int(\"key\", default) -> int",       "int(\"${1:key}\", ${2:0})"},
+                    {"float",    "float(\"key\", default) -> float",   "float(\"${1:key}\", ${2:0.0})"},
+                    {"bool",     "bool(\"key\", default) -> bool",     "bool(\"${1:key}\", ${2:false})"},
+                    {"str",      "str(\"key\", default) -> string",    "str(\"${1:key}\", \"${2:}\")"},
+                    {"int_list", "int_list(\"key\") -> int[]",         "int_list(\"${1:key}\")"},
+                    {"str_list", "str_list(\"key\") -> string[]",      "str_list(\"${1:key}\")"},
+                    {"has",      "has(\"key\") -> bool",               "has(\"${1:key}\")"},
+                };
+                for (const auto& cm : kCfgMethods) {
                     items.push_back({
-                        {"label",  m},
-                        {"kind",   2}, // CompletionItemKind::Method
-                        {"detail", sig},
-                        {"labelDetails", {{"detail", std::string(" ") + sig}, {"description", "Config Method"}}},
-                        {"data", {{"oomTypeLabel", "Config Method"}}},
+                        {"label",            cm.name},
+                        {"kind",             2}, // CompletionItemKind::Method
+                        {"detail",           cm.sig},
+                        {"insertText",       cm.snippet},
+                        {"insertTextFormat", 2},
+                        {"labelDetails",     {{"detail", std::string(" ") + cm.sig}, {"description", "Config Method"}}},
+                        {"data",             {{"oomTypeLabel", "Config Method"}}},
                     });
                 }
                 return make_resp(items);
@@ -1241,19 +2159,63 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
             return make_resp(items);
         }
 
-        // 4. General completion: keywords + built-in ops + train spec constructors + imported ops + symbols
+        // 4. General completion: keywords + attributes + built-in ops + train spec constructors + imported ops + symbols
         const char* kKeywords[] = {"import", "as", "mapping", "fn", "let", "mut", "for", "in", "if", "else", "return",
                                    "weight", "cache", "layer", "prefix", "optional", "fallback",
                                    "init", "frozen", "true", "false"};
         for (const char* kw : kKeywords) {
-            items.push_back({
-                {"label",        kw},
-                {"kind",         14}, // Keyword
-                {"detail",       "Keyword"},
-                {"labelDetails", {{"description", "Keyword"}}},
-                {"data",         {{"oomTypeLabel", "Keyword"}}},
-            });
+            if (std::string(kw) == "init") {
+                items.push_back({
+                    {"label",            "init"},
+                    {"kind",             14}, // Keyword
+                    {"detail",           "init(initializer)"},
+                    {"documentation",    "Weight tensor initializer modifier (he_normal, xavier_uniform, zeros, ones, etc.)."},
+                    {"insertText",       "init(${1:he_normal})"},
+                    {"insertTextFormat", 2},
+                    {"labelDetails",     {{"detail", "(initializer)"}, {"description", "Keyword"}}},
+                    {"data",             {{"oomTypeLabel", "Keyword"}}},
+                });
+            } else if (std::string(kw) == "fallback") {
+                items.push_back({
+                    {"label",            "fallback"},
+                    {"kind",             14}, // Keyword
+                    {"detail",           "fallback(weight)"},
+                    {"documentation",    "Fallback weight identifier to tie/reuse if this tensor is absent from the checkpoint."},
+                    {"insertText",       "fallback(${1:token_embd})"},
+                    {"insertTextFormat", 2},
+                    {"labelDetails",     {{"detail", "(weight)"}, {"description", "Keyword"}}},
+                    {"data",             {{"oomTypeLabel", "Keyword"}}},
+                });
+            } else {
+                items.push_back({
+                    {"label",        kw},
+                    {"kind",         14}, // Keyword
+                    {"detail",       "Keyword"},
+                    {"labelDetails", {{"description", "Keyword"}}},
+                    {"data",         {{"oomTypeLabel", "Keyword"}}},
+                });
+            }
         }
+        items.push_back({
+            {"label",            "@arch"},
+            {"kind",             14}, // Keyword
+            {"detail",           "@arch(\"name\")"},
+            {"documentation",    "Declare architecture registration name(s) for this .oom module."},
+            {"insertText",       "@arch(\"${1:custom_model}\")"},
+            {"insertTextFormat", 2},
+            {"labelDetails",     {{"detail", "(\"name\")"}, {"description", "Attribute"}}},
+            {"data",             {{"oomTypeLabel", "Attribute"}}},
+        });
+        items.push_back({
+            {"label",            "@use"},
+            {"kind",             14}, // Keyword
+            {"detail",           "@use(\"path/to/model.gguf\")"},
+            {"documentation",    "Inspect a model file header (.gguf/.safetensors/.bin/.llmoo) to auto-synthesize fn arch and remove @use."},
+            {"insertText",       "@use(\"${1:models/}\")"},
+            {"insertTextFormat", 2},
+            {"labelDetails",     {{"detail", "(\"model_path\")"}, {"description", "Attribute"}}},
+            {"data",             {{"oomTypeLabel", "Attribute"}}},
+        });
         for (const auto& op : oom_train_builtin_docs()) {
             items.push_back({
                 {"label",            op.name},
@@ -1567,11 +2529,12 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
         std::string formatted = format_oom_source(it->second.text);
         if (formatted == it->second.text) return make_resp(json::array());
 
-        int last_line = static_cast<int>(it->second.lines.size());
+        const int last_line = std::max(0, static_cast<int>(it->second.lines.size()) - 1);
+        const int last_col  = it->second.lines.empty() ? 0 : static_cast<int>(it->second.lines.back().size());
         return make_resp(json::array({{
             {"range", {
                 {"start", {{"line", 0}, {"character", 0}}},
-                {"end",   {{"line", last_line}, {"character", 0}}},
+                {"end",   {{"line", last_line}, {"character", last_col}}},
             }},
             {"newText", formatted},
         }}));

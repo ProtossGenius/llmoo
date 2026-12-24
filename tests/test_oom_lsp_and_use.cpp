@@ -750,3 +750,405 @@ TEST(OomLspAndUseTest, DefaultOomSkeletonIsValidZeroDiagnosticThreeFnTemplate) {
     ASSERT_TRUE(llmoo::oom::extract_oom_train_spec(skel, {}, tspec, &err)) << err;
     EXPECT_TRUE(tspec.present);
 }
+
+// ============================================================================
+// 7. Idiomatic Token/Structure-Aware `.oom` Pretty Printer (`textDocument/formatting`)
+// ============================================================================
+
+namespace {
+
+std::string format_via_lsp(llmoo::oom::OomLspSession& session,
+                           const std::string&         uri,
+                           const std::string&         src) {
+    std::vector<std::string> notifs;
+    (void)session.handle_message(json({
+        {"jsonrpc", "2.0"},
+        {"method",  "textDocument/didOpen"},
+        {"params",  {{"textDocument", {{"uri", uri}, {"languageId", "oom"}, {"version", 1}, {"text", src}}}}},
+    }).dump(), notifs);
+
+    auto fmt_opt = session.handle_message(json({
+        {"jsonrpc", "2.0"},
+        {"id",      100},
+        {"method",  "textDocument/formatting"},
+        {"params",  {{"textDocument", {{"uri", uri}}}, {"options", {{"tabSize", 4}, {"insertSpaces", true}}}}},
+    }).dump(), notifs);
+    if (!fmt_opt.has_value()) return src;
+    json resp = json::parse(*fmt_opt);
+    const auto& edits = resp["result"];
+    if (!edits.is_array() || edits.empty()) return src;
+    return edits[0]["newText"].get<std::string>();
+}
+
+} // namespace
+
+TEST(OomLspAndUseTest, FormatterIndentsMultiLineCallsAlignsColumnsPreservesCommentsAndIsIdempotent) {
+    const std::string messy =
+        "\n\n"
+        "// Top-level file comment\n"
+        "@arch(\"messy_mlp\")\n"
+        "fn arch(cfg:Config)->Arch{\n"
+        "let in_dim=cfg.int(\"in_dim\",784);\n"
+        "  let hidden1=cfg.int(\"hidden1\",128);\n"
+        "let out_dim=cfg.int(\"out_dim\",10);\n"
+        "\n\n\n"
+        "  weight w1(\"fc1.weight\"):f32[in_dim,hidden1] init(he_normal);\n"
+        "weight b1(\"fc1.bias\"):f32[hidden1] init(zeros);\n"
+        "weight w2(\"fc2.weight\"):f32[hidden1,out_dim] init(xavier_uniform); // output proj\n"
+        "weight b2(\"fc2.bias\"):f32[out_dim] init(zeros);\n"
+        "}\n"
+        "/*\n"
+        " * Forward pass comment\n"
+        " */\n"
+        "fn forward(a:Arch,x:f32[B,a.in_dim])->f32[B,a.out_dim]{\n"
+        "  // Inline pipeline with aligned >>\n"
+        "let h1=x>>linear(a.w1,a.b1)\n"
+        ">>relu();\n"
+        "let h2=h1\n"
+        ">>linear(a.w2,a.b2);\n"
+        "return h2;\n"
+        "}\n"
+        "fn train(a:Arch,cfg:Config)->TrainSpec{\n"
+        "let data=dataset(\n"
+        "format = \"idx\",\n"
+        "images=\"data/mnist/train-images-idx3-ubyte\",\n"
+        "labels=\"data/mnist/train-labels-idx1-ubyte\",\n"
+        "normalize=255.0,\n"
+        "num_classes=10\n"
+        ");\n"
+        "let opt=optimizer(\n"
+        "type=\"adamw\",\n"
+        "lr=0.002,\n"
+        "weight_decay=0.0001\n"
+        ");\n"
+        "let ckpt=checkpoint(\n"
+        "path=\"messy_mlp.gguf\",\n"
+        "format=\"gguf\",\n"
+        "save_best=true\n"
+        ");\n"
+        "return train_spec(\n"
+        "data=data,\n"
+        "optimizer=opt,\n"
+        "checkpoint=ckpt,\n"
+        "loss=\"cross_entropy\",\n"
+        "epochs=8,\n"
+        "batch_size=64,\n"
+        "metrics=[\n"
+        "\"loss\",\n"
+        "\"accuracy\"\n"
+        "]\n"
+        ");\n"
+        "}\n\n\n";
+
+    llmoo::oom::OomLspSession session;
+    const std::string uri = "vfs:///messy_mlp.oom";
+    const std::string formatted = format_via_lsp(session, uri, messy);
+
+    const std::string expected =
+        "// Top-level file comment\n"
+        "@arch(\"messy_mlp\")\n"
+        "\n"
+        "fn arch(cfg: Config) -> Arch {\n"
+        "    let in_dim  = cfg.int(\"in_dim\", 784);\n"
+        "    let hidden1 = cfg.int(\"hidden1\", 128);\n"
+        "    let out_dim = cfg.int(\"out_dim\", 10);\n"
+        "\n"
+        "    weight w1(\"fc1.weight\"): f32[in_dim, hidden1]  init(he_normal);\n"
+        "    weight b1(\"fc1.bias\"):   f32[hidden1]          init(zeros);\n"
+        "    weight w2(\"fc2.weight\"): f32[hidden1, out_dim] init(xavier_uniform); // output proj\n"
+        "    weight b2(\"fc2.bias\"):   f32[out_dim]          init(zeros);\n"
+        "}\n"
+        "\n"
+        "/*\n"
+        " * Forward pass comment\n"
+        " */\n"
+        "fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] {\n"
+        "    // Inline pipeline with aligned >>\n"
+        "    let h1 = x >> linear(a.w1, a.b1)\n"
+        "               >> relu();\n"
+        "    let h2 = h1\n"
+        "        >> linear(a.w2, a.b2);\n"
+        "    return h2;\n"
+        "}\n"
+        "\n"
+        "fn train(a: Arch, cfg: Config) -> TrainSpec {\n"
+        "    let data = dataset(\n"
+        "        format=\"idx\",\n"
+        "        images=\"data/mnist/train-images-idx3-ubyte\",\n"
+        "        labels=\"data/mnist/train-labels-idx1-ubyte\",\n"
+        "        normalize=255.0,\n"
+        "        num_classes=10\n"
+        "    );\n"
+        "    let opt = optimizer(\n"
+        "        type=\"adamw\",\n"
+        "        lr=0.002,\n"
+        "        weight_decay=0.0001\n"
+        "    );\n"
+        "    let ckpt = checkpoint(\n"
+        "        path=\"messy_mlp.gguf\",\n"
+        "        format=\"gguf\",\n"
+        "        save_best=true\n"
+        "    );\n"
+        "    return train_spec(\n"
+        "        data=data,\n"
+        "        optimizer=opt,\n"
+        "        checkpoint=ckpt,\n"
+        "        loss=\"cross_entropy\",\n"
+        "        epochs=8,\n"
+        "        batch_size=64,\n"
+        "        metrics=[\n"
+        "            \"loss\",\n"
+        "            \"accuracy\"\n"
+        "        ]\n"
+        "    );\n"
+        "}\n";
+
+    EXPECT_EQ(formatted, expected);
+
+    // Verify formatted output parses & typechecks with 0 errors and 0 warnings
+    auto analysis = session.analyze_document(uri, formatted);
+    EXPECT_TRUE(analysis.ok) << analysis.formatted_diagnostics;
+    EXPECT_TRUE(analysis.diagnostics.empty()) << analysis.formatted_diagnostics;
+
+    // Verify exact idempotency: formatting again returns empty edits (no changes)
+    std::vector<std::string> notifs;
+    auto fmt2_opt = session.handle_message(json({
+        {"jsonrpc", "2.0"},
+        {"id",      101},
+        {"method",  "textDocument/formatting"},
+        {"params",  {{"textDocument", {{"uri", uri}}}, {"options", {{"tabSize", 4}, {"insertSpaces", true}}}}},
+    }).dump(), notifs);
+    ASSERT_TRUE(fmt2_opt.has_value());
+    EXPECT_TRUE(json::parse(*fmt2_opt)["result"].empty())
+        << "Formatting was not idempotent:\n" << json::parse(*fmt2_opt).dump(2);
+}
+
+TEST(OomLspAndUseTest, AllEighteenArchOomFilesFormatIdempotentlyWithZeroErrorsAndZeroWarnings) {
+    const fs::path arch_root = fs::path(source_root()) / "arch";
+    ASSERT_TRUE(fs::is_directory(arch_root));
+
+    std::vector<fs::path> oom_files;
+    for (const auto& ent : fs::recursive_directory_iterator(arch_root)) {
+        if (ent.is_regular_file() && ent.path().extension() == ".oom") {
+            oom_files.push_back(ent.path());
+        }
+    }
+    std::sort(oom_files.begin(), oom_files.end());
+    ASSERT_EQ(oom_files.size(), 18u);
+
+    llmoo::oom::OomLspSession session;
+    for (const auto& f : oom_files) {
+        const std::string orig = read_text_file(f);
+        const std::string uri  = "file://" + f.string();
+
+        const std::string pass1 = format_via_lsp(session, uri, orig);
+        ASSERT_FALSE(pass1.empty()) << "Empty formatted output on " << f;
+        EXPECT_EQ(pass1.back(), '\n') << "Missing trailing newline on " << f;
+
+        // Pass 2 must be strictly identical (idempotency)
+        const std::string pass2 = format_via_lsp(session, uri, pass1);
+        EXPECT_EQ(pass2, pass1) << "Non-idempotent formatting on " << f;
+
+        // Formatted document must still parse & typecheck with 0 errors and 0 warnings
+        auto res = session.analyze_document(uri, pass1);
+        EXPECT_TRUE(res.ok) << "Formatted file failed typecheck: " << f << "\n" << res.formatted_diagnostics;
+        EXPECT_TRUE(res.diagnostics.empty())
+            << "Formatted file produced warnings/errors: " << f << "\n" << res.formatted_diagnostics;
+    }
+
+    // Partially edited / malformed buffer must never crash or drop tokens/comments
+    const std::string partial =
+        "fn arch(cfg: Config) -> Arch {\n"
+        "    // still typing\n"
+        "    let x = cfg.int(\"d\", \n";
+    const std::string partial_fmt = format_via_lsp(session, "vfs:///partial.oom", partial);
+    EXPECT_NE(partial_fmt.find("// still typing"), std::string::npos);
+    EXPECT_NE(partial_fmt.find("cfg.int(\"d\","), std::string::npos);
+    EXPECT_EQ(format_via_lsp(session, "vfs:///partial.oom", partial_fmt), partial_fmt);
+
+    // Edge cases: cache generic `<f16>`, scientific notation `1e-5`, unary `-1.0`,
+    // ternary `?:`, long `>>` header (> col 36 fallback to +4), multi-line `if` cond, `default_oom_skeleton`
+    const std::string edge_src =
+        "@arch(\"edge_demo\")\n"
+        "import \"blocks/swiglu_ffn.oom\" as ffn mapping {\"ffn_norm.weight\":\"blk.0.ffn_norm.weight\"}\n"
+        "fn arch(cfg:Config)->Arch{\n"
+        "let d=cfg.int(\"d\",64);\n"
+        "cache k_cache:Append<f16>[0,d];\n"
+        "cache v_cache:Append<f16>[0,d];\n"
+        "weight w(\"w.weight\"):f32[d,d] optional frozen;\n"
+        "weight n(\"n.weight\"):f32[d] init(ones);\n"
+        "}\n"
+        "fn forward(a:Arch,x:f32[B,L,a.d])->f32[B,L,a.d]{\n"
+        "let mut h=x>>rmsnorm(a.n,eps=1e-5)>>scale(-1.0);\n"
+        "if (a.d>0\n"
+        "&& !exists(a.w)){\n"
+        "let y=a.d>0?h:x;\n"
+        "h=y;\n"
+        "}\n"
+        "let very_long_hidden_state_tensor=h>>linear(a.w)\n"
+        ">>relu();\n"
+        "return very_long_hidden_state_tensor;\n"
+        "}\n";
+
+    const std::string edge_fmt = format_via_lsp(session, "vfs:///edge_demo.oom", edge_src);
+    EXPECT_NE(edge_fmt.find("cache k_cache: Append<f16>[0, d];"), std::string::npos) << edge_fmt;
+    EXPECT_NE(edge_fmt.find("rmsnorm(a.n, eps=1e-5) >> scale(-1.0);"), std::string::npos) << edge_fmt;
+    EXPECT_NE(edge_fmt.find("    if (a.d > 0\n        && !exists(a.w)) {\n        let y = a.d > 0 ? h : x;\n"), std::string::npos) << edge_fmt;
+    // Header `>>` is past col 36 -> continuation `>> relu();` indents cleanly by +4 (8 spaces)
+    EXPECT_NE(edge_fmt.find("    let very_long_hidden_state_tensor = h >> linear(a.w)\n        >> relu();"), std::string::npos) << edge_fmt;
+    EXPECT_EQ(format_via_lsp(session, "vfs:///edge_demo.oom", edge_fmt), edge_fmt);
+
+    // `default_oom_skeleton` formats idempotently with 0 errors and 0 warnings
+    const std::string skel = llmoo::oom::default_oom_skeleton("fmt_skel");
+    const std::string skel_fmt = format_via_lsp(session, "vfs:///fmt_skel.oom", skel);
+    EXPECT_EQ(format_via_lsp(session, "vfs:///fmt_skel.oom", skel_fmt), skel_fmt);
+    auto skel_res = session.analyze_document("vfs:///fmt_skel.oom", skel_fmt);
+    EXPECT_TRUE(skel_res.ok) << skel_res.formatted_diagnostics;
+    EXPECT_TRUE(skel_res.diagnostics.empty()) << skel_res.formatted_diagnostics;
+}
+
+// ============================================================================
+// 8. Completion Snippet Audit (`linear(${1:w})`, `init(${1:he_normal})`, `@use`, etc.)
+// ============================================================================
+
+TEST(OomLspAndUseTest, CompletionSnippetsPlaceCursorInsideParenthesesForRequiredArgs) {
+    llmoo::oom::OomLspSession session;
+    std::vector<std::string> notifs;
+
+    const std::string doc =
+        "@\n"
+        "fn arch(cfg: Config) -> Arch {\n"
+        "    let d = cfg.\n"
+        "    weight w(\"w.weight\"): f32[8, 8] ;\n"
+        "}\n"
+        "fn forward(a: Arch, x: f32[B, 8]) -> f32[B, 8] {\n"
+        "    let h = x >> lin\n"
+        "    return x;\n"
+        "}\n";
+
+    (void)session.handle_message(json({
+        {"jsonrpc", "2.0"}, {"method", "textDocument/didOpen"},
+        {"params", {{"textDocument", {{"uri", "vfs:///snip.oom"}, {"languageId", "oom"}, {"version", 1}, {"text", doc}}}}},
+    }).dump(), notifs);
+
+    // 8a. Pipeline completion on `>> lin` (line 6, col 20)
+    auto pipe_opt = session.handle_message(json({
+        {"jsonrpc", "2.0"}, {"id", 201}, {"method", "textDocument/completion"},
+        {"params", {{"textDocument", {{"uri", "vfs:///snip.oom"}}}, {"position", {{"line", 6}, {"character", 20}}}}},
+    }).dump(), notifs);
+    ASSERT_TRUE(pipe_opt.has_value());
+    json pipe_items = json::parse(*pipe_opt)["result"];
+    assert_no_bad_completion_kinds(pipe_items);
+
+    std::unordered_map<std::string, json> pipe_map;
+    for (const auto& it : pipe_items) {
+        pipe_map[it["label"].get<std::string>()] = it;
+    }
+
+    const std::vector<std::pair<std::string, std::string>> expected_pipe_snippets = {
+        {"linear",          "linear(${1:w})"},
+        {"rmsnorm",         "rmsnorm(${1:w})"},
+        {"layernorm",       "layernorm(${1:w}, ${2:b})"},
+        {"embedding",       "embedding(${1:a.token_embd})"},
+        {"gqa_attention",   "gqa_attention(${1:k}, ${2:v})"},
+        {"bidir_attention", "bidir_attention(${1:k}, ${2:v})"},
+        {"cross_attention", "cross_attention(${1:k}, ${2:v})"},
+        {"swiglu",          "swiglu(${1:gate})"},
+        {"geglu",           "geglu(${1:gate})"},
+        {"add",             "add(${1:x})"},
+        {"mul",             "mul(${1:other})"},
+        {"scale",           "scale(${1:1.0})"},
+        {"logit_softcap",   "logit_softcap(${1:30.0})"},
+        {"slice",           "slice(${1:0}, ${2:dim})"},
+        {"split",           "split(${1:3})"},
+        {"conv1d",          "conv1d(${1:w}, ${2:b}, stride=${3:1}, padding=${4:1})"},
+        {"transpose",       "transpose(${1:1}, ${2:2})"},
+        {"cache_append",    "cache_append(${1:a.k_cache})"},
+        {"cache_ring",      "cache_ring(${1:a.k_swa_cache})"},
+        {"cache_set",       "cache_set(${1:a.ssm_state})"},
+    };
+    for (const auto& [op, snip] : expected_pipe_snippets) {
+        ASSERT_TRUE(pipe_map.count(op)) << "Missing pipeline op: " << op;
+        EXPECT_EQ(pipe_map[op]["insertText"], snip) << "Wrong snippet for " << op;
+        EXPECT_EQ(pipe_map[op]["insertTextFormat"].get<int>(), 2) << "Wrong insertTextFormat for " << op;
+    }
+
+    const std::vector<std::string> zero_arg_pipe_ops = {
+        "relu", "gelu", "silu", "sigmoid", "rope_neox",
+        "slice_qkv", "spatial_merge", "mean_pool", "l2_norm"
+    };
+    for (const auto& op : zero_arg_pipe_ops) {
+        ASSERT_TRUE(pipe_map.count(op)) << "Missing zero-arg pipeline op: " << op;
+        EXPECT_EQ(pipe_map[op]["insertText"], op + "()") << "Zero-arg op should keep op(): " << op;
+    }
+
+    // 8b. General completion checks: scalar builtins, train constructors, `init`, `@use`, `uninit()`
+    auto gen_opt = session.handle_message(json({
+        {"jsonrpc", "2.0"}, {"id", 202}, {"method", "textDocument/completion"},
+        {"params", {{"textDocument", {{"uri", "vfs:///snip.oom"}}}, {"position", {{"line", 7}, {"character", 4}}}}},
+    }).dump(), notifs);
+    ASSERT_TRUE(gen_opt.has_value());
+    json gen_items = json::parse(*gen_opt)["result"];
+    assert_no_bad_completion_kinds(gen_items);
+
+    std::unordered_map<std::string, json> gen_map;
+    for (const auto& it : gen_items) {
+        gen_map[it["label"].get<std::string>()] = it;
+    }
+
+    const std::vector<std::pair<std::string, std::string>> expected_gen_snippets = {
+        {"exists",     "exists(${1:w})"},
+        {"dim",        "dim(${1:w}, ${2:0})"},
+        {"sqrt",       "sqrt(${1:x})"},
+        {"max",        "max(${1:a}, ${2:b})"},
+        {"min",        "min(${1:a}, ${2:b})"},
+        {"init",       "init(${1:he_normal})"},
+        {"@use",       "@use(\"${1:models/}\")"},
+        {"uninit",     "uninit()"},
+    };
+    for (const auto& [name, snip] : expected_gen_snippets) {
+        ASSERT_TRUE(gen_map.count(name)) << "Missing general completion item: " << name;
+        EXPECT_EQ(gen_map[name]["insertText"], snip) << "Wrong snippet for " << name;
+        EXPECT_EQ(gen_map[name]["insertTextFormat"].get<int>(), 2) << "Wrong insertTextFormat for " << name;
+    }
+    for (const std::string& train_op : {"dataset", "optimizer", "checkpoint", "train_spec"}) {
+        ASSERT_TRUE(gen_map.count(train_op)) << "Missing train builtin: " << train_op;
+        const std::string snip = gen_map[train_op]["insertText"].get<std::string>();
+        EXPECT_NE(snip.find("${1:"), std::string::npos) << "Missing ${1:...} placeholder in " << train_op << ": " << snip;
+        EXPECT_EQ(gen_map[train_op]["insertTextFormat"].get<int>(), 2);
+    }
+
+    // 8c. `@` attribute completion (line 0, col 1)
+    auto at_opt = session.handle_message(json({
+        {"jsonrpc", "2.0"}, {"id", 203}, {"method", "textDocument/completion"},
+        {"params", {{"textDocument", {{"uri", "vfs:///snip.oom"}}}, {"position", {{"line", 0}, {"character", 1}}}}},
+    }).dump(), notifs);
+    ASSERT_TRUE(at_opt.has_value());
+    json at_items = json::parse(*at_opt)["result"];
+    bool found_at_use = false;
+    for (const auto& it : at_items) {
+        if (it["label"] == "use") {
+            found_at_use = true;
+            EXPECT_EQ(it["insertText"], "use(\"${1:models/}\")");
+            EXPECT_EQ(it["insertTextFormat"].get<int>(), 2);
+        }
+    }
+    EXPECT_TRUE(found_at_use) << at_items.dump(2);
+
+    // 8d. `cfg.` method completion (line 2, col 16)
+    auto cfg_opt = session.handle_message(json({
+        {"jsonrpc", "2.0"}, {"id", 204}, {"method", "textDocument/completion"},
+        {"params", {{"textDocument", {{"uri", "vfs:///snip.oom"}}}, {"position", {{"line", 2}, {"character", 16}}}}},
+    }).dump(), notifs);
+    ASSERT_TRUE(cfg_opt.has_value());
+    json cfg_items = json::parse(*cfg_opt)["result"];
+    bool found_cfg_int_snip = false;
+    for (const auto& it : cfg_items) {
+        if (it["label"] == "int") {
+            found_cfg_int_snip = true;
+            EXPECT_EQ(it["insertText"], "int(\"${1:key}\", ${2:0})");
+            EXPECT_EQ(it["insertTextFormat"].get<int>(), 2);
+        }
+    }
+    EXPECT_TRUE(found_cfg_int_snip) << cfg_items.dump(2);
+}

@@ -147,7 +147,7 @@ const std::vector<BuiltinOpDoc>& oom_builtin_op_docs() {
          "Overwrite recurrent state cache (SSM/RNN).", "cache_set(${1:a.ssm_state})", {"cache"}},
         {"gqa_attention", "T[B, L, QDim] >> gqa_attention(k, v, n_head?, n_head_kv?, head_dim?, scale?, ring_len?) -> T[B, L, QDim]",
          "Causal Grouped-Query Attention (supports SWA ring_len and custom scale).",
-         "gqa_attention(${1:k_all}, ${2:v_all})", {"k", "v", "n_head", "n_head_kv", "head_dim", "scale", "ring_len"}},
+         "gqa_attention(${1:k}, ${2:v})", {"k", "v", "n_head", "n_head_kv", "head_dim", "scale", "ring_len"}},
         {"bidir_attention", "T[B, L, QDim] >> bidir_attention(k, v, n_head?, head_dim?, scale?) -> T[B, L, QDim]",
          "Bidirectional Multi-Head Self-Attention (Vision / Encoder / Audio).",
          "bidir_attention(${1:k}, ${2:v})", {"k", "v", "n_head", "head_dim", "scale"}},
@@ -156,7 +156,7 @@ const std::vector<BuiltinOpDoc>& oom_builtin_op_docs() {
          "cascade_gqa_attention(${1:pk}, ${2:pv}, ${3:k}, ${4:v})", {"prefix_k", "prefix_v", "suffix_k", "suffix_v"}},
         {"cross_attention", "T[B, Lq, QDim] >> cross_attention(k, v, n_head?, n_head_kv?, head_dim?, scale?) -> T[B, Lq, QDim]",
          "Cross-Attention attending from decoder queries to encoder key/value tensors.",
-         "cross_attention(${1:enc_k}, ${2:enc_v})", {"k", "v", "n_head", "n_head_kv", "head_dim", "scale"}},
+         "cross_attention(${1:k}, ${2:v})", {"k", "v", "n_head", "n_head_kv", "head_dim", "scale"}},
         {"swiglu", "T[..S] >> swiglu(gate: T[..S]) -> T[..S]",
          "SiLU(gate) * up gated activation.", "swiglu(${1:gate})", {"gate"}},
         {"geglu", "T[..S] >> geglu(gate: T[..S]) -> T[..S]",
@@ -213,10 +213,10 @@ const std::vector<BuiltinOpDoc>& oom_builtin_op_docs() {
          "Top-K Sparse Mixture-of-Experts with optional shared expert.", "sparse_moe(${1:b.mlp})", {"prefix"}},
         {"exists", "exists(weight_or_slot) -> bool",
          "Check whether a weight tensor exists in the loaded checkpoint (or a mutable tensor slot is initialized).",
-         "exists(${1:b.attn_k})", {"target"}},
+         "exists(${1:w})", {"target"}},
         {"dim", "dim(weight, axis: int, fallback?: int) -> int",
          "Read concrete dimension of a loaded weight tensor at `axis` (returns `fallback` if absent).",
-         "dim(${1:b.attn_q_norm}, ${2:0}, ${3:0})", {"weight", "axis", "fallback"}},
+         "dim(${1:w}, ${2:0})", {"weight", "axis", "fallback"}},
         {"uninit", "uninit() -> T[...]",
          "Create an uninitialized mutable tensor slot (requires explicit `: dtype[dims...]` type annotation).",
          "uninit()", {}},
@@ -554,7 +554,17 @@ private:
             info.doc.signature = info.input_type.to_string() + " >> " + imp.alias + "(" + arg_sig + ") -> " +
                                  info.return_type.to_string();
             info.doc.summary   = "Imported .oom sub-graph operator from \"" + imp.path + "\"";
-            info.doc.snippet   = imp.alias + "($0)";
+            if (!info.extra_tensor_params.empty()) {
+                std::string snip = imp.alias + "(";
+                for (size_t i = 0; i < info.extra_tensor_params.size(); ++i) {
+                    if (i > 0) snip += ", ";
+                    snip += "${" + std::to_string(i + 1) + ":" + info.extra_tensor_params[i].first + "}";
+                }
+                snip += ")";
+                info.doc.snippet = std::move(snip);
+            } else {
+                info.doc.snippet = imp.alias + "($0)";
+            }
             info.doc.params    = std::move(param_names);
 
             SymbolInfo sym{imp.alias, "", SymbolInfo::Kind::Function, info.return_type,
