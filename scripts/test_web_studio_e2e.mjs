@@ -2291,6 +2291,227 @@ fn tune_local(s: ComputeSchedule, a: Arch) {
     assert(restoredQwenStatus === 'missing', 'Restoring arch/qwen3.oom should restore missing status, got: ' + restoredQwenStatus);
     console.log('[e2e] 9f. Web Studio @use(forward) (no missing-model badge, clean #arch-hub-bar) & ComputeSchedule syntax highlighting PASS');
 
+    // 9g. Fixed ARCH_MODEL_HUB URLs (qwen_vision mmproj, muse_glimmer local-only, multi-GB File.slice guard, llama SmolLM2 preset)
+    //     + Larger Multimodal Download Presets & Secondary Confirmation Modal on whisper.oom, codec_tts.oom, outetts.oom, image_gen.oom
+    const catalogAudit = await cdp.evalJs(`(() => {
+      const qv = window.__llmooStudio.getExecutableOomModelInfo('arch/qwen_vision.oom');
+      const mg = window.__llmooStudio.getExecutableOomModelInfo('arch/muse_glimmer.oom');
+      const q35 = window.__llmooStudio.getExecutableOomModelInfo('arch/qwen3_5.oom');
+      const g4 = window.__llmooStudio.getExecutableOomModelInfo('arch/gemma4.oom');
+      const ds = window.__llmooStudio.getExecutableOomModelInfo('arch/deepseek_mla.oom');
+      const ll = window.__llmooStudio.getExecutableOomModelInfo('arch/llama.oom');
+      const ot = window.__llmooStudio.getExecutableOomModelInfo('arch/outetts.oom');
+      return {
+        qvUrl: qv.downloadUrl,
+        qvName: qv.displayName,
+        qvSize: qv.approxSize,
+        mgUrl: mg.downloadUrl,
+        mgName: mg.displayName,
+        mgHint: mg.localHint,
+        q35Url: q35.downloadUrl,
+        q35Hint: q35.localHint,
+        g4Url: g4.downloadUrl,
+        g4Hint: g4.localHint,
+        dsUrl: ds.downloadUrl,
+        dsHint: ds.localHint,
+        llamaPresetUrls: (ll.downloadPresets || []).map((p) => p.downloadUrl),
+        outettsUsePath: ot.usePath,
+        outettsPresetIds: (ot.downloadPresets || []).map((p) => p.id),
+      };
+    })()`);
+    assert(
+      catalogAudit.qvUrl === 'https://huggingface.co/ggml-org/Qwen2.5-VL-3B-Instruct-GGUF/resolve/main/mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf' &&
+        catalogAudit.qvName.includes('Vision Encoder') &&
+        catalogAudit.qvSize === '~685 MB' &&
+        catalogAudit.mgUrl === null &&
+        catalogAudit.mgName.includes('Muse-Glimmer') &&
+        Boolean(catalogAudit.mgHint) &&
+        catalogAudit.q35Url === null &&
+        Boolean(catalogAudit.q35Hint) &&
+        catalogAudit.g4Url === null &&
+        Boolean(catalogAudit.g4Hint) &&
+        catalogAudit.dsUrl === null &&
+        Boolean(catalogAudit.dsHint) &&
+        catalogAudit.llamaPresetUrls.some((u) => u.includes('Llama-3.2-1B-Instruct-Q4_K_M.gguf')) &&
+        catalogAudit.llamaPresetUrls.some((u) => u.includes('smollm2-135m-instruct-q8_0.gguf')) &&
+        catalogAudit.outettsUsePath === 'models/outetts/outetts.gguf' &&
+        catalogAudit.outettsPresetIds.includes('outetts-0.2-500m') &&
+        catalogAudit.outettsPresetIds.includes('llama-outetts-1.0-1b'),
+      'ARCH_MODEL_HUB URL fixes / multi-GB guard / presets audit failed: ' + JSON.stringify(catalogAudit)
+    );
+
+    // Multi-GB guard modal UX on arch/gemma4.oom: hides online download button, shows #model-map-local-hint (File.slice guidance)
+    await cdp.evalJs(`document.querySelector('#vfs-tree [data-oom-path="arch/gemma4.oom"]').click()`);
+    await sleep(50);
+    const gemma4ModalSnap = await cdp.evalJs(`({
+      visible: window.__llmooStudio.getState().modelMapModalVisible,
+      dlHidden: document.getElementById('btn-modal-start-download')?.classList.contains('hidden'),
+      hintVisible: !document.getElementById('model-map-local-hint')?.classList.contains('hidden'),
+      hintText: document.getElementById('model-map-local-hint')?.textContent?.trim() || '',
+      modelVal: document.getElementById('model-map-model-val')?.textContent?.trim() || '',
+    })`);
+    assert(
+      gemma4ModalSnap.visible &&
+        gemma4ModalSnap.dlHidden &&
+        gemma4ModalSnap.hintVisible &&
+        gemma4ModalSnap.hintText.includes('File.slice') &&
+        gemma4ModalSnap.modelVal.includes('2.5 GB'),
+      'Multi-GB browser guard modal check on arch/gemma4.oom failed: ' + JSON.stringify(gemma4ModalSnap)
+    );
+    await cdp.evalJs(`document.getElementById('btn-modal-map-cancel').click()`);
+
+    // qwen_vision.oom secondary confirmation modal displays fixed mmproj GGUF URL
+    await cdp.evalJs(`document.querySelector('#vfs-tree [data-oom-path="arch/qwen_vision.oom"]').click()`);
+    await sleep(40);
+    await cdp.evalJs(`document.getElementById('btn-modal-start-download').click()`);
+    await sleep(40);
+    const qvConfirm = await cdp.evalJs(`({
+      visible: window.__llmooStudio.getState().downloadConfirmModalVisible,
+      name: document.getElementById('download-confirm-name')?.textContent?.trim() || '',
+      size: document.getElementById('download-confirm-size')?.textContent?.trim() || '',
+      url: document.getElementById('download-confirm-url')?.textContent?.trim() || '',
+    })`);
+    assert(
+      qvConfirm.visible &&
+        qvConfirm.name.includes('mmproj') &&
+        qvConfirm.size === '~685 MB' &&
+        qvConfirm.url.includes('mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf'),
+      'qwen_vision.oom mmproj download confirm check failed: ' + JSON.stringify(qvConfirm)
+    );
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-cancel').click()`);
+
+    // Larger multimodal preset selector + Download Larger Model button (EVEN when tiny demo is Green!) on whisper.oom, codec_tts.oom, image_gen.oom
+    // 1) arch/whisper.oom: verify 3 presets + mocked stream download Green -> Blue (%) -> Green + @use sync!
+    await cdp.evalJs(`window.__llmooStudio.openFile('arch/whisper.oom')`);
+    await sleep(60);
+    const whisperHubSnap = await cdp.evalJs(`(() => {
+      const st = document.querySelector('#arch-hub-links [data-oom-model-status]')?.getAttribute('data-oom-model-status');
+      const sel = document.getElementById('hub-preset-select');
+      const btn = document.querySelector('#arch-hub-links [data-hub-download-oom="arch/whisper.oom"]');
+      const opts = sel ? Array.from(sel.options).map((o) => ({ value: o.value, text: o.textContent })) : [];
+      return { st, opts, btnText: btn?.textContent?.trim() || '' };
+    })()`);
+    assert(
+      whisperHubSnap.st === 'ready' &&
+        whisperHubSnap.opts.length === 3 &&
+        whisperHubSnap.opts.some((o) => o.value === 'whisper-tiny') &&
+        whisperHubSnap.opts.some((o) => o.value === 'whisper-base') &&
+        whisperHubSnap.opts.some((o) => o.value === 'whisper-small') &&
+        (whisperHubSnap.btnText.includes('下载较大模型') || whisperHubSnap.btnText.includes('Download Larger Model')),
+      'arch/whisper.oom larger preset hub UI failed: ' + JSON.stringify(whisperHubSnap)
+    );
+
+    await cdp.evalJs(`(() => {
+      window.__origFetchForPresetE2E = window.fetch.bind(window);
+      window.__releaseWhisperBaseChunk2 = null;
+      window.fetch = function(url, opts) {
+        if (String(url).includes('openai/whisper-base/resolve/main/model.safetensors')) {
+          const c1 = new Uint8Array([0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7b, 0x7d, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20]);
+          const c2 = new Uint8Array(16);
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(c1);
+              window.__releaseWhisperBaseChunk2 = () => { controller.enqueue(c2); controller.close(); };
+            }
+          });
+          return Promise.resolve(new Response(stream, {
+            status: 200,
+            headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': '32' },
+          }));
+        }
+        return window.__origFetchForPresetE2E(url, opts);
+      };
+      const sel = document.getElementById('hub-preset-select');
+      sel.value = 'whisper-base';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      document.querySelector('#arch-hub-links [data-hub-download-oom="arch/whisper.oom"]').click();
+    })()`);
+    await sleep(50);
+    const whisperConfirmSnap = await cdp.evalJs(`({
+      visible: window.__llmooStudio.getState().downloadConfirmModalVisible,
+      name: document.getElementById('download-confirm-name')?.textContent?.trim() || '',
+      vpath: document.getElementById('download-confirm-vpath')?.textContent?.trim() || '',
+      size: document.getElementById('download-confirm-size')?.textContent?.trim() || '',
+      url: document.getElementById('download-confirm-url')?.textContent?.trim() || '',
+    })`);
+    assert(
+      whisperConfirmSnap.visible &&
+        whisperConfirmSnap.name.includes('Whisper-Base') &&
+        whisperConfirmSnap.vpath === 'models/levels/whisper_base.safetensors' &&
+        whisperConfirmSnap.size === '~290 MB' &&
+        whisperConfirmSnap.url === 'https://huggingface.co/openai/whisper-base/resolve/main/model.safetensors',
+      'whisper.oom larger preset secondary confirm failed: ' + JSON.stringify(whisperConfirmSnap)
+    );
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-ok').click()`);
+    await waitForCondition(
+      cdp,
+      `document.querySelector('#vfs-tree [data-oom-path="arch/whisper.oom"]')?.getAttribute('data-oom-model-status') === 'downloading' && Boolean(window.__releaseWhisperBaseChunk2)`,
+      5000,
+      'whisper.oom transitions Green -> Blue downloading'
+    );
+    await cdp.evalJs(`window.__releaseWhisperBaseChunk2()`);
+    await waitForCondition(
+      cdp,
+      `document.querySelector('#vfs-tree [data-oom-path="arch/whisper.oom"]')?.getAttribute('data-oom-model-status') === 'ready' && window.__llmooStudio.getState().fileList.includes('models/levels/whisper_base.safetensors')`,
+      5000,
+      'whisper.oom completes larger preset download -> Green ready'
+    );
+    const whisperAfterDl = await cdp.evalJs(`(async () => {
+      window.fetch = window.__origFetchForPresetE2E;
+      const src = window.__llmooStudio.getEditorSource();
+      await window.__llmooStudio.tryDeleteFile('models/levels/whisper_base.safetensors');
+      document.getElementById('btn-arch-restore').click();
+      return { hasSyncedUse: src.includes('@use("models/levels/whisper_base.safetensors")') };
+    })()`);
+    assert(whisperAfterDl.hasSyncedUse, 'whisper.oom did not sync @use to downloaded larger preset path');
+    await sleep(80);
+
+    // 2) arch/codec_tts.oom: verify OuteTTS larger presets + secondary confirm modal
+    await cdp.evalJs(`window.__llmooStudio.openFile('arch/codec_tts.oom')`);
+    await sleep(60);
+    await cdp.evalJs(`(() => {
+      const sel = document.getElementById('hub-preset-select');
+      sel.value = 'llama-outetts-1.0-1b';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      document.querySelector('#arch-hub-links [data-hub-download-oom="arch/codec_tts.oom"]').click();
+    })()`);
+    await sleep(50);
+    const ttsConfirmSnap = await cdp.evalJs(`({
+      visible: window.__llmooStudio.getState().downloadConfirmModalVisible,
+      name: document.getElementById('download-confirm-name')?.textContent?.trim() || '',
+      size: document.getElementById('download-confirm-size')?.textContent?.trim() || '',
+      url: document.getElementById('download-confirm-url')?.textContent?.trim() || '',
+    })`);
+    assert(
+      ttsConfirmSnap.visible &&
+        ttsConfirmSnap.name.includes('Llama-OuteTTS-1.0-1B') &&
+        ttsConfirmSnap.size === '~808 MB' &&
+        ttsConfirmSnap.url === 'https://huggingface.co/OuteAI/Llama-OuteTTS-1.0-1B-GGUF/resolve/main/Llama-OuteTTS-1.0-1B-Q4_K_M.gguf',
+      'codec_tts.oom larger OuteTTS preset secondary confirm failed: ' + JSON.stringify(ttsConfirmSnap)
+    );
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-cancel').click()`);
+
+    // 3) arch/image_gen.oom: verify NVIDIA Sana-600M DiT larger preset + secondary confirm modal
+    await cdp.evalJs(`window.__llmooStudio.openFile('arch/image_gen.oom')`);
+    await sleep(60);
+    await cdp.evalJs(`document.querySelector('#arch-hub-links [data-hub-download-oom="arch/image_gen.oom"]').click()`);
+    await sleep(50);
+    const ditConfirmSnap = await cdp.evalJs(`({
+      visible: window.__llmooStudio.getState().downloadConfirmModalVisible,
+      name: document.getElementById('download-confirm-name')?.textContent?.trim() || '',
+      size: document.getElementById('download-confirm-size')?.textContent?.trim() || '',
+      url: document.getElementById('download-confirm-url')?.textContent?.trim() || '',
+    })`);
+    assert(
+      ditConfirmSnap.visible &&
+        ditConfirmSnap.name.includes('Sana-600M-512px') &&
+        ditConfirmSnap.size === '~1.18 GB' &&
+        ditConfirmSnap.url === 'https://huggingface.co/Efficient-Large-Model/Sana_600M_512px_diffusers/resolve/main/transformer/diffusion_pytorch_model.safetensors',
+      'image_gen.oom Sana-600M larger preset secondary confirm failed: ' + JSON.stringify(ditConfirmSnap)
+    );
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-cancel').click()`);
+    console.log('[e2e] 9g. Fixed qwen_vision mmproj + multi-GB File.slice guard + larger multimodal download presets (whisper/codec_tts/outetts/image_gen) + secondary confirmation PASS');
+
     assert(externalRequests.length === 0, 'Forbidden external network requests detected: ' + JSON.stringify(externalRequests));
     assert(pageErrors.length === 0, 'Uncaught page errors: ' + JSON.stringify(pageErrors));
     assert(consoleErrors.length === 0, 'Console errors: ' + JSON.stringify(consoleErrors));

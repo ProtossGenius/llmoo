@@ -2422,6 +2422,24 @@ mover > :first-child {
   color: #fff;
 }
 
+.hub-preset-select {
+  height: 23px;
+  max-width: 220px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: var(--bg-input);
+  color: var(--text-main);
+  font-size: 10.5px;
+  font-family: var(--font-sans);
+  cursor: pointer;
+}
+
+.hub-preset-select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
 .hf-guide-top {
   display: flex;
   align-items: center;
@@ -2502,6 +2520,30 @@ code.model-meta-val {
 .model-meta-url {
   font-size: 10.5px;
   color: var(--text-dim);
+}
+
+.model-preset-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.model-preset-select {
+  width: 100%;
+  max-width: 100%;
+  height: 32px;
+  font-size: 12px;
+}
+
+.model-local-hint {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: rgba(56, 189, 248, 0.11);
+  border: 1px solid rgba(56, 189, 248, 0.38);
+  color: #bae6fd;
+  font-size: 11.5px;
+  line-height: 1.48;
 }
 
 .model-platform-note {
@@ -2733,6 +2775,10 @@ code.model-meta-val {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .hub-preset-select {
+    max-width: 100%;
   }
 
   /* Run Pane Compact Mobile Stacking */

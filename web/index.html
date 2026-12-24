@@ -581,6 +581,10 @@
           <code id="model-map-oom-path" class="model-meta-val">arch/qwen3.oom</code>
         </div>
         <div class="model-meta-row">
+          <span id="model-map-model-label" class="model-meta-key">模型规格</span>
+          <span id="model-map-model-val" class="model-meta-val">—</span>
+        </div>
+        <div class="model-meta-row">
           <span id="model-map-use-label" class="model-meta-key">所需 @use 路径</span>
           <code id="model-map-use-path" class="model-meta-val">models/qwen3/qwen3.gguf</code>
         </div>
@@ -589,6 +593,11 @@
           <span id="model-map-local-status" class="model-meta-val">尚未映射本地目录或模型文件</span>
         </div>
       </div>
+      <div id="model-map-preset-wrap" class="model-preset-wrap hidden">
+        <label id="model-map-preset-label" class="modal-field-label" for="model-map-preset-select">选择在线下载模型预设</label>
+        <select id="model-map-preset-select" class="select-ctrl model-preset-select"></select>
+      </div>
+      <p id="model-map-local-hint" class="model-local-hint hidden"></p>
       <p id="model-map-platform-note" class="model-platform-note hidden"></p>
       <div class="model-modal-btn-stack">
         <button id="btn-modal-map-dir" class="btn btn-secondary model-action-btn" type="button">📁 映射本地模型目录</button>
