@@ -1,20 +1,22 @@
 @arch("llama", "llama4", "mistral", "ministral")
 
+@use("models/llama/llama.gguf")
 fn arch(cfg: Config) -> Arch {
+    // The following code is generated from @use; please do not modify.
     let n_embd    = cfg.int("n_embd", 3072);
-    let n_ff      = cfg.int("n_ff", 8192);
     let n_layer   = cfg.int("n_layer", 28);
     let n_head    = cfg.int("n_head", 24);
     let n_head_kv = cfg.int("n_head_kv", 8);
-    let head_dim  = cfg.int("head_dim", n_embd / max(1, n_head));
+    let head_dim  = cfg.int("head_dim", 128);
     let q_dim     = n_head * head_dim;
     let kv_dim    = n_head_kv * head_dim;
+    let n_ff      = cfg.int("n_ff", 8192);
     let n_vocab   = cfg.int("n_vocab", 128256);
 
     weight token_embd("token_embd.weight"):   f32[n_embd, n_vocab];
     weight output_norm("output_norm.weight"): f32[n_embd];
     weight output("output.weight"):           f32[n_embd, n_vocab] fallback(token_embd);
-    weight rope_freqs("rope_freqs.weight"):   f32[_] optional;
+    weight rope_freqs("rope_freqs.weight"):   f32[_]               optional;
 
     cache k_cache: Append<f16>[0, kv_dim];
     cache v_cache: Append<f16>[0, kv_dim];
@@ -26,7 +28,7 @@ fn arch(cfg: Config) -> Arch {
         weight attn_v("attn_v.weight"):           f32[n_embd, kv_dim];
         weight attn_q_norm("attn_q_norm.weight"): f32[head_dim] optional;
         weight attn_k_norm("attn_k_norm.weight"): f32[head_dim] optional;
-        weight attn_out("attn_output.weight"):    f32[q_dim, n_embd];
+        weight attn_output("attn_output.weight"): f32[q_dim, n_embd];
         weight ffn_norm("ffn_norm.weight"):       f32[n_embd];
         weight ffn_gate("ffn_gate.weight"):       f32[n_embd, n_ff];
         weight ffn_up("ffn_up.weight"):           f32[n_embd, n_ff];
@@ -59,7 +61,7 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
         let v = v_raw >> cache_append(a.v_cache);
 
         x = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim)
-              >> linear(b.attn_out)
+              >> linear(b.attn_output)
               >> add(x);
 
         let fh   = x >> rmsnorm(b.ffn_norm);

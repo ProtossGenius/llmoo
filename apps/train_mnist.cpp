@@ -39,10 +39,36 @@ bool read_text_file(const std::string& path, std::string& out) {
     return true;
 }
 
+bool apply_oom_use_on_disk(const std::string& oom_path) {
+    if (oom_path.empty()) return true;
+    std::string raw;
+    if (!read_text_file(oom_path, raw)) {
+        std::fprintf(stderr, "[train_mnist] --apply-use: failed to open %s\n", oom_path.c_str());
+        return false;
+    }
+    const std::string base_dir = std::filesystem::path(oom_path).parent_path().string();
+    auto sync = llmoo::oom::sync_oom_use_directive(raw, /*apply_conflict=*/true, base_dir);
+    if (!sync.ok) {
+        std::fprintf(stderr, "[train_mnist] --apply-use failed on %s: %s\n",
+                     oom_path.c_str(), sync.error_message.c_str());
+        return false;
+    }
+    if (sync.changed) {
+        std::ofstream ofs(oom_path, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open() || !ofs.write(sync.new_source.data(), static_cast<std::streamsize>(sync.new_source.size()))) {
+            std::fprintf(stderr, "[train_mnist] --apply-use: failed writing %s\n", oom_path.c_str());
+            return false;
+        }
+        std::printf("[train_mnist] Applied latest @use(\"%s\") to %s\n", sync.use_path.c_str(), oom_path.c_str());
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
     bool        eval_mode       = false;
+    bool        apply_use       = false;
     bool        format_override = false;
     std::string save_format     = "auto";
     std::string oom_path;
@@ -51,6 +77,8 @@ int main(int argc, char* argv[]) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--eval") == 0) {
             eval_mode = true;
+        } else if (std::strcmp(argv[i], "--apply-use") == 0) {
+            apply_use = true;
         } else if (std::strcmp(argv[i], "--format") == 0 && i + 1 < argc) {
             save_format     = argv[++i];
             format_override = true;
@@ -64,6 +92,10 @@ int main(int argc, char* argv[]) {
         } else {
             pos_args.push_back(argv[i]);
         }
+    }
+
+    if (apply_use && !apply_oom_use_on_disk(oom_path)) {
+        return 1;
     }
 
     if (eval_mode && !pos_args.empty()) {

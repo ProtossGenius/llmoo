@@ -1,0 +1,14 @@
+// Pure .oom RMSNorm operator built from primitive ops + infix tensor arithmetic.
+// Folds algebraically into native RMS_NORM (+ downstream FusedResidualNorm) during compile_ir.
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd = cfg.int("n_embd", 256);
+    let eps    = cfg.float("rms_eps", 1e-5);
+
+    weight norm_w("norm.weight"): f32[n_embd] init(ones);
+}
+
+fn forward(a: Arch, x: f32[.., a.n_embd]) -> f32[.., a.n_embd] {
+    let inv_rms = (x >> sqr() >> reduce_mean(axis=-1, keepdim=true) + a.eps) >> rsqrt();
+    return (x * inv_rms) * a.norm_w;
+}

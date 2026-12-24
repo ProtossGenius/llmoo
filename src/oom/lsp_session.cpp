@@ -1123,7 +1123,7 @@ std::string format_oom_source(const std::string& src) {
     }
     if (first_nonblank == scanned.size()) return "";
 
-    enum class TopKind : uint8_t { None, Comment, Attr, Import, FnEnd };
+    enum class TopKind : uint8_t { None, Comment, ArchAttr, UseAttr, Import, FnEnd };
 
     std::vector<FmtLine> lines;
     lines.reserve(last_nonblank - first_nonblank + 16);
@@ -1160,17 +1160,29 @@ std::string format_oom_source(const std::string& src) {
             }
         }
 
-        // Enforce exactly 1 blank line between top-level sections (`@arch`/`@use`, `import` block, `fn ...`)
+        // Enforce clean top-level section spacing:
+        // - `@arch(...)` gets 1 blank line before `import`, `@use`, `fn`, or comments
+        // - `@use(...)` sits on the line DIRECTLY above `fn arch(...)` (0 blank lines between `@use` and `fn arch`)
         if (brace_d == 0 && paren_d == 0 && bracket_d == 0 && !sl.starts_in_block_comment) {
             bool need_blank = false;
-            const bool is_attr   = (!comment_only && is_op(sl.tokens[static_cast<size_t>(first_code)], "@"));
-            const bool is_import = (!comment_only && is_ident(sl.tokens[static_cast<size_t>(first_code)], "import"));
-            const bool is_fn     = (!comment_only && is_ident(sl.tokens[static_cast<size_t>(first_code)], "fn"));
+            const size_t fc_u = comment_only ? 0 : static_cast<size_t>(first_code);
+            const bool is_attr = (!comment_only && is_op(sl.tokens[fc_u], "@"));
+            const bool is_use_attr = (is_attr && fc_u + 1 < sl.tokens.size() && is_ident(sl.tokens[fc_u + 1], "use"));
+            const bool is_import = (!comment_only && is_ident(sl.tokens[fc_u], "import"));
+            const bool is_fn     = (!comment_only && is_ident(sl.tokens[fc_u], "fn"));
+            const bool is_fn_arch = (is_fn && fc_u + 1 < sl.tokens.size() && is_ident(sl.tokens[fc_u + 1], "arch"));
 
-            if (prev_top_kind == TopKind::FnEnd) {
+            if (prev_top_kind == TopKind::UseAttr && is_fn_arch) {
+                // Keep @use("...") directly above `fn arch(cfg: Config) -> Arch {` with zero blank lines
+                while (!lines.empty() && lines.back().is_blank) {
+                    lines.pop_back();
+                }
+            } else if (prev_top_kind == TopKind::FnEnd) {
                 need_blank = true;
-            } else if (prev_top_kind == TopKind::Attr) {
-                if (is_import || is_fn || comment_only) need_blank = true;
+            } else if (prev_top_kind == TopKind::ArchAttr) {
+                if (is_import || is_fn || is_use_attr || comment_only) need_blank = true;
+            } else if (prev_top_kind == TopKind::UseAttr) {
+                if (is_fn || is_import || is_attr) need_blank = true;
             } else if (prev_top_kind == TopKind::Import) {
                 if (is_fn || is_attr) need_blank = true;
             }
@@ -1203,13 +1215,16 @@ std::string format_oom_source(const std::string& src) {
             fl.rendered = render_token_slice(fl.tokens, 0, fl.tokens.size(), fl.flags);
         }
 
-        // Track entering top-level `import ... mapping {`
+        // Track entering top-level `import ... mapping {`, `@arch`, `@use`, `fn`
+        const size_t fc_u = comment_only ? 0 : static_cast<size_t>(first_code);
         const bool starts_top_import = (brace_d == 0 && paren_d == 0 && bracket_d == 0 && !comment_only &&
-                                        is_ident(fl.tokens[static_cast<size_t>(first_code)], "import"));
+                                        is_ident(fl.tokens[fc_u], "import"));
         const bool starts_top_attr   = (brace_d == 0 && paren_d == 0 && bracket_d == 0 && !comment_only &&
-                                        is_op(fl.tokens[static_cast<size_t>(first_code)], "@"));
+                                        is_op(fl.tokens[fc_u], "@"));
+        const bool starts_top_use    = (starts_top_attr && fc_u + 1 < fl.tokens.size() &&
+                                        is_ident(fl.tokens[fc_u + 1], "use"));
         const bool starts_top_fn     = (brace_d == 0 && paren_d == 0 && bracket_d == 0 && !comment_only &&
-                                        is_ident(fl.tokens[static_cast<size_t>(first_code)], "fn"));
+                                        is_ident(fl.tokens[fc_u], "fn"));
 
         // Update brace / paren / bracket nesting across the line
         for (const auto& t : fl.tokens) {
@@ -1231,8 +1246,10 @@ std::string format_oom_source(const std::string& src) {
             if (in_multiline_import) {
                 prev_top_kind = TopKind::Import;
                 in_multiline_import = false;
+            } else if (starts_top_use) {
+                prev_top_kind = TopKind::UseAttr;
             } else if (starts_top_attr) {
-                prev_top_kind = TopKind::Attr;
+                prev_top_kind = TopKind::ArchAttr;
             } else if (starts_top_import) {
                 prev_top_kind = TopKind::Import;
             } else if (starts_top_fn) {
@@ -1417,6 +1434,20 @@ std::string format_oom_source(const std::string& src) {
     return out.str();
 }
 
+const char* use_sync_status_str(OomUseSyncStatus s) noexcept {
+    switch (s) {
+        case OomUseSyncStatus::NoUse:            return "no_use";
+        case OomUseSyncStatus::InvalidPlacement: return "invalid_placement";
+        case OomUseSyncStatus::MissingTarget:    return "missing_target";
+        case OomUseSyncStatus::InspectError:     return "inspect_error";
+        case OomUseSyncStatus::InSync:           return "in_sync";
+        case OomUseSyncStatus::Inserted:         return "inserted";
+        case OomUseSyncStatus::Conflict:         return "conflict";
+        case OomUseSyncStatus::Applied:          return "applied";
+    }
+    return "no_use";
+}
+
 json make_lsp_diag_json(const Diagnostic& d) {
     std::string full_msg = d.message;
     if (!d.hint.empty()) {
@@ -1531,89 +1562,76 @@ LspAnalysisResult OomLspSession::analyze_internal(const std::string& uri, const 
     ScopedVirtualOomOverlay overlay(&merged_vfs);
     const bool parsed_ok = parse_oom(text, st.mod, st.parse_diags);
 
-    // Live virtual `@use("...")` synthesis so `a.` and `b.` completion/hover/typecheck work BEFORE saving
+    // Persistent `@use("...")` live sync check:
+    // - MissingTarget -> ignored cleanly when `fn arch` exists (`E057` only if `fn arch` is also missing)
+    // - Inserted (`fn arch` absent/empty) -> virtually splice synthesized `fn arch` for live completions/hover/typecheck
+    // - InSync -> 0 diagnostics
+    // - Conflict -> emit diagnostic error `E056` + offer CodeAction to apply latest `@use` (keeping `@use`)
+    // - InspectError -> emit `E020`
+    // - InvalidPlacement -> `parse_oom` already emitted `E055`
     bool synthesized_live_use = false;
     std::string use_hover_md;
     std::optional<Diagnostic> use_error_diag;
 
-    if (st.mod.has_use_directive) {
-        io::ParsedModel meta;
-        std::string use_err;
+    if (st.mod.has_use_directive && st.mod.use_valid_placement) {
         auto reader = make_session_model_reader(base_dir);
-        bool inspected = false;
-        if (!st.mod.use_model_path.empty()) {
-            // Try virtual reader first, then filesystem
-            if (reader(st.mod.use_model_path, meta, &use_err)) {
-                inspected = true;
-            } else {
-                // Delegate path resolution to expand_oom_use_directives-compatible lookup
-                namespace fs = std::filesystem;
-                const std::string exp = expand_tilde(st.mod.use_model_path);
-                std::vector<std::string> cands;
-                fs::path p(exp);
-                if (p.is_absolute()) {
-                    cands.push_back(p.lexically_normal().string());
-                } else {
-                    if (!base_dir.empty()) {
-                        cands.push_back((fs::path(base_dir) / p).lexically_normal().string());
-                        fs::path par = fs::path(base_dir).parent_path();
-                        if (!par.empty()) cands.push_back((par / p).lexically_normal().string());
-                    }
-                    cands.push_back(exp);
-                }
-                std::error_code ec;
-                for (const auto& c : cands) {
-                    if (reader(c, meta, &use_err)) {
-                        inspected = true;
-                        break;
-                    }
-                    if (fs::exists(c, ec) && io::inspect_model_metadata_file(c, meta, &use_err)) {
-                        inspected = true;
-                        break;
-                    }
-                }
-            }
-        } else {
-            use_err = "@use(...) model path is empty";
-        }
+        OomUseSyncResult sync = sync_oom_use_directive(text, /*apply_conflict=*/false, base_dir, reader);
 
-        if (inspected) {
+        if (sync.status == OomUseSyncStatus::Inserted) {
             const bool       orig_arch_present   = st.mod.arch_fn.present;
             const SourceSpan orig_arch_span      = st.mod.arch_fn.span;
             const SourceSpan orig_arch_name_span = st.mod.arch_fn.name_span;
 
-            const std::string synth_arch_src = synthesize_arch_fn_from_model(meta);
             OomModule synth_mod;
             std::vector<Diagnostic> synth_diags;
-            if (parse_oom(synth_arch_src, synth_mod, synth_diags) && synth_mod.arch_fn.present) {
+            if (parse_oom(sync.synthesized_arch, synth_mod, synth_diags) && synth_mod.arch_fn.present) {
                 remap_arch_fn_spans(synth_mod.arch_fn, st.mod.use_attr_span);
                 st.mod.arch_fn           = std::move(synth_mod.arch_fn);
                 st.mod.arch_fn.span      = orig_arch_present ? orig_arch_span : st.mod.use_attr_span;
                 st.mod.arch_fn.name_span = orig_arch_present ? orig_arch_name_span : st.mod.use_attr_span;
                 synthesized_live_use     = true;
 
-                std::ostringstream md;
-                md << "```oom\n@use(\"" << st.mod.use_model_path << "\")\n```\n"
-                   << "**Model Header Inspected** (" << io::model_format_name(meta.format);
-                if (!meta.cfg.arch.empty()) md << ", arch `" << meta.cfg.arch << "`";
-                md << ", " << meta.tensors.size() << " tensors)";
-                if (meta.cfg.get_int("n_layer", 0) > 0 || meta.cfg.get_int("n_embd", 0) > 0) {
-                    md << "\n- `n_layer=" << meta.cfg.get_int("n_layer", 0)
-                       << "`, `n_embd=" << meta.cfg.get_int("n_embd", 0)
-                       << "`, `n_vocab=" << meta.cfg.get_int("n_vocab", 0) << "`";
-                }
-                md << "\n\nUse Code Action or Save/Compile to materialize `fn arch` and remove `@use`.";
-                use_hover_md = md.str();
+                use_hover_md = "```oom\n@use(\"" + st.mod.use_model_path + "\")\n```\n"
+                               "**Model Header Inspected** — `fn arch` will be synthesized directly below `@use` (keeping `@use`).";
             }
-        } else {
+        } else if (sync.status == OomUseSyncStatus::InSync) {
+            use_hover_md = "```oom\n@use(\"" + st.mod.use_model_path + "\")\n```\n"
+                           "**In Sync** — `fn arch` matches `@use(\"" + st.mod.use_model_path + "\")`.";
+        } else if (sync.status == OomUseSyncStatus::Conflict) {
+            use_hover_md = "```oom\n@use(\"" + st.mod.use_model_path + "\")\n```\n"
+                           "**Conflict (`E056`)** — `fn arch` differs from `@use` model header.\n\n"
+                           "Use Code Action (`Apply latest @use(...) to fn arch (keep @use)`) or pass `--apply-use`.";
+            use_error_diag = Diagnostic{
+                Diagnostic::Severity::Error,
+                st.mod.arch_fn.present ? st.mod.arch_fn.name_span : st.mod.use_attr_span,
+                "'fn arch' conflicts with @use(\"" + sync.use_path + "\"):\n" + sync.unified_diff,
+                "E056",
+                "fn arch differs from @use target",
+                "apply latest @use via Code Action / :OomSyncUse or pass '--apply-use' to ignore this conflict and apply latest @use"
+            };
+        } else if (sync.status == OomUseSyncStatus::MissingTarget) {
+            if (!st.mod.arch_fn.present) {
+                use_error_diag = Diagnostic{
+                    Diagnostic::Severity::Error,
+                    st.mod.use_path_span,
+                    "@use(\"" + st.mod.use_model_path + "\") target does not exist and 'fn arch' is missing",
+                    "E057",
+                    "missing @use target and missing fn arch",
+                    "provide a valid model path for @use(...) or define 'fn arch(cfg: Config) -> Arch { ... }'"
+                };
+            } else {
+                use_hover_md = "```oom\n@use(\"" + st.mod.use_model_path + "\")\n```\n"
+                               "Model target not present locally — ignored cleanly (using existing `fn arch`).";
+            }
+        } else if (sync.status == OomUseSyncStatus::InspectError) {
             use_error_diag = Diagnostic{
                 Diagnostic::Severity::Error,
                 st.mod.use_path_span,
                 "Cannot inspect model header for @use(\"" + st.mod.use_model_path + "\"): " +
-                    (use_err.empty() ? "file not found or unrecognized format" : use_err),
+                    (sync.error_message.empty() ? "corrupted or unrecognized model format" : sync.error_message),
                 "E020",
                 "model file could not be inspected",
-                "check the relative/absolute path to a .gguf, .safetensors, .bin, or .llmoo model file"
+                "check that the target is a valid .gguf, .safetensors, .bin, or .llmoo model file"
             };
         }
     }
@@ -1635,9 +1653,9 @@ LspAnalysisResult OomLspSession::analyze_internal(const std::string& uri, const 
                                return spans_equal(h.span, st.mod.use_attr_span);
                            }),
             st.tc.hovers.end());
-        if (!use_hover_md.empty()) {
-            st.tc.hovers.push_back({st.mod.use_attr_span, use_hover_md});
-        }
+    }
+    if (!use_hover_md.empty()) {
+        st.tc.hovers.push_back({st.mod.use_attr_span, use_hover_md});
     }
     if (use_error_diag.has_value()) {
         st.tc.diagnostics.push_back(*use_error_diag);
@@ -2096,7 +2114,7 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                 {"label",            "use"},
                 {"kind",             14}, // Keyword
                 {"detail",           "@use(\"path/to/model.gguf\")"},
-                {"documentation",    "Inspect a model file header (.gguf/.safetensors/.bin/.llmoo) to auto-synthesize fn arch and remove @use."},
+                {"documentation",    "Bind a model file header (.gguf/.safetensors/.bin/.llmoo) directly above fn arch to auto-synthesize and keep fn arch in sync."},
                 {"insertText",       "use(\"${1:models/}\")"},
                 {"insertTextFormat", 2},
                 {"labelDetails",     {{"detail", "(\"model_path\")"}, {"description", "Attribute"}}},
@@ -2203,7 +2221,20 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
         if (before.size() >= 2 && before.substr(before.size() - 2) == ">>") {
             for (const auto& op : oom_builtin_op_docs()) {
                 if (op.name == "exists" || op.name == "dim" || op.name == "uninit" ||
-                    op.name == "sqrt" || op.name == "max" || op.name == "min") continue;
+                    op.name == "max" || op.name == "min") continue;
+                if (op.name == "sqrt") {
+                    items.push_back({
+                        {"label",            "sqrt"},
+                        {"kind",             3}, // Function
+                        {"detail",           "T[..S] >> sqrt() -> T[..S]"},
+                        {"documentation",    "Elementwise square root: sqrt(x)."},
+                        {"insertText",       "sqrt()"},
+                        {"insertTextFormat", 2},
+                        {"labelDetails",     {{"detail", " T[..S] >> sqrt() -> T[..S]"}, {"description", "Operator"}}},
+                        {"data",             {{"oomTypeLabel", "Operator"}}},
+                    });
+                    continue;
+                }
                 items.push_back({
                     {"label",            op.name},
                     {"kind",             3}, // Function
@@ -2300,7 +2331,7 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
             {"label",            "@use"},
             {"kind",             14}, // Keyword
             {"detail",           "@use(\"path/to/model.gguf\")"},
-            {"documentation",    "Inspect a model file header (.gguf/.safetensors/.bin/.llmoo) to auto-synthesize fn arch and remove @use."},
+            {"documentation",    "Bind a model file header (.gguf/.safetensors/.bin/.llmoo) directly above fn arch to auto-synthesize and keep fn arch in sync."},
             {"insertText",       "@use(\"${1:models/}\")"},
             {"insertTextFormat", 2},
             {"labelDetails",     {{"detail", "(\"model_path\")"}, {"description", "Attribute"}}},
@@ -2558,24 +2589,30 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
         auto it = docs_.find(uri);
         if (it == docs_.end()) return make_resp(json::array());
         const auto& doc = it->second;
-        if (!doc.mod.has_use_directive) return make_resp(json::array());
+        if (!doc.mod.has_use_directive || !doc.mod.use_valid_placement) return make_resp(json::array());
 
         std::string base_dir;
         std::string path_str = uri_to_file_path(uri);
         if (!path_str.empty()) base_dir = std::filesystem::path(path_str).parent_path().string();
 
-        std::string new_text, err;
-        bool changed = false;
         auto reader = make_session_model_reader(base_dir);
-        if (!expand_oom_use_directives(doc.text, new_text, &changed, &err, base_dir, reader) || !changed) {
+        OomUseSyncResult sync = sync_oom_use_directive(doc.text, /*apply_conflict=*/false, base_dir, reader);
+        if (sync.status != OomUseSyncStatus::Conflict && sync.status != OomUseSyncStatus::Inserted) {
             return make_resp(json::array());
         }
+
+        const std::string title = (sync.status == OomUseSyncStatus::Conflict)
+                                      ? "Apply latest @use(...) to fn arch (keep @use)"
+                                      : "Insert synthesized fn arch below @use(...) (keep @use)";
+        const std::string kind  = (sync.status == OomUseSyncStatus::Conflict)
+                                      ? "quickfix"
+                                      : "refactor.rewrite";
 
         const int last_line = std::max(0, static_cast<int>(doc.lines.size()) - 1);
         const int last_col  = doc.lines.empty() ? 0 : static_cast<int>(doc.lines.back().size());
         return make_resp(json::array({{
-            {"title",       "Expand @use(...) into fn arch and remove @use"},
-            {"kind",        "refactor.rewrite"},
+            {"title",       title},
+            {"kind",        kind},
             {"isPreferred", true},
             {"edit", {
                 {"changes", {
@@ -2584,14 +2621,14 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                             {"start", {{"line", 0}, {"character", 0}}},
                             {"end",   {{"line", last_line}, {"character", last_col}}},
                         }},
-                        {"newText", new_text},
+                        {"newText", sync.new_source},
                     }})}
                 }}
             }},
         }}));
     }
 
-    if (method == "oom/expandUse") {
+    if (method == "oom/syncUse" || method == "oom/expandUse") {
         std::string uri;
         if (params.contains("textDocument") && params["textDocument"].is_object()) {
             uri = params["textDocument"].value("uri", "");
@@ -2606,19 +2643,32 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
             src = it->second.text;
         }
 
+        bool apply_conflict = (method == "oom/expandUse");
+        if (params.contains("applyConflict") && params["applyConflict"].is_boolean()) {
+            apply_conflict = params["applyConflict"].get<bool>();
+        } else if (params.contains("apply_conflict") && params["apply_conflict"].is_boolean()) {
+            apply_conflict = params["apply_conflict"].get<bool>();
+        } else if (params.contains("applyUse") && params["applyUse"].is_boolean()) {
+            apply_conflict = params["applyUse"].get<bool>();
+        }
+
         std::string base_dir;
         std::string path_str = uri_to_file_path(uri);
         if (!path_str.empty()) base_dir = std::filesystem::path(path_str).parent_path().string();
 
-        std::string new_text, err;
-        bool changed = false;
         auto reader = make_session_model_reader(base_dir);
-        const bool ok = expand_oom_use_directives(src, new_text, &changed, &err, base_dir, reader);
+        OomUseSyncResult sync = sync_oom_use_directive(src, apply_conflict, base_dir, reader);
         return make_resp({
-            {"ok",      ok},
-            {"changed", changed},
-            {"newText", ok ? new_text : src},
-            {"error",   err},
+            {"ok",              sync.ok},
+            {"status",          use_sync_status_str(sync.status)},
+            {"changed",         sync.changed},
+            {"usePath",         sync.use_path},
+            {"currentArch",     sync.current_arch},
+            {"synthesizedArch", sync.synthesized_arch},
+            {"newText",         sync.changed ? sync.new_source : src},
+            {"proposedText",    sync.new_source},
+            {"unifiedDiff",     sync.unified_diff},
+            {"error",           sync.error_message},
         });
     }
 

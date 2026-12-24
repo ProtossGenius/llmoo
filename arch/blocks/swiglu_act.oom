@@ -1,0 +1,10 @@
+// Pure .oom SwiGLU gated activation built from sigmoid + infix multiplication.
+// Folds algebraically into native SWIGLU (+ downstream FusedGateUpSwiGLU) during compile_ir.
+
+fn arch(cfg: Config) -> Arch {
+    let n_ff = cfg.int("n_ff", 256);
+}
+
+fn forward(a: Arch, x: f32[.., a.n_ff], gate: f32[.., a.n_ff]) -> f32[.., a.n_ff] {
+    return (gate * (gate >> sigmoid())) * x;
+}

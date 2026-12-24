@@ -168,10 +168,70 @@ const std::vector<BuiltinOpDoc>& oom_builtin_op_docs() {
         {"gelu", "T[..S] >> gelu() -> T[..S]", "Gaussian Error Linear Unit activation.", "gelu()", {}},
         {"silu", "T[..S] >> silu() -> T[..S]", "Sigmoid Linear Unit (Swish) activation.", "silu()", {}},
         {"sigmoid", "T[..S] >> sigmoid() -> T[..S]", "Logistic sigmoid activation: 1 / (1 + exp(-x)).", "sigmoid()", {}},
-        {"add", "T[..S] >> add(other: T[..S]) -> T[..S]",
-         "Elementwise tensor addition (unified SSA & residual add).", "add(${1:x})", {"other"}},
-        {"mul", "T[..S] >> mul(other: T[..S]) -> T[..S]",
-         "Elementwise tensor multiplication.", "mul(${1:other})", {"other"}},
+        {"add", "T[..S] >> add(other: T[..S]|W[D]|float) -> T[..S]",
+         "Elementwise tensor addition with broadcast / 1D weight / scalar support (auto-promotes to residual add).", "add(${1:x})", {"other"}},
+        {"sub", "T[..S] >> sub(other: T[..S]|W[D]|float) -> T[..S]",
+         "Elementwise tensor subtraction with broadcast / 1D weight / scalar support.", "sub(${1:other})", {"other"}},
+        {"mul", "T[..S] >> mul(other: T[..S]|W[D]|float) -> T[..S]",
+         "Elementwise tensor multiplication with broadcast / 1D weight / scalar support.", "mul(${1:other})", {"other"}},
+        {"div", "T[..S] >> div(other: T[..S]|W[D]|float) -> T[..S]",
+         "Elementwise tensor division with broadcast / 1D weight / scalar support.", "div(${1:other})", {"other"}},
+        {"maximum", "T[..S] >> maximum(other: T[..S]|W[D]) -> T[..S]",
+         "Elementwise maximum of two tensors (with broadcast).", "maximum(${1:other})", {"other"}},
+        {"minimum", "T[..S] >> minimum(other: T[..S]|W[D]) -> T[..S]",
+         "Elementwise minimum of two tensors (with broadcast).", "minimum(${1:other})", {"other"}},
+        {"tanh", "T[..S] >> tanh() -> T[..S]", "Hyperbolic tangent activation: tanh(x).", "tanh()", {}},
+        {"exp", "T[..S] >> exp() -> T[..S]", "Elementwise exponential: exp(x).", "exp()", {}},
+        {"log", "T[..S] >> log() -> T[..S]", "Elementwise natural logarithm: ln(x).", "log()", {}},
+        {"rsqrt", "T[..S] >> rsqrt() -> T[..S]", "Elementwise reciprocal square root: 1 / sqrt(x).", "rsqrt()", {}},
+        {"sqr", "T[..S] >> sqr() -> T[..S]", "Elementwise square: x * x.", "sqr()", {}},
+        {"square", "T[..S] >> square() -> T[..S]", "Elementwise square alias: x * x.", "square()", {}},
+        {"abs", "T[..S] >> abs() -> T[..S]", "Elementwise absolute value: |x|.", "abs()", {}},
+        {"neg", "T[..S] >> neg() -> T[..S]", "Elementwise negation: -x.", "neg()", {}},
+        {"cos", "T[..S] >> cos() -> T[..S]", "Elementwise cosine: cos(x).", "cos()", {}},
+        {"sin", "T[..S] >> sin() -> T[..S]", "Elementwise sine: sin(x).", "sin()", {}},
+        {"clamp", "T[..S] >> clamp(min?: float, max?: float) -> T[..S]",
+         "Clamp tensor elements into [min, max].", "clamp(${1:-1.0}, ${2:1.0})", {"min", "max"}},
+        {"softplus", "T[..S] >> softplus() -> T[..S]", "Smooth ReLU: log(1 + exp(x)).", "softplus()", {}},
+        {"add_scalar", "T[..S] >> add_scalar(val: float) -> T[..S]",
+         "Add a scalar constant to every tensor element.", "add_scalar(${1:1e-5})", {"val"}},
+        {"reduce_mean", "T[..S] >> reduce_mean(axis?: int, keepdim?: bool) -> T[..S']",
+         "Mean reduction along axis (default axis=-1, keepdim=true).", "reduce_mean(axis=${1:-1}, keepdim=${2:true})", {"axis", "keepdim"}},
+        {"reduce_sum", "T[..S] >> reduce_sum(axis?: int, keepdim?: bool) -> T[..S']",
+         "Sum reduction along axis (default axis=-1, keepdim=true).", "reduce_sum(axis=${1:-1}, keepdim=${2:true})", {"axis", "keepdim"}},
+        {"reduce_max", "T[..S] >> reduce_max(axis?: int, keepdim?: bool) -> T[..S']",
+         "Max reduction along axis (default axis=-1, keepdim=true).", "reduce_max(axis=${1:-1}, keepdim=${2:true})", {"axis", "keepdim"}},
+        {"softmax", "T[..S] >> softmax(axis?: int) -> T[..S]",
+         "Numerically stable softmax along axis (default axis=-1).", "softmax(axis=${1:-1})", {"axis"}},
+        {"matmul", "T[.., M, K] >> matmul(other: T[.., K, N], transpose_b?: bool) -> T[.., M, N]",
+         "Batched matrix multiplication (set transpose_b=true for [.., M, K] @ [.., N, K]^T).",
+         "matmul(${1:other})", {"other", "transpose_b"}},
+        {"concat", "T[.., D1] >> concat(other: T[.., D2], axis?: int) -> T[.., D1 + D2]",
+         "Concatenate two tensors along axis (default axis=-1).", "concat(${1:other}, axis=${2:-1})", {"other", "axis"}},
+        {"reshape", "T[.., D] >> reshape(dim: int) -> T[.., dim]",
+         "Reshape trailing feature dimension to `dim` (adjusting sequence rows proportionally).",
+         "reshape(${1:dim})", {"dim"}},
+        {"repeat", "T[..S] >> repeat(times: int, axis?: int) -> T[..S']",
+         "Repeat tensor elements along axis.", "repeat(${1:2}, axis=${2:-1})", {"times", "axis"}},
+        {"where_cond", "C[..S] >> where_cond(then_val: T[..S], else_val: T[..S]) -> T[..S]",
+         "Elementwise ternary select: cond > 0 ? then_val : else_val.",
+         "where_cond(${1:a}, ${2:b})", {"then_val", "else_val"}},
+        {"conv2d", "T[B, HW, Cin] >> conv2d(weight, bias?, stride?, padding?, dilation?, groups?, in_h?, in_w?, kernel_h?, kernel_w?) -> T[B, HW_out, Cout]",
+         "2D Spatial Convolution over flattened [H*W, C] feature maps (supports depthwise groups=Cin).",
+         "conv2d(${1:w}, ${2:b}, stride=${3:1}, padding=${4:1})",
+         {"weight", "bias", "stride", "padding", "dilation", "groups", "in_h", "in_w", "kernel_h", "kernel_w"}},
+        {"groupnorm", "T[.., C] >> groupnorm(weight?: W[C], bias?: W[C], groups?: int, eps?: float) -> T[.., C]",
+         "Group Normalization across channel groups (default groups=32).",
+         "groupnorm(${1:w}, ${2:b}, groups=${3:32})", {"weight", "bias", "groups", "eps"}},
+        {"avg_pool2d", "T[B, HW, C] >> avg_pool2d(kernel?: int, stride?: int, padding?: int, in_h?: int, in_w?: int) -> T[B, HW_out, C]",
+         "2D spatial average pooling.", "avg_pool2d(kernel=${1:2}, stride=${2:2})", {"kernel", "stride", "padding", "in_h", "in_w"}},
+        {"max_pool2d", "T[B, HW, C] >> max_pool2d(kernel?: int, stride?: int, padding?: int, in_h?: int, in_w?: int) -> T[B, HW_out, C]",
+         "2D spatial max pooling.", "max_pool2d(kernel=${1:2}, stride=${2:2})", {"kernel", "stride", "padding", "in_h", "in_w"}},
+        {"upsample2d", "T[B, HW, C] >> upsample2d(scale?: int, in_h?: int, in_w?: int) -> T[B, HW_out, C]",
+         "2D nearest-neighbor spatial upsampling.", "upsample2d(scale=${1:2})", {"scale", "in_h", "in_w"}},
+        {"rope_2d", "T[B, HW, D] >> rope_2d(freqs?, n_head?, head_dim?, rope_base?, in_h?, in_w?) -> T[B, HW, D]",
+         "2D Spatial Rotary Positional Embedding for Vision / Diffusion Transformers.",
+         "rope_2d(n_head=${1:a.n_head}, head_dim=${2:a.head_dim})", {"freqs", "n_head", "head_dim", "rope_base", "in_h", "in_w"}},
         {"scale", "T[..S] >> scale(factor_or_weight) -> T[..S]",
          "Multiply tensor by a scalar constant or learned scalar weight.", "scale(${1:1.0})", {"factor"}},
         {"logit_softcap", "T[..S] >> logit_softcap(cap: float) -> T[..S]",
@@ -1138,6 +1198,136 @@ private:
         return unified;
     }
 
+    bool is_const_one(const SymDim& d) const {
+        if (d.concrete.has_value()) return *d.concrete == 1;
+        if (!d.is_unknown && !d.is_ellipsis && !d.expr_str.empty()) {
+            auto it = arch_const_ints_.find(d.expr_str);
+            if (it != arch_const_ints_.end()) return it->second == 1;
+        }
+        return false;
+    }
+
+    OomType broadcast_tensor_types(const OomType& a, const OomType& b,
+                                   const SourceSpan& sp, const std::string& ctx) {
+        if (a.kind == OomType::Kind::Error || b.kind == OomType::Kind::Error) {
+            return OomType::scalar(OomType::Kind::Error);
+        }
+        if (a.kind != OomType::Kind::Tensor || b.kind != OomType::Kind::Tensor) {
+            error(sp, ctx + ": expected tensor operands, got " + a.to_string() + " and " + b.to_string(),
+                  "E033", "expected tensor operands", "check operand types");
+            return OomType::scalar(OomType::Kind::Error);
+        }
+        if (a.dtype != b.dtype && a.dtype != DType::UNKNOWN && b.dtype != DType::UNKNOWN) {
+            error(sp, ctx + ": dtype mismatch (" + oom_dtype_str(a.dtype) + " vs " + oom_dtype_str(b.dtype) + ")",
+                  "E030", "tensor dtype mismatch", "align element dtypes");
+            return a;
+        }
+        const bool a_ell = has_leading_ellipsis(a);
+        const bool b_ell = has_leading_ellipsis(b);
+
+        // 1D broadcast: `[.., D]` op `[D]` or `[.., D]` op `[1]` (either order)
+        if (!a_ell && a.dims.size() == 1 && (b_ell || b.dims.size() >= 2)) {
+            if (!b.dims.empty() && !b.dims.back().is_ellipsis &&
+                !is_const_one(a.dims[0]) && !is_const_one(b.dims.back()) &&
+                !sym_dims_compatible(a.dims[0], b.dims.back())) {
+                error(sp, ctx + ": broadcast dim mismatch (" + a.to_string() + " vs " + b.to_string() + ")",
+                      "E032", "trailing dim mismatch", "align trailing feature dimension or broadcast dim 1");
+            }
+            return b;
+        }
+        if (!b_ell && b.dims.size() == 1 && (a_ell || a.dims.size() >= 2)) {
+            if (!a.dims.empty() && !a.dims.back().is_ellipsis &&
+                !is_const_one(b.dims[0]) && !is_const_one(a.dims.back()) &&
+                !sym_dims_compatible(b.dims[0], a.dims.back())) {
+                error(sp, ctx + ": broadcast dim mismatch (" + a.to_string() + " vs " + b.to_string() + ")",
+                      "E032", "trailing dim mismatch", "align trailing feature dimension or broadcast dim 1");
+            }
+            return a;
+        }
+
+        // Same rank or leading-ellipsis broadcast (allowing dim == 1 on either side)
+        if (!a_ell && !b_ell && a.dims.size() != b.dims.size()) {
+            error(sp,
+                  ctx + ": tensor rank mismatch (" + a.to_string() + " vs " + b.to_string() + ")",
+                  "E031", "incompatible tensor ranks",
+                  "broadcasting supports matching ranks (with dim 1) or 1D [D]/[1] right-aligned broadcast");
+            return a;
+        }
+
+        std::vector<SymDim> out_dims;
+        if (!a_ell && !b_ell) {
+            out_dims.reserve(a.dims.size());
+            for (size_t i = 0; i < a.dims.size(); ++i) {
+                const auto& da = a.dims[i];
+                const auto& db = b.dims[i];
+                if (is_const_one(da)) {
+                    out_dims.push_back(db);
+                } else if (is_const_one(db)) {
+                    out_dims.push_back(da);
+                } else if (sym_dims_compatible(da, db)) {
+                    out_dims.push_back(unify_dim(da, db));
+                } else {
+                    error(sp,
+                          ctx + ": dimension " + std::to_string(i) + " mismatch (" +
+                              da.to_string() + " vs " + db.to_string() + "; " +
+                              a.to_string() + " vs " + b.to_string() + ")",
+                          "E032", "dim " + std::to_string(i) + " mismatch",
+                          "ensure matching dimensions or dim 1 for broadcasting");
+                    out_dims.push_back(da);
+                }
+            }
+            return OomType::tensor(a.dtype, std::move(out_dims));
+        }
+
+        // At least one side has leading `..`
+        const size_t a_tail = a_ell ? (a.dims.size() - 1) : a.dims.size();
+        const size_t b_tail = b_ell ? (b.dims.size() - 1) : b.dims.size();
+        const size_t cmp_tail = std::min(a_tail, b_tail);
+        out_dims = (!a_ell) ? a.dims : ((!b_ell) ? b.dims : ((a.dims.size() >= b.dims.size()) ? a.dims : b.dims));
+        for (size_t k = 0; k < cmp_tail; ++k) {
+            const auto& da = a.dims[a.dims.size() - cmp_tail + k];
+            const auto& db = b.dims[b.dims.size() - cmp_tail + k];
+            SymDim res_d = da;
+            if (is_const_one(da)) {
+                res_d = db;
+            } else if (is_const_one(db)) {
+                res_d = da;
+            } else if (sym_dims_compatible(da, db)) {
+                res_d = unify_dim(da, db);
+            } else {
+                error(sp,
+                      ctx + ": trailing dimension mismatch (" + da.to_string() + " vs " + db.to_string() +
+                          "; " + a.to_string() + " vs " + b.to_string() + ")",
+                      "E032", "trailing dim mismatch",
+                      "ensure trailing dimensions match or use dim 1 for broadcasting");
+            }
+            if (out_dims.size() >= cmp_tail) {
+                out_dims[out_dims.size() - cmp_tail + k] = res_d;
+            }
+        }
+        return OomType::tensor(a.dtype, std::move(out_dims));
+    }
+
+    OomType check_tensor_weight_broadcast(const OomType& tensor_ty, const OomType& weight_ty,
+                                          const SourceSpan& sp, const std::string& ctx) {
+        if (weight_ty.dims.size() != 1) {
+            error(sp,
+                  ctx + ": elementwise weight operand must be 1D [D] or [1], got " + weight_ty.to_string(),
+                  "E031", "expected 1D weight", "use `>> linear(w)` for 2D matrix weights or declare a 1D scale/bias weight");
+            return OomType::scalar(OomType::Kind::Error);
+        }
+        if (!tensor_ty.dims.empty() && !tensor_ty.dims.back().is_ellipsis &&
+            !is_const_one(weight_ty.dims[0]) && !is_const_one(tensor_ty.dims.back()) &&
+            !sym_dims_compatible(weight_ty.dims[0], tensor_ty.dims.back())) {
+            error(sp,
+                  ctx + ": 1D weight dim " + weight_ty.dims[0].to_string() +
+                      " does not match tensor trailing dim " + tensor_ty.dims.back().to_string(),
+                  "E032", "weight feature dim mismatch",
+                  "declare the 1D weight with size " + tensor_ty.dims.back().to_string() + " or 1");
+        }
+        return tensor_ty;
+    }
+
     bool tensors_compatible(const OomType& expected, const OomType& actual,
                             const SourceSpan& sp, const std::string& ctx, bool check_dtype = true) {
         if (expected.kind == OomType::Kind::Error || actual.kind == OomType::Kind::Error) return true;
@@ -2071,11 +2261,20 @@ private:
                     return OomType::scalar(OomType::Kind::Bool);
                 }
                 if (e->op == TokenKind::Minus) {
+                    if (sub.kind == OomType::Kind::Tensor) {
+                        if (!is_float_dtype(sub.dtype)) {
+                            error(e->span,
+                                  "Unary '-' on tensor requires floating-point dtype, got " + sub.to_string(),
+                                  "E030", "expected float tensor", "negation is supported on f32/f16/bf16 tensors");
+                            return OomType::scalar(OomType::Kind::Error);
+                        }
+                        return sub;
+                    }
                     if (!is_numeric_type(sub)) {
                         error(e->span,
-                              "Unary '-' requires numeric operand (int or float), got " + sub.to_string(),
+                              "Unary '-' requires numeric or tensor operand, got " + sub.to_string(),
                               "E033",
-                              "expected int or float",
+                              "expected int, float, or tensor",
                               "unary '-' cannot be applied to " + sub.to_string());
                         return OomType::scalar(OomType::Kind::Error);
                     }
@@ -2108,16 +2307,50 @@ private:
                 if (e->op == TokenKind::Plus && lt.kind == OomType::Kind::String && rt.kind == OomType::Kind::String) {
                     return OomType::scalar(OomType::Kind::String);
                 }
-                if (!is_numeric_type(lt) || !is_numeric_type(rt)) {
-                    std::string hint = "both operands must be int or float";
-                    if (lt.kind == OomType::Kind::Tensor || rt.kind == OomType::Kind::Tensor) {
-                        hint = "for tensor elementwise math use pipeline ops `a >> add(b)` or `a >> mul(b)`, not `+`/`*`";
+                // Infix tensor arithmetic: +, -, *, / on (Tensor op Tensor), (Tensor op scalar), (Tensor op 1D Weight)
+                const bool is_tensor_arith_op =
+                    (e->op == TokenKind::Plus || e->op == TokenKind::Minus ||
+                     e->op == TokenKind::Star || e->op == TokenKind::Slash);
+                if (is_tensor_arith_op &&
+                    (lt.kind == OomType::Kind::Tensor || rt.kind == OomType::Kind::Tensor)) {
+                    const std::string op_ctx = std::string("Tensor operator '") + token_kind_name(e->op) + "'";
+                    if (lt.kind == OomType::Kind::Tensor && rt.kind == OomType::Kind::Tensor) {
+                        return broadcast_tensor_types(lt, rt, e->span, op_ctx);
                     }
+                    if (lt.kind == OomType::Kind::Tensor && is_numeric_type(rt)) {
+                        return lt;
+                    }
+                    if (is_numeric_type(lt) && rt.kind == OomType::Kind::Tensor) {
+                        if (e->op == TokenKind::Slash) {
+                            error(e->span,
+                                  "Dividing a scalar by a tensor (`scalar / tensor`) is not supported directly",
+                                  "E033", "unsupported scalar / tensor",
+                                  "use `>> rsqrt()` or divide by a scalar (`tensor / scalar`)");
+                            return OomType::scalar(OomType::Kind::Error);
+                        }
+                        return rt;
+                    }
+                    if (lt.kind == OomType::Kind::Tensor && rt.kind == OomType::Kind::Weight) {
+                        return check_tensor_weight_broadcast(lt, rt, e->span, op_ctx);
+                    }
+                    if (lt.kind == OomType::Kind::Weight && rt.kind == OomType::Kind::Tensor) {
+                        if (e->op == TokenKind::Slash) {
+                            error(e->span,
+                                  "Dividing a 1D weight by a tensor is not supported directly",
+                                  "E033", "unsupported weight / tensor",
+                                  "write `tensor / weight` instead");
+                            return OomType::scalar(OomType::Kind::Error);
+                        }
+                        return check_tensor_weight_broadcast(rt, lt, e->span, op_ctx);
+                    }
+                }
+                if (!is_numeric_type(lt) || !is_numeric_type(rt)) {
+                    std::string hint = "both operands must be int or float (or Tensor with +, -, *, /)";
                     error(e->span,
-                          "Arithmetic operator requires numeric operands, got " +
+                          "Arithmetic operator requires numeric or compatible tensor operands, got " +
                               lt.to_string() + " and " + rt.to_string(),
                           "E033",
-                          "non-numeric operand",
+                          "incompatible arithmetic operand",
                           hint);
                     return OomType::scalar(OomType::Kind::Error);
                 }
@@ -3007,7 +3240,7 @@ private:
             return in_ty;
         }
 
-        if (op == "rope_neox") {
+        if (op == "rope_neox" || op == "rope_2d") {
             return in_ty;
         }
 
@@ -3103,16 +3336,39 @@ private:
             return in_ty;
         }
 
-        if (op == "add" || op == "mul" || op == "swiglu" || op == "geglu") {
-            const char* arg_name = (op == "swiglu" || op == "geglu") ? "gate" : "other";
-            auto ot = arg_ty_for(0, arg_name);
+        if (op == "add" || op == "mul" || op == "sub" || op == "div" || op == "maximum" || op == "minimum") {
+            auto ot = arg_ty_for(0, "other");
+            if (!ot.has_value()) {
+                error(call->span,
+                      op + "() requires an operand argument 'other'",
+                      "E035", "missing argument", "example: `x >> " + op + "(other)`");
+                return OomType::scalar(OomType::Kind::Error);
+            }
+            if (ot->kind == OomType::Kind::Error) return OomType::scalar(OomType::Kind::Error);
+            if (ot->kind == OomType::Kind::Tensor) {
+                return broadcast_tensor_types(in_ty, *ot, call->span, op + "()");
+            }
+            if (ot->kind == OomType::Kind::Weight) {
+                return check_tensor_weight_broadcast(in_ty, *ot, call->span, op + "()");
+            }
+            if ((op == "add" || op == "sub" || op == "mul" || op == "div") && is_numeric_type(*ot)) {
+                return in_ty;
+            }
+            error(call->span,
+                  op + "() expects a tensor, 1D weight, or scalar operand, got " + ot->to_string(),
+                  "E033", "invalid operand type", "pass a compatible tensor or 1D weight to `" + op + "(...)`");
+            return OomType::scalar(OomType::Kind::Error);
+        }
+
+        if (op == "swiglu" || op == "geglu") {
+            auto ot = arg_ty_for(0, "gate");
             if (!ot.has_value() || ot->kind != OomType::Kind::Tensor) {
                 if (!ot.has_value() || ot->kind != OomType::Kind::Error) {
                     error(call->span,
-                          op + "() requires a tensor argument '" + arg_name + "'",
+                          op + "() requires a tensor argument 'gate'",
                           "E035",
                           "expected tensor argument",
-                          "example: `x >> " + op + "(" + arg_name + ")`");
+                          "example: `x >> " + op + "(gate)`");
                 }
                 return OomType::scalar(OomType::Kind::Error);
             }
@@ -3120,8 +3376,304 @@ private:
             return OomType::tensor(in_ty.dtype, unify_tensor_dims(in_ty, *ot));
         }
 
-        if (op == "relu" || op == "gelu" || op == "silu" || op == "sigmoid" || op == "logit_softcap" || op == "l2_norm") {
+        if (op == "relu" || op == "gelu" || op == "silu" || op == "sigmoid" ||
+            op == "tanh" || op == "exp" || op == "log" || op == "sqrt" || op == "rsqrt" ||
+            op == "sqr" || op == "square" || op == "abs" || op == "neg" ||
+            op == "cos" || op == "sin" || op == "softplus" ||
+            op == "logit_softcap" || op == "l2_norm") {
             return in_ty;
+        }
+
+        if (op == "clamp") {
+            if (auto mn = arg_ty_for(0, "min"); mn.has_value() && !is_numeric_type(*mn) && mn->kind != OomType::Kind::Error) {
+                error(call->span, "clamp() 'min' must be int or float, got " + mn->to_string(),
+                      "E033", "expected numeric min", "example: `x >> clamp(-1.0, 1.0)`");
+            }
+            if (auto mx = arg_ty_for(1, "max"); mx.has_value() && !is_numeric_type(*mx) && mx->kind != OomType::Kind::Error) {
+                error(call->span, "clamp() 'max' must be int or float, got " + mx->to_string(),
+                      "E033", "expected numeric max", "example: `x >> clamp(-1.0, 1.0)`");
+            }
+            return in_ty;
+        }
+
+        if (op == "add_scalar") {
+            auto vt = arg_ty_for(0, "val");
+            if (!vt.has_value()) vt = arg_ty_for(0, "scalar");
+            if (!vt.has_value() || (!is_numeric_type(*vt) && vt->kind != OomType::Kind::Error)) {
+                error(call->span,
+                      "add_scalar() requires a numeric scalar argument",
+                      "E035", "expected int or float scalar", "example: `x >> add_scalar(1e-5)`");
+            }
+            return in_ty;
+        }
+
+        if (op == "reduce_mean" || op == "reduce_sum" || op == "reduce_max") {
+            int64_t axis = -1;
+            bool keepdim = true;
+            if (const NamedArg* aa = find_arg(call, 0, "axis")) {
+                if (auto av = try_const_int(aa->value)) axis = *av;
+            }
+            if (const NamedArg* ka = find_arg(call, 1, "keepdim")) {
+                if (ka->value && ka->value->kind == Expr::Kind::BoolLit) keepdim = ka->value->bool_val;
+            }
+            std::vector<SymDim> out_dims = in_ty.dims;
+            if (!out_dims.empty()) {
+                const bool ell = has_leading_ellipsis(in_ty);
+                const int64_t r = static_cast<int64_t>(out_dims.size());
+                int64_t idx = (axis < 0) ? (r + axis) : axis;
+                if (ell && axis >= 0) {
+                    // With leading ellipsis, positive axis cannot resolve statically; keep trailing unknown
+                    return OomType::tensor(in_ty.dtype, out_dims);
+                }
+                const int64_t min_idx = ell ? 1 : 0;
+                if (idx < min_idx || idx >= r) {
+                    error(call->span,
+                          op + "() axis " + std::to_string(axis) + " out of range for " + in_ty.to_string(),
+                          "E037", "axis out of range", "use axis=-1 for the last feature dimension");
+                } else if (keepdim) {
+                    out_dims[static_cast<size_t>(idx)] = SymDim::constant(1);
+                } else {
+                    out_dims.erase(out_dims.begin() + static_cast<ptrdiff_t>(idx));
+                    if (out_dims.empty()) out_dims.push_back(SymDim::constant(1));
+                }
+            }
+            return OomType::tensor(in_ty.dtype, std::move(out_dims));
+        }
+
+        if (op == "softmax") {
+            if (const NamedArg* aa = find_arg(call, 0, "axis")) {
+                if (auto av = try_const_int(aa->value); av.has_value() && !has_leading_ellipsis(in_ty)) {
+                    const int64_t r = static_cast<int64_t>(in_ty.dims.size());
+                    const int64_t idx = (*av < 0) ? (r + *av) : *av;
+                    if (idx < 0 || idx >= r) {
+                        error(aa->value->span,
+                              "softmax() axis " + std::to_string(*av) + " out of range for rank " + std::to_string(r),
+                              "E037", "axis out of range", "use axis=-1");
+                    }
+                }
+            }
+            return in_ty;
+        }
+
+        if (op == "matmul") {
+            auto bt = arg_ty_for(0, "other");
+            if (!bt.has_value() || bt->kind != OomType::Kind::Tensor) {
+                if (!bt.has_value() || bt->kind != OomType::Kind::Error) {
+                    error(call->span,
+                          "matmul() requires a tensor right-hand operand",
+                          "E035", "expected tensor", "example: `q >> matmul(k, transpose_b=true)`");
+                }
+                return OomType::scalar(OomType::Kind::Error);
+            }
+            bool transpose_b = false;
+            if (const NamedArg* tb = find_arg(call, 1, "transpose_b")) {
+                if (tb->value && tb->value->kind == Expr::Kind::BoolLit) transpose_b = tb->value->bool_val;
+            }
+            const size_t a_fixed = has_leading_ellipsis(in_ty) ? (in_ty.dims.size() - 1) : in_ty.dims.size();
+            const size_t b_fixed = has_leading_ellipsis(*bt) ? (bt->dims.size() - 1) : bt->dims.size();
+            if (a_fixed < 2 || b_fixed < 2) {
+                error(call->span,
+                      "matmul() requires at least 2D tensors [.., M, K] and [.., K, N], got " +
+                          in_ty.to_string() + " and " + bt->to_string(),
+                      "E031", "expected >= 2D tensors", "ensure both matmul operands have rank >= 2");
+                return OomType::scalar(OomType::Kind::Error);
+            }
+            const SymDim& m_dim  = in_ty.dims[in_ty.dims.size() - 2];
+            const SymDim& k1_dim = in_ty.dims[in_ty.dims.size() - 1];
+            const SymDim& k2_dim = transpose_b ? bt->dims[bt->dims.size() - 1] : bt->dims[bt->dims.size() - 2];
+            const SymDim& n_dim  = transpose_b ? bt->dims[bt->dims.size() - 2] : bt->dims[bt->dims.size() - 1];
+            if (!sym_dims_compatible(k1_dim, k2_dim)) {
+                error(call->span,
+                      "matmul() inner contraction dim mismatch: LHS K=" + k1_dim.to_string() +
+                          " vs RHS K=" + k2_dim.to_string() +
+                          (transpose_b ? " (transpose_b=true)" : ""),
+                      "E032", "inner dim mismatch",
+                      "ensure LHS last dim matches RHS contracting dim (or set transpose_b=true)");
+            }
+            std::vector<SymDim> out_dims = in_ty.dims;
+            out_dims[out_dims.size() - 2] = m_dim;
+            out_dims[out_dims.size() - 1] = n_dim;
+            return OomType::tensor(compute_float_dt(in_ty.dtype), std::move(out_dims));
+        }
+
+        if (op == "concat") {
+            auto ot = arg_ty_for(0, "other");
+            if (!ot.has_value() || ot->kind != OomType::Kind::Tensor) {
+                if (!ot.has_value() || ot->kind != OomType::Kind::Error) {
+                    error(call->span,
+                          "concat() requires a tensor operand",
+                          "E035", "expected tensor", "example: `a >> concat(b, axis=-1)`");
+                }
+                return OomType::scalar(OomType::Kind::Error);
+            }
+            int64_t axis = -1;
+            if (const NamedArg* aa = find_arg(call, 1, "axis")) {
+                if (auto av = try_const_int(aa->value)) axis = *av;
+            }
+            std::vector<SymDim> out_dims = in_ty.dims;
+            if (!out_dims.empty() && !ot->dims.empty()) {
+                const int64_t r = static_cast<int64_t>(out_dims.size());
+                const int64_t idx = (axis < 0) ? (r + axis) : axis;
+                const int64_t r2 = static_cast<int64_t>(ot->dims.size());
+                const int64_t idx2 = (axis < 0) ? (r2 + axis) : axis;
+                if (idx >= 0 && idx < r && idx2 >= 0 && idx2 < r2) {
+                    const SymDim& d1 = out_dims[static_cast<size_t>(idx)];
+                    const SymDim& d2 = ot->dims[static_cast<size_t>(idx2)];
+                    if (d1.concrete.has_value() && d2.concrete.has_value()) {
+                        out_dims[static_cast<size_t>(idx)] = SymDim::constant(*d1.concrete + *d2.concrete);
+                    } else if (!d1.is_unknown && !d2.is_unknown && !d1.is_ellipsis && !d2.is_ellipsis) {
+                        out_dims[static_cast<size_t>(idx)] = SymDim::symbol(d1.to_string() + " + " + d2.to_string());
+                    } else {
+                        out_dims[static_cast<size_t>(idx)] = SymDim::unknown();
+                    }
+                }
+            }
+            return OomType::tensor(in_ty.dtype, std::move(out_dims));
+        }
+
+        if (op == "reshape") {
+            const NamedArg* da = find_arg(call, 0, "dim");
+            if (!da) {
+                error(call->span, "reshape(dim) requires target trailing feature dimension",
+                      "E035", "missing dim argument", "example: `x >> reshape(a.head_dim)`");
+                return OomType::scalar(OomType::Kind::Error);
+            }
+            std::optional<int64_t> dc;
+            std::string ds = expr_to_sym(da->value, &dc);
+            if (dc && *dc <= 0) {
+                error(da->value->span, "reshape() dim must be > 0", "E037", "invalid dim", "use a positive feature dim");
+            }
+            std::vector<SymDim> out_dims = in_ty.dims;
+            if (out_dims.size() >= 2 && !out_dims[out_dims.size() - 2].is_ellipsis) {
+                out_dims[out_dims.size() - 2] = SymDim::unknown();
+            }
+            if (!out_dims.empty()) {
+                out_dims.back() = dc ? SymDim::constant(*dc)
+                                     : (ds == "_" ? SymDim::unknown() : SymDim::symbol(ds));
+            }
+            return OomType::tensor(in_ty.dtype, std::move(out_dims));
+        }
+
+        if (op == "repeat") {
+            const NamedArg* ta = find_arg(call, 0, "times");
+            if (!ta) ta = find_arg(call, 0, "repeats");
+            if (!ta) {
+                error(call->span, "repeat(times, axis?) requires repeat count",
+                      "E035", "missing repeat count", "example: `x >> repeat(2, axis=-1)`");
+                return OomType::scalar(OomType::Kind::Error);
+            }
+            std::optional<int64_t> tc;
+            std::string ts = expr_to_sym(ta->value, &tc);
+            if (tc && *tc <= 0) {
+                error(ta->value->span, "repeat() times must be > 0", "E037", "invalid repeat count", "use times >= 1");
+            }
+            int64_t axis = -1;
+            if (const NamedArg* aa = find_arg(call, 1, "axis")) {
+                if (auto av = try_const_int(aa->value)) axis = *av;
+            }
+            std::vector<SymDim> out_dims = in_ty.dims;
+            if (!out_dims.empty()) {
+                const int64_t r = static_cast<int64_t>(out_dims.size());
+                const int64_t idx = (axis < 0) ? (r + axis) : axis;
+                if (idx >= 0 && idx < r && !out_dims[static_cast<size_t>(idx)].is_ellipsis) {
+                    auto& d = out_dims[static_cast<size_t>(idx)];
+                    if (d.concrete.has_value() && tc.has_value()) {
+                        d = SymDim::constant(*d.concrete * *tc);
+                    } else if (!d.is_unknown && !ts.empty() && ts != "_") {
+                        d = SymDim::symbol(d.to_string() + " * " + ts);
+                    } else {
+                        d = SymDim::unknown();
+                    }
+                }
+            }
+            return OomType::tensor(in_ty.dtype, std::move(out_dims));
+        }
+
+        if (op == "where_cond") {
+            auto tt = arg_ty_for(0, "then_val");
+            if (!tt.has_value()) tt = arg_ty_for(0, "x");
+            auto et = arg_ty_for(1, "else_val");
+            if (!et.has_value()) et = arg_ty_for(1, "y");
+            if (!tt.has_value() || tt->kind != OomType::Kind::Tensor ||
+                !et.has_value() || et->kind != OomType::Kind::Tensor) {
+                error(call->span,
+                      "where_cond(then_val, else_val) requires two tensor operands",
+                      "E035", "expected (Tensor, Tensor)", "example: `cond >> where_cond(a, b)`");
+                return OomType::scalar(OomType::Kind::Error);
+            }
+            OomType ab = broadcast_tensor_types(*tt, *et, call->span, "where_cond()");
+            return broadcast_tensor_types(in_ty, ab, call->span, "where_cond()");
+        }
+
+        if (op == "conv2d") {
+            auto wt = arg_ty_for(0, "weight");
+            if (!wt.has_value() || wt->kind != OomType::Kind::Weight ||
+                (wt->dims.size() != 4 && wt->dims.size() != 3 && wt->dims.size() != 2)) {
+                error(call->span,
+                      "conv2d() requires weight of shape [Cin, Kh, Kw, Cout], [Cin, K2, Cout], or [Cin, Cout]",
+                      "E031", "expected 2D/3D/4D conv2d weight",
+                      "declare conv2d weight as `f32[c_in, kh, kw, c_out]` (or `f32[1, kh, kw, c_out]` for depthwise)");
+                return OomType::scalar(OomType::Kind::Error);
+            }
+            int64_t stride = 1, padding = 0, kh = 0;
+            bool has_groups = false;
+            std::optional<int64_t> groups_val;
+            if (const NamedArg* sa = find_arg(call, -1, "stride")) {
+                if (auto v = try_const_int(sa->value)) stride = *v;
+            }
+            if (const NamedArg* pa = find_arg(call, -1, "padding")) {
+                if (auto v = try_const_int(pa->value)) padding = *v;
+            }
+            if (const NamedArg* ga = find_arg(call, -1, "groups")) {
+                has_groups = true;
+                groups_val = try_const_int(ga->value);
+            }
+            if (const NamedArg* kha = find_arg(call, -1, "kernel_h")) {
+                if (auto v = try_const_int(kha->value)) kh = *v;
+            } else if (wt->dims.size() == 4 && wt->dims[1].concrete.has_value()) {
+                kh = *wt->dims[1].concrete;
+            }
+            if (!has_groups || (groups_val.has_value() && *groups_val == 1)) {
+                if (!in_ty.dims.empty() && !in_ty.dims.back().is_ellipsis &&
+                    !sym_dims_compatible(in_ty.dims.back(), wt->dims[0])) {
+                    error(call->span,
+                          "conv2d() input channel mismatch: " + in_ty.dims.back().to_string() +
+                              " vs weight Cin " + wt->dims[0].to_string(),
+                          "E032", "channel count mismatch",
+                          "match weight dim[0] to input channels (or set `groups=` for depthwise/grouped conv2d)");
+                }
+            }
+            std::vector<SymDim> out_dims = in_ty.dims;
+            const bool same_spatial = (stride == 1 && kh > 0 && 2 * padding == kh - 1);
+            if (!same_spatial && out_dims.size() >= 2 && !out_dims[out_dims.size() - 2].is_ellipsis) {
+                out_dims[out_dims.size() - 2] = SymDim::unknown();
+            }
+            if (!out_dims.empty()) out_dims.back() = wt->dims.back();
+            return OomType::tensor(compute_float_dt(in_ty.dtype), std::move(out_dims));
+        }
+
+        if (op == "groupnorm") {
+            if (auto wt = arg_ty_for(0, "weight"); wt.has_value() && wt->kind != OomType::Kind::Error) {
+                if (wt->kind != OomType::Kind::Weight || wt->dims.size() != 1) {
+                    error(call->span, "groupnorm() weight must be 1D [C], got " + wt->to_string(),
+                          "E031", "expected 1D weight", "declare groupnorm weight as `f32[C]`");
+                }
+            }
+            if (auto bt = arg_ty_for(1, "bias"); bt.has_value() && bt->kind != OomType::Kind::Error) {
+                if (bt->kind != OomType::Kind::Weight || bt->dims.size() != 1) {
+                    error(call->span, "groupnorm() bias must be 1D [C], got " + bt->to_string(),
+                          "E031", "expected 1D bias", "declare groupnorm bias as `f32[C]`");
+                }
+            }
+            return in_ty;
+        }
+
+        if (op == "avg_pool2d" || op == "max_pool2d" || op == "upsample2d") {
+            std::vector<SymDim> out_dims = in_ty.dims;
+            if (out_dims.size() >= 2 && !out_dims[out_dims.size() - 2].is_ellipsis) {
+                out_dims[out_dims.size() - 2] = SymDim::unknown();
+            }
+            return OomType::tensor(in_ty.dtype, std::move(out_dims));
         }
 
         if (op == "scale") {

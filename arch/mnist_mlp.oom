@@ -1,23 +1,25 @@
 @arch("mnist_mlp")
 
+@use("models/mnist_mlp/mnist_mlp.gguf")
 fn arch(cfg: Config) -> Arch {
-    let in_dim  = cfg.int("in_dim", 784);
+    // The following code is generated from @use; please do not modify.
     let hidden1 = cfg.int("hidden1", 128);
     let hidden2 = cfg.int("hidden2", 64);
+    let in_dim  = cfg.int("in_dim", 784);
     let out_dim = cfg.int("out_dim", 10);
 
-    weight w1("fc1.weight"): f32[in_dim, hidden1]  init(he_normal);
-    weight b1("fc1.bias"):   f32[hidden1]          init(zeros);
-    weight w2("fc2.weight"): f32[hidden1, hidden2] init(he_normal);
-    weight b2("fc2.bias"):   f32[hidden2]          init(zeros);
-    weight w3("fc3.weight"): f32[hidden2, out_dim] init(xavier_uniform);
-    weight b3("fc3.bias"):   f32[out_dim]          init(zeros);
+    weight fc1("fc1.weight"):    f32[in_dim, hidden1];
+    weight fc1_bias("fc1.bias"): f32[hidden1];
+    weight fc2("fc2.weight"):    f32[hidden1, hidden2];
+    weight fc2_bias("fc2.bias"): f32[hidden2];
+    weight fc3("fc3.weight"):    f32[hidden2, out_dim];
+    weight fc3_bias("fc3.bias"): f32[out_dim];
 }
 
 fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] {
-    let h1 = x >> linear(a.w1, a.b1) >> relu();
-    let h2 = h1 >> linear(a.w2, a.b2) >> relu();
-    return h2 >> linear(a.w3, a.b3);
+    let h1 = x >> linear(a.fc1, a.fc1_bias) >> relu();
+    let h2 = h1 >> linear(a.fc2, a.fc2_bias) >> relu();
+    return h2 >> linear(a.fc3, a.fc3_bias);
 }
 
 fn train(a: Arch, cfg: Config) -> TrainSpec {

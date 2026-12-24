@@ -4,18 +4,58 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
 namespace {
 
+bool apply_oom_use_on_disk(const std::string& oom_path, const std::string& model_path) {
+    namespace fs = std::filesystem;
+    std::string target = oom_path;
+    if (target.empty() && !model_path.empty()) {
+        std::error_code ec;
+        if (fs::is_directory(model_path, ec)) {
+            fs::path local = fs::path(model_path) / "model.oom";
+            if (fs::exists(local, ec)) target = local.string();
+        }
+    }
+    if (target.empty()) return true;
+    std::ifstream ifs(target);
+    if (!ifs.is_open()) {
+        std::fprintf(stderr, "[llmoo_shared_prefix] --apply-use: failed to open %s\n", target.c_str());
+        return false;
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    ifs.close();
+    const std::string base_dir = fs::path(target).parent_path().string();
+    auto sync = llmoo::oom::sync_oom_use_directive(oss.str(), /*apply_conflict=*/true, base_dir);
+    if (!sync.ok) {
+        std::fprintf(stderr, "[llmoo_shared_prefix] --apply-use failed on %s: %s\n",
+                     target.c_str(), sync.error_message.c_str());
+        return false;
+    }
+    if (sync.changed) {
+        std::ofstream ofs(target, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open() || !ofs.write(sync.new_source.data(), static_cast<std::streamsize>(sync.new_source.size()))) {
+            std::fprintf(stderr, "[llmoo_shared_prefix] --apply-use: failed writing %s\n", target.c_str());
+            return false;
+        }
+        std::printf("[llmoo_shared_prefix] Applied latest @use(\"%s\") to %s\n", sync.use_path.c_str(), target.c_str());
+    }
+    return true;
+}
+
 void print_usage(const char* prog) {
     std::fprintf(stderr,
                  "Usage:\n"
                  "  1) Parity & Demo mode:\n"
-                 "     %s <model> [--prefix <text>] [--suffix <s1>] [--suffix <s2>]... [--max-tokens 64] [--no-verify]\n"
+                 "     %s <model> [--oom <script.oom>] [--apply-use] [--prefix <text>] [--suffix <s1>] [--suffix <s2>]... [--max-tokens 64] [--no-verify]\n"
                  "  2) Benchmark suite mode (B=1,2,4,8,16 vs independent sequential runs):\n"
-                 "     %s --bench <model> [prefix_tokens=512] [n_gen=64] [runs=3]\n",
+                 "     %s --bench <model> [--oom <script.oom>] [--apply-use] [prefix_tokens=512] [n_gen=64] [runs=3]\n",
                  prog, prog);
 }
 
@@ -47,10 +87,13 @@ std::string build_long_prefix(llmoo::Model& model, int target_tokens) {
     return trimmed;
 }
 
-int run_benchmark(const char* model_path, int target_prefix_tokens, int n_gen, int runs) {
+int run_benchmark(const char* model_path, const std::string& oom_path, int target_prefix_tokens, int n_gen, int runs) {
     const int max_ctx = target_prefix_tokens + n_gen + 256;
     llmoo::Model model;
-    if (!model.init(model_path, max_ctx)) {
+    const bool init_ok = oom_path.empty()
+                             ? model.init(model_path, max_ctx)
+                             : model.init_from_oom(model_path, oom_path.c_str(), max_ctx);
+    if (!init_ok) {
         std::fprintf(stderr, "[llmoo_shared_prefix] Failed to init model: %s\n", model_path);
         return 1;
     }
@@ -197,26 +240,24 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    if (std::strcmp(argv[1], "--bench") == 0) {
-        if (argc < 3) {
-            print_usage(argv[0]);
-            return 1;
-        }
-        const char* model_path = argv[2];
-        const int   p_toks     = (argc >= 4) ? std::atoi(argv[3]) : 512;
-        const int   n_gen      = (argc >= 5) ? std::atoi(argv[4]) : 64;
-        const int   runs       = (argc >= 6) ? std::atoi(argv[5]) : 3;
-        return run_benchmark(model_path, p_toks, n_gen, runs);
-    }
-
+    bool        bench_mode = false;
+    bool        apply_use  = false;
+    std::string oom_path;
     std::string model_path;
     std::string prefix;
     std::vector<std::string> suffixes;
+    std::vector<const char*> bench_pos;
     int  max_tokens = 48;
     bool verify     = true;
 
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--prefix") == 0 && i + 1 < argc) {
+        if (std::strcmp(argv[i], "--bench") == 0) {
+            bench_mode = true;
+        } else if (std::strcmp(argv[i], "--apply-use") == 0) {
+            apply_use = true;
+        } else if (std::strcmp(argv[i], "--oom") == 0 && i + 1 < argc) {
+            oom_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--prefix") == 0 && i + 1 < argc) {
             prefix = argv[++i];
         } else if (std::strcmp(argv[i], "--suffix") == 0 && i + 1 < argc) {
             suffixes.push_back(argv[++i]);
@@ -227,13 +268,36 @@ int main(int argc, char* argv[]) {
         } else if (std::strcmp(argv[i], "-h") == 0 || std::strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
             return 0;
-        } else if (model_path.empty() && argv[i][0] != '-') {
-            model_path = argv[i];
+        } else if (argv[i][0] != '-') {
+            if (bench_mode) {
+                bench_pos.push_back(argv[i]);
+            } else if (model_path.empty()) {
+                model_path = argv[i];
+            }
         }
+    }
+
+    if (bench_mode) {
+        if (bench_pos.empty()) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        const char* b_model = bench_pos[0];
+        const int   p_toks  = (bench_pos.size() >= 2) ? std::atoi(bench_pos[1]) : 512;
+        const int   n_gen   = (bench_pos.size() >= 3) ? std::atoi(bench_pos[2]) : 64;
+        const int   runs    = (bench_pos.size() >= 4) ? std::atoi(bench_pos[3]) : 3;
+        if (apply_use && !apply_oom_use_on_disk(oom_path, b_model)) {
+            return 1;
+        }
+        return run_benchmark(b_model, oom_path, p_toks, n_gen, runs);
     }
 
     if (model_path.empty()) {
         print_usage(argv[0]);
+        return 1;
+    }
+
+    if (apply_use && !apply_oom_use_on_disk(oom_path, model_path)) {
         return 1;
     }
 
@@ -253,7 +317,10 @@ int main(int argc, char* argv[]) {
     }
 
     llmoo::Model model;
-    if (!model.init(model_path.c_str(), 4096)) {
+    const bool init_ok = oom_path.empty()
+                             ? model.init(model_path.c_str(), 4096)
+                             : model.init_from_oom(model_path.c_str(), oom_path.c_str(), 4096);
+    if (!init_ok) {
         std::fprintf(stderr, "[llmoo_shared_prefix] Failed to load model: %s\n", model_path.c_str());
         return 1;
     }

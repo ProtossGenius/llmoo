@@ -41,7 +41,7 @@ This document is the engineering guide for developers and AI agents working on `
        └─ execute / execute_greedy / decode_greedy_steps / forward_batch / train_step / train_step_tokens / train_step_mse
 ```
 
-> **Note for `.oom` DSL authoring & training**: See [`OOM-AGENT.md`](OOM-AGENT.md) for the complete `.oom` language reference (`fn arch`, `fn forward`, optional `fn train`, diagnostic codes `E001`–`E055`/`W001`, `DatasetLoaderRegistry`, and `OomLspSession`).
+> **Note for `.oom` DSL authoring & training**: See [`OOM-AGENT.md`](OOM-AGENT.md) for the complete `.oom` language reference (persistent `@use("...")` + `--apply-use`, `fn arch`, `fn forward`, infix tensor arithmetic, 27 mainstream ops, 8 `arch/blocks/*.oom` custom blocks, optional `fn train`, diagnostic codes `E001`–`E057`/`W001`–`W002`, `DatasetLoaderRegistry`, `OomLspSession`, and the [`ProtossGenius/llmoo-nvim`](https://github.com/ProtossGenius/llmoo-nvim) Neovim plugin).
 
 ### Key Directories & Files
 
@@ -60,7 +60,7 @@ This document is the engineering guide for developers and AI agents working on `
 | `include/llmoo/oom/*` & `src/oom/*` | Strongly-typed `.oom` DSL frontend (`llmoo_oom`: lexer, parser, symbolic shape typechecker, IR / `ParamSpec` / `CompiledTrainSpec` compiler, human-readable diagnostics, and reusable in-memory `OomLspSession` with VFS `import` overlay) |
 | `tools/oom_lsp/oom_lsp.cpp` | Standalone C++20 LSP 3.17 stdio wrapper over `OomLspSession` (`oom-lsp`, zero backend dependency); reusable directly inside upcoming `web/` Web Studio WASM Monaco integration |
 | `OOM-AGENT.md` | Complete `.oom` language & training DSL guide (`fn arch`, `fn forward`, `fn train`, diagnostic codes, plugin dataset loaders, `OomLspSession`) |
-| `arch/**/*.oom` & `cmake/embed_oom.py` | **All model architecture definitions** (`qwen2`, `qwen3`, `qwen3_5`, `qwen4`, `muse_glimmer`, `gemma3`, `gemma4`, `hunyuan`, `llama`/`mistral`, `llama2c`, `deepseek_mla`, `qwen_vision`, `whisper`, `embedding`, `codec_tts`, `image_gen`, `mnist_mlp`) plus reusable importable sub-graph blocks (`arch/blocks/swiglu_ffn.oom`), embedded at build time and hot-overridable via `--oom` |
+| `arch/**/*.oom` & `cmake/embed_oom.py` | **All 17 model architecture definitions** (all using persistent `@use("models/...")` directly above `@use`-synthesized `fn arch`: `qwen2`, `qwen3`, `qwen3_5`, `qwen4`, `muse_glimmer`, `gemma3`, `gemma4`, `hunyuan`, `llama`/`mistral`, `llama2c`, `deepseek_mla`, `qwen_vision`, `whisper`, `embedding`, `codec_tts`, `image_gen`, `mnist_mlp`) plus **8 reusable custom blocks** (`arch/blocks/{swiglu_ffn,rmsnorm_block,layernorm_block,swiglu_act,dyt_norm,adaln_zero,sdpa_attention,convnext_block}.oom`), embedded at build time and hot-overridable via `--oom` / `--apply-use` |
 | `web/assets/` | Compact demo assets for native tests and upcoming `web/` Web Studio (`llama2c/{stories260K.bin,tokenizer.bin,tinystories_sample.txt}` and balanced real IDX `mnist_subset/`) |
 | `include/llmoo/media/*` & `src/media/*` | Zero-dependency WAV PCM16/float32 + 80-bin Log-Mel + TTS/Voice-Conversion DSP (`audio_dsp`) and RFC-compliant PNG + Base64 I/O (`image_io`) |
 | `include/llmoo/server/openai_api.hpp` & `src/server/openai_api.cpp` | OpenAI-compatible HTTP/SSE (`/v1/responses`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/audio/{transcriptions,speech,voice_conversion}`, `/v1/images/generations`, `/v1/shared_prefix/*`) |
@@ -128,6 +128,22 @@ All operators are registered via `LLMOO_OP_LIST(X)` in `include/llmoo/ir/ops.hpp
 | `QSA_ATTENTION` | `mixed >> qsa_attention(pfx, k, v, idx_k) >> branch` | `in0=mixed` -> `out=branch` | `weight=pfx`; `cache_refs={k, v, idx_k}` (Partial RoPE + Indexer block Top-K sparse mask + sigmoid output gate) | Full / Stub / Stub |
 | `SPARSE_MOE` | `mixed >> sparse_moe(pfx) >> branch` | `in0=mixed` -> `out=branch` | `weight=pfx` (Router Top-K + SwitchGLU routed experts + gated shared expert) | Full / Stub / Stub |
 | `CASCADE_GQA_ATTENTION` | `q >> cascade_gqa_attention(pk, pv, sk, sv) >> o` | `in0=Q, in1=K_suf, in2=V_suf` -> `out` | `cache_refs={prefix_k, prefix_v}` (Split-P Hydragen prefix KV + private suffix LSE merge) | Full / Reuse / Reuse |
+
+### 2.3 Extended Mainstream Primitive Ops (`LLMOO_HAS_EXTENDED_OPS`, 27 Ops) & Equivalence Folding
+
+In addition to the 37 core & composite ops above, `llmoo` exposes 27 mainstream tensor primitives across `.oom` (including infix `+`, `-`, `*`, `/`, unary `-`), `ModelIR`, and all 5 backends:
+- **Unary pointwise**: `TANH`, `EXP`, `LOG`, `SQRT`, `RSQRT`, `SQR`, `ABS`, `NEG`, `COS`, `SIN`, `CLAMP`, `SOFTPLUS`, `ADD_SCALAR`.
+- **Binary / broadcast & selection**: `EW_SUB`, `EW_DIV`, `EW_MINMAX` (`maximum`/`minimum`), `WHERE` (`where_cond`), plus 3-mode broadcast (`[rows,D]`, `[rows,1]`, `[1,D]`, and 1D/scalar `weight`) on `EW_ADD`/`EW_SUB`/`EW_MUL`/`EW_DIV`/`EW_MINMAX`.
+- **Reductions & linear algebra**: `REDUCE_MEAN`, `REDUCE_SUM`, `REDUCE_MAX`, `SOFTMAX`, `MATMUL`, `CONCAT`, `REPEAT`.
+- **2D vision & spatial**: `CONV2D` (standard & depthwise), `GROUP_NORM`, `SPATIAL_2D` (`avg_pool2d`, `max_pool2d`, `upsample2d`), and 2D RoPE (`rope_2d` via `ROPE_NEOX` + `attr.rope_2d=true`).
+- **IR Equivalence Folding & `FusedElemChain`**: Pass 1 (`pass_fold_custom_blocks`) folds pure `.oom` custom blocks (`arch/blocks/{rmsnorm_block,layernorm_block,swiglu_act}.oom`) directly into native `RMS_NORM`/`LAYER_NORM`/`SWIGLU` (preserving downstream `FusedResidualNorm` / `FusedGateUpSwiGLU`), while Pass 5 fuses pointwise chains (like `arch/blocks/dyt_norm.oom`) into a single `FusedElemChain` kernel.
+
+### 2.4 Persistent `@use("...")` API (`LLMOO_HAS_USE_SYNC_API`)
+
+`include/llmoo/oom/compiler.hpp` defines `#define LLMOO_HAS_USE_SYNC_API 1` with `sync_oom_use_directive(...)`, `compile_oom_to_ir_ex(...)`, and `compile_oom_file_to_ir_ex(..., bool apply_use = false)`:
+- `@use("...")` is only allowed directly above `fn arch` (or before `fn forward`/EOF if `fn arch` is absent; `E055` otherwise) and is **never deleted**.
+- Missing targets are ignored cleanly (`MissingTarget`) when `fn arch` exists (`E057` if `fn arch` is also absent).
+- Conflicting `fn arch` emits `E056` with unified diff unless `--apply-use` (`apply_use=true`) is passed, which updates `fn arch` while preserving `@use("...")` directly above it.
 
 ---
 

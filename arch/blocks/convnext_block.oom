@@ -1,0 +1,26 @@
+// ConvNeXt Vision Block: Depthwise 2D Conv + LayerNorm + 4x Inverted Bottleneck + LayerScale + Residual.
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd = cfg.int("n_embd", 256);
+    let n_ff   = cfg.int("n_ff", n_embd * 4);
+    let eps    = cfg.float("rms_eps", 1e-6);
+
+    weight dwconv_w("dwconv.weight"):   f32[1, 7, 7, n_embd] init(he_normal);
+    weight dwconv_b("dwconv.bias"):     f32[n_embd]          init(zeros);
+    weight norm_w("norm.weight"):       f32[n_embd]          init(ones);
+    weight norm_b("norm.bias"):         f32[n_embd]          init(zeros);
+    weight pwconv1_w("pwconv1.weight"): f32[n_embd, n_ff]    init(he_normal);
+    weight pwconv1_b("pwconv1.bias"):   f32[n_ff]            init(zeros);
+    weight pwconv2_w("pwconv2.weight"): f32[n_ff, n_embd]    init(xavier_uniform);
+    weight pwconv2_b("pwconv2.bias"):   f32[n_embd]          init(zeros);
+    weight gamma("gamma"):              f32[n_embd]          init(ones);
+}
+
+fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> f32[B, L, a.n_embd] {
+    let h = x >> conv2d(a.dwconv_w, a.dwconv_b, stride=1, padding=3, groups=a.n_embd, kernel_h=7, kernel_w=7)
+              >> layernorm(a.norm_w, a.norm_b, eps=a.eps)
+              >> linear(a.pwconv1_w, a.pwconv1_b)
+              >> gelu()
+              >> linear(a.pwconv2_w, a.pwconv2_b);
+    return x + h * a.gamma;
+}

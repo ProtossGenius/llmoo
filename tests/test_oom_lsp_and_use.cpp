@@ -64,7 +64,7 @@ void assert_no_bad_completion_kinds(const json& items) {
 } // namespace
 
 // ============================================================================
-// 1. ALL 18 `arch/**/*.oom` Files -> 0 Errors AND 0 Warnings in OomLspSession
+// 1. ALL 25 `arch/**/*.oom` Files -> 0 Errors AND 0 Warnings in OomLspSession
 // ============================================================================
 
 TEST(OomLspAndUseTest, AllEighteenArchOomFilesHaveZeroErrorsAndZeroWarnings) {
@@ -78,12 +78,20 @@ TEST(OomLspAndUseTest, AllEighteenArchOomFilesHaveZeroErrorsAndZeroWarnings) {
         }
     }
     std::sort(oom_files.begin(), oom_files.end());
-    ASSERT_EQ(oom_files.size(), 18u) << "Expected all 18 arch/**/*.oom files";
+    ASSERT_EQ(oom_files.size(), 25u) << "Expected all 25 arch/**/*.oom files (17 top-level + 8 blocks)";
 
     llmoo::oom::OomLspSession session;
+    size_t top_level_count = 0;
     for (const auto& f : oom_files) {
         const std::string src = read_text_file(f);
         const std::string uri = "file://" + f.string();
+
+        if (f.parent_path() == arch_root) {
+            ++top_level_count;
+            EXPECT_NE(src.find("@use(\""), std::string::npos) << "Missing @use(...) on top-level arch file: " << f;
+            EXPECT_NE(src.find("// The following code is generated from @use; please do not modify."), std::string::npos)
+                << "Missing mandatory @use comment on: " << f;
+        }
 
         std::vector<std::string> notifs;
         (void)session.handle_message(json({
@@ -104,6 +112,7 @@ TEST(OomLspAndUseTest, AllEighteenArchOomFilesHaveZeroErrorsAndZeroWarnings) {
         EXPECT_TRUE(direct.diagnostics.empty())
             << "Non-empty diagnostics on " << f << ":\n" << direct.formatted_diagnostics;
     }
+    EXPECT_EQ(top_level_count, 17u);
 }
 
 // ============================================================================
@@ -153,13 +162,13 @@ TEST(OomLspAndUseTest, FastHeaderInspectionAndUseExpansionOnLlama2CAndQwenGguf) 
         "    return x >> rmsnorm(a.output_norm) >> linear(a.token_embd);\n"
         "}\n";
 
+    // Test valid @use(...) positions: (a) directly above fn arch, (b) standalone top-level before fn forward
+    // Note: `@use(...)` is NEVER deleted; `@use(...)` inside `fn arch { ... }` is rejected with E055!
     const std::vector<std::string> variants = {
-        // (a) Above fn arch
+        // (a) Directly above empty fn arch
         "@use(\"web/assets/llama2c/stories260K.bin\")\nfn arch(cfg: Config) -> Arch {}\n\n" + fwd_tail,
         // (b) Standalone top-level @use without fn arch stub
         "@use(\"web/assets/llama2c/stories260K.bin\")\n\n" + fwd_tail,
-        // (c) Inside fn arch body (with optional semicolon)
-        "fn arch(cfg: Config) -> Arch {\n    @use(\"web/assets/llama2c/stories260K.bin\");\n}\n\n" + fwd_tail,
     };
 
     for (size_t i = 0; i < variants.size(); ++i) {
@@ -169,9 +178,12 @@ TEST(OomLspAndUseTest, FastHeaderInspectionAndUseExpansionOnLlama2CAndQwenGguf) 
             variants[i], rewritten, &changed, &err, source_root()))
             << "Variant " << i << " failed: " << err;
         EXPECT_TRUE(changed);
-        EXPECT_EQ(rewritten.find("@use"), std::string::npos) << "Variant " << i << " kept @use:\n" << rewritten;
+        EXPECT_NE(rewritten.find("@use(\"web/assets/llama2c/stories260K.bin\")\nfn arch("), std::string::npos)
+            << "Variant " << i << " must preserve @use directly above fn arch:\n" << rewritten;
+        EXPECT_NE(rewritten.find("// The following code is generated from @use; please do not modify."), std::string::npos);
         EXPECT_NE(rewritten.find("@arch(\"llama2c\")"), std::string::npos) << rewritten;
         EXPECT_NE(rewritten.find("layer blk[n_layer](\"blk.{l}.\")"), std::string::npos) << rewritten;
+        EXPECT_NE(rewritten.find("fallback(token_embd)"), std::string::npos) << rewritten;
 
         llmoo::oom::OomModule mod;
         std::vector<llmoo::oom::Diagnostic> pdiags;
@@ -182,7 +194,17 @@ TEST(OomLspAndUseTest, FastHeaderInspectionAndUseExpansionOnLlama2CAndQwenGguf) 
         EXPECT_TRUE(tc.diagnostics.empty());
     }
 
-    // 2b. compile_oom_file_to_ir rewrites temp .oom file on disk removing @use(...)!
+    // (c) @use inside fn arch body MUST be rejected with E055!
+    {
+        const std::string inside_arch =
+            "fn arch(cfg: Config) -> Arch {\n    @use(\"web/assets/llama2c/stories260K.bin\");\n}\n\n" + fwd_tail;
+        std::string rewritten, err;
+        bool changed = false;
+        EXPECT_FALSE(llmoo::oom::expand_oom_use_directives(inside_arch, rewritten, &changed, &err, source_root()));
+        EXPECT_NE(err.find("E055"), std::string::npos) << err;
+    }
+
+    // 2b. compile_oom_file_to_ir synthesizes fn arch on disk while PRESERVING @use(...) directly above fn arch!
     const fs::path tmp_dir = fs::temp_directory_path() / "llmoo_use_disk_rewrite_test";
     fs::create_directories(tmp_dir);
     const fs::path tmp_oom = tmp_dir / "llama2c_use.oom";
@@ -201,7 +223,7 @@ TEST(OomLspAndUseTest, FastHeaderInspectionAndUseExpansionOnLlama2CAndQwenGguf) 
     EXPECT_FALSE(ir.ops.empty());
 
     const std::string rewritten_on_disk = read_text_file(tmp_oom);
-    EXPECT_EQ(rewritten_on_disk.find("@use"), std::string::npos) << rewritten_on_disk;
+    EXPECT_NE(rewritten_on_disk.find("@use(\""), std::string::npos) << rewritten_on_disk;
     EXPECT_NE(rewritten_on_disk.find("layer blk[n_layer](\"blk.{l}.\")"), std::string::npos) << rewritten_on_disk;
     EXPECT_NE(rewritten_on_disk.find("weight token_embd(\"token_embd.weight\")"), std::string::npos) << rewritten_on_disk;
     fs::remove_all(tmp_dir);
@@ -226,9 +248,8 @@ TEST(OomLspAndUseTest, FastHeaderInspectionAndUseExpansionOnLlama2CAndQwenGguf) 
         }
 
         const std::string qsrc =
-            "fn arch(cfg: Config) -> Arch {\n"
-            "    @use(\"" + qwen_gguf + "\")\n"
-            "}\n"
+            "@use(\"" + qwen_gguf + "\")\n"
+            "fn arch(cfg: Config) -> Arch {}\n"
             "fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_embd] {\n"
             "    return tokens >> embedding(a.token_embd) >> rmsnorm(a.output_norm);\n"
             "}\n";
@@ -236,7 +257,7 @@ TEST(OomLspAndUseTest, FastHeaderInspectionAndUseExpansionOnLlama2CAndQwenGguf) 
         bool qchanged = false;
         ASSERT_TRUE(llmoo::oom::expand_oom_use_directives(qsrc, qrewritten, &qchanged, &qerr)) << qerr;
         EXPECT_TRUE(qchanged);
-        EXPECT_EQ(qrewritten.find("@use"), std::string::npos);
+        EXPECT_NE(qrewritten.find("@use(\""), std::string::npos);
         EXPECT_NE(qrewritten.find("@arch(\"qwen2\")"), std::string::npos);
         EXPECT_NE(qrewritten.find("layer blk[n_layer](\"blk.{l}.\")"), std::string::npos);
 
@@ -315,7 +336,7 @@ TEST(OomLspAndUseTest, SyntheticSafetensorsAndLlmooNativeHeaderInspectOptionalLa
         };
         ASSERT_TRUE(llmoo::oom::expand_oom_use_directives(full_src, rewritten, &changed, &err, "", vfs_reader)) << err;
         EXPECT_TRUE(changed);
-        EXPECT_EQ(rewritten.find("@use"), std::string::npos);
+        EXPECT_NE(rewritten.find("@use(\"models/" + hint + "\")\nfn arch("), std::string::npos) << rewritten;
 
         llmoo::oom::OomModule mod;
         std::vector<llmoo::oom::Diagnostic> pdiags;
@@ -363,7 +384,7 @@ TEST(OomLspAndUseTest, SyntheticSafetensorsAndLlmooNativeHeaderInspectOptionalLa
     }
     EXPECT_TRUE(found_extra_norm) << b_comp.dump(2);
 
-    // CodeAction expands @use and removes @use
+    // CodeAction synthesizes fn arch while preserving @use(...)!
     auto ca_opt = session.handle_message(json({
         {"jsonrpc", "2.0"}, {"id", 11}, {"method", "textDocument/codeAction"},
         {"params", {{"textDocument", {{"uri", "vfs:///demo.oom"}}},
@@ -373,12 +394,12 @@ TEST(OomLspAndUseTest, SyntheticSafetensorsAndLlmooNativeHeaderInspectOptionalLa
     ASSERT_TRUE(ca_opt.has_value());
     json ca_resp = json::parse(*ca_opt)["result"];
     ASSERT_EQ(ca_resp.size(), 1u);
-    EXPECT_NE(ca_resp[0]["title"].get<std::string>().find("Expand @use"), std::string::npos);
+    EXPECT_NE(ca_resp[0]["title"].get<std::string>().find("@use"), std::string::npos) << ca_resp[0].dump();
     const std::string ca_new_text = ca_resp[0]["edit"]["changes"]["vfs:///demo.oom"][0]["newText"].get<std::string>();
-    EXPECT_EQ(ca_new_text.find("@use"), std::string::npos);
+    EXPECT_NE(ca_new_text.find("@use(\"models/demo_enc.llmoo\")\nfn arch("), std::string::npos) << ca_new_text;
     EXPECT_NE(ca_new_text.find("encoder_blocks"), std::string::npos);
 
-    // Custom JSON-RPC `oom/expandUse`
+    // Custom JSON-RPC `oom/expandUse` (legacy alias forwarding to `oom/syncUse`, preserving @use!)
     auto exp_opt = session.handle_message(json({
         {"jsonrpc", "2.0"}, {"id", 12}, {"method", "oom/expandUse"},
         {"params", {{"textDocument", {{"uri", "vfs:///demo.oom"}}}}}
@@ -387,7 +408,7 @@ TEST(OomLspAndUseTest, SyntheticSafetensorsAndLlmooNativeHeaderInspectOptionalLa
     json exp_resp = json::parse(*exp_opt)["result"];
     EXPECT_TRUE(exp_resp["ok"].get<bool>());
     EXPECT_TRUE(exp_resp["changed"].get<bool>());
-    EXPECT_EQ(exp_resp["newText"].get<std::string>().find("@use"), std::string::npos);
+    EXPECT_NE(exp_resp["newText"].get<std::string>().find("@use(\"models/demo_enc.llmoo\")\nfn arch("), std::string::npos);
     EXPECT_NE(exp_resp["newText"].get<std::string>().find("encoder_blocks"), std::string::npos);
 }
 
@@ -934,7 +955,7 @@ TEST(OomLspAndUseTest, AllEighteenArchOomFilesFormatIdempotentlyWithZeroErrorsAn
         }
     }
     std::sort(oom_files.begin(), oom_files.end());
-    ASSERT_EQ(oom_files.size(), 18u);
+    ASSERT_EQ(oom_files.size(), 25u);
 
     llmoo::oom::OomLspSession session;
     for (const auto& f : oom_files) {
@@ -1887,5 +1908,523 @@ TEST(OomLspAndUseTest, EnhancedGoToDefinitionForImportCallsArchMembersAndLocalVa
         }).dump(), notifs);
         ASSERT_TRUE(r_embd.has_value());
         EXPECT_EQ(json::parse(*r_embd)["result"]["range"]["start"]["line"], embd_def_line);
+    }
+}
+
+// ============================================================================
+// 11. Persistent @use Semantics: E055 Placement, Missing-Target Ignore, E057,
+//     E056 Conflict + Unified Diff, --apply-use, LSP oom/syncUse & CodeAction
+// ============================================================================
+
+TEST(OomLspAndUseTest, PersistentUsePlacementE055MissingTargetIgnoreAndConflictE056ApplyUse) {
+    using namespace llmoo::oom;
+
+    // Build a tiny synthetic model in-memory for VFS / disk tests
+    llmoo::ModelConfig mcfg;
+    mcfg.arch = "tiny_mlp";
+    mcfg.set("in_dim", 16);
+    mcfg.set("out_dim", 8);
+    std::vector<llmoo::io::ExportTensorF32> mtensors = {
+        {"fc1.weight", {16, 8}, std::vector<float>(16 * 8, 0.1f)},
+        {"fc1.bias",   {8},     std::vector<float>(8, 0.0f)},
+    };
+    std::vector<uint8_t> mbytes;
+    std::string io_err;
+    ASSERT_TRUE(llmoo::io::save_model_memory(
+        llmoo::io::ModelFileFormat::Safetensors, mcfg, {}, mtensors, mbytes, &io_err)) << io_err;
+
+    auto vfs_reader = [&](const std::string& path, llmoo::io::ParsedModel& out, std::string* perr) -> bool {
+        if (path == "models/tiny_mlp.safetensors") {
+            return llmoo::io::inspect_model_metadata_memory(mbytes.data(), mbytes.size(), out, perr, path);
+        }
+        return false;
+    };
+
+    // 11a. E055 invalid placement checks
+    const std::vector<std::string> bad_placements = {
+        // Inside fn arch
+        "fn arch(cfg: Config) -> Arch {\n    @use(\"models/tiny_mlp.safetensors\");\n}\n"
+        "fn forward(a: Arch, x: f32[B, 16]) -> f32[B, 8] { return x; }\n",
+        // After fn arch
+        "fn arch(cfg: Config) -> Arch { let d = cfg.int(\"d\", 16); }\n"
+        "@use(\"models/tiny_mlp.safetensors\")\n"
+        "fn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.d] { return x; }\n",
+        // import between @use and fn arch
+        "@use(\"models/tiny_mlp.safetensors\")\n"
+        "import \"arch/blocks/swiglu_ffn.oom\"\n"
+        "fn arch(cfg: Config) -> Arch {}\n"
+        "fn forward(a: Arch, x: f32[B, 16]) -> f32[B, 8] { return x; }\n",
+        // @arch between @use and fn arch
+        "@use(\"models/tiny_mlp.safetensors\")\n"
+        "@arch(\"tiny_mlp\")\n"
+        "fn arch(cfg: Config) -> Arch {}\n"
+        "fn forward(a: Arch, x: f32[B, 16]) -> f32[B, 8] { return x; }\n",
+        // After fn forward (when fn arch absent)
+        "fn forward(a: Arch, x: f32[B, 16]) -> f32[B, 16] { return x; }\n"
+        "@use(\"models/tiny_mlp.safetensors\")\n",
+    };
+    for (size_t i = 0; i < bad_placements.size(); ++i) {
+        OomUseSyncResult sr = sync_oom_use_directive(bad_placements[i], false, "", vfs_reader);
+        EXPECT_EQ(sr.status, OomUseSyncStatus::InvalidPlacement) << "Case " << i;
+        EXPECT_FALSE(sr.ok) << "Case " << i;
+        EXPECT_NE(sr.error_message.find("E055"), std::string::npos) << "Case " << i << ": " << sr.error_message;
+    }
+
+    // 11b. Missing target with existing fn arch -> ignored cleanly (MissingTarget, ok=true, 0 LSP diags, compiles!)
+    const std::string missing_with_arch =
+        "@arch(\"tiny_mlp\")\n\n"
+        "@use(\"models/does_not_exist.safetensors\")\n"
+        "fn arch(cfg: Config) -> Arch {\n"
+        "    let in_dim  = cfg.int(\"in_dim\", 16);\n"
+        "    let out_dim = cfg.int(\"out_dim\", 8);\n"
+        "    weight fc1(\"fc1.weight\"):    f32[in_dim, out_dim];\n"
+        "    weight fc1_bias(\"fc1.bias\"): f32[out_dim];\n"
+        "}\n\n"
+        "fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] {\n"
+        "    return x >> linear(a.fc1, a.fc1_bias);\n"
+        "}\n";
+    {
+        auto sr = sync_oom_use_directive(missing_with_arch, false, "", vfs_reader);
+        EXPECT_EQ(sr.status, OomUseSyncStatus::MissingTarget);
+        EXPECT_TRUE(sr.ok);
+        EXPECT_FALSE(sr.changed);
+
+        llmoo::ModelIR ir;
+        std::string cerr;
+        OomCompileOptions copts;
+        copts.header_reader = vfs_reader;
+        ASSERT_TRUE(compile_oom_to_ir_ex(missing_with_arch, mcfg, {}, ir, copts, &cerr)) << cerr;
+        EXPECT_FALSE(ir.ops.empty());
+
+        OomLspSession sess;
+        auto res = sess.analyze_document("vfs:///missing_ok.oom", missing_with_arch);
+        EXPECT_TRUE(res.ok) << res.formatted_diagnostics;
+        EXPECT_TRUE(res.diagnostics.empty()) << res.formatted_diagnostics;
+    }
+
+    // 11c. Missing target AND missing fn arch -> E057 error!
+    const std::string missing_no_arch =
+        "@use(\"models/does_not_exist.safetensors\")\n\n"
+        "fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] {\n"
+        "    return x >> linear(a.fc1, a.fc1_bias);\n"
+        "}\n";
+    {
+        llmoo::ModelIR ir;
+        std::string cerr;
+        OomCompileOptions copts;
+        copts.header_reader = vfs_reader;
+        EXPECT_FALSE(compile_oom_to_ir_ex(missing_no_arch, mcfg, {}, ir, copts, &cerr));
+        EXPECT_NE(cerr.find("E057"), std::string::npos) << cerr;
+
+        OomLspSession sess;
+        auto res = sess.analyze_document("vfs:///missing_err.oom", missing_no_arch);
+        EXPECT_FALSE(res.ok);
+        bool has_e057 = false;
+        for (const auto& d : res.diagnostics) {
+            if (d.code == "E057") has_e057 = true;
+        }
+        EXPECT_TRUE(has_e057) << res.formatted_diagnostics;
+    }
+
+    // 11d. Corrupted existing file -> InspectError (E020)
+    {
+        OomLspSession sess;
+        sess.set_virtual_binary_file("models/corrupt.gguf", {'B', 'A', 'D', '!', 0, 1, 2, 3});
+        const std::string corrupt_src =
+            "@use(\"models/corrupt.gguf\")\n"
+            "fn arch(cfg: Config) -> Arch {\n"
+            "    let d = cfg.int(\"d\", 16);\n"
+            "    weight w(\"w.weight\"): f32[d, d];\n"
+            "}\n"
+            "fn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.d] { return x >> linear(a.w); }\n";
+        auto res = sess.analyze_document("vfs:///corrupt.oom", corrupt_src);
+        EXPECT_FALSE(res.ok);
+        bool has_e020 = false;
+        for (const auto& d : res.diagnostics) {
+            if (d.code == "E020") has_e020 = true;
+        }
+        EXPECT_TRUE(has_e020) << res.formatted_diagnostics;
+    }
+
+    // 11e. Conflict (E056) with unified diff + `--apply-use` resolution + disk write-back keeping `@use`!
+    const fs::path tmp_dir = fs::temp_directory_path() / "llmoo_use_conflict_test";
+    fs::create_directories(tmp_dir);
+    const fs::path tmp_model = tmp_dir / "tiny_mlp.safetensors";
+    const fs::path tmp_oom   = tmp_dir / "tiny_mlp.oom";
+    {
+        std::ofstream mofs(tmp_model, std::ios::binary);
+        mofs.write(reinterpret_cast<const char*>(mbytes.data()), static_cast<std::streamsize>(mbytes.size()));
+    }
+    const std::string conflicting_src =
+        "@arch(\"tiny_mlp\")\n\n"
+        "@use(\"" + tmp_model.string() + "\")\n"
+        "fn arch(cfg: Config) -> Arch {\n"
+        "    let in_dim  = cfg.int(\"in_dim\", 32);\n" // stale! model has 16
+        "    let out_dim = cfg.int(\"out_dim\", 8);\n"
+        "    weight fc1(\"fc1.weight\"):    f32[in_dim, out_dim];\n"
+        "    weight fc1_bias(\"fc1.bias\"): f32[out_dim];\n"
+        "}\n\n"
+        "fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] {\n"
+        "    return x >> linear(a.fc1, a.fc1_bias);\n"
+        "}\n";
+    {
+        std::ofstream oofs(tmp_oom);
+        oofs << conflicting_src;
+    }
+
+    // Without apply_use -> E056 Conflict
+    {
+        auto sr = sync_oom_use_directive(conflicting_src, /*apply_conflict=*/false, tmp_dir.string());
+        EXPECT_EQ(sr.status, OomUseSyncStatus::Conflict);
+        EXPECT_FALSE(sr.ok);
+        EXPECT_FALSE(sr.changed);
+        EXPECT_NE(sr.unified_diff.find("--- current fn arch"), std::string::npos) << sr.unified_diff;
+        EXPECT_NE(sr.unified_diff.find("+++ @use("), std::string::npos) << sr.unified_diff;
+        EXPECT_NE(sr.unified_diff.find("-"), std::string::npos) << sr.unified_diff;
+        EXPECT_NE(sr.unified_diff.find("+"), std::string::npos) << sr.unified_diff;
+        EXPECT_NE(sr.error_message.find("E056"), std::string::npos) << sr.error_message;
+        EXPECT_NE(sr.error_message.find("--apply-use"), std::string::npos) << sr.error_message;
+
+        llmoo::ModelIR ir;
+        std::string cerr;
+        EXPECT_FALSE(compile_oom_file_to_ir_ex(tmp_oom.string(), mcfg, {}, ir, /*apply_use=*/false, &cerr));
+        EXPECT_NE(cerr.find("E056"), std::string::npos) << cerr;
+        EXPECT_NE(cerr.find("--apply-use"), std::string::npos) << cerr;
+    }
+
+    // LSP live conflict diagnostic + CodeAction + `oom/syncUse` (conflict -> applied -> in_sync)
+    {
+        OomLspSession sess;
+        sess.set_virtual_binary_file("models/tiny_mlp.safetensors", mbytes);
+        const std::string vfs_conflict =
+            "@arch(\"tiny_mlp\")\n\n"
+            "@use(\"models/tiny_mlp.safetensors\")\n"
+            "fn arch(cfg: Config) -> Arch {\n"
+            "    let in_dim  = cfg.int(\"in_dim\", 32);\n"
+            "    let out_dim = cfg.int(\"out_dim\", 8);\n"
+            "    weight fc1(\"fc1.weight\"):    f32[in_dim, out_dim];\n"
+            "    weight fc1_bias(\"fc1.bias\"): f32[out_dim];\n"
+            "}\n\n"
+            "fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] {\n"
+            "    return x >> linear(a.fc1, a.fc1_bias);\n"
+            "}\n";
+
+        std::vector<std::string> notifs;
+        (void)sess.handle_message(json({
+            {"jsonrpc", "2.0"}, {"method", "textDocument/didOpen"},
+            {"params", {{"textDocument", {{"uri", "vfs:///conflict.oom"}, {"languageId", "oom"}, {"version", 1}, {"text", vfs_conflict}}}}}
+        }).dump(), notifs);
+        ASSERT_EQ(notifs.size(), 1u);
+        json diag_notif = json::parse(notifs[0]);
+        bool saw_e056 = false;
+        for (const auto& d : diag_notif["params"]["diagnostics"]) {
+            if (d.contains("code") && d["code"] == "E056") saw_e056 = true;
+        }
+        EXPECT_TRUE(saw_e056) << diag_notif.dump(2);
+
+        // CodeAction offers "Apply latest @use(...) to fn arch (keep @use)"
+        auto ca_opt = sess.handle_message(json({
+            {"jsonrpc", "2.0"}, {"id", 201}, {"method", "textDocument/codeAction"},
+            {"params", {{"textDocument", {{"uri", "vfs:///conflict.oom"}}},
+                        {"range", {{"start", {{"line", 2}, {"character", 0}}}, {"end", {{"line", 3}, {"character", 10}}}}},
+                        {"context", {{"diagnostics", json::array()}}}}}
+        }).dump(), notifs);
+        ASSERT_TRUE(ca_opt.has_value());
+        json ca_list = json::parse(*ca_opt)["result"];
+        ASSERT_EQ(ca_list.size(), 1u);
+        EXPECT_NE(ca_list[0]["title"].get<std::string>().find("Apply latest @use"), std::string::npos) << ca_list.dump();
+        const std::string ca_text = ca_list[0]["edit"]["changes"]["vfs:///conflict.oom"][0]["newText"].get<std::string>();
+        EXPECT_NE(ca_text.find("@use(\"models/tiny_mlp.safetensors\")\nfn arch("), std::string::npos) << ca_text;
+
+        // `oom/syncUse` without applyConflict -> status == "conflict" with unifiedDiff
+        auto s1_opt = sess.handle_message(json({
+            {"jsonrpc", "2.0"}, {"id", 202}, {"method", "oom/syncUse"},
+            {"params", {{"textDocument", {{"uri", "vfs:///conflict.oom"}}}, {"applyConflict", false}}}
+        }).dump(), notifs);
+        ASSERT_TRUE(s1_opt.has_value());
+        json s1 = json::parse(*s1_opt)["result"];
+        EXPECT_FALSE(s1["ok"].get<bool>());
+        EXPECT_EQ(s1["status"], "conflict");
+        EXPECT_FALSE(s1["unifiedDiff"].get<std::string>().empty());
+
+        // `oom/syncUse` with applyConflict=true -> status == "applied" keeping @use!
+        auto s2_opt = sess.handle_message(json({
+            {"jsonrpc", "2.0"}, {"id", 203}, {"method", "oom/syncUse"},
+            {"params", {{"textDocument", {{"uri", "vfs:///conflict.oom"}}}, {"applyConflict", true}}}
+        }).dump(), notifs);
+        ASSERT_TRUE(s2_opt.has_value());
+        json s2 = json::parse(*s2_opt)["result"];
+        EXPECT_TRUE(s2["ok"].get<bool>());
+        EXPECT_EQ(s2["status"], "applied");
+        EXPECT_TRUE(s2["changed"].get<bool>());
+        const std::string applied_txt = s2["newText"].get<std::string>();
+        EXPECT_NE(applied_txt.find("@use(\"models/tiny_mlp.safetensors\")\nfn arch("), std::string::npos);
+
+        // Passing applied_txt back into `oom/syncUse` -> status == "in_sync"!
+        auto s3_opt = sess.handle_message(json({
+            {"jsonrpc", "2.0"}, {"id", 204}, {"method", "oom/syncUse"},
+            {"params", {{"textDocument", {{"uri", "vfs:///conflict.oom"}}}, {"text", applied_txt}, {"applyConflict", false}}}
+        }).dump(), notifs);
+        ASSERT_TRUE(s3_opt.has_value());
+        json s3 = json::parse(*s3_opt)["result"];
+        EXPECT_TRUE(s3["ok"].get<bool>());
+        EXPECT_EQ(s3["status"], "in_sync");
+        EXPECT_FALSE(s3["changed"].get<bool>());
+    }
+
+    // With apply_use=true -> resolves conflict, rewrites file on disk preserving `@use`, and compiles!
+    {
+        llmoo::ModelIR ir;
+        std::string cerr;
+        ASSERT_TRUE(compile_oom_file_to_ir_ex(tmp_oom.string(), mcfg, {}, ir, /*apply_use=*/true, &cerr)) << cerr;
+        EXPECT_FALSE(ir.ops.empty());
+        const std::string updated = read_text_file(tmp_oom);
+        EXPECT_NE(updated.find("@use(\"" + tmp_model.string() + "\")\nfn arch("), std::string::npos) << updated;
+        EXPECT_NE(updated.find("cfg.int(\"in_dim\", 16)"), std::string::npos) << updated;
+
+        // Second compile without apply_use now succeeds cleanly (`InSync`)!
+        llmoo::ModelIR ir2;
+        ASSERT_TRUE(compile_oom_file_to_ir_ex(tmp_oom.string(), mcfg, {}, ir2, /*apply_use=*/false, &cerr)) << cerr;
+    }
+    fs::remove_all(tmp_dir);
+}
+
+// ============================================================================
+// 12. Real Bundled Checkpoints: Delete fn arch + Regenerate from @use ->
+//     Exact Match, 0 fn forward Errors, & Multimodal End-to-End Execution
+// ============================================================================
+
+TEST(OomLspAndUseTest, RealBundledCheckpointsRegenerateArchCleanlyAndMultimodalExecutes) {
+    using namespace llmoo::oom;
+
+    struct RealArchCase {
+        const char* oom_rel;
+        const char* ckpt_rel;
+    };
+    const RealArchCase cases[] = {
+        {"arch/llama2c.oom",   "web/assets/llama2c/stories260K.bin"},
+        {"arch/whisper.oom",   "web/assets/levels/tiny_whisper.safetensors"},
+        {"arch/codec_tts.oom", "web/assets/levels/tiny_codec_tts.safetensors"},
+        {"arch/image_gen.oom", "web/assets/levels/tiny_dit_art.safetensors"},
+    };
+
+    for (const auto& c : cases) {
+        const fs::path oom_path  = fs::path(source_root()) / c.oom_rel;
+        const fs::path ckpt_path = fs::path(source_root()) / c.ckpt_rel;
+        ASSERT_TRUE(fs::is_regular_file(oom_path)) << oom_path;
+        ASSERT_TRUE(fs::is_regular_file(ckpt_path)) << ckpt_path;
+
+        const std::string orig = read_text_file(oom_path);
+
+        // 1) Original file must be strictly `InSync` against the real bundled checkpoint
+        auto orig_sync = sync_oom_use_directive(orig, false, oom_path.parent_path().string());
+        EXPECT_EQ(orig_sync.status, OomUseSyncStatus::InSync)
+            << c.oom_rel << " out of sync:\n" << orig_sync.unified_diff << "\n" << orig_sync.error_message;
+
+        // 2) Delete `fn arch { ... }` completely, keep `@use(...)` and `fn forward`, and regenerate!
+        const size_t a_pos = orig.find("fn arch");
+        const size_t f_pos = orig.find("fn forward");
+        ASSERT_NE(a_pos, std::string::npos);
+        ASSERT_NE(f_pos, std::string::npos);
+        const std::string stripped = orig.substr(0, a_pos) + "\n" + orig.substr(f_pos);
+
+        auto regen = sync_oom_use_directive(stripped, false, oom_path.parent_path().string());
+        ASSERT_EQ(regen.status, OomUseSyncStatus::Inserted) << c.oom_rel << ": " << regen.error_message;
+        EXPECT_TRUE(regen.ok);
+        EXPECT_TRUE(regen.changed);
+        EXPECT_NE(regen.new_source.find("@use(\""), std::string::npos);
+        EXPECT_NE(regen.new_source.find("// The following code is generated from @use; please do not modify."), std::string::npos);
+
+        // Regenerated file must have 0 errors and 0 warnings in OomLspSession
+        OomLspSession sess;
+        auto res = sess.analyze_document("file://" + oom_path.string(), regen.new_source);
+        EXPECT_TRUE(res.ok) << c.oom_rel << " regen failed:\n" << res.formatted_diagnostics;
+        EXPECT_TRUE(res.diagnostics.empty()) << c.oom_rel << " regen diags:\n" << res.formatted_diagnostics;
+
+        // And regenerated file must now be strictly `InSync` AND compile cleanly to ModelIR!
+        auto verify_sync = sync_oom_use_directive(regen.new_source, false, oom_path.parent_path().string());
+        EXPECT_EQ(verify_sync.status, OomUseSyncStatus::InSync) << c.oom_rel;
+
+        llmoo::io::ParsedModel meta;
+        std::string ierr;
+        ASSERT_TRUE(llmoo::io::inspect_model_metadata_file(ckpt_path.string(), meta, &ierr)) << ierr;
+        llmoo::ModelIR ir;
+        std::string cerr;
+        OomCompileOptions copts;
+        copts.base_dir = oom_path.parent_path().string();
+        ASSERT_TRUE(compile_oom_to_ir_ex(regen.new_source, meta.cfg, meta.weight_shapes, ir, copts, &cerr))
+            << c.oom_rel << " compile failed: " << cerr;
+        EXPECT_FALSE(ir.ops.empty());
+    }
+
+    // End-to-end multimodal execution on converted @use arch/*.oom files (whisper, embedding, codec_tts, image_gen)
+    {
+        llmoo::ModelConfig wcfg;
+        wcfg.arch = "whisper";
+        wcfg.set("n_mels", 16); wcfg.set("n_embd", 32); wcfg.set("n_ff", 64);
+        wcfg.set("n_layer", 1); wcfg.set("n_head", 4); wcfg.set("head_dim", 8); wcfg.set("n_vocab", 24);
+        llmoo::Model wm;
+        ASSERT_TRUE(wm.init_empty(wcfg, 101));
+        std::vector<float> mel(8 * 16, 0.2f), wout;
+        ASSERT_TRUE(wm.forward_batch(mel, 8, wout));
+        ASSERT_FALSE(wout.empty());
+        for (float v : wout) ASSERT_TRUE(std::isfinite(v));
+    }
+    {
+        llmoo::ModelConfig ecfg;
+        ecfg.arch = "embedding";
+        ecfg.set("n_embd", 32); ecfg.set("n_ff", 64); ecfg.set("n_layer", 1);
+        ecfg.set("n_head", 4); ecfg.set("head_dim", 8); ecfg.set("n_vocab", 64); ecfg.set("n_ctx", 32);
+        llmoo::Model em;
+        ASSERT_TRUE(em.init_empty(ecfg, 102));
+        std::vector<float> emb;
+        ASSERT_TRUE(em.forward_tokens({3, 7, 11, 15}, 0, emb));
+        ASSERT_EQ(emb.size(), 32u);
+        double n2 = 0.0;
+        for (float v : emb) n2 += static_cast<double>(v) * v;
+        EXPECT_NEAR(std::sqrt(n2), 1.0, 1e-3);
+    }
+    {
+        llmoo::ModelConfig ccfg;
+        ccfg.arch = "codec_tts";
+        ccfg.set("n_embd", 32); ccfg.set("n_ff", 64); ccfg.set("n_layer", 1);
+        ccfg.set("n_head", 4); ccfg.set("head_dim", 8); ccfg.set("n_mels", 16);
+        ccfg.set("n_vocab", 64); ccfg.set("n_ctx", 32);
+        llmoo::Model cm;
+        ASSERT_TRUE(cm.init_empty(ccfg, 103));
+        std::vector<float> mout;
+        ASSERT_TRUE(cm.forward_tokens({1, 2, 3, 4}, 0, mout));
+        ASSERT_FALSE(mout.empty());
+        for (float v : mout) ASSERT_TRUE(std::isfinite(v));
+    }
+    {
+        llmoo::ModelConfig dcfg;
+        dcfg.arch = "image_gen";
+        dcfg.set("input_dim", 16); dcfg.set("n_embd", 32); dcfg.set("n_ff", 64);
+        dcfg.set("n_layer", 1); dcfg.set("n_head", 4); dcfg.set("head_dim", 8); dcfg.set("patch_dim", 48);
+        llmoo::Model dm;
+        ASSERT_TRUE(dm.init_empty(dcfg, 104));
+        std::vector<float> patches(16 * 16, 0.1f), rgb;
+        ASSERT_TRUE(dm.forward_batch(patches, 16, rgb));
+        ASSERT_EQ(rgb.size(), 16u * 48u);
+        for (float v : rgb) {
+            ASSERT_TRUE(std::isfinite(v));
+            EXPECT_GE(v, 0.0f);
+            EXPECT_LE(v, 1.0f);
+        }
+    }
+}
+
+// ============================================================================
+// 13. Infix Tensor Math, 27 New Mainstream Ops, and 7 Custom `arch/blocks/*.oom`
+// ============================================================================
+
+TEST(OomLspAndUseTest, InfixTensorMathNewMainstreamOpsAndCustomBlocks) {
+    using namespace llmoo::oom;
+
+    // 13a. All 7 new custom blocks exist and typecheck with 0 errors and 0 warnings
+    const char* new_blocks[] = {
+        "arch/blocks/rmsnorm_block.oom",
+        "arch/blocks/layernorm_block.oom",
+        "arch/blocks/swiglu_act.oom",
+        "arch/blocks/dyt_norm.oom",
+        "arch/blocks/adaln_zero.oom",
+        "arch/blocks/sdpa_attention.oom",
+        "arch/blocks/convnext_block.oom",
+    };
+    for (const char* rel : new_blocks) {
+        const fs::path p = fs::path(source_root()) / rel;
+        ASSERT_TRUE(fs::is_regular_file(p)) << "Missing custom block: " << p;
+        const std::string src = read_text_file(p);
+        OomLspSession sess;
+        auto res = sess.analyze_document("file://" + p.string(), src);
+        EXPECT_TRUE(res.ok) << rel << " failed:\n" << res.formatted_diagnostics;
+        EXPECT_TRUE(res.diagnostics.empty()) << rel << " warnings:\n" << res.formatted_diagnostics;
+    }
+
+    // 13b. Infix tensor arithmetic (+, -, *, /, unary -) with broadcasts + all 27 new mainstream ops
+    const std::string ops_showcase = R"oom(
+@arch("ops_showcase")
+
+fn arch(cfg: Config) -> Arch {
+    let d  = cfg.int("d", 64);
+    let d2 = cfg.int("d2", 128);
+    weight w1("w1.weight"): f32[d, d];
+    weight b1("b1.bias"):   f32[d];
+    weight gn_w("gn.weight"): f32[d];
+    weight gn_b("gn.bias"):   f32[d];
+    weight c2_w("c2.weight"): f32[d, 3, 3, d];
+    weight c2_b("c2.bias"):   f32[d];
+}
+
+fn forward(a: Arch, x: f32[B, L, a.d]) -> f32[B, _, a.d] {
+    let mean = x >> reduce_mean(axis=-1, keepdim=true);
+    let sumv = x >> reduce_sum(axis=-1, keepdim=true);
+    let maxv = x >> reduce_max(axis=-1, keepdim=true);
+    let var  = ((x - mean) >> sqr() >> reduce_mean(axis=-1, keepdim=true) + 1e-5) >> rsqrt();
+    let norm = ((x - mean) * var) * a.b1 + 0.5;
+    let elem = ((-norm) >> tanh() >> exp() >> log() >> sqrt() >> abs() >> neg() >> cos() >> sin()
+                        >> clamp(-4.0, 4.0) >> softplus() >> add_scalar(1.0)) / 2.0;
+    let pair = elem >> sub(x) >> div(sumv + 1.0) >> maximum(maxv) >> minimum(x);
+    let scores = (pair >> matmul(x, transpose_b=true) * 0.125) >> softmax(axis=-1);
+    let attn = scores >> matmul(x);
+    let gated = attn >> where_cond(attn, pair);
+    let dbl = gated >> concat(x, axis=-1) >> reshape(a.d2) >> slice(0, a.d);
+    let rep = dbl >> repeat(2, axis=-1) >> slice(0, a.d);
+    let vis = rep >> rope_2d(n_head=4, head_dim=16)
+                  >> conv2d(a.c2_w, a.c2_b, stride=1, padding=1, kernel_h=3, kernel_w=3)
+                  >> groupnorm(a.gn_w, a.gn_b, groups=4)
+                  >> avg_pool2d(kernel=2, stride=2)
+                  >> max_pool2d(kernel=2, stride=2)
+                  >> upsample2d(scale=2);
+    return vis >> linear(a.w1, a.b1);
+}
+)oom";
+    {
+        OomLspSession sess;
+        auto res = sess.analyze_document("vfs:///ops_showcase.oom", ops_showcase);
+        EXPECT_TRUE(res.ok) << res.formatted_diagnostics;
+        EXPECT_TRUE(res.diagnostics.empty()) << res.formatted_diagnostics;
+
+        // Verify pipeline `>> ` completion includes the new mainstream ops
+        const std::string comp_doc =
+            "fn arch(cfg: Config) -> Arch { let d = cfg.int(\"d\", 16); }\n"
+            "fn forward(a: Arch, x: f32[B, L, a.d]) -> f32[B, L, a.d] {\n"
+            "    return x >> \n"
+            "}\n";
+        std::vector<std::string> notifs;
+        (void)sess.handle_message(json({
+            {"jsonrpc", "2.0"}, {"method", "textDocument/didOpen"},
+            {"params", {{"textDocument", {{"uri", "vfs:///comp_ops.oom"}, {"languageId", "oom"}, {"version", 1}, {"text", comp_doc}}}}}
+        }).dump(), notifs);
+        auto copt = sess.handle_message(json({
+            {"jsonrpc", "2.0"}, {"id", 301}, {"method", "textDocument/completion"},
+            {"params", {{"textDocument", {{"uri", "vfs:///comp_ops.oom"}}}, {"position", {{"line", 2}, {"character", 16}}}}}
+        }).dump(), notifs);
+        ASSERT_TRUE(copt.has_value());
+        json items = json::parse(*copt)["result"];
+        std::set<std::string> labels;
+        for (const auto& it : items) labels.insert(it["label"].get<std::string>());
+        for (const char* op_name : {"tanh", "rsqrt", "sqr", "reduce_mean", "softmax", "matmul", "conv2d", "groupnorm", "where_cond", "rope_2d"}) {
+            EXPECT_TRUE(labels.count(op_name) > 0) << "Missing pipeline completion for op: " << op_name;
+        }
+    }
+
+    // 13c. Incompatible infix tensor broadcast emits E032
+    const std::string bad_bcast =
+        "fn arch(cfg: Config) -> Arch { let d1 = cfg.int(\"d1\", 16); let d2 = cfg.int(\"d2\", 32); weight w(\"w.weight\"): f32[d1, d2]; }\n"
+        "fn forward(a: Arch, x: f32[B, L, a.d1]) -> f32[B, L, a.d1] {\n"
+        "    let y = x >> linear(a.w);\n"
+        "    return x + y;\n"
+        "}\n";
+    {
+        OomLspSession sess;
+        auto res = sess.analyze_document("vfs:///bad_bcast.oom", bad_bcast);
+        EXPECT_FALSE(res.ok);
+        bool has_e032 = false;
+        for (const auto& d : res.diagnostics) {
+            if (d.code == "E032") has_e032 = true;
+        }
+        EXPECT_TRUE(has_e032) << res.formatted_diagnostics;
     }
 }

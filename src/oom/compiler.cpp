@@ -392,36 +392,33 @@ size_t line_col_to_byte_offset(const std::string& src, int target_line, int targ
     return n;
 }
 
-std::pair<size_t, size_t> expand_to_full_line_if_solo(const std::string& src, size_t start_off, size_t end_off) {
-    size_t line_start = start_off;
-    while (line_start > 0 && src[line_start - 1] != '\n') {
-        if (src[line_start - 1] != ' ' && src[line_start - 1] != '\t') {
-            return {start_off, end_off};
-        }
-        --line_start;
-    }
-    size_t line_end = end_off;
-    while (line_end < src.size() && src[line_end] != '\n') {
-        if (src[line_end] != ' ' && src[line_end] != '\t' && src[line_end] != '\r') {
-            return {start_off, end_off};
-        }
-        ++line_end;
-    }
-    if (line_end < src.size() && src[line_end] == '\n') {
-        ++line_end;
-    }
-    return {line_start, line_end};
+enum class ModelInspectOutcome : uint8_t {
+    Ok = 0,
+    Missing,
+    Error,
+};
+
+bool is_missing_error_text(const std::string& s) {
+    if (s.empty()) return true;
+    std::string low = s;
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return low.find("not found") != std::string::npos ||
+           low.find("no such file") != std::string::npos ||
+           low.find("does not exist") != std::string::npos ||
+           low.find("cannot locate") != std::string::npos ||
+           low.find("cannot open") != std::string::npos ||
+           low.find("failed to open") != std::string::npos;
 }
 
-bool resolve_and_inspect_model_header(const std::string&       raw_path,
-                                      const std::string&       base_dir,
-                                      const ModelHeaderReadFn& custom_reader,
-                                      io::ParsedModel&         out_meta,
-                                      std::string*             out_error) {
+ModelInspectOutcome resolve_and_inspect_model_header_status(const std::string&       raw_path,
+                                                            const std::string&       base_dir,
+                                                            const ModelHeaderReadFn& custom_reader,
+                                                            io::ParsedModel&         out_meta,
+                                                            std::string*             out_error) {
     namespace fs = std::filesystem;
     if (raw_path.empty()) {
         if (out_error) *out_error = "@use(...) path is empty";
-        return false;
+        return ModelInspectOutcome::Missing;
     }
 
     const std::string expanded_raw = expand_tilde_path(raw_path);
@@ -450,34 +447,147 @@ bool resolve_and_inspect_model_header(const std::string&       raw_path,
         if (!ec) {
             push_unique((cwd / p).lexically_normal().string());
         }
-    }
 
-    std::string last_err;
-    if (custom_reader) {
-        // Try raw path first for VFS keys (e.g. "models/foo.gguf"), then resolved candidates
-        if (custom_reader(raw_path, out_meta, &last_err)) return true;
-        for (const auto& c : candidates) {
-            if (c == raw_path) continue;
-            if (custom_reader(c, out_meta, &last_err)) return true;
+        // Bundled Web Studio VFS convention: `models/<subpath>` maps cleanly to `web/assets/<subpath>` on disk
+        std::string norm_rel = expanded_raw;
+        for (char& ch : norm_rel) {
+            if (ch == '\\') ch = '/';
         }
-    }
-
-    // Standard disk inspection
-    std::error_code ec;
-    for (const auto& c : candidates) {
-        if (fs::exists(c, ec)) {
-            if (io::inspect_model_metadata_file(c, out_meta, &last_err)) {
-                return true;
+        while (norm_rel.rfind("./", 0) == 0) norm_rel.erase(0, 2);
+        if (norm_rel.rfind("models/", 0) == 0) {
+            const fs::path asset_rel = fs::path("web") / "assets" / norm_rel.substr(7);
+            if (!base_dir.empty()) {
+                fs::path parent = fs::path(base_dir).parent_path();
+                if (!parent.empty()) {
+                    push_unique((parent / asset_rel).lexically_normal().string());
+                }
+                push_unique((fs::path(base_dir) / asset_rel).lexically_normal().string());
+            }
+            push_unique(asset_rel.lexically_normal().string());
+            if (!ec) {
+                push_unique((cwd / asset_rel).lexically_normal().string());
             }
         }
     }
 
-    if (out_error) {
-        *out_error = last_err.empty()
-                         ? ("Cannot locate or inspect model file for @use(\"" + raw_path + "\")")
-                         : last_err;
+    std::string inspect_err;
+    if (custom_reader) {
+        std::string r_err;
+        if (custom_reader(raw_path, out_meta, &r_err)) return ModelInspectOutcome::Ok;
+        if (!r_err.empty() && !is_missing_error_text(r_err)) inspect_err = r_err;
+        for (const auto& c : candidates) {
+            if (c == raw_path) continue;
+            r_err.clear();
+            if (custom_reader(c, out_meta, &r_err)) return ModelInspectOutcome::Ok;
+            if (!r_err.empty() && !is_missing_error_text(r_err)) inspect_err = r_err;
+        }
     }
-    return false;
+
+    // Standard disk inspection: distinguish non-existent paths (`Missing`) from existing corrupted files (`Error`)
+    bool found_any_on_disk = false;
+    std::error_code ec;
+    for (const auto& c : candidates) {
+        if (fs::exists(c, ec)) {
+            found_any_on_disk = true;
+            std::string d_err;
+            if (io::inspect_model_metadata_file(c, out_meta, &d_err)) {
+                return ModelInspectOutcome::Ok;
+            }
+            if (!d_err.empty()) inspect_err = d_err;
+        }
+    }
+
+    if (found_any_on_disk || !inspect_err.empty()) {
+        if (out_error) {
+            *out_error = inspect_err.empty()
+                             ? ("Failed to inspect model header for @use(\"" + raw_path + "\")")
+                             : inspect_err;
+        }
+        return ModelInspectOutcome::Error;
+    }
+
+    if (out_error) {
+        *out_error = "Model target not found for @use(\"" + raw_path + "\")";
+    }
+    return ModelInspectOutcome::Missing;
+}
+
+std::vector<std::string> split_lines_lf(const std::string& s) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : s) {
+        if (c == '\r') continue;
+        if (c == '\n') {
+            out.push_back(cur);
+            cur.clear();
+        } else {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty() || out.empty()) out.push_back(cur);
+    return out;
+}
+
+std::string build_unified_diff(const std::string& old_text,
+                               const std::string& new_text,
+                               const std::string& use_path) {
+    const auto a = split_lines_lf(old_text);
+    const auto b = split_lines_lf(new_text);
+    const size_t n = a.size();
+    const size_t m = b.size();
+
+    // LCS DP table (fn arch blocks are typically 10-80 lines)
+    std::vector<std::vector<int>> dp(n + 1, std::vector<int>(m + 1, 0));
+    for (size_t i = n; i > 0; --i) {
+        for (size_t j = m; j > 0; --j) {
+            if (a[i - 1] == b[j - 1]) {
+                dp[i - 1][j - 1] = dp[i][j] + 1;
+            } else {
+                dp[i - 1][j - 1] = std::max(dp[i][j - 1], dp[i - 1][j]);
+            }
+        }
+    }
+
+    struct DiffLine {
+        char        tag; // ' ', '-', '+'
+        std::string text;
+    };
+    std::vector<DiffLine> ops;
+    size_t i = 0, j = 0;
+    while (i < n || j < m) {
+        if (i < n && j < m && a[i] == b[j]) {
+            ops.push_back({' ', a[i]});
+            ++i;
+            ++j;
+        } else if (i < n && (j == m || dp[i + 1][j] >= dp[i][j + 1])) {
+            ops.push_back({'-', a[i]});
+            ++i;
+        } else {
+            ops.push_back({'+', b[j]});
+            ++j;
+        }
+    }
+
+    std::ostringstream oss;
+    oss << "--- current fn arch\n"
+        << "+++ @use(\"" << use_path << "\") fn arch\n"
+        << "@@ -1," << n << " +1," << m << " @@\n";
+    for (const auto& op : ops) {
+        oss << op.tag << op.text << "\n";
+    }
+    return oss.str();
+}
+
+bool canonical_arch_tokens_equal(const std::string& a, const std::string& b) {
+    std::vector<Diagnostic> da, db;
+    auto ta = tokenize(a, da);
+    auto tb = tokenize(b, db);
+    if (ta.size() != tb.size()) return false;
+    for (size_t i = 0; i < ta.size(); ++i) {
+        if (ta[i].kind != tb[i].kind) return false;
+        if (ta[i].text != tb[i].text) return false;
+    }
+    return true;
 }
 
 struct DatasetSpecVal {
@@ -900,7 +1010,23 @@ public:
                 ps.name      = resolved_name;
                 ps.shape     = std::move(dims);
                 ps.dtype     = wd.type.dtype;
-                ps.init      = wd.has_init ? wd.init_type : InitType::HeNormal;
+                if (wd.has_init) {
+                    ps.init = wd.init_type;
+                } else if (ps.shape.size() == 1) {
+                    std::string low_n = resolved_name;
+                    for (char& ch : low_n) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (low_n.size() >= 5 && low_n.compare(low_n.size() - 5, 5, ".bias") == 0) {
+                        ps.init = InitType::Zeros;
+                    } else if (low_n.find("norm") != std::string::npos || low_n.find("_ln") != std::string::npos ||
+                               low_n.find(".ln") != std::string::npos || low_n == "ln1.weight" ||
+                               low_n == "ln2.weight" || low_n.find("scale") != std::string::npos) {
+                        ps.init = InitType::Ones;
+                    } else {
+                        ps.init = InitType::HeNormal;
+                    }
+                } else {
+                    ps.init = InitType::HeNormal;
+                }
                 ps.trainable = !wd.is_frozen;
                 if (seen_param_names_) seen_param_names_->insert(ps.name);
                 target_params->push_back(std::move(ps));
@@ -1438,6 +1564,17 @@ private:
                 if (!err.empty()) return {};
                 if (e->op == TokenKind::Bang)  return RtVal::make_bool(!sub.b_val);
                 if (e->op == TokenKind::Minus) {
+                    if (sub.kind == RtVal::Kind::Slot) {
+                        Slot out = builder_.temp_var();
+#ifdef LLMOO_HAS_EXTENDED_OPS
+                        builder_.emit({OpType::NEG, -1, sub.s_val, "", "", out.name, "", "", "", {}});
+#else
+                        OpNode n{OpType::SCALE, -1, sub.s_val, "", "", out.name, "", "", "", {}};
+                        n.attr.scale = -1.0f;
+                        builder_.emit(std::move(n));
+#endif
+                        return RtVal::make_slot(out.name);
+                    }
                     if (sub.kind == RtVal::Kind::Float) return RtVal::make_float(-sub.f_val);
                     return RtVal::make_int(-sub.i_val);
                 }
@@ -1459,6 +1596,117 @@ private:
                 RtVal l = eval_expr(e->lhs, err);
                 RtVal r = eval_expr(e->rhs, err);
                 if (!err.empty()) return {};
+                // Infix tensor arithmetic (`+`, `-`, `*`, `/`)
+                if ((e->op == TokenKind::Plus || e->op == TokenKind::Minus ||
+                     e->op == TokenKind::Star || e->op == TokenKind::Slash) &&
+                    (l.kind == RtVal::Kind::Slot || r.kind == RtVal::Kind::Slot)) {
+                    auto is_scalar_v = [](const RtVal& v) {
+                        return v.kind == RtVal::Kind::Int || v.kind == RtVal::Kind::Float;
+                    };
+                    if (l.kind == RtVal::Kind::Slot && r.kind == RtVal::Kind::Slot) {
+                        Slot out = builder_.temp_var();
+                        if (e->op == TokenKind::Plus) {
+                            builder_.emit({OpType::EW_ADD, -1, l.s_val, r.s_val, "", out.name, "", "", "", {}});
+                            return RtVal::make_slot(out.name);
+                        }
+                        if (e->op == TokenKind::Star) {
+                            builder_.emit({OpType::EW_MUL, -1, l.s_val, r.s_val, "", out.name, "", "", "", {}});
+                            return RtVal::make_slot(out.name);
+                        }
+#ifdef LLMOO_HAS_EXTENDED_OPS
+                        if (e->op == TokenKind::Minus) {
+                            builder_.emit({OpType::EW_SUB, -1, l.s_val, r.s_val, "", out.name, "", "", "", {}});
+                            return RtVal::make_slot(out.name);
+                        }
+                        if (e->op == TokenKind::Slash) {
+                            builder_.emit({OpType::EW_DIV, -1, l.s_val, r.s_val, "", out.name, "", "", "", {}});
+                            return RtVal::make_slot(out.name);
+                        }
+#else
+                        err = "Infix tensor '-' / '/' requires LLMOO_HAS_EXTENDED_OPS";
+                        return {};
+#endif
+                    }
+                    // Tensor op 1D Weight (either operand order)
+                    if ((l.kind == RtVal::Kind::Slot && r.kind == RtVal::Kind::Weight) ||
+                        (l.kind == RtVal::Kind::Weight && r.kind == RtVal::Kind::Slot)) {
+                        const bool w_on_rhs = (r.kind == RtVal::Kind::Weight);
+                        const std::string t_slot = w_on_rhs ? l.s_val : r.s_val;
+                        const std::string w_name = resolve_weight_for_op(w_on_rhs ? r : l, false);
+                        Slot out = builder_.temp_var();
+                        if (e->op == TokenKind::Plus) {
+                            builder_.emit({OpType::EW_ADD, -1, t_slot, "", "", out.name, w_name, "", "", {}});
+                            return RtVal::make_slot(out.name);
+                        }
+                        if (e->op == TokenKind::Star) {
+                            builder_.emit({OpType::EW_MUL, -1, t_slot, "", "", out.name, w_name, "", "", {}});
+                            return RtVal::make_slot(out.name);
+                        }
+#ifdef LLMOO_HAS_EXTENDED_OPS
+                        if (e->op == TokenKind::Minus) {
+                            if (w_on_rhs) {
+                                builder_.emit({OpType::EW_SUB, -1, t_slot, "", "", out.name, w_name, "", "", {}});
+                            } else {
+                                Slot neg_s = builder_.temp_var();
+                                builder_.emit({OpType::NEG, -1, t_slot, "", "", neg_s.name, "", "", "", {}});
+                                builder_.emit({OpType::EW_ADD, -1, neg_s.name, "", "", out.name, w_name, "", "", {}});
+                            }
+                            return RtVal::make_slot(out.name);
+                        }
+                        if (e->op == TokenKind::Slash && w_on_rhs) {
+                            builder_.emit({OpType::EW_DIV, -1, t_slot, "", "", out.name, w_name, "", "", {}});
+                            return RtVal::make_slot(out.name);
+                        }
+#endif
+                        err = "Unsupported tensor/weight binary operator";
+                        return {};
+                    }
+                    // Tensor op scalar (either operand order)
+                    if ((l.kind == RtVal::Kind::Slot && is_scalar_v(r)) ||
+                        (is_scalar_v(l) && r.kind == RtVal::Kind::Slot)) {
+                        const bool s_on_rhs = is_scalar_v(r);
+                        const std::string t_slot = s_on_rhs ? l.s_val : r.s_val;
+                        const double sval = s_on_rhs ? r.as_double() : l.as_double();
+                        Slot out = builder_.temp_var();
+                        if (e->op == TokenKind::Star) {
+                            OpNode n{OpType::SCALE, -1, t_slot, "", "", out.name, "", "", "", {}};
+                            n.attr.scale = static_cast<float>(sval);
+                            builder_.emit(std::move(n));
+                            return RtVal::make_slot(out.name);
+                        }
+                        if (e->op == TokenKind::Slash && s_on_rhs) {
+                            OpNode n{OpType::SCALE, -1, t_slot, "", "", out.name, "", "", "", {}};
+                            n.attr.scale = (sval != 0.0) ? static_cast<float>(1.0 / sval) : 0.0f;
+                            builder_.emit(std::move(n));
+                            return RtVal::make_slot(out.name);
+                        }
+#ifdef LLMOO_HAS_EXTENDED_OPS
+                        if (e->op == TokenKind::Plus) {
+                            OpNode n{OpType::ADD_SCALAR, -1, t_slot, "", "", out.name, "", "", "", {}};
+                            n.attr.scalar = static_cast<float>(sval);
+                            builder_.emit(std::move(n));
+                            return RtVal::make_slot(out.name);
+                        }
+                        if (e->op == TokenKind::Minus) {
+                            if (s_on_rhs) {
+                                OpNode n{OpType::ADD_SCALAR, -1, t_slot, "", "", out.name, "", "", "", {}};
+                                n.attr.scalar = static_cast<float>(-sval);
+                                builder_.emit(std::move(n));
+                            } else {
+                                Slot neg_s = builder_.temp_var();
+                                builder_.emit({OpType::NEG, -1, t_slot, "", "", neg_s.name, "", "", "", {}});
+                                OpNode n{OpType::ADD_SCALAR, -1, neg_s.name, "", "", out.name, "", "", "", {}};
+                                n.attr.scalar = static_cast<float>(sval);
+                                builder_.emit(std::move(n));
+                            }
+                            return RtVal::make_slot(out.name);
+                        }
+#else
+                        err = "Tensor + scalar / - scalar requires LLMOO_HAS_EXTENDED_OPS";
+                        return {};
+#endif
+                    }
+                }
                 if (e->op == TokenKind::EqEq || e->op == TokenKind::BangEq) {
                     bool eq = false;
                     if (l.kind == RtVal::Kind::String && r.kind == RtVal::Kind::String) eq = (l.s_val == r.s_val);
@@ -1906,14 +2154,18 @@ private:
             return RtVal::make_slot(out.name);
         }
 
-        if (op == "rope_neox") {
+        if (op == "rope_neox" || op == "rope_2d") {
             bool has_f = false, has_nh = false, has_hd = false, has_rb = false, has_rf = false, has_il = false;
-            RtVal fv = eval_named(0, "freqs", has_f);
-            RtVal nh = eval_kw("n_head", has_nh);
-            RtVal hd = eval_kw("head_dim", has_hd);
-            RtVal rb = eval_kw("rope_base", has_rb);
-            RtVal rf = eval_kw("rotary_factor", has_rf);
-            RtVal il = eval_kw("interleaved", has_il);
+            bool has_r2d = false, has_ih = false, has_iw = false;
+            RtVal fv  = eval_named(0, "freqs", has_f);
+            RtVal nh  = eval_kw("n_head", has_nh);
+            RtVal hd  = eval_kw("head_dim", has_hd);
+            RtVal rb  = eval_kw("rope_base", has_rb);
+            RtVal rf  = eval_kw("rotary_factor", has_rf);
+            RtVal il  = eval_kw("interleaved", has_il);
+            RtVal r2d = eval_kw("rope_2d", has_r2d);
+            RtVal ih  = eval_kw("in_h", has_ih);
+            RtVal iw  = eval_kw("in_w", has_iw);
             if (!err.empty()) return {};
             Slot out = builder_.temp_var();
             OpNode n{OpType::ROPE_NEOX, -1, lhs.s_val, "", "", out.name,
@@ -1923,6 +2175,14 @@ private:
             if (has_rb) n.attr.rope_base        = static_cast<float>(rb.as_double());
             if (has_rf) n.attr.rope_rotary      = static_cast<float>(rf.as_double());
             if (has_il) n.attr.rope_interleaved = il.b_val;
+#ifdef LLMOO_HAS_EXTENDED_OPS
+            if (op == "rope_2d") n.attr.rope_2d = true;
+            else if (has_r2d)    n.attr.rope_2d = r2d.b_val;
+            if (has_ih)          n.attr.in_h    = static_cast<int>(ih.as_int());
+            if (has_iw)          n.attr.in_w    = static_cast<int>(iw.as_int());
+#else
+            (void)r2d; (void)ih; (void)iw;
+#endif
             builder_.emit(std::move(n));
             return RtVal::make_slot(out.name);
         }
@@ -1989,14 +2249,70 @@ private:
             return RtVal::make_slot(out.name);
         }
 
-        if (op == "add" || op == "mul") {
+        if (op == "add" || op == "mul" || op == "sub" || op == "div" || op == "maximum" || op == "minimum") {
             bool has_o = false;
             RtVal ov = eval_named(0, "other", has_o);
             if (!err.empty()) return {};
             Slot out = builder_.temp_var();
-            OpType ot = (op == "add") ? OpType::EW_ADD : OpType::EW_MUL;
-            builder_.emit({ot, -1, lhs.s_val, ov.s_val, "", out.name, "", "", "", {}});
+            if (op == "add" || op == "mul") {
+                if (ov.kind == RtVal::Kind::Weight || ov.kind == RtVal::Kind::String) {
+                    OpType ot = (op == "add") ? OpType::EW_ADD : OpType::EW_MUL;
+                    builder_.emit({ot, -1, lhs.s_val, "", "", out.name, resolve_weight_for_op(ov, false), "", "", {}});
+                    return RtVal::make_slot(out.name);
+                }
+                if (ov.kind == RtVal::Kind::Int || ov.kind == RtVal::Kind::Float) {
+                    if (op == "mul") {
+                        OpNode n{OpType::SCALE, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
+                        n.attr.scale = static_cast<float>(ov.as_double());
+                        builder_.emit(std::move(n));
+                        return RtVal::make_slot(out.name);
+                    }
+#ifdef LLMOO_HAS_EXTENDED_OPS
+                    OpNode n{OpType::ADD_SCALAR, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
+                    n.attr.scalar = static_cast<float>(ov.as_double());
+                    builder_.emit(std::move(n));
+                    return RtVal::make_slot(out.name);
+#else
+                    err = "add(scalar) requires LLMOO_HAS_EXTENDED_OPS";
+                    return {};
+#endif
+                }
+                OpType ot = (op == "add") ? OpType::EW_ADD : OpType::EW_MUL;
+                builder_.emit({ot, -1, lhs.s_val, ov.s_val, "", out.name, "", "", "", {}});
+                return RtVal::make_slot(out.name);
+            }
+            if (op == "div" && (ov.kind == RtVal::Kind::Int || ov.kind == RtVal::Kind::Float)) {
+                OpNode n{OpType::SCALE, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
+                const double dv = ov.as_double();
+                n.attr.scale = (dv != 0.0) ? static_cast<float>(1.0 / dv) : 0.0f;
+                builder_.emit(std::move(n));
+                return RtVal::make_slot(out.name);
+            }
+#ifdef LLMOO_HAS_EXTENDED_OPS
+            if (op == "sub" && (ov.kind == RtVal::Kind::Int || ov.kind == RtVal::Kind::Float)) {
+                OpNode n{OpType::ADD_SCALAR, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
+                n.attr.scalar = static_cast<float>(-ov.as_double());
+                builder_.emit(std::move(n));
+                return RtVal::make_slot(out.name);
+            }
+            OpType ot = (op == "sub") ? OpType::EW_SUB
+                      : (op == "div") ? OpType::EW_DIV
+                                      : OpType::EW_MINMAX;
+            OpNode n{ot, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
+            if (ov.kind == RtVal::Kind::Weight || ov.kind == RtVal::Kind::String) {
+                n.weight = resolve_weight_for_op(ov, false);
+            } else {
+                n.in1 = ov.s_val;
+            }
+            if (ot == OpType::EW_MINMAX) {
+                n.attr.is_min = (op == "minimum");
+            }
+            builder_.emit(std::move(n));
             return RtVal::make_slot(out.name);
+#else
+            err = "Operator '" + op + "' requires LLMOO_HAS_EXTENDED_OPS";
+            return {};
+#endif
         }
 
         if (op == "relu" || op == "gelu" || op == "silu" || op == "sigmoid") {
@@ -2006,6 +2322,288 @@ private:
                                       : (op == "silu" ? OpType::SILU : OpType::SIGMOID));
             builder_.emit({ot, -1, lhs.s_val, "", "", out.name, "", "", "", {}});
             return RtVal::make_slot(out.name);
+        }
+
+        if (op == "tanh" || op == "exp" || op == "log" || op == "sqrt" || op == "rsqrt" ||
+            op == "sqr" || op == "square" || op == "abs" || op == "neg" ||
+            op == "cos" || op == "sin" || op == "softplus") {
+            Slot out = builder_.temp_var();
+#ifdef LLMOO_HAS_EXTENDED_OPS
+            OpType ot = OpType::TANH;
+            if (op == "tanh")          ot = OpType::TANH;
+            else if (op == "exp")      ot = OpType::EXP;
+            else if (op == "log")      ot = OpType::LOG;
+            else if (op == "sqrt")     ot = OpType::SQRT;
+            else if (op == "rsqrt")    ot = OpType::RSQRT;
+            else if (op == "sqr" || op == "square") ot = OpType::SQR;
+            else if (op == "abs")      ot = OpType::ABS;
+            else if (op == "neg")      ot = OpType::NEG;
+            else if (op == "cos")      ot = OpType::COS;
+            else if (op == "sin")      ot = OpType::SIN;
+            else if (op == "softplus") ot = OpType::SOFTPLUS;
+            builder_.emit({ot, -1, lhs.s_val, "", "", out.name, "", "", "", {}});
+            return RtVal::make_slot(out.name);
+#else
+            if (op == "neg") {
+                OpNode n{OpType::SCALE, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
+                n.attr.scale = -1.0f;
+                builder_.emit(std::move(n));
+                return RtVal::make_slot(out.name);
+            }
+            err = "Operator '" + op + "' requires LLMOO_HAS_EXTENDED_OPS";
+            return {};
+#endif
+        }
+
+        if (op == "clamp") {
+            bool hmin = false, hmax = false;
+            RtVal vmn = eval_named(0, "min", hmin);
+            RtVal vmx = eval_named(1, "max", hmax);
+            if (!err.empty()) return {};
+#ifdef LLMOO_HAS_EXTENDED_OPS
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::CLAMP, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
+            if (hmin) n.attr.clamp_min = static_cast<float>(vmn.as_double());
+            if (hmax) n.attr.clamp_max = static_cast<float>(vmx.as_double());
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+#else
+            (void)vmn; (void)vmx;
+            err = "Operator 'clamp' requires LLMOO_HAS_EXTENDED_OPS";
+            return {};
+#endif
+        }
+
+        if (op == "add_scalar") {
+            bool hv = false;
+            RtVal vv = eval_named(0, "val", hv);
+            if (!hv) vv = eval_named(0, "scalar", hv);
+            if (!err.empty()) return {};
+#ifdef LLMOO_HAS_EXTENDED_OPS
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::ADD_SCALAR, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
+            n.attr.scalar = static_cast<float>(vv.as_double());
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+#else
+            (void)vv;
+            err = "Operator 'add_scalar' requires LLMOO_HAS_EXTENDED_OPS";
+            return {};
+#endif
+        }
+
+        if (op == "reduce_mean" || op == "reduce_sum" || op == "reduce_max") {
+            bool ha = false, hk = false;
+            RtVal av = eval_named(0, "axis", ha);
+            RtVal kv = eval_named(1, "keepdim", hk);
+            if (!err.empty()) return {};
+#ifdef LLMOO_HAS_EXTENDED_OPS
+            Slot out = builder_.temp_var();
+            OpType ot = (op == "reduce_mean") ? OpType::REDUCE_MEAN
+                      : (op == "reduce_sum")  ? OpType::REDUCE_SUM
+                                              : OpType::REDUCE_MAX;
+            OpNode n{ot, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
+            if (ha) n.attr.axis    = static_cast<int>(av.as_int());
+            if (hk) n.attr.keepdim = kv.b_val;
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+#else
+            (void)av; (void)kv;
+            err = "Operator '" + op + "' requires LLMOO_HAS_EXTENDED_OPS";
+            return {};
+#endif
+        }
+
+        if (op == "softmax") {
+            bool ha = false;
+            RtVal av = eval_named(0, "axis", ha);
+            if (!err.empty()) return {};
+#ifdef LLMOO_HAS_EXTENDED_OPS
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::SOFTMAX, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
+            if (ha) n.attr.axis = static_cast<int>(av.as_int());
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+#else
+            (void)av;
+            err = "Operator 'softmax' requires LLMOO_HAS_EXTENDED_OPS";
+            return {};
+#endif
+        }
+
+        if (op == "matmul") {
+            bool ho = false, htb = false;
+            RtVal ov  = eval_named(0, "other", ho);
+            RtVal tbv = eval_named(1, "transpose_b", htb);
+            if (!err.empty()) return {};
+#ifdef LLMOO_HAS_EXTENDED_OPS
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::MATMUL, -1, lhs.s_val, ov.s_val, "", out.name, "", "", "", {}};
+            if (htb) n.attr.transpose_b = tbv.b_val;
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+#else
+            (void)ov; (void)tbv;
+            err = "Operator 'matmul' requires LLMOO_HAS_EXTENDED_OPS";
+            return {};
+#endif
+        }
+
+        if (op == "concat") {
+            bool ho = false, ha = false;
+            RtVal ov = eval_named(0, "other", ho);
+            RtVal av = eval_named(1, "axis", ha);
+            if (!err.empty()) return {};
+#ifdef LLMOO_HAS_EXTENDED_OPS
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::CONCAT, -1, lhs.s_val, ov.s_val, "", out.name, "", "", "", {}};
+            if (ha) n.attr.axis = static_cast<int>(av.as_int());
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+#else
+            (void)ov; (void)av;
+            err = "Operator 'concat' requires LLMOO_HAS_EXTENDED_OPS";
+            return {};
+#endif
+        }
+
+        if (op == "reshape" || op == "repeat") {
+            bool h0 = false, ha = false;
+            RtVal v0 = (op == "reshape") ? eval_named(0, "dim", h0) : eval_named(0, "times", h0);
+            if (!h0 && op == "repeat") v0 = eval_named(0, "repeats", h0);
+            RtVal av = eval_named(1, "axis", ha);
+            if (!err.empty()) return {};
+#ifdef LLMOO_HAS_EXTENDED_OPS
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::REPEAT, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
+            if (op == "reshape") {
+                n.attr.repeats     = 0;
+                n.attr.reshape_dim = static_cast<int>(v0.as_int());
+            } else {
+                n.attr.repeats = std::max(1, static_cast<int>(v0.as_int()));
+                if (ha) n.attr.axis = static_cast<int>(av.as_int());
+            }
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+#else
+            (void)v0; (void)av;
+            err = "Operator '" + op + "' requires LLMOO_HAS_EXTENDED_OPS";
+            return {};
+#endif
+        }
+
+        if (op == "where_cond") {
+            bool h0 = false, h1 = false;
+            RtVal tv = eval_named(0, "then_val", h0);
+            if (!h0) tv = eval_named(0, "x", h0);
+            RtVal ev = eval_named(1, "else_val", h1);
+            if (!h1) ev = eval_named(1, "y", h1);
+            if (!err.empty()) return {};
+#ifdef LLMOO_HAS_EXTENDED_OPS
+            Slot out = builder_.temp_var();
+            builder_.emit({OpType::WHERE, -1, lhs.s_val, tv.s_val, ev.s_val, out.name, "", "", "", {}});
+            return RtVal::make_slot(out.name);
+#else
+            (void)tv; (void)ev;
+            err = "Operator 'where_cond' requires LLMOO_HAS_EXTENDED_OPS";
+            return {};
+#endif
+        }
+
+        if (op == "conv2d") {
+            bool hw = false, hb = false, hs = false, hp = false, hd = false, hg = false;
+            bool hih = false, hiw = false, hkh = false, hkw = false;
+            RtVal wv  = eval_named(0, "weight", hw);
+            RtVal bv  = eval_named(1, "bias", hb);
+            RtVal sv  = eval_kw("stride", hs);
+            RtVal pv  = eval_kw("padding", hp);
+            RtVal dv  = eval_kw("dilation", hd);
+            RtVal gv  = eval_kw("groups", hg);
+            RtVal ihv = eval_kw("in_h", hih);
+            RtVal iwv = eval_kw("in_w", hiw);
+            RtVal khv = eval_kw("kernel_h", hkh);
+            RtVal kwv = eval_kw("kernel_w", hkw);
+            if (!err.empty()) return {};
+#ifdef LLMOO_HAS_EXTENDED_OPS
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::CONV2D, -1, lhs.s_val, "", "", out.name,
+                     resolve_weight_for_op(wv, false),
+                     hb ? resolve_weight_for_op(bv, true) : "", "", {}};
+            if (hs)  n.attr.stride   = std::max(1, static_cast<int>(sv.as_int()));
+            if (hp)  n.attr.padding  = std::max(0, static_cast<int>(pv.as_int()));
+            if (hd)  n.attr.dilation = std::max(1, static_cast<int>(dv.as_int()));
+            if (hg)  n.attr.groups   = std::max(1, static_cast<int>(gv.as_int()));
+            if (hih) n.attr.in_h     = static_cast<int>(ihv.as_int());
+            if (hiw) n.attr.in_w     = static_cast<int>(iwv.as_int());
+            if (hkh) n.attr.kernel_h = static_cast<int>(khv.as_int());
+            if (hkw) n.attr.kernel_w = static_cast<int>(kwv.as_int());
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+#else
+            (void)wv; (void)bv; (void)sv; (void)pv; (void)dv; (void)gv;
+            (void)ihv; (void)iwv; (void)khv; (void)kwv;
+            err = "Operator 'conv2d' requires LLMOO_HAS_EXTENDED_OPS";
+            return {};
+#endif
+        }
+
+        if (op == "groupnorm") {
+            bool hw = false, hb = false, hg = false, he = false;
+            RtVal wv = eval_named(0, "weight", hw);
+            RtVal bv = eval_named(1, "bias", hb);
+            RtVal gv = eval_kw("groups", hg);
+            RtVal ev = eval_kw("eps", he);
+            if (!err.empty()) return {};
+#ifdef LLMOO_HAS_EXTENDED_OPS
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::GROUP_NORM, -1, lhs.s_val, "", "", out.name,
+                     hw ? resolve_weight_for_op(wv, true) : "",
+                     hb ? resolve_weight_for_op(bv, true) : "", "", {}};
+            n.attr.groups = hg ? std::max(1, static_cast<int>(gv.as_int())) : 32;
+            if (he) n.attr.eps = static_cast<float>(ev.as_double());
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+#else
+            (void)wv; (void)bv; (void)gv; (void)ev;
+            err = "Operator 'groupnorm' requires LLMOO_HAS_EXTENDED_OPS";
+            return {};
+#endif
+        }
+
+        if (op == "avg_pool2d" || op == "max_pool2d" || op == "upsample2d") {
+            bool hk = false, hkh = false, hkw = false, hs = false, hp = false, hsc = false, hih = false, hiw = false;
+            RtVal kv  = eval_kw("kernel", hk);
+            RtVal khv = eval_kw("kernel_h", hkh);
+            RtVal kwv = eval_kw("kernel_w", hkw);
+            RtVal sv  = eval_kw("stride", hs);
+            RtVal pv  = eval_kw("padding", hp);
+            RtVal scv = (op == "upsample2d") ? eval_named(0, "scale", hsc) : eval_kw("scale_factor", hsc);
+            if (!hsc && op == "upsample2d") scv = eval_kw("scale_factor", hsc);
+            RtVal ihv = eval_kw("in_h", hih);
+            RtVal iwv = eval_kw("in_w", hiw);
+            if (!err.empty()) return {};
+#ifdef LLMOO_HAS_EXTENDED_OPS
+            Slot out = builder_.temp_var();
+            OpNode n{OpType::SPATIAL_2D, -1, lhs.s_val, "", "", out.name, "", "", "", {}};
+            n.attr.spatial_mode = (op == "avg_pool2d") ? 0 : (op == "max_pool2d" ? 1 : 2);
+            if (hk) {
+                n.attr.kernel_h = std::max(1, static_cast<int>(kv.as_int()));
+                n.attr.kernel_w = n.attr.kernel_h;
+            }
+            if (hkh) n.attr.kernel_h     = std::max(1, static_cast<int>(khv.as_int()));
+            if (hkw) n.attr.kernel_w     = std::max(1, static_cast<int>(kwv.as_int()));
+            if (hs)  n.attr.stride       = std::max(1, static_cast<int>(sv.as_int()));
+            if (hp)  n.attr.padding      = std::max(0, static_cast<int>(pv.as_int()));
+            if (hsc) n.attr.scale_factor = std::max(1, static_cast<int>(scv.as_int()));
+            if (hih) n.attr.in_h         = static_cast<int>(ihv.as_int());
+            if (hiw) n.attr.in_w         = static_cast<int>(iwv.as_int());
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name);
+#else
+            (void)kv; (void)khv; (void)kwv; (void)sv; (void)pv; (void)scv; (void)ihv; (void)iwv;
+            err = "Operator '" + op + "' requires LLMOO_HAS_EXTENDED_OPS";
+            return {};
+#endif
         }
 
         if (op == "scale") {
@@ -2375,7 +2973,18 @@ bool compile_oom_to_ir_named(const std::string&    source,
 std::string synthesize_arch_fn_from_model(const io::ParsedModel& meta) {
     const ModelConfig& cfg = meta.cfg;
 
-    // 1. Collect tensor dimensions and detect numbered layer groups
+    auto to_low = [](std::string s) {
+        for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return s;
+    };
+    auto ends_with = [](const std::string& s, const std::string& sfx) {
+        return s.size() >= sfx.size() && s.compare(s.size() - sfx.size(), sfx.size(), sfx) == 0;
+    };
+    auto starts_with = [](const std::string& s, const std::string& pfx) {
+        return s.rfind(pfx, 0) == 0;
+    };
+
+    // 1. Collect tensor dimensions, detect numbered layer groups & composite sub-module prefixes
     struct LayerSuffixAgg {
         std::string          suffix;
         DType                dtype = DType::F32;
@@ -2384,28 +2993,122 @@ std::string synthesize_arch_fn_from_model(const io::ParsedModel& meta) {
         std::set<int>        present_layers;
     };
     struct LayerGroupAgg {
-        std::string                                    prefix;
-        std::set<int>                                  indices;
-        std::vector<std::string>                       suffix_order;
+        std::string                                     prefix;
+        std::set<int>                                   indices;
+        std::vector<std::string>                        suffix_order;
         std::unordered_map<std::string, LayerSuffixAgg> suffixes;
+        // Composite prefix subtrees detected inside this layer stack (preserving first-seen order)
+        std::vector<std::pair<std::string, std::string>> prefix_order; // {ident_hint, sub_prefix}
+        std::unordered_set<std::string>                  prefix_seen;
     };
 
-    std::vector<std::string>                      group_order;
+    // Detect whether a layer suffix belongs to a known composite operator subtree
+    auto detect_layer_composite_prefix = [&](const std::string& suffix,
+                                             std::string&       out_ident_hint,
+                                             std::string&       out_prefix_str) -> bool {
+        if (starts_with(suffix, "linear_attn.")) {
+            out_ident_hint = "linear_attn";
+            out_prefix_str = "linear_attn";
+            return true;
+        }
+        if (starts_with(suffix, "ple.")) {
+            out_ident_hint = "ple";
+            out_prefix_str = "ple";
+            return true;
+        }
+        if (starts_with(suffix, "attn_hyper_connection.")) {
+            out_ident_hint = "attn_hc";
+            out_prefix_str = "attn_hyper_connection";
+            return true;
+        }
+        if (starts_with(suffix, "mlp_hyper_connection.")) {
+            out_ident_hint = "mlp_hc";
+            out_prefix_str = "mlp_hyper_connection";
+            return true;
+        }
+        if (starts_with(suffix, "mlp.experts.") || starts_with(suffix, "mlp.shared_expert.") ||
+            starts_with(suffix, "mlp.router.") || starts_with(suffix, "mlp.gate.weight")) {
+            out_ident_hint = "mlp";
+            out_prefix_str = "mlp";
+            return true;
+        }
+        if (starts_with(suffix, "self_attn.indexer.")) {
+            out_ident_hint = "self_attn";
+            out_prefix_str = "self_attn";
+            return true;
+        }
+        return false;
+    };
+
+    // Pre-scan to see if a layer group has QSA (`self_attn.indexer.`) or Sparse MoE (`mlp.experts.`)
+    // so sibling `self_attn.*` / `mlp.*` tensors collapse cleanly under those composite prefixes too.
+    std::unordered_set<std::string> groups_with_qsa;
+    std::unordered_set<std::string> groups_with_moe;
+    for (const auto& t : meta.tensors) {
+        ParsedLayerName pl;
+        if (split_numbered_layer_tensor(t.name, pl)) {
+            if (starts_with(pl.suffix, "self_attn.indexer.")) groups_with_qsa.insert(pl.prefix);
+            if (starts_with(pl.suffix, "mlp.experts."))       groups_with_moe.insert(pl.prefix);
+        }
+    }
+
+    std::vector<std::string>                       group_order;
     std::unordered_map<std::string, LayerGroupAgg> candidate_groups;
-    std::unordered_set<int64_t>                   all_tensor_dims;
+    std::unordered_set<int64_t>                    all_tensor_dims;
+
+    bool has_linear_attn_prefix = false;
+    bool has_ple_prefix         = false;
+    bool has_qsa_prefix         = false;
+    bool has_hc_mixer_prefix    = false;
+    bool has_mla_weights        = false;
+    bool has_per_layer_embd     = false;
+    bool any_bf16_layer_weight  = false;
 
     for (const auto& t : meta.tensors) {
         for (int64_t d : t.dims) {
             if (d > 0) all_tensor_dims.insert(d);
         }
+        if (starts_with(t.name, "language_model.model.hyper_connection_mixer.")) {
+            has_hc_mixer_prefix = true;
+        }
+        if (t.name.find("attn_kv_a") != std::string::npos) {
+            has_mla_weights = true;
+        }
+        if (starts_with(t.name, "per_layer_")) {
+            has_per_layer_embd = true;
+        }
         ParsedLayerName pl;
         if (split_numbered_layer_tensor(t.name, pl)) {
+            if (t.dtype == DType::BF16) any_bf16_layer_weight = true;
             if (!candidate_groups.count(pl.prefix)) {
                 group_order.push_back(pl.prefix);
                 candidate_groups[pl.prefix].prefix = pl.prefix;
             }
             auto& g = candidate_groups[pl.prefix];
             g.indices.insert(pl.index);
+
+            std::string p_hint, p_str;
+            bool is_comp = detect_layer_composite_prefix(pl.suffix, p_hint, p_str);
+            if (!is_comp && groups_with_qsa.count(pl.prefix) && starts_with(pl.suffix, "self_attn.")) {
+                is_comp = true;
+                p_hint  = "self_attn";
+                p_str   = "self_attn";
+            }
+            if (!is_comp && groups_with_moe.count(pl.prefix) && starts_with(pl.suffix, "mlp.")) {
+                is_comp = true;
+                p_hint  = "mlp";
+                p_str   = "mlp";
+            }
+            if (is_comp) {
+                if (p_str == "linear_attn") has_linear_attn_prefix = true;
+                if (p_str == "ple")         has_ple_prefix         = true;
+                if (p_str == "self_attn")   has_qsa_prefix         = true;
+                if (g.prefix_seen.insert(p_str).second) {
+                    g.prefix_order.push_back({p_hint, p_str});
+                }
+                continue;
+            }
+
             auto& agg = g.suffixes[pl.suffix];
             if (!agg.dims_inited) {
                 g.suffix_order.push_back(pl.suffix);
@@ -2416,7 +3119,6 @@ std::string synthesize_arch_fn_from_model(const io::ParsedModel& meta) {
             } else {
                 const std::vector<int64_t> cur = t.dims.empty() ? std::vector<int64_t>{1} : t.dims;
                 if (cur.size() != agg.unified_dims.size()) {
-                    // Preserve common rank with wildcards if shapes diverge across layers
                     if (cur.size() > agg.unified_dims.size()) agg.unified_dims.resize(cur.size(), -1);
                     for (auto& d : agg.unified_dims) d = -1;
                 } else {
@@ -2429,23 +3131,36 @@ std::string synthesize_arch_fn_from_model(const io::ParsedModel& meta) {
         }
     }
 
-    int64_t n_embd    = cfg.get_any_or<int64_t>({"n_embd", "embedding_length", "hidden_size"}, 0);
-    int64_t n_layer   = cfg.get_any_or<int64_t>({"n_layer", "block_count", "num_hidden_layers"}, 0);
-    int64_t n_head    = cfg.get_any_or<int64_t>({"n_head", "attention.head_count", "num_attention_heads"}, 0);
-    int64_t n_head_kv = cfg.get_any_or<int64_t>({"n_head_kv", "attention.head_count_kv", "num_key_value_heads"}, 0);
-    int64_t head_dim  = cfg.get_any_or<int64_t>({"head_dim", "attention.key_length"}, 0);
-    int64_t n_ff      = cfg.get_any_or<int64_t>({"n_ff", "feed_forward_length", "intermediate_size"}, 0);
-    int64_t n_vocab   = cfg.get_any_or<int64_t>({"n_vocab", "vocab_size"}, 0);
+    int64_t n_embd       = cfg.get_any_or<int64_t>({"n_embd", "embedding_length", "hidden_size"}, 0);
+    int64_t n_layer      = cfg.get_any_or<int64_t>({"n_layer", "block_count", "num_hidden_layers"}, 0);
+    int64_t n_head       = cfg.get_any_or<int64_t>({"n_head", "attention.head_count", "num_attention_heads"}, 0);
+    int64_t n_head_kv    = cfg.get_any_or<int64_t>({"n_head_kv", "attention.head_count_kv", "num_key_value_heads"}, 0);
+    int64_t head_dim     = cfg.get_any_or<int64_t>({"head_dim", "attention.key_length"}, 0);
+    int64_t n_ff         = cfg.get_any_or<int64_t>({"n_ff", "feed_forward_length", "intermediate_size"}, 0);
+    int64_t n_vocab      = cfg.get_any_or<int64_t>({"n_vocab", "vocab_size"}, 0);
+    int64_t kv_lora_rank = cfg.get_any_or<int64_t>({"attention.kv_lora_rank", "kv_lora_rank"}, 0);
+    int64_t q_lora_rank  = cfg.get_any_or<int64_t>({"attention.q_lora_rank", "q_lora_rank"}, -1);
+    int64_t qk_nope_dim  = cfg.get_any_or<int64_t>({"attention.key_length_mla", "qk_nope_dim"}, 0);
+    int64_t qk_rope_dim  = cfg.get_any_or<int64_t>({"rope.dimension_count", "qk_rope_dim"}, 0);
 
-    bool head_dim_derived = false;
-    if (head_dim <= 0 && n_embd > 0 && n_head > 0 && (n_embd % n_head) == 0) {
+    const bool is_mla = (kv_lora_rank > 0 || has_mla_weights);
+    bool head_dim_from_mla = false;
+    bool head_dim_derived  = false;
+    if (head_dim <= 0 && is_mla && qk_nope_dim > 0 && qk_rope_dim > 0) {
+        head_dim = qk_nope_dim + qk_rope_dim;
+        head_dim_from_mla = true;
+    } else if (head_dim <= 0 && n_embd > 0 && n_head > 0 && (n_embd % n_head) == 0) {
         head_dim = n_embd / n_head;
         head_dim_derived = true;
     }
     if (n_vocab <= 0) {
-        if (auto it = meta.weight_shapes.find("token_embd.weight");
-            it != meta.weight_shapes.end() && it->second.dims.size() >= 2 && it->second.dims[1] > 0) {
-            n_vocab = it->second.dims[1];
+        for (const char* k : {"token_embd.weight", "model.embed_tokens.weight",
+                              "language_model.model.embed_tokens.weight", "decoder.proj_out.weight"}) {
+            if (auto it = meta.weight_shapes.find(k);
+                it != meta.weight_shapes.end() && it->second.dims.size() >= 2 && it->second.dims[1] > 0) {
+                n_vocab = it->second.dims[1];
+                break;
+            }
         }
     }
 
@@ -2458,17 +3173,39 @@ std::string synthesize_arch_fn_from_model(const io::ParsedModel& meta) {
         const int max_idx = *g.indices.rbegin();
         const bool multi_layer = g.indices.size() >= 2;
         const bool single_known_layer = (g.indices.size() == 1 && min_idx == 0 && n_layer == 1);
-        if ((multi_layer || single_known_layer) && min_idx == 0 && max_idx < 4096) {
+        const bool contiguous = (g.indices.size() == static_cast<size_t>(max_idx + 1));
+        if ((multi_layer || single_known_layer) && min_idx == 0 && contiguous && max_idx < 4096) {
             promoted_prefixes.insert(pfx);
         }
     }
 
-    // Top-level non-layer tensors (preserving file order)
+    // Top-level non-layer tensors (preserving file order), collapsing top-level `hc_mixer` subtree
     std::vector<const io::RawTensorData*> top_tensors;
     bool has_attn_kv_weights = false;
+    bool has_qkv_weights     = false;
+    bool attn_k_varies       = false;
+    const io::RawTensorData* embd_tensor = nullptr;
+    const io::RawTensorData* out_head_tensor = nullptr;
+
     for (const auto& t : meta.tensors) {
-        if (t.name.find("attn_k") != std::string::npos || t.name.find("k_proj") != std::string::npos) {
+        const std::string low = to_low(t.name);
+        if (low.find("attn_qkv") != std::string::npos || low.find("attn.qkv") != std::string::npos) {
+            has_qkv_weights = true;
+        }
+        if ((low.find("attn_k.") != std::string::npos || low.find("k_proj.") != std::string::npos) &&
+            low.find("norm") == std::string::npos) {
             has_attn_kv_weights = true;
+        }
+        if (t.name == "token_embd.weight" || t.name == "model.embed_tokens.weight" ||
+            t.name == "language_model.model.embed_tokens.weight") {
+            embd_tensor = &t;
+        }
+        if (t.name == "output.weight" || t.name == "lm_head.weight" ||
+            t.name == "language_model.lm_head.weight") {
+            out_head_tensor = &t;
+        }
+        if (has_hc_mixer_prefix && starts_with(t.name, "language_model.model.hyper_connection_mixer.")) {
+            continue;
         }
         ParsedLayerName pl;
         if (split_numbered_layer_tensor(t.name, pl) && promoted_prefixes.count(pl.prefix)) {
@@ -2477,7 +3214,18 @@ std::string synthesize_arch_fn_from_model(const io::ParsedModel& meta) {
         top_tensors.push_back(&t);
     }
 
-    // 2. Collect `let` hyperparameter bindings & unambiguous symbolic dimension table
+    for (const auto& pfx : group_order) {
+        if (!promoted_prefixes.count(pfx)) continue;
+        const auto& g = candidate_groups[pfx];
+        for (const auto& [sfx, agg] : g.suffixes) {
+            if ((sfx == "attn_k.weight" || sfx == "self_attn.k_proj.weight") &&
+                agg.unified_dims.size() == 2 && agg.unified_dims[1] < 0) {
+                attn_k_varies = true;
+            }
+        }
+    }
+
+    // 2. Collect `let` hyperparameter bindings & symbolic dimension table
     struct LetBinding {
         std::string name;
         std::string rhs_expr;
@@ -2485,40 +3233,64 @@ std::string synthesize_arch_fn_from_model(const io::ParsedModel& meta) {
     };
     std::vector<LetBinding> let_bindings;
     std::unordered_set<std::string> top_used_idents;
+    std::unordered_map<std::string, int64_t> sym_dim_vals;
 
     auto add_let = [&](const std::string& name, const std::string& rhs, int64_t sym_dim_val = 0) {
         if (top_used_idents.count(name)) return;
         top_used_idents.insert(name);
         let_bindings.push_back({name, rhs, sym_dim_val});
+        if (sym_dim_val > 0) sym_dim_vals[name] = sym_dim_val;
     };
 
     if (n_embd > 0)    add_let("n_embd",    "cfg.int(\"n_embd\", " + std::to_string(n_embd) + ")", n_embd);
     if (n_layer > 0)   add_let("n_layer",   "cfg.int(\"n_layer\", " + std::to_string(n_layer) + ")", 0);
     if (n_head > 0)    add_let("n_head",    "cfg.int(\"n_head\", " + std::to_string(n_head) + ")", 0);
     if (n_head_kv > 0) add_let("n_head_kv", "cfg.int(\"n_head_kv\", " + std::to_string(n_head_kv) + ")", 0);
+
+    if (is_mla) {
+        if (kv_lora_rank > 0) {
+            add_let("kv_lora_rank", "cfg.int(\"attention.kv_lora_rank\", " + std::to_string(kv_lora_rank) + ")", kv_lora_rank);
+        }
+        if (q_lora_rank >= 0) {
+            add_let("q_lora_rank", "cfg.int(\"attention.q_lora_rank\", " + std::to_string(q_lora_rank) + ")", q_lora_rank > 0 ? q_lora_rank : 0);
+        }
+        if (qk_nope_dim > 0) {
+            add_let("qk_nope_dim", "cfg.int(\"attention.key_length_mla\", " + std::to_string(qk_nope_dim) + ")", 0);
+        }
+        if (qk_rope_dim > 0) {
+            add_let("qk_rope_dim", "cfg.int(\"rope.dimension_count\", " + std::to_string(qk_rope_dim) + ")", 0);
+        }
+    }
+
     if (head_dim > 0) {
-        if (head_dim_derived) {
+        if (head_dim_from_mla) {
+            add_let("head_dim", "qk_nope_dim + qk_rope_dim", head_dim);
+        } else if (head_dim_derived) {
             add_let("head_dim", "cfg.int(\"head_dim\", n_embd / max(1, n_head))", head_dim);
         } else {
             add_let("head_dim", "cfg.int(\"head_dim\", " + std::to_string(head_dim) + ")", head_dim);
         }
     }
 
+    // ALWAYS emit `q_dim` and `kv_dim` when `n_head > 0 && head_dim > 0` (`n_head_kv > 0`)
     const int64_t q_dim  = (n_head > 0 && head_dim > 0) ? (n_head * head_dim) : 0;
     const int64_t kv_dim = (n_head_kv > 0 && head_dim > 0) ? (n_head_kv * head_dim) : 0;
-    if (q_dim > 0 && q_dim != n_embd) {
+    if (q_dim > 0) {
         add_let("q_dim", "n_head * head_dim", q_dim);
     }
-    if (kv_dim > 0 && kv_dim != n_embd && kv_dim != q_dim) {
+    if (kv_dim > 0) {
         add_let("kv_dim", "n_head_kv * head_dim", kv_dim);
     }
     if (n_ff > 0)    add_let("n_ff",    "cfg.int(\"n_ff\", " + std::to_string(n_ff) + ")", n_ff);
     if (n_vocab > 0) add_let("n_vocab", "cfg.int(\"n_vocab\", " + std::to_string(n_vocab) + ")", n_vocab);
 
-    // Custom non-transformer integer shape keys in `meta.cfg` (e.g. `in_dim`, `hidden1`, `out_dim` for MLPs)
+    // Custom non-transformer integer shape keys in `meta.cfg` (e.g. `in_dim`, `hidden1`, `n_mels`, `input_dim`, `patch_dim`)
     static const std::unordered_set<std::string> kSkipCustomKeys = {
         "n_ctx", "seq_len", "context_length", "bos_id", "eos_id", "file_type",
         "quantization_version", "sliding_window", "tie_word_embeddings",
+        "full_attention_interval", "linear_conv_kernel_dim", "hc_count",
+        "ngram_size", "ple_conv_kernel_size", "kv_lora_rank", "q_lora_rank",
+        "qk_nope_dim", "qk_rope_dim",
         "n_embd", "n_layer", "n_head", "n_head_kv", "head_dim", "q_dim", "kv_dim",
         "n_ff", "n_vocab", "vocab_size", "block_count", "embedding_length",
         "feed_forward_length", "hidden_size", "intermediate_size",
@@ -2541,18 +3313,87 @@ std::string synthesize_arch_fn_from_model(const io::ParsedModel& meta) {
         }
     }
 
-    // Meaningful float hyperparameters (only when relevant to the model)
+    // Rich architecture control hyperparameters (sliding_window, GDN/SSM, HC/PLE, floats, bools, lists)
+    const int64_t sliding_window = cfg.get_any_or<int64_t>({"sliding_window", "attention.sliding_window"}, 0);
+    if (sliding_window > 0) {
+        add_let("sliding_window", "cfg.int(\"sliding_window\", " + std::to_string(sliding_window) + ")", 0);
+    }
+    if (cfg.has("full_attention_interval")) {
+        add_let("full_attention_interval",
+                "cfg.int(\"full_attention_interval\", " + std::to_string(cfg.get_i64("full_attention_interval", 4)) + ")", 0);
+    }
+    const int64_t linear_conv_k = cfg.get_i64("linear_conv_kernel_dim", 0);
+    if (linear_conv_k > 0 || has_linear_attn_prefix) {
+        add_let("linear_conv_kernel_dim",
+                "cfg.int(\"linear_conv_kernel_dim\", " + std::to_string(linear_conv_k > 0 ? linear_conv_k : 4) + ")", 0);
+    }
+    const int64_t hc_count = cfg.get_i64("hc_count", 0);
+    if (hc_count > 0 || has_hc_mixer_prefix) {
+        add_let("hc_count", "cfg.int(\"hc_count\", " + std::to_string(hc_count > 0 ? hc_count : 4) + ")", 0);
+    }
+    const int64_t ngram_size = cfg.get_i64("ngram_size", 0);
+    const int64_t ple_conv_k = cfg.get_i64("ple_conv_kernel_size", 0);
+    if (ngram_size > 0 || has_ple_prefix) {
+        add_let("ngram_size", "cfg.int(\"ngram_size\", " + std::to_string(ngram_size > 0 ? ngram_size : 3) + ")", 0);
+        add_let("ple_conv_kernel_size",
+                "cfg.int(\"ple_conv_kernel_size\", " + std::to_string(ple_conv_k > 0 ? ple_conv_k : 4) + ")", 0);
+    }
+
     const double rms_eps = cfg.get_any_or<double>({"rms_norm_eps", "rms_eps", "attention.layer_norm_rms_epsilon"}, 0.0);
+    const double post_norm_eps = cfg.get_double("post_norm_eps", 0.0);
     const double rope_base = cfg.get_any_or<double>({"rope_freq_base", "rope_base", "rope.freq_base", "rope_theta"}, 0.0);
+    const double swa_rope_base = cfg.get_double("swa_rope_base", 0.0);
+    const double global_rope_base = cfg.get_double("global_rope_base", 0.0);
+    const double partial_rotary = cfg.get_double("partial_rotary_factor", 0.0);
+    const double logit_scale = cfg.get_any_or<double>({"logit_scale", "output_multiplier"}, 0.0);
+    const double softcap = cfg.get_any_or<double>({"final_logit_softcapping", "attn_logit_softcapping"}, 0.0);
     const bool has_transformer_meta = (n_layer > 0 || n_head > 0 || has_attn_kv_weights);
+
     if (rms_eps > 0.0 && (has_transformer_meta || cfg.has("attention.layer_norm_rms_epsilon") || cfg.has("rms_norm_eps"))) {
         add_let("rms_norm_eps", "cfg.float(\"rms_eps\", " + format_oom_float_lit(rms_eps) + ")", 0);
     }
-    if (rope_base > 0.0 && (has_transformer_meta || cfg.has("rope.freq_base") || cfg.has("rope_theta") || cfg.has("rope_freq_base"))) {
+    if (post_norm_eps > 0.0) {
+        add_let("post_norm_eps", "cfg.float(\"post_norm_eps\", " + format_oom_float_lit(post_norm_eps) + ")", 0);
+    }
+    if (swa_rope_base > 0.0) {
+        add_let("swa_rope_base", "cfg.float(\"swa_rope_base\", " + format_oom_float_lit(swa_rope_base) + ")", 0);
+    }
+    if (global_rope_base > 0.0) {
+        add_let("global_rope_base", "cfg.float(\"global_rope_base\", " + format_oom_float_lit(global_rope_base) + ")", 0);
+    }
+    if (rope_base > 0.0 && swa_rope_base <= 0.0 &&
+        (has_transformer_meta || cfg.has("rope.freq_base") || cfg.has("rope_theta") || cfg.has("rope_freq_base"))) {
         add_let("rope_freq_base", "cfg.float(\"rope_base\", " + format_oom_float_lit(rope_base) + ")", 0);
     }
+    if (partial_rotary > 0.0) {
+        add_let("partial_rotary_factor", "cfg.float(\"partial_rotary_factor\", " + format_oom_float_lit(partial_rotary) + ")", 0);
+    }
+    if (logit_scale > 0.0) {
+        add_let("logit_scale", "cfg.float(\"logit_scale\", " + format_oom_float_lit(logit_scale) + ")", 0);
+    }
+    if (softcap > 0.0) {
+        add_let("softcap", "cfg.float(\"final_logit_softcapping\", " + format_oom_float_lit(softcap) + ")", 0);
+    }
+    if (cfg.has("attn_output_gate")) {
+        add_let("attn_output_gate",
+                std::string("cfg.bool(\"attn_output_gate\", ") + (cfg.get_bool("attn_output_gate", true) ? "true)" : "false)"), 0);
+    }
+    if (cfg.has("rms_norm_add_one")) {
+        add_let("norm_add_one",
+                std::string("cfg.bool(\"rms_norm_add_one\", ") + (cfg.get_bool("rms_norm_add_one", false) ? "true)" : "false)"), 0);
+    }
+    if (has_hc_mixer_prefix || (hc_count > 0 && cfg.has("tie_word_embeddings"))) {
+        add_let("tie_word_embeddings",
+                std::string("cfg.bool(\"tie_word_embeddings\", ") + (cfg.get_bool("tie_word_embeddings", false) ? "true)" : "false)"), 0);
+    }
+    if (cfg.has("ple_layer_ids") || has_ple_prefix) {
+        add_let("ple_layer_ids", "cfg.int_list(\"ple_layer_ids\")", 0);
+    }
+    if (cfg.has("layer_types") || has_linear_attn_prefix) {
+        add_let("layer_types", "cfg.str_list(\"layer_types\")", 0);
+    }
 
-    // Build unambiguous value -> symbolic name map
+    // Build unambiguous value -> symbolic name map (fallback when tensor role rule doesn't apply)
     std::unordered_map<int64_t, int> dim_value_counts;
     std::unordered_map<int64_t, std::string> dim_value_name;
     for (const auto& lb : let_bindings) {
@@ -2562,7 +3403,21 @@ std::string synthesize_arch_fn_from_model(const io::ParsedModel& meta) {
         }
     }
 
-    auto format_dim = [&](int64_t d) -> std::string {
+    auto sym_matches = [&](const std::string& sym, int64_t d) -> bool {
+        auto it = sym_dim_vals.find(sym);
+        return it != sym_dim_vals.end() && it->second == d;
+    };
+    auto sym_scaled_matches = [&](int64_t mult, const std::string& sym, int64_t d) -> std::string {
+        auto it = sym_dim_vals.find(sym);
+        if (it != sym_dim_vals.end() && it->second > 0 && it->second * mult == d) {
+            return std::to_string(mult) + " * " + sym;
+        }
+        return "";
+    };
+
+    const bool use_separate_qkv_dims = (has_attn_kv_weights || is_mla) && !has_qkv_weights;
+
+    auto format_dim_fallback = [&](int64_t d) -> std::string {
         if (d <= 0) return "_";
         auto cit = dim_value_counts.find(d);
         if (cit != dim_value_counts.end() && cit->second == 1) {
@@ -2571,14 +3426,215 @@ std::string synthesize_arch_fn_from_model(const io::ParsedModel& meta) {
         return std::to_string(d);
     };
 
-    auto format_dims_list = [&](const std::vector<int64_t>& dims) -> std::string {
+    auto format_role_dim = [&](const std::string& tensor_name,
+                               const std::vector<int64_t>& dims,
+                               size_t axis) -> std::string {
+        const int64_t d = dims[axis];
+        if (d <= 0) return "_";
+        const std::string low = to_low(tensor_name);
+        const size_t rank = dims.size();
+
+        // 3D Conv1D: [Cin, K, Cout]
+        if (rank == 3) {
+            if (axis == 1) return std::to_string(d); // kernel width stays concrete integer (e.g. 3)
+            if (axis == 0) {
+                if (low.find("conv1") != std::string::npos && sym_matches("n_mels", d)) return "n_mels";
+                if (sym_matches("n_embd", d)) return "n_embd";
+            }
+            if (axis == 2) {
+                if (sym_matches("n_embd", d)) return "n_embd";
+            }
+            return format_dim_fallback(d);
+        }
+
+        // 2D Linear / Embedding weights: [In, Out]
+        if (rank == 2) {
+            if (low.find("token_embd") != std::string::npos || low.find("embed_tokens") != std::string::npos ||
+                low == "output.weight" || low == "lm_head.weight" || low == "language_model.lm_head.weight" ||
+                low.find("proj_out") != std::string::npos) {
+                if (axis == 0 && sym_matches("n_embd", d))  return "n_embd";
+                if (axis == 1 && sym_matches("n_vocab", d)) return "n_vocab";
+            }
+            if (low.find("per_layer_token_embd") != std::string::npos) {
+                if (axis == 0) return "_";
+                if (axis == 1 && sym_matches("n_vocab", d)) return "n_vocab";
+            }
+            if (low.find("per_layer_model_proj") != std::string::npos) {
+                if (axis == 0 && sym_matches("n_embd", d)) return "n_embd";
+                if (axis == 1) return "_";
+            }
+            if (low.find("qkv") != std::string::npos) {
+                if (axis == 0 && sym_matches("n_embd", d)) return "n_embd";
+                if (axis == 1) {
+                    if (auto s = sym_scaled_matches(3, "n_embd", d); !s.empty()) return s;
+                    if (auto s = sym_scaled_matches(3, "q_dim", d);  !s.empty()) return s;
+                }
+            }
+            if (low.find("attn_q_a") != std::string::npos) {
+                if (axis == 0 && sym_matches("n_embd", d)) return "n_embd";
+                if (axis == 1) return sym_matches("q_lora_rank", d) ? "q_lora_rank" : "_";
+            }
+            if (low.find("attn_kv_a") != std::string::npos) {
+                if (axis == 0 && sym_matches("n_embd", d)) return "n_embd";
+                if (axis == 1) return sym_matches("kv_lora_rank", d) ? "kv_lora_rank" : "_";
+            }
+            if (low.find("attn_q_b") != std::string::npos) {
+                if (axis == 0) return sym_matches("q_lora_rank", d) ? "q_lora_rank" : "_";
+                if (axis == 1 && sym_matches("q_dim", d)) return "q_dim";
+            }
+            if (low.find("attn_k_b") != std::string::npos || low.find("attn_v_b") != std::string::npos) {
+                if (axis == 0) return sym_matches("kv_lora_rank", d) ? "kv_lora_rank" : "_";
+                if (axis == 1 && sym_matches("q_dim", d)) return "q_dim";
+            }
+            if (low.find("attn_q.") != std::string::npos || low.find("q_proj.") != std::string::npos) {
+                if (axis == 0 && sym_matches("n_embd", d)) return "n_embd";
+                if (axis == 1) {
+                    if (use_separate_qkv_dims && sym_matches("q_dim", d)) return "q_dim";
+                    if (auto s = sym_scaled_matches(2, "q_dim", d); !s.empty()) return s;
+                    if (sym_matches("n_embd", d)) return "n_embd";
+                }
+            }
+            if (low.find("attn_gate.") != std::string::npos) {
+                if (axis == 0 && sym_matches("n_embd", d)) return "n_embd";
+                if (axis == 1) {
+                    if (use_separate_qkv_dims && sym_matches("q_dim", d)) return "q_dim";
+                    if (sym_matches("n_embd", d)) return "n_embd";
+                }
+            }
+            if (low.find("attn_k.") != std::string::npos || low.find("attn_v.") != std::string::npos ||
+                low.find("k_proj.") != std::string::npos || low.find("v_proj.") != std::string::npos) {
+                if (axis == 0 && sym_matches("n_embd", d)) return "n_embd";
+                if (axis == 1) {
+                    if (attn_k_varies) return "_";
+                    if (sym_matches("kv_dim", d)) return "kv_dim";
+                    if (use_separate_qkv_dims && sym_matches("q_dim", d)) return "q_dim";
+                    if (sym_matches("n_embd", d)) return "n_embd";
+                }
+            }
+            if (low.find("cross_attn.") != std::string::npos) {
+                if (sym_matches("n_embd", d)) return "n_embd";
+            }
+            if (low.find("attn_output.") != std::string::npos || low.find("attn_out.") != std::string::npos ||
+                low.find("attn.out.") != std::string::npos || low.find("o_proj.") != std::string::npos) {
+                if (axis == 0) {
+                    if (use_separate_qkv_dims && sym_matches("q_dim", d)) return "q_dim";
+                    if (sym_matches("n_embd", d)) return "n_embd";
+                }
+                if (axis == 1 && sym_matches("n_embd", d)) return "n_embd";
+            }
+            if (low.find("ffn_gate") != std::string::npos || low.find("ffn_up") != std::string::npos ||
+                low.find("gate_proj") != std::string::npos || low.find("up_proj") != std::string::npos ||
+                low.find("mlp.0") != std::string::npos || low.find("mlp.fc1") != std::string::npos) {
+                if (axis == 0 && sym_matches("n_embd", d)) return "n_embd";
+                if (axis == 1 && sym_matches("n_ff", d))   return "n_ff";
+            }
+            if (low.find("ffn_down") != std::string::npos || low.find("down_proj") != std::string::npos ||
+                low.find("mlp.2") != std::string::npos || low.find("mlp.fc2") != std::string::npos) {
+                if (axis == 0 && sym_matches("n_ff", d))   return "n_ff";
+                if (axis == 1 && sym_matches("n_embd", d)) return "n_embd";
+            }
+            if (low.find("mel_head") != std::string::npos) {
+                if (axis == 0 && sym_matches("n_embd", d)) return "n_embd";
+                if (axis == 1 && sym_matches("n_mels", d)) return "n_mels";
+            }
+            if (low.find("patch_embed") != std::string::npos || low.find("patch_embd") != std::string::npos) {
+                if (axis == 0 && sym_matches("input_dim", d)) return "input_dim";
+                if (axis == 0 && sym_matches("n_embd", d))    return "n_embd";
+                if (axis == 1 && sym_matches("n_embd", d))    return "n_embd";
+            }
+            if (low.find("unpatch") != std::string::npos) {
+                if (axis == 0 && sym_matches("n_embd", d))    return "n_embd";
+                if (axis == 1 && sym_matches("patch_dim", d)) return "patch_dim";
+            }
+            if (low.find("mm.0") != std::string::npos) {
+                if (auto s = sym_scaled_matches(4, "n_embd", d); !s.empty()) return s;
+            }
+            if (low.find("mm.2") != std::string::npos) {
+                if (axis == 0) {
+                    if (auto s = sym_scaled_matches(4, "n_embd", d); !s.empty()) return s;
+                }
+                if (axis == 1 && sym_matches("n_vocab", d)) return "n_vocab";
+            }
+            if (low == "fc1.weight") {
+                if (axis == 0 && sym_matches("in_dim", d))  return "in_dim";
+                if (axis == 1 && sym_matches("hidden1", d)) return "hidden1";
+            }
+            if (low == "fc2.weight") {
+                if (axis == 0 && sym_matches("hidden1", d)) return "hidden1";
+                if (axis == 1 && sym_matches("hidden2", d)) return "hidden2";
+                if (axis == 1 && sym_matches("out_dim", d)) return "out_dim";
+            }
+            if (low == "fc3.weight") {
+                if (axis == 0 && sym_matches("hidden2", d)) return "hidden2";
+                if (axis == 1 && sym_matches("out_dim", d)) return "out_dim";
+            }
+            if (low.find("inp_gate") != std::string::npos) {
+                if (axis == 0 && sym_matches("n_embd", d)) return "n_embd";
+                if (axis == 1 && has_per_layer_embd) return "_";
+            }
+            if (low == "proj.weight") {
+                if (axis == 0 && has_per_layer_embd) return "_";
+                if (axis == 1 && sym_matches("n_embd", d)) return "n_embd";
+            }
+            return format_dim_fallback(d);
+        }
+
+        // 1D Bias / Norm / Scale weights: [D]
+        if (rank == 1) {
+            if (low == "rope_freqs.weight" || low == "per_layer_proj_norm.weight") return "_";
+            if (low.find("q_norm") != std::string::npos || low.find("k_norm") != std::string::npos ||
+                low.find("query_layernorm") != std::string::npos || low.find("key_layernorm") != std::string::npos) {
+                if (sym_matches("head_dim", d)) return "head_dim";
+            }
+            if (low.find("attn_kv_a_norm") != std::string::npos) {
+                return sym_matches("kv_lora_rank", d) ? "kv_lora_rank" : "_";
+            }
+            if (low.find("attn_q_a_norm") != std::string::npos) {
+                return sym_matches("q_lora_rank", d) ? "q_lora_rank" : "_";
+            }
+            if (low.find("qkv") != std::string::npos) {
+                if (auto s = sym_scaled_matches(3, "n_embd", d); !s.empty()) return s;
+            }
+            if (low.find("attn_q.bias") != std::string::npos || low.find("q_proj.bias") != std::string::npos) {
+                if (use_separate_qkv_dims && sym_matches("q_dim", d)) return "q_dim";
+            }
+            if (low.find("attn_k.bias") != std::string::npos || low.find("attn_v.bias") != std::string::npos ||
+                low.find("k_proj.bias") != std::string::npos || low.find("v_proj.bias") != std::string::npos) {
+                if (sym_matches("kv_dim", d)) return "kv_dim";
+            }
+            if (low.find("ffn_up.bias") != std::string::npos || low.find("ffn_gate.bias") != std::string::npos) {
+                if (sym_matches("n_ff", d)) return "n_ff";
+            }
+            if (low.find("mel_head.bias") != std::string::npos && sym_matches("n_mels", d))    return "n_mels";
+            if (low.find("unpatch.bias") != std::string::npos && sym_matches("patch_dim", d))  return "patch_dim";
+            if (low.find("mm.0.bias") != std::string::npos) {
+                if (auto s = sym_scaled_matches(4, "n_embd", d); !s.empty()) return s;
+            }
+            if (low.find("mm.2.bias") != std::string::npos && sym_matches("n_vocab", d)) return "n_vocab";
+            if (low == "fc1.bias" && sym_matches("hidden1", d)) return "hidden1";
+            if (low == "fc2.bias" && sym_matches("hidden2", d)) return "hidden2";
+            if (low == "fc3.bias" && sym_matches("out_dim", d)) return "out_dim";
+            if (low.find("layer_output_scale") != std::string::npos && d == 1) return "1";
+            if (low.find("norm") != std::string::npos || low.find("ln") != std::string::npos ||
+                low.find("conv") != std::string::npos || low.find("patch_embed") != std::string::npos ||
+                low.find("patch_embd") != std::string::npos || low.find("attn_out") != std::string::npos ||
+                low.find("ffn_down") != std::string::npos) {
+                if (sym_matches("n_embd", d)) return "n_embd";
+            }
+            return format_dim_fallback(d);
+        }
+
+        return format_dim_fallback(d);
+    };
+
+    auto format_dims_for_tensor = [&](const std::string& tensor_name, const std::vector<int64_t>& dims) -> std::string {
         std::string s = "[";
         if (dims.empty()) {
             s += "1";
         } else {
             for (size_t i = 0; i < dims.size(); ++i) {
                 if (i > 0) s += ", ";
-                s += format_dim(dims[i]);
+                s += format_role_dim(tensor_name, dims, i);
             }
         }
         s += "]";
@@ -2590,12 +3646,41 @@ std::string synthesize_arch_fn_from_model(const io::ParsedModel& meta) {
         return oom_dtype_str(dt);
     };
 
-    // Reserve KV cache names and layer group names before top-level weight naming
-    const bool emit_kv_caches = (kv_dim > 0 && has_attn_kv_weights);
-    if (emit_kv_caches) {
-        top_used_idents.insert("k_cache");
-        top_used_idents.insert("v_cache");
+    // Determine cache list before naming top-level weights so identifiers never collide
+    struct CacheLine {
+        std::string name;
+        std::string decl_rhs;
+    };
+    std::vector<CacheLine> cache_lines;
+    const std::string kv_dt = (has_linear_attn_prefix || has_qsa_prefix || any_bf16_layer_weight) ? "bf16" : "f16";
+
+    if (sliding_window > 0 && has_attn_kv_weights) {
+        const std::string dim_s = (attn_k_varies || kv_dim <= 0) ? "_" : "kv_dim";
+        cache_lines.push_back({"k_swa_cache",    "Ring<" + kv_dt + ">[sliding_window, " + dim_s + "];"});
+        cache_lines.push_back({"v_swa_cache",    "Ring<" + kv_dt + ">[sliding_window, " + dim_s + "];"});
+        cache_lines.push_back({"k_global_cache", "Append<" + kv_dt + ">[0, " + dim_s + "];"});
+        cache_lines.push_back({"v_global_cache", "Append<" + kv_dt + ">[0, " + dim_s + "];"});
+    } else if (has_qsa_prefix) {
+        cache_lines.push_back({"k_cache",     "Append<bf16>[0, _];"});
+        cache_lines.push_back({"v_cache",     "Append<bf16>[0, _];"});
+        cache_lines.push_back({"idx_k_cache", "Append<bf16>[0, _];"});
+    } else if (is_mla && q_dim > 0) {
+        cache_lines.push_back({"k_cache", "Append<" + kv_dt + ">[0, q_dim];"});
+        cache_lines.push_back({"v_cache", "Append<" + kv_dt + ">[0, q_dim];"});
+    } else if (kv_dim > 0 && has_attn_kv_weights) {
+        cache_lines.push_back({"k_cache", "Append<" + kv_dt + ">[0, kv_dim];"});
+        cache_lines.push_back({"v_cache", "Append<" + kv_dt + ">[0, kv_dim];"});
     }
+    if (has_linear_attn_prefix) {
+        cache_lines.push_back({"ssm_conv",  "Ring<bf16>[max(1, linear_conv_kernel_dim - 1), _];"});
+        cache_lines.push_back({"ssm_state", "Set<f32>[1, _];"});
+    }
+    if (has_ple_prefix) {
+        cache_lines.push_back({"ple_tok_hist", "Ring<i64>[max(1, ngram_size - 1), 1];"});
+        cache_lines.push_back({"ple_conv",     "Ring<bf16>[max(1, (ple_conv_kernel_size - 1) * ngram_size), _];"});
+    }
+    for (const auto& cl : cache_lines) top_used_idents.insert(cl.name);
+    if (has_hc_mixer_prefix) top_used_idents.insert("hc_mixer");
 
     std::unordered_map<std::string, std::string> group_idents;
     for (const auto& pfx : group_order) {
@@ -2606,30 +3691,128 @@ std::string synthesize_arch_fn_from_model(const io::ParsedModel& meta) {
         group_idents[pfx] = sanitize_oom_ident(raw_grp, top_used_idents, /*strip_weight_suffix=*/false);
     }
 
-    // 3. Render `fn arch(cfg: Config) -> Arch { ... }`
+    // Build top-level weight entries (with tied output / `fallback(...)` synthesis)
+    struct WeightLine {
+        std::string header; // `weight ident("name"):`
+        std::string type;   // `f32[...]`
+        std::string mods;   // `optional`, `fallback(...)`, etc.
+    };
+    std::vector<WeightLine> top_weight_lines;
+    std::string embd_ident;
+
+    for (const auto* t : top_tensors) {
+        const std::string ident = sanitize_oom_ident(t->name, top_used_idents, /*strip_weight_suffix=*/true);
+        if (t == embd_tensor) embd_ident = ident;
+        std::string mods;
+        if (t == out_head_tensor && !embd_ident.empty()) {
+            mods = "fallback(" + embd_ident + ")";
+        } else if (t->name == "rope_freqs.weight" || starts_with(t->name, "per_layer_") ||
+                   ((starts_with(t->name, "v.") || starts_with(t->name, "mm.")) && ends_with(t->name, ".bias"))) {
+            mods = "optional";
+        }
+        top_weight_lines.push_back({
+            "weight " + ident + "(\"" + escape_oom_string(t->name) + "\"):",
+            dtype_text(t->dtype) + format_dims_for_tensor(t->name, t->dims),
+            std::move(mods)
+        });
+    }
+
+    // Synthesize tied output head with `fallback(<embd_ident>)` when checkpoint shares embed/output weights
+    const bool is_causal_lm_tied =
+        (embd_tensor != nullptr && out_head_tensor == nullptr && !embd_ident.empty() && n_embd > 0 && n_vocab > 0 &&
+         (cfg.get_bool("tie_word_embeddings", false) || has_attn_kv_weights || is_mla || has_qsa_prefix));
+    if (is_causal_lm_tied) {
+        std::string out_tensor_name = "output.weight";
+        std::string out_raw_ident   = "output";
+        if (embd_tensor->name == "language_model.model.embed_tokens.weight") {
+            out_tensor_name = "language_model.lm_head.weight";
+            out_raw_ident   = "language_model_lm_head";
+        } else if (embd_tensor->name == "model.embed_tokens.weight") {
+            out_tensor_name = "lm_head.weight";
+            out_raw_ident   = "lm_head";
+        }
+        const std::string out_ident = sanitize_oom_ident(out_raw_ident, top_used_idents, /*strip_weight_suffix=*/true);
+        top_weight_lines.push_back({
+            "weight " + out_ident + "(\"" + escape_oom_string(out_tensor_name) + "\"):",
+            dtype_text(embd_tensor->dtype) + "[n_embd, n_vocab]",
+            "fallback(" + embd_ident + ")"
+        });
+    }
+
+    // Emit aligned weight lines matching `format_oom_source` rules identically
+    auto emit_aligned_weights = [&](std::ostringstream& oss, const std::string& indent,
+                                    const std::vector<WeightLine>& wlines) {
+        constexpr size_t kMaxWeightHeader = 72;
+        constexpr size_t kMaxWeightType   = 40;
+        size_t max_hdr = 0;
+        size_t max_mod_type = 0;
+        if (wlines.size() >= 2) {
+            for (const auto& wl : wlines) {
+                if (wl.header.size() <= kMaxWeightHeader) max_hdr = std::max(max_hdr, wl.header.size());
+                if (!wl.mods.empty() && wl.type.size() <= kMaxWeightType) {
+                    max_mod_type = std::max(max_mod_type, wl.type.size());
+                }
+            }
+        }
+        for (const auto& wl : wlines) {
+            const size_t pad1 = (wlines.size() >= 2 && wl.header.size() <= max_hdr)
+                                    ? (max_hdr - wl.header.size() + 1)
+                                    : 1;
+            oss << indent << wl.header << std::string(pad1, ' ') << wl.type;
+            if (!wl.mods.empty()) {
+                const size_t pad2 = (wlines.size() >= 2 && wl.type.size() <= max_mod_type)
+                                        ? (max_mod_type - wl.type.size() + 1)
+                                        : 1;
+                oss << std::string(pad2, ' ') << wl.mods;
+            }
+            oss << ";\n";
+        }
+    };
+
+    // 3. Render `fn arch(cfg: Config) -> Arch { ... }` with mandatory English comment & clean alignment
     std::ostringstream out;
     out << "fn arch(cfg: Config) -> Arch {\n";
+    out << "    // The following code is generated from @use; please do not modify.\n";
 
     if (!let_bindings.empty()) {
+        size_t max_lhs = 0;
+        if (let_bindings.size() >= 2) {
+            for (const auto& lb : let_bindings) {
+                const size_t l = 4 + lb.name.size(); // `let <name>`
+                if (l <= 32) max_lhs = std::max(max_lhs, l);
+            }
+        }
         for (const auto& lb : let_bindings) {
-            out << "    let " << lb.name << " = " << lb.rhs_expr << ";\n";
+            const std::string lhs = "let " + lb.name;
+            size_t pad = (let_bindings.size() >= 2 && lhs.size() <= max_lhs) ? (max_lhs - lhs.size() + 1) : 1;
+            if (pad > 29) pad = 1;
+            out << "    " << lhs << std::string(pad, ' ') << "= " << lb.rhs_expr << ";\n";
         }
     }
 
-    if (!top_tensors.empty()) {
+    if (!top_weight_lines.empty() || has_hc_mixer_prefix) {
         if (!let_bindings.empty()) out << "\n";
-        for (const auto* t : top_tensors) {
-            const std::string ident = sanitize_oom_ident(t->name, top_used_idents, /*strip_weight_suffix=*/true);
-            out << "    weight " << ident << "(\"" << escape_oom_string(t->name) << "\"): "
-                << dtype_text(t->dtype) << format_dims_list(t->dims) << ";\n";
+        emit_aligned_weights(out, "    ", top_weight_lines);
+        if (has_hc_mixer_prefix) {
+            out << "    prefix hc_mixer(\"language_model.model.hyper_connection_mixer\");\n";
         }
     }
 
-    if (emit_kv_caches) {
+    if (!cache_lines.empty()) {
         out << "\n";
-        const std::string kv_s = format_dim(kv_dim);
-        out << "    cache k_cache: Append<f16>[0, " << kv_s << "];\n";
-        out << "    cache v_cache: Append<f16>[0, " << kv_s << "];\n";
+        size_t max_ch = 0;
+        if (cache_lines.size() >= 2) {
+            for (const auto& cl : cache_lines) {
+                const size_t l = 6 + cl.name.size() + 1; // `cache <name>:`
+                if (l <= 36) max_ch = std::max(max_ch, l);
+            }
+        }
+        for (const auto& cl : cache_lines) {
+            const std::string hdr = "cache " + cl.name + ":";
+            size_t pad = (cache_lines.size() >= 2 && hdr.size() <= max_ch) ? (max_ch - hdr.size() + 1) : 1;
+            if (pad > 29) pad = 1;
+            out << "    " << hdr << std::string(pad, ' ') << cl.decl_rhs << "\n";
+        }
     }
 
     for (const auto& pfx : group_order) {
@@ -2643,19 +3826,171 @@ std::string synthesize_arch_fn_from_model(const io::ParsedModel& meta) {
         out << "\n";
         out << "    layer " << grp_ident << "[" << count_expr << "](\"" << pat << "\") {\n";
         std::unordered_set<std::string> layer_used_idents;
+        std::vector<WeightLine> layer_wlines;
         for (const auto& sfx : g.suffix_order) {
             const auto& agg = g.suffixes.at(sfx);
             const std::string w_ident = sanitize_oom_ident(sfx, layer_used_idents, /*strip_weight_suffix=*/true);
-            const bool is_opt = (static_cast<int>(agg.present_layers.size()) < count);
-            out << "        weight " << w_ident << "(\"" << escape_oom_string(sfx) << "\"): "
-                << dtype_text(agg.dtype) << format_dims_list(agg.unified_dims)
-                << (is_opt ? " optional;" : ";") << "\n";
+            const bool is_opt = (static_cast<int>(agg.present_layers.size()) < count) ||
+                                (pfx == "v.blk." && ends_with(sfx, ".bias")) ||
+                                (has_per_layer_embd && (sfx == "inp_gate.weight" || sfx == "proj.weight" ||
+                                                        sfx == "post_norm.weight" || sfx == "layer_output_scale.weight"));
+            layer_wlines.push_back({
+                "weight " + w_ident + "(\"" + escape_oom_string(sfx) + "\"):",
+                dtype_text(agg.dtype) + format_dims_for_tensor(sfx, agg.unified_dims),
+                is_opt ? "optional" : ""
+            });
+        }
+        emit_aligned_weights(out, "        ", layer_wlines);
+        for (const auto& [phint, pstr] : g.prefix_order) {
+            const std::string p_ident = sanitize_oom_ident(phint, layer_used_idents, /*strip_weight_suffix=*/false);
+            out << "        prefix " << p_ident << "(\"" << escape_oom_string(pstr) << "\");\n";
         }
         out << "    }\n";
     }
 
     out << "}";
     return out.str();
+}
+
+OomUseSyncResult sync_oom_use_directive(const std::string&       source,
+                                        bool                     apply_conflict,
+                                        const std::string&       base_dir,
+                                        const ModelHeaderReadFn& custom_reader) {
+    OomUseSyncResult res;
+    res.new_source = source;
+
+    OomModule mod;
+    std::vector<Diagnostic> pdiags;
+    (void)parse_oom(source, mod, pdiags);
+
+    if (!mod.has_use_directive) {
+        res.status = OomUseSyncStatus::NoUse;
+        res.ok     = true;
+        return res;
+    }
+
+    res.use_path = mod.use_model_path;
+
+    if (!mod.use_valid_placement) {
+        res.status        = OomUseSyncStatus::InvalidPlacement;
+        res.ok            = false;
+        res.error_message = mod.use_placement_error.empty()
+                                ? "E055: '@use(...)' must be placed directly above 'fn arch'"
+                                : ("E055: " + mod.use_placement_error);
+        return res;
+    }
+
+    io::ParsedModel meta;
+    std::string inspect_err;
+    const ModelInspectOutcome outcome = resolve_and_inspect_model_header_status(
+        mod.use_model_path, base_dir, custom_reader, meta, &inspect_err);
+
+    if (outcome == ModelInspectOutcome::Missing) {
+        res.status = OomUseSyncStatus::MissingTarget;
+        res.ok     = true;
+        res.changed = false;
+        return res;
+    }
+    if (outcome == ModelInspectOutcome::Error) {
+        res.status        = OomUseSyncStatus::InspectError;
+        res.ok            = false;
+        res.error_message = inspect_err;
+        return res;
+    }
+
+    res.synthesized_arch = synthesize_arch_fn_from_model(meta);
+
+    // Build full rewritten source with `@use("...")` ALWAYS preserved directly above `fn arch`!
+    auto build_updated_source = [&]() -> std::string {
+        std::string rewritten = source;
+        const size_t u_end = line_col_to_byte_offset(rewritten, mod.use_attr_span.end_line, mod.use_attr_span.end_col);
+
+        if (mod.arch_fn.present) {
+            const size_t a_beg = line_col_to_byte_offset(rewritten, mod.arch_fn.span.line, mod.arch_fn.span.col);
+            const size_t a_end = line_col_to_byte_offset(rewritten, mod.arch_fn.span.end_line, mod.arch_fn.span.end_col);
+            if (u_end <= a_beg && a_beg <= a_end && a_end <= rewritten.size()) {
+                // Keep everything up to end of @use(...) intact, place synthesized fn arch directly on the next line
+                rewritten.replace(u_end, a_end - u_end, "\n" + res.synthesized_arch);
+            } else if (a_beg <= a_end && a_end <= rewritten.size()) {
+                rewritten.replace(a_beg, a_end - a_beg, res.synthesized_arch);
+            }
+        } else {
+            // `fn arch` was absent: insert synthesized `fn arch` directly below `@use(...)` (keeping `@use`!)
+            size_t insert_at = u_end;
+            while (insert_at < rewritten.size() && (rewritten[insert_at] == ' ' || rewritten[insert_at] == '\t' || rewritten[insert_at] == '\r')) {
+                ++insert_at;
+            }
+            const bool has_following = (insert_at < rewritten.size());
+            std::string insertion = "\n" + res.synthesized_arch;
+            if (has_following && rewritten[insert_at] == '\n') {
+                // Check if another non-whitespace token follows
+                size_t look = insert_at + 1;
+                while (look < rewritten.size() && (rewritten[look] == ' ' || rewritten[look] == '\t' || rewritten[look] == '\r' || rewritten[look] == '\n')) {
+                    ++look;
+                }
+                if (look < rewritten.size()) {
+                    insertion += "\n";
+                }
+            } else if (has_following) {
+                insertion += "\n\n";
+            } else {
+                insertion += "\n";
+            }
+            rewritten.replace(u_end, insert_at - u_end, insertion);
+        }
+
+        // If `@arch(...)` is absent and `meta.cfg.arch` is known, prepend `@arch("<arch>")\n\n` ABOVE `@use`
+        if (mod.arch_names.empty() && !meta.cfg.arch.empty()) {
+            rewritten = "@arch(\"" + escape_oom_string(meta.cfg.arch) + "\")\n\n" + rewritten;
+        }
+        return rewritten;
+    };
+
+    // Case 1: `fn arch` is absent or empty -> auto-synthesize right below `@use` (`Inserted`)
+    if (!mod.arch_fn.present || mod.arch_fn.body.empty()) {
+        res.status     = OomUseSyncStatus::Inserted;
+        res.ok         = true;
+        res.changed    = true;
+        res.new_source = build_updated_source();
+        res.unified_diff = build_unified_diff(res.current_arch, res.synthesized_arch, res.use_path);
+        return res;
+    }
+
+    // Extract existing `fn arch` slice
+    const size_t a_beg = line_col_to_byte_offset(source, mod.arch_fn.span.line, mod.arch_fn.span.col);
+    const size_t a_end = line_col_to_byte_offset(source, mod.arch_fn.span.end_line, mod.arch_fn.span.end_col);
+    if (a_beg <= a_end && a_end <= source.size()) {
+        res.current_arch = source.substr(a_beg, a_end - a_beg);
+    }
+
+    // Case 2: Compare canonical token streams (ignoring comments/whitespace)
+    if (canonical_arch_tokens_equal(res.current_arch, res.synthesized_arch)) {
+        res.status     = OomUseSyncStatus::InSync;
+        res.ok         = true;
+        res.changed    = false;
+        res.new_source = source;
+        return res;
+    }
+
+    // Case 3: Conflict detected between current `fn arch` and `@use` model header
+    res.unified_diff = build_unified_diff(res.current_arch, res.synthesized_arch, res.use_path);
+    res.new_source   = build_updated_source();
+
+    if (apply_conflict) {
+        res.status  = OomUseSyncStatus::Applied;
+        res.ok      = true;
+        res.changed = true;
+        return res;
+    }
+
+    res.status  = OomUseSyncStatus::Conflict;
+    res.ok      = false;
+    res.changed = false;
+    res.error_message =
+        "E056: 'fn arch' conflicts with @use(\"" + res.use_path + "\"):\n" +
+        res.unified_diff +
+        "= hint: pass '--apply-use' to ignore this conflict and apply latest @use";
+    return res;
 }
 
 bool expand_oom_use_directives(const std::string&       source,
@@ -2665,69 +4000,32 @@ bool expand_oom_use_directives(const std::string&       source,
                                const std::string&       base_dir,
                                const ModelHeaderReadFn& custom_reader) {
     if (out_changed) *out_changed = false;
+    OomUseSyncResult sync = sync_oom_use_directive(source, /*apply_conflict=*/true, base_dir, custom_reader);
 
-    OomModule mod;
-    std::vector<Diagnostic> pdiags;
-    (void)parse_oom(source, mod, pdiags);
-
-    if (!mod.has_use_directive) {
+    if (sync.status == OomUseSyncStatus::NoUse || sync.status == OomUseSyncStatus::InSync) {
         out_rewritten_source = source;
         return true;
     }
-
-    io::ParsedModel meta;
-    std::string inspect_err;
-    if (!resolve_and_inspect_model_header(mod.use_model_path, base_dir, custom_reader, meta, &inspect_err)) {
-        if (out_error) *out_error = inspect_err;
+    if (sync.status == OomUseSyncStatus::MissingTarget) {
+        OomModule mod;
+        std::vector<Diagnostic> pdiags;
+        (void)parse_oom(source, mod, pdiags);
+        if (!mod.arch_fn.present || mod.arch_fn.body.empty()) {
+            if (out_error) {
+                *out_error = "E057: @use(\"" + sync.use_path +
+                             "\") target not found and no 'fn arch' is defined";
+            }
+            return false;
+        }
+        out_rewritten_source = source;
+        return true;
+    }
+    if (!sync.ok) {
+        if (out_error) *out_error = sync.error_message;
         return false;
     }
-
-    const std::string synthesized_arch = synthesize_arch_fn_from_model(meta);
-    std::string rewritten = source;
-
-    if (mod.use_inside_arch && mod.arch_fn.present) {
-        // Case (c): @use("...") inside `fn arch { ... }` -> replace entire `fn arch` block
-        const size_t a_beg = line_col_to_byte_offset(rewritten, mod.arch_fn.span.line, mod.arch_fn.span.col);
-        const size_t a_end = line_col_to_byte_offset(rewritten, mod.arch_fn.span.end_line, mod.arch_fn.span.end_col);
-        if (a_beg <= a_end && a_end <= rewritten.size()) {
-            rewritten.replace(a_beg, a_end - a_beg, synthesized_arch);
-        }
-    } else if (mod.arch_fn.present) {
-        // Case (a): @use("...") above (or outside) `fn arch` -> remove @use line and replace `fn arch`
-        const size_t u_beg_raw = line_col_to_byte_offset(rewritten, mod.use_attr_span.line, mod.use_attr_span.col);
-        const size_t u_end_raw = line_col_to_byte_offset(rewritten, mod.use_attr_span.end_line, mod.use_attr_span.end_col);
-        const auto [u_beg, u_end] = expand_to_full_line_if_solo(rewritten, u_beg_raw, u_end_raw);
-        const size_t a_beg = line_col_to_byte_offset(rewritten, mod.arch_fn.span.line, mod.arch_fn.span.col);
-        const size_t a_end = line_col_to_byte_offset(rewritten, mod.arch_fn.span.end_line, mod.arch_fn.span.end_col);
-
-        // Apply edits back-to-front so earlier offsets stay valid
-        if (u_end <= a_beg) {
-            rewritten.replace(a_beg, a_end - a_beg, synthesized_arch);
-            rewritten.erase(u_beg, u_end - u_beg);
-        } else if (a_end <= u_beg) {
-            rewritten.erase(u_beg, u_end - u_beg);
-            rewritten.replace(a_beg, a_end - a_beg, synthesized_arch);
-        } else {
-            const size_t lo = std::min(u_beg, a_beg);
-            const size_t hi = std::max(u_end, a_end);
-            rewritten.replace(lo, hi - lo, synthesized_arch);
-        }
-    } else {
-        // Case (b): standalone top-level @use("...") without `fn arch` -> replace @use with synthesized `fn arch`
-        const size_t u_beg = line_col_to_byte_offset(rewritten, mod.use_attr_span.line, mod.use_attr_span.col);
-        const size_t u_end = line_col_to_byte_offset(rewritten, mod.use_attr_span.end_line, mod.use_attr_span.end_col);
-        if (u_beg <= u_end && u_end <= rewritten.size()) {
-            rewritten.replace(u_beg, u_end - u_beg, synthesized_arch);
-        }
-    }
-
-    // If `@arch(...)` is absent at top of file and `meta.cfg.arch` is non-empty, prepend `@arch("<arch>")\n\n`
-    if (mod.arch_names.empty() && !meta.cfg.arch.empty()) {
-        rewritten = "@arch(\"" + escape_oom_string(meta.cfg.arch) + "\")\n\n" + rewritten;
-    }
-
-    out_rewritten_source = std::move(rewritten);
-    if (out_changed) *out_changed = true;
+    out_rewritten_source = std::move(sync.new_source);
+    if (out_changed) *out_changed = sync.changed;
     return true;
 }
 
@@ -2777,28 +4075,112 @@ std::string default_oom_skeleton(const std::string& arch_name) {
     return oss.str();
 }
 
-bool compile_oom_to_ir(const std::string&    source,
-                       const ModelConfig&    cfg,
-                       const TensorShapeMap& weight_shapes,
-                       ModelIR&              out_ir,
-                       std::string*          out_error,
-                       const std::string&    base_dir) {
-    std::string expanded;
-    bool changed = false;
-    std::string use_err;
-    if (!expand_oom_use_directives(source, expanded, &changed, &use_err, base_dir)) {
-        if (out_error) *out_error = use_err;
+namespace {
+
+bool prepare_source_with_use_sync(const std::string&       source,
+                                  const OomCompileOptions& opts,
+                                  std::string&             out_effective_source,
+                                  std::string*             out_error) {
+    const std::string fname = opts.source_name.empty() ? "<script.oom>" : opts.source_name;
+    OomUseSyncResult sync = sync_oom_use_directive(source, opts.apply_use, opts.base_dir, opts.header_reader);
+
+    if (sync.status == OomUseSyncStatus::InvalidPlacement) {
+        OomModule mod;
+        std::vector<Diagnostic> pdiags;
+        (void)parse_oom(source, mod, pdiags);
+        if (out_error) {
+            *out_error = pdiags.empty()
+                             ? sync.error_message
+                             : format_oom_diagnostics_human(source, pdiags, fname);
+        }
         return false;
     }
-    const std::string& eff_src = changed ? expanded : source;
-    return compile_oom_to_ir_named(eff_src, cfg, weight_shapes, out_ir, out_error, base_dir, "<script.oom>");
+
+    if (sync.status == OomUseSyncStatus::InspectError) {
+        OomModule mod;
+        std::vector<Diagnostic> pdiags;
+        (void)parse_oom(source, mod, pdiags);
+        Diagnostic d{
+            Diagnostic::Severity::Error,
+            mod.use_path_span,
+            "Failed to inspect model header for @use(\"" + sync.use_path + "\"): " + sync.error_message,
+            "E020",
+            "corrupted or unsupported model file",
+            "verify that '" + sync.use_path + "' is a valid GGUF, Safetensors, Llama2C, or LlmooNative file"
+        };
+        if (out_error) *out_error = format_oom_diagnostics_human(source, {d}, fname);
+        return false;
+    }
+
+    if (sync.status == OomUseSyncStatus::Conflict) {
+        OomModule mod;
+        std::vector<Diagnostic> pdiags;
+        (void)parse_oom(source, mod, pdiags);
+        Diagnostic d{
+            Diagnostic::Severity::Error,
+            mod.arch_fn.present ? mod.arch_fn.name_span : mod.use_attr_span,
+            "'fn arch' conflicts with @use(\"" + sync.use_path + "\"):\n" + sync.unified_diff,
+            "E056",
+            "fn arch differs from @use target",
+            "pass '--apply-use' to ignore this conflict and apply latest @use"
+        };
+        if (out_error) *out_error = format_oom_diagnostics_human(source, {d}, fname);
+        return false;
+    }
+
+    if (sync.status == OomUseSyncStatus::MissingTarget) {
+        OomModule mod;
+        std::vector<Diagnostic> pdiags;
+        (void)parse_oom(source, mod, pdiags);
+        if (!mod.arch_fn.present) {
+            Diagnostic d{
+                Diagnostic::Severity::Error,
+                mod.use_path_span,
+                "@use(\"" + sync.use_path + "\") target does not exist and 'fn arch' is missing",
+                "E057",
+                "missing @use target and missing fn arch",
+                "provide a valid model path for @use(...) or define 'fn arch(cfg: Config) -> Arch { ... }'"
+            };
+            if (out_error) *out_error = format_oom_diagnostics_human(source, {d}, fname);
+            return false;
+        }
+        // Target missing on disk/VFS -> ignore @use cleanly and compile using existing fn arch!
+        out_effective_source = source;
+        return true;
+    }
+
+    if (sync.changed) {
+        out_effective_source = sync.new_source;
+        if (opts.out_applied_source) *opts.out_applied_source = sync.new_source;
+        return true;
+    }
+
+    out_effective_source = source;
+    return true;
 }
 
-bool compile_oom_file_to_ir(const std::string&    file_path,
-                            const ModelConfig&    cfg,
-                            const TensorShapeMap& weight_shapes,
-                            ModelIR&              out_ir,
-                            std::string*          out_error) {
+} // namespace
+
+bool compile_oom_to_ir_ex(const std::string&       source,
+                          const ModelConfig&       cfg,
+                          const TensorShapeMap&    weight_shapes,
+                          ModelIR&                 out_ir,
+                          const OomCompileOptions& opts,
+                          std::string*             out_error) {
+    std::string eff_src;
+    if (!prepare_source_with_use_sync(source, opts, eff_src, out_error)) {
+        return false;
+    }
+    const std::string fname = opts.source_name.empty() ? "<script.oom>" : opts.source_name;
+    return compile_oom_to_ir_named(eff_src, cfg, weight_shapes, out_ir, out_error, opts.base_dir, fname);
+}
+
+bool compile_oom_file_to_ir_ex(const std::string&    file_path,
+                               const ModelConfig&    cfg,
+                               const TensorShapeMap& weight_shapes,
+                               ModelIR&              out_ir,
+                               bool                  apply_use,
+                               std::string*          out_error) {
     std::ifstream ifs(file_path);
     if (!ifs.is_open()) {
         if (out_error) *out_error = "Failed to open .oom file: " + file_path;
@@ -2810,27 +4192,51 @@ bool compile_oom_file_to_ir(const std::string&    file_path,
     const std::string raw_src  = oss.str();
     const std::string base_dir = std::filesystem::path(file_path).parent_path().string();
 
-    std::string expanded;
-    bool changed = false;
-    std::string use_err;
-    if (!expand_oom_use_directives(raw_src, expanded, &changed, &use_err, base_dir)) {
-        if (out_error) *out_error = use_err;
+    std::string applied_src;
+    OomCompileOptions opts;
+    opts.apply_use          = apply_use;
+    opts.base_dir           = base_dir;
+    opts.source_name        = file_path;
+    opts.out_applied_source = &applied_src;
+
+    std::string eff_src;
+    if (!prepare_source_with_use_sync(raw_src, opts, eff_src, out_error)) {
         return false;
     }
-    if (changed) {
+    if (!applied_src.empty() && applied_src != raw_src) {
         std::ofstream ofs(file_path, std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) {
-            if (out_error) *out_error = "Failed to rewrite .oom file after expanding @use(...): " + file_path;
+            if (out_error) *out_error = "Failed to rewrite .oom file after syncing @use(...): " + file_path;
             return false;
         }
-        ofs.write(expanded.data(), static_cast<std::streamsize>(expanded.size()));
+        ofs.write(applied_src.data(), static_cast<std::streamsize>(applied_src.size()));
         if (!ofs.good()) {
-            if (out_error) *out_error = "Failed writing expanded @use(...) source to: " + file_path;
+            if (out_error) *out_error = "Failed writing synced @use(...) source to: " + file_path;
             return false;
         }
     }
-    const std::string& eff_src = changed ? expanded : raw_src;
     return compile_oom_to_ir_named(eff_src, cfg, weight_shapes, out_ir, out_error, base_dir, file_path);
+}
+
+bool compile_oom_to_ir(const std::string&    source,
+                       const ModelConfig&    cfg,
+                       const TensorShapeMap& weight_shapes,
+                       ModelIR&              out_ir,
+                       std::string*          out_error,
+                       const std::string&    base_dir) {
+    OomCompileOptions opts;
+    opts.apply_use   = false;
+    opts.base_dir    = base_dir;
+    opts.source_name = "<script.oom>";
+    return compile_oom_to_ir_ex(source, cfg, weight_shapes, out_ir, opts, out_error);
+}
+
+bool compile_oom_file_to_ir(const std::string&    file_path,
+                            const ModelConfig&    cfg,
+                            const TensorShapeMap& weight_shapes,
+                            ModelIR&              out_ir,
+                            std::string*          out_error) {
+    return compile_oom_file_to_ir_ex(file_path, cfg, weight_shapes, out_ir, /*apply_use=*/false, out_error);
 }
 
 bool extract_oom_param_specs(const std::string&      source,
@@ -2838,14 +4244,13 @@ bool extract_oom_param_specs(const std::string&      source,
                              std::vector<ParamSpec>& out_params,
                              std::string*            out_error,
                              const std::string&      base_dir) {
-    std::string expanded;
-    bool changed = false;
-    std::string use_err;
-    if (!expand_oom_use_directives(source, expanded, &changed, &use_err, base_dir)) {
-        if (out_error) *out_error = use_err;
+    OomCompileOptions opts;
+    opts.apply_use = false;
+    opts.base_dir  = base_dir;
+    std::string eff_src;
+    if (!prepare_source_with_use_sync(source, opts, eff_src, out_error)) {
         return false;
     }
-    const std::string& eff_src = changed ? expanded : source;
 
     OomModule mod;
     std::vector<Diagnostic> diags;
@@ -2886,14 +4291,13 @@ bool extract_oom_train_spec(const std::string& source,
                             const std::string& base_dir) {
     out_spec = CompiledTrainSpec{};
 
-    std::string expanded;
-    bool changed = false;
-    std::string use_err;
-    if (!expand_oom_use_directives(source, expanded, &changed, &use_err, base_dir)) {
-        if (out_error) *out_error = use_err;
+    OomCompileOptions opts;
+    opts.apply_use = false;
+    opts.base_dir  = base_dir;
+    std::string eff_src;
+    if (!prepare_source_with_use_sync(source, opts, eff_src, out_error)) {
         return false;
     }
-    const std::string& eff_src = changed ? expanded : source;
 
     OomModule mod;
     std::vector<Diagnostic> diags;

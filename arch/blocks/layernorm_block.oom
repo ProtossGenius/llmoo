@@ -1,0 +1,17 @@
+// Pure .oom LayerNorm operator built from primitive ops + infix tensor arithmetic.
+// Folds algebraically into native LAYER_NORM during compile_ir.
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd = cfg.int("n_embd", 256);
+    let eps    = cfg.float("rms_eps", 1e-5);
+
+    weight norm_w("norm.weight"): f32[n_embd] init(ones);
+    weight norm_b("norm.bias"):   f32[n_embd] init(zeros);
+}
+
+fn forward(a: Arch, x: f32[.., a.n_embd]) -> f32[.., a.n_embd] {
+    let mu      = x >> reduce_mean(axis=-1, keepdim=true);
+    let c       = x - mu;
+    let inv_std = (c >> sqr() >> reduce_mean(axis=-1, keepdim=true) + a.eps) >> rsqrt();
+    return (c * inv_std) * a.norm_w + a.norm_b;
+}

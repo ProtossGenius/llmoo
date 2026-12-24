@@ -1,18 +1,20 @@
 @arch("gemma3", "gemma2")
 
+@use("models/gemma3/gemma3.gguf")
 fn arch(cfg: Config) -> Arch {
+    // The following code is generated from @use; please do not modify.
+    let n_embd           = cfg.int("n_embd", 5376);
     let n_layer          = cfg.int("n_layer", 62);
     let n_head           = cfg.int("n_head", 32);
     let n_head_kv        = cfg.int("n_head_kv", 16);
-    let n_embd           = cfg.int("n_embd", 5376);
-    let n_ff             = cfg.int("n_ff", 21504);
     let head_dim         = cfg.int("head_dim", 128);
+    let q_dim            = n_head * head_dim;
+    let kv_dim           = n_head_kv * head_dim;
+    let n_ff             = cfg.int("n_ff", 21504);
     let n_vocab          = cfg.int("n_vocab", 262208);
     let sliding_window   = cfg.int("sliding_window", 1024);
     let swa_rope_base    = cfg.float("swa_rope_base", 10000.0);
     let global_rope_base = cfg.float("global_rope_base", 1000000.0);
-    let q_dim            = n_head * head_dim;
-    let kv_dim           = n_head_kv * head_dim;
 
     weight token_embd("token_embd.weight"):   f32[n_embd, n_vocab];
     weight output_norm("output_norm.weight"): f32[n_embd];
@@ -24,19 +26,19 @@ fn arch(cfg: Config) -> Arch {
     cache v_global_cache: Append<f16>[0, kv_dim];
 
     layer blk[n_layer]("blk.{l}.") {
-        weight attn_norm("attn_norm.weight"):               f32[n_embd];
-        weight attn_q("attn_q.weight"):                     f32[n_embd, q_dim];
-        weight attn_k("attn_k.weight"):                     f32[n_embd, kv_dim];
-        weight attn_v("attn_v.weight"):                     f32[n_embd, kv_dim];
-        weight attn_q_norm("attn_q_norm.weight"):           f32[head_dim] optional;
-        weight attn_k_norm("attn_k_norm.weight"):           f32[head_dim] optional;
-        weight attn_out("attn_output.weight"):              f32[q_dim, n_embd];
-        weight post_attn_norm("post_attention_norm.weight"): f32[n_embd] optional;
-        weight ffn_norm("ffn_norm.weight"):                 f32[n_embd];
-        weight ffn_gate("ffn_gate.weight"):                 f32[n_embd, n_ff];
-        weight ffn_up("ffn_up.weight"):                     f32[n_embd, n_ff];
-        weight ffn_down("ffn_down.weight"):                 f32[n_ff, n_embd];
-        weight post_ffw_norm("post_ffw_norm.weight"):       f32[n_embd] optional;
+        weight attn_norm("attn_norm.weight"):                     f32[n_embd];
+        weight attn_q("attn_q.weight"):                           f32[n_embd, q_dim];
+        weight attn_k("attn_k.weight"):                           f32[n_embd, kv_dim];
+        weight attn_v("attn_v.weight"):                           f32[n_embd, kv_dim];
+        weight attn_q_norm("attn_q_norm.weight"):                 f32[head_dim];
+        weight attn_k_norm("attn_k_norm.weight"):                 f32[head_dim];
+        weight attn_output("attn_output.weight"):                 f32[q_dim, n_embd];
+        weight post_attention_norm("post_attention_norm.weight"): f32[n_embd];
+        weight ffn_norm("ffn_norm.weight"):                       f32[n_embd];
+        weight ffn_gate("ffn_gate.weight"):                       f32[n_embd, n_ff];
+        weight ffn_up("ffn_up.weight"):                           f32[n_embd, n_ff];
+        weight ffn_down("ffn_down.weight"):                       f32[n_ff, n_embd];
+        weight post_ffw_norm("post_ffw_norm.weight"):             f32[n_embd];
     }
 }
 
@@ -71,8 +73,8 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
         let ring_l   = is_global ? 0 : a.sliding_window;
         let attn_out = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv,
                                           head_dim=a.head_dim, scale=attn_scale, ring_len=ring_l)
-                         >> linear(b.attn_out);
-        x = (exists(b.post_attn_norm) ? (attn_out >> rmsnorm(b.post_attn_norm)) : attn_out) >> add(x);
+                         >> linear(b.attn_output);
+        x = (exists(b.post_attention_norm) ? (attn_out >> rmsnorm(b.post_attention_norm)) : attn_out) >> add(x);
 
         let ffn_in = x >> rmsnorm(b.ffn_norm);
         let gate   = ffn_in >> linear(b.ffn_gate);

@@ -9,8 +9,8 @@
 ## 核心特性
 
 - **强类型 `.oom` 模型与训练描述 DSL（`fn arch` + `fn forward` + 可选 `fn train`）**
-  - 彻底移除 C++ 硬编码模型构图（`src/arch/*.cpp`），全部模型架构均通过 `arch/*.oom` 脚本声明：每个 `.oom` 包含 `fn arch(cfg: Config) -> Arch`（统一声明配置、权重/可选/回退/8 种 `init(...)` 初始化与持久化 `cache`）、`fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> dtype[dims...]`（显式多维符号张量类型 + 中间变量全自动类型与符号形状推导），以及可选的 **`fn train(a: Arch, cfg: Config) -> TrainSpec`**（声明式数据集格式、优化器、检查点与日志模板）。支持 **`@use("path/to/model.gguf")`** 毫秒级仅读文件头自动合成 `fn arch` 并在保存/编译时自动移除 `@use`。完整语言与训练规范见 [`OOM-AGENT.md`](OOM-AGENT.md)。
-  - 构建期由 `cmake/embed_oom.py` 自动内嵌为默认注册表，同时支持 `--oom <file.oom>` 与 `<model_dir>/model.oom` 运行期热覆盖加载；提供 Rust/Clang 风格带源码上下文与拼写提示的诊断输出（`E001`–`E055` / `W001`，全部 18 个 `arch/**/*.oom` 零报错零警告）以及可复用的内存态 **`OomLspSession`**（同时驱动独立 `oom-lsp` 与纯前端 `web/` WebGPU Studio，提供 `[2D Tensor]`/`[3D Tensor]`/`[2D Weight]`/`[KV Cache]`/`[Initializer]`/`[Model File]` 等领域具体类型补全与悬停提示）。
+  - 彻底移除 C++ 硬编码模型构图（`src/arch/*.cpp`），全部 17 个顶层模型架构（`arch/*.oom`）与 8 个可复用自定义算子模块（`arch/blocks/*.oom`）均通过 `.oom` 脚本声明：每个 `.oom` 包含 `fn arch(cfg: Config) -> Arch`、`fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> dtype[dims...]`（支持中缀张量四则运算 `+`/`-`/`*`/`/`、27 个主流张量原语与自动符号形状推导），以及可选的 **`fn train(a: Arch, cfg: Config) -> TrainSpec`**。支持持久化 **`@use("path/to/model.gguf")`**（严格位于 `fn arch` 正上方，永不删除）：存在模型文件时自动校验/合成 `fn arch`（首行带 `// The following code is generated from @use; please do not modify.`），文件缺失时静默忽略并沿用现有 `fn arch`，冲突时报 `E056` 统一 diff 并可通过 CLI `--apply-use` 或编辑器一键覆盖更新。完整语言与训练规范见 [`OOM-AGENT.md`](OOM-AGENT.md)。
+  - 构建期由 `cmake/embed_oom.py` 自动内嵌全部 25 个 `arch/**/*.oom` 脚本为默认注册表，同时支持 `--oom <file.oom>`、`--apply-use` 与 `<model_dir>/model.oom` 运行期热覆盖加载；提供 Rust/Clang 风格带源码上下文与拼写提示的诊断输出（`E001`–`E057` / `W001`–`W002`，全部 25 个 `arch/**/*.oom` 零报错零警告）以及可复用的内存态 **`OomLspSession`**（驱动独立 `oom-lsp`、Neovim 官方插件 [`ProtossGenius/llmoo-nvim`](https://github.com/ProtossGenius/llmoo-nvim) 与纯前端 `web/` WebGPU Studio）。
   - `compile_ir(...)` 在编译阶段自动分析每个缓存的 `length`、`feature_dim`、`per_layer`、`n_layers`、`total_bytes`，同时执行反向活跃性（backward liveness）分析，自动对 Prefill 阶段末尾单 token 之后的算子插入切片优化。
 - **跨平台默认 WebGPU 后端（`WGPU`）与 Apple Silicon MLX Metal 4 NAX 后端**
   - **WebGPU (`WGPU`) 默认后端**：彻底移除第三方 `ggml` 依赖，基于统一 `WgpuHal` 同时支持桌面原生 `wgpu-native`（Metal / Vulkan / DX12）与浏览器 `WebGPU + Emscripten WASM`，共享 **53 个纯 WGSL 1.0 计算着色器**，原生支持 `F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q6_K` GPU 核内解量化、在线流式 Softmax GQA Attention、GPU `argmax`（仅回传 4 字节）以及**全 GPU 反向传播 + AdamW/SGD 训练**（2D 分类、Causal LM `train_step_tokens`、MSE 回归）。
@@ -349,7 +349,15 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
 ### 2. 强类型符号张量、`@use("...")` 自动合成、8 种权重初始化与缓存模式
 
 - **多维符号张量类型与前置任意秩通配符（`f32[.., a.n_embd]`）**：`dtype[dim0, dim1, ...]` 支持 `f32`、`f16`、`bf16`、`i32`、`i64`、`q8_0`、`q4_0`、`q4_1`、`q5_0`、`q4_k`、`q6_k`、`iq4_xs`。维度可为常量、`a.n_embd` / `n_head * head_dim` 符号表达式、自由批/序列维度（`B`, `L`）、单轴通配符 `_`，以及**首位前置任意秩通配符 `..`**（例如 `fn forward(a: Arch, x: f32[.., a.n_embd]) -> f32[.., a.n_embd]`，可同时匹配 1D `[D]`、2D `[B, D]`、3D `[B, L, D]`、4D `[B, H, L, D]` 并自动将调用方捕获的前导维度绑定至输出张量类型，同时严格校验尾部固定维度）。若 `linear` / `add` / `cache_append` / `return` 的维度、秩或数据类型不匹配，编译器与 `oom-lsp` 会在静态检查阶段直接报错，并在补全/悬停中展示 `[2D Tensor]`、`[3D Tensor]`、`[N-D Tensor]`、`[2D Weight]`、`[Quant 2D Weight]`、`[KV Cache]` 等具体领域类型。
-- **`@use("...")` 仅读文件头自动合成 `fn arch`**：在文件顶部或 `fn arch` 上方/内部写入 `@use("models/qwen2.5-0.5b-instruct-q8_0.gguf")`（支持 GGUF / Safetensors 单文件或分片目录 / Llama2C `.bin` / LlmooNative `.llmoo`），`oom-lsp` 会毫秒级仅解析文件头虚拟合成 `fn arch` 以提供实时 `a.`/`b.` 补全与类型检查，并在保存（Neovim `BufWritePre` / `:OomExpandUse` -> `oom/expandUse`）或编译时自动展开 `fn arch` 并移除 `@use(...)`。
+- **持久化 `@use("...")` 模型头同步（永不删除 `@use`）**：
+  - 严格位置约束（`E055`）：`@use("models/...")` 必须紧贴在 `fn arch(cfg: Config) -> Arch {` 正上方（或在尚未编写 `fn arch` 时置于 `fn forward` 之前；中间不得插入 `import` 或 `@arch`，亦禁止写入 `fn arch` 内部）。
+  - 每次编译或 LSP 分析都会拉取 `@use` 目标模型头（毫秒级零权重拷贝，支持 GGUF / Safetensors / Llama2C / LlmooNative）：
+    - 目标路径不存在：静默忽略并直接使用现有 `fn arch`（仅在 `fn arch` 也缺失时报 `E057`）。
+    - 目标存在且 `fn arch` 缺失/为空：自动在 `@use` 下方合成 `fn arch`（首行附英文注释 `// The following code is generated from @use; please do not modify.`）并**保留 `@use`**。
+    - 目标存在且 `fn arch` 与最新模型头不一致：报 **`E056`** 冲突错误并输出 unified diff；传入 CLI **`--apply-use`**（支持 `verify_qwen`、`bench_llmoo`、`llmoo_server`、`train_mnist`、`llmoo_shared_prefix`）或在 Neovim / Web Studio 中确认应用，即可覆写 `fn arch` 并始终保留 `@use(...)`。
+- **中缀张量运算、27 个主流原语与 8 个可复用自定义算子模块（`arch/blocks/*.oom`）**：
+  - `fn forward` 原生支持张量中缀运算 `+`、`-`、`*`、`/` 与一元 `-`（自动支持 `[.., D]` 与 `[.., 1]`/`[D]`/`[1]` 广播、标量与 1D 权重），以及 27 个主流原语（`tanh`、`exp`、`log`、`sqrt`、`rsqrt`、`sqr`/`square`、`abs`、`neg`、`cos`、`sin`、`clamp`、`softplus`、`add_scalar`、`sub`、`div`、`maximum`、`minimum`、`reduce_mean`、`reduce_sum`、`reduce_max`、`softmax`、`matmul`、`concat`、`reshape`、`repeat`、`where_cond`、`conv2d`、`groupnorm`、`avg_pool2d`、`max_pool2d`、`upsample2d`、`rope_2d`）。
+  - 内置 8 个纯 `.oom` 自定义算子模块：`arch/blocks/{swiglu_ffn,rmsnorm_block,layernorm_block,swiglu_act,dyt_norm,adaln_zero,sdpa_attention,convnext_block}.oom`。IR 编译器在 Pass 1/5 自动识别等价子图（如 `rmsnorm_block`、`layernorm_block`、`swiglu_act`、`dyt_norm`），自动折叠为原生内核或单次 `FusedElemChain` 融合核，零抽象损耗。
 - **配置读取（`cfg`）**：`cfg.int("key", default)`、`cfg.float(...)`、`cfg.bool(...)`、`cfg.str(...)`、`cfg.int_list(...)`、`cfg.str_list(...)`、`cfg.has(...)`。
 - **权重修饰符与 8 种 `init(...)` 初始化器**：支持 `optional`、`fallback(other_weight)`、`frozen` 与 `init(...)`（在编辑器输入 `init(` 即弹出全部 8 种初始化器及公式说明，WGPU/MLX/CPU/CUDA/ROCm 五端完全一致）：
 
@@ -420,12 +428,12 @@ import "xxx.oom" as xxx mapping {"xxx.weight": "new.weight", ...}
 
 ### 4. 运行期 `--oom` 热加载与 `oom-lsp` 编辑器支持
 
-- **零重编译热覆盖**：构建期 `cmake/embed_oom.py` 会将 `arch/**/*.oom` 自动内嵌至二进制中（零外部路径依赖）；调试或实验新架构时，可直接传入 `--oom path/to/custom.oom`（或在模型目录放置 `model.oom`）动态覆盖默认脚本：
+- **零重编译热覆盖与 `--apply-use`**：构建期 `cmake/embed_oom.py` 会将全部 25 个 `arch/**/*.oom` 自动内嵌至二进制中（零外部路径依赖）；调试或实验新架构时，可直接传入 `--oom path/to/custom.oom`（加 `--apply-use` 可在 `@use` 冲突时自动同步最新模型头至 `fn arch`）：
   ```bash
-  ./build_mlx/verify_qwen --oom arch/qwen3.oom /path/to/qwen3.gguf "Hello" 32
-  ./build_mlx/llmoo_server --model /path/to/model.gguf --oom /path/to/custom.oom --port 8080
+  ./build_mlx/verify_qwen --oom arch/qwen3.oom --apply-use /path/to/qwen3.gguf "Hello" 32
+  ./build_mlx/llmoo_server --model /path/to/model.gguf --oom /path/to/custom.oom --apply-use --port 8080
   ```
-- **强类型语言服务器 `oom-lsp`**：独立于计算后端编译（`./build/oom-lsp`，macOS `arm64`/`x86_64` 与静态 Linux `x86_64`/`arm64` 预编译二进制发布在 `oom-lsp-release` 分支），为 Neovim 与 Web Studio 提供实时类型/形状错误诊断、自动推导类型 Inlay Hints、Hover 悬停具体领域类型与算子文档、`.`/`>`/`:`/`@`/`(`/`"`/`/` 七触发符即时自动补全（含 `a.`/`b.` 领域类型、`init(` 8 种初始化器、`@use("...")` / `import "..."` 路径补全）、保存时 `@use` 自动展开（`oom/expandUse`）、新建 `.oom` 三函数骨架模板、跨文件 `import` 跳转定义（`gd`）与代码格式化。
+- **强类型语言服务器 `oom-lsp` 与 Neovim 插件 [`ProtossGenius/llmoo-nvim`](https://github.com/ProtossGenius/llmoo-nvim)**：独立于计算后端编译（`./build/oom-lsp`），配合官方 Neovim 插件 `ProtossGenius/llmoo-nvim`（`lazy.nvim` 一键安装）提供实时类型/形状错误诊断、Inlay Hints、Hover、`a.`/`b.`/`init(`/`@use("...")`/`import "..."` 七触发符补全、**持久化 `@use` 自动同步与 `E056` 浮动 Diff 预览确认窗（`a` 应用 / `k` 保留 / `q` 关闭，`:OomSyncUse`）**、新建 `.oom` 三函数骨架模板、跨文件 `import` 跳转定义（`gd`）与保存自动格式化。
 
 ---
 

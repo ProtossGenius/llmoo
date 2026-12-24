@@ -1,23 +1,28 @@
 @arch("gemma4")
 
+@use("models/gemma4/gemma4.gguf")
 fn arch(cfg: Config) -> Arch {
+    // The following code is generated from @use; please do not modify.
+    let n_embd           = cfg.int("n_embd", 1536);
     let n_layer          = cfg.int("n_layer", 35);
     let n_head           = cfg.int("n_head", 8);
     let n_head_kv        = cfg.int("n_head_kv", 1);
-    let n_embd           = cfg.int("n_embd", 1536);
+    let head_dim         = cfg.int("head_dim", n_embd / max(1, n_head));
+    let q_dim            = n_head * head_dim;
+    let kv_dim           = n_head_kv * head_dim;
     let n_vocab          = cfg.int("n_vocab", 262144);
     let sliding_window   = cfg.int("sliding_window", 512);
     let swa_rope_base    = cfg.float("swa_rope_base", 10000.0);
     let global_rope_base = cfg.float("global_rope_base", 1000000.0);
     let softcap          = cfg.float("final_logit_softcapping", 30.0);
 
-    weight token_embd("token_embd.weight"):          f32[n_embd, n_vocab];
-    weight output_norm("output_norm.weight"):        f32[n_embd];
-    weight output("output.weight"):                  f32[n_embd, n_vocab] fallback(token_embd);
-    weight rope_freqs("rope_freqs.weight"):          f32[_] optional;
-    weight ple_tok_embd("per_layer_token_embd.weight"): f32[_, n_vocab] optional;
-    weight ple_mod_proj("per_layer_model_proj.weight"): f32[n_embd, _] optional;
-    weight ple_proj_norm("per_layer_proj_norm.weight"): f32[_] optional;
+    weight token_embd("token_embd.weight"):                     f32[n_embd, n_vocab];
+    weight output_norm("output_norm.weight"):                   f32[n_embd];
+    weight output("output.weight"):                             f32[n_embd, n_vocab] fallback(token_embd);
+    weight rope_freqs("rope_freqs.weight"):                     f32[_]               optional;
+    weight per_layer_token_embd("per_layer_token_embd.weight"): f32[_, n_vocab]      optional;
+    weight per_layer_model_proj("per_layer_model_proj.weight"): f32[n_embd, _]       optional;
+    weight per_layer_proj_norm("per_layer_proj_norm.weight"):   f32[_]               optional;
 
     cache k_swa_cache:    Ring<f16>[sliding_window, _];
     cache v_swa_cache:    Ring<f16>[sliding_window, _];
@@ -25,23 +30,23 @@ fn arch(cfg: Config) -> Arch {
     cache v_global_cache: Append<f16>[0, _];
 
     layer blk[n_layer]("blk.{l}.") {
-        weight attn_norm("attn_norm.weight"):             f32[n_embd];
-        weight attn_q("attn_q.weight"):                   f32[n_embd, _];
-        weight attn_k("attn_k.weight"):                   f32[n_embd, _] optional;
-        weight attn_v("attn_v.weight"):                   f32[n_embd, _] optional;
-        weight attn_q_norm("attn_q_norm.weight"):         f32[_];
-        weight attn_k_norm("attn_k_norm.weight"):         f32[_] optional;
-        weight attn_out("attn_output.weight"):            f32[_, n_embd];
-        weight post_attn_norm("post_attention_norm.weight"): f32[n_embd];
-        weight ffn_norm("ffn_norm.weight"):               f32[n_embd];
-        weight ffn_gate("ffn_gate.weight"):               f32[n_embd, _];
-        weight ffn_up("ffn_up.weight"):                   f32[n_embd, _];
-        weight ffn_down("ffn_down.weight"):               f32[_, n_embd];
-        weight post_ffw_norm("post_ffw_norm.weight"):     f32[n_embd];
-        weight inp_gate("inp_gate.weight"):               f32[n_embd, _] optional;
-        weight proj("proj.weight"):                       f32[_, n_embd] optional;
-        weight post_norm("post_norm.weight"):             f32[n_embd] optional;
-        weight layer_out_scale("layer_output_scale.weight"): f32[1] optional;
+        weight attn_norm("attn_norm.weight"):                     f32[n_embd];
+        weight attn_q("attn_q.weight"):                           f32[n_embd, _];
+        weight attn_k("attn_k.weight"):                           f32[n_embd, _] optional;
+        weight attn_v("attn_v.weight"):                           f32[n_embd, _] optional;
+        weight attn_q_norm("attn_q_norm.weight"):                 f32[_];
+        weight attn_k_norm("attn_k_norm.weight"):                 f32[_]         optional;
+        weight attn_output("attn_output.weight"):                 f32[_, n_embd];
+        weight post_attention_norm("post_attention_norm.weight"): f32[n_embd];
+        weight ffn_norm("ffn_norm.weight"):                       f32[n_embd];
+        weight ffn_gate("ffn_gate.weight"):                       f32[n_embd, _];
+        weight ffn_up("ffn_up.weight"):                           f32[n_embd, _];
+        weight ffn_down("ffn_down.weight"):                       f32[_, n_embd];
+        weight post_ffw_norm("post_ffw_norm.weight"):             f32[n_embd];
+        weight inp_gate("inp_gate.weight"):                       f32[n_embd, _] optional;
+        weight proj("proj.weight"):                               f32[_, n_embd] optional;
+        weight post_norm("post_norm.weight"):                     f32[n_embd]    optional;
+        weight layer_output_scale("layer_output_scale.weight"):   f32[1]         optional;
     }
 }
 
@@ -53,8 +58,8 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
 
     let mut x = tokens >> embedding(a.token_embd) >> scale(embd_scale);
 
-    let has_ple = exists(a.ple_tok_embd) && exists(a.ple_mod_proj) && exists(a.ple_proj_norm);
-    let ple_total_dim = has_ple ? dim(a.ple_tok_embd, 0, 0) : 0;
+    let has_ple = exists(a.per_layer_token_embd) && exists(a.per_layer_model_proj) && exists(a.per_layer_proj_norm);
+    let ple_total_dim = has_ple ? dim(a.per_layer_token_embd, 0, 0) : 0;
     let ple_dim = (has_ple && a.n_layer > 0 && ple_total_dim > 0 && (ple_total_dim % a.n_layer == 0))
         ? (ple_total_dim / a.n_layer)
         : 0;
@@ -62,8 +67,8 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
     let mut ple_tok: f32[B, L, _] = uninit();
     let mut ple_mod: f32[B, L, _] = uninit();
     if ple_dim > 0 {
-        ple_tok = tokens >> embedding(a.ple_tok_embd) >> scale(sqrt(ple_dim));
-        ple_mod = x >> linear(a.ple_mod_proj) >> scale(inv_embd_scale);
+        ple_tok = tokens >> embedding(a.per_layer_token_embd) >> scale(sqrt(ple_dim));
+        ple_mod = x >> linear(a.per_layer_model_proj) >> scale(inv_embd_scale);
     }
 
     let mut last_swa_k: f32[B, _, _] = uninit();
@@ -115,8 +120,8 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
         let ring_l = is_global ? 0 : a.sliding_window;
         x = q >> gqa_attention(k_all, v_all, n_head=a.n_head, n_head_kv=a.n_head_kv,
                                head_dim=layer_hd, scale=1.0, ring_len=ring_l)
-              >> linear(b.attn_out)
-              >> rmsnorm(b.post_attn_norm)
+              >> linear(b.attn_output)
+              >> rmsnorm(b.post_attention_norm)
               >> add(x);
 
         let ffn_in = x >> rmsnorm(b.ffn_norm);
@@ -129,7 +134,7 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
 
         if ple_dim > 0 && exists(b.inp_gate) && exists(b.proj) && exists(b.post_norm) {
             let p_tok  = ple_tok >> slice(l * ple_dim, ple_dim);
-            let p_mod  = ple_mod >> slice(l * ple_dim, ple_dim) >> rmsnorm(a.ple_proj_norm);
+            let p_mod  = ple_mod >> slice(l * ple_dim, ple_dim) >> rmsnorm(a.per_layer_proj_norm);
             let ple_in = p_tok >> add(p_mod) >> scale(inv_sqrt2);
 
             x = x >> linear(b.inp_gate)
@@ -140,8 +145,8 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
                   >> add(x);
         }
 
-        if exists(b.layer_out_scale) {
-            x = x >> scale(b.layer_out_scale);
+        if exists(b.layer_output_scale) {
+            x = x >> scale(b.layer_output_scale);
         }
     }
 

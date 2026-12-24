@@ -1,14 +1,16 @@
 @arch("qwen2")
 
+@use("models/qwen2/qwen2.gguf")
 fn arch(cfg: Config) -> Arch {
+    // The following code is generated from @use; please do not modify.
     let n_embd    = cfg.int("n_embd", 896);
-    let n_ff      = cfg.int("n_ff", 4864);
     let n_layer   = cfg.int("n_layer", 24);
     let n_head    = cfg.int("n_head", 14);
     let n_head_kv = cfg.int("n_head_kv", 2);
-    let head_dim  = cfg.int("head_dim", n_embd / max(1, n_head));
+    let head_dim  = cfg.int("head_dim", 64);
     let q_dim     = n_head * head_dim;
     let kv_dim    = n_head_kv * head_dim;
+    let n_ff      = cfg.int("n_ff", 4864);
     let n_vocab   = cfg.int("n_vocab", 151936);
 
     weight token_embd("token_embd.weight"):   f32[n_embd, n_vocab];
@@ -21,12 +23,12 @@ fn arch(cfg: Config) -> Arch {
     layer blk[n_layer]("blk.{l}.") {
         weight attn_norm("attn_norm.weight"):     f32[n_embd];
         weight attn_q("attn_q.weight"):           f32[n_embd, q_dim];
-        weight attn_q_b("attn_q.bias"):           f32[q_dim] optional;
+        weight attn_q_bias("attn_q.bias"):        f32[q_dim];
         weight attn_k("attn_k.weight"):           f32[n_embd, kv_dim];
-        weight attn_k_b("attn_k.bias"):           f32[kv_dim] optional;
+        weight attn_k_bias("attn_k.bias"):        f32[kv_dim];
         weight attn_v("attn_v.weight"):           f32[n_embd, kv_dim];
-        weight attn_v_b("attn_v.bias"):           f32[kv_dim] optional;
-        weight attn_out("attn_output.weight"):    f32[q_dim, n_embd];
+        weight attn_v_bias("attn_v.bias"):        f32[kv_dim];
+        weight attn_output("attn_output.weight"): f32[q_dim, n_embd];
         weight ffn_norm("ffn_norm.weight"):       f32[n_embd];
         weight ffn_gate("ffn_gate.weight"):       f32[n_embd, n_ff];
         weight ffn_up("ffn_up.weight"):           f32[n_embd, n_ff];
@@ -41,11 +43,11 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
         let b = a.blk[l];
         let h = x >> rmsnorm(b.attn_norm);
 
-        let q = h >> linear(b.attn_q, b.attn_q_b) >> rope_neox();
-        let k = h >> linear(b.attn_k, b.attn_k_b) >> rope_neox() >> cache_append(a.k_cache);
-        let v = h >> linear(b.attn_v, b.attn_v_b) >> cache_append(a.v_cache);
+        let q = h >> linear(b.attn_q, b.attn_q_bias) >> rope_neox();
+        let k = h >> linear(b.attn_k, b.attn_k_bias) >> rope_neox() >> cache_append(a.k_cache);
+        let v = h >> linear(b.attn_v, b.attn_v_bias) >> cache_append(a.v_cache);
 
-        x = q >> gqa_attention(k, v) >> linear(b.attn_out) >> add(x);
+        x = q >> gqa_attention(k, v) >> linear(b.attn_output) >> add(x);
 
         let fh   = x >> rmsnorm(b.ffn_norm);
         let gate = fh >> linear(b.ffn_gate);

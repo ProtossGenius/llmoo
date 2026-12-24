@@ -1,15 +1,19 @@
 @arch("llama2c")
 
+@use("models/llama2c/stories260K.bin")
 fn arch(cfg: Config) -> Arch {
-    let n_embd    = cfg.int("n_embd", 64);
-    let n_ff      = cfg.int("n_ff", 172);
-    let n_layer   = cfg.int("n_layer", 5);
-    let n_head    = cfg.int("n_head", 8);
-    let n_head_kv = cfg.int("n_head_kv", 4);
-    let head_dim  = cfg.int("head_dim", n_embd / max(1, n_head));
-    let q_dim     = n_head * head_dim;
-    let kv_dim    = n_head_kv * head_dim;
-    let n_vocab   = cfg.int("n_vocab", 512);
+    // The following code is generated from @use; please do not modify.
+    let n_embd         = cfg.int("n_embd", 64);
+    let n_layer        = cfg.int("n_layer", 5);
+    let n_head         = cfg.int("n_head", 8);
+    let n_head_kv      = cfg.int("n_head_kv", 4);
+    let head_dim       = cfg.int("head_dim", 8);
+    let q_dim          = n_head * head_dim;
+    let kv_dim         = n_head_kv * head_dim;
+    let n_ff           = cfg.int("n_ff", 172);
+    let n_vocab        = cfg.int("n_vocab", 512);
+    let rms_norm_eps   = cfg.float("rms_eps", 1e-05);
+    let rope_freq_base = cfg.float("rope_base", 10000.0);
 
     weight token_embd("token_embd.weight"):   f32[n_embd, n_vocab];
     weight output_norm("output_norm.weight"): f32[n_embd];
@@ -23,11 +27,11 @@ fn arch(cfg: Config) -> Arch {
         weight attn_q("attn_q.weight"):           f32[n_embd, q_dim];
         weight attn_k("attn_k.weight"):           f32[n_embd, kv_dim];
         weight attn_v("attn_v.weight"):           f32[n_embd, kv_dim];
-        weight attn_out("attn_output.weight"):    f32[q_dim, n_embd];
+        weight attn_output("attn_output.weight"): f32[q_dim, n_embd];
         weight ffn_norm("ffn_norm.weight"):       f32[n_embd];
         weight ffn_gate("ffn_gate.weight"):       f32[n_embd, n_ff];
-        weight ffn_up("ffn_up.weight"):           f32[n_embd, n_ff];
         weight ffn_down("ffn_down.weight"):       f32[n_ff, n_embd];
+        weight ffn_up("ffn_up.weight"):           f32[n_embd, n_ff];
     }
 }
 
@@ -36,23 +40,23 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
 
     for l in 0..a.n_layer {
         let b = a.blk[l];
-        let h = x >> rmsnorm(b.attn_norm);
+        let h = x >> rmsnorm(b.attn_norm, eps=a.rms_norm_eps);
 
-        let q = h >> linear(b.attn_q) >> rope_neox(n_head=a.n_head, head_dim=a.head_dim, interleaved=true);
-        let k = h >> linear(b.attn_k) >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, interleaved=true) >> cache_append(a.k_cache);
+        let q = h >> linear(b.attn_q) >> rope_neox(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_freq_base, interleaved=true);
+        let k = h >> linear(b.attn_k) >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, rope_base=a.rope_freq_base, interleaved=true) >> cache_append(a.k_cache);
         let v = h >> linear(b.attn_v) >> cache_append(a.v_cache);
 
         x = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim)
-              >> linear(b.attn_out)
+              >> linear(b.attn_output)
               >> add(x);
 
-        let fh   = x >> rmsnorm(b.ffn_norm);
+        let fh   = x >> rmsnorm(b.ffn_norm, eps=a.rms_norm_eps);
         let gate = fh >> linear(b.ffn_gate);
         let up   = fh >> linear(b.ffn_up);
         x = up >> swiglu(gate) >> linear(b.ffn_down) >> add(x);
     }
 
-    return x >> rmsnorm(a.output_norm) >> linear(a.output);
+    return x >> rmsnorm(a.output_norm, eps=a.rms_norm_eps) >> linear(a.output);
 }
 
 fn train(a: Arch, cfg: Config) -> TrainSpec {

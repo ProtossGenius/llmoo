@@ -4,11 +4,55 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
+namespace {
+
+bool apply_oom_use_on_disk(const std::string& oom_path, const char* model_path) {
+    namespace fs = std::filesystem;
+    std::string target = oom_path;
+    if (target.empty() && model_path && model_path[0] != '\0') {
+        std::error_code ec;
+        if (fs::is_directory(model_path, ec)) {
+            fs::path local = fs::path(model_path) / "model.oom";
+            if (fs::exists(local, ec)) target = local.string();
+        }
+    }
+    if (target.empty()) return true;
+    std::ifstream ifs(target);
+    if (!ifs.is_open()) {
+        std::fprintf(stderr, "[bench_llmoo] --apply-use: failed to open %s\n", target.c_str());
+        return false;
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    ifs.close();
+    const std::string base_dir = fs::path(target).parent_path().string();
+    auto sync = llmoo::oom::sync_oom_use_directive(oss.str(), /*apply_conflict=*/true, base_dir);
+    if (!sync.ok) {
+        std::fprintf(stderr, "[bench_llmoo] --apply-use failed on %s: %s\n", target.c_str(), sync.error_message.c_str());
+        return false;
+    }
+    if (sync.changed) {
+        std::ofstream ofs(target, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open() || !ofs.write(sync.new_source.data(), static_cast<std::streamsize>(sync.new_source.size()))) {
+            std::fprintf(stderr, "[bench_llmoo] --apply-use: failed writing %s\n", target.c_str());
+            return false;
+        }
+        std::printf("[bench_llmoo] Applied latest @use(\"%s\") to %s\n", sync.use_path.c_str(), target.c_str());
+    }
+    return true;
+}
+
+} // namespace
+
 int main(int argc, char* argv[]) {
     bool use_mtp      = false;
+    bool apply_use    = false;
     bool cont_decode  = false; // 在真实自然语言 Prefill 之后连续解码（评估真实 MTP 接受率与速度）
     int  n_drafts     = 0;     // 0 = 自适应 [1..3]，>=1 = 固定草案步数
     std::string oom_path;
@@ -16,6 +60,8 @@ int main(int argc, char* argv[]) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--mtp") == 0) {
             use_mtp = true;
+        } else if (std::strcmp(argv[i], "--apply-use") == 0) {
+            apply_use = true;
         } else if (std::strcmp(argv[i], "--drafts") == 0 && i + 1 < argc) {
             n_drafts = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--continue") == 0) {
@@ -27,7 +73,7 @@ int main(int argc, char* argv[]) {
         }
     }
     if (pos.empty()) {
-        std::fprintf(stderr, "Usage: %s [--oom script.oom] [--mtp] [--drafts K] [--continue] <model> [n_prompt=128] [n_gen=64] [runs=3]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s [--oom script.oom] [--apply-use] [--mtp] [--drafts K] [--continue] <model> [n_prompt=128] [n_gen=64] [runs=3]\n", argv[0]);
         return 1;
     }
 
@@ -35,6 +81,10 @@ int main(int argc, char* argv[]) {
     const int   n_prompt   = (pos.size() >= 2) ? std::atoi(pos[1]) : 128;
     const int   n_gen      = (pos.size() >= 3) ? std::atoi(pos[2]) : 64;
     const int   runs       = (pos.size() >= 4) ? std::atoi(pos[3]) : 3;
+
+    if (apply_use && !apply_oom_use_on_disk(oom_path, model_path)) {
+        return 1;
+    }
 
     const int max_ctx = n_prompt + n_gen + 64;
 

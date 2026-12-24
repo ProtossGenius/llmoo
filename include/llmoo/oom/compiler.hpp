@@ -81,14 +81,46 @@ std::string format_oom_diagnostics_human(const std::string&             source,
 // Fast AST-level check for whether a `.oom` script defines `fn train(...)`
 bool oom_has_train_fn(const std::string& source);
 
+#define LLMOO_HAS_USE_SYNC_API 1
+
 // Custom header-only model metadata reader callback (used by Browser VFS / tests / LSP)
 using ModelHeaderReadFn =
     std::function<bool(const std::string& resolved_path, io::ParsedModel& out_meta, std::string* err)>;
 
+// Persistent `@use("...")` synchronization status (never deletes `@use(...)`)
+enum class OomUseSyncStatus : uint8_t {
+    NoUse = 0,          // No @use(...) in file
+    InvalidPlacement,   // E055: @use(...) not directly above fn arch
+    MissingTarget,      // Target path/dir does not exist -> ignored cleanly!
+    InspectError,       // Target exists on disk/VFS, but corrupted header
+    InSync,             // Target exists and current fn arch matches @use
+    Inserted,           // Target exists and fn arch was missing/empty -> synthesized
+    Conflict,           // E056: Target exists and current fn arch differs from @use
+    Applied             // Target exists, differed, and apply_conflict=true overwrote fn arch (keeping @use!)
+};
+
+struct OomUseSyncResult {
+    OomUseSyncStatus status = OomUseSyncStatus::NoUse;
+    bool             ok     = true;
+    bool             changed = false;
+    std::string      use_path;
+    std::string      current_arch;
+    std::string      synthesized_arch;
+    std::string      new_source;   // Full .oom source with @use(...) preserved directly above synthesized fn arch
+    std::string      unified_diff; // Clean unified diff (- current fn arch / + @use fn arch)
+    std::string      error_message;
+};
+
 // Synthesize an idiomatic, strongly-typed `fn arch(cfg: Config) -> Arch { ... }` from header-only model metadata
 std::string synthesize_arch_fn_from_model(const io::ParsedModel& meta);
 
-// Expand `@use("path/to/model")` into a synthesized `fn arch(cfg: Config) -> Arch { ... }` and remove `@use(...)`
+// Synchronize persistent `@use("path/to/model")` with `fn arch(cfg: Config) -> Arch { ... }` (never deletes `@use`)
+OomUseSyncResult sync_oom_use_directive(const std::string&       source,
+                                        bool                     apply_conflict = false,
+                                        const std::string&       base_dir       = "",
+                                        const ModelHeaderReadFn& custom_reader  = nullptr);
+
+// Legacy helper: forwards to persistent non-deleting `sync_oom_use_directive(..., apply_conflict=true)`
 bool expand_oom_use_directives(const std::string&       source,
                                std::string&             out_rewritten_source,
                                bool*                    out_changed,
@@ -98,6 +130,28 @@ bool expand_oom_use_directives(const std::string&       source,
 
 // Default clean, zero-diagnostic 3-function `.oom` skeleton (`@arch`, `fn arch`, `fn forward`, `fn train`)
 std::string default_oom_skeleton(const std::string& arch_name = "custom_model");
+
+struct OomCompileOptions {
+    bool              apply_use = false; // --apply-use: ignore E056 conflict and apply latest @use
+    std::string       base_dir;
+    std::string       source_name = "<script.oom>";
+    ModelHeaderReadFn header_reader = nullptr;
+    std::string*      out_applied_source = nullptr; // populated when apply_use or Inserted updates source
+};
+
+bool compile_oom_to_ir_ex(const std::string&       source,
+                          const ModelConfig&       cfg,
+                          const TensorShapeMap&    weight_shapes,
+                          ModelIR&                 out_ir,
+                          const OomCompileOptions& opts,
+                          std::string*             out_error = nullptr);
+
+bool compile_oom_file_to_ir_ex(const std::string&    file_path,
+                               const ModelConfig&    cfg,
+                               const TensorShapeMap& weight_shapes,
+                               ModelIR&              out_ir,
+                               bool                  apply_use = false,
+                               std::string*          out_error = nullptr);
 
 // Lower a `.oom` source script into `ModelIR` given runtime `ModelConfig` and loaded `TensorShapeMap`
 bool compile_oom_to_ir(const std::string&    source,

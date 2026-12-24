@@ -123,13 +123,32 @@ public:
         : toks_(toks), diags_(diags) {}
 
     bool parse_module(OomModule& mod) {
+        int top_item_idx        = 0;
+        int use_item_idx        = -1;
+        int arch_fn_item_idx    = -1;
+        int forward_fn_item_idx = -1;
+        int train_fn_item_idx   = -1;
+
         while (!check(TokenKind::Eof)) {
             if (check(TokenKind::At)) {
+                const bool was_use = mod.has_use_directive;
                 parse_top_attr(mod);
+                if (!was_use && mod.has_use_directive && !mod.use_inside_arch) {
+                    use_item_idx = top_item_idx;
+                }
+                ++top_item_idx;
             } else if (check(TokenKind::KwImport)) {
                 parse_import_decl(mod);
+                ++top_item_idx;
             } else if (check(TokenKind::KwFn)) {
+                const bool had_arch    = mod.arch_fn.present;
+                const bool had_forward = mod.forward_fn.present;
+                const bool had_train   = mod.train_fn.present;
                 parse_top_fn(mod);
+                if (!had_arch && mod.arch_fn.present) arch_fn_item_idx = top_item_idx;
+                if (!had_forward && mod.forward_fn.present) forward_fn_item_idx = top_item_idx;
+                if (!had_train && mod.train_fn.present) train_fn_item_idx = top_item_idx;
+                ++top_item_idx;
             } else {
                 error(peek().span,
                       "Expected '@arch(...)', '@use(...)', 'import', 'fn arch(...)', 'fn forward(...)', or 'fn train(...)' at top level, got " +
@@ -138,6 +157,52 @@ public:
                       "unexpected top-level item",
                       "top-level declarations in .oom must be @arch(\"...\"), @use(\"...\"), import \"...\", fn arch, fn forward, or optional fn train");
                 advance();
+            }
+        }
+
+        // Strict @use("...") placement validation (E055):
+        // ONLY permitted directly above `fn arch`, or at top-level right before `fn forward`/`fn train`/EOF
+        // when `fn arch` hasn't been written yet (no `import` or `@arch` allowed after `@use`).
+        if (mod.has_use_directive) {
+            if (mod.use_inside_arch) {
+                mod.use_valid_placement = false;
+                mod.use_placement_error =
+                    "'@use(...)' is not allowed inside 'fn arch { ... }'; place it directly above 'fn arch'";
+                error(mod.use_attr_span,
+                      mod.use_placement_error,
+                      "E055",
+                      "invalid @use placement inside fn arch",
+                      "move `@use(\"" + mod.use_model_path + "\")` to the line directly above `fn arch(cfg: Config) -> Arch {`");
+            } else if (mod.arch_fn.present) {
+                if (use_item_idx < 0 || use_item_idx + 1 != arch_fn_item_idx) {
+                    mod.use_valid_placement = false;
+                    mod.use_placement_error =
+                        "'@use(...)' must be placed directly above 'fn arch' (with no 'import', '@arch', or other function in between)";
+                    error(mod.use_attr_span,
+                          mod.use_placement_error,
+                          "E055",
+                          "@use must be immediately above fn arch",
+                          "move `@use(\"" + mod.use_model_path + "\")` to the line directly above `fn arch(cfg: Config) -> Arch {`");
+                }
+            } else {
+                const bool after_fn =
+                    (forward_fn_item_idx >= 0 && forward_fn_item_idx < use_item_idx) ||
+                    (train_fn_item_idx >= 0 && train_fn_item_idx < use_item_idx);
+                const bool ok_no_arch =
+                    (use_item_idx >= 0) && !after_fn &&
+                    ((use_item_idx + 1 == top_item_idx) ||
+                     (forward_fn_item_idx >= 0 && use_item_idx + 1 == forward_fn_item_idx) ||
+                     (forward_fn_item_idx < 0 && train_fn_item_idx >= 0 && use_item_idx + 1 == train_fn_item_idx));
+                if (!ok_no_arch) {
+                    mod.use_valid_placement = false;
+                    mod.use_placement_error =
+                        "'@use(...)' must be placed directly above 'fn arch' (or right before 'fn forward' / EOF when 'fn arch' is omitted, with no 'import' or '@arch' after it)";
+                    error(mod.use_attr_span,
+                          mod.use_placement_error,
+                          "E055",
+                          "invalid @use placement",
+                          "place `@use(\"" + mod.use_model_path + "\")` after `@arch(...)` and `import` declarations, directly above `fn arch` or `fn forward`");
+                }
             }
         }
         return !has_error_;
@@ -953,16 +1018,16 @@ private:
     }
 
     // Precedence hierarchy:
-    // pipe (>>) -> ternary (? :) -> or (||) -> and (&&) -> eq (== !=) -> cmp (< <= > >=)
-    // -> add (+ -) -> mul (* / %) -> unary (! -) -> postfix (. () []) -> primary
+    // ternary (? :) -> or (||) -> and (&&) -> eq (== !=) -> cmp (< <= > >=)
+    // -> add (+ -) -> mul (* / %) -> pipe (>>) -> unary (! -) -> postfix (. () []) -> primary
     ExprPtr parse_expr() {
-        return parse_pipe();
+        return parse_ternary();
     }
 
     ExprPtr parse_pipe() {
-        ExprPtr lhs = parse_ternary();
+        ExprPtr lhs = parse_unary();
         while (match(TokenKind::Pipe)) {
-            ExprPtr rhs = parse_ternary();
+            ExprPtr rhs = parse_postfix();
             auto node = std::make_shared<Expr>();
             node->kind = Expr::Kind::Pipe;
             node->op   = TokenKind::Pipe;
@@ -1073,10 +1138,10 @@ private:
     }
 
     ExprPtr parse_mul() {
-        ExprPtr lhs = parse_unary();
+        ExprPtr lhs = parse_pipe();
         while (check(TokenKind::Star) || check(TokenKind::Slash) || check(TokenKind::Percent)) {
             Token op = advance();
-            ExprPtr rhs = parse_unary();
+            ExprPtr rhs = parse_pipe();
             auto node = std::make_shared<Expr>();
             node->kind = Expr::Kind::Binary;
             node->op   = op.kind;

@@ -217,8 +217,10 @@ struct ImportDecl {
 struct OomModule {
     std::vector<std::string> arch_names;
     SourceSpan               arch_attr_span;
-    bool                     has_use_directive = false;
-    bool                     use_inside_arch   = false;
+    bool                     has_use_directive   = false;
+    bool                     use_inside_arch     = false;
+    bool                     use_valid_placement = true;
+    std::string              use_placement_error;
     std::string              use_model_path;
     SourceSpan               use_attr_span;
     SourceSpan               use_path_span;

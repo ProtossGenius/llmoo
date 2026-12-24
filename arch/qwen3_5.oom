@@ -1,56 +1,56 @@
 @arch("qwen3_5", "qwen3_5_text")
 
+@use("models/qwen3_5/qwen3_5.safetensors")
 fn arch(cfg: Config) -> Arch {
+    // The following code is generated from @use; please do not modify.
     let n_embd                  = cfg.int("n_embd", 5120);
-    let n_ff                    = cfg.int("n_ff", 17408);
     let n_layer                 = cfg.int("n_layer", 64);
     let n_head                  = cfg.int("n_head", 24);
     let n_head_kv               = cfg.int("n_head_kv", 4);
     let head_dim                = cfg.int("head_dim", 256);
     let q_dim                   = n_head * head_dim;
     let kv_dim                  = n_head_kv * head_dim;
+    let n_ff                    = cfg.int("n_ff", 17408);
     let n_vocab                 = cfg.int("n_vocab", 248320);
     let full_attention_interval = cfg.int("full_attention_interval", 4);
     let linear_conv_kernel_dim  = cfg.int("linear_conv_kernel_dim", 4);
+    let rope_freq_base          = cfg.float("rope_base", 10000000.0);
     let partial_rotary_factor   = cfg.float("partial_rotary_factor", 0.25);
-    let rope_base               = cfg.float("rope_base", 10000000.0);
     let attn_output_gate        = cfg.bool("attn_output_gate", true);
     let norm_add_one            = cfg.bool("rms_norm_add_one", false);
     let layer_types             = cfg.str_list("layer_types");
 
-    weight embed_fb("model.embed_tokens.weight"):                  f32[n_embd, n_vocab] optional;
-    weight embed_tokens("language_model.model.embed_tokens.weight"): f32[n_embd, n_vocab] fallback(embed_fb);
-    weight norm_fb("model.norm.weight"):                           f32[n_embd] optional;
-    weight output_norm("language_model.model.norm.weight"):        f32[n_embd] fallback(norm_fb);
-    weight lm_head("language_model.lm_head.weight"):               f32[n_embd, n_vocab] fallback(embed_tokens);
+    weight language_model_model_embed_tokens("language_model.model.embed_tokens.weight"): bf16[n_embd, n_vocab];
+    weight language_model_model_norm("language_model.model.norm.weight"): bf16[n_embd];
+    weight language_model_lm_head("language_model.lm_head.weight"):       bf16[n_embd, n_vocab] fallback(language_model_model_embed_tokens);
 
     cache k_cache:   Append<bf16>[0, kv_dim];
     cache v_cache:   Append<bf16>[0, kv_dim];
     cache ssm_conv:  Ring<bf16>[max(1, linear_conv_kernel_dim - 1), _];
     cache ssm_state: Set<f32>[1, _];
 
-    layer blk[n_layer]("language_model.model.layers.{l}.") {
-        weight in_norm("input_layernorm.weight"):          f32[n_embd];
-        weight post_norm("post_attention_layernorm.weight"): f32[n_embd];
+    layer language_model_model_layers[n_layer]("language_model.model.layers.{l}.") {
+        weight input_layernorm("input_layernorm.weight"):                   bf16[n_embd];
+        weight post_attention_layernorm("post_attention_layernorm.weight"): bf16[n_embd];
+        weight mlp_gate_proj("mlp.gate_proj.weight"):                       bf16[n_embd, n_ff];
+        weight mlp_up_proj("mlp.up_proj.weight"):                           bf16[n_embd, n_ff];
+        weight mlp_down_proj("mlp.down_proj.weight"):                       bf16[n_ff, n_embd];
+        weight self_attn_q_proj("self_attn.q_proj.weight"):                 bf16[n_embd, _]      optional;
+        weight self_attn_k_proj("self_attn.k_proj.weight"):                 bf16[n_embd, kv_dim] optional;
+        weight self_attn_v_proj("self_attn.v_proj.weight"):                 bf16[n_embd, kv_dim] optional;
+        weight self_attn_q_norm("self_attn.q_norm.weight"):                 bf16[head_dim]       optional;
+        weight self_attn_k_norm("self_attn.k_norm.weight"):                 bf16[head_dim]       optional;
+        weight self_attn_o_proj("self_attn.o_proj.weight"):                 bf16[q_dim, n_embd]  optional;
         prefix linear_attn("linear_attn");
-        weight q_proj("self_attn.q_proj.weight"):          f32[n_embd, _] optional;
-        weight k_proj("self_attn.k_proj.weight"):          f32[n_embd, kv_dim] optional;
-        weight v_proj("self_attn.v_proj.weight"):          f32[n_embd, kv_dim] optional;
-        weight q_norm("self_attn.q_norm.weight"):          f32[head_dim] optional;
-        weight k_norm("self_attn.k_norm.weight"):          f32[head_dim] optional;
-        weight o_proj("self_attn.o_proj.weight"):          f32[q_dim, n_embd] optional;
-        weight ffn_gate("mlp.gate_proj.weight"):           f32[n_embd, n_ff];
-        weight ffn_up("mlp.up_proj.weight"):               f32[n_embd, n_ff];
-        weight ffn_down("mlp.down_proj.weight"):           f32[n_ff, n_embd];
     }
 }
 
 fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
-    let mut x = tokens >> embedding(a.embed_tokens);
+    let mut x = tokens >> embedding(a.language_model_model_embed_tokens);
 
     for l in 0..a.n_layer {
-        let b = a.blk[l];
-        let h = x >> rmsnorm(b.in_norm, add_one=a.norm_add_one);
+        let b = a.language_model_model_layers[l];
+        let h = x >> rmsnorm(b.input_layernorm, add_one=a.norm_add_one);
 
         let is_linear = (l < a.layer_types.len())
             ? (a.layer_types[l] == "linear_attention")
@@ -59,18 +59,18 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
         if is_linear {
             x = h >> gated_deltanet(b.linear_attn, a.ssm_conv, a.ssm_state) >> add(x);
         } else {
-            let q_full = h >> linear(b.q_proj);
-            let k_raw  = h >> linear(b.k_proj);
-            let v_raw  = h >> linear(b.v_proj);
+            let q_full = h >> linear(b.self_attn_q_proj);
+            let k_raw  = h >> linear(b.self_attn_k_proj);
+            let v_raw  = h >> linear(b.self_attn_v_proj);
 
-            let has_gate = a.attn_output_gate && (dim(b.q_proj, 1, a.q_dim) == 2 * a.q_dim);
+            let has_gate = a.attn_output_gate && (dim(b.self_attn_q_proj, 1, a.q_dim) == 2 * a.q_dim);
             let q_raw = has_gate ? (q_full >> slice(0, a.q_dim)) : q_full;
 
-            let q_n = exists(b.q_norm) ? (q_raw >> rmsnorm(b.q_norm, add_one=a.norm_add_one, head_dim=a.head_dim)) : q_raw;
-            let k_n = exists(b.k_norm) ? (k_raw >> rmsnorm(b.k_norm, add_one=a.norm_add_one, head_dim=a.head_dim)) : k_raw;
+            let q_n = exists(b.self_attn_q_norm) ? (q_raw >> rmsnorm(b.self_attn_q_norm, add_one=a.norm_add_one, head_dim=a.head_dim)) : q_raw;
+            let k_n = exists(b.self_attn_k_norm) ? (k_raw >> rmsnorm(b.self_attn_k_norm, add_one=a.norm_add_one, head_dim=a.head_dim)) : k_raw;
 
-            let q = q_n >> rope_neox(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base, rotary_factor=a.partial_rotary_factor);
-            let k = k_n >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, rope_base=a.rope_base, rotary_factor=a.partial_rotary_factor)
+            let q = q_n >> rope_neox(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_freq_base, rotary_factor=a.partial_rotary_factor);
+            let k = k_n >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, rope_base=a.rope_freq_base, rotary_factor=a.partial_rotary_factor)
                         >> cache_append(a.k_cache);
             let v = v_raw >> cache_append(a.v_cache);
 
@@ -78,14 +78,14 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
             let gated  = has_gate
                 ? (attn_o >> mul(q_full >> slice(a.q_dim, a.q_dim) >> sigmoid()))
                 : attn_o;
-            x = gated >> linear(b.o_proj) >> add(x);
+            x = gated >> linear(b.self_attn_o_proj) >> add(x);
         }
 
-        let fh   = x >> rmsnorm(b.post_norm, add_one=a.norm_add_one);
-        let gate = fh >> linear(b.ffn_gate);
-        let up   = fh >> linear(b.ffn_up);
-        x = up >> swiglu(gate) >> linear(b.ffn_down) >> add(x);
+        let fh   = x >> rmsnorm(b.post_attention_layernorm, add_one=a.norm_add_one);
+        let gate = fh >> linear(b.mlp_gate_proj);
+        let up   = fh >> linear(b.mlp_up_proj);
+        x = up >> swiglu(gate) >> linear(b.mlp_down_proj) >> add(x);
     }
 
-    return x >> rmsnorm(a.output_norm, add_one=a.norm_add_one) >> linear(a.lm_head);
+    return x >> rmsnorm(a.language_model_model_norm, add_one=a.norm_add_one) >> linear(a.language_model_lm_head);
 }

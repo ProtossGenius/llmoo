@@ -1,0 +1,18 @@
+// DiT / Flux Adaptive LayerNorm-Zero (AdaLN-Zero) conditioning & gated modulation block.
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd = cfg.int("n_embd", 256);
+    let eps    = cfg.float("rms_eps", 1e-6);
+
+    weight mod_w("adaln.mod.weight"): f32[n_embd, 3 * n_embd] init(zeros);
+    weight mod_b("adaln.mod.bias"):   f32[3 * n_embd]         init(zeros);
+}
+
+fn forward(a: Arch, x: f32[.., a.n_embd], cond: f32[.., a.n_embd]) -> f32[.., a.n_embd] {
+    let (shift, scale_p, gate) = cond >> silu() >> linear(a.mod_w, a.mod_b) >> split(3);
+    let mu      = x >> reduce_mean(axis=-1, keepdim=true);
+    let c       = x - mu;
+    let inv_std = (c >> sqr() >> reduce_mean(axis=-1, keepdim=true) + a.eps) >> rsqrt();
+    let h_mod   = (c * inv_std) * (scale_p + 1.0) + shift;
+    return x + h_mod * gate;
+}

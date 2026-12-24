@@ -1,0 +1,12 @@
+// Scaled Dot-Product Attention (SDPA) built purely from matmul + softmax + matmul.
+
+fn arch(cfg: Config) -> Arch {
+    let head_dim = cfg.int("head_dim", 64);
+}
+
+fn forward(a: Arch, q: f32[.., L, a.head_dim], k: f32[.., S, a.head_dim], v: f32[.., S, a.head_dim]) -> f32[.., L, a.head_dim] {
+    let inv_sqrt_d = 1.0 / sqrt(a.head_dim);
+    let scores     = (q >> matmul(k, transpose_b=true)) * inv_sqrt_d;
+    let probs      = scores >> softmax(axis=-1);
+    return probs >> matmul(v);
+}

@@ -22,11 +22,14 @@ This manual is the authoritative reference for authoring, debugging, importing, 
 
 ```oom
 @arch("my_model", "my_model_alias")     // Optional architecture registry name(s)
-// @use("models/qwen2.5-0.5b.gguf")     // Optional: auto-synthesize fn arch from model header (auto-removed on save/compile)
 
 import "blocks/swiglu_ffn.oom"          // Optional sub-graph module imports
 
-fn arch(cfg: Config) -> Arch { ... }    // Required (or auto-synthesized via @use): config, weights, caches, layers
+@use("models/qwen2.5-0.5b.gguf")        // Optional: persistent model header link (strictly directly above fn arch; NEVER deleted!)
+fn arch(cfg: Config) -> Arch {
+    // The following code is generated from @use; please do not modify.
+    ...
+}
 
 fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> f32[B, L, a.n_vocab] { // Required: typed forward computation graph
     ...
@@ -39,7 +42,7 @@ fn train(a: Arch, cfg: Config) -> TrainSpec { // Optional: declarative training 
 }
 ```
 
-> **Default 3-Function Skeleton**: Creating a new `*.oom` file in Neovim (or calling `default_oom_skeleton()` in C++/Web Studio) populates a valid zero-diagnostic 3-function template (`@arch`, `fn arch`, `fn forward`, `fn train`).
+> **Default 3-Function Skeleton**: Creating a new `*.oom` file with the [`ProtossGenius/llmoo-nvim`](https://github.com/ProtossGenius/llmoo-nvim) Neovim plugin (or calling `default_oom_skeleton()` in C++/Web Studio) populates a valid zero-diagnostic 3-function template (`@arch`, `fn arch`, `fn forward`, `fn train`).
 
 ### Comments & Literals
 - Line comments: `// ...` (do **not** use `#`)
@@ -61,7 +64,14 @@ fn train(a: Arch, cfg: Config) -> TrainSpec { // Optional: declarative training 
   - `for l in 0..a.n_layer { ... }` (half-open integer range `[start, end)`)
   - `if cond { ... } else if cond2 { ... } else { ... }`
   - Ternary expression: `cond ? then_expr : else_expr`
-- **Scalar operators**: `+`, `-`, `*`, `/`, `%`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `!`, unary `-`, string concatenation `"a" + "b"`
+- **Scalar & infix tensor operators**:
+  - Scalar operators: `+`, `-`, `*`, `/`, `%`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `!`, unary `-`, string concatenation `"a" + "b"`.
+  - **Infix tensor arithmetic (`+`, `-`, `*`, `/`, unary `-`)**: Works directly on float tensors with automatic broadcasting (`[.., D]` with `[.., D]`, `[.., 1]`, `[D]`, `[1]`, scalar `int`/`float`, or 1D `weight`), e.g.:
+    ```oom
+    let inv_rms = (x >> sqr() >> reduce_mean(axis=-1, keepdim=true) + a.eps) >> rsqrt();
+    return (x * inv_rms) * a.norm_w;
+    ```
+  - Pipeline operator `>>` binds tighter than `*`/`/` and `+`/`-`, so `x >> sqr() >> reduce_mean(...) + a.eps` and `((x * a.alpha) >> tanh()) * a.gamma + a.beta` parse naturally.
 
 ---
 
@@ -150,28 +160,29 @@ import "<path.oom>" [as <alias>] [mapping { "<from>": "<to>", ... }]
 
 ## 5. `fn arch(cfg: Config) -> Arch`, `@use("...")` Auto-Synthesis & Weight Initializers
 
-### 5.1 `@use("...")` Automatic `fn arch` Synthesis (Header-Only Inspection)
+### 5.1 Persistent `@use("...")` Model-Header Sync (Strict Placement, Never Deleted)
 
-Instead of manually transcribing tensor names and shapes from an existing checkpoint, place **`@use("<model_path>")`** above `fn arch`, standalone at top level (omitting `fn arch`), or inside `fn arch { ... }`:
+Place **`@use("<model_path>")`** **directly above `fn arch(cfg: Config) -> Arch {`** (or at top-level right before `fn forward` / EOF when `fn arch` has not been written yet; no `import` or `@arch` may appear between `@use` and `fn arch`, and `@use` is forbidden inside `fn arch { ... }` -> **`E055`**):
 
 ```oom
-@use("models/qwen2.5-0.5b-instruct-q8_0.gguf")
+@arch("llama2c")
 
-fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
-    let mut x = tokens >> embedding(a.token_embd);
-    for l in 0..a.n_layer {
-        let b = a.blk[l];
-        let h = x >> rmsnorm(b.attn_norm);
-        ...
-    }
-    return x >> rmsnorm(a.output_norm) >> linear(a.output);
+@use("models/llama2c/stories260K.bin")
+fn arch(cfg: Config) -> Arch {
+    // The following code is generated from @use; please do not modify.
+    ...
 }
 ```
 
-- **Fast header-only inspection**: `inspect_model_metadata_file` / `inspect_model_metadata_memory` reads only headers/metadata (zero weight-tensor payload copies) across **GGUF v2/v3**, **Safetensors** (single & sharded directories), **Llama2C** (`v0`/`v1`/`v2` `.bin`), and **LlmooNative** (`.llmoo`) — inspecting a 645 MB GGUF takes only a few milliseconds.
-- **Automatic synthesis & `@use` removal**:
-  - **Live LSP editing**: While typing, `oom-lsp` splices the synthesized `fn arch` virtually into the AST so `a.` and `b.` completions, inlay hints, and shape checks work immediately, and offers `"..."` / `/` model file path completion inside `@use("...")`.
-  - **Auto-expand & strip on save / compile**: Saving in Neovim (`BufWritePre` / `:OomExpandUse` -> JSON-RPC `oom/expandUse`), clicking **Expand** in Web Studio, or running `compile_oom_file_to_ir(...)` replaces `fn arch` with the synthesized declaration (grouping repeated `layer blk[n_layer]("blk.{l}.")` blocks and marking subset weights `optional`) and **removes `@use(...)` automatically** so the file becomes a self-contained `.oom` architecture script.
+- **Fast header-only inspection**: `inspect_model_metadata_file` / `inspect_model_metadata_memory` / `inspect_model_metadata_pread` reads only headers/metadata (zero weight-tensor payload copies) across **GGUF v2/v3**, **Safetensors** (single & sharded directories), **Llama2C** (`v0`/`v1`/`v2` `.bin`), and **LlmooNative** (`.llmoo`) — inspecting a 645 MB GGUF takes only a few milliseconds.
+- **Persistent `@use` lifecycle (`sync_oom_use_directive` & JSON-RPC `oom/syncUse`)**:
+  - **`@use("...")` is NEVER deleted** — every sync/synthesis preserves `@use("...")` on the line directly above `fn arch` and emits the mandatory English guard comment `// The following code is generated from @use; please do not modify.` on the first line inside `fn arch`.
+  - **Missing target (`MissingTarget`)**: If the `@use` path does not exist on disk or VFS, `@use` is **ignored cleanly** and existing `fn arch` is compiled normally (`E057` is emitted only if `fn arch` is also missing/empty). Corrupted existing files emit `E020`.
+  - **Auto-insert (`Inserted`)**: If the target exists and `fn arch` is absent/empty, `fn arch` is synthesized automatically directly below `@use`.
+  - **Conflict (`Conflict` -> `E056`) & `--apply-use`**: If the target exists and current `fn arch` differs from `synthesize_arch_fn_from_model(meta)` (comparing canonical tokens, ignoring comments/whitespace), compilation and LSP emit **`E056`** with a unified diff and hint `pass '--apply-use' to ignore this conflict and apply latest @use`:
+    - **CLI**: Pass `--apply-use` (`verify_qwen`, `bench_llmoo`, `llmoo_server`, `train_mnist`, `llmoo_shared_prefix`) to overwrite `fn arch` with the latest `@use` header (keeping `@use`) and compile cleanly.
+    - **Neovim (`ProtossGenius/llmoo-nvim`)**: Auto-syncs via `oom/syncUse` on `InsertLeave`, debounced `TextChanged` (400ms), `BufWritePre`, and `:OomSyncUse` (`:OomSyncUse!` force-applies). On conflict, opens a bordered floating unified-diff preview (`a` Apply, `k` Keep without re-popping until edited, `q`/`<Esc>` Close) plus LSP CodeAction `"Apply latest @use(...) to fn arch (keep @use)"`.
+    - **All 17 top-level `arch/*.oom` files** follow this persistent `@use("models/...")` convention verbatim.
 
 ### 5.2 `Config` Methods
 - `cfg.int("key", default)` -> `int`
@@ -321,25 +332,45 @@ All built-in loaders read strictly through `FileReadProvider` so Native disk and
 | `cross_attention` | `T[B, Lq, QDim] >> cross_attention(k, v, n_head?, n_head_kv?, head_dim?, scale?) -> T[B, Lq, QDim]` | Encoder-decoder cross-attention |
 | `cascade_gqa_attention` | `T[B, L, QDim] >> cascade_gqa_attention(pk, pv, sk, sv) -> T[B, L, QDim]` | Two-stage shared-prefix Cascade GQA |
 
-### Activations & Elementwise Ops
+### Activations, Pointwise Math & Reductions (Including 27 Mainstream Primitive Ops)
 | Operator | Signature | Description |
 | :--- | :--- | :--- |
-| `relu`, `gelu`, `silu`, `sigmoid` | `T[..S] >> relu() -> T[..S]` | Standard nonlinear activations |
+| `relu`, `gelu`, `silu`, `sigmoid`, `tanh`, `exp`, `log`, `sqrt`, `rsqrt`, `sqr`/`square`, `abs`, `neg`, `cos`, `sin`, `softplus` | `T[..S] >> op() -> T[..S]` | Standard unary pointwise math & activations |
+| `clamp` | `T[..S] >> clamp(min_val, max_val) -> T[..S]` | Clamp values to `[min_val, max_val]` |
+| `add_scalar` | `T[..S] >> add_scalar(s: float) -> T[..S]` | Elementwise `+ s` (same as infix `x + s`) |
 | `swiglu`, `geglu` | `up: T[..S] >> swiglu(gate: T[..S]) -> T[..S]` | `SiLU(gate) * up` / `GELU(gate) * up` |
-| `add`, `mul` | `T[..S] >> add(other: T[..S]) -> T[..S]` | Elementwise add (auto-promotes to in-place `RESIDUAL_ADD`) / multiply |
+| `add`, `sub`, `mul`, `div`, `maximum`, `minimum` | `T[..S] >> op(other_or_1d_weight) -> T[..S]` | Elementwise binary ops with `[.., D]` vs `[.., 1]`/`[D]`/`[1]` broadcast (infix `+`, `-`, `*`, `/` also supported) |
+| `where_cond` | `cond >> where_cond(then_val, else_val) -> T[..S]` | Elementwise ternary selection (`cond > 0 ? then : else`) |
+| `reduce_mean`, `reduce_sum`, `reduce_max` | `T[.., D] >> reduce_mean(axis=-1, keepdim=true) -> T[.., 1]` | Axis reduction (supports `keepdim=true/false`) |
+| `softmax` | `T[.., D] >> softmax(axis=-1) -> T[.., D]` | Numerically stable softmax along `axis` |
+| `matmul` | `T[.., M, K] >> matmul(b: T[.., K, N], transpose_b=false) -> T[.., M, N]` | General batched matrix multiplication (`transpose_b=true` for `Q @ K^T`) |
 | `scale` | `T[..S] >> scale(factor_or_weight) -> T[..S]` | Scalar or learned-weight scaling |
 | `logit_softcap` | `T[..S] >> logit_softcap(cap: float) -> T[..S]` | `cap * tanh(x / cap)` |
 
-### Shape, Pooling & Hybrid / MoE Composite Ops
+### Shape, Vision 2D & Hybrid / MoE Composite Ops
 | Operator | Signature | Description |
 | :--- | :--- | :--- |
-| `slice` | `T[.., D] >> slice(offset: int, len: int) -> T[.., len]` | Feature-axis slice |
+| `slice`, `concat`, `reshape`, `repeat`, `transpose` | Shape manipulation ops | Feature slice, axis concat, last-dim reshape, axis repeat, axis swap |
 | `split`, `slice_qkv` | `T[.., 3*D] >> split(3) -> (T[.., D], T[.., D], T[.., D])` | Equal split into tuple |
-| `transpose` | `T[..S] >> transpose(dim0: int, dim1: int) -> T[..S']` | Axis swap |
+| `conv2d` | `T[B, L, Cin] >> conv2d(w, bias?, stride?, padding?, groups?, kernel_h?, kernel_w?, in_h?, in_w?) -> T[B, L', Cout]` | Standard & depthwise (`groups=Cin`) 2D convolution (`[Cin_g, Kh, Kw, Cout]` / 3D / 2D weight) |
+| `groupnorm` | `T[.., C] >> groupnorm(w?, b?, groups=32, eps=1e-5) -> T[.., C]` | Group Normalization over `groups` channel partitions |
+| `avg_pool2d`, `max_pool2d`, `upsample2d` | 2D spatial pooling & upsampling | Spatial 2D pooling (`kernel`, `stride`, `padding`) and nearest/bilinear `upsample2d(scale=2)` |
+| `rope_2d` | `T[B, L, D] >> rope_2d(n_head?, head_dim?, in_h?, in_w?, rope_base?) -> T[B, L, D]` | 2D Vision Rotary Positional Embedding (height + width halves) |
 | `mean_pool` | `T[B, L, D] >> mean_pool() -> T[B, D]` | Sequence mean pooling |
 | `spatial_merge` | `T[B, L, D] >> spatial_merge() -> T[B, L/4, D*4]` | 2x2 vision patch merger |
 | `hc_expand`, `hc_pre_mix`, `hc_final_mix`, `hc_inject` | Hyper-Connection stream ops | Multi-stream residual mixing (Qwen4) |
 | `ple_layer`, `gated_deltanet`, `qsa_attention`, `sparse_moe` | Hybrid composite blocks | Per-layer N-gram embedding, GDN SSM, Sparse Attention, Top-K MoE |
+
+### Standard Reusable Custom Blocks (`arch/blocks/*.oom`) & IR Equivalence Folding
+All 8 reusable blocks in `arch/blocks/` pass typechecking with 0 diagnostics and compile with zero abstraction overhead thanks to `compile_ir(...)` Pass 1 (`pass_fold_custom_blocks`) & Pass 5 (`FusedElemChain`):
+- `arch/blocks/swiglu_ffn.oom`: Rank-polymorphic residual SwiGLU FFN block.
+- `arch/blocks/rmsnorm_block.oom`: Pure `.oom` RMSNorm (`sqr -> reduce_mean -> + eps -> rsqrt -> mul -> mul(w)`), automatically folded to native `RMS_NORM` + `FusedResidualNorm`.
+- `arch/blocks/layernorm_block.oom`: Pure `.oom` LayerNorm, automatically folded to native `LAYER_NORM`.
+- `arch/blocks/swiglu_act.oom`: Pure `.oom` SwiGLU activation (`(gate * sigmoid(gate)) * x`), automatically folded to `SWIGLU` / `FusedGateUpSwiGLU`.
+- `arch/blocks/dyt_norm.oom`: Meta Dynamic Tanh (`((x * alpha) >> tanh()) * gamma + beta`), fused into a single `FusedElemChain` GPU/CPU kernel.
+- `arch/blocks/adaln_zero.oom`: DiT / Flux Adaptive LayerNorm modulation block.
+- `arch/blocks/sdpa_attention.oom`: Scaled Dot-Product Attention built from `matmul` + `softmax` + `matmul`.
+- `arch/blocks/convnext_block.oom`: ConvNeXt depthwise `conv2d` + LayerNorm + 4x inverted bottleneck + LayerScale residual block.
 
 ### Built-in Scalar / Introspection Functions
 - `exists(weight_or_prefix_or_slot) -> bool` — test checkpoint weight existence for dynamic graph pruning.
@@ -400,7 +431,9 @@ error[E034]: Pipeline operator 'linear' must be called with '>>', not as a stand
 | `E052` | Training | Invalid `dataset(...)` arguments (missing `format="..."`, positional extra args, unsupported value type) |
 | `E053` | Training | Invalid `optimizer(...)` arguments (unknown `type`/`schedule`, `lr <= 0`, `beta1`/`beta2` outside `(0, 1)`, unknown key) |
 | `E054` | Training | Invalid `checkpoint(...)` arguments (unknown `format`, negative `save_every_epochs`, unknown key) |
-| `E055` | Training | Invalid `train_spec(...)` arguments (missing `data=`, wrong spec type, unknown `loss`, `epochs <= 0` or `batch_size <= 0`) |
+| `E055` | `@use` / Training | Invalid `@use(...)` placement (must be directly above `fn arch`, never inside `fn arch` or separated by `import`/`@arch`), or invalid `train_spec(...)` arguments |
+| `E056` | `@use` Sync | `fn arch` conflicts with existing `@use("...")` target model header -> pass `--apply-use` (CLI) or choose **Apply** in Neovim/Web Studio to overwrite `fn arch` while keeping `@use` |
+| `E057` | `@use` Sync | `@use("...")` target model file not found AND no `fn arch` is defined in the script |
 | `W001` | Training (Warning) | Non-attention inference-only `cache_append`/`cache_ring`/`cache_set` used in `fn forward` while `fn train` is present (autoregressive `causal_lm` Transformers pairing `gqa_attention` + `cache_append` emit 0 warnings) |
 | `W002` | Imports (Warning) | Imported operator declaring weights/caches called inside `for <var> in ...` with no layer/prefix argument and no `{<var>}`/`{l}` placeholder in `mapping` -> pass a layer/index/prefix arg (e.g. `>> op(l)` / `>> op(b)`) or add `{<var>}` to `mapping` |
 

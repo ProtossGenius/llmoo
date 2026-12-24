@@ -1,69 +1,66 @@
 @arch("qwen_vision", "clip")
 
+@use("models/qwen_vision/qwen_vision.gguf")
 fn arch(cfg: Config) -> Arch {
+    // The following code is generated from @use; please do not modify.
+    let n_embd   = cfg.int("n_embd", 1152);
     let n_layer  = cfg.int("n_layer", 27);
     let n_head   = cfg.int("n_head", 16);
     let head_dim = cfg.int("head_dim", 72);
-    let n_embd   = cfg.int("n_embd", n_head * head_dim);
+    let q_dim    = n_head * head_dim;
     let n_ff     = cfg.int("n_ff", 4304);
     let n_vocab  = cfg.int("n_vocab", 2048);
 
-    weight patch_embd_fb("patch_embd.weight"): f32[n_embd, n_embd] optional;
-    weight patch_embd("v.patch_embd.weight"):  f32[n_embd, n_embd] fallback(patch_embd_fb);
-    weight patch_bias_fb("patch_embd.bias"):   f32[n_embd] optional;
-    weight patch_bias("v.patch_embd.bias"):    f32[n_embd] optional fallback(patch_bias_fb);
+    weight v_patch_embd("v.patch_embd.weight"):    f32[n_embd, n_embd];
+    weight v_patch_embd_bias("v.patch_embd.bias"): f32[n_embd]     optional;
+    weight v_post_ln("v.post_ln.weight"):          f32[n_embd];
+    weight v_post_ln_bias("v.post_ln.bias"):       f32[n_embd]     optional;
+    weight mm_0("mm.0.weight"):                    f32[4 * n_embd, 4 * n_embd];
+    weight mm_0_bias("mm.0.bias"):                 f32[4 * n_embd] optional;
+    weight mm_2("mm.2.weight"):                    f32[4 * n_embd, n_vocab];
+    weight mm_2_bias("mm.2.bias"):                 f32[n_vocab]    optional;
 
-    weight post_ln_w_fb("post_ln.weight"):     f32[n_embd] optional;
-    weight post_ln_w("v.post_ln.weight"):      f32[n_embd] fallback(post_ln_w_fb);
-    weight post_ln_b_fb("post_ln.bias"):       f32[n_embd] optional;
-    weight post_ln_b("v.post_ln.bias"):        f32[n_embd] optional fallback(post_ln_b_fb);
-
-    weight mm0_w("mm.0.weight"):               f32[n_embd * 4, n_embd * 4];
-    weight mm0_b("mm.0.bias"):                 f32[n_embd * 4] optional;
-    weight mm2_w("mm.2.weight"):               f32[n_embd * 4, n_vocab];
-    weight mm2_b("mm.2.bias"):                 f32[n_vocab] optional;
-
-    layer blk[n_layer]("v.blk.{l}.") {
-        weight ln1_w("ln1.weight"):           f32[n_embd];
-        weight ln1_b("ln1.bias"):             f32[n_embd] optional;
-        weight attn_qkv_w("attn_qkv.weight"): f32[n_embd, 3 * n_embd];
-        weight attn_qkv_b("attn_qkv.bias"):   f32[3 * n_embd] optional;
-        weight attn_out_w("attn_out.weight"): f32[n_embd, n_embd];
-        weight attn_out_b("attn_out.bias"):   f32[n_embd] optional;
-        weight ln2_w("ln2.weight"):           f32[n_embd];
-        weight ln2_b("ln2.bias"):             f32[n_embd] optional;
-        weight ffn_up_w("ffn_up.weight"):     f32[n_embd, n_ff];
-        weight ffn_up_b("ffn_up.bias"):       f32[n_ff] optional;
-        weight ffn_down_w("ffn_down.weight"): f32[n_ff, n_embd];
-        weight ffn_down_b("ffn_down.bias"):   f32[n_embd] optional;
+    layer v_blk[n_layer]("v.blk.{l}.") {
+        weight ln1("ln1.weight"):              f32[n_embd];
+        weight ln1_bias("ln1.bias"):           f32[n_embd]     optional;
+        weight attn_qkv("attn_qkv.weight"):    f32[n_embd, 3 * n_embd];
+        weight attn_qkv_bias("attn_qkv.bias"): f32[3 * n_embd] optional;
+        weight attn_out("attn_out.weight"):    f32[n_embd, n_embd];
+        weight attn_out_bias("attn_out.bias"): f32[n_embd]     optional;
+        weight ln2("ln2.weight"):              f32[n_embd];
+        weight ln2_bias("ln2.bias"):           f32[n_embd]     optional;
+        weight ffn_up("ffn_up.weight"):        f32[n_embd, n_ff];
+        weight ffn_up_bias("ffn_up.bias"):     f32[n_ff]       optional;
+        weight ffn_down("ffn_down.weight"):    f32[n_ff, n_embd];
+        weight ffn_down_bias("ffn_down.bias"): f32[n_embd]     optional;
     }
 }
 
 fn forward(a: Arch, patches: f32[B, L, a.n_embd]) -> f32[B, _, a.n_vocab] {
-    let mut x = patches >> linear(a.patch_embd, a.patch_bias);
+    let mut x = patches >> linear(a.v_patch_embd, a.v_patch_embd_bias);
 
     for l in 0..a.n_layer {
-        let b = a.blk[l];
-        let (q_raw, k_raw, v) = x >> layernorm(b.ln1_w, b.ln1_b)
-                                  >> linear(b.attn_qkv_w, b.attn_qkv_b)
+        let b = a.v_blk[l];
+        let (q_raw, k_raw, v) = x >> layernorm(b.ln1, b.ln1_bias)
+                                  >> linear(b.attn_qkv, b.attn_qkv_bias)
                                   >> split(3);
         let q = q_raw >> rope_neox(n_head=a.n_head, head_dim=a.head_dim);
         let k = k_raw >> rope_neox(n_head=a.n_head, head_dim=a.head_dim);
 
         x = q >> bidir_attention(k, v, n_head=a.n_head, head_dim=a.head_dim)
-              >> linear(b.attn_out_w, b.attn_out_b)
+              >> linear(b.attn_out, b.attn_out_bias)
               >> add(x);
 
-        x = x >> layernorm(b.ln2_w, b.ln2_b)
-              >> linear(b.ffn_up_w, b.ffn_up_b)
+        x = x >> layernorm(b.ln2, b.ln2_bias)
+              >> linear(b.ffn_up, b.ffn_up_bias)
               >> gelu()
-              >> linear(b.ffn_down_w, b.ffn_down_b)
+              >> linear(b.ffn_down, b.ffn_down_bias)
               >> add(x);
     }
 
-    return x >> layernorm(a.post_ln_w, a.post_ln_b)
+    return x >> layernorm(a.v_post_ln, a.v_post_ln_bias)
              >> spatial_merge()
-             >> linear(a.mm0_w, a.mm0_b)
+             >> linear(a.mm_0, a.mm_0_bias)
              >> gelu()
-             >> linear(a.mm2_w, a.mm2_b);
+             >> linear(a.mm_2, a.mm_2_bias);
 }

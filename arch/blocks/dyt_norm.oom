@@ -1,0 +1,14 @@
+// Meta Dynamic Tanh (DyT) normalization replacement: tanh(alpha * x) * gamma + beta.
+// Fuses automatically into a single FusedElemChain GPU shader dispatch during compile_ir.
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd = cfg.int("n_embd", 256);
+
+    weight alpha("dyt.alpha"): f32[1]      init(ones);
+    weight gamma("dyt.gamma"): f32[n_embd] init(ones);
+    weight beta("dyt.beta"):   f32[n_embd] init(zeros);
+}
+
+fn forward(a: Arch, x: f32[.., a.n_embd]) -> f32[.., a.n_embd] {
+    return ((x * a.alpha) >> tanh()) * a.gamma + a.beta;
+}
