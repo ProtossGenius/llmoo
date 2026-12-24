@@ -1009,3 +1009,230 @@ TEST(TpuBackendTest, QuantizedQ8AndQ4WeightUploadToBf16Hbm) {
     }
     EXPECT_EQ(plugin.state.active_hbm_buffers, 0);
 }
+
+// ============================================================================
+// Test 7: Fused stablehlo.while Decode + tf.aliasing_output + On-Device Q8_0 S8
+//         + Gemma 3 Ring Causal Wrap-Around Attention
+// ============================================================================
+TEST(TpuBackendTest, FusedWhileDecodeAliasingOnDeviceQ8AndRingCausal) {
+    const std::string bin_path = asset_path("web/assets/llama2c/stories260K.bin");
+    ASSERT_TRUE(std::filesystem::exists(bin_path)) << "Missing " << bin_path;
+
+    // 7a. Fused `stablehlo.while` multi-step decode + `{tf.aliasing_output}` KV donation
+    {
+        test_pjrt::ScopedPlugin plugin("TPU v5e");
+        {
+            llmoo::Model model;
+            ASSERT_TRUE(model.init(bin_path.c_str(), 128));
+            const std::vector<int32_t> prompt_ids = model.encode(llmoo::String("Once upon a time"));
+            ASSERT_GE(prompt_ids.size(), 3u);
+
+            // Reference token-by-token via `forward_tokens`
+            model.reset_caches();
+            std::vector<float> logits;
+            ASSERT_TRUE(model.forward_tokens(prompt_ids, 0, logits));
+            int32_t first_tok = static_cast<int32_t>(
+                std::max_element(logits.begin(), logits.end()) - logits.begin());
+            std::vector<int32_t> ref_tokens;
+            int32_t cur = first_tok;
+            for (int s = 0; s < 16; ++s) {
+                ASSERT_TRUE(model.forward_tokens({cur}, static_cast<int>(prompt_ids.size()) + s, logits));
+                cur = static_cast<int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+                ref_tokens.push_back(cur);
+            }
+
+            // Fused `stablehlo.while` via `decode_greedy_steps`
+            model.reset_caches();
+            int32_t greedy_first = -1;
+            ASSERT_TRUE(model.forward_tokens_greedy(prompt_ids, 0, greedy_first));
+            EXPECT_EQ(greedy_first, first_tok);
+            EXPECT_GE(plugin.state.last_validation.aliasing_output_count, 10u);
+
+            const int execs_before = plugin.state.execute_calls;
+            std::vector<int32_t> fused_tokens;
+            ASSERT_TRUE(model.decode_greedy_steps(greedy_first, static_cast<int>(prompt_ids.size()),
+                                                  16, /*stop_on_eos=*/false, fused_tokens));
+            // ALL 16 decode steps execute in ONE single PJRT_LoadedExecutable_Execute call!
+            EXPECT_EQ(plugin.state.execute_calls - execs_before, 1);
+            EXPECT_GE(plugin.state.last_validation.while_count, 1u);
+            EXPECT_GE(plugin.state.last_validation.aliasing_output_count, 10u);
+            EXPECT_EQ(fused_tokens, ref_tokens);
+            EXPECT_EQ(plugin.state.struct_size_failures, 0);
+        }
+        EXPECT_EQ(plugin.state.active_hbm_buffers, 0);
+    }
+
+    // 7b. On-device Q8_0 (S8 weights + BF16 block scales) linear + embedding + export parity
+    {
+        setenv("LLMOO_TPU_Q8", "1", 1);
+        test_pjrt::ScopedPlugin plugin("TPU v5e");
+        {
+            const int K = 64, N = 16, M = 3;
+            std::mt19937 rng(2026);
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            std::vector<float> x(static_cast<size_t>(M * K));
+            std::vector<float> w_f32(static_cast<size_t>(N * K));
+            for (float& v : x) v = dist(rng);
+            for (float& v : w_f32) v = dist(rng);
+            const auto raw_q8 = quantize_q8_0(w_f32);
+
+            llmoo::TpuBackend tpu;
+            llmoo::ModelConfig cfg;
+            cfg.arch = "tpu_q8_on_device";
+            cfg.set("input_dim", K);
+            cfg.set("n_embd", K);
+            cfg.set("n_vocab", N);
+
+            llmoo::TensorShapeMap shapes;
+            ASSERT_TRUE(tpu.load_raw_tensors(cfg, {{"w.weight", {K, N}, llmoo::DType::Q8_0, raw_q8.data(), raw_q8.size()}}, shapes));
+            EXPECT_EQ(tpu.weight_buffer_type("w.weight"), PJRT_Buffer_Type_S8);
+            EXPECT_EQ(tpu.weight_buffer_device_bytes("w.weight"),
+                      static_cast<size_t>(N * K + (N * (K / 32)) * 2));
+
+            llmoo::io::RawTensorData rtd{"w.weight", {K, N}, llmoo::DType::Q8_0, raw_q8};
+            std::vector<float> ref_w;
+            ASSERT_TRUE(llmoo::io::decode_tensor_f32(rtd, ref_w));
+
+            llmoo::GraphBuilder g("q8_s8_lin");
+            g.inputs >> llmoo::linear("w.weight") >> g.logits;
+            llmoo::CompiledIR comp;
+            std::string err;
+            ASSERT_TRUE(llmoo::compile_ir(g.build(), cfg, shapes, tpu.capabilities(), comp, &err)) << err;
+
+            std::vector<float> out;
+            ASSERT_TRUE(tpu.forward_batch(comp, x, M, out));
+            ASSERT_EQ(out.size(), static_cast<size_t>(M * N));
+            EXPECT_NE(plugin.state.last_mlir_code.find("xi8>"), std::string::npos);
+
+            for (int m = 0; m < M; ++m) {
+                for (int n = 0; n < N; ++n) {
+                    float ref = 0.0f;
+                    for (int k = 0; k < K; ++k) ref += x[static_cast<size_t>(m * K + k)] * ref_w[static_cast<size_t>(n * K + k)];
+                    EXPECT_NEAR(out[static_cast<size_t>(m * N + n)], ref, 0.15f);
+                }
+            }
+
+            std::vector<llmoo::io::ExportTensorF32> exported;
+            ASSERT_TRUE(tpu.export_weights_f32(exported));
+            ASSERT_EQ(exported.size(), 1u);
+            EXPECT_NEAR(exported[0].data[19], ref_w[19], 2e-2f);
+            // Verify TPU 8x128 tile-optimal transposed layout: S8 [K, N] & contracting_dims = [1] x [0]
+            EXPECT_NE(plugin.state.last_mlir_code.find("tensor<64x16xi8>"), std::string::npos);
+            EXPECT_NE(plugin.state.last_mlir_code.find("contracting_dims = [1] x [0]"), std::string::npos);
+        }
+
+        // 7c. Tied transposed Q8_0 embedding column-gather + output matmul parity
+        {
+            const int D = 64, V = 16;
+            std::mt19937 rng(4242);
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            std::vector<float> emb_f32(static_cast<size_t>(V * D));
+            for (float& v : emb_f32) v = dist(rng);
+            const auto raw_q8 = quantize_q8_0(emb_f32);
+
+            llmoo::TpuBackend tpu;
+            llmoo::ModelConfig cfg;
+            cfg.arch = "tpu_q8_tied";
+            cfg.set("n_embd", D);
+            cfg.set("n_vocab", V);
+
+            llmoo::TensorShapeMap shapes;
+            ASSERT_TRUE(tpu.load_raw_tensors(
+                cfg, {{"token_embd.weight", {D, V}, llmoo::DType::Q8_0, raw_q8.data(), raw_q8.size()}}, shapes));
+
+            llmoo::io::RawTensorData rtd{"token_embd.weight", {D, V}, llmoo::DType::Q8_0, raw_q8};
+            std::vector<float> ref_emb;
+            ASSERT_TRUE(llmoo::io::decode_tensor_f32(rtd, ref_emb));
+
+            llmoo::GraphBuilder g("q8_tied_emb");
+            g.tokens >> llmoo::embedding("token_embd.weight") >> llmoo::linear("output.weight") >> g.logits;
+            llmoo::CompiledIR comp;
+            std::string err;
+            ASSERT_TRUE(llmoo::compile_ir(g.build(), cfg, shapes, tpu.capabilities(), comp, &err)) << err;
+
+            std::vector<float> out;
+            ASSERT_TRUE(tpu.execute(comp, {3, 11}, 0, out));
+            ASSERT_EQ(out.size(), static_cast<size_t>(V));
+            EXPECT_NE(plugin.state.last_mlir_code.find("start_index_map = [1]"), std::string::npos);
+            for (int v = 0; v < V; ++v) {
+                float ref = 0.0f;
+                for (int d = 0; d < D; ++d) {
+                    ref += ref_emb[static_cast<size_t>(11 * D + d)] * ref_emb[static_cast<size_t>(v * D + d)];
+                }
+                EXPECT_NEAR(out[static_cast<size_t>(v)], ref, 0.25f) << "v=" << v;
+            }
+        }
+        unsetenv("LLMOO_TPU_Q8");
+        EXPECT_EQ(plugin.state.active_hbm_buffers, 0);
+    }
+
+    // 7d. Gemma 3 Ring/SWA causal wrap-around attention parity (prefill vs incremental step-by-step)
+    {
+        test_pjrt::ScopedPlugin plugin("TPU v5e");
+        {
+            const int D = 8, V = 12, W = 4;
+            std::mt19937 rng(9001);
+            std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+            std::vector<float> emb(static_cast<size_t>(V * D));
+            std::vector<float> wq(static_cast<size_t>(D * D));
+            std::vector<float> wk(static_cast<size_t>(D * D));
+            std::vector<float> wv(static_cast<size_t>(D * D));
+            for (float& v : emb) v = dist(rng);
+            for (float& v : wq)  v = dist(rng);
+            for (float& v : wk)  v = dist(rng);
+            for (float& v : wv)  v = dist(rng);
+
+            llmoo::TpuBackend tpu;
+            llmoo::ModelConfig cfg;
+            cfg.arch = "ring_swa_test";
+            cfg.set("n_embd", D);
+            cfg.set("n_vocab", V);
+            cfg.set("n_head", 2);
+            cfg.set("n_head_kv", 2);
+            cfg.set("head_dim", 4);
+
+            llmoo::TensorShapeMap shapes;
+            ASSERT_TRUE(tpu.load_raw_tensors(cfg, {
+                {"emb.weight", {D, V}, llmoo::DType::F32, emb.data(), emb.size() * 4},
+                {"wq.weight",  {D, D}, llmoo::DType::F32, wq.data(),  wq.size() * 4},
+                {"wk.weight",  {D, D}, llmoo::DType::F32, wk.data(),  wk.size() * 4},
+                {"wv.weight",  {D, D}, llmoo::DType::F32, wv.data(),  wv.size() * 4},
+            }, shapes));
+
+            llmoo::GraphBuilder g("ring_swa_test");
+            auto kc = g.cached_var("k_swa", W, llmoo::DType::F32);
+            auto vc = g.cached_var("v_swa", W, llmoo::DType::F32);
+            auto h  = g.tokens >> llmoo::embedding("emb.weight");
+            auto q  = h >> llmoo::linear("wq.weight");
+            auto k  = h >> llmoo::linear("wk.weight") >> llmoo::cache_ring(kc, W);
+            auto v  = h >> llmoo::linear("wv.weight") >> llmoo::cache_ring(vc, W);
+            llmoo::OpAttr aa;
+            aa.n_head = 2; aa.n_head_kv = 2; aa.head_dim = 4; aa.ring_len = W;
+            q >> llmoo::gqa_attention(k, v, aa) >> g.logits;
+
+            llmoo::CompiledIR comp;
+            std::string err;
+            ASSERT_TRUE(llmoo::compile_ir(g.build(), cfg, shapes, tpu.capabilities(), comp, &err)) << err;
+            ASSERT_TRUE(tpu.init_caches(comp));
+
+            // Run 6 tokens (> ring size W=4) in two ways:
+            //  (A) prefill 3 tokens + decode 3 tokens
+            //  (B) incremental 1 token at a time for all 6 tokens
+            const std::vector<int32_t> seq = {1, 4, 7, 2, 9, 5};
+            std::vector<float> out_a, out_b;
+            tpu.reset_caches();
+            ASSERT_TRUE(tpu.execute(comp, {seq[0], seq[1], seq[2]}, 0, out_a));
+            for (int t = 3; t < 6; ++t) ASSERT_TRUE(tpu.execute(comp, {seq[static_cast<size_t>(t)]}, t, out_a));
+
+            tpu.reset_caches();
+            for (int t = 0; t < 6; ++t) ASSERT_TRUE(tpu.execute(comp, {seq[static_cast<size_t>(t)]}, t, out_b));
+
+            ASSERT_EQ(out_a.size(), static_cast<size_t>(D));
+            ASSERT_EQ(out_b.size(), static_cast<size_t>(D));
+            for (int d = 0; d < D; ++d) {
+                EXPECT_NEAR(out_a[static_cast<size_t>(d)], out_b[static_cast<size_t>(d)], 1e-4f) << "d=" << d;
+            }
+        }
+        EXPECT_EQ(plugin.state.active_hbm_buffers, 0);
+    }
+}

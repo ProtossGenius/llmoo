@@ -89,6 +89,7 @@ bool parse_tensor_type(const std::string& tok, std::vector<int64_t>& out_dims, P
     if (dt == "f32")       out_dtype = PJRT_Buffer_Type_F32;
     else if (dt == "bf16") out_dtype = PJRT_Buffer_Type_BF16;
     else if (dt == "f16")  out_dtype = PJRT_Buffer_Type_F16;
+    else if (dt == "i8")   out_dtype = PJRT_Buffer_Type_S8;
     else if (dt == "i32")  out_dtype = PJRT_Buffer_Type_S32;
     else if (dt == "i64")  out_dtype = PJRT_Buffer_Type_S64;
     else if (dt == "i1")   out_dtype = PJRT_Buffer_Type_PRED;
@@ -202,25 +203,42 @@ enum class RefOpKind : uint8_t {
     Clamp,
     Compare,
     Select,
+    And,
+    Or,
+    Not,
+    While,
+};
+
+struct RefInst;
+
+struct RefWhileBody {
+    std::vector<int>     init_regs;
+    std::vector<int>     iter_regs;
+    std::vector<int>     dst_regs;
+    std::vector<RefInst> cond_insts;
+    int                  cond_ret_reg = -1;
+    std::vector<RefInst> body_insts;
+    std::vector<int>     body_ret_regs;
 };
 
 struct RefInst {
-    RefOpKind            kind = RefOpKind::Constant;
-    int                  dst  = -1;
-    std::vector<int>     srcs;
-    std::vector<int64_t> out_dims;
-    PJRT_Buffer_Type     out_dtype = PJRT_Buffer_Type_F32;
+    RefOpKind                     kind = RefOpKind::Constant;
+    int                           dst  = -1;
+    std::vector<int>              srcs;
+    std::vector<int64_t>          out_dims;
+    PJRT_Buffer_Type              out_dtype = PJRT_Buffer_Type_F32;
 
     // Op-specific attributes
-    std::vector<float>   const_f32;
-    std::vector<int32_t> const_i32;
-    std::vector<int64_t> dims0; // permutation / broadcast_dims / slice_starts / lhs_batch / low / offset_dims
-    std::vector<int64_t> dims1; // slice_limits / rhs_batch / high / collapsed_slice_dims / stride
-    std::vector<int64_t> dims2; // slice_strides / lhs_contract / interior / start_index_map / pad
-    std::vector<int64_t> dims3; // rhs_contract / slice_sizes / rhs_dilate
-    int64_t              axis       = 0;
-    int64_t              aux_int    = 0; // feature_group_count / compare_dir / reduce_kind / index_vector_dim
-    bool                 is_signed  = false;
+    std::vector<float>            const_f32;
+    std::vector<int32_t>          const_i32;
+    std::vector<int64_t>          dims0; // permutation / broadcast_dims / slice_starts / lhs_batch / low / offset_dims
+    std::vector<int64_t>          dims1; // slice_limits / rhs_batch / high / collapsed_slice_dims / stride
+    std::vector<int64_t>          dims2; // slice_strides / lhs_contract / interior / start_index_map / pad
+    std::vector<int64_t>          dims3; // rhs_contract / slice_sizes / rhs_dilate
+    int64_t                       axis       = 0;
+    int64_t                       aux_int    = 0; // feature_group_count / compare_dir / reduce_kind / index_vector_dim
+    bool                          is_signed  = false;
+    std::shared_ptr<RefWhileBody> while_body;
 };
 
 // Helpers to read/write numeric elements cleanly across F32 / BF16 / S32 / PRED
@@ -235,6 +253,9 @@ inline float read_as_f32(const RefTensor& t, size_t idx) {
             uint16_t b = 0;
             std::memcpy(&b, t.bytes.data() + idx * 2, 2);
             return bf16_to_f32(b);
+        }
+        case PJRT_Buffer_Type_S8: {
+            return static_cast<float>(static_cast<int8_t>(t.bytes[idx]));
         }
         case PJRT_Buffer_Type_S32: {
             int32_t v = 0;
@@ -251,6 +272,8 @@ inline float read_as_f32(const RefTensor& t, size_t idx) {
 
 inline int32_t read_as_i32(const RefTensor& t, size_t idx) {
     switch (t.dtype) {
+        case PJRT_Buffer_Type_S8:
+            return static_cast<int32_t>(static_cast<int8_t>(t.bytes[idx]));
         case PJRT_Buffer_Type_S32: {
             int32_t v = 0;
             std::memcpy(&v, t.bytes.data() + idx * 4, 4);
@@ -281,6 +304,10 @@ inline void write_from_f32(RefTensor& t, size_t idx, float v) {
         case PJRT_Buffer_Type_BF16: {
             uint16_t b = f32_to_bf16(v);
             std::memcpy(t.bytes.data() + idx * 2, &b, 2);
+            break;
+        }
+        case PJRT_Buffer_Type_S8: {
+            t.bytes[idx] = static_cast<uint8_t>(static_cast<int8_t>(std::clamp<int>(static_cast<int>(std::lround(v)), -128, 127)));
             break;
         }
         case PJRT_Buffer_Type_S32: {
@@ -423,6 +450,12 @@ std::shared_ptr<RefStableHloProgram> compile_ref_stablehlo(const std::string&   
     bool saw_return = false;
     int  line_no   = 0;
 
+    // Nested single-level stablehlo.while parsing state
+    int                     while_phase = 0; // 0=main, 1=expect cond{, 2=in cond, 3=expect do{, 4=in do
+    RefWhileBody*           active_while = nullptr;
+    std::string             active_while_base;
+    std::vector<RefInst>*   cur_insts = &prog->insts;
+
     while (std::getline(iss, raw_line)) {
         ++line_no;
         // Strip // line comments
@@ -470,7 +503,14 @@ std::shared_ptr<RefStableHloProgram> compile_ref_stablehlo(const std::string&   
                             return fail("Malformed func arg `" + arg_item + "`");
                         }
                         std::string aname = trim_copy(arg_item.substr(0, col));
-                        std::string atype = trim_copy(arg_item.substr(col + 1));
+                        std::string atype_full = trim_copy(arg_item.substr(col + 1));
+                        std::string atype = atype_full;
+                        if (size_t lb = atype_full.find('{'); lb != std::string::npos) {
+                            atype = trim_copy(atype_full.substr(0, lb));
+                            if (atype_full.find("tf.aliasing_output", lb) != std::string::npos) {
+                                ++rep.aliasing_output_count;
+                            }
+                        }
                         std::vector<int64_t> dims;
                         PJRT_Buffer_Type dt = PJRT_Buffer_Type_F32;
                         if (!parse_tensor_type(atype, dims, dt)) {
@@ -489,12 +529,79 @@ std::shared_ptr<RefStableHloProgram> compile_ref_stablehlo(const std::string&   
             return fail("Unexpected top-level statement at line " + std::to_string(line_no) + ": " + line);
         }
 
-        if (line == "}") {
+        // Handle stablehlo.while region boundaries
+        if (while_phase == 1) {
+            if (line == "cond {") {
+                while_phase = 2;
+                cur_insts = &active_while->cond_insts;
+                continue;
+            }
+            return fail("Expected `cond {` after stablehlo.while at line " + std::to_string(line_no));
+        }
+        if (while_phase == 3) {
+            if (line == "do {") {
+                while_phase = 4;
+                cur_insts = &active_while->body_insts;
+                continue;
+            }
+            return fail("Expected `do {` after stablehlo.while cond at line " + std::to_string(line_no));
+        }
+        if (while_phase == 2) {
+            if (line == "}") {
+                while_phase = 3;
+                cur_insts = nullptr;
+                continue;
+            }
+            if (line == "} do {") {
+                while_phase = 4;
+                cur_insts = &active_while->body_insts;
+                continue;
+            }
+            if (line.rfind("stablehlo.return ", 0) == 0) {
+                size_t sp  = line.find(' ');
+                size_t col = line.find(':', sp);
+                if (col == std::string::npos) return fail("Malformed while cond return at line " + std::to_string(line_no));
+                std::string vname = trim_copy(line.substr(sp + 1, col - sp - 1));
+                int r = lookup_reg(vname);
+                if (r < 0) return fail("While cond return references undefined SSA `" + vname + "`");
+                active_while->cond_ret_reg = r;
+                continue;
+            }
+        }
+        if (while_phase == 4) {
+            if (line == "}") {
+                if (active_while->dst_regs.size() == 1) {
+                    reg_of[active_while_base] = active_while->dst_regs[0];
+                }
+                for (size_t wi = 0; wi < active_while->dst_regs.size(); ++wi) {
+                    reg_of[active_while_base + "#" + std::to_string(wi)] = active_while->dst_regs[wi];
+                }
+                while_phase = 0;
+                active_while = nullptr;
+                active_while_base.clear();
+                cur_insts = &prog->insts;
+                continue;
+            }
+            if (line.rfind("stablehlo.return ", 0) == 0) {
+                size_t sp  = line.find(' ');
+                size_t col = line.find(':', sp);
+                if (col == std::string::npos) return fail("Malformed while body return at line " + std::to_string(line_no));
+                std::string vals_str = trim_copy(line.substr(sp + 1, col - sp - 1));
+                for (const auto& vname : split_top_level(vals_str, ',')) {
+                    int r = lookup_reg(vname);
+                    if (r < 0) return fail("While body return references undefined SSA `" + vname + "`");
+                    active_while->body_ret_regs.push_back(r);
+                }
+                continue;
+            }
+        }
+
+        if (while_phase == 0 && line == "}") {
             in_func = false;
             continue;
         }
 
-        if (line.rfind("func.return ", 0) == 0 || line.rfind("return ", 0) == 0) {
+        if (while_phase == 0 && (line.rfind("func.return ", 0) == 0 || line.rfind("return ", 0) == 0)) {
             size_t sp = line.find(' ');
             size_t col = line.find(':', sp);
             if (col == std::string::npos) return fail("Malformed return at line " + std::to_string(line_no));
@@ -509,16 +616,66 @@ std::shared_ptr<RefStableHloProgram> compile_ref_stablehlo(const std::string&   
             continue;
         }
 
-        // Standard SSA assignment: `%dst = <op> ...`
+        // Standard SSA assignment: `%dst = <op> ...` (or `%base:N = stablehlo.while(...)`)
         size_t eq = line.find('=');
         if (eq == std::string::npos || line[0] != '%') {
             return fail("Expected SSA assignment at line " + std::to_string(line_no) + ": " + line);
         }
         std::string dst_name = trim_copy(line.substr(0, eq));
+        std::string rhs = trim_copy(line.substr(eq + 1));
+
+        // Handle `stablehlo.while` header
+        if (rhs.rfind("stablehlo.while", 0) == 0) {
+            if (while_phase != 0) return fail("Nested stablehlo.while not supported in reference interpreter");
+            if (ops_unique.insert("stablehlo.while").second) rep.ops_seen.push_back("stablehlo.while");
+            ++rep.while_count;
+
+            std::string base_nm = dst_name;
+            if (size_t cpos = dst_name.find(':'); cpos != std::string::npos) {
+                base_nm = trim_copy(dst_name.substr(0, cpos));
+            }
+            size_t lp = rhs.find('(');
+            size_t rp = rhs.find(')', lp == std::string::npos ? 0 : lp);
+            if (lp == std::string::npos || rp == std::string::npos) {
+                return fail("Malformed stablehlo.while header at line " + std::to_string(line_no));
+            }
+            auto wb = std::make_shared<RefWhileBody>();
+            std::string assigns_str = trim_copy(rhs.substr(lp + 1, rp - lp - 1));
+            for (const auto& item : split_top_level(assigns_str, ',')) {
+                size_t aeq = item.find('=');
+                if (aeq == std::string::npos) return fail("Malformed while iter_arg `" + item + "`");
+                std::string iter_nm = trim_copy(item.substr(0, aeq));
+                std::string init_nm = trim_copy(item.substr(aeq + 1));
+                int init_r = lookup_reg(init_nm);
+                if (init_r < 0) return fail("While init references undefined SSA `" + init_nm + "`");
+                int iter_r = prog->num_regs++;
+                reg_of[iter_nm] = iter_r;
+                int dst_r = prog->num_regs++;
+                wb->init_regs.push_back(init_r);
+                wb->iter_regs.push_back(iter_r);
+                wb->dst_regs.push_back(dst_r);
+            }
+            RefInst winst;
+            winst.kind       = RefOpKind::While;
+            winst.dst        = wb->dst_regs.empty() ? -1 : wb->dst_regs[0];
+            winst.while_body = wb;
+            cur_insts->push_back(std::move(winst));
+            ++rep.ssa_def_count;
+            active_while      = cur_insts->back().while_body.get();
+            active_while_base = base_nm;
+            if (rhs.find("cond {") != std::string::npos) {
+                while_phase = 2;
+                cur_insts   = &active_while->cond_insts;
+            } else {
+                while_phase = 1;
+                cur_insts   = nullptr;
+            }
+            continue;
+        }
+
         if (reg_of.count(dst_name)) {
             return fail("Duplicate SSA definition `" + dst_name + "` at line " + std::to_string(line_no));
         }
-        std::string rhs = trim_copy(line.substr(eq + 1));
 
         // Extract op name (handles both `stablehlo.foo` and `"stablehlo.foo"`)
         std::string op_name;
@@ -577,7 +734,7 @@ std::shared_ptr<RefStableHloProgram> compile_ref_stablehlo(const std::string&   
             while (p < sub.size()) {
                 if (sub[p] == '%') {
                     size_t e = p + 1;
-                    while (e < sub.size() && (std::isalnum(static_cast<unsigned char>(sub[e])) || sub[e] == '_')) ++e;
+                    while (e < sub.size() && (std::isalnum(static_cast<unsigned char>(sub[e])) || sub[e] == '_' || sub[e] == '#')) ++e;
                     std::string tok = sub.substr(p, e - p);
                     int r = lookup_reg(tok);
                     if (r < 0) return false;
@@ -830,6 +987,9 @@ std::shared_ptr<RefStableHloProgram> compile_ref_stablehlo(const std::string&   
                 {"stablehlo.maximum",     {RefOpKind::Maximum,   2}},
                 {"stablehlo.minimum",     {RefOpKind::Minimum,   2}},
                 {"stablehlo.remainder",   {RefOpKind::Remainder, 2}},
+                {"stablehlo.and",         {RefOpKind::And,       2}},
+                {"stablehlo.or",          {RefOpKind::Or,        2}},
+                {"stablehlo.not",         {RefOpKind::Not,       1}},
             };
             auto oit = kSimpleOps.find(op_name);
             if (oit == kSimpleOps.end()) {
@@ -844,7 +1004,7 @@ std::shared_ptr<RefStableHloProgram> compile_ref_stablehlo(const std::string&   
         int dst_id = prog->num_regs++;
         reg_of[dst_name] = dst_id;
         inst.dst = dst_id;
-        prog->insts.push_back(std::move(inst));
+        cur_insts->push_back(std::move(inst));
         ++rep.ssa_def_count;
     }
 
@@ -866,25 +1026,38 @@ StableHloValidationReport validate_stablehlo_mlir(const std::string& mlir) {
 // ============================================================================
 // Reference StableHLO Bytecode Executor (High-Speed CPU Simulation of TPU HBM)
 // ============================================================================
-bool execute_ref_stablehlo(const RefStableHloProgram&           prog,
-                           const std::vector<const RefTensor*>& inputs,
-                           std::vector<RefTensor>&              outputs,
-                           std::string*                         out_error) {
-    if (inputs.size() != prog.arg_dims.size()) {
-        if (out_error) *out_error = "Argument count mismatch: got " + std::to_string(inputs.size()) +
-                                    ", expected " + std::to_string(prog.arg_dims.size());
-        return false;
-    }
-    std::vector<RefTensor> regs(static_cast<size_t>(prog.num_regs));
-    for (size_t i = 0; i < inputs.size(); ++i) {
-        if (!inputs[i]) {
-            if (out_error) *out_error = "Null input tensor at index " + std::to_string(i);
-            return false;
-        }
-        regs[i] = *inputs[i];
-    }
+namespace {
 
-    for (const auto& inst : prog.insts) {
+bool exec_ref_insts(const std::vector<RefInst>& insts,
+                    std::vector<RefTensor>&     regs,
+                    std::string*                out_error) {
+    for (const auto& inst : insts) {
+        if (inst.kind == RefOpKind::While) {
+            const auto& wb = *inst.while_body;
+            const size_t n_vars = wb.iter_regs.size();
+            for (size_t k = 0; k < n_vars; ++k) {
+                regs[static_cast<size_t>(wb.iter_regs[k])] = regs[static_cast<size_t>(wb.init_regs[k])];
+            }
+            constexpr int kMaxWhileIters = 100000;
+            for (int iter = 0; iter < kMaxWhileIters; ++iter) {
+                if (!exec_ref_insts(wb.cond_insts, regs, out_error)) return false;
+                if (wb.cond_ret_reg < 0 || read_as_i32(regs[static_cast<size_t>(wb.cond_ret_reg)], 0) == 0) {
+                    break;
+                }
+                if (!exec_ref_insts(wb.body_insts, regs, out_error)) return false;
+                std::vector<RefTensor> next_vals(n_vars);
+                for (size_t k = 0; k < n_vars; ++k) {
+                    next_vals[k] = regs[static_cast<size_t>(wb.body_ret_regs[k])];
+                }
+                for (size_t k = 0; k < n_vars; ++k) {
+                    regs[static_cast<size_t>(wb.iter_regs[k])] = std::move(next_vals[k]);
+                }
+            }
+            for (size_t k = 0; k < n_vars; ++k) {
+                regs[static_cast<size_t>(wb.dst_regs[k])] = std::move(regs[static_cast<size_t>(wb.iter_regs[k])]);
+            }
+            continue;
+        }
         RefTensor& dst = regs[static_cast<size_t>(inst.dst)];
         switch (inst.kind) {
             case RefOpKind::Constant: {
@@ -1123,6 +1296,19 @@ bool execute_ref_stablehlo(const RefStableHloProgram&           prog,
                                     op.bytes.data() + static_cast<size_t>(row * D) * eb,
                                     static_cast<size_t>(D) * eb);
                     }
+                } else if (op.dims.size() == 2 && inst.dims2.size() == 1 && inst.dims2[0] == 1) {
+                    // Column gather: op [D, V], idx [L, 1] -> dst [D, L]
+                    const int64_t D = op.dims[0];
+                    const int64_t V = op.dims[1];
+                    const size_t n_idx = idx.numel();
+                    for (size_t i = 0; i < n_idx; ++i) {
+                        int64_t col = std::clamp<int64_t>(read_as_i32(idx, i), 0, std::max<int64_t>(0, V - 1));
+                        for (int64_t d = 0; d < D; ++d) {
+                            std::memcpy(dst.bytes.data() + (static_cast<size_t>(d) * n_idx + i) * eb,
+                                        op.bytes.data() + static_cast<size_t>(d * V + col) * eb,
+                                        eb);
+                        }
+                    }
                 } else {
                     if (out_error) *out_error = "Unsupported gather layout in reference executor";
                     return false;
@@ -1211,41 +1397,62 @@ bool execute_ref_stablehlo(const RefStableHloProgram&           prog,
                     const int64_t M   = a.dims[l_c == 2 ? 1 : 2];
                     const int64_t K   = a.dims[l_c];
                     const int64_t N   = b.dims[r_c == 2 ? 1 : 2];
-                    const float* ap = reinterpret_cast<const float*>(a.bytes.data());
-                    const float* bp = reinterpret_cast<const float*>(b.bytes.data());
-                    float*       dp = reinterpret_cast<float*>(dst.bytes.data());
-                    for (int64_t bi = 0; bi < B; ++bi) {
-                        const float* ab = ap + bi * M * K;
-                        const float* bb = bp + bi * N * K;
-                        float*       db = dp + bi * M * N;
-                        if (l_c == 2 && r_c == 2) {
-                            for (int64_t m = 0; m < M; ++m) {
-                                for (int64_t n = 0; n < N; ++n) {
-                                    float acc = 0.0f;
-                                    for (int64_t k = 0; k < K; ++k) acc += ab[m * K + k] * bb[n * K + k];
-                                    db[m * N + n] = acc;
-                                }
-                            }
-                        } else if (l_c == 2 && r_c == 1) {
-                            for (int64_t m = 0; m < M; ++m) {
-                                for (int64_t k = 0; k < K; ++k) {
-                                    const float av = ab[m * K + k];
-                                    for (int64_t n = 0; n < N; ++n) db[m * N + n] += av * bb[k * N + n];
-                                }
-                            }
-                        } else if (l_c == 1 && r_c == 1) {
-                            for (int64_t k = 0; k < K; ++k) {
+                    if (a.dtype == PJRT_Buffer_Type_F32 && b.dtype == PJRT_Buffer_Type_F32 &&
+                        dst.dtype == PJRT_Buffer_Type_F32) {
+                        const float* ap = reinterpret_cast<const float*>(a.bytes.data());
+                        const float* bp = reinterpret_cast<const float*>(b.bytes.data());
+                        float*       dp = reinterpret_cast<float*>(dst.bytes.data());
+                        for (int64_t bi = 0; bi < B; ++bi) {
+                            const float* ab = ap + bi * M * K;
+                            const float* bb = bp + bi * N * K;
+                            float*       db = dp + bi * M * N;
+                            if (l_c == 2 && r_c == 2) {
                                 for (int64_t m = 0; m < M; ++m) {
-                                    const float av = ab[k * M + m];
-                                    for (int64_t n = 0; n < N; ++n) db[m * N + n] += av * bb[k * N + n];
+                                    for (int64_t n = 0; n < N; ++n) {
+                                        float acc = 0.0f;
+                                        for (int64_t k = 0; k < K; ++k) acc += ab[m * K + k] * bb[n * K + k];
+                                        db[m * N + n] = acc;
+                                    }
+                                }
+                            } else if (l_c == 2 && r_c == 1) {
+                                for (int64_t m = 0; m < M; ++m) {
+                                    for (int64_t k = 0; k < K; ++k) {
+                                        const float av = ab[m * K + k];
+                                        for (int64_t n = 0; n < N; ++n) db[m * N + n] += av * bb[k * N + n];
+                                    }
+                                }
+                            } else if (l_c == 1 && r_c == 1) {
+                                for (int64_t k = 0; k < K; ++k) {
+                                    for (int64_t m = 0; m < M; ++m) {
+                                        const float av = ab[k * M + m];
+                                        for (int64_t n = 0; n < N; ++n) db[m * N + n] += av * bb[k * N + n];
+                                    }
+                                }
+                            } else {
+                                for (int64_t m = 0; m < M; ++m) {
+                                    for (int64_t n = 0; n < N; ++n) {
+                                        float acc = 0.0f;
+                                        for (int64_t k = 0; k < K; ++k) acc += ab[k * M + m] * bb[n * K + k];
+                                        db[m * N + n] = acc;
+                                    }
                                 }
                             }
-                        } else {
+                        }
+                    } else {
+                        // Mixed BF16/F32 batched dot_general (simulates TPU MXU BF16xBF16->F32 attention)
+                        for (int64_t bi = 0; bi < B; ++bi) {
+                            const size_t a_off = static_cast<size_t>(bi * M * K);
+                            const size_t b_off = static_cast<size_t>(bi * N * K);
+                            const size_t d_off = static_cast<size_t>(bi * M * N);
                             for (int64_t m = 0; m < M; ++m) {
                                 for (int64_t n = 0; n < N; ++n) {
                                     float acc = 0.0f;
-                                    for (int64_t k = 0; k < K; ++k) acc += ab[k * M + m] * bb[n * K + k];
-                                    db[m * N + n] = acc;
+                                    for (int64_t k = 0; k < K; ++k) {
+                                        size_t ai = a_off + static_cast<size_t>((l_c == 2) ? (m * K + k) : (k * M + m));
+                                        size_t bi_idx = b_off + static_cast<size_t>((r_c == 2) ? (n * K + k) : (k * N + n));
+                                        acc += read_as_f32(a, ai) * read_as_f32(b, bi_idx);
+                                    }
+                                    write_from_f32(dst, d_off + static_cast<size_t>(m * N + n), acc);
                                 }
                             }
                         }
@@ -1538,8 +1745,59 @@ bool execute_ref_stablehlo(const RefStableHloProgram&           prog,
                 }
                 break;
             }
+            case RefOpKind::And:
+            case RefOpKind::Or: {
+                const RefTensor& a = regs[static_cast<size_t>(inst.srcs[0])];
+                const RefTensor& b = regs[static_cast<size_t>(inst.srcs[1])];
+                dst = make_tensor(inst.out_dtype, inst.out_dims);
+                const size_t n = dst.numel();
+                for (size_t i = 0; i < n; ++i) {
+                    int32_t av = read_as_i32(a, i), bv = read_as_i32(b, i);
+                    int32_t rv = (inst.kind == RefOpKind::And)
+                                     ? ((dst.dtype == PJRT_Buffer_Type_PRED) ? ((av != 0 && bv != 0) ? 1 : 0) : (av & bv))
+                                     : ((dst.dtype == PJRT_Buffer_Type_PRED) ? ((av != 0 || bv != 0) ? 1 : 0) : (av | bv));
+                    write_from_i32(dst, i, rv);
+                }
+                break;
+            }
+            case RefOpKind::Not: {
+                const RefTensor& a = regs[static_cast<size_t>(inst.srcs[0])];
+                dst = make_tensor(inst.out_dtype, inst.out_dims);
+                const size_t n = dst.numel();
+                for (size_t i = 0; i < n; ++i) {
+                    int32_t av = read_as_i32(a, i);
+                    write_from_i32(dst, i, (dst.dtype == PJRT_Buffer_Type_PRED) ? (av == 0 ? 1 : 0) : (~av));
+                }
+                break;
+            }
+            case RefOpKind::While:
+                break;
         }
     }
+    return true;
+}
+
+} // namespace
+
+bool execute_ref_stablehlo(const RefStableHloProgram&           prog,
+                           const std::vector<const RefTensor*>& inputs,
+                           std::vector<RefTensor>&              outputs,
+                           std::string*                         out_error) {
+    if (inputs.size() != prog.arg_dims.size()) {
+        if (out_error) *out_error = "Argument count mismatch: got " + std::to_string(inputs.size()) +
+                                    ", expected " + std::to_string(prog.arg_dims.size());
+        return false;
+    }
+    std::vector<RefTensor> regs(static_cast<size_t>(prog.num_regs));
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        if (!inputs[i]) {
+            if (out_error) *out_error = "Null input tensor at index " + std::to_string(i);
+            return false;
+        }
+        regs[i] = *inputs[i];
+    }
+
+    if (!exec_ref_insts(prog.insts, regs, out_error)) return false;
 
     outputs.clear();
     outputs.reserve(prog.return_regs.size());
@@ -1846,26 +2104,41 @@ struct SlotVal {
 struct WeightMeta {
     std::string          canonical_name;
     std::vector<int64_t> logical_dims;
-    int                  rows       = 1;
-    int                  cols       = 1;
-    PJRT_Buffer_Type     pjrt_dtype = PJRT_Buffer_Type_F32;
+    int                  rows          = 1;
+    int                  cols          = 1;
+    int                  q_group_size  = 0;
+    bool                 q8_transposed = false;
+    PJRT_Buffer_Type     pjrt_dtype    = PJRT_Buffer_Type_F32;
 };
 
 struct CacheMeta {
     ResolvedCacheSpec spec;
+    PJRT_Buffer_Type  pjrt_dtype = PJRT_Buffer_Type_F32;
 };
 
 // Low-level StableHLO MLIR instruction builder
 class MlirBuilder {
 public:
     std::vector<std::pair<std::string, SsaVal>> args;
+    std::vector<int>                            arg_alias_output; // -1 = none, >=0 => {tf.aliasing_output = N : i32}
     std::ostringstream                          body;
+    std::string                                 indent = "    ";
 
-    SsaVal add_arg(const std::vector<int64_t>& dims, PJRT_Buffer_Type dt) {
+    SsaVal add_arg(const std::vector<int64_t>& dims, PJRT_Buffer_Type dt, int alias_out = -1) {
         std::string nm = "%arg" + std::to_string(args.size());
         SsaVal v{nm, dims, dt};
         args.push_back({nm, v});
+        arg_alias_output.push_back(alias_out);
         return v;
+    }
+
+    void set_arg_alias_by_name(const std::string& arg_name, int alias_out) {
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (args[i].first == arg_name) {
+                arg_alias_output[i] = alias_out;
+                return;
+            }
+        }
     }
 
     std::string next_ssa() {
@@ -1874,14 +2147,14 @@ public:
 
     SsaVal const_f32(float val, const std::vector<int64_t>& dims = {}) {
         SsaVal r{next_ssa(), dims, PJRT_Buffer_Type_F32};
-        body << "    " << r.name << " = stablehlo.constant dense<" << tpu::fmt_f32_mlir(val)
+        body << indent << r.name << " = stablehlo.constant dense<" << tpu::fmt_f32_mlir(val)
              << "> : " << r.type_str() << "\n";
         return r;
     }
 
     SsaVal const_f32_vec(const std::vector<float>& vals) {
         SsaVal r{next_ssa(), {static_cast<int64_t>(vals.size())}, PJRT_Buffer_Type_F32};
-        body << "    " << r.name << " = stablehlo.constant dense<[";
+        body << indent << r.name << " = stablehlo.constant dense<[";
         for (size_t i = 0; i < vals.size(); ++i) {
             if (i > 0) body << ", ";
             body << tpu::fmt_f32_mlir(vals[i]);
@@ -1892,7 +2165,14 @@ public:
 
     SsaVal const_i32(int32_t val, const std::vector<int64_t>& dims = {}) {
         SsaVal r{next_ssa(), dims, PJRT_Buffer_Type_S32};
-        body << "    " << r.name << " = stablehlo.constant dense<" << val
+        body << indent << r.name << " = stablehlo.constant dense<" << val
+             << "> : " << r.type_str() << "\n";
+        return r;
+    }
+
+    SsaVal const_i1(bool val, const std::vector<int64_t>& dims = {}) {
+        SsaVal r{next_ssa(), dims, PJRT_Buffer_Type_PRED};
+        body << indent << r.name << " = stablehlo.constant dense<" << (val ? "true" : "false")
              << "> : " << r.type_str() << "\n";
         return r;
     }
@@ -2025,6 +2305,19 @@ public:
              << ") { dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], "
                 "start_index_map = [0], index_vector_dim = 1>, slice_sizes = array<i64: 1, " << D
              << ">, indices_are_sorted = false } : (" << table2d.type_str() << ", " << idx2d.type_str()
+             << ") -> " << r.type_str() << "\n";
+        return r;
+    }
+
+    SsaVal gather_cols(const SsaVal& table2d, const SsaVal& indices1d) {
+        const int64_t D = table2d.dims[0];
+        const int64_t L = indices1d.dims[0];
+        SsaVal idx2d = reshape(indices1d, {L, 1});
+        SsaVal r{next_ssa(), {D, L}, table2d.dtype};
+        body << "    " << r.name << " = \"stablehlo.gather\"(" << table2d.name << ", " << idx2d.name
+             << ") { dimension_numbers = #stablehlo.gather<offset_dims = [0], collapsed_slice_dims = [1], "
+                "start_index_map = [1], index_vector_dim = 1>, slice_sizes = array<i64: " << D
+             << ", 1>, indices_are_sorted = false } : (" << table2d.type_str() << ", " << idx2d.type_str()
              << ") -> " << r.type_str() << "\n";
         return r;
     }
@@ -2174,6 +2467,9 @@ public:
         for (size_t i = 0; i < args.size(); ++i) {
             if (i > 0) out << ", ";
             out << args[i].first << ": " << args[i].second.type_str();
+            if (i < arg_alias_output.size() && arg_alias_output[i] >= 0) {
+                out << " {tf.aliasing_output = " << arg_alias_output[i] << " : i32}";
+            }
         }
         out << ") -> ";
         if (returns.size() == 1) {
@@ -2220,19 +2516,26 @@ public:
     const ModelConfig&                           cfg;
     const std::unordered_map<std::string, WeightMeta>& weight_meta;
     const std::unordered_map<std::string, CacheMeta>&  cache_meta;
-    int                                          seq_len         = 1;
-    bool                                         is_token_mode   = true;
-    bool                                         greedy_argmax   = false;
-    bool                                         return_all_rows = false;
-    bool                                         record_train    = false;
+    int                                          seq_len                = 1;
+    bool                                         is_token_mode          = true;
+    bool                                         greedy_argmax          = false;
+    bool                                         return_all_rows        = false;
+    bool                                         record_train           = false;
+    bool                                         prefer_bf16_attn       = false;
+    bool                                         concat_parallel_weights = false;
+    bool                                         use_dynamic_last_idx   = false;
 
     SsaVal                                       arg_input;
     SsaVal                                       arg_npast;
+    SsaVal                                       arg_last_idx;
     SsaVal                                       eff_npast;
     std::vector<std::string>                     weight_arg_names;
+    std::vector<std::pair<std::string, bool>>    weight_arg_refs; // (canonical_name, is_scale)
     std::unordered_map<std::string, SsaVal>      weight_ssa;
+    std::unordered_map<std::string, SsaVal>      weight_scale_ssa;
     std::vector<std::pair<std::string, int>>     cache_slot_order;
-    std::unordered_map<std::string, SsaVal>      cache_ssa; // key: name + "#" + layer
+    std::unordered_map<std::string, SsaVal>      cache_ssa;     // key: name + "#" + layer (mutated during ops)
+    std::unordered_map<std::string, std::string> cache_arg_name; // original %arg name for tf.aliasing_output
     std::unordered_map<std::string, SlotVal>     slots;
 
     // Training records (when record_train == true)
@@ -2246,10 +2549,13 @@ public:
                             const ModelConfig& mcfg,
                             const std::unordered_map<std::string, WeightMeta>& wm,
                             const std::unordered_map<std::string, CacheMeta>&  cm,
-                            int L, bool tok_mode, bool greedy, bool all_rows, bool rec_train = false)
+                            int L, bool tok_mode, bool greedy, bool all_rows, bool rec_train = false,
+                            bool bf16_attn = false, bool concat_par_w = false, bool dyn_last_idx = false)
         : compiled(c), cfg(mcfg), weight_meta(wm), cache_meta(cm),
           seq_len(L), is_token_mode(tok_mode), greedy_argmax(greedy),
-          return_all_rows(all_rows), record_train(rec_train) {}
+          return_all_rows(all_rows), record_train(rec_train),
+          prefer_bf16_attn(bf16_attn), concat_parallel_weights(concat_par_w),
+          use_dynamic_last_idx(dyn_last_idx) {}
 
     const WeightMeta* find_wmeta(const std::string& wname) const {
         auto it = weight_meta.find(wname);
@@ -2257,6 +2563,10 @@ public:
         if (wname == "output.weight") {
             auto e = weight_meta.find("token_embd.weight");
             if (e != weight_meta.end()) return &e->second;
+        }
+        if (wname == "lm_head.weight") {
+            if (auto e = weight_meta.find("model.embed_tokens.weight"); e != weight_meta.end()) return &e->second;
+            if (auto e = weight_meta.find("token_embd.weight"); e != weight_meta.end()) return &e->second;
         }
         return nullptr;
     }
@@ -2266,18 +2576,66 @@ public:
         if (!wm) return SsaVal{};
         auto it = weight_ssa.find(wm->canonical_name);
         if (it != weight_ssa.end()) return it->second;
+        const bool is_q8_t = (wm->pjrt_dtype == PJRT_Buffer_Type_S8 && wm->q8_transposed);
         std::vector<int64_t> buf_dims = (wm->logical_dims.size() == 1)
                                             ? std::vector<int64_t>{wm->cols}
-                                            : std::vector<int64_t>{wm->rows, wm->cols};
+                                            : (is_q8_t ? std::vector<int64_t>{wm->cols, wm->rows}
+                                                       : std::vector<int64_t>{wm->rows, wm->cols});
         SsaVal v = mb.add_arg(buf_dims, wm->pjrt_dtype);
         weight_ssa[wm->canonical_name] = v;
         weight_arg_names.push_back(wm->canonical_name);
+        weight_arg_refs.push_back({wm->canonical_name, false});
+        if (wm->pjrt_dtype == PJRT_Buffer_Type_S8 && wm->q_group_size > 0 && (wm->cols % wm->q_group_size) == 0) {
+            std::vector<int64_t> sc_dims = is_q8_t
+                                               ? std::vector<int64_t>{wm->cols / wm->q_group_size, wm->rows}
+                                               : std::vector<int64_t>{wm->rows, wm->cols / wm->q_group_size};
+            SsaVal sv = mb.add_arg(sc_dims, PJRT_Buffer_Type_BF16);
+            weight_scale_ssa[wm->canonical_name] = sv;
+            weight_arg_refs.push_back({wm->canonical_name, true});
+        }
         return v;
     }
 
-    SsaVal get_weight_f32(const std::string& wname) {
+    SsaVal dequant_q8_to_bf16(const SsaVal& wq, const SsaVal& ws, int64_t gsz, bool transposed = false) {
+        if (transposed) {
+            // TPU 8x128 tile-optimal layout: wq [K, O] -> [G, gsz, O], ws [G, O] -> [G, gsz, O]
+            // Minor dim O (multiple of 128) and second-to-minor dim 32 (multiple of 8) => ZERO tile padding!
+            const int64_t K = wq.dims[0];
+            const int64_t O = wq.dims[1];
+            const int64_t G = K / gsz;
+            SsaVal wq3 = mb.reshape(wq, {G, gsz, O});
+            SsaVal wbf = mb.convert(wq3, PJRT_Buffer_Type_BF16);
+            SsaVal ws3 = mb.broadcast_in_dim(ws, {G, gsz, O}, {0, 2});
+            SsaVal wd3 = mb.binary("stablehlo.multiply", wbf, ws3);
+            return mb.reshape(wd3, {K, O});
+        }
+        const int64_t O = wq.dims[0];
+        const int64_t K = wq.dims[1];
+        const int64_t G = K / gsz;
+        SsaVal wq3 = mb.reshape(wq, {O, G, gsz});
+        SsaVal wbf = mb.convert(wq3, PJRT_Buffer_Type_BF16);
+        SsaVal ws3 = mb.broadcast_in_dim(ws, {O, G, gsz}, {0, 1});
+        SsaVal wd3 = mb.binary("stablehlo.multiply", wbf, ws3);
+        return mb.reshape(wd3, {O, K});
+    }
+
+    SsaVal get_weight_for_matmul(const std::string& wname, bool* out_transposed = nullptr) {
+        if (out_transposed) *out_transposed = false;
+        const WeightMeta* wm = find_wmeta(wname);
         SsaVal w = get_weight_ssa(wname);
+        if (w.name.empty() || !wm) return w;
+        if (w.dtype == PJRT_Buffer_Type_S8 && wm->q_group_size > 0) {
+            if (out_transposed) *out_transposed = wm->q8_transposed;
+            return dequant_q8_to_bf16(w, weight_scale_ssa.at(wm->canonical_name), wm->q_group_size, wm->q8_transposed);
+        }
+        return w;
+    }
+
+    SsaVal get_weight_f32(const std::string& wname) {
+        bool w_t = false;
+        SsaVal w = get_weight_for_matmul(wname, &w_t);
         if (w.name.empty()) return w;
+        if (w_t && w.dims.size() == 2) w = mb.transpose(w, {1, 0});
         return mb.convert(w, PJRT_Buffer_Type_F32);
     }
 
@@ -2289,23 +2647,15 @@ public:
         std::string k = cache_key(cname, layer);
         auto it = cache_ssa.find(k);
         if (it != cache_ssa.end()) return it->second;
-        const auto& spec = cache_meta.at(cname).spec;
-        SsaVal v = mb.add_arg({spec.length, spec.feature_dim}, PJRT_Buffer_Type_F32);
-        cache_ssa[k] = v;
+        const auto& cm = cache_meta.at(cname);
+        SsaVal v = mb.add_arg({cm.spec.length, cm.spec.feature_dim}, cm.pjrt_dtype);
+        cache_ssa[k]      = v;
+        cache_arg_name[k] = v.name;
         cache_slot_order.push_back({cname, layer});
         return v;
     }
 
-    void predeclare_inputs(int in_dim) {
-        if (is_token_mode) {
-            arg_input = mb.add_arg({seq_len}, PJRT_Buffer_Type_S32);
-        } else {
-            arg_input = mb.add_arg({seq_len, in_dim}, PJRT_Buffer_Type_F32);
-            slots["inputs"] = SlotVal{arg_input, "", 0};
-        }
-        arg_npast = mb.add_arg({}, PJRT_Buffer_Type_S32);
-        eff_npast = arg_npast;
-
+    void predeclare_weights_and_caches() {
         // Pass 1: Pre-register ALL weights in deterministic IR encounter order
         for (const auto& op : compiled.ir.ops) {
             if (op.op == OpType::CACHE_APPEND || op.op == OpType::CACHE_RING || op.op == OpType::CACHE_SET) {
@@ -2343,16 +2693,38 @@ public:
         }
     }
 
+    void predeclare_inputs(int in_dim) {
+        if (is_token_mode) {
+            arg_input = mb.add_arg({seq_len}, PJRT_Buffer_Type_S32);
+        } else {
+            arg_input = mb.add_arg({seq_len, in_dim}, PJRT_Buffer_Type_F32);
+            slots["inputs"] = SlotVal{arg_input, "", 0};
+        }
+        if (use_dynamic_last_idx) {
+            // Packed [n_past, last_idx] into a single 8-byte tensor<2xi32> H2D upload!
+            SsaVal meta = mb.add_arg({2}, PJRT_Buffer_Type_S32);
+            arg_npast    = mb.reshape(mb.slice(meta, {0}, {1}), {});
+            arg_last_idx = mb.reshape(mb.slice(meta, {1}, {2}), {});
+        } else {
+            arg_npast = mb.add_arg({}, PJRT_Buffer_Type_S32);
+        }
+        eff_npast = arg_npast;
+        predeclare_weights_and_caches();
+    }
+
     SsaVal emit_linear_core(const SsaVal& x, const std::string& wname, const std::string& bname) {
-        SsaVal w = get_weight_ssa(wname);
+        bool w_t = false;
+        SsaVal w = get_weight_for_matmul(wname, &w_t);
+        const int64_t out_d = w_t ? w.dims[1] : w.dims[0];
+        const int64_t r_cd  = w_t ? 0 : 1;
         SsaVal y;
         if (w.dtype == PJRT_Buffer_Type_BF16) {
-            // Native TPU MXU BF16xBF16 -> F32 accumulation!
+            // Native TPU MXU BF16xBF16 -> F32 accumulation (with zero-padding transposed Q8_0 S8->BF16 dequant!)
             SsaVal x_bf16 = mb.convert(x, PJRT_Buffer_Type_BF16);
-            y = mb.dot_general(x_bf16, w, {}, {}, {1}, {1}, {x.dims[0], w.dims[0]}, PJRT_Buffer_Type_F32);
+            y = mb.dot_general(x_bf16, w, {}, {}, {1}, {r_cd}, {x.dims[0], out_d}, PJRT_Buffer_Type_F32);
         } else {
             SsaVal wf = mb.convert(w, PJRT_Buffer_Type_F32);
-            y = mb.dot_general(x, wf, {}, {}, {1}, {1}, {x.dims[0], wf.dims[0]}, PJRT_Buffer_Type_F32);
+            y = mb.dot_general(x, wf, {}, {}, {1}, {r_cd}, {x.dims[0], out_d}, PJRT_Buffer_Type_F32);
         }
         if (!bname.empty() && find_wmeta(bname)) {
             SsaVal b = get_weight_f32(bname);
@@ -2434,12 +2806,27 @@ public:
 
     // ---- All 64 OpType handlers (compatible with llmoo::dispatch_op) ----
     void op_EMBEDDING(const OpNode& node, EmitCtx&) {
+        const WeightMeta* wm = find_wmeta(node.weight);
         SsaVal w = get_weight_ssa(node.weight);
-        const int64_t V = w.dims[0];
+        const bool is_q8_t = (w.dtype == PJRT_Buffer_Type_S8 && wm && wm->q_group_size > 0 && wm->q8_transposed);
+        const int64_t V = is_q8_t ? w.dims[1] : w.dims[0];
         SsaVal clamped = mb.clamp(mb.const_i32(0, arg_input.dims), arg_input,
                                   mb.const_i32(static_cast<int32_t>(std::max<int64_t>(0, V - 1)), arg_input.dims));
-        SsaVal g = mb.gather_rows(w, clamped);
-        g = mb.convert(g, PJRT_Buffer_Type_F32);
+        SsaVal g;
+        if (is_q8_t) {
+            // Gather ONLY the L active token columns from transposed [D, V] S8 + [G, V] BF16, then dequantize!
+            SsaVal gq = mb.gather_cols(w, clamped);                                        // [D, L] S8
+            SsaVal gs = mb.gather_cols(weight_scale_ssa.at(wm->canonical_name), clamped);  // [G, L] BF16
+            SsaVal gd = dequant_q8_to_bf16(gq, gs, wm->q_group_size, /*transposed=*/true); // [D, L] BF16
+            g = mb.convert(mb.transpose(gd, {1, 0}), PJRT_Buffer_Type_F32);                // [L, D] F32
+        } else if (w.dtype == PJRT_Buffer_Type_S8 && wm && wm->q_group_size > 0) {
+            // Gather ONLY the L active token rows in S8 + BF16 block scales, then dequantize just L rows!
+            SsaVal gq = mb.gather_rows(w, clamped);
+            SsaVal gs = mb.gather_rows(weight_scale_ssa.at(wm->canonical_name), clamped);
+            g = mb.convert(dequant_q8_to_bf16(gq, gs, wm->q_group_size, false), PJRT_Buffer_Type_F32);
+        } else {
+            g = mb.convert(mb.gather_rows(w, clamped), PJRT_Buffer_Type_F32);
+        }
         slots[node.out] = SlotVal{g, "", 0};
     }
 
@@ -2489,7 +2876,8 @@ public:
                          : ((node.attr.head_dim > 0) ? node.attr.head_dim : cfg.get_int("head_dim", 64));
         const int64_t nh = std::max<int64_t>(1, C / std::max<int64_t>(1, hd));
         const int64_t rope_dims = std::max<int64_t>(2, static_cast<int64_t>(std::lround(static_cast<double>(hd) * node.attr.rope_rotary)));
-        const float rbase = (sh && sh->rope_base > 0.0f) ? sh->rope_base : cfg.get_float("rope_base", 10000.0f);
+        const float rbase = (node.attr.rope_base > 0.0f) ? node.attr.rope_base
+                          : ((sh && sh->rope_base > 0.0f) ? sh->rope_base : cfg.get_float("rope_base", 10000.0f));
 
         SsaVal x3 = mb.reshape(x, {R, nh, hd});
         SsaVal x_rot = (rope_dims < hd) ? mb.slice(x3, {0, 0, 0}, {R, nh, rope_dims}) : x3;
@@ -2601,6 +2989,7 @@ public:
         SsaVal cur_cache = get_cache_ssa(node.weight, l);
         const int64_t L = src.dims[0], D = src.dims[1], C = spec.length;
         SsaVal upd = (L > C) ? mb.slice(src, {L - C, 0}, {L, D}) : src;
+        upd = mb.convert(upd, cur_cache.dtype);
         SsaVal c0  = mb.const_i32(0);
         SsaVal nxt = mb.dynamic_update_slice(cur_cache, upd, {arg_npast, c0});
         cache_ssa[k] = nxt;
@@ -2625,8 +3014,9 @@ public:
         SsaVal cC  = mb.const_i32(static_cast<int32_t>(C));
 
         if (L <= 16) {
+            SsaVal src_c = mb.convert(src, cur.dtype);
             for (int64_t t = 0; t < L; ++t) {
-                SsaVal row = mb.slice(src, {t, 0}, {t + 1, D});
+                SsaVal row = mb.slice(src_c, {t, 0}, {t + 1, D});
                 SsaVal pos = mb.binary("stablehlo.add", arg_npast, mb.const_i32(static_cast<int32_t>(t)));
                 SsaVal idx = mb.binary("stablehlo.remainder", pos, cC);
                 cur = mb.dynamic_update_slice(cur, row, {idx, c0});
@@ -2635,6 +3025,7 @@ public:
             // Vectorized O(1)-op Ring overwrite for large prefill L
             const int64_t K = std::min(L, C);
             SsaVal src_tail = (L > C) ? mb.slice(src, {L - C, 0}, {L, D}) : src;
+            src_tail = mb.convert(src_tail, cur.dtype);
             SsaVal start_p  = mb.binary("stablehlo.add", arg_npast, mb.const_i32(static_cast<int32_t>(L - K)));
             SsaVal slots_i  = mb.iota({C}, 0, PJRT_Buffer_Type_S32);
             SsaVal diff     = mb.binary("stablehlo.subtract", slots_i, mb.broadcast_in_dim(start_p, {C}, {}));
@@ -2667,11 +3058,12 @@ public:
         const int64_t rows = std::min<int64_t>(src.dims[0], spec.length);
         const int64_t D    = src.dims[1];
         SsaVal upd = (rows < src.dims[0]) ? mb.slice(src, {0, 0}, {rows, D}) : src;
+        upd = mb.convert(upd, cur.dtype);
         SsaVal c0  = mb.const_i32(0);
         SsaVal nxt = mb.dynamic_update_slice(cur, upd, {c0, c0});
         cache_ssa[k] = nxt;
         SsaVal view = (rows < spec.length) ? mb.slice(nxt, {0, 0}, {rows, D}) : nxt;
-        slots[node.out] = SlotVal{view, "", 0};
+        slots[node.out] = SlotVal{mb.convert(view, PJRT_Buffer_Type_F32), "", 0};
     }
 
     void emit_attention_common(const OpNode& node, EmitCtx& c, bool causal) {
@@ -2693,29 +3085,62 @@ public:
                           : ((node.attr.scale > 0.0f) ? node.attr.scale : (1.0f / std::sqrt(static_cast<float>(hd))));
         const int64_t Lq = q.dims[0], Lk = k.dims[0];
         const int64_t grp = std::max<int64_t>(1, nh / nkv);
+        const bool bf16_mxu = !record_train && (prefer_bf16_attn || k.dtype == PJRT_Buffer_Type_BF16);
 
+        // Zero-replication GQA: keep K/V as [nkv, Lk, hd] and group Q as [nkv, grp*Lq, hd]!
+        // Eliminates grp-x (e.g. 6x on Qwen2.5-1.5B) KV HBM bandwidth replication & boosts MXU M tile!
         SsaVal qh = mb.transpose(mb.reshape(q, {Lq, nh, hd}),  {1, 0, 2}); // [nh, Lq, hd]
         SsaVal kh = mb.transpose(mb.reshape(k, {Lk, nkv, hd}), {1, 0, 2}); // [nkv, Lk, hd]
         SsaVal vh = mb.transpose(mb.reshape(v, {Lk, nkv, hd}), {1, 0, 2}); // [nkv, Lk, hd]
-        if (grp > 1) {
-            kh = mb.reshape(mb.broadcast_in_dim(mb.reshape(kh, {nkv, 1, Lk, hd}), {nkv, grp, Lk, hd}, {0, 1, 2, 3}), {nh, Lk, hd});
-            vh = mb.reshape(mb.broadcast_in_dim(mb.reshape(vh, {nkv, 1, Lk, hd}), {nkv, grp, Lk, hd}, {0, 1, 2, 3}), {nh, Lk, hd});
+
+        SsaVal qh_g = (grp > 1) ? mb.reshape(qh, {nkv, grp * Lq, hd}) : qh;
+        SsaVal scores_g;
+        if (bf16_mxu) {
+            SsaVal q_bf = mb.convert(qh_g, PJRT_Buffer_Type_BF16);
+            SsaVal k_bf = mb.convert(kh, PJRT_Buffer_Type_BF16);
+            scores_g = mb.dot_general(q_bf, k_bf, {0}, {0}, {2}, {2}, {nkv, grp * Lq, Lk}, PJRT_Buffer_Type_F32);
+        } else {
+            SsaVal q_f = mb.convert(qh_g, PJRT_Buffer_Type_F32);
+            SsaVal k_f = mb.convert(kh, PJRT_Buffer_Type_F32);
+            scores_g = mb.dot_general(q_f, k_f, {0}, {0}, {2}, {2}, {nkv, grp * Lq, Lk}, PJRT_Buffer_Type_F32);
         }
-        SsaVal scores = mb.dot_general(qh, kh, {0}, {0}, {2}, {2}, {nh, Lq, Lk});
+        SsaVal scores = (grp > 1) ? mb.reshape(scores_g, {nh, Lq, Lk}) : scores_g;
         scores = mb.binary("stablehlo.multiply", scores, mb.const_f32(sc, {nh, Lq, Lk}));
 
         if (causal) {
-            // Causal mask: k_pos[j] <= eff_npast + q_t
             SsaVal q_pos = mb.binary("stablehlo.add", mb.iota({Lq}, 0, PJRT_Buffer_Type_S32),
                                      mb.broadcast_in_dim(eff_npast, {Lq}, {}));
             SsaVal k_pos = mb.iota({Lk}, 0, PJRT_Buffer_Type_S32);
-            SsaVal qp2   = mb.broadcast_in_dim(q_pos, {Lq, Lk}, {0});
-            SsaVal kp2   = mb.broadcast_in_dim(k_pos, {Lq, Lk}, {1});
-            SsaVal mask2 = mb.compare("LE", kp2, qp2, "SIGNED");
+            SsaVal mask2;
+            if (node.attr.ring_len > 0) {
+                // Exact Ring/SWA causal mask (Gemma 3 sliding window):
+                // Each ring slot j holds the latest token written at logical position:
+                //   slot_pos(j) = end_m1 - (((end_m1 - j) % Lk + Lk) % Lk)
+                // Valid & causal for q_pos iff slot_pos(j) >= 0 && slot_pos(j) <= q_pos.
+                SsaVal end_m1 = mb.binary("stablehlo.add", eff_npast, mb.const_i32(static_cast<int32_t>(Lq - 1)));
+                SsaVal em1_v  = mb.broadcast_in_dim(end_m1, {Lk}, {});
+                SsaVal w_v    = mb.const_i32(static_cast<int32_t>(Lk), {Lk});
+                SsaVal diff   = mb.binary("stablehlo.subtract", em1_v, k_pos);
+                SsaVal rem1   = mb.binary("stablehlo.remainder", diff, w_v);
+                SsaVal age    = mb.binary("stablehlo.remainder", mb.binary("stablehlo.add", rem1, w_v), w_v);
+                SsaVal spos   = mb.binary("stablehlo.subtract", em1_v, age);
+                SsaVal ge0    = mb.compare("GE", spos, mb.const_i32(0, {Lk}), "SIGNED");
+                SsaVal qp2    = mb.broadcast_in_dim(q_pos, {Lq, Lk}, {0});
+                SsaVal sp2    = mb.broadcast_in_dim(spos,  {Lq, Lk}, {1});
+                SsaVal le_q   = mb.compare("LE", sp2, qp2, "SIGNED");
+                SsaVal ge0_2  = mb.broadcast_in_dim(ge0, {Lq, Lk}, {1});
+                mask2         = mb.binary("stablehlo.and", ge0_2, le_q);
+            } else {
+                // Append causal mask: k_pos[j] <= eff_npast + q_t
+                SsaVal qp2   = mb.broadcast_in_dim(q_pos, {Lq, Lk}, {0});
+                SsaVal kp2   = mb.broadcast_in_dim(k_pos, {Lq, Lk}, {1});
+                mask2        = mb.compare("LE", kp2, qp2, "SIGNED");
+            }
             SsaVal mask3 = mb.broadcast_in_dim(mask2, {nh, Lq, Lk}, {1, 2});
             scores = mb.select(mask3, scores, mb.const_f32(-1e30f, {nh, Lq, Lk}));
         }
 
+        // Exact F32 softmax
         SsaVal mx    = mb.reduce(scores, mb.const_f32(-1e30f), "stablehlo.maximum", {2});
         SsaVal diff  = mb.binary("stablehlo.subtract", scores, mb.broadcast_in_dim(mx, {nh, Lq, Lk}, {0, 1}));
         SsaVal ex    = mb.unary("stablehlo.exponential", diff);
@@ -2724,7 +3149,18 @@ public:
         if (record_train && c.op_idx < saved_attn_probs.size()) {
             saved_attn_probs[c.op_idx] = probs;
         }
-        SsaVal ctx = mb.dot_general(probs, vh, {0}, {0}, {2}, {1}, {nh, Lq, hd});
+
+        SsaVal probs_g = (grp > 1) ? mb.reshape(probs, {nkv, grp * Lq, Lk}) : probs;
+        SsaVal ctx_g;
+        if (bf16_mxu) {
+            SsaVal p_bf = mb.convert(probs_g, PJRT_Buffer_Type_BF16);
+            SsaVal v_bf = mb.convert(vh, PJRT_Buffer_Type_BF16);
+            ctx_g = mb.dot_general(p_bf, v_bf, {0}, {0}, {2}, {1}, {nkv, grp * Lq, hd}, PJRT_Buffer_Type_F32);
+        } else {
+            SsaVal v_f = mb.convert(vh, PJRT_Buffer_Type_F32);
+            ctx_g = mb.dot_general(probs_g, v_f, {0}, {0}, {2}, {1}, {nkv, grp * Lq, hd}, PJRT_Buffer_Type_F32);
+        }
+        SsaVal ctx = (grp > 1) ? mb.reshape(ctx_g, {nh, Lq, hd}) : ctx_g;
         SsaVal out = mb.reshape(mb.transpose(ctx, {1, 0, 2}), {Lq, nh * hd});
         slots[node.out] = SlotVal{out, "", 0};
     }
@@ -2869,6 +3305,10 @@ public:
 
         SsaVal x3 = mb.reshape(x, {1, x.dims[0], x.dims[1]});
         SsaVal w3 = mb.transpose(mb.reshape(w, {cout_c, K, cin}), {1, 2, 0}); // [K, cin, cout_c]
+        if (!record_train && prefer_bf16_attn) {
+            x3 = mb.convert(x3, PJRT_Buffer_Type_BF16);
+            w3 = mb.convert(w3, PJRT_Buffer_Type_BF16);
+        }
         SsaVal y3 = mb.conv1d(x3, w3, stride, pad, dil, groups, {1, l_out, cout_c});
         SsaVal y  = mb.reshape(y3, {l_out, cout_c});
         if (!node.bias.empty() && find_wmeta(node.bias)) {
@@ -2878,7 +3318,7 @@ public:
     }
 
     void op_MEAN_POOL(const OpNode& node, EmitCtx&) {
-        const SsaVal& x = slots.at(node.in0).ssa;
+        SsaVal x = mb.convert(slots.at(node.in0).ssa, PJRT_Buffer_Type_F32);
         SsaVal sm = mb.reduce(x, mb.const_f32(0.0f), "stablehlo.add", {0});
         SsaVal mn = mb.binary("stablehlo.divide", sm, mb.const_f32(static_cast<float>(x.dims[0]), sm.dims));
         slots[node.out] = SlotVal{mb.reshape(mn, {1, x.dims[1]}), "", 0};
@@ -3050,6 +3490,10 @@ public:
 
         SsaVal x4 = mb.reshape(x, {N, H_in, W_in, C_in});
         SsaVal w4 = mb.transpose(mb.reshape(w, {C_out, KH, KW, w_cin}), {1, 2, 3, 0}); // [KH, KW, w_cin, C_out]
+        if (!record_train && prefer_bf16_attn) {
+            x4 = mb.convert(x4, PJRT_Buffer_Type_BF16);
+            w4 = mb.convert(w4, PJRT_Buffer_Type_BF16);
+        }
         SsaVal y4 = mb.conv2d(x4, w4, st, pad, dil, groups, {N, H_out, W_out, C_out});
         SsaVal y  = mb.reshape(y4, {N * H_out * W_out, C_out});
         if (!node.bias.empty() && find_wmeta(node.bias)) {
@@ -3318,42 +3762,65 @@ public:
         const auto& sl  = slots.at(ops[static_cast<size_t>(op_begin)].in0);
         const SsaVal& x = sl.ssa;
 
-        // Check if all parallel linear weights share identical PJRT dtype for single combined TPU MXU GEMM
-        bool can_concat = (op_end - op_begin >= 2);
+        bool all_lin = (op_end - op_begin >= 2);
         PJRT_Buffer_Type shared_dt = PJRT_Buffer_Type_INVALID;
         std::vector<SsaVal> ws;
+        std::vector<bool>   w_trans;
         for (int oi = op_begin; oi < op_end; ++oi) {
             const auto& nd = ops[static_cast<size_t>(oi)];
             if (nd.op != OpType::LINEAR || nd.in0 != ops[static_cast<size_t>(op_begin)].in0) {
-                can_concat = false;
+                all_lin = false;
                 break;
             }
-            SsaVal w = get_weight_ssa(nd.weight);
-            if (w.name.empty() || w.dims.size() != 2) { can_concat = false; break; }
+            bool wt = false;
+            SsaVal w = get_weight_for_matmul(nd.weight, &wt);
+            if (w.name.empty() || w.dims.size() != 2) { all_lin = false; break; }
             if (shared_dt == PJRT_Buffer_Type_INVALID) shared_dt = w.dtype;
-            else if (w.dtype != shared_dt) can_concat = false;
+            else if (w.dtype != shared_dt) all_lin = false;
             ws.push_back(w);
+            w_trans.push_back(wt);
         }
 
-        if (can_concat) {
-            SsaVal w_cat = mb.concatenate(ws, 0);
-            SsaVal y_cat;
-            if (shared_dt == PJRT_Buffer_Type_BF16) {
-                SsaVal x_bf = mb.convert(x, PJRT_Buffer_Type_BF16);
-                y_cat = mb.dot_general(x_bf, w_cat, {}, {}, {1}, {1}, {x.dims[0], w_cat.dims[0]}, PJRT_Buffer_Type_F32);
-            } else {
-                y_cat = mb.dot_general(x, w_cat, {}, {}, {1}, {1}, {x.dims[0], w_cat.dims[0]}, PJRT_Buffer_Type_F32);
+        if (all_lin) {
+            bool uniform_trans = true;
+            for (size_t k = 1; k < w_trans.size(); ++k) {
+                if (w_trans[k] != w_trans[0]) uniform_trans = false;
             }
-            int64_t off = 0;
+            if (concat_parallel_weights && uniform_trans) {
+                // Optional legacy concat path (LLMOO_TPU_CONCAT_WEIGHTS=1)
+                const bool wt = w_trans[0];
+                SsaVal w_cat = mb.concatenate(ws, wt ? 1 : 0);
+                const int64_t total_out = wt ? w_cat.dims[1] : w_cat.dims[0];
+                SsaVal x_in = (shared_dt == PJRT_Buffer_Type_BF16) ? mb.convert(x, PJRT_Buffer_Type_BF16) : x;
+                SsaVal y_cat = mb.dot_general(x_in, w_cat, {}, {}, {1}, {wt ? 0 : 1}, {x.dims[0], total_out}, PJRT_Buffer_Type_F32);
+                int64_t off = 0;
+                for (int oi = op_begin; oi < op_end; ++oi) {
+                    const auto& nd = ops[static_cast<size_t>(oi)];
+                    const auto& wi = ws[static_cast<size_t>(oi - op_begin)];
+                    int64_t out_d  = wt ? wi.dims[1] : wi.dims[0];
+                    SsaVal yi = mb.slice(y_cat, {0, off}, {x.dims[0], off + out_d});
+                    if (!nd.bias.empty() && find_wmeta(nd.bias)) {
+                        yi = mb.binary("stablehlo.add", yi, mb.broadcast_2d_pair(get_weight_f32(nd.bias), x.dims[0], out_d));
+                    }
+                    slots[nd.out] = SlotVal{yi, sl.valid_rows_ssa, sl.dynamic_cap};
+                    off += out_d;
+                }
+                return;
+            }
+            // Zero-copy parallel linears: convert activation `x` to BF16 ONCE and emit direct MXU dot_generals
+            // without materializing a runtime `stablehlo.concatenate` copy of multi-MB weight buffers in HBM!
+            SsaVal x_in = (shared_dt == PJRT_Buffer_Type_BF16) ? mb.convert(x, PJRT_Buffer_Type_BF16) : x;
             for (int oi = op_begin; oi < op_end; ++oi) {
                 const auto& nd = ops[static_cast<size_t>(oi)];
-                int64_t out_d  = ws[static_cast<size_t>(oi - op_begin)].dims[0];
-                SsaVal yi = mb.slice(y_cat, {0, off}, {x.dims[0], off + out_d});
+                const size_t k = static_cast<size_t>(oi - op_begin);
+                const SsaVal& wi = ws[k];
+                const bool wt = w_trans[k];
+                const int64_t out_d = wt ? wi.dims[1] : wi.dims[0];
+                SsaVal yi = mb.dot_general(x_in, wi, {}, {}, {1}, {wt ? 0 : 1}, {x.dims[0], out_d}, PJRT_Buffer_Type_F32);
                 if (!nd.bias.empty() && find_wmeta(nd.bias)) {
                     yi = mb.binary("stablehlo.add", yi, mb.broadcast_2d_pair(get_weight_f32(nd.bias), x.dims[0], out_d));
                 }
                 slots[nd.out] = SlotVal{yi, sl.valid_rows_ssa, sl.dynamic_cap};
-                off += out_d;
             }
             return;
         }
@@ -3448,16 +3915,173 @@ public:
                     }
                 }
                 if (ok) {
-                    for (const auto& sname : compiled.slice_live_slots) {
-                        auto& sl = slots.at(sname);
-                        sl.ssa = mb.slice(sl.ssa, {seq_len - 1, 0}, {seq_len, sl.ssa.dims[1]});
+                    if (use_dynamic_last_idx) {
+                        SsaVal c0 = mb.const_i32(0);
+                        for (const auto& sname : compiled.slice_live_slots) {
+                            auto& sl = slots.at(sname);
+                            sl.ssa = mb.dynamic_slice(sl.ssa, {arg_last_idx, c0}, {1, sl.ssa.dims[1]});
+                        }
+                        eff_npast = mb.binary("stablehlo.add", arg_npast, arg_last_idx);
+                    } else {
+                        for (const auto& sname : compiled.slice_live_slots) {
+                            auto& sl = slots.at(sname);
+                            sl.ssa = mb.slice(sl.ssa, {seq_len - 1, 0}, {seq_len, sl.ssa.dims[1]});
+                        }
+                        eff_npast = mb.binary("stablehlo.add", arg_npast, mb.const_i32(seq_len - 1));
                     }
-                    eff_npast = mb.binary("stablehlo.add", arg_npast, mb.const_i32(seq_len - 1));
                     sliced = true;
                 }
             }
             emit_step(step);
         }
+    }
+
+    // Emit a fused multi-step autoregressive decode executable using `stablehlo.while`
+    // + zero-copy `{tf.aliasing_output}` KV donation:
+    //   Inputs : %arg0: tensor<6xi32> = [first_tok, n_past, n_steps, eos_id, bos_id, stop_on_eos]
+    //            %arg1..%argW: model weights (loop-invariant in HBM)
+    //            %arg(1+W)..: persistent caches (aliased to outputs 1..C!)
+    //   Outputs: out[0]: tensor<(chunk_size+1)xi32> = [actual_steps, tok_0, ..., tok_(chunk-1)]
+    //            out[1..C]: updated donated persistent caches
+    std::string emit_decode_while_module(int chunk_size) {
+        seq_len         = 1;
+        is_token_mode   = true;
+        greedy_argmax   = true;
+        return_all_rows = false;
+        record_train    = false;
+
+        // 1. Register @main arguments: packed ctrl[6], then all weights, then all caches
+        SsaVal arg_ctrl = mb.add_arg({6}, PJRT_Buffer_Type_S32);
+        predeclare_weights_and_caches();
+
+        // Donate all persistent cache input buffers directly to outputs 1..C
+        for (size_t ci = 0; ci < cache_slot_order.size(); ++ci) {
+            const auto& [cname, lidx] = cache_slot_order[ci];
+            const std::string k = cache_key(cname, lidx);
+            mb.set_arg_alias_by_name(cache_arg_name.at(k), static_cast<int>(1 + ci));
+        }
+
+        // Unpack scalar control parameters from arg_ctrl[6]
+        SsaVal s_first_tok = mb.reshape(mb.slice(arg_ctrl, {0}, {1}), {});
+        SsaVal s_npast0    = mb.reshape(mb.slice(arg_ctrl, {1}, {2}), {});
+        SsaVal s_nsteps    = mb.reshape(mb.slice(arg_ctrl, {2}, {3}), {});
+        SsaVal s_eos_id    = mb.reshape(mb.slice(arg_ctrl, {3}, {4}), {});
+        SsaVal s_bos_id    = mb.reshape(mb.slice(arg_ctrl, {4}, {5}), {});
+        SsaVal s_stop_i32  = mb.reshape(mb.slice(arg_ctrl, {5}, {6}), {});
+        SsaVal s_c0        = mb.const_i32(0);
+        SsaVal s_c1        = mb.const_i32(1);
+        SsaVal s_stop_flag = mb.compare("NE", s_stop_i32, s_c0, "SIGNED");
+        SsaVal s_false     = mb.const_i1(false);
+        SsaVal s_out_init  = mb.const_i32(0, {chunk_size});
+
+        // Loop-carried state: [step, cur_tok, stopped, out_tokens, cache_0, ..., cache_(C-1)]
+        std::vector<SsaVal> init_vals;
+        init_vals.reserve(4 + cache_slot_order.size());
+        init_vals.push_back(s_c0);
+        init_vals.push_back(s_first_tok);
+        init_vals.push_back(s_false);
+        init_vals.push_back(s_out_init);
+        for (const auto& [cname, lidx] : cache_slot_order) {
+            init_vals.push_back(cache_ssa.at(cache_key(cname, lidx)));
+        }
+
+        const size_t n_vars = init_vals.size();
+        const std::string w_base = mb.next_ssa();
+        std::vector<SsaVal> iter_vals(n_vars);
+        for (size_t k = 0; k < n_vars; ++k) {
+            iter_vals[k] = SsaVal{mb.next_ssa(), init_vals[k].dims, init_vals[k].dtype};
+        }
+
+        // Emit `stablehlo.while` header
+        mb.body << "    " << w_base << ":" << n_vars << " = stablehlo.while(";
+        for (size_t k = 0; k < n_vars; ++k) {
+            if (k > 0) mb.body << ", ";
+            mb.body << iter_vals[k].name << " = " << init_vals[k].name;
+        }
+        mb.body << ") : ";
+        for (size_t k = 0; k < n_vars; ++k) {
+            if (k > 0) mb.body << ", ";
+            mb.body << iter_vals[k].type_str();
+        }
+        mb.body << "\n    cond {\n";
+
+        // Condition region: (step < n_steps) && (!stopped)
+        mb.indent = "      ";
+        SsaVal lt_steps = mb.compare("LT", iter_vals[0], s_nsteps, "SIGNED");
+        SsaVal not_stop = mb.unary("stablehlo.not", iter_vals[2]);
+        SsaVal go_cond  = mb.binary("stablehlo.and", lt_steps, not_stop);
+        mb.body << "      stablehlo.return " << go_cond.name << " : " << go_cond.type_str() << "\n";
+        mb.body << "    } do {\n";
+
+        // Body region: run 1-token forward step inside TPU HBM
+        arg_input = mb.reshape(iter_vals[1], {1});
+        arg_npast = mb.binary("stablehlo.add", s_npast0, iter_vals[0]);
+        eff_npast = arg_npast;
+        slots.clear();
+        for (size_t ci = 0; ci < cache_slot_order.size(); ++ci) {
+            const auto& [cname, lidx] = cache_slot_order[ci];
+            cache_ssa[cache_key(cname, lidx)] = iter_vals[4 + ci];
+        }
+
+        emit_all_ops();
+        auto lit = slots.find("logits");
+        if (lit == slots.end()) return {};
+        const SlotVal& lslot = lit->second;
+        SsaVal last_row = lslot.ssa;
+        const int64_t out_cols = last_row.dims[1];
+        if (!lslot.valid_rows_ssa.empty()) {
+            SsaVal vlen{lslot.valid_rows_ssa, {}, PJRT_Buffer_Type_S32};
+            SsaVal idx = mb.binary("stablehlo.subtract", vlen, mb.const_i32(1));
+            last_row = mb.dynamic_slice(last_row, {idx, mb.const_i32(0)}, {1, out_cols});
+        } else if (last_row.dims[0] > 1) {
+            last_row = mb.slice(last_row, {last_row.dims[0] - 1, 0}, {last_row.dims[0], out_cols});
+        }
+        last_row = mb.convert(last_row, PJRT_Buffer_Type_F32);
+
+        SsaVal next_tok = mb.argmax_1d_i32(mb.reshape(last_row, {out_cols}));
+        SsaVal next_1d  = mb.reshape(next_tok, {1});
+        SsaVal out_upd  = mb.dynamic_update_slice(iter_vals[3], next_1d, {iter_vals[0]});
+        SsaVal eq_eos   = mb.compare("EQ", next_tok, s_eos_id, "SIGNED");
+        SsaVal eq_bos   = mb.compare("EQ", next_tok, s_bos_id, "SIGNED");
+        SsaVal is_end   = mb.binary("stablehlo.or", eq_eos, eq_bos);
+        SsaVal stop_nxt = mb.binary("stablehlo.and", s_stop_flag, is_end);
+        SsaVal step_nxt = mb.binary("stablehlo.add", iter_vals[0], s_c1);
+
+        std::vector<SsaVal> body_rets;
+        body_rets.reserve(n_vars);
+        body_rets.push_back(step_nxt);
+        body_rets.push_back(next_tok);
+        body_rets.push_back(stop_nxt);
+        body_rets.push_back(out_upd);
+        for (const auto& [cname, lidx] : cache_slot_order) {
+            body_rets.push_back(cache_ssa.at(cache_key(cname, lidx)));
+        }
+        mb.body << "      stablehlo.return ";
+        for (size_t k = 0; k < n_vars; ++k) {
+            if (k > 0) mb.body << ", ";
+            mb.body << body_rets[k].name;
+        }
+        mb.body << " : ";
+        for (size_t k = 0; k < n_vars; ++k) {
+            if (k > 0) mb.body << ", ";
+            mb.body << body_rets[k].type_str();
+        }
+        mb.body << "\n    }\n";
+        mb.indent = "    ";
+
+        // Pack [actual_steps, out_tokens[0..chunk_size-1]] into a single tensor<(chunk+1)xi32> D2H buffer!
+        SsaVal final_steps{w_base + "#0", {}, PJRT_Buffer_Type_S32};
+        SsaVal final_toks{w_base + "#3", {chunk_size}, PJRT_Buffer_Type_S32};
+        SsaVal packed = mb.concatenate({mb.reshape(final_steps, {1}), final_toks}, 0);
+
+        std::vector<SsaVal> returns;
+        returns.reserve(1 + cache_slot_order.size());
+        returns.push_back(packed);
+        for (size_t ci = 0; ci < cache_slot_order.size(); ++ci) {
+            returns.push_back(SsaVal{w_base + "#" + std::to_string(4 + ci),
+                                     init_vals[4 + ci].dims, init_vals[4 + ci].dtype});
+        }
+        return mb.finish("llmoo_tpu", returns);
     }
 };
 
@@ -3887,7 +4511,7 @@ bool emit_stablehlo_train_module(const CompiledIR&                              
         grad_scale   = mb.binary("stablehlo.minimum", mb.const_f32(1.0f), ratio);
     }
 
-    // 4. Optimizer Step (AdamW or SGD) directly in StableHLO HBM!
+    // 4. Optimizer Step (AdamW or SGD) directly in StableHLO HBM with zero-copy buffer donation!
     std::vector<SsaVal> returns;
     returns.push_back(loss_scalar);
     returns.push_back(correct_scalar);
@@ -3897,9 +4521,12 @@ bool emit_stablehlo_train_module(const CompiledIR&                              
         SsaVal w = mb.convert(w_orig, PJRT_Buffer_Type_F32);
         auto git = weight_grads.find(wn);
         if (git == weight_grads.end()) {
+            mb.set_arg_alias_by_name(w_orig.name, static_cast<int>(returns.size()));
             returns.push_back(w_orig);
             if (train_cfg.optimizer == OptimizerType::AdamW) {
+                mb.set_arg_alias_by_name(adam_m_arg.at(wn).name, static_cast<int>(returns.size()));
                 returns.push_back(adam_m_arg.at(wn));
+                mb.set_arg_alias_by_name(adam_v_arg.at(wn).name, static_cast<int>(returns.size()));
                 returns.push_back(adam_v_arg.at(wn));
             }
             continue;
@@ -3913,6 +4540,7 @@ bool emit_stablehlo_train_module(const CompiledIR&                              
         if (train_cfg.optimizer == OptimizerType::SGD) {
             SsaVal g_eff = mb.binary("stablehlo.add", g, mb.binary("stablehlo.multiply", wd_b, w));
             SsaVal w_new = mb.binary("stablehlo.subtract", w, mb.binary("stablehlo.multiply", lr_b, g_eff));
+            mb.set_arg_alias_by_name(w_orig.name, static_cast<int>(returns.size()));
             returns.push_back(mb.convert(w_new, w_orig.dtype));
         } else {
             SsaVal b1    = mb.const_f32(train_cfg.beta1, w.dims);
@@ -3937,8 +4565,11 @@ bool emit_stablehlo_train_module(const CompiledIR&                              
             SsaVal step  = mb.binary("stablehlo.multiply", lr_b, mb.binary("stablehlo.divide", mhat, denom));
             SsaVal w_new = mb.binary("stablehlo.subtract", w_dec, step);
 
+            mb.set_arg_alias_by_name(w_orig.name, static_cast<int>(returns.size()));
             returns.push_back(mb.convert(w_new, w_orig.dtype));
+            mb.set_arg_alias_by_name(adam_m_arg.at(wn).name, static_cast<int>(returns.size()));
             returns.push_back(m_new);
+            mb.set_arg_alias_by_name(adam_v_arg.at(wn).name, static_cast<int>(returns.size()));
             returns.push_back(v_new);
         }
     }
@@ -4032,11 +4663,53 @@ std::vector<std::string> glob_paths(const char* pattern) {
 // TpuBackend Implementation
 // ============================================================================
 TpuBackend::TpuBackend() {
+    init_pjrt();
+
+    // Configure precision & TPU Roofline optimization defaults:
+    // - Real hardware `libtpu.so`: default to native BF16 MXU weights + BF16 KV cache + bucketed prefill!
+    // - Built-in/in-process Reference PJRT: default to F32 for exact numerical unit tests (quantized/BF16 weights still BF16).
+    prefer_bf16_weights_     = using_hardware_pjrt_;
+    force_f32_weights_       = false;
+    use_bf16_kv_             = using_hardware_pjrt_;
+    q8_on_device_            = using_hardware_pjrt_;
+    q8_transpose_mode_       = -1; // auto: transpose Q8_0 when (cols % 256 == 0) on hardware TPU
+    enable_prefill_buckets_  = using_hardware_pjrt_;
+    concat_parallel_weights_ = false;
+    decode_chunk_size_       = 64;
+
     if (const char* dt = std::getenv("LLMOO_TPU_DTYPE")) {
         std::string v = tpu::to_lower_copy(dt);
-        if (v == "bf16" || v == "bfloat16") prefer_bf16_weights_ = true;
+        if (v == "bf16" || v == "bfloat16") {
+            prefer_bf16_weights_ = true;
+            force_f32_weights_   = false;
+        } else if (v == "f32" || v == "fp32" || v == "float32") {
+            prefer_bf16_weights_ = false;
+            force_f32_weights_   = true;
+            use_bf16_kv_         = false;
+            q8_on_device_        = false;
+        }
     }
-    init_pjrt();
+    if (const char* q8 = std::getenv("LLMOO_TPU_Q8")) {
+        q8_on_device_ = (std::strcmp(q8, "0") != 0);
+    }
+    if (const char* q8t = std::getenv("LLMOO_TPU_Q8_TRANSPOSE")) {
+        q8_transpose_mode_ = (std::strcmp(q8t, "0") != 0) ? 1 : 0;
+    }
+    if (const char* kvd = std::getenv("LLMOO_TPU_KV_DTYPE")) {
+        std::string v = tpu::to_lower_copy(kvd);
+        if (v == "bf16" || v == "bfloat16") use_bf16_kv_ = true;
+        else if (v == "f32" || v == "fp32" || v == "float32") use_bf16_kv_ = false;
+    }
+    if (const char* pb = std::getenv("LLMOO_TPU_PREFILL_BUCKETS")) {
+        enable_prefill_buckets_ = (std::strcmp(pb, "0") != 0);
+    }
+    if (const char* cw = std::getenv("LLMOO_TPU_CONCAT_WEIGHTS")) {
+        concat_parallel_weights_ = (std::strcmp(cw, "1") == 0);
+    }
+    if (const char* ch = std::getenv("LLMOO_TPU_DECODE_CHUNK")) {
+        int v = std::atoi(ch);
+        if (v >= 1 && v <= 512) decode_chunk_size_ = v;
+    }
 }
 
 TpuBackend::~TpuBackend() {
@@ -4086,6 +4759,32 @@ bool TpuBackend::await_and_destroy_event(PJRT_Event* ev, const char* context) co
     return ok;
 }
 
+namespace {
+
+// Process-wide singleton for physical hardware `libtpu.so`.
+// Google's `libtpu.so` owns process-exclusive `/dev/accel*` DMA handles and absl globals;
+// calling `dlclose()` and re-opening it in the same process causes SIGSEGV.
+// In-process mock/reference PJRT plugins bypass this and use per-instance lifecycles.
+struct HardwarePjrtSingleton {
+    std::mutex      mu;
+    bool            initialized = false;
+    void*           dl_handle   = nullptr;
+    const PJRT_Api* api         = nullptr;
+    PJRT_Client*    client      = nullptr;
+    PJRT_Device*    device      = nullptr;
+    size_t          num_devices = 0;
+    std::string     plugin_path;
+    std::string     platform_name;
+    std::string     device_kind;
+};
+
+HardwarePjrtSingleton& hardware_pjrt_singleton() {
+    static HardwarePjrtSingleton s;
+    return s;
+}
+
+} // namespace
+
 bool TpuBackend::init_pjrt() {
     // 1. Check registered in-process PJRT API (unit testing hook)
     if (const PJRT_Api* inproc = tpu::get_inprocess_pjrt_api()) {
@@ -4093,10 +4792,30 @@ bool TpuBackend::init_pjrt() {
         loaded_plugin_path_  = "<in-process>";
         using_hardware_pjrt_ = false;
     } else {
-        // 2. Dynamic discovery of `libtpu.so` via dlopen
+        // 2. Reuse already-initialized process-wide hardware `libtpu.so` client if present
+        auto& hw_s = hardware_pjrt_singleton();
+        std::lock_guard<std::mutex> lk(hw_s.mu);
+        if (hw_s.initialized && hw_s.api && hw_s.client && hw_s.device) {
+            api_                 = hw_s.api;
+            client_              = hw_s.client;
+            device_              = hw_s.device;
+            num_devices_         = hw_s.num_devices;
+            loaded_plugin_path_  = hw_s.plugin_path;
+            platform_name_       = hw_s.platform_name;
+            device_kind_         = hw_s.device_kind;
+            using_hardware_pjrt_ = true;
+            pjrt_ready_          = true;
+            return true;
+        }
+
+        // 3. Dynamic discovery of `libtpu.so` via dlopen (RTLD_NODELETE prevents unload crash)
         auto try_dlopen = [&](const std::string& path) -> bool {
             if (path.empty()) return false;
-            void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+            int flags = RTLD_NOW | RTLD_LOCAL;
+#ifdef RTLD_NODELETE
+            flags |= RTLD_NODELETE;
+#endif
+            void* h = dlopen(path.c_str(), flags);
             if (!h) return false;
             auto get_fn = reinterpret_cast<PJRT_GetPjrtApiFn>(dlsym(h, "GetPjrtApi"));
             if (!get_fn) {
@@ -4146,7 +4865,7 @@ bool TpuBackend::init_pjrt() {
             }
         }
 
-        // 3. Fallback to built-in Reference PJRT plugin when no physical libtpu.so exists
+        // 4. Fallback to built-in Reference PJRT plugin when no physical libtpu.so exists
         if (!api_) {
             const char* strict = std::getenv("LLMOO_TPU_STRICT");
             if (strict && std::strcmp(strict, "1") == 0) {
@@ -4165,7 +4884,7 @@ bool TpuBackend::init_pjrt() {
         }
     }
 
-    // 4. PJRT_Plugin_Initialize
+    // 5. PJRT_Plugin_Initialize
     if (api_->PJRT_Plugin_Initialize) {
         PJRT_Plugin_Initialize_Args pinit{};
         pinit.struct_size = PJRT_Plugin_Initialize_Args_STRUCT_SIZE;
@@ -4174,18 +4893,19 @@ bool TpuBackend::init_pjrt() {
         }
     }
 
-    // 5. PJRT_Client_Create
+    // 6. PJRT_Client_Create
     if (!api_->PJRT_Client_Create) return false;
     {
         PJRT_Client_Create_Args cargs{};
-        cargs.struct_size = PJRT_Client_Create_Args_STRUCT_SIZE;
+        // Use full sizeof(PJRT_Client_Create_Args) (88B) for PJRT >= 0.54/0.116 compatibility
+        cargs.struct_size = sizeof(PJRT_Client_Create_Args);
         if (!check_pjrt_error(api_->PJRT_Client_Create(&cargs), "PJRT_Client_Create") || !cargs.client) {
             return false;
         }
         client_ = cargs.client;
     }
 
-    // 6. Query platform name
+    // 7. Query platform name
     if (api_->PJRT_Client_PlatformName) {
         PJRT_Client_PlatformName_Args pargs{};
         pargs.struct_size = PJRT_Client_PlatformName_Args_STRUCT_SIZE;
@@ -4195,7 +4915,7 @@ bool TpuBackend::init_pjrt() {
         }
     }
 
-    // 7. Query addressable devices (fallback to all devices)
+    // 8. Query addressable devices (fallback to all devices)
     if (api_->PJRT_Client_AddressableDevices) {
         PJRT_Client_AddressableDevices_Args dargs{};
         dargs.struct_size = PJRT_Client_AddressableDevices_Args_STRUCT_SIZE;
@@ -4218,7 +4938,7 @@ bool TpuBackend::init_pjrt() {
     }
     if (!device_) return false;
 
-    // 8. Query device kind via PJRT_Device_GetDescription -> PJRT_DeviceDescription_Kind
+    // 9. Query device kind via PJRT_Device_GetDescription -> PJRT_DeviceDescription_Kind
     if (api_->PJRT_Device_GetDescription && api_->PJRT_DeviceDescription_Kind) {
         PJRT_Device_GetDescription_Args gd{};
         gd.struct_size = PJRT_Device_GetDescription_Args_STRUCT_SIZE;
@@ -4234,24 +4954,42 @@ bool TpuBackend::init_pjrt() {
     }
     if (device_kind_.empty()) device_kind_ = "TPU";
 
+    if (using_hardware_pjrt_) {
+        auto& hw_s = hardware_pjrt_singleton();
+        std::lock_guard<std::mutex> lk(hw_s.mu);
+        hw_s.initialized   = true;
+        hw_s.dl_handle     = dl_handle_;
+        hw_s.api           = api_;
+        hw_s.client        = client_;
+        hw_s.device        = device_;
+        hw_s.num_devices   = num_devices_;
+        hw_s.plugin_path   = loaded_plugin_path_;
+        hw_s.platform_name = platform_name_;
+        hw_s.device_kind   = device_kind_;
+    }
+
     pjrt_ready_ = true;
     return true;
 }
 
 void TpuBackend::shutdown_pjrt() {
-    if (client_ && api_ && api_->PJRT_Client_Destroy) {
-        PJRT_Client_Destroy_Args d{};
-        d.struct_size = PJRT_Client_Destroy_Args_STRUCT_SIZE;
-        d.client      = client_;
-        check_pjrt_error(api_->PJRT_Client_Destroy(&d), "PJRT_Client_Destroy");
+    if (!using_hardware_pjrt_) {
+        if (client_ && api_ && api_->PJRT_Client_Destroy) {
+            PJRT_Client_Destroy_Args d{};
+            d.struct_size = PJRT_Client_Destroy_Args_STRUCT_SIZE;
+            d.client      = client_;
+            check_pjrt_error(api_->PJRT_Client_Destroy(&d), "PJRT_Client_Destroy");
+        }
+        if (dl_handle_) {
+            dlclose(dl_handle_);
+        }
     }
-    client_ = nullptr;
-    device_ = nullptr;
-    api_    = nullptr;
-    if (dl_handle_) {
-        dlclose(dl_handle_);
-        dl_handle_ = nullptr;
-    }
+    // Note: hardware libtpu.so PJRT_Client & dl_handle stay alive in HardwarePjrtSingleton
+    // so multi-model processes (e.g. save+reload, multimodal suites, server swaps) never crash.
+    client_    = nullptr;
+    device_    = nullptr;
+    api_       = nullptr;
+    dl_handle_ = nullptr;
     pjrt_ready_ = false;
 }
 
@@ -4305,6 +5043,84 @@ bool TpuBackend::download_buffer(PJRT_Buffer* buf, void* dst, size_t dst_bytes) 
     return true;
 }
 
+bool TpuBackend::download_buffer_row_major(PJRT_Buffer*     buf,
+                                           PJRT_Buffer_Type dtype,
+                                           int64_t          rows,
+                                           int64_t          cols,
+                                           void*            dst,
+                                           size_t           dst_bytes) const {
+    if (!pjrt_ready_ || !buf) return false;
+    if (!using_hardware_pjrt_ || rows <= 1 || cols <= 1 || !api_->PJRT_Client_Compile) {
+        return download_buffer(buf, dst, dst_bytes);
+    }
+    // Flatten 2D [rows, cols] -> 1D [rows*cols] inside TPU HBM so XLA guarantees exact C row-major
+    // linearization regardless of the on-device physical TPU tile/dimension layout (e.g. {0, 1})!
+    const char* dt_name = tpu::pjrt_buffer_type_mlir_name(dtype);
+    const int64_t flat_n = rows * cols;
+    std::ostringstream oss;
+    oss << "module @llmoo_flat {\n"
+        << "  func.func @main(%arg0: tensor<" << rows << "x" << cols << "x" << dt_name
+        << ">) -> tensor<" << flat_n << "x" << dt_name << "> {\n"
+        << "    %y = stablehlo.reshape %arg0 : (tensor<" << rows << "x" << cols << "x" << dt_name
+        << ">) -> tensor<" << flat_n << "x" << dt_name << ">\n"
+        << "    func.return %y : tensor<" << flat_n << "x" << dt_name << ">\n"
+        << "  }\n}\n";
+    const std::string mlir = oss.str();
+    const auto compile_opts = tpu::build_compile_options_proto(1, 1);
+
+    PJRT_Program prog{};
+    prog.struct_size = PJRT_Program_STRUCT_SIZE;
+    prog.code        = const_cast<char*>(mlir.data());
+    prog.code_size   = mlir.size();
+    prog.format      = "mlir";
+    prog.format_size = 4;
+
+    PJRT_Client_Compile_Args cargs{};
+    cargs.struct_size          = PJRT_Client_Compile_Args_STRUCT_SIZE;
+    cargs.client               = client_;
+    cargs.program              = &prog;
+    cargs.compile_options      = reinterpret_cast<const char*>(compile_opts.data());
+    cargs.compile_options_size = compile_opts.size();
+    if (!check_pjrt_error(api_->PJRT_Client_Compile(&cargs), "PJRT_Client_Compile(flatten)") || !cargs.executable) {
+        return false;
+    }
+
+    PJRT_Buffer* in_arr[1]  = {buf};
+    PJRT_Buffer* out_arr[1] = {nullptr};
+    PJRT_Buffer* const* arg_lists[1] = {in_arr};
+    PJRT_Buffer**       out_lists[1] = {out_arr};
+    PJRT_Event*         done_ev      = nullptr;
+
+    PJRT_ExecuteOptions opts{};
+    opts.struct_size = sizeof(PJRT_ExecuteOptions);
+
+    PJRT_LoadedExecutable_Execute_Args ex{};
+    ex.struct_size            = PJRT_LoadedExecutable_Execute_Args_STRUCT_SIZE;
+    ex.executable             = cargs.executable;
+    ex.options                = &opts;
+    ex.argument_lists         = arg_lists;
+    ex.num_devices            = 1;
+    ex.num_args               = 1;
+    ex.output_lists           = out_lists;
+    ex.device_complete_events = &done_ev;
+
+    const bool ok = check_pjrt_error(api_->PJRT_LoadedExecutable_Execute(&ex), "PJRT_LoadedExecutable_Execute(flatten)");
+    if (done_ev) await_and_destroy_event(done_ev, "Execute(flatten) event");
+
+    bool dl_ok = false;
+    if (ok && out_arr[0]) {
+        dl_ok = download_buffer(out_arr[0], dst, dst_bytes);
+    }
+    destroy_buffer(out_arr[0]);
+    if (api_->PJRT_LoadedExecutable_Destroy) {
+        PJRT_LoadedExecutable_Destroy_Args ed{};
+        ed.struct_size = PJRT_LoadedExecutable_Destroy_Args_STRUCT_SIZE;
+        ed.executable  = cargs.executable;
+        check_pjrt_error(api_->PJRT_LoadedExecutable_Destroy(&ed), "PJRT_LoadedExecutable_Destroy(flatten)");
+    }
+    return dl_ok;
+}
+
 size_t TpuBackend::buffer_on_device_bytes(PJRT_Buffer* buf) const {
     if (!pjrt_ready_ || !buf || !api_->PJRT_Buffer_OnDeviceSizeInBytes) return 0;
     PJRT_Buffer_OnDeviceSizeInBytes_Args args{};
@@ -4317,6 +5133,7 @@ size_t TpuBackend::buffer_on_device_bytes(PJRT_Buffer* buf) const {
 void TpuBackend::clear_weights() {
     for (auto& [_, wb] : weights_) {
         destroy_buffer(wb.device_buf);
+        destroy_buffer(wb.scale_buf);
         destroy_buffer(wb.adam_m_buf);
         destroy_buffer(wb.adam_v_buf);
     }
@@ -4343,6 +5160,14 @@ void TpuBackend::clear_exec_cache() {
                 check_pjrt_error(api_->PJRT_LoadedExecutable_Destroy(&d), "PJRT_LoadedExecutable_Destroy");
             }
         }
+        for (auto& [_, ent] : decode_loop_cache_) {
+            if (ent.executable) {
+                PJRT_LoadedExecutable_Destroy_Args d{};
+                d.struct_size = PJRT_LoadedExecutable_Destroy_Args_STRUCT_SIZE;
+                d.executable  = ent.executable;
+                check_pjrt_error(api_->PJRT_LoadedExecutable_Destroy(&d), "PJRT_LoadedExecutable_Destroy");
+            }
+        }
         for (auto& [_, ent] : train_cache_) {
             if (ent.executable) {
                 PJRT_LoadedExecutable_Destroy_Args d{};
@@ -4353,6 +5178,7 @@ void TpuBackend::clear_exec_cache() {
         }
     }
     exec_cache_.clear();
+    decode_loop_cache_.clear();
     train_cache_.clear();
 }
 
@@ -4374,7 +5200,7 @@ TargetCapabilities TpuBackend::capabilities() const {
     caps.fuse_linear_residual     = true;
     caps.fuse_elem_chain          = true;
     caps.allow_mixed_quant_fusion = true;
-    caps.preferred_kv_dtype       = DType::F32;
+    caps.preferred_kv_dtype       = use_bf16_kv_ ? DType::BF16 : DType::F32;
     return caps;
 }
 
@@ -4389,12 +5215,18 @@ const TpuBackend::WeightBuffer* TpuBackend::find_weight(const std::string& name)
         auto e = weights_.find("token_embd.weight");
         if (e != weights_.end()) return &e->second;
     }
+    if (name == "lm_head.weight") {
+        if (auto e = weights_.find("model.embed_tokens.weight"); e != weights_.end()) return &e->second;
+        if (auto e = weights_.find("token_embd.weight"); e != weights_.end()) return &e->second;
+    }
     return nullptr;
 }
 
 size_t TpuBackend::weight_buffer_device_bytes(const std::string& name) const {
     const auto* wb = find_weight(name);
-    return wb ? buffer_on_device_bytes(wb->device_buf) : 0;
+    if (!wb) return 0;
+    return buffer_on_device_bytes(wb->device_buf) +
+           (wb->scale_buf ? buffer_on_device_bytes(wb->scale_buf) : 0u);
 }
 
 PJRT_Buffer_Type TpuBackend::weight_buffer_type(const std::string& name) const {
@@ -4469,6 +5301,105 @@ bool TpuBackend::load_parsed_model(const io::ParsedModel& parsed,
             return false;
         }
 
+        const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+        const bool is_2d = (raw_t.dims.size() == 2);
+
+        // Fast native on-device Q8_0 path: unpack directly into HBM S8 [rows, cols] + BF16 [rows, cols/32]
+        // (1.0625 B/param vs 2.0 B/param BF16 — nearly 2x less HBM decode traffic + 2x larger models in 16 GB HBM!)
+        if (q8_on_device_ && !force_f32_weights_ && is_2d && raw_t.dtype == DType::Q8_0 &&
+            (cols % 32) == 0 && raw_t.bytes.size() == (n / 32) * 34) {
+            auto f16_to_f32 = [](uint16_t h) -> float {
+                uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+                uint32_t exp  = (h >> 10) & 0x1Fu;
+                uint32_t mant = h & 0x03FFu;
+                uint32_t u = 0;
+                if (exp == 0) {
+                    if (mant == 0) {
+                        u = sign;
+                    } else {
+                        exp = 1;
+                        while ((mant & 0x0400u) == 0) { mant <<= 1; --exp; }
+                        mant &= 0x03FFu;
+                        u = sign | ((exp + 127u - 15u) << 23) | (mant << 13);
+                    }
+                } else if (exp == 31) {
+                    u = sign | 0x7F800000u | (mant << 13);
+                } else {
+                    u = sign | ((exp + 127u - 15u) << 23) | (mant << 13);
+                }
+                float f = 0.0f;
+                std::memcpy(&f, &u, 4);
+                return f;
+            };
+            const size_t n_blk = n / 32;
+            const size_t G     = static_cast<size_t>(cols) / 32;
+            const size_t R     = static_cast<size_t>(rows);
+            std::vector<int8_t>   q_data(n);
+            std::vector<uint16_t> s_data(n_blk);
+            const uint8_t* src = raw_t.bytes.data();
+            PJRT_Buffer* q_buf = nullptr;
+            PJRT_Buffer* s_buf = nullptr;
+            const int model_embd = cfg_.get_int("n_embd", 0);
+            const bool use_transpose = (q8_transpose_mode_ >= 0)
+                                           ? (q8_transpose_mode_ != 0)
+                                           : (!using_hardware_pjrt_ ||
+                                              ((cols % 256) == 0 && (model_embd <= 0 || (model_embd % 256) == 0)));
+            if (use_transpose) {
+                // Cache-blocked L1 transpose to TPU 8x128 tile-optimal layout:
+                //   q_data: S8   [cols, rows]  (reshaped to [G, 32, rows] — minor dim rows, 2nd minor 32!)
+                //   s_data: BF16 [G, rows]     (minor dim rows — zero 128-lane padding!)
+                constexpr size_t kRowTile = 64;
+                int8_t tmp[kRowTile][32];
+                for (size_t r0 = 0; r0 < R; r0 += kRowTile) {
+                    const size_t nr = std::min(kRowTile, R - r0);
+                    for (size_t g = 0; g < G; ++g) {
+                        uint16_t* s_dst = s_data.data() + g * R + r0;
+                        for (size_t dr = 0; dr < nr; ++dr) {
+                            const uint8_t* bp = src + ((r0 + dr) * G + g) * 34;
+                            uint16_t d_f16 = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
+                            s_dst[dr] = tpu::f32_to_bf16(f16_to_f32(d_f16));
+                            std::memcpy(tmp[dr], bp + 2, 32);
+                        }
+                        for (size_t j = 0; j < 32; ++j) {
+                            int8_t* q_dst = q_data.data() + (g * 32 + j) * R + r0;
+                            for (size_t dr = 0; dr < nr; ++dr) q_dst[dr] = tmp[dr][j];
+                        }
+                    }
+                }
+                q_buf = upload_buffer(q_data.data(), PJRT_Buffer_Type_S8, {cols, rows});
+                s_buf = upload_buffer(s_data.data(), PJRT_Buffer_Type_BF16, {static_cast<int64_t>(G), rows});
+            } else {
+                for (size_t b = 0; b < n_blk; ++b) {
+                    const uint8_t* bp = src + b * 34;
+                    uint16_t d_f16 = static_cast<uint16_t>(bp[0]) | (static_cast<uint16_t>(bp[1]) << 8);
+                    s_data[b] = tpu::f32_to_bf16(f16_to_f32(d_f16));
+                    std::memcpy(q_data.data() + b * 32, bp + 2, 32);
+                }
+                q_buf = upload_buffer(q_data.data(), PJRT_Buffer_Type_S8, {rows, cols});
+                s_buf = upload_buffer(s_data.data(), PJRT_Buffer_Type_BF16, {rows, static_cast<int64_t>(G)});
+            }
+            if (!q_buf || !s_buf) {
+                destroy_buffer(q_buf);
+                destroy_buffer(s_buf);
+                return false;
+            }
+            WeightBuffer wb;
+            wb.name          = raw_t.name;
+            wb.logical_dims  = raw_t.dims;
+            wb.rows          = rows;
+            wb.cols          = cols;
+            wb.q_group_size  = 32;
+            wb.q8_transposed = use_transpose;
+            wb.orig_dtype    = raw_t.dtype;
+            wb.pjrt_dtype    = PJRT_Buffer_Type_S8;
+            wb.device_buf    = q_buf;
+            wb.scale_buf     = s_buf;
+            weights_[raw_t.name] = std::move(wb);
+            weight_order_.push_back(raw_t.name);
+            out_weight_shapes[raw_t.name] = TensorShape{raw_t.dims, DType::Q8_0, n + n_blk * 2u};
+            continue;
+        }
+
         std::vector<float> f32_data;
         std::string dec_err;
         if (!io::decode_tensor_f32(raw_t, f32_data, &dec_err)) {
@@ -4476,13 +5407,12 @@ bool TpuBackend::load_parsed_model(const io::ParsedModel& parsed,
                          raw_t.name.c_str(), dec_err.c_str());
             return false;
         }
-        const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(cols);
         if (f32_data.size() != n) return false;
 
-        // Quantized 2D weights & BF16 weights upload cleanly to TPU-native BF16 (when preferred or quantized)
-        const bool is_2d = (raw_t.dims.size() == 2);
-        const bool store_bf16 = is_2d && (prefer_bf16_weights_ || raw_t.dtype == DType::BF16 ||
-                                          dtype_is_quantized(raw_t.dtype));
+        // Quantized 2D weights & BF16 weights upload cleanly to TPU-native BF16 (unless LLMOO_TPU_DTYPE=f32)
+        const bool store_bf16 = !force_f32_weights_ && is_2d &&
+                                (prefer_bf16_weights_ || raw_t.dtype == DType::BF16 ||
+                                 dtype_is_quantized(raw_t.dtype));
         if (!upload_weight_from_f32(raw_t.name, raw_t.dims, rows, cols, raw_t.dtype, f32_data, store_bf16)) {
             return false;
         }
@@ -4585,7 +5515,8 @@ bool TpuBackend::init_empty(const ModelConfig&            cfg,
             for (float& v : data) v = dist(rng);
         }
 
-        const bool store_bf16 = (p.shape.size() == 2) && (prefer_bf16_weights_ || p.dtype == DType::BF16);
+        const bool store_bf16 = !force_f32_weights_ && (p.shape.size() == 2) &&
+                                (prefer_bf16_weights_ || p.dtype == DType::BF16);
         if (!upload_weight_from_f32(p.name, p.shape, rows, cols, p.dtype, data, store_bf16)) {
             return false;
         }
@@ -4599,13 +5530,17 @@ bool TpuBackend::init_caches(const CompiledIR& compiled) {
     clear_caches();
     for (const auto& spec : compiled.caches) {
         CacheBank bank;
-        bank.spec = spec;
+        bank.spec       = spec;
+        const bool bf16 = use_bf16_kv_ && (spec.mode == CacheMode::Append || spec.mode == CacheMode::Ring);
+        bank.pjrt_dtype = bf16 ? PJRT_Buffer_Type_BF16 : PJRT_Buffer_Type_F32;
         bank.layer_bufs.resize(static_cast<size_t>(spec.n_layers), nullptr);
         bank.filled.assign(static_cast<size_t>(spec.n_layers), 0);
-        std::vector<float> zeros(static_cast<size_t>(spec.length) * static_cast<size_t>(spec.feature_dim), 0.0f);
+        const size_t n_elems = static_cast<size_t>(spec.length) * static_cast<size_t>(spec.feature_dim);
+        const size_t n_bytes = n_elems * (bf16 ? sizeof(uint16_t) : sizeof(float));
+        std::vector<uint8_t> zeros(n_bytes, 0);
         for (int l = 0; l < spec.n_layers; ++l) {
             bank.layer_bufs[static_cast<size_t>(l)] =
-                upload_buffer(zeros.data(), PJRT_Buffer_Type_F32, {spec.length, spec.feature_dim});
+                upload_buffer(zeros.data(), bank.pjrt_dtype, {spec.length, spec.feature_dim});
             if (!bank.layer_bufs[static_cast<size_t>(l)]) return false;
         }
         caches_.emplace(spec.name, std::move(bank));
@@ -4615,10 +5550,12 @@ bool TpuBackend::init_caches(const CompiledIR& compiled) {
 
 void TpuBackend::reset_caches() {
     for (auto& [_, bank] : caches_) {
-        std::vector<float> zeros(static_cast<size_t>(bank.spec.length) * static_cast<size_t>(bank.spec.feature_dim), 0.0f);
+        const size_t n_elems = static_cast<size_t>(bank.spec.length) * static_cast<size_t>(bank.spec.feature_dim);
+        const size_t n_bytes = n_elems * ((bank.pjrt_dtype == PJRT_Buffer_Type_BF16) ? sizeof(uint16_t) : sizeof(float));
+        std::vector<uint8_t> zeros(n_bytes, 0);
         for (size_t l = 0; l < bank.layer_bufs.size(); ++l) {
             destroy_buffer(bank.layer_bufs[l]);
-            bank.layer_bufs[l] = upload_buffer(zeros.data(), PJRT_Buffer_Type_F32,
+            bank.layer_bufs[l] = upload_buffer(zeros.data(), bank.pjrt_dtype,
                                                {bank.spec.length, bank.spec.feature_dim});
         }
         std::fill(bank.filled.begin(), bank.filled.end(), 0);
@@ -4646,17 +5583,65 @@ int TpuBackend::resolve_input_dim(const CompiledIR& compiled) const {
     return cfg_.get_any_or<int>({"input_dim", "in_dim"}, 0);
 }
 
+namespace {
+
+// Check whether a causal Append-KV model can safely pad variable prefill lengths to power-of-2 buckets
+// (trailing padded tokens cannot influence positions 0..L-1 under causal attention, and are overwritten by decode).
+bool can_bucket_prefill_ir(const CompiledIR& compiled) {
+    bool has_append = false;
+    for (const auto& c : compiled.caches) {
+        if (c.mode == CacheMode::Append) has_append = true;
+        else return false;
+    }
+    if (!has_append) return false;
+    for (const auto& op : compiled.ir.ops) {
+        switch (op.op) {
+            case OpType::CACHE_RING:
+            case OpType::CACHE_SET:
+            case OpType::BIDIR_ATTENTION:
+            case OpType::CROSS_ATTENTION:
+            case OpType::MEAN_POOL:
+            case OpType::CONV1D:
+            case OpType::CONV2D:
+            case OpType::SPATIAL_2D:
+            case OpType::SPATIAL_MERGE:
+            case OpType::REDUCE_MEAN:
+            case OpType::REDUCE_SUM:
+            case OpType::REDUCE_MAX:
+                return false;
+            case OpType::ROPE_NEOX:
+                if (op.attr.rope_2d) return false;
+                break;
+            default:
+                break;
+        }
+    }
+    return true;
+}
+
+int choose_prefill_bucket(int L) {
+    if (L <= 1) return 1;
+    int b = 16;
+    while (b < L && b < 4096) b <<= 1;
+    return (b >= L) ? b : L;
+}
+
+} // namespace
+
 TpuBackend::CompiledExecEntry* TpuBackend::get_or_compile_forward(const CompiledIR& compiled,
                                                                   int               seq_len,
                                                                   bool              is_token_mode,
                                                                   bool              greedy_argmax,
-                                                                  bool              return_all_rows) {
+                                                                  bool              return_all_rows,
+                                                                  bool              use_dynamic_last_idx) {
     if (!pjrt_ready_ || !api_->PJRT_Client_Compile) return nullptr;
 
     uint64_t key = hash_compiled_ir(compiled);
     hash_mix(key, weight_generation_);
     hash_mix(key, static_cast<uint64_t>(seq_len));
-    hash_mix(key, (is_token_mode ? 1ULL : 0ULL) | (greedy_argmax ? 2ULL : 0ULL) | (return_all_rows ? 4ULL : 0ULL));
+    hash_mix(key, (is_token_mode ? 1ULL : 0ULL) | (greedy_argmax ? 2ULL : 0ULL) |
+                  (return_all_rows ? 4ULL : 0ULL) | (use_dynamic_last_idx ? 8ULL : 0ULL) |
+                  (use_bf16_kv_ ? 16ULL : 0ULL) | (concat_parallel_weights_ ? 32ULL : 0ULL));
 
     if (auto it = exec_cache_.find(key); it != exec_cache_.end()) {
         last_emitted_mlir_ = it->second.mlir_source;
@@ -4665,14 +5650,17 @@ TpuBackend::CompiledExecEntry* TpuBackend::get_or_compile_forward(const Compiled
 
     std::unordered_map<std::string, WeightMeta> wm;
     for (const auto& [wname, wb] : weights_) {
-        wm[wname] = WeightMeta{wb.name, wb.logical_dims, wb.rows, wb.cols, wb.pjrt_dtype};
+        wm[wname] = WeightMeta{wb.name, wb.logical_dims, wb.rows, wb.cols, wb.q_group_size, wb.q8_transposed, wb.pjrt_dtype};
     }
     std::unordered_map<std::string, CacheMeta> cm;
     for (const auto& [cname, cb] : caches_) {
-        cm[cname] = CacheMeta{cb.spec};
+        cm[cname] = CacheMeta{cb.spec, cb.pjrt_dtype};
     }
 
-    StableHloForwardEmitter emitter(compiled, cfg_, wm, cm, seq_len, is_token_mode, greedy_argmax, return_all_rows);
+    const bool bf16_attn = prefer_bf16_weights_ || use_bf16_kv_;
+    StableHloForwardEmitter emitter(compiled, cfg_, wm, cm, seq_len, is_token_mode, greedy_argmax,
+                                    return_all_rows, /*record_train=*/false,
+                                    bf16_attn, concat_parallel_weights_, use_dynamic_last_idx);
     emitter.predeclare_inputs(is_token_mode ? 0 : resolve_input_dim(compiled));
     emitter.emit_all_ops();
 
@@ -4685,31 +5673,45 @@ TpuBackend::CompiledExecEntry* TpuBackend::get_or_compile_forward(const Compiled
     int    out_cols    = static_cast<int>(primary_out.dims[1]);
 
     if (!return_all_rows) {
-        // Extract ONLY the last token's logits row!
+        // Extract ONLY the last real token's logits row!
         SsaVal last_row;
         if (!lslot.valid_rows_ssa.empty()) {
             SsaVal vlen{lslot.valid_rows_ssa, {}, PJRT_Buffer_Type_S32};
             SsaVal idx = emitter.mb.binary("stablehlo.subtract", vlen, emitter.mb.const_i32(1));
             last_row = emitter.mb.dynamic_slice(primary_out, {idx, emitter.mb.const_i32(0)}, {1, out_cols});
         } else if (primary_out.dims[0] > 1) {
-            last_row = emitter.mb.slice(primary_out, {primary_out.dims[0] - 1, 0}, {primary_out.dims[0], out_cols});
+            if (use_dynamic_last_idx) {
+                last_row = emitter.mb.dynamic_slice(primary_out, {emitter.arg_last_idx, emitter.mb.const_i32(0)}, {1, out_cols});
+            } else {
+                last_row = emitter.mb.slice(primary_out, {primary_out.dims[0] - 1, 0}, {primary_out.dims[0], out_cols});
+            }
         } else {
             last_row = primary_out;
         }
+        last_row = emitter.mb.convert(last_row, PJRT_Buffer_Type_F32);
         if (greedy_argmax) {
             primary_out = emitter.mb.argmax_1d_i32(emitter.mb.reshape(last_row, {out_cols}));
             out_rows    = 1;
             out_cols    = 1;
         } else {
-            primary_out = last_row;
+            // Flatten [1, out_cols] -> 1D [out_cols] so TPU D2H has zero 2D layout ambiguity!
+            primary_out = emitter.mb.reshape(last_row, {out_cols});
             out_rows    = 1;
         }
+    } else {
+        // Flatten 2D [R, C] -> 1D [R*C] inside TPU HBM so XLA guarantees exact C row-major D2H!
+        primary_out = emitter.mb.convert(primary_out, PJRT_Buffer_Type_F32);
+        primary_out = emitter.mb.reshape(primary_out, {static_cast<int64_t>(out_rows) * static_cast<int64_t>(out_cols)});
     }
 
+    // Donate ALL persistent cache HBM buffers in-place via `{tf.aliasing_output = (1 + i) : i32}`!
     std::vector<SsaVal> returns;
     returns.push_back(primary_out);
-    for (const auto& [cname, lidx] : emitter.cache_slot_order) {
-        returns.push_back(emitter.cache_ssa.at(StableHloForwardEmitter::cache_key(cname, lidx)));
+    for (size_t ci = 0; ci < emitter.cache_slot_order.size(); ++ci) {
+        const auto& [cname, lidx] = emitter.cache_slot_order[ci];
+        const std::string k = StableHloForwardEmitter::cache_key(cname, lidx);
+        emitter.mb.set_arg_alias_by_name(emitter.cache_arg_name.at(k), static_cast<int>(1 + ci));
+        returns.push_back(emitter.cache_ssa.at(k));
     }
 
     std::string mlir = emitter.mb.finish("llmoo_tpu", returns);
@@ -4737,7 +5739,11 @@ TpuBackend::CompiledExecEntry* TpuBackend::get_or_compile_forward(const Compiled
     CompiledExecEntry ent;
     ent.executable                   = cargs.executable;
     ent.mlir_source                  = std::move(mlir);
-    ent.weight_arg_names             = std::move(emitter.weight_arg_names);
+    for (const auto& [wn, is_sc] : emitter.weight_arg_refs) {
+        ent.weight_args.push_back(WeightArgRef{wn, is_sc});
+    }
+    ent.padded_seq_len               = seq_len;
+    ent.uses_last_idx_arg            = use_dynamic_last_idx;
     ent.output_rows                  = out_rows;
     ent.output_cols                  = out_cols;
     ent.output_is_dynamic_cache_rows = return_all_rows && !lslot.valid_rows_ssa.empty();
@@ -4750,31 +5756,125 @@ TpuBackend::CompiledExecEntry* TpuBackend::get_or_compile_forward(const Compiled
     return &it->second;
 }
 
+TpuBackend::CompiledDecodeLoopEntry* TpuBackend::get_or_compile_decode_loop(const CompiledIR& compiled,
+                                                                            int               chunk_size) {
+    if (!pjrt_ready_ || !api_->PJRT_Client_Compile || chunk_size <= 0) return nullptr;
+
+    uint64_t key = hash_compiled_ir(compiled);
+    hash_mix(key, weight_generation_);
+    hash_mix(key, static_cast<uint64_t>(chunk_size));
+    hash_mix(key, 0xDEADBEEF0001ULL ^ (use_bf16_kv_ ? 16ULL : 0ULL) ^ (concat_parallel_weights_ ? 32ULL : 0ULL));
+
+    if (auto it = decode_loop_cache_.find(key); it != decode_loop_cache_.end()) {
+        last_emitted_mlir_ = it->second.mlir_source;
+        return &it->second;
+    }
+
+    std::unordered_map<std::string, WeightMeta> wm;
+    for (const auto& [wname, wb] : weights_) {
+        wm[wname] = WeightMeta{wb.name, wb.logical_dims, wb.rows, wb.cols, wb.q_group_size, wb.q8_transposed, wb.pjrt_dtype};
+    }
+    std::unordered_map<std::string, CacheMeta> cm;
+    for (const auto& [cname, cb] : caches_) {
+        cm[cname] = CacheMeta{cb.spec, cb.pjrt_dtype};
+    }
+
+    const bool bf16_attn = prefer_bf16_weights_ || use_bf16_kv_;
+    StableHloForwardEmitter emitter(compiled, cfg_, wm, cm, /*L=*/1, /*tok_mode=*/true,
+                                    /*greedy=*/true, /*all_rows=*/false, /*record_train=*/false,
+                                    bf16_attn, concat_parallel_weights_, /*dyn_last_idx=*/false);
+    std::string mlir = emitter.emit_decode_while_module(chunk_size);
+    if (mlir.empty()) return nullptr;
+    last_emitted_mlir_ = mlir;
+
+    const auto compile_opts = tpu::build_compile_options_proto(1, 1);
+    PJRT_Program prog{};
+    prog.struct_size = PJRT_Program_STRUCT_SIZE;
+    prog.code        = mlir.data();
+    prog.code_size   = mlir.size();
+    prog.format      = "mlir";
+    prog.format_size = 4;
+
+    PJRT_Client_Compile_Args cargs{};
+    cargs.struct_size          = PJRT_Client_Compile_Args_STRUCT_SIZE;
+    cargs.client               = client_;
+    cargs.program              = &prog;
+    cargs.compile_options      = reinterpret_cast<const char*>(compile_opts.data());
+    cargs.compile_options_size = compile_opts.size();
+
+    if (!check_pjrt_error(api_->PJRT_Client_Compile(&cargs), "PJRT_Client_Compile(decode_while)") || !cargs.executable) {
+        return nullptr;
+    }
+
+    CompiledDecodeLoopEntry ent;
+    ent.executable       = cargs.executable;
+    ent.mlir_source      = std::move(mlir);
+    for (const auto& [wn, is_sc] : emitter.weight_arg_refs) {
+        ent.weight_args.push_back(WeightArgRef{wn, is_sc});
+    }
+    ent.chunk_size       = chunk_size;
+    for (const auto& [cname, lidx] : emitter.cache_slot_order) {
+        ent.cache_slots.push_back(CacheSlotRef{cname, lidx});
+    }
+    auto [it, _] = decode_loop_cache_.emplace(key, std::move(ent));
+    return &it->second;
+}
+
 bool TpuBackend::execute(const CompiledIR&           compiled,
                          const std::vector<int32_t>& tokens,
                          int                         n_past,
                          std::vector<float>&         out_logits) {
     if (!pjrt_ready_ || tokens.empty()) return false;
     const int L = static_cast<int>(tokens.size());
-    auto* entry = get_or_compile_forward(compiled, L, /*is_token_mode=*/true,
-                                         /*greedy_argmax=*/false, /*return_all_rows=*/false);
+    int L_pad = L;
+    bool use_dyn_last = false;
+    if (enable_prefill_buckets_ && L > 1 && can_bucket_prefill_ir(compiled)) {
+        int cand = choose_prefill_bucket(L);
+        int min_cap = std::numeric_limits<int>::max();
+        for (const auto& [_, bank] : caches_) min_cap = std::min(min_cap, bank.spec.length);
+        if (cand > L && n_past + cand <= min_cap) {
+            L_pad        = cand;
+            use_dyn_last = true;
+        }
+    }
+
+    auto* entry = get_or_compile_forward(compiled, L_pad, /*is_token_mode=*/true,
+                                         /*greedy_argmax=*/false, /*return_all_rows=*/false,
+                                         use_dyn_last);
     if (!entry) return false;
 
-    PJRT_Buffer* tok_buf   = upload_buffer(tokens.data(), PJRT_Buffer_Type_S32, {L});
-    int32_t npast_val      = static_cast<int32_t>(n_past);
-    PJRT_Buffer* npast_buf = upload_buffer(&npast_val, PJRT_Buffer_Type_S32, {});
-    if (!tok_buf || !npast_buf) {
+    std::vector<int32_t> padded_toks;
+    const int32_t* tok_ptr = tokens.data();
+    if (L_pad > L) {
+        padded_toks.assign(static_cast<size_t>(L_pad), tokens.back());
+        std::copy(tokens.begin(), tokens.end(), padded_toks.begin());
+        tok_ptr = padded_toks.data();
+    }
+
+    PJRT_Buffer* tok_buf  = upload_buffer(tok_ptr, PJRT_Buffer_Type_S32, {L_pad});
+    PJRT_Buffer* meta_buf = nullptr;
+    if (use_dyn_last) {
+        int32_t meta[2] = {static_cast<int32_t>(n_past), static_cast<int32_t>(L - 1)};
+        meta_buf = upload_buffer(meta, PJRT_Buffer_Type_S32, {2});
+    } else {
+        int32_t npast_val = static_cast<int32_t>(n_past);
+        meta_buf = upload_buffer(&npast_val, PJRT_Buffer_Type_S32, {});
+    }
+    if (!tok_buf || !meta_buf) {
         destroy_buffer(tok_buf);
-        destroy_buffer(npast_buf);
+        destroy_buffer(meta_buf);
         return false;
     }
 
     std::vector<PJRT_Buffer*> args;
-    args.reserve(2 + entry->weight_arg_names.size() + entry->cache_slots.size());
+    args.reserve(2 + entry->weight_args.size() + entry->cache_slots.size());
     args.push_back(tok_buf);
-    args.push_back(npast_buf);
-    for (const auto& wn : entry->weight_arg_names) args.push_back(weights_.at(wn).device_buf);
-    for (const auto& cs : entry->cache_slots)      args.push_back(caches_.at(cs.name).layer_bufs[static_cast<size_t>(cs.layer_idx)]);
+    args.push_back(meta_buf);
+    for (const auto& wa : entry->weight_args) {
+        const auto& wb = weights_.at(wa.name);
+        args.push_back(wa.is_scale ? wb.scale_buf : wb.device_buf);
+    }
+    for (const auto& cs : entry->cache_slots) args.push_back(caches_.at(cs.name).layer_bufs[static_cast<size_t>(cs.layer_idx)]);
 
     const size_t n_outs = 1 + entry->cache_slots.size();
     std::vector<PJRT_Buffer*> out_bufs(n_outs, nullptr);
@@ -4783,7 +5883,7 @@ bool TpuBackend::execute(const CompiledIR&           compiled,
     PJRT_Event*         done_ev      = nullptr;
 
     PJRT_ExecuteOptions opts{};
-    opts.struct_size = PJRT_ExecuteOptions_STRUCT_SIZE;
+    opts.struct_size = sizeof(PJRT_ExecuteOptions);
 
     PJRT_LoadedExecutable_Execute_Args ex{};
     ex.struct_size            = PJRT_LoadedExecutable_Execute_Args_STRUCT_SIZE;
@@ -4798,13 +5898,13 @@ bool TpuBackend::execute(const CompiledIR&           compiled,
     const bool ok = check_pjrt_error(api_->PJRT_LoadedExecutable_Execute(&ex), "PJRT_LoadedExecutable_Execute");
     if (done_ev) await_and_destroy_event(done_ev, "Execute event");
     destroy_buffer(tok_buf);
-    destroy_buffer(npast_buf);
+    destroy_buffer(meta_buf);
     if (!ok || !out_bufs[0]) {
         for (auto*& ob : out_bufs) destroy_buffer(ob);
         return false;
     }
 
-    // Replace resident HBM cache buffers in-place (zero host copy!)
+    // Replace resident HBM cache buffers in-place (zero-copy donated HBM buffers!)
     for (size_t i = 0; i < entry->cache_slots.size(); ++i) {
         const auto& cs = entry->cache_slots[i];
         auto& bank = caches_.at(cs.name);
@@ -4827,25 +5927,55 @@ bool TpuBackend::execute_greedy(const CompiledIR&           compiled,
                                 int32_t&                    out_next_token) {
     if (!pjrt_ready_ || tokens.empty()) return false;
     const int L = static_cast<int>(tokens.size());
-    auto* entry = get_or_compile_forward(compiled, L, /*is_token_mode=*/true,
-                                         /*greedy_argmax=*/true, /*return_all_rows=*/false);
+    int L_pad = L;
+    bool use_dyn_last = false;
+    if (enable_prefill_buckets_ && L > 1 && can_bucket_prefill_ir(compiled)) {
+        int cand = choose_prefill_bucket(L);
+        int min_cap = std::numeric_limits<int>::max();
+        for (const auto& [_, bank] : caches_) min_cap = std::min(min_cap, bank.spec.length);
+        if (cand > L && n_past + cand <= min_cap) {
+            L_pad        = cand;
+            use_dyn_last = true;
+        }
+    }
+
+    auto* entry = get_or_compile_forward(compiled, L_pad, /*is_token_mode=*/true,
+                                         /*greedy_argmax=*/true, /*return_all_rows=*/false,
+                                         use_dyn_last);
     if (!entry) return false;
 
-    PJRT_Buffer* tok_buf   = upload_buffer(tokens.data(), PJRT_Buffer_Type_S32, {L});
-    int32_t npast_val      = static_cast<int32_t>(n_past);
-    PJRT_Buffer* npast_buf = upload_buffer(&npast_val, PJRT_Buffer_Type_S32, {});
-    if (!tok_buf || !npast_buf) {
+    std::vector<int32_t> padded_toks;
+    const int32_t* tok_ptr = tokens.data();
+    if (L_pad > L) {
+        padded_toks.assign(static_cast<size_t>(L_pad), tokens.back());
+        std::copy(tokens.begin(), tokens.end(), padded_toks.begin());
+        tok_ptr = padded_toks.data();
+    }
+
+    PJRT_Buffer* tok_buf  = upload_buffer(tok_ptr, PJRT_Buffer_Type_S32, {L_pad});
+    PJRT_Buffer* meta_buf = nullptr;
+    if (use_dyn_last) {
+        int32_t meta[2] = {static_cast<int32_t>(n_past), static_cast<int32_t>(L - 1)};
+        meta_buf = upload_buffer(meta, PJRT_Buffer_Type_S32, {2});
+    } else {
+        int32_t npast_val = static_cast<int32_t>(n_past);
+        meta_buf = upload_buffer(&npast_val, PJRT_Buffer_Type_S32, {});
+    }
+    if (!tok_buf || !meta_buf) {
         destroy_buffer(tok_buf);
-        destroy_buffer(npast_buf);
+        destroy_buffer(meta_buf);
         return false;
     }
 
     std::vector<PJRT_Buffer*> args;
-    args.reserve(2 + entry->weight_arg_names.size() + entry->cache_slots.size());
+    args.reserve(2 + entry->weight_args.size() + entry->cache_slots.size());
     args.push_back(tok_buf);
-    args.push_back(npast_buf);
-    for (const auto& wn : entry->weight_arg_names) args.push_back(weights_.at(wn).device_buf);
-    for (const auto& cs : entry->cache_slots)      args.push_back(caches_.at(cs.name).layer_bufs[static_cast<size_t>(cs.layer_idx)]);
+    args.push_back(meta_buf);
+    for (const auto& wa : entry->weight_args) {
+        const auto& wb = weights_.at(wa.name);
+        args.push_back(wa.is_scale ? wb.scale_buf : wb.device_buf);
+    }
+    for (const auto& cs : entry->cache_slots) args.push_back(caches_.at(cs.name).layer_bufs[static_cast<size_t>(cs.layer_idx)]);
 
     const size_t n_outs = 1 + entry->cache_slots.size();
     std::vector<PJRT_Buffer*> out_bufs(n_outs, nullptr);
@@ -4854,7 +5984,7 @@ bool TpuBackend::execute_greedy(const CompiledIR&           compiled,
     PJRT_Event*         done_ev      = nullptr;
 
     PJRT_ExecuteOptions opts{};
-    opts.struct_size = PJRT_ExecuteOptions_STRUCT_SIZE;
+    opts.struct_size = sizeof(PJRT_ExecuteOptions);
 
     PJRT_LoadedExecutable_Execute_Args ex{};
     ex.struct_size            = PJRT_LoadedExecutable_Execute_Args_STRUCT_SIZE;
@@ -4869,7 +5999,7 @@ bool TpuBackend::execute_greedy(const CompiledIR&           compiled,
     const bool ok = check_pjrt_error(api_->PJRT_LoadedExecutable_Execute(&ex), "PJRT_LoadedExecutable_Execute(greedy)");
     if (done_ev) await_and_destroy_event(done_ev, "Execute(greedy) event");
     destroy_buffer(tok_buf);
-    destroy_buffer(npast_buf);
+    destroy_buffer(meta_buf);
     if (!ok || !out_bufs[0]) {
         for (auto*& ob : out_bufs) destroy_buffer(ob);
         return false;
@@ -4892,6 +6022,124 @@ bool TpuBackend::execute_greedy(const CompiledIR&           compiled,
     return dl_ok;
 }
 
+bool TpuBackend::decode_greedy_steps(const CompiledIR&     compiled,
+                                     int32_t               first_token,
+                                     int                   n_past,
+                                     int                   n_steps,
+                                     int                   eos_id,
+                                     int                   bos_id,
+                                     bool                  stop_on_eos,
+                                     std::vector<int32_t>& out_tokens) {
+    out_tokens.clear();
+    if (!pjrt_ready_) return false;
+    if (n_steps <= 0) return true;
+    if (n_steps == 1 || decode_chunk_size_ <= 1) {
+        return Backend::decode_greedy_steps(compiled, first_token, n_past, n_steps,
+                                            eos_id, bos_id, stop_on_eos, out_tokens);
+    }
+
+    const int chunk = decode_chunk_size_;
+    auto* entry = get_or_compile_decode_loop(compiled, chunk);
+    if (!entry) {
+        return Backend::decode_greedy_steps(compiled, first_token, n_past, n_steps,
+                                            eos_id, bos_id, stop_on_eos, out_tokens);
+    }
+
+    out_tokens.reserve(static_cast<size_t>(n_steps));
+    std::vector<int32_t> host_packed(static_cast<size_t>(chunk + 1), 0);
+    std::vector<PJRT_Buffer*> args;
+    args.reserve(1 + entry->weight_args.size() + entry->cache_slots.size());
+    const size_t n_outs = 1 + entry->cache_slots.size();
+    std::vector<PJRT_Buffer*> out_bufs(n_outs, nullptr);
+
+    int32_t cur_tok  = first_token;
+    int     cur_past = n_past;
+    int     rem      = n_steps;
+
+    while (rem > 0) {
+        const int run_steps = std::min(rem, chunk);
+        int32_t ctrl[6] = {
+            cur_tok,
+            static_cast<int32_t>(cur_past),
+            static_cast<int32_t>(run_steps),
+            static_cast<int32_t>(eos_id),
+            static_cast<int32_t>(bos_id),
+            stop_on_eos ? 1 : 0,
+        };
+        PJRT_Buffer* ctrl_buf = upload_buffer(ctrl, PJRT_Buffer_Type_S32, {6});
+        if (!ctrl_buf) return false;
+
+        args.clear();
+        args.push_back(ctrl_buf);
+        for (const auto& wa : entry->weight_args) {
+            const auto& wb = weights_.at(wa.name);
+            args.push_back(wa.is_scale ? wb.scale_buf : wb.device_buf);
+        }
+        for (const auto& cs : entry->cache_slots) args.push_back(caches_.at(cs.name).layer_bufs[static_cast<size_t>(cs.layer_idx)]);
+
+        std::fill(out_bufs.begin(), out_bufs.end(), nullptr);
+        PJRT_Buffer* const* arg_lists[1] = {args.data()};
+        PJRT_Buffer**       out_lists[1] = {out_bufs.data()};
+        PJRT_Event*         done_ev      = nullptr;
+
+        PJRT_ExecuteOptions opts{};
+        opts.struct_size = sizeof(PJRT_ExecuteOptions);
+
+        PJRT_LoadedExecutable_Execute_Args ex{};
+        ex.struct_size            = PJRT_LoadedExecutable_Execute_Args_STRUCT_SIZE;
+        ex.executable             = entry->executable;
+        ex.options                = &opts;
+        ex.argument_lists         = arg_lists;
+        ex.num_devices            = 1;
+        ex.num_args               = args.size();
+        ex.output_lists           = out_lists;
+        ex.device_complete_events = &done_ev;
+
+        const bool ok = check_pjrt_error(api_->PJRT_LoadedExecutable_Execute(&ex),
+                                         "PJRT_LoadedExecutable_Execute(decode_while)");
+        if (done_ev) await_and_destroy_event(done_ev, "Execute(decode_while) event");
+        destroy_buffer(ctrl_buf);
+        if (!ok || !out_bufs[0]) {
+            for (auto*& ob : out_bufs) destroy_buffer(ob);
+            return false;
+        }
+
+        // Download compact [actual_steps, tok_0..tok_(chunk-1)] (260 bytes for chunk=64!)
+        const bool dl_ok = download_buffer(out_bufs[0], host_packed.data(),
+                                           host_packed.size() * sizeof(int32_t));
+        destroy_buffer(out_bufs[0]);
+
+        const int actual_steps = dl_ok ? std::clamp<int>(host_packed[0], 0, run_steps) : 0;
+
+        // Swap donated HBM cache buffers in-place (zero host copy!)
+        for (size_t i = 0; i < entry->cache_slots.size(); ++i) {
+            const auto& cs = entry->cache_slots[i];
+            auto& bank = caches_.at(cs.name);
+            destroy_buffer(bank.layer_bufs[static_cast<size_t>(cs.layer_idx)]);
+            bank.layer_bufs[static_cast<size_t>(cs.layer_idx)] = out_bufs[1 + i];
+            bank.filled[static_cast<size_t>(cs.layer_idx)] =
+                (bank.spec.mode == CacheMode::Set) ? std::min(1, bank.spec.length)
+                                                   : std::min(bank.spec.length, cur_past + actual_steps);
+        }
+        if (!dl_ok) return false;
+
+        bool hit_eos = false;
+        for (int s = 0; s < actual_steps; ++s) {
+            const int32_t t = host_packed[static_cast<size_t>(1 + s)];
+            out_tokens.push_back(t);
+            cur_tok = t;
+            if (stop_on_eos && (t == eos_id || t == bos_id)) {
+                hit_eos = true;
+                break;
+            }
+        }
+        cur_past += actual_steps;
+        rem      -= actual_steps;
+        if (hit_eos || actual_steps < run_steps) break;
+    }
+    return true;
+}
+
 bool TpuBackend::forward_batch(const CompiledIR&         compiled,
                                const std::vector<float>& inputs,
                                int                       batch_size,
@@ -4912,11 +6160,14 @@ bool TpuBackend::forward_batch(const CompiledIR&         compiled,
     }
 
     std::vector<PJRT_Buffer*> args;
-    args.reserve(2 + entry->weight_arg_names.size() + entry->cache_slots.size());
+    args.reserve(2 + entry->weight_args.size() + entry->cache_slots.size());
     args.push_back(in_buf);
     args.push_back(npast_buf);
-    for (const auto& wn : entry->weight_arg_names) args.push_back(weights_.at(wn).device_buf);
-    for (const auto& cs : entry->cache_slots)      args.push_back(caches_.at(cs.name).layer_bufs[static_cast<size_t>(cs.layer_idx)]);
+    for (const auto& wa : entry->weight_args) {
+        const auto& wb = weights_.at(wa.name);
+        args.push_back(wa.is_scale ? wb.scale_buf : wb.device_buf);
+    }
+    for (const auto& cs : entry->cache_slots) args.push_back(caches_.at(cs.name).layer_bufs[static_cast<size_t>(cs.layer_idx)]);
 
     const size_t n_outs = 1 + entry->cache_slots.size();
     std::vector<PJRT_Buffer*> out_bufs(n_outs, nullptr);
@@ -4925,7 +6176,7 @@ bool TpuBackend::forward_batch(const CompiledIR&         compiled,
     PJRT_Event*         done_ev      = nullptr;
 
     PJRT_ExecuteOptions opts{};
-    opts.struct_size = PJRT_ExecuteOptions_STRUCT_SIZE;
+    opts.struct_size = sizeof(PJRT_ExecuteOptions);
 
     PJRT_LoadedExecutable_Execute_Args ex{};
     ex.struct_size            = PJRT_LoadedExecutable_Execute_Args_STRUCT_SIZE;
@@ -4998,16 +6249,15 @@ TpuBackend::CompiledTrainEntry* TpuBackend::get_or_compile_train(const CompiledI
 
     std::unordered_map<std::string, WeightMeta> wm;
     for (const auto& [wname, wb] : weights_) {
-        wm[wname] = WeightMeta{wb.name, wb.logical_dims, wb.rows, wb.cols, wb.pjrt_dtype};
+        wm[wname] = WeightMeta{wb.name, wb.logical_dims, wb.rows, wb.cols, wb.q_group_size, wb.q8_transposed, wb.pjrt_dtype};
     }
-    std::unordered_map<std::string, CacheMeta> cm;
-    for (const auto& [cname, cb] : caches_) {
-        cm[cname] = CacheMeta{cb.spec};
-    }
-
     TrainEmitResult tr;
     const int in_dim = (loss_mode == 1) ? 0 : resolve_input_dim(compiled);
-    if (!emit_stablehlo_train_module(compiled, cfg_, wm, cm, batch_or_seq, in_dim,
+    std::unordered_map<std::string, CacheMeta> cm_train;
+    for (const auto& [cname, cb] : caches_) {
+        cm_train[cname] = CacheMeta{cb.spec, cb.pjrt_dtype};
+    }
+    if (!emit_stablehlo_train_module(compiled, cfg_, wm, cm_train, batch_or_seq, in_dim,
                                      loss_mode, train_cfg, max_grad_norm, tr)) {
         return nullptr;
     }
@@ -5123,7 +6373,7 @@ bool TpuBackend::run_train_common(const CompiledIR&           compiled,
     PJRT_Event*         done_ev      = nullptr;
 
     PJRT_ExecuteOptions opts{};
-    opts.struct_size = PJRT_ExecuteOptions_STRUCT_SIZE;
+    opts.struct_size = sizeof(PJRT_ExecuteOptions);
 
     PJRT_LoadedExecutable_Execute_Args ex{};
     ex.struct_size            = PJRT_LoadedExecutable_Execute_Args_STRUCT_SIZE;
@@ -5223,12 +6473,37 @@ bool TpuBackend::export_weights_f32(std::vector<io::ExportTensorF32>& out_tensor
         const auto& wb = weights_.at(name);
         const size_t n = static_cast<size_t>(wb.rows) * static_cast<size_t>(wb.cols);
         std::vector<float> data(n, 0.0f);
-        if (wb.pjrt_dtype == PJRT_Buffer_Type_BF16) {
+        if (wb.pjrt_dtype == PJRT_Buffer_Type_S8 && wb.scale_buf && wb.q_group_size > 0) {
+            std::vector<int8_t>   qs(n, 0);
+            const int64_t G = wb.cols / wb.q_group_size;
+            std::vector<uint16_t> sc(n / static_cast<size_t>(wb.q_group_size), 0);
+            if (wb.q8_transposed) {
+                if (!download_buffer_row_major(wb.device_buf, PJRT_Buffer_Type_S8, wb.cols, wb.rows, qs.data(), n)) return false;
+                if (!download_buffer_row_major(wb.scale_buf, PJRT_Buffer_Type_BF16, G, wb.rows, sc.data(), sc.size() * sizeof(uint16_t))) return false;
+            } else {
+                if (!download_buffer_row_major(wb.device_buf, PJRT_Buffer_Type_S8, wb.rows, wb.cols, qs.data(), n)) return false;
+                if (!download_buffer_row_major(wb.scale_buf, PJRT_Buffer_Type_BF16, wb.rows, G, sc.data(), sc.size() * sizeof(uint16_t))) return false;
+            }
+            const size_t gsz = static_cast<size_t>(wb.q_group_size);
+            if (wb.q8_transposed) {
+                const size_t R = static_cast<size_t>(wb.rows);
+                const size_t K = static_cast<size_t>(wb.cols);
+                for (size_t r = 0; r < R; ++r) {
+                    for (size_t k = 0; k < K; ++k) {
+                        data[r * K + k] = static_cast<float>(qs[k * R + r]) * tpu::bf16_to_f32(sc[(k / gsz) * R + r]);
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < n; ++i) {
+                    data[i] = static_cast<float>(qs[i]) * tpu::bf16_to_f32(sc[i / gsz]);
+                }
+            }
+        } else if (wb.pjrt_dtype == PJRT_Buffer_Type_BF16) {
             std::vector<uint16_t> bf16(n, 0);
-            if (!download_buffer(wb.device_buf, bf16.data(), n * sizeof(uint16_t))) return false;
+            if (!download_buffer_row_major(wb.device_buf, PJRT_Buffer_Type_BF16, wb.rows, wb.cols, bf16.data(), n * sizeof(uint16_t))) return false;
             for (size_t i = 0; i < n; ++i) data[i] = tpu::bf16_to_f32(bf16[i]);
         } else {
-            if (!download_buffer(wb.device_buf, data.data(), n * sizeof(float))) return false;
+            if (!download_buffer_row_major(wb.device_buf, PJRT_Buffer_Type_F32, wb.rows, wb.cols, data.data(), n * sizeof(float))) return false;
         }
         std::vector<int64_t> dims = wb.logical_dims;
         if (dims.empty()) dims = (wb.rows == 1) ? std::vector<int64_t>{wb.cols} : std::vector<int64_t>{wb.cols, wb.rows};
@@ -5252,6 +6527,27 @@ bool TpuBackend::execute_ragged_paged(const CompiledIR&          compiled,
     if (!pjrt_ready_ || env.cu_seqlens.size() < 2) return false;
     const size_t B = env.cu_seqlens.size() - 1;
     out_seq_last_logits.clear();
+
+    auto upload_cache_f32 = [&](const CacheBank& bank, const std::vector<float>& host_f32) -> PJRT_Buffer* {
+        const std::vector<int64_t> dims = {bank.spec.length, bank.spec.feature_dim};
+        if (bank.pjrt_dtype == PJRT_Buffer_Type_BF16) {
+            std::vector<uint16_t> bf(host_f32.size());
+            for (size_t i = 0; i < host_f32.size(); ++i) bf[i] = tpu::f32_to_bf16(host_f32[i]);
+            return upload_buffer(bf.data(), PJRT_Buffer_Type_BF16, dims);
+        }
+        return upload_buffer(host_f32.data(), PJRT_Buffer_Type_F32, dims);
+    };
+    auto download_cache_f32 = [&](const CacheBank& bank, PJRT_Buffer* buf, std::vector<float>& host_f32) {
+        if (bank.pjrt_dtype == PJRT_Buffer_Type_BF16) {
+            std::vector<uint16_t> bf(host_f32.size(), 0);
+            download_buffer_row_major(buf, PJRT_Buffer_Type_BF16, bank.spec.length, bank.spec.feature_dim,
+                                      bf.data(), bf.size() * sizeof(uint16_t));
+            for (size_t i = 0; i < host_f32.size(); ++i) host_f32[i] = tpu::bf16_to_f32(bf[i]);
+        } else {
+            download_buffer_row_major(buf, PJRT_Buffer_Type_F32, bank.spec.length, bank.spec.feature_dim,
+                                      host_f32.data(), host_f32.size() * sizeof(float));
+        }
+    };
 
     for (size_t b = 0; b < B; ++b) {
         const int32_t t0 = env.cu_seqlens[b];
@@ -5302,7 +6598,7 @@ bool TpuBackend::execute_ragged_paged(const CompiledIR&          compiled,
                         if (l < bank.filled.size()) bank.filled[l] = p_end;
                     }
                     destroy_buffer(bank.layer_bufs[l]);
-                    bank.layer_bufs[l] = upload_buffer(host_buf.data(), PJRT_Buffer_Type_F32, {C, D});
+                    bank.layer_bufs[l] = upload_cache_f32(bank, host_buf);
                 }
             } else if (auto* sb = pool.find_slot_bank(cname);
                        sb && state_slot >= 0 && state_slot < sb->max_concurrent_seqs) {
@@ -5313,14 +6609,14 @@ bool TpuBackend::execute_ragged_paged(const CompiledIR&          compiled,
                     std::copy_n(sb->layers[l].data() + static_cast<size_t>(state_slot) * stride,
                                 static_cast<size_t>(slen) * static_cast<size_t>(D), host_buf.data());
                     destroy_buffer(bank.layer_bufs[l]);
-                    bank.layer_bufs[l] = upload_buffer(host_buf.data(), PJRT_Buffer_Type_F32, {C, D});
+                    bank.layer_bufs[l] = upload_cache_f32(bank, host_buf);
                     if (l < bank.filled.size()) bank.filled[l] = (n_past_start > 0) ? C : 0;
                 }
             } else {
                 std::vector<float> zeros(n_elems, 0.0f);
                 for (size_t l = 0; l < bank.layer_bufs.size(); ++l) {
                     destroy_buffer(bank.layer_bufs[l]);
-                    bank.layer_bufs[l] = upload_buffer(zeros.data(), PJRT_Buffer_Type_F32, {C, D});
+                    bank.layer_bufs[l] = upload_cache_f32(bank, zeros);
                     if (l < bank.filled.size()) bank.filled[l] = 0;
                 }
             }
@@ -5349,7 +6645,7 @@ bool TpuBackend::execute_ragged_paged(const CompiledIR&          compiled,
                 const int phys = pt[static_cast<size_t>(lp)];
                 std::vector<float> host_buf(static_cast<size_t>(C) * static_cast<size_t>(D));
                 for (size_t l = 0; l < bank.layer_bufs.size() && l < pb->layers.size(); ++l) {
-                    download_buffer(bank.layer_bufs[l], host_buf.data(), host_buf.size() * sizeof(float));
+                    download_cache_f32(bank, bank.layer_bufs[l], host_buf);
                     float* dst = pb->layers[l].data() +
                                  (static_cast<size_t>(phys) * static_cast<size_t>(ps) + static_cast<size_t>(off)) * static_cast<size_t>(D);
                     std::copy_n(host_buf.data() + static_cast<size_t>(pos % C) * static_cast<size_t>(D), D, dst);
@@ -5369,7 +6665,7 @@ bool TpuBackend::execute_ragged_paged(const CompiledIR&          compiled,
                 const int ps = pb->page_size;
                 std::vector<float> host_buf(n_elems);
                 for (size_t l = 0; l < bank.layer_bufs.size() && l < pb->layers.size(); ++l) {
-                    download_buffer(bank.layer_bufs[l], host_buf.data(), n_elems * sizeof(float));
+                    download_cache_f32(bank, bank.layer_bufs[l], host_buf);
                     for (int32_t t = t0; t < t1; ++t) {
                         const int pos = (static_cast<size_t>(t) < env.pos_ids.size())
                                             ? env.pos_ids[static_cast<size_t>(t)]
@@ -5390,7 +6686,7 @@ bool TpuBackend::execute_ragged_paged(const CompiledIR&          compiled,
                 const size_t stride = static_cast<size_t>(sb->state_len) * static_cast<size_t>(D);
                 std::vector<float> host_buf(n_elems);
                 for (size_t l = 0; l < bank.layer_bufs.size() && l < sb->layers.size(); ++l) {
-                    download_buffer(bank.layer_bufs[l], host_buf.data(), n_elems * sizeof(float));
+                    download_cache_f32(bank, bank.layer_bufs[l], host_buf);
                     std::copy_n(host_buf.data(), static_cast<size_t>(slen) * static_cast<size_t>(D),
                                 sb->layers[l].data() + static_cast<size_t>(state_slot) * stride);
                 }

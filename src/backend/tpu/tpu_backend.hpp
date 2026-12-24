@@ -29,6 +29,8 @@ struct StableHloValidationReport {
     size_t                   reduce_count               = 0;
     size_t                   convolution_count          = 0;
     size_t                   gather_count               = 0;
+    size_t                   aliasing_output_count      = 0;
+    size_t                   while_count                = 0;
     std::vector<std::string> ops_seen;
 };
 
@@ -128,6 +130,15 @@ public:
                         int                         n_past,
                         int32_t&                    out_next_token) override;
 
+    bool decode_greedy_steps(const CompiledIR&     compiled,
+                             int32_t               first_token,
+                             int                   n_past,
+                             int                   n_steps,
+                             int                   eos_id,
+                             int                   bos_id,
+                             bool                  stop_on_eos,
+                             std::vector<int32_t>& out_tokens) override;
+
     bool forward_batch(const CompiledIR&         compiled,
                        const std::vector<float>& inputs,
                        int                       batch_size,
@@ -183,8 +194,12 @@ public:
     const std::string& last_emitted_mlir() const noexcept { return last_emitted_mlir_; }
     size_t             compiled_executable_cache_size() const noexcept { return exec_cache_.size(); }
 
-    void set_prefer_bf16_weights(bool v) noexcept { prefer_bf16_weights_ = v; }
+    void set_prefer_bf16_weights(bool v) noexcept {
+        prefer_bf16_weights_ = v;
+        if (v) force_f32_weights_ = false;
+    }
     bool prefer_bf16_weights() const noexcept { return prefer_bf16_weights_; }
+    bool use_bf16_kv_cache() const noexcept { return use_bf16_kv_; }
 
     size_t           weight_buffer_device_bytes(const std::string& name) const;
     PJRT_Buffer_Type weight_buffer_type(const std::string& name) const;
@@ -193,17 +208,26 @@ private:
     struct WeightBuffer {
         std::string          name;
         std::vector<int64_t> logical_dims; // llmoo dims (e.g. [in, out] or [dim] or 3D/4D)
-        int                  rows        = 1; // row-major matrix rows (out_features)
-        int                  cols        = 1; // row-major matrix cols (in_features)
-        DType                orig_dtype  = DType::F32;
-        PJRT_Buffer_Type     pjrt_dtype  = PJRT_Buffer_Type_F32;
-        PJRT_Buffer*         device_buf  = nullptr;
-        PJRT_Buffer*         adam_m_buf  = nullptr;
-        PJRT_Buffer*         adam_v_buf  = nullptr;
+        int                  rows          = 1; // row-major matrix rows (out_features)
+        int                  cols          = 1; // row-major matrix cols (in_features)
+        int                  q_group_size  = 0; // 32 for on-device Q8_0 (S8 weights + BF16 block scales)
+        bool                 q8_transposed = false; // true: S8 [cols, rows] + BF16 [cols/32, rows] (TPU 8x128 tile-optimal)
+        DType                orig_dtype    = DType::F32;
+        PJRT_Buffer_Type     pjrt_dtype   = PJRT_Buffer_Type_F32;
+        PJRT_Buffer*         device_buf   = nullptr;
+        PJRT_Buffer*         scale_buf    = nullptr; // BF16 [rows, cols/q_group_size] when q_group_size > 0
+        PJRT_Buffer*         adam_m_buf   = nullptr;
+        PJRT_Buffer*         adam_v_buf   = nullptr;
+    };
+
+    struct WeightArgRef {
+        std::string name;
+        bool        is_scale = false;
     };
 
     struct CacheBank {
         ResolvedCacheSpec         spec;
+        PJRT_Buffer_Type          pjrt_dtype = PJRT_Buffer_Type_F32;
         std::vector<PJRT_Buffer*> layer_bufs; // each [length, feature_dim] in HBM
         std::vector<int>          filled;
     };
@@ -216,12 +240,22 @@ private:
     struct CompiledExecEntry {
         PJRT_LoadedExecutable*    executable = nullptr;
         std::string               mlir_source;
-        std::vector<std::string>  weight_arg_names;
+        std::vector<WeightArgRef> weight_args;
         std::vector<CacheSlotRef> cache_slots;
+        int                       padded_seq_len    = 1;
+        bool                      uses_last_idx_arg = false;
         int                       output_rows = 1;
         int                       output_cols = 0;
         bool                      output_is_dynamic_cache_rows = false;
         int                       dynamic_cache_cap            = 0;
+    };
+
+    struct CompiledDecodeLoopEntry {
+        PJRT_LoadedExecutable*    executable = nullptr;
+        std::string               mlir_source;
+        std::vector<WeightArgRef> weight_args;
+        std::vector<CacheSlotRef> cache_slots;
+        int                       chunk_size = 64;
     };
 
     struct CompiledTrainEntry {
@@ -244,6 +278,12 @@ private:
                                PJRT_Buffer_Type            dtype,
                                const std::vector<int64_t>& dims) const;
     bool         download_buffer(PJRT_Buffer* buf, void* dst, size_t dst_bytes) const;
+    bool         download_buffer_row_major(PJRT_Buffer*     buf,
+                                           PJRT_Buffer_Type dtype,
+                                           int64_t          rows,
+                                           int64_t          cols,
+                                           void*            dst,
+                                           size_t           dst_bytes) const;
     void         destroy_buffer(PJRT_Buffer*& buf) const;
     size_t       buffer_on_device_bytes(PJRT_Buffer* buf) const;
 
@@ -262,7 +302,11 @@ private:
                                               int               seq_len,
                                               bool              is_token_mode,
                                               bool              greedy_argmax,
-                                              bool              return_all_rows);
+                                              bool              return_all_rows,
+                                              bool              use_dynamic_last_idx = false);
+
+    CompiledDecodeLoopEntry* get_or_compile_decode_loop(const CompiledIR& compiled,
+                                                        int               chunk_size);
 
     CompiledTrainEntry* get_or_compile_train(const CompiledIR&  compiled,
                                              int                batch_or_seq,
@@ -288,20 +332,28 @@ private:
     PJRT_Client*    client_              = nullptr;
     PJRT_Device*    device_              = nullptr;
     size_t          num_devices_         = 0;
-    bool            pjrt_ready_          = false;
-    bool            using_hardware_pjrt_ = false;
-    bool            prefer_bf16_weights_ = false;
+    bool            pjrt_ready_             = false;
+    bool            using_hardware_pjrt_    = false;
+    bool            prefer_bf16_weights_    = false;
+    bool            force_f32_weights_      = false;
+    bool            use_bf16_kv_            = false;
+    bool            q8_on_device_           = false;
+    int             q8_transpose_mode_      = -1; // -1=auto (cols%256==0 on hw), 0=off, 1=force on
+    bool            enable_prefill_buckets_ = false;
+    bool            concat_parallel_weights_= false;
+    int             decode_chunk_size_      = 64;
     std::string     loaded_plugin_path_;
     std::string     platform_name_;
     std::string     device_kind_;
     std::string     last_emitted_mlir_;
 
-    ModelConfig                                  cfg_;
-    std::unordered_map<std::string, WeightBuffer> weights_;
-    std::vector<std::string>                     weight_order_;
-    std::unordered_map<std::string, CacheBank>   caches_;
-    std::unordered_map<uint64_t, CompiledExecEntry>  exec_cache_;
-    std::unordered_map<uint64_t, CompiledTrainEntry> train_cache_;
+    ModelConfig                                           cfg_;
+    std::unordered_map<std::string, WeightBuffer>         weights_;
+    std::vector<std::string>                              weight_order_;
+    std::unordered_map<std::string, CacheBank>            caches_;
+    std::unordered_map<uint64_t, CompiledExecEntry>       exec_cache_;
+    std::unordered_map<uint64_t, CompiledDecodeLoopEntry> decode_loop_cache_;
+    std::unordered_map<uint64_t, CompiledTrainEntry>      train_cache_;
     uint64_t                                     weight_generation_ = 1;
     int                                          adam_step_         = 0;
 };
