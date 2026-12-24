@@ -1979,7 +1979,12 @@ fn train(a: Arch, cfg: Config) -> TrainSpec {
       'Tapping a file in mobile 文件 tab must auto-switch to 代码'
     );
 
-    // Verify ALL 4 mobile tabs at both 390x844 and 375x667 have ZERO horizontal overflow!
+    // Verify ALL 4 mobile tabs at both 390x844 and 375x667 have ZERO horizontal overflow
+    // AND rigorously verify touch vertical scrolling on #vfs-tree (with visible .vfs-footer) and #game-level-detail!
+    await cdp.send('Emulation.setTouchEmulationEnabled', {
+      enabled: true,
+      maxTouchPoints: 5,
+    });
     for (const [w, h] of [[390, 844], [375, 667]]) {
       await cdp.send('Emulation.setDeviceMetricsOverride', {
         width: w,
@@ -2000,7 +2005,211 @@ fn train(a: Arch, cfg: Config) -> TrainSpec {
           `Mobile ${w}x${h} tab=${tab} horizontal overflow: ` + JSON.stringify(ov)
         );
       }
+
+      // 8a. Mobile VFS (`文件`) vertical flex containment, footer visibility, touch-action, touch drag & scroll-to-bottom
+      await cdp.evalJs(`document.getElementById('mobile-tab-vfs').click()`);
+      await sleep(60);
+      await cdp.evalJs(`(() => {
+        const foldersToExpand = ['arch', 'arch/blocks', 'levels', 'models', 'data'];
+        for (const folder of foldersToExpand) {
+          const el = document.querySelector('#vfs-tree .vfs-folder[data-folder="' + folder + '"]');
+          if (el && el.getAttribute('aria-expanded') !== 'true') {
+            el.click();
+          }
+        }
+        const tree = document.getElementById('vfs-tree');
+        if (tree) tree.scrollTop = 0;
+      })()`);
+      await sleep(60);
+
+      const vfsPre = await cdp.evalJs(`(() => {
+        const tree = document.getElementById('vfs-tree');
+        const footer = document.querySelector('#sidebar-panel-vfs .vfs-footer');
+        const nav = document.getElementById('mobile-bottom-nav');
+        const treeRect = tree?.getBoundingClientRect();
+        const footerRect = footer?.getBoundingClientRect();
+        const navRect = nav?.getBoundingClientRect();
+        const items = tree ? Array.from(tree.querySelectorAll('.vfs-item')) : [];
+        const folders = tree ? Array.from(tree.querySelectorAll('.vfs-folder')) : [];
+        const firstFolder = folders[0] || null;
+        const firstItem = items[0] || null;
+        // Pick a visible .vfs-item near the vertical center of #vfs-tree to test touch-dragging directly on a file row
+        let dragPoint = treeRect
+          ? { x: Math.round(treeRect.left + treeRect.width * 0.45), y: Math.round(treeRect.top + treeRect.height * 0.55) }
+          : null;
+        if (treeRect) {
+          const targetY = treeRect.top + treeRect.height * 0.55;
+          let bestDist = Infinity;
+          for (const it of items) {
+            const r = it.getBoundingClientRect();
+            if (r.height > 0 && r.top >= treeRect.top + 8 && r.bottom <= treeRect.bottom - 8) {
+              const cy = r.top + r.height / 2;
+              const d = Math.abs(cy - targetY);
+              if (d < bestDist) {
+                bestDist = d;
+                dragPoint = { x: Math.round(r.left + Math.min(120, r.width * 0.45)), y: Math.round(cy) };
+              }
+            }
+          }
+        }
+        return {
+          view: document.getElementById('studio-shell')?.getAttribute('data-mobile-view'),
+          clientHeight: tree ? tree.clientHeight : 0,
+          scrollHeight: tree ? tree.scrollHeight : 0,
+          scrollTop: tree ? tree.scrollTop : 0,
+          treeTop: treeRect ? treeRect.top : 0,
+          treeBottom: treeRect ? treeRect.bottom : 0,
+          footerTop: footerRect ? footerRect.top : 0,
+          footerBottom: footerRect ? footerRect.bottom : 0,
+          footerHeight: footerRect ? footerRect.height : 0,
+          navTop: navRect ? navRect.top : 0,
+          innerHeight: window.innerHeight,
+          treeTouchAction: tree ? window.getComputedStyle(tree).touchAction : '',
+          folderTouchAction: firstFolder ? window.getComputedStyle(firstFolder).touchAction : '',
+          itemTouchAction: firstItem ? window.getComputedStyle(firstItem).touchAction : '',
+          itemCount: items.length,
+          folderCount: folders.length,
+          dragPoint,
+        };
+      })()`);
+      assert(
+        vfsPre.view === 'vfs' &&
+          vfsPre.clientHeight > 0 &&
+          vfsPre.scrollHeight > vfsPre.clientHeight + 80 &&
+          vfsPre.footerHeight > 0 &&
+          vfsPre.footerBottom <= vfsPre.innerHeight - 54 &&
+          vfsPre.footerBottom <= vfsPre.navTop + 1 &&
+          vfsPre.treeTouchAction.includes('pan-y') &&
+          vfsPre.folderTouchAction.includes('pan-y') &&
+          vfsPre.itemTouchAction.includes('pan-y') &&
+          vfsPre.dragPoint !== null,
+        `Mobile ${w}x${h} #vfs-tree pre-scroll check failed: ` + JSON.stringify(vfsPre)
+      );
+
+      // Simulate native mobile touch vertical drag directly on a .vfs-item row inside #vfs-tree
+      await cdp.send('Input.synthesizeScrollGesture', {
+        x: vfsPre.dragPoint.x,
+        y: vfsPre.dragPoint.y,
+        yDistance: -300,
+        gestureSourceType: 'touch',
+        speed: 800,
+      });
+      await sleep(160);
+      const vfsAfterTouch = await cdp.evalJs(`(() => {
+        const tree = document.getElementById('vfs-tree');
+        const footer = document.querySelector('#sidebar-panel-vfs .vfs-footer');
+        const footerRect = footer?.getBoundingClientRect();
+        return {
+          view: document.getElementById('studio-shell')?.getAttribute('data-mobile-view'),
+          scrollTop: tree ? tree.scrollTop : 0,
+          clientHeight: tree ? tree.clientHeight : 0,
+          scrollHeight: tree ? tree.scrollHeight : 0,
+          footerBottom: footerRect ? footerRect.bottom : 0,
+          innerHeight: window.innerHeight,
+        };
+      })()`);
+      assert(
+        vfsAfterTouch.view === 'vfs' &&
+          vfsAfterTouch.scrollTop > 100 &&
+          vfsAfterTouch.footerBottom <= vfsAfterTouch.innerHeight - 54,
+        `Mobile ${w}x${h} #vfs-tree touch vertical drag failed (must scroll >100px without leaving vfs tab): ` + JSON.stringify(vfsAfterTouch)
+      );
+
+      // Capture full-window 390x844 mobile screenshot showing 文件 tab scrolled down with .vfs-footer & bottom 4-tab bar visible
+      if (SHOT_DIR && w === 390 && h === 844) {
+        await cdp.evalJs(`(() => { const tc = document.getElementById('toast-container'); if (tc) tc.innerHTML = ''; })()`);
+        await sleep(30);
+        await cdp.screenshot(path.join(SHOT_DIR, 'shot_v7_mobile_vfs_scroll.png'));
+      }
+
+      // Scroll #vfs-tree all the way to the bottom and verify the last VFS item is inside #vfs-tree's visible viewport
+      await cdp.evalJs(`(() => {
+        const tree = document.getElementById('vfs-tree');
+        if (tree) tree.scrollTop = tree.scrollHeight;
+      })()`);
+      await sleep(60);
+      const vfsAtBottom = await cdp.evalJs(`(() => {
+        const tree = document.getElementById('vfs-tree');
+        const footer = document.querySelector('#sidebar-panel-vfs .vfs-footer');
+        const items = tree ? Array.from(tree.querySelectorAll('.vfs-item')) : [];
+        const lastItem = items[items.length - 1] || null;
+        const treeRect = tree?.getBoundingClientRect();
+        const lastRect = lastItem?.getBoundingClientRect();
+        const footerRect = footer?.getBoundingClientRect();
+        return {
+          scrollTop: tree ? tree.scrollTop : 0,
+          clientHeight: tree ? tree.clientHeight : 0,
+          scrollHeight: tree ? tree.scrollHeight : 0,
+          lastPath: lastItem?.getAttribute('data-path') || '',
+          treeTop: treeRect ? treeRect.top : 0,
+          treeBottom: treeRect ? treeRect.bottom : 0,
+          lastTop: lastRect ? lastRect.top : 0,
+          lastBottom: lastRect ? lastRect.bottom : 0,
+          lastHeight: lastRect ? lastRect.height : 0,
+          footerBottom: footerRect ? footerRect.bottom : 0,
+          innerHeight: window.innerHeight,
+        };
+      })()`);
+      assert(
+        vfsAtBottom.scrollTop > 100 &&
+          vfsAtBottom.scrollTop + vfsAtBottom.clientHeight >= vfsAtBottom.scrollHeight - 2 &&
+          vfsAtBottom.lastHeight > 0 &&
+          vfsAtBottom.lastTop >= vfsAtBottom.treeTop - 1 &&
+          vfsAtBottom.lastBottom <= vfsAtBottom.treeBottom + 1 &&
+          vfsAtBottom.footerBottom <= vfsAtBottom.innerHeight - 54,
+        `Mobile ${w}x${h} #vfs-tree scroll-to-bottom check failed: ` + JSON.stringify(vfsAtBottom)
+      );
+
+      // 8b. Mobile 闯关 (`game`) tab: verify #game-level-detail scrolls vertically via touch drag
+      await cdp.evalJs(`document.getElementById('mobile-tab-game').click()`);
+      await sleep(60);
+      const gamePre = await cdp.evalJs(`(() => {
+        const list = document.getElementById('game-level-list');
+        const detail = document.getElementById('game-level-detail');
+        if (detail) detail.scrollTop = 0;
+        const detailRect = detail?.getBoundingClientRect();
+        return {
+          view: document.getElementById('studio-shell')?.getAttribute('data-mobile-view'),
+          clientHeight: detail ? detail.clientHeight : 0,
+          scrollHeight: detail ? detail.scrollHeight : 0,
+          detailTouchAction: detail ? window.getComputedStyle(detail).touchAction : '',
+          listTouchAction: list ? window.getComputedStyle(list).touchAction : '',
+          dragPoint: detailRect
+            ? { x: Math.round(detailRect.left + detailRect.width / 2), y: Math.round(detailRect.top + detailRect.height * 0.6) }
+            : null,
+        };
+      })()`);
+      assert(
+        gamePre.view === 'game' &&
+          gamePre.clientHeight > 0 &&
+          gamePre.scrollHeight > gamePre.clientHeight &&
+          gamePre.detailTouchAction.includes('pan-y') &&
+          gamePre.listTouchAction.includes('pan-y') &&
+          gamePre.dragPoint !== null,
+        `Mobile ${w}x${h} #game-level-detail pre-scroll check failed: ` + JSON.stringify(gamePre)
+      );
+
+      await cdp.send('Input.synthesizeScrollGesture', {
+        x: gamePre.dragPoint.x,
+        y: gamePre.dragPoint.y,
+        yDistance: -240,
+        gestureSourceType: 'touch',
+        speed: 800,
+      });
+      await sleep(160);
+      const gameAfterTouch = await cdp.evalJs(`(() => {
+        const detail = document.getElementById('game-level-detail');
+        return {
+          view: document.getElementById('studio-shell')?.getAttribute('data-mobile-view'),
+          scrollTop: detail ? detail.scrollTop : 0,
+        };
+      })()`);
+      assert(
+        gameAfterTouch.view === 'game' && gameAfterTouch.scrollTop > 80,
+        `Mobile ${w}x${h} #game-level-detail touch scroll failed: ` + JSON.stringify(gameAfterTouch)
+      );
     }
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
     await cdp.send('Emulation.setDeviceMetricsOverride', {
       width: 1440,
       height: 900,
@@ -2008,7 +2217,7 @@ fn train(a: Arch, cfg: Config) -> TrainSpec {
       mobile: false,
     });
     await sleep(80);
-    console.log('[e2e] 8. Mobile 4-tab bottom navigation (闯关/文件/代码/运行) + hidden splitters + auto-transitions + 0 horizontal overflow @ 390x844 & 375x667 PASS');
+    console.log('[e2e] 8. Mobile 4-tab bottom navigation + touch vertical scroll (#vfs-tree with visible .vfs-footer & #game-level-detail) + 0 horizontal overflow @ 390x844 & 375x667 PASS');
 
     // =========================================================================
     // 9. Desktop Draggable Width Resizers (#splitter-left & #splitter-right),
@@ -2511,6 +2720,380 @@ fn tune_local(s: ComputeSchedule, a: Arch) {
     );
     await cdp.evalJs(`document.getElementById('btn-download-confirm-cancel').click()`);
     console.log('[e2e] 9g. Fixed qwen_vision mmproj + multi-GB File.slice guard + larger multimodal download presets (whisper/codec_tts/outetts/image_gen) + secondary confirmation PASS');
+
+    // =========================================================================
+    // 9h. Dual-Choice Download Mode on BOTH Desktop & Mobile (Android UA):
+    //     1) #download-confirm-modal shows BOTH #btn-download-confirm-local & #btn-download-confirm-ok
+    //        with explicit memory-only notice (ZH + EN) and 0 horizontal overflow @ 1440x900, 390x844, 375x667
+    //     2) #btn-download-confirm-local -> <a download> (0 fetch / 0 VFS) -> Step-2 File.slice map + @use sync (Desktop + Android)
+    //     3) #btn-download-confirm-ok ("下载到网页 (仅内存)") works on Android UA too, shows ephemeral toast,
+    //        turns status Green (ready), and disappears after Page.reload!
+    // =========================================================================
+    const localInputAccept = await cdp.evalJs(`(() => {
+      const inp = document.getElementById('local-map-file-input');
+      return { exists: Boolean(inp), hasAccept: Boolean(inp && inp.hasAttribute('accept')) };
+    })()`);
+    assert(
+      localInputAccept.exists && !localInputAccept.hasAccept,
+      '#local-map-file-input must NOT have a restrictive accept attribute: ' + JSON.stringify(localInputAccept)
+    );
+
+    // 9h-1. Desktop (1440x900): Challenge hf-guide-card has BOTH Download & Select Local buttons;
+    //       #download-confirm-modal shows BOTH modes + explicit memory-only warning in ZH & EN!
+    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv7', false)`);
+    await sleep(50);
+    const desktopGuideBtns = await cdp.evalJs(`({
+      dlText: document.querySelector('#game-level-detail [data-guide-download-idx="0"]')?.textContent?.trim() || '',
+      localText: document.querySelector('#game-level-detail [data-guide-select-local-idx="0"]')?.textContent?.trim() || '',
+    })`);
+    assert(
+      desktopGuideBtns.dlText.includes('下载模型') && desktopGuideBtns.localText.includes('选择本地模型'),
+      'Desktop Challenge hf-guide-card must show BOTH Download & Select Local buttons: ' + JSON.stringify(desktopGuideBtns)
+    );
+
+    await cdp.evalJs(`window.__llmooStudio.openFile('arch/qwen3.oom')`);
+    await sleep(60);
+    await cdp.evalJs(`document.querySelector('#arch-hub-links [data-hub-download-oom="arch/qwen3.oom"]').click()`);
+    await sleep(50);
+    const desktopDualZh = await cdp.evalJs(`(() => {
+      const localBtn = document.getElementById('btn-download-confirm-local');
+      const webBtn = document.getElementById('btn-download-confirm-ok');
+      const note = document.getElementById('download-confirm-note')?.textContent || '';
+      return {
+        visible: window.__llmooStudio.getState().downloadConfirmModalVisible,
+        localVisible: Boolean(localBtn && !localBtn.classList.contains('hidden')),
+        webVisible: Boolean(webBtn && !webBtn.classList.contains('hidden')),
+        localText: localBtn?.textContent?.trim() || '',
+        webText: webBtn?.textContent?.trim() || '',
+        note,
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      };
+    })()`);
+    assert(
+      desktopDualZh.visible &&
+        desktopDualZh.localVisible &&
+        desktopDualZh.webVisible &&
+        desktopDualZh.localText.includes('下载到本地') &&
+        desktopDualZh.webText.includes('下载到网页') &&
+        desktopDualZh.note.includes('只存在于内存中') &&
+        desktopDualZh.note.includes('不占用本地硬盘') &&
+        desktopDualZh.note.includes('刷新页面后就会消失') &&
+        desktopDualZh.scrollWidth <= desktopDualZh.innerWidth,
+      'Desktop ZH dual-choice #download-confirm-modal failed: ' + JSON.stringify(desktopDualZh)
+    );
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-cancel').click()`);
+
+    // Check EN copy on #download-confirm-modal via live #btn-lang-toggle, then restore ZH
+    await cdp.evalJs(`document.getElementById('btn-lang-toggle').click()`);
+    await sleep(60);
+    await cdp.evalJs(`document.querySelector('#arch-hub-links [data-hub-download-oom="arch/qwen3.oom"]').click()`);
+    await sleep(50);
+    const desktopDualEn = await cdp.evalJs(`({
+      localText: document.getElementById('btn-download-confirm-local')?.textContent?.trim() || '',
+      webText: document.getElementById('btn-download-confirm-ok')?.textContent?.trim() || '',
+      note: document.getElementById('download-confirm-note')?.textContent || '',
+    })`);
+    assert(
+      desktopDualEn.localText.includes('Download to Local') &&
+        desktopDualEn.webText.includes('Download to Web') &&
+        desktopDualEn.note.includes('Exists only in browser memory') &&
+        desktopDualEn.note.includes('zero local disk space') &&
+        desktopDualEn.note.includes('disappear when you refresh'),
+      'Desktop EN dual-choice #download-confirm-modal failed: ' + JSON.stringify(desktopDualEn)
+    );
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-cancel').click(); document.getElementById('btn-lang-toggle').click();`);
+    await sleep(60);
+
+    // 9h-2. Desktop: #btn-download-confirm-local -> <a download> (0 fetch / 0 VFS) -> Step-2 map + preset @use sync!
+    await cdp.evalJs(`(() => {
+      window.__origFetchForDualE2E = window.fetch.bind(window);
+      window.__origShowOpenFilePickerForDualE2E = window.showOpenFilePicker;
+      window.__dualFetchCalls = 0;
+      window.__dualLocalDlEvents = [];
+      window.fetch = function(url, opts) {
+        if (String(url).includes('huggingface.co')) window.__dualFetchCalls++;
+        return window.__origFetchForDualE2E(url, opts);
+      };
+      window.__llmooLocalDownloadInterceptor = function(payload) {
+        window.__dualLocalDlEvents.push(payload);
+      };
+    })()`);
+
+    await cdp.evalJs(`window.__llmooStudio.openFile('arch/whisper.oom')`);
+    await sleep(60);
+    await cdp.evalJs(`(() => {
+      const sel = document.getElementById('hub-preset-select');
+      sel.value = 'whisper-base';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      document.querySelector('#arch-hub-links [data-hub-download-oom="arch/whisper.oom"]').click();
+    })()`);
+    await sleep(50);
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-local').click()`);
+    await sleep(60);
+    const desktopLocalAfterClick = await cdp.evalJs(`({
+      events: window.__dualLocalDlEvents,
+      fetchCalls: window.__dualFetchCalls,
+      vfsEntry: window.__llmooStudio.getFileEntry('models/levels/whisper_base.safetensors'),
+      activeDownloads: window.__llmooStudio.getState().activeDownloads,
+      lastLocalDl: window.__llmooStudio.getState().lastLocalBrowserDownload,
+      step2ModalVisible: window.__llmooStudio.getState().modelMapModalVisible,
+      step2DirVisible: !document.getElementById('btn-modal-map-dir')?.classList.contains('hidden'),
+      step2FileVisible: !document.getElementById('btn-modal-map-file')?.classList.contains('hidden'),
+      step2UsePath: document.getElementById('model-map-use-path')?.textContent?.trim() || '',
+      step2Status: document.getElementById('model-map-local-status')?.textContent?.trim() || '',
+    })`);
+    assert(
+      desktopLocalAfterClick.events.length === 1 &&
+        desktopLocalAfterClick.events[0].url === 'https://huggingface.co/openai/whisper-base/resolve/main/model.safetensors' &&
+        desktopLocalAfterClick.events[0].fileName === 'whisper_base.safetensors' &&
+        desktopLocalAfterClick.events[0].anchor?.download === 'whisper_base.safetensors' &&
+        desktopLocalAfterClick.events[0].anchor?.dataLocalDl === '1' &&
+        desktopLocalAfterClick.fetchCalls === 0 &&
+        desktopLocalAfterClick.vfsEntry === null &&
+        desktopLocalAfterClick.activeDownloads.length === 0 &&
+        desktopLocalAfterClick.lastLocalDl?.fileName === 'whisper_base.safetensors' &&
+        desktopLocalAfterClick.step2ModalVisible &&
+        desktopLocalAfterClick.step2DirVisible &&
+        desktopLocalAfterClick.step2FileVisible &&
+        desktopLocalAfterClick.step2UsePath === 'models/levels/whisper_base.safetensors' &&
+        desktopLocalAfterClick.step2Status.includes('whisper_base.safetensors'),
+      'Desktop #btn-download-confirm-local handoff failed: ' + JSON.stringify(desktopLocalAfterClick)
+    );
+
+    await cdp.evalJs(`(() => {
+      window.showOpenFilePicker = undefined;
+      document.getElementById('btn-modal-map-file').click();
+      const inp = document.getElementById('local-map-file-input');
+      const dt = new DataTransfer();
+      dt.items.add(new File(
+        [new Uint8Array([0x08, 0, 0, 0, 0, 0, 0, 0, 0x7b, 0x7d, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20])],
+        'model.safetensors',
+        { type: 'application/octet-stream' }
+      ));
+      inp.files = dt.files;
+      inp.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await waitForCondition(
+      cdp,
+      `window.__llmooStudio.getEditorSource().includes('@use("models/levels/whisper_base.safetensors")') && window.__llmooStudio.getExecutableOomModelInfo('arch/whisper.oom').status === 'ready'`,
+      5000,
+      'Desktop Step-2 local map syncs @use on arch/whisper.oom'
+    );
+    const desktopLocalAfterMap = await cdp.evalJs(`(async () => {
+      window.showOpenFilePicker = window.__origShowOpenFilePickerForDualE2E;
+      const entry = window.__llmooStudio.getFileEntry('models/levels/whisper_base.safetensors');
+      const hasSyncedUse = window.__llmooStudio.getEditorSource().includes('@use("models/levels/whisper_base.safetensors")');
+      await window.__llmooStudio.tryDeleteFile('models/levels/whisper_base.safetensors');
+      document.getElementById('btn-arch-restore').click();
+      return { entry, hasSyncedUse };
+    })()`);
+    assert(
+      desktopLocalAfterMap.entry &&
+        desktopLocalAfterMap.entry.isLocalMapped === true &&
+        desktopLocalAfterMap.entry.byteLength === 0 &&
+        desktopLocalAfterMap.hasSyncedUse,
+      'Desktop Step-2 zero-upload File.slice map + @use sync failed: ' + JSON.stringify(desktopLocalAfterMap)
+    );
+    await sleep(60);
+
+    // 9h-3. Mobile / Android UA (390x844 & 375x667): BOTH #btn-download-confirm-local AND #btn-download-confirm-ok work!
+    const androidUa =
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+    await cdp.send('Emulation.setUserAgentOverride', { userAgent: androidUa });
+
+    for (const [w, h] of [[390, 844], [375, 667]]) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: w,
+        height: h,
+        deviceScaleFactor: 2,
+        mobile: true,
+      });
+      await cdp.evalJs(`window.__llmooStudio.openFile('arch/qwen3.oom'); window.__llmooStudio.setMobileTab('code');`);
+      await sleep(60);
+      await cdp.evalJs(`document.querySelector('#arch-hub-links [data-hub-download-oom="arch/qwen3.oom"]').click()`);
+      await sleep(50);
+      const mobDualSnap = await cdp.evalJs(`(() => {
+        const dlg = document.querySelector('#download-confirm-modal .modal-dialog');
+        const localBtn = document.getElementById('btn-download-confirm-local');
+        const webBtn = document.getElementById('btn-download-confirm-ok');
+        const rDlg = dlg?.getBoundingClientRect();
+        const rLocal = localBtn?.getBoundingClientRect();
+        const rWeb = webBtn?.getBoundingClientRect();
+        return {
+          visible: window.__llmooStudio.getState().downloadConfirmModalVisible,
+          localText: localBtn?.textContent?.trim() || '',
+          webText: webBtn?.textContent?.trim() || '',
+          note: document.getElementById('download-confirm-note')?.textContent || '',
+          scrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+          dlgRightOk: Boolean(rDlg && rDlg.left >= 0 && rDlg.right <= window.innerWidth + 1),
+          btnsInsideDlg: Boolean(rDlg && rLocal && rWeb && rLocal.right <= rDlg.right + 1 && rWeb.right <= rDlg.right + 1),
+        };
+      })()`);
+      assert(
+        mobDualSnap.visible &&
+          mobDualSnap.localText.includes('下载到本地') &&
+          mobDualSnap.webText.includes('下载到网页') &&
+          mobDualSnap.note.includes('只存在于内存中') &&
+          mobDualSnap.note.includes('不占用本地硬盘') &&
+          mobDualSnap.note.includes('刷新页面后就会消失') &&
+          mobDualSnap.scrollWidth <= mobDualSnap.innerWidth &&
+          mobDualSnap.dlgRightOk &&
+          mobDualSnap.btnsInsideDlg,
+        `Android ${w}x${h} dual-choice #download-confirm-modal failed: ` + JSON.stringify(mobDualSnap)
+      );
+      if (SHOT_DIR && w === 390 && h === 844) {
+        await cdp.evalJs(`(() => { const tc = document.getElementById('toast-container'); if (tc) tc.innerHTML = ''; })()`);
+        await sleep(30);
+        await cdp.screenshot(path.join(SHOT_DIR, 'shot_v8_dual_download_modal.png'));
+      }
+      await cdp.evalJs(`document.getElementById('btn-download-confirm-cancel').click()`);
+      await sleep(40);
+    }
+
+    // Android Mode 1 (#btn-download-confirm-local) on 390x844 -> <a download> + Step-2 zero-upload local map + @use sync
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    await cdp.evalJs(`(() => {
+      window.__dualLocalDlEvents = [];
+      window.__dualFetchCalls = 0;
+      window.__llmooStudio.openFile('arch/whisper.oom');
+      window.__llmooStudio.setMobileTab('code');
+    })()`);
+    await sleep(60);
+    await cdp.evalJs(`(() => {
+      const sel = document.getElementById('hub-preset-select');
+      sel.value = 'whisper-base';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      document.querySelector('#arch-hub-links [data-hub-download-oom="arch/whisper.oom"]').click();
+    })()`);
+    await sleep(50);
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-local').click()`);
+    await sleep(60);
+    const androidLocalRes = await cdp.evalJs(`({
+      events: window.__dualLocalDlEvents,
+      fetchCalls: window.__dualFetchCalls,
+      vfsEntry: window.__llmooStudio.getFileEntry('models/levels/whisper_base.safetensors'),
+      step2ModalVisible: window.__llmooStudio.getState().modelMapModalVisible,
+      step2DirHidden: document.getElementById('btn-modal-map-dir')?.classList.contains('hidden'),
+      step2FileVisible: !document.getElementById('btn-modal-map-file')?.classList.contains('hidden'),
+    })`);
+    assert(
+      androidLocalRes.events.length === 1 &&
+        androidLocalRes.events[0].fileName === 'whisper_base.safetensors' &&
+        androidLocalRes.fetchCalls === 0 &&
+        androidLocalRes.vfsEntry === null &&
+        androidLocalRes.step2ModalVisible &&
+        androidLocalRes.step2DirHidden &&
+        androidLocalRes.step2FileVisible,
+      'Android Mode 1 (#btn-download-confirm-local) handoff failed: ' + JSON.stringify(androidLocalRes)
+    );
+    await cdp.evalJs(`(() => {
+      document.getElementById('btn-modal-map-file').click();
+      const inp = document.getElementById('local-map-file-input');
+      const dt = new DataTransfer();
+      dt.items.add(new File(
+        [new Uint8Array([0x08, 0, 0, 0, 0, 0, 0, 0, 0x7b, 0x7d, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20])],
+        'model.safetensors',
+        { type: 'application/octet-stream' }
+      ));
+      inp.files = dt.files;
+      inp.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await waitForCondition(
+      cdp,
+      `window.__llmooStudio.getEditorSource().includes('@use("models/levels/whisper_base.safetensors")')`,
+      5000,
+      'Android Mode 1 local map syncs @use on arch/whisper.oom'
+    );
+    await cdp.evalJs(`(async () => {
+      await window.__llmooStudio.tryDeleteFile('models/levels/whisper_base.safetensors');
+      document.getElementById('btn-arch-restore').click();
+    })()`);
+    await sleep(60);
+
+    // Android Mode 2 (#btn-download-confirm-ok -> "🌐 下载到网页 (仅内存)"):
+    // Works on Android UA, saves to in-memory VFS, shows ephemeral memory-only toast, turns Green (ready),
+    // and DISAPPEARS after Page.reload!
+    await cdp.evalJs(`(() => {
+      window.__androidWebFetchCalls = 0;
+      window.fetch = function(url, opts) {
+        if (String(url).includes('Qwen3-0.6B-Q8_0.gguf')) {
+          window.__androidWebFetchCalls++;
+          const ggufBytes = new Uint8Array([
+            0x47, 0x47, 0x55, 0x46, 0x03, 0x00, 0x00, 0x00,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+          ]);
+          return Promise.resolve(new Response(ggufBytes, {
+            status: 200,
+            headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': '32' },
+          }));
+        }
+        return window.__origFetchForDualE2E(url, opts);
+      };
+      const tc = document.getElementById('toast-container');
+      if (tc) tc.innerHTML = '';
+      window.__llmooStudio.openFile('arch/qwen3.oom');
+      window.__llmooStudio.setMobileTab('code');
+    })()`);
+    await sleep(60);
+    await cdp.evalJs(`document.querySelector('#arch-hub-links [data-hub-download-oom="arch/qwen3.oom"]').click()`);
+    await sleep(50);
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-ok').click()`);
+    await waitForCondition(
+      cdp,
+      `window.__llmooStudio.getExecutableOomModelInfo('arch/qwen3.oom').status === 'ready'`,
+      5000,
+      'Android Mode 2 web-memory download completes and turns arch/qwen3.oom green ready'
+    );
+    const androidWebDlSnap = await cdp.evalJs(`({
+      fetchCalls: window.__androidWebFetchCalls,
+      entry: window.__llmooStudio.getFileEntry('models/qwen3/qwen3.gguf'),
+      status: window.__llmooStudio.getExecutableOomModelInfo('arch/qwen3.oom').status,
+      toastText: document.getElementById('toast-container')?.textContent || '',
+    })`);
+    assert(
+      androidWebDlSnap.fetchCalls === 1 &&
+        androidWebDlSnap.entry &&
+        androidWebDlSnap.entry.isLocalMapped === false &&
+        androidWebDlSnap.entry.byteLength === 32 &&
+        androidWebDlSnap.status === 'ready' &&
+        androidWebDlSnap.toastText.includes('只存在于内存中') &&
+        androidWebDlSnap.toastText.includes('刷新页面后将消失'),
+      'Android Mode 2 (#btn-download-confirm-ok web-memory download) failed: ' + JSON.stringify(androidWebDlSnap)
+    );
+
+    // Reload page -> verify in-memory web download disappears cleanly!
+    await cdp.send('Page.reload', { ignoreCache: false });
+    await waitForCondition(cdp, 'window.__llmooStudio && window.__llmooStudio.getState().t0Painted', 10000, 't0Painted after web-memory reload check');
+    await cdp.evalJs('window.__llmooStudio.readyPromise');
+    await sleep(60);
+    const afterReloadEphemeral = await cdp.evalJs(`({
+      entry: window.__llmooStudio.getFileEntry('models/qwen3/qwen3.gguf'),
+      status: window.__llmooStudio.getExecutableOomModelInfo('arch/qwen3.oom').status,
+    })`);
+    assert(
+      afterReloadEphemeral.entry === null && afterReloadEphemeral.status === 'missing',
+      'Web-memory downloaded model must disappear after page reload: ' + JSON.stringify(afterReloadEphemeral)
+    );
+
+    // Restore desktop UA & viewport cleanly
+    await cdp.send('Emulation.setUserAgentOverride', { userAgent: '' });
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await sleep(60);
+    console.log('[e2e] 9h. Dual-choice download modal (Local + Web Memory w/ ephemeral warning, 0 overflow @ 1440/390/375) + Desktop & Android local download + Android web-memory download & reload disappearance PASS');
 
     assert(externalRequests.length === 0, 'Forbidden external network requests detected: ' + JSON.stringify(externalRequests));
     assert(pageErrors.length === 0, 'Uncaught page errors: ' + JSON.stringify(pageErrors));

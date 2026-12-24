@@ -475,6 +475,8 @@ body.is-resizing-panes * {
   flex: 0 0 var(--left-sidebar-w);
   width: var(--left-sidebar-w);
   min-width: 220px;
+  min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   background: #0c1220;
@@ -621,6 +623,7 @@ body.is-resizing-panes * {
   border-bottom: 1px solid rgba(56, 189, 248, 0.25);
   font-size: 10.5px;
   color: var(--accent);
+  flex-shrink: 0;
 }
 
 .vfs-selected-dir-bar code {
@@ -654,7 +657,11 @@ body.is-resizing-panes * {
 
 .vfs-tree {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior-y: contain;
   padding: 5px 0;
 }
 
@@ -678,6 +685,7 @@ body.is-resizing-panes * {
   font-size: 11.5px;
   font-weight: 600;
   user-select: none;
+  touch-action: pan-y;
   border-left: 2px solid transparent;
 }
 
@@ -731,6 +739,7 @@ body.is-resizing-panes * {
   color: var(--text-dim);
   transition: background 0.12s, color 0.12s;
   user-select: none;
+  touch-action: pan-y;
 }
 
 .vfs-item:hover {
@@ -848,7 +857,11 @@ body.is-resizing-panes * {
 
 .game-level-list {
   max-height: 292px;
+  min-height: 0;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior-y: contain;
   border-bottom: 1px solid var(--border);
   padding: 3px 4px;
   display: flex;
@@ -1011,6 +1024,9 @@ body.is-resizing-panes * {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior-y: contain;
   padding: 9px;
   display: flex;
   flex-direction: column;
@@ -1789,7 +1805,11 @@ body.is-resizing-panes * {
 
 .markdown-content {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior-y: contain;
   padding: 18px 24px 32px;
   color: var(--text-main);
   font-size: 13.5px;
@@ -1887,7 +1907,16 @@ mover > :first-child {
 .tml-left { text-align: left; }
 
 /* ==================== BINARY VIEWER ==================== */
-.binary-viewer { flex: 1; padding: 20px; overflow: auto; }
+.binary-viewer {
+  flex: 1;
+  min-height: 0;
+  padding: 20px;
+  overflow: auto;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior-y: contain;
+}
 .binary-card { background: var(--bg-panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
 .binary-card-head { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
 .binary-icon { font-size: 28px; }
@@ -1940,7 +1969,16 @@ mover > :first-child {
 .count-pill.err { background: var(--rose-soft); color: var(--rose); }
 .cursor-pos-label { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
 
-.diag-content, .symbols-content { flex: 1; overflow: auto; padding: 8px 12px; }
+.diag-content, .symbols-content {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior-y: contain;
+  padding: 8px 12px;
+}
 .diag-human-pre { margin: 0; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.5; white-space: pre; overflow-x: auto; }
 .diag-clean { color: var(--emerald); }
 .diag-error-text { color: #fda4af; }
@@ -2444,7 +2482,15 @@ mover > :first-child {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 6px;
+}
+
+.hf-guide-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 
 .hf-guide-title {
@@ -2472,12 +2518,46 @@ mover > :first-child {
   color: #fff;
 }
 
+.hf-guide-local-btn {
+  border-color: rgba(52, 211, 153, 0.48);
+  background: rgba(52, 211, 153, 0.14);
+  color: #a7f3d0;
+}
+
+.hf-guide-local-btn:hover {
+  background: rgba(52, 211, 153, 0.28);
+  border-color: var(--emerald);
+  color: #fff;
+}
+
 /* ==================== MODEL MAPPING & DOWNLOAD CONFIRM MODALS ==================== */
 .model-modal-dialog {
   width: min(490px, 94vw);
+  max-height: 90vh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.download-confirm-note {
+  white-space: pre-line;
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: 7px;
+  background: rgba(251, 191, 36, 0.1);
+  border: 1px solid rgba(251, 191, 36, 0.38);
+  color: #fde68a;
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+#download-confirm-modal .modal-actions,
+.download-confirm-actions {
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .model-modal-meta {
@@ -2630,6 +2710,8 @@ code.model-meta-val {
 
   .studio-root {
     flex-direction: column;
+    flex: 1 1 0%;
+    min-height: 0;
     width: 100%;
     max-width: 100vw;
     min-width: 0;
@@ -2646,7 +2728,8 @@ code.model-meta-val {
     width: 100% !important;
     min-width: 0 !important;
     max-width: 100vw;
-    flex: 1 1 auto !important;
+    flex: 1 1 0% !important;
+    min-height: 0 !important;
     border-right: none;
     overflow: hidden;
   }
@@ -2689,6 +2772,9 @@ code.model-meta-val {
 
   .left-body {
     flex-direction: column;
+    flex: 1 1 0%;
+    min-height: 0;
+    overflow: hidden;
     width: 100%;
     min-width: 0;
   }
@@ -2698,7 +2784,10 @@ code.model-meta-val {
     width: 100% !important;
     min-width: 0 !important;
     max-width: 100%;
-    flex: 1 1 auto !important;
+    flex: 1 1 0% !important;
+    min-height: 0 !important;
+    max-height: 100%;
+    overflow: hidden !important;
     border-right: none;
     opacity: 1 !important;
     pointer-events: auto !important;
@@ -2738,7 +2827,7 @@ code.model-meta-val {
   .studio-shell[data-mobile-view="game"] .left-header { display: none; }
   .studio-shell[data-mobile-view="game"] #vfs-sidebar { display: flex; }
   .studio-shell[data-mobile-view="game"] #level-mini-banner { display: block; }
-  .studio-shell[data-mobile-view="game"] #sidebar-panel-game { display: flex !important; }
+  .studio-shell[data-mobile-view="game"] #sidebar-panel-game { display: flex !important; flex: 1 1 0% !important; min-height: 0 !important; overflow: hidden !important; }
   .studio-shell[data-mobile-view="game"] #sidebar-panel-vfs { display: none !important; }
   .studio-shell[data-mobile-view="game"] #editor-stage { display: none !important; }
   .studio-shell[data-mobile-view="game"] #right-pane { display: none !important; }
@@ -2747,7 +2836,7 @@ code.model-meta-val {
   .studio-shell[data-mobile-view="vfs"] .left-header { display: none; }
   .studio-shell[data-mobile-view="vfs"] #vfs-sidebar { display: flex; }
   .studio-shell[data-mobile-view="vfs"] #level-mini-banner { display: none; }
-  .studio-shell[data-mobile-view="vfs"] #sidebar-panel-vfs { display: flex !important; }
+  .studio-shell[data-mobile-view="vfs"] #sidebar-panel-vfs { display: flex !important; flex: 1 1 0% !important; min-height: 0 !important; overflow: hidden !important; }
   .studio-shell[data-mobile-view="vfs"] #sidebar-panel-game { display: none !important; }
   .studio-shell[data-mobile-view="vfs"] #editor-stage { display: none !important; }
   .studio-shell[data-mobile-view="vfs"] #right-pane { display: none !important; }
@@ -2755,11 +2844,11 @@ code.model-meta-val {
   .studio-shell[data-mobile-view="code"] #left-pane { display: flex; }
   .studio-shell[data-mobile-view="code"] .left-header { display: flex; }
   .studio-shell[data-mobile-view="code"] #vfs-sidebar { display: none !important; }
-  .studio-shell[data-mobile-view="code"] #editor-stage { display: flex !important; flex: 1; min-height: 0; width: 100%; }
+  .studio-shell[data-mobile-view="code"] #editor-stage { display: flex !important; flex: 1 1 0% !important; min-height: 0 !important; width: 100%; overflow: hidden; }
   .studio-shell[data-mobile-view="code"] #right-pane { display: none !important; }
 
   .studio-shell[data-mobile-view="run"] #left-pane { display: none !important; }
-  .studio-shell[data-mobile-view="run"] #right-pane { display: flex !important; flex: 1; min-height: 0; width: 100%; overflow-y: auto; }
+  .studio-shell[data-mobile-view="run"] #right-pane { display: flex !important; flex: 1 1 0% !important; min-height: 0 !important; width: 100%; overflow-x: hidden; overflow-y: auto; -webkit-overflow-scrolling: touch; touch-action: pan-y; overscroll-behavior-y: contain; }
 
   .diagnostics-panel {
     height: 120px;
@@ -2836,7 +2925,11 @@ code.model-meta-val {
     flex-direction: column;
     padding: 8px;
     gap: 8px;
+    min-height: 0;
     overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-y;
+    overscroll-behavior-y: contain;
   }
 
   .input-compute-col {
@@ -2879,6 +2972,22 @@ code.model-meta-val {
     width: 100%;
     max-width: calc(100vw - 24px);
     padding: 14px;
+  }
+
+  #download-confirm-modal .modal-actions,
+  .download-confirm-actions {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  #download-confirm-modal .modal-actions .btn {
+    max-width: 100%;
+    height: auto;
+    min-height: 32px;
+    padding: 6px 10px;
+    white-space: normal;
+    text-align: center;
   }
 
   .toast-container {

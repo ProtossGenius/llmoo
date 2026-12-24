@@ -635,10 +635,12 @@
           <code id="download-confirm-url" class="model-meta-val model-meta-url">—</code>
         </div>
       </div>
-      <p id="download-confirm-note" class="modal-message">确认后将通过浏览器流式下载并保存到本地工作区 VFS；下载期间图标将显示蓝色进度。</p>
-      <div class="modal-actions">
+      <p id="download-confirm-note" class="modal-message download-confirm-note">• 下载到网页（仅内存）：模型只存在于内存中，不占用本地硬盘，刷新页面后就会消失（下载期间显示蓝色进度，完成后立即可用）。
+• 下载到本地：通过浏览器保存到本地硬盘/手机存储（持久保存），下载完成后点击「🔗 选择本地模型文件」即可免上传加载。</p>
+      <div class="modal-actions download-confirm-actions">
         <button id="btn-download-confirm-cancel" class="btn btn-secondary" type="button">取消</button>
-        <button id="btn-download-confirm-ok" class="btn btn-primary" type="button">确认下载</button>
+        <button id="btn-download-confirm-local" class="btn btn-accent-soft" type="button">⬇ 下载到本地</button>
+        <button id="btn-download-confirm-ok" class="btn btn-primary" type="button">🌐 下载到网页 (仅内存)</button>
       </div>
     </div>
   </div>
