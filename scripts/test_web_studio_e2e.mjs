@@ -1931,13 +1931,20 @@ fn train(a: Arch, cfg: Config) -> TrainSpec {
     console.log('\n[e2e] ALL COMPREHENSIVE WEBGPU STUDIO E2E TESTS (ALL 11 LEVELS + CURSOR-ONLY HL + BLOCK SYNTAX + ZERO METAPHORS + TRI-STATE MODEL STATUS + MOBILE 4-TAB NAV) PASSED WITH 0 ERRORS!');
   } finally {
     if (cdp) cdp.close();
-    if (chromeProc) chromeProc.kill('SIGKILL');
+    if (chromeProc) {
+      chromeProc.stdout?.destroy();
+      chromeProc.stderr?.destroy();
+      chromeProc.kill('SIGKILL');
+    }
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
     server.close();
     fs.rmSync(tmpProfile, { recursive: true, force: true });
   }
 }
 
-main().catch((err) => {
-  console.error('[e2e] FAILED:', err && err.stack ? err.stack : err);
-  process.exit(1);
-});
+main()
+  .then(() => process.exit(0))
+  .catch((err) => {
+    console.error('[e2e] FAILED:', err && err.stack ? err.stack : err);
+    process.exit(1);
+  });
