@@ -9,6 +9,7 @@
 #include "llmoo/oom/compiler.hpp"
 #include "llmoo/oom/lsp_session.hpp"
 #include "llmoo/oom/typechecker.hpp"
+#include "llmoo/server/chat_template.hpp"
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
@@ -109,8 +110,54 @@ std::string                                     g_result_json;
 bool                                            g_lsp_reader_installed = false;
 
 const char* ret_json(const json& j) {
-    g_result_json = j.dump();
+    // Use UTF-8 replacement error handler so truncated multi-byte sequences at max_tokens
+    // boundaries can never throw nlohmann::json::type_error in browser WASM.
+    g_result_json = j.dump(-1, ' ', false, json::error_handler_t::replace);
     return g_result_json.c_str();
+}
+
+size_t incomplete_utf8_tail_len(const std::string& s) {
+    if (s.empty()) return 0;
+    const size_t n = s.size();
+    size_t i = n;
+    while (i > 0 && (static_cast<unsigned char>(s[i - 1]) & 0xC0u) == 0x80u) {
+        --i;
+        if (n - i >= 4) return 0;
+    }
+    if (i == 0) return 0;
+    const unsigned char lead = static_cast<unsigned char>(s[i - 1]);
+    size_t expected = 1;
+    if ((lead & 0x80u) == 0x00u)      expected = 1;
+    else if ((lead & 0xE0u) == 0xC0u) expected = 2;
+    else if ((lead & 0xF0u) == 0xE0u) expected = 3;
+    else if ((lead & 0xF8u) == 0xF0u) expected = 4;
+    else return 0;
+    const size_t have = n - (i - 1);
+    return (have < expected) ? have : 0;
+}
+
+bool is_instruct_chat_model(const llmoo::ModelConfig& cfg) {
+    if (!cfg.get_str("tokenizer.chat_template").empty()) return true;
+    std::string ft = cfg.get_str("general.finetune");
+    std::transform(ft.begin(), ft.end(), ft.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return ft == "it" || ft == "instruct" || ft == "chat" ||
+           ft.find("instruct") != std::string::npos || ft.find("chat") != std::string::npos;
+}
+
+bool has_explicit_chat_markers(const std::string& s) {
+    static const char* const kMarkers[] = {
+        "<start_of_turn>", "<end_of_turn>",
+        "<|im_start|>", "<|im_end|>",
+        "<|start_header_id|>", "<|header_start|>",
+        "<|eot_id|>", "<|eot|>",
+        "[INST]", "<|User|>", "<\xef\xbd\x9cUser\xef\xbd\x9c>",
+        "<|start|>", "<|extra_0|>",
+    };
+    for (const char* m : kMarkers) {
+        if (s.find(m) != std::string::npos) return true;
+    }
+    return false;
 }
 
 std::string norm_vpath(std::string p) {
@@ -2755,6 +2802,23 @@ const char* llmoo_compute_text(const char* prompt, int max_tokens, float tempera
     opts.seed           = 42;
     opts.stop_sequences = g_model->llm_end_flags();
 
+    std::string effective_prompt = p_str;
+    bool used_chat_template = false;
+    const auto& cfg = g_model->config();
+    if (!p_str.empty() && is_instruct_chat_model(cfg) && !has_explicit_chat_markers(p_str)) {
+        std::string tpl_arch = cfg.get_str("general.architecture");
+        if (tpl_arch.empty()) tpl_arch = cfg.arch;
+        if (tpl_arch.empty()) tpl_arch = g_meta.arch;
+        effective_prompt = llmoo::format_model_chat_prompt(
+            tpl_arch, {llmoo::ChatMessage{"user", p_str}}, /*add_generation_prompt=*/true);
+        for (const auto& s : llmoo::default_chat_stop_sequences(tpl_arch)) {
+            if (!s.empty() && std::find(opts.stop_sequences.begin(), opts.stop_sequences.end(), s) == opts.stop_sequences.end()) {
+                opts.stop_sequences.push_back(s);
+            }
+        }
+        used_chat_template = true;
+    }
+
     std::string completion;
     std::vector<int32_t> out_ids;
     int32_t stream_count = 0;
@@ -2763,9 +2827,16 @@ const char* llmoo_compute_text(const char* prompt, int max_tokens, float tempera
     std::chrono::steady_clock::time_point first_tok_t{};
 
     const auto stats = g_model->generate_stream(
-        llmoo::String(p_str),
+        llmoo::String(effective_prompt),
         opts,
-        [&](const std::string& delta, int32_t tid) -> bool {
+        [&](const std::string& raw_delta, int32_t tid) -> bool {
+            std::string delta = raw_delta;
+            // On final flush (tid < 0), drop trailing incomplete multi-byte UTF-8 fragment
+            // (e.g. truncated mid-character at max_tokens) to avoid U+FFFD replacement chars.
+            if (tid < 0 && !delta.empty()) {
+                const size_t tail = incomplete_utf8_tail_len(delta);
+                if (tail > 0) delta.resize(delta.size() - tail);
+            }
             completion += delta;
             if (tid >= 0) out_ids.push_back(tid);
             if (!delta.empty()) {
@@ -2784,11 +2855,16 @@ const char* llmoo_compute_text(const char* prompt, int max_tokens, float tempera
             return true;
         });
 
+    const std::string full_text =
+        (used_chat_template && !p_str.empty() && p_str.back() != '\n')
+            ? (p_str + "\n\n" + completion)
+            : (p_str + completion);
+
     return ret_json({
         {"ok",                true},
         {"prompt",            p_str},
         {"completion",        completion},
-        {"full_text",         p_str + completion},
+        {"full_text",         full_text},
         {"token_ids",         out_ids},
         {"prompt_tokens",     stats.prompt_tokens},
         {"completion_tokens", stats.completion_tokens},
@@ -2937,6 +3013,8 @@ const char* llmoo_compute_tokens(const int32_t* tokens, int n_tokens, int max_to
             if (stop_pos != std::string::npos) {
                 const size_t cut_abs = decoded.size() + stop_pos;
                 std::string head = pending.substr(0, stop_pos);
+                const size_t h_tail = incomplete_utf8_tail_len(head);
+                if (h_tail > 0) head.resize(head.size() - h_tail);
                 pending.clear();
                 (void)emit_stream_chunk(head, next_id);
                 while (!tok_starts.empty() && tok_starts.back() >= cut_abs) {
@@ -2967,7 +3045,11 @@ const char* llmoo_compute_tokens(const int32_t* tokens, int n_tokens, int max_to
         next_id = pick_next(logits);
     }
     if (!pending.empty() && !was_aborted) {
-        (void)emit_stream_chunk(pending, -1);
+        const size_t p_tail = incomplete_utf8_tail_len(pending);
+        if (p_tail > 0) pending.resize(pending.size() - p_tail);
+        if (!pending.empty()) {
+            (void)emit_stream_chunk(pending, -1);
+        }
         pending.clear();
     }
 

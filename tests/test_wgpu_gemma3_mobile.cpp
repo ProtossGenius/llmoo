@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -17,12 +18,18 @@ namespace {
 uint16_t f32_to_f16(float f) {
     uint32_t x = 0;
     std::memcpy(&x, &f, 4);
-    uint32_t sign = (x >> 16) & 0x8000u;
-    int32_t  exp  = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
-    uint32_t mant = (x >> 13) & 0x3FFu;
-    if (exp <= 0) return static_cast<uint16_t>(sign);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const int32_t  exp  = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    const uint32_t mant = x & 0x7FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        const uint32_t sig = (0x800000u | mant);
+        const uint32_t shift = static_cast<uint32_t>(14 - exp);
+        const uint32_t sub = (sig + (1u << (shift - 1u))) >> shift;
+        return static_cast<uint16_t>(sign | (sub & 0x3FFu));
+    }
     if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | mant);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
 }
 
 float f16_to_f32(uint16_t h) {
@@ -409,20 +416,74 @@ TEST(WgpuGemma3Mobile, CapabilitiesAndShaderHardening) {
     EXPECT_TRUE(caps.has_fast_quant(llmoo::DType::Q4_1));
     EXPECT_TRUE(caps.has_fast_quant(llmoo::DType::Q5_1));
 
-    // Verify all key shaders have zero bitcast<...i32> shifts and zero negative pow(
+    // Verify all key shaders have zero bitcast<...i32> shifts, zero negative pow(,
+    // and zero raw unpack2x16float (must use FTZ-safe IEEE-754 unpack_f16x2_ieee / f16_to_f32_ieee
+    // so Qualcomm Adreno 660 shaderDenormPreserveFloat16=false never flushes Q6_K/Q4_K subnormal scales).
     const char* shaders[] = {
-        llmoo::wgpu_shaders::kEmbeddingQ8_0Split,
-        llmoo::wgpu_shaders::kEmbeddingQ5_0Split,
+        llmoo::wgpu_shaders::kEmbeddingF16,
+        llmoo::wgpu_shaders::kEmbeddingQ8_0,
+        llmoo::wgpu_shaders::kEmbeddingQ4_0,
+        llmoo::wgpu_shaders::kEmbeddingQ4_K,
+        llmoo::wgpu_shaders::kEmbeddingQ6_K,
         llmoo::wgpu_shaders::kEmbeddingQ5_K,
+        llmoo::wgpu_shaders::kEmbeddingQ8_0Split,
+        llmoo::wgpu_shaders::kEmbeddingQ4_0Split,
+        llmoo::wgpu_shaders::kEmbeddingQ5_0Split,
+        llmoo::wgpu_shaders::kEmbeddingQ6_KSplit,
+        llmoo::wgpu_shaders::kEmbeddingMlxAffine,
+        llmoo::wgpu_shaders::kLinearF16,
+        llmoo::wgpu_shaders::kLinearQ8_0,
+        llmoo::wgpu_shaders::kLinearQ4_0,
+        llmoo::wgpu_shaders::kLinearQ4_K,
+        llmoo::wgpu_shaders::kLinearQ6_K,
+        llmoo::wgpu_shaders::kAttentionFastF16,
+        llmoo::wgpu_shaders::kGemvF16Vec4,
         llmoo::wgpu_shaders::kGemvQ8_0Vec4,
+        llmoo::wgpu_shaders::kGemvQ4_0Vec4,
+        llmoo::wgpu_shaders::kGemvQ4_KVec4,
+        llmoo::wgpu_shaders::kGemvQ6_KVec4,
+        llmoo::wgpu_shaders::kGemvQ5_0Vec4,
+        llmoo::wgpu_shaders::kGemvQ5_KVec4,
+        llmoo::wgpu_shaders::kGemvMlx8Vec4,
+        llmoo::wgpu_shaders::kGemvMlx4Vec4,
+        llmoo::wgpu_shaders::kGemvQkvQ8_0Vec4,
+        llmoo::wgpu_shaders::kGemvQkvQ5_0Vec4,
+        llmoo::wgpu_shaders::kGemvQkvMlx8Vec4,
+        llmoo::wgpu_shaders::kGemvQkvMlx4Vec4,
+        llmoo::wgpu_shaders::kGemmF16Tiled32x64,
+        llmoo::wgpu_shaders::kGemmF16Tiled64x64,
         llmoo::wgpu_shaders::kGemmQ8_0Tiled32x64,
         llmoo::wgpu_shaders::kGemmQ8_0Tiled64x64,
-        llmoo::wgpu_shaders::kGemvQ6_KVec4,
+        llmoo::wgpu_shaders::kGemmQ4_0Tiled32x64,
+        llmoo::wgpu_shaders::kGemmQ4_KTiled32x64,
         llmoo::wgpu_shaders::kGemmQ6_KTiled32x64,
+        llmoo::wgpu_shaders::kGemmQ5_0Tiled32x64,
+        llmoo::wgpu_shaders::kGemmQ5_KTiled32x64,
+        llmoo::wgpu_shaders::kGemmMlx8Tiled32x64,
+        llmoo::wgpu_shaders::kGemmMlx4Tiled32x64,
+        llmoo::wgpu_shaders::kGemmMlx8Tiled64x64,
+        llmoo::wgpu_shaders::kGemmMlx4Tiled64x64,
+        llmoo::wgpu_shaders::kFusedGateUpGemvF16,
         llmoo::wgpu_shaders::kFusedGateUpGemvQ8_0,
-        llmoo::wgpu_shaders::kFusedGateUpGemmQ8_0,
+        llmoo::wgpu_shaders::kFusedGateUpGemvQ4_0,
+        llmoo::wgpu_shaders::kFusedGateUpGemvQ4_K,
         llmoo::wgpu_shaders::kFusedGateUpGemvQ6_K,
+        llmoo::wgpu_shaders::kFusedGateUpGemvQ5_0,
+        llmoo::wgpu_shaders::kFusedGateUpGemvQ5_K,
+        llmoo::wgpu_shaders::kFusedGateUpGemvMlx8,
+        llmoo::wgpu_shaders::kFusedGateUpGemvMlx4,
+        llmoo::wgpu_shaders::kFusedGateUpGemmF16,
+        llmoo::wgpu_shaders::kFusedGateUpGemmQ8_0,
+        llmoo::wgpu_shaders::kFusedGateUpGemmQ4_0,
+        llmoo::wgpu_shaders::kFusedGateUpGemmQ4_K,
         llmoo::wgpu_shaders::kFusedGateUpGemmQ6_K,
+        llmoo::wgpu_shaders::kFusedGateUpGemmQ5_0,
+        llmoo::wgpu_shaders::kFusedGateUpGemmQ5_K,
+        llmoo::wgpu_shaders::kFusedGateUpGemmMlx8,
+        llmoo::wgpu_shaders::kFusedGateUpGemmMlx4,
+        llmoo::wgpu_shaders::kFusedGateUpGemm64x32Q8_0,
+        llmoo::wgpu_shaders::kFusedGateUpGemm64x32Mlx8,
+        llmoo::wgpu_shaders::kFusedGateUpGemm64x32Mlx4,
         llmoo::wgpu_shaders::kRope,
         llmoo::wgpu_shaders::kRope2D,
         llmoo::wgpu_shaders::kRopeRagged,
@@ -434,7 +495,12 @@ TEST(WgpuGemma3Mobile, CapabilitiesAndShaderHardening) {
         EXPECT_EQ(s.find("bitcast<i32>"), std::string::npos);
         EXPECT_EQ(s.find("bitcast<vec4<i32>>"), std::string::npos);
         EXPECT_EQ(s.find("pow("), std::string::npos);
+        EXPECT_EQ(s.find("unpack2x16float("), std::string::npos);
     }
+
+    // Verify F16 KV cache writers sanitize NaN and clamp outliers via pack_f16x2_safe
+    EXPECT_NE(std::string(llmoo::wgpu_shaders::kCacheWriteF16).find("pack_f16x2_safe("), std::string::npos);
+    EXPECT_NE(std::string(llmoo::wgpu_shaders::kRopeCacheF16).find("pack_f16x2_safe("), std::string::npos);
 }
 
 // ============================================================================
@@ -1074,4 +1140,405 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
     ASSERT_TRUE(m_pread.forward_tokens(enc, 0, logits_pread));
     ASSERT_TRUE(m_mem.forward_tokens(enc, 0, logits_mem));
     EXPECT_LT(max_abs_diff(logits_pread, logits_mem), 1e-6f);
+}
+
+// ============================================================================
+// 6. Adreno 660 FTZ Regression: Exhaustive 65,536 FP16 Bit Patterns +
+//    Subnormal FP16 Scales (d ~ 1.2e-5 < 6.1e-5) in Q6_K & Q4_K (GEMV/GEMM/FusedGateUp/Embedding)
+// ============================================================================
+TEST(WgpuGemma3Mobile, SubnormalFp16UnpackAndQuantParity) {
+    llmoo::WgpuBackend probe;
+    if (!probe.hal().is_ready()) {
+        GTEST_SKIP() << "WebGPU adapter not available on this host";
+    }
+
+    // Part A: Exhaustive test of ALL 65,536 IEEE-754 FP16 bit patterns (0x0000..0xFFFF)
+    // including all 2,046 subnormals (0x0001..0x03FF and 0x8001..0x83FF), +-0, normals, +-Inf, NaN.
+    {
+        const int V = 1, D = 65536;
+        std::vector<uint8_t> f16_raw(static_cast<size_t>(V) * D * 2u, 0);
+        for (uint32_t h = 0; h < 65536u; ++h) {
+            write_u16_le(f16_raw.data() + static_cast<size_t>(h) * 2u, static_cast<uint16_t>(h));
+        }
+
+        llmoo::ModelConfig cfg;
+        cfg.arch = "test_all_f16_bits";
+        cfg.set("n_embd", D);
+        cfg.set("n_vocab", V);
+        cfg.set("n_ctx", 4);
+
+        llmoo::ModelIR ir;
+        ir.arch_name = "test_all_f16_bits";
+        ir.compute_schedule.enabled = true;
+        ir.compute_schedule.prefill_last_token_only = false;
+        {
+            llmoo::OpNode n; n.op = llmoo::OpType::EMBEDDING; n.weight = "emb.weight"; n.out = "logits";
+            ir.ops.push_back(n);
+        }
+
+        llmoo::WgpuBackend be;
+        std::vector<llmoo::WgpuRawTensorDesc> descs = {
+            {"emb.weight", {D, V}, llmoo::DType::F16, f16_raw.data(), f16_raw.size()},
+        };
+        llmoo::TensorShapeMap wshapes;
+        ASSERT_TRUE(be.load_raw_tensors(cfg, descs, wshapes));
+        llmoo::CompiledIR comp;
+        std::string cerr;
+        ASSERT_TRUE(llmoo::compile_ir(ir, cfg, wshapes, be.capabilities(), comp, &cerr)) << cerr;
+        ASSERT_TRUE(be.init_caches(comp));
+
+        std::vector<float> gpu_out;
+        ASSERT_TRUE(be.execute(comp, {0}, 0, gpu_out));
+        ASSERT_EQ(gpu_out.size(), 65536u);
+
+        int subnormals_checked = 0;
+        for (uint32_t h = 0; h < 65536u; ++h) {
+            const float expected = f16_to_f32(static_cast<uint16_t>(h));
+            const float got      = gpu_out[h];
+            const uint32_t exp_u = (h >> 10u) & 0x1Fu;
+            const uint32_t man_u = h & 0x3FFu;
+            if (exp_u == 31u && man_u != 0u) {
+                EXPECT_TRUE(std::isnan(got)) << "h=0x" << std::hex << h;
+            } else {
+                uint32_t e_bits = 0, g_bits = 0;
+                std::memcpy(&e_bits, &expected, 4);
+                std::memcpy(&g_bits, &got, 4);
+                ASSERT_EQ(g_bits, e_bits) << "FP16 bit-exact mismatch at h=0x" << std::hex << h;
+                if (exp_u == 0u && man_u != 0u) ++subnormals_checked;
+            }
+        }
+        EXPECT_EQ(subnormals_checked, 2046);
+    }
+
+    // Part B: Q6_K and Q4_K with REAL Gemma-3-1B subnormal FP16 scales (d ~ 1.2e-5 < 6.1035e-5)
+    // across EMBEDDING, LINEAR (M=1 GEMV, M=7, M=64 Tiled GEMM), and FusedGateUpGeGLU.
+    auto make_subnormal_q6_k = [](size_t rows, size_t cols, uint32_t seed, std::vector<float>& out_ref) {
+        const size_t n_sb = (rows * cols) / 256u;
+        std::vector<uint8_t> raw(n_sb * 210u, 0);
+        out_ref.assign(rows * cols, 0.0f);
+        std::mt19937 rng(seed);
+        // Strictly subnormal FP16 range: 0x0020..0x03F0 (~1.9e-6 .. 6.0e-5, typical Gemma-3 ffn_down ~1.2e-5)
+        std::uniform_int_distribution<uint32_t> sub_dist(0x0040u, 0x0380u);
+        for (size_t sb = 0; sb < n_sb; ++sb) {
+            uint8_t* bp = raw.data() + sb * 210u;
+            const uint16_t dh = static_cast<uint16_t>(sub_dist(rng) | ((rng() & 1u) ? 0x8000u : 0u));
+            const float d = f16_to_f32(dh);
+            for (int i = 0; i < 128; ++i) bp[i] = static_cast<uint8_t>(rng() & 0xFFu);
+            for (int i = 0; i < 64; ++i)  bp[128 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+            for (int i = 0; i < 16; ++i)  bp[192 + i] = static_cast<uint8_t>(static_cast<int8_t>((static_cast<int>(rng() % 120u)) - 60));
+            write_u16_le(bp + 208u, dh);
+            const uint8_t* ql = bp;
+            const uint8_t* qh = bp + 128u;
+            const int8_t*  sc = reinterpret_cast<const int8_t*>(bp + 192u);
+            for (int n = 0; n < 2; ++n) {
+                const uint8_t* ql_p = ql + n * 64;
+                const uint8_t* qh_p = qh + n * 32;
+                const int8_t*  sc_p = sc + n * 8;
+                float* on = out_ref.data() + sb * 256u + n * 128u;
+                for (int l = 0; l < 32; ++l) {
+                    const int is = l >> 4;
+                    const uint8_t qlo0 = ql_p[l], qlo1 = ql_p[l + 32], qhi = qh_p[l];
+                    const int q1 = static_cast<int>((qlo0 & 0xF) | (((qhi >> 0) & 3) << 4)) - 32;
+                    const int q2 = static_cast<int>((qlo1 & 0xF) | (((qhi >> 2) & 3) << 4)) - 32;
+                    const int q3 = static_cast<int>((qlo0 >> 4)  | (((qhi >> 4) & 3) << 4)) - 32;
+                    const int q4 = static_cast<int>((qlo1 >> 4)  | (((qhi >> 6) & 3) << 4)) - 32;
+                    on[l +  0] = d * sc_p[is + 0] * q1;
+                    on[l + 32] = d * sc_p[is + 2] * q2;
+                    on[l + 64] = d * sc_p[is + 4] * q3;
+                    on[l + 96] = d * sc_p[is + 6] * q4;
+                }
+            }
+        }
+        return raw;
+    };
+
+    auto make_subnormal_q4_k = [](size_t rows, size_t cols, uint32_t seed, std::vector<float>& out_ref) {
+        const size_t n_sb = (rows * cols) / 256u;
+        std::vector<uint8_t> raw(n_sb * 144u, 0);
+        out_ref.assign(rows * cols, 0.0f);
+        std::mt19937 rng(seed);
+        // Subnormal d (~1.2e-5) paired with normal dmin (~2e-4), matching Gemma-3 Q4_K ffn_down!
+        std::uniform_int_distribution<uint32_t> sub_dist(0x0080u, 0x0380u);
+        std::uniform_real_distribution<float> dmin_dist(0.0001f, 0.0005f);
+        auto get_sm = [](int j, const uint8_t* sc_p, uint8_t& sc, uint8_t& m) {
+            if (j < 4) { sc = sc_p[j] & 63u; m = sc_p[j + 4] & 63u; }
+            else {
+                sc = static_cast<uint8_t>((sc_p[j + 4] & 0xFu) | ((sc_p[j - 4] >> 6u) << 4u));
+                m  = static_cast<uint8_t>((sc_p[j + 4] >> 4u) | ((sc_p[j] >> 6u) << 4u));
+            }
+        };
+        for (size_t sb = 0; sb < n_sb; ++sb) {
+            uint8_t* bp = raw.data() + sb * 144u;
+            const uint16_t dh  = static_cast<uint16_t>(sub_dist(rng));
+            const uint16_t dmh = f32_to_f16(dmin_dist(rng));
+            const float d    = f16_to_f32(dh);
+            const float dmin = f16_to_f32(dmh);
+            write_u16_le(bp, dh);
+            write_u16_le(bp + 2u, dmh);
+            for (int i = 0; i < 12; ++i) bp[4 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+            for (int i = 0; i < 128; ++i) bp[16 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+            for (int g = 0; g < 4; ++g) {
+                uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
+                get_sm(2 * g + 0, bp + 4, sc0, m0);
+                get_sm(2 * g + 1, bp + 4, sc1, m1);
+                for (int l = 0; l < 32; ++l) {
+                    const uint8_t q = bp[16 + g * 32 + l];
+                    out_ref[sb * 256u + (2 * g) * 32 + l]     = d * sc0 * (q & 0xFu) - dmin * m0;
+                    out_ref[sb * 256u + (2 * g + 1) * 32 + l] = d * sc1 * (q >> 4u)  - dmin * m1;
+                }
+            }
+        }
+        return raw;
+    };
+
+    const int V = 64, K = 256, N = 128, FF = 128;
+    for (llmoo::DType dt : {llmoo::DType::Q6_K, llmoo::DType::Q4_K}) {
+        SCOPED_TRACE(std::string("SubnormalDType=") + llmoo::dtype_name(dt));
+        auto gen = [&](size_t r, size_t c, uint32_t s, std::vector<float>& ref) {
+            return (dt == llmoo::DType::Q6_K) ? make_subnormal_q6_k(r, c, s, ref)
+                                              : make_subnormal_q4_k(r, c, s, ref);
+        };
+        std::vector<float> emb_ref, lin_ref, wg_ref, wu_ref;
+        // Scale up input activations slightly via F32 embedding so subnormal outputs have strong SNR
+        auto xemb_raw = make_f32_weights(V, K, 701u, emb_ref);
+        for (float& v : emb_ref) v *= 10.0f;
+        std::memcpy(xemb_raw.data(), emb_ref.data(), xemb_raw.size());
+
+        std::vector<float> qemb_ref;
+        auto qemb_raw = gen(V, K, 702u, qemb_ref);
+        auto lin_raw  = gen(N, K, 703u, lin_ref);
+        auto wg_raw   = gen(FF, K, 704u, wg_ref);
+        auto wu_raw   = gen(FF, K, 705u, wu_ref);
+
+        llmoo::ModelConfig cfg;
+        cfg.arch = "test_subnormal_quant";
+        cfg.set("n_embd", K);
+        cfg.set("n_vocab", V);
+        cfg.set("n_ctx", 128);
+
+        llmoo::ModelIR ir;
+        ir.arch_name = "test_subnormal_quant";
+        ir.compute_schedule.enabled = true;
+        ir.compute_schedule.prefill_last_token_only = false;
+        { llmoo::OpNode n; n.op = llmoo::OpType::EMBEDDING; n.weight = "xemb.weight"; n.out = "x"; ir.ops.push_back(n); }
+        { llmoo::OpNode n; n.op = llmoo::OpType::EMBEDDING; n.weight = "qemb.weight"; n.out = "qe"; ir.ops.push_back(n); }
+        { llmoo::OpNode n; n.op = llmoo::OpType::LINEAR; n.in0 = "x"; n.weight = "lin.weight"; n.out = "lin"; ir.ops.push_back(n); }
+        { llmoo::OpNode n; n.op = llmoo::OpType::LINEAR; n.in0 = "x"; n.weight = "wg.weight"; n.out = "g"; ir.ops.push_back(n); }
+        { llmoo::OpNode n; n.op = llmoo::OpType::LINEAR; n.in0 = "x"; n.weight = "wu.weight"; n.out = "u"; ir.ops.push_back(n); }
+        { llmoo::OpNode n; n.op = llmoo::OpType::GEGLU; n.in0 = "g"; n.in1 = "u"; n.out = "mlp"; ir.ops.push_back(n); }
+        { llmoo::OpNode n; n.op = llmoo::OpType::CONCAT; n.in0 = "qe"; n.in1 = "lin"; n.out = "c1"; ir.ops.push_back(n); }
+        { llmoo::OpNode n; n.op = llmoo::OpType::CONCAT; n.in0 = "c1"; n.in1 = "mlp"; n.out = "logits"; ir.ops.push_back(n); }
+
+        auto run_be = [&](bool use_q, llmoo::WgpuBackend& be, llmoo::CompiledIR& comp) {
+            std::vector<llmoo::WgpuRawTensorDesc> descs;
+            auto push = [&](const std::string& nm, std::vector<int64_t> dims, llmoo::DType qdt,
+                            const std::vector<uint8_t>& raw, const std::vector<float>& ref) {
+                llmoo::WgpuRawTensorDesc d;
+                d.name = nm; d.dims = std::move(dims);
+                if (use_q) { d.dtype = qdt; d.data = raw.data(); d.nbytes = raw.size(); }
+                else       { d.dtype = llmoo::DType::F32; d.data = ref.data(); d.nbytes = ref.size() * sizeof(float); }
+                descs.push_back(d);
+            };
+            push("xemb.weight", {K, V},  llmoo::DType::F32, xemb_raw, emb_ref);
+            push("qemb.weight", {K, V},  dt, qemb_raw, qemb_ref);
+            push("lin.weight",  {K, N},  dt, lin_raw,  lin_ref);
+            push("wg.weight",   {K, FF}, dt, wg_raw,   wg_ref);
+            push("wu.weight",   {K, FF}, dt, wu_raw,   wu_ref);
+            llmoo::TensorShapeMap ws;
+            ASSERT_TRUE(be.load_raw_tensors(cfg, descs, ws));
+            std::string cerr;
+            ASSERT_TRUE(llmoo::compile_ir(ir, cfg, ws, be.capabilities(), comp, &cerr)) << cerr;
+            ASSERT_TRUE(be.init_caches(comp));
+        };
+
+        llmoo::WgpuBackend q_be, ref_be;
+        llmoo::CompiledIR q_comp, ref_comp;
+        run_be(true,  q_be,   q_comp);
+        run_be(false, ref_be, ref_comp);
+
+        for (int M : {1, 7, 64}) {
+            std::vector<int32_t> toks(static_cast<size_t>(M));
+            for (int i = 0; i < M; ++i) toks[static_cast<size_t>(i)] = (i * 5 + 1) % V;
+            std::vector<float> q_out, ref_out;
+            ASSERT_TRUE(q_be.execute(q_comp, toks, 0, q_out));
+            ASSERT_TRUE(ref_be.execute(ref_comp, toks, 0, ref_out));
+            // Verify non-trivial non-zero magnitude AND tight parity (FTZ would collapse to ~0 or -dmin*m!)
+            float max_ref_mag = 0.0f;
+            for (float v : ref_out) max_ref_mag = std::max(max_ref_mag, std::fabs(v));
+            ASSERT_GT(max_ref_mag, 1e-2f);
+            EXPECT_LT(max_abs_diff(q_out, ref_out), 2e-3f) << "M=" << M;
+        }
+    }
+}
+
+// ============================================================================
+// 7. F16 KV Cache Outlier Clamping (|v| = 100000.0f) & NaN Sanitization
+//    Verifies kCacheWriteF16 and kRopeCacheF16 never emit +-Inf or NaN into F16 caches.
+// ============================================================================
+TEST(WgpuGemma3Mobile, F16KvCacheOutlierClampingAndNanSanitization) {
+    llmoo::WgpuBackend probe;
+    if (!probe.hal().is_ready()) {
+        GTEST_SKIP() << "WebGPU adapter not available on this host";
+    }
+
+    const int V = 4;
+    const int D = 64;
+    const int n_head = 1, n_head_kv = 1, hd = 64;
+    const int max_ctx = 16;
+
+    // Build identity-like embeddings with extreme outliers and NaN:
+    // tok 0 -> +100000.0f / -100000.0f alternating (overflows FP16 max 65504 -> must clamp, never Inf!)
+    // tok 1 -> normal values (1.0f)
+    // tok 2 -> quiet_NaN() in half the dims, +200000.0f in the rest (must sanitize NaN -> 0.0f!)
+    std::vector<float> emb_k(static_cast<size_t>(V) * D, 0.25f);
+    std::vector<float> emb_v(static_cast<size_t>(V) * D, 1.0f);
+    for (int i = 0; i < D; ++i) {
+        emb_v[0 * D + i] = (i % 2 == 0) ? 100000.0f : -100000.0f;
+        emb_k[0 * D + i] = (i % 2 == 0) ? 100000.0f : -100000.0f;
+        emb_v[2 * D + i] = (i % 2 == 0) ? std::numeric_limits<float>::quiet_NaN() : 200000.0f;
+        emb_k[2 * D + i] = (i % 2 == 0) ? std::numeric_limits<float>::quiet_NaN() : -200000.0f;
+    }
+
+    llmoo::ModelConfig cfg;
+    cfg.arch = "test_f16_kv_clamp";
+    cfg.set("n_embd", D);
+    cfg.set("n_vocab", V);
+    cfg.set("n_layer", 1);
+    cfg.set("n_head", n_head);
+    cfg.set("n_head_kv", n_head_kv);
+    cfg.set("head_dim", hd);
+    cfg.set("n_ctx", max_ctx);
+    cfg.set("rope_base", 10000.0f);
+
+    llmoo::ModelIR ir;
+    ir.arch_name = "test_f16_kv_clamp";
+    ir.compute_schedule.enabled = true;
+    ir.compute_schedule.prefill_last_token_only = false;
+    ir.cached_vars.push_back({"k_cache", max_ctx, llmoo::DType::F16});
+    ir.cached_vars.push_back({"v_cache", max_ctx, llmoo::DType::F16});
+    { llmoo::OpNode n; n.op = llmoo::OpType::EMBEDDING; n.weight = "ek.weight"; n.out = "q0"; ir.ops.push_back(n); }
+    { llmoo::OpNode n; n.op = llmoo::OpType::EMBEDDING; n.weight = "ev.weight"; n.out = "v0"; ir.ops.push_back(n); }
+    { llmoo::OpNode n; n.op = llmoo::OpType::ROPE_NEOX; n.in0 = "q0"; n.out = "k"; n.attr.head_dim = hd; ir.ops.push_back(n); }
+    { llmoo::OpNode n; n.op = llmoo::OpType::CACHE_APPEND; n.in0 = "k"; n.weight = "k_cache"; n.layer_idx = 0; n.out = "kc"; ir.ops.push_back(n); }
+    { llmoo::OpNode n; n.op = llmoo::OpType::CACHE_APPEND; n.in0 = "v0"; n.weight = "v_cache"; n.layer_idx = 0; n.out = "vc"; ir.ops.push_back(n); }
+    {
+        llmoo::OpNode n; n.op = llmoo::OpType::GQA_ATTENTION; n.in0 = "q0"; n.in1 = "kc"; n.in2 = "vc"; n.out = "logits";
+        n.attr.head_dim = hd; n.attr.n_head = n_head; n.attr.n_head_kv = n_head_kv;
+        ir.ops.push_back(n);
+    }
+
+    llmoo::WgpuBackend be;
+    std::vector<llmoo::WgpuRawTensorDesc> descs = {
+        {"ek.weight", {D, V}, llmoo::DType::F32, emb_k.data(), emb_k.size() * sizeof(float)},
+        {"ev.weight", {D, V}, llmoo::DType::F32, emb_v.data(), emb_v.size() * sizeof(float)},
+    };
+    llmoo::TensorShapeMap wshapes;
+    ASSERT_TRUE(be.load_raw_tensors(cfg, descs, wshapes));
+    llmoo::CompiledIR comp;
+    std::string cerr;
+    ASSERT_TRUE(llmoo::compile_ir(ir, cfg, wshapes, be.capabilities(), comp, &cerr)) << cerr;
+    ASSERT_TRUE(be.init_caches(comp));
+
+    // Step 1: Write tok 0 (+-100000.0f) into F16 K (via kRopeCacheF16) & V (via kCacheWriteF16)
+    std::vector<float> out0;
+    ASSERT_TRUE(be.execute(comp, {0}, 0, out0));
+    ASSERT_EQ(out0.size(), static_cast<size_t>(D));
+    for (int i = 0; i < D; ++i) {
+        ASSERT_TRUE(std::isfinite(out0[static_cast<size_t>(i)])) << "tok0 non-finite at dim " << i;
+        const float expected = (i % 2 == 0) ? 65504.0f : -65504.0f;
+        EXPECT_NEAR(out0[static_cast<size_t>(i)], expected, 1.0f) << "tok0 dim " << i;
+    }
+
+    // Step 2: Write tok 2 (NaN / +200000.0f) into F16 K & V, then query with clean tok 1
+    std::vector<float> out2, out1;
+    ASSERT_TRUE(be.execute(comp, {2}, 1, out2));
+    ASSERT_TRUE(be.execute(comp, {1}, 2, out1));
+    ASSERT_EQ(out1.size(), static_cast<size_t>(D));
+    for (int i = 0; i < D; ++i) {
+        EXPECT_TRUE(std::isfinite(out1[static_cast<size_t>(i)])) << "tok1 non-finite after NaN/outlier KV at dim " << i;
+    }
+}
+
+// ============================================================================
+// 8. Forced 64 KiB Row-Sharding with Gemma-3 Vocab Size (V = 262,144) & High Token IDs > 200,000
+// ============================================================================
+TEST(WgpuGemma3Mobile, HighVocabTokenIdsOver200KForced64KiBSharding) {
+    llmoo::WgpuBackend probe;
+    if (!probe.hal().is_ready()) {
+        GTEST_SKIP() << "WebGPU adapter not available on this host";
+    }
+
+    // Exact Gemma-3 vocab size V = 262,144 with K = 32 (Q8_0 = 34 B/row -> 8.5 MiB -> ~136 shards at 64 KiB!)
+    const int V = 262144;
+    const int K = 32;
+    const size_t kShardLimit = 65536u; // 64 KiB forced sharding
+
+    // Deterministic fast Q8_0 generator (no slow per-elem RNG overhead on 262K rows)
+    std::vector<uint8_t> w_raw(static_cast<size_t>(V) * 34u, 0);
+    for (int r = 0; r < V; ++r) {
+        uint8_t* bp = w_raw.data() + static_cast<size_t>(r) * 34u;
+        // Include occasional subnormal FP16 scales in high rows as well
+        const uint16_t dh = (r % 17 == 0)
+                                ? static_cast<uint16_t>(0x0100u + (r & 0xFFu))
+                                : f32_to_f16(0.005f + 0.0001f * static_cast<float>(r & 63));
+        write_u16_le(bp, dh);
+        uint32_t h = static_cast<uint32_t>(r) * 2654435761u + 17u;
+        for (int i = 0; i < 32; ++i) {
+            h = h * 1664525u + 1013904223u;
+            const int8_t q = static_cast<int8_t>(static_cast<int>((h >> 24) % 251u) - 125);
+            bp[2 + i] = static_cast<uint8_t>(q);
+        }
+    }
+
+    llmoo::ModelConfig cfg;
+    cfg.arch = "test_gemma3_vocab_262k";
+    cfg.set("n_embd", K);
+    cfg.set("n_vocab", V);
+    cfg.set("n_ctx", 16);
+
+    llmoo::ModelIR ir;
+    ir.arch_name = "test_gemma3_vocab_262k";
+    ir.compute_schedule.enabled = true;
+    ir.compute_schedule.prefill_last_token_only = false;
+    { llmoo::OpNode n; n.op = llmoo::OpType::EMBEDDING; n.weight = "token_embd.weight"; n.out = "x"; ir.ops.push_back(n); }
+    { llmoo::OpNode n; n.op = llmoo::OpType::LINEAR; n.in0 = "x"; n.weight = "output.weight"; n.out = "logits"; ir.ops.push_back(n); }
+
+    auto init_be = [&](llmoo::WgpuBackend& be, size_t shard_bytes, llmoo::CompiledIR& comp) {
+        be.set_max_weight_shard_bytes(shard_bytes);
+        std::vector<llmoo::WgpuRawTensorDesc> descs = {
+            {"token_embd.weight", {K, V}, llmoo::DType::Q8_0, w_raw.data(), w_raw.size()},
+        };
+        llmoo::TensorShapeMap ws;
+        ASSERT_TRUE(be.load_raw_tensors(cfg, descs, ws));
+        std::string cerr;
+        ASSERT_TRUE(llmoo::compile_ir(ir, cfg, ws, be.capabilities(), comp, &cerr)) << cerr;
+        ASSERT_TRUE(be.init_caches(comp));
+    };
+
+    llmoo::WgpuBackend sharded_be, unsharded_be;
+    llmoo::CompiledIR sharded_comp, unsharded_comp;
+    init_be(sharded_be,   kShardLimit,               sharded_comp);
+    init_be(unsharded_be, 64ULL * 1024ULL * 1024ULL, unsharded_comp);
+    EXPECT_EQ(sharded_be.max_weight_shard_bytes(), kShardLimit);
+
+    // M=1 parity on low, mid, and Gemma-3 high token IDs > 200,000 (digits 236743+, Chinese 240000+, tail 262143)
+    for (int32_t tok : {0, 100000, 200001, 236743, 255999, 262143}) {
+        std::vector<float> sh_out, un_out;
+        ASSERT_TRUE(sharded_be.execute(sharded_comp, {tok}, 0, sh_out));
+        ASSERT_TRUE(unsharded_be.execute(unsharded_comp, {tok}, 0, un_out));
+        ASSERT_EQ(sh_out.size(), static_cast<size_t>(V));
+        EXPECT_LT(max_abs_diff(sh_out, un_out), 1e-4f) << "M=1 high tok=" << tok;
+
+        int32_t sh_arg = -1, un_arg = -1;
+        ASSERT_TRUE(sharded_be.execute_greedy(sharded_comp, {tok}, 0, sh_arg));
+        ASSERT_TRUE(unsharded_be.execute_greedy(unsharded_comp, {tok}, 0, un_arg));
+        EXPECT_EQ(sh_arg, un_arg) << "execute_greedy high tok=" << tok;
+    }
+
+    // M=5 batch across high token IDs > 200,000
+    const std::vector<int32_t> high_batch = {200005, 220123, 236743, 250000, 262143};
+    std::vector<float> sh_b, un_b;
+    ASSERT_TRUE(sharded_be.execute(sharded_comp, high_batch, 0, sh_b));
+    ASSERT_TRUE(unsharded_be.execute(unsharded_comp, high_batch, 0, un_b));
+    EXPECT_LT(max_abs_diff(sh_b, un_b), 1e-4f) << "M=5 high-vocab 64KiB sharded";
 }
