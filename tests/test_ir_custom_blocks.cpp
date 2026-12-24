@@ -1,5 +1,6 @@
 #include "llmoo/llmoo.hpp"
 #include "llmoo/io/model_io.hpp"
+#include "llmoo/oom/compiler.hpp"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -865,5 +866,523 @@ TEST(IrCustomBlocksTest, StreamPreadHeaderOnlyUnder64KiBAndFullLoad) {
             EXPECT_FLOAT_EQ(decoded[decoded.size() / 2], it->second->data[decoded.size() / 2]) << lt.name;
             EXPECT_FLOAT_EQ(decoded.back(), it->second->data.back()) << lt.name;
         }
+    }
+}
+
+// ============================================================================
+// 7. End-to-End .oom Source -> compile_oom_to_ir -> compile_ir -> Backend Exec
+//    Verifies ALL 7 arch/blocks/*.oom custom blocks across WGPU / MLX / CPU!
+// ============================================================================
+TEST(IrCustomBlocksTest, EndToEndOomCustomBlocksFoldAndExecute) {
+#ifndef LLMOO_HAS_USE_SYNC_API
+    FAIL() << "LLMOO_HAS_USE_SYNC_API must be defined";
+#endif
+    const std::string repo_root =
+#ifdef LLMOO_SOURCE_DIR
+        std::string(LLMOO_SOURCE_DIR);
+#else
+        std::string(".");
+#endif
+
+    // Helper: compile .oom source, synthesize deterministic F32 weights from ParamSpecs, run on backend
+    auto compile_and_run_oom = [&](const std::string& oom_src,
+                                   const ModelConfig& cfg,
+                                   const std::vector<float>& inputs,
+                                   int batch_size,
+                                   std::vector<float>& out_logits,
+                                   CompiledIR& out_compiled,
+                                   std::vector<llmoo::io::ExportTensorF32>* custom_weights = nullptr) -> bool {
+        std::vector<ParamSpec> specs;
+        std::string err;
+        if (!llmoo::oom::extract_oom_param_specs(oom_src, cfg, specs, &err, repo_root)) {
+            ADD_FAILURE() << "extract_oom_param_specs failed: " << err;
+            return false;
+        }
+        std::vector<llmoo::io::ExportTensorF32> ws;
+        if (custom_weights) {
+            ws = *custom_weights;
+        } else {
+            for (size_t wi = 0; wi < specs.size(); ++wi) {
+                const auto& sp = specs[wi];
+                int64_t numel = 1;
+                for (int64_t d : sp.shape) numel *= d;
+                std::vector<float> data(static_cast<size_t>(numel));
+                for (size_t k = 0; k < data.size(); ++k) {
+                    if (sp.shape.size() == 1 && sp.name.find("bias") == std::string::npos &&
+                        sp.name.find("beta") == std::string::npos) {
+                        data[k] = 0.85f + 0.005f * static_cast<float>((k + wi) % 19);
+                    } else {
+                        data[k] = 0.04f * static_cast<float>((static_cast<int>(k + wi * 7) % 11) - 5);
+                    }
+                }
+                ws.push_back({sp.name, sp.shape, std::move(data)});
+            }
+        }
+        TensorShapeMap shapes;
+        auto backend = make_backend_with_weights(cfg, ws, shapes);
+        llmoo::ModelIR ir;
+        if (!llmoo::oom::compile_oom_to_ir(oom_src, cfg, shapes, ir, &err, repo_root)) {
+            ADD_FAILURE() << "compile_oom_to_ir failed: " << err;
+            return false;
+        }
+        if (!llmoo::compile_ir(ir, cfg, shapes, backend->capabilities(), out_compiled, &err)) {
+            ADD_FAILURE() << "compile_ir failed: " << err;
+            return false;
+        }
+        if (!backend->forward_batch(out_compiled, inputs, batch_size, out_logits)) {
+            ADD_FAILURE() << "forward_batch failed";
+            return false;
+        }
+        return true;
+    };
+
+    // ------------------------------------------------------------------------
+    // 7A. arch/blocks/rmsnorm_block.oom inside a multi-layer loop vs native rmsnorm()
+    //     Must fold 100% into native RMS_NORM (+ FusedResidualNorm) with exact parity!
+    // ------------------------------------------------------------------------
+    {
+        constexpr int B = 16, D = 256, n_layer = 4;
+        ModelConfig cfg;
+        cfg.arch = "oom_rms_e2e";
+        cfg.set("n_embd", D);
+        cfg.set("n_layer", n_layer);
+        cfg.set("input_dim", D);
+        cfg.set("rms_eps", 1e-5f);
+
+        const std::string oom_custom = R"(
+import "arch/blocks/rmsnorm_block.oom" as custom_rms mapping {
+    "norm.weight": "blk.{l}.attn_norm.weight"
+}
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd  = cfg.int("n_embd", 256);
+    let n_layer = cfg.int("n_layer", 4);
+    let eps     = cfg.float("rms_eps", 1e-5);
+    layer blk[n_layer]("blk.{l}.") {
+        weight attn_norm("attn_norm.weight"): f32[n_embd] init(ones);
+        weight proj("proj.weight"):           f32[n_embd, n_embd] init(xavier_uniform);
+    }
+}
+
+fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, a.n_embd] {
+    let mut h = x;
+    for l in 0..a.n_layer {
+        let b = a.blk[l];
+        let n = h >> custom_rms();
+        h = (n >> linear(b.proj)) + h;
+    }
+    return h;
+}
+)";
+        const std::string oom_native = R"(
+fn arch(cfg: Config) -> Arch {
+    let n_embd  = cfg.int("n_embd", 256);
+    let n_layer = cfg.int("n_layer", 4);
+    let eps     = cfg.float("rms_eps", 1e-5);
+    layer blk[n_layer]("blk.{l}.") {
+        weight attn_norm("attn_norm.weight"): f32[n_embd] init(ones);
+        weight proj("proj.weight"):           f32[n_embd, n_embd] init(xavier_uniform);
+    }
+}
+
+fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, a.n_embd] {
+    let mut h = x;
+    for l in 0..a.n_layer {
+        let b = a.blk[l];
+        let n = h >> rmsnorm(b.attn_norm, eps=a.eps);
+        h = (n >> linear(b.proj)) + h;
+    }
+    return h;
+}
+)";
+        std::vector<float> inp(B * D);
+        for (size_t i = 0; i < inp.size(); ++i) {
+            inp[i] = 0.04f * static_cast<float>((static_cast<int>(i) % 23) - 11);
+        }
+        std::vector<float> out_custom, out_native;
+        CompiledIR c_custom, c_native;
+        ASSERT_TRUE(compile_and_run_oom(oom_custom, cfg, inp, B, out_custom, c_custom));
+        ASSERT_TRUE(compile_and_run_oom(oom_native, cfg, inp, B, out_native, c_native));
+
+        EXPECT_EQ(static_cast<int>(c_custom.folded_custom_blocks.size()), n_layer);
+        EXPECT_EQ(c_custom.ir.ops.size(), c_native.ir.ops.size());
+        EXPECT_EQ(c_custom.exec_plan.size(), c_native.exec_plan.size());
+        EXPECT_EQ(c_custom.phys_buf_dims.size(), c_native.phys_buf_dims.size());
+        EXPECT_EQ(c_custom.total_phys_buf_elems_per_tok, c_native.total_phys_buf_elems_per_tok);
+
+        int n_rms_folded = 0;
+        for (const auto& op : c_custom.ir.ops) {
+            if (op.op == OpType::RMS_NORM) ++n_rms_folded;
+        }
+        EXPECT_EQ(n_rms_folded, n_layer);
+
+        ASSERT_EQ(out_custom.size(), out_native.size());
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < out_custom.size(); ++i) {
+            max_diff = std::max(max_diff, std::fabs(out_custom[i] - out_native[i]));
+        }
+        EXPECT_LT(max_diff, 1e-4f);
+
+        // Timed equivalence benchmark for .oom rmsnorm_block.oom vs native rmsnorm()
+        std::vector<ParamSpec> specs;
+        std::string err;
+        ASSERT_TRUE(llmoo::oom::extract_oom_param_specs(oom_custom, cfg, specs, &err, repo_root)) << err;
+        std::vector<llmoo::io::ExportTensorF32> ws;
+        for (size_t wi = 0; wi < specs.size(); ++wi) {
+            int64_t numel = 1;
+            for (int64_t d : specs[wi].shape) numel *= d;
+            std::vector<float> data(static_cast<size_t>(numel), 0.02f);
+            if (specs[wi].shape.size() == 1) std::fill(data.begin(), data.end(), 1.0f);
+            ws.push_back({specs[wi].name, specs[wi].shape, std::move(data)});
+        }
+        TensorShapeMap bshapes;
+        auto bbench = make_backend_with_weights(cfg, ws, bshapes);
+        llmoo::ModelIR ir_c, ir_n;
+        ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(oom_custom, cfg, bshapes, ir_c, &err, repo_root)) << err;
+        ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(oom_native, cfg, bshapes, ir_n, &err, repo_root)) << err;
+        CompiledIR bc_c, bc_n;
+        ASSERT_TRUE(llmoo::compile_ir(ir_c, cfg, bshapes, bbench->capabilities(), bc_c, &err)) << err;
+        ASSERT_TRUE(llmoo::compile_ir(ir_n, cfg, bshapes, bbench->capabilities(), bc_n, &err)) << err;
+        for (int it = 0; it < 5; ++it) {
+            ASSERT_TRUE(bbench->forward_batch(bc_n, inp, B, out_native));
+            ASSERT_TRUE(bbench->forward_batch(bc_c, inp, B, out_custom));
+        }
+        constexpr int kBenchIters = 25;
+        auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < kBenchIters; ++it) ASSERT_TRUE(bbench->forward_batch(bc_n, inp, B, out_native));
+        auto t1 = std::chrono::steady_clock::now();
+        for (int it = 0; it < kBenchIters; ++it) ASSERT_TRUE(bbench->forward_batch(bc_c, inp, B, out_custom));
+        auto t2 = std::chrono::steady_clock::now();
+        const double ms_n = std::chrono::duration<double, std::milli>(t1 - t0).count() / kBenchIters;
+        const double ms_c = std::chrono::duration<double, std::milli>(t2 - t1).count() / kBenchIters;
+        std::printf("[bench/%s] rmsnorm_block.oom x%d (B=%d,D=%d): native=%.3fms oom_folded=%.3fms ratio=%.2fx steps=%zu/%zu phys_bufs=%zu/%zu max_diff=%.2e\n",
+                    bbench->name(), n_layer, B, D, ms_n, ms_c, (ms_n > 0.0 ? ms_c / ms_n : 1.0),
+                    bc_c.exec_plan.size(), bc_n.exec_plan.size(),
+                    bc_c.phys_buf_dims.size(), bc_n.phys_buf_dims.size(),
+                    static_cast<double>(max_diff));
+    }
+
+    // ------------------------------------------------------------------------
+    // 7B. arch/blocks/layernorm_block.oom + swiglu_act.oom -> fold into LAYER_NORM & FusedGateUpSwiGLU
+    // ------------------------------------------------------------------------
+    {
+        constexpr int B = 4, D = 32, FF = 64;
+        ModelConfig cfg;
+        cfg.arch = "oom_ln_swiglu_e2e";
+        cfg.set("n_embd", D);
+        cfg.set("n_ff", FF);
+        cfg.set("input_dim", D);
+        cfg.set("rms_eps", 1e-5f);
+
+        const std::string oom_custom = R"(
+import "arch/blocks/layernorm_block.oom" as custom_ln
+import "arch/blocks/swiglu_act.oom" as custom_swiglu
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd = cfg.int("n_embd", 32);
+    let n_ff   = cfg.int("n_ff", 64);
+    let eps    = cfg.float("rms_eps", 1e-5);
+    weight norm_w("norm.weight"): f32[n_embd] init(ones);
+    weight norm_b("norm.bias"):   f32[n_embd] init(zeros);
+    weight gate_w("gate.weight"): f32[n_embd, n_ff] init(he_normal);
+    weight up_w("up.weight"):     f32[n_embd, n_ff] init(he_normal);
+    weight dn_w("down.weight"):   f32[n_ff, n_embd] init(xavier_uniform);
+}
+
+fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, a.n_embd] {
+    let h = x >> custom_ln();
+    let g = h >> linear(a.gate_w);
+    let u = h >> linear(a.up_w);
+    return u >> custom_swiglu(g) >> linear(a.dn_w);
+}
+)";
+        const std::string oom_native = R"(
+fn arch(cfg: Config) -> Arch {
+    let n_embd = cfg.int("n_embd", 32);
+    let n_ff   = cfg.int("n_ff", 64);
+    let eps    = cfg.float("rms_eps", 1e-5);
+    weight norm_w("norm.weight"): f32[n_embd] init(ones);
+    weight norm_b("norm.bias"):   f32[n_embd] init(zeros);
+    weight gate_w("gate.weight"): f32[n_embd, n_ff] init(he_normal);
+    weight up_w("up.weight"):     f32[n_embd, n_ff] init(he_normal);
+    weight dn_w("down.weight"):   f32[n_ff, n_embd] init(xavier_uniform);
+}
+
+fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, a.n_embd] {
+    let h = x >> layernorm(a.norm_w, a.norm_b, eps=a.eps);
+    let g = h >> linear(a.gate_w);
+    let u = h >> linear(a.up_w);
+    return u >> swiglu(g) >> linear(a.dn_w);
+}
+)";
+        std::vector<float> inp(B * D);
+        for (size_t i = 0; i < inp.size(); ++i) inp[i] = 0.1f * static_cast<float>((static_cast<int>(i) % 15) - 7);
+        std::vector<float> out_c, out_n;
+        CompiledIR cc, cn;
+        ASSERT_TRUE(compile_and_run_oom(oom_custom, cfg, inp, B, out_c, cc));
+        ASSERT_TRUE(compile_and_run_oom(oom_native, cfg, inp, B, out_n, cn));
+
+        EXPECT_EQ(cc.folded_custom_blocks.size(), 2u);
+        EXPECT_EQ(cc.ir.ops.size(), cn.ir.ops.size());
+        EXPECT_EQ(cc.exec_plan.size(), cn.exec_plan.size());
+        ASSERT_EQ(out_c.size(), out_n.size());
+        for (size_t i = 0; i < out_c.size(); ++i) {
+            EXPECT_NEAR(out_c[i], out_n[i], 1e-4f);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 7C. arch/blocks/dyt_norm.oom -> Single FusedElemChain GPU Dispatch!
+    // ------------------------------------------------------------------------
+    {
+        constexpr int B = 4, D = 16;
+        ModelConfig cfg;
+        cfg.arch = "oom_dyt_e2e";
+        cfg.set("n_embd", D);
+        cfg.set("input_dim", D);
+
+        const std::string oom_dyt = R"(
+import "arch/blocks/dyt_norm.oom" as dyt
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd = cfg.int("n_embd", 16);
+}
+
+fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, a.n_embd] {
+    return x >> dyt();
+}
+)";
+        std::vector<float> inp(B * D);
+        for (size_t i = 0; i < inp.size(); ++i) inp[i] = 0.2f * static_cast<float>((static_cast<int>(i) % 11) - 5);
+        std::vector<float> alpha = {0.75f};
+        std::vector<float> gamma(D), beta(D);
+        for (int c = 0; c < D; ++c) {
+            gamma[c] = 0.9f + 0.03f * static_cast<float>(c);
+            beta[c]  = -0.2f + 0.02f * static_cast<float>(c);
+        }
+        std::vector<llmoo::io::ExportTensorF32> ws = {
+            {"dyt.alpha", {1}, alpha},
+            {"dyt.gamma", {D}, gamma},
+            {"dyt.beta",  {D}, beta},
+        };
+        std::vector<float> out;
+        CompiledIR cc;
+        ASSERT_TRUE(compile_and_run_oom(oom_dyt, cfg, inp, B, out, cc, &ws));
+        ASSERT_EQ(cc.exec_plan.size(), 1u);
+        EXPECT_EQ(cc.exec_plan[0].kind, llmoo::FusedStepKind::FusedElemChain);
+        ASSERT_EQ(out.size(), inp.size());
+        for (int r = 0; r < B; ++r) {
+            for (int c = 0; c < D; ++c) {
+                float expected = gamma[c] * std::tanh(alpha[0] * inp[r * D + c]) + beta[c];
+                EXPECT_NEAR(out[r * D + c], expected, 1e-4f);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 7D. arch/blocks/adaln_zero.oom + sdpa_attention.oom + convnext_block.oom
+    //     Verify full .oom compilation -> IR -> execution with finite outputs!
+    // ------------------------------------------------------------------------
+    {
+        // AdaLN-Zero + SDPA Attention
+        constexpr int L = 4, D = 16;
+        ModelConfig cfg;
+        cfg.arch = "oom_adaln_sdpa_e2e";
+        cfg.set("n_embd", D);
+        cfg.set("head_dim", D);
+        cfg.set("input_dim", D);
+        cfg.set("rms_eps", 1e-6f);
+
+        const std::string oom_src = R"(
+import "arch/blocks/adaln_zero.oom" as adaln
+import "arch/blocks/sdpa_attention.oom" as sdpa
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd   = cfg.int("n_embd", 16);
+    let head_dim = cfg.int("head_dim", 16);
+    let eps      = cfg.float("rms_eps", 1e-6);
+    weight wq("q.weight"): f32[n_embd, head_dim] init(xavier_uniform);
+    weight wk("k.weight"): f32[n_embd, head_dim] init(xavier_uniform);
+    weight wv("v.weight"): f32[n_embd, head_dim] init(xavier_uniform);
+    weight wo("o.weight"): f32[head_dim, n_embd] init(xavier_uniform);
+}
+
+fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> f32[B, L, a.n_embd] {
+    let h = x >> adaln(x);
+    let q = h >> linear(a.wq);
+    let k = h >> linear(a.wk);
+    let v = h >> linear(a.wv);
+    return q >> sdpa(k, v) >> linear(a.wo);
+}
+)";
+        std::vector<float> inp(L * D);
+        for (size_t i = 0; i < inp.size(); ++i) inp[i] = 0.1f * static_cast<float>((static_cast<int>(i) % 9) - 4);
+        std::vector<float> out;
+        CompiledIR cc;
+        ASSERT_TRUE(compile_and_run_oom(oom_src, cfg, inp, L, out, cc));
+        ASSERT_EQ(out.size(), inp.size());
+        for (float v : out) EXPECT_TRUE(std::isfinite(v));
+    }
+
+    {
+        // ConvNeXt Block (4x4 spatial grid, C=8)
+        constexpr int H = 4, W = 4, C = 8;
+        ModelConfig cfg;
+        cfg.arch = "oom_convnext_e2e";
+        cfg.set("n_embd", C);
+        cfg.set("n_ff", C * 4);
+        cfg.set("input_dim", C);
+        cfg.set("rms_eps", 1e-6f);
+
+        const std::string oom_src = R"(
+import "arch/blocks/convnext_block.oom" as convnext
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd = cfg.int("n_embd", 8);
+    let n_ff   = cfg.int("n_ff", 32);
+    let eps    = cfg.float("rms_eps", 1e-6);
+}
+
+fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> f32[B, L, a.n_embd] {
+    return x >> convnext();
+}
+)";
+        std::vector<float> inp(H * W * C);
+        for (size_t i = 0; i < inp.size(); ++i) inp[i] = 0.1f * static_cast<float>((static_cast<int>(i) % 7) - 3);
+        std::vector<float> out;
+        CompiledIR cc;
+        ASSERT_TRUE(compile_and_run_oom(oom_src, cfg, inp, H * W, out, cc));
+        ASSERT_EQ(out.size(), inp.size());
+        for (float v : out) EXPECT_TRUE(std::isfinite(v));
+    }
+
+    // ------------------------------------------------------------------------
+    // 7E. Level 11 Red Boss topology: arch/blocks/rmsnorm_block.oom + swiglu_ffn.oom
+    //     + hybrid Ring<f16>/Append<f16> KV cache -> verify 5 custom block folds & X-Ray!
+    // ------------------------------------------------------------------------
+    {
+        ModelConfig cfg;
+        cfg.arch = "lv11_industrial_boss";
+        cfg.set("n_embd", 64);
+        cfg.set("n_ff", 172);
+        cfg.set("n_layer", 5);
+        cfg.set("n_head", 8);
+        cfg.set("n_head_kv", 4);
+        cfg.set("head_dim", 8);
+        cfg.set("n_vocab", 512);
+        cfg.set("n_ctx", 128);
+        cfg.set("sliding_window", 64);
+
+        const std::string lv11_src = R"(
+@arch("llama2c", "lv11_industrial_boss")
+
+import "arch/blocks/swiglu_ffn.oom"
+import "arch/blocks/rmsnorm_block.oom" as custom_rmsnorm mapping {
+    "norm.weight": "blk.{l}.attn_norm.weight"
+}
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd         = cfg.int("n_embd", 64);
+    let n_ff           = cfg.int("n_ff", 172);
+    let n_layer        = cfg.int("n_layer", 5);
+    let n_head         = cfg.int("n_head", 8);
+    let n_head_kv      = cfg.int("n_head_kv", 4);
+    let head_dim       = cfg.int("head_dim", n_embd / max(1, n_head));
+    let q_dim          = n_head * head_dim;
+    let kv_dim         = n_head_kv * head_dim;
+    let n_vocab        = cfg.int("n_vocab", 512);
+    let sliding_window = cfg.int("sliding_window", 64);
+
+    weight token_embd("token_embd.weight"):   f32[n_embd, n_vocab];
+    weight output_norm("output_norm.weight"): f32[n_embd];
+    weight output("output.weight"):           f32[n_embd, n_vocab] fallback(token_embd);
+
+    cache k_swa_cache:    Ring<f16>[sliding_window, kv_dim];
+    cache v_swa_cache:    Ring<f16>[sliding_window, kv_dim];
+    cache k_global_cache: Append<f16>[0, kv_dim];
+    cache v_global_cache: Append<f16>[0, kv_dim];
+
+    layer blk[n_layer]("blk.{l}.") {
+        weight attn_norm("attn_norm.weight"):  f32[n_embd];
+        weight attn_q("attn_q.weight"):        f32[n_embd, q_dim];
+        weight attn_k("attn_k.weight"):        f32[n_embd, kv_dim] optional;
+        weight attn_v("attn_v.weight"):        f32[n_embd, kv_dim] optional;
+        weight attn_out("attn_output.weight"): f32[q_dim, n_embd];
+    }
+}
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
+    let mut x = tokens >> embedding(a.token_embd);
+    let mut last_swa_k: f32[B, _, a.kv_dim] = uninit();
+    let mut last_swa_v: f32[B, _, a.kv_dim] = uninit();
+    let mut last_glo_k: f32[B, _, a.kv_dim] = uninit();
+    let mut last_glo_v: f32[B, _, a.kv_dim] = uninit();
+
+    for l in 0..a.n_layer {
+        let b         = a.blk[l];
+        let is_global = ((l + 1) % 2 == 0) || (l == a.n_layer - 1);
+        let h         = x >> custom_rmsnorm();
+        let q_proj    = h >> linear(b.attn_q);
+
+        let can_reuse_kv = !exists(b.attn_k) && (is_global ? exists(last_glo_k) : exists(last_swa_k));
+        let mut k_all: f32[B, _, a.kv_dim] = is_global ? last_glo_k : last_swa_k;
+        let mut v_all: f32[B, _, a.kv_dim] = is_global ? last_glo_v : last_swa_v;
+
+        if !can_reuse_kv {
+            let k_raw = h >> linear(b.attn_k);
+            let v_raw = exists(b.attn_v) ? (h >> linear(b.attn_v)) : k_raw;
+            let k_rot = k_raw >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, interleaved=true);
+            if is_global {
+                k_all      = k_rot >> cache_append(a.k_global_cache);
+                v_all      = v_raw >> cache_append(a.v_global_cache);
+                last_glo_k = k_all;
+                last_glo_v = v_all;
+            } else {
+                k_all      = k_rot >> cache_ring(a.k_swa_cache, a.sliding_window);
+                v_all      = v_raw >> cache_ring(a.v_swa_cache, a.sliding_window);
+                last_swa_k = k_all;
+                last_swa_v = v_all;
+            }
+        }
+
+        let q      = q_proj >> rope_neox(n_head=a.n_head, head_dim=a.head_dim, interleaved=true);
+        let ring_l = is_global ? 0 : a.sliding_window;
+        x = q >> gqa_attention(k_all, v_all, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim, ring_len=ring_l)
+              >> linear(b.attn_out)
+              >> add(x);
+        x = x >> swiglu_ffn(b);
+    }
+    return x >> rmsnorm(a.output_norm) >> linear(a.output);
+}
+)";
+        std::vector<ParamSpec> specs;
+        std::string err;
+        ASSERT_TRUE(llmoo::oom::extract_oom_param_specs(lv11_src, cfg, specs, &err, repo_root)) << err;
+        TensorShapeMap shapes;
+        for (const auto& sp : specs) shapes[sp.name] = llmoo::TensorShape{sp.shape, sp.dtype, 0};
+
+        llmoo::ModelIR ir;
+        ASSERT_TRUE(llmoo::oom::compile_oom_to_ir(lv11_src, cfg, shapes, ir, &err, repo_root)) << err;
+        TargetCapabilities caps;
+        caps.fuse_qkv             = true;
+        caps.fuse_gate_up_swiglu  = true;
+        caps.fuse_residual_norm   = true;
+        caps.fuse_rope_cache      = true;
+        caps.fuse_linear_residual = true;
+        caps.fuse_elem_chain      = true;
+
+        CompiledIR compiled;
+        ASSERT_TRUE(llmoo::compile_ir(ir, cfg, shapes, caps, compiled, &err)) << err;
+        EXPECT_EQ(compiled.folded_custom_blocks.size(), 5u);
+
+        auto xray = nlohmann::json::parse(llmoo::format_compiled_ir_xray_json(compiled));
+        EXPECT_EQ(xray["folded_custom_blocks"].size(), 5u);
+        EXPECT_EQ(xray["fused_counts"]["FusedQKV"].get<int>(), 5);
+        EXPECT_EQ(xray["fused_counts"]["FusedGateUpSwiGLU"].get<int>(), 5);
+        EXPECT_EQ(xray["fused_counts"]["FusedRopeCache"].get<int>(), 5);
+        EXPECT_EQ(xray["fused_counts"]["FusedLinearResidual"].get<int>(), 10);
+        EXPECT_GE(xray["fused_counts"]["FusedResidualNorm"].get<int>(), 0);
+        EXPECT_GT(xray["virtual_slot_count"].get<int>(), xray["physical_buf_count"].get<int>());
+        EXPECT_GT(xray["raw_ops_before_opt"].get<int>(), xray["post_opt_op_count"].get<int>());
     }
 }

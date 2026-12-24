@@ -98,6 +98,8 @@ compile_one() {
         need=1
     elif [ -n "$(find "${ROOT_DIR}/include/llmoo" -type f -newer "${obj}" -print -quit 2>/dev/null)" ]; then
         need=1
+    elif [ "${ROOT_DIR}/src/backend/wgpu/wgpu_shaders.hpp" -nt "${obj}" ]; then
+        need=1
     fi
     if [ "${need}" -eq 1 ]; then
         "${EMXX}" "${CXXFLAGS[@]}" -c "${src}" -o "${obj}"

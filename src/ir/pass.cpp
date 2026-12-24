@@ -1857,7 +1857,17 @@ std::string format_compiled_ir_xray_json(const CompiledIR& compiled) {
         return "Unknown";
     };
 
-    nlohmann::json fused_counts = nlohmann::json::object();
+    nlohmann::json fused_counts = {
+        {"SingleOp",            0},
+        {"FusedQKV",            0},
+        {"FusedParallelLinear", 0},
+        {"FusedGateUpSwiGLU",   0},
+        {"FusedGateUpGeGLU",    0},
+        {"FusedRopeCache",      0},
+        {"FusedResidualNorm",   0},
+        {"FusedLinearResidual", 0},
+        {"FusedElemChain",      0},
+    };
     int total_fused_steps = 0;
     for (const auto& st : compiled.exec_plan) {
         const char* nm = step_kind_name(st.kind);
@@ -1874,22 +1884,40 @@ std::string format_compiled_ir_xray_json(const CompiledIR& compiled) {
     const int p_bufs    = static_cast<int>(compiled.phys_buf_dims.size());
     const int n_folded  = static_cast<int>(compiled.folded_custom_blocks.size());
 
-    std::ostringstream zh, en;
-    zh << "IR X-Ray: 原始算子 " << raw_ops
-       << " -> 折叠后 " << post_ops
-       << " (代数折叠 " << n_folded << " 个自定义块)"
-       << " -> 执行计划 " << exec_cnt << " 步 (融合步 " << total_fused_steps << ")"
-       << "，虚拟槽位 " << v_slots << " -> 物理缓冲池 " << p_bufs
-       << " (" << compiled.total_phys_buf_elems_per_tok << " elems/tok)"
-       << "，持久化缓存 " << compiled.total_cache_bytes << " B";
+    std::ostringstream breakdown;
+    bool first_b = true;
+    for (const char* k : {"FusedQKV", "FusedParallelLinear", "FusedGateUpSwiGLU", "FusedGateUpGeGLU",
+                          "FusedRopeCache", "FusedResidualNorm", "FusedLinearResidual", "FusedElemChain"}) {
+        const int c = fused_counts[k].get<int>();
+        if (c > 0) {
+            if (!first_b) breakdown << ", ";
+            breakdown << k << "=" << c;
+            first_b = false;
+        }
+    }
 
-    en << "IR X-Ray: raw ops " << raw_ops
-       << " -> post-opt " << post_ops
-       << " (" << n_folded << " custom blocks algebraically folded)"
-       << " -> exec plan " << exec_cnt << " steps (" << total_fused_steps << " fused)"
-       << ", virtual slots " << v_slots << " -> physical buffers " << p_bufs
-       << " (" << compiled.total_phys_buf_elems_per_tok << " elems/tok)"
-       << ", cache " << compiled.total_cache_bytes << " B";
+    std::ostringstream zh, en;
+    zh << "=== 6-Pass 编译器 IR 全局融合透视 (X-Ray) ===\n"
+       << "• 自定义块代数折叠: " << n_folded << " 次"
+       << (n_folded > 0 ? (" [" + compiled.folded_custom_blocks.front() + (n_folded > 1 ? " 等]" : "]")) : "") << "\n"
+       << "• 算子融合归并: " << raw_ops << " 原始算子 -> " << post_ops << " 折叠后算子 -> "
+       << exec_cnt << " 执行步 (融合 " << total_fused_steps << " 步"
+       << (breakdown.str().empty() ? "" : (": " + breakdown.str())) << ")\n"
+       << "• Prefill 末 Token 自动切片点: op #" << compiled.prefill_last_token_slice_op << "\n"
+       << "• Pass-6 活跃度显存着色: " << v_slots << " 虚拟槽 -> " << p_bufs << " 物理 GPU 缓冲区 ("
+       << compiled.total_phys_buf_elems_per_tok << " floats/tok)，持久化缓存 "
+       << compiled.total_cache_bytes << " B";
+
+    en << "=== 6-Pass Compiler IR Fusion X-Ray ===\n"
+       << "• Custom Block Algebraic Folds: " << n_folded
+       << (n_folded > 0 ? (" [" + compiled.folded_custom_blocks.front() + (n_folded > 1 ? ", ...]" : "]")) : "") << "\n"
+       << "• Kernel Fusion: " << raw_ops << " raw ops -> " << post_ops << " post-opt ops -> "
+       << exec_cnt << " exec steps (" << total_fused_steps << " fused"
+       << (breakdown.str().empty() ? "" : (": " + breakdown.str())) << ")\n"
+       << "• Prefill Last-Token Slice Op: #" << compiled.prefill_last_token_slice_op << "\n"
+       << "• Pass-6 Liveness Buffer Reduction: " << v_slots << " virtual slots -> " << p_bufs << " physical GPU buffers ("
+       << compiled.total_phys_buf_elems_per_tok << " floats/tok), persistent cache "
+       << compiled.total_cache_bytes << " B";
 
     nlohmann::json j = nlohmann::json::object();
     j["raw_ops_before_opt"]           = raw_ops;

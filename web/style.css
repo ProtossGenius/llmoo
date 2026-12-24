@@ -1391,8 +1391,9 @@ button, select, input, textarea {
   background: rgba(56, 189, 248, 0.14);
 }
 
-.formula-zoom-dialog {
-  width: min(760px, 94vw);
+.modal-dialog.formula-zoom-dialog {
+  width: min(820px, 94vw);
+  max-width: 94vw;
   max-height: 90vh;
   display: flex;
   flex-direction: column;
@@ -1442,17 +1443,17 @@ button, select, input, textarea {
 }
 
 .formula-zoom-math {
-  padding: 26px 20px;
+  padding: 28px 24px;
   border-radius: 10px;
   background: radial-gradient(circle at center, #15223c 0%, #090f1d 100%);
   border: 1px solid var(--border-strong);
   color: #f8fafc;
-  font-size: 2.55em;
+  font-size: clamp(1.55em, 2.35vw, 2.25em);
   text-align: center;
   overflow-x: auto;
   overflow-y: auto;
   max-height: 46vh;
-  line-height: 1.35;
+  line-height: 1.4;
 }
 
 .formula-zoom-math math {

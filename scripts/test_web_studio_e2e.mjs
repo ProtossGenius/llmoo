@@ -637,10 +637,11 @@ async function main() {
     console.log('[e2e] 3b. Full Vim keys (jj insert exit, u undo, Ctrl-r redo with 0 page reload) PASS');
 
     // 3c. Go-to-Definition (Ctrl+], Ctrl+Click, Vim gd) + Jump-Back (Ctrl-o)
-    // (i) Same-file Go-to-Definition on `a.w1` in arch/mnist_mlp.oom via real CDP Ctrl+] & Ctrl-o
-    const w1RefPos = origMnist.indexOf('linear(a.w1, a.b1)') + 'linear(a.'.length;
-    const w1DefLine = origMnist.split('\n').findIndex((l) => l.includes('weight w1('));
-    const w1RefLine = origMnist.split('\n').findIndex((l) => l.includes('linear(a.w1, a.b1)'));
+    // (i) Same-file Go-to-Definition on `a.fc1` in arch/mnist_mlp.oom via real CDP Ctrl+] & Ctrl-o
+    const w1RefPos = origMnist.indexOf('linear(a.fc1, a.fc1_bias)') + 'linear(a.'.length;
+    const w1DefLine = origMnist.split('\n').findIndex((l) => l.includes('weight fc1('));
+    const w1RefLine = origMnist.split('\n').findIndex((l) => l.includes('linear(a.fc1, a.fc1_bias)'));
+    assert(w1DefLine >= 0 && w1RefLine >= 0, 'Failed to locate fc1 def/ref lines in arch/mnist_mlp.oom');
     await cdp.evalJs(`window.__llmooStudio.setEditorSelection(${w1RefPos}, ${w1RefPos})`);
     await sleep(50);
     // Real CDP Ctrl+] (modifiers=2, BracketRight keyCode=221)
@@ -652,7 +653,7 @@ async function main() {
       jumpStack: window.__llmooStudio.getJumpStack(),
     })`);
     assert(afterCtrlBracket.path === 'arch/mnist_mlp.oom' && afterCtrlBracket.sel.line === w1DefLine && afterCtrlBracket.jumpStack.length >= 1,
-      `Ctrl+] same-file goto-def on a.w1 failed (expected line ${w1DefLine}): ` + JSON.stringify(afterCtrlBracket));
+      `Ctrl+] same-file goto-def on a.fc1 failed (expected line ${w1DefLine}): ` + JSON.stringify(afterCtrlBracket));
 
     // Real CDP Ctrl-o (modifiers=2, KeyO keyCode=79) -> jump back to w1RefLine!
     await sendKey('o', 'KeyO', '', 79, 2);
@@ -727,17 +728,17 @@ async function main() {
     await sleep(120);
 
     // Completion on `a.` -> concrete types, ZERO Interface!
-    const dotTestSrc = origMnist.replace('let h1 = x >> linear(a.w1, a.b1) >> relu();', 'let h1 = x >> linear(a., a.b1) >> relu();');
+    const dotTestSrc = origMnist.replace('let h1 = x >> linear(a.fc1, a.fc1_bias) >> relu();', 'let h1 = x >> linear(a., a.fc1_bias) >> relu();');
     await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(dotTestSrc)})`);
     const dotLine = dotTestSrc.split('\n').findIndex((l) => l.includes('linear(a.,'));
     const dotCol = dotTestSrc.split('\n')[dotLine].indexOf('a.') + 2;
     const dotItems = await cdp.evalJs(`window.__llmooStudio.triggerCompletionAt(${dotLine}, ${dotCol})`);
-    assert(dotItems.length >= 6 && dotItems.some((x) => x.label === 'w1' && x.badge.includes('Weight')) &&
+    assert(dotItems.length >= 6 && dotItems.some((x) => x.label === 'fc1' && x.badge.includes('Weight')) &&
       dotItems.every((x) => x.kind !== 8 && x.badge !== 'Interface'),
       'a. completion check failed: ' + JSON.stringify(dotItems.slice(0, 6)));
 
     // Completion on `init(` -> all 8 initializers
-    const initTestSrc = origMnist.replace('init(he_normal)', 'init(');
+    const initTestSrc = origMnist.replace('f32[in_dim, hidden1];', 'f32[in_dim, hidden1] init(;');
     await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(initTestSrc)})`);
     const initLine = initTestSrc.split('\n').findIndex((l) => l.includes('init('));
     const initCol = initTestSrc.split('\n')[initLine].indexOf('init(') + 5;
@@ -754,7 +755,7 @@ async function main() {
       'Expected VFS model paths on @use(", got: ' + JSON.stringify(useItems));
 
     // Tab-accept snippet selects parameter `w` inside `linear(w)`
-    const snipTestBase = origMnist.replace('let h1 = x >> linear(a.w1, a.b1) >> relu();', 'let h1 = x >> lin');
+    const snipTestBase = origMnist.replace('let h1 = x >> linear(a.fc1, a.fc1_bias) >> relu();', 'let h1 = x >> lin');
     const snipLine = snipTestBase.split('\n').findIndex((l) => l.includes('let h1 = x >> lin'));
     const snipCol = snipTestBase.split('\n')[snipLine].indexOf('>> lin') + 6;
     await cdp.evalJs(`window.__llmooStudio.setAcceptKey('tab'); window.__llmooStudio.setEditorSource(${JSON.stringify(snipTestBase)});`);
@@ -1094,11 +1095,18 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
         lv11StyleSnap.valBtnAbsent,
       'Level 11 RED BOSS styling check failed: ' + JSON.stringify(lv11StyleSnap)
     );
+    const lv11SrcNow = await cdp.evalJs(`window.__llmooStudio.getEditorSource()`);
+    assert(
+      lv11SrcNow && lv11SrcNow.includes('import "arch/blocks/rmsnorm_block.oom"'),
+      'Level 11 must dynamically import arch/blocks/rmsnorm_block.oom! Got head: ' + String(lv11SrcNow).slice(0, 240)
+    );
     const bossXrayRes = await cdp.evalJs(`window.__llmooStudio.runBossIrXRay()`);
     assert(
       bossXrayRes &&
         bossXrayRes.ok &&
         bossXrayRes.ir_xray &&
+        Array.isArray(bossXrayRes.ir_xray.folded_custom_blocks) &&
+        bossXrayRes.ir_xray.folded_custom_blocks.length === 5 &&
         bossXrayRes.ir_xray.fused_counts &&
         (bossXrayRes.ir_xray.fused_counts.FusedQKV > 0 || bossXrayRes.ir_xray.fused_counts.FusedGateUpSwiGLU > 0) &&
         bossXrayRes.ir_xray.virtual_slot_count > bossXrayRes.ir_xray.physical_buf_count,
@@ -1108,7 +1116,7 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
     const lv11Gen = await cdp.evalJs(`window.__llmooStudio.computeCurrent()`);
     assert(lv11Gen && lv11Gen.ok && lv11Gen.completion.length > 15, 'Lv11 Red Boss WebGPU inference failed: ' + JSON.stringify(lv11Gen));
     console.log(
-      `[e2e] 5k. LV11 RED BOSS PASS (FusedQKV=${bossXrayRes.ir_xray.fused_counts.FusedQKV}, FusedGateUpSwiGLU=${bossXrayRes.ir_xray.fused_counts.FusedGateUpSwiGLU}, FusedRopeCache=${bossXrayRes.ir_xray.fused_counts.FusedRopeCache}, Liveness ${bossXrayRes.ir_xray.virtual_slot_count}->${bossXrayRes.ir_xray.physical_buf_count} bufs)`
+      `[e2e] 5k. LV11 RED BOSS PASS (FoldedBlocks=${bossXrayRes.ir_xray.folded_custom_blocks.length}, FusedQKV=${bossXrayRes.ir_xray.fused_counts.FusedQKV}, FusedGateUpSwiGLU=${bossXrayRes.ir_xray.fused_counts.FusedGateUpSwiGLU}, FusedRopeCache=${bossXrayRes.ir_xray.fused_counts.FusedRopeCache}, FusedLinearResidual=${bossXrayRes.ir_xray.fused_counts.FusedLinearResidual}, Liveness ${bossXrayRes.ir_xray.virtual_slot_count}->${bossXrayRes.ir_xray.physical_buf_count} bufs)`
     );
 
     const clearedAll11 = await cdp.evalJs('window.__llmooStudio.getState().gameProgress');
