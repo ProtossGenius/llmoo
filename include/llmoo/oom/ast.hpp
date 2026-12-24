@@ -100,6 +100,25 @@ struct CacheDecl {
     SourceSpan  span;
 };
 
+struct WeightMapEntry {
+    std::string from;
+    SourceSpan  from_span;
+    std::string to;
+    SourceSpan  to_span;
+};
+
+struct BlockDecl {
+    std::string                 name;         // instance name (<inst_name>, or == import_alias in shorthand form)
+    SourceSpan                  name_span;
+    std::string                 import_alias; // <imported_alias>
+    SourceSpan                  alias_span;
+    bool                        is_shorthand = false; // true for `block <alias> ...;`
+    ExprPtr                     prefix_expr;  // optional `("<sub_prefix>")`
+    bool                        has_mapping  = false;
+    std::vector<WeightMapEntry> mapping;
+    SourceSpan                  span;
+};
+
 struct LayerDecl {
     std::string             name;
     SourceSpan              name_span;
@@ -107,6 +126,7 @@ struct LayerDecl {
     ExprPtr                 prefix_expr;
     std::vector<WeightDecl> weights;
     std::vector<PrefixDecl> prefixes;
+    std::vector<BlockDecl>  blocks;
     SourceSpan              span;
 };
 
@@ -124,6 +144,7 @@ struct Stmt {
         Prefix,
         Cache,
         Layer,
+        Block,
     };
 
     Kind                           kind = Kind::Let;
@@ -145,6 +166,7 @@ struct Stmt {
     PrefixDecl                     prefix_decl;
     CacheDecl                      cache_decl;
     LayerDecl                      layer_decl;
+    BlockDecl                      block_decl;
 };
 
 struct ForwardParam {
@@ -255,13 +277,6 @@ struct OptimizeFn {
     std::vector<OptimizeParam> params;
     std::vector<StmtPtr>       body;
     SourceSpan                 span;
-};
-
-struct WeightMapEntry {
-    std::string from;
-    SourceSpan  from_span;
-    std::string to;
-    SourceSpan  to_span;
 };
 
 struct ImportDecl {

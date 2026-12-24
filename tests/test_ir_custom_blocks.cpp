@@ -902,6 +902,9 @@ TEST(IrCustomBlocksTest, EndToEndOomCustomBlocksFoldAndExecute) {
         if (custom_weights) {
             ws = *custom_weights;
         } else {
+            // Sort by tensor name so equivalent inline vs block architectures get identical weights
+            std::sort(specs.begin(), specs.end(),
+                      [](const ParamSpec& a, const ParamSpec& b) { return a.name < b.name; });
             for (size_t wi = 0; wi < specs.size(); ++wi) {
                 const auto& sp = specs[wi];
                 int64_t numel = 1;
@@ -950,17 +953,15 @@ TEST(IrCustomBlocksTest, EndToEndOomCustomBlocksFoldAndExecute) {
         cfg.set("rms_eps", 1e-5f);
 
         const std::string oom_custom = R"(
-import "arch/blocks/rmsnorm_block.oom" as custom_rms mapping {
-    "norm.weight": "blk.{l}.attn_norm.weight"
-}
+import "arch/blocks/rmsnorm_block.oom" as custom_rms
 
 fn arch(cfg: Config) -> Arch {
     let n_embd  = cfg.int("n_embd", 256);
     let n_layer = cfg.int("n_layer", 4);
     let eps     = cfg.float("rms_eps", 1e-5);
     layer blk[n_layer]("blk.{l}.") {
-        weight attn_norm("attn_norm.weight"): f32[n_embd] init(ones);
-        weight proj("proj.weight"):           f32[n_embd, n_embd] init(xavier_uniform);
+        block attn_norm: custom_rms mapping { "norm.weight": "attn_norm.weight" };
+        weight proj("proj.weight"): f32[n_embd, n_embd] init(xavier_uniform);
     }
 }
 
@@ -968,7 +969,7 @@ fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, a.n_embd] {
     let mut h = x;
     for l in 0..a.n_layer {
         let b = a.blk[l];
-        let n = h >> custom_rms();
+        let n = h >> b.attn_norm();
         h = (n >> linear(b.proj)) + h;
     }
     return h;
@@ -1082,15 +1083,14 @@ fn arch(cfg: Config) -> Arch {
     let n_embd = cfg.int("n_embd", 32);
     let n_ff   = cfg.int("n_ff", 64);
     let eps    = cfg.float("rms_eps", 1e-5);
-    weight norm_w("norm.weight"): f32[n_embd] init(ones);
-    weight norm_b("norm.bias"):   f32[n_embd] init(zeros);
+    block custom_ln;
     weight gate_w("gate.weight"): f32[n_embd, n_ff] init(he_normal);
     weight up_w("up.weight"):     f32[n_embd, n_ff] init(he_normal);
     weight dn_w("down.weight"):   f32[n_ff, n_embd] init(xavier_uniform);
 }
 
 fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, a.n_embd] {
-    let h = x >> custom_ln();
+    let h = x >> a.custom_ln();
     let g = h >> linear(a.gate_w);
     let u = h >> linear(a.up_w);
     return u >> custom_swiglu(g) >> linear(a.dn_w);
@@ -1146,10 +1146,11 @@ import "arch/blocks/dyt_norm.oom" as dyt
 
 fn arch(cfg: Config) -> Arch {
     let n_embd = cfg.int("n_embd", 16);
+    block dyt;
 }
 
 fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, a.n_embd] {
-    return x >> dyt();
+    return x >> a.dyt();
 }
 )";
         std::vector<float> inp(B * D);
@@ -1201,6 +1202,7 @@ fn arch(cfg: Config) -> Arch {
     let n_embd   = cfg.int("n_embd", 16);
     let head_dim = cfg.int("head_dim", 16);
     let eps      = cfg.float("rms_eps", 1e-6);
+    block adaln;
     weight wq("q.weight"): f32[n_embd, head_dim] init(xavier_uniform);
     weight wk("k.weight"): f32[n_embd, head_dim] init(xavier_uniform);
     weight wv("v.weight"): f32[n_embd, head_dim] init(xavier_uniform);
@@ -1208,7 +1210,7 @@ fn arch(cfg: Config) -> Arch {
 }
 
 fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> f32[B, L, a.n_embd] {
-    let h = x >> adaln(x);
+    let h = x >> a.adaln(x);
     let q = h >> linear(a.wq);
     let k = h >> linear(a.wk);
     let v = h >> linear(a.wv);
@@ -1241,10 +1243,11 @@ fn arch(cfg: Config) -> Arch {
     let n_embd = cfg.int("n_embd", 8);
     let n_ff   = cfg.int("n_ff", 32);
     let eps    = cfg.float("rms_eps", 1e-6);
+    block convnext;
 }
 
 fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> f32[B, L, a.n_embd] {
-    return x >> convnext();
+    return x >> a.convnext();
 }
 )";
         std::vector<float> inp(H * W * C);
@@ -1257,12 +1260,12 @@ fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> f32[B, L, a.n_embd] {
     }
 
     // ------------------------------------------------------------------------
-    // 7E. Level 11 Red Boss topology: arch/blocks/rmsnorm_block.oom + swiglu_ffn.oom
+    // 7E. Level 11 Comprehensive Usage Example: arch/blocks/rmsnorm_block.oom + swiglu_ffn.oom
     //     + hybrid Ring<f16>/Append<f16> KV cache -> verify 5 custom block folds & X-Ray!
     // ------------------------------------------------------------------------
     {
         ModelConfig cfg;
-        cfg.arch = "lv11_industrial_boss";
+        cfg.arch = "lv11_comprehensive_example";
         cfg.set("n_embd", 64);
         cfg.set("n_ff", 172);
         cfg.set("n_layer", 5);
@@ -1274,12 +1277,10 @@ fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> f32[B, L, a.n_embd] {
         cfg.set("sliding_window", 64);
 
         const std::string lv11_src = R"(
-@arch("llama2c", "lv11_industrial_boss")
+@arch("llama2c", "lv11_comprehensive_example")
 
 import "arch/blocks/swiglu_ffn.oom"
-import "arch/blocks/rmsnorm_block.oom" as custom_rmsnorm mapping {
-    "norm.weight": "blk.{l}.attn_norm.weight"
-}
+import "arch/blocks/rmsnorm_block.oom" as rmsnorm_block
 
 fn arch(cfg: Config) -> Arch {
     let n_embd         = cfg.int("n_embd", 64);
@@ -1303,11 +1304,12 @@ fn arch(cfg: Config) -> Arch {
     cache v_global_cache: Append<f16>[0, kv_dim];
 
     layer blk[n_layer]("blk.{l}.") {
-        weight attn_norm("attn_norm.weight"):  f32[n_embd];
+        block attn_norm: rmsnorm_block mapping { "norm.weight": "attn_norm.weight" };
         weight attn_q("attn_q.weight"):        f32[n_embd, q_dim];
         weight attn_k("attn_k.weight"):        f32[n_embd, kv_dim] optional;
         weight attn_v("attn_v.weight"):        f32[n_embd, kv_dim] optional;
         weight attn_out("attn_output.weight"): f32[q_dim, n_embd];
+        block swiglu_ffn;
     }
 }
 
@@ -1321,7 +1323,7 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
     for l in 0..a.n_layer {
         let b         = a.blk[l];
         let is_global = ((l + 1) % 2 == 0) || (l == a.n_layer - 1);
-        let h         = x >> custom_rmsnorm();
+        let h         = x >> b.attn_norm();
         let q_proj    = h >> linear(b.attn_q);
 
         let can_reuse_kv = !exists(b.attn_k) && (is_global ? exists(last_glo_k) : exists(last_swa_k));
@@ -1350,7 +1352,7 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
         x = q >> gqa_attention(k_all, v_all, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim, ring_len=ring_l)
               >> linear(b.attn_out)
               >> add(x);
-        x = x >> swiglu_ffn(b);
+        x = x >> b.swiglu_ffn();
     }
     return x >> rmsnorm(a.output_norm) >> linear(a.output);
 }

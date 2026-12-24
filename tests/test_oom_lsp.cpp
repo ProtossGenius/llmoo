@@ -224,15 +224,16 @@ TEST(OomLspTest, InitializeDiagnosticsHoverInlayHintsCompletionAndDefinition) {
             << "}\n";
     }
     const std::string import_doc =
-        "import \"my_ffn.oom\" as ffn_op mapping {\"w.weight\": \"blk.0.w.weight\"}\n"
+        "import \"my_ffn.oom\" as ffn_op\n"
         "fn arch(cfg: Config) -> Arch {\n"
         "    let d = cfg.int(\"d\", 64);\n"
         "    let v = cfg.int(\"v\", 128);\n"
+        "    block ffn: ffn_op mapping {\"w.weight\": \"blk.0.w.weight\"};\n"
         "    weight emb(\"emb.weight\"): f32[d, v];\n"
         "    weight out(\"out.weight\"): f32[d, v];\n"
         "}\n"
         "fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.v] {\n"
-        "    let x = tokens >> embedding(a.emb) >> ffn_op();\n"
+        "    let x = tokens >> embedding(a.emb) >> a.ffn();\n"
         "    return x >> linear(a.out);\n"
         "}\n";
     const std::string main_uri = "file://" + main_file.string();
@@ -244,18 +245,20 @@ TEST(OomLspTest, InitializeDiagnosticsHoverInlayHintsCompletionAndDefinition) {
     ASSERT_TRUE(cli.recv(imp_diag));
     EXPECT_TRUE(imp_diag["params"]["diagnostics"].empty()) << imp_diag.dump();
 
-    // Completion after `>> ` on line 8 col 42 should include `ffn_op`
+    // Completion after `>> ` on line 9 col 42 should include `ffn_op` and `ffn`
     cli.send({
         {"jsonrpc", "2.0"}, {"id", 7}, {"method", "textDocument/completion"},
-        {"params", {{"textDocument", {{"uri", main_uri}}}, {"position", {{"line", 8}, {"character", 42}}}}}
+        {"params", {{"textDocument", {{"uri", main_uri}}}, {"position", {{"line", 9}, {"character", 42}}}}}
     });
     json imp_comp;
     ASSERT_TRUE(cli.recv(imp_comp));
-    bool found_ffn_op = false;
+    bool found_ffn_op = false, found_ffn = false;
     for (const auto& item : imp_comp["result"]) {
         if (item["label"] == "ffn_op") found_ffn_op = true;
+        if (item["label"] == "ffn")    found_ffn = true;
     }
     EXPECT_TRUE(found_ffn_op);
+    EXPECT_TRUE(found_ffn);
 
     // Go-to-definition on `"my_ffn.oom"` (line 0, col 10) jumps to sub_file URI
     cli.send({
@@ -266,6 +269,38 @@ TEST(OomLspTest, InitializeDiagnosticsHoverInlayHintsCompletionAndDefinition) {
     ASSERT_TRUE(cli.recv(imp_def));
     ASSERT_FALSE(imp_def["result"].is_null());
     EXPECT_NE(imp_def["result"]["uri"].get<std::string>().find("my_ffn.oom"), std::string::npos) << imp_def.dump();
+
+    // Go-to-definition on `ffn_op` alias in `block ffn: ffn_op ...` (line 4, col 16) jumps to sub_file URI
+    cli.send({
+        {"jsonrpc", "2.0"}, {"id", 9}, {"method", "textDocument/definition"},
+        {"params", {{"textDocument", {{"uri", main_uri}}}, {"position", {{"line", 4}, {"character", 16}}}}}
+    });
+    json alias_def;
+    ASSERT_TRUE(cli.recv(alias_def));
+    ASSERT_FALSE(alias_def["result"].is_null());
+    EXPECT_NE(alias_def["result"]["uri"].get<std::string>().find("my_ffn.oom"), std::string::npos) << alias_def.dump();
+
+    // Go-to-definition on `a.ffn` (line 9, col 45) jumps to `block ffn` at line 4 in main.oom
+    cli.send({
+        {"jsonrpc", "2.0"}, {"id", 10}, {"method", "textDocument/definition"},
+        {"params", {{"textDocument", {{"uri", main_uri}}}, {"position", {{"line", 9}, {"character", 45}}}}}
+    });
+    json block_def;
+    ASSERT_TRUE(cli.recv(block_def));
+    ASSERT_FALSE(block_def["result"].is_null());
+    EXPECT_EQ(block_def["result"]["uri"], main_uri) << block_def.dump();
+    EXPECT_EQ(block_def["result"]["range"]["start"]["line"], 4) << block_def.dump();
+
+    // Hover on `a.ffn` (line 9, col 45) shows expanded mapped weight key `blk.0.w.weight`
+    cli.send({
+        {"jsonrpc", "2.0"}, {"id", 11}, {"method", "textDocument/hover"},
+        {"params", {{"textDocument", {{"uri", main_uri}}}, {"position", {{"line", 9}, {"character", 45}}}}}
+    });
+    json block_hover;
+    ASSERT_TRUE(cli.recv(block_hover));
+    ASSERT_FALSE(block_hover["result"].is_null());
+    EXPECT_NE(block_hover["result"]["contents"]["value"].get<std::string>().find("blk.0.w.weight"),
+              std::string::npos) << block_hover.dump();
 
     fs::remove_all(tmp_dir);
     cli.stop();

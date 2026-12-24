@@ -26,6 +26,7 @@ const char* token_kind_name(TokenKind k) noexcept {
         case TokenKind::KwCache:    return "'cache'";
         case TokenKind::KwLayer:    return "'layer'";
         case TokenKind::KwPrefix:   return "'prefix'";
+        case TokenKind::KwBlock:    return "'block'";
         case TokenKind::KwOptional: return "'optional'";
         case TokenKind::KwFallback: return "'fallback'";
         case TokenKind::KwInit:     return "'init'";
@@ -85,6 +86,7 @@ const std::unordered_map<std::string, TokenKind>& oom_keywords() {
         {"cache",    TokenKind::KwCache},
         {"layer",    TokenKind::KwLayer},
         {"prefix",   TokenKind::KwPrefix},
+        {"block",    TokenKind::KwBlock},
         {"optional", TokenKind::KwOptional},
         {"fallback", TokenKind::KwFallback},
         {"init",     TokenKind::KwInit},

@@ -150,6 +150,15 @@ void remap_stmt_spans(const StmtPtr& st, const SourceSpan& sp) {
         st->cache_decl.dim_expr.span = sp;
         remap_expr_spans(st->cache_decl.dim_expr.expr, sp);
         remap_expr_spans(st->cache_decl.dim_expr.default_expr, sp);
+    } else if (st->kind == Stmt::Kind::Block) {
+        st->block_decl.name_span  = sp;
+        st->block_decl.alias_span = sp;
+        st->block_decl.span       = sp;
+        remap_expr_spans(st->block_decl.prefix_expr, sp);
+        for (auto& m : st->block_decl.mapping) {
+            m.from_span = sp;
+            m.to_span   = sp;
+        }
     } else if (st->kind == Stmt::Kind::Layer) {
         st->layer_decl.name_span = sp;
         st->layer_decl.span      = sp;
@@ -160,6 +169,16 @@ void remap_stmt_spans(const StmtPtr& st, const SourceSpan& sp) {
             p.name_span = sp;
             p.span      = sp;
             remap_expr_spans(p.prefix_expr, sp);
+        }
+        for (auto& b : st->layer_decl.blocks) {
+            b.name_span  = sp;
+            b.alias_span = sp;
+            b.span       = sp;
+            remap_expr_spans(b.prefix_expr, sp);
+            for (auto& m : b.mapping) {
+                m.from_span = sp;
+                m.to_span   = sp;
+            }
         }
     }
 }
@@ -246,6 +265,156 @@ StringPathContext detect_string_path_context(const std::string& prefix) {
     }
 
     return ctx;
+}
+
+struct BlockMappingKeyContext {
+    bool        active    = false;
+    std::string alias;
+    size_t      quote_col = 0;
+    std::string typed;
+};
+
+BlockMappingKeyContext detect_block_mapping_key_context(const std::vector<std::string>& lines,
+                                                        int                             line,
+                                                        int                             col) {
+    BlockMappingKeyContext ctx;
+    if (line < 0 || static_cast<size_t>(line) >= lines.size()) return ctx;
+    const auto& cur_ln = lines[static_cast<size_t>(line)];
+    const std::string prefix = cur_ln.substr(0, std::min(static_cast<size_t>(std::max(0, col)), cur_ln.size()));
+
+    bool in_str = false;
+    size_t open_q = std::string::npos;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (prefix[i] == '"' && (i == 0 || prefix[i - 1] != '\\')) {
+            if (!in_str) {
+                in_str = true;
+                open_q = i;
+            } else {
+                in_str = false;
+                open_q = std::string::npos;
+            }
+        }
+    }
+    if (!in_str || open_q == std::string::npos) return ctx;
+
+    // Build flattened text from preceding lines up to `open_q`
+    std::string flat;
+    const int start_line = std::max(0, line - 40);
+    for (int l = start_line; l < line; ++l) {
+        flat += lines[static_cast<size_t>(l)];
+        flat.push_back('\n');
+    }
+    flat += prefix.substr(0, open_q);
+
+    // Trim trailing whitespace before opening quote -> must follow `{` or `,` (not `:`)
+    size_t pos = flat.size();
+    while (pos > 0 && std::isspace(static_cast<unsigned char>(flat[pos - 1]))) --pos;
+    if (pos == 0 || (flat[pos - 1] != '{' && flat[pos - 1] != ',')) return ctx;
+
+    // Walk backwards to find the enclosing `{`
+    int brace_d = 0;
+    bool in_q = false;
+    size_t map_lbrace = std::string::npos;
+    for (size_t i = pos; i > 0; --i) {
+        char c = flat[i - 1];
+        if (c == '"' && (i < 2 || flat[i - 2] != '\\')) {
+            in_q = !in_q;
+            continue;
+        }
+        if (in_q) continue;
+        if (c == '}') {
+            ++brace_d;
+        } else if (c == '{') {
+            if (brace_d == 0) {
+                map_lbrace = i - 1;
+                break;
+            }
+            --brace_d;
+        }
+    }
+    if (map_lbrace == std::string::npos) return ctx;
+
+    // Check keyword `mapping` immediately before `{`
+    size_t j = map_lbrace;
+    while (j > 0 && std::isspace(static_cast<unsigned char>(flat[j - 1]))) --j;
+    if (j < 7 || flat.compare(j - 7, 7, "mapping") != 0) return ctx;
+    if (j > 7 && (std::isalnum(static_cast<unsigned char>(flat[j - 8])) || flat[j - 8] == '_')) return ctx;
+
+    // Find the start of the `block` statement before `mapping`
+    size_t stmt_start = j - 7;
+    while (stmt_start > 0 && flat[stmt_start - 1] != ';' && flat[stmt_start - 1] != '{' && flat[stmt_start - 1] != '}') {
+        --stmt_start;
+    }
+    std::string header = flat.substr(stmt_start, (j - 7) - stmt_start);
+
+    // Tokenize identifiers and `:` in `header` (expect `... block <name> [: <alias>] [("<pfx>")]`)
+    // Skip balanced `(...)` and `"..."` literals so preceding incomplete lines or `("prefix")` don't confuse token indexing.
+    std::vector<std::string> htoks;
+    for (size_t i = 0; i < header.size();) {
+        if (std::isspace(static_cast<unsigned char>(header[i]))) { ++i; continue; }
+        if (header[i] == '"') {
+            ++i;
+            while (i < header.size()) {
+                if (header[i] == '\\' && i + 1 < header.size()) { i += 2; continue; }
+                if (header[i] == '"') { ++i; break; }
+                ++i;
+            }
+            continue;
+        }
+        if (header[i] == '(') {
+            int pd = 1;
+            ++i;
+            while (i < header.size() && pd > 0) {
+                if (header[i] == '(') ++pd;
+                else if (header[i] == ')') --pd;
+                ++i;
+            }
+            continue;
+        }
+        if (header[i] == ':') { htoks.push_back(":"); ++i; continue; }
+        if (std::isalpha(static_cast<unsigned char>(header[i])) || header[i] == '_') {
+            size_t s = i;
+            while (i < header.size() && (std::isalnum(static_cast<unsigned char>(header[i])) || header[i] == '_')) ++i;
+            htoks.push_back(header.substr(s, i - s));
+            continue;
+        }
+        ++i;
+    }
+    // Use the LAST `block` keyword so incomplete earlier `block` lines don't shadow the active one.
+    size_t blk_idx = htoks.size();
+    for (size_t i = htoks.size(); i > 0; --i) {
+        if (htoks[i - 1] == "block") { blk_idx = i - 1; break; }
+    }
+    if (blk_idx < htoks.size() && blk_idx + 1 < htoks.size()) {
+        if (blk_idx + 3 < htoks.size() && htoks[blk_idx + 2] == ":") {
+            ctx.alias = htoks[blk_idx + 3];
+        } else {
+            ctx.alias = htoks[blk_idx + 1];
+        }
+        ctx.active    = true;
+        ctx.quote_col = open_q;
+        ctx.typed     = prefix.substr(open_q + 1);
+    }
+    return ctx;
+}
+
+bool detect_block_alias_context(const std::string& before) {
+    size_t a = 0;
+    while (a < before.size() && std::isspace(static_cast<unsigned char>(before[a]))) ++a;
+    size_t b = before.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(before[b - 1]))) --b;
+    const std::string s = before.substr(a, b - a);
+    if (s == "block") return true;
+    // `block <name>:`
+    if (s.rfind("block", 0) == 0 && s.size() > 6 && std::isspace(static_cast<unsigned char>(s[5])) && s.back() == ':') {
+        size_t i = 5;
+        while (i < s.size() - 1 && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        size_t id_s = i;
+        while (i < s.size() - 1 && (std::isalnum(static_cast<unsigned char>(s[i])) || s[i] == '_')) ++i;
+        while (i < s.size() - 1 && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        if (i == s.size() - 1 && i > id_s) return true;
+    }
+    return false;
 }
 
 std::string uri_to_file_path(const std::string& uri) {
@@ -392,6 +561,7 @@ int symbol_kind_to_lsp(SymbolInfo::Kind k) {
         case K::Prefix:   return 14; // SymbolKind::Constant
         case K::Cache:    return 23; // SymbolKind::Struct
         case K::Layer:    return 5;  // SymbolKind::Class
+        case K::Block:    return 2;  // SymbolKind::Module
         case K::LoopVar:  return 13; // SymbolKind::Variable
     }
     return 13;
@@ -414,6 +584,7 @@ int completion_kind_for_symbol(const SymbolInfo& sym) {
         case K::Prefix:   return 21; // Constant
         case K::Cache:    return 22; // Struct
         case K::Layer:    return 7;  // Class
+        case K::Block:    return 9;  // Module
         case K::LoopVar:  return 6;  // Variable
     }
     return 6;
@@ -869,6 +1040,7 @@ enum class FmtAlignKind : uint8_t {
     Weight,
     Cache,
     SimpleAssign,
+    MappingEntry,
 };
 
 struct FmtLine {
@@ -913,7 +1085,7 @@ bool is_stmt_starter_token(const FmtToken& t) {
     if (t.kind != FmtTokKind::Ident) return false;
     return t.text == "let" || t.text == "return" || t.text == "for" || t.text == "if" ||
            t.text == "weight" || t.text == "cache" || t.text == "layer" || t.text == "prefix" ||
-           t.text == "fn" || t.text == "import";
+           t.text == "block" || t.text == "fn" || t.text == "import";
 }
 
 void classify_line_for_alignment(FmtLine& fl) {
@@ -1032,6 +1204,18 @@ void classify_line_for_alignment(FmtLine& fl) {
             return;
         }
     }
+
+    // 5. `"source.weight": "target.weight",` inside multi-line `block ... mapping { ... };`
+    if (fl.enter_brace_depth >= 2 && toks[0].kind == FmtTokKind::String &&
+        is_op(toks[1], ":") && toks[2].kind == FmtTokKind::String) {
+        std::string key_hdr = render_token_slice(toks, 0, 2, fl.flags);
+        if (key_hdr.size() <= 48) {
+            fl.align_p1   = std::move(key_hdr);
+            fl.align_p2   = render_token_slice(toks, 2, n, fl.flags);
+            fl.align_kind = FmtAlignKind::MappingEntry;
+            return;
+        }
+    }
 }
 
 void apply_alignment_blocks(std::vector<FmtLine>& lines) {
@@ -1050,7 +1234,8 @@ void apply_alignment_blocks(std::vector<FmtLine>& lines) {
         }
 
         if (j - i >= 2) {
-            if (kind == FmtAlignKind::LetSimple || kind == FmtAlignKind::SimpleAssign || kind == FmtAlignKind::Cache) {
+            if (kind == FmtAlignKind::LetSimple || kind == FmtAlignKind::SimpleAssign ||
+                kind == FmtAlignKind::Cache || kind == FmtAlignKind::MappingEntry) {
                 size_t max_p1 = 0;
                 for (size_t k = i; k < j; ++k) max_p1 = std::max(max_p1, lines[k].align_p1.size());
                 for (size_t k = i; k < j; ++k) {
@@ -2151,6 +2336,39 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
             return make_resp(items);
         }
 
+        // 0a2. Source weight/cache key completion inside `block ... mapping { "`
+        const BlockMappingKeyContext map_ctx = detect_block_mapping_key_context(doc.lines, line, col);
+        if (map_ctx.active) {
+            auto kit = doc.tc.imported_block_keys.find(map_ctx.alias);
+            if (kit != doc.tc.imported_block_keys.end()) {
+                const int edit_start_col = static_cast<int>(map_ctx.quote_col + 1);
+                for (const auto& kw : kit->second) {
+                    if (!starts_with_icase(kw.key, map_ctx.typed)) continue;
+                    const std::string tlabel = kw.is_cache ? "Block Cache Key" : "Block Weight Key";
+                    items.push_back({
+                        {"label",      kw.key},
+                        {"kind",       kw.is_cache ? 22 : 5}, // Struct or Field
+                        {"detail",     kw.shape_str + " (" + kw.name + ")"},
+                        {"filterText", kw.key},
+                        {"insertText", kw.key},
+                        {"textEdit", {
+                            {"range", {
+                                {"start", {{"line", line}, {"character", edit_start_col}}},
+                                {"end",   {{"line", line}, {"character", col}}},
+                            }},
+                            {"newText", kw.key},
+                        }},
+                        {"labelDetails", {
+                            {"detail",      " " + kw.shape_str},
+                            {"description", tlabel},
+                        }},
+                        {"data", {{"oomTypeLabel", tlabel}}},
+                    });
+                }
+            }
+            return make_resp(items);
+        }
+
         // 0b. Initializer completion inside `init(...)` (triggered immediately on `(`!)
         if (cursor_inside_init_call(prefix)) {
             for (const auto& init_doc : oom_initializer_docs()) {
@@ -2414,6 +2632,18 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                     {"data",             {{"oomTypeLabel", "Imported Op"}}},
                 });
             }
+            for (const auto& op : doc.tc.arch_block_docs) {
+                items.push_back({
+                    {"label",            op.name},
+                    {"kind",             3},
+                    {"detail",           op.signature},
+                    {"documentation",    op.summary},
+                    {"insertText",       op.snippet},
+                    {"insertTextFormat", 2},
+                    {"labelDetails",     {{"detail", " " + op.signature}, {"description", "Arch Block"}}},
+                    {"data",             {{"oomTypeLabel", "Arch Block"}}},
+                });
+            }
             for (const auto& op : doc.tc.helper_fn_docs) {
                 items.push_back({
                     {"label",            op.name},
@@ -2424,6 +2654,35 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                     {"insertTextFormat", 2},
                     {"labelDetails",     {{"detail", " " + op.signature}, {"description", "Helper Fn"}}},
                     {"data",             {{"oomTypeLabel", "Helper Fn"}}},
+                });
+            }
+            return make_resp(items);
+        }
+
+        // 2b. Imported alias completion after `block ` or `block <name>: `
+        if (detect_block_alias_context(before)) {
+            std::unordered_set<std::string> seen_aliases;
+            for (const auto& imp : doc.mod.imports) {
+                if (imp.alias.empty() || !seen_aliases.insert(imp.alias).second) continue;
+                std::string sig = "from \"" + imp.path + "\"";
+                std::string doc_txt = "Imported block module \"" + imp.path + "\"";
+                for (const auto& od : doc.tc.imported_op_docs) {
+                    if (od.name == imp.alias) {
+                        sig     = od.signature;
+                        doc_txt = od.summary;
+                        break;
+                    }
+                }
+                items.push_back({
+                    {"label",         imp.alias},
+                    {"kind",          9}, // CompletionItemKind::Module
+                    {"detail",        sig},
+                    {"documentation", doc_txt},
+                    {"labelDetails", {
+                        {"detail",      " from \"" + imp.path + "\""},
+                        {"description", "Imported Block"},
+                    }},
+                    {"data", {{"oomTypeLabel", "Imported Block"}}},
                 });
             }
             return make_resp(items);
@@ -2451,7 +2710,7 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
 
         // 4. General completion: keywords + attributes + built-in ops + train spec constructors + imported ops + symbols
         const char* kKeywords[] = {"import", "as", "mapping", "fn", "let", "mut", "for", "in", "if", "else", "return",
-                                   "weight", "cache", "layer", "prefix", "optional", "fallback",
+                                   "weight", "cache", "layer", "prefix", "block", "optional", "fallback",
                                    "init", "frozen", "true", "false"};
         for (const char* kw : kKeywords) {
             if (std::string(kw) == "init") {
@@ -2552,6 +2811,18 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                 {"data",             {{"oomTypeLabel", "Imported Op"}}},
             });
         }
+        for (const auto& op : doc.tc.arch_block_docs) {
+            items.push_back({
+                {"label",            op.name},
+                {"kind",             3},
+                {"detail",           op.signature},
+                {"documentation",    op.summary},
+                {"insertText",       op.snippet},
+                {"insertTextFormat", 2},
+                {"labelDetails",     {{"detail", " " + op.signature}, {"description", "Arch Block"}}},
+                {"data",             {{"oomTypeLabel", "Arch Block"}}},
+            });
+        }
         for (const auto& op : doc.tc.helper_fn_docs) {
             items.push_back({
                 {"label",            op.name},
@@ -2638,6 +2909,9 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
             if (doc.name == callee) return make_resp(make_sig_resp(doc));
         }
         for (const auto& doc : it->second.tc.imported_op_docs) {
+            if (doc.name == callee) return make_resp(make_sig_resp(doc));
+        }
+        for (const auto& doc : it->second.tc.arch_block_docs) {
             if (doc.name == callee) return make_resp(make_sig_resp(doc));
         }
         for (const auto& doc : it->second.tc.helper_fn_docs) {

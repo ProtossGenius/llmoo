@@ -1,4 +1,5 @@
 // ConvNeXt Vision Block: Depthwise 2D Conv + LayerNorm + 4x Inverted Bottleneck + LayerScale + Residual.
+// Usage: import "blocks/convnext_block.oom" as convnext; declare `block convnext;` in `fn arch`/`layer`.
 
 fn arch(cfg: Config) -> Arch {
     let n_embd = cfg.int("n_embd", 256);

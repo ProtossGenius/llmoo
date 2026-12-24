@@ -51,7 +51,7 @@
 - **Zero-`ggml` Multi-Format I/O**: Native file, in-memory, and streaming `pread` support for **GGUF v2/v3**, **Safetensors**, **Karpathy `llama2.c`**, and 64B-aligned **`LlmooNative` (`.llmoo`)**.
 - **6 Compute Backends**: **WebGPU (`WGPU`, default)** sharing 53 WGSL shaders across native `wgpu-native` and browser WASM, **Apple Silicon MLX (Metal 4 NAX)**, **Google Cloud TPU (OpenXLA PJRT + StableHLO)**, **NVIDIA CUDA**, **AMD ROCm/HIP**, and **CPU**.
 - **`llmoo_server` Zero-Cost Model Pool + Control Console**: Multiple CLI processes transparently share resident VRAM models with **0 ms load / 0 extra VRAM**, automatic **15-minute (`900s`) idle TTL eviction**, dead-PID lease reaping, and a dark-theme bilingual HTML Control Dashboard at `http://127.0.0.1:8080/`.
-- **WebGPU Studio (11-Level Academy) & Neovim IDE**: Zero-install browser IDE + 11-level interactive deep learning progression (including Lv 11 Red Boss IR X-Ray) plus the official Neovim plugin [`ProtossGenius/llmoo-nvim`](https://github.com/ProtossGenius/llmoo-nvim).
+- **WebGPU Studio (11-Level Academy) & Neovim IDE**: Zero-install browser IDE + 11-level interactive deep learning progression (including Lv 11 Comprehensive Usage Example with Custom Block Algebraic Folding & IR X-Ray) plus the official Neovim plugin [`ProtossGenius/llmoo-nvim`](https://github.com/ProtossGenius/llmoo-nvim).
 
 ---
 
@@ -173,7 +173,7 @@ bash scripts/package_releases.sh --targets native --backends cpu,wgpu
 
 ### 1. Core Features & Supported 17 Model Architectures
 
-- **Language Models (`arch/*.oom`)**: `qwen2.oom`, `qwen3.oom` (reuses `blocks/swiglu_ffn.oom`), `qwen3_5.oom` (64-layer 3:1 GDN + Partial-RoPE Gated Full Attention), `qwen4.oom` (4-way Hyper-Connection, 128-shard N-gram PLE with SSD offload, GDN, QSA, 256-expert Top-8 MoE, MTP speculative decoding), `muse_glimmer.oom` (Meta `Muse-Glimmer-1.5-30B` 52-layer 3:1 SWA + NoPE + ATEM tool calling), `gemma3.oom` (5:1 SWA + QK-Norm + GeGLU), `gemma4.oom`, `hunyuan.oom` (`HY-MT1.5`), `llama.oom` (Llama 3/4 & Mistral with `interleaved=true` RoPE), `llama2c.oom` (Karpathy `llama2.c` inference + Causal LM `fn train`), `deepseek_mla.oom` (DeepSeek-V2/V3/R1 MLA).
+- **Language Models (`arch/*.oom`)**: `qwen2.oom`, `qwen3.oom` (reuses `blocks/swiglu_ffn.oom` via `block swiglu_ffn;`), `qwen3_5.oom` (64-layer 3:1 GDN + Partial-RoPE Gated Full Attention), `qwen4.oom` (4-way Hyper-Connection, 128-shard N-gram PLE with SSD offload, GDN, QSA, 256-expert Top-8 MoE, MTP speculative decoding), `muse_glimmer.oom` (Meta `Muse-Glimmer-1.5-30B` 52-layer 3:1 SWA + NoPE + ATEM tool calling), `gemma3.oom` (5:1 SWA + QK-Norm + GeGLU), `gemma4.oom`, `hunyuan.oom` (`HY-MT1.5`), `llama.oom` (Llama 3/4 & Mistral with `interleaved=true` RoPE), `llama2c.oom` (Karpathy `llama2.c` inference + Causal LM `fn train`), `deepseek_mla.oom` (DeepSeek-V2/V3/R1 MLA).
 - **Multimodal & Specialized Models**: `qwen_vision.oom` (ViT), `whisper.oom` (2×Conv1D + Bidirectional Encoder + Cross-Attention ASR), `embedding.oom` (MeanPool + L2Norm), `codec_tts.oom` (TTS & voice conversion), `image_gen.oom` (DiT text-to-image), `mnist_mlp.oom` (IDX training & inference).
 - **Reusable Differentiable Custom Blocks (`arch/blocks/*.oom`)**: `swiglu_ffn.oom`, `rmsnorm_block.oom`, `layernorm_block.oom`, `swiglu_act.oom`, `dyt_norm.oom`, `adaln_zero.oom`, `sdpa_attention.oom`, `convnext_block.oom`. `arch/blocks/*.oom` is strictly reserved for 100% automatically differentiable custom operators (non-differentiable / discrete-routing operators such as `sparse_moe` stay native built-ins and are statically rejected inside `fn train` graphs by `E061`). Pass 1/5 automatically folds equivalent sub-graphs to native kernels or `FusedElemChain` with zero abstraction overhead.
 - **Zero-`ggml` Multi-Format I/O (`llmoo::io`)**: Unified file, in-memory, and random-access `pread` support for **GGUF v2/v3** (`F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q4_K/Q6_K/IQ4_XS`), **Safetensors**, **`llama2.c`** (`v0`/`ak42` + `tokenizer.bin`), and **`LlmooNative` (`.llmoo`)**.
@@ -185,10 +185,10 @@ Complete specification lives in [`OOM-AGENT.md`](OOM-AGENT.md); C++/IR internals
 
 - **Comments & Shebang**: Supports `// ...`, `/* ... */`, `# ...` line comments, and line-1 `#!llmoo` / `#!/usr/bin/env llmoo` executable shebangs.
 - **3-Function Structure**: `fn arch(cfg: Config) -> Arch` (weights, 8 `init(...)` initializers, `Append`/`Ring`/`Set` caches, layer groups), `fn forward(a: Arch, x: f32[.., a.n_embd]) -> ...` (pipeline `>>`, infix `+`/`-`/`*`/`/`, 27 primitive tensor ops, leading-rank ellipsis `..`), and optional `fn train(a: Arch, cfg: Config) -> TrainSpec`.
-- **`$LLMOO_ARCH` Modular `import`**: `import "blocks/swiglu_ffn.oom" as ffn mapping { ... }` searches (1) VFS/LSP overlay, (2) script directory & CWD, (3) colon-separated `$LLMOO_ARCH` directories, and (4) the build-time embedded `arch/` registry.
-- **Persistent `@use("...")` Model-Header Sync**: Placed directly above `fn arch` (enforced by `E055`, never deleted). Automatically synthesizes `fn arch` from model headers, silently falls back when the weight file is absent, and reports `E056` unified diff on drift (resolvable via `--apply-use` or one-click editor action).
+- **`$LLMOO_ARCH` Modular `import` & `fn arch` `block ... mapping`**: Top-level `import "blocks/swiglu_ffn.oom" [as ffn]` searches (1) VFS/LSP overlay, (2) script directory & CWD, (3) colon-separated `$LLMOO_ARCH` directories, and (4) the build-time embedded `arch/` registry. Top-level `import` does not take `mapping` (`E013`); stateful blocks (those declaring weights or caches) are instantiated inside `fn arch` or `layer` via `block <name>: <alias> [("<prefix>")] [mapping { ... }];` or shorthand `block <alias>;` (enforced by `E062`) and called in `fn forward` via `x >> b.<block>()` / `x >> a.<block>()`. Stateless imports (`swiglu_act.oom`, `sdpa_attention.oom`) remain directly callable in `fn forward`.
+- **Persistent `@use("...")` Model-Header Sync**: Placed directly above `fn arch` (enforced by `E055`, never deleted). Automatically synthesizes `fn arch` from model headers (folding matching layer weight subsets into `block <alias>;` when top-level `import`s are present), expands `block` declarations during sync comparison, silently falls back when the weight file is absent, and reports `E056` unified diff on drift (resolvable via `--apply-use` or one-click editor action).
 - **`@optimize(...)` Schedules**: Separates declarative math from serving/MoE execution schedules — `@optimize(<moe_fn>)` (`MoeSchedule` for token-bucketed grouped GEMM + router/TopK fusion) and `@optimize(forward)` (`ServingSchedule` for continuous ragged batching, PagedAttention over `Append`/`Ring` caches, and `SlotState` virtualization for hybrid `Set` SSM states with static cache-algebra checking `E060`).
-- **Neovim IDE (`ProtossGenius/llmoo-nvim`)**: Official plugin backed by zero-backend-dependency `oom-lsp` providing live diagnostics, inlay hints, 7-trigger completions, persistent `@use` floating diff confirmation (`:OomSyncUse`), `gd` cross-file go-to-definition, and format-on-save.
+- **Neovim IDE (`ProtossGenius/llmoo-nvim`)**: Official plugin backed by zero-backend-dependency `oom-lsp` providing live diagnostics, inlay hints, cursor-only `fn arch` symbol/weight/`block` cross-reference highlighting (0 background highlights while cursor is elsewhere; vivid highlight across the active symbol and its related dimensions on hover), 7-trigger completions (including `block` aliases and `mapping` keys), persistent `@use` floating diff confirmation (`:OomSyncUse`), `gd` cross-file go-to-definition, and format-on-save.
 
 ### 3. OpenAI Multimodal HTTP API & Shared-Prefix Multi-Request
 
@@ -230,14 +230,14 @@ curl http://127.0.0.1:8080/v1/shared_prefix/completions \
   1. **Lv 1**: Linear Transformation & Perceptron (`linear`)
   2. **Lv 2**: Multi-Layer Perceptron & ReLU (`relu`)
   3. **Lv 3**: Deep RMSNorm & Real MNIST IDX Digits (`rmsnorm`)
-  4. **Lv 4**: Residual Connections, SwiGLU & `import "arch/blocks/swiglu_ffn.oom"`
+  4. **Lv 4**: Residual Connections, SwiGLU & `import "arch/blocks/swiglu_ffn.oom"` + `fn arch` `block ... mapping`
   5. **Lv 5**: Waveform Classification (`layernorm`, `gelu`, `add`)
-  6. **Lv 6**: Train an Autoregressive Transformer from Scratch (`embedding`, `rope_neox`, `gqa_attention`)
+  6. **Lv 6**: Train an Autoregressive Transformer from Scratch (`embedding`, `rope_neox`, `gqa_attention`, `block swiglu_ffn;`)
   7. **Lv 7 Challenge**: Karpathy `llama2.c` Story LLM (`stories260K.bin`)
   8. **Lv 8 Challenge**: Whisper ASR Speech-to-Text (`conv1d`, `bidir_attention`, `cross_attention`)
   9. **Lv 9 Challenge**: Codec-TTS Speech Synthesis & Voice Conversion
   10. **Lv 10 Challenge**: Diffusion Transformer (DiT) Text-to-Image (`128×128` RGB PNG)
-  11. **Lv 11 Red Boss**: Custom Block Algebraic Folding & 6-Pass IR X-Ray Inspector
+  11. **Lv 11 Comprehensive Usage Example**: Custom Block Algebraic Folding & 6-Pass IR X-Ray Inspector
 - **Auto-Deployment**: [`.github/workflows/pages.yml`](.github/workflows/pages.yml) builds and deploys `web/dist` automatically on push to `master`/`main` (enable `Settings -> Pages -> Source: GitHub Actions`).
 
 ### 5. Directory Structure

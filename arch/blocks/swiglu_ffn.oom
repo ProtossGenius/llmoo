@@ -1,9 +1,10 @@
 // Reusable Pre-Norm SwiGLU Feed-Forward residual sub-graph block.
 // Works across arbitrary leading tensor ranks (2D [B, D], 3D [B, L, D], 4D [B, H, L, D]) via `..`.
 // Inherits parent `fn arch` `let n_embd` / `let n_ff` bindings (or call-site overrides).
-// Importable as an inlineable pipeline operator, e.g.:
+// Import at top-level and instantiate via `block` inside `fn arch` (or `layer`):
 //   import "blocks/swiglu_ffn.oom"
-//   import "blocks/swiglu_ffn.oom" as ffn mapping {"ffn_norm.weight": "blk.{l}.ffn_norm.weight", ...}
+//   // Inside `layer blk[n_layer]("blk.{l}.")`: block swiglu_ffn;
+//   // Inside `fn arch`:                        block ffn: swiglu_ffn mapping { "ffn_norm.weight": "res.{b}.norm.weight", ... };
 
 fn arch(cfg: Config) -> Arch {
     let n_embd = cfg.int("n_embd", 2560);

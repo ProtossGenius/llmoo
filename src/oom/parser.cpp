@@ -396,23 +396,28 @@ private:
             }
         }
 
-        if (match(TokenKind::KwMapping)) {
+        if (check(TokenKind::KwMapping)) {
+            Token map_tok = advance();
             imp.has_mapping = true;
-            expect(TokenKind::LBrace, "Expected '{' after 'mapping'", "E013",
-                   "example: mapping { \"old.weight\": \"new.weight\" }");
-            while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
-                Token from_tok = expect(TokenKind::StringLit, "Expected source weight name string in mapping", "E013",
-                                        "mapping keys must be quoted weight names, e.g. \"ffn_gate.weight\": \"blk.{l}.gate.weight\"");
-                expect(TokenKind::Colon, "Expected ':' between source and target weight names in mapping", "E013",
-                       "separate source and target weight names with ':'");
-                Token to_tok   = expect(TokenKind::StringLit, "Expected target weight name string in mapping", "E013",
-                                        "mapping values must be quoted weight names");
-                imp.mapping.push_back({from_tok.text, from_tok.span, to_tok.text, to_tok.span});
-                if (!match(TokenKind::Comma)) break;
+            SourceSpan map_end = map_tok.span;
+            if (check(TokenKind::LBrace)) {
+                advance();
+                int depth = 1;
+                while (!check(TokenKind::Eof) && depth > 0) {
+                    Token skipped = advance();
+                    map_end = skipped.span;
+                    if (skipped.kind == TokenKind::LBrace) ++depth;
+                    else if (skipped.kind == TokenKind::RBrace) --depth;
+                }
             }
-            Token rb = expect(TokenKind::RBrace, "Expected '}' to close mapping block", "E013",
-                              "add closing '}' after mapping entries");
-            end      = rb.span;
+            const std::string ex_alias = imp.alias.empty() ? "alias" : imp.alias;
+            error(merge_span(map_tok.span, map_end),
+                  "Weight 'mapping' is not allowed on 'import'; declare 'block <name>: <alias> mapping { ... };' inside 'fn arch'",
+                  "E013",
+                  "'mapping' is only allowed on 'block' declarations inside 'fn arch'",
+                  "remove 'mapping { ... }' from 'import' and declare `block " + ex_alias + ": " + ex_alias +
+                      " mapping { ... };` inside `fn arch`");
+            end = map_end;
         }
 
         if (check(TokenKind::Semi)) {
@@ -938,6 +943,61 @@ private:
         return pd;
     }
 
+    BlockDecl parse_block_decl() {
+        BlockDecl bd;
+        SourceSpan start = expect(TokenKind::KwBlock, "Expected 'block'", "E010").span;
+        Token first = expect(TokenKind::Ident, "Expected block instance or imported alias identifier", "E010",
+                             "example: block swiglu_ffn; or block ffn: swiglu_ffn mapping { ... };");
+        if (match(TokenKind::Colon)) {
+            bd.name         = first.text;
+            bd.name_span    = first.span;
+            Token alias_tok = expect(TokenKind::Ident, "Expected imported block alias after ':'", "E010",
+                                     "example: block " + bd.name + ": swiglu_ffn;");
+            bd.import_alias = alias_tok.text;
+            bd.alias_span   = alias_tok.span;
+            bd.is_shorthand = false;
+        } else {
+            bd.name         = first.text;
+            bd.name_span    = first.span;
+            bd.import_alias = first.text;
+            bd.alias_span   = first.span;
+            bd.is_shorthand = true;
+        }
+
+        if (match(TokenKind::LParen)) {
+            bd.prefix_expr = parse_expr();
+            expect(TokenKind::RParen, "Expected ')' after block sub-prefix string", "E010",
+                   "example: block ffn: swiglu_ffn(\"mlp.\");");
+        }
+
+        if (match(TokenKind::KwMapping)) {
+            bd.has_mapping = true;
+            expect(TokenKind::LBrace, "Expected '{' after 'mapping'", "E013",
+                   "example: mapping { \"ffn_norm.weight\": \"res.{b}.norm.weight\" }");
+            while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
+                Token from_tok = expect(TokenKind::StringLit, "Expected source weight key string in block mapping", "E013",
+                                        "mapping keys must be quoted weight/cache keys, e.g. \"ffn_gate.weight\": \"res.{b}.gate.weight\"");
+                if (from_tok.kind != TokenKind::StringLit) {
+                    while (!check(TokenKind::Comma) && !check(TokenKind::RBrace) && !check(TokenKind::Eof)) advance();
+                    if (!match(TokenKind::Comma)) break;
+                    continue;
+                }
+                expect(TokenKind::Colon, "Expected ':' between source and target weight keys in block mapping", "E013",
+                       "separate source and target weight keys with ':'");
+                Token to_tok = expect(TokenKind::StringLit, "Expected target weight key string in block mapping", "E013",
+                                      "mapping values must be quoted target weight/cache keys");
+                bd.mapping.push_back({from_tok.text, from_tok.span, to_tok.text, to_tok.span});
+                if (!match(TokenKind::Comma)) break;
+            }
+            expect(TokenKind::RBrace, "Expected '}' to close block mapping", "E013",
+                   "add closing '}' after mapping entries");
+        }
+
+        Token sm = expect(TokenKind::Semi, "Expected ';' after block declaration", "E010");
+        bd.span = merge_span(start, sm.span);
+        return bd;
+    }
+
     StmtPtr parse_arch_stmt() {
         if (check(TokenKind::KwLet)) {
             return parse_let_stmt();
@@ -954,6 +1014,13 @@ private:
             st->kind        = Stmt::Kind::Prefix;
             st->prefix_decl = parse_prefix_decl();
             st->span        = st->prefix_decl.span;
+            return st;
+        }
+        if (check(TokenKind::KwBlock)) {
+            auto st = std::make_shared<Stmt>();
+            st->kind       = Stmt::Kind::Block;
+            st->block_decl = parse_block_decl();
+            st->span       = st->block_decl.span;
             return st;
         }
         if (check(TokenKind::KwCache)) {
@@ -1023,11 +1090,13 @@ private:
                     st->layer_decl.weights.push_back(parse_weight_decl());
                 } else if (check(TokenKind::KwPrefix)) {
                     st->layer_decl.prefixes.push_back(parse_prefix_decl());
+                } else if (check(TokenKind::KwBlock)) {
+                    st->layer_decl.blocks.push_back(parse_block_decl());
                 } else {
                     error(peek().span,
-                          "Expected 'weight' or 'prefix' inside layer block, got " + describe_token(peek()),
+                          "Expected 'weight', 'prefix', or 'block' inside layer block, got " + describe_token(peek()),
                           "E010",
-                          "only 'weight' and 'prefix' are allowed inside 'layer'",
+                          "only 'weight', 'prefix', and 'block' are allowed inside 'layer'",
                           "move 'let' or 'cache' declarations outside the 'layer { ... }' block");
                     sync_stmt();
                 }
@@ -1041,7 +1110,7 @@ private:
               "Unexpected token " + describe_token(peek()) + " inside 'fn arch'",
               "E010",
               "invalid statement in 'fn arch'",
-              "allowed statements in 'fn arch' are: let, weight, prefix, cache, and layer");
+              "allowed statements in 'fn arch' are: let, weight, prefix, cache, block, and layer");
         sync_stmt();
         return nullptr;
     }
@@ -1131,7 +1200,8 @@ private:
         }
 
         if (check(TokenKind::KwWeight) || check(TokenKind::KwCache) ||
-            check(TokenKind::KwLayer) || check(TokenKind::KwPrefix)) {
+            check(TokenKind::KwLayer) || check(TokenKind::KwPrefix) ||
+            check(TokenKind::KwBlock)) {
             Token kw = peek();
             error(kw.span,
                   "Declaration '" + kw.text + "' is only allowed inside 'fn arch', not here",
@@ -1395,8 +1465,9 @@ private:
                         const TokenKind k0 = peek().kind;
                         const bool is_arg_key =
                             (k0 == TokenKind::Ident || k0 == TokenKind::KwPrefix || k0 == TokenKind::KwLayer ||
-                             k0 == TokenKind::KwWeight || k0 == TokenKind::KwCache || k0 == TokenKind::KwInit ||
-                             k0 == TokenKind::KwFallback || k0 == TokenKind::KwOptional || k0 == TokenKind::KwFrozen);
+                             k0 == TokenKind::KwWeight || k0 == TokenKind::KwCache || k0 == TokenKind::KwBlock ||
+                             k0 == TokenKind::KwInit || k0 == TokenKind::KwFallback ||
+                             k0 == TokenKind::KwOptional || k0 == TokenKind::KwFrozen);
                         if (is_arg_key && check(TokenKind::Eq, 1)) {
                             Token kn = advance();
                             advance(); // '='

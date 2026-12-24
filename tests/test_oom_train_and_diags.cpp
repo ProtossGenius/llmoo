@@ -672,10 +672,11 @@ TEST(OomLspSessionTest, FullJsonRpcFlowWithTrainFnAndVirtualFileImports) {
         "fn arch(cfg: Config) -> Arch {\n"
         "    let d = cfg.int(\"d\", 16);\n"
         "    let c = cfg.int(\"c\", 4);\n"
+        "    block hidden_blk;\n"
         "    weight head(\"head.weight\"): f32[d, c];\n"
         "}\n"
         "fn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.c] {\n"
-        "    let h = x >> hidden_blk();\n"
+        "    let h = x >> a.hidden_blk();\n"
         "    return h >> linear(a.head);\n"
         "}\n"
         "fn train(a: Arch, cfg: Config) -> TrainSpec {\n"
@@ -704,11 +705,11 @@ TEST(OomLspSessionTest, FullJsonRpcFlowWithTrainFnAndVirtualFileImports) {
     EXPECT_EQ(diag_msg["method"], "textDocument/publishDiagnostics");
     EXPECT_TRUE(diag_msg["params"]["diagnostics"].empty()) << diag_msg.dump();
 
-    // 5. Hover on `data` (line 12, col 9) -> DatasetSpec
+    // 5. Hover on `data` (line 13, col 9) -> DatasetSpec
     notifs.clear();
     auto hover_opt = session.handle_message(json({
         {"jsonrpc", "2.0"}, {"id", 2}, {"method", "textDocument/hover"},
-        {"params", {{"textDocument", {{"uri", "vfs:///main.oom"}}}, {"position", {{"line", 12}, {"character", 9}}}}}
+        {"params", {{"textDocument", {{"uri", "vfs:///main.oom"}}}, {"position", {{"line", 13}, {"character", 9}}}}}
     }).dump(), notifs);
     ASSERT_TRUE(hover_opt.has_value());
     json hover_resp = json::parse(*hover_opt);

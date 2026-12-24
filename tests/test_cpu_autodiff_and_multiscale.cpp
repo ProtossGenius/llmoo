@@ -796,10 +796,11 @@ import "blocks/swiglu_ffn.oom" as ffn
 fn arch(cfg: Config) -> Arch {
     let n_embd = cfg.int("n_embd", 8);
     let n_ff   = cfg.int("n_ff", 12);
+    block ffn;
     weight head("head.weight"): f32[n_embd, 4] init(xavier_uniform);
 }
 fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, 4] {
-    return x >> ffn() >> linear(a.head);
+    return x >> a.ffn() >> linear(a.head);
 }
 )oom";
         llmoo::ModelConfig cfg;
@@ -814,11 +815,12 @@ fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, 4] {
 import "blocks/rmsnorm_block.oom" as rms
 fn arch(cfg: Config) -> Arch {
     let n_embd = cfg.int("n_embd", 8);
+    block rms;
     weight w1("w1.weight"): f32[n_embd, n_embd] init(xavier_uniform);
     weight w2("w2.weight"): f32[n_embd, 4]      init(xavier_uniform);
 }
 fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, 4] {
-    return x >> linear(a.w1) >> rms() >> linear(a.w2);
+    return x >> linear(a.w1) >> a.rms() >> linear(a.w2);
 }
 )oom";
         llmoo::ModelConfig cfg;
@@ -832,11 +834,12 @@ fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, 4] {
 import "blocks/layernorm_block.oom" as ln
 fn arch(cfg: Config) -> Arch {
     let n_embd = cfg.int("n_embd", 8);
+    block ln;
     weight w1("w1.weight"): f32[n_embd, n_embd] init(xavier_uniform);
     weight w2("w2.weight"): f32[n_embd, 4]      init(xavier_uniform);
 }
 fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, 4] {
-    return x >> linear(a.w1) >> ln() >> linear(a.w2);
+    return x >> linear(a.w1) >> a.ln() >> linear(a.w2);
 }
 )oom";
         llmoo::ModelConfig cfg;
@@ -873,11 +876,12 @@ fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, 4] {
 import "blocks/dyt_norm.oom" as dyt
 fn arch(cfg: Config) -> Arch {
     let n_embd = cfg.int("n_embd", 8);
+    block dyt;
     weight w1("w1.weight"): f32[n_embd, n_embd] init(xavier_uniform);
     weight w2("w2.weight"): f32[n_embd, 4]      init(xavier_uniform);
 }
 fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, 4] {
-    return x >> linear(a.w1) >> dyt() >> linear(a.w2);
+    return x >> linear(a.w1) >> a.dyt() >> linear(a.w2);
 }
 )oom";
         llmoo::ModelConfig cfg;
@@ -891,12 +895,13 @@ fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, 4] {
 import "blocks/adaln_zero.oom" as adaln
 fn arch(cfg: Config) -> Arch {
     let n_embd = cfg.int("n_embd", 8);
+    block adaln;
     weight wc("wc.weight"): f32[n_embd, n_embd] init(xavier_uniform);
     weight wo("wo.weight"): f32[n_embd, 4]      init(xavier_uniform);
 }
 fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, 4] {
     let cond = x >> linear(a.wc);
-    return x >> adaln(cond) >> linear(a.wo);
+    return x >> a.adaln(cond) >> linear(a.wo);
 }
 )oom";
         llmoo::ModelConfig cfg;
@@ -934,10 +939,11 @@ import "blocks/convnext_block.oom" as cnx
 fn arch(cfg: Config) -> Arch {
     let n_embd = cfg.int("n_embd", 4);
     let n_ff   = cfg.int("n_ff", 8);
+    block cnx;
     weight wo("wo.weight"): f32[n_embd, 2] init(xavier_uniform);
 }
 fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> f32[B, L, 2] {
-    return x >> cnx() >> linear(a.wo);
+    return x >> a.cnx() >> linear(a.wo);
 }
 )oom";
         llmoo::ModelConfig cfg;

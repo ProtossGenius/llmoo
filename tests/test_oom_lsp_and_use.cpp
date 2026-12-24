@@ -996,9 +996,10 @@ TEST(OomLspAndUseTest, AllEighteenArchOomFilesFormatIdempotentlyWithZeroErrorsAn
     // ternary `?:`, long `>>` header (> col 36 fallback to +4), multi-line `if` cond, `default_oom_skeleton`
     const std::string edge_src =
         "@arch(\"edge_demo\")\n"
-        "import \"blocks/swiglu_ffn.oom\" as ffn mapping {\"ffn_norm.weight\":\"blk.0.ffn_norm.weight\"}\n"
+        "import \"blocks/swiglu_ffn.oom\" as ffn\n"
         "fn arch(cfg:Config)->Arch{\n"
         "let d=cfg.int(\"d\",64);\n"
+        "block my_ffn:ffn mapping {\"ffn_norm.weight\":\"blk.0.ffn_norm.weight\"};\n"
         "cache k_cache:Append<f16>[0,d];\n"
         "cache v_cache:Append<f16>[0,d];\n"
         "weight w(\"w.weight\"):f32[d,d] optional frozen;\n"
@@ -1017,6 +1018,7 @@ TEST(OomLspAndUseTest, AllEighteenArchOomFilesFormatIdempotentlyWithZeroErrorsAn
         "}\n";
 
     const std::string edge_fmt = format_via_lsp(session, "vfs:///edge_demo.oom", edge_src);
+    EXPECT_NE(edge_fmt.find("    block my_ffn: ffn mapping {\"ffn_norm.weight\": \"blk.0.ffn_norm.weight\"};"), std::string::npos) << edge_fmt;
     EXPECT_NE(edge_fmt.find("cache k_cache: Append<f16>[0, d];"), std::string::npos) << edge_fmt;
     EXPECT_NE(edge_fmt.find("rmsnorm(a.n, eps=1e-5) >> scale(-1.0);"), std::string::npos) << edge_fmt;
     EXPECT_NE(edge_fmt.find("    if (a.d > 0\n        && !exists(a.w)) {\n        let y = a.d > 0 ? h : x;\n"), std::string::npos) << edge_fmt;
@@ -1197,13 +1199,14 @@ fn arch(cfg: Config) -> Arch {
     let n_embd = 64;
     let n_ff   = 128;
 
+    block ffn;
     weight w_in("in.weight"):   f32[16, n_embd] init(he_normal);
     weight w_out("out.weight"): f32[n_embd, 4]  init(xavier_uniform);
 }
 
 fn forward(a: Arch, x: f32[B, 16]) -> f32[B, 4] {
     let h1 = x >> linear(a.w_in);
-    let h2 = h1 >> ffn();
+    let h2 = h1 >> a.ffn();
     return h2 >> linear(a.w_out);
 }
 )oom";
@@ -1252,12 +1255,13 @@ fn arch(cfg: Config) -> Arch {
     let n_embd = 32;
     let n_ff   = 64;
 
+    block ffn;
     weight w_up("up.weight"): f32[32, 48] init(he_normal);
 }
 
 fn forward(a: Arch, x: f32[B, L, 32]) -> f32[B, L, 48] {
-    let h1 = x >> ffn();
-    let h2 = h1 >> linear(a.w_up) >> ffn(prefix="stage2.", n_embd=48, n_ff=96);
+    let h1 = x >> a.ffn();
+    let h2 = h1 >> linear(a.w_up) >> a.ffn(prefix="stage2.", n_embd=48, n_ff=96);
     return h2;
 }
 )oom";
@@ -1295,9 +1299,10 @@ import "arch/blocks/swiglu_ffn.oom" as ffn
 fn arch(cfg: Config) -> Arch {
     let n_embd = 64;
     let n_ff   = 128;
+    block ffn;
 }
 fn forward(a: Arch, x: f32[B, H, L, 64]) -> f32[B, H, L, 64] {
-    let y = x >> ffn();
+    let y = x >> a.ffn();
     return y;
 }
 )oom";
@@ -1316,9 +1321,10 @@ import "arch/blocks/swiglu_ffn.oom" as ffn
 fn arch(cfg: Config) -> Arch {
     let n_embd = 64;
     let n_ff   = 128;
+    block ffn;
 }
 fn forward(a: Arch, x: f32[64]) -> f32[64] {
-    let y = x >> ffn();
+    let y = x >> a.ffn();
     return y;
 }
 )oom";
@@ -1334,9 +1340,11 @@ fn forward(a: Arch, x: f32[64]) -> f32[64] {
         // Priority 3: parent omits `n_embd`/`n_ff`, runtime `ModelConfig` supplies them
         const std::string doc_cfg_p3 = R"oom(
 import "arch/blocks/swiglu_ffn.oom" as ffn
-fn arch(cfg: Config) -> Arch {}
+fn arch(cfg: Config) -> Arch {
+    block ffn;
+}
 fn forward(a: Arch, x: f32[B, 40]) -> f32[B, 40] {
-    return x >> ffn();
+    return x >> a.ffn();
 }
 )oom";
         llmoo::ModelConfig mcfg;
@@ -1357,9 +1365,10 @@ import "arch/blocks/swiglu_ffn.oom" as ffn
 fn arch(cfg: Config) -> Arch {
     let n_embd = 64;
     let n_ff   = 128;
+    block ffn;
 }
 fn forward(a: Arch, x: f32[B, 32]) -> f32[B, 32] {
-    return x >> ffn();
+    return x >> a.ffn();
 }
 )oom";
     {
@@ -1421,28 +1430,30 @@ TEST(OomLspAndUseTest, LoopImportAllEnclosingVarsPrefixCompositionCacheScopingAn
     // Ensure build-time embedded `arch/**/*.oom` virtual registry is initialized
     (void)llmoo::ArchRegistry::instance();
 
-    // 10a. `for b in 0..2` with `{b}` placeholder in mapping -> distinct `res.0.*` and `res.1.*`, 0 warnings
+    // 10a. `for b in 0..2` with `{b}` placeholder in `block ... mapping` -> distinct `res.0.*` and `res.1.*`, 0 warnings
     {
         const std::string loop_b_src = R"oom(
 @arch("loop_b_demo")
 
-import "arch/blocks/swiglu_ffn.oom" as ffn mapping {
-    "ffn_norm.weight": "res.{b}.norm.weight",
-    "ffn_gate.weight": "res.{b}.gate.weight",
-    "ffn_up.weight":   "res.{b}.up.weight",
-    "ffn_down.weight": "res.{b}.down.weight"
-}
+import "arch/blocks/swiglu_ffn.oom" as swiglu_ffn
 
 fn arch(cfg: Config) -> Arch {
     let n_embd = 64;
     let n_ff   = 128;
     let n_blk  = 2;
+
+    block ffn: swiglu_ffn mapping {
+        "ffn_norm.weight": "res.{b}.norm.weight",
+        "ffn_gate.weight": "res.{b}.gate.weight",
+        "ffn_up.weight":   "res.{b}.up.weight",
+        "ffn_down.weight": "res.{b}.down.weight"
+    };
 }
 
 fn forward(a: Arch, x: f32[B, 64]) -> f32[B, 64] {
     let mut h = x;
     for b in 0..a.n_blk {
-        h = h >> ffn();
+        h = h >> a.ffn();
     }
     return h;
 }
@@ -1471,15 +1482,16 @@ fn forward(a: Arch, x: f32[B, 64]) -> f32[B, 64] {
     // 10b. Nested loops `for s in 0..2 { for b in 0..2 { ... } }` expand BOTH `{s}` and `{b}`!
     {
         const std::string nested_src = R"oom(
-import "arch/blocks/swiglu_ffn.oom" as ffn mapping {
-    "ffn_norm.weight": "s{s}.b{b}.norm.weight",
-    "ffn_gate.weight": "s{s}.b{b}.gate.weight",
-    "ffn_up.weight":   "s{s}.b{b}.up.weight",
-    "ffn_down.weight": "s{s}.b{b}.down.weight"
-}
+import "arch/blocks/swiglu_ffn.oom" as swiglu_ffn
 fn arch(cfg: Config) -> Arch {
     let n_embd = 32;
     let n_ff   = 64;
+    block ffn: swiglu_ffn mapping {
+        "ffn_norm.weight": "s{s}.b{b}.norm.weight",
+        "ffn_gate.weight": "s{s}.b{b}.gate.weight",
+        "ffn_up.weight":   "s{s}.b{b}.up.weight",
+        "ffn_down.weight": "s{s}.b{b}.down.weight"
+    };
 }
 fn forward(a: Arch, x: f32[B, 32]) -> f32[B, 32] {
     let mut h = x;
@@ -1502,25 +1514,26 @@ fn forward(a: Arch, x: f32[B, 32]) -> f32[B, 32] {
         EXPECT_TRUE(names.count("s1.b1.gate.weight"));
     }
 
-    // 10c. `for l in 0..2 { x = x >> ffn(l); }` WITH relative `mapping` composes `blk.0.mlp.gate.weight` & `blk.1.mlp.gate.weight`!
+    // 10c. `for l in 0..2 { x = x >> a.ffn(l); }` WITH relative `mapping` composes `blk.0.mlp.gate.weight` & `blk.1.mlp.gate.weight`!
     {
         const std::string compose_src = R"oom(
 @arch("compose_prefix_map")
 
-import "arch/blocks/swiglu_ffn.oom" as ffn mapping {
-    "ffn_gate.weight": "mlp.gate.weight",
-    "ffn_up.weight":   "{prefix}mlp.up.weight"
-}
+import "arch/blocks/swiglu_ffn.oom" as swiglu_ffn
 
 fn arch(cfg: Config) -> Arch {
     let n_embd = 32;
     let n_ff   = 64;
+    block ffn: swiglu_ffn mapping {
+        "ffn_gate.weight": "mlp.gate.weight",
+        "ffn_up.weight":   "{prefix}mlp.up.weight"
+    };
 }
 
 fn forward(a: Arch, x: f32[B, 32]) -> f32[B, 32] {
     let mut h = x;
     for l in 0..2 {
-        h = h >> ffn(l);
+        h = h >> a.ffn(l);
     }
     return h;
 }
@@ -1555,19 +1568,20 @@ fn forward(a: Arch, x: f32[B, 32]) -> f32[B, 32] {
         EXPECT_TRUE(saw_b0_gate);
         EXPECT_TRUE(saw_b1_gate);
 
-        // Verify `{b}` in `call_prefix` string (`>> ffn("res.{b}.")`) AND no double-prefix when mapping already expands `{l}`
+        // Verify `{b}` in `call_prefix` string (`>> a.ffn("res.{b}.")`) AND no double-prefix when mapping already expands `{l}`
         const std::string prefix_interp_src = R"oom(
-import "arch/blocks/swiglu_ffn.oom" as ffn mapping {
-    "ffn_gate.weight": "explicit.{l}.gate.weight"
-}
+import "arch/blocks/swiglu_ffn.oom" as swiglu_ffn
 fn arch(cfg: Config) -> Arch {
     let n_embd = 16;
     let n_ff   = 32;
+    block ffn: swiglu_ffn mapping {
+        "ffn_gate.weight": "explicit.{l}.gate.weight"
+    };
 }
 fn forward(a: Arch, x: f32[B, 16]) -> f32[B, 16] {
     let mut h = x;
     for b in 0..2 {
-        h = h >> ffn("res.{b}.");
+        h = h >> a.ffn("res.{b}.");
     }
     return h;
 }
@@ -1595,7 +1609,7 @@ fn forward(a: Arch, x: f32[B, 16]) -> f32[B, 16] {
         for (float v : e2e_out) EXPECT_TRUE(std::isfinite(v));
     }
 
-    // 10d. `for b in 0..2 { x = x >> ffn(); }` with NO prefix and NO `{b}`/`{l}` emits `W002` warning!
+    // 10d. `for b in 0..2 { x = x >> a.ffn(); }` with NO prefix and NO `{b}`/`{l}` emits `W002` warning!
     {
         const std::string shared_warn_src = R"oom(
 import "arch/blocks/swiglu_ffn.oom" as ffn
@@ -1603,12 +1617,13 @@ import "arch/blocks/swiglu_ffn.oom" as ffn
 fn arch(cfg: Config) -> Arch {
     let n_embd = 32;
     let n_ff   = 64;
+    block ffn;
 }
 
 fn forward(a: Arch, x: f32[B, 32]) -> f32[B, 32] {
     let mut h = x;
     for b in 0..2 {
-        h = h >> ffn();
+        h = h >> a.ffn();
     }
     return h;
 }
@@ -1625,7 +1640,7 @@ fn forward(a: Arch, x: f32[B, 32]) -> f32[B, 32] {
         EXPECT_TRUE(saw_w002) << tc.formatted_diagnostics;
     }
 
-    // 10e. Imported `cache` inside a loop gets distinct per-layer cache keys (both `>> attn(l)` and `{b}` mapping)
+    // 10e. Imported `cache` inside a loop gets distinct per-layer cache keys (both `>> a.attn(l)` and `{b}` mapping)
     {
         const std::string cache_block = R"oom(
 fn arch(cfg: Config) -> Arch {
@@ -1647,19 +1662,20 @@ fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> f32[B, L, a.n_embd] {
 )oom";
         llmoo::oom::register_virtual_oom_file("test_cached_attn.oom", cache_block);
 
-        // Variant 1: `attn(l)` prefix scoping
+        // Variant 1: `a.attn(l)` prefix scoping
         const std::string parent_pfx = R"oom(
 import "test_cached_attn.oom" as attn
 fn arch(cfg: Config) -> Arch {
     let n_embd = 32;
     let head_dim = 16;
+    block attn;
     weight emb("emb.weight"): f32[n_embd, 16];
     weight head("head.weight"): f32[n_embd, 16];
 }
 fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, 16] {
     let mut x = tokens >> embedding(a.emb);
     for l in 0..2 {
-        x = x >> attn(l);
+        x = x >> a.attn(l);
     }
     return x >> linear(a.head);
 }
@@ -1677,26 +1693,27 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, 16] {
         EXPECT_TRUE(cache_names1.count("blk.1.attn.v_cache"));
         EXPECT_EQ(cache_names1.size(), 4u);
 
-        // Variant 2: explicit `{b}` mapping on caches
+        // Variant 2: explicit `{b}` mapping on caches in `block`
         const std::string parent_map = R"oom(
-import "test_cached_attn.oom" as attn mapping {
-    "wq.weight": "l{b}.wq.weight",
-    "wk.weight": "l{b}.wk.weight",
-    "wv.weight": "l{b}.wv.weight",
-    "wo.weight": "l{b}.wo.weight",
-    "k_cache":   "l{b}.k_cache",
-    "v_cache":   "l{b}.v_cache"
-}
+import "test_cached_attn.oom" as cached_attn
 fn arch(cfg: Config) -> Arch {
     let n_embd = 32;
     let head_dim = 16;
+    block attn: cached_attn mapping {
+        "wq.weight": "l{b}.wq.weight",
+        "wk.weight": "l{b}.wk.weight",
+        "wv.weight": "l{b}.wv.weight",
+        "wo.weight": "l{b}.wo.weight",
+        "k_cache":   "l{b}.k_cache",
+        "v_cache":   "l{b}.v_cache"
+    };
     weight emb("emb.weight"): f32[n_embd, 16];
     weight head("head.weight"): f32[n_embd, 16];
 }
 fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, 16] {
     let mut x = tokens >> embedding(a.emb);
     for b in 0..2 {
-        x = x >> attn();
+        x = x >> a.attn();
     }
     return x >> linear(a.head);
 }
@@ -1740,19 +1757,20 @@ TEST(OomLspAndUseTest, EnhancedGoToDefinitionForImportCallsArchMembersAndLocalVa
     ASSERT_GT(expected_fwd_line, 0);
 
     const std::string doc =
-        "import \"arch/blocks/swiglu_ffn.oom\" as ffn\n"   // line 0
-        "fn arch(cfg: Config) -> Arch {\n"                 // line 1
-        "    let n_embd = 64;\n"                           // line 2
-        "    let n_ff   = 128;\n"                          // line 3
-        "    weight w_in(\"in.weight\"): f32[16, n_embd];\n" // line 4
-        "}\n"                                              // line 5
-        "fn forward(a: Arch, x: f32[B, 16]) -> f32[B, 64] {\n" // line 6
-        "    let mut h = x >> linear(a.w_in);\n"           // line 7
-        "    for l in 0..2 {\n"                            // line 8
-        "        h = h >> ffn(l);\n"                       // line 9
-        "    }\n"                                          // line 10
-        "    return h;\n"                                  // line 11
-        "}\n";                                             // line 12
+        "import \"arch/blocks/swiglu_ffn.oom\" as swiglu_ffn\n" // line 0
+        "fn arch(cfg: Config) -> Arch {\n"                       // line 1
+        "    let n_embd = 64;\n"                                 // line 2
+        "    let n_ff   = 128;\n"                                // line 3
+        "    block ffn: swiglu_ffn;\n"                           // line 4
+        "    weight w_in(\"in.weight\"): f32[16, n_embd];\n"     // line 5
+        "}\n"                                                    // line 6
+        "fn forward(a: Arch, x: f32[B, 16]) -> f32[B, 64] {\n"   // line 7
+        "    let mut h = x >> linear(a.w_in);\n"                 // line 8
+        "    for l in 0..2 {\n"                                  // line 9
+        "        h = h >> a.ffn(l);\n"                           // line 10
+        "    }\n"                                                // line 11
+        "    return h;\n"                                        // line 12
+        "}\n";                                                   // line 13
 
     auto check_doc_uri = [&](const std::string& doc_uri, const std::string& expected_import_uri) {
         llmoo::oom::OomLspSession session;
@@ -1780,38 +1798,44 @@ TEST(OomLspAndUseTest, EnhancedGoToDefinitionForImportCallsArchMembersAndLocalVa
         EXPECT_EQ(d_path["range"]["start"]["line"], 0);
         EXPECT_EQ(d_path["range"]["start"]["character"], 0);
 
-        // 2) Cursor on `>> ffn(l)` call site (line 9, col 19) -> DIRECTLY to `fn forward` inside swiglu_ffn.oom!
-        json d_call = req_def(2, 9, 19);
-        ASSERT_FALSE(d_call.is_null()) << "URI: " << doc_uri;
-        EXPECT_EQ(d_call["uri"], expected_import_uri);
-        EXPECT_EQ(d_call["range"]["start"]["line"], expected_fwd_line);
+        // 2a) Cursor on `<alias>` in `block ffn: swiglu_ffn;` (line 4, col 18) -> DIRECTLY to `fn forward` inside swiglu_ffn.oom!
+        json d_alias = req_def(2, 4, 18);
+        ASSERT_FALSE(d_alias.is_null()) << "URI: " << doc_uri;
+        EXPECT_EQ(d_alias["uri"], expected_import_uri);
+        EXPECT_EQ(d_alias["range"]["start"]["line"], expected_fwd_line);
 
-        // 3) Cursor on `a.w_in` (line 7, col 33) -> `weight w_in` at line 4 in `fn arch`
-        json d_w = req_def(3, 7, 33);
+        // 2b) Cursor on `a.ffn(l)` call site (line 10, col 21) -> `block ffn` at line 4 in `fn arch`!
+        json d_call = req_def(20, 10, 21);
+        ASSERT_FALSE(d_call.is_null()) << "URI: " << doc_uri;
+        EXPECT_EQ(d_call["uri"], doc_uri);
+        EXPECT_EQ(d_call["range"]["start"]["line"], 4);
+
+        // 3) Cursor on `a.w_in` (line 8, col 33) -> `weight w_in` at line 5 in `fn arch`
+        json d_w = req_def(3, 8, 33);
         ASSERT_FALSE(d_w.is_null()) << "URI: " << doc_uri;
         EXPECT_EQ(d_w["uri"], doc_uri);
-        EXPECT_EQ(d_w["range"]["start"]["line"], 4);
+        EXPECT_EQ(d_w["range"]["start"]["line"], 5);
 
-        // 4) Cursor on `a` in `a.w_in` (line 7, col 29) -> `a: Arch` param at line 6
-        json d_a = req_def(4, 7, 29);
+        // 4) Cursor on `a` in `a.w_in` (line 8, col 29) -> `a: Arch` param at line 7
+        json d_a = req_def(4, 8, 29);
         ASSERT_FALSE(d_a.is_null()) << "URI: " << doc_uri;
         EXPECT_EQ(d_a["uri"], doc_uri);
-        EXPECT_EQ(d_a["range"]["start"]["line"], 6);
+        EXPECT_EQ(d_a["range"]["start"]["line"], 7);
 
-        // 5) Cursor on `l` in `ffn(l)` (line 9, col 22) -> `for l in 0..2` at line 8
-        json d_l = req_def(5, 9, 22);
+        // 5) Cursor on `l` in `a.ffn(l)` (line 10, col 24) -> `for l in 0..2` at line 9
+        json d_l = req_def(5, 10, 24);
         ASSERT_FALSE(d_l.is_null()) << "URI: " << doc_uri;
         EXPECT_EQ(d_l["uri"], doc_uri);
-        EXPECT_EQ(d_l["range"]["start"]["line"], 8);
+        EXPECT_EQ(d_l["range"]["start"]["line"], 9);
 
-        // 6) Cursor on `h` in `return h;` (line 11, col 11) -> `let mut h` at line 7
-        json d_h = req_def(6, 11, 11);
+        // 6) Cursor on `h` in `return h;` (line 12, col 11) -> `let mut h` at line 8
+        json d_h = req_def(6, 12, 11);
         ASSERT_FALSE(d_h.is_null()) << "URI: " << doc_uri;
         EXPECT_EQ(d_h["uri"], doc_uri);
-        EXPECT_EQ(d_h["range"]["start"]["line"], 7);
+        EXPECT_EQ(d_h["range"]["start"]["line"], 8);
 
-        // 7) Cursor on `Arch` type annotation in `fn forward(a: Arch, ...)` (line 6, col 15) -> `fn arch` at line 1
-        json d_arch = req_def(7, 6, 15);
+        // 7) Cursor on `Arch` type annotation in `fn forward(a: Arch, ...)` (line 7, col 15) -> `fn arch` at line 1
+        json d_arch = req_def(7, 7, 15);
         ASSERT_FALSE(d_arch.is_null()) << "URI: " << doc_uri;
         EXPECT_EQ(d_arch["uri"], doc_uri);
         EXPECT_EQ(d_arch["range"]["start"]["line"], 1);
@@ -1823,7 +1847,9 @@ TEST(OomLspAndUseTest, EnhancedGoToDefinitionForImportCallsArchMembersAndLocalVa
     check_doc_uri("vfs:///level_04.oom",            "vfs:///arch/blocks/swiglu_ffn.oom");
     check_doc_uri("/level_04.oom",                  "/arch/blocks/swiglu_ffn.oom");
 
-    // Also test native disk file `arch/qwen3.oom` jumping from `>> swiglu_ffn(b)` directly to `arch/blocks/swiglu_ffn.oom` fn forward!
+    // Also test native disk file `arch/qwen3.oom`:
+    //   1) `b.swiglu_ffn()` jumps to `block swiglu_ffn;` inside `fn arch`
+    //   2) `block swiglu_ffn;` jumps directly to `arch/blocks/swiglu_ffn.oom` `fn forward`!
     {
         const fs::path qwen3_disk = fs::path(source_root()) / "arch" / "qwen3.oom";
         const std::string qwen3_src = read_text_file(qwen3_disk);
@@ -1836,30 +1862,43 @@ TEST(OomLspAndUseTest, EnhancedGoToDefinitionForImportCallsArchMembersAndLocalVa
             {"params", {{"textDocument", {{"uri", qwen3_uri}, {"languageId", "oom"}, {"version", 1}, {"text", qwen3_src}}}}},
         }).dump(), notifs);
 
-        // Find line & col of `swiglu_ffn(b)` in `arch/qwen3.oom`
+        int block_line = -1, block_col = -1;
         int call_line = -1, call_col = -1;
         {
             std::istringstream iss(qwen3_src);
             std::string ln;
             int idx = 0;
             while (std::getline(iss, ln)) {
-                auto pos = ln.find("swiglu_ffn(b)");
-                if (pos != std::string::npos) {
+                if (auto pos = ln.find("block swiglu_ffn;"); pos != std::string::npos) {
+                    block_line = idx;
+                    block_col  = static_cast<int>(pos) + 8;
+                }
+                if (auto pos = ln.find("b.swiglu_ffn()"); pos != std::string::npos) {
                     call_line = idx;
-                    call_col  = static_cast<int>(pos) + 2;
-                    break;
+                    call_col  = static_cast<int>(pos) + 4;
                 }
                 ++idx;
             }
         }
+        ASSERT_GE(block_line, 0);
         ASSERT_GE(call_line, 0);
 
-        auto resp_opt = session.handle_message(json({
-            {"jsonrpc", "2.0"}, {"id", 99}, {"method", "textDocument/definition"},
+        auto resp_call = session.handle_message(json({
+            {"jsonrpc", "2.0"}, {"id", 98}, {"method", "textDocument/definition"},
             {"params", {{"textDocument", {{"uri", qwen3_uri}}}, {"position", {{"line", call_line}, {"character", call_col}}}}},
         }).dump(), notifs);
-        ASSERT_TRUE(resp_opt.has_value());
-        json res = json::parse(*resp_opt)["result"];
+        ASSERT_TRUE(resp_call.has_value());
+        json res_call = json::parse(*resp_call)["result"];
+        ASSERT_FALSE(res_call.is_null());
+        EXPECT_EQ(res_call["uri"].get<std::string>(), qwen3_uri) << res_call.dump();
+        EXPECT_EQ(res_call["range"]["start"]["line"], block_line);
+
+        auto resp_block = session.handle_message(json({
+            {"jsonrpc", "2.0"}, {"id", 99}, {"method", "textDocument/definition"},
+            {"params", {{"textDocument", {{"uri", qwen3_uri}}}, {"position", {{"line", block_line}, {"character", block_col}}}}},
+        }).dump(), notifs);
+        ASSERT_TRUE(resp_block.has_value());
+        json res = json::parse(*resp_block)["result"];
         ASSERT_FALSE(res.is_null());
         EXPECT_NE(res["uri"].get<std::string>().find("arch/blocks/swiglu_ffn.oom"), std::string::npos) << res.dump();
         EXPECT_EQ(res["range"]["start"]["line"], expected_fwd_line);
@@ -2591,9 +2630,10 @@ TEST(OomLspAndUseTest, LlmooArchEnvImportResolutionAndResolveScriptUseModelPath)
                 "fn arch(cfg: Config) -> Arch {\n"
                 "    let n_embd = cfg.int(\"n_embd\", 32);\n"
                 "    let n_ff   = cfg.int(\"n_ff\", 64);\n"
+                "    block ext_ffn;\n"
                 "}\n\n"
                 "fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> f32[B, L, a.n_embd] {\n"
-                "    return x >> ext_ffn();\n"
+                "    return x >> a.ext_ffn();\n"
                 "}\n";
 
             // 1) Compiler resolves & compiles cleanly from user_dir
@@ -3265,4 +3305,260 @@ fn opt_srv(s: ServingSchedule, a: Arch) {
         if (r["start"]["line"].get<int>() == unprefixed_line) found_unprefixed_n_embd = true;
     }
     EXPECT_TRUE(found_unprefixed_n_embd);
+}
+
+// ============================================================================
+// 19. `fn arch` `block` Syntax: @use Synthesis Folding & Semantic Sync,
+//     `oom/archHighlights` on `block`, Completion, Formatter & Hover
+// ============================================================================
+
+TEST(OomLspAndUseTest, ArchBlockUseSyncHighlightsCompletionAndFormatting) {
+    using namespace llmoo::oom;
+    (void)llmoo::ArchRegistry::instance();
+
+    // 19a. `@use` synthesis folds matching `ffn_*` layer weights into `block swiglu_ffn;`
+    //      and round-trips with `in_sync == true`! Named/mapped `block` also avoids false E056!
+    {
+        llmoo::ModelConfig qcfg;
+        qcfg.arch = "qwen3";
+        qcfg.set("n_embd", 64);
+        qcfg.set("n_layer", 2);
+        qcfg.set("n_head", 4);
+        qcfg.set("n_head_kv", 2);
+        qcfg.set("head_dim", 16);
+        qcfg.set("n_ff", 128);
+        qcfg.set("n_vocab", 32);
+
+        std::vector<llmoo::io::ExportTensorF32> qtensors = {
+            {"token_embd.weight",  {64, 32}, std::vector<float>(64 * 32, 0.01f)},
+            {"output_norm.weight", {64},     std::vector<float>(64, 1.0f)},
+            {"output.weight",      {64, 32}, std::vector<float>(64 * 32, 0.01f)},
+        };
+        for (int l = 0; l < 2; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            qtensors.push_back({p + "attn_norm.weight",   {64},      std::vector<float>(64, 1.0f)});
+            qtensors.push_back({p + "attn_q.weight",      {64, 64},  std::vector<float>(64 * 64, 0.01f)});
+            qtensors.push_back({p + "attn_k.weight",      {64, 32},  std::vector<float>(64 * 32, 0.01f)});
+            qtensors.push_back({p + "attn_v.weight",      {64, 32},  std::vector<float>(64 * 32, 0.01f)});
+            qtensors.push_back({p + "attn_output.weight", {64, 64},  std::vector<float>(64 * 64, 0.01f)});
+            qtensors.push_back({p + "ffn_norm.weight",    {64},      std::vector<float>(64, 1.0f)});
+            qtensors.push_back({p + "ffn_gate.weight",    {64, 128}, std::vector<float>(64 * 128, 0.01f)});
+            qtensors.push_back({p + "ffn_up.weight",      {64, 128}, std::vector<float>(64 * 128, 0.01f)});
+            qtensors.push_back({p + "ffn_down.weight",    {128, 64}, std::vector<float>(128 * 64, 0.01f)});
+        }
+        std::vector<uint8_t> qbytes;
+        std::string io_err;
+        ASSERT_TRUE(llmoo::io::save_model_memory(
+            llmoo::io::ModelFileFormat::Safetensors, qcfg, {}, qtensors, qbytes, &io_err)) << io_err;
+
+        auto reader = [&](const std::string& path, llmoo::io::ParsedModel& out, std::string* perr) -> bool {
+            if (path == "models/mini_qwen3.safetensors") {
+                return llmoo::io::inspect_model_metadata_memory(qbytes.data(), qbytes.size(), out, perr, path);
+            }
+            return false;
+        };
+
+        // 1) Missing `fn arch` with `import "blocks/swiglu_ffn.oom"` -> synthesizes `block swiglu_ffn;`!
+        const std::string draft_src =
+            "@arch(\"qwen3\")\n\n"
+            "import \"blocks/swiglu_ffn.oom\"\n\n"
+            "@use(\"models/mini_qwen3.safetensors\")\n"
+            "fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {\n"
+            "    let mut x = tokens >> embedding(a.token_embd);\n"
+            "    for l in 0..a.n_layer {\n"
+            "        let b = a.blk[l];\n"
+            "        x = x >> b.swiglu_ffn();\n"
+            "    }\n"
+            "    return x >> rmsnorm(a.output_norm) >> linear(a.output);\n"
+            "}\n";
+
+        auto ins = sync_oom_use_directive(draft_src, false, "", reader);
+        ASSERT_EQ(ins.status, OomUseSyncStatus::Inserted) << ins.error_message;
+        EXPECT_NE(ins.synthesized_arch.find("block swiglu_ffn;"), std::string::npos) << ins.synthesized_arch;
+        EXPECT_EQ(ins.synthesized_arch.find("weight ffn_gate"), std::string::npos) << ins.synthesized_arch;
+
+        // 2) Round-trip the synthesized source -> `InSync`!
+        auto rt = sync_oom_use_directive(ins.new_source, false, "", reader);
+        EXPECT_EQ(rt.status, OomUseSyncStatus::InSync) << rt.unified_diff;
+        EXPECT_TRUE(rt.ok);
+
+        // 3) Named block `block my_ffn: swiglu_ffn;` + mapped `block attn_norm: rmsnorm_block mapping { "norm.weight": "attn_norm.weight" };`
+        //    must STILL compare `InSync` (no false E056)!
+        std::string custom_block_src = ins.new_source;
+        const std::string imp_anchor = "import \"blocks/swiglu_ffn.oom\"\n";
+        auto imp_pos = custom_block_src.find(imp_anchor);
+        ASSERT_NE(imp_pos, std::string::npos);
+        custom_block_src.insert(imp_pos + imp_anchor.size(), "import \"blocks/rmsnorm_block.oom\" as rmsnorm_block\n");
+        auto w_an = custom_block_src.find("weight attn_norm(\"attn_norm.weight\"):");
+        ASSERT_NE(w_an, std::string::npos);
+        auto w_an_end = custom_block_src.find('\n', w_an);
+        custom_block_src.replace(w_an, w_an_end - w_an,
+                                 "block attn_norm: rmsnorm_block mapping { \"norm.weight\": \"attn_norm.weight\" };");
+        auto b_sw = custom_block_src.find("block swiglu_ffn;");
+        ASSERT_NE(b_sw, std::string::npos);
+        custom_block_src.replace(b_sw, std::string("block swiglu_ffn;").size(), "block my_ffn: swiglu_ffn;");
+
+        auto sem_sync = sync_oom_use_directive(custom_block_src, false, "", reader);
+        EXPECT_EQ(sem_sync.status, OomUseSyncStatus::InSync) << sem_sync.unified_diff;
+
+        // 4) Real conflict (wrong mapped key) MUST still trigger `Conflict` (E056)!
+        std::string bad_map_src = custom_block_src;
+        auto mpos = bad_map_src.find("\"attn_norm.weight\"");
+        ASSERT_NE(mpos, std::string::npos);
+        bad_map_src.replace(mpos, std::string("\"attn_norm.weight\"").size(), "\"wrong_norm.weight\"");
+        auto bad_sync = sync_oom_use_directive(bad_map_src, false, "", reader);
+        EXPECT_EQ(bad_sync.status, OomUseSyncStatus::Conflict);
+        EXPECT_NE(bad_sync.error_message.find("E056"), std::string::npos);
+    }
+
+    // 19b. `oom/archHighlights` on `block` declarations and forward uses (`b.swiglu_ffn`, `a.ffn`, `ffn`, `swiglu_ffn(b)`)
+    {
+        const std::string hl_src = R"oom(@arch("hl_blocks")
+import "blocks/swiglu_ffn.oom"
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd  = cfg.int("n_embd", 64);
+    let n_ff    = cfg.int("n_ff", 128);
+    let n_layer = cfg.int("n_layer", 2);
+
+    block ffn: swiglu_ffn mapping {
+        "ffn_norm.weight": "res.{l}.norm.weight",
+        "ffn_gate.weight": "res.{l}.gate.weight",
+        "ffn_up.weight":   "res.{l}.up.weight",
+        "ffn_down.weight": "res.{l}.down.weight"
+    };
+
+    layer blk[n_layer]("blk.{l}.") {
+        block swiglu_ffn;
+    }
+}
+
+fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> f32[B, L, a.n_embd] {
+    let mut h = x;
+    for l in 0..a.n_layer {
+        let b = a.blk[l];
+        h = h >> b.swiglu_ffn();
+        h = h >> swiglu_ffn(b);
+        h = h >> a.ffn();
+        h = h >> ffn();
+    }
+    return h;
+}
+)oom";
+        OomLspSession sess;
+        std::vector<std::string> notifs;
+        auto rpc = sess.handle_message(json({
+            {"jsonrpc", "2.0"}, {"id", 901}, {"method", "oom/archHighlights"},
+            {"params", {{"textDocument", {{"uri", "vfs:///hl_blocks.oom"}}}, {"text", hl_src}}},
+        }).dump(), notifs);
+        ASSERT_TRUE(rpc.has_value());
+        json syms = json::parse(*rpc)["result"]["symbols"];
+        std::unordered_map<std::string, json> smap;
+        for (const auto& s : syms) smap[s["id"].get<std::string>()] = s;
+
+        ASSERT_TRUE(smap.count("ffn") > 0) << syms.dump(2);
+        ASSERT_TRUE(smap.count("blk.swiglu_ffn") > 0) << syms.dump(2);
+        EXPECT_EQ(smap["ffn"]["kind"], "block");
+        EXPECT_EQ(smap["blk.swiglu_ffn"]["kind"], "block");
+
+        // `ffn` ranges: decl + `a.ffn()` + `ffn()` = 3 ranges
+        EXPECT_EQ(smap["ffn"]["ranges"].size(), 3u) << smap["ffn"].dump(2);
+        // `blk.swiglu_ffn` ranges: decl + `b.swiglu_ffn()` + `swiglu_ffn(b)` = 3 ranges
+        EXPECT_EQ(smap["blk.swiglu_ffn"]["ranges"].size(), 3u) << smap["blk.swiglu_ffn"].dump(2);
+
+        auto rel_of = [&](const std::string& id) {
+            std::set<std::string> out;
+            for (const auto& r : smap.at(id)["relatedIds"]) out.insert(r.get<std::string>());
+            return out;
+        };
+        EXPECT_EQ(rel_of("ffn"),            (std::set<std::string>{"ffn", "n_embd", "n_ff"}));
+        EXPECT_EQ(rel_of("blk.swiglu_ffn"), (std::set<std::string>{"blk.swiglu_ffn", "n_embd", "n_ff", "n_layer"}));
+        EXPECT_TRUE(rel_of("n_ff").count("ffn") > 0);
+        EXPECT_TRUE(rel_of("n_ff").count("blk.swiglu_ffn") > 0);
+        EXPECT_TRUE(rel_of("n_embd").count("ffn") > 0);
+        EXPECT_TRUE(rel_of("n_embd").count("blk.swiglu_ffn") > 0);
+        EXPECT_TRUE(rel_of("n_layer").count("blk.swiglu_ffn") > 0);
+    }
+
+    // 19c. Completion (`block` keyword, imported aliases after `block ` / `block ffn: `, source keys in `mapping { "`)
+    //      & multi-line formatter idempotency & hover expanded mapped keys
+    {
+        OomLspSession sess;
+        std::vector<std::string> notifs;
+        const std::string comp_doc =
+            "import \"blocks/swiglu_ffn.oom\"\n"
+            "import \"blocks/rmsnorm_block.oom\" as rms_blk\n"
+            "fn arch(cfg: Config) -> Arch {\n"
+            "    let n_embd = cfg.int(\"n_embd\", 64);\n"
+            "    let n_ff   = cfg.int(\"n_ff\", 128);\n"
+            "    block \n"
+            "    block ffn: \n"
+            "    block ffn2: swiglu_ffn mapping { \"\n"
+            "}\n"
+            "fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, a.n_embd] { return x; }\n";
+        (void)sess.handle_message(json({
+            {"jsonrpc", "2.0"}, {"method", "textDocument/didOpen"},
+            {"params", {{"textDocument", {{"uri", "vfs:///blk_comp.oom"}, {"languageId", "oom"}, {"version", 1}, {"text", comp_doc}}}}},
+        }).dump(), notifs);
+
+        auto req_comp = [&](int id, int line, int col) -> std::set<std::string> {
+            auto r = sess.handle_message(json({
+                {"jsonrpc", "2.0"}, {"id", id}, {"method", "textDocument/completion"},
+                {"params", {{"textDocument", {{"uri", "vfs:///blk_comp.oom"}}}, {"position", {{"line", line}, {"character", col}}}}},
+            }).dump(), notifs);
+            std::set<std::string> labels;
+            if (r.has_value()) {
+                json parsed = json::parse(*r);
+                for (const auto& item : parsed["result"]) {
+                    labels.insert(item["label"].get<std::string>());
+                }
+                if (labels.empty()) {
+                    ADD_FAILURE() << "Empty completion for id=" << id << " line=" << line << " col=" << col
+                                  << " resp=" << *r;
+                }
+            } else {
+                ADD_FAILURE() << "Null completion response for id=" << id;
+            }
+            return labels;
+        };
+
+        // `block ` (line 5, col 10) -> suggests imported aliases `swiglu_ffn`, `rms_blk`
+        auto c_after_block = req_comp(910, 5, 10);
+        EXPECT_TRUE(c_after_block.count("swiglu_ffn") > 0);
+        EXPECT_TRUE(c_after_block.count("rms_blk") > 0);
+
+        // `block ffn: ` (line 6, col 15) -> suggests imported aliases (NOT generic f32/Config!)
+        auto c_after_colon = req_comp(911, 6, 15);
+        EXPECT_TRUE(c_after_colon.count("swiglu_ffn") > 0);
+        EXPECT_TRUE(c_after_colon.count("rms_blk") > 0);
+        EXPECT_EQ(c_after_colon.count("f32"), 0u);
+
+        // `block ffn2: swiglu_ffn mapping { "` (line 7, col 38) -> suggests all 4 source weight keys!
+        auto c_map_keys = req_comp(912, 7, 38);
+        EXPECT_TRUE(c_map_keys.count("ffn_norm.weight") > 0);
+        EXPECT_TRUE(c_map_keys.count("ffn_gate.weight") > 0);
+        EXPECT_TRUE(c_map_keys.count("ffn_up.weight") > 0);
+        EXPECT_TRUE(c_map_keys.count("ffn_down.weight") > 0);
+
+        // General completion inside `fn arch` (line 3, col 4) includes `block` keyword
+        auto c_kw = req_comp(913, 3, 4);
+        EXPECT_TRUE(c_kw.count("block") > 0);
+
+        // Multi-line `block ... mapping { ... };` formats neatly and idempotently
+        const std::string messy_blk =
+            "import \"blocks/swiglu_ffn.oom\"\n"
+            "fn arch(cfg:Config)->Arch{\n"
+            "let n_embd=64;\n"
+            "let n_ff=128;\n"
+            "block ffn:swiglu_ffn mapping{\n"
+            "\"ffn_norm.weight\":\"res.{b}.norm.weight\",\n"
+            "\"ffn_up.weight\":\"res.{b}.up.weight\"\n"
+            "};\n"
+            "}\n"
+            "fn forward(a:Arch,x:f32[B,64])->f32[B,64]{return x>>a.ffn();}\n";
+        const std::string fmt1 = format_via_lsp(sess, "vfs:///blk_fmt.oom", messy_blk);
+        EXPECT_NE(fmt1.find("    block ffn: swiglu_ffn mapping {\n        \"ffn_norm.weight\": \"res.{b}.norm.weight\",\n        \"ffn_up.weight\":   \"res.{b}.up.weight\"\n    };"),
+                  std::string::npos) << fmt1;
+        EXPECT_EQ(format_via_lsp(sess, "vfs:///blk_fmt.oom", fmt1), fmt1);
+    }
 }

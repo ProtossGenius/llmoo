@@ -46,6 +46,7 @@ struct OomType {
         Weight,
         Prefix,
         Cache,
+        Block,
         Tensor,
         Tuple,
         DatasetSpec,
@@ -86,6 +87,7 @@ struct SymbolInfo {
         Prefix,
         Cache,
         Layer,
+        Block,
         LoopVar,
     };
     std::string name;
@@ -128,10 +130,17 @@ struct ImportLink {
     SourceSpan  target_span; // {0,0,0,0} for import path; imported `fn forward` name_span for calls/alias
 };
 
+struct ImportedWeightKeyDoc {
+    std::string key;       // default key e.g. "ffn_norm.weight" or cache name "k_cache"
+    std::string name;      // identifier in imported fn arch e.g. "ffn_norm"
+    std::string shape_str; // e.g. "f32[n_embd]" or "Append<f16>[0, n_embd]"
+    bool        is_cache = false;
+};
+
 struct ArchHighlightSymbol {
-    std::string              id;             // unique id: e.g. "in_dim", "fc1", "blk.attn_q"
-    std::string              name;           // identifier name: e.g. "in_dim", "fc1", "attn_q"
-    std::string              kind;           // "param" | "weight" | "cache" | "prefix" | "layer"
+    std::string              id;             // unique id: e.g. "in_dim", "fc1", "blk.attn_q", "blk.swiglu_ffn"
+    std::string              name;           // identifier name: e.g. "in_dim", "fc1", "attn_q", "swiglu_ffn"
+    std::string              kind;           // "param" | "weight" | "cache" | "prefix" | "layer" | "block"
     std::string              dark_bg;        // resting subtle dark tint "#rrggbb"
     std::string              bright_bg;      // cursor-active vivid background "#rrggbb"
     std::string              bright_border;  // cursor-active crisp border "#rrggbb"
@@ -142,23 +151,25 @@ struct ArchHighlightSymbol {
 };
 
 struct TypeCheckResult {
-    bool                                                     ok = false;
-    std::vector<Diagnostic>                                  diagnostics;
-    std::vector<SymbolInfo>                                  symbols;
-    std::vector<ReferenceInfo>                               references;
-    std::vector<HoverEntry>                                  hovers;
-    std::vector<InlayHintEntry>                              inlay_hints;
-    std::vector<ArchHighlightSymbol>                         arch_highlights;
-    std::unordered_map<std::string, SymbolInfo>              arch_members;
-    std::unordered_map<std::string, std::vector<SymbolInfo>> layer_members;
-    std::vector<BuiltinOpDoc>                                imported_op_docs;
-    std::vector<BuiltinOpDoc>                                helper_fn_docs;
-    std::vector<ImportLink>                                  import_links;
-    std::vector<std::pair<std::string, OomType>>             forward_tensor_params;
-    OomType                                                  forward_return_type;
-    bool                                                     has_train_fn          = false;
-    bool                                                     has_weights_or_caches = false;
-    std::unordered_map<std::string, OomType>                 cfg_keys;
+    bool                                                            ok = false;
+    std::vector<Diagnostic>                                         diagnostics;
+    std::vector<SymbolInfo>                                         symbols;
+    std::vector<ReferenceInfo>                                      references;
+    std::vector<HoverEntry>                                         hovers;
+    std::vector<InlayHintEntry>                                     inlay_hints;
+    std::vector<ArchHighlightSymbol>                                arch_highlights;
+    std::unordered_map<std::string, SymbolInfo>                     arch_members;
+    std::unordered_map<std::string, std::vector<SymbolInfo>>        layer_members;
+    std::vector<BuiltinOpDoc>                                       imported_op_docs;
+    std::vector<BuiltinOpDoc>                                       arch_block_docs;
+    std::unordered_map<std::string, std::vector<ImportedWeightKeyDoc>> imported_block_keys;
+    std::vector<BuiltinOpDoc>                                       helper_fn_docs;
+    std::vector<ImportLink>                                         import_links;
+    std::vector<std::pair<std::string, OomType>>                    forward_tensor_params;
+    OomType                                                         forward_return_type;
+    bool                                                            has_train_fn          = false;
+    bool                                                            has_weights_or_caches = false;
+    std::unordered_map<std::string, OomType>                        cfg_keys;
 };
 
 // Static strong type + symbolic shape inference & diagnostics (works without concrete weights, shared by LSP & compiler)

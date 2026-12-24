@@ -885,11 +885,11 @@ import "blocks/rmsnorm_block.oom" as custom_rms;
 
 fn arch(cfg: Config) -> Arch {
     let n_embd = cfg.int("n_embd", 16);
-    weight norm_w("norm.weight"): f32[n_embd] init(ones);
+    block custom_rms;
 }
 
 fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, a.n_embd] {
-    return x >> custom_rms();
+    return x >> a.custom_rms();
 }
 )oom";
 

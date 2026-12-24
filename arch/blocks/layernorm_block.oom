@@ -1,5 +1,6 @@
 // Pure .oom LayerNorm operator built from primitive ops + infix tensor arithmetic.
 // Folds algebraically into native LAYER_NORM during compile_ir.
+// Usage: import "blocks/layernorm_block.oom" as layernorm_block; declare `block ln: layernorm_block;` in `fn arch`/`layer`.
 
 fn arch(cfg: Config) -> Arch {
     let n_embd = cfg.int("n_embd", 256);

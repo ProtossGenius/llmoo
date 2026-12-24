@@ -127,42 +127,67 @@ In `.oom`, multi-dimensional tensors are written directly as **symbolic tensor t
 
 ---
 
-## 4. `import` Modular Sub-Graph Operators
+## 4. `import` Modular Sub-Graph Operators & `fn arch` `block` Instantiation
 
-Reusable sub-graphs live in separate `.oom` files (e.g. the unified rank-polymorphic `arch/blocks/swiglu_ffn.oom`) and are imported at top level:
+Reusable sub-graphs live in separate `.oom` files (e.g. the unified rank-polymorphic `arch/blocks/swiglu_ffn.oom`) and are imported at top level **without** weight mapping:
 
 ```oom
-import "<path.oom>" [as <alias>] [mapping { "<from>": "<to>", ... }]
+import "<path.oom>" [as <alias>]
 ```
 
+- **No `mapping` on top-level `import` (`E013`)**: Weight key remapping and sub-block instantiation belong inside `fn arch` via `block` declarations. Writing `import "..." mapping { ... }` emits diagnostic **`E013`** (`"Weight 'mapping' is not allowed on 'import'; declare 'block <name>: <alias> mapping { ... };' inside 'fn arch'"`).
 - **Resolution order**:
   1. Session virtual files (Browser WASM VFS / `OomLspSession::set_virtual_file`, trying relative to current dir first, then workspace root `/workspace/` or `/`, plus `arch/` prefixes)
   2. Absolute path on disk
   3. Relative to the importing `.oom` file's directory
-  4. Build-time embedded `arch/**/*.oom` virtual registry (supports both `"blocks/swiglu_ffn.oom"` and `"arch/blocks/swiglu_ffn.oom"`)
-  5. Workspace-relative path / local `arch/<path>` fallback
+  4. Colon-separated `$LLMOO_ARCH` directories
+  5. Build-time embedded `arch/**/*.oom` virtual registry (supports both `"blocks/swiglu_ffn.oom"` and `"arch/blocks/swiglu_ffn.oom"`)
+  6. Workspace-relative path / local `arch/<path>` fallback
 - **`as <alias>` (optional)**: Defaults to the filename stem (e.g. `"blocks/swiglu_ffn.oom"` -> `swiglu_ffn`) **only if** the stem is a valid `.oom` identifier (`[A-Za-z_][A-Za-z0-9_]*`, not a keyword or dtype). Filenames with hyphens or leading digits (`"my-block.oom"`, `"2layer.oom"`) **must** specify `as <alias>` explicitly (otherwise `E013`).
+- **First-class `block` declaration inside `fn arch` and `layer`**:
+  Valid both at top-level of `fn arch(...)` body and inside `layer <L>[<count>]("<layer_prefix>") { ... }`:
+  ```oom
+  // Named form:
+  block <inst_name>: <imported_alias> [("<sub_prefix>")] [mapping { "<block_weight_key>": "<target_weight_key>", ... }];
+  // Shorthand form (inst_name == imported_alias):
+  block <imported_alias> [("<sub_prefix>")] [mapping { "<block_weight_key>": "<target_weight_key>", ... }];
+  ```
+  - **Stateful vs. stateless imports (`E062`)**:
+    - Any imported `.oom` module that declares at least one `weight` or `cache` in its `fn arch` (e.g. `swiglu_ffn`, `rmsnorm_block`, `layernorm_block`, `dyt_norm`, `adaln_zero`, `convnext_block`) **must** be instantiated via `block` in the caller's `fn arch` before being invoked in `fn forward` (otherwise **`E062`**).
+    - Stateless imported modules with `0` weights and `0` caches (e.g. `swiglu_act.oom`, `sdpa_attention.oom`) remain directly callable in `fn forward` without requiring a `block` declaration.
+  - **3-step key resolution**: For each weight/cache `w` (default key `k0`) declared in `<imported_alias>`'s `fn arch`:
+    1. Look up `k0` (or `w.name`) in the `block`'s `mapping`; `k1 = mapped_to` if present, else `k0` (unknown source keys emit **`E044`** anchored at the bad key span).
+    2. Prepend `sub_prefix` if provided: `k2 = sub_prefix + k1`.
+    3. If declared inside `layer L[N]("layer_prefix")`, prepend `layer_prefix` (unless `k2` already starts with `layer_prefix`): `k_final = layer_prefix + k2`.
+  - **Unknown alias / duplicate name (`E062`)**: Referencing an unimported `<imported_alias>` or declaring a duplicate block/member name in the same scope emits **`E062`**.
+  - **Calling a `block` in `fn forward`**:
+    - Layer-scoped block (`layer blk[n_layer]("blk.{l}.") { block swiglu_ffn; }` or `block ffn: swiglu_ffn ...;`, with `let b = a.blk[l];`):
+      - Member call: `x >> b.swiglu_ffn(...)` / `x >> b.ffn(...)`
+      - Operator-style call (when unambiguous): `x >> swiglu_ffn(b, ...)` / `x >> swiglu_ffn(l, ...)` / `x >> swiglu_ffn(b.ffn, ...)`
+    - Top-level `fn arch` block (`block ffn: swiglu_ffn mapping { "ffn_norm.weight": "res.{b}.norm.weight", ... };`):
+      - Both `x >> a.ffn(...)` and `x >> ffn(...)` are supported, expanding enclosing `{l}` / `{b}` loop variable placeholders in mapped keys when called inside a `for` loop.
 - **Parent `fn arch` Scalar `let` Inheritance & Call-Site Overrides**:
   When typechecking and compiling an imported submodule, `cfg.int("key", default)` / `cfg.float(...)` / `cfg.bool(...)` / `cfg.str(...)` resolve in strict priority order:
-  1. **Call-site named scalar overrides**: e.g. `x >> ffn(b, n_embd=64, n_ff=128)`
+  1. **Call-site named scalar overrides**: e.g. `x >> b.swiglu_ffn(n_embd=64, n_ff=128)`
   2. **Parent `fn arch` `let` scalar bindings**: e.g. if parent `fn arch` declares `let n_embd = 64; let n_ff = 128;`, then `arch/blocks/swiglu_ffn.oom`'s `cfg.int("n_embd", 2560)` automatically resolves to `64` and `cfg.int("n_ff", 9728)` to `128` in both compiler and LSP typechecker.
   3. **Model metadata `Config` (`cfg`)**
   4. **Submodule fallback default** (`2560` / `9728`)
 - **Unified `arch/blocks/swiglu_ffn.oom` across 2D & 3D graphs**:
   `arch/blocks/swiglu_ffn.oom` declares `fn forward(a: Arch, x: f32[.., a.n_embd]) -> f32[.., a.n_embd]` with sensible `init(...)` defaults (`ones`, `he_normal`, `he_normal`, `xavier_uniform`), so the exact same block can be reused seamlessly in 2D MLP/ResNet graphs (`f32[B, 64]`), 3D Transformers (`f32[B, L, a.n_embd]`), and training pipelines.
-- **Loop `import ... mapping`, `call_prefix` Composition, Cache Scoping, & `W002`**:
-  - **All enclosing loop variables**: Every active enclosing `for <var> in ...` loop variable is interpolated via `{<var>}` (e.g. `{b}`, `{s}`, `{l}`) in both `mapping` targets and call-site prefix strings; `{l}` also expands to the innermost active loop variable for backwards compatibility.
-  - **`call_prefix` + `mapping` composition & `{prefix}`**: Passing a layer instance (`>> ffn(b)`), an integer loop index (`>> ffn(l)`, producing `blk.<l>.`), or a string prefix (`>> ffn("res.{b}.")`) prepends `call_prefix` to BOTH unmapped and mapped relative targets (e.g. `mapping {"ffn_gate.weight": "mlp.gate.weight"}` + `ffn(l)` -> `blk.0.mlp.gate.weight`, `blk.1.mlp.gate.weight`), **unless** the mapping target already used `{prefix}`, explicitly expanded an enclosing `{<loop_var>}`/`{l}`, already starts with `call_prefix`, or is an absolute path (`/...`).
+- **Loop `block ... mapping`, Prefix Composition, Cache Scoping, & `W002`**:
+  - **All enclosing loop variables**: Every active enclosing `for <var> in ...` loop variable is interpolated via `{<var>}` (e.g. `{b}`, `{s}`, `{l}`) in `block` prefixes, `mapping` targets, and call-site prefix strings; `{l}` also expands to the innermost active loop variable for backwards compatibility.
   - **Prefix remap**: Trailing `.` or `*` matches prefixes (`"ffn_": "mlp_"` or `"blk.*": "vision.blk.*"`).
-  - **Looped `cache` scoping**: Imported `cache` declarations inside loops apply the exact same `call_prefix` / `{prefix}` / `{<loop_var>}` interpolation as weights, ensuring per-layer distinct cache keys (no layer-0 overwrite).
-  - **Static warning `W002`**: Invoking an imported operator that declares any `weight` or `cache` inside a `for <var> in ...` loop with **no** layer/prefix argument AND no `{<var>}`/`{l}` placeholder in `mapping` emits **`W002`** warning that all iterations will share identical weights/caches.
-- **LSP Go-to-Definition (`textDocument/definition`) Jump Rules**:
-  - Cursor on `import "arch/blocks/swiglu_ffn.oom"` path string -> jumps to imported file at `line 0, col 0` (preserving document URI scheme/prefix such as `file:///workspace/...`, `file:///...`, `vfs:///...`, or `/...`).
-  - Cursor on an imported operator call `>> swiglu_ffn(...)` or `>> ffn(...)` (or explicit `as ffn` alias) -> jumps **directly to `fn forward`** inside the imported `.oom` file.
+  - **Looped `cache` scoping**: Imported `cache` declarations inside loops apply the exact same layer/block prefix and `{<loop_var>}` interpolation as weights, ensuring per-layer distinct cache keys.
+  - **Static warning `W002`**: Invoking a top-level stateful `block` inside a `for <var> in ...` loop with **no** layer/prefix argument AND no `{<var>}`/`{l}` placeholder in its `block` prefix/`mapping` emits **`W002`** warning that all iterations will share identical weights/caches.
+- **LSP Go-to-Definition, Hover, Completion & Cursor-Only `oom/archHighlights`**:
+  - Cursor on `import "blocks/swiglu_ffn.oom"` path string -> jumps to imported file at `line 0, col 0`.
+  - Cursor on `<alias>` in `block ffn: swiglu_ffn` (or shorthand `block swiglu_ffn;`) or on a stateless imported op call -> jumps directly to the imported `.oom` file (`fn forward`).
+  - Cursor on `b.ffn` / `a.ffn` / `ffn` call in `fn forward` -> jumps to the `block` declaration in `fn arch`; hovering displays all expanded mapped weight/cache keys.
   - Cursor on `a.<weight_or_let>`, `b.<layer_weight>`, or `fallback(w)` -> jumps to the declaration in `fn arch`.
   - Cursor on a local variable (`let`, `for` index, function param) -> jumps to its declaration in the current function.
-  - Cursor on `Arch` type annotations or `arch`/`forward`/`train` -> jumps to the corresponding top-level function definition.
-- **Zero-cost fusion & ParamSpec collection**: Imported modules inline directly into the parent `GraphBuilder` and automatically emit `ParamSpec`s during `extract_oom_param_specs(...)` / `Model::init_empty(...)`.
+  - Completion suggests `block` inside `fn arch`/`layer`, imported aliases after `block ` / `block <name>: `, and source weight/cache keys inside `mapping { "`.
+  - `oom/archHighlights` tracks `fn arch` parameters, weights, and `block` declarations/uses (`b.swiglu_ffn`, `a.ffn`, `ffn`, `swiglu_ffn(b)`) linked bidirectionally with the parent `fn arch` dimension `let` variables (`n_embd`, `n_ff`, `n_layer`, etc.). In `llmoo-nvim`, arch highlighting is strictly cursor-only: 0 background extmarks appear while idle, and moving the cursor onto an arch parameter, weight, or `block` symbol paints vivid highlights across all occurrences of that symbol and its related symbols.
+- **Zero-cost fusion & ParamSpec collection**: Imported blocks inline directly into the parent `GraphBuilder` and automatically emit `ParamSpec`s during `extract_oom_param_specs(...)` / `Model::init_empty(...)`. `@use("...")` expands `block` declarations during sync comparison (preventing false `E056`) and folds matching layer weight subsets (such as `ffn_norm`/`ffn_gate`/`ffn_up`/`ffn_down`) into `block <alias>;` when synthesizing `fn arch` for scripts with top-level `import`s.
 
 ---
 
@@ -232,15 +257,23 @@ Typing `init(` in Neovim or Web Studio immediately triggers completion for all 8
    - `cache k_cache: Append<f16>[0, kv_dim];` (`len=0` auto-binds `cfg.n_ctx`)
    - `cache k_swa: Ring<f16>[sliding_window, kv_dim];` (fixed sliding-window ring buffer)
    - `cache ssm_state: Set<f32>[1, state_dim];` (in-place recurrent state)
-5. **Repeated layer groups**:
+5. **Sub-block instantiations (`block`)** (top-level or inside `layer`):
+   ```oom
+   block ffn: swiglu_ffn mapping {
+       "ffn_norm.weight": "res.{b}.norm.weight",
+       "ffn_gate.weight": "res.{b}.gate.weight"
+   };
+   ```
+6. **Repeated layer groups**:
    ```oom
    layer blk[n_layer]("blk.{l}.") {
        weight attn_norm("attn_norm.weight"): f32[n_embd];
        weight attn_q("attn_q.weight"):       f32[n_embd, q_dim];
+       block swiglu_ffn;
        prefix mlp("mlp.");
    }
    ```
-   Access layer `l` inside `fn forward` with `let b = a.blk[l];` and weights with `b.attn_q`.
+   Access layer `l` inside `fn forward` with `let b = a.blk[l];`, weights with `b.attn_q`, and layer blocks with `x >> b.swiglu_ffn()`.
 
 ---
 
@@ -424,18 +457,19 @@ error[E034]: Pipeline operator 'linear' must be called with '>>', not as a stand
 | :--- | :--- | :--- |
 | `E001` | Lexer | Unterminated `/* ... */` block comment -> add closing `*/` |
 | `E002` | Lexer | Unterminated `"..."` string literal -> add closing `"` |
-| `E003` | Lexer | Unexpected character -> use `//` (not `#`), `"..."` (not `'...'`), `&&`/`||`/`>>` |
+| `E003` | Lexer | Unexpected character -> use `"..."` (not `'...'`), `&&`/`||`/`>>` |
 | `E004` | Lexer | Malformed float exponent (e.g. `1e-`) -> supply exponent digits (`1e-5`) |
 | `E010` | Parser | Missing delimiter (`;`, `)`, `}`, `]`, `,`, `:`, `=`) or unexpected expression token |
-| `E011` | Parser | Unknown top-level attribute or function -> only `@arch`, `@use`, `import`, `fn arch`, `fn forward`, `fn train` |
+| `E011` | Parser | Unknown top-level attribute or function -> only `@arch`, `@use`, `@optimize`, `import`, `fn arch`, `fn forward`, `fn train`, helper `fn` |
 | `E012` | Parser | Duplicate `fn arch`, `fn forward`, or `fn train` |
-| `E013` | Parser | Invalid `import` syntax or non-identifier stem without `as <alias>` |
+| `E013` | Parser | Invalid `import` syntax, non-identifier stem without `as <alias>`, or `mapping` placed on top-level `import` instead of a `block` declaration inside `fn arch` |
 | `E014` | Parser | Unknown tensor/cache dtype -> use `f32`, `f16`, `bf16`, `i32`, `i64`, `q8_0`, `q4_0`, `q4_k`, `q6_k` |
 | `E015` | Parser | Unknown `init(...)` initializer or `cache` mode (`Append` / `Ring` / `Set`) |
 | `E016` | Parser | Invalid `fn arch` / `fn forward` parameter or missing `-> dtype[dims...]` return type |
 | `E020`–`E024` | Imports | Unresolved import path (`E020`), import cycle (`E021`), alias collision (`E022`), sub-module parse/type error (`E023`), missing tensor I/O (`E024`) |
-| `E025`–`E029` | Symbols | Missing `fn arch`/`fn forward` (`E025`), undeclared identifier/member (`E026`, with typo suggestion), immutable reassignment (`E027`, add `let mut`), arch-only decl in forward or bad fallback (`E028`), missing `return` (`E029`) |
+| `E025`–`E029` | Symbols | Missing `fn arch`/`fn forward` (`E025`), undeclared identifier/member (`E026`, with typo suggestion), immutable reassignment (`E027`, add `let mut`), arch-only decl (`weight`/`cache`/`layer`/`block`) in forward or bad fallback (`E028`), missing `return` (`E029`) |
 | `E030`–`E037` | Types & Shapes | Dtype mismatch (`E030`), tensor rank mismatch (`E031`), dimension mismatch (`E032`), invalid operand type (`E033`), unknown op/fn or missing `>>` (`E034`), wrong arg count/tuple arity/untyped `uninit()` (`E035`), cache mode mismatch (`E036`), `slice`/`split`/`transpose` bounds (`E037`) |
+| `E044` | Blocks | Unknown source weight/cache key in `block ... mapping { "<bad_key>": "..." }` (anchored at the invalid key span) |
 | `E050` | Training | Invalid `fn train` signature/return type, or `dataset`/`optimizer`/`checkpoint`/`train_spec` called outside `fn train` |
 | `E051` | Training | Non-frozen quantized weight declared alongside `fn train` -> change dtype to `f32`/`f16`/`bf16` or add `frozen` |
 | `E052` | Training | Invalid `dataset(...)` arguments (missing `format="..."`, positional extra args, unsupported value type) |
@@ -446,8 +480,9 @@ error[E034]: Pipeline operator 'linear' must be called with '>>', not as a stand
 | `E057` | `@use` Sync | `@use("...")` target model file not found AND no `fn arch` is defined in the script |
 | `E060` | `@optimize` | Cache-algebra soundness error in `@optimize(forward)` (`ServingSchedule`): e.g. `s.page_cache(...)` on a `Set`/`Ring` cache or `s.slot_state_cache(...)` on an `Append` cache |
 | `E061` | Training (Autodiff) | Non-differentiable / discrete-routing operator (`topk`, `dispatch_experts`, `sparse_moe`, `where_cond`, `qsa_attention`, `gated_deltanet`, `ple_layer`, `hc_*`, `cascade_gqa_attention`) used in `fn forward` (or transitively via helper/imported `.oom` ops) while `fn train` is present -> remove non-differentiable ops from training graphs or keep them for inference-only models |
+| `E062` | Blocks | Unknown `<imported_alias>` in `block`, duplicate member/block name in same scope, or stateful imported module (declaring weights/caches) called in `fn forward` without being instantiated via `block` in `fn arch` |
 | `W001` | Training (Warning) | Non-attention inference-only `cache_append`/`cache_ring`/`cache_set` used in `fn forward` while `fn train` is present (autoregressive `causal_lm` Transformers pairing `gqa_attention` + `cache_append` emit 0 warnings) |
-| `W002` | Imports (Warning) | Imported operator declaring weights/caches called inside `for <var> in ...` with no layer/prefix argument and no `{<var>}`/`{l}` placeholder in `mapping` -> pass a layer/index/prefix arg (e.g. `>> op(l)` / `>> op(b)`) or add `{<var>}` to `mapping` |
+| `W002` | Blocks (Warning) | Stateful top-level `block` called inside `for <var> in ...` with no layer/prefix argument and no `{<var>}`/`{l}` placeholder in its `block` prefix/`mapping` -> declare the `block` inside a `layer` (`>> b.<block>()`), pass a prefix arg, or add `{<var>}` to `mapping` |
 
 ### Agent Pre-Flight Troubleshooting Checklist
 1. Did you pipe tensors with `>>` (`x >> linear(a.w)`) instead of C-style calls (`linear(x, a.w)`)?
@@ -638,16 +673,11 @@ fn forward(a: Arch, x: f32[.., a.n_embd]) -> f32[.., a.n_embd] {
 }
 ```
 
-Parent model importing the block (both prefix-scoped and explicit `{l}` mapped):
+Parent model importing the block and instantiating it inside `fn arch` (with `block ... mapping` and `{l}` loop placeholder):
 ```oom
 @arch("modular_transformer")
 
-import "blocks/swiglu_ffn.oom" as my_ffn mapping {
-    "ffn_norm.weight": "layers.{l}.post_norm.weight",
-    "ffn_gate.weight": "layers.{l}.mlp.gate.weight",
-    "ffn_up.weight":   "layers.{l}.mlp.up.weight",
-    "ffn_down.weight": "layers.{l}.mlp.down.weight"
-}
+import "blocks/swiglu_ffn.oom"
 
 fn arch(cfg: Config) -> Arch {
     let n_embd  = cfg.int("n_embd", 256);
@@ -658,33 +688,42 @@ fn arch(cfg: Config) -> Arch {
     weight emb("token_embd.weight"):   f32[n_embd, n_vocab];
     weight norm("output_norm.weight"): f32[n_embd];
     weight head("output.weight"):      f32[n_embd, n_vocab] fallback(emb);
+
+    block my_ffn: swiglu_ffn mapping {
+        "ffn_norm.weight": "layers.{l}.post_norm.weight",
+        "ffn_gate.weight": "layers.{l}.mlp.gate.weight",
+        "ffn_up.weight":   "layers.{l}.mlp.up.weight",
+        "ffn_down.weight": "layers.{l}.mlp.down.weight"
+    };
 }
 
 fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
     let mut x = tokens >> embedding(a.emb);
     for l in 0..a.n_layer {
-        x = x >> my_ffn();
+        x = x >> a.my_ffn();
     }
     return x >> rmsnorm(a.norm) >> linear(a.head);
 }
 ```
 
+Or using shorthand `block swiglu_ffn;` inside `layer blk[n_layer]("blk.{l}.") { ... }` (as in `arch/qwen3.oom`) and invoking `x = x >> b.swiglu_ffn();` in `fn forward`.
+
 ---
 
 ## 11. Interactive 11-Level ML Progression Game (WebGPU Studio)
 
-`llmoo` Web Studio (`web/levels/curriculum.min.js` + `web/assets/levels/*`) embeds an **11-level beginner-friendly guided deep learning progression** (including Lv 11 Red Boss IR X-Ray) running 100% client-side on WebGPU + WASM with offline CodeMirror 6 (`web/vendor/codemirror6.min.js`), editable `editor.json` hot-reload, offline Temml MathML, Go-to-Definition, zero-upload streaming `pread`, and live `oom-lsp`:
+`llmoo` Web Studio (`web/levels/curriculum.min.js` + `web/assets/levels/*`) embeds an **11-level beginner-friendly guided deep learning progression** (including Lv 11 Comprehensive Usage Example with Custom Block Algebraic Folding & IR X-Ray) running 100% client-side on WebGPU + WASM with offline CodeMirror 6 (`web/vendor/codemirror6.min.js`), editable `editor.json` hot-reload, offline Temml MathML, Go-to-Definition, zero-upload streaming `pread`, and live `oom-lsp`:
 
 | Level | Title | Core `.oom` Concepts & Operators | Dataset / Challenge Asset |
 | :---: | :--- | :--- | :--- |
 | **Lv 1** | 线性变换与单层感知机 | `linear`, `f32[B, a.in_dim]`, `init(xavier_uniform)` | `lv1_linear_blobs.csv` (GPU train >=92% val acc) |
 | **Lv 2** | 多层感知机与非线性激活 | Multi-layer MLP, `relu`, `init(he_normal)` | `lv2_xor_rings.csv` (breaks linear ceiling >=90%) |
 | **Lv 3** | 深层归一化与 MNIST 手写数字 | `rmsnorm`, deep MLP stabilization | Real MNIST IDX subset (`>=93%` train / `>=88%` val) |
-| **Lv 4** | 残差连接、SwiGLU 与 `import` 子算子复用 | `import "arch/blocks/swiglu_ffn.oom" as ffn mapping {...}`, `swiglu`, `add` | `lv4_deep_manifolds.csv` (`>=92%` val acc) |
+| **Lv 4** | 残差连接、SwiGLU 与 `import` / `block` 复用 | `import "arch/blocks/swiglu_ffn.oom"`, `block ffn: swiglu_ffn mapping { ... };`, `a.ffn()`, `swiglu`, `add` | `lv4_deep_manifolds.csv` (`>=92%` val acc) |
 | **Lv 5** | 波形频谱识别：LayerNorm 与平滑激活 GELU | `layernorm`, `gelu`, `add` temporal signal encoder | `lv5_wave_motifs.csv` (32D waveforms, `>=92%`) |
-| **Lv 6** | 亲手训练自回归 Transformer | `embedding`, `rope_neox`, `gqa_attention`, `import "arch/blocks/swiglu_ffn.oom"` | `lv6_tiny_patterns.txt` (`loss<=1.2`, `acc>=70%`) |
+| **Lv 6** | 训练自回归 Transformer | `embedding`, `rope_neox`, `gqa_attention`, `layer` `block swiglu_ffn;`, `b.swiglu_ffn()` | `lv6_tiny_patterns.txt` (`loss<=1.2`, `acc>=70%`) |
 | **Lv 7** | Challenge: Karpathy `llama2.c` 故事大模型 | KV-cached autoregressive LLM (`arch/llama2c.oom`) | `stories260K.bin` + `tokenizer.bin` story generation |
 | **Lv 8** | Challenge: Whisper ASR 语音识别 | `conv1d`, `bidir_attention`, `cross_attention`, 80-Mel DSP | `tiny_whisper.safetensors`, `hello_sample.wav` |
 | **Lv 9** | Challenge: Codec-TTS 语音合成与变声 | Neural audio vocoder & voice conversion (`arch/codec_tts.oom`) | `tiny_codec_tts.safetensors` -> playable PCM16 WAV |
 | **Lv 10** | Challenge: Diffusion Transformer (DiT) 文生图 | Patch-based DiT (`arch/image_gen.oom`) -> 128×128 RGB PNG | `tiny_dit_art.safetensors` (`aurora`/`sunset`/`mandala`/`neon`) |
-| **Lv 11** | Red Boss: Custom Block Algebraic Folding & IR X-Ray | Pure `.oom` primitive blocks (`arch/blocks/*.oom`), infix tensor math, 6-Pass IR X-Ray | Live IR X-Ray inspector & folded execution parity |
+| **Lv 11** | Comprehensive Usage Example (综合使用样例): Custom Block Algebraic Folding & IR X-Ray | Pure `.oom` primitive blocks (`arch/blocks/*.oom`), `block ... mapping` in `fn arch`, infix tensor math, 6-Pass IR X-Ray | Live IR X-Ray inspector & folded execution parity |

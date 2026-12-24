@@ -585,30 +585,35 @@ TEST(OomDslTest, ImportSubGraphAllSyntaxFormsMappingAndFusion) {
     llmoo::oom::register_virtual_oom_file("test_proj_block.oom", kSubBlock);
     llmoo::oom::register_virtual_oom_file("hyphen-block.oom", kSubBlock);
 
-    // 1. Full syntax with explicit `as` + `mapping` (multi-instance reuse of the same .oom!),
-    //    plus omitted `mapping` (`import ... as ...`), plus omitted `as` & `mapping` (`import ...`).
+    // 1. Top-level `import` (no mapping!) + first-class `block` declarations inside `fn arch`:
+    //    named with mapping (`block stage1: proj mapping { ... };`),
+    //    named with sub_prefix (`block stage2: hyphen_proj("s2.");`),
+    //    shorthand (`block test_proj_block;`).
     const std::string kParentOom = R"oom(
         @arch("import_combo_demo")
-        import "test_proj_block.oom" as stage1 mapping {
-            "proj.weight": "s1.weight",
-            "proj.bias":   "s1.bias"
-        }
-        import "hyphen-block.oom" as stage2 mapping {
-            "proj.weight": "s2.weight",
-            "proj.bias":   "s2.bias"
-        };
+        import "test_proj_block.oom" as proj
+        import "hyphen-block.oom" as hyphen_proj;
         import "test_proj_block.oom"
 
         fn arch(cfg: Config) -> Arch {
             let d   = cfg.int("d", 8);
             let out = cfg.int("out", 4);
+            block stage1: proj mapping {
+                "proj.weight": "s1.weight",
+                "proj.bias":   "s1.bias"
+            };
+            block stage2: hyphen_proj mapping {
+                "proj.weight": "s2.weight",
+                "proj.bias":   "s2.bias"
+            };
+            block test_proj_block;
             weight head("head.weight"): f32[d, out] init(xavier_uniform);
         }
 
         fn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.out] {
-            let mut h = x >> stage1();
+            let mut h = x >> a.stage1();
             h = h >> stage2();
-            h = h >> test_proj_block();
+            h = h >> a.test_proj_block();
             return h >> linear(a.head);
         }
     )oom";
@@ -695,26 +700,27 @@ TEST(OomDslTest, ImportSubGraphAllSyntaxFormsMappingAndFusion) {
         EXPECT_GE(fused_res_norm, 3); // Cross-boundary ResidualAdd + RMSNorm fusion preserved!
     }
 
-    // 3. Verify layer-loop `{l}` mapping template expansion
+    // 3. Verify layer-loop `{l}` mapping template expansion on `block` inside `fn arch`
     {
         const std::string kLoopMapOom = R"oom(
-            import "blocks/swiglu_ffn.oom" as my_ffn mapping {
-                "ffn_norm.weight": "layers.{l}.norm.weight",
-                "ffn_gate.weight": "layers.{l}.gate.weight",
-                "ffn_up.weight":   "layers.{l}.up.weight",
-                "ffn_down.weight": "layers.{l}.down.weight"
-            }
+            import "blocks/swiglu_ffn.oom" as swiglu_ffn
             fn arch(cfg: Config) -> Arch {
                 let n_embd = cfg.int("n_embd", 16);
                 let n_ff   = cfg.int("n_ff", 32);
                 let n_layer = cfg.int("n_layer", 2);
+                block my_ffn: swiglu_ffn mapping {
+                    "ffn_norm.weight": "layers.{l}.norm.weight",
+                    "ffn_gate.weight": "layers.{l}.gate.weight",
+                    "ffn_up.weight":   "layers.{l}.up.weight",
+                    "ffn_down.weight": "layers.{l}.down.weight"
+                };
                 weight emb("emb.weight"): f32[n_embd, 16];
                 weight head("head.weight"): f32[n_embd, 16];
             }
             fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, 16] {
                 let mut x = tokens >> embedding(a.emb);
                 for l in 0..a.n_layer {
-                    x = x >> my_ffn();
+                    x = x >> a.my_ffn();
                 }
                 return x >> linear(a.head);
             }
@@ -730,6 +736,151 @@ TEST(OomDslTest, ImportSubGraphAllSyntaxFormsMappingAndFusion) {
         }
         EXPECT_TRUE(saw_l0);
         EXPECT_TRUE(saw_l1);
+    }
+
+    // 3b. Verify `E013` rejects `mapping` on top-level `import` with clean parser recovery,
+    //     `E062` rejects stateful import missing `block` / unknown alias / duplicate block name,
+    //     `E044` rejects unknown mapping source key anchored at bad key span,
+    //     and layer block 3-step resolution (`mapping` -> `sub_prefix` -> `layer_prefix`, no double prefix)
+    //     plus all operator-style calls (`b.ffn()`, `swiglu_ffn(b)`, `swiglu_ffn(l)`, `swiglu_ffn(b.ffn)`).
+    {
+        // E013: mapping on top-level import + clean recovery of fn arch & fn forward
+        const std::string bad_import_map = R"oom(
+            import "blocks/swiglu_ffn.oom" as ffn mapping {
+                "ffn_norm.weight": "blk.{l}.ffn_norm.weight"
+            }
+            fn arch(cfg: Config) -> Arch {
+                let n_embd = cfg.int("n_embd", 16);
+                let n_ff   = cfg.int("n_ff", 32);
+            }
+            fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, a.n_embd] {
+                return x;
+            }
+        )oom";
+        llmoo::oom::OomModule mod;
+        std::vector<llmoo::oom::Diagnostic> pdiags;
+        EXPECT_FALSE(llmoo::oom::parse_oom(bad_import_map, mod, pdiags));
+        ASSERT_FALSE(pdiags.empty());
+        EXPECT_EQ(pdiags[0].code, "E013");
+        EXPECT_NE(pdiags[0].message.find("Weight 'mapping' is not allowed on 'import'"), std::string::npos)
+            << pdiags[0].message;
+        EXPECT_TRUE(mod.arch_fn.present) << "Parser should recover cleanly after skipping import mapping { ... }";
+        EXPECT_TRUE(mod.forward_fn.present);
+
+        // E062: stateful import called in fn forward without `block` in fn arch
+        const std::string missing_block = R"oom(
+            import "blocks/swiglu_ffn.oom" as swiglu_ffn
+            fn arch(cfg: Config) -> Arch {
+                let n_embd = cfg.int("n_embd", 16);
+                let n_ff   = cfg.int("n_ff", 32);
+            }
+            fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, a.n_embd] {
+                return x >> swiglu_ffn();
+            }
+        )oom";
+        pdiags.clear();
+        ASSERT_TRUE(llmoo::oom::parse_oom(missing_block, mod, pdiags));
+        auto tc_missing = llmoo::oom::typecheck_oom(mod);
+        EXPECT_FALSE(tc_missing.ok);
+        bool saw_e062_missing = false;
+        for (const auto& d : tc_missing.diagnostics) {
+            if (d.code == "E062" && d.message.find("must be instantiated in 'fn arch'") != std::string::npos) {
+                saw_e062_missing = true;
+            }
+        }
+        EXPECT_TRUE(saw_e062_missing) << llmoo::oom::format_oom_diagnostics_human(missing_block, tc_missing.diagnostics);
+
+        // E062: unknown alias & duplicate name in fn arch and layer
+        const std::string bad_alias_dup = R"oom(
+            import "blocks/swiglu_ffn.oom" as swiglu_ffn
+            fn arch(cfg: Config) -> Arch {
+                let n_embd  = cfg.int("n_embd", 16);
+                let n_ff    = cfg.int("n_ff", 32);
+                let n_layer = cfg.int("n_layer", 2);
+                block nope: nonexistent_alias;
+                weight dup("dup.weight"): f32[n_embd];
+                block dup: swiglu_ffn;
+                layer blk[n_layer]("blk.{l}.") {
+                    block swiglu_ffn;
+                    block swiglu_ffn;
+                }
+            }
+            fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, a.n_embd] { return x; }
+        )oom";
+        pdiags.clear();
+        ASSERT_TRUE(llmoo::oom::parse_oom(bad_alias_dup, mod, pdiags));
+        auto tc_bad = llmoo::oom::typecheck_oom(mod);
+        EXPECT_FALSE(tc_bad.ok);
+        int e062_cnt = 0;
+        for (const auto& d : tc_bad.diagnostics) {
+            if (d.code == "E062") ++e062_cnt;
+        }
+        EXPECT_EQ(e062_cnt, 3) << llmoo::oom::format_oom_diagnostics_human(bad_alias_dup, tc_bad.diagnostics);
+
+        // E044: bad source key in `block ... mapping { "bad": "..." }` anchored at bad key span
+        const std::string bad_map_key =
+            "import \"blocks/swiglu_ffn.oom\" as swiglu_ffn\n"
+            "fn arch(cfg: Config) -> Arch {\n"
+            "    let n_embd = cfg.int(\"n_embd\", 16);\n"
+            "    let n_ff   = cfg.int(\"n_ff\", 32);\n"
+            "    block ffn: swiglu_ffn mapping {\n"
+            "        \"bad_source.weight\": \"res.norm.weight\"\n"
+            "    };\n"
+            "}\n"
+            "fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, a.n_embd] {\n"
+            "    return x >> a.ffn();\n"
+            "}\n";
+        pdiags.clear();
+        ASSERT_TRUE(llmoo::oom::parse_oom(bad_map_key, mod, pdiags));
+        auto tc_e044 = llmoo::oom::typecheck_oom(mod);
+        EXPECT_FALSE(tc_e044.ok);
+        bool saw_e044_anchored = false;
+        for (const auto& d : tc_e044.diagnostics) {
+            if (d.code == "E044" && d.span.line == 5 && d.span.col == 8) {
+                saw_e044_anchored = true;
+            }
+        }
+        EXPECT_TRUE(saw_e044_anchored) << llmoo::oom::format_oom_diagnostics_human(bad_map_key, tc_e044.diagnostics);
+
+        // Layer block 3-step key resolution (`mapping` -> `sub_prefix` -> `layer_prefix`, no double prefix)
+        // + all operator-style calls: `b.ffn()`, `swiglu_ffn(b)`, `swiglu_ffn(l)`, `swiglu_ffn(b.ffn)`!
+        const std::string layer_block_calls = R"oom(
+            import "blocks/swiglu_ffn.oom" as swiglu_ffn
+            fn arch(cfg: Config) -> Arch {
+                let n_embd  = cfg.int("n_embd", 16);
+                let n_ff    = cfg.int("n_ff", 32);
+                let n_layer = cfg.int("n_layer", 2);
+                layer blk[n_layer]("blk.{l}.") {
+                    block ffn: swiglu_ffn("mlp.") mapping {
+                        "ffn_norm.weight": "norm.weight",
+                        "ffn_down.weight": "blk.{l}.mlp.down_custom.weight"
+                    };
+                }
+            }
+            fn forward(a: Arch, x: f32[B, a.n_embd]) -> f32[B, a.n_embd] {
+                let mut h = x;
+                for l in 0..a.n_layer {
+                    let b = a.blk[l];
+                    h = h >> b.ffn();
+                    h = h >> swiglu_ffn(b);
+                    h = h >> swiglu_ffn(l);
+                    h = h >> swiglu_ffn(b.ffn);
+                }
+                return h;
+            }
+        )oom";
+        std::vector<llmoo::ParamSpec> lspecs;
+        ASSERT_TRUE(llmoo::oom::extract_oom_param_specs(layer_block_calls, {}, lspecs, &err)) << err;
+        std::set<std::string> lnames;
+        for (const auto& sp : lspecs) lnames.insert(sp.name);
+        EXPECT_TRUE(lnames.count("blk.0.mlp.norm.weight"));
+        EXPECT_TRUE(lnames.count("blk.1.mlp.norm.weight"));
+        EXPECT_TRUE(lnames.count("blk.0.mlp.ffn_gate.weight"));
+        EXPECT_TRUE(lnames.count("blk.1.mlp.ffn_gate.weight"));
+        EXPECT_TRUE(lnames.count("blk.0.mlp.down_custom.weight"));
+        EXPECT_TRUE(lnames.count("blk.1.mlp.down_custom.weight"));
+        EXPECT_FALSE(lnames.count("blk.0.blk.0.mlp.down_custom.weight")) << "Must not double-prefix layer_prefix";
+        EXPECT_FALSE(lnames.count("blk.0.mlp.blk.0.mlp.down_custom.weight")) << "Must not double-prefix sub_prefix+layer_prefix";
     }
 
     // 4. Reject invalid filename stems when `as` is omitted

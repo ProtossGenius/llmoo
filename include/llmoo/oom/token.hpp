@@ -43,6 +43,7 @@ enum class TokenKind : uint8_t {
     KwCache,
     KwLayer,
     KwPrefix,
+    KwBlock,
     KwOptional,
     KwFallback,
     KwInit,
