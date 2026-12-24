@@ -3457,6 +3457,331 @@ fn tune_local(s: ComputeSchedule, a: Arch) {
     );
     console.log('[e2e] 9i. One-click 「⚙ 编译加载」 + Zero False E056 Auto-Sync / Mutated E056 Guard + Resilient Retry / Non-Fatal Preload / HF Mirror Fallback + Stale v2 Snapshot Expiry PASS');
 
+    // =========================================================================
+    // 9j. Live Token-by-Token Streaming, Mid-Stream Stop (⏹ 停止), n_ctx=1024,
+    //     & Optional Real Gemma3 Chrome WebGPU Streaming Check
+    // =========================================================================
+    const load9jRes = await cdp.evalJs(`(async () => {
+      window.__llmooStudio.setLanguage('zh', { persist: false, updateUrl: false });
+      window.__llmooStudio.setSidebarTab('vfs');
+      window.__llmooStudio.openFile('arch/llama2c.oom');
+      await window.__llmooStudio.restoreActiveArchOriginal();
+      const compRes = await window.__llmooStudio.compileCurrent();
+      return {
+        activePath: window.__llmooStudio.getState().activePath,
+        compOk: Boolean(compRes && compRes.ok),
+        loadedModel: Boolean(compRes && compRes.loaded_model),
+        compErr: compRes && (compRes.human_error || compRes.error || compRes.load_result?.error || ''),
+        activeModel: window.__llmooStudio.getState().activeModel,
+        outText: document.getElementById('output-text')?.textContent?.slice(0, 300) || '',
+      };
+    })()`);
+    assert(
+      load9jRes.compOk &&
+        load9jRes.activeModel?.arch === 'llama2c' &&
+        load9jRes.activeModel?.modelPath === 'models/llama2c/stories260K.bin',
+      'llama2c compile+load failed before 9j live streaming test: ' + JSON.stringify(load9jRes)
+    );
+
+    // 9j-1. Live token-by-token streaming on llama2c (maxTokens=32)
+    const streamRes = await cdp.evalJs(`(async () => {
+      const promptInput = document.getElementById('prompt-input');
+      const maxTokInput = document.getElementById('prompt-max-tokens');
+      const tempInput = document.getElementById('prompt-temp');
+      const outEl = document.getElementById('output-text');
+      const btnEl = document.getElementById('btn-compute');
+      const maxAttr = maxTokInput ? maxTokInput.getAttribute('max') : '';
+
+      promptInput.value = 'Once upon a time';
+      maxTokInput.value = '32';
+      tempInput.value = '0.0';
+
+      const snapshots = [];
+      let computeDone = false;
+      let sawStoppingBtn = false;
+      let sawLiveProgress = false;
+      let lastLen = 0;
+
+      const obs = new MutationObserver(() => {
+        if (computeDone) return;
+        const txt = outEl.textContent || '';
+        if (txt.includes('Generation Stats')) return;
+        const len = txt.length;
+        if (len > lastLen) {
+          lastLen = len;
+          const bTxt = btnEl ? btnEl.textContent.trim() : '';
+          const phase = document.getElementById('activity-phase')?.textContent || '';
+          const isGen = Boolean(window.__llmooStudio.getState().isGenerating);
+          if (isGen && btnEl && !btnEl.disabled && btnEl.classList.contains('is-stopping') && bTxt.includes('停止')) {
+            sawStoppingBtn = true;
+          }
+          if (/生成中:\\s*\\d+\\s*tokens/.test(phase)) {
+            sawLiveProgress = true;
+          }
+          snapshots.push({ len, text: txt, phase, isGen });
+        }
+      });
+      obs.observe(outEl, { childList: true, characterData: true, subtree: true });
+
+      const res = await window.__llmooStudio.computeCurrent();
+      computeDone = true;
+      obs.disconnect();
+
+      const finalText = outEl.textContent || '';
+      const lastSnap = snapshots.length > 0 ? snapshots[snapshots.length - 1].text : '';
+      let monotonicPrefix = snapshots.length >= 2;
+      for (let i = 1; i < snapshots.length; i++) {
+        if (!snapshots[i].text.startsWith(snapshots[i - 1].text) || snapshots[i].len <= snapshots[i - 1].len) {
+          monotonicPrefix = false;
+          break;
+        }
+      }
+
+      return {
+        maxAttr,
+        ok: Boolean(res && res.ok),
+        aborted: Boolean(res && res.aborted),
+        completionTokens: res ? res.completion_tokens : 0,
+        fullText: res ? res.full_text : '',
+        prefillMs: res ? res.prefill_ms : 0,
+        decodeMs: res ? res.decode_ms : 0,
+        snapshotCount: snapshots.length,
+        monotonicPrefix,
+        sawStoppingBtn,
+        sawLiveProgress,
+        firstSnapStartsWithPrompt: snapshots.length > 0 && snapshots[0].text.startsWith('Once upon a time'),
+        lastSnapMatchesFullText: lastSnap === (res ? res.full_text : ''),
+        finalStartsWithStreamed: Boolean(lastSnap) && finalText.startsWith(lastSnap),
+        finalHasStatsFooter: finalText.slice(lastSnap.length).includes('Generation Stats'),
+        afterIsGenerating: Boolean(window.__llmooStudio.getState().isGenerating),
+        afterBtnStopping: Boolean(btnEl && btnEl.classList.contains('is-stopping')),
+        afterBtnDisabled: Boolean(btnEl && btnEl.disabled),
+        afterBtnText: btnEl ? btnEl.textContent.trim() : '',
+      };
+    })()`);
+    assert(
+      streamRes.maxAttr === '1024' &&
+        streamRes.ok &&
+        !streamRes.aborted &&
+        streamRes.snapshotCount >= 5 &&
+        streamRes.monotonicPrefix &&
+        streamRes.sawStoppingBtn &&
+        streamRes.sawLiveProgress &&
+        streamRes.firstSnapStartsWithPrompt &&
+        streamRes.lastSnapMatchesFullText &&
+        streamRes.finalStartsWithStreamed &&
+        streamRes.finalHasStatsFooter &&
+        !streamRes.afterIsGenerating &&
+        !streamRes.afterBtnStopping &&
+        !streamRes.afterBtnDisabled &&
+        streamRes.afterBtnText.includes('计算'),
+      'Live token-by-token streaming on llama2c failed: ' + JSON.stringify(streamRes)
+    );
+
+    if (SHOT_DIR) {
+      await cdp.evalJs(`(() => { const tc = document.getElementById('toast-container'); if (tc) tc.innerHTML = ''; })()`);
+      await sleep(60);
+      await cdp.screenshot(path.join(SHOT_DIR, 'shot_v9_live_streaming.png'));
+    }
+
+    // 9j-2. Mid-stream Stop (⏹ 停止): 128-token generation aborted immediately after >= 3 chunks
+    const stopRes = await cdp.evalJs(`(async () => {
+      const promptInput = document.getElementById('prompt-input');
+      const maxTokInput = document.getElementById('prompt-max-tokens');
+      const tempInput = document.getElementById('prompt-temp');
+      const outEl = document.getElementById('output-text');
+      const btnEl = document.getElementById('btn-compute');
+
+      const stopPrompt = 'Once upon a time in a big green forest';
+      promptInput.value = stopPrompt;
+      maxTokInput.value = '128';
+      tempInput.value = '0.0';
+
+      const growthChunks = [];
+      let computeDone = false;
+      let stopClicked = false;
+      let stopBtnSawStopLabel = false;
+      let stopBtnWasEnabled = false;
+      let stopSawIsGenerating = false;
+      let lastLen = stopPrompt.length;
+
+      const obs = new MutationObserver(() => {
+        if (computeDone) return;
+        const txt = outEl.textContent || '';
+        if (txt.includes('Generation Stats')) return;
+        if (txt.length > lastLen) {
+          lastLen = txt.length;
+          growthChunks.push(txt.length);
+          if (!stopClicked && growthChunks.length >= 3) {
+            stopClicked = true;
+            stopBtnSawStopLabel = Boolean(btnEl && btnEl.textContent.includes('停止') && btnEl.classList.contains('is-stopping'));
+            stopBtnWasEnabled = Boolean(btnEl && !btnEl.disabled);
+            stopSawIsGenerating = Boolean(window.__llmooStudio.getState().isGenerating);
+            btnEl.click();
+          }
+        }
+      });
+      obs.observe(outEl, { childList: true, characterData: true, subtree: true });
+
+      const res = await window.__llmooStudio.computeCurrent();
+      computeDone = true;
+      obs.disconnect();
+
+      const finalText = outEl.textContent || '';
+      const afterIsGenerating = Boolean(window.__llmooStudio.getState().isGenerating);
+      const afterBtnStopping = Boolean(btnEl && btnEl.classList.contains('is-stopping'));
+      const afterBtnDisabled = Boolean(btnEl && btnEl.disabled);
+      const afterBtnText = btnEl ? btnEl.textContent.trim() : '';
+
+      // Follow-up short generation proves worker + KV cache recovered cleanly after mid-stream abort
+      maxTokInput.value = '8';
+      const followUp = await window.__llmooStudio.computeCurrent();
+
+      return {
+        ok: Boolean(res && res.ok),
+        aborted: Boolean(res && res.aborted),
+        finishReason: res ? res.finish_reason : '',
+        completionTokens: res ? res.completion_tokens : 0,
+        completionLen: res && res.completion ? res.completion.length : 0,
+        stopClicked,
+        growthChunkCount: growthChunks.length,
+        stopBtnSawStopLabel,
+        stopBtnWasEnabled,
+        stopSawIsGenerating,
+        partialPreserved: Boolean(res && res.full_text && finalText.startsWith(res.full_text) && res.full_text.length > stopPrompt.length),
+        afterIsGenerating,
+        afterBtnStopping,
+        afterBtnDisabled,
+        afterBtnText,
+        followUpOk: Boolean(followUp && followUp.ok && !followUp.aborted && followUp.completion_tokens >= 1),
+      };
+    })()`);
+    assert(
+      stopRes.ok &&
+        stopRes.aborted &&
+        stopRes.stopClicked &&
+        stopRes.growthChunkCount >= 3 &&
+        stopRes.stopBtnSawStopLabel &&
+        stopRes.stopBtnWasEnabled &&
+        stopRes.stopSawIsGenerating &&
+        stopRes.completionTokens >= 3 &&
+        stopRes.completionTokens < 128 &&
+        stopRes.partialPreserved &&
+        !stopRes.afterIsGenerating &&
+        !stopRes.afterBtnStopping &&
+        !stopRes.afterBtnDisabled &&
+        stopRes.afterBtnText.includes('计算') &&
+        stopRes.followUpOk,
+      'Mid-stream Stop (⏹ 停止) failed: ' + JSON.stringify(stopRes)
+    );
+    console.log(
+      `[e2e] 9j. Live token-by-token streaming (${streamRes.snapshotCount} progressive chunks, ` +
+      `prefill=${streamRes.prefillMs.toFixed(1)}ms, decode=${streamRes.decodeMs.toFixed(1)}ms) + ` +
+      `Mid-stream Stop (stopped cleanly at ${stopRes.completionTokens}/128 tokens) + n_ctx=1024 PASS`
+    );
+
+    // 9j-3. Optional Real Gemma3 Chrome WebGPU Streaming Check
+    const GEMMA3_PATH = '/Users/suremoon/Downloads/gemma-3-1b-it-Q4_K_M.gguf';
+    if (process.env.LLMOO_TEST_GEMMA3 === '1' && fs.existsSync(GEMMA3_PATH)) {
+      console.log(`[e2e] 9j-3. Running Real Gemma3 Chrome WebGPU check (${GEMMA3_PATH})...`);
+      await cdp.send('DOM.enable');
+      await cdp.evalJs(`(() => {
+        window.__llmooStudio.openFile('arch/gemma3.oom');
+        let inp = document.getElementById('__e2e_gemma3_file');
+        if (!inp) {
+          inp = document.createElement('input');
+          inp.id = '__e2e_gemma3_file';
+          inp.type = 'file';
+          inp.style.display = 'none';
+          document.body.appendChild(inp);
+        }
+      })()`);
+      const { root } = await cdp.send('DOM.getDocument', { depth: 2 });
+      const { nodeId } = await cdp.send('DOM.querySelector', {
+        nodeId: root.nodeId,
+        selector: '#__e2e_gemma3_file',
+      });
+      assert(nodeId > 0, 'Failed to locate #__e2e_gemma3_file node');
+      await cdp.send('DOM.setFileInputFiles', { nodeId, files: [GEMMA3_PATH] });
+      await sleep(80);
+
+      const gemmaLoadRes = await cdp.evalJs(`(async () => {
+        const inp = document.getElementById('__e2e_gemma3_file');
+        const file = inp && inp.files && inp.files[0];
+        if (!file) return { ok: false, error: 'Missing attached Gemma3 File object' };
+        await window.__llmooStudio.mapLocalFile(file, 'models/gemma3/gemma3.gguf');
+        const compRes = await window.__llmooStudio.compileCurrent();
+        return {
+          ok: Boolean(compRes && compRes.ok && window.__llmooStudio.getState().activeModel?.arch === 'gemma3'),
+          activeModel: window.__llmooStudio.getState().activeModel,
+          error: compRes && compRes.error ? compRes.error : '',
+        };
+      })()`);
+      assert(gemmaLoadRes.ok, 'Failed to map/load Gemma3 GGUF in Chrome WebGPU: ' + JSON.stringify(gemmaLoadRes));
+
+      const gemmaStreamRes = await cdp.evalJs(`(async () => {
+        const promptInput = document.getElementById('prompt-input');
+        const maxTokInput = document.getElementById('prompt-max-tokens');
+        const tempInput = document.getElementById('prompt-temp');
+        const outEl = document.getElementById('output-text');
+
+        promptInput.value = '天空为什么是蓝色的';
+        maxTokInput.value = '64';
+        tempInput.value = '0.0';
+
+        const snapshots = [];
+        let computeDone = false;
+        let lastLen = 0;
+        const obs = new MutationObserver(() => {
+          if (computeDone) return;
+          const txt = outEl.textContent || '';
+          if (txt.includes('Generation Stats')) return;
+          if (txt.length > lastLen) {
+            lastLen = txt.length;
+            snapshots.push({ len: txt.length, text: txt });
+          }
+        });
+        obs.observe(outEl, { childList: true, characterData: true, subtree: true });
+
+        const res = await window.__llmooStudio.computeCurrent();
+        computeDone = true;
+        obs.disconnect();
+
+        const comp = (res && res.completion) || '';
+        const decodeTps = res && res.decode_ms > 0 ? (res.completion_tokens * 1000) / res.decode_ms : 0;
+        const hasCoherentZh = /蓝色|散射|太阳/.test(comp);
+        const hasReplacement = comp.includes('\\uFFFD');
+        const hasGibberishScript = /[\\u0400-\\u04FF\\u0600-\\u06FF\\u0900-\\u097F\\u0E00-\\u0E7F\\uAC00-\\uD7AF]/.test(comp);
+
+        return {
+          ok: Boolean(res && res.ok),
+          snapshotCount: snapshots.length,
+          promptTokens: res ? res.prompt_tokens : 0,
+          completionTokens: res ? res.completion_tokens : 0,
+          prefillMs: res ? res.prefill_ms : 0,
+          decodeMs: res ? res.decode_ms : 0,
+          decodeTps,
+          hasCoherentZh,
+          hasReplacement,
+          hasGibberishScript,
+          completionPreview: comp.slice(0, 160),
+        };
+      })()`);
+      console.log(
+        `[e2e] 9j-3. Real Gemma3 Chrome WebGPU: snapshots=${gemmaStreamRes.snapshotCount}, ` +
+        `prefill_ms=${gemmaStreamRes.prefillMs.toFixed(1)}ms, decode_ms=${gemmaStreamRes.decodeMs.toFixed(1)}ms, ` +
+        `decode=${gemmaStreamRes.decodeTps.toFixed(2)} tok/s, output="${gemmaStreamRes.completionPreview.replace(/\n/g, '\\n')}"`
+      );
+      assert(
+        gemmaStreamRes.ok &&
+          gemmaStreamRes.snapshotCount >= 5 &&
+          gemmaStreamRes.hasCoherentZh &&
+          !gemmaStreamRes.hasReplacement &&
+          !gemmaStreamRes.hasGibberishScript,
+        'Real Gemma3 Chrome WebGPU check failed: ' + JSON.stringify(gemmaStreamRes)
+      );
+    }
+
     assert(externalRequests.length === 0, 'Forbidden external network requests detected: ' + JSON.stringify(externalRequests));
     assert(pageErrors.length === 0, 'Uncaught page errors: ' + JSON.stringify(pageErrors));
     assert(consoleErrors.length === 0, 'Console errors: ' + JSON.stringify(consoleErrors));

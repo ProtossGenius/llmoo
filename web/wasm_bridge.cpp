@@ -14,12 +14,18 @@
 #include <emscripten/emscripten.h>
 EM_JS(int, llmoo_js_pread_local, (const char* vpath_ptr, double offset, uint32_t dst_ptr, uint32_t nbytes), {
     if (typeof self === 'undefined' || typeof self.__llmooPreadLocal !== 'function') return -1;
-    var vpath = UTF8ToString(vpath_ptr);
-    return self.__llmooPreadLocal(vpath, offset, dst_ptr, nbytes);
+    var vpath = UTF8ToString(vpath_ptr >>> 0);
+    return self.__llmooPreadLocal(vpath, offset, dst_ptr >>> 0, nbytes >>> 0);
+});
+EM_JS(int, llmoo_js_emit_stream_token, (const char* delta_ptr, int32_t token_id, int32_t completion_tokens, double decode_ms), {
+    if (typeof self === 'undefined' || typeof self.__llmooOnStreamToken !== 'function') return 1;
+    var delta = UTF8ToString(delta_ptr >>> 0);
+    return self.__llmooOnStreamToken(delta, token_id | 0, completion_tokens | 0, Number(decode_ms)) ? 1 : 0;
 });
 #else
 #define EMSCRIPTEN_KEEPALIVE
 static int llmoo_js_pread_local(const char*, double, uint32_t, uint32_t) { return -1; }
+static int llmoo_js_emit_stream_token(const char*, int32_t, int32_t, double) { return 1; }
 #endif
 
 #include <nlohmann/json.hpp>
@@ -183,6 +189,30 @@ void remove_lsp_virtual_path(const std::string& norm) {
         g_vfs_text.erase(rel);
         g_lsp.remove_virtual_file(rel);
     }
+}
+
+const std::vector<uint8_t>* vfs_find_bytes_ptr(const std::string& raw_path,
+                                               const std::string& base_dir,
+                                               std::string*       out_key = nullptr) {
+    const std::string n = norm_vpath(raw_path);
+    std::vector<std::string> cands;
+    cands.push_back(n);
+    if (!base_dir.empty()) {
+        std::filesystem::path joined = (std::filesystem::path(base_dir) / n).lexically_normal();
+        cands.push_back(norm_vpath(joined.string()));
+    }
+    if (n.rfind("data/", 0) != 0) cands.push_back("data/" + n);
+    if (n.rfind("models/", 0) != 0) cands.push_back("models/" + n);
+    if (n.rfind("arch/", 0) != 0) cands.push_back("arch/" + n);
+
+    for (const auto& c : cands) {
+        auto it = g_vfs_bytes.find(c);
+        if (it != g_vfs_bytes.end()) {
+            if (out_key) *out_key = it->first;
+            return &it->second;
+        }
+    }
+    return nullptr;
 }
 
 bool vfs_read_bytes_any(const std::string& raw_path,
@@ -1883,10 +1913,38 @@ const char* llmoo_load_model_from_vfs(const char* model_path,
     }
 
     const std::string m_norm = norm_vpath(model_path ? model_path : "");
-    std::vector<uint8_t> model_bytes;
     bool loaded_via_local_pread = false;
     std::string mapped_vpath;
     uint64_t mapped_size = 0;
+
+#ifdef LLMOO_HAS_PREAD_INIT
+    const std::vector<uint8_t>* vfs_model_ptr = nullptr;
+    std::string vfs_model_key;
+
+    if (find_mapped_local_file(m_norm, "", mapped_vpath, mapped_size)) {
+        llmoo::io::ParsedModel hdr_meta;
+        std::string hdr_err;
+        if (!inspect_mapped_local_metadata(mapped_vpath, mapped_size, hdr_meta, &hdr_err)) {
+            return ret_json({{"ok", false}, {"error", "Mapped local model header check failed: " + hdr_err}});
+        }
+        constexpr uint64_t kMaxLocalLoadBytes = 4096ULL * 1024ULL * 1024ULL;
+        if (mapped_size > kMaxLocalLoadBytes) {
+            return ret_json({
+                {"ok", false},
+                {"error", "Mapped local model '" + mapped_vpath + "' is " +
+                          std::to_string(mapped_size / (1024ULL * 1024ULL)) +
+                          " MiB (header inspected cleanly for @use via zero-copy pread, but exceeds browser 4 GiB streaming pread limit)."},
+            });
+        }
+        loaded_via_local_pread = true;
+    } else {
+        vfs_model_ptr = vfs_find_bytes_ptr(m_norm, "", &vfs_model_key);
+        if (!vfs_model_ptr || vfs_model_ptr->empty()) {
+            return ret_json({{"ok", false}, {"error", "Model file not found in VFS: " + m_norm}});
+        }
+    }
+#else
+    std::vector<uint8_t> model_bytes;
 
     if (find_mapped_local_file(m_norm, "", mapped_vpath, mapped_size)) {
         llmoo::io::ParsedModel hdr_meta;
@@ -1911,6 +1969,7 @@ const char* llmoo_load_model_from_vfs(const char* model_path,
     } else if (!vfs_read_bytes_any(m_norm, "", model_bytes) || model_bytes.empty()) {
         return ret_json({{"ok", false}, {"error", "Model file not found in VFS: " + m_norm}});
     }
+#endif
 
     std::vector<uint8_t> tok_bytes;
     std::string t_norm = norm_vpath(tok_path ? tok_path : "");
@@ -1953,11 +2012,24 @@ const char* llmoo_load_model_from_vfs(const char* model_path,
         auto fallback_reader       = make_vfs_model_header_reader(base_dir);
         llmoo::oom::ModelHeaderReadFn target_reader =
             [&](const std::string& resolved_path, llmoo::io::ParsedModel& out_meta, std::string* rerr) -> bool {
+#ifdef LLMOO_HAS_PREAD_INIT
+                if (loaded_via_local_pread) {
+                    if (inspect_mapped_local_metadata(mapped_vpath, mapped_size, out_meta, rerr)) {
+                        return true;
+                    }
+                } else if (vfs_model_ptr && !vfs_model_ptr->empty()) {
+                    if (llmoo::io::inspect_model_metadata_memory(
+                            vfs_model_ptr->data(), vfs_model_ptr->size(), out_meta, rerr, m_norm)) {
+                        return true;
+                    }
+                }
+#else
                 if (!model_bytes.empty() &&
                     llmoo::io::inspect_model_metadata_memory(
                         model_bytes.data(), model_bytes.size(), out_meta, rerr, m_norm)) {
                     return true;
                 }
+#endif
                 return fallback_reader ? fallback_reader(resolved_path, out_meta, rerr) : false;
             };
         auto sync = run_oom_use_sync(oom_src, /*apply_conflict=*/true, base_dir, target_reader);
@@ -1972,9 +2044,48 @@ const char* llmoo_load_model_from_vfs(const char* model_path,
         }
     }
 
-    const int ctx = (max_ctx > 0) ? max_ctx : 256;
+    const int ctx = (max_ctx > 0) ? max_ctx : 1024;
     llmoo::oom::ScopedVirtualOomOverlay overlay(&g_vfs_text);
 
+#ifdef LLMOO_HAS_PREAD_INIT
+    bool ok = false;
+    if (loaded_via_local_pread) {
+        llmoo::io::PreadFn local_pread = [mapped_vpath, mapped_size](size_t offset, uint8_t* dst, size_t nbytes) -> bool {
+            return local_pread_slice(mapped_vpath, mapped_size, static_cast<uint64_t>(offset), dst, nbytes);
+        };
+        const size_t total_sz = static_cast<size_t>(std::min<uint64_t>(mapped_size, std::numeric_limits<size_t>::max()));
+        ok = g_model->init_from_pread(
+            local_pread,
+            total_sz,
+            oom_src,
+            ctx,
+            tok_bytes.empty() ? nullptr : tok_bytes.data(),
+            tok_bytes.size(),
+            m_norm);
+    } else {
+        auto vfs_it = g_vfs_bytes.find(vfs_model_key);
+        if (vfs_it == g_vfs_bytes.end() || vfs_it->second.empty()) {
+            return ret_json({{"ok", false}, {"error", "Model file not found in VFS: " + m_norm}});
+        }
+        const uint8_t* raw_ptr = vfs_it->second.data();
+        const size_t   raw_sz  = vfs_it->second.size();
+        llmoo::io::PreadFn mem_pread = [raw_ptr, raw_sz](size_t offset, uint8_t* dst, size_t nbytes) -> bool {
+            if (nbytes == 0) return true;
+            if (!dst || offset > raw_sz || nbytes > raw_sz - offset) return false;
+            std::memcpy(dst, raw_ptr + offset, nbytes);
+            return true;
+        };
+        ok = g_model->init_from_pread(
+            mem_pread,
+            raw_sz,
+            oom_src,
+            ctx,
+            tok_bytes.empty() ? nullptr : tok_bytes.data(),
+            tok_bytes.size(),
+            m_norm);
+    }
+    const char* init_api_name = "Model::init_from_pread";
+#else
     const bool ok = g_model->init_from_memory(
         model_bytes.data(),
         model_bytes.size(),
@@ -1983,10 +2094,12 @@ const char* llmoo_load_model_from_vfs(const char* model_path,
         tok_bytes.empty() ? nullptr : tok_bytes.data(),
         tok_bytes.size(),
         m_norm);
+    const char* init_api_name = "Model::init_from_memory";
+#endif
 
     if (!ok) {
         const std::string base_err =
-            "Model::init_from_memory failed on " + active_backend_label() + " backend for '" + m_norm + "'";
+            std::string(init_api_name) + " failed on " + active_backend_label() + " backend for '" + m_norm + "'";
         return ret_json({
             {"ok", false},
             {"backend_kind", g_backend_kind},
@@ -2636,19 +2749,37 @@ const char* llmoo_compute_text(const char* prompt, int max_tokens, float tempera
 
     const std::string p_str = prompt ? std::string(prompt) : std::string();
     llmoo::GenerateOptions opts;
-    opts.max_new_tokens = std::max(1, std::min(max_tokens > 0 ? max_tokens : 64, 512));
+    opts.max_new_tokens = std::max(1, std::min(max_tokens > 0 ? max_tokens : 64, 1024));
     opts.temperature    = std::max(0.0f, temperature);
     opts.top_p          = 0.9f;
     opts.seed           = 42;
 
     std::string completion;
     std::vector<int32_t> out_ids;
+    int32_t stream_count = 0;
+    bool has_first_tok = false;
+    bool was_aborted = false;
+    std::chrono::steady_clock::time_point first_tok_t{};
+
     const auto stats = g_model->generate_stream(
         llmoo::String(p_str),
         opts,
         [&](const std::string& delta, int32_t tid) -> bool {
             completion += delta;
             if (tid >= 0) out_ids.push_back(tid);
+            if (!delta.empty()) {
+                const auto now = std::chrono::steady_clock::now();
+                if (!has_first_tok) {
+                    first_tok_t   = now;
+                    has_first_tok = true;
+                }
+                ++stream_count;
+                const double elapsed_ms = std::chrono::duration<double, std::milli>(now - first_tok_t).count();
+                if (llmoo_js_emit_stream_token(delta.c_str(), tid, stream_count, elapsed_ms) == 0) {
+                    was_aborted = true;
+                    return false;
+                }
+            }
             return true;
         });
 
@@ -2662,7 +2793,8 @@ const char* llmoo_compute_text(const char* prompt, int max_tokens, float tempera
         {"completion_tokens", stats.completion_tokens},
         {"prefill_ms",        stats.prefill_ms},
         {"decode_ms",         stats.decode_ms},
-        {"finish_reason",     stats.finish_reason},
+        {"finish_reason",     was_aborted ? std::string("aborted") : stats.finish_reason},
+        {"aborted",           was_aborted},
     });
 }
 
@@ -2687,8 +2819,8 @@ const char* llmoo_compute_tokens(const int32_t* tokens, int n_tokens, int max_to
         return ret_json({{"ok", false}, {"error", format_backend_error(active_backend_label() + " forward_tokens failed")}});
     }
 
-    const int n_gen = std::max(1, std::min(max_tokens > 0 ? max_tokens : 16, 256));
-    const int n_ctx = g_model->config().get_int("n_ctx", 256);
+    const int n_gen = std::max(1, std::min(max_tokens > 0 ? max_tokens : 16, 1024));
+    const int n_ctx = g_model->config().get_int("n_ctx", 1024);
     std::mt19937_64 rng(42);
 
     auto pick_next = [&](const std::vector<float>& lg) -> int32_t {
@@ -2716,13 +2848,31 @@ const char* llmoo_compute_tokens(const int32_t* tokens, int n_tokens, int max_to
     std::string decoded;
     int32_t next_id = pick_next(logits);
     int n_past = n_tokens;
+    int32_t stream_count = 0;
+    bool has_first_tok = false;
+    bool was_aborted = false;
+    std::chrono::steady_clock::time_point first_tok_t{};
 
     for (int step = 0; step < n_gen; ++step) {
         if (g_model->is_stop_token(next_id)) break;
         gen_toks.push_back(next_id);
         if (!g_model->tokenizer().empty()) {
             llmoo::String piece = g_model->decode_token(next_id);
-            decoded.append(piece.c_str(), piece.size());
+            const std::string piece_str(piece.c_str(), piece.size());
+            decoded.append(piece_str);
+            if (n_gen > 1 && !piece_str.empty()) {
+                const auto now = std::chrono::steady_clock::now();
+                if (!has_first_tok) {
+                    first_tok_t   = now;
+                    has_first_tok = true;
+                }
+                ++stream_count;
+                const double decode_ms = std::chrono::duration<double, std::milli>(now - first_tok_t).count();
+                if (llmoo_js_emit_stream_token(piece_str.c_str(), next_id, stream_count, decode_ms) == 0) {
+                    was_aborted = true;
+                    break;
+                }
+            }
         }
         if (step + 1 >= n_gen || n_past >= n_ctx) break;
         std::vector<int32_t> cur = {next_id};
@@ -2753,6 +2903,7 @@ const char* llmoo_compute_tokens(const int32_t* tokens, int n_tokens, int max_to
         {"decoded_text",     decoded},
         {"top_logits",       j_top},
         {"elapsed_ms",       elapsed_ms},
+        {"aborted",          was_aborted},
     });
 }
 

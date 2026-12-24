@@ -176,7 +176,7 @@ echo "[build_web] Linking WebGPU WASM module -> web/dist/llmoo_web.min.js + llmo
     -sSTACK_SIZE=4194304 \
     -sALLOW_MEMORY_GROWTH=1 \
     -sINITIAL_MEMORY=67108864 \
-    -sMAXIMUM_MEMORY=2147483648 \
+    -sMAXIMUM_MEMORY=4294967296 \
     -sMODULARIZE=1 \
     -sEXPORT_NAME=createLlmooWasm \
     -sENVIRONMENT=web,worker \
