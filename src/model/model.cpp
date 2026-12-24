@@ -211,6 +211,14 @@ bool load_path_into_backend(Backend&        backend,
         return true;
     }
 
+    bool tried_direct = false;
+    if (std::filesystem::exists(path, ec)) {
+        tried_direct = true;
+        if (backend.load_gguf(path, max_ctx, out_cfg, out_vocab, out_weight_shapes)) {
+            return true;
+        }
+    }
+
     io::ParsedModel parsed;
     std::string io_err;
     if (!io::load_model_file(path, max_ctx, parsed, &io_err)) {
@@ -222,7 +230,7 @@ bool load_path_into_backend(Backend&        backend,
     if (backend.load_parsed_model(parsed, out_cfg, out_vocab, out_weight_shapes)) {
         return true;
     }
-    if (parsed.format == io::ModelFileFormat::GGUF) {
+    if (!tried_direct && parsed.format == io::ModelFileFormat::GGUF) {
         if (backend.load_gguf(path, max_ctx, out_cfg, out_vocab, out_weight_shapes)) {
             return true;
         }
