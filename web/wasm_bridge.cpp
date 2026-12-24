@@ -686,6 +686,7 @@ BridgeUseSyncResult run_oom_use_sync(const std::string&                   src,
     BridgeUseSyncResult out;
     out.new_source = src;
 #ifdef LLMOO_HAS_USE_SYNC_API
+    llmoo::oom::ScopedVirtualOomOverlay overlay(&g_vfs_text);
     auto res = llmoo::oom::sync_oom_use_directive(src, apply_conflict, base_dir, reader);
     using S = llmoo::oom::OomUseSyncStatus;
     switch (res.status) {
