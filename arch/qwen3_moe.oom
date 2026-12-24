@@ -1,0 +1,95 @@
+#!/usr/bin/env llmoo
+
+@arch("qwen3_moe")
+
+@use("models/qwen3_moe/qwen3_moe.gguf")
+fn arch(cfg: Config) -> Arch {
+    // The following code is generated from @use; please do not modify.
+    let n_embd         = cfg.int("n_embd", 2048);
+    let n_layer        = cfg.int("n_layer", 48);
+    let n_head         = cfg.int("n_head", 32);
+    let n_head_kv      = cfg.int("n_head_kv", 4);
+    let head_dim       = cfg.int("head_dim", 128);
+    let q_dim          = n_head * head_dim;
+    let kv_dim         = n_head_kv * head_dim;
+    let n_ff           = cfg.int("n_ff", 768);
+    let n_experts      = cfg.int("n_experts", 128);
+    let n_experts_used = cfg.int("n_experts_used", 8);
+    let n_vocab        = cfg.int("n_vocab", 151936);
+
+    weight token_embd("token_embd.weight"):   f32[n_embd, n_vocab];
+    weight output_norm("output_norm.weight"): f32[n_embd];
+    weight output("output.weight"):           f32[n_embd, n_vocab] fallback(token_embd);
+
+    cache k_cache: Append<f16>[0, kv_dim];
+    cache v_cache: Append<f16>[0, kv_dim];
+
+    layer blk[n_layer]("blk.{l}.") {
+        weight attn_norm("attn_norm.weight"):           f32[n_embd];
+        weight attn_q("attn_q.weight"):                 f32[n_embd, q_dim];
+        weight attn_k("attn_k.weight"):                 f32[n_embd, kv_dim];
+        weight attn_v("attn_v.weight"):                 f32[n_embd, kv_dim];
+        weight attn_q_norm("attn_q_norm.weight"):       f32[head_dim]                 optional;
+        weight attn_k_norm("attn_k_norm.weight"):       f32[head_dim]                 optional;
+        weight attn_output("attn_output.weight"):       f32[q_dim, n_embd];
+        weight ffn_norm("ffn_norm.weight"):             f32[n_embd];
+        weight ffn_gate_inp("ffn_gate_inp.weight"):     f32[n_embd, n_experts];
+        weight ffn_gate_exps("ffn_gate_exps.weight"):   f32[n_experts, n_embd, n_ff];
+        weight ffn_up_exps("ffn_up_exps.weight"):       f32[n_experts, n_embd, n_ff];
+        weight ffn_down_exps("ffn_down_exps.weight"):   f32[n_experts, n_ff, n_embd];
+    }
+}
+
+fn moe_ffn(a: Arch, b: Layer<blk>, x: f32[.., a.n_embd]) -> f32[.., a.n_embd] {
+    let fh = x >> rmsnorm(b.ffn_norm);
+    let scores = fh >> linear(b.ffn_gate_inp) >> softmax(-1);
+    let (probs, idx) = scores >> topk(k=a.n_experts_used, normalize=true, scale=1.0);
+    return fh >> dispatch_experts(idx, probs, b.ffn_gate_exps, b.ffn_up_exps, b.ffn_down_exps, act="swiglu")
+              >> add(x);
+}
+
+@optimize(moe_ffn)
+fn tune_moe(s: MoeSchedule, a: Arch) {
+    s.strategy("dropless_grouped_gemm");
+    s.tile_align(block_m=64);
+    s.fuse_router_topk(true);
+    s.fuse_gate_up_act(true);
+    s.combine_epilogue("weighted_reduce");
+}
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
+    let mut x = tokens >> embedding(a.token_embd);
+
+    for l in 0..a.n_layer {
+        let b = a.blk[l];
+        let h = x >> rmsnorm(b.attn_norm);
+
+        let q_proj = h >> linear(b.attn_q);
+        let k_proj = h >> linear(b.attn_k);
+        let v_proj = h >> linear(b.attn_v);
+
+        let q_normed = exists(b.attn_q_norm) ? (q_proj >> rmsnorm(b.attn_q_norm, head_dim=a.head_dim)) : q_proj;
+        let k_normed = exists(b.attn_k_norm) ? (k_proj >> rmsnorm(b.attn_k_norm, head_dim=a.head_dim)) : k_proj;
+
+        let q = q_normed >> rope_neox(n_head=a.n_head, head_dim=a.head_dim);
+        let k = k_normed >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim) >> cache_append(a.k_cache);
+        let v = v_proj >> cache_append(a.v_cache);
+
+        x = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim)
+              >> linear(b.attn_output)
+              >> add(x);
+
+        x = x >> moe_ffn(a, b);
+    }
+
+    return x >> rmsnorm(a.output_norm) >> linear(a.output);
+}
+
+@optimize(forward)
+fn tune_local(s: ComputeSchedule, a: Arch) {
+    s.kv_precision("f16");
+    s.prefill_last_token_only(true);
+    s.fuse_projections(true);
+    s.fuse_epilogues(true);
+    s.flash_attention(true, block_k=64);
+}

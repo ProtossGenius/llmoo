@@ -91,7 +91,7 @@ std::string describe_token(const Token& tok) {
 
 bool is_scalar_or_spec_type_name(const std::string& s) {
     return s == "DatasetSpec" || s == "OptimizerSpec" || s == "CheckpointSpec" || s == "TrainSpec" ||
-           s == "MoeSchedule" || s == "ServingSchedule" ||
+           s == "MoeSchedule" || s == "ServingSchedule" || s == "ComputeSchedule" ||
            s == "int" || s == "float" || s == "bool" || s == "string" || s == "Config" || s == "Arch";
 }
 
@@ -173,10 +173,13 @@ public:
             }
         }
 
-        // Strict @use("...") placement validation (E055):
+        // Strict @use(...) placement validation (E055):
         // ONLY permitted directly above `fn arch`, or at top-level right before `fn forward`/`fn train`/helper/EOF
         // when `fn arch` hasn't been written yet (no `import` or `@arch` allowed after `@use`).
         if (mod.has_use_directive) {
+            const std::string use_repr = mod.use_from_forward
+                                             ? "@use(forward)"
+                                             : ("@use(\"" + mod.use_model_path + "\")");
             if (mod.use_inside_arch) {
                 mod.use_valid_placement = false;
                 mod.use_placement_error =
@@ -185,7 +188,7 @@ public:
                       mod.use_placement_error,
                       "E055",
                       "invalid @use placement inside fn arch",
-                      "move `@use(\"" + mod.use_model_path + "\")` to the line directly above `fn arch(cfg: Config) -> Arch {`");
+                      "move `" + use_repr + "` to the line directly above `fn arch(cfg: Config) -> Arch {`");
             } else if (mod.arch_fn.present) {
                 if (use_item_idx < 0 || use_item_idx + 1 != arch_fn_item_idx) {
                     mod.use_valid_placement = false;
@@ -195,7 +198,7 @@ public:
                           mod.use_placement_error,
                           "E055",
                           "@use must be immediately above fn arch",
-                          "move `@use(\"" + mod.use_model_path + "\")` to the line directly above `fn arch(cfg: Config) -> Arch {`");
+                          "move `" + use_repr + "` to the line directly above `fn arch(cfg: Config) -> Arch {`");
                 }
             } else {
                 const bool after_fn = (first_other_fn_idx >= 0 && first_other_fn_idx < use_item_idx);
@@ -211,7 +214,7 @@ public:
                           mod.use_placement_error,
                           "E055",
                           "invalid @use placement",
-                          "place `@use(\"" + mod.use_model_path + "\")` after `@arch(...)` and `import` declarations, directly above `fn arch` or `fn forward`");
+                          "place `" + use_repr + "` after `@arch(...)` and `import` declarations, directly above `fn arch` or `fn forward`");
                 }
             }
         }
@@ -221,11 +224,20 @@ public:
 private:
     void parse_use_attr_args(OomModule& mod, const SourceSpan& start, bool inside_arch) {
         expect(TokenKind::LParen, "Expected '(' after '@use'", "E010",
-               "example: @use(\"models/qwen2.5-0.5b-instruct-q8_0.gguf\")");
-        Token path_tok = expect(TokenKind::StringLit, "Expected model path string inside @use(...)", "E010",
-                                "pass a quoted model file path, e.g. @use(\"models/model.gguf\")");
+               "example: @use(\"models/qwen2.5-0.5b-instruct-q8_0.gguf\") or @use(forward)");
+        bool  is_forward = false;
+        Token path_tok;
+        if (check(TokenKind::Ident) && peek().text == "forward") {
+            path_tok   = advance();
+            is_forward = true;
+        } else {
+            path_tok = expect(TokenKind::StringLit,
+                              "Expected model path string or 'forward' inside @use(...)",
+                              "E010",
+                              "pass a quoted model file path (e.g. @use(\"models/model.gguf\")) or @use(forward)");
+        }
         Token rp = expect(TokenKind::RParen, "Expected ')' to close @use(...)", "E010",
-                          "add closing ')' after the model path string");
+                          "add closing ')' after the @use argument");
         SourceSpan end = (rp.kind == TokenKind::RParen) ? rp.span : path_tok.span;
         if (check(TokenKind::Semi)) {
             end = advance().span;
@@ -235,12 +247,13 @@ private:
                   "Duplicate '@use(...)' directive (only one '@use' directive is supported per .oom file)",
                   "E012",
                   "duplicate @use directive",
-                  "keep a single '@use(\"...\")' directive to synthesize 'fn arch'");
+                  "keep a single '@use(\"...\")' or '@use(forward)' directive to synthesize 'fn arch'");
             return;
         }
         mod.has_use_directive = true;
+        mod.use_from_forward  = is_forward;
         mod.use_inside_arch   = inside_arch;
-        mod.use_model_path    = path_tok.text;
+        mod.use_model_path    = is_forward ? "forward" : path_tok.text;
         mod.use_attr_span     = merge_span(start, end);
         mod.use_path_span     = path_tok.span;
     }
@@ -281,6 +294,7 @@ private:
         expect(TokenKind::LParen, "Expected '(' after schedule function name", "E016");
         bool saw_moe_sched     = false;
         bool saw_serving_sched = false;
+        bool saw_compute_sched = false;
         if (!check(TokenKind::RParen)) {
             do {
                 if (check(TokenKind::RParen)) break;
@@ -289,11 +303,11 @@ private:
                 op.name      = pn.text;
                 op.name_span = pn.span;
                 expect(TokenKind::Colon,
-                       "Expected ':' and schedule type ('MoeSchedule', 'ServingSchedule', or 'Arch') on parameter '" + pn.text + "'",
+                       "Expected ':' and schedule type ('MoeSchedule', 'ComputeSchedule', 'ServingSchedule', or 'Arch') on parameter '" + pn.text + "'",
                        "E016",
-                       "example: fn opt_serving(s: ServingSchedule, a: Arch) { ... }");
+                       "example: fn tune_local(s: ComputeSchedule, a: Arch) { ... }");
                 Token ty = expect(TokenKind::Ident,
-                                  "Expected parameter type 'MoeSchedule', 'ServingSchedule', or 'Arch'", "E016");
+                                  "Expected parameter type 'MoeSchedule', 'ComputeSchedule', 'ServingSchedule', or 'Arch'", "E016");
                 op.type_name = ty.text;
                 op.type_span = ty.span;
                 if (ty.text == "MoeSchedule") {
@@ -302,6 +316,9 @@ private:
                 } else if (ty.text == "ServingSchedule") {
                     op.kind           = OptimizeParam::Kind::ServingSchedule;
                     saw_serving_sched = true;
+                } else if (ty.text == "ComputeSchedule") {
+                    op.kind           = OptimizeParam::Kind::ComputeSchedule;
+                    saw_compute_sched = true;
                 } else if (ty.text == "Arch") {
                     op.kind = OptimizeParam::Kind::Arch;
                 } else {
@@ -313,12 +330,14 @@ private:
         }
         expect(TokenKind::RParen, "Expected ')' after '@optimize' function parameters", "E016");
 
-        if (saw_serving_sched) {
+        if (saw_compute_sched) {
+            opt.schedule_kind = ScheduleKind::Compute;
+        } else if (saw_serving_sched) {
             opt.schedule_kind = ScheduleKind::Serving;
         } else if (saw_moe_sched) {
             opt.schedule_kind = ScheduleKind::Moe;
         } else {
-            opt.schedule_kind = (opt.target_fn == "forward") ? ScheduleKind::Serving : ScheduleKind::Moe;
+            opt.schedule_kind = (opt.target_fn == "forward") ? ScheduleKind::Compute : ScheduleKind::Moe;
         }
 
         expect(TokenKind::LBrace, "Expected '{' to start '@optimize' function body", "E010");

@@ -1131,4 +1131,147 @@ fn opt_serving(s: ServingSchedule, a: Arch) {
     }
 }
 
+TEST(OptimizeMoeAndPagedTest, ComputeScheduleEndToEndAndSafeServingScheduleMethods) {
+    const std::string base_body = R"oom(
+fn arch(cfg: Config) -> Arch {
+    let n_vocab  = cfg.int("n_vocab", 32);
+    let n_embd   = cfg.int("n_embd", 32);
+    let n_head   = cfg.int("n_head", 4);
+    let n_kv     = cfg.int("n_kv", 2);
+    let head_dim = cfg.int("head_dim", 8);
+    let kv_dim   = n_kv * head_dim;
+    let n_ff     = cfg.int("n_ff", 48);
+    let n_ctx    = cfg.int("n_ctx", 32);
+
+    weight emb("token_embd.weight"):      f32[n_embd, n_vocab] init(normal);
+    weight norm0("blk.0.norm.weight"):    f32[n_embd]          init(ones);
+    weight wq0("blk.0.wq.weight"):        f32[n_embd, n_embd]  init(xavier_uniform);
+    weight wk0("blk.0.wk.weight"):        f32[n_embd, kv_dim]  init(xavier_uniform);
+    weight wv0("blk.0.wv.weight"):        f32[n_embd, kv_dim]  init(xavier_uniform);
+    weight wo0("blk.0.wo.weight"):        f32[n_embd, n_embd]  init(xavier_uniform);
+    weight fn0("blk.0.fnorm.weight"):     f32[n_embd]          init(ones);
+    weight fg0("blk.0.fgate.weight"):     f32[n_embd, n_ff]    init(he_normal);
+    weight fu0("blk.0.fup.weight"):       f32[n_embd, n_ff]    init(he_normal);
+    weight fd0("blk.0.fdown.weight"):     f32[n_ff, n_embd]    init(xavier_uniform);
+    weight out_n("output_norm.weight"):   f32[n_embd]          init(ones);
+    weight lm_head("output.weight"):      f32[n_embd, n_vocab] init(xavier_uniform);
+
+    cache k_cache: Append<f16>[n_ctx, kv_dim];
+    cache v_cache: Append<f16>[n_ctx, kv_dim];
+}
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
+    let mut x = tokens >> embedding(a.emb);
+    let h = x >> rmsnorm(a.norm0);
+    let q = h >> linear(a.wq0) >> rope_neox(n_head=a.n_head, head_dim=a.head_dim);
+    let k = h >> linear(a.wk0) >> rope_neox(n_head=a.n_kv, head_dim=a.head_dim) >> cache_append(a.k_cache);
+    let v = h >> linear(a.wv0) >> cache_append(a.v_cache);
+    x = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_kv, head_dim=a.head_dim)
+          >> linear(a.wo0)
+          >> add(x);
+    let fh = x >> rmsnorm(a.fn0);
+    let gate = fh >> linear(a.fg0);
+    let up   = fh >> linear(a.fu0);
+    x = up >> swiglu(gate) >> linear(a.fd0) >> add(x);
+    return x >> rmsnorm(a.out_n) >> linear(a.lm_head);
+}
+)oom";
+
+    const std::string compute_sched_src = base_body + R"oom(
+@optimize(forward)
+fn tune_local(s: ComputeSchedule, a: Arch) {
+    s.kv_precision("f32");
+    s.prefill_last_token_only(false);
+    s.fuse_projections(false);
+    s.fuse_epilogues(false);
+    s.flash_attention(true, block_k=96);
+}
+)oom";
+
+    const std::string safe_serving_src = base_body + R"oom(
+@optimize(forward)
+fn tune_safe_srv(s: ServingSchedule, a: Arch) {
+    s.kv_precision("bf16");
+    s.prefill_last_token_only(true);
+    s.fuse_projections(true);
+    s.fuse_epilogues(true);
+    s.flash_attention(true, block_k=64);
+}
+)oom";
+
+    ModelConfig cfg;
+    cfg.arch = "compute_sched_test";
+    cfg.set("n_vocab", 32); cfg.set("n_embd", 32); cfg.set("n_head", 4);
+    cfg.set("n_kv", 2); cfg.set("head_dim", 8); cfg.set("n_ff", 48); cfg.set("n_ctx", 32);
+
+    std::vector<ParamSpec> params;
+    std::string err;
+    ASSERT_TRUE(oom::extract_oom_param_specs(base_body, cfg, params, &err)) << err;
+
+    auto backend = create_backend();
+    ASSERT_NE(backend, nullptr);
+    TensorShapeMap shapes;
+    ASSERT_TRUE(backend->init_empty(cfg, params, 4242, shapes));
+
+    // 1. Compile reference vs ComputeSchedule
+    ModelIR ir_ref, ir_cmp;
+    ASSERT_TRUE(oom::compile_oom_to_ir(base_body,         cfg, shapes, ir_ref, &err)) << err;
+    ASSERT_TRUE(oom::compile_oom_to_ir(compute_sched_src, cfg, shapes, ir_cmp, &err)) << err;
+    EXPECT_FALSE(ir_cmp.serving_schedule.enabled);
+    EXPECT_FALSE(ir_cmp.serving_schedule.ragged_batch);
+    EXPECT_TRUE(ir_cmp.compute_schedule.enabled);
+    ASSERT_TRUE(ir_cmp.compute_schedule.kv_precision.has_value());
+    EXPECT_EQ(*ir_cmp.compute_schedule.kv_precision, DType::F32);
+    EXPECT_EQ(ir_cmp.compute_schedule.attn_block_k, 96);
+
+    TargetCapabilities caps = backend->capabilities();
+    caps.fuse_qkv            = true;
+    caps.fuse_gate_up_swiglu = true;
+    caps.fuse_residual_norm  = true;
+
+    CompiledIR comp_ref, comp_cmp;
+    ASSERT_TRUE(compile_ir(ir_ref, cfg, shapes, caps, comp_ref, &err)) << err;
+    ASSERT_TRUE(compile_ir(ir_cmp, cfg, shapes, caps, comp_cmp, &err)) << err;
+
+    EXPECT_EQ(comp_ref.find_cache("k_cache")->dtype, DType::F16);
+    EXPECT_EQ(comp_cmp.find_cache("k_cache")->dtype, DType::F32);
+    EXPECT_GT(comp_ref.prefill_last_token_slice_op, 0);
+    EXPECT_EQ(comp_cmp.prefill_last_token_slice_op, -1);
+
+    for (const auto& st : comp_cmp.exec_plan) {
+        EXPECT_EQ(st.kind, FusedStepKind::SingleOp) << "fuse_projections/epilogues(false) should prevent fusion";
+    }
+
+    const std::string explain = explain_ir_optimization(comp_cmp);
+    EXPECT_NE(explain.find("flash_attention=true (block_k=96)"), std::string::npos) << explain;
+
+    // Execute both and verify strict numerical parity!
+    const std::vector<int32_t> prompt = {1, 5, 9, 13, 17};
+    ASSERT_TRUE(backend->init_caches(comp_ref));
+    std::vector<float> logits_ref, logits_cmp;
+    ASSERT_TRUE(backend->execute(comp_ref, prompt, 0, logits_ref));
+    ASSERT_TRUE(backend->init_caches(comp_cmp));
+    ASSERT_TRUE(backend->execute(comp_cmp, prompt, 0, logits_cmp));
+    ASSERT_EQ(logits_ref.size(), logits_cmp.size());
+    EXPECT_LT(max_abs_diff(logits_ref, logits_cmp), 5e-3f);
+
+    // 2. ServingSchedule invoking safe ComputeSchedule methods WITHOUT enabling ragged_batch
+    ModelIR ir_srv;
+    ASSERT_TRUE(oom::compile_oom_to_ir(safe_serving_src, cfg, shapes, ir_srv, &err)) << err;
+    EXPECT_FALSE(ir_srv.serving_schedule.ragged_batch);
+    EXPECT_TRUE(ir_srv.compute_schedule.enabled);
+    ASSERT_TRUE(ir_srv.compute_schedule.kv_precision.has_value());
+    EXPECT_EQ(*ir_srv.compute_schedule.kv_precision, DType::BF16);
+
+    CompiledIR comp_srv;
+    ASSERT_TRUE(compile_ir(ir_srv, cfg, shapes, TargetCapabilities{}, comp_srv, &err)) << err;
+    EXPECT_EQ(comp_srv.find_cache("k_cache")->dtype, DType::BF16);
+    EXPECT_GT(comp_srv.prefill_last_token_slice_op, 0);
+    int fused_steps = 0;
+    for (const auto& st : comp_srv.exec_plan) {
+        if (st.kind != FusedStepKind::SingleOp) ++fused_steps;
+    }
+    EXPECT_GT(fused_steps, 0);
+}
+
 } // namespace

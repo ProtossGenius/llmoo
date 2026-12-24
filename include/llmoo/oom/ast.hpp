@@ -250,12 +250,14 @@ struct HelperFn {
 enum class ScheduleKind : uint8_t {
     Moe,
     Serving,
+    Compute,
 };
 
 struct OptimizeParam {
     enum class Kind : uint8_t {
         MoeSchedule,
         ServingSchedule,
+        ComputeSchedule,
         Arch,
         Unknown,
     };
@@ -294,6 +296,7 @@ struct OomModule {
     std::vector<std::string> arch_names;
     SourceSpan               arch_attr_span;
     bool                     has_use_directive   = false;
+    bool                     use_from_forward    = false;
     bool                     use_inside_arch     = false;
     bool                     use_valid_placement = true;
     std::string              use_placement_error;

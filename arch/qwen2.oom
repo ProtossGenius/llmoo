@@ -45,9 +45,9 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
         let b = a.blk[l];
         let h = x >> rmsnorm(b.attn_norm);
 
-        let q = h >> linear(b.attn_q, b.attn_q_bias) >> rope_neox();
-        let k = h >> linear(b.attn_k, b.attn_k_bias) >> rope_neox() >> cache_append(a.k_cache);
-        let v = h >> linear(b.attn_v, b.attn_v_bias) >> cache_append(a.v_cache);
+        let q = (exists(b.attn_q_bias) ? (h >> linear(b.attn_q, b.attn_q_bias)) : (h >> linear(b.attn_q))) >> rope_neox();
+        let k = (exists(b.attn_k_bias) ? (h >> linear(b.attn_k, b.attn_k_bias)) : (h >> linear(b.attn_k))) >> rope_neox() >> cache_append(a.k_cache);
+        let v = (exists(b.attn_v_bias) ? (h >> linear(b.attn_v, b.attn_v_bias)) : (h >> linear(b.attn_v))) >> cache_append(a.v_cache);
 
         x = q >> gqa_attention(k, v) >> linear(b.attn_output) >> add(x);
 

@@ -132,6 +132,7 @@ struct CompiledIR {
     std::vector<FusedExecStep>                       exec_plan;
     std::vector<MoeScheduleSpec>                     moe_schedules;
     ServingScheduleSpec                              serving_schedule;
+    ComputeScheduleSpec                              compute_schedule;
 
     // 代数折叠与 IR X-Ray 诊断信息
     int                                              raw_ops_before_opt = 0;
@@ -160,5 +161,8 @@ bool compile_ir(const ModelIR&            ir,
 
 // 导出编译后 IR 的结构化 X-Ray JSON 报告（折叠统计、融合计划、显存池复用与中英双语摘要）
 std::string format_compiled_ir_xray_json(const CompiledIR& compiled);
+
+// 生成面向开发者的人类可读 IR 优化摘要（覆盖融合步、Prefill 末 Token 切片、ComputeSchedule / MoeSchedule / ServingSchedule）
+std::string explain_ir_optimization(const CompiledIR& compiled);
 
 } // namespace llmoo

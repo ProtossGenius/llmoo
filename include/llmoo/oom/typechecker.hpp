@@ -55,6 +55,7 @@ struct OomType {
         TrainSpec,
         MoeSchedule,
         ServingSchedule,
+        ComputeSchedule,
     };
 
     Kind                 kind = Kind::Unknown;
@@ -184,5 +185,6 @@ const std::vector<BuiltinOpDoc>& oom_train_builtin_docs();
 // Built-in `@optimize(...)` schedule method documentation tables
 const std::vector<BuiltinOpDoc>& oom_moe_schedule_method_docs();
 const std::vector<BuiltinOpDoc>& oom_serving_schedule_method_docs();
+const std::vector<BuiltinOpDoc>& oom_compute_schedule_method_docs();
 
 } // namespace llmoo::oom

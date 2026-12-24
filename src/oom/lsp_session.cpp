@@ -1819,6 +1819,9 @@ LspAnalysisResult OomLspSession::analyze_internal(const std::string& uri, const 
     if (st.mod.has_use_directive && st.mod.use_valid_placement) {
         auto reader = make_session_model_reader(base_dir);
         OomUseSyncResult sync = sync_oom_use_directive(text, /*apply_conflict=*/false, base_dir, reader);
+        const std::string use_code = st.mod.use_from_forward
+                                         ? "@use(forward)"
+                                         : ("@use(\"" + st.mod.use_model_path + "\")");
 
         if (sync.status == OomUseSyncStatus::Inserted) {
             const bool       orig_arch_present   = st.mod.arch_fn.present;
@@ -1834,20 +1837,26 @@ LspAnalysisResult OomLspSession::analyze_internal(const std::string& uri, const 
                 st.mod.arch_fn.name_span = orig_arch_present ? orig_arch_name_span : st.mod.use_attr_span;
                 synthesized_live_use     = true;
 
-                use_hover_md = "```oom\n@use(\"" + st.mod.use_model_path + "\")\n```\n"
-                               "**Model Header Inspected** — `fn arch` will be synthesized directly below `@use` (keeping `@use`).";
+                use_hover_md = "```oom\n" + use_code + "\n```\n" +
+                               (st.mod.use_from_forward
+                                    ? "**Reverse-Inferred from `fn forward`** — `fn arch` will be synthesized directly below `@use(forward)` (keeping `@use(forward)`)."
+                                    : "**Model Header Inspected** — `fn arch` will be synthesized directly below `@use` (keeping `@use`).");
             }
         } else if (sync.status == OomUseSyncStatus::InSync) {
-            use_hover_md = "```oom\n@use(\"" + st.mod.use_model_path + "\")\n```\n"
-                           "**In Sync** — `fn arch` matches `@use(\"" + st.mod.use_model_path + "\")`.";
+            use_hover_md = "```oom\n" + use_code + "\n```\n" +
+                           (st.mod.use_from_forward
+                                ? "**In Sync** — `fn arch` matches reverse-inferred declarations from `fn forward`."
+                                : ("**In Sync** — `fn arch` matches `" + use_code + "`."));
         } else if (sync.status == OomUseSyncStatus::Conflict) {
-            use_hover_md = "```oom\n@use(\"" + st.mod.use_model_path + "\")\n```\n"
-                           "**Conflict (`E056`)** — `fn arch` differs from `@use` model header.\n\n"
+            use_hover_md = "```oom\n" + use_code + "\n```\n" +
+                           (st.mod.use_from_forward
+                                ? "**Conflict (`E056`)** — `fn arch` structurally differs from `fn forward`.\n\n"
+                                : "**Conflict (`E056`)** — `fn arch` differs from `@use` model header.\n\n") +
                            "Use Code Action (`Apply latest @use(...) to fn arch (keep @use)`) or pass `--apply-use`.";
             use_error_diag = Diagnostic{
                 Diagnostic::Severity::Error,
                 st.mod.arch_fn.present ? st.mod.arch_fn.name_span : st.mod.use_attr_span,
-                "'fn arch' conflicts with @use(\"" + sync.use_path + "\"):\n" + sync.unified_diff,
+                "'fn arch' conflicts with " + use_code + ":\n" + sync.unified_diff,
                 "E056",
                 "fn arch differs from @use target",
                 "apply latest @use via Code Action / :OomSyncUse or pass '--apply-use' to ignore this conflict and apply latest @use"
@@ -1857,24 +1866,29 @@ LspAnalysisResult OomLspSession::analyze_internal(const std::string& uri, const 
                 use_error_diag = Diagnostic{
                     Diagnostic::Severity::Error,
                     st.mod.use_path_span,
-                    "@use(\"" + st.mod.use_model_path + "\") target does not exist and 'fn arch' is missing",
+                    use_code + " target does not exist and 'fn arch' is missing",
                     "E057",
                     "missing @use target and missing fn arch",
                     "provide a valid model path for @use(...) or define 'fn arch(cfg: Config) -> Arch { ... }'"
                 };
             } else {
-                use_hover_md = "```oom\n@use(\"" + st.mod.use_model_path + "\")\n```\n"
+                use_hover_md = "```oom\n" + use_code + "\n```\n"
                                "Model target not present locally — ignored cleanly (using existing `fn arch`).";
             }
         } else if (sync.status == OomUseSyncStatus::InspectError) {
             use_error_diag = Diagnostic{
                 Diagnostic::Severity::Error,
                 st.mod.use_path_span,
-                "Cannot inspect model header for @use(\"" + st.mod.use_model_path + "\"): " +
-                    (sync.error_message.empty() ? "corrupted or unrecognized model format" : sync.error_message),
+                st.mod.use_from_forward
+                    ? ("Cannot reverse-infer fn arch for @use(forward): " +
+                       (sync.error_message.empty() ? "missing fn forward" : sync.error_message))
+                    : ("Cannot inspect model header for " + use_code + ": " +
+                       (sync.error_message.empty() ? "corrupted or unrecognized model format" : sync.error_message)),
                 "E020",
-                "model file could not be inspected",
-                "check that the target is a valid .gguf, .safetensors, .bin, or .llmoo model file"
+                st.mod.use_from_forward ? "cannot reverse-infer fn arch" : "model file could not be inspected",
+                st.mod.use_from_forward
+                    ? "define `fn forward(a: Arch, ...) -> ... { ... }` below `@use(forward)`"
+                    : "check that the target is a valid .gguf, .safetensors, .bin, or .llmoo model file"
             };
         }
     }
@@ -2394,6 +2408,28 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
         std::string before = prefix.substr(0, id_start);
         while (!before.empty() && std::isspace(static_cast<unsigned char>(before.back()))) before.pop_back();
 
+        // 0b2. `@use(forward)` completion right inside `@use(` (before any opening quote)
+        if (!before.empty() && before.back() == '(') {
+            size_t j = before.size() - 1;
+            while (j > 0 && std::isspace(static_cast<unsigned char>(before[j - 1]))) --j;
+            if (j >= 3 && before.compare(j - 3, 3, "use") == 0) {
+                size_t k = j - 3;
+                while (k > 0 && std::isspace(static_cast<unsigned char>(before[k - 1]))) --k;
+                if (k > 0 && before[k - 1] == '@') {
+                    items.push_back({
+                        {"label",         "forward"},
+                        {"kind",          14}, // CompletionItemKind::Keyword
+                        {"detail",        "@use(forward)"},
+                        {"documentation", "Reverse-infer fn arch declarations from fn forward"},
+                        {"insertText",    "forward"},
+                        {"labelDetails",  {{"detail", " (infer fn arch from fn forward)"}, {"description", "Use Source"}}},
+                        {"data",          {{"oomTypeLabel", "Use Source"}}},
+                    });
+                    return make_resp(items);
+                }
+            }
+        }
+
         // 0c. Attribute completion right after `@`
         if (!before.empty() && before.back() == '@') {
             items.push_back({
@@ -2409,18 +2445,18 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
             items.push_back({
                 {"label",            "use"},
                 {"kind",             14}, // Keyword
-                {"detail",           "@use(\"path/to/model.gguf\")"},
-                {"documentation",    "Bind a model file header (.gguf/.safetensors/.bin/.llmoo) directly above fn arch to auto-synthesize and keep fn arch in sync."},
+                {"detail",           "@use(\"path/to/model.gguf\") | @use(forward)"},
+                {"documentation",    "Bind a model file header (.gguf/.safetensors/.bin/.llmoo) or `forward` directly above fn arch to auto-synthesize and keep fn arch in sync."},
                 {"insertText",       "use(\"${1:models/}\")"},
                 {"insertTextFormat", 2},
-                {"labelDetails",     {{"detail", "(\"model_path\")"}, {"description", "Attribute"}}},
+                {"labelDetails",     {{"detail", "(\"model_path\" | forward)"}, {"description", "Attribute"}}},
                 {"data",             {{"oomTypeLabel", "Attribute"}}},
             });
             items.push_back({
                 {"label",            "optimize"},
                 {"kind",             14}, // Keyword
                 {"detail",           "@optimize(target_fn)"},
-                {"documentation",    "Attach an optimization schedule function (`MoeSchedule` for custom MoE sub-functions, or `ServingSchedule` for `forward`)."},
+                {"documentation",    "Attach an optimization schedule function (`ComputeSchedule` or `ServingSchedule` for `forward`, or `MoeSchedule` for custom MoE sub-functions)."},
                 {"insertText",       "optimize(${1:forward})"},
                 {"insertTextFormat", 2},
                 {"labelDetails",     {{"detail", "(target_fn)"}, {"description", "Attribute"}}},
@@ -2519,23 +2555,26 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                 return make_resp(items);
             }
 
-            // Check MoeSchedule / ServingSchedule parameter & variable completions
+            // Check MoeSchedule / ComputeSchedule / ServingSchedule parameter & variable completions
             bool is_moe_sched = false;
+            bool is_cmp_sched = false;
             bool is_srv_sched = false;
             for (const auto& ofn : doc.mod.optimize_fns) {
                 if (line >= ofn.span.line && line <= ofn.span.end_line) {
                     for (const auto& op : ofn.params) {
                         if (op.name == obj) {
                             if (op.kind == OptimizeParam::Kind::MoeSchedule)     is_moe_sched = true;
+                            if (op.kind == OptimizeParam::Kind::ComputeSchedule) is_cmp_sched = true;
                             if (op.kind == OptimizeParam::Kind::ServingSchedule) is_srv_sched = true;
                         }
                     }
                 }
             }
-            if (!is_moe_sched && !is_srv_sched) {
+            if (!is_moe_sched && !is_cmp_sched && !is_srv_sched) {
                 for (const auto& sym : doc.tc.symbols) {
                     if (sym.name == obj) {
                         if (sym.type.kind == OomType::Kind::MoeSchedule)     is_moe_sched = true;
+                        if (sym.type.kind == OomType::Kind::ComputeSchedule) is_cmp_sched = true;
                         if (sym.type.kind == OomType::Kind::ServingSchedule) is_srv_sched = true;
                     }
                 }
@@ -2555,6 +2594,21 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                 }
                 return make_resp(items);
             }
+            if (is_cmp_sched) {
+                for (const auto& sm : oom_compute_schedule_method_docs()) {
+                    items.push_back({
+                        {"label",            sm.name},
+                        {"kind",             2}, // CompletionItemKind::Method
+                        {"detail",           sm.signature},
+                        {"documentation",    sm.summary},
+                        {"insertText",       sm.snippet},
+                        {"insertTextFormat", 2},
+                        {"labelDetails",     {{"detail", " " + sm.signature}, {"description", "ComputeSchedule Method"}}},
+                        {"data",             {{"oomTypeLabel", "ComputeSchedule Method"}}},
+                    });
+                }
+                return make_resp(items);
+            }
             if (is_srv_sched) {
                 for (const auto& sm : oom_serving_schedule_method_docs()) {
                     items.push_back({
@@ -2566,6 +2620,18 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                         {"insertTextFormat", 2},
                         {"labelDetails",     {{"detail", " " + sm.signature}, {"description", "ServingSchedule Method"}}},
                         {"data",             {{"oomTypeLabel", "ServingSchedule Method"}}},
+                    });
+                }
+                for (const auto& sm : oom_compute_schedule_method_docs()) {
+                    items.push_back({
+                        {"label",            sm.name},
+                        {"kind",             2}, // CompletionItemKind::Method
+                        {"detail",           sm.signature},
+                        {"documentation",    sm.summary},
+                        {"insertText",       sm.snippet},
+                        {"insertTextFormat", 2},
+                        {"labelDetails",     {{"detail", " " + sm.signature}, {"description", "ComputeSchedule Method"}}},
+                        {"data",             {{"oomTypeLabel", "ComputeSchedule Method"}}},
                     });
                 }
                 return make_resp(items);
@@ -2694,7 +2760,7 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                 "f32", "f16", "bf16", "i32", "i64", "q8_0", "q4_0", "q4_k", "q6_k",
                 "Config", "Arch", "Layer", "Append", "Ring", "Set",
                 "TrainSpec", "DatasetSpec", "OptimizerSpec", "CheckpointSpec",
-                "MoeSchedule", "ServingSchedule"
+                "MoeSchedule", "ComputeSchedule", "ServingSchedule"
             };
             for (const char* t : kTypes) {
                 items.push_back({
@@ -2769,7 +2835,7 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
             {"label",            "@optimize"},
             {"kind",             14}, // Keyword
             {"detail",           "@optimize(target_fn)"},
-            {"documentation",    "Attach an optimization schedule function (`MoeSchedule` for custom MoE sub-functions, or `ServingSchedule` for `forward`)."},
+            {"documentation",    "Attach an optimization schedule function (`ComputeSchedule` or `ServingSchedule` for `forward`, or `MoeSchedule` for custom MoE sub-functions)."},
             {"insertText",       "@optimize(${1:forward})"},
             {"insertTextFormat", 2},
             {"labelDetails",     {{"detail", "(target_fn)"}, {"description", "Attribute"}}},
@@ -2918,6 +2984,9 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
             if (doc.name == callee) return make_resp(make_sig_resp(doc));
         }
         for (const auto& doc : oom_moe_schedule_method_docs()) {
+            if (doc.name == callee) return make_resp(make_sig_resp(doc));
+        }
+        for (const auto& doc : oom_compute_schedule_method_docs()) {
             if (doc.name == callee) return make_resp(make_sig_resp(doc));
         }
         for (const auto& doc : oom_serving_schedule_method_docs()) {

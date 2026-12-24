@@ -684,3 +684,133 @@ TEST(IrPassTest, StrategyDrivenOptimizerPassesAndPostFusionLiveness) {
     EXPECT_EQ(n_rn_ew, 1);
     EXPECT_GE(n_lin_res, 1);
 }
+
+TEST(IrPassTest, ComputeScheduleControlsInCompileIr) {
+    llmoo::ModelConfig cfg;
+    cfg.arch = "qwen2";
+    cfg.set("n_embd", 64);
+    cfg.set("n_ff", 128);
+    cfg.set("n_layer", 2);
+    cfg.set("n_head", 4);
+    cfg.set("n_head_kv", 2);
+    cfg.set("head_dim", 16);
+    cfg.set("n_vocab", 32);
+    cfg.set("n_ctx", 64);
+
+    llmoo::ModelIR base_ir;
+    ASSERT_TRUE(llmoo::ArchRegistry::instance().build("qwen2", cfg, base_ir));
+
+    llmoo::TensorShapeMap shapes;
+    shapes["token_embd.weight"]  = {{64, 32}};
+    shapes["output_norm.weight"] = {{64}};
+    shapes["output.weight"]      = {{64, 32}};
+    for (int l = 0; l < 2; ++l) {
+        auto L = [&](const char* s) { return llmoo::GraphBuilder::layer_name(l, s); };
+        shapes[L("attn_norm.weight")]   = {{64}};
+        shapes[L("attn_q.weight")]      = {{64, 64}};
+        shapes[L("attn_k.weight")]      = {{64, 32}};
+        shapes[L("attn_v.weight")]      = {{64, 32}};
+        shapes[L("attn_output.weight")] = {{64, 64}};
+        shapes[L("ffn_norm.weight")]    = {{64}};
+        shapes[L("ffn_gate.weight")]    = {{64, 128}};
+        shapes[L("ffn_up.weight")]      = {{64, 128}};
+        shapes[L("ffn_down.weight")]    = {{128, 64}};
+    }
+
+    llmoo::TargetCapabilities full_caps;
+    full_caps.fuse_qkv             = true;
+    full_caps.fuse_parallel_linear = true;
+    full_caps.fuse_gate_up_swiglu  = true;
+    full_caps.fuse_gate_up_geglu   = true;
+    full_caps.fuse_residual_norm   = true;
+    full_caps.fuse_rope_cache      = true;
+    full_caps.fuse_linear_residual = true;
+    full_caps.fuse_elem_chain      = true;
+
+    // 1. Default baseline (F16 KV, prefill slice enabled, all fusions enabled)
+    llmoo::CompiledIR comp_base;
+    std::string err;
+    ASSERT_TRUE(llmoo::compile_ir(base_ir, cfg, shapes, full_caps, comp_base, &err)) << err;
+    ASSERT_NE(comp_base.find_cache("k_cache"), nullptr);
+    EXPECT_EQ(comp_base.find_cache("k_cache")->dtype, llmoo::DType::F16);
+    EXPECT_GT(comp_base.prefill_last_token_slice_op, 0);
+
+    auto count_proj_epilogue = [](const llmoo::CompiledIR& c, int& proj, int& epi) {
+        proj = 0;
+        epi  = 0;
+        for (const auto& st : c.exec_plan) {
+            if (st.kind == llmoo::FusedStepKind::FusedQKV ||
+                st.kind == llmoo::FusedStepKind::FusedParallelLinear ||
+                st.kind == llmoo::FusedStepKind::FusedGateUpSwiGLU ||
+                st.kind == llmoo::FusedStepKind::FusedGateUpGeGLU) {
+                ++proj;
+            }
+            if (st.kind == llmoo::FusedStepKind::FusedResidualNorm ||
+                st.kind == llmoo::FusedStepKind::FusedRopeCache ||
+                st.kind == llmoo::FusedStepKind::FusedLinearResidual ||
+                st.kind == llmoo::FusedStepKind::FusedElemChain) {
+                ++epi;
+            }
+        }
+    };
+    int base_proj = 0, base_epi = 0;
+    count_proj_epilogue(comp_base, base_proj, base_epi);
+    EXPECT_GT(base_proj, 0);
+    EXPECT_GT(base_epi, 0);
+
+    // 2. ComputeSchedule: kv_precision=F32, prefill_last_token_only=false,
+    //    fuse_projections=false, fuse_epilogues=false, flash_attention=true(block_k=128)
+    llmoo::ModelIR ir_sched = base_ir;
+    ir_sched.compute_schedule.enabled                 = true;
+    ir_sched.compute_schedule.kv_precision            = llmoo::DType::F32;
+    ir_sched.compute_schedule.prefill_last_token_only = false;
+    ir_sched.compute_schedule.fuse_projections        = false;
+    ir_sched.compute_schedule.fuse_epilogues          = false;
+    ir_sched.compute_schedule.flash_attention         = true;
+    ir_sched.compute_schedule.attn_block_k            = 128;
+
+    llmoo::CompiledIR comp_sched;
+    ASSERT_TRUE(llmoo::compile_ir(ir_sched, cfg, shapes, full_caps, comp_sched, &err)) << err;
+    ASSERT_NE(comp_sched.find_cache("k_cache"), nullptr);
+    ASSERT_NE(comp_sched.find_cache("v_cache"), nullptr);
+    EXPECT_EQ(comp_sched.find_cache("k_cache")->dtype, llmoo::DType::F32);
+    EXPECT_EQ(comp_sched.find_cache("v_cache")->dtype, llmoo::DType::F32);
+    EXPECT_EQ(comp_sched.total_cache_bytes, comp_base.total_cache_bytes * 2u);
+    EXPECT_EQ(comp_sched.prefill_last_token_slice_op, -1);
+    EXPECT_TRUE(comp_sched.slice_live_slots.empty());
+    EXPECT_TRUE(comp_sched.compute_schedule.enabled);
+    ASSERT_TRUE(comp_sched.compute_schedule.flash_attention.has_value());
+    EXPECT_TRUE(*comp_sched.compute_schedule.flash_attention);
+    EXPECT_EQ(comp_sched.compute_schedule.attn_block_k, 128);
+
+    int sched_proj = 0, sched_epi = 0;
+    count_proj_epilogue(comp_sched, sched_proj, sched_epi);
+    EXPECT_EQ(sched_proj, 0);
+    EXPECT_EQ(sched_epi, 0);
+
+    // Verify X-Ray JSON and explain_ir_optimization report ComputeSchedule fields
+    const std::string xray_str = llmoo::format_compiled_ir_xray_json(comp_sched);
+    EXPECT_NE(xray_str.find("\"compute_schedule\""), std::string::npos) << xray_str;
+    EXPECT_NE(xray_str.find("\"kv_precision\":\"f32\""), std::string::npos) << xray_str;
+    EXPECT_NE(xray_str.find("\"attn_block_k\":128"), std::string::npos) << xray_str;
+
+    const std::string explain = llmoo::explain_ir_optimization(comp_sched);
+    EXPECT_NE(explain.find("Compute Schedule"), std::string::npos) << explain;
+    EXPECT_NE(explain.find("kv_precision=f32"), std::string::npos) << explain;
+    EXPECT_NE(explain.find("flash_attention=true (block_k=128)"), std::string::npos) << explain;
+
+    // 3. ComputeSchedule can also ENABLE projections & epilogues on default (unfused) TargetCapabilities
+    llmoo::ModelIR ir_enable = base_ir;
+    ir_enable.compute_schedule.enabled          = true;
+    ir_enable.compute_schedule.kv_precision     = llmoo::DType::BF16;
+    ir_enable.compute_schedule.fuse_projections = true;
+    ir_enable.compute_schedule.fuse_epilogues   = true;
+    llmoo::TargetCapabilities minimal_caps; // fuse_qkv etc. default to false
+    llmoo::CompiledIR comp_enable;
+    ASSERT_TRUE(llmoo::compile_ir(ir_enable, cfg, shapes, minimal_caps, comp_enable, &err)) << err;
+    EXPECT_EQ(comp_enable.find_cache("k_cache")->dtype, llmoo::DType::BF16);
+    int en_proj = 0, en_epi = 0;
+    count_proj_epilogue(comp_enable, en_proj, en_epi);
+    EXPECT_GT(en_proj, 0);
+    EXPECT_GT(en_epi, 0);
+}

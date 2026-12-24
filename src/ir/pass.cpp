@@ -1240,14 +1240,45 @@ bool compile_ir(const ModelIR&            ir,
                 std::string*              out_error) {
     CompiledIR result;
     result.ir               = ir;
-    result.target_caps      = caps;
     result.moe_schedules    = ir.moe_schedules;
     result.serving_schedule = ir.serving_schedule;
+    result.compute_schedule = ir.compute_schedule;
 
     auto fail = [&](const std::string& msg) {
         if (out_error) *out_error = msg;
         return false;
     };
+
+    if (result.compute_schedule.enabled) {
+        if (result.compute_schedule.kv_precision.has_value()) {
+            const DType kdt = *result.compute_schedule.kv_precision;
+            if (kdt != DType::F16 && kdt != DType::BF16 && kdt != DType::F32) {
+                return fail("ComputeSchedule kv_precision must be f16, bf16, or f32");
+            }
+        }
+        if (result.compute_schedule.attn_block_k <= 0) {
+            return fail("ComputeSchedule flash_attention block_k must be > 0");
+        }
+    }
+
+    TargetCapabilities eff_caps = caps;
+    if (result.compute_schedule.enabled) {
+        if (result.compute_schedule.fuse_projections.has_value()) {
+            const bool en = *result.compute_schedule.fuse_projections;
+            eff_caps.fuse_qkv             = en;
+            eff_caps.fuse_parallel_linear = en;
+            eff_caps.fuse_gate_up_swiglu  = en;
+            eff_caps.fuse_gate_up_geglu   = en;
+        }
+        if (result.compute_schedule.fuse_epilogues.has_value()) {
+            const bool en = *result.compute_schedule.fuse_epilogues;
+            eff_caps.fuse_residual_norm   = en;
+            eff_caps.fuse_rope_cache      = en;
+            eff_caps.fuse_linear_residual = en;
+            eff_caps.fuse_elem_chain      = en;
+        }
+    }
+    result.target_caps = eff_caps;
 
     if (result.ir.ops.empty()) {
         return fail("ModelIR has no ops");
@@ -1264,7 +1295,7 @@ bool compile_ir(const ModelIR&            ir,
     // Pass 1b & 1c: Canonicalization & capability lowering
     {
         std::string pass_err;
-        if (!pass_canonicalize_and_lower(result.ir.ops, caps, pass_err)) {
+        if (!pass_canonicalize_and_lower(result.ir.ops, eff_caps, pass_err)) {
             return fail(pass_err);
         }
     }
@@ -1867,6 +1898,12 @@ bool compile_ir(const ModelIR&            ir,
         if (!cache_mode_seen[i] || spec.feature_dim <= 0) {
             return fail("Declared cached_var '" + spec.name + "' is never written by any cache op");
         }
+        // Apply @optimize(forward) ComputeSchedule kv_precision override on float Append/Ring KV caches
+        if (result.compute_schedule.enabled && result.compute_schedule.kv_precision.has_value() &&
+            (spec.mode == CacheMode::Append || spec.mode == CacheMode::Ring) &&
+            (spec.dtype == DType::F16 || spec.dtype == DType::BF16 || spec.dtype == DType::F32)) {
+            spec.dtype = *result.compute_schedule.kv_precision;
+        }
         spec.total_elems = static_cast<size_t>(spec.n_layers) *
                            static_cast<size_t>(spec.feature_dim) *
                            static_cast<size_t>(spec.length);
@@ -1915,7 +1952,11 @@ bool compile_ir(const ModelIR&            ir,
     }
 
     // Pass 4: OpTraits-driven Prefill Last-Token Slice Analysis
-    if (uses_tokens && last_cross_token_op >= 0 &&
+    const bool allow_prefill_slice =
+        !(result.compute_schedule.enabled &&
+          result.compute_schedule.prefill_last_token_only.has_value() &&
+          !*result.compute_schedule.prefill_last_token_only);
+    if (allow_prefill_slice && uses_tokens && last_cross_token_op >= 0 &&
         static_cast<size_t>(last_cross_token_op + 1) < result.ir.ops.size()) {
         const int slice_op = last_cross_token_op + 1;
 
@@ -1948,7 +1989,7 @@ bool compile_ir(const ModelIR&            ir,
     }
 
     // Pass 5: Capability & Quantization-Aware Fusion Plan
-    pass_build_fused_exec_plan(result, weight_shapes, caps);
+    pass_build_fused_exec_plan(result, weight_shapes, eff_caps);
 
     // Pass 6: Post-Fusion Liveness Coloring & In-Place Coalescing (zero buffers for fused-away temps)
     pass_allocate_phys_bufs_post_fusion(result);
@@ -2139,6 +2180,74 @@ std::string format_compiled_ir_xray_json(const CompiledIR& compiled) {
            << ", virtual_caches=" << compiled.serving_schedule.cache_specs.size();
     }
 
+    auto kv_dtype_str = [](DType dt) -> const char* {
+        switch (dt) {
+            case DType::F16:  return "f16";
+            case DType::BF16: return "bf16";
+            case DType::F32:  return "f32";
+            default:          return "auto";
+        }
+    };
+
+    nlohmann::json compute_json = nlohmann::json::object();
+    compute_json["enabled"] = compiled.compute_schedule.enabled;
+    if (compiled.compute_schedule.kv_precision.has_value()) {
+        compute_json["kv_precision"] = kv_dtype_str(*compiled.compute_schedule.kv_precision);
+    } else {
+        compute_json["kv_precision"] = nullptr;
+    }
+    if (compiled.compute_schedule.prefill_last_token_only.has_value()) {
+        compute_json["prefill_last_token_only"] = *compiled.compute_schedule.prefill_last_token_only;
+    } else {
+        compute_json["prefill_last_token_only"] = nullptr;
+    }
+    if (compiled.compute_schedule.fuse_projections.has_value()) {
+        compute_json["fuse_projections"] = *compiled.compute_schedule.fuse_projections;
+    } else {
+        compute_json["fuse_projections"] = nullptr;
+    }
+    if (compiled.compute_schedule.fuse_epilogues.has_value()) {
+        compute_json["fuse_epilogues"] = *compiled.compute_schedule.fuse_epilogues;
+    } else {
+        compute_json["fuse_epilogues"] = nullptr;
+    }
+    if (compiled.compute_schedule.flash_attention.has_value()) {
+        compute_json["flash_attention"] = *compiled.compute_schedule.flash_attention;
+    } else {
+        compute_json["flash_attention"] = nullptr;
+    }
+    compute_json["attn_block_k"] = compiled.compute_schedule.attn_block_k;
+
+    if (compiled.compute_schedule.enabled) {
+        std::ostringstream cparts;
+        bool first_c = true;
+        auto add_cp = [&](const std::string& s) {
+            if (!first_c) cparts << ", ";
+            cparts << s;
+            first_c = false;
+        };
+        if (compiled.compute_schedule.kv_precision.has_value()) {
+            add_cp(std::string("kv_precision=") + kv_dtype_str(*compiled.compute_schedule.kv_precision));
+        }
+        if (compiled.compute_schedule.prefill_last_token_only.has_value()) {
+            add_cp(std::string("prefill_last_token_only=") + (*compiled.compute_schedule.prefill_last_token_only ? "true" : "false"));
+        }
+        if (compiled.compute_schedule.fuse_projections.has_value()) {
+            add_cp(std::string("fuse_projections=") + (*compiled.compute_schedule.fuse_projections ? "true" : "false"));
+        }
+        if (compiled.compute_schedule.fuse_epilogues.has_value()) {
+            add_cp(std::string("fuse_epilogues=") + (*compiled.compute_schedule.fuse_epilogues ? "true" : "false"));
+        }
+        if (compiled.compute_schedule.flash_attention.has_value()) {
+            add_cp(std::string("flash_attention=") + (*compiled.compute_schedule.flash_attention ? "true" : "false") +
+                   " (block_k=" + std::to_string(compiled.compute_schedule.attn_block_k) + ")");
+        }
+        zh << "\n• @optimize(forward) 单机计算调度 (ComputeSchedule): "
+           << (cparts.str().empty() ? "default" : cparts.str());
+        en << "\n• @optimize(forward) Compute Schedule: "
+           << (cparts.str().empty() ? "default" : cparts.str());
+    }
+
     nlohmann::json j = nlohmann::json::object();
     j["raw_ops_before_opt"]           = raw_ops;
     j["post_opt_op_count"]            = post_ops;
@@ -2147,6 +2256,7 @@ std::string format_compiled_ir_xray_json(const CompiledIR& compiled) {
     j["fused_counts"]                 = fused_counts;
     j["moe_schedules"]                = moe_sched_json;
     j["serving_schedule"]             = serving_json;
+    j["compute_schedule"]             = compute_json;
     j["prefill_last_token_slice_op"]  = compiled.prefill_last_token_slice_op;
     j["virtual_slot_count"]           = v_slots;
     j["physical_buf_count"]           = p_bufs;
@@ -2155,6 +2265,11 @@ std::string format_compiled_ir_xray_json(const CompiledIR& compiled) {
     j["report_zh"]                    = zh.str();
     j["report_en"]                    = en.str();
     return j.dump();
+}
+
+std::string explain_ir_optimization(const CompiledIR& compiled) {
+    const auto j = nlohmann::json::parse(format_compiled_ir_xray_json(compiled));
+    return j.value("report_en", std::string());
 }
 
 } // namespace llmoo

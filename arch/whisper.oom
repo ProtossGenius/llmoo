@@ -50,39 +50,51 @@ fn arch(cfg: Config) -> Arch {
 }
 
 fn forward(a: Arch, inputs: f32[B, L, a.n_mels]) -> f32[B, _, a.n_vocab] {
-    let mut enc_h = inputs
-        >> conv1d(a.encoder_conv1, a.encoder_conv1_bias, stride=1, padding=1)
-        >> gelu()
-        >> conv1d(a.encoder_conv2, a.encoder_conv2_bias, stride=2, padding=1)
-        >> gelu();
+    let c1 = (exists(a.encoder_conv1_bias)
+        ? (inputs >> conv1d(a.encoder_conv1, a.encoder_conv1_bias, stride=1, padding=1))
+        : (inputs >> conv1d(a.encoder_conv1, stride=1, padding=1))) >> gelu();
+    let mut enc_h = (exists(a.encoder_conv2_bias)
+        ? (c1 >> conv1d(a.encoder_conv2, a.encoder_conv2_bias, stride=2, padding=1))
+        : (c1 >> conv1d(a.encoder_conv2, stride=2, padding=1))) >> gelu();
 
     for l in 0..a.n_layer {
         let e = a.encoder_blocks[l];
-        let h = enc_h >> layernorm(e.attn_ln, e.attn_ln_bias, eps=1e-5);
+        let h = exists(e.attn_ln_bias)
+            ? (enc_h >> layernorm(e.attn_ln, e.attn_ln_bias, eps=1e-5))
+            : (enc_h >> layernorm(e.attn_ln, eps=1e-5));
         let (q, k, v) = h >> linear(e.attn_qkv) >> split(3);
         enc_h = q >> bidir_attention(k, v, n_head=a.n_head, head_dim=a.head_dim)
                   >> linear(e.attn_out)
                   >> add(enc_h);
-        enc_h = enc_h >> layernorm(e.mlp_ln, e.mlp_ln_bias, eps=1e-5)
-                      >> linear(e.mlp_0) >> gelu() >> linear(e.mlp_2)
-                      >> add(enc_h);
+        let mh = exists(e.mlp_ln_bias)
+            ? (enc_h >> layernorm(e.mlp_ln, e.mlp_ln_bias, eps=1e-5))
+            : (enc_h >> layernorm(e.mlp_ln, eps=1e-5));
+        enc_h = mh >> linear(e.mlp_0) >> gelu() >> linear(e.mlp_2) >> add(enc_h);
     }
-    let mem = enc_h >> layernorm(a.encoder_ln_post, a.encoder_ln_post_bias, eps=1e-5);
+    let mem = exists(a.encoder_ln_post_bias)
+        ? (enc_h >> layernorm(a.encoder_ln_post, a.encoder_ln_post_bias, eps=1e-5))
+        : (enc_h >> layernorm(a.encoder_ln_post, eps=1e-5));
 
     let mut dec_h = mem;
     for l in 0..a.n_layer {
         let d = a.decoder_blocks[l];
-        let h = dec_h >> layernorm(d.cross_attn_ln, d.cross_attn_ln_bias, eps=1e-5);
+        let h = exists(d.cross_attn_ln_bias)
+            ? (dec_h >> layernorm(d.cross_attn_ln, d.cross_attn_ln_bias, eps=1e-5))
+            : (dec_h >> layernorm(d.cross_attn_ln, eps=1e-5));
         let q = h   >> linear(d.cross_attn_q);
         let k = mem >> linear(d.cross_attn_k);
         let v = mem >> linear(d.cross_attn_v);
         dec_h = q >> cross_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head, head_dim=a.head_dim)
                   >> linear(d.cross_attn_out)
                   >> add(dec_h);
-        dec_h = dec_h >> layernorm(d.mlp_ln, d.mlp_ln_bias, eps=1e-5)
-                      >> linear(d.mlp_0) >> gelu() >> linear(d.mlp_2)
-                      >> add(dec_h);
+        let mh = exists(d.mlp_ln_bias)
+            ? (dec_h >> layernorm(d.mlp_ln, d.mlp_ln_bias, eps=1e-5))
+            : (dec_h >> layernorm(d.mlp_ln, eps=1e-5));
+        dec_h = mh >> linear(d.mlp_0) >> gelu() >> linear(d.mlp_2) >> add(dec_h);
     }
 
-    return dec_h >> layernorm(a.decoder_ln, a.decoder_ln_bias, eps=1e-5) >> linear(a.decoder_proj_out);
+    let dec_out = exists(a.decoder_ln_bias)
+        ? (dec_h >> layernorm(a.decoder_ln, a.decoder_ln_bias, eps=1e-5))
+        : (dec_h >> layernorm(a.decoder_ln, eps=1e-5));
+    return dec_out >> linear(a.decoder_proj_out);
 }

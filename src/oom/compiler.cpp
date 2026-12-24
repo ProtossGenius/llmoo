@@ -613,7 +613,8 @@ std::vector<std::string> split_lines_lf(const std::string& s) {
 
 std::string build_unified_diff(const std::string& old_text,
                                const std::string& new_text,
-                               const std::string& use_path) {
+                               const std::string& use_path,
+                               bool               use_from_forward = false) {
     const auto a = split_lines_lf(old_text);
     const auto b = split_lines_lf(new_text);
     const size_t n = a.size();
@@ -651,9 +652,10 @@ std::string build_unified_diff(const std::string& old_text,
         }
     }
 
+    const std::string use_label = use_from_forward ? "@use(forward)" : ("@use(\"" + use_path + "\")");
     std::ostringstream oss;
     oss << "--- current fn arch\n"
-        << "+++ @use(\"" << use_path << "\") fn arch\n"
+        << "+++ " << use_label << " fn arch\n"
         << "@@ -1," << n << " +1," << m << " @@\n";
     for (const auto& op : ops) {
         oss << op.tag << op.text << "\n";
@@ -722,6 +724,7 @@ struct RtVal {
         TrainSpec,
         MoeSchedule,
         ServingSchedule,
+        ComputeSchedule,
     };
 
     Kind                       kind        = Kind::Null;
@@ -1328,7 +1331,9 @@ public:
 
     bool eval_optimize_fns(std::string& err) {
         moe_schedules_.clear();
+        moe_schedule_list_.clear();
         serving_schedule_ = LocalServingSchedule{};
+        compute_schedule_ = LocalComputeSchedule{};
 
         for (const auto& opt : mod_.optimize_fns) {
             push_scope();
@@ -1356,6 +1361,28 @@ public:
                 moe_schedules_[opt.target_fn] = *active_moe_sched_;
                 moe_schedule_list_.push_back(*active_moe_sched_);
                 active_moe_sched_.reset();
+            } else if (opt.schedule_kind == ScheduleKind::Compute) {
+                compute_schedule_.enabled = true;
+                active_compute_sched_ = &compute_schedule_;
+                for (const auto& p : opt.params) {
+                    if (p.kind == OptimizeParam::Kind::ComputeSchedule) {
+                        RtVal sv;
+                        sv.kind = RtVal::Kind::ComputeSchedule;
+                        set_var(p.name, sv);
+                    } else if (p.kind == OptimizeParam::Kind::Arch) {
+                        RtVal av;
+                        av.kind = RtVal::Kind::Arch;
+                        set_var(p.name, av);
+                    }
+                }
+                for (const auto& st : opt.body) {
+                    if (!eval_fwd_stmt(st, err)) {
+                        active_compute_sched_ = nullptr;
+                        pop_scope();
+                        return false;
+                    }
+                }
+                active_compute_sched_ = nullptr;
             } else {
                 serving_schedule_.enabled = true;
                 active_serving_sched_ = &serving_schedule_;
@@ -1494,6 +1521,19 @@ public:
                 ss.cache_specs.push_back(std::move(cvs));
             }
             builder_.ir.serving_schedule = std::move(ss);
+        }
+#endif
+#ifdef LLMOO_HAS_COMPUTE_SCHEDULE
+        if (compute_schedule_.enabled) {
+            ComputeScheduleSpec cs;
+            cs.enabled                 = true;
+            cs.kv_precision            = compute_schedule_.kv_precision;
+            cs.prefill_last_token_only = compute_schedule_.prefill_last_token_only;
+            cs.fuse_projections        = compute_schedule_.fuse_projections;
+            cs.fuse_epilogues          = compute_schedule_.fuse_epilogues;
+            cs.flash_attention         = compute_schedule_.flash_attention;
+            cs.attn_block_k            = compute_schedule_.attn_block_k;
+            builder_.ir.compute_schedule = std::move(cs);
         }
 #endif
 
@@ -2230,7 +2270,87 @@ private:
                 err = "Unsupported MoeSchedule method '." + m + "()'";
                 return {};
             }
+            auto eval_compute_sched_method = [&](LocalComputeSchedule& cs, std::string& cerr) -> bool {
+                if (m == "kv_precision" && !call->args.empty()) {
+                    RtVal v = eval_expr(call->args[0].value, cerr);
+                    if (!cerr.empty()) return true;
+                    cs.enabled = true;
+                    if (v.s_val == "f16")       cs.kv_precision = DType::F16;
+                    else if (v.s_val == "bf16") cs.kv_precision = DType::BF16;
+                    else if (v.s_val == "f32")  cs.kv_precision = DType::F32;
+                    else {
+                        cerr = "E059: s.kv_precision() expects \"f16\", \"bf16\", or \"f32\", got \"" + v.s_val + "\"";
+                    }
+                    return true;
+                }
+                if (m == "prefill_last_token_only") {
+                    bool en = true;
+                    if (!call->args.empty()) {
+                        RtVal v = eval_expr(call->args[0].value, cerr);
+                        if (!cerr.empty()) return true;
+                        en = v.b_val;
+                    }
+                    cs.enabled                 = true;
+                    cs.prefill_last_token_only = en;
+                    return true;
+                }
+                if (m == "fuse_projections") {
+                    bool en = true;
+                    if (!call->args.empty()) {
+                        RtVal v = eval_expr(call->args[0].value, cerr);
+                        if (!cerr.empty()) return true;
+                        en = v.b_val;
+                    }
+                    cs.enabled          = true;
+                    cs.fuse_projections = en;
+                    return true;
+                }
+                if (m == "fuse_epilogues") {
+                    bool en = true;
+                    if (!call->args.empty()) {
+                        RtVal v = eval_expr(call->args[0].value, cerr);
+                        if (!cerr.empty()) return true;
+                        en = v.b_val;
+                    }
+                    cs.enabled        = true;
+                    cs.fuse_epilogues = en;
+                    return true;
+                }
+                if (m == "flash_attention") {
+                    bool en = true;
+                    int  bk = cs.attn_block_k;
+                    int  pos_idx = 0;
+                    for (const auto& a : call->args) {
+                        RtVal av = eval_expr(a.value, cerr);
+                        if (!cerr.empty()) return true;
+                        std::string key = a.name;
+                        if (key.empty()) {
+                            if (pos_idx == 0) key = "enabled";
+                            else if (pos_idx == 1) key = "block_k";
+                            ++pos_idx;
+                        }
+                        if (key == "enabled")      en = av.b_val;
+                        else if (key == "block_k") bk = std::max(1, static_cast<int>(av.as_int()));
+                    }
+                    cs.enabled         = true;
+                    cs.flash_attention = en;
+                    cs.attn_block_k    = bk;
+                    return true;
+                }
+                return false;
+            };
+            if (obj.kind == RtVal::Kind::ComputeSchedule && active_compute_sched_ != nullptr) {
+                if (eval_compute_sched_method(*active_compute_sched_, err)) {
+                    return {};
+                }
+                err = "Unsupported ComputeSchedule method '." + m + "()'";
+                return {};
+            }
             if (obj.kind == RtVal::Kind::ServingSchedule && active_serving_sched_ != nullptr) {
+                // Allow safe local ComputeSchedule methods on ServingSchedule without enabling ragged_batch
+                if (eval_compute_sched_method(compute_schedule_, err)) {
+                    return {};
+                }
                 if (m == "ragged_batch") {
                     active_serving_sched_->ragged_batch = true;
                     for (const auto& a : call->args) {
@@ -3753,6 +3873,15 @@ private:
         bool                               radix_prefix_cache = true;
         std::vector<LocalCacheVirtualSpec> cache_specs;
     };
+    struct LocalComputeSchedule {
+        bool                 enabled                 = false;
+        std::optional<DType> kv_precision;
+        std::optional<bool>  prefill_last_token_only;
+        std::optional<bool>  fuse_projections;
+        std::optional<bool>  fuse_epilogues;
+        std::optional<bool>  flash_attention;
+        int                  attn_block_k            = 64;
+    };
 
     struct RegisteredBlockMeta {
         const BlockDecl* decl = nullptr;
@@ -3791,9 +3920,11 @@ private:
     RtVal                                                train_return_val_;
     std::optional<LocalMoeSchedule>                      active_moe_sched_;
     LocalServingSchedule*                                active_serving_sched_ = nullptr;
+    LocalComputeSchedule*                                active_compute_sched_ = nullptr;
     std::unordered_map<std::string, LocalMoeSchedule>    moe_schedules_;
     std::vector<LocalMoeSchedule>                        moe_schedule_list_;
     LocalServingSchedule                                 serving_schedule_;
+    LocalComputeSchedule                                 compute_schedule_;
     std::vector<ParamSpec>*                              collect_param_specs_ = nullptr;
     std::unordered_set<std::string>*                     seen_param_names_    = nullptr;
 };
@@ -4147,9 +4278,86 @@ bool arch_fns_semantically_equal(const OomModule&   current_mod,
     return true;
 }
 
+struct ForwardModelNeeds {
+    struct ScalarNeed {
+        std::string name;
+        int         kind = 0; // 0=Int, 1=Float, 2=Bool, 3=Str, 4=IntList, 5=StrList
+        std::string default_lit;
+    };
+    struct WeightNeed {
+        std::string              scope; // "" or layer group name
+        std::string              name;
+        std::string              default_key;
+        std::vector<std::string> dims;
+        bool                     is_optional = false;
+    };
+    struct CacheNeed {
+        std::string name;
+        CacheMode   mode     = CacheMode::Append;
+        DType       dtype    = DType::F16;
+        std::string len_expr = "0";
+        std::string dim_expr = "_";
+    };
+    struct PrefixNeed {
+        std::string scope;
+        std::string name;
+    };
+
+    bool                                                     valid = false;
+    std::vector<ScalarNeed>                                  scalars;
+    std::unordered_set<std::string>                          scalar_names;
+    std::vector<WeightNeed>                                  top_weights;
+    std::unordered_map<std::string, std::vector<WeightNeed>> layer_weights;
+    std::vector<CacheNeed>                                   caches;
+    std::unordered_set<std::string>                          cache_names;
+    std::vector<PrefixNeed>                                  prefixes;
+};
+
+struct ForwardPreserveHints;
+ForwardPreserveHints extract_forward_preserve_hints_fwd(const ArchFn& arch_fn);
+ForwardModelNeeds    collect_forward_model_needs(const OomModule& mod, const std::string& base_dir);
+
+struct ModelArchExistingHints {
+    struct ScalarHint {
+        std::string cfg_method;
+        std::string cfg_key;
+        std::string default_expr;
+        std::string full_expr;
+    };
+    struct WeightHint {
+        std::string              tensor_key;
+        DType                    dtype = DType::F32;
+        std::vector<std::string> raw_dims;
+    };
+    struct CacheHint {
+        CacheMode   mode  = CacheMode::Append;
+        DType       dtype = DType::F16;
+        std::string len_expr;
+        std::string dim_expr;
+    };
+    bool                                         present = false;
+    std::unordered_map<std::string, ScalarHint>  scalars;
+    std::unordered_map<std::string, WeightHint>  weights;
+    std::unordered_map<std::string, CacheHint>   caches;
+    std::unordered_map<std::string, std::string> prefixes;
+};
+
+ModelArchExistingHints extract_model_arch_existing_hints(const ArchFn& arch_fn);
+
 std::string synthesize_arch_fn_from_model_ex(const io::ParsedModel&                 meta,
-                                             const std::vector<ImportBlockPattern>& import_blocks) {
+                                             const std::vector<ImportBlockPattern>& import_blocks,
+                                             const OomModule*                       existing_mod = nullptr,
+                                             const std::string&                     base_dir     = "") {
     const ModelConfig& cfg = meta.cfg;
+
+    ForwardModelNeeds      fwd_needs;
+    ModelArchExistingHints existing_hints;
+    if (existing_mod && existing_mod->forward_fn.present) {
+        fwd_needs = collect_forward_model_needs(*existing_mod, base_dir);
+    }
+    if (existing_mod && existing_mod->arch_fn.present) {
+        existing_hints = extract_model_arch_existing_hints(existing_mod->arch_fn);
+    }
 
     auto to_low = [](std::string s) {
         for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -4520,12 +4728,27 @@ std::string synthesize_arch_fn_from_model_ex(const io::ParsedModel&             
     const double rms_eps = cfg.get_any_or<double>({"rms_norm_eps", "rms_eps", "attention.layer_norm_rms_epsilon"}, 0.0);
     const double post_norm_eps = cfg.get_double("post_norm_eps", 0.0);
     const double rope_base = cfg.get_any_or<double>({"rope_freq_base", "rope_base", "rope.freq_base", "rope_theta"}, 0.0);
-    const double swa_rope_base = cfg.get_double("swa_rope_base", 0.0);
-    const double global_rope_base = cfg.get_double("global_rope_base", 0.0);
+    double swa_rope_base = cfg.get_any_or<double>({"swa_rope_base", "rope.local.freq_base", "rope_local_base_freq"}, 0.0);
+    double global_rope_base = cfg.get_any_or<double>({"global_rope_base", "rope.global.freq_base"}, 0.0);
     const double partial_rotary = cfg.get_double("partial_rotary_factor", 0.0);
     const double logit_scale = cfg.get_any_or<double>({"logit_scale", "output_multiplier"}, 0.0);
     const double softcap = cfg.get_any_or<double>({"final_logit_softcapping", "attn_logit_softcapping"}, 0.0);
     const bool has_transformer_meta = (n_layer > 0 || n_head > 0 || has_attn_kv_weights);
+
+    const std::string arch_low = to_low(cfg.arch);
+    const bool is_gemma34 = starts_with(arch_low, "gemma3") || starts_with(arch_low, "gemma4") ||
+                            starts_with(arch_low, "gemma2");
+    const bool wants_split_rope = is_gemma34 ||
+                                  fwd_needs.scalar_names.count("global_rope_base") > 0 ||
+                                  fwd_needs.scalar_names.count("swa_rope_base") > 0;
+    if (wants_split_rope) {
+        if (global_rope_base <= 0.0) {
+            global_rope_base = cfg.get_any_or<double>({"rope.freq_base", "rope_base", "rope_theta"}, 1000000.0);
+        }
+        if (swa_rope_base <= 0.0) {
+            swa_rope_base = 10000.0;
+        }
+    }
 
     if (rms_eps > 0.0 && (has_transformer_meta || cfg.has("attention.layer_norm_rms_epsilon") || cfg.has("rms_norm_eps"))) {
         add_let("rms_norm_eps", "cfg.float(\"rms_eps\", " + format_oom_float_lit(rms_eps) + ")", 0);
@@ -4539,7 +4762,7 @@ std::string synthesize_arch_fn_from_model_ex(const io::ParsedModel&             
     if (global_rope_base > 0.0) {
         add_let("global_rope_base", "cfg.float(\"global_rope_base\", " + format_oom_float_lit(global_rope_base) + ")", 0);
     }
-    if (rope_base > 0.0 && swa_rope_base <= 0.0 &&
+    if (rope_base > 0.0 && (!wants_split_rope || fwd_needs.scalar_names.count("rope_freq_base") > 0) &&
         (has_transformer_meta || cfg.has("rope.freq_base") || cfg.has("rope_theta") || cfg.has("rope_freq_base"))) {
         add_let("rope_freq_base", "cfg.float(\"rope_base\", " + format_oom_float_lit(rope_base) + ")", 0);
     }
@@ -4569,6 +4792,84 @@ std::string synthesize_arch_fn_from_model_ex(const io::ParsedModel&             
     }
     if (cfg.has("layer_types") || has_linear_attn_prefix) {
         add_let("layer_types", "cfg.str_list(\"layer_types\")", 0);
+    }
+
+    // Forward-aware safeguard: NEVER drop `fn forward`-referenced `let` hyperparameters!
+    if (fwd_needs.valid) {
+        auto emit_missing_fwd_scalar = [&](const std::string& sname, int skind, const std::string& sdef) {
+            if (top_used_idents.count(sname)) return;
+            // Reuse exact key & default from existing `fn arch` when present
+            if (existing_hints.present) {
+                if (auto hit = existing_hints.scalars.find(sname); hit != existing_hints.scalars.end() && !hit->second.full_expr.empty()) {
+                    add_let(sname, hit->second.full_expr, 0);
+                    return;
+                }
+            }
+            if (sname == "head_dim") {
+                if (top_used_idents.count("n_embd") && top_used_idents.count("n_head")) {
+                    add_let("head_dim", "cfg.int(\"head_dim\", n_embd / max(1, n_head))", 0);
+                } else {
+                    add_let("head_dim", "cfg.int(\"head_dim\", 64)", 0);
+                }
+                return;
+            }
+            if (sname == "q_dim" && top_used_idents.count("n_head") && top_used_idents.count("head_dim")) {
+                add_let("q_dim", "n_head * head_dim", 0);
+                return;
+            }
+            if (sname == "kv_dim" && top_used_idents.count("n_head_kv") && top_used_idents.count("head_dim")) {
+                add_let("kv_dim", "n_head_kv * head_dim", 0);
+                return;
+            }
+            if (sname == "global_rope_base")        { add_let(sname, "cfg.float(\"global_rope_base\", 1000000.0)", 0); return; }
+            if (sname == "swa_rope_base")           { add_let(sname, "cfg.float(\"swa_rope_base\", 10000.0)", 0); return; }
+            if (sname == "softcap")                 { add_let(sname, "cfg.float(\"final_logit_softcapping\", 0.0)", 0); return; }
+            if (sname == "post_norm_eps")           { add_let(sname, "cfg.float(\"post_norm_eps\", 1e-08)", 0); return; }
+            if (sname == "logit_scale")             { add_let(sname, "cfg.float(\"logit_scale\", 1.0)", 0); return; }
+            if (sname == "rms_norm_eps")            { add_let(sname, "cfg.float(\"rms_eps\", 1e-05)", 0); return; }
+            if (sname == "rope_freq_base")          { add_let(sname, "cfg.float(\"rope_base\", 10000.0)", 0); return; }
+            if (sname == "q_lora_rank")             { add_let(sname, "cfg.int(\"attention.q_lora_rank\", 0)", 0); return; }
+            if (sname == "kv_lora_rank")            { add_let(sname, "cfg.int(\"attention.kv_lora_rank\", 512)", 0); return; }
+            if (sname == "qk_nope_dim")             { add_let(sname, "cfg.int(\"attention.key_length_mla\", 128)", 0); return; }
+            if (sname == "qk_rope_dim")             { add_let(sname, "cfg.int(\"rope.dimension_count\", 64)", 0); return; }
+            if (sname == "attn_output_gate")        { add_let(sname, "cfg.bool(\"attn_output_gate\", false)", 0); return; }
+            if (sname == "norm_add_one")            { add_let(sname, "cfg.bool(\"rms_norm_add_one\", false)", 0); return; }
+            if (sname == "partial_rotary_factor")   { add_let(sname, "cfg.float(\"partial_rotary_factor\", 1.0)", 0); return; }
+            if (sname == "full_attention_interval") { add_let(sname, "cfg.int(\"full_attention_interval\", 4)", 0); return; }
+            if (sname == "sliding_window")          { add_let(sname, "cfg.int(\"sliding_window\", 512)", 0); return; }
+            if (sname == "tie_word_embeddings")     { add_let(sname, "cfg.bool(\"tie_word_embeddings\", false)", 0); return; }
+            if (sname == "ple_layer_ids")           { add_let(sname, "cfg.int_list(\"ple_layer_ids\")", 0); return; }
+            if (sname == "layer_types")             { add_let(sname, "cfg.str_list(\"layer_types\")", 0); return; }
+
+            if (skind == 4) {
+                add_let(sname, "cfg.int_list(\"" + escape_oom_string(sname) + "\")", 0);
+            } else if (skind == 5) {
+                add_let(sname, "cfg.str_list(\"" + escape_oom_string(sname) + "\")", 0);
+            } else if (skind == 1) {
+                add_let(sname, "cfg.float(\"" + escape_oom_string(sname) + "\", " + (sdef.empty() ? "0.0" : sdef) + ")", 0);
+            } else if (skind == 2) {
+                add_let(sname, "cfg.bool(\"" + escape_oom_string(sname) + "\", " + (sdef.empty() ? "false" : sdef) + ")", 0);
+            } else if (skind == 3) {
+                add_let(sname, "cfg.str(\"" + escape_oom_string(sname) + "\", " + (sdef.empty() ? "\"\"" : sdef) + ")", 0);
+            } else {
+                add_let(sname, "cfg.int(\"" + escape_oom_string(sname) + "\", " + (sdef.empty() ? "0" : sdef) + ")", 0);
+            }
+        };
+
+        // Emit non-derived scalars before derived `q_dim`/`kv_dim`
+        for (const auto& sn : fwd_needs.scalars) {
+            if (sn.name == "q_dim" || sn.name == "kv_dim") continue;
+            emit_missing_fwd_scalar(sn.name, sn.kind, sn.default_lit);
+        }
+        for (const auto& sn : fwd_needs.scalars) {
+            if (sn.name == "q_dim" || sn.name == "kv_dim") {
+                emit_missing_fwd_scalar(sn.name, sn.kind, sn.default_lit);
+            }
+        }
+        if ((fwd_needs.cache_names.count("k_swa_cache") || fwd_needs.cache_names.count("v_swa_cache")) &&
+            !top_used_idents.count("sliding_window")) {
+            emit_missing_fwd_scalar("sliding_window", 0, "512");
+        }
     }
 
     // Build unambiguous value -> symbolic name map (fallback when tensor role rule doesn't apply)
@@ -4612,9 +4913,28 @@ std::string synthesize_arch_fn_from_model_ex(const io::ParsedModel&             
         const std::string low = to_low(tensor_name);
         const size_t rank = dims.size();
 
-        // 3D Conv1D: [Cin, K, Cout]
+        // 3D Packed MoE Experts (`[E, D, FF]` / `[E, FF, D]` / `[D, FF, E]`) & 3D Conv1D (`[Cin, K, Cout]`)
         if (rank == 3) {
-            if (axis == 1) return std::to_string(d); // kernel width stays concrete integer (e.g. 3)
+            if (low.find("_exps") != std::string::npos || low.find("experts_") != std::string::npos ||
+                low.find("expert") != std::string::npos) {
+                const bool is_down = (low.find("down") != std::string::npos);
+                if (axis == 0) {
+                    if (sym_matches("n_experts", d)) return "n_experts";
+                    if (is_down && sym_matches("n_ff", d)) return "n_ff";
+                    if (!is_down && sym_matches("n_embd", d)) return "n_embd";
+                } else if (axis == 1) {
+                    if (is_down && sym_matches("n_ff", d)) return "n_ff";
+                    if (!is_down && sym_matches("n_embd", d)) return "n_embd";
+                    if (sym_matches("n_ff", d)) return "n_ff";
+                    if (sym_matches("n_embd", d)) return "n_embd";
+                } else if (axis == 2) {
+                    if (sym_matches("n_experts", d)) return "n_experts";
+                    if (is_down && sym_matches("n_embd", d)) return "n_embd";
+                    if (!is_down && sym_matches("n_ff", d)) return "n_ff";
+                }
+                return format_dim_fallback(d);
+            }
+            if (axis == 1) return std::to_string(d); // Conv1D kernel width stays concrete integer (e.g. 3)
             if (axis == 0) {
                 if (low.find("conv1") != std::string::npos && sym_matches("n_mels", d)) return "n_mels";
                 if (sym_matches("n_embd", d)) return "n_embd";
@@ -4857,6 +5177,67 @@ std::string synthesize_arch_fn_from_model_ex(const io::ParsedModel&             
         cache_lines.push_back({"ple_tok_hist", "Ring<i64>[max(1, ngram_size - 1), 1];"});
         cache_lines.push_back({"ple_conv",     "Ring<bf16>[max(1, (ple_conv_kernel_size - 1) * ngram_size), _];"});
     }
+
+    // Helper: validate that every identifier referenced inside a preserved dim/len expression exists in `let_bindings`
+    std::unordered_set<std::string> known_let_names;
+    for (const auto& lb : let_bindings) known_let_names.insert(lb.name);
+    auto sanitize_preserved_dim_expr = [&](const std::string& expr) -> std::string {
+        if (expr.empty() || expr == "_" || expr == "..") return "_";
+        // Tokenize simple identifiers and ensure every ident is in known_let_names or builtin (max/min)
+        size_t p = 0;
+        while (p < expr.size()) {
+            if (std::isalpha(static_cast<unsigned char>(expr[p])) || expr[p] == '_') {
+                size_t s = p;
+                while (p < expr.size() && (std::isalnum(static_cast<unsigned char>(expr[p])) || expr[p] == '_')) ++p;
+                std::string id = expr.substr(s, p - s);
+                if (id != "max" && id != "min" && !known_let_names.count(id)) {
+                    return "_";
+                }
+            } else {
+                ++p;
+            }
+        }
+        return expr;
+    };
+
+    // Forward-aware safeguard: ensure every `cache` referenced by `fn forward` is emitted (and drop mismatched defaults)
+    if (fwd_needs.valid && !fwd_needs.caches.empty()) {
+        std::unordered_set<std::string> emitted_caches;
+        std::vector<CacheLine> filtered;
+        for (auto& cl : cache_lines) {
+            if (fwd_needs.cache_names.count(cl.name)) {
+                emitted_caches.insert(cl.name);
+                filtered.push_back(std::move(cl));
+            }
+        }
+        cache_lines = std::move(filtered);
+        for (const auto& cn : fwd_needs.caches) {
+            if (emitted_caches.count(cn.name)) continue;
+            std::string dt_s  = (cn.mode == CacheMode::Set) ? "f32" : kv_dt;
+            std::string len_s = cn.len_expr.empty() ? (cn.mode == CacheMode::Set ? "1" : "0") : cn.len_expr;
+            std::string dim_s = sanitize_preserved_dim_expr(cn.dim_expr);
+            if (existing_hints.present) {
+                if (auto hit = existing_hints.caches.find(cn.name);
+                    hit != existing_hints.caches.end() && hit->second.mode == cn.mode) {
+                    dt_s = oom_dtype_str(hit->second.dtype);
+                    std::string pl = sanitize_preserved_dim_expr(hit->second.len_expr);
+                    if (pl != "_") len_s = pl;
+                    dim_s = sanitize_preserved_dim_expr(hit->second.dim_expr);
+                }
+            }
+            if (dim_s == "_" && (cn.name == "k_cache" || cn.name == "v_cache" ||
+                                 cn.name == "k_swa_cache" || cn.name == "v_swa_cache" ||
+                                 cn.name == "k_global_cache" || cn.name == "v_global_cache")) {
+                if (!attn_k_varies && known_let_names.count("kv_dim")) dim_s = "kv_dim";
+            }
+            if (cn.mode == CacheMode::Ring && sanitize_preserved_dim_expr(len_s) == "_") {
+                len_s = known_let_names.count("sliding_window") ? "sliding_window" : "4";
+            }
+            cache_lines.push_back({cn.name, std::string(cache_mode_name(cn.mode)) + "<" + dt_s + ">[" + len_s + ", " + dim_s + "];"});
+            emitted_caches.insert(cn.name);
+        }
+    }
+
     for (const auto& cl : cache_lines) top_used_idents.insert(cl.name);
     if (has_hc_mixer_prefix) top_used_idents.insert("hc_mixer");
 
@@ -4915,6 +5296,36 @@ std::string synthesize_arch_fn_from_model_ex(const io::ParsedModel&             
             dtype_text(embd_tensor->dtype) + "[n_embd, n_vocab]",
             "fallback(" + embd_ident + ")"
         });
+    }
+
+    // Forward-aware safeguard: NEVER drop `fn forward`-referenced top-level weights (emit as `optional` when absent from checkpoint)
+    if (fwd_needs.valid) {
+        for (const auto& wn : fwd_needs.top_weights) {
+            if (top_used_idents.count(wn.name)) continue;
+            top_used_idents.insert(wn.name);
+            std::string tkey  = wn.default_key.empty() ? (wn.name + ".weight") : wn.default_key;
+            std::string dt_s  = "f32";
+            std::vector<std::string> dlist = wn.dims;
+            if (existing_hints.present) {
+                if (auto hit = existing_hints.weights.find(wn.name); hit != existing_hints.weights.end()) {
+                    if (!hit->second.tensor_key.empty()) tkey = hit->second.tensor_key;
+                    dt_s = dtype_text(hit->second.dtype);
+                    if (!hit->second.raw_dims.empty()) dlist = hit->second.raw_dims;
+                }
+            }
+            if (dlist.empty()) dlist = {"_"};
+            std::string dstr = "[";
+            for (size_t di = 0; di < dlist.size(); ++di) {
+                if (di > 0) dstr += ", ";
+                dstr += sanitize_preserved_dim_expr(dlist[di]);
+            }
+            dstr += "]";
+            top_weight_lines.push_back({
+                "weight " + wn.name + "(\"" + escape_oom_string(tkey) + "\"):",
+                dt_s + dstr,
+                "optional"
+            });
+        }
     }
 
     // Emit aligned weight lines matching `format_oom_source` rules identically
@@ -5038,10 +5449,66 @@ std::string synthesize_arch_fn_from_model_ex(const io::ParsedModel&             
                 is_opt ? "optional" : ""
             });
         }
+
+        // Forward-aware safeguard: NEVER drop `fn forward`-referenced layer weights (emit as `optional` when absent from checkpoint)
+        if (fwd_needs.valid) {
+            const std::vector<ForwardModelNeeds::WeightNeed>* needed_lws = nullptr;
+            if (auto lit = fwd_needs.layer_weights.find(grp_ident); lit != fwd_needs.layer_weights.end()) {
+                needed_lws = &lit->second;
+            } else if (fwd_needs.layer_weights.size() == 1u && promoted_prefixes.size() == 1u) {
+                needed_lws = &fwd_needs.layer_weights.begin()->second;
+            }
+            if (needed_lws) {
+                for (const auto& wn : *needed_lws) {
+                    if (layer_used_idents.count(wn.name)) continue;
+                    layer_used_idents.insert(wn.name);
+                    std::string tkey = wn.default_key.empty() ? (wn.name + ".weight") : wn.default_key;
+                    std::string dt_s = "f32";
+                    std::vector<std::string> dlist = wn.dims;
+                    if (existing_hints.present) {
+                        const std::string hkey = grp_ident + "." + wn.name;
+                        auto hit = existing_hints.weights.find(hkey);
+                        if (hit == existing_hints.weights.end() && !wn.scope.empty() && wn.scope != grp_ident) {
+                            hit = existing_hints.weights.find(wn.scope + "." + wn.name);
+                        }
+                        if (hit != existing_hints.weights.end()) {
+                            if (!hit->second.tensor_key.empty()) tkey = hit->second.tensor_key;
+                            dt_s = dtype_text(hit->second.dtype);
+                            if (!hit->second.raw_dims.empty()) dlist = hit->second.raw_dims;
+                        }
+                    }
+                    if (dlist.empty()) dlist = {"_"};
+                    std::string dstr = "[";
+                    for (size_t di = 0; di < dlist.size(); ++di) {
+                        if (di > 0) dstr += ", ";
+                        dstr += sanitize_preserved_dim_expr(dlist[di]);
+                    }
+                    dstr += "]";
+                    layer_wlines.push_back({
+                        "weight " + wn.name + "(\"" + escape_oom_string(tkey) + "\"):",
+                        dt_s + dstr,
+                        "optional"
+                    });
+                }
+            }
+        }
+
         emit_aligned_weights(out, "        ", layer_wlines);
         for (const auto& [phint, pstr] : g.prefix_order) {
             const std::string p_ident = sanitize_oom_ident(phint, layer_used_idents, /*strip_weight_suffix=*/false);
             out << "        prefix " << p_ident << "(\"" << escape_oom_string(pstr) << "\");\n";
+        }
+        if (fwd_needs.valid) {
+            for (const auto& pn : fwd_needs.prefixes) {
+                if (pn.scope == grp_ident && !layer_used_idents.count(pn.name)) {
+                    layer_used_idents.insert(pn.name);
+                    std::string pstr = pn.name;
+                    if (existing_hints.present && existing_hints.prefixes.count(grp_ident + "." + pn.name)) {
+                        pstr = existing_hints.prefixes.at(grp_ident + "." + pn.name);
+                    }
+                    out << "        prefix " << pn.name << "(\"" << escape_oom_string(pstr) << "\");\n";
+                }
+            }
         }
         for (const auto& balias : folded_blocks) {
             out << "        block " << balias << ";\n";
@@ -5053,10 +5520,2603 @@ std::string synthesize_arch_fn_from_model_ex(const io::ParsedModel&             
     return out.str();
 }
 
+std::string oom_init_type_str(InitType it) {
+    switch (it) {
+        case InitType::HeNormal:      return "he_normal";
+        case InitType::HeUniform:     return "he_uniform";
+        case InitType::XavierUniform: return "xavier_uniform";
+        case InitType::XavierNormal:  return "xavier_normal";
+        case InitType::Zeros:         return "zeros";
+        case InitType::Ones:          return "ones";
+        case InitType::Normal:        return "normal";
+        case InitType::Uniform:       return "uniform";
+    }
+    return "he_normal";
+}
+
+// Pretty-print a simple AST expression for emitted `fn arch` (stripping leading `arch_param.` when requested)
+std::string pretty_arch_expr(const ExprPtr& e, const std::string& strip_arch_param = "") {
+    if (!e) return "";
+    switch (e->kind) {
+        case Expr::Kind::IntLit:    return std::to_string(e->int_val);
+        case Expr::Kind::FloatLit:  return e->str_val.empty() ? format_oom_float_lit(e->float_val) : e->str_val;
+        case Expr::Kind::BoolLit:   return e->bool_val ? "true" : "false";
+        case Expr::Kind::StringLit: return "\"" + escape_oom_string(e->str_val) + "\"";
+        case Expr::Kind::Ident:     return e->str_val;
+        case Expr::Kind::Member: {
+            if (!strip_arch_param.empty() && e->lhs && e->lhs->kind == Expr::Kind::Ident &&
+                e->lhs->str_val == strip_arch_param) {
+                return e->str_val;
+            }
+            return pretty_arch_expr(e->lhs, strip_arch_param) + "." + e->str_val;
+        }
+        case Expr::Kind::Index:
+            return pretty_arch_expr(e->lhs, strip_arch_param) + "[" + pretty_arch_expr(e->rhs, strip_arch_param) + "]";
+        case Expr::Kind::Unary: {
+            const char* op_s = (e->op == TokenKind::Minus) ? "-" : (e->op == TokenKind::Bang ? "!" : "");
+            return std::string(op_s) + pretty_arch_expr(e->lhs, strip_arch_param);
+        }
+        case Expr::Kind::Binary: {
+            const char* op_s = "+";
+            switch (e->op) {
+                case TokenKind::Plus:    op_s = " + "; break;
+                case TokenKind::Minus:   op_s = " - "; break;
+                case TokenKind::Star:    op_s = " * "; break;
+                case TokenKind::Slash:   op_s = " / "; break;
+                case TokenKind::Percent: op_s = " % "; break;
+                case TokenKind::EqEq:    op_s = " == "; break;
+                case TokenKind::BangEq:  op_s = " != "; break;
+                case TokenKind::Lt:      op_s = " < "; break;
+                case TokenKind::LtEq:    op_s = " <= "; break;
+                case TokenKind::Gt:      op_s = " > "; break;
+                case TokenKind::GtEq:    op_s = " >= "; break;
+                case TokenKind::AmpAmp:  op_s = " && "; break;
+                case TokenKind::BarBar:  op_s = " || "; break;
+                default:                 op_s = " ? "; break;
+            }
+            return pretty_arch_expr(e->lhs, strip_arch_param) + op_s + pretty_arch_expr(e->rhs, strip_arch_param);
+        }
+        case Expr::Kind::Call: {
+            std::string s = e->lhs ? pretty_arch_expr(e->lhs, strip_arch_param) : e->str_val;
+            s += "(";
+            for (size_t i = 0; i < e->args.size(); ++i) {
+                if (i > 0) s += ", ";
+                if (!e->args[i].name.empty()) s += e->args[i].name + "=";
+                s += pretty_arch_expr(e->args[i].value, strip_arch_param);
+            }
+            s += ")";
+            return s;
+        }
+        default:
+            return canonical_ast_expr(e);
+    }
+}
+
+bool is_integer_string(const std::string& s, int64_t* out_val = nullptr) {
+    if (s.empty()) return false;
+    size_t idx = 0;
+    if (s[0] == '-') idx = 1;
+    if (idx >= s.size()) return false;
+    for (; idx < s.size(); ++idx) {
+        if (!std::isdigit(static_cast<unsigned char>(s[idx]))) return false;
+    }
+    if (out_val) *out_val = std::strtoll(s.c_str(), nullptr, 10);
+    return true;
+}
+
+struct ForwardPreserveHints {
+    struct ScalarHint {
+        std::string cfg_method;   // "int" | "float" | "bool" | "str" | "int_list" | "str_list" | "" (derived)
+        std::string cfg_key;
+        std::string default_expr; // literal or expr string
+        std::string full_expr;    // pretty-printed RHS
+    };
+    struct WeightHint {
+        std::string              tensor_key;
+        DType                    dtype        = DType::F32;
+        bool                     is_frozen    = false;
+        std::string              fallback_weight;
+        bool                     has_init     = false;
+        InitType                 init_type    = InitType::HeNormal;
+        std::vector<std::string> raw_dims;
+    };
+    struct CacheHint {
+        CacheMode   mode  = CacheMode::Append;
+        DType       dtype = DType::F16;
+        std::string len_expr;
+        std::string dim_expr;
+    };
+    struct BlockHint {
+        std::string                 import_alias;
+        bool                        is_shorthand = false;
+        std::string                 sub_prefix;
+        bool                        has_mapping  = false;
+        std::vector<WeightMapEntry> mapping;
+    };
+
+    bool                                               present = false;
+    std::unordered_map<std::string, ScalarHint>        scalars;
+    std::unordered_map<std::string, WeightHint>        weights;       // key: "" + name or layer + "." + name
+    std::unordered_map<std::string, std::string>       prefixes;      // key: "" + name or layer + "." + name
+    std::unordered_map<std::string, BlockHint>         blocks;        // key: "" + name or layer + "." + name
+    std::unordered_map<std::string, CacheHint>         caches;
+    std::unordered_map<std::string, std::string>       layer_prefixes;
+};
+
+ForwardPreserveHints extract_forward_preserve_hints(const ArchFn& arch_fn) {
+    ForwardPreserveHints h;
+    if (!arch_fn.present || arch_fn.body.empty()) return h;
+    h.present = true;
+
+    auto extract_w = [&](const WeightDecl& wd, const std::string& key) {
+        ForwardPreserveHints::WeightHint wh;
+        if (wd.tensor_name_expr && wd.tensor_name_expr->kind == Expr::Kind::StringLit) {
+            wh.tensor_key = wd.tensor_name_expr->str_val;
+        }
+        wh.dtype           = wd.type.dtype;
+        wh.is_frozen       = wd.is_frozen;
+        wh.fallback_weight = wd.fallback_weight;
+        wh.has_init        = wd.has_init;
+        wh.init_type       = wd.init_type;
+        for (const auto& d : wd.type.dims) {
+            wh.raw_dims.push_back(d.is_ellipsis ? ".." : (d.is_wildcard ? "_" : pretty_arch_expr(d.expr)));
+        }
+        h.weights[key] = std::move(wh);
+    };
+
+    auto extract_b = [&](const BlockDecl& bd, const std::string& key) {
+        ForwardPreserveHints::BlockHint bh;
+        bh.import_alias = bd.import_alias;
+        bh.is_shorthand = bd.is_shorthand;
+        if (bd.prefix_expr && bd.prefix_expr->kind == Expr::Kind::StringLit) {
+            bh.sub_prefix = bd.prefix_expr->str_val;
+        }
+        bh.has_mapping = bd.has_mapping;
+        bh.mapping     = bd.mapping;
+        h.blocks[key]  = std::move(bh);
+    };
+
+    for (const auto& st : arch_fn.body) {
+        if (!st) continue;
+        switch (st->kind) {
+            case Stmt::Kind::Let: {
+                ForwardPreserveHints::ScalarHint sh;
+                sh.full_expr = pretty_arch_expr(st->expr);
+                if (st->expr && st->expr->kind == Expr::Kind::Call &&
+                    st->expr->lhs && st->expr->lhs->kind == Expr::Kind::Member &&
+                    st->expr->lhs->lhs && st->expr->lhs->lhs->kind == Expr::Kind::Ident &&
+                    st->expr->lhs->lhs->str_val == arch_fn.cfg_param) {
+                    sh.cfg_method = st->expr->lhs->str_val;
+                    if (!st->expr->args.empty() && st->expr->args[0].value &&
+                        st->expr->args[0].value->kind == Expr::Kind::StringLit) {
+                        sh.cfg_key = st->expr->args[0].value->str_val;
+                    }
+                    if (st->expr->args.size() >= 2 && st->expr->args[1].value) {
+                        sh.default_expr = pretty_arch_expr(st->expr->args[1].value);
+                    }
+                }
+                h.scalars[st->name] = std::move(sh);
+                break;
+            }
+            case Stmt::Kind::Weight:
+                extract_w(st->weight_decl, st->weight_decl.name);
+                break;
+            case Stmt::Kind::Prefix:
+                if (st->prefix_decl.prefix_expr && st->prefix_decl.prefix_expr->kind == Expr::Kind::StringLit) {
+                    h.prefixes[st->prefix_decl.name] = st->prefix_decl.prefix_expr->str_val;
+                }
+                break;
+            case Stmt::Kind::Block:
+                extract_b(st->block_decl, st->block_decl.name);
+                break;
+            case Stmt::Kind::Cache: {
+                ForwardPreserveHints::CacheHint ch;
+                ch.mode     = st->cache_decl.mode;
+                ch.dtype    = st->cache_decl.dtype;
+                ch.len_expr = pretty_arch_expr(st->cache_decl.len_expr);
+                ch.dim_expr = st->cache_decl.dim_expr.is_wildcard ? "_" : pretty_arch_expr(st->cache_decl.dim_expr.expr);
+                h.caches[st->cache_decl.name] = std::move(ch);
+                break;
+            }
+            case Stmt::Kind::Layer: {
+                const auto& ld = st->layer_decl;
+                if (ld.prefix_expr && ld.prefix_expr->kind == Expr::Kind::StringLit) {
+                    h.layer_prefixes[ld.name] = ld.prefix_expr->str_val;
+                }
+                for (const auto& wd : ld.weights) extract_w(wd, ld.name + "." + wd.name);
+                for (const auto& pd : ld.prefixes) {
+                    if (pd.prefix_expr && pd.prefix_expr->kind == Expr::Kind::StringLit) {
+                        h.prefixes[ld.name + "." + pd.name] = pd.prefix_expr->str_val;
+                    }
+                }
+                for (const auto& bd : ld.blocks) extract_b(bd, ld.name + "." + bd.name);
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    return h;
+}
+
+// ============================================================================
+// Bidirectional Symbolic Constraint Solver for `@use(forward)`
+// ============================================================================
+class ForwardArchSynthesizer {
+public:
+    ForwardArchSynthesizer(const OomModule&            mod,
+                           const std::string&          base_dir,
+                           const ForwardPreserveHints* preserve)
+        : mod_(mod), base_dir_(base_dir), preserve_(preserve) {}
+
+    std::string synthesize() {
+        if (!mod_.forward_fn.present) {
+            return "fn arch(cfg: Config) -> Arch {\n"
+                   "    // The following code is generated from @use(forward); please do not modify.\n"
+                   "}";
+        }
+
+        // 1. Identify arch param name & index helper functions
+        for (const auto& p : mod_.forward_fn.params) {
+            if (p.is_arch) {
+                arch_param_ = p.name;
+                break;
+            }
+        }
+        for (const auto& hf : mod_.helper_fns) {
+            helper_map_[hf.name] = &hf;
+        }
+
+        // 2. Inspect imported `.oom` modules (stateful blocks, required scalars, input/output feature dims)
+        inspect_imports();
+
+        // 3. Pre-scan `fn forward` & helpers to distinguish layer groups (`a.blk[l]`) from list configs (`a.layer_types[l]`)
+        prescan_layers(mod_.forward_fn.body, arch_param_, "");
+
+        // 4. Analyze `fn forward` signature (input params + return type)
+        push_scope();
+        for (const auto& p : mod_.forward_fn.params) {
+            if (p.is_arch) continue;
+            TensorInfo ti;
+            if (p.tensor_type.has_value()) {
+                ti.dtype = p.tensor_type->dtype;
+                ti.rank  = static_cast<int>(p.tensor_type->dims.size());
+                collect_type_node_scalars(*p.tensor_type, arch_param_);
+                if (!p.tensor_type->dims.empty()) {
+                    const auto& last_d = p.tensor_type->dims.back();
+                    ti.feat_dim = dim_from_dim_expr(last_d, arch_param_, /*priority=*/3);
+                } else {
+                    ti.feat_dim = new_dim();
+                }
+            } else {
+                ti.feat_dim = new_dim();
+            }
+            var_env_.back()[p.name] = ti;
+        }
+
+        if (mod_.forward_fn.has_return_type) {
+            collect_type_node_scalars(mod_.forward_fn.return_type, arch_param_);
+            if (!mod_.forward_fn.return_type.dims.empty()) {
+                ret_feat_dim_ = dim_from_dim_expr(mod_.forward_fn.return_type.dims.back(), arch_param_, /*priority=*/3);
+            }
+        }
+
+        // 5. Walk `fn forward` body to collect all constraints, weights, caches, prefixes, layers, blocks, scalars
+        visit_stmts(mod_.forward_fn.body, arch_param_, {}, ret_feat_dim_);
+        pop_scope();
+
+        // 6. Scan `fn train` for any additional `a.<field>` scalar references
+        if (mod_.train_fn.present) {
+            std::string train_arch_param = "a";
+            for (const auto& tp : mod_.train_fn.params) {
+                if (tp.is_arch) {
+                    train_arch_param = tp.name;
+                    break;
+                }
+            }
+            scan_train_scalars(mod_.train_fn.body, train_arch_param);
+        }
+
+        // 7. Fixed-point propagation across split / concat constraints
+        propagate_structural_constraints();
+
+        // 8. Resolve any still-unconstrained DimVars (embedding -> n_embd/n_vocab, existing consistent alias, or hidden1/hidden2/...)
+        assign_unconstrained_dims();
+
+        // 9. Remove any scalar entries that turned out to be weights, caches, prefixes, layers, or blocks
+        prune_non_scalar_members();
+
+        // 10. Emit idiomatic aligned `fn arch(cfg: Config) -> Arch { ... }`
+        return emit_arch_fn();
+    }
+
+    ForwardModelNeeds extract_needs() {
+        ForwardModelNeeds out;
+        if (!mod_.forward_fn.present) return out;
+        (void)synthesize();
+        out.valid = true;
+        for (const auto& sc : scalars_) {
+            if (sc.is_synthesized) continue;
+            out.scalar_names.insert(sc.name);
+            out.scalars.push_back({sc.name, static_cast<int>(sc.kind), default_scalar_literal(sc)});
+        }
+        for (const auto& wr : weights_) {
+            ForwardModelNeeds::WeightNeed wn;
+            wn.scope       = wr.scope;
+            wn.name        = wr.name;
+            wn.default_key = default_tensor_key(wr);
+            wn.is_optional = wr.is_optional;
+            for (int dv : wr.dim_vars) {
+                std::string ds = resolve_dim_sym(dv);
+                wn.dims.push_back(ds.empty() ? "_" : ds);
+            }
+            if (wr.scope.empty()) out.top_weights.push_back(std::move(wn));
+            else                  out.layer_weights[wr.scope].push_back(std::move(wn));
+        }
+        for (const auto& cr : caches_) {
+            out.cache_names.insert(cr.name);
+            std::string ds = resolve_dim_sym(cr.dim_var);
+            out.caches.push_back({cr.name, cr.mode, cr.dtype, cr.len_expr, ds.empty() ? "_" : ds});
+        }
+        for (const auto& pr : prefixes_) {
+            out.prefixes.push_back({pr.scope, pr.name});
+        }
+        return out;
+    }
+
+private:
+    enum class ScalarKind : uint8_t {
+        Int,
+        Float,
+        Bool,
+        Str,
+        IntList,
+        StrList,
+    };
+
+    struct ScalarDeclInfo {
+        std::string name;
+        ScalarKind  kind = ScalarKind::Int;
+        std::string default_override;
+        bool        is_derived     = false;
+        std::string derived_expr;
+        bool        is_synthesized = false; // true when invented for unconstrained dim (not directly read by fn forward)
+    };
+
+    struct ImportedBlockInfo {
+        std::string                                        alias;
+        bool                                               is_stateful = false;
+        std::vector<std::tuple<std::string, ScalarKind, std::string>> required_scalars; // {name, kind, default}
+        std::string                                        in_dim_expr;
+        std::string                                        out_dim_expr;
+    };
+
+    struct WeightRec {
+        std::string      scope; // "" for top-level, or layer group name (e.g. "blk")
+        std::string      name;
+        int              rank = 0; // 1, 2, 3, or 4
+        std::vector<int> dim_vars; // DimVar IDs (or -1 if literal dim stored in fixed_dims)
+        std::vector<std::string> fixed_dims;
+        bool             is_optional     = false;
+        bool             is_bias         = false;
+        bool             is_norm         = false;
+        bool             is_embedding    = false;
+        bool             is_conv         = false;
+        bool             is_output_proj  = false;
+        bool             prefer_he_init  = false;
+        DType            dtype           = DType::F32;
+    };
+
+    struct CacheRec {
+        std::string name;
+        CacheMode   mode     = CacheMode::Append;
+        DType       dtype    = DType::F16;
+        std::string len_expr = "0";
+        int         dim_var  = -1;
+    };
+
+    struct PrefixRec {
+        std::string scope; // "" or layer group name
+        std::string name;
+    };
+
+    struct BlockRec {
+        std::string scope; // "" or layer group name
+        std::string inst_name;
+        std::string import_alias;
+    };
+
+    struct LayerRec {
+        std::string name;
+        std::string count_expr = "n_layer";
+        std::string prefix_str;
+    };
+
+    struct TensorInfo {
+        DType       dtype              = DType::F32;
+        int         rank               = 0;
+        int         feat_dim           = -1;
+        std::string produced_by_linear; // weight key ("scope.name" or "name") if directly from linear()
+    };
+
+    struct DimNode {
+        int         parent   = 0;
+        std::string sym;
+        int         priority = 0; // 0=unset, 1=auto/embd, 2=derived(q_dim/kv_dim), 3=explicit
+    };
+
+    struct SplitConstraint {
+        int src_dim  = -1;
+        int part_dim = -1;
+        int n_parts  = 2;
+    };
+
+    struct ConcatConstraint {
+        int              out_dim = -1;
+        std::vector<int> in_dims;
+    };
+
+    int new_dim(const std::string& sym = "", int priority = 0) {
+        int id = static_cast<int>(dims_.size());
+        dims_.push_back({id, sym, sym.empty() ? 0 : priority});
+        return id;
+    }
+
+    int find_dim(int a) {
+        if (a < 0) return -1;
+        while (dims_[static_cast<size_t>(a)].parent != a) {
+            dims_[static_cast<size_t>(a)].parent = dims_[static_cast<size_t>(dims_[static_cast<size_t>(a)].parent)].parent;
+            a = dims_[static_cast<size_t>(a)].parent;
+        }
+        return a;
+    }
+
+    int unify_dim(int a, int b) {
+        if (a < 0) return b;
+        if (b < 0) return a;
+        int ra = find_dim(a);
+        int rb = find_dim(b);
+        if (ra == rb) return ra;
+        auto& na = dims_[static_cast<size_t>(ra)];
+        auto& nb = dims_[static_cast<size_t>(rb)];
+        // Prefer keeping the root with higher priority (or shorter clean symbol on tie)
+        bool keep_a = (na.priority > nb.priority) ||
+                      (na.priority == nb.priority && !na.sym.empty() &&
+                       (nb.sym.empty() || na.sym.size() <= nb.sym.size()));
+        if (keep_a) {
+            nb.parent = ra;
+            return ra;
+        } else {
+            na.parent = rb;
+            return rb;
+        }
+    }
+
+    void bind_dim(int a, const std::string& sym, int priority = 2) {
+        if (a < 0 || sym.empty()) return;
+        int r = find_dim(a);
+        auto& nr = dims_[static_cast<size_t>(r)];
+        if (nr.sym.empty() || priority > nr.priority) {
+            nr.sym      = sym;
+            nr.priority = priority;
+        }
+    }
+
+    std::string resolve_dim_sym(int a) {
+        if (a < 0) return "";
+        return dims_[static_cast<size_t>(find_dim(a))].sym;
+    }
+
+    void push_scope() {
+        var_env_.emplace_back();
+        layer_var_env_.emplace_back();
+    }
+
+    void pop_scope() {
+        if (!var_env_.empty()) var_env_.pop_back();
+        if (!layer_var_env_.empty()) layer_var_env_.pop_back();
+    }
+
+    TensorInfo* lookup_var(const std::string& name) {
+        for (auto it = var_env_.rbegin(); it != var_env_.rend(); ++it) {
+            auto f = it->find(name);
+            if (f != it->end()) return &f->second;
+        }
+        return nullptr;
+    }
+
+    std::string lookup_layer_var(const std::string& name) const {
+        for (auto it = layer_var_env_.rbegin(); it != layer_var_env_.rend(); ++it) {
+            auto f = it->find(name);
+            if (f != it->end()) return f->second;
+        }
+        return "";
+    }
+
+    void ensure_scalar(const std::string& name, ScalarKind kind, const std::string& def_override = "", bool synthesized = false) {
+        if (name.empty() || !is_valid_oom_ident(name)) return;
+        auto it = scalar_index_.find(name);
+        if (it == scalar_index_.end()) {
+            scalar_index_[name] = scalars_.size();
+            scalars_.push_back({name, kind, def_override, false, "", synthesized});
+        } else {
+            auto& sc = scalars_[it->second];
+            if (!synthesized) sc.is_synthesized = false;
+            // Upgrade generic Int -> more specific kind (Float, Bool, IntList, StrList, Str)
+            if (sc.kind == ScalarKind::Int && kind != ScalarKind::Int) {
+                sc.kind = kind;
+            }
+            if (sc.default_override.empty() && !def_override.empty()) {
+                sc.default_override = def_override;
+            }
+        }
+    }
+
+    WeightRec& ensure_weight(const std::string& scope, const std::string& name, int rank) {
+        const std::string key = scope.empty() ? name : (scope + "." + name);
+        auto it = weight_index_.find(key);
+        if (it == weight_index_.end()) {
+            weight_index_[key] = weights_.size();
+            WeightRec wr;
+            wr.scope = scope;
+            wr.name  = name;
+            wr.rank  = rank;
+            wr.dim_vars.assign(static_cast<size_t>(std::max(0, rank)), -1);
+            wr.fixed_dims.assign(static_cast<size_t>(std::max(0, rank)), "");
+            for (int i = 0; i < rank; ++i) {
+                wr.dim_vars[static_cast<size_t>(i)] = new_dim();
+            }
+            weights_.push_back(std::move(wr));
+            if (scope.empty()) top_non_scalars_.insert(name);
+            return weights_.back();
+        }
+        auto& wr = weights_[it->second];
+        if (wr.rank == 0 && rank > 0) {
+            wr.rank = rank;
+            wr.dim_vars.resize(static_cast<size_t>(rank), -1);
+            wr.fixed_dims.resize(static_cast<size_t>(rank), "");
+            for (int i = 0; i < rank; ++i) {
+                if (wr.dim_vars[static_cast<size_t>(i)] < 0) {
+                    wr.dim_vars[static_cast<size_t>(i)] = new_dim();
+                }
+            }
+        }
+        return wr;
+    }
+
+    CacheRec& ensure_cache(const std::string& name, CacheMode mode, DType def_dtype, const std::string& def_len) {
+        auto it = cache_index_.find(name);
+        if (it == cache_index_.end()) {
+            cache_index_[name] = caches_.size();
+            CacheRec cr;
+            cr.name     = name;
+            cr.mode     = mode;
+            cr.dtype    = def_dtype;
+            cr.len_expr = def_len;
+            cr.dim_var  = new_dim();
+            caches_.push_back(std::move(cr));
+            top_non_scalars_.insert(name);
+            return caches_.back();
+        }
+        return caches_[it->second];
+    }
+
+    void ensure_prefix(const std::string& scope, const std::string& name) {
+        const std::string key = scope.empty() ? name : (scope + "." + name);
+        if (prefix_seen_.insert(key).second) {
+            prefixes_.push_back({scope, name});
+            if (scope.empty()) top_non_scalars_.insert(name);
+        }
+    }
+
+    void ensure_layer(const std::string& name, const std::string& count_expr) {
+        auto it = layer_index_.find(name);
+        if (it == layer_index_.end()) {
+            layer_index_[name] = layers_.size();
+            LayerRec lr;
+            lr.name       = name;
+            lr.count_expr = count_expr.empty() ? "n_layer" : count_expr;
+            lr.prefix_str = (name == "blk") ? "blk.{l}." : (name + ".{l}.");
+            layers_.push_back(std::move(lr));
+            top_non_scalars_.insert(name);
+        } else if (!count_expr.empty() && layers_[it->second].count_expr == "n_layer" && count_expr != "n_layer") {
+            layers_[it->second].count_expr = count_expr;
+        }
+    }
+
+    void ensure_block(const std::string& scope, const std::string& inst_name, const std::string& import_alias) {
+        const std::string key = scope.empty() ? inst_name : (scope + "." + inst_name);
+        if (block_seen_.insert(key).second) {
+            blocks_.push_back({scope, inst_name, import_alias});
+            if (scope.empty()) top_non_scalars_.insert(inst_name);
+        }
+    }
+
+    void inspect_imports() {
+        for (const auto& imp : mod_.imports) {
+            if (imp.alias.empty()) continue;
+            std::string sub_src, resolved_id, disk_path;
+            if (!resolve_oom_import(imp.path, base_dir_, sub_src, resolved_id, &disk_path)) continue;
+            OomModule sub_mod;
+            std::vector<Diagnostic> sdiags;
+            if (!parse_oom(sub_src, sub_mod, sdiags)) continue;
+
+            ImportedBlockInfo info;
+            info.alias = imp.alias;
+            if (sub_mod.arch_fn.present) {
+                for (const auto& st : sub_mod.arch_fn.body) {
+                    if (!st) continue;
+                    if (st->kind == Stmt::Kind::Weight || st->kind == Stmt::Kind::Cache ||
+                        st->kind == Stmt::Kind::Layer || st->kind == Stmt::Kind::Prefix ||
+                        st->kind == Stmt::Kind::Block) {
+                        info.is_stateful = true;
+                    } else if (st->kind == Stmt::Kind::Let && st->expr &&
+                               st->expr->kind == Expr::Kind::Call &&
+                               st->expr->lhs && st->expr->lhs->kind == Expr::Kind::Member &&
+                               st->expr->lhs->lhs && st->expr->lhs->lhs->kind == Expr::Kind::Ident &&
+                               st->expr->lhs->lhs->str_val == sub_mod.arch_fn.cfg_param) {
+                        const std::string& cm = st->expr->lhs->str_val;
+                        ScalarKind sk = ScalarKind::Int;
+                        if (cm == "float")         sk = ScalarKind::Float;
+                        else if (cm == "bool")     sk = ScalarKind::Bool;
+                        else if (cm == "str")      sk = ScalarKind::Str;
+                        else if (cm == "int_list") sk = ScalarKind::IntList;
+                        else if (cm == "str_list") sk = ScalarKind::StrList;
+                        std::string def_s;
+                        if (st->expr->args.size() >= 2 && st->expr->args[1].value) {
+                            def_s = pretty_arch_expr(st->expr->args[1].value);
+                        }
+                        info.required_scalars.emplace_back(st->name, sk, def_s);
+                    }
+                }
+            }
+            if (sub_mod.forward_fn.present) {
+                std::string sub_arch = "a";
+                for (const auto& p : sub_mod.forward_fn.params) {
+                    if (p.is_arch) {
+                        sub_arch = p.name;
+                    } else if (info.in_dim_expr.empty() && p.tensor_type.has_value() && !p.tensor_type->dims.empty()) {
+                        const auto& d = p.tensor_type->dims.back();
+                        if (!d.is_wildcard && !d.is_ellipsis) {
+                            info.in_dim_expr = pretty_arch_expr(d.expr, sub_arch);
+                        }
+                    }
+                }
+                if (sub_mod.forward_fn.has_return_type && !sub_mod.forward_fn.return_type.dims.empty()) {
+                    const auto& d = sub_mod.forward_fn.return_type.dims.back();
+                    if (!d.is_wildcard && !d.is_ellipsis) {
+                        info.out_dim_expr = pretty_arch_expr(d.expr, sub_arch);
+                    }
+                }
+            }
+            imports_[imp.alias] = std::move(info);
+        }
+    }
+
+    // Collect `a.<field>` scalar references inside a DimExpr / expression
+    void collect_expr_int_scalars(const ExprPtr& e, const std::string& arch_p) {
+        if (!e) return;
+        if (e->kind == Expr::Kind::Member && e->lhs && e->lhs->kind == Expr::Kind::Ident &&
+            e->lhs->str_val == arch_p) {
+            ensure_scalar(e->str_val, ScalarKind::Int);
+            return;
+        }
+        collect_expr_int_scalars(e->lhs, arch_p);
+        collect_expr_int_scalars(e->rhs, arch_p);
+        collect_expr_int_scalars(e->cond, arch_p);
+        for (const auto& a : e->args) collect_expr_int_scalars(a.value, arch_p);
+        for (const auto& el : e->elements) collect_expr_int_scalars(el, arch_p);
+    }
+
+    void collect_type_node_scalars(const TensorTypeNode& tn, const std::string& arch_p) {
+        for (const auto& d : tn.dims) {
+            if (!d.is_ellipsis && !d.is_wildcard && d.expr) {
+                collect_expr_int_scalars(d.expr, arch_p);
+            } else if (d.is_wildcard && d.default_expr) {
+                collect_expr_int_scalars(d.default_expr, arch_p);
+            }
+        }
+    }
+
+    int dim_from_dim_expr(const DimExpr& de, const std::string& arch_p, int priority) {
+        if (de.is_ellipsis || de.is_wildcard || !de.expr) return new_dim();
+        std::string s = pretty_arch_expr(de.expr, arch_p);
+        // Free symbolic batch/seq axes like B, L are not feature dims
+        if (s.empty() || s == "B" || s == "L" || s == "_") return new_dim();
+        collect_expr_int_scalars(de.expr, arch_p);
+        return new_dim(s, priority);
+    }
+
+    // Pre-scan statements to register `for l in 0..bound { let b = a.<layer>[l]; ... }`
+    void prescan_layers(const std::vector<StmtPtr>& stmts,
+                        const std::string&          arch_p,
+                        const std::string&          enclosing_loop_bound) {
+        std::unordered_map<std::string, std::string> candidate_idx_vars; // var -> layer_name
+        std::unordered_map<std::string, std::string> candidate_bounds;   // var -> bound_expr
+
+        std::function<void(const ExprPtr&)> scan_expr = [&](const ExprPtr& e) {
+            if (!e) return;
+            // Direct `a.blk[l].member`
+            if (e->kind == Expr::Kind::Member && e->lhs && e->lhs->kind == Expr::Kind::Index &&
+                e->lhs->lhs && e->lhs->lhs->kind == Expr::Kind::Member &&
+                e->lhs->lhs->lhs && e->lhs->lhs->lhs->kind == Expr::Kind::Ident &&
+                e->lhs->lhs->lhs->str_val == arch_p) {
+                ensure_layer(e->lhs->lhs->str_val, enclosing_loop_bound);
+            }
+            // `b.member` where `b` came from `let b = a.blk[l]`
+            if (e->kind == Expr::Kind::Member && e->lhs && e->lhs->kind == Expr::Kind::Ident) {
+                auto it = candidate_idx_vars.find(e->lhs->str_val);
+                if (it != candidate_idx_vars.end()) {
+                    ensure_layer(it->second, candidate_bounds[e->lhs->str_val]);
+                }
+            }
+            // `<stateful_import>(b)` or `<helper>(a, b)`
+            if (e->kind == Expr::Kind::Call) {
+                for (const auto& a : e->args) {
+                    if (a.value && a.value->kind == Expr::Kind::Ident) {
+                        auto it = candidate_idx_vars.find(a.value->str_val);
+                        if (it != candidate_idx_vars.end()) {
+                            ensure_layer(it->second, candidate_bounds[a.value->str_val]);
+                        }
+                    }
+                    scan_expr(a.value);
+                }
+            }
+            scan_expr(e->lhs);
+            scan_expr(e->rhs);
+            scan_expr(e->cond);
+            for (const auto& el : e->elements) scan_expr(el);
+        };
+
+        for (const auto& st : stmts) {
+            if (!st) continue;
+            if (st->kind == Stmt::Kind::For) {
+                std::string bnd = pretty_arch_expr(st->range_end, arch_p);
+                collect_expr_int_scalars(st->range_start, arch_p);
+                collect_expr_int_scalars(st->range_end, arch_p);
+                prescan_layers(st->body, arch_p, bnd);
+            } else if (st->kind == Stmt::Kind::Let && st->expr && st->expr->kind == Expr::Kind::Index &&
+                       st->expr->lhs && st->expr->lhs->kind == Expr::Kind::Member &&
+                       st->expr->lhs->lhs && st->expr->lhs->lhs->kind == Expr::Kind::Ident &&
+                       st->expr->lhs->lhs->str_val == arch_p) {
+                candidate_idx_vars[st->name] = st->expr->lhs->str_val;
+                candidate_bounds[st->name]   = enclosing_loop_bound;
+            } else if (st->kind == Stmt::Kind::If) {
+                scan_expr(st->expr);
+                prescan_layers(st->body, arch_p, enclosing_loop_bound);
+                prescan_layers(st->else_body, arch_p, enclosing_loop_bound);
+            } else {
+                scan_expr(st->expr);
+            }
+        }
+    }
+
+    // Parse an arch/layer member reference: returns true if `e` is `a.<field>` (scope="") or `b.<field>` (scope=layer)
+    bool parse_arch_or_layer_member(const ExprPtr&     e,
+                                    const std::string& arch_p,
+                                    std::string&       out_scope,
+                                    std::string&       out_name) const {
+        if (!e || e->kind != Expr::Kind::Member || !e->lhs) return false;
+        if (e->lhs->kind == Expr::Kind::Ident) {
+            if (e->lhs->str_val == arch_p) {
+                out_scope = "";
+                out_name  = e->str_val;
+                return true;
+            }
+            std::string lname = lookup_layer_var(e->lhs->str_val);
+            if (!lname.empty()) {
+                out_scope = lname;
+                out_name  = e->str_val;
+                return true;
+            }
+        } else if (e->lhs->kind == Expr::Kind::Index && e->lhs->lhs &&
+                   e->lhs->lhs->kind == Expr::Kind::Member && e->lhs->lhs->lhs &&
+                   e->lhs->lhs->lhs->kind == Expr::Kind::Ident &&
+                   e->lhs->lhs->lhs->str_val == arch_p) {
+            out_scope = e->lhs->lhs->str_val;
+            out_name  = e->str_val;
+            return true;
+        }
+        return false;
+    }
+
+    const NamedArg* find_call_arg(const ExprPtr& call, int pos_idx, const std::string& name) const {
+        int cur_pos = 0;
+        for (const auto& a : call->args) {
+            if (!a.name.empty()) {
+                if (!name.empty() && a.name == name) return &a;
+            } else {
+                if (pos_idx >= 0 && cur_pos == pos_idx) return &a;
+                ++cur_pos;
+            }
+        }
+        return nullptr;
+    }
+
+    // Analyze scalar/condition expressions to infer bool, int_list, str_list, float, int configs
+    void analyze_cond_expr(const ExprPtr& e, const std::string& arch_p) {
+        if (!e) return;
+        if (e->kind == Expr::Kind::Member && e->lhs && e->lhs->kind == Expr::Kind::Ident &&
+            e->lhs->str_val == arch_p) {
+            ensure_scalar(e->str_val, ScalarKind::Bool);
+            return;
+        }
+        if (e->kind == Expr::Kind::Unary && e->op == TokenKind::Bang) {
+            analyze_cond_expr(e->lhs, arch_p);
+            return;
+        }
+        if (e->kind == Expr::Kind::Binary && (e->op == TokenKind::AmpAmp || e->op == TokenKind::BarBar)) {
+            analyze_cond_expr(e->lhs, arch_p);
+            analyze_cond_expr(e->rhs, arch_p);
+            return;
+        }
+        if (e->kind == Expr::Kind::Binary &&
+            (e->op == TokenKind::EqEq || e->op == TokenKind::BangEq ||
+             e->op == TokenKind::Lt || e->op == TokenKind::LtEq ||
+             e->op == TokenKind::Gt || e->op == TokenKind::GtEq)) {
+            auto check_side = [&](const ExprPtr& side, const ExprPtr& other) {
+                const bool other_is_str   = (other && other->kind == Expr::Kind::StringLit);
+                const bool other_is_float = (other && other->kind == Expr::Kind::FloatLit);
+                const bool other_is_bool  = (other && other->kind == Expr::Kind::BoolLit);
+                if (side && side->kind == Expr::Kind::Index && side->lhs &&
+                    side->lhs->kind == Expr::Kind::Member && side->lhs->lhs &&
+                    side->lhs->lhs->kind == Expr::Kind::Ident && side->lhs->lhs->str_val == arch_p) {
+                    if (!layer_index_.count(side->lhs->str_val)) {
+                        ensure_scalar(side->lhs->str_val, other_is_str ? ScalarKind::StrList : ScalarKind::IntList);
+                    }
+                    return;
+                }
+                if (side && side->kind == Expr::Kind::Member && side->lhs &&
+                    side->lhs->kind == Expr::Kind::Ident && side->lhs->str_val == arch_p) {
+                    ScalarKind sk = ScalarKind::Int;
+                    if (other_is_str)        sk = ScalarKind::Str;
+                    else if (other_is_float) sk = ScalarKind::Float;
+                    else if (other_is_bool)  sk = ScalarKind::Bool;
+                    ensure_scalar(side->str_val, sk);
+                }
+            };
+            check_side(e->lhs, e->rhs);
+            check_side(e->rhs, e->lhs);
+            (void)visit_expr(e->lhs, arch_p);
+            (void)visit_expr(e->rhs, arch_p);
+            return;
+        }
+        (void)visit_expr(e, arch_p);
+    }
+
+    void visit_stmts(const std::vector<StmtPtr>& stmts,
+                     const std::string&          arch_p,
+                     const std::string&          cur_loop_bound,
+                     int                         expected_ret_dim) {
+        for (const auto& st : stmts) {
+            if (!st) continue;
+            switch (st->kind) {
+                case Stmt::Kind::Let: {
+                    // Check `let b = a.<layer>[l];`
+                    if (st->expr && st->expr->kind == Expr::Kind::Index &&
+                        st->expr->lhs && st->expr->lhs->kind == Expr::Kind::Member &&
+                        st->expr->lhs->lhs && st->expr->lhs->lhs->kind == Expr::Kind::Ident &&
+                        st->expr->lhs->lhs->str_val == arch_p &&
+                        layer_index_.count(st->expr->lhs->str_val)) {
+                        layer_var_env_.back()[st->name] = st->expr->lhs->str_val;
+                        break;
+                    }
+                    TensorInfo ti = visit_expr(st->expr, arch_p);
+                    if (st->type_ann.has_value()) {
+                        collect_type_node_scalars(*st->type_ann, arch_p);
+                        if (!st->type_ann->dims.empty()) {
+                            int ann_d = dim_from_dim_expr(st->type_ann->dims.back(), arch_p, /*priority=*/3);
+                            ti.feat_dim = unify_dim(ti.feat_dim, ann_d);
+                        }
+                        ti.dtype = st->type_ann->dtype;
+                    }
+                    if (ti.feat_dim < 0) ti.feat_dim = new_dim();
+                    var_env_.back()[st->name] = ti;
+                    break;
+                }
+                case Stmt::Kind::TupleLet: {
+                    std::vector<TensorInfo> elems = visit_tuple_expr(st->expr, arch_p, st->tuple_names.size());
+                    for (size_t i = 0; i < st->tuple_names.size(); ++i) {
+                        TensorInfo ti = (i < elems.size()) ? elems[i] : TensorInfo{DType::F32, 0, new_dim(), ""};
+                        if (ti.feat_dim < 0) ti.feat_dim = new_dim();
+                        var_env_.back()[st->tuple_names[i]] = ti;
+                    }
+                    break;
+                }
+                case Stmt::Kind::Assign: {
+                    TensorInfo rhs = visit_expr(st->expr, arch_p);
+                    if (auto* lhs = lookup_var(st->name)) {
+                        lhs->feat_dim = unify_dim(lhs->feat_dim, rhs.feat_dim);
+                        lhs->produced_by_linear = rhs.produced_by_linear;
+                    } else {
+                        if (rhs.feat_dim < 0) rhs.feat_dim = new_dim();
+                        var_env_.back()[st->name] = rhs;
+                    }
+                    break;
+                }
+                case Stmt::Kind::For: {
+                    collect_expr_int_scalars(st->range_start, arch_p);
+                    collect_expr_int_scalars(st->range_end, arch_p);
+                    std::string bnd = pretty_arch_expr(st->range_end, arch_p);
+                    push_scope();
+                    visit_stmts(st->body, arch_p, bnd, expected_ret_dim);
+                    pop_scope();
+                    break;
+                }
+                case Stmt::Kind::If: {
+                    analyze_cond_expr(st->expr, arch_p);
+                    push_scope();
+                    visit_stmts(st->body, arch_p, cur_loop_bound, expected_ret_dim);
+                    pop_scope();
+                    if (!st->else_body.empty()) {
+                        push_scope();
+                        visit_stmts(st->else_body, arch_p, cur_loop_bound, expected_ret_dim);
+                        pop_scope();
+                    }
+                    break;
+                }
+                case Stmt::Kind::Return: {
+                    TensorInfo rv = visit_expr(st->expr, arch_p);
+                    if (expected_ret_dim >= 0) {
+                        unify_dim(rv.feat_dim, expected_ret_dim);
+                    }
+                    if (!rv.produced_by_linear.empty()) {
+                        if (auto wit = weight_index_.find(rv.produced_by_linear); wit != weight_index_.end()) {
+                            weights_[wit->second].is_output_proj = true;
+                        }
+                    }
+                    break;
+                }
+                case Stmt::Kind::ExprStmt:
+                    (void)visit_expr(st->expr, arch_p);
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    std::vector<TensorInfo> visit_tuple_expr(const ExprPtr& e, const std::string& arch_p, size_t n_expected) {
+        std::vector<TensorInfo> out;
+        if (!e) return out;
+        if (e->kind == Expr::Kind::Pipe && e->rhs && e->rhs->kind == Expr::Kind::Call) {
+            TensorInfo lhs = visit_expr(e->lhs, arch_p);
+            const auto& call = e->rhs;
+            const std::string& op = call->str_val;
+            if (op == "split" || op == "slice_qkv") {
+                int n_parts = static_cast<int>(std::max<size_t>(2, n_expected));
+                if (op == "split") {
+                    if (const auto* a0 = find_call_arg(call, 0, "n")) {
+                        if (a0->value && a0->value->kind == Expr::Kind::IntLit && a0->value->int_val >= 2) {
+                            n_parts = static_cast<int>(a0->value->int_val);
+                        }
+                    }
+                } else {
+                    n_parts = 3;
+                }
+                int part_dim = new_dim();
+                if (lhs.feat_dim >= 0) {
+                    split_constraints_.push_back({lhs.feat_dim, part_dim, n_parts});
+                }
+                for (int i = 0; i < n_parts; ++i) {
+                    out.push_back({lhs.dtype, lhs.rank, part_dim, ""});
+                }
+                return out;
+            }
+            if (op == "topk") {
+                int k_dim = new_dim();
+                if (const auto* ka = find_call_arg(call, 0, "k")) {
+                    collect_expr_int_scalars(ka->value, arch_p);
+                    std::string ks = pretty_arch_expr(ka->value, arch_p);
+                    if (!ks.empty()) bind_dim(k_dim, ks, 3);
+                }
+                if (const auto* sa = find_call_arg(call, -1, "scale")) {
+                    record_typed_arg_scalar(sa->value, arch_p, ScalarKind::Float);
+                }
+                out.push_back({DType::F32, lhs.rank, k_dim, ""});
+                out.push_back({DType::I32, lhs.rank, k_dim, ""});
+                return out;
+            }
+            if (op == "hc_pre_mix") {
+                if (const auto* pa = find_call_arg(call, 0, "prefix")) {
+                    std::string sc, nm;
+                    if (parse_arch_or_layer_member(pa->value, arch_p, sc, nm)) {
+                        ensure_prefix(sc, nm);
+                    }
+                }
+                out.push_back({lhs.dtype, lhs.rank, lhs.feat_dim, ""});
+                out.push_back({lhs.dtype, lhs.rank, new_dim(), ""});
+                return out;
+            }
+        }
+        TensorInfo single = visit_expr(e, arch_p);
+        for (size_t i = 0; i < n_expected; ++i) {
+            out.push_back({single.dtype, single.rank, new_dim(), ""});
+        }
+        return out;
+    }
+
+    void record_typed_arg_scalar(const ExprPtr& val, const std::string& arch_p, ScalarKind sk) {
+        if (!val) return;
+        if (val->kind == Expr::Kind::Member && val->lhs && val->lhs->kind == Expr::Kind::Ident &&
+            val->lhs->str_val == arch_p) {
+            ensure_scalar(val->str_val, sk);
+            return;
+        }
+        if (sk == ScalarKind::Int) {
+            collect_expr_int_scalars(val, arch_p);
+        } else {
+            (void)visit_expr(val, arch_p);
+        }
+    }
+
+    std::string resolve_stateful_block_alias(const std::string& scope, const std::string& inst_name) const {
+        // 1. Check preserved `fn arch` block declaration
+        if (preserve_) {
+            const std::string key = scope.empty() ? inst_name : (scope + "." + inst_name);
+            auto it = preserve_->blocks.find(key);
+            if (it != preserve_->blocks.end() && !it->second.import_alias.empty()) {
+                return it->second.import_alias;
+            }
+        }
+        // 2. Exact match with imported alias
+        if (auto it = imports_.find(inst_name); it != imports_.end() && it->second.is_stateful) {
+            return inst_name;
+        }
+        // 3. Single stateful import fallback
+        std::string only_stateful;
+        int cnt = 0;
+        for (const auto& [al, info] : imports_) {
+            if (info.is_stateful) {
+                only_stateful = al;
+                ++cnt;
+            }
+        }
+        return (cnt == 1) ? only_stateful : "";
+    }
+
+    TensorInfo apply_imported_block(const TensorInfo&  lhs,
+                                    const std::string& scope,
+                                    const std::string& inst_name,
+                                    const std::string& alias,
+                                    const ExprPtr&     call,
+                                    const std::string& arch_p) {
+        ensure_block(scope, inst_name, alias);
+        TensorInfo out = lhs;
+        out.produced_by_linear.clear();
+
+        auto iit = imports_.find(alias);
+        if (iit == imports_.end()) return out;
+        const auto& binfo = iit->second;
+
+        // Collect call-site named scalar overrides so we don't duplicate overridden params
+        std::unordered_set<std::string> overridden;
+        for (const auto& a : call->args) {
+            if (!a.name.empty()) {
+                overridden.insert(a.name);
+                collect_expr_int_scalars(a.value, arch_p);
+            }
+        }
+        for (const auto& [sname, skind, sdef] : binfo.required_scalars) {
+            if (!overridden.count(sname)) {
+                ensure_scalar(sname, skind, sdef);
+            }
+        }
+        if (!binfo.in_dim_expr.empty() && !overridden.count(binfo.in_dim_expr)) {
+            bind_dim(lhs.feat_dim, binfo.in_dim_expr, /*priority=*/3);
+        }
+        if (!binfo.out_dim_expr.empty() && !overridden.count(binfo.out_dim_expr)) {
+            if (binfo.out_dim_expr == binfo.in_dim_expr) {
+                out.feat_dim = lhs.feat_dim;
+            } else {
+                out.feat_dim = new_dim(binfo.out_dim_expr, /*priority=*/3);
+            }
+        }
+        return out;
+    }
+
+    TensorInfo apply_pipe_op(const TensorInfo& lhs, const ExprPtr& rhs, const std::string& arch_p) {
+        TensorInfo out = lhs;
+        out.produced_by_linear.clear();
+        if (!rhs || rhs->kind != Expr::Kind::Call) return out;
+
+        // Method call on arch or layer: `x >> b.swiglu_ffn(...)` or `x >> a.ffn(...)`
+        if (rhs->lhs && rhs->lhs->kind == Expr::Kind::Member) {
+            std::string sc, nm;
+            if (parse_arch_or_layer_member(rhs->lhs, arch_p, sc, nm)) {
+                std::string alias = resolve_stateful_block_alias(sc, nm);
+                if (!alias.empty()) {
+                    return apply_imported_block(lhs, sc, nm, alias, rhs, arch_p);
+                }
+            }
+            for (const auto& a : rhs->args) (void)visit_expr(a.value, arch_p);
+            return out;
+        }
+
+        const std::string& op = rhs->str_val;
+
+        // Imported block / stateless import call: `x >> swiglu_ffn(b, ...)` or `x >> swiglu_ffn(...)`
+        if (auto iit = imports_.find(op); iit != imports_.end()) {
+            const auto& binfo = iit->second;
+            if (binfo.is_stateful) {
+                std::string scope;
+                for (const auto& a : rhs->args) {
+                    if (a.name.empty() && a.value && a.value->kind == Expr::Kind::Ident) {
+                        std::string ln = lookup_layer_var(a.value->str_val);
+                        if (!ln.empty()) {
+                            scope = ln;
+                            break;
+                        }
+                    }
+                }
+                return apply_imported_block(lhs, scope, op, op, rhs, arch_p);
+            }
+            for (const auto& a : rhs->args) (void)visit_expr(a.value, arch_p);
+            return out;
+        }
+
+        // Helper function call: `x >> my_helper(a, b, ...)`
+        if (auto hit = helper_map_.find(op); hit != helper_map_.end()) {
+            const HelperFn* hf = hit->second;
+            if (active_helpers_.insert(hf->name).second) {
+                std::string h_arch = arch_p;
+                std::unordered_map<std::string, std::string> h_layers;
+                push_scope();
+                size_t call_pos = 0;
+                bool bound_piped = false;
+                for (const auto& hp : hf->params) {
+                    if (hp.kind == HelperParam::Kind::Arch) {
+                        h_arch = hp.name;
+                        ++call_pos;
+                    } else if (hp.kind == HelperParam::Kind::Layer) {
+                        std::string lname = hp.layer_group;
+                        if (call_pos < rhs->args.size() && rhs->args[call_pos].value &&
+                            rhs->args[call_pos].value->kind == Expr::Kind::Ident) {
+                            std::string mapped = lookup_layer_var(rhs->args[call_pos].value->str_val);
+                            if (!mapped.empty()) lname = mapped;
+                        }
+                        if (!lname.empty()) {
+                            layer_var_env_.back()[hp.name] = lname;
+                            ensure_layer(lname, "");
+                        }
+                        ++call_pos;
+                    } else if (hp.kind == HelperParam::Kind::Tensor && !bound_piped) {
+                        bound_piped = true;
+                        TensorInfo pt = lhs;
+                        if (hp.tensor_type.has_value()) {
+                            collect_type_node_scalars(*hp.tensor_type, h_arch);
+                            if (!hp.tensor_type->dims.empty()) {
+                                int td = dim_from_dim_expr(hp.tensor_type->dims.back(), h_arch, 3);
+                                pt.feat_dim = unify_dim(pt.feat_dim, td);
+                            }
+                        }
+                        var_env_.back()[hp.name] = pt;
+                    } else {
+                        if (call_pos < rhs->args.size()) {
+                            TensorInfo at = visit_expr(rhs->args[call_pos].value, arch_p);
+                            var_env_.back()[hp.name] = at;
+                        }
+                        ++call_pos;
+                    }
+                }
+                int h_ret = new_dim();
+                if (hf->has_return_type) {
+                    collect_type_node_scalars(hf->return_type, h_arch);
+                    if (!hf->return_type.dims.empty()) {
+                        int rd = dim_from_dim_expr(hf->return_type.dims.back(), h_arch, 3);
+                        h_ret = unify_dim(h_ret, rd);
+                    }
+                }
+                visit_stmts(hf->body, h_arch, "", h_ret);
+                pop_scope();
+                active_helpers_.erase(hf->name);
+                out.feat_dim = h_ret;
+                return out;
+            }
+        }
+
+        // ---- Built-in Operators ----
+
+        if (op == "embedding") {
+            out.dtype = DType::F32;
+            out.rank  = lhs.rank + 1;
+            int emb_d = new_dim();
+            if (const auto* wa = find_call_arg(rhs, 0, "weight")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(wa->value, arch_p, sc, nm)) {
+                    auto& wr = ensure_weight(sc, nm, 2);
+                    wr.is_embedding = true;
+                    emb_d = wr.dim_vars[0];
+                    if (ret_feat_dim_ >= 0 && resolve_dim_sym(ret_feat_dim_) == "n_vocab") {
+                        unify_dim(wr.dim_vars[1], ret_feat_dim_);
+                    }
+                }
+            }
+            out.feat_dim = emb_d;
+            return out;
+        }
+
+        if (op == "linear") {
+            int out_d = new_dim();
+            std::string wkey;
+            if (const auto* wa = find_call_arg(rhs, 0, "weight")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(wa->value, arch_p, sc, nm)) {
+                    auto& wr = ensure_weight(sc, nm, 2);
+                    unify_dim(wr.dim_vars[0], lhs.feat_dim);
+                    out_d = wr.dim_vars[1];
+                    wkey  = sc.empty() ? nm : (sc + "." + nm);
+                    if (nm.find("output") != std::string::npos || nm.find("down") != std::string::npos ||
+                        nm.find("attn_") != std::string::npos || nm.find("lm_head") != std::string::npos) {
+                        wr.is_output_proj = true;
+                    }
+                }
+            }
+            if (const auto* ba = find_call_arg(rhs, 1, "bias")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(ba->value, arch_p, sc, nm)) {
+                    auto& br = ensure_weight(sc, nm, 1);
+                    br.is_bias = true;
+                    unify_dim(br.dim_vars[0], out_d);
+                }
+            }
+            out.feat_dim           = out_d;
+            out.produced_by_linear = wkey;
+            return out;
+        }
+
+        if (op == "rmsnorm") {
+            int hd_dim = -1;
+            if (const auto* ha = find_call_arg(rhs, -1, "head_dim")) {
+                collect_expr_int_scalars(ha->value, arch_p);
+                std::string hs = pretty_arch_expr(ha->value, arch_p);
+                if (!hs.empty()) {
+                    hd_dim = new_dim(hs, 3);
+                    if (hs == "head_dim") used_head_dim_ = true;
+                }
+            }
+            if (const auto* ea = find_call_arg(rhs, -1, "eps")) {
+                record_typed_arg_scalar(ea->value, arch_p, ScalarKind::Float);
+            }
+            if (const auto* ao = find_call_arg(rhs, -1, "add_one")) {
+                record_typed_arg_scalar(ao->value, arch_p, ScalarKind::Bool);
+            }
+            if (const auto* wa = find_call_arg(rhs, 0, "weight")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(wa->value, arch_p, sc, nm)) {
+                    auto& wr = ensure_weight(sc, nm, 1);
+                    wr.is_norm = true;
+                    unify_dim(wr.dim_vars[0], (hd_dim >= 0) ? hd_dim : lhs.feat_dim);
+                }
+            }
+            return out;
+        }
+
+        if (op == "layernorm" || op == "groupnorm") {
+            if (const auto* ea = find_call_arg(rhs, -1, "eps")) {
+                record_typed_arg_scalar(ea->value, arch_p, ScalarKind::Float);
+            }
+            if (const auto* ga = find_call_arg(rhs, -1, "groups")) {
+                record_typed_arg_scalar(ga->value, arch_p, ScalarKind::Int);
+            }
+            if (const auto* wa = find_call_arg(rhs, 0, "weight")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(wa->value, arch_p, sc, nm)) {
+                    auto& wr = ensure_weight(sc, nm, 1);
+                    wr.is_norm = true;
+                    unify_dim(wr.dim_vars[0], lhs.feat_dim);
+                }
+            }
+            if (const auto* ba = find_call_arg(rhs, 1, "bias")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(ba->value, arch_p, sc, nm)) {
+                    auto& br = ensure_weight(sc, nm, 1);
+                    br.is_bias = true;
+                    unify_dim(br.dim_vars[0], lhs.feat_dim);
+                }
+            }
+            return out;
+        }
+
+        if (op == "rope_neox") {
+            std::string nh_str, hd_str;
+            if (const auto* nha = find_call_arg(rhs, -1, "n_head")) {
+                collect_expr_int_scalars(nha->value, arch_p);
+                nh_str = pretty_arch_expr(nha->value, arch_p);
+            }
+            if (const auto* hda = find_call_arg(rhs, -1, "head_dim")) {
+                collect_expr_int_scalars(hda->value, arch_p);
+                hd_str = pretty_arch_expr(hda->value, arch_p);
+            }
+            if (const auto* rba = find_call_arg(rhs, -1, "rope_base")) {
+                record_typed_arg_scalar(rba->value, arch_p, ScalarKind::Float);
+            }
+            if (const auto* rfa = find_call_arg(rhs, -1, "rotary_factor")) {
+                record_typed_arg_scalar(rfa->value, arch_p, ScalarKind::Float);
+            }
+            if (const auto* ia = find_call_arg(rhs, -1, "interleaved")) {
+                record_typed_arg_scalar(ia->value, arch_p, ScalarKind::Bool);
+            }
+            if (const auto* fa = find_call_arg(rhs, 0, "freqs")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(fa->value, arch_p, sc, nm)) {
+                    auto& wr = ensure_weight(sc, nm, 1);
+                    bind_dim(wr.dim_vars[0], hd_str.empty() ? "head_dim / 2" : (hd_str + " / 2"), 2);
+                }
+            }
+            if (!nh_str.empty()) {
+                saw_attn_heads_ = true;
+                if (hd_str.empty() || hd_str == "head_dim") used_head_dim_ = true;
+                if (nh_str == "n_head" && (hd_str.empty() || hd_str == "head_dim")) {
+                    used_q_dim_ = true;
+                    bind_dim(lhs.feat_dim, "q_dim", 2);
+                } else if (nh_str == "n_head_kv" && (hd_str.empty() || hd_str == "head_dim")) {
+                    used_kv_dim_ = true;
+                    bind_dim(lhs.feat_dim, "kv_dim", 2);
+                } else {
+                    const std::string eff_hd = hd_str.empty() ? "head_dim" : hd_str;
+                    bind_dim(lhs.feat_dim, nh_str + " * " + eff_hd, 2);
+                }
+            }
+            return out;
+        }
+
+        if (op == "gqa_attention" || op == "bidir_attention" || op == "cross_attention") {
+            TensorInfo k_info, v_info;
+            if (const auto* ka = find_call_arg(rhs, 0, "k")) k_info = visit_expr(ka->value, arch_p);
+            if (const auto* va = find_call_arg(rhs, 1, "v")) v_info = visit_expr(va->value, arch_p);
+
+            std::string nh_str, nkv_str, hd_str;
+            if (const auto* nha = find_call_arg(rhs, -1, "n_head")) {
+                collect_expr_int_scalars(nha->value, arch_p);
+                nh_str = pretty_arch_expr(nha->value, arch_p);
+            }
+            if (const auto* nkva = find_call_arg(rhs, -1, "n_head_kv")) {
+                collect_expr_int_scalars(nkva->value, arch_p);
+                nkv_str = pretty_arch_expr(nkva->value, arch_p);
+            }
+            if (const auto* hda = find_call_arg(rhs, -1, "head_dim")) {
+                collect_expr_int_scalars(hda->value, arch_p);
+                hd_str = pretty_arch_expr(hda->value, arch_p);
+            }
+            if (const auto* sca = find_call_arg(rhs, -1, "softcap")) {
+                record_typed_arg_scalar(sca->value, arch_p, ScalarKind::Float);
+            }
+            if (const auto* swa = find_call_arg(rhs, -1, "window")) {
+                record_typed_arg_scalar(swa->value, arch_p, ScalarKind::Int);
+            }
+            if (const auto* sw2 = find_call_arg(rhs, -1, "sliding_window")) {
+                record_typed_arg_scalar(sw2->value, arch_p, ScalarKind::Int);
+            }
+            if (const auto* ca = find_call_arg(rhs, -1, "causal")) {
+                record_typed_arg_scalar(ca->value, arch_p, ScalarKind::Bool);
+            }
+            if (const auto* sa = find_call_arg(rhs, -1, "scale")) {
+                record_typed_arg_scalar(sa->value, arch_p, ScalarKind::Float);
+            }
+
+            if (k_info.feat_dim >= 0 && v_info.feat_dim >= 0) {
+                unify_dim(k_info.feat_dim, v_info.feat_dim);
+            }
+            if (!nh_str.empty() || !nkv_str.empty() || !hd_str.empty()) {
+                saw_attn_heads_ = true;
+                if (hd_str.empty() || hd_str == "head_dim") used_head_dim_ = true;
+                if (nh_str == "n_head" && (hd_str.empty() || hd_str == "head_dim")) {
+                    used_q_dim_ = true;
+                    bind_dim(lhs.feat_dim, "q_dim", 2);
+                } else if (!nh_str.empty()) {
+                    bind_dim(lhs.feat_dim, nh_str + " * " + (hd_str.empty() ? "head_dim" : hd_str), 2);
+                }
+                if (nkv_str == "n_head_kv" && (hd_str.empty() || hd_str == "head_dim")) {
+                    used_kv_dim_ = true;
+                    if (k_info.feat_dim >= 0) bind_dim(k_info.feat_dim, "kv_dim", 2);
+                    if (v_info.feat_dim >= 0) bind_dim(v_info.feat_dim, "kv_dim", 2);
+                } else if (!nkv_str.empty()) {
+                    const std::string kv_e = nkv_str + " * " + (hd_str.empty() ? "head_dim" : hd_str);
+                    if (k_info.feat_dim >= 0) bind_dim(k_info.feat_dim, kv_e, 2);
+                    if (v_info.feat_dim >= 0) bind_dim(v_info.feat_dim, kv_e, 2);
+                } else if (op == "bidir_attention" || op == "cross_attention") {
+                    if (k_info.feat_dim >= 0) unify_dim(k_info.feat_dim, lhs.feat_dim);
+                    if (v_info.feat_dim >= 0) unify_dim(v_info.feat_dim, lhs.feat_dim);
+                }
+            }
+            return out;
+        }
+
+        if (op == "cache_append") {
+            if (const auto* ca = find_call_arg(rhs, 0, "cache")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(ca->value, arch_p, sc, nm)) {
+                    auto& cr = ensure_cache(nm, CacheMode::Append, DType::F16, "0");
+                    unify_dim(cr.dim_var, lhs.feat_dim);
+                }
+            }
+            return out;
+        }
+
+        if (op == "cache_ring") {
+            std::string win_expr = "4";
+            if (const auto* wa = find_call_arg(rhs, 1, "ring_len")) {
+                collect_expr_int_scalars(wa->value, arch_p);
+                std::string s = pretty_arch_expr(wa->value, arch_p);
+                if (!s.empty()) win_expr = s;
+            } else if (const auto* wa2 = find_call_arg(rhs, -1, "window")) {
+                collect_expr_int_scalars(wa2->value, arch_p);
+                std::string s = pretty_arch_expr(wa2->value, arch_p);
+                if (!s.empty()) win_expr = s;
+            }
+            if (const auto* ca = find_call_arg(rhs, 0, "cache")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(ca->value, arch_p, sc, nm)) {
+                    auto& cr = ensure_cache(nm, CacheMode::Ring, DType::F16, win_expr);
+                    cr.len_expr = win_expr;
+                    unify_dim(cr.dim_var, lhs.feat_dim);
+                }
+            }
+            return out;
+        }
+
+        if (op == "cache_set") {
+            if (const auto* ca = find_call_arg(rhs, 0, "cache")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(ca->value, arch_p, sc, nm)) {
+                    auto& cr = ensure_cache(nm, CacheMode::Set, DType::F32, "1");
+                    unify_dim(cr.dim_var, lhs.feat_dim);
+                }
+            }
+            return out;
+        }
+
+        if (op == "add" || op == "residual_add" || op == "sub" || op == "mul" || op == "div" ||
+            op == "min" || op == "max") {
+            if (const auto* oa = find_call_arg(rhs, 0, "other")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(oa->value, arch_p, sc, nm)) {
+                    // 1D weight broadcast (unless explicitly known scalar)
+                    if (!sc.empty() || !scalar_index_.count(nm)) {
+                        auto& wr = ensure_weight(sc, nm, 1);
+                        if (op == "add" || op == "sub") wr.is_bias = true;
+                        else wr.is_norm = true;
+                        unify_dim(wr.dim_vars[0], lhs.feat_dim);
+                    }
+                } else {
+                    TensorInfo ot = visit_expr(oa->value, arch_p);
+                    if (ot.feat_dim >= 0) {
+                        unify_dim(lhs.feat_dim, ot.feat_dim);
+                    }
+                }
+            }
+            return out;
+        }
+
+        if (op == "swiglu" || op == "geglu") {
+            if (!lhs.produced_by_linear.empty()) {
+                if (auto wit = weight_index_.find(lhs.produced_by_linear); wit != weight_index_.end()) {
+                    weights_[wit->second].prefer_he_init = true;
+                }
+            }
+            if (const auto* ga = find_call_arg(rhs, 0, "gate")) {
+                TensorInfo gt = visit_expr(ga->value, arch_p);
+                if (!gt.produced_by_linear.empty()) {
+                    if (auto wit = weight_index_.find(gt.produced_by_linear); wit != weight_index_.end()) {
+                        weights_[wit->second].prefer_he_init = true;
+                    }
+                }
+                if (gt.feat_dim >= 0) {
+                    unify_dim(lhs.feat_dim, gt.feat_dim);
+                }
+            }
+            return out;
+        }
+
+        if (op == "relu" || op == "gelu" || op == "silu") {
+            if (!lhs.produced_by_linear.empty()) {
+                if (auto wit = weight_index_.find(lhs.produced_by_linear); wit != weight_index_.end()) {
+                    weights_[wit->second].prefer_he_init = true;
+                }
+            }
+            return out;
+        }
+
+        if (op == "conv1d") {
+            int out_d = new_dim();
+            std::string k_expr = "3";
+            if (const auto* ka = find_call_arg(rhs, -1, "kernel")) {
+                collect_expr_int_scalars(ka->value, arch_p);
+                k_expr = pretty_arch_expr(ka->value, arch_p);
+            } else if (const auto* ka2 = find_call_arg(rhs, -1, "kernel_size")) {
+                collect_expr_int_scalars(ka2->value, arch_p);
+                k_expr = pretty_arch_expr(ka2->value, arch_p);
+            }
+            for (const char* ia : {"stride", "padding", "dilation", "groups"}) {
+                if (const auto* a = find_call_arg(rhs, -1, ia)) collect_expr_int_scalars(a->value, arch_p);
+            }
+            if (const auto* wa = find_call_arg(rhs, 0, "weight")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(wa->value, arch_p, sc, nm)) {
+                    auto& wr = ensure_weight(sc, nm, 3);
+                    wr.is_conv = true;
+                    unify_dim(wr.dim_vars[0], lhs.feat_dim);
+                    bind_dim(wr.dim_vars[1], k_expr, 2);
+                    out_d = wr.dim_vars[2];
+                }
+            }
+            if (const auto* ba = find_call_arg(rhs, 1, "bias")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(ba->value, arch_p, sc, nm)) {
+                    auto& br = ensure_weight(sc, nm, 1);
+                    br.is_bias = true;
+                    unify_dim(br.dim_vars[0], out_d);
+                }
+            }
+            out.feat_dim = out_d;
+            return out;
+        }
+
+        if (op == "conv2d") {
+            int out_d = new_dim();
+            std::string kh_expr = "3", kw_expr = "3";
+            if (const auto* kha = find_call_arg(rhs, -1, "kernel_h")) {
+                collect_expr_int_scalars(kha->value, arch_p);
+                kh_expr = pretty_arch_expr(kha->value, arch_p);
+            }
+            if (const auto* kwa = find_call_arg(rhs, -1, "kernel_w")) {
+                collect_expr_int_scalars(kwa->value, arch_p);
+                kw_expr = pretty_arch_expr(kwa->value, arch_p);
+            }
+            for (const char* ia : {"stride", "padding", "dilation", "groups", "in_h", "in_w"}) {
+                if (const auto* a = find_call_arg(rhs, -1, ia)) collect_expr_int_scalars(a->value, arch_p);
+            }
+            bool is_depthwise = false;
+            if (const auto* ga = find_call_arg(rhs, -1, "groups")) {
+                std::string gs = pretty_arch_expr(ga->value, arch_p);
+                if (!gs.empty() && gs != "1") is_depthwise = true;
+            }
+            if (const auto* wa = find_call_arg(rhs, 0, "weight")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(wa->value, arch_p, sc, nm)) {
+                    auto& wr = ensure_weight(sc, nm, 4);
+                    wr.is_conv = true;
+                    if (is_depthwise) bind_dim(wr.dim_vars[0], "1", 2);
+                    else unify_dim(wr.dim_vars[0], lhs.feat_dim);
+                    bind_dim(wr.dim_vars[1], kh_expr, 2);
+                    bind_dim(wr.dim_vars[2], kw_expr, 2);
+                    out_d = wr.dim_vars[3];
+                }
+            }
+            if (const auto* ba = find_call_arg(rhs, 1, "bias")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(ba->value, arch_p, sc, nm)) {
+                    auto& br = ensure_weight(sc, nm, 1);
+                    br.is_bias = true;
+                    unify_dim(br.dim_vars[0], out_d);
+                }
+            }
+            out.feat_dim = out_d;
+            return out;
+        }
+
+        if (op == "hc_pre_mix" || op == "hc_final_mix" || op == "sparse_moe") {
+            if (const auto* pa = find_call_arg(rhs, 0, "prefix")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(pa->value, arch_p, sc, nm)) {
+                    ensure_prefix(sc, nm);
+                }
+            }
+            return out;
+        }
+
+        if (op == "ple_layer") {
+            if (const auto* pa = find_call_arg(rhs, 0, "prefix")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(pa->value, arch_p, sc, nm)) ensure_prefix(sc, nm);
+            }
+            if (const auto* c1 = find_call_arg(rhs, 2, "tok_cache")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(c1->value, arch_p, sc, nm)) {
+                    auto& cr = ensure_cache(nm, CacheMode::Ring, DType::I32, "3");
+                    bind_dim(cr.dim_var, "1", 1);
+                }
+            }
+            if (const auto* c2 = find_call_arg(rhs, 3, "conv_cache")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(c2->value, arch_p, sc, nm)) {
+                    auto& cr = ensure_cache(nm, CacheMode::Ring, DType::F32, "4");
+                    unify_dim(cr.dim_var, lhs.feat_dim);
+                }
+            }
+            return out;
+        }
+
+        if (op == "gated_deltanet") {
+            if (const auto* pa = find_call_arg(rhs, 0, "prefix")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(pa->value, arch_p, sc, nm)) ensure_prefix(sc, nm);
+            }
+            if (const auto* c1 = find_call_arg(rhs, 1, "conv_cache")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(c1->value, arch_p, sc, nm)) {
+                    auto& cr = ensure_cache(nm, CacheMode::Ring, DType::F32, "4");
+                    unify_dim(cr.dim_var, lhs.feat_dim);
+                }
+            }
+            if (const auto* c2 = find_call_arg(rhs, 2, "state_cache")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(c2->value, arch_p, sc, nm)) {
+                    auto& cr = ensure_cache(nm, CacheMode::Set, DType::F32, "1");
+                    unify_dim(cr.dim_var, lhs.feat_dim);
+                }
+            }
+            return out;
+        }
+
+        if (op == "qsa_attention") {
+            if (const auto* pa = find_call_arg(rhs, 0, "prefix")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(pa->value, arch_p, sc, nm)) ensure_prefix(sc, nm);
+            }
+            for (int ci = 1; ci <= 3; ++ci) {
+                if (const auto* ca = find_call_arg(rhs, ci, "")) {
+                    std::string sc, nm;
+                    if (parse_arch_or_layer_member(ca->value, arch_p, sc, nm)) {
+                        auto& cr = ensure_cache(nm, CacheMode::Append, DType::F16, "0");
+                        if (used_kv_dim_) bind_dim(cr.dim_var, "kv_dim", 1);
+                        else unify_dim(cr.dim_var, lhs.feat_dim);
+                    }
+                }
+            }
+            return out;
+        }
+
+        if (op == "dispatch_experts") {
+            // dispatch_experts(idx, probs, gate_w, up_w, down_w, act=...)
+            if (const auto* ia = find_call_arg(rhs, 0, "idx")) (void)visit_expr(ia->value, arch_p);
+            if (const auto* pa = find_call_arg(rhs, 1, "probs")) (void)visit_expr(pa->value, arch_p);
+            int exp_n  = new_dim("n_experts", 1);
+            int exp_ff = new_dim("n_ff", 1);
+            ensure_scalar("n_experts", ScalarKind::Int);
+            ensure_scalar("n_ff", ScalarKind::Int);
+            if (const auto* ga = find_call_arg(rhs, 2, "gate")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(ga->value, arch_p, sc, nm)) {
+                    auto& wr = ensure_weight(sc, nm, 3);
+                    wr.prefer_he_init = true;
+                    unify_dim(wr.dim_vars[0], exp_n);
+                    unify_dim(wr.dim_vars[1], lhs.feat_dim);
+                    unify_dim(wr.dim_vars[2], exp_ff);
+                }
+            }
+            if (const auto* ua = find_call_arg(rhs, 3, "up")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(ua->value, arch_p, sc, nm)) {
+                    auto& wr = ensure_weight(sc, nm, 3);
+                    wr.prefer_he_init = true;
+                    unify_dim(wr.dim_vars[0], exp_n);
+                    unify_dim(wr.dim_vars[1], lhs.feat_dim);
+                    unify_dim(wr.dim_vars[2], exp_ff);
+                }
+            }
+            if (const auto* da = find_call_arg(rhs, 4, "down")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(da->value, arch_p, sc, nm)) {
+                    auto& wr = ensure_weight(sc, nm, 3);
+                    wr.is_output_proj = true;
+                    unify_dim(wr.dim_vars[0], exp_n);
+                    unify_dim(wr.dim_vars[1], exp_ff);
+                    unify_dim(wr.dim_vars[2], lhs.feat_dim);
+                }
+            }
+            return out;
+        }
+
+        if (op == "concat") {
+            std::vector<int> in_ds;
+            if (lhs.feat_dim >= 0) in_ds.push_back(lhs.feat_dim);
+            for (const auto& a : rhs->args) {
+                if (a.name.empty()) {
+                    TensorInfo ot = visit_expr(a.value, arch_p);
+                    if (ot.feat_dim >= 0) in_ds.push_back(ot.feat_dim);
+                }
+            }
+            int od = new_dim();
+            concat_constraints_.push_back({od, std::move(in_ds)});
+            out.feat_dim = od;
+            return out;
+        }
+
+        if (op == "slice" || op == "slice_feat") {
+            if (const auto* la = find_call_arg(rhs, 1, "len")) {
+                collect_expr_int_scalars(la->value, arch_p);
+                std::string ls = pretty_arch_expr(la->value, arch_p);
+                out.feat_dim = ls.empty() ? new_dim() : new_dim(ls, 3);
+                return out;
+            }
+            out.feat_dim = new_dim();
+            return out;
+        }
+
+        if (op == "scale") {
+            if (const auto* fa = find_call_arg(rhs, 0, "factor")) {
+                std::string sc, nm;
+                if (parse_arch_or_layer_member(fa->value, arch_p, sc, nm)) {
+                    if (!sc.empty()) {
+                        auto& wr = ensure_weight(sc, nm, 1);
+                        bind_dim(wr.dim_vars[0], "1", 2);
+                    } else {
+                        ensure_scalar(nm, ScalarKind::Float);
+                    }
+                } else {
+                    (void)visit_expr(fa->value, arch_p);
+                }
+            }
+            return out;
+        }
+
+        if (op == "logit_softcap" || op == "l2_norm" || op == "add_scalar" || op == "clamp") {
+            for (const auto& a : rhs->args) {
+                record_typed_arg_scalar(a.value, arch_p, ScalarKind::Float);
+            }
+            return out;
+        }
+
+        // Default: shape-preserving op (sigmoid, tanh, softmax, exp, log, sqrt, rsqrt, mean_pool, etc.)
+        for (const auto& a : rhs->args) {
+            (void)visit_expr(a.value, arch_p);
+        }
+        return out;
+    }
+
+    TensorInfo visit_expr(const ExprPtr& e, const std::string& arch_p) {
+        if (!e) return {DType::F32, 0, -1, ""};
+        switch (e->kind) {
+            case Expr::Kind::Ident: {
+                if (auto* v = lookup_var(e->str_val)) return *v;
+                return {DType::F32, 0, -1, ""};
+            }
+            case Expr::Kind::Pipe: {
+                TensorInfo l = visit_expr(e->lhs, arch_p);
+                return apply_pipe_op(l, e->rhs, arch_p);
+            }
+            case Expr::Kind::Ternary: {
+                analyze_cond_expr(e->cond, arch_p);
+                TensorInfo t = visit_expr(e->lhs, arch_p);
+                TensorInfo f = visit_expr(e->rhs, arch_p);
+                TensorInfo out = t;
+                out.feat_dim = unify_dim(t.feat_dim, f.feat_dim);
+                out.produced_by_linear.clear();
+                return out;
+            }
+            case Expr::Kind::Unary:
+                return visit_expr(e->lhs, arch_p);
+            case Expr::Kind::Binary: {
+                if (e->op == TokenKind::EqEq || e->op == TokenKind::BangEq ||
+                    e->op == TokenKind::Lt || e->op == TokenKind::LtEq ||
+                    e->op == TokenKind::Gt || e->op == TokenKind::GtEq) {
+                    auto check_cmp_side = [&](const ExprPtr& side, const ExprPtr& other) {
+                        const bool other_is_str   = (other && other->kind == Expr::Kind::StringLit);
+                        const bool other_is_float = (other && other->kind == Expr::Kind::FloatLit);
+                        const bool other_is_bool  = (other && other->kind == Expr::Kind::BoolLit);
+                        if (side && side->kind == Expr::Kind::Index && side->lhs &&
+                            side->lhs->kind == Expr::Kind::Member && side->lhs->lhs &&
+                            side->lhs->lhs->kind == Expr::Kind::Ident && side->lhs->lhs->str_val == arch_p) {
+                            if (!layer_index_.count(side->lhs->str_val)) {
+                                ensure_scalar(side->lhs->str_val, other_is_str ? ScalarKind::StrList : ScalarKind::IntList);
+                            }
+                            return;
+                        }
+                        if (side && side->kind == Expr::Kind::Member && side->lhs &&
+                            side->lhs->kind == Expr::Kind::Ident && side->lhs->str_val == arch_p) {
+                            ScalarKind sk = ScalarKind::Int;
+                            if (other_is_str)        sk = ScalarKind::Str;
+                            else if (other_is_float) sk = ScalarKind::Float;
+                            else if (other_is_bool)  sk = ScalarKind::Bool;
+                            ensure_scalar(side->str_val, sk);
+                        }
+                    };
+                    check_cmp_side(e->lhs, e->rhs);
+                    check_cmp_side(e->rhs, e->lhs);
+                    (void)visit_expr(e->lhs, arch_p);
+                    (void)visit_expr(e->rhs, arch_p);
+                    return {DType::F32, 0, -1, ""};
+                }
+                if (e->op == TokenKind::AmpAmp || e->op == TokenKind::BarBar) {
+                    analyze_cond_expr(e->lhs, arch_p);
+                    analyze_cond_expr(e->rhs, arch_p);
+                    return {DType::F32, 0, -1, ""};
+                }
+                TensorInfo l = visit_expr(e->lhs, arch_p);
+                TensorInfo r = visit_expr(e->rhs, arch_p);
+                // Check infix tensor + weight/scalar broadcast
+                auto handle_tensor_member = [&](const TensorInfo& tinfo, const ExprPtr& other) {
+                    if (tinfo.feat_dim < 0 || !other) return;
+                    std::string sc, nm;
+                    if (!parse_arch_or_layer_member(other, arch_p, sc, nm)) return;
+                    if (sc.empty()) {
+                        // Top-level `a.<field>` in infix tensor arithmetic: check if preserved as scalar or float eps/scale
+                        bool treat_as_scalar = false;
+                        if (preserve_ && preserve_->scalars.count(nm)) treat_as_scalar = true;
+                        else if (nm == "eps" || nm == "rms_eps" || nm == "ln_eps" ||
+                                 nm.find("eps") != std::string::npos || nm == "routed_scale") {
+                            treat_as_scalar = true;
+                        }
+                        if (treat_as_scalar) {
+                            ensure_scalar(nm, ScalarKind::Float);
+                            return;
+                        }
+                    }
+                    auto& wr = ensure_weight(sc, nm, 1);
+                    if (e->op == TokenKind::Plus || e->op == TokenKind::Minus) wr.is_bias = true;
+                    else wr.is_norm = true;
+                    unify_dim(wr.dim_vars[0], tinfo.feat_dim);
+                };
+                if (l.feat_dim >= 0 && r.feat_dim >= 0) {
+                    TensorInfo out = l;
+                    out.feat_dim = unify_dim(l.feat_dim, r.feat_dim);
+                    out.produced_by_linear.clear();
+                    return out;
+                }
+                if (l.feat_dim >= 0) {
+                    handle_tensor_member(l, e->rhs);
+                    l.produced_by_linear.clear();
+                    return l;
+                }
+                if (r.feat_dim >= 0) {
+                    handle_tensor_member(r, e->lhs);
+                    r.produced_by_linear.clear();
+                    return r;
+                }
+                // Pure scalar arithmetic
+                collect_expr_int_scalars(e->lhs, arch_p);
+                collect_expr_int_scalars(e->rhs, arch_p);
+                return {DType::F32, 0, -1, ""};
+            }
+            case Expr::Kind::Call: {
+                // Method calls like `a.ple_layer_ids.contains(l)` or `a.layer_types.len()`
+                if (e->lhs && e->lhs->kind == Expr::Kind::Member) {
+                    const std::string& m = e->lhs->str_val;
+                    if (e->lhs->lhs && e->lhs->lhs->kind == Expr::Kind::Member &&
+                        e->lhs->lhs->lhs && e->lhs->lhs->lhs->kind == Expr::Kind::Ident &&
+                        e->lhs->lhs->lhs->str_val == arch_p) {
+                        const std::string& field = e->lhs->lhs->str_val;
+                        if (m == "contains" && !e->args.empty()) {
+                            const bool is_str_arg = (e->args[0].value && e->args[0].value->kind == Expr::Kind::StringLit);
+                            ensure_scalar(field, is_str_arg ? ScalarKind::StrList : ScalarKind::IntList);
+                        } else if (m == "len") {
+                            ensure_scalar(field, ScalarKind::IntList);
+                        }
+                    }
+                    for (const auto& a : e->args) (void)visit_expr(a.value, arch_p);
+                    return {DType::F32, 0, -1, ""};
+                }
+                const std::string& fn = e->str_val;
+                if (fn == "exists" && !e->args.empty()) {
+                    std::string sc, nm;
+                    if (parse_arch_or_layer_member(e->args[0].value, arch_p, sc, nm)) {
+                        auto& wr = ensure_weight(sc, nm, 0);
+                        wr.is_optional = true;
+                    }
+                    return {DType::F32, 0, -1, ""};
+                }
+                if (fn == "uninit") {
+                    return {DType::F32, 0, new_dim(), ""};
+                }
+                if (fn == "dim" && !e->args.empty()) {
+                    std::string sc, nm;
+                    if (parse_arch_or_layer_member(e->args[0].value, arch_p, sc, nm)) {
+                        (void)ensure_weight(sc, nm, 0);
+                    }
+                    for (size_t ai = 1; ai < e->args.size(); ++ai) {
+                        (void)visit_expr(e->args[ai].value, arch_p);
+                    }
+                    return {DType::F32, 0, -1, ""};
+                }
+                for (const auto& a : e->args) (void)visit_expr(a.value, arch_p);
+                return {DType::F32, 0, -1, ""};
+            }
+            case Expr::Kind::Member: {
+                // Standalone `a.<field>` evaluated as scalar expression (pruned later if used as weight/cache/layer/prefix/block)
+                if (e->lhs && e->lhs->kind == Expr::Kind::Ident && e->lhs->str_val == arch_p) {
+                    if (!top_non_scalars_.count(e->str_val) && !layer_index_.count(e->str_val)) {
+                        ScalarKind sk = ScalarKind::Int;
+                        const std::string& nm = e->str_val;
+                        if (nm.find("eps") != std::string::npos || nm.find("rope_base") != std::string::npos ||
+                            nm.find("freq_base") != std::string::npos || nm.find("softcap") != std::string::npos ||
+                            nm.find("scale") != std::string::npos || nm.find("rotary") != std::string::npos) {
+                            sk = ScalarKind::Float;
+                        } else if (nm.find("tie_") != std::string::npos || nm.find("add_one") != std::string::npos ||
+                                   nm == "attn_output_gate") {
+                            sk = ScalarKind::Bool;
+                        }
+                        ensure_scalar(nm, sk);
+                    }
+                }
+                return {DType::F32, 0, -1, ""};
+            }
+            case Expr::Kind::Index: {
+                (void)visit_expr(e->rhs, arch_p);
+                return {DType::F32, 0, -1, ""};
+            }
+            default:
+                return {DType::F32, 0, -1, ""};
+        }
+    }
+
+    void scan_train_scalars(const std::vector<StmtPtr>& stmts, const std::string& arch_p) {
+        std::function<void(const ExprPtr&)> scan_e = [&](const ExprPtr& e) {
+            if (!e) return;
+            if (e->kind == Expr::Kind::Member && e->lhs && e->lhs->kind == Expr::Kind::Ident &&
+                e->lhs->str_val == arch_p) {
+                if (!top_non_scalars_.count(e->str_val)) {
+                    ensure_scalar(e->str_val, ScalarKind::Int);
+                }
+                return;
+            }
+            scan_e(e->lhs);
+            scan_e(e->rhs);
+            scan_e(e->cond);
+            for (const auto& a : e->args) scan_e(a.value);
+            for (const auto& el : e->elements) scan_e(el);
+        };
+        for (const auto& st : stmts) {
+            if (!st) continue;
+            scan_e(st->expr);
+            scan_train_scalars(st->body, arch_p);
+            scan_train_scalars(st->else_body, arch_p);
+        }
+    }
+
+    void propagate_structural_constraints() {
+        for (int iter = 0; iter < 8; ++iter) {
+            bool changed = false;
+            for (const auto& sc : split_constraints_) {
+                std::string s_sym = resolve_dim_sym(sc.src_dim);
+                std::string p_sym = resolve_dim_sym(sc.part_dim);
+                if (s_sym.empty() && !p_sym.empty()) {
+                    int64_t pv = 0;
+                    if (is_integer_string(p_sym, &pv)) {
+                        bind_dim(sc.src_dim, std::to_string(pv * sc.n_parts), 2);
+                    } else {
+                        bind_dim(sc.src_dim, std::to_string(sc.n_parts) + " * " + p_sym, 2);
+                    }
+                    changed = true;
+                } else if (!s_sym.empty() && p_sym.empty()) {
+                    int64_t sv = 0;
+                    const std::string pfx = std::to_string(sc.n_parts) + " * ";
+                    const std::string sfx = " * " + std::to_string(sc.n_parts);
+                    if (is_integer_string(s_sym, &sv) && sv % sc.n_parts == 0) {
+                        bind_dim(sc.part_dim, std::to_string(sv / sc.n_parts), 2);
+                        changed = true;
+                    } else if (s_sym.rfind(pfx, 0) == 0) {
+                        bind_dim(sc.part_dim, s_sym.substr(pfx.size()), 2);
+                        changed = true;
+                    } else if (s_sym.size() > sfx.size() &&
+                               s_sym.compare(s_sym.size() - sfx.size(), sfx.size(), sfx) == 0) {
+                        bind_dim(sc.part_dim, s_sym.substr(0, s_sym.size() - sfx.size()), 2);
+                        changed = true;
+                    }
+                }
+            }
+            for (const auto& cc : concat_constraints_) {
+                if (resolve_dim_sym(cc.out_dim).empty() && !cc.in_dims.empty()) {
+                    bool all_known = true;
+                    bool all_int   = true;
+                    int64_t isum   = 0;
+                    std::vector<std::string> syms;
+                    for (int id : cc.in_dims) {
+                        std::string s = resolve_dim_sym(id);
+                        if (s.empty()) { all_known = false; break; }
+                        int64_t iv = 0;
+                        if (is_integer_string(s, &iv)) isum += iv;
+                        else all_int = false;
+                        syms.push_back(std::move(s));
+                    }
+                    if (all_known) {
+                        if (all_int) {
+                            bind_dim(cc.out_dim, std::to_string(isum), 2);
+                        } else {
+                            std::string expr;
+                            for (size_t i = 0; i < syms.size(); ++i) {
+                                if (i > 0) expr += " + ";
+                                expr += syms[i];
+                            }
+                            bind_dim(cc.out_dim, expr, 2);
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            if (!changed) break;
+        }
+    }
+
+    void assign_unconstrained_dims() {
+        // 1. Embedding weights get idiomatic `n_embd` / `n_vocab` when unconstrained
+        for (auto& wr : weights_) {
+            if (wr.is_embedding && wr.dim_vars.size() >= 2) {
+                if (resolve_dim_sym(wr.dim_vars[0]).empty()) {
+                    bind_dim(wr.dim_vars[0], "n_embd", 1);
+                    ensure_scalar("n_embd", ScalarKind::Int, "", /*synthesized=*/true);
+                }
+                if (resolve_dim_sym(wr.dim_vars[1]).empty()) {
+                    bind_dim(wr.dim_vars[1], "n_vocab", 1);
+                    ensure_scalar("n_vocab", ScalarKind::Int, "", /*synthesized=*/true);
+                }
+            }
+        }
+
+        // 2. Re-propagate split/concat in case embedding bound n_embd
+        propagate_structural_constraints();
+
+        // 3. Collect consistent existing scalar alias candidates from preserved `fn arch`
+        //    (e.g. if existing fn arch consistently uses `hidden` for all weights sharing an unconstrained root)
+        std::unordered_map<int, std::set<std::string>> existing_root_syms;
+        if (preserve_ && preserve_->present) {
+            for (const auto& wr : weights_) {
+                const std::string key = wr.scope.empty() ? wr.name : (wr.scope + "." + wr.name);
+                auto wit = preserve_->weights.find(key);
+                if (wit == preserve_->weights.end()) continue;
+                if (wit->second.raw_dims.size() != wr.dim_vars.size()) continue;
+                for (size_t di = 0; di < wr.dim_vars.size(); ++di) {
+                    int root = find_dim(wr.dim_vars[di]);
+                    if (root < 0 || !dims_[static_cast<size_t>(root)].sym.empty()) continue;
+                    existing_root_syms[root].insert(wit->second.raw_dims[di]);
+                }
+            }
+        }
+
+        // 4. Assign remaining unconstrained roots to consistent preserved cfg.int alias or `hidden1`, `hidden2`, ...
+        int hidden_idx = 1;
+        auto assign_dim_var = [&](int dv) {
+            if (dv < 0) return;
+            int root = find_dim(dv);
+            if (!dims_[static_cast<size_t>(root)].sym.empty()) return;
+
+            if (auto eit = existing_root_syms.find(root);
+                eit != existing_root_syms.end() && eit->second.size() == 1u) {
+                const std::string& cand = *eit->second.begin();
+                if (is_valid_oom_ident(cand) && preserve_ && preserve_->scalars.count(cand) &&
+                    !preserve_->scalars.at(cand).cfg_method.empty() && !scalar_index_.count(cand)) {
+                    bind_dim(root, cand, 1);
+                    ensure_scalar(cand, ScalarKind::Int, "", /*synthesized=*/true);
+                    return;
+                }
+            }
+
+            std::string hname;
+            do {
+                hname = "hidden" + std::to_string(hidden_idx++);
+            } while (scalar_index_.count(hname) || top_non_scalars_.count(hname));
+            bind_dim(root, hname, 1);
+            ensure_scalar(hname, ScalarKind::Int, "128", /*synthesized=*/true);
+        };
+
+        for (auto& wr : weights_) {
+            if (wr.rank == 0) {
+                // `exists(w)` checked without a usage site -> fallback 1D `[n_embd]` or `[hidden1]`
+                wr.rank = 1;
+                wr.dim_vars = {new_dim(scalar_index_.count("n_embd") ? "n_embd" : "", 1)};
+            }
+            for (int dv : wr.dim_vars) assign_dim_var(dv);
+        }
+        for (auto& cr : caches_) {
+            assign_dim_var(cr.dim_var);
+        }
+
+        // 5. Ensure derived attention bindings (`head_dim`, `q_dim`, `kv_dim`) are emitted when used
+        if (saw_attn_heads_ || used_head_dim_ || used_q_dim_ || used_kv_dim_) {
+            // Check whether any weight/cache actually references `q_dim`, `kv_dim`, or `head_dim`
+            auto sym_is_used = [&](const std::string& target) -> bool {
+                for (const auto& wr : weights_) {
+                    for (int dv : wr.dim_vars) {
+                        if (resolve_dim_sym(dv).find(target) != std::string::npos) return true;
+                    }
+                }
+                for (const auto& cr : caches_) {
+                    if (resolve_dim_sym(cr.dim_var).find(target) != std::string::npos) return true;
+                }
+                return false;
+            };
+            const bool need_q  = used_q_dim_  || sym_is_used("q_dim");
+            const bool need_kv = used_kv_dim_ || sym_is_used("kv_dim");
+            const bool need_hd = used_head_dim_ || need_q || need_kv || sym_is_used("head_dim");
+
+            if (need_q)  ensure_scalar("n_head", ScalarKind::Int, "", /*synthesized=*/true);
+            if (need_kv) ensure_scalar("n_head_kv", ScalarKind::Int, "", /*synthesized=*/true);
+            if (need_hd) {
+                ensure_scalar("head_dim", ScalarKind::Int, "", /*synthesized=*/true);
+                auto& hd_sc = scalars_[scalar_index_["head_dim"]];
+                if (scalar_index_.count("n_embd") && scalar_index_.count("n_head")) {
+                    hd_sc.default_override = "n_embd / max(1, n_head)";
+                } else {
+                    hd_sc.default_override = "64";
+                }
+            }
+            if (need_q) {
+                ensure_scalar("q_dim", ScalarKind::Int, "", /*synthesized=*/true);
+                auto& q_sc = scalars_[scalar_index_["q_dim"]];
+                q_sc.is_derived   = true;
+                q_sc.derived_expr = "n_head * head_dim";
+            }
+            if (need_kv) {
+                ensure_scalar("kv_dim", ScalarKind::Int, "", /*synthesized=*/true);
+                auto& kv_sc = scalars_[scalar_index_["kv_dim"]];
+                kv_sc.is_derived   = true;
+                kv_sc.derived_expr = "n_head_kv * head_dim";
+            }
+        }
+    }
+
+    void prune_non_scalar_members() {
+        scalars_.erase(
+            std::remove_if(scalars_.begin(), scalars_.end(),
+                           [&](const ScalarDeclInfo& s) {
+                               return top_non_scalars_.count(s.name) > 0;
+                           }),
+            scalars_.end());
+        scalar_index_.clear();
+        for (size_t i = 0; i < scalars_.size(); ++i) {
+            scalar_index_[scalars_[i].name] = i;
+        }
+    }
+
+    std::string default_scalar_literal(const ScalarDeclInfo& sc) const {
+        if (!sc.default_override.empty()) return sc.default_override;
+        switch (sc.kind) {
+            case ScalarKind::Float:
+                if (sc.name.find("eps") != std::string::npos) return "1e-5";
+                if (sc.name.find("rope_base") != std::string::npos || sc.name.find("theta") != std::string::npos) {
+                    return "10000.0";
+                }
+                if (sc.name.find("scale") != std::string::npos) return "1.0";
+                return "0.0";
+            case ScalarKind::Bool:
+                return "false";
+            case ScalarKind::Str:
+                return "\"\"";
+            case ScalarKind::Int:
+            default:
+                if (sc.name == "n_embd")         return "256";
+                if (sc.name == "n_layer")        return "4";
+                if (sc.name == "n_head")         return "8";
+                if (sc.name == "n_head_kv")      return "4";
+                if (sc.name == "head_dim")       return "64";
+                if (sc.name == "n_ff")           return "1024";
+                if (sc.name == "n_vocab")        return "32000";
+                if (sc.name == "n_ctx")          return "2048";
+                if (sc.name == "in_dim")         return "128";
+                if (sc.name == "out_dim")        return "10";
+                if (sc.name == "sliding_window") return "512";
+                if (sc.name == "n_experts")      return "8";
+                if (sc.name == "n_experts_used") return "2";
+                return "128";
+        }
+    }
+
+    InitType choose_default_init(const WeightRec& wr) const {
+        if (wr.is_embedding)   return InitType::Normal;
+        if (wr.is_bias)        return InitType::Zeros;
+        if (wr.is_norm)        return InitType::Ones;
+        if (wr.prefer_he_init) return InitType::HeNormal;
+        if (wr.is_conv)        return InitType::HeNormal;
+        if (wr.is_output_proj) return InitType::XavierUniform;
+        return InitType::HeNormal;
+    }
+
+    std::string default_tensor_key(const WeightRec& wr) const {
+        if (wr.is_bias) {
+            if (wr.name.size() > 5 && wr.name.compare(wr.name.size() - 5, 5, "_bias") == 0) {
+                return wr.name.substr(0, wr.name.size() - 5) + ".bias";
+            }
+            return wr.name + ".bias";
+        }
+        return wr.name + ".weight";
+    }
+
+    std::string emit_arch_fn() {
+        std::ostringstream out;
+        out << "fn arch(cfg: Config) -> Arch {\n";
+        out << "    // The following code is generated from @use(forward); please do not modify.\n";
+
+        // 1. Order scalars cleanly so dependencies (n_embd, n_head, n_head_kv) precede derived (head_dim, q_dim, kv_dim)
+        auto scalar_sort_rank = [](const ScalarDeclInfo& s) -> int {
+            if (s.name == "in_dim")         return 10;
+            if (s.name == "n_embd")         return 15;
+            if (s.name == "n_layer")        return 20;
+            if (s.name == "n_head")         return 25;
+            if (s.name == "n_head_kv")      return 26;
+            if (s.name == "head_dim")       return 30;
+            if (s.name == "q_dim")          return 31;
+            if (s.name == "kv_dim")         return 32;
+            if (s.name == "n_ff")           return 35;
+            if (s.name.rfind("hidden", 0) == 0) return 40;
+            if (s.name == "out_dim")        return 45;
+            if (s.name == "n_vocab")        return 50;
+            if (s.is_derived)               return 60;
+            return 55;
+        };
+        std::vector<ScalarDeclInfo> ordered_scalars = scalars_;
+        std::stable_sort(ordered_scalars.begin(), ordered_scalars.end(),
+                         [&](const ScalarDeclInfo& a, const ScalarDeclInfo& b) {
+                             return scalar_sort_rank(a) < scalar_sort_rank(b);
+                         });
+
+        if (!ordered_scalars.empty()) {
+            size_t max_name = 0;
+            for (const auto& s : ordered_scalars) max_name = std::max(max_name, s.name.size());
+            for (const auto& s : ordered_scalars) {
+                const std::string pad(max_name - s.name.size() + 1, ' ');
+                const ForwardPreserveHints::ScalarHint* ph = nullptr;
+                if (preserve_ && preserve_->present) {
+                    auto pit = preserve_->scalars.find(s.name);
+                    if (pit != preserve_->scalars.end()) ph = &pit->second;
+                }
+                out << "    let " << s.name << pad << "= ";
+                if (s.is_derived) {
+                    out << s.derived_expr << ";\n";
+                } else if (s.kind == ScalarKind::IntList) {
+                    const std::string ckey = (ph && !ph->cfg_key.empty()) ? ph->cfg_key : s.name;
+                    out << "cfg.int_list(\"" << escape_oom_string(ckey) << "\");\n";
+                } else if (s.kind == ScalarKind::StrList) {
+                    const std::string ckey = (ph && !ph->cfg_key.empty()) ? ph->cfg_key : s.name;
+                    out << "cfg.str_list(\"" << escape_oom_string(ckey) << "\");\n";
+                } else {
+                    const char* m = "int";
+                    if (s.kind == ScalarKind::Float)     m = "float";
+                    else if (s.kind == ScalarKind::Bool) m = "bool";
+                    else if (s.kind == ScalarKind::Str)  m = "str";
+                    const std::string ckey = (ph && !ph->cfg_key.empty()) ? ph->cfg_key : s.name;
+                    std::string def_val = default_scalar_literal(s);
+                    if (ph && ph->cfg_method == m && !ph->default_expr.empty()) {
+                        def_val = ph->default_expr;
+                    }
+                    out << "cfg." << m << "(\"" << escape_oom_string(ckey) << "\", " << def_val << ");\n";
+                }
+            }
+        }
+
+        // Collect all valid top-level weight names so preserved fallback(...) only references live weights
+        std::unordered_set<std::string> top_weight_names;
+        for (const auto& wr : weights_) {
+            if (wr.scope.empty()) top_weight_names.insert(wr.name);
+        }
+
+        auto emit_weight_group = [&](const std::vector<const WeightRec*>& group, const std::string& indent) {
+            if (group.empty()) return;
+            struct WLine {
+                std::string lhs;
+                std::string rhs;
+                std::string mods;
+            };
+            std::vector<WLine> lines;
+            size_t max_lhs = 0;
+            size_t max_rhs = 0;
+            for (const WeightRec* wr : group) {
+                const std::string key = wr->scope.empty() ? wr->name : (wr->scope + "." + wr->name);
+                const ForwardPreserveHints::WeightHint* wh = nullptr;
+                if (preserve_ && preserve_->present) {
+                    auto pit = preserve_->weights.find(key);
+                    if (pit != preserve_->weights.end()) wh = &pit->second;
+                }
+                const std::string tkey = (wh && !wh->tensor_key.empty()) ? wh->tensor_key : default_tensor_key(*wr);
+                const DType dt         = wh ? wh->dtype : wr->dtype;
+                std::string lhs = indent + "weight " + wr->name + "(\"" + escape_oom_string(tkey) + "\"):";
+                std::string rhs = oom_dtype_str(dt) + "[";
+                for (size_t di = 0; di < wr->dim_vars.size(); ++di) {
+                    if (di > 0) rhs += ", ";
+                    std::string ds = resolve_dim_sym(wr->dim_vars[di]);
+                    rhs += ds.empty() ? "_" : ds;
+                }
+                rhs += "]";
+
+                std::string mods;
+                if (wr->is_optional) mods += " optional";
+                if (wh && wh->is_frozen) mods += " frozen";
+                if (wh && !wh->fallback_weight.empty() && wr->scope.empty() &&
+                    top_weight_names.count(wh->fallback_weight)) {
+                    mods += " fallback(" + wh->fallback_weight + ")";
+                }
+                if (wh && wh->has_init) {
+                    mods += " init(" + oom_init_type_str(wh->init_type) + ")";
+                } else if (mod_.train_fn.present) {
+                    mods += " init(" + oom_init_type_str(choose_default_init(*wr)) + ")";
+                }
+
+                max_lhs = std::max(max_lhs, lhs.size());
+                if (!mods.empty()) max_rhs = std::max(max_rhs, rhs.size());
+                lines.push_back({std::move(lhs), std::move(rhs), std::move(mods)});
+            }
+            for (const auto& l : lines) {
+                out << l.lhs << std::string(max_lhs - l.lhs.size() + 1, ' ') << l.rhs;
+                if (!l.mods.empty()) {
+                    const size_t pad = (max_rhs > l.rhs.size()) ? (max_rhs - l.rhs.size()) : 0;
+                    out << std::string(pad, ' ') << l.mods;
+                }
+                out << ";\n";
+            }
+        };
+
+        auto emit_block_decl = [&](const BlockRec& br, const std::string& indent) {
+            const std::string key = br.scope.empty() ? br.inst_name : (br.scope + "." + br.inst_name);
+            const ForwardPreserveHints::BlockHint* bh = nullptr;
+            if (preserve_ && preserve_->present) {
+                auto pit = preserve_->blocks.find(key);
+                if (pit != preserve_->blocks.end() && pit->second.import_alias == br.import_alias) {
+                    bh = &pit->second;
+                }
+            }
+            const bool shorthand = (br.inst_name == br.import_alias) && (!bh || bh->is_shorthand);
+            out << indent << "block ";
+            if (shorthand) out << br.import_alias;
+            else           out << br.inst_name << ": " << br.import_alias;
+            if (bh && !bh->sub_prefix.empty()) {
+                out << "(\"" << escape_oom_string(bh->sub_prefix) << "\")";
+            }
+            if (bh && bh->has_mapping && !bh->mapping.empty()) {
+                out << " mapping {\n";
+                for (size_t i = 0; i < bh->mapping.size(); ++i) {
+                    out << indent << "    \"" << escape_oom_string(bh->mapping[i].from) << "\": \""
+                        << escape_oom_string(bh->mapping[i].to) << "\""
+                        << (i + 1 < bh->mapping.size() ? "," : "") << "\n";
+                }
+                out << indent << "}";
+            }
+            out << ";\n";
+        };
+
+        // 2. Top-level weights, prefixes, blocks
+        std::vector<const WeightRec*> top_ws;
+        for (const auto& wr : weights_) {
+            if (wr.scope.empty()) top_ws.push_back(&wr);
+        }
+        std::vector<const PrefixRec*> top_ps;
+        for (const auto& pr : prefixes_) {
+            if (pr.scope.empty()) top_ps.push_back(&pr);
+        }
+        std::vector<const BlockRec*> top_bs;
+        for (const auto& br : blocks_) {
+            if (br.scope.empty()) top_bs.push_back(&br);
+        }
+
+        if (!top_ws.empty() || !top_ps.empty() || !top_bs.empty()) {
+            if (!ordered_scalars.empty()) out << "\n";
+            emit_weight_group(top_ws, "    ");
+            for (const PrefixRec* pr : top_ps) {
+                std::string pstr = pr->name;
+                if (preserve_ && preserve_->prefixes.count(pr->name)) pstr = preserve_->prefixes.at(pr->name);
+                out << "    prefix " << pr->name << "(\"" << escape_oom_string(pstr) << "\");\n";
+            }
+            for (const BlockRec* br : top_bs) {
+                emit_block_decl(*br, "    ");
+            }
+        }
+
+        // 3. Persistent caches
+        if (!caches_.empty()) {
+            out << "\n";
+            size_t max_cn = 0;
+            for (const auto& cr : caches_) max_cn = std::max(max_cn, cr.name.size());
+            for (const auto& cr : caches_) {
+                const ForwardPreserveHints::CacheHint* ch = nullptr;
+                if (preserve_ && preserve_->present) {
+                    auto pit = preserve_->caches.find(cr.name);
+                    if (pit != preserve_->caches.end() && pit->second.mode == cr.mode) ch = &pit->second;
+                }
+                const DType dt          = ch ? ch->dtype : cr.dtype;
+                const std::string len_s = (ch && !ch->len_expr.empty() && cr.mode != CacheMode::Ring)
+                                              ? ch->len_expr
+                                              : cr.len_expr;
+                const std::string dim_s = resolve_dim_sym(cr.dim_var);
+                const std::string pad(max_cn - cr.name.size() + 1, ' ');
+                out << "    cache " << cr.name << ":" << pad << cache_mode_name(cr.mode)
+                    << "<" << oom_dtype_str(dt) << ">[" << len_s << ", " << (dim_s.empty() ? "_" : dim_s) << "];\n";
+            }
+        }
+
+        // 4. Layer groups
+        for (const auto& lr : layers_) {
+            std::string lpfx = lr.prefix_str;
+            if (preserve_ && preserve_->layer_prefixes.count(lr.name)) {
+                lpfx = preserve_->layer_prefixes.at(lr.name);
+            }
+            out << "\n    layer " << lr.name << "[" << lr.count_expr << "](\"" << escape_oom_string(lpfx) << "\") {\n";
+            std::vector<const WeightRec*> lws;
+            for (const auto& wr : weights_) {
+                if (wr.scope == lr.name) lws.push_back(&wr);
+            }
+            emit_weight_group(lws, "        ");
+            for (const auto& pr : prefixes_) {
+                if (pr.scope != lr.name) continue;
+                const std::string pkey = lr.name + "." + pr.name;
+                std::string pstr = pr.name;
+                if (preserve_ && preserve_->prefixes.count(pkey)) pstr = preserve_->prefixes.at(pkey);
+                out << "        prefix " << pr.name << "(\"" << escape_oom_string(pstr) << "\");\n";
+            }
+            for (const auto& br : blocks_) {
+                if (br.scope != lr.name) continue;
+                emit_block_decl(br, "        ");
+            }
+            out << "    }\n";
+        }
+
+        out << "}";
+        return out.str();
+    }
+
+    const OomModule&                                       mod_;
+    std::string                                            base_dir_;
+    const ForwardPreserveHints*                            preserve_ = nullptr;
+    std::string                                            arch_param_ = "a";
+    int                                                    ret_feat_dim_ = -1;
+    bool                                                   saw_attn_heads_ = false;
+    bool                                                   used_head_dim_  = false;
+    bool                                                   used_q_dim_     = false;
+    bool                                                   used_kv_dim_    = false;
+
+    std::vector<DimNode>                                   dims_;
+    std::vector<SplitConstraint>                           split_constraints_;
+    std::vector<ConcatConstraint>                          concat_constraints_;
+    std::vector<ScalarDeclInfo>                            scalars_;
+    std::unordered_map<std::string, size_t>                scalar_index_;
+    std::vector<WeightRec>                                 weights_;
+    std::unordered_map<std::string, size_t>                weight_index_;
+    std::vector<CacheRec>                                  caches_;
+    std::unordered_map<std::string, size_t>                cache_index_;
+    std::vector<PrefixRec>                                 prefixes_;
+    std::unordered_set<std::string>                        prefix_seen_;
+    std::vector<BlockRec>                                  blocks_;
+    std::unordered_set<std::string>                        block_seen_;
+    std::vector<LayerRec>                                  layers_;
+    std::unordered_map<std::string, size_t>                layer_index_;
+    std::unordered_set<std::string>                        top_non_scalars_;
+
+    std::unordered_map<std::string, ImportedBlockInfo>     imports_;
+    std::unordered_map<std::string, const HelperFn*>       helper_map_;
+    std::unordered_set<std::string>                        active_helpers_;
+    std::vector<std::unordered_map<std::string, TensorInfo>>  var_env_;
+    std::vector<std::unordered_map<std::string, std::string>> layer_var_env_;
+};
+
+// Structural equality for `@use(forward)`:
+// Ignores declaration ordering, comments, literal cfg default values, custom tensor key strings, fallback(), and init().
+// Returns false whenever declarations, layers, blocks, caches, optionality, or symbolic shapes disagree.
+bool arch_fns_forward_structurally_equal(const ArchFn& cur, const ArchFn& syn) {
+    if (!cur.present || !syn.present) return false;
+
+    struct WStruct {
+        std::vector<std::string> dims;
+        bool                     is_optional = false;
+        bool operator==(const WStruct& o) const { return dims == o.dims && is_optional == o.is_optional; }
+    };
+    struct CStruct {
+        CacheMode   mode = CacheMode::Append;
+        std::string dim;
+        std::string ring_len;
+        bool operator==(const CStruct& o) const {
+            return mode == o.mode && dim == o.dim && (mode != CacheMode::Ring || ring_len == o.ring_len);
+        }
+    };
+    struct LStruct {
+        std::string                              count_expr;
+        std::unordered_map<std::string, WStruct> weights;
+        std::set<std::string>                    prefixes;
+        std::unordered_map<std::string, std::string> blocks;
+        bool operator==(const LStruct& o) const {
+            return count_expr == o.count_expr && weights == o.weights &&
+                   prefixes == o.prefixes && blocks == o.blocks;
+        }
+    };
+    struct ArchStruct {
+        std::unordered_map<std::string, std::string> scalars; // name -> cfg_method or "derived"
+        std::unordered_map<std::string, WStruct>     weights;
+        std::set<std::string>                        prefixes;
+        std::unordered_map<std::string, std::string> blocks;
+        std::unordered_map<std::string, CStruct>     caches;
+        std::unordered_map<std::string, LStruct>     layers;
+    };
+
+    auto extract = [](const ArchFn& fn) -> ArchStruct {
+        ArchStruct s;
+        for (const auto& st : fn.body) {
+            if (!st) continue;
+            switch (st->kind) {
+                case Stmt::Kind::Let: {
+                    std::string tag = "derived";
+                    if (st->expr && st->expr->kind == Expr::Kind::Call &&
+                        st->expr->lhs && st->expr->lhs->kind == Expr::Kind::Member &&
+                        st->expr->lhs->lhs && st->expr->lhs->lhs->kind == Expr::Kind::Ident &&
+                        st->expr->lhs->lhs->str_val == fn.cfg_param) {
+                        tag = "cfg." + st->expr->lhs->str_val;
+                    }
+                    s.scalars[st->name] = tag;
+                    break;
+                }
+                case Stmt::Kind::Weight: {
+                    WStruct ws;
+                    ws.is_optional = st->weight_decl.is_optional;
+                    for (const auto& d : st->weight_decl.type.dims) ws.dims.push_back(canonical_dim_expr(d));
+                    s.weights[st->weight_decl.name] = std::move(ws);
+                    break;
+                }
+                case Stmt::Kind::Prefix:
+                    s.prefixes.insert(st->prefix_decl.name);
+                    break;
+                case Stmt::Kind::Block:
+                    s.blocks[st->block_decl.name] = st->block_decl.import_alias;
+                    break;
+                case Stmt::Kind::Cache: {
+                    CStruct cs;
+                    cs.mode     = st->cache_decl.mode;
+                    cs.dim      = canonical_dim_expr(st->cache_decl.dim_expr);
+                    cs.ring_len = canonical_ast_expr(st->cache_decl.len_expr);
+                    s.caches[st->cache_decl.name] = std::move(cs);
+                    break;
+                }
+                case Stmt::Kind::Layer: {
+                    const auto& ld = st->layer_decl;
+                    LStruct ls;
+                    ls.count_expr = canonical_ast_expr(ld.count_expr);
+                    for (const auto& wd : ld.weights) {
+                        WStruct ws;
+                        ws.is_optional = wd.is_optional;
+                        for (const auto& d : wd.type.dims) ws.dims.push_back(canonical_dim_expr(d));
+                        ls.weights[wd.name] = std::move(ws);
+                    }
+                    for (const auto& pd : ld.prefixes) ls.prefixes.insert(pd.name);
+                    for (const auto& bd : ld.blocks) ls.blocks[bd.name] = bd.import_alias;
+                    s.layers[ld.name] = std::move(ls);
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+        return s;
+    };
+
+    const ArchStruct a = extract(cur);
+    const ArchStruct b = extract(syn);
+    return a.scalars == b.scalars &&
+           a.weights == b.weights &&
+           a.prefixes == b.prefixes &&
+           a.blocks == b.blocks &&
+           a.caches == b.caches &&
+           a.layers == b.layers;
+}
+
+ModelArchExistingHints extract_model_arch_existing_hints(const ArchFn& arch_fn) {
+    ModelArchExistingHints out;
+    ForwardPreserveHints h = extract_forward_preserve_hints(arch_fn);
+    out.present = h.present;
+    for (auto& [k, v] : h.scalars) {
+        out.scalars[k] = {std::move(v.cfg_method), std::move(v.cfg_key), std::move(v.default_expr), std::move(v.full_expr)};
+    }
+    for (auto& [k, v] : h.weights) {
+        out.weights[k] = {std::move(v.tensor_key), v.dtype, std::move(v.raw_dims)};
+    }
+    for (auto& [k, v] : h.caches) {
+        out.caches[k] = {v.mode, v.dtype, std::move(v.len_expr), std::move(v.dim_expr)};
+    }
+    out.prefixes = std::move(h.prefixes);
+    return out;
+}
+
+ForwardModelNeeds collect_forward_model_needs(const OomModule& mod, const std::string& base_dir) {
+    ForwardPreserveHints hints = extract_forward_preserve_hints(mod.arch_fn);
+    ForwardArchSynthesizer solver(mod, base_dir, hints.present ? &hints : nullptr);
+    return solver.extract_needs();
+}
+
 } // namespace
 
 std::string synthesize_arch_fn_from_model(const io::ParsedModel& meta) {
     return synthesize_arch_fn_from_model_ex(meta, {});
+}
+
+std::string synthesize_arch_fn_from_forward(const OomModule&   mod,
+                                            const std::string& base_dir) {
+    ForwardPreserveHints hints = extract_forward_preserve_hints(mod.arch_fn);
+    ForwardArchSynthesizer solver(mod, base_dir, hints.present ? &hints : nullptr);
+    return solver.synthesize();
 }
 
 OomUseSyncResult sync_oom_use_directive(const std::string&       source,
@@ -5077,6 +8137,9 @@ OomUseSyncResult sync_oom_use_directive(const std::string&       source,
     }
 
     res.use_path = mod.use_model_path;
+    const std::string use_label = mod.use_from_forward
+                                      ? "@use(forward)"
+                                      : ("@use(\"" + mod.use_model_path + "\")");
 
     if (!mod.use_valid_placement) {
         res.status        = OomUseSyncStatus::InvalidPlacement;
@@ -5088,27 +8151,37 @@ OomUseSyncResult sync_oom_use_directive(const std::string&       source,
     }
 
     io::ParsedModel meta;
-    std::string inspect_err;
-    const ModelInspectOutcome outcome = resolve_and_inspect_model_header_status(
-        mod.use_model_path, base_dir, custom_reader, meta, &inspect_err);
+    if (mod.use_from_forward) {
+        if (!mod.forward_fn.present) {
+            res.status        = OomUseSyncStatus::InspectError;
+            res.ok            = false;
+            res.error_message = "@use(forward) requires 'fn forward' to be defined in the module";
+            return res;
+        }
+        res.synthesized_arch = synthesize_arch_fn_from_forward(mod, base_dir);
+    } else {
+        std::string inspect_err;
+        const ModelInspectOutcome outcome = resolve_and_inspect_model_header_status(
+            mod.use_model_path, base_dir, custom_reader, meta, &inspect_err);
 
-    if (outcome == ModelInspectOutcome::Missing) {
-        res.status = OomUseSyncStatus::MissingTarget;
-        res.ok     = true;
-        res.changed = false;
-        return res;
+        if (outcome == ModelInspectOutcome::Missing) {
+            res.status  = OomUseSyncStatus::MissingTarget;
+            res.ok      = true;
+            res.changed = false;
+            return res;
+        }
+        if (outcome == ModelInspectOutcome::Error) {
+            res.status        = OomUseSyncStatus::InspectError;
+            res.ok            = false;
+            res.error_message = inspect_err;
+            return res;
+        }
+
+        const auto import_patterns = extract_import_block_patterns(mod, base_dir);
+        res.synthesized_arch = synthesize_arch_fn_from_model_ex(meta, import_patterns, &mod, base_dir);
     }
-    if (outcome == ModelInspectOutcome::Error) {
-        res.status        = OomUseSyncStatus::InspectError;
-        res.ok            = false;
-        res.error_message = inspect_err;
-        return res;
-    }
 
-    const auto import_patterns = extract_import_block_patterns(mod, base_dir);
-    res.synthesized_arch = synthesize_arch_fn_from_model_ex(meta, import_patterns);
-
-    // Build full rewritten source with `@use("...")` ALWAYS preserved directly above `fn arch`!
+    // Build full rewritten source with `@use(...)` ALWAYS preserved directly above `fn arch`!
     auto build_updated_source = [&]() -> std::string {
         std::string rewritten = source;
         const size_t u_end = line_col_to_byte_offset(rewritten, mod.use_attr_span.end_line, mod.use_attr_span.end_col);
@@ -5147,9 +8220,9 @@ OomUseSyncResult sync_oom_use_directive(const std::string&       source,
             rewritten.replace(u_end, insert_at - u_end, insertion);
         }
 
-        // If `@arch(...)` is absent and `meta.cfg.arch` is known, prepend `@arch("<arch>")\n\n` ABOVE `@use`
+        // If `@arch(...)` is absent and `meta.cfg.arch` is known (model-file @use), prepend `@arch("<arch>")\n\n` ABOVE `@use`
         // (while ALWAYS preserving a line-1 `#!` shebang at line 0 col 0!)
-        if (mod.arch_names.empty() && !meta.cfg.arch.empty()) {
+        if (!mod.use_from_forward && mod.arch_names.empty() && !meta.cfg.arch.empty()) {
             const std::string arch_hdr = "@arch(\"" + escape_oom_string(meta.cfg.arch) + "\")\n\n";
             if (rewritten.rfind("#!", 0) == 0) {
                 size_t nl = rewritten.find('\n');
@@ -5171,11 +8244,11 @@ OomUseSyncResult sync_oom_use_directive(const std::string&       source,
 
     // Case 1: `fn arch` is absent or empty -> auto-synthesize right below `@use` (`Inserted`)
     if (!mod.arch_fn.present || mod.arch_fn.body.empty()) {
-        res.status     = OomUseSyncStatus::Inserted;
-        res.ok         = true;
-        res.changed    = true;
-        res.new_source = build_updated_source();
-        res.unified_diff = build_unified_diff(res.current_arch, res.synthesized_arch, res.use_path);
+        res.status       = OomUseSyncStatus::Inserted;
+        res.ok           = true;
+        res.changed      = true;
+        res.new_source   = build_updated_source();
+        res.unified_diff = build_unified_diff(res.current_arch, res.synthesized_arch, res.use_path, mod.use_from_forward);
         return res;
     }
 
@@ -5187,7 +8260,7 @@ OomUseSyncResult sync_oom_use_directive(const std::string&       source,
     }
 
     // Case 2: Compare canonical token streams (ignoring comments/whitespace),
-    //         and expand `block` declarations semantically so `block` never causes false E056 mismatches
+    //         and structurally/semantically compare so preserved defaults/keys/fallback/init or `block` don't cause false E056
     if (canonical_arch_tokens_equal(res.current_arch, res.synthesized_arch)) {
         res.status     = OomUseSyncStatus::InSync;
         res.ok         = true;
@@ -5198,18 +8271,22 @@ OomUseSyncResult sync_oom_use_directive(const std::string&       source,
     {
         OomModule synth_mod;
         std::vector<Diagnostic> sdiags;
-        if (parse_oom(res.synthesized_arch, synth_mod, sdiags) &&
-            arch_fns_semantically_equal(mod, synth_mod, base_dir)) {
-            res.status     = OomUseSyncStatus::InSync;
-            res.ok         = true;
-            res.changed    = false;
-            res.new_source = source;
-            return res;
+        if (parse_oom(res.synthesized_arch, synth_mod, sdiags)) {
+            const bool eq = mod.use_from_forward
+                                ? arch_fns_forward_structurally_equal(mod.arch_fn, synth_mod.arch_fn)
+                                : arch_fns_semantically_equal(mod, synth_mod, base_dir);
+            if (eq) {
+                res.status     = OomUseSyncStatus::InSync;
+                res.ok         = true;
+                res.changed    = false;
+                res.new_source = source;
+                return res;
+            }
         }
     }
 
-    // Case 3: Conflict detected between current `fn arch` and `@use` model header
-    res.unified_diff = build_unified_diff(res.current_arch, res.synthesized_arch, res.use_path);
+    // Case 3: Conflict detected between current `fn arch` and `@use(...)`
+    res.unified_diff = build_unified_diff(res.current_arch, res.synthesized_arch, res.use_path, mod.use_from_forward);
     res.new_source   = build_updated_source();
 
     if (apply_conflict) {
@@ -5223,7 +8300,7 @@ OomUseSyncResult sync_oom_use_directive(const std::string&       source,
     res.ok      = false;
     res.changed = false;
     res.error_message =
-        "E056: 'fn arch' conflicts with @use(\"" + res.use_path + "\"):\n" +
+        "E056: 'fn arch' conflicts with " + use_label + ":\n" +
         res.unified_diff +
         "= hint: pass '--apply-use' to ignore this conflict and apply latest @use";
     return res;
@@ -5281,7 +8358,7 @@ std::string resolve_oom_script_use_model_path(const std::string& oom_file_path,
     OomModule mod;
     std::vector<Diagnostic> pdiags;
     (void)parse_oom(src, mod, pdiags);
-    if (!mod.has_use_directive || mod.use_model_path.empty()) {
+    if (!mod.has_use_directive || mod.use_from_forward || mod.use_model_path.empty()) {
         return "";
     }
 
@@ -5370,13 +8447,18 @@ bool prepare_source_with_use_sync(const std::string&       source,
         OomModule mod;
         std::vector<Diagnostic> pdiags;
         (void)parse_oom(source, mod, pdiags);
+        const std::string use_label = mod.use_from_forward ? "@use(forward)" : ("@use(\"" + sync.use_path + "\")");
         Diagnostic d{
             Diagnostic::Severity::Error,
             mod.use_path_span,
-            "Failed to inspect model header for @use(\"" + sync.use_path + "\"): " + sync.error_message,
+            mod.use_from_forward
+                ? ("Failed to reverse-infer fn arch from @use(forward): " + sync.error_message)
+                : ("Failed to inspect model header for " + use_label + ": " + sync.error_message),
             "E020",
-            "corrupted or unsupported model file",
-            "verify that '" + sync.use_path + "' is a valid GGUF, Safetensors, Llama2C, or LlmooNative file"
+            mod.use_from_forward ? "cannot reverse-infer fn arch" : "corrupted or unsupported model file",
+            mod.use_from_forward
+                ? "define `fn forward(a: Arch, ...) -> ... { ... }` below `@use(forward)`"
+                : ("verify that '" + sync.use_path + "' is a valid GGUF, Safetensors, Llama2C, or LlmooNative file")
         };
         if (out_error) *out_error = format_oom_diagnostics_human(source, {d}, fname);
         return false;
@@ -5386,10 +8468,11 @@ bool prepare_source_with_use_sync(const std::string&       source,
         OomModule mod;
         std::vector<Diagnostic> pdiags;
         (void)parse_oom(source, mod, pdiags);
+        const std::string use_label = mod.use_from_forward ? "@use(forward)" : ("@use(\"" + sync.use_path + "\")");
         Diagnostic d{
             Diagnostic::Severity::Error,
             mod.arch_fn.present ? mod.arch_fn.name_span : mod.use_attr_span,
-            "'fn arch' conflicts with @use(\"" + sync.use_path + "\"):\n" + sync.unified_diff,
+            "'fn arch' conflicts with " + use_label + ":\n" + sync.unified_diff,
             "E056",
             "fn arch differs from @use target",
             "pass '--apply-use' to ignore this conflict and apply latest @use"

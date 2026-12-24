@@ -938,3 +938,112 @@ TEST(OomDslTest, ImportSubGraphAllSyntaxFormsMappingAndFusion) {
     llmoo::oom::unregister_virtual_oom_file("test_proj_block.oom");
     llmoo::oom::unregister_virtual_oom_file("hyphen-block.oom");
 }
+
+TEST(OomDslTest, UseForwardEndToEndCompileConflictAndExecution) {
+    // 1. Absent `fn arch` with `@use(forward)` compiles directly via compile_oom_to_ir_ex & executes!
+    const std::string mlp_no_arch = R"oom(
+@arch("use_fwd_mlp")
+
+@use(forward)
+fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] {
+    let h = x >> linear(a.w1, a.b1) >> relu();
+    return h >> linear(a.w2, a.b2);
+}
+
+fn train(a: Arch, cfg: Config) -> TrainSpec {
+    let data = dataset(format="csv", path="train.csv", num_classes=a.out_dim);
+    let opt  = optimizer(type="adamw", lr=0.001);
+    let ckpt = checkpoint(path="mlp.gguf", format="gguf");
+    return train_spec(data=data, optimizer=opt, checkpoint=ckpt, loss="cross_entropy", epochs=2, batch_size=8);
+}
+)oom";
+
+    llmoo::ModelConfig cfg;
+    cfg.arch = "use_fwd_mlp";
+    cfg.set("in_dim", 12);
+    cfg.set("hidden1", 16);
+    cfg.set("out_dim", 4);
+
+    std::vector<llmoo::ParamSpec> specs;
+    std::string err;
+    ASSERT_TRUE(llmoo::oom::extract_oom_param_specs(mlp_no_arch, cfg, specs, &err)) << err;
+    ASSERT_EQ(specs.size(), 4u);
+
+    llmoo::TensorShapeMap shapes;
+    for (const auto& ps : specs) shapes[ps.name] = {ps.shape, ps.dtype};
+
+    std::string applied_src;
+    llmoo::oom::OomCompileOptions opts;
+    opts.out_applied_source = &applied_src;
+    llmoo::ModelIR ir;
+    ASSERT_TRUE(llmoo::oom::compile_oom_to_ir_ex(mlp_no_arch, cfg, shapes, ir, opts, &err)) << err;
+    EXPECT_FALSE(ir.ops.empty());
+    EXPECT_NE(applied_src.find("@use(forward)\nfn arch("), std::string::npos) << applied_src;
+    EXPECT_NE(applied_src.find("let hidden1"), std::string::npos) << applied_src;
+
+    // 2. Structural drift triggers E056 without --apply-use and succeeds with apply_use=true (keeping @use(forward))
+    const std::string stale_src = R"oom(
+@use(forward)
+fn arch(cfg: Config) -> Arch {
+    let in_dim  = cfg.int("in_dim", 12);
+    let out_dim = cfg.int("out_dim", 4);
+    weight w1("fc1.weight"): f32[in_dim, out_dim];
+}
+fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] {
+    let h = x >> linear(a.w1, a.b1) >> relu();
+    return h >> linear(a.w2, a.b2);
+}
+)oom";
+    llmoo::oom::OomCompileOptions no_apply;
+    no_apply.apply_use = false;
+    EXPECT_FALSE(llmoo::oom::compile_oom_to_ir_ex(stale_src, cfg, shapes, ir, no_apply, &err));
+    EXPECT_NE(err.find("E056"), std::string::npos) << err;
+
+    std::string fixed_src;
+    llmoo::oom::OomCompileOptions do_apply;
+    do_apply.apply_use          = true;
+    do_apply.out_applied_source = &fixed_src;
+    // Update shapes map to include preserved custom key `fc1.weight`
+    shapes["fc1.weight"] = {{12, 16}, llmoo::DType::F32};
+    ASSERT_TRUE(llmoo::oom::compile_oom_to_ir_ex(stale_src, cfg, shapes, ir, do_apply, &err)) << err;
+    EXPECT_NE(fixed_src.find("@use(forward)\nfn arch("), std::string::npos) << fixed_src;
+    EXPECT_NE(fixed_src.find("weight w1(\"fc1.weight\")"), std::string::npos) << fixed_src;
+
+    // 3. Embedded `arch/qwen3_moe.oom` and `arch/outetts.oom` extract params, lower schedules & compile cleanly
+    {
+        llmoo::ModelConfig mcfg;
+        mcfg.arch = "qwen3_moe";
+        mcfg.set("n_embd", 32); mcfg.set("n_layer", 2); mcfg.set("n_head", 4);
+        mcfg.set("n_head_kv", 2); mcfg.set("head_dim", 8); mcfg.set("n_ff", 48);
+        mcfg.set("n_experts", 4); mcfg.set("n_experts_used", 2); mcfg.set("n_vocab", 32);
+        mcfg.set("n_ctx", 32);
+        std::vector<llmoo::ParamSpec> mspecs;
+        ASSERT_TRUE(llmoo::ArchRegistry::instance().extract_param_specs("qwen3_moe", mcfg, mspecs, &err)) << err;
+        llmoo::TensorShapeMap mshapes;
+        for (const auto& ps : mspecs) mshapes[ps.name] = {ps.shape, ps.dtype};
+        llmoo::ModelIR mir;
+        ASSERT_TRUE(llmoo::ArchRegistry::instance().build("qwen3_moe", mcfg, mshapes, mir));
+        EXPECT_EQ(mir.moe_schedules.size(), 1u);
+        EXPECT_TRUE(mir.compute_schedule.enabled);
+        EXPECT_EQ(mir.compute_schedule.attn_block_k, 64);
+        llmoo::CompiledIR mcomp;
+        ASSERT_TRUE(llmoo::compile_ir(mir, mcfg, mshapes, mcomp, &err)) << err;
+        EXPECT_TRUE(mcomp.compute_schedule.enabled);
+    }
+    {
+        llmoo::ModelConfig ocfg;
+        ocfg.arch = "outetts";
+        ocfg.set("n_embd", 32); ocfg.set("n_layer", 2); ocfg.set("n_head", 4);
+        ocfg.set("n_head_kv", 2); ocfg.set("head_dim", 8); ocfg.set("n_ff", 48);
+        ocfg.set("n_vocab", 64); ocfg.set("n_ctx", 32);
+        std::vector<llmoo::ParamSpec> ospecs;
+        ASSERT_TRUE(llmoo::ArchRegistry::instance().extract_param_specs("outetts", ocfg, ospecs, &err)) << err;
+        llmoo::TensorShapeMap oshapes;
+        for (const auto& ps : ospecs) oshapes[ps.name] = {ps.shape, ps.dtype};
+        llmoo::ModelIR oir;
+        ASSERT_TRUE(llmoo::ArchRegistry::instance().build("outetts", ocfg, oshapes, oir));
+        llmoo::CompiledIR ocomp;
+        ASSERT_TRUE(llmoo::compile_ir(oir, ocfg, oshapes, ocomp, &err)) << err;
+        EXPECT_FALSE(ocomp.ir.ops.empty());
+    }
+}

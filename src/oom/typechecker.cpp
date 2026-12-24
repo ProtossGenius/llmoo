@@ -58,8 +58,9 @@ std::string OomType::to_string() const {
         case Kind::OptimizerSpec:  return "OptimizerSpec";
         case Kind::CheckpointSpec: return "CheckpointSpec";
         case Kind::TrainSpec:      return "TrainSpec";
-        case Kind::MoeSchedule:    return "MoeSchedule";
+        case Kind::MoeSchedule:     return "MoeSchedule";
         case Kind::ServingSchedule: return "ServingSchedule";
+        case Kind::ComputeSchedule: return "ComputeSchedule";
     }
     return "unknown";
 }
@@ -102,8 +103,9 @@ std::string OomType::human_type_label() const {
         case Kind::OptimizerSpec:  return "OptimizerSpec";
         case Kind::CheckpointSpec: return "CheckpointSpec";
         case Kind::TrainSpec:      return "TrainSpec";
-        case Kind::MoeSchedule:    return "MoeSchedule";
+        case Kind::MoeSchedule:     return "MoeSchedule";
         case Kind::ServingSchedule: return "ServingSchedule";
+        case Kind::ComputeSchedule: return "ComputeSchedule";
     }
     return "unknown";
 }
@@ -383,6 +385,27 @@ const std::vector<BuiltinOpDoc>& oom_serving_schedule_method_docs() {
          "Configure prefill/decode attention kernels and Radix prefix-tree page sharing.",
          "attention_kernel(prefill=\"${1:ragged_flash_varlen}\", decode=\"${2:paged_split_kv}\", radix_prefix_cache=${3:true})",
          {"prefill", "decode", "radix_prefix_cache"}},
+    };
+    return kDocs;
+}
+
+const std::vector<BuiltinOpDoc>& oom_compute_schedule_method_docs() {
+    static const std::vector<BuiltinOpDoc> kDocs = {
+        {"kv_precision", "s.kv_precision(dtype: \"f16\"|\"bf16\"|\"f32\")",
+         "Override KV cache storage precision for float Append/Ring caches during IR compilation.",
+         "kv_precision(\"${1:f16}\")", {"dtype"}},
+        {"prefill_last_token_only", "s.prefill_last_token_only(enabled?: bool)",
+         "Enable or disable last-token hidden-state slicing before final norm and LM head during L > 1 prefill.",
+         "prefill_last_token_only(${1:true})", {"enabled"}},
+        {"fuse_projections", "s.fuse_projections(enabled?: bool)",
+         "Toggle projection fusions (FusedQKV, FusedParallelLinear, FusedGateUpSwiGLU, FusedGateUpGeGLU) in compile_ir.",
+         "fuse_projections(${1:true})", {"enabled"}},
+        {"fuse_epilogues", "s.fuse_epilogues(enabled?: bool)",
+         "Toggle epilogue fusions (FusedResidualNorm, FusedRopeCache, FusedLinearResidual, FusedElemChain) in compile_ir.",
+         "fuse_epilogues(${1:true})", {"enabled"}},
+        {"flash_attention", "s.flash_attention(enabled?: bool, block_k?: int)",
+         "Configure tiled flash attention preference and KV block size (block_k) in ComputeSchedule.",
+         "flash_attention(${1:true}, block_k=${2:64})", {"enabled", "block_k"}},
     };
     return kDocs;
 }
@@ -3029,7 +3052,7 @@ private:
                       "E058",
                       "target function not found in module",
                       sug.empty()
-                          ? "target must be 'forward' (for ServingSchedule) or a declared helper sub-function (for MoeSchedule)"
+                          ? "target must be 'forward' (for ComputeSchedule/ServingSchedule) or a declared helper sub-function (for MoeSchedule)"
                           : ("did you mean `@optimize(" + sug + ")`?"));
             } else if (target_sym.has_value()) {
                 add_ref(opt.target_fn_span, *target_sym);
@@ -3038,7 +3061,9 @@ private:
             add_hover(opt.attr_span,
                       "```oom\n@optimize(" + opt.target_fn + ")\n```\n" +
                           (is_forward_target
-                               ? "Attach a `ServingSchedule` (continuous ragged batching & paged KV / slot-state virtualization) to `fn forward`."
+                               ? (opt.schedule_kind == ScheduleKind::Compute
+                                      ? std::string("Attach a `ComputeSchedule` (single-machine KV precision, prefill slicing, projection/epilogue fusion, and flash attention controls) to `fn forward`.")
+                                      : std::string("Attach a `ServingSchedule` (continuous ragged batching & paged KV / slot-state virtualization) to `fn forward`."))
                                : "Attach a `MoeSchedule` (grouped GEMM tiling & router/TopK fusion) to `" + opt.target_fn + "`."));
 
             // 2. Validate parameters & schedule kind match target (`E059`)
@@ -3048,13 +3073,16 @@ private:
             arch_param_name_ = "a";
 
             const OomType fn_sched_ty = OomType::scalar(
-                (opt.schedule_kind == ScheduleKind::Serving) ? OomType::Kind::ServingSchedule
-                                                             : OomType::Kind::MoeSchedule);
+                (opt.schedule_kind == ScheduleKind::Compute)
+                    ? OomType::Kind::ComputeSchedule
+                    : ((opt.schedule_kind == ScheduleKind::Serving) ? OomType::Kind::ServingSchedule
+                                                                    : OomType::Kind::MoeSchedule));
             add_symbol({opt.name, "", SymbolInfo::Kind::Function, fn_sched_ty,
                         "@optimize(" + opt.target_fn + ") schedule", opt.name_span});
 
             int moe_param_count     = 0;
             int serving_param_count = 0;
+            int compute_param_count = 0;
             int arch_param_count    = 0;
 
             for (const auto& p : opt.params) {
@@ -3066,10 +3094,10 @@ private:
                     define_var(p.name, {st, false, sidx, "", std::nullopt, std::nullopt, std::nullopt});
                     if (is_forward_target) {
                         error(p.type_span,
-                              "@optimize(forward) expects a 'ServingSchedule' parameter, got 'MoeSchedule'",
+                              "@optimize(forward) expects a 'ComputeSchedule' or 'ServingSchedule' parameter, got 'MoeSchedule'",
                               "E059",
                               "incompatible schedule type for @optimize(forward)",
-                              "change parameter type to `ServingSchedule`, e.g. `fn " + opt.name + "(s: ServingSchedule, a: Arch)`");
+                              "change parameter type to `ComputeSchedule` or `ServingSchedule`, e.g. `fn " + opt.name + "(s: ComputeSchedule, a: Arch)`");
                     }
                 } else if (p.kind == OptimizeParam::Kind::ServingSchedule) {
                     ++serving_param_count;
@@ -3084,6 +3112,19 @@ private:
                               "incompatible schedule type",
                               "change parameter type to `MoeSchedule`, or target `@optimize(forward)` for `ServingSchedule`");
                     }
+                } else if (p.kind == OptimizeParam::Kind::ComputeSchedule) {
+                    ++compute_param_count;
+                    OomType st = OomType::scalar(OomType::Kind::ComputeSchedule);
+                    size_t sidx = add_symbol({p.name, opt.name, SymbolInfo::Kind::Param, st,
+                                              "Single-machine local compute optimization schedule", p.name_span});
+                    define_var(p.name, {st, false, sidx, "", std::nullopt, std::nullopt, std::nullopt});
+                    if (!is_forward_target && target_valid) {
+                        error(p.type_span,
+                              "@optimize(" + opt.target_fn + ") expects a 'MoeSchedule' parameter; 'ComputeSchedule' is only valid for '@optimize(forward)'",
+                              "E059",
+                              "incompatible schedule type",
+                              "change parameter type to `MoeSchedule`, or target `@optimize(forward)` for `ComputeSchedule`");
+                    }
                 } else if (p.kind == OptimizeParam::Kind::Arch) {
                     ++arch_param_count;
                     arch_param_name_ = p.name;
@@ -3096,22 +3137,22 @@ private:
                     }
                 } else {
                     error(p.type_span,
-                          "Invalid parameter type '" + p.type_name + "' in '@optimize' function (expected 'MoeSchedule', 'ServingSchedule', or 'Arch')",
+                          "Invalid parameter type '" + p.type_name + "' in '@optimize' function (expected 'MoeSchedule', 'ComputeSchedule', 'ServingSchedule', or 'Arch')",
                           "E059",
                           "unsupported schedule parameter type",
                           is_forward_target
-                              ? "use `(s: ServingSchedule, a: Arch)`"
+                              ? "use `(s: ComputeSchedule, a: Arch)` or `(s: ServingSchedule, a: Arch)`"
                               : "use `(s: MoeSchedule)`");
                 }
             }
 
-            if (moe_param_count + serving_param_count != 1) {
+            if (moe_param_count + serving_param_count + compute_param_count != 1) {
                 error(opt.name_span,
-                      "'@optimize' function '" + opt.name + "' must declare exactly one schedule parameter ('MoeSchedule' or 'ServingSchedule')",
+                      "'@optimize' function '" + opt.name + "' must declare exactly one schedule parameter ('MoeSchedule', 'ComputeSchedule', or 'ServingSchedule')",
                       "E059",
                       "missing or duplicate schedule parameter",
                       is_forward_target
-                          ? "declare `fn " + opt.name + "(s: ServingSchedule, a: Arch) { ... }`"
+                          ? "declare `fn " + opt.name + "(s: ComputeSchedule, a: Arch) { ... }`"
                           : "declare `fn " + opt.name + "(s: MoeSchedule) { ... }`");
             }
             if (arch_param_count > 1) {
@@ -4275,7 +4316,125 @@ private:
         return OomType::scalar(OomType::Kind::Error);
     }
 
+    OomType check_compute_schedule_method(const ExprPtr& call, const std::string& m) {
+        for (const auto& doc : oom_compute_schedule_method_docs()) {
+            if (doc.name == m) {
+                add_hover(call->lhs->span, "```oom\n" + doc.signature + "\n```\n" + doc.summary);
+                break;
+            }
+        }
+        if (!in_optimize_) {
+            error(call->span,
+                  "ComputeSchedule method '." + m + "(...)' can only be called inside '@optimize(forward)'",
+                  "E059", "schedule method outside @optimize(forward)",
+                  "move this call into `@optimize(forward) fn tune_local(s: ComputeSchedule, a: Arch) { ... }`");
+        }
+
+        std::vector<OomType> arg_tys;
+        arg_tys.reserve(call->args.size());
+        for (const auto& a : call->args) arg_tys.push_back(check_expr(a.value));
+
+        if (m == "kv_precision") {
+            static const std::vector<std::string> kValidDtypes = {"f16", "bf16", "f32"};
+            if (call->args.size() != 1) {
+                error(call->span, "s.kv_precision() expects 1 string argument (\"f16\" | \"bf16\" | \"f32\")",
+                      "E059", "wrong argument count", "example: `s.kv_precision(\"f16\")`");
+                return OomType::scalar(OomType::Kind::Error);
+            }
+            const auto& a = call->args[0];
+            if (!a.name.empty() && a.name != "dtype" && a.name != "precision") {
+                error(a.name_span, "Unknown argument '" + a.name + "' in s.kv_precision()",
+                      "E059", "unknown argument", "example: `s.kv_precision(\"f16\")`");
+            }
+            if (arg_tys[0].kind != OomType::Kind::String && arg_tys[0].kind != OomType::Kind::Error) {
+                error(a.value->span, "s.kv_precision() expects a string literal (\"f16\", \"bf16\", or \"f32\"), got " + arg_tys[0].to_string(),
+                      "E059", "expected string", "example: `s.kv_precision(\"f16\")`");
+            } else if (auto sv = try_const_str(a.value);
+                       sv.has_value() && std::find(kValidDtypes.begin(), kValidDtypes.end(), *sv) == kValidDtypes.end()) {
+                std::string sug = suggest_closest(*sv, kValidDtypes);
+                error(a.value->span, "Unsupported KV cache precision '" + *sv + "' in s.kv_precision()",
+                      "E059", "unsupported kv_precision",
+                      sug.empty() ? "supported precisions: \"f16\", \"bf16\", \"f32\""
+                                  : ("did you mean `s.kv_precision(\"" + sug + "\")`?"));
+            }
+            return OomType::scalar(OomType::Kind::Unknown);
+        }
+
+        if (m == "prefill_last_token_only" || m == "fuse_projections" || m == "fuse_epilogues") {
+            if (call->args.size() > 1) {
+                error(call->span, "s." + m + "() expects at most 1 boolean argument",
+                      "E059", "too many arguments", "example: `s." + m + "(true)`");
+                return OomType::scalar(OomType::Kind::Error);
+            }
+            if (call->args.size() == 1) {
+                const auto& a = call->args[0];
+                if (!a.name.empty() && a.name != "enabled") {
+                    error(a.name_span, "Unknown argument '" + a.name + "' in s." + m + "()",
+                          "E059", "unknown argument", "example: `s." + m + "(true)`");
+                }
+                if (arg_tys[0].kind != OomType::Kind::Bool && arg_tys[0].kind != OomType::Kind::Error) {
+                    error(a.value->span, "s." + m + "() expects a bool, got " + arg_tys[0].to_string(),
+                          "E059", "expected bool", "example: `s." + m + "(true)`");
+                }
+            }
+            return OomType::scalar(OomType::Kind::Unknown);
+        }
+
+        if (m == "flash_attention") {
+            static const std::vector<std::string> kKeys = {"enabled", "block_k"};
+            int pos_idx = 0;
+            for (size_t i = 0; i < call->args.size(); ++i) {
+                const auto& a = call->args[i];
+                const auto& t = arg_tys[i];
+                std::string key = a.name;
+                if (key.empty()) {
+                    if (pos_idx == 0) key = "enabled";
+                    else if (pos_idx == 1) key = "block_k";
+                    ++pos_idx;
+                }
+                if (key == "enabled") {
+                    if (t.kind != OomType::Kind::Bool && t.kind != OomType::Kind::Error) {
+                        error(a.value->span, "s.flash_attention() 'enabled' must be bool, got " + t.to_string(),
+                              "E059", "expected bool", "example: `s.flash_attention(true, block_k=64)`");
+                    }
+                } else if (key == "block_k") {
+                    if (t.kind != OomType::Kind::Int && t.kind != OomType::Kind::Error) {
+                        error(a.value->span, "s.flash_attention() 'block_k' must be int, got " + t.to_string(),
+                              "E059", "expected int", "example: `s.flash_attention(true, block_k=64)`");
+                    } else if (auto iv = try_const_int(a.value); iv.has_value() && *iv <= 0) {
+                        error(a.value->span, "s.flash_attention() 'block_k' must be > 0",
+                              "E059", "non-positive block_k", "use a positive tile size such as `block_k=64`");
+                    }
+                } else {
+                    std::string sug = suggest_closest(a.name, kKeys);
+                    error(a.name.empty() ? a.value->span : a.name_span,
+                          "Unknown argument '" + a.name + "' in s.flash_attention()",
+                          "E059", "unknown argument",
+                          sug.empty() ? "valid arguments: enabled (bool), block_k (int)"
+                                      : ("did you mean '" + sug + "'?"));
+                }
+            }
+            return OomType::scalar(OomType::Kind::Unknown);
+        }
+
+        static const std::vector<std::string> kMethods = {
+            "kv_precision", "prefill_last_token_only", "fuse_projections", "fuse_epilogues", "flash_attention"
+        };
+        std::string sug = suggest_closest(m, kMethods);
+        error(call->span,
+              "Unknown ComputeSchedule method '." + m + "(...)'",
+              "E059", "invalid ComputeSchedule method",
+              sug.empty()
+                  ? "valid ComputeSchedule methods are: kv_precision, prefill_last_token_only, fuse_projections, fuse_epilogues, flash_attention"
+                  : ("did you mean `s." + sug + "(...)`?"));
+        return OomType::scalar(OomType::Kind::Error);
+    }
+
     OomType check_serving_schedule_method(const ExprPtr& call, const std::string& m) {
+        if (m == "kv_precision" || m == "prefill_last_token_only" ||
+            m == "fuse_projections" || m == "fuse_epilogues" || m == "flash_attention") {
+            return check_compute_schedule_method(call, m);
+        }
         for (const auto& doc : oom_serving_schedule_method_docs()) {
             if (doc.name == m) {
                 add_hover(call->lhs->span, "```oom\n" + doc.signature + "\n```\n" + doc.summary);
@@ -4527,14 +4686,15 @@ private:
         }
 
         static const std::vector<std::string> kMethods = {
-            "ragged_batch", "page_cache", "page_ring_cache", "slot_state_cache", "attention_kernel"
+            "ragged_batch", "page_cache", "page_ring_cache", "slot_state_cache", "attention_kernel",
+            "kv_precision", "prefill_last_token_only", "fuse_projections", "fuse_epilogues", "flash_attention"
         };
         std::string sug = suggest_closest(m, kMethods);
         error(call->span,
               "Unknown ServingSchedule method '." + m + "(...)'",
               "E059", "invalid ServingSchedule method",
               sug.empty()
-                  ? "valid ServingSchedule methods are: ragged_batch, page_cache, page_ring_cache, slot_state_cache, attention_kernel"
+                  ? "valid ServingSchedule methods are: ragged_batch, page_cache, page_ring_cache, slot_state_cache, attention_kernel, kv_precision, prefill_last_token_only, fuse_projections, fuse_epilogues, flash_attention"
                   : ("did you mean `s." + sug + "(...)`?"));
         return OomType::scalar(OomType::Kind::Error);
     }
@@ -4546,6 +4706,9 @@ private:
             const std::string& m = call->lhs->str_val;
             if (obj.kind == OomType::Kind::MoeSchedule) {
                 return check_moe_schedule_method(call, m);
+            }
+            if (obj.kind == OomType::Kind::ComputeSchedule) {
+                return check_compute_schedule_method(call, m);
             }
             if (obj.kind == OomType::Kind::ServingSchedule) {
                 return check_serving_schedule_method(call, m);

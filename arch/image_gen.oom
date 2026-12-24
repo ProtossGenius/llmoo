@@ -34,22 +34,31 @@ fn arch(cfg: Config) -> Arch {
 }
 
 fn forward(a: Arch, inputs: f32[B, L, a.input_dim]) -> f32[B, L, a.patch_dim] {
-    let mut x = inputs >> linear(a.patch_embed, a.patch_embed_bias);
+    let mut x = exists(a.patch_embed_bias)
+        ? (inputs >> linear(a.patch_embed, a.patch_embed_bias))
+        : (inputs >> linear(a.patch_embed));
 
     for l in 0..a.n_layer {
         let b = a.dit_blk[l];
-        let h = x >> layernorm(b.ln1, b.ln1_bias, eps=1e-6);
+        let h = exists(b.ln1_bias)
+            ? (x >> layernorm(b.ln1, b.ln1_bias, eps=1e-6))
+            : (x >> layernorm(b.ln1, eps=1e-6));
         let (q, k, v) = h >> linear(b.attn_qkv) >> split(3);
         x = q >> bidir_attention(k, v, n_head=a.n_head, head_dim=a.head_dim)
               >> linear(b.attn_out)
               >> add(x);
 
-        x = x >> layernorm(b.ln2, b.ln2_bias, eps=1e-6)
-              >> linear(b.mlp_fc1) >> gelu() >> linear(b.mlp_fc2)
-              >> add(x);
+        let mh = exists(b.ln2_bias)
+            ? (x >> layernorm(b.ln2, b.ln2_bias, eps=1e-6))
+            : (x >> layernorm(b.ln2, eps=1e-6));
+        x = mh >> linear(b.mlp_fc1) >> gelu() >> linear(b.mlp_fc2) >> add(x);
     }
 
-    return x >> layernorm(a.final_ln, a.final_ln_bias, eps=1e-6)
-             >> linear(a.unpatch, a.unpatch_bias)
-             >> sigmoid();
+    let x_ln = exists(a.final_ln_bias)
+        ? (x >> layernorm(a.final_ln, a.final_ln_bias, eps=1e-6))
+        : (x >> layernorm(a.final_ln, eps=1e-6));
+    let out = exists(a.unpatch_bias)
+        ? (x_ln >> linear(a.unpatch, a.unpatch_bias))
+        : (x_ln >> linear(a.unpatch));
+    return out >> sigmoid();
 }

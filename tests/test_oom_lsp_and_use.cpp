@@ -78,7 +78,7 @@ TEST(OomLspAndUseTest, AllEighteenArchOomFilesHaveZeroErrorsAndZeroWarnings) {
         }
     }
     std::sort(oom_files.begin(), oom_files.end());
-    ASSERT_GE(oom_files.size(), 25u) << "Expected at least 25 arch/**/*.oom files (17 top-level + >=8 blocks)";
+    ASSERT_GE(oom_files.size(), 27u) << "Expected at least 27 arch/**/*.oom files (19 top-level + >=8 blocks)";
 
     llmoo::oom::OomLspSession session;
     size_t top_level_count = 0;
@@ -117,7 +117,7 @@ TEST(OomLspAndUseTest, AllEighteenArchOomFilesHaveZeroErrorsAndZeroWarnings) {
         EXPECT_TRUE(direct.diagnostics.empty())
             << "Non-empty diagnostics on " << f << ":\n" << direct.formatted_diagnostics;
     }
-    EXPECT_EQ(top_level_count, 17u);
+    EXPECT_EQ(top_level_count, 19u);
 }
 
 // ============================================================================
@@ -3560,5 +3560,760 @@ fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> f32[B, L, a.n_embd] {
         EXPECT_NE(fmt1.find("    block ffn: swiglu_ffn mapping {\n        \"ffn_norm.weight\": \"res.{b}.norm.weight\",\n        \"ffn_up.weight\":   \"res.{b}.up.weight\"\n    };"),
                   std::string::npos) << fmt1;
         EXPECT_EQ(format_via_lsp(sess, "vfs:///blk_fmt.oom", fmt1), fmt1);
+    }
+}
+
+// ============================================================================
+// 20. `@use(forward)` Bidirectional Solver, Preservation, E056, & LSP
+// ============================================================================
+
+TEST(OomLspAndUseTest, UseForwardMlpTrainTransformerAndLspCompletions) {
+    using namespace llmoo::oom;
+
+    // 20a. MLP + fn train: absent fn arch -> Inserted -> InSync -> preserve custom defaults/keys/init -> E056 -> --apply-use
+    {
+        const std::string mlp_src = R"oom(@arch("fwd_mlp")
+
+@use(forward)
+fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] {
+    let h = x >> linear(a.w1, a.b1) >> relu();
+    return h >> linear(a.w2, a.b2);
+}
+
+fn train(a: Arch, cfg: Config) -> TrainSpec {
+    let data = dataset(format="csv", path="train.csv", num_classes=a.out_dim);
+    let opt  = optimizer(type="adamw", lr=0.001);
+    let ckpt = checkpoint(path="mlp.gguf", format="gguf");
+    return train_spec(data=data, optimizer=opt, checkpoint=ckpt, loss="cross_entropy", epochs=3, batch_size=32);
+}
+)oom";
+
+        OomUseSyncResult sr = sync_oom_use_directive(mlp_src, /*apply_conflict=*/false);
+        ASSERT_EQ(sr.status, OomUseSyncStatus::Inserted) << sr.error_message;
+        EXPECT_TRUE(sr.ok);
+        EXPECT_TRUE(sr.changed);
+        EXPECT_EQ(sr.use_path, "forward");
+        EXPECT_NE(sr.new_source.find("@use(forward)\nfn arch(cfg: Config) -> Arch {"), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("// The following code is generated from @use(forward); please do not modify."), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("let hidden1"), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("f32[in_dim, hidden1]"), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("f32[hidden1, out_dim]"), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("init(he_normal)"), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("init(zeros)"), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("init(xavier_uniform)"), std::string::npos) << sr.new_source;
+
+        // Re-sync is InSync & LSP reports 0 errors / 0 warnings
+        OomUseSyncResult sr2 = sync_oom_use_directive(sr.new_source, false);
+        EXPECT_EQ(sr2.status, OomUseSyncStatus::InSync) << sr2.unified_diff;
+        OomLspSession sess;
+        auto analyzed = sess.analyze_document("vfs:///fwd_mlp.oom", sr.new_source);
+        EXPECT_TRUE(analyzed.ok) << analyzed.formatted_diagnostics;
+        EXPECT_TRUE(analyzed.diagnostics.empty()) << analyzed.formatted_diagnostics;
+
+        // Customize default literal, tensor key, and init(...) -> MUST stay InSync (NO E056)!
+        std::string customized = sr.new_source;
+        auto rep = [&](const std::string& from, const std::string& to) {
+            size_t p = customized.find(from);
+            ASSERT_NE(p, std::string::npos) << "Missing: " << from << "\n" << customized;
+            customized.replace(p, from.size(), to);
+        };
+        rep("cfg.int(\"hidden1\", 128)", "cfg.int(\"hidden1\", 256)");
+        rep("\"w1.weight\"", "\"fc1.weight\"");
+        rep("init(xavier_uniform)", "init(xavier_normal)");
+        OomUseSyncResult sr_custom = sync_oom_use_directive(customized, false);
+        EXPECT_EQ(sr_custom.status, OomUseSyncStatus::InSync) << sr_custom.unified_diff;
+
+        // Structurally change fn forward (add 3rd linear layer) -> E056 Conflict with diff!
+        std::string drifted = customized;
+        size_t ret_pos = drifted.find("return h >> linear(a.w2, a.b2);");
+        ASSERT_NE(ret_pos, std::string::npos);
+        drifted.replace(ret_pos, std::string("return h >> linear(a.w2, a.b2);").size(),
+                        "let h2 = h >> linear(a.w2, a.b2) >> relu();\n    return h2 >> linear(a.w3, a.b3);");
+        OomUseSyncResult sr_conflict = sync_oom_use_directive(drifted, false);
+        ASSERT_EQ(sr_conflict.status, OomUseSyncStatus::Conflict);
+        EXPECT_FALSE(sr_conflict.ok);
+        EXPECT_NE(sr_conflict.unified_diff.find("+++ @use(forward) fn arch"), std::string::npos) << sr_conflict.unified_diff;
+        EXPECT_NE(sr_conflict.error_message.find("E056"), std::string::npos) << sr_conflict.error_message;
+
+        // Apply conflict (--apply-use): updates fn arch, preserves @use(forward) AND preserves custom defaults/keys!
+        OomUseSyncResult sr_applied = sync_oom_use_directive(drifted, /*apply_conflict=*/true);
+        ASSERT_EQ(sr_applied.status, OomUseSyncStatus::Applied);
+        EXPECT_TRUE(sr_applied.ok);
+        EXPECT_TRUE(sr_applied.changed);
+        EXPECT_NE(sr_applied.new_source.find("@use(forward)\nfn arch("), std::string::npos) << sr_applied.new_source;
+        EXPECT_NE(sr_applied.new_source.find("cfg.int(\"hidden1\", 256)"), std::string::npos) << sr_applied.new_source;
+        EXPECT_NE(sr_applied.new_source.find("\"fc1.weight\""), std::string::npos) << sr_applied.new_source;
+        EXPECT_NE(sr_applied.new_source.find("let hidden2"), std::string::npos) << sr_applied.new_source;
+        EXPECT_NE(sr_applied.new_source.find("weight w3"), std::string::npos) << sr_applied.new_source;
+        auto applied_check = sess.analyze_document("vfs:///fwd_mlp_applied.oom", sr_applied.new_source);
+        EXPECT_TRUE(applied_check.ok) << applied_check.formatted_diagnostics;
+        EXPECT_TRUE(applied_check.diagnostics.empty()) << applied_check.formatted_diagnostics;
+    }
+
+    // 20b. Transformer + GQA + RoPE + KV caches (Append/Ring/Set) + exists() optional + imported block swiglu_ffn + E055
+    {
+        const std::string tf_src = R"oom(@arch("fwd_tf")
+
+import "blocks/swiglu_ffn.oom"
+
+@use(forward)
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
+    let mut x = tokens >> embedding(a.token_embd);
+
+    for l in 0..a.n_layer {
+        let b = a.blk[l];
+        let h = x >> rmsnorm(b.attn_norm, eps=a.rms_eps);
+
+        let q_proj = h >> linear(b.attn_q);
+        let k_proj = h >> linear(b.attn_k);
+        let v_proj = h >> linear(b.attn_v);
+
+        let q_n = exists(b.attn_q_norm) ? (q_proj >> rmsnorm(b.attn_q_norm, head_dim=a.head_dim)) : q_proj;
+        let k_n = exists(b.attn_k_norm) ? (k_proj >> rmsnorm(b.attn_k_norm, head_dim=a.head_dim)) : k_proj;
+
+        let is_full = a.layer_types[l] == "full_attention";
+        let q = q_n >> rope_neox(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base);
+        let k = is_full
+            ? (k_n >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, rope_base=a.rope_base) >> cache_append(a.k_cache))
+            : (k_n >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, rope_base=a.rope_base) >> cache_ring(a.k_swa, a.sliding_window));
+        let v = is_full
+            ? (v_proj >> cache_append(a.v_cache))
+            : (v_proj >> cache_ring(a.v_swa, a.sliding_window));
+
+        x = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim)
+              >> linear(b.attn_output)
+              >> add(x);
+
+        let _st = x >> cache_set(a.s_state);
+        x = x >> b.swiglu_ffn();
+    }
+
+    let hn = x >> rmsnorm(a.output_norm, eps=a.rms_eps);
+    return a.tie_word_embeddings ? (hn >> linear(a.token_embd)) : (hn >> linear(a.output));
+}
+)oom";
+
+        OomUseSyncResult sr = sync_oom_use_directive(tf_src, false, (fs::path(source_root()) / "arch").string());
+        ASSERT_EQ(sr.status, OomUseSyncStatus::Inserted) << sr.error_message;
+        EXPECT_NE(sr.new_source.find("cfg.int(\"head_dim\", n_embd / max(1, n_head))"), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("let q_dim"), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("let kv_dim"), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("cfg.str_list(\"layer_types\")"), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("cfg.bool(\"tie_word_embeddings\""), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("cfg.float(\"rms_eps\""), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("cfg.float(\"rope_base\""), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("attn_q_norm(\"attn_q_norm.weight\"):"), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("f32[head_dim] optional;"), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("Append<f16>[0, kv_dim];"), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("Ring<f16>[sliding_window, kv_dim];"), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("Set<f32>[1, n_embd];"), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("layer blk[n_layer](\"blk.{l}.\")"), std::string::npos) << sr.new_source;
+        EXPECT_NE(sr.new_source.find("block swiglu_ffn;"), std::string::npos) << sr.new_source;
+
+        OomLspSession sess;
+        auto res = sess.analyze_document("file://" + (fs::path(source_root()) / "arch" / "fwd_tf_test.oom").string(), sr.new_source);
+        EXPECT_TRUE(res.ok) << res.formatted_diagnostics;
+        EXPECT_TRUE(res.diagnostics.empty()) << res.formatted_diagnostics;
+
+        // E055 placement rule preserved for @use(forward) inside fn arch
+        const std::string bad_place = "fn arch(cfg: Config) -> Arch { @use(forward); }\nfn forward(a: Arch, x: f32[B, 4]) -> f32[B, 4] { return x; }\n";
+        auto bad_sr = sync_oom_use_directive(bad_place, false);
+        EXPECT_EQ(bad_sr.status, OomUseSyncStatus::InvalidPlacement);
+        EXPECT_NE(bad_sr.error_message.find("E055"), std::string::npos);
+    }
+
+    // 20c. LSP `@use(` completion -> `forward`, hover on `@use(forward)`, and `oom/syncUse`
+    {
+        OomLspSession sess;
+        std::vector<std::string> notifs;
+        const std::string comp_src = "@use(\nfn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] {\n    return x >> linear(a.w1);\n}\n";
+        (void)sess.handle_message(json({
+            {"jsonrpc", "2.0"}, {"method", "textDocument/didOpen"},
+            {"params", {{"textDocument", {{"uri", "vfs:///use_fwd_comp.oom"}, {"languageId", "oom"}, {"version", 1}, {"text", comp_src}}}}},
+        }).dump(), notifs);
+        auto comp = sess.handle_message(json({
+            {"jsonrpc", "2.0"}, {"id", 920}, {"method", "textDocument/completion"},
+            {"params", {{"textDocument", {{"uri", "vfs:///use_fwd_comp.oom"}}}, {"position", {{"line", 0}, {"character", 5}}}}},
+        }).dump(), notifs);
+        ASSERT_TRUE(comp.has_value());
+        json citems = json::parse(*comp)["result"];
+        assert_no_bad_completion_kinds(citems);
+        bool saw_forward = false;
+        for (const auto& it : citems) {
+            if (it["label"] == "forward") {
+                saw_forward = true;
+                EXPECT_EQ(it["documentation"], "Reverse-infer fn arch declarations from fn forward");
+            }
+        }
+        EXPECT_TRUE(saw_forward) << citems.dump(2);
+
+        const std::string live_src =
+            "@use(forward)\n"
+            "fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] {\n"
+            "    return x >> linear(a.w1);\n"
+            "}\n";
+        (void)sess.handle_message(json({
+            {"jsonrpc", "2.0"}, {"method", "textDocument/didOpen"},
+            {"params", {{"textDocument", {{"uri", "vfs:///use_fwd_live.oom"}, {"languageId", "oom"}, {"version", 1}, {"text", live_src}}}}},
+        }).dump(), notifs);
+        auto hov = sess.handle_message(json({
+            {"jsonrpc", "2.0"}, {"id", 921}, {"method", "textDocument/hover"},
+            {"params", {{"textDocument", {{"uri", "vfs:///use_fwd_live.oom"}}}, {"position", {{"line", 0}, {"character", 6}}}}},
+        }).dump(), notifs);
+        ASSERT_TRUE(hov.has_value());
+        std::string hval = json::parse(*hov)["result"]["contents"]["value"].get<std::string>();
+        EXPECT_NE(hval.find("@use(forward)"), std::string::npos) << hval;
+
+        auto sync_rpc = sess.handle_message(json({
+            {"jsonrpc", "2.0"}, {"id", 922}, {"method", "oom/syncUse"},
+            {"params", {{"textDocument", {{"uri", "vfs:///use_fwd_live.oom"}}}, {"text", live_src}}},
+        }).dump(), notifs);
+        ASSERT_TRUE(sync_rpc.has_value());
+        json sres = json::parse(*sync_rpc)["result"];
+        EXPECT_EQ(sres["status"], "inserted");
+        EXPECT_EQ(sres["usePath"], "forward");
+        EXPECT_TRUE(sres["changed"].get<bool>());
+    }
+}
+
+// ============================================================================
+// 21. ComputeSchedule LSP Completion, Hover, SignatureHelp & Formatting
+// ============================================================================
+
+TEST(OomLspAndUseTest, ComputeScheduleLspCompletionHoverSignatureAndFormat) {
+    using namespace llmoo::oom;
+    OomLspSession sess;
+    std::vector<std::string> notifs;
+
+    const std::string doc =
+        "fn arch(cfg: Config) -> Arch {\n"
+        "    let d = cfg.int(\"d\", 16);\n"
+        "    weight w(\"w.weight\"): f32[d, d];\n"
+        "}\n"
+        "fn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.d] {\n"
+        "    return x >> linear(a.w);\n"
+        "}\n"
+        "@optimize(forward)\n"
+        "fn tune_local(s: ComputeSchedule, a: Arch) {\n"
+        "    s.kv_precision(\"f16\");\n"
+        "    s.prefill_last_token_only(true);\n"
+        "    s.fuse_projections(true);\n"
+        "    s.fuse_epilogues(true);\n"
+        "    s.flash_attention(true, block_k=64);\n"
+        "}\n";
+
+    auto res = sess.analyze_document("vfs:///cmp_sched.oom", doc);
+    EXPECT_TRUE(res.ok) << res.formatted_diagnostics;
+    EXPECT_TRUE(res.diagnostics.empty()) << res.formatted_diagnostics;
+
+    // Formatting is idempotent and keeps `@optimize(forward)` directly above `fn tune_local`
+    const std::string fmt1 = format_via_lsp(sess, "vfs:///cmp_sched.oom", doc);
+    EXPECT_NE(fmt1.find("@optimize(forward)\nfn tune_local(s: ComputeSchedule, a: Arch)"), std::string::npos) << fmt1;
+    EXPECT_EQ(format_via_lsp(sess, "vfs:///cmp_sched.oom", fmt1), fmt1);
+
+    // `s.` completion inside ComputeSchedule function returns all 5 methods
+    const std::string comp_doc = doc + "\n@optimize(forward)\nfn tune2(s: ComputeSchedule) {\n    s.\n}\n";
+    (void)sess.handle_message(json({
+        {"jsonrpc", "2.0"}, {"method", "textDocument/didOpen"},
+        {"params", {{"textDocument", {{"uri", "vfs:///cmp_comp.oom"}, {"languageId", "oom"}, {"version", 1}, {"text", comp_doc}}}}},
+    }).dump(), notifs);
+    auto comp = sess.handle_message(json({
+        {"jsonrpc", "2.0"}, {"id", 930}, {"method", "textDocument/completion"},
+        {"params", {{"textDocument", {{"uri", "vfs:///cmp_comp.oom"}}}, {"position", {{"line", 18}, {"character", 6}}}}},
+    }).dump(), notifs);
+    ASSERT_TRUE(comp.has_value());
+    json citems = json::parse(*comp)["result"];
+    assert_no_bad_completion_kinds(citems);
+    std::set<std::string> labels;
+    for (const auto& it : citems) labels.insert(it["label"].get<std::string>());
+    EXPECT_TRUE(labels.count("kv_precision") > 0);
+    EXPECT_TRUE(labels.count("prefill_last_token_only") > 0);
+    EXPECT_TRUE(labels.count("fuse_projections") > 0);
+    EXPECT_TRUE(labels.count("fuse_epilogues") > 0);
+    EXPECT_TRUE(labels.count("flash_attention") > 0);
+
+    // SignatureHelp on `s.flash_attention(true, ` (re-open original `doc` so line numbers are exact)
+    (void)sess.handle_message(json({
+        {"jsonrpc", "2.0"}, {"method", "textDocument/didOpen"},
+        {"params", {{"textDocument", {{"uri", "vfs:///cmp_sig.oom"}, {"languageId", "oom"}, {"version", 1}, {"text", doc}}}}},
+    }).dump(), notifs);
+    auto sig = sess.handle_message(json({
+        {"jsonrpc", "2.0"}, {"id", 931}, {"method", "textDocument/signatureHelp"},
+        {"params", {{"textDocument", {{"uri", "vfs:///cmp_sig.oom"}}}, {"position", {{"line", 13}, {"character", 28}}}}},
+    }).dump(), notifs);
+    ASSERT_TRUE(sig.has_value());
+    json sjson = json::parse(*sig)["result"];
+    ASSERT_FALSE(sjson.is_null());
+    EXPECT_NE(sjson["signatures"][0]["label"].get<std::string>().find("flash_attention"), std::string::npos);
+    EXPECT_EQ(sjson["activeParameter"].get<int>(), 1);
+
+    // Invalid kv_precision triggers E059
+    const std::string bad_prec =
+        "fn arch(cfg: Config) -> Arch { let d = cfg.int(\"d\", 8); weight w(\"w.weight\"): f32[d, d]; }\n"
+        "fn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.d] { return x >> linear(a.w); }\n"
+        "@optimize(forward)\nfn bad(s: ComputeSchedule) { s.kv_precision(\"int4\"); }\n";
+    auto bad_res = sess.analyze_document("vfs:///cmp_bad.oom", bad_prec);
+    EXPECT_FALSE(bad_res.ok);
+    EXPECT_NE(bad_res.formatted_diagnostics.find("E059"), std::string::npos) << bad_res.formatted_diagnostics;
+}
+
+// ============================================================================
+// 22. All-19+ Models Real Variant `@use` -> `--apply-use` -> `CompiledIR` Audit
+// ============================================================================
+
+TEST(OomLspAndUseTest, AllImplementedModelsUseVariantAuditSuite) {
+    using namespace llmoo::oom;
+    const fs::path arch_root = fs::path(source_root()) / "arch";
+
+    auto add_tensor = [](llmoo::io::ParsedModel& m, const std::string& name,
+                         std::vector<int64_t> dims, llmoo::DType dt = llmoo::DType::F32) {
+        llmoo::io::RawTensorData t;
+        t.name  = name;
+        t.dims  = dims;
+        t.dtype = dt;
+        m.tensors.push_back(std::move(t));
+        m.weight_shapes[name] = {dims, dt, 0};
+    };
+
+    auto verify_variant = [&](const std::string& label,
+                              const std::string& oom_file,
+                              const llmoo::io::ParsedModel& meta) {
+        const fs::path p = arch_root / oom_file;
+        ASSERT_TRUE(fs::is_regular_file(p)) << label << " missing " << p;
+        const std::string orig = read_text_file(p);
+
+        ModelHeaderReadFn reader = [&](const std::string&, llmoo::io::ParsedModel& out, std::string*) {
+            out = meta;
+            return true;
+        };
+
+        OomUseSyncResult sync = sync_oom_use_directive(orig, /*apply_conflict=*/true, arch_root.string(), reader);
+        ASSERT_TRUE(sync.ok) << "[" << label << "] sync failed: " << sync.error_message;
+        const std::string eff_src = sync.changed ? sync.new_source : orig;
+
+        // 1. Typecheck & LSP check -> 0 errors!
+        OomLspSession sess;
+        sess.set_model_header_reader(reader);
+        auto lsp_res = sess.analyze_document("file://" + p.string(), eff_src);
+        EXPECT_TRUE(lsp_res.ok) << "[" << label << "] LSP errors after --apply-use:\n"
+                                << lsp_res.formatted_diagnostics << "\n--- synthesized ---\n" << eff_src;
+
+        // 2. Compile to ModelIR -> CompiledIR -> 0 errors!
+        llmoo::ModelIR ir;
+        std::string err;
+        OomCompileOptions copts;
+        copts.apply_use     = true;
+        copts.base_dir      = arch_root.string();
+        copts.header_reader = reader;
+        ASSERT_TRUE(compile_oom_to_ir_ex(eff_src, meta.cfg, meta.weight_shapes, ir, copts, &err))
+            << "[" << label << "] compile_oom_to_ir_ex failed: " << err << "\n--- src ---\n" << eff_src;
+
+        llmoo::CompiledIR compiled;
+        ASSERT_TRUE(llmoo::compile_ir(ir, meta.cfg, meta.weight_shapes, compiled, &err))
+            << "[" << label << "] compile_ir failed: " << err;
+        EXPECT_FALSE(compiled.ir.ops.empty()) << label;
+    };
+
+    // 1. gemma-3-1b-it-Q4_K_M.gguf (1152d/26L, rope_base=1e6, NO global_rope_base / NO swa_rope_base!)
+    {
+        llmoo::io::ParsedModel m;
+        m.cfg.arch = "gemma3";
+        m.cfg.set("n_embd", 1152); m.cfg.set("n_layer", 26); m.cfg.set("n_head", 4);
+        m.cfg.set("n_head_kv", 1); m.cfg.set("head_dim", 256); m.cfg.set("n_ff", 6912);
+        m.cfg.set("n_vocab", 262144); m.cfg.set("sliding_window", 512);
+        m.cfg.set("rope_base", 1000000.0f); m.cfg.set("n_ctx", 512);
+        add_tensor(m, "token_embd.weight", {1152, 262144}, llmoo::DType::Q4_K);
+        add_tensor(m, "output_norm.weight", {1152});
+        for (int l = 0; l < 26; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            add_tensor(m, p + "attn_norm.weight", {1152});
+            add_tensor(m, p + "attn_q.weight", {1152, 1024}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "attn_k.weight", {1152, 256},  llmoo::DType::Q4_K);
+            add_tensor(m, p + "attn_v.weight", {1152, 256},  llmoo::DType::Q4_K);
+            add_tensor(m, p + "attn_q_norm.weight", {256});
+            add_tensor(m, p + "attn_k_norm.weight", {256});
+            add_tensor(m, p + "attn_output.weight", {1024, 1152}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "post_attention_norm.weight", {1152});
+            add_tensor(m, p + "ffn_norm.weight", {1152});
+            add_tensor(m, p + "ffn_gate.weight", {1152, 6912}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "ffn_up.weight",   {1152, 6912}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "ffn_down.weight", {6912, 1152}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "post_ffw_norm.weight", {1152});
+        }
+        verify_variant("gemma-3-1b-it-Q4_K_M", "gemma3.oom", m);
+    }
+
+    // 2. Llama-3.2-1B (NO rope_freqs, NO attn_q_norm, NO attn_k_norm, tied output)
+    {
+        llmoo::io::ParsedModel m;
+        m.cfg.arch = "llama";
+        m.cfg.set("n_embd", 2048); m.cfg.set("n_layer", 4); m.cfg.set("n_head", 32);
+        m.cfg.set("n_head_kv", 8); m.cfg.set("head_dim", 64); m.cfg.set("n_ff", 8192);
+        m.cfg.set("n_vocab", 128256); m.cfg.set("n_ctx", 512);
+        add_tensor(m, "token_embd.weight", {2048, 128256}, llmoo::DType::Q4_K);
+        add_tensor(m, "output_norm.weight", {2048});
+        for (int l = 0; l < 4; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            add_tensor(m, p + "attn_norm.weight", {2048});
+            add_tensor(m, p + "attn_q.weight", {2048, 2048}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "attn_k.weight", {2048, 512},  llmoo::DType::Q4_K);
+            add_tensor(m, p + "attn_v.weight", {2048, 512},  llmoo::DType::Q4_K);
+            add_tensor(m, p + "attn_output.weight", {2048, 2048}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "ffn_norm.weight", {2048});
+            add_tensor(m, p + "ffn_gate.weight", {2048, 8192}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "ffn_up.weight",   {2048, 8192}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "ffn_down.weight", {8192, 2048}, llmoo::DType::Q4_K);
+        }
+        verify_variant("Llama-3.2-1B", "llama.oom", m);
+    }
+
+    // 3. Gemma-3-4B synced against gemma4.oom (NO PLE, NO softcap, NO rope_freqs, NO layer_output_scale)
+    {
+        llmoo::io::ParsedModel m;
+        m.cfg.arch = "gemma4";
+        m.cfg.set("n_embd", 2560); m.cfg.set("n_layer", 5); m.cfg.set("n_head", 8);
+        m.cfg.set("n_head_kv", 4); m.cfg.set("head_dim", 256); m.cfg.set("n_ff", 10240);
+        m.cfg.set("n_vocab", 262208); m.cfg.set("sliding_window", 512);
+        m.cfg.set("rope_base", 1000000.0f); m.cfg.set("n_ctx", 512);
+        add_tensor(m, "token_embd.weight", {2560, 262208}, llmoo::DType::Q4_K);
+        add_tensor(m, "output_norm.weight", {2560});
+        for (int l = 0; l < 5; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            add_tensor(m, p + "attn_norm.weight", {2560});
+            add_tensor(m, p + "attn_q.weight", {2560, 2048}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "attn_k.weight", {2560, 1024}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "attn_v.weight", {2560, 1024}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "attn_q_norm.weight", {256});
+            add_tensor(m, p + "attn_k_norm.weight", {256});
+            add_tensor(m, p + "attn_output.weight", {2048, 2560}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "post_attention_norm.weight", {2560});
+            add_tensor(m, p + "ffn_norm.weight", {2560});
+            add_tensor(m, p + "ffn_gate.weight", {2560, 10240}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "ffn_up.weight",   {2560, 10240}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "ffn_down.weight", {10240, 2560}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "post_ffw_norm.weight", {2560});
+        }
+        verify_variant("Gemma-3-4B-on-gemma4", "gemma4.oom", m);
+    }
+
+    // 4. DeepSeek-V2-Lite (NO q_lora_rank in cfg, NO attn_q_a / attn_q_a_norm / attn_q_b, HAS attn_q)
+    {
+        llmoo::io::ParsedModel m;
+        m.cfg.arch = "deepseek2";
+        m.cfg.set("n_embd", 2048); m.cfg.set("n_layer", 2); m.cfg.set("n_head", 16);
+        m.cfg.set("attention.kv_lora_rank", 512); m.cfg.set("attention.key_length_mla", 128);
+        m.cfg.set("rope.dimension_count", 64); m.cfg.set("n_ff", 4096);
+        m.cfg.set("n_vocab", 102400); m.cfg.set("n_ctx", 256);
+        add_tensor(m, "token_embd.weight", {2048, 102400});
+        add_tensor(m, "output_norm.weight", {2048});
+        add_tensor(m, "output.weight", {2048, 102400});
+        for (int l = 0; l < 2; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            add_tensor(m, p + "attn_norm.weight", {2048});
+            add_tensor(m, p + "attn_q.weight", {2048, 3072});
+            add_tensor(m, p + "attn_kv_a_mqa.weight", {2048, 576});
+            add_tensor(m, p + "attn_kv_a_norm.weight", {512});
+            add_tensor(m, p + "attn_k_b.weight", {512, 3072});
+            add_tensor(m, p + "attn_v_b.weight", {512, 3072});
+            add_tensor(m, p + "attn_output.weight", {3072, 2048});
+            add_tensor(m, p + "ffn_norm.weight", {2048});
+            add_tensor(m, p + "ffn_gate.weight", {2048, 4096});
+            add_tensor(m, p + "ffn_up.weight",   {2048, 4096});
+            add_tensor(m, p + "ffn_down.weight", {4096, 2048});
+        }
+        verify_variant("DeepSeek-V2-Lite", "deepseek_mla.oom", m);
+    }
+
+    // 5. Qwen2 without QKV biases (qwen2.oom)
+    {
+        llmoo::io::ParsedModel m;
+        m.cfg.arch = "qwen2";
+        m.cfg.set("n_embd", 896); m.cfg.set("n_layer", 2); m.cfg.set("n_head", 14);
+        m.cfg.set("n_head_kv", 2); m.cfg.set("head_dim", 64); m.cfg.set("n_ff", 4864);
+        m.cfg.set("n_vocab", 151936); m.cfg.set("n_ctx", 256);
+        add_tensor(m, "token_embd.weight", {896, 151936});
+        add_tensor(m, "output_norm.weight", {896});
+        for (int l = 0; l < 2; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            add_tensor(m, p + "attn_norm.weight", {896});
+            add_tensor(m, p + "attn_q.weight", {896, 896});
+            add_tensor(m, p + "attn_k.weight", {896, 128});
+            add_tensor(m, p + "attn_v.weight", {896, 128});
+            add_tensor(m, p + "attn_output.weight", {896, 896});
+            add_tensor(m, p + "ffn_norm.weight", {896});
+            add_tensor(m, p + "ffn_gate.weight", {896, 4864});
+            add_tensor(m, p + "ffn_up.weight",   {896, 4864});
+            add_tensor(m, p + "ffn_down.weight", {4864, 896});
+        }
+        verify_variant("Qwen2-NoQkvBias", "qwen2.oom", m);
+    }
+
+    // 6. Qwen3-0.6B (with `block swiglu_ffn;` folding)
+    {
+        llmoo::io::ParsedModel m;
+        m.cfg.arch = "qwen3";
+        m.cfg.set("n_embd", 1024); m.cfg.set("n_layer", 2); m.cfg.set("n_head", 16);
+        m.cfg.set("n_head_kv", 8); m.cfg.set("head_dim", 128); m.cfg.set("n_ff", 3072);
+        m.cfg.set("n_vocab", 151936); m.cfg.set("n_ctx", 256);
+        add_tensor(m, "token_embd.weight", {1024, 151936});
+        add_tensor(m, "output_norm.weight", {1024});
+        for (int l = 0; l < 2; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            add_tensor(m, p + "attn_norm.weight", {1024});
+            add_tensor(m, p + "attn_q.weight", {1024, 2048});
+            add_tensor(m, p + "attn_k.weight", {1024, 1024});
+            add_tensor(m, p + "attn_v.weight", {1024, 1024});
+            add_tensor(m, p + "attn_q_norm.weight", {128});
+            add_tensor(m, p + "attn_k_norm.weight", {128});
+            add_tensor(m, p + "attn_output.weight", {2048, 1024});
+            add_tensor(m, p + "ffn_norm.weight", {1024});
+            add_tensor(m, p + "ffn_gate.weight", {1024, 3072});
+            add_tensor(m, p + "ffn_up.weight",   {1024, 3072});
+            add_tensor(m, p + "ffn_down.weight", {3072, 1024});
+        }
+        verify_variant("Qwen3-0.6B", "qwen3.oom", m);
+    }
+
+    // 7. Whisper-Base (normalized HF Safetensors variant with some omitted biases)
+    {
+        llmoo::io::ParsedModel m;
+        m.cfg.arch = "whisper";
+        m.cfg.set("n_embd", 512); m.cfg.set("n_layer", 2); m.cfg.set("n_head", 8);
+        m.cfg.set("head_dim", 64); m.cfg.set("n_ff", 2048); m.cfg.set("n_vocab", 51865);
+        m.cfg.set("n_mels", 80);
+        add_tensor(m, "encoder.conv1.weight", {80, 3, 512}, llmoo::DType::F16);
+        add_tensor(m, "encoder.conv2.weight", {512, 3, 512}, llmoo::DType::F16);
+        add_tensor(m, "encoder.ln_post.weight", {512}, llmoo::DType::F16);
+        add_tensor(m, "decoder.ln.weight", {512}, llmoo::DType::F16);
+        add_tensor(m, "decoder.proj_out.weight", {512, 51865}, llmoo::DType::F16);
+        for (int l = 0; l < 2; ++l) {
+            const std::string ep = "encoder.blocks." + std::to_string(l) + ".";
+            add_tensor(m, ep + "attn_ln.weight", {512}, llmoo::DType::F16);
+            add_tensor(m, ep + "attn.qkv.weight", {512, 1536}, llmoo::DType::F16);
+            add_tensor(m, ep + "attn.out.weight", {512, 512}, llmoo::DType::F16);
+            add_tensor(m, ep + "mlp_ln.weight", {512}, llmoo::DType::F16);
+            add_tensor(m, ep + "mlp.0.weight", {512, 2048}, llmoo::DType::F16);
+            add_tensor(m, ep + "mlp.2.weight", {2048, 512}, llmoo::DType::F16);
+
+            const std::string dp = "decoder.blocks." + std::to_string(l) + ".";
+            add_tensor(m, dp + "cross_attn_ln.weight", {512}, llmoo::DType::F16);
+            add_tensor(m, dp + "cross_attn.q.weight", {512, 512}, llmoo::DType::F16);
+            add_tensor(m, dp + "cross_attn.k.weight", {512, 512}, llmoo::DType::F16);
+            add_tensor(m, dp + "cross_attn.v.weight", {512, 512}, llmoo::DType::F16);
+            add_tensor(m, dp + "cross_attn.out.weight", {512, 512}, llmoo::DType::F16);
+            add_tensor(m, dp + "mlp_ln.weight", {512}, llmoo::DType::F16);
+            add_tensor(m, dp + "mlp.0.weight", {512, 2048}, llmoo::DType::F16);
+            add_tensor(m, dp + "mlp.2.weight", {2048, 512}, llmoo::DType::F16);
+        }
+        verify_variant("Whisper-Base-NoBias", "whisper.oom", m);
+    }
+
+    // 8a. OuteTTS-0.2-500M (Qwen2-based with QKV bias, no rope_freqs)
+    // 8b. Llama-OuteTTS-1.0-1B (Llama-based with rope_freqs, no QKV bias)
+    for (bool is_llama_tts : {false, true}) {
+        llmoo::io::ParsedModel m;
+        m.cfg.arch = is_llama_tts ? "llama" : "qwen2";
+        m.cfg.set("n_embd", is_llama_tts ? 2048 : 896);
+        m.cfg.set("n_layer", 2);
+        m.cfg.set("n_head", is_llama_tts ? 32 : 14);
+        m.cfg.set("n_head_kv", is_llama_tts ? 8 : 2);
+        m.cfg.set("head_dim", 64);
+        m.cfg.set("n_ff", is_llama_tts ? 8192 : 4864);
+        m.cfg.set("n_vocab", 156032);
+        m.cfg.set("n_ctx", 256);
+        const int d  = is_llama_tts ? 2048 : 896;
+        const int kv = is_llama_tts ? 512 : 128;
+        const int ff = is_llama_tts ? 8192 : 4864;
+        add_tensor(m, "token_embd.weight", {d, 156032}, llmoo::DType::Q4_K);
+        add_tensor(m, "output_norm.weight", {d});
+        if (is_llama_tts) add_tensor(m, "rope_freqs.weight", {32});
+        for (int l = 0; l < 2; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            add_tensor(m, p + "attn_norm.weight", {d});
+            add_tensor(m, p + "attn_q.weight", {d, d}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "attn_k.weight", {d, kv}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "attn_v.weight", {d, kv}, llmoo::DType::Q4_K);
+            if (!is_llama_tts) {
+                add_tensor(m, p + "attn_q.bias", {d});
+                add_tensor(m, p + "attn_k.bias", {kv});
+                add_tensor(m, p + "attn_v.bias", {kv});
+            }
+            add_tensor(m, p + "attn_output.weight", {d, d}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "ffn_norm.weight", {d});
+            add_tensor(m, p + "ffn_gate.weight", {d, ff}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "ffn_up.weight",   {d, ff}, llmoo::DType::Q4_K);
+            add_tensor(m, p + "ffn_down.weight", {ff, d}, llmoo::DType::Q4_K);
+        }
+        verify_variant(is_llama_tts ? "Llama-OuteTTS-1.0-1B" : "OuteTTS-0.2-500M", "outetts.oom", m);
+    }
+
+    // 9. DiT / Sana-600M (image_gen.oom with NO bias tensors!)
+    {
+        llmoo::io::ParsedModel m;
+        m.cfg.arch = "image_gen";
+        m.cfg.set("n_embd", 256); m.cfg.set("n_layer", 2); m.cfg.set("n_head", 4);
+        m.cfg.set("head_dim", 64); m.cfg.set("n_ff", 512);
+        m.cfg.set("input_dim", 32); m.cfg.set("patch_dim", 48);
+        add_tensor(m, "patch_embed.weight", {32, 256}, llmoo::DType::F16);
+        add_tensor(m, "final_ln.weight",    {256},     llmoo::DType::F16);
+        add_tensor(m, "unpatch.weight",     {256, 48}, llmoo::DType::F16);
+        for (int l = 0; l < 2; ++l) {
+            const std::string p = "dit.blk." + std::to_string(l) + ".";
+            add_tensor(m, p + "ln1.weight",      {256},      llmoo::DType::F16);
+            add_tensor(m, p + "attn.qkv.weight", {256, 768}, llmoo::DType::F16);
+            add_tensor(m, p + "attn.out.weight", {256, 256}, llmoo::DType::F16);
+            add_tensor(m, p + "ln2.weight",      {256},      llmoo::DType::F16);
+            add_tensor(m, p + "mlp.fc1.weight",  {256, 512}, llmoo::DType::F16);
+            add_tensor(m, p + "mlp.fc2.weight",  {512, 256}, llmoo::DType::F16);
+        }
+        verify_variant("DiT-Sana-NoBias", "image_gen.oom", m);
+    }
+
+    // 10. Hunyuan (without optional QK layernorms) & Qwen-Vision (without optional biases)
+    {
+        llmoo::io::ParsedModel m;
+        m.cfg.arch = "hunyuan";
+        m.cfg.set("n_embd", 128); m.cfg.set("n_layer", 2); m.cfg.set("n_head", 4);
+        m.cfg.set("n_head_kv", 2); m.cfg.set("head_dim", 32); m.cfg.set("n_ff", 256);
+        m.cfg.set("n_vocab", 256); m.cfg.set("n_ctx", 64);
+        add_tensor(m, "model.embed_tokens.weight", {128, 256}, llmoo::DType::BF16);
+        add_tensor(m, "model.norm.weight",         {128},      llmoo::DType::BF16);
+        for (int l = 0; l < 2; ++l) {
+            const std::string p = "model.layers." + std::to_string(l) + ".";
+            add_tensor(m, p + "input_layernorm.weight",          {128},      llmoo::DType::BF16);
+            add_tensor(m, p + "self_attn.q_proj.weight",         {128, 128}, llmoo::DType::BF16);
+            add_tensor(m, p + "self_attn.k_proj.weight",         {128, 64},  llmoo::DType::BF16);
+            add_tensor(m, p + "self_attn.v_proj.weight",         {128, 64},  llmoo::DType::BF16);
+            add_tensor(m, p + "self_attn.o_proj.weight",         {128, 128}, llmoo::DType::BF16);
+            add_tensor(m, p + "post_attention_layernorm.weight", {128},      llmoo::DType::BF16);
+            add_tensor(m, p + "mlp.gate_proj.weight",            {128, 256}, llmoo::DType::BF16);
+            add_tensor(m, p + "mlp.up_proj.weight",              {128, 256}, llmoo::DType::BF16);
+            add_tensor(m, p + "mlp.down_proj.weight",            {256, 128}, llmoo::DType::BF16);
+        }
+        verify_variant("Hunyuan-NoQkNorm", "hunyuan.oom", m);
+    }
+    {
+        llmoo::io::ParsedModel m;
+        m.cfg.arch = "qwen_vision";
+        m.cfg.set("n_embd", 64); m.cfg.set("n_layer", 2); m.cfg.set("n_head", 4);
+        m.cfg.set("head_dim", 16); m.cfg.set("n_ff", 128); m.cfg.set("n_vocab", 128);
+        add_tensor(m, "v.patch_embd.weight", {64, 64});
+        add_tensor(m, "v.post_ln.weight",    {64});
+        add_tensor(m, "mm.0.weight",         {256, 256});
+        add_tensor(m, "mm.2.weight",         {256, 128});
+        for (int l = 0; l < 2; ++l) {
+            const std::string p = "v.blk." + std::to_string(l) + ".";
+            add_tensor(m, p + "ln1.weight",      {64});
+            add_tensor(m, p + "attn_qkv.weight", {64, 192});
+            add_tensor(m, p + "attn_out.weight", {64, 64});
+            add_tensor(m, p + "ln2.weight",      {64});
+            add_tensor(m, p + "ffn_up.weight",   {64, 128});
+            add_tensor(m, p + "ffn_down.weight", {128, 64});
+        }
+        verify_variant("QwenVision-NoBias", "qwen_vision.oom", m);
+    }
+
+    // 11. Muse-Glimmer (missing optional post_norm_eps/softcap/logit_scale/sliding_window in cfg!)
+    {
+        llmoo::io::ParsedModel m;
+        m.cfg.arch = "muse_glimmer";
+        m.cfg.set("n_embd", 64); m.cfg.set("n_layer", 4); m.cfg.set("n_head", 4);
+        m.cfg.set("n_head_kv", 2); m.cfg.set("head_dim", 16); m.cfg.set("n_ff", 128);
+        m.cfg.set("n_vocab", 128); m.cfg.set("n_ctx", 64);
+        add_tensor(m, "token_embd.weight", {64, 128});
+        add_tensor(m, "output_norm.weight", {64});
+        for (int l = 0; l < 4; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            add_tensor(m, p + "attn_norm.weight", {64});
+            add_tensor(m, p + "attn_q.weight", {64, 64});
+            add_tensor(m, p + "attn_k.weight", {64, 32});
+            add_tensor(m, p + "attn_v.weight", {64, 32});
+            add_tensor(m, p + "attn_gate.weight", {64, 64});
+            add_tensor(m, p + "attn_q_norm.weight", {16});
+            add_tensor(m, p + "attn_k_norm.weight", {16});
+            add_tensor(m, p + "attn_output.weight", {64, 64});
+            add_tensor(m, p + "post_attention_norm.weight", {64});
+            add_tensor(m, p + "ffn_norm.weight", {64});
+            add_tensor(m, p + "ffn_gate.weight", {64, 128});
+            add_tensor(m, p + "ffn_up.weight", {64, 128});
+            add_tensor(m, p + "ffn_down.weight", {128, 64});
+            add_tensor(m, p + "post_ffw_norm.weight", {64});
+        }
+        verify_variant("MuseGlimmer-MinimalCfg", "muse_glimmer.oom", m);
+    }
+
+    // 12. Qwen3.5 (missing partial_rotary_factor / attn_output_gate / norm_add_one in cfg!)
+    {
+        llmoo::io::ParsedModel m;
+        m.cfg.arch = "qwen3_5";
+        m.cfg.set("n_embd", 64); m.cfg.set("n_layer", 4); m.cfg.set("n_head", 4);
+        m.cfg.set("n_head_kv", 2); m.cfg.set("head_dim", 16); m.cfg.set("n_ff", 128);
+        m.cfg.set("n_vocab", 128); m.cfg.set("n_ctx", 64);
+        m.cfg.set("linear_num_key_heads", 2); m.cfg.set("linear_key_head_dim", 16);
+        m.cfg.set("linear_num_value_heads", 2); m.cfg.set("linear_value_head_dim", 16);
+        add_tensor(m, "language_model.model.embed_tokens.weight", {64, 128}, llmoo::DType::BF16);
+        add_tensor(m, "language_model.model.norm.weight", {64}, llmoo::DType::BF16);
+        for (int l = 0; l < 4; ++l) {
+            const std::string p = "language_model.model.layers." + std::to_string(l) + ".";
+            add_tensor(m, p + "input_layernorm.weight", {64}, llmoo::DType::BF16);
+            add_tensor(m, p + "post_attention_layernorm.weight", {64}, llmoo::DType::BF16);
+            add_tensor(m, p + "mlp.gate_proj.weight", {64, 128}, llmoo::DType::BF16);
+            add_tensor(m, p + "mlp.up_proj.weight", {64, 128}, llmoo::DType::BF16);
+            add_tensor(m, p + "mlp.down_proj.weight", {128, 64}, llmoo::DType::BF16);
+            if ((l + 1) % 4 == 0) {
+                add_tensor(m, p + "self_attn.q_proj.weight", {64, 64}, llmoo::DType::BF16);
+                add_tensor(m, p + "self_attn.k_proj.weight", {64, 32}, llmoo::DType::BF16);
+                add_tensor(m, p + "self_attn.v_proj.weight", {64, 32}, llmoo::DType::BF16);
+                add_tensor(m, p + "self_attn.o_proj.weight", {64, 64}, llmoo::DType::BF16);
+            } else {
+                add_tensor(m, p + "linear_attn.in_proj_qkv.weight", {64, 96}, llmoo::DType::BF16);
+            }
+        }
+        verify_variant("Qwen3_5-MinimalCfg", "qwen3_5.oom", m);
+    }
+
+    // 13. Embedding (qwen2/bert embedding checkpoint) & Qwen3-MoE
+    {
+        llmoo::io::ParsedModel m;
+        m.cfg.arch = "embedding";
+        m.cfg.set("n_embd", 64); m.cfg.set("n_layer", 2); m.cfg.set("n_head", 4);
+        m.cfg.set("head_dim", 16); m.cfg.set("n_ff", 128); m.cfg.set("n_vocab", 128);
+        add_tensor(m, "token_embd.weight", {64, 128});
+        add_tensor(m, "output_norm.weight", {64});
+        for (int l = 0; l < 2; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            add_tensor(m, p + "attn_norm.weight", {64});
+            add_tensor(m, p + "attn_qkv.weight", {64, 192});
+            add_tensor(m, p + "attn_output.weight", {64, 64});
+            add_tensor(m, p + "ffn_norm.weight", {64});
+            add_tensor(m, p + "ffn_gate.weight", {64, 128});
+            add_tensor(m, p + "ffn_up.weight", {64, 128});
+            add_tensor(m, p + "ffn_down.weight", {128, 64});
+        }
+        verify_variant("Embedding-Variant", "embedding.oom", m);
+    }
+    {
+        llmoo::io::ParsedModel m;
+        m.cfg.arch = "qwen3_moe";
+        m.cfg.set("n_embd", 64); m.cfg.set("n_layer", 2); m.cfg.set("n_head", 4);
+        m.cfg.set("n_head_kv", 2); m.cfg.set("head_dim", 16); m.cfg.set("n_ff", 48);
+        m.cfg.set("n_experts", 4); m.cfg.set("n_experts_used", 2); m.cfg.set("n_vocab", 128);
+        m.cfg.set("n_ctx", 64);
+        add_tensor(m, "token_embd.weight", {64, 128});
+        add_tensor(m, "output_norm.weight", {64});
+        for (int l = 0; l < 2; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            add_tensor(m, p + "attn_norm.weight", {64});
+            add_tensor(m, p + "attn_q.weight", {64, 64});
+            add_tensor(m, p + "attn_k.weight", {64, 32});
+            add_tensor(m, p + "attn_v.weight", {64, 32});
+            add_tensor(m, p + "attn_output.weight", {64, 64});
+            add_tensor(m, p + "ffn_norm.weight", {64});
+            add_tensor(m, p + "ffn_gate_inp.weight", {64, 4});
+            add_tensor(m, p + "ffn_gate_exps.weight", {4, 64, 48});
+            add_tensor(m, p + "ffn_up_exps.weight", {4, 64, 48});
+            add_tensor(m, p + "ffn_down_exps.weight", {4, 48, 64});
+        }
+        verify_variant("Qwen3Moe-NoQkNorm", "qwen3_moe.oom", m);
     }
 }

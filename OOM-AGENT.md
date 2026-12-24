@@ -53,7 +53,7 @@ fn train(a: Arch, cfg: Config) -> TrainSpec { // Optional: declarative training 
   - `qwen4.oom -m /path/to/model.gguf "Hello"` (overrides `@use("...")`)
   - `qwen4.oom < prompt.txt` / `echo "Hello" | qwen4.oom` / `cat foo.cpp | qwen4.oom "Explain this"` (stdin redirection & piping)
 - `$LLMOO_ARCH` module resolution: `import "blocks/..."` searches (1) VFS/LSP overlay, (2) script dir & CWD, (3) colon-separated `$LLMOO_ARCH` dirs (matching both `<dir>/<path>` and stripped `arch/` prefix), and (4) build-time embedded `arch/`.
-- `@optimize(...)` schedules: optional `@optimize(<moe_fn>)` (`MoeSchedule` for custom MoE grouped GEMM + router/TopK fusion) and `@optimize(forward)` (`ServingSchedule` for continuous ragged batching, PagedAttention over `Append`/`Ring` caches, and `SlotState` virtualization for hybrid `Set` states).
+- `@optimize(...)` schedules: optional `@optimize(forward)` (`ComputeSchedule` for single-machine KV precision, prefill last-token slicing, projection/epilogue fusion, and flash attention `block_k`; or `ServingSchedule` for continuous ragged batching and paged KV / slot-state virtualization) and `@optimize(<moe_fn>)` (`MoeSchedule` for custom MoE grouped GEMM + router/TopK fusion).
 - Block comments: `/* ... */`
 - Strings: double quotes `"..."` with `\n`, `\t`, `\r`, `\\`, `\"` escapes (do **not** use single quotes `'...'`)
 - Numbers: integers (`42`, `-1`), floats (`0.002`, `1e-5`, `2.5e3`)
@@ -62,11 +62,11 @@ fn train(a: Arch, cfg: Config) -> TrainSpec { // Optional: declarative training 
 
 ### Operators & Control Flow
 - **Tensor pipeline**: `lhs >> op(arg0, arg1, key=val)` (left-associative; **always** pipe tensors into operators with `>>`, never write `linear(x, a.w)`!)
-- **Bindings**:
+- **Bindings & Typed Mutable Slots (`let mut ... : f32[B, L, _]`)**:
   - Immutable: `let h = x >> linear(a.w1);`
   - Mutable: `let mut x = tokens >> embedding(a.token_embd);` then `x = ... >> add(x);`
   - Explicit annotation: `let h: f32[B, a.hidden1] = x >> linear(a.w1);` or `let data: DatasetSpec = dataset(...);`
-  - Uninitialized mutable tensor slot (for conditional assignment in loops): `let mut last_k: f32[B, _, a.kv_dim] = uninit();`
+  - Uninitialized typed mutable tensor slot (for loop-carried or branch-assigned state where a trailing or sequence axis is resolved dynamically): `let mut ple_tok: f32[B, L, _] = uninit();` or `let mut last_k: f32[B, _, a.kv_dim] = uninit();`
   - Tuple destructuring: `let (q, k, v) = qkv >> split(3);`
 - **Control flow**:
   - `for l in 0..a.n_layer { ... }` (half-open integer range `[start, end)`)
@@ -85,8 +85,9 @@ fn train(a: Arch, cfg: Config) -> TrainSpec { // Optional: declarative training 
 
 ## 3. Type System & Symbolic Shape Inference
 
-### Tensor Types (`dtype[dim0, dim1, ...]`) & Leading-Rank Ellipsis (`..`)
+### Tensor Types (`dtype[dim0, dim1, ...]`), Symbolic `B`/`L` Axes & Leading-Rank Ellipsis (`..`)
 In `.oom`, multi-dimensional tensors are written directly as **symbolic tensor types `dtype[dim0, dim1, ...]`** (for example `f32[B, L, a.n_embd]`, corresponding conceptually to `Tensor<dtype, rank>`):
+- **Symbolic `B` and `L` input dims**: Free uppercase axis symbols `B` (batch size) and `L` (sequence length) in `fn forward` parameters and return types propagate statically through every operator (for example `tokens: i32[B, L]` -> `embedding(a.token_embd)` -> `f32[B, L, a.n_embd]` -> `linear(a.output)` -> `f32[B, L, a.n_vocab]`). Use `_` where a sequence/feature dimension varies dynamically across ops (e.g. `f32[B, _, a.n_vocab]` after strided `conv1d` or `let mut buf: f32[B, L, _] = uninit();`).
 - Rank-1 `Tensor<i32, 1>`: `i32[L]`
 - Rank-2 `Tensor<f32, 2>`: `f32[B, a.in_dim]` (e.g., MLP batch inputs/logits)
 - Rank-2 `Tensor<i32, 2>`: `i32[B, L]` (e.g., batched token IDs)
@@ -215,7 +216,47 @@ fn arch(cfg: Config) -> Arch {
   - **Conflict (`Conflict` -> `E056`) & `--apply-use`**: If the target exists and current `fn arch` differs from `synthesize_arch_fn_from_model(meta)` (comparing canonical tokens, ignoring comments/whitespace), compilation and LSP emit **`E056`** with a unified diff and hint `pass '--apply-use' to ignore this conflict and apply latest @use`:
     - **CLI**: Pass `--apply-use` (`verify_qwen`, `bench_llmoo`, `llmoo_server`, `train_mnist`, `llmoo_shared_prefix`) to overwrite `fn arch` with the latest `@use` header (keeping `@use`) and compile cleanly.
     - **Neovim (`ProtossGenius/llmoo-nvim`)**: Auto-syncs via `oom/syncUse` on `InsertLeave`, debounced `TextChanged` (400ms), `BufWritePre`, and `:OomSyncUse` (`:OomSyncUse!` force-applies). On conflict, opens a bordered floating unified-diff preview (`a` Apply, `k` Keep without re-popping until edited, `q`/`<Esc>` Close) plus LSP CodeAction `"Apply latest @use(...) to fn arch (keep @use)"`.
-    - **All 17 top-level `arch/*.oom` files** follow this persistent `@use("models/...")` convention verbatim.
+    - **All 19 top-level `arch/*.oom` files** follow this persistent `@use("models/...")` convention verbatim.
+
+### 5.1b `@use(forward)` — Reverse-Inferring `fn arch` Directly from `fn forward`
+
+Place **`@use(forward)`** directly above `fn arch` (or directly above `fn forward` when `fn arch` is absent; uses the exact same `E055` placement rules and is never deleted):
+
+```oom
+@arch("my_mlp")
+
+@use(forward)
+fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] {
+    let h = x >> linear(a.w1, a.b1) >> relu();
+    return h >> linear(a.w2, a.b2);
+}
+```
+
+- **Bidirectional symbolic constraint solver (`synthesize_arch_fn_from_forward`)**:
+  - Collects config scalars/lists from `a.<field>` reads (`cfg.int`, `cfg.float`, `cfg.bool`, `cfg.int_list`, `cfg.str_list`), imported stateful `.oom` block requirements, and `fn train`. Emits derived bindings (`head_dim = cfg.int("head_dim", n_embd / max(1, n_head))`, `q_dim = n_head * head_dim`, `kv_dim = n_head_kv * head_dim`) when `n_head`/`head_dim`/`n_head_kv` appear in `rope_neox` or `gqa_attention`.
+  - Unifies tensor feature dimensions forward from `fn forward` inputs and backward from the return type, residual `add(...)`, norms (`rmsnorm`/`layernorm`/`groupnorm`), `rope_neox`, `gqa_attention`, `split(N)`, `conv1d`/`conv2d`, and chained `linear(...)` calls (introducing `hidden1`, `hidden2`, ... for unconstrained intermediate linear dimensions).
+  - Synthesizes `layer <name>[<bound>]("<name>.{l}.")` groups, `block <inst>: <alias>;` / `block <alias>;` instances for imported stateful blocks, `optional` weights from `exists(...)`, `Append`/`Ring`/`Set` caches from `cache_append`/`cache_ring`/`cache_set`, `prefix` declarations for composite ops, and `init(...)` initializers when `fn train` is present.
+- **Sync & preservation (`sync_oom_use_directive`)**:
+  - Emits the guard comment `// The following code is generated from @use(forward); please do not modify.` inside `fn arch`.
+  - Preserves existing `cfg.int`/`cfg.float`/`cfg.bool` literal defaults, custom tensor key strings `"..."`, `fallback(...)`, and `init(...)` on matching declarations. Emits `E056` with a unified diff only when declarations, layers, blocks, caches, optionality, or symbolic shapes structurally disagree with `fn forward`; `--apply-use` (or editor sync) updates `fn arch` while preserving `@use(forward)`.
+  - In `oom-lsp`, typing `@use(` offers `forward` completion alongside file path completion inside `@use("...")`.
+
+### 5.1c Safe Single-Machine `@optimize(forward)` (`ComputeSchedule`)
+
+Attach **`@optimize(forward)`** with a `ComputeSchedule` parameter to tune single-machine compilation and memory/fusion tradeoffs without enabling multi-tenant ragged serving:
+
+```oom
+@optimize(forward)
+fn tune_local(s: ComputeSchedule, a: Arch) {
+    s.kv_precision("f16");              // "f16" | "bf16" | "f32" override for Append/Ring KV caches
+    s.prefill_last_token_only(true);    // toggle L > 1 prefill last-token slicing before final norm + lm_head
+    s.fuse_projections(true);           // toggle FusedQKV, FusedParallelLinear, FusedGateUpSwiGLU, FusedGateUpGeGLU
+    s.fuse_epilogues(true);             // toggle FusedResidualNorm, FusedRopeCache, FusedLinearResidual, FusedElemChain
+    s.flash_attention(true, block_k=64);// record tiled attention preference and KV block_k tile size
+}
+```
+
+All 5 `ComputeSchedule` methods can also be called on `ServingSchedule` inside `@optimize(forward)` without enabling `ragged_batch`. Their active settings are exported in `CompiledIR::compute_schedule`, `format_compiled_ir_xray_json(compiled)`, and `explain_ir_optimization(compiled)`.
 
 ### 5.2 `Config` Methods
 - `cfg.int("key", default)` -> `int`

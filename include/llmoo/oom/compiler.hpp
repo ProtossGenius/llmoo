@@ -124,6 +124,10 @@ struct OomUseSyncResult {
 // Synthesize an idiomatic, strongly-typed `fn arch(cfg: Config) -> Arch { ... }` from header-only model metadata
 std::string synthesize_arch_fn_from_model(const io::ParsedModel& meta);
 
+// Reverse-infer an idiomatic, strongly-typed `fn arch(cfg: Config) -> Arch { ... }` from `fn forward`
+std::string synthesize_arch_fn_from_forward(const OomModule&   mod,
+                                            const std::string& base_dir = "");
+
 // Synchronize persistent `@use("path/to/model")` with `fn arch(cfg: Config) -> Arch { ... }` (never deletes `@use`)
 OomUseSyncResult sync_oom_use_directive(const std::string&       source,
                                         bool                     apply_conflict = false,

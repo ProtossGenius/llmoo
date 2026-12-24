@@ -2,6 +2,7 @@
 
 #include "llmoo/ir/ops.hpp"
 #include <functional>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -10,6 +11,7 @@
 namespace llmoo {
 
 #define LLMOO_HAS_SERVING_SCHEDULE 1
+#define LLMOO_HAS_COMPUTE_SCHEDULE 1
 
 struct MoeScheduleSpec {
     std::string target_fn;
@@ -56,6 +58,16 @@ struct ServingScheduleSpec {
     std::vector<CacheVirtualSpec> cache_specs;
 };
 
+struct ComputeScheduleSpec {
+    bool                 enabled                 = false;
+    std::optional<DType> kv_precision;                 // F16 | BF16 | F32 override for Append/Ring KV caches
+    std::optional<bool>  prefill_last_token_only;      // controls prefill_last_token_slice_op during L > 1 prefill
+    std::optional<bool>  fuse_projections;             // toggles fuse_qkv, fuse_parallel_linear, fuse_gate_up_swiglu, fuse_gate_up_geglu
+    std::optional<bool>  fuse_epilogues;               // toggles fuse_residual_norm, fuse_rope_cache, fuse_linear_residual, fuse_elem_chain
+    std::optional<bool>  flash_attention;              // records flash attention preference
+    int                  attn_block_k            = 64; // KV tile block size for flash attention
+};
+
 struct ModelIR {
     std::string                  arch_name;
     int                          input_feature_dim  = 0;
@@ -64,6 +76,7 @@ struct ModelIR {
     std::vector<OpNode>          ops;
     std::vector<MoeScheduleSpec> moe_schedules;
     ServingScheduleSpec          serving_schedule;
+    ComputeScheduleSpec          compute_schedule;
 };
 
 struct GraphBuilder;
@@ -360,6 +373,10 @@ struct GraphBuilder {
 
     void set_serving_schedule(ServingScheduleSpec spec) {
         ir.serving_schedule = std::move(spec);
+    }
+
+    void set_compute_schedule(ComputeScheduleSpec spec) {
+        ir.compute_schedule = std::move(spec);
     }
 
     ModelIR build() const { return ir; }

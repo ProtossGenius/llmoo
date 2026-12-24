@@ -46,7 +46,7 @@
 ```
 
 **核心架构亮点**：
-- **强类型 `.oom` 模型与训练 DSL**：彻底消除 C++ 硬编码模型构图，全部 17 个模型架构（`arch/*.oom`）与可复用自定义块（`arch/blocks/*.oom`）均支持 `#` 注释、`#!llmoo` / `#!/usr/bin/env llmoo` 直接执行、持久化 `@use("...")` 模型头同步、`$LLMOO_ARCH` 模块解析与 `@optimize(...)` 调度（自定义 MoE 分桶 Grouped GEMM 与连续变长 Ragged/Paged 服务调度）。
+- **强类型 `.oom` 模型与训练 DSL**：彻底消除 C++ 硬编码模型构图，全部 19 个内置模型架构（`arch/*.oom`）与可复用自定义块（`arch/blocks/*.oom`）均支持 `#` 注释、`#!llmoo` / `#!/usr/bin/env llmoo` 直接执行、持久化 `@use("...")` / `@use(forward)` 架构同步、`$LLMOO_ARCH` 模块解析与 `@optimize(...)` 调度（单机计算调度 `ComputeSchedule`、自定义 MoE `MoeSchedule` 与连续变长/分页 `ServingSchedule`）。
 - **6-Pass IR 优化与自定义块代数折叠**：编译期自动将 `arch/blocks/*.oom` 等价原语子图折叠为原生内核或单次 `FusedElemChain`，并支持 IR X-Ray 结构化剖析与 Roofline 物理墙建模。
 - **零 `ggml` 统一多格式模型 I/O**：文件、纯内存与流式随机 `pread` 全栈支持 **GGUF v2/v3**、**Safetensors**、**Karpathy `llama2.c`** 与 64B 对齐 **`LlmooNative` (`.llmoo`)**。
 - **6 套计算后端**：跨平台默认 **WebGPU (`WGPU`)**（桌面 `wgpu-native` + 浏览器 WASM 共享 53 个 WGSL 着色器）、**Apple Silicon MLX (Metal 4 NAX)**、**Google Cloud TPU (`PJRT/StableHLO`)**、**NVIDIA CUDA**、**AMD ROCm/HIP** 与 **纯 CPU**。
@@ -171,10 +171,10 @@ bash scripts/package_releases.sh --targets native --backends cpu,wgpu
 
 ## 详细技术参考
 
-### 1. 核心特性与 17 个内置 `.oom` 架构
+### 1. 核心特性与 19 个内置 `.oom` 架构
 
-- **大语言模型（`arch/*.oom`）**：`qwen2.oom`、`qwen3.oom`（通过 `import "blocks/swiglu_ffn.oom"` + `layer` 内 `block swiglu_ffn;` 复用）、`qwen3_5.oom`（64 层 3:1 GDN + Partial-RoPE Gated Full Attention）、`qwen4.oom`（4 路超连接、128 分片 N-gram PLE 支持 SSD 卸载省 ~22 GiB、GDN、QSA、256 专家 Top-8 MoE、MTP 投机解码）、`muse_glimmer.oom`（Meta `Muse-Glimmer-1.5-30B` 52 层 3:1 SWA+NoPE + ATEM 工具调用）、`gemma3.oom`（5:1 SWA + QK-Norm + GeGLU）、`gemma4.oom`、`hunyuan.oom`（`HY-MT1.5`）、`llama.oom`（Llama 3/4 & Mistral，支持 `interleaved=true` RoPE）、`llama2c.oom`（Karpathy `llama2.c` 推理与 Causal LM `fn train`）、`deepseek_mla.oom`（DeepSeek-V2/V3/R1 MLA）。
-- **多模态与专用模型**：`qwen_vision.oom`（ViT）、`whisper.oom`（2×Conv1D + 双向编码器 + Cross-Attention ASR）、`embedding.oom`（MeanPool + L2Norm）、`codec_tts.oom`（语音合成与变声）、`image_gen.oom`（DiT 文生图）、`mnist_mlp.oom`（IDX 训练与推理）。
+- **大语言模型（`arch/*.oom`）**：`qwen2.oom`、`qwen3.oom`（通过 `import "blocks/swiglu_ffn.oom"` + `layer` 内 `block swiglu_ffn;` 复用）、`qwen3_moe.oom`（Qwen3-MoE，内置 `@optimize(moe_ffn)` `MoeSchedule` 与 `@optimize(forward)` `ComputeSchedule`）、`qwen3_5.oom`（64 层 3:1 GDN + Partial-RoPE Gated Full Attention）、`qwen4.oom`（4 路超连接、128 分片 N-gram PLE 支持 SSD 卸载省 ~22 GiB、GDN、QSA、256 专家 Top-8 MoE、MTP 投机解码）、`muse_glimmer.oom`（Meta `Muse-Glimmer-1.5-30B` 52 层 3:1 SWA+NoPE + ATEM 工具调用）、`gemma3.oom`（5:1 SWA + QK-Norm + GeGLU）、`gemma4.oom`、`hunyuan.oom`（`HY-MT1.5`）、`llama.oom`（Llama 3/4 & Mistral，支持 `interleaved=true` RoPE）、`llama2c.oom`（Karpathy `llama2.c` 推理与 Causal LM `fn train`）、`deepseek_mla.oom`（DeepSeek-V2/V3/R1 MLA）。
+- **多模态与专用模型**：`qwen_vision.oom`（ViT）、`whisper.oom`（2×Conv1D + 双向编码器 + Cross-Attention ASR）、`embedding.oom`（MeanPool + L2Norm）、`codec_tts.oom`（语音合成与变声）、`outetts.oom`（支持 Qwen2 基座 `OuteTTS-0.2-500M` 与 Llama 基座 `Llama-OuteTTS-1.0-1B` 神经音频编解码 TTS）、`image_gen.oom`（DiT 文生图）、`mnist_mlp.oom`（IDX 训练与推理）。
 - **可复用全可微自定义算子块（`arch/blocks/*.oom`）**：`swiglu_ffn.oom`、`rmsnorm_block.oom`、`layernorm_block.oom`、`swiglu_act.oom`、`dyt_norm.oom`、`adaln_zero.oom`、`sdpa_attention.oom`、`convnext_block.oom`。`arch/blocks/*.oom` 严格仅用于可自动反向传播的自定义算子（无法自动求导的离散路由算子如 `sparse_moe` 保持原生内置算子，并在含 `fn train` 的训练图中由静态类型检查 `E061` 拒绝）。IR 编译器在 Pass 1/5 自动将等价子图折叠为原生内核或单次 `FusedElemChain`，零抽象损耗。
 - **零 `ggml` 多格式模型 I/O（`llmoo::io`）**：文件、纯内存与流式 `pread` 原生支持 **GGUF v2/v3**（`F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q4_K/Q6_K/IQ4_XS`）、**Safetensors**、**`llama2.c`** 与 **`LlmooNative` (`.llmoo`)**。
 - **插件化数据集注册表（`DatasetLoaderRegistry`）**：原生磁盘与浏览器 WASM VFS 共用 `idx`、`token_bin`、`text_tokens`、`csv`、`jsonl` 加载器及自定义插件注册。
@@ -184,10 +184,15 @@ bash scripts/package_releases.sh --targets native --backends cpu,wgpu
 完整语言规范见 [`OOM-AGENT.md`](OOM-AGENT.md)，IR 与后端开发规范见 [`AGENT.md`](AGENT.md)。
 
 - **注释与可执行 Shebang**：支持 `// ...`、`/* ... */`、`# ...` 行注释，以及第 1 行 `#!llmoo` / `#!/usr/bin/env llmoo` 可执行脚本头。
-- **三段式结构**：`fn arch(cfg: Config) -> Arch`（权重、8 种 `init(...)`、声明式 `Append`/`Ring`/`Set` 缓存、层组）、`fn forward(a: Arch, x: f32[.., a.n_embd]) -> ...`（管道 `>>`、中缀 `+`/`-`/`*`/`/`、27 个原语与前置任意秩 `..`）、以及可选 `fn train(a: Arch, cfg: Config) -> TrainSpec`。
+- **三段式结构与符号张量类型**：`fn arch(cfg: Config) -> Arch`（权重、8 种 `init(...)`、声明式 `Append`/`Ring`/`Set` 缓存、层组）、`fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> ...`（符号批维/序列维 `B`/`L`、通配符 `_`、前置任意秩 `..`、显式可变张量槽位 `let mut state: f32[B, L, _] = uninit();`、管道 `>>`、中缀 `+`/`-`/`*`/`/`、27 个原语）、以及可选 `fn train(a: Arch, cfg: Config) -> TrainSpec`。
 - **`$LLMOO_ARCH` 模块化 `import` 与 `fn arch` 内 `block ... mapping`**：顶层 `import "blocks/swiglu_ffn.oom" [as ffn]` 按优先级依次搜索：(1) VFS/LSP 虚拟覆盖层、(2) 当前脚本目录与工作目录、(3) `$LLMOO_ARCH` 冒号分隔目录列表、(4) 构建期内嵌 `arch/` 注册表。顶层 `import` 禁止携带 `mapping`（`E013`）；含权重/缓存的导入块必须在 `fn arch` 或 `layer` 中通过 `block <name>: <alias> [("<prefix>")] [mapping { ... }];` 或简写 `block <alias>;` 实例化（否则 `E062`），并在 `fn forward` 中以 `x >> b.<block>()` / `x >> a.<block>()` 调用；无状态导入块（如 `swiglu_act.oom`、`sdpa_attention.oom`）可直接调用。
-- **持久化 `@use("...")` 同步**：严格置于 `fn arch` 正上方（`E055` 约束，永不删除），自动校验/合成 `fn arch`（含顶层 `import` 时将匹配的层权重子集折叠为 `block <alias>;`，比对时自动展开 `block` 声明），文件缺失时静默沿用现有定义，冲突时报 `E056` 统一 diff 并支持 `--apply-use` 或编辑器一键应用。
-- **`@optimize(...)` 调度分离**：通过 `@optimize(<moe_fn>)`（`MoeSchedule` 分桶 Grouped GEMM 与 Router/TopK 融合）与 `@optimize(forward)`（`ServingSchedule` 连续变长 Ragged 批处理、PagedAttention 与混合 `Set` 槽位状态虚拟化，编译期静态校验 `E060` 缓存代数合法性）将模型数学定义与高性能推理调度解耦。
+- **持久化 `@use("...")` 与 `@use(forward)` 架构同步**：严格置于 `fn arch` 正上方（省略 `fn arch` 时置于 `fn forward` 正上方，`E055` 约束，永不删除）：
+  - `@use("path/to/model.gguf")`：从模型头自动校验/合成 `fn arch`（保留 `fn forward` 引用的超参数、可选权重与缓存，并将匹配的层权重子集折叠为 `block <alias>;`），文件缺失时静默沿用现有定义，冲突时报 `E056` 统一 diff 并支持 `--apply-use` 或编辑器应用。
+  - `@use(forward)`：基于双向符号形状约束求解器，直接从 `fn forward`（结合 `import`、`fn train` 与辅助函数）反向推导并生成 `fn arch`（自动推导 `cfg.int`/`float`/`bool`/`int_list`/`str_list`、`head_dim`/`q_dim`/`kv_dim`、中间未约束维度 `hidden1`/`hidden2`...、`layer` 层组、`block` 实例化、`exists(...)` 对应的 `optional` 权重、`Append`/`Ring`/`Set` 缓存与训练 `init(...)`）。若已存在 `fn arch`，保留其中的 `cfg.*` 默认值、自定义张量键名、`fallback(...)` 与 `init(...)`，仅在结构或符号形状不一致时报 `E056` 并支持 `--apply-use`。
+- **`@optimize(...)` 调度分离**：将模型数学定义与执行控制解耦：
+  - `@optimize(forward) fn tune_local(s: ComputeSchedule, a: Arch)`：面向单机推理的安全计算控制，支持 `s.kv_precision("f16" | "bf16" | "f32")`（覆盖 `Append`/`Ring` KV 缓存精度）、`s.prefill_last_token_only(bool)`（控制 `L > 1` Prefill 末 token 切片）、`s.fuse_projections(bool)`（开关 QKV/并行线性/SwiGLU/GeGLU 融合）、`s.fuse_epilogues(bool)`（开关残差归一化/RoPE+Cache/线性+残差/逐元素链融合）与 `s.flash_attention(bool, block_k=64)`（记录分块注意力开关与 `block_k`）。上述 5 个方法同样可在 `ServingSchedule` 上安全调用，不会强制启用 `ragged_batch`。
+  - `@optimize(<moe_fn>) fn tune_moe(s: MoeSchedule, a: Arch)`：MoE 分桶 Grouped GEMM 分块与 Router/TopK 单核融合（`FusedMoeRouterTopK`）。
+  - `@optimize(forward) fn opt_serving(s: ServingSchedule, a: Arch)`：连续变长 Ragged 批处理、PagedAttention 与混合 `Set` 槽位状态虚拟化，编译期静态校验 `E060` 缓存代数合法性。
 - **Neovim 官方插件 [`ProtossGenius/llmoo-nvim`](https://github.com/ProtossGenius/llmoo-nvim)**：基于零后端依赖 `oom-lsp`，提供实时诊断、Inlay Hints、仅在光标停留时触发的 `fn arch` 参数/权重/`block` 关联高亮（光标移开后 0 背景高亮，停留在符号上时高亮自身及关联维度）、7 触发符补全（含 `block` 别名与 `mapping` 源键名）、`@use` 浮动 Diff 确认窗（`:OomSyncUse`）、跨文件 `gd` 跳转定义与保存格式化。
 
 ### 3. OpenAI 全模态 HTTP API 与同头多请求
