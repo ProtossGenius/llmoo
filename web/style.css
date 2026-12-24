@@ -2316,6 +2316,15 @@ mover > :first-child {
 .btn-compute:hover:not(:disabled) { transform: translateY(-1px); filter: brightness(1.1); box-shadow: 0 14px 32px rgba(14, 165, 233, 0.45); }
 .btn-compute:active:not(:disabled) { transform: translateY(1px); }
 .btn-compute:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn-compute.is-stopping {
+  border-color: rgba(251, 113, 133, 0.72);
+  background: linear-gradient(160deg, #be123c 0%, #e11d48 55%, #dc2626 100%);
+  box-shadow: 0 10px 26px rgba(225, 29, 72, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+.btn-compute.is-stopping:hover:not(:disabled) {
+  filter: brightness(1.08);
+  box-shadow: 0 14px 32px rgba(244, 63, 94, 0.5);
+}
 .compute-icon { font-size: 23px; line-height: 1; }
 .compute-zh { font-size: 17px; font-weight: 800; letter-spacing: 0.08em; }
 .compute-en { font-size: 10.5px; font-weight: 600; opacity: 0.85; text-transform: uppercase; letter-spacing: 0.08em; }
