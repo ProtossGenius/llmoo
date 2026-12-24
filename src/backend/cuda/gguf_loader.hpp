@@ -30,17 +30,43 @@ enum class GgufValueType : uint32_t {
 };
 
 enum class GgmlTensorType : uint32_t {
-    F32  = 0,
-    F16  = 1,
-    Q4_0 = 2,
-    Q4_1 = 3,
-    Q5_0 = 6,
-    Q8_0 = 8,
-    Q4_K = 12,
-    Q5_K = 13,
-    Q6_K = 14,
-    BF16 = 30,
+    F32    = 0,
+    F16    = 1,
+    Q4_0   = 2,
+    Q4_1   = 3,
+    Q5_0   = 6,
+    Q5_1   = 7,
+    Q8_0   = 8,
+    Q2_K   = 10,
+    Q3_K   = 11,
+    Q4_K   = 12,
+    Q5_K   = 13,
+    Q6_K   = 14,
+    IQ4_NL = 20,
+    IQ4_XS = 23,
+    BF16   = 30,
 };
+
+inline DType ggml_tensor_type_to_dtype(GgmlTensorType t) noexcept {
+    switch (t) {
+        case GgmlTensorType::F32:    return DType::F32;
+        case GgmlTensorType::F16:    return DType::F16;
+        case GgmlTensorType::BF16:   return DType::BF16;
+        case GgmlTensorType::Q4_0:   return DType::Q4_0;
+        case GgmlTensorType::Q4_1:   return DType::Q4_1;
+        case GgmlTensorType::Q5_0:   return DType::Q5_0;
+        case GgmlTensorType::Q5_1:   return DType::Q5_1;
+        case GgmlTensorType::Q8_0:   return DType::Q8_0;
+        case GgmlTensorType::Q2_K:   return DType::Q2_K;
+        case GgmlTensorType::Q3_K:   return DType::Q3_K;
+        case GgmlTensorType::Q4_K:   return DType::Q4_K;
+        case GgmlTensorType::Q5_K:   return DType::Q5_K;
+        case GgmlTensorType::Q6_K:   return DType::Q6_K;
+        case GgmlTensorType::IQ4_NL: return DType::IQ4_NL;
+        case GgmlTensorType::IQ4_XS: return DType::IQ4_XS;
+    }
+    return DType::UNKNOWN;
+}
 
 struct GgufTensorInfo {
     std::string          name;
@@ -58,16 +84,21 @@ struct GgufTensorInfo {
     size_t nbytes() const {
         const size_t n = static_cast<size_t>(numel());
         switch (type) {
-            case GgmlTensorType::F32:  return n * 4;
-            case GgmlTensorType::F16:  return n * 2;
-            case GgmlTensorType::BF16: return n * 2;
-            case GgmlTensorType::Q8_0: return (n / 32) * 34;
-            case GgmlTensorType::Q4_0: return (n / 32) * 18;
-            case GgmlTensorType::Q4_1: return (n / 32) * 20;
-            case GgmlTensorType::Q5_0: return (n / 32) * 22;
-            case GgmlTensorType::Q4_K: return (n / 256) * 144;
-            case GgmlTensorType::Q5_K: return (n / 256) * 176;
-            case GgmlTensorType::Q6_K: return (n / 256) * 210;
+            case GgmlTensorType::F32:    return n * 4;
+            case GgmlTensorType::F16:    return n * 2;
+            case GgmlTensorType::BF16:   return n * 2;
+            case GgmlTensorType::Q8_0:   return (n / 32)  * 34;
+            case GgmlTensorType::Q4_0:   return (n / 32)  * 18;
+            case GgmlTensorType::Q4_1:   return (n / 32)  * 20;
+            case GgmlTensorType::Q5_0:   return (n / 32)  * 22;
+            case GgmlTensorType::Q5_1:   return (n / 32)  * 24;
+            case GgmlTensorType::Q2_K:   return (n / 256) * 84;
+            case GgmlTensorType::Q3_K:   return (n / 256) * 110;
+            case GgmlTensorType::Q4_K:   return (n / 256) * 144;
+            case GgmlTensorType::Q5_K:   return (n / 256) * 176;
+            case GgmlTensorType::Q6_K:   return (n / 256) * 210;
+            case GgmlTensorType::IQ4_NL: return (n / 32)  * 18;
+            case GgmlTensorType::IQ4_XS: return (n / 256) * 136;
         }
         return 0;
     }

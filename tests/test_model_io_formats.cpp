@@ -4,9 +4,11 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -894,5 +896,954 @@ TEST(ModelIoFormatsTest, StandaloneHfWhisperAndDitSafetensorsNormalization) {
         ASSERT_EQ(parsed.weight_shapes.count("dit.blk.0.mlp.fc2.weight"), 1u);
         ASSERT_EQ(parsed.weight_shapes.count("final_ln.weight"), 1u);
         ASSERT_EQ(parsed.weight_shapes.count("unpatch.weight"), 1u);
+    }
+}
+
+namespace {
+
+uint16_t test_f32_to_f16(float f) {
+    uint32_t x = 0;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const uint32_t exp  = (x >> 23) & 0xFFu;
+    const uint32_t mant = x & 0x007FFFFFu;
+    if (exp == 0xFFu) return static_cast<uint16_t>(sign | 0x7C00u | (mant ? 0x0200u : 0u));
+    const int32_t ne = static_cast<int32_t>(exp) - 127 + 15;
+    if (ne >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (ne <= 0) {
+        if (ne < -10) return static_cast<uint16_t>(sign);
+        const uint32_t m = (mant | 0x00800000u) >> static_cast<uint32_t>(1 - ne);
+        return static_cast<uint16_t>(sign | ((m + 0x00001000u) >> 13));
+    }
+    return static_cast<uint16_t>(sign | ((static_cast<uint32_t>(ne) << 10) + ((mant + 0x00001000u) >> 13)));
+}
+
+float test_f16_to_f32(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            float v = 0.0f;
+            std::memcpy(&v, &sign, 4);
+            return v;
+        }
+        const float v = std::ldexp(static_cast<float>(mant), -24);
+        return sign ? -v : v;
+    }
+    const uint32_t bits = (exp == 31u)
+                              ? (sign | 0x7F800000u | (mant << 13))
+                              : (sign | ((exp + 112u) << 23) | (mant << 13));
+    float v = 0.0f;
+    std::memcpy(&v, &bits, 4);
+    return v;
+}
+
+void test_w16(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+}
+
+void test_w32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+constexpr int8_t kTestIq4NlLut[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113,
+};
+
+uint32_t dtype_to_ggml_raw(llmoo::DType dt) {
+    switch (dt) {
+        case llmoo::DType::F32:    return 0u;
+        case llmoo::DType::F16:    return 1u;
+        case llmoo::DType::Q4_0:   return 2u;
+        case llmoo::DType::Q4_1:   return 3u;
+        case llmoo::DType::Q5_0:   return 6u;
+        case llmoo::DType::Q5_1:   return 7u;
+        case llmoo::DType::Q8_0:   return 8u;
+        case llmoo::DType::Q2_K:   return 10u;
+        case llmoo::DType::Q3_K:   return 11u;
+        case llmoo::DType::Q4_K:   return 12u;
+        case llmoo::DType::Q5_K:   return 13u;
+        case llmoo::DType::Q6_K:   return 14u;
+        case llmoo::DType::IQ4_NL: return 20u;
+        case llmoo::DType::IQ4_XS: return 23u;
+        case llmoo::DType::BF16:   return 30u;
+        default:                   return 0u;
+    }
+}
+
+std::vector<uint8_t> make_synthetic_quant_tensor(llmoo::DType dt,
+                                                 size_t rows,
+                                                 size_t cols,
+                                                 uint32_t seed,
+                                                 std::vector<float>& out_ref,
+                                                 bool force_subnormal_d = false) {
+    const size_t n = rows * cols;
+    out_ref.assign(n, 0.0f);
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> d_norm(0.002f, 0.02f);
+    std::uniform_real_distribution<float> d_sub(1.0e-5f, 4.5e-5f);
+    std::uniform_real_distribution<float> m_dist(-0.3f, 0.3f);
+    auto pick_dh = [&](float scale_mul = 1.0f) -> uint16_t {
+        if (force_subnormal_d) return test_f32_to_f16(d_sub(rng));
+        return test_f32_to_f16(d_norm(rng) * scale_mul);
+    };
+    auto get_sm = [](int j, const uint8_t* sc_p, uint8_t& sc, uint8_t& m) {
+        if (j < 4) { sc = sc_p[j] & 63u; m = sc_p[j + 4] & 63u; }
+        else {
+            sc = static_cast<uint8_t>((sc_p[j + 4] & 0x0Fu) | ((sc_p[j - 4] >> 6) << 4));
+            m  = static_cast<uint8_t>((sc_p[j + 4] >> 4) | ((sc_p[j] >> 6) << 4));
+        }
+    };
+
+    switch (dt) {
+        case llmoo::DType::Q8_0: {
+            const size_t nb = n / 32u;
+            std::vector<uint8_t> raw(nb * 34u, 0);
+            for (size_t b = 0; b < nb; ++b) {
+                uint8_t* bp = raw.data() + b * 34u;
+                const uint16_t dh = pick_dh(0.5f);
+                const float d = test_f16_to_f32(dh);
+                test_w16(bp, dh);
+                for (size_t i = 0; i < 32u; ++i) {
+                    const int8_t q = static_cast<int8_t>(static_cast<int>(rng() % 255u) - 127);
+                    bp[2 + i] = static_cast<uint8_t>(q);
+                    out_ref[b * 32u + i] = d * static_cast<float>(q);
+                }
+            }
+            return raw;
+        }
+        case llmoo::DType::Q4_0: {
+            const size_t nb = n / 32u;
+            std::vector<uint8_t> raw(nb * 18u, 0);
+            for (size_t b = 0; b < nb; ++b) {
+                uint8_t* bp = raw.data() + b * 18u;
+                const uint16_t dh = pick_dh(2.0f);
+                const float d = test_f16_to_f32(dh);
+                test_w16(bp, dh);
+                for (size_t j = 0; j < 16u; ++j) {
+                    const uint32_t q0 = rng() & 15u, q1 = rng() & 15u;
+                    bp[2 + j] = static_cast<uint8_t>(q0 | (q1 << 4));
+                    out_ref[b * 32u + j]       = d * static_cast<float>(static_cast<int>(q0) - 8);
+                    out_ref[b * 32u + j + 16u] = d * static_cast<float>(static_cast<int>(q1) - 8);
+                }
+            }
+            return raw;
+        }
+        case llmoo::DType::Q4_1: {
+            const size_t nb = n / 32u;
+            std::vector<uint8_t> raw(nb * 20u, 0);
+            for (size_t b = 0; b < nb; ++b) {
+                uint8_t* bp = raw.data() + b * 20u;
+                const uint16_t dh = pick_dh(2.0f), mh = test_f32_to_f16(m_dist(rng));
+                const float d = test_f16_to_f32(dh), m = test_f16_to_f32(mh);
+                test_w16(bp, dh); test_w16(bp + 2, mh);
+                for (size_t j = 0; j < 16u; ++j) {
+                    const uint32_t q0 = rng() & 15u, q1 = rng() & 15u;
+                    bp[4 + j] = static_cast<uint8_t>(q0 | (q1 << 4));
+                    out_ref[b * 32u + j]       = d * static_cast<float>(q0) + m;
+                    out_ref[b * 32u + j + 16u] = d * static_cast<float>(q1) + m;
+                }
+            }
+            return raw;
+        }
+        case llmoo::DType::Q5_0: {
+            const size_t nb = n / 32u;
+            std::vector<uint8_t> raw(nb * 22u, 0);
+            for (size_t b = 0; b < nb; ++b) {
+                uint8_t* bp = raw.data() + b * 22u;
+                const uint16_t dh = pick_dh(1.0f);
+                const float d = test_f16_to_f32(dh);
+                test_w16(bp, dh);
+                uint32_t qh = 0u;
+                for (size_t j = 0; j < 16u; ++j) {
+                    const uint32_t q0 = rng() & 31u, q1 = rng() & 31u;
+                    bp[6 + j] = static_cast<uint8_t>((q0 & 15u) | ((q1 & 15u) << 4));
+                    if (q0 & 16u) qh |= (1u << j);
+                    if (q1 & 16u) qh |= (1u << (j + 16u));
+                    out_ref[b * 32u + j]       = d * static_cast<float>(static_cast<int>(q0) - 16);
+                    out_ref[b * 32u + j + 16u] = d * static_cast<float>(static_cast<int>(q1) - 16);
+                }
+                test_w32(bp + 2, qh);
+            }
+            return raw;
+        }
+        case llmoo::DType::Q5_1: {
+            const size_t nb = n / 32u;
+            std::vector<uint8_t> raw(nb * 24u, 0);
+            for (size_t b = 0; b < nb; ++b) {
+                uint8_t* bp = raw.data() + b * 24u;
+                const uint16_t dh = pick_dh(1.0f), mh = test_f32_to_f16(m_dist(rng));
+                const float d = test_f16_to_f32(dh), m = test_f16_to_f32(mh);
+                test_w16(bp, dh); test_w16(bp + 2, mh);
+                uint32_t qh = 0u;
+                for (size_t j = 0; j < 16u; ++j) {
+                    const uint32_t q0 = rng() & 31u, q1 = rng() & 31u;
+                    bp[8 + j] = static_cast<uint8_t>((q0 & 15u) | ((q1 & 15u) << 4));
+                    if (q0 & 16u) qh |= (1u << j);
+                    if (q1 & 16u) qh |= (1u << (j + 16u));
+                    out_ref[b * 32u + j]       = d * static_cast<float>(q0) + m;
+                    out_ref[b * 32u + j + 16u] = d * static_cast<float>(q1) + m;
+                }
+                test_w32(bp + 4, qh);
+            }
+            return raw;
+        }
+        case llmoo::DType::Q2_K: {
+            const size_t nsb = n / 256u;
+            std::vector<uint8_t> raw(nsb * 84u, 0);
+            for (size_t sb = 0; sb < nsb; ++sb) {
+                uint8_t* bp = raw.data() + sb * 84u;
+                for (int i = 0; i < 16; ++i) bp[i] = static_cast<uint8_t>(rng() & 0xFFu);
+                for (int i = 0; i < 64; ++i) bp[16 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+                const uint16_t dh = pick_dh(0.4f), dmh = pick_dh(0.3f);
+                const float d = test_f16_to_f32(dh), dmin = test_f16_to_f32(dmh);
+                test_w16(bp + 80, dh); test_w16(bp + 82, dmh);
+                float* y = out_ref.data() + sb * 256u;
+                int is = 0;
+                for (int nh = 0; nh < 2; ++nh) {
+                    const uint8_t* q = bp + 16 + nh * 32;
+                    int sh = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        uint8_t sc = bp[is++];
+                        float dl = d * (sc & 15u), ml = dmin * (sc >> 4);
+                        for (int l = 0; l < 16; ++l) *y++ = dl * static_cast<float>((q[l] >> sh) & 3u) - ml;
+                        sc = bp[is++];
+                        dl = d * (sc & 15u); ml = dmin * (sc >> 4);
+                        for (int l = 0; l < 16; ++l) *y++ = dl * static_cast<float>((q[l + 16] >> sh) & 3u) - ml;
+                        sh += 2;
+                    }
+                }
+            }
+            return raw;
+        }
+        case llmoo::DType::Q3_K: {
+            const size_t nsb = n / 256u;
+            std::vector<uint8_t> raw(nsb * 110u, 0);
+            constexpr uint32_t km1 = 0x03030303u, km2 = 0x0f0f0f0fu;
+            for (size_t sb = 0; sb < nsb; ++sb) {
+                uint8_t* bp = raw.data() + sb * 110u;
+                for (int i = 0; i < 32; ++i) bp[i] = static_cast<uint8_t>(rng() & 0xFFu);
+                for (int i = 0; i < 64; ++i) bp[32 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+                for (int i = 0; i < 12; ++i) bp[96 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+                const uint16_t dh = pick_dh(0.25f);
+                const float d_all = test_f16_to_f32(dh);
+                test_w16(bp + 108, dh);
+                uint32_t aux[4] = {};
+                std::memcpy(aux, bp + 96, 12);
+                const uint32_t tmp = aux[2];
+                aux[2] = ((aux[0] >> 4) & km2) | (((tmp >> 4) & km1) << 4);
+                aux[3] = ((aux[1] >> 4) & km2) | (((tmp >> 6) & km1) << 4);
+                aux[0] = (aux[0] & km2) | (((tmp >> 0) & km1) << 4);
+                aux[1] = (aux[1] & km2) | (((tmp >> 2) & km1) << 4);
+                uint8_t sc[16];
+                std::memcpy(sc, aux, 16);
+                float* y = out_ref.data() + sb * 256u;
+                uint8_t m = 1u; int is = 0;
+                for (int nh = 0; nh < 2; ++nh) {
+                    const uint8_t* q = bp + 32 + nh * 32;
+                    int sh = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        float dl = d_all * static_cast<float>(static_cast<int>(sc[is++]) - 32);
+                        for (int l = 0; l < 16; ++l) *y++ = dl * static_cast<float>(static_cast<int>((q[l] >> sh) & 3u) - ((bp[l] & m) ? 0 : 4));
+                        dl = d_all * static_cast<float>(static_cast<int>(sc[is++]) - 32);
+                        for (int l = 0; l < 16; ++l) *y++ = dl * static_cast<float>(static_cast<int>((q[l + 16] >> sh) & 3u) - ((bp[l + 16] & m) ? 0 : 4));
+                        sh += 2; m = static_cast<uint8_t>(m << 1);
+                    }
+                }
+            }
+            return raw;
+        }
+        case llmoo::DType::Q4_K: {
+            const size_t nsb = n / 256u;
+            std::vector<uint8_t> raw(nsb * 144u, 0);
+            for (size_t sb = 0; sb < nsb; ++sb) {
+                uint8_t* bp = raw.data() + sb * 144u;
+                const uint16_t dh = pick_dh(0.2f), dmh = pick_dh(0.2f);
+                const float d = test_f16_to_f32(dh), dmin = test_f16_to_f32(dmh);
+                test_w16(bp, dh); test_w16(bp + 2, dmh);
+                for (int i = 0; i < 12; ++i) bp[4 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+                for (int i = 0; i < 128; ++i) bp[16 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+                for (int g = 0; g < 4; ++g) {
+                    uint8_t sc0, m0, sc1, m1;
+                    get_sm(2 * g + 0, bp + 4, sc0, m0);
+                    get_sm(2 * g + 1, bp + 4, sc1, m1);
+                    for (int l = 0; l < 32; ++l) {
+                        const uint8_t q = bp[16 + g * 32 + l];
+                        out_ref[sb * 256u + (2 * g + 0) * 32 + l] = d * sc0 * (q & 15u) - dmin * m0;
+                        out_ref[sb * 256u + (2 * g + 1) * 32 + l] = d * sc1 * (q >> 4)  - dmin * m1;
+                    }
+                }
+            }
+            return raw;
+        }
+        case llmoo::DType::Q5_K: {
+            const size_t nsb = n / 256u;
+            std::vector<uint8_t> raw(nsb * 176u, 0);
+            for (size_t sb = 0; sb < nsb; ++sb) {
+                uint8_t* bp = raw.data() + sb * 176u;
+                const uint16_t dh = pick_dh(0.2f), dmh = pick_dh(0.2f);
+                const float d = test_f16_to_f32(dh), dmin = test_f16_to_f32(dmh);
+                test_w16(bp, dh); test_w16(bp + 2, dmh);
+                for (int i = 0; i < 12; ++i) bp[4 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+                for (int i = 0; i < 32; ++i) bp[16 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+                for (int i = 0; i < 128; ++i) bp[48 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+                for (int g = 0; g < 4; ++g) {
+                    uint8_t sc0, m0, sc1, m1;
+                    get_sm(2 * g + 0, bp + 4, sc0, m0);
+                    get_sm(2 * g + 1, bp + 4, sc1, m1);
+                    const uint8_t u1 = static_cast<uint8_t>(1u << (2 * g));
+                    const uint8_t u2 = static_cast<uint8_t>(1u << (2 * g + 1));
+                    for (int l = 0; l < 32; ++l) {
+                        const uint8_t q = bp[48 + g * 32 + l];
+                        const uint32_t q0 = static_cast<uint32_t>(q & 15u) + ((bp[16 + l] & u1) ? 16u : 0u);
+                        const uint32_t q1 = static_cast<uint32_t>(q >> 4)  + ((bp[16 + l] & u2) ? 16u : 0u);
+                        out_ref[sb * 256u + (2 * g + 0) * 32 + l] = d * sc0 * q0 - dmin * m0;
+                        out_ref[sb * 256u + (2 * g + 1) * 32 + l] = d * sc1 * q1 - dmin * m1;
+                    }
+                }
+            }
+            return raw;
+        }
+        case llmoo::DType::Q6_K: {
+            const size_t nsb = n / 256u;
+            std::vector<uint8_t> raw(nsb * 210u, 0);
+            for (size_t sb = 0; sb < nsb; ++sb) {
+                uint8_t* bp = raw.data() + sb * 210u;
+                for (int i = 0; i < 128; ++i) bp[i] = static_cast<uint8_t>(rng() & 0xFFu);
+                for (int i = 0; i < 64; ++i)  bp[128 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+                for (int i = 0; i < 16; ++i)  bp[192 + i] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(rng() % 15u) - 7));
+                const uint16_t dh = pick_dh(0.1f);
+                const float d = test_f16_to_f32(dh);
+                test_w16(bp + 208, dh);
+                const int8_t* sc = reinterpret_cast<const int8_t*>(bp + 192);
+                for (int nh = 0; nh < 2; ++nh) {
+                    const uint8_t* ql_p = bp + nh * 64;
+                    const uint8_t* qh_p = bp + 128 + nh * 32;
+                    const int8_t*  sc_p = sc + nh * 8;
+                    float* on = out_ref.data() + sb * 256u + nh * 128u;
+                    for (int l = 0; l < 32; ++l) {
+                        const int is = l >> 4;
+                        const uint8_t qlo0 = ql_p[l], qlo1 = ql_p[l + 32], qhi = qh_p[l];
+                        on[l +  0] = d * sc_p[is + 0] * (static_cast<int>((qlo0 & 15u) | (((qhi >> 0) & 3u) << 4)) - 32);
+                        on[l + 32] = d * sc_p[is + 2] * (static_cast<int>((qlo1 & 15u) | (((qhi >> 2) & 3u) << 4)) - 32);
+                        on[l + 64] = d * sc_p[is + 4] * (static_cast<int>((qlo0 >> 4)  | (((qhi >> 4) & 3u) << 4)) - 32);
+                        on[l + 96] = d * sc_p[is + 6] * (static_cast<int>((qlo1 >> 4)  | (((qhi >> 6) & 3u) << 4)) - 32);
+                    }
+                }
+            }
+            return raw;
+        }
+        case llmoo::DType::IQ4_NL: {
+            const size_t nb = n / 32u;
+            std::vector<uint8_t> raw(nb * 18u, 0);
+            for (size_t b = 0; b < nb; ++b) {
+                uint8_t* bp = raw.data() + b * 18u;
+                const uint16_t dh = pick_dh(0.15f);
+                const float d = test_f16_to_f32(dh);
+                test_w16(bp, dh);
+                for (size_t j = 0; j < 16u; ++j) {
+                    const uint32_t q0 = rng() & 15u, q1 = rng() & 15u;
+                    bp[2 + j] = static_cast<uint8_t>(q0 | (q1 << 4));
+                    out_ref[b * 32u + j]       = d * static_cast<float>(kTestIq4NlLut[q0]);
+                    out_ref[b * 32u + j + 16u] = d * static_cast<float>(kTestIq4NlLut[q1]);
+                }
+            }
+            return raw;
+        }
+        case llmoo::DType::IQ4_XS: {
+            const size_t nsb = n / 256u;
+            std::vector<uint8_t> raw(nsb * 136u, 0);
+            for (size_t sb = 0; sb < nsb; ++sb) {
+                uint8_t* bp = raw.data() + sb * 136u;
+                const uint16_t dh = pick_dh(0.05f);
+                const float d = test_f16_to_f32(dh);
+                const uint16_t sh = static_cast<uint16_t>(rng() & 0xFFFFu);
+                test_w16(bp, dh);
+                test_w16(bp + 2, sh);
+                for (int i = 0; i < 4; ++i) bp[4 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+                for (int i = 0; i < 128; ++i) bp[8 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int ls = static_cast<int>((bp[4 + ib / 2] >> (4 * (ib & 1))) & 0x0Fu) |
+                                   static_cast<int>(((sh >> (2 * ib)) & 3u) << 4);
+                    const float dl = d * static_cast<float>(ls - 32);
+                    const uint8_t* q = bp + 8 + ib * 16;
+                    for (int j = 0; j < 16; ++j) {
+                        out_ref[sb * 256u + ib * 32 + j]      = dl * static_cast<float>(kTestIq4NlLut[q[j] & 15u]);
+                        out_ref[sb * 256u + ib * 32 + j + 16] = dl * static_cast<float>(kTestIq4NlLut[q[j] >> 4]);
+                    }
+                }
+            }
+            return raw;
+        }
+        default:
+            return {};
+    }
+}
+
+} // namespace
+
+TEST(ModelIoFormatsTest, QuantizedBlockEncodersAndModelIoDecodeAll12Formats) {
+    using namespace llmoo;
+    using namespace llmoo::io;
+
+    const DType all_12[] = {
+        DType::Q8_0, DType::Q4_0, DType::Q4_1, DType::Q5_0, DType::Q5_1,
+        DType::Q2_K, DType::Q3_K, DType::Q4_K, DType::Q5_K, DType::Q6_K,
+        DType::IQ4_NL, DType::IQ4_XS,
+    };
+
+    // 1. Core DType metadata checks
+    EXPECT_EQ(dtype_block_elems(DType::Q2_K),   256u);
+    EXPECT_EQ(dtype_block_bytes(DType::Q2_K),   84u);
+    EXPECT_EQ(dtype_block_elems(DType::Q3_K),   256u);
+    EXPECT_EQ(dtype_block_bytes(DType::Q3_K),   110u);
+    EXPECT_EQ(dtype_block_elems(DType::IQ4_NL), 32u);
+    EXPECT_EQ(dtype_block_bytes(DType::IQ4_NL), 18u);
+    EXPECT_EQ(dtype_block_elems(DType::IQ4_XS), 256u);
+    EXPECT_EQ(dtype_block_bytes(DType::IQ4_XS), 136u);
+    EXPECT_STREQ(dtype_name(DType::Q2_K),   "Q2_K");
+    EXPECT_STREQ(dtype_name(DType::Q3_K),   "Q3_K");
+    EXPECT_STREQ(dtype_name(DType::IQ4_NL), "IQ4_NL");
+    EXPECT_STREQ(dtype_name(DType::IQ4_XS), "IQ4_XS");
+
+    // 2. Pack all 12 formats as 2D [256, 4] weights into a single GGUF v3 file
+    struct TCase {
+        DType                dt;
+        std::string          name;
+        std::vector<uint8_t> payload;
+        std::vector<float>   ref;
+    };
+    std::vector<TCase> cases;
+    const size_t K = 256, N = 4;
+    for (size_t idx = 0; idx < sizeof(all_12) / sizeof(all_12[0]); ++idx) {
+        const DType dt = all_12[idx];
+        EXPECT_TRUE(dtype_is_quantized(dt));
+        TCase tc;
+        tc.dt      = dt;
+        tc.name    = std::string("w_") + dtype_name(dt);
+        tc.payload = make_synthetic_quant_tensor(dt, N, K, 1000u + static_cast<uint32_t>(idx), tc.ref,
+                                                 /*force_subnormal_d=*/(dt == DType::Q2_K || dt == DType::Q3_K || dt == DType::IQ4_XS));
+        EXPECT_EQ(tc.payload.size(), dtype_nbytes(dt, N * K));
+        cases.push_back(std::move(tc));
+    }
+
+    std::vector<uint8_t> gguf;
+    auto push_bytes = [&](const void* p, size_t n) {
+        const auto* b = reinterpret_cast<const uint8_t*>(p);
+        gguf.insert(gguf.end(), b, b + n);
+    };
+    auto push_u32 = [&](uint32_t v) { push_bytes(&v, 4); };
+    auto push_u64 = [&](uint64_t v) { push_bytes(&v, 8); };
+    auto push_str = [&](const std::string& s) { push_u64(s.size()); push_bytes(s.data(), s.size()); };
+
+    push_bytes("GGUF", 4);
+    push_u32(3u);
+    push_u64(cases.size());
+    push_u64(1u);
+    push_str("general.architecture");
+    push_u32(8u);
+    push_str("llama");
+
+    uint64_t cur_off = 0;
+    for (const auto& tc : cases) {
+        push_str(tc.name);
+        push_u32(2u);
+        push_u64(K);
+        push_u64(N);
+        push_u32(dtype_to_ggml_raw(tc.dt));
+        push_u64(cur_off);
+        cur_off = ((cur_off + tc.payload.size() + 31u) / 32u) * 32u;
+    }
+    while ((gguf.size() & 31u) != 0u) gguf.push_back(0u);
+    for (const auto& tc : cases) {
+        push_bytes(tc.payload.data(), tc.payload.size());
+        while ((gguf.size() & 31u) != 0u) gguf.push_back(0u);
+    }
+
+    // Metadata inspect preserves exact native DType & byte sizes for all 12 2D tensors
+    ParsedModel meta;
+    std::string err;
+    ASSERT_TRUE(inspect_model_metadata_memory(gguf.data(), gguf.size(), meta, &err)) << err;
+    for (const auto& tc : cases) {
+        ASSERT_EQ(meta.weight_shapes.count(tc.name), 1u);
+        EXPECT_EQ(meta.weight_shapes.at(tc.name).dtype, tc.dt) << tc.name;
+        EXPECT_EQ(meta.weight_shapes.at(tc.name).storage_bytes, tc.payload.size()) << tc.name;
+    }
+
+    // Full load + bit-exact decode_tensor_f32 parity for all 12 formats
+    ParsedModel full;
+    ASSERT_TRUE(load_model_memory(gguf.data(), gguf.size(), 64, full, &err)) << err;
+    ASSERT_EQ(full.tensors.size(), cases.size());
+    for (size_t i = 0; i < cases.size(); ++i) {
+        EXPECT_EQ(full.tensors[i].dtype, cases[i].dt) << cases[i].name;
+        std::vector<float> dec;
+        ASSERT_TRUE(decode_tensor_f32(full.tensors[i], dec, &err)) << cases[i].name << ": " << err;
+        ASSERT_EQ(dec.size(), cases[i].ref.size());
+        float max_err = 0.0f;
+        for (size_t k = 0; k < dec.size(); ++k) {
+            max_err = std::max(max_err, std::fabs(dec[k] - cases[i].ref[k]));
+        }
+        EXPECT_LE(max_err, 1e-6f) << "ModelIO decode mismatch for " << cases[i].name;
+    }
+}
+
+TEST(ModelIoFormatsTest, SafetensorsFp8GptqAndAwqQuantizedLoadAndParity) {
+    using namespace llmoo;
+    using namespace llmoo::io;
+
+    auto pack_st = [](const nlohmann::json& meta,
+                      const std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>>& entries) {
+        nlohmann::json hdr = nlohmann::json::object();
+        if (meta.is_object() && !meta.empty()) hdr["__metadata__"] = meta;
+        size_t off = 0;
+        for (const auto& [name, dt, shape, bytes] : entries) {
+            hdr[name] = {{"dtype", dt}, {"shape", shape}, {"data_offsets", {off, off + bytes.size()}}};
+            off += bytes.size();
+        }
+        const std::string hs = hdr.dump();
+        std::vector<uint8_t> buf(8 + hs.size() + off, 0);
+        const uint64_t hl = hs.size();
+        std::memcpy(buf.data(), &hl, 8);
+        std::memcpy(buf.data() + 8, hs.data(), hs.size());
+        size_t pos = 8 + hs.size();
+        for (const auto& [_, __, ___, bytes] : entries) {
+            if (!bytes.empty()) std::memcpy(buf.data() + pos, bytes.data(), bytes.size());
+            pos += bytes.size();
+        }
+        return buf;
+    };
+
+    // 1. FP8 (F8_E4M3): unscaled + 2D blockwise weight_scale_inv (DeepSeek-V3 / Qwen3 style)
+    {
+        // Known E4M3FN byte encodings:
+        // 0x38 = 1.0, 0x3C = 1.5, 0xB8 = -1.0, 0x40 = 2.0, 0x7E = 448.0, 0x01 = 2^-9 (~0.001953125), 0x00 = 0.0
+        const uint8_t vals[8] = {0x38u, 0x3Cu, 0xB8u, 0x40u, 0x7Eu, 0x01u, 0x00u, 0xBCu}; // 0xBC = -1.5
+        const float   ref_u[8] = {1.0f, 1.5f, -1.0f, 2.0f, 448.0f, 1.0f / 512.0f, 0.0f, -1.5f};
+
+        std::vector<uint8_t> w_unscaled(vals, vals + 8);
+        // 2D 8x8 weight with 2x2 blockwise weight_scale_inv (block_size = [4, 4])
+        std::vector<uint8_t> w_blk(64);
+        for (size_t i = 0; i < 64; ++i) w_blk[i] = vals[i % 8];
+        const float sc_f32[4] = {0.25f, 0.5f, 0.125f, 0.75f};
+        std::vector<uint8_t> sc_bytes(16);
+        std::memcpy(sc_bytes.data(), sc_f32, 16);
+
+        nlohmann::json meta = {
+            {"quantization", nlohmann::json{{"weight_block_size", {4, 4}}}.dump()}
+        };
+        auto buf = pack_st(meta, {
+            {"unscaled.weight",              "F8_E4M3", {2, 4}, w_unscaled},
+            {"model.layers.0.self_attn.q_proj.weight",           "F8_E4M3", {8, 8}, w_blk},
+            {"model.layers.0.self_attn.q_proj.weight_scale_inv", "F32",     {2, 2}, sc_bytes},
+        });
+
+        ParsedModel parsed;
+        std::string err;
+        ASSERT_TRUE(load_model_memory(buf.data(), buf.size(), 64, parsed, &err)) << err;
+        ASSERT_EQ(parsed.tensors.size(), 2u); // weight_scale_inv was consumed!
+        EXPECT_EQ(parsed.weight_shapes.count("blk.0.attn_q.weight"), 1u);
+        EXPECT_EQ(parsed.weight_shapes.at("blk.0.attn_q.weight").dtype, DType::F16);
+        EXPECT_EQ(parsed.weight_shapes.at("unscaled.weight").dtype, DType::F16);
+
+        for (const auto& t : parsed.tensors) {
+            std::vector<float> dec;
+            ASSERT_TRUE(decode_tensor_f32(t, dec, &err)) << err;
+            if (t.name == "unscaled.weight") {
+                for (int i = 0; i < 8; ++i) {
+                    EXPECT_NEAR(dec[static_cast<size_t>(i)], ref_u[i], 1e-3f) << "i=" << i;
+                }
+            } else if (t.name == "blk.0.attn_q.weight") {
+                for (int r = 0; r < 8; ++r) {
+                    for (int c = 0; c < 8; ++c) {
+                        const float expected = ref_u[(r * 8 + c) % 8] * sc_f32[(r / 4) * 2 + (c / 4)];
+                        EXPECT_NEAR(dec[static_cast<size_t>(r * 8 + c)], expected, 0.25f) << "r=" << r << " c=" << c;
+                    }
+                }
+            }
+        }
+
+        // Also verify FP8 F8_E5M2 + per-channel weight_scale_inv & scalar weight_scale_inv
+        // E5M2: 0x3C = 1.0, 0x3E = 1.5, 0xBC = -1.0, 0x40 = 2.0
+        const uint8_t e5m2_vals[8] = {0x3Cu, 0x3Eu, 0xBCu, 0x40u, 0x3Cu, 0x3Eu, 0xBCu, 0x40u};
+        const float   e5m2_ref[4]  = {1.0f, 1.5f, -1.0f, 2.0f};
+        const float   ch_sc[2]     = {0.5f, 0.25f};
+        const float   scalar_sc[1] = {0.125f};
+        std::vector<uint8_t> ch_sc_b(8), sc_sc_b(4);
+        std::memcpy(ch_sc_b.data(), ch_sc, 8);
+        std::memcpy(sc_sc_b.data(), scalar_sc, 4);
+        auto buf_e5 = pack_st(nlohmann::json::object(), {
+            {"e5_ch.weight",               "F8_E5M2", {2, 4}, std::vector<uint8_t>(e5m2_vals, e5m2_vals + 8)},
+            {"e5_ch.weight_scale_inv",     "F32",     {2, 1}, ch_sc_b},
+            {"e4_scalar.weight",           "F8_E4M3", {2, 4}, w_unscaled},
+            {"e4_scalar.weight_scale_inv", "F32",     {1},    sc_sc_b},
+        });
+        ParsedModel p_e5;
+        ASSERT_TRUE(load_model_memory(buf_e5.data(), buf_e5.size(), 64, p_e5, &err)) << err;
+        ASSERT_EQ(p_e5.tensors.size(), 2u);
+        for (const auto& t : p_e5.tensors) {
+            std::vector<float> dec;
+            ASSERT_TRUE(decode_tensor_f32(t, dec, &err)) << err;
+            if (t.name == "e5_ch.weight") {
+                for (int r = 0; r < 2; ++r) {
+                    for (int c = 0; c < 4; ++c) {
+                        EXPECT_NEAR(dec[static_cast<size_t>(r * 4 + c)], e5m2_ref[c] * ch_sc[r], 2e-3f);
+                    }
+                }
+            } else if (t.name == "e4_scalar.weight") {
+                for (int i = 0; i < 8; ++i) {
+                    EXPECT_NEAR(dec[static_cast<size_t>(i)], ref_u[i] * scalar_sc[0], 0.1f);
+                }
+            }
+        }
+    }
+
+    // 2. GPTQ 4-bit (v1 +1 zero offset & v2 no +1), GPTQ 8-bit, & GPTQ desc_act non-trivial g_idx -> lossless mlx_affine / F16
+    for (int mode = 0; mode < 4; ++mode) {
+        const int  bits        = (mode == 1) ? 8 : 4;
+        const bool is_v2       = (mode == 2);
+        const bool is_desc_act = (mode == 3);
+        const int out_f = 16, in_f = 64, gs = 32;
+        const int pf = 32 / bits;
+        const int n_groups = in_f / gs;
+        const uint32_t qmask = (bits == 4) ? 0x0Fu : 0xFFu;
+        std::mt19937 rng(777u + static_cast<uint32_t>(mode) * 111u);
+
+        std::vector<uint32_t> qweight(static_cast<size_t>((in_f / pf) * out_f), 0u);
+        std::vector<uint32_t> qzeros(static_cast<size_t>(n_groups * (out_f / pf)), 0u);
+        std::vector<uint16_t> scales(static_cast<size_t>(n_groups * out_f), 0u);
+        std::vector<float>    ref(static_cast<size_t>(out_f * in_f), 0.0f);
+        std::vector<int32_t>  g_idx(static_cast<size_t>(in_f));
+        for (int k = 0; k < in_f; ++k) g_idx[static_cast<size_t>(k)] = is_desc_act ? (k & 1) : (k / gs);
+
+        std::vector<uint32_t> raw_z_tbl(static_cast<size_t>(n_groups * out_f), 0u);
+        for (int g = 0; g < n_groups; ++g) {
+            for (int o = 0; o < out_f; ++o) {
+                const uint16_t sh = test_f32_to_f16(0.05f + 0.01f * static_cast<float>((g + o) % 5));
+                scales[static_cast<size_t>(g * out_f + o)] = sh;
+                const uint32_t rz = static_cast<uint32_t>((rng() % (qmask - 1u)));
+                raw_z_tbl[static_cast<size_t>(g * out_f + o)] = rz;
+                qzeros[static_cast<size_t>(g * (out_f / pf) + o / pf)] |= (rz << static_cast<uint32_t>((o % pf) * bits));
+            }
+        }
+        for (int k = 0; k < in_f; ++k) {
+            for (int o = 0; o < out_f; ++o) {
+                const uint32_t qv = static_cast<uint32_t>(rng() & qmask);
+                qweight[static_cast<size_t>((k / pf) * out_f + o)] |= (qv << static_cast<uint32_t>((k % pf) * bits));
+                const int g = g_idx[static_cast<size_t>(k)];
+                const float sc = test_f16_to_f32(scales[static_cast<size_t>(g * out_f + o)]);
+                const float zv = static_cast<float>(raw_z_tbl[static_cast<size_t>(g * out_f + o)] + (is_v2 ? 0u : 1u));
+                ref[static_cast<size_t>(o * in_f + k)] = sc * (static_cast<float>(qv) - zv);
+            }
+        }
+
+        auto to_bytes = [](const auto& vec) {
+            std::vector<uint8_t> b(vec.size() * sizeof(vec[0]));
+            std::memcpy(b.data(), vec.data(), b.size());
+            return b;
+        };
+        nlohmann::json qj = {{"quant_method", "gptq"}, {"bits", bits}, {"group_size", gs}};
+        if (is_v2) qj["checkpoint_format"] = "gptq_v2";
+        nlohmann::json meta = {{"quantization", qj.dump()}};
+        auto buf = pack_st(meta, {
+            {"model.layers.0.self_attn.k_proj.qweight", "I32", {in_f / pf, out_f},      to_bytes(qweight)},
+            {"model.layers.0.self_attn.k_proj.qzeros",  "I32", {n_groups, out_f / pf},  to_bytes(qzeros)},
+            {"model.layers.0.self_attn.k_proj.scales",  "F16", {n_groups, out_f},       to_bytes(scales)},
+            {"model.layers.0.self_attn.k_proj.g_idx",   "I32", {in_f},                  to_bytes(g_idx)},
+        });
+
+        ParsedModel parsed;
+        std::string err;
+        ASSERT_TRUE(load_model_memory(buf.data(), buf.size(), 64, parsed, &err)) << err;
+        ASSERT_EQ(parsed.tensors.size(), 1u);
+        EXPECT_EQ(parsed.tensors[0].name, "blk.0.attn_k.weight");
+        EXPECT_EQ(parsed.tensors[0].dims, (std::vector<int64_t>{in_f, out_f}));
+        if (is_desc_act) {
+            EXPECT_FALSE(parsed.tensors[0].mlx_affine.enabled);
+            EXPECT_EQ(parsed.tensors[0].dtype, DType::F16);
+        } else {
+            EXPECT_TRUE(parsed.tensors[0].mlx_affine.enabled);
+            EXPECT_EQ(parsed.tensors[0].mlx_affine.bits, bits);
+            EXPECT_EQ(parsed.tensors[0].mlx_affine.group_size, gs);
+        }
+
+        std::vector<float> dec;
+        ASSERT_TRUE(decode_tensor_f32(parsed.tensors[0], dec, &err)) << err;
+        ASSERT_EQ(dec.size(), ref.size());
+        float max_err = 0.0f;
+        for (size_t i = 0; i < dec.size(); ++i) max_err = std::max(max_err, std::fabs(dec[i] - ref[i]));
+        EXPECT_LE(max_err, (bits == 4) ? 2e-3f : 2e-2f) << "GPTQ mode=" << mode;
+    }
+
+    // 3. AWQ 4-bit GEMM (interleaved order_map = {0, 2, 4, 6, 1, 3, 5, 7}, auto-detected even without metadata!)
+    {
+        static constexpr int kAwqOrder[8] = {0, 2, 4, 6, 1, 3, 5, 7};
+        const int out_f = 16, in_f = 64, gs = 32, n_groups = 2;
+        std::mt19937 rng(999u);
+
+        std::vector<uint32_t> qweight(static_cast<size_t>(in_f * (out_f / 8)), 0u);
+        std::vector<uint32_t> qzeros(static_cast<size_t>(n_groups * (out_f / 8)), 0u);
+        std::vector<uint16_t> scales(static_cast<size_t>(n_groups * out_f), 0u);
+        std::vector<float>    ref(static_cast<size_t>(out_f * in_f), 0.0f);
+
+        std::vector<uint32_t> z_tbl(static_cast<size_t>(n_groups * out_f), 0u);
+        for (int g = 0; g < n_groups; ++g) {
+            for (int o = 0; o < out_f; ++o) {
+                scales[static_cast<size_t>(g * out_f + o)] = test_f32_to_f16(0.0625f * static_cast<float>(1 + (o % 4)));
+                z_tbl[static_cast<size_t>(g * out_f + o)]  = static_cast<uint32_t>(rng() & 15u);
+            }
+            for (int ow = 0; ow < out_f / 8; ++ow) {
+                uint32_t w = 0u;
+                for (int i = 0; i < 8; ++i) {
+                    w |= (z_tbl[static_cast<size_t>(g * out_f + ow * 8 + kAwqOrder[i])] << static_cast<uint32_t>(i * 4));
+                }
+                qzeros[static_cast<size_t>(g * (out_f / 8) + ow)] = w;
+            }
+        }
+        for (int k = 0; k < in_f; ++k) {
+            for (int ow = 0; ow < out_f / 8; ++ow) {
+                uint32_t q8[8];
+                uint32_t w = 0u;
+                for (int j = 0; j < 8; ++j) q8[j] = static_cast<uint32_t>(rng() & 15u);
+                for (int i = 0; i < 8; ++i) w |= (q8[kAwqOrder[i]] << static_cast<uint32_t>(i * 4));
+                qweight[static_cast<size_t>(k * (out_f / 8) + ow)] = w;
+                const int g = k / gs;
+                for (int j = 0; j < 8; ++j) {
+                    const int o = ow * 8 + j;
+                    const float sc = test_f16_to_f32(scales[static_cast<size_t>(g * out_f + o)]);
+                    const float zv = static_cast<float>(z_tbl[static_cast<size_t>(g * out_f + o)]);
+                    ref[static_cast<size_t>(o * in_f + k)] = sc * (static_cast<float>(q8[j]) - zv);
+                }
+            }
+        }
+
+        auto to_bytes = [](const auto& vec) {
+            std::vector<uint8_t> b(vec.size() * sizeof(vec[0]));
+            std::memcpy(b.data(), vec.data(), b.size());
+            return b;
+        };
+        auto buf = pack_st(nlohmann::json::object(), {
+            {"model.layers.0.self_attn.v_proj.qweight", "I32", {in_f, out_f / 8},     to_bytes(qweight)},
+            {"model.layers.0.self_attn.v_proj.qzeros",  "I32", {n_groups, out_f / 8}, to_bytes(qzeros)},
+            {"model.layers.0.self_attn.v_proj.scales",  "F16", {n_groups, out_f},     to_bytes(scales)},
+        });
+
+        ParsedModel parsed;
+        std::string err;
+        ASSERT_TRUE(load_model_memory(buf.data(), buf.size(), 64, parsed, &err)) << err;
+        ASSERT_EQ(parsed.tensors.size(), 1u);
+        EXPECT_EQ(parsed.tensors[0].name, "blk.0.attn_v.weight");
+        EXPECT_EQ(parsed.tensors[0].dims, (std::vector<int64_t>{in_f, out_f}));
+        EXPECT_TRUE(parsed.tensors[0].mlx_affine.enabled);
+        EXPECT_EQ(parsed.tensors[0].mlx_affine.bits, 4);
+        EXPECT_EQ(parsed.tensors[0].mlx_affine.group_size, gs);
+
+        std::vector<float> dec;
+        ASSERT_TRUE(decode_tensor_f32(parsed.tensors[0], dec, &err)) << err;
+        float max_err = 0.0f;
+        for (size_t i = 0; i < dec.size(); ++i) max_err = std::max(max_err, std::fabs(dec[i] - ref[i]));
+        EXPECT_LE(max_err, 2e-3f);
+    }
+}
+
+TEST(ModelIoFormatsTest, CpuDirectQuantizedGemvAll12FormatsAndMlxAffineParity) {
+    using namespace llmoo;
+    using namespace llmoo::io;
+
+    const DType all_12[] = {
+        DType::Q8_0, DType::Q4_0, DType::Q4_1, DType::Q5_0, DType::Q5_1,
+        DType::Q2_K, DType::Q3_K, DType::Q4_K, DType::Q5_K, DType::Q6_K,
+        DType::IQ4_NL, DType::IQ4_XS,
+    };
+
+    const int V = 16, K = 256, N = 32;
+    ModelConfig cfg;
+    cfg.arch = "cpu_quant_test";
+    cfg.set("n_embd", K);
+    cfg.set("n_vocab", V);
+    cfg.set("n_ctx", 32);
+
+    ModelIR ir;
+    ir.arch_name = "cpu_quant_test";
+    {
+        OpNode n; n.op = OpType::EMBEDDING; n.in0 = "tokens"; n.weight = "emb.weight"; n.out = "x"; n.layer_idx = 0;
+        ir.ops.push_back(n);
+    }
+    {
+        OpNode n; n.op = OpType::LINEAR; n.in0 = "x"; n.weight = "lin.weight"; n.bias = "lin.bias"; n.out = "logits"; n.layer_idx = 1;
+        ir.ops.push_back(n);
+    }
+
+    std::vector<float> bias_f32(static_cast<size_t>(N));
+    for (int i = 0; i < N; ++i) bias_f32[static_cast<size_t>(i)] = 0.05f * static_cast<float>(i - N / 2);
+    std::vector<uint8_t> bias_raw(bias_f32.size() * sizeof(float));
+    std::memcpy(bias_raw.data(), bias_f32.data(), bias_raw.size());
+
+    for (DType dt : all_12) {
+        SCOPED_TRACE(std::string("CPU_DType=") + dtype_name(dt));
+        std::vector<float> emb_ref, lin_ref;
+        auto emb_raw = make_synthetic_quant_tensor(dt, V, K, 2001u, emb_ref);
+        auto lin_raw = make_synthetic_quant_tensor(dt, N, K, 2002u, lin_ref);
+
+        auto make_f32_bytes = [](const std::vector<float>& f) {
+            std::vector<uint8_t> b(f.size() * sizeof(float));
+            std::memcpy(b.data(), f.data(), b.size());
+            return b;
+        };
+
+        ParsedModel pm_q, pm_f32;
+        pm_q.cfg = cfg; pm_f32.cfg = cfg;
+        pm_q.tensors.push_back({"emb.weight", {K, V}, dt, emb_raw, {}});
+        pm_q.tensors.push_back({"lin.weight", {K, N}, dt, lin_raw, {}});
+        pm_q.tensors.push_back({"lin.bias",   {N},    DType::F32, bias_raw, {}});
+
+        pm_f32.tensors.push_back({"emb.weight", {K, V}, DType::F32, make_f32_bytes(emb_ref), {}});
+        pm_f32.tensors.push_back({"lin.weight", {K, N}, DType::F32, make_f32_bytes(lin_ref), {}});
+        pm_f32.tensors.push_back({"lin.bias",   {N},    DType::F32, bias_raw, {}});
+
+        auto cpu_q   = create_cpu_backend();
+        auto cpu_ref = create_cpu_backend();
+        ModelConfig oc1, oc2; VocabData ov1, ov2; TensorShapeMap sh_q, sh_ref;
+        ASSERT_TRUE(cpu_q->load_parsed_model(pm_q, oc1, ov1, sh_q));
+        ASSERT_TRUE(cpu_ref->load_parsed_model(pm_f32, oc2, ov2, sh_ref));
+
+        // Verify CPU backend stored quantized weights compressed (zero F32 bloat!)
+        EXPECT_EQ(sh_q.at("emb.weight").dtype, dt);
+        EXPECT_EQ(sh_q.at("lin.weight").dtype, dt);
+        EXPECT_EQ(sh_q.at("lin.weight").storage_bytes, lin_raw.size());
+
+        CompiledIR cir_q, cir_ref;
+        std::string err;
+        ASSERT_TRUE(compile_ir(ir, oc1, sh_q,   cpu_q->capabilities(),   cir_q,   &err)) << err;
+        ASSERT_TRUE(compile_ir(ir, oc2, sh_ref, cpu_ref->capabilities(), cir_ref, &err)) << err;
+
+        float err_m1 = 0.0f, err_m5 = 0.0f;
+        for (const std::vector<int32_t>& toks : {std::vector<int32_t>{3}, std::vector<int32_t>{0, 4, 7, 11, 15}}) {
+            std::vector<float> out_q, out_r;
+            ASSERT_TRUE(cpu_q->execute(cir_q, toks, 0, out_q));
+            ASSERT_TRUE(cpu_ref->execute(cir_ref, toks, 0, out_r));
+            ASSERT_EQ(out_q.size(), out_r.size());
+            float mx = 0.0f;
+            for (size_t i = 0; i < out_q.size(); ++i) mx = std::max(mx, std::fabs(out_q[i] - out_r[i]));
+            if (toks.size() == 1) err_m1 = mx; else err_m5 = mx;
+            EXPECT_LE(mx, 1e-4f) << "CPU direct GEMV mismatch for " << dtype_name(dt) << " L=" << toks.size();
+        }
+
+        // Verify export_weights_f32 decodes compressed weights losslessly
+        std::vector<ExportTensorF32> exp_w;
+        ASSERT_TRUE(cpu_q->export_weights_f32(exp_w));
+        ASSERT_EQ(exp_w.size(), 3u);
+        float exp_err = 0.0f;
+        for (size_t i = 0; i < lin_ref.size(); ++i) {
+            exp_err = std::max(exp_err, std::fabs(exp_w[1].data[i] - lin_ref[i]));
+        }
+        EXPECT_LE(exp_err, 1e-6f);
+
+        std::printf("[CPU-Direct-GEMV] %-6s | raw=%5zu B vs f32=%6zu B (%.2fx) | L=1 err=%.2e | L=5 err=%.2e\n",
+                    dtype_name(dt), lin_raw.size(), lin_ref.size() * 4u,
+                    static_cast<double>(lin_ref.size() * 4u) / static_cast<double>(lin_raw.size()),
+                    err_m1, err_m5);
+    }
+
+    // Also verify CPU direct quantized GEMV on mlx_affine 4-bit & 8-bit weights (GPTQ/AWQ/MLX-native representation)
+    for (int bits : {4, 8}) {
+        SCOPED_TRACE(std::string("CPU_MlxAffine_bits=") + std::to_string(bits));
+        const int gs = 32;
+        const int pack_k = 32 / bits;
+        const uint32_t qmask = (bits == 4) ? 0x0Fu : 0xFFu;
+        const int n_groups = K / gs;
+        auto make_mlx_affine = [&](int rows, uint32_t seed, std::vector<float>& out_ref) {
+            out_ref.assign(static_cast<size_t>(rows * K), 0.0f);
+            std::mt19937 rng(seed);
+            RawTensorData rt;
+            rt.dims = {K, rows};
+            rt.dtype = DType::F16;
+            rt.mlx_affine.enabled     = true;
+            rt.mlx_affine.bits        = bits;
+            rt.mlx_affine.group_size  = gs;
+            rt.mlx_affine.scale_dtype = DType::F16;
+            std::vector<uint32_t> qw(static_cast<size_t>(rows * (K / pack_k)), 0u);
+            std::vector<uint16_t> sc(static_cast<size_t>(rows * n_groups), 0u);
+            std::vector<uint16_t> bi(static_cast<size_t>(rows * n_groups), 0u);
+            for (int r = 0; r < rows; ++r) {
+                for (int g = 0; g < n_groups; ++g) {
+                    const float    s_base = (bits == 4) ? (0.02f + 0.005f * static_cast<float>((r + g) % 7))
+                                                        : (0.004f + 0.001f * static_cast<float>((r + g) % 7));
+                    const uint16_t sh = test_f32_to_f16(s_base);
+                    const uint16_t bh = test_f32_to_f16(-s_base * static_cast<float>(qmask / 2u) +
+                                                        0.02f * static_cast<float>(((r * 3 + g) % 5) - 2));
+                    sc[static_cast<size_t>(r * n_groups + g)] = sh;
+                    bi[static_cast<size_t>(r * n_groups + g)] = bh;
+                    const float sf = test_f16_to_f32(sh), bf = test_f16_to_f32(bh);
+                    for (int i = 0; i < gs; ++i) {
+                        const int k = g * gs + i;
+                        const uint32_t qv = static_cast<uint32_t>(rng() & qmask);
+                        qw[static_cast<size_t>(r * (K / pack_k) + k / pack_k)] |= (qv << static_cast<uint32_t>((k % pack_k) * bits));
+                        out_ref[static_cast<size_t>(r * K + k)] = sf * static_cast<float>(qv) + bf;
+                    }
+                }
+            }
+            rt.bytes.resize(qw.size() * 4u);
+            std::memcpy(rt.bytes.data(), qw.data(), rt.bytes.size());
+            rt.mlx_affine.scales.resize(sc.size() * 2u);
+            std::memcpy(rt.mlx_affine.scales.data(), sc.data(), rt.mlx_affine.scales.size());
+            rt.mlx_affine.biases.resize(bi.size() * 2u);
+            std::memcpy(rt.mlx_affine.biases.data(), bi.data(), rt.mlx_affine.biases.size());
+            return rt;
+        };
+
+        auto make_f32_bytes = [](const std::vector<float>& f) {
+            std::vector<uint8_t> b(f.size() * sizeof(float));
+            std::memcpy(b.data(), f.data(), b.size());
+            return b;
+        };
+
+        std::vector<float> emb_ref, lin_ref;
+        RawTensorData emb_rt = make_mlx_affine(V, 6101u + static_cast<uint32_t>(bits), emb_ref);
+        emb_rt.name = "emb.weight";
+        RawTensorData lin_rt = make_mlx_affine(N, 6102u + static_cast<uint32_t>(bits), lin_ref);
+        lin_rt.name = "lin.weight";
+        const size_t expected_lin_bytes = lin_rt.bytes.size() + lin_rt.mlx_affine.scales.size() + lin_rt.mlx_affine.biases.size();
+
+        ParsedModel pm_q, pm_f32;
+        pm_q.cfg = cfg; pm_f32.cfg = cfg;
+        pm_q.tensors.push_back(std::move(emb_rt));
+        pm_q.tensors.push_back(std::move(lin_rt));
+        pm_q.tensors.push_back({"lin.bias", {N}, DType::F32, bias_raw, {}});
+        pm_f32.tensors.push_back({"emb.weight", {K, V}, DType::F32, make_f32_bytes(emb_ref), {}});
+        pm_f32.tensors.push_back({"lin.weight", {K, N}, DType::F32, make_f32_bytes(lin_ref), {}});
+        pm_f32.tensors.push_back({"lin.bias",   {N},    DType::F32, bias_raw, {}});
+
+        auto cpu_q   = create_cpu_backend();
+        auto cpu_ref = create_cpu_backend();
+        ModelConfig oc1, oc2; VocabData ov1, ov2; TensorShapeMap sh_q, sh_ref;
+        ASSERT_TRUE(cpu_q->load_parsed_model(pm_q, oc1, ov1, sh_q));
+        ASSERT_TRUE(cpu_ref->load_parsed_model(pm_f32, oc2, ov2, sh_ref));
+        EXPECT_EQ(sh_q.at("lin.weight").storage_bytes, expected_lin_bytes);
+
+        CompiledIR cir_q, cir_ref; std::string err;
+        ASSERT_TRUE(compile_ir(ir, oc1, sh_q,   cpu_q->capabilities(),   cir_q,   &err)) << err;
+        ASSERT_TRUE(compile_ir(ir, oc2, sh_ref, cpu_ref->capabilities(), cir_ref, &err)) << err;
+
+        float err_m1 = 0.0f, err_m5 = 0.0f;
+        for (const std::vector<int32_t>& toks : {std::vector<int32_t>{3}, std::vector<int32_t>{0, 4, 7, 11, 15}}) {
+            std::vector<float> out_q, out_r;
+            ASSERT_TRUE(cpu_q->execute(cir_q, toks, 0, out_q));
+            ASSERT_TRUE(cpu_ref->execute(cir_ref, toks, 0, out_r));
+            ASSERT_EQ(out_q.size(), out_r.size());
+            float mx = 0.0f;
+            for (size_t i = 0; i < out_q.size(); ++i) mx = std::max(mx, std::fabs(out_q[i] - out_r[i]));
+            if (toks.size() == 1) err_m1 = mx; else err_m5 = mx;
+            EXPECT_LE(mx, 2e-4f) << "CPU mlx_affine bits=" << bits << " L=" << toks.size();
+        }
+        std::printf("[CPU-Direct-GEMV] mlx_%db | raw=%5zu B vs f32=%6zu B (%.2fx) | L=1 err=%.2e | L=5 err=%.2e\n",
+                    bits, expected_lin_bytes, lin_ref.size() * 4u,
+                    static_cast<double>(lin_ref.size() * 4u) / static_cast<double>(expected_lin_bytes),
+                    err_m1, err_m5);
     }
 }
