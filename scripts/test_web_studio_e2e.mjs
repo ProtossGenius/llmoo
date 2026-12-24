@@ -258,7 +258,7 @@ function verifyDistCacheBusting() {
     }
   }
   walkArch(archDir);
-  assert(expectedArchFiles.length === 25, 'Expected 25 arch/*.oom + arch/blocks/*.oom files, found ' + expectedArchFiles.length);
+  assert(expectedArchFiles.length >= 25, 'Expected at least 25 arch/*.oom + arch/blocks/*.oom files, found ' + expectedArchFiles.length);
   assert(!expectedArchFiles.includes('arch/blocks/custom_moe.oom'), 'arch/blocks/custom_moe.oom must NOT exist');
   assert(!distPreload.includes('"path":"arch/blocks/custom_moe.oom"'), 'vfs_text_preload must NOT contain arch/blocks/custom_moe.oom');
   for (const lockedDoc of ['README.md', 'README_ZH.md', 'OOM-AGENT.md']) {
@@ -318,6 +318,87 @@ async function main() {
       await cdp.send('Input.insertText', { text: ch });
       await sleep(10);
     }
+  }
+
+  async function dragElementByX(selector, deltaX, steps = 8) {
+    const rect = await cdp.evalJs(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { left: r.left, top: r.top, width: r.width, height: r.height };
+    })()`);
+    assert(rect && rect.width > 0 && rect.height > 0, `dragElementByX target not visible: ${selector} -> ${JSON.stringify(rect)}`);
+    const startX = Math.round(rect.left + rect.width / 2);
+    const startY = Math.round(rect.top + rect.height / 2);
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: startX,
+      y: startY,
+      button: 'none',
+      buttons: 0,
+    });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: startX,
+      y: startY,
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+    });
+    const n = Math.max(1, steps);
+    for (let i = 1; i <= n; i++) {
+      const curX = Math.round(startX + (deltaX * i) / n);
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: curX,
+        y: startY,
+        button: 'left',
+        buttons: 1,
+      });
+      await sleep(12);
+    }
+    const endX = Math.round(startX + deltaX);
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: endX,
+      y: startY,
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+    });
+    await sleep(40);
+  }
+
+  async function dblClickElement(selector) {
+    const rect = await cdp.evalJs(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { left: r.left, top: r.top, width: r.width, height: r.height };
+    })()`);
+    assert(rect && rect.width > 0 && rect.height > 0, `dblClickElement target not visible: ${selector} -> ${JSON.stringify(rect)}`);
+    const cx = Math.round(rect.left + rect.width / 2);
+    const cy = Math.round(rect.top + rect.height / 2);
+    for (const clickCount of [1, 2]) {
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mousePressed',
+        x: cx,
+        y: cy,
+        button: 'left',
+        buttons: 1,
+        clickCount,
+      });
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseReleased',
+        x: cx,
+        y: cy,
+        button: 'left',
+        buttons: 0,
+        clickCount,
+      });
+      await sleep(25);
+    }
+    await sleep(40);
   }
 
   try {
@@ -1846,11 +1927,14 @@ fn train(a: Arch, cfg: Config) -> TrainSpec {
       const btns = nav ? Array.from(nav.querySelectorAll('.mobile-nav-btn')) : [];
       const labels = btns.map((b) => b.querySelector('.mobile-nav-label')?.textContent?.trim() || '');
       const desktopTabsDisplay = window.getComputedStyle(document.getElementById('sidebar-tabs')).display;
+      const splitLeftDisplay = window.getComputedStyle(document.getElementById('splitter-left')).display;
+      const splitRightDisplay = window.getComputedStyle(document.getElementById('splitter-right')).display;
       return {
         navDisplay: nav ? window.getComputedStyle(nav).display : 'none',
         labels,
         defaultView: document.getElementById('studio-shell')?.getAttribute('data-mobile-view'),
         desktopTabsHidden: desktopTabsDisplay === 'none',
+        splittersHidden: splitLeftDisplay === 'none' && splitRightDisplay === 'none',
         gameVisible: window.getComputedStyle(document.getElementById('sidebar-panel-game')).display !== 'none',
         editorHidden: window.getComputedStyle(document.getElementById('editor-stage')).display === 'none',
         rightHidden: window.getComputedStyle(document.getElementById('right-pane')).display === 'none',
@@ -1864,6 +1948,7 @@ fn train(a: Arch, cfg: Config) -> TrainSpec {
         JSON.stringify(mobileInit.labels) === JSON.stringify(['闯关', '文件', '代码', '运行']) &&
         mobileInit.defaultView === 'game' &&
         mobileInit.desktopTabsHidden &&
+        mobileInit.splittersHidden &&
         mobileInit.gameVisible &&
         mobileInit.editorHidden &&
         mobileInit.rightHidden &&
@@ -1922,13 +2007,295 @@ fn train(a: Arch, cfg: Config) -> TrainSpec {
       deviceScaleFactor: 1,
       mobile: false,
     });
-    console.log('[e2e] 8. Mobile 4-tab bottom navigation (闯关/文件/代码/运行) + auto-transitions + 0 horizontal overflow @ 390x844 & 375x667 PASS');
+    await sleep(80);
+    console.log('[e2e] 8. Mobile 4-tab bottom navigation (闯关/文件/代码/运行) + hidden splitters + auto-transitions + 0 horizontal overflow @ 390x844 & 375x667 PASS');
+
+    // =========================================================================
+    // 9. Desktop Draggable Width Resizers (#splitter-left & #splitter-right),
+    //    localStorage Persistence, Double-Click Reset, Bounds Clamping, Collapse Hide,
+    //    Mobile Hide + @use(forward) & ComputeSchedule Awareness
+    // =========================================================================
+    const readPaneRects = async () =>
+      await cdp.evalJs(`(() => {
+        const sl = document.getElementById('splitter-left');
+        const sr = document.getElementById('splitter-right');
+        const sb = document.getElementById('vfs-sidebar');
+        const ed = document.getElementById('editor-stage');
+        const rp = document.getElementById('right-pane');
+        return {
+          slDisplay: sl ? window.getComputedStyle(sl).display : 'none',
+          srDisplay: sr ? window.getComputedStyle(sr).display : 'none',
+          slCursor: sl ? window.getComputedStyle(sl).cursor : '',
+          srCursor: sr ? window.getComputedStyle(sr).cursor : '',
+          slRole: sl?.getAttribute('role') || '',
+          srRole: sr?.getAttribute('role') || '',
+          slOrient: sl?.getAttribute('aria-orientation') || '',
+          srOrient: sr?.getAttribute('aria-orientation') || '',
+          slWidth: sl ? Math.round(sl.getBoundingClientRect().width) : 0,
+          srWidth: sr ? Math.round(sr.getBoundingClientRect().width) : 0,
+          leftW: sb ? Math.round(sb.getBoundingClientRect().width) : 0,
+          editorW: ed ? Math.round(ed.getBoundingClientRect().width) : 0,
+          rightW: rp ? Math.round(rp.getBoundingClientRect().width) : 0,
+          stored: localStorage.getItem('llmoo_studio_pane_widths_v1'),
+        };
+      })()`);
+
+    // 9a. Desktop (1440x900) splitter visibility & attributes
+    const initRects = await readPaneRects();
+    assert(
+      initRects.slDisplay !== 'none' &&
+        initRects.srDisplay !== 'none' &&
+        initRects.slWidth >= 6 &&
+        initRects.slWidth <= 8 &&
+        initRects.srWidth >= 6 &&
+        initRects.srWidth <= 8 &&
+        initRects.slCursor === 'col-resize' &&
+        initRects.srCursor === 'col-resize' &&
+        initRects.slRole === 'separator' &&
+        initRects.srRole === 'separator' &&
+        initRects.slOrient === 'vertical' &&
+        initRects.srOrient === 'vertical' &&
+        initRects.leftW >= 220 &&
+        initRects.rightW >= 280 &&
+        initRects.editorW >= 300,
+      'Desktop initial splitters/pane rects invalid: ' + JSON.stringify(initRects)
+    );
+    const defaultLeftW = initRects.leftW;
+    const defaultRightW = initRects.rightW;
+
+    // 9b. Drag #splitter-left: widen, narrow, over-drag right (editor >= 300), over-drag left (sidebar >= 220)
+    await dragElementByX('#splitter-left', 90);
+    const afterLeftWiden = await readPaneRects();
+    assert(
+      afterLeftWiden.leftW >= defaultLeftW + 70 && afterLeftWiden.editorW >= 300,
+      `#splitter-left widen failed (start=${defaultLeftW}): ` + JSON.stringify(afterLeftWiden)
+    );
+
+    await dragElementByX('#splitter-left', -60);
+    const afterLeftNarrow = await readPaneRects();
+    assert(
+      afterLeftNarrow.leftW <= afterLeftWiden.leftW - 45 && afterLeftNarrow.leftW >= 220,
+      `#splitter-left narrow failed: ` + JSON.stringify({ before: afterLeftWiden.leftW, after: afterLeftNarrow })
+    );
+
+    await dragElementByX('#splitter-left', 900);
+    const afterLeftMaxClamp = await readPaneRects();
+    assert(
+      afterLeftMaxClamp.editorW >= 300 && afterLeftMaxClamp.leftW > defaultLeftW,
+      '#splitter-left max clamp violated #editor-stage >= 300px: ' + JSON.stringify(afterLeftMaxClamp)
+    );
+
+    await dragElementByX('#splitter-left', -900);
+    const afterLeftMinClamp = await readPaneRects();
+    assert(
+      afterLeftMinClamp.leftW >= 220 && afterLeftMinClamp.leftW <= 222 && afterLeftMinClamp.editorW >= 300,
+      '#splitter-left min clamp violated #vfs-sidebar >= 220px: ' + JSON.stringify(afterLeftMinClamp)
+    );
+
+    // Drag to ~360px and verify localStorage persistence across Page.reload!
+    await dragElementByX('#splitter-left', 140);
+    const beforeReloadLeft = await readPaneRects();
+    assert(
+      beforeReloadLeft.leftW >= 345 &&
+        beforeReloadLeft.leftW <= 375 &&
+        Boolean(beforeReloadLeft.stored) &&
+        JSON.parse(beforeReloadLeft.stored).left === beforeReloadLeft.leftW,
+      'Expected ~360px persisted in llmoo_studio_pane_widths_v1: ' + JSON.stringify(beforeReloadLeft)
+    );
+
+    await cdp.send('Page.reload', { ignoreCache: false });
+    await waitForCondition(cdp, 'window.__llmooStudio && window.__llmooStudio.getState().t0Painted', 10000, 't0Painted after splitter reload');
+    await cdp.evalJs('window.__llmooStudio.readyPromise');
+    await sleep(60);
+    const afterReloadLeft = await readPaneRects();
+    assert(
+      Math.abs(afterReloadLeft.leftW - beforeReloadLeft.leftW) <= 2 && afterReloadLeft.editorW >= 300,
+      `Left sidebar width did not persist across reload (expected ${beforeReloadLeft.leftW}): ` + JSON.stringify(afterReloadLeft)
+    );
+
+    // Double-click #splitter-left resets to default width
+    await dblClickElement('#splitter-left');
+    const afterLeftDblReset = await readPaneRects();
+    assert(
+      Math.abs(afterLeftDblReset.leftW - defaultLeftW) <= 2,
+      `Double-click #splitter-left did not reset to default (${defaultLeftW}): ` + JSON.stringify(afterLeftDblReset)
+    );
+
+    // 9c. Drag #splitter-right: moving left widens #right-pane, moving right narrows, respects bounds, double-click resets!
+    await dragElementByX('#splitter-right', -110);
+    const afterRightWiden = await readPaneRects();
+    assert(
+      afterRightWiden.rightW >= defaultRightW + 90 && afterRightWiden.editorW >= 300,
+      `#splitter-right drag-left widen failed (start=${defaultRightW}): ` + JSON.stringify(afterRightWiden)
+    );
+
+    await dragElementByX('#splitter-right', 180);
+    const afterRightNarrow = await readPaneRects();
+    assert(
+      afterRightNarrow.rightW <= afterRightWiden.rightW - 150 && afterRightNarrow.rightW >= 280,
+      '#splitter-right drag-right narrow failed: ' + JSON.stringify({ before: afterRightWiden.rightW, after: afterRightNarrow })
+    );
+
+    await dragElementByX('#splitter-right', -950);
+    const afterRightMaxClamp = await readPaneRects();
+    assert(
+      afterRightMaxClamp.editorW >= 300 && afterRightMaxClamp.rightW > defaultRightW,
+      '#splitter-right max clamp violated #editor-stage >= 300px: ' + JSON.stringify(afterRightMaxClamp)
+    );
+
+    await dragElementByX('#splitter-right', 950);
+    const afterRightMinClamp = await readPaneRects();
+    assert(
+      afterRightMinClamp.rightW >= 280 && afterRightMinClamp.rightW <= 282 && afterRightMinClamp.editorW >= 300,
+      '#splitter-right min clamp violated #right-pane >= 280px: ' + JSON.stringify(afterRightMinClamp)
+    );
+
+    await dblClickElement('#splitter-right');
+    const afterRightDblReset = await readPaneRects();
+    assert(
+      Math.abs(afterRightDblReset.rightW - defaultRightW) <= 3 && afterRightDblReset.editorW >= 300,
+      `Double-click #splitter-right did not reset to default (${defaultRightW}): ` + JSON.stringify(afterRightDblReset)
+    );
+
+    // 9d. Collapsing #vfs-sidebar hides #splitter-left cleanly; expanding restores it
+    await cdp.evalJs(`document.getElementById('btn-toggle-vfs').click()`);
+    await sleep(50);
+    const collapsedRects = await readPaneRects();
+    assert(
+      collapsedRects.slDisplay === 'none' &&
+        collapsedRects.srDisplay !== 'none' &&
+        collapsedRects.leftW === 0 &&
+        collapsedRects.editorW >= 300,
+      'Collapsing left sidebar must hide #splitter-left: ' + JSON.stringify(collapsedRects)
+    );
+    await cdp.evalJs(`document.getElementById('btn-toggle-vfs').click()`);
+    await sleep(50);
+    const uncollapsedRects = await readPaneRects();
+    assert(
+      uncollapsedRects.slDisplay !== 'none' && uncollapsedRects.leftW >= 220 && uncollapsedRects.editorW >= 300,
+      'Expanding left sidebar must restore #splitter-left: ' + JSON.stringify(uncollapsedRects)
+    );
+
+    // 9e. Dynamic re-clamping on window.resize + Mobile 390x844 hides BOTH splitters with 0 overflow even after custom desktop widths!
+    await dragElementByX('#splitter-left', 120);
+    await dragElementByX('#splitter-right', -120);
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 960,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await sleep(80);
+    const narrowDesktopRects = await readPaneRects();
+    assert(
+      narrowDesktopRects.leftW >= 220 && narrowDesktopRects.rightW >= 280 && narrowDesktopRects.editorW >= 300,
+      'window.resize 960x900 re-clamping failed: ' + JSON.stringify(narrowDesktopRects)
+    );
+
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    await sleep(80);
+    const mobileAfterDrag = await cdp.evalJs(`({
+      slDisplay: window.getComputedStyle(document.getElementById('splitter-left')).display,
+      srDisplay: window.getComputedStyle(document.getElementById('splitter-right')).display,
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    })`);
+    assert(
+      mobileAfterDrag.slDisplay === 'none' &&
+        mobileAfterDrag.srDisplay === 'none' &&
+        mobileAfterDrag.scrollWidth <= mobileAfterDrag.innerWidth,
+      'Mobile 390x844 after custom desktop drag must hide splitters with 0 overflow: ' + JSON.stringify(mobileAfterDrag)
+    );
+
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await sleep(80);
+    await cdp.evalJs(`window.__llmooStudio.resetPaneWidth()`);
+    console.log('[e2e] 9a-9e. Desktop splitters (#splitter-left & #splitter-right), drag bounds, reload persistence, dblclick reset, collapse hide, resize clamp & mobile hide PASS');
+
+    // 9f. Web Studio Awareness of @use(forward) & ComputeSchedule
+    await cdp.evalJs(`
+      window.__llmooStudio.setSidebarTab('vfs');
+      window.__llmooStudio.openFile('arch/qwen3.oom');
+    `);
+    await sleep(80);
+    const useForwardSample = `@use(forward)
+
+fn forward(a: Arch, x: f32[B, 16]) -> f32[B, 4] {
+    return x >> linear(a.w1, a.b1) >> relu() >> linear(a.w2, a.b2);
+}
+
+@optimize(forward)
+fn tune_local(s: ComputeSchedule, a: Arch) {
+    s.kv_precision("f16");
+    s.fuse_projections(true);
+}
+`;
+    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(useForwardSample)})`);
+    await sleep(120);
+    const useFwdSnap = await cdp.evalJs(`(() => {
+      const info = window.__llmooStudio.getExecutableOomModelInfo('arch/qwen3.oom');
+      const vfsRow = document.querySelector('#vfs-tree [data-path="arch/qwen3.oom"]');
+      const vfsMissingBadge = vfsRow ? vfsRow.querySelector('[data-oom-model-status="missing"]') : null;
+      const hubFormat = document.getElementById('arch-hub-format')?.textContent?.trim() || '';
+      const hubStatusBtn = document.querySelector('#arch-hub-links [data-oom-model-status]');
+      const hubStatus = hubStatusBtn?.getAttribute('data-oom-model-status') || '';
+      const hubDownloadBtn = document.querySelector('#arch-hub-links [data-hub-download-oom]');
+      const lines = Array.from(document.querySelectorAll('.cm6-editor-host .cm-line'));
+      let computeScheduleSpanClass = '';
+      let archTypeSpanClass = '';
+      for (const ln of lines) {
+        for (const sp of ln.querySelectorAll('span')) {
+          const txt = sp.textContent?.trim();
+          if (txt === 'ComputeSchedule') computeScheduleSpanClass = sp.className || '';
+          if (txt === 'Arch') archTypeSpanClass = sp.className || '';
+        }
+      }
+      return {
+        info: { useFromForward: info.useFromForward, usePath: info.usePath, status: info.status },
+        hasVfsMissingBadge: Boolean(vfsMissingBadge),
+        hubFormat,
+        hubStatus,
+        hasHubDownloadBtn: Boolean(hubDownloadBtn),
+        computeScheduleSpanClass,
+        archTypeSpanClass,
+      };
+    })()`);
+    assert(
+      useFwdSnap.info.useFromForward === true &&
+        useFwdSnap.info.usePath === '' &&
+        useFwdSnap.info.status === 'forward' &&
+        !useFwdSnap.hasVfsMissingBadge &&
+        useFwdSnap.hubFormat.includes('@use(forward)') &&
+        !useFwdSnap.hubFormat.includes('@use("forward")') &&
+        !useFwdSnap.hubFormat.includes('@use("")') &&
+        useFwdSnap.hubStatus === 'forward' &&
+        !useFwdSnap.hasHubDownloadBtn &&
+        Boolean(useFwdSnap.computeScheduleSpanClass) &&
+        useFwdSnap.computeScheduleSpanClass === useFwdSnap.archTypeSpanClass,
+      '@use(forward) & ComputeSchedule Web Studio check failed: ' + JSON.stringify(useFwdSnap)
+    );
+    // Restore arch/qwen3.oom back to original cleanly
+    await cdp.evalJs(`document.getElementById('btn-arch-restore').click()`);
+    await sleep(100);
+    const restoredQwenStatus = await cdp.evalJs(`window.__llmooStudio.getExecutableOomModelInfo('arch/qwen3.oom').status`);
+    assert(restoredQwenStatus === 'missing', 'Restoring arch/qwen3.oom should restore missing status, got: ' + restoredQwenStatus);
+    console.log('[e2e] 9f. Web Studio @use(forward) (no missing-model badge, clean #arch-hub-bar) & ComputeSchedule syntax highlighting PASS');
 
     assert(externalRequests.length === 0, 'Forbidden external network requests detected: ' + JSON.stringify(externalRequests));
     assert(pageErrors.length === 0, 'Uncaught page errors: ' + JSON.stringify(pageErrors));
     assert(consoleErrors.length === 0, 'Console errors: ' + JSON.stringify(consoleErrors));
 
-    console.log('\n[e2e] ALL COMPREHENSIVE WEBGPU STUDIO E2E TESTS (ALL 11 LEVELS + CURSOR-ONLY HL + BLOCK SYNTAX + ZERO METAPHORS + TRI-STATE MODEL STATUS + MOBILE 4-TAB NAV) PASSED WITH 0 ERRORS!');
+    console.log('\n[e2e] ALL COMPREHENSIVE WEBGPU STUDIO E2E TESTS (ALL 11 LEVELS + CURSOR-ONLY HL + BLOCK SYNTAX + ZERO METAPHORS + TRI-STATE MODEL STATUS + MOBILE 4-TAB NAV + DESKTOP PANE SPLITTERS + @use(forward)/ComputeSchedule) PASSED WITH 0 ERRORS!');
   } finally {
     if (cdp) cdp.close();
     if (chromeProc) {

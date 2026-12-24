@@ -126,6 +126,17 @@
             </div>
           </aside>
 
+          <!-- Vertical Resizer: Left Sidebar <-> Editor Stage -->
+          <div
+            id="splitter-left"
+            class="pane-splitter pane-splitter-left"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="拖动调整左侧边栏宽度（双击恢复默认）"
+            title="拖动调整左侧边栏宽度（双击恢复默认）"
+            tabindex="0"
+          ></div>
+
           <!-- Main Editor (CodeMirror 6) / Markdown / Binary Viewer + Diagnostics Panel -->
           <div id="editor-stage" class="editor-stage">
             <!-- Model Hub & Zero-Upload Local Mapping Bar (shown for arch/*.oom & Challenge Levels 7-11) -->
@@ -195,6 +206,17 @@
           </div>
         </div>
       </section>
+
+      <!-- Vertical Resizer: Editor Stage <-> Right Panel -->
+      <div
+        id="splitter-right"
+        class="pane-splitter pane-splitter-right"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="拖动调整右侧运行面板宽度（双击恢复默认）"
+        title="拖动调整右侧运行面板宽度（双击恢复默认）"
+        tabindex="0"
+      ></div>
 
       <!-- ======================== RIGHT PANE: RUN BAR + OUTPUT + INPUT ======================== -->
       <section id="right-pane" class="pane right-pane" aria-label="运行、输出与计算面板">
