@@ -67,12 +67,12 @@ button, select, input, textarea {
 }
 
 .global-activity-bar {
-  height: 28px;
+  height: 30px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
+  gap: 12px;
   padding: 0 12px;
   background: linear-gradient(90deg, #0c1425 0%, #101b30 50%, #0c1425 100%);
   border-bottom: 1px solid var(--border);
@@ -158,6 +158,35 @@ button, select, input, textarea {
   color: var(--accent);
   width: 36px;
   text-align: right;
+}
+
+.github-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: rgba(15, 23, 42, 0.85);
+  color: #e2e8f0;
+  font-size: 11px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.github-link-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.github-icon {
+  display: block;
+  flex-shrink: 0;
 }
 
 /* ==================== MAIN SPLIT LAYOUT ==================== */
@@ -325,6 +354,20 @@ button, select, input, textarea {
   border-color: var(--purple);
   color: #f3e8ff;
   font-weight: 700;
+}
+
+.select-header-compact {
+  height: 25px;
+  padding: 0 6px;
+  font-size: 11px;
+  max-width: 112px;
+  background: var(--bg-elev);
+  border-color: var(--border);
+  color: var(--text-main);
+}
+
+.select-header-compact:hover {
+  border-color: var(--border-strong);
 }
 
 /* ==================== LEFT BODY: SIDEBAR (VFS + GAME) + EDITOR ==================== */
@@ -1032,6 +1075,13 @@ button, select, input, textarea {
   line-height: 1.58;
 }
 
+.cm6-editor-host .cm-editor,
+.cm6-editor-host .cm-content,
+.cm6-editor-host .cm-line {
+  user-select: text !important;
+  -webkit-user-select: text !important;
+}
+
 .cm6-editor-host .cm-scroller {
   overflow: auto;
   font-family: var(--font-mono);
@@ -1222,6 +1272,81 @@ button, select, input, textarea {
 .markdown-content th { background: var(--bg-panel); color: #fff; font-weight: 700; }
 .markdown-content blockquote { margin: 10px 0; padding: 6px 12px; border-left: 3px solid var(--accent); background: rgba(56, 189, 248, 0.06); color: var(--text-dim); }
 .markdown-content hr { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
+
+/* ==================== NATIVE W3C MATHML (OFFLINE TEMML, ZERO EXTERNAL FONTS) ==================== */
+.math-block {
+  display: block;
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(56, 189, 248, 0.06);
+  border: 1px solid rgba(56, 189, 248, 0.2);
+  color: #f1f5f9;
+  text-align: center;
+  overflow-x: auto;
+  overflow-y: hidden;
+  line-height: 1.4;
+}
+
+.math-inline {
+  display: inline-flex;
+  align-items: baseline;
+  color: #e0f2fe;
+  padding: 0 1px;
+  vertical-align: baseline;
+}
+
+math {
+  font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", "Noto Sans Math", math;
+  font-style: normal;
+  font-weight: normal;
+  line-height: normal;
+  font-size-adjust: none;
+  text-indent: 0;
+  text-transform: none;
+  letter-spacing: normal;
+  word-wrap: normal;
+  direction: ltr;
+  font-feature-settings: "dtls" off;
+}
+
+math * {
+  border-color: currentColor;
+}
+
+math.tml-display {
+  display: block;
+  width: 100%;
+  font-size: 1.08em;
+}
+
+.lvl-doc-box .math-block {
+  margin: 7px 0;
+  padding: 7px 8px;
+}
+
+.lvl-doc-box math.tml-display {
+  font-size: 1.04em;
+}
+
+mfrac > :nth-child(2),
+msqrt,
+mover > :first-child {
+  math-shift: compact;
+}
+
+.tml-overline {
+  padding: 0.1em 0 0 0;
+  border-top: 0.065em solid currentColor;
+}
+
+.tml-underline {
+  padding: 0 0 0.1em 0;
+  border-bottom: 0.065em solid currentColor;
+}
+
+.tml-right { text-align: right; }
+.tml-left { text-align: left; }
 
 /* ==================== BINARY VIEWER ==================== */
 .binary-viewer { flex: 1; padding: 20px; overflow: auto; }
