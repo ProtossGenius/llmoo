@@ -313,6 +313,15 @@ public:
         FusedLinear,
         FusedResidualRmsNorm,
         FusedHcInjectPreMix,
+        FusedElemChain,
+    };
+
+    struct FusedElemChainPlan {
+        int                           op_begin = 0;
+        int                           op_end   = 0;
+        int                           in_slot  = -1;
+        int                           out_slot = -1;
+        std::vector<const mx::array*> weights;
     };
 
     struct CompiledStep {
@@ -463,6 +472,14 @@ public:
             mlx_shape.reserve(raw_t.dims.size());
             if (raw_t.dims.size() == 1) {
                 mlx_shape.push_back(static_cast<int>(raw_t.dims[0]));
+            } else if (raw_t.dims.size() == 4) {
+                // [Cin_g, Kh, Kw, Cout] -> MLX conv2d OHWI [Cout, Kh, Kw, Cin_g]
+                mlx_shape = {
+                    static_cast<int>(raw_t.dims[3]),
+                    static_cast<int>(raw_t.dims[1]),
+                    static_cast<int>(raw_t.dims[2]),
+                    static_cast<int>(raw_t.dims[0]),
+                };
             } else {
                 for (auto it = raw_t.dims.rbegin(); it != raw_t.dims.rend(); ++it) {
                     mlx_shape.push_back(static_cast<int>(*it));
@@ -665,6 +682,12 @@ public:
             } else if (p.shape.size() == 3) {
                 mlx_shape = {static_cast<int>(p.shape[2]), static_cast<int>(p.shape[1]), static_cast<int>(p.shape[0])};
                 numel     = static_cast<size_t>(p.shape[0]) * static_cast<size_t>(p.shape[1]) * static_cast<size_t>(p.shape[2]);
+            } else if (p.shape.size() == 4) {
+                // [Cin_g, Kh, Kw, Cout] -> MLX conv2d OHWI [Cout, Kh, Kw, Cin_g]
+                mlx_shape = {static_cast<int>(p.shape[3]), static_cast<int>(p.shape[1]),
+                             static_cast<int>(p.shape[2]), static_cast<int>(p.shape[0])};
+                numel     = static_cast<size_t>(p.shape[0]) * static_cast<size_t>(p.shape[1]) *
+                            static_cast<size_t>(p.shape[2]) * static_cast<size_t>(p.shape[3]);
             } else {
                 return false;
             }
@@ -2015,6 +2038,8 @@ public:
             llmoo_dims.reserve(static_cast<size_t>(a.ndim()));
             if (a.ndim() <= 1) {
                 llmoo_dims.push_back(a.ndim() == 1 ? a.shape(0) : 1);
+            } else if (a.ndim() == 4) {
+                llmoo_dims = {a.shape(3), a.shape(1), a.shape(2), a.shape(0)};
             } else {
                 for (int d = a.ndim() - 1; d >= 0; --d) {
                     llmoo_dims.push_back(a.shape(d));
@@ -2115,11 +2140,394 @@ public:
         c.slots.insert_or_assign(node.out, std::move(out));
     }
 
+    // Shared MLX primitive helpers (used identically by dense/training op_* & LLM plan execution)
+    static mx::array apply_pointwise_mlx(const mx::array& v, const OpNode& node, const mx::array* w) {
+        auto cast_w = [&]() -> mx::array {
+            return (w->dtype() == v.dtype()) ? *w : mx::astype(*w, v.dtype());
+        };
+        switch (node.op) {
+            case OpType::RELU:
+                return mx::maximum(v, mx::array(0.0f, v.dtype()));
+            case OpType::GELU: {
+                mx::array c = mx::multiply(mx::array(0.7978845608f, v.dtype()),
+                                           mx::add(v, mx::multiply(mx::array(0.044715f, v.dtype()),
+                                                                   mx::multiply(mx::multiply(v, v), v))));
+                return mx::multiply(mx::multiply(mx::array(0.5f, v.dtype()), v),
+                                    mx::add(mx::array(1.0f, v.dtype()), mx::tanh(mx::clip(c, mx::array(-15.0f, v.dtype()), mx::array(15.0f, v.dtype())))));
+            }
+            case OpType::SILU:
+                return mx::multiply(v, mx::sigmoid(v));
+            case OpType::SIGMOID:
+                return mx::sigmoid(v);
+            case OpType::TANH:
+                return mx::tanh(mx::clip(v, mx::array(-15.0f, v.dtype()), mx::array(15.0f, v.dtype())));
+            case OpType::EXP:
+                return mx::exp(v);
+            case OpType::LOG:
+                return mx::log(mx::maximum(v, mx::array(1e-20f, v.dtype())));
+            case OpType::SQRT:
+                return mx::sqrt(mx::maximum(v, mx::array(0.0f, v.dtype())));
+            case OpType::RSQRT:
+                return mx::rsqrt(mx::maximum(v, mx::array(1e-20f, v.dtype())));
+            case OpType::SQR:
+                return mx::multiply(v, v);
+            case OpType::ABS:
+                return mx::abs(v);
+            case OpType::NEG:
+                return mx::negative(v);
+            case OpType::COS:
+                return mx::cos(v);
+            case OpType::SIN:
+                return mx::sin(v);
+            case OpType::CLAMP:
+                return mx::clip(v, mx::array(node.attr.clamp_min, v.dtype()), mx::array(node.attr.clamp_max, v.dtype()));
+            case OpType::SOFTPLUS: {
+                mx::array thr = mx::array(20.0f, v.dtype());
+                mx::array sp  = mx::log1p(mx::exp(mx::minimum(v, thr)));
+                return mx::where(mx::greater(v, thr), v, sp);
+            }
+            case OpType::ADD_SCALAR:
+                return mx::add(v, mx::array(node.attr.scalar, v.dtype()));
+            case OpType::SCALE:
+                return w ? mx::multiply(v, cast_w()) : mx::multiply(v, mx::array(node.attr.scale, v.dtype()));
+            case OpType::EW_ADD:
+                return w ? mx::add(v, cast_w()) : v;
+            case OpType::EW_SUB:
+                return w ? mx::subtract(v, cast_w()) : v;
+            case OpType::EW_MUL:
+                return w ? mx::multiply(v, cast_w()) : v;
+            case OpType::EW_DIV:
+                return w ? mx::divide(v, cast_w()) : v;
+            default:
+                return v;
+        }
+    }
+
+    static mx::array apply_binary_mlx(const mx::array& a, const mx::array& b_raw, OpType op, bool is_min) {
+        mx::array b = (b_raw.dtype() == a.dtype()) ? b_raw : mx::astype(b_raw, a.dtype());
+        switch (op) {
+            case OpType::EW_ADD:    return mx::add(a, b);
+            case OpType::EW_SUB:    return mx::subtract(a, b);
+            case OpType::EW_MUL:    return mx::multiply(a, b);
+            case OpType::EW_DIV:    return mx::divide(a, b);
+            case OpType::EW_MINMAX: return is_min ? mx::minimum(a, b) : mx::maximum(a, b);
+            default:                return mx::add(a, b);
+        }
+    }
+
+    static mx::array apply_rope_2d_mlx(const mx::array& in,
+                                       const OpNode&    node,
+                                       int              hd,
+                                       int              nh,
+                                       float            rbase,
+                                       const mx::array* freqs) {
+        const bool was2d = (in.ndim() == 2);
+        const int  L     = in.shape(in.ndim() - 2);
+        const int  C     = in.shape(-1);
+        const int  rope_dims = std::max(2, static_cast<int>(std::lround(static_cast<float>(hd) * node.attr.rope_rotary)));
+        const int  quarter   = rope_dims / 4;
+        const int  axis_dims = quarter * 2;
+        if (quarter <= 0) return in;
+
+        int H = node.attr.in_h;
+        int W = node.attr.in_w;
+        if (H <= 0 && W <= 0) {
+            H = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(L)))));
+            W = std::max(1, L / H);
+        } else if (H <= 0) {
+            H = std::max(1, L / W);
+        } else if (W <= 0) {
+            W = std::max(1, L / H);
+        }
+        const int hw = std::max(1, H * W);
+
+        std::vector<float> freq_h(static_cast<size_t>(quarter));
+        for (int j = 0; j < quarter; ++j) {
+            freq_h[static_cast<size_t>(j)] =
+                static_cast<float>(std::pow(static_cast<double>(rbase), -2.0 * j / axis_dims));
+        }
+        mx::array freq_arr(freq_h.data(), {1, 1, quarter}, mx::float32);
+        if (freqs) {
+            mx::array f32 = mx::astype(*freqs, mx::float32);
+            if (f32.size() >= static_cast<size_t>(quarter)) {
+                mx::array fsub = mx::reshape(mx::slice(mx::reshape(f32, {-1}), {0}, {quarter}), {1, 1, quarter});
+                freq_arr = mx::where(mx::not_equal(fsub, mx::array(0.0f, mx::float32)),
+                                     mx::divide(freq_arr, fsub), freq_arr);
+            }
+        }
+
+        std::vector<float> py_h(static_cast<size_t>(L)), px_h(static_cast<size_t>(L));
+        for (int t = 0; t < L; ++t) {
+            const int pf = t % hw;
+            py_h[static_cast<size_t>(t)] = static_cast<float>(pf / W);
+            px_h[static_cast<size_t>(t)] = static_cast<float>(pf % W);
+        }
+        mx::array ang_y = mx::multiply(mx::array(py_h.data(), {L, 1, 1}, mx::float32), freq_arr);
+        mx::array ang_x = mx::multiply(mx::array(px_h.data(), {L, 1, 1}, mx::float32), freq_arr);
+        mx::array cy = mx::astype(mx::cos(ang_y), in.dtype());
+        mx::array sy = mx::astype(mx::sin(ang_y), in.dtype());
+        mx::array cx = mx::astype(mx::cos(ang_x), in.dtype());
+        mx::array sx = mx::astype(mx::sin(ang_x), in.dtype());
+
+        mx::array x3 = mx::reshape(in, {L, nh, hd});
+        auto rot_axis = [&](const mx::array& part, const mx::array& cs, const mx::array& sn) -> mx::array {
+            if (node.attr.rope_interleaved) {
+                mx::array p2 = mx::reshape(part, {L, nh, quarter, 2});
+                mx::array a  = mx::squeeze(mx::slice(p2, {0, 0, 0, 0}, {L, nh, quarter, 1}), -1);
+                mx::array b  = mx::squeeze(mx::slice(p2, {0, 0, 0, 1}, {L, nh, quarter, 2}), -1);
+                mx::array o0 = mx::subtract(mx::multiply(a, cs), mx::multiply(b, sn));
+                mx::array o1 = mx::add(mx::multiply(a, sn), mx::multiply(b, cs));
+                return mx::reshape(mx::stack({o0, o1}, -1), {L, nh, axis_dims});
+            }
+            mx::array a  = mx::slice(part, {0, 0, 0}, {L, nh, quarter});
+            mx::array b  = mx::slice(part, {0, 0, quarter}, {L, nh, axis_dims});
+            mx::array o0 = mx::subtract(mx::multiply(a, cs), mx::multiply(b, sn));
+            mx::array o1 = mx::add(mx::multiply(a, sn), mx::multiply(b, cs));
+            return mx::concatenate({o0, o1}, -1);
+        };
+
+        mx::array y_part = rot_axis(mx::slice(x3, {0, 0, 0}, {L, nh, axis_dims}), cy, sy);
+        mx::array x_part = rot_axis(mx::slice(x3, {0, 0, axis_dims}, {L, nh, 2 * axis_dims}), cx, sx);
+        std::vector<mx::array> pieces = {y_part, x_part};
+        if (2 * axis_dims < hd) {
+            pieces.push_back(mx::slice(x3, {0, 0, 2 * axis_dims}, {L, nh, hd}));
+        }
+        mx::array out = mx::concatenate(pieces, -1);
+        return was2d ? mx::reshape(out, {L, C}) : mx::reshape(out, {1, L, C});
+    }
+
+    static mx::array apply_reduce_mlx(const mx::array& x, OpType op, int axis) {
+        const int ax = (axis == 0 || axis == -2) ? -2 : -1;
+        if (op == OpType::REDUCE_MEAN) return mx::mean(x, ax, true);
+        if (op == OpType::REDUCE_SUM)  return mx::sum(x, ax, true);
+        return mx::max(x, ax, true);
+    }
+
+    static mx::array apply_softmax_mlx(const mx::array& x, int axis) {
+        const int ax = (axis == 0 || axis == -2) ? -2 : -1;
+        return mx::softmax(x, ax);
+    }
+
+    static mx::array apply_matmul_mlx(const mx::array& a, const mx::array& b_raw, bool transpose_b) {
+        mx::array b = (b_raw.dtype() == a.dtype()) ? b_raw : mx::astype(b_raw, a.dtype());
+        if (transpose_b) b = mx::swapaxes(b, -1, -2);
+        return mx::matmul(a, b);
+    }
+
+    static mx::array apply_concat_mlx(const std::vector<mx::array>& ins, int axis) {
+        const int ax = (axis == 0 || axis == -2) ? -2 : -1;
+        return mx::concatenate(ins, ax);
+    }
+
+    static mx::array apply_repeat_mlx(const mx::array& x, const OpNode& node) {
+        const bool was2d = (x.ndim() == 2);
+        const int  rows  = x.shape(x.ndim() - 2);
+        const int  cols  = x.shape(-1);
+        const int  rep   = node.attr.repeats;
+        const int  rdim  = node.attr.reshape_dim;
+        const bool axis0 = (node.attr.axis == 0 || node.attr.axis == -2);
+
+        if ((rep <= 0 && rdim > 0) || (rep == 1 && rdim > 0 && rdim != cols)) {
+            return was2d ? mx::reshape(x, {-1, rdim}) : mx::reshape(x, {1, -1, rdim});
+        }
+        const int k = std::max(1, rep);
+        if (axis0) {
+            return was2d ? mx::tile(x, {k, 1}) : mx::tile(x, {1, k, 1});
+        }
+        if (rdim > 0 && k > 1 && (cols % rdim) == 0) {
+            const int nb = cols / rdim;
+            mx::array x4 = mx::reshape(x, {rows, nb, 1, rdim});
+            mx::array y4 = mx::broadcast_to(x4, {rows, nb, k, rdim});
+            return was2d ? mx::reshape(y4, {rows, cols * k}) : mx::reshape(y4, {1, rows, cols * k});
+        }
+        return was2d ? mx::tile(x, {1, k}) : mx::tile(x, {1, 1, k});
+    }
+
+    static mx::array apply_where_mlx(const mx::array& cond,
+                                     const mx::array* tv,
+                                     const mx::array* fv,
+                                     float            scalar) {
+        mx::Dtype dt = tv ? tv->dtype() : (fv ? fv->dtype() : cond.dtype());
+        mx::array a  = tv ? (tv->dtype() == dt ? *tv : mx::astype(*tv, dt)) : mx::array(scalar, dt);
+        mx::array b  = fv ? (fv->dtype() == dt ? *fv : mx::astype(*fv, dt)) : mx::array(scalar, dt);
+        return mx::where(mx::greater(cond, mx::array(0.0f, cond.dtype())), a, b);
+    }
+
+    static mx::array apply_conv2d_mlx(const mx::array& x,
+                                      const mx::array& w_raw,
+                                      const mx::array* bias,
+                                      const OpNode&    node) {
+        const bool was2d = (x.ndim() == 2);
+        const int  rows  = x.shape(x.ndim() - 2);
+        const int  C_in  = x.shape(-1);
+        int H_in = node.attr.in_h;
+        int W_in = node.attr.in_w;
+        if (H_in <= 0 && W_in <= 0) {
+            H_in = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(rows)))));
+            W_in = std::max(1, rows / H_in);
+        } else if (H_in <= 0) {
+            H_in = std::max(1, rows / W_in);
+        } else if (W_in <= 0) {
+            W_in = std::max(1, rows / H_in);
+        }
+        const int N      = std::max(1, rows / std::max(1, H_in * W_in));
+        const int groups = std::max(1, node.attr.groups);
+        const int cin_g  = std::max(1, C_in / groups);
+
+        mx::array w = (w_raw.dtype() == x.dtype()) ? w_raw : mx::astype(w_raw, x.dtype());
+        if (w.ndim() != 4) {
+            const int C_out = w.shape(0);
+            int KH = node.attr.kernel_h;
+            int KW = node.attr.kernel_w;
+            const int w_cin = (w.ndim() == 3) ? w.shape(2) : cin_g;
+            const int kk = (w.ndim() == 3) ? w.shape(1) : std::max(1, w.shape(1) / std::max(1, w_cin));
+            if (KH <= 0 && KW <= 0) {
+                KH = (node.attr.kernel_size > 0) ? node.attr.kernel_size
+                                                 : std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(kk)))));
+                KW = std::max(1, kk / KH);
+            } else if (KH <= 0) KH = std::max(1, kk / KW);
+            else if (KW <= 0) KW = std::max(1, kk / KH);
+            w = mx::reshape(w, {C_out, KH, KW, w_cin});
+        }
+        const int st  = std::max(1, node.attr.stride);
+        const int pad = std::max(0, node.attr.padding);
+        const int dil = std::max(1, node.attr.dilation);
+        mx::array x4  = mx::reshape(x, {N, H_in, W_in, C_in});
+        mx::array y4  = mx::conv2d(x4, w, {st, st}, {pad, pad}, {dil, dil}, groups);
+        if (bias) {
+            mx::array b = (bias->dtype() == y4.dtype()) ? *bias : mx::astype(*bias, y4.dtype());
+            y4 = mx::add(y4, b);
+        }
+        const int out_rows = y4.shape(0) * y4.shape(1) * y4.shape(2);
+        const int C_out    = y4.shape(3);
+        return was2d ? mx::reshape(y4, {out_rows, C_out}) : mx::reshape(y4, {1, out_rows, C_out});
+    }
+
+    static mx::array apply_group_norm_mlx(const mx::array& x,
+                                          const mx::array* w,
+                                          const mx::array* b,
+                                          const OpNode&    node) {
+        const bool was2d = (x.ndim() == 2);
+        const int  rows  = x.shape(x.ndim() - 2);
+        const int  C     = x.shape(-1);
+        const float eps  = (node.attr.eps > 0.0f) ? node.attr.eps : 1e-5f;
+        int G = (node.attr.groups > 0) ? node.attr.groups : 32;
+        if (G > C || (C % G) != 0) {
+            G = std::min(G, C);
+            while (G > 1 && (C % G) != 0) --G;
+        }
+        const int cpg = std::max(1, C / G);
+        int spatial = 1;
+        if (node.attr.in_h > 0 || node.attr.in_w > 0) {
+            const int H  = (node.attr.in_h > 0) ? node.attr.in_h : std::max(1, rows / node.attr.in_w);
+            const int W  = (node.attr.in_w > 0) ? node.attr.in_w : std::max(1, rows / node.attr.in_h);
+            const int sp = H * W;
+            if (sp > 0 && (rows % sp) == 0) spatial = sp;
+        }
+        const int N = std::max(1, rows / spatial);
+
+        mx::array xf   = mx::reshape(mx::astype(x, mx::float32), {N, spatial, G, cpg});
+        mx::array mean = mx::mean(xf, {1, 3}, true);
+        mx::array diff = mx::subtract(xf, mean);
+        mx::array var  = mx::mean(mx::multiply(diff, diff), {1, 3}, true);
+        mx::array yf   = mx::multiply(diff, mx::rsqrt(mx::add(var, mx::array(eps, mx::float32))));
+        mx::array y    = mx::astype(was2d ? mx::reshape(yf, {rows, C}) : mx::reshape(yf, {1, rows, C}), x.dtype());
+        if (w) y = mx::multiply(y, (w->dtype() == y.dtype()) ? *w : mx::astype(*w, y.dtype()));
+        if (b) y = mx::add(y,      (b->dtype() == y.dtype()) ? *b : mx::astype(*b, y.dtype()));
+        return y;
+    }
+
+    static mx::array apply_spatial_2d_mlx(const mx::array& x, const OpNode& node) {
+        const bool was2d = (x.ndim() == 2);
+        const int  rows  = x.shape(x.ndim() - 2);
+        const int  C     = x.shape(-1);
+        int H_in = node.attr.in_h;
+        int W_in = node.attr.in_w;
+        if (H_in <= 0 && W_in <= 0) {
+            H_in = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(rows)))));
+            W_in = std::max(1, rows / H_in);
+        } else if (H_in <= 0) {
+            H_in = std::max(1, rows / W_in);
+        } else if (W_in <= 0) {
+            W_in = std::max(1, rows / H_in);
+        }
+        const int N = std::max(1, rows / std::max(1, H_in * W_in));
+
+        if (node.attr.spatial_mode == 2) {
+            const int sf = std::max(1, node.attr.scale_factor);
+            mx::array x6 = mx::reshape(x, {N, H_in, 1, W_in, 1, C});
+            mx::array y6 = mx::broadcast_to(x6, {N, H_in, sf, W_in, sf, C});
+            const int out_rows = N * H_in * sf * W_in * sf;
+            return was2d ? mx::reshape(y6, {out_rows, C}) : mx::reshape(y6, {1, out_rows, C});
+        }
+
+        const int kh  = (node.attr.kernel_h > 0) ? node.attr.kernel_h : ((node.attr.kernel_size > 0) ? node.attr.kernel_size : 2);
+        const int kw  = (node.attr.kernel_w > 0) ? node.attr.kernel_w : ((node.attr.kernel_size > 0) ? node.attr.kernel_size : kh);
+        const int st  = std::max(1, node.attr.stride);
+        const int pad = std::max(0, node.attr.padding);
+        const int H_out = std::max(1, (H_in + 2 * pad - kh) / st + 1);
+        const int W_out = std::max(1, (W_in + 2 * pad - kw) / st + 1);
+        const bool is_max = (node.attr.spatial_mode == 1);
+
+        mx::array x4 = mx::reshape(x, {N, H_in, W_in, C});
+        mx::array mask4 = mx::ones({1, H_in, W_in, 1}, x.dtype());
+        if (pad > 0) {
+            const float pval = is_max ? -1e30f : 0.0f;
+            x4    = mx::pad(x4,    {{0, 0}, {pad, pad}, {pad, pad}, {0, 0}}, mx::array(pval, x.dtype()));
+            mask4 = mx::pad(mask4, {{0, 0}, {pad, pad}, {pad, pad}, {0, 0}}, mx::array(0.0f, x.dtype()));
+        }
+        std::optional<mx::array> acc;
+        std::optional<mx::array> cnt;
+        for (int dy = 0; dy < kh; ++dy) {
+            const int h_end = dy + H_out * st;
+            for (int dx = 0; dx < kw; ++dx) {
+                const int w_end = dx + W_out * st;
+                mx::array sl = mx::slice(x4, {0, dy, dx, 0}, {N, h_end, w_end, C}, {1, st, st, 1});
+                if (!acc.has_value()) {
+                    acc = sl;
+                } else {
+                    acc = is_max ? mx::maximum(*acc, sl) : mx::add(*acc, sl);
+                }
+                if (!is_max && pad > 0) {
+                    mx::array msl = mx::slice(mask4, {0, dy, dx, 0}, {1, h_end, w_end, 1}, {1, st, st, 1});
+                    cnt = cnt.has_value() ? mx::add(*cnt, msl) : msl;
+                }
+            }
+        }
+        mx::array y4 = *acc;
+        if (!is_max) {
+            if (pad > 0) {
+                y4 = mx::divide(y4, mx::maximum(*cnt, mx::array(1.0f, y4.dtype())));
+            } else {
+                y4 = mx::divide(y4, mx::array(static_cast<float>(kh * kw), y4.dtype()));
+            }
+        }
+        const int out_rows = N * H_out * W_out;
+        return was2d ? mx::reshape(y4, {out_rows, C}) : mx::reshape(y4, {1, out_rows, C});
+    }
+
     void op_ROPE_NEOX(const OpNode& node, ExecCtx& c) {
         const mx::array& in = c.slots.at(node.in0);
-        const int n_h       = in.shape(2) / c.head_dim;
-        mx::array x4        = mx::transpose(mx::reshape(in, {1, c.n_tokens, n_h, c.head_dim}), {0, 2, 1, 3});
-        c.slots.insert_or_assign(node.out, mx::fast::rope(x4, c.head_dim, node.attr.rope_interleaved, cfg_.get_float("rope_base", 1000000.0f), 1.0f, c.n_past));
+        const int hd = (node.attr.head_dim > 0) ? node.attr.head_dim : c.head_dim;
+        const int n_h = in.shape(-1) / std::max(1, hd);
+        const float rbase = (node.attr.rope_base > 0.0f) ? node.attr.rope_base : cfg_.get_float("rope_base", 10000.0f);
+        const mx::array* freqs = node.weight.empty() ? nullptr : try_lookup_dense(node.weight, c);
+        if (node.attr.rope_2d) {
+            c.slots.insert_or_assign(node.out, apply_rope_2d_mlx(in, node, hd, n_h, rbase, freqs));
+            return;
+        }
+        const bool was2d = (in.ndim() == 2);
+        const int  L     = in.shape(in.ndim() - 2);
+        const int  rope_dims = std::max(2, static_cast<int>(std::lround(static_cast<float>(hd) * node.attr.rope_rotary)));
+        mx::array x4 = mx::transpose(mx::reshape(in, {1, L, n_h, hd}), {0, 2, 1, 3});
+        mx::array y4 = freqs
+            ? mx::fast::rope(x4, rope_dims, node.attr.rope_interleaved, std::nullopt, 1.0f, c.n_past, *freqs)
+            : mx::fast::rope(x4, rope_dims, node.attr.rope_interleaved, rbase, 1.0f, c.n_past);
+        if (was2d) {
+            c.slots.insert_or_assign(node.out, mx::reshape(mx::transpose(y4, {0, 2, 1, 3}), {L, n_h * hd}));
+        } else {
+            c.slots.insert_or_assign(node.out, std::move(y4));
+        }
     }
 
     void op_CACHE_APPEND(const OpNode& node, ExecCtx& c) {
@@ -2212,13 +2620,20 @@ public:
         c.slots.insert_or_assign(node.out, mx::multiply(ca, mx::tanh(mx::divide(x, ca))));
     }
 
-    void op_EW_MUL(const OpNode& node, ExecCtx& c) {
-        c.slots.insert_or_assign(node.out, mx::multiply(c.slots.at(node.in0), c.slots.at(node.in1)));
+    void run_binary_op_mlx(const OpNode& node, ExecCtx& c) {
+        const mx::array& a = c.slots.at(node.in0);
+        const mx::array* b = !node.in1.empty()
+                                 ? &c.slots.at(node.in1)
+                                 : (!node.weight.empty() ? try_lookup_dense(node.weight, c) : nullptr);
+        if (!b) return;
+        c.slots.insert_or_assign(node.out, apply_binary_mlx(a, *b, node.op, node.attr.is_min));
     }
 
-    void op_EW_ADD(const OpNode& node, ExecCtx& c) {
-        c.slots.insert_or_assign(node.out, mx::add(c.slots.at(node.in0), c.slots.at(node.in1)));
-    }
+    void op_EW_MUL(const OpNode& node, ExecCtx& c)    { run_binary_op_mlx(node, c); }
+    void op_EW_ADD(const OpNode& node, ExecCtx& c)    { run_binary_op_mlx(node, c); }
+    void op_EW_SUB(const OpNode& node, ExecCtx& c)    { run_binary_op_mlx(node, c); }
+    void op_EW_DIV(const OpNode& node, ExecCtx& c)    { run_binary_op_mlx(node, c); }
+    void op_EW_MINMAX(const OpNode& node, ExecCtx& c) { run_binary_op_mlx(node, c); }
 
     void op_SCALE(const OpNode& node, ExecCtx& c) {
         const mx::array& x = c.slots.at(node.in0);
@@ -2338,6 +2753,52 @@ public:
     void op_QSA_ATTENTION(const OpNode&, ExecCtx&) {}
     void op_SPARSE_MOE(const OpNode&, ExecCtx&) {}
     void op_CASCADE_GQA_ATTENTION(const OpNode&, ExecCtx&) {}
+
+    void op_TANH(const OpNode& node, ExecCtx& c)       { c.slots.insert_or_assign(node.out, apply_pointwise_mlx(c.slots.at(node.in0), node, nullptr)); }
+    void op_EXP(const OpNode& node, ExecCtx& c)        { c.slots.insert_or_assign(node.out, apply_pointwise_mlx(c.slots.at(node.in0), node, nullptr)); }
+    void op_LOG(const OpNode& node, ExecCtx& c)        { c.slots.insert_or_assign(node.out, apply_pointwise_mlx(c.slots.at(node.in0), node, nullptr)); }
+    void op_SQRT(const OpNode& node, ExecCtx& c)       { c.slots.insert_or_assign(node.out, apply_pointwise_mlx(c.slots.at(node.in0), node, nullptr)); }
+    void op_RSQRT(const OpNode& node, ExecCtx& c)      { c.slots.insert_or_assign(node.out, apply_pointwise_mlx(c.slots.at(node.in0), node, nullptr)); }
+    void op_SQR(const OpNode& node, ExecCtx& c)        { c.slots.insert_or_assign(node.out, apply_pointwise_mlx(c.slots.at(node.in0), node, nullptr)); }
+    void op_ABS(const OpNode& node, ExecCtx& c)        { c.slots.insert_or_assign(node.out, apply_pointwise_mlx(c.slots.at(node.in0), node, nullptr)); }
+    void op_NEG(const OpNode& node, ExecCtx& c)        { c.slots.insert_or_assign(node.out, apply_pointwise_mlx(c.slots.at(node.in0), node, nullptr)); }
+    void op_COS(const OpNode& node, ExecCtx& c)        { c.slots.insert_or_assign(node.out, apply_pointwise_mlx(c.slots.at(node.in0), node, nullptr)); }
+    void op_SIN(const OpNode& node, ExecCtx& c)        { c.slots.insert_or_assign(node.out, apply_pointwise_mlx(c.slots.at(node.in0), node, nullptr)); }
+    void op_CLAMP(const OpNode& node, ExecCtx& c)      { c.slots.insert_or_assign(node.out, apply_pointwise_mlx(c.slots.at(node.in0), node, nullptr)); }
+    void op_SOFTPLUS(const OpNode& node, ExecCtx& c)   { c.slots.insert_or_assign(node.out, apply_pointwise_mlx(c.slots.at(node.in0), node, nullptr)); }
+    void op_ADD_SCALAR(const OpNode& node, ExecCtx& c) { c.slots.insert_or_assign(node.out, apply_pointwise_mlx(c.slots.at(node.in0), node, nullptr)); }
+    void op_REDUCE_MEAN(const OpNode& node, ExecCtx& c){ c.slots.insert_or_assign(node.out, apply_reduce_mlx(c.slots.at(node.in0), node.op, node.attr.axis)); }
+    void op_REDUCE_SUM(const OpNode& node, ExecCtx& c) { c.slots.insert_or_assign(node.out, apply_reduce_mlx(c.slots.at(node.in0), node.op, node.attr.axis)); }
+    void op_REDUCE_MAX(const OpNode& node, ExecCtx& c) { c.slots.insert_or_assign(node.out, apply_reduce_mlx(c.slots.at(node.in0), node.op, node.attr.axis)); }
+    void op_SOFTMAX(const OpNode& node, ExecCtx& c)    { c.slots.insert_or_assign(node.out, apply_softmax_mlx(c.slots.at(node.in0), node.attr.axis)); }
+    void op_MATMUL(const OpNode& node, ExecCtx& c)     { c.slots.insert_or_assign(node.out, apply_matmul_mlx(c.slots.at(node.in0), c.slots.at(node.in1), node.attr.transpose_b)); }
+    void op_CONCAT(const OpNode& node, ExecCtx& c) {
+        std::vector<mx::array> ins;
+        ins.push_back(c.slots.at(node.in0));
+        if (!node.in1.empty()) ins.push_back(c.slots.at(node.in1));
+        if (!node.in2.empty()) ins.push_back(c.slots.at(node.in2));
+        c.slots.insert_or_assign(node.out, apply_concat_mlx(ins, node.attr.axis));
+    }
+    void op_REPEAT(const OpNode& node, ExecCtx& c) {
+        c.slots.insert_or_assign(node.out, apply_repeat_mlx(c.slots.at(node.in0), node));
+    }
+    void op_WHERE(const OpNode& node, ExecCtx& c) {
+        const mx::array* tv = node.in1.empty() ? nullptr : &c.slots.at(node.in1);
+        const mx::array* fv = node.in2.empty() ? nullptr : &c.slots.at(node.in2);
+        c.slots.insert_or_assign(node.out, apply_where_mlx(c.slots.at(node.in0), tv, fv, node.attr.scalar));
+    }
+    void op_CONV2D(const OpNode& node, ExecCtx& c) {
+        const mx::array* b = node.bias.empty() ? nullptr : try_lookup_dense(node.bias, c);
+        c.slots.insert_or_assign(node.out, apply_conv2d_mlx(c.slots.at(node.in0), lookup_dense(node.weight, c), b, node));
+    }
+    void op_GROUP_NORM(const OpNode& node, ExecCtx& c) {
+        const mx::array* w = node.weight.empty() ? nullptr : try_lookup_dense(node.weight, c);
+        const mx::array* b = node.bias.empty() ? nullptr : try_lookup_dense(node.bias, c);
+        c.slots.insert_or_assign(node.out, apply_group_norm_mlx(c.slots.at(node.in0), w, b, node));
+    }
+    void op_SPATIAL_2D(const OpNode& node, ExecCtx& c) {
+        c.slots.insert_or_assign(node.out, apply_spatial_2d_mlx(c.slots.at(node.in0), node));
+    }
 
 private:
     int resolve_head_dim() const noexcept {
@@ -4796,10 +5257,39 @@ private:
             return idx;
         };
 
+        // Pre-index FusedElemChain spans from compiled.exec_plan so LLM execution fuses them lazily too
+        std::unordered_map<size_t, size_t> elem_chain_end;
+        for (const auto& es : compiled.exec_plan) {
+            if (es.kind == FusedStepKind::FusedElemChain && es.op_end - es.op_begin >= 2) {
+                elem_chain_end[static_cast<size_t>(es.op_begin)] = static_cast<size_t>(es.op_end);
+            }
+        }
+
         for (size_t i = 0; i < ops.size(); ) {
             if (compiled.prefill_last_token_slice_op >= 0 &&
                 static_cast<int>(i) == compiled.prefill_last_token_slice_op) {
                 plan_slice_step_idx_ = static_cast<int>(plan_.size());
+            }
+
+            if (auto ecit = elem_chain_end.find(i); ecit != elem_chain_end.end()) {
+                const size_t end_i = ecit->second;
+                FusedElemChainPlan cp;
+                cp.op_begin = static_cast<int>(i);
+                cp.op_end   = static_cast<int>(end_i);
+                cp.in_slot  = get_slot_id(ops[i].in0);
+                cp.out_slot = get_slot_id(ops[end_i - 1].out);
+                cp.weights.reserve(end_i - i);
+                for (size_t k = i; k < end_i; ++k) {
+                    cp.weights.push_back(ops[k].weight.empty() ? nullptr : try_lookup_dense_raw(ops[k].weight));
+                }
+                CompiledStep st;
+                st.kind        = StepKind::FusedElemChain;
+                st.orig_op_idx = i;
+                st.fused_idx   = elem_chain_plans_.size();
+                elem_chain_plans_.push_back(std::move(cp));
+                plan_.push_back(st);
+                i = end_i;
+                continue;
             }
 
             // 1. 尝试融合共享输入的连续量化 Linear（如 Qwen2 Q/K/V 与 Gate/Up）
@@ -6187,6 +6677,17 @@ private:
                 continue;
             }
 
+            if (st.kind == StepKind::FusedElemChain) {
+                const auto& cp = elem_chain_plans_[st.fused_idx];
+                mx::array v = *slots[static_cast<size_t>(cp.in_slot)];
+                for (int oi = cp.op_begin; oi < cp.op_end; ++oi) {
+                    const mx::array* w = cp.weights[static_cast<size_t>(oi - cp.op_begin)];
+                    v = apply_pointwise_mlx(v, compiled.ir.ops[static_cast<size_t>(oi)], w);
+                }
+                slots[static_cast<size_t>(cp.out_slot)] = std::move(v);
+                continue;
+            }
+
             const OpNode&      orig = compiled.ir.ops[st.orig_op_idx];
             const OpShapeInfo& sh   = compiled.op_shapes[st.orig_op_idx];
 
@@ -6239,8 +6740,12 @@ private:
                 case OpType::ROPE_NEOX: {
                     const mx::array& in = *slots[static_cast<size_t>(st.in0)];
                     const int hd = (sh.head_dim > 0) ? sh.head_dim : head_dim;
-                    const int n_h = (sh.n_head > 0) ? sh.n_head : (in.shape(2) / std::max(1, hd));
+                    const int n_h = (sh.n_head > 0) ? sh.n_head : (in.shape(-1) / std::max(1, hd));
                     const float rbase = (sh.rope_base > 0.0f) ? sh.rope_base : cfg_.get_float("rope_base", 10000.0f);
+                    if (orig.attr.rope_2d) {
+                        slots[static_cast<size_t>(st.out)] = apply_rope_2d_mlx(in, orig, hd, n_h, rbase, st.dw);
+                        break;
+                    }
                     const int rope_dims = std::max(2, static_cast<int>(std::lround(static_cast<float>(hd) * orig.attr.rope_rotary)));
                     mx::array x4 = mx::transpose(mx::reshape(in, {1, n_tokens, n_h, hd}), {0, 2, 1, 3});
                     const bool traditional = orig.attr.rope_interleaved;
@@ -6351,14 +6856,77 @@ private:
                     slots[static_cast<size_t>(st.out)] = mx::multiply(ca, mx::tanh(mx::divide(x, ca)));
                     break;
                 }
-                case OpType::EW_MUL: {
-                    slots[static_cast<size_t>(st.out)] =
-                        mx::multiply(*slots[static_cast<size_t>(st.in0)], *slots[static_cast<size_t>(st.in1)]);
+                case OpType::EW_MUL:
+                case OpType::EW_ADD:
+                case OpType::EW_SUB:
+                case OpType::EW_DIV:
+                case OpType::EW_MINMAX: {
+                    const mx::array& a = *slots[static_cast<size_t>(st.in0)];
+                    const mx::array* b = (st.in1 >= 0) ? &(*slots[static_cast<size_t>(st.in1)]) : st.dw;
+                    if (b) {
+                        slots[static_cast<size_t>(st.out)] = apply_binary_mlx(a, *b, st.op, orig.attr.is_min);
+                    }
                     break;
                 }
-                case OpType::EW_ADD: {
-                    slots[static_cast<size_t>(st.out)] =
-                        mx::add(*slots[static_cast<size_t>(st.in0)], *slots[static_cast<size_t>(st.in1)]);
+                case OpType::TANH:
+                case OpType::EXP:
+                case OpType::LOG:
+                case OpType::SQRT:
+                case OpType::RSQRT:
+                case OpType::SQR:
+                case OpType::ABS:
+                case OpType::NEG:
+                case OpType::COS:
+                case OpType::SIN:
+                case OpType::CLAMP:
+                case OpType::SOFTPLUS:
+                case OpType::ADD_SCALAR: {
+                    slots[static_cast<size_t>(st.out)] = apply_pointwise_mlx(*slots[static_cast<size_t>(st.in0)], orig, st.dw);
+                    break;
+                }
+                case OpType::REDUCE_MEAN:
+                case OpType::REDUCE_SUM:
+                case OpType::REDUCE_MAX: {
+                    slots[static_cast<size_t>(st.out)] = apply_reduce_mlx(*slots[static_cast<size_t>(st.in0)], st.op, orig.attr.axis);
+                    break;
+                }
+                case OpType::SOFTMAX: {
+                    slots[static_cast<size_t>(st.out)] = apply_softmax_mlx(*slots[static_cast<size_t>(st.in0)], orig.attr.axis);
+                    break;
+                }
+                case OpType::MATMUL: {
+                    slots[static_cast<size_t>(st.out)] = apply_matmul_mlx(
+                        *slots[static_cast<size_t>(st.in0)], *slots[static_cast<size_t>(st.in1)], orig.attr.transpose_b);
+                    break;
+                }
+                case OpType::CONCAT: {
+                    std::vector<mx::array> ins;
+                    ins.push_back(*slots[static_cast<size_t>(st.in0)]);
+                    if (st.in1 >= 0) ins.push_back(*slots[static_cast<size_t>(st.in1)]);
+                    if (st.in2 >= 0) ins.push_back(*slots[static_cast<size_t>(st.in2)]);
+                    slots[static_cast<size_t>(st.out)] = apply_concat_mlx(ins, orig.attr.axis);
+                    break;
+                }
+                case OpType::REPEAT: {
+                    slots[static_cast<size_t>(st.out)] = apply_repeat_mlx(*slots[static_cast<size_t>(st.in0)], orig);
+                    break;
+                }
+                case OpType::WHERE: {
+                    const mx::array* tv = (st.in1 >= 0) ? &(*slots[static_cast<size_t>(st.in1)]) : nullptr;
+                    const mx::array* fv = (st.in2 >= 0) ? &(*slots[static_cast<size_t>(st.in2)]) : nullptr;
+                    slots[static_cast<size_t>(st.out)] = apply_where_mlx(*slots[static_cast<size_t>(st.in0)], tv, fv, orig.attr.scalar);
+                    break;
+                }
+                case OpType::CONV2D: {
+                    slots[static_cast<size_t>(st.out)] = apply_conv2d_mlx(*slots[static_cast<size_t>(st.in0)], *st.dw, st.dbias, orig);
+                    break;
+                }
+                case OpType::GROUP_NORM: {
+                    slots[static_cast<size_t>(st.out)] = apply_group_norm_mlx(*slots[static_cast<size_t>(st.in0)], st.dw, st.dbias, orig);
+                    break;
+                }
+                case OpType::SPATIAL_2D: {
+                    slots[static_cast<size_t>(st.out)] = apply_spatial_2d_mlx(*slots[static_cast<size_t>(st.in0)], orig);
                     break;
                 }
                 case OpType::SCALE: {
@@ -7012,10 +7580,31 @@ private:
                                 const std::unordered_map<std::string, mx::array>* param_override) {
         ExecCtx ectx;
         ectx.n_tokens       = x.shape(0);
+        ectx.head_dim       = resolve_head_dim();
         ectx.param_override = param_override;
         ectx.slots.emplace("inputs", x);
-        for (const auto& node : compiled.ir.ops) {
-            dispatch_op(*this, node, ectx);
+        if (!compiled.exec_plan.empty() && !param_override) {
+            for (const auto& step : compiled.exec_plan) {
+                if (step.kind == FusedStepKind::FusedElemChain) {
+                    const auto& first = compiled.ir.ops[static_cast<size_t>(step.op_begin)];
+                    const auto& last  = compiled.ir.ops[static_cast<size_t>(step.op_end - 1)];
+                    mx::array v = ectx.slots.at(first.in0);
+                    for (int oi = step.op_begin; oi < step.op_end; ++oi) {
+                        const auto& nd = compiled.ir.ops[static_cast<size_t>(oi)];
+                        const mx::array* w = nd.weight.empty() ? nullptr : try_lookup_dense(nd.weight, ectx);
+                        v = apply_pointwise_mlx(v, nd, w);
+                    }
+                    ectx.slots.insert_or_assign(last.out, std::move(v));
+                    continue;
+                }
+                for (int oi = step.op_begin; oi < step.op_end; ++oi) {
+                    dispatch_op(*this, compiled.ir.ops[static_cast<size_t>(oi)], ectx);
+                }
+            }
+        } else {
+            for (const auto& node : compiled.ir.ops) {
+                dispatch_op(*this, node, ectx);
+            }
         }
         return ectx.slots.at("logits");
     }
@@ -7023,6 +7612,7 @@ private:
     void clear_plans() {
         plan_.clear();
         fused_linears_.clear();
+        elem_chain_plans_.clear();
         hc_plans_.clear();
         ple_plans_.clear();
         gdn_plans_.clear();
@@ -7075,6 +7665,7 @@ private:
     // 扁平化热路径执行计划
     std::vector<CompiledStep>                          plan_;
     std::vector<FusedLinear>                           fused_linears_;
+    std::vector<FusedElemChainPlan>                    elem_chain_plans_;
     std::vector<HcPreMixPlan>                          hc_plans_;
     std::vector<PlePlan>                               ple_plans_;
     std::vector<GatedDeltaPlan>                        gdn_plans_;

@@ -1,6 +1,8 @@
 #include "llmoo/ir/pass.hpp"
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cmath>
+#include <sstream>
 #include <unordered_set>
 
 namespace llmoo {
@@ -57,12 +59,9 @@ bool slot_read_after(const std::vector<OpNode>& ops, int after_idx, const std::s
 }
 
 // ============================================================================
-// Pass 1: Canonicalization, Identity DCE, & Target Capability Lowering
+// Pass 1a: Identity SCALE(1.0) DCE
 // ============================================================================
-bool pass_canonicalize_and_lower(std::vector<OpNode>&      ops,
-                                 const TargetCapabilities& caps,
-                                 std::string&              out_err) {
-    // 1a. Eliminate identity SCALE(1.0) without weight (unless producing "logits")
+void pass_eliminate_identity_scale(std::vector<OpNode>& ops) {
     std::vector<OpNode> cleaned;
     cleaned.reserve(ops.size());
     std::unordered_map<std::string, std::string> alias;
@@ -88,7 +87,6 @@ bool pass_canonicalize_and_lower(std::vector<OpNode>&      ops,
             std::fabs(node.attr.scale - 1.0f) < 1e-7f &&
             !node.in0.empty() && !node.out.empty() && node.out != "logits" &&
             !writes_slot(node, node.in0)) {
-            // Only alias if node.in0 is not overwritten before node.out's last use
             bool safe = true;
             for (size_t j = i + 1; j < ops.size(); ++j) {
                 if (writes_slot(ops[j], node.in0) && slot_read_after(ops, static_cast<int>(j) - 1, node.out)) {
@@ -101,16 +99,565 @@ bool pass_canonicalize_and_lower(std::vector<OpNode>&      ops,
                 continue;
             }
         }
-        // Any redefinition invalidates prior alias for node.out
         alias.erase(node.out);
         cleaned.push_back(std::move(node));
     }
     ops = std::move(cleaned);
+}
+
+// ============================================================================
+// Pass 1.5: Algebraic Custom-Block Subgraph Folding (Def-Use DAG Matcher)
+// Folds variable-name & operand-order agnostic custom primitive subgraphs into
+// native fused OpTypes (LayerNorm, RMSNorm, L2Norm, SwiGLU, GeGLU, SiLU).
+// ============================================================================
+void pass_fold_custom_blocks(std::vector<OpNode>&      ops,
+                             std::vector<std::string>& folded_log) {
+    bool changed = true;
+    int  iter    = 0;
+    while (changed && iter++ < 32) {
+        changed = false;
+        const int n = static_cast<int>(ops.size());
+
+        auto find_def = [&](int before_idx, const std::string& slot) -> int {
+            if (slot.empty()) return -1;
+            for (int j = before_idx - 1; j >= 0; --j) {
+                if (writes_slot(ops[static_cast<size_t>(j)], slot)) return j;
+            }
+            return -1;
+        };
+
+        auto is_axis_last = [](int axis) -> bool {
+            return axis == -1 || axis == 1;
+        };
+
+        auto only_read_within = [&](int def_idx, const std::unordered_set<int>& S) -> bool {
+            const std::string& s = ops[static_cast<size_t>(def_idx)].out;
+            if (s.empty() || s == "logits") return false;
+            for (int j = def_idx + 1; j < n; ++j) {
+                const auto& op = ops[static_cast<size_t>(j)];
+                if (reads_slot(op, s) && !S.count(j)) return false;
+                if (op.op != OpType::RESIDUAL_ADD && op.op != OpType::HC_INJECT && writes_slot(op, s)) {
+                    break;
+                }
+            }
+            return true;
+        };
+
+        auto validate_fold = [&](int root,
+                                 const std::vector<int>& intermediates,
+                                 const std::vector<std::string>& external_inputs) -> bool {
+            std::unordered_set<int> S;
+            S.insert(root);
+            int min_idx = root;
+            const int layer = ops[static_cast<size_t>(root)].layer_idx;
+            for (int d : intermediates) {
+                if (d < 0 || d >= root) return false;
+                if (ops[static_cast<size_t>(d)].layer_idx != layer) return false;
+                if (S.count(d)) return false;
+                S.insert(d);
+                min_idx = std::min(min_idx, d);
+            }
+            for (int d : intermediates) {
+                if (!only_read_within(d, S)) return false;
+            }
+            for (const auto& inp : external_inputs) {
+                if (inp.empty()) continue;
+                for (int k = min_idx; k < root; ++k) {
+                    if (writes_slot(ops[static_cast<size_t>(k)], inp)) return false;
+                }
+            }
+            return true;
+        };
+
+        auto match_sqr = [&](int d, std::string& out_x, int& out_x_def) -> bool {
+            if (d < 0) return false;
+            const auto& op = ops[static_cast<size_t>(d)];
+            if (op.op == OpType::SQR && !op.in0.empty()) {
+                out_x     = op.in0;
+                out_x_def = find_def(d, out_x);
+                return true;
+            }
+            if (op.op == OpType::EW_MUL && !op.in0.empty() && !op.in1.empty()) {
+                const int d0 = find_def(d, op.in0);
+                const int d1 = find_def(d, op.in1);
+                if (op.in0 == op.in1 || (d0 >= 0 && d0 == d1)) {
+                    out_x     = op.in0;
+                    out_x_def = d0;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        auto match_inv_stat = [&](int inv_idx,
+                                  OpType reduce_op,
+                                  bool expect_sqrt,
+                                  std::string& out_x,
+                                  int& out_x_def,
+                                  float& out_eps,
+                                  std::vector<int>& ids) -> bool {
+            if (inv_idx < 0) return false;
+            const auto& inv_n = ops[static_cast<size_t>(inv_idx)];
+            if (inv_n.op != (expect_sqrt ? OpType::SQRT : OpType::RSQRT)) return false;
+            const int d_add = find_def(inv_idx, inv_n.in0);
+            if (d_add < 0 || ops[static_cast<size_t>(d_add)].op != OpType::ADD_SCALAR) return false;
+            const float eps = ops[static_cast<size_t>(d_add)].attr.scalar;
+            const int d_red = find_def(d_add, ops[static_cast<size_t>(d_add)].in0);
+            if (d_red < 0) return false;
+            const auto& red_n = ops[static_cast<size_t>(d_red)];
+            if (red_n.op != reduce_op || !is_axis_last(red_n.attr.axis)) return false;
+            const int d_sq = find_def(d_red, red_n.in0);
+            if (!match_sqr(d_sq, out_x, out_x_def)) return false;
+            out_eps = eps;
+            ids.push_back(inv_idx);
+            ids.push_back(d_add);
+            ids.push_back(d_red);
+            ids.push_back(d_sq);
+            return true;
+        };
+
+        // Match centered x - mean(x)
+        auto match_centered = [&](int d_sub,
+                                  std::string& out_x,
+                                  int& out_x_def,
+                                  int& out_d_mu) -> bool {
+            if (d_sub < 0) return false;
+            const auto& sub_n = ops[static_cast<size_t>(d_sub)];
+            if (sub_n.op != OpType::EW_SUB || sub_n.in0.empty() || sub_n.in1.empty()) return false;
+            const int d_mu = find_def(d_sub, sub_n.in1);
+            if (d_mu < 0) return false;
+            const auto& mu_n = ops[static_cast<size_t>(d_mu)];
+            if (mu_n.op != OpType::REDUCE_MEAN || !is_axis_last(mu_n.attr.axis)) return false;
+            if (mu_n.in0 != sub_n.in0) return false;
+            const int dx_sub = find_def(d_sub, sub_n.in0);
+            const int dx_mu  = find_def(d_mu,  mu_n.in0);
+            if (dx_sub != dx_mu) return false;
+            out_x     = sub_n.in0;
+            out_x_def = dx_sub;
+            out_d_mu  = d_mu;
+            return true;
+        };
+
+        // Match normalized core `c * inv` (either order) or `c / sd` for LayerNorm
+        auto match_ln_norm = [&](int norm_idx,
+                                 std::string& out_x,
+                                 float& out_eps,
+                                 std::string& out_w,
+                                 std::vector<int>& ids) -> bool {
+            if (norm_idx < 0) return false;
+            const auto& nn = ops[static_cast<size_t>(norm_idx)];
+            // Case 1: EW_DIV(c, SQRT(ADD_SCALAR(REDUCE_MEAN(SQR(c)), eps)))
+            if (nn.op == OpType::EW_DIV && !nn.in0.empty() && !nn.in1.empty()) {
+                const int d_sub = find_def(norm_idx, nn.in0);
+                const int d_sd  = find_def(norm_idx, nn.in1);
+                std::string c_slot;
+                int c_def = -1;
+                float eps = 0.0f;
+                std::vector<int> inv_ids;
+                if (d_sub >= 0 && match_inv_stat(d_sd, OpType::REDUCE_MEAN, true, c_slot, c_def, eps, inv_ids) &&
+                    c_slot == nn.in0 && c_def == d_sub) {
+                    std::string x_slot;
+                    int x_def = -1, d_mu = -1;
+                    if (match_centered(d_sub, x_slot, x_def, d_mu)) {
+                        out_x   = x_slot;
+                        out_eps = eps;
+                        ids.insert(ids.end(), inv_ids.begin(), inv_ids.end());
+                        ids.push_back(d_sub);
+                        ids.push_back(d_mu);
+                        return true;
+                    }
+                }
+            }
+            // Case 2: EW_MUL(a, b) where one is c and the other is inv OR (inv * w)
+            if (nn.op == OpType::EW_MUL && !nn.in0.empty() && !nn.in1.empty()) {
+                for (int swap_ab = 0; swap_ab < 2; ++swap_ab) {
+                    const std::string& ca = swap_ab ? nn.in1 : nn.in0;
+                    const std::string& ib = swap_ab ? nn.in0 : nn.in1;
+                    const int d_sub = find_def(norm_idx, ca);
+                    const int d_ib  = find_def(norm_idx, ib);
+                    if (d_sub < 0 || d_ib < 0) continue;
+
+                    std::string x_slot;
+                    int x_def = -1, d_mu = -1;
+                    if (!match_centered(d_sub, x_slot, x_def, d_mu)) continue;
+
+                    // Direct c * inv
+                    std::string c_slot;
+                    int c_def = -1;
+                    float eps = 0.0f;
+                    std::vector<int> inv_ids;
+                    if (match_inv_stat(d_ib, OpType::REDUCE_MEAN, false, c_slot, c_def, eps, inv_ids) &&
+                        c_slot == ca && c_def == d_sub) {
+                        out_x   = x_slot;
+                        out_eps = eps;
+                        ids.insert(ids.end(), inv_ids.begin(), inv_ids.end());
+                        ids.push_back(d_sub);
+                        ids.push_back(d_mu);
+                        return true;
+                    }
+                    // Commuted c * (inv * w)
+                    if (out_w.empty()) {
+                        const auto& ib_n = ops[static_cast<size_t>(d_ib)];
+                        if (ib_n.op == OpType::EW_MUL && ib_n.in1.empty() && !ib_n.weight.empty()) {
+                            const int d_inv = find_def(d_ib, ib_n.in0);
+                            inv_ids.clear();
+                            if (match_inv_stat(d_inv, OpType::REDUCE_MEAN, false, c_slot, c_def, eps, inv_ids) &&
+                                c_slot == ca && c_def == d_sub) {
+                                out_x   = x_slot;
+                                out_eps = eps;
+                                out_w   = ib_n.weight;
+                                ids.push_back(d_ib);
+                                ids.insert(ids.end(), inv_ids.begin(), inv_ids.end());
+                                ids.push_back(d_sub);
+                                ids.push_back(d_mu);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+
+        // Match RMSNorm core `x * inv` (either order) or `x / sd` or commuted `x * (inv * w)`
+        auto match_rms_core = [&](int norm_idx,
+                                  OpType reduce_op,
+                                  std::string& out_x,
+                                  float& out_eps,
+                                  std::string& out_w,
+                                  std::vector<int>& ids) -> bool {
+            if (norm_idx < 0) return false;
+            const auto& nn = ops[static_cast<size_t>(norm_idx)];
+            if (nn.op == OpType::EW_DIV && !nn.in0.empty() && !nn.in1.empty()) {
+                const int d_sd = find_def(norm_idx, nn.in1);
+                std::string x_slot;
+                int x_def = -1;
+                float eps = 0.0f;
+                std::vector<int> inv_ids;
+                if (match_inv_stat(d_sd, reduce_op, true, x_slot, x_def, eps, inv_ids) &&
+                    x_slot == nn.in0 && find_def(norm_idx, nn.in0) == x_def) {
+                    out_x   = x_slot;
+                    out_eps = eps;
+                    ids.insert(ids.end(), inv_ids.begin(), inv_ids.end());
+                    return true;
+                }
+            }
+            if (nn.op == OpType::EW_MUL && !nn.in0.empty() && !nn.in1.empty()) {
+                for (int swap_ab = 0; swap_ab < 2; ++swap_ab) {
+                    const std::string& xa = swap_ab ? nn.in1 : nn.in0;
+                    const std::string& ib = swap_ab ? nn.in0 : nn.in1;
+                    const int d_xa = find_def(norm_idx, xa);
+                    const int d_ib = find_def(norm_idx, ib);
+                    if (d_ib < 0) continue;
+
+                    std::string x_slot;
+                    int x_def = -1;
+                    float eps = 0.0f;
+                    std::vector<int> inv_ids;
+                    if (match_inv_stat(d_ib, reduce_op, false, x_slot, x_def, eps, inv_ids) &&
+                        x_slot == xa && d_xa == x_def) {
+                        out_x   = x_slot;
+                        out_eps = eps;
+                        ids.insert(ids.end(), inv_ids.begin(), inv_ids.end());
+                        return true;
+                    }
+                    // Commuted x * (inv * w) for RMSNorm
+                    if (reduce_op == OpType::REDUCE_MEAN && out_w.empty()) {
+                        const auto& ib_n = ops[static_cast<size_t>(d_ib)];
+                        if (ib_n.op == OpType::EW_MUL && ib_n.in1.empty() && !ib_n.weight.empty()) {
+                            const int d_inv = find_def(d_ib, ib_n.in0);
+                            inv_ids.clear();
+                            if (match_inv_stat(d_inv, OpType::REDUCE_MEAN, false, x_slot, x_def, eps, inv_ids) &&
+                                x_slot == xa && d_xa == x_def) {
+                                out_x   = x_slot;
+                                out_eps = eps;
+                                out_w   = ib_n.weight;
+                                ids.push_back(d_ib);
+                                ids.insert(ids.end(), inv_ids.begin(), inv_ids.end());
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+
+        auto commit_fold = [&](int root,
+                               const std::vector<int>& intermediates,
+                               OpNode replacement,
+                               const std::string& desc) {
+            std::unordered_set<int> dead(intermediates.begin(), intermediates.end());
+            ops[static_cast<size_t>(root)] = std::move(replacement);
+            std::vector<OpNode> next_ops;
+            next_ops.reserve(ops.size() - dead.size());
+            for (int k = 0; k < n; ++k) {
+                if (!dead.count(k)) next_ops.push_back(std::move(ops[static_cast<size_t>(k)]));
+            }
+            ops = std::move(next_ops);
+            folded_log.push_back(desc);
+            changed = true;
+        };
+
+        // Scan backwards from outermost consumers to inner producers so maximal
+        // enclosing blocks (e.g., LayerNorm+w+b, RMSNorm+w, SwiGLU) fold first!
+        for (int root = n - 1; root >= 0 && !changed; --root) {
+            const OpNode& rn = ops[static_cast<size_t>(root)];
+
+            // ----------------------------------------------------------------
+            // Pattern (b): LayerNorm (with optional weight & bias)
+            // ----------------------------------------------------------------
+            {
+                std::string ln_x, ln_w, ln_b;
+                float ln_eps = 0.0f;
+                std::vector<int> inter;
+                bool matched_ln = false;
+
+                int cur = root;
+                if (rn.op == OpType::EW_ADD && rn.in1.empty() && !rn.weight.empty()) {
+                    ln_b = rn.weight;
+                    cur  = find_def(root, rn.in0);
+                    if (cur >= 0) inter.push_back(cur);
+                }
+                if (cur >= 0) {
+                    const OpNode& cn = ops[static_cast<size_t>(cur)];
+                    if (cn.op == OpType::EW_MUL && cn.in1.empty() && !cn.weight.empty()) {
+                        ln_w = cn.weight;
+                        int core = find_def(cur, cn.in0);
+                        if (core >= 0) {
+                            std::vector<int> tmp_inter = inter;
+                            tmp_inter.push_back(core);
+                            if (match_ln_norm(core, ln_x, ln_eps, ln_w, tmp_inter) &&
+                                validate_fold(root, tmp_inter, {ln_x})) {
+                                inter = std::move(tmp_inter);
+                                matched_ln = true;
+                            }
+                        }
+                    }
+                    if (!matched_ln) {
+                        std::string tmp_w;
+                        std::vector<int> tmp_inter = inter;
+                        if (match_ln_norm(cur, ln_x, ln_eps, tmp_w, tmp_inter) &&
+                            validate_fold(root, tmp_inter, {ln_x})) {
+                            ln_w  = tmp_w;
+                            inter = std::move(tmp_inter);
+                            matched_ln = true;
+                        }
+                    }
+                }
+                if (matched_ln) {
+                    OpNode rep;
+                    rep.op        = OpType::LAYER_NORM;
+                    rep.layer_idx = rn.layer_idx;
+                    rep.in0       = ln_x;
+                    rep.out       = rn.out;
+                    rep.weight    = ln_w;
+                    rep.bias      = ln_b;
+                    rep.attr.eps  = ln_eps;
+                    const int folded_cnt = static_cast<int>(inter.size()) + 1;
+                    commit_fold(root, inter, std::move(rep),
+                                "LayerNorm(" + std::to_string(folded_cnt) + " ops -> 1 LAYER_NORM)");
+                    break;
+                }
+            }
+
+            // ----------------------------------------------------------------
+            // Pattern (a): RMSNorm (weighted, commuted, or scaleless)
+            // ----------------------------------------------------------------
+            {
+                std::string rms_x, rms_w;
+                float rms_eps = 0.0f;
+                std::vector<int> inter;
+                bool matched_rms = false;
+
+                if (rn.op == OpType::EW_MUL && rn.in1.empty() && !rn.weight.empty()) {
+                    rms_w = rn.weight;
+                    const int core = find_def(root, rn.in0);
+                    if (core >= 0) {
+                        inter.push_back(core);
+                        if (match_rms_core(core, OpType::REDUCE_MEAN, rms_x, rms_eps, rms_w, inter) &&
+                            validate_fold(root, inter, {rms_x})) {
+                            matched_rms = true;
+                        }
+                    }
+                }
+                if (!matched_rms && (rn.op == OpType::EW_MUL || rn.op == OpType::EW_DIV) && !rn.in1.empty()) {
+                    inter.clear();
+                    rms_w.clear();
+                    if (match_rms_core(root, OpType::REDUCE_MEAN, rms_x, rms_eps, rms_w, inter) &&
+                        validate_fold(root, inter, {rms_x})) {
+                        matched_rms = true;
+                    }
+                }
+                if (matched_rms) {
+                    OpNode rep;
+                    rep.op        = OpType::RMS_NORM;
+                    rep.layer_idx = rn.layer_idx;
+                    rep.in0       = rms_x;
+                    rep.out       = rn.out;
+                    rep.weight    = rms_w;
+                    rep.attr.eps  = rms_eps;
+                    const int folded_cnt = static_cast<int>(inter.size()) + 1;
+                    commit_fold(root, inter, std::move(rep),
+                                "RMSNorm(" + std::to_string(folded_cnt) + " ops -> 1 RMS_NORM)");
+                    break;
+                }
+            }
+
+            // ----------------------------------------------------------------
+            // Pattern (f): L2Norm
+            // ----------------------------------------------------------------
+            if ((rn.op == OpType::EW_MUL || rn.op == OpType::EW_DIV) && !rn.in1.empty()) {
+                std::string l2_x, dummy_w;
+                float l2_eps = 0.0f;
+                std::vector<int> inter;
+                if (match_rms_core(root, OpType::REDUCE_SUM, l2_x, l2_eps, dummy_w, inter) &&
+                    validate_fold(root, inter, {l2_x})) {
+                    OpNode rep;
+                    rep.op        = OpType::L2_NORM;
+                    rep.layer_idx = rn.layer_idx;
+                    rep.in0       = l2_x;
+                    rep.out       = rn.out;
+                    rep.attr.eps  = l2_eps;
+                    const int folded_cnt = static_cast<int>(inter.size()) + 1;
+                    commit_fold(root, inter, std::move(rep),
+                                "L2Norm(" + std::to_string(folded_cnt) + " ops -> 1 L2_NORM)");
+                    break;
+                }
+            }
+
+            // ----------------------------------------------------------------
+            // Pattern (c): SwiGLU — EW_MUL(SILU(gate) | EW_MUL(gate, SIGMOID(gate)), up)
+            // ----------------------------------------------------------------
+            if (rn.op == OpType::EW_MUL && !rn.in0.empty() && !rn.in1.empty()) {
+                bool matched_swiglu = false;
+                for (int swap_ab = 0; swap_ab < 2 && !matched_swiglu; ++swap_ab) {
+                    const std::string& g_act = swap_ab ? rn.in1 : rn.in0;
+                    const std::string& up_s  = swap_ab ? rn.in0 : rn.in1;
+                    const int d_g = find_def(root, g_act);
+                    if (d_g < 0) continue;
+                    const OpNode& gn = ops[static_cast<size_t>(d_g)];
+
+                    if (gn.op == OpType::SILU && !gn.in0.empty()) {
+                        std::vector<int> inter = {d_g};
+                        if (validate_fold(root, inter, {gn.in0, up_s})) {
+                            OpNode rep;
+                            rep.op        = OpType::SWIGLU;
+                            rep.layer_idx = rn.layer_idx;
+                            rep.in0       = gn.in0;
+                            rep.in1       = up_s;
+                            rep.out       = rn.out;
+                            commit_fold(root, inter, std::move(rep), "SwiGLU(2 ops -> 1 SWIGLU)");
+                            matched_swiglu = true;
+                        }
+                    } else if (gn.op == OpType::EW_MUL && !gn.in0.empty() && !gn.in1.empty()) {
+                        for (int sw2 = 0; sw2 < 2 && !matched_swiglu; ++sw2) {
+                            const std::string& raw_g = sw2 ? gn.in1 : gn.in0;
+                            const std::string& sig_s = sw2 ? gn.in0 : gn.in1;
+                            const int d_sig = find_def(d_g, sig_s);
+                            if (d_sig < 0) continue;
+                            const OpNode& sn = ops[static_cast<size_t>(d_sig)];
+                            if (sn.op == OpType::SIGMOID && sn.in0 == raw_g &&
+                                find_def(d_sig, raw_g) == find_def(d_g, raw_g)) {
+                                std::vector<int> inter = {d_g, d_sig};
+                                if (validate_fold(root, inter, {raw_g, up_s})) {
+                                    OpNode rep;
+                                    rep.op        = OpType::SWIGLU;
+                                    rep.layer_idx = rn.layer_idx;
+                                    rep.in0       = raw_g;
+                                    rep.in1       = up_s;
+                                    rep.out       = rn.out;
+                                    commit_fold(root, inter, std::move(rep), "SwiGLU(3 ops -> 1 SWIGLU)");
+                                    matched_swiglu = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (matched_swiglu) break;
+            }
+
+            // ----------------------------------------------------------------
+            // Pattern (d): GeGLU — EW_MUL(GELU(gate), up)
+            // ----------------------------------------------------------------
+            if (rn.op == OpType::EW_MUL && !rn.in0.empty() && !rn.in1.empty()) {
+                bool matched_geglu = false;
+                for (int swap_ab = 0; swap_ab < 2 && !matched_geglu; ++swap_ab) {
+                    const std::string& g_act = swap_ab ? rn.in1 : rn.in0;
+                    const std::string& up_s  = swap_ab ? rn.in0 : rn.in1;
+                    const int d_g = find_def(root, g_act);
+                    if (d_g < 0) continue;
+                    const OpNode& gn = ops[static_cast<size_t>(d_g)];
+                    if (gn.op == OpType::GELU && !gn.in0.empty()) {
+                        std::vector<int> inter = {d_g};
+                        if (validate_fold(root, inter, {gn.in0, up_s})) {
+                            OpNode rep;
+                            rep.op        = OpType::GEGLU;
+                            rep.layer_idx = rn.layer_idx;
+                            rep.in0       = gn.in0;
+                            rep.in1       = up_s;
+                            rep.out       = rn.out;
+                            commit_fold(root, inter, std::move(rep), "GeGLU(2 ops -> 1 GEGLU)");
+                            matched_geglu = true;
+                        }
+                    }
+                }
+                if (matched_geglu) break;
+            }
+
+            // ----------------------------------------------------------------
+            // Pattern (e): SiLU — EW_MUL(x, SIGMOID(x))
+            // ----------------------------------------------------------------
+            if (rn.op == OpType::EW_MUL && !rn.in0.empty() && !rn.in1.empty()) {
+                bool matched_silu = false;
+                for (int swap_ab = 0; swap_ab < 2 && !matched_silu; ++swap_ab) {
+                    const std::string& x_s   = swap_ab ? rn.in1 : rn.in0;
+                    const std::string& sig_s = swap_ab ? rn.in0 : rn.in1;
+                    const int d_sig = find_def(root, sig_s);
+                    if (d_sig < 0) continue;
+                    const OpNode& sn = ops[static_cast<size_t>(d_sig)];
+                    if (sn.op == OpType::SIGMOID && sn.in0 == x_s &&
+                        find_def(d_sig, x_s) == find_def(root, x_s)) {
+                        std::vector<int> inter = {d_sig};
+                        if (validate_fold(root, inter, {x_s})) {
+                            OpNode rep;
+                            rep.op        = OpType::SILU;
+                            rep.layer_idx = rn.layer_idx;
+                            rep.in0       = x_s;
+                            rep.out       = rn.out;
+                            commit_fold(root, inter, std::move(rep), "SiLU(2 ops -> 1 SILU)");
+                            matched_silu = true;
+                        }
+                    }
+                }
+                if (matched_silu) break;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Pass 1b & 1c: Canonicalization & Target Capability Lowering
+// ============================================================================
+bool pass_canonicalize_and_lower(std::vector<OpNode>&      ops,
+                                 const TargetCapabilities& caps,
+                                 std::string&              out_err) {
+    // Track slots produced by dim-1 reductions so we don't swap broadcast scalars into in0
+    std::unordered_set<std::string> scalar_slots;
+    for (const auto& op : ops) {
+        if ((op.op == OpType::REDUCE_MEAN || op.op == OpType::REDUCE_SUM || op.op == OpType::REDUCE_MAX) &&
+            (op.attr.axis == -1 || op.attr.axis == 1)) {
+            scalar_slots.insert(op.out);
+        } else {
+            scalar_slots.erase(op.out);
+        }
+    }
 
     // 1b. Canonicalize commutative EW_ADD so a dying operand sits in in0 (enables in-place FusedResidualNorm & coalescing)
     for (int i = 0; i < static_cast<int>(ops.size()); ++i) {
         auto& node = ops[static_cast<size_t>(i)];
-        if (node.op == OpType::EW_ADD && !node.in0.empty() && !node.in1.empty()) {
+        if (node.op == OpType::EW_ADD && !node.in0.empty() && !node.in1.empty() &&
+            !scalar_slots.count(node.in0) && !scalar_slots.count(node.in1)) {
             const bool in0_live = slot_read_after(ops, i, node.in0);
             const bool in1_live = slot_read_after(ops, i, node.in1);
             if (in0_live && !in1_live && node.in1 != "tokens" && node.in1 != "inputs") {
@@ -129,7 +676,9 @@ bool pass_canonicalize_and_lower(std::vector<OpNode>&      ops,
                 continue;
             }
             if (node.op == OpType::EW_ADD && caps.supports_op(OpType::RESIDUAL_ADD) &&
-                !node.in0.empty() && node.in0 != "tokens" && node.in0 != "inputs" &&
+                !node.in0.empty() && !node.in1.empty() &&
+                !scalar_slots.count(node.in0) && !scalar_slots.count(node.in1) &&
+                node.in0 != "tokens" && node.in0 != "inputs" &&
                 !slot_read_after(ops, i, node.in0) && node.out != "logits") {
                 const std::string old_out = node.out;
                 node.op  = OpType::RESIDUAL_ADD;
@@ -213,8 +762,40 @@ void pass_build_fused_exec_plan(CompiledIR&               compiled,
         return (it != weight_shapes.end()) ? it->second.dtype : DType::UNKNOWN;
     };
 
-    auto is_residual_or_add = [](OpType op) {
-        return op == OpType::RESIDUAL_ADD || op == OpType::EW_ADD;
+    auto is_residual_or_add = [](const OpNode& op) {
+        return op.op == OpType::RESIDUAL_ADD ||
+               (op.op == OpType::EW_ADD && !op.in1.empty());
+    };
+
+    auto is_elem_chain_op = [](const OpNode& op) -> bool {
+        switch (op.op) {
+            case OpType::TANH:
+            case OpType::EXP:
+            case OpType::LOG:
+            case OpType::SQRT:
+            case OpType::RSQRT:
+            case OpType::SQR:
+            case OpType::ABS:
+            case OpType::NEG:
+            case OpType::COS:
+            case OpType::SIN:
+            case OpType::CLAMP:
+            case OpType::SOFTPLUS:
+            case OpType::RELU:
+            case OpType::GELU:
+            case OpType::SILU:
+            case OpType::SIGMOID:
+            case OpType::ADD_SCALAR:
+            case OpType::SCALE:
+                return !op.in0.empty() && op.in1.empty();
+            case OpType::EW_ADD:
+            case OpType::EW_SUB:
+            case OpType::EW_MUL:
+            case OpType::EW_DIV:
+                return !op.in0.empty() && op.in1.empty() && !op.weight.empty();
+            default:
+                return false;
+        }
     };
 
     auto fast_quant_allows = [&](DType dt) {
@@ -317,7 +898,7 @@ void pass_build_fused_exec_plan(CompiledIR&               compiled,
         if (caps.fuse_residual_norm && i + 1 < n && !crosses_slice(i, i + 2)) {
             const auto& r  = ops[static_cast<size_t>(i)];
             const auto& rn = ops[static_cast<size_t>(i + 1)];
-            if (is_residual_or_add(r.op) && rn.op == OpType::RMS_NORM &&
+            if (is_residual_or_add(r) && rn.op == OpType::RMS_NORM &&
                 !rn.weight.empty() && r.out == rn.in0 && rn.out != r.out) {
                 // For EW_ADD, require in0 to die at step i (so Pass 6 coalesces r.out onto r.in0 in-place)
                 const bool ew_inplace_ok = (r.op == OpType::RESIDUAL_ADD) ||
@@ -336,7 +917,7 @@ void pass_build_fused_exec_plan(CompiledIR&               compiled,
         if (caps.fuse_linear_residual && i + 1 < n && !crosses_slice(i, i + 2)) {
             const auto& lin = ops[static_cast<size_t>(i)];
             const auto& add = ops[static_cast<size_t>(i + 1)];
-            if (lin.op == OpType::LINEAR && is_residual_or_add(add.op) &&
+            if (lin.op == OpType::LINEAR && is_residual_or_add(add) &&
                 lin.layer_idx == add.layer_idx &&
                 (add.in0 == lin.out || add.in1 == lin.out) &&
                 !slot_read_after(ops, i + 1, lin.out)) {
@@ -346,6 +927,31 @@ void pass_build_fused_exec_plan(CompiledIR&               compiled,
                     i += 2;
                     continue;
                 }
+            }
+        }
+
+        // 6. FusedElemChain: contiguous run (len >= 2) of pure single-input pointwise ops
+        //    (including 1D-weight broadcast EW_ADD/EW_SUB/EW_MUL/EW_DIV & SCALE) with dying intermediates
+        //    and at most 4 distinct weight buffers (fits cleanly within WebGPU's 8-storage-buffer limit).
+        if (caps.fuse_elem_chain && is_elem_chain_op(ops[static_cast<size_t>(i)])) {
+            const auto& first = ops[static_cast<size_t>(i)];
+            std::unordered_set<std::string> wset;
+            if (!first.weight.empty()) wset.insert(first.weight);
+            int end = i + 1;
+            while (end < n && !crosses_slice(i, end + 1)) {
+                const auto& prev = ops[static_cast<size_t>(end - 1)];
+                const auto& cur  = ops[static_cast<size_t>(end)];
+                if (cur.layer_idx != first.layer_idx || !is_elem_chain_op(cur)) break;
+                if (cur.in0 != prev.out || prev.out == "logits") break;
+                if (slot_read_after(ops, end, prev.out)) break;
+                if (!cur.weight.empty() && !wset.count(cur.weight) && wset.size() >= 4u) break;
+                if (!cur.weight.empty()) wset.insert(cur.weight);
+                ++end;
+            }
+            if (end - i >= 2) {
+                compiled.exec_plan.push_back({FusedStepKind::FusedElemChain, i, end, DType::F32, -1, -1});
+                i = end;
+                continue;
             }
         }
 
@@ -442,6 +1048,14 @@ void pass_allocate_phys_bufs_post_fusion(CompiledIR& compiled) {
                 if (add.op == OpType::EW_ADD && add.out != other && !other.empty() && !add.out.empty()) {
                     coalesce_hints.push_back({other, add.out, si});
                 }
+                break;
+            }
+            case FusedStepKind::FusedElemChain: {
+                // Fused-away pointwise intermediate slots need ZERO physical buffers!
+                const auto& first = ops[static_cast<size_t>(step.op_begin)];
+                const auto& last  = ops[static_cast<size_t>(step.op_end - 1)];
+                touch(first.in0, si);
+                touch(last.out, si);
                 break;
             }
             case FusedStepKind::FusedQKV:
@@ -579,7 +1193,15 @@ bool compile_ir(const ModelIR&            ir,
         return fail("ModelIR has no ops");
     }
 
-    // Pass 1: Canonicalization, identity SCALE(1.0) DCE, & capability lowering
+    result.raw_ops_before_opt = static_cast<int>(result.ir.ops.size());
+
+    // Pass 1a: Identity SCALE(1.0) DCE
+    pass_eliminate_identity_scale(result.ir.ops);
+
+    // Pass 1.5: Algebraic Custom-Block Subgraph Folding (RMSNorm/LayerNorm/SwiGLU/GeGLU/SiLU/L2Norm)
+    pass_fold_custom_blocks(result.ir.ops, result.folded_custom_blocks);
+
+    // Pass 1b & 1c: Canonicalization & capability lowering
     {
         std::string pass_err;
         if (!pass_canonicalize_and_lower(result.ir.ops, caps, pass_err)) {
@@ -675,7 +1297,12 @@ bool compile_ir(const ModelIR&            ir,
         sh.scale     = node.attr.scale;
 
         if (node.in0 == "tokens") uses_tokens = true;
-        if (op_traits(node.op).is_cross_token) {
+        const bool axis_cross_token =
+            (node.op == OpType::REDUCE_MEAN || node.op == OpType::REDUCE_SUM ||
+             node.op == OpType::REDUCE_MAX || node.op == OpType::SOFTMAX ||
+             node.op == OpType::CONCAT || node.op == OpType::REPEAT) &&
+            (node.attr.axis == 0 || node.attr.axis == -2);
+        if (op_traits(node.op).is_cross_token || axis_cross_token) {
             last_cross_token_op = static_cast<int>(idx);
         }
 
@@ -800,14 +1427,91 @@ bool compile_ir(const ModelIR&            ir,
                 break;
             }
             case OpType::EW_MUL:
-            case OpType::EW_ADD: {
-                if (sh.in0_dim > 0 && sh.in1_dim > 0 && sh.in0_dim != sh.in1_dim) {
-                    return fail("Op " + std::string(op_type_name(node.op)) + " #" + std::to_string(idx) +
-                                " dim mismatch: " + std::to_string(sh.in0_dim) + " vs " + std::to_string(sh.in1_dim));
+            case OpType::EW_ADD:
+            case OpType::EW_SUB:
+            case OpType::EW_DIV:
+            case OpType::EW_MINMAX: {
+                int rhs_dim = sh.in1_dim;
+                if (node.in1.empty() && !node.weight.empty()) {
+                    rhs_dim = lookup_weight_in_dim(weight_shapes, node.weight);
                 }
-                const int d = (sh.in0_dim > 0) ? sh.in0_dim : sh.in1_dim;
+                if (sh.in0_dim > 1 && rhs_dim > 1 && sh.in0_dim != rhs_dim) {
+                    return fail("Op " + std::string(op_type_name(node.op)) + " #" + std::to_string(idx) +
+                                " dim mismatch: " + std::to_string(sh.in0_dim) + " vs " + std::to_string(rhs_dim));
+                }
+                const int d = std::max(sh.in0_dim, rhs_dim);
                 set_slot_dim(node.out, d);
                 sh.out_dim = d;
+                break;
+            }
+            case OpType::REDUCE_MEAN:
+            case OpType::REDUCE_SUM:
+            case OpType::REDUCE_MAX: {
+                const int out_d = (node.attr.axis == 0 || node.attr.axis == -2)
+                                      ? sh.in0_dim
+                                      : 1;
+                if (out_d > 0) {
+                    set_slot_dim(node.out, out_d);
+                    sh.out_dim = out_d;
+                }
+                break;
+            }
+            case OpType::MATMUL: {
+                const int out_d = node.attr.transpose_b
+                                      ? ((sh.in0_dim > 0) ? sh.in0_dim : std::max(1, sh.in1_dim))
+                                      : ((sh.in1_dim > 0) ? sh.in1_dim : sh.in0_dim);
+                if (out_d > 0) {
+                    set_slot_dim(node.out, out_d);
+                    sh.out_dim = out_d;
+                }
+                break;
+            }
+            case OpType::CONCAT: {
+                int out_d = 0;
+                if (node.attr.axis == 0 || node.attr.axis == -2) {
+                    out_d = (sh.in0_dim > 0) ? sh.in0_dim : sh.in1_dim;
+                } else {
+                    out_d = sh.in0_dim + sh.in1_dim + (node.in2.empty() ? 0 : sh.in2_dim);
+                }
+                if (out_d > 0) {
+                    set_slot_dim(node.out, out_d);
+                    sh.out_dim = out_d;
+                }
+                break;
+            }
+            case OpType::REPEAT: {
+                int out_d = sh.in0_dim;
+                if (node.attr.repeats <= 0 && node.attr.reshape_dim > 0) {
+                    out_d = node.attr.reshape_dim;
+                } else if (node.attr.repeats == 1 && node.attr.reshape_dim > 0 && node.attr.reshape_dim != sh.in0_dim) {
+                    out_d = node.attr.reshape_dim;
+                } else if (node.attr.axis != 0 && node.attr.axis != -2 && sh.in0_dim > 0) {
+                    out_d = sh.in0_dim * std::max(1, node.attr.repeats);
+                }
+                if (out_d > 0) {
+                    set_slot_dim(node.out, out_d);
+                    sh.out_dim = out_d;
+                }
+                break;
+            }
+            case OpType::WHERE: {
+                const int out_d = std::max({sh.in0_dim, sh.in1_dim, sh.in2_dim});
+                if (out_d > 0) {
+                    set_slot_dim(node.out, out_d);
+                    sh.out_dim = out_d;
+                }
+                break;
+            }
+            case OpType::CONV2D: {
+                int out_c = sh.in0_dim;
+                auto wit = weight_shapes.find(node.weight);
+                if (wit != weight_shapes.end() && !wit->second.dims.empty()) {
+                    out_c = static_cast<int>(wit->second.dims.back());
+                }
+                if (out_c > 0) {
+                    set_slot_dim(node.out, out_c);
+                    sh.out_dim = out_c;
+                }
                 break;
             }
             case OpType::SLICE: {
@@ -824,10 +1528,26 @@ bool compile_ir(const ModelIR&            ir,
             }
             case OpType::RMS_NORM:
             case OpType::LAYER_NORM:
+            case OpType::GROUP_NORM:
+            case OpType::SPATIAL_2D:
+            case OpType::SOFTMAX:
             case OpType::RELU:
             case OpType::GELU:
             case OpType::SILU:
             case OpType::SIGMOID:
+            case OpType::TANH:
+            case OpType::EXP:
+            case OpType::LOG:
+            case OpType::SQRT:
+            case OpType::RSQRT:
+            case OpType::SQR:
+            case OpType::ABS:
+            case OpType::NEG:
+            case OpType::COS:
+            case OpType::SIN:
+            case OpType::CLAMP:
+            case OpType::SOFTPLUS:
+            case OpType::ADD_SCALAR:
             case OpType::MEAN_POOL:
             case OpType::L2_NORM:
             case OpType::TRANSPOSE:
@@ -1119,6 +1839,72 @@ bool compile_ir(const ModelIR&            ir,
 
     out_compiled = std::move(result);
     return true;
+}
+
+std::string format_compiled_ir_xray_json(const CompiledIR& compiled) {
+    auto step_kind_name = [](FusedStepKind k) -> const char* {
+        switch (k) {
+            case FusedStepKind::SingleOp:            return "SingleOp";
+            case FusedStepKind::FusedQKV:            return "FusedQKV";
+            case FusedStepKind::FusedParallelLinear: return "FusedParallelLinear";
+            case FusedStepKind::FusedGateUpSwiGLU:   return "FusedGateUpSwiGLU";
+            case FusedStepKind::FusedGateUpGeGLU:    return "FusedGateUpGeGLU";
+            case FusedStepKind::FusedRopeCache:      return "FusedRopeCache";
+            case FusedStepKind::FusedResidualNorm:   return "FusedResidualNorm";
+            case FusedStepKind::FusedLinearResidual: return "FusedLinearResidual";
+            case FusedStepKind::FusedElemChain:      return "FusedElemChain";
+        }
+        return "Unknown";
+    };
+
+    nlohmann::json fused_counts = nlohmann::json::object();
+    int total_fused_steps = 0;
+    for (const auto& st : compiled.exec_plan) {
+        const char* nm = step_kind_name(st.kind);
+        fused_counts[nm] = fused_counts.value(nm, 0) + 1;
+        if (st.kind != FusedStepKind::SingleOp) ++total_fused_steps;
+    }
+
+    const int raw_ops   = (compiled.raw_ops_before_opt > 0)
+                              ? compiled.raw_ops_before_opt
+                              : static_cast<int>(compiled.ir.ops.size());
+    const int post_ops  = static_cast<int>(compiled.ir.ops.size());
+    const int exec_cnt  = static_cast<int>(compiled.exec_plan.size());
+    const int v_slots   = static_cast<int>(compiled.slot_feature_dims.size());
+    const int p_bufs    = static_cast<int>(compiled.phys_buf_dims.size());
+    const int n_folded  = static_cast<int>(compiled.folded_custom_blocks.size());
+
+    std::ostringstream zh, en;
+    zh << "IR X-Ray: 原始算子 " << raw_ops
+       << " -> 折叠后 " << post_ops
+       << " (代数折叠 " << n_folded << " 个自定义块)"
+       << " -> 执行计划 " << exec_cnt << " 步 (融合步 " << total_fused_steps << ")"
+       << "，虚拟槽位 " << v_slots << " -> 物理缓冲池 " << p_bufs
+       << " (" << compiled.total_phys_buf_elems_per_tok << " elems/tok)"
+       << "，持久化缓存 " << compiled.total_cache_bytes << " B";
+
+    en << "IR X-Ray: raw ops " << raw_ops
+       << " -> post-opt " << post_ops
+       << " (" << n_folded << " custom blocks algebraically folded)"
+       << " -> exec plan " << exec_cnt << " steps (" << total_fused_steps << " fused)"
+       << ", virtual slots " << v_slots << " -> physical buffers " << p_bufs
+       << " (" << compiled.total_phys_buf_elems_per_tok << " elems/tok)"
+       << ", cache " << compiled.total_cache_bytes << " B";
+
+    nlohmann::json j = nlohmann::json::object();
+    j["raw_ops_before_opt"]           = raw_ops;
+    j["post_opt_op_count"]            = post_ops;
+    j["folded_custom_blocks"]         = compiled.folded_custom_blocks;
+    j["exec_step_count"]              = exec_cnt;
+    j["fused_counts"]                 = fused_counts;
+    j["prefill_last_token_slice_op"]  = compiled.prefill_last_token_slice_op;
+    j["virtual_slot_count"]           = v_slots;
+    j["physical_buf_count"]           = p_bufs;
+    j["total_phys_buf_elems_per_tok"] = compiled.total_phys_buf_elems_per_tok;
+    j["total_cache_bytes"]            = compiled.total_cache_bytes;
+    j["report_zh"]                    = zh.str();
+    j["report_en"]                    = en.str();
+    return j.dump();
 }
 
 } // namespace llmoo

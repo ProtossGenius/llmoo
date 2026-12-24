@@ -6,6 +6,8 @@
 
 namespace llmoo {
 
+#define LLMOO_HAS_EXTENDED_OPS 1
+
 // ============================================================================
 // 算子统一清单（X-Macro：所有后端必须实现每个 op_*，编译期强制完备性）
 // ============================================================================
@@ -46,7 +48,34 @@ namespace llmoo {
     X(GATED_DELTANET)    \
     X(QSA_ATTENTION)     \
     X(SPARSE_MOE)        \
-    X(CASCADE_GQA_ATTENTION)
+    X(CASCADE_GQA_ATTENTION) \
+    X(TANH)              \
+    X(EXP)               \
+    X(LOG)               \
+    X(SQRT)              \
+    X(RSQRT)             \
+    X(SQR)               \
+    X(ABS)               \
+    X(NEG)               \
+    X(COS)               \
+    X(SIN)               \
+    X(CLAMP)             \
+    X(SOFTPLUS)          \
+    X(ADD_SCALAR)        \
+    X(EW_SUB)            \
+    X(EW_DIV)            \
+    X(EW_MINMAX)         \
+    X(REDUCE_MEAN)       \
+    X(REDUCE_SUM)        \
+    X(REDUCE_MAX)        \
+    X(SOFTMAX)           \
+    X(MATMUL)            \
+    X(CONCAT)            \
+    X(REPEAT)            \
+    X(WHERE)             \
+    X(CONV2D)            \
+    X(GROUP_NORM)        \
+    X(SPATIAL_2D)
 
 enum class OpType : uint8_t {
 #define LLMOO_ENUM_ITEM(NAME) NAME,
@@ -60,8 +89,11 @@ constexpr size_t kOpTypeCount = 0
 #undef LLMOO_OP_COUNT
     ;
 
+static_assert(kOpTypeCount <= 64, "OpType must fit in 64-bit mask");
+
 constexpr uint64_t op_bit(OpType op) noexcept {
-    return uint64_t{1} << static_cast<uint8_t>(op);
+    const uint8_t idx = static_cast<uint8_t>(op);
+    return (idx < 64u) ? (uint64_t{1} << idx) : uint64_t{0};
 }
 
 constexpr uint64_t all_ops_mask() noexcept {
@@ -104,12 +136,28 @@ constexpr OpTraits op_traits(OpType op) noexcept {
         case OpType::CROSS_ATTENTION:
         case OpType::MEAN_POOL:
         case OpType::TRANSPOSE:
+        case OpType::MATMUL:
+        case OpType::CONV2D:
+        case OpType::GROUP_NORM:
+        case OpType::SPATIAL_2D:
             return {false, false, true,  false, false};
+        case OpType::REDUCE_MEAN:
+        case OpType::REDUCE_SUM:
+        case OpType::REDUCE_MAX:
+        case OpType::CONCAT:
+        case OpType::REPEAT:
+            return {false, false, false, false, false};
+        case OpType::SOFTMAX:
         case OpType::L2_NORM:
             return {false, false, false, false, true};
         case OpType::EW_ADD:
         case OpType::EW_MUL:
+        case OpType::EW_MINMAX:
             return {true,  true,  false, false, true};
+        case OpType::EW_SUB:
+        case OpType::EW_DIV:
+        case OpType::WHERE:
+            return {false, true,  false, false, true};
         case OpType::RESIDUAL_ADD:
             return {true,  true,  false, false, true};
         case OpType::RELU:
@@ -118,6 +166,19 @@ constexpr OpTraits op_traits(OpType op) noexcept {
         case OpType::SIGMOID:
         case OpType::SCALE:
         case OpType::LOGIT_SOFTCAP:
+        case OpType::TANH:
+        case OpType::EXP:
+        case OpType::LOG:
+        case OpType::SQRT:
+        case OpType::RSQRT:
+        case OpType::SQR:
+        case OpType::ABS:
+        case OpType::NEG:
+        case OpType::COS:
+        case OpType::SIN:
+        case OpType::CLAMP:
+        case OpType::SOFTPLUS:
+        case OpType::ADD_SCALAR:
             return {false, true,  false, false, true};
         case OpType::SWIGLU:
         case OpType::GEGLU:
@@ -172,6 +233,22 @@ struct OpAttr {
     int   groups         = 1;     // CONV1D 分组数
     int   axis0          = -2;    // TRANSPOSE 第一交换轴
     int   axis1          = -1;    // TRANSPOSE 第二交换轴
+    float scalar         = 0.0f;   // ADD_SCALAR constant
+    float clamp_min      = -1e30f; // CLAMP min
+    float clamp_max      = 1e30f;  // CLAMP max
+    int   axis           = -1;     // REDUCE_*, SOFTMAX, CONCAT, REPEAT
+    bool  keepdim        = true;   // REDUCE_*
+    bool  is_min         = false;  // EW_MINMAX: false => maximum, true => minimum
+    bool  transpose_b    = false;  // MATMUL: [M,K]@[N,K]^T if true else [M,K]@[K,N]
+    int   repeats        = 1;      // REPEAT count (0 with reshape_dim > 0 => pure feature reshape)
+    int   reshape_dim    = 0;      // REPEAT/reshape target trailing feature dim
+    int   in_h           = 0;      // CONV2D / SPATIAL_2D / 2D RoPE spatial H (0 => auto floor(sqrt(rows/batch)))
+    int   in_w           = 0;      // CONV2D / SPATIAL_2D / 2D RoPE spatial W
+    int   kernel_h       = 0;      // CONV2D / SPATIAL_2D (0 => kernel_size or weight shape)
+    int   kernel_w       = 0;      // CONV2D / SPATIAL_2D (0 => kernel_size or weight shape)
+    int   scale_factor   = 2;      // SPATIAL_2D upsample factor
+    int   spatial_mode   = 0;      // SPATIAL_2D: 0 = avg_pool2d, 1 = max_pool2d, 2 = upsample2d_nearest
+    bool  rope_2d        = false;  // ROPE_NEOX: 2D spatial (H, W) rotary embedding mode
 };
 
 struct OpNode {

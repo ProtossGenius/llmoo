@@ -307,6 +307,7 @@ if(LLMOO_BUILD_TESTS)
     endfunction()
 
     llmoo_add_gtest(test_ir_pass     tests/test_ir_pass.cpp     llmoo::llmoo)
+    llmoo_add_gtest(test_ir_custom_blocks tests/test_ir_custom_blocks.cpp llmoo::llmoo)
     llmoo_add_gtest(test_oom_dsl     tests/test_oom_dsl.cpp     llmoo::llmoo)
     llmoo_add_gtest(test_oom_train_and_diags tests/test_oom_train_and_diags.cpp llmoo::llmoo)
     llmoo_add_gtest(test_oom_lsp     tests/test_oom_lsp.cpp     nlohmann_json::nlohmann_json)

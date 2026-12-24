@@ -163,12 +163,21 @@ uint64_t read_u64_le(const uint8_t* p) {
     return v;
 }
 
-// Unified random-access binary reader over either in-memory buffer or FILE* (avoids 2x RAM on large files)
+// Unified random-access binary reader over in-memory buffer, FILE*, or streaming pread callback
+// (with adaptive 16 KiB -> 64 KiB read-ahead cache so header-only inspection reads minimal bytes)
 struct DataReader {
-    const uint8_t* mem  = nullptr;
-    size_t         len  = 0;
-    size_t         pos  = 0;
-    FILE*          fp   = nullptr;
+    static constexpr size_t kMinReadAhead = 16 * 1024;
+    static constexpr size_t kMaxReadAhead = 64 * 1024;
+
+    const uint8_t*       mem            = nullptr;
+    size_t               len            = 0;
+    size_t               pos            = 0;
+    FILE*                fp             = nullptr;
+    PreadFn              pread_fn;
+    std::vector<uint8_t> cache;
+    size_t               cache_off      = 0;
+    size_t               cache_len      = 0;
+    size_t               next_chunk     = kMinReadAhead;
 
     static DataReader from_memory(const uint8_t* data, size_t size) {
         DataReader r;
@@ -181,6 +190,13 @@ struct DataReader {
         DataReader r;
         r.fp  = file;
         r.len = file_size;
+        return r;
+    }
+
+    static DataReader from_pread(const PreadFn& pread, size_t total_size) {
+        DataReader r;
+        r.pread_fn = pread;
+        r.len      = total_size;
         return r;
     }
 
@@ -218,6 +234,37 @@ struct DataReader {
     bool read_exact(void* dst, size_t n) {
         if (n == 0) return true;
         if (n > len - pos) return false;
+        if (pread_fn) {
+            uint8_t* out = static_cast<uint8_t*>(dst);
+            size_t   rem = n;
+            while (rem > 0) {
+                if (cache_len > 0 && pos >= cache_off && pos < cache_off + cache_len) {
+                    const size_t in_cache = pos - cache_off;
+                    const size_t take     = std::min(rem, cache_len - in_cache);
+                    std::memcpy(out, cache.data() + in_cache, take);
+                    out += take;
+                    pos += take;
+                    rem -= take;
+                    continue;
+                }
+                // Direct pass-through for large uncached reads (e.g. multi-MB tensor payloads)
+                if (rem >= kMaxReadAhead) {
+                    if (!pread_fn(pos, out, rem)) return false;
+                    pos += rem;
+                    rem = 0;
+                    break;
+                }
+                const bool sequential = (cache_len > 0 && pos == cache_off + cache_len);
+                const size_t window   = sequential ? std::min(next_chunk, kMaxReadAhead) : kMinReadAhead;
+                const size_t to_read  = std::min(window, len - pos);
+                if (cache.size() < to_read) cache.resize(to_read);
+                if (!pread_fn(pos, cache.data(), to_read)) return false;
+                cache_off  = pos;
+                cache_len  = to_read;
+                next_chunk = sequential ? std::min(window * 2, kMaxReadAhead) : std::min(kMinReadAhead * 2, kMaxReadAhead);
+            }
+            return true;
+        }
         if (fp) {
             if (std::fread(dst, 1, n, fp) != n) return false;
         } else {
@@ -2186,6 +2233,99 @@ bool inspect_model_metadata_file(const std::string& path,
 
     std::fclose(fp);
     return ok;
+}
+
+namespace {
+
+ModelFileFormat detect_model_format_from_reader(DataReader& r, const std::string& hint_path) {
+    if (r.size() >= 4) {
+        uint8_t probe[64] = {};
+        const size_t nread = std::min<size_t>(sizeof(probe), r.size());
+        if (r.seek(0) && r.read_exact(probe, nread)) {
+            r.seek(0);
+            if (std::memcmp(probe, "GGUF", 4) == 0) return ModelFileFormat::GGUF;
+            if (nread >= 8 && std::memcmp(probe, kLlmooMagic, 8) == 0) return ModelFileFormat::LlmooNative;
+            if (read_u32_le(probe) == kLlama2CMagicV1V2) return ModelFileFormat::Llama2C;
+            if (nread >= 10) {
+                const uint64_t hdr_len = read_u64_le(probe);
+                if (hdr_len >= 2 && hdr_len <= 256ULL * 1024ULL * 1024ULL && 8ULL + hdr_len <= r.size()) {
+                    size_t a = 8;
+                    while (a < nread && std::isspace(probe[a])) ++a;
+                    if (a < nread && probe[a] == '{') {
+                        return ModelFileFormat::Safetensors;
+                    }
+                }
+            }
+            if (nread >= 28 && is_valid_llama2c_v0_header(probe, r.size())) {
+                return ModelFileFormat::Llama2C;
+            }
+        }
+        r.seek(0);
+    }
+    return detect_from_extension(hint_path);
+}
+
+} // namespace
+
+bool inspect_model_metadata_pread(const PreadFn&     pread,
+                                  size_t             total_size,
+                                  ParsedModel&       out_meta,
+                                  std::string*       err,
+                                  const std::string& hint_path) {
+    if (!pread || total_size == 0) {
+        set_err(err, "Empty pread stream");
+        return false;
+    }
+
+    DataReader r = DataReader::from_pread(pread, total_size);
+    const ModelFileFormat fmt = detect_model_format_from_reader(r, hint_path);
+
+    switch (fmt) {
+        case ModelFileFormat::GGUF:
+            return load_gguf_reader(r, /*max_ctx=*/0, out_meta, err, /*metadata_only=*/true);
+        case ModelFileFormat::Safetensors:
+            return load_safetensors_reader(r, /*max_ctx=*/0, out_meta, err, /*sibling_dir=*/"", /*metadata_only=*/true);
+        case ModelFileFormat::Llama2C:
+            return load_llama2c_reader(r, /*max_ctx=*/0, out_meta, err, nullptr, 0, /*metadata_only=*/true);
+        case ModelFileFormat::LlmooNative:
+            return load_llmoo_native_reader(r, /*max_ctx=*/0, out_meta, err, /*metadata_only=*/true);
+        case ModelFileFormat::Auto:
+        default:
+            set_err(err, "Unable to detect model format from pread stream");
+            return false;
+    }
+}
+
+bool load_model_pread(const PreadFn&     pread,
+                      size_t             total_size,
+                      int                max_ctx,
+                      ParsedModel&       out,
+                      std::string*       err,
+                      const uint8_t*     tok_data,
+                      size_t             tok_size,
+                      const std::string& hint_path) {
+    if (!pread || total_size == 0) {
+        set_err(err, "Empty pread stream");
+        return false;
+    }
+
+    DataReader r = DataReader::from_pread(pread, total_size);
+    const ModelFileFormat fmt = detect_model_format_from_reader(r, hint_path);
+
+    switch (fmt) {
+        case ModelFileFormat::GGUF:
+            return load_gguf_reader(r, max_ctx, out, err, /*metadata_only=*/false);
+        case ModelFileFormat::Safetensors:
+            return load_safetensors_reader(r, max_ctx, out, err, /*sibling_dir=*/"", /*metadata_only=*/false);
+        case ModelFileFormat::Llama2C:
+            return load_llama2c_reader(r, max_ctx, out, err, tok_data, tok_size, /*metadata_only=*/false);
+        case ModelFileFormat::LlmooNative:
+            return load_llmoo_native_reader(r, max_ctx, out, err, /*metadata_only=*/false);
+        case ModelFileFormat::Auto:
+        default:
+            set_err(err, "Unable to detect model format from pread stream");
+            return false;
+    }
 }
 
 bool save_model_memory(ModelFileFormat                     fmt,

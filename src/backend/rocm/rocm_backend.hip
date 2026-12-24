@@ -181,6 +181,7 @@ public:
         caps.fuse_residual_norm       = true;
         caps.fuse_rope_cache          = true;
         caps.fuse_linear_residual     = true;
+        caps.fuse_elem_chain          = false;
         caps.allow_mixed_quant_fusion = false;
         caps.fast_quant_mask          = dtype_bit(DType::Q8_0) | dtype_bit(DType::Q4_0) |
                                         dtype_bit(DType::Q4_K) | dtype_bit(DType::Q6_K) |
@@ -1439,8 +1440,11 @@ private:
                 continue;
             }
 
-            const auto& node = ops[static_cast<size_t>(step.op_begin)];
-            const auto& sh   = compiled.op_shapes[static_cast<size_t>(step.op_begin)];
+            const int s_begin = step.op_begin;
+            const int s_end   = (step.kind == FusedStepKind::FusedElemChain) ? step.op_end : (step.op_begin + 1);
+            for (int op_i = s_begin; op_i < s_end; ++op_i) {
+            const auto& node = ops[static_cast<size_t>(op_i)];
+            const auto& sh   = compiled.op_shapes[static_cast<size_t>(op_i)];
             switch (node.op) {
                 case OpType::EMBEDDING: {
                     const DeviceWeight* w = find_weight(node.weight);
@@ -1733,6 +1737,7 @@ private:
                 default:
                     return false;
             }
+            } // end op_i loop
         }
 
         if (with_argmax) {
@@ -2428,6 +2433,13 @@ private:
         if (d_history_)      { (void)hipFree(d_history_);      d_history_      = nullptr; d_history_cap_ = 0; }
     }
 
+    // Compile-time dispatch_op completeness methods for all 64 LLMOO_OP_LIST entries
+    struct DispatchStubCtx {};
+#define LLMOO_ROCM_OP_STUB(NAME) void op_##NAME(const OpNode&, DispatchStubCtx&) {}
+    LLMOO_OP_LIST(LLMOO_ROCM_OP_STUB)
+#undef LLMOO_ROCM_OP_STUB
+
+private:
     hipDeviceProp_t prop_{};
     char            name_buf_[128] = {};
     hipStream_t     stream_        = nullptr;

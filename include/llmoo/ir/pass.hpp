@@ -9,6 +9,8 @@
 
 namespace llmoo {
 
+#define LLMOO_HAS_IR_XRAY 1
+
 // 目标后端硬件与算子能力描述：模型侧保持朴素 IR，由 compile_ir 依据此能力集校验、降级与融合
 struct TargetCapabilities {
     std::string target_name          = "generic";
@@ -25,6 +27,7 @@ struct TargetCapabilities {
     bool        fuse_residual_norm       = false;
     bool        fuse_rope_cache          = false;
     bool        fuse_linear_residual     = false; // LINEAR + (RESIDUAL_ADD | EW_ADD) 尾融合 epilogue
+    bool        fuse_elem_chain          = true;  // 连续单输入逐元素算子链融合为单次 FusedElemChain 核
     bool        allow_mixed_quant_fusion = false; // 若为 false，仅当参与融合的权重具有相同量化格式时才合并
     uint32_t    fast_quant_mask          = 0u;    // 后端具备专用高速核函数（如 DP4A/TensorCore/MMQ）的量化格式位掩码
     DType       preferred_kv_dtype       = DType::F16;
@@ -60,6 +63,7 @@ enum class FusedStepKind : uint8_t {
     FusedRopeCache,      // ROPE_NEOX + (CACHE_APPEND | CACHE_RING): [op_begin, op_begin + 2)
     FusedResidualNorm,   // (RESIDUAL_ADD | EW_ADD) + RMS_NORM (含 add_one_weight): [op_begin, op_begin + 2)
     FusedLinearResidual, // LINEAR + (RESIDUAL_ADD | EW_ADD) epilogue: [op_begin, op_begin + 2)
+    FusedElemChain,      // 连续单输入逐元素算子链（含 1D 权重广播）寄存器级融合: [op_begin, op_end)
 };
 
 struct FusedExecStep {
@@ -122,6 +126,10 @@ struct CompiledIR {
     TargetCapabilities                               target_caps;
     std::vector<FusedExecStep>                       exec_plan;
 
+    // 代数折叠与 IR X-Ray 诊断信息
+    int                                              raw_ops_before_opt = 0;
+    std::vector<std::string>                         folded_custom_blocks;
+
     const ResolvedCacheSpec* find_cache(const std::string& name) const {
         auto it = cache_index.find(name);
         return it == cache_index.end() ? nullptr : &caches[it->second];
@@ -142,5 +150,8 @@ bool compile_ir(const ModelIR&            ir,
                 const TargetCapabilities& caps,
                 CompiledIR&               out_compiled,
                 std::string*              out_error = nullptr);
+
+// 导出编译后 IR 的结构化 X-Ray JSON 报告（折叠统计、融合计划、显存池复用与中英双语摘要）
+std::string format_compiled_ir_xray_json(const CompiledIR& compiled);
 
 } // namespace llmoo

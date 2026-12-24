@@ -4,10 +4,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
 namespace llmoo::io {
+
+#define LLMOO_HAS_STREAM_PREAD 1
 
 enum class ModelFileFormat : uint8_t { Auto = 0, GGUF, Safetensors, Llama2C, LlmooNative };
 
@@ -58,6 +61,24 @@ bool inspect_model_metadata_memory(const uint8_t*     data,
                                    ParsedModel&       out_meta,
                                    std::string*       err       = nullptr,
                                    const std::string& hint_path = "");
+
+// Random-access streaming pread callback (for browser File.slice / HTTP Range / virtual FS without full RAM buffering)
+using PreadFn = std::function<bool(size_t offset, uint8_t* dst, size_t nbytes)>;
+
+bool inspect_model_metadata_pread(const PreadFn&     pread,
+                                  size_t             total_size,
+                                  ParsedModel&       out_meta,
+                                  std::string*       err       = nullptr,
+                                  const std::string& hint_path = "");
+
+bool load_model_pread(const PreadFn&     pread,
+                      size_t             total_size,
+                      int                max_ctx,
+                      ParsedModel&       out,
+                      std::string*       err       = nullptr,
+                      const uint8_t*     tok_data  = nullptr,
+                      size_t             tok_size  = 0,
+                      const std::string& hint_path = "");
 
 struct ExportTensorF32 {
     std::string          name;

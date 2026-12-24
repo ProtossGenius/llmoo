@@ -58,8 +58,11 @@ struct SliceQkvDesc     { std::string k_slot; std::string v_slot; };
 struct SpatialMergeDesc {};
 struct BidirAttnDesc    { std::string k_slot; std::string v_slot; OpAttr attr{}; };
 struct LogitSoftcapDesc { float softcap = 0.0f; };
-struct EwAddDesc        { std::string other_slot; };
-struct EwMulDesc        { std::string other_slot; };
+struct EwAddDesc        { std::string other_slot; std::string weight; };
+struct EwMulDesc        { std::string other_slot; std::string weight; };
+struct EwSubDesc        { std::string other_slot; std::string weight; };
+struct EwDivDesc        { std::string other_slot; std::string weight; };
+struct EwMinMaxDesc     { std::string other_slot; std::string weight; bool is_min = false; };
 struct ScaleDesc        { float factor = 1.0f; std::string weight_scalar; };
 struct SliceFeatDesc    { int offset = 0; int len = 0; };
 struct Conv1dDesc       { std::string weight; std::string bias; OpAttr attr{}; };
@@ -67,6 +70,30 @@ struct CrossAttnDesc    { std::string k_slot; std::string v_slot; OpAttr attr{};
 struct MeanPoolDesc     {};
 struct L2NormDesc       { float eps = 1e-6f; };
 struct TransposeDesc    { int axis0 = -2; int axis1 = -1; };
+struct TanhDesc         {};
+struct ExpDesc          {};
+struct LogDesc          {};
+struct SqrtDesc         {};
+struct RsqrtDesc        {};
+struct SqrDesc          {};
+struct AbsDesc          {};
+struct NegDesc          {};
+struct CosDesc          {};
+struct SinDesc          {};
+struct ClampDesc        { float min_val = -1e30f; float max_val = 1e30f; };
+struct SoftplusDesc     {};
+struct AddScalarDesc    { float scalar = 0.0f; };
+struct ReduceMeanDesc   { int axis = -1; bool keepdim = true; };
+struct ReduceSumDesc    { int axis = -1; bool keepdim = true; };
+struct ReduceMaxDesc    { int axis = -1; bool keepdim = true; };
+struct SoftmaxDesc      { int axis = -1; };
+struct MatmulDesc       { std::string other_slot; bool transpose_b = false; };
+struct ConcatDesc       { std::string other_slot; int axis = -1; std::string third_slot; };
+struct RepeatDesc       { int repeats = 1; int axis = -1; int reshape_dim = 0; };
+struct WhereDesc        { std::string true_slot; std::string false_slot; float scalar_fallback = 0.0f; };
+struct Conv2dDesc       { std::string weight; std::string bias; OpAttr attr{}; };
+struct GroupNormDesc    { std::string weight; std::string bias; OpAttr attr{}; };
+struct Spatial2dDesc    { OpAttr attr{}; };
 
 inline EmbeddingDesc    embedding(std::string w) { return {std::move(w)}; }
 inline RmsNormDesc      rmsnorm(std::string w, OpAttr attr = {}) { return {std::move(w), attr}; }
@@ -122,8 +149,18 @@ inline SliceQkvDesc     slice_qkv(const Slot& k_out, const Slot& v_out) { return
 inline SpatialMergeDesc spatial_merge() { return {}; }
 inline BidirAttnDesc    bidir_attention(const Slot& k, const Slot& v, OpAttr attr = {}) { return {k.name, v.name, attr}; }
 inline LogitSoftcapDesc logit_softcap(float cap = 0.0f) { return {cap}; }
-inline EwAddDesc        ew_add(const Slot& other) { return {other.name}; }
-inline EwMulDesc        ew_mul(const Slot& other) { return {other.name}; }
+inline EwAddDesc        ew_add(const Slot& other) { return {other.name, ""}; }
+inline EwAddDesc        ew_add_weight(std::string weight) { return {"", std::move(weight)}; }
+inline EwMulDesc        ew_mul(const Slot& other) { return {other.name, ""}; }
+inline EwMulDesc        ew_mul_weight(std::string weight) { return {"", std::move(weight)}; }
+inline EwSubDesc        ew_sub(const Slot& other) { return {other.name, ""}; }
+inline EwSubDesc        ew_sub_weight(std::string weight) { return {"", std::move(weight)}; }
+inline EwDivDesc        ew_div(const Slot& other) { return {other.name, ""}; }
+inline EwDivDesc        ew_div_weight(std::string weight) { return {"", std::move(weight)}; }
+inline EwMinMaxDesc     ew_minmax(const Slot& other, bool is_min = false) { return {other.name, "", is_min}; }
+inline EwMinMaxDesc     ew_minmax_weight(std::string weight, bool is_min = false) { return {"", std::move(weight), is_min}; }
+inline EwMinMaxDesc     ew_max(const Slot& other) { return {other.name, "", false}; }
+inline EwMinMaxDesc     ew_min(const Slot& other) { return {other.name, "", true}; }
 inline ScaleDesc        scale(float factor) { return {factor, ""}; }
 inline ScaleDesc        scale_weight(std::string weight_scalar) { return {1.0f, std::move(weight_scalar)}; }
 inline SliceFeatDesc    slice_feat(int offset, int len) { return {offset, len}; }
@@ -132,6 +169,52 @@ inline CrossAttnDesc    cross_attention(const Slot& k, const Slot& v, OpAttr att
 inline MeanPoolDesc     mean_pool() { return {}; }
 inline L2NormDesc       l2_norm(float eps = 1e-6f) { return {eps}; }
 inline TransposeDesc    transpose(int axis0 = -2, int axis1 = -1) { return {axis0, axis1}; }
+inline TanhDesc         tanh() { return {}; }
+inline ExpDesc          exp() { return {}; }
+inline LogDesc          log() { return {}; }
+inline SqrtDesc         sqrt() { return {}; }
+inline RsqrtDesc        rsqrt() { return {}; }
+inline SqrDesc          sqr() { return {}; }
+inline AbsDesc          abs() { return {}; }
+inline NegDesc          neg() { return {}; }
+inline CosDesc          cos() { return {}; }
+inline SinDesc          sin() { return {}; }
+inline ClampDesc        clamp(float min_val, float max_val) { return {min_val, max_val}; }
+inline SoftplusDesc     softplus() { return {}; }
+inline AddScalarDesc    add_scalar(float val) { return {val}; }
+inline ReduceMeanDesc   reduce_mean(int axis = -1, bool keepdim = true) { return {axis, keepdim}; }
+inline ReduceSumDesc    reduce_sum(int axis = -1, bool keepdim = true) { return {axis, keepdim}; }
+inline ReduceMaxDesc    reduce_max(int axis = -1, bool keepdim = true) { return {axis, keepdim}; }
+inline SoftmaxDesc      softmax(int axis = -1) { return {axis}; }
+inline MatmulDesc       matmul(const Slot& other, bool transpose_b = false) { return {other.name, transpose_b}; }
+inline ConcatDesc       concat(const Slot& other, int axis = -1) { return {other.name, axis, ""}; }
+inline ConcatDesc       concat(const Slot& b, const Slot& c, int axis = -1) { return {b.name, axis, c.name}; }
+inline RepeatDesc       repeat(int repeats, int axis = -1, int reshape_dim = 0) { return {repeats, axis, reshape_dim}; }
+inline RepeatDesc       reshape(int reshape_dim) { return {0, -1, reshape_dim}; }
+inline WhereDesc        where(const Slot& t_slot, const Slot& f_slot) { return {t_slot.name, f_slot.name, 0.0f}; }
+inline WhereDesc        where_scalar(const Slot& t_slot, float false_val) { return {t_slot.name, "", false_val}; }
+inline Conv2dDesc       conv2d(std::string w, std::string b = "", OpAttr attr = {}) { return {std::move(w), std::move(b), attr}; }
+inline GroupNormDesc    group_norm(std::string w = "", std::string b = "", int groups = 32, float eps = 1e-5f, OpAttr attr = {}) {
+    attr.groups = groups;
+    attr.eps    = eps;
+    return {std::move(w), std::move(b), attr};
+}
+inline Spatial2dDesc    spatial_2d(OpAttr attr = {}) { return {attr}; }
+inline Spatial2dDesc    avg_pool2d(int kh = 2, int kw = 2, int stride = 2, int padding = 0, int in_h = 0, int in_w = 0) {
+    OpAttr a{};
+    a.spatial_mode = 0; a.kernel_h = kh; a.kernel_w = kw; a.stride = stride; a.padding = padding; a.in_h = in_h; a.in_w = in_w;
+    return {a};
+}
+inline Spatial2dDesc    max_pool2d(int kh = 2, int kw = 2, int stride = 2, int padding = 0, int in_h = 0, int in_w = 0) {
+    OpAttr a{};
+    a.spatial_mode = 1; a.kernel_h = kh; a.kernel_w = kw; a.stride = stride; a.padding = padding; a.in_h = in_h; a.in_w = in_w;
+    return {a};
+}
+inline Spatial2dDesc    upsample2d(int scale_factor = 2, int in_h = 0, int in_w = 0) {
+    OpAttr a{};
+    a.spatial_mode = 2; a.scale_factor = scale_factor; a.in_h = in_h; a.in_w = in_w;
+    return {a};
+}
 
 // ============================================================================
 // GraphBuilder：声明式构图器
@@ -250,12 +333,181 @@ inline Slot operator>>(const PendingOp<LogitSoftcapDesc>& p, const Slot& out) {
 }
 
 inline Slot operator>>(const PendingOp<EwAddDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::EW_ADD, -1, p.in.name, p.desc.other_slot, "", out.name, "", "", "", {}});
+    p.in.graph->emit({OpType::EW_ADD, -1, p.in.name, p.desc.other_slot, "", out.name, p.desc.weight, "", "", {}});
     return out;
 }
 
 inline Slot operator>>(const PendingOp<EwMulDesc>& p, const Slot& out) {
-    p.in.graph->emit({OpType::EW_MUL, -1, p.in.name, p.desc.other_slot, "", out.name, "", "", "", {}});
+    p.in.graph->emit({OpType::EW_MUL, -1, p.in.name, p.desc.other_slot, "", out.name, p.desc.weight, "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<EwSubDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::EW_SUB, -1, p.in.name, p.desc.other_slot, "", out.name, p.desc.weight, "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<EwDivDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::EW_DIV, -1, p.in.name, p.desc.other_slot, "", out.name, p.desc.weight, "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<EwMinMaxDesc>& p, const Slot& out) {
+    OpNode n{OpType::EW_MINMAX, -1, p.in.name, p.desc.other_slot, "", out.name, p.desc.weight, "", "", {}};
+    n.attr.is_min = p.desc.is_min;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<TanhDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::TANH, -1, p.in.name, "", "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<ExpDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::EXP, -1, p.in.name, "", "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<LogDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::LOG, -1, p.in.name, "", "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<SqrtDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::SQRT, -1, p.in.name, "", "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<RsqrtDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::RSQRT, -1, p.in.name, "", "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<SqrDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::SQR, -1, p.in.name, "", "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<AbsDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::ABS, -1, p.in.name, "", "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<NegDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::NEG, -1, p.in.name, "", "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<CosDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::COS, -1, p.in.name, "", "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<SinDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::SIN, -1, p.in.name, "", "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<ClampDesc>& p, const Slot& out) {
+    OpNode n{OpType::CLAMP, -1, p.in.name, "", "", out.name, "", "", "", {}};
+    n.attr.clamp_min = p.desc.min_val;
+    n.attr.clamp_max = p.desc.max_val;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<SoftplusDesc>& p, const Slot& out) {
+    p.in.graph->emit({OpType::SOFTPLUS, -1, p.in.name, "", "", out.name, "", "", "", {}});
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<AddScalarDesc>& p, const Slot& out) {
+    OpNode n{OpType::ADD_SCALAR, -1, p.in.name, "", "", out.name, "", "", "", {}};
+    n.attr.scalar = p.desc.scalar;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<ReduceMeanDesc>& p, const Slot& out) {
+    OpNode n{OpType::REDUCE_MEAN, -1, p.in.name, "", "", out.name, "", "", "", {}};
+    n.attr.axis    = p.desc.axis;
+    n.attr.keepdim = p.desc.keepdim;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<ReduceSumDesc>& p, const Slot& out) {
+    OpNode n{OpType::REDUCE_SUM, -1, p.in.name, "", "", out.name, "", "", "", {}};
+    n.attr.axis    = p.desc.axis;
+    n.attr.keepdim = p.desc.keepdim;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<ReduceMaxDesc>& p, const Slot& out) {
+    OpNode n{OpType::REDUCE_MAX, -1, p.in.name, "", "", out.name, "", "", "", {}};
+    n.attr.axis    = p.desc.axis;
+    n.attr.keepdim = p.desc.keepdim;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<SoftmaxDesc>& p, const Slot& out) {
+    OpNode n{OpType::SOFTMAX, -1, p.in.name, "", "", out.name, "", "", "", {}};
+    n.attr.axis = p.desc.axis;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<MatmulDesc>& p, const Slot& out) {
+    OpNode n{OpType::MATMUL, -1, p.in.name, p.desc.other_slot, "", out.name, "", "", "", {}};
+    n.attr.transpose_b = p.desc.transpose_b;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<ConcatDesc>& p, const Slot& out) {
+    OpNode n{OpType::CONCAT, -1, p.in.name, p.desc.other_slot, p.desc.third_slot, out.name, "", "", "", {}};
+    n.attr.axis = p.desc.axis;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<RepeatDesc>& p, const Slot& out) {
+    OpNode n{OpType::REPEAT, -1, p.in.name, "", "", out.name, "", "", "", {}};
+    n.attr.repeats     = p.desc.repeats;
+    n.attr.axis        = p.desc.axis;
+    n.attr.reshape_dim = p.desc.reshape_dim;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<WhereDesc>& p, const Slot& out) {
+    OpNode n{OpType::WHERE, -1, p.in.name, p.desc.true_slot, p.desc.false_slot, out.name, "", "", "", {}};
+    n.attr.scalar = p.desc.scalar_fallback;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<Conv2dDesc>& p, const Slot& out) {
+    OpNode n{OpType::CONV2D, -1, p.in.name, "", "", out.name, p.desc.weight, p.desc.bias, "", {}};
+    n.attr = p.desc.attr;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<GroupNormDesc>& p, const Slot& out) {
+    OpNode n{OpType::GROUP_NORM, -1, p.in.name, "", "", out.name, p.desc.weight, p.desc.bias, "", {}};
+    n.attr = p.desc.attr;
+    p.in.graph->emit(std::move(n));
+    return out;
+}
+
+inline Slot operator>>(const PendingOp<Spatial2dDesc>& p, const Slot& out) {
+    OpNode n{OpType::SPATIAL_2D, -1, p.in.name, "", "", out.name, "", "", "", {}};
+    n.attr = p.desc.attr;
+    p.in.graph->emit(std::move(n));
     return out;
 }
 
