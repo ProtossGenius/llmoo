@@ -85,7 +85,9 @@ struct ActiveModelMeta {
 };
 
 std::unique_ptr<llmoo::Model>                   g_model;
-bool                                            g_wgpu_ready = false;
+std::string                                     g_backend_kind       = "wgpu"; // "wgpu" (default) | "cpu"
+std::string                                     g_model_backend_kind = "";
+bool                                            g_wgpu_ready         = false;
 llmoo::oom::OomLspSession                       g_lsp;
 std::unordered_map<std::string, std::vector<uint8_t>> g_vfs_bytes;
 std::unordered_map<std::string, std::string>    g_vfs_text;
@@ -997,14 +999,47 @@ bool parse_cfg_json_into(const char* cfg_json, llmoo::ModelConfig& cfg, std::str
     }
 }
 
-bool ensure_wgpu_model(std::string& err) {
-    if (!g_model) {
-        g_model = std::make_unique<llmoo::Model>();
+std::string active_backend_label() {
+    return (g_backend_kind == "cpu") ? "CPU" : "WebGPU";
+}
+
+std::string model_last_error_str() {
+#ifdef LLMOO_HAS_MULTI_BACKEND_SWITCH
+    if (g_model && !g_model->last_error().empty()) {
+        return g_model->last_error();
+    }
+#endif
+    return {};
+}
+
+std::string format_backend_error(const std::string& base_msg) {
+    const std::string detail = model_last_error_str();
+    return detail.empty() ? base_msg : (base_msg + ": " + detail);
+}
+
+bool ensure_active_model(std::string& err) {
+    if (g_backend_kind == "cpu") {
+#ifdef LLMOO_HAS_MULTI_BACKEND_SWITCH
+        if (!g_model || g_model_backend_kind != "cpu") {
+            g_model              = std::make_unique<llmoo::Model>(llmoo::create_cpu_backend());
+            g_model_backend_kind = "cpu";
+        }
+        return true;
+#else
+        err = "CPU backend switch requires LLMOO_HAS_MULTI_BACKEND_SWITCH support in core C++ headers.";
+        return false;
+#endif
+    }
+
+    if (!g_model || g_model_backend_kind != "wgpu") {
+        g_model              = std::make_unique<llmoo::Model>();
+        g_model_backend_kind = "wgpu";
     }
     const std::string bname = g_model->backend_name();
     g_wgpu_ready = (bname.find("unavailable") == std::string::npos);
     if (!g_wgpu_ready) {
-        err = "WebGPU adapter/device unavailable in this browser context (" + bname + ")";
+        err = "WebGPU adapter/device unavailable in this browser context (" + bname +
+              "). Switch the top-bar backend selector to CPU (WASM) to compile, train, and run without WebGPU.";
         return false;
     }
     return true;
@@ -1016,8 +1051,8 @@ bool init_model_from_oom_internal(const std::string& path_norm,
                                   uint32_t seed,
                                   json& out_json) {
     std::string err;
-    if (!ensure_wgpu_model(err)) {
-        out_json = {{"ok", false}, {"error", err}};
+    if (!ensure_active_model(err)) {
+        out_json = {{"ok", false}, {"backend_kind", g_backend_kind}, {"error", err}};
         return false;
     }
 
@@ -1059,14 +1094,14 @@ bool init_model_from_oom_internal(const std::string& path_norm,
 
     const uint64_t total_params = count_param_specs(params);
     const uint64_t f32_bytes    = total_params * 4ULL;
-    // Safety guard against accidentally allocating multi-GB LLM weights (e.g. Qwen3-4B) from scratch in browser WebGPU
+    // Safety guard against accidentally allocating multi-GB LLM weights (e.g. Qwen3-4B) from scratch in browser WASM
     constexpr uint64_t kMaxBrowserInitBytes = 512ULL * 1024ULL * 1024ULL;
     if (f32_bytes > kMaxBrowserInitBytes) {
         std::ostringstream msg;
         msg << "Architecture '" << arch_name << "' declares " << total_params
             << " parameters (" << std::fixed << std::setprecision(1)
             << (static_cast<double>(f32_bytes) / (1024.0 * 1024.0))
-            << " MiB F32), exceeding the 512 MiB browser WebGPU scratch-init safety limit. "
+            << " MiB F32), exceeding the 512 MiB browser " << active_backend_label() << " scratch-init safety limit. "
             << "Use Compile for static IR inspection, load a quantized weight file, or override smaller dimensions in config.";
         out_json = {
             {"ok", false},
@@ -1083,7 +1118,14 @@ bool init_model_from_oom_internal(const std::string& path_norm,
     cfg.set("arch", reg_arch);
 
     if (!g_model->init_empty(cfg, static_cast<uint64_t>(seed))) {
-        out_json = {{"ok", false}, {"error", "Model::init_empty failed on WebGPU backend for arch '" + reg_arch + "'"}};
+        const std::string base_err =
+            "Model::init_empty failed on " + active_backend_label() + " backend for arch '" + reg_arch + "'";
+        out_json = {
+            {"ok", false},
+            {"backend_kind", g_backend_kind},
+            {"backend_name", g_model->backend_name()},
+            {"error", format_backend_error(base_err)},
+        };
         return false;
     }
 
@@ -1098,6 +1140,7 @@ bool init_model_from_oom_internal(const std::string& path_norm,
     out_json = {
         {"ok",           true},
         {"arch",         g_meta.arch},
+        {"backend_kind", g_backend_kind},
         {"backend_name", g_model->backend_name()},
         {"param_count",  g_meta.param_count},
         {"input_mode",   g_meta.input_mode},
@@ -1140,22 +1183,105 @@ EMSCRIPTEN_KEEPALIVE
 const char* llmoo_init_webgpu() {
     ensure_lsp_model_reader();
     std::string err;
-    if (!ensure_wgpu_model(err)) {
+    if (!ensure_active_model(err)) {
         return ret_json({
-            {"ok", false},
-            {"has_webgpu", false},
-            {"backend_name", g_model ? g_model->backend_name() : "WGPU(unavailable)"},
-            {"error", err},
+            {"ok",           false},
+            {"has_webgpu",   g_wgpu_ready},
+            {"backend_kind", g_backend_kind},
+            {"backend_name", g_model ? g_model->backend_name() : (g_backend_kind == "cpu" ? "CPU" : "WGPU(unavailable)")},
+            {"formats",      llmoo::data::DatasetLoaderRegistry::instance().list_formats()},
+            {"error",        err},
         });
     }
     const llmoo::HardwareSpec hw = g_model->hardware_spec();
     return ret_json({
         {"ok",           true},
-        {"has_webgpu",   true},
+        {"has_webgpu",   g_wgpu_ready},
+        {"backend_kind", g_backend_kind},
         {"backend_name", g_model->backend_name()},
         {"device_name",  hw.device_name},
         {"vram_bytes",   hw.vram_bytes},
         {"formats",      llmoo::data::DatasetLoaderRegistry::instance().list_formats()},
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_set_backend(const char* kind) {
+    ensure_lsp_model_reader();
+    const std::string target = kind ? to_lower_str(std::string(kind)) : std::string();
+    if (target != "wgpu" && target != "cpu") {
+        return ret_json({
+            {"ok",           false},
+            {"backend_kind", g_backend_kind},
+            {"backend_name", g_model ? g_model->backend_name() : (g_backend_kind == "cpu" ? "CPU" : "WGPU(unavailable)")},
+            {"has_webgpu",   g_wgpu_ready},
+            {"error",        "Invalid backend kind '" + target + "' (expected 'wgpu' or 'cpu')."},
+        });
+    }
+
+    // Stop any active training and reset model readiness before swapping backend
+    g_train.active = false;
+    g_train.ds     = llmoo::data::LoadedDataset{};
+    g_train.indices.clear();
+    g_meta.ready = false;
+
+    if (target == "cpu") {
+#ifdef LLMOO_HAS_MULTI_BACKEND_SWITCH
+        g_backend_kind       = "cpu";
+        g_model              = std::make_unique<llmoo::Model>(llmoo::create_cpu_backend());
+        g_model_backend_kind = "cpu";
+        return ret_json({
+            {"ok",           true},
+            {"backend_kind", g_backend_kind},
+            {"backend_name", g_model->backend_name()},
+            {"has_webgpu",   g_wgpu_ready},
+        });
+#else
+        return ret_json({
+            {"ok",           false},
+            {"backend_kind", g_backend_kind},
+            {"backend_name", g_model ? g_model->backend_name() : "WGPU(Browser)"},
+            {"has_webgpu",   g_wgpu_ready},
+            {"error",        "CPU backend switch requires LLMOO_HAS_MULTI_BACKEND_SWITCH support."},
+        });
+#endif
+    }
+
+    // target == "wgpu"
+    g_backend_kind       = "wgpu";
+    g_model              = std::make_unique<llmoo::Model>();
+    g_model_backend_kind = "wgpu";
+    const std::string bname = g_model->backend_name();
+    g_wgpu_ready = (bname.find("unavailable") == std::string::npos);
+    if (!g_wgpu_ready) {
+        return ret_json({
+            {"ok",           false},
+            {"backend_kind", g_backend_kind},
+            {"backend_name", bname},
+            {"has_webgpu",   false},
+            {"error",        "WebGPU adapter/device unavailable in this browser context (" + bname +
+                             "). Switch the top-bar backend selector to CPU (WASM) to continue without WebGPU."},
+        });
+    }
+    return ret_json({
+        {"ok",           true},
+        {"backend_kind", g_backend_kind},
+        {"backend_name", bname},
+        {"has_webgpu",   true},
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_get_backend() {
+    ensure_lsp_model_reader();
+    const std::string bname = g_model
+        ? std::string(g_model->backend_name())
+        : (g_backend_kind == "cpu" ? "CPU" : "WGPU(Browser)");
+    return ret_json({
+        {"ok",           true},
+        {"backend_kind", g_backend_kind},
+        {"backend_name", bname},
+        {"has_webgpu",   g_wgpu_ready},
     });
 }
 
@@ -1542,7 +1668,9 @@ const char* llmoo_compile_oom(const char* path, const char* source, const char* 
     }
 
     llmoo::TargetCapabilities caps;
-    caps.target_name              = g_model ? g_model->backend_name() : "WGPU(Browser)";
+    caps.target_name              = (g_backend_kind == "cpu")
+                                        ? "CPU(WASM)"
+                                        : (g_model ? g_model->backend_name() : "WGPU(Browser)");
     caps.fuse_qkv                 = true;
     caps.fuse_parallel_linear     = true;
     caps.fuse_gate_up_swiglu      = true;
@@ -1583,6 +1711,17 @@ const char* llmoo_compile_oom(const char* path, const char* source, const char* 
     std::string input_mode;
     int in_dim = 0, out_dim = 0;
     detect_io_from_compiled(compiled, cfg, input_mode, in_dim, out_dim);
+    if (in_dim <= 0 && mod.forward_fn.present) {
+        for (const auto& fp : mod.forward_fn.params) {
+            if (!fp.is_arch && fp.tensor_type && !fp.tensor_type->dims.empty()) {
+                const auto& last_d = fp.tensor_type->dims.back();
+                if (last_d.expr && last_d.expr->kind == llmoo::oom::Expr::Kind::IntLit && last_d.expr->int_val > 0) {
+                    in_dim = static_cast<int>(last_d.expr->int_val);
+                    break;
+                }
+            }
+        }
+    }
     const json ir_xray = build_compiled_ir_xray_json(compiled);
     std::string ir_text = format_compiled_ir_text(compiled, &params, param_count, mod.train_fn.present);
     if (ir_xray.contains("report_en") && ir_xray["report_en"].is_string()) {
@@ -1607,6 +1746,8 @@ const char* llmoo_compile_oom(const char* path, const char* source, const char* 
     return ret_json({
         {"ok",                true},
         {"arch",              arch_name},
+        {"backend_kind",      g_backend_kind},
+        {"backend_name",      caps.target_name},
         {"ir_text",           ir_text},
         {"ir_xray",           ir_xray},
         {"use_sync",          use_sync_to_json(sync)},
@@ -1657,8 +1798,8 @@ const char* llmoo_load_model_from_vfs(const char* model_path,
                                       int         max_ctx) {
     g_train.active = false;
     std::string err;
-    if (!ensure_wgpu_model(err)) {
-        return ret_json({{"ok", false}, {"error", err}});
+    if (!ensure_active_model(err)) {
+        return ret_json({{"ok", false}, {"backend_kind", g_backend_kind}, {"error", err}});
     }
 
     const std::string m_norm = norm_vpath(model_path ? model_path : "");
@@ -1737,9 +1878,13 @@ const char* llmoo_load_model_from_vfs(const char* model_path,
         m_norm);
 
     if (!ok) {
+        const std::string base_err =
+            "Model::init_from_memory failed on " + active_backend_label() + " backend for '" + m_norm + "'";
         return ret_json({
             {"ok", false},
-            {"error", "Model::init_from_memory failed for '" + m_norm + "'"},
+            {"backend_kind", g_backend_kind},
+            {"backend_name", g_model->backend_name()},
+            {"error", format_backend_error(base_err)},
         });
     }
 
@@ -1755,6 +1900,7 @@ const char* llmoo_load_model_from_vfs(const char* model_path,
     return ret_json({
         {"ok",                     true},
         {"arch",                   g_meta.arch},
+        {"backend_kind",           g_backend_kind},
         {"backend_name",           g_model->backend_name()},
         {"vocab_size",             g_model->vocab_size()},
         {"param_count",            g_meta.param_count},
@@ -1800,8 +1946,8 @@ const char* llmoo_start_training(const char* oom_path,
                                  int         reuse_loaded_model) {
     g_train = TrainSession{};
     std::string err;
-    if (!ensure_wgpu_model(err)) {
-        return ret_json({{"ok", false}, {"error", err}});
+    if (!ensure_active_model(err)) {
+        return ret_json({{"ok", false}, {"backend_kind", g_backend_kind}, {"error", err}});
     }
 
     const std::string norm     = norm_vpath(oom_path ? oom_path : "<script.oom>");
@@ -1919,6 +2065,8 @@ const char* llmoo_start_training(const char* oom_path,
     return ret_json({
         {"ok",                true},
         {"arch",              g_meta.arch},
+        {"backend_kind",      g_backend_kind},
+        {"backend_name",      g_model->backend_name()},
         {"param_count",       g_meta.param_count},
         {"reused_model",      can_reuse},
         {"dataset_format",    g_train.spec.dataset_format},
@@ -1988,7 +2136,12 @@ const char* llmoo_train_next_step() {
 
     if (!step_ok) {
         g_train.active = false;
-        return ret_json({{"ok", false}, {"done", true}, {"error", "WebGPU training step failed"}});
+        return ret_json({
+            {"ok", false},
+            {"done", true},
+            {"backend_kind", g_backend_kind},
+            {"error", format_backend_error(active_backend_label() + " training step failed")},
+        });
     }
 
     g_train.step_in_epoch  += 1;
@@ -2180,7 +2333,7 @@ const char* llmoo_evaluate_dataset_samples(const char* oom_path,
             g_model->reset_caches();
             std::vector<float> logits;
             if (!g_model->forward_tokens(tokens, 0, logits) || logits.empty()) {
-                return ret_json({{"ok", false}, {"error", "WebGPU forward_tokens failed during dataset validation"}});
+                return ret_json({{"ok", false}, {"error", format_backend_error(active_backend_label() + " forward_tokens failed during dataset validation")}});
             }
             const size_t row_off = (logits.size() >= static_cast<size_t>(vocab))
                 ? (logits.size() - static_cast<size_t>(vocab))
@@ -2241,7 +2394,7 @@ const char* llmoo_evaluate_dataset_samples(const char* oom_path,
                                        xs.begin() + static_cast<std::ptrdiff_t>(x_end));
             std::vector<float> logits;
             if (!g_model->forward_batch(batch_x, cur_bs, logits) || logits.empty()) {
-                return ret_json({{"ok", false}, {"error", "WebGPU forward_batch failed during dataset validation"}});
+                return ret_json({{"ok", false}, {"error", format_backend_error(active_backend_label() + " forward_batch failed during dataset validation")}});
             }
             const int out_dim = static_cast<int>(logits.size() / static_cast<size_t>(cur_bs));
             if (out_dim <= 0) {
@@ -2319,7 +2472,7 @@ const char* llmoo_compute_tensor(const float* data, int n_floats) {
 
     const auto t0 = std::chrono::steady_clock::now();
     if (!g_model->forward_batch(inp, batch_size, logits)) {
-        return ret_json({{"ok", false}, {"error", "WebGPU forward_batch failed"}});
+        return ret_json({{"ok", false}, {"error", format_backend_error(active_backend_label() + " forward_batch failed")}});
     }
     const double elapsed_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count();
@@ -2423,7 +2576,7 @@ const char* llmoo_compute_tokens(const int32_t* tokens, int n_tokens, int max_to
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<float> logits;
     if (!g_model->forward_tokens(in_toks, 0, logits)) {
-        return ret_json({{"ok", false}, {"error", "WebGPU forward_tokens failed"}});
+        return ret_json({{"ok", false}, {"error", format_backend_error(active_backend_label() + " forward_tokens failed")}});
     }
 
     const int n_gen = std::max(1, std::min(max_tokens > 0 ? max_tokens : 16, 256));
@@ -2530,7 +2683,7 @@ const char* llmoo_compute_audio_asr(const uint8_t* wav_data, uint32_t wav_size, 
         std::vector<float> mel_in(mel.begin(), mel.begin() + static_cast<size_t>(run_frames) * 80u);
         std::vector<float> logits;
         if (!g_model->forward_batch(mel_in, run_frames, logits) || logits.empty()) {
-            return ret_json({{"ok", false}, {"error", "WebGPU Whisper forward_batch failed"}});
+            return ret_json({{"ok", false}, {"error", format_backend_error(active_backend_label() + " Whisper forward_batch failed")}});
         }
         ran_wgpu_model = true;
         logits_min = logits[0];
@@ -2629,7 +2782,7 @@ const char* llmoo_compute_audio_tts(const char* prompt_or_tokens, const char* vo
 
         g_model->reset_caches();
         if (!g_model->forward_tokens(toks, 0, mel_frames) || mel_frames.empty()) {
-            return ret_json({{"ok", false}, {"error", "WebGPU Codec-TTS forward_tokens failed"}});
+            return ret_json({{"ok", false}, {"error", format_backend_error(active_backend_label() + " Codec-TTS forward_tokens failed")}});
         }
         ran_wgpu_model = true;
         n_mel_frames = std::max(1, static_cast<int>(mel_frames.size()) / 80);
@@ -2763,7 +2916,7 @@ const char* llmoo_compute_image_gen(const char* prompt_or_latent_json, int width
 
     std::vector<float> patch_out;
     if (!g_model->forward_batch(latents, n_patches, patch_out) || patch_out.empty()) {
-        return ret_json({{"ok", false}, {"error", "WebGPU DiT forward_batch failed"}});
+        return ret_json({{"ok", false}, {"error", format_backend_error(active_backend_label() + " DiT forward_batch failed")}});
     }
 
     bool finite_ok = true;

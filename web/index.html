@@ -201,9 +201,15 @@
         <!-- Top Run Bar -->
         <header id="run-bar" class="run-bar" aria-label="运行栏">
           <div class="run-bar-row">
-            <div id="wgpu-badge" class="wgpu-badge booting" title="WebGPU 后端适配器状态">
-              <span class="status-dot"></span>
-              <span id="wgpu-badge-text">正在初始化 WebGPU...</span>
+            <div class="backend-group">
+              <div id="wgpu-badge" class="wgpu-badge booting" title="WebGPU 后端适配器状态">
+                <span class="status-dot"></span>
+                <span id="wgpu-badge-text">正在初始化 WebGPU...</span>
+              </div>
+              <select id="backend-select" class="select-ctrl select-backend" aria-label="计算后端" title="切换计算后端（默认 WebGPU，可选 CPU WASM）">
+                <option value="wgpu" selected>WebGPU (默认)</option>
+                <option value="cpu">CPU (WASM)</option>
+              </select>
             </div>
 
             <div class="run-controls">

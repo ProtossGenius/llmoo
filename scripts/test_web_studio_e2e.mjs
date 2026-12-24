@@ -258,7 +258,15 @@ function verifyDistCacheBusting() {
     }
   }
   walkArch(archDir);
-  assert(expectedArchFiles.length >= 18, 'Expected >= 18 arch/*.oom + arch/blocks/*.oom files, found ' + expectedArchFiles.length);
+  assert(expectedArchFiles.length === 25, 'Expected 25 arch/*.oom + arch/blocks/*.oom files, found ' + expectedArchFiles.length);
+  assert(!expectedArchFiles.includes('arch/blocks/custom_moe.oom'), 'arch/blocks/custom_moe.oom must NOT exist');
+  assert(!distPreload.includes('"path":"arch/blocks/custom_moe.oom"'), 'vfs_text_preload must NOT contain arch/blocks/custom_moe.oom');
+  for (const lockedDoc of ['README.md', 'README_ZH.md', 'OOM-AGENT.md']) {
+    assert(
+      distPreload.includes(`"path":"${lockedDoc}","kind":"doc","locked":true`),
+      'vfs_text_preload missing locked doc: ' + lockedDoc
+    );
+  }
   for (const rel of expectedArchFiles) {
     assert(distPreload.includes(`"path":"${rel}"`), 'vfs_text_preload missing bundled arch file: ' + rel);
   }
@@ -379,6 +387,9 @@ async function main() {
         githubTarget: document.getElementById('link-github-repo')?.getAttribute('target'),
         githubHasSvg: Boolean(document.querySelector('#link-github-repo svg')),
         acceptKeyDefault: document.getElementById('select-accept-key')?.value,
+        backendDefault: document.getElementById('backend-select')?.value,
+        backendWgpuOptEn: document.querySelector('#backend-select option[value="wgpu"]')?.textContent?.trim(),
+        backendCpuOptEn: document.querySelector('#backend-select option[value="cpu"]')?.textContent?.trim(),
         vimDefault: st.vimEnabled,
         validateInRunBar: Boolean(document.querySelector('#run-bar #btn-validate-dataset')),
         validateInGameDetail: Boolean(document.querySelector('#game-level-detail #btn-validate-dataset')),
@@ -396,6 +407,16 @@ async function main() {
     assert(t0Snap.githubHref === 'https://github.com/ProtossGenius/llmoo' && t0Snap.githubTarget === '_blank' && t0Snap.githubHasSvg,
       'GitHub repo link invalid: ' + JSON.stringify(t0Snap));
     assert(t0Snap.acceptKeyDefault === 'tab', 'Default accept key must be tab, got: ' + t0Snap.acceptKeyDefault);
+    assert(
+      t0Snap.backendDefault === 'wgpu' &&
+        t0Snap.backendWgpuOptEn === 'WebGPU (Default)' &&
+        t0Snap.backendCpuOptEn === 'CPU (WASM)',
+      'Default #backend-select must be wgpu with EN labels, got: ' + JSON.stringify({
+        backendDefault: t0Snap.backendDefault,
+        wgpuOpt: t0Snap.backendWgpuOptEn,
+        cpuOpt: t0Snap.backendCpuOptEn,
+      })
+    );
     assert(t0Snap.vimDefault === true, 'Vim should default to enabled via editor.json');
     assert(!t0Snap.validateInRunBar, '#btn-validate-dataset MUST NOT be in Right Pane #run-bar!');
     assert(t0Snap.validateInGameDetail, '#btn-validate-dataset MUST be in Left Level Panel #game-level-detail on Lv 1!');
@@ -437,9 +458,11 @@ async function main() {
       search: window.location.search,
       compileText: document.getElementById('btn-compile')?.textContent?.trim(),
       formatText: document.getElementById('btn-format-oom')?.textContent?.trim(),
+      backendWgpuOptZh: document.querySelector('#backend-select option[value="wgpu"]')?.textContent?.trim(),
     })`);
     assert(afterLangToggle.sentinel === 777 && afterLangToggle.lang === 'zh' &&
-      afterLangToggle.search.includes('lang=zh') && afterLangToggle.compileText.includes('编译') && afterLangToggle.formatText === '格式化',
+      afterLangToggle.search.includes('lang=zh') && afterLangToggle.compileText.includes('编译') &&
+      afterLangToggle.formatText === '格式化' && afterLangToggle.backendWgpuOptZh === 'WebGPU (默认)',
       'Live #btn-lang-toggle EN -> ZH switch failed: ' + JSON.stringify(afterLangToggle));
     await cdp.evalJs(`window.__llmooStudio.setSidebarTab('vfs')`);
 
@@ -1184,6 +1207,238 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
     const expSt = await cdp.evalJs(`window.__llmooStudio.getState().lastExport`);
     assert(expSt.ok && expSt.size > 100000, 'Safetensors export invalid: ' + JSON.stringify(expSt));
     console.log(`[e2e] 6. Mid-training Modal + MNIST Compute + Export (GGUF=${expGguf.size}B, ST=${expSt.size}B) PASS`);
+
+    // =========================================================================
+    // 7. Multi-Backend Runtime Switch (WebGPU Default <-> CPU WASM)
+    //    + User's Multi-Scale MNIST `.oom` (reshape + avg_pool2d + concat + rmsnorm + relu + linear + fn train)
+    // =========================================================================
+    const initialBackendSnap = await cdp.evalJs(`(async () => ({
+      selectVal: document.getElementById('backend-select')?.value,
+      stateKind: window.__llmooStudio.getState().backendKind,
+      rpcBackend: await window.__llmooStudio.getBackend(),
+    }))()`);
+    assert(
+      initialBackendSnap.selectVal === 'wgpu' &&
+        initialBackendSnap.stateKind === 'wgpu' &&
+        initialBackendSnap.rpcBackend?.ok === true &&
+        initialBackendSnap.rpcBackend?.backend_kind === 'wgpu',
+      'Expected default backend to be wgpu before switch test: ' + JSON.stringify(initialBackendSnap)
+    );
+
+    // 7a. Switch #backend-select -> "cpu" and verify #wgpu-badge + tooltips + RPC backend
+    await cdp.evalJs(`(() => {
+      const sel = document.getElementById('backend-select');
+      sel.value = 'cpu';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await waitForCondition(
+      cdp,
+      `window.__llmooStudio.getState().backendKind === 'cpu' && document.getElementById('wgpu-badge-text').textContent.includes('CPU')`,
+      10000,
+      'backend switch to CPU (WASM)'
+    );
+    const cpuSwitchSnap = await cdp.evalJs(`(async () => ({
+      selectVal: document.getElementById('backend-select')?.value,
+      badgeClass: document.getElementById('wgpu-badge')?.className || '',
+      badgeText: document.getElementById('wgpu-badge-text')?.textContent?.trim() || '',
+      trainTitle: document.getElementById('btn-train')?.title || '',
+      outputText: document.getElementById('output-text')?.textContent || '',
+      rpcBackend: await window.__llmooStudio.getBackend(),
+    }))()`);
+    assert(
+      cpuSwitchSnap.selectVal === 'cpu' &&
+        cpuSwitchSnap.badgeClass.includes('cpu') &&
+        cpuSwitchSnap.badgeText.includes('CPU') &&
+        cpuSwitchSnap.trainTitle.includes('CPU') &&
+        cpuSwitchSnap.rpcBackend?.ok === true &&
+        cpuSwitchSnap.rpcBackend?.backend_kind === 'cpu',
+      'Switching #backend-select to cpu failed: ' + JSON.stringify(cpuSwitchSnap)
+    );
+
+    // 7b. Create & compile user's exact `mnist_multiscale` .oom on CPU (WASM) with 0 errors & in_dim === 784
+    const mnistMultiscaleOom = `@arch("mnist_multiscale")
+
+fn arch(cfg: Config) -> Arch {
+    let hidden  = cfg.int("hidden", 64);
+    let out_dim = cfg.int("out_dim", 10);
+
+    weight norm_w("norm.weight"): f32[1029] init(ones);
+    weight fc1("fc1.weight"):     f32[1029, hidden] init(he_normal);
+    weight fc1_bias("fc1.bias"):  f32[hidden] init(zeros);
+    weight fc2("fc2.weight"):     f32[hidden, out_dim] init(xavier_uniform);
+    weight fc2_bias("fc2.bias"):  f32[out_dim] init(zeros);
+}
+
+fn forward(a: Arch, x: f32[B, 784]) -> f32[B, a.out_dim] {
+    let img28  = x >> reshape(1);
+    let pool14 = img28 >> avg_pool2d(kernel=2, stride=2, in_h=28, in_w=28);
+    let img14  = pool14 >> reshape(196);
+    let pool7  = pool14 >> avg_pool2d(kernel=2, stride=2, in_h=14, in_w=14);
+    let img7   = pool7 >> reshape(49);
+    let fused  = x >> concat(img14, axis=-1) >> concat(img7, axis=-1);
+    let h      = fused >> rmsnorm(a.norm_w) >> relu() >> linear(a.fc1, a.fc1_bias) >> relu();
+    return h >> linear(a.fc2, a.fc2_bias);
+}
+
+fn train(a: Arch, cfg: Config) -> TrainSpec {
+    let data = dataset(
+        format="idx",
+        images="data/mnist/train-images-idx3-ubyte",
+        labels="data/mnist/train-labels-idx1-ubyte",
+        val_images="data/mnist/t10k-images-idx3-ubyte",
+        val_labels="data/mnist/t10k-labels-idx1-ubyte",
+        normalize=255.0,
+        num_classes=10
+    );
+    let opt = optimizer(type="adamw", lr=0.005, weight_decay=0.0001);
+    let ckpt = checkpoint(path="mnist_multiscale.gguf", format="gguf", save_best=true);
+    return train_spec(
+        data=data,
+        optimizer=opt,
+        checkpoint=ckpt,
+        loss="cross_entropy",
+        epochs=1,
+        batch_size=64,
+        log_every=1,
+        metrics=["loss", "accuracy"]
+    );
+}
+`;
+    await cdp.evalJs(`
+      document.getElementById('btn-new-file').click();
+      document.getElementById('new-file-name-input').value = 'experiments/mnist_multiscale.oom';
+      document.getElementById('new-file-create-btn').click();
+    `);
+    await waitForCondition(
+      cdp,
+      `window.__llmooStudio.getState().activePath === 'experiments/mnist_multiscale.oom'`,
+      8000,
+      'mnist_multiscale.oom created and opened'
+    );
+    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(mnistMultiscaleOom)})`);
+    const msCompileCpu = await cdp.evalJs(`window.__llmooStudio.compileCurrent()`);
+    const msErrsCpu = (msCompileCpu?.diagnostics || []).filter((d) => d.severity === 1);
+    assert(
+      msCompileCpu &&
+        msCompileCpu.ok === true &&
+        msErrsCpu.length === 0 &&
+        msCompileCpu.in_dim === 784 &&
+        msCompileCpu.out_dim === 10 &&
+        msCompileCpu.backend_kind === 'cpu' &&
+        String(msCompileCpu.ir_text || '').includes('CPU(WASM)'),
+      'mnist_multiscale CPU compile failed: ' + JSON.stringify({
+        ok: msCompileCpu?.ok,
+        in_dim: msCompileCpu?.in_dim,
+        out_dim: msCompileCpu?.out_dim,
+        backend_kind: msCompileCpu?.backend_kind,
+        errs: msErrsCpu,
+        human_error: msCompileCpu?.human_error,
+      })
+    );
+
+    // Run training steps on CPU (WASM) and verify finite decreasing/valid loss!
+    await cdp.evalJs(`document.getElementById('btn-train').click()`);
+    await waitForCondition(
+      cdp,
+      `window.__llmooStudio.getState().isTraining === false && window.__llmooStudio.getState().lastTrainMetrics?.done === true && document.getElementById('output-text').textContent.includes('llmoo CPU (WASM) Training (mnist_multiscale)')`,
+      90000,
+      'mnist_multiscale CPU training done'
+    );
+    const msCpuTrainSnap = await cdp.evalJs(`({
+      metrics: window.__llmooStudio.getState().lastTrainMetrics,
+      outputText: document.getElementById('output-text')?.textContent || '',
+    })`);
+    const cpuLossMatches = Array.from(msCpuTrainSnap.outputText.matchAll(/(?:^|\s)loss=([0-9]+(?:\.[0-9]+)?)/g)).map((m) => parseFloat(m[1]));
+    assert(
+      msCpuTrainSnap.metrics &&
+        msCpuTrainSnap.metrics.ok === true &&
+        Number.isFinite(msCpuTrainSnap.metrics.loss) &&
+        msCpuTrainSnap.metrics.loss > 0 &&
+        cpuLossMatches.length >= 2 &&
+        cpuLossMatches.every((v) => Number.isFinite(v)) &&
+        cpuLossMatches[cpuLossMatches.length - 1] < cpuLossMatches[0] &&
+        msCpuTrainSnap.outputText.includes('CPU (WASM)'),
+      'mnist_multiscale CPU training failed or loss did not decrease: ' + JSON.stringify({
+        metrics: msCpuTrainSnap.metrics,
+        firstLoss: cpuLossMatches[0],
+        lastLoss: cpuLossMatches[cpuLossMatches.length - 1],
+        count: cpuLossMatches.length,
+      })
+    );
+    console.log(
+      `[e2e] 7a. CPU (WASM) backend switch + mnist_multiscale compile (in_dim=${msCompileCpu.in_dim}) + train PASS (loss ${cpuLossMatches[0].toFixed(4)} -> ${cpuLossMatches[cpuLossMatches.length - 1].toFixed(4)})`
+    );
+
+    // 7c. Switch #backend-select back -> "wgpu" and verify compile & training on WebGPU cleanly as well!
+    await cdp.evalJs(`(() => {
+      const sel = document.getElementById('backend-select');
+      sel.value = 'wgpu';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await waitForCondition(
+      cdp,
+      `window.__llmooStudio.getState().backendKind === 'wgpu' && !document.getElementById('wgpu-badge').classList.contains('cpu')`,
+      10000,
+      'backend switch back to WebGPU'
+    );
+    const wgpuSwitchSnap = await cdp.evalJs(`(async () => ({
+      selectVal: document.getElementById('backend-select')?.value,
+      badgeClass: document.getElementById('wgpu-badge')?.className || '',
+      badgeText: document.getElementById('wgpu-badge-text')?.textContent?.trim() || '',
+      trainTitle: document.getElementById('btn-train')?.title || '',
+      wgpuReady: window.__llmooStudio.getState().wgpuReady,
+      rpcBackend: await window.__llmooStudio.getBackend(),
+    }))()`);
+    assert(
+      wgpuSwitchSnap.selectVal === 'wgpu' &&
+        wgpuSwitchSnap.rpcBackend?.ok === true &&
+        wgpuSwitchSnap.rpcBackend?.backend_kind === 'wgpu',
+      'Switching #backend-select back to wgpu failed: ' + JSON.stringify(wgpuSwitchSnap)
+    );
+
+    if (wgpuSwitchSnap.wgpuReady) {
+      assert(
+        wgpuSwitchSnap.badgeClass.includes('ready') && wgpuSwitchSnap.trainTitle.includes('WebGPU'),
+        'WebGPU badge/tooltip did not restore cleanly: ' + JSON.stringify(wgpuSwitchSnap)
+      );
+      const msCompileWgpu = await cdp.evalJs(`window.__llmooStudio.compileCurrent()`);
+      assert(
+        msCompileWgpu && msCompileWgpu.ok === true && msCompileWgpu.in_dim === 784 && msCompileWgpu.backend_kind === 'wgpu',
+        'mnist_multiscale WebGPU compile failed: ' + JSON.stringify(msCompileWgpu)
+      );
+      await cdp.evalJs(`document.getElementById('btn-train').click()`);
+      await waitForCondition(
+        cdp,
+        `window.__llmooStudio.getState().isTraining === false && window.__llmooStudio.getState().lastTrainMetrics?.done === true && document.getElementById('output-text').textContent.includes('llmoo WebGPU Training (mnist_multiscale)')`,
+        90000,
+        'mnist_multiscale WebGPU training done'
+      );
+      const msWgpuTrainSnap = await cdp.evalJs(`({
+        metrics: window.__llmooStudio.getState().lastTrainMetrics,
+        outputText: document.getElementById('output-text')?.textContent || '',
+      })`);
+      const wgpuLossMatches = Array.from(msWgpuTrainSnap.outputText.matchAll(/(?:^|\s)loss=([0-9]+(?:\.[0-9]+)?)/g)).map((m) => parseFloat(m[1]));
+      assert(
+        msWgpuTrainSnap.metrics &&
+          msWgpuTrainSnap.metrics.ok === true &&
+          Number.isFinite(msWgpuTrainSnap.metrics.loss) &&
+          msWgpuTrainSnap.metrics.loss > 0 &&
+          wgpuLossMatches.length >= 2 &&
+          wgpuLossMatches.every((v) => Number.isFinite(v)) &&
+          wgpuLossMatches[wgpuLossMatches.length - 1] < wgpuLossMatches[0] &&
+          msWgpuTrainSnap.outputText.includes('WebGPU'),
+        'mnist_multiscale WebGPU training failed: ' + JSON.stringify({
+          metrics: msWgpuTrainSnap.metrics,
+          firstLoss: wgpuLossMatches[0],
+          lastLoss: wgpuLossMatches[wgpuLossMatches.length - 1],
+        })
+      );
+      console.log(
+        `[e2e] 7b. Switch back to WebGPU + mnist_multiscale compile (in_dim=${msCompileWgpu.in_dim}) + train PASS (loss ${wgpuLossMatches[0].toFixed(4)} -> ${wgpuLossMatches[wgpuLossMatches.length - 1].toFixed(4)})`
+      );
+    } else {
+      console.log('[e2e] 7b. Switch back to WebGPU verified (Chromium WebGPU unavailable in this env; skipped GPU steps)');
+    }
 
     assert(externalRequests.length === 0, 'Forbidden external network requests detected: ' + JSON.stringify(externalRequests));
     assert(pageErrors.length === 0, 'Uncaught page errors: ' + JSON.stringify(pageErrors));

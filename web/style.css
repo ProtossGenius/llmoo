@@ -1887,6 +1887,14 @@ mover > :first-child {
 .run-bar { padding: 6px 10px; background: var(--bg-panel); border-bottom: 1px solid var(--border); flex-shrink: 0; }
 .run-bar-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
 
+.backend-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  min-width: 0;
+}
+
 .wgpu-badge {
   display: inline-flex;
   align-items: center;
@@ -1898,7 +1906,7 @@ mover > :first-child {
   font-family: var(--font-mono);
   background: var(--bg-elev);
   border: 1px solid var(--border-strong);
-  max-width: 215px;
+  max-width: 192px;
 }
 
 #wgpu-badge-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1906,8 +1914,26 @@ mover > :first-child {
 .wgpu-badge.booting .status-dot { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
 .wgpu-badge.ready .status-dot { background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
 .wgpu-badge.ready { border-color: rgba(52, 211, 153, 0.35); color: #d1fae5; }
+.wgpu-badge.cpu .status-dot { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+.wgpu-badge.cpu { border-color: rgba(56, 189, 248, 0.48); background: rgba(14, 165, 233, 0.14); color: #bae6fd; }
+.wgpu-badge.warn .status-dot { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+.wgpu-badge.warn { border-color: rgba(251, 191, 36, 0.48); background: rgba(251, 191, 36, 0.12); color: #fde68a; }
 .wgpu-badge.error .status-dot { background: var(--rose); box-shadow: 0 0 8px var(--rose); }
 .wgpu-badge.error { border-color: rgba(251, 113, 133, 0.4); color: #fecdd3; }
+
+.select-backend {
+  height: 27px;
+  padding: 0 7px;
+  font-size: 11px;
+  font-weight: 600;
+  max-width: 142px;
+  background: var(--bg-elev);
+  border-color: var(--border-strong);
+}
+
+.select-backend:hover {
+  border-color: var(--accent);
+}
 
 .run-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
 .control-group { display: inline-flex; align-items: center; gap: 4px; }
