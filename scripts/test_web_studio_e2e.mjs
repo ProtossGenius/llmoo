@@ -361,7 +361,8 @@ async function main() {
     });
 
     // =========================================================================
-    // 1. Navigate with ?lang=en -> Verify Full English Boot + 11 Levels + ?lang=zh Live Toggle + WebGPU Boot
+    // 1. Navigate with ?lang=en -> Verify Left-First Default `Levels & Ops` Tab,
+    //    Full English Boot + 11 Levels + Zero Metaphor Audit + block Syntax + ?lang=zh Live Toggle + WebGPU Boot
     // =========================================================================
     await cdp.send('Page.navigate', { url: `http://127.0.0.1:${httpPort}/llmoo/?lang=en` });
     await waitForCondition(cdp, 'window.__llmooStudio && window.__llmooStudio.getState().t0Painted', 10000, 't=0 VFS paint');
@@ -370,12 +371,27 @@ async function main() {
       const linkHref = document.querySelector('link[rel="stylesheet"]')?.getAttribute('href') || '';
       const scriptSrcs = Array.from(document.querySelectorAll('script[src]')).map(s => s.getAttribute('src') || '');
       const st = window.__llmooStudio.getState();
+      const tabGame = document.getElementById('sidebar-tab-game');
+      const tabVfs = document.getElementById('sidebar-tab-vfs');
+      const tabsBar = document.getElementById('sidebar-tabs');
+      const tabOrder = tabsBar ? Array.from(tabsBar.children).map((c) => c.id) : [];
+      const rGame = tabGame?.getBoundingClientRect();
+      const rVfs = tabVfs?.getBoundingClientRect();
+      const panelGame = document.getElementById('sidebar-panel-game');
+      const panelVfs = document.getElementById('sidebar-panel-vfs');
       return {
         lang: st.lang,
         htmlLang: document.documentElement.lang,
         compileText: document.getElementById('btn-compile')?.textContent?.trim(),
         formatText: document.getElementById('btn-format-oom')?.textContent?.trim(),
-        tabGameText: document.getElementById('sidebar-tab-game')?.textContent?.trim(),
+        tabGameText: tabGame?.textContent?.trim(),
+        tabOrder,
+        tabGameLeftOfVfs: Boolean(rGame && rVfs && rGame.left < rVfs.left),
+        sidebarTabDefault: st.sidebarTab,
+        tabGameActive: Boolean(tabGame && tabGame.classList.contains('active')),
+        panelGameVisible: Boolean(panelGame && !panelGame.classList.contains('hidden')),
+        panelVfsHidden: Boolean(panelVfs && panelVfs.classList.contains('hidden')),
+        activePathDefault: st.activePath,
         t0Painted: st.t0Painted,
         hasReadme: Boolean(document.querySelector('[data-path="README.md"]')),
         hasReadmeZh: Boolean(document.querySelector('[data-path="README_ZH.md"]')),
@@ -400,6 +416,17 @@ async function main() {
         scriptSrcs,
       };
     })()`);
+    assert(
+      t0Snap.tabOrder[0] === 'sidebar-tab-game' &&
+        t0Snap.tabOrder[1] === 'sidebar-tab-vfs' &&
+        t0Snap.tabGameLeftOfVfs &&
+        t0Snap.sidebarTabDefault === 'game' &&
+        t0Snap.tabGameActive &&
+        t0Snap.panelGameVisible &&
+        t0Snap.panelVfsHidden &&
+        t0Snap.activePathDefault === 'levels/lv1_perceptron.oom',
+      '#sidebar-tab-game must be left of #sidebar-tab-vfs and active by default loading active level: ' + JSON.stringify(t0Snap)
+    );
     assert(t0Snap.lang === 'en' && t0Snap.htmlLang === 'en' && t0Snap.compileText.includes('Compile') && t0Snap.formatText === 'Format' && t0Snap.lv1EnTitle === 'Linear Classifier',
       '?lang=en initial English UI & curriculum boot failed: ' + JSON.stringify(t0Snap));
     assert(t0Snap.t0Painted && t0Snap.hasReadme && t0Snap.hasReadmeZh && t0Snap.hasOomAgent && t0Snap.hasEditorJson && t0Snap.hasCm6 && t0Snap.hasTemml,
@@ -420,33 +447,69 @@ async function main() {
     assert(t0Snap.vimDefault === true, 'Vim should default to enabled via editor.json');
     assert(!t0Snap.validateInRunBar, '#btn-validate-dataset MUST NOT be in Right Pane #run-bar!');
     assert(t0Snap.validateInGameDetail, '#btn-validate-dataset MUST be in Left Level Panel #game-level-detail on Lv 1!');
-    assert(t0Snap.levelCount === 11, 'Expected 11 curriculum levels (including Lv11 Red Boss), got ' + t0Snap.levelCount);
+    assert(t0Snap.levelCount === 11, 'Expected 11 curriculum levels, got ' + t0Snap.levelCount);
     assert(t0Snap.originalArchCount === expectedArchFiles.length, `Expected ${expectedArchFiles.length} original arch keys, got ${t0Snap.originalArchCount}`);
     assert(/\?v=[0-9a-f]{8}$/.test(t0Snap.linkHref), 'Stylesheet href missing ?v=<hash>: ' + t0Snap.linkHref);
     assert(t0Snap.scriptSrcs.every((s) => /\?v=[0-9a-f]{8}$/.test(s)), 'Script src missing ?v=<hash>: ' + JSON.stringify(t0Snap.scriptSrcs));
 
-    // Audit 100% Temml MathML rendering across ALL 11 levels in ENGLISH mode (?lang=en)!
-    await cdp.evalJs(`window.__llmooStudio.setSidebarTab('game')`);
+    // Verify Lv 4, Lv 6, Lv 11 curriculum .oom scripts use `block` in `fn arch` (ZERO `import ... mapping`)
+    const blockSyntaxAudit = await cdp.evalJs(`(() => {
+      const lv4 = window.LLMOO_LEVEL_HELPERS.getLevelById('lv4');
+      const lv6 = window.LLMOO_LEVEL_HELPERS.getLevelById('lv6');
+      const lv11 = window.LLMOO_LEVEL_HELPERS.getLevelById('lv11');
+      const lv11Src = window.LLMOO_LEVEL_HELPERS.buildLv11ComprehensiveOom();
+      const allSrcs = [lv4.starterOom, lv4.referenceOom, lv6.starterOom, lv6.referenceOom, lv11.starterOom, lv11Src];
+      const hasLegacyImportMapping = allSrcs.some((s) => /import\\s+"[^"]+"[^\\n]*\\bmapping\\b/.test(s));
+      return {
+        hasLegacyImportMapping,
+        lv4RefHasBlock: lv4.referenceOom.includes('block ffn: swiglu_ffn mapping {') && lv4.referenceOom.includes('h = h >> a.ffn();'),
+        lv6RefHasBlock: lv6.referenceOom.includes('block swiglu_ffn;') && lv6.referenceOom.includes('h = h >> b.swiglu_ffn();'),
+        lv11HasBlock: lv11Src.includes('block swiglu_ffn;') && lv11Src.includes('x = x >> b.swiglu_ffn();') && lv11Src.includes('block attn_norm: rmsnorm_block mapping'),
+      };
+    })()`);
+    assert(
+      !blockSyntaxAudit.hasLegacyImportMapping &&
+        blockSyntaxAudit.lv4RefHasBlock &&
+        blockSyntaxAudit.lv6RefHasBlock &&
+        blockSyntaxAudit.lv11HasBlock,
+      'Curriculum Lv 4 / Lv 6 / Lv 11 block syntax migration failed: ' + JSON.stringify(blockSyntaxAudit)
+    );
+
+    // Audit 100% Temml MathML rendering + ZERO metaphors/exaggerated copy across ALL 11 levels in ENGLISH mode (?lang=en)!
+    const FORBIDDEN_EN = ['RED BOSS', 'BOSS', 'Dirty Work', 'X-Ray', 'scorecard', 'assembly line', 'one-way valve', 'straight ruler', 'express highway', 'skip highway', 'smooth valve', 'volume leveler', 'Zero-Mean Ruler', 'Heart of Modern'];
     for (let n = 1; n <= 11; n++) {
       const lvId = 'lv' + n;
       await cdp.evalJs(`window.__llmooStudio.selectLevel('${lvId}', false)`);
-      const enMath = await cdp.evalJs(`(() => {
+      const enAudit = await cdp.evalJs(`(() => {
         const docBox = document.getElementById('level-concept-doc');
         const opBox = document.getElementById('level-op-cards');
+        const detailTxt = document.getElementById('game-level-detail')?.textContent || '';
+        const listTxt = document.getElementById('game-level-list')?.textContent || '';
         const docTxt = docBox ? docBox.textContent : '';
         const opTxt = opBox ? opBox.textContent : '';
         const opFormulas = Array.from(document.querySelectorAll('#level-op-cards .op-card-formula'));
         const allOpHaveMath = opFormulas.length > 0 && opFormulas.every((el) => el.querySelectorAll('math').length >= 1);
         const rawCheck = (t) => t.includes('$') || /\\\\(?:frac|sqrt|sum|leftarrow|sigma|odot|mathrm|text\\{)/.test(t);
+        const forbidden = ${JSON.stringify(FORBIDDEN_EN)};
+        const fullTxt = (listTxt + ' ' + detailTxt).toLowerCase();
+        const foundForbidden = forbidden.filter((w) => fullTxt.includes(w.toLowerCase()));
         return {
           docMathCount: docBox ? docBox.querySelectorAll('math').length : 0,
           allOpHaveMath,
           docHasRaw: rawCheck(docTxt),
           opHasRaw: rawCheck(opTxt),
+          foundForbidden,
+          title: document.querySelector('#game-level-detail .lvl-title')?.textContent?.trim() || '',
         };
       })()`);
-      assert(enMath.docMathCount >= 1 && enMath.allOpHaveMath && !enMath.docHasRaw && !enMath.opHasRaw,
-        `100% EN MathML audit failed on ${lvId}: ` + JSON.stringify(enMath));
+      assert(enAudit.docMathCount >= 1 && enAudit.allOpHaveMath && !enAudit.docHasRaw && !enAudit.opHasRaw,
+        `100% EN MathML audit failed on ${lvId}: ` + JSON.stringify(enAudit));
+      assert(enAudit.foundForbidden.length === 0,
+        `Forbidden metaphor/rhetoric in EN ${lvId}: ` + JSON.stringify(enAudit.foundForbidden));
+      if (n === 11) {
+        assert(enAudit.title.includes('Comprehensive Usage Example'),
+          'Lv 11 EN title must include "Comprehensive Usage Example", got: ' + enAudit.title);
+      }
     }
 
     // Live toggle EN -> ZH via #btn-lang-toggle WITHOUT reloading page!
@@ -518,7 +581,8 @@ async function main() {
     })()`);
     assert(zipImportRes.ok && zipImportRes.files.includes('zip_pack/tiny_block.oom'), 'JSZip import failed: ' + JSON.stringify(zipImportRes));
 
-    // 2b. Verify ALL bundled arch/*.oom & arch/blocks/*.oom are present in VFS, indeletable, editable + ↺ 恢复原样 works!
+    // 2b. Verify ALL bundled arch/*.oom & arch/blocks/*.oom are present in VFS, indeletable, editable + ↺ 恢复原样 works,
+    //     with ZERO raw HuggingFace jump links!
     const archCheck = await cdp.evalJs(`(async () => {
       const expected = ${JSON.stringify(expectedArchFiles)};
       const fileList = window.__llmooStudio.getState().fileList;
@@ -527,11 +591,12 @@ async function main() {
       const delTry = await window.__llmooStudio.tryDeleteFile('arch/llama2c.oom');
       const wasmDel = await window.__llmooStudio.workerCall('vfs_remove_file', { path: 'arch/llama2c.oom' });
 
-      // Open arch/llama2c.oom, verify #arch-hub-bar + HF link, edit it -> #btn-arch-restore appears -> click -> restores & hides!
+      // Open arch/llama2c.oom, verify #arch-hub-bar has tri-state Green status icon & NO raw HF <a> link
       window.__llmooStudio.openFile('arch/llama2c.oom');
       const origText = window.__llmooStudio.getEditorSource();
       const hubVisible = window.__llmooStudio.getState().archHubBarVisible;
-      const hfHref = document.querySelector('#arch-hub-bar a.hub-hf-link')?.getAttribute('href') || '';
+      const rawHfLinksCount = document.querySelectorAll('#arch-hub-bar a[href*="huggingface.co"], #vfs-tree a[href*="huggingface.co"]').length;
+      const llamaHubStatus = document.querySelector('#arch-hub-bar [data-oom-model-status]')?.getAttribute('data-oom-model-status');
       const restoreBefore = window.__llmooStudio.getState().archRestoreVisible;
 
       window.__llmooStudio.setEditorSource('// TEMP_USER_EDIT_ON_ARCH\\n' + origText);
@@ -549,7 +614,8 @@ async function main() {
         delTry,
         wasmDel,
         hubVisible,
-        hfHref,
+        rawHfLinksCount,
+        llamaHubStatus,
         restoreBefore,
         restoreAfterEdit,
         restoreLabel,
@@ -564,15 +630,200 @@ async function main() {
         archCheck.delTry.reason === 'protected_arch' &&
         archCheck.wasmDel.ok === false &&
         archCheck.hubVisible &&
-        archCheck.hfHref.includes('huggingface.co') &&
+        archCheck.rawHfLinksCount === 0 &&
+        archCheck.llamaHubStatus === 'ready' &&
         !archCheck.restoreBefore &&
         archCheck.restoreAfterEdit &&
         archCheck.restoreLabel.includes('恢复原样') &&
         !archCheck.restoreAfterClick &&
         archCheck.restoredExact,
-      'Bundled arch/ protection, HF hub bar, or ↺ Restore Original failed: ' + JSON.stringify(archCheck)
+      'Bundled arch/ protection, tri-state hub bar, or ↺ Restore Original failed: ' + JSON.stringify(archCheck)
     );
-    console.log(`[e2e] 2. Hierarchical VFS + ALL ${expectedArchFiles.length} indeletable arch/ files + HF Hub Bar + ↺ 恢复原样 PASS`);
+    console.log(`[e2e] 2. Hierarchical VFS + ALL ${expectedArchFiles.length} indeletable arch/ files + 0 raw HF links + ↺ 恢复原样 PASS`);
+
+    // =========================================================================
+    // 2c. Executable arch/*.oom Tri-State Status Icons (Green/Yellow/Blue),
+    //     Local Mapping Prompt Modal (Desktop + Android/iOS UA), & Download Secondary Confirmation
+    // =========================================================================
+    const iconInitSnap = await cdp.evalJs(`(() => {
+      const getSt = (p) => document.querySelector('#vfs-tree [data-oom-path="' + p + '"]')?.getAttribute('data-oom-model-status') || null;
+      return {
+        llama2c: getSt('arch/llama2c.oom'),
+        whisper: getSt('arch/whisper.oom'),
+        codec_tts: getSt('arch/codec_tts.oom'),
+        image_gen: getSt('arch/image_gen.oom'),
+        qwen3: getSt('arch/qwen3.oom'),
+        gemma3: getSt('arch/gemma3.oom'),
+        blockHasNoStatus: !document.querySelector('#vfs-tree [data-oom-path="arch/blocks/swiglu_ffn.oom"]'),
+        rawHfLinks: document.querySelectorAll('#vfs-tree a[href*="huggingface.co"], #arch-hub-bar a[href*="huggingface.co"]').length,
+      };
+    })()`);
+    assert(
+      iconInitSnap.llama2c === 'ready' &&
+        iconInitSnap.whisper === 'ready' &&
+        iconInitSnap.codec_tts === 'ready' &&
+        iconInitSnap.image_gen === 'ready' &&
+        iconInitSnap.qwen3 === 'missing' &&
+        iconInitSnap.gemma3 === 'missing' &&
+        iconInitSnap.blockHasNoStatus &&
+        iconInitSnap.rawHfLinks === 0,
+      'Tri-state status icon initial states failed: ' + JSON.stringify(iconInitSnap)
+    );
+
+    // Click Green arch/llama2c.oom icon -> opens file, does NOT open #model-map-modal
+    await cdp.evalJs(`document.querySelector('#vfs-tree [data-oom-path="arch/llama2c.oom"]').click()`);
+    await sleep(50);
+    const afterGreenClick = await cdp.evalJs(`({
+      activePath: window.__llmooStudio.getState().activePath,
+      mapModalVisible: window.__llmooStudio.getState().modelMapModalVisible,
+    })`);
+    assert(afterGreenClick.activePath === 'arch/llama2c.oom' && !afterGreenClick.mapModalVisible,
+      'Green icon click should open arch/llama2c.oom without opening modal: ' + JSON.stringify(afterGreenClick));
+
+    // Click Yellow arch/qwen3.oom icon on Desktop -> opens #model-map-modal with folder + file + download buttons
+    await cdp.evalJs(`document.querySelector('#vfs-tree [data-oom-path="arch/qwen3.oom"]').click()`);
+    await sleep(50);
+    const desktopMapModal = await cdp.evalJs(`({
+      visible: window.__llmooStudio.getState().modelMapModalVisible,
+      usePath: document.getElementById('model-map-use-path')?.textContent?.trim(),
+      dirVisible: !document.getElementById('btn-modal-map-dir')?.classList.contains('hidden'),
+      fileVisible: !document.getElementById('btn-modal-map-file')?.classList.contains('hidden'),
+      dlVisible: !document.getElementById('btn-modal-start-download')?.classList.contains('hidden'),
+      noteHidden: document.getElementById('model-map-platform-note')?.classList.contains('hidden'),
+    })`);
+    assert(
+      desktopMapModal.visible &&
+        desktopMapModal.usePath === 'models/qwen3/qwen3.gguf' &&
+        desktopMapModal.dirVisible &&
+        desktopMapModal.fileVisible &&
+        desktopMapModal.dlVisible &&
+        desktopMapModal.noteHidden,
+      'Desktop #model-map-modal check failed: ' + JSON.stringify(desktopMapModal)
+    );
+    await cdp.evalJs(`document.getElementById('btn-modal-map-cancel').click()`);
+
+    // Android & iOS Mobile UA detection: hide whole-directory button, prominently show file mapping + platform note!
+    for (const [label, ua] of [
+      ['Android', 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36'],
+      ['iOS', 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1'],
+    ]) {
+      await cdp.send('Emulation.setUserAgentOverride', { userAgent: ua });
+      await cdp.evalJs(`document.querySelector('#vfs-tree [data-oom-path="arch/qwen3.oom"]').click()`);
+      await sleep(50);
+      const mobileMapModal = await cdp.evalJs(`({
+        visible: window.__llmooStudio.getState().modelMapModalVisible,
+        dirHidden: document.getElementById('btn-modal-map-dir')?.classList.contains('hidden'),
+        fileVisible: !document.getElementById('btn-modal-map-file')?.classList.contains('hidden'),
+        dlVisible: !document.getElementById('btn-modal-start-download')?.classList.contains('hidden'),
+        noteVisible: !document.getElementById('model-map-platform-note')?.classList.contains('hidden'),
+        noteText: document.getElementById('model-map-platform-note')?.textContent?.trim() || '',
+      })`);
+      assert(
+        mobileMapModal.visible &&
+          mobileMapModal.dirHidden &&
+          mobileMapModal.fileVisible &&
+          mobileMapModal.dlVisible &&
+          mobileMapModal.noteVisible &&
+          mobileMapModal.noteText.includes('当前移动浏览器不支持整目录映射'),
+        `${label} mobile #model-map-modal check failed: ` + JSON.stringify(mobileMapModal)
+      );
+      await cdp.evalJs(`document.getElementById('btn-modal-map-cancel').click()`);
+    }
+    await cdp.send('Emulation.setUserAgentOverride', { userAgent: '' });
+
+    // Download Secondary Confirmation (#download-confirm-modal) + Yellow -> Blue (downloading %) -> Green (ready) transition
+    await cdp.evalJs(`(() => {
+      window.__origFetchForE2E = window.fetch.bind(window);
+      window.__mockDownloadCalls = 0;
+      window.__releaseMockChunk2 = null;
+      window.fetch = function(url, opts) {
+        if (String(url).includes('Qwen3-0.6B-Q8_0.gguf')) {
+          window.__mockDownloadCalls++;
+          const c1 = new Uint8Array([0x47, 0x47, 0x55, 0x46, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+          const c2 = new Uint8Array(16);
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(c1);
+              window.__releaseMockChunk2 = () => {
+                controller.enqueue(c2);
+                controller.close();
+              };
+            }
+          });
+          return Promise.resolve(new Response(stream, {
+            status: 200,
+            headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': '32' },
+          }));
+        }
+        return window.__origFetchForE2E(url, opts);
+      };
+    })()`);
+
+    await cdp.evalJs(`document.querySelector('#vfs-tree [data-oom-path="arch/qwen3.oom"]').click()`);
+    await sleep(40);
+    await cdp.evalJs(`document.getElementById('btn-modal-start-download').click()`);
+    await sleep(40);
+    const confirmSnap = await cdp.evalJs(`({
+      visible: window.__llmooStudio.getState().downloadConfirmModalVisible,
+      name: document.getElementById('download-confirm-name')?.textContent?.trim(),
+      vpath: document.getElementById('download-confirm-vpath')?.textContent?.trim(),
+      size: document.getElementById('download-confirm-size')?.textContent?.trim(),
+      url: document.getElementById('download-confirm-url')?.textContent?.trim(),
+      fetchCallsBeforeConfirm: window.__mockDownloadCalls,
+    })`);
+    assert(
+      confirmSnap.visible &&
+        confirmSnap.vpath === 'models/qwen3/qwen3.gguf' &&
+        confirmSnap.url.includes('Qwen3-0.6B-Q8_0.gguf') &&
+        confirmSnap.fetchCallsBeforeConfirm === 0,
+      '#download-confirm-modal secondary confirmation failed: ' + JSON.stringify(confirmSnap)
+    );
+
+    // Cancel first -> MUST NOT start fetch!
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-cancel').click()`);
+    await sleep(40);
+    assert((await cdp.evalJs(`window.__mockDownloadCalls`)) === 0, 'Cancel must NOT start download fetch!');
+
+    // Confirm download -> Yellow -> Blue (downloading + spinner + %) -> Green (ready)
+    await cdp.evalJs(`document.querySelector('#vfs-tree [data-oom-path="arch/qwen3.oom"]').click()`);
+    await sleep(40);
+    await cdp.evalJs(`document.getElementById('btn-modal-start-download').click()`);
+    await sleep(40);
+    await cdp.evalJs(`document.getElementById('btn-download-confirm-ok').click()`);
+    await waitForCondition(
+      cdp,
+      `document.querySelector('#vfs-tree [data-oom-path="arch/qwen3.oom"]')?.getAttribute('data-oom-model-status') === 'downloading' && Boolean(window.__releaseMockChunk2)`,
+      5000,
+      'qwen3 icon enters Blue downloading state'
+    );
+    const blueSnap = await cdp.evalJs(`(() => {
+      const btn = document.querySelector('#vfs-tree [data-oom-path="arch/qwen3.oom"]');
+      return {
+        status: btn?.getAttribute('data-oom-model-status'),
+        hasSpinner: Boolean(btn?.querySelector('.oom-status-spinner')),
+        pctText: btn?.querySelector('.oom-status-pct')?.textContent?.trim() || '',
+      };
+    })()`);
+    assert(blueSnap.status === 'downloading' && blueSnap.hasSpinner && blueSnap.pctText.endsWith('%'),
+      'Blue downloading icon state failed: ' + JSON.stringify(blueSnap));
+
+    await cdp.evalJs(`window.__releaseMockChunk2()`);
+    await waitForCondition(
+      cdp,
+      `document.querySelector('#vfs-tree [data-oom-path="arch/qwen3.oom"]')?.getAttribute('data-oom-model-status') === 'ready'`,
+      5000,
+      'qwen3 icon transitions to Green ready after download completes'
+    );
+    const afterDownloadClean = await cdp.evalJs(`(async () => {
+      window.fetch = window.__origFetchForE2E;
+      const savedInVfs = window.__llmooStudio.getState().fileList.includes('models/qwen3/qwen3.gguf');
+      await window.__llmooStudio.tryDeleteFile('models/qwen3/qwen3.gguf');
+      const statusAfterDelete = document.querySelector('#vfs-tree [data-oom-path="arch/qwen3.oom"]')?.getAttribute('data-oom-model-status');
+      return { savedInVfs, statusAfterDelete };
+    })()`);
+    assert(afterDownloadClean.savedInVfs && afterDownloadClean.statusAfterDelete === 'missing',
+      'Downloaded model VFS save / cleanup failed: ' + JSON.stringify(afterDownloadClean));
+    console.log('[e2e] 2c. Tri-state executable arch/*.oom icons + Desktop/Android/iOS #model-map-modal + #download-confirm-modal (Yellow->Blue->Green) PASS');
 
     // =========================================================================
     // 3. Editable VFS `editor.json` Live Hot-Reload + Full Vim Keys (jj, u, Ctrl-r without reload)
@@ -692,12 +943,13 @@ async function main() {
     assert(afterCtrlO.path === 'arch/mnist_mlp.oom' && afterCtrlO.sel.line === w1RefLine,
       `Ctrl-o jump-back failed (expected line ${w1RefLine}): ` + JSON.stringify(afterCtrlO));
 
-    // (ii) Cross-file Go-to-Definition: LV4_REF `h = h >> ffn();` -> `arch/blocks/swiglu_ffn.oom` + Ctrl-o back!
+    // (ii) Cross-file Go-to-Definition: LV4_REF `block ffn: swiglu_ffn` -> `arch/blocks/swiglu_ffn.oom` + Ctrl-o back!
     await cdp.evalJs(`window.__llmooStudio.loadLevelScript('lv4', true)`);
     await sleep(160);
     const lv4Src = await cdp.evalJs('window.__llmooStudio.getEditorSource()');
-    const ffnCallPos = lv4Src.indexOf('>> ffn()') + 4;
-    await cdp.evalJs(`window.__llmooStudio.setEditorSelection(${ffnCallPos}, ${ffnCallPos})`);
+    const blockAliasPos = lv4Src.indexOf('block ffn: swiglu_ffn') + 'block ffn: '.length + 2;
+    assert(blockAliasPos > 15, 'Failed to locate `block ffn: swiglu_ffn` in LV4_REF');
+    await cdp.evalJs(`window.__llmooStudio.setEditorSelection(${blockAliasPos}, ${blockAliasPos})`);
     await sleep(60);
     // Test via real CDP Ctrl+]
     await sendKey(']', 'BracketRight', '', 221, 2);
@@ -706,15 +958,15 @@ async function main() {
     await sendKey('o', 'KeyO', '', 79, 2);
     await waitForCondition(cdp, `window.__llmooStudio.getState().activePath === 'levels/lv4_residual_swiglu.oom'`, 5000, 'Ctrl-o jump back to lv4');
 
-    // Also test Ctrl+Click mousedown on `ffn`!
+    // Also test Ctrl+Click mousedown on `swiglu_ffn` in `block ffn: swiglu_ffn`!
     const ctrlClickRes = await cdp.evalJs(`(async () => {
       const src = window.__llmooStudio.getEditorSource();
-      const idx = src.indexOf('>> ffn()') + 4;
+      const idx = src.indexOf('block ffn: swiglu_ffn') + 'block ffn: '.length + 2;
       window.__llmooStudio.setEditorSelection(idx, idx);
       const lines = document.querySelectorAll('.cm6-editor-host .cm-line');
       let targetEl = null;
       for (const el of lines) {
-        if (el.textContent && el.textContent.includes('>> ffn()')) { targetEl = el; break; }
+        if (el.textContent && el.textContent.includes('block ffn: swiglu_ffn')) { targetEl = el; break; }
       }
       if (!targetEl) return { ok: false, reason: 'line_not_found' };
       const range = document.createRange();
@@ -722,10 +974,10 @@ async function main() {
       let node;
       let rect = null;
       while ((node = walk.nextNode())) {
-        const off = node.nodeValue.indexOf('ffn');
+        const off = node.nodeValue.indexOf('swiglu_ffn');
         if (off >= 0) {
           range.setStart(node, off);
-          range.setEnd(node, off + 3);
+          range.setEnd(node, off + 6);
           rect = range.getBoundingClientRect();
           break;
         }
@@ -746,7 +998,7 @@ async function main() {
     await waitForCondition(cdp, `window.__llmooStudio.getState().activePath === 'arch/blocks/swiglu_ffn.oom'`, 5000, 'Ctrl+Click jumped to arch/blocks/swiglu_ffn.oom');
     await cdp.evalJs(`window.__llmooStudio.jumpBack()`);
     await waitForCondition(cdp, `window.__llmooStudio.getState().activePath === 'levels/lv4_residual_swiglu.oom'`, 5000, 'jumpBack restored lv4');
-    console.log('[e2e] 3c. Go-to-Definition (same-file Ctrl+], cross-file Ctrl+] & Ctrl+Click -> arch/blocks/swiglu_ffn.oom) + Ctrl-o jump-back PASS');
+    console.log('[e2e] 3c. Go-to-Definition (same-file Ctrl+], cross-file Ctrl+] & Ctrl+Click on block alias -> arch/blocks/swiglu_ffn.oom) + Ctrl-o jump-back PASS');
 
     // =========================================================================
     // 3.5. WASM LSP Completions (`a.`, `init(`, `@use("`), Copy/Cut/Paste, Tab/Enter Snippets, Formatting
@@ -802,60 +1054,59 @@ async function main() {
     console.log('[e2e] 3.5. WASM LSP Completions (a., init(, @use("), Tab Snippet Selection, LSP Formatting PASS');
 
     // =========================================================================
-    // 3.6. Per-Symbol Dark/Bright Relational Color Highlighting for Arch Params & Weights
+    // 3.6. Cursor-Only Relational Color Highlighting for Arch Params, Weights & Blocks
+    //      (0 .cm-oom-arch-dim always; 0 .cm-oom-arch-* when cursor is off arch symbols!)
     // =========================================================================
     await waitForCondition(
       cdp,
-      `window.__llmooStudio.getState().archHighlightsCount >= 10 && document.querySelectorAll('.cm6-editor-host .cm-oom-arch-dim').length >= 10`,
+      `window.__llmooStudio.getState().archHighlightsCount >= 10`,
       8000,
-      'archHighlights resting .cm-oom-arch-dim rendered on arch/mnist_mlp.oom'
+      'archHighlights metadata populated on arch/mnist_mlp.oom'
     );
-    // Resting state: move caret to line 0 col 0 (outside any arch symbol)
+    // Resting state: move caret to line 0 col 0 (outside any arch symbol) -> MUST render ZERO .cm-oom-arch-* elements!
     await cdp.evalJs(`window.__llmooStudio.setEditorSelection(0, 0);`);
     await sleep(60);
     const restArchSnap = await cdp.evalJs(`(() => {
       const syms = window.__llmooStudio.getState().archHighlights || [];
       const dimEls = Array.from(document.querySelectorAll('.cm6-editor-host .cm-oom-arch-dim'));
       const brightEls = Array.from(document.querySelectorAll('.cm6-editor-host .cm-oom-arch-bright'));
-      const dimSyms = new Set(dimEls.map((el) => el.getAttribute('data-arch-sym')));
-      const dimColors = new Set(dimEls.map((el) => el.style.backgroundColor).filter(Boolean));
-      const uniqueDark = new Set(syms.map((s) => s.darkBg));
+      const anyArchEls = Array.from(document.querySelectorAll('.cm6-editor-host [class*="cm-oom-arch-"]'));
       const uniqueBright = new Set(syms.map((s) => s.brightBg));
       return {
         symCount: syms.length,
-        uniqueDarkCount: uniqueDark.size,
         uniqueBrightCount: uniqueBright.size,
         dimElCount: dimEls.length,
         brightElCount: brightEls.length,
-        dimSymCount: dimSyms.size,
-        dimColorCount: dimColors.size,
+        anyArchElCount: anyArchEls.length,
       };
     })()`);
     assert(
       restArchSnap.symCount === 10 &&
-        restArchSnap.uniqueDarkCount === 10 &&
         restArchSnap.uniqueBrightCount === 10 &&
+        restArchSnap.dimElCount === 0 &&
         restArchSnap.brightElCount === 0 &&
-        restArchSnap.dimElCount >= 10 &&
-        restArchSnap.dimColorCount >= 6,
-      'Resting .cm-oom-arch-dim check failed: ' + JSON.stringify(restArchSnap)
+        restArchSnap.anyArchElCount === 0,
+      'Cursor-only resting arch highlight check failed (expected 0 .cm-oom-arch-*): ' + JSON.stringify(restArchSnap)
     );
 
     const readBrightSyms = async () =>
       await cdp.evalJs(`(() => {
         const els = Array.from(document.querySelectorAll('.cm6-editor-host .cm-oom-arch-bright'));
+        const dimCount = document.querySelectorAll('.cm6-editor-host .cm-oom-arch-dim').length;
+        const anyArchCount = document.querySelectorAll('.cm6-editor-host [class*="cm-oom-arch-"]').length;
         const ids = Array.from(new Set(els.map((el) => el.getAttribute('data-arch-sym')))).sort();
         const bgs = Array.from(new Set(els.map((el) => el.style.backgroundColor).filter(Boolean)));
-        return { count: els.length, ids, uniqueBgCount: bgs.length };
+        return { count: els.length, dimCount, anyArchCount, ids, uniqueBgCount: bgs.length };
       })()`);
 
-    // Cursor on `in_dim` inside `f32[in_dim, hidden1]` -> brightens {fc1, hidden1, in_dim}
+    // Cursor on `in_dim` inside `f32[in_dim, hidden1]` -> brightens {fc1, hidden1, in_dim}, 0 dim!
     const inDimPos = origMnist.indexOf('f32[in_dim, hidden1]') + 5;
     await cdp.evalJs(`window.__llmooStudio.setEditorSelection(${inDimPos}, ${inDimPos});`);
     await sleep(60);
     const brightInDim = await readBrightSyms();
     assert(
-      brightInDim.ids.includes('in_dim') &&
+      brightInDim.dimCount === 0 &&
+        brightInDim.ids.includes('in_dim') &&
         brightInDim.ids.includes('fc1') &&
         brightInDim.ids.includes('hidden1') &&
         !brightInDim.ids.includes('fc2') &&
@@ -864,13 +1115,14 @@ async function main() {
       'Cursor on in_dim bright highlight check failed: ' + JSON.stringify(brightInDim)
     );
 
-    // Cursor on `hidden1` inside `f32[in_dim, hidden1]` -> brightens {fc1, fc1_bias, fc2, hidden1, hidden2, in_dim}
+    // Cursor on `hidden1` inside `f32[in_dim, hidden1]` -> brightens {fc1, fc1_bias, fc2, hidden1, hidden2, in_dim}, 0 dim!
     const hidden1Pos = origMnist.indexOf('f32[in_dim, hidden1]') + 13;
     await cdp.evalJs(`window.__llmooStudio.setEditorSelection(${hidden1Pos}, ${hidden1Pos});`);
     await sleep(60);
     const brightHidden1 = await readBrightSyms();
     assert(
-      brightHidden1.ids.includes('hidden1') &&
+      brightHidden1.dimCount === 0 &&
+        brightHidden1.ids.includes('hidden1') &&
         brightHidden1.ids.includes('fc1') &&
         brightHidden1.ids.includes('in_dim') &&
         brightHidden1.ids.includes('fc1_bias') &&
@@ -891,7 +1143,8 @@ async function main() {
     await sleep(60);
     const brightFc1 = await readBrightSyms();
     assert(
-      brightFc1.ids.includes('fc1') &&
+      brightFc1.dimCount === 0 &&
+        brightFc1.ids.includes('fc1') &&
         brightFc1.ids.includes('in_dim') &&
         brightFc1.ids.includes('hidden1') &&
         !brightFc1.ids.includes('fc2') &&
@@ -905,18 +1158,20 @@ async function main() {
     await sleep(60);
     const brightFc1Str = await readBrightSyms();
     assert(
-      brightFc1Str.ids.includes('fc1') &&
+      brightFc1Str.dimCount === 0 &&
+        brightFc1Str.ids.includes('fc1') &&
         brightFc1Str.ids.includes('in_dim') &&
         brightFc1Str.ids.includes('hidden1'),
       'Cursor on "fc1.weight" trigger string failed: ' + JSON.stringify(brightFc1Str)
     );
 
-    // Move away -> bright highlights clear cleanly
+    // Move away -> ALL .cm-oom-arch-* highlights clear to 0!
     await cdp.evalJs(`window.__llmooStudio.setEditorSelection(0, 0);`);
     await sleep(50);
     const clearedBright = await readBrightSyms();
-    assert(clearedBright.count === 0, 'Bright highlights did not clear when cursor moved away: ' + JSON.stringify(clearedBright));
-    console.log('[e2e] 3.6. Per-symbol dark/bright relational arch highlights (.cm-oom-arch-dim / .cm-oom-arch-bright on in_dim, hidden1, fc1, "fc1.weight") PASS');
+    assert(clearedBright.count === 0 && clearedBright.dimCount === 0 && clearedBright.anyArchCount === 0,
+      'Cursor-only arch highlights did not clear to 0 when cursor moved away: ' + JSON.stringify(clearedBright));
+    console.log('[e2e] 3.6. Cursor-only relational arch highlights (0 .cm-oom-arch-dim always, 0 off-cursor, vivid .cm-oom-arch-bright on cursor) PASS');
 
     // =========================================================================
     // 4. Persistent `@use("...")` (NEVER deletes @use! Regenerates fn arch + English comment + E056 Conflict + 1-Click Apply)
@@ -1034,13 +1289,16 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
     // =========================================================================
     await cdp.evalJs(`window.__llmooStudio.setSidebarTab('game')`);
 
-    // 5a. Audit 100% MathML rendering + #btn-validate-dataset visibility across ALL 11 levels in ZH!
+    // 5a. Audit 100% MathML rendering + ZERO metaphors/rhetoric + #btn-validate-dataset visibility across ALL 11 levels in ZH!
+    const FORBIDDEN_ZH = ['工业脏活', '脏活累活', 'RED BOSS', '终极红标', 'BOSS', '大魔王', '挑西瓜', '单向水阀', '单向阀门', '高速公路', '乐高积木', '加权打分表', '工厂流水线', '刷题', '闭卷期末考', '错题扣分表', '折弯开关', '黑科技', '手搓', '击穿', '榨干', '碾压', '神器', 'X-Ray'];
     for (let n = 1; n <= 11; n++) {
       const lvId = 'lv' + n;
       await cdp.evalJs(`window.__llmooStudio.selectLevel('${lvId}', false)`);
       const mathSnap = await cdp.evalJs(`(() => {
         const docBox = document.getElementById('level-concept-doc');
         const opBox = document.getElementById('level-op-cards');
+        const detailTxt = document.getElementById('game-level-detail')?.textContent || '';
+        const listTxt = document.getElementById('game-level-list')?.textContent || '';
         const docTxt = docBox ? docBox.textContent : '';
         const opTxt = opBox ? opBox.textContent : '';
         const opFormulas = Array.from(document.querySelectorAll('#level-op-cards .op-card-formula'));
@@ -1048,16 +1306,22 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
         const rawCheck = (t) => t.includes('$') || /\\\\(?:frac|sqrt|sum|leftarrow|sigma|odot|mathrm|text\\{)/.test(t);
         const valBtn = document.getElementById('btn-validate-dataset');
         const valVisible = Boolean(valBtn && !valBtn.classList.contains('hidden') && window.getComputedStyle(valBtn).display !== 'none');
+        const forbidden = ${JSON.stringify(FORBIDDEN_ZH)};
+        const fullTxt = listTxt + ' ' + detailTxt;
+        const foundForbidden = forbidden.filter((w) => fullTxt.includes(w));
         return {
           docMathCount: docBox ? docBox.querySelectorAll('math').length : 0,
           allOpHaveMath,
           docHasRaw: rawCheck(docTxt),
           opHasRaw: rawCheck(opTxt),
           valVisible,
+          foundForbidden,
         };
       })()`);
       assert(mathSnap.docMathCount >= 1 && mathSnap.allOpHaveMath && !mathSnap.docHasRaw && !mathSnap.opHasRaw,
         `100% ZH MathML audit failed on ${lvId}: ` + JSON.stringify(mathSnap));
+      assert(mathSnap.foundForbidden.length === 0,
+        `Forbidden metaphor/rhetoric in ZH ${lvId}: ` + JSON.stringify(mathSnap.foundForbidden));
       if (n <= 6) {
         assert(mathSnap.valVisible === true, `#btn-validate-dataset MUST be visible on ${lvId}`);
       } else {
@@ -1218,7 +1482,7 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
     assert((await cdp.evalJs('window.__llmooStudio.getState().gameProgress.activeLevelId')) === 'lv11', 'Lv10 must auto-advance to lv11');
     console.log(`[e2e] 5j. LV10 (DiT Image PNG) PASS + auto-advanced to lv11`);
 
-    // 5k. Lv 11 RED BOSS: Crimson Styling + Live 6-Pass Compiler IR X-Ray + Real WebGPU Execution!
+    // 5k. Lv 11 Comprehensive Usage Example: Red Accent Styling Preserved + block Syntax + 6-Pass IR Inspector + Real WebGPU Execution!
     await cdp.evalJs(`window.__llmooStudio.selectLevel('lv11', true)`);
     const lv11StyleSnap = await cdp.evalJs(`(() => {
       const row = document.querySelector('[data-level-id="lv11"]');
@@ -1228,6 +1492,7 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
         rowHasRedClass: Boolean(row && row.classList.contains('boss-red')),
         hdrHasRedClass: Boolean(hdr && hdr.classList.contains('boss-red')),
         rowBadge: row?.querySelector('.level-num-pill')?.textContent?.trim(),
+        hdrTitle: hdr?.querySelector('.lvl-title')?.textContent?.trim() || '',
         hdrBorder: hdr ? window.getComputedStyle(hdr).borderColor : '',
         valBtnAbsent: !valBtn,
       };
@@ -1235,32 +1500,37 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
     assert(
       lv11StyleSnap.rowHasRedClass &&
         lv11StyleSnap.hdrHasRedClass &&
-        lv11StyleSnap.rowBadge === 'BOSS' &&
+        lv11StyleSnap.rowBadge === 'Lv 11' &&
+        lv11StyleSnap.hdrTitle.includes('综合使用样例') &&
         lv11StyleSnap.valBtnAbsent,
-      'Level 11 RED BOSS styling check failed: ' + JSON.stringify(lv11StyleSnap)
+      'Level 11 Comprehensive Usage Example styling/title check failed: ' + JSON.stringify(lv11StyleSnap)
     );
     const lv11SrcNow = await cdp.evalJs(`window.__llmooStudio.getEditorSource()`);
     assert(
-      lv11SrcNow && lv11SrcNow.includes('import "arch/blocks/rmsnorm_block.oom"'),
-      'Level 11 must dynamically import arch/blocks/rmsnorm_block.oom! Got head: ' + String(lv11SrcNow).slice(0, 240)
+      lv11SrcNow &&
+        lv11SrcNow.includes('import "arch/blocks/rmsnorm_block.oom" as rmsnorm_block') &&
+        lv11SrcNow.includes('block attn_norm: rmsnorm_block mapping') &&
+        lv11SrcNow.includes('block swiglu_ffn;') &&
+        !/import\s+"[^"]+"[^\n]*\bmapping\b/.test(lv11SrcNow),
+      'Level 11 must import arch/blocks/rmsnorm_block.oom and instantiate via block in fn arch! Got head: ' + String(lv11SrcNow).slice(0, 320)
     );
-    const bossXrayRes = await cdp.evalJs(`window.__llmooStudio.runBossIrXRay()`);
+    const lv11IrRes = await cdp.evalJs(`window.__llmooStudio.runLv11IrInspector()`);
     assert(
-      bossXrayRes &&
-        bossXrayRes.ok &&
-        bossXrayRes.ir_xray &&
-        Array.isArray(bossXrayRes.ir_xray.folded_custom_blocks) &&
-        bossXrayRes.ir_xray.folded_custom_blocks.length === 5 &&
-        bossXrayRes.ir_xray.fused_counts &&
-        (bossXrayRes.ir_xray.fused_counts.FusedQKV > 0 || bossXrayRes.ir_xray.fused_counts.FusedGateUpSwiGLU > 0) &&
-        bossXrayRes.ir_xray.virtual_slot_count > bossXrayRes.ir_xray.physical_buf_count,
-      'Level 11 6-Pass IR X-Ray check failed: ' + JSON.stringify(bossXrayRes?.ir_xray)
+      lv11IrRes &&
+        lv11IrRes.ok &&
+        lv11IrRes.ir_xray &&
+        Array.isArray(lv11IrRes.ir_xray.folded_custom_blocks) &&
+        lv11IrRes.ir_xray.folded_custom_blocks.length === 5 &&
+        lv11IrRes.ir_xray.fused_counts &&
+        (lv11IrRes.ir_xray.fused_counts.FusedQKV > 0 || lv11IrRes.ir_xray.fused_counts.FusedGateUpSwiGLU > 0) &&
+        lv11IrRes.ir_xray.virtual_slot_count > lv11IrRes.ir_xray.physical_buf_count,
+      'Level 11 6-Pass IR Inspector check failed: ' + JSON.stringify(lv11IrRes?.ir_xray)
     );
     await cdp.evalJs(`window.__llmooStudio.loadChallengeDemo('lv11')`);
     const lv11Gen = await cdp.evalJs(`window.__llmooStudio.computeCurrent()`);
-    assert(lv11Gen && lv11Gen.ok && lv11Gen.completion.length > 15, 'Lv11 Red Boss WebGPU inference failed: ' + JSON.stringify(lv11Gen));
+    assert(lv11Gen && lv11Gen.ok && lv11Gen.completion.length > 15, 'Lv11 WebGPU inference failed: ' + JSON.stringify(lv11Gen));
     console.log(
-      `[e2e] 5k. LV11 RED BOSS PASS (FoldedBlocks=${bossXrayRes.ir_xray.folded_custom_blocks.length}, FusedQKV=${bossXrayRes.ir_xray.fused_counts.FusedQKV}, FusedGateUpSwiGLU=${bossXrayRes.ir_xray.fused_counts.FusedGateUpSwiGLU}, FusedRopeCache=${bossXrayRes.ir_xray.fused_counts.FusedRopeCache}, FusedLinearResidual=${bossXrayRes.ir_xray.fused_counts.FusedLinearResidual}, Liveness ${bossXrayRes.ir_xray.virtual_slot_count}->${bossXrayRes.ir_xray.physical_buf_count} bufs)`
+      `[e2e] 5k. LV11 COMPREHENSIVE EXAMPLE PASS (FoldedBlocks=${lv11IrRes.ir_xray.folded_custom_blocks.length}, FusedQKV=${lv11IrRes.ir_xray.fused_counts.FusedQKV}, FusedGateUpSwiGLU=${lv11IrRes.ir_xray.fused_counts.FusedGateUpSwiGLU}, FusedRopeCache=${lv11IrRes.ir_xray.fused_counts.FusedRopeCache}, FusedLinearResidual=${lv11IrRes.ir_xray.fused_counts.FusedLinearResidual}, Liveness ${lv11IrRes.ir_xray.virtual_slot_count}->${lv11IrRes.ir_xray.physical_buf_count} bufs)`
     );
 
     const clearedAll11 = await cdp.evalJs('window.__llmooStudio.getState().gameProgress');
@@ -1560,11 +1830,105 @@ fn train(a: Arch, cfg: Config) -> TrainSpec {
       console.log('[e2e] 7b. Switch back to WebGPU verified (Chromium WebGPU unavailable in this env; skipped GPU steps)');
     }
 
+    // =========================================================================
+    // 8. Mobile Bottom 4-Tab Navigation (闯关 / 文件 / 代码 / 运行) & Zero Overflow at 390x844 & 375x667
+    // =========================================================================
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    await cdp.evalJs(`window.__llmooStudio.setMobileTab('game')`);
+    await sleep(80);
+    const mobileInit = await cdp.evalJs(`(() => {
+      const nav = document.getElementById('mobile-bottom-nav');
+      const btns = nav ? Array.from(nav.querySelectorAll('.mobile-nav-btn')) : [];
+      const labels = btns.map((b) => b.querySelector('.mobile-nav-label')?.textContent?.trim() || '');
+      const desktopTabsDisplay = window.getComputedStyle(document.getElementById('sidebar-tabs')).display;
+      return {
+        navDisplay: nav ? window.getComputedStyle(nav).display : 'none',
+        labels,
+        defaultView: document.getElementById('studio-shell')?.getAttribute('data-mobile-view'),
+        desktopTabsHidden: desktopTabsDisplay === 'none',
+        gameVisible: window.getComputedStyle(document.getElementById('sidebar-panel-game')).display !== 'none',
+        editorHidden: window.getComputedStyle(document.getElementById('editor-stage')).display === 'none',
+        rightHidden: window.getComputedStyle(document.getElementById('right-pane')).display === 'none',
+        editBtnVisible: window.getComputedStyle(document.getElementById('btn-level-edit-code')).display !== 'none',
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      };
+    })()`);
+    assert(
+      mobileInit.navDisplay === 'grid' &&
+        JSON.stringify(mobileInit.labels) === JSON.stringify(['闯关', '文件', '代码', '运行']) &&
+        mobileInit.defaultView === 'game' &&
+        mobileInit.desktopTabsHidden &&
+        mobileInit.gameVisible &&
+        mobileInit.editorHidden &&
+        mobileInit.rightHidden &&
+        mobileInit.editBtnVisible &&
+        mobileInit.scrollWidth <= mobileInit.innerWidth,
+      'Mobile 390x844 initial 4-tab layout failed: ' + JSON.stringify(mobileInit)
+    );
+
+    // Tap [编辑代码] from 闯关 -> auto-switches to 代码
+    await cdp.evalJs(`document.getElementById('btn-level-edit-code').click()`);
+    await sleep(80);
+    assert(
+      (await cdp.evalJs(`document.getElementById('studio-shell').getAttribute('data-mobile-view')`)) === 'code',
+      'Clicking [编辑代码] on mobile must switch to code tab'
+    );
+
+    // Switch to 文件 and tap a file -> auto-switches to 代码
+    await cdp.evalJs(`document.getElementById('mobile-tab-vfs').click()`);
+    await sleep(60);
+    assert(
+      (await cdp.evalJs(`window.getComputedStyle(document.getElementById('sidebar-panel-vfs')).display !== 'none'`)),
+      'Mobile 文件 tab did not display #sidebar-panel-vfs'
+    );
+    await cdp.evalJs(`document.querySelector('#vfs-tree [data-path="arch/llama2c.oom"]').click()`);
+    await sleep(60);
+    assert(
+      (await cdp.evalJs(`document.getElementById('studio-shell').getAttribute('data-mobile-view')`)) === 'code',
+      'Tapping a file in mobile 文件 tab must auto-switch to 代码'
+    );
+
+    // Verify ALL 4 mobile tabs at both 390x844 and 375x667 have ZERO horizontal overflow!
+    for (const [w, h] of [[390, 844], [375, 667]]) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: w,
+        height: h,
+        deviceScaleFactor: 2,
+        mobile: true,
+      });
+      for (const tab of ['game', 'vfs', 'code', 'run']) {
+        await cdp.evalJs(`document.getElementById('mobile-tab-${tab}').click()`);
+        await sleep(50);
+        const ov = await cdp.evalJs(`({
+          view: document.getElementById('studio-shell').getAttribute('data-mobile-view'),
+          scrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+        })`);
+        assert(
+          ov.view === tab && ov.scrollWidth <= ov.innerWidth,
+          `Mobile ${w}x${h} tab=${tab} horizontal overflow: ` + JSON.stringify(ov)
+        );
+      }
+    }
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    console.log('[e2e] 8. Mobile 4-tab bottom navigation (闯关/文件/代码/运行) + auto-transitions + 0 horizontal overflow @ 390x844 & 375x667 PASS');
+
     assert(externalRequests.length === 0, 'Forbidden external network requests detected: ' + JSON.stringify(externalRequests));
     assert(pageErrors.length === 0, 'Uncaught page errors: ' + JSON.stringify(pageErrors));
     assert(consoleErrors.length === 0, 'Console errors: ' + JSON.stringify(consoleErrors));
 
-    console.log('\n[e2e] ALL COMPREHENSIVE WEBGPU STUDIO E2E TESTS (ALL 11 LEVELS + BILINGUAL EN/ZH + RED BOSS IR X-RAY + FORMULA ZOOM + ARCH RESTORE + ZERO-UPLOAD PREAD + PERSISTENT @use) PASSED WITH 0 ERRORS!');
+    console.log('\n[e2e] ALL COMPREHENSIVE WEBGPU STUDIO E2E TESTS (ALL 11 LEVELS + CURSOR-ONLY HL + BLOCK SYNTAX + ZERO METAPHORS + TRI-STATE MODEL STATUS + MOBILE 4-TAB NAV) PASSED WITH 0 ERRORS!');
   } finally {
     if (cdp) cdp.close();
     if (chromeProc) chromeProc.kill('SIGKILL');

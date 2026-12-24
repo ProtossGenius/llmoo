@@ -472,7 +472,7 @@ json build_compiled_ir_xray_json(const llmoo::CompiledIR& compiled) {
     const int pbufs = static_cast<int>(compiled.phys_buf_dims.size());
 
     std::ostringstream zh, en;
-    zh << "=== 6-Pass 编译器 IR 全局融合透视 (X-Ray) ===\n"
+    zh << "=== 6-Pass 编译器 IR 优化与融合报告 ===\n"
        << "• 自定义块代数折叠: 0 次\n"
        << "• 算子融合归并: " << raw_ops << " 原始算子 -> " << exec_steps << " 执行步 "
        << "(FusedQKV=" << fused_counts["FusedQKV"].get<int>()
@@ -485,7 +485,7 @@ json build_compiled_ir_xray_json(const llmoo::CompiledIR& compiled) {
        << "• Pass-6 活跃度显存着色: " << vslots << " 虚拟槽 -> " << pbufs << " 物理 GPU 缓冲区 ("
        << compiled.total_phys_buf_elems_per_tok << " floats/tok)";
 
-    en << "=== 6-Pass Compiler IR Fusion X-Ray ===\n"
+    en << "=== 6-Pass Compiler IR Optimization & Fusion Report ===\n"
        << "• Custom Block Algebraic Folds: 0\n"
        << "• Kernel Fusion: " << raw_ops << " raw ops -> " << exec_steps << " exec steps "
        << "(FusedQKV=" << fused_counts["FusedQKV"].get<int>()
