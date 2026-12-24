@@ -57,10 +57,8 @@ enum class GgmlRawType : uint32_t {
 };
 
 bool is_extra_gguf_quant(uint32_t raw) {
-    return raw == static_cast<uint32_t>(GgmlRawType::Q5_1) ||
-           raw == static_cast<uint32_t>(GgmlRawType::Q2_K) ||
+    return raw == static_cast<uint32_t>(GgmlRawType::Q2_K) ||
            raw == static_cast<uint32_t>(GgmlRawType::Q3_K) ||
-           raw == static_cast<uint32_t>(GgmlRawType::Q5_K) ||
            raw == static_cast<uint32_t>(GgmlRawType::Q8_K);
 }
 
@@ -129,8 +127,10 @@ DType ggml_type_to_dtype(uint32_t raw) {
         case GgmlRawType::Q4_0:   return DType::Q4_0;
         case GgmlRawType::Q4_1:   return DType::Q4_1;
         case GgmlRawType::Q5_0:   return DType::Q5_0;
+        case GgmlRawType::Q5_1:   return DType::Q5_1;
         case GgmlRawType::Q8_0:   return DType::Q8_0;
         case GgmlRawType::Q4_K:   return DType::Q4_K;
+        case GgmlRawType::Q5_K:   return DType::Q5_K;
         case GgmlRawType::Q6_K:   return DType::Q6_K;
         case GgmlRawType::IQ4_XS: return DType::IQ4_XS;
         default:                  return DType::UNKNOWN;
@@ -148,7 +148,9 @@ DType parse_dtype_str(const std::string& s) {
     if (s == "Q4_0")                    return DType::Q4_0;
     if (s == "Q4_1")                    return DType::Q4_1;
     if (s == "Q5_0")                    return DType::Q5_0;
+    if (s == "Q5_1")                    return DType::Q5_1;
     if (s == "Q4_K")                    return DType::Q4_K;
+    if (s == "Q5_K")                    return DType::Q5_K;
     if (s == "Q6_K")                    return DType::Q6_K;
     if (s == "IQ4_XS")                  return DType::IQ4_XS;
     return DType::UNKNOWN;
@@ -458,10 +460,12 @@ nlohmann::json vocab_to_json(const VocabData& v) {
     nlohmann::json j = nlohmann::json::object();
     j["bos_id"] = v.bos_id;
     j["eos_id"] = v.eos_id;
-    if (!v.tokens.empty())      j["tokens"]      = v.tokens;
-    if (!v.merges.empty())      j["merges"]      = v.merges;
-    if (!v.scores.empty())      j["scores"]      = v.scores;
-    if (!v.token_types.empty()) j["token_types"] = v.token_types;
+    if (v.has_add_bos)          j["add_bos"]          = v.add_bos;
+    if (v.has_add_space_prefix) j["add_space_prefix"] = v.add_space_prefix;
+    if (!v.tokens.empty())      j["tokens"]           = v.tokens;
+    if (!v.merges.empty())      j["merges"]           = v.merges;
+    if (!v.scores.empty())      j["scores"]           = v.scores;
+    if (!v.token_types.empty()) j["token_types"]      = v.token_types;
     return j;
 }
 
@@ -470,6 +474,14 @@ void vocab_from_json(const nlohmann::json& j, VocabData& out) {
     if (!j.is_object()) return;
     out.bos_id = j.value("bos_id", -1);
     out.eos_id = j.value("eos_id", -1);
+    if (j.contains("add_bos") && j["add_bos"].is_boolean()) {
+        out.has_add_bos = true;
+        out.add_bos     = j["add_bos"].get<bool>();
+    }
+    if (j.contains("add_space_prefix") && j["add_space_prefix"].is_boolean()) {
+        out.has_add_space_prefix = true;
+        out.add_space_prefix     = j["add_space_prefix"].get<bool>();
+    }
     if (j.contains("tokens") && j["tokens"].is_array()) {
         out.tokens = j["tokens"].get<std::vector<std::string>>();
     }
@@ -849,6 +861,53 @@ bool load_gguf_reader(DataReader&                 r,
     }
     out.vocab.bos_id = out.cfg.get_int("bos_id", -1);
     out.vocab.eos_id = out.cfg.get_int("eos_id", -1);
+    if (out.cfg.has("tokenizer.ggml.add_bos_token")) {
+        out.vocab.has_add_bos = true;
+        bool bval = false;
+        int  ival = 0;
+        if (out.cfg.try_get<bool>("tokenizer.ggml.add_bos_token", bval)) {
+            out.vocab.add_bos = bval;
+        } else if (out.cfg.try_get<int>("tokenizer.ggml.add_bos_token", ival)) {
+            out.vocab.add_bos = (ival != 0);
+        }
+    }
+    if (out.cfg.has("tokenizer.ggml.add_space_prefix")) {
+        out.vocab.has_add_space_prefix = true;
+        bool bval = true;
+        int  ival = 1;
+        if (out.cfg.try_get<bool>("tokenizer.ggml.add_space_prefix", bval)) {
+            out.vocab.add_space_prefix = bval;
+        } else if (out.cfg.try_get<int>("tokenizer.ggml.add_space_prefix", ival)) {
+            out.vocab.add_space_prefix = (ival != 0);
+        }
+    }
+    if (!out.vocab.tokens.empty()) {
+        static const std::unordered_set<std::string> kEotTokens = {
+            "<end_of_turn>",
+            "<|im_end|>",
+            "<|eot_id|>",
+            "<\xef\xbd\x9c" "end\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>",
+            "<|end|>",
+        };
+        std::vector<int> eos_ids = out.cfg.get_int_vec("eos_ids");
+        if (out.vocab.eos_id >= 0 &&
+            std::find(eos_ids.begin(), eos_ids.end(), out.vocab.eos_id) == eos_ids.end()) {
+            eos_ids.push_back(out.vocab.eos_id);
+        }
+        bool added_eot = false;
+        for (size_t tid = 0; tid < out.vocab.tokens.size(); ++tid) {
+            if (kEotTokens.count(out.vocab.tokens[tid]) > 0) {
+                const int id_int = static_cast<int>(tid);
+                if (std::find(eos_ids.begin(), eos_ids.end(), id_int) == eos_ids.end()) {
+                    eos_ids.push_back(id_int);
+                    added_eot = true;
+                }
+            }
+        }
+        if (added_eot || (!eos_ids.empty() && !out.cfg.has("eos_ids"))) {
+            out.cfg.set("eos_ids", eos_ids);
+        }
+    }
 
     struct TensorEntry {
         std::string          name;
@@ -879,9 +938,12 @@ bool load_gguf_reader(DataReader&                 r,
     out.weight_shapes.reserve(entries.size());
 
     for (const auto& e : entries) {
-        const DType raw_dt    = ggml_type_to_dtype(e.raw_type);
-        const bool  is_extra  = (raw_dt == DType::UNKNOWN && is_extra_gguf_quant(e.raw_type));
-        const DType dt        = is_extra ? DType::F16 : raw_dt;
+        const DType raw_dt              = ggml_type_to_dtype(e.raw_type);
+        const bool  is_1d_compat_quant  = (e.dims.size() == 1u) &&
+                                          (raw_dt == DType::Q5_1 || raw_dt == DType::Q5_K);
+        const bool  is_extra            = is_1d_compat_quant ||
+                                          (raw_dt == DType::UNKNOWN && is_extra_gguf_quant(e.raw_type));
+        const DType dt                  = is_extra ? DType::F16 : raw_dt;
         if (!metadata_only && dt == DType::UNKNOWN) {
             set_err(err, "Unsupported GGUF tensor type " + std::to_string(e.raw_type) + " for tensor '" + e.name + "'");
             return false;
@@ -3402,6 +3464,63 @@ bool load_model_pread(const PreadFn&     pread,
     }
 }
 
+bool load_model_pread_streaming(const PreadFn&              pread,
+                                size_t                      total_size,
+                                int                         max_ctx,
+                                ModelConfig&                out_cfg,
+                                VocabData&                  out_vocab,
+                                TensorShapeMap&             out_weight_shapes,
+                                const TensorStreamCallback& on_tensor,
+                                std::string*                err,
+                                const uint8_t*              tok_data,
+                                size_t                      tok_size,
+                                const std::string&          hint_path) {
+    if (!pread || total_size == 0) {
+        set_err(err, "Empty pread stream");
+        return false;
+    }
+    out_cfg.clear();
+    out_vocab = VocabData{};
+    out_weight_shapes.clear();
+
+    DataReader r = DataReader::from_pread(pread, total_size);
+    const ModelFileFormat fmt = detect_model_format_from_reader(r, hint_path);
+
+    if (fmt == ModelFileFormat::GGUF || fmt == ModelFileFormat::Safetensors) {
+        ParsedModel meta;
+        const bool ok = (fmt == ModelFileFormat::GGUF)
+                            ? load_gguf_reader(r, max_ctx, meta, err, /*metadata_only=*/false, &on_tensor)
+                            : load_safetensors_reader(r, max_ctx, meta, err, /*sibling_dir=*/"", /*metadata_only=*/false, &on_tensor);
+        if (!ok) return false;
+        out_cfg           = std::move(meta.cfg);
+        out_vocab         = std::move(meta.vocab);
+        out_weight_shapes = std::move(meta.weight_shapes);
+        return true;
+    }
+
+    ParsedModel parsed;
+    bool ok = false;
+    if (fmt == ModelFileFormat::Llama2C) {
+        ok = load_llama2c_reader(r, max_ctx, parsed, err, tok_data, tok_size, /*metadata_only=*/false);
+    } else if (fmt == ModelFileFormat::LlmooNative) {
+        ok = load_llmoo_native_reader(r, max_ctx, parsed, err, /*metadata_only=*/false);
+    } else {
+        set_err(err, "Unable to detect model format from pread stream");
+        return false;
+    }
+    if (!ok) return false;
+    out_cfg           = std::move(parsed.cfg);
+    out_vocab         = std::move(parsed.vocab);
+    out_weight_shapes = std::move(parsed.weight_shapes);
+    for (auto& t : parsed.tensors) {
+        if (on_tensor && !on_tensor(std::move(t))) {
+            set_err(err, "Streaming consumer rejected tensor");
+            return false;
+        }
+    }
+    return true;
+}
+
 bool save_model_memory(ModelFileFormat                     fmt,
                        const ModelConfig&                  cfg,
                        const VocabData&                    vocab,
@@ -3613,6 +3732,26 @@ bool decode_tensor_f32(const RawTensorData& t, std::vector<float>& out, std::str
             return true;
         }
 
+        case DType::Q5_1: {
+            const size_t nb = n / 32;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 24;
+                const float d = fp16_bits_to_f32(read_u16_le(bp));
+                const float m = fp16_bits_to_f32(read_u16_le(bp + 2));
+                const uint32_t qh = read_u32_le(bp + 4);
+                const uint8_t* qs = bp + 8;
+                for (size_t j = 0; j < 16; ++j) {
+                    const uint32_t xh_0 = ((qh >> j) & 1u) << 4;
+                    const uint32_t xh_1 = ((qh >> (j + 16)) & 1u) << 4;
+                    const uint32_t x0 = (qs[j] & 0x0Fu) | xh_0;
+                    const uint32_t x1 = (qs[j] >> 4) | xh_1;
+                    out[b * 32 + j]      = static_cast<float>(x0) * d + m;
+                    out[b * 32 + j + 16] = static_cast<float>(x1) * d + m;
+                }
+            }
+            return true;
+        }
+
         case DType::Q4_K: {
             const size_t nb = n / 256;
             for (size_t b = 0; b < nb; ++b) {
@@ -3632,6 +3771,36 @@ bool decode_tensor_f32(const RawTensorData& t, std::vector<float>& out, std::str
                         const uint8_t q = qs[g * 32 + l];
                         dst[(2 * g + 0) * 32 + l] = d0 * static_cast<float>(q & 0x0Fu) - min0;
                         dst[(2 * g + 1) * 32 + l] = d1 * static_cast<float>(q >> 4)    - min1;
+                    }
+                }
+            }
+            return true;
+        }
+
+        case DType::Q5_K: {
+            const size_t nb = n / 256;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* bp     = src + b * 176;
+                const float    d      = fp16_bits_to_f32(read_u16_le(bp));
+                const float    dmin   = fp16_bits_to_f32(read_u16_le(bp + 2));
+                const uint8_t* scales = bp + 4;
+                const uint8_t* qh     = bp + 16;
+                const uint8_t* qs     = bp + 48;
+                float* dst = out.data() + b * 256;
+                for (int g = 0; g < 4; ++g) {
+                    uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
+                    get_scale_min_k4(2 * g + 0, scales, sc0, m0);
+                    get_scale_min_k4(2 * g + 1, scales, sc1, m1);
+                    const float d0 = d * sc0, min0 = dmin * m0;
+                    const float d1 = d * sc1, min1 = dmin * m1;
+                    const uint8_t u1 = static_cast<uint8_t>(1u << (2 * g));
+                    const uint8_t u2 = static_cast<uint8_t>(1u << (2 * g + 1));
+                    for (int l = 0; l < 32; ++l) {
+                        const uint8_t q  = qs[g * 32 + l];
+                        const uint32_t q0 = static_cast<uint32_t>(q & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u);
+                        const uint32_t q1 = static_cast<uint32_t>(q >> 4)    + ((qh[l] & u2) ? 16u : 0u);
+                        dst[(2 * g + 0) * 32 + l] = d0 * static_cast<float>(q0) - min0;
+                        dst[(2 * g + 1) * 32 + l] = d1 * static_cast<float>(q1) - min1;
                     }
                 }
             }

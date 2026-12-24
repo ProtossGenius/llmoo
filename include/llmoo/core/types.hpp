@@ -25,7 +25,9 @@ enum class DType : uint8_t {
     Q4_0,
     Q4_1,
     Q5_0,
+    Q5_1,
     Q4_K,
+    Q5_K,
     Q6_K,
     IQ4_XS,
     UNKNOWN,
@@ -38,7 +40,8 @@ constexpr uint32_t dtype_bit(DType dtype) noexcept {
 constexpr bool dtype_is_quantized(DType dtype) noexcept {
     return dtype == DType::Q8_0 || dtype == DType::Q4_0 ||
            dtype == DType::Q4_1 || dtype == DType::Q5_0 ||
-           dtype == DType::Q4_K || dtype == DType::Q6_K ||
+           dtype == DType::Q5_1 || dtype == DType::Q4_K ||
+           dtype == DType::Q5_K || dtype == DType::Q6_K ||
            dtype == DType::IQ4_XS;
 }
 
@@ -47,8 +50,10 @@ constexpr size_t dtype_block_elems(DType dtype) noexcept {
         case DType::Q8_0:
         case DType::Q4_0:
         case DType::Q4_1:
-        case DType::Q5_0:   return 32;
+        case DType::Q5_0:
+        case DType::Q5_1:   return 32;
         case DType::Q4_K:
+        case DType::Q5_K:
         case DType::Q6_K:
         case DType::IQ4_XS: return 256;
         default:            return 1;
@@ -66,7 +71,9 @@ constexpr size_t dtype_block_bytes(DType dtype) noexcept {
         case DType::Q4_0:    return 18;  // 2B f16 scale + 16B 4-bit
         case DType::Q4_1:    return 20;  // 4B (d, m) + 16B 4-bit
         case DType::Q5_0:    return 22;  // 2B scale + 4B qh + 16B qs
+        case DType::Q5_1:    return 24;  // 4B (d, m) + 4B qh + 16B qs
         case DType::Q4_K:    return 144; // 256-elem Q4_K super-block
+        case DType::Q5_K:    return 176; // 256-elem Q5_K super-block
         case DType::Q6_K:    return 210; // 256-elem Q6_K super-block
         case DType::IQ4_XS:  return 136; // 256-elem IQ4_XS super-block
         case DType::UNKNOWN: return 4;
@@ -92,7 +99,9 @@ constexpr size_t dtype_size_bytes(DType dtype) noexcept {
         case DType::Q4_0:    return 1;
         case DType::Q4_1:    return 1;
         case DType::Q5_0:    return 1;
+        case DType::Q5_1:    return 1;
         case DType::Q4_K:    return 1;
+        case DType::Q5_K:    return 1;
         case DType::Q6_K:    return 1;
         case DType::IQ4_XS:  return 1;
         case DType::UNKNOWN: return 4;
@@ -111,7 +120,9 @@ constexpr const char* dtype_name(DType dtype) noexcept {
         case DType::Q4_0:    return "Q4_0";
         case DType::Q4_1:    return "Q4_1";
         case DType::Q5_0:    return "Q5_0";
+        case DType::Q5_1:    return "Q5_1";
         case DType::Q4_K:    return "Q4_K";
+        case DType::Q5_K:    return "Q5_K";
         case DType::Q6_K:    return "Q6_K";
         case DType::IQ4_XS:  return "IQ4_XS";
         case DType::UNKNOWN: return "UNKNOWN";
@@ -539,8 +550,12 @@ struct VocabData {
     std::vector<std::string> merges;
     std::vector<float>       scores;
     std::vector<int32_t>     token_types;
-    int                      bos_id = 151643;
-    int                      eos_id = 151645;
+    int                      bos_id               = 151643;
+    int                      eos_id               = 151645;
+    bool                     add_bos              = false;
+    bool                     has_add_bos          = false;
+    bool                     add_space_prefix     = true;
+    bool                     has_add_space_prefix = false;
 };
 
 // 权重冻结规则：支持多个正则表达式与反选（invert=true 时仅训练匹配项）

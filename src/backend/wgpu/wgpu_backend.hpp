@@ -40,7 +40,24 @@ public:
                            VocabData&             out_vocab,
                            TensorShapeMap&        out_weight_shapes) override;
 
-    // Upload raw in-memory tensor descriptors (F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q6_K) to GPU
+    bool load_pread_streaming(const io::PreadFn& pread,
+                              size_t             total_size,
+                              int                max_ctx,
+                              ModelConfig&       out_cfg,
+                              VocabData&         out_vocab,
+                              TensorShapeMap&    out_weight_shapes,
+                              const uint8_t*     tok_data  = nullptr,
+                              size_t             tok_size  = 0,
+                              const std::string& hint_path = "") override;
+
+    // Configure max per-GPUBuffer weight shard byte limit (default 64 MiB, clamped to <= maxStorageBufferBindingSize/2)
+    void   set_max_weight_shard_bytes(size_t max_bytes);
+    size_t max_weight_shard_bytes() const noexcept;
+
+    // Configure GPU-chained burst size for decode_greedy_steps_stream (0 = platform default: 1 native, 3 WASM)
+    void   set_stream_burst_size(int k);
+
+    // Upload raw in-memory tensor descriptors (F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K) to GPU
     bool load_raw_tensors(const ModelConfig&                    cfg,
                           const std::vector<WgpuRawTensorDesc>& tensors,
                           TensorShapeMap&                       out_weight_shapes);
@@ -76,6 +93,15 @@ public:
                              int                   bos_id,
                              bool                  stop_on_eos,
                              std::vector<int32_t>& out_tokens) override;
+
+    bool decode_greedy_steps_stream(const CompiledIR&                   compiled,
+                                    int32_t                             first_token,
+                                    int                                 n_past,
+                                    int                                 n_steps,
+                                    int                                 eos_id,
+                                    int                                 bos_id,
+                                    bool                                stop_on_eos,
+                                    const std::function<bool(int32_t)>& on_token) override;
 
     bool execute_ragged_paged(const CompiledIR&          compiled,
                               const RaggedBatchEnvelope& env,

@@ -34,7 +34,7 @@ EM_ASYNC_JS(int, llmoo_wgpu_init_js, (uint32_t* out_limits_u32, char* out_name, 
         if (!adapter) return 0;
 
         const lim = adapter.limits;
-        const reqLimits = {
+        const fullReqLimits = {
             maxStorageBufferBindingSize: lim.maxStorageBufferBindingSize,
             maxBufferSize: lim.maxBufferSize,
             maxComputeWorkgroupStorageSize: lim.maxComputeWorkgroupStorageSize,
@@ -47,11 +47,43 @@ EM_ASYNC_JS(int, llmoo_wgpu_init_js, (uint32_t* out_limits_u32, char* out_name, 
             maxUniformBufferBindingSize: lim.maxUniformBufferBindingSize,
         };
 
+        const pickLimits = (keys) => {
+            const out = {};
+            for (let i = 0; i < keys.length; ++i) {
+                const k = keys[i];
+                if (lim && typeof lim[k] === 'number' && lim[k] > 0) {
+                    out[k] = lim[k];
+                }
+            }
+            return out;
+        };
+
+        // Harden requestDevice with stepwise per-limit fallbacks before bare requestDevice()
+        const limitCandidates = [
+            fullReqLimits,
+            pickLimits(['maxBufferSize', 'maxStorageBufferBindingSize', 'maxComputeWorkgroupStorageSize', 'maxStorageBuffersPerShaderStage']),
+            pickLimits(['maxBufferSize', 'maxStorageBufferBindingSize', 'maxComputeWorkgroupStorageSize']),
+            pickLimits(['maxBufferSize', 'maxStorageBufferBindingSize']),
+            pickLimits(['maxStorageBufferBindingSize']),
+            pickLimits(['maxBufferSize']),
+            pickLimits(['maxComputeWorkgroupStorageSize']),
+            pickLimits(['maxStorageBuffersPerShaderStage']),
+            null,
+        ];
+
         let device = null;
-        try {
-            device = await adapter.requestDevice({ requiredLimits: reqLimits });
-        } catch (_e) {
-            device = await adapter.requestDevice();
+        for (let ci = 0; ci < limitCandidates.length; ++ci) {
+            const cand = limitCandidates[ci];
+            try {
+                if (cand && Object.keys(cand).length > 0) {
+                    device = await adapter.requestDevice({ requiredLimits: cand });
+                } else {
+                    device = await adapter.requestDevice();
+                }
+                if (device) break;
+            } catch (_e) {
+                device = null;
+            }
         }
         if (!device) return 0;
 
@@ -60,7 +92,8 @@ EM_ASYNC_JS(int, llmoo_wgpu_init_js, (uint32_t* out_limits_u32, char* out_name, 
             device: device,
             queue: device.queue,
             buffers: new Map(),
-            pipelines: new Map(),
+            pipelines: new Map(), // id -> { pipe, layout0 }
+            bgCache: new Map(),   // key -> { bg, bufIds } (bounded <= 16384)
             nextBufId: 1,
             nextPipeId: 1,
             uniformArena: null,
@@ -68,6 +101,151 @@ EM_ASYNC_JS(int, llmoo_wgpu_init_js, (uint32_t* out_limits_u32, char* out_name, 
             stagingBuf: null,
             stagingBufSize: 0,
             hasError: false,
+            encodeAndSubmit: null,
+        };
+
+        state.encodeAndSubmit = (uPtr, uSize, sPtr, sWords, rbBufId, rbOff, rbAlignedSize) => {
+            const up = uPtr >>> 0;
+            const us = uSize >>> 0;
+            const sw = sWords >>> 0;
+            const rbId = rbBufId >>> 0;
+            const rbOffset = rbOff >>> 0;
+            const rbSize = rbAlignedSize >>> 0;
+
+            if (us > 0) {
+                if (!state.uniformArena || state.uniformArenaSize < us) {
+                    state.bgCache.clear();
+                    if (state.uniformArena) state.uniformArena.destroy();
+                    const allocSz = Math.max(1024 * 1024, Math.max(us, state.uniformArenaSize * 2));
+                    state.uniformArena = state.device.createBuffer({
+                        label: 'llmoo_uniform_arena',
+                        size: allocSz,
+                        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+                    });
+                    state.uniformArenaSize = allocSz;
+                }
+                state.queue.writeBuffer(state.uniformArena, 0, HEAPU8.subarray(up, up + us));
+            }
+
+            const encoder = state.device.createCommandEncoder({ label: 'llmoo_batch_enc' });
+            let pass = null;
+            const endPass = () => {
+                if (pass) {
+                    pass.end();
+                    pass = null;
+                }
+            };
+
+            const base = sPtr >>> 2;
+            let p = 0;
+            while (p < sw) {
+                const kind = HEAPU32[base + p++] >>> 0;
+                if (kind === 1) {
+                    const pipeId = HEAPU32[base + p++] >>> 0;
+                    const uOff   = HEAPU32[base + p++] >>> 0;
+                    const uSz    = HEAPU32[base + p++] >>> 0;
+                    const gx     = HEAPU32[base + p++] >>> 0;
+                    const gy     = HEAPU32[base + p++] >>> 0;
+                    const gz     = HEAPU32[base + p++] >>> 0;
+                    const nBind  = HEAPU32[base + p++] >>> 0;
+                    const pEntry = state.pipelines.get(pipeId);
+                    let ok = Boolean(pEntry);
+                    let key = pipeId + ':' + uOff + ':' + uSz;
+                    const bindStart = p;
+                    for (let i = 0; i < nBind; ++i) {
+                        const bid  = HEAPU32[base + p++] >>> 0;
+                        const boff = HEAPU32[base + p++] >>> 0;
+                        const bsz  = HEAPU32[base + p++] >>> 0;
+                        key += ',' + bid + ':' + boff + ':' + bsz;
+                    }
+                    if (!ok) continue;
+
+                    let cached = state.bgCache.get(key);
+                    let bg = cached ? cached.bg : null;
+                    if (!bg) {
+                        const entries = [];
+                        const bufIds = [];
+                        if (uSz > 0) {
+                            entries.push({
+                                binding: 0,
+                                resource: { buffer: state.uniformArena, offset: uOff, size: uSz },
+                            });
+                        }
+                        let bp = bindStart;
+                        for (let i = 0; i < nBind; ++i) {
+                            const bid  = HEAPU32[base + bp++] >>> 0;
+                            const boff = HEAPU32[base + bp++] >>> 0;
+                            const bsz  = HEAPU32[base + bp++] >>> 0;
+                            const b    = state.buffers.get(bid);
+                            if (!b) { ok = false; break; }
+                            bufIds.push(bid);
+                            entries.push({
+                                binding: i + 1,
+                                resource: {
+                                    buffer: b.gpuBuf,
+                                    offset: boff,
+                                    size: bsz > 0 ? bsz : (b.size - boff),
+                                },
+                            });
+                        }
+                        if (!ok) continue;
+                        bg = state.device.createBindGroup({
+                            layout: pEntry.layout0,
+                            entries: entries,
+                        });
+                        if (state.bgCache.size < 16384) {
+                            state.bgCache.set(key, { bg: bg, bufIds: bufIds });
+                        }
+                    }
+                    if (!pass) pass = encoder.beginComputePass();
+                    pass.setPipeline(pEntry.pipe);
+                    pass.setBindGroup(0, bg);
+                    pass.dispatchWorkgroups(gx, gy, gz);
+                } else if (kind === 2) {
+                    endPass();
+                    const srcId  = HEAPU32[base + p++] >>> 0;
+                    const srcOff = HEAPU32[base + p++] >>> 0;
+                    const dstId  = HEAPU32[base + p++] >>> 0;
+                    const dstOff = HEAPU32[base + p++] >>> 0;
+                    const nbytes = HEAPU32[base + p++] >>> 0;
+                    const sb = state.buffers.get(srcId);
+                    const db = state.buffers.get(dstId);
+                    if (sb && db && nbytes > 0) {
+                        encoder.copyBufferToBuffer(sb.gpuBuf, srcOff, db.gpuBuf, dstOff, nbytes);
+                    }
+                } else if (kind === 3) {
+                    endPass();
+                    const dstId  = HEAPU32[base + p++] >>> 0;
+                    const dstOff = HEAPU32[base + p++] >>> 0;
+                    const nbytes = HEAPU32[base + p++] >>> 0;
+                    const db = state.buffers.get(dstId);
+                    if (db && nbytes > 0) {
+                        encoder.clearBuffer(db.gpuBuf, dstOff, nbytes);
+                    }
+                } else {
+                    break;
+                }
+            }
+            endPass();
+
+            if (rbId > 0 && rbSize > 0) {
+                const rbSrc = state.buffers.get(rbId);
+                if (!rbSrc) return 0;
+                if (!state.stagingBuf || state.stagingBufSize < rbSize) {
+                    if (state.stagingBuf) state.stagingBuf.destroy();
+                    const allocSz = Math.max(256 * 1024, Math.max(rbSize, state.stagingBufSize * 2));
+                    state.stagingBuf = state.device.createBuffer({
+                        label: 'llmoo_staging_read',
+                        size: allocSz,
+                        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+                    });
+                    state.stagingBufSize = allocSz;
+                }
+                encoder.copyBufferToBuffer(rbSrc.gpuBuf, rbOffset, state.stagingBuf, 0, rbSize);
+            }
+
+            state.queue.submit([encoder.finish()]);
+            return state.hasError ? 0 : 1;
         };
 
         device.onuncapturederror = (ev) => {
@@ -79,7 +257,7 @@ EM_ASYNC_JS(int, llmoo_wgpu_init_js, (uint32_t* out_limits_u32, char* out_name, 
 
         globalThis.__llmooWgpu = state;
 
-        // Pack 12 uint32 limit fields (u64 split into lo/hi u32 for portability without WASM_BIGINT)
+        // Pack 14 uint32 limit fields (u64 split into lo/hi u32 for portability without WASM_BIGINT)
         const dl = device.limits;
         const base = out_limits_u32 >>> 2;
         const writeU64 = (idx, val) => {
@@ -107,7 +285,7 @@ EM_ASYNC_JS(int, llmoo_wgpu_init_js, (uint32_t* out_limits_u32, char* out_name, 
                 devLabel = 'WGPU(' + desc + ',Browser)';
             }
         } catch (_e2) {}
-        stringToUTF8(devLabel, out_name, name_cap);
+        stringToUTF8(devLabel, out_name >>> 0, name_cap >>> 0);
         return 1;
     } catch (err) {
         if (typeof console !== 'undefined') {
@@ -120,6 +298,7 @@ EM_ASYNC_JS(int, llmoo_wgpu_init_js, (uint32_t* out_limits_u32, char* out_name, 
 EM_JS(void, llmoo_wgpu_cleanup_js, (), {
     const st = globalThis.__llmooWgpu;
     if (!st) return;
+    if (st.bgCache) st.bgCache.clear();
     if (st.stagingBuf) st.stagingBuf.destroy();
     if (st.uniformArena) st.uniformArena.destroy();
     for (const b of st.buffers.values()) b.gpuBuf.destroy();
@@ -142,15 +321,17 @@ EM_JS(void, llmoo_wgpu_clear_error_js, (), {
 EM_JS(uint32_t, llmoo_wgpu_create_buffer_js, (uint32_t size_lo, uint32_t size_hi, uint32_t usage_bits, const char* label_ptr), {
     const st = globalThis.__llmooWgpu;
     if (!st || !st.device) return 0;
-    const size = size_lo + size_hi * 4294967296;
+    const size = (size_lo >>> 0) + (size_hi >>> 0) * 4294967296;
+    const ub = usage_bits >>> 0;
     let usage = 0;
-    if (usage_bits & 1)  usage |= GPUBufferUsage.STORAGE;
-    if (usage_bits & 2)  usage |= GPUBufferUsage.UNIFORM;
-    if (usage_bits & 4)  usage |= GPUBufferUsage.COPY_SRC;
-    if (usage_bits & 8)  usage |= GPUBufferUsage.COPY_DST;
-    if (usage_bits & 16) usage |= GPUBufferUsage.MAP_READ;
+    if (ub & 1)  usage |= GPUBufferUsage.STORAGE;
+    if (ub & 2)  usage |= GPUBufferUsage.UNIFORM;
+    if (ub & 4)  usage |= GPUBufferUsage.COPY_SRC;
+    if (ub & 8)  usage |= GPUBufferUsage.COPY_DST;
+    if (ub & 16) usage |= GPUBufferUsage.MAP_READ;
     const desc = { size: size, usage: usage };
-    if (label_ptr) desc.label = UTF8ToString(label_ptr);
+    const lp = label_ptr >>> 0;
+    if (lp) desc.label = UTF8ToString(lp);
     const gpuBuf = st.device.createBuffer(desc);
     const id = st.nextBufId++;
     st.buffers.set(id, { gpuBuf: gpuBuf, size: size });
@@ -160,28 +341,41 @@ EM_JS(uint32_t, llmoo_wgpu_create_buffer_js, (uint32_t size_lo, uint32_t size_hi
 EM_JS(void, llmoo_wgpu_destroy_buffer_js, (uint32_t id), {
     const st = globalThis.__llmooWgpu;
     if (!st) return;
-    const b = st.buffers.get(id);
+    const uid = id >>> 0;
+    if (st.bgCache && st.bgCache.size > 0) {
+        for (const [k, v] of st.bgCache) {
+            if (v.bufIds.indexOf(uid) !== -1) {
+                st.bgCache.delete(k);
+            }
+        }
+    }
+    const b = st.buffers.get(uid);
     if (b) {
         b.gpuBuf.destroy();
-        st.buffers.delete(id);
+        st.buffers.delete(uid);
     }
 });
 
 EM_JS(int, llmoo_wgpu_write_buffer_js, (uint32_t id, uint32_t dst_off, const uint8_t* ptr, uint32_t size), {
     const st = globalThis.__llmooWgpu;
     if (!st) return 0;
-    const b = st.buffers.get(id);
+    const b = st.buffers.get(id >>> 0);
     if (!b) return 0;
-    st.queue.writeBuffer(b.gpuBuf, dst_off, HEAPU8.subarray(ptr, ptr + size));
+    const p = ptr >>> 0;
+    const sz = size >>> 0;
+    st.queue.writeBuffer(b.gpuBuf, dst_off >>> 0, HEAPU8.subarray(p, p + sz));
     return 1;
 });
 
 EM_JS(uint32_t, llmoo_wgpu_create_pipeline_js, (const char* key_ptr, const char* wgsl_ptr, const char* entry_ptr), {
     const st = globalThis.__llmooWgpu;
     if (!st || !st.device) return 0;
-    const label = key_ptr ? UTF8ToString(key_ptr) : "";
-    const code  = UTF8ToString(wgsl_ptr);
-    const entry = entry_ptr ? UTF8ToString(entry_ptr) : "main";
+    const kp = key_ptr >>> 0;
+    const wp = wgsl_ptr >>> 0;
+    const ep = entry_ptr >>> 0;
+    const label = kp ? UTF8ToString(kp) : "";
+    const code  = UTF8ToString(wp);
+    const entry = ep ? UTF8ToString(ep) : "main";
     const mod   = st.device.createShaderModule({ label: label, code: code });
     const pipe  = st.device.createComputePipeline({
         label: label,
@@ -189,7 +383,7 @@ EM_JS(uint32_t, llmoo_wgpu_create_pipeline_js, (const char* key_ptr, const char*
         compute: { module: mod, entryPoint: entry },
     });
     const id = st.nextPipeId++;
-    st.pipelines.set(id, pipe);
+    st.pipelines.set(id, { pipe: pipe, layout0: pipe.getBindGroupLayout(0) });
     return id;
 });
 
@@ -200,104 +394,8 @@ EM_JS(uint32_t, llmoo_wgpu_create_pipeline_js, (const char* key_ptr, const char*
 EM_JS(int, llmoo_wgpu_submit_batch_js, (const uint8_t* uniform_ptr, uint32_t uniform_size,
                                         const uint32_t* stream_ptr, uint32_t stream_words), {
     const st = globalThis.__llmooWgpu;
-    if (!st || !st.device) return 0;
-
-    if (uniform_size > 0) {
-        if (!st.uniformArena || st.uniformArenaSize < uniform_size) {
-            if (st.uniformArena) st.uniformArena.destroy();
-            const allocSz = Math.max(1024 * 1024, Math.max(uniform_size, st.uniformArenaSize * 2));
-            st.uniformArena = st.device.createBuffer({
-                label: 'llmoo_uniform_arena',
-                size: allocSz,
-                usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-            });
-            st.uniformArenaSize = allocSz;
-        }
-        st.queue.writeBuffer(st.uniformArena, 0, HEAPU8.subarray(uniform_ptr, uniform_ptr + uniform_size));
-    }
-
-    const encoder = st.device.createCommandEncoder({ label: 'llmoo_batch_enc' });
-    let pass = null;
-    const endPass = () => {
-        if (pass) {
-            pass.end();
-            pass = null;
-        }
-    };
-
-    const base = stream_ptr >>> 2;
-    let p = 0;
-    while (p < stream_words) {
-        const kind = HEAPU32[base + p++];
-        if (kind === 1) {
-            const pipeId   = HEAPU32[base + p++];
-            const uOff     = HEAPU32[base + p++];
-            const uSize    = HEAPU32[base + p++];
-            const gx       = HEAPU32[base + p++];
-            const gy       = HEAPU32[base + p++];
-            const gz       = HEAPU32[base + p++];
-            const nBind    = HEAPU32[base + p++];
-            const pipe     = st.pipelines.get(pipeId);
-            const entries  = [];
-            if (uSize > 0) {
-                entries.push({
-                    binding: 0,
-                    resource: { buffer: st.uniformArena, offset: uOff, size: uSize },
-                });
-            }
-            let ok = Boolean(pipe);
-            for (let i = 0; i < nBind; ++i) {
-                const bid  = HEAPU32[base + p++];
-                const boff = HEAPU32[base + p++];
-                const bsz  = HEAPU32[base + p++];
-                const b    = st.buffers.get(bid);
-                if (!b) { ok = false; continue; }
-                entries.push({
-                    binding: i + 1,
-                    resource: {
-                        buffer: b.gpuBuf,
-                        offset: boff,
-                        size: bsz > 0 ? bsz : (b.size - boff),
-                    },
-                });
-            }
-            if (!ok) continue;
-            const bg = st.device.createBindGroup({
-                layout: pipe.getBindGroupLayout(0),
-                entries: entries,
-            });
-            if (!pass) pass = encoder.beginComputePass();
-            pass.setPipeline(pipe);
-            pass.setBindGroup(0, bg);
-            pass.dispatchWorkgroups(gx, gy, gz);
-        } else if (kind === 2) {
-            endPass();
-            const srcId  = HEAPU32[base + p++];
-            const srcOff = HEAPU32[base + p++];
-            const dstId  = HEAPU32[base + p++];
-            const dstOff = HEAPU32[base + p++];
-            const nbytes = HEAPU32[base + p++];
-            const sb = st.buffers.get(srcId);
-            const db = st.buffers.get(dstId);
-            if (sb && db && nbytes > 0) {
-                encoder.copyBufferToBuffer(sb.gpuBuf, srcOff, db.gpuBuf, dstOff, nbytes);
-            }
-        } else if (kind === 3) {
-            endPass();
-            const dstId  = HEAPU32[base + p++];
-            const dstOff = HEAPU32[base + p++];
-            const nbytes = HEAPU32[base + p++];
-            const db = st.buffers.get(dstId);
-            if (db && nbytes > 0) {
-                encoder.clearBuffer(db.gpuBuf, dstOff, nbytes);
-            }
-        } else {
-            break;
-        }
-    }
-    endPass();
-    st.queue.submit([encoder.finish()]);
-    return st.hasError ? 0 : 1;
+    if (!st || !st.device || !st.encodeAndSubmit) return 0;
+    return st.encodeAndSubmit(uniform_ptr >>> 0, uniform_size >>> 0, stream_ptr >>> 0, stream_words >>> 0, 0, 0, 0);
 });
 
 EM_ASYNC_JS(int, llmoo_wgpu_wait_idle_js, (), {
@@ -307,31 +405,26 @@ EM_ASYNC_JS(int, llmoo_wgpu_wait_idle_js, (), {
     return st.hasError ? 0 : 1;
 });
 
-EM_ASYNC_JS(int, llmoo_wgpu_read_buffer_js, (uint32_t id, uint32_t src_off, uint8_t* dst_ptr,
+// Fused batch-compute + trailing readback copy in ONE GPUCommandEncoder + ONE queue.submit()!
+EM_ASYNC_JS(int, llmoo_wgpu_read_buffer_js, (const uint8_t* uniform_ptr, uint32_t uniform_size,
+                                             const uint32_t* stream_ptr, uint32_t stream_words,
+                                             uint32_t id, uint32_t src_off, uint8_t* dst_ptr,
                                              uint32_t size, uint32_t aligned_size), {
     const st = globalThis.__llmooWgpu;
-    if (!st || !st.device) return 0;
-    const b = st.buffers.get(id);
-    if (!b) return 0;
+    if (!st || !st.device || !st.encodeAndSubmit) return 0;
+    const uid = id >>> 0;
+    const off = src_off >>> 0;
+    const dp  = dst_ptr >>> 0;
+    const sz  = size >>> 0;
+    const asz = aligned_size >>> 0;
+    const ok = st.encodeAndSubmit(uniform_ptr >>> 0, uniform_size >>> 0,
+                                  stream_ptr >>> 0, stream_words >>> 0,
+                                  uid, off, asz);
+    if (!ok || !st.stagingBuf) return 0;
 
-    if (!st.stagingBuf || st.stagingBufSize < aligned_size) {
-        if (st.stagingBuf) st.stagingBuf.destroy();
-        const allocSz = Math.max(256 * 1024, Math.max(aligned_size, st.stagingBufSize * 2));
-        st.stagingBuf = st.device.createBuffer({
-            label: 'llmoo_staging_read',
-            size: allocSz,
-            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-        });
-        st.stagingBufSize = allocSz;
-    }
-
-    const enc = st.device.createCommandEncoder();
-    enc.copyBufferToBuffer(b.gpuBuf, src_off, st.stagingBuf, 0, aligned_size);
-    st.queue.submit([enc.finish()]);
-
-    await st.stagingBuf.mapAsync(GPUMapMode.READ, 0, aligned_size);
-    const mapped = new Uint8Array(st.stagingBuf.getMappedRange(0, aligned_size));
-    HEAPU8.set(mapped.subarray(0, size), dst_ptr);
+    await st.stagingBuf.mapAsync(GPUMapMode.READ, 0, asz);
+    const mapped = new Uint8Array(st.stagingBuf.getMappedRange(0, asz));
+    HEAPU8.set(mapped.subarray(0, sz), dp);
     st.stagingBuf.unmap();
     return st.hasError ? 0 : 1;
 });
@@ -466,12 +559,31 @@ bool WgpuHal::write_buffer(BufferHandle buf, const void* data, size_t size, size
 bool WgpuHal::read_buffer(BufferHandle buf, void* dst, size_t size, size_t src_offset) {
     if (!impl_->ready || !buf.valid() || (!dst && size > 0)) return false;
     if (size == 0) return true;
-    if (!impl_->flush_pending(false)) return false;
     const size_t aligned = align_up(size, 4);
-    return llmoo_wgpu_read_buffer_js(buf.id, static_cast<uint32_t>(src_offset),
-                                     static_cast<uint8_t*>(dst),
-                                     static_cast<uint32_t>(size),
-                                     static_cast<uint32_t>(aligned)) != 0;
+
+    // Fuse any pending compute dispatches + trailing copy-to-staging into 1 GPUCommandEncoder + 1 queue.submit()
+    size_t u_sz = 0;
+    const uint8_t*  u_ptr = nullptr;
+    const uint32_t* s_ptr = nullptr;
+    uint32_t        s_w   = 0;
+    if (impl_->pending_count > 0) {
+        u_sz = align_up(impl_->uniform_slab.size(), 4);
+        impl_->uniform_slab.resize(u_sz, 0);
+        u_ptr = impl_->uniform_slab.empty() ? nullptr : impl_->uniform_slab.data();
+        s_ptr = impl_->cmd_stream.empty() ? nullptr : impl_->cmd_stream.data();
+        s_w   = static_cast<uint32_t>(impl_->cmd_stream.size());
+    }
+    const int ok = llmoo_wgpu_read_buffer_js(
+        u_ptr, static_cast<uint32_t>(u_sz),
+        s_ptr, s_w,
+        buf.id, static_cast<uint32_t>(src_offset),
+        static_cast<uint8_t*>(dst),
+        static_cast<uint32_t>(size),
+        static_cast<uint32_t>(aligned));
+    impl_->uniform_slab.clear();
+    impl_->cmd_stream.clear();
+    impl_->pending_count = 0;
+    return ok != 0;
 }
 
 void WgpuHal::copy_buffer(BufferHandle src, size_t src_offset, BufferHandle dst, size_t dst_offset, size_t size) {

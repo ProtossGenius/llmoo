@@ -15,6 +15,8 @@
 
 namespace llmoo {
 
+#define LLMOO_HAS_PREAD_INIT 1
+
 // Process-wide server auto-proxy control (transparently reuses a running llmoo_server daemon).
 // On Emscripten WASM these are lightweight no-ops and local execution is always used.
 void        set_in_server_process(bool in_server) noexcept;
@@ -79,6 +81,15 @@ public:
                           const uint8_t*     tok_data   = nullptr,
                           size_t             tok_size   = 0,
                           const std::string& hint_path  = "");
+
+    // 1d. 零重复拷贝流式 pread 加载（支持浏览器 File.slice / VFS 零全文件缓冲直接流式上传 GPU）
+    bool init_from_pread(const io::PreadFn& pread,
+                         size_t             total_size,
+                         const std::string& oom_source = "",
+                         int                max_ctx    = 512,
+                         const uint8_t*     tok_data   = nullptr,
+                         size_t             tok_size   = 0,
+                         const std::string& hint_path  = "");
 
     // 2. 训练/持久化模型生命周期初始化：
     //    - model_path 已存在：按 backup_policy 备份，加载权重与配置并写回 cfg；

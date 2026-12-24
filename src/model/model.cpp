@@ -749,6 +749,83 @@ bool Model::init_from_memory(const uint8_t*     data,
     return true;
 }
 
+bool Model::init_from_pread(const io::PreadFn& pread,
+                            size_t             total_size,
+                            const std::string& oom_source,
+                            int                max_ctx,
+                            const uint8_t*     tok_data,
+                            size_t             tok_size,
+                            const std::string& hint_path) {
+    last_error_.clear();
+    remote_.reset();
+    ensure_local_backend();
+    if (!backend_) {
+        last_error_ = "No active compute backend";
+        return false;
+    }
+    if (!pread || total_size == 0) {
+        last_error_ = "init_from_pread received empty pread stream";
+        return false;
+    }
+    weight_shapes_.clear();
+    cfg_.clear();
+    vocab_ = VocabData{};
+    model_path_.clear();
+    backup_policy_ = BackupPolicy::none();
+
+    if (!backend_->load_pread_streaming(pread, total_size, max_ctx, cfg_, vocab_, weight_shapes_,
+                                        tok_data, tok_size, hint_path)) {
+        last_error_ = std::string("Backend '") + backend_->name() + "' failed to stream-load pread model";
+        std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
+        return false;
+    }
+    tokenizer_.init(vocab_);
+
+    ModelIR ir;
+    std::string err;
+    if (!oom_source.empty()) {
+        oom::OomCompileOptions copts;
+        copts.apply_use     = true;
+        copts.base_dir      = "arch";
+        copts.source_name   = hint_path.empty() ? "<pread.oom>" : hint_path;
+        copts.header_reader = [&](const std::string&, io::ParsedModel& out_meta, std::string*) -> bool {
+            out_meta.cfg           = cfg_;
+            out_meta.weight_shapes = weight_shapes_;
+            out_meta.tensors.clear();
+            out_meta.tensors.reserve(weight_shapes_.size());
+            for (const auto& [tname, tsh] : weight_shapes_) {
+                io::RawTensorData desc;
+                desc.name  = tname;
+                desc.dims  = tsh.dims;
+                desc.dtype = tsh.dtype;
+                out_meta.tensors.push_back(std::move(desc));
+            }
+            return true;
+        };
+        if (!oom::compile_oom_to_ir_ex(oom_source, cfg_, weight_shapes_, ir, copts, &err)) {
+            last_error_ = "init_from_pread .oom compile failed: " + err;
+            std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
+            return false;
+        }
+    } else if (!ArchRegistry::instance().build(cfg_.arch, cfg_, weight_shapes_, ir)) {
+        last_error_ = "Unregistered arch '" + cfg_.arch + "' in init_from_pread";
+        std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
+        return false;
+    }
+
+    const TargetCapabilities caps = backend_->capabilities();
+    if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
+        last_error_ = "IR compile failed (init_from_pread): " + err;
+        std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
+        return false;
+    }
+    if (!backend_->init_caches(compiled_)) {
+        last_error_ = std::string("Backend '") + backend_->name() + "' failed to initialize caches";
+        return false;
+    }
+    return true;
+}
+
 bool Model::init(ModelConfig&       cfg,
                  const ModelSpec&   spec,
                  const std::string& model_path,
@@ -1055,7 +1132,9 @@ std::vector<int32_t> Model::encode(const String& text) const {
     }
 #endif
     auto ids = tokenizer_.encode(text);
-    if (cfg_.get_int("tokenizer.ggml.add_bos_token", 0) != 0) {
+    const bool want_bos = cfg_.get_bool("tokenizer.ggml.add_bos_token", false) ||
+                          (cfg_.get_int("tokenizer.ggml.add_bos_token", 0) != 0);
+    if (want_bos) {
         const int bos_id = cfg_.get_int("bos_id", -1);
         if (bos_id >= 0 && !ids.empty() && ids.front() != bos_id) {
             ids.insert(ids.begin(), bos_id);

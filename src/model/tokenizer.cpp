@@ -423,6 +423,20 @@ void ByteBpeTokenizer::init(const VocabData& vocab) {
         byte_to_unicode_[static_cast<size_t>(b)] = u8;
         unicode_to_byte_[u8] = static_cast<uint8_t>(b);
     }
+
+    // Store VocabData tokenizer control flags & bos_id in non-UTF8 >4-byte sentinel keys inside
+    // unicode_to_byte_ (never collides with 1..4-byte UTF-8 lookups, copy/move/thread safe).
+    uint8_t flags = 0;
+    if (vocab.has_add_bos)          flags |= 1u << 0;
+    if (vocab.add_bos)              flags |= 1u << 1;
+    if (vocab.has_add_space_prefix) flags |= 1u << 2;
+    if (vocab.add_space_prefix)     flags |= 1u << 3;
+    unicode_to_byte_["\xff__llmoo_tok_flags"] = flags;
+    const uint32_t bos_u32 = static_cast<uint32_t>(vocab.bos_id);
+    unicode_to_byte_["\xff__llmoo_tok_bos0"] = static_cast<uint8_t>(bos_u32 & 0xFFu);
+    unicode_to_byte_["\xff__llmoo_tok_bos1"] = static_cast<uint8_t>((bos_u32 >> 8) & 0xFFu);
+    unicode_to_byte_["\xff__llmoo_tok_bos2"] = static_cast<uint8_t>((bos_u32 >> 16) & 0xFFu);
+    unicode_to_byte_["\xff__llmoo_tok_bos3"] = static_cast<uint8_t>((bos_u32 >> 24) & 0xFFu);
 }
 
 bool ByteBpeTokenizer::load_hf_tokenizer_json(const std::string& model_dir_or_file) {
@@ -635,16 +649,54 @@ std::vector<int32_t> ByteBpeTokenizer::encode(const String& text) const {
     if (tok_to_id_.empty()) return ids;
     std::string raw(text.c_str(), text.size());
 
-    // SentencePiece score-based BPE（llama2.c tokenizer.bin / Llama-2 GGUF：无 merges 列表，按 vocab.scores 最大值迭代合并）
+    // SentencePiece score-based BPE（llama2.c tokenizer.bin / Llama-2 / Gemma3 GGUF：无 merges 列表，按 vocab.scores 最大值迭代合并）
     if (is_spm_score_bpe_) {
+        uint8_t flags = 0;
+        if (auto fit = unicode_to_byte_.find("\xff__llmoo_tok_flags"); fit != unicode_to_byte_.end()) {
+            flags = fit->second;
+        }
+        const bool has_add_bos          = (flags & (1u << 0)) != 0;
+        const bool add_bos              = (flags & (1u << 1)) != 0;
+        const bool has_add_space_prefix = (flags & (1u << 2)) != 0;
+        const bool add_space_prefix     = (flags & (1u << 3)) != 0;
+        int32_t bos_id = -1;
+        {
+            auto b0 = unicode_to_byte_.find("\xff__llmoo_tok_bos0");
+            auto b1 = unicode_to_byte_.find("\xff__llmoo_tok_bos1");
+            auto b2 = unicode_to_byte_.find("\xff__llmoo_tok_bos2");
+            auto b3 = unicode_to_byte_.find("\xff__llmoo_tok_bos3");
+            if (b0 != unicode_to_byte_.end() && b1 != unicode_to_byte_.end() &&
+                b2 != unicode_to_byte_.end() && b3 != unicode_to_byte_.end()) {
+                const uint32_t bu = static_cast<uint32_t>(b0->second) |
+                                    (static_cast<uint32_t>(b1->second) << 8) |
+                                    (static_cast<uint32_t>(b2->second) << 16) |
+                                    (static_cast<uint32_t>(b3->second) << 24);
+                bos_id = static_cast<int32_t>(bu);
+            }
+        }
+        if (has_add_bos && add_bos && bos_id >= 0) {
+            bool starts_with_bos = (raw.compare(0, 5, "<bos>") == 0);
+            if (!starts_with_bos && static_cast<size_t>(bos_id) < vocab_tokens_.size()) {
+                const std::string& btok = vocab_tokens_[static_cast<size_t>(bos_id)];
+                if (!btok.empty() && raw.size() >= btok.size() && raw.compare(0, btok.size(), btok) == 0) {
+                    starts_with_bos = true;
+                }
+            }
+            if (!starts_with_bos) {
+                ids.push_back(bos_id);
+            }
+        }
+
+        const bool want_space_prefix = (!has_add_space_prefix || add_space_prefix);
         bool first_plain = true;
         auto encode_plain_spm_score = [&](const std::string& plain) {
             if (plain.empty()) return;
             std::string norm;
             norm.reserve(plain.size() + 16);
-            // SentencePiece add_dummy_prefix: 首段前补 ▁（与 llama2.c run.c 一致）
+            // SentencePiece add_dummy_prefix: honor GGUF add_space_prefix when explicitly provided (e.g. Gemma3=false),
+            // otherwise default to prepending ▁ (matching llama2.c run.c).
             const bool has_u2581 = (tok_to_id_.find("\xe2\x96\x81") != tok_to_id_.end());
-            if (first_plain && has_u2581 &&
+            if (first_plain && want_space_prefix && has_u2581 &&
                 plain.compare(0, 3, "\xe2\x96\x81") != 0 &&
                 plain[0] != ' ') {
                 norm.append("\xe2\x96\x81");

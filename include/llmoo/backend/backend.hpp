@@ -372,6 +372,24 @@ public:
         return false;
     }
 
+    // 1c. 零重复拷贝流式 pread 加载（支持浏览器 File.slice / VFS 零拷贝逐张量直传 GPU）
+    virtual bool load_pread_streaming(const io::PreadFn& pread,
+                                      size_t             total_size,
+                                      int                max_ctx,
+                                      ModelConfig&       out_cfg,
+                                      VocabData&         out_vocab,
+                                      TensorShapeMap&    out_weight_shapes,
+                                      const uint8_t*     tok_data  = nullptr,
+                                      size_t             tok_size  = 0,
+                                      const std::string& hint_path = "") {
+        io::ParsedModel parsed;
+        std::string err;
+        if (!io::load_model_pread(pread, total_size, max_ctx, parsed, &err, tok_data, tok_size, hint_path)) {
+            return false;
+        }
+        return load_parsed_model(parsed, out_cfg, out_vocab, out_weight_shapes);
+    }
+
     // 2. 从 0 初始化空模型参数（依据 cfg 与外部解析后的 params，支持随机初始化与训练）
     virtual bool init_empty(const ModelConfig&            cfg,
                             const std::vector<ParamSpec>& params,

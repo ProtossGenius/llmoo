@@ -102,6 +102,19 @@ bool load_model_pread(const PreadFn&     pread,
                       size_t             tok_size  = 0,
                       const std::string& hint_path = "");
 
+// Zero-duplicate-copy streaming pread loader: reads and emits one tensor at a time directly to consumer.
+bool load_model_pread_streaming(const PreadFn&              pread,
+                                size_t                      total_size,
+                                int                         max_ctx,
+                                ModelConfig&                out_cfg,
+                                VocabData&                  out_vocab,
+                                TensorShapeMap&             out_weight_shapes,
+                                const TensorStreamCallback& on_tensor,
+                                std::string*                err       = nullptr,
+                                const uint8_t*              tok_data  = nullptr,
+                                size_t                      tok_size  = 0,
+                                const std::string&          hint_path = "");
+
 struct ExportTensorF32 {
     std::string          name;
     std::vector<int64_t> dims;
