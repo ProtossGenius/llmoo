@@ -21,6 +21,19 @@
         </div>
         <span id="activity-pct" class="activity-pct">4%</span>
       </div>
+      <a
+        id="link-github-repo"
+        class="github-link-btn"
+        href="https://github.com/ProtossGenius/llmoo"
+        target="_blank"
+        rel="noopener noreferrer"
+        title="访问 llmoo GitHub 仓库"
+      >
+        <svg class="github-icon" viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true">
+          <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
+        </svg>
+        <span>GitHub</span>
+      </a>
     </div>
 
     <div id="studio-root" class="studio-root">
@@ -44,6 +57,10 @@
           <div class="header-right-group">
             <button id="btn-toggle-vim" class="ghost-btn vim-btn" title="切换 CodeMirror 6 Vim 按键模式" aria-pressed="false">Vim</button>
             <span id="vim-mode-badge" class="badge badge-vim hidden" title="当前 Vim 模式">NORMAL</span>
+            <select id="select-accept-key" class="select-ctrl select-header-compact" title="代码补全确认快捷键（默认 Tab）" aria-label="代码补全确认快捷键">
+              <option value="tab" selected>补全键: Tab</option>
+              <option value="enter">补全键: Enter</option>
+            </select>
             <span id="lsp-status-badge" class="badge badge-warn" title="WASM oom-lsp 实时类型检查状态">LSP 启动中</span>
             <span id="train-fn-badge" class="badge badge-train" title="检测脚本是否包含 fn train">fn train ✓</span>
             <button id="btn-format-oom" class="ghost-btn" title="使用 WASM oom-lsp 格式化代码">格式化</button>
@@ -169,6 +186,14 @@
                 <span>⚙ 编译</span>
               </button>
 
+              <button id="btn-train" class="btn btn-train" title="使用当前 .oom 中的 fn train 在 WebGPU 上训练">
+                <span>▶ 训练</span>
+              </button>
+
+              <button id="btn-validate-dataset" class="btn btn-accent-soft" title="编译当前代码并在数据集上训练验证（不检查关卡指定算子）">
+                <span>✓ 验证数据集</span>
+              </button>
+
               <div class="control-group">
                 <select id="preset-select" class="select-ctrl" aria-label="模型预设与权重选择">
                   <option value="init_current">初始化当前 .oom</option>
@@ -179,10 +204,6 @@
                 </select>
                 <button id="btn-load-preset" class="btn btn-secondary" title="初始化空模型或从 VFS 加载权重">运行/加载</button>
               </div>
-
-              <button id="btn-train" class="btn btn-train" title="使用当前 .oom 中的 fn train 在 WebGPU 上训练">
-                <span>▶ 训练</span>
-              </button>
 
               <div class="control-group">
                 <select id="save-format-select" class="select-ctrl select-compact" aria-label="模型导出格式">
@@ -473,6 +494,7 @@
   <script src="./vfs_text_preload.min.js"></script>
   <script src="./levels/curriculum.min.js"></script>
   <script src="./vendor/jszip.min.js"></script>
+  <script src="./vendor/temml.min.js"></script>
   <script src="./vendor/codemirror6.min.js"></script>
   <script src="./app.min.js"></script>
 </body>

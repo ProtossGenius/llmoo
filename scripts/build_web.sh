@@ -187,9 +187,10 @@ mkdir -p \
     "${DIST_DIR}/assets/models/llama2c" \
     "${DIST_DIR}/assets/data/llama2c"
 
-# Offline vendor bundles (CodeMirror 6 + Vim, JSZip)
+# Offline vendor bundles (CodeMirror 6 + Vim, JSZip, Temml MathML)
 cp -f "${ROOT_DIR}/web/vendor/codemirror6.min.js" "${DIST_DIR}/vendor/codemirror6.min.js"
 cp -f "${ROOT_DIR}/web/vendor/jszip.min.js"       "${DIST_DIR}/vendor/jszip.min.js"
+cp -f "${ROOT_DIR}/web/vendor/temml.min.js"       "${DIST_DIR}/vendor/temml.min.js"
 
 # 9-Level guided curriculum bundle
 cp -f "${ROOT_DIR}/web/levels/curriculum.min.js"  "${DIST_DIR}/levels/curriculum.min.js"
