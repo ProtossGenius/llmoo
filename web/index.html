@@ -7,13 +7,13 @@
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
-  <div id="studio-shell" class="studio-shell">
+  <div id="studio-shell" class="studio-shell" data-mobile-view="game">
     <!-- ======================== GLOBAL MULTI-STAGE ACTIVITY / PROGRESS BAR ======================== -->
     <div id="global-activity-bar" class="global-activity-bar active" role="status" aria-live="polite">
       <div class="activity-left">
         <span id="activity-spinner" class="activity-spinner"></span>
         <span id="activity-phase" class="activity-phase">初始化工作区...</span>
-        <span id="activity-detail" class="activity-detail">瞬间加载内置文档与脚本</span>
+        <span id="activity-detail" class="activity-detail">加载内置文档与脚本</span>
       </div>
       <div class="activity-track-wrap">
         <div class="activity-track">
@@ -59,7 +59,7 @@
               <span class="brand-sub">Studio</span>
             </div>
             <span class="header-sep">/</span>
-            <span id="active-file-path" class="active-file-path" title="当前打开文件">arch/mnist_mlp.oom</span>
+            <span id="active-file-path" class="active-file-path" title="当前打开文件">levels/lv1_perceptron.oom</span>
             <span id="active-file-lock" class="badge badge-lock hidden">🔒 只读</span>
           </div>
           <div class="header-right-group">
@@ -88,18 +88,24 @@
               <div class="level-mini-track">
                 <div id="level-mini-fill" class="level-mini-fill" style="width: 0%"></div>
               </div>
-              <div class="sidebar-tab-bar" role="tablist">
-                <button id="sidebar-tab-vfs" class="sidebar-tab active" role="tab" aria-selected="true" data-stab="vfs">
-                  📁 文件
-                </button>
-                <button id="sidebar-tab-game" class="sidebar-tab" role="tab" aria-selected="false" data-stab="game">
+              <div id="sidebar-tabs" class="sidebar-tab-bar" role="tablist">
+                <button id="sidebar-tab-game" class="sidebar-tab active" role="tab" aria-selected="true" data-stab="game">
                   🎯 闯关与算子
+                </button>
+                <button id="sidebar-tab-vfs" class="sidebar-tab" role="tab" aria-selected="false" data-stab="vfs">
+                  📁 文件
                 </button>
               </div>
             </div>
 
-            <!-- TAB 1: Hierarchical Virtual File System -->
-            <div id="sidebar-panel-vfs" class="sidebar-panel">
+            <!-- TAB 1 (DEFAULT ACTIVE): 11-Level Guided ML Progression & Operator Guide -->
+            <div id="sidebar-panel-game" class="sidebar-panel game-panel">
+              <div id="game-level-list" class="game-level-list" role="listbox" aria-label="11 关渐进式深度学习关卡"></div>
+              <div id="game-level-detail" class="game-level-detail"></div>
+            </div>
+
+            <!-- TAB 2: Hierarchical Virtual File System -->
+            <div id="sidebar-panel-vfs" class="sidebar-panel hidden">
               <div class="vfs-toolbar">
                 <button id="btn-new-file" class="vfs-btn" title="新建 .oom 文件（自动填充 3 函数骨架）">+ 文件</button>
                 <button id="btn-new-folder" class="vfs-btn" title="新建虚拟文件夹">+ 文件夹</button>
@@ -115,14 +121,8 @@
               <div id="vfs-tree" class="vfs-tree" role="tree"></div>
               <div class="vfs-footer">
                 <span id="vfs-summary">0 files</span>
-                <span class="vfs-hint-muted">支持拖放 / .zip 解压</span>
+                <span class="vfs-hint-muted">支持拖放 / .zip / 本地零上传映射</span>
               </div>
-            </div>
-
-            <!-- TAB 2: 11-Level Guided ML Progression Game & Operator Guide -->
-            <div id="sidebar-panel-game" class="sidebar-panel game-panel hidden">
-              <div id="game-level-list" class="game-level-list" role="listbox" aria-label="11 关渐进式深度学习关卡"></div>
-              <div id="game-level-detail" class="game-level-detail"></div>
             </div>
           </aside>
 
@@ -292,9 +292,9 @@
           <div class="output-viewport">
             <div id="output-view-text" class="output-view">
               <pre id="output-text" class="output-pre">llmoo WebGPU Studio 准备就绪。
-• 左侧支持分层文件夹 VFS（含锁定只读文档 README.md / OOM-AGENT.md、可热重载编辑器配置 editor.json、.zip 导入）与「🎯 闯关与算子」11 关零基础深度学习渐进教程（含红标工业 BOSS 关）。
-• 编辑器内置离线 CodeMirror 6 + 完整 Vim 键位（jj 退出插入、u 撤销、Ctrl-r 重做、gd / Ctrl+] / Ctrl+Click 跳转定义、Ctrl-o 返回）与即时 WASM oom-lsp 类型补全。
-• 右侧支持 WebGPU GPU 训练、逐样例验证集评测、文本生成、Whisper 语音识别、Codec-TTS 语音合成 (WAV) 以及 Diffusion Transformer 文生图 (PNG)！</pre>
+• 左侧提供「🎯 闯关与算子」11 关深度学习渐进课程（含第 11 关综合使用样例）与分层文件夹 VFS（含只读文档 README.md / OOM-AGENT.md、可热重载编辑器配置 editor.json、.zip 导入与本地零上传模型映射）。
+• 编辑器内置离线 CodeMirror 6 + 完整 Vim 键位（jj 退出插入、u 撤销、Ctrl-r 重做、gd / Ctrl+] / Ctrl+Click 跳转定义、Ctrl-o 返回）与 WASM oom-lsp 实时类型补全。
+• 右侧支持 WebGPU / CPU (WASM) 训练、逐样例验证集评测、文本生成、Whisper 语音识别、Codec-TTS 语音合成 (WAV) 以及 Diffusion Transformer 图像生成 (PNG)。</pre>
             </div>
             <div id="output-view-probs" class="output-view hidden">
               <div id="output-probs" class="probs-container">
@@ -477,6 +477,26 @@
         </section>
       </section>
     </div>
+
+    <!-- ======================== MOBILE BOTTOM 4-TAB NAVIGATION (<= 900px) ======================== -->
+    <nav id="mobile-bottom-nav" class="mobile-bottom-nav" role="tablist" aria-label="移动端主导航">
+      <button id="mobile-tab-game" class="mobile-nav-btn active" type="button" role="tab" aria-selected="true" data-mobile-tab="game">
+        <span class="mobile-nav-icon" aria-hidden="true">🎯</span>
+        <span class="mobile-nav-label">闯关</span>
+      </button>
+      <button id="mobile-tab-vfs" class="mobile-nav-btn" type="button" role="tab" aria-selected="false" data-mobile-tab="vfs">
+        <span class="mobile-nav-icon" aria-hidden="true">📁</span>
+        <span class="mobile-nav-label">文件</span>
+      </button>
+      <button id="mobile-tab-code" class="mobile-nav-btn" type="button" role="tab" aria-selected="false" data-mobile-tab="code">
+        <span class="mobile-nav-icon" aria-hidden="true">⚡</span>
+        <span class="mobile-nav-label">代码</span>
+      </button>
+      <button id="mobile-tab-run" class="mobile-nav-btn" type="button" role="tab" aria-selected="false" data-mobile-tab="run">
+        <span class="mobile-nav-icon" aria-hidden="true">▶</span>
+        <span class="mobile-nav-label">运行</span>
+      </button>
+    </nav>
   </div>
 
   <!-- Confirmation Modal: Mid-Training Compile Interrupt -->
@@ -522,6 +542,72 @@
       <div class="modal-actions">
         <button id="new-folder-cancel-btn" class="btn btn-secondary">取消</button>
         <button id="new-folder-create-btn" class="btn btn-primary">创建文件夹</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Model Local Mapping & Download Prompt Modal -->
+  <div id="model-map-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="model-map-modal-title">
+    <div class="modal-dialog model-modal-dialog">
+      <div class="modal-header">
+        <span class="modal-info-icon">📦</span>
+        <h3 id="model-map-modal-title">模型文件映射与下载</h3>
+      </div>
+      <div class="model-modal-meta">
+        <div class="model-meta-row">
+          <span id="model-map-oom-label" class="model-meta-key">脚本</span>
+          <code id="model-map-oom-path" class="model-meta-val">arch/qwen3.oom</code>
+        </div>
+        <div class="model-meta-row">
+          <span id="model-map-use-label" class="model-meta-key">所需 @use 路径</span>
+          <code id="model-map-use-path" class="model-meta-val">models/qwen3/qwen3.gguf</code>
+        </div>
+        <div class="model-meta-row">
+          <span id="model-map-local-status-label" class="model-meta-key">本地映射状态</span>
+          <span id="model-map-local-status" class="model-meta-val">尚未映射本地目录或模型文件</span>
+        </div>
+      </div>
+      <p id="model-map-platform-note" class="model-platform-note hidden"></p>
+      <div class="model-modal-btn-stack">
+        <button id="btn-modal-map-dir" class="btn btn-secondary model-action-btn" type="button">📁 映射本地模型目录</button>
+        <button id="btn-modal-map-file" class="btn btn-primary model-action-btn" type="button">🔗 选择本地模型文件</button>
+        <button id="btn-modal-start-download" class="btn btn-accent-soft model-action-btn" type="button">⬇ 在线下载模型</button>
+      </div>
+      <div class="modal-actions">
+        <button id="btn-modal-map-cancel" class="btn btn-secondary" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Download Secondary Confirmation Modal -->
+  <div id="download-confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="download-confirm-title">
+    <div class="modal-dialog model-modal-dialog">
+      <div class="modal-header">
+        <span class="modal-warn-icon">⬇</span>
+        <h3 id="download-confirm-title">确认在线下载模型？</h3>
+      </div>
+      <div class="model-modal-meta">
+        <div class="model-meta-row">
+          <span id="download-confirm-name-label" class="model-meta-key">模型名称</span>
+          <span id="download-confirm-name" class="model-meta-val">—</span>
+        </div>
+        <div class="model-meta-row">
+          <span id="download-confirm-vpath-label" class="model-meta-key">目标 VFS 路径</span>
+          <code id="download-confirm-vpath" class="model-meta-val">models/...</code>
+        </div>
+        <div class="model-meta-row">
+          <span id="download-confirm-size-label" class="model-meta-key">预计大小</span>
+          <span id="download-confirm-size" class="model-meta-val">—</span>
+        </div>
+        <div class="model-meta-row">
+          <span id="download-confirm-url-label" class="model-meta-key">下载来源</span>
+          <code id="download-confirm-url" class="model-meta-val model-meta-url">—</code>
+        </div>
+      </div>
+      <p id="download-confirm-note" class="modal-message">确认后将通过浏览器流式下载并保存到本地工作区 VFS；下载期间图标将显示蓝色进度。</p>
+      <div class="modal-actions">
+        <button id="btn-download-confirm-cancel" class="btn btn-secondary" type="button">取消</button>
+        <button id="btn-download-confirm-ok" class="btn btn-primary" type="button">确认下载</button>
       </div>
     </div>
   </div>
