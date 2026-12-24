@@ -1,4 +1,4 @@
-/* llmoo WebGPU Studio — Self-Contained Dark IDE + 9-Level ML Game + Multimodal Stylesheet */
+/* llmoo WebGPU Studio — Self-Contained Dark IDE + 10-Level ML Academy + Multimodal Stylesheet */
 :root {
   --bg-app: #0a0f1a;
   --bg-pane: #0f1624;
@@ -659,6 +659,15 @@ button, select, input, textarea {
   border-left-color: var(--amber);
 }
 
+.vfs-item.config-root {
+  background: rgba(192, 132, 252, 0.06);
+}
+
+.vfs-item.config-root.active {
+  background: rgba(192, 132, 252, 0.18);
+  border-left-color: var(--purple);
+}
+
 .vfs-item-left {
   display: flex;
   align-items: center;
@@ -723,13 +732,13 @@ button, select, input, textarea {
   flex-shrink: 0;
 }
 
-/* ==================== 9-LEVEL GUIDED ML GAME & OPERATOR GUIDE ==================== */
+/* ==================== 10-LEVEL GUIDED ML ACADEMY & OPERATOR GUIDE ==================== */
 .game-panel {
   overflow: hidden;
 }
 
 .game-level-list {
-  max-height: 238px;
+  max-height: 258px;
   overflow-y: auto;
   border-bottom: 1px solid var(--border);
   padding: 3px 4px;
@@ -878,8 +887,9 @@ button, select, input, textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  margin-bottom: 2px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-bottom: 3px;
 }
 
 .op-card-name {
@@ -890,9 +900,18 @@ button, select, input, textarea {
 }
 
 .op-card-formula {
-  font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11px;
   color: var(--amber);
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.op-card-formula .math-inline,
+.op-card-formula math {
+  color: var(--amber);
+  font-size: 11px;
 }
 
 .op-card-desc {
@@ -933,6 +952,19 @@ button, select, input, textarea {
 .lvl-btn:hover:not(:disabled) {
   border-color: var(--accent);
   background: var(--bg-hover);
+}
+
+.lvl-btn-validate {
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.22), rgba(99, 102, 241, 0.24));
+  border-color: rgba(56, 189, 248, 0.58);
+  color: #e0f2fe;
+  box-shadow: 0 2px 10px rgba(56, 189, 248, 0.18);
+}
+
+.lvl-btn-validate:hover:not(:disabled) {
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.36), rgba(99, 102, 241, 0.36));
+  border-color: var(--accent);
+  color: #fff;
 }
 
 .lvl-btn-primary {
@@ -1115,6 +1147,23 @@ button, select, input, textarea {
 .cm6-editor-host .cm-matchingBracket {
   background: rgba(56, 189, 248, 0.25);
   outline: 1px solid rgba(56, 189, 248, 0.55);
+}
+
+/* Go-to-Definition Ctrl/Cmd+Click preview & jump-target flash */
+.cm6-editor-host.cm-goto-def-mod .cm-content,
+.cm6-editor-host.cm-goto-def-mod .cm-line {
+  cursor: pointer !important;
+}
+
+.cm6-editor-host.cm-goto-def-mod .cm-line:hover {
+  text-decoration: underline;
+  text-decoration-color: rgba(56, 189, 248, 0.65);
+  text-underline-offset: 2px;
+}
+
+.cm6-editor-host .cm-jump-flash {
+  background: rgba(56, 189, 248, 0.28) !important;
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
 /* End-of-line Inlay Shape Hints inside CodeMirror 6 */

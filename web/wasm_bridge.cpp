@@ -1379,6 +1379,216 @@ const char* llmoo_stop_training() {
 }
 
 EMSCRIPTEN_KEEPALIVE
+const char* llmoo_evaluate_dataset_samples(const char* oom_path,
+                                           const char* source,
+                                           const char* cfg_json,
+                                           int         max_samples) {
+    if (!g_model || !g_meta.ready) {
+        return ret_json({{"ok", false}, {"error", "模型尚未初始化或训练完成，请先训练或加载模型。"}});
+    }
+
+    const std::string norm     = norm_vpath(oom_path ? oom_path : g_meta.oom_path);
+    const std::string base_dir = vpath_parent(norm);
+    const std::string src      = (source && source[0]) ? std::string(source) : g_meta.oom_source;
+
+    if (!g_locked_paths.count(norm) && ends_with(norm, ".oom") && !src.empty()) {
+        g_vfs_bytes[norm].assign(src.begin(), src.end());
+        sync_lsp_virtual_path(norm, src);
+    }
+
+    llmoo::oom::ScopedVirtualOomOverlay overlay(&g_vfs_text);
+
+    llmoo::oom::OomModule mod;
+    std::vector<llmoo::oom::Diagnostic> parse_diags;
+    if (!llmoo::oom::parse_oom(src, mod, parse_diags)) {
+        return ret_json({
+            {"ok", false},
+            {"error", "Parse error in " + norm},
+            {"human_error", llmoo::oom::format_oom_diagnostics_human(src, parse_diags, norm)},
+        });
+    }
+    if (!mod.train_fn.present) {
+        return ret_json({
+            {"ok", false},
+            {"has_train_fn", false},
+            {"error", "当前脚本未定义 fn train(...)，无内置训练/验证数据集。"},
+        });
+    }
+
+    llmoo::ModelConfig cfg = g_model->config();
+    std::string err;
+    if (!parse_cfg_json_into(cfg_json, cfg, err)) {
+        return ret_json({{"ok", false}, {"error", err}});
+    }
+
+    llmoo::oom::CompiledTrainSpec spec;
+    if (!llmoo::oom::extract_oom_train_spec(src, cfg, spec, &err, base_dir)) {
+        return ret_json({{"ok", false}, {"error", err}, {"human_error", err}});
+    }
+
+    const llmoo::ByteBpeTokenizer* tok_ptr =
+        !g_model->tokenizer().empty() ? &g_model->tokenizer() : nullptr;
+    llmoo::data::LoadedDataset ds;
+    auto reader = make_vfs_reader(base_dir);
+    if (!llmoo::data::DatasetLoaderRegistry::instance().load(spec, reader, tok_ptr, ds, &err)) {
+        return ret_json({{"ok", false}, {"error", "Dataset load failed: " + err}});
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const int detail_limit = (max_samples > 0) ? max_samples : 128;
+    json j_samples = json::array();
+    int total_n = 0;
+    int correct_count = 0;
+    std::string split_name = "val";
+
+    if (ds.is_token_sequence) {
+        split_name = "train";
+        total_n = ds.train_sample_count();
+        if (total_n <= 0 || ds.seq_len <= 0) {
+            return ret_json({{"ok", false}, {"error", "Token sequence dataset has 0 evaluation samples"}});
+        }
+        const int seq_len = ds.seq_len;
+        const int vocab   = std::max(1, g_model->config().get_int("n_vocab", std::max(1, g_meta.out_dim)));
+        auto fmt_tok = [&](int32_t tid) -> std::string {
+            if (!g_model->tokenizer().empty()) {
+                llmoo::String s = g_model->decode_token(tid);
+                if (s.size() > 0) return std::string(s.c_str(), s.size());
+            }
+            if (tid >= 32 && tid < 127) {
+                return std::string("'") + static_cast<char>(tid) + "'(" + std::to_string(tid) + ")";
+            }
+            return "#" + std::to_string(tid);
+        };
+
+        for (int i = 0; i < total_n; ++i) {
+            const size_t base = static_cast<size_t>(i) * static_cast<size_t>(seq_len);
+            std::vector<int32_t> tokens(static_cast<size_t>(seq_len));
+            for (int t = 0; t < seq_len; ++t) {
+                tokens[static_cast<size_t>(t)] = static_cast<int32_t>(ds.train_x[base + static_cast<size_t>(t)]);
+            }
+            const int32_t truth = ds.train_y[base + static_cast<size_t>(seq_len - 1)];
+
+            g_model->reset_caches();
+            std::vector<float> logits;
+            if (!g_model->forward_tokens(tokens, 0, logits) || logits.empty()) {
+                return ret_json({{"ok", false}, {"error", "WebGPU forward_tokens failed during dataset validation"}});
+            }
+            const size_t row_off = (logits.size() >= static_cast<size_t>(vocab))
+                ? (logits.size() - static_cast<size_t>(vocab))
+                : 0;
+            const int row_len = static_cast<int>(std::min<size_t>(static_cast<size_t>(vocab), logits.size()));
+            const float* row = logits.data() + row_off;
+
+            float max_v = row[0];
+            int best = 0;
+            for (int c = 1; c < row_len; ++c) {
+                if (row[c] > max_v) { max_v = row[c]; best = c; }
+            }
+            double sum_e = 0.0;
+            for (int c = 0; c < row_len; ++c) {
+                sum_e += std::exp(static_cast<double>(row[c] - max_v));
+            }
+            const double conf = (sum_e > 0.0) ? (1.0 / sum_e) : 0.0;
+            const bool is_ok = (best == truth);
+            if (is_ok) ++correct_count;
+
+            if (i < detail_limit) {
+                std::string ctx_str;
+                const int ctx_start = std::max(0, seq_len - 18);
+                for (int t = ctx_start; t < seq_len; ++t) {
+                    const int32_t ch = tokens[static_cast<size_t>(t)];
+                    ctx_str.push_back((ch >= 32 && ch < 127) ? static_cast<char>(ch) : ' ');
+                }
+                j_samples.push_back({
+                    {"idx",         i + 1},
+                    {"pred",        best},
+                    {"truth",       truth},
+                    {"pred_label",  fmt_tok(best)},
+                    {"truth_label", fmt_tok(truth)},
+                    {"context",     ctx_str},
+                    {"confidence",  conf},
+                    {"correct",     is_ok},
+                });
+            }
+        }
+    } else {
+        const bool use_val = (ds.val_sample_count() > 0);
+        split_name = use_val ? "val" : "train";
+        const std::vector<float>&   xs = use_val ? ds.val_x : ds.train_x;
+        const std::vector<int32_t>& ys = use_val ? ds.val_y : ds.train_y;
+        total_n = use_val ? ds.val_sample_count() : ds.train_sample_count();
+        const int fdim = ds.feature_dim;
+
+        if (total_n <= 0 || fdim <= 0) {
+            return ret_json({{"ok", false}, {"error", "Dataset has 0 evaluation samples"}});
+        }
+
+        const int chunk_sz = 64;
+        for (int offset = 0; offset < total_n; offset += chunk_sz) {
+            const int cur_bs = std::min(chunk_sz, total_n - offset);
+            const size_t x_begin = static_cast<size_t>(offset) * static_cast<size_t>(fdim);
+            const size_t x_end   = static_cast<size_t>(offset + cur_bs) * static_cast<size_t>(fdim);
+            std::vector<float> batch_x(xs.begin() + static_cast<std::ptrdiff_t>(x_begin),
+                                       xs.begin() + static_cast<std::ptrdiff_t>(x_end));
+            std::vector<float> logits;
+            if (!g_model->forward_batch(batch_x, cur_bs, logits) || logits.empty()) {
+                return ret_json({{"ok", false}, {"error", "WebGPU forward_batch failed during dataset validation"}});
+            }
+            const int out_dim = static_cast<int>(logits.size() / static_cast<size_t>(cur_bs));
+            if (out_dim <= 0) {
+                return ret_json({{"ok", false}, {"error", "Invalid output dimension during dataset validation"}});
+            }
+
+            for (int b = 0; b < cur_bs; ++b) {
+                const int sample_i = offset + b;
+                const float* row = logits.data() + static_cast<size_t>(b) * static_cast<size_t>(out_dim);
+                float max_v = row[0];
+                int best = 0;
+                for (int c = 1; c < out_dim; ++c) {
+                    if (row[c] > max_v) { max_v = row[c]; best = c; }
+                }
+                double sum_e = 0.0;
+                for (int c = 0; c < out_dim; ++c) {
+                    sum_e += std::exp(static_cast<double>(row[c] - max_v));
+                }
+                const double conf = (sum_e > 0.0) ? (1.0 / sum_e) : 0.0;
+                const int32_t truth = ys[static_cast<size_t>(sample_i)];
+                const bool is_ok = (best == truth);
+                if (is_ok) ++correct_count;
+
+                if (sample_i < detail_limit) {
+                    j_samples.push_back({
+                        {"idx",        sample_i + 1},
+                        {"pred",       best},
+                        {"truth",      truth},
+                        {"confidence", conf},
+                        {"correct",    is_ok},
+                    });
+                }
+            }
+        }
+    }
+
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    const double accuracy = (total_n > 0) ? (static_cast<double>(correct_count) / static_cast<double>(total_n)) : 0.0;
+
+    return ret_json({
+        {"ok",                true},
+        {"arch",              g_meta.arch},
+        {"dataset_format",    spec.dataset_format},
+        {"split",             split_name},
+        {"is_token_sequence", ds.is_token_sequence},
+        {"total_samples",     total_n},
+        {"correct_count",     correct_count},
+        {"accuracy",          accuracy},
+        {"elapsed_ms",        elapsed_ms},
+        {"samples",           j_samples},
+        {"truncated_count",   std::max(0, total_n - static_cast<int>(j_samples.size()))},
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
 const char* llmoo_compute_tensor(const float* data, int n_floats) {
     if (!g_model || !g_meta.ready) {
         return ret_json({{"ok", false}, {"error", "请先编译并初始化或加载模型，再点击「计算」。"}});

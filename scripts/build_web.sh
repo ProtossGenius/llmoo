@@ -147,6 +147,7 @@ EXPORTED_FUNCS=(
     "_llmoo_start_training"
     "_llmoo_train_next_step"
     "_llmoo_stop_training"
+    "_llmoo_evaluate_dataset_samples"
     "_llmoo_compute_tensor"
     "_llmoo_compute_text"
     "_llmoo_compute_tokens"
@@ -182,7 +183,7 @@ mkdir -p \
     "${DIST_DIR}/levels" \
     "${DIST_DIR}/assets/docs" \
     "${DIST_DIR}/assets/arch/blocks" \
-    "${DIST_DIR}/assets/levels/blocks" \
+    "${DIST_DIR}/assets/levels" \
     "${DIST_DIR}/assets/data/mnist" \
     "${DIST_DIR}/assets/models/llama2c" \
     "${DIST_DIR}/assets/data/llama2c"
@@ -192,20 +193,20 @@ cp -f "${ROOT_DIR}/web/vendor/codemirror6.min.js" "${DIST_DIR}/vendor/codemirror
 cp -f "${ROOT_DIR}/web/vendor/jszip.min.js"       "${DIST_DIR}/vendor/jszip.min.js"
 cp -f "${ROOT_DIR}/web/vendor/temml.min.js"       "${DIST_DIR}/vendor/temml.min.js"
 
-# 9-Level guided curriculum bundle
+# 10-Level guided curriculum bundle
 cp -f "${ROOT_DIR}/web/levels/curriculum.min.js"  "${DIST_DIR}/levels/curriculum.min.js"
 
 # Immutable bundled documentation
 cp -f "${ROOT_DIR}/README.md"    "${DIST_DIR}/assets/docs/README.md"
 cp -f "${ROOT_DIR}/OOM-AGENT.md" "${DIST_DIR}/assets/docs/OOM-AGENT.md"
 
-# Built-in editable .oom architecture scripts
+# Built-in editable .oom architecture scripts (single unified arch/blocks/swiglu_ffn.oom!)
 for oom_f in mnist_mlp.oom llama2c.oom qwen3.oom whisper.oom codec_tts.oom image_gen.oom; do
     cp -f "${ROOT_DIR}/arch/${oom_f}" "${DIST_DIR}/assets/arch/${oom_f}"
 done
 cp -f "${ROOT_DIR}/arch/blocks/swiglu_ffn.oom" "${DIST_DIR}/assets/arch/blocks/swiglu_ffn.oom"
 
-# 9-Level curriculum datasets, blocks, audio & multimodal model checkpoints
+# 10-Level curriculum datasets, audio & multimodal model checkpoints
 cp -rf "${ROOT_DIR}/web/assets/levels/"* "${DIST_DIR}/assets/levels/"
 
 # MNIST subset IDX files
@@ -235,8 +236,6 @@ entries_spec = [
     ("arch/codec_tts.oom", "arch/codec_tts.oom", "oom", False),
     ("arch/image_gen.oom", "arch/image_gen.oom", "oom", False),
     ("arch/blocks/swiglu_ffn.oom", "arch/blocks/swiglu_ffn.oom", "oom", False),
-    ("levels/blocks/gated_ffn.oom", "web/assets/levels/blocks/gated_ffn.oom", "oom", False),
-    ("levels/blocks/tiny_swiglu_ffn.oom", "web/assets/levels/blocks/tiny_swiglu_ffn.oom", "oom", False),
     ("data/llama2c/tinystories_sample.txt", "web/assets/llama2c/tinystories_sample.txt", "text", False),
 ]
 
@@ -268,6 +267,99 @@ for f in index.html style.css worker.min.js app.min.js; do
         cp -f "${ROOT_DIR}/web/${f}" "${DIST_DIR}/${f}"
     fi
 done
+
+# Permanent Cloudflare Pages cache-busting: stamp 8-char SHA-256 content hashes (?v=<sha256_8>)
+# in dependency order: WASM/llmoo_web -> worker.min.js -> app.min.js -> index.html
+echo "[build_web] Stamping ?v=<sha256_8> content hashes for cache-busting..."
+"${PYTHON3}" - "${DIST_DIR}" <<'PYEOF'
+import hashlib
+import os
+import re
+import sys
+
+dist_dir = sys.argv[1]
+
+def sha256_8(rel_path: str) -> str:
+    full = os.path.join(dist_dir, rel_path)
+    h = hashlib.sha256()
+    with open(full, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()[:8]
+
+def stamp_file(rel_path: str, replacements: list[tuple[str, str]]) -> str:
+    full = os.path.join(dist_dir, rel_path)
+    with open(full, "r", encoding="utf-8") as f:
+        text = f.read()
+    for pattern, repl in replacements:
+        new_text, count = re.subn(pattern, repl, text)
+        if count == 0:
+            raise RuntimeError(f"Cache-busting pattern {pattern!r} matched 0 times in {rel_path}")
+        text = new_text
+    with open(full, "w", encoding="utf-8") as f:
+        f.write(text)
+    return text
+
+hashes = {}
+
+# 1. Hash WASM engine + Emscripten JS loader and stamp worker.min.js
+hashes["llmoo_web.wasm"] = sha256_8("llmoo_web.wasm")
+hashes["llmoo_web.min.js"] = sha256_8("llmoo_web.min.js")
+worker_txt = stamp_file(
+    "worker.min.js",
+    [
+        (r"\./llmoo_web\.min\.js(?:\?v=[0-9a-f]{8})?", f"./llmoo_web.min.js?v={hashes['llmoo_web.min.js']}"),
+        (r"\./llmoo_web\.wasm(?:\?v=[0-9a-f]{8})?", f"./llmoo_web.wasm?v={hashes['llmoo_web.wasm']}"),
+    ],
+)
+
+# 2. Hash post-stamped worker.min.js and stamp app.min.js
+hashes["worker.min.js"] = sha256_8("worker.min.js")
+app_txt = stamp_file(
+    "app.min.js",
+    [
+        (r"\./worker\.min\.js(?:\?v=[0-9a-f]{8})?", f"./worker.min.js?v={hashes['worker.min.js']}"),
+    ],
+)
+
+# 3. Hash all top-level CSS/JS assets (including post-stamped app.min.js) and stamp index.html
+html_assets = [
+    "style.css",
+    "vfs_text_preload.min.js",
+    "levels/curriculum.min.js",
+    "vendor/jszip.min.js",
+    "vendor/temml.min.js",
+    "vendor/codemirror6.min.js",
+    "app.min.js",
+]
+html_repls = []
+for rel in html_assets:
+    hashes[rel] = sha256_8(rel)
+    esc = re.escape("./" + rel)
+    html_repls.append((rf"{esc}(?:\?v=[0-9a-f]{{8}})?", f"./{rel}?v={hashes[rel]}"))
+
+index_txt = stamp_file("index.html", html_repls)
+
+# 4. Strict verification that EVERY local CSS/JS/Worker/WASM reference carries ?v=<8-hex>
+for m in re.finditer(r'(?:href|src)="(\./[^"]+)"', index_txt):
+    ref = m.group(1)
+    if re.search(r"\.(?:css|js)(?:\?|$)", ref) and not re.search(r"\?v=[0-9a-f]{8}$", ref):
+        raise RuntimeError(f"Unstamped CSS/JS asset in dist/index.html: {ref}")
+
+if not re.search(r"new Worker\(['\"]\./worker\.min\.js\?v=[0-9a-f]{8}['\"]\)", app_txt):
+    raise RuntimeError("Missing ?v=<hash> on Worker URL in dist/app.min.js")
+if not re.search(r"importScripts\(['\"]\./llmoo_web\.min\.js\?v=[0-9a-f]{8}['\"]\)", worker_txt):
+    raise RuntimeError("Missing ?v=<hash> on importScripts in dist/worker.min.js")
+if not re.search(r"['\"]\./llmoo_web\.wasm\?v=[0-9a-f]{8}['\"]", worker_txt):
+    raise RuntimeError("Missing ?v=<hash> on llmoo_web.wasm in dist/worker.min.js")
+
+print("[build_web] Stamped cache-busting hashes:")
+for k, v in hashes.items():
+    print(f"  - {k}?v={v}")
+PYEOF
 
 # Verify Cloudflare Pages constraints: every file < 10 MiB, all .js files end in .min.js
 echo "[build_web] Verifying Cloudflare Pages constraints..."

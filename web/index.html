@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>llmoo WebGPU Studio — Pure-Frontend .oom IDE, 9-Level ML Game &amp; Multimodal GPU Trainer</title>
+  <title>llmoo WebGPU Studio — Pure-Frontend .oom IDE, 10-Level ML Academy &amp; Multimodal GPU Trainer</title>
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
@@ -68,13 +68,13 @@
         </header>
 
         <div class="left-body">
-          <!-- Collapsible Left Directory & 9-Level Game Sidebar -->
+          <!-- Collapsible Left Directory & 10-Level Game Sidebar -->
           <aside id="vfs-sidebar" class="vfs-sidebar" aria-label="虚拟文件系统与闯关导航">
             <!-- Compact Active-Level Progress Banner (always visible!) -->
             <div id="level-mini-banner" class="level-mini-banner">
               <div class="level-mini-top">
-                <span id="level-mini-active" class="level-mini-active">🎯 Lv 1/9 · 感知机</span>
-                <span id="level-mini-passed" class="level-mini-passed">已通关 0/9</span>
+                <span id="level-mini-active" class="level-mini-active">🎯 Lv 1/10 · 线性分类器</span>
+                <span id="level-mini-passed" class="level-mini-passed">已通关 0/10</span>
               </div>
               <div class="level-mini-track">
                 <div id="level-mini-fill" class="level-mini-fill" style="width: 0%"></div>
@@ -110,9 +110,9 @@
               </div>
             </div>
 
-            <!-- TAB 2: 9-Level Guided ML Progression Game & Operator Guide -->
+            <!-- TAB 2: 10-Level Guided ML Progression Game & Operator Guide -->
             <div id="sidebar-panel-game" class="sidebar-panel game-panel hidden">
-              <div id="game-level-list" class="game-level-list" role="listbox" aria-label="9 关渐进式深度学习关卡"></div>
+              <div id="game-level-list" class="game-level-list" role="listbox" aria-label="10 关渐进式深度学习关卡"></div>
               <div id="game-level-detail" class="game-level-detail"></div>
             </div>
           </aside>
@@ -190,10 +190,6 @@
                 <span>▶ 训练</span>
               </button>
 
-              <button id="btn-validate-dataset" class="btn btn-accent-soft" title="编译当前代码并在数据集上训练验证（不检查关卡指定算子）">
-                <span>✓ 验证数据集</span>
-              </button>
-
               <div class="control-group">
                 <select id="preset-select" class="select-ctrl" aria-label="模型预设与权重选择">
                   <option value="init_current">初始化当前 .oom</option>
@@ -253,9 +249,9 @@
           <div class="output-viewport">
             <div id="output-view-text" class="output-view">
               <pre id="output-text" class="output-pre">llmoo WebGPU Studio 准备就绪。
-• 左侧支持分层文件夹 VFS（含锁定只读文档 README.md / OOM-AGENT.md、.zip 导入）与「🎯 闯关与算子」9 关深度学习渐进教程。
-• 编辑器升级为离线 CodeMirror 6 + Vim 模式，支持即时 WASM oom-lsp 补全（. / init( / @use(" / 具体张量类型）及编译时自动展开 @use(...)。
-• 右侧支持 WebGPU GPU 训练、文本生成、音频录制/语音识别/语音合成 (WAV) 以及 Diffusion Transformer 文生图 (PNG)！</pre>
+• 左侧支持分层文件夹 VFS（含锁定只读文档 README.md / OOM-AGENT.md、可热重载编辑器配置 editor.json、.zip 导入）与「🎯 闯关与算子」10 关零基础深度学习渐进教程。
+• 编辑器内置离线 CodeMirror 6 + 完整 Vim 键位（jj 退出插入、u 撤销、Ctrl-r 重做、gd / Ctrl+] / Ctrl+Click 跳转定义、Ctrl-o 返回）与即时 WASM oom-lsp 类型补全。
+• 右侧支持 WebGPU GPU 训练、逐样例验证集评测、文本生成、Whisper 语音识别、Codec-TTS 语音合成 (WAV) 以及 Diffusion Transformer 文生图 (PNG)！</pre>
             </div>
             <div id="output-view-probs" class="output-view hidden">
               <div id="output-probs" class="probs-container">

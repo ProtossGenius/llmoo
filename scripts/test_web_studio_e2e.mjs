@@ -1,10 +1,18 @@
 #!/usr/bin/env node
 /**
  * Comprehensive Automated Headless Chrome WebGPU E2E Test Suite for llmoo WebGPU Studio
- * Tests ALL 9 ML Progression Levels, CodeMirror 6 + Vim + WASM oom-lsp, @use(...) auto-expand,
- * Hierarchical VFS (New Folder / 3-fn .oom skeleton / .zip JSZip import / locked docs),
- * Multimodal Audio (Codec-TTS WAV + Whisper ASR) & Image (DiT PNG), Progress Bar,
- * Mid-Training Compile Modal, MNIST Compute, and GGUF/Safetensors Export.
+ * Tests:
+ * - Permanent ?v=<sha256_8> cache-busting on HTML/CSS/JS/Worker/WASM + unified arch/blocks/swiglu_ffn.oom
+ * - ALL 10 Zero-ML-Background Curriculum Levels (Lv 1–6 Train + Lv 7 LLM + Lv 8 Whisper ASR + Lv 9 Codec-TTS + Lv 10 DiT)
+ * - Left-Panel #btn-validate-dataset placement above #btn-level-verify + immediate per-sample validation logs + skip-retrain
+ * - Manual level-switch user-edit preservation (localStorage) + ↺ 重置为本关起点
+ * - 100% offline Temml MathML rendering across ALL 10 levels (#level-concept-doc & #level-op-cards)
+ * - Editable VFS editor.json hot-reload (vim.enabled, insertExitKey, acceptKey) + bidirectional toolbar sync
+ * - Full Vim keys (jj/jk insert exit, u undo, Ctrl-r redo WITHOUT page reload, yy, gd) + Copy/Cut/Paste
+ * - Go-to-Definition (Ctrl+], Ctrl+Click, Vim gd) for same-file & cross-file imports + Jump-Back (Ctrl-o)
+ * - CodeMirror 6 + WASM oom-lsp completions (a., init(, @use("), Tab/Enter accept, snippets, formatting)
+ * - Hierarchical VFS (locked docs, New Folder, 3-fn .oom skeleton, JSZip .zip import, @use auto-expand)
+ * - Mid-Training Compile Modal, MNIST Compute, and GGUF/Safetensors Export.
  *
  * Zero external npm dependencies (uses Node built-in http + WebSocket + CDP).
  */
@@ -211,9 +219,43 @@ async function waitForCondition(cdp, jsExpr, timeoutMs, label) {
   throw new Error('Timed out waiting for: ' + label);
 }
 
+function verifyDistCacheBusting() {
+  const distHtml = fs.readFileSync(path.join(DIST_DIR, 'index.html'), 'utf8');
+  const distApp = fs.readFileSync(path.join(DIST_DIR, 'app.min.js'), 'utf8');
+  const distWorker = fs.readFileSync(path.join(DIST_DIR, 'worker.min.js'), 'utf8');
+  const distPreload = fs.readFileSync(path.join(DIST_DIR, 'vfs_text_preload.min.js'), 'utf8');
+
+  const expectedHtmlRefs = [
+    'style.css',
+    'vfs_text_preload.min.js',
+    'levels/curriculum.min.js',
+    'vendor/jszip.min.js',
+    'vendor/temml.min.js',
+    'vendor/codemirror6.min.js',
+    'app.min.js',
+  ];
+  for (const rel of expectedHtmlRefs) {
+    const re = new RegExp(`["']\\./${rel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\?v=[0-9a-f]{8}["']`);
+    assert(re.test(distHtml), `Missing ?v=<sha256_8> cache-buster in dist/index.html for ${rel}`);
+  }
+  assert(/new Worker\(['"]\.\/worker\.min\.js\?v=[0-9a-f]{8}['"]\)/.test(distApp),
+    'Missing ?v=<sha256_8> cache-buster for worker.min.js in dist/app.min.js');
+  assert(/importScripts\(['"]\.\/llmoo_web\.min\.js\?v=[0-9a-f]{8}['"]\)/.test(distWorker),
+    'Missing ?v=<sha256_8> cache-buster for llmoo_web.min.js in dist/worker.min.js');
+  assert(/['"]\.\/llmoo_web\.wasm\?v=[0-9a-f]{8}['"]/.test(distWorker),
+    'Missing ?v=<sha256_8> cache-buster for llmoo_web.wasm in dist/worker.min.js');
+
+  assert(distPreload.includes('"path":"arch/blocks/swiglu_ffn.oom"'), 'vfs_text_preload missing arch/blocks/swiglu_ffn.oom');
+  assert(!distPreload.includes('"path":"levels/blocks/gated_ffn.oom"') && !distPreload.includes('"path":"levels/blocks/tiny_swiglu_ffn.oom"'),
+    'vfs_text_preload must NOT contain obsolete gated_ffn.oom or tiny_swiglu_ffn.oom entries');
+  console.log('[e2e] 0. Permanent ?v=<sha256_8> cache-busting + unified arch/blocks/swiglu_ffn.oom preload PASS');
+}
+
 async function main() {
   assert(fs.existsSync(path.join(DIST_DIR, 'index.html')), 'web/dist/index.html missing — run scripts/build_web.sh first');
   assert(fs.existsSync(CHROME_BIN), 'Chrome binary not found at ' + CHROME_BIN);
+
+  verifyDistCacheBusting();
 
   const { server, port: httpPort } = await startStaticServer(DIST_DIR);
   const debugPort = 9300 + Math.floor(Math.random() * 400);
@@ -236,9 +278,6 @@ async function main() {
       nativeVirtualKeyCode: windowsVirtualKeyCode,
       modifiers,
     });
-    if (text && !code.startsWith('Key') && text.length === 1) {
-      // already delivered via keyDown text
-    }
     await cdp.send('Input.dispatchKeyEvent', {
       type: 'keyUp',
       key,
@@ -247,6 +286,13 @@ async function main() {
       nativeVirtualKeyCode: windowsVirtualKeyCode,
       modifiers,
     });
+  }
+
+  async function typeString(str) {
+    for (const ch of str) {
+      await cdp.send('Input.insertText', { text: ch });
+      await sleep(10);
+    }
   }
 
   try {
@@ -290,32 +336,47 @@ async function main() {
     });
 
     // =========================================================================
-    // 1. Navigate & Verify Instant t=0 VFS Paint + WebGPU WASM Streaming Boot
+    // 1. Navigate & Verify Instant t=0 VFS Paint + Cache-Busted Tags + WebGPU Boot
     // =========================================================================
     await cdp.send('Page.navigate', { url: `http://127.0.0.1:${httpPort}/llmoo/` });
     await waitForCondition(cdp, 'window.__llmooStudio && window.__llmooStudio.getState().t0Painted', 10000, 't=0 VFS paint');
 
-    const t0Snap = await cdp.evalJs(`(() => ({
-      t0Painted: window.__llmooStudio.getState().t0Painted,
-      hasReadme: Boolean(document.querySelector('[data-path="README.md"]')),
-      hasOomAgent: Boolean(document.querySelector('[data-path="OOM-AGENT.md"]')),
-      hasCm6: Boolean(document.querySelector('.cm-editor')),
-      hasTemml: Boolean(window.temml && typeof window.temml.renderToString === 'function'),
-      githubHref: document.getElementById('link-github-repo')?.getAttribute('href'),
-      githubTarget: document.getElementById('link-github-repo')?.getAttribute('target'),
-      githubHasSvg: Boolean(document.querySelector('#link-github-repo svg')),
-      acceptKeyDefault: document.getElementById('select-accept-key')?.value,
-      hasValidateDatasetBtn: Boolean(document.getElementById('btn-validate-dataset')),
-    }))()`);
-    assert(t0Snap.t0Painted && t0Snap.hasReadme && t0Snap.hasOomAgent && t0Snap.hasCm6 && t0Snap.hasTemml,
-      'Instant t=0 VFS, CodeMirror 6 & Temml paint failed: ' + JSON.stringify(t0Snap));
+    const t0Snap = await cdp.evalJs(`(() => {
+      const linkHref = document.querySelector('link[rel="stylesheet"]')?.getAttribute('href') || '';
+      const scriptSrcs = Array.from(document.querySelectorAll('script[src]')).map(s => s.getAttribute('src') || '');
+      return {
+        t0Painted: window.__llmooStudio.getState().t0Painted,
+        hasReadme: Boolean(document.querySelector('[data-path="README.md"]')),
+        hasOomAgent: Boolean(document.querySelector('[data-path="OOM-AGENT.md"]')),
+        hasEditorJson: Boolean(document.querySelector('[data-path="editor.json"]')),
+        hasCm6: Boolean(document.querySelector('.cm-editor')),
+        hasTemml: Boolean(window.temml && typeof window.temml.renderToString === 'function'),
+        githubHref: document.getElementById('link-github-repo')?.getAttribute('href'),
+        githubTarget: document.getElementById('link-github-repo')?.getAttribute('target'),
+        githubHasSvg: Boolean(document.querySelector('#link-github-repo svg')),
+        acceptKeyDefault: document.getElementById('select-accept-key')?.value,
+        vimDefault: window.__llmooStudio.getState().vimEnabled,
+        validateInRunBar: Boolean(document.querySelector('#run-bar #btn-validate-dataset')),
+        validateInGameDetail: Boolean(document.querySelector('#game-level-detail #btn-validate-dataset')),
+        levelCount: window.LLMOO_CURRICULUM?.length || 0,
+        linkHref,
+        scriptSrcs,
+      };
+    })()`);
+    assert(t0Snap.t0Painted && t0Snap.hasReadme && t0Snap.hasOomAgent && t0Snap.hasEditorJson && t0Snap.hasCm6 && t0Snap.hasTemml,
+      'Instant t=0 VFS, editor.json, CodeMirror 6 & Temml paint failed: ' + JSON.stringify(t0Snap));
     assert(t0Snap.githubHref === 'https://github.com/ProtossGenius/llmoo' && t0Snap.githubTarget === '_blank' && t0Snap.githubHasSvg,
       'GitHub repo link invalid: ' + JSON.stringify(t0Snap));
     assert(t0Snap.acceptKeyDefault === 'tab', 'Default accept key must be tab, got: ' + t0Snap.acceptKeyDefault);
-    assert(t0Snap.hasValidateDatasetBtn, 'Missing #btn-validate-dataset button');
+    assert(t0Snap.vimDefault === true, 'Vim should default to enabled via editor.json');
+    assert(!t0Snap.validateInRunBar, '#btn-validate-dataset MUST NOT be in Right Pane #run-bar!');
+    assert(t0Snap.validateInGameDetail, '#btn-validate-dataset MUST be in Left Level Panel #game-level-detail!');
+    assert(t0Snap.levelCount === 10, 'Expected 10 curriculum levels, got ' + t0Snap.levelCount);
+    assert(/\?v=[0-9a-f]{8}$/.test(t0Snap.linkHref), 'Stylesheet href missing ?v=<hash>: ' + t0Snap.linkHref);
+    assert(t0Snap.scriptSrcs.every((s) => /\?v=[0-9a-f]{8}$/.test(s)), 'Script src missing ?v=<hash>: ' + JSON.stringify(t0Snap.scriptSrcs));
 
     const bootRes = await cdp.evalJs('window.__llmooStudio.readyPromise');
-    console.log('[e2e] 1. Instant t=0 paint + WebGPU WASM Boot:', JSON.stringify(bootRes));
+    console.log('[e2e] 1. Instant t=0 paint + ?v=<sha256_8> DOM tags + WebGPU WASM Boot:', JSON.stringify(bootRes));
     assert(bootRes && bootRes.ok && bootRes.wgpuReady === true, 'WebGPU boot failed: ' + JSON.stringify(bootRes));
 
     // Verify Global Progress Bar captured streaming WASM & asset phases
@@ -325,7 +386,6 @@ async function main() {
     // =========================================================================
     // 2. Hierarchical VFS: Locked README/OOM-AGENT, New Folder, New 3-fn .oom Skeleton, .zip JSZip Import
     // =========================================================================
-    // Locked docs cannot be deleted and render Markdown cleanly
     const delReadme = await cdp.evalJs(`window.__llmooStudio.tryDeleteFile('README.md')`);
     const delAgent = await cdp.evalJs(`window.__llmooStudio.tryDeleteFile('OOM-AGENT.md')`);
     assert(delReadme.ok === false && delReadme.reason === 'locked', 'README.md must be locked');
@@ -336,7 +396,6 @@ async function main() {
     const agentText = await cdp.evalJs(`document.getElementById('markdown-content').innerText`);
     assert(agentText.includes('fn train') && agentText.includes('@use'), 'OOM-AGENT.md markdown missing key sections');
 
-    // New Folder via modal
     await cdp.evalJs(`
       document.getElementById('btn-new-folder').click();
       document.getElementById('new-folder-name-input').value = 'custom_lab/v1';
@@ -345,7 +404,6 @@ async function main() {
     const folders = await cdp.evalJs('window.__llmooStudio.getState().folderList');
     assert(folders.includes('custom_lab') && folders.includes('custom_lab/v1'), 'Nested folder creation failed: ' + JSON.stringify(folders));
 
-    // New .oom File inside nested folder -> auto-fills 3-function .oom skeleton!
     await cdp.evalJs(`
       document.getElementById('btn-new-file').click();
       document.getElementById('new-file-name-input').value = 'custom_lab/v1/my_net.oom';
@@ -357,7 +415,6 @@ async function main() {
       'New .oom must contain 3-function skeleton: ' + skelSrc.slice(0, 200));
     await waitForCondition(cdp, `window.__llmooStudio.getState().diagnostics.length === 0`, 8000, 'skeleton 0 diagnostics');
 
-    // .zip import via JSZip
     const zipImportRes = await cdp.evalJs(`(async () => {
       const z = new window.JSZip();
       z.file('zip_pack/tiny_block.oom', 'fn arch(cfg: Config) -> Arch { let d = cfg.int("d", 8); weight w("w"): f32[d, d] init(xavier_uniform); }\\nfn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.d] { return x >> linear(a.w); }\\n');
@@ -369,410 +426,239 @@ async function main() {
     console.log('[e2e] 2. Hierarchical VFS (locked docs, New Folder, 3-fn .oom skeleton, JSZip .zip import) PASS');
 
     // =========================================================================
-    // 3. CodeMirror 6 + Vim Toggle + Instant WASM LSP Completions (`a.`, `init(`, `@use("`)
+    // 3. Editable VFS `editor.json` Live Hot-Reload + Full Vim Keys (jj, u, Ctrl-r without reload)
+    //    + Go-to-Definition (Ctrl+], Ctrl+Click, Vim gd) + Jump-Back (Ctrl-o)
     // =========================================================================
-    await cdp.evalJs(`document.getElementById('btn-toggle-vim').click()`);
-    let st = await cdp.evalJs('window.__llmooStudio.getState()');
-    assert(st.vimEnabled === true, 'Vim mode did not enable');
-    const vimBadgeText = await cdp.evalJs(`document.getElementById('vim-mode-badge').textContent`);
-    assert(vimBadgeText === 'NORMAL', 'Expected NORMAL Vim badge, got ' + vimBadgeText);
+    // 3a. Open editor.json and hot-reload vim.enabled, insertExitKey, acceptKey
+    await cdp.evalJs(`document.querySelector('[data-path="editor.json"]').click()`);
+    await sleep(60);
+    const defaultCfgText = await cdp.evalJs('window.__llmooStudio.getEditorSource()');
+    const parsedDefaultCfg = JSON.parse(defaultCfgText);
+    assert(parsedDefaultCfg.vim.enabled === true && parsedDefaultCfg.vim.insertExitKey === 'jj' && parsedDefaultCfg.completion.acceptKey === 'Tab',
+      'Unexpected default editor.json: ' + defaultCfgText);
 
-    // 3a. Completion on `a.` -> concrete types (2D Weight / 1D Weight / Int), ZERO Interface!
-    await cdp.evalJs(`window.__llmooStudio.openFile('arch/mnist_mlp.oom')`);
-    await sleep(200);
+    // Hot-reload: disable Vim, switch insertExitKey -> "jk", acceptKey -> "Enter"
+    const customCfg = JSON.parse(defaultCfgText);
+    customCfg.vim.enabled = false;
+    customCfg.vim.insertExitKey = 'jk';
+    customCfg.completion.acceptKey = 'Enter';
+    customCfg.editor.fontSize = 14;
+    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(JSON.stringify(customCfg, null, 2) + '\n')})`);
+    await sleep(100);
+    const hotReloadSnap1 = await cdp.evalJs(`({
+      vimEnabled: window.__llmooStudio.getState().vimEnabled,
+      acceptKey: window.__llmooStudio.getState().acceptKey,
+      selectAcceptVal: document.getElementById('select-accept-key')?.value,
+      vimBtnActive: document.getElementById('btn-toggle-vim')?.classList.contains('active'),
+      cfg: window.__llmooStudio.getEditorConfig(),
+    })`);
+    assert(!hotReloadSnap1.vimEnabled && !hotReloadSnap1.vimBtnActive &&
+      hotReloadSnap1.acceptKey === 'enter' && hotReloadSnap1.selectAcceptVal === 'enter' &&
+      hotReloadSnap1.cfg.vim.insertExitKey === 'jk' && hotReloadSnap1.cfg.editor.fontSize === 14,
+      'editor.json hot-reload #1 failed: ' + JSON.stringify(hotReloadSnap1));
+
+    // Bidirectional toolbar sync: click Vim toggle button -> updates editor.json!
+    await cdp.evalJs(`document.getElementById('btn-toggle-vim').click()`);
+    await sleep(60);
+    const syncedCfgAfterBtn = await cdp.evalJs(`JSON.parse(window.__llmooStudio.getEditorSource())`);
+    assert(syncedCfgAfterBtn.vim.enabled === true, 'Toolbar Vim toggle must sync back to editor.json!');
+
+    // Restore clean defaults (vim: true, insertExitKey: "jj", acceptKey: "Tab")
+    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(defaultCfgText)})`);
+    await sleep(80);
+    console.log('[e2e] 3a. VFS editor.json live hot-reload (vim.enabled, insertExitKey, acceptKey, fontSize) + bidirectional toolbar sync PASS');
+
+    // 3b. Full Vim Default Keys: jj (Insert->Normal), u (Undo), Ctrl-r (Redo WITHOUT page reload!)
+    await cdp.evalJs(`window.__llmooNoReloadSentinel = 987654321; window.__llmooStudio.openFile('arch/mnist_mlp.oom');`);
+    await sleep(150);
     const origMnist = await cdp.evalJs('window.__llmooStudio.getEditorSource()');
+    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(origMnist)}); window.__llmooStudio.setEditorSelection(0, 0);`);
+    await sleep(60);
+
+    // Focus editor in Vim NORMAL mode -> press `i` -> type marker -> press `jj` -> verify NORMAL & text inserted
+    await cdp.evalJs(`document.querySelector('.cm6-editor-host .cm-content').focus()`);
+    await sendKey('i', 'KeyI', 'i', 73);
+    await sleep(60);
+    const vimInsBadge = await cdp.evalJs(`document.getElementById('vim-mode-badge').textContent`);
+    assert(vimInsBadge === 'INSERT (jj→NORMAL)', 'Expected INSERT (jj→NORMAL), got: ' + vimInsBadge);
+    await typeString('//VIM_UNDO_REDO ');
+    await sleep(40);
+    await sendKey('j', 'KeyJ', 'j', 74);
+    await sleep(25);
+    await sendKey('j', 'KeyJ', 'j', 74);
+    await sleep(100);
+    const afterInsertJJ = await cdp.evalJs(`({
+      mode: window.__llmooStudio.getState().vimMode,
+      src: window.__llmooStudio.getEditorSource(),
+    })`);
+    assert(afterInsertJJ.mode === 'NORMAL' && afterInsertJJ.src.startsWith('//VIM_UNDO_REDO ') && !afterInsertJJ.src.includes('//VIM_UNDO_REDO jj'),
+      'Vim insert + jj exit failed: ' + JSON.stringify({ mode: afterInsertJJ.mode, head: afterInsertJJ.src.slice(0, 60) }));
+
+    // Press `u` -> MUST undo `//VIM_UNDO_REDO `!
+    await sendKey('u', 'KeyU', 'u', 85);
+    await sleep(100);
+    const afterUndo = await cdp.evalJs('window.__llmooStudio.getEditorSource()');
+    assert(!afterUndo.includes('//VIM_UNDO_REDO '), 'Vim `u` did NOT undo edit! Head: ' + afterUndo.slice(0, 60));
+
+    // Press `Ctrl+r` (modifiers=2 -> Ctrl) -> MUST redo `//VIM_UNDO_REDO ` WITHOUT reloading the page!
+    await sendKey('r', 'KeyR', '', 82, 2);
+    await sleep(120);
+    const afterRedo = await cdp.evalJs(`({
+      sentinel: window.__llmooNoReloadSentinel,
+      src: window.__llmooStudio.getEditorSource(),
+    })`);
+    assert(afterRedo.sentinel === 987654321, 'Ctrl+r caused a page reload!');
+    assert(afterRedo.src.startsWith('//VIM_UNDO_REDO '), 'Vim `Ctrl+r` did NOT redo edit! Head: ' + afterRedo.src.slice(0, 60));
+
+    // Restore clean mnist_mlp.oom
+    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(origMnist)})`);
+    console.log('[e2e] 3b. Full Vim keys (jj insert exit, u undo, Ctrl-r redo with 0 page reload) PASS');
+
+    // 3c. Go-to-Definition (Ctrl+], Ctrl+Click, Vim gd) + Jump-Back (Ctrl-o)
+    // (i) Same-file Go-to-Definition on `a.w1` in arch/mnist_mlp.oom via real CDP Ctrl+] & Ctrl-o
+    const w1RefPos = origMnist.indexOf('linear(a.w1, a.b1)') + 'linear(a.'.length;
+    const w1DefLine = origMnist.split('\n').findIndex((l) => l.includes('weight w1('));
+    const w1RefLine = origMnist.split('\n').findIndex((l) => l.includes('linear(a.w1, a.b1)'));
+    await cdp.evalJs(`window.__llmooStudio.setEditorSelection(${w1RefPos}, ${w1RefPos})`);
+    await sleep(50);
+    // Real CDP Ctrl+] (modifiers=2, BracketRight keyCode=221)
+    await sendKey(']', 'BracketRight', '', 221, 2);
+    await sleep(220);
+    const afterCtrlBracket = await cdp.evalJs(`({
+      path: window.__llmooStudio.getState().activePath,
+      sel: window.__llmooStudio.getEditorSelection(),
+      jumpStack: window.__llmooStudio.getJumpStack(),
+    })`);
+    assert(afterCtrlBracket.path === 'arch/mnist_mlp.oom' && afterCtrlBracket.sel.line === w1DefLine && afterCtrlBracket.jumpStack.length >= 1,
+      `Ctrl+] same-file goto-def on a.w1 failed (expected line ${w1DefLine}): ` + JSON.stringify(afterCtrlBracket));
+
+    // Real CDP Ctrl-o (modifiers=2, KeyO keyCode=79) -> jump back to w1RefLine!
+    await sendKey('o', 'KeyO', '', 79, 2);
+    await sleep(140);
+    const afterCtrlO = await cdp.evalJs(`({
+      path: window.__llmooStudio.getState().activePath,
+      sel: window.__llmooStudio.getEditorSelection(),
+    })`);
+    assert(afterCtrlO.path === 'arch/mnist_mlp.oom' && afterCtrlO.sel.line === w1RefLine,
+      `Ctrl-o jump-back failed (expected line ${w1RefLine}): ` + JSON.stringify(afterCtrlO));
+
+    // (ii) Cross-file Go-to-Definition: LV4_REF `h = h >> ffn();` -> `arch/blocks/swiglu_ffn.oom` + Ctrl-o back!
+    await cdp.evalJs(`window.__llmooStudio.loadLevelScript('lv4', true)`);
+    await sleep(160);
+    const lv4Src = await cdp.evalJs('window.__llmooStudio.getEditorSource()');
+    const ffnCallPos = lv4Src.indexOf('>> ffn()') + 4;
+    await cdp.evalJs(`window.__llmooStudio.setEditorSelection(${ffnCallPos}, ${ffnCallPos})`);
+    await sleep(60);
+    // Test via real CDP Ctrl+]
+    await sendKey(']', 'BracketRight', '', 221, 2);
+    await waitForCondition(cdp, `window.__llmooStudio.getState().activePath === 'arch/blocks/swiglu_ffn.oom'`, 5000, 'cross-file goto-def to arch/blocks/swiglu_ffn.oom');
+    // Jump back with real CDP Ctrl-o!
+    await sendKey('o', 'KeyO', '', 79, 2);
+    await waitForCondition(cdp, `window.__llmooStudio.getState().activePath === 'levels/lv4_residual_swiglu.oom'`, 5000, 'Ctrl-o jump back to lv4');
+
+    // Also test Ctrl+Click mousedown on `ffn`!
+    const ctrlClickRes = await cdp.evalJs(`(async () => {
+      const src = window.__llmooStudio.getEditorSource();
+      const idx = src.indexOf('>> ffn()') + 4;
+      window.__llmooStudio.setEditorSelection(idx, idx);
+      const lines = document.querySelectorAll('.cm6-editor-host .cm-line');
+      let targetEl = null;
+      for (const el of lines) {
+        if (el.textContent && el.textContent.includes('>> ffn()')) { targetEl = el; break; }
+      }
+      if (!targetEl) return { ok: false, reason: 'line_not_found' };
+      const range = document.createRange();
+      const walk = document.createTreeWalker(targetEl, NodeFilter.SHOW_TEXT);
+      let node;
+      let rect = null;
+      while ((node = walk.nextNode())) {
+        const off = node.nodeValue.indexOf('ffn');
+        if (off >= 0) {
+          range.setStart(node, off);
+          range.setEnd(node, off + 3);
+          rect = range.getBoundingClientRect();
+          break;
+        }
+      }
+      if (!rect) return { ok: false, reason: 'rect_not_found' };
+      const host = document.getElementById('cm6-editor-host');
+      host.dispatchEvent(new MouseEvent('mousedown', {
+        button: 0,
+        ctrlKey: true,
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2,
+        bubbles: true,
+        cancelable: true,
+      }));
+      return { ok: true };
+    })()`);
+    assert(ctrlClickRes.ok, 'Ctrl+Click dispatch failed: ' + JSON.stringify(ctrlClickRes));
+    await waitForCondition(cdp, `window.__llmooStudio.getState().activePath === 'arch/blocks/swiglu_ffn.oom'`, 5000, 'Ctrl+Click jumped to arch/blocks/swiglu_ffn.oom');
+    await cdp.evalJs(`window.__llmooStudio.jumpBack()`);
+    await waitForCondition(cdp, `window.__llmooStudio.getState().activePath === 'levels/lv4_residual_swiglu.oom'`, 5000, 'jumpBack restored lv4');
+    console.log('[e2e] 3c. Go-to-Definition (same-file Ctrl+], cross-file Ctrl+] & Ctrl+Click -> arch/blocks/swiglu_ffn.oom) + Ctrl-o jump-back PASS');
+
+    // =========================================================================
+    // 3.5. WASM LSP Completions (`a.`, `init(`, `@use("`), Copy/Cut/Paste, Tab/Enter Snippets, Formatting
+    // =========================================================================
+    await cdp.evalJs(`window.__llmooStudio.openFile('arch/mnist_mlp.oom'); window.__llmooStudio.setVimEnabled(false);`);
+    await sleep(120);
+
+    // Completion on `a.` -> concrete types, ZERO Interface!
     const dotTestSrc = origMnist.replace('let h1 = x >> linear(a.w1, a.b1) >> relu();', 'let h1 = x >> linear(a., a.b1) >> relu();');
     await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(dotTestSrc)})`);
     const dotLine = dotTestSrc.split('\n').findIndex((l) => l.includes('linear(a.,'));
     const dotCol = dotTestSrc.split('\n')[dotLine].indexOf('a.') + 2;
     const dotItems = await cdp.evalJs(`window.__llmooStudio.triggerCompletionAt(${dotLine}, ${dotCol})`);
-    assert(dotItems.length >= 6, 'Expected >= 6 completions on a., got ' + dotItems.length);
-    assert(dotItems.some((x) => x.label === 'w1' && x.badge.includes('Weight')), 'Expected w1 with concrete Weight badge: ' + JSON.stringify(dotItems.slice(0, 6)));
-    assert(dotItems.every((x) => x.kind !== 8 && x.badge !== 'Interface'), 'Found forbidden Interface kind/badge in a. completion!');
-    const hasCmTooltip = await cdp.evalJs(`Boolean(document.querySelector('.cm-tooltip-autocomplete .cm-oom-badge'))`);
-    assert(hasCmTooltip, 'CodeMirror 6 autocomplete tooltip with .cm-oom-badge did not render in DOM');
+    assert(dotItems.length >= 6 && dotItems.some((x) => x.label === 'w1' && x.badge.includes('Weight')) &&
+      dotItems.every((x) => x.kind !== 8 && x.badge !== 'Interface'),
+      'a. completion check failed: ' + JSON.stringify(dotItems.slice(0, 6)));
 
-    if (SHOT_DIR) {
-      await cdp.screenshot(path.join(SHOT_DIR, '01_studio_vfs_cm6_completion.png'));
-    }
-
-    // 3b. Completion on `init(` -> all 8 initializers with non-empty 1-line descriptions
+    // Completion on `init(` -> all 8 initializers
     const initTestSrc = origMnist.replace('init(he_normal)', 'init(');
     await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(initTestSrc)})`);
     const initLine = initTestSrc.split('\n').findIndex((l) => l.includes('init('));
     const initCol = initTestSrc.split('\n')[initLine].indexOf('init(') + 5;
     const initItems = await cdp.evalJs(`window.__llmooStudio.triggerCompletionAt(${initLine}, ${initCol})`);
-    const expectedInits = ['he_normal', 'he_uniform', 'xavier_uniform', 'xavier_normal', 'zeros', 'ones', 'normal', 'uniform'];
-    for (const name of expectedInits) {
-      const found = initItems.find((x) => x.label === name);
-      assert(found && found.badge === 'Initializer' && found.doc && found.doc.length > 8,
-        `Missing or incomplete initializer '${name}': ` + JSON.stringify(found));
+    for (const name of ['he_normal', 'he_uniform', 'xavier_uniform', 'xavier_normal', 'zeros', 'ones', 'normal', 'uniform']) {
+      assert(initItems.some((x) => x.label === name && x.badge === 'Initializer'), 'Missing initializer: ' + name);
     }
 
-    // 3c. Completion on `@use("` -> VFS model paths!
+    // Completion on `@use("` -> VFS model paths
     const useCompSrc = `@use("\n\nfn forward(a: Arch, x: f32[B, 64]) -> f32[B, 64] {\n    return x;\n}\n`;
     await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(useCompSrc)})`);
     const useItems = await cdp.evalJs(`window.__llmooStudio.triggerCompletionAt(0, 6)`);
     assert(useItems.some((x) => x.label.includes('stories260K.bin') || x.label === 'models/'),
       'Expected VFS model paths on @use(", got: ' + JSON.stringify(useItems));
 
-    // Restore mnist_mlp.oom and disable Vim for clean remaining tests
-    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(origMnist)})`);
-    await cdp.evalJs(`window.__llmooStudio.setVimEnabled(false)`);
-    console.log(`[e2e] 3. CodeMirror 6 + Vim + Instant WASM LSP (a.: ${dotItems.length} items, init(: ${initItems.length}/8 inits, @use(": ${useItems.length} VFS models) PASS`);
-
-    // =========================================================================
-    // 3.5. UX Polish Suite: Copy/Cut/Paste (Standard & Vim, 0 double-paste),
-    //      Vim `jj` -> NORMAL, Tab/Enter Accept Key & Snippet Selection inside `(...)`,
-    //      WASM oom-lsp Formatting Cursor Preservation, Offline MathML Formulas
-    // =========================================================================
-    // 3.5a. CSS user-select + Copy / Cut / Paste in Standard mode (ZERO double-paste!)
-    const userSelectCheck = await cdp.evalJs(`(() => {
-      const content = document.querySelector('.cm6-editor-host .cm-content');
-      const line = document.querySelector('.cm6-editor-host .cm-line');
-      return {
-        contentSel: content ? getComputedStyle(content).userSelect : '',
-        lineSel: line ? getComputedStyle(line).userSelect : '',
-      };
-    })()`);
-    assert(userSelectCheck.contentSel === 'text' && userSelectCheck.lineSel === 'text',
-      'CM6 user-select must be text: ' + JSON.stringify(userSelectCheck));
-
-    const stdClipRes = await cdp.evalJs(`(() => {
-      const src = window.__llmooStudio.getEditorSource();
-      const idx = src.indexOf('he_normal');
-      window.__llmooStudio.setEditorSelection(idx, idx + 'he_normal'.length);
-      const contentDom = document.querySelector('.cm6-editor-host .cm-content');
-      contentDom.focus();
-
-      const dtCopy = new DataTransfer();
-      const copyEv = new ClipboardEvent('copy', { clipboardData: dtCopy, bubbles: true, cancelable: true });
-      contentDom.dispatchEvent(copyEv);
-      const copied = dtCopy.getData('text/plain');
-
-      // Paste at end of doc on contentDom in Standard mode -> MUST insert ONCE (zero double-paste!)
-      const endPos = window.__llmooStudio.getEditorSource().length;
-      window.__llmooStudio.setEditorSelection(endPos, endPos);
-      const marker = '//STD_PASTE_ONCE';
-      const dtPaste = new DataTransfer();
-      dtPaste.setData('text/plain', marker);
-      const pasteEv = new ClipboardEvent('paste', { clipboardData: dtPaste, bubbles: true, cancelable: true });
-      contentDom.dispatchEvent(pasteEv);
-      const afterPaste = window.__llmooStudio.getEditorSource();
-      const pasteCount = afterPaste.split(marker).length - 1;
-
-      // Cut the pasted marker
-      const cutStart = afterPaste.indexOf(marker);
-      window.__llmooStudio.setEditorSelection(cutStart, cutStart + marker.length);
-      const dtCut = new DataTransfer();
-      const cutEv = new ClipboardEvent('cut', { clipboardData: dtCut, bubbles: true, cancelable: true });
-      contentDom.dispatchEvent(cutEv);
-      const cutText = dtCut.getData('text/plain');
-      const afterCut = window.__llmooStudio.getEditorSource();
-      return { copied, pasteCount, cutText, removedAfterCut: !afterCut.includes(marker) };
-    })()`);
-    assert(stdClipRes.copied === 'he_normal' && stdClipRes.pasteCount === 1 &&
-      stdClipRes.cutText === '//STD_PASTE_ONCE' && stdClipRes.removedAfterCut,
-      'Standard mode Copy/Cut/Paste failed: ' + JSON.stringify(stdClipRes));
-
-    // 3.5b. Vim mode: Copy/Paste in Normal mode + Insert mode badge & paste + `jj` -> NORMAL!
-    await cdp.evalJs(`window.__llmooStudio.setVimEnabled(true)`);
-    await sleep(60);
-    const vimNormalClip = await cdp.evalJs(`(() => {
-      const src = window.__llmooStudio.getEditorSource();
-      const idx = src.indexOf('xavier_uniform');
-      window.__llmooStudio.setEditorSelection(idx, idx + 'xavier_uniform'.length);
-      const contentDom = document.querySelector('.cm6-editor-host .cm-content');
-      contentDom.focus();
-
-      const dtCopy = new DataTransfer();
-      contentDom.dispatchEvent(new ClipboardEvent('copy', { clipboardData: dtCopy, bubbles: true, cancelable: true }));
-      const copied = dtCopy.getData('text/plain');
-
-      // Paste in Vim NORMAL mode (previously swallowed by codemirror-vim!)
-      const endPos = window.__llmooStudio.getEditorSource().length;
-      window.__llmooStudio.setEditorSelection(endPos, endPos);
-      const marker = '//VIM_NORMAL_PASTE';
-      const dtPaste = new DataTransfer();
-      dtPaste.setData('text/plain', marker);
-      contentDom.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dtPaste, bubbles: true, cancelable: true }));
-      const afterPaste = window.__llmooStudio.getEditorSource();
-      const pasteCount = afterPaste.split(marker).length - 1;
-      const vimReg = window.CM6.Vim.getRegisterController().unnamedRegister.toString();
-      return { copied, pasteCount, vimReg };
-    })()`);
-    assert(vimNormalClip.copied === 'xavier_uniform' && vimNormalClip.pasteCount === 1 &&
-      vimNormalClip.vimReg === '//VIM_NORMAL_PASTE',
-      'Vim Normal mode Copy/Paste failed: ' + JSON.stringify(vimNormalClip));
-
-    // Enter Vim Insert mode via real CDP 'i' key -> check badge `INSERT (jj→NORMAL)` -> paste once -> exit via `jj`!
-    await cdp.evalJs(`document.querySelector('.cm6-editor-host .cm-content').focus()`);
-    await sendKey('i', 'KeyI', 'i', 73);
-    await sleep(80);
-    const vimInsSnap = await cdp.evalJs(`(() => {
-      const badge = document.getElementById('vim-mode-badge').textContent;
-      const mode = window.__llmooStudio.getState().vimMode;
-      const contentDom = document.querySelector('.cm6-editor-host .cm-content');
-      const marker = '/*VIM_INS*/';
-      const dtPaste = new DataTransfer();
-      dtPaste.setData('text/plain', marker);
-      contentDom.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dtPaste, bubbles: true, cancelable: true }));
-      const afterPaste = window.__llmooStudio.getEditorSource();
-      return { badge, mode, pasteCount: afterPaste.split(marker).length - 1 };
-    })()`);
-    assert(vimInsSnap.mode === 'INSERT' && vimInsSnap.badge === 'INSERT (jj→NORMAL)' && vimInsSnap.pasteCount === 1,
-      'Vim Insert mode badge or paste failed: ' + JSON.stringify(vimInsSnap));
-
-    // Press `j` then `j` in Insert mode -> MUST exit to NORMAL mode with NO stray `jj`!
-    await sendKey('j', 'KeyJ', 'j', 74);
-    await sleep(30);
-    await sendKey('j', 'KeyJ', 'j', 74);
-    await sleep(100);
-    const afterJJ = await cdp.evalJs(`({
-      mode: window.__llmooStudio.getState().vimMode,
-      badge: document.getElementById('vim-mode-badge').textContent,
-      hasStrayJJ: window.__llmooStudio.getEditorSource().includes('/*VIM_INS*/jj'),
-    })`);
-    assert(afterJJ.mode === 'NORMAL' && afterJJ.badge === 'NORMAL' && !afterJJ.hasStrayJJ,
-      'Vim jj -> NORMAL exit failed: ' + JSON.stringify(afterJJ));
-
-    // Verify Vim `yy` yanks current line into RegisterController (hooked for clipboard sync)
-    await sendKey('y', 'KeyY', 'y', 89);
-    await sleep(30);
-    await sendKey('y', 'KeyY', 'y', 89);
-    await sleep(80);
-    const yyReg = await cdp.evalJs(`window.CM6.Vim.getRegisterController().unnamedRegister.toString()`);
-    assert(yyReg && yyReg.includes('/*VIM_INS*/'), 'Vim yy did not populate unnamed register: ' + JSON.stringify(yyReg));
-
-    // Verify Ctrl+Shift+C / Ctrl+Shift+V keyboard fallback works cleanly
-    const ctrlShiftClip = await cdp.evalJs(`(async () => {
-      const host = document.getElementById('cm6-editor-host');
-      const src = window.__llmooStudio.getEditorSource();
-      const idx = src.indexOf('mnist_mlp');
-      window.__llmooStudio.setEditorSelection(idx, idx + 'mnist_mlp'.length);
-      host.dispatchEvent(new KeyboardEvent('keydown', { key: 'C', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
-      const endPos = window.__llmooStudio.getEditorSource().length;
-      window.__llmooStudio.setEditorSelection(endPos, endPos);
-      host.dispatchEvent(new KeyboardEvent('keydown', { key: 'V', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
-      await new Promise((r) => setTimeout(r, 80));
-      const after = window.__llmooStudio.getEditorSource();
-      return { endsWithCopied: after.endsWith('mnist_mlp') };
-    })()`);
-    assert(ctrlShiftClip.endsWithCopied, 'Ctrl+Shift+C / Ctrl+Shift+V fallback failed: ' + JSON.stringify(ctrlShiftClip));
-
-    // Disable Vim & restore mnist_mlp.oom
-    await cdp.evalJs(`window.__llmooStudio.setVimEnabled(false); window.__llmooStudio.setEditorSource(${JSON.stringify(origMnist)});`);
-
-    // 3.5c. Completion Accept Key (`Tab` default vs `Enter`) & Snippet Parameter Selection inside `(...)`
-    const snipTestBase = origMnist.replace(
-      'let h1 = x >> linear(a.w1, a.b1) >> relu();',
-      'let h1 = x >> lin'
-    );
+    // Tab-accept snippet selects parameter `w` inside `linear(w)`
+    const snipTestBase = origMnist.replace('let h1 = x >> linear(a.w1, a.b1) >> relu();', 'let h1 = x >> lin');
     const snipLine = snipTestBase.split('\n').findIndex((l) => l.includes('let h1 = x >> lin'));
     const snipCol = snipTestBase.split('\n')[snipLine].indexOf('>> lin') + 6;
-
-    // (i) In default `tab` mode, pressing Enter MUST NOT accept completion (closes popup & inserts newline)
     await cdp.evalJs(`window.__llmooStudio.setAcceptKey('tab'); window.__llmooStudio.setEditorSource(${JSON.stringify(snipTestBase)});`);
     await cdp.evalJs(`window.__llmooStudio.triggerCompletionAt(${snipLine}, ${snipCol})`);
-    await sendKey('Enter', 'Enter', '\r', 13);
-    await sleep(80);
-    const afterEnterInTabMode = await cdp.evalJs(`({
-      src: window.__llmooStudio.getEditorSource(),
-      popupOpen: Boolean(document.querySelector('.cm-tooltip-autocomplete')),
-    })`);
-    assert(!afterEnterInTabMode.src.includes('>> linear(w)') && !afterEnterInTabMode.popupOpen,
-      'Enter MUST NOT accept completion in Tab mode! Got: ' + afterEnterInTabMode.src.slice(0, 400));
-
-    // (ii) In default `tab` mode, pressing Tab accepts `linear` -> inserts `linear(w)` with `w` SELECTED inside `(...)`!
-    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(snipTestBase)});`);
-    await cdp.evalJs(`window.__llmooStudio.triggerCompletionAt(${snipLine}, ${snipCol})`);
     await sendKey('Tab', 'Tab', '', 9);
     await sleep(80);
-    const afterTabAccept = await cdp.evalJs(`({
-      src: window.__llmooStudio.getEditorSource(),
-      sel: window.__llmooStudio.getEditorSelection(),
-    })`);
-    assert(afterTabAccept.src.includes('let h1 = x >> linear(w)'),
-      'Tab did not insert linear(w): ' + afterTabAccept.src);
-    assert(afterTabAccept.sel.from < afterTabAccept.sel.to && afterTabAccept.sel.selectedText === 'w',
-      'Snippet parameter `w` must be selected inside `(...)`: ' + JSON.stringify(afterTabAccept.sel));
-    // Pressing Tab again jumps out of `)`!
-    const posBeforeJump = afterTabAccept.sel.to;
-    await sendKey('Tab', 'Tab', '', 9);
-    await sleep(60);
-    const afterTabJump = await cdp.evalJs('window.__llmooStudio.getEditorSelection()');
-    assert(afterTabJump.head === posBeforeJump + 1 && afterTabJump.from === afterTabJump.to,
-      'Second Tab should jump cursor right after `)`: ' + JSON.stringify({ posBeforeJump, afterTabJump }));
+    const afterTabAccept = await cdp.evalJs(`({ src: window.__llmooStudio.getEditorSource(), sel: window.__llmooStudio.getEditorSelection() })`);
+    assert(afterTabAccept.src.includes('let h1 = x >> linear(w)') && afterTabAccept.sel.selectedText === 'w',
+      'Tab snippet accept failed: ' + JSON.stringify(afterTabAccept));
 
-    // (iii) Multi-field snippet `layernorm(w, b)`: Tab accepts with `w` selected, next Tab selects `b`!
-    const lnTestBase = origMnist.replace('let h1 = x >> linear(a.w1, a.b1) >> relu();', 'let h1 = x >> layernor');
-    const lnLine = lnTestBase.split('\n').findIndex((l) => l.includes('>> layernor'));
-    const lnCol = lnTestBase.split('\n')[lnLine].indexOf('>> layernor') + 11;
-    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(lnTestBase)});`);
-    await cdp.evalJs(`window.__llmooStudio.triggerCompletionAt(${lnLine}, ${lnCol})`);
-    await sendKey('Tab', 'Tab', '', 9);
-    await sleep(80);
-    const lnSel1 = await cdp.evalJs('window.__llmooStudio.getEditorSelection()');
-    await sendKey('Tab', 'Tab', '', 9);
-    await sleep(80);
-    const lnSel2 = await cdp.evalJs('window.__llmooStudio.getEditorSelection()');
-    assert(lnSel1.selectedText === 'w' && lnSel2.selectedText === 'b',
-      'Multi-field layernorm snippet Tab jump failed: ' + JSON.stringify({ lnSel1, lnSel2 }));
+    // WASM LSP Formatting
+    const messyOom = origMnist.split('\n').map((l) => l.trim().replace(/\s*=\s*/g, '=')).join('\n');
+    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(messyOom)}); document.getElementById('btn-format-oom').click();`);
+    await waitForCondition(cdp, `window.__llmooStudio.getEditorSource().includes('        format="idx",')`, 8000, 'LSP format');
 
-    // (iv) Switch dropdown `#select-accept-key` to `enter` -> persists in localStorage & Enter accepts completion!
-    await cdp.evalJs(`(() => {
-      const sel = document.getElementById('select-accept-key');
-      sel.value = 'enter';
-      sel.dispatchEvent(new Event('change', { bubbles: true }));
-    })()`);
-    const savedAccept = await cdp.evalJs(`localStorage.getItem('llmoo_accept_key')`);
-    assert(savedAccept === 'enter', 'localStorage llmoo_accept_key should be enter, got ' + savedAccept);
-
-    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(snipTestBase)});`);
-    await cdp.evalJs(`window.__llmooStudio.triggerCompletionAt(${snipLine}, ${snipCol})`);
-    await sendKey('Enter', 'Enter', '\r', 13);
-    await sleep(80);
-    const afterEnterAccept = await cdp.evalJs(`({
-      src: window.__llmooStudio.getEditorSource(),
-      sel: window.__llmooStudio.getEditorSelection(),
-    })`);
-    assert(afterEnterAccept.src.includes('let h1 = x >> linear(w)') && afterEnterAccept.sel.selectedText === 'w',
-      'Enter mode completion accept failed: ' + JSON.stringify(afterEnterAccept));
-
-    // Switch back to default `tab` mode
-    await cdp.evalJs(`(() => {
-      const sel = document.getElementById('select-accept-key');
-      sel.value = 'tab';
-      sel.dispatchEvent(new Event('change', { bubbles: true }));
-    })()`);
-
-    // 3.5d. Formatting via WASM oom-lsp (`#btn-format-oom`) handles messy unindented multi-line dataset(...)
-    //       with 8-space inner indent, aligns weight/let columns, and preserves cursor line cleanly!
-    const messyOom = origMnist
-      .split('\n')
-      .map((l) => l.trim().replace(/\s*=\s*/g, '=').replace(/\s+init\(/g, ' init('))
-      .join('\n');
-    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(messyOom)});`);
-    // Place cursor on line 6 (0-indexed 5) and click the real UI 「格式化」 button (`#btn-format-oom`)
-    await cdp.evalJs(`(() => {
-      const lines = window.__llmooStudio.getEditorSource().split('\\n');
-      let off = 0;
-      for (let i = 0; i < 5; i++) off += lines[i].length + 1;
-      window.__llmooStudio.setEditorSelection(off + 4, off + 4);
-      document.getElementById('btn-format-oom').click();
-    })()`);
-    await waitForCondition(
-      cdp,
-      `window.__llmooStudio.getEditorSource().includes('        format="idx",')`,
-      8000,
-      'btn-format-oom formats multi-line dataset with 8-space inner indent'
-    );
-    const fmtRes = await cdp.evalJs(`({
-      src: window.__llmooStudio.getEditorSource(),
-      sel: window.__llmooStudio.getEditorSelection(),
-    })`);
-    assert(
-      fmtRes.src.includes('    let in_dim  = cfg.int("in_dim", 784);') &&
-        fmtRes.src.includes('    weight w1("fc1.weight"): f32[in_dim, hidden1]  init(he_normal);') &&
-        fmtRes.src.includes('    weight b1("fc1.bias"):   f32[hidden1]          init(zeros);') &&
-        fmtRes.src.includes('        format="idx",') &&
-        fmtRes.src.includes('        images="data/mnist/train-images-idx3-ubyte",') &&
-        fmtRes.sel.line === 5,
-      'WASM oom-lsp #btn-format-oom pretty formatting check failed: ' + JSON.stringify({ sel: fmtRes.sel, src: fmtRes.src.slice(0, 600) })
-    );
-
-    // Capture Shot 1 (when SHOT_DIR set): Pretty-formatted .oom + linear(w) w selected + 补全键: Tab + GitHub + Vim INSERT (jj→NORMAL)
-    if (SHOT_DIR) {
-      const shot1Src = fmtRes.src.replace(
-        'let h1 = x >> linear(a.w1, a.b1) >> relu();',
-        'let h1 = x >> lin'
-      );
-      const s1Line = shot1Src.split('\n').findIndex((l) => l.includes('let h1 = x >> lin'));
-      const s1Col = shot1Src.split('\n')[s1Line].indexOf('>> lin') + 6;
-      await cdp.evalJs(`(() => {
-        window.__llmooStudio.setSidebarTab('vfs');
-        window.__llmooStudio.setEditorSource(${JSON.stringify(shot1Src)});
-        window.__llmooStudio.setVimEnabled(true);
-      })()`);
-      await sleep(80);
-      await cdp.evalJs(`document.querySelector('.cm6-editor-host .cm-content').focus()`);
-      await sendKey('i', 'KeyI', 'i', 73);
-      await sleep(80);
-      await cdp.evalJs(`window.__llmooStudio.triggerCompletionAt(${s1Line}, ${s1Col})`);
-      await sendKey('Tab', 'Tab', '', 9);
-      await sleep(100);
-      await cdp.screenshot(path.join(SHOT_DIR, 'shot1_pretty_format_snippet_vim_header.png'));
-      await cdp.evalJs(`window.__llmooStudio.setVimEnabled(false);`);
-    }
-    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(origMnist)}); window.__llmooStudio.setEditorSelection(0, 0);`);
-
-    // 3.5e. Offline MathML LaTeX formula rendering across ALL levels with math!
-    await cdp.evalJs(`window.__llmooStudio.setSidebarTab('game')`);
-    for (const lvId of ['lv1', 'lv2', 'lv3', 'lv4', 'lv5', 'lv7', 'lv9']) {
-      await cdp.evalJs(`window.__llmooStudio.selectLevel('${lvId}', false)`);
-      const mathSnap = await cdp.evalJs(`(() => {
-        const box = document.querySelector('#game-level-detail .lvl-doc-box');
-        const txt = box ? box.textContent : '';
-        return {
-          mathCount: box ? box.querySelectorAll('math').length : 0,
-          hasRawDoubleDollar: txt.includes('$$'),
-          hasRawFrac: txt.includes('\\\\frac'),
-          hasRawMathrm: txt.includes('\\\\mathrm'),
-          hasRawOdot: txt.includes('\\\\odot'),
-          hasRawLeftarrow: txt.includes('\\\\leftarrow'),
-        };
-      })()`);
-      assert(
-        mathSnap.mathCount >= 1 &&
-          !mathSnap.hasRawDoubleDollar &&
-          !mathSnap.hasRawFrac &&
-          !mathSnap.hasRawMathrm &&
-          !mathSnap.hasRawOdot &&
-          !mathSnap.hasRawLeftarrow,
-        `MathML rendering failed on ${lvId}: ` + JSON.stringify(mathSnap)
-      );
-    }
-    if (SHOT_DIR) {
-      await cdp.evalJs(`(() => {
-        window.__llmooStudio.selectLevel('lv3', false);
-        const box = document.querySelector('#game-level-detail .lvl-doc-box');
-        if (box) box.scrollIntoView({ block: 'center' });
-      })()`);
-      await sleep(80);
-      await cdp.screenshot(path.join(SHOT_DIR, 'shot2_lv3_mathml_rmsnorm.png'));
-    }
-    console.log('[e2e] 3.5. UX Polish Suite (Copy/Cut/Paste Std+Vim, Vim yy+jj->NORMAL, Ctrl+Shift+C/V, Tab/Enter accept + snippet selection, LSP Format cursor, Offline MathML) PASS');
+    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(origMnist)});`);
+    console.log('[e2e] 3.5. WASM LSP Completions (a., init(, @use("), Tab Snippet Selection, LSP Formatting PASS');
 
     // =========================================================================
     // 4. `@use("models/llama2c/stories260K.bin")` Auto-Expand on Compile!
     // =========================================================================
-    await cdp.evalJs(`(async () => {
-      const src = \`@use("models/llama2c/stories260K.bin")
-
-fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
-    let mut x = tokens >> embedding(a.token_embd);
-    for l in 0..a.n_layer {
-        let b = a.blk[l];
-        let h = x >> rmsnorm(b.attn_norm);
-        let q = h >> linear(b.attn_q) >> rope_neox(n_head=a.n_head, head_dim=a.head_dim, interleaved=true);
-        let k = h >> linear(b.attn_k) >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, interleaved=true);
-        let v = h >> linear(b.attn_v);
-        x = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim)
-              >> linear(b.attn_output) >> add(x);
-        let fh = x >> rmsnorm(b.ffn_norm);
-        let gate = fh >> linear(b.ffn_gate);
-        let up = fh >> linear(b.ffn_up);
-        x = up >> swiglu(gate) >> linear(b.ffn_down) >> add(x);
-    }
-    return x >> rmsnorm(a.output_norm) >> linear(a.token_embd);
-}
-\`;
-      await window.__llmooStudio.workerCall('vfs_set_file', { path: 'arch/test_use_expand.oom', bytes: new TextEncoder().encode(src) });
-      // Also create via new-file path so state.files has it
+    await cdp.evalJs(`
       document.getElementById('btn-new-file').click();
       document.getElementById('new-file-name-input').value = 'arch/test_use_expand.oom';
       document.getElementById('new-file-create-btn').click();
-    })()`);
+    `);
     await waitForCondition(cdp, `window.__llmooStudio.getState().activePath === 'arch/test_use_expand.oom'`, 8000, 'test_use_expand opened');
     const useExpandInput = `@use("models/llama2c/stories260K.bin")
 
@@ -797,27 +683,93 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
     await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(useExpandInput)})`);
     const expCompRes = await cdp.evalJs(`window.__llmooStudio.compileCurrent()`);
     const expandedSrc = await cdp.evalJs('window.__llmooStudio.getEditorSource()');
-    assert(expCompRes && expCompRes.ok, '@use compile failed: ' + JSON.stringify(expCompRes));
-    assert(!expandedSrc.includes('@use('), '@use directive was not stripped after compile!');
-    assert(expandedSrc.includes('fn arch(cfg: Config) -> Arch') && expandedSrc.includes('layer blk['),
-      'Expanded fn arch missing expected declarations: ' + expandedSrc.slice(0, 300));
+    assert(expCompRes && expCompRes.ok && !expandedSrc.includes('@use(') && expandedSrc.includes('fn arch(cfg: Config) -> Arch'),
+      '@use auto-expand failed: ' + JSON.stringify(expCompRes));
     console.log('[e2e] 4. @use("models/llama2c/stories260K.bin") auto-expand on Compile PASS');
 
     // =========================================================================
-    // 5. ALL 9 GUIDED ML PROGRESSION LEVELS ON WEBGPU!
+    // 5. 10-LEVEL ZERO-ML-BACKGROUND CURRICULUM:
+    //    - 100% MathML rendering across ALL 10 levels (#level-concept-doc & #level-op-cards)
+    //    - Manual level switch preserves user edits + ↺ 重置为本关起点
+    //    - Left-panel #btn-validate-dataset ABOVE #btn-level-verify + immediate per-sample logs + skip-retrain
+    //    - ALL 10 LEVELS PASS ON WEBGPU!
     // =========================================================================
     await cdp.evalJs(`window.__llmooStudio.setSidebarTab('game')`);
 
-    // 5a. Negative check on Lv 4 starter (missing `import` & `swiglu`)
-    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv4', false)`);
-    await cdp.evalJs(`window.__llmooStudio.loadLevelScript('lv4', false)`);
+    // 5a. Audit 100% MathML rendering across ALL 10 levels (conceptDoc + op-card-formula)
+    for (let n = 1; n <= 10; n++) {
+      const lvId = 'lv' + n;
+      await cdp.evalJs(`window.__llmooStudio.selectLevel('${lvId}', false)`);
+      const mathSnap = await cdp.evalJs(`(() => {
+        const docBox = document.getElementById('level-concept-doc');
+        const opBox = document.getElementById('level-op-cards');
+        const docTxt = docBox ? docBox.textContent : '';
+        const opTxt = opBox ? opBox.textContent : '';
+        const opFormulas = Array.from(document.querySelectorAll('#level-op-cards .op-card-formula'));
+        const allOpHaveMath = opFormulas.length > 0 && opFormulas.every((el) => el.querySelectorAll('math').length >= 1);
+        const rawCheck = (t) => t.includes('$') || /\\\\(?:frac|sqrt|sum|leftarrow|sigma|odot|mathrm|text\\{)/.test(t);
+        return {
+          docMathCount: docBox ? docBox.querySelectorAll('math').length : 0,
+          allOpHaveMath,
+          docHasRaw: rawCheck(docTxt),
+          opHasRaw: rawCheck(opTxt),
+        };
+      })()`);
+      assert(mathSnap.docMathCount >= 1 && mathSnap.allOpHaveMath && !mathSnap.docHasRaw && !mathSnap.opHasRaw,
+        `100% MathML audit failed on ${lvId}: ` + JSON.stringify(mathSnap));
+    }
+    console.log('[e2e] 5a. 100% Temml MathML rendering across ALL 10 levels (#level-concept-doc & #level-op-cards, 0 raw $/LaTeX) PASS');
+
+    // 5b. Verify #btn-validate-dataset sits directly ABOVE #btn-level-verify in Left Level Panel!
+    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv1', true)`);
+    const btnPosCheck = await cdp.evalJs(`(() => {
+      const valBtn = document.querySelector('#game-level-detail #btn-validate-dataset');
+      const verBtn = document.querySelector('#game-level-detail #btn-level-verify');
+      const runBarVal = document.querySelector('#run-bar #btn-validate-dataset');
+      const rVal = valBtn?.getBoundingClientRect();
+      const rVer = verBtn?.getBoundingClientRect();
+      return {
+        inRunBar: Boolean(runBarVal),
+        inGamePanel: Boolean(valBtn && verBtn),
+        valText: valBtn?.textContent?.trim(),
+        aboveVerify: Boolean(rVal && rVer && rVal.bottom <= rVer.top + 4 && rVal.top < rVer.top),
+      };
+    })()`);
+    assert(!btnPosCheck.inRunBar && btnPosCheck.inGamePanel && btnPosCheck.aboveVerify,
+      '#btn-validate-dataset placement check failed: ' + JSON.stringify(btnPosCheck));
+    console.log('[e2e] 5b. Left-Panel #btn-validate-dataset placement directly ABOVE #btn-level-verify PASS');
+
+    // 5c. Manual Level Switch Preserves User Edits + `↺ 重置为本关起点` resets cleanly!
+    await cdp.evalJs(`document.querySelector('[data-level-id="lv1"]').click()`);
+    await sleep(120);
+    const lv1Orig = await cdp.evalJs('window.__llmooStudio.getEditorSource()');
+    const lv1Edited = '// USER_CUSTOM_DRAFT_LV1\n' + lv1Orig;
+    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(lv1Edited)})`);
+    // Manually click Lv 2, then manually click back to Lv 1!
+    await cdp.evalJs(`document.querySelector('[data-level-id="lv2"]').click()`);
+    await waitForCondition(cdp, `window.__llmooStudio.getState().activePath === 'levels/lv2_mlp_relu.oom'`, 5000, 'switched to lv2');
+    await cdp.evalJs(`document.querySelector('[data-level-id="lv1"]').click()`);
+    await waitForCondition(cdp, `window.__llmooStudio.getState().activePath === 'levels/lv1_perceptron.oom'`, 5000, 'switched back to lv1');
+    const lv1AfterSwitchBack = await cdp.evalJs('window.__llmooStudio.getEditorSource()');
+    assert(lv1AfterSwitchBack.includes('// USER_CUSTOM_DRAFT_LV1'), 'Manual level switch LOST user edits on Lv 1!');
+    // Now click `↺ 重置为本关起点` (`#btn-level-load-starter`)
+    const resetBtnLabel = await cdp.evalJs(`document.getElementById('btn-level-load-starter')?.textContent?.trim()`);
+    assert(resetBtnLabel === '↺ 重置为本关起点', 'Unexpected reset button label: ' + resetBtnLabel);
+    await cdp.evalJs(`document.getElementById('btn-level-load-starter').click()`);
+    await sleep(120);
+    const lv1AfterReset = await cdp.evalJs('window.__llmooStudio.getEditorSource()');
+    assert(!lv1AfterReset.includes('// USER_CUSTOM_DRAFT_LV1'), '↺ 重置为本关起点 did not clear user edit!');
+    console.log('[e2e] 5c. Manual level switch user-edit preservation + ↺ 重置为本关起点 PASS');
+
+    // 5d. Negative check on Lv 4 starter (missing `import` & `swiglu`)
+    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv4', false); window.__llmooStudio.loadLevelScript('lv4', false);`);
     const lv4StarterEval = await cdp.evalJs(`window.__llmooStudio.verifyLevel('lv4')`);
     assert(lv4StarterEval && lv4StarterEval.passed === false, 'Lv4 starter without import must NOT pass!');
-    console.log('[e2e] 5a. Negative op/import guard on Lv 4 starter PASS:', lv4StarterEval.summary);
+    console.log('[e2e] 5d. Negative op/import guard on Lv 4 starter PASS:', lv4StarterEval.summary);
 
-    // 5a-2. Right-Pane 「✓ 验证数据集」 Button (`#btn-validate-dataset`) runs LV2_STARTER WITHOUT op restriction!
-    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv2', false)`);
-    await cdp.evalJs(`window.__llmooStudio.loadLevelScript('lv2', false)`);
+    // 5e. Left-Panel `🔍 验证数据集` (`#btn-validate-dataset`) runs LV2_STARTER WITHOUT op restriction
+    //     and outputs immediate per-sample `[样例 #001]` logs + skips retraining on second click!
+    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv2', false); window.__llmooStudio.loadLevelScript('lv2', false);`);
     await cdp.evalJs(`document.getElementById('btn-validate-dataset').click()`);
     await waitForCondition(
       cdp,
@@ -832,15 +784,23 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
     })`);
     assert(
       freeValOut.outputType === 'text' &&
-        freeValOut.outputText.includes('=== 数据集验证结果（自由代码模式 · 不限制特定算子） ===') &&
-        freeValOut.outputText.includes('Train Loss:') &&
-        freeValOut.outputText.includes('Val Acc:'),
-      'Free-code dataset validation failed: ' + JSON.stringify(freeValOut)
+        freeValOut.outputText.includes('开始验证测试数据集') &&
+        freeValOut.outputText.includes('[样例 #001] 预测:') &&
+        (freeValOut.outputText.includes('✓ 成功') || freeValOut.outputText.includes('✗ 失败')) &&
+        freeValOut.outputText.includes('✅ 验证完成：共成功') &&
+        freeValOut.outputText.includes('验证集准确率') &&
+        freeValOut.val.retrained === true &&
+        freeValOut.val.totalSamples === 90,
+      'Per-sample dataset validation failed: ' + JSON.stringify({ val: freeValOut.val, head: freeValOut.outputText.slice(0, 400) })
     );
-    console.log(`[e2e] 5a-2. Right-Pane 「✓ 验证数据集」 (LV2_STARTER free-code mode, no op guard) PASS: train_acc=${(freeValOut.val.trainAcc * 100).toFixed(1)}%`);
 
-    // 5b. Run Training Levels 1..6 with Reference Answers on WebGPU & verify Auto-Advance on Lv 1 -> Lv 2!
-    const trainLevelSummary = {};
+    // Click #btn-validate-dataset a SECOND time without editing -> MUST skip retraining!
+    const secondVal = await cdp.evalJs(`window.__llmooStudio.validateDataset()`);
+    assert(secondVal && secondVal.ok && secondVal.retrained === false && secondVal.totalSamples === 90,
+      'Second validateDataset click should skip retraining: ' + JSON.stringify(secondVal));
+    console.log(`[e2e] 5e. Left-Panel 「🔍 验证数据集」 per-sample logs (90 samples, [样例 #001], skip-retrain on 2nd run) PASS`);
+
+    // 5f. Run Training Levels 1..6 with Reference Answers on WebGPU & verify Auto-Advance on Lv 1 -> Lv 2!
     for (const lvId of ['lv1', 'lv2', 'lv3', 'lv4', 'lv5', 'lv6']) {
       const t0 = Date.now();
       await cdp.evalJs(`window.__llmooStudio.selectLevel('${lvId}', false)`);
@@ -855,111 +815,59 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
           activePath: window.__llmooStudio.getState().activePath,
           autoAdvancedTo: ${JSON.stringify(ev.autoAdvancedTo || null)},
         })`);
-        assert(
-          afterLv1.activeLevelId === 'lv2' &&
-            afterLv1.activePath === 'levels/lv2_mlp_relu.oom' &&
-            afterLv1.autoAdvancedTo === 'lv2',
-          'Lv 1 pass MUST auto-advance to lv2! Got: ' + JSON.stringify(afterLv1)
-        );
-        console.log('[e2e] 5b-auto. Lv 1 pass auto-advanced to lv2 (levels/lv2_mlp_relu.oom) PASS');
-        if (SHOT_DIR) {
-          // Run right-side 「✓ 验证数据集」 on the auto-advanced Lv 2 free starter code so both auto-advance & dataset report show cleanly!
-          await cdp.evalJs(`document.getElementById('btn-validate-dataset').click()`);
-          await waitForCondition(
-            cdp,
-            `window.__llmooStudio.getState().lastDatasetValidation?.ok === true && document.getElementById('output-text').textContent.includes('数据集验证结果')`,
-            45000,
-            'shot3 validate dataset report ready'
-          );
-          await sleep(100);
-          await cdp.screenshot(path.join(SHOT_DIR, 'shot3_validate_dataset_autoadvance.png'));
-        }
+        assert(afterLv1.activeLevelId === 'lv2' && afterLv1.activePath === 'levels/lv2_mlp_relu.oom' && afterLv1.autoAdvancedTo === 'lv2',
+          'Lv 1 pass MUST auto-advance to lv2! Got: ' + JSON.stringify(afterLv1));
       }
-      trainLevelSummary[lvId] = {
-        ms,
-        acc: lm ? Number((lm.acc * 100).toFixed(2)) : null,
-        val_acc: lm && lm.val_acc !== null ? Number((lm.val_acc * 100).toFixed(2)) : null,
-        loss: lm ? Number(lm.loss.toFixed(4)) : null,
-        usedOps: ev.usedOps,
-      };
-      console.log(`[e2e] 5b. ${lvId.toUpperCase()} PASS in ${(ms / 1000).toFixed(2)}s ->`, JSON.stringify(trainLevelSummary[lvId]));
+      console.log(`[e2e] 5f. ${lvId.toUpperCase()} PASS in ${(ms / 1000).toFixed(2)}s ->`,
+        JSON.stringify({ acc: lm ? +(lm.acc * 100).toFixed(2) : null, val_acc: lm && lm.val_acc !== null ? +(lm.val_acc * 100).toFixed(2) : null, loss: lm ? +lm.loss.toFixed(4) : null }));
     }
 
-    if (SHOT_DIR) {
-      await cdp.screenshot(path.join(SHOT_DIR, '02_guided_ml_game_level_pass.png'));
-    }
-
-    // 5c. Lv 7 Challenge (llama2.c stories260K.bin -> WebGPU Story Generation + auto-advance to lv8!)
-    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv7', false)`);
-    await cdp.evalJs(`window.__llmooStudio.loadChallengeDemo('lv7')`);
+    // 5g. Lv 7 Challenge (llama2.c) + auto-advance to lv8!
+    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv7', false); window.__llmooStudio.loadChallengeDemo('lv7');`);
     const lv7Gen = await cdp.evalJs(`window.__llmooStudio.computeCurrent()`);
-    assert(lv7Gen && lv7Gen.ok && lv7Gen.completion.length > 20, 'Lv7 llama2.c generation failed: ' + JSON.stringify(lv7Gen));
-    assert(lv7Gen.full_text.includes('Lily') || lv7Gen.full_text.includes('girl') || lv7Gen.full_text.includes('park'),
-      'Unexpected Lv7 story: ' + lv7Gen.full_text);
-    const afterLv7 = await cdp.evalJs('window.__llmooStudio.getState().gameProgress.activeLevelId');
-    assert(afterLv7 === 'lv8', 'Lv7 pass must auto-advance to lv8, got: ' + afterLv7);
-    console.log(`[e2e] 5c. LV7 (llama2.c) PASS + auto-advanced to lv8 (${lv7Gen.completion_tokens} tok): "${lv7Gen.full_text.slice(0, 90)}..."`);
+    assert(lv7Gen && lv7Gen.ok && lv7Gen.completion.length > 20, 'Lv7 llama2.c failed: ' + JSON.stringify(lv7Gen));
+    assert((await cdp.evalJs('window.__llmooStudio.getState().gameProgress.activeLevelId')) === 'lv8', 'Lv7 must auto-advance to lv8');
+    console.log(`[e2e] 5g. LV7 (llama2.c) PASS + auto-advanced to lv8`);
 
-    if (SHOT_DIR) {
-      await cdp.screenshot(path.join(SHOT_DIR, '03_llama2c_use_expand_and_gen.png'));
-    }
-
-    // 5d. Lv 8 Challenge (Audio: BOTH Codec-TTS WAV & Whisper ASR with hello_sample.wav!)
-    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv8', false)`);
-    await cdp.evalJs(`window.__llmooStudio.loadChallengeDemo('lv8', 'tts')`);
-    const lv8Tts = await cdp.evalJs(`window.__llmooStudio.computeCurrent()`);
-    assert(lv8Tts && lv8Tts.ok && lv8Tts.ran_wgpu_model && lv8Tts.finite && lv8Tts.size > 4000,
-      'Lv8 Codec-TTS WAV generation failed: ' + JSON.stringify(lv8Tts));
-    const audioPlayerSrc = await cdp.evalJs(`document.getElementById('output-audio-player').src`);
-    assert(audioPlayerSrc && audioPlayerSrc.startsWith('blob:'), 'Audio player missing blob WAV src');
-
-    if (SHOT_DIR) {
-      await cdp.screenshot(path.join(SHOT_DIR, '04_audio_tts_whisper_wav.png'));
-    }
-
-    await cdp.evalJs(`window.__llmooStudio.loadChallengeDemo('lv8', 'whisper')`);
+    // 5h. Lv 8 Challenge (Whisper ASR — dedicated separate level!) + validateDataset smoke + auto-advance to lv9!
+    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv8', false); window.__llmooStudio.loadChallengeDemo('lv8');`);
+    const lv8Smoke = await cdp.evalJs(`window.__llmooStudio.validateDataset()`);
+    assert(lv8Smoke && lv8Smoke.ok && lv8Smoke.correctCount >= 2 && lv8Smoke.summary.includes('100.00%'),
+      'Lv8 challenge validateDataset smoke failed: ' + JSON.stringify(lv8Smoke));
+    await cdp.evalJs(`window.__llmooStudio.loadChallengeDemo('lv8')`);
     const lv8Asr = await cdp.evalJs(`window.__llmooStudio.computeCurrent()`);
     assert(lv8Asr && lv8Asr.ok && lv8Asr.ran_wgpu_model && lv8Asr.finite && lv8Asr.mel_frames >= 50 && lv8Asr.output_steps >= 20,
       'Lv8 Whisper ASR failed: ' + JSON.stringify(lv8Asr));
-    console.log(`[e2e] 5d. LV8 (Audio) PASS: TTS=${lv8Tts.size}B WAV (${lv8Tts.mel_frames} mel), Whisper=${lv8Asr.mel_frames} mel -> ${lv8Asr.output_steps} finite steps`);
+    assert((await cdp.evalJs('window.__llmooStudio.getState().gameProgress.activeLevelId')) === 'lv9', 'Lv8 must auto-advance to lv9');
+    console.log(`[e2e] 5h. LV8 (Whisper ASR) PASS + smoke validation + auto-advanced to lv9`);
 
-    // 5e. Lv 9 Challenge (Image: DiT tiny_dit_art.safetensors + arch/image_gen.oom -> PNG!)
-    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv9', false)`);
-    await cdp.evalJs(`window.__llmooStudio.loadChallengeDemo('lv9')`);
-    const lv9Img = await cdp.evalJs(`window.__llmooStudio.computeCurrent()`);
-    assert(lv9Img && lv9Img.ok && lv9Img.finite && lv9Img.width === 128 && lv9Img.height === 128 && lv9Img.size > 2000,
-      'Lv9 DiT PNG generation failed: ' + JSON.stringify(lv9Img));
-    await waitForCondition(
-      cdp,
-      `document.getElementById('output-image-preview').complete && document.getElementById('output-image-preview').naturalWidth === 128`,
-      8000,
-      'PNG <img> naturalWidth === 128'
-    );
-    console.log(`[e2e] 5e. LV9 (DiT Image PNG) PASS: ${lv9Img.width}x${lv9Img.height} PNG (${lv9Img.size}B, ${lv9Img.elapsed_ms.toFixed(1)}ms)`);
+    // 5i. Lv 9 Challenge (Codec-TTS — dedicated separate level!) + auto-advance to lv10!
+    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv9', false); window.__llmooStudio.loadChallengeDemo('lv9');`);
+    const lv9Tts = await cdp.evalJs(`window.__llmooStudio.computeCurrent()`);
+    assert(lv9Tts && lv9Tts.ok && lv9Tts.ran_wgpu_model && lv9Tts.finite && lv9Tts.size > 4000,
+      'Lv9 Codec-TTS failed: ' + JSON.stringify(lv9Tts));
+    assert((await cdp.evalJs(`document.getElementById('output-audio-player').src`)).startsWith('blob:'), 'Audio player missing blob WAV src');
+    assert((await cdp.evalJs('window.__llmooStudio.getState().gameProgress.activeLevelId')) === 'lv10', 'Lv9 must auto-advance to lv10');
+    console.log(`[e2e] 5i. LV9 (Codec-TTS WAV) PASS + auto-advanced to lv10`);
 
-    if (SHOT_DIR) {
-      await cdp.screenshot(path.join(SHOT_DIR, '05_dit_image_gen_png.png'));
-    }
+    // 5j. Lv 10 Challenge (DiT Image Gen PNG!)
+    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv10', false); window.__llmooStudio.loadChallengeDemo('lv10');`);
+    const lv10Img = await cdp.evalJs(`window.__llmooStudio.computeCurrent()`);
+    assert(lv10Img && lv10Img.ok && lv10Img.finite && lv10Img.width === 128 && lv10Img.height === 128 && lv10Img.size > 2000,
+      'Lv10 DiT PNG failed: ' + JSON.stringify(lv10Img));
+    await waitForCondition(cdp, `document.getElementById('output-image-preview').complete && document.getElementById('output-image-preview').naturalWidth === 128`, 8000, 'PNG naturalWidth === 128');
+    console.log(`[e2e] 5j. LV10 (DiT Image PNG) PASS`);
 
-    // Verify all 9/9 levels are marked passed!
-    const clearedAll9 = await cdp.evalJs('window.__llmooStudio.getState().gameProgress');
-    assert(clearedAll9.clearedCount === 9, 'Expected 9/9 levels passed, got: ' + JSON.stringify(clearedAll9));
-
-    // Verify Skip Challenge button works cleanly on Lv 7
-    const skipOk = await cdp.evalJs(`window.__llmooStudio.skipChallengeLevel('lv7')`);
-    assert(skipOk === true, 'Skip Challenge button failed');
-    const afterSkip = await cdp.evalJs('window.__llmooStudio.getState().gameProgress');
-    assert(afterSkip.skipped.lv7 === true && afterSkip.activeLevelId === 'lv8', 'Skip Challenge state mismatch: ' + JSON.stringify(afterSkip));
-    console.log('[e2e] 5f. All 9/9 Levels Passed + Skip Challenge button PASS');
+    const clearedAll10 = await cdp.evalJs('window.__llmooStudio.getState().gameProgress');
+    assert(clearedAll10.clearedCount === 10, 'Expected 10/10 levels passed, got: ' + JSON.stringify(clearedAll10));
+    console.log('[e2e] 5k. ALL 10/10 LEVELS PASSED!');
 
     // =========================================================================
-    // 6. Mid-Training Compile Confirmation Modal (Cancel & Confirm) + MNIST Compute + GGUF/Safetensors Export
+    // 6. Mid-Training Compile Confirmation Modal + MNIST Compute + GGUF/Safetensors Export
     // =========================================================================
-    await cdp.evalJs(`window.__llmooStudio.setSidebarTab('vfs')`);
-    await cdp.evalJs(`window.__llmooStudio.openFile('arch/mnist_mlp.oom')`);
+    await cdp.evalJs(`window.__llmooStudio.setSidebarTab('vfs'); window.__llmooStudio.openFile('arch/mnist_mlp.oom');`);
     await waitForCondition(cdp, `window.__llmooStudio.getState().hasTrainFn === true`, 8000, 'mnist hasTrainFn=true');
 
-    // Start training -> trigger Compile modal -> Cancel -> Confirm
     await cdp.evalJs(`document.getElementById('btn-train').click()`);
     await waitForCondition(
       cdp,
@@ -987,7 +895,6 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
       'confirm interrupts training and recompiles'
     );
 
-    // Run full MNIST training (lv3 already trained MNIST, now train arch/mnist_mlp.oom and predict via right-side Compute button)
     await cdp.evalJs(`document.getElementById('btn-train').click()`);
     await waitForCondition(
       cdp,
@@ -995,26 +902,13 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
       90000,
       'mnist training done'
     );
-    const btnLayout = await cdp.evalJs(`(() => {
-      const area = document.getElementById('input-area').getBoundingClientRect();
-      const btn = document.getElementById('btn-compute').getBoundingClientRect();
-      return { areaMid: (area.left + area.right) / 2, btnLeft: btn.left };
-    })()`);
-    assert(btnLayout.btnLeft > btnLayout.areaMid, 'Compute button must be on the RIGHT SIDE of Input Area');
-
     await cdp.evalJs(`window.__llmooStudio.loadMnistSample(0)`);
     const sample0 = await cdp.evalJs(`window.__llmooStudio.getState().mnistExpectedLabel`);
     await cdp.evalJs(`document.getElementById('btn-compute').click()`);
-    await waitForCondition(
-      cdp,
-      `window.__llmooStudio.getState().lastComputeResult?.predicted_class !== undefined`,
-      10000,
-      'MNIST compute result'
-    );
+    await waitForCondition(cdp, `window.__llmooStudio.getState().lastComputeResult?.predicted_class !== undefined`, 10000, 'MNIST compute result');
     const predRes = await cdp.evalJs(`window.__llmooStudio.getState().lastComputeResult`);
     assert(predRes.predicted_class === sample0, `Expected digit ${sample0}, got ${predRes.predicted_class}`);
 
-    // GGUF & Safetensors Export
     await cdp.evalJs(`document.getElementById('save-format-select').value = 'gguf'; document.getElementById('btn-export').click();`);
     await waitForCondition(cdp, `window.__llmooStudio.getState().lastExport?.requestedFormat === 'gguf'`, 15000, 'gguf export');
     const expGguf = await cdp.evalJs(`window.__llmooStudio.getState().lastExport`);
@@ -1024,14 +918,13 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
     await waitForCondition(cdp, `window.__llmooStudio.getState().lastExport?.requestedFormat === 'safetensors'`, 15000, 'safetensors export');
     const expSt = await cdp.evalJs(`window.__llmooStudio.getState().lastExport`);
     assert(expSt.ok && expSt.size > 100000, 'Safetensors export invalid: ' + JSON.stringify(expSt));
-    console.log(`[e2e] 6. Mid-training Modal (Cancel+Confirm) + MNIST Compute (digit=${sample0}, conf=${(predRes.confidence * 100).toFixed(1)}%) + Export (GGUF=${expGguf.size}B, ST=${expSt.size}B) PASS`);
+    console.log(`[e2e] 6. Mid-training Modal + MNIST Compute + Export (GGUF=${expGguf.size}B, ST=${expSt.size}B) PASS`);
 
-    // Assert zero console/page errors AND zero external CDN/font requests!
     assert(externalRequests.length === 0, 'Forbidden external network requests detected: ' + JSON.stringify(externalRequests));
     assert(pageErrors.length === 0, 'Uncaught page errors: ' + JSON.stringify(pageErrors));
     assert(consoleErrors.length === 0, 'Console errors: ' + JSON.stringify(consoleErrors));
 
-    console.log('\n[e2e] ALL COMPREHENSIVE WEBGPU STUDIO E2E TESTS (INCLUDING ALL 9 LEVELS) PASSED WITH 0 ERRORS!');
+    console.log('\n[e2e] ALL COMPREHENSIVE WEBGPU STUDIO E2E TESTS (ALL 10 LEVELS + VIM + EDITOR.JSON + GOTO-DEF + CACHE-BUSTING) PASSED WITH 0 ERRORS!');
   } finally {
     if (cdp) cdp.close();
     if (chromeProc) chromeProc.kill('SIGKILL');

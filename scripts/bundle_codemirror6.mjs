@@ -28,6 +28,7 @@ import {
   StateEffect,
   RangeSetBuilder,
   Prec,
+  Transaction,
 } from '@codemirror/state';
 
 import {
@@ -87,6 +88,10 @@ import {
 
 import {
   history,
+  undo,
+  redo,
+  undoDepth,
+  redoDepth,
   defaultKeymap,
   historyKeymap,
   indentWithTab,
@@ -108,6 +113,7 @@ const CM6 = {
   StateEffect,
   RangeSetBuilder,
   Prec,
+  Transaction,
   Decoration,
   WidgetType,
   ViewPlugin,
@@ -150,6 +156,10 @@ const CM6 = {
   hoverTooltip,
   placeholder,
   history,
+  undo,
+  redo,
+  undoDepth,
+  redoDepth,
   defaultKeymap,
   historyKeymap,
   indentWithTab,
