@@ -540,3 +540,359 @@ TEST(ModelIoFormatsTest, QuantizedTensorDecodeParityF16Bf16Q80Q40) {
         }
     }
 }
+
+TEST(ModelIoFormatsTest, MlxAffine4BitAnd8BitSafetensorsAndStreamingLoad) {
+    using namespace llmoo::io;
+
+    auto make_mlx_st = [](int bits, int gs, int out_f, int in_f, const std::string& sc_dt) {
+        const int vals_per_u32 = 32 / bits;
+        const int packed_in = in_f / vals_per_u32;
+        const int n_groups  = in_f / gs;
+        std::vector<uint32_t> w_u32(static_cast<size_t>(out_f * packed_in), 0u);
+        std::vector<uint16_t> sc_u16(static_cast<size_t>(out_f * n_groups), 0u);
+        std::vector<uint16_t> bi_u16(static_cast<size_t>(out_f * n_groups), 0u);
+        const uint16_t sc_val = (sc_dt == "BF16") ? 0x3E80u : 0x3400u; // 0.25 in BF16 or F16
+        const uint16_t bi_val = (sc_dt == "BF16") ? 0xBF80u : 0xBC00u; // -1.0 in BF16 or F16
+        for (size_t i = 0; i < sc_u16.size(); ++i) {
+            sc_u16[i] = sc_val;
+            bi_u16[i] = bi_val;
+        }
+        const uint32_t qmax = (bits == 4) ? 15u : 255u;
+        for (int r = 0; r < out_f; ++r) {
+            for (int c = 0; c < in_f; ++c) {
+                const uint32_t q = static_cast<uint32_t>((r * 3 + c) % (qmax + 1u));
+                w_u32[static_cast<size_t>(r * packed_in + c / vals_per_u32)] |=
+                    (q << static_cast<uint32_t>((c % vals_per_u32) * bits));
+            }
+        }
+        const size_t wb = w_u32.size() * 4u;
+        const size_t sb = sc_u16.size() * 2u;
+        const size_t bb = bi_u16.size() * 2u;
+        nlohmann::json hdr = {
+            {"__metadata__", {
+                {"quantization", nlohmann::json{{"bits", bits}, {"group_size", gs}, {"mode", "affine"}}.dump()}
+            }},
+            {"proj.weight", {{"dtype", "U32"}, {"shape", {out_f, packed_in}}, {"data_offsets", {0, wb}}}},
+            {"proj.scales", {{"dtype", sc_dt}, {"shape", {out_f, n_groups}},  {"data_offsets", {wb, wb + sb}}}},
+            {"proj.biases", {{"dtype", sc_dt}, {"shape", {out_f, n_groups}},  {"data_offsets", {wb + sb, wb + sb + bb}}}},
+        };
+        std::string hs = hdr.dump();
+        std::vector<uint8_t> buf(8 + hs.size() + wb + sb + bb, 0);
+        const uint64_t hl = hs.size();
+        std::memcpy(buf.data(), &hl, 8);
+        std::memcpy(buf.data() + 8, hs.data(), hs.size());
+        std::memcpy(buf.data() + 8 + hs.size(), w_u32.data(), wb);
+        std::memcpy(buf.data() + 8 + hs.size() + wb, sc_u16.data(), sb);
+        std::memcpy(buf.data() + 8 + hs.size() + wb + sb, bi_u16.data(), bb);
+        return buf;
+    };
+
+    for (int bits : {8, 4}) {
+        const int gs = (bits == 8) ? 64 : 32;
+        const auto buf = make_mlx_st(bits, gs, 4, 64, bits == 8 ? "BF16" : "F16");
+
+        // 1. Metadata-only inspect
+        ParsedModel meta;
+        std::string err;
+        ASSERT_TRUE(inspect_model_metadata_memory(buf.data(), buf.size(), meta, &err)) << err;
+        ASSERT_EQ(meta.weight_shapes.count("proj.weight"), 1u);
+        EXPECT_EQ(meta.weight_shapes.at("proj.weight").dims, (std::vector<int64_t>{64, 4}));
+        EXPECT_EQ(meta.weight_shapes.at("proj.weight").dtype, bits == 4 ? llmoo::DType::Q4_0 : llmoo::DType::Q8_0);
+
+        // 2. Full load + decode_tensor_f32 parity
+        ParsedModel full;
+        ASSERT_TRUE(load_model_memory(buf.data(), buf.size(), 64, full, &err)) << err;
+        ASSERT_EQ(full.tensors.size(), 1u);
+        EXPECT_TRUE(full.tensors[0].mlx_affine.enabled);
+        EXPECT_EQ(full.tensors[0].mlx_affine.bits, bits);
+        EXPECT_EQ(full.tensors[0].mlx_affine.group_size, gs);
+        std::vector<float> f32;
+        ASSERT_TRUE(decode_tensor_f32(full.tensors[0], f32, &err)) << err;
+        ASSERT_EQ(f32.size(), static_cast<size_t>(4 * 64));
+        const uint32_t qmax = (bits == 4) ? 15u : 255u;
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 64; ++c) {
+                const float ref = 0.25f * static_cast<float>((r * 3 + c) % (qmax + 1u)) - 1.0f;
+                EXPECT_NEAR(f32[static_cast<size_t>(r * 64 + c)], ref, 1e-5f);
+            }
+        }
+    }
+}
+
+TEST(ModelIoFormatsTest, GgufExtraQuantsQ5KQ51Q2KQ3KQ8KDecodeToF16) {
+    using namespace llmoo::io;
+
+    // Build a GGUF v3 file in memory containing raw GGML types:
+    // Q5_1 (7, 24B/32), Q2_K (10, 84B/256), Q3_K (11, 110B/256), Q5_K (13, 176B/256), Q8_K (15, 292B/256)
+    std::vector<uint8_t> gguf;
+    auto push_bytes = [&](const void* p, size_t n) {
+        const auto* b = reinterpret_cast<const uint8_t*>(p);
+        gguf.insert(gguf.end(), b, b + n);
+    };
+    auto push_u32 = [&](uint32_t v) { push_bytes(&v, 4); };
+    auto push_u64 = [&](uint64_t v) { push_bytes(&v, 8); };
+    auto push_str = [&](const std::string& s) { push_u64(s.size()); push_bytes(s.data(), s.size()); };
+
+    // Construct payloads with exact known reference values
+    // 1. Q5_1 (32 elems, 24 bytes): d=0.5 (0x3800), m=-1.0 (0xBC00), qh=0xFFFF0000 (upper 16 have bit4=1), qs=0x32 (lo=2, hi=3)
+    //    -> elems[0..15] = 2 * 0.5 - 1.0 = 0.0; elems[16..31] = (3 + 16) * 0.5 - 1.0 = 8.5
+    std::vector<uint8_t> q51(24, 0);
+    {
+        uint16_t d = 0x3800u, m = 0xBC00u;
+        uint32_t qh = 0xFFFF0000u;
+        std::memcpy(q51.data() + 0, &d, 2);
+        std::memcpy(q51.data() + 2, &m, 2);
+        std::memcpy(q51.data() + 4, &qh, 4);
+        std::fill(q51.begin() + 8, q51.end(), static_cast<uint8_t>(0x32u));
+    }
+
+    // 2. Q5_K (256 elems, 176 bytes): d=0.25 (0x3400), dmin=0.5 (0x3800), sc=2, m=1 for all sub-blocks,
+    //    qh=0xFF (all high bits set => +16), qs=0x21 (lo=1 => q=17, hi=2 => q=18)
+    //    -> even 32-blocks: 0.25*2*17 - 0.5*1 = 8.0; odd 32-blocks: 0.25*2*18 - 0.5*1 = 8.5
+    std::vector<uint8_t> q5k(176, 0);
+    {
+        uint16_t d = 0x3400u, dmin = 0x3800u;
+        std::memcpy(q5k.data() + 0, &d, 2);
+        std::memcpy(q5k.data() + 2, &dmin, 2);
+        for (int j = 0; j < 4; ++j) {
+            q5k[4 + j]     = 2u;
+            q5k[4 + j + 4] = 1u;
+            q5k[4 + j + 8] = static_cast<uint8_t>(2u | (1u << 4));
+        }
+        std::fill(q5k.begin() + 16, q5k.begin() + 48, static_cast<uint8_t>(0xFFu));
+        std::fill(q5k.begin() + 48, q5k.end(), static_cast<uint8_t>(0x21u));
+    }
+
+    // 3. Q2_K (256 elems, 84 bytes): scales=0x12 (sc=2, m=1), qs=0x55 (all 2-bit quants=1), d=1.0 (0x3C00), dmin=0.5 (0x3800)
+    //    -> all 256 elems = 1.0*2*1 - 0.5*1 = 1.5
+    std::vector<uint8_t> q2k(84, 0);
+    {
+        std::fill(q2k.begin(), q2k.begin() + 16, static_cast<uint8_t>(0x12u));
+        std::fill(q2k.begin() + 16, q2k.begin() + 80, static_cast<uint8_t>(0x55u));
+        uint16_t d = 0x3C00u, dmin = 0x3800u;
+        std::memcpy(q2k.data() + 80, &d, 2);
+        std::memcpy(q2k.data() + 82, &dmin, 2);
+    }
+
+    // 4. Q3_K (256 elems, 110 bytes): hmask=0xFF (no -4), qs=0xAA (all 2-bit quants=2), scales=all 34 (34-32=+2), d=0.5 (0x3800)
+    //    -> all 256 elems = 0.5 * 2 * 2 = 2.0
+    std::vector<uint8_t> q3k(110, 0);
+    {
+        std::fill(q3k.begin(), q3k.begin() + 32, static_cast<uint8_t>(0xFFu));
+        std::fill(q3k.begin() + 32, q3k.begin() + 96, static_cast<uint8_t>(0xAAu));
+        // Pack 16 values of 34 (0x22 = low nibble 2, high 2 bits = 2) into 12 bytes
+        for (int i = 0; i < 8; ++i) q3k[96 + i] = 0x22u;
+        for (int i = 0; i < 4; ++i) q3k[104 + i] = 0xAAu; // 0b10_10_10_10 -> high 2 bits = 2 for all 4 groups
+        uint16_t d = 0x3800u;
+        std::memcpy(q3k.data() + 108, &d, 2);
+    }
+
+    // 5. Q8_K (256 elems, 292 bytes): f32 d=0.25, qs[i]=4 -> all 256 elems = 1.0
+    std::vector<uint8_t> q8k(292, 0);
+    {
+        float d = 0.25f;
+        std::memcpy(q8k.data(), &d, 4);
+        std::fill(q8k.begin() + 4, q8k.begin() + 260, static_cast<uint8_t>(4));
+    }
+
+    struct EntrySpec { const char* name; uint64_t nel; uint32_t raw_type; const std::vector<uint8_t>* payload; };
+    const EntrySpec specs[] = {
+        {"t_q5_1", 32,  7,  &q51},
+        {"t_q5_k", 256, 13, &q5k},
+        {"t_q2_k", 256, 10, &q2k},
+        {"t_q3_k", 256, 11, &q3k},
+        {"t_q8_k", 256, 15, &q8k},
+    };
+
+    push_bytes("GGUF", 4);
+    push_u32(3); // version
+    push_u64(5); // n_tensors
+    push_u64(1); // n_kv
+    push_str("general.architecture");
+    push_u32(8); // STRING
+    push_str("llama");
+
+    uint64_t cur_off = 0;
+    for (const auto& s : specs) {
+        push_str(s.name);
+        push_u32(1); // 1D
+        push_u64(s.nel);
+        push_u32(s.raw_type);
+        push_u64(cur_off);
+        cur_off = ((cur_off + s.payload->size() + 31u) / 32u) * 32u;
+    }
+    while ((gguf.size() % 32u) != 0u) gguf.push_back(0);
+    for (const auto& s : specs) {
+        push_bytes(s.payload->data(), s.payload->size());
+        while ((gguf.size() % 32u) != 0u) gguf.push_back(0);
+    }
+
+    // 1. Metadata-only inspect MUST report DType::F16 (never UNKNOWN!) and exact raw GGUF byte counts
+    ParsedModel meta;
+    std::string err;
+    ASSERT_TRUE(inspect_model_metadata_memory(gguf.data(), gguf.size(), meta, &err)) << err;
+    for (const auto& s : specs) {
+        ASSERT_EQ(meta.weight_shapes.count(s.name), 1u);
+        EXPECT_EQ(meta.weight_shapes.at(s.name).dtype, llmoo::DType::F16);
+        EXPECT_EQ(meta.weight_shapes.at(s.name).storage_bytes, s.payload->size());
+    }
+
+    // 2. Full load dequantizes all 5 cleanly to compact DType::F16 with exact numerical values
+    ParsedModel full;
+    ASSERT_TRUE(load_model_memory(gguf.data(), gguf.size(), 64, full, &err)) << err;
+    ASSERT_EQ(full.tensors.size(), 5u);
+    auto check_t = [&](size_t idx, float exp0, float exp1) {
+        EXPECT_EQ(full.tensors[idx].dtype, llmoo::DType::F16);
+        std::vector<float> v;
+        ASSERT_TRUE(decode_tensor_f32(full.tensors[idx], v, &err)) << err;
+        EXPECT_NEAR(v.front(), exp0, 1e-2f) << full.tensors[idx].name;
+        EXPECT_NEAR(v.back(),  exp1, 1e-2f) << full.tensors[idx].name;
+    };
+    check_t(0, 0.0f, 8.5f); // Q5_1
+    check_t(1, 8.0f, 8.5f); // Q5_K
+    check_t(2, 1.5f, 1.5f); // Q2_K
+    check_t(3, 2.0f, 2.0f); // Q3_K
+    check_t(4, 1.0f, 1.0f); // Q8_K
+}
+
+TEST(ModelIoFormatsTest, StandaloneHfWhisperAndDitSafetensorsNormalization) {
+    using namespace llmoo::io;
+
+    auto build_st_from_f32 = [](const std::vector<std::tuple<std::string, std::vector<int64_t>, std::vector<float>>>& items) {
+        nlohmann::json hdr = nlohmann::json::object();
+        size_t off = 0;
+        for (const auto& [name, shape, data] : items) {
+            const size_t nb = data.size() * sizeof(float);
+            hdr[name] = {{"dtype", "F32"}, {"shape", shape}, {"data_offsets", {off, off + nb}}};
+            off += nb;
+        }
+        const std::string hs = hdr.dump();
+        std::vector<uint8_t> buf(8 + hs.size() + off, 0);
+        const uint64_t hl = hs.size();
+        std::memcpy(buf.data(), &hl, 8);
+        std::memcpy(buf.data() + 8, hs.data(), hs.size());
+        size_t pos = 8 + hs.size();
+        for (const auto& [_, __, data] : items) {
+            std::memcpy(buf.data() + pos, data.data(), data.size() * sizeof(float));
+            pos += data.size() * sizeof(float);
+        }
+        return buf;
+    };
+
+    // 1. Standalone HF OpenAI Whisper Safetensors (no config.json, no k_proj.bias, tied embed_tokens -> proj_out)
+    {
+        const int D = 64, MELS = 80, FF = 256, V = 128;
+        std::vector<float> conv1_w(static_cast<size_t>(D * MELS * 3));
+        for (int co = 0; co < D; ++co) {
+            for (int ic = 0; ic < MELS; ++ic) {
+                for (int k = 0; k < 3; ++k) {
+                    conv1_w[static_cast<size_t>((co * MELS + ic) * 3 + k)] = static_cast<float>(co * 1000 + ic * 10 + k);
+                }
+            }
+        }
+        std::vector<float> q_b(D, 1.0f), v_b(D, 3.0f);
+        auto buf = build_st_from_f32({
+            {"model.encoder.conv1.weight", {D, MELS, 3}, conv1_w},
+            {"model.encoder.conv1.bias",   {D},          std::vector<float>(D, 0.0f)},
+            {"model.encoder.conv2.weight", {D, D, 3},    std::vector<float>(static_cast<size_t>(D * D * 3), 0.1f)},
+            {"model.encoder.conv2.bias",   {D},          std::vector<float>(D, 0.0f)},
+            {"model.encoder.layer_norm.weight", {D},     std::vector<float>(D, 1.0f)},
+            {"model.encoder.layer_norm.bias",   {D},     std::vector<float>(D, 0.0f)},
+            {"model.encoder.layers.0.self_attn.q_proj.weight", {D, D}, std::vector<float>(D * D, 1.0f)},
+            {"model.encoder.layers.0.self_attn.k_proj.weight", {D, D}, std::vector<float>(D * D, 2.0f)},
+            {"model.encoder.layers.0.self_attn.v_proj.weight", {D, D}, std::vector<float>(D * D, 3.0f)},
+            {"model.encoder.layers.0.self_attn.q_proj.bias",   {D},    q_b},
+            {"model.encoder.layers.0.self_attn.v_proj.bias",   {D},    v_b},
+            {"model.encoder.layers.0.self_attn.out_proj.weight", {D, D}, std::vector<float>(D * D, 0.5f)},
+            {"model.encoder.layers.0.self_attn_layer_norm.weight", {D}, std::vector<float>(D, 1.0f)},
+            {"model.encoder.layers.0.final_layer_norm.weight", {D}, std::vector<float>(D, 1.0f)},
+            {"model.encoder.layers.0.fc1.weight", {FF, D}, std::vector<float>(FF * D, 0.2f)},
+            {"model.encoder.layers.0.fc2.weight", {D, FF}, std::vector<float>(D * FF, 0.2f)},
+            {"model.decoder.layers.0.encoder_attn.q_proj.weight", {D, D}, std::vector<float>(D * D, 0.1f)},
+            {"model.decoder.layer_norm.weight", {D}, std::vector<float>(D, 1.0f)},
+            {"model.decoder.embed_tokens.weight", {V, D}, std::vector<float>(V * D, 0.4f)},
+        });
+
+        ParsedModel parsed;
+        std::string err;
+        ASSERT_TRUE(load_model_memory(buf.data(), buf.size(), 64, parsed, &err)) << err;
+        EXPECT_EQ(parsed.cfg.arch, "whisper");
+        EXPECT_EQ(parsed.cfg.get_int("n_embd"),  D);
+        EXPECT_EQ(parsed.cfg.get_int("n_mels"),  MELS);
+        EXPECT_EQ(parsed.cfg.get_int("n_layer"), 1);
+        EXPECT_EQ(parsed.cfg.get_int("n_head"),  1);
+        EXPECT_EQ(parsed.cfg.get_int("head_dim"), 64);
+        EXPECT_EQ(parsed.cfg.get_int("n_ff"),    FF);
+        EXPECT_EQ(parsed.cfg.get_int("n_vocab"), V);
+
+        ASSERT_EQ(parsed.weight_shapes.count("encoder.conv1.weight"), 1u);
+        EXPECT_EQ(parsed.weight_shapes.at("encoder.conv1.weight").dims, (std::vector<int64_t>{MELS, 3, D}));
+        ASSERT_EQ(parsed.weight_shapes.count("encoder.blocks.0.attn.qkv.weight"), 1u);
+        EXPECT_EQ(parsed.weight_shapes.at("encoder.blocks.0.attn.qkv.weight").dims, (std::vector<int64_t>{D, 3 * D}));
+        ASSERT_EQ(parsed.weight_shapes.count("encoder.blocks.0.attn.qkv.bias"), 1u);
+        EXPECT_EQ(parsed.weight_shapes.at("encoder.blocks.0.attn.qkv.bias").dims, (std::vector<int64_t>{3 * D}));
+        ASSERT_EQ(parsed.weight_shapes.count("encoder.blocks.0.attn.out.weight"), 1u);
+        ASSERT_EQ(parsed.weight_shapes.count("encoder.blocks.0.mlp.0.weight"), 1u);
+        ASSERT_EQ(parsed.weight_shapes.count("decoder.blocks.0.cross_attn.q.weight"), 1u);
+        ASSERT_EQ(parsed.weight_shapes.count("decoder.proj_out.weight"), 1u);
+        EXPECT_EQ(parsed.weight_shapes.at("decoder.proj_out.weight").dims, (std::vector<int64_t>{D, V}));
+
+        // Verify Conv1d transpose & zero-filled K bias
+        for (const auto& t : parsed.tensors) {
+            if (t.name == "encoder.conv1.weight") {
+                std::vector<float> f;
+                ASSERT_TRUE(decode_tensor_f32(t, f));
+                // llmoo layout [co, k, ic] -> co=2, k=1, ic=5
+                EXPECT_FLOAT_EQ(f[static_cast<size_t>((2 * 3 + 1) * MELS + 5)], 2051.0f);
+            }
+            if (t.name == "encoder.blocks.0.attn.qkv.bias") {
+                std::vector<float> f;
+                ASSERT_TRUE(decode_tensor_f32(t, f));
+                EXPECT_FLOAT_EQ(f[0], 1.0f);
+                EXPECT_FLOAT_EQ(f[D], 0.0f);
+                EXPECT_FLOAT_EQ(f[2 * D], 3.0f);
+            }
+        }
+    }
+
+    // 2. Standalone HF DiT / Sana Safetensors (no config.json, 4D patch_embed.proj, separate attn1.to_{q,k,v})
+    {
+        const int D = 64, CIN = 4, KH = 2, KW = 2, FF = 128, PD = 16;
+        auto buf = build_st_from_f32({
+            {"patch_embed.proj.weight", {D, CIN, KH, KW}, std::vector<float>(D * CIN * KH * KW, 0.1f)},
+            {"patch_embed.proj.bias",   {D},              std::vector<float>(D, 0.0f)},
+            {"transformer_blocks.0.norm1.weight",         {D},     std::vector<float>(D, 1.0f)},
+            {"transformer_blocks.0.attn1.to_q.weight",    {D, D},  std::vector<float>(D * D, 1.0f)},
+            {"transformer_blocks.0.attn1.to_k.weight",    {D, D},  std::vector<float>(D * D, 2.0f)},
+            {"transformer_blocks.0.attn1.to_v.weight",    {D, D},  std::vector<float>(D * D, 3.0f)},
+            {"transformer_blocks.0.attn1.to_out.0.weight",{D, D},  std::vector<float>(D * D, 0.5f)},
+            {"transformer_blocks.0.norm2.weight",         {D},     std::vector<float>(D, 1.0f)},
+            {"transformer_blocks.0.ff.net.0.proj.weight", {FF, D}, std::vector<float>(FF * D, 0.2f)},
+            {"transformer_blocks.0.ff.net.2.weight",      {D, FF}, std::vector<float>(D * FF, 0.2f)},
+            {"norm_out.weight", {D},     std::vector<float>(D, 1.0f)},
+            {"proj_out.weight", {PD, D}, std::vector<float>(PD * D, 0.3f)},
+        });
+
+        ParsedModel parsed;
+        std::string err;
+        ASSERT_TRUE(load_model_memory(buf.data(), buf.size(), 64, parsed, &err)) << err;
+        EXPECT_EQ(parsed.cfg.arch, "image_gen");
+        EXPECT_EQ(parsed.cfg.get_int("n_embd"),    D);
+        EXPECT_EQ(parsed.cfg.get_int("input_dim"), CIN * KH * KW);
+        EXPECT_EQ(parsed.cfg.get_int("n_layer"),   1);
+        EXPECT_EQ(parsed.cfg.get_int("n_head"),    1);
+        EXPECT_EQ(parsed.cfg.get_int("head_dim"),  64);
+        EXPECT_EQ(parsed.cfg.get_int("n_ff"),      FF);
+        EXPECT_EQ(parsed.cfg.get_int("patch_dim"), PD);
+
+        ASSERT_EQ(parsed.weight_shapes.count("patch_embed.weight"), 1u);
+        EXPECT_EQ(parsed.weight_shapes.at("patch_embed.weight").dims, (std::vector<int64_t>{CIN * KH * KW, D}));
+        ASSERT_EQ(parsed.weight_shapes.count("dit.blk.0.attn.qkv.weight"), 1u);
+        EXPECT_EQ(parsed.weight_shapes.at("dit.blk.0.attn.qkv.weight").dims, (std::vector<int64_t>{D, 3 * D}));
+        ASSERT_EQ(parsed.weight_shapes.count("dit.blk.0.attn.out.weight"), 1u);
+        ASSERT_EQ(parsed.weight_shapes.count("dit.blk.0.mlp.fc1.weight"), 1u);
+        ASSERT_EQ(parsed.weight_shapes.count("dit.blk.0.mlp.fc2.weight"), 1u);
+        ASSERT_EQ(parsed.weight_shapes.count("final_ln.weight"), 1u);
+        ASSERT_EQ(parsed.weight_shapes.count("unpatch.weight"), 1u);
+    }
+}

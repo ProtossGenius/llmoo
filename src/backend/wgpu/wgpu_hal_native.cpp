@@ -84,9 +84,11 @@ enum class CmdKind : uint8_t {
 struct PendingCmd {
     CmdKind kind = CmdKind::Dispatch;
 
-    // Dispatch
+    // Dispatch (inline storage for <= 8 bindings eliminates per-dispatch heap allocations)
     uint32_t                   pipeline_id = 0;
-    std::vector<BufferBinding> bindings;
+    BufferBinding              inline_bindings[8]{};
+    uint8_t                    n_inline_bindings = 0;
+    std::vector<BufferBinding> extra_bindings;
     size_t                     u_off       = 0;
     size_t                     u_size      = 0;
     uint32_t                   gx          = 1;
@@ -101,9 +103,61 @@ struct PendingCmd {
     size_t   nbytes   = 0;
 };
 
+struct BindGroupKey {
+    uint32_t pipeline_id = 0;
+    uint32_t u_off       = 0;
+    uint32_t u_size      = 0;
+    uint8_t  n_bindings  = 0;
+    struct Slot {
+        uint32_t buf_id = 0;
+        uint64_t offset = 0;
+        uint64_t size   = 0;
+        bool operator==(const Slot& o) const noexcept {
+            return buf_id == o.buf_id && offset == o.offset && size == o.size;
+        }
+    };
+    Slot slots[8]{};
+
+    bool operator==(const BindGroupKey& o) const noexcept {
+        if (pipeline_id != o.pipeline_id || u_off != o.u_off ||
+            u_size != o.u_size || n_bindings != o.n_bindings) {
+            return false;
+        }
+        for (uint8_t i = 0; i < n_bindings; ++i) {
+            if (!(slots[i] == o.slots[i])) return false;
+        }
+        return true;
+    }
+};
+
+struct BindGroupKeyHash {
+    size_t operator()(const BindGroupKey& k) const noexcept {
+        uint64_t h = 14695981039346656037ULL;
+        auto mix = [&](uint64_t v) noexcept {
+            h ^= v;
+            h *= 1099511628211ULL;
+        };
+        mix((static_cast<uint64_t>(k.pipeline_id) << 32) | k.u_off);
+        mix((static_cast<uint64_t>(k.u_size) << 8) | k.n_bindings);
+        for (uint8_t i = 0; i < k.n_bindings; ++i) {
+            mix(k.slots[i].buf_id);
+            mix(k.slots[i].offset ^ (k.slots[i].size << 1));
+        }
+        return static_cast<size_t>(h);
+    }
+};
+
+struct TrailingReadback {
+    WGPUBuffer src    = nullptr;
+    size_t     offset = 0;
+    size_t     nbytes = 0;
+};
+
 } // namespace
 
 struct WgpuHal::Impl {
+    static constexpr size_t kMaxBgCacheEntries = 16384;
+
     WGPUInstance instance = nullptr;
     WGPUAdapter  adapter  = nullptr;
     WGPUDevice   device   = nullptr;
@@ -119,6 +173,9 @@ struct WgpuHal::Impl {
     std::unordered_map<uint32_t, NativeBuffer>   buffers;
     std::unordered_map<uint32_t, NativePipeline> pipelines;
     std::unordered_map<std::string, uint32_t>    pipeline_cache;
+
+    // Zero-overhead WGPUBindGroup cache keyed by (pipeline, uniform slice, storage buffer slices)
+    std::unordered_map<BindGroupKey, WGPUBindGroup, BindGroupKeyHash> bg_cache;
 
     BufferHandle dummy_buf{};
 
@@ -138,9 +195,36 @@ struct WgpuHal::Impl {
         cleanup();
     }
 
+    void clear_bg_cache() {
+        for (auto& [_, bg] : bg_cache) {
+            if (bg) wgpuBindGroupRelease(bg);
+        }
+        bg_cache.clear();
+    }
+
+    void invalidate_bg_cache_for_buffer(uint32_t buf_id) {
+        if (bg_cache.empty()) return;
+        for (auto it = bg_cache.begin(); it != bg_cache.end(); ) {
+            bool uses = false;
+            for (uint8_t i = 0; i < it->first.n_bindings; ++i) {
+                if (it->first.slots[i].buf_id == buf_id) {
+                    uses = true;
+                    break;
+                }
+            }
+            if (uses) {
+                if (it->second) wgpuBindGroupRelease(it->second);
+                it = bg_cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     void cleanup() {
         pending_cmds.clear();
         uniform_slab.clear();
+        clear_bg_cache();
 
         if (staging_buf) {
             wgpuBufferDestroy(staging_buf);
@@ -185,6 +269,8 @@ struct WgpuHal::Impl {
         if (uniform_arena_size > 0) {
             alloc_sz = std::max(alloc_sz, uniform_arena_size * 2);
         }
+        // Invalidate cached bind groups referencing the old uniform_arena handle
+        clear_bg_cache();
         if (uniform_arena) {
             wgpuBufferDestroy(uniform_arena);
             wgpuBufferRelease(uniform_arena);
@@ -224,9 +310,9 @@ struct WgpuHal::Impl {
         return true;
     }
 
-    bool flush_pending(bool wait) {
+    bool flush_pending(bool wait, const TrailingReadback* readback = nullptr) {
         if (!ready) return false;
-        if (pending_cmds.empty()) {
+        if (pending_cmds.empty() && !readback) {
             if (wait) {
                 wgpuDevicePoll(device, WGPU_TRUE, nullptr);
             }
@@ -247,7 +333,6 @@ struct WgpuHal::Impl {
 
         WGPUComputePassEncoder pass = nullptr;
         std::vector<WGPUBindGroup> temp_bgs;
-        temp_bgs.reserve(pending_cmds.size());
 
         auto end_pass = [&]() {
             if (pass) {
@@ -278,42 +363,100 @@ struct WgpuHal::Impl {
                 if (pit == pipelines.end()) continue;
                 const NativePipeline& np = pit->second;
 
-                std::vector<WGPUBindGroupEntry> entries;
-                entries.reserve(1 + cmd.bindings.size());
+                WGPUBindGroup bg = nullptr;
+                if (cmd.extra_bindings.empty()) {
+                    // Fast zero-allocation cached path (<= 8 storage bindings)
+                    BindGroupKey key;
+                    key.pipeline_id = cmd.pipeline_id;
+                    key.u_off       = static_cast<uint32_t>(cmd.u_off);
+                    key.u_size      = static_cast<uint32_t>(cmd.u_size);
+                    key.n_bindings  = cmd.n_inline_bindings;
 
-                if (cmd.u_size > 0) {
-                    WGPUBindGroupEntry ue = WGPU_BIND_GROUP_ENTRY_INIT;
-                    ue.binding = 0;
-                    ue.buffer  = uniform_arena;
-                    ue.offset  = cmd.u_off;
-                    ue.size    = cmd.u_size;
-                    entries.push_back(ue);
-                }
+                    bool valid_bindings = true;
+                    WGPUBindGroupEntry stack_entries[9];
+                    size_t entry_count = 0;
 
-                bool valid_bindings = true;
-                for (size_t i = 0; i < cmd.bindings.size(); ++i) {
-                    const auto& bb = cmd.bindings[i];
-                    auto bit = buffers.find(bb.buf.id);
-                    if (bit == buffers.end()) {
-                        valid_bindings = false;
-                        break;
+                    for (uint8_t i = 0; i < cmd.n_inline_bindings; ++i) {
+                        const auto& bb = cmd.inline_bindings[i];
+                        key.slots[i] = BindGroupKey::Slot{bb.buf.id, bb.offset, bb.size};
                     }
-                    WGPUBindGroupEntry se = WGPU_BIND_GROUP_ENTRY_INIT;
-                    se.binding = static_cast<uint32_t>(i + 1);
-                    se.buffer  = bit->second.handle;
-                    se.offset  = bb.offset;
-                    se.size    = (bb.size > 0) ? bb.size : (bit->second.size - bb.offset);
-                    entries.push_back(se);
-                }
-                if (!valid_bindings) continue;
 
-                WGPUBindGroupDescriptor bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-                bg_desc.layout     = np.layout0;
-                bg_desc.entryCount = entries.size();
-                bg_desc.entries    = entries.data();
-                WGPUBindGroup bg   = wgpuDeviceCreateBindGroup(device, &bg_desc);
-                if (!bg) continue;
-                temp_bgs.push_back(bg);
+                    auto cit = bg_cache.find(key);
+                    if (cit != bg_cache.end()) {
+                        bg = cit->second;
+                    } else {
+                        if (cmd.u_size > 0) {
+                            WGPUBindGroupEntry ue = WGPU_BIND_GROUP_ENTRY_INIT;
+                            ue.binding = 0;
+                            ue.buffer  = uniform_arena;
+                            ue.offset  = cmd.u_off;
+                            ue.size    = cmd.u_size;
+                            stack_entries[entry_count++] = ue;
+                        }
+                        for (uint8_t i = 0; i < cmd.n_inline_bindings; ++i) {
+                            const auto& bb = cmd.inline_bindings[i];
+                            auto bit = buffers.find(bb.buf.id);
+                            if (bit == buffers.end()) {
+                                valid_bindings = false;
+                                break;
+                            }
+                            WGPUBindGroupEntry se = WGPU_BIND_GROUP_ENTRY_INIT;
+                            se.binding = static_cast<uint32_t>(i + 1);
+                            se.buffer  = bit->second.handle;
+                            se.offset  = bb.offset;
+                            se.size    = (bb.size > 0) ? bb.size : (bit->second.size - bb.offset);
+                            stack_entries[entry_count++] = se;
+                        }
+                        if (!valid_bindings) continue;
+
+                        WGPUBindGroupDescriptor bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+                        bg_desc.layout     = np.layout0;
+                        bg_desc.entryCount = entry_count;
+                        bg_desc.entries    = stack_entries;
+                        bg = wgpuDeviceCreateBindGroup(device, &bg_desc);
+                        if (!bg) continue;
+                        if (bg_cache.size() >= kMaxBgCacheEntries) {
+                            // Bound memory footprint on workloads with rapidly varying offsets
+                            temp_bgs.push_back(bg);
+                        } else {
+                            bg_cache.emplace(key, bg);
+                        }
+                    }
+                } else {
+                    std::vector<WGPUBindGroupEntry> entries;
+                    entries.reserve(1 + cmd.extra_bindings.size());
+                    if (cmd.u_size > 0) {
+                        WGPUBindGroupEntry ue = WGPU_BIND_GROUP_ENTRY_INIT;
+                        ue.binding = 0;
+                        ue.buffer  = uniform_arena;
+                        ue.offset  = cmd.u_off;
+                        ue.size    = cmd.u_size;
+                        entries.push_back(ue);
+                    }
+                    bool valid_bindings = true;
+                    for (size_t i = 0; i < cmd.extra_bindings.size(); ++i) {
+                        const auto& bb = cmd.extra_bindings[i];
+                        auto bit = buffers.find(bb.buf.id);
+                        if (bit == buffers.end()) {
+                            valid_bindings = false;
+                            break;
+                        }
+                        WGPUBindGroupEntry se = WGPU_BIND_GROUP_ENTRY_INIT;
+                        se.binding = static_cast<uint32_t>(i + 1);
+                        se.buffer  = bit->second.handle;
+                        se.offset  = bb.offset;
+                        se.size    = (bb.size > 0) ? bb.size : (bit->second.size - bb.offset);
+                        entries.push_back(se);
+                    }
+                    if (!valid_bindings) continue;
+                    WGPUBindGroupDescriptor bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+                    bg_desc.layout     = np.layout0;
+                    bg_desc.entryCount = entries.size();
+                    bg_desc.entries    = entries.data();
+                    bg = wgpuDeviceCreateBindGroup(device, &bg_desc);
+                    if (!bg) continue;
+                    temp_bgs.push_back(bg);
+                }
 
                 if (!pass) {
                     WGPUComputePassDescriptor cp_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
@@ -326,6 +469,12 @@ struct WgpuHal::Impl {
         }
 
         end_pass();
+
+        // Fuse trailing readback copy into the SAME command buffer (eliminates extra wgpuQueueSubmit per token!)
+        if (readback && readback->src && readback->nbytes > 0) {
+            wgpuCommandEncoderCopyBufferToBuffer(
+                encoder, readback->src, readback->offset, staging_buf, 0, readback->nbytes);
+        }
 
         WGPUCommandBufferDescriptor cb_desc = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
         WGPUCommandBuffer cmd_buf = wgpuCommandEncoderFinish(encoder, &cb_desc);
@@ -533,6 +682,7 @@ void WgpuHal::destroy_buffer(BufferHandle& buf) {
     if (!impl_->pending_cmds.empty()) {
         impl_->flush_pending(false);
     }
+    impl_->invalidate_bg_cache_for_buffer(buf.id);
     auto it = impl_->buffers.find(buf.id);
     if (it != impl_->buffers.end()) {
         if (it->second.handle) {
@@ -573,8 +723,6 @@ bool WgpuHal::read_buffer(BufferHandle buf, void* dst, size_t size, size_t src_o
     if (!impl_->ready || !buf.valid() || (!dst && size > 0)) return false;
     if (size == 0) return true;
 
-    if (!impl_->flush_pending(false)) return false;
-
     auto it = impl_->buffers.find(buf.id);
     if (it == impl_->buffers.end()) return false;
 
@@ -582,20 +730,9 @@ bool WgpuHal::read_buffer(BufferHandle buf, void* dst, size_t size, size_t src_o
     if (src_offset + copy_sz > it->second.size) return false;
     if (!impl_->ensure_staging(copy_sz)) return false;
 
-    WGPUCommandEncoderDescriptor enc_desc = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
-    WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(impl_->device, &enc_desc);
-    if (!encoder) return false;
-
-    wgpuCommandEncoderCopyBufferToBuffer(encoder, it->second.handle, src_offset,
-                                         impl_->staging_buf, 0, copy_sz);
-
-    WGPUCommandBufferDescriptor cb_desc = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
-    WGPUCommandBuffer cmd_buf = wgpuCommandEncoderFinish(encoder, &cb_desc);
-    wgpuCommandEncoderRelease(encoder);
-    if (!cmd_buf) return false;
-
-    wgpuQueueSubmit(impl_->queue, 1, &cmd_buf);
-    wgpuCommandBufferRelease(cmd_buf);
+    // Fuse pending compute dispatches + trailing copy-to-staging into a SINGLE GPU command buffer!
+    TrailingReadback rb{it->second.handle, src_offset, copy_sz};
+    if (!impl_->flush_pending(false, &rb)) return false;
 
     struct MapState {
         bool ok   = false;
@@ -726,7 +863,14 @@ void WgpuHal::dispatch(PipelineHandle                    pipeline,
     PendingCmd cmd;
     cmd.kind        = CmdKind::Dispatch;
     cmd.pipeline_id = pipeline.id;
-    cmd.bindings    = storage_bindings;
+    if (storage_bindings.size() <= 8u) {
+        cmd.n_inline_bindings = static_cast<uint8_t>(storage_bindings.size());
+        for (size_t i = 0; i < storage_bindings.size(); ++i) {
+            cmd.inline_bindings[i] = storage_bindings[i];
+        }
+    } else {
+        cmd.extra_bindings = storage_bindings;
+    }
     cmd.u_off       = u_off;
     cmd.u_size      = u_size;
     cmd.gx          = gx;
