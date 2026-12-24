@@ -574,7 +574,9 @@ TEST(MlxAllModelsTest, QuantizedGgufLosslessParityAndRooflineBytes) {
             static_cast<size_t>(D + NL * (2 * D + QDIM + 2 * KVDIM)) * 4u; // 1D F32 norms + biases
         EXPECT_LT(rf_mlx.active_weight_bytes_per_tok, f16_bytes)
             << tc.name << " active_bytes=" << rf_mlx.active_weight_bytes_per_tok << " vs f16=" << f16_bytes;
-        EXPECT_LT(rf_mlx.active_weight_bytes_per_tok, rf_cpu.active_weight_bytes_per_tok);
+        EXPECT_LE(rf_mlx.active_weight_bytes_per_tok, rf_cpu.active_weight_bytes_per_tok);
+        EXPECT_EQ(rf_cpu.active_weight_bytes_per_tok, expected_quant_bytes)
+            << tc.name << " CPU direct quantized GEMV expected exact compressed bytes";
         EXPECT_EQ(rf_mlx.active_weight_bytes_per_tok, expected_quant_bytes)
             << tc.name << " expected exact compressed bytes";
 

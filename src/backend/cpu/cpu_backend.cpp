@@ -3,13 +3,819 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <random>
 #include <unordered_map>
 
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
+
 namespace llmoo {
 
-// 纯 CPU 参考后端（零第三方依赖，支持空模型初始化、前向推理与完整反向传播 AdamW/SGD 训练）
+namespace cpu_quant_detail {
+
+constexpr int8_t kValuesIq4Nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113,
+};
+
+inline uint16_t rd_u16_le(const uint8_t* p) noexcept {
+    uint16_t v = 0;
+    std::memcpy(&v, p, 2);
+    return v;
+}
+
+inline uint32_t rd_u32_le(const uint8_t* p) noexcept {
+    uint32_t v = 0;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
+inline float fp16_to_f32(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            float v = 0.0f;
+            std::memcpy(&v, &sign, 4);
+            return v;
+        }
+        const float v = std::ldexp(static_cast<float>(mant), -24);
+        return sign ? -v : v;
+    }
+    const uint32_t bits = (exp == 31u)
+                              ? (sign | 0x7F800000u | (mant << 13))
+                              : (sign | ((exp + 112u) << 23) | (mant << 13));
+    float v = 0.0f;
+    std::memcpy(&v, &bits, 4);
+    return v;
+}
+
+inline float bf16_to_f32(uint16_t b) noexcept {
+    const uint32_t bits = static_cast<uint32_t>(b) << 16;
+    float v = 0.0f;
+    std::memcpy(&v, &bits, 4);
+    return v;
+}
+
+inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) noexcept {
+    if (j < 4) {
+        d = q[j] & 63u;
+        m = q[j + 4] & 63u;
+    } else {
+        d = static_cast<uint8_t>((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
+        m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
+
+#ifdef __ARM_NEON
+inline float hsum_f32x4(float32x4_t v) noexcept {
+#if defined(__aarch64__)
+    return vaddvq_f32(v);
+#else
+    float32x2_t r = vadd_f32(vget_low_f32(v), vget_high_f32(v));
+    return vget_lane_f32(vpadd_f32(r, r), 0);
+#endif
+}
+
+inline float32x4_t dot_s8x16_f32(int8x16_t q, const float* x, float32x4_t acc) noexcept {
+    const int16x8_t q_lo = vmovl_s8(vget_low_s8(q));
+    const int16x8_t q_hi = vmovl_s8(vget_high_s8(q));
+    acc = vfmaq_f32(acc, vcvtq_f32_s32(vmovl_s16(vget_low_s16(q_lo))),  vld1q_f32(x + 0));
+    acc = vfmaq_f32(acc, vcvtq_f32_s32(vmovl_s16(vget_high_s16(q_lo))), vld1q_f32(x + 4));
+    acc = vfmaq_f32(acc, vcvtq_f32_s32(vmovl_s16(vget_low_s16(q_hi))),  vld1q_f32(x + 8));
+    acc = vfmaq_f32(acc, vcvtq_f32_s32(vmovl_s16(vget_high_s16(q_hi))), vld1q_f32(x + 12));
+    return acc;
+}
+
+inline float32x4_t dot_u8x16_f32(uint8x16_t q, const float* x, float32x4_t acc) noexcept {
+    const uint16x8_t q_lo = vmovl_u8(vget_low_u8(q));
+    const uint16x8_t q_hi = vmovl_u8(vget_high_u8(q));
+    acc = vfmaq_f32(acc, vcvtq_f32_u32(vmovl_u16(vget_low_u16(q_lo))),  vld1q_f32(x + 0));
+    acc = vfmaq_f32(acc, vcvtq_f32_u32(vmovl_u16(vget_high_u16(q_lo))), vld1q_f32(x + 4));
+    acc = vfmaq_f32(acc, vcvtq_f32_u32(vmovl_u16(vget_low_u16(q_hi))),  vld1q_f32(x + 8));
+    acc = vfmaq_f32(acc, vcvtq_f32_u32(vmovl_u16(vget_high_u16(q_hi))), vld1q_f32(x + 12));
+    return acc;
+}
+
+inline float sum16_f32(const float* x) noexcept {
+    const float32x4_t s = vaddq_f32(vaddq_f32(vld1q_f32(x + 0), vld1q_f32(x + 4)),
+                                    vaddq_f32(vld1q_f32(x + 8), vld1q_f32(x + 12)));
+    return hsum_f32x4(s);
+}
+#endif
+
+inline float dot_f32(const float* w, const float* x, int K) noexcept {
+#ifdef __ARM_NEON
+    float32x4_t a0 = vdupq_n_f32(0.0f);
+    float32x4_t a1 = vdupq_n_f32(0.0f);
+    float32x4_t a2 = vdupq_n_f32(0.0f);
+    float32x4_t a3 = vdupq_n_f32(0.0f);
+    int k = 0;
+    for (; k + 15 < K; k += 16) {
+        a0 = vfmaq_f32(a0, vld1q_f32(w + k +  0), vld1q_f32(x + k +  0));
+        a1 = vfmaq_f32(a1, vld1q_f32(w + k +  4), vld1q_f32(x + k +  4));
+        a2 = vfmaq_f32(a2, vld1q_f32(w + k +  8), vld1q_f32(x + k +  8));
+        a3 = vfmaq_f32(a3, vld1q_f32(w + k + 12), vld1q_f32(x + k + 12));
+    }
+    a0 = vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
+    for (; k + 3 < K; k += 4) {
+        a0 = vfmaq_f32(a0, vld1q_f32(w + k), vld1q_f32(x + k));
+    }
+    float sum = hsum_f32x4(a0);
+    for (; k < K; ++k) sum += w[k] * x[k];
+    return sum;
+#else
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    int k = 0;
+    for (; k + 3 < K; k += 4) {
+        a0 += w[k + 0] * x[k + 0];
+        a1 += w[k + 1] * x[k + 1];
+        a2 += w[k + 2] * x[k + 2];
+        a3 += w[k + 3] * x[k + 3];
+    }
+    float sum = (a0 + a1) + (a2 + a3);
+    for (; k < K; ++k) sum += w[k] * x[k];
+    return sum;
+#endif
+}
+
+inline float dot_q8_0(const uint8_t* row, const float* x, int K) noexcept {
+    const int nb = K / 32;
+    float sum = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* bp = row + static_cast<size_t>(b) * 34u;
+        const float    d  = fp16_to_f32(rd_u16_le(bp));
+        const int8_t*  qs = reinterpret_cast<const int8_t*>(bp + 2);
+        const float*   xb = x + static_cast<size_t>(b) * 32u;
+#ifdef __ARM_NEON
+        float32x4_t acc = dot_s8x16_f32(vld1q_s8(qs), xb, vdupq_n_f32(0.0f));
+        acc = dot_s8x16_f32(vld1q_s8(qs + 16), xb + 16, acc);
+        sum += d * hsum_f32x4(acc);
+#else
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (int i = 0; i < 32; i += 4) {
+            s0 += static_cast<float>(qs[i + 0]) * xb[i + 0];
+            s1 += static_cast<float>(qs[i + 1]) * xb[i + 1];
+            s2 += static_cast<float>(qs[i + 2]) * xb[i + 2];
+            s3 += static_cast<float>(qs[i + 3]) * xb[i + 3];
+        }
+        sum += d * ((s0 + s1) + (s2 + s3));
+#endif
+    }
+    return sum;
+}
+
+inline float dot_q4_0(const uint8_t* row, const float* x, int K) noexcept {
+    const int nb = K / 32;
+    float sum = 0.0f;
+#ifdef __ARM_NEON
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+    const int8x16_t  off8    = vdupq_n_s8(8);
+#endif
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* bp = row + static_cast<size_t>(b) * 18u;
+        const float    d  = fp16_to_f32(rd_u16_le(bp));
+        const uint8_t* qs = bp + 2;
+        const float*   xb = x + static_cast<size_t>(b) * 32u;
+#ifdef __ARM_NEON
+        const uint8x16_t raw = vld1q_u8(qs);
+        const int8x16_t  q0  = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, mask_lo)), off8);
+        const int8x16_t  q1  = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(raw, 4)), off8);
+        float32x4_t acc = dot_s8x16_f32(q0, xb, vdupq_n_f32(0.0f));
+        acc = dot_s8x16_f32(q1, xb + 16, acc);
+        sum += d * hsum_f32x4(acc);
+#else
+        float s0 = 0.0f, s1 = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            s0 += static_cast<float>(static_cast<int>(qs[j] & 0x0Fu) - 8) * xb[j];
+            s1 += static_cast<float>(static_cast<int>(qs[j] >> 4) - 8) * xb[j + 16];
+        }
+        sum += d * (s0 + s1);
+#endif
+    }
+    return sum;
+}
+
+inline float dot_q4_1(const uint8_t* row, const float* x, int K) noexcept {
+    const int nb = K / 32;
+    float sum = 0.0f;
+#ifdef __ARM_NEON
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+#endif
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* bp = row + static_cast<size_t>(b) * 20u;
+        const float    d  = fp16_to_f32(rd_u16_le(bp));
+        const float    m  = fp16_to_f32(rd_u16_le(bp + 2));
+        const uint8_t* qs = bp + 4;
+        const float*   xb = x + static_cast<size_t>(b) * 32u;
+#ifdef __ARM_NEON
+        const uint8x16_t raw = vld1q_u8(qs);
+        const uint8x16_t q0  = vandq_u8(raw, mask_lo);
+        const uint8x16_t q1  = vshrq_n_u8(raw, 4);
+        float32x4_t acc = dot_u8x16_f32(q0, xb, vdupq_n_f32(0.0f));
+        acc = dot_u8x16_f32(q1, xb + 16, acc);
+        const float xsum = sum16_f32(xb) + sum16_f32(xb + 16);
+        sum += d * hsum_f32x4(acc) + m * xsum;
+#else
+        float s0 = 0.0f, s1 = 0.0f, xs = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            s0 += static_cast<float>(qs[j] & 0x0Fu) * xb[j];
+            s1 += static_cast<float>(qs[j] >> 4) * xb[j + 16];
+            xs += xb[j] + xb[j + 16];
+        }
+        sum += d * (s0 + s1) + m * xs;
+#endif
+    }
+    return sum;
+}
+
+inline float dot_q5_0(const uint8_t* row, const float* x, int K) noexcept {
+    const int nb = K / 32;
+    float sum = 0.0f;
+#ifdef __ARM_NEON
+    static const uint8_t kBitMaskArr[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t bit_mask = vld1q_u8(kBitMaskArr);
+    const uint8x16_t mask_lo  = vdupq_n_u8(0x0Fu);
+    const uint8x16_t bit16    = vdupq_n_u8(16u);
+    const int8x16_t  off16    = vdupq_n_s8(16);
+#endif
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* bp = row + static_cast<size_t>(b) * 22u;
+        const float    d  = fp16_to_f32(rd_u16_le(bp));
+        const uint32_t qh = rd_u32_le(bp + 2);
+        const uint8_t* qs = bp + 6;
+        const float*   xb = x + static_cast<size_t>(b) * 32u;
+#ifdef __ARM_NEON
+        const uint8x16_t raw  = vld1q_u8(qs);
+        const uint8x16_t m_lo = vcombine_u8(vdup_n_u8(static_cast<uint8_t>(qh & 0xFFu)),
+                                            vdup_n_u8(static_cast<uint8_t>((qh >> 8) & 0xFFu)));
+        const uint8x16_t m_hi = vcombine_u8(vdup_n_u8(static_cast<uint8_t>((qh >> 16) & 0xFFu)),
+                                            vdup_n_u8(static_cast<uint8_t>((qh >> 24) & 0xFFu)));
+        const uint8x16_t h_lo = vandq_u8(vtstq_u8(m_lo, bit_mask), bit16);
+        const uint8x16_t h_hi = vandq_u8(vtstq_u8(m_hi, bit_mask), bit16);
+        const int8x16_t  q0   = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(raw, mask_lo), h_lo)), off16);
+        const int8x16_t  q1   = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(raw, 4), h_hi)), off16);
+        float32x4_t acc = dot_s8x16_f32(q0, xb, vdupq_n_f32(0.0f));
+        acc = dot_s8x16_f32(q1, xb + 16, acc);
+        sum += d * hsum_f32x4(acc);
+#else
+        float s0 = 0.0f, s1 = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const uint32_t xh0 = ((qh >> j) & 1u) << 4;
+            const uint32_t xh1 = ((qh >> (j + 16)) & 1u) << 4;
+            s0 += static_cast<float>(static_cast<int>((qs[j] & 0x0Fu) | xh0) - 16) * xb[j];
+            s1 += static_cast<float>(static_cast<int>((qs[j] >> 4) | xh1) - 16) * xb[j + 16];
+        }
+        sum += d * (s0 + s1);
+#endif
+    }
+    return sum;
+}
+
+inline float dot_q5_1(const uint8_t* row, const float* x, int K) noexcept {
+    const int nb = K / 32;
+    float sum = 0.0f;
+#ifdef __ARM_NEON
+    static const uint8_t kBitMaskArr[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t bit_mask = vld1q_u8(kBitMaskArr);
+    const uint8x16_t mask_lo  = vdupq_n_u8(0x0Fu);
+    const uint8x16_t bit16    = vdupq_n_u8(16u);
+#endif
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* bp = row + static_cast<size_t>(b) * 24u;
+        const float    d  = fp16_to_f32(rd_u16_le(bp));
+        const float    m  = fp16_to_f32(rd_u16_le(bp + 2));
+        const uint32_t qh = rd_u32_le(bp + 4);
+        const uint8_t* qs = bp + 8;
+        const float*   xb = x + static_cast<size_t>(b) * 32u;
+#ifdef __ARM_NEON
+        const uint8x16_t raw  = vld1q_u8(qs);
+        const uint8x16_t m_lo = vcombine_u8(vdup_n_u8(static_cast<uint8_t>(qh & 0xFFu)),
+                                            vdup_n_u8(static_cast<uint8_t>((qh >> 8) & 0xFFu)));
+        const uint8x16_t m_hi = vcombine_u8(vdup_n_u8(static_cast<uint8_t>((qh >> 16) & 0xFFu)),
+                                            vdup_n_u8(static_cast<uint8_t>((qh >> 24) & 0xFFu)));
+        const uint8x16_t h_lo = vandq_u8(vtstq_u8(m_lo, bit_mask), bit16);
+        const uint8x16_t h_hi = vandq_u8(vtstq_u8(m_hi, bit_mask), bit16);
+        const uint8x16_t q0   = vorrq_u8(vandq_u8(raw, mask_lo), h_lo);
+        const uint8x16_t q1   = vorrq_u8(vshrq_n_u8(raw, 4), h_hi);
+        float32x4_t acc = dot_u8x16_f32(q0, xb, vdupq_n_f32(0.0f));
+        acc = dot_u8x16_f32(q1, xb + 16, acc);
+        const float xsum = sum16_f32(xb) + sum16_f32(xb + 16);
+        sum += d * hsum_f32x4(acc) + m * xsum;
+#else
+        float s0 = 0.0f, s1 = 0.0f, xs = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const uint32_t xh0 = ((qh >> j) & 1u) << 4;
+            const uint32_t xh1 = ((qh >> (j + 16)) & 1u) << 4;
+            s0 += static_cast<float>((qs[j] & 0x0Fu) | xh0) * xb[j];
+            s1 += static_cast<float>((qs[j] >> 4) | xh1) * xb[j + 16];
+            xs += xb[j] + xb[j + 16];
+        }
+        sum += d * (s0 + s1) + m * xs;
+#endif
+    }
+    return sum;
+}
+
+inline float dot_q2_k(const uint8_t* row, const float* x, int K) noexcept {
+    const int nb = K / 256;
+    float sum = 0.0f;
+#ifdef __ARM_NEON
+    const uint8x16_t mask3 = vdupq_n_u8(3u);
+#endif
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* bp     = row + static_cast<size_t>(b) * 84u;
+        const uint8_t* scales = bp;
+        const uint8_t* qs     = bp + 16;
+        const float    d      = fp16_to_f32(rd_u16_le(bp + 80));
+        const float    dmin   = fp16_to_f32(rd_u16_le(bp + 82));
+        const float*   xb     = x + static_cast<size_t>(b) * 256u;
+        int is = 0;
+        for (int n_half = 0; n_half < 2; ++n_half) {
+            const uint8_t* q = qs + n_half * 32;
+#ifdef __ARM_NEON
+            uint8x16_t qv0 = vld1q_u8(q);
+            uint8x16_t qv1 = vld1q_u8(q + 16);
+            for (int j = 0; j < 4; ++j) {
+                const uint8_t sc0 = scales[is++];
+                const float dl0 = d * static_cast<float>(sc0 & 0x0Fu);
+                const float ml0 = dmin * static_cast<float>(sc0 >> 4);
+                const float dot0 = hsum_f32x4(dot_u8x16_f32(vandq_u8(qv0, mask3), xb, vdupq_n_f32(0.0f)));
+                const float xs0  = sum16_f32(xb);
+                sum += dl0 * dot0 - ml0 * xs0;
+                xb += 16;
+
+                const uint8_t sc1 = scales[is++];
+                const float dl1 = d * static_cast<float>(sc1 & 0x0Fu);
+                const float ml1 = dmin * static_cast<float>(sc1 >> 4);
+                const float dot1 = hsum_f32x4(dot_u8x16_f32(vandq_u8(qv1, mask3), xb, vdupq_n_f32(0.0f)));
+                const float xs1  = sum16_f32(xb);
+                sum += dl1 * dot1 - ml1 * xs1;
+                xb += 16;
+
+                qv0 = vshrq_n_u8(qv0, 2);
+                qv1 = vshrq_n_u8(qv1, 2);
+            }
+#else
+            int shift = 0;
+            for (int j = 0; j < 4; ++j) {
+                const uint8_t sc0 = scales[is++];
+                const float dl0 = d * static_cast<float>(sc0 & 0x0Fu);
+                const float ml0 = dmin * static_cast<float>(sc0 >> 4);
+                float dot0 = 0.0f, xs0 = 0.0f;
+                for (int l = 0; l < 16; ++l) {
+                    dot0 += static_cast<float>((q[l] >> shift) & 3u) * xb[l];
+                    xs0  += xb[l];
+                }
+                sum += dl0 * dot0 - ml0 * xs0;
+                xb += 16;
+
+                const uint8_t sc1 = scales[is++];
+                const float dl1 = d * static_cast<float>(sc1 & 0x0Fu);
+                const float ml1 = dmin * static_cast<float>(sc1 >> 4);
+                float dot1 = 0.0f, xs1 = 0.0f;
+                for (int l = 0; l < 16; ++l) {
+                    dot1 += static_cast<float>((q[l + 16] >> shift) & 3u) * xb[l];
+                    xs1  += xb[l];
+                }
+                sum += dl1 * dot1 - ml1 * xs1;
+                xb += 16;
+                shift += 2;
+            }
+#endif
+        }
+    }
+    return sum;
+}
+
+inline float dot_q3_k(const uint8_t* row, const float* x, int K) noexcept {
+    const int nb = K / 256;
+    constexpr uint32_t kmask1 = 0x03030303u;
+    constexpr uint32_t kmask2 = 0x0f0f0f0fu;
+    float sum = 0.0f;
+#ifdef __ARM_NEON
+    const uint8x16_t mask3 = vdupq_n_u8(3u);
+    const uint8x16_t mask1 = vdupq_n_u8(1u);
+#endif
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* bp     = row + static_cast<size_t>(b) * 110u;
+        const uint8_t* hm     = bp;
+        const uint8_t* qs     = bp + 32;
+        const uint8_t* sc_raw = bp + 96;
+        const float    d_all  = fp16_to_f32(rd_u16_le(bp + 108));
+        uint32_t aux[4] = {rd_u32_le(sc_raw + 0), rd_u32_le(sc_raw + 4), rd_u32_le(sc_raw + 8), 0u};
+        const uint32_t tmp = aux[2];
+        aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+        aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+        aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+        aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+        uint8_t scales[16];
+        std::memcpy(scales, aux, 16);
+
+        const float* xb = x + static_cast<size_t>(b) * 256u;
+        int is = 0;
+#ifdef __ARM_NEON
+        uint8x16_t hm0 = vld1q_u8(hm);
+        uint8x16_t hm1 = vld1q_u8(hm + 16);
+        for (int n_half = 0; n_half < 2; ++n_half) {
+            uint8x16_t qv0 = vld1q_u8(qs + n_half * 32);
+            uint8x16_t qv1 = vld1q_u8(qs + n_half * 32 + 16);
+            for (int j = 0; j < 4; ++j) {
+                const uint8x16_t q2_0  = vandq_u8(qv0, mask3);
+                const uint8x16_t sub40 = vshlq_n_u8(vsubq_u8(mask1, vandq_u8(hm0, mask1)), 2);
+                const int8x16_t  sq0   = vsubq_s8(vreinterpretq_s8_u8(q2_0), vreinterpretq_s8_u8(sub40));
+                const float dl0 = d_all * static_cast<float>(static_cast<int>(scales[is++]) - 32);
+                sum += dl0 * hsum_f32x4(dot_s8x16_f32(sq0, xb, vdupq_n_f32(0.0f)));
+                xb += 16;
+
+                const uint8x16_t q2_1  = vandq_u8(qv1, mask3);
+                const uint8x16_t sub41 = vshlq_n_u8(vsubq_u8(mask1, vandq_u8(hm1, mask1)), 2);
+                const int8x16_t  sq1   = vsubq_s8(vreinterpretq_s8_u8(q2_1), vreinterpretq_s8_u8(sub41));
+                const float dl1 = d_all * static_cast<float>(static_cast<int>(scales[is++]) - 32);
+                sum += dl1 * hsum_f32x4(dot_s8x16_f32(sq1, xb, vdupq_n_f32(0.0f)));
+                xb += 16;
+
+                qv0 = vshrq_n_u8(qv0, 2);
+                qv1 = vshrq_n_u8(qv1, 2);
+                hm0 = vshrq_n_u8(hm0, 1);
+                hm1 = vshrq_n_u8(hm1, 1);
+            }
+        }
+#else
+        uint8_t m = 1u;
+        for (int n_half = 0; n_half < 2; ++n_half) {
+            const uint8_t* q = qs + n_half * 32;
+            int shift = 0;
+            for (int j = 0; j < 4; ++j) {
+                const float dl0 = d_all * static_cast<float>(static_cast<int>(scales[is++]) - 32);
+                float dot0 = 0.0f;
+                for (int l = 0; l < 16; ++l) {
+                    const int qv = static_cast<int>((q[l] >> shift) & 3u) - ((hm[l] & m) ? 0 : 4);
+                    dot0 += static_cast<float>(qv) * xb[l];
+                }
+                sum += dl0 * dot0;
+                xb += 16;
+
+                const float dl1 = d_all * static_cast<float>(static_cast<int>(scales[is++]) - 32);
+                float dot1 = 0.0f;
+                for (int l = 0; l < 16; ++l) {
+                    const int qv = static_cast<int>((q[l + 16] >> shift) & 3u) - ((hm[l + 16] & m) ? 0 : 4);
+                    dot1 += static_cast<float>(qv) * xb[l];
+                }
+                sum += dl1 * dot1;
+                xb += 16;
+                shift += 2;
+                m = static_cast<uint8_t>(m << 1);
+            }
+        }
+#endif
+    }
+    return sum;
+}
+
+inline float dot_q4_k(const uint8_t* row, const float* x, int K) noexcept {
+    const int nb = K / 256;
+    float sum = 0.0f;
+#ifdef __ARM_NEON
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+#endif
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* bp     = row + static_cast<size_t>(b) * 144u;
+        const float    d      = fp16_to_f32(rd_u16_le(bp));
+        const float    dmin   = fp16_to_f32(rd_u16_le(bp + 2));
+        const uint8_t* scales = bp + 4;
+        const uint8_t* qs     = bp + 16;
+        const float*   xb     = x + static_cast<size_t>(b) * 256u;
+        for (int g = 0; g < 4; ++g) {
+            uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
+            get_scale_min_k4(2 * g + 0, scales, sc0, m0);
+            get_scale_min_k4(2 * g + 1, scales, sc1, m1);
+            const float d0 = d * static_cast<float>(sc0), min0 = dmin * static_cast<float>(m0);
+            const float d1 = d * static_cast<float>(sc1), min1 = dmin * static_cast<float>(m1);
+            const uint8_t* qg  = qs + g * 32;
+            const float*   xb0 = xb + (2 * g + 0) * 32;
+            const float*   xb1 = xb + (2 * g + 1) * 32;
+#ifdef __ARM_NEON
+            const uint8x16_t r0 = vld1q_u8(qg);
+            const uint8x16_t r1 = vld1q_u8(qg + 16);
+            float32x4_t a0 = dot_u8x16_f32(vandq_u8(r0, mask_lo), xb0,      vdupq_n_f32(0.0f));
+            a0             = dot_u8x16_f32(vandq_u8(r1, mask_lo), xb0 + 16, a0);
+            float32x4_t a1 = dot_u8x16_f32(vshrq_n_u8(r0, 4),     xb1,      vdupq_n_f32(0.0f));
+            a1             = dot_u8x16_f32(vshrq_n_u8(r1, 4),     xb1 + 16, a1);
+            const float xs0 = sum16_f32(xb0) + sum16_f32(xb0 + 16);
+            const float xs1 = sum16_f32(xb1) + sum16_f32(xb1 + 16);
+            sum += d0 * hsum_f32x4(a0) - min0 * xs0 + d1 * hsum_f32x4(a1) - min1 * xs1;
+#else
+            float dot0 = 0.0f, dot1 = 0.0f, xs0 = 0.0f, xs1 = 0.0f;
+            for (int l = 0; l < 32; ++l) {
+                dot0 += static_cast<float>(qg[l] & 0x0Fu) * xb0[l];
+                dot1 += static_cast<float>(qg[l] >> 4)    * xb1[l];
+                xs0  += xb0[l];
+                xs1  += xb1[l];
+            }
+            sum += d0 * dot0 - min0 * xs0 + d1 * dot1 - min1 * xs1;
+#endif
+        }
+    }
+    return sum;
+}
+
+inline float dot_q5_k(const uint8_t* row, const float* x, int K) noexcept {
+    const int nb = K / 256;
+    float sum = 0.0f;
+#ifdef __ARM_NEON
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+    const uint8x16_t bit16   = vdupq_n_u8(16u);
+#endif
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* bp     = row + static_cast<size_t>(b) * 176u;
+        const float    d      = fp16_to_f32(rd_u16_le(bp));
+        const float    dmin   = fp16_to_f32(rd_u16_le(bp + 2));
+        const uint8_t* scales = bp + 4;
+        const uint8_t* qh     = bp + 16;
+        const uint8_t* qs     = bp + 48;
+        const float*   xb     = x + static_cast<size_t>(b) * 256u;
+#ifdef __ARM_NEON
+        const uint8x16_t qh0 = vld1q_u8(qh);
+        const uint8x16_t qh1 = vld1q_u8(qh + 16);
+#endif
+        for (int g = 0; g < 4; ++g) {
+            uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
+            get_scale_min_k4(2 * g + 0, scales, sc0, m0);
+            get_scale_min_k4(2 * g + 1, scales, sc1, m1);
+            const float d0 = d * static_cast<float>(sc0), min0 = dmin * static_cast<float>(m0);
+            const float d1 = d * static_cast<float>(sc1), min1 = dmin * static_cast<float>(m1);
+            const uint8_t u1 = static_cast<uint8_t>(1u << (2 * g));
+            const uint8_t u2 = static_cast<uint8_t>(1u << (2 * g + 1));
+            const uint8_t* qg  = qs + g * 32;
+            const float*   xb0 = xb + (2 * g + 0) * 32;
+            const float*   xb1 = xb + (2 * g + 1) * 32;
+#ifdef __ARM_NEON
+            const uint8x16_t r0 = vld1q_u8(qg);
+            const uint8x16_t r1 = vld1q_u8(qg + 16);
+            const uint8x16_t vu1 = vdupq_n_u8(u1);
+            const uint8x16_t vu2 = vdupq_n_u8(u2);
+            const uint8x16_t q0a = vorrq_u8(vandq_u8(r0, mask_lo), vandq_u8(vtstq_u8(qh0, vu1), bit16));
+            const uint8x16_t q0b = vorrq_u8(vandq_u8(r1, mask_lo), vandq_u8(vtstq_u8(qh1, vu1), bit16));
+            const uint8x16_t q1a = vorrq_u8(vshrq_n_u8(r0, 4),     vandq_u8(vtstq_u8(qh0, vu2), bit16));
+            const uint8x16_t q1b = vorrq_u8(vshrq_n_u8(r1, 4),     vandq_u8(vtstq_u8(qh1, vu2), bit16));
+            float32x4_t a0 = dot_u8x16_f32(q0a, xb0, vdupq_n_f32(0.0f));
+            a0             = dot_u8x16_f32(q0b, xb0 + 16, a0);
+            float32x4_t a1 = dot_u8x16_f32(q1a, xb1, vdupq_n_f32(0.0f));
+            a1             = dot_u8x16_f32(q1b, xb1 + 16, a1);
+            const float xs0 = sum16_f32(xb0) + sum16_f32(xb0 + 16);
+            const float xs1 = sum16_f32(xb1) + sum16_f32(xb1 + 16);
+            sum += d0 * hsum_f32x4(a0) - min0 * xs0 + d1 * hsum_f32x4(a1) - min1 * xs1;
+#else
+            float dot0 = 0.0f, dot1 = 0.0f, xs0 = 0.0f, xs1 = 0.0f;
+            for (int l = 0; l < 32; ++l) {
+                const uint32_t q0 = static_cast<uint32_t>(qg[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u);
+                const uint32_t q1 = static_cast<uint32_t>(qg[l] >> 4)    + ((qh[l] & u2) ? 16u : 0u);
+                dot0 += static_cast<float>(q0) * xb0[l];
+                dot1 += static_cast<float>(q1) * xb1[l];
+                xs0  += xb0[l];
+                xs1  += xb1[l];
+            }
+            sum += d0 * dot0 - min0 * xs0 + d1 * dot1 - min1 * xs1;
+#endif
+        }
+    }
+    return sum;
+}
+
+inline float dot_q6_k(const uint8_t* row, const float* x, int K) noexcept {
+    const int nb = K / 256;
+    float sum = 0.0f;
+#ifdef __ARM_NEON
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+    const uint8x16_t mask3   = vdupq_n_u8(3u);
+    const int8x16_t  off32   = vdupq_n_s8(32);
+#endif
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* bp = row + static_cast<size_t>(b) * 210u;
+        const uint8_t* ql = bp;
+        const uint8_t* qh = bp + 128;
+        const int8_t*  sc = reinterpret_cast<const int8_t*>(bp + 192);
+        const float    d  = fp16_to_f32(rd_u16_le(bp + 208));
+        const float*   xb = x + static_cast<size_t>(b) * 256u;
+        float blk_acc = 0.0f;
+        for (int blk = 0; blk < 2; ++blk) {
+            const uint8_t* ql_p = ql + blk * 64;
+            const uint8_t* qh_p = qh + blk * 32;
+            const int8_t*  sc_p = sc + blk * 8;
+            const float*   xn   = xb + blk * 128;
+#ifdef __ARM_NEON
+            for (int is = 0; is < 2; ++is) {
+                const int loff = is * 16;
+                const uint8x16_t qlo0 = vld1q_u8(ql_p + loff);
+                const uint8x16_t qlo1 = vld1q_u8(ql_p + 32 + loff);
+                const uint8x16_t qhi  = vld1q_u8(qh_p + loff);
+                const int8x16_t q1 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(qlo0, mask_lo), vshlq_n_u8(vandq_u8(qhi, mask3), 4))), off32);
+                const int8x16_t q2 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(qlo1, mask_lo), vshlq_n_u8(vandq_u8(vshrq_n_u8(qhi, 2), mask3), 4))), off32);
+                const int8x16_t q3 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(qlo0, 4),     vshlq_n_u8(vandq_u8(vshrq_n_u8(qhi, 4), mask3), 4))), off32);
+                const int8x16_t q4 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(qlo1, 4),     vshlq_n_u8(vshrq_n_u8(qhi, 6), 4))), off32);
+                blk_acc += static_cast<float>(sc_p[is + 0]) * hsum_f32x4(dot_s8x16_f32(q1, xn + loff +  0, vdupq_n_f32(0.0f)));
+                blk_acc += static_cast<float>(sc_p[is + 2]) * hsum_f32x4(dot_s8x16_f32(q2, xn + loff + 32, vdupq_n_f32(0.0f)));
+                blk_acc += static_cast<float>(sc_p[is + 4]) * hsum_f32x4(dot_s8x16_f32(q3, xn + loff + 64, vdupq_n_f32(0.0f)));
+                blk_acc += static_cast<float>(sc_p[is + 6]) * hsum_f32x4(dot_s8x16_f32(q4, xn + loff + 96, vdupq_n_f32(0.0f)));
+            }
+#else
+            for (int l = 0; l < 32; ++l) {
+                const int is = l >> 4;
+                const uint8_t qlo0 = ql_p[l];
+                const uint8_t qlo1 = ql_p[l + 32];
+                const uint8_t qhi  = qh_p[l];
+                const int q1 = static_cast<int>((qlo0 & 0x0Fu) | (((qhi >> 0) & 3u) << 4)) - 32;
+                const int q2 = static_cast<int>((qlo1 & 0x0Fu) | (((qhi >> 2) & 3u) << 4)) - 32;
+                const int q3 = static_cast<int>((qlo0 >> 4)    | (((qhi >> 4) & 3u) << 4)) - 32;
+                const int q4 = static_cast<int>((qlo1 >> 4)    | (((qhi >> 6) & 3u) << 4)) - 32;
+                blk_acc += static_cast<float>(sc_p[is + 0] * q1) * xn[l +  0] +
+                           static_cast<float>(sc_p[is + 2] * q2) * xn[l + 32] +
+                           static_cast<float>(sc_p[is + 4] * q3) * xn[l + 64] +
+                           static_cast<float>(sc_p[is + 6] * q4) * xn[l + 96];
+            }
+#endif
+        }
+        sum += d * blk_acc;
+    }
+    return sum;
+}
+
+inline float dot_iq4_nl(const uint8_t* row, const float* x, int K) noexcept {
+    const int nb = K / 32;
+    float sum = 0.0f;
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    const int8x16_t  lut     = vld1q_s8(kValuesIq4Nl);
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+#endif
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* bp = row + static_cast<size_t>(b) * 18u;
+        const float    d  = fp16_to_f32(rd_u16_le(bp));
+        const uint8_t* qs = bp + 2;
+        const float*   xb = x + static_cast<size_t>(b) * 32u;
+#if defined(__ARM_NEON) && defined(__aarch64__)
+        const uint8x16_t raw = vld1q_u8(qs);
+        const int8x16_t  q0  = vqtbl1q_s8(lut, vandq_u8(raw, mask_lo));
+        const int8x16_t  q1  = vqtbl1q_s8(lut, vshrq_n_u8(raw, 4));
+        float32x4_t acc = dot_s8x16_f32(q0, xb, vdupq_n_f32(0.0f));
+        acc = dot_s8x16_f32(q1, xb + 16, acc);
+        sum += d * hsum_f32x4(acc);
+#else
+        float s0 = 0.0f, s1 = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            s0 += static_cast<float>(kValuesIq4Nl[qs[j] & 0x0Fu]) * xb[j];
+            s1 += static_cast<float>(kValuesIq4Nl[qs[j] >> 4])    * xb[j + 16];
+        }
+        sum += d * (s0 + s1);
+#endif
+    }
+    return sum;
+}
+
+inline float dot_iq4_xs(const uint8_t* row, const float* x, int K) noexcept {
+    const int nb = K / 256;
+    float sum = 0.0f;
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    const int8x16_t  lut     = vld1q_s8(kValuesIq4Nl);
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+#endif
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* bp       = row + static_cast<size_t>(b) * 136u;
+        const float    d        = fp16_to_f32(rd_u16_le(bp));
+        const uint16_t scales_h = rd_u16_le(bp + 2);
+        const uint8_t* scales_l = bp + 4;
+        const uint8_t* qs       = bp + 8;
+        const float*   xb       = x + static_cast<size_t>(b) * 256u;
+        for (int ib = 0; ib < 8; ++ib) {
+            const int ls = static_cast<int>((scales_l[ib / 2] >> (4 * (ib & 1))) & 0x0Fu) |
+                           static_cast<int>(((scales_h >> (2 * ib)) & 3u) << 4);
+            const float    dl  = d * static_cast<float>(ls - 32);
+            const uint8_t* q   = qs + ib * 16;
+            const float*   xib = xb + ib * 32;
+#if defined(__ARM_NEON) && defined(__aarch64__)
+            const uint8x16_t raw = vld1q_u8(q);
+            const int8x16_t  q0  = vqtbl1q_s8(lut, vandq_u8(raw, mask_lo));
+            const int8x16_t  q1  = vqtbl1q_s8(lut, vshrq_n_u8(raw, 4));
+            float32x4_t acc = dot_s8x16_f32(q0, xib, vdupq_n_f32(0.0f));
+            acc = dot_s8x16_f32(q1, xib + 16, acc);
+            sum += dl * hsum_f32x4(acc);
+#else
+            float s0 = 0.0f, s1 = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                s0 += static_cast<float>(kValuesIq4Nl[q[j] & 0x0Fu]) * xib[j];
+                s1 += static_cast<float>(kValuesIq4Nl[q[j] >> 4])    * xib[j + 16];
+            }
+            sum += dl * (s0 + s1);
+#endif
+        }
+    }
+    return sum;
+}
+
+inline float dot_mlx_affine_row(const uint8_t*              w_row,
+                                const io::MlxAffineQuantMeta& meta,
+                                size_t                      row_idx,
+                                const float*                x,
+                                int                         K) noexcept {
+    const int    bits     = meta.bits;
+    const int    gs       = meta.group_size;
+    const size_t n_groups = static_cast<size_t>(K / gs);
+    const DType  sdt      = meta.scale_dtype;
+    auto rd_sb = [&](const std::vector<uint8_t>& buf, size_t idx) -> float {
+        if (sdt == DType::BF16) return bf16_to_f32(rd_u16_le(buf.data() + idx * 2u));
+        if (sdt == DType::F16)  return fp16_to_f32(rd_u16_le(buf.data() + idx * 2u));
+        float v = 0.0f;
+        std::memcpy(&v, buf.data() + idx * 4u, 4u);
+        return v;
+    };
+
+    float sum = 0.0f;
+#ifdef __ARM_NEON
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+#endif
+    for (size_t g = 0; g < n_groups; ++g) {
+        const float  sc = rd_sb(meta.scales, row_idx * n_groups + g);
+        const float  bi = rd_sb(meta.biases, row_idx * n_groups + g);
+        const size_t k0 = g * static_cast<size_t>(gs);
+        const float* xg = x + k0;
+        if (bits == 8) {
+            const uint8_t* wg = w_row + k0;
+            float dot = 0.0f, xs = 0.0f;
+            int j = 0;
+#ifdef __ARM_NEON
+            float32x4_t acc = vdupq_n_f32(0.0f);
+            for (; j + 15 < gs; j += 16) {
+                acc = dot_u8x16_f32(vld1q_u8(wg + j), xg + j, acc);
+                xs += sum16_f32(xg + j);
+            }
+            dot = hsum_f32x4(acc);
+#endif
+            for (; j < gs; ++j) {
+                dot += static_cast<float>(wg[j]) * xg[j];
+                xs  += xg[j];
+            }
+            sum += sc * dot + bi * xs;
+        } else {
+            const uint8_t* wg = w_row + (k0 >> 1);
+            float dot = 0.0f, xs = 0.0f;
+            int j = 0;
+#ifdef __ARM_NEON
+            float32x4_t acc = vdupq_n_f32(0.0f);
+            for (; j + 31 < gs; j += 32) {
+                const uint8x16_t raw = vld1q_u8(wg + (j >> 1));
+                const uint8x16_t lo  = vandq_u8(raw, mask_lo);
+                const uint8x16_t hi  = vshrq_n_u8(raw, 4);
+                const uint8x16x2_t zipped = vzipq_u8(lo, hi);
+                acc = dot_u8x16_f32(zipped.val[0], xg + j,      acc);
+                acc = dot_u8x16_f32(zipped.val[1], xg + j + 16, acc);
+                xs += sum16_f32(xg + j) + sum16_f32(xg + j + 16);
+            }
+            dot = hsum_f32x4(acc);
+#endif
+            for (; j < gs; j += 2) {
+                const uint8_t bv = wg[j >> 1];
+                dot += static_cast<float>(bv & 0x0Fu) * xg[j] + static_cast<float>(bv >> 4) * xg[j + 1];
+                xs  += xg[j] + xg[j + 1];
+            }
+            sum += sc * dot + bi * xs;
+        }
+    }
+    return sum;
+}
+
+inline float dot_quant_row(DType                         dtype,
+                           const uint8_t*                row,
+                           const io::MlxAffineQuantMeta& mlx_affine,
+                           size_t                        row_idx,
+                           const float*                  x,
+                           int                           K) noexcept {
+    if (mlx_affine.enabled) {
+        return dot_mlx_affine_row(row, mlx_affine, row_idx, x, K);
+    }
+    switch (dtype) {
+        case DType::Q8_0:   return dot_q8_0(row, x, K);
+        case DType::Q4_0:   return dot_q4_0(row, x, K);
+        case DType::Q4_1:   return dot_q4_1(row, x, K);
+        case DType::Q5_0:   return dot_q5_0(row, x, K);
+        case DType::Q5_1:   return dot_q5_1(row, x, K);
+        case DType::Q2_K:   return dot_q2_k(row, x, K);
+        case DType::Q3_K:   return dot_q3_k(row, x, K);
+        case DType::Q4_K:   return dot_q4_k(row, x, K);
+        case DType::Q5_K:   return dot_q5_k(row, x, K);
+        case DType::Q6_K:   return dot_q6_k(row, x, K);
+        case DType::IQ4_NL: return dot_iq4_nl(row, x, K);
+        case DType::IQ4_XS: return dot_iq4_xs(row, x, K);
+        default:            return 0.0f;
+    }
+}
+
+} // namespace cpu_quant_detail
+
+// 纯 CPU 参考后端（零第三方依赖，支持压缩量化直算 GEMV、空模型初始化、前向推理与完整反向传播 AdamW/SGD 训练）
 class CpuBackend final : public Backend {
 public:
     struct Tensor2D {
@@ -18,6 +824,15 @@ public:
         std::vector<float> data;            // row-major [rows, cols]
         int                ring_len    = 0; // non-zero for Ring cache view
         int                logical_len = 0; // total logical tokens written for Ring cache view
+    };
+
+    struct QuantWeight {
+        int                    cols       = 0;
+        int                    rows       = 0;
+        DType                  dtype      = DType::F32;
+        size_t                 row_bytes  = 0;
+        std::vector<uint8_t>   bytes;
+        io::MlxAffineQuantMeta mlx_affine;
     };
 
     struct PagedCacheSlotRef {
@@ -120,6 +935,12 @@ public:
         caps.fuse_elem_chain      = true;
         caps.fuse_moe_router_topk = true;
         caps.preferred_kv_dtype   = DType::F32;
+        caps.fast_quant_mask      = dtype_bit(DType::F32)    | dtype_bit(DType::F16)  | dtype_bit(DType::BF16) |
+                                    dtype_bit(DType::Q8_0)   | dtype_bit(DType::Q4_0) | dtype_bit(DType::Q4_1) |
+                                    dtype_bit(DType::Q5_0)   | dtype_bit(DType::Q5_1) |
+                                    dtype_bit(DType::Q2_K)   | dtype_bit(DType::Q3_K) |
+                                    dtype_bit(DType::Q4_K)   | dtype_bit(DType::Q5_K) | dtype_bit(DType::Q6_K) |
+                                    dtype_bit(DType::IQ4_NL) | dtype_bit(DType::IQ4_XS);
         return caps;
     }
 
@@ -142,6 +963,7 @@ public:
         out_vocab = parsed.vocab;
 
         weights_.clear();
+        qweights_.clear();
         weight_shapes_.clear();
         weight_order_.clear();
         adam_m_.clear();
@@ -150,6 +972,43 @@ public:
         out_weight_shapes.clear();
 
         for (const auto& raw_t : parsed.tensors) {
+            if (raw_t.dims.size() == 2) {
+                const int cols = static_cast<int>(raw_t.dims[0]);
+                const int rows = static_cast<int>(raw_t.dims[1]);
+                const bool can_mlx = raw_t.mlx_affine.enabled &&
+                                     (raw_t.mlx_affine.bits == 4 || raw_t.mlx_affine.bits == 8) &&
+                                     raw_t.mlx_affine.group_size > 0 &&
+                                     cols > 0 && (cols % raw_t.mlx_affine.group_size) == 0 &&
+                                     ((cols * raw_t.mlx_affine.bits) % 32) == 0;
+                const size_t blk_e = dtype_block_elems(raw_t.dtype);
+                const bool can_gguf_q = !raw_t.mlx_affine.enabled &&
+                                        dtype_is_quantized(raw_t.dtype) &&
+                                        cols > 0 && (static_cast<size_t>(cols) % blk_e) == 0u;
+                if (can_mlx || can_gguf_q) {
+                    const size_t row_bytes = can_mlx
+                                                 ? ((static_cast<size_t>(cols) * static_cast<size_t>(raw_t.mlx_affine.bits)) / 8u)
+                                                 : dtype_nbytes(raw_t.dtype, static_cast<size_t>(cols));
+                    const size_t need_bytes = static_cast<size_t>(rows) * row_bytes;
+                    if (raw_t.bytes.size() >= need_bytes) {
+                        QuantWeight qw;
+                        qw.cols       = cols;
+                        qw.rows       = rows;
+                        qw.dtype      = raw_t.dtype;
+                        qw.row_bytes  = row_bytes;
+                        qw.bytes      = raw_t.bytes;
+                        qw.mlx_affine = raw_t.mlx_affine;
+                        const size_t storage_b = qw.bytes.size() +
+                                                 qw.mlx_affine.scales.size() +
+                                                 qw.mlx_affine.biases.size();
+                        qweights_[raw_t.name]         = std::move(qw);
+                        weight_shapes_[raw_t.name]    = raw_t.dims;
+                        weight_order_.push_back(raw_t.name);
+                        out_weight_shapes[raw_t.name] = TensorShape{raw_t.dims, raw_t.dtype, storage_b};
+                        continue;
+                    }
+                }
+            }
+
             Tensor2D t;
             if (raw_t.dims.size() == 1) {
                 t.cols = static_cast<int>(raw_t.dims[0]);
@@ -180,8 +1039,6 @@ public:
                 std::fprintf(stderr, "[llmoo/cpu] Decoded size mismatch for '%s'\n", raw_t.name.c_str());
                 return false;
             }
-            adam_m_[raw_t.name].assign(n, 0.0f);
-            adam_v_[raw_t.name].assign(n, 0.0f);
             weights_[raw_t.name]          = std::move(t);
             weight_shapes_[raw_t.name]    = raw_t.dims;
             weight_order_.push_back(raw_t.name);
@@ -211,6 +1068,7 @@ public:
                     TensorShapeMap&               out_weight_shapes) override {
         cfg_ = cfg;
         weights_.clear();
+        qweights_.clear();
         weight_shapes_.clear();
         weight_order_.clear();
         adam_m_.clear();
@@ -619,8 +1477,8 @@ public:
     }
 
     std::string resolve_weight_name(const std::string& wname) const {
-        if (weights_.count(wname)) return wname;
-        if (wname == "output.weight" && weights_.count("token_embd.weight")) {
+        if (weights_.count(wname) || qweights_.count(wname)) return wname;
+        if (wname == "output.weight" && (weights_.count("token_embd.weight") || qweights_.count("token_embd.weight"))) {
             return "token_embd.weight";
         }
         return wname;
@@ -2151,6 +3009,23 @@ public:
         out_tensors.clear();
         out_tensors.reserve(weight_order_.size());
         for (const auto& name : weight_order_) {
+            if (auto qit = qweights_.find(name); qit != qweights_.end()) {
+                const auto& qw = qit->second;
+                io::RawTensorData rt;
+                rt.name       = name;
+                rt.dims       = {qw.cols, qw.rows};
+                rt.dtype      = qw.dtype;
+                rt.bytes      = qw.bytes;
+                rt.mlx_affine = qw.mlx_affine;
+                std::vector<float> f32;
+                if (!io::decode_tensor_f32(rt, f32)) return false;
+                std::vector<int64_t> dims = {qw.cols, qw.rows};
+                if (auto sit = weight_shapes_.find(name); sit != weight_shapes_.end() && !sit->second.empty()) {
+                    dims = sit->second;
+                }
+                out_tensors.push_back(io::ExportTensorF32{name, std::move(dims), std::move(f32)});
+                continue;
+            }
             const auto& t = weights_.at(name);
             std::vector<int64_t> dims;
             if (auto sit = weight_shapes_.find(name); sit != weight_shapes_.end() && !sit->second.empty()) {
@@ -2183,12 +3058,56 @@ public:
         return nullptr;
     }
 
+    const QuantWeight* find_qweight(const std::string& wname) const {
+        auto it = qweights_.find(wname);
+        if (it != qweights_.end()) return &it->second;
+        if (wname == "output.weight") {
+            auto e = qweights_.find("token_embd.weight");
+            if (e != qweights_.end()) return &e->second;
+        }
+        return nullptr;
+    }
+
     void op_EMBEDDING(const OpNode& node, ExecCtx& c) {
         if (!c.tokens) return;
+        const int L = static_cast<int>(c.tokens->size());
+        if (const auto* qw = find_qweight(node.weight)) {
+            const int D = qw->cols;
+            Tensor2D out{D, L, std::vector<float>(static_cast<size_t>(L) * static_cast<size_t>(D), 0.0f)};
+            io::RawTensorData row_rt;
+            row_rt.name  = node.weight;
+            row_rt.dims  = {D, 1};
+            row_rt.dtype = qw->dtype;
+            row_rt.bytes.resize(qw->row_bytes);
+            if (qw->mlx_affine.enabled) {
+                row_rt.mlx_affine.enabled     = true;
+                row_rt.mlx_affine.bits        = qw->mlx_affine.bits;
+                row_rt.mlx_affine.group_size  = qw->mlx_affine.group_size;
+                row_rt.mlx_affine.scale_dtype = qw->mlx_affine.scale_dtype;
+                const size_t n_groups = static_cast<size_t>(D / qw->mlx_affine.group_size);
+                const size_t sc_esz   = (qw->mlx_affine.scale_dtype == DType::F32) ? 4u : 2u;
+                row_rt.mlx_affine.scales.resize(n_groups * sc_esz);
+                row_rt.mlx_affine.biases.resize(n_groups * sc_esz);
+            }
+            std::vector<float> tmp_row;
+            for (int t = 0; t < L; ++t) {
+                const int32_t id = std::clamp((*c.tokens)[static_cast<size_t>(t)], 0, std::max(0, qw->rows - 1));
+                std::memcpy(row_rt.bytes.data(), qw->bytes.data() + static_cast<size_t>(id) * qw->row_bytes, qw->row_bytes);
+                if (qw->mlx_affine.enabled) {
+                    const size_t sb_row = row_rt.mlx_affine.scales.size();
+                    std::memcpy(row_rt.mlx_affine.scales.data(), qw->mlx_affine.scales.data() + static_cast<size_t>(id) * sb_row, sb_row);
+                    std::memcpy(row_rt.mlx_affine.biases.data(), qw->mlx_affine.biases.data() + static_cast<size_t>(id) * sb_row, sb_row);
+                }
+                if (io::decode_tensor_f32(row_rt, tmp_row) && static_cast<int>(tmp_row.size()) == D) {
+                    std::copy_n(tmp_row.data(), D, out.data.data() + static_cast<size_t>(t) * static_cast<size_t>(D));
+                }
+            }
+            c.slots[node.out] = std::move(out);
+            return;
+        }
         const auto* w = find_weight(node.weight);
         if (!w) return;
         const int D = w->cols;
-        const int L = static_cast<int>(c.tokens->size());
         Tensor2D out{D, L, std::vector<float>(static_cast<size_t>(L) * static_cast<size_t>(D), 0.0f)};
         for (int t = 0; t < L; ++t) {
             int32_t id = std::clamp((*c.tokens)[static_cast<size_t>(t)], 0, std::max(0, w->rows - 1));
@@ -2767,8 +3686,32 @@ public:
 
     void op_LINEAR(const OpNode& node, ExecCtx& c) {
         const auto& x = c.slots.at(node.in0);
-        const auto& w = weights_.at(node.weight);
-        const Tensor2D* b = (!node.bias.empty() && weights_.count(node.bias)) ? &weights_.at(node.bias) : nullptr;
+        const Tensor2D* b = (!node.bias.empty()) ? find_weight(node.bias) : nullptr;
+
+        if (const auto* qw = find_qweight(node.weight)) {
+            const int M = x.rows;
+            const int N = qw->rows;
+            const int K = qw->cols;
+            Tensor2D y{N, M, std::vector<float>(static_cast<size_t>(M) * static_cast<size_t>(N), 0.0f)};
+            const uint8_t* w_base = qw->bytes.data();
+            // Process output rows in outer loop when M > 1 so each compressed weight row stays hot in L1!
+            for (int o = 0; o < N; ++o) {
+                const uint8_t* w_row = w_base + static_cast<size_t>(o) * qw->row_bytes;
+                const float    bv    = b ? b->data[static_cast<size_t>(o)] : 0.0f;
+                for (int n = 0; n < M; ++n) {
+                    const float* xr = x.data.data() + static_cast<size_t>(n) * static_cast<size_t>(x.cols);
+                    y.data[static_cast<size_t>(n) * static_cast<size_t>(N) + static_cast<size_t>(o)] =
+                        bv + cpu_quant_detail::dot_quant_row(qw->dtype, w_row, qw->mlx_affine,
+                                                             static_cast<size_t>(o), xr, K);
+                }
+            }
+            c.slots[node.out] = std::move(y);
+            return;
+        }
+
+        const Tensor2D* wp = find_weight(node.weight);
+        if (!wp) return;
+        const auto& w = *wp;
 
         Tensor2D y{w.rows, x.rows, std::vector<float>(static_cast<size_t>(x.rows) * static_cast<size_t>(w.rows), 0.0f)};
         for (int n = 0; n < x.rows; ++n) {
@@ -2776,9 +3719,8 @@ public:
             float* yr       = y.data.data() + static_cast<size_t>(n) * static_cast<size_t>(w.rows);
             for (int o = 0; o < w.rows; ++o) {
                 const float* wr = w.data.data() + static_cast<size_t>(o) * static_cast<size_t>(w.cols);
-                float acc = b ? b->data[static_cast<size_t>(o)] : 0.0f;
-                for (int k = 0; k < w.cols; ++k) acc += wr[k] * xr[k];
-                yr[o] = acc;
+                const float  bv = b ? b->data[static_cast<size_t>(o)] : 0.0f;
+                yr[o] = bv + cpu_quant_detail::dot_f32(wr, xr, w.cols);
             }
         }
         c.slots[node.out] = std::move(y);
@@ -3524,7 +4466,8 @@ public:
         const Tensor2D* w_down3 = nullptr;
         bool gate_gguf = true, up_gguf = true, down_gguf = true;
         bool packed_gu = false;
-        std::vector<const Tensor2D*> exp_gate, exp_up, exp_down;
+        std::vector<const Tensor2D*>    exp_gate, exp_up, exp_down;
+        std::vector<const QuantWeight*> exp_qgate, exp_qup, exp_qdown;
 
         if (node.cache_refs.size() >= 2) {
             w_gate3 = find_weight(node.weight);
@@ -3583,19 +4526,34 @@ public:
                     const int max_probe = (E > 0) ? E : 1024;
                     for (int e = 0; e < max_probe; ++e) {
                         const std::string es = std::to_string(e);
-                        const Tensor2D* gw = find_weight(pfx + ".experts." + es + ".gate_proj.weight");
-                        const Tensor2D* uw = find_weight(pfx + ".experts." + es + ".up_proj.weight");
-                        const Tensor2D* dw = find_weight(pfx + ".experts." + es + ".down_proj.weight");
-                        if (!gw) {
-                            gw = find_weight(pfx + ".ffn_gate." + es + ".weight");
-                            uw = find_weight(pfx + ".ffn_up." + es + ".weight");
-                            dw = find_weight(pfx + ".ffn_down." + es + ".weight");
+                        const std::string k_g1 = pfx + ".experts." + es + ".gate_proj.weight";
+                        const std::string k_u1 = pfx + ".experts." + es + ".up_proj.weight";
+                        const std::string k_d1 = pfx + ".experts." + es + ".down_proj.weight";
+                        const std::string k_g2 = pfx + ".ffn_gate." + es + ".weight";
+                        const std::string k_u2 = pfx + ".ffn_up." + es + ".weight";
+                        const std::string k_d2 = pfx + ".ffn_down." + es + ".weight";
+                        const Tensor2D*    gw  = find_weight(k_g1);
+                        const Tensor2D*    uw  = find_weight(k_u1);
+                        const Tensor2D*    dw  = find_weight(k_d1);
+                        const QuantWeight* qgw = find_qweight(k_g1);
+                        const QuantWeight* quw = find_qweight(k_u1);
+                        const QuantWeight* qdw = find_qweight(k_d1);
+                        if (!gw && !qgw) {
+                            gw  = find_weight(k_g2);
+                            uw  = find_weight(k_u2);
+                            dw  = find_weight(k_d2);
+                            qgw = find_qweight(k_g2);
+                            quw = find_qweight(k_u2);
+                            qdw = find_qweight(k_d2);
                         }
-                        if (!gw || !dw) break;
+                        if ((!gw && !qgw) || (!dw && !qdw)) break;
                         exp_gate.push_back(gw);
                         exp_up.push_back(uw);
                         exp_down.push_back(dw);
-                        if (FF <= 0) FF = gw->rows;
+                        exp_qgate.push_back(qgw);
+                        exp_qup.push_back(quw);
+                        exp_qdown.push_back(qdw);
+                        if (FF <= 0) FF = gw ? gw->rows : qgw->rows;
                     }
                     E = static_cast<int>(exp_gate.size());
                 }
@@ -3608,53 +4566,70 @@ public:
         }
 
         auto dot_gate = [&](int e, int ff, const float* xr) -> float {
-            float acc = 0.0f;
-            if (!exp_gate.empty()) {
+            if (!exp_qgate.empty() && exp_qgate[static_cast<size_t>(e)]) {
+                const auto* qw = exp_qgate[static_cast<size_t>(e)];
+                return cpu_quant_detail::dot_quant_row(qw->dtype,
+                                                       qw->bytes.data() + static_cast<size_t>(ff) * qw->row_bytes,
+                                                       qw->mlx_affine, static_cast<size_t>(ff), xr, D);
+            }
+            if (!exp_gate.empty() && exp_gate[static_cast<size_t>(e)]) {
                 const float* wr = exp_gate[static_cast<size_t>(e)]->data.data() + static_cast<size_t>(ff) * static_cast<size_t>(D);
-                for (int i = 0; i < D; ++i) acc += xr[i] * wr[i];
-            } else if (gate_gguf) {
+                return cpu_quant_detail::dot_f32(wr, xr, D);
+            }
+            if (gate_gguf) {
                 const int stride_ff = packed_gu ? (2 * FF) : FF;
                 const float* wr = w_gate3->data.data() + (static_cast<size_t>(e) * static_cast<size_t>(stride_ff) + static_cast<size_t>(ff)) * static_cast<size_t>(D);
-                for (int i = 0; i < D; ++i) acc += xr[i] * wr[i];
-            } else {
-                const size_t base = static_cast<size_t>(ff) * static_cast<size_t>(D) * static_cast<size_t>(E) + static_cast<size_t>(e);
-                for (int i = 0; i < D; ++i) acc += xr[i] * w_gate3->data[base + static_cast<size_t>(i) * static_cast<size_t>(E)];
+                return cpu_quant_detail::dot_f32(wr, xr, D);
             }
+            float acc = 0.0f;
+            const size_t base = static_cast<size_t>(ff) * static_cast<size_t>(D) * static_cast<size_t>(E) + static_cast<size_t>(e);
+            for (int i = 0; i < D; ++i) acc += xr[i] * w_gate3->data[base + static_cast<size_t>(i) * static_cast<size_t>(E)];
             return acc;
         };
         auto dot_up = [&](int e, int ff, const float* xr) -> float {
             if (!gated) return 1.0f;
-            float acc = 0.0f;
+            if (!exp_qup.empty() && exp_qup[static_cast<size_t>(e)]) {
+                const auto* qw = exp_qup[static_cast<size_t>(e)];
+                return cpu_quant_detail::dot_quant_row(qw->dtype,
+                                                       qw->bytes.data() + static_cast<size_t>(ff) * qw->row_bytes,
+                                                       qw->mlx_affine, static_cast<size_t>(ff), xr, D);
+            }
             if (!exp_up.empty() && exp_up[static_cast<size_t>(e)]) {
                 const float* wr = exp_up[static_cast<size_t>(e)]->data.data() + static_cast<size_t>(ff) * static_cast<size_t>(D);
-                for (int i = 0; i < D; ++i) acc += xr[i] * wr[i];
-            } else if (w_up3) {
+                return cpu_quant_detail::dot_f32(wr, xr, D);
+            }
+            if (w_up3) {
                 const int off_ff    = packed_gu ? (FF + ff) : ff;
                 const int stride_ff = packed_gu ? (2 * FF) : FF;
                 if (up_gguf) {
                     const float* wr = w_up3->data.data() + (static_cast<size_t>(e) * static_cast<size_t>(stride_ff) + static_cast<size_t>(off_ff)) * static_cast<size_t>(D);
-                    for (int i = 0; i < D; ++i) acc += xr[i] * wr[i];
-                } else {
-                    const size_t base = static_cast<size_t>(off_ff) * static_cast<size_t>(D) * static_cast<size_t>(E) + static_cast<size_t>(e);
-                    for (int i = 0; i < D; ++i) acc += xr[i] * w_up3->data[base + static_cast<size_t>(i) * static_cast<size_t>(E)];
+                    return cpu_quant_detail::dot_f32(wr, xr, D);
                 }
-            } else {
-                return 1.0f;
+                float acc = 0.0f;
+                const size_t base = static_cast<size_t>(off_ff) * static_cast<size_t>(D) * static_cast<size_t>(E) + static_cast<size_t>(e);
+                for (int i = 0; i < D; ++i) acc += xr[i] * w_up3->data[base + static_cast<size_t>(i) * static_cast<size_t>(E)];
+                return acc;
             }
-            return acc;
+            return 1.0f;
         };
         auto dot_down = [&](int e, int d_out, const float* hr) -> float {
-            float acc = 0.0f;
-            if (!exp_down.empty()) {
-                const float* wr = exp_down[static_cast<size_t>(e)]->data.data() + static_cast<size_t>(d_out) * static_cast<size_t>(FF);
-                for (int f = 0; f < FF; ++f) acc += hr[f] * wr[f];
-            } else if (down_gguf) {
-                const float* wr = w_down3->data.data() + (static_cast<size_t>(e) * static_cast<size_t>(D) + static_cast<size_t>(d_out)) * static_cast<size_t>(FF);
-                for (int f = 0; f < FF; ++f) acc += hr[f] * wr[f];
-            } else {
-                const size_t base = static_cast<size_t>(d_out) * static_cast<size_t>(FF) * static_cast<size_t>(E) + static_cast<size_t>(e);
-                for (int f = 0; f < FF; ++f) acc += hr[f] * w_down3->data[base + static_cast<size_t>(f) * static_cast<size_t>(E)];
+            if (!exp_qdown.empty() && exp_qdown[static_cast<size_t>(e)]) {
+                const auto* qw = exp_qdown[static_cast<size_t>(e)];
+                return cpu_quant_detail::dot_quant_row(qw->dtype,
+                                                       qw->bytes.data() + static_cast<size_t>(d_out) * qw->row_bytes,
+                                                       qw->mlx_affine, static_cast<size_t>(d_out), hr, FF);
             }
+            if (!exp_down.empty() && exp_down[static_cast<size_t>(e)]) {
+                const float* wr = exp_down[static_cast<size_t>(e)]->data.data() + static_cast<size_t>(d_out) * static_cast<size_t>(FF);
+                return cpu_quant_detail::dot_f32(wr, hr, FF);
+            }
+            if (down_gguf) {
+                const float* wr = w_down3->data.data() + (static_cast<size_t>(e) * static_cast<size_t>(D) + static_cast<size_t>(d_out)) * static_cast<size_t>(FF);
+                return cpu_quant_detail::dot_f32(wr, hr, FF);
+            }
+            float acc = 0.0f;
+            const size_t base = static_cast<size_t>(d_out) * static_cast<size_t>(FF) * static_cast<size_t>(E) + static_cast<size_t>(e);
+            for (int f = 0; f < FF; ++f) acc += hr[f] * w_down3->data[base + static_cast<size_t>(f) * static_cast<size_t>(E)];
             return acc;
         };
 
@@ -3767,6 +4742,7 @@ public:
 private:
     ModelConfig                                         cfg_;
     std::unordered_map<std::string, Tensor2D>             weights_;
+    std::unordered_map<std::string, QuantWeight>          qweights_;
     std::unordered_map<std::string, std::vector<int64_t>> weight_shapes_;
     std::vector<std::string>                              weight_order_;
     std::unordered_map<std::string, CpuCacheBank>       caches_;

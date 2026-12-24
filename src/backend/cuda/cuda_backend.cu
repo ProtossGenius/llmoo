@@ -328,7 +328,7 @@ public:
             for (int64_t d : raw_t.dims) nel *= d;
             dw.numel = static_cast<size_t>(std::max<int64_t>(0, nel));
 
-            if (raw_t.dtype == DType::Q8_0) {
+            if (raw_t.dtype == DType::Q8_0 && !raw_t.mlx_affine.enabled) {
                 dw.type = cuda_detail::GgmlTensorType::Q8_0;
                 const size_t n_blocks = dw.numel / 32;
                 cuda_detail::repack_q8_0_to_soa(raw_t.bytes.data(), n_blocks, soa_qs, soa_d);
@@ -341,7 +341,8 @@ public:
                     !cuda_upload_weight_buf(&dw.d_scales, soa_d.data(), soa_d.size() * sizeof(uint16_t), dw.is_host_mapped)) {
                     return false;
                 }
-            } else if (raw_t.dtype == DType::Q4_0 || raw_t.dtype == DType::Q4_K || raw_t.dtype == DType::Q6_K) {
+            } else if (!raw_t.mlx_affine.enabled &&
+                       (raw_t.dtype == DType::Q4_0 || raw_t.dtype == DType::Q4_K || raw_t.dtype == DType::Q6_K)) {
                 dw.type = (raw_t.dtype == DType::Q4_0) ? cuda_detail::GgmlTensorType::Q4_0
                         : (raw_t.dtype == DType::Q4_K ? cuda_detail::GgmlTensorType::Q4_K : cuda_detail::GgmlTensorType::Q6_K);
                 dw.raw_bytes = nbytes;
@@ -360,6 +361,14 @@ public:
                 }
                 dw.type = cuda_detail::GgmlTensorType::F16;
                 if (!cuda_upload_weight_buf(&dw.d_f16, tmp_f16.data(), dw.numel * sizeof(half), dw.is_host_mapped)) return false;
+            } else if ((dtype_is_quantized(raw_t.dtype) || raw_t.mlx_affine.enabled) && raw_t.dims.size() >= 2) {
+                // Q4_1 / Q5_0 / Q5_1 / Q2_K / Q3_K / Q5_K / IQ4_NL / IQ4_XS / MLX affine -> FP16 TensorCore path
+                std::vector<float> tmp_f32;
+                if (!io::decode_tensor_f32(raw_t, tmp_f32)) return false;
+                std::vector<half> tmp_f16(tmp_f32.size());
+                for (size_t i = 0; i < tmp_f32.size(); ++i) tmp_f16[i] = __float2half(tmp_f32[i]);
+                dw.type = cuda_detail::GgmlTensorType::F16;
+                if (!cuda_upload_weight_buf(&dw.d_f16, tmp_f16.data(), tmp_f16.size() * sizeof(half), dw.is_host_mapped)) return false;
             } else {
                 std::vector<float> tmp_f32;
                 if (!io::decode_tensor_f32(raw_t, tmp_f32)) return false;
@@ -367,13 +376,11 @@ public:
                 if (!cuda_upload_weight_buf(&dw.d_f32, tmp_f32.data(), tmp_f32.size() * sizeof(float), dw.is_host_mapped)) return false;
             }
 
-            DType w_dt = DType::F32;
-            if (dw.type == cuda_detail::GgmlTensorType::Q8_0)      w_dt = DType::Q8_0;
-            else if (dw.type == cuda_detail::GgmlTensorType::Q4_0) w_dt = DType::Q4_0;
-            else if (dw.type == cuda_detail::GgmlTensorType::Q4_K) w_dt = DType::Q4_K;
-            else if (dw.type == cuda_detail::GgmlTensorType::Q6_K) w_dt = DType::Q6_K;
-            else if (dw.type == cuda_detail::GgmlTensorType::F16)  w_dt = DType::F16;
-            out_weight_shapes[raw_t.name] = TensorShape{raw_t.dims, w_dt, nbytes};
+            const DType w_dt = cuda_detail::ggml_tensor_type_to_dtype(dw.type);
+            const size_t stored_bytes = (dw.type == cuda_detail::GgmlTensorType::F16) ? (dw.numel * sizeof(half))
+                                      : (dw.type == cuda_detail::GgmlTensorType::F32) ? (dw.numel * sizeof(float))
+                                      : nbytes;
+            out_weight_shapes[raw_t.name] = TensorShape{raw_t.dims, w_dt, stored_bytes};
             weights_[raw_t.name]          = std::move(dw);
         }
         if (out_weight_shapes.find("output.weight") == out_weight_shapes.end() &&
@@ -542,10 +549,41 @@ public:
                     }
                 }
             } else {
-                std::fprintf(stderr, "[llmoo/cuda] Tensor type %u not yet supported: %s\n",
-                             static_cast<unsigned>(ti.type), ti.name.c_str());
-                std::fclose(fp);
-                return false;
+                // Q4_1 / Q5_0 / Q5_1 / Q2_K / Q3_K / Q5_K / IQ4_NL / IQ4_XS -> unified decoder + F16 (2D) / F32 (1D)
+                const DType src_dt = cuda_detail::ggml_tensor_type_to_dtype(ti.type);
+                if (src_dt == DType::UNKNOWN) {
+                    std::fprintf(stderr, "[llmoo/cuda] Tensor type %u not supported: %s\n",
+                                 static_cast<unsigned>(ti.type), ti.name.c_str());
+                    std::fclose(fp);
+                    return false;
+                }
+                io::RawTensorData rt;
+                rt.name  = ti.name;
+                rt.dims  = ti.dims;
+                rt.dtype = src_dt;
+                rt.bytes = raw;
+                std::vector<float> tmp_f32;
+                if (!io::decode_tensor_f32(rt, tmp_f32)) {
+                    std::fprintf(stderr, "[llmoo/cuda] Failed to decode tensor type %u: %s\n",
+                                 static_cast<unsigned>(ti.type), ti.name.c_str());
+                    std::fclose(fp);
+                    return false;
+                }
+                if (ti.dims.size() <= 1) {
+                    dw.type = cuda_detail::GgmlTensorType::F32;
+                    if (!cuda_upload_weight_buf(&dw.d_f32, tmp_f32.data(), tmp_f32.size() * sizeof(float), dw.is_host_mapped)) {
+                        std::fclose(fp);
+                        return false;
+                    }
+                } else {
+                    std::vector<half> tmp_f16(tmp_f32.size());
+                    for (size_t i = 0; i < tmp_f32.size(); ++i) tmp_f16[i] = __float2half(tmp_f32[i]);
+                    dw.type = cuda_detail::GgmlTensorType::F16;
+                    if (!cuda_upload_weight_buf(&dw.d_f16, tmp_f16.data(), tmp_f16.size() * sizeof(half), dw.is_host_mapped)) {
+                        std::fclose(fp);
+                        return false;
+                    }
+                }
             }
 
             // 预估 Prefill 临时解量化缓冲需求（跳过嵌入表与 lm_head，避免 6GB 显存 OOM）
@@ -556,14 +594,11 @@ public:
                 max_layer_weight_elems_ = std::max(max_layer_weight_elems_, dw.numel);
             }
 
-            DType w_dt = DType::UNKNOWN;
-            if (dw.type == cuda_detail::GgmlTensorType::Q8_0)      w_dt = DType::Q8_0;
-            else if (dw.type == cuda_detail::GgmlTensorType::Q4_0) w_dt = DType::Q4_0;
-            else if (dw.type == cuda_detail::GgmlTensorType::Q4_K) w_dt = DType::Q4_K;
-            else if (dw.type == cuda_detail::GgmlTensorType::Q6_K) w_dt = DType::Q6_K;
-            else if (dw.type == cuda_detail::GgmlTensorType::F16)  w_dt = DType::F16;
-            else if (dw.type == cuda_detail::GgmlTensorType::F32)  w_dt = DType::F32;
-            out_weight_shapes[ti.name] = TensorShape{ti.dims, w_dt, nbytes};
+            const DType w_dt = cuda_detail::ggml_tensor_type_to_dtype(dw.type);
+            const size_t stored_bytes = (dw.type == cuda_detail::GgmlTensorType::F16) ? (dw.numel * sizeof(half))
+                                      : (dw.type == cuda_detail::GgmlTensorType::F32) ? (dw.numel * sizeof(float))
+                                      : nbytes;
+            out_weight_shapes[ti.name] = TensorShape{ti.dims, w_dt, stored_bytes};
             weights_[ti.name]          = std::move(dw);
         }
         std::fclose(fp);

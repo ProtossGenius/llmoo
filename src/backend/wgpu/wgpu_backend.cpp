@@ -54,7 +54,7 @@ inline uint16_t fp32_to_fp16(float f) noexcept {
         const uint32_t m = (mant | 0x00800000u) >> static_cast<uint32_t>(1 - new_exp);
         return static_cast<uint16_t>(sign | ((m + 0x00001000u) >> 13));
     }
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(new_exp) << 10) | ((mant + 0x00001000u) >> 13));
+    return static_cast<uint16_t>(sign | ((static_cast<uint32_t>(new_exp) << 10) + ((mant + 0x00001000u) >> 13)));
 }
 
 inline float fp16_to_fp32(uint16_t h) noexcept {
@@ -105,6 +105,11 @@ inline void get_scale_min_k4_host(int j, const uint8_t* q, uint8_t& d, uint8_t& 
         m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
     }
 }
+
+constexpr int8_t kValuesIq4NlHost[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113,
+};
 
 bool dequantize_host_to_f32(DType dtype, const uint8_t* raw, size_t numel, std::vector<float>& out) {
     out.resize(numel);
@@ -287,6 +292,104 @@ bool dequantize_host_to_f32(DType dtype, const uint8_t* raw, size_t numel, std::
             }
             return true;
         }
+        case DType::Q2_K: {
+            const size_t n_sb = numel / 256u;
+            for (size_t sb = 0; sb < n_sb; ++sb) {
+                const uint8_t* bp = raw + sb * 84u;
+                const uint8_t* scales = bp;
+                const uint8_t* qs = bp + 16u;
+                const float d    = rd_f16_le(bp + 80u);
+                const float dmin = rd_f16_le(bp + 82u);
+                float* y = out.data() + sb * 256u;
+                int is = 0;
+                for (int n = 0; n < 2; ++n) {
+                    const uint8_t* q = qs + n * 32;
+                    int shift = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        uint8_t sc = scales[is++];
+                        float dl = d * static_cast<float>(sc & 0x0Fu);
+                        float ml = dmin * static_cast<float>(sc >> 4);
+                        for (int l = 0; l < 16; ++l) *y++ = dl * static_cast<float>((q[l] >> shift) & 3u) - ml;
+                        sc = scales[is++];
+                        dl = d * static_cast<float>(sc & 0x0Fu);
+                        ml = dmin * static_cast<float>(sc >> 4);
+                        for (int l = 0; l < 16; ++l) *y++ = dl * static_cast<float>((q[l + 16] >> shift) & 3u) - ml;
+                        shift += 2;
+                    }
+                }
+            }
+            return true;
+        }
+        case DType::Q3_K: {
+            const size_t n_sb = numel / 256u;
+            constexpr uint32_t km1 = 0x03030303u, km2 = 0x0f0f0f0fu;
+            for (size_t sb = 0; sb < n_sb; ++sb) {
+                const uint8_t* bp = raw + sb * 110u;
+                const uint8_t* hm = bp;
+                const uint8_t* qs = bp + 32u;
+                const float d_all = rd_f16_le(bp + 108u);
+                uint32_t aux[4] = {};
+                std::memcpy(aux, bp + 96u, 12u);
+                const uint32_t tmp = aux[2];
+                aux[2] = ((aux[0] >> 4) & km2) | (((tmp >> 4) & km1) << 4);
+                aux[3] = ((aux[1] >> 4) & km2) | (((tmp >> 6) & km1) << 4);
+                aux[0] = (aux[0] & km2) | (((tmp >> 0) & km1) << 4);
+                aux[1] = (aux[1] & km2) | (((tmp >> 2) & km1) << 4);
+                uint8_t sc[16];
+                std::memcpy(sc, aux, 16u);
+                float* y = out.data() + sb * 256u;
+                uint8_t m = 1u;
+                int is = 0;
+                for (int n = 0; n < 2; ++n) {
+                    const uint8_t* q = qs + n * 32;
+                    int shift = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        float dl = d_all * static_cast<float>(static_cast<int>(sc[is++]) - 32);
+                        for (int l = 0; l < 16; ++l) *y++ = dl * static_cast<float>(static_cast<int>((q[l] >> shift) & 3u) - ((hm[l] & m) ? 0 : 4));
+                        dl = d_all * static_cast<float>(static_cast<int>(sc[is++]) - 32);
+                        for (int l = 0; l < 16; ++l) *y++ = dl * static_cast<float>(static_cast<int>((q[l + 16] >> shift) & 3u) - ((hm[l + 16] & m) ? 0 : 4));
+                        shift += 2;
+                        m = static_cast<uint8_t>(m << 1);
+                    }
+                }
+            }
+            return true;
+        }
+        case DType::IQ4_NL: {
+            const size_t n_blk = numel / 32u;
+            for (size_t b = 0; b < n_blk; ++b) {
+                const uint8_t* bp = raw + b * 18u;
+                const float d = rd_f16_le(bp);
+                const uint8_t* qs = bp + 2u;
+                for (size_t j = 0; j < 16u; ++j) {
+                    out[b * 32u + j]       = d * static_cast<float>(kValuesIq4NlHost[qs[j] & 0x0Fu]);
+                    out[b * 32u + j + 16u] = d * static_cast<float>(kValuesIq4NlHost[qs[j] >> 4u]);
+                }
+            }
+            return true;
+        }
+        case DType::IQ4_XS: {
+            const size_t n_sb = numel / 256u;
+            for (size_t sb = 0; sb < n_sb; ++sb) {
+                const uint8_t* bp = raw + sb * 136u;
+                const float d = rd_f16_le(bp);
+                const uint16_t sh = static_cast<uint16_t>(bp[2]) | (static_cast<uint16_t>(bp[3]) << 8);
+                const uint8_t* sl = bp + 4u;
+                const uint8_t* qs = bp + 8u;
+                float* y = out.data() + sb * 256u;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int ls = static_cast<int>((sl[ib / 2] >> (4 * (ib & 1))) & 0x0Fu) |
+                                   static_cast<int>(((sh >> (2 * ib)) & 3u) << 4);
+                    const float dl = d * static_cast<float>(ls - 32);
+                    const uint8_t* q = qs + ib * 16;
+                    for (int j = 0; j < 16; ++j) {
+                        y[ib * 32 + j]      = dl * static_cast<float>(kValuesIq4NlHost[q[j] & 0x0Fu]);
+                        y[ib * 32 + j + 16] = dl * static_cast<float>(kValuesIq4NlHost[q[j] >> 4u]);
+                    }
+                }
+            }
+            return true;
+        }
         default:
             return false;
     }
@@ -441,6 +544,118 @@ bool dequantize_split_quant_host_to_f32(DType dtype,
                         on[l + 32] = d * sc_p[is + 2] * q2;
                         on[l + 64] = d * sc_p[is + 4] * q3;
                         on[l + 96] = d * sc_p[is + 6] * q4;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    if (dtype == DType::Q2_K) {
+        const size_t n_sb = static_cast<size_t>(cols) / 256u;
+        for (int r = 0; r < rows; ++r) {
+            const uint8_t*  rq    = qs + static_cast<size_t>(r) * n_sb * 80u;
+            const uint32_t* rmeta = scales + static_cast<size_t>(r) * static_cast<size_t>(row_scale_u32);
+            float* dst = out.data() + static_cast<size_t>(r) * static_cast<size_t>(cols);
+            for (size_t sb = 0; sb < n_sb; ++sb) {
+                const uint8_t* sc_p = rq + sb * 80u;
+                const uint8_t* qs_p = sc_p + 16u;
+                const uint32_t dm   = rmeta[sb];
+                const float d    = fp16_to_fp32(static_cast<uint16_t>(dm & 0xFFFFu));
+                const float dmin = fp16_to_fp32(static_cast<uint16_t>(dm >> 16u));
+                float* y = dst + sb * 256u;
+                int is = 0;
+                for (int n = 0; n < 2; ++n) {
+                    const uint8_t* q = qs_p + n * 32;
+                    int shift = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        uint8_t sc = sc_p[is++];
+                        float dl = d * static_cast<float>(sc & 0x0Fu), ml = dmin * static_cast<float>(sc >> 4);
+                        for (int l = 0; l < 16; ++l) *y++ = dl * static_cast<float>((q[l] >> shift) & 3u) - ml;
+                        sc = sc_p[is++];
+                        dl = d * static_cast<float>(sc & 0x0Fu); ml = dmin * static_cast<float>(sc >> 4);
+                        for (int l = 0; l < 16; ++l) *y++ = dl * static_cast<float>((q[l + 16] >> shift) & 3u) - ml;
+                        shift += 2;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    if (dtype == DType::Q3_K) {
+        const size_t n_sb = static_cast<size_t>(cols) / 256u;
+        constexpr uint32_t km1 = 0x03030303u, km2 = 0x0f0f0f0fu;
+        for (int r = 0; r < rows; ++r) {
+            const uint8_t*  rq    = qs + static_cast<size_t>(r) * n_sb * 96u;
+            const uint32_t* rmeta = scales + static_cast<size_t>(r) * static_cast<size_t>(row_scale_u32);
+            float* dst = out.data() + static_cast<size_t>(r) * static_cast<size_t>(cols);
+            for (size_t sb = 0; sb < n_sb; ++sb) {
+                const uint8_t* hm = rq + sb * 96u;
+                const uint8_t* q_base = hm + 32u;
+                const uint32_t* mp = rmeta + sb * 4u;
+                const float d_all = fp16_to_fp32(static_cast<uint16_t>(mp[3] & 0xFFFFu));
+                uint32_t aux[4] = {mp[0], mp[1], mp[2], 0u};
+                const uint32_t tmp = aux[2];
+                aux[2] = ((aux[0] >> 4) & km2) | (((tmp >> 4) & km1) << 4);
+                aux[3] = ((aux[1] >> 4) & km2) | (((tmp >> 6) & km1) << 4);
+                aux[0] = (aux[0] & km2) | (((tmp >> 0) & km1) << 4);
+                aux[1] = (aux[1] & km2) | (((tmp >> 2) & km1) << 4);
+                uint8_t sc[16];
+                std::memcpy(sc, aux, 16u);
+                float* y = dst + sb * 256u;
+                uint8_t m = 1u;
+                int is = 0;
+                for (int n = 0; n < 2; ++n) {
+                    const uint8_t* q = q_base + n * 32;
+                    int shift = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        float dl = d_all * static_cast<float>(static_cast<int>(sc[is++]) - 32);
+                        for (int l = 0; l < 16; ++l) *y++ = dl * static_cast<float>(static_cast<int>((q[l] >> shift) & 3u) - ((hm[l] & m) ? 0 : 4));
+                        dl = d_all * static_cast<float>(static_cast<int>(sc[is++]) - 32);
+                        for (int l = 0; l < 16; ++l) *y++ = dl * static_cast<float>(static_cast<int>((q[l + 16] >> shift) & 3u) - ((hm[l + 16] & m) ? 0 : 4));
+                        shift += 2;
+                        m = static_cast<uint8_t>(m << 1);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    if (dtype == DType::IQ4_NL) {
+        const size_t n_blk = static_cast<size_t>(cols) / 32u;
+        for (int r = 0; r < rows; ++r) {
+            const uint8_t* rq = qs + static_cast<size_t>(r) * n_blk * 16u;
+            float* dst = out.data() + static_cast<size_t>(r) * static_cast<size_t>(cols);
+            for (size_t b = 0; b < n_blk; ++b) {
+                const float d = rd_packed_half(scales, row_scale_u32, static_cast<size_t>(r), b, false);
+                const uint8_t* bp = rq + b * 16u;
+                for (size_t j = 0; j < 16u; ++j) {
+                    dst[b * 32u + j]       = d * static_cast<float>(kValuesIq4NlHost[bp[j] & 0x0Fu]);
+                    dst[b * 32u + j + 16u] = d * static_cast<float>(kValuesIq4NlHost[bp[j] >> 4u]);
+                }
+            }
+        }
+        return true;
+    }
+    if (dtype == DType::IQ4_XS) {
+        const size_t n_sb = static_cast<size_t>(cols) / 256u;
+        for (int r = 0; r < rows; ++r) {
+            const uint8_t*  rq    = qs + static_cast<size_t>(r) * n_sb * 128u;
+            const uint32_t* rmeta = scales + static_cast<size_t>(r) * static_cast<size_t>(row_scale_u32);
+            float* dst = out.data() + static_cast<size_t>(r) * static_cast<size_t>(cols);
+            for (size_t sb = 0; sb < n_sb; ++sb) {
+                const uint32_t m0 = rmeta[sb * 2u + 0u];
+                const uint32_t m1 = rmeta[sb * 2u + 1u];
+                const float    d  = fp16_to_fp32(static_cast<uint16_t>(m0 & 0xFFFFu));
+                const uint32_t sh = m0 >> 16u;
+                const uint8_t* q_sb = rq + sb * 128u;
+                float* y = dst + sb * 256u;
+                for (uint32_t ib = 0; ib < 8u; ++ib) {
+                    const uint32_t ls = ((m1 >> (ib * 4u)) & 0x0Fu) | (((sh >> (ib * 2u)) & 3u) << 4u);
+                    const float dl = d * static_cast<float>(static_cast<int>(ls) - 32);
+                    const uint8_t* q = q_sb + ib * 16u;
+                    for (uint32_t j = 0; j < 16u; ++j) {
+                        y[ib * 32u + j]       = dl * static_cast<float>(kValuesIq4NlHost[q[j] & 0x0Fu]);
+                        y[ib * 32u + j + 16u] = dl * static_cast<float>(kValuesIq4NlHost[q[j] >> 4u]);
                     }
                 }
             }
@@ -1224,6 +1439,70 @@ struct WgpuBackend::Impl {
             }
             return;
         }
+        if (w.dtype == DType::Q2_K && w.is_split_quant && (K & 255u) == 0u) {
+            std::vector<BufferBinding> bs{bind_full(x), bind_full(w_buf), bind_full(w_scales), bbuf, rbuf, y};
+            if (!use_gemv) {
+                LinearExtParams p{M, N, K, hb, hr, 0u, w.row_scale_u32, 0u};
+                hal.dispatch(pipe("gemm_q2_k_tiled32x64", wgpu_shaders::kGemmQ2_KTiled32x64),
+                             bs, &p, sizeof(p), div_ceil_u32(N, 64u), div_ceil_u32(M, 32u), 1u);
+            } else {
+                const uint32_t n_wg = div_ceil_u32(N, 8u);
+                const uint32_t gx   = std::min<uint32_t>(n_wg, 32768u);
+                const uint32_t gy   = div_ceil_u32(n_wg, gx);
+                LinearExtParams p{M, N, K, hb, hr, gx, w.row_scale_u32, 0u};
+                hal.dispatch(pipe("gemv_q2_k_vec4", wgpu_shaders::kGemvQ2_KVec4),
+                             bs, &p, sizeof(p), gx, gy, M);
+            }
+            return;
+        }
+        if (w.dtype == DType::Q3_K && w.is_split_quant && (K & 255u) == 0u) {
+            std::vector<BufferBinding> bs{bind_full(x), bind_full(w_buf), bind_full(w_scales), bbuf, rbuf, y};
+            if (!use_gemv) {
+                LinearExtParams p{M, N, K, hb, hr, 0u, w.row_scale_u32, 0u};
+                hal.dispatch(pipe("gemm_q3_k_tiled32x64", wgpu_shaders::kGemmQ3_KTiled32x64),
+                             bs, &p, sizeof(p), div_ceil_u32(N, 64u), div_ceil_u32(M, 32u), 1u);
+            } else {
+                const uint32_t n_wg = div_ceil_u32(N, 8u);
+                const uint32_t gx   = std::min<uint32_t>(n_wg, 32768u);
+                const uint32_t gy   = div_ceil_u32(n_wg, gx);
+                LinearExtParams p{M, N, K, hb, hr, gx, w.row_scale_u32, 0u};
+                hal.dispatch(pipe("gemv_q3_k_vec4", wgpu_shaders::kGemvQ3_KVec4),
+                             bs, &p, sizeof(p), gx, gy, M);
+            }
+            return;
+        }
+        if (w.dtype == DType::IQ4_NL && w.is_split_quant && (K & 31u) == 0u) {
+            std::vector<BufferBinding> bs{bind_full(x), bind_full(w_buf), bind_full(w_scales), bbuf, rbuf, y};
+            if (!use_gemv) {
+                LinearExtParams p{M, N, K, hb, hr, 0u, w.row_scale_u32, 0u};
+                hal.dispatch(pipe("gemm_iq4_nl_tiled32x64", wgpu_shaders::kGemmIQ4_NLTiled32x64),
+                             bs, &p, sizeof(p), div_ceil_u32(N, 64u), div_ceil_u32(M, 32u), 1u);
+            } else {
+                const uint32_t n_wg = div_ceil_u32(N, 8u);
+                const uint32_t gx   = std::min<uint32_t>(n_wg, 32768u);
+                const uint32_t gy   = div_ceil_u32(n_wg, gx);
+                LinearExtParams p{M, N, K, hb, hr, gx, w.row_scale_u32, 0u};
+                hal.dispatch(pipe("gemv_iq4_nl_vec4", wgpu_shaders::kGemvIQ4_NLVec4),
+                             bs, &p, sizeof(p), gx, gy, M);
+            }
+            return;
+        }
+        if (w.dtype == DType::IQ4_XS && w.is_split_quant && (K & 255u) == 0u) {
+            std::vector<BufferBinding> bs{bind_full(x), bind_full(w_buf), bind_full(w_scales), bbuf, rbuf, y};
+            if (!use_gemv) {
+                LinearExtParams p{M, N, K, hb, hr, 0u, w.row_scale_u32, 0u};
+                hal.dispatch(pipe("gemm_iq4_xs_tiled32x64", wgpu_shaders::kGemmIQ4_XSTiled32x64),
+                             bs, &p, sizeof(p), div_ceil_u32(N, 64u), div_ceil_u32(M, 32u), 1u);
+            } else {
+                const uint32_t n_wg = div_ceil_u32(N, 8u);
+                const uint32_t gx   = std::min<uint32_t>(n_wg, 32768u);
+                const uint32_t gy   = div_ceil_u32(n_wg, gx);
+                LinearExtParams p{M, N, K, hb, hr, gx, w.row_scale_u32, 0u};
+                hal.dispatch(pipe("gemv_iq4_xs_vec4", wgpu_shaders::kGemvIQ4_XSVec4),
+                             bs, &p, sizeof(p), gx, gy, M);
+            }
+            return;
+        }
 
         // Legacy fallback for unaligned K
         dispatch_linear_quant_legacy(w.dtype, x, w_buf, bias, y, M, N, K, has_bias);
@@ -1675,24 +1954,36 @@ struct WgpuBackend::Impl {
             return true;
         }
 
-        // Path B: 16-byte-aligned Split Q8_0 / Q4_0 / Q5_0 / Q6_K (0% extra VRAM, lossless, auto row-sharded!)
+        // Path B: 16-byte-aligned Split Q8_0 / Q4_0 / Q5_0 / Q6_K / Q2_K / Q3_K / IQ4_NL / IQ4_XS (lossless, auto row-sharded!)
         if (td.dims.size() == 2 && raw_ptr != nullptr &&
-            ((td.dtype == DType::Q8_0 && (K % 32u) == 0u) ||
-             (td.dtype == DType::Q4_0 && (K % 32u) == 0u) ||
-             (td.dtype == DType::Q5_0 && (K % 32u) == 0u) ||
-             (td.dtype == DType::Q6_K && (K % 256u) == 0u))) {
+            ((td.dtype == DType::Q8_0   && (K % 32u)  == 0u) ||
+             (td.dtype == DType::Q4_0   && (K % 32u)  == 0u) ||
+             (td.dtype == DType::Q5_0   && (K % 32u)  == 0u) ||
+             (td.dtype == DType::IQ4_NL && (K % 32u)  == 0u) ||
+             (td.dtype == DType::Q2_K   && (K % 256u) == 0u) ||
+             (td.dtype == DType::Q3_K   && (K % 256u) == 0u) ||
+             (td.dtype == DType::Q6_K   && (K % 256u) == 0u) ||
+             (td.dtype == DType::IQ4_XS && (K % 256u) == 0u))) {
             const bool   is_q5_0    = (td.dtype == DType::Q5_0);
-            const size_t blk_elems  = (td.dtype == DType::Q6_K) ? 256u : 32u;
-            const size_t blk_stride = (td.dtype == DType::Q8_0) ? 34u
-                                    : (td.dtype == DType::Q4_0) ? 18u
-                                    : (td.dtype == DType::Q5_0) ? 22u : 210u;
-            const size_t qs_per_blk = (td.dtype == DType::Q8_0) ? 32u
-                                    : (td.dtype == DType::Q6_K) ? 208u : 16u;
+            const bool   is_q2_k    = (td.dtype == DType::Q2_K);
+            const bool   is_q3_k    = (td.dtype == DType::Q3_K);
+            const bool   is_iq4_xs  = (td.dtype == DType::IQ4_XS);
+            const size_t blk_elems  = dtype_block_elems(td.dtype);
+            const size_t blk_stride = dtype_block_bytes(td.dtype);
+            const size_t qs_per_blk = (td.dtype == DType::Q8_0)   ? 32u
+                                    : (td.dtype == DType::Q6_K)   ? 208u
+                                    : (td.dtype == DType::Q2_K)   ? 80u
+                                    : (td.dtype == DType::Q3_K)   ? 96u
+                                    : (td.dtype == DType::IQ4_XS) ? 128u : 16u;
             const size_t d_off      = (td.dtype == DType::Q6_K) ? 208u : 0u;
-            const size_t qs_off     = (td.dtype == DType::Q6_K) ? 0u : (is_q5_0 ? 6u : 2u);
+            const size_t qs_off     = (td.dtype == DType::Q6_K || is_q2_k || is_q3_k) ? 0u
+                                    : (is_iq4_xs ? 8u : (is_q5_0 ? 6u : 2u));
             const size_t n_blk      = K / blk_elems;
-            const uint32_t row_sc   = is_q5_0 ? static_cast<uint32_t>(n_blk + ((n_blk + 1u) / 2u))
-                                              : static_cast<uint32_t>((n_blk + 1u) / 2u);
+            const uint32_t row_sc   = is_q5_0   ? static_cast<uint32_t>(n_blk + ((n_blk + 1u) / 2u))
+                                    : is_q2_k   ? static_cast<uint32_t>(n_blk)
+                                    : is_q3_k   ? static_cast<uint32_t>(n_blk * 4u)
+                                    : is_iq4_xs ? static_cast<uint32_t>(n_blk * 2u)
+                                                : static_cast<uint32_t>((n_blk + 1u) / 2u);
             const size_t row_qs_bytes = n_blk * qs_per_blk;
             const size_t row_sc_bytes = static_cast<size_t>(row_sc) * sizeof(uint32_t);
             const size_t rps          = compute_rows_per_shard(N, row_qs_bytes, row_sc_bytes);
@@ -1710,9 +2001,20 @@ struct WgpuBackend::Impl {
                     for (size_t b = 0; b < n_blk; ++b) {
                         const uint8_t* bp = row_src + b * blk_stride;
                         std::memcpy(row_qs + b * qs_per_blk, bp + qs_off, qs_per_blk);
-                        const uint16_t d16 = static_cast<uint16_t>(bp[d_off]) |
-                                             (static_cast<uint16_t>(bp[d_off + 1u]) << 8);
-                        if (is_q5_0) {
+                        if (is_q2_k) {
+                            uint32_t dm = 0u;
+                            std::memcpy(&dm, bp + 80u, 4u);
+                            row_s[b] = dm;
+                        } else if (is_q3_k) {
+                            std::memcpy(row_s + b * 4u, bp + 96u, 12u);
+                            const uint16_t d16 = static_cast<uint16_t>(bp[108u]) |
+                                                 (static_cast<uint16_t>(bp[109u]) << 8);
+                            row_s[b * 4u + 3u] = static_cast<uint32_t>(d16);
+                        } else if (is_iq4_xs) {
+                            std::memcpy(row_s + b * 2u, bp + 0u, 8u);
+                        } else if (is_q5_0) {
+                            const uint16_t d16 = static_cast<uint16_t>(bp[0]) |
+                                                 (static_cast<uint16_t>(bp[1]) << 8);
                             uint32_t qh = 0u;
                             std::memcpy(&qh, bp + 2u, 4u);
                             row_s[b] = qh;
@@ -1722,6 +2024,8 @@ struct WgpuBackend::Impl {
                                 row_s[n_blk + (b >> 1u)] |= (static_cast<uint32_t>(d16) << 16);
                             }
                         } else {
+                            const uint16_t d16 = static_cast<uint16_t>(bp[d_off]) |
+                                                 (static_cast<uint16_t>(bp[d_off + 1u]) << 8);
                             if ((b & 1u) == 0u) {
                                 row_s[b >> 1u] = static_cast<uint32_t>(d16);
                             } else {
@@ -1732,7 +2036,7 @@ struct WgpuBackend::Impl {
                 }
                 out_qs = hal.create_buffer(align_up_16(std::max<size_t>(16u, qs_sz)), wgpu_hal::BUF_DEFAULT, td.name.c_str());
                 out_sc = hal.create_buffer(align_up_16(std::max<size_t>(16u, sc_sz)), wgpu_hal::BUF_DEFAULT,
-                                           is_q5_0 ? "llmoo_q5_0_meta" : "llmoo_q_sc");
+                                           (is_q5_0 || is_q3_k || is_iq4_xs) ? "llmoo_q_meta" : "llmoo_q_sc");
                 return out_qs.valid() && out_sc.valid() &&
                        (qs_sz == 0 || hal.write_buffer(out_qs, qs_buf_host.data(), qs_sz, 0)) &&
                        (sc_sz == 0 || hal.write_buffer(out_sc, sc_buf_host.data(), sc_sz, 0));
@@ -1835,10 +2139,14 @@ struct WgpuBackend::Impl {
             if (w->is_split_quant) {
                 EmbQuantParams p{L, D, V, w->row_scale_u32, 0u, row_start, row_count, 0u};
                 PipelineHandle ph{};
-                if (w->dtype == DType::Q8_0)      ph = pipe("emb_q8_0_split", wgpu_shaders::kEmbeddingQ8_0Split);
-                else if (w->dtype == DType::Q4_0) ph = pipe("emb_q4_0_split", wgpu_shaders::kEmbeddingQ4_0Split);
-                else if (w->dtype == DType::Q5_0) ph = pipe("emb_q5_0_split", wgpu_shaders::kEmbeddingQ5_0Split);
-                else                              ph = pipe("emb_q6_k_split", wgpu_shaders::kEmbeddingQ6_KSplit);
+                if (w->dtype == DType::Q8_0)        ph = pipe("emb_q8_0_split",   wgpu_shaders::kEmbeddingQ8_0Split);
+                else if (w->dtype == DType::Q4_0)   ph = pipe("emb_q4_0_split",   wgpu_shaders::kEmbeddingQ4_0Split);
+                else if (w->dtype == DType::Q5_0)   ph = pipe("emb_q5_0_split",   wgpu_shaders::kEmbeddingQ5_0Split);
+                else if (w->dtype == DType::Q2_K)   ph = pipe("emb_q2_k_split",   wgpu_shaders::kEmbeddingQ2_KSplit);
+                else if (w->dtype == DType::Q3_K)   ph = pipe("emb_q3_k_split",   wgpu_shaders::kEmbeddingQ3_KSplit);
+                else if (w->dtype == DType::IQ4_NL) ph = pipe("emb_iq4_nl_split", wgpu_shaders::kEmbeddingIQ4_NLSplit);
+                else if (w->dtype == DType::IQ4_XS) ph = pipe("emb_iq4_xs_split", wgpu_shaders::kEmbeddingIQ4_XSSplit);
+                else                                ph = pipe("emb_q6_k_split",   wgpu_shaders::kEmbeddingQ6_KSplit);
                 hal.dispatch(ph, {w_buf, w_sc, c.tokens_buf, out.buf},
                              &p, sizeof(p), div_ceil_u32(D, 256u), L, 1u);
                 return;
@@ -3905,6 +4213,38 @@ struct WgpuBackend::Impl {
             c.slots[act_nd.out] = y;
             return true;
         }
+        if (wg->dtype == DType::Q2_K && wg->is_split_quant && (K & 255u) == 0u) {
+            dispatch_gu(pipe("fused_gu_gemv_q2_k", wgpu_shaders::kFusedGateUpGemvQ2_K),
+                        pipe("fused_gu_gemm_q2_k", wgpu_shaders::kFusedGateUpGemmQ2_K),
+                        {x.buf, wg->buf, wg->scales_buf, wu->buf, wu->scales_buf, y.buf},
+                        wg->row_scale_u32, 0u, true);
+            c.slots[act_nd.out] = y;
+            return true;
+        }
+        if (wg->dtype == DType::Q3_K && wg->is_split_quant && (K & 255u) == 0u) {
+            dispatch_gu(pipe("fused_gu_gemv_q3_k", wgpu_shaders::kFusedGateUpGemvQ3_K),
+                        pipe("fused_gu_gemm_q3_k", wgpu_shaders::kFusedGateUpGemmQ3_K),
+                        {x.buf, wg->buf, wg->scales_buf, wu->buf, wu->scales_buf, y.buf},
+                        wg->row_scale_u32, 0u, true);
+            c.slots[act_nd.out] = y;
+            return true;
+        }
+        if (wg->dtype == DType::IQ4_NL && wg->is_split_quant && (K & 31u) == 0u) {
+            dispatch_gu(pipe("fused_gu_gemv_iq4_nl", wgpu_shaders::kFusedGateUpGemvIQ4_NL),
+                        pipe("fused_gu_gemm_iq4_nl", wgpu_shaders::kFusedGateUpGemmIQ4_NL),
+                        {x.buf, wg->buf, wg->scales_buf, wu->buf, wu->scales_buf, y.buf},
+                        wg->row_scale_u32, 0u, true);
+            c.slots[act_nd.out] = y;
+            return true;
+        }
+        if (wg->dtype == DType::IQ4_XS && wg->is_split_quant && (K & 255u) == 0u) {
+            dispatch_gu(pipe("fused_gu_gemv_iq4_xs", wgpu_shaders::kFusedGateUpGemvIQ4_XS),
+                        pipe("fused_gu_gemm_iq4_xs", wgpu_shaders::kFusedGateUpGemmIQ4_XS),
+                        {x.buf, wg->buf, wg->scales_buf, wu->buf, wu->scales_buf, y.buf},
+                        wg->row_scale_u32, 0u, true);
+            c.slots[act_nd.out] = y;
+            return true;
+        }
         return false;
     }
 
@@ -5272,6 +5612,18 @@ struct WgpuBackend::Impl {
                 } else if (w->dtype == DType::Q6_K) {
                     pipe("gemv_q6_k_vec4", wgpu_shaders::kGemvQ6_KVec4);
                     pipe("gemm_q6_k_tiled32x64", wgpu_shaders::kGemmQ6_KTiled32x64);
+                } else if (w->dtype == DType::Q2_K) {
+                    pipe("gemv_q2_k_vec4", wgpu_shaders::kGemvQ2_KVec4);
+                    pipe("gemm_q2_k_tiled32x64", wgpu_shaders::kGemmQ2_KTiled32x64);
+                } else if (w->dtype == DType::Q3_K) {
+                    pipe("gemv_q3_k_vec4", wgpu_shaders::kGemvQ3_KVec4);
+                    pipe("gemm_q3_k_tiled32x64", wgpu_shaders::kGemmQ3_KTiled32x64);
+                } else if (w->dtype == DType::IQ4_NL) {
+                    pipe("gemv_iq4_nl_vec4", wgpu_shaders::kGemvIQ4_NLVec4);
+                    pipe("gemm_iq4_nl_tiled32x64", wgpu_shaders::kGemmIQ4_NLTiled32x64);
+                } else if (w->dtype == DType::IQ4_XS) {
+                    pipe("gemv_iq4_xs_vec4", wgpu_shaders::kGemvIQ4_XSVec4);
+                    pipe("gemm_iq4_xs_tiled32x64", wgpu_shaders::kGemmIQ4_XSTiled32x64);
                 }
                 return;
             }
@@ -5309,10 +5661,14 @@ struct WgpuBackend::Impl {
                     if (w->is_mlx_affine) {
                         pipe("emb_mlx_affine", wgpu_shaders::kEmbeddingMlxAffine);
                     } else if (w->is_split_quant) {
-                        if (w->dtype == DType::Q8_0)      pipe("emb_q8_0_split", wgpu_shaders::kEmbeddingQ8_0Split);
-                        else if (w->dtype == DType::Q4_0) pipe("emb_q4_0_split", wgpu_shaders::kEmbeddingQ4_0Split);
-                        else if (w->dtype == DType::Q5_0) pipe("emb_q5_0_split", wgpu_shaders::kEmbeddingQ5_0Split);
-                        else                              pipe("emb_q6_k_split", wgpu_shaders::kEmbeddingQ6_KSplit);
+                        if (w->dtype == DType::Q8_0)        pipe("emb_q8_0_split",   wgpu_shaders::kEmbeddingQ8_0Split);
+                        else if (w->dtype == DType::Q4_0)   pipe("emb_q4_0_split",   wgpu_shaders::kEmbeddingQ4_0Split);
+                        else if (w->dtype == DType::Q5_0)   pipe("emb_q5_0_split",   wgpu_shaders::kEmbeddingQ5_0Split);
+                        else if (w->dtype == DType::Q2_K)   pipe("emb_q2_k_split",   wgpu_shaders::kEmbeddingQ2_KSplit);
+                        else if (w->dtype == DType::Q3_K)   pipe("emb_q3_k_split",   wgpu_shaders::kEmbeddingQ3_KSplit);
+                        else if (w->dtype == DType::IQ4_NL) pipe("emb_iq4_nl_split", wgpu_shaders::kEmbeddingIQ4_NLSplit);
+                        else if (w->dtype == DType::IQ4_XS) pipe("emb_iq4_xs_split", wgpu_shaders::kEmbeddingIQ4_XSSplit);
+                        else                                pipe("emb_q6_k_split",   wgpu_shaders::kEmbeddingQ6_KSplit);
                     } else {
                         switch (w->dtype) {
                             case DType::F32:  pipe("emb_f32",  wgpu_shaders::kEmbeddingF32);  break;
@@ -5405,6 +5761,18 @@ struct WgpuBackend::Impl {
                     } else if (wg->dtype == DType::Q6_K) {
                         pipe("fused_gu_gemv_q6_k", wgpu_shaders::kFusedGateUpGemvQ6_K);
                         pipe("fused_gu_gemm_q6_k", wgpu_shaders::kFusedGateUpGemmQ6_K);
+                    } else if (wg->dtype == DType::Q2_K) {
+                        pipe("fused_gu_gemv_q2_k", wgpu_shaders::kFusedGateUpGemvQ2_K);
+                        pipe("fused_gu_gemm_q2_k", wgpu_shaders::kFusedGateUpGemmQ2_K);
+                    } else if (wg->dtype == DType::Q3_K) {
+                        pipe("fused_gu_gemv_q3_k", wgpu_shaders::kFusedGateUpGemvQ3_K);
+                        pipe("fused_gu_gemm_q3_k", wgpu_shaders::kFusedGateUpGemmQ3_K);
+                    } else if (wg->dtype == DType::IQ4_NL) {
+                        pipe("fused_gu_gemv_iq4_nl", wgpu_shaders::kFusedGateUpGemvIQ4_NL);
+                        pipe("fused_gu_gemm_iq4_nl", wgpu_shaders::kFusedGateUpGemmIQ4_NL);
+                    } else if (wg->dtype == DType::IQ4_XS) {
+                        pipe("fused_gu_gemv_iq4_xs", wgpu_shaders::kFusedGateUpGemvIQ4_XS);
+                        pipe("fused_gu_gemm_iq4_xs", wgpu_shaders::kFusedGateUpGemmIQ4_XS);
                     }
                 } else if (wg->dtype == DType::Q4_K) {
                     pipe("fused_gu_gemv_q4_k", wgpu_shaders::kFusedGateUpGemvQ4_K);
@@ -5520,10 +5888,12 @@ TargetCapabilities WgpuBackend::capabilities() const {
     caps.fuse_elem_chain      = true;
     caps.fuse_moe_router_topk = true;
     caps.preferred_kv_dtype   = DType::F16;
-    caps.fast_quant_mask    = dtype_bit(DType::F32) | dtype_bit(DType::F16) | dtype_bit(DType::BF16) |
-                              dtype_bit(DType::Q8_0) | dtype_bit(DType::Q4_0) | dtype_bit(DType::Q4_1) |
-                              dtype_bit(DType::Q5_0) | dtype_bit(DType::Q5_1) |
-                              dtype_bit(DType::Q4_K) | dtype_bit(DType::Q5_K) | dtype_bit(DType::Q6_K);
+    caps.fast_quant_mask    = dtype_bit(DType::F32)    | dtype_bit(DType::F16)  | dtype_bit(DType::BF16) |
+                              dtype_bit(DType::Q8_0)   | dtype_bit(DType::Q4_0) | dtype_bit(DType::Q4_1) |
+                              dtype_bit(DType::Q5_0)   | dtype_bit(DType::Q5_1) |
+                              dtype_bit(DType::Q2_K)   | dtype_bit(DType::Q3_K) |
+                              dtype_bit(DType::Q4_K)   | dtype_bit(DType::Q5_K) | dtype_bit(DType::Q6_K) |
+                              dtype_bit(DType::IQ4_NL) | dtype_bit(DType::IQ4_XS);
     return caps;
 }
 
