@@ -1,3 +1,5 @@
+#!/usr/bin/env llmoo
+
 @arch("hunyuan_v1_dense", "hunyuan")
 
 @use("models/hunyuan/hunyuan.safetensors")

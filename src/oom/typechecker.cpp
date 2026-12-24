@@ -54,6 +54,8 @@ std::string OomType::to_string() const {
         case Kind::OptimizerSpec:  return "OptimizerSpec";
         case Kind::CheckpointSpec: return "CheckpointSpec";
         case Kind::TrainSpec:      return "TrainSpec";
+        case Kind::MoeSchedule:    return "MoeSchedule";
+        case Kind::ServingSchedule: return "ServingSchedule";
     }
     return "unknown";
 }
@@ -95,6 +97,8 @@ std::string OomType::human_type_label() const {
         case Kind::OptimizerSpec:  return "OptimizerSpec";
         case Kind::CheckpointSpec: return "CheckpointSpec";
         case Kind::TrainSpec:      return "TrainSpec";
+        case Kind::MoeSchedule:    return "MoeSchedule";
+        case Kind::ServingSchedule: return "ServingSchedule";
     }
     return "unknown";
 }
@@ -274,6 +278,13 @@ const std::vector<BuiltinOpDoc>& oom_builtin_op_docs() {
          {"prefix", "k_cache", "v_cache", "idx_k_cache"}},
         {"sparse_moe", "T[B, L, D] >> sparse_moe(prefix) -> T[B, L, D]",
          "Top-K Sparse Mixture-of-Experts with optional shared expert.", "sparse_moe(${1:b.mlp})", {"prefix"}},
+        {"topk", "T[.., E] >> topk(k: int, normalize?: bool, scale?: float) -> (f32[.., K], i32[.., K])",
+         "Select top-K router scores and expert indices per token, with optional probability normalization and scaling.",
+         "topk(k=${1:2}, normalize=${2:true}, scale=${3:1.0})", {"k", "normalize", "scale"}},
+        {"dispatch_experts", "T[.., D] >> dispatch_experts(idx: i32[.., K], probs: f32[.., K], experts_or_prefix, act?: string) -> T[.., D]",
+         "Route token hidden states to selected top-K experts (via 3 packed weights gate_w, up_w, down_w OR a layer prefix like b.mlp) and combine weighted outputs.",
+         "dispatch_experts(${1:idx}, ${2:probs}, ${3:b.mlp}, act=\"${4:swiglu}\")",
+         {"idx", "probs", "gate_w_or_prefix", "up_w", "down_w", "act"}},
         {"exists", "exists(weight_or_slot) -> bool",
          "Check whether a weight tensor exists in the loaded checkpoint (or a mutable tensor slot is initialized).",
          "exists(${1:w})", {"target"}},
@@ -320,6 +331,53 @@ const std::vector<BuiltinOpDoc>& oom_train_builtin_docs() {
          {"data", "optimizer", "loss", "epochs", "batch_size", "seed", "log_every", "log_format", "metrics", "checkpoint"}},
     };
     return kTrainDocs;
+}
+
+const std::vector<BuiltinOpDoc>& oom_moe_schedule_method_docs() {
+    static const std::vector<BuiltinOpDoc> kDocs = {
+        {"strategy", "s.strategy(mode: \"dropless_grouped_gemm\"|\"bucketed_grouped_gemm\"|\"token_choice\"|\"expert_choice\"|\"reference\")",
+         "Select the MoE expert execution strategy for the target MoE sub-function.",
+         "strategy(\"${1:dropless_grouped_gemm}\")", {"mode"}},
+        {"tile_align", "s.tile_align(block_m: int)",
+         "Align token buckets to block_m rows for coalesced grouped GEMM execution.",
+         "tile_align(block_m=${1:64})", {"block_m"}},
+        {"fuse_router_topk", "s.fuse_router_topk(enabled?: bool)",
+         "Fuse router scoring pointwise ops and Top-K selection into a single FusedMoeRouterTopK kernel.",
+         "fuse_router_topk(${1:true})", {"enabled"}},
+        {"fuse_gate_up_act", "s.fuse_gate_up_act(enabled?: bool)",
+         "Fuse expert gate/up projections and gated activation (SwiGLU/GeGLU) inside grouped GEMM.",
+         "fuse_gate_up_act(${1:true})", {"enabled"}},
+        {"combine_epilogue", "s.combine_epilogue(mode: \"weighted_reduce\"|\"scatter_add\"|\"atomic_add\"|\"fused_residual\")",
+         "Configure the weighted expert output scatter/reduce epilogue.",
+         "combine_epilogue(\"${1:weighted_reduce}\")", {"mode"}},
+    };
+    return kDocs;
+}
+
+const std::vector<BuiltinOpDoc>& oom_serving_schedule_method_docs() {
+    static const std::vector<BuiltinOpDoc> kDocs = {
+        {"ragged_batch", "s.ragged_batch(flatten?: bool, max_total_tokens?: int, explicit_pos_ids?: bool)",
+         "Enable continuous ragged batching across variable-length concurrent sequences.",
+         "ragged_batch(flatten=${1:true}, max_total_tokens=${2:8192}, explicit_pos_ids=${3:true})",
+         {"flatten", "max_total_tokens", "explicit_pos_ids"}},
+        {"page_cache", "s.page_cache(caches...: Append<T>, page_size?: int)",
+         "Virtualize Append KV caches into fixed-size physical pages (statically rejects Ring/Set caches with E060).",
+         "page_cache(${1:a.k_cache}, ${2:a.v_cache}, page_size=${3:16})",
+         {"k_cache", "v_cache", "page_size"}},
+        {"page_ring_cache", "s.page_ring_cache(caches...: Ring<T>, page_size?: int, window?: int)",
+         "Virtualize Ring sliding-window caches into paged ring blocks (statically rejects Append/Set caches with E060).",
+         "page_ring_cache(${1:a.k_swa_cache}, ${2:a.v_swa_cache}, page_size=${3:16}, window=${4:a.sliding_window})",
+         {"k_swa_cache", "v_swa_cache", "page_size", "window"}},
+        {"slot_state_cache", "s.slot_state_cache(caches...: Set<T>|Ring<T>, max_concurrent_seqs?: int)",
+         "Assign per-sequence physical state slots for Set/Ring recurrent/SSM caches (rejects Append caches with E060).",
+         "slot_state_cache(${1:a.ssm_conv}, ${2:a.ssm_state}, max_concurrent_seqs=${3:256})",
+         {"state_cache", "max_concurrent_seqs"}},
+        {"attention_kernel", "s.attention_kernel(prefill?: string, decode?: string, radix_prefix_cache?: bool)",
+         "Configure prefill/decode attention kernels and Radix prefix-tree page sharing.",
+         "attention_kernel(prefill=\"${1:ragged_flash_varlen}\", decode=\"${2:paged_split_kv}\", radix_prefix_cache=${3:true})",
+         {"prefill", "decode", "radix_prefix_cache"}},
+    };
+    return kDocs;
 }
 
 namespace {
@@ -402,10 +460,12 @@ std::optional<OomType> parse_scalar_type_ann(const std::string& name) {
     if (name == "string")         return OomType::scalar(OomType::Kind::String);
     if (name == "Config")         return OomType::scalar(OomType::Kind::Config);
     if (name == "Arch")           return OomType::scalar(OomType::Kind::Arch);
-    if (name == "DatasetSpec")    return OomType::scalar(OomType::Kind::DatasetSpec);
-    if (name == "OptimizerSpec")  return OomType::scalar(OomType::Kind::OptimizerSpec);
-    if (name == "CheckpointSpec") return OomType::scalar(OomType::Kind::CheckpointSpec);
-    if (name == "TrainSpec")      return OomType::scalar(OomType::Kind::TrainSpec);
+    if (name == "DatasetSpec")     return OomType::scalar(OomType::Kind::DatasetSpec);
+    if (name == "OptimizerSpec")   return OomType::scalar(OomType::Kind::OptimizerSpec);
+    if (name == "CheckpointSpec")  return OomType::scalar(OomType::Kind::CheckpointSpec);
+    if (name == "TrainSpec")       return OomType::scalar(OomType::Kind::TrainSpec);
+    if (name == "MoeSchedule")     return OomType::scalar(OomType::Kind::MoeSchedule);
+    if (name == "ServingSchedule") return OomType::scalar(OomType::Kind::ServingSchedule);
     return std::nullopt;
 }
 
@@ -448,6 +508,16 @@ struct ImportedOpInfo {
     BuiltinOpDoc                                 doc;
 };
 
+struct HelperFnInfo {
+    const HelperFn*         fn = nullptr;
+    size_t                  symbol_idx = 0;
+    int                     primary_tensor_param_idx = -1;
+    OomType                 primary_input_type;
+    std::vector<OomType>    param_types; // 1-to-1 with fn->params
+    OomType                 return_type;
+    BuiltinOpDoc            doc;
+};
+
 class TypeChecker {
 public:
     TypeChecker(const OomModule&                                        mod,
@@ -480,6 +550,7 @@ public:
             check_arch_fn();
         }
         check_imports();
+        check_helper_fns();
         if (mod_.forward_fn.present) {
             check_forward_fn();
         }
@@ -487,6 +558,7 @@ public:
             res_.has_train_fn = true;
             check_train_fn();
         }
+        check_optimize_fns();
 
         res_.ok = true;
         for (const auto& d : res_.diagnostics) {
@@ -1781,10 +1853,12 @@ private:
                 mod_.forward_fn.return_type.dtype,
                 eval_tensor_dims(mod_.forward_fn.return_type, /*allow_free_dim_symbols=*/true));
             res_.forward_return_type = expected_return_type_;
-            add_symbol({"forward", "", SymbolInfo::Kind::Function, expected_return_type_,
-                        "Model forward computation", mod_.forward_fn.name_span});
+            forward_fn_sym_idx_ = add_symbol({"forward", "", SymbolInfo::Kind::Function, expected_return_type_,
+                                              "Model forward computation", mod_.forward_fn.name_span});
         } else {
             expected_return_type_ = OomType::scalar(OomType::Kind::Error);
+            forward_fn_sym_idx_ = add_symbol({"forward", "", SymbolInfo::Kind::Function, expected_return_type_,
+                                              "Model forward computation", mod_.forward_fn.name_span});
             error(mod_.forward_fn.name_span,
                   "'fn forward' is missing an explicit output tensor type (`-> dtype[dims...]`)",
                   "E016",
@@ -1876,6 +1950,305 @@ private:
         arch_param_name_      = prev_arch_name;
         pop_scope();
         in_train_ = false;
+    }
+
+    // ------------------------------------------------------------------------
+    // 2c. Check User-Defined Helper Sub-Functions (`fn custom_moe(...) -> ...`)
+    // ------------------------------------------------------------------------
+    void check_helper_fns() {
+        for (const auto& hfn : mod_.helper_fns) {
+            if (is_builtin_op_name(hfn.name)) {
+                error(hfn.name_span,
+                      "Helper function name '" + hfn.name + "' collides with built-in operator",
+                      "E022",
+                      "reserved built-in name",
+                      "choose a different function name, e.g. `fn custom_" + hfn.name + "(...)`");
+                continue;
+            }
+            if (imported_ops_.count(hfn.name) || helper_fns_.count(hfn.name)) {
+                error(hfn.name_span,
+                      "Duplicate helper function name '" + hfn.name + "'",
+                      "E012",
+                      "duplicate function definition",
+                      "give each top-level helper function a unique name");
+                continue;
+            }
+
+            push_scope();
+            const std::string prev_arch_name = arch_param_name_;
+            const OomType     prev_expected  = expected_return_type_;
+            const bool        prev_return    = saw_return_;
+            const auto        prev_free_dims = free_dim_symbols_;
+            arch_param_name_ = "a";
+            free_dim_symbols_.clear();
+
+            HelperFnInfo info;
+            info.fn = &hfn;
+
+            for (size_t pi = 0; pi < hfn.params.size(); ++pi) {
+                const auto& p = hfn.params[pi];
+                OomType pty = OomType::scalar(OomType::Kind::Error);
+                std::string detail;
+                switch (p.kind) {
+                    case HelperParam::Kind::Arch:
+                        arch_param_name_ = p.name;
+                        pty = OomType::scalar(OomType::Kind::Arch);
+                        detail = "Architecture instance";
+                        if (arch_fn_sym_idx_.has_value() && p.type_span.end_col > p.type_span.col) {
+                            add_ref(p.type_span, *arch_fn_sym_idx_);
+                        }
+                        break;
+                    case HelperParam::Kind::Layer: {
+                        pty.kind = OomType::Kind::LayerRef;
+                        if (!p.layer_group.empty()) {
+                            pty.ref_name = p.layer_group;
+                            if (mod_.arch_fn.present && res_.layer_members.find(p.layer_group) == res_.layer_members.end()) {
+                                std::vector<std::string> lgroups;
+                                for (const auto& kv : res_.layer_members) lgroups.push_back(kv.first);
+                                std::string sug = suggest_closest(p.layer_group, lgroups);
+                                error(p.layer_group_span,
+                                      "Unknown layer group '" + p.layer_group + "' in 'Layer<" + p.layer_group + ">'",
+                                      "E026",
+                                      "unknown layer group",
+                                      sug.empty()
+                                          ? "declare `layer " + p.layer_group + "[n_layer](...)` in 'fn arch' or use shorthand `Layer`"
+                                          : ("did you mean `Layer<" + sug + ">`?"));
+                            } else if (auto sit = arch_member_sym_idx_.find(p.layer_group); sit != arch_member_sym_idx_.end()) {
+                                add_ref(p.layer_group_span, sit->second);
+                            }
+                        } else if (res_.layer_members.size() == 1) {
+                            pty.ref_name = res_.layer_members.begin()->first;
+                        }
+                        detail = "Layer instance";
+                        break;
+                    }
+                    case HelperParam::Kind::Prefix:
+                        pty = OomType::scalar(OomType::Kind::Prefix);
+                        detail = "Weight prefix";
+                        break;
+                    case HelperParam::Kind::Scalar:
+                        if (auto sc = parse_scalar_type_ann(p.type_name)) pty = *sc;
+                        detail = "Scalar parameter";
+                        break;
+                    case HelperParam::Kind::Tensor:
+                        if (p.tensor_type.has_value()) {
+                            pty = OomType::tensor(p.tensor_type->dtype,
+                                                  eval_tensor_dims(*p.tensor_type, /*allow_free_dim_symbols=*/true));
+                            if (info.primary_tensor_param_idx < 0) {
+                                info.primary_tensor_param_idx = static_cast<int>(pi);
+                                info.primary_input_type       = pty;
+                            }
+                        }
+                        detail = "Input tensor";
+                        break;
+                }
+                info.param_types.push_back(pty);
+                size_t sidx = add_symbol({p.name, hfn.name, SymbolInfo::Kind::Param, pty, detail, p.name_span});
+                define_var(p.name, {pty, false, sidx, p.name, std::nullopt, std::nullopt, std::nullopt});
+            }
+
+            if (info.primary_tensor_param_idx < 0) {
+                error(hfn.name_span,
+                      "Helper function 'fn " + hfn.name + "' must accept at least one tensor parameter",
+                      "E016",
+                      "missing tensor parameter",
+                      "add a tensor input parameter, e.g. `x: f32[.., a.n_embd]`");
+            }
+
+            if (hfn.has_return_type) {
+                info.return_type = OomType::tensor(
+                    hfn.return_type.dtype,
+                    eval_tensor_dims(hfn.return_type, /*allow_free_dim_symbols=*/true));
+            } else {
+                info.return_type = OomType::scalar(OomType::Kind::Error);
+            }
+
+            // Build signature & completion snippet
+            std::string call_arg_sig;
+            std::string snip = hfn.name + "(";
+            std::vector<std::string> param_names;
+            int snip_idx = 1;
+            for (size_t pi = 0; pi < hfn.params.size(); ++pi) {
+                if (static_cast<int>(pi) == info.primary_tensor_param_idx) continue;
+                const auto& p = hfn.params[pi];
+                if (!call_arg_sig.empty()) call_arg_sig += ", ";
+                call_arg_sig += p.name + ": " + info.param_types[pi].to_string();
+                param_names.push_back(p.name);
+                if (snip_idx > 1) snip += ", ";
+                snip += "${" + std::to_string(snip_idx++) + ":" + p.name + "}";
+            }
+            snip += ")";
+
+            info.doc.name      = hfn.name;
+            info.doc.signature = info.primary_input_type.to_string() + " >> " + hfn.name + "(" +
+                                 call_arg_sig + ") -> " + info.return_type.to_string();
+            info.doc.summary   = "User-defined helper sub-function (inlined zero-cost into IR).";
+            info.doc.snippet   = std::move(snip);
+            info.doc.params    = std::move(param_names);
+
+            info.symbol_idx = add_symbol({hfn.name, "", SymbolInfo::Kind::Function, info.return_type,
+                                          info.doc.signature, hfn.name_span});
+
+            expected_return_type_ = info.return_type;
+            saw_return_           = false;
+            for (const auto& st : hfn.body) {
+                check_fwd_stmt(st, hfn.name);
+            }
+            if (!saw_return_) {
+                error(hfn.name_span,
+                      "Helper function 'fn " + hfn.name + "' must end with a 'return' statement producing " +
+                          info.return_type.to_string(),
+                      "E029",
+                      "missing 'return' statement",
+                      "add `return <output_tensor>;` at the end of 'fn " + hfn.name + "'");
+            }
+
+            res_.helper_fn_docs.push_back(info.doc);
+            helper_fns_[hfn.name] = std::move(info);
+
+            arch_param_name_      = prev_arch_name;
+            expected_return_type_ = prev_expected;
+            saw_return_           = prev_return;
+            free_dim_symbols_     = prev_free_dims;
+            pop_scope();
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 2d. Check `@optimize(<target_fn>)` Schedule Functions (Phase 3A & 3B)
+    // ------------------------------------------------------------------------
+    void check_optimize_fns() {
+        for (const auto& opt : mod_.optimize_fns) {
+            // 1. Validate target function exists (`E058`)
+            bool target_valid = false;
+            std::optional<size_t> target_sym;
+            const bool is_forward_target = (opt.target_fn == "forward");
+
+            if (is_forward_target) {
+                if (mod_.forward_fn.present) {
+                    target_valid = true;
+                    target_sym   = forward_fn_sym_idx_;
+                }
+            } else if (auto hit = helper_fns_.find(opt.target_fn); hit != helper_fns_.end()) {
+                target_valid = true;
+                target_sym   = hit->second.symbol_idx;
+            } else if (auto iit = imported_ops_.find(opt.target_fn); iit != imported_ops_.end()) {
+                target_valid = true;
+                target_sym   = iit->second.symbol_idx;
+            }
+
+            if (!target_valid) {
+                std::vector<std::string> targets;
+                if (mod_.forward_fn.present) targets.push_back("forward");
+                for (const auto& kv : helper_fns_) targets.push_back(kv.first);
+                for (const auto& kv : imported_ops_) targets.push_back(kv.first);
+                std::string sug = suggest_closest(opt.target_fn, targets);
+                error(opt.target_fn_span,
+                      "@optimize(" + opt.target_fn + "): unknown target function '" + opt.target_fn + "'",
+                      "E058",
+                      "target function not found in module",
+                      sug.empty()
+                          ? "target must be 'forward' (for ServingSchedule) or a declared helper sub-function (for MoeSchedule)"
+                          : ("did you mean `@optimize(" + sug + ")`?"));
+            } else if (target_sym.has_value()) {
+                add_ref(opt.target_fn_span, *target_sym);
+            }
+
+            add_hover(opt.attr_span,
+                      "```oom\n@optimize(" + opt.target_fn + ")\n```\n" +
+                          (is_forward_target
+                               ? "Attach a `ServingSchedule` (continuous ragged batching & paged KV / slot-state virtualization) to `fn forward`."
+                               : "Attach a `MoeSchedule` (grouped GEMM tiling & router/TopK fusion) to `" + opt.target_fn + "`."));
+
+            // 2. Validate parameters & schedule kind match target (`E059`)
+            in_optimize_ = true;
+            push_scope();
+            const std::string prev_arch_name = arch_param_name_;
+            arch_param_name_ = "a";
+
+            const OomType fn_sched_ty = OomType::scalar(
+                (opt.schedule_kind == ScheduleKind::Serving) ? OomType::Kind::ServingSchedule
+                                                             : OomType::Kind::MoeSchedule);
+            add_symbol({opt.name, "", SymbolInfo::Kind::Function, fn_sched_ty,
+                        "@optimize(" + opt.target_fn + ") schedule", opt.name_span});
+
+            int moe_param_count     = 0;
+            int serving_param_count = 0;
+            int arch_param_count    = 0;
+
+            for (const auto& p : opt.params) {
+                if (p.kind == OptimizeParam::Kind::MoeSchedule) {
+                    ++moe_param_count;
+                    OomType st = OomType::scalar(OomType::Kind::MoeSchedule);
+                    size_t sidx = add_symbol({p.name, opt.name, SymbolInfo::Kind::Param, st,
+                                              "MoE optimization schedule", p.name_span});
+                    define_var(p.name, {st, false, sidx, "", std::nullopt, std::nullopt, std::nullopt});
+                    if (is_forward_target) {
+                        error(p.type_span,
+                              "@optimize(forward) expects a 'ServingSchedule' parameter, got 'MoeSchedule'",
+                              "E059",
+                              "incompatible schedule type for @optimize(forward)",
+                              "change parameter type to `ServingSchedule`, e.g. `fn " + opt.name + "(s: ServingSchedule, a: Arch)`");
+                    }
+                } else if (p.kind == OptimizeParam::Kind::ServingSchedule) {
+                    ++serving_param_count;
+                    OomType st = OomType::scalar(OomType::Kind::ServingSchedule);
+                    size_t sidx = add_symbol({p.name, opt.name, SymbolInfo::Kind::Param, st,
+                                              "Serving & PagedAttention optimization schedule", p.name_span});
+                    define_var(p.name, {st, false, sidx, "", std::nullopt, std::nullopt, std::nullopt});
+                    if (!is_forward_target && target_valid) {
+                        error(p.type_span,
+                              "@optimize(" + opt.target_fn + ") expects a 'MoeSchedule' parameter; 'ServingSchedule' is only valid for '@optimize(forward)'",
+                              "E059",
+                              "incompatible schedule type",
+                              "change parameter type to `MoeSchedule`, or target `@optimize(forward)` for `ServingSchedule`");
+                    }
+                } else if (p.kind == OptimizeParam::Kind::Arch) {
+                    ++arch_param_count;
+                    arch_param_name_ = p.name;
+                    OomType at = OomType::scalar(OomType::Kind::Arch);
+                    size_t sidx = add_symbol({p.name, opt.name, SymbolInfo::Kind::Param, at,
+                                              "Architecture instance", p.name_span});
+                    define_var(p.name, {at, false, sidx, "", std::nullopt, std::nullopt, std::nullopt});
+                    if (arch_fn_sym_idx_.has_value() && p.type_span.end_col > p.type_span.col) {
+                        add_ref(p.type_span, *arch_fn_sym_idx_);
+                    }
+                } else {
+                    error(p.type_span,
+                          "Invalid parameter type '" + p.type_name + "' in '@optimize' function (expected 'MoeSchedule', 'ServingSchedule', or 'Arch')",
+                          "E059",
+                          "unsupported schedule parameter type",
+                          is_forward_target
+                              ? "use `(s: ServingSchedule, a: Arch)`"
+                              : "use `(s: MoeSchedule)`");
+                }
+            }
+
+            if (moe_param_count + serving_param_count != 1) {
+                error(opt.name_span,
+                      "'@optimize' function '" + opt.name + "' must declare exactly one schedule parameter ('MoeSchedule' or 'ServingSchedule')",
+                      "E059",
+                      "missing or duplicate schedule parameter",
+                      is_forward_target
+                          ? "declare `fn " + opt.name + "(s: ServingSchedule, a: Arch) { ... }`"
+                          : "declare `fn " + opt.name + "(s: MoeSchedule) { ... }`");
+            }
+            if (arch_param_count > 1) {
+                error(opt.name_span,
+                      "Duplicate 'Arch' parameter in '@optimize' function '" + opt.name + "'",
+                      "E059",
+                      "duplicate Arch parameter",
+                      "pass at most one `a: Arch` parameter");
+            }
+
+            for (const auto& st : opt.body) {
+                check_fwd_stmt(st, opt.name);
+            }
+
+            arch_param_name_ = prev_arch_name;
+            pop_scope();
+            in_optimize_ = false;
+        }
     }
 
     void check_fwd_stmt(const StmtPtr& st, const std::string& container) {
@@ -2187,6 +2560,20 @@ private:
                     return it->second.type;
                 }
                 if (base.kind == OomType::Kind::LayerRef) {
+                    if (base.ref_name.empty()) {
+                        // Shorthand `b: Layer`: search across declared layer groups
+                        for (const auto& [lname, members] : res_.layer_members) {
+                            for (const auto& m : members) {
+                                if (m.name == e->str_val) {
+                                    auto sit = layer_member_sym_idx_[lname].find(m.name);
+                                    if (sit != layer_member_sym_idx_[lname].end()) {
+                                        add_ref(e->span, sit->second);
+                                    }
+                                    return m.type;
+                                }
+                            }
+                        }
+                    }
                     auto lit = res_.layer_members.find(base.ref_name);
                     if (lit != res_.layer_members.end()) {
                         for (const auto& m : lit->second) {
@@ -2874,11 +3261,405 @@ private:
         return OomType::scalar(OomType::Kind::TrainSpec);
     }
 
+    OomType check_moe_schedule_method(const ExprPtr& call, const std::string& m) {
+        for (const auto& doc : oom_moe_schedule_method_docs()) {
+            if (doc.name == m) {
+                add_hover(call->lhs->span, "```oom\n" + doc.signature + "\n```\n" + doc.summary);
+                break;
+            }
+        }
+        if (!in_optimize_) {
+            error(call->span,
+                  "MoeSchedule method '." + m + "(...)' can only be called inside an '@optimize(...)' function",
+                  "E059", "schedule method outside @optimize",
+                  "move this call into an `@optimize(<target_fn>) fn opt_moe(s: MoeSchedule) { ... }` block");
+        }
+
+        std::vector<OomType> arg_tys;
+        arg_tys.reserve(call->args.size());
+        for (const auto& a : call->args) arg_tys.push_back(check_expr(a.value));
+
+        if (m == "strategy") {
+            static const std::vector<std::string> kValid = {
+                "dropless_grouped_gemm", "bucketed_grouped_gemm", "token_choice", "expert_choice", "reference"
+            };
+            if (call->args.size() != 1) {
+                error(call->span, "s.strategy(...) expects exactly 1 string argument",
+                      "E059", "wrong argument count", "example: `s.strategy(\"dropless_grouped_gemm\")`");
+                return OomType::scalar(OomType::Kind::Unknown);
+            }
+            const auto& a = call->args[0];
+            if (!a.name.empty() && a.name != "mode" && a.name != "name" && a.name != "strategy") {
+                error(a.name_span, "Unknown argument '" + a.name + "' in s.strategy()",
+                      "E059", "unknown argument", "pass a strategy string, e.g. `s.strategy(\"dropless_grouped_gemm\")`");
+            } else if (arg_tys[0].kind != OomType::Kind::String && arg_tys[0].kind != OomType::Kind::Error) {
+                error(a.value->span, "s.strategy() expects string, got " + arg_tys[0].to_string(),
+                      "E059", "expected string", "example: `s.strategy(\"dropless_grouped_gemm\")`");
+            } else if (auto sv = try_const_str(a.value);
+                       sv.has_value() && std::find(kValid.begin(), kValid.end(), *sv) == kValid.end()) {
+                std::string sug = suggest_closest(*sv, kValid);
+                error(a.value->span,
+                      "Unknown MoE schedule strategy '" + *sv + "' (supported: dropless_grouped_gemm, bucketed_grouped_gemm, token_choice, expert_choice, reference)",
+                      "E059", "unsupported MoE strategy",
+                      sug.empty() ? "use `s.strategy(\"dropless_grouped_gemm\")`" : ("did you mean `\"" + sug + "\"`?"));
+            }
+            return OomType::scalar(OomType::Kind::Unknown);
+        }
+
+        if (m == "tile_align") {
+            if (call->args.size() != 1) {
+                error(call->span, "s.tile_align(block_m=...) expects 1 int argument",
+                      "E059", "wrong argument count", "example: `s.tile_align(block_m=64)`");
+                return OomType::scalar(OomType::Kind::Unknown);
+            }
+            const auto& a = call->args[0];
+            if (!a.name.empty() && a.name != "block_m") {
+                error(a.name_span, "Unknown argument '" + a.name + "' in s.tile_align() (expected 'block_m')",
+                      "E059", "unknown argument", "use `s.tile_align(block_m=64)`");
+            } else if (arg_tys[0].kind != OomType::Kind::Int && arg_tys[0].kind != OomType::Kind::Error) {
+                error(a.value->span, "s.tile_align() 'block_m' must be int, got " + arg_tys[0].to_string(),
+                      "E059", "expected int", "example: `s.tile_align(block_m=64)`");
+            } else if (auto iv = try_const_int(a.value); iv.has_value() && *iv <= 0) {
+                error(a.value->span, "s.tile_align() 'block_m' must be > 0, got " + std::to_string(*iv),
+                      "E059", "non-positive block_m", "use a positive tile size such as `block_m=64`");
+            }
+            return OomType::scalar(OomType::Kind::Unknown);
+        }
+
+        if (m == "fuse_router_topk" || m == "fuse_gate_up_act") {
+            if (call->args.size() > 1) {
+                error(call->span, "s." + m + "(enabled?) expects 0 or 1 bool argument",
+                      "E059", "too many arguments", "example: `s." + m + "(true)`");
+                return OomType::scalar(OomType::Kind::Unknown);
+            }
+            if (call->args.size() == 1) {
+                const auto& a = call->args[0];
+                if (!a.name.empty() && a.name != "enabled" && a.name != "enable") {
+                    error(a.name_span, "Unknown argument '" + a.name + "' in s." + m + "()",
+                          "E059", "unknown argument", "example: `s." + m + "(true)`");
+                } else if (arg_tys[0].kind != OomType::Kind::Bool && arg_tys[0].kind != OomType::Kind::Error) {
+                    error(a.value->span, "s." + m + "() expects bool, got " + arg_tys[0].to_string(),
+                          "E059", "expected bool", "pass `true` or `false`");
+                }
+            }
+            return OomType::scalar(OomType::Kind::Unknown);
+        }
+
+        if (m == "combine_epilogue") {
+            static const std::vector<std::string> kValid = {
+                "weighted_reduce", "scatter_add", "atomic_add", "fused_residual"
+            };
+            if (call->args.size() != 1) {
+                error(call->span, "s.combine_epilogue(...) expects exactly 1 string argument",
+                      "E059", "wrong argument count", "example: `s.combine_epilogue(\"weighted_reduce\")`");
+                return OomType::scalar(OomType::Kind::Unknown);
+            }
+            const auto& a = call->args[0];
+            if (!a.name.empty() && a.name != "mode" && a.name != "epilogue") {
+                error(a.name_span, "Unknown argument '" + a.name + "' in s.combine_epilogue()",
+                      "E059", "unknown argument", "example: `s.combine_epilogue(\"weighted_reduce\")`");
+            } else if (arg_tys[0].kind != OomType::Kind::String && arg_tys[0].kind != OomType::Kind::Error) {
+                error(a.value->span, "s.combine_epilogue() expects string, got " + arg_tys[0].to_string(),
+                      "E059", "expected string", "example: `s.combine_epilogue(\"weighted_reduce\")`");
+            } else if (auto sv = try_const_str(a.value);
+                       sv.has_value() && std::find(kValid.begin(), kValid.end(), *sv) == kValid.end()) {
+                std::string sug = suggest_closest(*sv, kValid);
+                error(a.value->span,
+                      "Unknown MoE combine_epilogue mode '" + *sv + "' (supported: weighted_reduce, scatter_add, atomic_add, fused_residual)",
+                      "E059", "unsupported combine epilogue",
+                      sug.empty() ? "use `s.combine_epilogue(\"weighted_reduce\")`" : ("did you mean `\"" + sug + "\"`?"));
+            }
+            return OomType::scalar(OomType::Kind::Unknown);
+        }
+
+        static const std::vector<std::string> kMethods = {
+            "strategy", "tile_align", "fuse_router_topk", "fuse_gate_up_act", "combine_epilogue"
+        };
+        std::string sug = suggest_closest(m, kMethods);
+        error(call->span,
+              "Unknown MoeSchedule method '." + m + "(...)'",
+              "E059", "invalid MoeSchedule method",
+              sug.empty()
+                  ? "valid MoeSchedule methods are: strategy, tile_align, fuse_router_topk, fuse_gate_up_act, combine_epilogue"
+                  : ("did you mean `s." + sug + "(...)`?"));
+        return OomType::scalar(OomType::Kind::Error);
+    }
+
+    OomType check_serving_schedule_method(const ExprPtr& call, const std::string& m) {
+        for (const auto& doc : oom_serving_schedule_method_docs()) {
+            if (doc.name == m) {
+                add_hover(call->lhs->span, "```oom\n" + doc.signature + "\n```\n" + doc.summary);
+                break;
+            }
+        }
+        if (!in_optimize_) {
+            error(call->span,
+                  "ServingSchedule method '." + m + "(...)' can only be called inside '@optimize(forward)'",
+                  "E059", "schedule method outside @optimize(forward)",
+                  "move this call into `@optimize(forward) fn opt_serving(s: ServingSchedule, a: Arch) { ... }`");
+        }
+
+        std::vector<OomType> arg_tys;
+        arg_tys.reserve(call->args.size());
+        for (const auto& a : call->args) arg_tys.push_back(check_expr(a.value));
+
+        if (m == "ragged_batch") {
+            static const std::vector<std::string> kKeys = {"flatten", "max_total_tokens", "explicit_pos_ids"};
+            for (size_t i = 0; i < call->args.size(); ++i) {
+                const auto& a = call->args[i];
+                const auto& t = arg_tys[i];
+                if (a.name.empty()) {
+                    error(a.value->span, "s.ragged_batch() arguments must be named `key=value`",
+                          "E059", "expected named argument",
+                          "example: `s.ragged_batch(flatten=true, max_total_tokens=8192, explicit_pos_ids=true)`");
+                    continue;
+                }
+                if (a.name == "flatten" || a.name == "explicit_pos_ids") {
+                    if (t.kind != OomType::Kind::Bool && t.kind != OomType::Kind::Error) {
+                        error(a.value->span, "s.ragged_batch() '" + a.name + "' must be bool, got " + t.to_string(),
+                              "E059", "expected bool", "set `" + a.name + "=true` or `false`");
+                    }
+                } else if (a.name == "max_total_tokens") {
+                    if (t.kind != OomType::Kind::Int && t.kind != OomType::Kind::Error) {
+                        error(a.value->span, "s.ragged_batch() 'max_total_tokens' must be int, got " + t.to_string(),
+                              "E059", "expected int", "example: `max_total_tokens=8192`");
+                    } else if (auto iv = try_const_int(a.value); iv.has_value() && *iv <= 0) {
+                        error(a.value->span, "s.ragged_batch() 'max_total_tokens' must be > 0",
+                              "E059", "non-positive token budget", "set a positive token count such as `max_total_tokens=8192`");
+                    }
+                } else {
+                    std::string sug = suggest_closest(a.name, kKeys);
+                    error(a.name_span, "Unknown argument '" + a.name + "' in s.ragged_batch()",
+                          "E059", "unknown argument",
+                          sug.empty() ? "valid arguments: flatten, max_total_tokens, explicit_pos_ids"
+                                      : ("did you mean '" + sug + "'?"));
+                }
+            }
+            return OomType::scalar(OomType::Kind::Unknown);
+        }
+
+        if (m == "page_cache") {
+            int cache_count = 0;
+            for (size_t i = 0; i < call->args.size(); ++i) {
+                const auto& a = call->args[i];
+                const auto& t = arg_tys[i];
+                if (!a.name.empty()) {
+                    if (a.name == "page_size") {
+                        if (t.kind != OomType::Kind::Int && t.kind != OomType::Kind::Error) {
+                            error(a.value->span, "s.page_cache() 'page_size' must be int, got " + t.to_string(),
+                                  "E059", "expected int", "example: `page_size=16`");
+                        } else if (auto iv = try_const_int(a.value); iv.has_value() && *iv <= 0) {
+                            error(a.value->span, "s.page_cache() 'page_size' must be > 0",
+                                  "E059", "non-positive page_size", "use a positive page size such as `page_size=16`");
+                        }
+                    } else {
+                        error(a.name_span, "Unknown named argument '" + a.name + "' in s.page_cache()",
+                              "E059", "unknown argument", "example: `s.page_cache(a.k_cache, a.v_cache, page_size=16)`");
+                    }
+                    continue;
+                }
+                ++cache_count;
+                if (t.kind == OomType::Kind::Error) continue;
+                if (t.kind != OomType::Kind::Cache) {
+                    error(a.value->span,
+                          "s.page_cache() expects an Append cache argument, got " + t.to_string(),
+                          "E059", "expected Cache argument",
+                          "pass Append KV caches declared in 'fn arch', e.g. `s.page_cache(a.k_cache, a.v_cache, page_size=16)`");
+                    continue;
+                }
+                if (t.cache_mode != CacheMode::Append) {
+                    std::string hint = (t.cache_mode == CacheMode::Set)
+                                           ? ("Set caches store fixed per-sequence recurrent/SSM state and cannot be token-paged; use `s.slot_state_cache(a." + t.ref_name + ", max_concurrent_seqs=256)` instead")
+                                           : ("Ring caches use fixed-window ring addressing; use `s.page_ring_cache(a." + t.ref_name + ", page_size=16, window=...)` instead");
+                    error(a.value->span,
+                          "s.page_cache() requires an 'Append' cache, but '" + t.ref_name +
+                              "' has cache mode '" + cache_mode_name(t.cache_mode) + "' (" + t.to_string() + ")",
+                          "E060",
+                          "cannot page non-Append cache (" + std::string(cache_mode_name(t.cache_mode)) + ")",
+                          hint);
+                }
+            }
+            if (cache_count == 0) {
+                error(call->span, "s.page_cache() requires at least one Append cache argument",
+                      "E059", "missing cache argument", "example: `s.page_cache(a.k_cache, a.v_cache, page_size=16)`");
+            }
+            return OomType::scalar(OomType::Kind::Unknown);
+        }
+
+        if (m == "page_ring_cache") {
+            int cache_count = 0;
+            for (size_t i = 0; i < call->args.size(); ++i) {
+                const auto& a = call->args[i];
+                const auto& t = arg_tys[i];
+                if (!a.name.empty()) {
+                    if (a.name == "page_size" || a.name == "window") {
+                        if (t.kind != OomType::Kind::Int && t.kind != OomType::Kind::Error) {
+                            error(a.value->span, "s.page_ring_cache() '" + a.name + "' must be int, got " + t.to_string(),
+                                  "E059", "expected int", "example: `s.page_ring_cache(a.k_swa_cache, a.v_swa_cache, page_size=16, window=a.sliding_window)`");
+                        } else if (auto iv = try_const_int(a.value); iv.has_value() && *iv <= 0) {
+                            error(a.value->span, "s.page_ring_cache() '" + a.name + "' must be > 0",
+                                  "E059", "non-positive value", "pass a positive integer");
+                        }
+                    } else {
+                        error(a.name_span, "Unknown named argument '" + a.name + "' in s.page_ring_cache()",
+                              "E059", "unknown argument", "valid named arguments: page_size, window");
+                    }
+                    continue;
+                }
+                ++cache_count;
+                if (t.kind == OomType::Kind::Error) continue;
+                if (t.kind != OomType::Kind::Cache) {
+                    error(a.value->span,
+                          "s.page_ring_cache() expects a Ring cache argument, got " + t.to_string(),
+                          "E059", "expected Cache argument",
+                          "pass Ring sliding-window caches, e.g. `s.page_ring_cache(a.k_swa_cache, a.v_swa_cache, page_size=16, window=a.sliding_window)`");
+                    continue;
+                }
+                if (t.cache_mode != CacheMode::Ring) {
+                    std::string hint = (t.cache_mode == CacheMode::Append)
+                                           ? ("Append KV caches grow unboundedly; use `s.page_cache(a." + t.ref_name + ", page_size=16)` instead")
+                                           : ("Set caches hold per-sequence recurrent/SSM state; use `s.slot_state_cache(a." + t.ref_name + ", max_concurrent_seqs=256)` instead");
+                    error(a.value->span,
+                          "s.page_ring_cache() requires a 'Ring' cache, but '" + t.ref_name +
+                              "' has cache mode '" + cache_mode_name(t.cache_mode) + "' (" + t.to_string() + ")",
+                          "E060",
+                          "cannot ring-page non-Ring cache (" + std::string(cache_mode_name(t.cache_mode)) + ")",
+                          hint);
+                }
+            }
+            if (cache_count == 0) {
+                error(call->span, "s.page_ring_cache() requires at least one Ring cache argument",
+                      "E059", "missing cache argument", "example: `s.page_ring_cache(a.k_swa_cache, a.v_swa_cache, page_size=16, window=a.sliding_window)`");
+            }
+            return OomType::scalar(OomType::Kind::Unknown);
+        }
+
+        if (m == "slot_state_cache") {
+            int cache_count = 0;
+            for (size_t i = 0; i < call->args.size(); ++i) {
+                const auto& a = call->args[i];
+                const auto& t = arg_tys[i];
+                if (!a.name.empty()) {
+                    if (a.name == "max_concurrent_seqs") {
+                        if (t.kind != OomType::Kind::Int && t.kind != OomType::Kind::Error) {
+                            error(a.value->span, "s.slot_state_cache() 'max_concurrent_seqs' must be int, got " + t.to_string(),
+                                  "E059", "expected int", "example: `max_concurrent_seqs=256`");
+                        } else if (auto iv = try_const_int(a.value); iv.has_value() && *iv <= 0) {
+                            error(a.value->span, "s.slot_state_cache() 'max_concurrent_seqs' must be > 0",
+                                  "E059", "non-positive max_concurrent_seqs", "set a positive sequence slot count such as `max_concurrent_seqs=256`");
+                        }
+                    } else {
+                        error(a.name_span, "Unknown named argument '" + a.name + "' in s.slot_state_cache()",
+                              "E059", "unknown argument", "valid named argument: max_concurrent_seqs");
+                    }
+                    continue;
+                }
+                ++cache_count;
+                if (t.kind == OomType::Kind::Error) continue;
+                if (t.kind != OomType::Kind::Cache) {
+                    error(a.value->span,
+                          "s.slot_state_cache() expects a Set or Ring state cache argument, got " + t.to_string(),
+                          "E059", "expected Cache argument",
+                          "example: `s.slot_state_cache(a.ssm_conv, a.ssm_state, max_concurrent_seqs=256)`");
+                    continue;
+                }
+                if (t.cache_mode != CacheMode::Set && t.cache_mode != CacheMode::Ring) {
+                    error(a.value->span,
+                          "s.slot_state_cache() requires a 'Set' or 'Ring' state cache, but '" + t.ref_name +
+                              "' is an 'Append' cache (" + t.to_string() + ")",
+                          "E060",
+                          "Append cache should use page_cache()",
+                          "use `s.page_cache(a." + t.ref_name + ", page_size=16)` for variable-length Append KV caches");
+                }
+            }
+            if (cache_count == 0) {
+                error(call->span, "s.slot_state_cache() requires at least one Set or Ring cache argument",
+                      "E059", "missing cache argument", "example: `s.slot_state_cache(a.ssm_conv, a.ssm_state, max_concurrent_seqs=256)`");
+            }
+            return OomType::scalar(OomType::Kind::Unknown);
+        }
+
+        if (m == "attention_kernel") {
+            static const std::vector<std::string> kKeys = {"prefill", "decode", "radix_prefix_cache"};
+            static const std::vector<std::string> kPrefill = {
+                "ragged_flash_varlen", "flash_varlen", "paged_prefill", "reference"
+            };
+            static const std::vector<std::string> kDecode = {
+                "paged_split_kv", "paged_attention", "flash_decode", "reference"
+            };
+            for (size_t i = 0; i < call->args.size(); ++i) {
+                const auto& a = call->args[i];
+                const auto& t = arg_tys[i];
+                if (a.name.empty()) {
+                    error(a.value->span, "s.attention_kernel() arguments must be named `key=value`",
+                          "E059", "expected named argument",
+                          "example: `s.attention_kernel(prefill=\"ragged_flash_varlen\", decode=\"paged_split_kv\", radix_prefix_cache=true)`");
+                    continue;
+                }
+                if (a.name == "prefill") {
+                    if (t.kind != OomType::Kind::String && t.kind != OomType::Kind::Error) {
+                        error(a.value->span, "s.attention_kernel() 'prefill' must be string, got " + t.to_string(),
+                              "E059", "expected string", "example: `prefill=\"ragged_flash_varlen\"`");
+                    } else if (auto sv = try_const_str(a.value);
+                               sv.has_value() && std::find(kPrefill.begin(), kPrefill.end(), *sv) == kPrefill.end()) {
+                        std::string sug = suggest_closest(*sv, kPrefill);
+                        error(a.value->span, "Unknown prefill kernel '" + *sv + "'",
+                              "E059", "unsupported prefill kernel",
+                              sug.empty() ? "supported: ragged_flash_varlen, flash_varlen, paged_prefill, reference"
+                                          : ("did you mean `prefill=\"" + sug + "\"`?"));
+                    }
+                } else if (a.name == "decode") {
+                    if (t.kind != OomType::Kind::String && t.kind != OomType::Kind::Error) {
+                        error(a.value->span, "s.attention_kernel() 'decode' must be string, got " + t.to_string(),
+                              "E059", "expected string", "example: `decode=\"paged_split_kv\"`");
+                    } else if (auto sv = try_const_str(a.value);
+                               sv.has_value() && std::find(kDecode.begin(), kDecode.end(), *sv) == kDecode.end()) {
+                        std::string sug = suggest_closest(*sv, kDecode);
+                        error(a.value->span, "Unknown decode kernel '" + *sv + "'",
+                              "E059", "unsupported decode kernel",
+                              sug.empty() ? "supported: paged_split_kv, paged_attention, flash_decode, reference"
+                                          : ("did you mean `decode=\"" + sug + "\"`?"));
+                    }
+                } else if (a.name == "radix_prefix_cache") {
+                    if (t.kind != OomType::Kind::Bool && t.kind != OomType::Kind::Error) {
+                        error(a.value->span, "s.attention_kernel() 'radix_prefix_cache' must be bool, got " + t.to_string(),
+                              "E059", "expected bool", "set `radix_prefix_cache=true` or `false`");
+                    }
+                } else {
+                    std::string sug = suggest_closest(a.name, kKeys);
+                    error(a.name_span, "Unknown argument '" + a.name + "' in s.attention_kernel()",
+                          "E059", "unknown argument",
+                          sug.empty() ? "valid arguments: prefill, decode, radix_prefix_cache"
+                                      : ("did you mean '" + sug + "'?"));
+                }
+            }
+            return OomType::scalar(OomType::Kind::Unknown);
+        }
+
+        static const std::vector<std::string> kMethods = {
+            "ragged_batch", "page_cache", "page_ring_cache", "slot_state_cache", "attention_kernel"
+        };
+        std::string sug = suggest_closest(m, kMethods);
+        error(call->span,
+              "Unknown ServingSchedule method '." + m + "(...)'",
+              "E059", "invalid ServingSchedule method",
+              sug.empty()
+                  ? "valid ServingSchedule methods are: ragged_batch, page_cache, page_ring_cache, slot_state_cache, attention_kernel"
+                  : ("did you mean `s." + sug + "(...)`?"));
+        return OomType::scalar(OomType::Kind::Error);
+    }
+
     OomType check_call(const ExprPtr& call) {
         // Method call `obj.method(args...)`
         if (call->lhs && call->lhs->kind == Expr::Kind::Member) {
             OomType obj = check_expr(call->lhs->lhs);
             const std::string& m = call->lhs->str_val;
+            if (obj.kind == OomType::Kind::MoeSchedule) {
+                return check_moe_schedule_method(call, m);
+            }
+            if (obj.kind == OomType::Kind::ServingSchedule) {
+                return check_serving_schedule_method(call, m);
+            }
             for (const auto& a : call->args) (void)check_expr(a.value);
 
             if (obj.kind == OomType::Kind::Config) {
@@ -3018,7 +3799,7 @@ private:
         // Check arguments so nested errors (e.g. unknown weight `a.fc1_w`) are still reported clearly!
         for (const auto& a : call->args) (void)check_expr(a.value);
 
-        if (is_pipeline_only_op_name(fn) || imported_ops_.count(fn)) {
+        if (is_pipeline_only_op_name(fn) || imported_ops_.count(fn) || helper_fns_.count(fn)) {
             error(call->span,
                   "Pipeline operator '" + fn + "' must be called with '>>', not as a standalone function",
                   "E034",
@@ -3885,6 +4666,425 @@ private:
             return in_ty;
         }
 
+        if (op == "topk") {
+            if (!is_float_dtype(in_ty.dtype)) {
+                error(call->span,
+                      "topk() expects floating-point score tensor input, got " + in_ty.to_string(),
+                      "E030", "expected float tensor", "pipe router logits/scores into `>> topk(k=..., normalize=true, scale=1.0)`");
+            }
+            const NamedArg* ka = find_arg(call, 0, "k");
+            if (!ka) {
+                error(call->span, "topk() requires integer argument 'k' (number of selected experts)",
+                      "E035", "missing 'k' argument", "example: `let (probs, idx) = scores >> topk(k=2, normalize=true, scale=1.0);`");
+                return OomType::scalar(OomType::Kind::Error);
+            }
+            auto k_ty = arg_ty_for(0, "k");
+            if (k_ty.has_value() && k_ty->kind != OomType::Kind::Int && k_ty->kind != OomType::Kind::Error) {
+                error(ka->value->span, "topk() 'k' must be int, got " + k_ty->to_string(),
+                      "E033", "expected int", "pass an integer count like `k=2` or `k=a.n_experts_used`");
+            }
+            std::optional<int64_t> kc;
+            std::string ks = expr_to_sym(ka->value, &kc);
+            if (kc.has_value() && *kc <= 0) {
+                error(ka->value->span, "topk() 'k' must be > 0, got " + std::to_string(*kc),
+                      "E037", "non-positive k", "set `k` to a positive integer >= 1");
+            }
+            if (auto nt = arg_ty_for(1, "normalize"); nt.has_value() && nt->kind != OomType::Kind::Bool && nt->kind != OomType::Kind::Error) {
+                error(call->span, "topk() 'normalize' must be bool, got " + nt->to_string(),
+                      "E033", "expected bool", "example: `normalize=true`");
+            }
+            if (auto nt2 = arg_ty_for(99, "norm_topk"); nt2.has_value() && nt2->kind != OomType::Kind::Bool && nt2->kind != OomType::Kind::Error) {
+                error(call->span, "topk() 'norm_topk' must be bool, got " + nt2->to_string(),
+                      "E033", "expected bool", "example: `normalize=true`");
+            }
+            if (auto st = arg_ty_for(2, "scale"); st.has_value() && !is_numeric_type(*st) && st->kind != OomType::Kind::Error) {
+                error(call->span, "topk() 'scale' must be float/int, got " + st->to_string(),
+                      "E033", "expected numeric scale", "example: `scale=1.0`");
+            }
+            if (auto st2 = arg_ty_for(99, "routed_scale"); st2.has_value() && !is_numeric_type(*st2) && st2->kind != OomType::Kind::Error) {
+                error(call->span, "topk() 'routed_scale' must be float/int, got " + st2->to_string(),
+                      "E033", "expected numeric scale", "example: `scale=1.0`");
+            }
+            std::vector<SymDim> out_dims = in_ty.dims;
+            SymDim k_dim = kc.has_value() ? SymDim::constant(*kc)
+                                          : (ks == "_" ? SymDim::unknown() : SymDim::symbol(ks));
+            if (out_dims.empty() || out_dims.back().is_ellipsis) {
+                out_dims.push_back(k_dim);
+            } else {
+                out_dims.back() = k_dim;
+            }
+            OomType tup;
+            tup.kind = OomType::Kind::Tuple;
+            tup.tuple_elems = {
+                OomType::tensor(DType::F32, out_dims),
+                OomType::tensor(DType::I32, out_dims),
+            };
+            return tup;
+        }
+
+        if (op == "dispatch_experts") {
+            if (!is_float_dtype(in_ty.dtype)) {
+                error(call->span,
+                      "dispatch_experts() expects floating-point hidden tensor input, got " + in_ty.to_string(),
+                      "E030", "expected float tensor", "pipe hidden states [.., D] into `>> dispatch_experts(...)`");
+            }
+            // Collect positional args & validate named args
+            std::vector<size_t> pos_indices;
+            std::optional<OomType> named_idx, named_probs, named_prefix, named_gate, named_up, named_down;
+            static const std::vector<std::string> kValidActs = {"swiglu", "geglu", "gelu", "relu"};
+
+            for (size_t i = 0; i < call->args.size(); ++i) {
+                const auto& a = call->args[i];
+                const auto& t = arg_tys[i];
+                if (a.name.empty()) {
+                    pos_indices.push_back(i);
+                } else if (a.name == "idx" || a.name == "indices") {
+                    named_idx = t;
+                } else if (a.name == "probs" || a.name == "weights") {
+                    named_probs = t;
+                } else if (a.name == "prefix") {
+                    named_prefix = t;
+                } else if (a.name == "gate_w" || a.name == "gate") {
+                    named_gate = t;
+                } else if (a.name == "up_w" || a.name == "up") {
+                    named_up = t;
+                } else if (a.name == "down_w" || a.name == "down") {
+                    named_down = t;
+                } else if (a.name == "act") {
+                    if (t.kind != OomType::Kind::String && t.kind != OomType::Kind::Error) {
+                        error(a.value->span, "dispatch_experts() 'act' must be string, got " + t.to_string(),
+                              "E033", "expected string", "supported activations: \"swiglu\", \"geglu\", \"gelu\", \"relu\"");
+                    } else if (auto sv = try_const_str(a.value);
+                               sv.has_value() && std::find(kValidActs.begin(), kValidActs.end(), *sv) == kValidActs.end()) {
+                        error(a.value->span, "Unknown expert activation '" + *sv + "' (supported: swiglu, geglu, gelu, relu)",
+                              "E035", "unsupported activation", "use `act=\"swiglu\"`, `\"geglu\"`, `\"gelu\"`, or `\"relu\"`");
+                    }
+                } else if (a.name == "n_experts" || a.name == "block_m") {
+                    if (t.kind != OomType::Kind::Int && t.kind != OomType::Kind::Error) {
+                        error(a.value->span, "dispatch_experts() '" + a.name + "' must be int, got " + t.to_string(),
+                              "E033", "expected int", "pass an integer value");
+                    }
+                } else if (a.name == "capacity_drop") {
+                    if (t.kind != OomType::Kind::Bool && t.kind != OomType::Kind::Error) {
+                        error(a.value->span, "dispatch_experts() 'capacity_drop' must be bool, got " + t.to_string(),
+                              "E033", "expected bool", "set `capacity_drop=false` or `true`");
+                    }
+                } else {
+                    error(a.name_span, "Unknown named argument '" + a.name + "' in dispatch_experts()",
+                          "E035", "unknown argument",
+                          "example: `x >> dispatch_experts(idx, probs, b.mlp, act=\"swiglu\")`");
+                }
+            }
+
+            // Resolve idx & probs tensors
+            size_t p_cursor = 0;
+            std::optional<OomType> first_t, second_t;
+            if (!named_idx.has_value() && !named_probs.has_value() && pos_indices.size() >= 2) {
+                first_t  = arg_tys[pos_indices[0]];
+                second_t = arg_tys[pos_indices[1]];
+                p_cursor = 2;
+                if (first_t->kind == OomType::Kind::Tensor && second_t->kind == OomType::Kind::Tensor) {
+                    if (is_int_dtype(first_t->dtype) && is_float_dtype(second_t->dtype)) {
+                        named_idx   = first_t;
+                        named_probs = second_t;
+                    } else if (is_float_dtype(first_t->dtype) && is_int_dtype(second_t->dtype)) {
+                        named_probs = first_t;
+                        named_idx   = second_t;
+                    } else {
+                        error(call->span,
+                              "dispatch_experts() expects an integer indices tensor (i32) and a float probs tensor (f32), got " +
+                                  first_t->to_string() + " and " + second_t->to_string(),
+                              "E030", "invalid idx/probs dtypes",
+                              "pass the tuple outputs from `let (probs, idx) = scores >> topk(k=...);` as `dispatch_experts(idx, probs, ...)`");
+                        named_idx   = first_t;
+                        named_probs = second_t;
+                    }
+                } else {
+                    named_idx   = first_t;
+                    named_probs = second_t;
+                }
+            } else {
+                if (!named_idx.has_value() && p_cursor < pos_indices.size()) {
+                    named_idx = arg_tys[pos_indices[p_cursor++]];
+                }
+                if (!named_probs.has_value() && p_cursor < pos_indices.size()) {
+                    named_probs = arg_tys[pos_indices[p_cursor++]];
+                }
+            }
+
+            if (!named_idx.has_value() || !named_probs.has_value()) {
+                error(call->span,
+                      "dispatch_experts() requires indices and probs tensors from topk(), plus expert weights or a prefix",
+                      "E035", "missing required arguments",
+                      "example: `x >> dispatch_experts(idx, probs, b.mlp, act=\"swiglu\")`");
+                return OomType::scalar(OomType::Kind::Error);
+            }
+            if (named_idx->kind != OomType::Kind::Tensor && named_idx->kind != OomType::Kind::Error) {
+                error(call->span, "dispatch_experts() 'idx' must be a tensor, got " + named_idx->to_string(),
+                      "E033", "expected i32 tensor", "pass the indices tensor returned by `topk(...)`");
+            }
+            if (named_probs->kind != OomType::Kind::Tensor && named_probs->kind != OomType::Kind::Error) {
+                error(call->span, "dispatch_experts() 'probs' must be a tensor, got " + named_probs->to_string(),
+                      "E033", "expected f32 tensor", "pass the probabilities tensor returned by `topk(...)`");
+            }
+
+            // Remaining positional args: either 1 prefix/string OR 3 weights (gate_w, up_w, down_w)
+            const size_t rem_pos = pos_indices.size() - p_cursor;
+            if (!named_prefix.has_value() && !named_gate.has_value()) {
+                if (rem_pos == 1) {
+                    const OomType& pt = arg_tys[pos_indices[p_cursor]];
+                    if (pt.kind != OomType::Kind::Prefix && pt.kind != OomType::Kind::String &&
+                        pt.kind != OomType::Kind::Error) {
+                        error(call->args[pos_indices[p_cursor]].value->span,
+                              "dispatch_experts() expects a weight prefix (e.g. b.mlp) or 3 expert weights (gate_w, up_w, down_w), got " + pt.to_string(),
+                              "E033", "expected prefix or 3 weights",
+                              "pass either `b.mlp` (prefix) or `b.experts_gate, b.experts_up, b.experts_down`");
+                    }
+                } else if (rem_pos == 3) {
+                    named_gate = arg_tys[pos_indices[p_cursor]];
+                    named_up   = arg_tys[pos_indices[p_cursor + 1]];
+                    named_down = arg_tys[pos_indices[p_cursor + 2]];
+                } else {
+                    error(call->span,
+                          "dispatch_experts() expects either 1 expert prefix (e.g. b.mlp) or 3 expert weights (gate_w, up_w, down_w)",
+                          "E035", "wrong expert weight count",
+                          "example: `dispatch_experts(idx, probs, b.mlp, act=\"swiglu\")` or `dispatch_experts(idx, probs, b.gate_w, b.up_w, b.down_w, act=\"swiglu\")`");
+                    return OomType::scalar(OomType::Kind::Error);
+                }
+            }
+
+            if (named_gate.has_value()) {
+                if (!named_up.has_value() || !named_down.has_value()) {
+                    error(call->span, "dispatch_experts() with explicit weights requires all three: gate_w, up_w, down_w",
+                          "E035", "missing up_w or down_w", "pass `(gate_w, up_w, down_w)`");
+                } else {
+                    for (const auto& [wlbl, wopt] : std::vector<std::pair<const char*, std::optional<OomType>>>{
+                             {"gate_w", named_gate}, {"up_w", named_up}, {"down_w", named_down}}) {
+                        if (wopt->kind != OomType::Kind::Weight && wopt->kind != OomType::Kind::Error) {
+                            error(call->span, std::string("dispatch_experts() '") + wlbl + "' must be a weight, got " + wopt->to_string(),
+                                  "E033", "expected weight", "declare packed 3D expert weights `[n_experts, D, FF]` in 'fn arch'");
+                        }
+                    }
+                    if (named_gate->kind == OomType::Kind::Weight && named_gate->dims.size() == 3 &&
+                        !in_ty.dims.empty() && !in_ty.dims.back().is_ellipsis &&
+                        !sym_dims_compatible(in_ty.dims.back(), named_gate->dims[1])) {
+                        error(call->span,
+                              "dispatch_experts() input dim mismatch: input has " + in_ty.dims.back().to_string() +
+                                  ", gate_w expects " + named_gate->dims[1].to_string(),
+                              "E032", "feature dim mismatch",
+                              "align expert weight shape `[n_experts, n_embd, n_ff]` with input feature dim");
+                    }
+                    if (named_down->kind == OomType::Kind::Weight && named_down->dims.size() == 3) {
+                        std::vector<SymDim> out_dims = in_ty.dims;
+                        if (!out_dims.empty()) {
+                            if (out_dims.back().is_ellipsis) out_dims.push_back(named_down->dims[2]);
+                            else out_dims.back() = named_down->dims[2];
+                        }
+                        return OomType::tensor(compute_float_dt(in_ty.dtype), std::move(out_dims));
+                    }
+                }
+            }
+            return in_ty;
+        }
+
+        // User-defined helper sub-function call: `x >> custom_moe(a, b)` or `x >> custom_moe(b)`
+        if (auto hit = helper_fns_.find(op); hit != helper_fns_.end()) {
+            const auto& hinfo = hit->second;
+            const auto& hfn   = *hinfo.fn;
+            if (call->lhs) {
+                add_ref(call->lhs->span, hinfo.symbol_idx);
+            }
+
+            // Build non-primary parameter list (Arch can be omitted at call site when passed implicitly!)
+            std::vector<size_t> expected_non_primary;
+            std::vector<size_t> expected_without_arch;
+            for (size_t pi = 0; pi < hfn.params.size(); ++pi) {
+                if (static_cast<int>(pi) == hinfo.primary_tensor_param_idx) continue;
+                expected_non_primary.push_back(pi);
+                if (hfn.params[pi].kind != HelperParam::Kind::Arch) {
+                    expected_without_arch.push_back(pi);
+                }
+            }
+
+            // Determine whether caller passed Arch explicitly or omitted it (e.g. `x >> custom_moe(b)`)
+            bool caller_omitted_arch = false;
+            if (expected_without_arch.size() < expected_non_primary.size()) {
+                bool first_pos_is_arch = false;
+                for (size_t i = 0; i < call->args.size(); ++i) {
+                    if (call->args[i].name.empty()) {
+                        first_pos_is_arch = (arg_tys[i].kind == OomType::Kind::Arch);
+                        break;
+                    }
+                }
+                bool any_named_arch = false;
+                for (size_t i = 0; i < call->args.size(); ++i) {
+                    if (!call->args[i].name.empty() && arg_tys[i].kind == OomType::Kind::Arch) {
+                        any_named_arch = true;
+                        break;
+                    }
+                }
+                if (!first_pos_is_arch && !any_named_arch) {
+                    caller_omitted_arch = true;
+                }
+            }
+            const auto& pos_target_params = caller_omitted_arch ? expected_without_arch : expected_non_primary;
+
+            // Validate arguments
+            size_t pos_i = 0;
+            for (size_t i = 0; i < call->args.size(); ++i) {
+                const auto& a   = call->args[i];
+                const auto& aty = arg_tys[i];
+                int target_pi = -1;
+                if (!a.name.empty()) {
+                    for (size_t pi = 0; pi < hfn.params.size(); ++pi) {
+                        if (hfn.params[pi].name == a.name && static_cast<int>(pi) != hinfo.primary_tensor_param_idx) {
+                            target_pi = static_cast<int>(pi);
+                            break;
+                        }
+                    }
+                    if (target_pi < 0) {
+                        error(a.name_span, "Unknown parameter '" + a.name + "' for helper function '" + op + "'",
+                              "E035", "unknown argument", "check parameter names of `fn " + op + "(...)`");
+                        continue;
+                    }
+                } else {
+                    if (pos_i >= pos_target_params.size()) {
+                        error(a.value->span,
+                              "Too many arguments for helper function '" + op + "' (expected at most " +
+                                  std::to_string(pos_target_params.size()) + ")",
+                              "E035", "too many arguments", "signature: " + hinfo.doc.signature);
+                        continue;
+                    }
+                    target_pi = static_cast<int>(pos_target_params[pos_i++]);
+                }
+
+                const auto& hp  = hfn.params[static_cast<size_t>(target_pi)];
+                const auto& hpt = hinfo.param_types[static_cast<size_t>(target_pi)];
+                if (aty.kind == OomType::Kind::Error) continue;
+                if (hp.kind == HelperParam::Kind::Arch) {
+                    if (aty.kind != OomType::Kind::Arch) {
+                        error(a.value->span, "Helper '" + op + "' parameter '" + hp.name + "' expects Arch, got " + aty.to_string(),
+                              "E033", "expected Arch", "pass `a` (or omit it to bind enclosing Arch implicitly)");
+                    }
+                } else if (hp.kind == HelperParam::Kind::Layer) {
+                    if (aty.kind != OomType::Kind::LayerRef) {
+                        error(a.value->span, "Helper '" + op + "' parameter '" + hp.name + "' expects Layer, got " + aty.to_string(),
+                              "E033", "expected Layer", "pass a layer instance such as `b = a.blk[l]`");
+                    } else if (!hp.layer_group.empty() && !aty.ref_name.empty() && hp.layer_group != aty.ref_name) {
+                        error(a.value->span,
+                              "Helper '" + op + "' parameter '" + hp.name + "' expects Layer<" + hp.layer_group +
+                                  ">, got Layer<" + aty.ref_name + ">",
+                              "E033", "layer group mismatch",
+                              "pass a layer from `a." + hp.layer_group + "[l]` or relax parameter to `Layer`");
+                    }
+                } else if (hp.kind == HelperParam::Kind::Prefix) {
+                    if (aty.kind != OomType::Kind::Prefix && aty.kind != OomType::Kind::String) {
+                        error(a.value->span, "Helper '" + op + "' parameter '" + hp.name + "' expects prefix, got " + aty.to_string(),
+                              "E033", "expected prefix", "pass a declared prefix like `b.mlp`");
+                    }
+                } else if (hp.kind == HelperParam::Kind::Tensor) {
+                    tensors_compatible(hpt, aty, a.value->span, "Helper '" + op + "' parameter '" + hp.name + "'");
+                } else if (hp.kind == HelperParam::Kind::Scalar) {
+                    if (aty.kind != hpt.kind && !(hpt.kind == OomType::Kind::Float && aty.kind == OomType::Kind::Int)) {
+                        error(a.value->span, "Helper '" + op + "' parameter '" + hp.name + "' expects " + hpt.to_string() + ", got " + aty.to_string(),
+                              "E033", "scalar argument mismatch", "pass a value of type " + hpt.to_string());
+                    }
+                }
+            }
+
+            // Match primary piped tensor against `hinfo.primary_input_type` (supporting leading `..`!)
+            const OomType& sub_in  = hinfo.primary_input_type;
+            const OomType& sub_ret = hinfo.return_type;
+            if (sub_in.kind != OomType::Kind::Tensor || sub_ret.kind != OomType::Kind::Tensor) {
+                return sub_ret;
+            }
+            if (in_ty.dtype != sub_in.dtype && sub_in.dtype != DType::UNKNOWN && in_ty.dtype != DType::UNKNOWN) {
+                error(call->span,
+                      "Helper '" + op + "' expects input dtype " + oom_dtype_str(sub_in.dtype) +
+                          ", got " + oom_dtype_str(in_ty.dtype),
+                      "E030", "input dtype mismatch", "check parameter type of `fn " + op + "`");
+            }
+
+            const bool sub_in_ell  = has_leading_ellipsis(sub_in);
+            const bool act_in_ell  = has_leading_ellipsis(in_ty);
+            const bool sub_ret_ell = has_leading_ellipsis(sub_ret);
+            std::vector<SymDim> captured_leading;
+            std::unordered_map<std::string, SymDim> dim_subst;
+
+            auto match_hdim = [&](const SymDim& exp_d, const SymDim& act_d, size_t idx_lbl) {
+                if (exp_d.is_unknown || exp_d.is_ellipsis || act_d.is_ellipsis) return;
+                if (exp_d.concrete.has_value() || res_.arch_members.count(exp_d.expr_str) > 0) {
+                    if (!sym_dims_compatible(exp_d, act_d)) {
+                        error(call->span,
+                              "Helper '" + op + "' input dim " + std::to_string(idx_lbl) +
+                                  " mismatch: expected " + exp_d.to_string() + ", got " + act_d.to_string(),
+                              "E032", "input dim mismatch", "match dimension " + exp_d.to_string());
+                    }
+                } else if (!exp_d.expr_str.empty()) {
+                    auto sit = dim_subst.find(exp_d.expr_str);
+                    if (sit == dim_subst.end()) dim_subst[exp_d.expr_str] = act_d;
+                    else if (!sym_dims_compatible(sit->second, act_d)) {
+                        error(call->span,
+                              "Helper '" + op + "' symbolic dim '" + exp_d.expr_str + "' mismatch: " +
+                                  sit->second.to_string() + " vs " + act_d.to_string(),
+                              "E032", "symbolic dim mismatch", "ensure repeated dims agree");
+                    }
+                }
+            };
+
+            if (sub_in_ell) {
+                const size_t tail_len  = sub_in.dims.size() - 1;
+                const size_t act_fixed = act_in_ell ? (in_ty.dims.size() - 1) : in_ty.dims.size();
+                if (act_fixed < tail_len) {
+                    error(call->span,
+                          "Helper '" + op + "' expects at least " + std::to_string(tail_len) + "D input (" +
+                              sub_in.to_string() + "), got " + in_ty.to_string(),
+                          "E031", "input rank mismatch", "provide a tensor matching " + sub_in.to_string());
+                } else {
+                    const size_t lead_len = in_ty.dims.size() - tail_len;
+                    captured_leading.assign(in_ty.dims.begin(), in_ty.dims.begin() + static_cast<ptrdiff_t>(lead_len));
+                    for (size_t k = 0; k < tail_len; ++k) {
+                        match_hdim(sub_in.dims[1 + k], in_ty.dims[lead_len + k], lead_len + k);
+                    }
+                }
+            } else if (!act_in_ell) {
+                if (in_ty.dims.size() != sub_in.dims.size()) {
+                    error(call->span,
+                          "Helper '" + op + "' expects " + std::to_string(sub_in.dims.size()) + "D input (" +
+                              sub_in.to_string() + "), got " + in_ty.to_string(),
+                          "E031", "input rank mismatch", "provide a tensor matching " + sub_in.to_string());
+                }
+                const size_t n = std::min(in_ty.dims.size(), sub_in.dims.size());
+                for (size_t k = 0; k < n; ++k) match_hdim(sub_in.dims[k], in_ty.dims[k], k);
+            }
+
+            std::vector<SymDim> out_dims;
+            size_t ret_start = 0;
+            if (sub_ret_ell) {
+                ret_start = 1;
+                if (sub_in_ell) out_dims.insert(out_dims.end(), captured_leading.begin(), captured_leading.end());
+                else out_dims.push_back(SymDim::ellipsis());
+            }
+            for (size_t k = ret_start; k < sub_ret.dims.size(); ++k) {
+                const auto& od = sub_ret.dims[k];
+                if (od.is_unknown || od.concrete.has_value() || od.is_ellipsis) {
+                    out_dims.push_back(od);
+                } else if (auto sit = dim_subst.find(od.expr_str); sit != dim_subst.end()) {
+                    out_dims.push_back(sit->second);
+                } else {
+                    out_dims.push_back(od);
+                }
+            }
+            OomType resolved_out = OomType::tensor(sub_ret.dtype, std::move(out_dims));
+            if (call->lhs) {
+                add_hover(call->lhs->span,
+                          "```oom\n" + hinfo.doc.signature + "\n```\n" + hinfo.doc.summary +
+                              "\n\nResolved: `" + in_ty.to_string() + " >> " + op + "(...) -> " +
+                              resolved_out.to_string() + "`");
+            }
+            return resolved_out;
+        }
+
         if (auto iit = imported_ops_.find(op); iit != imported_ops_.end()) {
             const auto& info = iit->second;
             if (call->lhs) {
@@ -4232,6 +5432,7 @@ private:
             if (is_pipeline_only_op_name(d.name)) op_cands.push_back(d.name);
         }
         for (const auto& kv : imported_ops_) op_cands.push_back(kv.first);
+        for (const auto& kv : helper_fns_) op_cands.push_back(kv.first);
         std::string sug = suggest_closest(op, op_cands);
         error(call->span,
               "Unknown pipeline operator '" + op + "'",
@@ -4250,6 +5451,7 @@ private:
     std::unordered_map<std::string, InheritedScalar>                         own_arch_scalars_;
     std::unordered_map<std::string, std::string>                             inherited_sym_overrides_;
     std::unordered_map<std::string, ImportedOpInfo>                          imported_ops_;
+    std::unordered_map<std::string, HelperFnInfo>                            helper_fns_;
     TypeCheckResult                                                          res_;
     std::vector<std::unordered_map<std::string, VarBinding>>                 scopes_;
     std::unordered_map<std::string, size_t>                                  arch_member_sym_idx_;
@@ -4260,10 +5462,12 @@ private:
     std::unordered_set<std::string>                                          free_dim_symbols_;
     std::vector<std::string>                                                 active_loop_vars_;
     std::optional<size_t>                                                    arch_fn_sym_idx_;
+    std::optional<size_t>                                                    forward_fn_sym_idx_;
     std::string                                                              arch_param_name_ = "a";
     OomType                                                                  expected_return_type_;
     bool                                                                     in_arch_         = false;
     bool                                                                     in_train_        = false;
+    bool                                                                     in_optimize_     = false;
     bool                                                                     allow_free_dims_ = false;
     bool                                                                     saw_return_      = false;
 };

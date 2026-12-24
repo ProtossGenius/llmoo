@@ -1,3 +1,5 @@
+#!/usr/bin/env llmoo
+
 @arch("gemma4")
 
 @use("models/gemma4/gemma4.gguf")

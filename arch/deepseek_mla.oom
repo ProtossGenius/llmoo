@@ -1,3 +1,5 @@
+#!/usr/bin/env llmoo
+
 @arch("deepseek2", "deepseek3", "deepseek_v3")
 
 @use("models/deepseek_mla/deepseek_mla.gguf")

@@ -196,6 +196,67 @@ struct TrainFn {
     std::vector<StmtPtr>    body;
 };
 
+struct HelperParam {
+    enum class Kind : uint8_t {
+        Arch,
+        Layer,
+        Prefix,
+        Tensor,
+        Scalar,
+    };
+    Kind                          kind = Kind::Tensor;
+    std::string                   name;
+    SourceSpan                    name_span;
+    std::string                   type_name;
+    std::string                   layer_group; // e.g. "blk" in Layer<blk>, empty for shorthand Layer
+    SourceSpan                    type_span;
+    SourceSpan                    layer_group_span;
+    std::optional<TensorTypeNode> tensor_type;
+    SourceSpan                    span;
+};
+
+struct HelperFn {
+    std::string              name;
+    SourceSpan               name_span;
+    SourceSpan               span;
+    std::vector<HelperParam> params;
+    TensorTypeNode           return_type;
+    bool                     has_return_type = false;
+    std::vector<StmtPtr>     body;
+};
+
+enum class ScheduleKind : uint8_t {
+    Moe,
+    Serving,
+};
+
+struct OptimizeParam {
+    enum class Kind : uint8_t {
+        MoeSchedule,
+        ServingSchedule,
+        Arch,
+        Unknown,
+    };
+    Kind        kind = Kind::Unknown;
+    std::string name;
+    SourceSpan  name_span;
+    std::string type_name;
+    SourceSpan  type_span;
+    SourceSpan  span;
+};
+
+struct OptimizeFn {
+    std::string                name;
+    SourceSpan                 name_span;
+    std::string                target_fn;
+    SourceSpan                 target_fn_span;
+    SourceSpan                 attr_span;
+    ScheduleKind               schedule_kind = ScheduleKind::Moe;
+    std::vector<OptimizeParam> params;
+    std::vector<StmtPtr>       body;
+    SourceSpan                 span;
+};
+
 struct WeightMapEntry {
     std::string from;
     SourceSpan  from_span;
@@ -228,7 +289,12 @@ struct OomModule {
     ArchFn                   arch_fn;
     ForwardFn                forward_fn;
     TrainFn                  train_fn;
+    std::vector<HelperFn>    helper_fns;
+    std::vector<OptimizeFn>  optimize_fns;
 };
+
+// Returns the directories from $LLMOO_ARCH (colon-separated on POSIX)
+std::vector<std::string> get_llmoo_arch_dirs();
 
 // Parse `.oom` source code into AST with rich source spans & diagnostics
 bool parse_oom(const std::string& source, OomModule& out_mod, std::vector<Diagnostic>& out_diags);

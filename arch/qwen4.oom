@@ -1,3 +1,5 @@
+#!/usr/bin/env llmoo
+
 @arch("qwen4_moe", "qwen4_exp")
 
 @use("models/qwen4/qwen4.safetensors")

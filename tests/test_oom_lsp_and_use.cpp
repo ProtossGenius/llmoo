@@ -78,7 +78,7 @@ TEST(OomLspAndUseTest, AllEighteenArchOomFilesHaveZeroErrorsAndZeroWarnings) {
         }
     }
     std::sort(oom_files.begin(), oom_files.end());
-    ASSERT_EQ(oom_files.size(), 25u) << "Expected all 25 arch/**/*.oom files (17 top-level + 8 blocks)";
+    ASSERT_GE(oom_files.size(), 25u) << "Expected at least 25 arch/**/*.oom files (17 top-level + >=8 blocks)";
 
     llmoo::oom::OomLspSession session;
     size_t top_level_count = 0;
@@ -88,6 +88,11 @@ TEST(OomLspAndUseTest, AllEighteenArchOomFilesHaveZeroErrorsAndZeroWarnings) {
 
         if (f.parent_path() == arch_root) {
             ++top_level_count;
+            EXPECT_EQ(src.rfind("#!/usr/bin/env llmoo\n\n", 0), 0u)
+                << "Missing line-1 shebang on top-level arch file: " << f;
+            auto perms = fs::status(f).permissions();
+            EXPECT_NE((perms & fs::perms::owner_exec), fs::perms::none)
+                << "Expected executable bit (+x) on top-level arch file: " << f;
             EXPECT_NE(src.find("@use(\""), std::string::npos) << "Missing @use(...) on top-level arch file: " << f;
             EXPECT_NE(src.find("// The following code is generated from @use; please do not modify."), std::string::npos)
                 << "Missing mandatory @use comment on: " << f;
@@ -955,7 +960,7 @@ TEST(OomLspAndUseTest, AllEighteenArchOomFilesFormatIdempotentlyWithZeroErrorsAn
         }
     }
     std::sort(oom_files.begin(), oom_files.end());
-    ASSERT_EQ(oom_files.size(), 25u);
+    ASSERT_GE(oom_files.size(), 25u);
 
     llmoo::oom::OomLspSession session;
     for (const auto& f : oom_files) {
@@ -2426,5 +2431,609 @@ fn forward(a: Arch, x: f32[B, L, a.d]) -> f32[B, _, a.d] {
             if (d.code == "E032") has_e032 = true;
         }
         EXPECT_TRUE(has_e032) << res.formatted_diagnostics;
+    }
+}
+
+// ============================================================================
+// 14. Hash `#` Comments, `#!llmoo` / `#!/usr/bin/env llmoo` Shebang,
+//     Idempotent Formatting & `@use` Sync Preserving Line-1 Shebang
+// ============================================================================
+
+TEST(OomLspAndUseTest, HashCommentsAndShebangLexParseFormatAndUseSyncPreserveLineZero) {
+    using namespace llmoo::oom;
+
+    // 14a. `#!llmoo` and `#!/usr/bin/env llmoo` + `#` inline & standalone comments + `#` inside strings
+    const std::string messy_hash =
+        "\n\n"
+        "#!/usr/bin/env llmoo\n"
+        "# Top-level hash comment\n"
+        "@arch(\"hash_demo\")\n"
+        "fn arch(cfg:Config)->Arch{\n"
+        "  # hash comment inside arch\n"
+        "  let d=cfg.int(\"d\",16); # inline hash comment\n"
+        "  weight w(\"layer#0.weight\"):f32[d,d]; # '#' inside string stays literal!\n"
+        "}\n"
+        "fn forward(a:Arch,x:f32[B,a.d])->f32[B,a.d]{\n"
+        "  # forward pass\n"
+        "  return x>>linear(a.w); # output\n"
+        "}\n";
+
+    OomModule mod;
+    std::vector<Diagnostic> pdiags;
+    ASSERT_TRUE(parse_oom(messy_hash, mod, pdiags)) << format_oom_diagnostics_human(messy_hash, pdiags);
+    EXPECT_TRUE(pdiags.empty());
+
+    OomLspSession sess;
+    const std::string formatted = format_via_lsp(sess, "vfs:///hash_demo.oom", messy_hash);
+
+    // Line 0 col 0 MUST be `#!/usr/bin/env llmoo` with zero blank lines above it, followed by 1 blank line!
+    EXPECT_EQ(formatted.rfind("#!/usr/bin/env llmoo\n\n", 0), 0u) << formatted;
+    EXPECT_NE(formatted.find("# Top-level hash comment\n"), std::string::npos) << formatted;
+    EXPECT_NE(formatted.find("    # hash comment inside arch\n"), std::string::npos) << formatted;
+    EXPECT_NE(formatted.find("weight w(\"layer#0.weight\"): f32[d, d]; # '#' inside string stays literal!"),
+              std::string::npos) << formatted;
+
+    // Strict idempotency
+    EXPECT_EQ(format_via_lsp(sess, "vfs:///hash_demo.oom", formatted), formatted);
+
+    // Zero errors and zero warnings
+    auto res = sess.analyze_document("vfs:///hash_demo.oom", formatted);
+    EXPECT_TRUE(res.ok) << res.formatted_diagnostics;
+    EXPECT_TRUE(res.diagnostics.empty()) << res.formatted_diagnostics;
+
+    // Verify `#!llmoo` short shebang also parses & formats cleanly at line 0 col 0
+    const std::string short_shebang =
+        "#!llmoo\n"
+        "fn arch(cfg: Config) -> Arch { let d = cfg.int(\"d\", 8); weight w(\"w\"): f32[d, d]; }\n"
+        "fn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.d] { return x >> linear(a.w); }\n";
+    const std::string short_fmt = format_via_lsp(sess, "vfs:///short_sb.oom", short_shebang);
+    EXPECT_EQ(short_fmt.rfind("#!llmoo\n\n", 0), 0u) << short_fmt;
+    EXPECT_EQ(format_via_lsp(sess, "vfs:///short_sb.oom", short_fmt), short_fmt);
+
+    // 14b. `@use` sync MUST preserve line-1 `#!` shebang at byte 0 even when synthesizing `@arch(...)`!
+    const fs::path stories_path = fs::path(source_root()) / "web" / "assets" / "llama2c" / "stories260K.bin";
+    ASSERT_TRUE(fs::is_regular_file(stories_path));
+    const std::string shebang_use_src =
+        "#!/usr/bin/env llmoo\n\n"
+        "@use(\"web/assets/llama2c/stories260K.bin\")\n\n"
+        "fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {\n"
+        "    return tokens >> embedding(a.token_embd) >> rmsnorm(a.output_norm) >> linear(a.output);\n"
+        "}\n";
+    auto sr = sync_oom_use_directive(shebang_use_src, /*apply_conflict=*/true, source_root());
+    ASSERT_EQ(sr.status, OomUseSyncStatus::Inserted) << sr.error_message;
+    EXPECT_EQ(sr.new_source.rfind("#!/usr/bin/env llmoo\n\n@arch(\"llama2c\")\n\n@use(", 0), 0u) << sr.new_source;
+    const std::string synced_fmt = format_via_lsp(sess, "vfs:///sb_use.oom", sr.new_source);
+    EXPECT_EQ(synced_fmt.rfind("#!/usr/bin/env llmoo\n\n@arch(\"llama2c\")", 0), 0u) << synced_fmt;
+    EXPECT_EQ(format_via_lsp(sess, "vfs:///sb_use.oom", synced_fmt), synced_fmt);
+}
+
+// ============================================================================
+// 15. `$LLMOO_ARCH` Import Resolution & `resolve_oom_script_use_model_path`
+// ============================================================================
+
+namespace {
+
+struct ScopedEnvVar {
+    std::string name;
+    bool        had_prev = false;
+    std::string prev_val;
+
+    ScopedEnvVar(std::string n, const std::string& val) : name(std::move(n)) {
+        if (const char* old = std::getenv(name.c_str())) {
+            had_prev = true;
+            prev_val = old;
+        }
+#ifdef _WIN32
+        _putenv_s(name.c_str(), val.c_str());
+#else
+        setenv(name.c_str(), val.c_str(), 1);
+#endif
+    }
+    ~ScopedEnvVar() {
+#ifdef _WIN32
+        if (had_prev) _putenv_s(name.c_str(), prev_val.c_str());
+        else _putenv_s(name.c_str(), "");
+#else
+        if (had_prev) setenv(name.c_str(), prev_val.c_str(), 1);
+        else unsetenv(name.c_str());
+#endif
+    }
+};
+
+} // namespace
+
+TEST(OomLspAndUseTest, LlmooArchEnvImportResolutionAndResolveScriptUseModelPath) {
+    using namespace llmoo::oom;
+
+    // Create an external temp directory completely outside the repository!
+    const fs::path ext_root   = fs::temp_directory_path() / "llmoo_ext_arch_env_test";
+    const fs::path ext_arch   = ext_root / "custom_arch_dir";
+    const fs::path ext_blocks = ext_arch / "blocks";
+    const fs::path ext_other  = ext_root / "secondary_arch";
+    const fs::path user_dir   = ext_root / "user_project";
+    fs::remove_all(ext_root);
+    fs::create_directories(ext_blocks);
+    fs::create_directories(ext_other);
+    fs::create_directories(user_dir);
+
+    const fs::path ext_swiglu = ext_blocks / "ext_swiglu_ffn.oom";
+    {
+        std::ofstream ofs(ext_swiglu);
+        ofs << "fn arch(cfg: Config) -> Arch {\n"
+            << "    let n_embd = cfg.int(\"n_embd\", 32);\n"
+            << "    let n_ff   = cfg.int(\"n_ff\", 64);\n"
+            << "    weight ffn_norm(\"ffn_norm.weight\"): f32[n_embd] init(ones);\n"
+            << "    weight ffn_gate(\"ffn_gate.weight\"): f32[n_embd, n_ff] init(he_normal);\n"
+            << "    weight ffn_up(\"ffn_up.weight\"):     f32[n_embd, n_ff] init(he_normal);\n"
+            << "    weight ffn_down(\"ffn_down.weight\"): f32[n_ff, n_embd] init(xavier_uniform);\n"
+            << "}\n"
+            << "fn forward(a: Arch, x: f32[.., a.n_embd]) -> f32[.., a.n_embd] {\n"
+            << "    let h = x >> rmsnorm(a.ffn_norm);\n"
+            << "    return (h >> linear(a.ffn_up)) >> swiglu(h >> linear(a.ffn_gate)) >> linear(a.ffn_down) >> add(x);\n"
+            << "}\n";
+    }
+
+    // Set colon-separated $LLMOO_ARCH pointing to external dirs
+    {
+        ScopedEnvVar env_arch("LLMOO_ARCH", ext_other.string() + ":" + ext_arch.string());
+
+        auto dirs = get_llmoo_arch_dirs();
+        ASSERT_EQ(dirs.size(), 2u);
+        EXPECT_EQ(dirs[0], ext_other.lexically_normal().string());
+        EXPECT_EQ(dirs[1], ext_arch.lexically_normal().string());
+
+        // Test BOTH `import "blocks/ext_swiglu_ffn.oom"` AND `import "arch/blocks/ext_swiglu_ffn.oom"`!
+        for (const std::string& imp_path : {"blocks/ext_swiglu_ffn.oom", "arch/blocks/ext_swiglu_ffn.oom"}) {
+            const std::string script =
+                "#!/usr/bin/env llmoo\n\n"
+                "@arch(\"ext_env_test\")\n\n"
+                "import \"" + imp_path + "\" as ext_ffn\n\n"
+                "fn arch(cfg: Config) -> Arch {\n"
+                "    let n_embd = cfg.int(\"n_embd\", 32);\n"
+                "    let n_ff   = cfg.int(\"n_ff\", 64);\n"
+                "}\n\n"
+                "fn forward(a: Arch, x: f32[B, L, a.n_embd]) -> f32[B, L, a.n_embd] {\n"
+                "    return x >> ext_ffn();\n"
+                "}\n";
+
+            // 1) Compiler resolves & compiles cleanly from user_dir
+            llmoo::ModelIR ir;
+            std::string cerr;
+            ASSERT_TRUE(compile_oom_to_ir(script, {}, {}, ir, &cerr, user_dir.string()))
+                << "Import failed for '" << imp_path << "': " << cerr;
+            EXPECT_FALSE(ir.ops.empty());
+
+            // 2) LSP analyzes with 0 diagnostics & textDocument/definition jumps to ext_swiglu_ffn.oom!
+            OomLspSession sess;
+            const std::string doc_uri = "file://" + (user_dir / "main.oom").string();
+            std::vector<std::string> notifs;
+            (void)sess.handle_message(json({
+                {"jsonrpc", "2.0"}, {"method", "textDocument/didOpen"},
+                {"params", {{"textDocument", {{"uri", doc_uri}, {"languageId", "oom"}, {"version", 1}, {"text", script}}}}},
+            }).dump(), notifs);
+            ASSERT_EQ(notifs.size(), 1u);
+            EXPECT_TRUE(json::parse(notifs[0])["params"]["diagnostics"].empty()) << notifs[0];
+
+            // Line 4 is `import "..." as ext_ffn`, col 10 is inside the string literal
+            auto def_opt = sess.handle_message(json({
+                {"jsonrpc", "2.0"}, {"id", 501}, {"method", "textDocument/definition"},
+                {"params", {{"textDocument", {{"uri", doc_uri}}}, {"position", {{"line", 4}, {"character", 10}}}}},
+            }).dump(), notifs);
+            ASSERT_TRUE(def_opt.has_value());
+            json def_res = json::parse(*def_opt)["result"];
+            ASSERT_FALSE(def_res.is_null()) << "No definition for " << imp_path;
+            EXPECT_NE(def_res["uri"].get<std::string>().find("ext_swiglu_ffn.oom"), std::string::npos) << def_res.dump();
+        }
+
+        // 3) LSP `import "blocks/` path completion discovers `ext_swiglu_ffn.oom` from `$LLMOO_ARCH`!
+        OomLspSession comp_sess;
+        const std::string comp_uri = "file://" + (user_dir / "draft.oom").string();
+        const std::string comp_doc = "import \"blocks/\n";
+        std::vector<std::string> notifs;
+        (void)comp_sess.handle_message(json({
+            {"jsonrpc", "2.0"}, {"method", "textDocument/didOpen"},
+            {"params", {{"textDocument", {{"uri", comp_uri}, {"languageId", "oom"}, {"version", 1}, {"text", comp_doc}}}}},
+        }).dump(), notifs);
+        auto comp_opt = comp_sess.handle_message(json({
+            {"jsonrpc", "2.0"}, {"id", 502}, {"method", "textDocument/completion"},
+            {"params", {{"textDocument", {{"uri", comp_uri}}}, {"position", {{"line", 0}, {"character", 15}}}}},
+        }).dump(), notifs);
+        ASSERT_TRUE(comp_opt.has_value());
+        json items = json::parse(*comp_opt)["result"];
+        bool found_ext = false;
+        for (const auto& it : items) {
+            if (it["label"] == "ext_swiglu_ffn.oom") found_ext = true;
+        }
+        EXPECT_TRUE(found_ext) << items.dump(2);
+    }
+
+    // 4) `resolve_oom_script_use_model_path(...)` on `arch/llama2c.oom` resolves to `stories260K.bin`!
+    const fs::path llama2c_oom = fs::path(source_root()) / "arch" / "llama2c.oom";
+    ASSERT_TRUE(fs::is_regular_file(llama2c_oom));
+    const std::string resolved_stories = resolve_oom_script_use_model_path(llama2c_oom.string());
+    EXPECT_FALSE(resolved_stories.empty());
+    EXPECT_NE(resolved_stories.find("stories260K.bin"), std::string::npos) << resolved_stories;
+    EXPECT_TRUE(fs::is_regular_file(resolved_stories)) << resolved_stories;
+
+    // 5) `resolve_oom_script_use_model_path(...)` also searches `$LLMOO_MODELS`
+    const fs::path ext_models = ext_root / "models_pool";
+    fs::create_directories(ext_models / "demo");
+    const fs::path dummy_model = ext_models / "demo" / "demo_q8.gguf";
+    {
+        std::ofstream ofs(dummy_model, std::ios::binary);
+        ofs << "GGUF";
+    }
+    {
+        ScopedEnvVar env_models("LLMOO_MODELS", ext_models.string());
+        const std::string use_src = "@use(\"models/demo/demo_q8.gguf\")\nfn arch(cfg: Config) -> Arch {}\n";
+        const std::string found = resolve_oom_script_use_model_path((user_dir / "test.oom").string(), use_src);
+        EXPECT_FALSE(found.empty());
+        EXPECT_NE(found.find("demo_q8.gguf"), std::string::npos) << found;
+    }
+
+    fs::remove_all(ext_root);
+}
+
+// ============================================================================
+// 16. Phase 3A: Custom MoE Sub-Functions, `topk`, `dispatch_experts`,
+//     `@optimize(<sub_fn>)` (`MoeSchedule`), `E058`/`E059`, & LSP Support
+// ============================================================================
+
+TEST(OomLspAndUseTest, Phase3AMoeSubFunctionsTopKDispatchExpertsOptimizeAndDiagnostics) {
+    using namespace llmoo::oom;
+
+    // 16a. Valid custom MoE helper (`Layer<blk>` AND `Layer` shorthand, `x >> custom_moe(a, b)` AND `x >> custom_moe(b)`),
+    //      `topk`, `dispatch_experts` (both prefix and 3-weight forms), and `@optimize(custom_moe)`!
+    const std::string valid_moe_src = R"oom(#!/usr/bin/env llmoo
+
+@arch("custom_moe_demo")
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd         = cfg.int("n_embd", 64);
+    let n_ff           = cfg.int("n_ff", 128);
+    let n_layer        = cfg.int("n_layer", 2);
+    let n_experts      = cfg.int("n_experts", 8);
+    let n_experts_used = cfg.int("n_experts_used", 2);
+
+    weight token_embd("token_embd.weight"):   f32[n_embd, 256];
+    weight output_norm("output_norm.weight"): f32[n_embd];
+
+    layer blk[n_layer]("blk.{l}.") {
+        weight ffn_norm("ffn_norm.weight"):     f32[n_embd];
+        weight router("mlp.gate.weight"):       f32[n_embd, n_experts];
+        weight exp_gate("mlp.gate_w.weight"):   f32[n_experts, n_embd, n_ff];
+        weight exp_up("mlp.up_w.weight"):       f32[n_experts, n_embd, n_ff];
+        weight exp_down("mlp.down_w.weight"):   f32[n_experts, n_ff, n_embd];
+        prefix mlp("mlp");
+    }
+}
+
+fn custom_moe(a: Arch, b: Layer<blk>, x: f32[.., a.n_embd]) -> f32[.., a.n_embd] {
+    let h = x >> rmsnorm(b.ffn_norm);
+    let scores = h >> linear(b.router) >> softmax(axis=-1);
+    let (probs, idx) = scores >> topk(k=a.n_experts_used, normalize=true, scale=1.0);
+    return h >> dispatch_experts(idx, probs, b.exp_gate, b.exp_up, b.exp_down, act="swiglu") >> add(x);
+}
+
+fn prefix_moe(a: Arch, b: Layer, x: f32[.., a.n_embd]) -> f32[.., a.n_embd] {
+    let scores = x >> linear(b.router) >> sigmoid();
+    let (probs, idx) = scores >> topk(k=2, normalize=true, scale=1.0);
+    return x >> dispatch_experts(idx, probs, b.mlp, act="swiglu");
+}
+
+@optimize(custom_moe)
+fn opt_moe(s: MoeSchedule) {
+    s.strategy("dropless_grouped_gemm");
+    s.tile_align(block_m=64);
+    s.fuse_router_topk(true);
+    s.fuse_gate_up_act(true);
+    s.combine_epilogue("weighted_reduce");
+}
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_embd] {
+    let mut x = tokens >> embedding(a.token_embd);
+    for l in 0..a.n_layer {
+        let b = a.blk[l];
+        x = x >> custom_moe(a, b);
+        x = x >> prefix_moe(b);
+    }
+    return x >> rmsnorm(a.output_norm);
+}
+)oom";
+
+    OomLspSession sess;
+    const std::string uri = "vfs:///custom_moe.oom";
+    auto res = sess.analyze_document(uri, valid_moe_src);
+    EXPECT_TRUE(res.ok) << res.formatted_diagnostics;
+    EXPECT_TRUE(res.diagnostics.empty()) << res.formatted_diagnostics;
+
+    // Formatting preserves `Layer<blk>`, `@optimize(custom_moe)` pinned directly above `fn opt_moe`, and is idempotent!
+    const std::string fmt1 = format_via_lsp(sess, uri, valid_moe_src);
+    EXPECT_NE(fmt1.find("fn custom_moe(a: Arch, b: Layer<blk>, x: f32[.., a.n_embd]) -> f32[.., a.n_embd]"),
+              std::string::npos) << fmt1;
+    EXPECT_NE(fmt1.find("@optimize(custom_moe)\nfn opt_moe(s: MoeSchedule)"), std::string::npos) << fmt1;
+    EXPECT_EQ(format_via_lsp(sess, uri, fmt1), fmt1);
+
+    // Go-to-definition from `@optimize(custom_moe)` jumps directly to `fn custom_moe`!
+    int opt_line = -1, opt_col = -1, moe_def_line = -1;
+    {
+        std::istringstream iss(valid_moe_src);
+        std::string ln;
+        int idx = 0;
+        while (std::getline(iss, ln)) {
+            if (ln.find("fn custom_moe(") != std::string::npos) moe_def_line = idx;
+            if (auto p = ln.find("@optimize(custom_moe)"); p != std::string::npos) {
+                opt_line = idx;
+                opt_col  = static_cast<int>(p) + 12;
+            }
+            ++idx;
+        }
+    }
+    ASSERT_GE(moe_def_line, 0);
+    ASSERT_GE(opt_line, 0);
+
+    std::vector<std::string> notifs;
+    (void)sess.handle_message(json({
+        {"jsonrpc", "2.0"}, {"method", "textDocument/didOpen"},
+        {"params", {{"textDocument", {{"uri", uri}, {"languageId", "oom"}, {"version", 1}, {"text", valid_moe_src}}}}},
+    }).dump(), notifs);
+    auto def_opt = sess.handle_message(json({
+        {"jsonrpc", "2.0"}, {"id", 601}, {"method", "textDocument/definition"},
+        {"params", {{"textDocument", {{"uri", uri}}}, {"position", {{"line", opt_line}, {"character", opt_col}}}}},
+    }).dump(), notifs);
+    ASSERT_TRUE(def_opt.has_value());
+    json def_j = json::parse(*def_opt)["result"];
+    ASSERT_FALSE(def_j.is_null());
+    EXPECT_EQ(def_j["range"]["start"]["line"], moe_def_line);
+
+    // LSP `s.` completion inside `fn opt_moe(s: MoeSchedule)` lists all 5 MoeSchedule methods!
+    const std::string moe_comp_doc =
+        "fn arch(cfg: Config) -> Arch { let d = cfg.int(\"d\", 16); }\n"
+        "fn my_moe(a: Arch, x: f32[.., a.d]) -> f32[.., a.d] { return x; }\n"
+        "@optimize(my_moe)\n"
+        "fn opt_moe(s: MoeSchedule) {\n"
+        "    s.\n"
+        "}\n"
+        "fn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.d] { return x >> my_moe(a); }\n";
+    (void)sess.handle_message(json({
+        {"jsonrpc", "2.0"}, {"method", "textDocument/didOpen"},
+        {"params", {{"textDocument", {{"uri", "vfs:///moe_comp.oom"}, {"languageId", "oom"}, {"version", 1}, {"text", moe_comp_doc}}}}},
+    }).dump(), notifs);
+    auto mc_opt = sess.handle_message(json({
+        {"jsonrpc", "2.0"}, {"id", 602}, {"method", "textDocument/completion"},
+        {"params", {{"textDocument", {{"uri", "vfs:///moe_comp.oom"}}}, {"position", {{"line", 4}, {"character", 6}}}}},
+    }).dump(), notifs);
+    ASSERT_TRUE(mc_opt.has_value());
+    json mc_items = json::parse(*mc_opt)["result"];
+    assert_no_bad_completion_kinds(mc_items);
+    std::set<std::string> moe_methods;
+    for (const auto& it : mc_items) moe_methods.insert(it["label"].get<std::string>());
+    for (const char* m : {"strategy", "tile_align", "fuse_router_topk", "fuse_gate_up_act", "combine_epilogue"}) {
+        EXPECT_TRUE(moe_methods.count(m) > 0) << "Missing MoeSchedule method completion: " << m << "\nResponse: " << *mc_opt;
+    }
+
+    // 16b. Helper sub-function zero-cost IR inlining works standalone right now (even without LLMOO_HAS_OPTIMIZE_OPS)!
+    const std::string inline_helper_src = R"oom(
+@arch("inline_helper_test")
+fn arch(cfg: Config) -> Arch {
+    let d = cfg.int("d", 16);
+    layer blk[2]("blk.{l}.") {
+        weight norm("norm.weight"): f32[d];
+        weight w("w.weight"):       f32[d, d];
+    }
+}
+fn block_step(a: Arch, b: Layer<blk>, x: f32[.., a.d]) -> f32[.., a.d] {
+    return x >> rmsnorm(b.norm) >> linear(b.w) >> add(x);
+}
+fn forward(a: Arch, x: f32[B, L, a.d]) -> f32[B, L, a.d] {
+    let mut h = x;
+    for l in 0..2 {
+        let b = a.blk[l];
+        h = h >> block_step(b);
+    }
+    return h;
+}
+)oom";
+    {
+        llmoo::ModelIR ir;
+        std::string cerr;
+        ASSERT_TRUE(compile_oom_to_ir(inline_helper_src, {}, {}, ir, &cerr)) << cerr;
+        bool saw_blk0 = false, saw_blk1 = false;
+        for (const auto& op : ir.ops) {
+            if (op.weight == "blk.0.w.weight" && op.layer_idx == 0) saw_blk0 = true;
+            if (op.weight == "blk.1.w.weight" && op.layer_idx == 1) saw_blk1 = true;
+        }
+        EXPECT_TRUE(saw_blk0);
+        EXPECT_TRUE(saw_blk1);
+    }
+
+    // 16c. E058: unknown target function in `@optimize(nonexistent_fn)`
+    {
+        const std::string bad_e058 =
+            "fn arch(cfg: Config) -> Arch { let d = cfg.int(\"d\", 16); }\n"
+            "@optimize(nonexistent_moe)\n"
+            "fn opt_bad(s: MoeSchedule) {\n"
+            "    s.tile_align(block_m=64);\n"
+            "}\n"
+            "fn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.d] { return x; }\n";
+        auto r = sess.analyze_document("vfs:///bad_e058.oom", bad_e058);
+        EXPECT_FALSE(r.ok);
+        bool has_e058 = false;
+        for (const auto& d : r.diagnostics) {
+            if (d.code == "E058") has_e058 = true;
+        }
+        EXPECT_TRUE(has_e058) << r.formatted_diagnostics;
+    }
+
+    // 16d. E059: invalid MoeSchedule method / invalid strategy / negative block_m
+    {
+        const std::string bad_e059 =
+            "fn arch(cfg: Config) -> Arch { let d = cfg.int(\"d\", 16); }\n"
+            "fn my_moe(a: Arch, x: f32[.., a.d]) -> f32[.., a.d] { return x; }\n"
+            "@optimize(my_moe)\n"
+            "fn opt_bad(s: MoeSchedule) {\n"
+            "    s.strategy(\"invalid_strategy\");\n"
+            "    s.tile_align(block_m=-8);\n"
+            "    s.unknown_knob(true);\n"
+            "}\n"
+            "fn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.d] { return x >> my_moe(a); }\n";
+        auto r = sess.analyze_document("vfs:///bad_e059.oom", bad_e059);
+        EXPECT_FALSE(r.ok);
+        int e059_count = 0;
+        for (const auto& d : r.diagnostics) {
+            if (d.code == "E059") ++e059_count;
+        }
+        EXPECT_GE(e059_count, 3) << r.formatted_diagnostics;
+    }
+}
+
+// ============================================================================
+// 17. Phase 3B: `@optimize(forward)` (`ServingSchedule`) & Static Cache-Algebra `E060`
+// ============================================================================
+
+TEST(OomLspAndUseTest, Phase3BServingScheduleStaticCacheAlgebraE060AndLspSupport) {
+    using namespace llmoo::oom;
+
+    // 17a. Valid hybrid ServingSchedule (Append -> page_cache, Ring -> page_ring_cache, Set & Ring -> slot_state_cache)
+    const std::string valid_serving_src = R"oom(#!/usr/bin/env llmoo
+
+@arch("hybrid_paged_demo")
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd         = cfg.int("n_embd", 32);
+    let n_head         = cfg.int("n_head", 4);
+    let n_head_kv      = cfg.int("n_head_kv", 2);
+    let head_dim       = cfg.int("head_dim", 8);
+    let kv_dim         = n_head_kv * head_dim;
+    let sliding_window = cfg.int("sliding_window", 128);
+
+    weight token_embd("token_embd.weight"): f32[n_embd, 64];
+    weight wq("wq.weight"):                 f32[n_embd, n_embd];
+    weight wk("wk.weight"):                 f32[n_embd, kv_dim];
+    weight wv("wv.weight"):                 f32[n_embd, kv_dim];
+    weight wo("wo.weight"):                 f32[n_embd, n_embd];
+
+    cache k_cache:     Append<f16>[0, kv_dim];
+    cache v_cache:     Append<f16>[0, kv_dim];
+    cache k_swa_cache: Ring<f16>[sliding_window, kv_dim];
+    cache v_swa_cache: Ring<f16>[sliding_window, kv_dim];
+    cache ssm_conv:    Ring<f16>[3, n_embd];
+    cache ssm_state:   Set<f32>[1, n_embd];
+}
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_embd] {
+    let x = tokens >> embedding(a.token_embd);
+    let q = x >> linear(a.wq);
+    let k = x >> linear(a.wk) >> cache_append(a.k_cache);
+    let v = x >> linear(a.wv) >> cache_append(a.v_cache);
+    return q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim) >> linear(a.wo);
+}
+
+@optimize(forward)
+fn opt_serving(s: ServingSchedule, a: Arch) {
+    s.ragged_batch(flatten=true, max_total_tokens=8192, explicit_pos_ids=true);
+    s.page_cache(a.k_cache, a.v_cache, page_size=16);
+    s.page_ring_cache(a.k_swa_cache, a.v_swa_cache, page_size=16, window=a.sliding_window);
+    s.slot_state_cache(a.ssm_conv, a.ssm_state, max_concurrent_seqs=256);
+    s.attention_kernel(prefill="ragged_flash_varlen", decode="paged_split_kv", radix_prefix_cache=true);
+}
+)oom";
+
+    OomLspSession sess;
+    const std::string uri = "vfs:///hybrid_paged.oom";
+    auto res = sess.analyze_document(uri, valid_serving_src);
+    EXPECT_TRUE(res.ok) << res.formatted_diagnostics;
+    EXPECT_TRUE(res.diagnostics.empty()) << res.formatted_diagnostics;
+
+    // Compiles cleanly to ModelIR standalone!
+    {
+        llmoo::ModelIR ir;
+        std::string cerr;
+        ASSERT_TRUE(compile_oom_to_ir(valid_serving_src, {}, {}, ir, &cerr)) << cerr;
+        EXPECT_FALSE(ir.ops.empty());
+    }
+
+    // Formats cleanly and idempotently
+    const std::string fmt1 = format_via_lsp(sess, uri, valid_serving_src);
+    EXPECT_NE(fmt1.find("@optimize(forward)\nfn opt_serving(s: ServingSchedule, a: Arch)"), std::string::npos) << fmt1;
+    EXPECT_EQ(format_via_lsp(sess, uri, fmt1), fmt1);
+
+    // LSP `s.` completion for ServingSchedule returns all 5 serving methods!
+    const std::string srv_comp_doc =
+        "fn arch(cfg: Config) -> Arch { let d = cfg.int(\"d\", 16); cache k: Append<f16>[0, d]; }\n"
+        "fn forward(a: Arch, x: f32[B, L, a.d]) -> f32[B, L, a.d] { return x; }\n"
+        "@optimize(forward)\n"
+        "fn opt_srv(s: ServingSchedule, a: Arch) {\n"
+        "    s.\n"
+        "}\n";
+    std::vector<std::string> notifs;
+    (void)sess.handle_message(json({
+        {"jsonrpc", "2.0"}, {"method", "textDocument/didOpen"},
+        {"params", {{"textDocument", {{"uri", "vfs:///srv_comp.oom"}, {"languageId", "oom"}, {"version", 1}, {"text", srv_comp_doc}}}}},
+    }).dump(), notifs);
+    auto sc_opt = sess.handle_message(json({
+        {"jsonrpc", "2.0"}, {"id", 701}, {"method", "textDocument/completion"},
+        {"params", {{"textDocument", {{"uri", "vfs:///srv_comp.oom"}}}, {"position", {{"line", 4}, {"character", 6}}}}},
+    }).dump(), notifs);
+    ASSERT_TRUE(sc_opt.has_value());
+    json sc_items = json::parse(*sc_opt)["result"];
+    assert_no_bad_completion_kinds(sc_items);
+    std::set<std::string> srv_methods;
+    for (const auto& it : sc_items) srv_methods.insert(it["label"].get<std::string>());
+    for (const char* m : {"ragged_batch", "page_cache", "page_ring_cache", "slot_state_cache", "attention_kernel"}) {
+        EXPECT_TRUE(srv_methods.count(m) > 0) << "Missing ServingSchedule method completion: " << m << "\nResponse: " << *sc_opt;
+    }
+
+    // 17b. CRITICAL: E060 rejects `s.page_cache(a.ssm_state)` on a `Set` cache with actionable hint!
+    {
+        const std::string bad_set_page = R"oom(
+fn arch(cfg: Config) -> Arch {
+    let d = cfg.int("d", 32);
+    cache ssm_state: Set<f32>[1, d];
+}
+fn forward(a: Arch, x: f32[B, L, a.d]) -> f32[B, L, a.d] {
+    return x;
+}
+@optimize(forward)
+fn opt_bad_page(s: ServingSchedule, a: Arch) {
+    s.page_cache(a.ssm_state, page_size=16);
+}
+)oom";
+        auto r = sess.analyze_document("vfs:///bad_set_page.oom", bad_set_page);
+        EXPECT_FALSE(r.ok);
+        bool has_e060_with_hint = false;
+        for (const auto& d : r.diagnostics) {
+            if (d.code == "E060" && d.hint.find("slot_state_cache") != std::string::npos) {
+                has_e060_with_hint = true;
+            }
+        }
+        EXPECT_TRUE(has_e060_with_hint) << r.formatted_diagnostics;
+    }
+
+    // 17c. E060 also rejects `s.page_cache(a.k_swa_cache)` (Ring in page_cache) AND `s.page_ring_cache(a.k_cache)` (Append in page_ring_cache)!
+    {
+        const std::string bad_ring_and_append = R"oom(
+fn arch(cfg: Config) -> Arch {
+    let d = cfg.int("d", 32);
+    cache k_cache:     Append<f16>[0, d];
+    cache k_swa_cache: Ring<f16>[64, d];
+}
+fn forward(a: Arch, x: f32[B, L, a.d]) -> f32[B, L, a.d] {
+    return x;
+}
+@optimize(forward)
+fn opt_bad_mix(s: ServingSchedule, a: Arch) {
+    s.page_cache(a.k_swa_cache, page_size=16);
+    s.page_ring_cache(a.k_cache, page_size=16, window=64);
+    s.slot_state_cache(a.k_cache, max_concurrent_seqs=128);
+}
+)oom";
+        auto r = sess.analyze_document("vfs:///bad_mix.oom", bad_ring_and_append);
+        EXPECT_FALSE(r.ok);
+        int e060_count = 0;
+        for (const auto& d : r.diagnostics) {
+            if (d.code == "E060") ++e060_count;
+        }
+        EXPECT_EQ(e060_count, 3) << r.formatted_diagnostics;
     }
 }

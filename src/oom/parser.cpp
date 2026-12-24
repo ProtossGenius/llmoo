@@ -91,7 +91,17 @@ std::string describe_token(const Token& tok) {
 
 bool is_scalar_or_spec_type_name(const std::string& s) {
     return s == "DatasetSpec" || s == "OptimizerSpec" || s == "CheckpointSpec" || s == "TrainSpec" ||
+           s == "MoeSchedule" || s == "ServingSchedule" ||
            s == "int" || s == "float" || s == "bool" || s == "string" || s == "Config" || s == "Arch";
+}
+
+std::string expand_tilde_env(const std::string& p) {
+    if (p.empty() || p[0] != '~') return p;
+    if (p.size() > 1 && p[1] != '/' && p[1] != '\\') return p;
+    const char* home = std::getenv("HOME");
+    if (!home || home[0] == '\0') home = std::getenv("USERPROFILE");
+    if (!home || home[0] == '\0') return p;
+    return std::string(home) + p.substr(1);
 }
 
 std::mutex& virtual_oom_mutex() {
@@ -123,45 +133,48 @@ public:
         : toks_(toks), diags_(diags) {}
 
     bool parse_module(OomModule& mod) {
-        int top_item_idx        = 0;
-        int use_item_idx        = -1;
-        int arch_fn_item_idx    = -1;
-        int forward_fn_item_idx = -1;
-        int train_fn_item_idx   = -1;
+        int top_item_idx       = 0;
+        int use_item_idx       = -1;
+        int arch_fn_item_idx   = -1;
+        int first_other_fn_idx = -1;
 
         while (!check(TokenKind::Eof)) {
             if (check(TokenKind::At)) {
                 const bool was_use = mod.has_use_directive;
+                const size_t prev_opt_cnt = mod.optimize_fns.size();
                 parse_top_attr(mod);
                 if (!was_use && mod.has_use_directive && !mod.use_inside_arch) {
                     use_item_idx = top_item_idx;
+                }
+                if (mod.optimize_fns.size() > prev_opt_cnt && first_other_fn_idx < 0) {
+                    first_other_fn_idx = top_item_idx;
                 }
                 ++top_item_idx;
             } else if (check(TokenKind::KwImport)) {
                 parse_import_decl(mod);
                 ++top_item_idx;
             } else if (check(TokenKind::KwFn)) {
-                const bool had_arch    = mod.arch_fn.present;
-                const bool had_forward = mod.forward_fn.present;
-                const bool had_train   = mod.train_fn.present;
+                const bool had_arch = mod.arch_fn.present;
                 parse_top_fn(mod);
-                if (!had_arch && mod.arch_fn.present) arch_fn_item_idx = top_item_idx;
-                if (!had_forward && mod.forward_fn.present) forward_fn_item_idx = top_item_idx;
-                if (!had_train && mod.train_fn.present) train_fn_item_idx = top_item_idx;
+                if (!had_arch && mod.arch_fn.present) {
+                    arch_fn_item_idx = top_item_idx;
+                } else if (first_other_fn_idx < 0) {
+                    first_other_fn_idx = top_item_idx;
+                }
                 ++top_item_idx;
             } else {
                 error(peek().span,
-                      "Expected '@arch(...)', '@use(...)', 'import', 'fn arch(...)', 'fn forward(...)', or 'fn train(...)' at top level, got " +
+                      "Expected '@arch(...)', '@use(...)', '@optimize(...)', 'import', or 'fn ...' at top level, got " +
                           describe_token(peek()),
                       "E011",
                       "unexpected top-level item",
-                      "top-level declarations in .oom must be @arch(\"...\"), @use(\"...\"), import \"...\", fn arch, fn forward, or optional fn train");
+                      "top-level declarations in .oom must be @arch(\"...\"), @use(\"...\"), @optimize(...), import \"...\", or fn declarations");
                 advance();
             }
         }
 
         // Strict @use("...") placement validation (E055):
-        // ONLY permitted directly above `fn arch`, or at top-level right before `fn forward`/`fn train`/EOF
+        // ONLY permitted directly above `fn arch`, or at top-level right before `fn forward`/`fn train`/helper/EOF
         // when `fn arch` hasn't been written yet (no `import` or `@arch` allowed after `@use`).
         if (mod.has_use_directive) {
             if (mod.use_inside_arch) {
@@ -185,14 +198,11 @@ public:
                           "move `@use(\"" + mod.use_model_path + "\")` to the line directly above `fn arch(cfg: Config) -> Arch {`");
                 }
             } else {
-                const bool after_fn =
-                    (forward_fn_item_idx >= 0 && forward_fn_item_idx < use_item_idx) ||
-                    (train_fn_item_idx >= 0 && train_fn_item_idx < use_item_idx);
+                const bool after_fn = (first_other_fn_idx >= 0 && first_other_fn_idx < use_item_idx);
                 const bool ok_no_arch =
                     (use_item_idx >= 0) && !after_fn &&
                     ((use_item_idx + 1 == top_item_idx) ||
-                     (forward_fn_item_idx >= 0 && use_item_idx + 1 == forward_fn_item_idx) ||
-                     (forward_fn_item_idx < 0 && train_fn_item_idx >= 0 && use_item_idx + 1 == train_fn_item_idx));
+                     (first_other_fn_idx >= 0 && use_item_idx + 1 == first_other_fn_idx));
                 if (!ok_no_arch) {
                     mod.use_valid_placement = false;
                     mod.use_placement_error =
@@ -235,20 +245,111 @@ private:
         mod.use_path_span     = path_tok.span;
     }
 
+    void parse_optimize_fn(OomModule& mod, const SourceSpan& at_start) {
+        OptimizeFn opt;
+        expect(TokenKind::LParen, "Expected '(' after '@optimize'", "E010",
+               "example: @optimize(custom_moe) or @optimize(forward)");
+        Token tgt;
+        if (check(TokenKind::Ident) || check(TokenKind::StringLit)) {
+            tgt = advance();
+        } else {
+            tgt = expect(TokenKind::Ident, "Expected target function name inside @optimize(...)", "E010",
+                         "pass 'forward' or a helper function name, e.g. @optimize(custom_moe)");
+        }
+        opt.target_fn      = tgt.text;
+        opt.target_fn_span = tgt.span;
+        Token rp = expect(TokenKind::RParen, "Expected ')' to close @optimize(...)", "E010",
+                          "add closing ')' after target function name");
+        opt.attr_span = merge_span(at_start, (rp.kind == TokenKind::RParen) ? rp.span : tgt.span);
+
+        if (!check(TokenKind::KwFn)) {
+            error(peek().span,
+                  "'@optimize(" + opt.target_fn + ")' must be placed directly above an optimization schedule function 'fn ...'",
+                  "E011",
+                  "expected 'fn' after '@optimize(...)'",
+                  "write `fn opt_" + opt.target_fn + "(s: " +
+                      (opt.target_fn == "forward" ? "ServingSchedule, a: Arch" : "MoeSchedule") + ") { ... }` directly below");
+            return;
+        }
+
+        advance(); // consume 'fn'
+        Token fn_name = expect(TokenKind::Ident, "Expected schedule function name after 'fn'", "E011",
+                               "example: fn opt_moe(s: MoeSchedule) { ... }");
+        opt.name      = fn_name.text;
+        opt.name_span = fn_name.span;
+
+        expect(TokenKind::LParen, "Expected '(' after schedule function name", "E016");
+        bool saw_moe_sched     = false;
+        bool saw_serving_sched = false;
+        if (!check(TokenKind::RParen)) {
+            do {
+                if (check(TokenKind::RParen)) break;
+                OptimizeParam op;
+                Token pn = expect(TokenKind::Ident, "Expected parameter name in '@optimize' function", "E016");
+                op.name      = pn.text;
+                op.name_span = pn.span;
+                expect(TokenKind::Colon,
+                       "Expected ':' and schedule type ('MoeSchedule', 'ServingSchedule', or 'Arch') on parameter '" + pn.text + "'",
+                       "E016",
+                       "example: fn opt_serving(s: ServingSchedule, a: Arch) { ... }");
+                Token ty = expect(TokenKind::Ident,
+                                  "Expected parameter type 'MoeSchedule', 'ServingSchedule', or 'Arch'", "E016");
+                op.type_name = ty.text;
+                op.type_span = ty.span;
+                if (ty.text == "MoeSchedule") {
+                    op.kind       = OptimizeParam::Kind::MoeSchedule;
+                    saw_moe_sched = true;
+                } else if (ty.text == "ServingSchedule") {
+                    op.kind           = OptimizeParam::Kind::ServingSchedule;
+                    saw_serving_sched = true;
+                } else if (ty.text == "Arch") {
+                    op.kind = OptimizeParam::Kind::Arch;
+                } else {
+                    op.kind = OptimizeParam::Kind::Unknown;
+                }
+                op.span = merge_span(pn.span, ty.span);
+                opt.params.push_back(std::move(op));
+            } while (match(TokenKind::Comma));
+        }
+        expect(TokenKind::RParen, "Expected ')' after '@optimize' function parameters", "E016");
+
+        if (saw_serving_sched) {
+            opt.schedule_kind = ScheduleKind::Serving;
+        } else if (saw_moe_sched) {
+            opt.schedule_kind = ScheduleKind::Moe;
+        } else {
+            opt.schedule_kind = (opt.target_fn == "forward") ? ScheduleKind::Serving : ScheduleKind::Moe;
+        }
+
+        expect(TokenKind::LBrace, "Expected '{' to start '@optimize' function body", "E010");
+        while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
+            if (auto st = parse_fwd_stmt()) {
+                opt.body.push_back(std::move(st));
+            }
+        }
+        Token rb = expect(TokenKind::RBrace, "Expected '}' to close '@optimize' function", "E010");
+        opt.span = merge_span(at_start, rb.span);
+        mod.optimize_fns.push_back(std::move(opt));
+    }
+
     void parse_top_attr(OomModule& mod) {
         SourceSpan start = advance().span;
         Token attr_name = expect(TokenKind::Ident, "Expected attribute name after '@'", "E011",
-                                 "write @arch(\"model_name\") or @use(\"path/to/model.gguf\")");
+                                 "write @arch(\"model_name\"), @use(\"path/to/model.gguf\"), or @optimize(target_fn)");
         if (attr_name.kind == TokenKind::Ident && attr_name.text == "use") {
             parse_use_attr_args(mod, start, /*inside_arch=*/false);
             return;
         }
+        if (attr_name.kind == TokenKind::Ident && attr_name.text == "optimize") {
+            parse_optimize_fn(mod, start);
+            return;
+        }
         if (attr_name.kind == TokenKind::Ident && attr_name.text != "arch") {
             error(attr_name.span,
-                  "Unknown top-level attribute '@" + attr_name.text + "' (expected '@arch' or '@use')",
+                  "Unknown top-level attribute '@" + attr_name.text + "' (expected '@arch', '@use', or '@optimize')",
                   "E011",
                   "unrecognized attribute",
-                  "replace '@" + attr_name.text + "' with '@arch(\"your_model_name\")' or '@use(\"path/to/model.gguf\")'");
+                  "replace '@" + attr_name.text + "' with '@arch(\"...\")', '@use(\"...\")', or '@optimize(target_fn)'");
         }
         expect(TokenKind::LParen, "Expected '(' after '@arch'", "E010",
                "example: @arch(\"my_model\")");
@@ -589,22 +690,97 @@ private:
             return;
         }
 
-        error(fn_name.span,
-              "Only 'fn arch', 'fn forward', and optional 'fn train' are permitted at top level (found 'fn " +
-                  fn_name.text + "')",
-              "E011",
-              "unknown top-level function name",
-              "rename to 'fn arch', 'fn forward', or 'fn train', or extract reusable sub-graphs into an imported .oom file");
-        // Skip function body cleanly for recovery
-        while (!check(TokenKind::LBrace) && !check(TokenKind::Eof)) advance();
-        if (match(TokenKind::LBrace)) {
-            int depth = 1;
-            while (depth > 0 && !check(TokenKind::Eof)) {
-                if (match(TokenKind::LBrace)) ++depth;
-                else if (match(TokenKind::RBrace)) --depth;
-                else advance();
+        // User-defined top-level helper sub-function:
+        // e.g. `fn custom_moe(a: Arch, b: Layer<blk>, x: f32[.., a.n_embd]) -> f32[.., a.n_embd] { ... }`
+        HelperFn hfn;
+        hfn.name      = fn_name.text;
+        hfn.name_span = fn_name.span;
+        expect(TokenKind::LParen, "Expected '(' after helper function name '" + hfn.name + "'", "E016",
+               "example: fn " + hfn.name + "(a: Arch, b: Layer<blk>, x: f32[.., a.n_embd]) -> f32[.., a.n_embd] { ... }");
+        if (!check(TokenKind::RParen)) {
+            do {
+                if (check(TokenKind::RParen)) break;
+                HelperParam hp;
+                Token pn = expect(TokenKind::Ident, "Expected parameter name in 'fn " + hfn.name + "'", "E016");
+                hp.name      = pn.text;
+                hp.name_span = pn.span;
+                expect(TokenKind::Colon,
+                       "Expected ':' and type annotation on parameter '" + pn.text + "' in 'fn " + hfn.name + "'",
+                       "E016",
+                       "annotate each parameter with ': Arch', ': Layer<blk>', ': Layer', or ': dtype[dims...]'");
+                if (check(TokenKind::Ident) && peek().text == "Arch") {
+                    Token at = advance();
+                    hp.kind      = HelperParam::Kind::Arch;
+                    hp.type_name = "Arch";
+                    hp.type_span = at.span;
+                    hp.span      = merge_span(pn.span, at.span);
+                } else if (check(TokenKind::Ident) && peek().text == "Layer") {
+                    Token lt = advance();
+                    hp.kind      = HelperParam::Kind::Layer;
+                    hp.type_name = "Layer";
+                    hp.type_span = lt.span;
+                    SourceSpan end_sp = lt.span;
+                    if (match(TokenKind::Lt)) {
+                        Token lg = expect(TokenKind::Ident, "Expected layer group identifier inside 'Layer<...>'", "E016",
+                                          "example: b: Layer<blk>");
+                        hp.layer_group      = lg.text;
+                        hp.layer_group_span = lg.span;
+                        Token gt = expect(TokenKind::Gt, "Expected '>' after layer group name", "E016");
+                        end_sp = (gt.kind == TokenKind::Gt) ? gt.span : lg.span;
+                    }
+                    hp.span = merge_span(pn.span, end_sp);
+                } else if (check(TokenKind::KwPrefix) ||
+                           (check(TokenKind::Ident) && (peek().text == "Prefix" || peek().text == "prefix"))) {
+                    Token pt = advance();
+                    hp.kind      = HelperParam::Kind::Prefix;
+                    hp.type_name = "prefix";
+                    hp.type_span = pt.span;
+                    hp.span      = merge_span(pn.span, pt.span);
+                } else if (check(TokenKind::Ident) && !check(TokenKind::LBracket, 1) &&
+                           (peek().text == "int" || peek().text == "float" ||
+                            peek().text == "bool" || peek().text == "string")) {
+                    Token st = advance();
+                    hp.kind      = HelperParam::Kind::Scalar;
+                    hp.type_name = st.text;
+                    hp.type_span = st.span;
+                    hp.span      = merge_span(pn.span, st.span);
+                } else {
+                    TensorTypeNode tt;
+                    hp.kind = HelperParam::Kind::Tensor;
+                    if (parse_tensor_type(tt)) {
+                        hp.tensor_type = tt;
+                        hp.type_span   = tt.span;
+                        hp.span        = merge_span(pn.span, tt.span);
+                    } else {
+                        hp.span = pn.span;
+                    }
+                }
+                hfn.params.push_back(std::move(hp));
+            } while (match(TokenKind::Comma));
+        }
+        expect(TokenKind::RParen, "Expected ')' after helper function parameters", "E016");
+        if (match(TokenKind::Arrow)) {
+            TensorTypeNode rt;
+            if (parse_tensor_type(rt)) {
+                hfn.return_type     = std::move(rt);
+                hfn.has_return_type = true;
+            }
+        } else {
+            error(peek().span,
+                  "Helper function 'fn " + hfn.name + "' must specify an explicit output tensor type (`-> dtype[dims...]`)",
+                  "E016",
+                  "missing return type annotation",
+                  "add '-> f32[.., a.n_embd]' (or appropriate dtype/shape) before '{'");
+        }
+        expect(TokenKind::LBrace, "Expected '{' to start 'fn " + hfn.name + "' body", "E010");
+        while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
+            if (auto st = parse_fwd_stmt()) {
+                hfn.body.push_back(std::move(st));
             }
         }
+        Token rb = expect(TokenKind::RBrace, "Expected '}' to close 'fn " + hfn.name + "'", "E010");
+        hfn.span = merge_span(fn_start, rb.span);
+        mod.helper_fns.push_back(std::move(hfn));
     }
 
     bool parse_dim_expr(DimExpr& out) {
@@ -1353,6 +1529,39 @@ ScopedVirtualOomOverlay::~ScopedVirtualOomOverlay() {
     g_scoped_virtual_overlay = prev_;
 }
 
+std::vector<std::string> get_llmoo_arch_dirs() {
+    std::vector<std::string> dirs;
+    const char* env = std::getenv("LLMOO_ARCH");
+    if (!env || env[0] == '\0') return dirs;
+
+#ifdef _WIN32
+    constexpr char kPathSep = ';';
+#else
+    constexpr char kPathSep = ':';
+#endif
+    std::string raw(env);
+    size_t start = 0;
+    while (start <= raw.size()) {
+        size_t sep = raw.find(kPathSep, start);
+        std::string item = (sep == std::string::npos) ? raw.substr(start) : raw.substr(start, sep - start);
+        size_t a = 0;
+        while (a < item.size() && std::isspace(static_cast<unsigned char>(item[a]))) ++a;
+        size_t b = item.size();
+        while (b > a && std::isspace(static_cast<unsigned char>(item[b - 1]))) --b;
+        item = item.substr(a, b - a);
+        if (!item.empty()) {
+            item = expand_tilde_env(item);
+            std::string norm = std::filesystem::path(item).lexically_normal().string();
+            if (!norm.empty() && std::find(dirs.begin(), dirs.end(), norm) == dirs.end()) {
+                dirs.push_back(std::move(norm));
+            }
+        }
+        if (sep == std::string::npos) break;
+        start = sep + 1;
+    }
+    return dirs;
+}
+
 bool resolve_oom_import(const std::string& import_path,
                         const std::string& base_dir,
                         std::string&       out_source,
@@ -1361,10 +1570,22 @@ bool resolve_oom_import(const std::string& import_path,
     namespace fs = std::filesystem;
     if (import_path.empty()) return false;
 
-    const fs::path raw_p(import_path);
+    const fs::path raw_p(expand_tilde_env(import_path));
     const std::string norm_virt = normalize_virtual_path(import_path);
 
-    // 0. Session-scoped virtual file overlay (used by OomLspSession / Browser WASM VFS)
+    auto try_disk = [&](const fs::path& cand) -> bool {
+        std::string src;
+        if (!read_disk_file(cand, src)) return false;
+        std::error_code ec;
+        std::string norm = fs::weakly_canonical(cand, ec).string();
+        if (norm.empty()) norm = cand.lexically_normal().string();
+        out_source      = std::move(src);
+        out_resolved_id = norm;
+        if (out_disk_path) *out_disk_path = norm;
+        return true;
+    };
+
+    // 1. Virtual session overlay (LSP / Browser VFS)
     if (g_scoped_virtual_overlay && !g_scoped_virtual_overlay->empty()) {
         std::vector<std::string> candidates;
         if (!base_dir.empty()) {
@@ -1402,32 +1623,30 @@ bool resolve_oom_import(const std::string& import_path,
         }
     }
 
-    // 1. Absolute path on disk
+    // 2. Absolute path, importing `.oom` file's directory (`base_dir/<path>`), and current working directory (`./<path>`)
     if (raw_p.is_absolute()) {
-        std::string src;
-        if (read_disk_file(raw_p, src)) {
-            std::string norm = raw_p.lexically_normal().string();
-            out_source      = std::move(src);
-            out_resolved_id = norm;
-            if (out_disk_path) *out_disk_path = norm;
-            return true;
-        }
+        if (try_disk(raw_p)) return true;
     }
-
-    // 2. Relative to importing file's base_dir on disk
     if (!base_dir.empty()) {
-        fs::path cand = (fs::path(base_dir) / raw_p).lexically_normal();
-        std::string src;
-        if (read_disk_file(cand, src)) {
-            std::string norm = cand.string();
-            out_source      = std::move(src);
-            out_resolved_id = norm;
-            if (out_disk_path) *out_disk_path = norm;
-            return true;
+        if (try_disk((fs::path(base_dir) / raw_p).lexically_normal())) return true;
+    }
+    if (!raw_p.is_absolute()) {
+        if (try_disk(raw_p.lexically_normal())) return true;
+    }
+
+    // 3. `$LLMOO_ARCH` colon-separated directories:
+    //    try `<arch_dir>/<path>` AND if `<path>` starts with `"arch/"`, also try `<arch_dir>/<stripped>`
+    for (const auto& arch_dir : get_llmoo_arch_dirs()) {
+        const fs::path adir(arch_dir);
+        if (try_disk((adir / raw_p).lexically_normal())) return true;
+        if (norm_virt.rfind("arch/", 0) == 0) {
+            if (try_disk((adir / norm_virt.substr(5)).lexically_normal())) return true;
+        } else {
+            if (try_disk((adir / "arch" / raw_p).lexically_normal())) return true;
         }
     }
 
-    // 3. Embedded / test virtual .oom file registry
+    // 4. Embedded / test virtual `.oom` fallback registry, then local `arch/<path>` fallback on disk
     {
         std::lock_guard<std::mutex> lk(virtual_oom_mutex());
         auto& vfiles = virtual_oom_files();
@@ -1459,26 +1678,15 @@ bool resolve_oom_import(const std::string& import_path,
         }
     }
 
-    // 4. Fallback to workspace-relative path or local `arch/<import_path>` on disk
     {
         std::vector<fs::path> disk_cands = {
-            raw_p.lexically_normal(),
             (fs::path("arch") / raw_p).lexically_normal(),
         };
         if (norm_virt.rfind("arch/", 0) == 0) {
             disk_cands.push_back((fs::path("arch") / norm_virt.substr(5)).lexically_normal());
         }
         for (const auto& cand : disk_cands) {
-            std::string src;
-            if (read_disk_file(cand, src)) {
-                std::error_code ec;
-                std::string norm = fs::weakly_canonical(cand, ec).string();
-                if (norm.empty()) norm = cand.string();
-                out_source      = std::move(src);
-                out_resolved_id = norm;
-                if (out_disk_path) *out_disk_path = norm;
-                return true;
-            }
+            if (try_disk(cand)) return true;
         }
     }
 

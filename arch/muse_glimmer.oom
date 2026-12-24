@@ -1,3 +1,5 @@
+#!/usr/bin/env llmoo
+
 @arch("muse-glimmer", "muse_glimmer", "muse_glimmer_text")
 
 @use("models/muse_glimmer/muse_glimmer.gguf")

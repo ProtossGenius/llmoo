@@ -514,12 +514,11 @@ TEST(OomHumanDiagnosticsTest, RendersRustClangStyleForAllDiagnosticCategories) {
         EXPECT_NE(rendered.find("= hint:"), std::string::npos) << rendered;
     };
 
-    // 1. Syntax error (missing semicolon + unexpected character '#')
+    // 1. Syntax error (unexpected single-quote character -> E003 with hint)
     {
         const std::string src =
             "fn arch(cfg: Config) -> Arch {\n"
-            "    # python comment mistake\n"
-            "    weight w(\"w\"): f32[8, 4];\n"
+            "    weight w('w'): f32[8, 4];\n"
             "}\n"
             "fn forward(a: Arch, x: f32[B, 8]) -> f32[B, 4] {\n"
             "    return x >> linear(a.w);\n"
@@ -528,8 +527,8 @@ TEST(OomHumanDiagnosticsTest, RendersRustClangStyleForAllDiagnosticCategories) {
         std::vector<llmoo::oom::Diagnostic> diags;
         EXPECT_FALSE(llmoo::oom::parse_oom(src, mod, diags));
         std::string out = llmoo::oom::format_oom_diagnostics_human(src, diags, "syntax.oom");
-        assert_human_rendered(out, "error[E003]", "syntax.oom:2:5", "# python comment mistake");
-        EXPECT_NE(out.find("'//'"), std::string::npos) << out;
+        assert_human_rendered(out, "error[E003]", "syntax.oom:2:14", "weight w('w'): f32[8, 4];");
+        EXPECT_NE(out.find("double quotes"), std::string::npos) << out;
     }
 
     // 2. Type / rank mismatch + missing '>>' pipeline call + unknown weight member with fuzzy suggestion

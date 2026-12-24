@@ -1,3 +1,5 @@
+#!/usr/bin/env llmoo
+
 @arch("qwen_vision", "clip")
 
 @use("models/qwen_vision/qwen_vision.gguf")

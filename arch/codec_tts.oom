@@ -1,3 +1,5 @@
+#!/usr/bin/env llmoo
+
 @arch("codec_tts", "voice_conv")
 
 @use("models/levels/tiny_codec_tts.safetensors")

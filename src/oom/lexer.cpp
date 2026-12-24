@@ -150,6 +150,11 @@ std::vector<Token> tokenize(const std::string& source, std::vector<Diagnostic>& 
             while (i < n && source[i] != '\n') advance();
             continue;
         }
+        // Hash line comment or shebang: # ... (including line-1 #!llmoo / #!/usr/bin/env llmoo)
+        if (c == '#') {
+            while (i < n && source[i] != '\n') advance();
+            continue;
+        }
         // Block comment: /* ... */
         if (c == '/' && i + 1 < n && source[i + 1] == '*') {
             int sl = line, sc = col;
@@ -317,9 +322,7 @@ std::vector<Token> tokenize(const std::string& source, std::vector<Diagnostic>& 
             case '!': k1 = TokenKind::Bang;     break;
             default: {
                 std::string hint;
-                if (c == '#') {
-                    hint = ".oom uses '//' for line comments and '/* ... */' for block comments, not '#'";
-                } else if (c == '\'') {
+                if (c == '\'') {
                     hint = ".oom string literals use double quotes '\"...\"', not single quotes";
                 } else if (c == '&') {
                     hint = "use '&&' for logical AND";

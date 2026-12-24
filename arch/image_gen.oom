@@ -1,3 +1,5 @@
+#!/usr/bin/env llmoo
+
 @arch("image_gen", "dit")
 
 @use("models/levels/tiny_dit_art.safetensors")

@@ -1,4 +1,5 @@
 #include "llmoo/oom/compiler.hpp"
+#include "llmoo/ir/pass.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -410,6 +411,135 @@ bool is_missing_error_text(const std::string& s) {
            low.find("failed to open") != std::string::npos;
 }
 
+std::vector<std::string> split_env_path_list(const char* env_name) {
+    std::vector<std::string> out;
+    const char* env = std::getenv(env_name);
+    if (!env || env[0] == '\0') return out;
+#ifdef _WIN32
+    constexpr char kSep = ';';
+#else
+    constexpr char kSep = ':';
+#endif
+    std::string raw(env);
+    size_t start = 0;
+    while (start <= raw.size()) {
+        size_t sep = raw.find(kSep, start);
+        std::string item = (sep == std::string::npos) ? raw.substr(start) : raw.substr(start, sep - start);
+        size_t a = 0;
+        while (a < item.size() && std::isspace(static_cast<unsigned char>(item[a]))) ++a;
+        size_t b = item.size();
+        while (b > a && std::isspace(static_cast<unsigned char>(item[b - 1]))) --b;
+        item = item.substr(a, b - a);
+        if (!item.empty()) {
+            item = expand_tilde_path(item);
+            if (std::find(out.begin(), out.end(), item) == out.end()) {
+                out.push_back(std::move(item));
+            }
+        }
+        if (sep == std::string::npos) break;
+        start = sep + 1;
+    }
+    return out;
+}
+
+std::vector<std::string> build_use_model_candidates(const std::string& raw_path,
+                                                    const std::string& base_dir) {
+    namespace fs = std::filesystem;
+    std::vector<std::string> candidates;
+    if (raw_path.empty()) return candidates;
+
+    auto push_unique = [&](const std::string& c) {
+        if (c.empty()) return;
+        if (std::find(candidates.begin(), candidates.end(), c) == candidates.end()) {
+            candidates.push_back(c);
+        }
+    };
+
+    const std::string expanded_raw = expand_tilde_path(raw_path);
+    const fs::path p(expanded_raw);
+
+    std::string norm_rel = expanded_raw;
+    for (char& ch : norm_rel) {
+        if (ch == '\\') ch = '/';
+    }
+    while (norm_rel.rfind("./", 0) == 0) norm_rel.erase(0, 2);
+    const std::string sub_without_models =
+        (norm_rel.rfind("models/", 0) == 0) ? norm_rel.substr(7) : norm_rel;
+    const std::string fname_only = fs::path(norm_rel).filename().string();
+
+    // 1. Exact / tilde path
+    if (p.is_absolute()) {
+        push_unique(p.lexically_normal().string());
+    } else {
+        // 2. Relative to oom file dir (and its parent dir for `arch/*.oom` -> `models/...`)
+        if (!base_dir.empty()) {
+            push_unique((fs::path(base_dir) / p).lexically_normal().string());
+            fs::path parent = fs::path(base_dir).parent_path();
+            if (!parent.empty()) {
+                push_unique((parent / p).lexically_normal().string());
+            }
+        }
+        // 3. Relative to CWD
+        push_unique(expanded_raw);
+        std::error_code ec;
+        fs::path cwd = fs::current_path(ec);
+        if (!ec) {
+            push_unique((cwd / p).lexically_normal().string());
+        }
+
+        // 4. $LLMOO_MODELS
+        for (const auto& mdir : split_env_path_list("LLMOO_MODELS")) {
+            const fs::path mp(mdir);
+            push_unique((mp / sub_without_models).lexically_normal().string());
+            push_unique((mp / norm_rel).lexically_normal().string());
+            if (!fname_only.empty()) {
+                push_unique((mp / fname_only).lexically_normal().string());
+            }
+        }
+
+        // 5. $LLMOO_HOME/models & ~/.llmoo/models
+        std::vector<fs::path> home_model_dirs;
+        if (const char* lh = std::getenv("LLMOO_HOME"); lh && lh[0] != '\0') {
+            home_model_dirs.push_back(fs::path(expand_tilde_path(lh)) / "models");
+        }
+        const std::string tilde_models = expand_tilde_path("~/.llmoo/models");
+        if (tilde_models != "~/.llmoo/models") {
+            home_model_dirs.push_back(fs::path(tilde_models));
+        }
+        for (const auto& hmd : home_model_dirs) {
+            push_unique((hmd / sub_without_models).lexically_normal().string());
+            push_unique((hmd / norm_rel).lexically_normal().string());
+            if (!fname_only.empty()) {
+                push_unique((hmd / fname_only).lexically_normal().string());
+            }
+        }
+
+        // 6. web/assets (bundled Web Studio VFS convention: `models/<subpath>` -> `web/assets/<subpath>`)
+        const fs::path asset_rel = fs::path("web") / "assets" / sub_without_models;
+        if (!base_dir.empty()) {
+            fs::path parent = fs::path(base_dir).parent_path();
+            if (!parent.empty()) {
+                push_unique((parent / asset_rel).lexically_normal().string());
+            }
+            push_unique((fs::path(base_dir) / asset_rel).lexically_normal().string());
+        }
+        push_unique(asset_rel.lexically_normal().string());
+        if (!ec) {
+            push_unique((cwd / asset_rel).lexically_normal().string());
+        }
+        for (const auto& adir : get_llmoo_arch_dirs()) {
+            fs::path ap(adir);
+            fs::path aparent = ap.parent_path();
+            if (!aparent.empty()) {
+                push_unique((aparent / p).lexically_normal().string());
+                push_unique((aparent / asset_rel).lexically_normal().string());
+            }
+            push_unique((ap / asset_rel).lexically_normal().string());
+        }
+    }
+    return candidates;
+}
+
 ModelInspectOutcome resolve_and_inspect_model_header_status(const std::string&       raw_path,
                                                             const std::string&       base_dir,
                                                             const ModelHeaderReadFn& custom_reader,
@@ -421,54 +551,7 @@ ModelInspectOutcome resolve_and_inspect_model_header_status(const std::string&  
         return ModelInspectOutcome::Missing;
     }
 
-    const std::string expanded_raw = expand_tilde_path(raw_path);
-    std::vector<std::string> candidates;
-    auto push_unique = [&](const std::string& c) {
-        if (c.empty()) return;
-        if (std::find(candidates.begin(), candidates.end(), c) == candidates.end()) {
-            candidates.push_back(c);
-        }
-    };
-
-    const fs::path p(expanded_raw);
-    if (p.is_absolute()) {
-        push_unique(p.lexically_normal().string());
-    } else {
-        if (!base_dir.empty()) {
-            push_unique((fs::path(base_dir) / p).lexically_normal().string());
-            fs::path parent = fs::path(base_dir).parent_path();
-            if (!parent.empty()) {
-                push_unique((parent / p).lexically_normal().string());
-            }
-        }
-        push_unique(expanded_raw);
-        std::error_code ec;
-        fs::path cwd = fs::current_path(ec);
-        if (!ec) {
-            push_unique((cwd / p).lexically_normal().string());
-        }
-
-        // Bundled Web Studio VFS convention: `models/<subpath>` maps cleanly to `web/assets/<subpath>` on disk
-        std::string norm_rel = expanded_raw;
-        for (char& ch : norm_rel) {
-            if (ch == '\\') ch = '/';
-        }
-        while (norm_rel.rfind("./", 0) == 0) norm_rel.erase(0, 2);
-        if (norm_rel.rfind("models/", 0) == 0) {
-            const fs::path asset_rel = fs::path("web") / "assets" / norm_rel.substr(7);
-            if (!base_dir.empty()) {
-                fs::path parent = fs::path(base_dir).parent_path();
-                if (!parent.empty()) {
-                    push_unique((parent / asset_rel).lexically_normal().string());
-                }
-                push_unique((fs::path(base_dir) / asset_rel).lexically_normal().string());
-            }
-            push_unique(asset_rel.lexically_normal().string());
-            if (!ec) {
-                push_unique((cwd / asset_rel).lexically_normal().string());
-            }
-        }
-    }
+    const std::vector<std::string> candidates = build_use_model_candidates(raw_path, base_dir);
 
     std::string inspect_err;
     if (custom_reader) {
@@ -636,6 +719,8 @@ struct RtVal {
         OptimizerSpec,
         CheckpointSpec,
         TrainSpec,
+        MoeSchedule,
+        ServingSchedule,
     };
 
     Kind                       kind        = Kind::Null;
@@ -643,6 +728,7 @@ struct RtVal {
     double                     f_val       = 0.0;
     bool                       b_val       = false;
     std::string                s_val;
+    DType                      slot_dtype  = DType::F32;
     std::vector<int64_t>       ilist;
     std::vector<double>        flist;
     std::vector<std::string>   slist;
@@ -669,7 +755,13 @@ struct RtVal {
     static RtVal make_float(double v)    { RtVal r; r.kind = Kind::Float; r.f_val = v; return r; }
     static RtVal make_bool(bool v)       { RtVal r; r.kind = Kind::Bool; r.b_val = v; return r; }
     static RtVal make_str(std::string v) { RtVal r; r.kind = Kind::String; r.s_val = std::move(v); return r; }
-    static RtVal make_slot(std::string s){ RtVal r; r.kind = Kind::Slot; r.s_val = std::move(s); return r; }
+    static RtVal make_slot(std::string s, DType dt = DType::F32) {
+        RtVal r;
+        r.kind       = Kind::Slot;
+        r.s_val      = std::move(s);
+        r.slot_dtype = dt;
+        return r;
+    }
 
     double as_double() const {
         if (kind == Kind::Float) return f_val;
@@ -1172,7 +1264,69 @@ public:
         return true;
     }
 
+    bool eval_optimize_fns(std::string& err) {
+        moe_schedules_.clear();
+        serving_schedule_ = LocalServingSchedule{};
+
+        for (const auto& opt : mod_.optimize_fns) {
+            push_scope();
+            if (opt.schedule_kind == ScheduleKind::Moe) {
+                active_moe_sched_ = LocalMoeSchedule{};
+                active_moe_sched_->target_fn = opt.target_fn;
+                for (const auto& p : opt.params) {
+                    if (p.kind == OptimizeParam::Kind::MoeSchedule) {
+                        RtVal sv;
+                        sv.kind = RtVal::Kind::MoeSchedule;
+                        set_var(p.name, sv);
+                    } else if (p.kind == OptimizeParam::Kind::Arch) {
+                        RtVal av;
+                        av.kind = RtVal::Kind::Arch;
+                        set_var(p.name, av);
+                    }
+                }
+                for (const auto& st : opt.body) {
+                    if (!eval_fwd_stmt(st, err)) {
+                        active_moe_sched_.reset();
+                        pop_scope();
+                        return false;
+                    }
+                }
+                moe_schedules_[opt.target_fn] = *active_moe_sched_;
+                moe_schedule_list_.push_back(*active_moe_sched_);
+                active_moe_sched_.reset();
+            } else {
+                serving_schedule_.enabled = true;
+                active_serving_sched_ = &serving_schedule_;
+                for (const auto& p : opt.params) {
+                    if (p.kind == OptimizeParam::Kind::ServingSchedule) {
+                        RtVal sv;
+                        sv.kind = RtVal::Kind::ServingSchedule;
+                        set_var(p.name, sv);
+                    } else if (p.kind == OptimizeParam::Kind::Arch) {
+                        RtVal av;
+                        av.kind = RtVal::Kind::Arch;
+                        set_var(p.name, av);
+                    }
+                }
+                for (const auto& st : opt.body) {
+                    if (!eval_fwd_stmt(st, err)) {
+                        active_serving_sched_ = nullptr;
+                        pop_scope();
+                        return false;
+                    }
+                }
+                active_serving_sched_ = nullptr;
+            }
+            pop_scope();
+        }
+        return true;
+    }
+
     bool eval_forward(ModelIR& out_ir, std::string& err) {
+        if (!mod_.optimize_fns.empty()) {
+            if (!eval_optimize_fns(err)) return false;
+        }
+
         push_scope();
         bool bound_primary_input = false;
         for (const auto& p : mod_.forward_fn.params) {
@@ -1182,12 +1336,12 @@ public:
                 set_var(p.name, av);
             } else {
                 std::string slot_name = p.name;
+                DType slot_dt = p.tensor_type.has_value() ? p.tensor_type->dtype : DType::F32;
                 if (!bound_primary_input && p.tensor_type.has_value()) {
                     bound_primary_input = true;
-                    const DType dt = p.tensor_type->dtype;
-                    slot_name = (dt == DType::I32 || dt == DType::I64) ? "tokens" : "inputs";
+                    slot_name = (slot_dt == DType::I32 || slot_dt == DType::I64) ? "tokens" : "inputs";
                 }
-                set_var(p.name, RtVal::make_slot(slot_name));
+                set_var(p.name, RtVal::make_slot(slot_name, slot_dt));
             }
         }
 
@@ -1213,6 +1367,42 @@ public:
                 builder_.ir.cached_vars.push_back(cd);
             }
         }
+
+#ifdef LLMOO_HAS_SERVING_SCHEDULE
+        for (const auto& ls : moe_schedule_list_) {
+            MoeScheduleSpec ms;
+            ms.target_fn        = ls.target_fn;
+            ms.strategy         = ls.strategy;
+            ms.block_m          = ls.block_m;
+            ms.fuse_router_topk = ls.fuse_router_topk;
+            ms.fuse_gate_up_act = ls.fuse_gate_up_act;
+            ms.combine_epilogue = ls.combine_epilogue;
+            builder_.ir.moe_schedules.push_back(std::move(ms));
+        }
+        if (serving_schedule_.enabled) {
+            ServingScheduleSpec ss;
+            ss.enabled            = true;
+            ss.ragged_batch       = serving_schedule_.ragged_batch;
+            ss.max_total_tokens   = serving_schedule_.max_total_tokens;
+            ss.explicit_pos_ids   = serving_schedule_.explicit_pos_ids;
+            ss.prefill_kernel     = serving_schedule_.prefill_kernel;
+            ss.decode_kernel      = serving_schedule_.decode_kernel;
+            ss.radix_prefix_cache = serving_schedule_.radix_prefix_cache;
+            for (const auto& cs : serving_schedule_.cache_specs) {
+                CacheVirtualSpec cvs;
+                cvs.cache_name = cs.cache_name;
+                if (cs.kind == 1)      cvs.kind = VirtualCacheKind::PagedAppend;
+                else if (cs.kind == 2) cvs.kind = VirtualCacheKind::PagedRing;
+                else if (cs.kind == 3) cvs.kind = VirtualCacheKind::SlotState;
+                else                   cvs.kind = VirtualCacheKind::Direct;
+                cvs.page_size           = cs.page_size;
+                cvs.window              = cs.window;
+                cvs.max_concurrent_seqs = cs.max_concurrent_seqs;
+                ss.cache_specs.push_back(std::move(cvs));
+            }
+            builder_.ir.serving_schedule = std::move(ss);
+        }
+#endif
 
         out_ir = builder_.build();
         return true;
@@ -1404,6 +1594,11 @@ private:
                 if (rv.kind != RtVal::Kind::Slot || rv.s_val.empty()) {
                     err = "Return value of 'fn forward' must be an initialized tensor";
                     return false;
+                }
+                if (in_helper_call_) {
+                    helper_return_val_ = std::move(rv);
+                    returned_ = true;
+                    return true;
                 }
                 if (is_sub_module_) {
                     sub_return_val_ = std::move(rv);
@@ -1881,6 +2076,131 @@ private:
                     double needle = eval_expr(call->args[0].value, err).as_double();
                     return RtVal::make_bool(std::find(obj.flist.begin(), obj.flist.end(), needle) != obj.flist.end());
                 }
+            }
+            if (obj.kind == RtVal::Kind::MoeSchedule && active_moe_sched_.has_value()) {
+                if (m == "strategy" && !call->args.empty()) {
+                    RtVal v = eval_expr(call->args[0].value, err);
+                    if (!err.empty()) return {};
+                    active_moe_sched_->strategy = v.s_val;
+                    return {};
+                }
+                if (m == "tile_align" && !call->args.empty()) {
+                    RtVal v = eval_expr(call->args[0].value, err);
+                    if (!err.empty()) return {};
+                    active_moe_sched_->block_m = std::max(1, static_cast<int>(v.as_int()));
+                    return {};
+                }
+                if (m == "fuse_router_topk") {
+                    bool en = true;
+                    if (!call->args.empty()) {
+                        RtVal v = eval_expr(call->args[0].value, err);
+                        if (!err.empty()) return {};
+                        en = v.b_val;
+                    }
+                    active_moe_sched_->fuse_router_topk = en;
+                    return {};
+                }
+                if (m == "fuse_gate_up_act") {
+                    bool en = true;
+                    if (!call->args.empty()) {
+                        RtVal v = eval_expr(call->args[0].value, err);
+                        if (!err.empty()) return {};
+                        en = v.b_val;
+                    }
+                    active_moe_sched_->fuse_gate_up_act = en;
+                    return {};
+                }
+                if (m == "combine_epilogue" && !call->args.empty()) {
+                    RtVal v = eval_expr(call->args[0].value, err);
+                    if (!err.empty()) return {};
+                    active_moe_sched_->combine_epilogue = v.s_val;
+                    return {};
+                }
+                err = "Unsupported MoeSchedule method '." + m + "()'";
+                return {};
+            }
+            if (obj.kind == RtVal::Kind::ServingSchedule && active_serving_sched_ != nullptr) {
+                if (m == "ragged_batch") {
+                    active_serving_sched_->ragged_batch = true;
+                    for (const auto& a : call->args) {
+                        RtVal av = eval_expr(a.value, err);
+                        if (!err.empty()) return {};
+                        if (a.name == "flatten")               active_serving_sched_->ragged_batch     = av.b_val;
+                        else if (a.name == "max_total_tokens") active_serving_sched_->max_total_tokens = std::max(1, static_cast<int>(av.as_int()));
+                        else if (a.name == "explicit_pos_ids") active_serving_sched_->explicit_pos_ids = av.b_val;
+                    }
+                    return {};
+                }
+                if (m == "page_cache") {
+                    int page_size = 16;
+                    std::vector<RtVal> caches;
+                    for (const auto& a : call->args) {
+                        RtVal av = eval_expr(a.value, err);
+                        if (!err.empty()) return {};
+                        if (a.name == "page_size") page_size = std::max(1, static_cast<int>(av.as_int()));
+                        else if (a.name.empty())   caches.push_back(std::move(av));
+                    }
+                    for (const auto& c : caches) {
+                        if (c.kind != RtVal::Kind::Cache || c.cache_mode != CacheMode::Append) {
+                            err = "E060: s.page_cache() requires an Append cache";
+                            return {};
+                        }
+                        active_serving_sched_->cache_specs.push_back({c.s_val, 1 /*PagedAppend*/, page_size, 0, 256});
+                    }
+                    return {};
+                }
+                if (m == "page_ring_cache") {
+                    int page_size = 16;
+                    int window    = 0;
+                    std::vector<RtVal> caches;
+                    for (const auto& a : call->args) {
+                        RtVal av = eval_expr(a.value, err);
+                        if (!err.empty()) return {};
+                        if (a.name == "page_size")   page_size = std::max(1, static_cast<int>(av.as_int()));
+                        else if (a.name == "window") window    = static_cast<int>(av.as_int());
+                        else if (a.name.empty())     caches.push_back(std::move(av));
+                    }
+                    for (const auto& c : caches) {
+                        if (c.kind != RtVal::Kind::Cache || c.cache_mode != CacheMode::Ring) {
+                            err = "E060: s.page_ring_cache() requires a Ring cache";
+                            return {};
+                        }
+                        int eff_win = (window > 0) ? window : c.cache_len;
+                        active_serving_sched_->cache_specs.push_back({c.s_val, 2 /*PagedRing*/, page_size, eff_win, 256});
+                    }
+                    return {};
+                }
+                if (m == "slot_state_cache") {
+                    int max_seqs = 256;
+                    std::vector<RtVal> caches;
+                    for (const auto& a : call->args) {
+                        RtVal av = eval_expr(a.value, err);
+                        if (!err.empty()) return {};
+                        if (a.name == "max_concurrent_seqs") max_seqs = std::max(1, static_cast<int>(av.as_int()));
+                        else if (a.name.empty())             caches.push_back(std::move(av));
+                    }
+                    for (const auto& c : caches) {
+                        if (c.kind != RtVal::Kind::Cache ||
+                            (c.cache_mode != CacheMode::Set && c.cache_mode != CacheMode::Ring)) {
+                            err = "E060: s.slot_state_cache() requires a Set or Ring cache";
+                            return {};
+                        }
+                        active_serving_sched_->cache_specs.push_back({c.s_val, 3 /*SlotState*/, 16, c.cache_len, max_seqs});
+                    }
+                    return {};
+                }
+                if (m == "attention_kernel") {
+                    for (const auto& a : call->args) {
+                        RtVal av = eval_expr(a.value, err);
+                        if (!err.empty()) return {};
+                        if (a.name == "prefill")                 active_serving_sched_->prefill_kernel     = av.s_val;
+                        else if (a.name == "decode")             active_serving_sched_->decode_kernel      = av.s_val;
+                        else if (a.name == "radix_prefix_cache") active_serving_sched_->radix_prefix_cache = av.b_val;
+                    }
+                    return {};
+                }
+                err = "Unsupported ServingSchedule method '." + m + "()'";
+                return {};
             }
             if (obj.kind == RtVal::Kind::StrList) {
                 if (m == "len") return RtVal::make_int(static_cast<int64_t>(obj.slist.size()));
@@ -2829,6 +3149,238 @@ private:
             return RtVal::make_slot(out.name);
         }
 
+        if (op == "topk") {
+            bool hk = false, hn = false, hs = false;
+            RtVal kv = eval_named(0, "k", hk);
+            RtVal nv = eval_named(1, "normalize", hn);
+            if (!hn) nv = eval_kw("norm_topk", hn);
+            RtVal sv = eval_named(2, "scale", hs);
+            if (!hs) sv = eval_kw("routed_scale", hs);
+            if (!err.empty()) return {};
+#ifdef LLMOO_HAS_OPTIMIZE_OPS
+            Slot probs = builder_.temp_var();
+            Slot idx   = builder_.temp_var();
+            OpNode n{OpType::TOPK, -1, lhs.s_val, "", "", probs.name, "", "", idx.name, {}};
+            n.attr.top_k        = std::max(1, static_cast<int>(kv.as_int()));
+            n.attr.norm_topk    = hn ? nv.b_val : true;
+            n.attr.routed_scale = hs ? static_cast<float>(sv.as_double()) : 1.0f;
+            builder_.emit(std::move(n));
+            RtVal tup;
+            tup.kind = RtVal::Kind::Tuple;
+            tup.tuple_vals = {
+                RtVal::make_slot(probs.name, DType::F32),
+                RtVal::make_slot(idx.name, DType::I32),
+            };
+            return tup;
+#else
+            (void)kv; (void)nv; (void)sv;
+            err = "Operator 'topk' requires LLMOO_HAS_OPTIMIZE_OPS";
+            return {};
+#endif
+        }
+
+        if (op == "dispatch_experts") {
+            std::vector<RtVal> pos_vals;
+            RtVal idx_v, probs_v, prefix_v, gate_v, up_v, down_v;
+            bool has_idx = false, has_probs = false, has_prefix = false;
+            bool has_gate = false, has_up = false, has_down = false;
+            int act_id = 0;
+            int n_experts = 0;
+            int block_m = 64;
+            bool capacity_drop = false;
+            if (!current_helper_fn_.empty()) {
+                if (auto mit = moe_schedules_.find(current_helper_fn_); mit != moe_schedules_.end()) {
+                    block_m = mit->second.block_m;
+                }
+            }
+            for (const auto& a : call->args) {
+                RtVal av = eval_expr(a.value, err);
+                if (!err.empty()) return {};
+                if (a.name.empty()) {
+                    pos_vals.push_back(std::move(av));
+                } else if (a.name == "idx" || a.name == "indices") {
+                    idx_v = std::move(av); has_idx = true;
+                } else if (a.name == "probs" || a.name == "weights") {
+                    probs_v = std::move(av); has_probs = true;
+                } else if (a.name == "prefix") {
+                    prefix_v = std::move(av); has_prefix = true;
+                } else if (a.name == "gate_w" || a.name == "gate") {
+                    gate_v = std::move(av); has_gate = true;
+                } else if (a.name == "up_w" || a.name == "up") {
+                    up_v = std::move(av); has_up = true;
+                } else if (a.name == "down_w" || a.name == "down") {
+                    down_v = std::move(av); has_down = true;
+                } else if (a.name == "act") {
+                    if (av.s_val == "swiglu")      act_id = 0;
+                    else if (av.s_val == "geglu")  act_id = 1;
+                    else if (av.s_val == "gelu")   act_id = 2;
+                    else if (av.s_val == "relu")   act_id = 3;
+                } else if (a.name == "n_experts") {
+                    n_experts = static_cast<int>(av.as_int());
+                } else if (a.name == "block_m") {
+                    block_m = std::max(1, static_cast<int>(av.as_int()));
+                } else if (a.name == "capacity_drop") {
+                    capacity_drop = av.b_val;
+                }
+            }
+            size_t pc = 0;
+            if (!has_idx && !has_probs && pos_vals.size() >= 2) {
+                const bool p0_int = (pos_vals[0].slot_dtype == DType::I32 || pos_vals[0].slot_dtype == DType::I64);
+                const bool p1_int = (pos_vals[1].slot_dtype == DType::I32 || pos_vals[1].slot_dtype == DType::I64);
+                if (!p0_int && p1_int) {
+                    probs_v = pos_vals[0];
+                    idx_v   = pos_vals[1];
+                } else {
+                    idx_v   = pos_vals[0];
+                    probs_v = pos_vals[1];
+                }
+                has_idx = has_probs = true;
+                pc = 2;
+            } else {
+                if (!has_idx && pc < pos_vals.size())   { idx_v = pos_vals[pc++]; has_idx = true; }
+                if (!has_probs && pc < pos_vals.size()) { probs_v = pos_vals[pc++]; has_probs = true; }
+            }
+            const size_t rem = pos_vals.size() - pc;
+            if (!has_prefix && !has_gate) {
+                if (rem == 1) {
+                    prefix_v = pos_vals[pc]; has_prefix = true;
+                } else if (rem == 3) {
+                    gate_v = pos_vals[pc];     has_gate = true;
+                    up_v   = pos_vals[pc + 1]; has_up   = true;
+                    down_v = pos_vals[pc + 2]; has_down = true;
+                }
+            }
+#ifdef LLMOO_HAS_OPTIMIZE_OPS
+            Slot out = builder_.temp_var();
+            std::string main_w;
+            std::vector<std::string> extra_w;
+            if (has_gate && has_up && has_down) {
+                main_w  = resolve_weight_for_op(gate_v, false);
+                extra_w = {resolve_weight_for_op(up_v, false), resolve_weight_for_op(down_v, false)};
+            } else {
+                main_w = prefix_v.s_val;
+            }
+            OpNode n{OpType::MOE_DISPATCH, -1, lhs.s_val, probs_v.s_val, idx_v.s_val, out.name,
+                     main_w, "", "", std::move(extra_w)};
+            n.attr.n_experts         = n_experts;
+            n.attr.moe_block_m       = block_m;
+            n.attr.moe_act           = act_id;
+            n.attr.moe_capacity_drop = capacity_drop;
+            builder_.emit(std::move(n));
+            return RtVal::make_slot(out.name, DType::F32);
+#else
+            (void)idx_v; (void)probs_v; (void)prefix_v; (void)gate_v; (void)up_v; (void)down_v;
+            (void)has_idx; (void)has_probs; (void)has_prefix; (void)has_gate; (void)has_up; (void)has_down;
+            (void)act_id; (void)n_experts; (void)block_m; (void)capacity_drop;
+            err = "Operator 'dispatch_experts' requires LLMOO_HAS_OPTIMIZE_OPS";
+            return {};
+#endif
+        }
+
+        // User-defined helper sub-function (zero-cost inline into current GraphBuilder!)
+        for (const auto& hfn : mod_.helper_fns) {
+            if (hfn.name != op) continue;
+
+            int primary_tensor_idx = -1;
+            std::vector<size_t> non_primary;
+            std::vector<size_t> non_primary_no_arch;
+            for (size_t pi = 0; pi < hfn.params.size(); ++pi) {
+                if (hfn.params[pi].kind == HelperParam::Kind::Tensor && primary_tensor_idx < 0) {
+                    primary_tensor_idx = static_cast<int>(pi);
+                    continue;
+                }
+                non_primary.push_back(pi);
+                if (hfn.params[pi].kind != HelperParam::Kind::Arch) {
+                    non_primary_no_arch.push_back(pi);
+                }
+            }
+
+            std::vector<RtVal> arg_vals;
+            arg_vals.reserve(call->args.size());
+            for (const auto& a : call->args) {
+                arg_vals.push_back(eval_expr(a.value, err));
+                if (!err.empty()) return {};
+            }
+
+            bool omit_arch = false;
+            if (non_primary_no_arch.size() < non_primary.size()) {
+                bool first_pos_arch = false;
+                for (size_t i = 0; i < call->args.size(); ++i) {
+                    if (call->args[i].name.empty()) {
+                        first_pos_arch = (arg_vals[i].kind == RtVal::Kind::Arch);
+                        break;
+                    }
+                }
+                bool any_named_arch = false;
+                for (size_t i = 0; i < call->args.size(); ++i) {
+                    if (!call->args[i].name.empty() && arg_vals[i].kind == RtVal::Kind::Arch) {
+                        any_named_arch = true;
+                        break;
+                    }
+                }
+                if (!first_pos_arch && !any_named_arch) omit_arch = true;
+            }
+            const auto& pos_params = omit_arch ? non_primary_no_arch : non_primary;
+
+            const bool        prev_in_helper   = in_helper_call_;
+            const bool        prev_returned    = returned_;
+            const RtVal       prev_helper_ret  = helper_return_val_;
+            const std::string prev_helper_name = current_helper_fn_;
+
+            push_scope();
+            // Always bind Arch parameters implicitly first (can be overwritten by explicit arg)
+            for (const auto& p : hfn.params) {
+                if (p.kind == HelperParam::Kind::Arch) {
+                    RtVal av;
+                    av.kind = RtVal::Kind::Arch;
+                    set_var(p.name, av);
+                }
+            }
+            if (primary_tensor_idx >= 0) {
+                set_var(hfn.params[static_cast<size_t>(primary_tensor_idx)].name, lhs);
+            }
+            size_t pos_i = 0;
+            for (size_t i = 0; i < call->args.size(); ++i) {
+                const auto& a = call->args[i];
+                if (!a.name.empty()) {
+                    set_var(a.name, arg_vals[i]);
+                } else if (pos_i < pos_params.size()) {
+                    set_var(hfn.params[pos_params[pos_i++]].name, arg_vals[i]);
+                }
+            }
+
+            in_helper_call_    = true;
+            returned_          = false;
+            helper_return_val_ = RtVal{};
+            current_helper_fn_ = hfn.name;
+
+            for (const auto& st : hfn.body) {
+                if (!eval_fwd_stmt(st, err)) {
+                    pop_scope();
+                    in_helper_call_    = prev_in_helper;
+                    returned_          = prev_returned;
+                    helper_return_val_ = prev_helper_ret;
+                    current_helper_fn_ = prev_helper_name;
+                    return {};
+                }
+                if (returned_) break;
+            }
+
+            RtVal result = std::move(helper_return_val_);
+            const bool did_ret = returned_;
+            pop_scope();
+            in_helper_call_    = prev_in_helper;
+            returned_          = prev_returned;
+            helper_return_val_ = prev_helper_ret;
+            current_helper_fn_ = prev_helper_name;
+
+            if (!did_ret) {
+                err = "Helper function '" + hfn.name + "' finished without returning a tensor";
+                return {};
+            }
+            return result;
+        }
+
         if (auto mit = imported_modules_.find(op); mit != imported_modules_.end()) {
             const auto& entry = mit->second;
             std::string call_prefix;
@@ -2907,6 +3459,32 @@ private:
         return {};
     }
 
+    struct LocalMoeSchedule {
+        std::string target_fn;
+        std::string strategy         = "dropless_grouped_gemm";
+        int         block_m          = 64;
+        bool        fuse_router_topk = true;
+        bool        fuse_gate_up_act = true;
+        std::string combine_epilogue = "weighted_reduce";
+    };
+    struct LocalCacheVirtualSpec {
+        std::string cache_name;
+        int         kind                = 0; // 0=Direct, 1=PagedAppend, 2=PagedRing, 3=SlotState
+        int         page_size           = 16;
+        int         window              = 0;
+        int         max_concurrent_seqs = 256;
+    };
+    struct LocalServingSchedule {
+        bool                               enabled            = false;
+        bool                               ragged_batch       = false;
+        int                                max_total_tokens   = 8192;
+        bool                               explicit_pos_ids   = true;
+        std::string                        prefill_kernel     = "ragged_flash_varlen";
+        std::string                        decode_kernel      = "paged_split_kv";
+        bool                               radix_prefix_cache = true;
+        std::vector<LocalCacheVirtualSpec> cache_specs;
+    };
+
     const OomModule&                                     mod_;
     const ModelConfig&                                   cfg_;
     const TensorShapeMap&                                shapes_;
@@ -2922,15 +3500,23 @@ private:
     std::vector<LayerGroupMeta>                          layer_groups_;
     bool                                                 returned_         = false;
     bool                                                 is_sub_module_    = false;
+    bool                                                 in_helper_call_   = false;
     bool                                                 in_train_eval_    = false;
     const ImportDecl*                                    import_decl_      = nullptr;
     int                                                  parent_layer_idx_ = -1;
     std::string                                          call_prefix_;
+    std::string                                          current_helper_fn_;
     LoopVarStack                                         active_loop_vars_;
     std::unordered_map<std::string, RtVal>               parent_arch_scalars_;
     std::unordered_map<std::string, RtVal>               call_scalar_overrides_;
     RtVal                                                sub_return_val_;
+    RtVal                                                helper_return_val_;
     RtVal                                                train_return_val_;
+    std::optional<LocalMoeSchedule>                      active_moe_sched_;
+    LocalServingSchedule*                                active_serving_sched_ = nullptr;
+    std::unordered_map<std::string, LocalMoeSchedule>    moe_schedules_;
+    std::vector<LocalMoeSchedule>                        moe_schedule_list_;
+    LocalServingSchedule                                 serving_schedule_;
     std::vector<ParamSpec>*                              collect_param_specs_ = nullptr;
     std::unordered_set<std::string>*                     seen_param_names_    = nullptr;
 };
@@ -3940,8 +4526,23 @@ OomUseSyncResult sync_oom_use_directive(const std::string&       source,
         }
 
         // If `@arch(...)` is absent and `meta.cfg.arch` is known, prepend `@arch("<arch>")\n\n` ABOVE `@use`
+        // (while ALWAYS preserving a line-1 `#!` shebang at line 0 col 0!)
         if (mod.arch_names.empty() && !meta.cfg.arch.empty()) {
-            rewritten = "@arch(\"" + escape_oom_string(meta.cfg.arch) + "\")\n\n" + rewritten;
+            const std::string arch_hdr = "@arch(\"" + escape_oom_string(meta.cfg.arch) + "\")\n\n";
+            if (rewritten.rfind("#!", 0) == 0) {
+                size_t nl = rewritten.find('\n');
+                if (nl != std::string::npos) {
+                    size_t rest = nl + 1;
+                    while (rest < rewritten.size() && (rewritten[rest] == '\n' || rewritten[rest] == '\r')) {
+                        ++rest;
+                    }
+                    rewritten = rewritten.substr(0, nl + 1) + "\n" + arch_hdr + rewritten.substr(rest);
+                } else {
+                    rewritten = rewritten + "\n\n" + arch_hdr;
+                }
+            } else {
+                rewritten = arch_hdr + rewritten;
+            }
         }
         return rewritten;
     };
@@ -4027,6 +4628,40 @@ bool expand_oom_use_directives(const std::string&       source,
     out_rewritten_source = std::move(sync.new_source);
     if (out_changed) *out_changed = sync.changed;
     return true;
+}
+
+std::string resolve_oom_script_use_model_path(const std::string& oom_file_path,
+                                              const std::string& oom_source) {
+    namespace fs = std::filesystem;
+    std::string src = oom_source;
+    if (src.empty()) {
+        if (oom_file_path.empty()) return "";
+        std::ifstream ifs(oom_file_path);
+        if (!ifs.is_open()) return "";
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        src = oss.str();
+    }
+
+    OomModule mod;
+    std::vector<Diagnostic> pdiags;
+    (void)parse_oom(src, mod, pdiags);
+    if (!mod.has_use_directive || mod.use_model_path.empty()) {
+        return "";
+    }
+
+    const std::string base_dir =
+        oom_file_path.empty() ? "" : fs::path(oom_file_path).parent_path().string();
+    const std::vector<std::string> candidates = build_use_model_candidates(mod.use_model_path, base_dir);
+    std::error_code ec;
+    for (const auto& c : candidates) {
+        fs::path cp(c);
+        if (fs::is_regular_file(cp, ec) || fs::is_directory(cp, ec)) {
+            std::string canon = fs::weakly_canonical(cp, ec).string();
+            return canon.empty() ? cp.lexically_normal().string() : canon;
+        }
+    }
+    return "";
 }
 
 std::string default_oom_skeleton(const std::string& arch_name) {

@@ -1,3 +1,5 @@
+#!/usr/bin/env llmoo
+
 @arch("qwen3")
 
 import "blocks/swiglu_ffn.oom"

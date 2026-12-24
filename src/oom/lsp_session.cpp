@@ -516,8 +516,13 @@ ScannedLine scan_oom_fmt_line(const std::string& line, bool& in_block_comment) {
             ++i;
             continue;
         }
-        // Line comment
+        // Line comment: // ...
         if (c == '/' && i + 1 < n && line[i + 1] == '/') {
+            sl.tokens.push_back({FmtTokKind::LineComment, rtrim_spaces(line.substr(i))});
+            break;
+        }
+        // Hash line comment or shebang: # ...
+        if (c == '#') {
             sl.tokens.push_back({FmtTokKind::LineComment, rtrim_spaces(line.substr(i))});
             break;
         }
@@ -768,10 +773,11 @@ std::vector<TokenRenderFlags> compute_line_token_flags(const std::vector<FmtToke
     const size_t n = toks.size();
     std::vector<TokenRenderFlags> flags(n);
 
-    // 1. Tag cache generic angle brackets: Append<dtype>, Ring<dtype>, Set<dtype>
+    // 1. Tag cache/layer generic angle brackets: Append<dtype>, Ring<dtype>, Set<dtype>, Layer<grp>
     for (size_t i = 0; i < n; ++i) {
         if (is_op(toks[i], "<") && i > 0 && toks[i - 1].kind == FmtTokKind::Ident &&
-            (toks[i - 1].text == "Append" || toks[i - 1].text == "Ring" || toks[i - 1].text == "Set")) {
+            (toks[i - 1].text == "Append" || toks[i - 1].text == "Ring" ||
+             toks[i - 1].text == "Set" || toks[i - 1].text == "Layer")) {
             if (i + 2 < n && toks[i + 1].kind == FmtTokKind::Ident && is_op(toks[i + 2], ">")) {
                 flags[i].is_generic_lt     = true;
                 flags[i + 2].is_generic_gt = true;
@@ -835,6 +841,7 @@ int find_top_level_pipe_offset(const std::string& rendered) {
             continue;
         }
         if (c == '/' && i + 1 < n && rendered[i + 1] == '/') break;
+        if (c == '#') break;
         if (c == '/' && i + 1 < n && rendered[i + 1] == '*') {
             size_t end = rendered.find("*/", i + 2);
             if (end == std::string::npos) break;
@@ -866,6 +873,7 @@ enum class FmtAlignKind : uint8_t {
 
 struct FmtLine {
     bool                          is_blank                = false;
+    bool                          is_shebang              = false;
     bool                          is_comment_only         = false;
     bool                          starts_in_block_comment = false;
     bool                          ends_in_block_comment   = false;
@@ -1123,7 +1131,7 @@ std::string format_oom_source(const std::string& src) {
     }
     if (first_nonblank == scanned.size()) return "";
 
-    enum class TopKind : uint8_t { None, Comment, ArchAttr, UseAttr, Import, FnEnd };
+    enum class TopKind : uint8_t { None, Shebang, Comment, ArchAttr, UseAttr, OptimizeAttr, Import, FnEnd };
 
     std::vector<FmtLine> lines;
     lines.reserve(last_nonblank - first_nonblank + 16);
@@ -1152,6 +1160,10 @@ std::string format_oom_source(const std::string& src) {
         const int first_code = first_code_tok_idx(sl.tokens);
         const int last_code  = last_code_tok_idx(sl.tokens);
         const bool comment_only = (first_code < 0);
+        const bool is_line0_shebang =
+            lines.empty() && comment_only && !sl.starts_in_block_comment &&
+            sl.tokens.size() == 1 && sl.tokens[0].kind == FmtTokKind::LineComment &&
+            sl.tokens[0].text.rfind("#!", 0) == 0;
 
         // Strip blank line immediately before a closing `}`
         if (!comment_only && is_op(sl.tokens[static_cast<size_t>(first_code)], "}")) {
@@ -1161,13 +1173,16 @@ std::string format_oom_source(const std::string& src) {
         }
 
         // Enforce clean top-level section spacing:
-        // - `@arch(...)` gets 1 blank line before `import`, `@use`, `fn`, or comments
-        // - `@use(...)` sits on the line DIRECTLY above `fn arch(...)` (0 blank lines between `@use` and `fn arch`)
+        // - Line-1 `#!` shebang stays pinned at line 0 col 0 followed by 1 blank line
+        // - `@arch(...)` gets 1 blank line before `import`, `@use`, `@optimize`, `fn`, or comments
+        // - `@use(...)` sits on the line DIRECTLY above `fn arch(...)` (0 blank lines between them)
+        // - `@optimize(...)` sits on the line DIRECTLY above its `fn ...` (0 blank lines between them)
         if (brace_d == 0 && paren_d == 0 && bracket_d == 0 && !sl.starts_in_block_comment) {
             bool need_blank = false;
             const size_t fc_u = comment_only ? 0 : static_cast<size_t>(first_code);
             const bool is_attr = (!comment_only && is_op(sl.tokens[fc_u], "@"));
             const bool is_use_attr = (is_attr && fc_u + 1 < sl.tokens.size() && is_ident(sl.tokens[fc_u + 1], "use"));
+            const bool is_opt_attr = (is_attr && fc_u + 1 < sl.tokens.size() && is_ident(sl.tokens[fc_u + 1], "optimize"));
             const bool is_import = (!comment_only && is_ident(sl.tokens[fc_u], "import"));
             const bool is_fn     = (!comment_only && is_ident(sl.tokens[fc_u], "fn"));
             const bool is_fn_arch = (is_fn && fc_u + 1 < sl.tokens.size() && is_ident(sl.tokens[fc_u + 1], "arch"));
@@ -1177,11 +1192,18 @@ std::string format_oom_source(const std::string& src) {
                 while (!lines.empty() && lines.back().is_blank) {
                     lines.pop_back();
                 }
+            } else if (prev_top_kind == TopKind::OptimizeAttr && is_fn) {
+                // Keep @optimize(...) directly above its schedule function with zero blank lines
+                while (!lines.empty() && lines.back().is_blank) {
+                    lines.pop_back();
+                }
+            } else if (prev_top_kind == TopKind::Shebang) {
+                need_blank = true;
             } else if (prev_top_kind == TopKind::FnEnd) {
                 need_blank = true;
             } else if (prev_top_kind == TopKind::ArchAttr) {
-                if (is_import || is_fn || is_use_attr || comment_only) need_blank = true;
-            } else if (prev_top_kind == TopKind::UseAttr) {
+                if (is_import || is_fn || is_use_attr || is_opt_attr || comment_only) need_blank = true;
+            } else if (prev_top_kind == TopKind::UseAttr || prev_top_kind == TopKind::OptimizeAttr) {
                 if (is_fn || is_import || is_attr) need_blank = true;
             } else if (prev_top_kind == TopKind::Import) {
                 if (is_fn || is_attr) need_blank = true;
@@ -1196,6 +1218,7 @@ std::string format_oom_source(const std::string& src) {
 
         FmtLine fl;
         fl.is_blank                = false;
+        fl.is_shebang              = is_line0_shebang;
         fl.is_comment_only         = comment_only;
         fl.starts_in_block_comment = sl.starts_in_block_comment;
         fl.ends_in_block_comment   = sl.ends_in_block_comment;
@@ -1215,7 +1238,7 @@ std::string format_oom_source(const std::string& src) {
             fl.rendered = render_token_slice(fl.tokens, 0, fl.tokens.size(), fl.flags);
         }
 
-        // Track entering top-level `import ... mapping {`, `@arch`, `@use`, `fn`
+        // Track entering top-level `import ... mapping {`, `@arch`, `@use`, `@optimize`, `fn`
         const size_t fc_u = comment_only ? 0 : static_cast<size_t>(first_code);
         const bool starts_top_import = (brace_d == 0 && paren_d == 0 && bracket_d == 0 && !comment_only &&
                                         is_ident(fl.tokens[fc_u], "import"));
@@ -1223,6 +1246,8 @@ std::string format_oom_source(const std::string& src) {
                                         is_op(fl.tokens[fc_u], "@"));
         const bool starts_top_use    = (starts_top_attr && fc_u + 1 < fl.tokens.size() &&
                                         is_ident(fl.tokens[fc_u + 1], "use"));
+        const bool starts_top_opt    = (starts_top_attr && fc_u + 1 < fl.tokens.size() &&
+                                        is_ident(fl.tokens[fc_u + 1], "optimize"));
         const bool starts_top_fn     = (brace_d == 0 && paren_d == 0 && bracket_d == 0 && !comment_only &&
                                         is_ident(fl.tokens[fc_u], "fn"));
 
@@ -1243,11 +1268,15 @@ std::string format_oom_source(const std::string& src) {
 
         // Update top-level section state when back at depth 0
         if (brace_d == 0 && paren_d == 0 && bracket_d == 0) {
-            if (in_multiline_import) {
+            if (is_line0_shebang) {
+                prev_top_kind = TopKind::Shebang;
+            } else if (in_multiline_import) {
                 prev_top_kind = TopKind::Import;
                 in_multiline_import = false;
             } else if (starts_top_use) {
                 prev_top_kind = TopKind::UseAttr;
+            } else if (starts_top_opt) {
+                prev_top_kind = TopKind::OptimizeAttr;
             } else if (starts_top_attr) {
                 prev_top_kind = TopKind::ArchAttr;
             } else if (starts_top_import) {
@@ -1315,6 +1344,12 @@ std::string format_oom_source(const std::string& src) {
     for (size_t i = 0; i < lines.size(); ++i) {
         FmtLine& fl = lines[i];
         if (fl.is_blank) continue;
+
+        // Pin line-1 `#!` shebang strictly at line 0 col 0
+        if (fl.is_shebang) {
+            fl.indent = 0;
+            continue;
+        }
 
         // Continuation line inside a multi-line `/* ... */` block comment
         if (fl.starts_in_block_comment && fl.is_comment_only) {
@@ -2029,6 +2064,15 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                     add_search_dir(cwd / exp_dir);
                 }
                 if (!is_use) {
+                    for (const auto& arch_dir : get_llmoo_arch_dirs()) {
+                        const fs::path adir(arch_dir);
+                        add_search_dir(adir / exp_dir);
+                        if (norm_dir.rfind("arch/", 0) == 0) {
+                            add_search_dir(adir / norm_dir.substr(5));
+                        } else if (!exp_dir.empty()) {
+                            add_search_dir(adir / "arch" / exp_dir);
+                        }
+                    }
                     add_search_dir(fs::path("arch") / exp_dir);
                 }
             }
@@ -2120,6 +2164,16 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                 {"labelDetails",     {{"detail", "(\"model_path\")"}, {"description", "Attribute"}}},
                 {"data",             {{"oomTypeLabel", "Attribute"}}},
             });
+            items.push_back({
+                {"label",            "optimize"},
+                {"kind",             14}, // Keyword
+                {"detail",           "@optimize(target_fn)"},
+                {"documentation",    "Attach an optimization schedule function (`MoeSchedule` for custom MoE sub-functions, or `ServingSchedule` for `forward`)."},
+                {"insertText",       "optimize(${1:forward})"},
+                {"insertTextFormat", 2},
+                {"labelDetails",     {{"detail", "(target_fn)"}, {"description", "Attribute"}}},
+                {"data",             {{"oomTypeLabel", "Attribute"}}},
+            });
             return make_resp(items);
         }
 
@@ -2196,6 +2250,16 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
             for (const auto& tp : doc.mod.train_fn.params) {
                 if (tp.is_arch && tp.name == obj) is_arch = true;
             }
+            for (const auto& hfn : doc.mod.helper_fns) {
+                for (const auto& hp : hfn.params) {
+                    if (hp.kind == HelperParam::Kind::Arch && hp.name == obj) is_arch = true;
+                }
+            }
+            for (const auto& ofn : doc.mod.optimize_fns) {
+                for (const auto& op : ofn.params) {
+                    if (op.kind == OptimizeParam::Kind::Arch && op.name == obj) is_arch = true;
+                }
+            }
             if (is_arch) {
                 for (const auto& [name, sym] : doc.tc.arch_members) {
                     items.push_back(make_symbol_completion(sym));
@@ -2203,8 +2267,66 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                 return make_resp(items);
             }
 
+            // Check MoeSchedule / ServingSchedule parameter & variable completions
+            bool is_moe_sched = false;
+            bool is_srv_sched = false;
+            for (const auto& ofn : doc.mod.optimize_fns) {
+                if (line >= ofn.span.line && line <= ofn.span.end_line) {
+                    for (const auto& op : ofn.params) {
+                        if (op.name == obj) {
+                            if (op.kind == OptimizeParam::Kind::MoeSchedule)     is_moe_sched = true;
+                            if (op.kind == OptimizeParam::Kind::ServingSchedule) is_srv_sched = true;
+                        }
+                    }
+                }
+            }
+            if (!is_moe_sched && !is_srv_sched) {
+                for (const auto& sym : doc.tc.symbols) {
+                    if (sym.name == obj) {
+                        if (sym.type.kind == OomType::Kind::MoeSchedule)     is_moe_sched = true;
+                        if (sym.type.kind == OomType::Kind::ServingSchedule) is_srv_sched = true;
+                    }
+                }
+            }
+            if (is_moe_sched) {
+                for (const auto& sm : oom_moe_schedule_method_docs()) {
+                    items.push_back({
+                        {"label",            sm.name},
+                        {"kind",             2}, // CompletionItemKind::Method
+                        {"detail",           sm.signature},
+                        {"documentation",    sm.summary},
+                        {"insertText",       sm.snippet},
+                        {"insertTextFormat", 2},
+                        {"labelDetails",     {{"detail", " " + sm.signature}, {"description", "MoeSchedule Method"}}},
+                        {"data",             {{"oomTypeLabel", "MoeSchedule Method"}}},
+                    });
+                }
+                return make_resp(items);
+            }
+            if (is_srv_sched) {
+                for (const auto& sm : oom_serving_schedule_method_docs()) {
+                    items.push_back({
+                        {"label",            sm.name},
+                        {"kind",             2}, // CompletionItemKind::Method
+                        {"detail",           sm.signature},
+                        {"documentation",    sm.summary},
+                        {"insertText",       sm.snippet},
+                        {"insertTextFormat", 2},
+                        {"labelDetails",     {{"detail", " " + sm.signature}, {"description", "ServingSchedule Method"}}},
+                        {"data",             {{"oomTypeLabel", "ServingSchedule Method"}}},
+                    });
+                }
+                return make_resp(items);
+            }
+
             for (const auto& sym : doc.tc.symbols) {
                 if (sym.name == obj && sym.type.kind == OomType::Kind::LayerRef) {
+                    if (sym.type.ref_name.empty()) {
+                        for (const auto& [lname, members] : doc.tc.layer_members) {
+                            for (const auto& m : members) items.push_back(make_symbol_completion(m));
+                        }
+                        return make_resp(items);
+                    }
                     auto lit = doc.tc.layer_members.find(sym.type.ref_name);
                     if (lit != doc.tc.layer_members.end()) {
                         for (const auto& m : lit->second) {
@@ -2258,6 +2380,18 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                     {"data",             {{"oomTypeLabel", "Imported Op"}}},
                 });
             }
+            for (const auto& op : doc.tc.helper_fn_docs) {
+                items.push_back({
+                    {"label",            op.name},
+                    {"kind",             3},
+                    {"detail",           op.signature},
+                    {"documentation",    op.summary},
+                    {"insertText",       op.snippet},
+                    {"insertTextFormat", 2},
+                    {"labelDetails",     {{"detail", " " + op.signature}, {"description", "Helper Fn"}}},
+                    {"data",             {{"oomTypeLabel", "Helper Fn"}}},
+                });
+            }
             return make_resp(items);
         }
 
@@ -2265,8 +2399,9 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
         if (!before.empty() && (before.back() == ':' || (before.size() >= 2 && before.substr(before.size() - 2) == "->"))) {
             const char* kTypes[] = {
                 "f32", "f16", "bf16", "i32", "i64", "q8_0", "q4_0", "q4_k", "q6_k",
-                "Config", "Arch", "Append", "Ring", "Set",
-                "TrainSpec", "DatasetSpec", "OptimizerSpec", "CheckpointSpec"
+                "Config", "Arch", "Layer", "Append", "Ring", "Set",
+                "TrainSpec", "DatasetSpec", "OptimizerSpec", "CheckpointSpec",
+                "MoeSchedule", "ServingSchedule"
             };
             for (const char* t : kTypes) {
                 items.push_back({
@@ -2337,6 +2472,16 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
             {"labelDetails",     {{"detail", "(\"model_path\")"}, {"description", "Attribute"}}},
             {"data",             {{"oomTypeLabel", "Attribute"}}},
         });
+        items.push_back({
+            {"label",            "@optimize"},
+            {"kind",             14}, // Keyword
+            {"detail",           "@optimize(target_fn)"},
+            {"documentation",    "Attach an optimization schedule function (`MoeSchedule` for custom MoE sub-functions, or `ServingSchedule` for `forward`)."},
+            {"insertText",       "@optimize(${1:forward})"},
+            {"insertTextFormat", 2},
+            {"labelDetails",     {{"detail", "(target_fn)"}, {"description", "Attribute"}}},
+            {"data",             {{"oomTypeLabel", "Attribute"}}},
+        });
         for (const auto& op : oom_train_builtin_docs()) {
             items.push_back({
                 {"label",            op.name},
@@ -2371,6 +2516,18 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                 {"insertTextFormat", 2},
                 {"labelDetails",     {{"detail", " " + op.signature}, {"description", "Imported Op"}}},
                 {"data",             {{"oomTypeLabel", "Imported Op"}}},
+            });
+        }
+        for (const auto& op : doc.tc.helper_fn_docs) {
+            items.push_back({
+                {"label",            op.name},
+                {"kind",             3},
+                {"detail",           op.signature},
+                {"documentation",    op.summary},
+                {"insertText",       op.snippet},
+                {"insertTextFormat", 2},
+                {"labelDetails",     {{"detail", " " + op.signature}, {"description", "Helper Fn"}}},
+                {"data",             {{"oomTypeLabel", "Helper Fn"}}},
             });
         }
         std::unordered_map<std::string, bool> seen;
@@ -2447,6 +2604,15 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
             if (doc.name == callee) return make_resp(make_sig_resp(doc));
         }
         for (const auto& doc : it->second.tc.imported_op_docs) {
+            if (doc.name == callee) return make_resp(make_sig_resp(doc));
+        }
+        for (const auto& doc : it->second.tc.helper_fn_docs) {
+            if (doc.name == callee) return make_resp(make_sig_resp(doc));
+        }
+        for (const auto& doc : oom_moe_schedule_method_docs()) {
+            if (doc.name == callee) return make_resp(make_sig_resp(doc));
+        }
+        for (const auto& doc : oom_serving_schedule_method_docs()) {
             if (doc.name == callee) return make_resp(make_sig_resp(doc));
         }
         return make_resp(nullptr);
@@ -2578,6 +2744,36 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                 {"range",          span_to_range(doc.mod.train_fn.span)},
                 {"selectionRange", span_to_range(doc.mod.train_fn.name_span)},
                 {"children",       train_children},
+            });
+        }
+
+        for (const auto& hfn : doc.mod.helper_fns) {
+            json hchildren = json::array();
+            for (const auto& s : doc.tc.symbols) {
+                if (s.container == hfn.name) hchildren.push_back(make_sym(s));
+            }
+            out.push_back({
+                {"name",           hfn.name},
+                {"detail",         "fn " + hfn.name + "(...)"},
+                {"kind",           12},
+                {"range",          span_to_range(hfn.span)},
+                {"selectionRange", span_to_range(hfn.name_span)},
+                {"children",       hchildren},
+            });
+        }
+
+        for (const auto& ofn : doc.mod.optimize_fns) {
+            json ochildren = json::array();
+            for (const auto& s : doc.tc.symbols) {
+                if (s.container == ofn.name) ochildren.push_back(make_sym(s));
+            }
+            out.push_back({
+                {"name",           ofn.name},
+                {"detail",         "@optimize(" + ofn.target_fn + ")"},
+                {"kind",           12},
+                {"range",          span_to_range(ofn.span)},
+                {"selectionRange", span_to_range(ofn.name_span)},
+                {"children",       ochildren},
             });
         }
 

@@ -1,3 +1,5 @@
+#!/usr/bin/env llmoo
+
 @arch("whisper", "whisper_asr")
 
 @use("models/levels/tiny_whisper.safetensors")

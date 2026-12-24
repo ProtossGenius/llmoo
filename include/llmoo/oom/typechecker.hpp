@@ -52,6 +52,8 @@ struct OomType {
         OptimizerSpec,
         CheckpointSpec,
         TrainSpec,
+        MoeSchedule,
+        ServingSchedule,
     };
 
     Kind                 kind = Kind::Unknown;
@@ -135,6 +137,7 @@ struct TypeCheckResult {
     std::unordered_map<std::string, SymbolInfo>              arch_members;
     std::unordered_map<std::string, std::vector<SymbolInfo>> layer_members;
     std::vector<BuiltinOpDoc>                                imported_op_docs;
+    std::vector<BuiltinOpDoc>                                helper_fn_docs;
     std::vector<ImportLink>                                  import_links;
     std::vector<std::pair<std::string, OomType>>             forward_tensor_params;
     OomType                                                  forward_return_type;
@@ -151,5 +154,9 @@ const std::vector<BuiltinOpDoc>& oom_builtin_op_docs();
 
 // Built-in `fn train` constructor documentation table (dataset, optimizer, checkpoint, train_spec)
 const std::vector<BuiltinOpDoc>& oom_train_builtin_docs();
+
+// Built-in `@optimize(...)` schedule method documentation tables
+const std::vector<BuiltinOpDoc>& oom_moe_schedule_method_docs();
+const std::vector<BuiltinOpDoc>& oom_serving_schedule_method_docs();
 
 } // namespace llmoo::oom

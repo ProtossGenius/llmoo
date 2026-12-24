@@ -82,6 +82,16 @@ std::string format_oom_diagnostics_human(const std::string&             source,
 bool oom_has_train_fn(const std::string& source);
 
 #define LLMOO_HAS_USE_SYNC_API 1
+#define LLMOO_HAS_SHEBANG_AND_ARCH_ENV 1
+#define LLMOO_HAS_OPTIMIZE_AST 1
+
+// Extract and resolve the model path from `@use("...")` inside a `.oom` script
+// Searches: exact/tilde path, relative to oom file dir, CWD, $LLMOO_MODELS, ~/.llmoo/models, web/assets
+std::string resolve_oom_script_use_model_path(const std::string& oom_file_path,
+                                              const std::string& oom_source = "");
+
+// Returns the directories from $LLMOO_ARCH (colon-separated on POSIX)
+std::vector<std::string> get_llmoo_arch_dirs();
 
 // Custom header-only model metadata reader callback (used by Browser VFS / tests / LSP)
 using ModelHeaderReadFn =

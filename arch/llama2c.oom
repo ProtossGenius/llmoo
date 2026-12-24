@@ -1,3 +1,5 @@
+#!/usr/bin/env llmoo
+
 @arch("llama2c")
 
 @use("models/llama2c/stories260K.bin")
