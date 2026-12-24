@@ -2649,6 +2649,21 @@ code.model-meta-val {
   font-size: 12px;
 }
 
+.export-modal-dialog {
+  width: min(430px, 94vw);
+}
+
+.export-modal-note {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: rgba(56, 189, 248, 0.09);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  color: var(--text-dim);
+  font-size: 11.5px;
+  line-height: 1.48;
+}
+
 /* ==================== MOBILE LEVEL HEADER EDIT BUTTON & BOTTOM 4-TAB NAV ==================== */
 .lvl-mobile-edit-btn {
   display: none;
@@ -2891,6 +2906,11 @@ code.model-meta-val {
   .run-controls {
     width: 100%;
     gap: 5px;
+    justify-content: flex-start;
+  }
+
+  .run-controls .btn {
+    flex: 1 1 auto;
   }
 
   .control-group {
