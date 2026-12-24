@@ -245,17 +245,34 @@ function verifyDistCacheBusting() {
   assert(/['"]\.\/llmoo_web\.wasm\?v=[0-9a-f]{8}['"]/.test(distWorker),
     'Missing ?v=<sha256_8> cache-buster for llmoo_web.wasm in dist/worker.min.js');
 
-  assert(distPreload.includes('"path":"arch/blocks/swiglu_ffn.oom"'), 'vfs_text_preload missing arch/blocks/swiglu_ffn.oom');
+  // Dynamically verify EVERY arch/*.oom and arch/blocks/*.oom on disk is preloaded in vfs_text_preload.min.js
+  const archDir = path.join(ROOT_DIR, 'arch');
+  const expectedArchFiles = [];
+  function walkArch(dir) {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walkArch(full);
+      else if (ent.isFile() && ent.name.endsWith('.oom')) {
+        expectedArchFiles.push(path.relative(ROOT_DIR, full).replace(/\\/g, '/'));
+      }
+    }
+  }
+  walkArch(archDir);
+  assert(expectedArchFiles.length >= 18, 'Expected >= 18 arch/*.oom + arch/blocks/*.oom files, found ' + expectedArchFiles.length);
+  for (const rel of expectedArchFiles) {
+    assert(distPreload.includes(`"path":"${rel}"`), 'vfs_text_preload missing bundled arch file: ' + rel);
+  }
   assert(!distPreload.includes('"path":"levels/blocks/gated_ffn.oom"') && !distPreload.includes('"path":"levels/blocks/tiny_swiglu_ffn.oom"'),
     'vfs_text_preload must NOT contain obsolete gated_ffn.oom or tiny_swiglu_ffn.oom entries');
-  console.log('[e2e] 0. Permanent ?v=<sha256_8> cache-busting + unified arch/blocks/swiglu_ffn.oom preload PASS');
+  console.log(`[e2e] 0. Permanent ?v=<sha256_8> cache-busting + ALL ${expectedArchFiles.length} bundled arch/*.oom & arch/blocks/*.oom preload PASS`);
+  return expectedArchFiles;
 }
 
 async function main() {
   assert(fs.existsSync(path.join(DIST_DIR, 'index.html')), 'web/dist/index.html missing — run scripts/build_web.sh first');
   assert(fs.existsSync(CHROME_BIN), 'Chrome binary not found at ' + CHROME_BIN);
 
-  verifyDistCacheBusting();
+  const expectedArchFiles = verifyDistCacheBusting();
 
   const { server, port: httpPort } = await startStaticServer(DIST_DIR);
   const debugPort = 9300 + Math.floor(Math.random() * 400);
@@ -336,16 +353,22 @@ async function main() {
     });
 
     // =========================================================================
-    // 1. Navigate & Verify Instant t=0 VFS Paint + Cache-Busted Tags + WebGPU Boot
+    // 1. Navigate with ?lang=en -> Verify Full English Boot + 11 Levels + ?lang=zh Live Toggle + WebGPU Boot
     // =========================================================================
-    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${httpPort}/llmoo/` });
+    await cdp.send('Page.navigate', { url: `http://127.0.0.1:${httpPort}/llmoo/?lang=en` });
     await waitForCondition(cdp, 'window.__llmooStudio && window.__llmooStudio.getState().t0Painted', 10000, 't=0 VFS paint');
 
     const t0Snap = await cdp.evalJs(`(() => {
       const linkHref = document.querySelector('link[rel="stylesheet"]')?.getAttribute('href') || '';
       const scriptSrcs = Array.from(document.querySelectorAll('script[src]')).map(s => s.getAttribute('src') || '');
+      const st = window.__llmooStudio.getState();
       return {
-        t0Painted: window.__llmooStudio.getState().t0Painted,
+        lang: st.lang,
+        htmlLang: document.documentElement.lang,
+        compileText: document.getElementById('btn-compile')?.textContent?.trim(),
+        formatText: document.getElementById('btn-format-oom')?.textContent?.trim(),
+        tabGameText: document.getElementById('sidebar-tab-game')?.textContent?.trim(),
+        t0Painted: st.t0Painted,
         hasReadme: Boolean(document.querySelector('[data-path="README.md"]')),
         hasOomAgent: Boolean(document.querySelector('[data-path="OOM-AGENT.md"]')),
         hasEditorJson: Boolean(document.querySelector('[data-path="editor.json"]')),
@@ -355,14 +378,18 @@ async function main() {
         githubTarget: document.getElementById('link-github-repo')?.getAttribute('target'),
         githubHasSvg: Boolean(document.querySelector('#link-github-repo svg')),
         acceptKeyDefault: document.getElementById('select-accept-key')?.value,
-        vimDefault: window.__llmooStudio.getState().vimEnabled,
+        vimDefault: st.vimEnabled,
         validateInRunBar: Boolean(document.querySelector('#run-bar #btn-validate-dataset')),
         validateInGameDetail: Boolean(document.querySelector('#game-level-detail #btn-validate-dataset')),
         levelCount: window.LLMOO_CURRICULUM?.length || 0,
+        lv1EnTitle: document.querySelector('#game-level-detail .lvl-title')?.textContent?.trim(),
+        originalArchCount: (st.originalArchKeys || []).length,
         linkHref,
         scriptSrcs,
       };
     })()`);
+    assert(t0Snap.lang === 'en' && t0Snap.htmlLang === 'en' && t0Snap.compileText.includes('Compile') && t0Snap.formatText === 'Format' && t0Snap.lv1EnTitle === 'Linear Classifier',
+      '?lang=en initial English UI & curriculum boot failed: ' + JSON.stringify(t0Snap));
     assert(t0Snap.t0Painted && t0Snap.hasReadme && t0Snap.hasOomAgent && t0Snap.hasEditorJson && t0Snap.hasCm6 && t0Snap.hasTemml,
       'Instant t=0 VFS, editor.json, CodeMirror 6 & Temml paint failed: ' + JSON.stringify(t0Snap));
     assert(t0Snap.githubHref === 'https://github.com/ProtossGenius/llmoo' && t0Snap.githubTarget === '_blank' && t0Snap.githubHasSvg,
@@ -370,13 +397,53 @@ async function main() {
     assert(t0Snap.acceptKeyDefault === 'tab', 'Default accept key must be tab, got: ' + t0Snap.acceptKeyDefault);
     assert(t0Snap.vimDefault === true, 'Vim should default to enabled via editor.json');
     assert(!t0Snap.validateInRunBar, '#btn-validate-dataset MUST NOT be in Right Pane #run-bar!');
-    assert(t0Snap.validateInGameDetail, '#btn-validate-dataset MUST be in Left Level Panel #game-level-detail!');
-    assert(t0Snap.levelCount === 10, 'Expected 10 curriculum levels, got ' + t0Snap.levelCount);
+    assert(t0Snap.validateInGameDetail, '#btn-validate-dataset MUST be in Left Level Panel #game-level-detail on Lv 1!');
+    assert(t0Snap.levelCount === 11, 'Expected 11 curriculum levels (including Lv11 Red Boss), got ' + t0Snap.levelCount);
+    assert(t0Snap.originalArchCount === expectedArchFiles.length, `Expected ${expectedArchFiles.length} original arch keys, got ${t0Snap.originalArchCount}`);
     assert(/\?v=[0-9a-f]{8}$/.test(t0Snap.linkHref), 'Stylesheet href missing ?v=<hash>: ' + t0Snap.linkHref);
     assert(t0Snap.scriptSrcs.every((s) => /\?v=[0-9a-f]{8}$/.test(s)), 'Script src missing ?v=<hash>: ' + JSON.stringify(t0Snap.scriptSrcs));
 
+    // Audit 100% Temml MathML rendering across ALL 11 levels in ENGLISH mode (?lang=en)!
+    await cdp.evalJs(`window.__llmooStudio.setSidebarTab('game')`);
+    for (let n = 1; n <= 11; n++) {
+      const lvId = 'lv' + n;
+      await cdp.evalJs(`window.__llmooStudio.selectLevel('${lvId}', false)`);
+      const enMath = await cdp.evalJs(`(() => {
+        const docBox = document.getElementById('level-concept-doc');
+        const opBox = document.getElementById('level-op-cards');
+        const docTxt = docBox ? docBox.textContent : '';
+        const opTxt = opBox ? opBox.textContent : '';
+        const opFormulas = Array.from(document.querySelectorAll('#level-op-cards .op-card-formula'));
+        const allOpHaveMath = opFormulas.length > 0 && opFormulas.every((el) => el.querySelectorAll('math').length >= 1);
+        const rawCheck = (t) => t.includes('$') || /\\\\(?:frac|sqrt|sum|leftarrow|sigma|odot|mathrm|text\\{)/.test(t);
+        return {
+          docMathCount: docBox ? docBox.querySelectorAll('math').length : 0,
+          allOpHaveMath,
+          docHasRaw: rawCheck(docTxt),
+          opHasRaw: rawCheck(opTxt),
+        };
+      })()`);
+      assert(enMath.docMathCount >= 1 && enMath.allOpHaveMath && !enMath.docHasRaw && !enMath.opHasRaw,
+        `100% EN MathML audit failed on ${lvId}: ` + JSON.stringify(enMath));
+    }
+
+    // Live toggle EN -> ZH via #btn-lang-toggle WITHOUT reloading page!
+    await cdp.evalJs(`window.__llmooLangNoReload = 777; document.getElementById('btn-lang-toggle').click();`);
+    await sleep(60);
+    const afterLangToggle = await cdp.evalJs(`({
+      sentinel: window.__llmooLangNoReload,
+      lang: window.__llmooStudio.getState().lang,
+      search: window.location.search,
+      compileText: document.getElementById('btn-compile')?.textContent?.trim(),
+      formatText: document.getElementById('btn-format-oom')?.textContent?.trim(),
+    })`);
+    assert(afterLangToggle.sentinel === 777 && afterLangToggle.lang === 'zh' &&
+      afterLangToggle.search.includes('lang=zh') && afterLangToggle.compileText.includes('编译') && afterLangToggle.formatText === '格式化',
+      'Live #btn-lang-toggle EN -> ZH switch failed: ' + JSON.stringify(afterLangToggle));
+    await cdp.evalJs(`window.__llmooStudio.setSidebarTab('vfs')`);
+
     const bootRes = await cdp.evalJs('window.__llmooStudio.readyPromise');
-    console.log('[e2e] 1. Instant t=0 paint + ?v=<sha256_8> DOM tags + WebGPU WASM Boot:', JSON.stringify(bootRes));
+    console.log('[e2e] 1. ?lang=en boot + ALL 11 EN MathML + live ?lang=zh toggle + ?v=<sha256_8> + WebGPU Boot PASS:', JSON.stringify(bootRes));
     assert(bootRes && bootRes.ok && bootRes.wgpuReady === true, 'WebGPU boot failed: ' + JSON.stringify(bootRes));
 
     // Verify Global Progress Bar captured streaming WASM & asset phases
@@ -423,7 +490,62 @@ async function main() {
       return await window.__llmooStudio.importZipBytes('demo_bundle.zip', u8);
     })()`);
     assert(zipImportRes.ok && zipImportRes.files.includes('zip_pack/tiny_block.oom'), 'JSZip import failed: ' + JSON.stringify(zipImportRes));
-    console.log('[e2e] 2. Hierarchical VFS (locked docs, New Folder, 3-fn .oom skeleton, JSZip .zip import) PASS');
+
+    // 2b. Verify ALL bundled arch/*.oom & arch/blocks/*.oom are present in VFS, indeletable, editable + ↺ 恢复原样 works!
+    const archCheck = await cdp.evalJs(`(async () => {
+      const expected = ${JSON.stringify(expectedArchFiles)};
+      const fileList = window.__llmooStudio.getState().fileList;
+      const missing = expected.filter((p) => !fileList.includes(p));
+      const delBtnOnLlama = Boolean(document.querySelector('[data-del-path="arch/llama2c.oom"]'));
+      const delTry = await window.__llmooStudio.tryDeleteFile('arch/llama2c.oom');
+      const wasmDel = await window.__llmooStudio.workerCall('vfs_remove_file', { path: 'arch/llama2c.oom' });
+
+      // Open arch/llama2c.oom, verify #arch-hub-bar + HF link, edit it -> #btn-arch-restore appears -> click -> restores & hides!
+      window.__llmooStudio.openFile('arch/llama2c.oom');
+      const origText = window.__llmooStudio.getEditorSource();
+      const hubVisible = window.__llmooStudio.getState().archHubBarVisible;
+      const hfHref = document.querySelector('#arch-hub-bar a.hub-hf-link')?.getAttribute('href') || '';
+      const restoreBefore = window.__llmooStudio.getState().archRestoreVisible;
+
+      window.__llmooStudio.setEditorSource('// TEMP_USER_EDIT_ON_ARCH\\n' + origText);
+      const restoreAfterEdit = window.__llmooStudio.getState().archRestoreVisible;
+      const restoreLabel = document.getElementById('btn-arch-restore')?.textContent?.trim();
+
+      document.getElementById('btn-arch-restore').click();
+      await new Promise((r) => setTimeout(r, 120));
+      const restoreAfterClick = window.__llmooStudio.getState().archRestoreVisible;
+      const restoredText = window.__llmooStudio.getEditorSource();
+
+      return {
+        missing,
+        delBtnOnLlama,
+        delTry,
+        wasmDel,
+        hubVisible,
+        hfHref,
+        restoreBefore,
+        restoreAfterEdit,
+        restoreLabel,
+        restoreAfterClick,
+        restoredExact: restoredText === origText,
+      };
+    })()`);
+    assert(
+      archCheck.missing.length === 0 &&
+        !archCheck.delBtnOnLlama &&
+        archCheck.delTry.ok === false &&
+        archCheck.delTry.reason === 'protected_arch' &&
+        archCheck.wasmDel.ok === false &&
+        archCheck.hubVisible &&
+        archCheck.hfHref.includes('huggingface.co') &&
+        !archCheck.restoreBefore &&
+        archCheck.restoreAfterEdit &&
+        archCheck.restoreLabel.includes('恢复原样') &&
+        !archCheck.restoreAfterClick &&
+        archCheck.restoredExact,
+      'Bundled arch/ protection, HF hub bar, or ↺ Restore Original failed: ' + JSON.stringify(archCheck)
+    );
+    console.log(`[e2e] 2. Hierarchical VFS + ALL ${expectedArchFiles.length} indeletable arch/ files + HF Hub Bar + ↺ 恢复原样 PASS`);
 
     // =========================================================================
     // 3. Editable VFS `editor.json` Live Hot-Reload + Full Vim Keys (jj, u, Ctrl-r without reload)
@@ -652,15 +774,16 @@ async function main() {
     console.log('[e2e] 3.5. WASM LSP Completions (a., init(, @use("), Tab Snippet Selection, LSP Formatting PASS');
 
     // =========================================================================
-    // 4. `@use("models/llama2c/stories260K.bin")` Auto-Expand on Compile!
+    // 4. Persistent `@use("...")` (NEVER deletes @use! Regenerates fn arch + English comment + E056 Conflict + 1-Click Apply)
+    //    + Zero-Upload Local File Mapping via Worker FileReaderSync `pread` (0 bytes copied into g_vfs_bytes!)
     // =========================================================================
     await cdp.evalJs(`
       document.getElementById('btn-new-file').click();
-      document.getElementById('new-file-name-input').value = 'arch/test_use_expand.oom';
+      document.getElementById('new-file-name-input').value = 'experiments/test_use_persistent.oom';
       document.getElementById('new-file-create-btn').click();
     `);
-    await waitForCondition(cdp, `window.__llmooStudio.getState().activePath === 'arch/test_use_expand.oom'`, 8000, 'test_use_expand opened');
-    const useExpandInput = `@use("models/llama2c/stories260K.bin")
+    await waitForCondition(cdp, `window.__llmooStudio.getState().activePath === 'experiments/test_use_persistent.oom'`, 8000, 'test_use_persistent opened');
+    const usePersistInput = `@use("models/llama2c/stories260K.bin")
 
 fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
     let mut x = tokens >> embedding(a.token_embd);
@@ -677,27 +800,97 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
         let up = fh >> linear(b.ffn_up);
         x = up >> swiglu(gate) >> linear(b.ffn_down) >> add(x);
     }
-    return x >> rmsnorm(a.output_norm) >> linear(a.token_embd);
+    return x >> rmsnorm(a.output_norm) >> linear(a.output);
 }
 `;
-    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(useExpandInput)})`);
+    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(usePersistInput)})`);
     const expCompRes = await cdp.evalJs(`window.__llmooStudio.compileCurrent()`);
-    const expandedSrc = await cdp.evalJs('window.__llmooStudio.getEditorSource()');
-    assert(expCompRes && expCompRes.ok && !expandedSrc.includes('@use(') && expandedSrc.includes('fn arch(cfg: Config) -> Arch'),
-      '@use auto-expand failed: ' + JSON.stringify(expCompRes));
-    console.log('[e2e] 4. @use("models/llama2c/stories260K.bin") auto-expand on Compile PASS');
+    const syncedSrc = await cdp.evalJs('window.__llmooStudio.getEditorSource()');
+    assert(
+      expCompRes &&
+        expCompRes.ok &&
+        syncedSrc.includes('@use("models/llama2c/stories260K.bin")') &&
+        syncedSrc.includes('// The following code is generated from @use; please do not modify.') &&
+        syncedSrc.includes('fn arch(cfg: Config) -> Arch'),
+      'Persistent @use regeneration failed: ' + JSON.stringify({ ok: expCompRes?.ok, head: syncedSrc.slice(0, 320), err: expCompRes?.human_error })
+    );
+
+    // Edit fn arch (change n_layer default) -> Compile MUST trigger E056 conflict banner + 1-click Apply Latest @use!
+    const conflictedSrc = syncedSrc.replace('cfg.int("n_layer", 5)', 'cfg.int("n_layer", 99)');
+    assert(conflictedSrc !== syncedSrc, 'Failed to mutate n_layer in fn arch for E056 conflict test');
+    await cdp.evalJs(`window.__llmooStudio.setEditorSource(${JSON.stringify(conflictedSrc)})`);
+    const conflictComp = await cdp.evalJs(`window.__llmooStudio.compileCurrent()`);
+    const conflictUi = await cdp.evalJs(`({
+      visible: window.__llmooStudio.getState().useConflictVisible,
+      diffText: document.getElementById('use-conflict-diff')?.textContent || '',
+      hasApplyBtn: Boolean(document.getElementById('btn-apply-use-conflict')),
+    })`);
+    assert(
+      conflictComp && !conflictComp.ok && conflictComp.use_sync?.status === 'conflict' &&
+        conflictUi.visible && conflictUi.hasApplyBtn && conflictUi.diffText.includes('99'),
+      'E056 conflict UX failed: ' + JSON.stringify({ conflictComp, conflictUi })
+    );
+
+    // Click 1-click `#btn-apply-use-conflict` -> resolves conflict, KEEPS @use, compiles with 0 errors!
+    await cdp.evalJs(`document.getElementById('btn-apply-use-conflict').click()`);
+    await waitForCondition(
+      cdp,
+      `!window.__llmooStudio.getState().useConflictVisible && window.__llmooStudio.getState().lastCompileResult?.ok === true`,
+      8000,
+      '1-click Apply Latest @use resolves E056'
+    );
+    const resolvedSrc = await cdp.evalJs('window.__llmooStudio.getEditorSource()');
+    assert(
+      resolvedSrc.includes('@use("models/llama2c/stories260K.bin")') &&
+        resolvedSrc.includes('cfg.int("n_layer", 5)') &&
+        !resolvedSrc.includes('cfg.int("n_layer", 99)'),
+      '1-click Apply Latest @use did not restore fn arch while keeping @use!'
+    );
+
+    // Zero-Upload Local File Mapping via Worker FileReaderSync `pread` (0 bytes in g_vfs_bytes!)
+    const preadCheck = await cdp.evalJs(`(async () => {
+      const resp = await fetch('./assets/models/llama2c/stories260K.bin');
+      const buf = await resp.arrayBuffer();
+      const localFile = new File([buf], 'local_stories_pread.bin', { type: 'application/octet-stream' });
+      const mapRes = await window.__llmooStudio.mapLocalFile(localFile, 'models/local/local_stories_pread.bin');
+      const hasMappedBadge = Boolean(document.querySelector('[data-path="models/local/local_stories_pread.bin"] .vfs-mapped-badge'));
+      const syncLocal = await window.__llmooStudio.syncOomUse(
+        'experiments/local_pread_test.oom',
+        '@use("models/local/local_stories_pread.bin")\\n\\nfn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {\\n    return tokens >> embedding(a.token_embd) >> linear(a.output);\\n}\\n',
+        false
+      );
+      const stats = await window.__llmooStudio.workerCall('vfs_get_mapped_stats');
+      return { mapRes, hasMappedBadge, syncLocal, stats };
+    })()`);
+    assert(
+      preadCheck.mapRes.ok &&
+        preadCheck.hasMappedBadge &&
+        preadCheck.syncLocal.ok &&
+        preadCheck.syncLocal.status === 'inserted' &&
+        preadCheck.syncLocal.new_source.includes('@use("models/local/local_stories_pread.bin")') &&
+        preadCheck.stats.ok &&
+        preadCheck.stats.total_pread_calls > 0 &&
+        preadCheck.stats.total_pread_bytes > 0 &&
+        preadCheck.stats.total_pread_bytes < preadCheck.mapRes.size &&
+        preadCheck.stats.vfs_bytes_contains_mapped === false,
+      'Zero-upload Worker FileReaderSync pread local mapping failed: ' + JSON.stringify(preadCheck)
+    );
+    console.log(
+      `[e2e] 4. Persistent @use (keep @use + English comment + E056 conflict + 1-click Apply) & Zero-Upload FileReaderSync pread (${preadCheck.stats.total_pread_bytes}B read of ${preadCheck.mapRes.size}B, 0B in g_vfs_bytes) PASS`
+    );
 
     // =========================================================================
-    // 5. 10-LEVEL ZERO-ML-BACKGROUND CURRICULUM:
-    //    - 100% MathML rendering across ALL 10 levels (#level-concept-doc & #level-op-cards)
-    //    - Manual level switch preserves user edits + ↺ 重置为本关起点
-    //    - Left-panel #btn-validate-dataset ABOVE #btn-level-verify + immediate per-sample logs + skip-retrain
-    //    - ALL 10 LEVELS PASS ON WEBGPU!
+    // 5. 11-LEVEL BILINGUAL CURRICULUM + CLICK-TO-ZOOM FORMULA LIGHTBOX + LEVEL 11 RED BOSS IR X-RAY:
+    //    - 100% MathML rendering across ALL 11 levels in ZH (#level-concept-doc & #level-op-cards)
+    //    - Click-to-Zoom Formula Lightbox opens on clicking <math>, displays magnified <math> + LaTeX, closes on Escape
+    //    - #btn-validate-dataset VISIBLE on Lv 1-6, HIDDEN/absent on Lv 7-11
+    //    - Level 11 RED BOSS crimson styling + live 6-Pass IR X-Ray + WebGPU execution!
+    //    - ALL 11 LEVELS PASS ON WEBGPU!
     // =========================================================================
     await cdp.evalJs(`window.__llmooStudio.setSidebarTab('game')`);
 
-    // 5a. Audit 100% MathML rendering across ALL 10 levels (conceptDoc + op-card-formula)
-    for (let n = 1; n <= 10; n++) {
+    // 5a. Audit 100% MathML rendering + #btn-validate-dataset visibility across ALL 11 levels in ZH!
+    for (let n = 1; n <= 11; n++) {
       const lvId = 'lv' + n;
       await cdp.evalJs(`window.__llmooStudio.selectLevel('${lvId}', false)`);
       const mathSnap = await cdp.evalJs(`(() => {
@@ -708,17 +901,42 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
         const opFormulas = Array.from(document.querySelectorAll('#level-op-cards .op-card-formula'));
         const allOpHaveMath = opFormulas.length > 0 && opFormulas.every((el) => el.querySelectorAll('math').length >= 1);
         const rawCheck = (t) => t.includes('$') || /\\\\(?:frac|sqrt|sum|leftarrow|sigma|odot|mathrm|text\\{)/.test(t);
+        const valBtn = document.getElementById('btn-validate-dataset');
+        const valVisible = Boolean(valBtn && !valBtn.classList.contains('hidden') && window.getComputedStyle(valBtn).display !== 'none');
         return {
           docMathCount: docBox ? docBox.querySelectorAll('math').length : 0,
           allOpHaveMath,
           docHasRaw: rawCheck(docTxt),
           opHasRaw: rawCheck(opTxt),
+          valVisible,
         };
       })()`);
       assert(mathSnap.docMathCount >= 1 && mathSnap.allOpHaveMath && !mathSnap.docHasRaw && !mathSnap.opHasRaw,
-        `100% MathML audit failed on ${lvId}: ` + JSON.stringify(mathSnap));
+        `100% ZH MathML audit failed on ${lvId}: ` + JSON.stringify(mathSnap));
+      if (n <= 6) {
+        assert(mathSnap.valVisible === true, `#btn-validate-dataset MUST be visible on ${lvId}`);
+      } else {
+        assert(mathSnap.valVisible === false, `#btn-validate-dataset MUST be hidden on challenge level ${lvId}`);
+      }
     }
-    console.log('[e2e] 5a. 100% Temml MathML rendering across ALL 10 levels (#level-concept-doc & #level-op-cards, 0 raw $/LaTeX) PASS');
+
+    // 5a-2. Click-to-Zoom Formula Lightbox: click a <math> formula -> opens modal with magnified <math> + LaTeX -> Escape closes!
+    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv3', false)`);
+    await sleep(60);
+    await cdp.evalJs(`document.querySelector('#level-concept-doc .math-block[data-latex] math').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))`);
+    await sleep(80);
+    const zoomOpenSnap = await cdp.evalJs(`({
+      visible: window.__llmooStudio.getState().formulaZoomVisible,
+      hasMagnifiedMath: Boolean(document.querySelector('#formula-zoom-math math')),
+      latexText: document.getElementById('formula-zoom-latex')?.textContent?.trim() || '',
+    })`);
+    assert(zoomOpenSnap.visible && zoomOpenSnap.hasMagnifiedMath && zoomOpenSnap.latexText.includes('RMSNorm'),
+      'Formula Click-to-Zoom Lightbox failed to open: ' + JSON.stringify(zoomOpenSnap));
+    await sendKey('Escape', 'Escape', '', 27);
+    await sleep(80);
+    const zoomClosed = await cdp.evalJs(`!window.__llmooStudio.getState().formulaZoomVisible`);
+    assert(zoomClosed, 'Formula Click-to-Zoom Lightbox did not close on Escape!');
+    console.log('[e2e] 5a. ALL 11 ZH MathML + #btn-validate-dataset visibility (Lv1-6 ON, Lv7-11 OFF) + Formula Click-to-Zoom Lightbox PASS');
 
     // 5b. Verify #btn-validate-dataset sits directly ABOVE #btn-level-verify in Left Level Panel!
     await cdp.evalJs(`window.__llmooStudio.selectLevel('lv1', true)`);
@@ -829,17 +1047,13 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
     assert((await cdp.evalJs('window.__llmooStudio.getState().gameProgress.activeLevelId')) === 'lv8', 'Lv7 must auto-advance to lv8');
     console.log(`[e2e] 5g. LV7 (llama2.c) PASS + auto-advanced to lv8`);
 
-    // 5h. Lv 8 Challenge (Whisper ASR — dedicated separate level!) + validateDataset smoke + auto-advance to lv9!
+    // 5h. Lv 8 Challenge (Whisper ASR — dedicated separate level!) + auto-advance to lv9!
     await cdp.evalJs(`window.__llmooStudio.selectLevel('lv8', false); window.__llmooStudio.loadChallengeDemo('lv8');`);
-    const lv8Smoke = await cdp.evalJs(`window.__llmooStudio.validateDataset()`);
-    assert(lv8Smoke && lv8Smoke.ok && lv8Smoke.correctCount >= 2 && lv8Smoke.summary.includes('100.00%'),
-      'Lv8 challenge validateDataset smoke failed: ' + JSON.stringify(lv8Smoke));
-    await cdp.evalJs(`window.__llmooStudio.loadChallengeDemo('lv8')`);
     const lv8Asr = await cdp.evalJs(`window.__llmooStudio.computeCurrent()`);
     assert(lv8Asr && lv8Asr.ok && lv8Asr.ran_wgpu_model && lv8Asr.finite && lv8Asr.mel_frames >= 50 && lv8Asr.output_steps >= 20,
       'Lv8 Whisper ASR failed: ' + JSON.stringify(lv8Asr));
     assert((await cdp.evalJs('window.__llmooStudio.getState().gameProgress.activeLevelId')) === 'lv9', 'Lv8 must auto-advance to lv9');
-    console.log(`[e2e] 5h. LV8 (Whisper ASR) PASS + smoke validation + auto-advanced to lv9`);
+    console.log(`[e2e] 5h. LV8 (Whisper ASR) PASS + auto-advanced to lv9`);
 
     // 5i. Lv 9 Challenge (Codec-TTS — dedicated separate level!) + auto-advance to lv10!
     await cdp.evalJs(`window.__llmooStudio.selectLevel('lv9', false); window.__llmooStudio.loadChallengeDemo('lv9');`);
@@ -850,17 +1064,56 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
     assert((await cdp.evalJs('window.__llmooStudio.getState().gameProgress.activeLevelId')) === 'lv10', 'Lv9 must auto-advance to lv10');
     console.log(`[e2e] 5i. LV9 (Codec-TTS WAV) PASS + auto-advanced to lv10`);
 
-    // 5j. Lv 10 Challenge (DiT Image Gen PNG!)
+    // 5j. Lv 10 Challenge (DiT Image Gen PNG!) + auto-advance to lv11!
     await cdp.evalJs(`window.__llmooStudio.selectLevel('lv10', false); window.__llmooStudio.loadChallengeDemo('lv10');`);
     const lv10Img = await cdp.evalJs(`window.__llmooStudio.computeCurrent()`);
     assert(lv10Img && lv10Img.ok && lv10Img.finite && lv10Img.width === 128 && lv10Img.height === 128 && lv10Img.size > 2000,
       'Lv10 DiT PNG failed: ' + JSON.stringify(lv10Img));
     await waitForCondition(cdp, `document.getElementById('output-image-preview').complete && document.getElementById('output-image-preview').naturalWidth === 128`, 8000, 'PNG naturalWidth === 128');
-    console.log(`[e2e] 5j. LV10 (DiT Image PNG) PASS`);
+    assert((await cdp.evalJs('window.__llmooStudio.getState().gameProgress.activeLevelId')) === 'lv11', 'Lv10 must auto-advance to lv11');
+    console.log(`[e2e] 5j. LV10 (DiT Image PNG) PASS + auto-advanced to lv11`);
 
-    const clearedAll10 = await cdp.evalJs('window.__llmooStudio.getState().gameProgress');
-    assert(clearedAll10.clearedCount === 10, 'Expected 10/10 levels passed, got: ' + JSON.stringify(clearedAll10));
-    console.log('[e2e] 5k. ALL 10/10 LEVELS PASSED!');
+    // 5k. Lv 11 RED BOSS: Crimson Styling + Live 6-Pass Compiler IR X-Ray + Real WebGPU Execution!
+    await cdp.evalJs(`window.__llmooStudio.selectLevel('lv11', true)`);
+    const lv11StyleSnap = await cdp.evalJs(`(() => {
+      const row = document.querySelector('[data-level-id="lv11"]');
+      const hdr = document.querySelector('#game-level-detail .lvl-header-card');
+      const valBtn = document.getElementById('btn-validate-dataset');
+      return {
+        rowHasRedClass: Boolean(row && row.classList.contains('boss-red')),
+        hdrHasRedClass: Boolean(hdr && hdr.classList.contains('boss-red')),
+        rowBadge: row?.querySelector('.level-num-pill')?.textContent?.trim(),
+        hdrBorder: hdr ? window.getComputedStyle(hdr).borderColor : '',
+        valBtnAbsent: !valBtn,
+      };
+    })()`);
+    assert(
+      lv11StyleSnap.rowHasRedClass &&
+        lv11StyleSnap.hdrHasRedClass &&
+        lv11StyleSnap.rowBadge === 'BOSS' &&
+        lv11StyleSnap.valBtnAbsent,
+      'Level 11 RED BOSS styling check failed: ' + JSON.stringify(lv11StyleSnap)
+    );
+    const bossXrayRes = await cdp.evalJs(`window.__llmooStudio.runBossIrXRay()`);
+    assert(
+      bossXrayRes &&
+        bossXrayRes.ok &&
+        bossXrayRes.ir_xray &&
+        bossXrayRes.ir_xray.fused_counts &&
+        (bossXrayRes.ir_xray.fused_counts.FusedQKV > 0 || bossXrayRes.ir_xray.fused_counts.FusedGateUpSwiGLU > 0) &&
+        bossXrayRes.ir_xray.virtual_slot_count > bossXrayRes.ir_xray.physical_buf_count,
+      'Level 11 6-Pass IR X-Ray check failed: ' + JSON.stringify(bossXrayRes?.ir_xray)
+    );
+    await cdp.evalJs(`window.__llmooStudio.loadChallengeDemo('lv11')`);
+    const lv11Gen = await cdp.evalJs(`window.__llmooStudio.computeCurrent()`);
+    assert(lv11Gen && lv11Gen.ok && lv11Gen.completion.length > 15, 'Lv11 Red Boss WebGPU inference failed: ' + JSON.stringify(lv11Gen));
+    console.log(
+      `[e2e] 5k. LV11 RED BOSS PASS (FusedQKV=${bossXrayRes.ir_xray.fused_counts.FusedQKV}, FusedGateUpSwiGLU=${bossXrayRes.ir_xray.fused_counts.FusedGateUpSwiGLU}, FusedRopeCache=${bossXrayRes.ir_xray.fused_counts.FusedRopeCache}, Liveness ${bossXrayRes.ir_xray.virtual_slot_count}->${bossXrayRes.ir_xray.physical_buf_count} bufs)`
+    );
+
+    const clearedAll11 = await cdp.evalJs('window.__llmooStudio.getState().gameProgress');
+    assert(clearedAll11.clearedCount === 11, 'Expected 11/11 levels passed, got: ' + JSON.stringify(clearedAll11));
+    console.log('[e2e] 5l. ALL 11/11 LEVELS PASSED!');
 
     // =========================================================================
     // 6. Mid-Training Compile Confirmation Modal + MNIST Compute + GGUF/Safetensors Export
@@ -924,7 +1177,7 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
     assert(pageErrors.length === 0, 'Uncaught page errors: ' + JSON.stringify(pageErrors));
     assert(consoleErrors.length === 0, 'Console errors: ' + JSON.stringify(consoleErrors));
 
-    console.log('\n[e2e] ALL COMPREHENSIVE WEBGPU STUDIO E2E TESTS (ALL 10 LEVELS + VIM + EDITOR.JSON + GOTO-DEF + CACHE-BUSTING) PASSED WITH 0 ERRORS!');
+    console.log('\n[e2e] ALL COMPREHENSIVE WEBGPU STUDIO E2E TESTS (ALL 11 LEVELS + BILINGUAL EN/ZH + RED BOSS IR X-RAY + FORMULA ZOOM + ARCH RESTORE + ZERO-UPLOAD PREAD + PERSISTENT @use) PASSED WITH 0 ERRORS!');
   } finally {
     if (cdp) cdp.close();
     if (chromeProc) chromeProc.kill('SIGKILL');

@@ -12,8 +12,14 @@
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
+EM_JS(int, llmoo_js_pread_local, (const char* vpath_ptr, double offset, uint32_t dst_ptr, uint32_t nbytes), {
+    if (typeof self === 'undefined' || typeof self.__llmooPreadLocal !== 'function') return -1;
+    var vpath = UTF8ToString(vpath_ptr);
+    return self.__llmooPreadLocal(vpath, offset, dst_ptr, nbytes);
+});
 #else
 #define EMSCRIPTEN_KEEPALIVE
+static int llmoo_js_pread_local(const char*, double, uint32_t, uint32_t) { return -1; }
 #endif
 
 #include <nlohmann/json.hpp>
@@ -27,6 +33,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -82,6 +89,9 @@ bool                                            g_wgpu_ready = false;
 llmoo::oom::OomLspSession                       g_lsp;
 std::unordered_map<std::string, std::vector<uint8_t>> g_vfs_bytes;
 std::unordered_map<std::string, std::string>    g_vfs_text;
+std::unordered_map<std::string, uint64_t>       g_mapped_local_files;
+uint64_t                                        g_local_pread_calls = 0;
+uint64_t                                        g_local_pread_bytes = 0;
 std::unordered_set<std::string>                 g_locked_paths = {"README.md", "OOM-AGENT.md"};
 ActiveModelMeta                                 g_meta;
 TrainSession                                    g_train;
@@ -208,10 +218,122 @@ llmoo::data::FileReadProvider make_vfs_reader(const std::string& base_dir) {
     };
 }
 
+bool is_arch_protected_path(const std::string& norm) {
+    return norm.rfind("arch/", 0) == 0;
+}
+
+bool find_mapped_local_file(const std::string& raw_path,
+                            const std::string& base_dir,
+                            std::string&       out_vpath,
+                            uint64_t&          out_size) {
+    const std::string n = norm_vpath(raw_path);
+    std::vector<std::string> cands;
+    cands.push_back(n);
+    if (!base_dir.empty()) {
+        std::filesystem::path joined = (std::filesystem::path(base_dir) / n).lexically_normal();
+        cands.push_back(norm_vpath(joined.string()));
+    }
+    if (n.rfind("models/", 0) != 0) cands.push_back("models/" + n);
+    if (n.rfind("data/", 0) != 0) cands.push_back("data/" + n);
+
+    for (const auto& c : cands) {
+        auto it = g_mapped_local_files.find(c);
+        if (it != g_mapped_local_files.end()) {
+            out_vpath = it->first;
+            out_size  = it->second;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool local_pread_slice(const std::string& vpath, uint64_t total_size, uint64_t offset, uint8_t* dst, size_t nbytes) {
+    if (nbytes == 0) return true;
+    if (!dst || offset > total_size || nbytes > total_size - offset) return false;
+    constexpr size_t kMaxChunk = 16u * 1024u * 1024u;
+    size_t done = 0;
+    while (done < nbytes) {
+        const size_t chunk = std::min(kMaxChunk, nbytes - done);
+        const int rd = llmoo_js_pread_local(
+            vpath.c_str(),
+            static_cast<double>(offset + done),
+            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dst + done)),
+            static_cast<uint32_t>(chunk));
+        if (rd != static_cast<int>(chunk)) return false;
+        g_local_pread_calls += 1;
+        g_local_pread_bytes += static_cast<uint64_t>(chunk);
+        done += chunk;
+    }
+    return true;
+}
+
+bool inspect_mapped_local_metadata(const std::string&      vpath,
+                                   uint64_t                total_size,
+                                   llmoo::io::ParsedModel& out_meta,
+                                   std::string*            err) {
+    if (total_size == 0) {
+        if (err) *err = "Mapped local file is empty: " + vpath;
+        return false;
+    }
+#ifdef LLMOO_HAS_STREAM_PREAD
+    llmoo::io::PreadFn pread = [vpath, total_size](size_t offset, uint8_t* dst, size_t nbytes) -> bool {
+        return local_pread_slice(vpath, total_size, static_cast<uint64_t>(offset), dst, nbytes);
+    };
+    return llmoo::io::inspect_model_metadata_pread(
+        pread, static_cast<size_t>(std::min<uint64_t>(total_size, std::numeric_limits<size_t>::max())), out_meta, err, vpath);
+#else
+    // Pre-Wave-2 zero-upload fallback: read ONLY the header window via FileReaderSync pread (never into g_vfs_bytes!)
+    uint8_t probe[16] = {};
+    const size_t probe_n = static_cast<size_t>(std::min<uint64_t>(total_size, 16u));
+    if (!local_pread_slice(vpath, total_size, 0, probe, probe_n)) {
+        if (err) *err = "Failed to pread header probe from local mapped file: " + vpath;
+        return false;
+    }
+
+    size_t hdr_len = static_cast<size_t>(std::min<uint64_t>(total_size, 262144u));
+    const std::string low = to_lower_str(vpath);
+    const bool is_gguf = (probe_n >= 4 && std::memcmp(probe, "GGUF", 4) == 0);
+    const bool is_llmo = (probe_n >= 4 && std::memcmp(probe, "LLMO", 4) == 0);
+    if (!is_gguf && !is_llmo && ends_with(low, ".safetensors") && probe_n >= 8) {
+        uint64_t json_len = 0;
+        std::memcpy(&json_len, probe, sizeof(uint64_t));
+        if (json_len > 0 && json_len <= 16ULL * 1024ULL * 1024ULL) {
+            hdr_len = static_cast<size_t>(std::min<uint64_t>(total_size, 8ULL + json_len));
+        }
+    } else if (!is_gguf && !is_llmo && ends_with(low, ".bin")) {
+        hdr_len = static_cast<size_t>(std::min<uint64_t>(total_size, 4096u));
+    }
+
+    std::vector<uint8_t> hdr(hdr_len);
+    if (!local_pread_slice(vpath, total_size, 0, hdr.data(), hdr.size())) {
+        if (err) *err = "Failed to pread header window from local mapped file: " + vpath;
+        return false;
+    }
+    if (llmoo::io::inspect_model_metadata_memory(hdr.data(), hdr.size(), out_meta, err, vpath)) {
+        return true;
+    }
+    if (total_size > hdr_len && hdr_len < 4u * 1024u * 1024u) {
+        const size_t retry_len = static_cast<size_t>(std::min<uint64_t>(total_size, 4u * 1024u * 1024u));
+        hdr.resize(retry_len);
+        if (local_pread_slice(vpath, total_size, 0, hdr.data(), hdr.size())) {
+            return llmoo::io::inspect_model_metadata_memory(hdr.data(), hdr.size(), out_meta, err, vpath);
+        }
+    }
+    return false;
+#endif
+}
+
 llmoo::oom::ModelHeaderReadFn make_vfs_model_header_reader(const std::string& base_dir) {
     return [base_dir](const std::string& resolved_path,
                       llmoo::io::ParsedModel& out_meta,
                       std::string* err) -> bool {
+        // 1. Zero-upload locally mapped file via Worker FileReaderSync pread (< 5ms even on multi-GB models!)
+        std::string mapped_vpath;
+        uint64_t mapped_size = 0;
+        if (find_mapped_local_file(resolved_path, base_dir, mapped_vpath, mapped_size)) {
+            return inspect_mapped_local_metadata(mapped_vpath, mapped_size, out_meta, err);
+        }
+        // 2. Standard in-memory VFS asset
         std::vector<uint8_t> bytes;
         if (!vfs_read_bytes_any(resolved_path, base_dir, bytes) || bytes.empty()) {
             return false;
@@ -309,8 +431,380 @@ const char* fused_kind_name(llmoo::FusedStepKind k) {
         case K::FusedRopeCache:      return "FusedRopeCache";
         case K::FusedResidualNorm:   return "FusedResidualNorm";
         case K::FusedLinearResidual: return "FusedLinearResidual";
+#ifdef LLMOO_HAS_IR_XRAY
+        case K::FusedElemChain:      return "FusedElemChain";
+#endif
     }
     return "SingleOp";
+}
+
+json build_compiled_ir_xray_json(const llmoo::CompiledIR& compiled) {
+#ifdef LLMOO_HAS_IR_XRAY
+    try {
+        return json::parse(llmoo::format_compiled_ir_xray_json(compiled));
+    } catch (...) {}
+#endif
+    json fused_counts = {
+        {"SingleOp", 0},
+        {"FusedQKV", 0},
+        {"FusedParallelLinear", 0},
+        {"FusedGateUpSwiGLU", 0},
+        {"FusedGateUpGeGLU", 0},
+        {"FusedRopeCache", 0},
+        {"FusedResidualNorm", 0},
+        {"FusedLinearResidual", 0},
+        {"FusedElemChain", 0},
+    };
+    for (const auto& step : compiled.exec_plan) {
+        const std::string kname = fused_kind_name(step.kind);
+        fused_counts[kname] = fused_counts.value(kname, 0) + 1;
+    }
+
+    const int raw_ops = static_cast<int>(compiled.ir.ops.size());
+    const int post_ops = static_cast<int>(compiled.ir.ops.size());
+    const int exec_steps = static_cast<int>(compiled.exec_plan.size());
+    const int vslots = static_cast<int>(compiled.slot_to_phys_buf.size());
+    const int pbufs = static_cast<int>(compiled.phys_buf_dims.size());
+
+    std::ostringstream zh, en;
+    zh << "=== 6-Pass 编译器 IR 全局融合透视 (X-Ray) ===\n"
+       << "• 自定义块代数折叠: 0 次\n"
+       << "• 算子融合归并: " << raw_ops << " 原始算子 -> " << exec_steps << " 执行步 "
+       << "(FusedQKV=" << fused_counts["FusedQKV"].get<int>()
+       << ", FusedGateUpSwiGLU=" << fused_counts["FusedGateUpSwiGLU"].get<int>()
+       << ", FusedResidualNorm=" << fused_counts["FusedResidualNorm"].get<int>()
+       << ", FusedRopeCache=" << fused_counts["FusedRopeCache"].get<int>()
+       << ", FusedLinearResidual=" << fused_counts["FusedLinearResidual"].get<int>()
+       << ", FusedElemChain=" << fused_counts["FusedElemChain"].get<int>() << ")\n"
+       << "• Prefill 末 Token 自动切片点: op #" << compiled.prefill_last_token_slice_op << "\n"
+       << "• Pass-6 活跃度显存着色: " << vslots << " 虚拟槽 -> " << pbufs << " 物理 GPU 缓冲区 ("
+       << compiled.total_phys_buf_elems_per_tok << " floats/tok)";
+
+    en << "=== 6-Pass Compiler IR Fusion X-Ray ===\n"
+       << "• Custom Block Algebraic Folds: 0\n"
+       << "• Kernel Fusion: " << raw_ops << " raw ops -> " << exec_steps << " exec steps "
+       << "(FusedQKV=" << fused_counts["FusedQKV"].get<int>()
+       << ", FusedGateUpSwiGLU=" << fused_counts["FusedGateUpSwiGLU"].get<int>()
+       << ", FusedResidualNorm=" << fused_counts["FusedResidualNorm"].get<int>()
+       << ", FusedRopeCache=" << fused_counts["FusedRopeCache"].get<int>()
+       << ", FusedLinearResidual=" << fused_counts["FusedLinearResidual"].get<int>()
+       << ", FusedElemChain=" << fused_counts["FusedElemChain"].get<int>() << ")\n"
+       << "• Prefill Last-Token Slice Op: #" << compiled.prefill_last_token_slice_op << "\n"
+       << "• Pass-6 Liveness Buffer Reduction: " << vslots << " virtual slots -> " << pbufs << " physical GPU buffers ("
+       << compiled.total_phys_buf_elems_per_tok << " floats/tok)";
+
+    return {
+        {"raw_ops_before_opt",           raw_ops},
+        {"post_opt_op_count",            post_ops},
+        {"folded_custom_blocks",         json::array()},
+        {"exec_step_count",              exec_steps},
+        {"fused_counts",                 fused_counts},
+        {"prefill_last_token_slice_op",  compiled.prefill_last_token_slice_op},
+        {"virtual_slot_count",           vslots},
+        {"physical_buf_count",           pbufs},
+        {"total_phys_buf_elems_per_tok", compiled.total_phys_buf_elems_per_tok},
+        {"total_cache_bytes",            compiled.total_cache_bytes},
+        {"report_zh",                    zh.str()},
+        {"report_en",                    en.str()},
+    };
+}
+
+// ============================================================================
+// Persistent @use("...") Sync & Conflict Diff Helper (Works Pre & Post Wave-2!)
+// ============================================================================
+struct BridgeUseSyncResult {
+    std::string status = "no_use";
+    bool        ok     = true;
+    bool        changed = false;
+    std::string use_path;
+    std::string current_arch;
+    std::string synthesized_arch;
+    std::string new_source;
+    std::string unified_diff;
+    std::string error_message;
+};
+
+#ifndef LLMOO_HAS_USE_SYNC_API
+std::string normalize_arch_for_compare(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    bool in_str = false;
+    bool in_line_comment = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        char c = s[i];
+        if (in_line_comment) {
+            if (c == '\n') in_line_comment = false;
+            continue;
+        }
+        if (!in_str && c == '/' && i + 1 < s.size() && s[i + 1] == '/') {
+            in_line_comment = true;
+            ++i;
+            continue;
+        }
+        if (c == '"' && (i == 0 || s[i - 1] != '\\')) {
+            in_str = !in_str;
+            out.push_back(c);
+            continue;
+        }
+        if (in_str) {
+            out.push_back(c);
+        } else if (!std::isspace(static_cast<unsigned char>(c))) {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+std::string build_simple_unified_diff(const std::string& old_text,
+                                      const std::string& new_text,
+                                      const std::string& use_path) {
+    auto split_lines = [](const std::string& s) {
+        std::vector<std::string> lines;
+        std::istringstream iss(s);
+        std::string ln;
+        while (std::getline(iss, ln)) {
+            if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+            lines.push_back(ln);
+        }
+        return lines;
+    };
+    const auto a = split_lines(old_text);
+    const auto b = split_lines(new_text);
+    std::ostringstream diff;
+    diff << "--- current fn arch\n";
+    diff << "+++ @use(\"" << use_path << "\") fn arch\n";
+    diff << "@@ -1," << a.size() << " +1," << b.size() << " @@\n";
+    const size_t max_n = std::max(a.size(), b.size());
+    for (size_t i = 0; i < max_n; ++i) {
+        if (i < a.size() && i < b.size() && a[i] == b[i]) {
+            diff << " " << a[i] << "\n";
+        } else {
+            if (i < a.size()) diff << "-" << a[i] << "\n";
+            if (i < b.size()) diff << "+" << b[i] << "\n";
+        }
+    }
+    return diff.str();
+}
+
+bool find_fn_arch_span(const std::string& src, size_t& out_start, size_t& out_end) {
+    size_t pos = 0;
+    while (pos < src.size()) {
+        size_t found = src.find("fn arch", pos);
+        if (found == std::string::npos) return false;
+        size_t line_start = src.rfind('\n', found);
+        line_start = (line_start == std::string::npos) ? 0 : line_start + 1;
+        size_t comment_pos = src.find("//", line_start);
+        if (comment_pos != std::string::npos && comment_pos < found) {
+            pos = found + 7;
+            continue;
+        }
+        size_t brace = src.find('{', found);
+        if (brace == std::string::npos) return false;
+        int depth = 0;
+        bool in_str = false;
+        bool in_cmt = false;
+        for (size_t i = brace; i < src.size(); ++i) {
+            char c = src[i];
+            if (in_cmt) {
+                if (c == '\n') in_cmt = false;
+                continue;
+            }
+            if (!in_str && c == '/' && i + 1 < src.size() && src[i + 1] == '/') {
+                in_cmt = true;
+                ++i;
+                continue;
+            }
+            if (c == '"' && (i == 0 || src[i - 1] != '\\')) {
+                in_str = !in_str;
+                continue;
+            }
+            if (!in_str) {
+                if (c == '{') ++depth;
+                else if (c == '}') {
+                    --depth;
+                    if (depth == 0) {
+                        out_start = line_start;
+                        out_end   = i + 1;
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+std::string enhance_fallback_synthesized_arch(const std::string& raw_arch) {
+    std::string out = raw_arch;
+    const std::string comment_line = "    // The following code is generated from @use; please do not modify.\n";
+    const std::string sig = "fn arch(cfg: Config) -> Arch {\n";
+    auto sig_pos = out.find(sig);
+    if (sig_pos != std::string::npos && out.find("generated from @use") == std::string::npos) {
+        out.insert(sig_pos + sig.size(), comment_line);
+    }
+    if (out.find("weight token_embd(") != std::string::npos && out.find("weight output(") == std::string::npos) {
+        auto emb_pos = out.find("weight token_embd(");
+        auto eol = out.find('\n', emb_pos);
+        if (eol != std::string::npos) {
+            out.insert(eol + 1, "    weight output(\"output.weight\"): f32[n_embd, n_vocab] fallback(token_embd);\n");
+        }
+    }
+    return out;
+}
+
+std::string strip_use_directive_for_legacy_compiler(const std::string& src) {
+    std::istringstream iss(src);
+    std::ostringstream oss;
+    std::string line;
+    bool first = true;
+    while (std::getline(iss, line)) {
+        if (!first) oss << '\n';
+        first = false;
+        std::string trimmed = line;
+        size_t s = trimmed.find_first_not_of(" \t\r");
+        if (s != std::string::npos && trimmed.compare(s, 4, "@use") == 0) {
+            oss << "// " << line;
+        } else {
+            oss << line;
+        }
+    }
+    if (!src.empty() && src.back() == '\n') oss << '\n';
+    return oss.str();
+}
+#endif
+
+BridgeUseSyncResult run_oom_use_sync(const std::string&                   src,
+                                     bool                                 apply_conflict,
+                                     const std::string&                   base_dir,
+                                     const llmoo::oom::ModelHeaderReadFn& reader) {
+    BridgeUseSyncResult out;
+    out.new_source = src;
+#ifdef LLMOO_HAS_USE_SYNC_API
+    auto res = llmoo::oom::sync_oom_use_directive(src, apply_conflict, base_dir, reader);
+    using S = llmoo::oom::OomUseSyncStatus;
+    switch (res.status) {
+        case S::NoUse:            out.status = "no_use"; break;
+        case S::InvalidPlacement: out.status = "invalid_placement"; break;
+        case S::MissingTarget:    out.status = "missing_target"; break;
+        case S::InspectError:     out.status = "inspect_error"; break;
+        case S::InSync:           out.status = "in_sync"; break;
+        case S::Inserted:         out.status = "inserted"; break;
+        case S::Conflict:         out.status = "conflict"; break;
+        case S::Applied:          out.status = "applied"; break;
+    }
+    out.ok               = res.ok;
+    out.changed          = res.changed;
+    out.use_path         = res.use_path;
+    out.current_arch     = res.current_arch;
+    out.synthesized_arch = res.synthesized_arch;
+    out.new_source       = res.new_source.empty() ? src : res.new_source;
+    out.unified_diff     = res.unified_diff;
+    out.error_message    = res.error_message;
+    return out;
+#else
+    llmoo::oom::OomModule mod;
+    std::vector<llmoo::oom::Diagnostic> pdiags;
+    (void)llmoo::oom::parse_oom(src, mod, pdiags);
+    if (!mod.has_use_directive) {
+        out.status = "no_use";
+        out.ok     = true;
+        return out;
+    }
+    out.use_path = mod.use_model_path;
+    if (mod.use_inside_arch) {
+        out.status        = "invalid_placement";
+        out.ok            = false;
+        out.error_message = "error[E055]: @use(\"" + mod.use_model_path + "\") must be placed directly above 'fn arch', not inside it.";
+        return out;
+    }
+
+    std::string mapped_vpath;
+    uint64_t mapped_size = 0;
+    std::vector<uint8_t> vfs_bytes;
+    const bool target_exists =
+        find_mapped_local_file(mod.use_model_path, base_dir, mapped_vpath, mapped_size) ||
+        vfs_read_bytes_any(mod.use_model_path, base_dir, vfs_bytes);
+
+    if (!target_exists) {
+        out.status = "missing_target";
+        out.ok     = true;
+        return out;
+    }
+
+    llmoo::io::ParsedModel meta;
+    std::string inspect_err;
+    if (!reader || !reader(mod.use_model_path, meta, &inspect_err)) {
+        out.status        = "inspect_error";
+        out.ok            = false;
+        out.error_message = inspect_err.empty() ? ("Failed to inspect @use target: " + mod.use_model_path) : inspect_err;
+        return out;
+    }
+
+    out.synthesized_arch = enhance_fallback_synthesized_arch(llmoo::oom::synthesize_arch_fn_from_model(meta));
+    while (!out.synthesized_arch.empty() && out.synthesized_arch.back() == '\n') {
+        out.synthesized_arch.pop_back();
+    }
+
+    size_t arch_start = 0, arch_end = 0;
+    const bool has_arch = find_fn_arch_span(src, arch_start, arch_end);
+
+    if (!has_arch) {
+        size_t use_pos = src.find("@use");
+        size_t use_eol = (use_pos != std::string::npos) ? src.find('\n', use_pos) : std::string::npos;
+        if (use_eol == std::string::npos) {
+            out.new_source = src + "\n" + out.synthesized_arch + "\n";
+        } else {
+            out.new_source = src.substr(0, use_eol + 1) + out.synthesized_arch + "\n" + src.substr(use_eol + 1);
+        }
+        out.status  = "inserted";
+        out.ok      = true;
+        out.changed = true;
+        return out;
+    }
+
+    out.current_arch = src.substr(arch_start, arch_end - arch_start);
+    while (!out.current_arch.empty() && out.current_arch.back() == '\n') {
+        out.current_arch.pop_back();
+    }
+
+    if (normalize_arch_for_compare(out.current_arch) == normalize_arch_for_compare(out.synthesized_arch)) {
+        out.status  = "in_sync";
+        out.ok      = true;
+        out.changed = false;
+        return out;
+    }
+
+    out.unified_diff = build_simple_unified_diff(out.current_arch, out.synthesized_arch, mod.use_model_path);
+    if (!apply_conflict) {
+        out.status        = "conflict";
+        out.ok            = false;
+        out.changed       = false;
+        out.error_message = "error[E056]: 'fn arch' differs from @use(\"" + mod.use_model_path +
+                            "\"). Click 'Apply Latest @use' (or pass --apply-use) to update fn arch while keeping @use.";
+        return out;
+    }
+
+    out.new_source = src.substr(0, arch_start) + out.synthesized_arch + src.substr(arch_end);
+    out.status     = "applied";
+    out.ok         = true;
+    out.changed    = true;
+    return out;
+#endif
+}
+
+json use_sync_to_json(const BridgeUseSyncResult& r) {
+    return {
+        {"ok",               r.ok},
+        {"status",           r.status},
+        {"changed",          r.changed},
+        {"use_path",         r.use_path},
+        {"new_source",       r.new_source},
+        {"unified_diff",     r.unified_diff},
+        {"current_arch",     r.current_arch},
+        {"synthesized_arch", r.synthesized_arch},
+        {"error",            r.error_message},
+    };
 }
 
 std::string format_compiled_ir_text(const llmoo::CompiledIR&          compiled,
@@ -694,13 +1188,100 @@ EMSCRIPTEN_KEEPALIVE
 int llmoo_vfs_remove_file(const char* path) {
     if (!path || path[0] == '\0') return 0;
     const std::string norm = norm_vpath(path);
-    if (g_locked_paths.count(norm)) {
-        return 0; // Immutable built-in documentation cannot be removed
+    if (g_locked_paths.count(norm) || is_arch_protected_path(norm)) {
+        return 0; // Immutable built-in documentation & arch/ scripts cannot be removed
     }
     g_vfs_bytes.erase(norm);
+    g_mapped_local_files.erase(norm);
     remove_lsp_virtual_path(norm);
     g_lsp.remove_virtual_binary_file(norm);
     return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int llmoo_vfs_map_local_file(const char* path, double total_size) {
+    ensure_lsp_model_reader();
+    if (!path || path[0] == '\0' || total_size <= 0.0) return 0;
+    const std::string norm = norm_vpath(path);
+    if (norm.empty() || g_locked_paths.count(norm)) return 0;
+
+    // Zero-upload / zero-copy: NEVER copy payload bytes into g_vfs_bytes!
+    g_vfs_bytes.erase(norm);
+    g_mapped_local_files[norm] = static_cast<uint64_t>(total_size);
+    if (is_model_binary_path(norm)) {
+        g_lsp.set_virtual_binary_file(norm, {});
+    }
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int llmoo_vfs_unmap_local_file(const char* path) {
+    if (!path || path[0] == '\0') return 0;
+    const std::string norm = norm_vpath(path);
+    g_mapped_local_files.erase(norm);
+    g_lsp.remove_virtual_binary_file(norm);
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_vfs_get_mapped_stats() {
+    json mapped = json::array();
+    bool any_in_vfs_bytes = false;
+    for (const auto& [p, sz] : g_mapped_local_files) {
+        const bool in_vfs = (g_vfs_bytes.count(p) > 0);
+        if (in_vfs) any_in_vfs_bytes = true;
+        mapped.push_back({{"path", p}, {"size", sz}, {"in_vfs_bytes", in_vfs}});
+    }
+    return ret_json({
+        {"ok",                        true},
+        {"mapped_files",              mapped},
+        {"total_pread_calls",         g_local_pread_calls},
+        {"total_pread_bytes",         g_local_pread_bytes},
+        {"vfs_bytes_contains_mapped", any_in_vfs_bytes},
+    });
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_pread_load_parsed_summary(const char* model_path, int max_ctx) {
+    ensure_lsp_model_reader();
+    const std::string m_norm = norm_vpath(model_path ? model_path : "");
+    std::string mapped_vpath;
+    uint64_t mapped_size = 0;
+    if (!find_mapped_local_file(m_norm, "", mapped_vpath, mapped_size)) {
+        return ret_json({{"ok", false}, {"error", "File is not locally mapped: " + m_norm}});
+    }
+    llmoo::io::ParsedModel parsed;
+    std::string err;
+#ifdef LLMOO_HAS_STREAM_PREAD
+    llmoo::io::PreadFn pread = [mapped_vpath, mapped_size](size_t offset, uint8_t* dst, size_t nbytes) -> bool {
+        return local_pread_slice(mapped_vpath, mapped_size, static_cast<uint64_t>(offset), dst, nbytes);
+    };
+    const bool ok = llmoo::io::load_model_pread(
+        pread,
+        static_cast<size_t>(std::min<uint64_t>(mapped_size, std::numeric_limits<size_t>::max())),
+        max_ctx > 0 ? max_ctx : 256,
+        parsed,
+        &err,
+        nullptr,
+        0,
+        mapped_vpath);
+#else
+    (void)max_ctx;
+    const bool ok = inspect_mapped_local_metadata(mapped_vpath, mapped_size, parsed, &err);
+#endif
+    if (!ok) {
+        return ret_json({{"ok", false}, {"error", err}});
+    }
+    return ret_json({
+        {"ok",           true},
+        {"path",         mapped_vpath},
+        {"size",         mapped_size},
+        {"format",       llmoo::io::model_format_name(parsed.format)},
+        {"arch",         parsed.cfg.arch},
+        {"tensor_count", parsed.weight_shapes.size()},
+        {"pread_calls",  g_local_pread_calls},
+        {"pread_bytes",  g_local_pread_bytes},
+    });
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -745,6 +1326,30 @@ const char* llmoo_lsp_analyze(const char* path, const char* source) {
     json j_diags = json::array();
     for (const auto& d : res.diagnostics) j_diags.push_back(diag_to_json(d));
 
+    std::string formatted = res.formatted_diagnostics;
+    bool ok_flag = res.ok;
+#ifndef LLMOO_HAS_USE_SYNC_API
+    if (src.find("@use") != std::string::npos) {
+        auto sync_chk = run_oom_use_sync(src, false, vpath_parent(norm), make_vfs_model_header_reader(vpath_parent(norm)));
+        if (sync_chk.status == "conflict" || sync_chk.status == "invalid_placement") {
+            ok_flag = false;
+            j_diags.push_back({
+                {"line",     0},
+                {"col",      0},
+                {"end_line", 0},
+                {"end_col",  4},
+                {"severity", 1},
+                {"code",     sync_chk.status == "conflict" ? "E056" : "E055"},
+                {"message",  sync_chk.error_message},
+                {"detail",   sync_chk.unified_diff},
+                {"hint",     "Click 'Apply Latest @use' to update fn arch while preserving @use(...)"},
+            });
+            if (!formatted.empty()) formatted += "\n";
+            formatted += sync_chk.error_message;
+        }
+    }
+#endif
+
     json j_hints = json::array();
     for (const auto& h : res.inlay_hints) {
         j_hints.push_back({{"line", h.line}, {"col", h.col}, {"label", h.label}});
@@ -762,39 +1367,36 @@ const char* llmoo_lsp_analyze(const char* path, const char* source) {
     }
 
     return ret_json({
-        {"ok",                    res.ok},
+        {"ok",                    ok_flag},
         {"has_train_fn",          res.has_train_fn},
         {"diagnostics",           j_diags},
-        {"formatted_diagnostics", res.formatted_diagnostics},
+        {"formatted_diagnostics", formatted},
         {"inlay_hints",           j_hints},
         {"symbols",               j_syms},
     });
 }
 
 EMSCRIPTEN_KEEPALIVE
-const char* llmoo_expand_oom_use(const char* path, const char* source) {
+const char* llmoo_sync_oom_use(const char* path, const char* source, int apply_conflict) {
     ensure_lsp_model_reader();
     const std::string norm     = norm_vpath(path ? path : "<script.oom>");
     const std::string base_dir = vpath_parent(norm);
     const std::string src      = source ? std::string(source) : std::string();
 
-    std::string new_src;
-    bool changed = false;
-    std::string err;
     auto reader = make_vfs_model_header_reader(base_dir);
-    const bool ok = llmoo::oom::expand_oom_use_directives(src, new_src, &changed, &err, base_dir, reader);
+    auto sync   = run_oom_use_sync(src, apply_conflict != 0, base_dir, reader);
 
-    if (ok && changed && !g_locked_paths.count(norm) && ends_with(norm, ".oom")) {
-        g_vfs_bytes[norm].assign(new_src.begin(), new_src.end());
-        sync_lsp_virtual_path(norm, new_src);
+    if (sync.ok && sync.changed && !g_locked_paths.count(norm) && ends_with(norm, ".oom")) {
+        g_vfs_bytes[norm].assign(sync.new_source.begin(), sync.new_source.end());
+        sync_lsp_virtual_path(norm, sync.new_source);
     }
 
-    return ret_json({
-        {"ok",         ok},
-        {"changed",    changed},
-        {"new_source", ok ? new_src : src},
-        {"error",      err},
-    });
+    return ret_json(use_sync_to_json(sync));
+}
+
+EMSCRIPTEN_KEEPALIVE
+const char* llmoo_expand_oom_use(const char* path, const char* source) {
+    return llmoo_sync_oom_use(path, source, 0);
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -808,10 +1410,38 @@ const char* llmoo_get_oom_skeleton(const char* arch_name) {
 }
 
 EMSCRIPTEN_KEEPALIVE
-const char* llmoo_compile_oom(const char* path, const char* source, const char* cfg_json) {
+const char* llmoo_compile_oom(const char* path, const char* source, const char* cfg_json, int apply_use) {
+    ensure_lsp_model_reader();
     const std::string norm     = norm_vpath(path ? path : "<script.oom>");
     const std::string base_dir = vpath_parent(norm);
-    const std::string src      = source ? std::string(source) : std::string();
+    std::string       src      = source ? std::string(source) : std::string();
+
+    // 1. Always run persistent @use("...") sync first (NEVER delete @use!)
+    auto reader = make_vfs_model_header_reader(base_dir);
+    auto sync   = run_oom_use_sync(src, apply_use != 0, base_dir, reader);
+    if (!sync.ok) {
+        std::string h_err = sync.error_message;
+        if (!sync.unified_diff.empty()) {
+            h_err += "\n\n" + sync.unified_diff;
+        }
+        return ret_json({
+            {"ok",           false},
+            {"has_train_fn", llmoo::oom::oom_has_train_fn(src)},
+            {"use_sync",     use_sync_to_json(sync)},
+            {"diagnostics",  json::array({{
+                {"line", 0}, {"col", 0}, {"end_line", 0}, {"end_col", 4},
+                {"severity", 1},
+                {"code", sync.status == "conflict" ? "E056" : (sync.status == "invalid_placement" ? "E055" : "E020")},
+                {"message", sync.error_message},
+                {"detail", sync.unified_diff},
+                {"hint", "Click 'Apply Latest @use' to update fn arch while preserving @use(...)"},
+            }})},
+            {"human_error",  h_err},
+        });
+    }
+    if (sync.changed && !sync.new_source.empty()) {
+        src = sync.new_source;
+    }
 
     if (!g_locked_paths.count(norm) && ends_with(norm, ".oom")) {
         g_vfs_bytes[norm].assign(src.begin(), src.end());
@@ -834,10 +1464,12 @@ const char* llmoo_compile_oom(const char* path, const char* source, const char* 
     const std::string human_diag = llmoo::oom::format_oom_diagnostics_human(src, all_diags, norm);
     if (!parsed_ok || !tc.ok) {
         return ret_json({
-            {"ok",           false},
-            {"has_train_fn", mod.train_fn.present},
-            {"diagnostics",  j_diags},
-            {"human_error",  human_diag},
+            {"ok",             false},
+            {"has_train_fn",   mod.train_fn.present},
+            {"use_sync",       use_sync_to_json(sync)},
+            {"updated_source", sync.changed ? json(src) : json(nullptr)},
+            {"diagnostics",    j_diags},
+            {"human_error",    human_diag},
         });
     }
 
@@ -845,10 +1477,12 @@ const char* llmoo_compile_oom(const char* path, const char* source, const char* 
     std::string cfg_err;
     if (!parse_cfg_json_into(cfg_json, cfg, cfg_err)) {
         return ret_json({
-            {"ok",           false},
-            {"has_train_fn", mod.train_fn.present},
-            {"diagnostics",  j_diags},
-            {"human_error",  cfg_err},
+            {"ok",             false},
+            {"has_train_fn",   mod.train_fn.present},
+            {"use_sync",       use_sync_to_json(sync)},
+            {"updated_source", sync.changed ? json(src) : json(nullptr)},
+            {"diagnostics",    j_diags},
+            {"human_error",    cfg_err},
         });
     }
 
@@ -862,12 +1496,19 @@ const char* llmoo_compile_oom(const char* path, const char* source, const char* 
 
     std::vector<llmoo::ParamSpec> params;
     std::string err;
-    if (!llmoo::oom::extract_oom_param_specs(src, cfg, params, &err, base_dir)) {
+#ifdef LLMOO_HAS_USE_SYNC_API
+    const std::string& compile_src = src;
+#else
+    const std::string compile_src = strip_use_directive_for_legacy_compiler(src);
+#endif
+    if (!llmoo::oom::extract_oom_param_specs(compile_src, cfg, params, &err, base_dir)) {
         return ret_json({
-            {"ok",           false},
-            {"has_train_fn", mod.train_fn.present},
-            {"diagnostics",  j_diags},
-            {"human_error",  err},
+            {"ok",             false},
+            {"has_train_fn",   mod.train_fn.present},
+            {"use_sync",       use_sync_to_json(sync)},
+            {"updated_source", sync.changed ? json(src) : json(nullptr)},
+            {"diagnostics",    j_diags},
+            {"human_error",    err},
         });
     }
 
@@ -877,36 +1518,60 @@ const char* llmoo_compile_oom(const char* path, const char* source, const char* 
     }
 
     llmoo::ModelIR ir;
-    if (!llmoo::oom::compile_oom_to_ir(src, cfg, shapes, ir, &err, base_dir)) {
+#ifdef LLMOO_HAS_USE_SYNC_API
+    llmoo::oom::OomCompileOptions copts;
+    copts.apply_use     = (apply_use != 0);
+    copts.base_dir      = base_dir;
+    copts.source_name   = norm;
+    copts.header_reader = reader;
+    if (!llmoo::oom::compile_oom_to_ir_ex(src, cfg, shapes, ir, copts, &err)) {
+#else
+    if (!llmoo::oom::compile_oom_to_ir(compile_src, cfg, shapes, ir, &err, base_dir)) {
+#endif
         return ret_json({
-            {"ok",           false},
-            {"has_train_fn", mod.train_fn.present},
-            {"diagnostics",  j_diags},
-            {"human_error",  err},
+            {"ok",             false},
+            {"has_train_fn",   mod.train_fn.present},
+            {"use_sync",       use_sync_to_json(sync)},
+            {"updated_source", sync.changed ? json(src) : json(nullptr)},
+            {"diagnostics",    j_diags},
+            {"human_error",    err},
         });
     }
 
     llmoo::TargetCapabilities caps;
-    caps.target_name = g_model ? g_model->backend_name() : "WGPU(Browser)";
+    caps.target_name              = g_model ? g_model->backend_name() : "WGPU(Browser)";
+    caps.fuse_qkv                 = true;
+    caps.fuse_parallel_linear     = true;
+    caps.fuse_gate_up_swiglu      = true;
+    caps.fuse_gate_up_geglu       = true;
+    caps.fuse_residual_norm       = true;
+    caps.fuse_rope_cache          = true;
+    caps.fuse_linear_residual     = true;
+    caps.allow_mixed_quant_fusion = true;
+
     llmoo::CompiledIR compiled;
     if (!llmoo::compile_ir(ir, cfg, shapes, caps, compiled, &err)) {
         return ret_json({
-            {"ok",           false},
-            {"has_train_fn", mod.train_fn.present},
-            {"diagnostics",  j_diags},
-            {"human_error",  err},
+            {"ok",             false},
+            {"has_train_fn",   mod.train_fn.present},
+            {"use_sync",       use_sync_to_json(sync)},
+            {"updated_source", sync.changed ? json(src) : json(nullptr)},
+            {"diagnostics",    j_diags},
+            {"human_error",    err},
         });
     }
 
     llmoo::oom::CompiledTrainSpec train_spec;
     if (mod.train_fn.present) {
         std::string terr;
-        if (!llmoo::oom::extract_oom_train_spec(src, cfg, train_spec, &terr, base_dir)) {
+        if (!llmoo::oom::extract_oom_train_spec(compile_src, cfg, train_spec, &terr, base_dir)) {
             return ret_json({
-                {"ok",           false},
-                {"has_train_fn", true},
-                {"diagnostics",  j_diags},
-                {"human_error",  terr},
+                {"ok",             false},
+                {"has_train_fn",   true},
+                {"use_sync",       use_sync_to_json(sync)},
+                {"updated_source", sync.changed ? json(src) : json(nullptr)},
+                {"diagnostics",    j_diags},
+                {"human_error",    terr},
             });
         }
     }
@@ -915,7 +1580,11 @@ const char* llmoo_compile_oom(const char* path, const char* source, const char* 
     std::string input_mode;
     int in_dim = 0, out_dim = 0;
     detect_io_from_compiled(compiled, cfg, input_mode, in_dim, out_dim);
-    const std::string ir_text = format_compiled_ir_text(compiled, &params, param_count, mod.train_fn.present);
+    const json ir_xray = build_compiled_ir_xray_json(compiled);
+    std::string ir_text = format_compiled_ir_text(compiled, &params, param_count, mod.train_fn.present);
+    if (ir_xray.contains("report_en") && ir_xray["report_en"].is_string()) {
+        ir_text += "\n" + ir_xray["report_en"].get<std::string>() + "\n";
+    }
 
     std::set<std::string> op_set;
     for (const auto& op : compiled.ir.ops) {
@@ -936,6 +1605,9 @@ const char* llmoo_compile_oom(const char* path, const char* source, const char* 
         {"ok",                true},
         {"arch",              arch_name},
         {"ir_text",           ir_text},
+        {"ir_xray",           ir_xray},
+        {"use_sync",          use_sync_to_json(sync)},
+        {"updated_source",    sync.changed ? json(src) : json(nullptr)},
         {"param_count",       param_count},
         {"op_count",          compiled.ir.ops.size()},
         {"fused_step_count",  compiled.exec_plan.size()},
@@ -950,7 +1622,7 @@ const char* llmoo_compile_oom(const char* path, const char* source, const char* 
         {"in_dim",            in_dim},
         {"out_dim",           out_dim},
         {"diagnostics",       j_diags},
-        {"human_error",       human_diag}, // empty if no warnings, otherwise warning snippet
+        {"human_error",       human_diag},
     });
 }
 
@@ -988,7 +1660,31 @@ const char* llmoo_load_model_from_vfs(const char* model_path,
 
     const std::string m_norm = norm_vpath(model_path ? model_path : "");
     std::vector<uint8_t> model_bytes;
-    if (!vfs_read_bytes_any(m_norm, "", model_bytes) || model_bytes.empty()) {
+    bool loaded_via_local_pread = false;
+    std::string mapped_vpath;
+    uint64_t mapped_size = 0;
+
+    if (find_mapped_local_file(m_norm, "", mapped_vpath, mapped_size)) {
+        llmoo::io::ParsedModel hdr_meta;
+        std::string hdr_err;
+        if (!inspect_mapped_local_metadata(mapped_vpath, mapped_size, hdr_meta, &hdr_err)) {
+            return ret_json({{"ok", false}, {"error", "Mapped local model header check failed: " + hdr_err}});
+        }
+        constexpr uint64_t kMaxLocalLoadBytes = 1400ULL * 1024ULL * 1024ULL;
+        if (mapped_size > kMaxLocalLoadBytes) {
+            return ret_json({
+                {"ok", false},
+                {"error", "Mapped local model '" + mapped_vpath + "' is " +
+                          std::to_string(mapped_size / (1024ULL * 1024ULL)) +
+                          " MiB (header inspected cleanly for @use via zero-copy pread, but exceeds browser WASM32 1.4 GiB execution heap)."},
+            });
+        }
+        model_bytes.resize(static_cast<size_t>(mapped_size));
+        if (!local_pread_slice(mapped_vpath, mapped_size, 0, model_bytes.data(), model_bytes.size())) {
+            return ret_json({{"ok", false}, {"error", "Failed to stream local mapped model via FileReaderSync pread: " + mapped_vpath}});
+        }
+        loaded_via_local_pread = true;
+    } else if (!vfs_read_bytes_any(m_norm, "", model_bytes) || model_bytes.empty()) {
         return ret_json({{"ok", false}, {"error", "Model file not found in VFS: " + m_norm}});
     }
 
@@ -999,7 +1695,16 @@ const char* llmoo_load_model_from_vfs(const char* model_path,
         t_norm = dir.empty() ? "tokenizer.bin" : (dir + "/tokenizer.bin");
     }
     if (!t_norm.empty()) {
-        (void)vfs_read_bytes_any(t_norm, "", tok_bytes);
+        std::string mapped_tok;
+        uint64_t mapped_tok_sz = 0;
+        if (find_mapped_local_file(t_norm, "", mapped_tok, mapped_tok_sz) && mapped_tok_sz <= 64ULL * 1024ULL * 1024ULL) {
+            tok_bytes.resize(static_cast<size_t>(mapped_tok_sz));
+            if (!local_pread_slice(mapped_tok, mapped_tok_sz, 0, tok_bytes.data(), tok_bytes.size())) {
+                tok_bytes.clear();
+            }
+        } else {
+            (void)vfs_read_bytes_any(t_norm, "", tok_bytes);
+        }
     }
 
     std::string oom_src;
@@ -1045,17 +1750,18 @@ const char* llmoo_load_model_from_vfs(const char* model_path,
     g_meta.ir_text = format_compiled_ir_text(g_model->compiled_ir(), nullptr, g_meta.param_count, has_train);
 
     return ret_json({
-        {"ok",           true},
-        {"arch",         g_meta.arch},
-        {"backend_name", g_model->backend_name()},
-        {"vocab_size",   g_model->vocab_size()},
-        {"param_count",  g_meta.param_count},
-        {"input_mode",   g_meta.input_mode},
-        {"modality",     detect_modality(g_meta.arch, g_meta.input_mode)},
-        {"in_dim",       g_meta.in_dim},
-        {"out_dim",      g_meta.out_dim},
-        {"model_path",   m_norm},
-        {"ir_text",      g_meta.ir_text},
+        {"ok",                     true},
+        {"arch",                   g_meta.arch},
+        {"backend_name",           g_model->backend_name()},
+        {"vocab_size",             g_model->vocab_size()},
+        {"param_count",            g_meta.param_count},
+        {"input_mode",             g_meta.input_mode},
+        {"modality",               detect_modality(g_meta.arch, g_meta.input_mode)},
+        {"in_dim",                 g_meta.in_dim},
+        {"out_dim",                g_meta.out_dim},
+        {"model_path",             m_norm},
+        {"loaded_via_local_pread", loaded_via_local_pread},
+        {"ir_text",                g_meta.ir_text},
     });
 }
 

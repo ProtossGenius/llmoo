@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>llmoo WebGPU Studio — Pure-Frontend .oom IDE, 10-Level ML Academy &amp; Multimodal GPU Trainer</title>
+  <title>llmoo WebGPU Studio — Pure-Frontend .oom IDE, 11-Level ML Academy &amp; Multimodal GPU Trainer</title>
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
@@ -21,6 +21,14 @@
         </div>
         <span id="activity-pct" class="activity-pct">4%</span>
       </div>
+      <button
+        id="btn-lang-toggle"
+        class="lang-toggle-btn"
+        type="button"
+        title="切换界面与课程语言 (中文 / English)"
+      >
+        <span>🌐 EN / 中文</span>
+      </button>
       <a
         id="link-github-repo"
         class="github-link-btn"
@@ -63,6 +71,7 @@
             </select>
             <span id="lsp-status-badge" class="badge badge-warn" title="WASM oom-lsp 实时类型检查状态">LSP 启动中</span>
             <span id="train-fn-badge" class="badge badge-train" title="检测脚本是否包含 fn train">fn train ✓</span>
+            <button id="btn-arch-restore" class="ghost-btn arch-restore-btn hidden" title="将当前 arch/*.oom 恢复为内置原始版本">↺ 恢复原样</button>
             <button id="btn-format-oom" class="ghost-btn" title="使用 WASM oom-lsp 格式化代码">格式化</button>
           </div>
         </header>
@@ -119,6 +128,22 @@
 
           <!-- Main Editor (CodeMirror 6) / Markdown / Binary Viewer + Diagnostics Panel -->
           <div id="editor-stage" class="editor-stage">
+            <!-- Model Hub & Zero-Upload Local Mapping Bar (shown for arch/*.oom & Challenge Levels 7-11) -->
+            <div id="arch-hub-bar" class="arch-hub-bar hidden" aria-label="模型下载与免上传本地映射">
+              <div class="arch-hub-left">
+                <span id="arch-hub-tag" class="arch-hub-tag">ARCH</span>
+                <span id="arch-hub-format" class="arch-hub-format">.gguf</span>
+                <div id="arch-hub-links" class="arch-hub-links"></div>
+              </div>
+              <div class="arch-hub-right">
+                <button id="btn-map-local-file" class="hub-map-btn" type="button" title="零上传直接流式映射本地模型权重文件 (FileReaderSync pread)">🔗 映射本地模型 (免上传)</button>
+                <button id="btn-map-local-dir" class="hub-map-btn hub-map-btn-dir" type="button" title="零上传映射整个本地模型目录 (支持分片 safetensors / tokenizer.json)">📁 映射本地目录</button>
+                <button id="btn-reconnect-local-handles" class="hub-map-btn hub-reconnect-btn hidden" type="button" title="一键恢复上次持久化的本地文件/目录句柄权限">🔄 重连本地句柄</button>
+                <input id="local-map-file-input" type="file" multiple class="hidden" />
+                <input id="local-map-dir-input" type="file" webkitdirectory multiple class="hidden" />
+              </div>
+            </div>
+
             <!-- CodeMirror 6 Mount Container -->
             <div id="code-editor-wrap" class="code-editor-wrap">
               <div id="cm6-editor-host" class="cm6-editor-host" aria-label=".oom CodeMirror 6 编辑器"></div>
@@ -244,6 +269,18 @@
             <div class="progress-track">
               <div id="train-progress-fill" class="progress-fill" style="width: 0%"></div>
             </div>
+          </div>
+
+          <!-- Persistent @use("...") E056 Conflict Diff & 1-Click Apply Banner -->
+          <div id="use-conflict-banner" class="use-conflict-banner hidden" role="alert">
+            <div class="use-conflict-head">
+              <span id="use-conflict-title" class="use-conflict-title">⚠️ @use 与当前 fn arch 存在冲突 (E056)</span>
+              <div class="use-conflict-actions">
+                <button id="btn-apply-use-conflict" class="btn btn-conflict-apply" type="button">⚡ 忽略冲突并应用最新 @use</button>
+                <button id="btn-dismiss-use-conflict" class="ghost-btn" type="button" title="关闭提示">✕</button>
+              </div>
+            </div>
+            <pre id="use-conflict-diff" class="use-conflict-diff"></pre>
           </div>
 
           <div class="output-viewport">
@@ -479,6 +516,28 @@
       <div class="modal-actions">
         <button id="new-folder-cancel-btn" class="btn btn-secondary">取消</button>
         <button id="new-folder-create-btn" class="btn btn-primary">创建文件夹</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Formula Click-to-Zoom Lightbox Modal -->
+  <div id="formula-zoom-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="formula-zoom-title">
+    <div class="modal-dialog formula-zoom-dialog">
+      <div class="formula-zoom-header">
+        <div class="formula-zoom-title-wrap">
+          <span class="formula-zoom-icon">∑</span>
+          <h3 id="formula-zoom-title">公式放大视图</h3>
+        </div>
+        <button id="formula-zoom-close-btn" class="ghost-btn formula-zoom-close" type="button" aria-label="Close">✕</button>
+      </div>
+      <div id="formula-zoom-math" class="formula-zoom-math"></div>
+      <div class="formula-zoom-source-wrap">
+        <div id="formula-zoom-latex-label" class="formula-zoom-latex-label">LaTeX 源码</div>
+        <pre id="formula-zoom-latex" class="formula-zoom-latex"></pre>
+      </div>
+      <div class="modal-actions">
+        <button id="btn-copy-formula-latex" class="btn btn-accent-soft" type="button">📋 复制 LaTeX</button>
+        <button id="btn-close-formula-modal" class="btn btn-secondary" type="button">关闭</button>
       </div>
     </div>
   </div>

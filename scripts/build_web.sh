@@ -136,8 +136,13 @@ EXPORTED_FUNCS=(
     "_llmoo_init_webgpu"
     "_llmoo_vfs_set_file"
     "_llmoo_vfs_remove_file"
+    "_llmoo_vfs_map_local_file"
+    "_llmoo_vfs_unmap_local_file"
+    "_llmoo_vfs_get_mapped_stats"
+    "_llmoo_pread_load_parsed_summary"
     "_llmoo_lsp_handle"
     "_llmoo_lsp_analyze"
+    "_llmoo_sync_oom_use"
     "_llmoo_expand_oom_use"
     "_llmoo_get_oom_skeleton"
     "_llmoo_compile_oom"
@@ -200,11 +205,13 @@ cp -f "${ROOT_DIR}/web/levels/curriculum.min.js"  "${DIST_DIR}/levels/curriculum
 cp -f "${ROOT_DIR}/README.md"    "${DIST_DIR}/assets/docs/README.md"
 cp -f "${ROOT_DIR}/OOM-AGENT.md" "${DIST_DIR}/assets/docs/OOM-AGENT.md"
 
-# Built-in editable .oom architecture scripts (single unified arch/blocks/swiglu_ffn.oom!)
-for oom_f in mnist_mlp.oom llama2c.oom qwen3.oom whisper.oom codec_tts.oom image_gen.oom; do
-    cp -f "${ROOT_DIR}/arch/${oom_f}" "${DIST_DIR}/assets/arch/${oom_f}"
-done
-cp -f "${ROOT_DIR}/arch/blocks/swiglu_ffn.oom" "${DIST_DIR}/assets/arch/blocks/swiglu_ffn.oom"
+# Built-in editable (indeletable) .oom architecture scripts — dynamically discover ALL arch/*.oom & arch/blocks/*.oom!
+while IFS= read -r abs_oom; do
+    rel_oom="${abs_oom#"${ROOT_DIR}/arch/"}"
+    dst_oom="${DIST_DIR}/assets/arch/${rel_oom}"
+    mkdir -p "$(dirname "${dst_oom}")"
+    cp -f "${abs_oom}" "${dst_oom}"
+done < <(find "${ROOT_DIR}/arch" -name '*.oom' -type f | sort)
 
 # 10-Level curriculum datasets, audio & multimodal model checkpoints
 cp -rf "${ROOT_DIR}/web/assets/levels/"* "${DIST_DIR}/assets/levels/"
@@ -229,15 +236,25 @@ out_path = sys.argv[2]
 entries_spec = [
     ("README.md", "README.md", "doc", True),
     ("OOM-AGENT.md", "OOM-AGENT.md", "doc", True),
-    ("arch/mnist_mlp.oom", "arch/mnist_mlp.oom", "oom", False),
-    ("arch/llama2c.oom", "arch/llama2c.oom", "oom", False),
-    ("arch/qwen3.oom", "arch/qwen3.oom", "oom", False),
-    ("arch/whisper.oom", "arch/whisper.oom", "oom", False),
-    ("arch/codec_tts.oom", "arch/codec_tts.oom", "oom", False),
-    ("arch/image_gen.oom", "arch/image_gen.oom", "oom", False),
-    ("arch/blocks/swiglu_ffn.oom", "arch/blocks/swiglu_ffn.oom", "oom", False),
-    ("data/llama2c/tinystories_sample.txt", "web/assets/llama2c/tinystories_sample.txt", "text", False),
 ]
+
+# Dynamically include ALL arch/*.oom and ALL arch/blocks/*.oom!
+arch_root = os.path.join(root_dir, "arch")
+arch_ooms = []
+for dirpath, dirnames, filenames in os.walk(arch_root):
+    dirnames.sort()
+    for fn in sorted(filenames):
+        if not fn.endswith(".oom"):
+            continue
+        full = os.path.join(dirpath, fn)
+        rel = os.path.relpath(full, root_dir).replace("\\", "/")
+        arch_ooms.append(rel)
+
+arch_ooms.sort(key=lambda p: (0 if p.count("/") == 1 else 1, p))
+for rel in arch_ooms:
+    entries_spec.append((rel, rel, "oom", False))
+
+entries_spec.append(("data/llama2c/tinystories_sample.txt", "web/assets/llama2c/tinystories_sample.txt", "text", False))
 
 items = []
 for vpath, rel_src, kind, locked in entries_spec:
