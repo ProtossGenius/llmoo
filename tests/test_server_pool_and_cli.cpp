@@ -306,7 +306,7 @@ TEST(ServerPoolAndCliTest, UnifiedCliOomWithHashCommentsPositionalAndPipedStdin)
 
     // Create a temp .oom script with #!/usr/bin/env llmoo, # comments, and @use pointing to stories260K.bin
     namespace fs = std::filesystem;
-    const fs::path tmp_dir = fs::temp_directory_path() / "llmoo_cli_test";
+    const fs::path tmp_dir = fs::temp_directory_path() / ("llmoo_cli_test_" + std::to_string(getpid()));
     fs::create_directories(tmp_dir);
     const fs::path script_path = tmp_dir / "tiny_story.oom";
     {
@@ -385,7 +385,7 @@ TEST(ServerPoolAndCliTest, InstallerSandboxLifecycleAndModelPreservation) {
     const std::string installer = source_path("scripts/llmoo-installer.sh");
     ASSERT_TRUE(std::filesystem::exists(installer));
 
-    const fs::path sandbox = fs::temp_directory_path() / "llmoo_inst_test";
+    const fs::path sandbox = fs::temp_directory_path() / ("llmoo_inst_test_" + std::to_string(getpid()));
     std::error_code ec;
     fs::remove_all(sandbox, ec);
     fs::create_directories(sandbox);
@@ -443,18 +443,21 @@ TEST(ServerPoolAndCliTest, InstallerSandboxLifecycleAndModelPreservation) {
     }
     ASSERT_TRUE(fs::exists(dummy_gguf));
 
-    // 4. Re-run installer detecting previous install & clean-installing to a NEW directory!
+    // 4. Self-invoked `<prefix1>/bin/llmoo-installer --action reinstall` to a NEW directory!
+    //    Verifies: (a) self-invoked reinstall survives deleting prefix1/bin/llmoo-installer and still
+    //    installs prefix2/bin/llmoo-installer, and (b) dummy test.gguf is 100% preserved!
     const fs::path prefix2 = sandbox / "install_v2";
     const fs::path arch2   = sandbox / "custom_arch_v2";
     {
         int rc = -1;
-        std::string cmd = env_prefix + "bash \"" + installer + "\" -y --action reinstall --source-dir \"" +
-                          source_path(".") + "\" --prefix \"" + prefix2.string() + "\" --arch-dir \"" +
+        std::string cmd = env_prefix + "\"" + (prefix1 / "bin" / "llmoo-installer").string() +
+                          "\" -y --action reinstall --source-dir \"" + source_path(".") +
+                          "\" --prefix \"" + prefix2.string() + "\" --arch-dir \"" +
                           arch2.string() + "\" --models-dir \"" + models1.string() + "\" --shell-rc \"" +
                           (sandbox / ".zshrc").string() + "\"";
         std::string out = run_shell_capture(cmd, rc);
         ASSERT_EQ(rc, 0) << out;
-        // Old managed files cleaned, new dir installed
+        // Old managed files cleaned, new dir installed (including llmoo-installer itself!)
         EXPECT_FALSE(fs::exists(prefix1 / "bin" / "llmoo-installer"));
         EXPECT_FALSE(fs::exists(prefix1 / "env.sh"));
         EXPECT_TRUE(fs::exists(prefix2 / "bin" / "llmoo-installer"));
@@ -465,6 +468,59 @@ TEST(ServerPoolAndCliTest, InstallerSandboxLifecycleAndModelPreservation) {
         std::string content;
         std::getline(ifs, content);
         EXPECT_EQ(content, "PRECIOUS_DUMMY_GGUF_WEIGHTS_DO_NOT_DELETE");
+    }
+
+    // 4b. Isolated --shell-rc <custom_rc_outside_HOME> reinstall & uninstall MUST NOT strip $HOME/.zshrc!
+    {
+        const fs::path iso_dir = fs::temp_directory_path() / ("llmoo_inst_iso_rc_" + std::to_string(getpid()));
+        fs::remove_all(iso_dir, ec);
+        fs::create_directories(iso_dir);
+        const fs::path iso_rc   = iso_dir / "custom_zshrc";
+        const fs::path iso_p1   = iso_dir / "p1";
+        const fs::path iso_p2   = iso_dir / "p2";
+        const std::string iso_env = "HOME=\"" + sandbox.string() + "\" XDG_CONFIG_HOME=\"" +
+                                    (iso_dir / ".config").string() + "\" SHELL=/bin/zsh ";
+
+        // Confirm $HOME/.zshrc currently has the real llmoo block from step 4
+        {
+            std::ifstream zfs(sandbox / ".zshrc");
+            std::ostringstream zss;
+            zss << zfs.rdbuf();
+            ASSERT_NE(zss.str().find(">>> llmoo initialize >>>"), std::string::npos);
+        }
+
+        // Install into iso_p1 with isolated --shell-rc outside $HOME
+        int rc = -1;
+        std::string out = run_shell_capture(
+            iso_env + "bash \"" + installer + "\" -y --source-dir \"" + source_path(".") +
+            "\" --prefix \"" + iso_p1.string() + "\" --shell-rc \"" + iso_rc.string() + "\"", rc);
+        ASSERT_EQ(rc, 0) << out;
+        ASSERT_TRUE(fs::exists(iso_p1 / "bin" / "llmoo-installer"));
+
+        // Self-invoked reinstall iso_p1 -> iso_p2 with isolated --shell-rc
+        out = run_shell_capture(
+            iso_env + "\"" + (iso_p1 / "bin" / "llmoo-installer").string() +
+            "\" -y --action reinstall --source-dir \"" + source_path(".") +
+            "\" --prefix \"" + iso_p2.string() + "\" --shell-rc \"" + iso_rc.string() + "\"", rc);
+        ASSERT_EQ(rc, 0) << out;
+        EXPECT_FALSE(fs::exists(iso_p1 / "bin" / "llmoo-installer"));
+        EXPECT_TRUE(fs::exists(iso_p2 / "bin" / "llmoo-installer"));
+
+        // Uninstall iso_p2 (even WITHOUT passing --shell-rc explicitly!)
+        out = run_shell_capture(
+            iso_env + "\"" + (iso_p2 / "bin" / "llmoo-installer").string() + "\" --uninstall -y", rc);
+        ASSERT_EQ(rc, 0) << out;
+        EXPECT_FALSE(fs::exists(iso_p2 / "bin" / "llmoo-installer"));
+
+        // CRITICAL: $HOME/.zshrc MUST STILL keep its `# >>> llmoo initialize >>>` block intact!
+        {
+            std::ifstream zfs(sandbox / ".zshrc");
+            std::ostringstream zss;
+            zss << zfs.rdbuf();
+            EXPECT_NE(zss.str().find(">>> llmoo initialize >>>"), std::string::npos)
+                << "Isolated --shell-rc lifecycle wrongly stripped $HOME/.zshrc!";
+        }
+        fs::remove_all(iso_dir, ec);
     }
 
     // 5. Run --uninstall -> removes binaries/env/rc block while STILL preserving test.gguf!

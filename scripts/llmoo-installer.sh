@@ -13,6 +13,26 @@ set -euo pipefail
 INSTALLER_VERSION="0.1.0"
 DEFAULT_REPO="ProtossGenius/llmoo"
 
+TMP_CLEANUP_PATHS=()
+cleanup_temp_paths() {
+  local p
+  for p in "${TMP_CLEANUP_PATHS[@]:-}"; do
+    [ -n "${p}" ] && rm -rf "${p}" 2>/dev/null || true
+  done
+}
+trap cleanup_temp_paths EXIT
+
+# Snapshot our own script path at startup so self-invoked `llmoo-installer --action reinstall`
+# can safely clean the old `<bin_dir>/llmoo-installer` and still install itself into the new dir.
+SELF_SNAPSHOT_FILE=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+  SELF_SNAPSHOT_FILE="$(mktemp "${TMPDIR:-/tmp}/llmoo-installer-self.XXXXXX" 2>/dev/null || true)"
+  if [ -n "${SELF_SNAPSHOT_FILE}" ]; then
+    cp -f "${BASH_SOURCE[0]}" "${SELF_SNAPSHOT_FILE}" 2>/dev/null || SELF_SNAPSHOT_FILE=""
+    [ -n "${SELF_SNAPSHOT_FILE}" ] && TMP_CLEANUP_PATHS+=("${SELF_SNAPSHOT_FILE}")
+  fi
+fi
+
 # --- OS Guard (macOS & Linux only) ---
 OS_RAW="$(uname -s 2>/dev/null || echo unknown)"
 case "${OS_RAW}" in
@@ -462,11 +482,26 @@ clean_managed_install() {
   if [ -n "${old_rc}" ] && [ "${old_rc}" != "none" ]; then
     remove_rc_block "${old_rc}"
   fi
-  # Also clean default shell rc in case user switched shells
-  local def_rc
-  def_rc="$(detect_default_shell_rc)"
-  if [ "${def_rc}" != "${old_rc}" ]; then
-    remove_rc_block "${def_rc}"
+  # Only also clean default shell rc when user did NOT isolate --shell-rc (custom path or 'none')
+  # and the previous RC lived under $HOME (e.g. user switched shells between ~/.bashrc and ~/.zshrc).
+  local rc_isolated=0
+  if [ -n "${OPT_SHELL_RC}" ] && [ "${OPT_SHELL_RC}" != "auto" ]; then
+    rc_isolated=1
+  fi
+  if [ -z "${old_rc}" ] || [ "${old_rc}" = "none" ]; then
+    rc_isolated=1
+  else
+    case "${old_rc}" in
+      "${HOME}/"*) ;;
+      *) rc_isolated=1 ;;
+    esac
+  fi
+  if [ "${rc_isolated}" -eq 0 ]; then
+    local def_rc
+    def_rc="$(detect_default_shell_rc)"
+    if [ -n "${def_rc}" ] && [ "${def_rc}" != "${old_rc}" ]; then
+      remove_rc_block "${def_rc}"
+    fi
   fi
 
   if [ -n "${old_models}" ] && [ -d "${old_models}" ]; then
@@ -530,6 +565,18 @@ install_from_extracted_dir() {
     fi
   fi
 
+  # Also keep track of bundled llmoo-installer from extracted archive / source checkout as fallback
+  STAGE_BUNDLED_INSTALLER=""
+  if [ -f "${bin_src}/llmoo-installer" ]; then
+    STAGE_BUNDLED_INSTALLER="${bin_src}/llmoo-installer"
+  elif [ -f "${stage}/scripts/llmoo-installer.sh" ]; then
+    STAGE_BUNDLED_INSTALLER="${stage}/scripts/llmoo-installer.sh"
+  fi
+  if [ -n "${STAGE_BUNDLED_INSTALLER}" ] && [ ! -f "${FINAL_BIN_DIR}/llmoo-installer" ]; then
+    cp -f "${STAGE_BUNDLED_INSTALLER}" "${FINAL_BIN_DIR}/llmoo-installer"
+    chmod +x "${FINAL_BIN_DIR}/llmoo-installer"
+  fi
+
   # Metadata files
   if [ -f "${stage}/VERSION" ]; then
     cp -f "${stage}/VERSION" "${FINAL_PREFIX}/VERSION"
@@ -545,16 +592,21 @@ install_from_extracted_dir() {
 }
 
 install_self_script() {
-  local self_src=""
-  if [ -f "${BASH_SOURCE[0]}" ]; then
-    self_src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
-  fi
   local dst="${FINAL_BIN_DIR}/llmoo-installer"
+  local self_src=""
+  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    self_src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+  elif [ -n "${SELF_SNAPSHOT_FILE:-}" ] && [ -f "${SELF_SNAPSHOT_FILE}" ]; then
+    self_src="${SELF_SNAPSHOT_FILE}"
+  elif [ -n "${STAGE_BUNDLED_INSTALLER:-}" ] && [ -f "${STAGE_BUNDLED_INSTALLER}" ]; then
+    self_src="${STAGE_BUNDLED_INSTALLER}"
+  fi
   if [ -n "${self_src}" ] && [ -f "${self_src}" ]; then
     local dst_dir
     dst_dir="$(cd "$(dirname "${dst}")" && pwd)"
     local dst_real="${dst_dir}/$(basename "${dst}")"
     if [ "${self_src}" != "${dst_real}" ]; then
+      rm -f "${dst}"
       cp -f "${self_src}" "${dst}"
     fi
     chmod +x "${dst}"
@@ -605,7 +657,7 @@ download_and_install_release() {
 
   local tmp_dir
   tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/llmoo_install.XXXXXX")"
-  trap 'rm -rf "${tmp_dir}"' EXIT
+  TMP_CLEANUP_PATHS+=("${tmp_dir}")
 
   # Best-effort download SHA256SUMS
   local sums_file="${tmp_dir}/SHA256SUMS"
