@@ -12,13 +12,14 @@
 namespace llmoo::oom {
 
 struct LspAnalysisResult {
-    bool                        ok           = false;
-    bool                        has_train_fn = false;
-    std::vector<Diagnostic>     diagnostics;
-    std::string                 formatted_diagnostics;
-    std::vector<SymbolInfo>     symbols;
-    std::vector<HoverEntry>     hovers;
-    std::vector<InlayHintEntry> inlay_hints;
+    bool                             ok           = false;
+    bool                             has_train_fn = false;
+    std::vector<Diagnostic>          diagnostics;
+    std::string                      formatted_diagnostics;
+    std::vector<SymbolInfo>          symbols;
+    std::vector<HoverEntry>          hovers;
+    std::vector<InlayHintEntry>      inlay_hints;
+    std::vector<ArchHighlightSymbol> arch_highlights;
 };
 
 // Reusable in-memory `.oom` LSP 3.17 session (shared by native `oom-lsp`, tests, and Browser WASM Studio)

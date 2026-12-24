@@ -1583,6 +1583,26 @@ button, select, input, textarea {
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
+/* Per-symbol resting dark & cursor-active bright relational arch highlights */
+.cm6-editor-host .cm-oom-arch-dim {
+  border-radius: 3px;
+  padding: 0 1px;
+  transition: background-color 80ms ease, box-shadow 80ms ease;
+}
+
+.cm6-editor-host .cm-oom-arch-bright {
+  border-radius: 3px;
+  padding: 0 1px;
+  color: var(--arch-bright-fg, #ffffff) !important;
+  font-weight: 600;
+  transition: background-color 80ms ease, box-shadow 80ms ease;
+}
+
+.cm6-editor-host .cm-oom-arch-bright span {
+  color: var(--arch-bright-fg, #ffffff) !important;
+  font-weight: 600;
+}
+
 /* End-of-line Inlay Shape Hints inside CodeMirror 6 */
 .cm-inlay-hint {
   color: #64748b;

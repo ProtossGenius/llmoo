@@ -3037,3 +3037,232 @@ fn opt_bad_mix(s: ServingSchedule, a: Arch) {
         EXPECT_EQ(e060_count, 3) << r.formatted_diagnostics;
     }
 }
+
+// ============================================================================
+// 18. Arch Parameter & Weight Relational Color Highlights (`oom/archHighlights`)
+// ============================================================================
+
+TEST(OomLspAndUseTest, ArchParameterAndWeightRelationalColorHighlights) {
+    using namespace llmoo::oom;
+
+    // 18a. MLP: verify distinct Golden-Angle colors, crisp member ranges (no `a.`),
+    //      tensor-name triggerRanges, and exact relatedIds for w1, in_dim, hidden1, w2, out_dim!
+    const std::string mlp_src =
+        "@arch(\"rel_mlp\")\n"
+        "fn arch(cfg: Config) -> Arch {\n"
+        "    let in_dim  = cfg.int(\"in_dim\", 784);\n"
+        "    let hidden1 = cfg.int(\"hidden1\", 128);\n"
+        "    let out_dim = cfg.int(\"out_dim\", 10);\n"
+        "    weight w1(\"fc1.weight\"): f32[in_dim, hidden1] init(he_normal);\n"
+        "    weight w2(\"fc2.weight\"): f32[hidden1, out_dim] init(xavier_uniform);\n"
+        "}\n"
+        "fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] {\n"
+        "    let h = x >> linear(a.w1) >> relu();\n"
+        "    return h >> linear(a.w2);\n"
+        "}\n";
+
+    OomLspSession sess;
+    const std::string uri = "vfs:///rel_mlp.oom";
+    auto res = sess.analyze_document(uri, mlp_src);
+    ASSERT_TRUE(res.ok) << res.formatted_diagnostics;
+    ASSERT_EQ(res.arch_highlights.size(), 5u);
+
+    std::unordered_map<std::string, ArchHighlightSymbol> by_id;
+    std::set<std::string> dark_bgs, bright_bgs;
+    for (const auto& s : res.arch_highlights) {
+        by_id[s.id] = s;
+        EXPECT_EQ(s.dark_bg.size(), 7u);
+        EXPECT_EQ(s.dark_bg[0], '#');
+        EXPECT_EQ(s.bright_bg.size(), 7u);
+        EXPECT_EQ(s.bright_bg[0], '#');
+        EXPECT_EQ(s.bright_border.size(), 7u);
+        EXPECT_EQ(s.bright_fg, "#ffffff");
+        dark_bgs.insert(s.dark_bg);
+        bright_bgs.insert(s.bright_bg);
+    }
+    EXPECT_EQ(dark_bgs.size(), 5u);
+    EXPECT_EQ(bright_bgs.size(), 5u);
+
+    auto rel_set = [&](const std::string& id) {
+        EXPECT_TRUE(by_id.count(id) > 0) << "Missing symbol: " << id;
+        const auto& v = by_id.at(id).related_ids;
+        return std::set<std::string>(v.begin(), v.end());
+    };
+
+    EXPECT_EQ(rel_set("w1"),      (std::set<std::string>{"w1", "in_dim", "hidden1"}));
+    EXPECT_EQ(rel_set("in_dim"),  (std::set<std::string>{"in_dim", "w1", "hidden1"}));
+    EXPECT_EQ(rel_set("hidden1"), (std::set<std::string>{"hidden1", "w1", "in_dim", "w2", "out_dim"}));
+    EXPECT_EQ(rel_set("w2"),      (std::set<std::string>{"w2", "hidden1", "out_dim"}));
+    EXPECT_EQ(rel_set("out_dim"), (std::set<std::string>{"out_dim", "w2", "hidden1"}));
+
+    // Verify member access `a.w1` is trimmed strictly to `w1` (length 2, NOT `a.w1` length 4)
+    auto lines_of = [](const std::string& s) {
+        std::vector<std::string> out;
+        std::istringstream iss(s);
+        std::string ln;
+        while (std::getline(iss, ln)) out.push_back(ln);
+        return out;
+    };
+    const auto mlp_lines = lines_of(mlp_src);
+    auto slice_span = [&](const SourceSpan& sp) -> std::string {
+        if (sp.line != sp.end_line || sp.line < 0 || static_cast<size_t>(sp.line) >= mlp_lines.size()) return "";
+        const auto& ln = mlp_lines[static_cast<size_t>(sp.line)];
+        if (sp.col < 0 || sp.end_col > static_cast<int>(ln.size()) || sp.end_col <= sp.col) return "";
+        return ln.substr(static_cast<size_t>(sp.col), static_cast<size_t>(sp.end_col - sp.col));
+    };
+
+    ASSERT_EQ(by_id["w1"].ranges.size(), 2u); // `weight w1` + `a.w1`
+    for (const auto& sp : by_id["w1"].ranges) {
+        EXPECT_EQ(slice_span(sp), "w1");
+    }
+    // `w1` triggerRanges must ALSO include `"fc1.weight"`!
+    bool w1_has_tensor_str_trigger = false;
+    for (const auto& sp : by_id["w1"].trigger_ranges) {
+        if (slice_span(sp) == "\"fc1.weight\"") w1_has_tensor_str_trigger = true;
+    }
+    EXPECT_TRUE(w1_has_tensor_str_trigger);
+
+    ASSERT_EQ(by_id["in_dim"].ranges.size(), 3u); // `let in_dim` + `f32[in_dim, ...]` + `a.in_dim`
+    for (const auto& sp : by_id["in_dim"].ranges) {
+        EXPECT_EQ(slice_span(sp), "in_dim");
+    }
+    ASSERT_EQ(by_id["hidden1"].ranges.size(), 3u); // `let hidden1` + `w1` + `w2`
+    for (const auto& sp : by_id["hidden1"].ranges) {
+        EXPECT_EQ(slice_span(sp), "hidden1");
+    }
+
+    // Verify `oom/archHighlights` JSON-RPC endpoint returns the exact same schema & deterministic colors
+    std::vector<std::string> notifs;
+    auto rpc_opt = sess.handle_message(json({
+        {"jsonrpc", "2.0"}, {"id", 801}, {"method", "oom/archHighlights"},
+        {"params", {{"textDocument", {{"uri", uri}}}}},
+    }).dump(), notifs);
+    ASSERT_TRUE(rpc_opt.has_value());
+    json rpc_res = json::parse(*rpc_opt)["result"];
+    ASSERT_TRUE(rpc_res.contains("symbols") && rpc_res["symbols"].is_array());
+    ASSERT_EQ(rpc_res["symbols"].size(), 5u);
+    json rpc_hidden1;
+    for (const auto& item : rpc_res["symbols"]) {
+        if (item["id"] == "hidden1") rpc_hidden1 = item;
+    }
+    ASSERT_FALSE(rpc_hidden1.is_null());
+    EXPECT_EQ(rpc_hidden1["kind"], "param");
+    EXPECT_EQ(rpc_hidden1["darkBg"], by_id["hidden1"].dark_bg);
+    EXPECT_EQ(rpc_hidden1["brightBg"], by_id["hidden1"].bright_bg);
+    EXPECT_EQ(rpc_hidden1["brightBorder"], by_id["hidden1"].bright_border);
+    EXPECT_EQ(rpc_hidden1["brightFg"], "#ffffff");
+    std::set<std::string> rpc_h1_rel;
+    for (const auto& r : rpc_hidden1["relatedIds"]) rpc_h1_rel.insert(r.get<std::string>());
+    EXPECT_EQ(rpc_h1_rel, (std::set<std::string>{"hidden1", "w1", "in_dim", "w2", "out_dim"}));
+    EXPECT_EQ(rpc_hidden1["ranges"].size(), 3u);
+
+    // 18b. Transitive derived dim `q_dim = n_head * head_dim`, `kv_dim = n_head_kv * head_dim`,
+    //      fallback(token_embd), cache + @optimize(forward) `s.page_cache(a.k_cache)`, layer `blk[n_layer]`,
+    //      and unprefixed dim ident in tensor type annotation!
+    const std::string qwen_mini_src = R"oom(@arch("rel_qwen")
+fn arch(cfg: Config) -> Arch {
+    let n_embd    = cfg.int("n_embd", 64);
+    let n_layer   = cfg.int("n_layer", 2);
+    let n_head    = cfg.int("n_head", 4);
+    let n_head_kv = cfg.int("n_head_kv", 2);
+    let head_dim  = cfg.int("head_dim", 16);
+    let q_dim     = n_head * head_dim;
+    let kv_dim    = n_head_kv * head_dim;
+    let n_vocab   = cfg.int("n_vocab", 128);
+
+    weight token_embd("token_embd.weight"): f32[n_embd, n_vocab];
+    weight output("output.weight"):         f32[n_embd, n_vocab] fallback(token_embd);
+    cache k_cache: Append<f16>[0, kv_dim];
+    cache v_cache: Append<f16>[0, kv_dim];
+
+    layer blk[n_layer]("blk.{l}.") {
+        weight attn_q("attn_q.weight"): f32[n_embd, q_dim];
+        weight attn_k("attn_k.weight"): f32[n_embd, kv_dim];
+        weight attn_v("attn_v.weight"): f32[n_embd, kv_dim];
+        weight attn_o("attn_o.weight"): f32[q_dim, n_embd];
+    }
+}
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
+    let mut x: f32[B, L, n_embd] = tokens >> embedding(a.token_embd);
+    for l in 0..a.n_layer {
+        let b = a.blk[l];
+        let q = x >> linear(b.attn_q);
+        let k = x >> linear(b.attn_k) >> cache_append(a.k_cache);
+        let v = x >> linear(b.attn_v) >> cache_append(a.v_cache);
+        x = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim)
+              >> linear(b.attn_o)
+              >> add(x);
+    }
+    return x >> linear(a.output);
+}
+
+@optimize(forward)
+fn opt_srv(s: ServingSchedule, a: Arch) {
+    s.page_cache(a.k_cache, a.v_cache, page_size=16);
+}
+)oom";
+
+    auto qrpc_opt = sess.handle_message(json({
+        {"jsonrpc", "2.0"}, {"id", 802}, {"method", "oom/archHighlights"},
+        {"params", {{"textDocument", {{"uri", "vfs:///rel_qwen.oom"}}}, {"text", qwen_mini_src}}},
+    }).dump(), notifs);
+    ASSERT_TRUE(qrpc_opt.has_value());
+    json qsyms = json::parse(*qrpc_opt)["result"]["symbols"];
+    ASSERT_EQ(qsyms.size(), 17u); // 8 params + 2 top weights + 2 caches + 1 layer + 4 layer weights
+
+    std::unordered_map<std::string, json> qmap;
+    std::set<std::string> qdarks, qbrights;
+    for (const auto& s : qsyms) {
+        qmap[s["id"].get<std::string>()] = s;
+        qdarks.insert(s["darkBg"].get<std::string>());
+        qbrights.insert(s["brightBg"].get<std::string>());
+    }
+    EXPECT_EQ(qdarks.size(), 17u);
+    EXPECT_EQ(qbrights.size(), 17u);
+
+    auto qrel = [&](const std::string& id) {
+        EXPECT_TRUE(qmap.count(id) > 0) << "Missing symbol: " << id;
+        std::set<std::string> out;
+        for (const auto& r : qmap.at(id)["relatedIds"]) out.insert(r.get<std::string>());
+        return out;
+    };
+
+    // Weight `blk.attn_q: f32[n_embd, q_dim]` pulls transitive `let` ancestors `{n_head, head_dim}`!
+    EXPECT_EQ(qrel("blk.attn_q"), (std::set<std::string>{"blk.attn_q", "n_embd", "q_dim", "n_head", "head_dim"}));
+    // `output` with `fallback(token_embd)` pulls `{output, n_embd, n_vocab, token_embd}`!
+    EXPECT_EQ(qrel("output"),     (std::set<std::string>{"output", "n_embd", "n_vocab", "token_embd"}));
+    // `k_cache: Append<f16>[0, kv_dim]` pulls `{k_cache, kv_dim, n_head_kv, head_dim}`!
+    EXPECT_EQ(qrel("k_cache"),    (std::set<std::string>{"k_cache", "kv_dim", "n_head_kv", "head_dim"}));
+    // `blk[n_layer]` pulls `{blk, n_layer}` and `n_layer` pulls `{n_layer, blk}`!
+    EXPECT_EQ(qrel("blk"),        (std::set<std::string>{"blk", "n_layer"}));
+    EXPECT_EQ(qrel("n_layer"),    (std::set<std::string>{"n_layer", "blk"}));
+    // `n_head` -> descendant `q_dim` -> weights `blk.attn_q` & `blk.attn_o` -> their dims `{n_embd, head_dim}`!
+    EXPECT_EQ(qrel("n_head"),     (std::set<std::string>{"n_head", "q_dim", "blk.attn_q", "blk.attn_o", "n_embd", "head_dim"}));
+    // `q_dim` -> ancestors `{n_head, head_dim}` -> includes `blk.attn_q`, `blk.attn_o` AND `n_head`, `head_dim`, `n_embd`!
+    EXPECT_TRUE(qrel("q_dim").count("n_head") > 0);
+    EXPECT_TRUE(qrel("q_dim").count("head_dim") > 0);
+    EXPECT_TRUE(qrel("q_dim").count("blk.attn_q") > 0);
+    EXPECT_TRUE(qrel("q_dim").count("blk.attn_o") > 0);
+    EXPECT_TRUE(qrel("q_dim").count("n_embd") > 0);
+
+    // `k_cache` has 3 ranges: decl + `cache_append(a.k_cache)` + `s.page_cache(a.k_cache, ...)`!
+    EXPECT_EQ(qmap["k_cache"]["ranges"].size(), 3u);
+    // `n_layer` has 3 ranges: decl + `layer blk[n_layer]` + `for l in 0..a.n_layer`!
+    EXPECT_EQ(qmap["n_layer"]["ranges"].size(), 3u);
+    // `n_embd` includes the unprefixed `let mut x: f32[B, L, n_embd]` occurrence in `fn forward`!
+    const auto qlines = lines_of(qwen_mini_src);
+    int unprefixed_line = -1;
+    for (size_t i = 0; i < qlines.size(); ++i) {
+        if (qlines[i].find("let mut x: f32[B, L, n_embd]") != std::string::npos) {
+            unprefixed_line = static_cast<int>(i);
+            break;
+        }
+    }
+    ASSERT_GE(unprefixed_line, 0);
+    bool found_unprefixed_n_embd = false;
+    for (const auto& r : qmap["n_embd"]["ranges"]) {
+        if (r["start"]["line"].get<int>() == unprefixed_line) found_unprefixed_n_embd = true;
+    }
+    EXPECT_TRUE(found_unprefixed_n_embd);
+}

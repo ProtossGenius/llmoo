@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <queue>
 #include <sstream>
 #include <unordered_set>
 
@@ -414,6 +416,96 @@ std::string trim_ws(std::string s) {
     return s.substr(a, b - a);
 }
 
+bool is_valid_hl_span(const SourceSpan& sp) {
+    if (sp.line < 0 || sp.col < 0 || sp.end_line < sp.line) return false;
+    if (sp.end_line == sp.line && sp.end_col <= sp.col) return false;
+    return true;
+}
+
+SourceSpan trim_member_ident_span(const SourceSpan& sp, const std::string& sym_name) {
+    const int n = static_cast<int>(sym_name.size());
+    if (n <= 0) return sp;
+    if (sp.line == sp.end_line) {
+        if (sp.end_col - sp.col > n) {
+            return SourceSpan{sp.end_line, sp.end_col - n, sp.end_line, sp.end_col};
+        }
+        return sp;
+    }
+    if (sp.end_col >= n) {
+        return SourceSpan{sp.end_line, sp.end_col - n, sp.end_line, sp.end_col};
+    }
+    return sp;
+}
+
+void sort_and_dedup_spans(std::vector<SourceSpan>& spans) {
+    spans.erase(
+        std::remove_if(spans.begin(), spans.end(), [](const SourceSpan& s) { return !is_valid_hl_span(s); }),
+        spans.end());
+    std::sort(spans.begin(), spans.end(), [](const SourceSpan& a, const SourceSpan& b) {
+        if (a.line != b.line) return a.line < b.line;
+        if (a.col != b.col) return a.col < b.col;
+        if (a.end_line != b.end_line) return a.end_line < b.end_line;
+        return a.end_col < b.end_col;
+    });
+    spans.erase(
+        std::unique(spans.begin(), spans.end(), [](const SourceSpan& a, const SourceSpan& b) {
+            return a.line == b.line && a.col == b.col && a.end_line == b.end_line && a.end_col == b.end_col;
+        }),
+        spans.end());
+}
+
+void collect_expr_idents(const ExprPtr& e, std::vector<std::string>& out) {
+    if (!e) return;
+    if (e->kind == Expr::Kind::Ident) {
+        out.push_back(e->str_val);
+        return;
+    }
+    if (e->kind == Expr::Kind::Member) {
+        collect_expr_idents(e->lhs, out);
+        if (!e->str_val.empty()) out.push_back(e->str_val);
+        return;
+    }
+    collect_expr_idents(e->lhs, out);
+    collect_expr_idents(e->rhs, out);
+    collect_expr_idents(e->cond, out);
+    for (const auto& a : e->args) collect_expr_idents(a.value, out);
+    for (const auto& el : e->elements) collect_expr_idents(el, out);
+}
+
+double compute_arch_hue_seed(const OomModule& mod) {
+    const std::string key = !mod.arch_names.empty() ? mod.arch_names.front() : "default_arch";
+    uint32_t h = 2166136261u;
+    for (unsigned char c : key) {
+        h ^= c;
+        h *= 16777619u;
+    }
+    return std::fmod(static_cast<double>(h % 36000u) / 100.0, 360.0);
+}
+
+std::string hsl_to_hex(double h, double s, double l) {
+    h = std::fmod(h, 360.0);
+    if (h < 0.0) h += 360.0;
+    const double c  = (1.0 - std::fabs(2.0 * l - 1.0)) * s;
+    const double hp = h / 60.0;
+    const double x  = c * (1.0 - std::fabs(std::fmod(hp, 2.0) - 1.0));
+    double r1 = 0.0, g1 = 0.0, b1 = 0.0;
+    if (hp < 1.0)      { r1 = c; g1 = x; b1 = 0.0; }
+    else if (hp < 2.0) { r1 = x; g1 = c; b1 = 0.0; }
+    else if (hp < 3.0) { r1 = 0.0; g1 = c; b1 = x; }
+    else if (hp < 4.0) { r1 = 0.0; g1 = x; b1 = c; }
+    else if (hp < 5.0) { r1 = x; g1 = 0.0; b1 = c; }
+    else               { r1 = c; g1 = 0.0; b1 = x; }
+    const double m = l - c / 2.0;
+    auto to_byte = [](double v) -> int {
+        int b = static_cast<int>(std::lround(v * 255.0));
+        return std::max(0, std::min(255, b));
+    };
+    char buf[8];
+    std::snprintf(buf, sizeof(buf), "#%02x%02x%02x",
+                  to_byte(r1 + m), to_byte(g1 + m), to_byte(b1 + m));
+    return std::string(buf);
+}
+
 size_t levenshtein(const std::string& a, const std::string& b) {
     const size_t n = a.size(), m = b.size();
     if (n == 0) return m;
@@ -563,6 +655,7 @@ public:
             }
         }
         check_optimize_fns();
+        build_arch_highlights();
 
         res_.ok = true;
         for (const auto& d : res_.diagnostics) {
@@ -1086,9 +1179,9 @@ private:
         return idx;
     }
 
-    void add_ref(const SourceSpan& sp, size_t sym_idx) {
+    void add_ref(const SourceSpan& sp, size_t sym_idx, bool is_member_ref = false) {
         if (sym_idx >= res_.symbols.size()) return;
-        res_.references.push_back({sp, sym_idx});
+        res_.references.push_back({sp, sym_idx, is_member_ref});
         const auto& sym = res_.symbols[sym_idx];
         res_.hovers.push_back({sp, format_symbol_hover(sym)});
     }
@@ -1329,6 +1422,9 @@ private:
                 return SymDim::symbol(nm);
             }
             if (auto ait = res_.arch_members.find(nm); ait != res_.arch_members.end()) {
+                if (auto sit = arch_member_sym_idx_.find(nm); sit != arch_member_sym_idx_.end()) {
+                    add_ref(de.expr->span, sit->second);
+                }
                 if (auto cit = arch_const_ints_.find(nm); cit != arch_const_ints_.end()) {
                     return SymDim::constant(cit->second);
                 }
@@ -2711,6 +2807,15 @@ private:
                     add_ref(e->span, vb->symbol_idx);
                     return vb->type;
                 }
+                if (allow_free_dims_) {
+                    if (auto ait = res_.arch_members.find(e->str_val);
+                        ait != res_.arch_members.end() && ait->second.type.kind == OomType::Kind::Int) {
+                        if (auto sit = arch_member_sym_idx_.find(e->str_val); sit != arch_member_sym_idx_.end()) {
+                            add_ref(e->span, sit->second);
+                        }
+                        return ait->second.type;
+                    }
+                }
                 if (allow_free_dims_ || free_dim_symbols_.count(e->str_val)) {
                     free_dim_symbols_.insert(e->str_val);
                     return OomType::scalar(OomType::Kind::Int);
@@ -2757,7 +2862,7 @@ private:
                         return OomType::scalar(OomType::Kind::Error);
                     }
                     auto sit = arch_member_sym_idx_.find(e->str_val);
-                    if (sit != arch_member_sym_idx_.end()) add_ref(e->span, sit->second);
+                    if (sit != arch_member_sym_idx_.end()) add_ref(e->span, sit->second, /*is_member_ref=*/true);
                     return it->second.type;
                 }
                 if (base.kind == OomType::Kind::LayerRef) {
@@ -2768,7 +2873,7 @@ private:
                                 if (m.name == e->str_val) {
                                     auto sit = layer_member_sym_idx_[lname].find(m.name);
                                     if (sit != layer_member_sym_idx_[lname].end()) {
-                                        add_ref(e->span, sit->second);
+                                        add_ref(e->span, sit->second, /*is_member_ref=*/true);
                                     }
                                     return m.type;
                                 }
@@ -2781,7 +2886,7 @@ private:
                             if (m.name == e->str_val) {
                                 auto sit = layer_member_sym_idx_[base.ref_name].find(m.name);
                                 if (sit != layer_member_sym_idx_[base.ref_name].end()) {
-                                    add_ref(e->span, sit->second);
+                                    add_ref(e->span, sit->second, /*is_member_ref=*/true);
                                 }
                                 return m.type;
                             }
@@ -5643,6 +5748,335 @@ private:
                   ? "check built-in operator names (e.g. linear, rmsnorm, relu, swiglu, gqa_attention) or add an `import` statement"
                   : ("did you mean `>> " + sug + "(...)`?"));
         return OomType::scalar(OomType::Kind::Error);
+    }
+
+    void build_arch_highlights() {
+        res_.arch_highlights.clear();
+        if (!mod_.arch_fn.present) return;
+
+        std::vector<ArchHighlightSymbol>                         nodes;
+        std::unordered_map<std::string, size_t>                  id_to_node;
+        std::unordered_map<size_t, size_t>                       sym_idx_to_node;
+        std::unordered_set<std::string>                          param_ids;
+        std::vector<std::string>                                 weight_like_ids;
+        std::unordered_map<std::string, std::unordered_set<std::string>> param_direct_deps;
+        std::unordered_map<std::string, std::unordered_set<std::string>> weight_direct_params;
+        std::unordered_map<std::string, std::unordered_set<std::string>> fallbacks;
+
+        auto register_node = [&](const std::string&    id,
+                                 const std::string&    name,
+                                 const std::string&    kind,
+                                 const SourceSpan&     def_span,
+                                 std::optional<size_t> sym_idx) -> size_t {
+            auto it = id_to_node.find(id);
+            if (it != id_to_node.end()) {
+                if (sym_idx.has_value()) sym_idx_to_node[*sym_idx] = it->second;
+                return it->second;
+            }
+            const size_t idx = nodes.size();
+            ArchHighlightSymbol sym;
+            sym.id   = id;
+            sym.name = name;
+            sym.kind = kind;
+            if (is_valid_hl_span(def_span)) {
+                sym.ranges.push_back(def_span);
+                sym.trigger_ranges.push_back(def_span);
+            }
+            nodes.push_back(std::move(sym));
+            id_to_node[id] = idx;
+            if (sym_idx.has_value()) sym_idx_to_node[*sym_idx] = idx;
+            return idx;
+        };
+
+        auto find_arch_sym = [&](const std::string& name) -> std::optional<size_t> {
+            auto it = arch_member_sym_idx_.find(name);
+            return (it != arch_member_sym_idx_.end()) ? std::optional<size_t>(it->second) : std::nullopt;
+        };
+
+        auto find_layer_sym = [&](const std::string& layer_name, const std::string& member_name) -> std::optional<size_t> {
+            auto lit = layer_member_sym_idx_.find(layer_name);
+            if (lit == layer_member_sym_idx_.end()) return std::nullopt;
+            auto mit = lit->second.find(member_name);
+            return (mit != lit->second.end()) ? std::optional<size_t>(mit->second) : std::nullopt;
+        };
+
+        // Pass 1: Register every distinct arch param, weight, cache, prefix, layer, and layer member in declaration order
+        for (const auto& st : mod_.arch_fn.body) {
+            if (!st) continue;
+            switch (st->kind) {
+                case Stmt::Kind::Let: {
+                    if (st->name.empty()) break;
+                    register_node(st->name, st->name, "param", st->name_span, find_arch_sym(st->name));
+                    param_ids.insert(st->name);
+                    break;
+                }
+                case Stmt::Kind::Weight: {
+                    const auto& wd = st->weight_decl;
+                    if (wd.name.empty()) break;
+                    const size_t idx = register_node(wd.name, wd.name, "weight", wd.name_span, find_arch_sym(wd.name));
+                    if (wd.tensor_name_expr && is_valid_hl_span(wd.tensor_name_expr->span)) {
+                        nodes[idx].trigger_ranges.push_back(wd.tensor_name_expr->span);
+                    }
+                    weight_like_ids.push_back(wd.name);
+                    break;
+                }
+                case Stmt::Kind::Prefix: {
+                    const auto& pd = st->prefix_decl;
+                    if (pd.name.empty()) break;
+                    const size_t idx = register_node(pd.name, pd.name, "prefix", pd.name_span, find_arch_sym(pd.name));
+                    if (pd.prefix_expr && is_valid_hl_span(pd.prefix_expr->span)) {
+                        nodes[idx].trigger_ranges.push_back(pd.prefix_expr->span);
+                    }
+                    weight_like_ids.push_back(pd.name);
+                    break;
+                }
+                case Stmt::Kind::Cache: {
+                    const auto& cd = st->cache_decl;
+                    if (cd.name.empty()) break;
+                    register_node(cd.name, cd.name, "cache", cd.name_span, find_arch_sym(cd.name));
+                    weight_like_ids.push_back(cd.name);
+                    break;
+                }
+                case Stmt::Kind::Layer: {
+                    const auto& ld = st->layer_decl;
+                    if (ld.name.empty()) break;
+                    const size_t lidx = register_node(ld.name, ld.name, "layer", ld.name_span, find_arch_sym(ld.name));
+                    if (ld.prefix_expr && is_valid_hl_span(ld.prefix_expr->span)) {
+                        nodes[lidx].trigger_ranges.push_back(ld.prefix_expr->span);
+                    }
+                    weight_like_ids.push_back(ld.name);
+                    for (const auto& wd : ld.weights) {
+                        if (wd.name.empty()) continue;
+                        const std::string wid = ld.name + "." + wd.name;
+                        const size_t widx = register_node(wid, wd.name, "weight", wd.name_span, find_layer_sym(ld.name, wd.name));
+                        if (wd.tensor_name_expr && is_valid_hl_span(wd.tensor_name_expr->span)) {
+                            nodes[widx].trigger_ranges.push_back(wd.tensor_name_expr->span);
+                        }
+                        weight_like_ids.push_back(wid);
+                    }
+                    for (const auto& pd : ld.prefixes) {
+                        if (pd.name.empty()) continue;
+                        const std::string pid = ld.name + "." + pd.name;
+                        const size_t pidx = register_node(pid, pd.name, "prefix", pd.name_span, find_layer_sym(ld.name, pd.name));
+                        if (pd.prefix_expr && is_valid_hl_span(pd.prefix_expr->span)) {
+                            nodes[pidx].trigger_ranges.push_back(pd.prefix_expr->span);
+                        }
+                        weight_like_ids.push_back(pid);
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+
+        if (nodes.empty()) return;
+
+        // Pass 2: Extract param->param, weight/cache/layer->param, and weight->fallback dependency edges
+        auto collect_params_from_expr = [&](const ExprPtr& e, std::unordered_set<std::string>& dst, const std::string& exclude = "") {
+            std::vector<std::string> idents;
+            collect_expr_idents(e, idents);
+            for (const auto& id : idents) {
+                if (id != exclude && param_ids.count(id)) {
+                    dst.insert(id);
+                }
+            }
+        };
+
+        auto collect_params_from_tensor_type = [&](const TensorTypeNode& tt, std::unordered_set<std::string>& dst) {
+            for (const auto& d : tt.dims) {
+                collect_params_from_expr(d.expr, dst);
+                collect_params_from_expr(d.default_expr, dst);
+            }
+        };
+
+        for (const auto& st : mod_.arch_fn.body) {
+            if (!st) continue;
+            switch (st->kind) {
+                case Stmt::Kind::Let: {
+                    if (!st->name.empty()) {
+                        collect_params_from_expr(st->expr, param_direct_deps[st->name], st->name);
+                    }
+                    break;
+                }
+                case Stmt::Kind::Weight: {
+                    const auto& wd = st->weight_decl;
+                    if (!wd.name.empty()) {
+                        collect_params_from_tensor_type(wd.type, weight_direct_params[wd.name]);
+                        if (!wd.fallback_weight.empty() && id_to_node.count(wd.fallback_weight)) {
+                            fallbacks[wd.name].insert(wd.fallback_weight);
+                        }
+                    }
+                    break;
+                }
+                case Stmt::Kind::Prefix: {
+                    const auto& pd = st->prefix_decl;
+                    if (!pd.name.empty()) {
+                        collect_params_from_expr(pd.prefix_expr, weight_direct_params[pd.name]);
+                    }
+                    break;
+                }
+                case Stmt::Kind::Cache: {
+                    const auto& cd = st->cache_decl;
+                    if (!cd.name.empty()) {
+                        collect_params_from_expr(cd.len_expr, weight_direct_params[cd.name]);
+                        collect_params_from_expr(cd.dim_expr.expr, weight_direct_params[cd.name]);
+                        collect_params_from_expr(cd.dim_expr.default_expr, weight_direct_params[cd.name]);
+                    }
+                    break;
+                }
+                case Stmt::Kind::Layer: {
+                    const auto& ld = st->layer_decl;
+                    if (!ld.name.empty()) {
+                        collect_params_from_expr(ld.count_expr, weight_direct_params[ld.name]);
+                        collect_params_from_expr(ld.prefix_expr, weight_direct_params[ld.name]);
+                        for (const auto& wd : ld.weights) {
+                            if (wd.name.empty()) continue;
+                            const std::string wid = ld.name + "." + wd.name;
+                            collect_params_from_tensor_type(wd.type, weight_direct_params[wid]);
+                            if (!wd.fallback_weight.empty()) {
+                                const std::string scoped_fb = ld.name + "." + wd.fallback_weight;
+                                if (id_to_node.count(scoped_fb)) {
+                                    fallbacks[wid].insert(scoped_fb);
+                                } else if (id_to_node.count(wd.fallback_weight)) {
+                                    fallbacks[wid].insert(wd.fallback_weight);
+                                }
+                            }
+                        }
+                        for (const auto& pd : ld.prefixes) {
+                            if (pd.name.empty()) continue;
+                            const std::string pid = ld.name + "." + pd.name;
+                            collect_params_from_expr(pd.prefix_expr, weight_direct_params[pid]);
+                        }
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+
+        // Pass 3: Gather all reference spans across the entire file (trimming Member refs `a.foo` -> `foo`)
+        for (const auto& ref : res_.references) {
+            auto it = sym_idx_to_node.find(ref.symbol_idx);
+            if (it == sym_idx_to_node.end()) continue;
+            auto& node = nodes[it->second];
+            SourceSpan sp = ref.is_member_ref ? trim_member_ident_span(ref.span, node.name) : ref.span;
+            if (is_valid_hl_span(sp)) {
+                node.ranges.push_back(sp);
+                node.trigger_ranges.push_back(sp);
+            }
+        }
+
+        // Pass 4: Transitive param ancestors/descendants & full weight_params closure
+        std::unordered_map<std::string, std::unordered_set<std::string>> param_rev_deps;
+        for (const auto& [p, deps] : param_direct_deps) {
+            for (const auto& d : deps) {
+                param_rev_deps[d].insert(p);
+            }
+        }
+
+        auto transitive_closure = [](const std::string& start,
+                                     const std::unordered_map<std::string, std::unordered_set<std::string>>& adj) {
+            std::unordered_set<std::string> visited;
+            std::queue<std::string> q;
+            q.push(start);
+            while (!q.empty()) {
+                std::string cur = std::move(q.front());
+                q.pop();
+                auto ait = adj.find(cur);
+                if (ait == adj.end()) continue;
+                for (const auto& nxt : ait->second) {
+                    if (nxt != start && visited.insert(nxt).second) {
+                        q.push(nxt);
+                    }
+                }
+            }
+            return visited;
+        };
+
+        std::unordered_map<std::string, std::unordered_set<std::string>> ancestors;
+        std::unordered_map<std::string, std::unordered_set<std::string>> descendants;
+        for (const auto& p : param_ids) {
+            ancestors[p]   = transitive_closure(p, param_direct_deps);
+            descendants[p] = transitive_closure(p, param_rev_deps);
+        }
+
+        std::unordered_map<std::string, std::unordered_set<std::string>> weight_params;
+        for (const auto& w : weight_like_ids) {
+            auto& wp = weight_params[w];
+            auto dit = weight_direct_params.find(w);
+            if (dit != weight_direct_params.end()) {
+                for (const auto& p : dit->second) {
+                    wp.insert(p);
+                    auto ait = ancestors.find(p);
+                    if (ait != ancestors.end()) {
+                        wp.insert(ait->second.begin(), ait->second.end());
+                    }
+                }
+            }
+        }
+
+        // Pass 5: Assign deterministic Golden-Angle colors, compute exact relatedIds, sort/dedup spans
+        const double seed = compute_arch_hue_seed(mod_);
+        constexpr double kGoldenAngle = 137.507764;
+
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            auto& node = nodes[i];
+            const double hue = std::fmod(seed + static_cast<double>(i) * kGoldenAngle, 360.0);
+            node.dark_bg       = hsl_to_hex(hue, 0.50, 0.19);
+            node.bright_bg     = hsl_to_hex(hue, 0.78, 0.37);
+            node.bright_border = hsl_to_hex(hue, 0.90, 0.62);
+            node.bright_fg     = "#ffffff";
+
+            std::unordered_set<std::string> rel;
+            rel.insert(node.id);
+            if (node.kind == "param") {
+                std::unordered_set<std::string> p_star;
+                p_star.insert(node.id);
+                if (auto ait = ancestors.find(node.id); ait != ancestors.end()) {
+                    p_star.insert(ait->second.begin(), ait->second.end());
+                }
+                if (auto dit = descendants.find(node.id); dit != descendants.end()) {
+                    p_star.insert(dit->second.begin(), dit->second.end());
+                }
+                rel.insert(p_star.begin(), p_star.end());
+                for (const auto& w : weight_like_ids) {
+                    const auto& wp = weight_params[w];
+                    bool intersects = false;
+                    for (const auto& p : p_star) {
+                        if (wp.count(p)) {
+                            intersects = true;
+                            break;
+                        }
+                    }
+                    if (intersects) {
+                        rel.insert(w);
+                        rel.insert(wp.begin(), wp.end());
+                    }
+                }
+            } else {
+                if (auto wpit = weight_params.find(node.id); wpit != weight_params.end()) {
+                    rel.insert(wpit->second.begin(), wpit->second.end());
+                }
+                if (auto fbit = fallbacks.find(node.id); fbit != fallbacks.end()) {
+                    rel.insert(fbit->second.begin(), fbit->second.end());
+                }
+            }
+
+            node.related_ids.clear();
+            node.related_ids.push_back(node.id);
+            for (const auto& other : nodes) {
+                if (other.id != node.id && rel.count(other.id)) {
+                    node.related_ids.push_back(other.id);
+                }
+            }
+
+            sort_and_dedup_spans(node.ranges);
+            sort_and_dedup_spans(node.trigger_ranges);
+        }
+
+        res_.arch_highlights = std::move(nodes);
     }
 
     const OomModule&                                                         mod_;

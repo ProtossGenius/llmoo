@@ -802,6 +802,120 @@ async function main() {
     console.log('[e2e] 3.5. WASM LSP Completions (a., init(, @use("), Tab Snippet Selection, LSP Formatting PASS');
 
     // =========================================================================
+    // 3.6. Per-Symbol Dark/Bright Relational Color Highlighting for Arch Params & Weights
+    // =========================================================================
+    await waitForCondition(
+      cdp,
+      `window.__llmooStudio.getState().archHighlightsCount >= 10 && document.querySelectorAll('.cm6-editor-host .cm-oom-arch-dim').length >= 10`,
+      8000,
+      'archHighlights resting .cm-oom-arch-dim rendered on arch/mnist_mlp.oom'
+    );
+    // Resting state: move caret to line 0 col 0 (outside any arch symbol)
+    await cdp.evalJs(`window.__llmooStudio.setEditorSelection(0, 0);`);
+    await sleep(60);
+    const restArchSnap = await cdp.evalJs(`(() => {
+      const syms = window.__llmooStudio.getState().archHighlights || [];
+      const dimEls = Array.from(document.querySelectorAll('.cm6-editor-host .cm-oom-arch-dim'));
+      const brightEls = Array.from(document.querySelectorAll('.cm6-editor-host .cm-oom-arch-bright'));
+      const dimSyms = new Set(dimEls.map((el) => el.getAttribute('data-arch-sym')));
+      const dimColors = new Set(dimEls.map((el) => el.style.backgroundColor).filter(Boolean));
+      const uniqueDark = new Set(syms.map((s) => s.darkBg));
+      const uniqueBright = new Set(syms.map((s) => s.brightBg));
+      return {
+        symCount: syms.length,
+        uniqueDarkCount: uniqueDark.size,
+        uniqueBrightCount: uniqueBright.size,
+        dimElCount: dimEls.length,
+        brightElCount: brightEls.length,
+        dimSymCount: dimSyms.size,
+        dimColorCount: dimColors.size,
+      };
+    })()`);
+    assert(
+      restArchSnap.symCount === 10 &&
+        restArchSnap.uniqueDarkCount === 10 &&
+        restArchSnap.uniqueBrightCount === 10 &&
+        restArchSnap.brightElCount === 0 &&
+        restArchSnap.dimElCount >= 10 &&
+        restArchSnap.dimColorCount >= 6,
+      'Resting .cm-oom-arch-dim check failed: ' + JSON.stringify(restArchSnap)
+    );
+
+    const readBrightSyms = async () =>
+      await cdp.evalJs(`(() => {
+        const els = Array.from(document.querySelectorAll('.cm6-editor-host .cm-oom-arch-bright'));
+        const ids = Array.from(new Set(els.map((el) => el.getAttribute('data-arch-sym')))).sort();
+        const bgs = Array.from(new Set(els.map((el) => el.style.backgroundColor).filter(Boolean)));
+        return { count: els.length, ids, uniqueBgCount: bgs.length };
+      })()`);
+
+    // Cursor on `in_dim` inside `f32[in_dim, hidden1]` -> brightens {fc1, hidden1, in_dim}
+    const inDimPos = origMnist.indexOf('f32[in_dim, hidden1]') + 5;
+    await cdp.evalJs(`window.__llmooStudio.setEditorSelection(${inDimPos}, ${inDimPos});`);
+    await sleep(60);
+    const brightInDim = await readBrightSyms();
+    assert(
+      brightInDim.ids.includes('in_dim') &&
+        brightInDim.ids.includes('fc1') &&
+        brightInDim.ids.includes('hidden1') &&
+        !brightInDim.ids.includes('fc2') &&
+        !brightInDim.ids.includes('out_dim') &&
+        brightInDim.uniqueBgCount >= 3,
+      'Cursor on in_dim bright highlight check failed: ' + JSON.stringify(brightInDim)
+    );
+
+    // Cursor on `hidden1` inside `f32[in_dim, hidden1]` -> brightens {fc1, fc1_bias, fc2, hidden1, hidden2, in_dim}
+    const hidden1Pos = origMnist.indexOf('f32[in_dim, hidden1]') + 13;
+    await cdp.evalJs(`window.__llmooStudio.setEditorSelection(${hidden1Pos}, ${hidden1Pos});`);
+    await sleep(60);
+    const brightHidden1 = await readBrightSyms();
+    assert(
+      brightHidden1.ids.includes('hidden1') &&
+        brightHidden1.ids.includes('fc1') &&
+        brightHidden1.ids.includes('in_dim') &&
+        brightHidden1.ids.includes('fc1_bias') &&
+        brightHidden1.ids.includes('fc2') &&
+        brightHidden1.ids.includes('hidden2') &&
+        !brightHidden1.ids.includes('fc3') &&
+        !brightHidden1.ids.includes('out_dim') &&
+        brightHidden1.uniqueBgCount >= 6,
+      'Cursor on hidden1 bright highlight check failed: ' + JSON.stringify(brightHidden1)
+    );
+
+    // Cursor on `fc1` (and on `"fc1.weight"` trigger string!) -> brightens {fc1, hidden1, in_dim}
+    const fc1Pos = origMnist.indexOf('weight fc1(') + 8;
+    await cdp.evalJs(`window.__llmooStudio.setEditorSelection(${fc1Pos}, ${fc1Pos});`);
+    await sleep(60);
+    const brightFc1 = await readBrightSyms();
+    assert(
+      brightFc1.ids.includes('fc1') &&
+        brightFc1.ids.includes('in_dim') &&
+        brightFc1.ids.includes('hidden1') &&
+        !brightFc1.ids.includes('fc2') &&
+        !brightFc1.ids.includes('fc1_bias') &&
+        brightFc1.uniqueBgCount >= 3,
+      'Cursor on fc1 bright highlight check failed: ' + JSON.stringify(brightFc1)
+    );
+
+    const fc1StrPos = origMnist.indexOf('"fc1.weight"') + 4;
+    await cdp.evalJs(`window.__llmooStudio.setEditorSelection(${fc1StrPos}, ${fc1StrPos});`);
+    await sleep(60);
+    const brightFc1Str = await readBrightSyms();
+    assert(
+      brightFc1Str.ids.includes('fc1') &&
+        brightFc1Str.ids.includes('in_dim') &&
+        brightFc1Str.ids.includes('hidden1'),
+      'Cursor on "fc1.weight" trigger string failed: ' + JSON.stringify(brightFc1Str)
+    );
+
+    // Move away -> bright highlights clear cleanly
+    await cdp.evalJs(`window.__llmooStudio.setEditorSelection(0, 0);`);
+    await sleep(50);
+    const clearedBright = await readBrightSyms();
+    assert(clearedBright.count === 0, 'Bright highlights did not clear when cursor moved away: ' + JSON.stringify(clearedBright));
+    console.log('[e2e] 3.6. Per-symbol dark/bright relational arch highlights (.cm-oom-arch-dim / .cm-oom-arch-bright on in_dim, hidden1, fc1, "fc1.weight") PASS');
+
+    // =========================================================================
     // 4. Persistent `@use("...")` (NEVER deletes @use! Regenerates fn arch + English comment + E056 Conflict + 1-Click Apply)
     //    + Zero-Upload Local File Mapping via Worker FileReaderSync `pread` (0 bytes copied into g_vfs_bytes!)
     // =========================================================================

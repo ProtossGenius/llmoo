@@ -910,6 +910,36 @@ json diag_to_json(const llmoo::oom::Diagnostic& d) {
     };
 }
 
+json span_to_lsp_range_json(const llmoo::oom::SourceSpan& sp) {
+    return {
+        {"start", {{"line", std::max(0, sp.line)},     {"character", std::max(0, sp.col)}}},
+        {"end",   {{"line", std::max(0, sp.end_line)}, {"character", std::max(0, sp.end_col)}}},
+    };
+}
+
+json arch_highlights_to_json(const std::vector<llmoo::oom::ArchHighlightSymbol>& syms) {
+    json arr = json::array();
+    for (const auto& s : syms) {
+        json ranges = json::array();
+        for (const auto& sp : s.ranges) ranges.push_back(span_to_lsp_range_json(sp));
+        json trig = json::array();
+        for (const auto& sp : s.trigger_ranges) trig.push_back(span_to_lsp_range_json(sp));
+        arr.push_back({
+            {"id",            s.id},
+            {"name",          s.name},
+            {"kind",          s.kind},
+            {"darkBg",        s.dark_bg},
+            {"brightBg",      s.bright_bg},
+            {"brightBorder",  s.bright_border},
+            {"brightFg",      s.bright_fg},
+            {"relatedIds",    s.related_ids},
+            {"ranges",        std::move(ranges)},
+            {"triggerRanges", std::move(trig)},
+        });
+    }
+    return arr;
+}
+
 json train_spec_to_json(const llmoo::oom::CompiledTrainSpec& sp) {
     json attrs = json::object();
     for (const auto& [k, v] : sp.dataset_attrs) {
@@ -1502,6 +1532,7 @@ const char* llmoo_lsp_analyze(const char* path, const char* source) {
         {"formatted_diagnostics", formatted},
         {"inlay_hints",           j_hints},
         {"symbols",               j_syms},
+        {"arch_highlights",       arch_highlights_to_json(res.arch_highlights)},
     });
 }
 

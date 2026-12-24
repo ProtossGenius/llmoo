@@ -98,7 +98,8 @@ struct SymbolInfo {
 
 struct ReferenceInfo {
     SourceSpan span;
-    size_t     symbol_idx = 0; // index into TypeCheckResult::symbols
+    size_t     symbol_idx    = 0; // index into TypeCheckResult::symbols
+    bool       is_member_ref = false; // true for `a.foo` / `b.bar` Member expressions
 };
 
 struct HoverEntry {
@@ -127,6 +128,19 @@ struct ImportLink {
     SourceSpan  target_span; // {0,0,0,0} for import path; imported `fn forward` name_span for calls/alias
 };
 
+struct ArchHighlightSymbol {
+    std::string              id;             // unique id: e.g. "in_dim", "fc1", "blk.attn_q"
+    std::string              name;           // identifier name: e.g. "in_dim", "fc1", "attn_q"
+    std::string              kind;           // "param" | "weight" | "cache" | "prefix" | "layer"
+    std::string              dark_bg;        // resting subtle dark tint "#rrggbb"
+    std::string              bright_bg;      // cursor-active vivid background "#rrggbb"
+    std::string              bright_border;  // cursor-active crisp border "#rrggbb"
+    std::string              bright_fg;      // cursor-active foreground "#ffffff"
+    std::vector<std::string> related_ids;    // active bright symbol ids when cursor is on this symbol
+    std::vector<SourceSpan>  ranges;         // all painted identifier occurrences across entire file
+    std::vector<SourceSpan>  trigger_ranges; // all cursor trigger spans (ranges + tensor/prefix strings)
+};
+
 struct TypeCheckResult {
     bool                                                     ok = false;
     std::vector<Diagnostic>                                  diagnostics;
@@ -134,6 +148,7 @@ struct TypeCheckResult {
     std::vector<ReferenceInfo>                               references;
     std::vector<HoverEntry>                                  hovers;
     std::vector<InlayHintEntry>                              inlay_hints;
+    std::vector<ArchHighlightSymbol>                         arch_highlights;
     std::unordered_map<std::string, SymbolInfo>              arch_members;
     std::unordered_map<std::string, std::vector<SymbolInfo>> layer_members;
     std::vector<BuiltinOpDoc>                                imported_op_docs;

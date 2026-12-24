@@ -1500,6 +1500,29 @@ json make_lsp_diag_json(const Diagnostic& d) {
     return j;
 }
 
+json arch_highlights_to_json_array(const std::vector<ArchHighlightSymbol>& syms) {
+    json arr = json::array();
+    for (const auto& s : syms) {
+        json ranges = json::array();
+        for (const auto& sp : s.ranges) ranges.push_back(span_to_range(sp));
+        json trig = json::array();
+        for (const auto& sp : s.trigger_ranges) trig.push_back(span_to_range(sp));
+        arr.push_back({
+            {"id",            s.id},
+            {"name",          s.name},
+            {"kind",          s.kind},
+            {"darkBg",        s.dark_bg},
+            {"brightBg",      s.bright_bg},
+            {"brightBorder",  s.bright_border},
+            {"brightFg",      s.bright_fg},
+            {"relatedIds",    s.related_ids},
+            {"ranges",        std::move(ranges)},
+            {"triggerRanges", std::move(trig)},
+        });
+    }
+    return arr;
+}
+
 } // namespace
 
 void OomLspSession::set_virtual_file(const std::string& path, const std::string& content) {
@@ -1688,6 +1711,16 @@ LspAnalysisResult OomLspSession::analyze_internal(const std::string& uri, const 
                                return spans_equal(h.span, st.mod.use_attr_span);
                            }),
             st.tc.hovers.end());
+        for (auto& ah : st.tc.arch_highlights) {
+            ah.ranges.erase(
+                std::remove_if(ah.ranges.begin(), ah.ranges.end(),
+                               [&](const SourceSpan& sp) { return spans_equal(sp, st.mod.use_attr_span); }),
+                ah.ranges.end());
+            ah.trigger_ranges.erase(
+                std::remove_if(ah.trigger_ranges.begin(), ah.trigger_ranges.end(),
+                               [&](const SourceSpan& sp) { return spans_equal(sp, st.mod.use_attr_span); }),
+                ah.trigger_ranges.end());
+        }
     }
     if (!use_hover_md.empty()) {
         st.tc.hovers.push_back({st.mod.use_attr_span, use_hover_md});
@@ -1709,6 +1742,7 @@ LspAnalysisResult OomLspSession::analyze_internal(const std::string& uri, const 
     out.symbols               = st.tc.symbols;
     out.hovers                = st.tc.hovers;
     out.inlay_hints           = st.tc.inlay_hints;
+    out.arch_highlights       = st.tc.arch_highlights;
 
     docs_[uri] = std::move(st);
     return out;
@@ -2822,6 +2856,31 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                 }}
             }},
         }}));
+    }
+
+    if (method == "oom/archHighlights") {
+        std::string uri;
+        if (params.contains("textDocument") && params["textDocument"].is_object()) {
+            uri = params["textDocument"].value("uri", "");
+        } else if (params.contains("uri") && params["uri"].is_string()) {
+            uri = params["uri"].get<std::string>();
+        }
+
+        if (params.contains("text") && params["text"].is_string()) {
+            const std::string src = params["text"].get<std::string>();
+            auto it = docs_.find(uri);
+            if (it != docs_.end() && it->second.text == src) {
+                return make_resp({{"symbols", arch_highlights_to_json_array(it->second.tc.arch_highlights)}});
+            }
+            LspAnalysisResult res = analyze_internal(uri, src);
+            return make_resp({{"symbols", arch_highlights_to_json_array(res.arch_highlights)}});
+        }
+
+        auto it = docs_.find(uri);
+        if (it == docs_.end()) {
+            return make_resp({{"symbols", json::array()}});
+        }
+        return make_resp({{"symbols", arch_highlights_to_json_array(it->second.tc.arch_highlights)}});
     }
 
     if (method == "oom/syncUse" || method == "oom/expandUse") {
