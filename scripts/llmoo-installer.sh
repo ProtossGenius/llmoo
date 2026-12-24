@@ -506,12 +506,12 @@ install_from_extracted_dir() {
   fi
 
   # Colocate mlx.metallib alongside installed binaries so MLX finds Metal shaders standalone
-  if [ -f "${bin_src}/mlx.metallib" ]; then
+  if [ -f "${stage}/lib/mlx.metallib" ]; then
     rm -f "${FINAL_BIN_DIR}/mlx.metallib"
-    cp -f "${bin_src}/mlx.metallib" "${FINAL_BIN_DIR}/mlx.metallib"
-  elif [ -f "${stage}/lib/mlx.metallib" ]; then
+    cp -fL "${stage}/lib/mlx.metallib" "${FINAL_BIN_DIR}/mlx.metallib"
+  elif [ -f "${bin_src}/mlx.metallib" ]; then
     rm -f "${FINAL_BIN_DIR}/mlx.metallib"
-    cp -f "${stage}/lib/mlx.metallib" "${FINAL_BIN_DIR}/mlx.metallib"
+    cp -fL "${bin_src}/mlx.metallib" "${FINAL_BIN_DIR}/mlx.metallib"
   fi
 
   # Copy arch/*.oom (chmod +x for shebang execution) & arch/blocks/*.oom

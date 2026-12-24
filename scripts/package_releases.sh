@@ -229,14 +229,20 @@ for item in "${PLAN[@]}"; do
     zig_triple="$( [ "${arch_t}" = "arm64" ] && echo "aarch64-linux-gnu" || echo "x86_64-linux-gnu" )"
     zig_cc="${bdir}/zig_cc.sh"
     zig_cxx="${bdir}/zig_cxx.sh"
+    zig_ar="${bdir}/zig_ar.sh"
+    zig_ranlib="${bdir}/zig_ranlib.sh"
     printf '#!/usr/bin/env bash\nexec "%s" cc -target %s "$@"\n' "${zig_bin}" "${zig_triple}" > "${zig_cc}"
     printf '#!/usr/bin/env bash\nexec "%s" c++ -target %s "$@"\n' "${zig_bin}" "${zig_triple}" > "${zig_cxx}"
-    chmod +x "${zig_cc}" "${zig_cxx}"
+    printf '#!/usr/bin/env bash\nexec "%s" ar "$@"\n' "${zig_bin}" > "${zig_ar}"
+    printf '#!/usr/bin/env bash\nexec "%s" ranlib "$@"\n' "${zig_bin}" > "${zig_ranlib}"
+    chmod +x "${zig_cc}" "${zig_cxx}" "${zig_ar}" "${zig_ranlib}"
     cmake_args+=(
       -DCMAKE_SYSTEM_NAME=Linux
       -DCMAKE_SYSTEM_PROCESSOR="${arch_t}"
       -DCMAKE_C_COMPILER="${zig_cc}"
       -DCMAKE_CXX_COMPILER="${zig_cxx}"
+      -DCMAKE_AR="${zig_ar}"
+      -DCMAKE_RANLIB="${zig_ranlib}"
       -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath,\$ORIGIN/../lib"
     )
   elif [ "${os_t}" = "linux" ]; then
@@ -279,12 +285,12 @@ for item in "${PLAN[@]}"; do
     fi
   done
 
-  # Bundle mlx.metallib if present in MLX build dir
+  # Bundle mlx.metallib once in lib/ and symlink from bin/ (zero duplication, works standalone)
   if [ "${b_lc}" = "mlx" ]; then
     while IFS= read -r mlib; do
       [ -f "${mlib}" ] || continue
       cp -f "${mlib}" "${stage}/lib/$(basename "${mlib}")"
-      cp -f "${mlib}" "${stage}/bin/$(basename "${mlib}")"
+      ln -sf "../lib/$(basename "${mlib}")" "${stage}/bin/$(basename "${mlib}")"
     done < <(find "${bdir}" -name 'mlx.metallib' -type f 2>/dev/null)
   fi
 
