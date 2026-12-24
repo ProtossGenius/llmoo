@@ -3787,6 +3787,454 @@ fn tune_local(s: ComputeSchedule, a: Arch) {
       }
     }
 
+    // =========================================================================
+    // 9k. Code Page 「⚙ 编译加载」 Button (#btn-code-compile), Immediate Jump to Run Page,
+    //     Gray Disabled + Spinning Circle (.is-compile-loading + .compile-spinner),
+    //     Post-Compile 「准备加载权重...」 Animated 3 Dots (.animated-dots i) on Mobile & Desktop
+    // =========================================================================
+    // 9k-1. Mobile viewport (390x844 & 375x667) starting on data-mobile-view="code"
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    await cdp.evalJs(`(() => {
+      window.__llmooStudio.setLanguage('zh', { persist: false, updateUrl: false });
+      window.__llmooStudio.openFile('arch/llama2c.oom');
+      window.__llmooStudio.setMobileTab('code');
+      const tc = document.getElementById('toast-container');
+      if (tc) tc.innerHTML = '';
+    })()`);
+    await sleep(100);
+
+    const mobileCodePre = await cdp.evalJs(`(() => {
+      const btn = document.getElementById('btn-code-compile');
+      const header = document.querySelector('#left-pane > header.pane-header.left-header');
+      const r = btn ? btn.getBoundingClientRect() : null;
+      const hr = header ? header.getBoundingClientRect() : null;
+      return {
+        view: document.getElementById('studio-shell')?.getAttribute('data-mobile-view'),
+        exists: Boolean(btn),
+        inRightGroup: Boolean(document.querySelector('#left-pane > header.pane-header.left-header > .header-right-group #btn-code-compile')),
+        text: btn ? btn.textContent.trim() : '',
+        disabled: btn ? btn.disabled : true,
+        hasBusyClass: btn ? btn.classList.contains('is-compile-loading') : true,
+        rect: r ? { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height } : null,
+        headerRect: hr ? { left: hr.left, right: hr.right, height: hr.height } : null,
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      };
+    })()`);
+    assert(
+      mobileCodePre.view === 'code' &&
+        mobileCodePre.exists &&
+        mobileCodePre.inRightGroup &&
+        mobileCodePre.text.includes('编译加载') &&
+        !mobileCodePre.disabled &&
+        !mobileCodePre.hasBusyClass &&
+        mobileCodePre.rect &&
+        mobileCodePre.rect.width >= 55 &&
+        mobileCodePre.rect.height >= 22 &&
+        mobileCodePre.rect.left >= 0 &&
+        mobileCodePre.rect.right <= mobileCodePre.innerWidth + 0.5 &&
+        mobileCodePre.scrollWidth <= mobileCodePre.innerWidth,
+      'Mobile 390x844 Code page #btn-code-compile layout failed: ' + JSON.stringify(mobileCodePre)
+    );
+
+    if (SHOT_DIR) {
+      await sleep(60);
+      await cdp.screenshot(path.join(SHOT_DIR, 'shot_v10_mobile_code_compile_btn.png'));
+    }
+
+    // Verify 375x667 mobile Code header also has zero horizontal overflow & unclipped #btn-code-compile
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 375,
+      height: 667,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    await sleep(60);
+    const mobile375Check = await cdp.evalJs(`(() => {
+      const btn = document.getElementById('btn-code-compile');
+      const r = btn ? btn.getBoundingClientRect() : null;
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        rect: r ? { left: r.left, right: r.right, width: r.width, height: r.height } : null,
+      };
+    })()`);
+    assert(
+      mobile375Check.scrollWidth <= mobile375Check.innerWidth &&
+        mobile375Check.rect &&
+        mobile375Check.rect.width >= 55 &&
+        mobile375Check.rect.right <= mobile375Check.innerWidth + 0.5,
+      'Mobile 375x667 Code page #btn-code-compile overflow/clipping detected: ' + JSON.stringify(mobile375Check)
+    );
+
+    // Switch back to 390x844 mobile & click #btn-code-compile -> observe REAL compiling -> preparing_weights -> idle transitions!
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    await sleep(60);
+
+    const mobileCompileLifecycle = await cdp.evalJs(`(async () => {
+      const shell = document.getElementById('studio-shell');
+      const btnCode = document.getElementById('btn-code-compile');
+      const btnRun = document.getElementById('btn-compile');
+      const actPhase = document.getElementById('activity-phase');
+      const tabRun = document.getElementById('mobile-tab-run');
+
+      function inspectButton(el) {
+        if (!el) return null;
+        const cs = window.getComputedStyle(el);
+        const spinner = el.querySelector('.compile-spinner');
+        const spinnerCs = spinner ? window.getComputedStyle(spinner) : null;
+        const dots = Array.from(el.querySelectorAll('.animated-dots i'));
+        const dotDelays = dots.map((d) => window.getComputedStyle(d).animationDelay);
+        const dotNames = dots.map((d) => window.getComputedStyle(d).animationName);
+        return {
+          disabled: el.disabled,
+          busyClass: el.classList.contains('is-compile-loading'),
+          phaseAttr: el.dataset.compilePhase || '',
+          text: el.textContent.trim(),
+          cursor: cs.cursor,
+          bgImage: cs.backgroundImage,
+          bgColor: cs.backgroundColor,
+          hasSpinner: Boolean(spinner),
+          spinnerAnim: spinnerCs ? spinnerCs.animationName : '',
+          dotCount: dots.length,
+          dotChars: dots.map((d) => d.textContent),
+          dotDelays,
+          dotNames,
+        };
+      }
+
+      const records = {
+        immediateView: null,
+        immediateRunTabActive: false,
+        sawCompiling: null,
+        sawPreparingWeights: null,
+        sawActivityPreparing: null,
+      };
+
+      function capture() {
+        const st = window.__llmooStudio.getState();
+        const cInfo = inspectButton(btnCode);
+        const rInfo = inspectButton(btnRun);
+        const phaseTxt = actPhase ? actPhase.textContent.trim() : '';
+        const phaseDots = actPhase ? actPhase.querySelectorAll('.animated-dots i').length : 0;
+
+        if (!records.sawCompiling && st.compilePhase === 'compiling') {
+          records.sawCompiling = {
+            view: shell?.getAttribute('data-mobile-view'),
+            busy: st.compileLoadingBusy,
+            codeBtn: cInfo,
+            runBtn: rInfo,
+          };
+        }
+        if (!records.sawPreparingWeights && st.compilePhase === 'preparing_weights') {
+          records.sawPreparingWeights = {
+            view: shell?.getAttribute('data-mobile-view'),
+            busy: st.compileLoadingBusy,
+            scrollWidth: document.documentElement.scrollWidth,
+            innerWidth: window.innerWidth,
+            codeBtn: cInfo,
+            runBtn: rInfo,
+          };
+        }
+        if (!records.sawActivityPreparing && phaseTxt.includes('准备加载权重') && phaseDots === 3) {
+          records.sawActivityPreparing = { phaseTxt, phaseDots };
+        }
+      }
+
+      const obs = new MutationObserver(capture);
+      obs.observe(btnRun, { attributes: true, childList: true, subtree: true });
+      obs.observe(btnCode, { attributes: true, childList: true, subtree: true });
+      if (actPhase) obs.observe(actPhase, { childList: true, subtree: true, characterData: true });
+
+      btnCode.click();
+      records.immediateView = shell?.getAttribute('data-mobile-view');
+      records.immediateRunTabActive = Boolean(tabRun && tabRun.classList.contains('active'));
+      capture();
+
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline) {
+        capture();
+        const st = window.__llmooStudio.getState();
+        if (!st.compileLoadingBusy && st.compilePhase === 'idle' && records.sawPreparingWeights) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      obs.disconnect();
+
+      const finalSt = window.__llmooStudio.getState();
+      return {
+        records,
+        finalBusy: finalSt.compileLoadingBusy,
+        finalPhase: finalSt.compilePhase,
+        finalView: shell?.getAttribute('data-mobile-view'),
+        finalActiveModel: finalSt.activeModel,
+        finalCodeBtn: inspectButton(btnCode),
+        finalRunBtn: inspectButton(btnRun),
+      };
+    })()`);
+
+    const mComp = mobileCompileLifecycle.records.sawCompiling;
+    const mPrep = mobileCompileLifecycle.records.sawPreparingWeights;
+    const mAct = mobileCompileLifecycle.records.sawActivityPreparing;
+    const isGrayBtn = (b) =>
+      Boolean(
+        b &&
+          b.disabled &&
+          b.busyClass &&
+          b.cursor === 'not-allowed' &&
+          b.hasSpinner &&
+          b.spinnerAnim === 'llmoo-spin' &&
+          (b.bgImage.includes('75, 85, 99') || b.bgColor.includes('75, 85, 99'))
+      );
+
+    assert(
+      mobileCompileLifecycle.records.immediateView === 'run' &&
+        mobileCompileLifecycle.records.immediateRunTabActive &&
+        mComp &&
+        mComp.busy &&
+        isGrayBtn(mComp.codeBtn) &&
+        isGrayBtn(mComp.runBtn) &&
+        mComp.codeBtn.text.includes('编译中') &&
+        mComp.runBtn.text.includes('编译中'),
+      'Mobile #btn-code-compile jump-to-run or compiling state failed: ' + JSON.stringify(mobileCompileLifecycle)
+    );
+    assert(
+      mPrep &&
+        mPrep.view === 'run' &&
+        mPrep.busy &&
+        mPrep.scrollWidth <= mPrep.innerWidth &&
+        isGrayBtn(mPrep.codeBtn) &&
+        isGrayBtn(mPrep.runBtn) &&
+        mPrep.codeBtn.text.includes('准备加载权重') &&
+        mPrep.runBtn.text.includes('准备加载权重') &&
+        mPrep.codeBtn.dotCount === 3 &&
+        mPrep.runBtn.dotCount === 3 &&
+        JSON.stringify(mPrep.runBtn.dotChars) === JSON.stringify(['.', '.', '.']) &&
+        JSON.stringify(mPrep.runBtn.dotDelays) === JSON.stringify(['0s', '0.22s', '0.44s']) &&
+        mPrep.runBtn.dotNames.every((n) => n === 'llmoo-dot-blink') &&
+        mAct &&
+        mAct.phaseTxt.includes('准备加载权重') &&
+        mAct.phaseDots === 3,
+      'Mobile preparing_weights gray spinning + animated 3 dots verification failed: ' + JSON.stringify(mobileCompileLifecycle)
+    );
+    assert(
+      !mobileCompileLifecycle.finalBusy &&
+        mobileCompileLifecycle.finalPhase === 'idle' &&
+        mobileCompileLifecycle.finalActiveModel?.arch === 'llama2c' &&
+        !mobileCompileLifecycle.finalCodeBtn.disabled &&
+        !mobileCompileLifecycle.finalCodeBtn.busyClass &&
+        !mobileCompileLifecycle.finalCodeBtn.hasSpinner &&
+        mobileCompileLifecycle.finalCodeBtn.dotCount === 0 &&
+        mobileCompileLifecycle.finalCodeBtn.text.includes('编译加载') &&
+        !mobileCompileLifecycle.finalRunBtn.disabled &&
+        !mobileCompileLifecycle.finalRunBtn.busyClass &&
+        !mobileCompileLifecycle.finalRunBtn.hasSpinner &&
+        mobileCompileLifecycle.finalRunBtn.dotCount === 0 &&
+        mobileCompileLifecycle.finalRunBtn.text.includes('编译加载'),
+      'Mobile post-compile button restoration to idle failed: ' + JSON.stringify(mobileCompileLifecycle)
+    );
+
+    // Capture Mobile 390x844 Run page screenshot showing gray spinning 「准备加载权重...」 button & activity bar
+    if (SHOT_DIR) {
+      await cdp.evalJs(`(() => {
+        const tc = document.getElementById('toast-container');
+        if (tc) tc.innerHTML = '';
+        const rp = document.getElementById('right-pane');
+        if (rp) rp.scrollTop = 0;
+        window.__llmooStudio.setCompileButtonsState('preparing_weights', 'models/llama2c/stories260K.bin');
+      })()`);
+      await sleep(360);
+      await cdp.screenshot(path.join(SHOT_DIR, 'shot_v10_mobile_preparing_weights.png'));
+      await cdp.evalJs(`window.__llmooStudio.setCompileButtonsState('idle')`);
+      await sleep(40);
+    }
+
+    // 9k-2. Desktop viewport (1440x900): both #btn-code-compile & #btn-compile visible simultaneously,
+    //       EN lifecycle + live language toggle preservation + error/large-template non-stuck exit paths
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await cdp.evalJs(`(() => {
+      window.__llmooStudio.setLanguage('en', { persist: false, updateUrl: false });
+      window.__llmooStudio.setSidebarTab('vfs');
+      window.__llmooStudio.openFile('arch/whisper.oom');
+    })()`);
+    await sleep(80);
+
+    const desktopLifecycle = await cdp.evalJs(`(async () => {
+      const btnCode = document.getElementById('btn-code-compile');
+      const btnRun = document.getElementById('btn-compile');
+      const actPhase = document.getElementById('activity-phase');
+      const cr = btnCode.getBoundingClientRect();
+      const rr = btnRun.getBoundingClientRect();
+
+      let sawEnCompiling = false;
+      let sawEnPreparing = false;
+      let sawEnActivityPrep = false;
+
+      function snap() {
+        const st = window.__llmooStudio.getState();
+        if (
+          st.compilePhase === 'compiling' &&
+          btnCode.disabled &&
+          btnRun.disabled &&
+          btnCode.classList.contains('is-compile-loading') &&
+          btnRun.classList.contains('is-compile-loading') &&
+          btnCode.querySelector('.compile-spinner') &&
+          btnRun.querySelector('.compile-spinner') &&
+          btnCode.textContent.includes('Compiling') &&
+          btnRun.textContent.includes('Compiling')
+        ) {
+          sawEnCompiling = true;
+        }
+        if (
+          st.compilePhase === 'preparing_weights' &&
+          btnCode.disabled &&
+          btnRun.disabled &&
+          btnCode.classList.contains('is-compile-loading') &&
+          btnRun.classList.contains('is-compile-loading') &&
+          btnCode.querySelector('.compile-spinner') &&
+          btnRun.querySelector('.compile-spinner') &&
+          btnCode.querySelectorAll('.animated-dots i').length === 3 &&
+          btnRun.querySelectorAll('.animated-dots i').length === 3 &&
+          btnCode.textContent.includes('Preparing weights') &&
+          btnRun.textContent.includes('Preparing weights')
+        ) {
+          sawEnPreparing = true;
+        }
+        if (
+          actPhase &&
+          actPhase.textContent.includes('Preparing weights') &&
+          actPhase.querySelectorAll('.animated-dots i').length === 3
+        ) {
+          sawEnActivityPrep = true;
+        }
+      }
+
+      const obs = new MutationObserver(snap);
+      obs.observe(btnCode, { attributes: true, childList: true, subtree: true });
+      obs.observe(btnRun, { attributes: true, childList: true, subtree: true });
+      if (actPhase) obs.observe(actPhase, { childList: true, subtree: true, characterData: true });
+
+      btnCode.click();
+      snap();
+
+      const deadline = Date.now() + 15000;
+      while (Date.now() < deadline) {
+        snap();
+        const st = window.__llmooStudio.getState();
+        if (!st.compileLoadingBusy && st.compilePhase === 'idle' && sawEnPreparing) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      obs.disconnect();
+
+      // Verify language toggle preserves busy UI when compiling/preparing_weights
+      window.__llmooStudio.setCompileButtonsState('preparing_weights', 'models/levels/tiny_whisper.safetensors');
+      window.__llmooStudio.setLanguage('zh', { persist: false, updateUrl: false });
+      const langSwitchPreserved = {
+        busy: window.__llmooStudio.getState().compileLoadingBusy,
+        phase: window.__llmooStudio.getState().compilePhase,
+        codeDisabled: btnCode.disabled,
+        runDisabled: btnRun.disabled,
+        codeBusyCls: btnCode.classList.contains('is-compile-loading'),
+        runBusyCls: btnRun.classList.contains('is-compile-loading'),
+        codeText: btnCode.textContent.trim(),
+        runText: btnRun.textContent.trim(),
+        codeDots: btnCode.querySelectorAll('.animated-dots i').length,
+        runDots: btnRun.querySelectorAll('.animated-dots i').length,
+        actText: actPhase ? actPhase.textContent.trim() : '',
+        actDots: actPhase ? actPhase.querySelectorAll('.animated-dots i').length : 0,
+      };
+      window.__llmooStudio.setCompileButtonsState('idle');
+
+      // Verify error exit path never leaves buttons stuck disabled
+      const brokenRes = await (async () => {
+        window.__llmooStudio.openFile('custom_lab/v1/my_net.oom');
+        const orig = window.__llmooStudio.getEditorSource();
+        window.__llmooStudio.setEditorSource('fn broken( { invalid syntax');
+        const r = await window.__llmooStudio.compileCurrent();
+        window.__llmooStudio.setEditorSource(orig);
+        return {
+          ok: Boolean(r && r.ok),
+          busy: window.__llmooStudio.getState().compileLoadingBusy,
+          codeDisabled: btnCode.disabled,
+          runDisabled: btnRun.disabled,
+        };
+      })();
+
+      // Verify large unmapped model template exit path never leaves buttons stuck disabled
+      const largeUnmappedRes = await (async () => {
+        window.__llmooStudio.openFile('arch/qwen3.oom');
+        const r = await window.__llmooStudio.compileCurrent();
+        return {
+          ok: Boolean(r && r.ok),
+          busy: window.__llmooStudio.getState().compileLoadingBusy,
+          codeDisabled: btnCode.disabled,
+          runDisabled: btnRun.disabled,
+        };
+      })();
+
+      return {
+        bothVisible: cr.width > 50 && cr.height >= 22 && rr.width > 50 && rr.height >= 22,
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        sawEnCompiling,
+        sawEnPreparing,
+        sawEnActivityPrep,
+        activeModelArch: window.__llmooStudio.getState().activeModel?.arch,
+        langSwitchPreserved,
+        brokenRes,
+        largeUnmappedRes,
+      };
+    })()`);
+    assert(
+      desktopLifecycle.bothVisible &&
+        desktopLifecycle.scrollWidth <= desktopLifecycle.innerWidth &&
+        desktopLifecycle.sawEnCompiling &&
+        desktopLifecycle.sawEnPreparing &&
+        desktopLifecycle.sawEnActivityPrep &&
+        desktopLifecycle.activeModelArch === 'whisper' &&
+        desktopLifecycle.langSwitchPreserved.busy &&
+        desktopLifecycle.langSwitchPreserved.phase === 'preparing_weights' &&
+        desktopLifecycle.langSwitchPreserved.codeDisabled &&
+        desktopLifecycle.langSwitchPreserved.runDisabled &&
+        desktopLifecycle.langSwitchPreserved.codeBusyCls &&
+        desktopLifecycle.langSwitchPreserved.runBusyCls &&
+        desktopLifecycle.langSwitchPreserved.codeText.includes('准备加载权重') &&
+        desktopLifecycle.langSwitchPreserved.runText.includes('准备加载权重') &&
+        desktopLifecycle.langSwitchPreserved.codeDots === 3 &&
+        desktopLifecycle.langSwitchPreserved.runDots === 3 &&
+        desktopLifecycle.langSwitchPreserved.actText.includes('准备加载权重') &&
+        desktopLifecycle.langSwitchPreserved.actDots === 3 &&
+        !desktopLifecycle.brokenRes.ok &&
+        !desktopLifecycle.brokenRes.busy &&
+        !desktopLifecycle.brokenRes.codeDisabled &&
+        !desktopLifecycle.brokenRes.runDisabled &&
+        desktopLifecycle.largeUnmappedRes.ok &&
+        !desktopLifecycle.largeUnmappedRes.busy &&
+        !desktopLifecycle.largeUnmappedRes.codeDisabled &&
+        !desktopLifecycle.largeUnmappedRes.runDisabled,
+      'Desktop #btn-code-compile EN lifecycle / i18n preservation / exit-path guards failed: ' + JSON.stringify(desktopLifecycle)
+    );
+    console.log('[e2e] 9k. Code page 「⚙ 编译加载」 button (#btn-code-compile) + Mobile jump-to-run + Gray spinning .is-compile-loading + 「准备加载权重...」 3 animated dots (Mobile 390/375 & Desktop 1440 ZH/EN + exit guards) PASS');
+
     assert(externalRequests.length === 0, 'Forbidden external network requests detected: ' + JSON.stringify(externalRequests));
     assert(pageErrors.length === 0, 'Uncaught page errors: ' + JSON.stringify(pageErrors));
     assert(consoleErrors.length === 0, 'Console errors: ' + JSON.stringify(consoleErrors));
