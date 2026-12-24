@@ -1328,20 +1328,51 @@ public:
         }
 
         push_scope();
-        bool bound_primary_input = false;
         for (const auto& p : mod_.forward_fn.params) {
             if (p.is_arch) {
                 RtVal av;
                 av.kind = RtVal::Kind::Arch;
                 set_var(p.name, av);
-            } else {
-                std::string slot_name = p.name;
-                DType slot_dt = p.tensor_type.has_value() ? p.tensor_type->dtype : DType::F32;
-                if (!bound_primary_input && p.tensor_type.has_value()) {
-                    bound_primary_input = true;
-                    slot_name = (slot_dt == DType::I32 || slot_dt == DType::I64) ? "tokens" : "inputs";
+            }
+        }
+
+        auto try_eval_concrete_dim = [&](const DimExpr& de) -> int {
+            if (de.is_ellipsis) return 0;
+            const ExprPtr& expr = de.is_wildcard ? de.default_expr : de.expr;
+            if (!expr) return 0;
+            std::string tmp_err;
+            RtVal v = eval_expr(expr, tmp_err);
+            if (!tmp_err.empty()) return 0;
+            if (v.kind == RtVal::Kind::Int || v.kind == RtVal::Kind::Float) {
+                const int64_t iv = v.as_int();
+                if (iv > 0 && iv <= 2147483647LL) return static_cast<int>(iv);
+            }
+            return 0;
+        };
+
+        bool bound_primary_input = false;
+        for (const auto& p : mod_.forward_fn.params) {
+            if (p.is_arch) continue;
+            std::string slot_name = p.name;
+            DType slot_dt = p.tensor_type.has_value() ? p.tensor_type->dtype : DType::F32;
+            if (!bound_primary_input && p.tensor_type.has_value()) {
+                bound_primary_input = true;
+                const bool is_token = (slot_dt == DType::I32 || slot_dt == DType::I64);
+                slot_name = is_token ? "tokens" : "inputs";
+                if (!is_token && !p.tensor_type->dims.empty()) {
+                    const int concrete_in = try_eval_concrete_dim(p.tensor_type->dims.back());
+                    if (concrete_in > 0) {
+                        builder_.ir.input_feature_dim = concrete_in;
+                    }
                 }
-                set_var(p.name, RtVal::make_slot(slot_name, slot_dt));
+            }
+            set_var(p.name, RtVal::make_slot(slot_name, slot_dt));
+        }
+
+        if (mod_.forward_fn.has_return_type && !mod_.forward_fn.return_type.dims.empty()) {
+            const int concrete_out = try_eval_concrete_dim(mod_.forward_fn.return_type.dims.back());
+            if (concrete_out > 0) {
+                builder_.ir.output_feature_dim = concrete_out;
             }
         }
 

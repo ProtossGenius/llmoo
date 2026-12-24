@@ -370,7 +370,9 @@ All built-in loaders read strictly through `FileReadProvider` so Native disk and
 | `ple_layer`, `gated_deltanet`, `qsa_attention`, `sparse_moe` | Hybrid composite blocks | Per-layer N-gram embedding, GDN SSM, Sparse Attention, Top-K MoE |
 
 ### Standard Reusable Custom Blocks (`arch/blocks/*.oom`) & IR Equivalence Folding
-All 8 reusable blocks in `arch/blocks/` pass typechecking with 0 diagnostics and compile with zero abstraction overhead thanks to `compile_ir(...)` Pass 1 (`pass_fold_custom_blocks`) & Pass 5 (`FusedElemChain`):
+`arch/blocks/*.oom` is **strictly for 100% automatically differentiable custom operators** — operators that rely on discrete integer routing/selection and cannot compute automatic backpropagation (such as `sparse_moe`, `topk` + `dispatch_experts`, `where_cond`, `qsa_attention`, `gated_deltanet`, `ple_layer`, `hc_*`) must remain native built-ins (or inference-only graphs without `fn train`; using them alongside `fn train` triggers static error **`E061`**).
+
+All 8 reusable blocks in `arch/blocks/` pass typechecking with 0 diagnostics, support full automatic differentiation on both CPU and WGPU backends, and compile with zero abstraction overhead thanks to `compile_ir(...)` Pass 1 (`pass_fold_custom_blocks`) & Pass 5 (`FusedElemChain`):
 - `arch/blocks/swiglu_ffn.oom`: Rank-polymorphic residual SwiGLU FFN block.
 - `arch/blocks/rmsnorm_block.oom`: Pure `.oom` RMSNorm (`sqr -> reduce_mean -> + eps -> rsqrt -> mul -> mul(w)`), automatically folded to native `RMS_NORM` + `FusedResidualNorm`.
 - `arch/blocks/layernorm_block.oom`: Pure `.oom` LayerNorm, automatically folded to native `LAYER_NORM`.
@@ -442,6 +444,8 @@ error[E034]: Pipeline operator 'linear' must be called with '>>', not as a stand
 | `E055` | `@use` / Training | Invalid `@use(...)` placement (must be directly above `fn arch`, never inside `fn arch` or separated by `import`/`@arch`), or invalid `train_spec(...)` arguments |
 | `E056` | `@use` Sync | `fn arch` conflicts with existing `@use("...")` target model header -> pass `--apply-use` (CLI) or choose **Apply** in Neovim/Web Studio to overwrite `fn arch` while keeping `@use` |
 | `E057` | `@use` Sync | `@use("...")` target model file not found AND no `fn arch` is defined in the script |
+| `E060` | `@optimize` | Cache-algebra soundness error in `@optimize(forward)` (`ServingSchedule`): e.g. `s.page_cache(...)` on a `Set`/`Ring` cache or `s.slot_state_cache(...)` on an `Append` cache |
+| `E061` | Training (Autodiff) | Non-differentiable / discrete-routing operator (`topk`, `dispatch_experts`, `sparse_moe`, `where_cond`, `qsa_attention`, `gated_deltanet`, `ple_layer`, `hc_*`, `cascade_gqa_attention`) used in `fn forward` (or transitively via helper/imported `.oom` ops) while `fn train` is present -> remove non-differentiable ops from training graphs or keep them for inference-only models |
 | `W001` | Training (Warning) | Non-attention inference-only `cache_append`/`cache_ring`/`cache_set` used in `fn forward` while `fn train` is present (autoregressive `causal_lm` Transformers pairing `gqa_attention` + `cache_append` emit 0 warnings) |
 | `W002` | Imports (Warning) | Imported operator declaring weights/caches called inside `for <var> in ...` with no layer/prefix argument and no `{<var>}`/`{l}` placeholder in `mapping` -> pass a layer/index/prefix arg (e.g. `>> op(l)` / `>> op(b)`) or add `{<var>}` to `mapping` |
 

@@ -674,7 +674,12 @@ public:
     }
 };
 
+#define LLMOO_HAS_MULTI_BACKEND_SWITCH 1
+
 // 编译期由 CMake 宏（LLMOO_BACKEND_WGPU / LLMOO_BACKEND_MLX / LLMOO_BACKEND_CUDA / LLMOO_BACKEND_ROCM / LLMOO_BACKEND_CPU）决定后端实现
 std::unique_ptr<Backend> create_backend();
+
+// 始终可用的纯 CPU 参考与训练后端工厂（可与 WGPU 等 GPU 后端共存于同一二进制中，支持运行时无缝切换）
+std::unique_ptr<Backend> create_cpu_backend();
 
 } // namespace llmoo

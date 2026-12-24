@@ -95,7 +95,8 @@ elseif(LLMOO_BACKEND STREQUAL "ROCM")
     list(APPEND LLMOO_BACKEND_SOURCES src/backend/rocm/rocm_backend.hip)
     set(LLMOO_BACKEND_MACRO LLMOO_BACKEND_ROCM)
 elseif(LLMOO_BACKEND STREQUAL "CPU")
-    list(APPEND LLMOO_BACKEND_SOURCES src/backend/cpu/cpu_backend.cpp)
+    # src/backend/cpu/cpu_backend.cpp is unconditionally compiled into `llmoo` so create_cpu_backend()
+    # is always available alongside GPU backends; LLMOO_BACKEND_CPU also enables CPU create_backend().
     set(LLMOO_BACKEND_MACRO LLMOO_BACKEND_CPU)
 elseif(LLMOO_BACKEND STREQUAL "TPU")
     # Configured via cmake/tpu_backend.cmake (PJRT C API + StableHLO MLIR)
@@ -181,6 +182,7 @@ add_library(llmoo STATIC
     src/server/chat_template.cpp
     src/data/mnist_dataset.cpp
     src/data/dataset_registry.cpp
+    src/backend/cpu/cpu_backend.cpp
     "${LLMOO_EMBEDDED_OOM_CPP}"
     ${LLMOO_BACKEND_SOURCES}
 )
@@ -323,6 +325,8 @@ if(LLMOO_BUILD_TESTS)
     llmoo_add_gtest(test_oom_lsp_and_use tests/test_oom_lsp_and_use.cpp llmoo::llmoo)
     target_compile_definitions(test_oom_lsp_and_use PRIVATE LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     llmoo_add_gtest(test_training    tests/test_training.cpp    llmoo::llmoo)
+    llmoo_add_gtest(test_cpu_autodiff_and_multiscale tests/test_cpu_autodiff_and_multiscale.cpp llmoo::llmoo)
+    target_compile_definitions(test_cpu_autodiff_and_multiscale PRIVATE LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     llmoo_add_gtest(test_model_io_formats tests/test_model_io_formats.cpp llmoo::llmoo)
     target_compile_definitions(test_model_io_formats PRIVATE LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     llmoo_add_gtest(test_wgpu_mnist_and_formats tests/test_wgpu_mnist_and_formats.cpp llmoo::llmoo)

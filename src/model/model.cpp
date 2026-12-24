@@ -183,8 +183,12 @@ bool load_path_into_backend(Backend&        backend,
                             int             max_ctx,
                             ModelConfig&    out_cfg,
                             VocabData&      out_vocab,
-                            TensorShapeMap& out_weight_shapes) {
-    if (!path || path[0] == '\0') return false;
+                            TensorShapeMap& out_weight_shapes,
+                            std::string*    out_err = nullptr) {
+    if (!path || path[0] == '\0') {
+        if (out_err) *out_err = "Model path is empty";
+        return false;
+    }
     std::error_code ec;
     if (std::filesystem::is_directory(path, ec)) {
         if (backend.load_gguf(path, max_ctx, out_cfg, out_vocab, out_weight_shapes)) {
@@ -193,26 +197,40 @@ bool load_path_into_backend(Backend&        backend,
         io::ParsedModel parsed;
         std::string err;
         if (!io::load_model_file(path, max_ctx, parsed, &err)) {
-            std::fprintf(stderr, "[llmoo] Failed to load model directory '%s': %s\n", path, err.c_str());
+            std::string msg = std::string("Failed to load model directory '") + path + "': " + err;
+            std::fprintf(stderr, "[llmoo] %s\n", msg.c_str());
+            if (out_err) *out_err = std::move(msg);
             return false;
         }
-        return backend.load_parsed_model(parsed, out_cfg, out_vocab, out_weight_shapes);
+        if (!backend.load_parsed_model(parsed, out_cfg, out_vocab, out_weight_shapes)) {
+            std::string msg = std::string("Backend '") + backend.name() + "' failed to load parsed model directory '" + path + "'";
+            std::fprintf(stderr, "[llmoo] %s\n", msg.c_str());
+            if (out_err) *out_err = std::move(msg);
+            return false;
+        }
+        return true;
     }
 
     io::ParsedModel parsed;
     std::string io_err;
     if (!io::load_model_file(path, max_ctx, parsed, &io_err)) {
-        std::fprintf(stderr, "[llmoo] Failed to load model file '%s': %s\n", path, io_err.c_str());
+        std::string msg = std::string("Failed to load model file '") + path + "': " + io_err;
+        std::fprintf(stderr, "[llmoo] %s\n", msg.c_str());
+        if (out_err) *out_err = std::move(msg);
         return false;
     }
     if (backend.load_parsed_model(parsed, out_cfg, out_vocab, out_weight_shapes)) {
         return true;
     }
     if (parsed.format == io::ModelFileFormat::GGUF) {
-        return backend.load_gguf(path, max_ctx, out_cfg, out_vocab, out_weight_shapes);
+        if (backend.load_gguf(path, max_ctx, out_cfg, out_vocab, out_weight_shapes)) {
+            return true;
+        }
     }
-    std::fprintf(stderr, "[llmoo] Backend '%s' failed to load parsed %s model '%s'\n",
-                 backend.name(), io::model_format_name(parsed.format), path);
+    std::string msg = std::string("Backend '") + backend.name() + "' failed to load parsed " +
+                      io::model_format_name(parsed.format) + " model '" + path + "'";
+    std::fprintf(stderr, "[llmoo] %s\n", msg.c_str());
+    if (out_err) *out_err = std::move(msg);
     return false;
 }
 
@@ -356,9 +374,22 @@ Model::Model() {
 #endif
 }
 
+Model::Model(std::unique_ptr<Backend> custom_backend) {
+    set_backend(std::move(custom_backend));
+}
+
 Model::~Model() = default;
 Model::Model(Model&&) noexcept = default;
 Model& Model::operator=(Model&&) noexcept = default;
+
+void Model::set_backend(std::unique_ptr<Backend> custom_backend) {
+    remote_.reset();
+    backend_             = std::move(custom_backend);
+    force_local_backend_ = (backend_ != nullptr);
+    if (backend_ && mtp_enabled_) {
+        backend_->set_mtp_config(mtp_enabled_, mtp_n_drafts_);
+    }
+}
 
 void Model::ensure_local_backend() {
     if (!backend_) {
@@ -371,6 +402,7 @@ void Model::ensure_local_backend() {
 
 bool Model::try_init_remote(const char* model_path, const char* oom_path, int max_ctx) {
 #if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
+    if (force_local_backend_) return false;
     if (!model_path || model_path[0] == '\0') return false;
     if (is_in_server_process() || is_server_proxy_disabled()) return false;
     const std::string srv_url = discover_running_server_url();
@@ -462,6 +494,7 @@ bool Model::has_mtp() const noexcept {
 }
 
 bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
+    last_error_.clear();
     remote_.reset();
     weight_shapes_.clear();
     cfg_.clear();
@@ -474,7 +507,11 @@ bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
     }
 
     ensure_local_backend();
-    if (!load_path_into_backend(*backend_, gguf_path, max_ctx, cfg_, vocab_, weight_shapes_)) {
+    if (!backend_) {
+        last_error_ = "No active compute backend";
+        return false;
+    }
+    if (!load_path_into_backend(*backend_, gguf_path, max_ctx, cfg_, vocab_, weight_shapes_, &last_error_)) {
         return false;
     }
     std::error_code tok_ec;
@@ -500,15 +537,16 @@ bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
             if (std::filesystem::exists(local_oom, ec)) {
                 std::string oom_err;
                 if (!oom::compile_oom_file_to_ir(local_oom.string(), cfg_, weight_shapes_, ir, &oom_err)) {
-                    std::fprintf(stderr, "[llmoo] Failed to compile %s: %s\n",
-                                 local_oom.c_str(), oom_err.c_str());
+                    last_error_ = "Failed to compile " + local_oom.string() + ": " + oom_err;
+                    std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
                     return false;
                 }
                 loaded_local_oom = true;
             }
         }
         if (!loaded_local_oom && !ArchRegistry::instance().build(cfg_.arch, cfg_, weight_shapes_, ir)) {
-            std::fprintf(stderr, "[llmoo] Unregistered arch '%s' and no custom IR provided\n", cfg_.arch.c_str());
+            last_error_ = "Unregistered arch '" + cfg_.arch + "' and no custom IR provided";
+            std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
             return false;
         }
     }
@@ -516,15 +554,24 @@ bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
     std::string err;
     const TargetCapabilities caps = backend_->capabilities();
     if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
-        std::fprintf(stderr, "[llmoo] IR compile failed: %s\n", err.c_str());
+        last_error_ = "IR compile failed: " + err;
+        std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
 
-    return backend_->init_caches(compiled_);
+    if (!backend_->init_caches(compiled_)) {
+        last_error_ = std::string("Backend '") + backend_->name() + "' failed to initialize caches";
+        return false;
+    }
+    return true;
 }
 
 bool Model::init_from_oom(const char* model_path, const char* oom_path, int max_ctx) {
-    if (!model_path || !oom_path) return false;
+    last_error_.clear();
+    if (!model_path || !oom_path) {
+        last_error_ = "init_from_oom requires non-null model_path and oom_path";
+        return false;
+    }
     remote_.reset();
     weight_shapes_.clear();
     cfg_.clear();
@@ -537,7 +584,11 @@ bool Model::init_from_oom(const char* model_path, const char* oom_path, int max_
     }
 
     ensure_local_backend();
-    if (!load_path_into_backend(*backend_, model_path, max_ctx, cfg_, vocab_, weight_shapes_)) {
+    if (!backend_) {
+        last_error_ = "No active compute backend";
+        return false;
+    }
+    if (!load_path_into_backend(*backend_, model_path, max_ctx, cfg_, vocab_, weight_shapes_, &last_error_)) {
         return false;
     }
     std::error_code tok_ec;
@@ -556,14 +607,16 @@ bool Model::init_from_oom(const char* model_path, const char* oom_path, int max_
     std::string err;
 #ifdef LLMOO_HAS_SHEBANG_AND_ARCH_ENV
     if (!oom::compile_oom_file_to_ir(oom_path, cfg_, weight_shapes_, ir, &err)) {
-        std::fprintf(stderr, "[llmoo] Failed to compile .oom script '%s': %s\n", oom_path, err.c_str());
+        last_error_ = std::string("Failed to compile .oom script '") + oom_path + "': " + err;
+        std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
 #else
     {
         std::ifstream ifs(oom_path);
         if (!ifs.is_open()) {
-            std::fprintf(stderr, "[llmoo] Failed to open .oom script '%s'\n", oom_path);
+            last_error_ = std::string("Failed to open .oom script '") + oom_path + "'";
+            std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
             return false;
         }
         std::ostringstream oss;
@@ -571,7 +624,8 @@ bool Model::init_from_oom(const char* model_path, const char* oom_path, int max_
         const std::string cleaned = strip_hash_comments_compat(oss.str());
         const std::string base_dir = std::filesystem::path(oom_path).parent_path().string();
         if (!oom::compile_oom_to_ir(cleaned, cfg_, weight_shapes_, ir, &err, base_dir)) {
-            std::fprintf(stderr, "[llmoo] Failed to compile .oom script '%s': %s\n", oom_path, err.c_str());
+            last_error_ = std::string("Failed to compile .oom script '") + oom_path + "': " + err;
+            std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
             return false;
         }
     }
@@ -579,10 +633,15 @@ bool Model::init_from_oom(const char* model_path, const char* oom_path, int max_
 
     const TargetCapabilities caps = backend_->capabilities();
     if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
-        std::fprintf(stderr, "[llmoo] IR compile failed: %s\n", err.c_str());
+        last_error_ = "IR compile failed: " + err;
+        std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
-    return backend_->init_caches(compiled_);
+    if (!backend_->init_caches(compiled_)) {
+        last_error_ = std::string("Backend '") + backend_->name() + "' failed to initialize caches";
+        return false;
+    }
+    return true;
 }
 
 bool Model::init_from_memory(const uint8_t*     data,
@@ -592,9 +651,17 @@ bool Model::init_from_memory(const uint8_t*     data,
                              const uint8_t*     tok_data,
                              size_t             tok_size,
                              const std::string& hint_path) {
+    last_error_.clear();
     remote_.reset();
     ensure_local_backend();
-    if (!backend_ || !data || size == 0) return false;
+    if (!backend_) {
+        last_error_ = "No active compute backend";
+        return false;
+    }
+    if (!data || size == 0) {
+        last_error_ = "init_from_memory received empty model buffer";
+        return false;
+    }
     weight_shapes_.clear();
     cfg_.clear();
     vocab_ = VocabData{};
@@ -604,12 +671,14 @@ bool Model::init_from_memory(const uint8_t*     data,
     io::ParsedModel parsed;
     std::string io_err;
     if (!io::load_model_memory(data, size, max_ctx, parsed, &io_err, tok_data, tok_size, hint_path)) {
-        std::fprintf(stderr, "[llmoo] init_from_memory parse failed: %s\n", io_err.c_str());
+        last_error_ = "init_from_memory parse failed: " + io_err;
+        std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
     if (!backend_->load_parsed_model(parsed, cfg_, vocab_, weight_shapes_)) {
-        std::fprintf(stderr, "[llmoo] Backend '%s' failed to load in-memory %s model\n",
-                     backend_->name(), io::model_format_name(parsed.format));
+        last_error_ = std::string("Backend '") + backend_->name() + "' failed to load in-memory " +
+                      io::model_format_name(parsed.format) + " model";
+        std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
     tokenizer_.init(vocab_);
@@ -618,20 +687,27 @@ bool Model::init_from_memory(const uint8_t*     data,
     std::string err;
     if (!oom_source.empty()) {
         if (!oom::compile_oom_to_ir(oom_source, cfg_, weight_shapes_, ir, &err)) {
-            std::fprintf(stderr, "[llmoo] init_from_memory .oom compile failed: %s\n", err.c_str());
+            last_error_ = "init_from_memory .oom compile failed: " + err;
+            std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
             return false;
         }
     } else if (!ArchRegistry::instance().build(cfg_.arch, cfg_, weight_shapes_, ir)) {
-        std::fprintf(stderr, "[llmoo] Unregistered arch '%s' in init_from_memory\n", cfg_.arch.c_str());
+        last_error_ = "Unregistered arch '" + cfg_.arch + "' in init_from_memory";
+        std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
 
     const TargetCapabilities caps = backend_->capabilities();
     if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
-        std::fprintf(stderr, "[llmoo] IR compile failed (init_from_memory): %s\n", err.c_str());
+        last_error_ = "IR compile failed (init_from_memory): " + err;
+        std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
-    return backend_->init_caches(compiled_);
+    if (!backend_->init_caches(compiled_)) {
+        last_error_ = std::string("Backend '") + backend_->name() + "' failed to initialize caches";
+        return false;
+    }
+    return true;
 }
 
 bool Model::init(ModelConfig&       cfg,
@@ -640,8 +716,13 @@ bool Model::init(ModelConfig&       cfg,
                  BackupPolicy       backup_policy,
                  uint64_t           seed,
                  const ModelIR&     custom_ir) {
+    last_error_.clear();
     remote_.reset();
     ensure_local_backend();
+    if (!backend_) {
+        last_error_ = "No active compute backend";
+        return false;
+    }
     model_path_    = model_path;
     backup_policy_ = backup_policy;
     weight_shapes_.clear();
@@ -653,21 +734,25 @@ bool Model::init(ModelConfig&       cfg,
         // 1. 已有模型文件：按策略先备份，再从模型文件读取权重和配置到 cfg
         std::string bak_err;
         if (!apply_backup_policy(model_path, backup_policy, &bak_err)) {
+            last_error_ = bak_err;
             std::fprintf(stderr, "[llmoo] %s\n", bak_err.c_str());
             return false;
         }
 
         ModelConfig loaded_cfg;
         const int max_ctx = cfg.get_int("n_ctx", 512);
-        if (!load_path_into_backend(*backend_, model_path.c_str(), max_ctx, loaded_cfg, vocab_, weight_shapes_)) {
+        if (!load_path_into_backend(*backend_, model_path.c_str(), max_ctx, loaded_cfg, vocab_, weight_shapes_, &last_error_)) {
+            if (last_error_.empty()) {
+                last_error_ = "Failed to load existing model file: " + model_path;
+            }
             std::fprintf(stderr, "[llmoo] Failed to load existing model file: %s\n", model_path.c_str());
             return false;
         }
         tokenizer_.init(vocab_);
 
         if (!cfg.arch.empty() && !loaded_cfg.arch.empty() && cfg.arch != loaded_cfg.arch) {
-            std::fprintf(stderr, "[llmoo] Arch mismatch: cfg.arch='%s' vs file arch='%s'\n",
-                         cfg.arch.c_str(), loaded_cfg.arch.c_str());
+            last_error_ = "Arch mismatch: cfg.arch='" + cfg.arch + "' vs file arch='" + loaded_cfg.arch + "'";
+            std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
             return false;
         }
 
@@ -676,7 +761,8 @@ bool Model::init(ModelConfig&       cfg,
         cfg_ = cfg;
 
         if (cfg_.arch.empty()) {
-            std::fprintf(stderr, "[llmoo] ModelConfig arch is empty after loading '%s'\n", model_path.c_str());
+            last_error_ = "ModelConfig arch is empty after loading '" + model_path + "'";
+            std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
             return false;
         }
 
@@ -685,7 +771,8 @@ bool Model::init(ModelConfig&       cfg,
         if (!custom_ir.ops.empty()) {
             ir = custom_ir;
         } else if (!ArchRegistry::instance().build(cfg_.arch, cfg_, weight_shapes_, ir)) {
-            std::fprintf(stderr, "[llmoo] Unregistered arch '%s'\n", cfg_.arch.c_str());
+            last_error_ = "Unregistered arch '" + cfg_.arch + "'";
+            std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
             return false;
         }
 
@@ -693,25 +780,33 @@ bool Model::init(ModelConfig&       cfg,
         std::vector<ParamSpec> resolved_params;
         std::string err;
         if (!resolve_model_spec(cfg_, spec, resolved_params, err)) {
-            std::fprintf(stderr, "[llmoo] Config/Spec validation failed: %s\n", err.c_str());
+            last_error_ = "Config/Spec validation failed: " + err;
+            std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
             return false;
         }
         if (!validate_ir_and_spec(ir, resolved_params, &weight_shapes_, err)) {
-            std::fprintf(stderr, "[llmoo] IR/Spec/File validation failed: %s\n", err.c_str());
+            last_error_ = "IR/Spec/File validation failed: " + err;
+            std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
             return false;
         }
 
         const TargetCapabilities caps = backend_->capabilities();
         if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
-            std::fprintf(stderr, "[llmoo] IR compile failed: %s\n", err.c_str());
+            last_error_ = "IR compile failed: " + err;
+            std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
             return false;
         }
-        return backend_->init_caches(compiled_);
+        if (!backend_->init_caches(compiled_)) {
+            last_error_ = std::string("Backend '") + backend_->name() + "' failed to initialize caches";
+            return false;
+        }
+        return true;
     }
 
     // 路径不存在：必须使用 cfg 中的配置，缺项立即报错，并在初始化后新建模型文件
     if (cfg.arch.empty()) {
-        std::fprintf(stderr, "[llmoo] Cannot create new model: cfg.arch is empty\n");
+        last_error_ = "Cannot create new model: cfg.arch is empty";
+        std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
     cfg_ = cfg;
@@ -719,7 +814,8 @@ bool Model::init(ModelConfig&       cfg,
     std::vector<ParamSpec> resolved_params;
     std::string err;
     if (!resolve_model_spec(cfg_, spec, resolved_params, err)) {
-        std::fprintf(stderr, "[llmoo] Cannot create new model (missing config): %s\n", err.c_str());
+        last_error_ = "Cannot create new model (missing config): " + err;
+        std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
 
@@ -727,26 +823,31 @@ bool Model::init(ModelConfig&       cfg,
     if (!custom_ir.ops.empty()) {
         ir = custom_ir;
     } else if (!ArchRegistry::instance().build(cfg_.arch, cfg_, ir)) {
-        std::fprintf(stderr, "[llmoo] Unregistered arch '%s' for new model init\n", cfg_.arch.c_str());
+        last_error_ = "Unregistered arch '" + cfg_.arch + "' for new model init";
+        std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
 
     if (!validate_ir_and_spec(ir, resolved_params, nullptr, err)) {
-        std::fprintf(stderr, "[llmoo] IR/Spec validation failed: %s\n", err.c_str());
+        last_error_ = "IR/Spec validation failed: " + err;
+        std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
 
     if (!backend_->init_empty(cfg_, resolved_params, seed, weight_shapes_)) {
+        last_error_ = std::string("Backend '") + backend_->name() + "' failed to initialize empty parameters";
         return false;
     }
 
     const TargetCapabilities caps = backend_->capabilities();
     if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
-        std::fprintf(stderr, "[llmoo] IR compile failed (new model): %s\n", err.c_str());
+        last_error_ = "IR compile failed (new model): " + err;
+        std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
 
     if (!backend_->init_caches(compiled_)) {
+        last_error_ = std::string("Backend '") + backend_->name() + "' failed to initialize caches";
         return false;
     }
 
@@ -756,7 +857,8 @@ bool Model::init(ModelConfig&       cfg,
             std::filesystem::create_directories(p.parent_path(), ec);
         }
         if (!save_no_backup(model_path.c_str(), io::ModelFileFormat::Auto)) {
-            std::fprintf(stderr, "[llmoo] Failed to create new model file: %s\n", model_path.c_str());
+            last_error_ = "Failed to create new model file: " + model_path;
+            std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
             return false;
         }
     }
@@ -774,27 +876,36 @@ bool Model::init_empty(const ModelConfig& cfg,
 bool Model::init_empty(const ModelConfig& cfg,
                        uint64_t           seed,
                        const std::string& oom_path) {
+    last_error_.clear();
     remote_.reset();
     ensure_local_backend();
+    if (!backend_) {
+        last_error_ = "No active compute backend";
+        return false;
+    }
     cfg_ = cfg;
     model_path_.clear();
     backup_policy_ = BackupPolicy::none();
     weight_shapes_.clear();
 
     std::string src;
+    std::string base_dir;
     if (!oom_path.empty()) {
         std::ifstream ifs(oom_path);
         if (!ifs.is_open()) {
-            std::fprintf(stderr, "[llmoo] Failed to open .oom file: %s\n", oom_path.c_str());
+            last_error_ = "Failed to open .oom file: " + oom_path;
+            std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
             return false;
         }
         std::ostringstream oss;
         oss << ifs.rdbuf();
-        src = oss.str();
+        src      = oss.str();
+        base_dir = std::filesystem::path(oom_path).parent_path().string();
     } else {
         const std::string* reg_src = ArchRegistry::instance().get_oom_source(cfg_.arch);
         if (!reg_src) {
-            std::fprintf(stderr, "[llmoo] No .oom script registered for arch '%s'\n", cfg_.arch.c_str());
+            last_error_ = "No .oom script registered for arch '" + cfg_.arch + "'";
+            std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
             return false;
         }
         src = *reg_src;
@@ -802,25 +913,33 @@ bool Model::init_empty(const ModelConfig& cfg,
 
     std::vector<ParamSpec> resolved_params;
     std::string err;
-    if (!oom::extract_oom_param_specs(src, cfg_, resolved_params, &err)) {
-        std::fprintf(stderr, "[llmoo] Failed to extract ParamSpec from .oom: %s\n", err.c_str());
+    if (!oom::extract_oom_param_specs(src, cfg_, resolved_params, &err, base_dir)) {
+        last_error_ = "Failed to extract ParamSpec from .oom: " + err;
+        std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
     if (!backend_->init_empty(cfg_, resolved_params, seed, weight_shapes_)) {
+        last_error_ = std::string("Backend '") + backend_->name() + "' failed to initialize empty parameters";
         return false;
     }
 
     ModelIR ir;
-    if (!oom::compile_oom_to_ir(src, cfg_, weight_shapes_, ir, &err)) {
-        std::fprintf(stderr, "[llmoo] Failed to compile .oom to IR: %s\n", err.c_str());
+    if (!oom::compile_oom_to_ir(src, cfg_, weight_shapes_, ir, &err, base_dir)) {
+        last_error_ = "Failed to compile .oom to IR: " + err;
+        std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
     const TargetCapabilities caps = backend_->capabilities();
     if (!compile_ir(ir, cfg_, weight_shapes_, caps, compiled_, &err)) {
-        std::fprintf(stderr, "[llmoo] IR compile failed: %s\n", err.c_str());
+        last_error_ = "IR compile failed: " + err;
+        std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
-    return backend_->init_caches(compiled_);
+    if (!backend_->init_caches(compiled_)) {
+        last_error_ = std::string("Backend '") + backend_->name() + "' failed to initialize caches";
+        return false;
+    }
+    return true;
 }
 
 bool Model::save_to_memory(io::ModelFileFormat   fmt,
@@ -1643,7 +1762,16 @@ bool Model::train_step(const std::vector<float>&   inputs,
                        int                         batch_size,
                        const TrainConfig&          train_cfg,
                        TrainMetrics&               out_metrics) {
-    return backend_->train_step(compiled_, inputs, labels, batch_size, train_cfg, out_metrics);
+    last_error_.clear();
+    if (!backend_) {
+        last_error_ = "No active compute backend for train_step";
+        return false;
+    }
+    if (!backend_->train_step(compiled_, inputs, labels, batch_size, train_cfg, out_metrics)) {
+        last_error_ = std::string("Backend '") + backend_->name() + "' train_step failed";
+        return false;
+    }
+    return true;
 }
 
 bool Model::train_step_tokens(const std::vector<int32_t>& tokens,
@@ -1651,7 +1779,16 @@ bool Model::train_step_tokens(const std::vector<int32_t>& tokens,
                               const TrainConfig&          train_cfg,
                               TrainMetrics&               out_metrics,
                               float                       max_grad_norm) {
-    return backend_->train_step_tokens(compiled_, tokens, targets, train_cfg, out_metrics, max_grad_norm);
+    last_error_.clear();
+    if (!backend_) {
+        last_error_ = "No active compute backend for train_step_tokens";
+        return false;
+    }
+    if (!backend_->train_step_tokens(compiled_, tokens, targets, train_cfg, out_metrics, max_grad_norm)) {
+        last_error_ = std::string("Backend '") + backend_->name() + "' train_step_tokens failed";
+        return false;
+    }
+    return true;
 }
 
 bool Model::train_step_mse(const std::vector<float>& inputs,
@@ -1660,7 +1797,16 @@ bool Model::train_step_mse(const std::vector<float>& inputs,
                            const TrainConfig&        train_cfg,
                            TrainMetrics&             out_metrics,
                            float                     max_grad_norm) {
-    return backend_->train_step_mse(compiled_, inputs, targets, batch_size, train_cfg, out_metrics, max_grad_norm);
+    last_error_.clear();
+    if (!backend_) {
+        last_error_ = "No active compute backend for train_step_mse";
+        return false;
+    }
+    if (!backend_->train_step_mse(compiled_, inputs, targets, batch_size, train_cfg, out_metrics, max_grad_norm)) {
+        last_error_ = std::string("Backend '") + backend_->name() + "' train_step_mse failed";
+        return false;
+    }
+    return true;
 }
 
 bool Model::evaluate(const DatasetView& dataset, int batch_size, TrainMetrics& out_metrics) {

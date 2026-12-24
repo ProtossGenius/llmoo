@@ -1348,16 +1348,26 @@ bool compile_ir(const ModelIR&            ir,
         return (it != cur_dims.end()) ? it->second : 0;
     };
 
-    int cfg_input_dim = cfg.get_any_or<int>({"input_dim", "in_dim", "n_mels"}, 0);
+    int cfg_input_dim = (ir.input_feature_dim > 0)
+                            ? ir.input_feature_dim
+                            : cfg.get_any_or<int>({"input_dim", "in_dim", "n_mels"}, 0);
     if (cfg_input_dim <= 0) {
+        int scalar_fallback = 0;
         for (const auto& node : result.ir.ops) {
-            if (node.in0 == "inputs" &&
-                (node.op == OpType::LINEAR || node.op == OpType::CONV1D) &&
-                !node.weight.empty()) {
-                cfg_input_dim = lookup_weight_in_dim(weight_shapes, node.weight);
-                if (cfg_input_dim > 0) break;
+            if (node.in0 == "inputs" && !node.weight.empty() &&
+                (node.op == OpType::LINEAR || node.op == OpType::CONV1D ||
+                 node.op == OpType::RMS_NORM || node.op == OpType::LAYER_NORM ||
+                 node.op == OpType::GROUP_NORM || node.op == OpType::EW_MUL ||
+                 node.op == OpType::EW_ADD)) {
+                const int w_in = lookup_weight_in_dim(weight_shapes, node.weight);
+                if (w_in > 1 || (w_in == 1 && node.op != OpType::EW_MUL && node.op != OpType::EW_ADD)) {
+                    cfg_input_dim = w_in;
+                    break;
+                }
+                if (w_in == 1 && scalar_fallback == 0) scalar_fallback = 1;
             }
         }
+        if (cfg_input_dim <= 0 && scalar_fallback > 0) cfg_input_dim = scalar_fallback;
     }
     if (cfg_input_dim > 0) {
         set_slot_dim("inputs", cfg_input_dim);
@@ -1414,7 +1424,9 @@ bool compile_ir(const ModelIR&            ir,
                     sh.in0_dim = w_in;
                 }
                 int out_dim = lookup_weight_out_dim(weight_shapes, node.weight);
-                if (out_dim <= 0 && node.out == "logits") out_dim = cfg_n_vocab;
+                if (out_dim <= 0 && node.out == "logits") {
+                    out_dim = (ir.output_feature_dim > 0) ? ir.output_feature_dim : cfg_n_vocab;
+                }
                 if (out_dim <= 0) return fail("Cannot infer linear out_dim for weight: " + node.weight);
                 set_slot_dim(node.out, out_dim);
                 sh.out_dim = out_dim;

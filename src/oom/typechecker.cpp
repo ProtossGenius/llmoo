@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <filesystem>
+#include <functional>
 #include <sstream>
 #include <unordered_set>
 
@@ -557,6 +558,9 @@ public:
         if (mod_.train_fn.present) {
             res_.has_train_fn = true;
             check_train_fn();
+            if (mod_.forward_fn.present) {
+                check_train_differentiability();
+            }
         }
         check_optimize_fns();
 
@@ -571,6 +575,203 @@ public:
     }
 
 private:
+    static bool is_non_differentiable_op_name(const std::string& name) {
+        static const std::unordered_set<std::string> kNonDiff = {
+            "topk",
+            "dispatch_experts",
+            "sparse_moe",
+            "where_cond",
+            "qsa_attention",
+            "gated_deltanet",
+            "gated_delta_net",
+            "ple_layer",
+            "ple_layer_input",
+            "hc_expand",
+            "hc_pre_mix",
+            "hc_final_mix",
+            "hc_inject",
+            "cascade_gqa_attention",
+        };
+        return kNonDiff.count(name) > 0;
+    }
+
+    // Recursively inspect an imported OomModule (including its helpers and nested imports) for any
+    // non-differentiable operator reachable from its `fn forward`. Returns the first offending op name.
+    static std::string find_non_diff_in_module(const OomModule&                  sub_mod,
+                                               const std::string&                sub_base_dir,
+                                               std::unordered_set<std::string>&  visited_modules) {
+        std::unordered_map<std::string, const HelperFn*> sub_helpers;
+        for (const auto& hf : sub_mod.helper_fns) sub_helpers[hf.name] = &hf;
+        std::unordered_map<std::string, const ImportDecl*> sub_imports;
+        for (const auto& imp : sub_mod.imports) sub_imports[imp.alias] = &imp;
+        std::unordered_set<std::string> visited_helpers;
+
+        std::function<std::string(const ExprPtr&)> scan_expr;
+        std::function<std::string(const std::vector<StmtPtr>&)> scan_stmts;
+
+        scan_expr = [&](const ExprPtr& e) -> std::string {
+            if (!e) return "";
+            if (e->kind == Expr::Kind::Pipe) {
+                if (auto r = scan_expr(e->lhs); !r.empty()) return r;
+                if (e->rhs && e->rhs->kind == Expr::Kind::Call) {
+                    const std::string& op = e->rhs->str_val;
+                    if (is_non_differentiable_op_name(op)) return op;
+                    for (const auto& a : e->rhs->args) {
+                        if (auto r = scan_expr(a.value); !r.empty()) return r;
+                    }
+                    if (auto hit = sub_helpers.find(op); hit != sub_helpers.end()) {
+                        if (visited_helpers.insert(op).second) {
+                            if (auto r = scan_stmts(hit->second->body); !r.empty()) return r;
+                        }
+                    }
+                    if (auto iit = sub_imports.find(op); iit != sub_imports.end()) {
+                        std::string nested_src, nested_id, nested_disk;
+                        if (resolve_oom_import(iit->second->path, sub_base_dir, nested_src, nested_id, &nested_disk) &&
+                            visited_modules.insert(nested_id).second) {
+                            OomModule nested_mod;
+                            std::vector<Diagnostic> nested_diags;
+                            if (parse_oom(nested_src, nested_mod, nested_diags)) {
+                                std::string next_dir = sub_base_dir;
+                                if (!nested_disk.empty() && nested_disk.rfind("virtual://", 0) != 0) {
+                                    next_dir = std::filesystem::path(strip_vfs_scheme(nested_disk)).parent_path().string();
+                                }
+                                if (auto r = find_non_diff_in_module(nested_mod, next_dir, visited_modules); !r.empty()) {
+                                    return r;
+                                }
+                            }
+                        }
+                    }
+                }
+                return "";
+            }
+            if (e->kind == Expr::Kind::Call) {
+                if (is_non_differentiable_op_name(e->str_val)) return e->str_val;
+                for (const auto& a : e->args) {
+                    if (auto r = scan_expr(a.value); !r.empty()) return r;
+                }
+                if (e->lhs) {
+                    if (auto r = scan_expr(e->lhs); !r.empty()) return r;
+                }
+                return "";
+            }
+            if (auto r = scan_expr(e->lhs); !r.empty()) return r;
+            if (auto r = scan_expr(e->rhs); !r.empty()) return r;
+            if (auto r = scan_expr(e->cond); !r.empty()) return r;
+            for (const auto& el : e->elements) {
+                if (auto r = scan_expr(el); !r.empty()) return r;
+            }
+            return "";
+        };
+
+        scan_stmts = [&](const std::vector<StmtPtr>& stmts) -> std::string {
+            for (const auto& st : stmts) {
+                if (!st) continue;
+                if (auto r = scan_expr(st->expr); !r.empty()) return r;
+                if (auto r = scan_expr(st->range_start); !r.empty()) return r;
+                if (auto r = scan_expr(st->range_end); !r.empty()) return r;
+                if (auto r = scan_stmts(st->body); !r.empty()) return r;
+                if (auto r = scan_stmts(st->else_body); !r.empty()) return r;
+            }
+            return "";
+        };
+
+        if (!sub_mod.forward_fn.present) return "";
+        return scan_stmts(sub_mod.forward_fn.body);
+    }
+
+    // Static differentiability verification (`E061`): when `fn train` is present, reject any
+    // non-differentiable / discrete-routing operator reachable from `fn forward` (including through
+    // local helper functions and imported `.oom` blocks).
+    void check_train_differentiability() {
+        std::unordered_set<std::string> visited_helpers;
+        std::unordered_map<std::string, std::string> imported_non_diff_cache;
+
+        auto get_imported_non_diff = [&](const std::string& alias) -> std::string {
+            if (auto it = imported_non_diff_cache.find(alias); it != imported_non_diff_cache.end()) {
+                return it->second;
+            }
+            auto iit = imported_ops_.find(alias);
+            if (iit == imported_ops_.end()) return "";
+            std::unordered_set<std::string> visited_mods;
+            if (!iit->second.resolved_id.empty()) visited_mods.insert(iit->second.resolved_id);
+            std::string found = find_non_diff_in_module(iit->second.sub_mod, iit->second.sub_base_dir, visited_mods);
+            imported_non_diff_cache[alias] = found;
+            return found;
+        };
+
+        std::function<void(const ExprPtr&, const std::string&)> visit_expr;
+        std::function<void(const std::vector<StmtPtr>&, const std::string&)> visit_stmts;
+
+        visit_expr = [&](const ExprPtr& e, const std::string& ctx_fn) {
+            if (!e) return;
+            if (e->kind == Expr::Kind::Pipe) {
+                visit_expr(e->lhs, ctx_fn);
+                if (e->rhs && e->rhs->kind == Expr::Kind::Call) {
+                    const auto& call = e->rhs;
+                    const std::string& op = call->str_val;
+                    if (is_non_differentiable_op_name(op)) {
+                        error(call->span,
+                              "Non-differentiable operator '" + op + "' cannot be used in '" + ctx_fn +
+                                  "' when 'fn train' is present",
+                              "E061",
+                              "cannot compute automatic backpropagation for '" + op + "'",
+                              "remove '" + op + "' from training graphs (operators using discrete routing/selection "
+                              "cannot compute automatic backpropagation in .oom; keep them for inference-only models or native built-ins)");
+                    } else if (auto hit = helper_fns_.find(op); hit != helper_fns_.end() && hit->second.fn) {
+                        if (visited_helpers.insert(op).second) {
+                            visit_stmts(hit->second.fn->body, "fn " + op);
+                        }
+                    } else if (imported_ops_.count(op)) {
+                        const std::string bad_op = get_imported_non_diff(op);
+                        if (!bad_op.empty()) {
+                            error(call->span,
+                                  "Imported operator '" + op + "' transitively uses non-differentiable operator '" +
+                                      bad_op + "' in '" + ctx_fn + "' while 'fn train' is present",
+                                  "E061",
+                                  "imported module uses non-differentiable op '" + bad_op + "'",
+                                  "remove non-differentiable operator '" + bad_op + "' from '" +
+                                      imported_ops_.at(op).path + "' or omit 'fn train' for inference-only graphs");
+                        }
+                    }
+                    for (const auto& a : call->args) {
+                        visit_expr(a.value, ctx_fn);
+                    }
+                }
+                return;
+            }
+            if (e->kind == Expr::Kind::Call) {
+                if (is_non_differentiable_op_name(e->str_val)) {
+                    error(e->span,
+                          "Non-differentiable operator '" + e->str_val + "' cannot be used in '" + ctx_fn +
+                              "' when 'fn train' is present",
+                          "E061",
+                          "cannot compute automatic backpropagation for '" + e->str_val + "'",
+                          "non-differentiable operators cannot compute automatic backpropagation in .oom training graphs");
+                }
+                if (e->lhs) visit_expr(e->lhs, ctx_fn);
+                for (const auto& a : e->args) visit_expr(a.value, ctx_fn);
+                return;
+            }
+            visit_expr(e->lhs, ctx_fn);
+            visit_expr(e->rhs, ctx_fn);
+            visit_expr(e->cond, ctx_fn);
+            for (const auto& el : e->elements) visit_expr(el, ctx_fn);
+        };
+
+        visit_stmts = [&](const std::vector<StmtPtr>& stmts, const std::string& ctx_fn) {
+            for (const auto& st : stmts) {
+                if (!st) continue;
+                visit_expr(st->expr, ctx_fn);
+                visit_expr(st->range_start, ctx_fn);
+                visit_expr(st->range_end, ctx_fn);
+                visit_stmts(st->body, ctx_fn);
+                visit_stmts(st->else_body, ctx_fn);
+            }
+        };
+
+        visit_stmts(mod_.forward_fn.body, "fn forward");
+    }
+
     static bool is_builtin_op_name(const std::string& name) {
         for (const auto& doc : oom_builtin_op_docs()) {
             if (doc.name == name) return true;

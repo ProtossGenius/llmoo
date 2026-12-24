@@ -855,13 +855,45 @@ TEST(OptimizeMoeAndPagedTest, EndToEndOomOptimizeCustomMoeAndPagedServing) {
         std::string(".");
 #endif
 
-    // 1. Load arch/blocks/custom_moe.oom directly from disk -> compile_oom_to_ir -> compile_ir -> execute
+    // 1. Compile inline inference-only custom MoE `.oom` with @optimize(custom_moe) -> compile_ir -> execute
+    //    (Non-differentiable custom MoE blocks are NOT placed in arch/blocks/*.oom; MoE training uses native ops.)
     {
-        std::ifstream ifs(repo_root + "/arch/blocks/custom_moe.oom");
-        ASSERT_TRUE(ifs.good()) << "Failed to open arch/blocks/custom_moe.oom";
-        std::ostringstream oss;
-        oss << ifs.rdbuf();
-        const std::string oom_src = oss.str();
+        const std::string oom_src = R"oom(
+fn arch(cfg: Config) -> Arch {
+    let n_embd         = cfg.int("n_embd", 2048);
+    let n_ff           = cfg.int("n_ff", 1024);
+    let n_experts      = cfg.int("n_experts", 64);
+    let n_experts_used = cfg.int("n_experts_used", 6);
+    let routed_scale   = cfg.float("routed_scaling_factor", 1.0);
+
+    weight ffn_norm("ffn_norm.weight"):         f32[n_embd]                  init(ones);
+    weight router_w("mlp.gate.weight"):         f32[n_embd, n_experts]       init(xavier_uniform);
+    weight router_bias("mlp.e_score_bias"):     f32[n_experts]               init(zeros);
+    weight exp_gate("mlp.experts_gate.weight"): f32[n_experts, n_embd, n_ff] init(he_normal);
+    weight exp_up("mlp.experts_up.weight"):     f32[n_experts, n_embd, n_ff] init(he_normal);
+    weight exp_down("mlp.experts_down.weight"): f32[n_experts, n_ff, n_embd] init(xavier_uniform);
+}
+
+fn custom_moe(a: Arch, x: f32[.., a.n_embd]) -> f32[.., a.n_embd] {
+    let h = x >> rmsnorm(a.ffn_norm);
+    let scores = (h >> linear(a.router_w) >> sigmoid()) + a.router_bias;
+    let (probs, idx) = scores >> topk(k=a.n_experts_used, normalize=true, scale=a.routed_scale);
+    return h >> dispatch_experts(idx, probs, a.exp_gate, a.exp_up, a.exp_down, act="swiglu") >> add(x);
+}
+
+@optimize(custom_moe)
+fn opt_moe(s: MoeSchedule) {
+    s.strategy("dropless_grouped_gemm");
+    s.tile_align(block_m=64);
+    s.fuse_router_topk(true);
+    s.fuse_gate_up_act(true);
+    s.combine_epilogue("weighted_reduce");
+}
+
+fn forward(a: Arch, x: f32[.., a.n_embd]) -> f32[.., a.n_embd] {
+    return x >> custom_moe(a);
+}
+)oom";
 
         ModelConfig cfg;
         cfg.arch = "custom_moe";

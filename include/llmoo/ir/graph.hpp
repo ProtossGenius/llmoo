@@ -58,6 +58,8 @@ struct ServingScheduleSpec {
 
 struct ModelIR {
     std::string                  arch_name;
+    int                          input_feature_dim  = 0;
+    int                          output_feature_dim = 0;
     std::vector<CachedVarDecl>   cached_vars;
     std::vector<OpNode>          ops;
     std::vector<MoeScheduleSpec> moe_schedules;

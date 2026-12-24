@@ -54,7 +54,11 @@ struct SharedPrefixOutput {
 class Model {
 public:
     Model();
+    explicit Model(std::unique_ptr<Backend> custom_backend);
     ~Model();
+
+    void set_backend(std::unique_ptr<Backend> custom_backend);
+    const std::string& last_error() const noexcept { return last_error_; }
 
     Model(const Model&)            = delete;
     Model& operator=(const Model&) = delete;
@@ -216,6 +220,8 @@ private:
     struct RemoteProxyState;
     std::unique_ptr<Backend>          backend_;
     std::unique_ptr<RemoteProxyState> remote_;
+    bool                     force_local_backend_ = false;
+    std::string              last_error_;
     ModelConfig              cfg_;
     VocabData                vocab_;
     ByteBpeTokenizer         tokenizer_;
