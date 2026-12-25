@@ -15,9 +15,164 @@
 #include <random>
 #include <string_view>
 
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace llmoo {
 
 namespace {
+
+inline float vp_dot_f32(const float* a, const float* b, int n) noexcept {
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 v0 = _mm256_setzero_ps();
+    __m256 v1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 15 < n; i += 16) {
+        v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),     _mm256_loadu_ps(b + i),     v0);
+        v1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), v1);
+    }
+    for (; i + 7 < n; i += 8) {
+        v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), v0);
+    }
+    v0 = _mm256_add_ps(v0, v1);
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v0), _mm256_extractf128_ps(v0, 1));
+    s = _mm_hadd_ps(s, s);
+    s = _mm_hadd_ps(s, s);
+    float sum = _mm_cvtss_f32(s);
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+#elif defined(__aarch64__)
+    float32x4_t v0 = vdupq_n_f32(0.0f);
+    float32x4_t v1 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        v0 = vfmaq_f32(v0, vld1q_f32(a + i),     vld1q_f32(b + i));
+        v1 = vfmaq_f32(v1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+    }
+    for (; i + 3 < n; i += 4) {
+        v0 = vfmaq_f32(v0, vld1q_f32(a + i), vld1q_f32(b + i));
+    }
+    float sum = vaddvq_f32(vaddq_f32(v0, v1));
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+#else
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    int i = 0;
+    for (; i + 3 < n; i += 4) {
+        s0 += a[i + 0] * b[i + 0]; s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2]; s3 += a[i + 3] * b[i + 3];
+    }
+    float sum = (s0 + s1) + (s2 + s3);
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+#endif
+}
+
+// 4x4 SIMD register-blocked dot-product tile (8-wide AVX2+FMA / 4-wide NEON) for UMT5 & 3D VAE
+inline void vp_linear_tile_4x4(const float* x0, const float* x1, const float* x2, const float* x3,
+                               const float* w0, const float* w1, const float* w2, const float* w3,
+                               int in_d,
+                               float out[4][4]) noexcept {
+#if defined(__AVX2__) && defined(__FMA__)
+    auto hsum256 = [](__m256 v) noexcept -> float {
+        __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+        s = _mm_hadd_ps(s, s);
+        s = _mm_hadd_ps(s, s);
+        return _mm_cvtss_f32(s);
+    };
+    __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps(), c02 = _mm256_setzero_ps(), c03 = _mm256_setzero_ps();
+    __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps(), c12 = _mm256_setzero_ps(), c13 = _mm256_setzero_ps();
+    __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps(), c22 = _mm256_setzero_ps(), c23 = _mm256_setzero_ps();
+    __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps(), c32 = _mm256_setzero_ps(), c33 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 7 < in_d; i += 8) {
+        const __m256 wv0 = _mm256_loadu_ps(w0 + i);
+        const __m256 wv1 = _mm256_loadu_ps(w1 + i);
+        const __m256 wv2 = _mm256_loadu_ps(w2 + i);
+        const __m256 wv3 = _mm256_loadu_ps(w3 + i);
+        const __m256 xv0 = _mm256_loadu_ps(x0 + i);
+        c00 = _mm256_fmadd_ps(xv0, wv0, c00); c01 = _mm256_fmadd_ps(xv0, wv1, c01);
+        c02 = _mm256_fmadd_ps(xv0, wv2, c02); c03 = _mm256_fmadd_ps(xv0, wv3, c03);
+        const __m256 xv1 = _mm256_loadu_ps(x1 + i);
+        c10 = _mm256_fmadd_ps(xv1, wv0, c10); c11 = _mm256_fmadd_ps(xv1, wv1, c11);
+        c12 = _mm256_fmadd_ps(xv1, wv2, c12); c13 = _mm256_fmadd_ps(xv1, wv3, c13);
+        const __m256 xv2 = _mm256_loadu_ps(x2 + i);
+        c20 = _mm256_fmadd_ps(xv2, wv0, c20); c21 = _mm256_fmadd_ps(xv2, wv1, c21);
+        c22 = _mm256_fmadd_ps(xv2, wv2, c22); c23 = _mm256_fmadd_ps(xv2, wv3, c23);
+        const __m256 xv3 = _mm256_loadu_ps(x3 + i);
+        c30 = _mm256_fmadd_ps(xv3, wv0, c30); c31 = _mm256_fmadd_ps(xv3, wv1, c31);
+        c32 = _mm256_fmadd_ps(xv3, wv2, c32); c33 = _mm256_fmadd_ps(xv3, wv3, c33);
+    }
+    float a00 = hsum256(c00), a01 = hsum256(c01), a02 = hsum256(c02), a03 = hsum256(c03);
+    float a10 = hsum256(c10), a11 = hsum256(c11), a12 = hsum256(c12), a13 = hsum256(c13);
+    float a20 = hsum256(c20), a21 = hsum256(c21), a22 = hsum256(c22), a23 = hsum256(c23);
+    float a30 = hsum256(c30), a31 = hsum256(c31), a32 = hsum256(c32), a33 = hsum256(c33);
+    for (; i < in_d; ++i) {
+        const float xv0 = x0[i], xv1 = x1[i], xv2 = x2[i], xv3 = x3[i];
+        const float wv0 = w0[i], wv1 = w1[i], wv2 = w2[i], wv3 = w3[i];
+        a00 += xv0 * wv0; a01 += xv0 * wv1; a02 += xv0 * wv2; a03 += xv0 * wv3;
+        a10 += xv1 * wv0; a11 += xv1 * wv1; a12 += xv1 * wv2; a13 += xv1 * wv3;
+        a20 += xv2 * wv0; a21 += xv2 * wv1; a22 += xv2 * wv2; a23 += xv2 * wv3;
+        a30 += xv3 * wv0; a31 += xv3 * wv1; a32 += xv3 * wv2; a33 += xv3 * wv3;
+    }
+#elif defined(__aarch64__)
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 3 < in_d; i += 4) {
+        const float32x4_t wv0 = vld1q_f32(w0 + i);
+        const float32x4_t wv1 = vld1q_f32(w1 + i);
+        const float32x4_t wv2 = vld1q_f32(w2 + i);
+        const float32x4_t wv3 = vld1q_f32(w3 + i);
+        const float32x4_t xv0 = vld1q_f32(x0 + i);
+        c00 = vfmaq_f32(c00, xv0, wv0); c01 = vfmaq_f32(c01, xv0, wv1);
+        c02 = vfmaq_f32(c02, xv0, wv2); c03 = vfmaq_f32(c03, xv0, wv3);
+        const float32x4_t xv1 = vld1q_f32(x1 + i);
+        c10 = vfmaq_f32(c10, xv1, wv0); c11 = vfmaq_f32(c11, xv1, wv1);
+        c12 = vfmaq_f32(c12, xv1, wv2); c13 = vfmaq_f32(c13, xv1, wv3);
+        const float32x4_t xv2 = vld1q_f32(x2 + i);
+        c20 = vfmaq_f32(c20, xv2, wv0); c21 = vfmaq_f32(c21, xv2, wv1);
+        c22 = vfmaq_f32(c22, xv2, wv2); c23 = vfmaq_f32(c23, xv2, wv3);
+        const float32x4_t xv3 = vld1q_f32(x3 + i);
+        c30 = vfmaq_f32(c30, xv3, wv0); c31 = vfmaq_f32(c31, xv3, wv1);
+        c32 = vfmaq_f32(c32, xv3, wv2); c33 = vfmaq_f32(c33, xv3, wv3);
+    }
+    float a00 = vaddvq_f32(c00), a01 = vaddvq_f32(c01), a02 = vaddvq_f32(c02), a03 = vaddvq_f32(c03);
+    float a10 = vaddvq_f32(c10), a11 = vaddvq_f32(c11), a12 = vaddvq_f32(c12), a13 = vaddvq_f32(c13);
+    float a20 = vaddvq_f32(c20), a21 = vaddvq_f32(c21), a22 = vaddvq_f32(c22), a23 = vaddvq_f32(c23);
+    float a30 = vaddvq_f32(c30), a31 = vaddvq_f32(c31), a32 = vaddvq_f32(c32), a33 = vaddvq_f32(c33);
+    for (; i < in_d; ++i) {
+        const float xv0 = x0[i], xv1 = x1[i], xv2 = x2[i], xv3 = x3[i];
+        const float wv0 = w0[i], wv1 = w1[i], wv2 = w2[i], wv3 = w3[i];
+        a00 += xv0 * wv0; a01 += xv0 * wv1; a02 += xv0 * wv2; a03 += xv0 * wv3;
+        a10 += xv1 * wv0; a11 += xv1 * wv1; a12 += xv1 * wv2; a13 += xv1 * wv3;
+        a20 += xv2 * wv0; a21 += xv2 * wv1; a22 += xv2 * wv2; a23 += xv2 * wv3;
+        a30 += xv3 * wv0; a31 += xv3 * wv1; a32 += xv3 * wv2; a33 += xv3 * wv3;
+    }
+#else
+    float a00 = 0, a01 = 0, a02 = 0, a03 = 0;
+    float a10 = 0, a11 = 0, a12 = 0, a13 = 0;
+    float a20 = 0, a21 = 0, a22 = 0, a23 = 0;
+    float a30 = 0, a31 = 0, a32 = 0, a33 = 0;
+    for (int i = 0; i < in_d; ++i) {
+        const float xv0 = x0[i], xv1 = x1[i], xv2 = x2[i], xv3 = x3[i];
+        const float wv0 = w0[i], wv1 = w1[i], wv2 = w2[i], wv3 = w3[i];
+        a00 += xv0 * wv0; a01 += xv0 * wv1; a02 += xv0 * wv2; a03 += xv0 * wv3;
+        a10 += xv1 * wv0; a11 += xv1 * wv1; a12 += xv1 * wv2; a13 += xv1 * wv3;
+        a20 += xv2 * wv0; a21 += xv2 * wv1; a22 += xv2 * wv2; a23 += xv2 * wv3;
+        a30 += xv3 * wv0; a31 += xv3 * wv1; a32 += xv3 * wv2; a33 += xv3 * wv3;
+    }
+#endif
+    out[0][0] = a00; out[0][1] = a01; out[0][2] = a02; out[0][3] = a03;
+    out[1][0] = a10; out[1][1] = a11; out[1][2] = a12; out[1][3] = a13;
+    out[2][0] = a20; out[2][1] = a21; out[2][2] = a22; out[2][3] = a23;
+    out[3][0] = a30; out[3][1] = a31; out[3][2] = a32; out[3][3] = a33;
+}
 
 inline float f16_to_f32_scalar(uint16_t h) noexcept {
     const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
@@ -890,43 +1045,56 @@ std::vector<float> Umt5TextEncoder::encode(const std::string& prompt,
         auto& pool = CpuThreadPool::instance();
         auto run_o = [&](int64_t ob, int64_t oe) {
             std::vector<float> row_scratch;
-            if (!W_f32) row_scratch.resize(static_cast<size_t>(in_d));
-            for (int o = static_cast<int>(ob); o < static_cast<int>(oe); ++o) {
-                const float* wrow = W_f32
-                                        ? (W_f32 + static_cast<size_t>(o) * static_cast<size_t>(in_d))
-                                        : row_scratch.data();
+            if (!W_f32) row_scratch.resize(static_cast<size_t>(4) * static_cast<size_t>(in_d));
+            int o = static_cast<int>(ob);
+            const int o_end = static_cast<int>(oe);
+            for (; o + 3 < o_end; o += 4) {
+                const float* w0 = W_f32 ? (W_f32 + static_cast<size_t>(o + 0) * static_cast<size_t>(in_d)) : (row_scratch.data() + static_cast<size_t>(0) * static_cast<size_t>(in_d));
+                const float* w1 = W_f32 ? (W_f32 + static_cast<size_t>(o + 1) * static_cast<size_t>(in_d)) : (row_scratch.data() + static_cast<size_t>(1) * static_cast<size_t>(in_d));
+                const float* w2 = W_f32 ? (W_f32 + static_cast<size_t>(o + 2) * static_cast<size_t>(in_d)) : (row_scratch.data() + static_cast<size_t>(2) * static_cast<size_t>(in_d));
+                const float* w3 = W_f32 ? (W_f32 + static_cast<size_t>(o + 3) * static_cast<size_t>(in_d)) : (row_scratch.data() + static_cast<size_t>(3) * static_cast<size_t>(in_d));
                 if (!W_f32) {
-                    decode_quant_row_f32(raw_dt, raw_ptr + static_cast<size_t>(o) * row_bytes, in_d, row_scratch.data());
+                    decode_quant_row_f32(raw_dt, raw_ptr + static_cast<size_t>(o + 0) * row_bytes, in_d, const_cast<float*>(w0));
+                    decode_quant_row_f32(raw_dt, raw_ptr + static_cast<size_t>(o + 1) * row_bytes, in_d, const_cast<float*>(w1));
+                    decode_quant_row_f32(raw_dt, raw_ptr + static_cast<size_t>(o + 2) * row_bytes, in_d, const_cast<float*>(w2));
+                    decode_quant_row_f32(raw_dt, raw_ptr + static_cast<size_t>(o + 3) * row_bytes, in_d, const_cast<float*>(w3));
                 }
                 int t = 0;
                 for (; t + 3 < L_act; t += 4) {
-                    const float* x0 = in.data() + static_cast<size_t>(t + 0) * static_cast<size_t>(in_d);
-                    const float* x1 = in.data() + static_cast<size_t>(t + 1) * static_cast<size_t>(in_d);
-                    const float* x2 = in.data() + static_cast<size_t>(t + 2) * static_cast<size_t>(in_d);
-                    const float* x3 = in.data() + static_cast<size_t>(t + 3) * static_cast<size_t>(in_d);
-                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                    for (int k = 0; k < in_d; ++k) {
-                        const float wk = wrow[k];
-                        a0 += x0[k] * wk;
-                        a1 += x1[k] * wk;
-                        a2 += x2[k] * wk;
-                        a3 += x3[k] * wk;
+                    float tile[4][4];
+                    vp_linear_tile_4x4(
+                        in.data() + static_cast<size_t>(t + 0) * static_cast<size_t>(in_d),
+                        in.data() + static_cast<size_t>(t + 1) * static_cast<size_t>(in_d),
+                        in.data() + static_cast<size_t>(t + 2) * static_cast<size_t>(in_d),
+                        in.data() + static_cast<size_t>(t + 3) * static_cast<size_t>(in_d),
+                        w0, w1, w2, w3, in_d, tile);
+                    for (int r = 0; r < 4; ++r) {
+                        float* dst = out.data() + static_cast<size_t>(t + r) * static_cast<size_t>(out_d) + static_cast<size_t>(o);
+                        dst[0] = tile[r][0]; dst[1] = tile[r][1]; dst[2] = tile[r][2]; dst[3] = tile[r][3];
                     }
-                    out[static_cast<size_t>(t + 0) * static_cast<size_t>(out_d) + static_cast<size_t>(o)] = a0;
-                    out[static_cast<size_t>(t + 1) * static_cast<size_t>(out_d) + static_cast<size_t>(o)] = a1;
-                    out[static_cast<size_t>(t + 2) * static_cast<size_t>(out_d) + static_cast<size_t>(o)] = a2;
-                    out[static_cast<size_t>(t + 3) * static_cast<size_t>(out_d) + static_cast<size_t>(o)] = a3;
                 }
                 for (; t < L_act; ++t) {
                     const float* xrow = in.data() + static_cast<size_t>(t) * static_cast<size_t>(in_d);
-                    float acc = 0.0f;
-                    for (int k = 0; k < in_d; ++k) acc += xrow[k] * wrow[k];
-                    out[static_cast<size_t>(t) * static_cast<size_t>(out_d) + static_cast<size_t>(o)] = acc;
+                    float* dst = out.data() + static_cast<size_t>(t) * static_cast<size_t>(out_d) + static_cast<size_t>(o);
+                    dst[0] = vp_dot_f32(xrow, w0, in_d);
+                    dst[1] = vp_dot_f32(xrow, w1, in_d);
+                    dst[2] = vp_dot_f32(xrow, w2, in_d);
+                    dst[3] = vp_dot_f32(xrow, w3, in_d);
+                }
+            }
+            for (; o < o_end; ++o) {
+                const float* wrow = W_f32 ? (W_f32 + static_cast<size_t>(o) * static_cast<size_t>(in_d)) : row_scratch.data();
+                if (!W_f32) {
+                    decode_quant_row_f32(raw_dt, raw_ptr + static_cast<size_t>(o) * row_bytes, in_d, row_scratch.data());
+                }
+                for (int t = 0; t < L_act; ++t) {
+                    const float* xrow = in.data() + static_cast<size_t>(t) * static_cast<size_t>(in_d);
+                    out[static_cast<size_t>(t) * static_cast<size_t>(out_d) + static_cast<size_t>(o)] = vp_dot_f32(xrow, wrow, in_d);
                 }
             }
         };
         if (pool.num_threads() > 1 && out_d >= 32) {
-            pool.parallel_for(0, out_d, std::max<int64_t>(8, out_d / (pool.num_threads() * 4)), run_o);
+            pool.parallel_for(0, out_d, std::max<int64_t>(8, ((out_d / (pool.num_threads() * 4)) + 3) & ~3), run_o);
         } else {
             run_o(0, out_d);
         }
@@ -1641,14 +1809,45 @@ bool LtxCausal3DVaeDecoder::decode(const std::vector<float>&          latents,
     auto pointwise_linear = [](const std::vector<float>& x, int n_vox, int ci, int co, const std::vector<float>& w) {
         std::vector<float> y(static_cast<size_t>(n_vox) * co, 0.0f);
         auto run_vox = [&](int64_t vb, int64_t ve) {
-            for (int v = static_cast<int>(vb); v < static_cast<int>(ve); ++v) {
+            int v = static_cast<int>(vb);
+            const int v_end = static_cast<int>(ve);
+            for (; v + 3 < v_end; v += 4) {
+                const float* x0 = x.data() + static_cast<size_t>(v + 0) * ci;
+                const float* x1 = x.data() + static_cast<size_t>(v + 1) * ci;
+                const float* x2 = x.data() + static_cast<size_t>(v + 2) * ci;
+                const float* x3 = x.data() + static_cast<size_t>(v + 3) * ci;
+                float*       y0 = y.data() + static_cast<size_t>(v + 0) * co;
+                float*       y1 = y.data() + static_cast<size_t>(v + 1) * co;
+                float*       y2 = y.data() + static_cast<size_t>(v + 2) * co;
+                float*       y3 = y.data() + static_cast<size_t>(v + 3) * co;
+                int o = 0;
+                for (; o + 3 < co; o += 4) {
+                    float tile[4][4];
+                    vp_linear_tile_4x4(
+                        x0, x1, x2, x3,
+                        w.data() + static_cast<size_t>(o + 0) * ci,
+                        w.data() + static_cast<size_t>(o + 1) * ci,
+                        w.data() + static_cast<size_t>(o + 2) * ci,
+                        w.data() + static_cast<size_t>(o + 3) * ci,
+                        ci, tile);
+                    y0[o] = tile[0][0]; y0[o+1] = tile[0][1]; y0[o+2] = tile[0][2]; y0[o+3] = tile[0][3];
+                    y1[o] = tile[1][0]; y1[o+1] = tile[1][1]; y1[o+2] = tile[1][2]; y1[o+3] = tile[1][3];
+                    y2[o] = tile[2][0]; y2[o+1] = tile[2][1]; y2[o+2] = tile[2][2]; y2[o+3] = tile[2][3];
+                    y3[o] = tile[3][0]; y3[o+1] = tile[3][1]; y3[o+2] = tile[3][2]; y3[o+3] = tile[3][3];
+                }
+                for (; o < co; ++o) {
+                    const float* wr = w.data() + static_cast<size_t>(o) * ci;
+                    y0[o] = vp_dot_f32(x0, wr, ci);
+                    y1[o] = vp_dot_f32(x1, wr, ci);
+                    y2[o] = vp_dot_f32(x2, wr, ci);
+                    y3[o] = vp_dot_f32(x3, wr, ci);
+                }
+            }
+            for (; v < v_end; ++v) {
                 const float* xr = x.data() + static_cast<size_t>(v) * ci;
                 float*       yr = y.data() + static_cast<size_t>(v) * co;
                 for (int o = 0; o < co; ++o) {
-                    const float* wr = w.data() + static_cast<size_t>(o) * ci;
-                    float acc = 0.0f;
-                    for (int i = 0; i < ci; ++i) acc += xr[i] * wr[i];
-                    yr[o] = acc;
+                    yr[o] = vp_dot_f32(xr, w.data() + static_cast<size_t>(o) * ci, ci);
                 }
             }
         };

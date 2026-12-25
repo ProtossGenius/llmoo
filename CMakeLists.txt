@@ -165,8 +165,11 @@ set_source_files_properties(src/opt/stress_workload.cpp PROPERTIES
     COMPILE_DEFINITIONS "LLMOO_SOURCE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
 )
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC AND NOT EMSCRIPTEN)
-    set_source_files_properties(src/media/outetts_pipeline.cpp PROPERTIES
-        COMPILE_OPTIONS "-O3;-march=native"
+    set_source_files_properties(
+        src/media/outetts_pipeline.cpp
+        src/model/video_pipeline.cpp
+        src/model/compiled_runner.cpp
+        PROPERTIES COMPILE_OPTIONS "-O3;-march=native"
     )
 endif()
 add_library(llmoo::llmoo ALIAS llmoo)

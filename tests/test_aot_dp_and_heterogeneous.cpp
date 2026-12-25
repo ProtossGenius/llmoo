@@ -690,15 +690,42 @@ TEST(AotDpAndHeterogeneousTest, EndToEndLogitEquivalenceSingleGpuVsThreadedGpuCp
 
     std::vector<float> mm_prefill_logits;
     ASSERT_TRUE(mm_runner.forward_tokens(prompt_tokens, 0, mm_prefill_logits)) << mm_runner.last_error();
-    EXPECT_LT(max_abs_diff(single_prefill_logits, mm_prefill_logits), 1e-4f);
+    // Default MultiMachine TCP uses IEEE-754 FP16 boundary activation compression (2 B/elem, 50% wire savings)
+    EXPECT_LT(max_abs_diff(single_prefill_logits, mm_prefill_logits), 2e-3f);
+    EXPECT_EQ(std::max_element(single_prefill_logits.begin(), single_prefill_logits.end()) - single_prefill_logits.begin(),
+              std::max_element(mm_prefill_logits.begin(), mm_prefill_logits.end()) - mm_prefill_logits.begin());
 
     for (size_t s = 0; s < decode_steps.size(); ++s) {
         std::vector<float> lg;
         ASSERT_TRUE(mm_runner.forward_tokens({decode_steps[s]},
                                              static_cast<int>(prompt_tokens.size() + s),
                                              lg)) << mm_runner.last_error();
-        EXPECT_LT(max_abs_diff(ref_decode_logits[s], lg), 1e-4f) << "MultiMachine TCP decode mismatch at step " << s;
+        EXPECT_LT(max_abs_diff(ref_decode_logits[s], lg), 2e-3f) << "MultiMachine TCP FP16 decode mismatch at step " << s;
+        EXPECT_EQ(std::max_element(ref_decode_logits[s].begin(), ref_decode_logits[s].end()) - ref_decode_logits[s].begin(),
+                  std::max_element(lg.begin(), lg.end()) - lg.begin());
     }
+
+    // 3b. Backward-compatible FP32 wire mode (LLMOO_RPC_FP32=1) preserves exact <1e-4f parity on same slave servers
+#ifndef _WIN32
+    ::setenv("LLMOO_RPC_FP32", "1", 1);
+    mm_runner.reset_caches();
+    std::vector<float> mm_fp32_prefill_logits;
+    ASSERT_TRUE(mm_runner.forward_tokens(prompt_tokens, 0, mm_fp32_prefill_logits)) << mm_runner.last_error();
+    EXPECT_LT(max_abs_diff(single_prefill_logits, mm_fp32_prefill_logits), 1e-4f);
+    for (size_t s = 0; s < decode_steps.size(); ++s) {
+        std::vector<float> lg;
+        ASSERT_TRUE(mm_runner.forward_tokens({decode_steps[s]},
+                                             static_cast<int>(prompt_tokens.size() + s),
+                                             lg)) << mm_runner.last_error();
+        EXPECT_LT(max_abs_diff(ref_decode_logits[s], lg), 1e-4f) << "MultiMachine TCP FP32 decode mismatch at step " << s;
+    }
+    ::unsetenv("LLMOO_RPC_FP32");
+#endif
+
+    // Verify Master loaded full tokenizer vocab with zero weight tensor loading
+    EXPECT_EQ(mm_runner.vocab_size(), 40);
+    ASSERT_GT(pm.vocab.tokens.size(), 5u);
+    EXPECT_EQ(std::string(mm_runner.decode_token(5).c_str()), pm.vocab.tokens[5]);
 
     slave_srv_0.stop();
     slave_srv_1.stop();
@@ -938,6 +965,76 @@ TEST(AotDpAndHeterogeneousTest, RooflineGapDiagnosticsDetectionSerializationAndF
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+}
+
+TEST(AotDpAndHeterogeneousTest, MultiMachineAsymmetricVramBudgetSplit) {
+    // 80-layer model (~48 GiB total weights) split across a 24 GiB slave-0 + large-RAM slave-1
+    const std::string arch = "test_mm_asym_80l";
+    const ModelIR ir = build_synthetic_transformer_ir(arch, /*n_layers=*/80);
+
+    ModelConfig cfg;
+    cfg.set("arch", arch)
+        .set("n_layer", 80)
+        .set("n_embd", 8192)
+        .set("n_head", 64)
+        .set("n_head_kv", 8)
+        .set("head_dim", 128)
+        .set("n_ff", 29568)
+        .set("n_vocab", 152064)
+        .set("n_ctx", 2048);
+
+    constexpr size_t kMiB = 1024ULL * 1024ULL;
+    constexpr size_t kGiB = 1024ULL * kMiB;
+    TensorShapeMap shapes;
+    shapes["token_embd.weight"]  = TensorShape{{8192, 152064}, DType::Q4_K, 700 * kMiB};
+    shapes["output_norm.weight"] = TensorShape{{8192},         DType::F32,  32768};
+    shapes["output.weight"]      = TensorShape{{8192, 152064}, DType::Q6_K, 980 * kMiB};
+    for (int l = 0; l < 80; ++l) {
+        const std::string pfx = "blk." + std::to_string(l) + ".";
+        shapes[pfx + "attn_norm.weight"]   = TensorShape{{8192},        DType::F32,  32768};
+        shapes[pfx + "attn_q.weight"]      = TensorShape{{8192, 8192},  DType::Q4_K, 36 * kMiB};
+        shapes[pfx + "attn_k.weight"]      = TensorShape{{8192, 1024},  DType::Q4_K,  5 * kMiB};
+        shapes[pfx + "attn_v.weight"]      = TensorShape{{8192, 1024},  DType::Q4_K,  5 * kMiB};
+        shapes[pfx + "attn_output.weight"] = TensorShape{{8192, 8192},  DType::Q4_K, 36 * kMiB};
+        shapes[pfx + "ffn_norm.weight"]    = TensorShape{{8192},        DType::F32,  32768};
+        shapes[pfx + "ffn_gate.weight"]    = TensorShape{{8192, 29568}, DType::Q4_K, 150 * kMiB};
+        shapes[pfx + "ffn_up.weight"]      = TensorShape{{8192, 29568}, DType::Q4_K, 150 * kMiB};
+        shapes[pfx + "ffn_down.weight"]    = TensorShape{{29568, 8192}, DType::Q4_K, 150 * kMiB};
+    }
+
+    ProbedHardwareProfile hw;
+    hw.primary.backend_id            = "rocm";
+    hw.primary.device_name           = "Discrete-24GB";
+    hw.primary.is_unified_memory     = false;
+    hw.primary.free_vram_bytes       = 24ULL * kGiB;
+    hw.primary.total_vram_bytes      = 24ULL * kGiB;
+    hw.primary.total_ram_bytes       = 32ULL * kGiB;
+    hw.primary.measured_read_bw_gbps = 800.0;
+    hw.primary.measured_gemm_tflops  = 50.0;
+    hw.primary.hw_spec               = {"Discrete-24GB", 890.0, 800.0, 50.0, 96, 24ULL * kGiB};
+    hw.cpu = hw.primary;
+    hw.cpu.backend_id = "cpu";
+
+    AotCompileOptions opts;
+    opts.mode                      = CompileMode::MultiMachine;
+    opts.slave_targets             = {"192.168.3.11:19101", "127.0.0.1:19102"};
+    opts.max_ctx                   = 2048;
+    opts.server_concurrency        = 1;
+    opts.vram_budget_bytes         = 19ULL * kGiB;
+    opts.vram_safety_reserve_bytes = 512ULL * kMiB;
+
+    AotCompileResult res;
+    std::string err;
+    ASSERT_TRUE(compile_aot_graph(ir, cfg, shapes, hw, opts, res, nullptr, nullptr, &err)) << err;
+    ASSERT_EQ(res.primary_artifact.topology.slaves.size(), 2u);
+    const auto& s0 = res.primary_artifact.topology.slaves[0];
+    const auto& s1 = res.primary_artifact.topology.slaves[1];
+    // slave-0 must fit strictly within its 18.5 GiB usable VRAM budget (~28-33 layers), slave-1 takes the rest!
+    EXPECT_LE(s0.weight_bytes + s0.kv_cache_bytes + s0.workspace_bytes, 19ULL * kGiB);
+    EXPECT_GE(s0.layer_end - s0.layer_begin + 1, 25);
+    EXPECT_LE(s0.layer_end - s0.layer_begin + 1, 35);
+    EXPECT_EQ(s0.op_end, s1.op_begin);
+    EXPECT_GT(s1.layer_end - s1.layer_begin + 1, 45);
 }
 
 } // namespace

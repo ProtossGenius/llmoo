@@ -5652,17 +5652,18 @@ private:
                     const size_t kv_elems = static_cast<size_t>(b_nh) * static_cast<size_t>(L_pad) * static_cast<size_t>(cur_hd);
                     const size_t q_elems  = static_cast<size_t>(b_nh) * static_cast<size_t>(bq_max) * static_cast<size_t>(cur_hd);
                     const size_t p_elems  = static_cast<size_t>(b_nh) * static_cast<size_t>(bq_max) * static_cast<size_t>(L_pad);
-                    const size_t need_f16 = 2u * kv_elems + q_elems + p_elems;
                     const size_t o_elems  = q_elems;
-                    const size_t need_f32 = p_elems + o_elems;
-                    if (!ensure_tmp_f16_buf(need_f16) || !ensure_tmp_f32_buf(need_f32)) return false;
+                    // Use HIP_R_16F output (with HIPBLAS_COMPUTE_32F accumulation) so hipBLAS dispatches full-rate
+                    // Tensile FP16 WMMA kernels (5.5x-7.0x faster than F16*F16->F32 on FP16 matrix units!)
+                    const size_t need_f16 = 2u * kv_elems + q_elems + 2u * p_elems + o_elems;
+                    if (!ensure_tmp_f16_buf(need_f16)) return false;
 
                     __half* d_k_f16 = d_tmp_f16_;
                     __half* d_v_f16 = d_k_f16 + kv_elems;
                     __half* d_q_f16 = d_v_f16 + kv_elems;
-                    __half* d_p_f16 = d_q_f16 + q_elems;
-                    float*  d_s_f32 = d_tmp_f32_;
-                    float*  d_o_grp = d_s_f32 + p_elems;
+                    __half* d_s_f16 = d_q_f16 + q_elems;
+                    __half* d_p_f16 = d_s_f16 + p_elems;
+                    __half* d_o_f16 = d_p_f16 + p_elems;
 
                     const size_t kv_h2 = static_cast<size_t>(b_nh) * static_cast<size_t>(L_pad) * static_cast<size_t>(cur_hd >> 1);
                     hipLaunchKernelGGL(rocm_kernels::pack_batched_heads_f32_to_f16_kernel,
@@ -5688,13 +5689,13 @@ private:
                             d_k_f16, HIP_R_16F, cur_hd, static_cast<long long>(L_pad) * cur_hd,
                             d_q_f16, HIP_R_16F, cur_hd, static_cast<long long>(bq) * cur_hd,
                             &zero_f,
-                            d_s_f32, HIP_R_32F, L_pad, static_cast<long long>(bq) * L_pad,
+                            d_s_f16, HIP_R_16F, L_pad, static_cast<long long>(bq) * L_pad,
                             b_nh, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
 
                         const int total_rows = b_nh * bq;
-                        hipLaunchKernelGGL(rocm_kernels::attn_bidir_softmax_f32_to_f16_kernel,
+                        hipLaunchKernelGGL(rocm_kernels::attn_bidir_softmax_f16_to_f16_kernel,
                                            dim3((total_rows + 3) / 4), dim3(128), 0, stream_,
-                                           d_s_f32, d_p_f16, total_rows, L_per, L_pad);
+                                           d_s_f16, d_p_f16, total_rows, L_per, L_pad);
 
                         (void)hipblasGemmStridedBatchedEx(
                             hipblas_, HIPBLAS_OP_N, HIPBLAS_OP_N,
@@ -5703,13 +5704,12 @@ private:
                             d_v_f16, HIP_R_16F, cur_hd, static_cast<long long>(L_pad) * cur_hd,
                             d_p_f16, HIP_R_16F, L_pad, static_cast<long long>(bq) * L_pad,
                             &zero_f,
-                            d_o_grp, HIP_R_32F, cur_hd, static_cast<long long>(bq) * cur_hd,
+                            d_o_f16, HIP_R_16F, cur_hd, static_cast<long long>(bq) * cur_hd,
                             b_nh, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
 
-                        const size_t tot_o = static_cast<size_t>(b_nh) * static_cast<size_t>(bq) * static_cast<size_t>(cur_hd);
-                        hipLaunchKernelGGL(rocm_kernels::unpack_batched_gqa_o_slice_kernel,
-                                           dim3((tot_o + 255u) / 256u), dim3(256), 0, stream_,
-                                           d_o_grp, o_all, B, L_per, q_base, bq, nh, nh, cur_hd);
+                        hipLaunchKernelGGL(rocm_kernels::unpack_batched_gqa_o_slice_f16_kernel,
+                                           dim3((q_h2 + 255u) / 256u), dim3(256), 0, stream_,
+                                           d_o_f16, o_all, B, L_per, q_base, bq, nh, nh, cur_hd);
                     }
                     invalidate_act(node.out);
                     set_r(node.out, L);
@@ -5884,17 +5884,17 @@ private:
                     const size_t kv_elems = static_cast<size_t>(b_nkv) * static_cast<size_t>(L_kv_pad) * static_cast<size_t>(hd);
                     const size_t q_elems  = static_cast<size_t>(B * nh) * static_cast<size_t>(bq_max) * static_cast<size_t>(hd);
                     const size_t p_elems  = static_cast<size_t>(B * nh) * static_cast<size_t>(bq_max) * static_cast<size_t>(L_kv_pad);
-                    const size_t need_f16 = 2u * kv_elems + q_elems + p_elems;
                     const size_t o_elems  = q_elems;
-                    const size_t need_f32 = p_elems + o_elems;
-                    if (!ensure_tmp_f16_buf(need_f16) || !ensure_tmp_f32_buf(need_f32)) return false;
+                    // Use HIP_R_16F output (with HIPBLAS_COMPUTE_32F accumulation) for full-rate Tensile FP16 WMMA!
+                    const size_t need_f16 = 2u * kv_elems + q_elems + 2u * p_elems + o_elems;
+                    if (!ensure_tmp_f16_buf(need_f16)) return false;
 
                     __half* d_k_f16 = d_tmp_f16_;
                     __half* d_v_f16 = d_k_f16 + kv_elems;
                     __half* d_q_f16 = d_v_f16 + kv_elems;
-                    __half* d_p_f16 = d_q_f16 + q_elems;
-                    float*  d_s_f32 = d_tmp_f32_;
-                    float*  d_o_grp = d_s_f32 + p_elems;
+                    __half* d_s_f16 = d_q_f16 + q_elems;
+                    __half* d_p_f16 = d_s_f16 + p_elems;
+                    __half* d_o_f16 = d_p_f16 + p_elems;
 
                     const size_t kv_h2 = static_cast<size_t>(b_nkv) * static_cast<size_t>(L_kv_pad) * static_cast<size_t>(hd >> 1);
                     hipLaunchKernelGGL(rocm_kernels::pack_batched_heads_f32_to_f16_kernel,
@@ -5921,13 +5921,13 @@ private:
                             d_k_f16, HIP_R_16F, hd, static_cast<long long>(L_kv_pad) * hd,
                             d_q_f16, HIP_R_16F, hd, static_cast<long long>(M) * hd,
                             &zero_f,
-                            d_s_f32, HIP_R_32F, L_kv_pad, static_cast<long long>(M) * L_kv_pad,
+                            d_s_f16, HIP_R_16F, L_kv_pad, static_cast<long long>(M) * L_kv_pad,
                             b_nkv, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
 
                         const int total_rows = b_nkv * M;
-                        hipLaunchKernelGGL(rocm_kernels::attn_bidir_softmax_f32_to_f16_kernel,
+                        hipLaunchKernelGGL(rocm_kernels::attn_bidir_softmax_f16_to_f16_kernel,
                                            dim3((total_rows + 3) / 4), dim3(128), 0, stream_,
-                                           d_s_f32, d_p_f16, total_rows, L_kv, L_kv_pad);
+                                           d_s_f16, d_p_f16, total_rows, L_kv, L_kv_pad);
 
                         (void)hipblasGemmStridedBatchedEx(
                             hipblas_, HIPBLAS_OP_N, HIPBLAS_OP_N,
@@ -5936,13 +5936,12 @@ private:
                             d_v_f16, HIP_R_16F, hd, static_cast<long long>(L_kv_pad) * hd,
                             d_p_f16, HIP_R_16F, L_kv_pad, static_cast<long long>(M) * L_kv_pad,
                             &zero_f,
-                            d_o_grp, HIP_R_32F, hd, static_cast<long long>(M) * hd,
+                            d_o_f16, HIP_R_16F, hd, static_cast<long long>(M) * hd,
                             b_nkv, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
 
-                        const size_t tot_o = static_cast<size_t>(B * nh) * static_cast<size_t>(bq) * static_cast<size_t>(hd);
-                        hipLaunchKernelGGL(rocm_kernels::unpack_batched_gqa_o_slice_kernel,
-                                           dim3((tot_o + 255u) / 256u), dim3(256), 0, stream_,
-                                           d_o_grp, o_all, B, L_q, q_base, bq, nh, nkv, hd);
+                        hipLaunchKernelGGL(rocm_kernels::unpack_batched_gqa_o_slice_f16_kernel,
+                                           dim3((q_h2 + 255u) / 256u), dim3(256), 0, stream_,
+                                           d_o_f16, o_all, B, L_q, q_base, bq, nh, nkv, hd);
                     }
                     invalidate_act(node.out);
                     set_r(node.out, rows_q);

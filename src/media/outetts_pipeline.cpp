@@ -22,6 +22,12 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace llmoo::media {
 
 namespace {
@@ -1063,6 +1069,41 @@ static std::vector<SpeakerWordEntry> make_zh_female_slice_3() {
 // ============================================================================
 
 inline float dot_f32(const float* a, const float* b, int n) noexcept {
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 v0 = _mm256_setzero_ps();
+    __m256 v1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 15 < n; i += 16) {
+        v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),     _mm256_loadu_ps(b + i),     v0);
+        v1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), v1);
+    }
+    for (; i + 7 < n; i += 8) {
+        v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), v0);
+    }
+    v0 = _mm256_add_ps(v0, v1);
+    __m128 hi = _mm256_extractf128_ps(v0, 1);
+    __m128 lo = _mm256_castps256_ps128(v0);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    s4 = _mm_hadd_ps(s4, s4);
+    s4 = _mm_hadd_ps(s4, s4);
+    float sum = _mm_cvtss_f32(s4);
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+#elif defined(__aarch64__)
+    float32x4_t v0 = vdupq_n_f32(0.0f);
+    float32x4_t v1 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        v0 = vfmaq_f32(v0, vld1q_f32(a + i),     vld1q_f32(b + i));
+        v1 = vfmaq_f32(v1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+    }
+    for (; i + 3 < n; i += 4) {
+        v0 = vfmaq_f32(v0, vld1q_f32(a + i), vld1q_f32(b + i));
+    }
+    float sum = vaddvq_f32(vaddq_f32(v0, v1));
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+#else
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
     int i = 0;
     for (; i + 3 < n; i += 4) {
@@ -1074,6 +1115,7 @@ inline float dot_f32(const float* a, const float* b, int n) noexcept {
     float sum = (s0 + s1) + (s2 + s3);
     for (; i < n; ++i) sum += a[i] * b[i];
     return sum;
+#endif
 }
 
 inline float silu_f32(float x) noexcept {
@@ -1112,11 +1154,90 @@ std::vector<float> transpose_dwconv_weight_kc(const std::vector<float>& src, int
     return dst;
 }
 
-// 4x4 register-blocked dot-product tile: streams 4 weight rows once across 4 time frames (4x DRAM BW reduction!)
+// 4x4 SIMD register-blocked dot-product tile: streams 4 weight rows once across 4 time frames (8-wide AVX2+FMA / 4-wide NEON)
 inline void linear_tile_4x4(const float* x0, const float* x1, const float* x2, const float* x3,
                             const float* w0, const float* w1, const float* w2, const float* w3,
                             int c_in,
                             float out[4][4]) noexcept {
+#if defined(__AVX2__) && defined(__FMA__)
+    auto hsum256 = [](__m256 v) noexcept -> float {
+        __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+        s = _mm_hadd_ps(s, s);
+        s = _mm_hadd_ps(s, s);
+        return _mm_cvtss_f32(s);
+    };
+    __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps(), c02 = _mm256_setzero_ps(), c03 = _mm256_setzero_ps();
+    __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps(), c12 = _mm256_setzero_ps(), c13 = _mm256_setzero_ps();
+    __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps(), c22 = _mm256_setzero_ps(), c23 = _mm256_setzero_ps();
+    __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps(), c32 = _mm256_setzero_ps(), c33 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 7 < c_in; i += 8) {
+        const __m256 wv0 = _mm256_loadu_ps(w0 + i);
+        const __m256 wv1 = _mm256_loadu_ps(w1 + i);
+        const __m256 wv2 = _mm256_loadu_ps(w2 + i);
+        const __m256 wv3 = _mm256_loadu_ps(w3 + i);
+        const __m256 xv0 = _mm256_loadu_ps(x0 + i);
+        c00 = _mm256_fmadd_ps(xv0, wv0, c00); c01 = _mm256_fmadd_ps(xv0, wv1, c01);
+        c02 = _mm256_fmadd_ps(xv0, wv2, c02); c03 = _mm256_fmadd_ps(xv0, wv3, c03);
+        const __m256 xv1 = _mm256_loadu_ps(x1 + i);
+        c10 = _mm256_fmadd_ps(xv1, wv0, c10); c11 = _mm256_fmadd_ps(xv1, wv1, c11);
+        c12 = _mm256_fmadd_ps(xv1, wv2, c12); c13 = _mm256_fmadd_ps(xv1, wv3, c13);
+        const __m256 xv2 = _mm256_loadu_ps(x2 + i);
+        c20 = _mm256_fmadd_ps(xv2, wv0, c20); c21 = _mm256_fmadd_ps(xv2, wv1, c21);
+        c22 = _mm256_fmadd_ps(xv2, wv2, c22); c23 = _mm256_fmadd_ps(xv2, wv3, c23);
+        const __m256 xv3 = _mm256_loadu_ps(x3 + i);
+        c30 = _mm256_fmadd_ps(xv3, wv0, c30); c31 = _mm256_fmadd_ps(xv3, wv1, c31);
+        c32 = _mm256_fmadd_ps(xv3, wv2, c32); c33 = _mm256_fmadd_ps(xv3, wv3, c33);
+    }
+    float a00 = hsum256(c00), a01 = hsum256(c01), a02 = hsum256(c02), a03 = hsum256(c03);
+    float a10 = hsum256(c10), a11 = hsum256(c11), a12 = hsum256(c12), a13 = hsum256(c13);
+    float a20 = hsum256(c20), a21 = hsum256(c21), a22 = hsum256(c22), a23 = hsum256(c23);
+    float a30 = hsum256(c30), a31 = hsum256(c31), a32 = hsum256(c32), a33 = hsum256(c33);
+    for (; i < c_in; ++i) {
+        const float xv0 = x0[i], xv1 = x1[i], xv2 = x2[i], xv3 = x3[i];
+        const float wv0 = w0[i], wv1 = w1[i], wv2 = w2[i], wv3 = w3[i];
+        a00 += xv0 * wv0; a01 += xv0 * wv1; a02 += xv0 * wv2; a03 += xv0 * wv3;
+        a10 += xv1 * wv0; a11 += xv1 * wv1; a12 += xv1 * wv2; a13 += xv1 * wv3;
+        a20 += xv2 * wv0; a21 += xv2 * wv1; a22 += xv2 * wv2; a23 += xv2 * wv3;
+        a30 += xv3 * wv0; a31 += xv3 * wv1; a32 += xv3 * wv2; a33 += xv3 * wv3;
+    }
+#elif defined(__aarch64__)
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 3 < c_in; i += 4) {
+        const float32x4_t wv0 = vld1q_f32(w0 + i);
+        const float32x4_t wv1 = vld1q_f32(w1 + i);
+        const float32x4_t wv2 = vld1q_f32(w2 + i);
+        const float32x4_t wv3 = vld1q_f32(w3 + i);
+        const float32x4_t xv0 = vld1q_f32(x0 + i);
+        c00 = vfmaq_f32(c00, xv0, wv0); c01 = vfmaq_f32(c01, xv0, wv1);
+        c02 = vfmaq_f32(c02, xv0, wv2); c03 = vfmaq_f32(c03, xv0, wv3);
+        const float32x4_t xv1 = vld1q_f32(x1 + i);
+        c10 = vfmaq_f32(c10, xv1, wv0); c11 = vfmaq_f32(c11, xv1, wv1);
+        c12 = vfmaq_f32(c12, xv1, wv2); c13 = vfmaq_f32(c13, xv1, wv3);
+        const float32x4_t xv2 = vld1q_f32(x2 + i);
+        c20 = vfmaq_f32(c20, xv2, wv0); c21 = vfmaq_f32(c21, xv2, wv1);
+        c22 = vfmaq_f32(c22, xv2, wv2); c23 = vfmaq_f32(c23, xv2, wv3);
+        const float32x4_t xv3 = vld1q_f32(x3 + i);
+        c30 = vfmaq_f32(c30, xv3, wv0); c31 = vfmaq_f32(c31, xv3, wv1);
+        c32 = vfmaq_f32(c32, xv3, wv2); c33 = vfmaq_f32(c33, xv3, wv3);
+    }
+    float a00 = vaddvq_f32(c00), a01 = vaddvq_f32(c01), a02 = vaddvq_f32(c02), a03 = vaddvq_f32(c03);
+    float a10 = vaddvq_f32(c10), a11 = vaddvq_f32(c11), a12 = vaddvq_f32(c12), a13 = vaddvq_f32(c13);
+    float a20 = vaddvq_f32(c20), a21 = vaddvq_f32(c21), a22 = vaddvq_f32(c22), a23 = vaddvq_f32(c23);
+    float a30 = vaddvq_f32(c30), a31 = vaddvq_f32(c31), a32 = vaddvq_f32(c32), a33 = vaddvq_f32(c33);
+    for (; i < c_in; ++i) {
+        const float xv0 = x0[i], xv1 = x1[i], xv2 = x2[i], xv3 = x3[i];
+        const float wv0 = w0[i], wv1 = w1[i], wv2 = w2[i], wv3 = w3[i];
+        a00 += xv0 * wv0; a01 += xv0 * wv1; a02 += xv0 * wv2; a03 += xv0 * wv3;
+        a10 += xv1 * wv0; a11 += xv1 * wv1; a12 += xv1 * wv2; a13 += xv1 * wv3;
+        a20 += xv2 * wv0; a21 += xv2 * wv1; a22 += xv2 * wv2; a23 += xv2 * wv3;
+        a30 += xv3 * wv0; a31 += xv3 * wv1; a32 += xv3 * wv2; a33 += xv3 * wv3;
+    }
+#else
     float a00 = 0, a01 = 0, a02 = 0, a03 = 0;
     float a10 = 0, a11 = 0, a12 = 0, a13 = 0;
     float a20 = 0, a21 = 0, a22 = 0, a23 = 0;
@@ -1129,6 +1250,7 @@ inline void linear_tile_4x4(const float* x0, const float* x1, const float* x2, c
         a20 += xv2 * wv0; a21 += xv2 * wv1; a22 += xv2 * wv2; a23 += xv2 * wv3;
         a30 += xv3 * wv0; a31 += xv3 * wv1; a32 += xv3 * wv2; a33 += xv3 * wv3;
     }
+#endif
     out[0][0] = a00; out[0][1] = a01; out[0][2] = a02; out[0][3] = a03;
     out[1][0] = a10; out[1][1] = a11; out[1][2] = a12; out[1][3] = a13;
     out[2][0] = a20; out[2][1] = a21; out[2][2] = a22; out[2][3] = a23;
@@ -3045,16 +3167,28 @@ int32_t OuteTtsPipeline::sample_logits(std::vector<float>&         logits,
         return best;
     }
 
-    // Scale high UI temperatures gracefully into OuteTTS-0.3's coherent speech manifold + apply min_p filter
+    // Scale high UI temperatures gracefully into OuteTTS-0.3's coherent speech manifold + apply min_p filter.
+    // Fast O(V) max-threshold pre-filter: since min_p=0.06 (ln(0.06)=-2.813), any logit < mx - 4.0*eff_temp
+    // has p/p_max < 0.0183 << 0.06 and is mathematically guaranteed to be pruned — avoids 1.2 MB vector alloc & 152K nth_element!
     const float eff_temp = std::clamp(temperature, 0.01f, 0.55f);
-    const int eff_k = (top_k > 0 && top_k < V) ? top_k : std::min(V, 40);
-    std::vector<std::pair<float, int32_t>> cand;
-    cand.reserve(static_cast<size_t>(V));
+    const int   eff_k    = (top_k > 0 && top_k < V) ? top_k : std::min(V, 40);
+    const float* lp      = logits.data();
+    float mx = -std::numeric_limits<float>::infinity();
+    int32_t mx_idx = 0;
     for (int i = 0; i < V; ++i) {
-        const float lv = logits[static_cast<size_t>(i)];
-        if (std::isfinite(lv)) cand.emplace_back(lv, i);
+        const float lv = lp[i];
+        if (lv > mx) { mx = lv; mx_idx = i; }
     }
-    if (cand.empty()) return 0;
+    if (!std::isfinite(mx)) return 0;
+
+    const float cut = mx - 4.0f * eff_temp;
+    std::vector<std::pair<float, int32_t>> cand;
+    cand.reserve(64);
+    for (int i = 0; i < V; ++i) {
+        const float lv = lp[i];
+        if (lv >= cut) cand.emplace_back(lv, i);
+    }
+    if (cand.empty()) return mx_idx;
 
     if (static_cast<int>(cand.size()) > eff_k) {
         std::nth_element(cand.begin(), cand.begin() + eff_k, cand.end(),
@@ -3064,7 +3198,7 @@ int32_t OuteTtsPipeline::sample_logits(std::vector<float>&         logits,
     std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
 
     const float inv_t = 1.0f / eff_temp;
-    const float mx    = cand[0].first;
+    mx = cand[0].first;
     double sum_p = 0.0;
     std::vector<double> probs(cand.size());
     for (size_t i = 0; i < cand.size(); ++i) {
@@ -3201,9 +3335,11 @@ bool OuteTtsPipeline::synthesize(const TtsSynthesisRequest& req,
         int n_past = static_cast<int>(prompt_ids.size());
         int chunk_codes = 0;
 
-        std::vector<float> cur_logits = slice_last_logits(logits);
+        if (vocab_sz > 0 && static_cast<int>(logits.size()) > vocab_sz) {
+            logits.erase(logits.begin(), logits.end() - vocab_sz);
+        }
         for (int step = 0; step < max_steps_chunk; ++step) {
-            const int32_t next_tok = sample_logits(cur_logits, recent, req.temperature,
+            const int32_t next_tok = sample_logits(logits, recent, req.temperature,
                                                    req.top_k, req.top_p, req.repetition_penalty, rng_state);
             if (next_tok < 0 || next_tok == tids_.audio_end || next_tok == tids_.eos) {
                 break;
@@ -3223,7 +3359,9 @@ bool OuteTtsPipeline::synthesize(const TtsSynthesisRequest& req,
                     return false;
                 }
                 ++n_past;
-                cur_logits = slice_last_logits(logits);
+                if (vocab_sz > 0 && static_cast<int>(logits.size()) > vocab_sz) {
+                    logits.erase(logits.begin(), logits.end() - vocab_sz);
+                }
             }
         }
         const auto t_dc_1 = std::chrono::steady_clock::now();
