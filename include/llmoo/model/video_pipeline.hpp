@@ -1,0 +1,338 @@
+#pragma once
+
+#include "llmoo/backend/backend.hpp"
+#include "llmoo/core/types.hpp"
+#include "llmoo/ir/pass.hpp"
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace llmoo {
+
+#define LLMOO_HAS_VIDEO_PIPELINE 1
+
+// Modular architecture registry for Phase 1 (Wan2.1-T2V-1.3B / 14B) & Phase 2 (LTX-Video-2B)
+enum class VideoArchKind : uint8_t {
+    Wan21_T2V = 0, // 16ch latent, 4x8x8 Causal 3D VAE, 1x2x2 patch, UMT5-XXL 4096
+    LtxVideo  = 1, // Phase 2 ready: 128ch latent, 8x32x32 VAE, 1x1x1 patch, T5-XXL 4096
+};
+
+enum class FlowSchedulerKind : uint8_t {
+    UniPC = 0, // 2nd-order multistep Flow-Matching UniPC-BH2 predictor-corrector
+    Euler = 1, // 1st-order Rectified Flow Euler ODE solver
+};
+
+struct VideoArchSpec {
+    VideoArchKind kind             = VideoArchKind::Wan21_T2V;
+    std::string   oom_arch         = "wan_t2v";
+    int           latent_channels  = 16;
+    int           patch_t          = 1;
+    int           patch_h          = 2;
+    int           patch_w          = 2;
+    int           vae_stride_t     = 4;
+    int           vae_stride_h     = 8;
+    int           vae_stride_w     = 8;
+    int           time_dim         = 256;
+    int           text_dim         = 4096;
+    float         default_shift    = 5.0f;
+
+    static VideoArchSpec wan21_t2v() { return VideoArchSpec{}; }
+    static VideoArchSpec ltx_video() {
+        VideoArchSpec s;
+        s.kind            = VideoArchKind::LtxVideo;
+        s.oom_arch        = "ltx_video";
+        s.latent_channels = 128;
+        s.patch_t         = 1;
+        s.patch_h         = 1;
+        s.patch_w         = 1;
+        s.vae_stride_t    = 8;
+        s.vae_stride_h    = 32;
+        s.vae_stride_w    = 32;
+        s.time_dim        = 256;
+        s.text_dim        = 4096;
+        s.default_shift   = 2.05f;
+        return s;
+    }
+};
+
+// ============================================================================
+// Modular TeaCache Adaptive Step-Skipping Controller (1.8-2.2x DiT Speedup)
+// ============================================================================
+class TeaCacheController {
+public:
+    void reset(float threshold, int total_steps, bool use_wan21_poly = true, bool is_14b = false);
+
+    bool enabled() const noexcept { return threshold_ > 0.0f; }
+    float threshold() const noexcept { return threshold_; }
+    int skipped_steps() const noexcept { return skipped_steps_; }
+    int executed_steps() const noexcept { return executed_steps_; }
+    float last_rescaled_dist() const noexcept { return last_rescaled_dist_; }
+
+    // Evaluate whether transformer blocks can be skipped at `step` given current modulated timestep embedding.
+    // Always returns false on warmup steps (0, 1) and final refinement step (total_steps - 1).
+    bool should_skip(int step, const std::vector<float>& modulated_inp);
+
+    // Record freshly computed DiT transformer residual (`x_after_blocks - x_before_blocks`).
+    void record_executed(const std::vector<float>& modulated_inp,
+                         std::vector<float>        residual);
+
+    void record_skipped() noexcept { ++skipped_steps_; }
+
+    const std::vector<float>& cached_residual() const noexcept { return cached_residual_; }
+
+private:
+    float rescale_distance(float rel_l1) const noexcept;
+
+    float              threshold_          = 0.15f;
+    int                total_steps_        = 20;
+    bool               use_wan21_poly_     = true;
+    bool               is_14b_             = false;
+    float              accumulated_dist_   = 0.0f;
+    float              last_rescaled_dist_ = 0.0f;
+    int                skipped_steps_      = 0;
+    int                executed_steps_     = 0;
+    bool               has_prev_           = false;
+    std::vector<float> prev_modulated_;
+    std::vector<float> cached_residual_;
+};
+
+// ============================================================================
+// Shifted Flow-Matching Scheduler (Wan2.1 / SD3 / LTX-Video UniPC & Euler)
+// ============================================================================
+class FlowMatchingScheduler {
+public:
+    void configure(int num_steps, float flow_shift = 5.0f, FlowSchedulerKind kind = FlowSchedulerKind::UniPC);
+
+    int   num_steps() const noexcept { return static_cast<int>(sigmas_.size()) - 1; }
+    float sigma_at(int step) const noexcept;
+    float timestep_at(int step) const noexcept { return sigma_at(step) * 1000.0f; }
+    const std::vector<float>& sigmas() const noexcept { return sigmas_; }
+
+    // Wan2.1 sinusoidal timestep embedding [cos(t * f), sin(t * f)] of length `dim`
+    static std::vector<float> sinusoidal_embedding(float timestep, int dim);
+
+    // Advance noisy latent `sample` from step `step` -> `step + 1` using predicted velocity `v_pred`.
+    void step(int step_idx, const std::vector<float>& v_pred, std::vector<float>& sample);
+
+private:
+    FlowSchedulerKind  kind_       = FlowSchedulerKind::UniPC;
+    float              flow_shift_ = 5.0f;
+    std::vector<float> sigmas_;
+    bool               has_prev_x0_ = false;
+    float              prev_sigma_  = 1.0f;
+    std::vector<float> prev_x0_;
+};
+
+// ============================================================================
+// UMT5-XXL Text Encoder (GGUF/Safetensors + Embedding Cache + Unloadable)
+// ============================================================================
+class Umt5TextEncoder {
+public:
+    bool load(const std::string& model_path, std::string* out_err = nullptr);
+    void unload();
+    bool is_loaded() const noexcept { return loaded_; }
+
+    // Encode prompt -> [seq_len, target_dim] float32 conditioning tensor (cached per prompt).
+    // Falls back to deterministic semantic-hash projection when weights are unloaded or dim differs.
+    std::vector<float> encode(const std::string& prompt,
+                              int                seq_len,
+                              int                target_dim,
+                              bool*              out_used_synthetic = nullptr);
+
+    void clear_cache() { cache_.clear(); }
+
+private:
+    bool                                               loaded_     = false;
+    int                                                d_model_    = 4096;
+    int                                                n_layers_   = 0;
+    int                                                n_heads_    = 64;
+    int                                                d_kv_       = 64;
+    int                                                d_ff_       = 10240;
+    int                                                vocab_size_ = 0;
+    std::string                                        loaded_path_;
+    VocabData                                          vocab_;
+    std::unordered_map<std::string, std::vector<float>> f32_weights_;
+    std::unordered_map<std::string, std::vector<int64_t>> shapes_;
+    std::unordered_map<std::string, std::vector<float>> cache_;
+
+    std::vector<int32_t> tokenize_prompt(const std::string& prompt, int seq_len) const;
+    std::vector<float>   encode_deterministic_fallback(const std::string& prompt, int seq_len, int target_dim) const;
+};
+
+// ============================================================================
+// Wan2.1 4x8x8 Causal 3D Video VAE Decoder (Temporal Chunking -> Bounded RAM)
+// ============================================================================
+class Causal3DVaeDecoder {
+public:
+    bool load(const std::string& vae_path, std::string* out_err = nullptr);
+    void unload();
+    bool is_loaded() const noexcept { return loaded_; }
+
+    // Compute exact output frame count for Wan2.1 4x temporal stride: T_out = 1 + 4 * (T_lat - 1)
+    static int output_frames_for_latent_t(int t_lat, int stride_t = 4) noexcept {
+        return (t_lat <= 1) ? 1 : (1 + stride_t * (t_lat - 1));
+    }
+    static int latent_t_for_output_frames(int n_frames, int stride_t = 4) noexcept {
+        return (n_frames <= 1) ? 1 : (1 + (n_frames - 1 + stride_t - 1) / stride_t);
+    }
+
+    // Decode latent tensor `z` of shape [T_lat, H_lat, W_lat, C_lat] -> [T_out] RGB uint8 frames
+    // each of size [out_h * out_w * 3]. Processes latent frames chunk-by-chunk with a causal
+    // temporal cache for O(1) peak memory independent of video duration.
+    bool decode(const std::vector<float>&          latents,
+                int                                t_lat,
+                int                                h_lat,
+                int                                w_lat,
+                int                                c_lat,
+                int                                target_frames,
+                int                                out_w,
+                int                                out_h,
+                std::vector<std::vector<uint8_t>>& out_frames_rgb,
+                bool*                              out_used_synthetic = nullptr) const;
+
+    // Reusable causal 3D building blocks (exposed for direct unit testing & Phase 2 reuse)
+    static void rms_channel_norm(std::vector<float>&       x,
+                                 int                       t,
+                                 int                       h,
+                                 int                       w,
+                                 int                       c,
+                                 const std::vector<float>* gamma = nullptr,
+                                 float                     eps   = 1e-6f);
+
+    static std::vector<float> causal_conv3d_chunk(const std::vector<float>& x_cur,
+                                                  int                       t_cur,
+                                                  int                       h,
+                                                  int                       w,
+                                                  int                       c_in,
+                                                  int                       c_out,
+                                                  int                       kt,
+                                                  int                       kh,
+                                                  int                       kw,
+                                                  const std::vector<float>& weight,
+                                                  const std::vector<float>* bias,
+                                                  std::vector<float>&       causal_cache);
+
+private:
+    bool                                                  loaded_ = false;
+    std::string                                           loaded_path_;
+    std::unordered_map<std::string, std::vector<float>>   weights_;
+    std::unordered_map<std::string, std::vector<int64_t>> shapes_;
+};
+
+// ============================================================================
+// High-Level Unified Text-to-Video (+ Single-Frame Text-to-Image) Pipeline
+// ============================================================================
+struct VideoGenerationRequest {
+    std::string       prompt;
+    std::string       negative_prompt;
+    int               frames                 = 17; // frames == 1 => unified Text-to-Image mode
+    int               width                  = 832;
+    int               height                 = 480;
+    int               steps                  = 20;
+    int               fps                    = 16;
+    float             cfg_scale              = 5.0f;
+    float             flow_shift             = 5.0f;
+    float             teacache_threshold     = 0.15f;
+    FlowSchedulerKind scheduler              = FlowSchedulerKind::UniPC;
+    int               text_seq_len           = 32;
+    uint64_t          seed                   = 42;
+    bool              unload_t5_after_encode = true;
+    std::function<void(int step, int total_steps, bool skipped, double step_ms)> on_progress;
+};
+
+struct VideoGenStats {
+    double      t5_encode_ms           = 0.0;
+    double      dit_denoise_ms         = 0.0;
+    double      vae_decode_ms          = 0.0;
+    double      total_ms               = 0.0;
+    int         total_steps            = 0;
+    int         executed_steps         = 0;
+    int         teacache_skipped_steps = 0;
+    double      vid_steps_per_sec      = 0.0;
+    double      vid_fps                = 0.0;
+    std::string backend_name;
+    bool        used_cfg_batch2        = false;
+    bool        used_synthetic_t5      = false;
+    bool        used_synthetic_vae     = false;
+};
+
+struct VideoGenerationResult {
+    std::vector<std::vector<uint8_t>> frames_rgb;
+    int                               width      = 0;
+    int                               height     = 0;
+    int                               fps        = 16;
+    int                               num_frames = 0;
+    VideoGenStats                     stats;
+};
+
+class VideoPipeline {
+public:
+    explicit VideoPipeline(VideoArchSpec spec = VideoArchSpec::wan21_t2v());
+
+    // Initialize DiT backbone from real GGUF / Safetensors / LlmooNative file
+    bool init_dit(const std::string& dit_path,
+                  const std::string& preferred_backend = "",
+                  std::string*       out_err           = nullptr);
+
+    // Initialize DiT backbone with empty/random weights (fast unit tests & synthetic throughput benchmarks)
+    bool init_dit_synthetic(const ModelConfig& cfg,
+                            uint64_t           seed              = 42,
+                            const std::string& preferred_backend = "",
+                            std::string*       out_err           = nullptr);
+
+    // Optional real UMT5-XXL text encoder & Wan2.1 3D Causal VAE weights
+    bool init_t5(const std::string& t5_path, std::string* out_err = nullptr);
+    bool init_vae(const std::string& vae_path, std::string* out_err = nullptr);
+
+    // Run full Text-to-Video (or single-frame Text-to-Image when req.frames == 1) generation
+    bool generate(const VideoGenerationRequest& req,
+                  VideoGenerationResult&        out_result,
+                  std::string*                  out_err = nullptr);
+
+    const ModelConfig&   dit_config() const noexcept { return dit_cfg_; }
+    const CompiledIR&    compiled_ir() const noexcept { return compiled_ir_; }
+    const VideoArchSpec& arch_spec() const noexcept { return spec_; }
+    bool                 has_teacache_split() const noexcept { return split_info_.valid; }
+    std::string          backend_name() const { return backend_ ? backend_->name() : "none"; }
+
+    // Expose patchify / unpatchify helpers for unit testing
+    static std::vector<float> patchify_3d(const std::vector<float>& latents,
+                                          int t_lat, int h_lat, int w_lat, int c_lat,
+                                          int pt, int ph, int pw);
+    static std::vector<float> unpatchify_3d(const std::vector<float>& patches,
+                                            int t_lat, int h_lat, int w_lat, int c_lat,
+                                            int pt, int ph, int pw);
+
+private:
+    struct IrSplitInfo {
+        bool        valid         = false;
+        int         blocks_begin  = -1;
+        int         blocks_end    = -1;
+        std::string x_before_slot;
+        std::string x_after_slot;
+        std::string e_proj_slot;
+        std::string t_emb_slot;
+        std::string ctx_slot;
+    };
+
+    bool compile_dit_ir(std::string* out_err);
+    void discover_ir_splits();
+    CompiledIR make_grid_compiled_ir(int grid_t, int grid_h, int grid_w) const;
+
+    VideoArchSpec            spec_;
+    std::unique_ptr<Backend> backend_;
+    ModelConfig              dit_cfg_;
+    VocabData                dit_vocab_;
+    TensorShapeMap           dit_weight_shapes_;
+    CompiledIR               compiled_ir_;
+    IrSplitInfo              split_info_;
+    Umt5TextEncoder          t5_;
+    Causal3DVaeDecoder       vae_;
+    bool                     dit_ready_    = false;
+    bool                     dit_synthetic_ = false;
+};
+
+} // namespace llmoo

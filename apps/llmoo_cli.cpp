@@ -4,7 +4,9 @@
 #include "llmoo/ir/aot_artifact.hpp"
 #include "llmoo/ir/dp_compiler.hpp"
 #include "llmoo/ir/hw_prober.hpp"
+#include "llmoo/media/video_io.hpp"
 #include "llmoo/model/compiled_runner.hpp"
+#include "llmoo/model/video_pipeline.hpp"
 #include "llmoo/opt/hot_optimizer.hpp"
 #include "llmoo/opt/mcp_opt_server.hpp"
 #include "llmoo/opt/stress_workload.hpp"
@@ -421,6 +423,7 @@ void print_help(const char* prog) {
         "  load <model> [--oom FILE] [--pin] [--ctx N]                Preload a model into running llmoo_server\n"
         "  unload <model_id | --all-idle>                             Unload a model (or all idle models) from llmoo_server\n"
         "  train <script.oom> [options]                               Run fn train(...) from a .oom script\n"
+        "  video -m <dit> [-p <prompt>] [options] [-o out.mp4]        Text-to-Video & single-frame Text-to-Image (Wan2.1 + TeaCache)\n"
         "  bench [bench_llmoo options...]                             Run Roofline Prefill/Decode benchmark (delegates to bench_llmoo)\n"
         "  inspect <script.oom | model_path>                          Inspect .oom @arch/@use/IR or header-only model metadata\n"
         "  version                                                    Print version and active compute backend\n"
@@ -2083,6 +2086,211 @@ int cmd_run(int argc, char* argv[], int start_idx) {
     return 0;
 }
 
+int cmd_video(int argc, char* argv[], int start_idx) {
+    std::string dit_path;
+    std::string t5_path;
+    std::string vae_path;
+    std::string prompt;
+    std::string neg_prompt;
+    std::string out_path          = "out.mp4";
+    std::string preferred_backend = "";
+    int         frames            = 17;
+    int         width             = 480;
+    int         height            = 832;
+    int         steps             = 20;
+    int         fps               = 16;
+    float       cfg_scale         = 5.0f;
+    float       flow_shift        = 5.0f;
+    float       teacache          = 0.15f;
+    uint64_t    seed              = 42;
+    bool        synthetic         = false;
+    bool        verbose           = false;
+    llmoo::FlowSchedulerKind sched = llmoo::FlowSchedulerKind::UniPC;
+
+    auto print_video_help = []() {
+        std::printf(
+            "USAGE:\n"
+            "  llmoo video -m <dit_model> [--t5 <umt5>] [--vae <vae>] -p \"<prompt>\" [options] [-o out.mp4]\n"
+            "\n"
+            "OPTIONS:\n"
+            "  -m, --model <path>       Wan2.1 DiT model (GGUF or Safetensors)\n"
+            "  --t5 <path>              Optional UMT5-XXL text encoder (GGUF / Safetensors)\n"
+            "  --vae <path>             Optional Wan2.1 3D Causal Video VAE (Safetensors)\n"
+            "  -p, --prompt <text>      Positive text prompt\n"
+            "  --negative-prompt <text> Negative prompt for CFG\n"
+            "  --frames <N>             Number of output frames (default: 17; 1 = Text-to-Image mode)\n"
+            "  --size <WxH>             Output resolution (default: 480x832)\n"
+            "  --width <W>              Explicit output width\n"
+            "  --height <H>             Explicit output height\n"
+            "  --steps <N>              Denoising steps (default: 20)\n"
+            "  --fps <N>                Output frame rate (default: 16)\n"
+            "  --cfg <float>            Classifier-free guidance scale (default: 5.0; <=1.0 disables CFG)\n"
+            "  --shift <float>          Flow-matching schedule shift (default: 5.0)\n"
+            "  --scheduler <name>       unipc | euler (default: unipc)\n"
+            "  --teacache <float>       TeaCache adaptive skip threshold (default: 0.15; 0 disables)\n"
+            "  --seed <N>               Random seed (default: 42)\n"
+            "  --backend <name>         Compute backend (mlx|cpu|auto)\n"
+            "  --synthetic              Run lightweight synthetic Wan2.1 DiT without model file\n"
+            "  -o, --output <path>      Output file (.mp4|.avi|.gif|.y4m|.png, default: out.mp4)\n"
+            "  -v, --verbose            Print per-step timing progress\n");
+    };
+
+    for (int i = start_idx; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto need = [&](const char* flag) -> std::string {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "[llmoo video] Missing argument after %s\n", flag);
+                return {};
+            }
+            return argv[++i];
+        };
+        if (arg == "-h" || arg == "--help") {
+            print_video_help();
+            return 0;
+        } else if (arg == "-m" || arg == "--model") {
+            dit_path = need(arg.c_str());
+        } else if (arg == "--t5") {
+            t5_path = need("--t5");
+        } else if (arg == "--vae") {
+            vae_path = need("--vae");
+        } else if (arg == "-p" || arg == "--prompt") {
+            prompt = need(arg.c_str());
+        } else if (arg == "--negative-prompt") {
+            neg_prompt = need("--negative-prompt");
+        } else if (arg == "--frames") {
+            frames = std::max(1, std::atoi(need("--frames").c_str()));
+        } else if (arg == "--size") {
+            const std::string sz = need("--size");
+            auto xpos = sz.find('x');
+            if (xpos == std::string::npos) xpos = sz.find('*');
+            if (xpos != std::string::npos) {
+                width  = std::max(16, std::atoi(sz.substr(0, xpos).c_str()));
+                height = std::max(16, std::atoi(sz.substr(xpos + 1).c_str()));
+            }
+        } else if (arg == "--width") {
+            width = std::max(16, std::atoi(need("--width").c_str()));
+        } else if (arg == "--height") {
+            height = std::max(16, std::atoi(need("--height").c_str()));
+        } else if (arg == "--steps") {
+            steps = std::max(1, std::atoi(need("--steps").c_str()));
+        } else if (arg == "--fps") {
+            fps = std::max(1, std::atoi(need("--fps").c_str()));
+        } else if (arg == "--cfg") {
+            cfg_scale = static_cast<float>(std::atof(need("--cfg").c_str()));
+        } else if (arg == "--shift") {
+            flow_shift = static_cast<float>(std::atof(need("--shift").c_str()));
+        } else if (arg == "--scheduler") {
+            const std::string sc = need("--scheduler");
+            sched = (sc == "euler" || sc == "Euler") ? llmoo::FlowSchedulerKind::Euler
+                                                     : llmoo::FlowSchedulerKind::UniPC;
+        } else if (arg == "--teacache") {
+            teacache = static_cast<float>(std::atof(need("--teacache").c_str()));
+        } else if (arg == "--seed") {
+            seed = static_cast<uint64_t>(std::strtoull(need("--seed").c_str(), nullptr, 10));
+        } else if (arg == "--backend") {
+            preferred_backend = need("--backend");
+        } else if (arg == "--synthetic") {
+            synthetic = true;
+        } else if (arg == "-o" || arg == "--output") {
+            out_path = need(arg.c_str());
+        } else if (arg == "-v" || arg == "--verbose") {
+            verbose = true;
+        } else if (!arg.empty() && arg[0] != '-' && prompt.empty()) {
+            prompt = arg;
+        }
+    }
+
+    if (dit_path.empty() && !synthetic) {
+        std::fprintf(stderr, "[llmoo video] Provide -m <wan2.1_dit_model> or --synthetic\n");
+        print_video_help();
+        return 1;
+    }
+    if (prompt.empty()) {
+        prompt = "A cinematic golden sunset over misty mountain peaks, smooth camera pan";
+    }
+
+    apply_backend_env(preferred_backend);
+    llmoo::VideoPipeline pipeline(llmoo::VideoArchSpec::wan21_t2v());
+    std::string err;
+
+    if (synthetic || dit_path.empty()) {
+        llmoo::ModelConfig cfg;
+        cfg.arch = "wan_t2v";
+        cfg.set("n_embd", 64);
+        cfg.set("n_layer", 2);
+        cfg.set("n_head", 4);
+        cfg.set("head_dim", 16);
+        cfg.set("n_ff", 128);
+        cfg.set("patch_in_dim", 64);
+        cfg.set("patch_out_dim", 64);
+        cfg.set("time_dim", 64);
+        cfg.set("text_dim", 64);
+        cfg.set("rope_base", 10000.0);
+        if (!pipeline.init_dit_synthetic(cfg, seed, preferred_backend, &err)) {
+            std::fprintf(stderr, "[llmoo video] Synthetic DiT init failed: %s\n", err.c_str());
+            return 1;
+        }
+    } else {
+        if (!pipeline.init_dit(dit_path, preferred_backend, &err)) {
+            std::fprintf(stderr, "[llmoo video] Failed to load DiT '%s': %s\n", dit_path.c_str(), err.c_str());
+            return 1;
+        }
+    }
+
+    if (!t5_path.empty() && !pipeline.init_t5(t5_path, &err)) {
+        std::fprintf(stderr, "[llmoo video] Warning: UMT5 load failed (%s), using deterministic fallback\n", err.c_str());
+    }
+    if (!vae_path.empty() && !pipeline.init_vae(vae_path, &err)) {
+        std::fprintf(stderr, "[llmoo video] Warning: VAE load failed (%s), using analytic Causal 3D VAE\n", err.c_str());
+    }
+
+    llmoo::VideoGenerationRequest req;
+    req.prompt             = prompt;
+    req.negative_prompt    = neg_prompt;
+    req.frames             = frames;
+    req.width              = width;
+    req.height             = height;
+    req.steps              = steps;
+    req.fps                = fps;
+    req.cfg_scale          = cfg_scale;
+    req.flow_shift         = flow_shift;
+    req.teacache_threshold = teacache;
+    req.scheduler          = sched;
+    req.seed               = seed;
+    if (verbose) {
+        req.on_progress = [](int step, int total, bool skipped, double ms) {
+            std::fprintf(stderr, "  [step %2d/%2d] %s %.2f ms\n",
+                         step + 1, total, skipped ? "TEACACHE_SKIP" : "DIT_FULL     ", ms);
+        };
+    }
+
+    llmoo::VideoGenerationResult res;
+    if (!pipeline.generate(req, res, &err)) {
+        std::fprintf(stderr, "[llmoo video] Generation failed: %s\n", err.c_str());
+        return 1;
+    }
+
+    std::string actual_path;
+    std::string save_status;
+    if (!llmoo::media::save_video_file(out_path, res.frames_rgb, res.width, res.height, res.fps,
+                                       llmoo::media::VideoFormat::Auto, &actual_path, &save_status)) {
+        std::fprintf(stderr, "[llmoo video] Save failed: %s\n", save_status.c_str());
+        return 1;
+    }
+
+    std::printf(
+        "[llmoo video] backend=%s size=%dx%d frames=%d fps=%d cfg_b2=%d\n"
+        "TEACACHE_SKIPPED_STEPS=%d/%d VID_STEPS_PER_SEC=%.2f VID_FPS=%.2f "
+        "T5_MS=%.1f DIT_MS=%.1f VAE_MS=%.1f TOTAL_MS=%.1f OUTPUT=%s (%s)\n",
+        res.stats.backend_name.c_str(), res.width, res.height, res.num_frames, res.fps,
+        res.stats.used_cfg_batch2 ? 1 : 0,
+        res.stats.teacache_skipped_steps, res.stats.total_steps,
+        res.stats.vid_steps_per_sec, res.stats.vid_fps,
+        res.stats.t5_encode_ms, res.stats.dit_denoise_ms, res.stats.vae_decode_ms, res.stats.total_ms,
+        actual_path.c_str(), save_status.c_str());
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -2135,6 +2343,9 @@ int main(int argc, char* argv[]) {
     }
     if (std::strcmp(cmd, "train") == 0) {
         return cmd_train(argc, argv, 2);
+    }
+    if (std::strcmp(cmd, "video") == 0) {
+        return cmd_video(argc, argv, 2);
     }
     if (std::strcmp(cmd, "inspect") == 0) {
         return cmd_inspect(argc, argv, 2);

@@ -903,7 +903,7 @@ void pass_build_fused_exec_plan(CompiledIR&               compiled,
         if (caps.fuse_rope_cache && i + 1 < n && !crosses_slice(i, i + 2)) {
             const auto& r = ops[static_cast<size_t>(i)];
             const auto& c = ops[static_cast<size_t>(i + 1)];
-            if (r.op == OpType::ROPE_NEOX &&
+            if (r.op == OpType::ROPE_NEOX && !r.attr.rope_2d && !r.attr.rope_3d &&
                 (c.op == OpType::CACHE_APPEND || c.op == OpType::CACHE_RING) &&
                 r.layer_idx == c.layer_idx && r.out == c.in0 &&
                 !slot_read_after(ops, i + 1, r.out)) {

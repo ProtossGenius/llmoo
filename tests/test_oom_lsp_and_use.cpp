@@ -78,7 +78,7 @@ TEST(OomLspAndUseTest, AllEighteenArchOomFilesHaveZeroErrorsAndZeroWarnings) {
         }
     }
     std::sort(oom_files.begin(), oom_files.end());
-    ASSERT_GE(oom_files.size(), 27u) << "Expected at least 27 arch/**/*.oom files (19 top-level + >=8 blocks)";
+    ASSERT_GE(oom_files.size(), 28u) << "Expected at least 28 arch/**/*.oom files (20 top-level + >=8 blocks)";
 
     llmoo::oom::OomLspSession session;
     size_t top_level_count = 0;
@@ -117,7 +117,7 @@ TEST(OomLspAndUseTest, AllEighteenArchOomFilesHaveZeroErrorsAndZeroWarnings) {
         EXPECT_TRUE(direct.diagnostics.empty())
             << "Non-empty diagnostics on " << f << ":\n" << direct.formatted_diagnostics;
     }
-    EXPECT_EQ(top_level_count, 19u);
+    EXPECT_EQ(top_level_count, 20u);
 }
 
 // ============================================================================

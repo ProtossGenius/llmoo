@@ -147,11 +147,13 @@ add_library(llmoo STATIC
     src/model/tokenizer.cpp
     src/model/model.cpp
     src/model/compiled_runner.cpp
+    src/model/video_pipeline.cpp
     src/opt/stress_workload.cpp
     src/opt/hot_optimizer.cpp
     src/opt/mcp_opt_server.cpp
     src/media/audio_dsp.cpp
     src/media/image_io.cpp
+    src/media/video_io.cpp
     src/server/chat_template.cpp
     src/data/mnist_dataset.cpp
     src/data/dataset_registry.cpp
@@ -291,7 +293,7 @@ if(LLMOO_BUILD_TESTS)
     llmoo_add_gtest(test_regressions tests/test_regressions.cpp llmoo::llmoo)
     llmoo_add_gtest(test_mlx_all_models tests/test_mlx_all_models.cpp llmoo::llmoo)
     target_compile_definitions(test_mlx_all_models PRIVATE LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-    if(LLMOO_PLUGIN_MLX_ENABLED)
+    if(LLMOO_PLUGIN_MLX_ENABLED AND (LLMOO_BACKEND STREQUAL "MLX" OR LLMOO_BACKEND STREQUAL "AUTO"))
         target_compile_definitions(test_mlx_all_models PRIVATE LLMOO_BACKEND_MLX)
     endif()
 
@@ -332,6 +334,16 @@ if(LLMOO_BUILD_TESTS)
 
     if(TARGET llmoo_http)
         llmoo_add_gtest(test_multimodal_and_http tests/test_multimodal_and_http.cpp llmoo_http)
+        llmoo_add_gtest(test_video_gen tests/test_video_gen.cpp llmoo_http)
+        target_compile_definitions(test_video_gen PRIVATE
+            LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+            LLMOO_HAS_HTTP_SERVER=1
+        )
+    else()
+        llmoo_add_gtest(test_video_gen tests/test_video_gen.cpp llmoo::llmoo)
+        target_compile_definitions(test_video_gen PRIVATE
+            LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        )
     endif()
     llmoo_add_gtest(test_edit_agent  tests/test_edit_agent.cpp  llmoo_edit)
 endif()
