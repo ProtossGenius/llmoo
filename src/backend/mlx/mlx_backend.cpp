@@ -313,7 +313,47 @@ inline float gguf_dot_q4_k_8l(const device uint32_t* sb,
          - float(dm.y) * (float(mn0) * xls + float(mn1) * xhs);
 }
 
-// 16-lane-per-SB 64-bit coalesced Q6_K dot helper (2 superblocks/SG, FP32 accumulation!)
+// Hoisted-X 8-lane-per-SB 128-bit coalesced Q4_K dot helper (reuses X & sums across 2 or 4 weight rows!)
+inline float gguf_dot_q4_k_8l_x(const device uint32_t* sb,
+                                uint sub8,
+                                half4 xl0, half4 xl1, half4 xl2, half4 xl3,
+                                half4 xh0, half4 xh1, half4 xh2, half4 xh3,
+                                float xls, float xhs) {
+    uint4 hdr = *(const device uint4*)sb;
+    half2 dm  = as_type<half2>(hdr.x);
+    uint g = sub8 >> 1;
+    uint sc0, mn0, sc1, mn1;
+    if (g < 2u) {
+        uint sh = g * 16u, sw = hdr.y >> sh, mw = hdr.z >> sh;
+        sc0 = sw & 63u; mn0 = mw & 63u;
+        sc1 = (sw >> 8u) & 63u; mn1 = (mw >> 8u) & 63u;
+    } else {
+        uint sh = (g - 2u) * 16u, dw = hdr.w >> sh, sw = hdr.y >> sh, mw = hdr.z >> sh;
+        sc0 = (dw & 0xFu) | (((sw >> 6u) & 3u) << 4u);
+        mn0 = ((dw >> 4u) & 0xFu) | (((mw >> 6u) & 3u) << 4u);
+        sc1 = ((dw >> 8u) & 0xFu) | (((sw >> 14u) & 3u) << 4u);
+        mn1 = ((dw >> 12u) & 0xFu) | (((mw >> 14u) & 3u) << 4u);
+    }
+    uint4 qq = *(const device uint4*)(sb + 4u + sub8 * 4u);
+    uchar4 b0 = as_type<uchar4>(qq.x);
+    uchar4 b1 = as_type<uchar4>(qq.y);
+    uchar4 b2 = as_type<uchar4>(qq.z);
+    uchar4 b3 = as_type<uchar4>(qq.w);
+    float4 sl4 = float4(xl0) * float4(b0 & 0x0Fu);
+    float4 sh4 = float4(xh0) * float4(b0 >> 4u);
+    sl4 = metal::fma(float4(xl1), float4(b1 & 0x0Fu), sl4);
+    sh4 = metal::fma(float4(xh1), float4(b1 >> 4u),   sh4);
+    sl4 = metal::fma(float4(xl2), float4(b2 & 0x0Fu), sl4);
+    sh4 = metal::fma(float4(xh2), float4(b2 >> 4u),   sh4);
+    sl4 = metal::fma(float4(xl3), float4(b3 & 0x0Fu), sl4);
+    sh4 = metal::fma(float4(xh3), float4(b3 >> 4u),   sh4);
+    float sl = (sl4.x + sl4.y) + (sl4.z + sl4.w);
+    float sh = (sh4.x + sh4.y) + (sh4.z + sh4.w);
+    return float(dm.x) * (float(sc0) * sl + float(sc1) * sh)
+         - float(dm.y) * (float(mn0) * xls + float(mn1) * xhs);
+}
+
+// 16-lane-per-SB 64-bit coalesced Q6_K dot helper (2 superblocks/SG, vectorized uchar4 unpack + FP32 FMA!)
 inline float gguf_dot_q6_k_16l(const device uint32_t* sb,
                                half dv,
                                uint sub16,
@@ -325,16 +365,16 @@ inline float gguf_dot_q6_k_16l(const device uint32_t* sb,
     const device int8_t* sc = (const device int8_t*)(sb + 48u);
     float slo = float(sc[blk * 8u + qpair * 2u + is]);
     float shi = float(sc[blk * 8u + qpair * 2u + 4u + is]);
-    uint32_t qhl0 = qh.x >> qh_sh, qhh0 = qh.x >> (qh_sh + 4u);
-    uint32_t qhl1 = qh.y >> qh_sh, qhh1 = qh.y >> (qh_sh + 4u);
-    float sl = metal::dot(xl0, float4(float(((ql.x>>0u)&0xFu)|(((qhl0>>0u)&3u)<<4)), float(((ql.x>>8u)&0xFu)|(((qhl0>>8u)&3u)<<4)),
-                                      float(((ql.x>>16u)&0xFu)|(((qhl0>>16u)&3u)<<4)), float(((ql.x>>24u)&0xFu)|(((qhl0>>24u)&3u)<<4))))
-             + metal::dot(xl1, float4(float(((ql.y>>0u)&0xFu)|(((qhl1>>0u)&3u)<<4)), float(((ql.y>>8u)&0xFu)|(((qhl1>>8u)&3u)<<4)),
-                                      float(((ql.y>>16u)&0xFu)|(((qhl1>>16u)&3u)<<4)), float(((ql.y>>24u)&0xFu)|(((qhl1>>24u)&3u)<<4))));
-    float sh = metal::dot(xh0, float4(float(((ql.x>>4u)&0xFu)|(((qhh0>>0u)&3u)<<4)), float(((ql.x>>12u)&0xFu)|(((qhh0>>8u)&3u)<<4)),
-                                      float(((ql.x>>20u)&0xFu)|(((qhh0>>16u)&3u)<<4)), float(((ql.x>>28u)&0xFu)|(((qhh0>>24u)&3u)<<4))))
-             + metal::dot(xh1, float4(float(((ql.y>>4u)&0xFu)|(((qhh1>>0u)&3u)<<4)), float(((ql.y>>12u)&0xFu)|(((qhh1>>8u)&3u)<<4)),
-                                      float(((ql.y>>20u)&0xFu)|(((qhh1>>16u)&3u)<<4)), float(((ql.y>>28u)&0xFu)|(((qhh1>>24u)&3u)<<4))));
+    uchar4 ql0 = as_type<uchar4>(ql.x), ql1 = as_type<uchar4>(ql.y);
+    uchar4 qh0 = as_type<uchar4>(qh.x), qh1 = as_type<uchar4>(qh.y);
+    uchar4 q0_lo = (ql0 & 0x0Fu) | (((qh0 >> qh_sh) & 0x03u) << 4u);
+    uchar4 q1_lo = (ql1 & 0x0Fu) | (((qh1 >> qh_sh) & 0x03u) << 4u);
+    uchar4 q0_hi = (ql0 >> 4u)   | (((qh0 >> (qh_sh + 4u)) & 0x03u) << 4u);
+    uchar4 q1_hi = (ql1 >> 4u)   | (((qh1 >> (qh_sh + 4u)) & 0x03u) << 4u);
+    float4 sl4 = metal::fma(xl1, float4(q1_lo), xl0 * float4(q0_lo));
+    float4 sh4 = metal::fma(xh1, float4(q1_hi), xh0 * float4(q0_hi));
+    float sl = (sl4.x + sl4.y) + (sl4.z + sl4.w);
+    float sh = (sh4.x + sh4.y) + (sh4.z + sh4.w);
     return float(dv) * (slo * (sl - 32.0f * xls) + shi * (sh - 32.0f * xhs));
 }
 
@@ -1212,7 +1252,9 @@ kernel void llmoo_fd_gemv_32_sk2(
     if (sq_mode != 0u) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u && lane == 0u) {
-            part_sq[tg_id] = (tg_sq[0] + tg_sq[1]) + (tg_sq[2] + tg_sq[3]);
+            float4 s_tot = (tg_sq[0] + tg_sq[1]) + (tg_sq[2] + tg_sq[3]);
+            if (sq_mode == 1u) ((device float*)part_sq)[tg_id] = s_tot.x;
+            else               part_sq[tg_id] = s_tot;
         }
     }
 }
@@ -1369,7 +1411,11 @@ kernel void llmoo_fd_gemv_32_nr2(
     }
     if (sq_mode != 0u) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u && lane == 0u) part_sq[tg_id] = tg_sq[0] + tg_sq[1];
+        if (sg == 0u && lane == 0u) {
+            float4 s_tot = tg_sq[0] + tg_sq[1];
+            if (sq_mode == 1u) ((device float*)part_sq)[tg_id] = s_tot.x;
+            else               part_sq[tg_id] = s_tot;
+        }
     }
 }
 
@@ -1443,7 +1489,11 @@ kernel void llmoo_fd_gemv_32_nr1(
     }
     if (sq_mode != 0u) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u && lane == 0u) part_sq[tg_id] = tg_sq[0] + tg_sq[1];
+        if (sg == 0u && lane == 0u) {
+            float4 s_tot = tg_sq[0] + tg_sq[1];
+            if (sq_mode == 1u) ((device float*)part_sq)[tg_id] = s_tot.x;
+            else               part_sq[tg_id] = s_tot;
+        }
     }
 }
 
@@ -1650,23 +1700,53 @@ kernel void llmoo_fd_gemv_256_sk2(
         const device uint32_t* w1 = buf0 + size_t(r1_c) * n_sb * sb_u32;
         const device half*     d0 = (const device half*)buf1 + size_t(r0) * n_sb;
         const device half*     d1 = (const device half*)buf1 + size_t(r1_c) * n_sb;
-        for (uint sbi = b_beg; sbi < b_end; ++sbi) {
-            float4 xl = float4(xv4[sbi * 64u + x_lo_v4]);
-            float4 xh = float4(xv4[sbi * 64u + x_hi_v4]);
-            float xl_s = xl.x + xl.y + xl.z + xl.w;
-            float xh_s = xh.x + xh.y + xh.z + xh.w;
-            if (kFmt == 5u) {
-                a0 += gguf_dot_q4_k(w0 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
-                a1 += gguf_dot_q4_k(w1 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
-            } else if (kFmt == 6u) {
-                a0 += gguf_dot_q5_k(w0 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
-                a1 += gguf_dot_q5_k(w1 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
-            } else if (kFmt == 7u) {
-                a0 += gguf_dot_q6_k(w0 + sbi * 52u, d0[sbi], xl, xh, xl_s, xh_s, lane);
-                a1 += gguf_dot_q6_k(w1 + sbi * 52u, d1[sbi], xl, xh, xl_s, xh_s, lane);
-            } else {
-                a0 += gguf_dot_iq4_xs(w0 + sbi * 34u, xl, xh, lane);
-                a1 += gguf_dot_iq4_xs(w1 + sbi * 34u, xl, xh, lane);
+        if (kFmt == 5u) {
+            uint sb_in = lane >> 3, sub8 = lane & 7u;
+            uint g = sub8 >> 1, hlf = sub8 & 1u;
+            uint x_lo = (2u * g) * 8u + hlf * 4u, x_hi = x_lo + 8u;
+            for (uint s0 = b_beg; s0 < b_end; s0 += 4u) {
+                uint sbi = s0 + sb_in;
+                if (sbi < b_end) {
+                    const device half4* xs = xv4 + sbi * 64u;
+                    half4 xl0 = xs[x_lo], xl1 = xs[x_lo + 1u], xl2 = xs[x_lo + 2u], xl3 = xs[x_lo + 3u];
+                    half4 xh0 = xs[x_hi], xh1 = xs[x_hi + 1u], xh2 = xs[x_hi + 2u], xh3 = xs[x_hi + 3u];
+                    float4 xls4 = (float4(xl0) + float4(xl1)) + (float4(xl2) + float4(xl3));
+                    float4 xhs4 = (float4(xh0) + float4(xh1)) + (float4(xh2) + float4(xh3));
+                    float xls = (xls4.x + xls4.y) + (xls4.z + xls4.w);
+                    float xhs = (xhs4.x + xhs4.y) + (xhs4.z + xhs4.w);
+                    a0 += gguf_dot_q4_k_8l_x(w0 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                    a1 += gguf_dot_q4_k_8l_x(w1 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                }
+            }
+        } else if (kFmt == 7u) {
+            uint sb_in = lane >> 4, sub16 = lane & 15u;
+            uint blk = sub16 >> 3, qpair = (sub16 >> 2) & 1u, q2 = sub16 & 3u;
+            uint xlo = blk * 32u + qpair * 8u + q2 * 2u, xhi = xlo + 16u;
+            for (uint s0 = b_beg; s0 < b_end; s0 += 2u) {
+                uint sbi = s0 + sb_in;
+                if (sbi < b_end) {
+                    const device half4* xs = xv4 + sbi * 64u;
+                    float4 xl0 = float4(xs[xlo]), xl1 = float4(xs[xlo + 1u]);
+                    float4 xh0 = float4(xs[xhi]), xh1 = float4(xs[xhi + 1u]);
+                    float xls  = (xl0.x + xl0.y + xl0.z + xl0.w) + (xl1.x + xl1.y + xl1.z + xl1.w);
+                    float xhs  = (xh0.x + xh0.y + xh0.z + xh0.w) + (xh1.x + xh1.y + xh1.z + xh1.w);
+                    a0 += gguf_dot_q6_k_16l(w0 + sbi * 52u, d0[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                    a1 += gguf_dot_q6_k_16l(w1 + sbi * 52u, d1[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                }
+            }
+        } else {
+            for (uint sbi = b_beg; sbi < b_end; ++sbi) {
+                float4 xl = float4(xv4[sbi * 64u + x_lo_v4]);
+                float4 xh = float4(xv4[sbi * 64u + x_hi_v4]);
+                float xl_s = xl.x + xl.y + xl.z + xl.w;
+                float xh_s = xh.x + xh.y + xh.z + xh.w;
+                if (kFmt == 6u) {
+                    a0 += gguf_dot_q5_k(w0 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                    a1 += gguf_dot_q5_k(w1 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                } else {
+                    a0 += gguf_dot_iq4_xs(w0 + sbi * 34u, xl, xh, lane);
+                    a1 += gguf_dot_iq4_xs(w1 + sbi * 34u, xl, xh, lane);
+                }
             }
         }
     }
@@ -1709,7 +1789,9 @@ kernel void llmoo_fd_gemv_256_sk2(
     if (sq_mode != 0u) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u && lane == 0u) {
-            part_sq[tg_id] = (tg_sq[0] + tg_sq[1]) + (tg_sq[2] + tg_sq[3]);
+            float4 s_tot = (tg_sq[0] + tg_sq[1]) + (tg_sq[2] + tg_sq[3]);
+            if (sq_mode == 1u) ((device float*)part_sq)[tg_id] = s_tot.x;
+            else               part_sq[tg_id] = s_tot;
         }
     }
 }
@@ -1759,12 +1841,20 @@ kernel void llmoo_fd_gemv_256_nr2(
         const device half*     d1 = (const device half*)buf1 + size_t(r1) * n_sb;
         if (kFmt == 5u) {
             uint sb_in = lane >> 3, sub8 = lane & 7u;
+            uint g = sub8 >> 1, hlf = sub8 & 1u;
+            uint x_lo = (2u * g) * 8u + hlf * 4u, x_hi = x_lo + 8u;
             for (uint s0 = 0u; s0 < n_sb; s0 += 4u) {
                 uint sbi = s0 + sb_in;
                 if (sbi < n_sb) {
                     const device half4* xs = xv4 + sbi * 64u;
-                    a0 += gguf_dot_q4_k_8l(w0 + sbi * 36u, xs, sub8);
-                    a1 += gguf_dot_q4_k_8l(w1 + sbi * 36u, xs, sub8);
+                    half4 xl0 = xs[x_lo], xl1 = xs[x_lo + 1u], xl2 = xs[x_lo + 2u], xl3 = xs[x_lo + 3u];
+                    half4 xh0 = xs[x_hi], xh1 = xs[x_hi + 1u], xh2 = xs[x_hi + 2u], xh3 = xs[x_hi + 3u];
+                    float4 xls4 = (float4(xl0) + float4(xl1)) + (float4(xl2) + float4(xl3));
+                    float4 xhs4 = (float4(xh0) + float4(xh1)) + (float4(xh2) + float4(xh3));
+                    float xls = (xls4.x + xls4.y) + (xls4.z + xls4.w);
+                    float xhs = (xhs4.x + xhs4.y) + (xhs4.z + xhs4.w);
+                    a0 += gguf_dot_q4_k_8l_x(w0 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                    a1 += gguf_dot_q4_k_8l_x(w1 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
                 }
             }
         } else if (kFmt == 7u) {
@@ -1832,7 +1922,11 @@ kernel void llmoo_fd_gemv_256_nr2(
     }
     if (sq_mode != 0u) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u && lane == 0u) part_sq[tg_id] = (tg_sq[0] + tg_sq[1]) + (tg_sq[2] + tg_sq[3]);
+        if (sg == 0u && lane == 0u) {
+            float4 s_tot = (tg_sq[0] + tg_sq[1]) + (tg_sq[2] + tg_sq[3]);
+            if (sq_mode == 1u) ((device float*)part_sq)[tg_id] = s_tot.x;
+            else               part_sq[tg_id] = s_tot;
+        }
     }
 }
 
@@ -1905,7 +1999,11 @@ kernel void llmoo_fd_gemv_256_nr1(
     }
     if (sq_mode != 0u) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u && lane == 0u) part_sq[tg_id] = (tg_sq[0] + tg_sq[1]) + (tg_sq[2] + tg_sq[3]);
+        if (sg == 0u && lane == 0u) {
+            float4 s_tot = (tg_sq[0] + tg_sq[1]) + (tg_sq[2] + tg_sq[3]);
+            if (sq_mode == 1u) ((device float*)part_sq)[tg_id] = s_tot.x;
+            else               part_sq[tg_id] = s_tot;
+        }
     }
 }
 
@@ -1955,31 +2053,61 @@ kernel void llmoo_fd_gemv_256_nr4(
     const device half*     d3  = (const device half*)buf1 + size_t(r3) * n_sb;
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (uint sbi = 0u; sbi < n_sb; ++sbi) {
-        float4 xl = float4(xv4[sbi * 64u + x_lo_v4]);
-        float4 xh = float4(xv4[sbi * 64u + x_hi_v4]);
-        float xl_s = xl.x + xl.y + xl.z + xl.w;
-        float xh_s = xh.x + xh.y + xh.z + xh.w;
-        if (kFmt == 5u) {
-            a0 += gguf_dot_q4_k(w0 + sbi*36u, xl, xh, xl_s, xh_s, lane);
-            a1 += gguf_dot_q4_k(w1 + sbi*36u, xl, xh, xl_s, xh_s, lane);
-            a2 += gguf_dot_q4_k(w2 + sbi*36u, xl, xh, xl_s, xh_s, lane);
-            a3 += gguf_dot_q4_k(w3 + sbi*36u, xl, xh, xl_s, xh_s, lane);
-        } else if (kFmt == 6u) {
-            a0 += gguf_dot_q5_k(w0 + sbi*44u, xl, xh, xl_s, xh_s, lane);
-            a1 += gguf_dot_q5_k(w1 + sbi*44u, xl, xh, xl_s, xh_s, lane);
-            a2 += gguf_dot_q5_k(w2 + sbi*44u, xl, xh, xl_s, xh_s, lane);
-            a3 += gguf_dot_q5_k(w3 + sbi*44u, xl, xh, xl_s, xh_s, lane);
-        } else if (kFmt == 7u) {
-            a0 += gguf_dot_q6_k(w0 + sbi*52u, d0[sbi], xl, xh, xl_s, xh_s, lane);
-            a1 += gguf_dot_q6_k(w1 + sbi*52u, d1[sbi], xl, xh, xl_s, xh_s, lane);
-            a2 += gguf_dot_q6_k(w2 + sbi*52u, d2[sbi], xl, xh, xl_s, xh_s, lane);
-            a3 += gguf_dot_q6_k(w3 + sbi*52u, d3[sbi], xl, xh, xl_s, xh_s, lane);
-        } else {
-            a0 += gguf_dot_iq4_xs(w0 + sbi*34u, xl, xh, lane);
-            a1 += gguf_dot_iq4_xs(w1 + sbi*34u, xl, xh, lane);
-            a2 += gguf_dot_iq4_xs(w2 + sbi*34u, xl, xh, lane);
-            a3 += gguf_dot_iq4_xs(w3 + sbi*34u, xl, xh, lane);
+    if (kFmt == 5u) {
+        uint sb_in = lane >> 3, sub8 = lane & 7u;
+        uint g = sub8 >> 1, hlf = sub8 & 1u;
+        uint x_lo = (2u * g) * 8u + hlf * 4u, x_hi = x_lo + 8u;
+        for (uint s0 = 0u; s0 < n_sb; s0 += 4u) {
+            uint sbi = s0 + sb_in;
+            if (sbi < n_sb) {
+                const device half4* xs = xv4 + sbi * 64u;
+                half4 xl0 = xs[x_lo], xl1 = xs[x_lo + 1u], xl2 = xs[x_lo + 2u], xl3 = xs[x_lo + 3u];
+                half4 xh0 = xs[x_hi], xh1 = xs[x_hi + 1u], xh2 = xs[x_hi + 2u], xh3 = xs[x_hi + 3u];
+                float4 xls4 = (float4(xl0) + float4(xl1)) + (float4(xl2) + float4(xl3));
+                float4 xhs4 = (float4(xh0) + float4(xh1)) + (float4(xh2) + float4(xh3));
+                float xls = (xls4.x + xls4.y) + (xls4.z + xls4.w);
+                float xhs = (xhs4.x + xhs4.y) + (xhs4.z + xhs4.w);
+                a0 += gguf_dot_q4_k_8l_x(w0 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                a1 += gguf_dot_q4_k_8l_x(w1 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                a2 += gguf_dot_q4_k_8l_x(w2 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                a3 += gguf_dot_q4_k_8l_x(w3 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+            }
+        }
+    } else if (kFmt == 7u) {
+        uint sb_in = lane >> 4, sub16 = lane & 15u;
+        uint blk = sub16 >> 3, qpair = (sub16 >> 2) & 1u, q2 = sub16 & 3u;
+        uint xlo = blk * 32u + qpair * 8u + q2 * 2u, xhi = xlo + 16u;
+        for (uint s0 = 0u; s0 < n_sb; s0 += 2u) {
+            uint sbi = s0 + sb_in;
+            if (sbi < n_sb) {
+                const device half4* xs = xv4 + sbi * 64u;
+                float4 xl0 = float4(xs[xlo]), xl1 = float4(xs[xlo + 1u]);
+                float4 xh0 = float4(xs[xhi]), xh1 = float4(xs[xhi + 1u]);
+                float xls  = (xl0.x + xl0.y + xl0.z + xl0.w) + (xl1.x + xl1.y + xl1.z + xl1.w);
+                float xhs  = (xh0.x + xh0.y + xh0.z + xh0.w) + (xh1.x + xh1.y + xh1.z + xh1.w);
+                a0 += gguf_dot_q6_k_16l(w0 + sbi * 52u, d0[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                a1 += gguf_dot_q6_k_16l(w1 + sbi * 52u, d1[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                a2 += gguf_dot_q6_k_16l(w2 + sbi * 52u, d2[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                a3 += gguf_dot_q6_k_16l(w3 + sbi * 52u, d3[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+            }
+        }
+    } else {
+        for (uint sbi = 0u; sbi < n_sb; ++sbi) {
+            float4 xl = float4(xv4[sbi * 64u + x_lo_v4]);
+            float4 xh = float4(xv4[sbi * 64u + x_hi_v4]);
+            float xl_s = xl.x + xl.y + xl.z + xl.w;
+            float xh_s = xh.x + xh.y + xh.z + xh.w;
+            if (kFmt == 6u) {
+                a0 += gguf_dot_q5_k(w0 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+                a1 += gguf_dot_q5_k(w1 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+                a2 += gguf_dot_q5_k(w2 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+                a3 += gguf_dot_q5_k(w3 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+            } else {
+                a0 += gguf_dot_iq4_xs(w0 + sbi*34u, xl, xh, lane);
+                a1 += gguf_dot_iq4_xs(w1 + sbi*34u, xl, xh, lane);
+                a2 += gguf_dot_iq4_xs(w2 + sbi*34u, xl, xh, lane);
+                a3 += gguf_dot_iq4_xs(w3 + sbi*34u, xl, xh, lane);
+            }
         }
     }
     float t0 = simd_sum(a0), t1 = simd_sum(a1), t2 = simd_sum(a2), t3 = simd_sum(a3);
@@ -2047,8 +2175,9 @@ kernel void llmoo_fd_gateup_32(
 
     if (prologue_mode == 1u) {
         uint lid = sg * 32u + lane;
+        const device float* psq1 = (const device float*)part_sq;
         float acc = 0.0f;
-        for (uint i = lid; i < p.n_sq; i += 128u) acc += part_sq[i].x;
+        for (uint i = lid; i < p.n_sq; i += 128u) acc += psq1[i];
         acc = simd_sum(acc);
         if (lane == 0u) tg_red4[sg].x = acc;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2236,8 +2365,9 @@ kernel void llmoo_fd_gateup_256(
 
     if (prologue_mode == 1u) {
         uint lid = sg * 32u + lane;
+        const device float* psq1 = (const device float*)part_sq;
         float acc = 0.0f;
-        for (uint i = lid; i < p.n_sq; i += 128u) acc += part_sq[i].x;
+        for (uint i = lid; i < p.n_sq; i += 128u) acc += psq1[i];
         acc = simd_sum(acc);
         if (lane == 0u) tg_red4[sg].x = acc;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2292,33 +2422,72 @@ kernel void llmoo_fd_gateup_256(
         const device half*     ud0 = (const device half*)u1 + size_t(r0) * n_sb;
         const device half*     ud1 = (const device half*)u1 + size_t(r1) * n_sb;
         float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
-        for (uint sbi = 0u; sbi < n_sb; ++sbi) {
-            uint il = sbi * 64u + x_lo_v4;
-            uint ih = sbi * 64u + x_hi_v4;
-            float4 xl = fd_load_h4(prologue_mode, il, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
-            float4 xh = fd_load_h4(prologue_mode, ih, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
-            float xl_s = xl.x + xl.y + xl.z + xl.w;
-            float xh_s = xh.x + xh.y + xh.z + xh.w;
-            if (kFmt == 5u) {
-                ag0 += gguf_dot_q4_k(gw0 + sbi*36u, xl, xh, xl_s, xh_s, lane);
-                au0 += gguf_dot_q4_k(uw0 + sbi*36u, xl, xh, xl_s, xh_s, lane);
-                ag1 += gguf_dot_q4_k(gw1 + sbi*36u, xl, xh, xl_s, xh_s, lane);
-                au1 += gguf_dot_q4_k(uw1 + sbi*36u, xl, xh, xl_s, xh_s, lane);
-            } else if (kFmt == 6u) {
-                ag0 += gguf_dot_q5_k(gw0 + sbi*44u, xl, xh, xl_s, xh_s, lane);
-                au0 += gguf_dot_q5_k(uw0 + sbi*44u, xl, xh, xl_s, xh_s, lane);
-                ag1 += gguf_dot_q5_k(gw1 + sbi*44u, xl, xh, xl_s, xh_s, lane);
-                au1 += gguf_dot_q5_k(uw1 + sbi*44u, xl, xh, xl_s, xh_s, lane);
-            } else if (kFmt == 7u) {
-                ag0 += gguf_dot_q6_k(gw0 + sbi*52u, gd0[sbi], xl, xh, xl_s, xh_s, lane);
-                au0 += gguf_dot_q6_k(uw0 + sbi*52u, ud0[sbi], xl, xh, xl_s, xh_s, lane);
-                ag1 += gguf_dot_q6_k(gw1 + sbi*52u, gd1[sbi], xl, xh, xl_s, xh_s, lane);
-                au1 += gguf_dot_q6_k(uw1 + sbi*52u, ud1[sbi], xl, xh, xl_s, xh_s, lane);
-            } else {
-                ag0 += gguf_dot_iq4_xs(gw0 + sbi*34u, xl, xh, lane);
-                au0 += gguf_dot_iq4_xs(uw0 + sbi*34u, xl, xh, lane);
-                ag1 += gguf_dot_iq4_xs(gw1 + sbi*34u, xl, xh, lane);
-                au1 += gguf_dot_iq4_xs(uw1 + sbi*34u, xl, xh, lane);
+        if (kFmt == 5u) {
+            uint sb_in = lane >> 3, sub8 = lane & 7u;
+            uint g = sub8 >> 1, hlf = sub8 & 1u;
+            uint x_lo = (2u * g) * 8u + hlf * 4u, x_hi = x_lo + 8u;
+            for (uint s0 = 0u; s0 < n_sb; s0 += 4u) {
+                uint sbi = s0 + sb_in;
+                if (sbi < n_sb) {
+                    uint bl = sbi * 64u + x_lo;
+                    uint bh = sbi * 64u + x_hi;
+                    float4 t;
+                    t = fd_load_h4(prologue_mode, bl + 0u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); float4 xls4 = t; half4 xl0 = half4(t);
+                    t = fd_load_h4(prologue_mode, bl + 1u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); xls4 += t;       half4 xl1 = half4(t);
+                    t = fd_load_h4(prologue_mode, bl + 2u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); xls4 += t;       half4 xl2 = half4(t);
+                    t = fd_load_h4(prologue_mode, bl + 3u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); xls4 += t;       half4 xl3 = half4(t);
+                    t = fd_load_h4(prologue_mode, bh + 0u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); float4 xhs4 = t; half4 xh0 = half4(t);
+                    t = fd_load_h4(prologue_mode, bh + 1u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); xhs4 += t;       half4 xh1 = half4(t);
+                    t = fd_load_h4(prologue_mode, bh + 2u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); xhs4 += t;       half4 xh2 = half4(t);
+                    t = fd_load_h4(prologue_mode, bh + 3u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); xhs4 += t;       half4 xh3 = half4(t);
+                    float xls = (xls4.x + xls4.y) + (xls4.z + xls4.w);
+                    float xhs = (xhs4.x + xhs4.y) + (xhs4.z + xhs4.w);
+                    ag0 += gguf_dot_q4_k_8l_x(gw0 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                    au0 += gguf_dot_q4_k_8l_x(uw0 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                    ag1 += gguf_dot_q4_k_8l_x(gw1 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                    au1 += gguf_dot_q4_k_8l_x(uw1 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                }
+            }
+        } else if (kFmt == 7u) {
+            uint sb_in = lane >> 4, sub16 = lane & 15u;
+            uint blk = sub16 >> 3, qpair = (sub16 >> 2) & 1u, q2 = sub16 & 3u;
+            uint xlo = blk * 32u + qpair * 8u + q2 * 2u, xhi = xlo + 16u;
+            for (uint s0 = 0u; s0 < n_sb; s0 += 2u) {
+                uint sbi = s0 + sb_in;
+                if (sbi < n_sb) {
+                    uint bl = sbi * 64u + xlo;
+                    uint bh = sbi * 64u + xhi;
+                    float4 xl0 = fd_load_h4(prologue_mode, bl + 0u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                    float4 xl1 = fd_load_h4(prologue_mode, bl + 1u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                    float4 xh0 = fd_load_h4(prologue_mode, bh + 0u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                    float4 xh1 = fd_load_h4(prologue_mode, bh + 1u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                    float xls  = (xl0.x + xl0.y + xl0.z + xl0.w) + (xl1.x + xl1.y + xl1.z + xl1.w);
+                    float xhs  = (xh0.x + xh0.y + xh0.z + xh0.w) + (xh1.x + xh1.y + xh1.z + xh1.w);
+                    ag0 += gguf_dot_q6_k_16l(gw0 + sbi * 52u, gd0[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                    au0 += gguf_dot_q6_k_16l(uw0 + sbi * 52u, ud0[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                    ag1 += gguf_dot_q6_k_16l(gw1 + sbi * 52u, gd1[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                    au1 += gguf_dot_q6_k_16l(uw1 + sbi * 52u, ud1[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                }
+            }
+        } else {
+            for (uint sbi = 0u; sbi < n_sb; ++sbi) {
+                uint il = sbi * 64u + x_lo_v4;
+                uint ih = sbi * 64u + x_hi_v4;
+                float4 xl = fd_load_h4(prologue_mode, il, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float4 xh = fd_load_h4(prologue_mode, ih, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float xl_s = xl.x + xl.y + xl.z + xl.w;
+                float xh_s = xh.x + xh.y + xh.z + xh.w;
+                if (kFmt == 6u) {
+                    ag0 += gguf_dot_q5_k(gw0 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+                    au0 += gguf_dot_q5_k(uw0 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+                    ag1 += gguf_dot_q5_k(gw1 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+                    au1 += gguf_dot_q5_k(uw1 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+                } else {
+                    ag0 += gguf_dot_iq4_xs(gw0 + sbi*34u, xl, xh, lane);
+                    au0 += gguf_dot_iq4_xs(uw0 + sbi*34u, xl, xh, lane);
+                    ag1 += gguf_dot_iq4_xs(gw1 + sbi*34u, xl, xh, lane);
+                    au1 += gguf_dot_iq4_xs(uw1 + sbi*34u, xl, xh, lane);
+                }
             }
         }
         float gv0 = simd_sum(ag0), uv0 = simd_sum(au0);
@@ -2371,8 +2540,9 @@ kernel void llmoo_fd_qkv_32(
 
     if (prologue_mode == 1u) {
         uint lid = sg * 32u + lane;
+        const device float* psq1 = (const device float*)part_sq;
         float acc = 0.0f;
-        for (uint i = lid; i < p.n_sq; i += 128u) acc += part_sq[i].x;
+        for (uint i = lid; i < p.n_sq; i += 128u) acc += psq1[i];
         acc = simd_sum(acc);
         if (lane == 0u) tg_red4[sg].x = acc;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2527,6 +2697,179 @@ kernel void llmoo_fd_qkv_32(
             else if (r1 < n_qk)  k_out[r1 - p.n_q] = ov1;
             else                 v_out[r1 - n_qk]  = ov1;
         }
+    }
+}
+
+// ============================================================================
+// 8b. High-Occupancy Fused QKV GEMV for 256-elem GGUF (Q4_K 8-lane / Q6_K 16-lane)
+//     Identical 16 buffer bindings to llmoo_fd_qkv_32 (4 SGs = 128th, 8 rows/TG)!
+// ============================================================================
+kernel void llmoo_fd_qkv_256(
+    const device half*     x         [[buffer(0)]],
+    const device uint32_t* qk0       [[buffer(1)]],
+    const device uint32_t* qk1       [[buffer(2)]],
+    const device uint32_t* qk2       [[buffer(3)]],
+    const device uint32_t* v0        [[buffer(4)]],
+    const device uint32_t* v1        [[buffer(5)]],
+    const device half*     bias      [[buffer(6)]],
+    const device half*     x_res_in  [[buffer(7)]],
+    const device half*     w_post    [[buffer(8)]],
+    const device half*     w_pre     [[buffer(9)]],
+    const device float4*   part_sq   [[buffer(10)]],
+    device half*           x_res_out [[buffer(11)]],
+    device half*           q_out     [[buffer(12)]],
+    device half*           k_out     [[buffer(13)]],
+    device half*           v_out     [[buffer(14)]],
+    constant FdGemvParams& p         [[buffer(15)]],
+    uint tg_id                       [[threadgroup_position_in_grid]],
+    uint sg                          [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint het_v         = kAux & 1u;
+    const uint prologue_mode = kAux >> 1;
+
+    threadgroup float4 tg_red4[4];
+    float inv_post = 1.0f;
+    float inv_pre  = 1.0f;
+
+    const device half4* xv4    = (const device half4*)x;
+    const device half4* xr_in4 = (const device half4*)x_res_in;
+    const device half4* wpo4   = (const device half4*)w_post;
+    const device half4* wpr4   = (const device half4*)w_pre;
+
+    if (prologue_mode == 1u) {
+        uint lid = sg * 32u + lane;
+        const device float* psq1 = (const device float*)part_sq;
+        float acc = 0.0f;
+        for (uint i = lid; i < p.n_sq; i += 128u) acc += psq1[i];
+        acc = simd_sum(acc);
+        if (lane == 0u) tg_red4[sg].x = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = (tg_red4[0].x + tg_red4[1].x) + (tg_red4[2].x + tg_red4[3].x);
+        inv_pre = metal::precise::rsqrt(tot / float(p.K) + p.eps);
+    } else if (prologue_mode == 2u) {
+        uint lid = sg * 32u + lane;
+        float4 acc4 = float4(0.0f);
+        for (uint i = lid; i < p.n_sq; i += 128u) acc4 += part_sq[i];
+        acc4 = float4(simd_sum(acc4.x), simd_sum(acc4.y), simd_sum(acc4.z), simd_sum(acc4.w));
+        if (lane == 0u) tg_red4[sg] = acc4;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 tot4 = (tg_red4[0] + tg_red4[1]) + (tg_red4[2] + tg_red4[3]);
+        inv_post = metal::precise::rsqrt(tot4.x / float(p.K) + p.eps);
+        float tot_pre = metal::max(tot4.y + 2.0f * inv_post * tot4.z + (inv_post * inv_post) * tot4.w, 0.0f);
+        inv_pre  = metal::precise::rsqrt(tot_pre / float(p.K) + p.eps);
+        if (tg_id == 0u) {
+            uint k4 = p.K >> 2;
+            device half4* xr_o4 = (device half4*)x_res_out;
+            for (uint c4 = lid; c4 < k4; c4 += 128u) {
+                half4 post4 = half4(float4(xv4[c4]) * inv_post * float4(wpo4[c4]));
+                xr_o4[c4] = half4(float4(xr_in4[c4]) + float4(post4));
+            }
+        }
+    }
+
+    uint out_row = tg_id * 4u + sg;
+    uint n_qk    = p.n_q + p.n_k;
+    uint n_tot   = n_qk + p.n_v;
+    if (out_row >= n_tot) return;
+
+    uint n_sb = p.K >> 8;
+    float a0 = 0.0f;
+    const bool use_het_v = (het_v != 0u && out_row >= n_qk);
+
+    if (use_het_v || (het_v == 0u && kFmt == 7u)) {
+        uint vr0 = use_het_v ? (out_row - n_qk) : out_row;
+        const device uint32_t* w0 = (use_het_v ? v0 : qk0) + size_t(vr0) * n_sb * 52u;
+        const device half*     d0 = (const device half*)(use_het_v ? v1 : qk1) + size_t(vr0) * n_sb;
+        uint sb_in = lane >> 4, sub16 = lane & 15u;
+        uint blk = sub16 >> 3, qpair = (sub16 >> 2) & 1u, q2 = sub16 & 3u;
+        uint xlo = blk * 32u + qpair * 8u + q2 * 2u, xhi = xlo + 16u;
+        for (uint s0 = 0u; s0 < n_sb; s0 += 2u) {
+            uint sbi = s0 + sb_in;
+            if (sbi < n_sb) {
+                uint bl = sbi * 64u + xlo;
+                uint bh = sbi * 64u + xhi;
+                float4 xl0 = fd_load_h4(prologue_mode, bl + 0u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float4 xl1 = fd_load_h4(prologue_mode, bl + 1u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float4 xh0 = fd_load_h4(prologue_mode, bh + 0u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float4 xh1 = fd_load_h4(prologue_mode, bh + 1u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float xls  = (xl0.x + xl0.y + xl0.z + xl0.w) + (xl1.x + xl1.y + xl1.z + xl1.w);
+                float xhs  = (xh0.x + xh0.y + xh0.z + xh0.w) + (xh1.x + xh1.y + xh1.z + xh1.w);
+                a0 += gguf_dot_q6_k_16l(w0 + sbi * 52u, d0[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+            }
+        }
+    } else if (kFmt == 5u) {
+        const device uint32_t* w0 = qk0 + size_t(out_row) * n_sb * 36u;
+        uint sb_in = lane >> 3, sub8 = lane & 7u;
+        uint g = sub8 >> 1, hlf = sub8 & 1u;
+        uint x_lo = (2u * g) * 8u + hlf * 4u, x_hi = x_lo + 8u;
+        for (uint s0 = 0u; s0 < n_sb; s0 += 4u) {
+            uint sbi = s0 + sb_in;
+            if (sbi < n_sb) {
+                const device uint32_t* sb = w0 + sbi * 36u;
+                uint4 hdr = *(const device uint4*)sb;
+                half2 dm  = as_type<half2>(hdr.x);
+                uint sc0, mn0, sc1, mn1;
+                if (g < 2u) {
+                    uint sh = g * 16u, sw = hdr.y >> sh, mw = hdr.z >> sh;
+                    sc0 = sw & 63u; mn0 = mw & 63u;
+                    sc1 = (sw >> 8u) & 63u; mn1 = (mw >> 8u) & 63u;
+                } else {
+                    uint sh = (g - 2u) * 16u, dw = hdr.w >> sh, sw = hdr.y >> sh, mw = hdr.z >> sh;
+                    sc0 = (dw & 0xFu) | (((sw >> 6u) & 3u) << 4u);
+                    mn0 = ((dw >> 4u) & 0xFu) | (((mw >> 6u) & 3u) << 4u);
+                    sc1 = ((dw >> 8u) & 0xFu) | (((sw >> 14u) & 3u) << 4u);
+                    mn1 = ((dw >> 12u) & 0xFu) | (((mw >> 14u) & 3u) << 4u);
+                }
+                uint4 qq = *(const device uint4*)(sb + 4u + sub8 * 4u);
+                uint bl = sbi * 64u + x_lo;
+                uint bh = sbi * 64u + x_hi;
+                float4 sl4 = float4(0.0f), sh4 = float4(0.0f), xls4 = float4(0.0f), xhs4 = float4(0.0f);
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    uchar4 b4 = as_type<uchar4>(qq[i]);
+                    float4 xl = fd_load_h4(prologue_mode, bl + i, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                    float4 xh = fd_load_h4(prologue_mode, bh + i, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                    xls4 += xl;
+                    xhs4 += xh;
+                    sl4 = metal::fma(xl, float4(b4 & 0x0Fu), sl4);
+                    sh4 = metal::fma(xh, float4(b4 >> 4u),   sh4);
+                }
+                float sl  = (sl4.x + sl4.y) + (sl4.z + sl4.w);
+                float sh  = (sh4.x + sh4.y) + (sh4.z + sh4.w);
+                float xls = (xls4.x + xls4.y) + (xls4.z + xls4.w);
+                float xhs = (xhs4.x + xhs4.y) + (xhs4.z + xhs4.w);
+                a0 += float(dm.x) * (float(sc0) * sl + float(sc1) * sh)
+                    - float(dm.y) * (float(mn0) * xls + float(mn1) * xhs);
+            }
+        }
+    } else {
+        uint sb_u32 = (kFmt == 6u) ? 44u : 34u;
+        const device uint32_t* w0 = qk0 + size_t(out_row) * n_sb * sb_u32;
+        uint x_lo_v4, x_hi_v4;
+        if (kFmt == 6u) {
+            uint g = lane >> 3, sub = lane & 7u;
+            x_lo_v4 = (2u * g) * 8u + sub; x_hi_v4 = x_lo_v4 + 8u;
+        } else {
+            uint ib = lane >> 2, sub = lane & 3u;
+            x_lo_v4 = ib * 8u + sub; x_hi_v4 = x_lo_v4 + 4u;
+        }
+        for (uint sbi = 0u; sbi < n_sb; ++sbi) {
+            float4 xl = fd_load_h4(prologue_mode, sbi * 64u + x_lo_v4, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+            float4 xh = fd_load_h4(prologue_mode, sbi * 64u + x_hi_v4, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+            float xl_s = xl.x + xl.y + xl.z + xl.w;
+            float xh_s = xh.x + xh.y + xh.z + xh.w;
+            if (kFmt == 6u) a0 += gguf_dot_q5_k(w0 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+            else            a0 += gguf_dot_iq4_xs(w0 + sbi * 34u, xl, xh, lane);
+        }
+    }
+
+    float t0 = simd_sum(a0);
+    if (lane == 0u) {
+        half ov0 = half((p.has_bias != 0u) ? (t0 + float(bias[out_row])) : t0);
+        if (out_row < p.n_q)      q_out[out_row] = ov0;
+        else if (out_row < n_qk)  k_out[out_row - p.n_q] = ov0;
+        else                      v_out[out_row - n_qk]  = ov0;
     }
 }
 
@@ -2991,6 +3334,53 @@ kernel void llmoo_fd_postnorm_res_prenorm(
     threadgroup float sg_sum_pre[8];
     uint D = p.D;
 
+    if ((D & 3u) == 0u && D <= 8192u) {
+        uint d4 = D >> 2;
+        const device half4* br4  = (const device half4*)branch;
+        const device half4* x4   = (const device half4*)x;
+        const device half4* wpo4 = (const device half4*)w_post;
+        const device half4* wpr4 = (const device half4*)w_pre;
+        device half4*       xo4  = (device half4*)x_out;
+        device half4*       ho4  = (device half4*)h_out;
+        half4 b_reg[8];
+        half4 x_reg[8];
+        float acc_post = 0.0f;
+        uint k = 0u;
+        for (uint c4 = lid; c4 < d4; c4 += 256u) {
+            half4 bv = br4[c4];
+            b_reg[k++] = bv;
+            float4 bf = float4(bv);
+            acc_post += metal::dot(bf, bf);
+        }
+        acc_post = simd_sum(acc_post);
+        if (lane == 0u) sg_sum_post[sg] = acc_post;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot_post = simd_sum((lane < 8u) ? sg_sum_post[lane] : 0.0f);
+        float inv_post = metal::precise::rsqrt(tot_post / float(D) + p.eps);
+
+        float acc_pre = 0.0f;
+        k = 0u;
+        for (uint c4 = lid; c4 < d4; c4 += 256u) {
+            half4 post_v = half4(float4(b_reg[k]) * inv_post * float4(wpo4[c4]));
+            half4 x_new  = half4(float4(x4[c4]) + float4(post_v));
+            xo4[c4]      = x_new;
+            x_reg[k++]   = x_new;
+            float4 xf    = float4(x_new);
+            acc_pre     += metal::dot(xf, xf);
+        }
+        acc_pre = simd_sum(acc_pre);
+        if (lane == 0u) sg_sum_pre[sg] = acc_pre;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot_pre = simd_sum((lane < 8u) ? sg_sum_pre[lane] : 0.0f);
+        float inv_pre = metal::precise::rsqrt(tot_pre / float(D) + p.eps);
+
+        k = 0u;
+        for (uint c4 = lid; c4 < d4; c4 += 256u) {
+            ho4[c4] = half4(float4(x_reg[k++]) * inv_pre * float4(wpr4[c4]));
+        }
+        return;
+    }
+
     float acc_post = 0.0f;
     for (uint c = lid; c < D; c += 256u) {
         float bv = float(branch[c]);
@@ -3034,6 +3424,34 @@ kernel void llmoo_fd_res_rmsnorm(
 {
     threadgroup float sg_sums[8];
     uint D = p.D;
+    if ((D & 3u) == 0u && D <= 8192u) {
+        uint d4 = D >> 2;
+        const device half4* x4   = (const device half4*)x;
+        const device half4* br4  = (const device half4*)branch;
+        const device half4* wpr4 = (const device half4*)w_pre;
+        device half4*       xo4  = (device half4*)x_out;
+        device half4*       ho4  = (device half4*)h_out;
+        half4 x_reg[8];
+        float acc = 0.0f;
+        uint k = 0u;
+        for (uint c4 = lid; c4 < d4; c4 += 256u) {
+            half4 x_new = half4(float4(x4[c4]) + float4(br4[c4]));
+            xo4[c4]     = x_new;
+            x_reg[k++]  = x_new;
+            float4 xf   = float4(x_new);
+            acc        += metal::dot(xf, xf);
+        }
+        acc = simd_sum(acc);
+        if (lane == 0u) sg_sums[sg] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        float inv = metal::precise::rsqrt(tot / float(D) + p.eps);
+        k = 0u;
+        for (uint c4 = lid; c4 < d4; c4 += 256u) {
+            ho4[c4] = half4(float4(x_reg[k++]) * inv * float4(wpr4[c4]));
+        }
+        return;
+    }
     float acc = 0.0f;
     for (uint c = lid; c < D; c += 256u) {
         half x_new = half(float(x[c]) + float(branch[c]));
@@ -3319,31 +3737,61 @@ kernel void llmoo_fd_lmhead_argmax_256(
         const device half*     d2 = (const device half*)buf1 + size_t(r2) * n_sb;
         const device half*     d3 = (const device half*)buf1 + size_t(r3) * n_sb;
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        for (uint sbi = 0u; sbi < n_sb; ++sbi) {
-            float4 xl = float4(xv4[sbi * 64u + x_lo_v4]);
-            float4 xh = float4(xv4[sbi * 64u + x_hi_v4]);
-            float xl_s = xl.x + xl.y + xl.z + xl.w;
-            float xh_s = xh.x + xh.y + xh.z + xh.w;
-            if (kFmt == 5u) {
-                a0 += gguf_dot_q4_k(w0 + sbi*36u, xl, xh, xl_s, xh_s, lane);
-                a1 += gguf_dot_q4_k(w1 + sbi*36u, xl, xh, xl_s, xh_s, lane);
-                a2 += gguf_dot_q4_k(w2 + sbi*36u, xl, xh, xl_s, xh_s, lane);
-                a3 += gguf_dot_q4_k(w3 + sbi*36u, xl, xh, xl_s, xh_s, lane);
-            } else if (kFmt == 6u) {
-                a0 += gguf_dot_q5_k(w0 + sbi*44u, xl, xh, xl_s, xh_s, lane);
-                a1 += gguf_dot_q5_k(w1 + sbi*44u, xl, xh, xl_s, xh_s, lane);
-                a2 += gguf_dot_q5_k(w2 + sbi*44u, xl, xh, xl_s, xh_s, lane);
-                a3 += gguf_dot_q5_k(w3 + sbi*44u, xl, xh, xl_s, xh_s, lane);
-            } else if (kFmt == 7u) {
-                a0 += gguf_dot_q6_k(w0 + sbi*52u, d0[sbi], xl, xh, xl_s, xh_s, lane);
-                a1 += gguf_dot_q6_k(w1 + sbi*52u, d1[sbi], xl, xh, xl_s, xh_s, lane);
-                a2 += gguf_dot_q6_k(w2 + sbi*52u, d2[sbi], xl, xh, xl_s, xh_s, lane);
-                a3 += gguf_dot_q6_k(w3 + sbi*52u, d3[sbi], xl, xh, xl_s, xh_s, lane);
-            } else {
-                a0 += gguf_dot_iq4_xs(w0 + sbi*34u, xl, xh, lane);
-                a1 += gguf_dot_iq4_xs(w1 + sbi*34u, xl, xh, lane);
-                a2 += gguf_dot_iq4_xs(w2 + sbi*34u, xl, xh, lane);
-                a3 += gguf_dot_iq4_xs(w3 + sbi*34u, xl, xh, lane);
+        if (kFmt == 5u) {
+            uint sb_in = lane >> 3, sub8 = lane & 7u;
+            uint g = sub8 >> 1, hlf = sub8 & 1u;
+            uint x_lo = (2u * g) * 8u + hlf * 4u, x_hi = x_lo + 8u;
+            for (uint s0 = 0u; s0 < n_sb; s0 += 4u) {
+                uint sbi = s0 + sb_in;
+                if (sbi < n_sb) {
+                    const device half4* xs = xv4 + sbi * 64u;
+                    half4 xl0 = xs[x_lo], xl1 = xs[x_lo + 1u], xl2 = xs[x_lo + 2u], xl3 = xs[x_lo + 3u];
+                    half4 xh0 = xs[x_hi], xh1 = xs[x_hi + 1u], xh2 = xs[x_hi + 2u], xh3 = xs[x_hi + 3u];
+                    float4 xls4 = (float4(xl0) + float4(xl1)) + (float4(xl2) + float4(xl3));
+                    float4 xhs4 = (float4(xh0) + float4(xh1)) + (float4(xh2) + float4(xh3));
+                    float xls = (xls4.x + xls4.y) + (xls4.z + xls4.w);
+                    float xhs = (xhs4.x + xhs4.y) + (xhs4.z + xhs4.w);
+                    a0 += gguf_dot_q4_k_8l_x(w0 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                    a1 += gguf_dot_q4_k_8l_x(w1 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                    a2 += gguf_dot_q4_k_8l_x(w2 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                    a3 += gguf_dot_q4_k_8l_x(w3 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                }
+            }
+        } else if (kFmt == 7u) {
+            uint sb_in = lane >> 4, sub16 = lane & 15u;
+            uint blk = sub16 >> 3, qpair = (sub16 >> 2) & 1u, q2 = sub16 & 3u;
+            uint xlo = blk * 32u + qpair * 8u + q2 * 2u, xhi = xlo + 16u;
+            for (uint s0 = 0u; s0 < n_sb; s0 += 2u) {
+                uint sbi = s0 + sb_in;
+                if (sbi < n_sb) {
+                    const device half4* xs = xv4 + sbi * 64u;
+                    float4 xl0 = float4(xs[xlo]), xl1 = float4(xs[xlo + 1u]);
+                    float4 xh0 = float4(xs[xhi]), xh1 = float4(xs[xhi + 1u]);
+                    float xls  = (xl0.x + xl0.y + xl0.z + xl0.w) + (xl1.x + xl1.y + xl1.z + xl1.w);
+                    float xhs  = (xh0.x + xh0.y + xh0.z + xh0.w) + (xh1.x + xh1.y + xh1.z + xh1.w);
+                    a0 += gguf_dot_q6_k_16l(w0 + sbi * 52u, d0[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                    a1 += gguf_dot_q6_k_16l(w1 + sbi * 52u, d1[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                    a2 += gguf_dot_q6_k_16l(w2 + sbi * 52u, d2[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                    a3 += gguf_dot_q6_k_16l(w3 + sbi * 52u, d3[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                }
+            }
+        } else {
+            for (uint sbi = 0u; sbi < n_sb; ++sbi) {
+                float4 xl = float4(xv4[sbi * 64u + x_lo_v4]);
+                float4 xh = float4(xv4[sbi * 64u + x_hi_v4]);
+                float xl_s = xl.x + xl.y + xl.z + xl.w;
+                float xh_s = xh.x + xh.y + xh.z + xh.w;
+                if (kFmt == 6u) {
+                    a0 += gguf_dot_q5_k(w0 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+                    a1 += gguf_dot_q5_k(w1 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+                    a2 += gguf_dot_q5_k(w2 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+                    a3 += gguf_dot_q5_k(w3 + sbi*44u, xl, xh, xl_s, xh_s, lane);
+                } else {
+                    a0 += gguf_dot_iq4_xs(w0 + sbi*34u, xl, xh, lane);
+                    a1 += gguf_dot_iq4_xs(w1 + sbi*34u, xl, xh, lane);
+                    a2 += gguf_dot_iq4_xs(w2 + sbi*34u, xl, xh, lane);
+                    a3 += gguf_dot_iq4_xs(w3 + sbi*34u, xl, xh, lane);
+                }
             }
         }
         float t0 = simd_sum(a0), t1 = simd_sum(a1), t2 = simd_sum(a2), t3 = simd_sum(a3);
@@ -5355,10 +5803,11 @@ kernel void llmoo_gguf_qkv_qmm_int8(
     float4 acc0[2] = {float4(0.0f), float4(0.0f)};
     float4 acc1[2] = {float4(0.0f), float4(0.0f)};
 
+    const uint het_v_fmt = (kFmt == 1u) ? 0u : 7u;
     GgufK64Int8Raw raw0;
     if (use_het_v) {
-        llmoo_fetch_k64_i8(0u, row_w, 0u, K, sub, v0, v1, raw0);
-        llmoo_store_k64_i8(0u, 0u, sub, sb_slot, raw0, &Ws[0][r_b * 80u], &Sd[0][0], &Sm[0][0]);
+        llmoo_fetch_k64_i8(het_v_fmt, row_w, 0u, K, sub, v0, v1, raw0);
+        llmoo_store_k64_i8(het_v_fmt, 0u, sub, sb_slot, raw0, &Ws[0][r_b * 80u], &Sd[0][0], &Sm[0][0]);
     } else {
         llmoo_fetch_k64_i8(kFmt, row_w, 0u, K, sub, qk0, qk1, raw0);
         llmoo_store_k64_i8(kFmt, 0u, sub, sb_slot, raw0, &Ws[0][r_b * 80u], &Sd[0][0], &Sm[0][0]);
@@ -5373,12 +5822,12 @@ kernel void llmoo_gguf_qkv_qmm_int8(
 
     for (uint k0 = 0u; k0 < K; k0 += 128u) {
         if (k0 + 64u < K) {
-            if (use_het_v) llmoo_fetch_k64_i8(0u, row_w, k0 + 64u, K, sub, v0, v1, raw0);
+            if (use_het_v) llmoo_fetch_k64_i8(het_v_fmt, row_w, k0 + 64u, K, sub, v0, v1, raw0);
             else           llmoo_fetch_k64_i8(kFmt, row_w, k0 + 64u, K, sub, qk0, qk1, raw0);
         }
         if (m0 + sg * 16u < p.M) {
             if (use_het_v) {
-                llmoo_nax_int8_k64_step(0u, k0, K, fn, x_sg, xs0, xs1, xsm0, xsm1,
+                llmoo_nax_int8_k64_step(het_v_fmt, k0, K, fn, x_sg, xs0, xs1, xsm0, xsm1,
                                         &Ws[0][0], &Sd[0][0], &Sm[0][0], acc0, acc1);
             } else {
                 llmoo_nax_int8_k64_step(kFmt, k0, K, fn, x_sg, xs0, xs1, xsm0, xsm1,
@@ -5386,16 +5835,16 @@ kernel void llmoo_gguf_qkv_qmm_int8(
             }
         }
         if (k0 + 64u < K) {
-            if (use_het_v) llmoo_store_k64_i8(0u, k0 + 64u, sub, sb_slot, raw0, &Ws[1][r_b * 80u], &Sd[1][0], &Sm[1][0]);
+            if (use_het_v) llmoo_store_k64_i8(het_v_fmt, k0 + 64u, sub, sb_slot, raw0, &Ws[1][r_b * 80u], &Sd[1][0], &Sm[1][0]);
             else           llmoo_store_k64_i8(kFmt, k0 + 64u, sub, sb_slot, raw0, &Ws[1][r_b * 80u], &Sd[1][0], &Sm[1][0]);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (k0 + 128u < K) {
-                if (use_het_v) llmoo_fetch_k64_i8(0u, row_w, k0 + 128u, K, sub, v0, v1, raw0);
+                if (use_het_v) llmoo_fetch_k64_i8(het_v_fmt, row_w, k0 + 128u, K, sub, v0, v1, raw0);
                 else           llmoo_fetch_k64_i8(kFmt, row_w, k0 + 128u, K, sub, qk0, qk1, raw0);
             }
             if (m0 + sg * 16u < p.M) {
                 if (use_het_v) {
-                    llmoo_nax_int8_k64_step(0u, k0 + 64u, K, fn, x_sg, xs0, xs1, xsm0, xsm1,
+                    llmoo_nax_int8_k64_step(het_v_fmt, k0 + 64u, K, fn, x_sg, xs0, xs1, xsm0, xsm1,
                                             &Ws[1][0], &Sd[1][0], &Sm[1][0], acc0, acc1);
                 } else {
                     llmoo_nax_int8_k64_step(kFmt, k0 + 64u, K, fn, x_sg, xs0, xs1, xsm0, xsm1,
@@ -5403,7 +5852,7 @@ kernel void llmoo_gguf_qkv_qmm_int8(
                 }
             }
             if (k0 + 128u < K) {
-                if (use_het_v) llmoo_store_k64_i8(0u, k0 + 128u, sub, sb_slot, raw0, &Ws[0][r_b * 80u], &Sd[0][0], &Sm[0][0]);
+                if (use_het_v) llmoo_store_k64_i8(het_v_fmt, k0 + 128u, sub, sb_slot, raw0, &Ws[0][r_b * 80u], &Sd[0][0], &Sm[0][0]);
                 else           llmoo_store_k64_i8(kFmt, k0 + 128u, sub, sb_slot, raw0, &Ws[0][r_b * 80u], &Sd[0][0], &Sm[0][0]);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
@@ -5851,10 +6300,11 @@ kernel void llmoo_gguf_qkv_qmm(
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < ct0.get_capacity(); ++i) { ct0[i] = 0.0f; if (use_bm128) ct1[i] = 0.0f; }
 
+    const uint het_v_fmt = (kFmt == 1u) ? 0u : 7u;
     GgufK64Raw raw0;
     if (use_het_v) {
-        llmoo_fetch_k64(0u, row_w, 0u, K, sub, v0, v1, qk2, raw0);
-        llmoo_store_k64(0u, 0u, sub, raw0, (threadgroup half4*)(&Ws[0][n_loc * BK_PAD]));
+        llmoo_fetch_k64(het_v_fmt, row_w, 0u, K, sub, v0, v1, qk2, raw0);
+        llmoo_store_k64(het_v_fmt, 0u, sub, raw0, (threadgroup half4*)(&Ws[0][n_loc * BK_PAD]));
     } else {
         llmoo_fetch_k64(kFmt, row_w, 0u, K, sub, qk0, qk1, qk2, raw0);
         llmoo_store_k64(kFmt, 0u, sub, raw0, (threadgroup half4*)(&Ws[0][n_loc * BK_PAD]));
@@ -5871,7 +6321,7 @@ kernel void llmoo_gguf_qkv_qmm(
     for (uint k0 = 0u, it = 0u; k0 < K; k0 += 64u, ++it) {
         const bool more = (k0 + 64u < K);
         if (more) {
-            if (use_het_v) llmoo_fetch_k64(0u, row_w, k0 + 64u, K, sub, v0, v1, qk2, raw0);
+            if (use_het_v) llmoo_fetch_k64(het_v_fmt, row_w, k0 + 64u, K, sub, v0, v1, qk2, raw0);
             else           llmoo_fetch_k64(kFmt, row_w, k0 + 64u, K, sub, qk0, qk1, qk2, raw0);
         }
         tB_t tB(&Ws[it & 1u][0], extents<int, 64, 32>(), array<int, 2>{1, BK_PAD});
@@ -5893,7 +6343,7 @@ kernel void llmoo_gguf_qkv_qmm(
         }
         if (more) {
             uint nb = (it + 1u) & 1u;
-            if (use_het_v) llmoo_store_k64(0u, k0 + 64u, sub, raw0, (threadgroup half4*)(&Ws[nb][n_loc * BK_PAD]));
+            if (use_het_v) llmoo_store_k64(het_v_fmt, k0 + 64u, sub, raw0, (threadgroup half4*)(&Ws[nb][n_loc * BK_PAD]));
             else           llmoo_store_k64(kFmt, k0 + 64u, sub, raw0, (threadgroup half4*)(&Ws[nb][n_loc * BK_PAD]));
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -7013,7 +7463,7 @@ struct LlmooDirectMetalPipelines {
         return get_spec(s, (fmt <= 4u) ? "llmoo_fd_gateup_32" : "llmoo_fd_gateup_256", 4u, fmt, (prologue_mode << 1) | act_mode);
     }
     MTL::ComputePipelineState* get_qkv_32(mx::Stream s, uint32_t fmt, uint32_t het, uint32_t prologue_mode = 0u) const {
-        return get_spec(s, "llmoo_fd_qkv_32", 5u, fmt, (prologue_mode << 1) | het);
+        return get_spec(s, (fmt <= 4u) ? "llmoo_fd_qkv_32" : "llmoo_fd_qkv_256", 5u, fmt, (prologue_mode << 1) | het);
     }
     MTL::ComputePipelineState* get_lmhead_argmax(mx::Stream s, uint32_t fmt, uint32_t has_bias) const {
         return get_spec(s, (fmt <= 4u) ? "llmoo_fd_lmhead_argmax_32" : "llmoo_fd_lmhead_argmax_256", 6u, fmt, has_bias);
@@ -7067,7 +7517,7 @@ struct LlmooDirectMetalPipelines {
         static std::once_flag once;
         std::call_once(once, [&]() {
             auto& d = mx::metal::device(s.device);
-            p.lib = d.get_library("llmoo_fast_decode_v32", []() {
+            p.lib = d.get_library("llmoo_fast_decode_v33", []() {
                 std::string src;
                 src.reserve(240000);
                 src += "#include <metal_stdlib>\n#include <metal_simdgroup>\n";
@@ -7569,7 +8019,8 @@ public:
                 set_buf(bufs[static_cast<size_t>(op.out1)], 13);
                 set_buf(bufs[static_cast<size_t>(op.out2)], 14);
                 renc->setBytes(&gp, sizeof(gp), 15);
-                renc->dispatchThreadgroups(MTL::Size((gp.N + 7u) / 8u, 1, 1), MTL::Size(128, 1, 1));
+                const uint32_t qkv_rows = (op.fmt <= 4u) ? 8u : 4u;
+                renc->dispatchThreadgroups(MTL::Size((gp.N + qkv_rows - 1u) / qkv_rows, 1, 1), MTL::Size(128, 1, 1));
                 break;
             }
             case FdOpKind::QKNormRopeKVGQA: {
@@ -7673,7 +8124,7 @@ public:
                     }
                     if (is_32) renc->dispatchThreadgroups(MTL::Size((op.N + 1u) / 2u, 1, 1), MTL::Size(64, 1, 1));
                     else       renc->dispatchThreadgroups(MTL::Size((op.N + 3u) / 4u, 1, 1), MTL::Size(128, 1, 1));
-                } else if (op.N <= 2048u) {
+                } else if (op.use_sk2 == 0u) {
                     if (is_32) {
                         set_buf(bufs[static_cast<size_t>(op.in0)], 0);
                         set_buf(*op.w0, 1);
@@ -8061,7 +8512,8 @@ public:
                     enc.set_output_array(bufs[static_cast<size_t>(op.out1)], 13);
                     enc.set_output_array(bufs[static_cast<size_t>(op.out2)], 14);
                     enc.set_bytes(gp, 15);
-                    enc.dispatch_threadgroups(MTL::Size((gp.N + 7u) / 8u, 1, 1), MTL::Size(128, 1, 1));
+                    const uint32_t qkv_rows = (op.fmt <= 4u) ? 8u : 4u;
+                    enc.dispatch_threadgroups(MTL::Size((gp.N + qkv_rows - 1u) / qkv_rows, 1, 1), MTL::Size(128, 1, 1));
                     break;
                 }
                 case FdOpKind::QKNormRopeKVGQA: {
@@ -8170,7 +8622,7 @@ public:
                         }
                         if (is_32) enc.dispatch_threadgroups(MTL::Size((op.N + 1u) / 2u, 1, 1), MTL::Size(64, 1, 1));
                         else       enc.dispatch_threadgroups(MTL::Size((op.N + 3u) / 4u, 1, 1), MTL::Size(128, 1, 1));
-                    } else if (op.N <= 2048u) {
+                    } else if (op.use_sk2 == 0u) {
                         if (is_32) {
                             enc.set_input_array(bufs[static_cast<size_t>(op.in0)], 0);
                             enc.set_input_array(*op.w0, 1);
@@ -8854,9 +9306,10 @@ public:
                     if (cur_M == 1u) {
                         invalidate_q_slot(op.out0);
                         const bool is_32 = (op.fmt <= 4u);
-                        const uint32_t mode = (op.N > 2048u) ? 0u
-                                            : (op.fmt == 5u) ? 2u
+                        const uint32_t mode = (op.fmt == 5u)
+                                            ? ((op.N <= cores * 64u || op.K <= 6144u) ? 2u : 0u)
                                             : (op.fmt == 7u) ? 0u
+                                            : (op.N > 2048u) ? 3u
                                             : ((is_32 ? (op.K >= 256u) : (op.K >= 512u)) ? 1u : 0u);
                         FdGemvParams gp{op.fmt, op.K, op.N, hb, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0.0f};
                         if (mode == 1u) {
@@ -8880,7 +9333,7 @@ public:
                             set_slot(op.out0, 6); set_buf(dummy, 7);
                             renc->setBytes(&gp, sizeof(gp), 8);
                             renc->dispatchThreadgroups(MTL::Size((op.N + 3u) / 4u, 1, 1), MTL::Size(128, 1, 1));
-                        } else if (op.N <= 2048u) {
+                        } else if (mode == 0u) {
                             renc->setComputePipelineState(pipes.get_gemv_nr2(stream(), op.fmt, hb, 0u));
                             if (is_32) {
                                 set_slot(op.in0, 0); set_buf(*op.w0, 1); set_buf(op.w1 ? *op.w1 : dummy, 2);
@@ -16051,38 +16504,68 @@ private:
                 const device half*     d3  = (const device half*)buf1 + size_t(r3) * N_SB;
 
                 float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                for (uint sbi = 0u; sbi < N_SB; ++sbi) {
-                    float4 xl = float4(xv4[sbi * 64u + x_lo_v4]);
-                    float4 xh = float4(xv4[sbi * 64u + x_hi_v4]);
-                    float xl_s = xl.x + xl.y + xl.z + xl.w;
-                    float xh_s = xh.x + xh.y + xh.z + xh.w;
-                    if (FMT == 5) {
-                        a0 += gguf_dot_q4_k(w0 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
-                        a1 += gguf_dot_q4_k(w1 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
-                        if (NR0 == 4) {
-                            a2 += gguf_dot_q4_k(w2 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
-                            a3 += gguf_dot_q4_k(w3 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
+                if (FMT == 5) {
+                    uint sb_in = lane >> 3, sub8 = lane & 7u;
+                    uint g = sub8 >> 1, hlf = sub8 & 1u;
+                    uint x_lo = (2u * g) * 8u + hlf * 4u, x_hi = x_lo + 8u;
+                    for (uint s0 = 0u; s0 < N_SB; s0 += 4u) {
+                        uint sbi = s0 + sb_in;
+                        if (sbi < N_SB) {
+                            const device half4* xs = xv4 + sbi * 64u;
+                            half4 xl0 = xs[x_lo], xl1 = xs[x_lo + 1u], xl2 = xs[x_lo + 2u], xl3 = xs[x_lo + 3u];
+                            half4 xh0 = xs[x_hi], xh1 = xs[x_hi + 1u], xh2 = xs[x_hi + 2u], xh3 = xs[x_hi + 3u];
+                            float4 xls4 = (float4(xl0) + float4(xl1)) + (float4(xl2) + float4(xl3));
+                            float4 xhs4 = (float4(xh0) + float4(xh1)) + (float4(xh2) + float4(xh3));
+                            float xls = (xls4.x + xls4.y) + (xls4.z + xls4.w);
+                            float xhs = (xhs4.x + xhs4.y) + (xhs4.z + xhs4.w);
+                            a0 += gguf_dot_q4_k_8l_x(w0 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                            a1 += gguf_dot_q4_k_8l_x(w1 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                            if (NR0 == 4) {
+                                a2 += gguf_dot_q4_k_8l_x(w2 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                                a3 += gguf_dot_q4_k_8l_x(w3 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                            }
                         }
-                    } else if (FMT == 6) {
-                        a0 += gguf_dot_q5_k(w0 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
-                        a1 += gguf_dot_q5_k(w1 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
-                        if (NR0 == 4) {
-                            a2 += gguf_dot_q5_k(w2 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
-                            a3 += gguf_dot_q5_k(w3 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                    }
+                } else if (FMT == 7) {
+                    uint sb_in = lane >> 4, sub16 = lane & 15u;
+                    uint blk = sub16 >> 3, qpair = (sub16 >> 2) & 1u, q2 = sub16 & 3u;
+                    uint xlo = blk * 32u + qpair * 8u + q2 * 2u, xhi = xlo + 16u;
+                    for (uint s0 = 0u; s0 < N_SB; s0 += 2u) {
+                        uint sbi = s0 + sb_in;
+                        if (sbi < N_SB) {
+                            const device half4* xs = xv4 + sbi * 64u;
+                            float4 xl0 = float4(xs[xlo]), xl1 = float4(xs[xlo + 1u]);
+                            float4 xh0 = float4(xs[xhi]), xh1 = float4(xs[xhi + 1u]);
+                            float xls  = (xl0.x + xl0.y + xl0.z + xl0.w) + (xl1.x + xl1.y + xl1.z + xl1.w);
+                            float xhs  = (xh0.x + xh0.y + xh0.z + xh0.w) + (xh1.x + xh1.y + xh1.z + xh1.w);
+                            a0 += gguf_dot_q6_k_16l(w0 + sbi * 52u, d0[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                            a1 += gguf_dot_q6_k_16l(w1 + sbi * 52u, d1[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                            if (NR0 == 4) {
+                                a2 += gguf_dot_q6_k_16l(w2 + sbi * 52u, d2[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                                a3 += gguf_dot_q6_k_16l(w3 + sbi * 52u, d3[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                            }
                         }
-                    } else if (FMT == 7) {
-                        a0 += gguf_dot_q6_k(w0 + sbi * 52u, d0[sbi], xl, xh, xl_s, xh_s, lane);
-                        a1 += gguf_dot_q6_k(w1 + sbi * 52u, d1[sbi], xl, xh, xl_s, xh_s, lane);
-                        if (NR0 == 4) {
-                            a2 += gguf_dot_q6_k(w2 + sbi * 52u, d2[sbi], xl, xh, xl_s, xh_s, lane);
-                            a3 += gguf_dot_q6_k(w3 + sbi * 52u, d3[sbi], xl, xh, xl_s, xh_s, lane);
-                        }
-                    } else {
-                        a0 += gguf_dot_iq4_xs(w0 + sbi * 34u, xl, xh, lane);
-                        a1 += gguf_dot_iq4_xs(w1 + sbi * 34u, xl, xh, lane);
-                        if (NR0 == 4) {
-                            a2 += gguf_dot_iq4_xs(w2 + sbi * 34u, xl, xh, lane);
-                            a3 += gguf_dot_iq4_xs(w3 + sbi * 34u, xl, xh, lane);
+                    }
+                } else {
+                    for (uint sbi = 0u; sbi < N_SB; ++sbi) {
+                        float4 xl = float4(xv4[sbi * 64u + x_lo_v4]);
+                        float4 xh = float4(xv4[sbi * 64u + x_hi_v4]);
+                        float xl_s = xl.x + xl.y + xl.z + xl.w;
+                        float xh_s = xh.x + xh.y + xh.z + xh.w;
+                        if (FMT == 6) {
+                            a0 += gguf_dot_q5_k(w0 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                            a1 += gguf_dot_q5_k(w1 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                            if (NR0 == 4) {
+                                a2 += gguf_dot_q5_k(w2 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                                a3 += gguf_dot_q5_k(w3 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                            }
+                        } else {
+                            a0 += gguf_dot_iq4_xs(w0 + sbi * 34u, xl, xh, lane);
+                            a1 += gguf_dot_iq4_xs(w1 + sbi * 34u, xl, xh, lane);
+                            if (NR0 == 4) {
+                                a2 += gguf_dot_iq4_xs(w2 + sbi * 34u, xl, xh, lane);
+                                a3 += gguf_dot_iq4_xs(w3 + sbi * 34u, xl, xh, lane);
+                            }
                         }
                     }
                 }
@@ -16283,31 +16766,61 @@ private:
                 const device half*     ud1 = (const device half*)u1     + size_t(r1) * N_SB;
 
                 float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
-                for (uint sbi = 0u; sbi < N_SB; ++sbi) {
-                    float4 xl = float4(xv4[sbi * 64u + x_lo_v4]);
-                    float4 xh = float4(xv4[sbi * 64u + x_hi_v4]);
-                    float xl_s = xl.x + xl.y + xl.z + xl.w;
-                    float xh_s = xh.x + xh.y + xh.z + xh.w;
-                    if (FMT == 5) {
-                        ag0 += gguf_dot_q4_k(gw0 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
-                        au0 += gguf_dot_q4_k(uw0 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
-                        ag1 += gguf_dot_q4_k(gw1 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
-                        au1 += gguf_dot_q4_k(uw1 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
-                    } else if (FMT == 6) {
-                        ag0 += gguf_dot_q5_k(gw0 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
-                        au0 += gguf_dot_q5_k(uw0 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
-                        ag1 += gguf_dot_q5_k(gw1 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
-                        au1 += gguf_dot_q5_k(uw1 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
-                    } else if (FMT == 7) {
-                        ag0 += gguf_dot_q6_k(gw0 + sbi * 52u, gd0[sbi], xl, xh, xl_s, xh_s, lane);
-                        au0 += gguf_dot_q6_k(uw0 + sbi * 52u, ud0[sbi], xl, xh, xl_s, xh_s, lane);
-                        ag1 += gguf_dot_q6_k(gw1 + sbi * 52u, gd1[sbi], xl, xh, xl_s, xh_s, lane);
-                        au1 += gguf_dot_q6_k(uw1 + sbi * 52u, ud1[sbi], xl, xh, xl_s, xh_s, lane);
-                    } else {
-                        ag0 += gguf_dot_iq4_xs(gw0 + sbi * 34u, xl, xh, lane);
-                        au0 += gguf_dot_iq4_xs(uw0 + sbi * 34u, xl, xh, lane);
-                        ag1 += gguf_dot_iq4_xs(gw1 + sbi * 34u, xl, xh, lane);
-                        au1 += gguf_dot_iq4_xs(uw1 + sbi * 34u, xl, xh, lane);
+                if (FMT == 5) {
+                    uint sb_in = lane >> 3, sub8 = lane & 7u;
+                    uint g = sub8 >> 1, hlf = sub8 & 1u;
+                    uint x_lo = (2u * g) * 8u + hlf * 4u, x_hi = x_lo + 8u;
+                    for (uint s0 = 0u; s0 < N_SB; s0 += 4u) {
+                        uint sbi = s0 + sb_in;
+                        if (sbi < N_SB) {
+                            const device half4* xs = xv4 + sbi * 64u;
+                            half4 xl0 = xs[x_lo], xl1 = xs[x_lo + 1u], xl2 = xs[x_lo + 2u], xl3 = xs[x_lo + 3u];
+                            half4 xh0 = xs[x_hi], xh1 = xs[x_hi + 1u], xh2 = xs[x_hi + 2u], xh3 = xs[x_hi + 3u];
+                            float4 xls4 = (float4(xl0) + float4(xl1)) + (float4(xl2) + float4(xl3));
+                            float4 xhs4 = (float4(xh0) + float4(xh1)) + (float4(xh2) + float4(xh3));
+                            float xls = (xls4.x + xls4.y) + (xls4.z + xls4.w);
+                            float xhs = (xhs4.x + xhs4.y) + (xhs4.z + xhs4.w);
+                            ag0 += gguf_dot_q4_k_8l_x(gw0 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                            au0 += gguf_dot_q4_k_8l_x(uw0 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                            ag1 += gguf_dot_q4_k_8l_x(gw1 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                            au1 += gguf_dot_q4_k_8l_x(uw1 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                        }
+                    }
+                } else if (FMT == 7) {
+                    uint sb_in = lane >> 4, sub16 = lane & 15u;
+                    uint blk = sub16 >> 3, qpair = (sub16 >> 2) & 1u, q2 = sub16 & 3u;
+                    uint xlo = blk * 32u + qpair * 8u + q2 * 2u, xhi = xlo + 16u;
+                    for (uint s0 = 0u; s0 < N_SB; s0 += 2u) {
+                        uint sbi = s0 + sb_in;
+                        if (sbi < N_SB) {
+                            const device half4* xs = xv4 + sbi * 64u;
+                            float4 xl0 = float4(xs[xlo]), xl1 = float4(xs[xlo + 1u]);
+                            float4 xh0 = float4(xs[xhi]), xh1 = float4(xs[xhi + 1u]);
+                            float xls  = (xl0.x + xl0.y + xl0.z + xl0.w) + (xl1.x + xl1.y + xl1.z + xl1.w);
+                            float xhs  = (xh0.x + xh0.y + xh0.z + xh0.w) + (xh1.x + xh1.y + xh1.z + xh1.w);
+                            ag0 += gguf_dot_q6_k_16l(gw0 + sbi * 52u, gd0[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                            au0 += gguf_dot_q6_k_16l(uw0 + sbi * 52u, ud0[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                            ag1 += gguf_dot_q6_k_16l(gw1 + sbi * 52u, gd1[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                            au1 += gguf_dot_q6_k_16l(uw1 + sbi * 52u, ud1[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                        }
+                    }
+                } else {
+                    for (uint sbi = 0u; sbi < N_SB; ++sbi) {
+                        float4 xl = float4(xv4[sbi * 64u + x_lo_v4]);
+                        float4 xh = float4(xv4[sbi * 64u + x_hi_v4]);
+                        float xl_s = xl.x + xl.y + xl.z + xl.w;
+                        float xh_s = xh.x + xh.y + xh.z + xh.w;
+                        if (FMT == 6) {
+                            ag0 += gguf_dot_q5_k(gw0 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                            au0 += gguf_dot_q5_k(uw0 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                            ag1 += gguf_dot_q5_k(gw1 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                            au1 += gguf_dot_q5_k(uw1 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                        } else {
+                            ag0 += gguf_dot_iq4_xs(gw0 + sbi * 34u, xl, xh, lane);
+                            au0 += gguf_dot_iq4_xs(uw0 + sbi * 34u, xl, xh, lane);
+                            ag1 += gguf_dot_iq4_xs(gw1 + sbi * 34u, xl, xh, lane);
+                            au1 += gguf_dot_iq4_xs(uw1 + sbi * 34u, xl, xh, lane);
+                        }
                     }
                 }
                 float gv0 = simd_sum(ag0), uv0 = simd_sum(au0);
@@ -16668,31 +17181,61 @@ private:
                     const device half*     d3 = (const device half*)buf1     + size_t(r3) * N_SB;
 
                     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                    for (uint sbi = 0u; sbi < N_SB; ++sbi) {
-                        float4 xl = float4(xv4[sbi * 64u + x_lo_v4]);
-                        float4 xh = float4(xv4[sbi * 64u + x_hi_v4]);
-                        float xl_s = xl.x + xl.y + xl.z + xl.w;
-                        float xh_s = xh.x + xh.y + xh.z + xh.w;
-                        if (FMT == 5) {
-                            a0 += gguf_dot_q4_k(w0 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
-                            a1 += gguf_dot_q4_k(w1 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
-                            a2 += gguf_dot_q4_k(w2 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
-                            a3 += gguf_dot_q4_k(w3 + sbi * 36u, xl, xh, xl_s, xh_s, lane);
-                        } else if (FMT == 6) {
-                            a0 += gguf_dot_q5_k(w0 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
-                            a1 += gguf_dot_q5_k(w1 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
-                            a2 += gguf_dot_q5_k(w2 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
-                            a3 += gguf_dot_q5_k(w3 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
-                        } else if (FMT == 7) {
-                            a0 += gguf_dot_q6_k(w0 + sbi * 52u, d0[sbi], xl, xh, xl_s, xh_s, lane);
-                            a1 += gguf_dot_q6_k(w1 + sbi * 52u, d1[sbi], xl, xh, xl_s, xh_s, lane);
-                            a2 += gguf_dot_q6_k(w2 + sbi * 52u, d2[sbi], xl, xh, xl_s, xh_s, lane);
-                            a3 += gguf_dot_q6_k(w3 + sbi * 52u, d3[sbi], xl, xh, xl_s, xh_s, lane);
-                        } else {
-                            a0 += gguf_dot_iq4_xs(w0 + sbi * 34u, xl, xh, lane);
-                            a1 += gguf_dot_iq4_xs(w1 + sbi * 34u, xl, xh, lane);
-                            a2 += gguf_dot_iq4_xs(w2 + sbi * 34u, xl, xh, lane);
-                            a3 += gguf_dot_iq4_xs(w3 + sbi * 34u, xl, xh, lane);
+                    if (FMT == 5) {
+                        uint sb_in = lane >> 3, sub8 = lane & 7u;
+                        uint g = sub8 >> 1, hlf = sub8 & 1u;
+                        uint x_lo = (2u * g) * 8u + hlf * 4u, x_hi = x_lo + 8u;
+                        for (uint s0 = 0u; s0 < N_SB; s0 += 4u) {
+                            uint sbi = s0 + sb_in;
+                            if (sbi < N_SB) {
+                                const device half4* xs = xv4 + sbi * 64u;
+                                half4 xl0 = xs[x_lo], xl1 = xs[x_lo + 1u], xl2 = xs[x_lo + 2u], xl3 = xs[x_lo + 3u];
+                                half4 xh0 = xs[x_hi], xh1 = xs[x_hi + 1u], xh2 = xs[x_hi + 2u], xh3 = xs[x_hi + 3u];
+                                float4 xls4 = (float4(xl0) + float4(xl1)) + (float4(xl2) + float4(xl3));
+                                float4 xhs4 = (float4(xh0) + float4(xh1)) + (float4(xh2) + float4(xh3));
+                                float xls = (xls4.x + xls4.y) + (xls4.z + xls4.w);
+                                float xhs = (xhs4.x + xhs4.y) + (xhs4.z + xhs4.w);
+                                a0 += gguf_dot_q4_k_8l_x(w0 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                                a1 += gguf_dot_q4_k_8l_x(w1 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                                a2 += gguf_dot_q4_k_8l_x(w2 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                                a3 += gguf_dot_q4_k_8l_x(w3 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
+                            }
+                        }
+                    } else if (FMT == 7) {
+                        uint sb_in = lane >> 4, sub16 = lane & 15u;
+                        uint blk = sub16 >> 3, qpair = (sub16 >> 2) & 1u, q2 = sub16 & 3u;
+                        uint xlo = blk * 32u + qpair * 8u + q2 * 2u, xhi = xlo + 16u;
+                        for (uint s0 = 0u; s0 < N_SB; s0 += 2u) {
+                            uint sbi = s0 + sb_in;
+                            if (sbi < N_SB) {
+                                const device half4* xs = xv4 + sbi * 64u;
+                                float4 xl0 = float4(xs[xlo]), xl1 = float4(xs[xlo + 1u]);
+                                float4 xh0 = float4(xs[xhi]), xh1 = float4(xs[xhi + 1u]);
+                                float xls  = (xl0.x + xl0.y + xl0.z + xl0.w) + (xl1.x + xl1.y + xl1.z + xl1.w);
+                                float xhs  = (xh0.x + xh0.y + xh0.z + xh0.w) + (xh1.x + xh1.y + xh1.z + xh1.w);
+                                a0 += gguf_dot_q6_k_16l(w0 + sbi * 52u, d0[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                                a1 += gguf_dot_q6_k_16l(w1 + sbi * 52u, d1[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                                a2 += gguf_dot_q6_k_16l(w2 + sbi * 52u, d2[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                                a3 += gguf_dot_q6_k_16l(w3 + sbi * 52u, d3[sbi], sub16, xl0, xl1, xh0, xh1, xls, xhs);
+                            }
+                        }
+                    } else {
+                        for (uint sbi = 0u; sbi < N_SB; ++sbi) {
+                            float4 xl = float4(xv4[sbi * 64u + x_lo_v4]);
+                            float4 xh = float4(xv4[sbi * 64u + x_hi_v4]);
+                            float xl_s = xl.x + xl.y + xl.z + xl.w;
+                            float xh_s = xh.x + xh.y + xh.z + xh.w;
+                            if (FMT == 6) {
+                                a0 += gguf_dot_q5_k(w0 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                                a1 += gguf_dot_q5_k(w1 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                                a2 += gguf_dot_q5_k(w2 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                                a3 += gguf_dot_q5_k(w3 + sbi * 44u, xl, xh, xl_s, xh_s, lane);
+                            } else {
+                                a0 += gguf_dot_iq4_xs(w0 + sbi * 34u, xl, xh, lane);
+                                a1 += gguf_dot_iq4_xs(w1 + sbi * 34u, xl, xh, lane);
+                                a2 += gguf_dot_iq4_xs(w2 + sbi * 34u, xl, xh, lane);
+                                a3 += gguf_dot_iq4_xs(w3 + sbi * 34u, xl, xh, lane);
+                            }
                         }
                     }
 
@@ -18520,9 +19063,8 @@ private:
                     gw_q->in_features == gw_v->in_features) {
                     const bool is_hom = (gw_q->dtype == gw_k->dtype && gw_k->dtype == gw_v->dtype);
                     const bool is_het = (!is_hom &&
-                                         gw_q->dtype == DType::Q5_0 &&
-                                         gw_k->dtype == DType::Q5_0 &&
-                                         gw_v->dtype == DType::Q8_0);
+                                         ((gw_q->dtype == DType::Q5_0 && gw_k->dtype == DType::Q5_0 && gw_v->dtype == DType::Q8_0) ||
+                                          (gw_q->dtype == DType::Q4_K && gw_k->dtype == DType::Q4_K && gw_v->dtype == DType::Q6_K)));
                     const mx::array* qb = bind_plan_dense(ops[i].bias, true);
                     const mx::array* kb = bind_plan_dense(ops[i + 1].bias, true);
                     const mx::array* vb = bind_plan_dense(ops[i + 2].bias, true);
@@ -22185,10 +22727,12 @@ private:
                 continue;
             }
 
-            // 3. FusedGgufQKV (32-elem homogeneous OR heterogeneous Q5_0 Q/K + Q8_0 V)
+            // 3. FusedGgufQKV (homogeneous 32-elem OR 256-elem, OR heterogeneous Q5_0+Q8_0 / Q4_K+Q6_K)
             if (st.kind == StepKind::FusedGgufQKV) {
                 const auto& fq = fused_gguf_qkvs_[st.fused_idx];
-                if (!((fq.homogeneous || (fq.het_q50_q80 && ((fq.n_q + fq.n_k) % 2 == 0))) && gguf_fmt_is_32(fq.merged_w.fmt))) return;
+                const bool het_ok = fq.het_q50_q80 && ((fq.n_q + fq.n_k) % 2 == 0) &&
+                                    (fq.merged_w.fmt == 1 || fq.merged_w.fmt == 5);
+                if (!(fq.homogeneous || het_ok)) return;
                 FdCompiledOp fop;
                 fop.kind        = FdOpKind::QKV32;
                 fop.in0         = fq.in_slot;
@@ -22468,13 +23012,25 @@ private:
         uint32_t max_part_sq = 1u;
 
         // Hardware-parameterized Decode GEMV dispatch mode:
-        //   0 = nr2 (256-elem: 8 rows/TG 128th, 16-lane Q6_K; 32-elem: 4 rows/TG 64th)
+        //   0 = nr2 (256-elem: 8 rows/TG 128th, 8-lane Q4_K / 16-lane Q6_K; 32-elem: 4 rows/TG 64th)
         //   1 = sk2 (8 rows/TG 256th: optimal for 64-bit Q8_0 & other formats)
-        //   2 = nr1 (256-elem: 4 rows/TG 128th, 8-lane 128-bit Q4_K)
+        //   2 = nr1 (256-elem: 4 rows/TG 128th, 8-lane 128-bit Q4_K for high core occupancy)
+        //   3 = nr4 (8 rows/TG 64th, 4 rows/SG: large-N 32-elem)
+        const uint32_t gpu_cores = static_cast<uint32_t>(std::max(1, mx::metal::gpu_core_count()));
         auto decode_gemv_mode = [&](const FdCompiledOp& op) -> uint32_t {
-            if (op.N > 2048u) return 0u;
-            if (op.fmt == 5u) return 2u; // Q4_K 8-lane 128-bit nr1 (4 rows/TG, 128th)
-            if (op.fmt == 7u) return 0u; // Q6_K 16-lane 64-bit nr2 (8 rows/TG, 128th)
+            if (op.fmt == 5u) {
+                // Q4_K 8-lane 128-bit coalesced:
+                // Use nr1 (4 rows/TG, minimal register pressure -> max wave occupancy) when N is narrow
+                // OR when K-loop is short (<= 24 superblocks = 6144), and nr2 (8 rows/TG, 2x hoisted-x) for long K!
+                return (op.N <= gpu_cores * 64u || op.K <= 6144u) ? 2u : 0u;
+            }
+            if (op.fmt == 7u) {
+                // Q6_K 16-lane 64-bit coalesced:
+                // Use nr1 (4 rows/TG -> 2x TGs) when N/8 would under-occupy GPU cores (< 6 TGs/core),
+                // and nr2 (8 rows/TG, 2x hoisted-x) when N is wide enough to saturate all cores!
+                return (op.N < gpu_cores * 48u) ? 2u : 0u;
+            }
+            if (op.N > 2048u) return 3u;
             const bool is_32 = (op.fmt <= 4u);
             return (is_32 ? (op.K >= 256u) : (op.K >= 512u)) ? 1u : 0u;
         };
@@ -22492,11 +23048,14 @@ private:
                 const auto& lin = raw_ops[i];
                 const auto& nrm = raw_ops[i + 1];
                 const auto& nxt = raw_ops[i + 2];
-                const bool lin_ok = (lin.kind == FdOpKind::Linear && lin.N <= 2048u);
+                const bool lin_ok = (lin.kind == FdOpKind::Linear && lin.N <= 8192u && decode_gemv_mode(lin) != 3u);
                 const bool nxt_ok = ((nxt.kind == FdOpKind::GateUp || nxt.kind == FdOpKind::QKV32) &&
-                                     nxt.K == lin.N && nxt.K <= 2048u && (nxt.K % 4u == 0u));
+                                     nxt.K == lin.N && nxt.K <= 8192u && (nxt.K % 4u == 0u));
 
-                if (lin_ok && nxt_ok && nrm.kind == FdOpKind::PostNormResPreNorm &&
+                // L1D working-set bound:
+                //   pro=2 (PostNormResPreNorm) reads 4*K halfs + float4 part_sq -> only fuse when K <= 2048 (<=16 KB)!
+                //   pro=1 (ResRmsNorm) reads 2*K halfs + packed float part_sq -> fits in L1D up to K <= 8192 (<=32 KB)!
+                if (lin_ok && nxt_ok && nxt.K <= 2048u && nrm.kind == FdOpKind::PostNormResPreNorm &&
                     nrm.in1 == lin.out0 && nrm.in0 != lin.out0 &&
                     nxt.in0 == nrm.out1 &&
                     slot_is_dead_after(raw_ops, i + 3, nrm.out1)) {
@@ -22670,7 +23229,7 @@ private:
                         op.pso = pipes.get_gemv_sk2(gpu_s, op.fmt, hb, op.sq_mode);
                     } else if (mode == 2u) {
                         op.pso = pipes.get_gemv_nr1(gpu_s, op.fmt, hb, op.sq_mode);
-                    } else if (op.N <= 2048u) {
+                    } else if (mode == 0u) {
                         op.pso = pipes.get_gemv_nr2(gpu_s, op.fmt, hb, op.sq_mode);
                     } else {
                         op.pso = pipes.get_gemv_nr4(gpu_s, op.fmt, hb);

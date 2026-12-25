@@ -1,6 +1,7 @@
 // FILE_PATH: /home/fakename/workspace/llmoo/tests/test_regressions.cpp
 #include "llmoo/llmoo.hpp"
 #include "llmoo/io/model_io.hpp"
+#include "llmoo/ir/dp_compiler.hpp"
 #include "llmoo/server/chat_template.hpp"
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -848,4 +849,113 @@ TEST(IrRegressionTest, Gemma4SharedKvPrefillLastTokenSliceParity) {
                 << "Next-step decode parity failed on backend=" << bname << " case=" << cs.label;
         }
     }
+}
+
+// Regression: gpu-cpu DP budgeting on a 6.0 GiB discrete GPU with a 4.36 GiB 7B model + 1.75 GiB 32K KV
+// MUST reserve realistic L=512 prefill workspace + activation/attention/dequant headroom (>= 384 MiB
+// unallocated below physical VRAM) so L=512 prefill never hits scratch OOM, while short context still fits 100% on GPU.
+TEST(IrRegressionTest, GpuCpuDiscrete6Gb7B32kLeavesL512WorkspaceHeadroom) {
+    constexpr size_t kMiB = 1024ULL * 1024ULL;
+    constexpr size_t kGiB = 1024ULL * kMiB;
+
+    // Exact Qwen2.5-7B-Q4_K_M geometry: 28L, n_embd=3584, n_ff=18944, n_head=28, n_head_kv=4, head_dim=128, n_vocab=152064
+    // Total weights = 4.36 GiB (embd+lmhead ~632 MiB + 28 layers * ~136.9 MiB = 4,465 MiB)
+    // KV cache at max_ctx=32768, concurrency=1, FP16: 28 * 2 * 32768 * (4 * 128) * 2 B = 1,792 MiB (1.75 GiB exact!)
+    llmoo::ModelConfig cfg;
+    cfg.arch = "qwen2";
+    cfg.set("arch", "qwen2")
+        .set("n_layer", 28)
+        .set("n_embd", 3584)
+        .set("n_head", 28)
+        .set("n_head_kv", 4)
+        .set("head_dim", 128)
+        .set("n_ff", 18944)
+        .set("n_vocab", 152064)
+        .set("n_ctx", 32768)
+        .set("rms_eps", 1e-6f)
+        .set("rope_base", 1000000.0f);
+
+    llmoo::TensorShapeMap shapes;
+    shapes["token_embd.weight"]  = llmoo::TensorShape{{3584, 152064}, llmoo::DType::Q4_K, 293ULL * kMiB};
+    shapes["output_norm.weight"] = llmoo::TensorShape{{3584},         llmoo::DType::F32,  14336ULL};
+    shapes["output.weight"]      = llmoo::TensorShape{{3584, 152064}, llmoo::DType::Q6_K, 425ULL * kMiB};
+    for (int l = 0; l < 28; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        shapes[p + "attn_norm.weight"]   = llmoo::TensorShape{{3584},        llmoo::DType::F32,  14336ULL};
+        shapes[p + "attn_q.weight"]      = llmoo::TensorShape{{3584, 3584},  llmoo::DType::Q4_K, 7ULL * kMiB};
+        shapes[p + "attn_k.weight"]      = llmoo::TensorShape{{3584, 512},   llmoo::DType::Q4_K, 1ULL * kMiB};
+        shapes[p + "attn_v.weight"]      = llmoo::TensorShape{{3584, 512},   llmoo::DType::Q6_K, 1536ULL * 1024ULL};
+        shapes[p + "attn_output.weight"] = llmoo::TensorShape{{3584, 3584},  llmoo::DType::Q4_K, 7ULL * kMiB};
+        shapes[p + "ffn_norm.weight"]    = llmoo::TensorShape{{3584},        llmoo::DType::F32,  14336ULL};
+        shapes[p + "ffn_gate.weight"]    = llmoo::TensorShape{{3584, 18944}, llmoo::DType::Q4_K, 37ULL * kMiB};
+        shapes[p + "ffn_up.weight"]      = llmoo::TensorShape{{3584, 18944}, llmoo::DType::Q4_K, 37ULL * kMiB};
+        shapes[p + "ffn_down.weight"]    = llmoo::TensorShape{{18944, 3584}, llmoo::DType::Q6_K, 44ULL * kMiB};
+    }
+
+    llmoo::ModelIR ir;
+    ASSERT_TRUE(llmoo::ArchRegistry::instance().build("qwen2", cfg, shapes, ir));
+
+    // Discrete 6.0 GiB GPU (GTX 1060 6GB class) + host CPU
+    llmoo::ProbedHardwareProfile hw;
+    hw.primary.backend_id            = "cuda";
+    hw.primary.device_name           = "Discrete-6GB-GPU";
+    hw.primary.is_unified_memory     = false;
+    hw.primary.free_vram_bytes       = 6ULL * kGiB;
+    hw.primary.total_vram_bytes      = 6ULL * kGiB;
+    hw.primary.total_ram_bytes       = 32ULL * kGiB;
+    hw.primary.measured_read_bw_gbps = 192.0;
+    hw.primary.measured_gemm_tflops  = 4.4;
+    hw.primary.hw_spec               = {"Discrete-6GB-GPU", 192.0, 175.0, 4.4, 10, 6ULL * kGiB};
+
+    hw.cpu.backend_id            = "cpu";
+    hw.cpu.device_name           = "HostCPU-6C";
+    hw.cpu.is_unified_memory     = true;
+    hw.cpu.measured_read_bw_gbps = 34.0;
+    hw.cpu.measured_gemm_tflops  = 0.4;
+    hw.cpu.hw_spec               = {"HostCPU-6C", 38.0, 34.0, 0.4, 6, 0};
+    hw.gpu_cpu_link              = {"gpu-slave", "cpu-slave", "pinned_thread_shm", 5.0, 12.0, {}};
+
+    // Case 1: 32K context, concurrency=1, default options (no manual --vram-budget), even with prefill_len=128 hint!
+    llmoo::AotCompileOptions opts;
+    opts.mode               = llmoo::CompileMode::GpuCpu;
+    opts.max_ctx            = 32768;
+    opts.server_concurrency = 1;
+    opts.kv_dtype           = llmoo::DType::F16;
+    opts.prefill_len        = 128; // Must STILL guard L=512 prefill workspace!
+
+    llmoo::AotCompileResult res;
+    std::string err;
+    ASSERT_TRUE(llmoo::compile_aot_graph(ir, cfg, shapes, hw, opts, res, nullptr, nullptr, &err)) << err;
+
+    const auto& art = res.primary_artifact;
+    // Verify model (~4.36 GiB) + 32K KV (1.75 GiB exact) > 6.0 GiB
+    EXPECT_NEAR(static_cast<double>(art.theoretical.total_weight_bytes) / static_cast<double>(kGiB), 4.36, 0.15);
+    EXPECT_EQ(art.theoretical.total_kv_bytes, 1792ULL * kMiB);
+    EXPECT_TRUE(art.topology.is_split_active);
+    EXPECT_LE(art.theoretical.vram_used_bytes, art.platform.usable_vram_bytes);
+
+    // Crucial invariant: BOTH usable_vram and actual GPU allocation MUST leave >= 384 MiB unallocated below 6.0 GiB!
+    const size_t headroom_from_usable = hw.primary.total_vram_bytes - art.platform.usable_vram_bytes;
+    const size_t headroom_from_used   = hw.primary.total_vram_bytes - art.theoretical.vram_used_bytes;
+    EXPECT_GE(headroom_from_usable, 384ULL * kMiB)
+        << "usable_vram left insufficient L=512 prefill reserve: " << (headroom_from_usable / kMiB) << " MiB";
+    EXPECT_GE(headroom_from_used, 384ULL * kMiB)
+        << "vram_used left insufficient headroom below 6 GiB physical VRAM: " << (headroom_from_used / kMiB) << " MiB";
+
+    // Also verify GPU slave weights + KV alone leave >= 512 MiB below physical VRAM so L=512 scratch never OOMs!
+    ASSERT_EQ(res.slave_artifacts.size(), 2u);
+    const auto& gpu_slave = res.slave_artifacts[0].self_slave;
+    const size_t gpu_weights_plus_kv = gpu_slave.weight_bytes + gpu_slave.kv_cache_bytes;
+    EXPECT_LE(gpu_weights_plus_kv + 384ULL * kMiB, hw.primary.total_vram_bytes);
+    EXPECT_GT(art.topology.gpu_layers, 20);
+    EXPECT_LT(art.topology.gpu_layers, 28); // Must spill at least 1 transformer block to avoid L=512 scratch OOM!
+
+    // Case 2: Short context (max_ctx=2048) -> 4.36 GiB + 112 MiB KV fits comfortably inside usable_vram -> 100% GPU!
+    opts.max_ctx = 2048;
+    cfg.set("n_ctx", 2048);
+    llmoo::AotCompileResult res_short;
+    ASSERT_TRUE(llmoo::compile_aot_graph(ir, cfg, shapes, hw, opts, res_short, nullptr, nullptr, &err)) << err;
+    EXPECT_FALSE(res_short.primary_artifact.topology.is_split_active);
+    EXPECT_EQ(res_short.primary_artifact.topology.gpu_layers, 28);
+    EXPECT_EQ(res_short.primary_artifact.topology.cpu_layers, 0);
 }

@@ -2058,6 +2058,71 @@ std::vector<LayerMemoryAccounting> compute_layer_memory_accounting(const Compile
     return out;
 }
 
+// Universal discrete-GPU L=512 prefill workspace, activation/attention scratch, FP16 dequant tile,
+// and runtime/BLAS context reserve (safe floor >= 384 MiB on discrete GPUs).
+// Prevents `--mode gpu-cpu` from over-packing a discrete GPU and hitting L=512 scratch OOM.
+size_t estimate_discrete_gpu_prefill_reserve_bytes(const ModelConfig&    cfg,
+                                                   const CompiledIR&     compiled,
+                                                   const TensorShapeMap& weight_shapes,
+                                                   int                   prefill_len_hint) {
+    constexpr size_t kMiB = 1024ULL * 1024ULL;
+    const int n_embd   = std::max(1, cfg.get_int("n_embd", 0));
+    const int n_ff     = std::max(n_embd, cfg.get_int("n_ff", n_embd * 4));
+    const int n_head   = std::max(1, cfg.get_int("n_head", 1));
+    int       head_dim = cfg.get_int("head_dim", 0);
+    if (head_dim <= 0) {
+        head_dim = std::max(1, n_embd / n_head);
+    }
+    const int n_vocab = std::max(0, cfg.get_int("n_vocab", 0));
+
+    // Always protect at least L=512 prefill scratch (or prefill_len_hint if larger, capped at 2048 chunk).
+    const size_t L_guard = static_cast<size_t>(std::clamp(std::max(512, prefill_len_hint), 512, 2048));
+
+    // 1. Liveness-aliased FP32 activation slot buffers (phys_bufs_):
+    size_t act_elems_per_tok = 0;
+    for (int d : compiled.phys_buf_dims) {
+        if (n_vocab > 0 && d >= n_vocab && compiled.prefill_last_token_slice_op >= 0) continue;
+        act_elems_per_tok += static_cast<size_t>(std::max(0, d));
+    }
+    const size_t min_act_elems = static_cast<size_t>(4) * static_cast<size_t>(n_embd) +
+                                 static_cast<size_t>(2) * static_cast<size_t>(n_ff);
+    act_elems_per_tok = std::max(act_elems_per_tok, min_act_elems);
+    const size_t act_buf_bytes = act_elems_per_tok * L_guard * sizeof(float);
+
+    // 2. Q8_1 quantized activation scratch (d_act_qs_ + d_act_d_) + post-slice logits buffer (1 tok):
+    const size_t max_hidden_dim = static_cast<size_t>(std::max({n_embd, n_ff, n_head * head_dim}));
+    const size_t q8_act_bytes   = L_guard * max_hidden_dim * 2ULL;
+    const size_t logits_bytes   = static_cast<size_t>(n_vocab) * sizeof(float);
+
+    // 3. Prefill GQA/FlashAttention workspace (Q/O FP32/FP16 tiles + online softmax/LSE scratch):
+    const size_t attn_scratch_bytes =
+        L_guard * static_cast<size_t>(n_head) * static_cast<size_t>(head_dim) * sizeof(float) * 2ULL +
+        static_cast<size_t>(n_head) * L_guard * 64ULL * sizeof(float);
+
+    // 4. FP16 dequant tile budget (2-stream ping-pong dequant tiles, capped at 128 MiB) + runtime/BLAS context:
+    size_t max_layer_2d_elems = static_cast<size_t>(n_embd) * static_cast<size_t>(n_ff);
+    for (const auto& [wname, sh] : weight_shapes) {
+        if (wname == "token_embd.weight" ||
+            wname == "output.weight" ||
+            wname == "per_layer_token_embd.weight") {
+            continue;
+        }
+        if (sh.dims.size() >= 2) {
+            max_layer_2d_elems = std::max(max_layer_2d_elems, static_cast<size_t>(sh.numel()));
+        }
+    }
+    const size_t dequant_tile_bytes = std::min<size_t>(max_layer_2d_elems * sizeof(uint16_t), 128ULL * kMiB);
+    const size_t runtime_blas_bytes = 224ULL * kMiB; // Driver/CUDA/HIP context + BLAS workspace + fragmentation
+
+    const size_t dynamic_reserve =
+        act_buf_bytes + q8_act_bytes + logits_bytes + attn_scratch_bytes + dequant_tile_bytes + runtime_blas_bytes;
+
+    // Safe floor >= 384 MiB on discrete GPUs, aligned up to 16 MiB
+    constexpr size_t kDiscreteFloor = 384ULL * kMiB;
+    const size_t raw = std::max(kDiscreteFloor, dynamic_reserve);
+    return ((raw + (16ULL * kMiB - 1ULL)) / (16ULL * kMiB)) * (16ULL * kMiB);
+}
+
 void derive_artifact_output_paths(const std::string&        base_or_out_path,
                                   CompileMode               mode,
                                   int                       num_slaves,
@@ -2256,10 +2321,22 @@ bool compile_aot_graph(const ModelIR&               raw_ir,
 
     const IntervalFootprint full_fp = compute_intervals_footprint({{0, N}});
 
-    // Usable VRAM calculation per A1 Policy: usable_vram = min(vram_budget_if_set, free_vram - safety_reserve)
+    // Usable VRAM calculation per A1 Policy:
+    //   usable_vram = min(vram_budget_if_set, free_vram - eff_vram_reserve)
+    // On discrete GPUs in GpuCpu mode, enforce a realistic universal L=512 prefill workspace,
+    // activation/attention scratch, FP16 dequant tile, and driver/BLAS reserve (floor >= 384 MiB)
+    // unless an explicit manual budget explicitly sets vram_safety_reserve_bytes == 0.
+    size_t eff_vram_reserve = opts.vram_safety_reserve_bytes;
+    if (!hw.primary.is_unified_memory && opts.mode == CompileMode::GpuCpu &&
+        (opts.vram_safety_reserve_bytes > 0 || opts.vram_budget_bytes == 0)) {
+        const size_t prefill_ws_reserve = estimate_discrete_gpu_prefill_reserve_bytes(
+            eff_cfg, base_compiled, weight_shapes, ws_tokens);
+        eff_vram_reserve = std::max(eff_vram_reserve, prefill_ws_reserve);
+    }
+
     size_t free_after_reserve = 0;
-    if (hw.primary.free_vram_bytes > opts.vram_safety_reserve_bytes) {
-        free_after_reserve = hw.primary.free_vram_bytes - opts.vram_safety_reserve_bytes;
+    if (hw.primary.free_vram_bytes > eff_vram_reserve) {
+        free_after_reserve = hw.primary.free_vram_bytes - eff_vram_reserve;
     } else {
         free_after_reserve = hw.primary.free_vram_bytes;
     }
