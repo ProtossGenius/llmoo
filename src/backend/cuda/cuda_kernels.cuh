@@ -582,9 +582,10 @@ __global__ void fused_qk_norm_rope_kv_cache_prefill_kernel(
     int rope_dim,
     int ring_len_k,
     int ring_len_v,
-    bool interleaved) {
+    bool interleaved,
+    int b_offset = 0) {
     const int t   = blockIdx.x;
-    const int b   = blockIdx.y;
+    const int b   = blockIdx.y + b_offset;
     const int tid = threadIdx.x;
     if (t >= L) return;
     const int pos    = n_past + t;
@@ -707,8 +708,9 @@ __global__ void fused_qk_norm_rope_kv_cache_decode_kernel(
     int rope_dim,
     int ring_len_k,
     int ring_len_v,
-    bool interleaved) {
-    const int b   = blockIdx.x;
+    bool interleaved,
+    int b_offset = 0) {
+    const int b   = blockIdx.x + b_offset;
     const int tid = threadIdx.x;
     const int pos = *d_pos;
     const int kv_dim = n_head_kv * head_dim;
@@ -3122,7 +3124,10 @@ __global__ void unpack_kv_f16_to_f32_batched_kernel(const half* __restrict__ k_c
                                                     int kv_len,
                                                     int head_dim,
                                                     int t_start,
-                                                    int ring_len) {
+                                                    int ring_len,
+                                                    const half* __restrict__ prev_k = nullptr,
+                                                    const half* __restrict__ prev_v = nullptr,
+                                                    int split_pos = 0) {
     const size_t total = static_cast<size_t>(n_head_kv) * static_cast<size_t>(kv_len) * static_cast<size_t>(head_dim);
     const size_t idx   = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
@@ -3133,8 +3138,10 @@ __global__ void unpack_kv_f16_to_f32_batched_kernel(const half* __restrict__ k_c
     const int g_t = t_start + t;
     const int slot_t = (ring_len > 0) ? (g_t % ring_len) : g_t;
     const size_t src_off = (static_cast<size_t>(slot_t) * static_cast<size_t>(n_head_kv) + kvh) * static_cast<size_t>(head_dim) + d;
-    k_out[idx] = __half2float(k_cache[src_off]);
-    v_out[idx] = __half2float(v_cache[src_off]);
+    const half* ks = (prev_k && g_t < split_pos) ? prev_k : k_cache;
+    const half* vs = (prev_v && g_t < split_pos) ? prev_v : v_cache;
+    k_out[idx] = __half2float(ks[src_off]);
+    v_out[idx] = __half2float(vs[src_off]);
 }
 
 // 2) 当 n_head_kv > 1 时，将 Q[q_base..q_base+bq, n_head, hd] 重排为 [n_head_kv, bq * gqa_ratio, hd]
@@ -3239,7 +3246,10 @@ __global__ void unpack_kv_f16_to_f16_batched_kernel(const half* __restrict__ k_c
                                                     int kv_pad,
                                                     int head_dim,
                                                     int t_start,
-                                                    int ring_len) {
+                                                    int ring_len,
+                                                    const half* __restrict__ prev_k = nullptr,
+                                                    const half* __restrict__ prev_v = nullptr,
+                                                    int split_pos = 0) {
     const int hd2 = head_dim >> 1;
     const size_t total = static_cast<size_t>(n_head_kv) * static_cast<size_t>(kv_pad) * static_cast<size_t>(hd2);
     const size_t idx   = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -3254,8 +3264,10 @@ __global__ void unpack_kv_f16_to_f16_batched_kernel(const half* __restrict__ k_c
         const int g_t    = t_start + t;
         const int slot_t = (ring_len > 0) ? (g_t % ring_len) : g_t;
         const size_t src_off = (static_cast<size_t>(slot_t) * static_cast<size_t>(n_head_kv) + kvh) * static_cast<size_t>(hd2) + p;
-        kz = reinterpret_cast<const half2*>(k_cache)[src_off];
-        vz = reinterpret_cast<const half2*>(v_cache)[src_off];
+        const half* ks = (prev_k && g_t < split_pos) ? prev_k : k_cache;
+        const half* vs = (prev_v && g_t < split_pos) ? prev_v : v_cache;
+        kz = reinterpret_cast<const half2*>(ks)[src_off];
+        vz = reinterpret_cast<const half2*>(vs)[src_off];
     }
     reinterpret_cast<half2*>(k_out)[idx] = kz;
     reinterpret_cast<half2*>(v_out)[idx] = vz;

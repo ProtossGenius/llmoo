@@ -218,6 +218,22 @@ inline int ggml_to_quant_kind(cuda_detail::GgmlTensorType t) noexcept {
     }
 }
 
+inline const char* cuda_fused_step_kind_name(FusedStepKind k) noexcept {
+    switch (k) {
+        case FusedStepKind::SingleOp:            return "SingleOp";
+        case FusedStepKind::FusedQKV:            return "FusedQKV";
+        case FusedStepKind::FusedParallelLinear: return "FusedParallelLinear";
+        case FusedStepKind::FusedGateUpSwiGLU:   return "FusedGateUpSwiGLU";
+        case FusedStepKind::FusedGateUpGeGLU:    return "FusedGateUpGeGLU";
+        case FusedStepKind::FusedRopeCache:      return "FusedRopeCache";
+        case FusedStepKind::FusedResidualNorm:   return "FusedResidualNorm";
+        case FusedStepKind::FusedLinearResidual: return "FusedLinearResidual";
+        case FusedStepKind::FusedElemChain:      return "FusedElemChain";
+        case FusedStepKind::FusedMoeRouterTopK:  return "FusedMoeRouterTopK";
+    }
+    return "SingleOp";
+}
+
 } // namespace
 
 class CudaBackend final : public Backend {
@@ -555,8 +571,8 @@ public:
         cuda_detail::populate_model_config(gf, cfg_, pad_up(std::max(32, max_ctx), 32));
 
         out_vocab        = VocabData{};
-        out_vocab.bos_id = cfg_.get_int("bos_id", 151643);
-        out_vocab.eos_id = cfg_.get_int("eos_id", 151645);
+        out_vocab.bos_id = cfg_.get_int("bos_id", -1);
+        out_vocab.eos_id = cfg_.get_int("eos_id", -1);
         if (auto it = gf.kv_str_arr.find("tokenizer.ggml.tokens"); it != gf.kv_str_arr.end()) {
             out_vocab.tokens = std::move(it->second);
             if (cfg_.get_int("n_vocab", 0) <= 0) cfg_.set("n_vocab", static_cast<int>(out_vocab.tokens.size()));
@@ -569,6 +585,54 @@ public:
         }
         if (auto it = gf.kv_i32_arr.find("tokenizer.ggml.token_type"); it != gf.kv_i32_arr.end()) {
             out_vocab.token_types = std::move(it->second);
+        }
+        // Mirror src/io/model_io.cpp:931-970 for exact tokenizer/EOS parity between raw CUDA and CPU/AOT paths
+        if (auto it = gf.kv_int.find("tokenizer.ggml.add_bos_token"); it != gf.kv_int.end()) {
+            out_vocab.has_add_bos = true;
+            out_vocab.add_bos     = (it->second != 0);
+        } else if (cfg_.has("tokenizer.ggml.add_bos_token")) {
+            out_vocab.has_add_bos = true;
+            bool bval = false;
+            int  ival = 0;
+            if (cfg_.try_get<bool>("tokenizer.ggml.add_bos_token", bval)) out_vocab.add_bos = bval;
+            else if (cfg_.try_get<int>("tokenizer.ggml.add_bos_token", ival)) out_vocab.add_bos = (ival != 0);
+        }
+        if (auto it = gf.kv_int.find("tokenizer.ggml.add_space_prefix"); it != gf.kv_int.end()) {
+            out_vocab.has_add_space_prefix = true;
+            out_vocab.add_space_prefix     = (it->second != 0);
+        } else if (cfg_.has("tokenizer.ggml.add_space_prefix")) {
+            out_vocab.has_add_space_prefix = true;
+            bool bval = true;
+            int  ival = 1;
+            if (cfg_.try_get<bool>("tokenizer.ggml.add_space_prefix", bval)) out_vocab.add_space_prefix = bval;
+            else if (cfg_.try_get<int>("tokenizer.ggml.add_space_prefix", ival)) out_vocab.add_space_prefix = (ival != 0);
+        }
+        if (!out_vocab.tokens.empty()) {
+            static const std::unordered_set<std::string> kEotTokens = {
+                "<end_of_turn>",
+                "<|im_end|>",
+                "<|eot_id|>",
+                "<\xef\xbd\x9c" "end\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>",
+                "<|end|>",
+            };
+            std::vector<int> eos_ids = cfg_.get_int_vec("eos_ids");
+            if (out_vocab.eos_id >= 0 &&
+                std::find(eos_ids.begin(), eos_ids.end(), out_vocab.eos_id) == eos_ids.end()) {
+                eos_ids.push_back(out_vocab.eos_id);
+            }
+            bool added_eot = false;
+            for (size_t tid = 0; tid < out_vocab.tokens.size(); ++tid) {
+                if (kEotTokens.count(out_vocab.tokens[tid]) > 0) {
+                    const int id_int = static_cast<int>(tid);
+                    if (std::find(eos_ids.begin(), eos_ids.end(), id_int) == eos_ids.end()) {
+                        eos_ids.push_back(id_int);
+                        added_eot = true;
+                    }
+                }
+            }
+            if (added_eot || (!eos_ids.empty() && !cfg_.has("eos_ids"))) {
+                cfg_.set("eos_ids", eos_ids);
+            }
         }
 
         FILE* fp = std::fopen(gguf_path, "rb");
@@ -1009,7 +1073,10 @@ public:
                  std::vector<float>&         out_logits) override {
         if (tokens.empty()) return false;
         const int L = static_cast<int>(tokens.size());
-        if (!ensure_slot_buffers(compiled, L)) return false;
+        const int min_ring = min_ring_cache_len(compiled);
+        const bool need_ring_chunk = (L > 1 && min_ring > 0 && (n_past + L) > min_ring);
+        const int max_chunk = need_ring_chunk ? std::max(1, min_ring / 2) : L;
+        if (!ensure_slot_buffers(compiled, std::min(L, max_chunk))) return false;
 
         cudaEvent_t ev_s = nullptr, ev_e = nullptr;
         if (profiling_enabled_) {
@@ -1018,6 +1085,8 @@ public:
             cudaEventRecord(ev_s, stream_);
         }
 
+        std::vector<double> prefill_step_us;
+        int last_chunk_len = L;
         if (L == 1) {
             LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_dec_tok_, tokens.data(), sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
             LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_dec_pos_, &n_past, sizeof(int), cudaMemcpyHostToDevice, stream_));
@@ -1027,16 +1096,24 @@ public:
                 return false;
             }
         } else {
-            if (!ensure_prefill_tokens(L)) {
+            if (!ensure_prefill_tokens(std::min(L, max_chunk))) {
                 if (ev_s) cudaEventDestroy(ev_s);
                 if (ev_e) cudaEventDestroy(ev_e);
                 return false;
             }
-            LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_prefill_toks_, tokens.data(), L * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-            if (!run_prefill_plan(compiled, L, n_past, /*run_argmax=*/false)) {
-                if (ev_s) cudaEventDestroy(ev_s);
-                if (ev_e) cudaEventDestroy(ev_e);
-                return false;
+            for (int off = 0; off < L; off += max_chunk) {
+                const int cur_chunk = std::min(max_chunk, L - off);
+                last_chunk_len = cur_chunk;
+                LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_prefill_toks_, tokens.data() + off,
+                                                 static_cast<size_t>(cur_chunk) * sizeof(int32_t),
+                                                 cudaMemcpyHostToDevice, stream_));
+                if (!run_prefill_plan(compiled, cur_chunk, n_past + off, /*run_argmax=*/false,
+                                      /*keep_all_logits=*/false,
+                                      profiling_enabled_ ? &prefill_step_us : nullptr)) {
+                    if (ev_s) cudaEventDestroy(ev_s);
+                    if (ev_e) cudaEventDestroy(ev_e);
+                    return false;
+                }
             }
         }
 
@@ -1045,8 +1122,8 @@ public:
             n_vocab = it->second;
         }
         out_logits.resize(static_cast<size_t>(n_vocab));
-        const size_t last_row = (L > 1 && compiled.prefill_last_token_slice_op < 0)
-                                    ? static_cast<size_t>(L - 1)
+        const size_t last_row = (last_chunk_len > 1 && compiled.prefill_last_token_slice_op < 0)
+                                    ? static_cast<size_t>(last_chunk_len - 1)
                                     : 0u;
         const float* d_logits = slot_bufs_.at("logits") + last_row * static_cast<size_t>(n_vocab);
         LLMOO_CUDA_CHECK(cudaMemcpyAsync(out_logits.data(), d_logits,
@@ -1062,29 +1139,8 @@ public:
             cudaEventElapsedTime(&total_ms, ev_s, ev_e);
             cudaEventDestroy(ev_s);
             cudaEventDestroy(ev_e);
-            const int n_steps = std::max(1, static_cast<int>(compiled.exec_plan.size()));
-            const double per_us = (static_cast<double>(total_ms) * 1000.0) / static_cast<double>(n_steps);
-            for (int si = 0; si < static_cast<int>(compiled.exec_plan.size()); ++si) {
-                const auto& st = compiled.exec_plan[static_cast<size_t>(si)];
-                const auto& op0 = compiled.ir.ops[static_cast<size_t>(st.op_begin)];
-                OpTelemetryEntry te;
-                te.step_idx      = si;
-                te.op_begin      = st.op_begin;
-                te.op_end        = st.op_end;
-                te.step_kind     = "CudaStep";
-                te.weight_name   = op0.weight;
-                te.planned_dtype = st.weight_dtype;
-                if (const DeviceWeight* w = find_weight(op0.weight)) {
-                    te.executed_dtype = cuda_detail::ggml_tensor_type_to_dtype(w->type);
-                    te.bytes_read     = w->raw_bytes > 0 ? w->raw_bytes : dtype_nbytes(te.executed_dtype, w->numel);
-                    te.used_fast_path = (te.planned_dtype == DType::UNKNOWN || te.executed_dtype == te.planned_dtype);
-                } else {
-                    te.executed_dtype = st.weight_dtype;
-                    te.used_fast_path = true;
-                }
-                te.latency_us = per_us;
-                step_telemetry_.push_back(std::move(te));
-            }
+            record_step_telemetry(compiled, /*op_offset=*/0, L, static_cast<double>(total_ms),
+                                  prefill_step_us.empty() ? nullptr : &prefill_step_us);
         }
         return true;
     }
@@ -1211,6 +1267,10 @@ public:
                                              cudaMemcpyHostToDevice, stream_));
         }
 
+        const int min_ring = min_ring_cache_len(*run_ir);
+        const bool need_ring_chunk = (L > 1 && min_ring > 0 && (n_past + L) > min_ring);
+        const int max_chunk = need_ring_chunk ? std::max(1, min_ring / 2) : L;
+
         cudaEvent_t ev_s = nullptr, ev_e = nullptr;
         if (profiling_enabled_) {
             cudaEventCreate(&ev_s);
@@ -1218,29 +1278,77 @@ public:
             cudaEventRecord(ev_s, stream_);
         }
 
-        if (!run_prefill_plan(*run_ir, L, n_past, /*run_argmax=*/false, /*keep_all_logits=*/true)) {
-            if (ev_s) cudaEventDestroy(ev_s);
-            if (ev_e) cudaEventDestroy(ev_e);
-            return false;
-        }
-
-        for (const auto& sname : wanted_outs) {
-            auto bit = slot_bufs_.find(sname);
-            if (bit == slot_bufs_.end()) continue;
-            int dim = 0;
-            if (auto dit = run_ir->slot_feature_dims.find(sname); dit != run_ir->slot_feature_dims.end()) {
-                dim = dit->second;
+        std::vector<double> sub_step_us;
+        if (!need_ring_chunk) {
+            if (!run_prefill_plan(*run_ir, L, n_past, /*run_argmax=*/false, /*keep_all_logits=*/true,
+                                  profiling_enabled_ ? &sub_step_us : nullptr)) {
+                if (ev_s) cudaEventDestroy(ev_s);
+                if (ev_e) cudaEventDestroy(ev_e);
+                return false;
             }
-            if (dim <= 0 && sname == "logits") {
-                dim = cfg_.get_any_or<int>({"n_vocab", "n_cls"}, 0);
+            for (const auto& sname : wanted_outs) {
+                auto bit = slot_bufs_.find(sname);
+                if (bit == slot_bufs_.end()) continue;
+                int dim = 0;
+                if (auto dit = run_ir->slot_feature_dims.find(sname); dit != run_ir->slot_feature_dims.end()) {
+                    dim = dit->second;
+                }
+                if (dim <= 0 && sname == "logits") {
+                    dim = cfg_.get_any_or<int>({"n_vocab", "n_cls"}, 0);
+                }
+                if (dim <= 0) continue;
+                const size_t n_elems = static_cast<size_t>(L) * static_cast<size_t>(dim);
+                auto& dst = out_slots[sname];
+                dst.resize(n_elems);
+                LLMOO_CUDA_CHECK(cudaMemcpyAsync(dst.data(), bit->second,
+                                                 n_elems * sizeof(float),
+                                                 cudaMemcpyDeviceToHost, stream_));
             }
-            if (dim <= 0) continue;
-            const size_t n_elems = static_cast<size_t>(L) * static_cast<size_t>(dim);
-            auto& dst = out_slots[sname];
-            dst.resize(n_elems);
-            LLMOO_CUDA_CHECK(cudaMemcpyAsync(dst.data(), bit->second,
-                                             n_elems * sizeof(float),
-                                             cudaMemcpyDeviceToHost, stream_));
+        } else {
+            // Ring-safe chunked subgraph prefill: slice tokens & in_slots per chunk and concatenate out_slots
+            for (const auto& sname : wanted_outs) {
+                int dim = 0;
+                if (auto dit = run_ir->slot_feature_dims.find(sname); dit != run_ir->slot_feature_dims.end()) dim = dit->second;
+                if (dim <= 0 && sname == "logits") dim = cfg_.get_any_or<int>({"n_vocab", "n_cls"}, 0);
+                if (dim > 0) out_slots[sname].resize(static_cast<size_t>(L) * static_cast<size_t>(dim));
+            }
+            for (int off = 0; off < L; off += max_chunk) {
+                const int cur_chunk = std::min(max_chunk, L - off);
+                if (!tokens.empty()) {
+                    LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_prefill_toks_, tokens.data() + off,
+                                                     static_cast<size_t>(cur_chunk) * sizeof(int32_t),
+                                                     cudaMemcpyHostToDevice, stream_));
+                }
+                for (const auto& kv : in_slots) {
+                    if (kv.second.empty()) continue;
+                    auto bit = slot_bufs_.find(kv.first);
+                    if (bit == slot_bufs_.end()) return false;
+                    const size_t dim = kv.second.size() / static_cast<size_t>(L);
+                    LLMOO_CUDA_CHECK(cudaMemcpyAsync(bit->second,
+                                                     kv.second.data() + static_cast<size_t>(off) * dim,
+                                                     static_cast<size_t>(cur_chunk) * dim * sizeof(float),
+                                                     cudaMemcpyHostToDevice, stream_));
+                }
+                if (!run_prefill_plan(*run_ir, cur_chunk, n_past + off, /*run_argmax=*/false, /*keep_all_logits=*/true,
+                                      profiling_enabled_ ? &sub_step_us : nullptr)) {
+                    if (ev_s) cudaEventDestroy(ev_s);
+                    if (ev_e) cudaEventDestroy(ev_e);
+                    return false;
+                }
+                for (const auto& sname : wanted_outs) {
+                    auto bit = slot_bufs_.find(sname);
+                    if (bit == slot_bufs_.end()) continue;
+                    int dim = 0;
+                    if (auto dit = run_ir->slot_feature_dims.find(sname); dit != run_ir->slot_feature_dims.end()) dim = dit->second;
+                    if (dim <= 0 && sname == "logits") dim = cfg_.get_any_or<int>({"n_vocab", "n_cls"}, 0);
+                    if (dim <= 0) continue;
+                    auto& dst = out_slots[sname];
+                    LLMOO_CUDA_CHECK(cudaMemcpyAsync(dst.data() + static_cast<size_t>(off) * static_cast<size_t>(dim),
+                                                     bit->second,
+                                                     static_cast<size_t>(cur_chunk) * static_cast<size_t>(dim) * sizeof(float),
+                                                     cudaMemcpyDeviceToHost, stream_));
+                }
+            }
         }
         if (profiling_enabled_ && ev_e) {
             cudaEventRecord(ev_e, stream_);
@@ -1252,29 +1360,8 @@ public:
             cudaEventElapsedTime(&total_ms, ev_s, ev_e);
             cudaEventDestroy(ev_s);
             cudaEventDestroy(ev_e);
-            const int n_steps = std::max(1, static_cast<int>(run_ir->exec_plan.size()));
-            const double per_us = (static_cast<double>(total_ms) * 1000.0) / static_cast<double>(n_steps);
-            for (int si = 0; si < static_cast<int>(run_ir->exec_plan.size()); ++si) {
-                const auto& st = run_ir->exec_plan[static_cast<size_t>(si)];
-                const auto& op0 = run_ir->ir.ops[static_cast<size_t>(st.op_begin)];
-                OpTelemetryEntry te;
-                te.step_idx      = si;
-                te.op_begin      = op_begin + st.op_begin;
-                te.op_end        = op_begin + st.op_end;
-                te.step_kind     = "CudaStep";
-                te.weight_name   = op0.weight;
-                te.planned_dtype = st.weight_dtype;
-                if (const DeviceWeight* w = find_weight(op0.weight)) {
-                    te.executed_dtype = cuda_detail::ggml_tensor_type_to_dtype(w->type);
-                    te.bytes_read     = w->raw_bytes > 0 ? w->raw_bytes : dtype_nbytes(te.executed_dtype, w->numel);
-                    te.used_fast_path = (te.planned_dtype == DType::UNKNOWN || te.executed_dtype == te.planned_dtype);
-                } else {
-                    te.executed_dtype = st.weight_dtype;
-                    te.used_fast_path = true;
-                }
-                te.latency_us = per_us;
-                step_telemetry_.push_back(std::move(te));
-            }
+            record_step_telemetry(*run_ir, op_begin, L, static_cast<double>(total_ms),
+                                  sub_step_us.empty() ? nullptr : &sub_step_us);
         }
         return true;
     }
@@ -1285,16 +1372,25 @@ public:
                         int32_t&                    out_next_token) override {
         if (tokens.empty()) return false;
         const int L = static_cast<int>(tokens.size());
-        if (!ensure_slot_buffers(compiled, L)) return false;
+        const int min_ring = min_ring_cache_len(compiled);
+        const bool need_ring_chunk = (L > 1 && min_ring > 0 && (n_past + L) > min_ring);
+        const int max_chunk = need_ring_chunk ? std::max(1, min_ring / 2) : L;
+        if (!ensure_slot_buffers(compiled, std::min(L, max_chunk))) return false;
 
         if (L == 1) {
             LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_dec_tok_, tokens.data(), sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
             LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_dec_pos_, &n_past, sizeof(int), cudaMemcpyHostToDevice, stream_));
             if (!run_decode_graph_or_eager(compiled, /*run_argmax=*/true)) return false;
         } else {
-            if (!ensure_prefill_tokens(L)) return false;
-            LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_prefill_toks_, tokens.data(), L * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-            if (!run_prefill_plan(compiled, L, n_past, /*run_argmax=*/true)) return false;
+            if (!ensure_prefill_tokens(std::min(L, max_chunk))) return false;
+            for (int off = 0; off < L; off += max_chunk) {
+                const int cur_chunk = std::min(max_chunk, L - off);
+                const bool is_last  = (off + cur_chunk >= L);
+                LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_prefill_toks_, tokens.data() + off,
+                                                 static_cast<size_t>(cur_chunk) * sizeof(int32_t),
+                                                 cudaMemcpyHostToDevice, stream_));
+                if (!run_prefill_plan(compiled, cur_chunk, n_past + off, /*run_argmax=*/is_last)) return false;
+            }
         }
 
         LLMOO_CUDA_CHECK(cudaMemcpyAsync(h_tok_pinned_, d_dec_out_tok_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
@@ -2449,11 +2545,99 @@ private:
             if (!cuda_alloc_or_managed(&d_gemv_splitk_, gemv_sk_need * sizeof(float))) return false;
             d_gemv_splitk_elems_ = gemv_sk_need;
         }
-        // Reusable Prefill FP16 activation cache buffer
+        // Reusable Prefill FP16 activation cache buffer + pre-warm scratch buffers & cuBLASLt module cache
         if (policy_.has_fp16_tc && q8_need > d_act_f16_elems_) {
             if (d_act_f16_) cudaFree(d_act_f16_);
             if (!cuda_alloc_or_managed(&d_act_f16_, q8_need * sizeof(half))) return false;
             d_act_f16_elems_ = q8_need;
+        }
+        if (L > 1 && policy_.has_fp16_tc) {
+            const size_t pre_w = std::min(policy_.prefill_tile_f16_elems(), static_cast<size_t>(16ULL << 20));
+            if (pre_w > d_fp16_buf_elems_) {
+                if (d_fp16_buf_) cudaFree(d_fp16_buf_);
+                if (!cuda_alloc_or_managed(&d_fp16_buf_, pre_w * sizeof(half))) return false;
+                d_fp16_buf_elems_ = pre_w;
+            }
+            const size_t pre_tmp = std::min(static_cast<size_t>(L) * static_cast<size_t>(max_dim) * 2u, static_cast<size_t>(16ULL << 20));
+            if (pre_tmp > d_prefill_tmp_elems_) {
+                if (d_prefill_tmp_) cudaFree(d_prefill_tmp_);
+                if (!cuda_alloc_or_managed(&d_prefill_tmp_, pre_tmp * sizeof(float))) return false;
+                d_prefill_tmp_elems_ = pre_tmp;
+            }
+            const int nh    = std::max(1, cfg_.get_int("n_head", 1));
+            const int nhkv  = std::max(1, cfg_.get_int("n_head_kv", nh));
+            const int cfg_hd = cfg_.get_int("head_dim", 0);
+            const int hd    = (cfg_hd > 0) ? cfg_hd : std::max(64, cfg_.get_int("n_embd", 64) / nh);
+            const int n_ctx = std::max(L, cfg_.get_int("n_ctx", L));
+            const int bq_m  = std::min(L, 256);
+            const int kv_pm = pad_up(std::min(n_ctx, 2048), 8);
+            const size_t att_f16_need = 2u * static_cast<size_t>(nhkv) * kv_pm * hd +
+                                        static_cast<size_t>(bq_m) * nh * hd +
+                                        static_cast<size_t>(bq_m) * nh * kv_pm;
+            if (att_f16_need > d_attn_f16_elems_ && att_f16_need <= (64ULL << 20)) {
+                if (d_attn_f16_) cudaFree(d_attn_f16_);
+                if (!cuda_alloc_or_managed(&d_attn_f16_, att_f16_need * sizeof(half))) return false;
+                d_attn_f16_elems_ = att_f16_need;
+            }
+            const size_t att_f32_need = static_cast<size_t>(bq_m) * nh * kv_pm +
+                                        ((nhkv > 1) ? (static_cast<size_t>(bq_m) * nh * hd) : 0u);
+            if (att_f32_need > d_attn_tmp_elems_ && att_f32_need <= (32ULL << 20)) {
+                if (d_attn_tmp_) cudaFree(d_attn_tmp_);
+                if (!cuda_alloc_or_managed(&d_attn_tmp_, att_f32_need * sizeof(float))) return false;
+                d_attn_tmp_elems_ = att_f32_need;
+            }
+            if (!cublas_warmed_ && d_fp16_buf_ && d_act_f16_ && d_prefill_tmp_ &&
+                d_fp16_buf_elems_ >= 64u * 64u && d_act_f16_elems_ >= 64u * 64u && d_prefill_tmp_elems_ >= 64u * 64u) {
+                const int w_emb = std::max(64, std::min(cfg_.get_int("n_embd", 256), 2048));
+                const int w_ff  = std::max(64, std::min(cfg_.get_int("n_ff", 256), 8192));
+                const int w_qkv = std::max(64, std::min(w_emb + 2 * nhkv * hd, 4096));
+                const int w_n   = std::min(L, 32);
+                const size_t clr_f16 = std::min(d_act_f16_elems_, static_cast<size_t>(std::max(64 * 64, w_n * w_ff)));
+                const size_t clr_tmp = std::min(d_prefill_tmp_elems_, static_cast<size_t>(std::max(64 * 64, w_n * std::max(w_qkv, w_ff))));
+                cudaMemsetAsync(d_fp16_buf_, 0, std::min(d_fp16_buf_elems_, static_cast<size_t>(64u * 64u)) * sizeof(half), stream_);
+                cudaMemsetAsync(d_act_f16_, 0, clr_f16 * sizeof(half), stream_);
+                cudaMemsetAsync(d_prefill_tmp_, 0, clr_tmp * sizeof(float), stream_);
+                const float one_f = 1.0f, zero_f = 0.0f;
+                cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 64, &one_f,
+                             d_fp16_buf_, CUDA_R_16F, 64, d_act_f16_, CUDA_R_16F, 64, &zero_f,
+                             d_prefill_tmp_, CUDA_R_32F, 64, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 64, &one_f,
+                             d_fp16_buf_, CUDA_R_16F, 64, d_act_f16_, CUDA_R_16F, 64, &one_f,
+                             d_prefill_tmp_, CUDA_R_32F, 64, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 64, &one_f,
+                             d_fp16_buf_, CUDA_R_16F, 64, d_act_f16_, CUDA_R_16F, 64, &zero_f,
+                             reinterpret_cast<half*>(d_prefill_tmp_), CUDA_R_16F, 64, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                cublasGemmStridedBatchedEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 64, &one_f,
+                                           d_fp16_buf_, CUDA_R_16F, 64, 4096, d_act_f16_, CUDA_R_16F, 64, 4096, &zero_f,
+                                           d_prefill_tmp_, CUDA_R_32F, 64, 4096, 1, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                cublasGemmStridedBatchedEx(cublas_, CUBLAS_OP_N, CUBLAS_OP_N, 64, 64, 64, &one_f,
+                                           d_fp16_buf_, CUDA_R_16F, 64, 4096, d_act_f16_, CUDA_R_16F, 64, 4096, &zero_f,
+                                           d_prefill_tmp_, CUDA_R_32F, 64, 4096, 1, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                // Pre-load model-dimension cuBLASLt cubins (QKV, GateUp F16-out, tall-K Split-K Down beta=1) once outside timed/profiled runs
+                if (static_cast<size_t>(w_qkv) * w_emb <= d_fp16_buf_elems_ &&
+                    static_cast<size_t>(w_n) * w_emb <= d_act_f16_elems_ &&
+                    static_cast<size_t>(w_n) * w_qkv <= d_prefill_tmp_elems_) {
+                    cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, w_qkv, w_n, w_emb, &one_f,
+                                 d_fp16_buf_, CUDA_R_16F, w_emb, d_act_f16_, CUDA_R_16F, w_emb, &zero_f,
+                                 d_prefill_tmp_, CUDA_R_32F, w_qkv, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                }
+                if (static_cast<size_t>(w_emb) * w_ff <= d_fp16_buf_elems_ &&
+                    static_cast<size_t>(w_n) * w_ff <= d_act_f16_elems_ &&
+                    static_cast<size_t>(w_n) * w_emb <= d_prefill_tmp_elems_) {
+                    cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, w_emb, w_n, w_ff, &one_f,
+                                 d_fp16_buf_, CUDA_R_16F, w_ff, d_act_f16_, CUDA_R_16F, w_ff, &one_f,
+                                 d_prefill_tmp_, CUDA_R_32F, w_emb, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                }
+                if (static_cast<size_t>(2 * w_ff) * w_emb <= d_fp16_buf_elems_ &&
+                    static_cast<size_t>(w_n) * w_emb <= d_act_f16_elems_ &&
+                    static_cast<size_t>(w_n) * w_ff <= d_prefill_tmp_elems_) {
+                    cublasGemmEx(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, 2 * w_ff, w_n, w_emb, &one_f,
+                                 d_fp16_buf_, CUDA_R_16F, w_emb, d_act_f16_, CUDA_R_16F, w_emb, &zero_f,
+                                 reinterpret_cast<half*>(d_prefill_tmp_), CUDA_R_16F, 2 * w_ff, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                }
+                cudaStreamSynchronize(stream_);
+                cublas_warmed_ = true;
+            }
         }
         slot_alloc_L_          = L;
         slot_alloc_ir_ops_     = compiled.ir.ops.size();
@@ -2806,20 +2990,41 @@ private:
                         const int rope_dim = static_cast<int>(std::lround(static_cast<float>(cur_hd) * n_qr.attr.rope_rotary));
                         const int rlen_k = (n_kc.op == OpType::CACHE_RING) ? ((n_kc.attr.ring_len > 0) ? n_kc.attr.ring_len : dck.spec.length) : 0;
                         const int rlen_v = (n_vc.op == OpType::CACHE_RING) ? ((s_vc.ring_len > 0) ? s_vc.ring_len : dcv.spec.length) : 0;
-                        const int grid_h = cur_nhq + cur_nhk + cur_nhk;
-                        const int blk_t  = (cur_hd <= 64) ? 64 : 128;
-                        cuda_kernels::fused_qk_norm_rope_kv_cache_decode_kernel<<<grid_h, blk_t, 0, stream_>>>(
-                            slot_bufs_.at(qnorm_nd ? qnorm_nd->in0 : n_qr.in0),
-                            slot_bufs_.at(n_qr.out),
-                            slot_bufs_.at(knorm_nd ? knorm_nd->in0 : n_kr.in0),
-                            k_layer_ptr,
-                            slot_bufs_.at(n_vc.in0),
-                            v_layer_ptr,
-                            wqn, wkn,
-                            eps_q, qnorm_nd ? qnorm_nd->attr.add_one_weight : false,
-                            eps_k, knorm_nd ? knorm_nd->attr.add_one_weight : false,
-                            cur_nhq, cur_nhk, cur_hd, d_dec_pos_, rbase_q, rf_ptr, rope_dim,
-                            rlen_k, rlen_v, n_qr.attr.rope_interleaved);
+                        const std::string& q_in_slot = qnorm_nd ? qnorm_nd->in0 : n_qr.in0;
+                        const std::string& k_in_slot = knorm_nd ? knorm_nd->in0 : n_kr.in0;
+                        float* pq_in  = slot_bufs_.at(q_in_slot);
+                        float* pq_out = slot_bufs_.at(n_qr.out);
+                        float* pk_in  = slot_bufs_.at(k_in_slot);
+                        float* pv_in  = slot_bufs_.at(n_vc.in0);
+                        const int blk_t = (cur_hd <= 64) ? 64 : 128;
+                        const bool q_out_aliases_kv = (pq_out == pk_in || pq_out == pv_in);
+                        if (!q_out_aliases_kv) {
+                            const int grid_h = cur_nhq + cur_nhk + cur_nhk;
+                            cuda_kernels::fused_qk_norm_rope_kv_cache_decode_kernel<<<grid_h, blk_t, 0, stream_>>>(
+                                pq_in, pq_out, pk_in, k_layer_ptr, pv_in, v_layer_ptr,
+                                wqn, wkn,
+                                eps_q, qnorm_nd ? qnorm_nd->attr.add_one_weight : false,
+                                eps_k, knorm_nd ? knorm_nd->attr.add_one_weight : false,
+                                cur_nhq, cur_nhk, cur_hd, d_dec_pos_, rbase_q, rf_ptr, rope_dim,
+                                rlen_k, rlen_v, n_qr.attr.rope_interleaved, 0);
+                        } else {
+                            // Physical buffer aliasing (e.g. IR liveness reused k_in/v_in buffer for q_out):
+                            // run K+V cache write first, then Q norm+RoPE write so zero cross-block race occurs.
+                            cuda_kernels::fused_qk_norm_rope_kv_cache_decode_kernel<<<cur_nhk + cur_nhk, blk_t, 0, stream_>>>(
+                                pq_in, pq_out, pk_in, k_layer_ptr, pv_in, v_layer_ptr,
+                                wqn, wkn,
+                                eps_q, qnorm_nd ? qnorm_nd->attr.add_one_weight : false,
+                                eps_k, knorm_nd ? knorm_nd->attr.add_one_weight : false,
+                                cur_nhq, cur_nhk, cur_hd, d_dec_pos_, rbase_q, rf_ptr, rope_dim,
+                                rlen_k, rlen_v, n_qr.attr.rope_interleaved, cur_nhq);
+                            cuda_kernels::fused_qk_norm_rope_kv_cache_decode_kernel<<<cur_nhq, blk_t, 0, stream_>>>(
+                                pq_in, pq_out, pk_in, k_layer_ptr, pv_in, v_layer_ptr,
+                                wqn, wkn,
+                                eps_q, qnorm_nd ? qnorm_nd->attr.add_one_weight : false,
+                                eps_k, knorm_nd ? knorm_nd->attr.add_one_weight : false,
+                                cur_nhq, cur_nhk, cur_hd, d_dec_pos_, rbase_q, rf_ptr, rope_dim,
+                                rlen_k, rlen_v, n_qr.attr.rope_interleaved, 0);
+                        }
                         slot_cache_map_[n_kc.out] = {n_kc.weight, layer_k};
                         slot_cache_map_[n_vc.out] = {n_vc.weight, layer_v};
                         if (q8_ready_slot == n_qr.out) q8_ready_slot.clear();
@@ -3678,14 +3883,143 @@ private:
         return true;
     }
 
+    int min_ring_cache_len(const CompiledIR& compiled) const {
+        int min_len = 0;
+        for (const auto& spec : compiled.caches) {
+            if (spec.mode == CacheMode::Ring && spec.length > 0) {
+                if (min_len == 0 || spec.length < min_len) min_len = spec.length;
+            }
+        }
+        return min_len;
+    }
+
+    bool save_ring_backup_if_needed(const std::string& cache_name,
+                                    int                layer,
+                                    const half*        layer_ptr,
+                                    int                ring_len,
+                                    int                feature_dim,
+                                    int                cur_L,
+                                    int                cur_n_past) {
+        if (cur_L <= 1 || ring_len <= 0 || cur_n_past <= 0 || (cur_n_past + cur_L) <= ring_len) {
+            return true;
+        }
+        int slot = 0;
+        if (!ring_backups_[0].cache_name.empty() && ring_backups_[0].cache_name != cache_name) {
+            slot = 1;
+        }
+        auto& bk = ring_backups_[slot];
+        const size_t elems = static_cast<size_t>(ring_len) * static_cast<size_t>(feature_dim);
+        if (elems > bk.cap_elems) {
+            if (bk.d_buf) cudaFree(bk.d_buf);
+            if (!cuda_alloc_or_managed(&bk.d_buf, elems * sizeof(half))) return false;
+            bk.cap_elems = elems;
+        }
+        LLMOO_CUDA_CHECK(cudaMemcpyAsync(bk.d_buf, layer_ptr, elems * sizeof(half), cudaMemcpyDeviceToDevice, stream_));
+        bk.cache_name = cache_name;
+        bk.layer      = layer;
+        bk.split_pos  = cur_n_past;
+        bk.ring_len   = ring_len;
+        return true;
+    }
+
+    const half* find_ring_backup(const std::string& cache_name, int layer, int n_past) const {
+        for (int s = 0; s < 2; ++s) {
+            const auto& bk = ring_backups_[s];
+            if (bk.d_buf && bk.cache_name == cache_name && bk.layer == layer && bk.split_pos == n_past) {
+                return bk.d_buf;
+            }
+        }
+        return nullptr;
+    }
+
+    void record_step_telemetry(const CompiledIR&          ir,
+                               int                        op_offset,
+                               int                        L,
+                               double                     total_ms,
+                               const std::vector<double>* per_step_us) {
+        const size_t n_steps = ir.exec_plan.size();
+        if (n_steps == 0) return;
+
+        // When per-step CUDA events were not recorded (e.g. CUDA Graph Decode L==1),
+        // distribute total GPU time proportionally by per-step weight bytes / op work.
+        std::vector<double> est_weights;
+        double sum_w = 0.0;
+        const bool use_measured = (per_step_us != nullptr && per_step_us->size() == n_steps);
+        if (!use_measured) {
+            est_weights.resize(n_steps, 3.0);
+            for (size_t si = 0; si < n_steps; ++si) {
+                const auto& st = ir.exec_plan[si];
+                double w_cost = 3.0;
+                for (int oi = st.op_begin; oi < st.op_end; ++oi) {
+                    const auto& op = ir.ir.ops[static_cast<size_t>(oi)];
+                    if (op.op == OpType::GQA_ATTENTION) {
+                        w_cost += 12.0 * static_cast<double>(std::max(1, L));
+                    } else if (!op.weight.empty()) {
+                        if (const DeviceWeight* dw = find_weight(op.weight)) {
+                            const DType dt = cuda_detail::ggml_tensor_type_to_dtype(dw->type);
+                            const size_t wb = (dw->raw_bytes > 0) ? dw->raw_bytes : dtype_nbytes(dt, dw->numel);
+                            // Bytes / ~250 GB/s in microseconds
+                            w_cost += static_cast<double>(wb) / 250000.0;
+                        }
+                    }
+                }
+                est_weights[si] = w_cost;
+                sum_w += w_cost;
+            }
+        }
+        const double total_us = total_ms * 1000.0;
+
+        for (size_t si = 0; si < n_steps; ++si) {
+            const auto& st  = ir.exec_plan[si];
+            const auto& op0 = ir.ir.ops[static_cast<size_t>(st.op_begin)];
+            const DeviceWeight* primary_w = nullptr;
+            std::string primary_wname = op0.weight;
+            for (int oi = st.op_begin; oi < st.op_end; ++oi) {
+                const auto& op = ir.ir.ops[static_cast<size_t>(oi)];
+                if (!op.weight.empty()) {
+                    if (const DeviceWeight* dw = find_weight(op.weight)) {
+                        primary_w     = dw;
+                        primary_wname = op.weight;
+                        break;
+                    }
+                }
+            }
+
+            OpTelemetryEntry te;
+            te.step_idx      = static_cast<int>(si);
+            te.op_begin      = op_offset + st.op_begin;
+            te.op_end        = op_offset + st.op_end;
+            te.step_kind     = (st.kind == FusedStepKind::SingleOp)
+                                   ? op_type_name(op0.op)
+                                   : cuda_fused_step_kind_name(st.kind);
+            te.weight_name   = primary_wname;
+            te.planned_dtype = st.weight_dtype;
+            if (primary_w) {
+                te.executed_dtype = cuda_detail::ggml_tensor_type_to_dtype(primary_w->type);
+                te.bytes_read     = (primary_w->raw_bytes > 0)
+                                        ? primary_w->raw_bytes
+                                        : dtype_nbytes(te.executed_dtype, primary_w->numel);
+                te.used_fast_path = (te.planned_dtype == DType::UNKNOWN || te.executed_dtype == te.planned_dtype);
+            } else {
+                te.executed_dtype = st.weight_dtype;
+                te.used_fast_path = true;
+            }
+            te.latency_us = use_measured
+                                ? (*per_step_us)[si]
+                                : (sum_w > 0.0 ? (total_us * est_weights[si] / sum_w) : (total_us / static_cast<double>(n_steps)));
+            step_telemetry_.push_back(std::move(te));
+        }
+    }
+
     // ------------------------------------------------------------------------
     // Prefill 执行流（L > 1：L2-Resident TensorCore + DP4A/MMQ + 自动末 token 切片）
     // ------------------------------------------------------------------------
-    bool run_prefill_plan(const CompiledIR& compiled,
-                          int               L,
-                          int               n_past,
-                          bool              run_argmax,
-                          bool              keep_all_logits = false) {
+    bool run_prefill_plan(const CompiledIR&    compiled,
+                          int                  L,
+                          int                  n_past,
+                          bool                 run_argmax,
+                          bool                 keep_all_logits = false,
+                          std::vector<double>* out_step_us     = nullptr) {
         const auto& ops        = compiled.ir.ops;
         const int   slice_op   = keep_all_logits ? -1 : compiled.prefill_last_token_slice_op;
         int         cur_L      = L;
@@ -3697,6 +4031,8 @@ private:
         prefill_mmq_slot_.clear();
         prefill_mmq_L_ = 0;
         prefill_mmq_has_s_ = false;
+        ring_backups_[0].cache_name.clear();
+        ring_backups_[1].cache_name.clear();
 
         const bool do_prof = (std::getenv("LLMOO_CUDA_PROFILE") != nullptr && L >= 64);
         double prof_ms[8] = {}; // 0:GEMM 1:ATTN 2:NORM_RES 3:ROPE_KV 4:SWIGLU 5:OTHER
@@ -3738,7 +4074,46 @@ private:
         };
 
         const int n_plan = static_cast<int>(compiled.exec_plan.size());
+        const bool do_step_ev = (out_step_us != nullptr && n_plan > 0);
+        struct EventPoolGuard {
+            std::vector<cudaEvent_t> evs;
+            cudaEvent_t* p_ev0 = nullptr;
+            cudaEvent_t* p_ev1 = nullptr;
+            ~EventPoolGuard() {
+                for (auto e : evs) if (e) cudaEventDestroy(e);
+                if (p_ev0 && *p_ev0) { cudaEventDestroy(*p_ev0); *p_ev0 = nullptr; }
+                if (p_ev1 && *p_ev1) { cudaEventDestroy(*p_ev1); *p_ev1 = nullptr; }
+            }
+        } ev_pool{{}, &ev0, &ev1};
+        auto& step_ev = ev_pool.evs;
+        std::vector<std::pair<int, int>> step_spans;
+        if (do_step_ev) {
+            step_ev.resize(static_cast<size_t>(n_plan) + 1u, nullptr);
+            for (auto& e : step_ev) cudaEventCreate(&e);
+            step_spans.reserve(static_cast<size_t>(n_plan));
+            cudaEventRecord(step_ev[0], stream_);
+        }
+        auto destroy_step_ev = [&]() {};
+        struct StepEventGuard {
+            bool active;
+            int  s_begin;
+            int& s_cur;
+            cudaStream_t stream;
+            std::vector<cudaEvent_t>& evs;
+            std::vector<std::pair<int, int>>& spans;
+            ~StepEventGuard() {
+                if (active) {
+                    const size_t idx = spans.size();
+                    if (idx + 1u < evs.size()) {
+                        cudaEventRecord(evs[idx + 1u], stream);
+                        spans.emplace_back(s_begin, s_cur);
+                    }
+                }
+            }
+        };
+
         for (int step_i = 0; step_i < n_plan; ++step_i) {
+            StepEventGuard step_guard{do_step_ev, step_i, step_i, stream_, step_ev, step_spans};
             const auto& step = compiled.exec_plan[static_cast<size_t>(step_i)];
             if (step.op_begin == slice_op && cur_L > 1) {
                 for (const auto& sname : compiled.slice_live_slots) {
@@ -3899,20 +4274,49 @@ private:
                         const int rope_dim = static_cast<int>(std::lround(static_cast<float>(cur_hd) * n_qr.attr.rope_rotary));
                         const int rlen_k = (n_kc.op == OpType::CACHE_RING) ? ((n_kc.attr.ring_len > 0) ? n_kc.attr.ring_len : dck.spec.length) : 0;
                         const int rlen_v = (n_vc.op == OpType::CACHE_RING) ? ((s_vc.ring_len > 0) ? s_vc.ring_len : dcv.spec.length) : 0;
-                        dim3 grid_qk(cur_L, cur_nhq + cur_nhk + cur_nhk);
+                        if (rlen_k > 0 && !save_ring_backup_if_needed(n_kc.weight, layer_k, k_layer_ptr, rlen_k, dck.spec.feature_dim, cur_L, cur_n_past)) {
+                            step_guard.active = false; destroy_step_ev(); return false;
+                        }
+                        if (rlen_v > 0 && !save_ring_backup_if_needed(n_vc.weight, layer_v, v_layer_ptr, rlen_v, dcv.spec.feature_dim, cur_L, cur_n_past)) {
+                            step_guard.active = false; destroy_step_ev(); return false;
+                        }
+                        const std::string& q_in_slot = qnorm_nd ? qnorm_nd->in0 : n_qr.in0;
+                        const std::string& k_in_slot = knorm_nd ? knorm_nd->in0 : n_kr.in0;
+                        float* pq_in  = slot_bufs_.at(q_in_slot);
+                        float* pq_out = slot_bufs_.at(n_qr.out);
+                        float* pk_in  = slot_bufs_.at(k_in_slot);
+                        float* pv_in  = slot_bufs_.at(n_vc.in0);
                         const int blk_t = (cur_hd <= 64) ? 64 : 128;
-                        cuda_kernels::fused_qk_norm_rope_kv_cache_prefill_kernel<<<grid_qk, blk_t, 0, stream_>>>(
-                            slot_bufs_.at(qnorm_nd ? qnorm_nd->in0 : n_qr.in0),
-                            slot_bufs_.at(n_qr.out),
-                            slot_bufs_.at(knorm_nd ? knorm_nd->in0 : n_kr.in0),
-                            k_layer_ptr,
-                            slot_bufs_.at(n_vc.in0),
-                            v_layer_ptr,
-                            wqn, wkn,
-                            eps_q, qnorm_nd ? qnorm_nd->attr.add_one_weight : false,
-                            eps_k, knorm_nd ? knorm_nd->attr.add_one_weight : false,
-                            cur_L, cur_nhq, cur_nhk, cur_hd, cur_n_past, rbase_q, rf_ptr, rope_dim,
-                            rlen_k, rlen_v, n_qr.attr.rope_interleaved);
+                        const bool q_out_aliases_kv = (pq_out == pk_in || pq_out == pv_in);
+                        if (!q_out_aliases_kv) {
+                            dim3 grid_qk(cur_L, cur_nhq + cur_nhk + cur_nhk);
+                            cuda_kernels::fused_qk_norm_rope_kv_cache_prefill_kernel<<<grid_qk, blk_t, 0, stream_>>>(
+                                pq_in, pq_out, pk_in, k_layer_ptr, pv_in, v_layer_ptr,
+                                wqn, wkn,
+                                eps_q, qnorm_nd ? qnorm_nd->attr.add_one_weight : false,
+                                eps_k, knorm_nd ? knorm_nd->attr.add_one_weight : false,
+                                cur_L, cur_nhq, cur_nhk, cur_hd, cur_n_past, rbase_q, rf_ptr, rope_dim,
+                                rlen_k, rlen_v, n_qr.attr.rope_interleaved, 0);
+                        } else {
+                            // Physical buffer aliasing (IR liveness reused k_in/v_in buffer for q_out):
+                            // run K+V cache write first, then Q norm+RoPE write so zero cross-block race occurs at any L!
+                            dim3 grid_kv(cur_L, cur_nhk + cur_nhk);
+                            cuda_kernels::fused_qk_norm_rope_kv_cache_prefill_kernel<<<grid_kv, blk_t, 0, stream_>>>(
+                                pq_in, pq_out, pk_in, k_layer_ptr, pv_in, v_layer_ptr,
+                                wqn, wkn,
+                                eps_q, qnorm_nd ? qnorm_nd->attr.add_one_weight : false,
+                                eps_k, knorm_nd ? knorm_nd->attr.add_one_weight : false,
+                                cur_L, cur_nhq, cur_nhk, cur_hd, cur_n_past, rbase_q, rf_ptr, rope_dim,
+                                rlen_k, rlen_v, n_qr.attr.rope_interleaved, cur_nhq);
+                            dim3 grid_q(cur_L, cur_nhq);
+                            cuda_kernels::fused_qk_norm_rope_kv_cache_prefill_kernel<<<grid_q, blk_t, 0, stream_>>>(
+                                pq_in, pq_out, pk_in, k_layer_ptr, pv_in, v_layer_ptr,
+                                wqn, wkn,
+                                eps_q, qnorm_nd ? qnorm_nd->attr.add_one_weight : false,
+                                eps_k, knorm_nd ? knorm_nd->attr.add_one_weight : false,
+                                cur_L, cur_nhq, cur_nhk, cur_hd, cur_n_past, rbase_q, rf_ptr, rope_dim,
+                                rlen_k, rlen_v, n_qr.attr.rope_interleaved, 0);
+                        }
                         slot_cache_map_[n_kc.out] = {n_kc.weight, layer_k};
                         slot_cache_map_[n_vc.out] = {n_vc.weight, layer_v};
                         if (prefill_q8_slot_ == n_qr.out)  prefill_q8_slot_.clear();
@@ -4279,6 +4683,9 @@ private:
                 const float* rf_ptr = (!nr.weight.empty() && find_weight(nr.weight)) ? find_weight(nr.weight)->d_f32 : nullptr;
                 const int rope_dim = static_cast<int>(std::lround(static_cast<float>(cur_hd) * nr.attr.rope_rotary));
                 const int ring_len = (nc.op == OpType::CACHE_RING) ? ((nc.attr.ring_len > 0) ? nc.attr.ring_len : dc.spec.length) : 0;
+                if (ring_len > 0 && !save_ring_backup_if_needed(nc.weight, layer, layer_ptr, ring_len, dc.spec.feature_dim, cur_L, cur_n_past)) {
+                    step_guard.active = false; destroy_step_ev(); return false;
+                }
                 const int total = cur_L * cur_nh * (cur_hd >> 1);
                 cuda_kernels::fused_rope_neox_cache_append_f16_kernel<<<(total + 255) / 256, 256, 0, stream_>>>(
                     slot_bufs_.at(nr.in0), layer_ptr, cur_L, cur_nh, cur_hd, cur_n_past, nullptr, rbase, rf_ptr, rope_dim, ring_len, nr.attr.rope_interleaved);
@@ -4320,7 +4727,9 @@ private:
                     }
                 }
                 prof_begin();
-                if (!run_single_op_prefill(node, sh, cur_L, cur_n_past, allow_q8_only, allow_f16_only)) return false;
+                if (!run_single_op_prefill(node, sh, cur_L, cur_n_past, allow_q8_only, allow_f16_only)) {
+                    step_guard.active = false; destroy_step_ev(); return false;
+                }
                 prof_end(bkt);
             }
         }
@@ -4339,12 +4748,29 @@ private:
                 d_arg_vals_, d_arg_idxs_, arg_grid, d_dec_out_tok_);
         }
 
+        if (do_step_ev) {
+            LLMOO_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            if (out_step_us->size() < static_cast<size_t>(n_plan)) {
+                out_step_us->assign(static_cast<size_t>(n_plan), 0.0);
+            }
+            for (size_t k = 0; k < step_spans.size(); ++k) {
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, step_ev[k], step_ev[k + 1u]);
+                const int s0  = step_spans[k].first;
+                const int s1  = step_spans[k].second;
+                const int cnt = std::max(1, s1 - s0 + 1);
+                const double each_us = (static_cast<double>(ms) * 1000.0) / static_cast<double>(cnt);
+                for (int s = s0; s <= s1 && s < n_plan; ++s) {
+                    (*out_step_us)[static_cast<size_t>(s)] += each_us;
+                }
+            }
+        }
+
         if (do_prof) {
             std::fprintf(stderr, "[CUDA_PROF L=%d] GEMM=%.2fms ATTN=%.2fms NORM/RES=%.2fms ROPE/KV=%.2fms SWIGLU=%.2fms OTHER=%.2fms\n",
                          L, prof_ms[0], prof_ms[1], prof_ms[2], prof_ms[3], prof_ms[4], prof_ms[5]);
-            cudaEventDestroy(ev0);
-            cudaEventDestroy(ev1);
         }
+        destroy_step_ev();
         return true;
     }
 
@@ -4613,6 +5039,7 @@ private:
                 const int layer = std::max(0, node.layer_idx);
                 const int ring_len = (sh.ring_len > 0) ? sh.ring_len : dc.spec.length;
                 half* layer_ptr = dc.d_f16 + static_cast<size_t>(layer) * static_cast<size_t>(dc.spec.length) * static_cast<size_t>(dc.spec.feature_dim);
+                if (!save_ring_backup_if_needed(node.weight, layer, layer_ptr, ring_len, dc.spec.feature_dim, L, n_past)) return false;
                 const int total = L * dc.spec.feature_dim;
                 cuda_kernels::cache_ring_f16_kernel<<<(total + 255) / 256, 256, 0, stream_>>>(
                     slot_bufs_.at(node.in0), layer_ptr, L, dc.spec.feature_dim, n_past, nullptr, ring_len);
@@ -4630,6 +5057,9 @@ private:
                 const int ring_len = sh.ring_len;
                 // 当总序列长度不超过 ring_len 时滑窗不会回绕，等价于线性因果 Attention
                 const int eff_ring_len = (ring_len > 0 && (n_past + L) > ring_len) ? ring_len : 0;
+                const half* prev_k_ptr = (eff_ring_len > 0) ? find_ring_backup(kref.first, kref.second, n_past) : nullptr;
+                const half* prev_v_ptr = (eff_ring_len > 0) ? find_ring_backup(vref.first, vref.second, n_past) : nullptr;
+                const bool has_ring_prev = (prev_k_ptr != nullptr && prev_v_ptr != nullptr);
                 if (L == 1) {
                     if (cur_hd == 64) {
                         cuda_kernels::gqa_attention_decode_fast_f16_kernel<64><<<sh.n_head, 256, 0, stream_>>>(
@@ -4649,7 +5079,7 @@ private:
                             sh.n_head, sh.n_head_kv, cur_hd, n_past, nullptr, sh.scale, eff_ring_len);
                     }
                 } else if (policy_.has_fp16_tc && (cur_hd & 7) == 0 &&
-                           ((L >= 32 && cur_hd > 128) || (L >= 128))) {
+                           ((L >= 32 && cur_hd > 128) || (L >= 128) || (eff_ring_len > 0 && has_ring_prev))) {
                     // Universal FP16 TensorCore StridedBatched Attention (major >= 7, all head_dim % 8 == 0):
                     // Keeps KV in native FP16, pads N to multiple of 8 for peak HMMA TensorCore, FP32 softmax + FP32 accum!
                     const int gqa_ratio = sh.n_head / sh.n_head_kv;
@@ -4704,7 +5134,8 @@ private:
                             const int u_pad = (eff_ring_len > 0) ? cur_kv_pad : full_kv_pad;
                             const size_t tot_h2 = static_cast<size_t>(sh.n_head_kv) * static_cast<size_t>(u_pad) * static_cast<size_t>(cur_hd >> 1);
                             cuda_kernels::unpack_kv_f16_to_f16_batched_kernel<<<(tot_h2 + 255u) / 256u, 256, 0, stream_>>>(
-                                k_ptr, v_ptr, d_k_f16, d_v_f16, sh.n_head_kv, u_len, u_pad, cur_hd, u_t0, eff_ring_len);
+                                k_ptr, v_ptr, d_k_f16, d_v_f16, sh.n_head_kv, u_len, u_pad, cur_hd, u_t0, eff_ring_len,
+                                prev_k_ptr, prev_v_ptr, n_past);
                             kv_unpacked_once = true;
                         }
                         const int kv_stride_n = (eff_ring_len > 0) ? cur_kv_pad : full_kv_pad;
@@ -4773,7 +5204,7 @@ private:
                     cuda_kernels::gqa_attention_prefill_flash_f16_kernel<<<grid, 128, smem_bytes, stream_>>>(
                         slot_bufs_.at(node.in0), k_ptr, v_ptr, slot_bufs_.at(node.out),
                         L, sh.n_head, sh.n_head_kv, cur_hd, n_past, sh.scale);
-                } else if (L >= 32 && cur_hd > 128) {
+                } else if ((L >= 32 && cur_hd > 128) || (eff_ring_len > 0 && has_ring_prev)) {
                     // 通用分块 cuBLAS StridedBatched SGEMM + Causal/Ring Softmax：
                     // 支持任意 head_dim、任意 gqa_ratio、任意 ring_len，且将 gqa_ratio 合并进 M 维零重复读 K/V。
                     const int gqa_ratio = sh.n_head / sh.n_head_kv;
@@ -4816,7 +5247,8 @@ private:
                             const int u_len = (eff_ring_len > 0) ? cur_kv_len : full_kv;
                             const size_t tot_kv = static_cast<size_t>(sh.n_head_kv) * static_cast<size_t>(u_len) * static_cast<size_t>(cur_hd);
                             cuda_kernels::unpack_kv_f16_to_f32_batched_kernel<<<(tot_kv + 255) / 256, 256, 0, stream_>>>(
-                                k_ptr, v_ptr, d_k_f32, d_v_f32, sh.n_head_kv, u_len, cur_hd, u_t0, eff_ring_len);
+                                k_ptr, v_ptr, d_k_f32, d_v_f32, sh.n_head_kv, u_len, cur_hd, u_t0, eff_ring_len,
+                                prev_k_ptr, prev_v_ptr, n_past);
                             kv_unpacked_once = true;
                         }
                         const int kv_stride_n = (eff_ring_len > 0) ? cur_kv_len : full_kv;
@@ -5131,6 +5563,11 @@ private:
         if (d_attn_f16_)    { cudaFree(d_attn_f16_);    d_attn_f16_    = nullptr; d_attn_f16_elems_ = 0; }
         if (d_splitk_buf_)  { cudaFree(d_splitk_buf_);  d_splitk_buf_  = nullptr; d_splitk_elems_ = 0; }
         if (d_gemv_splitk_) { cudaFree(d_gemv_splitk_); d_gemv_splitk_ = nullptr; d_gemv_splitk_elems_ = 0; }
+        for (int s = 0; s < 2; ++s) {
+            if (ring_backups_[s].d_buf) { cudaFree(ring_backups_[s].d_buf); ring_backups_[s].d_buf = nullptr; }
+            ring_backups_[s].cap_elems = 0;
+            ring_backups_[s].cache_name.clear();
+        }
         prefill_q8_slot_.clear();
         prefill_f16_slot_.clear();
         prefill_mmq_slot_.clear();
@@ -5213,6 +5650,15 @@ private:
     size_t   d_splitk_elems_         = 0;
     float*   d_gemv_splitk_          = nullptr;
     size_t   d_gemv_splitk_elems_    = 0;
+    struct RingBackup {
+        half*       d_buf      = nullptr;
+        size_t      cap_elems  = 0;
+        std::string cache_name;
+        int         layer      = -1;
+        int         split_pos  = 0;
+        int         ring_len   = 0;
+    };
+    RingBackup ring_backups_[2];
     int32_t* d_prefill_toks_         = nullptr;
     int      d_prefill_toks_cap_     = 0;
 
@@ -5239,6 +5685,7 @@ private:
     int         prefill_mmq_L_       = 0;
     bool        prefill_mmq_has_s_   = false;
     bool        decode_fuse_lmhead_argmax_ = true;
+    bool        cublas_warmed_       = false;
     int32_t*    d_history_           = nullptr;
     int         d_history_cap_       = 0;
     float*      d_verify_logits_     = nullptr;
