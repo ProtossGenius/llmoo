@@ -2112,3 +2112,252 @@ TEST(MlxAllModelsTest, FusedPrefillSplitKGqaAndRuntimeHooks) {
     std::filesystem::remove(path);
 #endif
 }
+
+TEST(MlxAllModelsTest, FastPrefill8SgNaxInt8EmitSplitKvDecodeAndMultiStepBatch) {
+#ifndef LLMOO_BACKEND_MLX
+    GTEST_SKIP() << "Only runs when built with LLMOO_BACKEND=MLX";
+#else
+    // ------------------------------------------------------------------------
+    // Part A: Qwen2.5-like Q8_0 (D=256, FF=4864, H=4, HKV=2, HD=64)
+    //   Exercises:
+    //   - IR-lookahead fused ResRmsNorm+Q8 (llmoo_res_rmsnorm_q8_batch)
+    //   - 8-SG BM=128 parallel double-buffered INT8 NAX Gate+Up + fused Q8 emit (no Xsum)
+    //   - Direct tensor_inline NAX Flash-GQA HD=64 (kStatic=true @ M=128, kStatic=false @ M=135)
+    //   - Software-pipelined unroll-2 INT8 QKV & Linear (Split-K=4 on K=4864)
+    //   - 16-lane 2-tok/SG HD=64 Decode GQA + multi-step single-encoder decode (20 steps > kChunk=8)
+    // ------------------------------------------------------------------------
+    {
+        const int D = 256, FF = 4864, NL = 2, NH = 4, NKV = 2, HD = 64, V = 128;
+        const int QDIM = NH * HD, KVDIM = NKV * HD;
+        std::mt19937 rng(202601);
+
+        llmoo::ModelConfig cfg;
+        cfg.arch = "qwen2";
+        cfg.set("n_embd", D); cfg.set("n_ff", FF); cfg.set("n_layer", NL);
+        cfg.set("n_head", NH); cfg.set("n_head_kv", NKV); cfg.set("head_dim", HD);
+        cfg.set("n_vocab", V); cfg.set("rms_eps", 1e-6f); cfg.set("rope_base", 1000000.0f);
+
+        std::vector<GgufRawTensorSpec> tensors;
+        auto add_q80 = [&](const std::string& nm, int64_t in_f, int64_t out_f) {
+            tensors.push_back({nm, {in_f, out_f}, 8,
+                               quantize_q8_0(make_random_vec(static_cast<size_t>(in_f * out_f), rng, 0.03f))});
+        };
+        auto add_f1d = [&](const std::string& nm, int64_t len, bool norm_w) {
+            auto w = make_random_vec(static_cast<size_t>(len), rng, norm_w ? 0.15f : 0.03f);
+            if (norm_w) for (float& x : w) x += 1.0f;
+            tensors.push_back({nm, {len}, 0, encode_f32(w)});
+        };
+
+        add_q80("token_embd.weight", D, V);
+        add_f1d("output_norm.weight", D, true);
+        add_q80("output.weight", D, V);
+        for (int l = 0; l < NL; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            add_f1d(p + "attn_norm.weight", D, true);
+            add_q80(p + "attn_q.weight", D, QDIM);
+            add_f1d(p + "attn_q.bias", QDIM, false);
+            add_q80(p + "attn_k.weight", D, KVDIM);
+            add_f1d(p + "attn_k.bias", KVDIM, false);
+            add_q80(p + "attn_v.weight", D, KVDIM);
+            add_f1d(p + "attn_v.bias", KVDIM, false);
+            add_q80(p + "attn_output.weight", QDIM, D);
+            add_f1d(p + "ffn_norm.weight", D, true);
+            add_q80(p + "ffn_gate.weight", D, FF);
+            add_q80(p + "ffn_up.weight", D, FF);
+            add_q80(p + "ffn_down.weight", FF, D);
+        }
+
+        const std::string path = "/tmp/llmoo_mlx_test_q8_8sg_multistep.gguf";
+        ASSERT_TRUE(write_custom_gguf(path, cfg, tensors));
+
+        llmoo::Model mlx_m;
+        llmoo::Model cpu_m(llmoo::create_cpu_backend());
+        ASSERT_TRUE(mlx_m.init(path.c_str(), 256)) << mlx_m.last_error();
+        ASSERT_TRUE(cpu_m.init(path.c_str(), 256)) << cpu_m.last_error();
+
+        // Both aligned M=128 (kStatic=true) and unaligned M=135 (kStatic=false + BM=128 emit_q8 tail)
+        for (int M : {128, 135}) {
+            std::vector<int32_t> prompt(static_cast<size_t>(M));
+            for (int i = 0; i < M; ++i) prompt[static_cast<size_t>(i)] = (i * 17 + 3) % V;
+
+            std::vector<float> mlx_p1, mlx_p2, cpu_p;
+            mlx_m.reset_caches();
+            cpu_m.reset_caches();
+            ASSERT_TRUE(mlx_m.forward_tokens(prompt, 0, mlx_p1));
+            ASSERT_TRUE(cpu_m.forward_tokens(prompt, 0, cpu_p));
+            float diff = 0.0f;
+            for (size_t i = 0; i < mlx_p1.size(); ++i) {
+                ASSERT_TRUE(std::isfinite(mlx_p1[i]));
+                diff = std::max(diff, std::fabs(mlx_p1[i] - cpu_p[i]));
+            }
+            EXPECT_LE(diff, 0.12f) << "Q8_0 8sg+emit M=" << M << " prefill diff=" << diff;
+            const int32_t first_tok = static_cast<int32_t>(argmax_vec(cpu_p));
+            EXPECT_EQ(argmax_vec(mlx_p1), first_tok);
+
+            // Multi-step single-encoder decode (20 steps -> crosses multiple kChunk=8 batches)
+            std::vector<int32_t> batch_gen1, batch_gen2, fwd_gen, cpu_gen;
+            ASSERT_TRUE(mlx_m.decode_greedy_steps(first_tok, M, 20, false, batch_gen1));
+            ASSERT_TRUE(cpu_m.decode_greedy_steps(first_tok, M, 20, false, cpu_gen));
+
+            // Compare against single-step forward_tokens and check exact determinism
+            mlx_m.reset_caches();
+            ASSERT_TRUE(mlx_m.forward_tokens(prompt, 0, mlx_p2));
+            float det_p = 0.0f;
+            for (size_t i = 0; i < mlx_p1.size(); ++i) det_p = std::max(det_p, std::fabs(mlx_p1[i] - mlx_p2[i]));
+            EXPECT_EQ(det_p, 0.0f) << "Q8_0 8sg+emit M=" << M << " prefill nondeterministic!";
+
+            int32_t cur = first_tok;
+            for (int s = 0; s < 20; ++s) {
+                std::vector<float> dl;
+                ASSERT_TRUE(mlx_m.forward_tokens({cur}, M + s, dl));
+                cur = static_cast<int32_t>(argmax_vec(dl));
+                fwd_gen.push_back(cur);
+            }
+
+            mlx_m.reset_caches();
+            ASSERT_TRUE(mlx_m.forward_tokens(prompt, 0, mlx_p2));
+            ASSERT_TRUE(mlx_m.decode_greedy_steps(first_tok, M, 20, false, batch_gen2));
+
+            EXPECT_EQ(batch_gen1, batch_gen2) << "Q8_0 multi-step decode nondeterministic!";
+            EXPECT_EQ(batch_gen1, fwd_gen) << "Q8_0 multi-step decode diverged from single-step forward_tokens!";
+            EXPECT_EQ(batch_gen1, cpu_gen) << "Q8_0 multi-step decode diverged from CPU!";
+            std::printf("[Q8_8sgEmitMultiStep] M=%d prefill_diff=%.5f det=%.1f batch20=EXACT\n", M, diff, det_p);
+        }
+        std::filesystem::remove(path);
+    }
+
+    // ------------------------------------------------------------------------
+    // Part B: Gemma-3-like Mixed-Quant (D=256, FF=6912, H=4, HKV=1, HD=256, SWA ring=256)
+    //   Exercises:
+    //   - 8-SG BM=128 parallel double-buffered FP16 NAX Gate+Up (Q5_0 @ M=192, gn*gm128=432 >= 8*40)
+    //   - Direct tensor_inline NAX Flash-GQA HD=256 (ring=256 & global)
+    //   - Q4_K 8-lane uchar4 nr1, Q6_K 16-lane nr2, Q5_0 half4 GateUp/QKV32 Decode GEMVs
+    //   - Race-free Split-KV Flash-GQA HD=256 (kv_len >= 80) ACROSS sliding-window ring wrap (pos=246..265)!
+    //   - Multi-step single-encoder decode (20 steps > kChunk=8) + exact bitwise determinism
+    // ------------------------------------------------------------------------
+    {
+        const int D = 256, FF = 6912, NL = 2, NH = 4, NKV = 1, HD = 256, V = 128;
+        const int QDIM = NH * HD, KVDIM = NKV * HD;
+        std::mt19937 rng(202602);
+
+        llmoo::ModelConfig cfg;
+        cfg.arch = "gemma3";
+        cfg.set("n_embd", D); cfg.set("n_ff", FF); cfg.set("n_layer", NL);
+        cfg.set("n_head", NH); cfg.set("n_head_kv", NKV); cfg.set("head_dim", HD);
+        cfg.set("n_vocab", V); cfg.set("rms_eps", 1e-6f);
+        cfg.set("rope_base", 1000000.0f); cfg.set("rope_base_local", 10000.0f);
+        cfg.set("sliding_window", 256); cfg.set("sliding_window_pattern", 2);
+        cfg.set("final_logit_softcap", 0.0f);
+
+        std::vector<GgufRawTensorSpec> tensors;
+        auto add_q = [&](const std::string& nm, int64_t in_f, int64_t out_f, uint32_t gtype) {
+            auto w = make_random_vec(static_cast<size_t>(in_f * out_f), rng, 0.025f);
+            std::vector<uint8_t> raw;
+            if (gtype == 6)       raw = quantize_q5_0(w);
+            else if (gtype == 8)  raw = quantize_q8_0(w);
+            else if (gtype == 12) raw = quantize_q4_k(w);
+            else                  raw = quantize_q6_k(w);
+            tensors.push_back({nm, {in_f, out_f}, gtype, std::move(raw)});
+        };
+        auto add_norm = [&](const std::string& nm, int64_t len) {
+            auto w = make_random_vec(static_cast<size_t>(len), rng, 0.15f);
+            for (float& x : w) x += 1.0f;
+            tensors.push_back({nm, {len}, 0, encode_f32(w)});
+        };
+
+        add_q("token_embd.weight", D, V, 8);
+        add_norm("output_norm.weight", D);
+        for (int l = 0; l < NL; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            add_norm(p + "attn_norm.weight", D);
+            add_norm(p + "attn_q_norm.weight", HD);
+            add_norm(p + "attn_k_norm.weight", HD);
+            add_norm(p + "post_attention_norm.weight", D);
+            add_norm(p + "ffn_norm.weight", D);
+            add_norm(p + "post_ffw_norm.weight", D);
+            add_q(p + "attn_q.weight", D, QDIM, 6);
+            add_q(p + "attn_k.weight", D, KVDIM, 6);
+            add_q(p + "attn_v.weight", D, KVDIM, (l == 0) ? 8u : 6u);
+            add_q(p + "attn_output.weight", QDIM, D, 12);
+            add_q(p + "ffn_gate.weight", D, FF, 6);
+            add_q(p + "ffn_up.weight", D, FF, 6);
+            add_q(p + "ffn_down.weight", FF, D, (l == 0) ? 12u : 14u);
+        }
+
+        const std::string path = "/tmp/llmoo_mlx_test_g3_8sg_splitkv_ring.gguf";
+        ASSERT_TRUE(write_custom_gguf(path, cfg, tensors));
+
+        llmoo::Model mlx_m;
+        llmoo::Model cpu_m(llmoo::create_cpu_backend());
+        ASSERT_TRUE(mlx_m.init(path.c_str(), 512)) << mlx_m.last_error();
+        ASSERT_TRUE(cpu_m.init(path.c_str(), 512)) << cpu_m.last_error();
+
+        // M=246 (> 192 -> triggers 8-SG BM=128 FP16 Q5_0 GateUp + non-aligned kStatic=false HD=256 NAX GQA!),
+        // then 20 decode steps (pos=246..265) crossing sliding_window=256 with Split-KV HD=256 active!
+        const int M = 246;
+        std::vector<int32_t> prompt(static_cast<size_t>(M));
+        for (int i = 0; i < M; ++i) prompt[static_cast<size_t>(i)] = (i * 13 + 7) % V;
+
+        std::vector<float> mlx_p1, mlx_p2, cpu_p;
+        mlx_m.reset_caches();
+        cpu_m.reset_caches();
+        ASSERT_TRUE(mlx_m.forward_tokens(prompt, 0, mlx_p1));
+        ASSERT_TRUE(cpu_m.forward_tokens(prompt, 0, cpu_p));
+        float p_diff = 0.0f;
+        for (size_t i = 0; i < mlx_p1.size(); ++i) {
+            ASSERT_TRUE(std::isfinite(mlx_p1[i]));
+            p_diff = std::max(p_diff, std::fabs(mlx_p1[i] - cpu_p[i]));
+        }
+        EXPECT_LE(p_diff, 0.12f) << "Gemma3 8-SG BM=128 M=246 prefill diff=" << p_diff;
+        const int32_t first_tok = static_cast<int32_t>(argmax_vec(cpu_p));
+        EXPECT_EQ(argmax_vec(mlx_p1), first_tok);
+
+        // 20-step multi-chunk Split-KV decode crossing ring wrap (pos=246..265)
+        std::vector<int32_t> batch_gen1, batch_gen2, fwd_gen, cpu_gen;
+        ASSERT_TRUE(mlx_m.decode_greedy_steps(first_tok, M, 20, false, batch_gen1));
+        ASSERT_TRUE(cpu_m.decode_greedy_steps(first_tok, M, 20, false, cpu_gen));
+
+        // Single-step forward_tokens check + exact determinism across ring wrap
+        std::vector<std::vector<float>> dec_logits1(20), dec_logits2(20);
+        mlx_m.reset_caches();
+        ASSERT_TRUE(mlx_m.forward_tokens(prompt, 0, mlx_p2));
+        float det_p = 0.0f;
+        for (size_t i = 0; i < mlx_p1.size(); ++i) det_p = std::max(det_p, std::fabs(mlx_p1[i] - mlx_p2[i]));
+        EXPECT_EQ(det_p, 0.0f) << "Gemma3 8-SG BM=128 prefill nondeterministic!";
+
+        int32_t cur = first_tok;
+        for (int s = 0; s < 20; ++s) {
+            ASSERT_TRUE(mlx_m.forward_tokens({cur}, M + s, dec_logits1[static_cast<size_t>(s)]));
+            cur = static_cast<int32_t>(argmax_vec(dec_logits1[static_cast<size_t>(s)]));
+            fwd_gen.push_back(cur);
+        }
+
+        // Determinism run 2 for single-step Split-KV decode logits + multi-step batch
+        mlx_m.reset_caches();
+        ASSERT_TRUE(mlx_m.forward_tokens(prompt, 0, mlx_p2));
+        cur = first_tok;
+        float det_d = 0.0f;
+        for (int s = 0; s < 20; ++s) {
+            ASSERT_TRUE(mlx_m.forward_tokens({cur}, M + s, dec_logits2[static_cast<size_t>(s)]));
+            for (size_t i = 0; i < dec_logits1[static_cast<size_t>(s)].size(); ++i) {
+                det_d = std::max(det_d, std::fabs(dec_logits1[static_cast<size_t>(s)][i] -
+                                                  dec_logits2[static_cast<size_t>(s)][i]));
+            }
+            cur = fwd_gen[static_cast<size_t>(s)];
+        }
+        EXPECT_EQ(det_d, 0.0f) << "Gemma3 Split-KV ring-wrap decode nondeterministic!";
+
+        mlx_m.reset_caches();
+        ASSERT_TRUE(mlx_m.forward_tokens(prompt, 0, mlx_p2));
+        ASSERT_TRUE(mlx_m.decode_greedy_steps(first_tok, M, 20, false, batch_gen2));
+
+        EXPECT_EQ(batch_gen1, batch_gen2) << "Gemma3 multi-step Split-KV decode nondeterministic!";
+        EXPECT_EQ(batch_gen1, fwd_gen) << "Gemma3 multi-step Split-KV decode diverged from single-step!";
+        EXPECT_EQ(batch_gen1, cpu_gen) << "Gemma3 multi-step Split-KV decode diverged from CPU!";
+
+        std::printf("[Gemma3_8sgSplitKvRing] M=%d prefill_diff=%.5f det_p=%.1f det_d=%.1f batch20_ringwrap=EXACT\n",
+                    M, p_diff, det_p, det_d);
+        std::filesystem::remove(path);
+    }
+#endif
+}
