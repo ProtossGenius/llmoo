@@ -1160,18 +1160,35 @@ bool probe_hardware_profile(Backend*               primary_backend,
 
     std::string host, os_arch;
     detect_host_and_os(host, os_arch);
-    const std::string primary_id = normalize_backend_id(primary_backend->name() ? primary_backend->name() : "cpu");
-    const HardwareSpec prim_hw   = primary_backend->hardware_spec();
-    const size_t sys_ram         = detect_system_total_ram_bytes();
-    const int    cpu_cores       = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
-    const int    eff_threads     = (opts.cpu_threads > 0) ? opts.cpu_threads : detect_recommended_cpu_threads();
+    const std::string primary_id    = normalize_backend_id(primary_backend->name() ? primary_backend->name() : "cpu");
+    const HardwareSpec prim_hw      = primary_backend->hardware_spec();
+    const TargetCapabilities p_caps = primary_backend->capabilities();
+    const size_t sys_ram            = detect_system_total_ram_bytes();
+    const int    cpu_cores          = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    const int    eff_threads        = (opts.cpu_threads > 0) ? opts.cpu_threads : detect_recommended_cpu_threads();
+
+    const uint32_t caps_flags =
+        (p_caps.has_int8_dp4a            ? (1u << 0) : 0u) |
+        (p_caps.has_fp16_tensor_core     ? (1u << 1) : 0u) |
+        (p_caps.supports_cuda_graph      ? (1u << 2) : 0u) |
+        (p_caps.fuse_qkv                 ? (1u << 3) : 0u) |
+        (p_caps.fuse_parallel_linear     ? (1u << 4) : 0u) |
+        (p_caps.fuse_gate_up_swiglu      ? (1u << 5) : 0u) |
+        (p_caps.fuse_gate_up_geglu       ? (1u << 6) : 0u) |
+        (p_caps.fuse_residual_norm       ? (1u << 7) : 0u) |
+        (p_caps.fuse_rope_cache          ? (1u << 8) : 0u) |
+        (p_caps.fuse_linear_residual     ? (1u << 9) : 0u) |
+        (p_caps.allow_mixed_quant_fusion ? (1u << 10) : 0u);
 
     std::ostringstream fp_raw;
-    fp_raw << "v5|" << host << "|" << os_arch << "|" << primary_id << "|"
+    fp_raw << "v6|" << host << "|" << os_arch << "|" << primary_id << "|"
            << prim_hw.device_name << "|" << prim_hw.vram_bytes << "|"
            << sys_ram << "|" << cpu_cores << "|t=" << eff_threads
            << "|cpu=" << (opts.probe_cpu_companion ? 1 : 0)
-           << "|tcp=" << (opts.probe_tcp_loopback ? 1 : 0);
+           << "|tcp=" << (opts.probe_tcp_loopback ? 1 : 0)
+           << "|qm=" << p_caps.fast_quant_mask
+           << "|cf=" << caps_flags
+           << "|ops=" << p_caps.supported_ops_mask.lo << ":" << p_caps.supported_ops_mask.hi;
     const std::string fingerprint = primary_id + "_" + fnv1a_128_hex(fp_raw.str()).substr(0, 16);
 
     const std::string cache_dir = opts.cache_dir.empty() ? default_hw_cache_dir() : opts.cache_dir;
