@@ -2,6 +2,12 @@
 #include "llmoo/core/json.hpp"
 #include "qwen4_ple.hpp"
 
+#ifdef LLMOO_HAS_BACKEND_PLUGINS
+#define LLMOO_MLX_PLUGIN_OVERRIDE override
+#else
+#define LLMOO_MLX_PLUGIN_OVERRIDE
+#endif
+
 #include <mlx/mlx.h>
 
 #if __has_include("mlx/backend/metal/device.h") && __has_include("mlx/primitives.h")
@@ -475,6 +481,68 @@ struct FdQmmParams {
     uint32_t pad0;
 };
 
+struct FdGateUpQmmParams {
+    uint32_t fmt;
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t act_mode; // 0 = SwiGLU, 1 = GeGLU
+    uint32_t has_bias; // bit 0 = gate_b, bit 1 = up_b
+};
+
+struct FdQkvQmmParams {
+    uint32_t fmt;
+    uint32_t M;
+    uint32_t K;
+    uint32_t n_q;
+    uint32_t n_k;
+    uint32_t n_v;
+    uint32_t het_q50_q80;
+    uint32_t has_bias;
+};
+
+struct FdQmmSplitKParams {
+    uint32_t fmt;
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t k_per_split;
+    uint32_t n_splits;
+};
+
+struct FdSplitKReduceParams {
+    uint32_t M;
+    uint32_t N;
+    uint32_t n_splits;
+    uint32_t has_bias;
+};
+
+struct FdPrefillGqaParams {
+    uint32_t L_q;
+    uint32_t n_head;
+    uint32_t n_kv;
+    uint32_t gqa_group;
+    uint32_t eff_n_past;
+    uint32_t rlen;
+    uint32_t k_buf_len;
+    uint32_t q_h_stride;
+    uint32_t k_h_stride;
+    uint32_t v_h_stride;
+    uint32_t q_l_stride;
+    uint32_t k_l_stride;
+    uint32_t v_l_stride;
+    uint32_t pad0;
+    float    attn_scale;
+    float    softcap;
+};
+
+struct FdBatchNormParams {
+    uint32_t D;
+    uint32_t n_rows;
+    float    eps;
+    uint32_t pad0;
+};
+
 static const char* const kLlmooDirectMetalKernels = R"METAL(
 constant uint kFmt [[function_constant(0)]];
 constant uint kAux [[function_constant(1)]];
@@ -541,6 +609,68 @@ struct FdQmmParams {
     uint K;
     uint has_bias;
     uint pad0;
+};
+
+struct FdGateUpQmmParams {
+    uint fmt;
+    uint M;
+    uint N;
+    uint K;
+    uint act_mode;
+    uint has_bias;
+};
+
+struct FdQkvQmmParams {
+    uint fmt;
+    uint M;
+    uint K;
+    uint n_q;
+    uint n_k;
+    uint n_v;
+    uint het_q50_q80;
+    uint has_bias;
+};
+
+struct FdQmmSplitKParams {
+    uint fmt;
+    uint M;
+    uint N;
+    uint K;
+    uint k_per_split;
+    uint n_splits;
+};
+
+struct FdSplitKReduceParams {
+    uint M;
+    uint N;
+    uint n_splits;
+    uint has_bias;
+};
+
+struct FdPrefillGqaParams {
+    uint  L_q;
+    uint  n_head;
+    uint  n_kv;
+    uint  gqa_group;
+    uint  eff_n_past;
+    uint  rlen;
+    uint  k_buf_len;
+    uint  q_h_stride;
+    uint  k_h_stride;
+    uint  v_h_stride;
+    uint  q_l_stride;
+    uint  k_l_stride;
+    uint  v_l_stride;
+    uint  pad0;
+    float attn_scale;
+    float softcap;
+};
+
+struct FdBatchNormParams {
+    uint  D;
+    uint  n_rows;
+    float eps;
+    uint  pad0;
 };
 
 // ============================================================================
@@ -2993,6 +3123,312 @@ inline void llmoo_nax_mma_16x32x16(
     gemm_op.run(ct_a, ct_b, ct_c);
     for (short i = 0; i < 8; ++i) { Cn0[i] = ct_c[i]; Cn1[i] = ct_c[8 + i]; }
 }
+
+// ============================================================================
+// Staged Double-Buffered GGUF K64 Loader (fetch into regs -> overlap w/ NAX MMA -> store to TG!)
+// Eliminates 1 of 2 barriers per K-tile and hides DRAM latency behind 128 TFLOPS NAX compute!
+// ============================================================================
+struct GgufK64Raw {
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+};
+
+inline void llmoo_fetch_k64(
+    uint                   fmt,
+    uint                   row_w,
+    uint                   k0,
+    uint                   K,
+    uint                   sub,
+    const device uint32_t* buf0,
+    const device uint32_t* buf1,
+    const device uint32_t* buf2,
+    thread GgufK64Raw&     r)
+{
+    uint blk0 = k0 >> 5;
+    if (fmt == 5u) {
+        uint n_sb = K >> 8;
+        uint sbi  = k0 >> 8;
+        uint g    = (blk0 & 7u) >> 1;
+        const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 36u;
+        r.w0 = sb[0];
+        r.w1 = sb[1];
+        r.w2 = sb[2];
+        r.w3 = sb[3];
+        r.w4 = sb[4u + g * 8u + sub * 2u];
+        r.w5 = sb[4u + g * 8u + sub * 2u + 1u];
+    } else if (fmt == 1u) {
+        const device uint32_t* bp = buf0 + (size_t(row_w) * (K >> 6) + (k0 >> 6)) * 11u;
+        r.w0 = bp[sub];
+        r.w1 = bp[4u + sub];
+        r.w2 = bp[8u];
+        r.w3 = bp[9u];
+        r.w4 = bp[10u];
+    } else if (fmt == 0u) {
+        const device ulong* qs8 = (const device ulong*)buf0 + size_t(row_w) * (K >> 3) + (k0 >> 3);
+        ulong q8a = qs8[sub];
+        ulong q8b = qs8[4u + sub];
+        r.w0 = uint(q8a);
+        r.w1 = uint(q8a >> 32);
+        r.w2 = uint(q8b);
+        r.w3 = uint(q8b >> 32);
+        r.w4 = as_type<uint>(((const device half2*)buf1)[size_t(row_w) * (K >> 6) + (k0 >> 6)]);
+    } else if (fmt == 7u) {
+        uint n_sb    = K >> 8;
+        uint sbi     = k0 >> 8;
+        uint sb_sub0 = blk0 & 7u;
+        uint half_b  = sb_sub0 >> 2;
+        uint ql_row0 = half_b * 16u;
+        const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 52u;
+        const device int8_t* sc_ptr = (const device int8_t*)(sb + 48u);
+        r.w0 = sb[ql_row0 + sub * 2u];
+        r.w1 = sb[ql_row0 + sub * 2u + 1u];
+        r.w2 = sb[ql_row0 + 8u + sub * 2u];
+        r.w3 = sb[ql_row0 + 8u + sub * 2u + 1u];
+        r.w4 = sb[32u + half_b * 8u + sub * 2u];
+        r.w5 = sb[32u + half_b * 8u + sub * 2u + 1u];
+        r.w6 = uint(as_type<ushort>(((const device half*)buf1)[size_t(row_w) * n_sb + sbi]));
+        uint sc0 = uint(uchar(sc_ptr[sb_sub0 * 2u + (sub >> 1)]));
+        uint sc1 = uint(uchar(sc_ptr[(sb_sub0 + 1u) * 2u + (sub >> 1)]));
+        r.w7 = sc0 | (sc1 << 8);
+    } else if (fmt == 6u) {
+        uint n_sb = K >> 8;
+        uint sbi  = k0 >> 8;
+        uint g    = (blk0 & 7u) >> 1;
+        const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 44u;
+        r.w0 = sb[0];
+        r.w1 = sb[1];
+        r.w2 = sb[2];
+        r.w3 = sb[3];
+        r.w4 = sb[4u  + sub * 2u];
+        r.w5 = sb[4u  + sub * 2u + 1u];
+        r.w6 = sb[12u + g * 8u + sub * 2u];
+        r.w7 = sb[12u + g * 8u + sub * 2u + 1u];
+    } else if (fmt == 2u) {
+        uint n_blk  = K >> 5;
+        size_t base_q = size_t(row_w) * (K >> 3) + blk0 * 4u;
+        size_t base_b = size_t(row_w) * n_blk + blk0;
+        r.w0 = buf0[base_q + sub];
+        r.w1 = buf0[base_q + 4u + sub];
+        r.w2 = buf1[base_b];
+        r.w3 = buf1[base_b + 1u];
+        r.w4 = as_type<uint>(((const device half2*)buf2)[base_b]);
+        r.w5 = as_type<uint>(((const device half2*)buf2)[base_b + 1u]);
+    } else if (fmt == 3u) {
+        size_t base_q = size_t(row_w) * (K >> 3) + blk0 * 4u;
+        r.w0 = buf0[base_q + sub];
+        r.w1 = buf0[base_q + 4u + sub];
+        r.w2 = as_type<uint>(((const device half2*)buf1)[size_t(row_w) * (K >> 6) + (k0 >> 6)]);
+    } else if (fmt == 4u) {
+        uint n_blk  = K >> 5;
+        size_t base_q = size_t(row_w) * (K >> 3) + blk0 * 4u;
+        size_t base_b = size_t(row_w) * n_blk + blk0;
+        r.w0 = buf0[base_q + sub];
+        r.w1 = buf0[base_q + 4u + sub];
+        r.w2 = as_type<uint>(((const device half2*)buf1)[base_b]);
+        r.w3 = as_type<uint>(((const device half2*)buf1)[base_b + 1u]);
+    } else {
+        uint n_sb = K >> 8;
+        uint sbi  = k0 >> 8;
+        uint ib0  = blk0 & 7u;
+        const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 34u;
+        r.w0 = sb[0];
+        r.w1 = sb[1];
+        r.w2 = sb[2u + ib0 * 4u + sub];
+        r.w3 = sb[2u + (ib0 + 1u) * 4u + sub];
+    }
+}
+
+inline void llmoo_store_k64(
+    uint                   fmt,
+    uint                   k0,
+    uint                   sub,
+    const thread GgufK64Raw& r,
+    threadgroup half4*     dst)
+{
+    uint blk0 = k0 >> 5;
+    if (fmt == 5u) {
+        uint g = (blk0 & 7u) >> 1;
+        half2 dm = as_type<half2>(r.w0);
+        uint sc0, mn0, sc1, mn1;
+        gguf_k4_scale_min(2u * g,      r.w1, r.w2, r.w3, sc0, mn0);
+        gguf_k4_scale_min(2u * g + 1u, r.w1, r.w2, r.w3, sc1, mn1);
+        float d0 = float(dm.x) * float(sc0), m0v = float(dm.y) * float(mn0);
+        float d1 = float(dm.x) * float(sc1), m1v = float(dm.y) * float(mn1);
+        uint32_t q0 = r.w4, q1 = r.w5;
+        dst[sub * 2u]      = half4(float4(float((q0>>0u)&0xFu), float((q0>>8u)&0xFu), float((q0>>16u)&0xFu), float((q0>>24u)&0xFu)) * d0 - m0v);
+        dst[sub * 2u + 1u] = half4(float4(float((q1>>0u)&0xFu), float((q1>>8u)&0xFu), float((q1>>16u)&0xFu), float((q1>>24u)&0xFu)) * d0 - m0v);
+        dst[8u + sub * 2u] = half4(float4(float((q0>>4u)&0xFu), float((q0>>12u)&0xFu), float((q0>>20u)&0xFu), float((q0>>28u)&0xFu)) * d1 - m1v);
+        dst[9u + sub * 2u] = half4(float4(float((q1>>4u)&0xFu), float((q1>>12u)&0xFu), float((q1>>20u)&0xFu), float((q1>>28u)&0xFu)) * d1 - m1v);
+    } else if (fmt == 1u) {
+        half2 dd  = as_type<half2>(r.w4);
+        float dv0 = float(dd.x), mv0 = -16.0f * dv0;
+        float dv1 = float(dd.y), mv1 = -16.0f * dv1;
+        uint32_t q4a = r.w0, q4b = r.w1, qha = r.w2, qhb = r.w3;
+        uint ha_lo = qha >> (sub * 4u);
+        uint ha_hi = qha >> (16u + sub * 4u);
+        uint hb_lo = qhb >> (sub * 4u);
+        uint hb_hi = qhb >> (16u + sub * 4u);
+        dst[sub] = half4(float4(
+            float(((q4a>> 0u)&0xFu)|((ha_lo&1u)<<4)),
+            float(((q4a>> 8u)&0xFu)|((ha_lo&2u)<<3)),
+            float(((q4a>>16u)&0xFu)|((ha_lo&4u)<<2)),
+            float(((q4a>>24u)&0xFu)|((ha_lo&8u)<<1))) * dv0 + mv0);
+        dst[sub + 4u] = half4(float4(
+            float(((q4a>> 4u)&0xFu)|((ha_hi&1u)<<4)),
+            float(((q4a>>12u)&0xFu)|((ha_hi&2u)<<3)),
+            float(((q4a>>20u)&0xFu)|((ha_hi&4u)<<2)),
+            float(((q4a>>28u)&0xFu)|((ha_hi&8u)<<1))) * dv0 + mv0);
+        dst[8u + sub] = half4(float4(
+            float(((q4b>> 0u)&0xFu)|((hb_lo&1u)<<4)),
+            float(((q4b>> 8u)&0xFu)|((hb_lo&2u)<<3)),
+            float(((q4b>>16u)&0xFu)|((hb_lo&4u)<<2)),
+            float(((q4b>>24u)&0xFu)|((hb_lo&8u)<<1))) * dv1 + mv1);
+        dst[12u + sub] = half4(float4(
+            float(((q4b>> 4u)&0xFu)|((hb_hi&1u)<<4)),
+            float(((q4b>>12u)&0xFu)|((hb_hi&2u)<<3)),
+            float(((q4b>>20u)&0xFu)|((hb_hi&4u)<<2)),
+            float(((q4b>>28u)&0xFu)|((hb_hi&8u)<<1))) * dv1 + mv1);
+    } else if (fmt == 0u) {
+        half2 dd  = as_type<half2>(r.w4);
+        float dv0 = float(dd.x), dv1 = float(dd.y);
+        dst[sub * 2u]      = half4(float4(as_type<char4>(r.w0)) * dv0);
+        dst[sub * 2u + 1u] = half4(float4(as_type<char4>(r.w1)) * dv0);
+        dst[8u + sub * 2u] = half4(float4(as_type<char4>(r.w2)) * dv1);
+        dst[9u + sub * 2u] = half4(float4(as_type<char4>(r.w3)) * dv1);
+    } else if (fmt == 7u) {
+        uint sb_sub0 = blk0 & 7u;
+        uint qpart0  = sb_sub0 & 3u;
+        uint ql_sh   = (qpart0 >> 1) * 4u;
+        uint qh_sh0  = qpart0 * 2u;
+        uint qh_sh1  = qh_sh0 + 2u;
+        float dv     = float(as_type<half>(ushort(r.w6)));
+        int8_t sc0   = as_type<char>(uchar(r.w7 & 0xFFu));
+        int8_t sc1   = as_type<char>(uchar((r.w7 >> 8) & 0xFFu));
+        float d_sc0  = dv * float(sc0);
+        float d_sc1  = dv * float(sc1);
+        uint32_t ql0a = r.w0, ql1a = r.w1, ql0b = r.w2, ql1b = r.w3;
+        uint32_t qh0a = r.w4 >> qh_sh0, qh1a = r.w5 >> qh_sh0;
+        uint32_t qh0b = r.w4 >> qh_sh1, qh1b = r.w5 >> qh_sh1;
+        dst[sub * 2u] = half4((float4(
+            float(((ql0a>>( 0u+ql_sh))&0xFu)|(((qh0a>> 0u)&3u)<<4)),
+            float(((ql0a>>( 8u+ql_sh))&0xFu)|(((qh0a>> 8u)&3u)<<4)),
+            float(((ql0a>>(16u+ql_sh))&0xFu)|(((qh0a>>16u)&3u)<<4)),
+            float(((ql0a>>(24u+ql_sh))&0xFu)|(((qh0a>>24u)&3u)<<4))) - 32.0f) * d_sc0);
+        dst[sub * 2u + 1u] = half4((float4(
+            float(((ql1a>>( 0u+ql_sh))&0xFu)|(((qh1a>> 0u)&3u)<<4)),
+            float(((ql1a>>( 8u+ql_sh))&0xFu)|(((qh1a>> 8u)&3u)<<4)),
+            float(((ql1a>>(16u+ql_sh))&0xFu)|(((qh1a>>16u)&3u)<<4)),
+            float(((ql1a>>(24u+ql_sh))&0xFu)|(((qh1a>>24u)&3u)<<4))) - 32.0f) * d_sc0);
+        dst[8u + sub * 2u] = half4((float4(
+            float(((ql0b>>( 0u+ql_sh))&0xFu)|(((qh0b>> 0u)&3u)<<4)),
+            float(((ql0b>>( 8u+ql_sh))&0xFu)|(((qh0b>> 8u)&3u)<<4)),
+            float(((ql0b>>(16u+ql_sh))&0xFu)|(((qh0b>>16u)&3u)<<4)),
+            float(((ql0b>>(24u+ql_sh))&0xFu)|(((qh0b>>24u)&3u)<<4))) - 32.0f) * d_sc1);
+        dst[9u + sub * 2u] = half4((float4(
+            float(((ql1b>>( 0u+ql_sh))&0xFu)|(((qh1b>> 0u)&3u)<<4)),
+            float(((ql1b>>( 8u+ql_sh))&0xFu)|(((qh1b>> 8u)&3u)<<4)),
+            float(((ql1b>>(16u+ql_sh))&0xFu)|(((qh1b>>16u)&3u)<<4)),
+            float(((ql1b>>(24u+ql_sh))&0xFu)|(((qh1b>>24u)&3u)<<4))) - 32.0f) * d_sc1);
+    } else if (fmt == 6u) {
+        uint g   = (blk0 & 7u) >> 1;
+        uint sh0 = 2u * g, sh1 = sh0 + 1u;
+        half2 dm = as_type<half2>(r.w0);
+        uint sc0, mn0, sc1, mn1;
+        gguf_k4_scale_min(sh0, r.w1, r.w2, r.w3, sc0, mn0);
+        gguf_k4_scale_min(sh1, r.w1, r.w2, r.w3, sc1, mn1);
+        float d0 = float(dm.x) * float(sc0), m0v = float(dm.y) * float(mn0);
+        float d1 = float(dm.x) * float(sc1), m1v = float(dm.y) * float(mn1);
+        uint32_t qh0 = r.w4, qh1 = r.w5, q0 = r.w6, q1 = r.w7;
+        dst[sub * 2u] = half4(float4(
+            float(((q0>> 0u)&0xFu)|(((qh0>>( 0u+sh0))&1u)<<4)),
+            float(((q0>> 8u)&0xFu)|(((qh0>>( 8u+sh0))&1u)<<4)),
+            float(((q0>>16u)&0xFu)|(((qh0>>(16u+sh0))&1u)<<4)),
+            float(((q0>>24u)&0xFu)|(((qh0>>(24u+sh0))&1u)<<4))) * d0 - m0v);
+        dst[sub * 2u + 1u] = half4(float4(
+            float(((q1>> 0u)&0xFu)|(((qh1>>( 0u+sh0))&1u)<<4)),
+            float(((q1>> 8u)&0xFu)|(((qh1>>( 8u+sh0))&1u)<<4)),
+            float(((q1>>16u)&0xFu)|(((qh1>>(16u+sh0))&1u)<<4)),
+            float(((q1>>24u)&0xFu)|(((qh1>>(24u+sh0))&1u)<<4))) * d0 - m0v);
+        dst[8u + sub * 2u] = half4(float4(
+            float(((q0>> 4u)&0xFu)|(((qh0>>( 0u+sh1))&1u)<<4)),
+            float(((q0>>12u)&0xFu)|(((qh0>>( 8u+sh1))&1u)<<4)),
+            float(((q0>>20u)&0xFu)|(((qh0>>(16u+sh1))&1u)<<4)),
+            float(((q0>>28u)&0xFu)|(((qh0>>(24u+sh1))&1u)<<4))) * d1 - m1v);
+        dst[9u + sub * 2u] = half4(float4(
+            float(((q1>> 4u)&0xFu)|(((qh1>>( 0u+sh1))&1u)<<4)),
+            float(((q1>>12u)&0xFu)|(((qh1>>( 8u+sh1))&1u)<<4)),
+            float(((q1>>20u)&0xFu)|(((qh1>>(16u+sh1))&1u)<<4)),
+            float(((q1>>28u)&0xFu)|(((qh1>>(24u+sh1))&1u)<<4))) * d1 - m1v);
+    } else if (fmt == 2u) {
+        half2 dm0 = as_type<half2>(r.w4), dm1 = as_type<half2>(r.w5);
+        float dv0 = float(dm0.x), mv0 = float(dm0.y);
+        float dv1 = float(dm1.x), mv1 = float(dm1.y);
+        uint ha_lo = r.w2 >> (sub * 4u), ha_hi = r.w2 >> (16u + sub * 4u);
+        uint hb_lo = r.w3 >> (sub * 4u), hb_hi = r.w3 >> (16u + sub * 4u);
+        dst[sub] = half4(float4(
+            float(((r.w0>> 0u)&0xFu)|((ha_lo&1u)<<4)),
+            float(((r.w0>> 8u)&0xFu)|((ha_lo&2u)<<3)),
+            float(((r.w0>>16u)&0xFu)|((ha_lo&4u)<<2)),
+            float(((r.w0>>24u)&0xFu)|((ha_lo&8u)<<1))) * dv0 + mv0);
+        dst[sub + 4u] = half4(float4(
+            float(((r.w0>> 4u)&0xFu)|((ha_hi&1u)<<4)),
+            float(((r.w0>>12u)&0xFu)|((ha_hi&2u)<<3)),
+            float(((r.w0>>20u)&0xFu)|((ha_hi&4u)<<2)),
+            float(((r.w0>>28u)&0xFu)|((ha_hi&8u)<<1))) * dv0 + mv0);
+        dst[8u + sub] = half4(float4(
+            float(((r.w1>> 0u)&0xFu)|((hb_lo&1u)<<4)),
+            float(((r.w1>> 8u)&0xFu)|((hb_lo&2u)<<3)),
+            float(((r.w1>>16u)&0xFu)|((hb_lo&4u)<<2)),
+            float(((r.w1>>24u)&0xFu)|((hb_lo&8u)<<1))) * dv1 + mv1);
+        dst[12u + sub] = half4(float4(
+            float(((r.w1>> 4u)&0xFu)|((hb_hi&1u)<<4)),
+            float(((r.w1>>12u)&0xFu)|((hb_hi&2u)<<3)),
+            float(((r.w1>>20u)&0xFu)|((hb_hi&4u)<<2)),
+            float(((r.w1>>28u)&0xFu)|((hb_hi&8u)<<1))) * dv1 + mv1);
+    } else if (fmt == 3u || fmt == 4u) {
+        float dv0, mv0, dv1, mv1;
+        if (fmt == 3u) {
+            half2 dd = as_type<half2>(r.w2);
+            dv0 = float(dd.x); mv0 = -8.0f * dv0;
+            dv1 = float(dd.y); mv1 = -8.0f * dv1;
+        } else {
+            half2 dm0 = as_type<half2>(r.w2), dm1 = as_type<half2>(r.w3);
+            dv0 = float(dm0.x); mv0 = float(dm0.y);
+            dv1 = float(dm1.x); mv1 = float(dm1.y);
+        }
+        dst[sub]       = half4(float4(float((r.w0>> 0u)&0xFu), float((r.w0>> 8u)&0xFu), float((r.w0>>16u)&0xFu), float((r.w0>>24u)&0xFu)) * dv0 + mv0);
+        dst[sub + 4u]  = half4(float4(float((r.w0>> 4u)&0xFu), float((r.w0>>12u)&0xFu), float((r.w0>>20u)&0xFu), float((r.w0>>28u)&0xFu)) * dv0 + mv0);
+        dst[8u + sub]  = half4(float4(float((r.w1>> 0u)&0xFu), float((r.w1>> 8u)&0xFu), float((r.w1>>16u)&0xFu), float((r.w1>>24u)&0xFu)) * dv1 + mv1);
+        dst[12u + sub] = half4(float4(float((r.w1>> 4u)&0xFu), float((r.w1>>12u)&0xFu), float((r.w1>>20u)&0xFu), float((r.w1>>28u)&0xFu)) * dv1 + mv1);
+    } else {
+        uint ib0 = blk0 & 7u;
+        float d_val = float(as_type<half>(ushort(r.w0 & 0xFFFFu)));
+        uint sh = r.w0 >> 16;
+        uint ls0 = ((r.w1 >> (4u * ib0)) & 0xFu) | (((sh >> (2u * ib0)) & 3u) << 4);
+        uint ls1 = ((r.w1 >> (4u * (ib0 + 1u))) & 0xFu) | (((sh >> (2u * (ib0 + 1u))) & 3u) << 4);
+        float dl0 = d_val * float(int(ls0) - 32);
+        float dl1 = d_val * float(int(ls1) - 32);
+        dst[sub] = half4(float4(
+            float(kvalues_iq4nl[(r.w2>> 0u)&0xFu]), float(kvalues_iq4nl[(r.w2>> 8u)&0xFu]),
+            float(kvalues_iq4nl[(r.w2>>16u)&0xFu]), float(kvalues_iq4nl[(r.w2>>24u)&0xFu])) * dl0);
+        dst[sub + 4u] = half4(float4(
+            float(kvalues_iq4nl[(r.w2>> 4u)&0xFu]), float(kvalues_iq4nl[(r.w2>>12u)&0xFu]),
+            float(kvalues_iq4nl[(r.w2>>20u)&0xFu]), float(kvalues_iq4nl[(r.w2>>28u)&0xFu])) * dl0);
+        dst[8u + sub] = half4(float4(
+            float(kvalues_iq4nl[(r.w3>> 0u)&0xFu]), float(kvalues_iq4nl[(r.w3>> 8u)&0xFu]),
+            float(kvalues_iq4nl[(r.w3>>16u)&0xFu]), float(kvalues_iq4nl[(r.w3>>24u)&0xFu])) * dl1);
+        dst[12u + sub] = half4(float4(
+            float(kvalues_iq4nl[(r.w3>> 4u)&0xFu]), float(kvalues_iq4nl[(r.w3>>12u)&0xFu]),
+            float(kvalues_iq4nl[(r.w3>>20u)&0xFu]), float(kvalues_iq4nl[(r.w3>>28u)&0xFu])) * dl1);
+    }
+}
+
+inline float llmoo_act_gateup(float g, float u, uint act_mode) {
+    if (act_mode == 1u) {
+        float arg = 0.7978845608f * (g + 0.044715f * g * g * g);
+        return (0.5f * g * (1.0f + metal::tanh(metal::clamp(arg, -15.0f, 15.0f)))) * u;
+    }
+    return (g / (1.0f + metal::exp(-metal::clamp(g, -80.0f, 80.0f)))) * u;
+}
 #endif
 
 kernel void llmoo_gguf_qmm_64x64(
@@ -3015,16 +3451,16 @@ kernel void llmoo_gguf_qmm_64x64(
     uint m0 = tgid.y * (use_bm128 ? 128u : 64u);
     if (m0 >= p.M || n0 >= p.N) return;
 
-    // BK = 64: 64 x 72 halves = 9,216 bytes (2x fewer barriers + 2x weight reuse in BM=128!)
-    threadgroup half4 Ws4[64][18];
+    // Double-buffered Ws4[2][64][18] = 18,432 bytes -> 1 barrier per K-tile + full DRAM/NAX overlap!
+    threadgroup half4 Ws4[2][64][18];
 
     metal::vec<float, 8> C00(0.0f), C01(0.0f), C02(0.0f), C03(0.0f);
     metal::vec<float, 8> C10(0.0f), C11(0.0f), C12(0.0f), C13(0.0f);
 
     uint qid    = lane >> 2;
-    uint fm     = ((qid & 4u) | ((lane >> 1) & 3u)); // 0..7
-    uint fn     = ((qid & 2u) | (lane & 1u)) * 4u;   // 0, 4, 8, 12
-    uint fn4    = fn >> 2;                           // 0, 1, 2, 3
+    uint fm     = ((qid & 4u) | ((lane >> 1) & 3u));
+    uint fn     = ((qid & 2u) | (lane & 1u)) * 4u;
+    uint fn4    = fn >> 2;
     uint sg_off = sg * (use_bm128 ? 32u : 16u);
     uint r0_m   = m0 + sg_off + fm;
     uint r1_m   = r0_m + 8u;
@@ -3035,194 +3471,34 @@ kernel void llmoo_gguf_qmm_64x64(
     bool v_r2   = use_bm128 && (r2_m < p.M);
     bool v_r3   = use_bm128 && (r3_m < p.M);
 
-    uint r_b    = lid >> 2;  // 0..31
-    uint sub    = lid & 3u;  // 0..3
+    uint r_b    = lid >> 2;
+    uint sub    = lid & 3u;
+    uint row_w0 = metal::min(n0 + r_b, p.N - 1u);
+    uint row_w1 = metal::min(n0 + r_b + 32u, p.N - 1u);
     uint K      = p.K;
-    uint n_blk  = K >> 5;
-    uint n_sb   = K >> 8;
 
     const device half4* x_row0 = (const device half4*)(X + size_t(v_r0 ? r0_m : 0u) * K);
     const device half4* x_row1 = (const device half4*)(X + size_t(v_r1 ? r1_m : 0u) * K);
     const device half4* x_row2 = (const device half4*)(X + size_t(v_r2 ? r2_m : 0u) * K);
     const device half4* x_row3 = (const device half4*)(X + size_t(v_r3 ? r3_m : 0u) * K);
 
-    for (uint k0 = 0u; k0 < K; k0 += 64u) {
-        // 1. Dequantize 64 rows x 64 elems directly into Ws4[64][0..15] with vectorized half4 stores!
-        uint blk0 = k0 >> 5;
-        for (uint pass = 0u; pass < 2u; ++pass) {
-            uint n_loc = r_b + pass * 32u;
-            uint row_w = metal::min(n0 + n_loc, p.N - 1u);
-            if (kFmt == 5u) {
-                // Q4_K: single read decodes BOTH 32-elem halves (low & high nibbles of the same uint32!)
-                uint sbi = k0 >> 8;
-                uint g   = (blk0 & 7u) >> 1; // 0..3
-                const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 36u;
-                half2 dm = as_type<half2>(sb[0]);
-                uint sc0, mn0, sc1, mn1;
-                gguf_k4_scale_min(2u * g,      sb[1], sb[2], sb[3], sc0, mn0);
-                gguf_k4_scale_min(2u * g + 1u, sb[1], sb[2], sb[3], sc1, mn1);
-                float d0 = float(dm.x) * float(sc0), m0v = float(dm.y) * float(mn0);
-                float d1 = float(dm.x) * float(sc1), m1v = float(dm.y) * float(mn1);
-                uint32_t q0 = sb[4u + g * 8u + sub * 2u];
-                uint32_t q1 = sb[4u + g * 8u + sub * 2u + 1u];
-                Ws4[n_loc][sub * 2u]      = half4(float4(float((q0>>0u)&0xFu), float((q0>>8u)&0xFu), float((q0>>16u)&0xFu), float((q0>>24u)&0xFu)) * d0 - m0v);
-                Ws4[n_loc][sub * 2u + 1u] = half4(float4(float((q1>>0u)&0xFu), float((q1>>8u)&0xFu), float((q1>>16u)&0xFu), float((q1>>24u)&0xFu)) * d0 - m0v);
-                Ws4[n_loc][8u + sub * 2u] = half4(float4(float((q0>>4u)&0xFu), float((q0>>12u)&0xFu), float((q0>>20u)&0xFu), float((q0>>28u)&0xFu)) * d1 - m1v);
-                Ws4[n_loc][9u + sub * 2u] = half4(float4(float((q1>>4u)&0xFu), float((q1>>12u)&0xFu), float((q1>>20u)&0xFu), float((q1>>28u)&0xFu)) * d1 - m1v);
-            } else if (kFmt == 6u) {
-                uint sbi = k0 >> 8;
-                uint g   = (blk0 & 7u) >> 1;
-                uint sh0 = 2u * g, sh1 = sh0 + 1u;
-                const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 44u;
-                half2 dm = as_type<half2>(sb[0]);
-                uint sc0, mn0, sc1, mn1;
-                gguf_k4_scale_min(sh0, sb[1], sb[2], sb[3], sc0, mn0);
-                gguf_k4_scale_min(sh1, sb[1], sb[2], sb[3], sc1, mn1);
-                float d0 = float(dm.x) * float(sc0), m0v = float(dm.y) * float(mn0);
-                float d1 = float(dm.x) * float(sc1), m1v = float(dm.y) * float(mn1);
-                uint32_t qh0 = sb[4u  + sub * 2u];
-                uint32_t qh1 = sb[4u  + sub * 2u + 1u];
-                uint32_t q0  = sb[12u + g * 8u + sub * 2u];
-                uint32_t q1  = sb[12u + g * 8u + sub * 2u + 1u];
-                Ws4[n_loc][sub * 2u] = half4(float4(
-                    float(((q0>> 0u)&0xFu)|(((qh0>>( 0u+sh0))&1u)<<4)),
-                    float(((q0>> 8u)&0xFu)|(((qh0>>( 8u+sh0))&1u)<<4)),
-                    float(((q0>>16u)&0xFu)|(((qh0>>(16u+sh0))&1u)<<4)),
-                    float(((q0>>24u)&0xFu)|(((qh0>>(24u+sh0))&1u)<<4))) * d0 - m0v);
-                Ws4[n_loc][sub * 2u + 1u] = half4(float4(
-                    float(((q1>> 0u)&0xFu)|(((qh1>>( 0u+sh0))&1u)<<4)),
-                    float(((q1>> 8u)&0xFu)|(((qh1>>( 8u+sh0))&1u)<<4)),
-                    float(((q1>>16u)&0xFu)|(((qh1>>(16u+sh0))&1u)<<4)),
-                    float(((q1>>24u)&0xFu)|(((qh1>>(24u+sh0))&1u)<<4))) * d0 - m0v);
-                Ws4[n_loc][8u + sub * 2u] = half4(float4(
-                    float(((q0>> 4u)&0xFu)|(((qh0>>( 0u+sh1))&1u)<<4)),
-                    float(((q0>>12u)&0xFu)|(((qh0>>( 8u+sh1))&1u)<<4)),
-                    float(((q0>>20u)&0xFu)|(((qh0>>(16u+sh1))&1u)<<4)),
-                    float(((q0>>28u)&0xFu)|(((qh0>>(24u+sh1))&1u)<<4))) * d1 - m1v);
-                Ws4[n_loc][9u + sub * 2u] = half4(float4(
-                    float(((q1>> 4u)&0xFu)|(((qh1>>( 0u+sh1))&1u)<<4)),
-                    float(((q1>>12u)&0xFu)|(((qh1>>( 8u+sh1))&1u)<<4)),
-                    float(((q1>>20u)&0xFu)|(((qh1>>(16u+sh1))&1u)<<4)),
-                    float(((q1>>28u)&0xFu)|(((qh1>>(24u+sh1))&1u)<<4))) * d1 - m1v);
-            } else {
-                for (uint bk_h = 0u; bk_h < 2u; ++bk_h) {
-                    uint blk  = blk0 + bk_h;
-                    uint woff = bk_h * 8u;
-                    if (kFmt == 0u) {
-                        float dv = float(((const device half*)buf1)[size_t(row_w) * n_blk + blk]);
-                        const device ulong* qs8 = (const device ulong*)buf0 + size_t(row_w) * (K >> 3);
-                        ulong q8 = qs8[blk * 4u + sub];
-                        Ws4[n_loc][woff + sub * 2u]      = half4(float4(as_type<char4>(uint(q8))) * dv);
-                        Ws4[n_loc][woff + sub * 2u + 1u] = half4(float4(as_type<char4>(uint(q8 >> 32))) * dv);
-                    } else if (kFmt == 1u) {
-                        const device uint32_t* bp = buf0 + (size_t(row_w) * (K >> 6) + (blk >> 1)) * 11u;
-                        uint hp      = blk & 1u;
-                        uint32_t q4  = bp[hp * 4u + sub];
-                        uint32_t qhb = bp[8u + hp];
-                        half2 dd     = as_type<half2>(bp[10u]);
-                        float dv     = float(hp == 0u ? dd.x : dd.y);
-                        float mv     = -16.0f * dv;
-                        uint hb_lo = qhb >> (sub * 4u);
-                        uint hb_hi = qhb >> (16u + sub * 4u);
-                        Ws4[n_loc][woff + sub] = half4(float4(
-                            float(((q4>> 0u)&0xFu)|((hb_lo&1u)<<4)),
-                            float(((q4>> 8u)&0xFu)|((hb_lo&2u)<<3)),
-                            float(((q4>>16u)&0xFu)|((hb_lo&4u)<<2)),
-                            float(((q4>>24u)&0xFu)|((hb_lo&8u)<<1))) * dv + mv);
-                        Ws4[n_loc][woff + sub + 4u] = half4(float4(
-                            float(((q4>> 4u)&0xFu)|((hb_hi&1u)<<4)),
-                            float(((q4>>12u)&0xFu)|((hb_hi&2u)<<3)),
-                            float(((q4>>20u)&0xFu)|((hb_hi&4u)<<2)),
-                            float(((q4>>28u)&0xFu)|((hb_hi&8u)<<1))) * dv + mv);
-                    } else if (kFmt == 2u) {
-                        uint32_t q4  = buf0[size_t(row_w) * (K >> 3) + blk * 4u + sub];
-                        uint32_t qhb = buf1[size_t(row_w) * n_blk + blk];
-                        uint hb_lo = qhb >> (sub * 4u);
-                        uint hb_hi = qhb >> (16u + sub * 4u);
-                        half2 dm = ((const device half2*)buf2)[size_t(row_w) * n_blk + blk];
-                        float dv = float(dm.x), mv = float(dm.y);
-                        Ws4[n_loc][woff + sub] = half4(float4(
-                            float(((q4>> 0u)&0xFu)|((hb_lo&1u)<<4)),
-                            float(((q4>> 8u)&0xFu)|((hb_lo&2u)<<3)),
-                            float(((q4>>16u)&0xFu)|((hb_lo&4u)<<2)),
-                            float(((q4>>24u)&0xFu)|((hb_lo&8u)<<1))) * dv + mv);
-                        Ws4[n_loc][woff + sub + 4u] = half4(float4(
-                            float(((q4>> 4u)&0xFu)|((hb_hi&1u)<<4)),
-                            float(((q4>>12u)&0xFu)|((hb_hi&2u)<<3)),
-                            float(((q4>>20u)&0xFu)|((hb_hi&4u)<<2)),
-                            float(((q4>>28u)&0xFu)|((hb_hi&8u)<<1))) * dv + mv);
-                    } else if (kFmt == 3u || kFmt == 4u) {
-                        uint32_t q4 = buf0[size_t(row_w) * (K >> 3) + blk * 4u + sub];
-                        float dv, mv;
-                        if (kFmt == 3u) {
-                            dv = float(((const device half*)buf1)[size_t(row_w) * n_blk + blk]);
-                            mv = -8.0f * dv;
-                        } else {
-                            half2 dm = ((const device half2*)buf1)[size_t(row_w) * n_blk + blk];
-                            dv = float(dm.x); mv = float(dm.y);
-                        }
-                        Ws4[n_loc][woff + sub] = half4(float4(
-                            float((q4>> 0u)&0xFu), float((q4>> 8u)&0xFu),
-                            float((q4>>16u)&0xFu), float((q4>>24u)&0xFu)) * dv + mv);
-                        Ws4[n_loc][woff + sub + 4u] = half4(float4(
-                            float((q4>> 4u)&0xFu), float((q4>>12u)&0xFu),
-                            float((q4>>20u)&0xFu), float((q4>>28u)&0xFu)) * dv + mv);
-                    } else if (kFmt == 7u) {
-                        uint sbi    = k0 >> 8;
-                        uint sb_sub = blk & 7u;
-                        uint half_b = sb_sub >> 2;
-                        uint qpart  = sb_sub & 3u;
-                        uint ql_row = half_b * 16u + (qpart & 1u) * 8u;
-                        uint ql_sh  = (qpart >> 1) * 4u;
-                        uint qh_sh  = qpart * 2u;
-                        const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 52u;
-                        float dv = float(((const device half*)buf1)[size_t(row_w) * n_sb + sbi]);
-                        const device int8_t* sc_ptr = (const device int8_t*)(sb + 48u);
-                        float d_sc = dv * float(sc_ptr[sb_sub * 2u + (sub >> 1)]);
-                        uint32_t ql0 = sb[ql_row + sub * 2u];
-                        uint32_t ql1 = sb[ql_row + sub * 2u + 1u];
-                        uint32_t qh0 = sb[32u + half_b * 8u + sub * 2u] >> qh_sh;
-                        uint32_t qh1 = sb[32u + half_b * 8u + sub * 2u + 1u] >> qh_sh;
-                        Ws4[n_loc][woff + sub * 2u] = half4((float4(
-                            float(((ql0>>( 0u+ql_sh))&0xFu)|(((qh0>> 0u)&3u)<<4)),
-                            float(((ql0>>( 8u+ql_sh))&0xFu)|(((qh0>> 8u)&3u)<<4)),
-                            float(((ql0>>(16u+ql_sh))&0xFu)|(((qh0>>16u)&3u)<<4)),
-                            float(((ql0>>(24u+ql_sh))&0xFu)|(((qh0>>24u)&3u)<<4))) - 32.0f) * d_sc);
-                        Ws4[n_loc][woff + sub * 2u + 1u] = half4((float4(
-                            float(((ql1>>( 0u+ql_sh))&0xFu)|(((qh1>> 0u)&3u)<<4)),
-                            float(((ql1>>( 8u+ql_sh))&0xFu)|(((qh1>> 8u)&3u)<<4)),
-                            float(((ql1>>(16u+ql_sh))&0xFu)|(((qh1>>16u)&3u)<<4)),
-                            float(((ql1>>(24u+ql_sh))&0xFu)|(((qh1>>24u)&3u)<<4))) - 32.0f) * d_sc);
-                    } else {
-                        uint sbi = k0 >> 8;
-                        uint ib  = blk & 7u;
-                        const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 34u;
-                        uint32_t hdr0 = sb[0], sl = sb[1];
-                        float d_val = float(as_type<half>(ushort(hdr0 & 0xFFFFu)));
-                        uint sh = hdr0 >> 16;
-                        uint ls = ((sl >> (4u * ib)) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
-                        float dl = d_val * float(int(ls) - 32);
-                        uint32_t q4 = sb[2u + ib * 4u + sub];
-                        Ws4[n_loc][woff + sub] = half4(float4(
-                            float(kvalues_iq4nl[(q4>> 0u)&0xFu]),
-                            float(kvalues_iq4nl[(q4>> 8u)&0xFu]),
-                            float(kvalues_iq4nl[(q4>>16u)&0xFu]),
-                            float(kvalues_iq4nl[(q4>>24u)&0xFu])) * dl);
-                        Ws4[n_loc][woff + sub + 4u] = half4(float4(
-                            float(kvalues_iq4nl[(q4>> 4u)&0xFu]),
-                            float(kvalues_iq4nl[(q4>>12u)&0xFu]),
-                            float(kvalues_iq4nl[(q4>>20u)&0xFu]),
-                            float(kvalues_iq4nl[(q4>>28u)&0xFu])) * dl);
-                    }
-                }
-            }
+    GgufK64Raw raw0, raw1;
+    llmoo_fetch_k64(kFmt, row_w0, 0u, K, sub, buf0, buf1, buf2, raw0);
+    llmoo_fetch_k64(kFmt, row_w1, 0u, K, sub, buf0, buf1, buf2, raw1);
+    llmoo_store_k64(kFmt, 0u, sub, raw0, &Ws4[0][r_b][0]);
+    llmoo_store_k64(kFmt, 0u, sub, raw1, &Ws4[0][r_b + 32u][0]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint k0 = 0u, it = 0u; k0 < K; k0 += 64u, ++it) {
+        const bool more = (k0 + 64u < K);
+        if (more) {
+            llmoo_fetch_k64(kFmt, row_w0, k0 + 64u, K, sub, buf0, buf1, buf2, raw0);
+            llmoo_fetch_k64(kFmt, row_w1, k0 + 64u, K, sub, buf0, buf1, buf2, raw1);
         }
 
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // 2. Native Apple M5 Metal 4.0 NAX 16x32x16 matmul2d (simdgroup-uniform guard!)
         if (m0 + sg_off < p.M) {
             uint k4 = k0 >> 2;
+            uint cur_b = it & 1u;
             for (uint s = 0u; s < 4u; ++s) {
                 uint ks4 = s * 4u + fn4;
                 half4 a0 = v_r0 ? x_row0[k4 + ks4] : half4(0.0h);
@@ -3239,8 +3515,8 @@ kernel void llmoo_gguf_qmm_64x64(
                     A1[4]=a3.x; A1[5]=a3.y; A1[6]=a3.z; A1[7]=a3.w;
                 }
 
-                half4 b00 = Ws4[ 0u + fm][ks4], b01 = Ws4[ 8u + fm][ks4];
-                half4 b10 = Ws4[16u + fm][ks4], b11 = Ws4[24u + fm][ks4];
+                half4 b00 = Ws4[cur_b][ 0u + fm][ks4], b01 = Ws4[cur_b][ 8u + fm][ks4];
+                half4 b10 = Ws4[cur_b][16u + fm][ks4], b11 = Ws4[cur_b][24u + fm][ks4];
                 metal::vec<half, 8> B0, B1;
                 B0[0]=b00.x; B0[1]=b00.y; B0[2]=b00.z; B0[3]=b00.w;
                 B0[4]=b01.x; B0[5]=b01.y; B0[6]=b01.z; B0[7]=b01.w;
@@ -3249,8 +3525,8 @@ kernel void llmoo_gguf_qmm_64x64(
                 llmoo_nax_mma_16x32x16(C00, C01, A0, B0, B1);
                 if (use_bm128) llmoo_nax_mma_16x32x16(C10, C11, A1, B0, B1);
 
-                half4 b20 = Ws4[32u + fm][ks4], b21 = Ws4[40u + fm][ks4];
-                half4 b30 = Ws4[48u + fm][ks4], b31 = Ws4[56u + fm][ks4];
+                half4 b20 = Ws4[cur_b][32u + fm][ks4], b21 = Ws4[cur_b][40u + fm][ks4];
+                half4 b30 = Ws4[cur_b][48u + fm][ks4], b31 = Ws4[cur_b][56u + fm][ks4];
                 metal::vec<half, 8> B2, B3;
                 B2[0]=b20.x; B2[1]=b20.y; B2[2]=b20.z; B2[3]=b20.w;
                 B2[4]=b21.x; B2[5]=b21.y; B2[6]=b21.z; B2[7]=b21.w;
@@ -3261,10 +3537,14 @@ kernel void llmoo_gguf_qmm_64x64(
             }
         }
 
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (more) {
+            uint nxt_b = (it + 1u) & 1u;
+            llmoo_store_k64(kFmt, k0 + 64u, sub, raw0, &Ws4[nxt_b][r_b][0]);
+            llmoo_store_k64(kFmt, k0 + 64u, sub, raw1, &Ws4[nxt_b][r_b + 32u][0]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
-    // 3. Zero-TG-mem, zero-barrier direct register epilogue!
     #define LLMOO_NAX_STORE(CFRAG, JIDX, RM0, VR0, RM1, VR1) do { \
         uint c_base = n0 + (JIDX) * 16u + fn; \
         for (uint c = 0u; c < 4u; ++c) { \
@@ -3294,7 +3574,7 @@ kernel void llmoo_gguf_qmm_64x64(
 #endif
 }
 
-// High-occupancy BM=64, BN=32, BK=64 NAX QMM for N <= 2048 (saturates all 40 cores on attn_o & ffn_down!)
+// High-occupancy double-buffered staged BM=64/128, BN=32, BK=64 NAX QMM for N <= 2048!
 kernel void llmoo_gguf_qmm_64x32(
     const device half*     X    [[buffer(0)]],
     const device uint32_t* buf0 [[buffer(1)]],
@@ -3309,13 +3589,140 @@ kernel void llmoo_gguf_qmm_64x32(
     uint  lane                  [[thread_index_in_simdgroup]])
 {
 #if __METAL_VERSION__ >= 400
-    const bool has_bias = ((kAux & 1u) != 0u);
+    const bool has_bias  = ((kAux & 1u) != 0u);
+    const bool use_bm128 = ((kAux & 2u) != 0u);
     uint n0 = tgid.x * 32u;
-    uint m0 = tgid.y * 64u;
+    uint m0 = tgid.y * (use_bm128 ? 128u : 64u);
     if (m0 >= p.M || n0 >= p.N) return;
 
-    threadgroup half4 Ws4[32][18]; // ONLY 4,608 bytes TG mem -> 6+ TGs/core!
-    metal::vec<float, 8> C0(0.0f), C1(0.0f);
+    // Double-buffered Ws4[2][32][18] (16B-aligned stride 144B, matches MLX BK_padded=72) -> 1 barrier/K-tile!
+    threadgroup half4 Ws4[2][32][18];
+    metal::vec<float, 8> C00(0.0f), C01(0.0f);
+    metal::vec<float, 8> C10(0.0f), C11(0.0f);
+
+    uint qid    = lane >> 2;
+    uint fm     = ((qid & 4u) | ((lane >> 1) & 3u));
+    uint fn     = ((qid & 2u) | (lane & 1u)) * 4u;
+    uint fn4    = fn >> 2;
+    uint sg_off = sg * (use_bm128 ? 32u : 16u);
+    uint r0_m   = m0 + sg_off + fm;
+    uint r1_m   = r0_m + 8u;
+    uint r2_m   = r0_m + 16u;
+    uint r3_m   = r0_m + 24u;
+    bool v_r0   = (r0_m < p.M);
+    bool v_r1   = (r1_m < p.M);
+    bool v_r2   = use_bm128 && (r2_m < p.M);
+    bool v_r3   = use_bm128 && (r3_m < p.M);
+
+    uint n_loc  = lid >> 2;
+    uint sub    = lid & 3u;
+    uint row_w  = metal::min(n0 + n_loc, p.N - 1u);
+    uint K      = p.K;
+
+    const device half4* x_row0 = (const device half4*)(X + size_t(v_r0 ? r0_m : 0u) * K);
+    const device half4* x_row1 = (const device half4*)(X + size_t(v_r1 ? r1_m : 0u) * K);
+    const device half4* x_row2 = (const device half4*)(X + size_t(v_r2 ? r2_m : 0u) * K);
+    const device half4* x_row3 = (const device half4*)(X + size_t(v_r3 ? r3_m : 0u) * K);
+
+    GgufK64Raw raw0;
+    llmoo_fetch_k64(kFmt, row_w, 0u, K, sub, buf0, buf1, buf2, raw0);
+    llmoo_store_k64(kFmt, 0u, sub, raw0, &Ws4[0][n_loc][0]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint k0 = 0u, it = 0u; k0 < K; k0 += 64u, ++it) {
+        const bool more = (k0 + 64u < K);
+        if (more) {
+            llmoo_fetch_k64(kFmt, row_w, k0 + 64u, K, sub, buf0, buf1, buf2, raw0);
+        }
+
+        if (m0 + sg_off < p.M) {
+            uint k4 = k0 >> 2;
+            uint cur_b = it & 1u;
+            for (uint s = 0u; s < 4u; ++s) {
+                uint ks4 = s * 4u + fn4;
+                half4 a0 = v_r0 ? x_row0[k4 + ks4] : half4(0.0h);
+                half4 a1 = v_r1 ? x_row1[k4 + ks4] : half4(0.0h);
+                metal::vec<half, 8> A0;
+                A0[0]=a0.x; A0[1]=a0.y; A0[2]=a0.z; A0[3]=a0.w;
+                A0[4]=a1.x; A0[5]=a1.y; A0[6]=a1.z; A0[7]=a1.w;
+
+                half4 b00 = Ws4[cur_b][ 0u + fm][ks4], b01 = Ws4[cur_b][ 8u + fm][ks4];
+                half4 b10 = Ws4[cur_b][16u + fm][ks4], b11 = Ws4[cur_b][24u + fm][ks4];
+                metal::vec<half, 8> B0, B1;
+                B0[0]=b00.x; B0[1]=b00.y; B0[2]=b00.z; B0[3]=b00.w;
+                B0[4]=b01.x; B0[5]=b01.y; B0[6]=b01.z; B0[7]=b01.w;
+                B1[0]=b10.x; B1[1]=b10.y; B1[2]=b10.z; B1[3]=b10.w;
+                B1[4]=b11.x; B1[5]=b11.y; B1[6]=b11.z; B1[7]=b11.w;
+                llmoo_nax_mma_16x32x16(C00, C01, A0, B0, B1);
+
+                if (use_bm128) {
+                    half4 a2 = v_r2 ? x_row2[k4 + ks4] : half4(0.0h);
+                    half4 a3 = v_r3 ? x_row3[k4 + ks4] : half4(0.0h);
+                    metal::vec<half, 8> A1;
+                    A1[0]=a2.x; A1[1]=a2.y; A1[2]=a2.z; A1[3]=a2.w;
+                    A1[4]=a3.x; A1[5]=a3.y; A1[6]=a3.z; A1[7]=a3.w;
+                    llmoo_nax_mma_16x32x16(C10, C11, A1, B0, B1);
+                }
+            }
+        }
+
+        if (more) {
+            llmoo_store_k64(kFmt, k0 + 64u, sub, raw0, &Ws4[(it + 1u) & 1u][n_loc][0]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    #define LLMOO_NAX32_STORE(CFRAG, JIDX, RM0, VR0, RM1, VR1) do { \
+        uint c_base = n0 + (JIDX) * 16u + fn; \
+        for (uint c = 0u; c < 4u; ++c) { \
+            uint gn = c_base + c; \
+            if (gn < p.N) { \
+                float bv = has_bias ? float(bias[gn]) : 0.0f; \
+                if (VR0) Y[size_t(RM0) * p.N + gn] = half((CFRAG)[c] + bv); \
+                if (VR1) Y[size_t(RM1) * p.N + gn] = half((CFRAG)[4u + c] + bv); \
+            } \
+        } \
+    } while (0)
+
+    LLMOO_NAX32_STORE(C00, 0u, r0_m, v_r0, r1_m, v_r1);
+    LLMOO_NAX32_STORE(C01, 1u, r0_m, v_r0, r1_m, v_r1);
+    if (use_bm128) {
+        LLMOO_NAX32_STORE(C10, 0u, r2_m, v_r2, r3_m, v_r3);
+        LLMOO_NAX32_STORE(C11, 1u, r2_m, v_r2, r3_m, v_r3);
+    }
+    #undef LLMOO_NAX32_STORE
+#else
+    (void)X; (void)buf0; (void)buf1; (void)buf2; (void)bias; (void)Y;
+    (void)p; (void)tgid; (void)lid; (void)sg; (void)lane;
+#endif
+}
+
+// ============================================================================
+// 13b. Split-K Double-Buffered Staged BM=64, BN=32, BK=64 NAX QMM + FP16 Reduce
+//      Eliminates wave tail under-utilization for large-K, small-N projections (e.g. 6912->1152)!
+// ============================================================================
+kernel void llmoo_gguf_qmm_64x32_splitk(
+    const device half*          X       [[buffer(0)]],
+    const device uint32_t*      buf0    [[buffer(1)]],
+    const device uint32_t*      buf1    [[buffer(2)]],
+    const device uint32_t*      buf2    [[buffer(3)]],
+    device float*               partial [[buffer(4)]],
+    constant FdQmmSplitKParams& p       [[buffer(5)]],
+    uint3 tgid                          [[threadgroup_position_in_grid]],
+    uint  lid                           [[thread_index_in_threadgroup]],
+    uint  sg                            [[simdgroup_index_in_threadgroup]],
+    uint  lane                          [[thread_index_in_simdgroup]])
+{
+#if __METAL_VERSION__ >= 400
+    uint n0    = tgid.x * 32u;
+    uint m0    = tgid.y * 64u;
+    uint sp    = tgid.z;
+    uint k_beg = sp * p.k_per_split;
+    uint k_end = metal::min(k_beg + p.k_per_split, p.K);
+    if (m0 >= p.M || n0 >= p.N || k_beg >= k_end) return;
+
+    threadgroup half4 Ws4[2][32][18];
+    metal::vec<float, 8> C00(0.0f), C01(0.0f);
 
     uint qid    = lane >> 2;
     uint fm     = ((qid & 4u) | ((lane >> 1) & 3u));
@@ -3327,224 +3734,709 @@ kernel void llmoo_gguf_qmm_64x32(
     bool v_r0   = (r0_m < p.M);
     bool v_r1   = (r1_m < p.M);
 
-    uint n_loc  = lid >> 2;  // 0..31 (1 pass covers ALL 32 rows!)
+    uint n_loc  = lid >> 2;
     uint sub    = lid & 3u;
     uint row_w  = metal::min(n0 + n_loc, p.N - 1u);
     uint K      = p.K;
-    uint n_blk  = K >> 5;
-    uint n_sb   = K >> 8;
 
     const device half4* x_row0 = (const device half4*)(X + size_t(v_r0 ? r0_m : 0u) * K);
     const device half4* x_row1 = (const device half4*)(X + size_t(v_r1 ? r1_m : 0u) * K);
 
-    for (uint k0 = 0u; k0 < K; k0 += 64u) {
-        uint blk0 = k0 >> 5;
-        if (kFmt == 5u) {
-            uint sbi = k0 >> 8;
-            uint g   = (blk0 & 7u) >> 1;
-            const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 36u;
-            half2 dm = as_type<half2>(sb[0]);
-            uint sc0, mn0, sc1, mn1;
-            gguf_k4_scale_min(2u * g,      sb[1], sb[2], sb[3], sc0, mn0);
-            gguf_k4_scale_min(2u * g + 1u, sb[1], sb[2], sb[3], sc1, mn1);
-            float d0 = float(dm.x) * float(sc0), m0v = float(dm.y) * float(mn0);
-            float d1 = float(dm.x) * float(sc1), m1v = float(dm.y) * float(mn1);
-            uint32_t q0 = sb[4u + g * 8u + sub * 2u];
-            uint32_t q1 = sb[4u + g * 8u + sub * 2u + 1u];
-            Ws4[n_loc][sub * 2u]      = half4(float4(float((q0>>0u)&0xFu), float((q0>>8u)&0xFu), float((q0>>16u)&0xFu), float((q0>>24u)&0xFu)) * d0 - m0v);
-            Ws4[n_loc][sub * 2u + 1u] = half4(float4(float((q1>>0u)&0xFu), float((q1>>8u)&0xFu), float((q1>>16u)&0xFu), float((q1>>24u)&0xFu)) * d0 - m0v);
-            Ws4[n_loc][8u + sub * 2u] = half4(float4(float((q0>>4u)&0xFu), float((q0>>12u)&0xFu), float((q0>>20u)&0xFu), float((q0>>28u)&0xFu)) * d1 - m1v);
-            Ws4[n_loc][9u + sub * 2u] = half4(float4(float((q1>>4u)&0xFu), float((q1>>12u)&0xFu), float((q1>>20u)&0xFu), float((q1>>28u)&0xFu)) * d1 - m1v);
-        } else if (kFmt == 6u) {
-            uint sbi = k0 >> 8;
-            uint g   = (blk0 & 7u) >> 1;
-            uint sh0 = 2u * g, sh1 = sh0 + 1u;
-            const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 44u;
-            half2 dm = as_type<half2>(sb[0]);
-            uint sc0, mn0, sc1, mn1;
-            gguf_k4_scale_min(sh0, sb[1], sb[2], sb[3], sc0, mn0);
-            gguf_k4_scale_min(sh1, sb[1], sb[2], sb[3], sc1, mn1);
-            float d0 = float(dm.x) * float(sc0), m0v = float(dm.y) * float(mn0);
-            float d1 = float(dm.x) * float(sc1), m1v = float(dm.y) * float(mn1);
-            uint32_t qh0 = sb[4u  + sub * 2u];
-            uint32_t qh1 = sb[4u  + sub * 2u + 1u];
-            uint32_t q0  = sb[12u + g * 8u + sub * 2u];
-            uint32_t q1  = sb[12u + g * 8u + sub * 2u + 1u];
-            Ws4[n_loc][sub * 2u] = half4(float4(
-                float(((q0>> 0u)&0xFu)|(((qh0>>( 0u+sh0))&1u)<<4)),
-                float(((q0>> 8u)&0xFu)|(((qh0>>( 8u+sh0))&1u)<<4)),
-                float(((q0>>16u)&0xFu)|(((qh0>>(16u+sh0))&1u)<<4)),
-                float(((q0>>24u)&0xFu)|(((qh0>>(24u+sh0))&1u)<<4))) * d0 - m0v);
-            Ws4[n_loc][sub * 2u + 1u] = half4(float4(
-                float(((q1>> 0u)&0xFu)|(((qh1>>( 0u+sh0))&1u)<<4)),
-                float(((q1>> 8u)&0xFu)|(((qh1>>( 8u+sh0))&1u)<<4)),
-                float(((q1>>16u)&0xFu)|(((qh1>>(16u+sh0))&1u)<<4)),
-                float(((q1>>24u)&0xFu)|(((qh1>>(24u+sh0))&1u)<<4))) * d0 - m0v);
-            Ws4[n_loc][8u + sub * 2u] = half4(float4(
-                float(((q0>> 4u)&0xFu)|(((qh0>>( 0u+sh1))&1u)<<4)),
-                float(((q0>>12u)&0xFu)|(((qh0>>( 8u+sh1))&1u)<<4)),
-                float(((q0>>20u)&0xFu)|(((qh0>>(16u+sh1))&1u)<<4)),
-                float(((q0>>28u)&0xFu)|(((qh0>>(24u+sh1))&1u)<<4))) * d1 - m1v);
-            Ws4[n_loc][9u + sub * 2u] = half4(float4(
-                float(((q1>> 4u)&0xFu)|(((qh1>>( 0u+sh1))&1u)<<4)),
-                float(((q1>>12u)&0xFu)|(((qh1>>( 8u+sh1))&1u)<<4)),
-                float(((q1>>20u)&0xFu)|(((qh1>>(16u+sh1))&1u)<<4)),
-                float(((q1>>28u)&0xFu)|(((qh1>>(24u+sh1))&1u)<<4))) * d1 - m1v);
-        } else {
-            for (uint bk_h = 0u; bk_h < 2u; ++bk_h) {
-                uint blk  = blk0 + bk_h;
-                uint woff = bk_h * 8u;
-                if (kFmt == 0u) {
-                    float dv = float(((const device half*)buf1)[size_t(row_w) * n_blk + blk]);
-                    const device ulong* qs8 = (const device ulong*)buf0 + size_t(row_w) * (K >> 3);
-                    ulong q8 = qs8[blk * 4u + sub];
-                    Ws4[n_loc][woff + sub * 2u]      = half4(float4(as_type<char4>(uint(q8))) * dv);
-                    Ws4[n_loc][woff + sub * 2u + 1u] = half4(float4(as_type<char4>(uint(q8 >> 32))) * dv);
-                } else if (kFmt == 1u) {
-                    const device uint32_t* bp = buf0 + (size_t(row_w) * (K >> 6) + (blk >> 1)) * 11u;
-                    uint hp      = blk & 1u;
-                    uint32_t q4  = bp[hp * 4u + sub];
-                    uint32_t qhb = bp[8u + hp];
-                    half2 dd     = as_type<half2>(bp[10u]);
-                    float dv     = float(hp == 0u ? dd.x : dd.y);
-                    float mv     = -16.0f * dv;
-                    uint hb_lo = qhb >> (sub * 4u);
-                    uint hb_hi = qhb >> (16u + sub * 4u);
-                    Ws4[n_loc][woff + sub] = half4(float4(
-                        float(((q4>> 0u)&0xFu)|((hb_lo&1u)<<4)),
-                        float(((q4>> 8u)&0xFu)|((hb_lo&2u)<<3)),
-                        float(((q4>>16u)&0xFu)|((hb_lo&4u)<<2)),
-                        float(((q4>>24u)&0xFu)|((hb_lo&8u)<<1))) * dv + mv);
-                    Ws4[n_loc][woff + sub + 4u] = half4(float4(
-                        float(((q4>> 4u)&0xFu)|((hb_hi&1u)<<4)),
-                        float(((q4>>12u)&0xFu)|((hb_hi&2u)<<3)),
-                        float(((q4>>20u)&0xFu)|((hb_hi&4u)<<2)),
-                        float(((q4>>28u)&0xFu)|((hb_hi&8u)<<1))) * dv + mv);
-                } else if (kFmt == 2u) {
-                    uint32_t q4  = buf0[size_t(row_w) * (K >> 3) + blk * 4u + sub];
-                    uint32_t qhb = buf1[size_t(row_w) * n_blk + blk];
-                    uint hb_lo = qhb >> (sub * 4u);
-                    uint hb_hi = qhb >> (16u + sub * 4u);
-                    half2 dm = ((const device half2*)buf2)[size_t(row_w) * n_blk + blk];
-                    float dv = float(dm.x), mv = float(dm.y);
-                    Ws4[n_loc][woff + sub] = half4(float4(
-                        float(((q4>> 0u)&0xFu)|((hb_lo&1u)<<4)),
-                        float(((q4>> 8u)&0xFu)|((hb_lo&2u)<<3)),
-                        float(((q4>>16u)&0xFu)|((hb_lo&4u)<<2)),
-                        float(((q4>>24u)&0xFu)|((hb_lo&8u)<<1))) * dv + mv);
-                    Ws4[n_loc][woff + sub + 4u] = half4(float4(
-                        float(((q4>> 4u)&0xFu)|((hb_hi&1u)<<4)),
-                        float(((q4>>12u)&0xFu)|((hb_hi&2u)<<3)),
-                        float(((q4>>20u)&0xFu)|((hb_hi&4u)<<2)),
-                        float(((q4>>28u)&0xFu)|((hb_hi&8u)<<1))) * dv + mv);
-                } else if (kFmt == 3u || kFmt == 4u) {
-                    uint32_t q4 = buf0[size_t(row_w) * (K >> 3) + blk * 4u + sub];
-                    float dv, mv;
-                    if (kFmt == 3u) {
-                        dv = float(((const device half*)buf1)[size_t(row_w) * n_blk + blk]);
-                        mv = -8.0f * dv;
-                    } else {
-                        half2 dm = ((const device half2*)buf1)[size_t(row_w) * n_blk + blk];
-                        dv = float(dm.x); mv = float(dm.y);
-                    }
-                    Ws4[n_loc][woff + sub] = half4(float4(
-                        float((q4>> 0u)&0xFu), float((q4>> 8u)&0xFu),
-                        float((q4>>16u)&0xFu), float((q4>>24u)&0xFu)) * dv + mv);
-                    Ws4[n_loc][woff + sub + 4u] = half4(float4(
-                        float((q4>> 4u)&0xFu), float((q4>>12u)&0xFu),
-                        float((q4>>20u)&0xFu), float((q4>>28u)&0xFu)) * dv + mv);
-                } else if (kFmt == 7u) {
-                    uint sbi    = k0 >> 8;
-                    uint sb_sub = blk & 7u;
-                    uint half_b = sb_sub >> 2;
-                    uint qpart  = sb_sub & 3u;
-                    uint ql_row = half_b * 16u + (qpart & 1u) * 8u;
-                    uint ql_sh  = (qpart >> 1) * 4u;
-                    uint qh_sh  = qpart * 2u;
-                    const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 52u;
-                    float dv = float(((const device half*)buf1)[size_t(row_w) * n_sb + sbi]);
-                    const device int8_t* sc_ptr = (const device int8_t*)(sb + 48u);
-                    float d_sc = dv * float(sc_ptr[sb_sub * 2u + (sub >> 1)]);
-                    uint32_t ql0 = sb[ql_row + sub * 2u];
-                    uint32_t ql1 = sb[ql_row + sub * 2u + 1u];
-                    uint32_t qh0 = sb[32u + half_b * 8u + sub * 2u] >> qh_sh;
-                    uint32_t qh1 = sb[32u + half_b * 8u + sub * 2u + 1u] >> qh_sh;
-                    Ws4[n_loc][woff + sub * 2u] = half4((float4(
-                        float(((ql0>>( 0u+ql_sh))&0xFu)|(((qh0>> 0u)&3u)<<4)),
-                        float(((ql0>>( 8u+ql_sh))&0xFu)|(((qh0>> 8u)&3u)<<4)),
-                        float(((ql0>>(16u+ql_sh))&0xFu)|(((qh0>>16u)&3u)<<4)),
-                        float(((ql0>>(24u+ql_sh))&0xFu)|(((qh0>>24u)&3u)<<4))) - 32.0f) * d_sc);
-                    Ws4[n_loc][woff + sub * 2u + 1u] = half4((float4(
-                        float(((ql1>>( 0u+ql_sh))&0xFu)|(((qh1>> 0u)&3u)<<4)),
-                        float(((ql1>>( 8u+ql_sh))&0xFu)|(((qh1>> 8u)&3u)<<4)),
-                        float(((ql1>>(16u+ql_sh))&0xFu)|(((qh1>>16u)&3u)<<4)),
-                        float(((ql1>>(24u+ql_sh))&0xFu)|(((qh1>>24u)&3u)<<4))) - 32.0f) * d_sc);
-                } else {
-                    uint sbi = k0 >> 8;
-                    uint ib  = blk & 7u;
-                    const device uint32_t* sb = buf0 + (size_t(row_w) * n_sb + sbi) * 34u;
-                    uint32_t hdr0 = sb[0], sl = sb[1];
-                    float d_val = float(as_type<half>(ushort(hdr0 & 0xFFFFu)));
-                    uint sh = hdr0 >> 16;
-                    uint ls = ((sl >> (4u * ib)) & 0xFu) | (((sh >> (2u * ib)) & 3u) << 4);
-                    float dl = d_val * float(int(ls) - 32);
-                    uint32_t q4 = sb[2u + ib * 4u + sub];
-                    Ws4[n_loc][woff + sub] = half4(float4(
-                        float(kvalues_iq4nl[(q4>> 0u)&0xFu]),
-                        float(kvalues_iq4nl[(q4>> 8u)&0xFu]),
-                        float(kvalues_iq4nl[(q4>>16u)&0xFu]),
-                        float(kvalues_iq4nl[(q4>>24u)&0xFu])) * dl);
-                    Ws4[n_loc][woff + sub + 4u] = half4(float4(
-                        float(kvalues_iq4nl[(q4>> 4u)&0xFu]),
-                        float(kvalues_iq4nl[(q4>>12u)&0xFu]),
-                        float(kvalues_iq4nl[(q4>>20u)&0xFu]),
-                        float(kvalues_iq4nl[(q4>>28u)&0xFu])) * dl);
-                }
-            }
-        }
+    GgufK64Raw raw0;
+    llmoo_fetch_k64(kFmt, row_w, k_beg, K, sub, buf0, buf1, buf2, raw0);
+    llmoo_store_k64(kFmt, k_beg, sub, raw0, &Ws4[0][n_loc][0]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k0 = k_beg, it = 0u; k0 < k_end; k0 += 64u, ++it) {
+        const bool more = (k0 + 64u < k_end);
+        if (more) {
+            llmoo_fetch_k64(kFmt, row_w, k0 + 64u, K, sub, buf0, buf1, buf2, raw0);
+        }
 
         if (m0 + sg_off < p.M) {
             uint k4 = k0 >> 2;
+            uint cur_b = it & 1u;
             for (uint s = 0u; s < 4u; ++s) {
                 uint ks4 = s * 4u + fn4;
                 half4 a0 = v_r0 ? x_row0[k4 + ks4] : half4(0.0h);
                 half4 a1 = v_r1 ? x_row1[k4 + ks4] : half4(0.0h);
-                metal::vec<half, 8> A;
-                A[0]=a0.x; A[1]=a0.y; A[2]=a0.z; A[3]=a0.w;
-                A[4]=a1.x; A[5]=a1.y; A[6]=a1.z; A[7]=a1.w;
+                metal::vec<half, 8> A0;
+                A0[0]=a0.x; A0[1]=a0.y; A0[2]=a0.z; A0[3]=a0.w;
+                A0[4]=a1.x; A0[5]=a1.y; A0[6]=a1.z; A0[7]=a1.w;
 
-                half4 b00 = Ws4[ 0u + fm][ks4], b01 = Ws4[ 8u + fm][ks4];
-                half4 b10 = Ws4[16u + fm][ks4], b11 = Ws4[24u + fm][ks4];
+                half4 b00 = Ws4[cur_b][ 0u + fm][ks4], b01 = Ws4[cur_b][ 8u + fm][ks4];
+                half4 b10 = Ws4[cur_b][16u + fm][ks4], b11 = Ws4[cur_b][24u + fm][ks4];
                 metal::vec<half, 8> B0, B1;
                 B0[0]=b00.x; B0[1]=b00.y; B0[2]=b00.z; B0[3]=b00.w;
                 B0[4]=b01.x; B0[5]=b01.y; B0[6]=b01.z; B0[7]=b01.w;
                 B1[0]=b10.x; B1[1]=b10.y; B1[2]=b10.z; B1[3]=b10.w;
                 B1[4]=b11.x; B1[5]=b11.y; B1[6]=b11.z; B1[7]=b11.w;
-                llmoo_nax_mma_16x32x16(C0, C1, A, B0, B1);
+                llmoo_nax_mma_16x32x16(C00, C01, A0, B0, B1);
             }
         }
 
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (more) {
+            llmoo_store_k64(kFmt, k0 + 64u, sub, raw0, &Ws4[(it + 1u) & 1u][n_loc][0]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
-    for (uint j = 0u; j < 2u; ++j) {
-        uint c_base = n0 + j * 16u + fn;
-        metal::vec<float, 8> cf = (j == 0u) ? C0 : C1;
-        for (uint c = 0u; c < 4u; ++c) {
-            uint gn = c_base + c;
-            if (gn < p.N) {
-                float bv = has_bias ? float(bias[gn]) : 0.0f;
-                if (v_r0) Y[size_t(r0_m) * p.N + gn] = half(cf[c] + bv);
-                if (v_r1) Y[size_t(r1_m) * p.N + gn] = half(cf[4u + c] + bv);
-            }
+    device float* dst = partial + size_t(sp) * size_t(p.M) * size_t(p.N);
+    for (uint c = 0u; c < 4u; ++c) {
+        uint gn0 = n0 + fn + c;
+        if (gn0 < p.N) {
+            if (v_r0) dst[size_t(r0_m) * p.N + gn0] = C00[c];
+            if (v_r1) dst[size_t(r1_m) * p.N + gn0] = C00[4u + c];
+        }
+        uint gn1 = n0 + 16u + fn + c;
+        if (gn1 < p.N) {
+            if (v_r0) dst[size_t(r0_m) * p.N + gn1] = C01[c];
+            if (v_r1) dst[size_t(r1_m) * p.N + gn1] = C01[4u + c];
         }
     }
 #else
-    (void)X; (void)buf0; (void)buf1; (void)buf2; (void)bias; (void)Y;
+    (void)X; (void)buf0; (void)buf1; (void)buf2; (void)partial;
     (void)p; (void)tgid; (void)lid; (void)sg; (void)lane;
 #endif
+}
+
+kernel void llmoo_splitk_reduce_f16(
+    const device float*            partial [[buffer(0)]],
+    const device half*             bias    [[buffer(1)]],
+    device half*                   Y       [[buffer(2)]],
+    constant FdSplitKReduceParams& p       [[buffer(3)]],
+    uint gid                               [[thread_position_in_grid]])
+{
+    uint total = p.M * p.N;
+    if (gid >= total) return;
+    float acc = 0.0f;
+    for (uint s = 0u; s < p.n_splits; ++s) {
+        acc += partial[size_t(s) * total + gid];
+    }
+    if (p.has_bias != 0u) {
+        acc += float(bias[gid % p.N]);
+    }
+    Y[gid] = half(acc);
+}
+
+// ============================================================================
+// 14. Double-Buffered Staged 32-Col Fused Prefill Gate + Up + GeGLU/SwiGLU NAX QMM
+//     1 launch instead of 3, 1 barrier per K-tile, DRAM fetch overlapped w/ NAX MMA,
+//     2x X-reuse vs 16-col, applies GeGLU/SwiGLU directly in registers, writes [M, N] FP16 once!
+//     kAux: bit 0 = act_mode (0=SwiGLU, 1=GeGLU), bit 1 = has_gb, bit 2 = has_ub, bit 3 = use_bm128
+// ============================================================================
+kernel void llmoo_gguf_gateup_qmm(
+    const device half*          X      [[buffer(0)]],
+    const device uint32_t*      g_buf0 [[buffer(1)]],
+    const device uint32_t*      g_buf1 [[buffer(2)]],
+    const device uint32_t*      g_buf2 [[buffer(3)]],
+    const device uint32_t*      u_buf0 [[buffer(4)]],
+    const device uint32_t*      u_buf1 [[buffer(5)]],
+    const device uint32_t*      u_buf2 [[buffer(6)]],
+    const device half*          gate_b [[buffer(7)]],
+    const device half*          up_b   [[buffer(8)]],
+    device half*                Y      [[buffer(9)]],
+    constant FdGateUpQmmParams& p      [[buffer(10)]],
+    uint2 tgid                         [[threadgroup_position_in_grid]],
+    uint  lid                          [[thread_index_in_threadgroup]],
+    uint  sg                           [[simdgroup_index_in_threadgroup]],
+    uint  lane                         [[thread_index_in_simdgroup]])
+{
+#if __METAL_VERSION__ >= 400
+    const uint act_mode  = (kAux & 1u);
+    const bool has_gb    = ((kAux & 2u) != 0u);
+    const bool has_ub    = ((kAux & 4u) != 0u);
+    const bool use_bm128 = ((kAux & 8u) != 0u);
+
+    uint n0 = tgid.x * 32u;
+    uint m0 = tgid.y * (use_bm128 ? 128u : 64u);
+    if (m0 >= p.M || n0 >= p.N) return;
+
+    threadgroup half4 Wg4[2][32][18];
+    threadgroup half4 Wu4[2][32][18];
+
+    metal::vec<float, 8> CG00(0.0f), CG01(0.0f), CG10(0.0f), CG11(0.0f);
+    metal::vec<float, 8> CU00(0.0f), CU01(0.0f), CU10(0.0f), CU11(0.0f);
+
+    uint qid    = lane >> 2;
+    uint fm     = ((qid & 4u) | ((lane >> 1) & 3u));
+    uint fn     = ((qid & 2u) | (lane & 1u)) * 4u;
+    uint fn4    = fn >> 2;
+    uint sg_off = sg * (use_bm128 ? 32u : 16u);
+    uint r0_m   = m0 + sg_off + fm;
+    uint r1_m   = r0_m + 8u;
+    uint r2_m   = r0_m + 16u;
+    uint r3_m   = r0_m + 24u;
+    bool v_r0   = (r0_m < p.M);
+    bool v_r1   = (r1_m < p.M);
+    bool v_r2   = use_bm128 && (r2_m < p.M);
+    bool v_r3   = use_bm128 && (r3_m < p.M);
+
+    uint n_loc  = lid >> 2;
+    uint sub    = lid & 3u;
+    uint row_w  = metal::min(n0 + n_loc, p.N - 1u);
+    uint K      = p.K;
+
+    const device half4* x_row0 = (const device half4*)(X + size_t(v_r0 ? r0_m : 0u) * K);
+    const device half4* x_row1 = (const device half4*)(X + size_t(v_r1 ? r1_m : 0u) * K);
+    const device half4* x_row2 = (const device half4*)(X + size_t(v_r2 ? r2_m : 0u) * K);
+    const device half4* x_row3 = (const device half4*)(X + size_t(v_r3 ? r3_m : 0u) * K);
+
+    GgufK64Raw raw_g, raw_u;
+    llmoo_fetch_k64(kFmt, row_w, 0u, K, sub, g_buf0, g_buf1, g_buf2, raw_g);
+    llmoo_fetch_k64(kFmt, row_w, 0u, K, sub, u_buf0, u_buf1, u_buf2, raw_u);
+    llmoo_store_k64(kFmt, 0u, sub, raw_g, &Wg4[0][n_loc][0]);
+    llmoo_store_k64(kFmt, 0u, sub, raw_u, &Wu4[0][n_loc][0]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint k0 = 0u, it = 0u; k0 < K; k0 += 64u, ++it) {
+        const bool more = (k0 + 64u < K);
+        if (more) {
+            llmoo_fetch_k64(kFmt, row_w, k0 + 64u, K, sub, g_buf0, g_buf1, g_buf2, raw_g);
+            llmoo_fetch_k64(kFmt, row_w, k0 + 64u, K, sub, u_buf0, u_buf1, u_buf2, raw_u);
+        }
+
+        if (m0 + sg_off < p.M) {
+            uint k4 = k0 >> 2;
+            uint cur_b = it & 1u;
+            for (uint s = 0u; s < 4u; ++s) {
+                uint ks4 = s * 4u + fn4;
+                half4 a0 = v_r0 ? x_row0[k4 + ks4] : half4(0.0h);
+                half4 a1 = v_r1 ? x_row1[k4 + ks4] : half4(0.0h);
+                metal::vec<half, 8> A0;
+                A0[0]=a0.x; A0[1]=a0.y; A0[2]=a0.z; A0[3]=a0.w;
+                A0[4]=a1.x; A0[5]=a1.y; A0[6]=a1.z; A0[7]=a1.w;
+
+                metal::vec<half, 8> A1;
+                if (use_bm128) {
+                    half4 a2 = v_r2 ? x_row2[k4 + ks4] : half4(0.0h);
+                    half4 a3 = v_r3 ? x_row3[k4 + ks4] : half4(0.0h);
+                    A1[0]=a2.x; A1[1]=a2.y; A1[2]=a2.z; A1[3]=a2.w;
+                    A1[4]=a3.x; A1[5]=a3.y; A1[6]=a3.z; A1[7]=a3.w;
+                }
+
+                half4 bg00 = Wg4[cur_b][ 0u + fm][ks4], bg01 = Wg4[cur_b][ 8u + fm][ks4];
+                half4 bg10 = Wg4[cur_b][16u + fm][ks4], bg11 = Wg4[cur_b][24u + fm][ks4];
+                metal::vec<half, 8> BG0, BG1;
+                BG0[0]=bg00.x; BG0[1]=bg00.y; BG0[2]=bg00.z; BG0[3]=bg00.w;
+                BG0[4]=bg01.x; BG0[5]=bg01.y; BG0[6]=bg01.z; BG0[7]=bg01.w;
+                BG1[0]=bg10.x; BG1[1]=bg10.y; BG1[2]=bg10.z; BG1[3]=bg10.w;
+                BG1[4]=bg11.x; BG1[5]=bg11.y; BG1[6]=bg11.z; BG1[7]=bg11.w;
+                llmoo_nax_mma_16x32x16(CG00, CG01, A0, BG0, BG1);
+                if (use_bm128) llmoo_nax_mma_16x32x16(CG10, CG11, A1, BG0, BG1);
+
+                half4 bu00 = Wu4[cur_b][ 0u + fm][ks4], bu01 = Wu4[cur_b][ 8u + fm][ks4];
+                half4 bu10 = Wu4[cur_b][16u + fm][ks4], bu11 = Wu4[cur_b][24u + fm][ks4];
+                metal::vec<half, 8> BU0, BU1;
+                BU0[0]=bu00.x; BU0[1]=bu00.y; BU0[2]=bu00.z; BU0[3]=bu00.w;
+                BU0[4]=bu01.x; BU0[5]=bu01.y; BU0[6]=bu01.z; BU0[7]=bu01.w;
+                BU1[0]=bu10.x; BU1[1]=bu10.y; BU1[2]=bu10.z; BU1[3]=bu10.w;
+                BU1[4]=bu11.x; BU1[5]=bu11.y; BU1[6]=bu11.z; BU1[7]=bu11.w;
+                llmoo_nax_mma_16x32x16(CU00, CU01, A0, BU0, BU1);
+                if (use_bm128) llmoo_nax_mma_16x32x16(CU10, CU11, A1, BU0, BU1);
+            }
+        }
+
+        if (more) {
+            uint nxt_b = (it + 1u) & 1u;
+            llmoo_store_k64(kFmt, k0 + 64u, sub, raw_g, &Wg4[nxt_b][n_loc][0]);
+            llmoo_store_k64(kFmt, k0 + 64u, sub, raw_u, &Wu4[nxt_b][n_loc][0]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    #define LLMOO_NAX_GU_STORE(CGF, CUF, JIDX, RM0, VR0, RM1, VR1) do { \
+        uint c_base = n0 + (JIDX) * 16u + fn; \
+        for (uint c = 0u; c < 4u; ++c) { \
+            uint gn = c_base + c; \
+            if (gn < p.N) { \
+                float gb = has_gb ? float(gate_b[gn]) : 0.0f; \
+                float ub = has_ub ? float(up_b[gn])   : 0.0f; \
+                if (VR0) Y[size_t(RM0) * p.N + gn] = half(llmoo_act_gateup((CGF)[c] + gb, (CUF)[c] + ub, act_mode)); \
+                if (VR1) Y[size_t(RM1) * p.N + gn] = half(llmoo_act_gateup((CGF)[4u + c] + gb, (CUF)[4u + c] + ub, act_mode)); \
+            } \
+        } \
+    } while (0)
+
+    LLMOO_NAX_GU_STORE(CG00, CU00, 0u, r0_m, v_r0, r1_m, v_r1);
+    LLMOO_NAX_GU_STORE(CG01, CU01, 1u, r0_m, v_r0, r1_m, v_r1);
+    if (use_bm128) {
+        LLMOO_NAX_GU_STORE(CG10, CU10, 0u, r2_m, v_r2, r3_m, v_r3);
+        LLMOO_NAX_GU_STORE(CG11, CU11, 1u, r2_m, v_r2, r3_m, v_r3);
+    }
+    #undef LLMOO_NAX_GU_STORE
+#else
+    (void)X; (void)g_buf0; (void)g_buf1; (void)g_buf2; (void)u_buf0; (void)u_buf1; (void)u_buf2;
+    (void)gate_b; (void)up_b; (void)Y; (void)p; (void)tgid; (void)lid; (void)sg; (void)lane;
+#endif
+}
+
+// ============================================================================
+// 15. Double-Buffered Staged Fused Prefill QKV NAX QMM (homogeneous OR het_q50_q80!)
+//     kAux: bit 0 = het_q50_q80, bit 1 = has_bias, bit 2 = use_bm128
+// ============================================================================
+kernel void llmoo_gguf_qkv_qmm(
+    const device half*       X      [[buffer(0)]],
+    const device uint32_t*   qk0    [[buffer(1)]],
+    const device uint32_t*   qk1    [[buffer(2)]],
+    const device uint32_t*   qk2    [[buffer(3)]],
+    const device uint32_t*   v0     [[buffer(4)]],
+    const device uint32_t*   v1     [[buffer(5)]],
+    const device half*       bias   [[buffer(6)]],
+    device half*             Y_q    [[buffer(7)]],
+    device half*             Y_k    [[buffer(8)]],
+    device half*             Y_v    [[buffer(9)]],
+    constant FdQkvQmmParams& p      [[buffer(10)]],
+    uint2 tgid                      [[threadgroup_position_in_grid]],
+    uint  lid                       [[thread_index_in_threadgroup]],
+    uint  sg                        [[simdgroup_index_in_threadgroup]],
+    uint  lane                      [[thread_index_in_simdgroup]])
+{
+#if __METAL_VERSION__ >= 400
+    const bool is_het    = ((kAux & 1u) != 0u);
+    const bool has_bias  = ((kAux & 2u) != 0u);
+    const bool use_bm128 = ((kAux & 4u) != 0u);
+
+    const uint n_qk  = p.n_q + p.n_k;
+    const uint n_tot = n_qk + p.n_v;
+    uint n0 = tgid.x * 32u;
+    uint m0 = tgid.y * (use_bm128 ? 128u : 64u);
+    if (m0 >= p.M || n0 >= n_tot) return;
+
+    const bool use_het_v = is_het && (n0 >= n_qk);
+
+    threadgroup half4 Ws4[2][32][18];
+    metal::vec<float, 8> C00(0.0f), C01(0.0f);
+    metal::vec<float, 8> C10(0.0f), C11(0.0f);
+
+    uint qid    = lane >> 2;
+    uint fm     = ((qid & 4u) | ((lane >> 1) & 3u));
+    uint fn     = ((qid & 2u) | (lane & 1u)) * 4u;
+    uint fn4    = fn >> 2;
+    uint sg_off = sg * (use_bm128 ? 32u : 16u);
+    uint r0_m   = m0 + sg_off + fm;
+    uint r1_m   = r0_m + 8u;
+    uint r2_m   = r0_m + 16u;
+    uint r3_m   = r0_m + 24u;
+    bool v_r0   = (r0_m < p.M);
+    bool v_r1   = (r1_m < p.M);
+    bool v_r2   = use_bm128 && (r2_m < p.M);
+    bool v_r3   = use_bm128 && (r3_m < p.M);
+
+    uint n_loc  = lid >> 2;
+    uint sub    = lid & 3u;
+    uint row_w  = use_het_v ? metal::min((n0 - n_qk) + n_loc, p.n_v - 1u)
+                            : metal::min(n0 + n_loc, (is_het ? n_qk : n_tot) - 1u);
+    uint K      = p.K;
+
+    const device half4* x_row0 = (const device half4*)(X + size_t(v_r0 ? r0_m : 0u) * K);
+    const device half4* x_row1 = (const device half4*)(X + size_t(v_r1 ? r1_m : 0u) * K);
+    const device half4* x_row2 = (const device half4*)(X + size_t(v_r2 ? r2_m : 0u) * K);
+    const device half4* x_row3 = (const device half4*)(X + size_t(v_r3 ? r3_m : 0u) * K);
+
+    GgufK64Raw raw0;
+    if (use_het_v) {
+        llmoo_fetch_k64(0u, row_w, 0u, K, sub, v0, v1, qk2, raw0);
+        llmoo_store_k64(0u, 0u, sub, raw0, &Ws4[0][n_loc][0]);
+    } else {
+        llmoo_fetch_k64(kFmt, row_w, 0u, K, sub, qk0, qk1, qk2, raw0);
+        llmoo_store_k64(kFmt, 0u, sub, raw0, &Ws4[0][n_loc][0]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint k0 = 0u, it = 0u; k0 < K; k0 += 64u, ++it) {
+        const bool more = (k0 + 64u < K);
+        if (more) {
+            if (use_het_v) llmoo_fetch_k64(0u, row_w, k0 + 64u, K, sub, v0, v1, qk2, raw0);
+            else           llmoo_fetch_k64(kFmt, row_w, k0 + 64u, K, sub, qk0, qk1, qk2, raw0);
+        }
+
+        if (m0 + sg_off < p.M) {
+            uint k4 = k0 >> 2;
+            uint cur_b = it & 1u;
+            for (uint s = 0u; s < 4u; ++s) {
+                uint ks4 = s * 4u + fn4;
+                half4 a0 = v_r0 ? x_row0[k4 + ks4] : half4(0.0h);
+                half4 a1 = v_r1 ? x_row1[k4 + ks4] : half4(0.0h);
+                metal::vec<half, 8> A0;
+                A0[0]=a0.x; A0[1]=a0.y; A0[2]=a0.z; A0[3]=a0.w;
+                A0[4]=a1.x; A0[5]=a1.y; A0[6]=a1.z; A0[7]=a1.w;
+
+                half4 b00 = Ws4[cur_b][ 0u + fm][ks4], b01 = Ws4[cur_b][ 8u + fm][ks4];
+                half4 b10 = Ws4[cur_b][16u + fm][ks4], b11 = Ws4[cur_b][24u + fm][ks4];
+                metal::vec<half, 8> B0, B1;
+                B0[0]=b00.x; B0[1]=b00.y; B0[2]=b00.z; B0[3]=b00.w;
+                B0[4]=b01.x; B0[5]=b01.y; B0[6]=b01.z; B0[7]=b01.w;
+                B1[0]=b10.x; B1[1]=b10.y; B1[2]=b10.z; B1[3]=b10.w;
+                B1[4]=b11.x; B1[5]=b11.y; B1[6]=b11.z; B1[7]=b11.w;
+                llmoo_nax_mma_16x32x16(C00, C01, A0, B0, B1);
+
+                if (use_bm128) {
+                    half4 a2 = v_r2 ? x_row2[k4 + ks4] : half4(0.0h);
+                    half4 a3 = v_r3 ? x_row3[k4 + ks4] : half4(0.0h);
+                    metal::vec<half, 8> A1;
+                    A1[0]=a2.x; A1[1]=a2.y; A1[2]=a2.z; A1[3]=a2.w;
+                    A1[4]=a3.x; A1[5]=a3.y; A1[6]=a3.z; A1[7]=a3.w;
+                    llmoo_nax_mma_16x32x16(C10, C11, A1, B0, B1);
+                }
+            }
+        }
+
+        if (more) {
+            uint nxt_b = (it + 1u) & 1u;
+            if (use_het_v) llmoo_store_k64(0u, k0 + 64u, sub, raw0, &Ws4[nxt_b][n_loc][0]);
+            else           llmoo_store_k64(kFmt, k0 + 64u, sub, raw0, &Ws4[nxt_b][n_loc][0]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    device half* dst_buf;
+    uint         dst_stride;
+    uint         dst_col0;
+    if (n0 < p.n_q) {
+        dst_buf    = Y_q;
+        dst_stride = p.n_q;
+        dst_col0   = n0;
+    } else if (n0 < n_qk) {
+        dst_buf    = Y_k;
+        dst_stride = p.n_k;
+        dst_col0   = n0 - p.n_q;
+    } else {
+        dst_buf    = Y_v;
+        dst_stride = p.n_v;
+        dst_col0   = n0 - n_qk;
+    }
+
+    #define LLMOO_NAX_QKV_STORE(CFRAG, JIDX, RM0, VR0, RM1, VR1) do { \
+        uint loc_base = dst_col0 + (JIDX) * 16u + fn; \
+        uint glb_base = n0       + (JIDX) * 16u + fn; \
+        for (uint c = 0u; c < 4u; ++c) { \
+            uint lc = loc_base + c; \
+            if (lc < dst_stride) { \
+                float bv = has_bias ? float(bias[glb_base + c]) : 0.0f; \
+                if (VR0) dst_buf[size_t(RM0) * dst_stride + lc] = half((CFRAG)[c] + bv); \
+                if (VR1) dst_buf[size_t(RM1) * dst_stride + lc] = half((CFRAG)[4u + c] + bv); \
+            } \
+        } \
+    } while (0)
+
+    LLMOO_NAX_QKV_STORE(C00, 0u, r0_m, v_r0, r1_m, v_r1);
+    LLMOO_NAX_QKV_STORE(C01, 1u, r0_m, v_r0, r1_m, v_r1);
+    if (use_bm128) {
+        LLMOO_NAX_QKV_STORE(C10, 0u, r2_m, v_r2, r3_m, v_r3);
+        LLMOO_NAX_QKV_STORE(C11, 1u, r2_m, v_r2, r3_m, v_r3);
+    }
+    #undef LLMOO_NAX_QKV_STORE
+#else
+    (void)X; (void)qk0; (void)qk1; (void)qk2; (void)v0; (void)v1; (void)bias;
+    (void)Y_q; (void)Y_k; (void)Y_v; (void)p; (void)tgid; (void)lid; (void)sg; (void)lane;
+#endif
+}
+
+// ============================================================================
+// 16. High-Parallelism Direct Metal Prefill Causal Online Flash-GQA (HD=64/128/256)
+//     Grid = (L_q, n_head, 1), TG = (128, 1, 1) [4 SGs] -> 512+ TGs on 40-core GPU!
+//     Reads Q[1,H,L,HD] & KV[1,Hkv,Cap,HD] zero-copy, writes Out[1,L,H*HD] directly (no transpose!)
+//     Supports sliding-window ring buffers (rlen > 0) AND logit softcap (> 0) natively!
+// ============================================================================
+template <uint HD>
+kernel void fd_prefill_gqa_tmpl(
+    const device half*          Q   [[buffer(0)]],
+    const device half*          K   [[buffer(1)]],
+    const device half*          V   [[buffer(2)]],
+    device half*                Out [[buffer(3)]],
+    constant FdPrefillGqaParams& p  [[buffer(4)]],
+    uint2 tgid                      [[threadgroup_position_in_grid]],
+    uint  lid                       [[thread_index_in_threadgroup]],
+    uint  sg                        [[simdgroup_index_in_threadgroup]],
+    uint  lane                      [[thread_index_in_simdgroup]])
+{
+    constexpr uint E = HD / 32u;
+    uint qi = tgid.x;
+    uint qh = tgid.y;
+    if (qi >= p.L_q || qh >= p.n_head) return;
+
+    uint kv_h  = qh / p.gqa_group;
+    uint q_pos = p.eff_n_past + qi;
+    uint k_lo  = (p.rlen > 0u && (q_pos + 1u) > p.rlen) ? (q_pos + 1u - p.rlen) : 0u;
+    uint k_hi  = q_pos;
+    bool use_ring_mod = (p.rlen > 0u && p.k_buf_len == p.rlen);
+    bool has_cap = (p.softcap > 0.0f);
+    float inv_cap = has_cap ? (1.0f / p.softcap) : 0.0f;
+    float q_mult  = has_cap ? p.attn_scale : (p.attn_scale * 1.4426950408889634f);
+
+    const device half* q_ptr  = Q + size_t(qh) * p.q_h_stride + size_t(qi) * p.q_l_stride;
+    const device half* k_base = K + size_t(kv_h) * p.k_h_stride;
+    const device half* v_base = V + size_t(kv_h) * p.v_h_stride;
+
+    threadgroup float tg_m[4];
+    threadgroup float tg_l[4];
+    threadgroup float tg_o[4u * HD];
+
+    float m_sg = -INFINITY;
+    float l_sg = 0.0f;
+
+    if (E == 8u) {
+        const device half4* q4p = (const device half4*)(q_ptr + lane * 8u);
+        float4 q0 = float4(q4p[0]) * q_mult;
+        float4 q1 = float4(q4p[1]) * q_mult;
+        float4 o0 = float4(0.0f), o1 = float4(0.0f);
+        for (uint j = k_lo + sg; j <= k_hi; j += 4u) {
+            uint ks = use_ring_mod ? (j % p.rlen) : j;
+            const device half4* kr = (const device half4*)(k_base + size_t(ks) * p.k_l_stride + lane * 8u);
+            const device half4* vr = (const device half4*)(v_base + size_t(ks) * p.v_l_stride + lane * 8u);
+            float4 k0 = float4(kr[0]), k1 = float4(kr[1]);
+            float4 v0 = float4(vr[0]), v1 = float4(vr[1]);
+            float dot = simd_sum(metal::dot(q0, k0) + metal::dot(q1, k1));
+            if (has_cap) dot = p.softcap * metal::tanh(dot * inv_cap) * 1.4426950408889634f;
+            float m_new = metal::max(m_sg, dot);
+            float alpha = (m_sg == -INFINITY) ? 0.0f : metal::exp2(m_sg - m_new);
+            float w     = metal::exp2(dot - m_new);
+            l_sg = l_sg * alpha + w;
+            m_sg = m_new;
+            o0 = metal::fma(float4(w), v0, o0 * alpha);
+            o1 = metal::fma(float4(w), v1, o1 * alpha);
+        }
+        threadgroup float4* to4 = (threadgroup float4*)(tg_o + sg * HD);
+        to4[lane * 2u]      = o0;
+        to4[lane * 2u + 1u] = o1;
+    } else if (E == 4u) {
+        float4 q0 = float4(((const device half4*)(q_ptr + lane * 4u))[0]) * q_mult;
+        float4 o0 = float4(0.0f);
+        for (uint j = k_lo + sg; j <= k_hi; j += 4u) {
+            uint ks = use_ring_mod ? (j % p.rlen) : j;
+            float4 k0 = float4(((const device half4*)(k_base + size_t(ks) * p.k_l_stride + lane * 4u))[0]);
+            float4 v0 = float4(((const device half4*)(v_base + size_t(ks) * p.v_l_stride + lane * 4u))[0]);
+            float dot = simd_sum(metal::dot(q0, k0));
+            if (has_cap) dot = p.softcap * metal::tanh(dot * inv_cap) * 1.4426950408889634f;
+            float m_new = metal::max(m_sg, dot);
+            float alpha = (m_sg == -INFINITY) ? 0.0f : metal::exp2(m_sg - m_new);
+            float w     = metal::exp2(dot - m_new);
+            l_sg = l_sg * alpha + w;
+            m_sg = m_new;
+            o0 = metal::fma(float4(w), v0, o0 * alpha);
+        }
+        ((threadgroup float4*)(tg_o + sg * HD))[lane] = o0;
+    } else {
+        float2 q0 = float2(((const device half2*)(q_ptr + lane * 2u))[0]) * q_mult;
+        float2 o0 = float2(0.0f);
+        for (uint j = k_lo + sg; j <= k_hi; j += 4u) {
+            uint ks = use_ring_mod ? (j % p.rlen) : j;
+            float2 k0 = float2(((const device half2*)(k_base + size_t(ks) * p.k_l_stride + lane * 2u))[0]);
+            float2 v0 = float2(((const device half2*)(v_base + size_t(ks) * p.v_l_stride + lane * 2u))[0]);
+            float dot = simd_sum(metal::dot(q0, k0));
+            if (has_cap) dot = p.softcap * metal::tanh(dot * inv_cap) * 1.4426950408889634f;
+            float m_new = metal::max(m_sg, dot);
+            float alpha = (m_sg == -INFINITY) ? 0.0f : metal::exp2(m_sg - m_new);
+            float w     = metal::exp2(dot - m_new);
+            l_sg = l_sg * alpha + w;
+            m_sg = m_new;
+            o0 = metal::fma(float2(w), v0, o0 * alpha);
+        }
+        tg_o[sg * HD + lane * 2u]      = o0.x;
+        tg_o[sg * HD + lane * 2u + 1u] = o0.y;
+    }
+
+    if (lane == 0u) {
+        tg_m[sg] = m_sg;
+        tg_l[sg] = l_sg;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m_glob = metal::max(metal::max(tg_m[0], tg_m[1]), metal::max(tg_m[2], tg_m[3]));
+    float w0 = (tg_l[0] > 0.0f) ? metal::exp2(tg_m[0] - m_glob) : 0.0f;
+    float w1 = (tg_l[1] > 0.0f) ? metal::exp2(tg_m[1] - m_glob) : 0.0f;
+    float w2 = (tg_l[2] > 0.0f) ? metal::exp2(tg_m[2] - m_glob) : 0.0f;
+    float w3 = (tg_l[3] > 0.0f) ? metal::exp2(tg_m[3] - m_glob) : 0.0f;
+    float inv_l = 1.0f / (tg_l[0] * w0 + tg_l[1] * w1 + tg_l[2] * w2 + tg_l[3] * w3);
+
+    device half* dst = Out + size_t(qi) * size_t(p.n_head) * HD + size_t(qh) * HD;
+    for (uint c = lid; c < HD; c += 128u) {
+        float acc = tg_o[0u * HD + c] * w0 + tg_o[1u * HD + c] * w1
+                  + tg_o[2u * HD + c] * w2 + tg_o[3u * HD + c] * w3;
+        dst[c] = half(acc * inv_l);
+    }
+}
+
+template [[host_name("llmoo_prefill_gqa_hd64")]]  [[kernel]] decltype(fd_prefill_gqa_tmpl<64u>)  fd_prefill_gqa_tmpl<64u>;
+template [[host_name("llmoo_prefill_gqa_hd128")]] [[kernel]] decltype(fd_prefill_gqa_tmpl<128u>) fd_prefill_gqa_tmpl<128u>;
+template [[host_name("llmoo_prefill_gqa_hd256")]] [[kernel]] decltype(fd_prefill_gqa_tmpl<256u>) fd_prefill_gqa_tmpl<256u>;
+
+// ============================================================================
+// 17. Direct Metal Multi-Row Vectorized half4 Sandwich Norm & Residual+RMSNorm
+//     Register-cached for D <= 4096 (0 DRAM re-reads of branch or x_out!)
+//     Replaces 52+ mx::fast::metal_kernel CustomKernel calls per prefill!
+// ============================================================================
+kernel void llmoo_postnorm_res_prenorm_batch(
+    const device half*          x      [[buffer(0)]],
+    const device half*          branch [[buffer(1)]],
+    const device half*          w_post [[buffer(2)]],
+    const device half*          w_pre  [[buffer(3)]],
+    device half*                x_out  [[buffer(4)]],
+    device half*                h_out  [[buffer(5)]],
+    constant FdBatchNormParams& p      [[buffer(6)]],
+    uint  tgid                         [[threadgroup_position_in_grid]],
+    uint  lid                          [[thread_index_in_threadgroup]],
+    uint  sg                           [[simdgroup_index_in_threadgroup]],
+    uint  lane                         [[thread_index_in_simdgroup]])
+{
+    if (tgid >= p.n_rows) return;
+    threadgroup float sg_sum_post[4];
+    threadgroup float sg_sum_pre[4];
+    uint D = p.D;
+    size_t row_off = size_t(tgid) * D;
+
+    if (((D & 3u) == 0u) && (D <= 4096u)) {
+        uint D4 = D >> 2;
+        const device half4* x4  = (const device half4*)(x      + row_off);
+        const device half4* br4 = (const device half4*)(branch + row_off);
+        const device half4* wp4 = (const device half4*)(w_post);
+        const device half4* wn4 = (const device half4*)(w_pre);
+        device half4*       xo4 = (device half4*)(x_out + row_off);
+        device half4*       ho4 = (device half4*)(h_out + row_off);
+
+        float4 br_reg[8];
+        float acc_post = 0.0f;
+        uint n_it = 0u;
+        for (uint c = lid; c < D4; c += 128u, ++n_it) {
+            float4 bv = float4(br4[c]);
+            br_reg[n_it] = bv;
+            acc_post += metal::dot(bv, bv);
+        }
+        acc_post = simd_sum(acc_post);
+        if (lane == 0u) sg_sum_post[sg] = acc_post;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot_post = simd_sum((lane < 4u) ? sg_sum_post[lane] : 0.0f);
+        float inv_post = metal::precise::rsqrt(tot_post / float(D) + p.eps);
+
+        float4 x_reg[8];
+        float acc_pre = 0.0f;
+        uint i = 0u;
+        for (uint c = lid; c < D4; c += 128u, ++i) {
+            float4 post_v = float4(half4(br_reg[i] * inv_post * float4(wp4[c])));
+            half4  xn     = half4(float4(x4[c]) + post_v);
+            xo4[c]        = xn;
+            float4 xf     = float4(xn);
+            x_reg[i]      = xf;
+            acc_pre      += metal::dot(xf, xf);
+        }
+        acc_pre = simd_sum(acc_pre);
+        if (lane == 0u) sg_sum_pre[sg] = acc_pre;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot_pre = simd_sum((lane < 4u) ? sg_sum_pre[lane] : 0.0f);
+        float inv_pre = metal::precise::rsqrt(tot_pre / float(D) + p.eps);
+
+        i = 0u;
+        for (uint c = lid; c < D4; c += 128u, ++i) {
+            ho4[c] = half4(x_reg[i] * inv_pre * float4(wn4[c]));
+        }
+        return;
+    }
+
+    const device half* xr  = x + row_off;
+    const device half* brr = branch + row_off;
+    device half*       xor_ = x_out + row_off;
+    device half*       hor_ = h_out + row_off;
+
+    float acc_post = 0.0f;
+    for (uint c = lid; c < D; c += 128u) {
+        float bv = float(brr[c]);
+        acc_post += bv * bv;
+    }
+    acc_post = simd_sum(acc_post);
+    if (lane == 0u) sg_sum_post[sg] = acc_post;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot_post = simd_sum((lane < 4u) ? sg_sum_post[lane] : 0.0f);
+    float inv_post = metal::precise::rsqrt(tot_post / float(D) + p.eps);
+
+    float acc_pre = 0.0f;
+    for (uint c = lid; c < D; c += 128u) {
+        float post_v = float(half(float(brr[c]) * inv_post * float(w_post[c])));
+        half  xn     = half(float(xr[c]) + post_v);
+        xor_[c]      = xn;
+        float xf     = float(xn);
+        acc_pre     += xf * xf;
+    }
+    acc_pre = simd_sum(acc_pre);
+    if (lane == 0u) sg_sum_pre[sg] = acc_pre;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot_pre = simd_sum((lane < 4u) ? sg_sum_pre[lane] : 0.0f);
+    float inv_pre = metal::precise::rsqrt(tot_pre / float(D) + p.eps);
+
+    for (uint c = lid; c < D; c += 128u) {
+        hor_[c] = half(float(xor_[c]) * inv_pre * float(w_pre[c]));
+    }
+}
+
+kernel void llmoo_res_rmsnorm_batch(
+    const device half*          x      [[buffer(0)]],
+    const device half*          branch [[buffer(1)]],
+    const device half*          w_pre  [[buffer(2)]],
+    device half*                x_out  [[buffer(3)]],
+    device half*                h_out  [[buffer(4)]],
+    constant FdBatchNormParams& p      [[buffer(5)]],
+    uint  tgid                         [[threadgroup_position_in_grid]],
+    uint  lid                          [[thread_index_in_threadgroup]],
+    uint  sg                           [[simdgroup_index_in_threadgroup]],
+    uint  lane                         [[thread_index_in_simdgroup]])
+{
+    if (tgid >= p.n_rows) return;
+    threadgroup float sg_sums[4];
+    uint D = p.D;
+    size_t row_off = size_t(tgid) * D;
+
+    if (((D & 3u) == 0u) && (D <= 4096u)) {
+        uint D4 = D >> 2;
+        const device half4* x4  = (const device half4*)(x      + row_off);
+        const device half4* br4 = (const device half4*)(branch + row_off);
+        const device half4* wn4 = (const device half4*)(w_pre);
+        device half4*       xo4 = (device half4*)(x_out + row_off);
+        device half4*       ho4 = (device half4*)(h_out + row_off);
+
+        float4 x_reg[8];
+        float acc = 0.0f;
+        uint n_it = 0u;
+        for (uint c = lid; c < D4; c += 128u, ++n_it) {
+            half4  xn = half4(float4(x4[c]) + float4(br4[c]));
+            xo4[c]    = xn;
+            float4 xf = float4(xn);
+            x_reg[n_it] = xf;
+            acc += metal::dot(xf, xf);
+        }
+        acc = simd_sum(acc);
+        if (lane == 0u) sg_sums[sg] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = simd_sum((lane < 4u) ? sg_sums[lane] : 0.0f);
+        float inv = metal::precise::rsqrt(tot / float(D) + p.eps);
+
+        uint i = 0u;
+        for (uint c = lid; c < D4; c += 128u, ++i) {
+            ho4[c] = half4(x_reg[i] * inv * float4(wn4[c]));
+        }
+        return;
+    }
+
+    const device half* xr  = x + row_off;
+    const device half* brr = branch + row_off;
+    device half*       xor_ = x_out + row_off;
+    device half*       hor_ = h_out + row_off;
+
+    float acc = 0.0f;
+    for (uint c = lid; c < D; c += 128u) {
+        half  xn = half(float(xr[c]) + float(brr[c]));
+        xor_[c]  = xn;
+        float xf = float(xn);
+        acc     += xf * xf;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) sg_sums[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = simd_sum((lane < 4u) ? sg_sums[lane] : 0.0f);
+    float inv = metal::precise::rsqrt(tot / float(D) + p.eps);
+
+    for (uint c = lid; c < D; c += 128u) {
+        hor_[c] = half(float(xor_[c]) * inv * float(w_pre[c]));
+    }
 }
 )METAL";
 
@@ -3559,6 +4451,12 @@ struct LlmooDirectMetalPipelines {
     MTL::ComputePipelineState* rmsnorm             = nullptr;
     MTL::ComputePipelineState* logit_softcap       = nullptr;
     MTL::ComputePipelineState* argmax_final        = nullptr;
+    MTL::ComputePipelineState* splitk_reduce_f16   = nullptr;
+    MTL::ComputePipelineState* prefill_gqa_64      = nullptr;
+    MTL::ComputePipelineState* prefill_gqa_128     = nullptr;
+    MTL::ComputePipelineState* prefill_gqa_256     = nullptr;
+    MTL::ComputePipelineState* postnorm_res_batch  = nullptr;
+    MTL::ComputePipelineState* res_rmsnorm_batch   = nullptr;
 
     mutable std::mutex mtx_;
     mutable std::unordered_map<uint64_t, MTL::ComputePipelineState*> spec_cache_;
@@ -3606,8 +4504,17 @@ struct LlmooDirectMetalPipelines {
     MTL::ComputePipelineState* get_qmm_64x64(mx::Stream s, uint32_t fmt, uint32_t has_bias, uint32_t use_bm128 = 0u) const {
         return get_spec(s, "llmoo_gguf_qmm_64x64", 8u, fmt, (use_bm128 << 1) | has_bias);
     }
-    MTL::ComputePipelineState* get_qmm_64x32(mx::Stream s, uint32_t fmt, uint32_t has_bias) const {
-        return get_spec(s, "llmoo_gguf_qmm_64x32", 9u, fmt, has_bias);
+    MTL::ComputePipelineState* get_qmm_64x32(mx::Stream s, uint32_t fmt, uint32_t has_bias, uint32_t use_bm128 = 0u) const {
+        return get_spec(s, "llmoo_gguf_qmm_64x32", 9u, fmt, (use_bm128 << 1) | has_bias);
+    }
+    MTL::ComputePipelineState* get_gateup_qmm(mx::Stream s, uint32_t fmt, uint32_t act_mode, uint32_t has_bias, uint32_t use_bm128 = 0u) const {
+        return get_spec(s, "llmoo_gguf_gateup_qmm", 10u, fmt, (use_bm128 << 3) | ((has_bias & 3u) << 1) | (act_mode & 1u));
+    }
+    MTL::ComputePipelineState* get_qkv_qmm(mx::Stream s, uint32_t fmt, uint32_t het, uint32_t has_bias, uint32_t use_bm128 = 0u) const {
+        return get_spec(s, "llmoo_gguf_qkv_qmm", 11u, fmt, (use_bm128 << 2) | ((has_bias & 1u) << 1) | (het & 1u));
+    }
+    MTL::ComputePipelineState* get_qmm_64x32_splitk(mx::Stream s, uint32_t fmt) const {
+        return get_spec(s, "llmoo_gguf_qmm_64x32_splitk", 12u, fmt, 0u);
     }
 
     static const LlmooDirectMetalPipelines& get(mx::Stream s) {
@@ -3615,9 +4522,9 @@ struct LlmooDirectMetalPipelines {
         static std::once_flag once;
         std::call_once(once, [&]() {
             auto& d = mx::metal::device(s.device);
-            p.lib = d.get_library("llmoo_fast_decode_v15", []() {
+            p.lib = d.get_library("llmoo_fast_decode_v20", []() {
                 std::string src;
-                src.reserve(78000);
+                src.reserve(128000);
                 src += "#include <metal_stdlib>\n#include <metal_simdgroup>\n";
                 src += "#if __METAL_VERSION__ >= 400\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n#endif\n";
                 src += "using namespace metal;\n";
@@ -3634,6 +4541,12 @@ struct LlmooDirectMetalPipelines {
             p.rmsnorm              = d.get_kernel("llmoo_fd_rmsnorm", p.lib);
             p.logit_softcap        = d.get_kernel("llmoo_fd_logit_softcap", p.lib);
             p.argmax_final         = d.get_kernel("llmoo_fd_argmax_final", p.lib);
+            p.splitk_reduce_f16    = d.get_kernel("llmoo_splitk_reduce_f16", p.lib);
+            p.prefill_gqa_64       = d.get_kernel("llmoo_prefill_gqa_hd64", p.lib);
+            p.prefill_gqa_128      = d.get_kernel("llmoo_prefill_gqa_hd128", p.lib);
+            p.prefill_gqa_256      = d.get_kernel("llmoo_prefill_gqa_hd256", p.lib);
+            p.postnorm_res_batch   = d.get_kernel("llmoo_postnorm_res_prenorm_batch", p.lib);
+            p.res_rmsnorm_batch    = d.get_kernel("llmoo_res_rmsnorm_batch", p.lib);
         });
         return p;
     }
@@ -3671,8 +4584,8 @@ private:
 
 class LlmooGgufQmmPrimitive final : public mx::Primitive {
 public:
-    LlmooGgufQmmPrimitive(mx::Stream s, FdQmmParams params)
-        : mx::Primitive(s), params_(params) {}
+    LlmooGgufQmmPrimitive(mx::Stream s, FdQmmParams params, uint32_t splitk_override = 0u)
+        : mx::Primitive(s), params_(params), splitk_override_(splitk_override) {}
 
     void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
         throw std::runtime_error("LlmooGgufQmmPrimitive is GPU-only");
@@ -3685,7 +4598,52 @@ public:
         auto& enc = mx::metal::get_command_encoder(stream());
         const bool use_64x32 = (params_.N <= 2048u);
         if (use_64x32) {
-            enc.set_compute_pipeline_state(pipes.get_qmm_64x32(stream(), params_.fmt, params_.has_bias));
+            uint32_t n_splits = 1u;
+            if (splitk_override_ > 0u) {
+                n_splits = splitk_override_;
+            } else if (params_.K >= 2048u && params_.M >= 32u && params_.M <= 256u && (params_.K % 64u == 0u)) {
+                n_splits = 4u;
+            }
+            const uint32_t total_k_tiles = params_.K / 64u;
+            if (n_splits > 1u && total_k_tiles >= n_splits * 2u) {
+                const uint32_t tiles_per_split = (total_k_tiles + n_splits - 1u) / n_splits;
+                const uint32_t k_per_split     = tiles_per_split * 64u;
+                const uint32_t eff_splits      = (params_.K + k_per_split - 1u) / k_per_split;
+                mx::array partial(
+                    {static_cast<int>(eff_splits), static_cast<int>(params_.M), static_cast<int>(params_.N)},
+                    mx::float32, nullptr, {});
+                partial.set_data(mx::allocator::malloc(partial.nbytes()));
+                enc.add_temporary(partial);
+
+                FdQmmSplitKParams skp{
+                    params_.fmt, params_.M, params_.N, params_.K, k_per_split, eff_splits
+                };
+                enc.set_compute_pipeline_state(pipes.get_qmm_64x32_splitk(stream(), params_.fmt));
+                enc.set_input_array(inputs[0], 0);
+                enc.set_input_array(inputs[1], 1);
+                enc.set_input_array(inputs[2], 2);
+                enc.set_input_array(inputs[3], 3);
+                enc.set_output_array(partial, 4);
+                enc.set_bytes(skp, 5);
+                const uint32_t gn = (params_.N + 31u) / 32u;
+                const uint32_t gm = (params_.M + 63u) / 64u;
+                enc.dispatch_threadgroups(MTL::Size(gn, gm, eff_splits), MTL::Size(128, 1, 1));
+
+                FdSplitKReduceParams rp{params_.M, params_.N, eff_splits, params_.has_bias};
+                enc.set_compute_pipeline_state(pipes.splitk_reduce_f16);
+                enc.set_input_array(partial, 0);
+                enc.set_input_array(inputs[4], 1);
+                enc.set_output_array(out, 2);
+                enc.set_bytes(rp, 3);
+                const uint32_t total = params_.M * params_.N;
+                enc.dispatch_threads(MTL::Size(total, 1, 1), MTL::Size(256, 1, 1));
+                return;
+            }
+
+            const uint32_t use_bm128 = (params_.pad0 != 0u)
+                                           ? (params_.pad0 == 2u ? 1u : 0u)
+                                           : ((params_.M > 128u && params_.N >= 1024u) ? 1u : 0u);
+            enc.set_compute_pipeline_state(pipes.get_qmm_64x32(stream(), params_.fmt, params_.has_bias, use_bm128));
             enc.set_input_array(inputs[0], 0);
             enc.set_input_array(inputs[1], 1);
             enc.set_input_array(inputs[2], 2);
@@ -3694,10 +4652,12 @@ public:
             enc.set_output_array(out, 5);
             enc.set_bytes(params_, 6);
             const uint32_t gn = (params_.N + 31u) / 32u;
-            const uint32_t gm = (params_.M + 63u) / 64u;
+            const uint32_t gm = use_bm128 ? ((params_.M + 127u) / 128u) : ((params_.M + 63u) / 64u);
             enc.dispatch_threadgroups(MTL::Size(gn, gm, 1), MTL::Size(128, 1, 1));
         } else {
-            const uint32_t use_bm128 = (params_.M > 64u && params_.N >= 2560u) ? 1u : 0u;
+            const uint32_t use_bm128 = (params_.pad0 != 0u)
+                                           ? (params_.pad0 == 2u ? 1u : 0u)
+                                           : ((params_.M > 128u && params_.N >= 2560u) ? 1u : 0u);
             enc.set_compute_pipeline_state(pipes.get_qmm_64x64(stream(), params_.fmt, params_.has_bias, use_bm128));
             enc.set_input_array(inputs[0], 0);
             enc.set_input_array(inputs[1], 1);
@@ -3716,6 +4676,176 @@ public:
 
 private:
     FdQmmParams params_;
+    uint32_t    splitk_override_ = 0u;
+};
+
+class LlmooGgufGateUpQmmPrimitive final : public mx::Primitive {
+public:
+    LlmooGgufGateUpQmmPrimitive(mx::Stream s, FdGateUpQmmParams params, uint32_t bm128_override = 0u)
+        : mx::Primitive(s), params_(params), bm128_override_(bm128_override) {}
+
+    void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+        throw std::runtime_error("LlmooGgufGateUpQmmPrimitive is GPU-only");
+    }
+
+    void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+        auto& out = outputs[0];
+        out.set_data(mx::allocator::malloc(out.nbytes()));
+        const auto& pipes = LlmooDirectMetalPipelines::get(stream());
+        auto& enc = mx::metal::get_command_encoder(stream());
+        const uint32_t use_bm128 = (bm128_override_ != 0u)
+                                       ? (bm128_override_ == 2u ? 1u : 0u)
+                                       : ((params_.M > 128u && params_.N >= 1280u) ? 1u : 0u);
+        enc.set_compute_pipeline_state(
+            pipes.get_gateup_qmm(stream(), params_.fmt, params_.act_mode, params_.has_bias, use_bm128));
+        enc.set_input_array(inputs[0], 0); // X
+        enc.set_input_array(inputs[1], 1); // g_buf0
+        enc.set_input_array(inputs[2], 2); // g_buf1
+        enc.set_input_array(inputs[3], 3); // g_buf2
+        enc.set_input_array(inputs[4], 4); // u_buf0
+        enc.set_input_array(inputs[5], 5); // u_buf1
+        enc.set_input_array(inputs[6], 6); // u_buf2
+        enc.set_input_array(inputs[7], 7); // gate_b
+        enc.set_input_array(inputs[8], 8); // up_b
+        enc.set_output_array(out, 9);
+        enc.set_bytes(params_, 10);
+        const uint32_t gn = (params_.N + 31u) / 32u;
+        const uint32_t gm = use_bm128 ? ((params_.M + 127u) / 128u) : ((params_.M + 63u) / 64u);
+        enc.dispatch_threadgroups(MTL::Size(gn, gm, 1), MTL::Size(128, 1, 1));
+    }
+
+    const char* name() const override { return "LlmooGgufGateUpQmm"; }
+
+private:
+    FdGateUpQmmParams params_;
+    uint32_t          bm128_override_ = 0u;
+};
+
+class LlmooGgufQkvQmmPrimitive final : public mx::Primitive {
+public:
+    LlmooGgufQkvQmmPrimitive(mx::Stream s, FdQkvQmmParams params, uint32_t bm128_override = 0u)
+        : mx::Primitive(s), params_(params), bm128_override_(bm128_override) {}
+
+    void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+        throw std::runtime_error("LlmooGgufQkvQmmPrimitive is GPU-only");
+    }
+
+    void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+        for (size_t i = 0; i < 3; ++i) {
+            outputs[i].set_data(mx::allocator::malloc(outputs[i].nbytes()));
+        }
+        const auto& pipes = LlmooDirectMetalPipelines::get(stream());
+        auto& enc = mx::metal::get_command_encoder(stream());
+        const uint32_t n_tot = params_.n_q + params_.n_k + params_.n_v;
+        const uint32_t use_bm128 = (bm128_override_ != 0u)
+                                       ? (bm128_override_ == 2u ? 1u : 0u)
+                                       : ((params_.M > 128u && n_tot >= 1024u) ? 1u : 0u);
+        enc.set_compute_pipeline_state(
+            pipes.get_qkv_qmm(stream(), params_.fmt, params_.het_q50_q80, params_.has_bias, use_bm128));
+        enc.set_input_array(inputs[0], 0); // X
+        enc.set_input_array(inputs[1], 1); // qk0
+        enc.set_input_array(inputs[2], 2); // qk1
+        enc.set_input_array(inputs[3], 3); // qk2
+        enc.set_input_array(inputs[4], 4); // v0
+        enc.set_input_array(inputs[5], 5); // v1
+        enc.set_input_array(inputs[6], 6); // bias
+        enc.set_output_array(outputs[0], 7); // Y_q
+        enc.set_output_array(outputs[1], 8); // Y_k
+        enc.set_output_array(outputs[2], 9); // Y_v
+        enc.set_bytes(params_, 10);
+        const uint32_t gn = (n_tot + 31u) / 32u;
+        const uint32_t gm = use_bm128 ? ((params_.M + 127u) / 128u) : ((params_.M + 63u) / 64u);
+        enc.dispatch_threadgroups(MTL::Size(gn, gm, 1), MTL::Size(128, 1, 1));
+    }
+
+    const char* name() const override { return "LlmooGgufQkvQmm"; }
+
+private:
+    FdQkvQmmParams params_;
+    uint32_t       bm128_override_ = 0u;
+};
+
+class LlmooPrefillGqaPrimitive final : public mx::Primitive {
+public:
+    LlmooPrefillGqaPrimitive(mx::Stream s, FdPrefillGqaParams params, uint32_t head_dim)
+        : mx::Primitive(s), params_(params), head_dim_(head_dim) {}
+
+    void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+        throw std::runtime_error("LlmooPrefillGqaPrimitive is GPU-only");
+    }
+
+    void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+        auto& out = outputs[0];
+        out.set_data(mx::allocator::malloc(out.nbytes()));
+        const auto& pipes = LlmooDirectMetalPipelines::get(stream());
+        auto& enc = mx::metal::get_command_encoder(stream());
+        // Read actual post-eval strides directly from realized inputs (slice/transpose views!)
+        FdPrefillGqaParams p = params_;
+        p.q_h_stride = static_cast<uint32_t>(inputs[0].strides(1));
+        p.k_h_stride = static_cast<uint32_t>(inputs[1].strides(1));
+        p.v_h_stride = static_cast<uint32_t>(inputs[2].strides(1));
+        p.q_l_stride = static_cast<uint32_t>(inputs[0].strides(2));
+        p.k_l_stride = static_cast<uint32_t>(inputs[1].strides(2));
+        p.v_l_stride = static_cast<uint32_t>(inputs[2].strides(2));
+        MTL::ComputePipelineState* pso = (head_dim_ == 256u)
+                                             ? pipes.prefill_gqa_256
+                                             : ((head_dim_ == 128u) ? pipes.prefill_gqa_128 : pipes.prefill_gqa_64);
+        enc.set_compute_pipeline_state(pso);
+        enc.set_input_array(inputs[0], 0); // Q
+        enc.set_input_array(inputs[1], 1); // K
+        enc.set_input_array(inputs[2], 2); // V
+        enc.set_output_array(out, 3);
+        enc.set_bytes(p, 4);
+        enc.dispatch_threadgroups(MTL::Size(p.L_q, p.n_head, 1), MTL::Size(128, 1, 1));
+    }
+
+    const char* name() const override { return "LlmooPrefillGqa"; }
+
+private:
+    FdPrefillGqaParams params_;
+    uint32_t           head_dim_ = 128u;
+};
+
+class LlmooBatchNormPrimitive final : public mx::Primitive {
+public:
+    LlmooBatchNormPrimitive(mx::Stream s, FdBatchNormParams params, bool is_sandwich)
+        : mx::Primitive(s), params_(params), is_sandwich_(is_sandwich) {}
+
+    void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+        throw std::runtime_error("LlmooBatchNormPrimitive is GPU-only");
+    }
+
+    void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+        outputs[0].set_data(mx::allocator::malloc(outputs[0].nbytes()));
+        outputs[1].set_data(mx::allocator::malloc(outputs[1].nbytes()));
+        const auto& pipes = LlmooDirectMetalPipelines::get(stream());
+        auto& enc = mx::metal::get_command_encoder(stream());
+        if (is_sandwich_) {
+            enc.set_compute_pipeline_state(pipes.postnorm_res_batch);
+            enc.set_input_array(inputs[0], 0);  // x
+            enc.set_input_array(inputs[1], 1);  // branch
+            enc.set_input_array(inputs[2], 2);  // w_post
+            enc.set_input_array(inputs[3], 3);  // w_pre
+            enc.set_output_array(outputs[0], 4); // x_out
+            enc.set_output_array(outputs[1], 5); // h_out
+            enc.set_bytes(params_, 6);
+        } else {
+            enc.set_compute_pipeline_state(pipes.res_rmsnorm_batch);
+            enc.set_input_array(inputs[0], 0);  // x
+            enc.set_input_array(inputs[1], 1);  // branch
+            enc.set_input_array(inputs[2], 2);  // w_pre
+            enc.set_output_array(outputs[0], 3); // x_out
+            enc.set_output_array(outputs[1], 4); // h_out
+            enc.set_bytes(params_, 5);
+        }
+        enc.dispatch_threadgroups(MTL::Size(params_.n_rows, 1, 1), MTL::Size(128, 1, 1));
+    }
+
+    const char* name() const override { return is_sandwich_ ? "LlmooPostNormResPreNormBatch" : "LlmooResRmsNormBatch"; }
+
+private:
+    FdBatchNormParams params_;
+    bool              is_sandwich_ = true;
 };
 
 // Direct Single-Command-Encoder L=1 Decode Primitive: encodes ALL layers + LMHead in ONE MTLComputeCommandEncoder!
@@ -4696,6 +5826,7 @@ public:
     struct CompiledStep {
         StepKind           kind             = StepKind::Op;
         size_t             orig_op_idx      = 0;
+        size_t             orig_op_end      = 0;
         OpType             op               = OpType::LINEAR;
         int                layer_idx        = -1;
         int                in0              = -1;
@@ -4808,7 +5939,347 @@ public:
             mtp_n_drafts_ = (v <= 0) ? 0 : std::clamp(v, 1, 8);
         }
 
+        init_runtime_schedule_from_env();
         init_compiled_kernels();
+    }
+
+    struct MlxRuntimeSchedule {
+        int      prefill_variant        = 0;    // 0=auto, 1=nax_qmm, 2=dequant_matmul
+        bool     prefill_fuse_gate_up   = true;
+        bool     prefill_fuse_qkv       = true;
+        bool     prefill_direct_gqa     = true;
+        uint32_t qmm_bm128_override     = 0u;   // 0=auto, 1=force_bm64, 2=force_bm128
+        uint32_t qmm_splitk_override    = 0u;   // 0=auto, 1=off, 2/4=force splitk
+        int      prefill_chunk_size     = 512;
+        bool     decode_use_fast_decode = true;
+        bool     profile_print_prefill  = false;
+    };
+
+    struct MlxTelemetryRecord {
+        int         step_idx       = 0;
+        int         op_begin       = 0;
+        int         op_end         = 0;
+        std::string step_kind;
+        std::string weight_name;
+        DType       planned_dtype  = DType::UNKNOWN;
+        DType       executed_dtype = DType::UNKNOWN;
+        bool        used_fast_path = true;
+        double      latency_us     = 0.0;
+        size_t      bytes_read     = 0;
+    };
+
+    void init_runtime_schedule_from_env() {
+        if (const char* env = std::getenv("LLMOO_MLX_PREFILL_VARIANT")) {
+            std::string v(env);
+            if (v == "nax" || v == "nax_qmm" || v == "1") sched_.prefill_variant = 1;
+            else if (v == "dequant_matmul" || v == "dequant" || v == "matmul" || v == "2") sched_.prefill_variant = 2;
+            else sched_.prefill_variant = 0;
+        }
+        if (const char* env = std::getenv("LLMOO_MLX_PREFILL_GATEUP")) {
+            sched_.prefill_fuse_gate_up = (std::strcmp(env, "0") != 0);
+        }
+        if (const char* env = std::getenv("LLMOO_MLX_PREFILL_QKV")) {
+            sched_.prefill_fuse_qkv = (std::strcmp(env, "0") != 0);
+        }
+        if (const char* env = std::getenv("LLMOO_MLX_QMM_BM128")) {
+            int v = std::atoi(env);
+            if (v == 1) sched_.qmm_bm128_override = 1u;
+            else if (v == 2) sched_.qmm_bm128_override = 2u;
+            else sched_.qmm_bm128_override = 0u;
+        }
+        if (const char* env = std::getenv("LLMOO_MLX_QMM_SPLITK")) {
+            int v = std::atoi(env);
+            sched_.qmm_splitk_override = (v >= 1 && v <= 8) ? static_cast<uint32_t>(v) : 0u;
+        }
+        if (const char* env = std::getenv("LLMOO_MLX_PREFILL_GQA")) {
+            sched_.prefill_direct_gqa = (std::strcmp(env, "0") != 0);
+        }
+        if (const char* env = std::getenv("LLMOO_PREFILL_CHUNK")) {
+            sched_.prefill_chunk_size = std::atoi(env);
+        }
+        if (const char* env = std::getenv("LLMOO_MLX_DECODE_VARIANT")) {
+            std::string v(env);
+            if (v == "plan" || v == "no_fast_decode") sched_.decode_use_fast_decode = false;
+            else sched_.decode_use_fast_decode = true;
+        }
+        if (const char* env = std::getenv("LLMOO_MLX_PROFILE_PREFILL")) {
+            sched_.profile_print_prefill = (std::strcmp(env, "0") != 0 && env[0] != '\0');
+        }
+    }
+
+    bool is_unified_memory() const noexcept LLMOO_MLX_PLUGIN_OVERRIDE { return true; }
+
+    void set_profiling_enabled(bool enabled) LLMOO_MLX_PLUGIN_OVERRIDE {
+        profiling_enabled_ = enabled;
+        if (!enabled) telemetry_records_.clear();
+    }
+
+#ifdef LLMOO_HAS_OP_TELEMETRY
+    std::vector<OpTelemetryEntry> take_step_telemetry() override {
+        std::vector<OpTelemetryEntry> out;
+        out.reserve(telemetry_records_.size());
+        for (const auto& r : telemetry_records_) {
+            OpTelemetryEntry e;
+            e.step_idx       = r.step_idx;
+            e.op_begin       = r.op_begin;
+            e.op_end         = r.op_end;
+            e.step_kind      = r.step_kind;
+            e.weight_name    = r.weight_name;
+            e.planned_dtype  = r.planned_dtype;
+            e.executed_dtype = r.executed_dtype;
+            e.used_fast_path = r.used_fast_path;
+            e.latency_us     = r.latency_us;
+            e.bytes_read     = r.bytes_read;
+            out.push_back(std::move(e));
+        }
+        telemetry_records_.clear();
+        return out;
+    }
+#endif
+
+    std::vector<MlxTelemetryRecord> take_mlx_telemetry() {
+        auto out = std::move(telemetry_records_);
+        telemetry_records_.clear();
+        return out;
+    }
+
+    void set_runtime_schedule_json(const std::string& json_str) LLMOO_MLX_PLUGIN_OVERRIDE {
+        if (json_str.empty()) return;
+        try {
+            auto j = nlohmann::json::parse(json_str);
+            if (!j.is_object()) return;
+            if (j.contains("prefill_fuse_gate_up") && j["prefill_fuse_gate_up"].is_boolean()) {
+                sched_.prefill_fuse_gate_up = j["prefill_fuse_gate_up"].get<bool>();
+            }
+            if (j.contains("prefill_fuse_qkv") && j["prefill_fuse_qkv"].is_boolean()) {
+                sched_.prefill_fuse_qkv = j["prefill_fuse_qkv"].get<bool>();
+            }
+            if (j.contains("prefill_chunk_size") && j["prefill_chunk_size"].is_number_integer()) {
+                sched_.prefill_chunk_size = j["prefill_chunk_size"].get<int>();
+            }
+            if (j.contains("prefill_qmm_bm128") && j["prefill_qmm_bm128"].is_number_integer()) {
+                int v = j["prefill_qmm_bm128"].get<int>();
+                sched_.qmm_bm128_override = (v == 1) ? 1u : ((v == 2) ? 2u : 0u);
+            }
+            if (j.contains("prefill_qmm_splitk") && j["prefill_qmm_splitk"].is_number_integer()) {
+                int v = j["prefill_qmm_splitk"].get<int>();
+                sched_.qmm_splitk_override = (v >= 1 && v <= 8) ? static_cast<uint32_t>(v) : 0u;
+            }
+            if (j.contains("prefill_direct_gqa") && j["prefill_direct_gqa"].is_boolean()) {
+                sched_.prefill_direct_gqa = j["prefill_direct_gqa"].get<bool>();
+            }
+            if (j.contains("prefill_kernel_variant") && j["prefill_kernel_variant"].is_string()) {
+                const std::string v = j["prefill_kernel_variant"].get<std::string>();
+                if (v == "nax" || v == "nax_qmm") sched_.prefill_variant = 1;
+                else if (v == "dequant_matmul" || v == "dequant") sched_.prefill_variant = 2;
+                else sched_.prefill_variant = 0;
+            }
+            if (j.contains("decode_kernel_variant") && j["decode_kernel_variant"].is_string()) {
+                const std::string v = j["decode_kernel_variant"].get<std::string>();
+                sched_.decode_use_fast_decode = (v != "plan" && v != "no_fast_decode");
+            }
+        } catch (...) {
+        }
+    }
+
+    bool load_parsed_model_filtered(const io::ParsedModel&          parsed,
+                                    const std::vector<std::string>& allowed_weights,
+                                    int                             max_ctx,
+                                    ModelConfig&                    out_cfg,
+                                    VocabData&                      out_vocab,
+                                    TensorShapeMap&                 out_weight_shapes) LLMOO_MLX_PLUGIN_OVERRIDE {
+        if (allowed_weights.empty()) {
+            return load_parsed_model(parsed, out_cfg, out_vocab, out_weight_shapes);
+        }
+        std::unordered_set<std::string> keep(allowed_weights.begin(), allowed_weights.end());
+        if (keep.count("output.weight")) keep.insert("token_embd.weight");
+
+        reset_all();
+        cfg_ = parsed.cfg;
+        if (max_ctx > 0) cfg_.set("n_ctx", max_ctx);
+        out_cfg   = cfg_;
+        out_vocab = parsed.vocab;
+        out_weight_shapes.clear();
+
+        std::vector<mx::array> to_eval;
+        to_eval.reserve(keep.size());
+        for (const auto& raw_t : parsed.tensors) {
+            if (!keep.count(raw_t.name)) continue;
+            if (!upload_raw_tensor_mlx(raw_t, to_eval, out_weight_shapes)) {
+                reset_all();
+                return false;
+            }
+        }
+        finalize_loaded_weights_mlx(to_eval);
+        return true;
+    }
+
+    bool load_parsed_model_filtered(const io::ParsedModel&          parsed,
+                                    const std::vector<std::string>& allowed_weights,
+                                    int                             max_ctx) LLMOO_MLX_PLUGIN_OVERRIDE {
+        ModelConfig    tmp_cfg;
+        VocabData      tmp_vocab;
+        TensorShapeMap tmp_shapes;
+        return load_parsed_model_filtered(parsed, allowed_weights, max_ctx, tmp_cfg, tmp_vocab, tmp_shapes);
+    }
+
+    bool execute_subgraph(const CompiledIR&                                          compiled,
+                          int                                                        op_begin,
+                          int                                                        op_end,
+                          const std::vector<int32_t>&                                tokens,
+                          int                                                        n_past,
+                          const std::unordered_map<std::string, std::vector<float>>& in_slots,
+                          std::unordered_map<std::string, std::vector<float>>&       out_slots) LLMOO_MLX_PLUGIN_OVERRIDE {
+        const int total_ops = static_cast<int>(compiled.ir.ops.size());
+        if (op_begin < 0 || op_end > total_ops || op_begin >= op_end) return false;
+
+        int n_tokens = static_cast<int>(tokens.size());
+        if (n_tokens <= 0) {
+            for (const auto& [sname, vec] : in_slots) {
+                auto dit = compiled.slot_feature_dims.find(sname);
+                if (dit != compiled.slot_feature_dims.end() && dit->second > 0 && !vec.empty()) {
+                    n_tokens = static_cast<int>(vec.size() / static_cast<size_t>(dit->second));
+                    break;
+                }
+            }
+        }
+        if (n_tokens <= 0) n_tokens = 1;
+
+        std::vector<std::string> wanted_outs;
+        if (!out_slots.empty()) {
+            wanted_outs.reserve(out_slots.size());
+            for (const auto& [k, _] : out_slots) wanted_outs.push_back(k);
+        } else {
+            std::unordered_set<std::string> written;
+            for (int oi = op_begin; oi < op_end; ++oi) {
+                const auto& nd = compiled.ir.ops[static_cast<size_t>(oi)];
+                if (!nd.out.empty()) written.insert(nd.out);
+                if (!nd.out2.empty()) written.insert(nd.out2);
+                for (const auto& eo : nd.extra_outs) {
+                    if (!eo.empty()) written.insert(eo);
+                }
+            }
+            std::unordered_set<std::string> needed_after;
+            for (int oi = op_end; oi < total_ops; ++oi) {
+                const auto& nd = compiled.ir.ops[static_cast<size_t>(oi)];
+                if (!nd.in0.empty()) needed_after.insert(nd.in0);
+                if (!nd.in1.empty()) needed_after.insert(nd.in1);
+                if (!nd.in2.empty()) needed_after.insert(nd.in2);
+            }
+            if (written.count("logits")) needed_after.insert("logits");
+            for (const auto& s : written) {
+                if (needed_after.count(s)) wanted_outs.push_back(s);
+            }
+        }
+
+        if (!plan_built_) build_exec_plan(compiled);
+        int start_sidx = -1, end_sidx = -1;
+        for (size_t si = 0; si < plan_.size(); ++si) {
+            if (static_cast<int>(plan_[si].orig_op_idx) == op_begin) start_sidx = static_cast<int>(si);
+            if (static_cast<int>(plan_[si].orig_op_end) == op_end)   end_sidx   = static_cast<int>(si + 1);
+        }
+
+        if (start_sidx >= 0 && end_sidx > start_sidx) {
+            std::vector<std::optional<mx::array>> slots(num_slots_);
+            if (!tokens.empty() && tokens_slot_id_ >= 0) {
+                slots[static_cast<size_t>(tokens_slot_id_)] =
+                    mx::array(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32);
+            }
+            for (const auto& [sname, vec] : in_slots) {
+                auto sit = slot_ids_.find(sname);
+                if (sit == slot_ids_.end() || vec.empty()) continue;
+                int feat = 0;
+                if (auto dit = compiled.slot_feature_dims.find(sname); dit != compiled.slot_feature_dims.end()) {
+                    feat = dit->second;
+                }
+                if (feat <= 0) feat = static_cast<int>(vec.size() / static_cast<size_t>(n_tokens));
+                const int rows = std::max(1, static_cast<int>(vec.size() / static_cast<size_t>(std::max(1, feat))));
+                mx::array arr(vec.data(), {1, rows, feat}, mx::float32);
+                if (plan_compute_dtype_ != mx::float32) arr = mx::astype(arr, plan_compute_dtype_);
+                slots[static_cast<size_t>(sit->second)] = std::move(arr);
+            }
+
+            int nt = n_tokens;
+            run_llm_plan_range(compiled, slots,
+                               static_cast<size_t>(start_sidx), static_cast<size_t>(end_sidx),
+                               tokens.empty() ? nullptr : &tokens, n_past, nt, /*can_slice_tail=*/false);
+
+            std::vector<mx::array> eval_outs;
+            std::vector<std::string> eval_names;
+            eval_outs.reserve(wanted_outs.size());
+            eval_names.reserve(wanted_outs.size());
+            for (const auto& sname : wanted_outs) {
+                auto sit = slot_ids_.find(sname);
+                if (sit == slot_ids_.end()) continue;
+                auto& opt = slots[static_cast<size_t>(sit->second)];
+                if (!opt.has_value()) continue;
+                mx::array f32 = (*opt).dtype() == mx::float32 ? mx::reshape(*opt, {-1})
+                                                              : mx::astype(mx::reshape(*opt, {-1}), mx::float32);
+                eval_outs.push_back(std::move(f32));
+                eval_names.push_back(sname);
+            }
+            if (!eval_outs.empty()) {
+                mx::eval(eval_outs);
+                for (size_t k = 0; k < eval_outs.size(); ++k) {
+                    const size_t n = eval_outs[k].size();
+                    auto& dst = out_slots[eval_names[k]];
+                    dst.resize(n);
+                    std::memcpy(dst.data(), eval_outs[k].data<float>(), n * sizeof(float));
+                }
+            }
+            return true;
+        }
+
+        ExecCtx ctx;
+        ctx.n_tokens = n_tokens;
+        ctx.n_past   = n_past;
+        ctx.head_dim = resolve_head_dim();
+        if (!tokens.empty()) {
+            ctx.slots.insert_or_assign("tokens", mx::array(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32));
+        }
+        for (const auto& [sname, vec] : in_slots) {
+            if (vec.empty()) continue;
+            int feat = 0;
+            if (auto dit = compiled.slot_feature_dims.find(sname); dit != compiled.slot_feature_dims.end()) {
+                feat = dit->second;
+            }
+            if (feat <= 0) feat = static_cast<int>(vec.size() / static_cast<size_t>(n_tokens));
+            const int rows = std::max(1, static_cast<int>(vec.size() / static_cast<size_t>(std::max(1, feat))));
+            ctx.slots.insert_or_assign(sname, mx::array(vec.data(), {1, rows, feat}, mx::float32));
+        }
+        for (int oi = op_begin; oi < op_end; ++oi) {
+            dispatch_op(*this, compiled.ir.ops[static_cast<size_t>(oi)], ctx);
+        }
+        std::vector<mx::array> eval_outs;
+        std::vector<std::string> eval_names;
+        for (const auto& sname : wanted_outs) {
+            auto it = ctx.slots.find(sname);
+            if (it == ctx.slots.end()) continue;
+            mx::array f32 = (it->second.dtype() == mx::float32) ? mx::reshape(it->second, {-1})
+                                                                : mx::astype(mx::reshape(it->second, {-1}), mx::float32);
+            eval_outs.push_back(std::move(f32));
+            eval_names.push_back(sname);
+        }
+        if (!eval_outs.empty()) {
+            mx::eval(eval_outs);
+            for (size_t k = 0; k < eval_outs.size(); ++k) {
+                const size_t n = eval_outs[k].size();
+                auto& dst = out_slots[eval_names[k]];
+                dst.resize(n);
+                std::memcpy(dst.data(), eval_outs[k].data<float>(), n * sizeof(float));
+            }
+        }
+        return true;
+    }
+
+    bool execute_op_range(const CompiledIR&                                          compiled,
+                          int                                                        op_begin,
+                          int                                                        op_end,
+                          const std::vector<int32_t>&                                tokens,
+                          int                                                        n_past,
+                          const std::unordered_map<std::string, std::vector<float>>& in_slots,
+                          std::unordered_map<std::string, std::vector<float>>&       out_slots) {
+        return execute_subgraph(compiled, op_begin, op_end, tokens, n_past, in_slots, out_slots);
     }
 
     const char* name() const override { return device_name_.c_str(); }
@@ -5700,10 +7171,7 @@ public:
         if (tokens.empty()) return false;
         if (!plan_built_) build_exec_plan(compiled);
 
-        int prefill_chunk = 512;
-        if (const char* env = std::getenv("LLMOO_PREFILL_CHUNK")) {
-            prefill_chunk = std::atoi(env);
-        }
+        int prefill_chunk = sched_.prefill_chunk_size;
         const int n_total = static_cast<int>(tokens.size());
         const bool use_chunked = (prefill_chunk > 0 && n_total > prefill_chunk);
 
@@ -6415,7 +7883,7 @@ public:
                 const mx::array& x0 = *slots[static_cast<size_t>(st.in0)];
                 const mx::array& x1 = *slots[static_cast<size_t>(st.in1)];
                 if (st.dbias && x0.dtype() != mx::float32 && x0.shape(-1) <= 8192) {
-                    auto res = run_res_rmsnorm(x0, x1, *st.dw, *st.dbias);
+                    auto res = run_res_rmsnorm(x0, x1, *st.dw, *st.dbias, cached_rms_eps_);
                     slots[static_cast<size_t>(st.out)]  = std::move(res[0]);
                     slots[static_cast<size_t>(st.out2)] = std::move(res[1]);
                 } else {
@@ -6430,7 +7898,7 @@ public:
                 const auto& fp = fused_postnorm_res_prenorms_[st.fused_idx];
                 const mx::array& x_in  = *slots[static_cast<size_t>(fp.x_in_slot)];
                 const mx::array& br_in = *slots[static_cast<size_t>(fp.br_in_slot)];
-                auto res = run_postnorm_res_prenorm(x_in, br_in, *fp.w_post, *fp.w_pre, *fp.eps_arr);
+                auto res = run_postnorm_res_prenorm(x_in, br_in, *fp.w_post, *fp.w_pre, *fp.eps_arr, fp.eps);
                 slots[static_cast<size_t>(fp.x_out_slot)] = std::move(res[0]);
                 slots[static_cast<size_t>(fp.h_out_slot)] = std::move(res[1]);
                 continue;
@@ -6457,12 +7925,8 @@ public:
 
             if (st.kind == StepKind::FusedGgufGateUp) {
                 const auto& fg = fused_gguf_gateups_[st.fused_idx];
-                const mx::array& x = *slots[static_cast<size_t>(fg.in_slot)];
-                mx::array g = apply_gguf_linear(*fg.gate_w, x, fg.gate_b);
-                mx::array u = apply_gguf_linear(*fg.up_w,   x, fg.up_b);
-                slots[static_cast<size_t>(fg.out_slot)] = (fg.act_mode == 1)
-                    ? compiled_geglu_({g, u})[0]
-                    : compiled_swiglu_({g, u})[0];
+                slots[static_cast<size_t>(fg.out_slot)] =
+                    apply_gguf_gateup(fg, *slots[static_cast<size_t>(fg.in_slot)]);
                 continue;
             }
 
@@ -11976,9 +13440,9 @@ private:
             return y;
         }
 
-        // Prefill / Batch (M > 1): Native Apple M5 Metal 4.0 NAX 128x64x64 / 64x64x64 quantized matmul (128 TFLOPS, 0 FP16 DRAM writes!)
+        // Prefill / Batch (M > 1): Native Apple M5 Metal 4.0 NAX quantized matmul or dequant+Steel GEMM
 #if LLMOO_MLX_DIRECT_METAL
-        if (M > 1 && (K % 64 == 0) && mx::metal::is_nax_available()) {
+        if (M > 1 && sched_.prefill_variant != 2 && (K % 64 == 0) && mx::metal::is_nax_available()) {
             if (!x16.flags().row_contiguous) x16 = mx::copy(x16);
             const bool has_bias = (bias != nullptr);
             mx::array b_arg = has_bias
@@ -11991,12 +13455,13 @@ private:
                 static_cast<uint32_t>(N),
                 static_cast<uint32_t>(K),
                 has_bias ? 1u : 0u,
-                0u
+                sched_.qmm_bm128_override
             };
             return mx::array::make_arrays(
                 {out_sh},
                 {mx::float16},
-                std::make_shared<LlmooGgufQmmPrimitive>(mx::default_stream(mx::Device::gpu), qp),
+                std::make_shared<LlmooGgufQmmPrimitive>(
+                    mx::default_stream(mx::Device::gpu), qp, sched_.qmm_splitk_override),
                 {x16, gw.buf0, gw.buf1, gw.buf2, b_arg})[0];
         }
 #endif
@@ -12058,7 +13523,47 @@ private:
                 std::nullopt, false, {})[0];
         }
 
-        // Prefill (M > 1): fast GPU dequant-to-F16 + NAX/AMX matmul + compiled SwiGLU/GeGLU
+        // Prefill (M > 1): Fused Gate + Up + GeGLU/SwiGLU Native Apple M5 Metal 4.0 NAX QMM!
+        // Loads X once for both Gate & Up, applies activation directly in registers, writes [M, N] FP16 once!
+#if LLMOO_MLX_DIRECT_METAL
+        if (M > 1 && sched_.prefill_fuse_gate_up && sched_.prefill_variant != 2 &&
+            (K % 64 == 0) &&
+            fg.gate_w->fmt == fg.up_w->fmt &&
+            mx::metal::is_nax_available()) {
+            mx::Shape out_sh = x.shape();
+            out_sh.back() = N;
+            if (!x16.flags().row_contiguous) x16 = mx::copy(x16);
+            const bool has_gb = (fg.gate_b != nullptr);
+            const bool has_ub = (fg.up_b != nullptr);
+            mx::array gb_arg = has_gb
+                                   ? ((fg.gate_b->dtype() == mx::float16) ? *fg.gate_b : mx::astype(*fg.gate_b, mx::float16))
+                                   : dummy_f16_;
+            mx::array ub_arg = has_ub
+                                   ? ((fg.up_b->dtype() == mx::float16) ? *fg.up_b : mx::astype(*fg.up_b, mx::float16))
+                                   : dummy_f16_;
+            if (!gb_arg.flags().row_contiguous) gb_arg = mx::copy(gb_arg);
+            if (!ub_arg.flags().row_contiguous) ub_arg = mx::copy(ub_arg);
+            FdGateUpQmmParams gup{
+                static_cast<uint32_t>(fg.gate_w->fmt),
+                static_cast<uint32_t>(M),
+                static_cast<uint32_t>(N),
+                static_cast<uint32_t>(K),
+                static_cast<uint32_t>(fg.act_mode),
+                (has_gb ? 1u : 0u) | (has_ub ? 2u : 0u)
+            };
+            return mx::array::make_arrays(
+                {out_sh},
+                {mx::float16},
+                std::make_shared<LlmooGgufGateUpQmmPrimitive>(
+                    mx::default_stream(mx::Device::gpu), gup, sched_.qmm_bm128_override),
+                {x16,
+                 fg.gate_w->buf0, fg.gate_w->buf1, fg.gate_w->buf2,
+                 fg.up_w->buf0,   fg.up_w->buf1,   fg.up_w->buf2,
+                 gb_arg, ub_arg})[0];
+        }
+#endif
+
+        // Fallback Prefill (non-NAX / non-64-aligned K)
         mx::array g = apply_gguf_linear(*fg.gate_w, x16, fg.gate_b);
         mx::array u = apply_gguf_linear(*fg.up_w,   x16, fg.up_b);
         return (fg.act_mode == 1) ? compiled_geglu_({g, u})[0] : compiled_swiglu_({g, u})[0];
@@ -12092,6 +13597,42 @@ private:
                  {"N_SG", n_sg}, {"HAS_BIAS", has_bias}},
                 std::nullopt, false, {});
         }
+
+        // Prefill (M > 1): Fused Homogeneous & Heterogeneous (Q5_0 Q/K + Q8_0 V) QKV NAX QMM!
+        // Single launch writing Q, K, V directly with zero mx::split!
+#if LLMOO_MLX_DIRECT_METAL
+        if (M > 1 && sched_.prefill_fuse_qkv && sched_.prefill_variant != 2 &&
+            (K % 64 == 0) &&
+            (fq.homogeneous || fq.het_q50_q80) &&
+            (fq.n_q % 32 == 0) && (fq.n_k % 32 == 0) && (fq.n_v % 32 == 0) &&
+            mx::metal::is_nax_available()) {
+            if (!x16.flags().row_contiguous) x16 = mx::copy(x16);
+            const bool has_bias = fq.merged_bias.has_value();
+            mx::array b_arg = has_bias ? *fq.merged_bias : dummy_f16_;
+            if (!b_arg.flags().row_contiguous) b_arg = mx::copy(b_arg);
+            mx::Shape q_sh = x.shape(); q_sh.back() = fq.n_q;
+            mx::Shape k_sh = x.shape(); k_sh.back() = fq.n_k;
+            mx::Shape v_sh = x.shape(); v_sh.back() = fq.n_v;
+            const mx::array& v0 = fq.het_q50_q80 ? fq.v_w->buf0 : fq.merged_w.buf0;
+            const mx::array& v1 = fq.het_q50_q80 ? fq.v_w->buf1 : fq.merged_w.buf1;
+            FdQkvQmmParams qp{
+                static_cast<uint32_t>(fq.merged_w.fmt),
+                static_cast<uint32_t>(M),
+                static_cast<uint32_t>(K),
+                static_cast<uint32_t>(fq.n_q),
+                static_cast<uint32_t>(fq.n_k),
+                static_cast<uint32_t>(fq.n_v),
+                fq.het_q50_q80 ? 1u : 0u,
+                has_bias ? 1u : 0u
+            };
+            return mx::array::make_arrays(
+                {q_sh, k_sh, v_sh},
+                {mx::float16, mx::float16, mx::float16},
+                std::make_shared<LlmooGgufQkvQmmPrimitive>(
+                    mx::default_stream(mx::Device::gpu), qp, sched_.qmm_bm128_override),
+                {x16, fq.merged_w.buf0, fq.merged_w.buf1, fq.merged_w.buf2, v0, v1, b_arg});
+        }
+#endif
 
         if (fq.homogeneous) {
             mx::array merged = apply_gguf_linear(fq.merged_w, x16, fq.merged_bias ? &(*fq.merged_bias) : nullptr);
@@ -12151,13 +13692,30 @@ private:
                                                     const mx::array& branch,
                                                     const mx::array& w_post,
                                                     const mx::array& w_pre,
-                                                    const mx::array& eps_a) const {
+                                                    const mx::array& eps_a,
+                                                    float            eps_val = 1e-6f) const {
         const int D = x.shape(-1);
         const int n_rows = static_cast<int>(x.size() / static_cast<size_t>(D));
-        const int tg = 256;
         mx::array br_c = (branch.dtype() == x.dtype()) ? branch : mx::astype(branch, x.dtype());
         mx::array wp_c = (w_post.dtype() == x.dtype()) ? w_post : mx::astype(w_post, x.dtype());
         mx::array wn_c = (w_pre.dtype()  == x.dtype()) ? w_pre  : mx::astype(w_pre,  x.dtype());
+#if LLMOO_MLX_DIRECT_METAL
+        if (x.dtype() == mx::float16 && n_rows > 0 && D > 0) {
+            mx::array x_c = x.flags().row_contiguous ? x : mx::copy(x);
+            if (!br_c.flags().row_contiguous) br_c = mx::copy(br_c);
+            if (!wp_c.flags().row_contiguous) wp_c = mx::copy(wp_c);
+            if (!wn_c.flags().row_contiguous) wn_c = mx::copy(wn_c);
+            FdBatchNormParams np{
+                static_cast<uint32_t>(D), static_cast<uint32_t>(n_rows), eps_val, 0u
+            };
+            return mx::array::make_arrays(
+                {x.shape(), x.shape()},
+                {mx::float16, mx::float16},
+                std::make_shared<LlmooBatchNormPrimitive>(mx::default_stream(mx::Device::gpu), np, true),
+                {x_c, br_c, wp_c, wn_c});
+        }
+#endif
+        const int tg = 256;
         return kernel_postnorm_res_prenorm_(
             {x, br_c, wp_c, wn_c, eps_a},
             {x.shape(), x.shape()},
@@ -12171,12 +13729,28 @@ private:
     std::vector<mx::array> run_res_rmsnorm(const mx::array& x,
                                            const mx::array& branch,
                                            const mx::array& w_pre,
-                                           const mx::array& eps_a) const {
+                                           const mx::array& eps_a,
+                                           float            eps_val = 1e-6f) const {
         const int D = x.shape(-1);
         const int n_rows = static_cast<int>(x.size() / static_cast<size_t>(D));
-        const int tg = 256;
         mx::array br_c = (branch.dtype() == x.dtype()) ? branch : mx::astype(branch, x.dtype());
         mx::array wn_c = (w_pre.dtype()  == x.dtype()) ? w_pre  : mx::astype(w_pre,  x.dtype());
+#if LLMOO_MLX_DIRECT_METAL
+        if (x.dtype() == mx::float16 && n_rows > 0 && D > 0) {
+            mx::array x_c = x.flags().row_contiguous ? x : mx::copy(x);
+            if (!br_c.flags().row_contiguous) br_c = mx::copy(br_c);
+            if (!wn_c.flags().row_contiguous) wn_c = mx::copy(wn_c);
+            FdBatchNormParams np{
+                static_cast<uint32_t>(D), static_cast<uint32_t>(n_rows), eps_val, 0u
+            };
+            return mx::array::make_arrays(
+                {x.shape(), x.shape()},
+                {mx::float16, mx::float16},
+                std::make_shared<LlmooBatchNormPrimitive>(mx::default_stream(mx::Device::gpu), np, false),
+                {x_c, br_c, wn_c});
+        }
+#endif
+        const int tg = 256;
         return kernel_res_rmsnorm_(
             {x, br_c, wn_c, eps_a},
             {x.shape(), x.shape()},
@@ -13780,6 +15354,9 @@ private:
             }
         }
 
+        for (size_t k = 0; k < plan_.size(); ++k) {
+            plan_[k].orig_op_end = (k + 1 < plan_.size()) ? plan_[k + 1].orig_op_idx : ops.size();
+        }
         num_slots_ = slot_ids_.size();
         if (!to_eval.empty()) mx::eval(to_eval);
 #if LLMOO_MLX_DIRECT_METAL
@@ -14561,6 +16138,105 @@ private:
             std::nullopt, false, {})[0];
     }
 
+    static const char* step_kind_name(StepKind k, OpType op) noexcept {
+        switch (k) {
+            case StepKind::FusedLinear:            return "FusedLinear";
+            case StepKind::FusedDenseLinear:       return "FusedDenseLinear";
+            case StepKind::FusedResidualRmsNorm:   return "FusedResidualRmsNorm";
+            case StepKind::FusedPostNormResPreNorm:return "FusedPostNormResPreNorm";
+            case StepKind::FusedGgufGateUp:        return "FusedGgufGateUp";
+            case StepKind::FusedGgufQKV:           return "FusedGgufQKV";
+            case StepKind::FusedQKNormRopeKV:      return "FusedQKNormRopeKV";
+            case StepKind::FusedHcInjectPreMix:    return "FusedHcInjectPreMix";
+            case StepKind::FusedElemChain:         return "FusedElemChain";
+            case StepKind::FusedMoeRouterTopK:     return "FusedMoeRouterTopK";
+            case StepKind::Op:                     return op_type_name(op);
+        }
+        return "UNKNOWN";
+    }
+
+    static DType mlx_dtype_to_dtype(mx::Dtype dt) noexcept {
+        if (dt == mx::float16)  return DType::F16;
+        if (dt == mx::bfloat16) return DType::BF16;
+        if (dt == mx::float32)  return DType::F32;
+        if (dt == mx::int32)    return DType::I32;
+        if (dt == mx::int64)    return DType::I64;
+        return DType::UNKNOWN;
+    }
+
+    void record_plan_step_telemetry(const CompiledIR&                           compiled,
+                                    size_t                                      sidx,
+                                    const std::vector<std::optional<mx::array>>& slots,
+                                    double                                      latency_us,
+                                    std::unordered_map<std::string, std::pair<int, double>>* agg = nullptr) {
+        const CompiledStep& st = plan_[sidx];
+        const OpNode& orig     = compiled.ir.ops[st.orig_op_idx];
+
+        MlxTelemetryRecord rec;
+        rec.step_idx       = static_cast<int>(sidx);
+        rec.op_begin       = static_cast<int>(st.orig_op_idx);
+        rec.op_end         = static_cast<int>(st.orig_op_end > st.orig_op_idx ? st.orig_op_end : st.orig_op_idx + 1);
+        rec.step_kind      = step_kind_name(st.kind, st.op);
+        rec.weight_name    = orig.weight;
+        rec.latency_us     = latency_us;
+        rec.used_fast_path = true;
+
+        if (st.kind == StepKind::FusedGgufGateUp) {
+            const auto& fg = fused_gguf_gateups_[st.fused_idx];
+            rec.planned_dtype  = fg.gate_w->dtype;
+            rec.executed_dtype = fg.gate_w->dtype;
+            rec.bytes_read     = fg.gate_w->storage_bytes + fg.up_w->storage_bytes;
+        } else if (st.kind == StepKind::FusedGgufQKV) {
+            const auto& fq = fused_gguf_qkvs_[st.fused_idx];
+            rec.planned_dtype  = fq.merged_w.dtype;
+            rec.executed_dtype = fq.merged_w.dtype;
+            rec.bytes_read     = fq.merged_w.storage_bytes + (fq.v_w ? fq.v_w->storage_bytes : 0u);
+        } else if (st.kind == StepKind::FusedLinear) {
+            const auto& fl = fused_linears_[st.fused_idx];
+            rec.planned_dtype  = (fl.qw.bits <= 4) ? DType::Q4_0 : DType::Q8_0;
+            rec.executed_dtype = rec.planned_dtype;
+            rec.bytes_read     = fl.qw.w.nbytes() + fl.qw.scales.nbytes() + fl.qw.biases.nbytes();
+        } else if (st.kind == StepKind::FusedDenseLinear) {
+            const auto& fl = fused_dense_linears_[st.fused_idx];
+            rec.planned_dtype  = mlx_dtype_to_dtype(fl.w.dtype());
+            rec.executed_dtype = rec.planned_dtype;
+            rec.bytes_read     = fl.w.nbytes();
+        } else if (st.gw) {
+            rec.planned_dtype  = st.gw->dtype;
+            rec.executed_dtype = st.gw->dtype;
+            rec.bytes_read     = st.gw->storage_bytes;
+        } else if (st.qw) {
+            rec.planned_dtype  = (st.qw->bits <= 4) ? DType::Q4_0 : DType::Q8_0;
+            rec.executed_dtype = rec.planned_dtype;
+            rec.bytes_read     = st.qw->w.nbytes() + st.qw->scales.nbytes() + st.qw->biases.nbytes();
+        } else if (st.dw) {
+            rec.planned_dtype  = mlx_dtype_to_dtype(st.dw->dtype());
+            rec.executed_dtype = rec.planned_dtype;
+            rec.bytes_read     = st.dw->nbytes();
+        }
+
+        if (agg) {
+            std::string key = rec.step_kind;
+            if (st.kind == StepKind::Op && st.op == OpType::LINEAR && st.gw) {
+                key += "(" + std::string(dtype_name(st.gw->dtype)) + ":" +
+                       std::to_string(st.gw->in_features) + "->" + std::to_string(st.gw->out_features) + ")";
+            } else if (st.kind == StepKind::FusedGgufQKV) {
+                const auto& fq = fused_gguf_qkvs_[st.fused_idx];
+                key += fq.het_q50_q80 ? "(het_q50_q80)" : "(hom)";
+            } else if (st.kind == StepKind::FusedGgufGateUp) {
+                const auto& fg = fused_gguf_gateups_[st.fused_idx];
+                key += "(" + std::string(dtype_name(fg.gate_w->dtype)) + ")";
+            }
+            auto& entry = (*agg)[key];
+            entry.first  += 1;
+            entry.second += latency_us;
+        }
+        if (profiling_enabled_) {
+            telemetry_records_.push_back(std::move(rec));
+        }
+        (void)slots;
+    }
+
     void run_llm_plan_range(const CompiledIR&                      compiled,
                             std::vector<std::optional<mx::array>>& slots,
                             size_t                                 start_sidx,
@@ -14574,6 +16250,57 @@ private:
         const float attn_scale    = 1.0f / std::sqrt(static_cast<float>(head_dim));
         const int   total_end_all = n_past + n_tokens;
         std::optional<mx::array> pos_arr_gpu;
+        const bool  print_prof    = sched_.profile_print_prefill && (n_tokens > 1);
+        const bool  do_profile    = profiling_enabled_ || print_prof;
+        std::unordered_map<std::string, std::pair<int, double>> prof_agg;
+
+        auto eval_step_outputs = [&](size_t sidx) {
+            const CompiledStep& st = plan_[sidx];
+            std::vector<mx::array> outs;
+            auto add_slot = [&](int sid) {
+                if (sid >= 0 && static_cast<size_t>(sid) < slots.size() && slots[static_cast<size_t>(sid)].has_value()) {
+                    outs.push_back(*slots[static_cast<size_t>(sid)]);
+                }
+            };
+            switch (st.kind) {
+                case StepKind::FusedLinear:
+                    for (int sid : fused_linears_[st.fused_idx].out_slots) add_slot(sid);
+                    break;
+                case StepKind::FusedDenseLinear:
+                    for (int sid : fused_dense_linears_[st.fused_idx].out_slots) add_slot(sid);
+                    break;
+                case StepKind::FusedGgufGateUp:
+                    add_slot(fused_gguf_gateups_[st.fused_idx].out_slot);
+                    break;
+                case StepKind::FusedGgufQKV: {
+                    const auto& fq = fused_gguf_qkvs_[st.fused_idx];
+                    add_slot(fq.q_slot); add_slot(fq.k_slot); add_slot(fq.v_slot);
+                    break;
+                }
+                case StepKind::FusedQKNormRopeKV: {
+                    const auto& fr = fused_qk_norm_rope_kvs_[st.fused_idx];
+                    add_slot(fr.q_out_slot); add_slot(fr.k_out_slot); add_slot(fr.v_out_slot);
+                    break;
+                }
+                case StepKind::FusedPostNormResPreNorm: {
+                    const auto& fp = fused_postnorm_res_prenorms_[st.fused_idx];
+                    add_slot(fp.x_out_slot); add_slot(fp.h_out_slot);
+                    break;
+                }
+                case StepKind::FusedElemChain:
+                    add_slot(elem_chain_plans_[st.fused_idx].out_slot);
+                    break;
+                case StepKind::FusedMoeRouterTopK:
+                    add_slot(router_topk_plans_[st.fused_idx].probs_slot);
+                    add_slot(router_topk_plans_[st.fused_idx].idx_slot);
+                    break;
+                default:
+                    add_slot(st.out);
+                    add_slot(st.out2);
+                    break;
+            }
+            if (!outs.empty()) mx::eval(outs);
+        };
 
         for (size_t sidx = start_sidx; sidx < end_sidx; ++sidx) {
             if (can_slice_tail && static_cast<int>(sidx) == plan_slice_step_idx_) {
@@ -14590,6 +16317,8 @@ private:
                 n_tokens = 1;
             }
 
+            const auto prof_t0 = do_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            [&]() {
             const CompiledStep& st = plan_[sidx];
             if (st.kind == StepKind::FusedLinear) {
                 const auto& fl = fused_linears_[st.fused_idx];
@@ -14606,7 +16335,7 @@ private:
                 for (size_t k = 0; k < fl.out_slots.size(); ++k) {
                     slots[static_cast<size_t>(fl.out_slots[k])] = std::move(parts[k]);
                 }
-                continue;
+                return;
             }
 
             if (st.kind == StepKind::FusedDenseLinear) {
@@ -14622,14 +16351,14 @@ private:
                 for (size_t k = 0; k < fl.out_slots.size(); ++k) {
                     slots[static_cast<size_t>(fl.out_slots[k])] = std::move(parts[k]);
                 }
-                continue;
+                return;
             }
 
             if (st.kind == StepKind::FusedGgufGateUp) {
                 const auto& fg = fused_gguf_gateups_[st.fused_idx];
                 slots[static_cast<size_t>(fg.out_slot)] =
                     apply_gguf_gateup(fg, *slots[static_cast<size_t>(fg.in_slot)]);
-                continue;
+                return;
             }
 
             if (st.kind == StepKind::FusedGgufQKV) {
@@ -14638,7 +16367,7 @@ private:
                 slots[static_cast<size_t>(fq.q_slot)] = std::move(outs[0]);
                 slots[static_cast<size_t>(fq.k_slot)] = std::move(outs[1]);
                 slots[static_cast<size_t>(fq.v_slot)] = std::move(outs[2]);
-                continue;
+                return;
             }
 
             if (st.kind == StepKind::FusedQKNormRopeKV) {
@@ -14670,7 +16399,7 @@ private:
                 slots[static_cast<size_t>(fr.q_out_slot)] = std::move(res[0]);
                 slots[static_cast<size_t>(fr.k_out_slot)] = std::move(k_all);
                 slots[static_cast<size_t>(fr.v_out_slot)] = std::move(v_all);
-                continue;
+                return;
             }
 
             if (st.kind == StepKind::FusedPostNormResPreNorm) {
@@ -14680,17 +16409,25 @@ private:
                     *slots[static_cast<size_t>(fp.br_in_slot)],
                     *fp.w_post,
                     *fp.w_pre,
-                    *fp.eps_arr);
+                    *fp.eps_arr,
+                    fp.eps);
                 slots[static_cast<size_t>(fp.x_out_slot)] = std::move(res[0]);
                 slots[static_cast<size_t>(fp.h_out_slot)] = std::move(res[1]);
-                continue;
+                return;
             }
 
             if (st.kind == StepKind::FusedResidualRmsNorm) {
                 const mx::array& x0 = *slots[static_cast<size_t>(st.in0)];
                 const mx::array& x1 = *slots[static_cast<size_t>(st.in1)];
                 if (st.dbias && x0.dtype() != mx::float32 && x0.shape(-1) <= 8192) {
-                    auto res = run_res_rmsnorm(x0, x1, *st.dw, *st.dbias);
+                    const size_t rms_idx = st.orig_op_idx + 1;
+                    float eps_v = cached_rms_eps_;
+                    if (rms_idx < compiled.op_shapes.size() && compiled.op_shapes[rms_idx].eps > 0.0f) {
+                        eps_v = compiled.op_shapes[rms_idx].eps;
+                    } else if (rms_idx < compiled.ir.ops.size() && compiled.ir.ops[rms_idx].attr.eps > 0.0f) {
+                        eps_v = compiled.ir.ops[rms_idx].attr.eps;
+                    }
+                    auto res = run_res_rmsnorm(x0, x1, *st.dw, *st.dbias, eps_v);
                     slots[static_cast<size_t>(st.out)]  = std::move(res[0]);
                     slots[static_cast<size_t>(st.out2)] = std::move(res[1]);
                 } else {
@@ -14698,7 +16435,7 @@ private:
                     slots[static_cast<size_t>(st.out)]  = std::move(res[0]);
                     slots[static_cast<size_t>(st.out2)] = std::move(res[1]);
                 }
-                continue;
+                return;
             }
 
             if (st.kind == StepKind::FusedHcInjectPreMix) {
@@ -14710,7 +16447,7 @@ private:
                                        *slots[static_cast<size_t>(part_sq_slot_id_)],
                                        st.out, st.out2, slots);
                     slots[static_cast<size_t>(part_sq_slot_id_)].reset();
-                    continue;
+                    return;
                 }
                 const mx::array& hyper_in = *slots[static_cast<size_t>(st.in0)];
                 const int L  = hyper_in.shape(1);
@@ -14730,7 +16467,7 @@ private:
                     std::nullopt, false, {});
                 slots[static_cast<size_t>(st.out3)] = std::move(res[0]);
                 run_hc_pre_mix_body(hp, res[1], L, st.out, st.out2, slots);
-                continue;
+                return;
             }
 
             if (st.kind == StepKind::FusedElemChain) {
@@ -14741,7 +16478,7 @@ private:
                     v = apply_pointwise_mlx(v, compiled.ir.ops[static_cast<size_t>(oi)], w);
                 }
                 slots[static_cast<size_t>(cp.out_slot)] = std::move(v);
-                continue;
+                return;
             }
 
             if (st.kind == StepKind::FusedMoeRouterTopK) {
@@ -14754,7 +16491,7 @@ private:
                 auto [probs, inds] = apply_topk_mlx(v, compiled.ir.ops[static_cast<size_t>(rp.op_end - 1)]);
                 slots[static_cast<size_t>(rp.probs_slot)] = std::move(probs);
                 if (rp.idx_slot >= 0) slots[static_cast<size_t>(rp.idx_slot)] = std::move(inds);
-                continue;
+                return;
             }
 
             const OpNode&      orig = compiled.ir.ops[st.orig_op_idx];
@@ -14856,6 +16593,39 @@ private:
                     mx::array q4 = ensure4(*slots[static_cast<size_t>(st.in0)], n_h);
                     mx::array k4 = ensure4(*slots[static_cast<size_t>(st.in1)], n_kv);
                     mx::array v4 = ensure4(*slots[static_cast<size_t>(st.in2)], n_kv);
+#if LLMOO_MLX_DIRECT_METAL
+                    const bool allow_direct_gqa =
+                        sched_.prefill_direct_gqa &&
+                        !(compiled.compute_schedule.enabled &&
+                          compiled.compute_schedule.flash_attention.has_value() &&
+                          !*compiled.compute_schedule.flash_attention);
+                    if (allow_direct_gqa && n_tokens > 1 && n_tokens <= 512 &&
+                        q4.dtype() == mx::float16 && k4.dtype() == mx::float16 && v4.dtype() == mx::float16 &&
+                        (hd == 64 || hd == 128 || hd == 256) &&
+                        (n_h % n_kv == 0) && out_d == n_h * hd &&
+                        (rlen > 0 ? (k4.shape(2) >= std::min(total_end_all, rlen)) : (k4.shape(2) >= total_end_all))) {
+                        const int eff_n_past = std::max(0, total_end_all - n_tokens);
+                        FdPrefillGqaParams gp{
+                            static_cast<uint32_t>(n_tokens),
+                            static_cast<uint32_t>(n_h),
+                            static_cast<uint32_t>(n_kv),
+                            static_cast<uint32_t>(std::max(1, n_h / n_kv)),
+                            static_cast<uint32_t>(eff_n_past),
+                            static_cast<uint32_t>(std::max(0, rlen)),
+                            static_cast<uint32_t>(k4.shape(2)),
+                            0u, 0u, 0u, 0u, 0u, 0u, 0u,
+                            sc,
+                            std::max(0.0f, cap)
+                        };
+                        slots[static_cast<size_t>(st.out)] = mx::array::make_arrays(
+                            {{1, n_tokens, out_d}},
+                            {mx::float16},
+                            std::make_shared<LlmooPrefillGqaPrimitive>(
+                                mx::default_stream(mx::Device::gpu), gp, static_cast<uint32_t>(hd)),
+                            {q4, k4, v4})[0];
+                        break;
+                    }
+#endif
                     if (rlen > 0 && cap <= 0.0f && n_tokens == 1) {
                         mx::array k_use = k4;
                         mx::array v_use = v4;
@@ -15276,6 +17046,27 @@ private:
                         orig, nullptr);
                     break;
                 }
+            }
+            }();
+            if (do_profile) {
+                eval_step_outputs(sidx);
+                const double us = std::chrono::duration<double, std::micro>(
+                    std::chrono::steady_clock::now() - prof_t0).count();
+                record_plan_step_telemetry(compiled, sidx, slots, us, print_prof ? &prof_agg : nullptr);
+            }
+        }
+        if (print_prof && !prof_agg.empty()) {
+            std::vector<std::pair<std::string, std::pair<int, double>>> sorted(prof_agg.begin(), prof_agg.end());
+            std::sort(sorted.begin(), sorted.end(),
+                      [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
+            double tot_ms = 0.0;
+            for (const auto& kv : sorted) tot_ms += kv.second.second / 1000.0;
+            std::fprintf(stderr, "[mlx-profile] prefill step breakdown (sum=%.2f ms, steps=%zu):\n",
+                         tot_ms, end_sidx - start_sidx);
+            for (const auto& kv : sorted) {
+                std::fprintf(stderr, "  %-38s count=%3d  total=%6.2f ms  avg=%6.1f us\n",
+                             kv.first.c_str(), kv.second.first,
+                             kv.second.second / 1000.0, kv.second.second / std::max(1, kv.second.first));
             }
         }
     }
@@ -15713,7 +17504,7 @@ private:
         if (!plan_built_) build_exec_plan(compiled);
 
 #if LLMOO_MLX_DIRECT_METAL
-        if (token_ids.shape(0) == 1 && fd_state_) {
+        if (token_ids.shape(0) == 1 && fd_state_ && sched_.decode_use_fast_decode && !profiling_enabled_) {
             return run_fast_decode(token_ids, n_past, /*greedy=*/false);
         }
 #endif
@@ -15740,7 +17531,7 @@ private:
         if (!plan_built_) build_exec_plan(compiled);
 
 #if LLMOO_MLX_DIRECT_METAL
-        if (token_ids.shape(0) == 1 && fd_state_) {
+        if (token_ids.shape(0) == 1 && fd_state_ && sched_.decode_use_fast_decode && !profiling_enabled_) {
             return run_fast_decode(token_ids, n_past, /*greedy=*/true);
         }
 #endif
@@ -16916,6 +18707,9 @@ private:
     int                                                mtp_n_drafts_        = 0; // 0 = 自适应 [1..3], 1..8 = 固定草案步数
     MtpPlan                                            mtp_;
     MtpStats                                           mtp_stats_{};
+    MlxRuntimeSchedule                                 sched_{};
+    bool                                               profiling_enabled_   = false;
+    std::vector<MlxTelemetryRecord>                    telemetry_records_;
 
     // mx::compile 与自定义 Metal 融合微内核
     using CompiledFn = std::function<std::vector<mx::array>(const std::vector<mx::array>&)>;

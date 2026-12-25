@@ -1970,3 +1970,145 @@ TEST(MlxAllModelsTest, FastDecodeAllFormatsNaxPrefillHeterogeneousQkvAndDetermin
     }
 #endif
 }
+
+TEST(MlxAllModelsTest, FusedPrefillSplitKGqaAndRuntimeHooks) {
+#ifndef LLMOO_BACKEND_MLX
+    GTEST_SKIP() << "Only runs when built with LLMOO_BACKEND=MLX";
+#else
+    // Gemma-3-like mixed-quant model with K_ff=2048 & M=128 to exercise:
+    //  - Double-buffered 32-col Fused Gate+Up GeGLU NAX QMM (Q5_0)
+    //  - Split-K=4 NAX QMM (Q4_K & Q6_K on K=2048 -> N=256)
+    //  - Fused Heterogeneous QKV NAX QMM (Q5_0 QK + Q8_0 V)
+    //  - Direct Metal Prefill Causal Online Flash-GQA (HD=256 & HD=64)
+    //  - Direct Metal Vectorized half4 Sandwich Norm (PostNormResPreNorm)
+    const int D = 256, FF = 2048, NL = 2, NH = 4, NKV = 1, HD = 256, V = 128;
+    const int QDIM = NH * HD, KVDIM = NKV * HD;
+    std::mt19937 rng(98765);
+
+    llmoo::ModelConfig cfg;
+    cfg.arch = "gemma3";
+    cfg.set("n_embd", D); cfg.set("n_ff", FF); cfg.set("n_layer", NL);
+    cfg.set("n_head", NH); cfg.set("n_head_kv", NKV); cfg.set("head_dim", HD);
+    cfg.set("n_vocab", V); cfg.set("rms_eps", 1e-6f);
+    cfg.set("rope_base", 1000000.0f); cfg.set("rope_base_local", 10000.0f);
+    cfg.set("sliding_window", 64); cfg.set("sliding_window_pattern", 2);
+    cfg.set("final_logit_softcap", 0.0f);
+
+    std::vector<GgufRawTensorSpec> tensors;
+    auto add_q = [&](const std::string& nm, int64_t in_f, int64_t out_f, uint32_t gtype) {
+        auto w = make_random_vec(static_cast<size_t>(in_f * out_f), rng, 0.03f);
+        std::vector<uint8_t> raw;
+        if (gtype == 6)       raw = quantize_q5_0(w);
+        else if (gtype == 8)  raw = quantize_q8_0(w);
+        else if (gtype == 12) raw = quantize_q4_k(w);
+        else                  raw = quantize_q6_k(w);
+        tensors.push_back({nm, {in_f, out_f}, gtype, std::move(raw)});
+    };
+    auto add_norm = [&](const std::string& nm, int64_t len) {
+        auto w = make_random_vec(static_cast<size_t>(len), rng, 0.10f);
+        tensors.push_back({nm, {len}, 0, encode_f32(w)});
+    };
+
+    add_q("token_embd.weight", D, V, 8);
+    add_norm("output_norm.weight", D);
+    for (int l = 0; l < NL; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_norm(p + "attn_norm.weight", D);
+        add_norm(p + "attn_q_norm.weight", HD);
+        add_norm(p + "attn_k_norm.weight", HD);
+        add_norm(p + "post_attention_norm.weight", D);
+        add_norm(p + "ffn_norm.weight", D);
+        add_norm(p + "post_ffw_norm.weight", D);
+        add_q(p + "attn_q.weight", D, QDIM, 6);
+        add_q(p + "attn_k.weight", D, KVDIM, 6);
+        add_q(p + "attn_v.weight", D, KVDIM, (l == 0) ? 8u : 6u); // layer 0 het Q5_0/Q8_0, layer 1 hom Q5_0
+        add_q(p + "attn_output.weight", QDIM, D, 12);
+        add_q(p + "ffn_gate.weight", D, FF, 6);
+        add_q(p + "ffn_up.weight", D, FF, 6);
+        add_q(p + "ffn_down.weight", FF, D, (l == 0) ? 12u : 14u); // Split-K Q4_K & Q6_K
+    }
+
+    const std::string path = "/tmp/llmoo_mlx_prefill_splitk_gqa_test.gguf";
+    ASSERT_TRUE(write_custom_gguf(path, cfg, tensors));
+
+    auto mlx_backend_owned = llmoo::create_backend();
+    llmoo::Backend* mb     = mlx_backend_owned.get();
+    llmoo::Model mlx_m(std::move(mlx_backend_owned));
+    llmoo::Model cpu_m(llmoo::create_cpu_backend());
+    ASSERT_TRUE(mlx_m.init(path.c_str(), 256)) << mlx_m.last_error();
+    ASSERT_TRUE(cpu_m.init(path.c_str(), 256)) << cpu_m.last_error();
+
+    // Prompt length M = 128 (> sliding_window=64 to test ring wrap + Split-K + HD=256 GQA!)
+    std::vector<int32_t> prompt128(128);
+    for (int i = 0; i < 128; ++i) prompt128[static_cast<size_t>(i)] = (i * 11 + 5) % V;
+
+    std::vector<float> mlx_p1, mlx_p2, cpu_p;
+    mlx_m.reset_caches();
+    cpu_m.reset_caches();
+    ASSERT_TRUE(mlx_m.forward_tokens(prompt128, 0, mlx_p1));
+    ASSERT_TRUE(cpu_m.forward_tokens(prompt128, 0, cpu_p));
+    ASSERT_EQ(mlx_p1.size(), cpu_p.size());
+
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < mlx_p1.size(); ++i) {
+        max_diff = std::max(max_diff, std::fabs(mlx_p1[i] - cpu_p[i]));
+    }
+    EXPECT_LE(max_diff, 0.08f) << "M=128 Split-K + GateUp + HD=256 Direct GQA parity diff=" << max_diff;
+    EXPECT_EQ(argmax_vec(mlx_p1), argmax_vec(cpu_p));
+
+    // Exact determinism across repeated M=128 prefills
+    mlx_m.reset_caches();
+    ASSERT_TRUE(mlx_m.forward_tokens(prompt128, 0, mlx_p2));
+    float det_diff = 0.0f;
+    for (size_t i = 0; i < mlx_p1.size(); ++i) {
+        det_diff = std::max(det_diff, std::fabs(mlx_p1[i] - mlx_p2[i]));
+    }
+    EXPECT_EQ(det_diff, 0.0f);
+
+    // Follow-up decode steps after M=128 prefill must also match CPU
+    const int32_t first_tok = static_cast<int32_t>(argmax_vec(cpu_p));
+    std::vector<int32_t> mlx_gen, cpu_gen;
+    ASSERT_TRUE(mlx_m.decode_greedy_steps(first_tok, 128, 4, false, mlx_gen));
+    ASSERT_TRUE(cpu_m.decode_greedy_steps(first_tok, 128, 4, false, cpu_gen));
+    EXPECT_EQ(mlx_gen, cpu_gen);
+
+#ifdef LLMOO_HAS_BACKEND_PLUGINS
+    // Verify plugin-abi v1 runtime hooks on MlxBackend (telemetry, schedule overrides, filtered load, subgraph)
+    ASSERT_NE(mb, nullptr);
+    EXPECT_TRUE(mb->is_unified_memory());
+    mb->set_profiling_enabled(true);
+    mlx_m.reset_caches();
+    std::vector<float> prof_logits;
+    ASSERT_TRUE(mlx_m.forward_tokens(prompt128, 0, prof_logits));
+    auto tele = mb->take_step_telemetry();
+    EXPECT_FALSE(tele.empty());
+    bool saw_native_quant = false;
+    for (const auto& t : tele) {
+        if (t.executed_dtype == llmoo::DType::Q5_0 || t.executed_dtype == llmoo::DType::Q4_K ||
+            t.executed_dtype == llmoo::DType::Q6_K) {
+            saw_native_quant = true;
+        }
+    }
+    EXPECT_TRUE(saw_native_quant);
+    mb->set_profiling_enabled(false);
+
+    // Verify runtime schedule JSON toggling keeps numerical parity
+    mb->set_runtime_schedule_json(R"({"prefill_fuse_gate_up":false,"prefill_qmm_splitk":1,"prefill_direct_gqa":false})");
+    mlx_m.reset_caches();
+    std::vector<float> fallback_logits;
+    ASSERT_TRUE(mlx_m.forward_tokens(prompt128, 0, fallback_logits));
+    float toggle_diff = 0.0f;
+    for (size_t i = 0; i < mlx_p1.size(); ++i) {
+        toggle_diff = std::max(toggle_diff, std::fabs(mlx_p1[i] - fallback_logits[i]));
+    }
+    EXPECT_LE(toggle_diff, 0.05f);
+    mb->set_runtime_schedule_json(R"({"prefill_fuse_gate_up":true,"prefill_qmm_splitk":0,"prefill_direct_gqa":true})");
+#else
+    (void)mb;
+#endif
+
+    std::printf("[FusedPrefillSplitKGqa] M=128 HD=256 K_ff=2048 max_diff=%.5f det=%.1f greedy4=EXACT\n",
+                max_diff, det_diff);
+    std::filesystem::remove(path);
+#endif
+}
