@@ -942,7 +942,8 @@ bool load_gguf_reader(DataReader&                 r,
                       ParsedModel&                out,
                       std::string*                err,
                       bool                        metadata_only = false,
-                      const TensorStreamCallback* stream_cb     = nullptr) {
+                      const TensorStreamCallback* stream_cb     = nullptr,
+                      bool                        include_vocab = false) {
     out = ParsedModel{};
     out.format = ModelFileFormat::GGUF;
 
@@ -995,7 +996,7 @@ bool load_gguf_reader(DataReader&                 r,
                     return false;
                 }
                 const auto etype = static_cast<GgufValueType>(etype_raw);
-                if (metadata_only) {
+                if (metadata_only && !include_vocab) {
                     if (key == "tokenizer.ggml.tokens") {
                         vocab_token_count = static_cast<size_t>(count);
                     }
@@ -4124,7 +4125,8 @@ bool inspect_model_metadata_memory(const uint8_t*     data,
 
 bool inspect_model_metadata_file(const std::string& path,
                                  ParsedModel&       out_meta,
-                                 std::string*       err) {
+                                 std::string*       err,
+                                 bool               include_vocab) {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (!fs::exists(path, ec)) {
@@ -4136,7 +4138,7 @@ bool inspect_model_metadata_file(const std::string& path,
         fs::path dir(path);
         fs::path single = dir / "model.safetensors";
         if (fs::is_regular_file(single, ec)) {
-            return inspect_model_metadata_file(single.string(), out_meta, err);
+            return inspect_model_metadata_file(single.string(), out_meta, err, include_vocab);
         }
         fs::path index = dir / "model.safetensors.index.json";
         if (fs::is_regular_file(index, ec)) {
@@ -4208,7 +4210,7 @@ bool inspect_model_metadata_file(const std::string& path,
     bool ok = false;
     switch (fmt) {
         case ModelFileFormat::GGUF:
-            ok = load_gguf_reader(r, /*max_ctx=*/0, out_meta, err, /*metadata_only=*/true);
+            ok = load_gguf_reader(r, /*max_ctx=*/0, out_meta, err, /*metadata_only=*/true, nullptr, include_vocab);
             break;
         case ModelFileFormat::Safetensors:
             ok = load_safetensors_reader(r, /*max_ctx=*/0, out_meta, err,

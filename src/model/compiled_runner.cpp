@@ -21,11 +21,18 @@
 
 #ifndef _WIN32
 #include <arpa/inet.h>
+#include <cerrno>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
+#endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__AVX2__) || defined(__F16C__)
+#include <immintrin.h>
 #endif
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -605,6 +612,25 @@ public:
             ok = execute_stage_fallback(*lp, tokens, n_rows, n_past, in_slots, out_slots, out_err);
         }
 
+        // Terminal LM-head stage during prefill only needs the final token's logits row
+        // (avoids serializing N x V logits — e.g. 340 MB at pp512 — over TCP only to discard rows 0..N-2).
+        if (ok && n_rows > 1 && lp->spec.boundary_out_slots.size() == 1 &&
+            lp->spec.boundary_out_slots[0] == "logits") {
+            auto lit = out_slots.find("logits");
+            if (lit != out_slots.end()) {
+                auto& lg = lit->second;
+                const size_t nr = static_cast<size_t>(n_rows);
+                if (lg.size() >= nr && (lg.size() % nr) == 0) {
+                    const size_t cols = lg.size() / nr;
+                    if (cols > 0 && lg.size() > cols) {
+                        const size_t last_off = (nr - 1) * cols;
+                        std::memmove(lg.data(), lg.data() + last_off, cols * sizeof(float));
+                        lg.resize(cols);
+                    }
+                }
+            }
+        }
+
         const auto t_end = std::chrono::steady_clock::now();
         const double elapsed_us = std::chrono::duration<double, std::micro>(t_end - t_start).count();
 
@@ -1041,7 +1067,11 @@ bool tcp_write_all(int fd, const void* data, size_t len) {
     size_t off = 0;
     while (off < len) {
         const ssize_t n = ::send(fd, p + off, len - off, 0);
-        if (n <= 0) return false;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
         off += static_cast<size_t>(n);
     }
     return true;
@@ -1052,7 +1082,11 @@ bool tcp_read_all(int fd, void* data, size_t len) {
     size_t off = 0;
     while (off < len) {
         const ssize_t n = ::recv(fd, p + off, len - off, 0);
-        if (n <= 0) return false;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
         off += static_cast<size_t>(n);
     }
     return true;
@@ -1106,6 +1140,292 @@ bool get_str(const uint8_t* p, size_t sz, size_t& off, std::string& out) {
     return true;
 }
 
+constexpr uint8_t kRpcFlagPrefill   = 1u << 0; // RunStage request: prefill phase
+constexpr uint8_t kRpcFlagTelemetry = 1u << 1; // RunStage request: return telemetry
+constexpr uint8_t kRpcFlagFp16Wire  = 1u << 2; // RunStage req/resp: boundary activations encoded as IEEE-754 FP16 (2 B/elem)
+constexpr uint8_t kRpcFlagWantFp16  = 1u << 3; // RunStage request: client accepts 2 B/elem compressed response (FP16 or BF16)
+constexpr uint8_t kRpcFlagBf16Wire  = 1u << 4; // RunStage req/resp: boundary activations encoded as BF16 (2 B/elem, full FP32 range)
+
+enum class WireActDType : uint8_t {
+    FP32 = 0,
+    FP16 = 1,
+    BF16 = 2,
+};
+
+inline const char* wire_dtype_name(WireActDType dt) noexcept {
+    switch (dt) {
+        case WireActDType::FP16: return "FP16";
+        case WireActDType::BF16: return "BF16";
+        default:                 return "FP32";
+    }
+}
+
+inline uint8_t wire_dtype_flag(WireActDType dt) noexcept {
+    switch (dt) {
+        case WireActDType::FP16: return kRpcFlagFp16Wire;
+        case WireActDType::BF16: return kRpcFlagBf16Wire;
+        default:                 return 0u;
+    }
+}
+
+inline WireActDType decode_wire_dtype(uint8_t flags) noexcept {
+    if ((flags & kRpcFlagBf16Wire) != 0u) return WireActDType::BF16;
+    if ((flags & kRpcFlagFp16Wire) != 0u) return WireActDType::FP16;
+    return WireActDType::FP32;
+}
+
+inline uint16_t f32_to_f16_bits(float v) noexcept {
+    uint32_t x = 0;
+    std::memcpy(&x, &v, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const uint32_t exp  = (x >> 23) & 0xFFu;
+    const uint32_t mant = x & 0x7FFFFFu;
+    if (exp == 0xFFu) {
+        if (mant != 0) return static_cast<uint16_t>(sign | 0x7E00u | (mant >> 13));
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    const int32_t unbiased = static_cast<int32_t>(exp) - 127;
+    if (unbiased > 15) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (unbiased < -24) return static_cast<uint16_t>(sign);
+    if (unbiased < -14) {
+        const uint32_t full_m = mant | 0x800000u;
+        const int      shift  = -14 - unbiased + 13;
+        const uint32_t half_m = full_m >> shift;
+        const uint32_t rem    = full_m & ((1u << shift) - 1u);
+        const uint32_t mid    = 1u << (shift - 1);
+        const uint32_t round  = (rem > mid || (rem == mid && (half_m & 1u))) ? 1u : 0u;
+        return static_cast<uint16_t>(sign | (half_m + round));
+    }
+    uint32_t h_exp = static_cast<uint32_t>(unbiased + 15);
+    uint32_t h_man = mant >> 13;
+    const uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h_man & 1u))) {
+        ++h_man;
+        if (h_man == 0x400u) {
+            h_man = 0;
+            ++h_exp;
+            if (h_exp >= 31u) return static_cast<uint16_t>(sign | 0x7C00u);
+        }
+    }
+    return static_cast<uint16_t>(sign | (h_exp << 10) | h_man);
+}
+
+inline float f16_bits_to_f32(uint16_t h) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x3FFu;
+    uint32_t out = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            out = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t  e = -14;
+            while ((m & 0x400u) == 0) { m <<= 1; --e; }
+            m &= 0x3FFu;
+            out = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31u) {
+        out = sign | 0x7F800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &out, 4);
+    return f;
+}
+
+inline void encode_f32_to_f16_bulk(const float* src, uint8_t* dst, size_t n) noexcept {
+    size_t i = 0;
+#if defined(__aarch64__)
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t vf = vld1q_f32(src + i);
+        const uint16x4_t  vh = vreinterpret_u16_f16(vcvt_f16_f32(vf));
+        uint16_t tmp[4];
+        vst1_u16(tmp, vh);
+        std::memcpy(dst + i * 2, tmp, 8);
+    }
+#elif defined(__AVX2__) && defined(__F16C__)
+    for (; i + 8 <= n; i += 8) {
+        const __m256  vf = _mm256_loadu_ps(src + i);
+        const __m128i vh = _mm256_cvtps_ph(vf, _MM_FROUND_TO_NEAREST_INT);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i * 2), vh);
+    }
+#endif
+    for (; i < n; ++i) {
+        const uint16_t h = f32_to_f16_bits(src[i]);
+        std::memcpy(dst + i * 2, &h, 2);
+    }
+}
+
+inline void decode_f16_to_f32_bulk(const uint8_t* src, float* dst, size_t n) noexcept {
+    size_t i = 0;
+#if defined(__aarch64__)
+    for (; i + 4 <= n; i += 4) {
+        uint16_t tmp[4];
+        std::memcpy(tmp, src + i * 2, 8);
+        const float32x4_t vf = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(tmp)));
+        vst1q_f32(dst + i, vf);
+    }
+#elif defined(__AVX2__) && defined(__F16C__)
+    for (; i + 8 <= n; i += 8) {
+        const __m128i vh = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * 2));
+        const __m256  vf = _mm256_cvtph_ps(vh);
+        _mm256_storeu_ps(dst + i, vf);
+    }
+#endif
+    for (; i < n; ++i) {
+        uint16_t h = 0;
+        std::memcpy(&h, src + i * 2, 2);
+        dst[i] = f16_bits_to_f32(h);
+    }
+}
+
+inline void encode_f32_to_bf16_bulk(const float* src, uint8_t* dst, size_t n) noexcept {
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t x = 0;
+        std::memcpy(&x, src + i, 4);
+        const uint32_t lsb = (x >> 16) & 1u;
+        const uint16_t bf  = static_cast<uint16_t>((x + 0x7FFFu + lsb) >> 16);
+        std::memcpy(dst + i * 2, &bf, 2);
+    }
+}
+
+inline void decode_bf16_to_f32_bulk(const uint8_t* src, float* dst, size_t n) noexcept {
+    for (size_t i = 0; i < n; ++i) {
+        uint16_t bf = 0;
+        std::memcpy(&bf, src + i * 2, 2);
+        const uint32_t x = static_cast<uint32_t>(bf) << 16;
+        std::memcpy(dst + i, &x, 4);
+    }
+}
+
+bool rpc_fp16_compression_enabled() noexcept {
+    const char* env = std::getenv("LLMOO_RPC_FP32");
+    if (env && env[0] != '\0' && std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0) {
+        return false;
+    }
+    return true;
+}
+
+bool rpc_trace_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* env = std::getenv("LLMOO_RPC_TRACE");
+        return env && env[0] != '\0' && std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0;
+    }();
+    return enabled;
+}
+
+// Fast SIMD scan over boundary slots to pick the best lossless-range 2 B/elem wire format:
+// - IEEE-754 FP16 (11-bit mantissa) whenever all values are finite and |v| <= 65504.0f
+// - BF16 (full FP32 exponent range) whenever all values are finite but |v| > 65504.0f (e.g. massive activation spikes)
+// - FP32 fallback only if NaN/Inf is encountered or compression is disabled.
+WireActDType select_wire_dtype(const std::unordered_map<std::string, std::vector<float>>& slots,
+                               bool                                                        allow_16bit,
+                               float*                                                      out_absmax = nullptr) noexcept {
+    if (!allow_16bit || slots.empty()) {
+        if (out_absmax) *out_absmax = 0.0f;
+        return WireActDType::FP32;
+    }
+    float max_abs     = 0.0f;
+    bool  non_finite  = false;
+    for (const auto& [_, sv] : slots) {
+        const float* p = sv.data();
+        const size_t n = sv.size();
+        size_t i = 0;
+#if defined(__aarch64__)
+        float32x4_t vmax_v = vdupq_n_f32(0.0f);
+        uint32x4_t  nf_acc = vdupq_n_u32(0u);
+        const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
+        for (; i + 4 <= n; i += 4) {
+            const float32x4_t vf = vld1q_f32(p + i);
+            const uint32x4_t  vu = vreinterpretq_u32_f32(vf);
+            nf_acc = vorrq_u32(nf_acc, vceqq_u32(vandq_u32(vu, exp_mask), exp_mask));
+            vmax_v = vmaxq_f32(vmax_v, vabsq_f32(vf));
+        }
+        if (vmaxvq_u32(nf_acc) != 0u) non_finite = true;
+        const float vm = vmaxvq_f32(vmax_v);
+        if (vm > max_abs) max_abs = vm;
+#elif defined(__AVX2__)
+        __m256  vmax_v   = _mm256_setzero_ps();
+        __m256i nf_acc   = _mm256_setzero_si256();
+        const __m256  abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+        const __m256i exp_mask = _mm256_set1_epi32(0x7F800000);
+        for (; i + 8 <= n; i += 8) {
+            const __m256  vf = _mm256_loadu_ps(p + i);
+            const __m256i vi = _mm256_castps_si256(vf);
+            nf_acc = _mm256_or_si256(nf_acc, _mm256_cmpeq_epi32(_mm256_and_si256(vi, exp_mask), exp_mask));
+            vmax_v = _mm256_max_ps(vmax_v, _mm256_and_ps(vf, abs_mask));
+        }
+        if (!_mm256_testz_si256(nf_acc, nf_acc)) non_finite = true;
+        alignas(32) float tmp[8];
+        _mm256_store_ps(tmp, vmax_v);
+        for (int k = 0; k < 8; ++k) if (tmp[k] > max_abs) max_abs = tmp[k];
+#endif
+        for (; i < n; ++i) {
+            const float v = p[i];
+            if (!std::isfinite(v)) {
+                non_finite = true;
+            } else {
+                const float av = std::fabs(v);
+                if (av > max_abs) max_abs = av;
+            }
+        }
+        if (non_finite) break;
+    }
+    if (out_absmax) *out_absmax = max_abs;
+    if (non_finite) return WireActDType::FP32;
+    return (max_abs <= 65504.0f) ? WireActDType::FP16 : WireActDType::BF16;
+}
+
+void put_slot_tensor(std::vector<uint8_t>& b, const std::string& name, const std::vector<float>& sv, WireActDType wire_dt) {
+    put_str(b, name);
+    put_u64(b, static_cast<uint64_t>(sv.size()));
+    if (sv.empty()) return;
+    const size_t o = b.size();
+    if (wire_dt == WireActDType::FP16) {
+        b.resize(o + sv.size() * sizeof(uint16_t));
+        encode_f32_to_f16_bulk(sv.data(), b.data() + o, sv.size());
+    } else if (wire_dt == WireActDType::BF16) {
+        b.resize(o + sv.size() * sizeof(uint16_t));
+        encode_f32_to_bf16_bulk(sv.data(), b.data() + o, sv.size());
+    } else {
+        b.resize(o + sv.size() * sizeof(float));
+        std::memcpy(b.data() + o, sv.data(), sv.size() * sizeof(float));
+    }
+}
+
+bool get_slot_tensor(const uint8_t* p, size_t sz, size_t& off, WireActDType wire_dt,
+                     std::string& out_name, std::vector<float>& out_vec) {
+    uint64_t nf = 0;
+    if (!get_str(p, sz, off, out_name) || !get_u64(p, sz, off, nf)) return false;
+    const size_t elem_bytes = (wire_dt == WireActDType::FP32) ? sizeof(float) : sizeof(uint16_t);
+    if (nf > (sz - off) / elem_bytes) return false;
+    out_vec.resize(static_cast<size_t>(nf));
+    if (nf > 0) {
+        if (wire_dt == WireActDType::FP16) {
+            decode_f16_to_f32_bulk(p + off, out_vec.data(), static_cast<size_t>(nf));
+        } else if (wire_dt == WireActDType::BF16) {
+            decode_bf16_to_f32_bulk(p + off, out_vec.data(), static_cast<size_t>(nf));
+        } else {
+            std::memcpy(out_vec.data(), p + off, static_cast<size_t>(nf) * sizeof(float));
+        }
+        off += static_cast<size_t>(nf) * elem_bytes;
+    }
+    return true;
+}
+
+void tune_tcp_socket_low_latency(int fd) noexcept {
+    int one = 1;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef TCP_QUICKACK
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#endif
+    int buf_sz = 4 * 1024 * 1024;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+}
+
 bool send_rpc_frame(int fd, SlaveRpcOp op, uint8_t flags, const std::vector<uint8_t>& payload) {
     uint8_t hdr[16] = {};
     std::memcpy(hdr, kTcpMagic, 4);
@@ -1113,8 +1433,33 @@ bool send_rpc_frame(int fd, SlaveRpcOp op, uint8_t flags, const std::vector<uint
     hdr[5] = flags;
     const uint64_t plen = payload.size();
     std::memcpy(hdr + 8, &plen, 8);
-    if (!tcp_write_all(fd, hdr, sizeof(hdr))) return false;
-    if (!payload.empty() && !tcp_write_all(fd, payload.data(), payload.size())) return false;
+    if (payload.empty()) {
+        return tcp_write_all(fd, hdr, sizeof(hdr));
+    }
+    // Single writev() sends header + payload in one TCP segment under TCP_NODELAY
+    struct iovec iov[2];
+    iov[0].iov_base = hdr;
+    iov[0].iov_len  = sizeof(hdr);
+    iov[1].iov_base = const_cast<uint8_t*>(payload.data());
+    iov[1].iov_len  = payload.size();
+    size_t idx = 0;
+    while (idx < 2) {
+        const ssize_t n = ::writev(fd, iov + idx, static_cast<int>(2 - idx));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        size_t rem = static_cast<size_t>(n);
+        while (idx < 2 && rem >= iov[idx].iov_len) {
+            rem -= iov[idx].iov_len;
+            ++idx;
+        }
+        if (idx < 2 && rem > 0) {
+            iov[idx].iov_base = static_cast<uint8_t*>(iov[idx].iov_base) + rem;
+            iov[idx].iov_len -= rem;
+        }
+    }
     return true;
 }
 
@@ -1129,6 +1474,10 @@ bool recv_rpc_frame(int fd, SlaveRpcOp& out_op, uint8_t& out_flags, std::vector<
     if (plen > (512ULL * 1024ULL * 1024ULL)) return false;
     out_payload.resize(static_cast<size_t>(plen));
     if (plen > 0 && !tcp_read_all(fd, out_payload.data(), static_cast<size_t>(plen))) return false;
+#ifdef TCP_QUICKACK
+    int one = 1;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#endif
     return true;
 }
 
@@ -1146,9 +1495,11 @@ int connect_tcp_endpoint(const std::string& host, int port, std::string* out_err
     for (addrinfo* p = res; p; p = p->ai_next) {
         fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (fd < 0) continue;
-        int one = 1;
-        (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        if (::connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
+        tune_tcp_socket_low_latency(fd);
+        if (::connect(fd, p->ai_addr, p->ai_addrlen) == 0) {
+            tune_tcp_socket_low_latency(fd);
+            break;
+        }
         ::close(fd);
         fd = -1;
     }
@@ -1315,8 +1666,7 @@ struct BackgroundSlaveServer::Impl {
                 if (!running.load(std::memory_order_acquire)) break;
                 continue;
             }
-            int one = 1;
-            (void)::setsockopt(conn_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            tune_tcp_socket_low_latency(conn_fd);
             active_conn_fd.store(conn_fd, std::memory_order_release);
 
             while (running.load(std::memory_order_acquire)) {
@@ -1366,18 +1716,16 @@ struct BackgroundSlaveServer::Impl {
                         }
                     }
                     parse_ok = parse_ok && get_u32(p, sz, off, n_in);
+                    const WireActDType req_wire_dt = decode_wire_dtype(flags);
+                    const bool client_accepts_16   = (flags & (kRpcFlagFp16Wire | kRpcFlagBf16Wire | kRpcFlagWantFp16)) != 0u;
                     std::unordered_map<std::string, std::vector<float>> in_slots;
                     for (uint32_t i = 0; parse_ok && i < n_in; ++i) {
                         std::string sname;
-                        uint64_t nf = 0;
-                        if (!get_str(p, sz, off, sname) || !get_u64(p, sz, off, nf) ||
-                            off + nf * sizeof(float) > sz) {
+                        std::vector<float> vec;
+                        if (!get_slot_tensor(p, sz, off, req_wire_dt, sname, vec)) {
                             parse_ok = false;
                             break;
                         }
-                        std::vector<float> vec(static_cast<size_t>(nf));
-                        if (nf > 0) std::memcpy(vec.data(), p + off, static_cast<size_t>(nf) * sizeof(float));
-                        off += static_cast<size_t>(nf) * sizeof(float);
                         in_slots.emplace(std::move(sname), std::move(vec));
                     }
 
@@ -1389,8 +1737,8 @@ struct BackgroundSlaveServer::Impl {
                         continue;
                     }
 
-                    const bool is_prefill = (flags & 1u) != 0u;
-                    const bool want_tel   = (flags & 2u) != 0u;
+                    const bool is_prefill = (flags & kRpcFlagPrefill) != 0u;
+                    const bool want_tel   = (flags & kRpcFlagTelemetry) != 0u;
                     engine.set_profiling_enabled(want_tel);
 
                     std::unordered_map<std::string, std::vector<float>> out_slots;
@@ -1407,19 +1755,35 @@ struct BackgroundSlaveServer::Impl {
                         put_str(resp, err);
                         (void)send_rpc_frame(conn_fd, SlaveRpcOp::RunStage, 0, resp);
                     } else {
+                        const auto t_enc0 = std::chrono::steady_clock::now();
+                        float absmax = 0.0f;
+                        const WireActDType resp_wire_dt = select_wire_dtype(out_slots, client_accepts_16, &absmax);
+                        const size_t elem_b = (resp_wire_dt == WireActDType::FP32) ? sizeof(float) : sizeof(uint16_t);
+                        size_t est_bytes = 32;
+                        size_t tot_elems = 0;
+                        for (const auto& [sn, sv] : out_slots) {
+                            est_bytes += 12 + sn.size() + sv.size() * elem_b;
+                            tot_elems += sv.size();
+                        }
+                        resp.reserve(est_bytes);
                         resp.push_back(1u);
                         uint64_t us_bits = 0;
                         std::memcpy(&us_bits, &stage_us, 8);
                         put_u64(resp, us_bits);
                         put_u32(resp, static_cast<uint32_t>(out_slots.size()));
                         for (const auto& [sn, sv] : out_slots) {
-                            put_str(resp, sn);
-                            put_u64(resp, static_cast<uint64_t>(sv.size()));
-                            const size_t bo = resp.size();
-                            resp.resize(bo + sv.size() * sizeof(float));
-                            if (!sv.empty()) std::memcpy(resp.data() + bo, sv.data(), sv.size() * sizeof(float));
+                            put_slot_tensor(resp, sn, sv, resp_wire_dt);
                         }
-                        (void)send_rpc_frame(conn_fd, SlaveRpcOp::RunStage, 1, resp);
+                        const auto t_enc1 = std::chrono::steady_clock::now();
+                        if (rpc_trace_enabled()) {
+                            const double enc_ms = std::chrono::duration<double, std::milli>(t_enc1 - t_enc0).count();
+                            std::fprintf(stderr,
+                                         "[SLAVE-RPC] slave=%s op=[%d,%d) prefill=%d elems=%zu absmax=%.2f wire=%s stage_ms=%.2f enc_ms=%.2f resp_bytes=%zu\n",
+                                         stats.slave_id.c_str(), op_b, op_e, is_prefill ? 1 : 0, tot_elems, absmax,
+                                         wire_dtype_name(resp_wire_dt), stage_us / 1000.0, enc_ms, resp.size());
+                        }
+                        const uint8_t resp_flags = static_cast<uint8_t>(1u | wire_dtype_flag(resp_wire_dt));
+                        (void)send_rpc_frame(conn_fd, SlaveRpcOp::RunStage, resp_flags, resp);
                     }
                 } else if (op == SlaveRpcOp::Shutdown) {
                     (void)send_rpc_frame(conn_fd, SlaveRpcOp::Shutdown, 1, {});
@@ -1431,6 +1795,85 @@ struct BackgroundSlaveServer::Impl {
             const int old_c = active_conn_fd.exchange(-1, std::memory_order_acq_rel);
             if (old_c >= 0) ::close(old_c);
         }
+#endif
+    }
+    bool start_with_filtered(const AotArtifact&  slave_artifact,
+                             io::ParsedModel&&   filtered_model,
+                             const std::string&  listen_host,
+                             int                 listen_port,
+                             const std::string&  preferred_backend,
+                             std::string*        out_err) {
+        stop();
+
+        std::vector<SlaveSpec> my_stages;
+        const std::string& sid = slave_artifact.self_slave.slave_id;
+        for (const auto& s : slave_artifact.topology.slaves) {
+            if (s.slave_id == sid && s.op_begin < s.op_end) my_stages.push_back(s);
+        }
+        if (my_stages.empty() && slave_artifact.self_slave.op_begin < slave_artifact.self_slave.op_end) {
+            my_stages.push_back(slave_artifact.self_slave);
+        }
+
+        std::unique_ptr<Backend> custom_b;
+        if (!preferred_backend.empty()) {
+            custom_b = instantiate_backend_by_id(preferred_backend);
+        }
+        const bool init_ok = engine.init(slave_artifact, my_stages, filtered_model, std::move(custom_b), out_err);
+        // Release host-side filtered weights immediately after backend upload (prevents host RAM OOM on >24GB models!)
+        filtered_model = io::ParsedModel{};
+#if defined(__GLIBC__)
+        ::malloc_trim(0);
+#endif
+        if (!init_ok) {
+            return false;
+        }
+        stats = engine.runtime_stats(slave_artifact.self_slave.op_begin, slave_artifact.self_slave.op_end);
+
+#ifndef _WIN32
+        const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (lfd < 0) {
+            if (out_err) *out_err = "Failed to create slave TCP listening socket";
+            return false;
+        }
+        int one = 1;
+        (void)::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port   = htons(static_cast<uint16_t>(listen_port));
+        if (listen_host.empty() || listen_host == "0.0.0.0" || listen_host == "*") {
+            addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        } else if (listen_host == "localhost") {
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        } else if (::inet_pton(AF_INET, listen_host.c_str(), &addr.sin_addr) != 1) {
+            ::close(lfd);
+            if (out_err) *out_err = "Invalid IPv4 listen_host: '" + listen_host + "'";
+            return false;
+        }
+
+        if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            ::listen(lfd, 8) != 0) {
+            ::close(lfd);
+            if (out_err) *out_err = "Failed to bind/listen on " + listen_host + ":" + std::to_string(listen_port);
+            return false;
+        }
+
+        socklen_t alen = sizeof(addr);
+        if (::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0) {
+            port = ntohs(addr.sin_port);
+        } else {
+            port = listen_port;
+        }
+
+        listen_fd.store(lfd, std::memory_order_release);
+        running.store(true, std::memory_order_release);
+        server_thread = std::thread([this]() { serve_loop(); });
+        return true;
+#else
+        (void)listen_host;
+        (void)listen_port;
+        if (out_err) *out_err = "TCP slave server requires POSIX sockets";
+        return false;
 #endif
     }
 };
@@ -1458,62 +1901,7 @@ bool BackgroundSlaveServer::start(const AotArtifact&     slave_artifact,
     const bool needs_zero = std::any_of(my_stages.begin(), my_stages.end(),
                                         [](const SlaveSpec& s) { return s.op_begin > 0; });
     io::ParsedModel filtered = filter_parsed_model(parsed_model, slave_artifact.self_slave.assigned_weights, needs_zero);
-
-    std::unique_ptr<Backend> custom_b;
-    if (!preferred_backend.empty()) {
-        custom_b = instantiate_backend_by_id(preferred_backend);
-    }
-    if (!impl_->engine.init(slave_artifact, my_stages, filtered, std::move(custom_b), out_err)) {
-        return false;
-    }
-    impl_->stats = impl_->engine.runtime_stats(slave_artifact.self_slave.op_begin, slave_artifact.self_slave.op_end);
-
-#ifndef _WIN32
-    const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (lfd < 0) {
-        if (out_err) *out_err = "Failed to create slave TCP listening socket";
-        return false;
-    }
-    int one = 1;
-    (void)::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port   = htons(static_cast<uint16_t>(listen_port));
-    if (listen_host.empty() || listen_host == "0.0.0.0" || listen_host == "*") {
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    } else if (listen_host == "localhost") {
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    } else if (::inet_pton(AF_INET, listen_host.c_str(), &addr.sin_addr) != 1) {
-        ::close(lfd);
-        if (out_err) *out_err = "Invalid IPv4 listen_host: '" + listen_host + "'";
-        return false;
-    }
-
-    if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        ::listen(lfd, 8) != 0) {
-        ::close(lfd);
-        if (out_err) *out_err = "Failed to bind/listen on " + listen_host + ":" + std::to_string(listen_port);
-        return false;
-    }
-
-    socklen_t alen = sizeof(addr);
-    if (::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0) {
-        impl_->port = ntohs(addr.sin_port);
-    } else {
-        impl_->port = listen_port;
-    }
-
-    impl_->listen_fd.store(lfd, std::memory_order_release);
-    impl_->running.store(true, std::memory_order_release);
-    impl_->server_thread = std::thread([this]() { impl_->serve_loop(); });
-    return true;
-#else
-    (void)listen_host;
-    (void)listen_port;
-    if (out_err) *out_err = "TCP slave server requires POSIX sockets";
-    return false;
-#endif
+    return impl_->start_with_filtered(slave_artifact, std::move(filtered), listen_host, listen_port, preferred_backend, out_err);
 }
 
 bool BackgroundSlaveServer::start_from_files(const std::string& slave_artifact_path,
@@ -1532,12 +1920,20 @@ bool BackgroundSlaveServer::start_from_files(const std::string& slave_artifact_p
     }
     std::unordered_set<std::string> filter(art.self_slave.assigned_weights.begin(),
                                            art.self_slave.assigned_weights.end());
+    // Handle weight-tied models where output.weight is absent and aliases token_embd.weight
+    if (filter.count("output.weight") && !filter.count("token_embd.weight")) {
+        io::ParsedModel meta;
+        if (io::inspect_model_metadata_file(eff_model, meta, nullptr) &&
+            meta.weight_shapes.find("output.weight") == meta.weight_shapes.end()) {
+            filter.insert("token_embd.weight");
+        }
+    }
     io::ParsedModel filtered;
     if (!stream_filtered_model_file(eff_model, art.options.max_ctx, &filter,
                                     /*add_stage_zero_tensor=*/art.self_slave.op_begin > 0, filtered, out_err)) {
         return false;
     }
-    return start(art, filtered, listen_host, listen_port, preferred_backend, out_err);
+    return impl_->start_with_filtered(art, std::move(filtered), listen_host, listen_port, preferred_backend, out_err);
 }
 
 void BackgroundSlaveServer::stop() {
@@ -1558,24 +1954,8 @@ bool run_slave_server(const std::string& slave_artifact_path,
                       int                listen_port,
                       const std::string& preferred_backend,
                       std::string*       out_err) {
-    AotArtifact art;
-    if (!load_aot_artifact(slave_artifact_path, art, out_err)) return false;
-    const std::string eff_model = !model_path.empty() ? model_path : art.manifest.model_path_hint;
-    if (eff_model.empty()) {
-        if (out_err) *out_err = "run_slave_server: model_path is empty";
-        return false;
-    }
-
-    std::unordered_set<std::string> filter(art.self_slave.assigned_weights.begin(),
-                                           art.self_slave.assigned_weights.end());
-    io::ParsedModel filtered;
-    if (!stream_filtered_model_file(eff_model, art.options.max_ctx, &filter,
-                                    /*add_stage_zero_tensor=*/art.self_slave.op_begin > 0, filtered, out_err)) {
-        return false;
-    }
-
     BackgroundSlaveServer srv;
-    if (!srv.start(art, filtered, listen_host, listen_port, preferred_backend, out_err)) {
+    if (!srv.start_from_files(slave_artifact_path, model_path, listen_host, listen_port, preferred_backend, out_err)) {
         return false;
     }
     while (srv.is_running()) {
@@ -1761,19 +2141,30 @@ struct CompiledModelRunner::Impl {
                 } else {
                     put_u32(req, 0u);
                 }
+                const auto t_req0 = std::chrono::steady_clock::now();
+                const bool want_16bit = rpc_fp16_compression_enabled();
+                float req_absmax = 0.0f;
+                const WireActDType req_wire_dt = select_wire_dtype(pkt.slots, want_16bit, &req_absmax);
+                const size_t req_elem_b = (req_wire_dt == WireActDType::FP32) ? sizeof(float) : sizeof(uint16_t);
+                size_t est_req_bytes = 32 + ((stg.op_begin == 0) ? (pkt.tokens.size() * 4u) : 0u);
+                for (const auto& [sn, sv] : pkt.slots) {
+                    est_req_bytes += 12 + sn.size() + sv.size() * req_elem_b;
+                }
+                req.reserve(est_req_bytes);
                 put_u32(req, static_cast<uint32_t>(pkt.slots.size()));
                 for (const auto& [sn, sv] : pkt.slots) {
-                    put_str(req, sn);
-                    put_u64(req, static_cast<uint64_t>(sv.size()));
-                    const size_t o = req.size();
-                    req.resize(o + sv.size() * sizeof(float));
-                    if (!sv.empty()) std::memcpy(req.data() + o, sv.data(), sv.size() * sizeof(float));
+                    put_slot_tensor(req, sn, sv, req_wire_dt);
                 }
 
-                const uint8_t flags = (pkt.is_prefill ? 1u : 0u) | (profiling_enabled ? 2u : 0u);
+                const uint8_t flags = static_cast<uint8_t>(
+                    (pkt.is_prefill ? kRpcFlagPrefill : 0u) |
+                    (profiling_enabled ? kRpcFlagTelemetry : 0u) |
+                    wire_dtype_flag(req_wire_dt) |
+                    (want_16bit ? kRpcFlagWantFp16 : 0u));
                 SlaveRpcOp rop{};
                 uint8_t rflags = 0;
                 std::vector<uint8_t> resp;
+                const auto t_rpc0 = std::chrono::steady_clock::now();
                 if (!send_rpc_frame(slot->sock_fd, SlaveRpcOp::RunStage, flags, req) ||
                     !recv_rpc_frame(slot->sock_fd, rop, rflags, resp) || resp.empty()) {
                     pkt.ok  = false;
@@ -1781,6 +2172,7 @@ struct CompiledModelRunner::Impl {
                     completion_ring.push_blocking(std::move(pkt));
                     continue;
                 }
+                const auto t_rpc1 = std::chrono::steady_clock::now();
 
                 size_t off = 1;
                 if (resp[0] == 0u) {
@@ -1797,20 +2189,27 @@ struct CompiledModelRunner::Impl {
                 double stage_us = 0.0;
                 std::memcpy(&stage_us, &us_bits, 8);
 
+                const WireActDType resp_wire_dt = decode_wire_dtype(rflags);
                 std::unordered_map<std::string, std::vector<float>> next_slots;
                 for (uint32_t i = 0; ok && i < n_out; ++i) {
                     std::string sn;
-                    uint64_t nf = 0;
-                    if (!get_str(resp.data(), resp.size(), off, sn) ||
-                        !get_u64(resp.data(), resp.size(), off, nf) ||
-                        off + nf * sizeof(float) > resp.size()) {
+                    std::vector<float> vec;
+                    if (!get_slot_tensor(resp.data(), resp.size(), off, resp_wire_dt, sn, vec)) {
                         ok = false;
                         break;
                     }
-                    std::vector<float> vec(static_cast<size_t>(nf));
-                    if (nf > 0) std::memcpy(vec.data(), resp.data() + off, static_cast<size_t>(nf) * sizeof(float));
-                    off += static_cast<size_t>(nf) * sizeof(float);
                     next_slots.emplace(std::move(sn), std::move(vec));
+                }
+                const auto t_dec1 = std::chrono::steady_clock::now();
+                if (ok && rpc_trace_enabled()) {
+                    const double enc_ms = std::chrono::duration<double, std::milli>(t_rpc0 - t_req0).count();
+                    const double rpc_ms = std::chrono::duration<double, std::milli>(t_rpc1 - t_rpc0).count();
+                    const double dec_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_rpc1).count();
+                    std::fprintf(stderr,
+                                 "[MASTER-RPC] slave=%s op=[%d,%d) prefill=%d req=%zuB(%s) resp=%zuB(%s) stage_ms=%.2f rpc_ms=%.2f enc_ms=%.2f dec_ms=%.2f\n",
+                                 slot->slave_id.c_str(), stg.op_begin, stg.op_end, pkt.is_prefill ? 1 : 0,
+                                 req.size(), wire_dtype_name(req_wire_dt), resp.size(), wire_dtype_name(resp_wire_dt),
+                                 stage_us / 1000.0, rpc_ms, enc_ms, dec_ms);
                 }
 
                 if (!ok) {
@@ -2127,10 +2526,10 @@ bool CompiledModelRunner::init(const std::string&           artifact_path,
     } else if (primary.compile_mode == CompileMode::MultiMachine &&
                primary.role == ArtifactRole::Master &&
                primary.topology.is_split_active) {
-        // MultiMachine Master does NOT need to load GBs of weights on the master node — only header metadata/vocab!
+        // MultiMachine Master does NOT need to load GBs of weights on the master node — only header metadata + vocab!
         if (!eff_model_path.empty()) {
             std::string err;
-            if (!io::inspect_model_metadata_file(eff_model_path, parsed, &err)) {
+            if (!io::inspect_model_metadata_file(eff_model_path, parsed, &err, /*include_vocab=*/true)) {
                 impl_->last_err = "Failed to inspect model metadata '" + eff_model_path + "': " + err;
                 return false;
             }

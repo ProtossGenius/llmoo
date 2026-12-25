@@ -2712,6 +2712,25 @@ bool compile_aot_graph(const ModelIR&               raw_ir,
         }
 
         const int eff_K = std::min(K, std::max(1, M));
+        // Support heterogeneous capacity-constrained MultiMachine (e.g. smaller-VRAM slave-0 + large-RAM slave-1):
+        // when forced_gpu_layer_count > 0 or vram_budget_bytes > 0, cap slave-0's cut to satisfy slave-0's budget!
+        int slave0_max_cut_idx = M - std::max(0, eff_K - 1);
+        int slave0_pin_cut_idx = -1;
+        if (eff_K >= 2 && (opts.overrides.forced_gpu_layer_count > 0 || opts.vram_budget_bytes > 0)) {
+            int best_m = 1;
+            for (int m = 1; m <= slave0_max_cut_idx; ++m) {
+                const auto fp0 = compute_intervals_footprint({{0, cuts[static_cast<size_t>(m)]}});
+                if (opts.overrides.forced_gpu_layer_count > 0) {
+                    if (fp0.layer_count <= opts.overrides.forced_gpu_layer_count) {
+                        best_m = m;
+                    }
+                } else if (fp0.total_bytes() <= usable_vram) {
+                    best_m = m;
+                }
+            }
+            slave0_pin_cut_idx = best_m;
+        }
+
         std::vector<std::vector<double>> dp_mm(static_cast<size_t>(eff_K + 1),
                                                std::vector<double>(static_cast<size_t>(M + 1), 1e18));
         std::vector<std::vector<int>>     split_mm(static_cast<size_t>(eff_K + 1),
@@ -2719,7 +2738,9 @@ bool compile_aot_graph(const ModelIR&               raw_ir,
         dp_mm[0][0] = 0.0;
         for (int s = 1; s <= eff_K; ++s) {
             for (int j = s; j <= M; ++j) {
+                if (s == 1 && slave0_pin_cut_idx > 0 && j != slave0_pin_cut_idx) continue;
                 for (int prev = s - 1; prev < j; ++prev) {
+                    if (s == 2 && slave0_pin_cut_idx > 0 && prev != slave0_pin_cut_idx) continue;
                     const double seg_us = prefix_dec[static_cast<size_t>(j)] - prefix_dec[static_cast<size_t>(prev)];
                     const double hop_us = (prev > 0)
                                               ? eff_link.estimate_transfer_us(boundary_transfer_bytes(cuts[static_cast<size_t>(prev)], 1))

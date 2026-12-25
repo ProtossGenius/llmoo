@@ -87,7 +87,8 @@ bool load_model_memory(const uint8_t*     data,
 // leaving RawTensorData::bytes empty so inspecting 500MB+ GGUF/Safetensors/Llama2C/LlmooNative takes < 5ms and ~0 MB RAM)
 bool inspect_model_metadata_file(const std::string& path,
                                  ParsedModel&       out_meta,
-                                 std::string*       err = nullptr);
+                                 std::string*       err           = nullptr,
+                                 bool               include_vocab = false);
 
 bool inspect_model_metadata_memory(const uint8_t*     data,
                                    size_t             size,
