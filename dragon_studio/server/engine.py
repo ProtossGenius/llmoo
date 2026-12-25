@@ -122,9 +122,10 @@ def auto_detect_models(models_dir: Path) -> Dict[str, str]:
             "ltx-video-vae-bf16.safetensors",
         ],
         "text_encoder": [
+            "t5-v1_1-xxl-encoder-Q4_K_M.gguf",
+            "t5-v1_1-xxl-encoder-Q8_0.gguf",
             "umt5-xxl-encoder-Q4_K_M.gguf",
             "umt5-xxl-encoder-Q8_0.gguf",
-            "t5-v1_1-xxl-encoder-Q4_K_M.gguf",
         ],
         "tts_model": [
             "OuteTTS-0.3-500M-Q8_0.gguf",
