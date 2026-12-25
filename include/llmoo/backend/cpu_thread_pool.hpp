@@ -15,9 +15,35 @@
 #include <immintrin.h>
 #endif
 
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#endif
+
 namespace llmoo {
 
 namespace cpu_pool_detail {
+
+// Hardware-parameterized per-core L1d cache size query (cached once, zero hardcoding).
+inline size_t query_l1d_cache_bytes() noexcept {
+    static const size_t cached = []() -> size_t {
+#if defined(__APPLE__)
+        uint64_t sz = 0;
+        size_t   len = sizeof(sz);
+        if (sysctlbyname("hw.l1dcachesize", &sz, &len, nullptr, 0) == 0 && sz >= 16384u && sz <= 1048576u) {
+            return static_cast<size_t>(sz);
+        }
+#elif defined(__linux__) && defined(_SC_LEVEL1_DCACHE_SIZE)
+        const long sz = sysconf(_SC_LEVEL1_DCACHE_SIZE);
+        if (sz >= 16384L && sz <= 1048576L) {
+            return static_cast<size_t>(sz);
+        }
+#endif
+        return 32768u;
+    }();
+    return cached;
+}
 
 inline void cpu_relax() noexcept {
 #if defined(__aarch64__) || defined(__arm__)
@@ -52,7 +78,7 @@ inline void cpu_relax() noexcept {
 class CpuThreadPool {
 public:
     static constexpr int kMaxThreads       = 128;
-    static constexpr int kDefaultSpinUs    = 150;
+    static constexpr int kDefaultSpinUs    = 200;
 
     struct alignas(64) WorkerSlot {
         std::atomic<int64_t> cur{0};
@@ -147,13 +173,32 @@ public:
     // Callable signature: fn(int64_t chunk_begin, int64_t chunk_end) OR fn(int64_t chunk_begin, int64_t chunk_end, int tid).
     template <typename Fn>
     void parallel_for(int64_t begin, int64_t end, int64_t grain, Fn&& fn) {
-        dispatch_impl(begin, end, grain, /*dynamic_cursor=*/false, std::forward<Fn>(fn));
+        dispatch_impl(begin, end, grain, /*dynamic_cursor=*/false, /*max_threads=*/0, std::forward<Fn>(fn));
+    }
+
+    // Parallel execution capped to at most max_threads workers (e.g. reserving 1 OS headroom core on
+    // DRAM-bandwidth-bound M==1 Decode when pool spans 100% of hardware cores to prevent CFS convoys).
+    template <typename Fn>
+    void parallel_for_capped(int64_t begin, int64_t end, int64_t grain, int max_threads, Fn&& fn) {
+        dispatch_impl(begin, end, grain, /*dynamic_cursor=*/false, max_threads, std::forward<Fn>(fn));
     }
 
     // Dynamic single-atomic-cursor chunk dispatch (ideal for skewed/triangular work like causal attention).
     template <typename Fn>
     void parallel_for_dynamic(int64_t begin, int64_t end, int64_t grain, Fn&& fn) {
-        dispatch_impl(begin, end, grain, /*dynamic_cursor=*/true, std::forward<Fn>(fn));
+        dispatch_impl(begin, end, grain, /*dynamic_cursor=*/true, /*max_threads=*/0, std::forward<Fn>(fn));
+    }
+
+    // Hardware-parameterized thread cap for DRAM-bandwidth-bound Decode (M == 1):
+    // When pool spans 100% of hardware cores on >= 4-core hosts, reserving 1 core for OS/IRQ headroom
+    // eliminates Linux CFS preemption convoys and reduces DRAM bank thrashing while saturating memory BW.
+    int decode_thread_cap() const noexcept {
+        const int pool_t = num_threads_.load(std::memory_order_acquire);
+        const int hw     = static_cast<int>(std::thread::hardware_concurrency());
+        if (hw >= 4 && pool_t >= hw) {
+            return std::max(1, hw - 1);
+        }
+        return pool_t;
     }
 
     // Helper to query how many worker threads are currently parked (for testing/telemetry).
@@ -225,12 +270,13 @@ private:
     }
 
     template <typename Fn>
-    void dispatch_impl(int64_t begin, int64_t end, int64_t grain, bool dynamic_cursor, Fn&& fn) {
+    void dispatch_impl(int64_t begin, int64_t end, int64_t grain, bool dynamic_cursor, int max_threads, Fn&& fn) {
         if (end <= begin) return;
         const int64_t total = end - begin;
         grain               = std::max<int64_t>(1, grain);
 
-        const int pool_t = num_threads_.load(std::memory_order_acquire);
+        int pool_t = num_threads_.load(std::memory_order_acquire);
+        if (max_threads > 0 && max_threads < pool_t) pool_t = max_threads;
         const int64_t max_chunks = (total + grain - 1) / grain;
         const int use_t = static_cast<int>(std::min<int64_t>(pool_t, max_chunks));
 
@@ -240,7 +286,8 @@ private:
         }
 
         // Re-check pool size after acquiring busy_ (in case set_num_threads ran concurrently).
-        const int actual_pool_t = num_threads_.load(std::memory_order_acquire);
+        int actual_pool_t = num_threads_.load(std::memory_order_acquire);
+        if (max_threads > 0 && max_threads < actual_pool_t) actual_pool_t = max_threads;
         const int active_t      = static_cast<int>(std::min<int64_t>(actual_pool_t, max_chunks));
         if (active_t <= 1) {
             busy_.store(false, std::memory_order_release);
@@ -280,11 +327,14 @@ private:
         uint32_t gen = ++dispatch_gen_;
         if (gen == 0u) gen = ++dispatch_gen_;
 
-        // Wake workers 1 .. active_t - 1.
+        // Wake workers 1 .. active_t - 1 with a single seq_cst Dekker fence instead of N-1 LOCK XCHGs.
+        for (int w = 1; w < active_t; ++w) {
+            worker_states_[static_cast<size_t>(w)]->wake_gen.store(gen, std::memory_order_release);
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         for (int w = 1; w < active_t; ++w) {
             auto& ws = *worker_states_[static_cast<size_t>(w)];
-            ws.wake_gen.store(gen, std::memory_order_seq_cst);
-            if (ws.parked.load(std::memory_order_seq_cst)) {
+            if (ws.parked.load(std::memory_order_relaxed)) {
                 ws.wake_gen.notify_one();
             }
         }
@@ -297,7 +347,7 @@ private:
             auto& ws = *worker_states_[static_cast<size_t>(w)];
             uint32_t spins = 0u;
             while (ws.done_gen.load(std::memory_order_acquire) != gen) {
-                if (++spins < 2048u) {
+                if (++spins < 512u) {
                     cpu_pool_detail::cpu_relax();
                 } else {
                     std::this_thread::yield();
@@ -377,7 +427,7 @@ private:
                 if (spin_us > 0 && active_depth_.load(std::memory_order_relaxed) > 0) {
                     const auto spin_start = std::chrono::steady_clock::now();
                     for (;;) {
-                        for (int k = 0; k < 64; ++k) {
+                        for (int k = 0; k < 256; ++k) {
                             g = ws.wake_gen.load(std::memory_order_acquire);
                             if (g != seen_gen) break;
                             cpu_pool_detail::cpu_relax();
@@ -395,9 +445,10 @@ private:
                 g = ws.wake_gen.load(std::memory_order_acquire);
                 if (g == seen_gen) {
                     if (ws.stop.load(std::memory_order_acquire)) return;
-                    ws.parked.store(true, std::memory_order_seq_cst);
-                    if (ws.wake_gen.load(std::memory_order_seq_cst) == seen_gen &&
-                        !ws.stop.load(std::memory_order_seq_cst)) {
+                    ws.parked.store(true, std::memory_order_release);
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    if (ws.wake_gen.load(std::memory_order_acquire) == seen_gen &&
+                        !ws.stop.load(std::memory_order_acquire)) {
                         ws.wake_gen.wait(seen_gen, std::memory_order_acquire);
                     }
                     ws.parked.store(false, std::memory_order_release);
