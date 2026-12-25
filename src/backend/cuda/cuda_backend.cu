@@ -303,12 +303,62 @@ public:
         return true;
     }
 
+    bool is_unified_memory() const noexcept override { return false; }
+
+    void set_profiling_enabled(bool enabled) override {
+        profiling_enabled_ = enabled;
+        if (!enabled) step_telemetry_.clear();
+    }
+
+    std::vector<OpTelemetryEntry> take_step_telemetry() override {
+        std::vector<OpTelemetryEntry> out;
+        out.swap(step_telemetry_);
+        return out;
+    }
+
+    void set_runtime_schedule_json(const std::string& json) override {
+        runtime_schedule_json_ = json;
+    }
+
     bool load_parsed_model(const io::ParsedModel& parsed,
                            ModelConfig&           out_cfg,
                            VocabData&             out_vocab,
                            TensorShapeMap&        out_weight_shapes) override {
+        return load_parsed_model_impl(parsed, nullptr, 0, out_cfg, out_vocab, out_weight_shapes);
+    }
+
+    bool load_parsed_model_filtered(const io::ParsedModel&          parsed,
+                                    const std::vector<std::string>& allowed_weights,
+                                    int                             max_ctx,
+                                    ModelConfig&                    out_cfg,
+                                    VocabData&                      out_vocab,
+                                    TensorShapeMap&                 out_weight_shapes) override {
+        if (allowed_weights.empty()) {
+            return load_parsed_model_impl(parsed, nullptr, max_ctx, out_cfg, out_vocab, out_weight_shapes);
+        }
+        std::unordered_set<std::string> keep(allowed_weights.begin(), allowed_weights.end());
+        if (keep.count("output.weight")) keep.insert("token_embd.weight");
+        return load_parsed_model_impl(parsed, &keep, max_ctx, out_cfg, out_vocab, out_weight_shapes);
+    }
+
+    bool load_parsed_model_filtered(const io::ParsedModel&          parsed,
+                                    const std::vector<std::string>& allowed_weights,
+                                    int                             max_ctx) override {
+        ModelConfig    tmp_cfg;
+        VocabData      tmp_vocab;
+        TensorShapeMap tmp_shapes;
+        return load_parsed_model_filtered(parsed, allowed_weights, max_ctx, tmp_cfg, tmp_vocab, tmp_shapes);
+    }
+
+    bool load_parsed_model_impl(const io::ParsedModel&                 parsed,
+                                const std::unordered_set<std::string>* keep_weights,
+                                int                                    max_ctx,
+                                ModelConfig&                           out_cfg,
+                                VocabData&                             out_vocab,
+                                TensorShapeMap&                        out_weight_shapes) {
         release_model();
         cfg_             = parsed.cfg;
+        if (max_ctx > 0) cfg_.set("n_ctx", max_ctx);
         out_cfg          = cfg_;
         out_vocab        = parsed.vocab;
         out_weight_shapes.clear();
@@ -318,6 +368,9 @@ public:
         max_layer_weight_elems_ = 0;
 
         for (const auto& raw_t : parsed.tensors) {
+            if (keep_weights && keep_weights->find(raw_t.name) == keep_weights->end()) {
+                continue;
+            }
             const size_t nbytes = raw_t.bytes.size();
             DeviceWeight dw;
             dw.name    = raw_t.name;
@@ -854,14 +907,33 @@ public:
         const int L = static_cast<int>(tokens.size());
         if (!ensure_slot_buffers(compiled, L)) return false;
 
+        cudaEvent_t ev_s = nullptr, ev_e = nullptr;
+        if (profiling_enabled_) {
+            cudaEventCreate(&ev_s);
+            cudaEventCreate(&ev_e);
+            cudaEventRecord(ev_s, stream_);
+        }
+
         if (L == 1) {
             LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_dec_tok_, tokens.data(), sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
             LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_dec_pos_, &n_past, sizeof(int), cudaMemcpyHostToDevice, stream_));
-            if (!run_decode_graph_or_eager(compiled, /*run_argmax=*/false)) return false;
+            if (!run_decode_graph_or_eager(compiled, /*run_argmax=*/false)) {
+                if (ev_s) cudaEventDestroy(ev_s);
+                if (ev_e) cudaEventDestroy(ev_e);
+                return false;
+            }
         } else {
-            if (!ensure_prefill_tokens(L)) return false;
+            if (!ensure_prefill_tokens(L)) {
+                if (ev_s) cudaEventDestroy(ev_s);
+                if (ev_e) cudaEventDestroy(ev_e);
+                return false;
+            }
             LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_prefill_toks_, tokens.data(), L * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-            if (!run_prefill_plan(compiled, L, n_past, /*run_argmax=*/false)) return false;
+            if (!run_prefill_plan(compiled, L, n_past, /*run_argmax=*/false)) {
+                if (ev_s) cudaEventDestroy(ev_s);
+                if (ev_e) cudaEventDestroy(ev_e);
+                return false;
+            }
         }
 
         int n_vocab = cfg_.get_any_or<int>({"n_vocab", "n_cls"}, 0);
@@ -873,7 +945,230 @@ public:
         LLMOO_CUDA_CHECK(cudaMemcpyAsync(out_logits.data(), d_logits,
                                          static_cast<size_t>(n_vocab) * sizeof(float),
                                          cudaMemcpyDeviceToHost, stream_));
+        if (profiling_enabled_ && ev_e) {
+            cudaEventRecord(ev_e, stream_);
+        }
         LLMOO_CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+        if (profiling_enabled_ && ev_s && ev_e) {
+            float total_ms = 0.0f;
+            cudaEventElapsedTime(&total_ms, ev_s, ev_e);
+            cudaEventDestroy(ev_s);
+            cudaEventDestroy(ev_e);
+            const int n_steps = std::max(1, static_cast<int>(compiled.exec_plan.size()));
+            const double per_us = (static_cast<double>(total_ms) * 1000.0) / static_cast<double>(n_steps);
+            for (int si = 0; si < static_cast<int>(compiled.exec_plan.size()); ++si) {
+                const auto& st = compiled.exec_plan[static_cast<size_t>(si)];
+                const auto& op0 = compiled.ir.ops[static_cast<size_t>(st.op_begin)];
+                OpTelemetryEntry te;
+                te.step_idx      = si;
+                te.op_begin      = st.op_begin;
+                te.op_end        = st.op_end;
+                te.step_kind     = "CudaStep";
+                te.weight_name   = op0.weight;
+                te.planned_dtype = st.weight_dtype;
+                if (const DeviceWeight* w = find_weight(op0.weight)) {
+                    te.executed_dtype = cuda_detail::ggml_tensor_type_to_dtype(w->type);
+                    te.bytes_read     = w->raw_bytes > 0 ? w->raw_bytes : (w->numel * sizeof(half));
+                    te.used_fast_path = (te.planned_dtype == DType::UNKNOWN || te.executed_dtype == te.planned_dtype);
+                } else {
+                    te.executed_dtype = st.weight_dtype;
+                    te.used_fast_path = true;
+                }
+                te.latency_us = per_us;
+                step_telemetry_.push_back(std::move(te));
+            }
+        }
+        return true;
+    }
+
+    bool execute_subgraph(const CompiledIR&                                          compiled,
+                          int                                                        op_begin,
+                          int                                                        op_end,
+                          const std::vector<int32_t>&                                tokens,
+                          int                                                        n_past,
+                          const std::unordered_map<std::string, std::vector<float>>& in_slots,
+                          std::unordered_map<std::string, std::vector<float>>&       out_slots) override {
+        const int total_ops = static_cast<int>(compiled.ir.ops.size());
+        if (op_begin < 0 || op_end > total_ops || op_begin >= op_end) return false;
+
+        int L = static_cast<int>(tokens.size());
+        if (L <= 0) {
+            for (const auto& kv : in_slots) {
+                auto dit = compiled.slot_feature_dims.find(kv.first);
+                if (dit != compiled.slot_feature_dims.end() && dit->second > 0 && !kv.second.empty()) {
+                    L = static_cast<int>(kv.second.size() / static_cast<size_t>(dit->second));
+                    break;
+                }
+            }
+        }
+        if (L <= 0) return false;
+
+        std::vector<std::string> wanted_outs;
+        if (!out_slots.empty()) {
+            wanted_outs.reserve(out_slots.size());
+            for (const auto& kv : out_slots) wanted_outs.push_back(kv.first);
+        } else {
+            std::unordered_set<std::string> written;
+            for (int oi = op_begin; oi < op_end; ++oi) {
+                const auto& nd = compiled.ir.ops[static_cast<size_t>(oi)];
+                if (!nd.out.empty()) written.insert(nd.out);
+                if (!nd.out2.empty()) written.insert(nd.out2);
+                for (const auto& eo : nd.extra_outs) {
+                    if (!eo.empty()) written.insert(eo);
+                }
+            }
+            std::unordered_set<std::string> needed_after;
+            for (int oi = op_end; oi < total_ops; ++oi) {
+                const auto& nd = compiled.ir.ops[static_cast<size_t>(oi)];
+                if (!nd.in0.empty()) needed_after.insert(nd.in0);
+                if (!nd.in1.empty()) needed_after.insert(nd.in1);
+                if (!nd.in2.empty()) needed_after.insert(nd.in2);
+            }
+            if (written.count("logits")) needed_after.insert("logits");
+            for (const auto& s : written) {
+                if (needed_after.count(s)) wanted_outs.push_back(s);
+            }
+            if (wanted_outs.empty() && op_end > op_begin) {
+                const auto& last_nd = compiled.ir.ops[static_cast<size_t>(op_end - 1)];
+                if (!last_nd.out.empty()) wanted_outs.push_back(last_nd.out);
+            }
+        }
+
+        CompiledIR sliced_storage;
+        const CompiledIR* run_ir = &compiled;
+        if (op_begin > 0 || op_end < total_ops) {
+            sliced_storage = CompiledIR{};
+            sliced_storage.ir.arch_name                 = compiled.ir.arch_name;
+            sliced_storage.ir.llm_end_flags             = compiled.ir.llm_end_flags;
+            sliced_storage.caches                       = compiled.caches;
+            sliced_storage.cache_index                  = compiled.cache_index;
+            sliced_storage.total_cache_bytes            = compiled.total_cache_bytes;
+            sliced_storage.slot_feature_dims            = compiled.slot_feature_dims;
+            sliced_storage.slot_to_phys_buf             = compiled.slot_to_phys_buf;
+            sliced_storage.phys_buf_dims                = compiled.phys_buf_dims;
+            sliced_storage.total_phys_buf_elems_per_tok = compiled.total_phys_buf_elems_per_tok;
+            sliced_storage.prefill_last_token_slice_op  = -1;
+            sliced_storage.target_caps                  = compiled.target_caps;
+            sliced_storage.moe_schedules                = compiled.moe_schedules;
+            sliced_storage.serving_schedule             = compiled.serving_schedule;
+            sliced_storage.compute_schedule             = compiled.compute_schedule;
+            sliced_storage.eos_ids                      = compiled.eos_ids;
+            for (int oi = op_begin; oi < op_end; ++oi) {
+                sliced_storage.ir.ops.push_back(compiled.ir.ops[static_cast<size_t>(oi)]);
+                if (oi < static_cast<int>(compiled.op_shapes.size())) {
+                    sliced_storage.op_shapes.push_back(compiled.op_shapes[static_cast<size_t>(oi)]);
+                } else {
+                    sliced_storage.op_shapes.push_back(OpShapeInfo{});
+                }
+            }
+            for (const auto& st : compiled.exec_plan) {
+                if (st.op_begin >= op_begin && st.op_end <= op_end) {
+                    FusedExecStep s2 = st;
+                    s2.op_begin -= op_begin;
+                    s2.op_end   -= op_begin;
+                    if (s2.gate_op_idx >= 0) s2.gate_op_idx -= op_begin;
+                    if (s2.up_op_idx >= 0)   s2.up_op_idx   -= op_begin;
+                    sliced_storage.exec_plan.push_back(s2);
+                } else if (!(st.op_end <= op_begin || st.op_begin >= op_end)) {
+                    const int b = std::max(st.op_begin, op_begin);
+                    const int e = std::min(st.op_end, op_end);
+                    for (int k = b; k < e; ++k) {
+                        FusedExecStep single;
+                        single.kind         = FusedStepKind::SingleOp;
+                        single.op_begin     = k - op_begin;
+                        single.op_end       = k - op_begin + 1;
+                        single.weight_dtype = st.weight_dtype;
+                        sliced_storage.exec_plan.push_back(single);
+                    }
+                }
+            }
+            run_ir = &sliced_storage;
+        }
+
+        if (!ensure_slot_buffers(*run_ir, L)) return false;
+
+        if (!tokens.empty()) {
+            if (!ensure_prefill_tokens(L)) return false;
+            LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_prefill_toks_, tokens.data(),
+                                             static_cast<size_t>(L) * sizeof(int32_t),
+                                             cudaMemcpyHostToDevice, stream_));
+        }
+
+        for (const auto& kv : in_slots) {
+            if (kv.second.empty()) continue;
+            auto bit = slot_bufs_.find(kv.first);
+            if (bit == slot_bufs_.end()) return false;
+            LLMOO_CUDA_CHECK(cudaMemcpyAsync(bit->second, kv.second.data(),
+                                             kv.second.size() * sizeof(float),
+                                             cudaMemcpyHostToDevice, stream_));
+        }
+
+        cudaEvent_t ev_s = nullptr, ev_e = nullptr;
+        if (profiling_enabled_) {
+            cudaEventCreate(&ev_s);
+            cudaEventCreate(&ev_e);
+            cudaEventRecord(ev_s, stream_);
+        }
+
+        if (!run_prefill_plan(*run_ir, L, n_past, /*run_argmax=*/false, /*keep_all_logits=*/true)) {
+            if (ev_s) cudaEventDestroy(ev_s);
+            if (ev_e) cudaEventDestroy(ev_e);
+            return false;
+        }
+
+        for (const auto& sname : wanted_outs) {
+            auto bit = slot_bufs_.find(sname);
+            if (bit == slot_bufs_.end()) continue;
+            int dim = 0;
+            if (auto dit = run_ir->slot_feature_dims.find(sname); dit != run_ir->slot_feature_dims.end()) {
+                dim = dit->second;
+            }
+            if (dim <= 0 && sname == "logits") {
+                dim = cfg_.get_any_or<int>({"n_vocab", "n_cls"}, 0);
+            }
+            if (dim <= 0) continue;
+            const size_t n_elems = static_cast<size_t>(L) * static_cast<size_t>(dim);
+            auto& dst = out_slots[sname];
+            dst.resize(n_elems);
+            LLMOO_CUDA_CHECK(cudaMemcpyAsync(dst.data(), bit->second,
+                                             n_elems * sizeof(float),
+                                             cudaMemcpyDeviceToHost, stream_));
+        }
+        if (profiling_enabled_ && ev_e) {
+            cudaEventRecord(ev_e, stream_);
+        }
+        LLMOO_CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+        if (profiling_enabled_ && ev_s && ev_e) {
+            float total_ms = 0.0f;
+            cudaEventElapsedTime(&total_ms, ev_s, ev_e);
+            cudaEventDestroy(ev_s);
+            cudaEventDestroy(ev_e);
+            const int n_steps = std::max(1, static_cast<int>(run_ir->exec_plan.size()));
+            const double per_us = (static_cast<double>(total_ms) * 1000.0) / static_cast<double>(n_steps);
+            for (int si = 0; si < static_cast<int>(run_ir->exec_plan.size()); ++si) {
+                const auto& st = run_ir->exec_plan[static_cast<size_t>(si)];
+                const auto& op0 = run_ir->ir.ops[static_cast<size_t>(st.op_begin)];
+                OpTelemetryEntry te;
+                te.step_idx      = si;
+                te.op_begin      = op_begin + st.op_begin;
+                te.op_end        = op_begin + st.op_end;
+                te.step_kind     = "CudaStep";
+                te.weight_name   = op0.weight;
+                te.planned_dtype = st.weight_dtype;
+                if (const DeviceWeight* w = find_weight(op0.weight)) {
+                    te.executed_dtype = cuda_detail::ggml_tensor_type_to_dtype(w->type);
+                    te.bytes_read     = w->raw_bytes > 0 ? w->raw_bytes : (w->numel * sizeof(half));
+                    te.used_fast_path = (te.planned_dtype == DType::UNKNOWN || te.executed_dtype == te.planned_dtype);
+                } else {
+                    te.executed_dtype = st.weight_dtype;
+                    te.used_fast_path = true;
+                }
+                te.latency_us = per_us;
+                step_telemetry_.push_back(std::move(te));
+            }
+        }
         return true;
     }
 
@@ -3619,6 +3914,10 @@ private:
     int             sp_graph_P_           = 0;
     int             sp_graph_S_cap_       = 0;
     size_t          sp_graph_ops_         = 0;
+
+    bool                          profiling_enabled_ = false;
+    std::vector<OpTelemetryEntry> step_telemetry_;
+    std::string                   runtime_schedule_json_;
 };
 
 std::unique_ptr<Backend> create_backend() {

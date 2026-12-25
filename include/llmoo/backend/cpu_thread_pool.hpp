@@ -72,6 +72,9 @@ public:
     }
 
     static int default_thread_count() noexcept {
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+        return 1;
+#else
         if (const char* env = std::getenv("LLMOO_THREADS")) {
             if (env[0] != '\0') {
                 const int parsed = std::atoi(env);
@@ -85,6 +88,7 @@ public:
         // on <= 8-core machines (e.g. 6-core x86_64), use all hardware cores.
         const int def_t = (hw >= 10u) ? static_cast<int>(hw - 2u) : static_cast<int>(hw);
         return std::clamp(def_t, 1, kMaxThreads);
+#endif
     }
 
     ~CpuThreadPool() {
@@ -95,6 +99,11 @@ public:
     CpuThreadPool& operator=(const CpuThreadPool&) = delete;
 
     void set_num_threads(int n) {
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+        (void)n;
+        num_threads_.store(1, std::memory_order_release);
+        return;
+#else
         const int target = (n <= 0) ? default_thread_count() : std::clamp(n, 1, kMaxThreads);
         std::lock_guard<std::mutex> lk(mgmt_mtx_);
         if (target == num_threads_.load(std::memory_order_acquire) &&
@@ -108,6 +117,7 @@ public:
         stop_workers_unlocked();
         start_workers_unlocked(target);
         busy_.store(false, std::memory_order_release);
+#endif
     }
 
     int num_threads() const noexcept {
@@ -194,6 +204,11 @@ private:
     }
 
     void start_workers_unlocked(int target) {
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+        (void)target;
+        num_threads_.store(1, std::memory_order_release);
+        return;
+#else
         num_threads_.store(target, std::memory_order_release);
         slots_.resize(static_cast<size_t>(target));
         worker_states_.resize(static_cast<size_t>(target));
@@ -206,6 +221,7 @@ private:
         for (int tid = 1; tid < target; ++tid) {
             threads_.emplace_back(&CpuThreadPool::worker_loop, this, tid);
         }
+#endif
     }
 
     template <typename Fn>

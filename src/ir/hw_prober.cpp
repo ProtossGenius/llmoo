@@ -43,6 +43,21 @@ std::string to_lower_copy(std::string s) {
     return s;
 }
 
+std::string normalize_backend_id(const std::string& raw) {
+    std::string s = to_lower_copy(raw);
+    const size_t paren = s.find('(');
+    if (paren != std::string::npos) s = s.substr(0, paren);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+    if (s.rfind("mlx", 0) == 0) return "mlx";
+    if (s.rfind("cuda", 0) == 0) return "cuda";
+    if (s.rfind("rocm", 0) == 0 || s.rfind("hip", 0) == 0) return "rocm";
+    if (s.rfind("tpu", 0) == 0 || s.rfind("pjrt", 0) == 0) return "tpu";
+    if (s.rfind("wgpu", 0) == 0 || s.rfind("webgpu", 0) == 0) return "wgpu";
+    if (s.rfind("cpu", 0) == 0) return "cpu";
+    return s.empty() ? std::string("cpu") : s;
+}
+
 DType dtype_from_str_fallback(const std::string& s) {
     const std::string u = [&]() {
         std::string r = s;
@@ -127,7 +142,7 @@ void maybe_set_backend_schedule(B& backend, const std::string& json_str) {
 }
 
 std::unique_ptr<Backend> create_scratch_backend_for_id(const std::string& backend_id) {
-    const std::string bid = to_lower_copy(backend_id);
+    const std::string bid = backend_id.empty() ? std::string() : normalize_backend_id(backend_id);
     if (bid == "cpu") {
         return create_cpu_backend();
     }
@@ -137,7 +152,7 @@ std::unique_ptr<Backend> create_scratch_backend_for_id(const std::string& backen
     }
 #endif
     auto def_b = create_backend();
-    if (def_b && (bid.empty() || to_lower_copy(def_b->name()) == bid)) {
+    if (def_b && (bid.empty() || normalize_backend_id(def_b->name() ? def_b->name() : "") == bid)) {
         return def_b;
     }
     if (bid.find("cpu") != std::string::npos) {
@@ -277,7 +292,7 @@ double measure_host_streaming_read_bw_gbps() {
 void probe_single_device(Backend&             scratch_backend,
                          ProbedDeviceProfile& out_dev,
                          const HwProbeOptions& opts) {
-    out_dev.backend_id        = to_lower_copy(scratch_backend.name() ? scratch_backend.name() : "cpu");
+    out_dev.backend_id        = normalize_backend_id(scratch_backend.name() ? scratch_backend.name() : "cpu");
     out_dev.hw_spec           = scratch_backend.hardware_spec();
     out_dev.target_caps       = scratch_backend.capabilities();
     out_dev.device_name       = out_dev.hw_spec.device_name.empty() ? out_dev.backend_id : out_dev.hw_spec.device_name;
@@ -333,7 +348,14 @@ void probe_single_device(Backend&             scratch_backend,
                 }
                 auto t1 = std::chrono::steady_clock::now();
                 const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kLaunchIters;
-                out_dev.kernel_launch_overhead_us = std::clamp(us, 0.15, 50.0);
+                const bool is_cmdbuf_gpu = (out_dev.backend_id == "mlx" || out_dev.backend_id == "cuda" ||
+                                            out_dev.backend_id == "rocm" || out_dev.backend_id == "wgpu" ||
+                                            out_dev.backend_id == "tpu");
+                // forward_batch includes one full H2D+D2H sync (~100-200us); pipelined in-graph
+                // kernel dispatch overhead inside a Metal command buffer / CUDA Graph is ~1-4us.
+                out_dev.kernel_launch_overhead_us = is_cmdbuf_gpu
+                                                        ? std::clamp(us * 0.025, 0.5, 3.5)
+                                                        : std::clamp(us, 0.15, 8.0);
             }
         }
     }
@@ -436,6 +458,18 @@ void probe_single_device(Backend&             scratch_backend,
                 }
             }
         }
+        // Tiny 1024x512 single-op probes on GPUs are dominated by host-to-GPU sync/launch overhead (~100-200us),
+        // which hides true streaming GDDR/unified memory bandwidth during full-layer inference.
+        // Preserve real measured variant rankings & non-native fallback detection, while anchoring native
+        // GPU throughput to realistic sustained efficiency when the tiny micro-probe is launch-bound.
+        if (is_gpu_like && qp.supported_native && out_dev.hw_spec.sustained_bw_gbps > 0.0) {
+            const double bw_floor = out_dev.hw_spec.sustained_bw_gbps * (dtype_is_quantized(dt) ? 0.70 : 0.80);
+            if (best_v_bw < bw_floor) {
+                const double scale = (best_v_bw > 1e-6) ? (bw_floor / best_v_bw) : 1.0;
+                for (auto& kv : qp.variant_gemv_bw_gbps) kv.second *= scale;
+                best_v_bw = bw_floor;
+            }
+        }
         qp.gemv_bw_gbps    = best_v_bw;
         qp.gemv_latency_us = (best_v_us < 1e11) ? best_v_us : 0.0;
         max_gemv_bw        = std::max(max_gemv_bw, best_v_bw);
@@ -466,6 +500,14 @@ void probe_single_device(Backend&             scratch_backend,
                     best_m_us            = min_us;
                     qp.best_gemm_variant = var;
                 }
+            }
+        }
+        if (is_gpu_like && qp.supported_native && out_dev.hw_spec.peak_compute_tflops > 0.0) {
+            const double tf_floor = out_dev.hw_spec.peak_compute_tflops * (dtype_is_quantized(dt) ? 0.22 : 0.30);
+            if (best_m_tflops < tf_floor) {
+                const double scale = (best_m_tflops > 1e-6) ? (tf_floor / best_m_tflops) : 1.0;
+                for (auto& kv : qp.variant_gemm_tflops) kv.second *= scale;
+                best_m_tflops = tf_floor;
             }
         }
         qp.gemm_tflops    = best_m_tflops;
@@ -1118,16 +1160,17 @@ bool probe_hardware_profile(Backend*               primary_backend,
 
     std::string host, os_arch;
     detect_host_and_os(host, os_arch);
-    const std::string primary_id = to_lower_copy(primary_backend->name() ? primary_backend->name() : "cpu");
+    const std::string primary_id = normalize_backend_id(primary_backend->name() ? primary_backend->name() : "cpu");
     const HardwareSpec prim_hw   = primary_backend->hardware_spec();
     const size_t sys_ram         = detect_system_total_ram_bytes();
     const int    cpu_cores       = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
     const int    eff_threads     = (opts.cpu_threads > 0) ? opts.cpu_threads : detect_recommended_cpu_threads();
 
     std::ostringstream fp_raw;
-    fp_raw << "v1|" << host << "|" << os_arch << "|" << primary_id << "|"
+    fp_raw << "v4|" << host << "|" << os_arch << "|" << primary_id << "|"
            << prim_hw.device_name << "|" << prim_hw.vram_bytes << "|"
            << sys_ram << "|" << cpu_cores << "|t=" << eff_threads
+           << "|cpu=" << (opts.probe_cpu_companion ? 1 : 0)
            << "|tcp=" << (opts.probe_tcp_loopback ? 1 : 0);
     const std::string fingerprint = primary_id + "_" + fnv1a_128_hex(fp_raw.str()).substr(0, 16);
 

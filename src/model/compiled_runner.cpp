@@ -65,8 +65,22 @@ const char* step_kind_label(FusedStepKind k) noexcept {
     return "SingleOp";
 }
 
+std::string normalize_runner_backend_id(const std::string& raw) {
+    std::string s = to_lower_runner(raw);
+    const size_t paren = s.find('(');
+    if (paren != std::string::npos) s = s.substr(0, paren);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    if (s.rfind("mlx", 0) == 0) return "mlx";
+    if (s.rfind("cuda", 0) == 0) return "cuda";
+    if (s.rfind("rocm", 0) == 0 || s.rfind("hip", 0) == 0) return "rocm";
+    if (s.rfind("tpu", 0) == 0 || s.rfind("pjrt", 0) == 0) return "tpu";
+    if (s.rfind("wgpu", 0) == 0 || s.rfind("webgpu", 0) == 0) return "wgpu";
+    if (s.rfind("cpu", 0) == 0) return "cpu";
+    return s;
+}
+
 std::unique_ptr<Backend> instantiate_backend_by_id(const std::string& backend_id) {
-    const std::string bid = to_lower_runner(backend_id);
+    const std::string bid = normalize_runner_backend_id(backend_id);
     if (bid == "cpu") {
         return create_cpu_backend();
     }
@@ -76,7 +90,7 @@ std::unique_ptr<Backend> instantiate_backend_by_id(const std::string& backend_id
     }
 #endif
     auto def_b = create_backend();
-    if (def_b && (bid.empty() || to_lower_runner(def_b->name()) == bid)) {
+    if (def_b && (bid.empty() || normalize_runner_backend_id(def_b->name() ? def_b->name() : "") == bid)) {
         return def_b;
     }
     return def_b ? std::move(def_b) : create_cpu_backend();
@@ -572,8 +586,18 @@ public:
         out_slots.clear();
         bool ok = backend_try_execute_subgraph_compat(
             *backend_, core_ir, 0, K, tokens, n_past, in_slots, out_slots);
+        if (ok) {
+            for (const auto& req_out : lp->spec.boundary_out_slots) {
+                auto oit = out_slots.find(req_out);
+                if (oit == out_slots.end() || oit->second.empty()) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
 
         if (!ok) {
+            out_slots.clear();
             ok = execute_stage_fallback(*lp, tokens, n_rows, n_past, in_slots, out_slots, out_err);
         }
 
@@ -628,6 +652,9 @@ private:
         sub.cache_index                  = compacted_cache_idx_;
         sub.total_cache_bytes            = allocated_kv_bytes_;
         sub.slot_feature_dims            = full.slot_feature_dims;
+        sub.slot_to_phys_buf             = full.slot_to_phys_buf;
+        sub.phys_buf_dims                = full.phys_buf_dims;
+        sub.total_phys_buf_elems_per_tok = full.total_phys_buf_elems_per_tok;
         sub.target_caps                  = backend_->capabilities();
         sub.moe_schedules                = full.moe_schedules;
         sub.serving_schedule             = full.serving_schedule;

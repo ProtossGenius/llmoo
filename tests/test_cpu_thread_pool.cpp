@@ -523,9 +523,11 @@ TEST(CpuThreadPoolTest, OneThreadVsMultiThreadExactEquivalenceAllFormatsAndOps) 
             std::vector<float> out_1t, out_nt;
 
             pool.set_num_threads(1);
+            backend->set_runtime_schedule_json("{\"num_threads\":1}");
             ASSERT_TRUE(backend->forward_batch(compiled, inp, M, out_1t));
 
             pool.set_num_threads(6);
+            backend->set_runtime_schedule_json("{\"num_threads\":6}");
             ASSERT_TRUE(backend->forward_batch(compiled, inp, M, out_nt));
 
             ASSERT_EQ(out_1t.size(), out_nt.size());
@@ -569,8 +571,10 @@ TEST(CpuThreadPoolTest, OneThreadVsMultiThreadExactEquivalenceAllFormatsAndOps) 
         auto inp = make_rand(static_cast<size_t>(M_batch * K), rng, 0.5f);
         std::vector<float> out_1t, out_nt;
         pool.set_num_threads(1);
+        backend->set_runtime_schedule_json("{\"num_threads\":1}");
         ASSERT_TRUE(backend->forward_batch(compiled, inp, M_batch, out_1t));
         pool.set_num_threads(6);
+        backend->set_runtime_schedule_json("{\"num_threads\":6}");
         ASSERT_TRUE(backend->forward_batch(compiled, inp, M_batch, out_nt));
         float max_diff = 0.0f;
         for (size_t i = 0; i < out_1t.size(); ++i) max_diff = std::max(max_diff, std::fabs(out_1t[i] - out_nt[i]));
@@ -612,10 +616,12 @@ TEST(CpuThreadPoolTest, OneThreadVsMultiThreadExactEquivalenceAllFormatsAndOps) 
         int32_t g1 = -1, gn = -1;
 
         pool.set_num_threads(1);
+        backend->set_runtime_schedule_json("{\"num_threads\":1}");
         ASSERT_TRUE(backend->execute(compiled, toks, 0, l1));
         ASSERT_TRUE(backend->execute_greedy(compiled, toks, 0, g1));
 
         pool.set_num_threads(6);
+        backend->set_runtime_schedule_json("{\"num_threads\":6}");
         ASSERT_TRUE(backend->execute(compiled, toks, 0, ln));
         ASSERT_TRUE(backend->execute_greedy(compiled, toks, 0, gn));
 
@@ -695,12 +701,14 @@ TEST(CpuThreadPoolTest, MultiCoreSpeedupOnQuantizedGemvAndGemm) {
         std::vector<float> out1, outn;
 
         pool.set_num_threads(1);
+        backend->set_runtime_schedule_json("{\"num_threads\":1}");
         ASSERT_TRUE(backend->forward_batch(compiled, inp, M, out1)); // warmup
         auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < iters; ++i) ASSERT_TRUE(backend->forward_batch(compiled, inp, M, out1));
         ms_1t = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
 
         pool.set_num_threads(test_nt);
+        backend->set_runtime_schedule_json("{\"num_threads\":" + std::to_string(test_nt) + "}");
         ASSERT_TRUE(backend->forward_batch(compiled, inp, M, outn)); // warmup
         auto t1 = std::chrono::steady_clock::now();
         for (int i = 0; i < iters; ++i) ASSERT_TRUE(backend->forward_batch(compiled, inp, M, outn));
@@ -726,4 +734,5 @@ TEST(CpuThreadPoolTest, MultiCoreSpeedupOnQuantizedGemvAndGemm) {
     EXPECT_GT(sp_gemm, 2.0) << "Expected multi-core GEMM speedup > 2.0x";
 
     pool.set_num_threads(orig_threads);
+    backend->set_runtime_schedule_json("{\"num_threads\":" + std::to_string(orig_threads) + "}");
 }

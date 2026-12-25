@@ -607,10 +607,10 @@ StressRunMetrics run_stress_workload(CompiledModelRunner&    runner,
     const int model_ctx = std::max(32, runner.config().get_int("n_ctx", opts.max_ctx));
     const int eff_ctx   = std::min(model_ctx, std::max(32, opts.max_ctx));
 
-    if (opts.enable_op_telemetry) {
-        runner.set_profiling_enabled(true);
-        (void)runner.take_step_telemetry(); // Drain stale telemetry before run
-    }
+    // Always run timed stress workload with profiling OFF to eliminate observer-effect
+    // synchronization stalls (e.g. per-op mx::eval() on MLX or per-op cudaEvent sync on CUDA).
+    runner.set_profiling_enabled(false);
+    (void)runner.take_step_telemetry();
 
     StressRequestExecutor exec_fn = [&](int idx, const StressRequest& req) -> StressRequestResult {
         StressRequestResult res;
@@ -688,9 +688,37 @@ StressRunMetrics run_stress_workload(CompiledModelRunner&    runner,
         }
         const auto td1 = std::chrono::steady_clock::now();
 
-        if (opts.enable_op_telemetry) {
-            auto rtel = runner.take_step_telemetry();
-            res.op_telemetry.reserve(rtel.size());
+        res.decode_ms         = std::chrono::duration<double, std::milli>(td1 - td0).count();
+        res.completion_tokens = gen_count;
+        res.total_ms          = std::chrono::duration<double, std::milli>(td1 - t_req0).count();
+        res.ok                = true;
+        return res;
+    };
+
+    auto metrics = run_stress_workload(workload, opts, exec_fn);
+
+    // Perform a single lightweight diagnostic telemetry probe AFTER timed runs so per-op
+    // dtype/fallback assertions & DP feedback get complete telemetry with ZERO throughput distortion!
+    if (opts.enable_op_telemetry && metrics.succeeded_requests > 0 && !workload.requests.empty()) {
+        std::vector<int32_t> probe_ids = runner.encode(String(workload.requests.front().prompt));
+        if (probe_ids.empty()) probe_ids.push_back(1);
+        if (probe_ids.size() > 32u) probe_ids.resize(32u);
+        runner.reset_caches();
+        runner.set_profiling_enabled(true);
+        (void)runner.take_step_telemetry();
+        int32_t probe_next = 0;
+        if (runner.forward_tokens_greedy(probe_ids, 0, probe_next)) {
+            int32_t probe_dec = 0;
+            (void)runner.forward_tokens_greedy({probe_next}, static_cast<int>(probe_ids.size()), probe_dec);
+        }
+        auto rtel = runner.take_step_telemetry();
+        runner.set_profiling_enabled(false);
+
+        metrics.runner_telemetry = rtel;
+        if (!metrics.per_request.empty()) {
+            auto& first = metrics.per_request.front();
+            first.runner_telemetry = rtel;
+            first.op_telemetry.reserve(rtel.size());
             for (const auto& rt : rtel) {
                 OpTelemetryEntry oe;
                 oe.step_idx       = rt.step_idx;
@@ -703,21 +731,9 @@ StressRunMetrics run_stress_workload(CompiledModelRunner&    runner,
                 oe.used_fast_path = rt.used_fast_path;
                 oe.latency_us     = rt.latency_us;
                 oe.bytes_read     = rt.bytes_read;
-                res.op_telemetry.push_back(std::move(oe));
+                first.op_telemetry.push_back(std::move(oe));
             }
-            res.runner_telemetry = std::move(rtel);
         }
-
-        res.decode_ms         = std::chrono::duration<double, std::milli>(td1 - td0).count();
-        res.completion_tokens = gen_count;
-        res.total_ms          = std::chrono::duration<double, std::milli>(td1 - t_req0).count();
-        res.ok                = true;
-        return res;
-    };
-
-    auto metrics = run_stress_workload(workload, opts, exec_fn);
-    if (opts.enable_op_telemetry) {
-        runner.set_profiling_enabled(false);
     }
     return metrics;
 }

@@ -803,11 +803,21 @@ public:
         out_slots.clear();
 
         if (op_begin == 0 && op_end == n_ops && in_slots.empty()) {
-            if (!tokens.empty()) {
+            bool produces_logits = false;
+            for (int i = op_begin; i < op_end; ++i) {
+                if (compiled.ir.ops[static_cast<size_t>(i)].out == "logits") {
+                    produces_logits = true;
+                    break;
+                }
+            }
+            if (produces_logits && !tokens.empty()) {
                 std::vector<float> logits;
                 if (!execute(compiled, tokens, n_past, logits)) return false;
                 out_slots["logits"] = std::move(logits);
                 return true;
+            }
+            if (!produces_logits) {
+                return false;
             }
             return false;
         }

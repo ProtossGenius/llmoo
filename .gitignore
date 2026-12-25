@@ -4,6 +4,8 @@
 /models/
 /data/
 *.gguf
+*.llmooc
+*.llmooc.*
 .DS_Store
 compile_commands.json
 /web/.wasm_obj/

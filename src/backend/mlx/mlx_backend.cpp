@@ -5918,7 +5918,7 @@ public:
                 if (mb >= 0.0) cache_lim = static_cast<size_t>(mb * 1024.0 * 1024.0);
             }
             mx::set_cache_limit(cache_lim);
-            std::printf("[llmoo/mlx] Memory limits: max_ws=%.1fGB, wired=%.1fGB, mem=%.1fGB, cache=%.1fGB\n",
+            std::fprintf(stderr, "[llmoo/mlx] Memory limits: max_ws=%.1fGB, wired=%.1fGB, mem=%.1fGB, cache=%.1fGB\n",
                         max_ws / (1024.0 * 1024.0 * 1024.0),
                         wired_lim / (1024.0 * 1024.0 * 1024.0),
                         mem_lim / (1024.0 * 1024.0 * 1024.0),
@@ -6170,9 +6170,15 @@ public:
             for (const auto& s : written) {
                 if (needed_after.count(s)) wanted_outs.push_back(s);
             }
+            if (wanted_outs.empty() && op_end > op_begin) {
+                const auto& last_nd = compiled.ir.ops[static_cast<size_t>(op_end - 1)];
+                if (!last_nd.out.empty()) wanted_outs.push_back(last_nd.out);
+            }
         }
 
-        if (!plan_built_) build_exec_plan(compiled);
+        if (!plan_built_ || plan_built_ops_count_ != compiled.ir.ops.size()) {
+            build_exec_plan(compiled);
+        }
         int start_sidx = -1, end_sidx = -1;
         for (size_t si = 0; si < plan_.size(); ++si) {
             if (static_cast<int>(plan_[si].orig_op_idx) == op_begin) start_sidx = static_cast<int>(si);
@@ -6283,6 +6289,30 @@ public:
     }
 
     const char* name() const override { return device_name_.c_str(); }
+
+    TargetCapabilities capabilities() const override {
+        TargetCapabilities caps;
+        caps.target_name              = device_name_;
+        caps.has_fp16_tensor_core     = true;
+        caps.fuse_qkv                 = true;
+        caps.fuse_parallel_linear     = true;
+        caps.fuse_gate_up_swiglu      = true;
+        caps.fuse_gate_up_geglu       = true;
+        caps.fuse_residual_norm       = true;
+        caps.fuse_rope_cache          = true;
+        caps.fuse_linear_residual     = true;
+        caps.fuse_elem_chain          = true;
+        caps.fuse_moe_router_topk     = true;
+        caps.allow_mixed_quant_fusion = true;
+        caps.preferred_kv_dtype       = DType::F16;
+        caps.fast_quant_mask          = dtype_bit(DType::F32)  | dtype_bit(DType::F16)  | dtype_bit(DType::BF16) |
+                                        dtype_bit(DType::Q8_0) | dtype_bit(DType::Q4_0) | dtype_bit(DType::Q4_1) |
+                                        dtype_bit(DType::Q5_0) | dtype_bit(DType::Q5_1) |
+                                        dtype_bit(DType::Q2_K) | dtype_bit(DType::Q3_K) | dtype_bit(DType::Q4_K) |
+                                        dtype_bit(DType::Q5_K) | dtype_bit(DType::Q6_K) |
+                                        dtype_bit(DType::IQ4_NL) | dtype_bit(DType::IQ4_XS);
+        return caps;
+    }
 
     HardwareSpec hardware_spec() const override {
         HardwareSpec hw;
@@ -13207,7 +13237,7 @@ private:
             std::sort(shard_order.begin(), shard_order.end());
         }
 
-        std::printf("[llmoo/mlx] Loading %s from %zu/%zu safetensors shards (PLE SSD offload=%s, MTP=%s)...\n",
+        std::fprintf(stderr, "[llmoo/mlx] Loading %s from %zu/%zu safetensors shards (PLE SSD offload=%s, MTP=%s)...\n",
                     cfg_.arch.c_str(), shard_order.size(),
                     std::max(shard_order.size(), seen_shards.size()),
                     ple_ssd_offload ? "ON" : "OFF",
@@ -13321,7 +13351,7 @@ private:
         out_cfg = cfg_;
 
         is_quantized_llm_ = !qweights_.empty();
-        std::printf("[llmoo/mlx] Loaded %zu quantized + %zu dense backbone tensors.\n",
+        std::fprintf(stderr, "[llmoo/mlx] Loaded %zu quantized + %zu dense backbone tensors.\n",
                     qweights_.size(), dense_weights_.size());
         return true;
     }
@@ -14096,7 +14126,8 @@ private:
     // ========================================================================
     void build_exec_plan(const CompiledIR& compiled) {
         clear_plans();
-        plan_built_ = true;
+        plan_built_            = true;
+        plan_built_ops_count_  = compiled.ir.ops.size();
 
         // Cache scalar config fields once for hot decode paths
         cached_n_vocab_   = cfg_.get_int("n_vocab", 0);
@@ -15347,9 +15378,9 @@ private:
 
             mtp_.ready = true;
             if (mtp_n_drafts_ <= 0) {
-                std::printf("[llmoo/mlx] MTP speculative drafter ready (1-layer QSA+MoE, K_draft=auto[1..3]).\n");
+                std::fprintf(stderr, "[llmoo/mlx] MTP speculative drafter ready (1-layer QSA+MoE, K_draft=auto[1..3]).\n");
             } else {
-                std::printf("[llmoo/mlx] MTP speculative drafter ready (1-layer QSA+MoE, K_draft=%d, block_size=%d).\n",
+                std::fprintf(stderr, "[llmoo/mlx] MTP speculative drafter ready (1-layer QSA+MoE, K_draft=%d, block_size=%d).\n",
                             mtp_n_drafts_, mtp_n_drafts_ + 1);
             }
         }
@@ -18636,7 +18667,8 @@ private:
     std::string                                        device_name_;
     ModelConfig                                        cfg_;
     bool                                               is_quantized_llm_ = false;
-    bool                                               plan_built_       = false;
+    bool                                               plan_built_           = false;
+    size_t                                             plan_built_ops_count_ = 0;
     std::unordered_map<std::string, QuantWeight>       qweights_;
     std::unordered_map<std::string, NativeGgufWeight>  gguf_weights_;
     std::unordered_map<std::string, mx::array>         dense_weights_;

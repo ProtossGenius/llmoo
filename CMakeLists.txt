@@ -14,6 +14,10 @@ endif()
 
 project(llmoo VERSION 0.1.0 LANGUAGES C CXX)
 
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -137,8 +141,15 @@ add_library(llmoo STATIC
     src/core/roofline.cpp
     src/ir/pass.cpp
     src/ir/shared_prefix.cpp
+    src/ir/hw_prober.cpp
+    src/ir/aot_artifact.cpp
+    src/ir/dp_compiler.cpp
     src/model/tokenizer.cpp
     src/model/model.cpp
+    src/model/compiled_runner.cpp
+    src/opt/stress_workload.cpp
+    src/opt/hot_optimizer.cpp
+    src/opt/mcp_opt_server.cpp
     src/media/audio_dsp.cpp
     src/media/image_io.cpp
     src/server/chat_template.cpp
@@ -146,6 +157,9 @@ add_library(llmoo STATIC
     src/data/dataset_registry.cpp
     "${LLMOO_EMBEDDED_OOM_CPP}"
     ${LLMOO_CORE_BACKEND_SOURCES}
+)
+set_source_files_properties(src/opt/stress_workload.cpp PROPERTIES
+    COMPILE_DEFINITIONS "LLMOO_SOURCE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
 )
 add_library(llmoo::llmoo ALIAS llmoo)
 
@@ -287,6 +301,11 @@ if(LLMOO_BUILD_TESTS)
             LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
             LLMOO_BINARY_DIR="${CMAKE_BINARY_DIR}"
         )
+        llmoo_add_gtest(test_cpu_thread_pool tests/test_cpu_thread_pool.cpp llmoo::llmoo)
+        llmoo_add_gtest(test_aot_dp_and_heterogeneous tests/test_aot_dp_and_heterogeneous.cpp llmoo::llmoo)
+        target_compile_definitions(test_aot_dp_and_heterogeneous PRIVATE
+            LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        )
     endif()
 
     if(LLMOO_PLUGIN_WGPU_ENABLED)
@@ -318,3 +337,16 @@ if(LLMOO_BUILD_TESTS)
 endif()
 
 include(cmake/server_and_cli.cmake)
+
+if(LLMOO_BUILD_TESTS AND NOT EMSCRIPTEN AND TARGET llmoo_http)
+    llmoo_add_gtest(test_opt_modes_and_mcp tests/test_opt_modes_and_mcp.cpp llmoo_http)
+    target_compile_definitions(test_opt_modes_and_mcp PRIVATE
+        LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    if(TARGET llmoo_cli)
+        target_compile_definitions(test_opt_modes_and_mcp PRIVATE
+            LLMOO_CLI_BIN_PATH="$<TARGET_FILE:llmoo_cli>"
+        )
+        add_dependencies(test_opt_modes_and_mcp llmoo_cli)
+    endif()
+endif()

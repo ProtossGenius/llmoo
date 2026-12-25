@@ -2847,6 +2847,9 @@ public:
             } else if (static_cast<int>(vec.size()) % cols == 0 && static_cast<int>(vec.size()) > 0) {
                 rows = static_cast<int>(vec.size()) / cols;
             }
+            if (tokens.empty() && rows > 0) {
+                ctx.batch = rows;
+            }
             ctx.slots[sname] = Tensor2D{cols, rows, vec};
         }
 
