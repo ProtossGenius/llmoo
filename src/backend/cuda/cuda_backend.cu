@@ -2207,6 +2207,11 @@ private:
         slot_bufs_.clear();
 
         int max_dim = std::max(cfg_.get_int("n_embd", 0), cfg_.get_int("n_ff", 0));
+        for (const auto& kv : compiled.slot_feature_dims) {
+            if (kv.first != "logits" && kv.second > 0) {
+                max_dim = std::max(max_dim, kv.second);
+            }
+        }
         slot_dims_cache_ = compiled.slot_feature_dims;
         if (!compiled.phys_buf_dims.empty() && !compiled.slot_to_phys_buf.empty()) {
             const int logits_phys = compiled.slot_to_phys_buf.count("logits")

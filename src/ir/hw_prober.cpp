@@ -1167,7 +1167,7 @@ bool probe_hardware_profile(Backend*               primary_backend,
     const int    eff_threads     = (opts.cpu_threads > 0) ? opts.cpu_threads : detect_recommended_cpu_threads();
 
     std::ostringstream fp_raw;
-    fp_raw << "v4|" << host << "|" << os_arch << "|" << primary_id << "|"
+    fp_raw << "v5|" << host << "|" << os_arch << "|" << primary_id << "|"
            << prim_hw.device_name << "|" << prim_hw.vram_bytes << "|"
            << sys_ram << "|" << cpu_cores << "|t=" << eff_threads
            << "|cpu=" << (opts.probe_cpu_companion ? 1 : 0)
