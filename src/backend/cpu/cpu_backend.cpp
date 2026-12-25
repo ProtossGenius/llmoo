@@ -20,6 +20,14 @@
 #include <immintrin.h>
 #endif
 
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define LLMOO_CPU_HAS_POSIX_MMAP 1
+#endif
+
 #ifdef LLMOO_HAS_BACKEND_PLUGINS
 #define LLMOO_CPU_PLUGIN_OVERRIDE override
 #else
@@ -135,8 +143,8 @@ inline float hsum_f32x8(__m256 v) noexcept {
     const __m128 lo = _mm256_castps256_ps128(v);
     const __m128 hi = _mm256_extractf128_ps(v, 1);
     __m128 s = _mm_add_ps(lo, hi);
-    s = _mm_hadd_ps(s, s);
-    s = _mm_hadd_ps(s, s);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_movehdup_ps(s));
     return _mm_cvtss_f32(s);
 }
 
@@ -3358,8 +3366,33 @@ public:
         int                    rows       = 0;
         DType                  dtype      = DType::F32;
         size_t                 row_bytes  = 0;
-        std::vector<uint8_t>   bytes;
+        std::vector<uint8_t>   bytes;      // owned heap storage (non-mmap path)
+        const uint8_t*         mmap_ptr   = nullptr; // zero-copy view into mmap_file_
+        size_t                 mmap_bytes = 0;
         io::MlxAffineQuantMeta mlx_affine;
+
+        inline const uint8_t* data_ptr() const noexcept {
+            return mmap_ptr ? mmap_ptr : bytes.data();
+        }
+        inline size_t data_bytes() const noexcept {
+            return mmap_ptr ? mmap_bytes : bytes.size();
+        }
+    };
+
+    struct MmapFile {
+        uint8_t* ptr  = nullptr;
+        size_t   size = 0;
+
+        void reset() noexcept {
+#ifdef LLMOO_CPU_HAS_POSIX_MMAP
+            if (ptr && size > 0) {
+                ::munmap(ptr, size);
+            }
+#endif
+            ptr  = nullptr;
+            size = 0;
+        }
+        ~MmapFile() { reset(); }
     };
 
     struct PagedCacheSlotRef {
@@ -3729,6 +3762,7 @@ public:
 
         weights_.clear();
         qweights_.clear();
+        mmap_file_.reset();
         weight_shapes_.clear();
         weight_order_.clear();
         adam_m_.clear();
@@ -3833,11 +3867,389 @@ public:
         return true;
     }
 
+#ifdef LLMOO_CPU_HAS_POSIX_MMAP
+    bool load_gguf_mmap(const char*     gguf_path,
+                        int             max_ctx,
+                        ModelConfig&    out_cfg,
+                        VocabData&      out_vocab,
+                        TensorShapeMap& out_weight_shapes) {
+        if (!gguf_path || gguf_path[0] == '\0') return false;
+        const int fd = ::open(gguf_path, O_RDONLY);
+        if (fd < 0) return false;
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 24) {
+            ::close(fd);
+            return false;
+        }
+        const size_t file_size = static_cast<size_t>(st.st_size);
+        void* mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (mapped == MAP_FAILED || !mapped) return false;
+
+        const uint8_t* base = static_cast<const uint8_t*>(mapped);
+        if (std::memcmp(base, "GGUF", 4) != 0) {
+            ::munmap(mapped, file_size);
+            return false;
+        }
+
+        // RAII guard for mapped region until committed to mmap_file_.
+        struct LocalMapGuard {
+            void*  p = nullptr;
+            size_t n = 0;
+            ~LocalMapGuard() { if (p && n > 0) ::munmap(p, n); }
+        } guard{mapped, file_size};
+
+        size_t pos = 4;
+        auto read_pod = [&](auto& v) -> bool {
+            if (sizeof(v) > file_size - pos) return false;
+            std::memcpy(&v, base + pos, sizeof(v));
+            pos += sizeof(v);
+            return true;
+        };
+        auto read_str = [&](std::string& s) -> bool {
+            uint64_t len = 0;
+            if (!read_pod(len) || len > file_size - pos) return false;
+            s.assign(reinterpret_cast<const char*>(base + pos), static_cast<size_t>(len));
+            pos += static_cast<size_t>(len);
+            return true;
+        };
+        auto skip_bytes = [&](size_t n) -> bool {
+            if (n > file_size - pos) return false;
+            pos += n;
+            return true;
+        };
+        std::function<bool(uint32_t)> skip_val;
+        auto skip_arr = [&](uint32_t etype, uint64_t count) -> bool {
+            size_t fsz = 0;
+            switch (etype) {
+                case 0: case 1: case 7:   fsz = 1; break; // UINT8/INT8/BOOL
+                case 2: case 3:           fsz = 2; break; // UINT16/INT16
+                case 4: case 5: case 6:   fsz = 4; break; // UINT32/INT32/FLOAT32
+                case 10: case 11: case 12: fsz = 8; break; // UINT64/INT64/FLOAT64
+                default: break;
+            }
+            if (fsz > 0) {
+                if (count > (file_size - pos) / fsz) return false;
+                return skip_bytes(static_cast<size_t>(count * fsz));
+            }
+            if (etype == 8) { // STRING
+                for (uint64_t i = 0; i < count; ++i) {
+                    uint64_t sl = 0;
+                    if (!read_pod(sl) || sl > file_size - pos) return false;
+                    pos += static_cast<size_t>(sl);
+                }
+                return true;
+            }
+            for (uint64_t i = 0; i < count; ++i) {
+                if (!skip_val(etype)) return false;
+            }
+            return true;
+        };
+        skip_val = [&](uint32_t vt) -> bool {
+            switch (vt) {
+                case 0: case 1: case 7:    return skip_bytes(1);
+                case 2: case 3:            return skip_bytes(2);
+                case 4: case 5: case 6:    return skip_bytes(4);
+                case 10: case 11: case 12: return skip_bytes(8);
+                case 8: {
+                    uint64_t sl = 0;
+                    if (!read_pod(sl) || sl > file_size - pos) return false;
+                    pos += static_cast<size_t>(sl);
+                    return true;
+                }
+                case 9: {
+                    uint32_t et = 0;
+                    uint64_t cnt = 0;
+                    if (!read_pod(et) || !read_pod(cnt)) return false;
+                    return skip_arr(et, cnt);
+                }
+                default: return false;
+            }
+        };
+
+        uint32_t version = 0;
+        uint64_t n_tensors = 0, n_kv = 0;
+        if (!read_pod(version) || !read_pod(n_tensors) || !read_pod(n_kv)) return false;
+        if (version != 2 && version != 3) return false;
+
+        ModelConfig local_cfg;
+        VocabData   local_vocab;
+        uint64_t    alignment = 32;
+
+        for (uint64_t i = 0; i < n_kv; ++i) {
+            std::string key;
+            uint32_t vt = 0;
+            if (!read_str(key) || !read_pod(vt)) return false;
+            switch (vt) {
+                case 0: { uint8_t  v; if (!read_pod(v)) return false; local_cfg.set(key, static_cast<int64_t>(v)); break; }
+                case 1: { int8_t   v; if (!read_pod(v)) return false; local_cfg.set(key, static_cast<int64_t>(v)); break; }
+                case 2: { uint16_t v; if (!read_pod(v)) return false; local_cfg.set(key, static_cast<int64_t>(v)); break; }
+                case 3: { int16_t  v; if (!read_pod(v)) return false; local_cfg.set(key, static_cast<int64_t>(v)); break; }
+                case 4: { uint32_t v; if (!read_pod(v)) return false; local_cfg.set(key, static_cast<int64_t>(v)); if (key == "general.alignment" && v > 0) alignment = v; break; }
+                case 5: { int32_t  v; if (!read_pod(v)) return false; local_cfg.set(key, static_cast<int64_t>(v)); if (key == "general.alignment" && v > 0) alignment = static_cast<uint64_t>(v); break; }
+                case 6: { float    v; if (!read_pod(v)) return false; local_cfg.set(key, static_cast<double>(v)); break; }
+                case 7: { uint8_t  v; if (!read_pod(v)) return false; local_cfg.set(key, v != 0); break; }
+                case 8: { std::string v; if (!read_str(v)) return false; local_cfg.set(key, v); break; }
+                case 10: { uint64_t v; if (!read_pod(v)) return false; local_cfg.set(key, static_cast<int64_t>(v)); if (key == "general.alignment" && v > 0) alignment = v; break; }
+                case 11: { int64_t  v; if (!read_pod(v)) return false; local_cfg.set(key, v); if (key == "general.alignment" && v > 0) alignment = static_cast<uint64_t>(v); break; }
+                case 12: { double   v; if (!read_pod(v)) return false; local_cfg.set(key, v); break; }
+                case 9: {
+                    uint32_t et = 0;
+                    uint64_t cnt = 0;
+                    if (!read_pod(et) || !read_pod(cnt)) return false;
+                    if (key == "tokenizer.ggml.tokens" && et == 8) {
+                        local_vocab.tokens.resize(static_cast<size_t>(cnt));
+                        for (uint64_t j = 0; j < cnt; ++j) {
+                            if (!read_str(local_vocab.tokens[static_cast<size_t>(j)])) return false;
+                        }
+                    } else if (key == "tokenizer.ggml.merges" && et == 8) {
+                        local_vocab.merges.resize(static_cast<size_t>(cnt));
+                        for (uint64_t j = 0; j < cnt; ++j) {
+                            if (!read_str(local_vocab.merges[static_cast<size_t>(j)])) return false;
+                        }
+                    } else if (key == "tokenizer.ggml.scores" && et == 6) {
+                        const size_t nb = static_cast<size_t>(cnt) * sizeof(float);
+                        if (nb > file_size - pos) return false;
+                        local_vocab.scores.resize(static_cast<size_t>(cnt));
+                        if (nb > 0) std::memcpy(local_vocab.scores.data(), base + pos, nb);
+                        pos += nb;
+                    } else if (key == "tokenizer.ggml.token_type" && et == 5) {
+                        const size_t nb = static_cast<size_t>(cnt) * sizeof(int32_t);
+                        if (nb > file_size - pos) return false;
+                        local_vocab.token_types.resize(static_cast<size_t>(cnt));
+                        if (nb > 0) std::memcpy(local_vocab.token_types.data(), base + pos, nb);
+                        pos += nb;
+                    } else {
+                        if (!skip_arr(et, cnt)) return false;
+                    }
+                    break;
+                }
+                default: return false;
+            }
+        }
+
+        const int ctx_padded = (max_ctx > 0) ? (((std::max(32, max_ctx) + 31) / 32) * 32) : 0;
+        normalize_gguf_config(local_cfg, ctx_padded);
+        if (!local_vocab.tokens.empty() && local_cfg.get_int("n_vocab", 0) <= 0) {
+            local_cfg.set("n_vocab", static_cast<int>(local_vocab.tokens.size()));
+        }
+        local_vocab.bos_id = local_cfg.get_int("bos_id", -1);
+        local_vocab.eos_id = local_cfg.get_int("eos_id", -1);
+        if (local_cfg.has("tokenizer.ggml.add_bos_token")) {
+            local_vocab.has_add_bos = true;
+            bool bval = false;
+            int  ival = 0;
+            if (local_cfg.try_get<bool>("tokenizer.ggml.add_bos_token", bval)) local_vocab.add_bos = bval;
+            else if (local_cfg.try_get<int>("tokenizer.ggml.add_bos_token", ival)) local_vocab.add_bos = (ival != 0);
+        }
+        if (local_cfg.has("tokenizer.ggml.add_space_prefix")) {
+            local_vocab.has_add_space_prefix = true;
+            bool bval = true;
+            int  ival = 1;
+            if (local_cfg.try_get<bool>("tokenizer.ggml.add_space_prefix", bval)) local_vocab.add_space_prefix = bval;
+            else if (local_cfg.try_get<int>("tokenizer.ggml.add_space_prefix", ival)) local_vocab.add_space_prefix = (ival != 0);
+        }
+        if (!local_vocab.tokens.empty()) {
+            static const std::unordered_set<std::string> kEotTokens = {
+                "<end_of_turn>",
+                "<|im_end|>",
+                "<|eot_id|>",
+                "<\xef\xbd\x9c" "end\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>",
+                "<|end|>",
+            };
+            std::vector<int> eos_ids = local_cfg.get_int_vec("eos_ids");
+            if (local_vocab.eos_id >= 0 &&
+                std::find(eos_ids.begin(), eos_ids.end(), local_vocab.eos_id) == eos_ids.end()) {
+                eos_ids.push_back(local_vocab.eos_id);
+            }
+            bool added_eot = false;
+            for (size_t tid = 0; tid < local_vocab.tokens.size(); ++tid) {
+                if (kEotTokens.count(local_vocab.tokens[tid]) > 0) {
+                    const int id_int = static_cast<int>(tid);
+                    if (std::find(eos_ids.begin(), eos_ids.end(), id_int) == eos_ids.end()) {
+                        eos_ids.push_back(id_int);
+                        added_eot = true;
+                    }
+                }
+            }
+            if (added_eot || (!eos_ids.empty() && !local_cfg.has("eos_ids"))) {
+                local_cfg.set("eos_ids", eos_ids);
+            }
+        }
+
+        struct GgufEntry {
+            std::string          name;
+            std::vector<int64_t> dims;
+            uint32_t             raw_type = 0;
+            uint64_t             offset   = 0;
+        };
+        std::vector<GgufEntry> entries(static_cast<size_t>(n_tensors));
+        for (uint64_t i = 0; i < n_tensors; ++i) {
+            auto& e = entries[static_cast<size_t>(i)];
+            uint32_t nd = 0;
+            if (!read_str(e.name) || !read_pod(nd) || nd > 8) return false;
+            e.dims.resize(nd);
+            for (uint32_t d = 0; d < nd; ++d) {
+                uint64_t dv = 0;
+                if (!read_pod(dv)) return false;
+                e.dims[d] = static_cast<int64_t>(dv);
+            }
+            if (!read_pod(e.raw_type) || !read_pod(e.offset)) return false;
+        }
+        const uint64_t data_offset = ((static_cast<uint64_t>(pos) + alignment - 1u) / alignment) * alignment;
+
+        auto map_ggml_dtype = [](uint32_t raw) noexcept -> DType {
+            switch (raw) {
+                case 0:  return DType::F32;
+                case 1:  return DType::F16;
+                case 2:  return DType::Q4_0;
+                case 3:  return DType::Q4_1;
+                case 6:  return DType::Q5_0;
+                case 7:  return DType::Q5_1;
+                case 8:  return DType::Q8_0;
+                case 10: return DType::Q2_K;
+                case 11: return DType::Q3_K;
+                case 12: return DType::Q4_K;
+                case 13: return DType::Q5_K;
+                case 14: return DType::Q6_K;
+                case 20: return DType::IQ4_NL;
+                case 23: return DType::IQ4_XS;
+                case 30: return DType::BF16;
+                default: return DType::UNKNOWN;
+            }
+        };
+
+        // Pre-validate all tensor types & bounds before mutating backend state (seamless fallback if extra types appear).
+        for (const auto& e : entries) {
+            const DType dt = map_ggml_dtype(e.raw_type);
+            if (dt == DType::UNKNOWN) return false;
+            if (e.dims.size() == 1u &&
+                (dt == DType::Q5_1 || dt == DType::Q5_K || dt == DType::Q2_K || dt == DType::Q3_K)) {
+                return false;
+            }
+            int64_t nel = 1;
+            for (int64_t d : e.dims) {
+                if (d <= 0) return false;
+                nel *= d;
+            }
+            const size_t nbytes = dtype_nbytes(dt, static_cast<size_t>(nel));
+            if (e.offset > file_size || data_offset > file_size - e.offset || nbytes > file_size - (data_offset + e.offset)) {
+                return false;
+            }
+        }
+
+        // Commit zero-copy mmap into backend state!
+        weights_.clear();
+        qweights_.clear();
+        mmap_file_.reset();
+        weight_shapes_.clear();
+        weight_order_.clear();
+        adam_m_.clear();
+        adam_v_.clear();
+        persistent_slots_.clear();
+        phys_arena_.clear();
+        rope_cache_.clear();
+        adam_step_ = 0;
+        out_weight_shapes.clear();
+
+        mmap_file_.ptr  = static_cast<uint8_t*>(guard.p);
+        mmap_file_.size = guard.n;
+        guard.p         = nullptr;
+        guard.n         = 0;
+
+        cfg_      = std::move(local_cfg);
+        out_cfg   = cfg_;
+        out_vocab = std::move(local_vocab);
+
+        for (const auto& e : entries) {
+            const DType dt = map_ggml_dtype(e.raw_type);
+            int64_t nel = 1;
+            for (int64_t d : e.dims) nel *= d;
+            const size_t raw_nbytes = dtype_nbytes(dt, static_cast<size_t>(nel));
+            const uint8_t* tptr     = mmap_file_.ptr + static_cast<size_t>(data_offset + e.offset);
+
+            if (e.dims.size() == 2) {
+                const int cols = static_cast<int>(e.dims[0]);
+                const int rows = static_cast<int>(e.dims[1]);
+                const size_t blk_e = dtype_block_elems(dt);
+                const bool can_gguf_q = dtype_is_quantized(dt) && cols > 0 && (static_cast<size_t>(cols) % blk_e) == 0u;
+                const bool can_compact_f16 = (dt == DType::F16 || dt == DType::BF16) && cols > 0 && rows > 0;
+                if (can_gguf_q || can_compact_f16) {
+                    const size_t row_bytes  = can_compact_f16 ? (static_cast<size_t>(cols) * 2u)
+                                                              : dtype_nbytes(dt, static_cast<size_t>(cols));
+                    const size_t need_bytes = static_cast<size_t>(rows) * row_bytes;
+                    if (raw_nbytes >= need_bytes) {
+                        QuantWeight qw;
+                        qw.cols       = cols;
+                        qw.rows       = rows;
+                        qw.dtype      = dt;
+                        qw.row_bytes  = row_bytes;
+                        qw.mmap_ptr   = tptr;
+                        qw.mmap_bytes = raw_nbytes;
+                        qweights_[e.name]         = std::move(qw);
+                        weight_shapes_[e.name]    = e.dims;
+                        weight_order_.push_back(e.name);
+                        out_weight_shapes[e.name] = TensorShape{e.dims, dt, raw_nbytes};
+                        continue;
+                    }
+                }
+            }
+
+            Tensor2D t;
+            if (e.dims.size() == 1) {
+                t.cols = static_cast<int>(e.dims[0]);
+                t.rows = 1;
+            } else if (e.dims.size() == 2) {
+                t.cols = static_cast<int>(e.dims[0]);
+                t.rows = static_cast<int>(e.dims[1]);
+            } else if (e.dims.size() == 3) {
+                t.cols = static_cast<int>(e.dims[0] * e.dims[1]);
+                t.rows = static_cast<int>(e.dims[2]);
+            } else if (e.dims.size() == 4) {
+                t.cols = static_cast<int>(e.dims[0] * e.dims[1] * e.dims[2]);
+                t.rows = static_cast<int>(e.dims[3]);
+            } else {
+                qweights_.clear();
+                mmap_file_.reset();
+                return false;
+            }
+            const size_t n = static_cast<size_t>(t.rows) * static_cast<size_t>(t.cols);
+            if (dt == DType::F32 && raw_nbytes == n * sizeof(float)) {
+                t.data.resize(n);
+                if (n > 0) std::memcpy(t.data.data(), tptr, raw_nbytes);
+            } else {
+                io::RawTensorData rt;
+                rt.name  = e.name;
+                rt.dims  = e.dims;
+                rt.dtype = dt;
+                rt.bytes.assign(tptr, tptr + raw_nbytes);
+                if (!io::decode_tensor_f32(rt, t.data) || t.data.size() != n) {
+                    qweights_.clear();
+                    mmap_file_.reset();
+                    return false;
+                }
+            }
+            weights_[e.name]          = std::move(t);
+            weight_shapes_[e.name]    = e.dims;
+            weight_order_.push_back(e.name);
+            out_weight_shapes[e.name] = TensorShape{e.dims, DType::F32, n * sizeof(float)};
+        }
+        return true;
+    }
+#endif
+
     bool load_gguf(const char*     gguf_path,
                    int             max_ctx,
                    ModelConfig&    out_cfg,
                    VocabData&      out_vocab,
                    TensorShapeMap& out_weight_shapes) override {
+#ifdef LLMOO_CPU_HAS_POSIX_MMAP
+        if (gguf_path &&
+            io::detect_model_format_from_path(gguf_path) == io::ModelFileFormat::GGUF &&
+            load_gguf_mmap(gguf_path, max_ctx, out_cfg, out_vocab, out_weight_shapes)) {
+            return true;
+        }
+#endif
         io::ParsedModel parsed;
         std::string err;
         if (!io::load_model_file(gguf_path ? std::string(gguf_path) : std::string(), max_ctx, parsed, &err)) {
@@ -3855,6 +4267,7 @@ public:
         cfg_ = cfg;
         weights_.clear();
         qweights_.clear();
+        mmap_file_.reset();
         weight_shapes_.clear();
         weight_order_.clear();
         adam_m_.clear();
@@ -4168,7 +4581,7 @@ public:
             for (int r = 0; r < qw.rows; ++r) {
                 cpu_quant_detail::dequant_quant_row_f32(
                     qw.dtype,
-                    qw.bytes.data() + static_cast<size_t>(r) * qw.row_bytes,
+                    qw.data_ptr() + static_cast<size_t>(r) * qw.row_bytes,
                     qw.mlx_affine,
                     static_cast<size_t>(r),
                     t.data.data() + static_cast<size_t>(r) * static_cast<size_t>(qw.cols),
@@ -4179,6 +4592,7 @@ public:
             weights_.emplace(wname, std::move(t));
         }
         qweights_.clear();
+        mmap_file_.reset();
     }
 
     // Helper: compute output rows [o_begin, o_end) via Q8_1 integer-SIMD (Decode NR=4, Prefill L1d-tiled K_BLK=256)
@@ -4199,11 +4613,12 @@ public:
         const size_t rb = qw->row_bytes;
 
         if (M == 1 && xq) {
+            const uint8_t* w_data = qw->data_ptr();
             int o = o_begin;
             for (; o + 3 < o_end; o += 4) {
                 float res[4];
                 cpu_quant_detail::dot_quant_q8_1_nr<4>(
-                    dt, qw->bytes.data() + static_cast<size_t>(o) * rb, rb, *xq, 0, K, res);
+                    dt, w_data + static_cast<size_t>(o) * rb, rb, *xq, 0, K, res);
                 const float* bp = bias ? (bias->data.data() + o) : nullptr;
                 y_data[col_offset + o + 0] = (bp ? bp[0] : 0.0f) + res[0];
                 y_data[col_offset + o + 1] = (bp ? bp[1] : 0.0f) + res[1];
@@ -4213,7 +4628,7 @@ public:
             for (; o < o_end; ++o) {
                 float res[1];
                 cpu_quant_detail::dot_quant_q8_1_nr<1>(
-                    dt, qw->bytes.data() + static_cast<size_t>(o) * rb, rb, *xq, 0, K, res);
+                    dt, w_data + static_cast<size_t>(o) * rb, rb, *xq, 0, K, res);
                 y_data[col_offset + o] = (bias ? bias->data[static_cast<size_t>(o)] : 0.0f) + res[0];
             }
             return;
@@ -4235,7 +4650,7 @@ public:
                 const int m_cnt = std::min(m_blk, M - m0);
                 for (int o = o_begin; o < o_end; o += 16) {
                     const int nr = std::min(16, o_end - o);
-                    const uint8_t* w_base = qw->bytes.data() + static_cast<size_t>(o) * rb;
+                    const uint8_t* w_base = qw->data_ptr() + static_cast<size_t>(o) * rb;
                     if (bias) {
                         alignas(64) float b16[16] = {};
                         for (int r = 0; r < nr; ++r) b16[r] = bias->data[static_cast<size_t>(o + r)];
@@ -4289,7 +4704,7 @@ public:
             const int m_cnt = std::min(m_blk, M - m0);
             for (int o = o_begin; o < o_end; o += 4) {
                 const int nr = std::min(4, o_end - o);
-                const uint8_t* w_base = qw->bytes.data() + static_cast<size_t>(o) * rb;
+                const uint8_t* w_base = qw->data_ptr() + static_cast<size_t>(o) * rb;
                 for (int r = 0; r < nr; ++r) {
                     const float bv = bias ? bias->data[static_cast<size_t>(o + r)] : 0.0f;
                     for (int m = 0; m < m_cnt; ++m) tl_ytile[static_cast<size_t>(m) * 4u + r] = bv;
@@ -4346,7 +4761,7 @@ public:
             const float* w_f32  = nullptr;
 
             if (qw) {
-                const uint8_t* w_row = qw->bytes.data() + static_cast<size_t>(o) * qw->row_bytes;
+                const uint8_t* w_row = qw->data_ptr() + static_cast<size_t>(o) * qw->row_bytes;
                 if (!use_l1_dequant) {
                     for (int n = 0; n < M; ++n) {
                         const float* xr = x_ptr + static_cast<size_t>(n) * static_cast<size_t>(x.cols);
@@ -4469,7 +4884,7 @@ public:
         auto& pool = CpuThreadPool::instance();
         if (pool.num_threads() > 1 && work >= 32768 && N_tot >= 16) {
             const int64_t align = (M >= 12) ? 16 : 4;
-            const int64_t cap_g = (M == 1) ? 16 : 64;
+            const int64_t cap_g = 64;
             const int64_t raw_g = N_tot / std::max(1, pool.num_threads() * 4);
             const int64_t grain = std::max<int64_t>(align, std::min<int64_t>(cap_g, (raw_g + align - 1) & ~(align - 1)));
             if (M == 1) {
@@ -4568,8 +4983,8 @@ public:
                     const int m_cnt = std::min(m_blk, M - m0);
                     for (int o = o_begin; o < o_end; o += 16) {
                         const int nr = std::min(16, o_end - o);
-                        const uint8_t* g_base = g_qw->bytes.data() + static_cast<size_t>(o) * g_qw->row_bytes;
-                        const uint8_t* u_base = u_qw->bytes.data() + static_cast<size_t>(o) * u_qw->row_bytes;
+                        const uint8_t* g_base = g_qw->data_ptr() + static_cast<size_t>(o) * g_qw->row_bytes;
+                        const uint8_t* u_base = u_qw->data_ptr() + static_cast<size_t>(o) * u_qw->row_bytes;
                         if (g_b) {
                             alignas(64) float b16[16] = {};
                             for (int r = 0; r < nr; ++r) b16[r] = g_b->data[static_cast<size_t>(o + r)];
@@ -4616,6 +5031,8 @@ public:
             if (g_q8 && u_q8 && xq) {
                 if (M == 1) {
                     // Stream Gate slice contiguously FIRST, then Up slice contiguously (eliminates DRAM row-buffer thrashing!).
+                    const uint8_t* g_data = g_qw->data_ptr();
+                    const uint8_t* u_data = u_qw->data_ptr();
                     const int n_loc = o_end - o_begin;
                     thread_local std::vector<float> tl_gout, tl_uout;
                     if (static_cast<int>(tl_gout.size()) < n_loc) tl_gout.resize(static_cast<size_t>(n_loc));
@@ -4624,7 +5041,7 @@ public:
                     for (; o + 3 < o_end; o += 4) {
                         float gres[4];
                         cpu_quant_detail::dot_quant_q8_1_nr<4>(
-                            g_qw->dtype, g_qw->bytes.data() + static_cast<size_t>(o) * g_qw->row_bytes,
+                            g_qw->dtype, g_data + static_cast<size_t>(o) * g_qw->row_bytes,
                             g_qw->row_bytes, *xq, 0, K, gres);
                         for (int r = 0; r < 4; ++r)
                             tl_gout[static_cast<size_t>(o - o_begin + r)] = (g_b ? g_b->data[static_cast<size_t>(o + r)] : 0.0f) + gres[r];
@@ -4632,7 +5049,7 @@ public:
                     for (; o < o_end; ++o) {
                         float gres[1];
                         cpu_quant_detail::dot_quant_q8_1_nr<1>(
-                            g_qw->dtype, g_qw->bytes.data() + static_cast<size_t>(o) * g_qw->row_bytes,
+                            g_qw->dtype, g_data + static_cast<size_t>(o) * g_qw->row_bytes,
                             g_qw->row_bytes, *xq, 0, K, gres);
                         tl_gout[static_cast<size_t>(o - o_begin)] = (g_b ? g_b->data[static_cast<size_t>(o)] : 0.0f) + gres[0];
                     }
@@ -4640,7 +5057,7 @@ public:
                     for (; o + 3 < o_end; o += 4) {
                         float ures[4];
                         cpu_quant_detail::dot_quant_q8_1_nr<4>(
-                            u_qw->dtype, u_qw->bytes.data() + static_cast<size_t>(o) * u_qw->row_bytes,
+                            u_qw->dtype, u_data + static_cast<size_t>(o) * u_qw->row_bytes,
                             u_qw->row_bytes, *xq, 0, K, ures);
                         for (int r = 0; r < 4; ++r)
                             tl_uout[static_cast<size_t>(o - o_begin + r)] = (u_b ? u_b->data[static_cast<size_t>(o + r)] : 0.0f) + ures[r];
@@ -4648,7 +5065,7 @@ public:
                     for (; o < o_end; ++o) {
                         float ures[1];
                         cpu_quant_detail::dot_quant_q8_1_nr<1>(
-                            u_qw->dtype, u_qw->bytes.data() + static_cast<size_t>(o) * u_qw->row_bytes,
+                            u_qw->dtype, u_data + static_cast<size_t>(o) * u_qw->row_bytes,
                             u_qw->row_bytes, *xq, 0, K, ures);
                         tl_uout[static_cast<size_t>(o - o_begin)] = (u_b ? u_b->data[static_cast<size_t>(o)] : 0.0f) + ures[0];
                     }
@@ -4671,8 +5088,8 @@ public:
                     const int m_cnt = std::min(m_blk, M - m0);
                     for (int o = o_begin; o < o_end; o += 4) {
                         const int nr = std::min(4, o_end - o);
-                        const uint8_t* g_base = g_qw->bytes.data() + static_cast<size_t>(o) * g_qw->row_bytes;
-                        const uint8_t* u_base = u_qw->bytes.data() + static_cast<size_t>(o) * u_qw->row_bytes;
+                        const uint8_t* g_base = g_qw->data_ptr() + static_cast<size_t>(o) * g_qw->row_bytes;
+                        const uint8_t* u_base = u_qw->data_ptr() + static_cast<size_t>(o) * u_qw->row_bytes;
                         for (int r = 0; r < nr; ++r) {
                             const float gb = g_b ? g_b->data[static_cast<size_t>(o + r)] : 0.0f;
                             const float ub = u_b ? u_b->data[static_cast<size_t>(o + r)] : 0.0f;
@@ -4713,8 +5130,8 @@ public:
                 const float ub = u_b ? u_b->data[static_cast<size_t>(o)] : 0.0f;
 
                 if (M < 4 || K > 16384) {
-                    const uint8_t* g_qr = g_qw ? (g_qw->bytes.data() + static_cast<size_t>(o) * g_qw->row_bytes) : nullptr;
-                    const uint8_t* u_qr = u_qw ? (u_qw->bytes.data() + static_cast<size_t>(o) * u_qw->row_bytes) : nullptr;
+                    const uint8_t* g_qr = g_qw ? (g_qw->data_ptr() + static_cast<size_t>(o) * g_qw->row_bytes) : nullptr;
+                    const uint8_t* u_qr = u_qw ? (u_qw->data_ptr() + static_cast<size_t>(o) * u_qw->row_bytes) : nullptr;
                     const float*   g_fr = g_fw ? (g_fw->data.data()  + static_cast<size_t>(o) * static_cast<size_t>(K)) : nullptr;
                     const float*   u_fr = u_fw ? (u_fw->data.data()  + static_cast<size_t>(o) * static_cast<size_t>(K)) : nullptr;
                     for (int n = 0; n < M; ++n) {
@@ -4732,7 +5149,7 @@ public:
                 const float* wu = nullptr;
                 if (g_qw) {
                     cpu_quant_detail::dequant_quant_row_f32(
-                        g_qw->dtype, g_qw->bytes.data() + static_cast<size_t>(o) * g_qw->row_bytes,
+                        g_qw->dtype, g_qw->data_ptr() + static_cast<size_t>(o) * g_qw->row_bytes,
                         g_qw->mlx_affine, static_cast<size_t>(o), tl_g.data(), K);
                     wg = tl_g.data();
                 } else {
@@ -4740,7 +5157,7 @@ public:
                 }
                 if (u_qw) {
                     cpu_quant_detail::dequant_quant_row_f32(
-                        u_qw->dtype, u_qw->bytes.data() + static_cast<size_t>(o) * u_qw->row_bytes,
+                        u_qw->dtype, u_qw->data_ptr() + static_cast<size_t>(o) * u_qw->row_bytes,
                         u_qw->mlx_affine, static_cast<size_t>(o), tl_u.data(), K);
                     wu = tl_u.data();
                 } else {
@@ -4774,7 +5191,7 @@ public:
         const int64_t work = static_cast<int64_t>(M) * static_cast<int64_t>(N) * static_cast<int64_t>(K) * 2;
         if (pool.num_threads() > 1 && work >= 32768 && N >= 16) {
             const int64_t align = use_fma_prefill ? 16 : 4;
-            const int64_t cap_g = (M == 1) ? 16 : 64;
+            const int64_t cap_g = 64;
             const int64_t raw_g = N / std::max(1, pool.num_threads() * 4);
             const int64_t grain = std::max<int64_t>(align, std::min<int64_t>(cap_g, (raw_g + align - 1) & ~(align - 1)));
             if (M == 1) {
@@ -4811,7 +5228,7 @@ public:
     DType executed_weight_dtype(const std::string& wname, size_t& out_bytes) const noexcept {
         if (wname.empty()) return DType::UNKNOWN;
         if (const auto* qw = find_qweight(wname)) {
-            out_bytes = qw->bytes.size() + qw->mlx_affine.scales.size() + qw->mlx_affine.biases.size();
+            out_bytes = qw->data_bytes() + qw->mlx_affine.scales.size() + qw->mlx_affine.biases.size();
             return qw->dtype;
         }
         if (const auto* fw = find_weight(wname)) {
@@ -6900,7 +7317,8 @@ public:
                 rt.name       = name;
                 rt.dims       = {qw.cols, qw.rows};
                 rt.dtype      = qw.dtype;
-                rt.bytes      = qw.bytes;
+                if (qw.mmap_ptr) rt.bytes.assign(qw.mmap_ptr, qw.mmap_ptr + qw.mmap_bytes);
+                else             rt.bytes = qw.bytes;
                 rt.mlx_affine = qw.mlx_affine;
                 std::vector<float> f32;
                 if (!io::decode_tensor_f32(rt, f32)) return false;
@@ -6964,7 +7382,7 @@ public:
                 const int32_t id = std::clamp((*c.tokens)[static_cast<size_t>(t)], 0, std::max(0, qw->rows - 1));
                 cpu_quant_detail::dequant_quant_row_f32(
                     qw->dtype,
-                    qw->bytes.data() + static_cast<size_t>(id) * qw->row_bytes,
+                    qw->data_ptr() + static_cast<size_t>(id) * qw->row_bytes,
                     qw->mlx_affine,
                     static_cast<size_t>(id),
                     op + static_cast<size_t>(t) * static_cast<size_t>(D),
@@ -8077,7 +8495,7 @@ public:
         const int64_t work = static_cast<int64_t>(M) * static_cast<int64_t>(N) * static_cast<int64_t>(K);
         if (pool.num_threads() > 1 && work >= 32768 && N >= 16) {
             const int64_t align = use_fma_prefill ? 16 : 4;
-            const int64_t cap_g = (M == 1) ? 16 : 64;
+            const int64_t cap_g = 64;
             const int64_t raw_g = N / std::max(1, pool.num_threads() * 4);
             const int64_t grain = std::max<int64_t>(align, std::min<int64_t>(cap_g, (raw_g + align - 1) & ~(align - 1)));
             auto run_lin = [&](int64_t ob, int64_t oe) {
@@ -8972,7 +9390,7 @@ public:
             if (!exp_qgate.empty() && exp_qgate[static_cast<size_t>(e)]) {
                 const auto* qw = exp_qgate[static_cast<size_t>(e)];
                 return cpu_quant_detail::dot_quant_row(qw->dtype,
-                                                       qw->bytes.data() + static_cast<size_t>(ff) * qw->row_bytes,
+                                                       qw->data_ptr() + static_cast<size_t>(ff) * qw->row_bytes,
                                                        qw->mlx_affine, static_cast<size_t>(ff), xr, D);
             }
             if (!exp_gate.empty() && exp_gate[static_cast<size_t>(e)]) {
@@ -8994,7 +9412,7 @@ public:
             if (!exp_qup.empty() && exp_qup[static_cast<size_t>(e)]) {
                 const auto* qw = exp_qup[static_cast<size_t>(e)];
                 return cpu_quant_detail::dot_quant_row(qw->dtype,
-                                                       qw->bytes.data() + static_cast<size_t>(ff) * qw->row_bytes,
+                                                       qw->data_ptr() + static_cast<size_t>(ff) * qw->row_bytes,
                                                        qw->mlx_affine, static_cast<size_t>(ff), xr, D);
             }
             if (!exp_up.empty() && exp_up[static_cast<size_t>(e)]) {
@@ -9019,7 +9437,7 @@ public:
             if (!exp_qdown.empty() && exp_qdown[static_cast<size_t>(e)]) {
                 const auto* qw = exp_qdown[static_cast<size_t>(e)];
                 return cpu_quant_detail::dot_quant_row(qw->dtype,
-                                                       qw->bytes.data() + static_cast<size_t>(d_out) * qw->row_bytes,
+                                                       qw->data_ptr() + static_cast<size_t>(d_out) * qw->row_bytes,
                                                        qw->mlx_affine, static_cast<size_t>(d_out), hr, FF);
             }
             if (!exp_down.empty() && exp_down[static_cast<size_t>(e)]) {
@@ -9160,6 +9578,7 @@ public:
 
 private:
     ModelConfig                                         cfg_;
+    MmapFile                                            mmap_file_;
     std::unordered_map<std::string, Tensor2D>             weights_;
     std::unordered_map<std::string, QuantWeight>          qweights_;
     std::unordered_map<std::string, std::vector<int64_t>> weight_shapes_;
