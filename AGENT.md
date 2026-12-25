@@ -4,6 +4,21 @@ This document is the engineering guide for developers and AI agents working on `
 
 ---
 
+## 0. Mandatory Engineering Governance Rules (工程铁律)
+
+These two governance rules are **permanent and non-negotiable** for every developer and AI agent working on `llmoo`:
+
+1. **Zero Performance Regression Rule (任何优化都不能够造成其他的性能回退)**:
+   - Every optimization, refactor, or feature change MUST be quantitatively benchmarked **before and after** across all affected models and metrics: **Prefill tok/s**, **Decode tok/s**, **Model Load / Startup time**, and **Peak Memory / VRAM / KV footprint**.
+   - Any change that improves one phase or metric while regressing another (e.g., speeding up Decode while regressing Prefill, or adding abstraction overhead to hot loops) MUST be **rejected, redesigned with phase-specific dispatch, or rolled back immediately**.
+   - Never ship or merge an unverified performance change.
+
+2. **Feasibility & Optimality First Rule (一切需求先思考是否可行、是否最优解，非最优解必先与用户讨论)**:
+   - Before writing code for any requirement or optimization, first analyze **physical/hardware feasibility** (Roofline memory-bandwidth & compute walls, memory/VRAM capacity, C/C++ ABI boundaries, cross-platform toolchain constraints) and **algorithmic / architectural optimality**.
+   - If a requested approach is physically infeasible, violates the Roofline/hardware model, introduces avoidable complexity/regression, or is **not the optimal solution**, STOP and present the quantitative trade-offs and optimal alternative to the user for discussion **before implementing**.
+
+---
+
 ## 1. Architecture Overview
 
 `llmoo` separates **model definition**, **IR analysis/compilation**, and **backend execution** into four clean layers:
