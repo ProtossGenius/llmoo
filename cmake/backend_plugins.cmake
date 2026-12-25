@@ -196,14 +196,72 @@ elseif(LLMOO_PLUGIN_CUDA STREQUAL "AUTO")
 endif()
 
 if(_want_cuda AND NOT APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/cuda/cuda_backend.cu")
-    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
-        set(CMAKE_CUDA_ARCHITECTURES "native" CACHE STRING "CUDA target architectures")
+    option(LLMOO_CUDA_PORTABLE_ARCHS "Build CUDA plugin for portable multi-arch targets (sm_61..sm_120 supported by nvcc)" OFF)
+
+    # Decide initial CMAKE_CUDA_ARCHITECTURES BEFORE enable_language(CUDA) so CMake never fails
+    # when configuring on a headless node without a local GPU.
+    set(_llmoo_cuda_auto_archs OFF)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "" OR
+       CMAKE_CUDA_ARCHITECTURES STREQUAL "auto" OR CMAKE_CUDA_ARCHITECTURES STREQUAL "portable")
+        if(CMAKE_CUDA_ARCHITECTURES STREQUAL "portable" OR LLMOO_CUDA_PORTABLE_ARCHS)
+            set(_llmoo_cuda_auto_archs ON)
+        else()
+            find_program(_LLMOO_NVIDIA_SMI nvidia-smi)
+            set(_llmoo_has_local_gpu OFF)
+            if(_LLMOO_NVIDIA_SMI)
+                execute_process(
+                    COMMAND "${_LLMOO_NVIDIA_SMI}" -L
+                    RESULT_VARIABLE _smi_rc
+                    OUTPUT_VARIABLE _smi_out
+                    ERROR_QUIET
+                )
+                if(_smi_rc EQUAL 0 AND _smi_out MATCHES "GPU [0-9]+:")
+                    set(_llmoo_has_local_gpu ON)
+                endif()
+            endif()
+            if(_llmoo_has_local_gpu AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.24")
+                set(CMAKE_CUDA_ARCHITECTURES "native" CACHE STRING "CUDA target architectures" FORCE)
+            else()
+                set(_llmoo_cuda_auto_archs ON)
+            endif()
+        endif()
     endif()
+
+    if(_llmoo_cuda_auto_archs)
+        # Seed a universally valid baseline architecture during compiler check; refined below once nvcc version is known.
+        set(CMAKE_CUDA_ARCHITECTURES "75" CACHE STRING "CUDA target architectures" FORCE)
+    endif()
+
     check_language(CUDA)
     if(CMAKE_CUDA_COMPILER)
         enable_language(CUDA)
         find_package(CUDAToolkit QUIET)
         if(CUDAToolkit_FOUND)
+            if(_llmoo_cuda_auto_archs)
+                # Build nvcc-version-aware multi-arch target list across sm_61/75/80/89/90/120 with PTX forward fallback.
+                # Note: CUDA 13.0+ dropped sm_61/sm_70 (min sm_75); older nvcc omits newer archs and relies on PTX from max arch.
+                set(_llmoo_cuda_archs "")
+                if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "13.0")
+                    list(APPEND _llmoo_cuda_archs "61")
+                endif()
+                list(APPEND _llmoo_cuda_archs "75")
+                if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "11.0")
+                    list(APPEND _llmoo_cuda_archs "80")
+                endif()
+                if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "11.8")
+                    list(APPEND _llmoo_cuda_archs "89" "90")
+                endif()
+                if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+                    list(APPEND _llmoo_cuda_archs "120")
+                endif()
+                # Append explicit virtual PTX entry for the highest supported architecture for forward JIT compatibility
+                list(GET _llmoo_cuda_archs -1 _llmoo_cuda_max_arch)
+                list(APPEND _llmoo_cuda_archs "${_llmoo_cuda_max_arch}-virtual")
+                list(REMOVE_DUPLICATES _llmoo_cuda_archs)
+                set(CMAKE_CUDA_ARCHITECTURES "${_llmoo_cuda_archs}" CACHE STRING "CUDA target architectures" FORCE)
+                message(STATUS "[llmoo] Auto-selected CUDA architectures for nvcc ${CMAKE_CUDA_COMPILER_VERSION}: ${CMAKE_CUDA_ARCHITECTURES}")
+            endif()
+
             set(CMAKE_CUDA_STANDARD 17)
             set(CMAKE_CUDA_STANDARD_REQUIRED ON)
             add_library(llmoo_backend_cuda SHARED
