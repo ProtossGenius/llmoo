@@ -493,6 +493,7 @@ class DragonStudioEngine:
         )
         tts_flags = {
             "has_vocoder": "--vocoder" in tts_help,
+            "has_voice": "--voice " in tts_help or "--voice\t" in tts_help,
             "has_speaker_profile": "--speaker-profile" in tts_help,
             "has_save_speaker_profile": "--save-speaker-profile" in tts_help,
             "has_ref_wav": "--ref-wav" in tts_help,
@@ -1155,6 +1156,7 @@ class DragonStudioEngine:
         save_speaker_profile: Optional[Path] = None,
         ref_wav: Optional[Path] = None,
         voice_prompt: str = "",
+        voice_preset: str = "",
     ) -> Tuple[float, Dict[str, Any]]:
         caps = self.probe_engine()
         if not caps["exists"] or not caps["has_tts"]:
@@ -1169,53 +1171,106 @@ class DragonStudioEngine:
         tmp_wav.unlink(missing_ok=True)
 
         tf = caps["tts_flags"]
-        cmd = [
-            self.llmoo_bin,
-            "tts",
-            tf["model_flag"],
-            self.models["tts_model"],
-            "--vocoder",
-            self.models["tts_vocoder"],
-            "--text",
-            text,
-            tf["out_flag"],
-            str(tmp_wav),
-        ]
-        if tf["has_temp"]:
-            cmd += ["--temp", f"{temperature:.3f}"]
-        if tf["has_seed"]:
-            cmd += ["--seed", str(seed)]
-        if tf["has_backend"] and self.backend and self.backend != "auto":
-            cmd += ["--backend", self.backend]
+        # Auto-retry up to 3 attempts if neural TTS hits an EOS-miss/low-activity stall (active_ratio < 0.35 or excessive length)
+        max_expected_dur = max(5.5, len(text) * 0.42 + 1.5)
+        best_tmp: Optional[Path] = None
+        best_am: Optional[Dict[str, Any]] = None
+        best_score = -1e9
+        total_elapsed_ms = 0.0
+        last_err = ""
 
-        if speaker_profile and speaker_profile.is_file() and tf["has_speaker_profile"]:
-            cmd += ["--speaker-profile", str(speaker_profile)]
-        if ref_wav and ref_wav.is_file() and tf["has_ref_wav"]:
-            cmd += ["--ref-wav", str(ref_wav)]
-        if voice_prompt and tf["has_voice_prompt"] and not (speaker_profile and speaker_profile.is_file()):
-            cmd += ["--voice-prompt", voice_prompt]
-        if save_speaker_profile and tf["has_save_speaker_profile"]:
-            save_speaker_profile.parent.mkdir(parents=True, exist_ok=True)
-            cmd += ["--save-speaker-profile", str(save_speaker_profile)]
+        for attempt in range(3):
+            cur_seed = seed + attempt * 137
+            cur_temp = max(0.22, temperature - attempt * 0.05)
+            cand_wav = out_wav.with_suffix(f".cand{attempt}.tmp.wav")
+            cand_wav.unlink(missing_ok=True)
 
-        t0 = time.time()
-        rc, log_tail = self._run_subprocess(cmd, timeout_sec=300)
-        elapsed_ms = (time.time() - t0) * 1000.0
+            cmd = [
+                self.llmoo_bin,
+                "tts",
+                tf["model_flag"],
+                self.models["tts_model"],
+                "--vocoder",
+                self.models["tts_vocoder"],
+                "--text",
+                text,
+                tf["out_flag"],
+                str(cand_wav),
+            ]
+            if tf["has_temp"]:
+                cmd += ["--temp", f"{cur_temp:.3f}"]
+            if tf["has_seed"]:
+                cmd += ["--seed", str(cur_seed)]
+            if tf["has_backend"] and self.backend and self.backend != "auto":
+                cmd += ["--backend", self.backend]
 
-        if self._reload_interrupt_event.is_set() or self._cancel_event.is_set():
-            tmp_wav.unlink(missing_ok=True)
-            return elapsed_ms, {"interrupted": True}
+            if speaker_profile and speaker_profile.is_file() and tf["has_speaker_profile"]:
+                cmd += ["--speaker-profile", str(speaker_profile)]
+            elif ref_wav and ref_wav.is_file() and tf["has_ref_wav"]:
+                cmd += ["--ref-wav", str(ref_wav)]
+            elif voice_preset and tf.get("has_voice"):
+                cmd += ["--voice", voice_preset]
+            elif voice_prompt and tf["has_voice_prompt"]:
+                cmd += ["--voice-prompt", voice_prompt]
 
-        if rc != 0 or not tmp_wav.is_file() or tmp_wav.stat().st_size < 128:
-            tmp_wav.unlink(missing_ok=True)
-            err_msg = (log_tail.strip().splitlines()[-1] if log_tail.strip() else f"exit code {rc}")[:240]
-            raise RuntimeError(f"llmoo tts 失败 (rc={rc}): {err_msg}")
+            if save_speaker_profile and tf["has_save_speaker_profile"] and attempt == 0:
+                save_speaker_profile.parent.mkdir(parents=True, exist_ok=True)
+                cmd += ["--save-speaker-profile", str(save_speaker_profile)]
 
-        os.replace(tmp_wav, out_wav)
-        am = analyze_wav_math(out_wav)
-        if not am.get("valid"):
-            raise RuntimeError(f"生成的 WAV 校验失败: {am.get('error')}")
-        return elapsed_ms, am
+            t0 = time.time()
+            rc, log_tail = self._run_subprocess(cmd, timeout_sec=300)
+            total_elapsed_ms += (time.time() - t0) * 1000.0
+
+            if self._reload_interrupt_event.is_set() or self._cancel_event.is_set():
+                cand_wav.unlink(missing_ok=True)
+                if best_tmp:
+                    best_tmp.unlink(missing_ok=True)
+                return total_elapsed_ms, {"interrupted": True}
+
+            if rc != 0 or not cand_wav.is_file() or cand_wav.stat().st_size < 128:
+                cand_wav.unlink(missing_ok=True)
+                last_err = (log_tail.strip().splitlines()[-1] if log_tail.strip() else f"exit code {rc}")[:240]
+                continue
+
+            am = analyze_wav_math(cand_wav)
+            if not am.get("valid"):
+                cand_wav.unlink(missing_ok=True)
+                last_err = str(am.get("error", "invalid_wav"))
+                continue
+
+            act = float(am.get("active_ratio", 0.0))
+            dur = float(am.get("duration_sec", 0.0))
+            good_speech = am.get("non_silent") and act >= 0.35 and dur <= max_expected_dur
+            score = act * 2.0 - max(0.0, dur - max_expected_dur) * 0.25 + (1.0 if am.get("non_silent") else -5.0)
+            if score > best_score:
+                if best_tmp and best_tmp.exists():
+                    best_tmp.unlink(missing_ok=True)
+                best_tmp = cand_wav
+                best_am = am
+                best_score = score
+            else:
+                cand_wav.unlink(missing_ok=True)
+
+            if good_speech:
+                break
+
+        if best_tmp is None or best_am is None:
+            raise RuntimeError(f"llmoo tts 失败: {last_err}")
+
+        os.replace(best_tmp, out_wav)
+        return total_elapsed_ms, best_am
+
+    def _resolve_llmoo_voice_preset(self, ch: Dict[str, Any]) -> str:
+        """Map character/preset to built-in llmoo tts --voice name when using a built-in preset."""
+        vsrc = str(ch.get("voice_source") or "preset")
+        if vsrc != "preset" and not vsrc.startswith("preset:"):
+            return ""
+        pid = ch.get("preset_id") or ""
+        for pr in self.state.get("voice_presets", []):
+            if pr.get("id") == pid and pr.get("llmoo_voice"):
+                return str(pr["llmoo_voice"])
+        builtin = {"linxuan", "shifu", "wangmeifeng", "suqingxue", "suzhennan", "zhaomingcheng", "yanqingcheng", "crowd"}
+        return ch["id"] if ch.get("id") in builtin else ""
 
     def _ensure_character_profile(self, cid: str) -> Path:
         with self._lock:
@@ -1224,7 +1279,8 @@ class DragonStudioEngine:
             preview_path = self.studio_root / ch["preview_wav_rel"]
             ref_wav = (self.studio_root / ch["ref_wav_rel"]) if ch.get("ref_wav_rel") else None
             vprompt = ch.get("voice_prompt", "")
-            temp = float(ch.get("temperature", 0.68))
+            vpreset = self._resolve_llmoo_voice_preset(ch)
+            temp = float(ch.get("temperature", 0.35))
             seed = int(ch.get("seed", 1000))
             name = ch["name"]
 
@@ -1240,7 +1296,8 @@ class DragonStudioEngine:
             seed=seed,
             save_speaker_profile=profile_path,
             ref_wav=ref_wav if (ref_wav and ref_wav.is_file()) else None,
-            voice_prompt=vprompt,
+            voice_prompt="" if vpreset else vprompt,
+            voice_preset=vpreset,
         )
         with self._lock:
             ch = self._get_character_locked(cid)
@@ -1596,6 +1653,7 @@ class DragonStudioEngine:
         # 3) Switch preset or custom voice prompt
         else:
             preset_id = body.get("preset_id")
+            vpreset = ""
             if preset_id:
                 pr = next((p for p in self.state["voice_presets"] if p["id"] == preset_id), None)
                 if not pr:
@@ -1603,6 +1661,7 @@ class DragonStudioEngine:
                 new_vprompt = pr["voice_prompt"]
                 new_temp = float(body.get("temperature") or pr["default_temp"])
                 new_seed = int(body.get("seed") or pr["default_seed"])
+                vpreset = str(pr.get("llmoo_voice") or "")
                 source_mode = f"preset:{preset_id}"
             elif body.get("voice_prompt"):
                 new_vprompt = str(body["voice_prompt"]).strip()
@@ -1617,7 +1676,8 @@ class DragonStudioEngine:
                     temperature=new_temp,
                     seed=new_seed,
                     save_speaker_profile=profile_path,
-                    voice_prompt=new_vprompt,
+                    voice_prompt="" if vpreset else new_vprompt,
+                    voice_preset=vpreset,
                 )
 
         with self._lock:

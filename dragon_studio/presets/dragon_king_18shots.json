@@ -22,64 +22,72 @@
       "name": "龙王·沉稳低沉男声",
       "gender": "male",
       "voice_prompt": "deep calm resonant young Chinese male voice, composed confident hero timbre, crisp articulation, authoritative low-mid warmth",
-      "default_temp": 0.65,
-      "default_seed": 1101
+      "default_temp": 0.32,
+      "default_seed": 1101,
+      "llmoo_voice": "linxuan"
     },
     {
       "id": "daoist_master_booming",
       "name": "白眉道长·爽朗洪亮老者",
       "gender": "male",
       "voice_prompt": "booming hearty elderly Chinese Taoist master male voice, resonant gravelly warmth, playful yet commanding cadence",
-      "default_temp": 0.72,
-      "default_seed": 1202
+      "default_temp": 0.38,
+      "default_seed": 1202,
+      "llmoo_voice": "shifu"
     },
     {
       "id": "snobbish_matron_sharp",
       "name": "刻薄贵妇·尖锐势利女声",
       "gender": "female",
       "voice_prompt": "sharp shrill snobbish middle-aged Chinese wealthy woman voice, sarcastic biting tone, expressive high pitch inflection",
-      "default_temp": 0.78,
-      "default_seed": 1303
+      "default_temp": 0.42,
+      "default_seed": 1303,
+      "llmoo_voice": "wangmeifeng"
     },
     {
       "id": "heroine_gentle_urgent",
       "name": "清冷女主·温柔焦急女声",
       "gender": "female",
       "voice_prompt": "clear gentle refined young Chinese woman voice, delicate emotional clarity, sincere anxious warmth",
-      "default_temp": 0.68,
-      "default_seed": 1404
+      "default_temp": 0.35,
+      "default_seed": 1404,
+      "llmoo_voice": "suqingxue"
     },
     {
       "id": "patriarch_gravitas",
       "name": "豪门老爷子·浑厚沧桑长者",
       "gender": "male",
       "voice_prompt": "dignified gravelly elderly Chinese patriarch male voice, deep weathered gravitas, measured breathy cadence",
-      "default_temp": 0.62,
-      "default_seed": 1505
+      "default_temp": 0.32,
+      "default_seed": 1505,
+      "llmoo_voice": "suzhennan"
     },
     {
       "id": "arrogant_doctor_smug",
       "name": "海归西医·傲慢浮夸男声",
       "gender": "male",
       "voice_prompt": "smug pretentious young Chinese male doctor voice, nasal self-important bravado, fast theatrical delivery",
-      "default_temp": 0.75,
-      "default_seed": 1606
+      "default_temp": 0.4,
+      "default_seed": 1606,
+      "llmoo_voice": "zhaomingcheng"
     },
     {
       "id": "heiress_commanding_cold",
       "name": "红礼服御姐·霸气冷艳女声",
       "gender": "female",
       "voice_prompt": "commanding icy regal Chinese heiress female voice, powerful rich alto resonance, crisp aristocratic authority",
-      "default_temp": 0.64,
-      "default_seed": 1707
+      "default_temp": 0.33,
+      "default_seed": 1707,
+      "llmoo_voice": "yanqingcheng"
     },
     {
       "id": "guards_and_crowd_chorus",
       "name": "黑衣护卫/豪门众人·浑厚齐声",
       "gender": "group",
       "voice_prompt": "disciplined deep booming Chinese bodyguard and banquet crowd vocal tone, firm projected baritone delivery",
-      "default_temp": 0.70,
-      "default_seed": 1808
+      "default_temp": 0.36,
+      "default_seed": 1808,
+      "llmoo_voice": "crowd"
     }
   ],
   "characters": [
@@ -91,7 +99,7 @@
       "visual_anchor": "26-year-old Chinese young man Lin Xuan, sharp jawline, calm piercing dark eyes, short messy black hair, wearing a faded ash-grey linen tunic and dark cloth trousers, iconic crooked Dragon King smirk",
       "preset_id": "dragon_hero_calm",
       "voice_prompt": "deep calm resonant young Chinese male voice, composed confident hero timbre, crisp articulation, authoritative low-mid warmth",
-      "temperature": 0.65,
+      "temperature": 0.32,
       "seed": 1101,
       "voice_source": "preset"
     },
@@ -103,7 +111,7 @@
       "visual_anchor": "70-year-old Taoist grandmaster with long white eyebrows and flowing silver beard, wearing weathered indigo Taoist robes, hearty dignified expression",
       "preset_id": "daoist_master_booming",
       "voice_prompt": "booming hearty elderly Chinese Taoist master male voice, resonant gravelly warmth, playful yet commanding cadence",
-      "temperature": 0.72,
+      "temperature": 0.38,
       "seed": 1202,
       "voice_source": "preset"
     },
@@ -115,7 +123,7 @@
       "visual_anchor": "50-year-old haughty Chinese wealthy woman Wang Meifeng, elaborate updo hairstyle, emerald jade necklace, diamond earrings, gaudy purple silk qipao and fur shawl, disdainful sneer",
       "preset_id": "snobbish_matron_sharp",
       "voice_prompt": "sharp shrill snobbish middle-aged Chinese wealthy woman voice, sarcastic biting tone, expressive high pitch inflection",
-      "temperature": 0.78,
+      "temperature": 0.42,
       "seed": 1303,
       "voice_source": "preset"
     },
@@ -127,7 +135,7 @@
       "visual_anchor": "24-year-old graceful Chinese young woman Su Qingxue, long silky black hair, delicate features, wearing an elegant pure-white tailored silk midi dress",
       "preset_id": "heroine_gentle_urgent",
       "voice_prompt": "clear gentle refined young Chinese woman voice, delicate emotional clarity, sincere anxious warmth",
-      "temperature": 0.68,
+      "temperature": 0.35,
       "seed": 1404,
       "voice_source": "preset"
     },
@@ -139,7 +147,7 @@
       "visual_anchor": "75-year-old dignified Chinese patriarch Su Zhennan, combed silver hair, wearing a dark burgundy embroidered silk Tang suit",
       "preset_id": "patriarch_gravitas",
       "voice_prompt": "dignified gravelly elderly Chinese patriarch male voice, deep weathered gravitas, measured breathy cadence",
-      "temperature": 0.62,
+      "temperature": 0.32,
       "seed": 1505,
       "voice_source": "preset"
     },
@@ -151,7 +159,7 @@
       "visual_anchor": "32-year-old arrogant Chinese male doctor Zhao Mingcheng, slicked-back hair, gold-rimmed spectacles, crisp white medical coat over navy suit and red tie",
       "preset_id": "arrogant_doctor_smug",
       "voice_prompt": "smug pretentious young Chinese male doctor voice, nasal self-important bravado, fast theatrical delivery",
-      "temperature": 0.75,
+      "temperature": 0.4,
       "seed": 1606,
       "voice_source": "preset"
     },
@@ -163,7 +171,7 @@
       "visual_anchor": "27-year-old commanding Chinese heiress Yan Qingcheng, sculpted wavy dark hair, crimson lipstick, wearing a dramatic floor-length haute-couture crimson evening gown with golden brooch",
       "preset_id": "heiress_commanding_cold",
       "voice_prompt": "commanding icy regal Chinese heiress female voice, powerful rich alto resonance, crisp aristocratic authority",
-      "temperature": 0.64,
+      "temperature": 0.33,
       "seed": 1707,
       "voice_source": "preset"
     },
@@ -175,7 +183,7 @@
       "visual_anchor": "eight disciplined muscular bodyguards in tailored black suits and dark sunglasses, and affluent Su family relatives in formal banquet attire",
       "preset_id": "guards_and_crowd_chorus",
       "voice_prompt": "disciplined deep booming Chinese bodyguard and banquet crowd vocal tone, firm projected baritone delivery",
-      "temperature": 0.70,
+      "temperature": 0.36,
       "seed": 1808,
       "voice_source": "preset"
     }
@@ -186,7 +194,10 @@
       "id": "seg_01",
       "title": "青云山巅·三年之期被师父踹下山",
       "scene_zh": "青云山巅晨雾缭绕，白眉道长师父爽朗大笑，一脚将穿粗布衣的林轩踹下云阶，顺手甩出红锦婚书。",
-      "characters": ["shifu", "linxuan"],
+      "characters": [
+        "shifu",
+        "linxuan"
+      ],
       "frames": 33,
       "fps": 10,
       "steps": 8,
@@ -198,7 +209,10 @@
       "id": "seg_02",
       "title": "持婚书拜帖步入江城苏家大厅",
       "scene_zh": "流光云雾转场至灯火辉煌的江城苏家大理石大厅，林轩手持红锦婚书从容步入，与白裙女主苏清雪四目相对。",
-      "characters": ["linxuan", "suqingxue"],
+      "characters": [
+        "linxuan",
+        "suqingxue"
+      ],
       "frames": 33,
       "fps": 10,
       "steps": 8,
@@ -210,7 +224,11 @@
       "id": "seg_03",
       "title": "丈母娘王美凤摔帖鄙夷看不起",
       "scene_zh": "珠光宝气的丈母娘王美凤一把夺过婚书冷笑鄙夷，当众狠狠摔在大理石地上，嫌弃林轩穷酸寒碜。",
-      "characters": ["wangmeifeng", "linxuan", "suqingxue"],
+      "characters": [
+        "wangmeifeng",
+        "linxuan",
+        "suqingxue"
+      ],
       "frames": 41,
       "fps": 10,
       "steps": 8,
@@ -222,7 +240,11 @@
       "id": "seg_04",
       "title": "苏老爷子突发怪疾昏倒",
       "scene_zh": "大厅骤起骚动，暗红唐装苏老爷子猛然捂胸脸色惨白，痛苦仰倒在真皮沙发上，苏清雪慌忙扑上搀扶。",
-      "characters": ["suzhennan", "suqingxue", "crowd"],
+      "characters": [
+        "suzhennan",
+        "suqingxue",
+        "crowd"
+      ],
       "frames": 33,
       "fps": 10,
       "steps": 8,
@@ -234,7 +256,11 @@
       "id": "seg_05",
       "title": "海归西医赵明诚傲然登场称一针就好",
       "scene_zh": "白大褂金丝眼镜的海归西医赵明诚提银箱傲然分开人群，举起进口特效针管得意洋洋宣称一针见效。",
-      "characters": ["zhaomingcheng", "wangmeifeng", "crowd"],
+      "characters": [
+        "zhaomingcheng",
+        "wangmeifeng",
+        "crowd"
+      ],
       "frames": 41,
       "fps": 10,
       "steps": 8,
@@ -246,7 +272,11 @@
       "id": "seg_06",
       "title": "林轩沉声警告“这一针下去必死”遭斥",
       "scene_zh": "林轩迈步上前扣住赵明诚手腕，沉声警告老爷子寒毒攻心这一针必死，却遭王美凤指鼻暴怒痛斥。",
-      "characters": ["linxuan", "zhaomingcheng", "wangmeifeng"],
+      "characters": [
+        "linxuan",
+        "zhaomingcheng",
+        "wangmeifeng"
+      ],
       "frames": 41,
       "fps": 10,
       "steps": 8,
@@ -258,7 +288,10 @@
       "id": "seg_07",
       "title": "西医施针老爷子诡异假醒",
       "scene_zh": "赵明诚一把甩开林轩将针剂推入老爷子手臂，片刻后苏老爷子诡异地猛然睁大双眼喘息坐起。",
-      "characters": ["zhaomingcheng", "suzhennan"],
+      "characters": [
+        "zhaomingcheng",
+        "suzhennan"
+      ],
       "frames": 33,
       "fps": 10,
       "steps": 8,
@@ -270,7 +303,12 @@
       "id": "seg_08",
       "title": "众人大喜群嘲林轩危言耸听",
       "scene_zh": "苏家众人见老爷子苏醒顿时拍手大喜，齐声讥讽林轩乡巴佬危言耸听，林轩却负手淡立丝毫不慌。",
-      "characters": ["crowd", "zhaomingcheng", "wangmeifeng", "linxuan"],
+      "characters": [
+        "crowd",
+        "zhaomingcheng",
+        "wangmeifeng",
+        "linxuan"
+      ],
       "frames": 41,
       "fps": 10,
       "steps": 8,
@@ -282,7 +320,9 @@
       "id": "seg_09",
       "title": "林轩耸肩比划倒数 3、2、1",
       "scene_zh": "暖金吊灯光晕下镜头推近林轩，他淡然耸肩，抬起右手在众人嘲笑声中一根根屈指冷冷倒数：三、二、一。",
-      "characters": ["linxuan"],
+      "characters": [
+        "linxuan"
+      ],
       "frames": 33,
       "fps": 10,
       "steps": 8,
@@ -294,7 +334,11 @@
       "id": "seg_10",
       "title": "老爷子猛然吐黑血昏死西医吓瘫",
       "scene_zh": "“一”字刚落，苏老爷子剧烈抽搐喷出一口黑血彻底昏死，赵明诚针管脱手吓得连滚带爬瘫倒在地。",
-      "characters": ["suzhennan", "zhaomingcheng", "suqingxue"],
+      "characters": [
+        "suzhennan",
+        "zhaomingcheng",
+        "suqingxue"
+      ],
       "frames": 41,
       "fps": 10,
       "steps": 8,
@@ -306,7 +350,11 @@
       "id": "seg_11",
       "title": "女主与众人跪地哭求林轩救命",
       "scene_zh": "白裙苏清雪梨花带雨直直跪在林轩面前哀求，惊慌失措的苏家众人纷纷跪地磕头求林神医救命。",
-      "characters": ["suqingxue", "crowd", "linxuan"],
+      "characters": [
+        "suqingxue",
+        "crowd",
+        "linxuan"
+      ],
       "frames": 41,
       "fps": 10,
       "steps": 8,
@@ -318,7 +366,10 @@
       "id": "seg_12",
       "title": "林轩神色凛然施展太乙九针救活爷爷",
       "scene_zh": "林轩目光骤冷神色凛然，摊开布囊指尖连弹，九道金针化作流光精准落入老爷子胸穴，淡金真气涌动救活爷爷。",
-      "characters": ["linxuan", "suzhennan"],
+      "characters": [
+        "linxuan",
+        "suzhennan"
+      ],
       "frames": 41,
       "fps": 10,
       "steps": 8,
@@ -330,7 +381,10 @@
       "id": "seg_13",
       "title": "丈母娘翻脸砸五百万支票让林轩滚",
       "scene_zh": "见老爷子转危为安，王美凤立马过河拆桥翻脸，挥笔签下五百万支票狠狠砸在林轩胸口逼他退婚滚蛋。",
-      "characters": ["wangmeifeng", "linxuan"],
+      "characters": [
+        "wangmeifeng",
+        "linxuan"
+      ],
       "frames": 41,
       "fps": 10,
       "steps": 8,
@@ -342,7 +396,10 @@
       "id": "seg_14",
       "title": "红礼服女神燕倾城破门一脚踹飞丈母娘",
       "scene_zh": "雕花红木大门轰然炸开！逆光金辉中，一袭绯红高定长礼服的冷艳御姐燕倾城踏浪冲入，高跟凌空一脚将王美凤踹飞数米。",
-      "characters": ["yanqingcheng", "wangmeifeng"],
+      "characters": [
+        "yanqingcheng",
+        "wangmeifeng"
+      ],
       "frames": 33,
       "fps": 10,
       "steps": 8,
@@ -354,7 +411,10 @@
       "id": "seg_15",
       "title": "八名黑西装护卫半跪齐开钛合金保险箱",
       "scene_zh": "八名黑西装墨镜护卫列阵疾步入厅，整齐划一单膝跪地，“咔哒”齐开八只钛合金保险箱——成捆现钞、金条、千年血参闪耀全场！",
-      "characters": ["crowd", "wangmeifeng"],
+      "characters": [
+        "crowd",
+        "wangmeifeng"
+      ],
       "frames": 41,
       "fps": 10,
       "steps": 8,
@@ -366,7 +426,11 @@
       "id": "seg_16",
       "title": "燕倾城面向林轩双膝跪地高呼“江城燕家恭请龙王！”",
       "scene_zh": "绯红礼服御姐燕倾城目不斜视越过呆滞的苏家众人，提裙面向粗布衣林轩双膝跪地，率八大护卫高呼：“江城燕家恭请龙王！”",
-      "characters": ["yanqingcheng", "linxuan", "crowd"],
+      "characters": [
+        "yanqingcheng",
+        "linxuan",
+        "crowd"
+      ],
       "frames": 41,
       "fps": 10,
       "steps": 8,
@@ -378,7 +442,12 @@
       "id": "seg_17",
       "title": "全场震惊失声齐呼“龙王？！”",
       "scene_zh": "镜头急摇扫过全场：王美凤瘫地失魂落魄，白裙苏清雪掩唇泪光震撼，苏老爷子霍然起身，全场宾客失声惊呼“龙王？！”",
-      "characters": ["crowd", "wangmeifeng", "suqingxue", "suzhennan"],
+      "characters": [
+        "crowd",
+        "wangmeifeng",
+        "suqingxue",
+        "suzhennan"
+      ],
       "frames": 33,
       "fps": 10,
       "steps": 8,
@@ -390,7 +459,10 @@
       "id": "seg_18",
       "title": "镜头特写林轩负手睥睨经典歪嘴一笑定格！",
       "scene_zh": "金色轮廓光披肩，镜头缓推至粗布衣林轩特写——负手而立睥睨全场，嘴角缓缓勾起那抹封神级经典歪嘴龙王一笑，史诗定格！",
-      "characters": ["linxuan", "yanqingcheng"],
+      "characters": [
+        "linxuan",
+        "yanqingcheng"
+      ],
       "frames": 41,
       "fps": 10,
       "steps": 8,
@@ -399,42 +471,412 @@
     }
   ],
   "dialogues": [
-    {"id": "line_01_01", "seg_idx": 1, "seg_id": "seg_01", "offset_sec": 0.2, "character_id": "shifu", "emotion": "hearty", "temperature": 0.72, "seed": 2011, "text": "三年之期已到！臭小子，拿着婚书滚下山去！"},
-    {"id": "line_01_02", "seg_idx": 1, "seg_id": "seg_01", "offset_sec": 1.9, "character_id": "linxuan", "emotion": "calm", "temperature": 0.65, "seed": 2012, "text": "老头子，别忘了替我看好山门。"},
-    {"id": "line_02_01", "seg_idx": 2, "seg_id": "seg_02", "offset_sec": 0.3, "character_id": "linxuan", "emotion": "composed", "temperature": 0.65, "seed": 2021, "text": "青云山林轩，奉师命持婚书前来拜会苏家。"},
-    {"id": "line_02_02", "seg_idx": 2, "seg_id": "seg_02", "offset_sec": 2.0, "character_id": "suqingxue", "emotion": "surprised", "temperature": 0.68, "seed": 2022, "text": "你就是爷爷当年定下婚约的林轩？"},
-    {"id": "line_03_01", "seg_idx": 3, "seg_id": "seg_03", "offset_sec": 0.2, "character_id": "wangmeifeng", "emotion": "scornful", "temperature": 0.78, "seed": 2031, "text": "哪来的乡巴佬！穿一身破粗布也敢攀附我苏家？"},
-    {"id": "line_03_02", "seg_idx": 3, "seg_id": "seg_03", "offset_sec": 2.3, "character_id": "wangmeifeng", "emotion": "arrogant", "temperature": 0.80, "seed": 2032, "text": "这破婚书撕了算了，赶紧给我滚出去！"},
-    {"id": "line_04_01", "seg_idx": 4, "seg_id": "seg_04", "offset_sec": 0.2, "character_id": "suzhennan", "emotion": "pained", "temperature": 0.62, "seed": 2041, "text": "呃，胸口好闷，喘不上气！"},
-    {"id": "line_04_02", "seg_idx": 4, "seg_id": "seg_04", "offset_sec": 1.6, "character_id": "suqingxue", "emotion": "panicked", "temperature": 0.72, "seed": 2042, "text": "爷爷！您怎么了！快叫医生啊！"},
-    {"id": "line_05_01", "seg_idx": 5, "seg_id": "seg_05", "offset_sec": 0.2, "character_id": "zhaomingcheng", "emotion": "smug", "temperature": 0.75, "seed": 2051, "text": "都让开！我是哈佛海归心脏专家赵明诚！"},
-    {"id": "line_05_02", "seg_idx": 5, "seg_id": "seg_05", "offset_sec": 2.1, "character_id": "zhaomingcheng", "emotion": "boastful", "temperature": 0.76, "seed": 2052, "text": "放心，我这支进口特效针打下去，老爷子一针就好！"},
-    {"id": "line_06_01", "seg_idx": 6, "seg_id": "seg_06", "offset_sec": 0.2, "character_id": "linxuan", "emotion": "stern", "temperature": 0.63, "seed": 2061, "text": "住手！老爷子是寒毒攻心，你这一针下去必死无疑！"},
-    {"id": "line_06_02", "seg_idx": 6, "seg_id": "seg_06", "offset_sec": 2.3, "character_id": "wangmeifeng", "emotion": "furious", "temperature": 0.82, "seed": 2062, "text": "闭上你的乌鸦嘴！你一个穷酸小子懂什么医术？"},
-    {"id": "line_07_01", "seg_idx": 7, "seg_id": "seg_07", "offset_sec": 0.2, "character_id": "zhaomingcheng", "emotion": "triumphant", "temperature": 0.75, "seed": 2071, "text": "看好吧，什么叫现代医学奇迹！"},
-    {"id": "line_07_02", "seg_idx": 7, "seg_id": "seg_07", "offset_sec": 1.8, "character_id": "suzhennan", "emotion": "dazed", "temperature": 0.60, "seed": 2072, "text": "呼，我竟然醒过来了？"},
-    {"id": "line_08_01", "seg_idx": 8, "seg_id": "seg_08", "offset_sec": 0.2, "character_id": "crowd", "emotion": "mocking", "temperature": 0.74, "seed": 2081, "text": "哈哈！老爷子醒了！赵神医果然名不虚传！"},
-    {"id": "line_08_02", "seg_idx": 8, "seg_id": "seg_08", "offset_sec": 2.1, "character_id": "zhaomingcheng", "emotion": "condescending", "temperature": 0.75, "seed": 2082, "text": "听见没？乡巴佬，还敢在这儿危言耸听？"},
-    {"id": "line_09_01", "seg_idx": 9, "seg_id": "seg_09", "offset_sec": 0.2, "character_id": "linxuan", "emotion": "cold_amused", "temperature": 0.64, "seed": 2091, "text": "那是回光返照。不信？我帮你们倒数。"},
-    {"id": "line_09_02", "seg_idx": 9, "seg_id": "seg_09", "offset_sec": 2.0, "character_id": "linxuan", "emotion": "ominous", "temperature": 0.60, "seed": 2092, "text": "三、二、一。"},
-    {"id": "line_10_01", "seg_idx": 10, "seg_id": "seg_10", "offset_sec": 0.1, "character_id": "suzhennan", "emotion": "agony", "temperature": 0.65, "seed": 2101, "text": "噗！不好，心脉剧痛！"},
-    {"id": "line_10_02", "seg_idx": 10, "seg_id": "seg_10", "offset_sec": 1.4, "character_id": "zhaomingcheng", "emotion": "terrified", "temperature": 0.80, "seed": 2102, "text": "不可能！这怎么可能！我治不了！"},
-    {"id": "line_10_03", "seg_idx": 10, "seg_id": "seg_10", "offset_sec": 2.9, "character_id": "suqingxue", "emotion": "desperate", "temperature": 0.72, "seed": 2103, "text": "爷爷没呼吸了！求求谁来救救爷爷！"},
-    {"id": "line_11_01", "seg_idx": 11, "seg_id": "seg_11", "offset_sec": 0.2, "character_id": "suqingxue", "emotion": "pleading", "temperature": 0.70, "seed": 2111, "text": "林轩！我求求你，刚才是我妈不对，快救救爷爷吧！"},
-    {"id": "line_11_02", "seg_idx": 11, "seg_id": "seg_11", "offset_sec": 2.3, "character_id": "crowd", "emotion": "begging", "temperature": 0.72, "seed": 2112, "text": "林神医！是我们有眼无珠，求您大人有大量出手相救！"},
-    {"id": "line_12_01", "seg_idx": 12, "seg_id": "seg_12", "offset_sec": 0.2, "character_id": "linxuan", "emotion": "commanding", "temperature": 0.62, "seed": 2121, "text": "看在清雪的面子上，太乙九针，起！"},
-    {"id": "line_12_02", "seg_idx": 12, "seg_id": "seg_12", "offset_sec": 2.2, "character_id": "suzhennan", "emotion": "relieved", "temperature": 0.62, "seed": 2122, "text": "咳，好暖的真气！林小友，多谢救命之恩！"},
-    {"id": "line_13_01", "seg_idx": 13, "seg_id": "seg_13", "offset_sec": 0.2, "character_id": "wangmeifeng", "emotion": "ungrateful", "temperature": 0.78, "seed": 2131, "text": "行了，你这赤脚医生不过瞎猫碰上死耗子！"},
-    {"id": "line_13_02", "seg_idx": 13, "seg_id": "seg_13", "offset_sec": 2.2, "character_id": "wangmeifeng", "emotion": "arrogant", "temperature": 0.80, "seed": 2132, "text": "这五百万支票赏你了，拿了钱立马退婚给我滚！"},
-    {"id": "line_14_01", "seg_idx": 14, "seg_id": "seg_14", "offset_sec": 0.2, "character_id": "yanqingcheng", "emotion": "furious_commanding", "temperature": 0.66, "seed": 2141, "text": "放肆！谁给你的狗胆，敢用五百万羞辱他？！"},
-    {"id": "line_14_02", "seg_idx": 14, "seg_id": "seg_14", "offset_sec": 2.0, "character_id": "wangmeifeng", "emotion": "screaming", "temperature": 0.84, "seed": 2142, "text": "哎哟！你敢打我？你知道我苏家是谁吗！"},
-    {"id": "line_15_01", "seg_idx": 15, "seg_id": "seg_15", "offset_sec": 0.2, "character_id": "crowd", "emotion": "disciplined_loud", "temperature": 0.66, "seed": 2151, "text": "燕家护卫队到！恭献十亿彩礼、赤金百条、千年血参！"},
-    {"id": "line_15_02", "seg_idx": 15, "seg_id": "seg_15", "offset_sec": 2.3, "character_id": "wangmeifeng", "emotion": "shocked_trembling", "temperature": 0.78, "seed": 2152, "text": "天哪！金条、千年血参，这是江城第一豪门燕家？！"},
-    {"id": "line_16_01", "seg_idx": 16, "seg_id": "seg_16", "offset_sec": 0.2, "character_id": "yanqingcheng", "emotion": "reverent_loud", "temperature": 0.64, "seed": 2161, "text": "三年之期已满！江城燕家燕倾城，携全体上下——"},
-    {"id": "line_16_02", "seg_idx": 16, "seg_id": "seg_16", "offset_sec": 2.4, "character_id": "yanqingcheng", "emotion": "solemn_commanding", "temperature": 0.62, "seed": 2162, "text": "恭请龙王归位！"},
-    {"id": "line_17_01", "seg_idx": 17, "seg_id": "seg_17", "offset_sec": 0.2, "character_id": "crowd", "emotion": "shocked_chorus", "temperature": 0.74, "seed": 2171, "text": "龙王？！他就是传说中的北境龙王？！"},
-    {"id": "line_17_02", "seg_idx": 17, "seg_id": "seg_17", "offset_sec": 1.9, "character_id": "suqingxue", "emotion": "awestruck", "temperature": 0.68, "seed": 2172, "text": "林轩，你竟然真的是龙王！"},
-    {"id": "line_18_01", "seg_idx": 18, "seg_id": "seg_18", "offset_sec": 0.3, "character_id": "linxuan", "emotion": "dominant_smirk", "temperature": 0.64, "seed": 2181, "text": "呵，三年蛰伏已过。这江城的天——"},
-    {"id": "line_18_02", "seg_idx": 18, "seg_id": "seg_18", "offset_sec": 2.4, "character_id": "linxuan", "emotion": "iconic_smirk", "temperature": 0.62, "seed": 2182, "text": "该变了。"}
+    {
+      "id": "line_01_01",
+      "seg_idx": 1,
+      "seg_id": "seg_01",
+      "offset_sec": 0.2,
+      "character_id": "shifu",
+      "emotion": "hearty",
+      "temperature": 0.38,
+      "seed": 2011,
+      "text": "三年之期已到！臭小子，拿着婚书滚下山去！"
+    },
+    {
+      "id": "line_01_02",
+      "seg_idx": 1,
+      "seg_id": "seg_01",
+      "offset_sec": 1.9,
+      "character_id": "linxuan",
+      "emotion": "calm",
+      "temperature": 0.32,
+      "seed": 2012,
+      "text": "老头子，别忘了替我看好山门。"
+    },
+    {
+      "id": "line_02_01",
+      "seg_idx": 2,
+      "seg_id": "seg_02",
+      "offset_sec": 0.3,
+      "character_id": "linxuan",
+      "emotion": "composed",
+      "temperature": 0.32,
+      "seed": 2021,
+      "text": "青云山林轩，奉师命持婚书前来拜会苏家。"
+    },
+    {
+      "id": "line_02_02",
+      "seg_idx": 2,
+      "seg_id": "seg_02",
+      "offset_sec": 2.0,
+      "character_id": "suqingxue",
+      "emotion": "surprised",
+      "temperature": 0.35,
+      "seed": 2022,
+      "text": "你就是爷爷当年定下婚约的林轩？"
+    },
+    {
+      "id": "line_03_01",
+      "seg_idx": 3,
+      "seg_id": "seg_03",
+      "offset_sec": 0.2,
+      "character_id": "wangmeifeng",
+      "emotion": "scornful",
+      "temperature": 0.42,
+      "seed": 2031,
+      "text": "哪来的乡巴佬！穿一身破粗布也敢攀附我苏家？"
+    },
+    {
+      "id": "line_03_02",
+      "seg_idx": 3,
+      "seg_id": "seg_03",
+      "offset_sec": 2.3,
+      "character_id": "wangmeifeng",
+      "emotion": "arrogant",
+      "temperature": 0.42,
+      "seed": 2032,
+      "text": "这破婚书撕了算了，赶紧给我滚出去！"
+    },
+    {
+      "id": "line_04_01",
+      "seg_idx": 4,
+      "seg_id": "seg_04",
+      "offset_sec": 0.2,
+      "character_id": "suzhennan",
+      "emotion": "pained",
+      "temperature": 0.32,
+      "seed": 2041,
+      "text": "呃，胸口好闷，喘不上气！"
+    },
+    {
+      "id": "line_04_02",
+      "seg_idx": 4,
+      "seg_id": "seg_04",
+      "offset_sec": 1.6,
+      "character_id": "suqingxue",
+      "emotion": "panicked",
+      "temperature": 0.35,
+      "seed": 2042,
+      "text": "爷爷！您怎么了！快叫医生啊！"
+    },
+    {
+      "id": "line_05_01",
+      "seg_idx": 5,
+      "seg_id": "seg_05",
+      "offset_sec": 0.2,
+      "character_id": "zhaomingcheng",
+      "emotion": "smug",
+      "temperature": 0.4,
+      "seed": 2051,
+      "text": "都让开！我是哈佛海归心脏专家赵明诚！"
+    },
+    {
+      "id": "line_05_02",
+      "seg_idx": 5,
+      "seg_id": "seg_05",
+      "offset_sec": 2.1,
+      "character_id": "zhaomingcheng",
+      "emotion": "boastful",
+      "temperature": 0.4,
+      "seed": 2052,
+      "text": "放心，我这支进口特效针打下去，老爷子一针就好！"
+    },
+    {
+      "id": "line_06_01",
+      "seg_idx": 6,
+      "seg_id": "seg_06",
+      "offset_sec": 0.2,
+      "character_id": "linxuan",
+      "emotion": "stern",
+      "temperature": 0.32,
+      "seed": 2061,
+      "text": "住手！老爷子是寒毒攻心，你这一针下去必死无疑！"
+    },
+    {
+      "id": "line_06_02",
+      "seg_idx": 6,
+      "seg_id": "seg_06",
+      "offset_sec": 2.3,
+      "character_id": "wangmeifeng",
+      "emotion": "furious",
+      "temperature": 0.42,
+      "seed": 2062,
+      "text": "闭上你的乌鸦嘴！你一个穷酸小子懂什么医术？"
+    },
+    {
+      "id": "line_07_01",
+      "seg_idx": 7,
+      "seg_id": "seg_07",
+      "offset_sec": 0.2,
+      "character_id": "zhaomingcheng",
+      "emotion": "triumphant",
+      "temperature": 0.4,
+      "seed": 2071,
+      "text": "看好吧，什么叫现代医学奇迹！"
+    },
+    {
+      "id": "line_07_02",
+      "seg_idx": 7,
+      "seg_id": "seg_07",
+      "offset_sec": 1.8,
+      "character_id": "suzhennan",
+      "emotion": "dazed",
+      "temperature": 0.32,
+      "seed": 2072,
+      "text": "呼，我竟然醒过来了？"
+    },
+    {
+      "id": "line_08_01",
+      "seg_idx": 8,
+      "seg_id": "seg_08",
+      "offset_sec": 0.2,
+      "character_id": "crowd",
+      "emotion": "mocking",
+      "temperature": 0.36,
+      "seed": 2081,
+      "text": "哈哈！老爷子醒了！赵神医果然名不虚传！"
+    },
+    {
+      "id": "line_08_02",
+      "seg_idx": 8,
+      "seg_id": "seg_08",
+      "offset_sec": 2.1,
+      "character_id": "zhaomingcheng",
+      "emotion": "condescending",
+      "temperature": 0.4,
+      "seed": 2082,
+      "text": "听见没？乡巴佬，还敢在这儿危言耸听？"
+    },
+    {
+      "id": "line_09_01",
+      "seg_idx": 9,
+      "seg_id": "seg_09",
+      "offset_sec": 0.2,
+      "character_id": "linxuan",
+      "emotion": "cold_amused",
+      "temperature": 0.32,
+      "seed": 2091,
+      "text": "那是回光返照。不信？我帮你们倒数。"
+    },
+    {
+      "id": "line_09_02",
+      "seg_idx": 9,
+      "seg_id": "seg_09",
+      "offset_sec": 2.0,
+      "character_id": "linxuan",
+      "emotion": "ominous",
+      "temperature": 0.32,
+      "seed": 2092,
+      "text": "三、二、一。"
+    },
+    {
+      "id": "line_10_01",
+      "seg_idx": 10,
+      "seg_id": "seg_10",
+      "offset_sec": 0.1,
+      "character_id": "suzhennan",
+      "emotion": "agony",
+      "temperature": 0.32,
+      "seed": 2101,
+      "text": "噗！不好，心脉剧痛！"
+    },
+    {
+      "id": "line_10_02",
+      "seg_idx": 10,
+      "seg_id": "seg_10",
+      "offset_sec": 1.4,
+      "character_id": "zhaomingcheng",
+      "emotion": "terrified",
+      "temperature": 0.4,
+      "seed": 2102,
+      "text": "不可能！这怎么可能！我治不了！"
+    },
+    {
+      "id": "line_10_03",
+      "seg_idx": 10,
+      "seg_id": "seg_10",
+      "offset_sec": 2.9,
+      "character_id": "suqingxue",
+      "emotion": "desperate",
+      "temperature": 0.35,
+      "seed": 2103,
+      "text": "爷爷没呼吸了！求求谁来救救爷爷！"
+    },
+    {
+      "id": "line_11_01",
+      "seg_idx": 11,
+      "seg_id": "seg_11",
+      "offset_sec": 0.2,
+      "character_id": "suqingxue",
+      "emotion": "pleading",
+      "temperature": 0.35,
+      "seed": 2111,
+      "text": "林轩！我求求你，刚才是我妈不对，快救救爷爷吧！"
+    },
+    {
+      "id": "line_11_02",
+      "seg_idx": 11,
+      "seg_id": "seg_11",
+      "offset_sec": 2.3,
+      "character_id": "crowd",
+      "emotion": "begging",
+      "temperature": 0.36,
+      "seed": 2112,
+      "text": "林神医！是我们有眼无珠，求您大人有大量出手相救！"
+    },
+    {
+      "id": "line_12_01",
+      "seg_idx": 12,
+      "seg_id": "seg_12",
+      "offset_sec": 0.2,
+      "character_id": "linxuan",
+      "emotion": "commanding",
+      "temperature": 0.32,
+      "seed": 2121,
+      "text": "看在清雪的面子上，太乙九针，起！"
+    },
+    {
+      "id": "line_12_02",
+      "seg_idx": 12,
+      "seg_id": "seg_12",
+      "offset_sec": 2.2,
+      "character_id": "suzhennan",
+      "emotion": "relieved",
+      "temperature": 0.32,
+      "seed": 2122,
+      "text": "咳，好暖的真气！林小友，多谢救命之恩！"
+    },
+    {
+      "id": "line_13_01",
+      "seg_idx": 13,
+      "seg_id": "seg_13",
+      "offset_sec": 0.2,
+      "character_id": "wangmeifeng",
+      "emotion": "ungrateful",
+      "temperature": 0.42,
+      "seed": 2131,
+      "text": "行了，你这赤脚医生不过瞎猫碰上死耗子！"
+    },
+    {
+      "id": "line_13_02",
+      "seg_idx": 13,
+      "seg_id": "seg_13",
+      "offset_sec": 2.2,
+      "character_id": "wangmeifeng",
+      "emotion": "arrogant",
+      "temperature": 0.42,
+      "seed": 2132,
+      "text": "这五百万支票赏你了，拿了钱立马退婚给我滚！"
+    },
+    {
+      "id": "line_14_01",
+      "seg_idx": 14,
+      "seg_id": "seg_14",
+      "offset_sec": 0.2,
+      "character_id": "yanqingcheng",
+      "emotion": "furious_commanding",
+      "temperature": 0.33,
+      "seed": 2141,
+      "text": "放肆！谁给你的狗胆，敢用五百万羞辱他？！"
+    },
+    {
+      "id": "line_14_02",
+      "seg_idx": 14,
+      "seg_id": "seg_14",
+      "offset_sec": 2.0,
+      "character_id": "wangmeifeng",
+      "emotion": "screaming",
+      "temperature": 0.42,
+      "seed": 2142,
+      "text": "哎哟！你敢打我？你知道我苏家是谁吗！"
+    },
+    {
+      "id": "line_15_01",
+      "seg_idx": 15,
+      "seg_id": "seg_15",
+      "offset_sec": 0.2,
+      "character_id": "crowd",
+      "emotion": "disciplined_loud",
+      "temperature": 0.36,
+      "seed": 2151,
+      "text": "燕家护卫队到！恭献十亿彩礼、赤金百条、千年血参！"
+    },
+    {
+      "id": "line_15_02",
+      "seg_idx": 15,
+      "seg_id": "seg_15",
+      "offset_sec": 2.3,
+      "character_id": "wangmeifeng",
+      "emotion": "shocked_trembling",
+      "temperature": 0.42,
+      "seed": 2152,
+      "text": "天哪！金条、千年血参，这是江城第一豪门燕家？！"
+    },
+    {
+      "id": "line_16_01",
+      "seg_idx": 16,
+      "seg_id": "seg_16",
+      "offset_sec": 0.2,
+      "character_id": "yanqingcheng",
+      "emotion": "reverent_loud",
+      "temperature": 0.33,
+      "seed": 2161,
+      "text": "三年之期已满！江城燕家燕倾城，携全体上下——"
+    },
+    {
+      "id": "line_16_02",
+      "seg_idx": 16,
+      "seg_id": "seg_16",
+      "offset_sec": 2.4,
+      "character_id": "yanqingcheng",
+      "emotion": "solemn_commanding",
+      "temperature": 0.33,
+      "seed": 2162,
+      "text": "恭请龙王归位！"
+    },
+    {
+      "id": "line_17_01",
+      "seg_idx": 17,
+      "seg_id": "seg_17",
+      "offset_sec": 0.2,
+      "character_id": "crowd",
+      "emotion": "shocked_chorus",
+      "temperature": 0.36,
+      "seed": 2171,
+      "text": "龙王？！他就是传说中的北境龙王？！"
+    },
+    {
+      "id": "line_17_02",
+      "seg_idx": 17,
+      "seg_id": "seg_17",
+      "offset_sec": 1.9,
+      "character_id": "suqingxue",
+      "emotion": "awestruck",
+      "temperature": 0.35,
+      "seed": 2172,
+      "text": "林轩，你竟然真的是龙王！"
+    },
+    {
+      "id": "line_18_01",
+      "seg_idx": 18,
+      "seg_id": "seg_18",
+      "offset_sec": 0.3,
+      "character_id": "linxuan",
+      "emotion": "dominant_smirk",
+      "temperature": 0.32,
+      "seed": 2181,
+      "text": "呵，三年蛰伏已过。这江城的天——"
+    },
+    {
+      "id": "line_18_02",
+      "seg_idx": 18,
+      "seg_id": "seg_18",
+      "offset_sec": 2.4,
+      "character_id": "linxuan",
+      "emotion": "iconic_smirk",
+      "temperature": 0.32,
+      "seed": 2182,
+      "text": "该变了。"
+    }
   ]
 }
