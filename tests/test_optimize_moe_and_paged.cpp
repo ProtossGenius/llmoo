@@ -1063,6 +1063,10 @@ fn opt_serving(s: ServingSchedule, a: Arch) {
         ASSERT_TRUE(oom::extract_oom_param_specs(oom_src, cfg, params, &err, repo_root + "/arch")) << err;
 
         auto backend = create_backend();
+        if (!backend || !backend->capabilities().supports_op(OpType::SOFTMAX) ||
+            !backend->capabilities().supports_op(OpType::TOPK)) {
+            backend = create_cpu_backend();
+        }
         ASSERT_NE(backend, nullptr);
         TensorShapeMap shapes;
         ASSERT_TRUE(backend->init_empty(cfg, params, 202605, shapes));

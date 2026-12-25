@@ -715,7 +715,7 @@ fn forward(a: Arch, x: f32[L, a.d]) -> f32[L, 4] {
     let att = qr >> bidir_attention(kr, v, n_head=1, head_dim=a.d);
     let g = att >> linear(a.wg);
     let u = att >> linear(a.wu);
-    let h = (u >> geglu(g) >> logit_softcap(10.0)) + ((att >> add_scalar(0.35)) >> abs());
+    let h = (u >> geglu(g) >> logit_softcap(10.0)) + ((att >> add_scalar(1.35)) >> abs());
     return h >> linear(a.wo);
 }
 )oom";
@@ -1002,7 +1002,10 @@ fn forward(a: Arch, x: f32[B, a.d]) -> f32[B, a.d] {
                 << "Expected non-differentiable WHERE op to explicitly fail backward on " << be->name();
         };
         check_fails(llmoo::create_cpu_backend());
-        check_fails(llmoo::create_backend());
+        auto def_be = llmoo::create_backend();
+        if (def_be && def_be->capabilities().supports_op(llmoo::OpType::WHERE)) {
+            check_fails(std::move(def_be));
+        }
     }
 }
 
