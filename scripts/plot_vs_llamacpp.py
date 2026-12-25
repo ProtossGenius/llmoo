@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -107,33 +108,208 @@ def backend_pair_label(backend: str) -> str:
     return backend
 
 
-def group_sort_key(key: Tuple[str, str, str]) -> Tuple[int, int, str, str]:
+def _platform_sort_rank(platform: str, backend: str = "") -> int:
+    """
+    Hardware tier ordering:
+      GPU / Accelerators:
+        0: Mac M5 Max (MLX)
+        1: Colab H100
+        2: Colab G4 (RTX PRO 6000 Blackwell)
+        3: Colab A100
+        4: Colab L4
+        5: Colab T4
+        6: tswork CUDA (GTX 1060)
+        7: Colab TPU v6e
+        8: Colab TPU v5e
+        9: Other TPU
+       10: Other GPU / accelerator
+      CPU:
+        0: Mac CPU
+        1: tswork CPU
+        2: Colab CPU
+        3: Other CPU
+    For combined multi-platform titles (e.g. "Colab T4 & tswork"), returns the
+    highest-tier (minimum rank) member platform.
+    """
+    if " & " in platform:
+        return min(_platform_sort_rank(part.strip(), backend) for part in platform.split(" & "))
+
+    p = platform.lower()
+    b = backend.upper()
+
+    if b == "CPU":
+        if "mac" in p or "apple" in p:
+            return 0
+        if "tswork" in p or "i5-" in p or "intel" in p:
+            return 1
+        if "colab" in p:
+            return 2
+        return 3
+
+    if "mac" in p or "apple" in p or b == "MLX":
+        return 0
+    if "h100" in p:
+        return 1
+    if re.search(r"\bg4\b", p) or "rtx pro 6000" in p or "rtxpro6000" in p:
+        return 2
+    if "a100" in p:
+        return 3
+    if re.search(r"\bl4\b", p):
+        return 4
+    if re.search(r"\bt4\b", p):
+        return 5
+    if "tswork" in p or "1060" in p:
+        return 6
+    if "v6e" in p or "trillium" in p:
+        return 7
+    if "v5e" in p:
+        return 8
+    if "tpu" in p or b == "TPU":
+        return 9
+    return 10
+
+
+def group_sort_key(key: Tuple[str, str, str]) -> Tuple[int, int, int, str, str]:
     platform, backend, tier = key
     b = backend.upper()
     is_cpu = 1 if b == "CPU" else 0
-    is_large = 1 if tier == "large" else 0
-    p_low = platform.lower()
-    if "mac" in p_low:
-        p_rank = 0
-    elif "t4" in p_low or "colab" in p_low:
-        p_rank = 1
-    elif "tswork" in p_low or "1060" in p_low:
-        p_rank = 2
-    else:
-        p_rank = 3
-    if is_large:
-        # Place Large Models panel right after small GPU panels, before CPU panels
-        return (0, 1, p_low, b)
-    return (is_cpu, 0, f"{p_rank}_{p_low}", b)
+    is_large = 1 if tier.startswith("large") else 0
+    p_rank = _platform_sort_rank(platform, backend)
+    return (is_cpu, is_large, p_rank, platform.lower(), tier)
+
+
+def _record_prefill_pairs(rec: Dict[str, Any]) -> int:
+    n = 0
+    for key in ("prefill_128", "prefill_512"):
+        cell = rec.get(key)
+        if isinstance(cell, dict) and cell.get("llmoo") is not None and cell.get("llamacpp") is not None:
+            if float(cell["llmoo"]) > 0 and float(cell["llamacpp"]) > 0:
+                n += 1
+    return n
+
+
+def _record_scale_metrics(
+    rec: Dict[str, Any],
+) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
+    """
+    Return (prefill_llmoo_peak, prefill_typical, prefill_peak, decode_peak).
+    prefill_typical is the maximum over prompt lengths of sqrt(llmoo * llamacpp).
+    """
+    pp_llmoo: List[float] = []
+    pp_typ: List[float] = []
+    pp_peak: List[float] = []
+    for key in ("prefill_128", "prefill_512"):
+        cell = rec.get(key)
+        if isinstance(cell, dict) and cell.get("llmoo") is not None and cell.get("llamacpp") is not None:
+            v_l = float(cell["llmoo"])
+            v_c = float(cell["llamacpp"])
+            if v_l > 0 and v_c > 0:
+                pp_llmoo.append(v_l)
+                pp_typ.append(math.sqrt(v_l * v_c))
+                pp_peak.append(max(v_l, v_c))
+
+    dec_peak: Optional[float] = None
+    dcell = rec.get("decode_64")
+    if isinstance(dcell, dict) and dcell.get("llmoo") is not None and dcell.get("llamacpp") is not None:
+        v_l = float(dcell["llmoo"])
+        v_c = float(dcell["llamacpp"])
+        if v_l > 0 and v_c > 0:
+            dec_peak = max(v_l, v_c)
+
+    return (
+        max(pp_llmoo) if pp_llmoo else None,
+        max(pp_typ) if pp_typ else None,
+        max(pp_peak) if pp_peak else None,
+        dec_peak,
+    )
+
+
+def _ratio_spread(vals: List[float]) -> float:
+    pos = [v for v in vals if v > 0]
+    if len(pos) < 2:
+        return 1.0
+    return max(pos) / min(pos)
+
+
+def _large_records_compatible(
+    recs: List[Dict[str, Any]],
+    max_records: int = 3,
+    max_prefill_pairs: int = 4,
+    max_typical_ratio: float = 3.0,
+    max_peak_ratio: float = 4.0,
+    max_decode_ratio: float = 3.0,
+) -> bool:
+    if len(recs) > max_records:
+        return False
+    if sum(_record_prefill_pairs(r) for r in recs) > max_prefill_pairs:
+        return False
+    metrics = [_record_scale_metrics(r) for r in recs]
+    llmoo_vals = [m[0] for m in metrics if m[0] is not None]
+    typ_vals = [m[1] for m in metrics if m[1] is not None]
+    peak_vals = [m[2] for m in metrics if m[2] is not None]
+    dec_vals = [m[3] for m in metrics if m[3] is not None]
+    if _ratio_spread(llmoo_vals) > max_typical_ratio:
+        return False
+    if _ratio_spread(typ_vals) > max_typical_ratio:
+        return False
+    if _ratio_spread(peak_vals) > max_peak_ratio:
+        return False
+    if _ratio_spread(dec_vals) > max_decode_ratio:
+        return False
+    return True
+
+
+def _split_single_platform_large(recs: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+    """
+    Keep a single platform's large models together (e.g. A100 14B + 32B) as long
+    as they fit cleanly within <=4 prefill bar-pairs and reasonable y-scale; split
+    larger fleets (e.g. 14B + 32B + 72B = 6 prefill pairs) into crisp size chunks.
+    """
+    ordered = sorted(recs, key=lambda r: (float(r.get("model_size_gb") or 0.0), str(r.get("model", ""))))
+    chunks: List[List[Dict[str, Any]]] = []
+    cur: List[Dict[str, Any]] = []
+    for rec in ordered:
+        if not cur:
+            cur = [rec]
+            continue
+        cand = cur + [rec]
+        cand_pairs = sum(_record_prefill_pairs(r) for r in cand)
+        metrics = [_record_scale_metrics(r) for r in cand]
+        pp_peaks = [m[2] for m in metrics if m[2] is not None]
+        dec_peaks = [m[3] for m in metrics if m[3] is not None]
+        if (
+            len(cand) <= 3
+            and cand_pairs <= 4
+            and _ratio_spread(pp_peaks) <= 4.0
+            and _ratio_spread(dec_peaks) <= 4.0
+        ):
+            cur = cand
+        else:
+            chunks.append(cur)
+            cur = [rec]
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _size_range_label(recs: List[Dict[str, Any]]) -> str:
+    sizes = [float(r.get("model_size_gb") or 0.0) for r in recs if float(r.get("model_size_gb") or 0.0) > 0]
+    if not sizes:
+        return "≥3 GB"
+    lo, hi = min(sizes), max(sizes)
+    if abs(hi - lo) < 0.25:
+        return f"{lo:.0f} GB" if lo >= 10.0 else f"{lo:.1f} GB"
+    lo_s = f"{lo:.0f}" if lo >= 10.0 else f"{lo:.1f}"
+    hi_s = f"{hi:.0f}" if hi >= 10.0 else f"{hi:.1f}"
+    return f"{lo_s}–{hi_s} GB"
 
 
 def partition_panels(records: List[Dict[str, Any]]) -> List[Tuple[str, str, List[Dict[str, Any]]]]:
     """
     Group records into readable linear-scale panels so bar heights reflect true
-    proportional speedups without squashing 300 tok/s CPU or 14B models next to
-    60,000 tok/s Apple M5 Max 0.5B runs.
+    proportional speedups without squashing 300 tok/s CPU or 600 tok/s T4 14B
+    models next to 5,000+ tok/s A100/H100 14B/32B or 60,000 tok/s M5 Max 0.5B runs.
     """
-    # Detect whether any (platform, backend) mixes small (<3 GB) and large (>=3 GB) models
     has_small_and_large: Dict[Tuple[str, str], bool] = {}
     by_pb: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
     for rec in records:
@@ -144,37 +320,128 @@ def partition_panels(records: List[Dict[str, Any]]) -> List[Tuple[str, str, List
         sizes = [float(r.get("model_size_gb") or 0.0) for r in recs]
         has_small_and_large[pb] = (any(s < 3.0 for s in sizes) and any(s >= 3.0 for s in sizes))
 
-    buckets: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+    std_buckets: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    large_by_backend: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+
     for rec in records:
         platform = str(rec.get("platform", "Unknown"))
         backend = str(rec.get("backend", "Unknown"))
         size_gb = float(rec.get("model_size_gb") or 0.0)
         pb = (platform, backend)
         if size_gb >= 3.0 and (has_small_and_large.get(pb, False) or len(by_pb) > 2):
-            # Group large GPU models together so 14B / E2B scale cleanly
-            b_key = ("Large Models (≥3 GB)", backend, "large")
+            large_by_backend.setdefault(backend, {}).setdefault(platform, []).append(rec)
         else:
-            b_key = (platform, backend, "std")
-        buckets.setdefault(b_key, []).append(rec)
+            std_buckets.setdefault(pb, []).append(rec)
 
-    panels: List[Tuple[str, str, List[Dict[str, Any]]]] = []
-    for key in sorted(buckets.keys(), key=group_sort_key):
-        platform, backend, tier = key
-        recs = buckets[key]
-        recs.sort(key=lambda r: (str(r.get("platform", "")), float(r.get("model_size_gb") or 0.0), str(r.get("model", ""))))
-        if tier == "large":
-            title = f"Large Models (≥3 GB) · {backend_pair_label(backend)}"
-            devs = sorted({f"{r.get('platform', '')}: {r.get('device', '')}" for r in recs if r.get("device")})
-            subtitle = " | ".join(devs)
-        else:
-            title = f"{platform} · {backend_pair_label(backend)}"
-            devs = sorted({str(r.get("device", "")) for r in recs if r.get("device")})
-            subtitle = " / ".join(devs)
-        panels.append((title, subtitle, recs))
-    return panels
+    # Track whether any platform has large models on multiple backends (for title disambiguation)
+    large_backends_per_platform: Dict[str, set] = {}
+    for backend, plat_map in large_by_backend.items():
+        for platform in plat_map:
+            large_backends_per_platform.setdefault(platform, set()).add(backend)
+
+    # Build normalized bucket specs: (sort_key, title, subtitle, recs)
+    panel_specs: List[Tuple[Tuple[str, str, str], str, str, List[Dict[str, Any]]]] = []
+
+    for (platform, backend), recs in std_buckets.items():
+        ordered = sorted(
+            recs,
+            key=lambda r: (float(r.get("model_size_gb") or 0.0), str(r.get("model", ""))),
+        )
+        title = f"{platform} · {backend_pair_label(backend)}"
+        devs = sorted({str(r.get("device", "")) for r in ordered if r.get("device")})
+        subtitle = " / ".join(devs)
+        panel_specs.append(((platform, backend, "std"), title, subtitle, ordered))
+
+    for backend, plat_map in large_by_backend.items():
+        sorted_plats = sorted(
+            plat_map.keys(),
+            key=lambda p: (_platform_sort_rank(p, backend), p.lower()),
+        )
+
+        # Partition platforms in hardware tier order:
+        # - Any platform with >=2 large models (or >2 prefill bar-pairs) gets its own panel(s).
+        # - Adjacent single-model platforms merge ONLY when their combined records <=3,
+        #   combined prefill bar-pairs <=4, and prefill/decode speeds stay on compatible scales.
+        grouped_runs: List[Tuple[List[str], List[Dict[str, Any]]]] = []
+        pending_plats: List[str] = []
+        pending_recs: List[Dict[str, Any]] = []
+
+        def flush_pending() -> None:
+            nonlocal pending_plats, pending_recs
+            if pending_plats:
+                grouped_runs.append((pending_plats, pending_recs))
+                pending_plats = []
+                pending_recs = []
+
+        for plat in sorted_plats:
+            precs = plat_map[plat]
+            is_standalone = (len(precs) >= 2) or (sum(_record_prefill_pairs(r) for r in precs) > 2)
+            if is_standalone:
+                flush_pending()
+                grouped_runs.append(([plat], precs))
+                continue
+
+            if not pending_plats:
+                pending_plats = [plat]
+                pending_recs = list(precs)
+            elif _large_records_compatible(pending_recs + precs):
+                pending_plats.append(plat)
+                pending_recs.extend(precs)
+            else:
+                flush_pending()
+                pending_plats = [plat]
+                pending_recs = list(precs)
+
+        flush_pending()
+
+        for plats, grecs in grouped_runs:
+            needs_backend_tag = any(len(large_backends_per_platform.get(p, set())) > 1 for p in plats)
+            b_suffix = f" · {backend_pair_label(backend)}" if needs_backend_tag else ""
+
+            if len(plats) == 1:
+                plat = plats[0]
+                chunks = _split_single_platform_large(grecs)
+                for c_idx, chunk in enumerate(chunks):
+                    size_tag = "≥3 GB" if len(chunks) == 1 else _size_range_label(chunk)
+                    title = f"{plat} · Large Models ({size_tag}){b_suffix}"
+                    devs = sorted({str(r.get("device", "")) for r in chunk if r.get("device")})
+                    subtitle = " / ".join(devs)
+                    tier_tag = "large" if len(chunks) == 1 else f"large_{c_idx}"
+                    panel_specs.append(((plat, backend, tier_tag), title, subtitle, chunk))
+            else:
+                ordered = sorted(
+                    grecs,
+                    key=lambda r: (
+                        _platform_sort_rank(str(r.get("platform", "")), backend),
+                        float(r.get("model_size_gb") or 0.0),
+                        str(r.get("model", "")),
+                    ),
+                )
+                plat_label = " & ".join(plats)
+                if len(plats) == 2:
+                    title = f"{plat_label} · Large Models (≥3 GB){b_suffix}"
+                else:
+                    title = f"Large Models (≥3 GB) · {backend_pair_label(backend)}"
+                # Preserve hardware tier order in subtitle
+                seen_devs: List[str] = []
+                for r in ordered:
+                    if r.get("device"):
+                        entry = f"{r.get('platform', '')}: {r.get('device', '')}"
+                        if entry not in seen_devs:
+                            seen_devs.append(entry)
+                subtitle = " | ".join(seen_devs)
+                panel_specs.append(((plat_label, backend, "large"), title, subtitle, ordered))
+
+    panel_specs.sort(key=lambda spec: group_sort_key(spec[0]))
+    return [(title, subtitle, recs) for _, title, subtitle, recs in panel_specs]
 
 
-def build_subtitle(records: List[Dict[str, Any]], ratios: List[float], phase_label: str) -> str:
+def build_subtitle(
+    records: List[Dict[str, Any]],
+    ratios: List[float],
+    phase_label: str,
+    max_line_chars: int = 155,
+) -> str:
     llmoo_commits = sorted({str(r.get("llmoo_commit", "")) for r in records if r.get("llmoo_commit")})
     llama_commits = sorted({str(r.get("llamacpp_commit", "")) for r in records if r.get("llamacpp_commit")})
     llama_dates = sorted({str(r.get("llamacpp_date", "")) for r in records if r.get("llamacpp_date")})
@@ -183,20 +450,51 @@ def build_subtitle(records: List[Dict[str, Any]], ratios: List[float], phase_lab
     if llmoo_commits:
         parts.append(f"llmoo @ {', '.join(llmoo_commits)}")
     if llama_commits:
-        date_str = f" ({llama_dates[0]})" if llama_dates else ""
+        if len(llama_dates) == 1:
+            date_str = f" ({llama_dates[0]})"
+        elif len(llama_dates) > 1:
+            date_str = f" ({llama_dates[0]}–{llama_dates[-1]})"
+        else:
+            date_str = ""
         parts.append(f"llama.cpp @ {', '.join(llama_commits)}{date_str} [best of -fa 1/-fa 0]")
     if ratios:
         geomean = math.exp(sum(math.log(x) for x in ratios) / len(ratios))
         wins = sum(1 for x in ratios if x >= 1.0)
         parts.append(f"{phase_label} Geomean: {geomean:.2f}× ({wins}/{len(ratios)} ≥1.0×)")
-    return "   |   ".join(parts)
+
+    sep = "   |   "
+    single_line = sep.join(parts)
+    if len(single_line) <= max_line_chars or len(parts) < 2:
+        return single_line
+
+    # Wrap cleanly at separator boundaries into balanced lines
+    lines: List[str] = []
+    cur = parts[0]
+    for part in parts[1:]:
+        cand = f"{cur}{sep}{part}"
+        if len(cand) <= max_line_chars:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = part
+    lines.append(cur)
+    return "\n".join(lines)
 
 
-def make_grid(plt, n_panels: int, base_w: float, base_h: float):
+def make_grid(
+    plt,
+    n_panels: int,
+    base_w: float,
+    base_h: float,
+    top_margin_in: float = 1.05,
+    bottom_margin_in: float = 0.65,
+):
     if n_panels <= 1:
         nrows, ncols = 1, 1
     elif n_panels == 2:
         nrows, ncols = 1, 2
+    elif n_panels == 3:
+        nrows, ncols = 1, 3
     elif n_panels <= 4:
         nrows, ncols = 2, 2
     elif n_panels <= 6:
@@ -207,7 +505,7 @@ def make_grid(plt, n_panels: int, base_w: float, base_h: float):
     fig, axes = plt.subplots(
         nrows,
         ncols,
-        figsize=(base_w * ncols, base_h * nrows + 1.25),
+        figsize=(base_w * ncols, base_h * nrows + top_margin_in + bottom_margin_in),
         squeeze=False,
     )
     return fig, axes, nrows, ncols
@@ -256,8 +554,30 @@ def plot_prefill(
             all_ratios.append(v_l / v_c)
 
     n_panels = len(valid_panels)
-    fig, axes, nrows, ncols = make_grid(plt, n_panels, base_w=6.2, base_h=4.3)
+    ncols_est = 1 if n_panels <= 1 else (2 if n_panels in (2, 4) else 3)
+    base_w, base_h = 6.3, 4.3
+    subtitle_str = build_subtitle(
+        records,
+        all_ratios,
+        "Prefill",
+        max_line_chars=max(65, int(base_w * ncols_est * 8.4)),
+    )
+    n_sub_lines = subtitle_str.count("\n") + 1
+    leg_cols = 1 if ncols_est == 1 else (2 if ncols_est == 2 else 3)
+    n_leg_rows = math.ceil(3 / leg_cols)
+    top_margin_in = 0.88 + 0.22 * (n_sub_lines - 1)
+    bottom_margin_in = 0.42 + 0.24 * n_leg_rows
+
+    fig, axes, nrows, ncols = make_grid(
+        plt,
+        n_panels,
+        base_w=base_w,
+        base_h=base_h,
+        top_margin_in=top_margin_in,
+        bottom_margin_in=bottom_margin_in,
+    )
     fig.patch.set_facecolor("#FFFFFF")
+    _, fig_h = fig.get_size_inches()
 
     color_llmoo = "#2563EB"
     edge_llmoo = "#1E40AF"
@@ -268,13 +588,14 @@ def plot_prefill(
         ax = axes[idx // ncols][idx % ncols]
         style_axes(ax)
 
-        x = np.arange(len(items), dtype=float)
-        width = 0.36
+        n_items = len(items)
+        x = np.arange(n_items, dtype=float)
+        width = 0.37 if n_items <= 4 else 0.35
         llmoo_vals = [it[2] for it in items]
         llama_vals = [it[3] for it in items]
         max_v = max(max(llmoo_vals), max(llama_vals))
 
-        bars_l = ax.bar(
+        ax.bar(
             x - width / 2,
             llmoo_vals,
             width=width,
@@ -284,7 +605,7 @@ def plot_prefill(
             zorder=3,
             label="llmoo",
         )
-        bars_c = ax.bar(
+        ax.bar(
             x + width / 2,
             llama_vals,
             width=width,
@@ -296,7 +617,7 @@ def plot_prefill(
         )
 
         # Subtle dividers between different models in the same panel
-        for i in range(1, len(items)):
+        for i in range(1, n_items):
             prev_id = (items[i - 1][0].get("platform"), items[i - 1][0].get("model"))
             cur_id = (items[i][0].get("platform"), items[i][0].get("model"))
             if prev_id != cur_id:
@@ -305,25 +626,36 @@ def plot_prefill(
         # Bar value labels & ratio badges
         y_pad_val = max_v * 0.018
         y_pad_badge = max_v * 0.135
+        base_val_fs = 7.7 if n_items <= 4 else 6.7
+        badge_fs = 8.2 if n_items <= 4 else 7.4
+
         for i, (rec, plen, v_l, v_c) in enumerate(items):
+            s_l = fmt_tps(v_l)
+            s_c = fmt_tps(v_c)
+            # Prevent wide 6-7 char labels (e.g. "52,400" vs "48,900") from touching when bars are similar height
+            close_heights = abs(v_l - v_c) < max_v * 0.10
+            wide_pair = (len(s_l) + len(s_c)) >= 11
+            nudge = 0.032 if (close_heights and wide_pair and n_items >= 4) else 0.0
+            val_fs = (base_val_fs - 0.5) if (wide_pair and n_items >= 4) else base_val_fs
+
             ax.text(
-                x[i] - width / 2,
+                x[i] - width / 2 - nudge,
                 v_l + y_pad_val,
-                fmt_tps(v_l),
+                s_l,
                 ha="center",
                 va="bottom",
-                fontsize=7.8,
+                fontsize=val_fs,
                 fontweight="bold",
                 color="#1E3A8A",
                 zorder=5,
             )
             ax.text(
-                x[i] + width / 2,
+                x[i] + width / 2 + nudge,
                 v_c + y_pad_val,
-                fmt_tps(v_c),
+                s_c,
                 ha="center",
                 va="bottom",
-                fontsize=7.8,
+                fontsize=val_fs,
                 fontweight="bold",
                 color="#9A3412",
                 zorder=5,
@@ -336,7 +668,7 @@ def plot_prefill(
                 r_label,
                 ha="center",
                 va="bottom",
-                fontsize=8.2,
+                fontsize=badge_fs,
                 fontweight="bold",
                 color=r_tc,
                 bbox=dict(
@@ -349,24 +681,41 @@ def plot_prefill(
             )
 
         # X-axis tick labels
-        is_large_panel = title.startswith("Large Models")
+        is_multi_platform = len({str(it[0].get("platform", "")) for it in items}) > 1
         xlabels = []
         for rec, plen, _, _ in items:
             m_name = str(rec.get("model", "")).replace("-Instruct", "").replace("-it", "")
-            if is_large_panel:
+            if is_multi_platform:
                 plat = str(rec.get("platform", ""))
                 xlabels.append(f"{m_name}\n{plat} · {plen}")
             else:
                 xlabels.append(f"{m_name}\n{plen}")
 
+        max_xline = max((max(len(line) for line in lbl.split("\n")) for lbl in xlabels), default=0)
+        if n_items > 4:
+            xtick_fs = 6.8
+        elif n_items == 4 and max_xline >= 18:
+            xtick_fs = 7.4
+        else:
+            xtick_fs = 8.0
+
         ax.set_xticks(x)
-        ax.set_xticklabels(xlabels, fontsize=8.0)
+        ax.set_xticklabels(xlabels, fontsize=xtick_fs)
+        if n_items == 1:
+            ax.set_xlim(-0.85, 0.85)
+        elif n_items == 2:
+            ax.set_xlim(-0.62, 1.62)
+        else:
+            ax.set_xlim(-0.55, n_items - 0.45)
+
         ax.set_ylabel("Prefill Throughput (tok/s)", fontsize=9.0, fontweight="bold", color="#1E293B")
         ax.set_ylim(0, max_v * 1.36)
         ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:,.0f}"))
 
-        ax.set_title(title, fontsize=11.0, fontweight="bold", color="#0F172A", pad=16)
+        title_fs = 10.2 if len(title) > 38 else 11.0
+        ax.set_title(title, fontsize=title_fs, fontweight="bold", color="#0F172A", pad=16)
         if subtitle:
+            sub_fs = 7.0 if len(subtitle) > 72 else 7.8
             ax.text(
                 0.5,
                 1.015,
@@ -374,7 +723,7 @@ def plot_prefill(
                 transform=ax.transAxes,
                 ha="center",
                 va="bottom",
-                fontsize=7.8,
+                fontsize=sub_fs,
                 color="#475569",
             )
 
@@ -382,19 +731,20 @@ def plot_prefill(
     for idx in range(n_panels, nrows * ncols):
         axes[idx // ncols][idx % ncols].axis("off")
 
-    # Shared figure title, subtitle, and legend
+    # Shared figure title, subtitle, and legend (inches-based so spacing stays crisp across 1..6+ rows)
     main_title = "Prefill Throughput: llmoo vs Latest Optimal llama.cpp (L=128 & L=512)"
     if title_suffix:
         main_title += f" — {title_suffix}"
-    fig.suptitle(main_title, fontsize=14.0, fontweight="bold", color="#0F172A", y=0.985)
+    fig.suptitle(main_title, fontsize=14.0, fontweight="bold", color="#0F172A", y=1.0 - 0.16 / fig_h)
     fig.text(
         0.5,
-        0.942 if nrows > 1 else 0.915,
-        build_subtitle(records, all_ratios, "Prefill"),
+        1.0 - 0.50 / fig_h,
+        subtitle_str,
         ha="center",
         va="top",
         fontsize=9.2,
         color="#334155",
+        linespacing=1.35,
     )
 
     legend_handles = [
@@ -405,16 +755,17 @@ def plot_prefill(
     fig.legend(
         handles=legend_handles,
         loc="lower center",
-        ncol=3,
+        ncol=leg_cols,
         frameon=True,
         facecolor="#F8FAFC",
         edgecolor="#CBD5E1",
         fontsize=9.0,
-        bbox_to_anchor=(0.5, 0.012),
+        bbox_to_anchor=(0.5, 0.12 / fig_h),
     )
 
-    top_rect = 0.895 if nrows > 1 else 0.835
-    fig.tight_layout(rect=(0.0, 0.065, 1.0, top_rect), h_pad=2.4, w_pad=1.8)
+    top_rect = 1.0 - top_margin_in / fig_h
+    bottom_rect = bottom_margin_in / fig_h
+    fig.tight_layout(rect=(0.0, bottom_rect, 1.0, top_rect), h_pad=2.4, w_pad=1.8)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=dpi, facecolor="#FFFFFF")
     plt.close(fig)
@@ -455,8 +806,31 @@ def plot_decode(
                 has_any_theo = True
 
     n_panels = len(valid_panels)
-    fig, axes, nrows, ncols = make_grid(plt, n_panels, base_w=5.8, base_h=4.3)
+    ncols_est = 1 if n_panels <= 1 else (2 if n_panels in (2, 4) else 3)
+    base_w, base_h = 5.9, 4.3
+    subtitle_str = build_subtitle(
+        records,
+        all_ratios,
+        "Decode",
+        max_line_chars=max(65, int(base_w * ncols_est * 8.4)),
+    )
+    n_sub_lines = subtitle_str.count("\n") + 1
+    n_legend_items = 4 if has_any_theo else 3
+    leg_cols = 1 if ncols_est == 1 else (2 if (ncols_est <= 2 and n_legend_items >= 4) else n_legend_items)
+    n_leg_rows = math.ceil(n_legend_items / leg_cols)
+    top_margin_in = 0.88 + 0.22 * (n_sub_lines - 1)
+    bottom_margin_in = 0.42 + 0.24 * n_leg_rows
+
+    fig, axes, nrows, ncols = make_grid(
+        plt,
+        n_panels,
+        base_w=base_w,
+        base_h=base_h,
+        top_margin_in=top_margin_in,
+        bottom_margin_in=bottom_margin_in,
+    )
     fig.patch.set_facecolor("#FFFFFF")
+    _, fig_h = fig.get_size_inches()
 
     color_llmoo = "#2563EB"
     edge_llmoo = "#1E40AF"
@@ -468,8 +842,9 @@ def plot_decode(
         ax = axes[idx // ncols][idx % ncols]
         style_axes(ax)
 
-        x = np.arange(len(items), dtype=float)
-        width = 0.34
+        n_items = len(items)
+        x = np.arange(n_items, dtype=float)
+        width = 0.32 if n_items == 1 else 0.34
         llmoo_vals = [it[1] for it in items]
         llama_vals = [it[2] for it in items]
         theo_vals = [it[3] for it in items]
@@ -501,16 +876,17 @@ def plot_decode(
         )
 
         y_pad_val = max_y_ref * 0.018
-        y_pad_badge = max_y_ref * 0.115
         top_needed = max_y_ref
+        val_fs = 8.2 if n_items <= 2 else (7.8 if n_items == 3 else 7.2)
+        badge_fs = 8.5 if n_items <= 2 else (8.0 if n_items == 3 else 7.5)
+        wall_fs = 7.5 if n_items <= 3 else 6.8
 
         for i, (rec, v_l, v_c, v_t) in enumerate(items):
             wall_drawn = (v_t is not None and v_t <= max_bar * 2.4)
-            bar_max_i = max(v_l, v_c)
 
             def draw_bar_label(bx: float, bv: float, above_color: str) -> bool:
                 """Draw bar value above bar, or inside top in white if wall line collides. Returns True if drawn above."""
-                near_wall = wall_drawn and (v_t is not None) and (bv - 0.04 * max_y_ref <= v_t <= bv + 0.095 * max_y_ref)
+                near_wall = wall_drawn and (v_t is not None) and (bv - 0.04 * max_y_ref <= v_t <= bv + 0.115 * max_y_ref)
                 if near_wall and bv >= 0.18 * max_y_ref:
                     ax.text(
                         bx,
@@ -518,22 +894,26 @@ def plot_decode(
                         fmt_tps(bv),
                         ha="center",
                         va="top",
-                        fontsize=8.2,
+                        fontsize=val_fs,
                         fontweight="bold",
                         color="#FFFFFF",
                         zorder=6,
                     )
                     return False
+                kw: Dict[str, Any] = {}
+                if near_wall:
+                    kw["bbox"] = dict(boxstyle="round,pad=0.08", facecolor="#FFFFFF", edgecolor="none", alpha=0.85)
                 ax.text(
                     bx,
                     bv + y_pad_val,
                     fmt_tps(bv),
                     ha="center",
                     va="bottom",
-                    fontsize=8.2,
+                    fontsize=val_fs,
                     fontweight="bold",
                     color=above_color,
                     zorder=5,
+                    **kw,
                 )
                 return True
 
@@ -570,7 +950,7 @@ def plot_decode(
                 wall_txt = f"Wall: {fmt_tps(v_t)} ({pct_wall:.0f}%)"
 
                 gap_to_wall = v_t - top_bar_label_y
-                if gap_to_wall >= max_y_ref * 0.145:
+                if gap_to_wall >= max_y_ref * 0.165:
                     # Plenty of room between bar labels and wall line: badge goes in between, Wall label above line
                     badge_y = top_bar_label_y + max_y_ref * 0.03
                     wall_lbl_y = v_t + max_y_ref * 0.022
@@ -580,7 +960,7 @@ def plot_decode(
                         wall_txt,
                         ha="center",
                         va="bottom",
-                        fontsize=7.5,
+                        fontsize=wall_fs,
                         fontweight="bold",
                         color=color_wall,
                         zorder=6,
@@ -595,18 +975,18 @@ def plot_decode(
                         wall_txt,
                         ha="center",
                         va="bottom",
-                        fontsize=7.5,
+                        fontsize=wall_fs,
                         fontweight="bold",
                         color=color_wall,
                         bbox=dict(boxstyle="round,pad=0.12", facecolor="#FFFFFF", edgecolor="none", alpha=0.82),
                         zorder=6,
                     )
-                    badge_y = wall_lbl_y + max_y_ref * 0.095
+                    badge_y = wall_lbl_y + max_y_ref * 0.098
             elif v_t is not None:
                 badge_y = top_bar_label_y + max_y_ref * 0.03
                 ax.text(
                     x[i],
-                    badge_y + max_y_ref * 0.095,
+                    badge_y + max_y_ref * 0.115,
                     f"(Wall: {fmt_tps(v_t)})",
                     ha="center",
                     va="bottom",
@@ -614,7 +994,7 @@ def plot_decode(
                     color="#64748B",
                     zorder=5,
                 )
-                top_needed = max(top_needed, badge_y + max_y_ref * 0.18)
+                top_needed = max(top_needed, badge_y + max_y_ref * 0.20)
             else:
                 badge_y = top_bar_label_y + max_y_ref * 0.03
 
@@ -624,7 +1004,7 @@ def plot_decode(
                 r_label,
                 ha="center",
                 va="bottom",
-                fontsize=8.5,
+                fontsize=badge_fs,
                 fontweight="bold",
                 color=r_tc,
                 bbox=dict(
@@ -635,28 +1015,37 @@ def plot_decode(
                 ),
                 zorder=7,
             )
-            top_needed = max(top_needed, badge_y + max_y_ref * 0.14)
+            top_needed = max(top_needed, badge_y + max_y_ref * 0.145)
 
-        is_large_panel = title.startswith("Large Models")
+        is_multi_platform = len({str(it[0].get("platform", "")) for it in items}) > 1
         xlabels = []
         for rec, _, _, _ in items:
             size_gb = float(rec.get("model_size_gb") or 0.0)
             m_name = str(rec.get("model", "")).replace("-Instruct", "").replace("-it", "")
-            if is_large_panel:
+            if is_multi_platform:
                 plat = str(rec.get("platform", ""))
                 xlabels.append(f"{m_name}\n({size_gb:.2f} GB · {plat})")
             else:
                 xlabels.append(short_model_name(m_name, size_gb))
 
+        xtick_fs = 8.3 if n_items <= 2 else (7.6 if n_items == 3 else 7.1)
         ax.set_xticks(x)
-        ax.set_xticklabels(xlabels, fontsize=8.3)
-        ax.set_xlim(-0.55, len(items) - 0.45)
+        ax.set_xticklabels(xlabels, fontsize=xtick_fs)
+        if n_items == 1:
+            ax.set_xlim(-0.85, 0.85)
+        else:
+            ax.set_xlim(-0.55, n_items - 0.45)
+
         ax.set_ylabel("Decode Throughput (tok/s)", fontsize=9.0, fontweight="bold", color="#1E293B")
         ax.set_ylim(0, top_needed * 1.10)
-        ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:,.0f}" if max_y_ref >= 100 else f"{v:.0f}"))
+        ax.yaxis.set_major_formatter(
+            plt.FuncFormatter(lambda v, _: f"{v:,.0f}" if max_y_ref >= 20 else f"{v:g}")
+        )
 
-        ax.set_title(title, fontsize=11.0, fontweight="bold", color="#0F172A", pad=16)
+        title_fs = 10.2 if len(title) > 38 else 11.0
+        ax.set_title(title, fontsize=title_fs, fontweight="bold", color="#0F172A", pad=16)
         if subtitle:
+            sub_fs = 7.0 if len(subtitle) > 72 else 7.8
             ax.text(
                 0.5,
                 1.015,
@@ -664,7 +1053,7 @@ def plot_decode(
                 transform=ax.transAxes,
                 ha="center",
                 va="bottom",
-                fontsize=7.8,
+                fontsize=sub_fs,
                 color="#475569",
             )
 
@@ -674,15 +1063,16 @@ def plot_decode(
     main_title = "Decode Throughput (n=64): llmoo vs Latest Optimal llama.cpp"
     if title_suffix:
         main_title += f" — {title_suffix}"
-    fig.suptitle(main_title, fontsize=14.0, fontweight="bold", color="#0F172A", y=0.985)
+    fig.suptitle(main_title, fontsize=14.0, fontweight="bold", color="#0F172A", y=1.0 - 0.16 / fig_h)
     fig.text(
         0.5,
-        0.942 if nrows > 1 else 0.915,
-        build_subtitle(records, all_ratios, "Decode"),
+        1.0 - 0.50 / fig_h,
+        subtitle_str,
         ha="center",
         va="top",
         fontsize=9.2,
         color="#334155",
+        linespacing=1.35,
     )
 
     legend_handles = [
@@ -697,8 +1087,6 @@ def plot_decode(
         mpatches.Patch(facecolor="#DCFCE7", edgecolor="#22C55E", label="Ratio: llmoo / llama.cpp (≥1.05× win)")
     )
 
-    leg_cols = 2 if (ncols <= 2 and len(legend_handles) >= 4) else len(legend_handles)
-    bottom_rect = 0.115 if leg_cols == 2 and nrows == 1 else (0.085 if leg_cols == 2 else 0.065)
     fig.legend(
         handles=legend_handles,
         loc="lower center",
@@ -707,10 +1095,11 @@ def plot_decode(
         facecolor="#F8FAFC",
         edgecolor="#CBD5E1",
         fontsize=8.6,
-        bbox_to_anchor=(0.5, 0.012),
+        bbox_to_anchor=(0.5, 0.12 / fig_h),
     )
 
-    top_rect = 0.895 if nrows > 1 else 0.835
+    top_rect = 1.0 - top_margin_in / fig_h
+    bottom_rect = bottom_margin_in / fig_h
     fig.tight_layout(rect=(0.0, bottom_rect, 1.0, top_rect), h_pad=2.4, w_pad=1.8)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=dpi, facecolor="#FFFFFF")
