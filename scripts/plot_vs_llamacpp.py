@@ -103,6 +103,10 @@ def backend_pair_label(backend: str) -> str:
         return "MLX vs Metal"
     if b == "CUDA":
         return "CUDA"
+    if b == "ROCM":
+        return "ROCm (HIP)"
+    if b in ("CUDA+CPU", "ROCM+CPU", "MLX+CPU"):
+        return backend
     if b == "CPU":
         return "CPU"
     return backend
@@ -116,18 +120,20 @@ def _platform_sort_rank(platform: str, backend: str = "") -> int:
         1: Colab H100
         2: Colab G4 (RTX PRO 6000 Blackwell)
         3: Colab A100
-        4: Colab L4
-        5: Colab T4
-        6: tswork CUDA (GTX 1060)
-        7: Colab TPU v6e
-        8: Colab TPU v5e
-        9: Other TPU
-       10: Other GPU / accelerator
+        4: AMD RX 7900 XTX (ROCm)
+        5: Colab L4
+        6: Colab T4
+        7: tswork CUDA (GTX 1060)
+        8: Colab TPU v6e
+        9: Colab TPU v5e
+       10: Other TPU
+       11: Other GPU / accelerator
       CPU:
         0: Mac CPU
-        1: tswork CPU
-        2: Colab CPU
-        3: Other CPU
+        1: 7900 XTX host CPU (i9-12900K)
+        2: tswork CPU (i5-8400)
+        3: Colab CPU
+        4: Other CPU
     For combined multi-platform titles (e.g. "Colab T4 & tswork"), returns the
     highest-tier (minimum rank) member platform.
     """
@@ -140,11 +146,13 @@ def _platform_sort_rank(platform: str, backend: str = "") -> int:
     if b == "CPU":
         if "mac" in p or "apple" in p:
             return 0
-        if "tswork" in p or "i5-" in p or "intel" in p:
+        if "7900" in p or "12900k" in p:
             return 1
-        if "colab" in p:
+        if "tswork" in p or "i5-" in p or "intel" in p:
             return 2
-        return 3
+        if "colab" in p:
+            return 3
+        return 4
 
     if "mac" in p or "apple" in p or b == "MLX":
         return 0
@@ -154,19 +162,21 @@ def _platform_sort_rank(platform: str, backend: str = "") -> int:
         return 2
     if "a100" in p:
         return 3
-    if re.search(r"\bl4\b", p):
+    if "7900" in p or "rocm" in p or b == "ROCM":
         return 4
-    if re.search(r"\bt4\b", p):
+    if re.search(r"\bl4\b", p):
         return 5
-    if "tswork" in p or "1060" in p:
+    if re.search(r"\bt4\b", p):
         return 6
-    if "v6e" in p or "trillium" in p:
+    if "tswork" in p or "1060" in p:
         return 7
-    if "v5e" in p:
+    if "v6e" in p or "trillium" in p:
         return 8
-    if "tpu" in p or b == "TPU":
+    if "v5e" in p:
         return 9
-    return 10
+    if "tpu" in p or b == "TPU":
+        return 10
+    return 11
 
 
 def group_sort_key(key: Tuple[str, str, str]) -> Tuple[int, int, int, str, str]:
