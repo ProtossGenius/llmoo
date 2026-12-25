@@ -78,6 +78,8 @@ struct ModelIR {
     ServingScheduleSpec          serving_schedule;
     ComputeScheduleSpec          compute_schedule;
     std::vector<std::string>     llm_end_flags;
+    std::string                  encoder_plugin;
+    std::string                  decoder_plugin;
 };
 
 struct GraphBuilder;

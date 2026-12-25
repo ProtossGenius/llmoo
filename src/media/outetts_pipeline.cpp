@@ -3,6 +3,7 @@
 #include "llmoo/backend/cpu_thread_pool.hpp"
 #include "llmoo/core/json.hpp"
 #include "llmoo/io/model_io.hpp"
+#include "llmoo/media/codec_registry.hpp"
 
 #include <algorithm>
 #include <array>
@@ -3042,7 +3043,58 @@ bool OuteTtsPipeline::init_llm(const std::string& gguf_path,
 }
 
 bool OuteTtsPipeline::init_vocoder(const std::string& wavtokenizer_gguf_path, std::string* out_err) {
+    vocoder_path_ = wavtokenizer_gguf_path;
     return vocoder_.load(wavtokenizer_gguf_path, out_err);
+}
+
+int OuteTtsPipeline::compute_effective_max_audio_tokens(int req_max_audio_tokens,
+                                                        int n_words_or_chars) noexcept {
+    const int n_units = std::max(1, n_words_or_chars);
+    const int req_cap = std::max(1, req_max_audio_tokens);
+    return std::min(req_cap, std::max(220, n_units * 32 + 96));
+}
+
+bool OuteTtsPipeline::trim_trailing_low_energy_tail(std::vector<float>& pcm,
+                                                    int                 sample_rate,
+                                                    float               rms_thresh,
+                                                    int                 min_tail_ms,
+                                                    int                 fade_out_ms) {
+    if (pcm.empty() || sample_rate <= 0) return false;
+    const size_t frame_len = std::max<size_t>(1, static_cast<size_t>(sample_rate) * 20u / 1000u);
+    const size_t min_tail_samples = static_cast<size_t>(sample_rate) * static_cast<size_t>(std::max(0, min_tail_ms)) / 1000u;
+    const size_t fade_samples     = static_cast<size_t>(sample_rate) * static_cast<size_t>(std::max(1, fade_out_ms)) / 1000u;
+
+    size_t last_active_end = 0;
+    const size_t n = pcm.size();
+    for (size_t pos = n; pos > 0; ) {
+        const size_t start = (pos > frame_len) ? (pos - frame_len) : 0;
+        const size_t len   = pos - start;
+        double sum_sq = 0.0;
+        for (size_t i = start; i < pos; ++i) {
+            const double s = static_cast<double>(pcm[i]);
+            sum_sq += s * s;
+        }
+        const float frame_rms = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(len)));
+        if (frame_rms >= rms_thresh) {
+            last_active_end = pos;
+            break;
+        }
+        pos = start;
+    }
+
+    if (last_active_end == 0 || n <= last_active_end) return false;
+    const size_t tail_samples = n - last_active_end;
+    if (tail_samples <= min_tail_samples) return false;
+
+    const size_t keep_end = std::min(n, last_active_end + fade_samples);
+    pcm.resize(keep_end);
+    const size_t actual_fade = keep_end - last_active_end;
+    for (size_t i = 0; i < actual_fade; ++i) {
+        const float t = static_cast<float>(i + 1) / static_cast<float>(actual_fade);
+        const float w = 0.5f * (1.0f + std::cos(static_cast<float>(kPi) * t));
+        pcm[last_active_end + i] *= w;
+    }
+    return true;
 }
 
 std::vector<int32_t> OuteTtsPipeline::build_prompt_tokens(const std::string&    text,
@@ -3323,10 +3375,10 @@ bool OuteTtsPipeline::synthesize(const TtsSynthesisRequest& req,
             return raw;
         };
 
-        // Stage 1b: Autoregressive Audio-Code Token Decode
+        // Stage 1b: Autoregressive Audio-Code Token Decode (capped to prevent runaway post-EOS hiss tail)
         const auto t_dc_0 = std::chrono::steady_clock::now();
-        const int target_words_n = std::max(1, static_cast<int>(process_text(chunk).size()));
-        const int max_codes_chunk = std::max(64, std::min(req.max_audio_tokens, std::max(256, target_words_n * 55)));
+        const int target_words_n  = std::max(1, static_cast<int>(process_text(chunk).size()));
+        const int max_codes_chunk = compute_effective_max_audio_tokens(req.max_audio_tokens, target_words_n);
         const int max_steps_chunk = std::min(n_ctx - static_cast<int>(prompt_ids.size()) - 2,
                                              max_codes_chunk + target_words_n * 8 + 96);
 
@@ -3373,15 +3425,54 @@ bool OuteTtsPipeline::synthesize(const TtsSynthesisRequest& req,
         return false;
     }
 
-    // Stage 2: Zero-Dep Native C++ WavTokenizer-Large-75 Neural Vocoder -> 24 kHz PCM float32
+    // Stage 2: Neural Vocoder (Built-in static WavTokenizer-Large-75 or Dynamic Codec Plugin override)
     const auto t_voc_0 = std::chrono::steady_clock::now();
+    const std::string enc_spec = !encoder_plugin_override_.empty()
+                                     ? encoder_plugin_override_
+                                     : llm_->config().get_str("encoder_plugin", "");
+    const std::string dec_spec = !decoder_plugin_override_.empty()
+                                     ? decoder_plugin_override_
+                                     : llm_->config().get_str("decoder_plugin", "");
+    CodecPluginInfo enc_info, dec_info;
+    if (resolve_codec_for_arch("outetts", LLMOO_CODEC_ROLE_ENCODER, LLMOO_CODEC_MODALITY_AUDIO_TEXT_PROC,
+                               enc_spec, enc_info, nullptr)) {
+        resolved_encoder_plugin_id_ = enc_info.plugin_id;
+    }
+    const bool have_dec_plugin = resolve_codec_for_arch(
+        "outetts", LLMOO_CODEC_ROLE_DECODER, LLMOO_CODEC_MODALITY_AUDIO_VOCODER, dec_spec, dec_info, nullptr);
+    if (have_dec_plugin) resolved_decoder_plugin_id_ = dec_info.plugin_id;
+    const bool use_external_dec =
+        have_dec_plugin && (!dec_info.is_static || dec_info.plugin_id != "builtin_outetts_wavtokenizer_decoder");
+
     std::vector<float> raw_pcm;
-    if (!vocoder_.decode_codes(all_audio_codes, raw_pcm, out_err)) {
-        return false;
+    bool voc_ok = false;
+    if (use_external_dec) {
+        std::string perr;
+        auto inst = create_codec_instance(dec_info, "", nullptr, &perr);
+        if (inst) {
+            if (!vocoder_path_.empty()) (void)inst->load_weights(vocoder_path_, {}, nullptr);
+            llmoo_c_tensor_view_t codes_view{};
+            codes_view.name      = "audio_codes";
+            codes_view.data      = reinterpret_cast<const uint8_t*>(all_audio_codes.data());
+            codes_view.byte_size = all_audio_codes.size() * sizeof(int32_t);
+            codes_view.dims[0]   = static_cast<int64_t>(all_audio_codes.size());
+            codes_view.n_dims    = 1;
+            codes_view.dtype     = static_cast<int32_t>(DType::I32);
+            std::vector<CodecTensor> outs;
+            if (inst->process({codes_view}, "{}", outs, &perr) && !outs.empty()) {
+                raw_pcm = outs.front().to_f32_vec();
+                voc_ok  = !raw_pcm.empty();
+            }
+        }
+    }
+    if (!voc_ok) {
+        if (!vocoder_.decode_codes(all_audio_codes, raw_pcm, out_err)) {
+            return false;
+        }
     }
     const auto t_voc_1 = std::chrono::steady_clock::now();
 
-    // Stage 3: Character Vocal-Tract Shaping & PCM16 WAV Encoding
+    // Stage 3: Character Vocal-Tract Shaping, Runaway Tail Trimming & PCM16 WAV Encoding
     const auto t_pp_0 = std::chrono::steady_clock::now();
     std::vector<float> final_pcm = req.use_speaker_profile
                                        ? apply_vocal_shaping(raw_pcm, vocoder_.sample_rate(),
@@ -3390,12 +3481,19 @@ bool OuteTtsPipeline::synthesize(const TtsSynthesisRequest& req,
                                                              req.speaker.energy_scale)
                                        : raw_pcm;
 
-    // Gentle 8ms fade-in/fade-out to eliminate edge clicks
+    // Trim trailing low-energy silence/hiss (> 220 ms below 0.012 RMS after last active speech frame,
+    // preserving a smooth 100 ms cosine fade-out)
+    const bool trimmed_tail = trim_trailing_low_energy_tail(
+        final_pcm, vocoder_.sample_rate(), /*rms_thresh=*/0.012f, /*min_tail_ms=*/220, /*fade_out_ms=*/100);
+
+    // Gentle 8ms fade-in (and 8ms fade-out if tail wasn't already given a 100ms fade-out)
     const size_t fade_n = std::min<size_t>(final_pcm.size() / 4, static_cast<size_t>(vocoder_.sample_rate() * 8 / 1000));
     for (size_t i = 0; i < fade_n; ++i) {
         const float ramp = static_cast<float>(i) / static_cast<float>(std::max<size_t>(1, fade_n));
         final_pcm[i] *= ramp;
-        final_pcm[final_pcm.size() - 1 - i] *= ramp;
+        if (!trimmed_tail) {
+            final_pcm[final_pcm.size() - 1 - i] *= ramp;
+        }
     }
 
     double sum_sq = 0.0;
@@ -3433,3 +3531,135 @@ bool OuteTtsPipeline::synthesize(const TtsSynthesisRequest& req,
 }
 
 } // namespace llmoo::media
+
+// ============================================================================
+// Built-In Static Audio/TTS Codec Plugin Vtables (Priority = 50)
+// ============================================================================
+namespace llmoo {
+
+namespace {
+
+struct BuiltinOuteTtsTextProcState {
+    int placeholder = 1;
+};
+
+llmoo_codec_handle_t* outetts_text_create(const char*, size_t, const llmoo_codec_host_api_v1*) {
+    return reinterpret_cast<llmoo_codec_handle_t*>(new BuiltinOuteTtsTextProcState());
+}
+void outetts_text_destroy(llmoo_codec_handle_t* h) {
+    delete reinterpret_cast<BuiltinOuteTtsTextProcState*>(h);
+}
+int32_t outetts_text_process(llmoo_codec_handle_t*          h,
+                             const llmoo_c_tensor_view_t*   /*inputs*/,
+                             size_t                         /*n_inputs*/,
+                             const char*                    params_json,
+                             size_t                         params_len,
+                             const llmoo_codec_host_api_v1* /*host_api*/,
+                             llmoo_codec_tensor_sink_fn     out_sink,
+                             void*                          out_ctx,
+                             llmoo_c_bytes_sink_fn          err_sink,
+                             void*                          err_ctx) {
+    if (!h || !out_sink) return 0;
+    std::string text;
+    if (params_json && params_len > 0) {
+        try {
+            auto j = nlohmann::json::parse(params_json, params_json + params_len);
+            text = j.value("text", std::string());
+        } catch (const std::exception& e) {
+            if (err_sink) err_sink(err_ctx, e.what(), std::strlen(e.what()));
+            return 0;
+        }
+    }
+    const std::string norm = media::OuteTtsPipeline::romanize_cjk_to_ascii(text);
+    const int64_t dims[1] = {static_cast<int64_t>(norm.size())};
+    return out_sink(out_ctx, "normalized_text", dims, 1, static_cast<int32_t>(DType::UNKNOWN),
+                    norm.data(), norm.size());
+}
+
+llmoo_codec_handle_t* wavtok_codec_create(const char*, size_t, const llmoo_codec_host_api_v1*) {
+    return reinterpret_cast<llmoo_codec_handle_t*>(new media::WavTokenizerDecoder());
+}
+void wavtok_codec_destroy(llmoo_codec_handle_t* h) {
+    delete reinterpret_cast<media::WavTokenizerDecoder*>(h);
+}
+int32_t wavtok_codec_load(llmoo_codec_handle_t*        h,
+                          const char*                  model_path,
+                          const llmoo_c_tensor_view_t* /*tensors*/,
+                          size_t                       /*n_tensors*/,
+                          llmoo_c_bytes_sink_fn        err_sink,
+                          void*                        err_ctx) {
+    auto* dec = reinterpret_cast<media::WavTokenizerDecoder*>(h);
+    if (!dec) return 0;
+    if (!model_path || model_path[0] == '\0') return 1;
+    std::string err;
+    if (!dec->load(model_path, &err)) {
+        if (err_sink && !err.empty()) err_sink(err_ctx, err.data(), err.size());
+        return 0;
+    }
+    return 1;
+}
+int32_t wavtok_codec_process(llmoo_codec_handle_t*          h,
+                             const llmoo_c_tensor_view_t*   inputs,
+                             size_t                         n_inputs,
+                             const char*                    /*params_json*/,
+                             size_t                         /*params_len*/,
+                             const llmoo_codec_host_api_v1* /*host_api*/,
+                             llmoo_codec_tensor_sink_fn     out_sink,
+                             void*                          out_ctx,
+                             llmoo_c_bytes_sink_fn          err_sink,
+                             void*                          err_ctx) {
+    auto* dec = reinterpret_cast<media::WavTokenizerDecoder*>(h);
+    if (!dec || !inputs || n_inputs == 0 || !inputs[0].data || !out_sink) return 0;
+    const size_t n_codes = inputs[0].byte_size / sizeof(int32_t);
+    std::vector<int32_t> codes(n_codes);
+    if (n_codes > 0) std::memcpy(codes.data(), inputs[0].data, n_codes * sizeof(int32_t));
+    std::vector<float> pcm;
+    std::string err;
+    if (!dec->decode_codes(codes, pcm, &err)) {
+        if (err_sink && !err.empty()) err_sink(err_ctx, err.data(), err.size());
+        return 0;
+    }
+    const int64_t dims[1] = {static_cast<int64_t>(pcm.size())};
+    return out_sink(out_ctx, "pcm_f32", dims, 1, static_cast<int32_t>(DType::F32),
+                    pcm.data(), pcm.size() * sizeof(float));
+}
+
+} // namespace
+
+const llmoo_codec_plugin_v1* builtin_outetts_text_encoder_codec_plugin() {
+    static const llmoo_codec_plugin_v1 kVtable = {
+        LLMOO_CODEC_PLUGIN_ABI_VERSION,
+        sizeof(llmoo_codec_plugin_v1),
+        "builtin_outetts_text_encoder",
+        "Built-in OuteTTS-0.3 Text & Pinyin Normalizer",
+        LLMOO_CODEC_ROLE_ENCODER,
+        LLMOO_CODEC_MODALITY_AUDIO_TEXT_PROC,
+        "outetts,qwen2_outetts",
+        LLMOO_CODEC_PRIORITY_STATIC_DEFAULT,
+        &outetts_text_create,
+        &outetts_text_destroy,
+        nullptr,
+        &outetts_text_process,
+    };
+    return &kVtable;
+}
+
+const llmoo_codec_plugin_v1* builtin_outetts_vocoder_decoder_codec_plugin() {
+    static const llmoo_codec_plugin_v1 kVtable = {
+        LLMOO_CODEC_PLUGIN_ABI_VERSION,
+        sizeof(llmoo_codec_plugin_v1),
+        "builtin_outetts_wavtokenizer_decoder",
+        "Built-in WavTokenizer-Large-75 Neural Vocoder",
+        LLMOO_CODEC_ROLE_DECODER,
+        LLMOO_CODEC_MODALITY_AUDIO_VOCODER,
+        "outetts,qwen2_outetts",
+        LLMOO_CODEC_PRIORITY_STATIC_DEFAULT,
+        &wavtok_codec_create,
+        &wavtok_codec_destroy,
+        &wavtok_codec_load,
+        &wavtok_codec_process,
+    };
+    return &kVtable;
+}
+
+} // namespace llmoo

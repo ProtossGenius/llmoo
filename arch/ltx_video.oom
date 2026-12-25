@@ -103,13 +103,13 @@ fn forward(a: Arch,
 
         // 1. Self-Attention with affine-free RMSNorm, QK-RMSNorm & 3D Fractional Spatiotemporal RoPE
         let h_sa = (x >> rmsnorm(b.norm1, eps=1e-6)) * (scale_msa + 1.0) + shift_msa;
-        let q_sa = h_sa >> linear(b.sa_q, b.sa_q_b) >> rmsnorm(b.sa_q_norm, eps=1e-6)
+        let q_sa = h_sa >> linear(b.sa_q, b.sa_q_b) >> rmsnorm(b.sa_q_norm, eps=1e-5)
                         >> rope_3d(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base,
                                    in_t=a.grid_t, in_h=a.grid_h, in_w=a.grid_w,
                                    rope_dim_t=a.rope_dim_t, rope_dim_h=a.rope_dim_h, rope_dim_w=a.rope_dim_w,
                                    scale_t=a.rope_scale_t, scale_h=a.rope_scale_h, scale_w=a.rope_scale_w,
                                    interleaved=true);
-        let k_sa = h_sa >> linear(b.sa_k, b.sa_k_b) >> rmsnorm(b.sa_k_norm, eps=1e-6)
+        let k_sa = h_sa >> linear(b.sa_k, b.sa_k_b) >> rmsnorm(b.sa_k_norm, eps=1e-5)
                         >> rope_3d(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base,
                                    in_t=a.grid_t, in_h=a.grid_h, in_w=a.grid_w,
                                    rope_dim_t=a.rope_dim_t, rope_dim_h=a.rope_dim_h, rope_dim_w=a.rope_dim_w,
@@ -121,8 +121,8 @@ fn forward(a: Arch,
         x = x + y_sa * gate_msa;
 
         // 2. Text Cross-Attention to T5-XXL / UMT5-XXL Conditioning (with QK-RMSNorm)
-        let q_ca = x   >> linear(b.ca_q, b.ca_q_b) >> rmsnorm(b.ca_q_norm, eps=1e-6);
-        let k_ca = ctx >> linear(b.ca_k, b.ca_k_b) >> rmsnorm(b.ca_k_norm, eps=1e-6);
+        let q_ca = x   >> linear(b.ca_q, b.ca_q_b) >> rmsnorm(b.ca_q_norm, eps=1e-5);
+        let k_ca = ctx >> linear(b.ca_k, b.ca_k_b) >> rmsnorm(b.ca_k_norm, eps=1e-5);
         let v_ca = ctx >> linear(b.ca_v, b.ca_v_b);
         let y_ca = q_ca >> cross_attention(k_ca, v_ca, n_head=a.n_head, n_head_kv=a.n_head, head_dim=a.head_dim)
                         >> linear(b.ca_o, b.ca_o_b);

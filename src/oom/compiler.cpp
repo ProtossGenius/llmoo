@@ -1537,7 +1537,9 @@ public:
         }
 #endif
 
-        builder_.ir.llm_end_flags = mod_.llm_end_flags;
+        builder_.ir.llm_end_flags  = mod_.llm_end_flags;
+        builder_.ir.encoder_plugin = mod_.encoder_plugin;
+        builder_.ir.decoder_plugin = mod_.decoder_plugin;
         out_ir = builder_.build();
         return true;
     }

@@ -2448,6 +2448,26 @@ std::optional<std::string> OomLspSession::handle_message(const std::string&     
                         {"labelDetails",     {{"detail", ", \"<end_of_turn>\", ..."}, {"description", "Config Key"}}},
                         {"data",             {{"oomTypeLabel", "Config Key"}}},
                     });
+                    items.push_back({
+                        {"label",            "encoder_plugin"},
+                        {"kind",             14},
+                        {"detail",           "@config(encoder_plugin, \"plugin_id_or_path\")"},
+                        {"documentation",    "Bind a static or dynamic (.so/.dylib) encoder codec plugin to this architecture."},
+                        {"insertText",       "encoder_plugin, \"${1:builtin_ltx_t5_encoder}\""},
+                        {"insertTextFormat", 2},
+                        {"labelDetails",     {{"detail", ", \"...\""}, {"description", "Config Key"}}},
+                        {"data",             {{"oomTypeLabel", "Config Key"}}},
+                    });
+                    items.push_back({
+                        {"label",            "decoder_plugin"},
+                        {"kind",             14},
+                        {"detail",           "@config(decoder_plugin, \"plugin_id_or_path\")"},
+                        {"documentation",    "Bind a static or dynamic (.so/.dylib) decoder codec plugin to this architecture."},
+                        {"insertText",       "decoder_plugin, \"${1:builtin_ltx_vae_decoder}\""},
+                        {"insertTextFormat", 2},
+                        {"labelDetails",     {{"detail", ", \"...\""}, {"description", "Config Key"}}},
+                        {"data",             {{"oomTypeLabel", "Config Key"}}},
+                    });
                     return make_resp(items);
                 }
             }

@@ -834,6 +834,8 @@ public:
             sub.ir.serving_schedule          = compiled.ir.serving_schedule;
             sub.ir.compute_schedule          = compiled.ir.compute_schedule;
             sub.ir.llm_end_flags             = compiled.ir.llm_end_flags;
+            sub.ir.encoder_plugin            = compiled.ir.encoder_plugin;
+            sub.ir.decoder_plugin            = compiled.ir.decoder_plugin;
             sub.caches                       = compiled.caches;
             sub.cache_index                  = compiled.cache_index;
             sub.slot_feature_dims            = compiled.slot_feature_dims;

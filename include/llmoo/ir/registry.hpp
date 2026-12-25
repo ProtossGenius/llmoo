@@ -96,6 +96,12 @@ public:
         if (!ir.llm_end_flags.empty()) {
             cfg.set("llm_end_flags", ir.llm_end_flags);
         }
+        if (!ir.encoder_plugin.empty()) {
+            cfg.set("encoder_plugin", ir.encoder_plugin);
+        }
+        if (!ir.decoder_plugin.empty()) {
+            cfg.set("decoder_plugin", ir.decoder_plugin);
+        }
     }
 
     // Optional programmatic overrides for unit tests

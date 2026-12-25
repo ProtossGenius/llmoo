@@ -206,6 +206,12 @@ public:
     bool init_vocoder(const std::string& wavtokenizer_gguf_path,
                       std::string*       out_err = nullptr);
 
+    // Optional explicit codec plugin overrides (plugin_id or path to .so/.dylib)
+    void set_encoder_plugin(const std::string& plugin_id_or_path) { encoder_plugin_override_ = plugin_id_or_path; }
+    void set_decoder_plugin(const std::string& plugin_id_or_path) { decoder_plugin_override_ = plugin_id_or_path; }
+    const std::string& resolved_encoder_plugin_id() const noexcept { return resolved_encoder_plugin_id_; }
+    const std::string& resolved_decoder_plugin_id() const noexcept { return resolved_decoder_plugin_id_; }
+
     bool        is_llm_loaded()     const noexcept { return llm_loaded_; }
     bool        is_vocoder_loaded() const noexcept { return vocoder_.is_loaded(); }
     std::string backend_name()      const;
@@ -245,6 +251,15 @@ public:
                                                   float                     formant_shift,
                                                   float                     energy_scale);
 
+    // Runaway-tail token cap & trailing low-energy silence/hiss trimmer
+    static int  compute_effective_max_audio_tokens(int req_max_audio_tokens,
+                                                   int n_words_or_chars) noexcept;
+    static bool trim_trailing_low_energy_tail(std::vector<float>& pcm,
+                                              int                 sample_rate,
+                                              float               rms_thresh  = 0.012f,
+                                              int                 min_tail_ms = 220,
+                                              int                 fade_out_ms = 100);
+
     WavTokenizerDecoder&       vocoder()       noexcept { return vocoder_; }
     const WavTokenizerDecoder& vocoder() const noexcept { return vocoder_; }
 
@@ -281,6 +296,11 @@ private:
     bool                   llm_loaded_ = false;
     TokenIds               tids_;
     WavTokenizerDecoder    vocoder_;
+    std::string            vocoder_path_;
+    std::string            encoder_plugin_override_;
+    std::string            decoder_plugin_override_;
+    std::string            resolved_encoder_plugin_id_;
+    std::string            resolved_decoder_plugin_id_;
 };
 
 } // namespace llmoo::media

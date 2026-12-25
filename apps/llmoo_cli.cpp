@@ -2110,6 +2110,8 @@ int cmd_video(int argc, char* argv[], int start_idx) {
     std::string dit_path;
     std::string t5_path;
     std::string vae_path;
+    std::string encoder_plugin;
+    std::string decoder_plugin;
     std::string arch_opt          = "auto";
     std::string prompt;
     std::string neg_prompt;
@@ -2153,6 +2155,8 @@ int cmd_video(int argc, char* argv[], int start_idx) {
             "  --arch <name>            auto | wan_t2v | ltx_video (default: auto-detect from model)\n"
             "  --t5 <path>              Optional UMT5-XXL / T5-XXL text encoder (GGUF / Safetensors)\n"
             "  --vae <path>             Optional 3D Causal Video VAE (Wan2.1 4x8x8 or LTX-Video 8x32x32)\n"
+            "  --encoder-plugin <id|so> Optional encoder codec plugin ID or dynamic .so/.dylib path\n"
+            "  --decoder-plugin <id|so> Optional decoder codec plugin ID or dynamic .so/.dylib path\n"
             "  -p, --prompt <text>      Positive text prompt\n"
             "  --negative-prompt <text> Negative prompt for CFG\n"
             "  --frames <N>             Number of output frames (default: 17 Wan2.1 / 25 LTX; 1 = T2I mode)\n"
@@ -2201,6 +2205,10 @@ int cmd_video(int argc, char* argv[], int start_idx) {
             t5_path = need("--t5");
         } else if (arg == "--vae") {
             vae_path = need("--vae");
+        } else if (arg == "--encoder-plugin") {
+            encoder_plugin = need("--encoder-plugin");
+        } else if (arg == "--decoder-plugin") {
+            decoder_plugin = need("--decoder-plugin");
         } else if (arg == "-p" || arg == "--prompt") {
             prompt = need(arg.c_str());
         } else if (arg == "--negative-prompt") {
@@ -2355,6 +2363,9 @@ int cmd_video(int argc, char* argv[], int start_idx) {
         steps = 8;
     }
 
+    if (!encoder_plugin.empty()) pipeline.set_encoder_plugin(encoder_plugin);
+    if (!decoder_plugin.empty()) pipeline.set_decoder_plugin(decoder_plugin);
+
     if (!t5_path.empty() && !pipeline.init_t5(t5_path, &err)) {
         std::fprintf(stderr, "[llmoo video] Warning: T5/UMT5 load failed (%s), using deterministic fallback\n", err.c_str());
     }
@@ -2475,6 +2486,8 @@ int cmd_video(int argc, char* argv[], int start_idx) {
 int cmd_tts(int argc, char* argv[], int start_idx) {
     std::string model_path;
     std::string vocoder_path;
+    std::string encoder_plugin;
+    std::string decoder_plugin;
     std::string text;
     std::string out_path             = "out.wav";
     std::string voice_preset         = "linxuan";
@@ -2503,6 +2516,8 @@ int cmd_tts(int argc, char* argv[], int start_idx) {
             "OPTIONS:\n"
             "  -m, --model <path>              OuteTTS-0.3-500M GGUF LLM checkpoint\n"
             "  --vocoder <path>                WavTokenizer-Large-75-F16.gguf neural vocoder\n"
+            "  --encoder-plugin <id|so>        Optional text-encoder codec plugin ID or .so/.dylib path\n"
+            "  --decoder-plugin <id|so>        Optional vocoder decoder codec plugin ID or .so/.dylib path\n"
             "  --text, -p, --prompt <text>     Text to synthesize (Chinese / English)\n"
             "  --out, -o, --output <path>      Output 24 kHz PCM16 WAV file (default: out.wav)\n"
             "  --temp, --temperature <float>   Sampling temperature (default: 0.35)\n"
@@ -2542,6 +2557,10 @@ int cmd_tts(int argc, char* argv[], int start_idx) {
             model_path = need(arg.c_str());
         } else if (arg == "--vocoder") {
             vocoder_path = need("--vocoder");
+        } else if (arg == "--encoder-plugin") {
+            encoder_plugin = need("--encoder-plugin");
+        } else if (arg == "--decoder-plugin") {
+            decoder_plugin = need("--decoder-plugin");
         } else if (arg == "--text" || arg == "-p" || arg == "--prompt") {
             text = need(arg.c_str());
         } else if (arg == "--out" || arg == "-o" || arg == "--output") {
@@ -2647,6 +2666,8 @@ int cmd_tts(int argc, char* argv[], int start_idx) {
 
     apply_backend_env(preferred_backend);
     llmoo::media::OuteTtsPipeline tts;
+    if (!encoder_plugin.empty()) tts.set_encoder_plugin(encoder_plugin);
+    if (!decoder_plugin.empty()) tts.set_decoder_plugin(decoder_plugin);
     if (!tts.init_llm(model_path, max_ctx, preferred_backend, &err)) {
         std::fprintf(stderr, "[llmoo tts] Failed to initialize OuteTTS LLM: %s\n", err.c_str());
         return 1;

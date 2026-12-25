@@ -2,9 +2,13 @@
 #include "llmoo/backend/cpu_thread_pool.hpp"
 #include "llmoo/io/model_io.hpp"
 #include "llmoo/ir/registry.hpp"
+#include "llmoo/media/codec_registry.hpp"
 #include "llmoo/oom/compiler.hpp"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -525,15 +529,17 @@ constexpr float kWan21LatentStd[16] = {
 // TeaCacheController
 // ============================================================================
 
-void TeaCacheController::reset(float threshold, int total_steps, bool use_wan21_poly, bool is_14b) {
+void TeaCacheController::reset(float threshold, int total_steps, bool use_wan21_poly, bool is_14b, bool use_ltx_cal) {
     threshold_          = std::max(0.0f, threshold);
     total_steps_        = std::max(1, total_steps);
     use_wan21_poly_     = use_wan21_poly;
+    use_ltx_cal_        = use_ltx_cal;
     is_14b_             = is_14b;
     accumulated_dist_   = 0.0f;
     last_rescaled_dist_ = 0.0f;
     skipped_steps_      = 0;
     executed_steps_     = 0;
+    consecutive_skips_  = 0;
     has_prev_           = false;
     prev_modulated_.clear();
     cached_residual_.clear();
@@ -563,14 +569,23 @@ float TeaCacheController::rescale_distance(float rel_l1) const noexcept {
         }
         return static_cast<float>(kValMax + kSlope * (x - kDomMax));
     }
-    // LTX-Video / general DiT / synthetic weights: monotonic relative L1 directly
+    if (use_ltx_cal_) {
+        // LTX-Video adaln_single e_proj changes more smoothly than Wan2.1; scale by 3.0x so
+        // threshold=0.05 skips only truly redundant mid-trajectory steps without degrading quality.
+        return rel_l1 * 3.0f;
+    }
+    // General DiT / synthetic weights: monotonic relative L1 directly
     return rel_l1;
 }
 
 bool TeaCacheController::should_skip(int step, const std::vector<float>& modulated_inp) {
     if (threshold_ <= 0.0f) return false;
-    // Always execute first 2 warmup steps and the final refinement step
-    if (step <= 1 || step >= total_steps_ - 1) return false;
+    // Always preserve warmup & final refinement steps (plus avoid consecutive skips on real LTX-Video)
+    if (use_ltx_cal_) {
+        if (step < 4 || step >= total_steps_ - 2 || consecutive_skips_ >= 1) return false;
+    } else {
+        if (step <= 1 || step >= total_steps_ - 1) return false;
+    }
     if (!has_prev_ || cached_residual_.empty() || prev_modulated_.size() != modulated_inp.size() || modulated_inp.empty()) {
         return false;
     }
@@ -596,10 +611,11 @@ bool TeaCacheController::should_skip(int step, const std::vector<float>& modulat
 
 void TeaCacheController::record_executed(const std::vector<float>& modulated_inp,
                                          std::vector<float>        residual) {
-    prev_modulated_   = modulated_inp;
-    cached_residual_  = std::move(residual);
-    has_prev_         = true;
-    accumulated_dist_ = 0.0f;
+    prev_modulated_    = modulated_inp;
+    cached_residual_   = std::move(residual);
+    has_prev_          = true;
+    accumulated_dist_  = 0.0f;
+    consecutive_skips_ = 0;
     ++executed_steps_;
 }
 
@@ -639,6 +655,57 @@ void FlowMatchingScheduler::configure(int num_steps, float flow_shift, FlowSched
         }
         sigmas_[static_cast<size_t>(N)] = 0.0f;
     }
+    has_prev_x0_ = false;
+    prev_sigma_  = 1.0f;
+    prev_x0_.clear();
+}
+
+void FlowMatchingScheduler::configure_ltx_stretched(int               num_steps,
+                                                    int               num_tokens,
+                                                    float             override_shift,
+                                                    float             terminal,
+                                                    FlowSchedulerKind kind) {
+    kind_ = kind;
+    const int N = std::max(1, num_steps);
+    sigmas_.resize(static_cast<size_t>(N + 1));
+
+    // Exact ComfyUI LTXVScheduler: un-clamped linear shift + terminal stretching (default terminal=0.1)
+    double exp_shift = 0.0;
+    if (override_shift > 0.0f) {
+        exp_shift = static_cast<double>(override_shift);
+    } else {
+        constexpr double x1 = 1024.0;
+        constexpr double x2 = 4096.0;
+        constexpr double base_shift = 0.95;
+        constexpr double max_shift  = 2.05;
+        const double mm = (max_shift - base_shift) / (x2 - x1);
+        const double b  = base_shift - mm * x1;
+        const double sigma_shift = static_cast<double>(num_tokens) * mm + b;
+        exp_shift = std::exp(sigma_shift);
+    }
+    flow_shift_ = static_cast<float>(std::max(0.1, exp_shift));
+
+    for (int i = 0; i < N; ++i) {
+        const double t = 1.0 - static_cast<double>(i) / static_cast<double>(N);
+        const double s = (exp_shift * t) / (1.0 + (exp_shift - 1.0) * t);
+        sigmas_[static_cast<size_t>(i)] = static_cast<float>(std::clamp(s, 0.0, 1.0));
+    }
+    sigmas_[static_cast<size_t>(N)] = 0.0f;
+
+    // Stretch non-zero sigmas so sigmas[N - 1] == terminal (matching ComfyUI LTXVScheduler stretch=True)
+    if (terminal > 0.0f && terminal < 1.0f && N >= 2) {
+        const double last_one_minus = 1.0 - static_cast<double>(sigmas_[static_cast<size_t>(N - 1)]);
+        const double target_one_minus = 1.0 - static_cast<double>(terminal);
+        if (last_one_minus > 1e-9 && target_one_minus > 1e-9) {
+            const double scale_factor = last_one_minus / target_one_minus;
+            for (int i = 0; i < N; ++i) {
+                const double one_minus_z = 1.0 - static_cast<double>(sigmas_[static_cast<size_t>(i)]);
+                sigmas_[static_cast<size_t>(i)] =
+                    static_cast<float>(std::clamp(1.0 - (one_minus_z / scale_factor), 0.0, 1.0));
+            }
+        }
+    }
+
     has_prev_x0_ = false;
     prev_sigma_  = 1.0f;
     prev_x0_.clear();
@@ -1556,8 +1623,139 @@ bool Causal3DVaeDecoder::decode(const std::vector<float>&          latents,
 }
 
 // ============================================================================
-// LtxCausal3DVaeDecoder (LTX-Video 32x32x8 Causal 3D Depth-to-Space Video VAE)
+// LtxCausal3DVaeDecoder (LTX-Video 32x32x8 Real 99-Tensor 3D Video VAE)
 // ============================================================================
+
+namespace {
+
+std::atomic<uint64_t> g_ltx_vae_owner_seq{1};
+std::atomic<uint64_t> g_ltx_vae_key_seq{1};
+
+std::string strip_vae_prefix(const std::string& name) {
+    if (name.rfind("vae.", 0) == 0) return name.substr(4);
+    return name;
+}
+
+void ltx_pixel_norm_silu(const std::vector<float>& x, int n_vox, int C, std::vector<float>& out) {
+    out.resize(static_cast<size_t>(n_vox) * static_cast<size_t>(C));
+    auto run_vox = [&](int64_t vb, int64_t ve) {
+        for (int64_t v = vb; v < ve; ++v) {
+            const float* src = x.data() + static_cast<size_t>(v) * static_cast<size_t>(C);
+            float*       dst = out.data() + static_cast<size_t>(v) * static_cast<size_t>(C);
+            double ss = 0.0;
+            for (int c = 0; c < C; ++c) ss += static_cast<double>(src[c]) * static_cast<double>(src[c]);
+            const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(C)) + 1e-8f);
+            for (int c = 0; c < C; ++c) {
+                const float val = src[c] * inv;
+                dst[c] = val / (1.0f + std::exp(-val));
+            }
+        }
+    };
+    auto& pool = CpuThreadPool::instance();
+    if (pool.num_threads() > 1 && n_vox >= 256) {
+        pool.parallel_for(0, n_vox, std::max<int64_t>(64, n_vox / (pool.num_threads() * 4)), run_vox);
+    } else {
+        run_vox(0, n_vox);
+    }
+}
+
+void ltx_layer_norm(const std::vector<float>& x,
+                    int                       n_vox,
+                    int                       C,
+                    const std::vector<float>* weight,
+                    const std::vector<float>* bias,
+                    std::vector<float>&       out,
+                    float                     eps = 1e-6f) {
+    out.resize(static_cast<size_t>(n_vox) * static_cast<size_t>(C));
+    const float* wp = (weight && static_cast<int>(weight->size()) >= C) ? weight->data() : nullptr;
+    const float* bp = (bias && static_cast<int>(bias->size()) >= C) ? bias->data() : nullptr;
+    auto run_vox = [&](int64_t vb, int64_t ve) {
+        for (int64_t v = vb; v < ve; ++v) {
+            const float* src = x.data() + static_cast<size_t>(v) * static_cast<size_t>(C);
+            float*       dst = out.data() + static_cast<size_t>(v) * static_cast<size_t>(C);
+            double mean = 0.0;
+            for (int c = 0; c < C; ++c) mean += static_cast<double>(src[c]);
+            mean /= static_cast<double>(C);
+            double var = 0.0;
+            for (int c = 0; c < C; ++c) {
+                const double d = static_cast<double>(src[c]) - mean;
+                var += d * d;
+            }
+            const float inv = 1.0f / std::sqrt(static_cast<float>(var / static_cast<double>(C)) + eps);
+            const float mf  = static_cast<float>(mean);
+            for (int c = 0; c < C; ++c) {
+                const float n = (src[c] - mf) * inv;
+                dst[c] = n * (wp ? wp[c] : 1.0f) + (bp ? bp[c] : 0.0f);
+            }
+        }
+    };
+    auto& pool = CpuThreadPool::instance();
+    if (pool.num_threads() > 1 && n_vox >= 256) {
+        pool.parallel_for(0, n_vox, std::max<int64_t>(64, n_vox / (pool.num_threads() * 4)), run_vox);
+    } else {
+        run_vox(0, n_vox);
+    }
+}
+
+// Pad [T, H, W, C] -> [T + 2, H + 2, W + 2, C] + 2 guard rows:
+//   temporal: symmetric replicate (VideoVAE version=0 has causal=False!)
+//   spatial:  reflect padding (VideoVAE version=0 has spatial_padding_mode="reflect"!)
+void ltx_pad_symmetric_reflect(const std::vector<float>& x,
+                               int                       T,
+                               int                       H,
+                               int                       W,
+                               int                       C,
+                               std::vector<float>&       x_pad) {
+    const int T_pad = T + 2;
+    const int H_pad = H + 2;
+    const int W_pad = W + 2;
+    const size_t row_w_elems   = static_cast<size_t>(W) * static_cast<size_t>(C);
+    const size_t pad_row_elems = static_cast<size_t>(W_pad) * static_cast<size_t>(C);
+    const size_t total_elems   = (static_cast<size_t>(T_pad) * static_cast<size_t>(H_pad) + 2u) * pad_row_elems;
+    x_pad.resize(total_elems);
+    // Zero only the 2 trailing guard rows
+    std::memset(x_pad.data() + static_cast<size_t>(T_pad) * static_cast<size_t>(H_pad) * pad_row_elems,
+                0, 2u * pad_row_elems * sizeof(float));
+
+    const int x_ref_lo = (W > 1) ? 1 : 0;
+    const int x_ref_hi = (W > 1) ? (W - 2) : 0;
+
+    auto pad_frames = [&](int64_t tpb, int64_t tpe) {
+        for (int64_t tp = tpb; tp < tpe; ++tp) {
+            const int ti = std::clamp(static_cast<int>(tp) - 1, 0, T - 1);
+            const float* frame_src = x.data() + static_cast<size_t>(ti) * static_cast<size_t>(H) * row_w_elems;
+            float*       frame_dst = x_pad.data() + static_cast<size_t>(tp) * static_cast<size_t>(H_pad) * pad_row_elems;
+            for (int yp = 0; yp < H_pad; ++yp) {
+                int yi = yp - 1;
+                if (yi < 0)       yi = (H > 1) ? 1 : 0;
+                else if (yi >= H) yi = (H > 1) ? (H - 2) : 0;
+                const float* src_row = frame_src + static_cast<size_t>(yi) * row_w_elems;
+                float*       dst_row = frame_dst + static_cast<size_t>(yp) * pad_row_elems;
+                // Left reflect pixel (xp = 0)
+                std::memcpy(dst_row, src_row + static_cast<size_t>(x_ref_lo) * static_cast<size_t>(C),
+                            static_cast<size_t>(C) * sizeof(float));
+                // Interior [xp = 1 .. W]
+                std::memcpy(dst_row + static_cast<size_t>(C), src_row, row_w_elems * sizeof(float));
+                // Right reflect pixel (xp = W + 1)
+                std::memcpy(dst_row + static_cast<size_t>(W + 1) * static_cast<size_t>(C),
+                            src_row + static_cast<size_t>(x_ref_hi) * static_cast<size_t>(C),
+                            static_cast<size_t>(C) * sizeof(float));
+            }
+        }
+    };
+    auto& pool = CpuThreadPool::instance();
+    if (pool.num_threads() > 1 && T_pad >= 4 && total_elems >= 65536u) {
+        pool.parallel_for(0, T_pad, std::max<int64_t>(1, T_pad / pool.num_threads()), pad_frames);
+    } else {
+        pad_frames(0, T_pad);
+    }
+}
+
+} // namespace
+
+LtxCausal3DVaeDecoder::~LtxCausal3DVaeDecoder() {
+    unload();
+}
 
 bool LtxCausal3DVaeDecoder::load(const std::string& vae_path, std::string* out_err) {
     unload();
@@ -1567,7 +1765,9 @@ bool LtxCausal3DVaeDecoder::load(const std::string& vae_path, std::string* out_e
         if (out_err) *out_err = "Failed to load LTX-Video VAE '" + vae_path + "': " + io_err;
         return false;
     }
-    loaded_path_ = vae_path;
+    loaded_path_  = vae_path;
+    gpu_owner_id_ = g_ltx_vae_owner_seq.fetch_add(1, std::memory_order_relaxed);
+
     for (const auto& td : parsed.tensors) {
         // Decoder-only: skip encoder.* tensors (~50% of video VAE safetensors) to halve peak RAM & load time
         if (td.name.rfind("encoder.", 0) == 0 || td.name.rfind("vae.encoder.", 0) == 0) {
@@ -1605,16 +1805,112 @@ bool LtxCausal3DVaeDecoder::load(const std::string& vae_path, std::string* out_e
             break;
         }
     }
+
+    // Detect full 99-tensor Lightricks LTX-Video-VAE-BF16 decoder and pre-pack all conv weights once!
+    const bool has_blocks =
+        (weights_.count("decoder.up_blocks.0.res_blocks.0.conv1.conv.weight") > 0 ||
+         weights_.count("vae.decoder.up_blocks.0.res_blocks.0.conv1.conv.weight") > 0) &&
+        (weights_.count("decoder.conv_out.conv.weight") > 0 ||
+         weights_.count("vae.decoder.conv_out.conv.weight") > 0);
+
+    if (has_blocks) {
+        std::vector<std::string> packed_raw_keys;
+        for (const auto& kv : weights_) {
+            const std::string norm_k = strip_vae_prefix(kv.first);
+            if (norm_k.rfind("decoder.", 0) != 0) continue;
+
+            // Norm3 LayerNorm weights/biases
+            if (norm_k.find(".norm3.norm.") != std::string::npos) {
+                norm_weights_[norm_k] = kv.second;
+                continue;
+            }
+            // Conv weights (5D [kW, kH, kT, C_in, C_out] in llmoo reversed dims; data is C-contiguous [C_out, C_in, kT, kH, kW])
+            if (norm_k.size() > 7 && norm_k.compare(norm_k.size() - 7, 7, ".weight") == 0) {
+                auto sit = shapes_.find(kv.first);
+                if (sit == shapes_.end() || sit->second.size() != 5) continue;
+                const int kw    = static_cast<int>(sit->second[0]);
+                const int kh    = static_cast<int>(sit->second[1]);
+                const int kt    = static_cast<int>(sit->second[2]);
+                const int c_in  = static_cast<int>(sit->second[3]);
+                const int c_out = static_cast<int>(sit->second[4]);
+                const size_t expected_sz = static_cast<size_t>(c_out) * c_in * kt * kh * kw;
+                if (kv.second.size() < expected_sz) continue;
+
+                const std::string base = norm_k.substr(0, norm_k.size() - 7); // strip ".weight"
+                PackedConv3d pc;
+                pc.c_out     = c_out;
+                pc.c_in      = c_in;
+                pc.kt        = kt;
+                pc.kh        = kh;
+                pc.kw        = kw;
+                pc.cache_key = g_ltx_vae_key_seq.fetch_add(1, std::memory_order_relaxed);
+                pc.w_taps.resize(expected_sz);
+
+                const float* src = kv.second.data();
+                if (kt == 1 && kh == 1 && kw == 1) {
+                    std::memcpy(pc.w_taps.data(), src, expected_sz * sizeof(float));
+                } else {
+                    // Pack PyTorch [C_out, C_in, kT, kH, kW] -> [kT*kH*kW, C_out, C_in] for strided-batched GPU/BLAS conv
+                    const size_t tap_stride = static_cast<size_t>(c_out) * static_cast<size_t>(c_in);
+                    for (int oc = 0; oc < c_out; ++oc) {
+                        for (int ic = 0; ic < c_in; ++ic) {
+                            const float* ksrc = src + (static_cast<size_t>(oc) * c_in + ic) * static_cast<size_t>(kt * kh * kw);
+                            for (int dt = 0; dt < kt; ++dt) {
+                                for (int dy = 0; dy < kh; ++dy) {
+                                    for (int dx = 0; dx < kw; ++dx) {
+                                        const int tap = (dt * kh + dy) * kw + dx;
+                                        pc.w_taps[static_cast<size_t>(tap) * tap_stride +
+                                                  static_cast<size_t>(oc) * c_in + ic] = ksrc[tap];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Attach matching bias
+                const std::string bkey_raw = kv.first.substr(0, kv.first.size() - 7) + ".bias";
+                if (auto bit = weights_.find(bkey_raw); bit != weights_.end()) {
+                    pc.bias = bit->second;
+                    packed_raw_keys.push_back(bkey_raw);
+                }
+                packed_convs_[base] = std::move(pc);
+                packed_raw_keys.push_back(kv.first);
+            }
+        }
+        // Verify core decoder graph tensors are present
+        has_full_ltx_weights_ =
+            packed_convs_.count("decoder.conv_in.conv") > 0 &&
+            packed_convs_.count("decoder.up_blocks.2.conv.conv") > 0 &&
+            packed_convs_.count("decoder.up_blocks.4.conv_shortcut") > 0 &&
+            packed_convs_.count("decoder.up_blocks.5.conv.conv") > 0 &&
+            packed_convs_.count("decoder.up_blocks.7.conv_shortcut") > 0 &&
+            packed_convs_.count("decoder.up_blocks.8.conv.conv") > 0 &&
+            packed_convs_.count("decoder.up_blocks.9.res_blocks.3.conv2.conv") > 0 &&
+            packed_convs_.count("decoder.conv_out.conv") > 0;
+        if (has_full_ltx_weights_) {
+            // Release raw duplicate weight copies to halve resident RAM
+            for (const auto& rk : packed_raw_keys) weights_.erase(rk);
+        }
+    }
+
     loaded_ = true;
     return true;
 }
 
 void LtxCausal3DVaeDecoder::unload() {
+    if (gpu_owner_id_ != 0) {
+        codec_host_release_gpu_weights(gpu_owner_id_);
+        gpu_owner_id_ = 0;
+    }
+    packed_convs_.clear();
+    norm_weights_.clear();
     weights_.clear();
     shapes_.clear();
     latents_mean_.clear();
     latents_std_.clear();
     loaded_path_.clear();
+    has_full_ltx_weights_ = false;
     loaded_ = false;
 }
 
@@ -1641,24 +1937,26 @@ std::vector<float> LtxCausal3DVaeDecoder::depth_to_space_3d(const std::vector<fl
     const int w_out  = w_in * pw;
 
     std::vector<float> out(static_cast<size_t>(t_out) * h_out * w_out * c_out, 0.0f);
-    for (int ti = 0; ti < t_in; ++ti) {
-        for (int yi = 0; yi < h_in; ++yi) {
-            for (int xi = 0; xi < w_in; ++xi) {
-                const size_t src_base = (((static_cast<size_t>(ti) * h_in + yi) * w_in + xi) * c_in);
-                for (int dt = 0; dt < pt; ++dt) {
-                    const int to_full = ti * pt + dt;
-                    if (to_full < t_drop) continue;
-                    const int to = to_full - t_drop;
-                    for (int dy = 0; dy < ph; ++dy) {
-                        const int yo = yi * ph + dy;
-                        for (int dx = 0; dx < pw; ++dx) {
-                            const int xo = xi * pw + dx;
-                            const size_t dst_base = (((static_cast<size_t>(to) * h_out + yo) * w_out + xo) * c_out);
-                            for (int c = 0; c < c_out; ++c) {
-                                // Channel packing: ((c * pt + dt) * ph + dy) * pw + dx
-                                const size_t ic = (((static_cast<size_t>(c) * pt + dt) * ph + dy) * pw + dx);
-                                if (src_base + ic < x.size()) {
-                                    out[dst_base + c] = x[src_base + ic];
+    auto run_t = [&](int64_t tb, int64_t te) {
+        for (int ti = static_cast<int>(tb); ti < static_cast<int>(te); ++ti) {
+            for (int yi = 0; yi < h_in; ++yi) {
+                for (int xi = 0; xi < w_in; ++xi) {
+                    const size_t src_base = (((static_cast<size_t>(ti) * h_in + yi) * w_in + xi) * c_in);
+                    for (int dt = 0; dt < pt; ++dt) {
+                        const int to_full = ti * pt + dt;
+                        if (to_full < t_drop) continue;
+                        const int to = to_full - t_drop;
+                        for (int dy = 0; dy < ph; ++dy) {
+                            const int yo = yi * ph + dy;
+                            for (int dx = 0; dx < pw; ++dx) {
+                                const int xo = xi * pw + dx;
+                                const size_t dst_base = (((static_cast<size_t>(to) * h_out + yo) * w_out + xo) * c_out);
+                                for (int c = 0; c < c_out; ++c) {
+                                    // Channel packing: ((c * pt + dt) * ph + dy) * pw + dx
+                                    const size_t ic = (((static_cast<size_t>(c) * pt + dt) * ph + dy) * pw + dx);
+                                    if (src_base + ic < x.size()) {
+                                        out[dst_base + c] = x[src_base + ic];
+                                    }
                                 }
                             }
                         }
@@ -1666,8 +1964,263 @@ std::vector<float> LtxCausal3DVaeDecoder::depth_to_space_3d(const std::vector<fl
                 }
             }
         }
+    };
+    auto& pool = CpuThreadPool::instance();
+    if (pool.num_threads() > 1 && t_in >= 2 && out.size() >= 65536u) {
+        pool.parallel_for(0, t_in, 1, run_t);
+    } else {
+        run_t(0, t_in);
     }
     return out;
+}
+
+bool LtxCausal3DVaeDecoder::decode_full_ltx_f32(const std::vector<float>& latents,
+                                                int                       t_lat,
+                                                int                       h_lat,
+                                                int                       w_lat,
+                                                int                       c_lat,
+                                                std::vector<float>&       out_rgb_f32,
+                                                int&                      out_t,
+                                                int&                      out_h,
+                                                int&                      out_w) const {
+    if (!has_full_ltx_weights_ || t_lat <= 0 || h_lat <= 0 || w_lat <= 0 || c_lat <= 0) return false;
+
+    auto find_conv = [&](const std::string& key) -> const PackedConv3d* {
+        auto it = packed_convs_.find(key);
+        return (it != packed_convs_.end()) ? &it->second : nullptr;
+    };
+    auto find_norm = [&](const std::string& key) -> const std::vector<float>* {
+        auto it = norm_weights_.find(key);
+        return (it != norm_weights_.end()) ? &it->second : nullptr;
+    };
+
+    std::vector<float> x_pad;
+    auto run_conv3 = [&](const std::vector<float>& in, int T, int H, int W,
+                         const std::string& key, std::vector<float>& out) -> bool {
+        const PackedConv3d* c = find_conv(key);
+        if (!c || c->kt != 3 || c->kh != 3 || c->kw != 3) return false;
+        ltx_pad_symmetric_reflect(in, T, H, W, c->c_in, x_pad);
+        out.resize(static_cast<size_t>(T) * H * W * c->c_out);
+        return codec_host_conv3d_3x3x3_f32(
+            x_pad.data(), T, H, W, c->c_in, c->c_out,
+            c->w_taps.data(), gpu_owner_id_, c->cache_key,
+            c->bias.empty() ? nullptr : c->bias.data(),
+            out.data());
+    };
+
+    auto run_conv1 = [&](const std::vector<float>& in, int n_vox,
+                         const std::string& key, std::vector<float>& out) -> bool {
+        const PackedConv3d* c = find_conv(key);
+        if (!c || c->kt != 1 || c->kh != 1 || c->kw != 1) return false;
+        out.resize(static_cast<size_t>(n_vox) * c->c_out);
+        return codec_host_matmul_f32(
+            in.data(), c->w_taps.data(),
+            c->bias.empty() ? nullptr : c->bias.data(),
+            n_vox, c->c_out, c->c_in, /*b_transposed=*/true, out.data(), nullptr);
+    };
+
+    // 1. Per-channel latent un-normalization: z = z * std + mean
+    const int n_vox_0 = t_lat * h_lat * w_lat;
+    std::vector<float> z(static_cast<size_t>(n_vox_0) * static_cast<size_t>(c_lat));
+    for (int v = 0; v < n_vox_0; ++v) {
+        const float* src = latents.data() + static_cast<size_t>(v) * c_lat;
+        float*       dst = z.data() + static_cast<size_t>(v) * c_lat;
+        for (int ch = 0; ch < c_lat; ++ch) {
+            const float mean = (static_cast<size_t>(ch) < latents_mean_.size()) ? latents_mean_[ch] : 0.0f;
+            const float stdv = (static_cast<size_t>(ch) < latents_std_.size())  ? latents_std_[ch]  : 1.0f;
+            dst[ch] = src[ch] * stdv + mean;
+        }
+    }
+
+    // Fast path: 100% GPU-resident BF16+FP32 ROCm LTX-Video VAE (zero intermediate PCIe transfers!)
+    if (codec_host_gpu_available()) {
+        auto fill_conv = [&](const std::string& key, LtxVaeConvDesc& dst) -> bool {
+            const PackedConv3d* c = find_conv(key);
+            if (!c) return false;
+            dst.w_taps    = c->w_taps.data();
+            dst.bias      = c->bias.empty() ? nullptr : c->bias.data();
+            dst.c_in      = c->c_in;
+            dst.c_out     = c->c_out;
+            dst.k         = c->kt;
+            dst.cache_key = c->cache_key;
+            return true;
+        };
+        auto fill_norm = [&](const std::string& pfx, int dim, uint64_t key_salt, LtxVaeNormDesc& dst) {
+            const auto* w = find_norm(pfx + ".norm3.norm.weight");
+            const auto* b = find_norm(pfx + ".norm3.norm.bias");
+            dst.weight    = (w && !w->empty()) ? w->data() : nullptr;
+            dst.bias      = (b && !b->empty()) ? b->data() : nullptr;
+            dst.dim       = dim;
+            dst.cache_key = (gpu_owner_id_ << 16) ^ key_salt;
+        };
+        LtxVaeGpuGraph g;
+        g.owner_id = gpu_owner_id_;
+        bool g_ok = fill_conv("decoder.conv_in.conv", g.conv_in) &&
+                    fill_conv("decoder.up_blocks.2.conv.conv", g.up2_conv) &&
+                    fill_conv("decoder.up_blocks.4.conv1.conv", g.up4_c1) &&
+                    fill_conv("decoder.up_blocks.4.conv2.conv", g.up4_c2) &&
+                    fill_conv("decoder.up_blocks.4.conv_shortcut", g.up4_sc) &&
+                    fill_conv("decoder.up_blocks.5.conv.conv", g.up5_conv) &&
+                    fill_conv("decoder.up_blocks.7.conv1.conv", g.up7_c1) &&
+                    fill_conv("decoder.up_blocks.7.conv2.conv", g.up7_c2) &&
+                    fill_conv("decoder.up_blocks.7.conv_shortcut", g.up7_sc) &&
+                    fill_conv("decoder.up_blocks.8.conv.conv", g.up8_conv) &&
+                    fill_conv("decoder.conv_out.conv", g.conv_out);
+        for (int r = 0; r < 4 && g_ok; ++r) {
+            g_ok = g_ok && fill_conv("decoder.up_blocks.0.res_blocks." + std::to_string(r) + ".conv1.conv", g.up0_c1[r]) &&
+                           fill_conv("decoder.up_blocks.0.res_blocks." + std::to_string(r) + ".conv2.conv", g.up0_c2[r]) &&
+                           fill_conv("decoder.up_blocks.9.res_blocks." + std::to_string(r) + ".conv1.conv", g.up9_c1[r]) &&
+                           fill_conv("decoder.up_blocks.9.res_blocks." + std::to_string(r) + ".conv2.conv", g.up9_c2[r]);
+        }
+        for (int r = 0; r < 3 && g_ok; ++r) {
+            g_ok = g_ok && fill_conv("decoder.up_blocks.1.res_blocks." + std::to_string(r) + ".conv1.conv", g.up1_c1[r]) &&
+                           fill_conv("decoder.up_blocks.1.res_blocks." + std::to_string(r) + ".conv2.conv", g.up1_c2[r]) &&
+                           fill_conv("decoder.up_blocks.3.res_blocks." + std::to_string(r) + ".conv1.conv", g.up3_c1[r]) &&
+                           fill_conv("decoder.up_blocks.3.res_blocks." + std::to_string(r) + ".conv2.conv", g.up3_c2[r]) &&
+                           fill_conv("decoder.up_blocks.6.res_blocks." + std::to_string(r) + ".conv1.conv", g.up6_c1[r]) &&
+                           fill_conv("decoder.up_blocks.6.res_blocks." + std::to_string(r) + ".conv2.conv", g.up6_c2[r]);
+        }
+        fill_norm("decoder.up_blocks.4", 512, 0x4004ULL, g.up4_norm3);
+        fill_norm("decoder.up_blocks.7", 256, 0x7007ULL, g.up7_norm3);
+
+        if (g_ok) {
+            out_t = std::max(1, 8 * t_lat - 7);
+            out_h = h_lat * 32;
+            out_w = w_lat * 32;
+            out_rgb_f32.resize(static_cast<size_t>(out_t) * out_h * out_w * 3u);
+            if (codec_host_run_ltx_vae_gpu(g, z.data(), t_lat, h_lat, w_lat, c_lat, out_rgb_f32.data())) {
+                return true;
+            }
+        }
+    }
+
+    int T = t_lat, H = h_lat, W = w_lat;
+    std::vector<float> x, h, h2, sc_in, sc;
+
+    // 2. decoder.conv_in.conv (128 -> 512)
+    if (!run_conv3(z, T, H, W, "decoder.conv_in.conv", x)) return false;
+    z.clear();
+    z.shrink_to_fit();
+
+    auto run_res_same = [&](const std::string& pfx, int C) -> bool {
+        const int nv = T * H * W;
+        ltx_pixel_norm_silu(x, nv, C, h);
+        if (!run_conv3(h, T, H, W, pfx + ".conv1.conv", h2)) return false;
+        ltx_pixel_norm_silu(h2, nv, C, h);
+        if (!run_conv3(h, T, H, W, pfx + ".conv2.conv", h2)) return false;
+        const size_t n = x.size();
+        for (size_t i = 0; i < n; ++i) x[i] += h2[i];
+        return true;
+    };
+
+    auto run_res_halve = [&](const std::string& pfx, int C_in, int C_out) -> bool {
+        const int nv = T * H * W;
+        ltx_pixel_norm_silu(x, nv, C_in, h);
+        if (!run_conv3(h, T, H, W, pfx + ".conv1.conv", h2)) return false;
+        ltx_pixel_norm_silu(h2, nv, C_out, h);
+        if (!run_conv3(h, T, H, W, pfx + ".conv2.conv", h2)) return false;
+
+        // Shortcut branch: LayerNorm(norm3.norm, eps=1e-6) -> conv_shortcut(1x1x1)
+        const auto* n3_w = find_norm(pfx + ".norm3.norm.weight");
+        const auto* n3_b = find_norm(pfx + ".norm3.norm.bias");
+        ltx_layer_norm(x, nv, C_in, n3_w, n3_b, sc_in, 1e-6f);
+        if (!run_conv1(sc_in, nv, pfx + ".conv_shortcut", sc)) return false;
+        x.resize(sc.size());
+        for (size_t i = 0; i < sc.size(); ++i) x[i] = sc[i] + h2[i];
+        return true;
+    };
+
+    auto run_d2s_up = [&](const std::string& pfx, int C) -> bool {
+        if (!run_conv3(x, T, H, W, pfx + ".conv.conv", h)) return false;
+        x = depth_to_space_3d(h, T, H, W, C, 2, 2, 2, /*trim_first_causal=*/true);
+        T = std::max(1, T * 2 - 1);
+        H *= 2;
+        W *= 2;
+        return !x.empty();
+    };
+
+    // 3. up_blocks.0 (4x ResBlock 512->512) & up_blocks.1 (3x ResBlock 512->512)
+    for (int r = 0; r < 4; ++r) {
+        if (!run_res_same("decoder.up_blocks.0.res_blocks." + std::to_string(r), 512)) return false;
+    }
+    for (int r = 0; r < 3; ++r) {
+        if (!run_res_same("decoder.up_blocks.1.res_blocks." + std::to_string(r), 512)) return false;
+    }
+
+    // 4. up_blocks.2 (DepthToSpace 2x2x2, 512->4096 -> [2T-1, 2H, 2W, 512])
+    if (!run_d2s_up("decoder.up_blocks.2", 512)) return false;
+
+    // 5. up_blocks.3 (3x ResBlock 512->512) & up_blocks.4 (ResBlock 512->256 with norm3 + conv_shortcut)
+    for (int r = 0; r < 3; ++r) {
+        if (!run_res_same("decoder.up_blocks.3.res_blocks." + std::to_string(r), 512)) return false;
+    }
+    if (!run_res_halve("decoder.up_blocks.4", 512, 256)) return false;
+
+    // 6. up_blocks.5 (DepthToSpace 2x2x2, 256->2048 -> [2T-1, 2H, 2W, 256])
+    if (!run_d2s_up("decoder.up_blocks.5", 256)) return false;
+
+    // 7. up_blocks.6 (3x ResBlock 256->256) & up_blocks.7 (ResBlock 256->128 with norm3 + conv_shortcut)
+    for (int r = 0; r < 3; ++r) {
+        if (!run_res_same("decoder.up_blocks.6.res_blocks." + std::to_string(r), 256)) return false;
+    }
+    if (!run_res_halve("decoder.up_blocks.7", 256, 128)) return false;
+
+    // 8. up_blocks.8 (DepthToSpace 2x2x2, 128->1024 -> [2T-1, 2H, 2W, 128])
+    if (!run_d2s_up("decoder.up_blocks.8", 128)) return false;
+
+    // 9. up_blocks.9 (4x ResBlock 128->128)
+    for (int r = 0; r < 4; ++r) {
+        if (!run_res_same("decoder.up_blocks.9.res_blocks." + std::to_string(r), 128)) return false;
+    }
+
+    // 10. Output head: PixelNorm(1e-8) -> SiLU -> decoder.conv_out.conv (128 -> 48)
+    ltx_pixel_norm_silu(x, T * H * W, 128, h);
+    if (!run_conv3(h, T, H, W, "decoder.conv_out.conv", h2)) return false;
+
+    // 11. Exact Lightricks unpatchify(4, 1):
+    //     PyTorch rearrange: b (c p r q) f h w -> b c (f p) (h q) (w r), p=1, r=4(dx), q=4(dy)
+    //     => channel index = (c * 4 + dx) * 4 + dy !
+    out_t = T;
+    out_h = H * 4;
+    out_w = W * 4;
+    out_rgb_f32.resize(static_cast<size_t>(out_t) * out_h * out_w * 3u);
+    auto unpatch_frames = [&](int64_t tb, int64_t te) {
+        for (int t = static_cast<int>(tb); t < static_cast<int>(te); ++t) {
+            for (int y = 0; y < H; ++y) {
+                for (int x_i = 0; x_i < W; ++x_i) {
+                    const float* src = h2.data() + ((static_cast<size_t>(t) * H + y) * W + x_i) * 48u;
+                    for (int dy = 0; dy < 4; ++dy) {
+                        const int yo = y * 4 + dy;
+                        float* dst_row = out_rgb_f32.data() + ((static_cast<size_t>(t) * out_h + yo) * out_w + x_i * 4) * 3u;
+                        for (int dx = 0; dx < 4; ++dx) {
+                            dst_row[dx * 3 + 0] = src[(0 * 4 + dx) * 4 + dy];
+                            dst_row[dx * 3 + 1] = src[(1 * 4 + dx) * 4 + dy];
+                            dst_row[dx * 3 + 2] = src[(2 * 4 + dx) * 4 + dy];
+                        }
+                    }
+                }
+            }
+        }
+    };
+    auto& pool = CpuThreadPool::instance();
+    if (pool.num_threads() > 1 && T >= 2) {
+        pool.parallel_for(0, T, 1, unpatch_frames);
+    } else {
+        unpatch_frames(0, T);
+    }
+    return true;
+}
+
+bool LtxCausal3DVaeDecoder::decode_f32(const std::vector<float>& latents,
+                                       int                       t_lat,
+                                       int                       h_lat,
+                                       int                       w_lat,
+                                       int                       c_lat,
+                                       std::vector<float>&       out_rgb_f32,
+                                       int&                      out_t,
+                                       int&                      out_h,
+                                       int&                      out_w) const {
+    return decode_full_ltx_f32(latents, t_lat, h_lat, w_lat, c_lat, out_rgb_f32, out_t, out_h, out_w);
 }
 
 bool LtxCausal3DVaeDecoder::decode(const std::vector<float>&          latents,
@@ -1687,6 +2240,67 @@ bool LtxCausal3DVaeDecoder::decode(const std::vector<float>&          latents,
 
     const int full_out_t = output_frames_for_latent_t(t_lat, 8);
     const int emit_t     = (target_frames > 0) ? std::min(target_frames, full_out_t) : full_out_t;
+
+    // 100% REAL 99-tensor Lightricks LTX-Video-VAE-BF16 forward pass when full decoder weights are loaded!
+    if (loaded_ && has_full_ltx_weights_) {
+        std::vector<float> rgb_f32;
+        int dec_t = 0, dec_h = 0, dec_w = 0;
+        if (!decode_full_ltx_f32(latents, t_lat, h_lat, w_lat, c_lat, rgb_f32, dec_t, dec_h, dec_w)) {
+            return false;
+        }
+        if (out_used_synthetic) *out_used_synthetic = false;
+        const int n_emit = std::min(emit_t, dec_t);
+        out_frames_rgb.resize(static_cast<size_t>(n_emit));
+        const size_t frame_elems = static_cast<size_t>(dec_h) * dec_w * 3u;
+
+        auto quantize_frames = [&](int64_t fb, int64_t fe) {
+            for (int f = static_cast<int>(fb); f < static_cast<int>(fe); ++f) {
+                const float* src = rgb_f32.data() + static_cast<size_t>(f) * frame_elems;
+                std::vector<uint8_t> rgb(static_cast<size_t>(out_h) * out_w * 3u);
+                if (out_h == dec_h && out_w == dec_w) {
+                    const size_t n_pix = frame_elems;
+                    for (size_t i = 0; i < n_pix; ++i) {
+                        const float clamped = std::clamp((src[i] + 1.0f) * 0.5f, 0.0f, 1.0f);
+                        rgb[i] = static_cast<uint8_t>(clamped * 255.0f + 0.5f);
+                    }
+                } else {
+                    for (int y = 0; y < out_h; ++y) {
+                        const float sy = (static_cast<float>(y) + 0.5f) * static_cast<float>(dec_h) / static_cast<float>(out_h) - 0.5f;
+                        const int   y0 = std::clamp(static_cast<int>(std::floor(sy)), 0, dec_h - 1);
+                        const int   y1 = std::min(dec_h - 1, y0 + 1);
+                        const float fy = std::clamp(sy - static_cast<float>(y0), 0.0f, 1.0f);
+                        for (int x = 0; x < out_w; ++x) {
+                            const float sx = (static_cast<float>(x) + 0.5f) * static_cast<float>(dec_w) / static_cast<float>(out_w) - 0.5f;
+                            const int   x0 = std::clamp(static_cast<int>(std::floor(sx)), 0, dec_w - 1);
+                            const int   x1 = std::min(dec_w - 1, x0 + 1);
+                            const float fx = std::clamp(sx - static_cast<float>(x0), 0.0f, 1.0f);
+                            const size_t dst_i = (static_cast<size_t>(y) * out_w + x) * 3u;
+                            for (int ch = 0; ch < 3; ++ch) {
+                                const float c00 = src[(static_cast<size_t>(y0) * dec_w + x0) * 3u + ch];
+                                const float c10 = src[(static_cast<size_t>(y0) * dec_w + x1) * 3u + ch];
+                                const float c01 = src[(static_cast<size_t>(y1) * dec_w + x0) * 3u + ch];
+                                const float c11 = src[(static_cast<size_t>(y1) * dec_w + x1) * 3u + ch];
+                                const float v   = (c00 * (1.0f - fx) + c10 * fx) * (1.0f - fy) +
+                                                  (c01 * (1.0f - fx) + c11 * fx) * fy;
+                                const float clamped = std::clamp((v + 1.0f) * 0.5f, 0.0f, 1.0f);
+                                rgb[dst_i + ch] = static_cast<uint8_t>(clamped * 255.0f + 0.5f);
+                            }
+                        }
+                    }
+                }
+                out_frames_rgb[static_cast<size_t>(f)] = std::move(rgb);
+            }
+        };
+        auto& pool = CpuThreadPool::instance();
+        if (pool.num_threads() > 1 && n_emit >= 2) {
+            pool.parallel_for(0, n_emit, 1, quantize_frames);
+        } else {
+            quantize_frames(0, n_emit);
+        }
+        return !out_frames_rgb.empty();
+    }
+
+    // Fast analytic fallback ONLY when unloaded or tiny synthetic unit-test VAE lacks full up_blocks
     if (out_used_synthetic) *out_used_synthetic = !loaded_;
 
     // Prepare calibrated / loaded causal 3D kernels for the 32x32x8 LTX depth-to-space pyramid:
@@ -2047,6 +2661,7 @@ bool VideoPipeline::compile_dit_ir(std::string* out_err) {
         if (out_err) *out_err = "Failed to build .oom IR for '" + arch_name + "'";
         return false;
     }
+    ArchRegistry::apply_ir_config(ir, dit_cfg_);
     TargetCapabilities caps = backend_ ? backend_->capabilities() : TargetCapabilities{};
     std::string comp_err;
     if (!compile_ir(ir, dit_cfg_, dit_weight_shapes_, caps, compiled_ir_, &comp_err)) {
@@ -2100,12 +2715,15 @@ void VideoPipeline::discover_ir_splits() {
 
 CompiledIR VideoPipeline::make_grid_compiled_ir(int grid_t, int grid_h, int grid_w,
                                                 int fps, int out_h, int out_w) const {
+    (void)out_h;
+    (void)out_w;
     CompiledIR copy = compiled_ir_;
-    const int hd = dit_cfg_.get_int("head_dim", (spec_.kind == VideoArchKind::LtxVideo) ? 64 : 128);
-    const int ltx_d_axis = 2 * std::max(1, hd / 6); // head_dim=64 -> [20, 20, 20] + 4 passthrough dims
-    const float ltx_scale_t = static_cast<float>(spec_.vae_stride_t) / static_cast<float>(std::max(1, fps));
-    const float ltx_scale_h = static_cast<float>(out_h) / static_cast<float>(std::max(1, grid_h * 64));
-    const float ltx_scale_w = static_cast<float>(out_w) / static_cast<float>(std::max(1, grid_w * 64));
+    // Exact Lightricks LTX-Video inner-dim centered 3D RoPE scales:
+    //   pixel_coords = [t * vae_stride_t / fps, h * vae_stride_h, w * vae_stride_w]
+    //   max_pos      = [20.0, 2048.0, 2048.0]
+    const float ltx_scale_t = static_cast<float>(spec_.vae_stride_t) / (static_cast<float>(std::max(1, fps)) * 20.0f);
+    const float ltx_scale_h = static_cast<float>(spec_.vae_stride_h) / 2048.0f;
+    const float ltx_scale_w = static_cast<float>(spec_.vae_stride_w) / 2048.0f;
 
     for (auto& nd : copy.ir.ops) {
         if (nd.op == OpType::ROPE_NEOX && nd.attr.rope_3d) {
@@ -2113,9 +2731,9 @@ CompiledIR VideoPipeline::make_grid_compiled_ir(int grid_t, int grid_h, int grid
             nd.attr.in_h = grid_h;
             nd.attr.in_w = grid_w;
             if (spec_.use_fractional_rope) {
-                nd.attr.rope_dim_t   = ltx_d_axis;
-                nd.attr.rope_dim_h   = ltx_d_axis;
-                nd.attr.rope_dim_w   = ltx_d_axis;
+                nd.attr.rope_dim_t   = -1; // sentinel for exact Lightricks inner-dim centered 3D RoPE
+                nd.attr.rope_dim_h   = -1;
+                nd.attr.rope_dim_w   = -1;
                 nd.attr.rope_scale_t = ltx_scale_t;
                 nd.attr.rope_scale_h = ltx_scale_h;
                 nd.attr.rope_scale_w = ltx_scale_w;
@@ -2212,10 +2830,12 @@ bool VideoPipeline::init_dit_synthetic(const ModelConfig& cfg,
 }
 
 bool VideoPipeline::init_t5(const std::string& t5_path, std::string* out_err) {
+    t5_path_ = t5_path;
     return t5_.load(t5_path, out_err);
 }
 
 bool VideoPipeline::init_vae(const std::string& vae_path, std::string* out_err) {
+    vae_path_ = vae_path;
     if (spec_.kind == VideoArchKind::LtxVideo) {
         return ltx_vae_.load(vae_path, out_err);
     }
@@ -2255,16 +2875,53 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     const int steps    = std::max(1, req.steps);
     const bool use_cfg = (req.cfg_scale > 1.0001f);
 
-    // 1. UMT5-XXL Text Encoding (with optional immediate unload to reclaim RAM/VRAM!)
+    // 1. Text Conditioning Encoder (Static built-in default or Arch-bound Dynamic Codec Plugin)
     const auto t_t5_0 = std::chrono::steady_clock::now();
     bool synth_t5 = false;
-    std::vector<float> ctx_pos = t5_.encode(req.prompt, l_txt, text_dim, &synth_t5);
+    const std::string arch_key = dit_cfg_.arch.empty() ? spec_.oom_arch : dit_cfg_.arch;
+    const std::string enc_spec = !encoder_plugin_override_.empty()
+                                     ? encoder_plugin_override_
+                                     : dit_cfg_.get_str("encoder_plugin", "");
+    const std::string dec_spec = !decoder_plugin_override_.empty()
+                                     ? decoder_plugin_override_
+                                     : dit_cfg_.get_str("decoder_plugin", "");
+
+    CodecPluginInfo enc_info;
+    const bool have_enc_plugin = resolve_codec_for_arch(
+        arch_key, LLMOO_CODEC_ROLE_ENCODER, LLMOO_CODEC_MODALITY_TEXT_COND, enc_spec, enc_info, nullptr);
+    if (have_enc_plugin) resolved_encoder_plugin_id_ = enc_info.plugin_id;
+    const bool use_external_enc =
+        have_enc_plugin &&
+        (!enc_info.is_static ||
+         (enc_info.plugin_id != "builtin_ltx_t5_encoder" && enc_info.plugin_id != "builtin_wan_t5_encoder"));
+
+    auto run_encoder_prompt = [&](const std::string& p_txt, bool* out_synth) -> std::vector<float> {
+        if (use_external_enc) {
+            std::string perr;
+            auto inst = create_codec_instance(enc_info, "", backend_.get(), &perr);
+            if (inst) {
+                if (!t5_path_.empty()) (void)inst->load_weights(t5_path_, {}, nullptr);
+                nlohmann::json pj = {{"prompt", p_txt}, {"seq_len", l_txt}, {"target_dim", text_dim}};
+                std::vector<CodecTensor> outs;
+                if (inst->process({}, pj.dump(), outs, &perr) && !outs.empty()) {
+                    auto vec = outs.front().to_f32_vec();
+                    if (vec.size() == static_cast<size_t>(l_txt) * static_cast<size_t>(text_dim)) {
+                        if (out_synth) *out_synth = false;
+                        return vec;
+                    }
+                }
+            }
+        }
+        return t5_.encode(p_txt, l_txt, text_dim, out_synth);
+    };
+
+    std::vector<float> ctx_pos = run_encoder_prompt(req.prompt, &synth_t5);
     std::vector<float> ctx_neg;
     if (use_cfg) {
         const std::string neg = req.negative_prompt.empty()
                                     ? "blurry, low quality, distorted, watermark, artifacts"
                                     : req.negative_prompt;
-        ctx_neg = t5_.encode(neg, l_txt, text_dim, nullptr);
+        ctx_neg = run_encoder_prompt(neg, nullptr);
     }
     if (req.unload_t5_after_encode && t5_.is_loaded()) {
         t5_.unload();
@@ -2333,7 +2990,11 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
                         : spec_.default_shift;
     }
     FlowMatchingScheduler scheduler;
-    scheduler.configure(steps, eff_shift, eff_sched);
+    if (spec_.kind == VideoArchKind::LtxVideo && !use_distilled) {
+        scheduler.configure_ltx_stretched(steps, l_vid, req.flow_shift, 0.1f, eff_sched);
+    } else {
+        scheduler.configure(steps, eff_shift, eff_sched);
+    }
 
     auto apply_boundary_marginal = [&](float sigma_val, bool is_final_step) {
         const float sig = std::clamp(sigma_val, 0.0f, 1.0f);
@@ -2398,7 +3059,8 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     TeaCacheController teacache;
     const bool is_14b = (dit_cfg_.get_int("n_embd", 1536) >= 4096);
     const bool use_wan_poly = !dit_synthetic_ && (spec_.kind == VideoArchKind::Wan21_T2V);
-    teacache.reset(req.teacache_threshold, steps, use_wan_poly, is_14b);
+    const bool use_ltx_cal  = !dit_synthetic_ && (spec_.kind == VideoArchKind::LtxVideo);
+    teacache.reset(req.teacache_threshold, steps, use_wan_poly, is_14b, use_ltx_cal);
 
     CompiledIR grid_ir = make_grid_compiled_ir(grid_t, grid_h, grid_w, std::max(1, req.fps), out_h, out_w);
     const int n_ops    = static_cast<int>(grid_ir.ir.ops.size());
@@ -2560,16 +3222,64 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     out_result.last_latent_slice.assign(latents.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(t_lat - 1) * slice_elems),
                                         latents.end());
 
-    // 5. 3D Causal Video VAE Decoding (Wan2.1 4x8x8 or LTX-Video 8x32x32 Depth-to-Space with temporal chunking)
+    // 5. 3D Causal Video VAE Decoding (Static built-in default or Arch-bound Dynamic Codec Plugin)
     const auto t_vae_0 = std::chrono::steady_clock::now();
     bool synth_vae = false;
     bool vae_ok    = false;
-    if (spec_.kind == VideoArchKind::LtxVideo) {
-        vae_ok = ltx_vae_.decode(latents, t_lat, h_lat, w_lat, c_lat, n_frames, out_w, out_h,
+
+    CodecPluginInfo dec_info;
+    const bool have_dec_plugin = resolve_codec_for_arch(
+        arch_key, LLMOO_CODEC_ROLE_DECODER, LLMOO_CODEC_MODALITY_VIDEO_LATENT_VAE, dec_spec, dec_info, nullptr);
+    if (have_dec_plugin) resolved_decoder_plugin_id_ = dec_info.plugin_id;
+    const bool use_external_dec =
+        have_dec_plugin &&
+        (!dec_info.is_static ||
+         (dec_info.plugin_id != "builtin_ltx_vae_decoder" && dec_info.plugin_id != "builtin_wan_vae_decoder"));
+
+    if (use_external_dec) {
+        std::string perr;
+        auto inst = create_codec_instance(dec_info, "", backend_.get(), &perr);
+        if (inst) {
+            if (!vae_path_.empty()) (void)inst->load_weights(vae_path_, {}, nullptr);
+            llmoo_c_tensor_view_t lat_view{};
+            lat_view.name      = "latents";
+            lat_view.data      = reinterpret_cast<const uint8_t*>(latents.data());
+            lat_view.byte_size = latents.size() * sizeof(float);
+            lat_view.dims[0]   = t_lat;
+            lat_view.dims[1]   = h_lat;
+            lat_view.dims[2]   = w_lat;
+            lat_view.dims[3]   = c_lat;
+            lat_view.n_dims    = 4;
+            lat_view.dtype     = static_cast<int32_t>(DType::F32);
+
+            nlohmann::json pj = {{"target_frames", n_frames}, {"out_w", out_w}, {"out_h", out_h}};
+            std::vector<CodecTensor> outs;
+            if (inst->process({lat_view}, pj.dump(), outs, &perr) && !outs.empty()) {
+                const auto& ot = outs.front();
+                const size_t frame_bytes = static_cast<size_t>(out_h) * static_cast<size_t>(out_w) * 3u;
+                if (frame_bytes > 0 && ot.bytes.size() >= frame_bytes) {
+                    const size_t nf = ot.bytes.size() / frame_bytes;
+                    out_result.frames_rgb.resize(nf);
+                    for (size_t f = 0; f < nf; ++f) {
+                        out_result.frames_rgb[f].assign(
+                            ot.bytes.data() + f * frame_bytes,
+                            ot.bytes.data() + (f + 1u) * frame_bytes);
+                    }
+                    vae_ok    = true;
+                    synth_vae = false;
+                }
+            }
+        }
+    }
+
+    if (!vae_ok) {
+        if (spec_.kind == VideoArchKind::LtxVideo) {
+            vae_ok = ltx_vae_.decode(latents, t_lat, h_lat, w_lat, c_lat, n_frames, out_w, out_h,
+                                     out_result.frames_rgb, &synth_vae);
+        } else {
+            vae_ok = vae_.decode(latents, t_lat, h_lat, w_lat, c_lat, n_frames, out_w, out_h,
                                  out_result.frames_rgb, &synth_vae);
-    } else {
-        vae_ok = vae_.decode(latents, t_lat, h_lat, w_lat, c_lat, n_frames, out_w, out_h,
-                             out_result.frames_rgb, &synth_vae);
+        }
     }
     if (!vae_ok) {
         if (out_err) *out_err = "3D Causal VAE decoding failed";
@@ -2946,6 +3656,215 @@ double VideoPipeline::latent_l2_distance(const std::vector<float>& a, const std:
         sum_sq += d * d;
     }
     return std::sqrt(sum_sq);
+}
+
+// ============================================================================
+// Built-In Static Video Codec Plugin Vtables (Priority = 50)
+// ============================================================================
+namespace {
+
+void emit_codec_err(llmoo_c_bytes_sink_fn sink, void* ctx, const std::string& msg) {
+    if (sink && !msg.empty()) sink(ctx, msg.data(), msg.size());
+}
+
+llmoo_codec_handle_t* t5_codec_create(const char*, size_t, const llmoo_codec_host_api_v1*) {
+    return reinterpret_cast<llmoo_codec_handle_t*>(new Umt5TextEncoder());
+}
+void t5_codec_destroy(llmoo_codec_handle_t* h) {
+    delete reinterpret_cast<Umt5TextEncoder*>(h);
+}
+int32_t t5_codec_load(llmoo_codec_handle_t*        h,
+                      const char*                  model_path,
+                      const llmoo_c_tensor_view_t* /*tensors*/,
+                      size_t                       /*n_tensors*/,
+                      llmoo_c_bytes_sink_fn        err_sink,
+                      void*                        err_ctx) {
+    auto* enc = reinterpret_cast<Umt5TextEncoder*>(h);
+    if (!enc) return 0;
+    if (!model_path || model_path[0] == '\0') return 1;
+    std::string err;
+    if (!enc->load(model_path, &err)) {
+        emit_codec_err(err_sink, err_ctx, err);
+        return 0;
+    }
+    return 1;
+}
+int32_t t5_codec_process(llmoo_codec_handle_t*          h,
+                         const llmoo_c_tensor_view_t*   /*inputs*/,
+                         size_t                         /*n_inputs*/,
+                         const char*                    params_json,
+                         size_t                         params_len,
+                         const llmoo_codec_host_api_v1* /*host_api*/,
+                         llmoo_codec_tensor_sink_fn     out_sink,
+                         void*                          out_ctx,
+                         llmoo_c_bytes_sink_fn          err_sink,
+                         void*                          err_ctx) {
+    auto* enc = reinterpret_cast<Umt5TextEncoder*>(h);
+    if (!enc || !out_sink) return 0;
+    std::string prompt;
+    int seq_len = 32, target_dim = 4096;
+    if (params_json && params_len > 0) {
+        try {
+            auto j = nlohmann::json::parse(params_json, params_json + params_len);
+            prompt     = j.value("prompt", std::string());
+            seq_len    = j.value("seq_len", 32);
+            target_dim = j.value("target_dim", 4096);
+        } catch (const std::exception& e) {
+            emit_codec_err(err_sink, err_ctx, e.what());
+            return 0;
+        }
+    }
+    auto emb = enc->encode(prompt, seq_len, target_dim, nullptr);
+    const int64_t dims[2] = {seq_len, target_dim};
+    return out_sink(out_ctx, "text_cond", dims, 2, static_cast<int32_t>(DType::F32),
+                    emb.data(), emb.size() * sizeof(float));
+}
+
+template <typename VaeType>
+llmoo_codec_handle_t* vae_codec_create(const char*, size_t, const llmoo_codec_host_api_v1*) {
+    return reinterpret_cast<llmoo_codec_handle_t*>(new VaeType());
+}
+template <typename VaeType>
+void vae_codec_destroy(llmoo_codec_handle_t* h) {
+    delete reinterpret_cast<VaeType*>(h);
+}
+template <typename VaeType>
+int32_t vae_codec_load(llmoo_codec_handle_t*        h,
+                       const char*                  model_path,
+                       const llmoo_c_tensor_view_t* /*tensors*/,
+                       size_t                       /*n_tensors*/,
+                       llmoo_c_bytes_sink_fn        err_sink,
+                       void*                        err_ctx) {
+    auto* dec = reinterpret_cast<VaeType*>(h);
+    if (!dec) return 0;
+    if (!model_path || model_path[0] == '\0') return 1;
+    std::string err;
+    if (!dec->load(model_path, &err)) {
+        emit_codec_err(err_sink, err_ctx, err);
+        return 0;
+    }
+    return 1;
+}
+template <typename VaeType>
+int32_t vae_codec_process(llmoo_codec_handle_t*          h,
+                          const llmoo_c_tensor_view_t*   inputs,
+                          size_t                         n_inputs,
+                          const char*                    params_json,
+                          size_t                         params_len,
+                          const llmoo_codec_host_api_v1* /*host_api*/,
+                          llmoo_codec_tensor_sink_fn     out_sink,
+                          void*                          out_ctx,
+                          llmoo_c_bytes_sink_fn          err_sink,
+                          void*                          err_ctx) {
+    auto* dec = reinterpret_cast<VaeType*>(h);
+    if (!dec || !inputs || n_inputs == 0 || !inputs[0].data || inputs[0].n_dims < 4 || !out_sink) {
+        emit_codec_err(err_sink, err_ctx, "VAE codec expects 4D float32 latent tensor [T, H, W, C]");
+        return 0;
+    }
+    const int t_lat = static_cast<int>(inputs[0].dims[0]);
+    const int h_lat = static_cast<int>(inputs[0].dims[1]);
+    const int w_lat = static_cast<int>(inputs[0].dims[2]);
+    const int c_lat = static_cast<int>(inputs[0].dims[3]);
+    int target_frames = 0, out_w = w_lat * 8, out_h = h_lat * 8;
+    if (params_json && params_len > 0) {
+        try {
+            auto j = nlohmann::json::parse(params_json, params_json + params_len);
+            target_frames = j.value("target_frames", 0);
+            out_w         = j.value("out_w", out_w);
+            out_h         = j.value("out_h", out_h);
+        } catch (const std::exception& e) {
+            emit_codec_err(err_sink, err_ctx, e.what());
+            return 0;
+        }
+    }
+    const size_t n_f32 = inputs[0].byte_size / sizeof(float);
+    std::vector<float> lat(n_f32);
+    if (n_f32 > 0) std::memcpy(lat.data(), inputs[0].data, n_f32 * sizeof(float));
+    std::vector<std::vector<uint8_t>> frames;
+    if (!dec->decode(lat, t_lat, h_lat, w_lat, c_lat, target_frames, out_w, out_h, frames, nullptr)) {
+        emit_codec_err(err_sink, err_ctx, "Built-in VAE decode failed");
+        return 0;
+    }
+    std::vector<uint8_t> flat;
+    const size_t frame_bytes = static_cast<size_t>(out_h) * static_cast<size_t>(out_w) * 3u;
+    flat.reserve(frames.size() * frame_bytes);
+    for (const auto& fr : frames) flat.insert(flat.end(), fr.begin(), fr.end());
+    const int64_t dims[4] = {static_cast<int64_t>(frames.size()), out_h, out_w, 3};
+    return out_sink(out_ctx, "frames_rgb", dims, 4, static_cast<int32_t>(DType::UNKNOWN), flat.data(), flat.size());
+}
+
+} // namespace
+
+const llmoo_codec_plugin_v1* builtin_ltx_t5_encoder_codec_plugin() {
+    static const llmoo_codec_plugin_v1 kVtable = {
+        LLMOO_CODEC_PLUGIN_ABI_VERSION,
+        sizeof(llmoo_codec_plugin_v1),
+        "builtin_ltx_t5_encoder",
+        "Built-in LTX-Video T5/UMT5 Text Encoder",
+        LLMOO_CODEC_ROLE_ENCODER,
+        LLMOO_CODEC_MODALITY_TEXT_COND,
+        "ltx_video,ltxv,ltx,ltx-video",
+        LLMOO_CODEC_PRIORITY_STATIC_DEFAULT,
+        &t5_codec_create,
+        &t5_codec_destroy,
+        &t5_codec_load,
+        &t5_codec_process,
+    };
+    return &kVtable;
+}
+
+const llmoo_codec_plugin_v1* builtin_ltx_vae_decoder_codec_plugin() {
+    static const llmoo_codec_plugin_v1 kVtable = {
+        LLMOO_CODEC_PLUGIN_ABI_VERSION,
+        sizeof(llmoo_codec_plugin_v1),
+        "builtin_ltx_vae_decoder",
+        "Built-in LTX-Video 99-Tensor 3D Causal VAE Decoder",
+        LLMOO_CODEC_ROLE_DECODER,
+        LLMOO_CODEC_MODALITY_VIDEO_LATENT_VAE,
+        "ltx_video,ltxv,ltx,ltx-video",
+        LLMOO_CODEC_PRIORITY_STATIC_DEFAULT,
+        &vae_codec_create<LtxCausal3DVaeDecoder>,
+        &vae_codec_destroy<LtxCausal3DVaeDecoder>,
+        &vae_codec_load<LtxCausal3DVaeDecoder>,
+        &vae_codec_process<LtxCausal3DVaeDecoder>,
+    };
+    return &kVtable;
+}
+
+const llmoo_codec_plugin_v1* builtin_wan_t5_encoder_codec_plugin() {
+    static const llmoo_codec_plugin_v1 kVtable = {
+        LLMOO_CODEC_PLUGIN_ABI_VERSION,
+        sizeof(llmoo_codec_plugin_v1),
+        "builtin_wan_t5_encoder",
+        "Built-in Wan2.1 UMT5-XXL Text Encoder",
+        LLMOO_CODEC_ROLE_ENCODER,
+        LLMOO_CODEC_MODALITY_TEXT_COND,
+        "wan_t2v,wan,wan2.1,wan21",
+        LLMOO_CODEC_PRIORITY_STATIC_DEFAULT,
+        &t5_codec_create,
+        &t5_codec_destroy,
+        &t5_codec_load,
+        &t5_codec_process,
+    };
+    return &kVtable;
+}
+
+const llmoo_codec_plugin_v1* builtin_wan_vae_decoder_codec_plugin() {
+    static const llmoo_codec_plugin_v1 kVtable = {
+        LLMOO_CODEC_PLUGIN_ABI_VERSION,
+        sizeof(llmoo_codec_plugin_v1),
+        "builtin_wan_vae_decoder",
+        "Built-in Wan2.1 4x8x8 Causal 3D VAE Decoder",
+        LLMOO_CODEC_ROLE_DECODER,
+        LLMOO_CODEC_MODALITY_VIDEO_LATENT_VAE,
+        "wan_t2v,wan,wan2.1,wan21",
+        LLMOO_CODEC_PRIORITY_STATIC_DEFAULT,
+        &vae_codec_create<Causal3DVaeDecoder>,
+        &vae_codec_destroy<Causal3DVaeDecoder>,
+        &vae_codec_load<Causal3DVaeDecoder>,
+        &vae_codec_process<Causal3DVaeDecoder>,
+    };
+    return &kVtable;
 }
 
 } // namespace llmoo
