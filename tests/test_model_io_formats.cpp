@@ -1722,6 +1722,12 @@ TEST(ModelIoFormatsTest, CpuDirectQuantizedGemvAll12FormatsAndMlxAffineParity) {
         ASSERT_TRUE(compile_ir(ir, oc1, sh_q,   cpu_q->capabilities(),   cir_q,   &err)) << err;
         ASSERT_TRUE(compile_ir(ir, oc2, sh_ref, cpu_ref->capabilities(), cir_ref, &err)) << err;
 
+        // Formats dispatched through integer-SIMD Q8_1 activation quantization (AVX2 maddubs / NEON sdot)
+        // incur bounded 7-bit-magnitude activation quantization error |dx_i| <= amax_blk / 254.0f per 32-elem block.
+        const bool uses_q8_1_act =
+            (dt == DType::Q8_0 || dt == DType::Q4_0 || dt == DType::Q5_0 ||
+             dt == DType::Q4_K || dt == DType::Q6_K);
+
         float err_m1 = 0.0f, err_m5 = 0.0f;
         for (const std::vector<int32_t>& toks : {std::vector<int32_t>{3}, std::vector<int32_t>{0, 4, 7, 11, 15}}) {
             std::vector<float> out_q, out_r;
@@ -1729,9 +1735,39 @@ TEST(ModelIoFormatsTest, CpuDirectQuantizedGemvAll12FormatsAndMlxAffineParity) {
             ASSERT_TRUE(cpu_ref->execute(cir_ref, toks, 0, out_r));
             ASSERT_EQ(out_q.size(), out_r.size());
             float mx = 0.0f;
-            for (size_t i = 0; i < out_q.size(); ++i) mx = std::max(mx, std::fabs(out_q[i] - out_r[i]));
+            float max_ref_abs = 0.0f;
+            for (size_t i = 0; i < out_q.size(); ++i) {
+                mx = std::max(mx, std::fabs(out_q[i] - out_r[i]));
+                max_ref_abs = std::max(max_ref_abs, std::fabs(out_r[i]));
+            }
             if (toks.size() == 1) err_m1 = mx; else err_m5 = mx;
-            EXPECT_LE(mx, 1e-4f) << "CPU direct GEMV mismatch for " << dtype_name(dt) << " L=" << toks.size();
+            if (uses_q8_1_act) {
+                const int tok_rows = static_cast<int>(out_q.size()) / N;
+                const int tok_base = static_cast<int>(toks.size()) - tok_rows;
+                for (int tr = 0; tr < tok_rows; ++tr) {
+                    const float* x_row = emb_ref.data() + static_cast<size_t>(toks[static_cast<size_t>(tok_base + tr)]) * static_cast<size_t>(K);
+                    for (int o = 0; o < N; ++o) {
+                        const float* w_row = lin_ref.data() + static_cast<size_t>(o) * static_cast<size_t>(K);
+                        float q8_bound = 1e-4f;
+                        for (int b = 0; b < K; b += 32) {
+                            float amax = 0.0f, wl1 = 0.0f;
+                            for (int j = 0; j < 32; ++j) {
+                                amax = std::max(amax, std::fabs(x_row[b + j]));
+                                wl1 += std::fabs(w_row[b + j]);
+                            }
+                            q8_bound += (amax / 254.0f) * wl1;
+                        }
+                        const size_t idx = static_cast<size_t>(tr) * static_cast<size_t>(N) + static_cast<size_t>(o);
+                        EXPECT_LE(std::fabs(out_q[idx] - out_r[idx]), q8_bound)
+                            << "CPU Q8_1 GEMV exceeded analytical quantization bound for "
+                            << dtype_name(dt) << " L=" << toks.size() << " row=" << o;
+                    }
+                }
+                EXPECT_LE(mx / std::max(1.0f, max_ref_abs), 5e-3f)
+                    << "CPU Q8_1 GEMV relative error too high for " << dtype_name(dt) << " L=" << toks.size();
+            } else {
+                EXPECT_LE(mx, 1e-4f) << "CPU direct GEMV mismatch for " << dtype_name(dt) << " L=" << toks.size();
+            }
         }
 
         // Verify export_weights_f32 decodes compressed weights losslessly

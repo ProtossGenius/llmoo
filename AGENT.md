@@ -17,6 +17,23 @@ These two governance rules are **permanent and non-negotiable** for every develo
    - Before writing code for any requirement or optimization, first analyze **physical/hardware feasibility** (Roofline memory-bandwidth & compute walls, memory/VRAM capacity, C/C++ ABI boundaries, cross-platform toolchain constraints) and **algorithmic / architectural optimality**.
    - If a requested approach is physically infeasible, violates the Roofline/hardware model, introduces avoidable complexity/regression, or is **not the optimal solution**, STOP and present the quantitative trade-offs and optimal alternative to the user for discussion **before implementing**.
 
+### 0.1 Six Universal Non-Hardcoded Prefill & Decode Optimization Strategies
+
+Distilled from first-principles hardware profiling across Apple Silicon (`M5 Max` Metal/NAX), discrete GPUs (`GTX 1060 sm_61`, `Tesla T4 sm_75`, `sm_80+`), and x86/ARM CPUs (`AVX2`/`NEON`), every backend optimization MUST derive from **runtime hardware parameters & IR graph topology** — never hardcoded model names, layer counts, or fixed dimensions:
+
+1. **Phase-Bifurcated Arithmetic-Intensity Crossover Dispatch**:
+   - Compute the hardware ridge point (`M* = peak_flops / peak_bw`) and active batch/sequence length `M` to separate memory-bound Decode (`M = 1`, specialized coalesced GEMV) from compute-bound Prefill (`M > 1`, tiled GEMM / zero-dequant `__dp4a` MMQ vs L2-bounded FP16/INT8 TensorCore or Metal NAX 8-SG GEMM), avoiding cross-phase regressions.
+2. **Cache-Hierarchy-Parameterized Tiling**:
+   - Size weight/activation tiles directly from queried cache geometry — CPU `L1d`/`L2` micro-tiles, GPU shared memory / threadgroup SRAM (bank-conflict-free padded tiles), and `~55% L2CacheSize` L2-resident dequant/TensorCore chunks — rather than static magic tile sizes.
+3. **Compute-Unit Wave Occupancy Adaptation & Dynamic Split-K / Split-KV**:
+   - Scale grid/threadgroup launch geometry and Split-K / Split-KV partitions from queried `compute_units` (`sm_count` / GPU cores / physical CPU cores) with OS headroom caps so small-`N` projections and long-context GQA decode saturate wave occupancy without thrashing or oversubscription.
+4. **IR-Topology Multi-Projection & Terminal-Head Epilogue Fusion**:
+   - Match structural IR patterns generically across any `.oom` architecture — `FusedQKV`, `FusedGateUpAct` (SwiGLU/GeGLU), `FusedResidualNorm` (with direct fused Q8/F16 emission), `FusedLinearResidual`, `FusedOutputHeadArgmax`, and `prefill_last_token_slice_op` — eliminating redundant global memory round-trips and unused prefill head compute.
+5. **Zero-Inflation Native Quantization & Once-Per-Slot Integer `Q8` Activation Dot-Products**:
+   - Keep model weights in their native GGUF quantization (`Q4_0`/`Q5_0`/`Q4_K`/`Q6_K`/`Q8_0`) with zero `Q5_0 -> F16` VRAM inflation; quantize shared input slots to `Q8_1` **once per slot** for reuse across sibling projections (Q/K/V, Gate/Up) using native integer SIMD/matrix dot-products (`__dp4a`, AVX2 `maddubs`, NEON `sdot`, Metal NAX).
+6. **Whole-Step Graph / Single-Encoder Execution with Exponential Ramp + Closed-Loop `BottleneckDiagnostic` Reverse Iteration**:
+   - Amortize host dispatch overhead via whole-step execution (`CUDA Graph`, single-encoder `LlmooFastPrefill`/`LlmooFastDecode` with exponential multi-step ramp, and micro-spin `CpuActiveComputeGuard`), and continuously close the gap to the physical Roofline wall using `-Opt=hot` + `BottleneckDiagnostic` (`[Roofline Gap & Unresolvable-by-Schedule Bottlenecks]`) to separate schedule-tunable gaps from kernel/ABI bottlenecks requiring targeted codegen work.
+
 ---
 
 ## 1. Architecture Overview
