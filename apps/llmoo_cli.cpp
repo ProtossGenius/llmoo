@@ -1,6 +1,13 @@
 #include "llmoo/llmoo.hpp"
 #include "llmoo/core/json.hpp"
 #include "llmoo/data/dataset_registry.hpp"
+#include "llmoo/ir/aot_artifact.hpp"
+#include "llmoo/ir/dp_compiler.hpp"
+#include "llmoo/ir/hw_prober.hpp"
+#include "llmoo/model/compiled_runner.hpp"
+#include "llmoo/opt/hot_optimizer.hpp"
+#include "llmoo/opt/mcp_opt_server.hpp"
+#include "llmoo/opt/stress_workload.hpp"
 #include "llmoo/server/chat_template.hpp"
 #include "llmoo/server/remote_client.hpp"
 #include "httplib.h"
@@ -14,6 +21,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <nlohmann/json.hpp>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -29,7 +37,9 @@ namespace {
 constexpr const char* kLlmooVersion = "0.1.0";
 
 const char* compile_backend_name() {
-#if defined(LLMOO_BACKEND_MLX)
+#if defined(LLMOO_HAS_BACKEND_PLUGINS)
+    return "dynamic-plugins";
+#elif defined(LLMOO_BACKEND_MLX)
     return "MLX";
 #elif defined(LLMOO_BACKEND_CUDA)
     return "CUDA";
@@ -43,6 +53,31 @@ const char* compile_backend_name() {
     return "CPU";
 #else
     return "UNKNOWN";
+#endif
+}
+
+bool parse_bool_str(const std::string& s, bool& out) {
+    std::string low = s;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (low == "true" || low == "1" || low == "yes" || low == "on" || low == "y") {
+        out = true;
+        return true;
+    }
+    if (low == "false" || low == "0" || low == "no" || low == "off" || low == "n") {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+void apply_backend_env(const std::string& preferred_backend) {
+#ifndef _WIN32
+    if (!preferred_backend.empty()) {
+        ::setenv("LLMOO_BACKEND", preferred_backend.c_str(), 1);
+    }
+#else
+    (void)preferred_backend;
 #endif
 }
 
@@ -361,34 +396,42 @@ void print_help(const char* prog) {
         "llmoo %s (backend: %s) — Unified CLI for .oom scripts, inference, training & server pool\n"
         "\n"
         "USAGE:\n"
-        "  %s [options] <script.oom | model_path> [prompt...]\n"
+        "  %s [options] <script.oom | model_path | artifact.llmooc> [prompt...]\n"
         "  <script.oom> [options] [prompt...]          # Direct executable shebang (#!llmoo / #!/usr/bin/env llmoo)\n"
         "  %s <command> [command-options]\n"
         "\n"
-        "DIRECT .OOM & STDIN EXAMPLES:\n"
+        "DIRECT .OOM, .LLMOOC & STDIN EXAMPLES:\n"
         "  qwen4.oom \"为什么天空是蓝色的\"                 # Auto-loads model from @use(\"...\") in qwen4.oom\n"
         "  qwen4.oom -m /path/to/model.gguf \"Hello\"     # Override @use model checkpoint with -m\n"
         "  qwen4.oom < prompt.txt                       # Read prompt from stdin redirection\n"
         "  echo \"为什么天空是蓝色的\" | qwen4.oom          # Pipe prompt from stdin\n"
         "  cat foo.cpp | qwen4.oom \"解释这段代码\"        # Combine positional instruction + piped stdin\n"
         "  llmoo arch/llama2c.oom --raw -n 48 \"Once upon a time\"\n"
+        "  llmoo model.llmooc \"Explain attention\"       # Direct zero-compile execution of .llmooc artifact\n"
         "\n"
         "COMMANDS:\n"
-        "  run [opts] <script.oom|model> [prompt...]    Run inference (default when no subcommand is given)\n"
-        "  server [llmoo_server options...]             Start multi-model daemon + OpenAI API + HTML dashboard\n"
-        "  status | ps [--server URL] [--json]          Show running llmoo_server models, VRAM & TTL countdown\n"
-        "  load <model> [--oom FILE] [--pin] [--ctx N]  Preload a model into running llmoo_server\n"
-        "  unload <model_id | --all-idle>               Unload a model (or all idle models) from llmoo_server\n"
-        "  train <script.oom> [options]                 Run fn train(...) from a .oom script\n"
-        "  bench [bench_llmoo options...]               Run Roofline Prefill/Decode benchmark (delegates to bench_llmoo)\n"
-        "  inspect <script.oom | model_path>            Inspect .oom @arch/@use/IR or header-only model metadata\n"
-        "  version                                      Print version and active compute backend\n"
-        "  help                                         Show this help message\n"
+        "  run [opts] <script.oom|model|artifact.llmooc> [prompt...]  Run inference (default when no subcommand is given)\n"
+        "  compile -m <model> [-o <out.llmooc>] [opts]                AOT compile model (-Opt=cold|hot|ai, single-gpu|gpu-cpu|multi-machine)\n"
+        "  info <artifact.llmooc> [--json]                            Display compiled artifact capabilities, Roofline & partition summary\n"
+        "  stress -m <model|artifact.llmooc> [opts]                   Run multi-threaded novel or recorded-trace stress test\n"
+        "  slave --artifact <slave.llmooc> -m <model> --listen <H:P>  Start distributed TCP slave daemon for multi-machine inference\n"
+        "  mcp-opt -m <model> [opts] [--http-port <P>]                Start MCP JSON-RPC 2.0 parametric optimizer (stdio / HTTP; zero code edit)\n"
+        "  server [llmoo_server options...]                           Start multi-model daemon + OpenAI API + --record + HTML dashboard\n"
+        "  status | ps [--server URL] [--json]                        Show running llmoo_server models, VRAM & TTL countdown\n"
+        "  load <model> [--oom FILE] [--pin] [--ctx N]                Preload a model into running llmoo_server\n"
+        "  unload <model_id | --all-idle>                             Unload a model (or all idle models) from llmoo_server\n"
+        "  train <script.oom> [options]                               Run fn train(...) from a .oom script\n"
+        "  bench [bench_llmoo options...]                             Run Roofline Prefill/Decode benchmark (delegates to bench_llmoo)\n"
+        "  inspect <script.oom | model_path>                          Inspect .oom @arch/@use/IR or header-only model metadata\n"
+        "  version                                                    Print version and active compute backend\n"
+        "  help                                                       Show this help message\n"
         "\n"
         "RUN OPTIONS:\n"
-        "  -m, --model <path>        Model checkpoint (GGUF / Safetensors dir / Llama2C .bin / .llmoo)\n"
-        "                            Overrides @use(\"...\") when running a .oom script\n"
+        "  -m, --model <path>        Model checkpoint (GGUF / Safetensors dir / Llama2C .bin / .llmoo / .llmooc)\n"
+        "                            Overrides @use(\"...\") when running a .oom script, or overrides weights for .llmooc\n"
         "  --oom <path.oom>          External .oom architecture script\n"
+        "  --backend <name>          Select compute backend (mlx|cuda|wgpu|cpu|rocm|tpu|auto)\n"
+        "  --slave <host:port>       Override slave TCP endpoint for multi-machine .llmooc (repeatable)\n"
         "  -p, --prompt <text>       Prompt text (alternative to positional args)\n"
         "  -f, --file <path>         Read prompt text from file\n"
         "  -n, --max-tokens <N>      Maximum new tokens to generate (default: 512)\n"
@@ -406,11 +449,13 @@ void print_help(const char* prog) {
         "  --mtp                     Enable MTP speculative decoding (Qwen4 MLX)\n"
         "  --drafts <K>              MTP draft count (0=auto[1..3], 1..8=fixed)\n"
         "  --xray                    Compile 6-Pass IR X-Ray report + Roofline summary and exit\n"
+        "  --benchmark-json          Run Prefill/Decode micro-benchmark on .llmooc artifact and print JSON\n"
         "  -v, --verbose             Print backend, server-reuse status, and tok/s timings to stderr\n"
         "  -h, --help                Show this help message\n"
         "  --version                 Show version info\n"
         "\n"
         "ENVIRONMENT VARIABLES:\n"
+        "  LLMOO_BACKEND             Preferred compute backend plugin (mlx|cuda|wgpu|cpu|rocm|tpu|auto)\n"
         "  LLMOO_ARCH                Colon-separated directories searched for .oom scripts & imports\n"
         "  LLMOO_MODELS              Default model search directory for @use(\"...\") resolution\n"
         "  LLMOO_HOME                Daemon state directory (default: ~/.llmoo; server.json lives here)\n"
@@ -879,26 +924,703 @@ int cmd_train(int argc, char* argv[], int start_idx) {
     return 0;
 }
 
-int cmd_run(int argc, char* argv[], int start_idx) {
+int cmd_info(int argc, char* argv[], int start_idx) {
+    std::string artifact_path;
+    bool as_json = false;
+    for (int i = start_idx; i < argc; ++i) {
+        const char* a = argv[i];
+        if (std::strcmp(a, "--json") == 0) {
+            as_json = true;
+        } else if (std::strcmp(a, "-h") == 0 || std::strcmp(a, "--help") == 0) {
+            std::printf("Usage: llmoo info <compiled_artifact.llmooc> [--json]\n");
+            return 0;
+        } else if (artifact_path.empty() && a[0] != '-') {
+            artifact_path = expand_tilde(a);
+        } else {
+            std::fprintf(stderr, "[llmoo info] Unknown option: %s\n", a);
+            return 1;
+        }
+    }
+    if (artifact_path.empty()) {
+        std::fprintf(stderr, "Usage: llmoo info <compiled_artifact.llmooc> [--json]\n");
+        return 1;
+    }
+
+    llmoo::AotArtifact art;
+    std::string err;
+    if (!llmoo::load_aot_artifact(artifact_path, art, &err)) {
+        std::fprintf(stderr, "[llmoo info] Failed to load artifact '%s': %s\n", artifact_path.c_str(), err.c_str());
+        return 1;
+    }
+    std::printf("%s\n", llmoo::format_aot_artifact_info(art, as_json).c_str());
+    return 0;
+}
+
+int cmd_slave(int argc, char* argv[], int start_idx) {
+    std::string artifact_path;
+    std::string model_path;
+    std::string listen_addr = "127.0.0.1:19101";
+    std::string preferred_backend;
+
+    for (int i = start_idx; i < argc; ++i) {
+        const char* a = argv[i];
+        if ((std::strcmp(a, "--artifact") == 0 || std::strcmp(a, "-a") == 0) && i + 1 < argc) {
+            artifact_path = expand_tilde(argv[++i]);
+        } else if ((std::strcmp(a, "-m") == 0 || std::strcmp(a, "--model") == 0) && i + 1 < argc) {
+            model_path = expand_tilde(argv[++i]);
+        } else if (std::strcmp(a, "--listen") == 0 && i + 1 < argc) {
+            listen_addr = argv[++i];
+        } else if (std::strcmp(a, "--backend") == 0 && i + 1 < argc) {
+            preferred_backend = argv[++i];
+        } else if (std::strcmp(a, "-h") == 0 || std::strcmp(a, "--help") == 0) {
+            std::printf(
+                "Usage: llmoo slave --artifact <slave.llmooc> -m <model> --listen <host:port> [--backend <name>]\n");
+            return 0;
+        } else if (artifact_path.empty() && a[0] != '-') {
+            artifact_path = expand_tilde(a);
+        } else {
+            std::fprintf(stderr, "[llmoo slave] Unknown option: %s\n", a);
+            return 1;
+        }
+    }
+
+    if (artifact_path.empty()) {
+        std::fprintf(stderr, "Usage: llmoo slave --artifact <slave.llmooc> -m <model> --listen <host:port>\n");
+        return 1;
+    }
+
+    apply_backend_env(preferred_backend);
+    llmoo::set_disable_server_proxy(true);
+
+    std::string host;
+    int port = 0;
+    if (!llmoo::parse_host_port(listen_addr, host, port) || port <= 0) {
+        std::fprintf(stderr, "[llmoo slave] Invalid --listen address '%s' (expected host:port)\n", listen_addr.c_str());
+        return 1;
+    }
+
+    std::string err;
+    std::fprintf(stderr, "[llmoo slave] Starting TCP slave daemon on %s:%d (artifact=%s, model=%s)\n",
+                 host.c_str(), port, artifact_path.c_str(),
+                 model_path.empty() ? "<from-artifact-manifest>" : model_path.c_str());
+    if (!llmoo::run_slave_server(artifact_path, model_path, host, port, preferred_backend, &err)) {
+        std::fprintf(stderr, "[llmoo slave] Failed: %s\n", err.c_str());
+        return 1;
+    }
+    return 0;
+}
+
+int cmd_stress(int argc, char* argv[], int start_idx) {
+    std::string target_path;
+    std::string oom_path;
+    std::string novel_path;
+    std::string replay_jsonl;
+    std::string preferred_backend;
+    std::string kv_dtype_str = "f16";
+    int  concurrency   = 4;
+    int  max_ctx       = 4096;
+    int  kv_pages      = 256;
+    int  page_size     = 16;
+    int  max_tokens    = 24;
+    int  total_reqs    = 16;
+    bool as_json       = false;
+
+    for (int i = start_idx; i < argc; ++i) {
+        const char* a = argv[i];
+        if ((std::strcmp(a, "-m") == 0 || std::strcmp(a, "--model") == 0 || std::strcmp(a, "--artifact") == 0) && i + 1 < argc) {
+            target_path = expand_tilde(argv[++i]);
+        } else if (std::strcmp(a, "--oom") == 0 && i + 1 < argc) {
+            oom_path = resolve_oom_script_path(argv[++i]);
+        } else if (std::strcmp(a, "--novel") == 0 && i + 1 < argc) {
+            novel_path = expand_tilde(argv[++i]);
+        } else if ((std::strcmp(a, "--replay") == 0 || std::strcmp(a, "--workload") == 0) && i + 1 < argc) {
+            replay_jsonl = expand_tilde(argv[++i]);
+        } else if (std::strcmp(a, "--concurrency") == 0 && i + 1 < argc) {
+            concurrency = std::max(1, std::atoi(argv[++i]));
+        } else if ((std::strcmp(a, "-c") == 0 || std::strcmp(a, "--ctx") == 0) && i + 1 < argc) {
+            max_ctx = std::max(64, std::atoi(argv[++i]));
+        } else if (std::strcmp(a, "--kv-pages") == 0 && i + 1 < argc) {
+            kv_pages = std::max(1, std::atoi(argv[++i]));
+        } else if ((std::strcmp(a, "--page-size") == 0 || std::strcmp(a, "--kv-page-size") == 0) && i + 1 < argc) {
+            page_size = std::max(1, std::atoi(argv[++i]));
+        } else if (std::strcmp(a, "--kv-dtype") == 0 && i + 1 < argc) {
+            kv_dtype_str = argv[++i];
+        } else if ((std::strcmp(a, "-n") == 0 || std::strcmp(a, "--max-tokens") == 0) && i + 1 < argc) {
+            max_tokens = std::max(1, std::atoi(argv[++i]));
+        } else if (std::strcmp(a, "--requests") == 0 && i + 1 < argc) {
+            total_reqs = std::max(2, std::atoi(argv[++i]));
+        } else if (std::strcmp(a, "--backend") == 0 && i + 1 < argc) {
+            preferred_backend = argv[++i];
+        } else if (std::strcmp(a, "--json") == 0) {
+            as_json = true;
+        } else if (std::strcmp(a, "-h") == 0 || std::strcmp(a, "--help") == 0) {
+            std::printf(
+                "Usage: llmoo stress -m <model_or_artifact.llmooc> [options]\n"
+                "Options:\n"
+                "  --novel <txt>             Novel text for sample-free unique + overlapping-prefix stress\n"
+                "  --replay <trace.jsonl>    Recorded trace JSONL from `llmoo server --record`\n"
+                "  --concurrency <C>         Worker thread concurrency (default: 4)\n"
+                "  -c, --ctx <N>             Max context length (default: 4096)\n"
+                "  --kv-pages <P>            Server KV page budget (default: 256)\n"
+                "  --page-size <S>           KV page size in tokens (default: 16)\n"
+                "  --kv-dtype f16|q8_0|f32   KV cache dtype (default: f16)\n"
+                "  -n, --max-tokens <T>      Max decode tokens per request (default: 24)\n"
+                "  --requests <R>            Total requests for novel generator (default: 16)\n"
+                "  --backend <name>          Preferred backend (mlx|cuda|wgpu|cpu|rocm|tpu|auto)\n"
+                "  --json                    Print metrics as JSON\n");
+            return 0;
+        } else if (target_path.empty() && a[0] != '-') {
+            target_path = expand_tilde(a);
+        } else {
+            std::fprintf(stderr, "[llmoo stress] Unknown option: %s\n", a);
+            return 1;
+        }
+    }
+
+    if (target_path.empty()) {
+        std::fprintf(stderr, "Usage: llmoo stress -m <model_or_artifact> [--novel <txt> | --replay <jsonl>] [--concurrency <C>] [--ctx <N>]\n");
+        return 1;
+    }
+
+    apply_backend_env(preferred_backend);
+    llmoo::set_disable_server_proxy(true);
+
+    llmoo::DType kv_dt = llmoo::DType::F16;
+    if (!llmoo::parse_dtype_str(kv_dtype_str, kv_dt)) {
+        std::fprintf(stderr, "[llmoo stress] Invalid --kv-dtype '%s'\n", kv_dtype_str.c_str());
+        return 1;
+    }
+
+    llmoo::opt::StressWorkload wl;
+    std::string err;
+    if (!replay_jsonl.empty()) {
+        if (!llmoo::opt::load_recorded_workload(replay_jsonl, wl, &err)) {
+            std::fprintf(stderr, "[llmoo stress] %s\n", err.c_str());
+            return 1;
+        }
+    } else {
+        llmoo::opt::NovelStressOptions nopts;
+        nopts.total_requests = total_reqs;
+        nopts.max_tokens     = max_tokens;
+        nopts.max_ctx        = max_ctx;
+        nopts.concurrency    = concurrency;
+        wl = llmoo::opt::build_novel_stress_workload(novel_path, nopts);
+    }
+
+    llmoo::opt::StressRunOptions sopts;
+    sopts.concurrency    = concurrency;
+    sopts.max_ctx        = max_ctx;
+    sopts.kv_pages       = kv_pages;
+    sopts.page_size      = page_size;
+    sopts.kv_dtype       = kv_dt;
+    sopts.max_tokens_cap = max_tokens;
+
+    llmoo::opt::StressRunMetrics metrics;
+    if (ends_with(target_path, ".llmooc") || llmoo::is_aot_artifact_file(target_path)) {
+        llmoo::CompiledRunnerOptions ropts;
+        ropts.preferred_backend = preferred_backend;
+        ropts.enable_profiling  = true;
+        llmoo::CompiledModelRunner runner;
+        if (!runner.init(target_path, "", ropts)) {
+            std::fprintf(stderr, "[llmoo stress] Failed to load artifact '%s': %s\n",
+                         target_path.c_str(), runner.last_error().c_str());
+            return 1;
+        }
+        metrics = llmoo::opt::run_stress_workload(runner, wl, sopts);
+        if (!as_json) {
+            auto pre_diag = llmoo::opt::assert_no_dtype_degradation(runner.artifact().prefill_plan, metrics.runner_telemetry);
+            auto dec_diag = llmoo::opt::assert_no_dtype_degradation(runner.artifact().decode_plan, metrics.runner_telemetry);
+            std::printf("%s", llmoo::opt::format_stress_metrics(metrics, false).c_str());
+            std::printf("  Prefill Diag    : %s\n", pre_diag.summary.c_str());
+            std::printf("  Decode Diag     : %s\n", dec_diag.summary.c_str());
+            return (metrics.succeeded_requests > 0) ? 0 : 1;
+        }
+    } else {
+        llmoo::Model model;
+#ifdef LLMOO_HAS_BACKEND_PLUGINS
+        if (!preferred_backend.empty()) {
+            if (auto b = llmoo::create_backend(preferred_backend)) {
+                model.set_backend(std::move(b));
+            }
+        }
+#endif
+        const bool ok = oom_path.empty()
+                            ? model.init(target_path.c_str(), max_ctx)
+                            : model.init_from_oom(target_path.c_str(), oom_path.c_str(), max_ctx);
+        if (!ok) {
+            std::fprintf(stderr, "[llmoo stress] Failed to load model '%s'\n", target_path.c_str());
+            return 1;
+        }
+        metrics = llmoo::opt::run_stress_workload(model, wl, sopts);
+    }
+
+    std::printf("%s\n", llmoo::opt::format_stress_metrics(metrics, as_json).c_str());
+    return (metrics.succeeded_requests > 0) ? 0 : 1;
+}
+
+int cmd_mcp_opt(int argc, char* argv[], int start_idx) {
+    llmoo::opt::McpOptServerConfig cfg;
+    cfg.compile_opts.opt_mode = llmoo::OptMode::Ai;
+    std::string http_host = "127.0.0.1";
+    int         http_port = 0;
+
+    for (int i = start_idx; i < argc; ++i) {
+        const char* a = argv[i];
+        if ((std::strcmp(a, "-m") == 0 || std::strcmp(a, "--model") == 0) && i + 1 < argc) {
+            cfg.model_path = expand_tilde(argv[++i]);
+        } else if (std::strcmp(a, "--oom") == 0 && i + 1 < argc) {
+            cfg.oom_path = resolve_oom_script_path(argv[++i]);
+        } else if ((std::strcmp(a, "-o") == 0 || std::strcmp(a, "--output") == 0) && i + 1 < argc) {
+            cfg.output_path = expand_tilde(argv[++i]);
+        } else if (std::strcmp(a, "--mode") == 0 && i + 1 < argc) {
+            if (!llmoo::parse_compile_mode(argv[++i], cfg.compile_opts.mode)) {
+                std::fprintf(stderr, "[llmoo mcp-opt] Invalid --mode (expected single-gpu|gpu-cpu|multi-machine)\n");
+                return 1;
+            }
+        } else if (std::strcmp(a, "--backend") == 0 && i + 1 < argc) {
+            cfg.compile_opts.preferred_backend = argv[++i];
+        } else if ((std::strcmp(a, "-c") == 0 || std::strcmp(a, "--ctx") == 0) && i + 1 < argc) {
+            cfg.compile_opts.max_ctx = std::max(64, std::atoi(argv[++i]));
+        } else if (std::strcmp(a, "--kv-dtype") == 0 && i + 1 < argc) {
+            if (!llmoo::parse_dtype_str(argv[++i], cfg.compile_opts.kv_dtype)) {
+                std::fprintf(stderr, "[llmoo mcp-opt] Invalid --kv-dtype\n");
+                return 1;
+            }
+        } else if (std::strcmp(a, "--threads") == 0 && i + 1 < argc) {
+            cfg.compile_opts.cpu_threads = std::max(1, std::atoi(argv[++i]));
+        } else if (std::strcmp(a, "--concurrency") == 0 && i + 1 < argc) {
+            cfg.compile_opts.server_concurrency = std::max(1, std::atoi(argv[++i]));
+        } else if (std::strcmp(a, "--vram-budget") == 0 && i + 1 < argc) {
+            cfg.compile_opts.vram_budget_bytes =
+                static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10)) * 1024ULL * 1024ULL;
+        } else if (std::strcmp(a, "--force-split") == 0) {
+            cfg.compile_opts.force_split = true;
+        } else if (std::strcmp(a, "--workload") == 0 && i + 1 < argc) {
+            cfg.workload_jsonl_path = expand_tilde(argv[++i]);
+        } else if (std::strcmp(a, "--novel") == 0 && i + 1 < argc) {
+            cfg.novel_path = expand_tilde(argv[++i]);
+        } else if (std::strcmp(a, "--http-port") == 0 && i + 1 < argc) {
+            http_port = std::atoi(argv[++i]);
+        } else if (std::strcmp(a, "--host") == 0 && i + 1 < argc) {
+            http_host = argv[++i];
+        } else if (std::strcmp(a, "-h") == 0 || std::strcmp(a, "--help") == 0) {
+            std::printf(
+                "Usage: llmoo mcp-opt -m <model> [--mode single-gpu|gpu-cpu|multi-machine] [-o <out.llmooc>] [--http-port <P>]\n"
+                "Standard MCP JSON-RPC 2.0 parametric optimization server (STRICTLY ZERO CODE MODIFICATION).\n"
+                "Defaults to stdio transport (compatible with local clients and remote `ssh host \".../llmoo mcp-opt ...\"`).\n");
+            return 0;
+        } else if (cfg.model_path.empty() && a[0] != '-') {
+            cfg.model_path = expand_tilde(a);
+        } else {
+            std::fprintf(stderr, "[llmoo mcp-opt] Unknown option: %s\n", a);
+            return 1;
+        }
+    }
+
+    if (cfg.model_path.empty()) {
+        std::fprintf(stderr, "Usage: llmoo mcp-opt -m <model> [--mode ...] [--output <out.llmooc>] [--http-port <P>]\n");
+        return 1;
+    }
+    if (cfg.output_path.empty()) {
+        cfg.output_path = std::filesystem::path(cfg.model_path).stem().string() + ".llmooc";
+    }
+    cfg.compile_opts.output_path = cfg.output_path;
+
+    apply_backend_env(cfg.compile_opts.preferred_backend);
+    llmoo::set_disable_server_proxy(true);
+
+    llmoo::opt::McpOptServer server;
+    std::string err;
+    if (!server.init(cfg, &err)) {
+        std::fprintf(stderr, "[llmoo mcp-opt] Initialization failed: %s\n", err.c_str());
+        return 1;
+    }
+
+    if (http_port > 0) {
+        if (!server.serve_http(http_host, http_port, &err)) {
+            std::fprintf(stderr, "[llmoo mcp-opt] HTTP server failed: %s\n", err.c_str());
+            return 1;
+        }
+        return 0;
+    }
+
+    std::fprintf(stderr, "[llmoo mcp-opt] Serving MCP JSON-RPC 2.0 over stdio (6 parametric tools, ZERO code modification)\n");
+    std::fflush(stderr);
+    return server.serve_stdio(std::cin, std::cout) ? 0 : 1;
+}
+
+int cmd_compile(int argc, char* argv[], int start_idx) {
+    llmoo::AotCompileOptions opts;
+    opts.mode               = llmoo::CompileMode::SingleGpu;
+    opts.opt_mode           = llmoo::OptMode::Cold;
+    opts.multithread        = true;
+    opts.cpu_threads        = 0;
+    opts.server_concurrency = 4;
+    opts.max_ctx            = 2048;
+
     std::string model_path;
     std::string oom_path;
+    std::string opt_config_arg;
+    std::string workload_jsonl;
+    std::string novel_path;
+    std::string http_host     = "127.0.0.1";
+    int         mcp_http_port = 0;
+    bool        mcp_stdio     = false;
+    bool        auto_ai       = false;
+    bool        assume_yes    = false;
+    bool        mt_specified  = false;
+
+    for (int i = start_idx; i < argc; ++i) {
+        const char* a = argv[i];
+        std::string s(a);
+
+        if ((s == "-m" || s == "--model") && i + 1 < argc) {
+            model_path = expand_tilde(argv[++i]);
+        } else if (s == "--oom" && i + 1 < argc) {
+            oom_path = resolve_oom_script_path(argv[++i]);
+        } else if ((s == "-o" || s == "--output") && i + 1 < argc) {
+            opts.output_path = expand_tilde(argv[++i]);
+        } else if (s == "--mode" && i + 1 < argc) {
+            if (!llmoo::parse_compile_mode(argv[++i], opts.mode)) {
+                std::fprintf(stderr, "[llmoo compile] Invalid --mode (expected single-gpu|gpu-cpu|multi-machine)\n");
+                return 1;
+            }
+        } else if (s.rfind("-Opt=", 0) == 0 || s.rfind("-opt=", 0) == 0 || s.rfind("--opt=", 0) == 0) {
+            const auto eq = s.find('=');
+            if (!llmoo::parse_opt_mode(s.substr(eq + 1), opts.opt_mode)) {
+                std::fprintf(stderr, "[llmoo compile] Invalid optimization mode '%s' (expected cold|hot|ai)\n", a);
+                return 1;
+            }
+        } else if ((s == "--opt" || s == "-Opt") && i + 1 < argc) {
+            if (!llmoo::parse_opt_mode(argv[++i], opts.opt_mode)) {
+                std::fprintf(stderr, "[llmoo compile] Invalid --opt mode (expected cold|hot|ai)\n");
+                return 1;
+            }
+        } else if (s == "--opt-config" && i + 1 < argc) {
+            opt_config_arg = argv[++i];
+        } else if (s.rfind("--multithread=", 0) == 0) {
+            if (!parse_bool_str(s.substr(14), opts.multithread)) {
+                std::fprintf(stderr, "[llmoo compile] Invalid --multithread value: %s\n", a);
+                return 1;
+            }
+            mt_specified = true;
+            if (!opts.multithread) {
+                opts.cpu_threads        = 1;
+                opts.server_concurrency = 1;
+            }
+        } else if (s == "--multithread") {
+            mt_specified = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                bool parsed_mt = true;
+                if (parse_bool_str(argv[i + 1], parsed_mt)) {
+                    opts.multithread = parsed_mt;
+                    ++i;
+                } else {
+                    opts.multithread = true;
+                }
+            } else {
+                opts.multithread = true;
+            }
+            if (!opts.multithread) {
+                opts.cpu_threads        = 1;
+                opts.server_concurrency = 1;
+            }
+        } else if (s == "--no-multithread") {
+            opts.multithread        = false;
+            opts.cpu_threads        = 1;
+            opts.server_concurrency = 1;
+            mt_specified            = true;
+        } else if (s == "--threads" && i + 1 < argc) {
+            opts.cpu_threads = std::max(1, std::atoi(argv[++i]));
+            opts.multithread = (opts.cpu_threads > 1) || (opts.server_concurrency > 1);
+            mt_specified     = true;
+        } else if (s == "--concurrency" && i + 1 < argc) {
+            opts.server_concurrency = std::max(1, std::atoi(argv[++i]));
+            if (opts.server_concurrency > 1) opts.multithread = true;
+            mt_specified = true;
+        } else if ((s == "-c" || s == "--ctx") && i + 1 < argc) {
+            opts.max_ctx = std::max(64, std::atoi(argv[++i]));
+        } else if (s == "--kv-dtype" && i + 1 < argc) {
+            if (!llmoo::parse_dtype_str(argv[++i], opts.kv_dtype)) {
+                std::fprintf(stderr, "[llmoo compile] Invalid --kv-dtype (expected f16|q8_0|f32)\n");
+                return 1;
+            }
+        } else if (s == "--kv-page-size" && i + 1 < argc) {
+            opts.kv_page_size = std::max(1, std::atoi(argv[++i]));
+        } else if (s == "--vram-budget" && i + 1 < argc) {
+            opts.vram_budget_bytes =
+                static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10)) * 1024ULL * 1024ULL;
+        } else if (s == "--force-split") {
+            opts.force_split = true;
+        } else if (s == "--slave" && i + 1 < argc) {
+            opts.slave_targets.emplace_back(argv[++i]);
+        } else if (s == "--workload" && i + 1 < argc) {
+            workload_jsonl = expand_tilde(argv[++i]);
+        } else if (s == "--novel" && i + 1 < argc) {
+            novel_path = expand_tilde(argv[++i]);
+        } else if (s == "--backend" && i + 1 < argc) {
+            opts.preferred_backend = argv[++i];
+        } else if (s == "--mcp-stdio") {
+            mcp_stdio = true;
+        } else if (s == "--mcp-http" && i + 1 < argc) {
+            mcp_http_port = std::atoi(argv[++i]);
+        } else if (s == "--host" && i + 1 < argc) {
+            http_host = argv[++i];
+        } else if (s == "--auto-ai-session") {
+            auto_ai = true;
+        } else if (s == "-y" || s == "--yes") {
+            assume_yes = true;
+        } else if (s == "-h" || s == "--help") {
+            std::printf(
+                "Usage: llmoo compile -m <model> [-o <out.llmooc>] [options]\n"
+                "\n"
+                "Options:\n"
+                "  -m, --model <path>                 Model path (GGUF / Safetensors / Llama2C / .llmoo)\n"
+                "  --oom <path.oom>                   Optional external .oom architecture script\n"
+                "  -o, --output <out.llmooc>          Output compiled artifact path\n"
+                "  --mode single-gpu|gpu-cpu|multi-machine  Target compilation topology (default: single-gpu)\n"
+                "  -Opt=cold|-Opt=hot|-Opt=ai         Optimization mode (also --opt cold|hot|ai)\n"
+                "  --opt-config <json_or_file>        JSON config overriding compile & schedule options\n"
+                "  --multithread=true|false           Enable/disable multi-threaded optimization\n"
+                "  --threads <N>                      CPU worker thread count\n"
+                "  --concurrency <C>                  Concurrent request pipeline count\n"
+                "  -c, --ctx <N>                      Max context length (default: 2048)\n"
+                "  --kv-dtype f16|q8_0|f32            KV cache dtype (default: f16)\n"
+                "  --kv-page-size <P>                 KV page size in tokens (default: 16)\n"
+                "  --vram-budget <MB>                 Explicit VRAM budget in MiB\n"
+                "  --force-split                      Force GPU/CPU split even if model fits in VRAM\n"
+                "  --slave <host:port>                Multi-machine slave TCP endpoint (repeatable)\n"
+                "  --workload <trace.jsonl>           Recorded server trace for -Opt=hot / -Opt=ai\n"
+                "  --novel <novel.txt>                Novel text for sample-free stress in -Opt=hot / -Opt=ai\n"
+                "  --backend <name>                   Preferred backend (mlx|cuda|wgpu|cpu|rocm|tpu|auto)\n"
+                "  --mcp-stdio                        For -Opt=ai: serve MCP JSON-RPC 2.0 on stdio\n"
+                "  --mcp-http <port>                  For -Opt=ai: serve MCP JSON-RPC 2.0 on HTTP port\n"
+                "  --auto-ai-session                  For -Opt=ai: run automated self-contained MCP session\n"
+                "  -y, --yes                          Accept interactive hardware defaults automatically\n");
+            return 0;
+        } else if (model_path.empty() && a[0] != '-') {
+            model_path = expand_tilde(a);
+        } else {
+            std::fprintf(stderr, "[llmoo compile] Unknown option: %s\n", a);
+            return 1;
+        }
+    }
+
+    if (model_path.empty()) {
+        std::fprintf(stderr, "Usage: llmoo compile -m <model> [-o <out.llmooc>] [--mode single-gpu|gpu-cpu|multi-machine] [-Opt=cold|hot|ai]\n");
+        return 1;
+    }
+
+    // Apply optional --opt-config JSON (file or inline JSON string)
+    if (!opt_config_arg.empty()) {
+        std::string raw_json = opt_config_arg;
+        std::error_code ec;
+        const std::string expanded_cfg = expand_tilde(opt_config_arg);
+        if (std::filesystem::exists(expanded_cfg, ec) && std::filesystem::is_regular_file(expanded_cfg, ec)) {
+            raw_json = read_file_text(expanded_cfg);
+        }
+        try {
+            nlohmann::json cj = nlohmann::json::parse(raw_json);
+            if (!cj.is_object()) {
+                std::fprintf(stderr, "[llmoo compile] --opt-config must be a JSON object\n");
+                return 1;
+            }
+            if (cj.contains("multithread") && cj["multithread"].is_boolean()) {
+                opts.multithread = cj["multithread"].get<bool>();
+                mt_specified     = true;
+            }
+            if (cj.contains("cpu_threads") && cj["cpu_threads"].is_number_integer()) {
+                opts.cpu_threads = std::max(1, cj["cpu_threads"].get<int>());
+                mt_specified     = true;
+            } else if (cj.contains("threads") && cj["threads"].is_number_integer()) {
+                opts.cpu_threads = std::max(1, cj["threads"].get<int>());
+                mt_specified     = true;
+            }
+            if (cj.contains("server_concurrency") && cj["server_concurrency"].is_number_integer()) {
+                opts.server_concurrency = std::max(1, cj["server_concurrency"].get<int>());
+                mt_specified            = true;
+            } else if (cj.contains("concurrency") && cj["concurrency"].is_number_integer()) {
+                opts.server_concurrency = std::max(1, cj["concurrency"].get<int>());
+                mt_specified            = true;
+            }
+            if (cj.contains("mode") && cj["mode"].is_string()) {
+                (void)llmoo::parse_compile_mode(cj["mode"].get<std::string>(), opts.mode);
+            }
+            if (cj.contains("opt_mode") && cj["opt_mode"].is_string()) {
+                (void)llmoo::parse_opt_mode(cj["opt_mode"].get<std::string>(), opts.opt_mode);
+            }
+            if (cj.contains("max_ctx") && cj["max_ctx"].is_number_integer()) {
+                opts.max_ctx = std::max(64, cj["max_ctx"].get<int>());
+            }
+            if (cj.contains("kv_dtype") && cj["kv_dtype"].is_string()) {
+                (void)llmoo::parse_dtype_str(cj["kv_dtype"].get<std::string>(), opts.kv_dtype);
+            }
+            if (cj.contains("kv_page_size") && cj["kv_page_size"].is_number_integer()) {
+                opts.kv_page_size = std::max(1, cj["kv_page_size"].get<int>());
+            }
+            if (cj.contains("vram_budget_bytes") && cj["vram_budget_bytes"].is_number_unsigned()) {
+                opts.vram_budget_bytes = cj["vram_budget_bytes"].get<size_t>();
+            } else if (cj.contains("vram_budget_mb") && cj["vram_budget_mb"].is_number_unsigned()) {
+                opts.vram_budget_bytes = cj["vram_budget_mb"].get<size_t>() * 1024ULL * 1024ULL;
+            }
+            if (cj.contains("force_split") && cj["force_split"].is_boolean()) {
+                opts.force_split = cj["force_split"].get<bool>();
+            }
+            if (cj.contains("preferred_backend") && cj["preferred_backend"].is_string()) {
+                opts.preferred_backend = cj["preferred_backend"].get<std::string>();
+            } else if (cj.contains("backend") && cj["backend"].is_string()) {
+                opts.preferred_backend = cj["backend"].get<std::string>();
+            }
+            if (cj.contains("overrides") && cj["overrides"].is_object()) {
+                opts.overrides = llmoo::ScheduleOverrides::from_json(cj["overrides"]);
+            }
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "[llmoo compile] Failed to parse --opt-config: %s\n", ex.what());
+            return 1;
+        }
+    }
+
+    // MANDATORY INTERACTIVE PROMPT RULE:
+    // When NEITHER --multithread/--threads/--concurrency NOR --opt-config specifies multi-threading,
+    // prompt interactively showing hardware defaults (safely accepts Enter / --yes / non-TTY EOF).
+    const int hw_default_threads = std::max(1, llmoo::detect_recommended_cpu_threads());
+    if (!mt_specified) {
+        std::ostream& prompt_out = mcp_stdio ? std::cerr : std::cout;
+        auto pr = llmoo::opt::prompt_multithread_compile_config(
+            std::cin, prompt_out, hw_default_threads, /*default_concurrency=*/4, assume_yes);
+        opts.multithread        = pr.multithread;
+        opts.cpu_threads        = pr.cpu_threads;
+        opts.server_concurrency = pr.server_concurrency;
+    } else if (opts.cpu_threads <= 0) {
+        opts.cpu_threads = opts.multithread ? hw_default_threads : 1;
+    }
+
+    if (opts.output_path.empty()) {
+        std::filesystem::path mp(model_path);
+        std::string stem = mp.stem().string();
+        if (stem.empty()) stem = mp.filename().string();
+        if (stem.empty()) stem = "compiled_model";
+        opts.output_path = stem + ".llmooc";
+    }
+
+    apply_backend_env(opts.preferred_backend);
+    llmoo::set_disable_server_proxy(true);
+
+    // 1. -Opt=cold: Two-Level Hardware-Aware DP AOT Compilation
+    if (opts.opt_mode == llmoo::OptMode::Cold) {
+        llmoo::AotCompileResult result;
+        std::string err;
+        auto t0 = std::chrono::steady_clock::now();
+        if (!llmoo::compile_aot_model(model_path, opts, result, oom_path, nullptr, nullptr, &err)) {
+            std::fprintf(stderr, "[llmoo compile] Failed: %s\n", err.c_str());
+            return 1;
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        std::printf("%s\n", result.compile_log.c_str());
+        std::printf("[llmoo compile] Completed (-Opt=cold, %.1f ms). Written artifact(s):\n", ms);
+        for (const auto& p : result.written_paths) {
+            std::printf("  - %s\n", p.c_str());
+        }
+        return 0;
+    }
+
+    // 2. -Opt=hot: Iterative Compile + Stress + Degradation Assertion + DP Feedback Refinement
+    if (opts.opt_mode == llmoo::OptMode::Hot) {
+        llmoo::opt::HotOptOptions hopts;
+        hopts.compile_opts        = opts;
+        hopts.model_path          = model_path;
+        hopts.oom_path            = oom_path;
+        hopts.workload_jsonl_path = workload_jsonl;
+        hopts.novel_path          = novel_path;
+        hopts.stress_opts.concurrency = opts.multithread ? std::max(1, opts.server_concurrency) : 1;
+        hopts.stress_opts.max_ctx     = opts.max_ctx;
+        hopts.stress_opts.page_size   = opts.kv_page_size;
+        hopts.stress_opts.kv_dtype    = opts.kv_dtype;
+
+        llmoo::opt::HotOptResult hres;
+        if (!llmoo::opt::run_hot_optimization(hopts, hres)) {
+            std::fprintf(stderr, "[llmoo compile -Opt=hot] Failed: %s\n", hres.error.c_str());
+            return 1;
+        }
+        std::printf("%s\n", hres.report_log.c_str());
+        std::printf("[llmoo compile -Opt=hot] Written artifact(s):\n");
+        for (const auto& p : hres.best_compile_result.written_paths) {
+            std::printf("  - %s\n", p.c_str());
+        }
+        return 0;
+    }
+
+    // 3. -Opt=ai: MCP JSON-RPC 2.0 Parametric Optimizer (stdio / HTTP / --auto-ai-session)
+    llmoo::opt::McpOptServerConfig mcfg;
+    mcfg.compile_opts        = opts;
+    mcfg.model_path          = model_path;
+    mcfg.oom_path            = oom_path;
+    mcfg.output_path         = opts.output_path;
+    mcfg.workload_jsonl_path = workload_jsonl;
+    mcfg.novel_path          = novel_path;
+    mcfg.stress_opts.concurrency = opts.multithread ? std::max(1, opts.server_concurrency) : 1;
+    mcfg.stress_opts.max_ctx     = opts.max_ctx;
+    mcfg.stress_opts.page_size   = opts.kv_page_size;
+    mcfg.stress_opts.kv_dtype    = opts.kv_dtype;
+
+    llmoo::opt::McpOptServer server;
+    std::string err;
+    if (!server.init(mcfg, &err)) {
+        std::fprintf(stderr, "[llmoo compile -Opt=ai] MCP server init failed: %s\n", err.c_str());
+        return 1;
+    }
+
+    if (mcp_http_port > 0) {
+        if (!server.serve_http(http_host, mcp_http_port, &err)) {
+            std::fprintf(stderr, "[llmoo compile -Opt=ai] MCP HTTP server failed: %s\n", err.c_str());
+            return 1;
+        }
+        return 0;
+    }
+    if (mcp_stdio) {
+        std::fprintf(stderr, "[llmoo compile -Opt=ai] Serving MCP JSON-RPC 2.0 on stdio (ZERO code modification)\n");
+        std::fflush(stderr);
+        return server.serve_stdio(std::cin, std::cout) ? 0 : 1;
+    }
+
+    // Default or explicit --auto-ai-session: run automated MCP JSON-RPC 2.0 optimization & commit artifact
+    (void)auto_ai;
+    std::string summary;
+    if (!llmoo::opt::run_auto_ai_mcp_session(server, opts.output_path, &summary, &err)) {
+        std::fprintf(stderr, "[llmoo compile -Opt=ai] Automated MCP session failed: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("%s", summary.c_str());
+    return 0;
+}
+
+int cmd_run(int argc, char* argv[], int start_idx) {
+    std::string model_path;
+    std::string artifact_path;
+    std::string oom_path;
+    std::string preferred_backend;
     std::string prompt_flag;
     std::string prompt_file;
     std::string system_prompt;
     std::string server_url;
-    int         max_tokens = 512;
-    int         max_ctx    = 4096;
-    float       temp       = 0.0f;
-    float       top_p      = 1.0f;
-    uint64_t    seed       = 0;
-    bool        raw_mode   = false;
-    bool        stream     = true;
-    bool        apply_use  = false;
-    bool        local_only = false;
-    bool        use_mtp    = false;
-    int         n_drafts   = 0;
-    bool        xray_mode  = false;
-    bool        verbose    = false;
+    std::vector<std::string> slave_overrides;
+    int         max_tokens     = 512;
+    int         max_ctx        = 4096;
+    int         prefill_tokens = 128;
+    int         bench_runs     = 3;
+    float       temp           = 0.0f;
+    float       top_p          = 1.0f;
+    uint64_t    seed           = 0;
+    bool        raw_mode       = false;
+    bool        stream         = true;
+    bool        apply_use      = false;
+    bool        local_only     = false;
+    bool        use_mtp        = false;
+    int         n_drafts       = 0;
+    bool        xray_mode      = false;
+    bool        bench_json     = false;
+    bool        verbose        = false;
 
     std::vector<std::string> positionals;
     bool end_of_flags = false;
@@ -911,9 +1633,15 @@ int cmd_run(int argc, char* argv[], int start_idx) {
         }
         if (!end_of_flags && a[0] == '-' && a[1] != '\0') {
             if ((std::strcmp(a, "-m") == 0 || std::strcmp(a, "--model") == 0) && i + 1 < argc) {
-                model_path = argv[++i];
+                model_path = expand_tilde(argv[++i]);
+            } else if (std::strcmp(a, "--artifact") == 0 && i + 1 < argc) {
+                artifact_path = expand_tilde(argv[++i]);
             } else if (std::strcmp(a, "--oom") == 0 && i + 1 < argc) {
                 oom_path = argv[++i];
+            } else if (std::strcmp(a, "--backend") == 0 && i + 1 < argc) {
+                preferred_backend = argv[++i];
+            } else if (std::strcmp(a, "--slave") == 0 && i + 1 < argc) {
+                slave_overrides.emplace_back(argv[++i]);
             } else if ((std::strcmp(a, "-p") == 0 || std::strcmp(a, "--prompt") == 0) && i + 1 < argc) {
                 prompt_flag = argv[++i];
             } else if ((std::strcmp(a, "-f") == 0 || std::strcmp(a, "--file") == 0) && i + 1 < argc) {
@@ -922,6 +1650,12 @@ int cmd_run(int argc, char* argv[], int start_idx) {
                 max_tokens = std::max(1, std::atoi(argv[++i]));
             } else if ((std::strcmp(a, "-c") == 0 || std::strcmp(a, "--ctx") == 0) && i + 1 < argc) {
                 max_ctx = std::max(32, std::atoi(argv[++i]));
+            } else if (std::strcmp(a, "--prefill-tokens") == 0 && i + 1 < argc) {
+                prefill_tokens = std::max(1, std::atoi(argv[++i]));
+            } else if (std::strcmp(a, "--runs") == 0 && i + 1 < argc) {
+                bench_runs = std::max(1, std::atoi(argv[++i]));
+            } else if (std::strcmp(a, "--benchmark-json") == 0) {
+                bench_json = true;
             } else if (std::strcmp(a, "--temp") == 0 && i + 1 < argc) {
                 temp = std::strtof(argv[++i], nullptr);
             } else if (std::strcmp(a, "--top-p") == 0 && i + 1 < argc) {
@@ -965,23 +1699,208 @@ int cmd_run(int argc, char* argv[], int start_idx) {
         }
     }
 
-    // Determine whether positional[0] is a .oom script or model path
+    apply_backend_env(preferred_backend);
+
+    // Auto-detect .llmooc compiled artifact from -m or positional[0]
+    if (artifact_path.empty() && !model_path.empty() &&
+        (ends_with(model_path, ".llmooc") || llmoo::is_aot_artifact_file(model_path))) {
+        artifact_path = model_path;
+        model_path.clear();
+    }
+
+    // Determine whether positional[0] is a .llmooc artifact, .oom script, or model path
     size_t prompt_pos_start = 0;
     if (!positionals.empty()) {
         const std::string& first = positionals[0];
+        const std::string  exp   = expand_tilde(first);
         std::error_code ec;
-        if (oom_path.empty() && ends_with(first, ".oom")) {
-            oom_path = resolve_oom_script_path(first);
+        if (artifact_path.empty() && (ends_with(first, ".llmooc") || llmoo::is_aot_artifact_file(exp))) {
+            artifact_path    = exp;
             prompt_pos_start = 1;
-        } else if (model_path.empty() && oom_path.empty() &&
-                   (std::filesystem::exists(expand_tilde(first), ec) ||
+        } else if (oom_path.empty() && ends_with(first, ".oom")) {
+            oom_path         = resolve_oom_script_path(first);
+            prompt_pos_start = 1;
+        } else if (artifact_path.empty() && model_path.empty() && oom_path.empty() &&
+                   (std::filesystem::exists(exp, ec) ||
                     ends_with(first, ".gguf") || ends_with(first, ".safetensors") ||
                     ends_with(first, ".bin") || ends_with(first, ".llmoo"))) {
-            model_path = expand_tilde(first);
+            model_path       = exp;
             prompt_pos_start = 1;
         }
     } else if (!oom_path.empty()) {
         oom_path = resolve_oom_script_path(oom_path);
+    }
+
+    // Direct execution of precompiled `.llmooc` artifact (skips .oom & compile_ir completely!)
+    if (!artifact_path.empty()) {
+        llmoo::set_disable_server_proxy(true);
+        llmoo::CompiledRunnerOptions ropts;
+        ropts.preferred_backend        = preferred_backend;
+        ropts.slave_endpoint_overrides = slave_overrides;
+
+        auto t_load0 = std::chrono::steady_clock::now();
+        llmoo::CompiledModelRunner runner;
+        if (!runner.init(artifact_path, model_path, ropts)) {
+            std::fprintf(stderr, "[llmoo] Failed to load compiled artifact '%s': %s\n",
+                         artifact_path.c_str(), runner.last_error().c_str());
+            return 1;
+        }
+        auto t_load1 = std::chrono::steady_clock::now();
+        const double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
+
+        if (bench_json) {
+            const int n_p = std::min(prefill_tokens, std::max(4, runner.config().get_int("n_ctx", 512) - 8));
+            const int n_g = std::min(max_tokens, std::max(1, runner.config().get_int("n_ctx", 512) - n_p - 2));
+            std::vector<int32_t> seed_ids = runner.encode(llmoo::String("The quick brown fox jumps over the lazy dog. "));
+            if (seed_ids.empty()) seed_ids.push_back(1);
+            std::vector<int32_t> p_ids(static_cast<size_t>(n_p));
+            for (int i = 0; i < n_p; ++i) p_ids[static_cast<size_t>(i)] = seed_ids[static_cast<size_t>(i) % seed_ids.size()];
+
+            int32_t next_id = 0;
+            std::vector<int32_t> gen_toks;
+            // Warmup
+            runner.reset_caches();
+            if (!runner.forward_tokens_greedy(p_ids, 0, next_id) ||
+                !runner.decode_greedy_steps(next_id, n_p, std::min(4, n_g), false, gen_toks)) {
+                std::fprintf(stderr, "[llmoo] Compiled artifact benchmark warmup failed: %s\n", runner.last_error().c_str());
+                return 1;
+            }
+
+            double tot_pre_ms = 0.0, tot_dec_ms = 0.0;
+            for (int r = 0; r < bench_runs; ++r) {
+                runner.reset_caches();
+                auto tp0 = std::chrono::steady_clock::now();
+                runner.forward_tokens_greedy(p_ids, 0, next_id);
+                auto tp1 = std::chrono::steady_clock::now();
+                tot_pre_ms += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+
+                runner.reset_caches();
+                auto td0 = std::chrono::steady_clock::now();
+                runner.decode_greedy_steps(p_ids[0], 0, n_g, false, gen_toks);
+                auto td1 = std::chrono::steady_clock::now();
+                tot_dec_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
+            }
+            const double avg_pre_ms = tot_pre_ms / static_cast<double>(bench_runs);
+            const double avg_dec_ms = tot_dec_ms / static_cast<double>(bench_runs);
+            const double pre_tps    = (avg_pre_ms > 0.0) ? (n_p * 1000.0 / avg_pre_ms) : 0.0;
+            const double dec_tps    = (avg_dec_ms > 0.0) ? (n_g * 1000.0 / avg_dec_ms) : 0.0;
+
+            nlohmann::json out = {
+                {"artifact", artifact_path},
+                {"backend", runner.backend_name()},
+                {"compile_mode", llmoo::compile_mode_name(runner.artifact().compile_mode)},
+                {"opt_mode", llmoo::opt_mode_name(runner.artifact().opt_mode)},
+                {"load_ms", load_ms},
+                {"prefill_tokens", n_p},
+                {"prefill_ms", avg_pre_ms},
+                {"prefill_tps", pre_tps},
+                {"decode_tokens", n_g},
+                {"decode_ms", avg_dec_ms},
+                {"decode_tps", dec_tps},
+            };
+            std::printf("%s\n", out.dump().c_str());
+            return 0;
+        }
+
+        if (verbose) {
+            std::fprintf(stderr, "[llmoo] artifact=%s backend=%s mode=%s opt=%s load=%.2fms (compile-skip)\n",
+                         artifact_path.c_str(), runner.backend_name(),
+                         llmoo::compile_mode_name(runner.artifact().compile_mode),
+                         llmoo::opt_mode_name(runner.artifact().opt_mode), load_ms);
+        }
+
+        std::string instruction;
+        if (!prompt_flag.empty()) instruction = prompt_flag;
+        for (size_t i = prompt_pos_start; i < positionals.size(); ++i) {
+            if (!instruction.empty()) instruction += ' ';
+            instruction += positionals[i];
+        }
+        std::string extra_input;
+        if (!prompt_file.empty()) extra_input = read_file_text(expand_tilde(prompt_file));
+        if (is_stdin_piped()) {
+            std::string piped = read_all_stdin();
+            if (!piped.empty()) {
+                if (!extra_input.empty()) extra_input += "\n\n";
+                extra_input += piped;
+            }
+        }
+        std::string user_prompt;
+        if (!instruction.empty() && !extra_input.empty()) {
+            user_prompt = instruction + "\n\n" + trim_trailing_newlines(extra_input);
+        } else if (!instruction.empty()) {
+            user_prompt = instruction;
+        } else if (!extra_input.empty()) {
+            user_prompt = trim_trailing_newlines(extra_input);
+        }
+
+        const std::string arch = runner.config().arch;
+        const bool default_raw_arch = (arch == "llama2c") && system_prompt.empty();
+        const bool use_raw = raw_mode || default_raw_arch;
+
+        auto run_artifact_prompt = [&](const std::string& raw_user_text) {
+            std::string final_prompt = raw_user_text;
+            llmoo::GenerateOptions gopts;
+            gopts.max_new_tokens = max_tokens;
+            gopts.temperature    = temp;
+            gopts.top_p          = top_p;
+            gopts.seed           = seed;
+
+            if (!use_raw) {
+                std::vector<llmoo::ChatMessage> msgs;
+                if (!system_prompt.empty()) msgs.push_back({"system", system_prompt});
+                msgs.push_back({"user", raw_user_text});
+                final_prompt = llmoo::format_model_chat_prompt(arch, msgs, /*add_generation_prompt=*/true);
+                gopts.stop_sequences = llmoo::default_chat_stop_sequences(arch);
+            }
+            for (const auto& flag : runner.llm_end_flags()) {
+                if (!flag.empty() &&
+                    std::find(gopts.stop_sequences.begin(), gopts.stop_sequences.end(), flag) == gopts.stop_sequences.end()) {
+                    gopts.stop_sequences.push_back(flag);
+                }
+            }
+
+            std::string buffered;
+            auto stats = runner.generate_stream(
+                llmoo::String(final_prompt), gopts,
+                [&](const std::string& delta, int32_t) -> bool {
+                    if (stream) {
+                        std::fwrite(delta.data(), 1, delta.size(), stdout);
+                        std::fflush(stdout);
+                    } else {
+                        buffered += delta;
+                    }
+                    return true;
+                });
+            if (!stream) std::fwrite(buffered.data(), 1, buffered.size(), stdout);
+            std::fputc('\n', stdout);
+            std::fflush(stdout);
+
+            if (verbose) {
+                const double dec_tps = (stats.decode_ms > 0.0) ? (stats.completion_tokens * 1000.0 / stats.decode_ms) : 0.0;
+                std::fprintf(stderr,
+                             "[llmoo] prompt_tok=%d gen_tok=%d prefill=%.1fms decode=%.1fms (%.1f tok/s) finish=%s\n",
+                             stats.prompt_tokens, stats.completion_tokens,
+                             stats.prefill_ms, stats.decode_ms, dec_tps, stats.finish_reason.c_str());
+            }
+        };
+
+        if (!user_prompt.empty()) {
+            run_artifact_prompt(user_prompt);
+            return 0;
+        }
+
+        std::fprintf(stderr, "[llmoo] Interactive compiled mode (%s, arch=%s, mode=%s). Type 'exit' or Ctrl-D to quit.\n",
+                     runner.backend_name(), arch.c_str(), llmoo::compile_mode_name(runner.artifact().compile_mode));
+        std::string line;
+        while (true) {
+            std::fprintf(stderr, ">>> ");
+            std::fflush(stderr);
+            if (!std::getline(std::cin, line)) break;
+            if (line == "exit" || line == "quit" || line == "/exit" || line == "/quit") break;
+            if (line.empty()) continue;
+            run_artifact_prompt(line);
+        }
+        return 0;
     }
 
     if (oom_path.empty() && model_path.empty()) {
@@ -1008,13 +1927,20 @@ int cmd_run(int argc, char* argv[], int start_idx) {
         }
     }
 
-    if (local_only || xray_mode) {
+    if (local_only || xray_mode || !preferred_backend.empty()) {
         llmoo::set_disable_server_proxy(true);
     } else if (!server_url.empty()) {
         llmoo::set_server_proxy_url(server_url);
     }
 
     llmoo::Model model;
+#ifdef LLMOO_HAS_BACKEND_PLUGINS
+    if (!preferred_backend.empty()) {
+        if (auto b = llmoo::create_backend(preferred_backend)) {
+            model.set_backend(std::move(b));
+        }
+    }
+#endif
     if (use_mtp) model.set_mtp_enabled(true, n_drafts);
     const bool ok = oom_path.empty()
                         ? model.init(model_path.c_str(), max_ctx)
@@ -1176,6 +2102,21 @@ int main(int argc, char* argv[]) {
     }
     if (std::strcmp(cmd, "run") == 0) {
         return cmd_run(argc, argv, 2);
+    }
+    if (std::strcmp(cmd, "compile") == 0) {
+        return cmd_compile(argc, argv, 2);
+    }
+    if (std::strcmp(cmd, "info") == 0) {
+        return cmd_info(argc, argv, 2);
+    }
+    if (std::strcmp(cmd, "stress") == 0) {
+        return cmd_stress(argc, argv, 2);
+    }
+    if (std::strcmp(cmd, "slave") == 0) {
+        return cmd_slave(argc, argv, 2);
+    }
+    if (std::strcmp(cmd, "mcp-opt") == 0) {
+        return cmd_mcp_opt(argc, argv, 2);
     }
     if (std::strcmp(cmd, "server") == 0) {
         return exec_sibling_tool(argv[0], "llmoo_server", argc, argv, 2);

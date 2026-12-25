@@ -3,6 +3,9 @@
 #include "llmoo/core/json.hpp"
 #include "llmoo/model/model.hpp"
 #include "llmoo/server/model_pool.hpp"
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <unordered_set>
@@ -14,10 +17,61 @@ class Server;
 
 namespace llmoo {
 
+struct RecordedRequestEvent {
+    int64_t     t_offset_ms     = -1; // < 0 => auto-filled by RequestTraceRecorder
+    std::string endpoint;             // "/v1/chat/completions" | "/v1/completions" | "/v1/responses"
+    std::string prompt;               // Prompt string sent to model
+    std::string messages_json   = "[]"; // Raw JSON array string (e.g. OpenAI messages)
+    int         max_tokens      = 128;
+    double      temperature     = 0.0;
+    double      top_p           = 1.0;
+    bool        stream          = false;
+    int         active_inflight = 1;
+    int         max_ctx         = 4096;
+};
+
+struct RequestRecorderStatus {
+    bool        enabled         = false;
+    std::string output_path;
+    uint64_t    recorded_count  = 0;
+    int         active_inflight = 0;
+    int64_t     uptime_ms       = 0;
+};
+
+// Thread-safe JSONL request trace recorder for `llmoo server --record <trace.jsonl>`
+// and `/api/v1/record/{status,toggle}` admin routes.
+class RequestTraceRecorder {
+public:
+    RequestTraceRecorder();
+    explicit RequestTraceRecorder(const std::string& path, bool enabled = true);
+
+    bool                  configure(const std::string& path, bool enabled, bool truncate = false);
+    void                  set_enabled(bool enabled);
+    bool                  is_enabled() const noexcept;
+    std::string           output_path() const;
+    RequestRecorderStatus status() const;
+
+    int  enter_request() noexcept;
+    void leave_request() noexcept;
+    int  active_inflight() const noexcept;
+
+    bool               record(const RecordedRequestEvent& ev);
+    static std::string to_jsonl_line(const RecordedRequestEvent& ev);
+
+private:
+    mutable std::mutex                    mu_;
+    std::string                           path_;
+    std::atomic<bool>                     enabled_{false};
+    std::atomic<int>                      inflight_{0};
+    std::atomic<uint64_t>                 count_{0};
+    std::chrono::steady_clock::time_point start_tp_;
+};
+
 struct OpenAiServerContext {
-    Model&      model;
-    std::mutex& mu;
-    std::string model_id;
+    Model&                model;
+    std::mutex&           mu;
+    std::string           model_id;
+    RequestTraceRecorder* recorder = nullptr;
 };
 
 struct ParsedResponseToolCall {
@@ -56,6 +110,9 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx);
 void register_shared_prefix_routes(httplib::Server& svr, OpenAiServerContext& ctx, bool include_meta_routes = true);
 
 // 挂载多模型零拷贝池 OpenAI 兼容路由 + 管理/会话 API (/api/v1/*) + HTML 控制面板 (GET /, GET /admin)
-void register_server_pool_routes(httplib::Server& svr, ServerModelPool& pool);
+// 可选传入 RequestTraceRecorder 以启用 `--record <trace.jsonl>` 与 `/api/v1/record/{status,toggle}`
+void register_server_pool_routes(httplib::Server&      svr,
+                                 ServerModelPool&      pool,
+                                 RequestTraceRecorder* recorder = nullptr);
 
 } // namespace llmoo

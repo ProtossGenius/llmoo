@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <sstream>
@@ -19,6 +21,133 @@
 #include <vector>
 
 namespace llmoo {
+
+// ============================================================================
+// Thread-Safe Request Trace Recorder (`llmoo server --record <trace.jsonl>`)
+// ============================================================================
+RequestTraceRecorder::RequestTraceRecorder()
+    : start_tp_(std::chrono::steady_clock::now()) {}
+
+RequestTraceRecorder::RequestTraceRecorder(const std::string& path, bool enabled)
+    : start_tp_(std::chrono::steady_clock::now()) {
+    configure(path, enabled, /*truncate=*/false);
+}
+
+bool RequestTraceRecorder::configure(const std::string& path, bool enabled, bool truncate) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!path.empty()) {
+        path_ = path;
+        std::error_code ec;
+        const auto parent = std::filesystem::path(path_).parent_path();
+        if (!parent.empty()) {
+            std::filesystem::create_directories(parent, ec);
+        }
+        if (truncate) {
+            std::ofstream ofs(path_, std::ios::binary | std::ios::trunc);
+            if (!ofs.is_open()) return false;
+            count_.store(0, std::memory_order_relaxed);
+            start_tp_ = std::chrono::steady_clock::now();
+        }
+    }
+    enabled_.store(enabled && !path_.empty(), std::memory_order_release);
+    return true;
+}
+
+void RequestTraceRecorder::set_enabled(bool enabled) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (enabled && path_.empty()) {
+        path_ = "/tmp/llmoo_trace.jsonl";
+    }
+    enabled_.store(enabled, std::memory_order_release);
+}
+
+bool RequestTraceRecorder::is_enabled() const noexcept {
+    return enabled_.load(std::memory_order_acquire);
+}
+
+std::string RequestTraceRecorder::output_path() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return path_;
+}
+
+RequestRecorderStatus RequestTraceRecorder::status() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    RequestRecorderStatus st;
+    st.enabled         = enabled_.load(std::memory_order_acquire);
+    st.output_path     = path_;
+    st.recorded_count  = count_.load(std::memory_order_relaxed);
+    st.active_inflight = inflight_.load(std::memory_order_relaxed);
+    st.uptime_ms       = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - start_tp_)
+                             .count();
+    return st;
+}
+
+int RequestTraceRecorder::enter_request() noexcept {
+    return inflight_.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+void RequestTraceRecorder::leave_request() noexcept {
+    int prev = inflight_.fetch_sub(1, std::memory_order_acq_rel);
+    if (prev <= 0) {
+        inflight_.store(0, std::memory_order_release);
+    }
+}
+
+int RequestTraceRecorder::active_inflight() const noexcept {
+    return inflight_.load(std::memory_order_acquire);
+}
+
+std::string RequestTraceRecorder::to_jsonl_line(const RecordedRequestEvent& ev) {
+    std::string msgs = ev.messages_json.empty() ? "[]" : ev.messages_json;
+    // Strip newlines inside messages_json so JSONL remains strictly one JSON object per line
+    std::string compact_msgs;
+    compact_msgs.reserve(msgs.size());
+    for (char c : msgs) {
+        if (c == '\r' || c == '\n') compact_msgs.push_back(' ');
+        else compact_msgs.push_back(c);
+    }
+    std::ostringstream os;
+    os << "{\"t_offset_ms\":" << std::max<int64_t>(0, ev.t_offset_ms)
+       << ",\"endpoint\":" << json_quote(ev.endpoint)
+       << ",\"prompt\":" << json_quote(ev.prompt)
+       << ",\"messages\":" << compact_msgs
+       << ",\"max_tokens\":" << ev.max_tokens
+       << ",\"temperature\":" << ev.temperature
+       << ",\"top_p\":" << ev.top_p
+       << ",\"stream\":" << (ev.stream ? "true" : "false")
+       << ",\"active_inflight\":" << std::max(1, ev.active_inflight)
+       << ",\"max_ctx\":" << ev.max_ctx
+       << "}";
+    return os.str();
+}
+
+bool RequestTraceRecorder::record(const RecordedRequestEvent& ev_in) {
+    if (!enabled_.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!enabled_.load(std::memory_order_relaxed) || path_.empty()) return false;
+
+    RecordedRequestEvent ev = ev_in;
+    if (ev.t_offset_ms < 0) {
+        ev.t_offset_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - start_tp_)
+                             .count();
+    }
+    std::error_code ec;
+    const auto parent = std::filesystem::path(path_).parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+    }
+    std::ofstream ofs(path_, std::ios::binary | std::ios::app);
+    if (!ofs.is_open()) return false;
+    const std::string line = to_jsonl_line(ev);
+    ofs.write(line.data(), static_cast<std::streamsize>(line.size()));
+    ofs.put('\n');
+    ofs.flush();
+    if (!ofs.good()) return false;
+    count_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
 
 namespace {
 
@@ -1272,10 +1401,84 @@ void register_shared_prefix_routes_impl(httplib::Server& svr,
     });
 }
 
-void register_openai_routes_impl(httplib::Server& svr,
-                                 TargetResolver   resolve,
-                                 ModelsListFn     list_models,
-                                 ServerModelPool* pool_ptr) {
+void register_openai_routes_impl(httplib::Server&                      svr,
+                                 TargetResolver                        resolve,
+                                 ModelsListFn                          list_models,
+                                 ServerModelPool*                      pool_ptr,
+                                 std::shared_ptr<RequestTraceRecorder> recorder_sp) {
+    auto format_recorder_status_json = [](const RequestRecorderStatus& st, bool include_ok) -> std::string {
+        std::ostringstream os;
+        os << "{";
+        if (include_ok) os << "\"ok\":true,";
+        os << "\"enabled\":" << (st.enabled ? "true" : "false")
+           << ",\"path\":" << json_quote(st.output_path)
+           << ",\"output_path\":" << json_quote(st.output_path)
+           << ",\"recorded_count\":" << st.recorded_count
+           << ",\"active_inflight\":" << st.active_inflight
+           << ",\"uptime_ms\":" << st.uptime_ms
+           << "}";
+        return os.str();
+    };
+
+    auto make_inflight_token = [](const std::shared_ptr<RequestTraceRecorder>& rec, int& out_inflight) -> std::shared_ptr<void> {
+        if (!rec) {
+            out_inflight = 1;
+            return nullptr;
+        }
+        out_inflight = rec->enter_request();
+        return std::shared_ptr<void>(nullptr, [rec](void*) { rec->leave_request(); });
+    };
+
+    // GET /api/v1/record/status
+    svr.Get("/api/v1/record/status", [recorder_sp, format_recorder_status_json](const httplib::Request&, httplib::Response& res) {
+        const auto st = recorder_sp ? recorder_sp->status() : RequestRecorderStatus{};
+        res.set_content(format_recorder_status_json(st, /*include_ok=*/false), "application/json");
+    });
+
+    // POST /api/v1/record/toggle
+    // Body (all fields optional): {"enabled": true/false, "path": "/tmp/trace.jsonl", "truncate": false}
+    svr.Post("/api/v1/record/toggle", [recorder_sp, format_recorder_status_json](const httplib::Request& req, httplib::Response& res) {
+        if (!recorder_sp) {
+            res.status = 500;
+            res.set_content(make_error_json("Request recorder unavailable", "server_error"), "application/json");
+            return;
+        }
+        JsonValue body;
+        if (!req.body.empty()) {
+            try {
+                body = JsonValue::parse(req.body);
+            } catch (const std::exception& ex) {
+                res.status = 400;
+                res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+                return;
+            }
+        }
+        const bool cur_enabled = recorder_sp->is_enabled();
+        bool next_enabled      = !cur_enabled;
+        std::string next_path  = recorder_sp->output_path();
+        bool truncate          = false;
+        if (body.is_object()) {
+            if (body.contains("enabled") && body["enabled"].is_bool()) {
+                next_enabled = body["enabled"].as_bool();
+            }
+            if (body["path"].is_string() && !body["path"].as_string().empty()) {
+                next_path = body["path"].as_string();
+            } else if (body["output_path"].is_string() && !body["output_path"].as_string().empty()) {
+                next_path = body["output_path"].as_string();
+            }
+            truncate = body["truncate"].as_bool(false);
+        }
+        if (next_enabled && next_path.empty()) {
+            next_path = "/tmp/llmoo_trace.jsonl";
+        }
+        if (!recorder_sp->configure(next_path, next_enabled, truncate)) {
+            res.status = 500;
+            res.set_content(make_error_json("Failed to configure trace recorder path: " + next_path, "server_error"),
+                            "application/json");
+            return;
+        }
+        res.set_content(format_recorder_status_json(recorder_sp->status(), /*include_ok=*/true), "application/json");
+    });
     svr.set_default_headers({
         {"Access-Control-Allow-Origin", "*"},
         {"Access-Control-Allow-Methods", "GET, POST, OPTIONS"},
@@ -1330,7 +1533,7 @@ void register_openai_routes_impl(httplib::Server& svr,
     });
 
     // POST /v1/responses (OpenAI Responses API, compatible with Codex CLI + Qwen tool calls + MTP)
-    svr.Post("/v1/responses", [resolve](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/responses", [resolve, recorder_sp, make_inflight_token](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -1354,6 +1557,9 @@ void register_openai_routes_impl(httplib::Server& svr,
         }
         target.touch();
 
+        int inflight_now = 1;
+        auto inflight_guard = make_inflight_token(recorder_sp, inflight_now);
+
         std::unordered_set<std::string> custom_tools;
         const std::string arch    = target.model->config().arch;
         const bool        is_muse = is_muse_glimmer_arch(arch);
@@ -1364,6 +1570,26 @@ void register_openai_routes_impl(httplib::Server& svr,
         const std::string resp_id = next_request_id("resp");
         const int64_t     created = unix_timestamp_now();
         const std::string model_name = !req_model.empty() ? req_model : target.model_id;
+
+        if (recorder_sp && recorder_sp->is_enabled()) {
+            RecordedRequestEvent ev;
+            ev.endpoint        = "/v1/responses";
+            ev.prompt          = prompt;
+            if (body["input"].is_array()) {
+                ev.messages_json = serialize_json_value(body["input"]);
+            } else if (body["input"].is_string()) {
+                ev.messages_json = "[{\"role\":\"user\",\"content\":" + json_quote(body["input"].as_string()) + "}]";
+            } else {
+                ev.messages_json = "[]";
+            }
+            ev.max_tokens      = opts.max_new_tokens;
+            ev.temperature     = opts.temperature;
+            ev.top_p           = opts.top_p;
+            ev.stream          = stream;
+            ev.active_inflight = inflight_now;
+            ev.max_ctx         = target.model->config().get_int("n_ctx", 4096);
+            recorder_sp->record(ev);
+        }
 
         std::printf("\n[llmoo/resp] START id=%s stream=%s effort=%s custom_tools=%zu prompt_bytes=%zu max_new=%d\n",
                     resp_id.c_str(), stream ? "true" : "false", resolve_reasoning_effort(body).c_str(),
@@ -1408,7 +1634,7 @@ void register_openai_routes_impl(httplib::Server& svr,
         res.set_header("Connection", "keep-alive");
         res.set_chunked_content_provider(
             "text/event-stream",
-            [target, prompt, opts, resp_id, created, model_name, custom_tools, is_muse](size_t, httplib::DataSink& sink) {
+            [target, prompt, opts, resp_id, created, model_name, custom_tools, is_muse, inflight_guard](size_t, httplib::DataSink& sink) {
                 auto send_event = [&](const char* event_name, const std::string& json_payload) -> bool {
                     if (!sink.is_writable()) return false;
                     std::string frame = std::string("event: ") + event_name + "\ndata: " + json_payload + "\n\n";
@@ -1628,7 +1854,7 @@ void register_openai_routes_impl(httplib::Server& svr,
     });
 
     // POST /v1/chat/completions
-    svr.Post("/v1/chat/completions", [resolve](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/chat/completions", [resolve, recorder_sp, make_inflight_token](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -1652,6 +1878,9 @@ void register_openai_routes_impl(httplib::Server& svr,
         }
         target.touch();
 
+        int inflight_now = 1;
+        auto inflight_guard = make_inflight_token(recorder_sp, inflight_now);
+
         const std::string arch    = target.model->config().arch;
         const std::string prompt  = format_chat_prompt_for_arch(arch, body["messages"], /*add_generation_prompt=*/true);
         const bool        stream  = body["stream"].as_bool(false);
@@ -1663,6 +1892,20 @@ void register_openai_routes_impl(httplib::Server& svr,
         const std::string req_id  = next_request_id("chatcmpl");
         const int64_t     created = unix_timestamp_now();
         const std::string model_name = !req_model.empty() ? req_model : target.model_id;
+
+        if (recorder_sp && recorder_sp->is_enabled()) {
+            RecordedRequestEvent ev;
+            ev.endpoint        = "/v1/chat/completions";
+            ev.prompt          = prompt;
+            ev.messages_json   = serialize_json_value(body["messages"]);
+            ev.max_tokens      = opts.max_new_tokens;
+            ev.temperature     = opts.temperature;
+            ev.top_p           = opts.top_p;
+            ev.stream          = stream;
+            ev.active_inflight = inflight_now;
+            ev.max_ctx         = target.model->config().get_int("n_ctx", 4096);
+            recorder_sp->record(ev);
+        }
 
         if (!stream) {
             std::string full_text;
@@ -1698,7 +1941,7 @@ void register_openai_routes_impl(httplib::Server& svr,
         res.set_header("Connection", "keep-alive");
         res.set_chunked_content_provider(
             "text/event-stream",
-            [target, prompt, opts, req_id, created, model_name](size_t, httplib::DataSink& sink) {
+            [target, prompt, opts, req_id, created, model_name, inflight_guard](size_t, httplib::DataSink& sink) {
                 auto send_sse = [&](const std::string& json_payload) -> bool {
                     if (!sink.is_writable()) return false;
                     std::string frame = "data: " + json_payload + "\n\n";
@@ -1762,7 +2005,7 @@ void register_openai_routes_impl(httplib::Server& svr,
     });
 
     // POST /v1/completions
-    svr.Post("/v1/completions", [resolve](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/completions", [resolve, recorder_sp, make_inflight_token](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -1786,6 +2029,9 @@ void register_openai_routes_impl(httplib::Server& svr,
         }
         target.touch();
 
+        int inflight_now = 1;
+        auto inflight_guard = make_inflight_token(recorder_sp, inflight_now);
+
         const std::string prompt  = body["prompt"].as_string();
         const bool        stream  = body["stream"].as_bool(false);
         GenerateOptions   opts    = parse_generate_options(body, 128);
@@ -1793,6 +2039,20 @@ void register_openai_routes_impl(httplib::Server& svr,
         const std::string req_id  = next_request_id("cmpl");
         const int64_t     created = unix_timestamp_now();
         const std::string model_name = !req_model.empty() ? req_model : target.model_id;
+
+        if (recorder_sp && recorder_sp->is_enabled()) {
+            RecordedRequestEvent ev;
+            ev.endpoint        = "/v1/completions";
+            ev.prompt          = prompt;
+            ev.messages_json   = "[]";
+            ev.max_tokens      = opts.max_new_tokens;
+            ev.temperature     = opts.temperature;
+            ev.top_p           = opts.top_p;
+            ev.stream          = stream;
+            ev.active_inflight = inflight_now;
+            ev.max_ctx         = target.model->config().get_int("n_ctx", 4096);
+            recorder_sp->record(ev);
+        }
 
         if (!stream) {
             std::string full_text;
@@ -1827,7 +2087,7 @@ void register_openai_routes_impl(httplib::Server& svr,
         res.set_header("Connection", "keep-alive");
         res.set_chunked_content_provider(
             "text/event-stream",
-            [target, prompt, opts, req_id, created, model_name](size_t, httplib::DataSink& sink) {
+            [target, prompt, opts, req_id, created, model_name, inflight_guard](size_t, httplib::DataSink& sink) {
                 auto send_sse = [&](const std::string& json_payload) -> bool {
                     if (!sink.is_writable()) return false;
                     std::string frame = "data: " + json_payload + "\n\n";
@@ -2243,10 +2503,18 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
     ModelsListFn list_fn = [&ctx]() -> std::vector<std::string> {
         return {ctx.model_id};
     };
-    register_openai_routes_impl(svr, std::move(resolver), std::move(list_fn), nullptr);
+    std::shared_ptr<RequestTraceRecorder> rec_sp;
+    if (ctx.recorder) {
+        rec_sp = std::shared_ptr<RequestTraceRecorder>(ctx.recorder, [](RequestTraceRecorder*) {});
+    } else {
+        rec_sp = std::make_shared<RequestTraceRecorder>();
+    }
+    register_openai_routes_impl(svr, std::move(resolver), std::move(list_fn), nullptr, std::move(rec_sp));
 }
 
-void register_server_pool_routes(httplib::Server& svr, ServerModelPool& pool) {
+void register_server_pool_routes(httplib::Server&      svr,
+                                 ServerModelPool&      pool,
+                                 RequestTraceRecorder* recorder) {
     TargetResolver resolver = [&pool](const std::string& req_model) -> ResolvedTarget {
         auto entry = pool.resolve_model(req_model);
         if (!entry || !entry->model) return ResolvedTarget{};
@@ -2257,9 +2525,15 @@ void register_server_pool_routes(httplib::Server& svr, ServerModelPool& pool) {
         for (const auto& s : pool.list_models()) ids.push_back(s.model_id);
         return ids;
     };
+    std::shared_ptr<RequestTraceRecorder> rec_sp;
+    if (recorder) {
+        rec_sp = std::shared_ptr<RequestTraceRecorder>(recorder, [](RequestTraceRecorder*) {});
+    } else {
+        rec_sp = std::make_shared<RequestTraceRecorder>();
+    }
 
-    // 1. Mount all standard OpenAI & Shared-Prefix routes backed by the multi-model pool
-    register_openai_routes_impl(svr, std::move(resolver), std::move(list_fn), &pool);
+    // 1. Mount all standard OpenAI, Trace Recorder & Shared-Prefix routes backed by the multi-model pool
+    register_openai_routes_impl(svr, std::move(resolver), std::move(list_fn), &pool, std::move(rec_sp));
 
     // 2. Self-Contained HTML Control Dashboard (GET / and GET /admin)
     auto serve_dashboard = [](const httplib::Request&, httplib::Response& res) {

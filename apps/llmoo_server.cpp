@@ -1,4 +1,5 @@
 #include "llmoo/llmoo.hpp"
+#include "llmoo/ir/aot_artifact.hpp"
 #include "llmoo/server/model_pool.hpp"
 #include "llmoo/server/openai_api.hpp"
 #include "llmoo/server/remote_client.hpp"
@@ -25,6 +26,11 @@ void handle_signal(int) {
     if (g_server) g_server->stop();
 }
 
+bool ends_with(const std::string& s, const char* suffix) {
+    const size_t slen = std::strlen(suffix);
+    return s.size() >= slen && s.compare(s.size() - slen, slen, suffix) == 0;
+}
+
 void print_usage(const char* prog) {
     std::fprintf(
         stderr,
@@ -35,10 +41,14 @@ void print_usage(const char* prog) {
         "Can start WITH or WITHOUT --model (empty pool loads models on demand via CLI/clients or dashboard).\n"
         "\n"
         "Options:\n"
-        "  -m, --model <path>        Optional initial model (GGUF / Safetensors dir / Llama2C / .llmoo)\n"
+        "  -m, --model <path>        Optional initial model (GGUF / Safetensors / Llama2C / .llmoo / .llmooc)\n"
         "                            May be passed multiple times to preload multiple models\n"
+        "  --artifact <file.llmooc>  Optional precompiled .llmooc artifact to preload into server pool\n"
         "  --oom <path.oom>          Optional external .oom model architecture script for initial model\n"
         "  --apply-use               Ignore @use E056 conflict and apply latest @use to fn arch\n"
+        "  --backend <name>          Preferred compute backend (mlx|cuda|wgpu|cpu|rocm|tpu|auto)\n"
+        "  --record <trace.jsonl>    Record incoming /v1/{chat/completions,completions,responses} traffic to JSONL\n"
+        "                            (also controllable at runtime via /api/v1/record/{status,toggle})\n"
         "  --host <addr>             Listen host (default: 127.0.0.1)\n"
         "  -p, --port <port>         Listen port (default: 8080; 0 = ephemeral port)\n"
         "  -c, --ctx <tokens>        Max context length (default: 262144 on macOS / 4096 on Linux)\n"
@@ -71,7 +81,10 @@ int main(int argc, char* argv[]) {
 #else
     int         max_ctx = 4096;
 #endif
+    bool        ctx_explicit = false;
     std::string model_name;
+    std::string preferred_backend;
+    std::string record_jsonl_path;
     int         cache_ttl   = llmoo::ServerModelPool::kDefaultIdleTtlSeconds; // 900s = 15 min
     bool        pin_initial = false;
     bool        use_mtp     = false;
@@ -81,18 +94,24 @@ int main(int argc, char* argv[]) {
     std::string kv_cache_dir = "/tmp/llmoo_kv_cache";
 
     for (int i = 1; i < argc; ++i) {
-        if ((std::strcmp(argv[i], "--model") == 0 || std::strcmp(argv[i], "-m") == 0) && i + 1 < argc) {
+        if ((std::strcmp(argv[i], "--model") == 0 || std::strcmp(argv[i], "-m") == 0 ||
+             std::strcmp(argv[i], "--artifact") == 0) && i + 1 < argc) {
             model_paths.emplace_back(argv[++i]);
         } else if (std::strcmp(argv[i], "--oom") == 0 && i + 1 < argc) {
             oom_path = argv[++i];
         } else if (std::strcmp(argv[i], "--apply-use") == 0) {
             apply_use = true;
+        } else if (std::strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
+            preferred_backend = argv[++i];
+        } else if (std::strcmp(argv[i], "--record") == 0 && i + 1 < argc) {
+            record_jsonl_path = argv[++i];
         } else if (std::strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
             host = argv[++i];
         } else if ((std::strcmp(argv[i], "--port") == 0 || std::strcmp(argv[i], "-p") == 0) && i + 1 < argc) {
             port = std::atoi(argv[++i]);
         } else if ((std::strcmp(argv[i], "--ctx") == 0 || std::strcmp(argv[i], "-c") == 0) && i + 1 < argc) {
-            max_ctx = std::atoi(argv[++i]);
+            max_ctx      = std::atoi(argv[++i]);
+            ctx_explicit = true;
         } else if (std::strcmp(argv[i], "--model-name") == 0 && i + 1 < argc) {
             model_name = argv[++i];
         } else if (std::strcmp(argv[i], "--cache-ttl") == 0 && i + 1 < argc) {
@@ -117,14 +136,74 @@ int main(int argc, char* argv[]) {
         }
     }
 
+#ifndef _WIN32
+    if (!preferred_backend.empty()) {
+        ::setenv("LLMOO_BACKEND", preferred_backend.c_str(), 1);
+    }
+#endif
+
+    llmoo::RequestTraceRecorder trace_recorder;
+    if (!record_jsonl_path.empty()) {
+        if (!trace_recorder.configure(record_jsonl_path, /*enabled=*/true, /*truncate=*/false)) {
+            std::fprintf(stderr, "[llmoo_server] Failed to initialize --record trace file '%s'\n",
+                         record_jsonl_path.c_str());
+            return 1;
+        }
+    }
+
     llmoo::ServerModelPool pool(cache_ttl, /*start_sweeper=*/true);
 
     for (size_t idx = 0; idx < model_paths.size(); ++idx) {
+        std::string resolved_model_path = model_paths[idx];
+        int         resolved_max_ctx    = max_ctx;
+        std::string resolved_model_id   = (idx == 0) ? model_name : std::string();
+
+        // Support precompiled .llmooc artifacts directly on `llmoo server -m <artifact.llmooc>`
+        if (ends_with(resolved_model_path, ".llmooc") || llmoo::is_aot_artifact_file(resolved_model_path)) {
+            llmoo::AotArtifact art;
+            std::string aerr;
+            if (!llmoo::load_aot_artifact(resolved_model_path, art, &aerr)) {
+                std::fprintf(stderr, "[llmoo_server] Failed to load .llmooc artifact '%s': %s\n",
+                             resolved_model_path.c_str(), aerr.c_str());
+                return 1;
+            }
+            if (!ctx_explicit && art.options.max_ctx > 0) {
+                resolved_max_ctx = art.options.max_ctx;
+            }
+#ifndef _WIN32
+            if (preferred_backend.empty() && !art.options.preferred_backend.empty()) {
+                ::setenv("LLMOO_BACKEND", art.options.preferred_backend.c_str(), 1);
+            }
+#endif
+            if (resolved_model_id.empty()) {
+                resolved_model_id = std::filesystem::path(resolved_model_path).stem().string();
+            }
+            std::string bound_model = art.manifest.model_path_hint;
+            if (!bound_model.empty() && !std::filesystem::exists(bound_model)) {
+                auto rel = std::filesystem::path(resolved_model_path).parent_path() / bound_model;
+                if (std::filesystem::exists(rel)) bound_model = rel.string();
+            }
+            if (bound_model.empty()) {
+                std::fprintf(stderr, "[llmoo_server] Compiled artifact '%s' has no bound model path hint\n",
+                             resolved_model_path.c_str());
+                return 1;
+            }
+            std::printf("[llmoo_server] Artifact '%s' (role=%s, mode=%s, opt=%s, theo_prefill=%.1f tok/s, theo_decode=%.1f tok/s) -> model '%s'\n",
+                        resolved_model_path.c_str(),
+                        llmoo::artifact_role_name(art.role),
+                        llmoo::compile_mode_name(art.compile_mode),
+                        llmoo::opt_mode_name(art.opt_mode),
+                        art.theoretical.theo_prefill_tps,
+                        art.theoretical.theo_decode_sustained_tps,
+                        bound_model.c_str());
+            resolved_model_path = bound_model;
+        }
+
         llmoo::ModelLoadRequest req;
-        req.model_path   = model_paths[idx];
+        req.model_path   = resolved_model_path;
         req.oom_path     = (idx == 0) ? oom_path : std::string();
-        req.model_id     = (idx == 0) ? model_name : std::string();
-        req.max_ctx      = max_ctx;
+        req.model_id     = resolved_model_id;
+        req.max_ctx      = resolved_max_ctx;
         req.pin          = pin_initial;
         req.use_mtp      = use_mtp;
         req.n_drafts     = n_drafts;
@@ -136,7 +215,7 @@ int main(int argc, char* argv[]) {
         bool reused = false;
         std::string err;
         std::printf("[llmoo_server] Loading model '%s' (max_ctx=%d, mtp=%s, ttl=%ds, pin=%s)...\n",
-                    req.model_path.c_str(), max_ctx, use_mtp ? "ON" : "OFF",
+                    req.model_path.c_str(), resolved_max_ctx, use_mtp ? "ON" : "OFF",
                     cache_ttl, pin_initial ? "true" : "false");
         if (!pool.load_model(req, loaded_id, reused, &err)) {
             std::fprintf(stderr, "[llmoo_server] Failed to load model '%s': %s\n",
@@ -149,7 +228,7 @@ int main(int argc, char* argv[]) {
     svr.set_read_timeout(600, 0);
     svr.set_write_timeout(600, 0);
     svr.set_idle_interval(0, 100000);
-    llmoo::register_server_pool_routes(svr, pool);
+    llmoo::register_server_pool_routes(svr, pool, &trace_recorder);
 
     int bound_port = port;
     if (port == 0) {
@@ -195,10 +274,13 @@ int main(int argc, char* argv[]) {
     std::printf("[llmoo_server] Backend  : %s\n", health.backend.c_str());
     std::printf("[llmoo_server] Idle TTL : %ds (%dm %02ds)\n", cache_ttl, cache_ttl / 60, cache_ttl % 60);
     std::printf("[llmoo_server] Loaded   : %d model(s)\n", health.loaded_models);
+    if (trace_recorder.is_enabled()) {
+        std::printf("[llmoo_server] Recording: ON -> %s\n", trace_recorder.output_path().c_str());
+    }
     std::printf("[llmoo_server] Dashboard: %s/ (and %s/admin)\n", server_url.c_str(), server_url.c_str());
     std::printf("[llmoo_server] OpenAI   : %s/v1/{models,responses,chat/completions,completions,embeddings,audio/*,images/generations}\n",
                 server_url.c_str());
-    std::printf("[llmoo_server] Pool API : %s/api/v1/{health,models,models/load,models/unload,models/pin,models/ttl,sessions/*,arch_presets}\n",
+    std::printf("[llmoo_server] Pool API : %s/api/v1/{health,models,models/load,models/unload,models/pin,models/ttl,sessions/*,arch_presets,record/status,record/toggle}\n",
                 server_url.c_str());
     std::fflush(stdout);
 
