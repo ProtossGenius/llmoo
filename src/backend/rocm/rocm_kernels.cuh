@@ -4774,9 +4774,9 @@ __global__ void gqa_attention_decode_splitk_part_f16_kernel(
 
     float m_w = -FLT_MAX;
     float l_w = 0.0f;
-    float acc_reg[8];
+    float acc_reg[16];
     #pragma unroll
-    for (int r = 0; r < 8; ++r) acc_reg[r] = 0.0f;
+    for (int r = 0; r < 16; ++r) acc_reg[r] = 0.0f;
 
     for (int t = k_beg + wid; t < k_end; t += n_warps) {
         const int abs_t  = t_start + t;
@@ -4798,7 +4798,7 @@ __global__ void gqa_attention_decode_splitk_part_f16_kernel(
 
     __shared__ float sm_m[8];
     __shared__ float sm_l[8];
-    __shared__ float sm_o[8 * 256];
+    __shared__ float sm_o[8 * 512];
     if (lane == 0) { sm_m[wid] = m_w; sm_l[wid] = l_w; }
     for (int r = 0, d = lane; d < head_dim; ++r, d += 32) {
         sm_o[wid * head_dim + d] = acc_reg[r];

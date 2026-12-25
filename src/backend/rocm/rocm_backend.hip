@@ -392,33 +392,34 @@ public:
         return 4ull * kv_ctx_layers * static_cast<size_t>(n_head_kv) * static_cast<size_t>(kv_head_dim);
     }
 
-    // Roofline-optimal dynamic VRAM reserve before uploading weights:
-    // - Case 1 (weights + KV + scratch <= free): reserve KV + scratch -> 100% weights & 100% KV in VRAM.
-    // - Case 2 (weights + scratch <= free < weights + KV + scratch, "KV-Slightly-Over-VRAM"):
-    //   reserve scratch (512 MiB) so 100% of weights stay in high-BW VRAM, and init_caches spills ONLY
-    //   the excess tail KV layers to hipHostMallocMapped (penalizes pos/ctx fraction instead of 100% of weights!).
-    // - Case 3 (weights + scratch > free, "Weights-Slightly-Over-VRAM"):
-    //   reserve scratch + min(KV, free/8) so small/SWA KV fits in VRAM while max weights stay in VRAM and
-    //   excess weights spill zero-copy to hipHostMallocMapped.
+    // Universal L=512 prefill workspace & activation scratch reserve (model-dimension parameterized).
+    // Guarantees slot_bufs_, FP16 dequant tiles, attention scratch, and hipBLAS workspace remain
+    // resident in high-BW device VRAM even when KV caches or tail weights spill to host-mapped RAM.
+    static size_t estimate_rocm_workspace_reserve_bytes(const ModelConfig& cfg) {
+        constexpr size_t kMinWorkspaceReserve = 640ull * 1024ull * 1024ull;
+        const size_t n_embd = static_cast<size_t>(std::max(1, cfg.get_int("n_embd", 4096)));
+        const size_t n_ff   = static_cast<size_t>(std::max<int>(static_cast<int>(n_embd), cfg.get_int("n_ff", static_cast<int>(n_embd * 4))));
+        constexpr size_t kRefL = 512u;
+        const size_t phys_slot_bytes   = kRefL * (4u * n_embd + 3u * n_ff) * sizeof(float);
+        const size_t f16_scratch_bytes = kRefL * (n_embd + n_ff) * sizeof(__half);
+        const size_t tile_and_blas     = (128ull + 192ull) * 1024ull * 1024ull;
+        return std::max(kMinWorkspaceReserve, phys_slot_bytes + f16_scratch_bytes + tile_and_blas);
+    }
+
+    // Weight-First dynamic VRAM reserve before uploading model weights:
+    // Reserve ONLY the L=512 workspace/scratch margin — NEVER subtract max_ctx KV cache from the
+    // weight upload budget! Hot weights are read 100% on every token; when weights + KV exceed VRAM,
+    // init_caches places [0..vram_layers) of KV in remaining VRAM (above workspace_reserve) and
+    // spills ONLY overflow tail KV layers to zero-copy hipHostMallocMapped RAM.
     static size_t estimate_rocm_vram_reserve_bytes(const ModelConfig& cfg,
-                                                   int                max_ctx,
-                                                   size_t             est_weight_bytes) {
-        constexpr size_t kScratchReserve = 512ull * 1024ull * 1024ull;
-        const size_t kv_bytes = estimate_rocm_kv_bytes(cfg, max_ctx);
+                                                   int                /*max_ctx*/,
+                                                   size_t             /*est_weight_bytes*/) {
+        const size_t ws_reserve = estimate_rocm_workspace_reserve_bytes(cfg);
         size_t free_b = 0, total_b = 0;
-        if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || free_b == 0) {
-            return kScratchReserve + kv_bytes;
+        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b > 0) {
+            return std::min(ws_reserve, free_b / 2u);
         }
-        if (est_weight_bytes > 0) {
-            if (est_weight_bytes + kv_bytes + kScratchReserve <= free_b) {
-                return kScratchReserve + kv_bytes;
-            }
-            if (est_weight_bytes + kScratchReserve <= free_b) {
-                return kScratchReserve;
-            }
-            return kScratchReserve + std::min(kv_bytes, free_b / 8u);
-        }
-        return kScratchReserve + std::min(kv_bytes, free_b / 3u);
+        return ws_reserve;
     }
 
     template <typename T>
@@ -1013,7 +1014,10 @@ public:
 
         size_t free_b = 0, total_b = 0;
         (void)hipMemGetInfo(&free_b, &total_b);
-        const size_t post_cache_scratch = std::min<size_t>(384ull << 20, free_b / 4u);
+        const size_t ws_reserve = estimate_rocm_workspace_reserve_bytes(cfg_);
+        // Never shrink post_cache_scratch below ws_reserve (except on <2 GiB GPUs): stealing from
+        // the L=512 prefill workspace reserve for KV causes activation/dequant scratch to spill to PCIe!
+        const size_t post_cache_scratch = (total_b > 0) ? std::min(ws_reserve, total_b / 4u) : ws_reserve;
         const size_t avail_kv_vram      = (free_b > post_cache_scratch) ? (free_b - post_cache_scratch) : 0u;
         const double vram_frac = (total_kv_bytes > 0 && total_kv_bytes > avail_kv_vram)
                                      ? (static_cast<double>(avail_kv_vram) / static_cast<double>(total_kv_bytes))
@@ -1021,6 +1025,8 @@ public:
 
         size_t total_vram_kv = 0;
         size_t total_host_kv = 0;
+        int    vram_layers_sum = 0;
+        int    total_layers_sum = 0;
         for (const auto& spec : compiled.caches) {
             DeviceCache dc;
             dc.spec        = spec;
@@ -1032,12 +1038,12 @@ public:
                                          ? n_layers
                                          : std::clamp(static_cast<int>(std::floor(n_layers * vram_frac)), 0, n_layers);
 
-            // Attempt contiguous VRAM allocation for [0..vram_layers), backing off gracefully on fragmentation.
+            // Attempt contiguous VRAM allocation for [0..vram_layers), keeping post_cache_scratch free for L=512 prefill.
             while (target_vram_layers > 0) {
                 const size_t need_vram = static_cast<size_t>(target_vram_layers) * layer_bytes;
                 size_t cur_free = 0, cur_tot = 0;
                 if (hipMemGetInfo(&cur_free, &cur_tot) == hipSuccess &&
-                    cur_free > need_vram + (256ull << 20)) {
+                    cur_free > need_vram + post_cache_scratch) {
                     if (hipMalloc(&dc.d_vram_block, need_vram) == hipSuccess) {
                         dc.vram_layers = target_vram_layers;
                         dc.vram_bytes  = need_vram;
@@ -1068,16 +1074,22 @@ public:
                 std::memset(dc.h_host_block, 0, need_host);
             }
 
-            total_vram_kv += dc.vram_bytes;
-            total_host_kv += dc.host_bytes;
+            total_vram_kv    += dc.vram_bytes;
+            total_host_kv    += dc.host_bytes;
+            vram_layers_sum  += dc.vram_layers;
+            total_layers_sum += n_layers;
             caches_[spec.name] = dc;
         }
 
         if (total_host_kv > 0) {
+            const int n_banks = std::max(1, static_cast<int>(compiled.caches.size()));
             std::fprintf(stderr,
-                         "[llmoo/rocm] Hybrid KV cache spill: %.2f GiB in VRAM + %.2f GiB in zero-copy pinned RAM (0 OOM)\n",
+                         "[llmoo/rocm] Hybrid KV cache spill: %d/%d layers (%.2f GiB) in VRAM + %d/%d layers (%.2f GiB) in zero-copy pinned RAM (workspace_reserve=%.0f MiB, 0 OOM)\n",
+                         vram_layers_sum / n_banks, total_layers_sum / n_banks,
                          total_vram_kv / (1024.0 * 1024.0 * 1024.0),
-                         total_host_kv / (1024.0 * 1024.0 * 1024.0));
+                         (total_layers_sum - vram_layers_sum) / n_banks, total_layers_sum / n_banks,
+                         total_host_kv / (1024.0 * 1024.0 * 1024.0),
+                         post_cache_scratch / (1024.0 * 1024.0));
         }
 
         if (!d_dec_tok_)     LLMOO_HIP_CHECK(hipMalloc(&d_dec_tok_, sizeof(int32_t)));
