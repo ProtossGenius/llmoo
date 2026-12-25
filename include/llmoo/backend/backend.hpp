@@ -14,9 +14,42 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace llmoo {
+
+#define LLMOO_HAS_BACKEND_PLUGINS 1
+#define LLMOO_HAS_OP_TELEMETRY    1
+
+// ============================================================================
+// Per-Op Execution Telemetry (for -Opt=hot degradation assertions & profiling)
+// ============================================================================
+struct OpTelemetryEntry {
+    int         step_idx       = 0;
+    int         op_begin       = 0;
+    int         op_end         = 0;
+    std::string step_kind;
+    std::string weight_name;
+    DType       planned_dtype  = DType::UNKNOWN;
+    DType       executed_dtype = DType::UNKNOWN;
+    bool        used_fast_path = true;
+    double      latency_us     = 0.0;
+    size_t      bytes_read     = 0;
+};
+
+// ============================================================================
+// Dynamic Backend Plugin Discovery Info
+// ============================================================================
+struct BackendPluginInfo {
+    std::string  id;                // lowercase plugin id: "mlx", "cuda", "rocm", "tpu", "wgpu", "cpu"
+    std::string  display_name;      // human-readable name
+    std::string  library_path;      // resolved .dylib/.so path or "<builtin>"
+    int          priority          = 0;
+    bool         available         = false;
+    bool         is_unified_memory = false;
+    HardwareSpec hw_spec;
+};
 
 // ============================================================================
 // Phase 3B: Continuous Ragged Batching & PagedAttention / Hybrid Slot-State Pool
@@ -705,14 +738,348 @@ public:
                                       std::vector<float>&        /*out_seq_last_logits*/) {
         return false;
     }
+
+    // 12. Profiling, Runtime Schedule Overrides, Unified Memory Query, Filtered Weight Load & Subgraph Execution
+    virtual void set_profiling_enabled(bool enabled) { (void)enabled; }
+    virtual std::vector<OpTelemetryEntry> take_step_telemetry() { return {}; }
+    virtual void set_runtime_schedule_json(const std::string& json) { (void)json; }
+    virtual bool is_unified_memory() const noexcept { return false; }
+
+    // Load only weights listed in allowed_weights (when non-empty) so VRAM-constrained slaves
+    // only allocate device memory for their assigned layers.
+    virtual bool load_parsed_model_filtered(const io::ParsedModel&          parsed,
+                                            const std::vector<std::string>& allowed_weights,
+                                            int                             max_ctx,
+                                            ModelConfig&                    out_cfg,
+                                            VocabData&                      out_vocab,
+                                            TensorShapeMap&                 out_weight_shapes) {
+        if (allowed_weights.empty()) {
+            if (max_ctx > 0 && parsed.cfg.get_int("n_ctx", 0) != max_ctx) {
+                io::ParsedModel copy = parsed;
+                copy.cfg.set("n_ctx", max_ctx);
+                return load_parsed_model(copy, out_cfg, out_vocab, out_weight_shapes);
+            }
+            return load_parsed_model(parsed, out_cfg, out_vocab, out_weight_shapes);
+        }
+        std::unordered_set<std::string> allow_set(allowed_weights.begin(), allowed_weights.end());
+        io::ParsedModel filtered;
+        filtered.format = parsed.format;
+        filtered.cfg    = parsed.cfg;
+        if (max_ctx > 0) filtered.cfg.set("n_ctx", max_ctx);
+        filtered.vocab = parsed.vocab;
+        filtered.tensors.reserve(std::min(parsed.tensors.size(), allowed_weights.size()));
+        for (const auto& t : parsed.tensors) {
+            if (allow_set.find(t.name) != allow_set.end()) {
+                filtered.tensors.push_back(t);
+                auto sit = parsed.weight_shapes.find(t.name);
+                if (sit != parsed.weight_shapes.end()) {
+                    filtered.weight_shapes[t.name] = sit->second;
+                }
+            }
+        }
+        return load_parsed_model(filtered, out_cfg, out_vocab, out_weight_shapes);
+    }
+
+    virtual bool load_parsed_model_filtered(const io::ParsedModel&          parsed,
+                                            const std::vector<std::string>& allowed_weights,
+                                            int                             max_ctx) {
+        ModelConfig    out_cfg;
+        VocabData      out_vocab;
+        TensorShapeMap out_weight_shapes;
+        return load_parsed_model_filtered(parsed, allowed_weights, max_ctx,
+                                          out_cfg, out_vocab, out_weight_shapes);
+    }
+
+    // Execute a contiguous op range [op_begin, op_end) of compiled IR with explicit boundary float slots.
+    virtual bool execute_subgraph(const CompiledIR&                                          compiled,
+                                  int                                                        op_begin,
+                                  int                                                        op_end,
+                                  const std::vector<int32_t>&                                tokens,
+                                  int                                                        n_past,
+                                  const std::unordered_map<std::string, std::vector<float>>& in_slots,
+                                  std::unordered_map<std::string, std::vector<float>>&       out_slots) {
+        const int n_ops = static_cast<int>(compiled.ir.ops.size());
+        if (op_begin < 0 || op_end <= op_begin || op_end > n_ops) return false;
+        out_slots.clear();
+
+        if (op_begin == 0 && op_end == n_ops && in_slots.empty()) {
+            if (!tokens.empty()) {
+                std::vector<float> logits;
+                if (!execute(compiled, tokens, n_past, logits)) return false;
+                out_slots["logits"] = std::move(logits);
+                return true;
+            }
+            return false;
+        }
+
+        auto build_sliced = [&](const std::string& remap_in_slot,
+                                const std::string& capture_out_slot,
+                                CompiledIR&        sub) -> bool {
+            sub = CompiledIR{};
+            sub.ir.arch_name                 = compiled.ir.arch_name;
+            sub.ir.input_feature_dim         = compiled.ir.input_feature_dim;
+            sub.ir.output_feature_dim        = compiled.ir.output_feature_dim;
+            sub.ir.cached_vars               = compiled.ir.cached_vars;
+            sub.ir.moe_schedules             = compiled.ir.moe_schedules;
+            sub.ir.serving_schedule          = compiled.ir.serving_schedule;
+            sub.ir.compute_schedule          = compiled.ir.compute_schedule;
+            sub.ir.llm_end_flags             = compiled.ir.llm_end_flags;
+            sub.caches                       = compiled.caches;
+            sub.cache_index                  = compiled.cache_index;
+            sub.slot_feature_dims            = compiled.slot_feature_dims;
+            sub.slot_to_phys_buf             = compiled.slot_to_phys_buf;
+            sub.phys_buf_dims                = compiled.phys_buf_dims;
+            sub.total_phys_buf_elems_per_tok = compiled.total_phys_buf_elems_per_tok;
+            sub.total_cache_bytes            = compiled.total_cache_bytes;
+            sub.prefill_last_token_slice_op  = -1;
+            sub.target_caps                  = compiled.target_caps;
+            sub.moe_schedules                = compiled.moe_schedules;
+            sub.serving_schedule             = compiled.serving_schedule;
+            sub.compute_schedule             = compiled.compute_schedule;
+            sub.eos_ids                      = compiled.eos_ids;
+
+            const int slice_len = op_end - op_begin;
+            sub.ir.ops.reserve(static_cast<size_t>(slice_len + 1));
+            sub.op_shapes.reserve(static_cast<size_t>(slice_len + 1));
+
+            bool written_remap = false;
+            for (int i = op_begin; i < op_end; ++i) {
+                OpNode nd = compiled.ir.ops[static_cast<size_t>(i)];
+                if (!remap_in_slot.empty() && !written_remap) {
+                    if (nd.in0 == remap_in_slot) nd.in0 = "inputs";
+                    if (nd.in1 == remap_in_slot) nd.in1 = "inputs";
+                    if (nd.in2 == remap_in_slot) nd.in2 = "inputs";
+                }
+                if (!remap_in_slot.empty() && nd.out == remap_in_slot) {
+                    written_remap = true;
+                }
+                sub.ir.ops.push_back(std::move(nd));
+                if (i < static_cast<int>(compiled.op_shapes.size())) {
+                    sub.op_shapes.push_back(compiled.op_shapes[static_cast<size_t>(i)]);
+                } else {
+                    sub.op_shapes.push_back(OpShapeInfo{});
+                }
+            }
+
+            if (!remap_in_slot.empty()) {
+                auto dit = compiled.slot_feature_dims.find(remap_in_slot);
+                if (dit != compiled.slot_feature_dims.end() && dit->second > 0) {
+                    sub.slot_feature_dims["inputs"] = dit->second;
+                    sub.ir.input_feature_dim        = dit->second;
+                    auto pit = compiled.slot_to_phys_buf.find(remap_in_slot);
+                    if (pit != compiled.slot_to_phys_buf.end()) {
+                        sub.slot_to_phys_buf["inputs"] = pit->second;
+                    }
+                }
+            }
+
+            if (!compiled.exec_plan.empty()) {
+                int covered = op_begin;
+                for (const auto& st : compiled.exec_plan) {
+                    if (st.op_end <= op_begin) continue;
+                    if (st.op_begin >= op_end) break;
+                    if (st.op_begin >= op_begin && st.op_end <= op_end) {
+                        while (covered < st.op_begin) {
+                            FusedExecStep single;
+                            single.kind     = FusedStepKind::SingleOp;
+                            single.op_begin = covered - op_begin;
+                            single.op_end   = covered - op_begin + 1;
+                            sub.exec_plan.push_back(single);
+                            ++covered;
+                        }
+                        FusedExecStep shifted = st;
+                        shifted.op_begin -= op_begin;
+                        shifted.op_end   -= op_begin;
+                        if (shifted.gate_op_idx >= 0) shifted.gate_op_idx -= op_begin;
+                        if (shifted.up_op_idx >= 0)   shifted.up_op_idx   -= op_begin;
+                        sub.exec_plan.push_back(shifted);
+                        covered = st.op_end;
+                    } else {
+                        const int seg_b = std::max(st.op_begin, op_begin);
+                        const int seg_e = std::min(st.op_end, op_end);
+                        for (int k = seg_b; k < seg_e; ++k) {
+                            FusedExecStep single;
+                            single.kind     = FusedStepKind::SingleOp;
+                            single.op_begin = k - op_begin;
+                            single.op_end   = k - op_begin + 1;
+                            sub.exec_plan.push_back(single);
+                        }
+                        covered = seg_e;
+                    }
+                }
+                while (covered < op_end) {
+                    FusedExecStep single;
+                    single.kind     = FusedStepKind::SingleOp;
+                    single.op_begin = covered - op_begin;
+                    single.op_end   = covered - op_begin + 1;
+                    sub.exec_plan.push_back(single);
+                    ++covered;
+                }
+            } else {
+                for (int k = 0; k < slice_len; ++k) {
+                    FusedExecStep single;
+                    single.kind     = FusedStepKind::SingleOp;
+                    single.op_begin = k;
+                    single.op_end   = k + 1;
+                    sub.exec_plan.push_back(single);
+                }
+            }
+
+            if (!capture_out_slot.empty() && capture_out_slot != "logits") {
+                int dim = 0;
+                auto dit = compiled.slot_feature_dims.find(capture_out_slot);
+                if (dit != compiled.slot_feature_dims.end() && dit->second > 0) {
+                    dim = dit->second;
+                } else if (!sub.op_shapes.empty()) {
+                    dim = sub.op_shapes.back().out_dim;
+                }
+                if (dim <= 0) return false;
+
+                OpNode cap;
+                cap.op         = OpType::SCALE;
+                cap.layer_idx  = -1;
+                cap.in0        = capture_out_slot;
+                cap.out        = "logits";
+                cap.attr.scale = 1.0f;
+                const int cap_idx = static_cast<int>(sub.ir.ops.size());
+                sub.ir.ops.push_back(std::move(cap));
+
+                OpShapeInfo sh;
+                sh.in0_dim = dim;
+                sh.out_dim = dim;
+                sh.scale   = 1.0f;
+                sub.op_shapes.push_back(sh);
+
+                FusedExecStep cap_step;
+                cap_step.kind     = FusedStepKind::SingleOp;
+                cap_step.op_begin = cap_idx;
+                cap_step.op_end   = cap_idx + 1;
+                sub.exec_plan.push_back(cap_step);
+
+                sub.slot_feature_dims["logits"] = dim;
+                sub.ir.output_feature_dim       = dim;
+                int max_phys = -1;
+                for (const auto& kv : sub.slot_to_phys_buf) {
+                    if (kv.second > max_phys) max_phys = kv.second;
+                }
+                const int new_phys = max_phys + 1;
+                sub.slot_to_phys_buf["logits"] = new_phys;
+                if (static_cast<int>(sub.phys_buf_dims.size()) <= new_phys) {
+                    sub.phys_buf_dims.resize(static_cast<size_t>(new_phys + 1), 0);
+                }
+                sub.phys_buf_dims[static_cast<size_t>(new_phys)] = dim;
+            }
+            return true;
+        };
+
+        std::string out_name;
+        if (op_end == n_ops) {
+            out_name = "logits";
+        } else {
+            std::unordered_set<std::string> produced;
+            for (int i = op_begin; i < op_end; ++i) {
+                const auto& nd = compiled.ir.ops[static_cast<size_t>(i)];
+                if (!nd.out.empty()) produced.insert(nd.out);
+                if (!nd.out2.empty()) produced.insert(nd.out2);
+                for (const auto& eo : nd.extra_outs) {
+                    if (!eo.empty()) produced.insert(eo);
+                }
+            }
+            std::vector<std::string> live_out;
+            std::unordered_set<std::string> seen_live;
+            for (int i = op_end; i < n_ops; ++i) {
+                const auto& nd = compiled.ir.ops[static_cast<size_t>(i)];
+                const char* ins[3] = {nd.in0.c_str(), nd.in1.c_str(), nd.in2.c_str()};
+                for (const char* s : ins) {
+                    if (s && s[0] != '\0' && produced.find(s) != produced.end() &&
+                        seen_live.find(s) == seen_live.end()) {
+                        seen_live.insert(s);
+                        live_out.emplace_back(s);
+                    }
+                }
+            }
+            if (live_out.size() == 1) {
+                out_name = live_out[0];
+            } else if (live_out.empty() && !compiled.ir.ops[static_cast<size_t>(op_end - 1)].out.empty()) {
+                out_name = compiled.ir.ops[static_cast<size_t>(op_end - 1)].out;
+            } else {
+                return false;
+            }
+        }
+
+        if (op_begin == 0 && in_slots.empty() && !tokens.empty()) {
+            CompiledIR sub;
+            if (!build_sliced("", out_name, sub)) return false;
+            if (tokens.size() == 1 || op_end == n_ops) {
+                std::vector<float> out_vec;
+                if (!execute(sub, tokens, n_past, out_vec)) return false;
+                out_slots[out_name] = std::move(out_vec);
+                return true;
+            }
+            std::vector<float> all_rows;
+            for (size_t t = 0; t < tokens.size(); ++t) {
+                std::vector<float> row;
+                if (!execute(sub, {tokens[t]}, n_past + static_cast<int>(t), row)) return false;
+                if (t == 0) all_rows.reserve(row.size() * tokens.size());
+                all_rows.insert(all_rows.end(), row.begin(), row.end());
+            }
+            out_slots[out_name] = std::move(all_rows);
+            return true;
+        }
+
+        if (in_slots.size() == 1) {
+            if (n_past > 0) {
+                for (int i = op_begin; i < op_end; ++i) {
+                    const OpType op = compiled.ir.ops[static_cast<size_t>(i)].op;
+                    if (op == OpType::ROPE_NEOX || op == OpType::CACHE_APPEND ||
+                        op == OpType::CACHE_RING || op == OpType::CACHE_SET ||
+                        op == OpType::GQA_ATTENTION || op == OpType::PLE_LAYER ||
+                        op == OpType::GATED_DELTANET || op == OpType::QSA_ATTENTION ||
+                        op == OpType::CASCADE_GQA_ATTENTION) {
+                        return false;
+                    }
+                }
+            }
+            const auto& kv = *in_slots.begin();
+            const std::string& in_name = kv.first;
+            const std::vector<float>& in_vec = kv.second;
+            int in_dim = 0;
+            auto dit = compiled.slot_feature_dims.find(in_name);
+            if (dit != compiled.slot_feature_dims.end() && dit->second > 0) {
+                in_dim = dit->second;
+            } else if (op_begin < static_cast<int>(compiled.op_shapes.size()) &&
+                       compiled.op_shapes[static_cast<size_t>(op_begin)].in0_dim > 0) {
+                in_dim = compiled.op_shapes[static_cast<size_t>(op_begin)].in0_dim;
+            }
+            if (in_dim <= 0 || in_vec.empty() || (in_vec.size() % static_cast<size_t>(in_dim)) != 0) {
+                return false;
+            }
+            const int batch_size = static_cast<int>(in_vec.size() / static_cast<size_t>(in_dim));
+            CompiledIR sub;
+            if (!build_sliced(in_name, out_name, sub)) return false;
+            std::vector<float> out_vec;
+            if (!forward_batch(sub, in_vec, batch_size, out_vec)) return false;
+            out_slots[out_name] = std::move(out_vec);
+            return true;
+        }
+
+        return false;
+    }
 };
 
 #define LLMOO_HAS_MULTI_BACKEND_SWITCH 1
 
-// 编译期由 CMake 宏（LLMOO_BACKEND_WGPU / LLMOO_BACKEND_MLX / LLMOO_BACKEND_CUDA / LLMOO_BACKEND_ROCM / LLMOO_BACKEND_CPU）决定后端实现
+// 列出当前运行时发现的全部动态/静态后端插件及其物理能力规格
+std::vector<BackendPluginInfo> list_backend_plugins();
+
+// 创建后端实例（原生构建下由动态插件加载器按 $LLMOO_BACKEND 与优先级自动选择；EMSCRIPTEN 下走静态后端）
 std::unique_ptr<Backend> create_backend();
 
-// 始终可用的纯 CPU 参考与训练后端工厂（可与 WGPU 等 GPU 后端共存于同一二进制中，支持运行时无缝切换）
+// 按指定后端名（"mlx"|"cuda"|"rocm"|"tpu"|"wgpu"|"cpu"|"auto"，大小写不敏感）与可选 JSON 配置创建后端
+std::unique_ptr<Backend> create_backend(const std::string& preferred_backend,
+                                        const std::string& options_json = "");
+
+// 始终可用的纯 CPU 参考与训练后端工厂（可与 GPU 后端插件共存于同一进程，支持运行时无缝切换）
 std::unique_ptr<Backend> create_cpu_backend();
 
 } // namespace llmoo

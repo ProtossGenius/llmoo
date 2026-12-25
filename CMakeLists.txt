@@ -19,8 +19,19 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-set(LLMOO_BACKEND "WGPU" CACHE STRING "llmoo compute backend: WGPU | MLX | CUDA | ROCM | CPU | TPU")
-set_property(CACHE LLMOO_BACKEND PROPERTY STRINGS "WGPU" "MLX" "CUDA" "ROCM" "CPU" "TPU")
+if(NOT EMSCRIPTEN)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
+
+# Native builds compile a backend-independent core + auto-detected dynamic plugins (.dylib/.so).
+# Setting legacy -DLLMOO_BACKEND=CPU|MLX|WGPU|CUDA|ROCM|TPU still works: it ensures that plugin is
+# built and sets it as the default runtime preference when $LLMOO_BACKEND is unset.
+if(EMSCRIPTEN)
+    set(LLMOO_BACKEND "WGPU" CACHE STRING "llmoo compute backend: WGPU | CPU")
+else()
+    set(LLMOO_BACKEND "AUTO" CACHE STRING "llmoo compute backend preference: AUTO | MLX | CUDA | ROCM | TPU | WGPU | CPU")
+endif()
+set_property(CACHE LLMOO_BACKEND PROPERTY STRINGS "AUTO" "WGPU" "MLX" "CUDA" "ROCM" "CPU" "TPU")
 
 option(LLMOO_BUILD_APPS        "Build llmoo CLI tools, benchmarks, and MNIST trainer" ON)
 option(LLMOO_BUILD_SERVER      "Build llmoo OpenAI-compatible HTTP server (via third_party/cpp-httplib)" ON)
@@ -44,96 +55,7 @@ if(NOT nlohmann_json_FOUND)
 endif()
 
 # ----------------------------------------------------------------------------
-# 1. 后端依赖配置
-# ----------------------------------------------------------------------------
-set(LLMOO_BACKEND_SOURCES "")
-set(LLMOO_BACKEND_MACRO "")
-
-include(cmake/tpu_backend.cmake)
-
-if(LLMOO_BACKEND STREQUAL "MLX")
-    if(LLMOO_MLX_USE_SUBMODULE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mlx/CMakeLists.txt")
-        set(MLX_BUILD_TESTS           OFF CACHE BOOL "" FORCE)
-        set(MLX_BUILD_EXAMPLES        OFF CACHE BOOL "" FORCE)
-        set(MLX_BUILD_BENCHMARKS      OFF CACHE BOOL "" FORCE)
-        set(MLX_BUILD_PYTHON_BINDINGS OFF CACHE BOOL "" FORCE)
-        set(MLX_BUILD_GGUF            ON  CACHE BOOL "" FORCE)
-        set(MLX_BUILD_SAFETENSORS     ON  CACHE BOOL "" FORCE)
-        add_subdirectory(third_party/mlx)
-        set(LLMOO_MLX_TARGET mlx)
-    else()
-        find_package(MLX REQUIRED)
-        set(LLMOO_MLX_TARGET "")
-    endif()
-    list(APPEND LLMOO_BACKEND_SOURCES src/backend/mlx/mlx_backend.cpp)
-    set(LLMOO_BACKEND_MACRO LLMOO_BACKEND_MLX)
-elseif(LLMOO_BACKEND STREQUAL "CUDA")
-    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
-        set(CMAKE_CUDA_ARCHITECTURES "native" CACHE STRING "CUDA target architectures")
-    endif()
-    enable_language(CUDA)
-    find_package(CUDAToolkit REQUIRED)
-    set(CMAKE_CUDA_STANDARD 17)
-    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-    list(APPEND LLMOO_BACKEND_SOURCES src/backend/cuda/cuda_backend.cu)
-    set(LLMOO_BACKEND_MACRO LLMOO_BACKEND_CUDA)
-elseif(LLMOO_BACKEND STREQUAL "ROCM")
-    if(NOT DEFINED CMAKE_HIP_COMPILER OR CMAKE_HIP_COMPILER STREQUAL "")
-        find_program(_LLMOO_HIP_CLANG NAMES clang++ PATHS /usr/lib/llvm-21/bin /opt/rocm/llvm/bin)
-        if(_LLMOO_HIP_CLANG)
-            set(CMAKE_HIP_COMPILER "${_LLMOO_HIP_CLANG}" CACHE FILEPATH "HIP compiler")
-        endif()
-    endif()
-    if(NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL "")
-        set(CMAKE_HIP_ARCHITECTURES "gfx1100" CACHE STRING "HIP target architectures")
-    endif()
-    enable_language(HIP)
-    find_package(hip REQUIRED)
-    find_package(hipblas REQUIRED)
-    set(CMAKE_HIP_STANDARD 17)
-    set(CMAKE_HIP_STANDARD_REQUIRED ON)
-    list(APPEND LLMOO_BACKEND_SOURCES src/backend/rocm/rocm_backend.hip)
-    set(LLMOO_BACKEND_MACRO LLMOO_BACKEND_ROCM)
-elseif(LLMOO_BACKEND STREQUAL "CPU")
-    # src/backend/cpu/cpu_backend.cpp is unconditionally compiled into `llmoo` so create_cpu_backend()
-    # is always available alongside GPU backends; LLMOO_BACKEND_CPU also enables CPU create_backend().
-    set(LLMOO_BACKEND_MACRO LLMOO_BACKEND_CPU)
-elseif(LLMOO_BACKEND STREQUAL "TPU")
-    # Configured via cmake/tpu_backend.cmake (PJRT C API + StableHLO MLIR)
-elseif(LLMOO_BACKEND STREQUAL "WGPU")
-    if(EMSCRIPTEN)
-        list(APPEND LLMOO_BACKEND_SOURCES
-            src/backend/wgpu/wgpu_hal_wasm.cpp
-            src/backend/wgpu/wgpu_backend.cpp
-        )
-    else()
-        find_path(WGPU_NATIVE_INCLUDE_DIR
-            NAMES webgpu.h webgpu/webgpu.h
-            HINTS ENV WGPU_NATIVE_ROOT
-            PATH_SUFFIXES include
-            PATHS /opt/homebrew/include /usr/local/include /usr/include
-        )
-        find_library(WGPU_NATIVE_LIBRARY
-            NAMES wgpu_native
-            HINTS ENV WGPU_NATIVE_ROOT
-            PATH_SUFFIXES lib
-            PATHS /opt/homebrew/lib /usr/local/lib /usr/lib
-        )
-        if(NOT WGPU_NATIVE_INCLUDE_DIR OR NOT WGPU_NATIVE_LIBRARY)
-            message(FATAL_ERROR "wgpu-native not found (include='${WGPU_NATIVE_INCLUDE_DIR}', lib='${WGPU_NATIVE_LIBRARY}'). Install via 'brew install wgpu-native' or set WGPU_NATIVE_ROOT.")
-        endif()
-        list(APPEND LLMOO_BACKEND_SOURCES
-            src/backend/wgpu/wgpu_hal_native.cpp
-            src/backend/wgpu/wgpu_backend.cpp
-        )
-    endif()
-    set(LLMOO_BACKEND_MACRO LLMOO_BACKEND_WGPU)
-else()
-    message(FATAL_ERROR "Unsupported LLMOO_BACKEND='${LLMOO_BACKEND}'. Choose WGPU, MLX, CUDA, ROCM, CPU, or TPU.")
-endif()
-
-# ----------------------------------------------------------------------------
-# 1b. 独立 `.oom` 强类型 DSL 编译器前端库（可被 llmoo 核心库与 oom-lsp 共享）
+# 1. 独立 `.oom` 强类型 DSL 编译器前端库（可被 llmoo 核心库、动态后端插件与 oom-lsp 共享）
 # ----------------------------------------------------------------------------
 add_library(llmoo_oom STATIC
     src/io/model_io.cpp
@@ -169,7 +91,47 @@ add_custom_command(
 )
 
 # ----------------------------------------------------------------------------
-# 2. 核心库 llmoo（现代 CMake target + 别名 llmoo::llmoo）
+# 2. 动态后端插件（原生构建）vs 静态后端（EMSCRIPTEN WASM）
+# ----------------------------------------------------------------------------
+set(LLMOO_CORE_BACKEND_SOURCES "")
+set(LLMOO_CORE_BACKEND_MACROS "")
+
+if(EMSCRIPTEN)
+    # Keep EMSCRIPTEN static WGPU + CPU path 100% intact with zero overhead
+    list(APPEND LLMOO_CORE_BACKEND_SOURCES
+        src/backend/cpu/cpu_backend.cpp
+        src/backend/plugin_loader.cpp
+    )
+    if(LLMOO_BACKEND STREQUAL "CPU")
+        list(APPEND LLMOO_CORE_BACKEND_MACROS LLMOO_BACKEND_CPU)
+    else()
+        list(APPEND LLMOO_CORE_BACKEND_SOURCES
+            src/backend/wgpu/wgpu_hal_wasm.cpp
+            src/backend/wgpu/wgpu_backend.cpp
+        )
+        list(APPEND LLMOO_CORE_BACKEND_MACROS LLMOO_BACKEND_WGPU)
+    endif()
+else()
+    # Native builds: llmoo core is 100% backend-independent (dlopen C99 plugins only!)
+    string(TOUPPER "${LLMOO_BACKEND}" _LLMOO_BACKEND_UPPER)
+    if(NOT _LLMOO_BACKEND_UPPER MATCHES "^(AUTO|WGPU|MLX|CUDA|ROCM|CPU|TPU)$")
+        message(FATAL_ERROR "Unsupported LLMOO_BACKEND='${LLMOO_BACKEND}'. Choose AUTO, WGPU, MLX, CUDA, ROCM, CPU, or TPU.")
+    endif()
+    set(LLMOO_BACKEND "${_LLMOO_BACKEND_UPPER}")
+
+    list(APPEND LLMOO_CORE_BACKEND_SOURCES src/backend/plugin_loader.cpp)
+    if(NOT LLMOO_BACKEND STREQUAL "AUTO")
+        string(TOLOWER "${LLMOO_BACKEND}" _LLMOO_DEFAULT_BACKEND_LOWER)
+        set_source_files_properties(src/backend/plugin_loader.cpp PROPERTIES
+            COMPILE_DEFINITIONS "LLMOO_DEFAULT_BACKEND=\"${_LLMOO_DEFAULT_BACKEND_LOWER}\""
+        )
+    endif()
+
+    include(cmake/backend_plugins.cmake)
+endif()
+
+# ----------------------------------------------------------------------------
+# 3. 核心库 llmoo（现代 CMake target + 别名 llmoo::llmoo；原生构建完全与后端解耦）
 # ----------------------------------------------------------------------------
 add_library(llmoo STATIC
     src/core/roofline.cpp
@@ -182,9 +144,8 @@ add_library(llmoo STATIC
     src/server/chat_template.cpp
     src/data/mnist_dataset.cpp
     src/data/dataset_registry.cpp
-    src/backend/cpu/cpu_backend.cpp
     "${LLMOO_EMBEDDED_OOM_CPP}"
-    ${LLMOO_BACKEND_SOURCES}
+    ${LLMOO_CORE_BACKEND_SOURCES}
 )
 add_library(llmoo::llmoo ALIAS llmoo)
 
@@ -194,38 +155,20 @@ target_include_directories(llmoo
 )
 
 target_compile_features(llmoo PUBLIC cxx_std_20)
-target_compile_definitions(llmoo PUBLIC ${LLMOO_BACKEND_MACRO})
+if(LLMOO_CORE_BACKEND_MACROS)
+    target_compile_definitions(llmoo PUBLIC ${LLMOO_CORE_BACKEND_MACROS})
+endif()
 target_link_libraries(llmoo PUBLIC llmoo::oom nlohmann_json::nlohmann_json)
 
-if(LLMOO_BACKEND STREQUAL "MLX")
-    if(LLMOO_MLX_TARGET)
-        target_link_libraries(llmoo PUBLIC ${LLMOO_MLX_TARGET})
-    else()
-        target_include_directories(llmoo PRIVATE ${MLX_INCLUDE_DIRS})
-        target_link_libraries(llmoo PUBLIC ${MLX_LIBRARIES})
-    endif()
-elseif(LLMOO_BACKEND STREQUAL "CUDA")
-    target_link_libraries(llmoo PUBLIC CUDA::cudart CUDA::cublas)
-    target_compile_options(llmoo PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math -O3>)
-elseif(LLMOO_BACKEND STREQUAL "ROCM")
-    target_link_libraries(llmoo PUBLIC hip::host roc::hipblas)
-    target_compile_options(llmoo PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -ffast-math>)
-elseif(LLMOO_BACKEND STREQUAL "WGPU")
-    if(NOT EMSCRIPTEN)
-        target_include_directories(llmoo PRIVATE "${WGPU_NATIVE_INCLUDE_DIR}")
-        target_link_libraries(llmoo PUBLIC "${WGPU_NATIVE_LIBRARY}")
-        if(APPLE)
-            target_link_libraries(llmoo PUBLIC
-                "-framework Metal"
-                "-framework QuartzCore"
-                "-framework Foundation"
-            )
-        endif()
+if(NOT EMSCRIPTEN)
+    target_link_libraries(llmoo PUBLIC ${CMAKE_DL_LIBS})
+    if(TARGET llmoo_backend_plugins)
+        add_dependencies(llmoo llmoo_backend_plugins)
     endif()
 endif()
 
 # ----------------------------------------------------------------------------
-# 3. 应用程序与基准工具
+# 4. 应用程序与基准工具（单套统一二进制，运行时自动/按需加载后端插件）
 # ----------------------------------------------------------------------------
 if(LLMOO_BUILD_APPS)
     add_executable(bench_llmoo apps/bench_llmoo.cpp)
@@ -242,7 +185,7 @@ if(LLMOO_BUILD_APPS)
 endif()
 
 # ----------------------------------------------------------------------------
-# 3a. 结构化代码编辑引擎与独立交互客户端（llmoo_edit / llmoo_edit_client）
+# 4a. 结构化代码编辑引擎与独立交互客户端（llmoo_edit / llmoo_edit_client）
 # ----------------------------------------------------------------------------
 add_library(llmoo_edit STATIC
     src/edit/protocol.cpp
@@ -263,7 +206,7 @@ if(LLMOO_BUILD_APPS)
 endif()
 
 # ----------------------------------------------------------------------------
-# 3b. OpenAI 兼容 HTTP API 服务（复用 third_party/cpp-httplib）
+# 4b. OpenAI 兼容 HTTP API 服务（复用 third_party/cpp-httplib）
 # ----------------------------------------------------------------------------
 if(LLMOO_BUILD_SERVER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-httplib/httplib.h")
     add_library(llmoo_http STATIC src/server/openai_api.cpp)
@@ -282,7 +225,7 @@ if(LLMOO_BUILD_SERVER AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-ht
 endif()
 
 # ----------------------------------------------------------------------------
-# 4. 单元测试（GoogleTest + CTest）
+# 5. 单元测试（GoogleTest + CTest）
 # ----------------------------------------------------------------------------
 if(LLMOO_BUILD_TESTS)
     enable_testing()
@@ -309,7 +252,7 @@ if(LLMOO_BUILD_TESTS)
             target_include_directories(${target} BEFORE PRIVATE "${googletest_SOURCE_DIR}/googletest/include")
         endif()
         target_link_libraries(${target} PRIVATE GTest::gtest_main ${ARGN})
-        gtest_discover_tests(${target})
+        gtest_discover_tests(${target} DISCOVERY_TIMEOUT 30)
     endfunction()
 
     llmoo_add_gtest(test_ir_pass     tests/test_ir_pass.cpp     llmoo::llmoo)
@@ -334,10 +277,40 @@ if(LLMOO_BUILD_TESTS)
     llmoo_add_gtest(test_regressions tests/test_regressions.cpp llmoo::llmoo)
     llmoo_add_gtest(test_mlx_all_models tests/test_mlx_all_models.cpp llmoo::llmoo)
     target_compile_definitions(test_mlx_all_models PRIVATE LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-    if(LLMOO_BACKEND STREQUAL "WGPU")
-        llmoo_add_gtest(test_wgpu_backend tests/test_wgpu_backend.cpp llmoo::llmoo)
-        llmoo_add_gtest(test_wgpu_gemma3_mobile tests/test_wgpu_gemma3_mobile.cpp llmoo::llmoo)
+    if(LLMOO_PLUGIN_MLX_ENABLED)
+        target_compile_definitions(test_mlx_all_models PRIVATE LLMOO_BACKEND_MLX)
     endif()
+
+    if(NOT EMSCRIPTEN)
+        llmoo_add_gtest(test_backend_plugins tests/test_backend_plugins.cpp llmoo::llmoo)
+        target_compile_definitions(test_backend_plugins PRIVATE
+            LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+            LLMOO_BINARY_DIR="${CMAKE_BINARY_DIR}"
+        )
+    endif()
+
+    if(LLMOO_PLUGIN_WGPU_ENABLED)
+        add_library(llmoo_wgpu_test_support STATIC
+            src/backend/wgpu/wgpu_hal_native.cpp
+            src/backend/wgpu/wgpu_backend.cpp
+        )
+        target_include_directories(llmoo_wgpu_test_support PUBLIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${WGPU_NATIVE_INCLUDE_DIR}"
+        )
+        target_link_libraries(llmoo_wgpu_test_support PUBLIC llmoo::oom "${WGPU_NATIVE_LIBRARY}")
+        if(APPLE)
+            target_link_libraries(llmoo_wgpu_test_support PUBLIC
+                "-framework Metal"
+                "-framework QuartzCore"
+                "-framework Foundation"
+            )
+        endif()
+
+        llmoo_add_gtest(test_wgpu_backend tests/test_wgpu_backend.cpp llmoo_wgpu_test_support llmoo::llmoo)
+        llmoo_add_gtest(test_wgpu_gemma3_mobile tests/test_wgpu_gemma3_mobile.cpp llmoo_wgpu_test_support llmoo::llmoo)
+    endif()
+
     if(TARGET llmoo_http)
         llmoo_add_gtest(test_multimodal_and_http tests/test_multimodal_and_http.cpp llmoo_http)
     endif()
