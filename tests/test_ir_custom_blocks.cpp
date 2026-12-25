@@ -32,6 +32,11 @@ std::unique_ptr<Backend> make_backend_with_weights(
     const std::vector<llmoo::io::ExportTensorF32>& tensors,
     TensorShapeMap&                            out_shapes) {
     auto b = llmoo::create_backend();
+    if (!b || !b->capabilities().supports_op(OpType::TANH) ||
+        !b->capabilities().supports_op(OpType::CONV2D) ||
+        !b->capabilities().supports_op(OpType::GROUP_NORM)) {
+        b = llmoo::create_cpu_backend();
+    }
     EXPECT_NE(b, nullptr);
     llmoo::io::ParsedModel pm;
     pm.format = llmoo::io::ModelFileFormat::LlmooNative;

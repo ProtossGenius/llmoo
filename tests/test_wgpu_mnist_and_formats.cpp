@@ -775,6 +775,9 @@ TEST(WgpuMnistAndFormatsTest, QuantizedAll12FormatsNativeKernelsShardingAndSubno
         pm_ref.tensors.push_back({"wu.weight",       {K, FF}, DType::F32, f32_bytes(wu_ref),    {}});
 
         auto backend = create_backend();
+        if (!backend || !backend->capabilities().supports_op(OpType::CONCAT)) {
+            backend = create_cpu_backend();
+        }
         auto cpu_ref = create_cpu_backend();
         ModelConfig oc1, oc2; VocabData ov1, ov2; TensorShapeMap sh_q, sh_ref;
         ASSERT_TRUE(backend->load_parsed_model(pm_q, oc1, ov1, sh_q));

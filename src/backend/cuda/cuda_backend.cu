@@ -941,7 +941,10 @@ public:
             n_vocab = it->second;
         }
         out_logits.resize(static_cast<size_t>(n_vocab));
-        const float* d_logits = slot_bufs_.at("logits");
+        const size_t last_row = (L > 1 && compiled.prefill_last_token_slice_op < 0)
+                                    ? static_cast<size_t>(L - 1)
+                                    : 0u;
+        const float* d_logits = slot_bufs_.at("logits") + last_row * static_cast<size_t>(n_vocab);
         LLMOO_CUDA_CHECK(cudaMemcpyAsync(out_logits.data(), d_logits,
                                          static_cast<size_t>(n_vocab) * sizeof(float),
                                          cudaMemcpyDeviceToHost, stream_));
@@ -2425,18 +2428,10 @@ private:
                     w->d_raw, b_ptr, residual, d_act_qs_, d_act_d_, out_ptr, w->out_dim, w->in_dim);
             } else if (w->type == cuda_detail::GgmlTensorType::F16) {
                 cuda_kernels::gemv_f16_kernel<<<grid, warps * 32, 0, stream_>>>(
-                    w->d_f16, b_ptr, slot_bufs_.at(node.in0), out_ptr, w->out_dim, w->in_dim);
-                if (residual) {
-                    cuda_kernels::ew_add_f32_kernel<<<(w->out_dim + 255) / 256, 256, 0, stream_>>>(
-                        out_ptr, residual, out_ptr, w->out_dim);
-                }
+                    w->d_f16, b_ptr, slot_bufs_.at(node.in0), out_ptr, w->out_dim, w->in_dim, residual);
             } else {
                 cuda_kernels::gemv_f32_kernel<<<grid, warps * 32, 0, stream_>>>(
-                    w->d_f32, b_ptr, slot_bufs_.at(node.in0), out_ptr, w->out_dim, w->in_dim);
-                if (residual) {
-                    cuda_kernels::ew_add_f32_kernel<<<(w->out_dim + 255) / 256, 256, 0, stream_>>>(
-                        out_ptr, residual, out_ptr, w->out_dim);
-                }
+                    w->d_f32, b_ptr, slot_bufs_.at(node.in0), out_ptr, w->out_dim, w->in_dim, residual);
             }
             if (q8_ready_slot == out_slot) q8_ready_slot.clear();
             return true;
@@ -3148,8 +3143,14 @@ private:
         }
 
         if (run_argmax) {
+            int n_vocab = cfg_.get_any_or<int>({"n_vocab", "n_cls"}, 0);
+            if (auto it = compiled.slot_feature_dims.find("logits"); it != compiled.slot_feature_dims.end() && it->second > 0) {
+                n_vocab = it->second;
+            }
+            const size_t last_row = (cur_L > 1) ? static_cast<size_t>(cur_L - 1) : 0u;
             cuda_kernels::argmax_stage1_kernel<<<256, 256, 0, stream_>>>(
-                slot_bufs_.at("logits"), cfg_.get_int("n_vocab", 0), d_arg_vals_, d_arg_idxs_);
+                slot_bufs_.at("logits") + last_row * static_cast<size_t>(n_vocab),
+                n_vocab, d_arg_vals_, d_arg_idxs_);
             cuda_kernels::argmax_stage2_kernel<<<1, 256, 0, stream_>>>(
                 d_arg_vals_, d_arg_idxs_, 256, d_dec_out_tok_);
         }

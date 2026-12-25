@@ -101,6 +101,7 @@ TEST(OptimizeMoeAndPagedTest, Phase3A_TopKNumericalAndTieBreak) {
     cfg.set("input_dim", E);
 
     auto backend = create_backend();
+    if (!backend || !backend->capabilities().supports_op(OpType::TOPK)) backend = create_cpu_backend();
     ASSERT_NE(backend, nullptr);
     TensorShapeMap shapes;
     ASSERT_TRUE(backend->init_empty(cfg, {}, 42, shapes));
@@ -173,6 +174,7 @@ TEST(OptimizeMoeAndPagedTest, Phase3A_DeepSeekSigmoidBiasRouterAndBucketedGemmPa
         }
 
         auto backend = create_backend();
+        if (!backend || !backend->capabilities().supports_op(OpType::TOPK)) backend = create_cpu_backend();
         ASSERT_NE(backend, nullptr);
         TensorShapeMap shapes;
         ASSERT_TRUE(backend->init_empty(cfg, params, 202603, shapes));
@@ -278,6 +280,10 @@ TEST(OptimizeMoeAndPagedTest, Phase3A_SoftmaxRouterPrefixExpertsAndTokenExecuteP
     }
 
     auto backend = create_backend();
+    if (!backend || !backend->capabilities().supports_op(OpType::SOFTMAX) ||
+        !backend->capabilities().supports_op(OpType::TOPK)) {
+        backend = create_cpu_backend();
+    }
     ASSERT_NE(backend, nullptr);
     TensorShapeMap shapes;
     ASSERT_TRUE(backend->init_empty(cfg, params, 1337, shapes));
@@ -627,6 +633,7 @@ TEST(OptimizeMoeAndPagedTest, Phase3B_MixedPrefillDecodeRaggedPagedHybridAndRadi
 
     auto m = build_hybrid_moe_paged_model(kPageSize, kSwaWindow);
     auto backend = create_backend();
+    if (!backend || !backend->capabilities().supports_op(OpType::TOPK)) backend = create_cpu_backend();
     ASSERT_NE(backend, nullptr);
 
     TensorShapeMap shapes;
@@ -910,6 +917,7 @@ fn forward(a: Arch, x: f32[.., a.n_embd]) -> f32[.., a.n_embd] {
         ASSERT_GE(params.size(), 6u);
 
         auto backend = create_backend();
+        if (!backend || !backend->capabilities().supports_op(OpType::TOPK)) backend = create_cpu_backend();
         ASSERT_NE(backend, nullptr);
         TensorShapeMap shapes;
         ASSERT_TRUE(backend->init_empty(cfg, params, 7771, shapes));

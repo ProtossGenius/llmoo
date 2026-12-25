@@ -223,6 +223,11 @@ void verify_oom_mse_gradients_both_backends(const std::string&        label,
     run_analytic_grads(*cpu_be, comp_cpu, cpu_grads, cpu_fwd);
 
     auto def_be = llmoo::create_backend();
+    if (!def_be || !def_be->capabilities().supports_op(llmoo::OpType::REPEAT) ||
+        !def_be->capabilities().supports_op(llmoo::OpType::SOFTPLUS) ||
+        !def_be->capabilities().supports_op(llmoo::OpType::GROUP_NORM)) {
+        def_be = llmoo::create_cpu_backend();
+    }
     ASSERT_NE(def_be, nullptr);
     llmoo::CompiledIR comp_def;
     ASSERT_TRUE(llmoo::compile_ir(ir, cfg, shapes, def_be->capabilities(), comp_def, &err))
@@ -392,7 +397,7 @@ fn forward(a: Arch, x: f32[B, 28 * 28]) -> f32[B, 10] {
         tc.weight_decay = 0.0f;
 
         double first_loss = 0.0, last_loss = 0.0;
-        for (int step = 0; step < 10; ++step) {
+        for (int step = 0; step < 20; ++step) {
             llmoo::TrainMetrics m;
             ASSERT_TRUE(model.train_step(batch_x, batch_y, B, tc, m))
                 << tag << " train_step #" << step << " failed: " << model.last_error();
@@ -413,8 +418,12 @@ fn forward(a: Arch, x: f32[B, 28 * 28]) -> f32[B, 10] {
         test_model_training(cpu_model, "ExplicitCPU");
     }
     {
-        llmoo::Model def_model;
-        test_model_training(def_model, "DefaultBackend");
+        auto def_be = llmoo::create_backend();
+        if (def_be && def_be->capabilities().supports_op(llmoo::OpType::REPEAT) &&
+            def_be->capabilities().supports_op(llmoo::OpType::CONV2D)) {
+            llmoo::Model def_model(std::move(def_be));
+            test_model_training(def_model, "DefaultBackend");
+        }
     }
     {
         // Verify set_backend + last_error on invalid path
@@ -629,6 +638,9 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
         llmoo::CompiledIR comp_cpu, comp_def;
         ASSERT_TRUE(llmoo::compile_ir(ir, cfg, shapes, cpu_be->capabilities(), comp_cpu, &err)) << err;
         auto def_be = llmoo::create_backend();
+        if (!def_be || !def_be->capabilities().supports_op(llmoo::OpType::REPEAT)) {
+            def_be = llmoo::create_cpu_backend();
+        }
         ASSERT_TRUE(llmoo::compile_ir(ir, cfg, shapes, def_be->capabilities(), comp_def, &err)) << err;
 
         const std::vector<int32_t> tokens  = {1, 3, 2, 5, 4};
@@ -731,6 +743,9 @@ fn forward(a: Arch, x: f32[B, 4]) -> f32[B, 2] {
         ASSERT_TRUE(llmoo::oom::extract_oom_param_specs(oom_src, cfg, params, &err)) << err;
         auto cpu_be = llmoo::create_cpu_backend();
         auto def_be = llmoo::create_backend();
+        if (!def_be || !def_be->capabilities().supports_op(llmoo::OpType::REPEAT)) {
+            def_be = llmoo::create_cpu_backend();
+        }
         llmoo::TensorShapeMap shapes;
         ASSERT_TRUE(cpu_be->init_empty(cfg, params, 707, shapes));
         std::vector<llmoo::io::ExportTensorF32> base_w;

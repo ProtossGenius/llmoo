@@ -904,7 +904,8 @@ __global__ void gemv_f16_kernel(const half* __restrict__ w,
                                 const float* __restrict__ x,
                                 float* __restrict__ y,
                                 int out_dim,
-                                int in_dim) {
+                                int in_dim,
+                                const float* __restrict__ residual = nullptr) {
     const int wid  = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row  = blockIdx.x * (blockDim.x >> 5) + wid;
@@ -915,7 +916,10 @@ __global__ void gemv_f16_kernel(const half* __restrict__ w,
         acc += __half2float(wr[i]) * x[i];
     }
     acc = warp_reduce_sum(acc);
-    if (lane == 0) y[row] = bias ? (acc + bias[row]) : acc;
+    if (lane == 0) {
+        float v = bias ? (acc + bias[row]) : acc;
+        y[row] = residual ? (v + residual[row]) : v;
+    }
 }
 
 __global__ void gemv_f32_kernel(const float* __restrict__ w,
@@ -923,7 +927,8 @@ __global__ void gemv_f32_kernel(const float* __restrict__ w,
                                 const float* __restrict__ x,
                                 float* __restrict__ y,
                                 int out_dim,
-                                int in_dim) {
+                                int in_dim,
+                                const float* __restrict__ residual = nullptr) {
     const int wid  = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row  = blockIdx.x * (blockDim.x >> 5) + wid;
@@ -934,7 +939,10 @@ __global__ void gemv_f32_kernel(const float* __restrict__ w,
         acc += wr[i] * x[i];
     }
     acc = warp_reduce_sum(acc);
-    if (lane == 0) y[row] = bias ? (acc + bias[row]) : acc;
+    if (lane == 0) {
+        float v = bias ? (acc + bias[row]) : acc;
+        y[row] = residual ? (v + residual[row]) : v;
+    }
 }
 
 // Prefill cuBLAS 辅助：将 Q8_0 SoA / F16 权重按块解量化到 FP32 临时缓冲区
