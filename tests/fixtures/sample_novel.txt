@@ -1,0 +1,115 @@
+《潮汐星图：青岚与星港编年史》 / The Tidal Star-Chart: Chronicles of Qinglan and Starport
+=============================================================================================
+
+Chapter 1 / 第一章：青岚潮汐档案馆的铜钥匙 (The Brass Key of Qinglan Tidal Archive)
+---------------------------------------------------------------------------------------------
+十月的海风从北海灯塔一路南下，穿过青岚古城潮湿的石板巷，把咸涩的雾气吹进了潮汐档案馆高耸的拱窗。
+林深站在第三阅览室的橡木长桌前，指尖摩挲着一把沾满盐霜的旧铜钥匙。这把钥匙是三天前在星港观测台的退役天文仪底座里发现的，刻着“丙午·潮汐·柒号库”七个细小篆字。
+Beside him, Dr. Elena Vance spread a faded coastal survey map across the walnut desk, weighting its curling edges with brass astrolabe calipers. For seven years she had been reconstructing the lost tide-prediction logs that once guided merchant schooners between Qinglan Old City and the outer Starport Observatory.
+
+“你看这里的经度偏差，”苏晚推开阅览室的玻璃门，怀里抱着两册刚从防潮铁柜中取出的航海手抄本，“从一八九四年冬至开始，每一页记录的涨潮时刻都比皇家海事局的历表晚了整整十七分钟。不是计时器慢了，而是有人故意改写了基准子午线。”
+林深抬起头，看着苏晚肩头未干的雨珠。她总能在浩如烟海的纸页里一眼抓住最反常的数字。作为青岚档案馆最年轻的修复师，苏晚比任何人都了解这座百年建筑里隐藏的夹层与密账。
+"Seventeen minutes corresponds to more than four degrees of longitude," Dr. Elena Vance murmured, tracing a pencil arc from the North Sea Lighthouse to the submerged reefs south of Starport. "If the harbourmaster's clerk falsified the baseline, whoever sailed by the official Almanac would steer straight onto the Black Reef—unless they held the private correction key."
+
+这时，走廊尽头传来沉稳而缓慢的脚步声。顾长风拄着乌木手杖出现在门框边，灰呢大衣的翻领上别着一枚银色罗盘徽章。他是青岚港务协会的老顾问，也是当年资助修缮星港观测台的人。
+“林深，苏小姐，还有万斯博士，”顾长风微微颔首，眼神在桌上的铜钥匙上停留了不到半秒，却足以让林深察觉他呼吸的轻微停顿，“听说你们在旧仪器里找到了一件不属于观测台的东西。柒号库早在三十年前就因地基渗水封存了，里面只有受潮的旧账簿，不值得几位费神。”
+Captain Marcus Hale stepped silently behind Gu Changfeng, holding a waterproof oilskin satchel. Though Hale commanded the modern meteorological cutter *Meridian*, his weathered hands and watchful eyes belonged to an older era of coastal watchmen. "The foundation is dry at neap tide, Mr. Gu," Hale said evenly. "My sonar sweep yesterday showed an iron vault door behind the masonry wall—intact, pressurized, and still vented to the lighthouse chimney."
+
+顾长风的笑意淡了一分。他没有反驳，只是提醒众人明晚将有今年最大的一次天文大潮，低洼的档案室地下层极可能倒灌海水，随后便转身离去。
+房间里重新归于安静。苏晚轻轻合上门栓，低声道：“顾长风在隐瞒什么？他刚才看到铜钥匙时，手指扣紧了手杖顶端的银环。而且柒号库根本不在地基渗水区，它在青岚古城最高的玄武岩台地上。”
+Lin Shen turned the brass key under the green banker's lamp. Inside the hollow barrel of the key, barely visible without magnification, a micro-engraved sequence of numbers gleamed: 17-04-31-88. "It is not just a lock key," Lin Shen said softly. "It is an index to the Tidal Ledger and the Starport clockwork."
+
+Chapter 2 / 第二章：星港观测台的钟摆与暗格 (The Pendulum and Secret Drawer at Starport Observatory)
+---------------------------------------------------------------------------------------------
+次日清晨，雾气尚未散尽，林深、苏晚与 Dr. Elena Vance 搭乘 Captain Marcus Hale 的巡逻艇 *Meridian* 驶离青岚内港，朝东北方向的星港观测台进发。
+海面像一块被反复打磨的铅灰色玻璃，远处北海灯塔的白色塔身在薄雾中若隐若现。甲板上，Captain Hale 一边掌舵，一边向三人解释观测台的历史：
+"Before the wireless telegraph arrived, Starport Observatory dropped a gilded time-ball at noon every single day so ships anchored in Qinglan Bay could calibrate their marine chronometers. My grandfather served as assistant keeper here. He told me the brass regulator clock in the eastern dome never stopped—not even during the typhoon of 1912—because its underground counterweight shaft ran straight into a tidal chamber."
+
+登上玄武岩码头后，四人沿着九十九级风化石阶走进观测台主穹顶。巨大的折射望远镜早已停用，空气里弥漫着松节油、陈年黄铜与海盐混合的气味。
+苏晚径直走向东侧的精密摆钟，用随身携带的放大镜检视钟壳底部的木纹：“看这里，柚木饰板有二次榫卯修补的痕迹，木蜡的颜色比周围浅了半个色号。按林深昨晚破译的数列 17-04-31-88，也许对应钟盘刻度上的四次逆向拨动。”
+Dr. Elena Vance carefully checked the escapement tension so they would not damage the century-old gear train. Following Lin Shen's instructions, she aligned the auxiliary brass dial to 17, paused four seconds, stepped back to 31, and released the counterweight latch at 88. With a low metallic click, a narrow cedar drawer slid open beneath the pendulum plinth.
+
+暗格里没有金银珠宝，只有三样物品：一卷用蜂蜡密封的羊皮星图、一本记录着潮汐谐波系数的深蓝笔记本，以及一封写给“后继守塔人”的未寄出信件。
+林深展开那封泛黄的信笺，逐字念出上面的双语批注：“光绪二十年秋，商船频失于黑礁。非天灾，乃港务暗股借假历表诱沉竞争货轮。吾与观测台技师共制双历：明历示官，暗历藏于柒号库与灯塔钟室。凡见此信者，慎防执银罗盘者。”
+Silence fell over the observatory dome. Every eye turned toward the phrase *the bearer of the silver compass*.
+"Gu Changfeng wears a silver compass pin on his lapel," Su Wan whispered, her voice tight with sudden clarity. "His family founded the Qinglan Harbour Association. If the false tide tables were used to wreck rival merchant vessels and salvage their cargo, then the archive vault in Qinglan Old City holds the notarized shipping manifests—the exact proof that could shatter the Association's monopoly."
+
+Captain Marcus Hale glanced out the narrow observatory slit toward the pier below. A dark launch without navigation lights had just rounded the headland, gliding silently into the cove beneath the cliff.
+"We are not alone," Hale warned, grabbing his signal lamp and oilskin satchel. "Someone followed *Meridian* out of the harbour. Gather the parchment star-chart and the harmonic notebook—we take the cliff path down to the northern cove before they climb the ninety-nine steps."
+
+Chapter 3 / 第三章：雾中追逐与北海灯塔的回声 (Pursuit in the Fog and Echoes of North Sea Lighthouse)
+---------------------------------------------------------------------------------------------
+悬崖北侧的采石小径陡峭而湿滑，海浪拍打礁石的轰鸣盖过了众人的喘息声。林深将羊皮星图紧紧护在防水皮囊里，苏晚则把深蓝笔记本贴身收好。
+Dr. Elena Vance moved with surprising agility despite the slick limestone steps, pausing only once to check her pocket barometer. "The pressure is dropping fast," she called over the wind. "Tonight's spring tide will arrive nearly forty minutes ahead of the published schedule—and the storm surge will flood the lower causeway connecting Qinglan Old City to North Sea Lighthouse."
+
+当四人赶到北海灯塔下方的避风礁湾时，灯塔的老守夜人周伯早已提着防风马灯等在铁门外。周伯与 Captain Marcus Hale 的祖父曾是同僚，也是全青岚少数还记得双历制度的老人。
+“我就知道迟早会有人把那把铜钥匙带回来，”周伯一边拉动沉重的铁门插销，一边招呼众人进塔，“半小时前港务协会的巡逻艇在西口放了信号弹，顾长风的人正挨个封锁通往潮汐档案馆的路口。他们怕的不是旧账，而是当年那批沉船里还有一批未登记的精密光学镜片与海图铜版。”
+
+灯塔二层的圆形值班室里摆着一台仍在运转的菲涅尔透镜驱动发条机，齿轮转动发出规律而令人安心的咔哒声。苏晚将羊皮星图平铺在铁桌上，用炭笔对照深蓝笔记本里的潮汐谐波公式，很快算出了当晚低潮窗口的精确时刻：
+"Look at the harmonic sum," Dr. Elena Vance said, pointing to the cosine curves Su Wan had drafted in neat margins. "At 21:40 local time, the counter-current between the outer breakwater and the inner canal creates a twenty-minute slack water window. The masonry vent beneath North Sea Lighthouse connects directly to the dry storm culvert running underneath Qinglan Tidal Archive—the very tunnel Captain Hale's sonar detected."
+
+林深凝视着星图边缘一行极细的拉丁文与汉字对照铭文：“*In umbra maris veritas latet* —— 海影之下，真相常存。原来星港观测台、北海灯塔和青岚档案馆根本不是三座孤立的建筑，它们构成了一套完整的光学三角测量网与地下排水廊道。”
+“问题在于，”Captain Marcus Hale 靠在窗边，用望远镜观察着雨幕中逐渐逼近的两盏探照灯，“顾长风显然也知道这条地下廊道。他不需要找到铜钥匙，只需要在大潮涌入之前把档案馆那头的铸铁闸门锁死，或者让海水灌满柒号库，把所有纸质证据彻底销毁。”
+
+苏晚咬了咬唇，眼神却异常坚定：“所以我们必须分头行动。林深和万斯博士带着星图与铜钥匙，从灯塔底部的检修井进入地下廊道，在 21:40 之前打开柒号库的内侧锁孔，把原始海图铜版与航运清册转移到高处；我和黑尔船长驾艇绕回青岚主码头，正面牵制顾长风，同时把深蓝笔记本的副本交给海事法庭的独立督察员。”
+Lin Shen hesitated for a heartbeat, worried about splitting up in a rising gale. "If Gu Changfeng intercepts you at the main quay—"
+"He will expect all four of us to hide together," Su Wan replied calmly. "By walking openly into the Harbour Association hall with copies of the corrected tide curves, we force him to keep the Archive floodgates open—or expose himself in front of every shipmaster in Qinglan."
+
+Chapter 4 / 第四章：地下潮汐廊道与柒号库的机关 (The Subterranean Culvert and Vault Seven's Mechanism)
+---------------------------------------------------------------------------------------------
+晚上九点零五分，北海灯塔外的风速已超过七级。周伯拉下检修井的黄铜拉杆，一道隐蔽在螺旋楼梯底部的拱形铁门缓缓敞开，露出一条由花岗岩块砌成的古老地下廊道。
+空气凉爽而微湿，石壁每隔十步便嵌有一块涂着磷光海藻釉的瓷砖，在提灯光束下泛出淡绿色的微光。林深走在前头，手里握着防水手电与铜钥匙；Dr. Elena Vance 紧随其后，肩上背着防水文件筒与便携式湿度气压仪。
+
+"Listen to the acoustics," Dr. Elena Vance whispered after they had walked nearly four hundred meters beneath the harbour channel. "Every arch in this culvert acts like a Helmholtz resonator. When the outer sea rises to within two meters of the crown, the low-frequency hum shifts up by a full musical fifth. That is how the nineteenth-century engineers warned vault keepers to seal the bulkheads before flooding."
+林深停下脚步，倾听着石廊深处传来的低沉嗡鸣。那声音宛如巨兽在岩层下缓慢呼吸，既令人敬畏，又像一台精确运转的天然水力钟。
+沿着石壁上每隔五十步刻下的罗马数字与干支标记，两人在九点二十六分抵达了一扇厚重的铆钉铸铁门前。门楣上方赫然刻着“柒号库·甲子重修”六个斑驳大字，门中央是一个双层同心锁孔。
+
+林深将那把沾过盐霜的旧铜钥匙插入外环锁芯，却发现钥匙只能转动四十五度便被内部卡榫抵住。
+"There is a second mechanical interlock," Elena said, shining her torch onto a ring of twelve engraved tidal phases surrounding the keyhole. "Remember the harmonic notebook? Su Wan copied the four primary lunar constants onto the margin of our star-chart: Spring, Neap, Perigee, Apogee—aligned to the 17-minute meridian shift!"
+林深立刻展开防水皮囊里的羊皮星图，按照星图四角的星象刻度依次按下外环上的四枚隐藏黄铜滑块。随着一声清脆而沉重的弹簧释放声，内环卡榫收回，铜钥匙顺畅旋转了两整圈。厚重的铸铁门向内缓缓开启，一股干燥的雪松木香扑面而来——三十年来，这里的防潮通风系统从未失效。
+
+柒号库内部宛如一座微缩的航海博物馆：三排漆黑铁架上整齐码放着上百块雕版精良的铜质海图母版、十二箱蜡封的船舶验损报告，以及一尊按比例缩小的青岚港水文沙盘。
+林深迅速找到标有“一八九四年至一八九九年·黑礁海损专卷”的红漆木箱，撬开蜡封，取出厚厚一叠由四位船长与三位海事书记官共同签押的原始公证书。里面不仅记录了被篡改的潮汐历表原稿，还详细列明了当年港务协会暗股的股权分配与保险赔付流向。
+Just as Elena finished photographing the copper printing plates and sealing the notarized manifests inside the waterproof tube, the acoustic hum inside the culvert abruptly rose in pitch—a deep, resonant groan vibrating through the granite floor.
+"That is not the natural tide," Lin Shen said sharply, looking back toward the iron bulkhead. "Someone just opened the western sluice valve manually to flood the culvert before 21:40!"
+
+Chapter 5 / 第五章：青岚主码头的对峙 (Confrontation at Qinglan Main Quay)
+---------------------------------------------------------------------------------------------
+同一时刻，青岚主码头灯火通明，暴雨把石板路冲刷得如同黑漆镜面。海事法庭督察室二楼的会议厅里聚集了十余位因风暴滞留港内的远洋船长、保险公证人与港务理事。
+顾长风站在长条红木桌主位，神态依旧从容优雅，正准备签署一份“鉴于极端天文大潮、紧急封灌档案馆底层防渗闸”的临时行政令。只要这份指令落笔，通往柒号库的西侧水闸便会在“防汛泄压”的合法名义下彻底放水。
+
+大门突然被推开，带着风雨气息的苏晚与 Captain Marcus Hale 大步走入大厅。苏晚将装订整齐的深蓝笔记本影印件与双历对比曲线图直接摊开在红木桌中央。
+“顾顾问，签署封闸令之前，各位船长或许想先看看这份跨越一百三十年的潮汐误差表，”苏晚的声音清亮沉稳，穿透了窗外的雷声，“您所谓的地基渗水区，其实位于海拔十四米的玄武岩台地之上；而您刚刚派人去开启的西侧泄压阀，唯一会淹没的只有封存着黑礁海损原档的柒号库。”
+Captain Marcus Hale laid his brass acoustic depth-sounder printout beside the tide curves. "Three days ago my cutter *Meridian* mapped the culvert under the Archive. The masonry is dry and sound. Worse still, two men wearing Harbour Association raincoats were spotted ten minutes ago turning the manual wheel at the western sluice house—before any order was even signed."
+
+会议厅内顿时一片哗然。两位曾因旧航图误差在黑礁外围险些触礁的资深船长立刻起身核对苏晚带来的十七分钟经度偏移曲线，脸色骤变。
+顾长风握着银顶手杖的手背青筋微露，但仍试图维持镇定：“苏小姐，仅凭一本来源不明的旧笔记和几张声呐草图，就指控港务协会蓄意造假，未免太过轻率。况且，你口中的柒号库原档如今又在何处？空口无凭，如何让督察官信服？”
+"Right behind you, Mr. Gu," a quiet voice answered from the rear gallery door.
+
+众人豁然回头。全身沾满石粉与水汽的林深和 Dr. Elena Vance 正站在走廊拱门下。他们没有原路返回已被半淹的西段廊道，而是沿着柒号库顶部的老旧通风竖井，直接爬上了青岚潮汐档案馆一楼阅览室的暗门，再冒雨穿过两条石巷赶到主码头。
+Dr. Elena Vance stepped forward and placed the heavy waterproof cylinder and three engraved copper survey plates directly onto the mahogany table. "Original copper hydrographic plates stamped by Starport Observatory in 1894, paired with the notarized Black Reef salvage ledgers bearing your grandfather's seal and the corrected meridian coordinates. Every single plate matches the harmonic notebook to the arc-second."
+
+海事法庭首席督察员戴上眼镜，逐一核对铜版铭文与公证书骑缝印鉴，随即示意法警立刻派人关闭西侧水闸，并暂扣顾长风的港务签章。
+顾长风沉默良久，缓缓松开紧握银罗盘徽章的手指，目光掠过墙上悬挂的百年青岚港油画，低声叹息：“当年祖辈为了守住青岚的航运命脉，走了一条不归路。我以为把门封死，就能让旧事随海水一起沉底。没想到，真正算准潮汐的，终究是看星图的人。”
+
+Chapter 6 / 第六章：黎明后的新星图与共享记忆 (The New Star-Chart at Dawn and Shared Memory)
+---------------------------------------------------------------------------------------------
+风暴在凌晨四点过后渐渐平息。东方的海平面泛起一层冷冽的琥珀色微光，北海灯塔的菲涅尔透镜缓缓停转，把白昼交还给重新苏醒的青岚古城。
+潮汐档案馆三楼阅览室里，暖黄的台灯依然亮着。林深把那把铜钥匙擦拭干净，放入玻璃展柜的绒布托盘中；苏晚则将新旧两份潮汐历表逐页数字化扫描，准备上传至青岚公共海事档案库，让全世界的航海者与研究者都能免费查阅。
+
+Dr. Elena Vance stood by the open arched window, holding a steaming mug of jasmine tea while watching *Meridian* moor neatly beside the stone breakwater. "Think about how fragile historical truth is," she remarked softly. "For over a century, the same underlying coastline produced two completely different predictions—one distorted by hidden incentives, the other anchored in careful observation and mathematics."
+Captain Marcus Hale tapped the rolled parchment star-chart resting on the oak table. "And neither map was complete on its own. The Observatory held the timing key, the Lighthouse guarded the passage, and the Archive preserved the ledger. Only when all three nodes talked to one another did the whole system make sense."
+
+林深微笑着在修缮日志的最后一页写下日期与摘要：“青岚潮汐档案馆柒号库重开，共清点完整海图铜版一百零八块、潮汐谐波手稿四册、十九世纪远洋航志二十七卷。所有资料将于下月起向公众开放展览，并同步建立星港观测台—北海灯塔—潮汐档案馆联合测绘档案。”
+窗外，第一班渡轮鸣响清脆的汽笛，沿着重新校准后的安全航道驶向星港。阳光照在玄武岩堤岸上，潮水退去后露出的黑礁不再是吞噬船只的阴影，而成为了铭记真相与精确测量精神的坐标。
+
+Chapter 7 / 第七章：深港冬汛与自动化灯标试验 (Winter Tide Surge and the Automated Beacon Trial)
+---------------------------------------------------------------------------------------------
+两个月后的霜降时节，青岚港迎来了修复后的首次冬季大潮验证试验。受邀担任技术顾问的林深与 Dr. Elena Vance 在星港观测台重新校准了自动潮汐记录仪，将十九世纪手抄本中的十二组长周期谐波系数录入现代微控制器，并与北海灯塔新装的激光测距水尺联网。
+“有意思的是，”苏晚一边核对实时回传的曲线，一边在平板上标注异常波动点，“老技师们当年用纯机械齿轮算出的低潮滞后曲线，与我们今天用浮点数值模型跑出的结果误差不到十二秒。真正限制他们精度的不是公式，而是数据记录的分散与信息孤岛。”
+
+Captain Marcus Hale steered *Meridian* along the newly buoyed channel outside Black Reef, testing the synchronized optical-radio beacons under light sleet. Over the VHF radio his steady voice crackled into the Archive reading room: "All six channel markers are locked in phase, Qinglan Control. Depth clearance over the southern shelf is holding at nine point four meters—exactly matching Elena's harmonic projection."
+林深在控制台前轻轻点头，把最后一组实测数据归档进公开数据库。在他看来，无论是百年前的黄铜摆钟与铜版海图，还是如今实时协同的分布式传感器网络，背后遵循的都是同一种朴素而恒久的原则：尊重物理边界，核验每一处异常，不让任何微小的误差在沉默中被放大成灾难。
+
+傍晚时分，四人再次在北海灯塔下的礁石长堤重聚。周伯端出一壶滚烫的姜茶，指着远处海面上依次亮起的六盏暖白色航标灯笑道：“以前守塔要靠一双眼睛盯一整夜，如今整片海域自己会说话了。只要你们记得把真相和刻度留给后来人，这盏灯就永远不会灭。”
+Night settled gently over Qinglan Bay. From the dome of Starport Observatory to the vaulted windows of the Tidal Archive and the steady beacon of North Sea Lighthouse, the triangular constellation of lights shimmered across the calm winter sea—a living monument to curiosity, integrity, and shared human knowledge.
