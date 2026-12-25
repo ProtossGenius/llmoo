@@ -29,12 +29,23 @@ struct MlxAffineQuantMeta {
     std::vector<uint8_t> biases;                    // [out_features, in_features / group_size]
 };
 
+struct Fp8QuantMeta {
+    bool                  enabled    = false;
+    bool                  is_e5m2    = false;
+    int                   scale_rows = 1;
+    int                   scale_cols = 1;
+    int                   blk_r      = 1;
+    int                   blk_c      = 1;
+    std::vector<uint16_t> scale_f16; // compact FP16 weight_scale_inv table
+};
+
 struct RawTensorData {
     std::string          name;
     std::vector<int64_t> dims;  // llmoo convention: 2D linear [in_features, out_features], 1D [dim]
     DType                dtype = DType::F32;
-    std::vector<uint8_t> bytes; // raw encoded payload matching dtype (for MLX affine: packed U32 qs)
+    std::vector<uint8_t> bytes; // raw encoded payload matching dtype (for MLX affine: packed U32 qs; for FP8: raw 1B FP8)
     MlxAffineQuantMeta   mlx_affine;
+    Fp8QuantMeta         fp8_quant;
 };
 
 struct ParsedModel {

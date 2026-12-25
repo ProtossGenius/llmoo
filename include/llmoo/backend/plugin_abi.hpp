@@ -53,6 +53,15 @@ typedef struct llmoo_c_tensor_view_t {
     size_t         mlx_scales_bytes;
     const uint8_t* mlx_biases_data;
     size_t         mlx_biases_bytes;
+    /* Optional FP8 quantization sidecar (zero-copy; 0/NULL when unused) */
+    int32_t         fp8_quant_enabled;
+    int32_t         fp8_is_e5m2;
+    int32_t         fp8_scale_rows;
+    int32_t         fp8_scale_cols;
+    int32_t         fp8_blk_r;
+    int32_t         fp8_blk_c;
+    const uint16_t* fp8_scales_f16_data;
+    size_t          fp8_scales_f16_count;
 } llmoo_c_tensor_view_t;
 
 /* POD training metrics */

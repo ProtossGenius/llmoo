@@ -1499,6 +1499,18 @@ struct PluginVtableBuilder {
                             rt.mlx_affine.biases.assign(tv.mlx_biases_data, tv.mlx_biases_data + tv.mlx_biases_bytes);
                         }
                     }
+                    if (tv.fp8_quant_enabled != 0) {
+                        rt.fp8_quant.enabled    = true;
+                        rt.fp8_quant.is_e5m2    = (tv.fp8_is_e5m2 != 0);
+                        rt.fp8_quant.scale_rows = tv.fp8_scale_rows;
+                        rt.fp8_quant.scale_cols = tv.fp8_scale_cols;
+                        rt.fp8_quant.blk_r      = tv.fp8_blk_r;
+                        rt.fp8_quant.blk_c      = tv.fp8_blk_c;
+                        if (tv.fp8_scales_f16_data && tv.fp8_scales_f16_count > 0) {
+                            rt.fp8_quant.scale_f16.assign(tv.fp8_scales_f16_data,
+                                                          tv.fp8_scales_f16_data + tv.fp8_scales_f16_count);
+                        }
+                    }
                     pm.tensors.push_back(std::move(rt));
                 }
                 ok = h->backend->load_parsed_model(pm, out_cfg, out_vocab, out_shapes);

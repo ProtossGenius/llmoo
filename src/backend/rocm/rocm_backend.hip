@@ -1,7 +1,9 @@
 // FILE_PATH: src/backend/rocm/rocm_backend.hip
 #include "llmoo/backend/backend.hpp"
+#include "llmoo/backend/plugin_abi.hpp"
 #include "../cuda/gguf_loader.hpp"
 #include "rocm_kernels.cuh"
+#include "rocm_safetensors_quant.cuh"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -103,6 +105,9 @@ struct DeviceWeight {
     void*    h_raw          = nullptr;
     size_t   raw_bytes      = 0;
     bool     is_host_mapped = false;
+    st_quant::StQuantDesc st_q{};
+
+    bool has_st_quant() const noexcept { return st_q.format != st_quant::StQuantFormat::None; }
 
     void free_dev() {
         auto free_pair = [](auto*& dp, void*& hp) {
@@ -122,6 +127,7 @@ struct DeviceWeight {
         free_pair(d_raw,    h_raw);
         raw_bytes      = 0;
         is_host_mapped = false;
+        st_q           = st_quant::StQuantDesc{};
     }
 };
 
@@ -330,6 +336,8 @@ public:
         caps.allow_op(OpType::LOGIT_SOFTCAP);
         caps.allow_op(OpType::EW_MUL);
         caps.allow_op(OpType::EW_ADD);
+        caps.allow_op(OpType::ADD_SCALAR);
+        caps.allow_op(OpType::CONCAT);
         caps.allow_op(OpType::SCALE);
         caps.allow_op(OpType::SLICE);
         caps.allow_op(OpType::CONV1D);
@@ -518,6 +526,34 @@ public:
         return true;
     }
 
+    static bool rocm_upload_st_quant_weight_buf(DeviceWeight&                       dw,
+                                                const st_quant::StQuantHostPayload& payload,
+                                                size_t                              reserve_bytes) {
+        const size_t w_bytes  = payload.w_data.size();
+        const size_t sb_bytes = payload.sb_f16.size() * sizeof(uint16_t);
+        const size_t tot      = w_bytes + sb_bytes;
+        size_t free_b = 0, total_b = 0;
+        const bool force_host = !(hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
+                                  free_b > tot + reserve_bytes);
+        dw.is_host_mapped = force_host;
+        dw.raw_bytes      = tot;
+        if (!rocm_upload_weight_buf(&dw.d_raw, &dw.h_raw, payload.w_data.data(), w_bytes,
+                                    dw.is_host_mapped, reserve_bytes + sb_bytes)) {
+            dw.free_dev();
+            return false;
+        }
+        const size_t sb_reserve = dw.is_host_mapped
+            ? reserve_bytes
+            : (reserve_bytes > (4ull << 20) ? reserve_bytes - (4ull << 20) : 0);
+        if (!rocm_upload_weight_buf(&dw.d_scales, &dw.h_scales, payload.sb_f16.data(), sb_bytes,
+                                    dw.is_host_mapped, sb_reserve)) {
+            dw.free_dev();
+            return false;
+        }
+        dw.st_q = payload.desc;
+        return true;
+    }
+
     bool load_parsed_model(const io::ParsedModel& parsed,
                            ModelConfig&           out_cfg,
                            VocabData&             out_vocab,
@@ -548,6 +584,233 @@ public:
         return load_parsed_model_filtered(parsed, allowed_weights, max_ctx, tmp_cfg, tmp_vocab, tmp_shapes);
     }
 
+    bool upload_one_tensor_view(const std::string&          name,
+                                const std::vector<int64_t>& dims,
+                                DType                       dtype,
+                                const uint8_t*              data,
+                                size_t                      nbytes,
+                                bool                        mlx_enabled,
+                                int                         mlx_bits,
+                                int                         mlx_gs,
+                                DType                       mlx_scale_dtype,
+                                const uint8_t*              mlx_scales,
+                                size_t                      mlx_scales_bytes,
+                                const uint8_t*              mlx_biases,
+                                size_t                      mlx_biases_bytes,
+                                bool                        fp8_enabled,
+                                bool                        fp8_is_e5m2,
+                                int                         fp8_scale_rows,
+                                int                         fp8_scale_cols,
+                                int                         fp8_blk_r,
+                                int                         fp8_blk_c,
+                                const uint16_t*             fp8_scales_f16,
+                                size_t                      fp8_scales_count,
+                                size_t                      vram_reserve_bytes,
+                                std::vector<int8_t>&        soa_qs,
+                                std::vector<uint16_t>&      soa_d,
+                                size_t&                     spilled_tensors,
+                                size_t&                     spilled_bytes,
+                                TensorShapeMap&             out_weight_shapes) {
+        DeviceWeight dw;
+        dw.name    = name;
+        dw.dims    = dims;
+        dw.in_dim  = dims.empty() ? 0 : static_cast<int>(dims[0]);
+        dw.out_dim = (dims.size() >= 2) ? static_cast<int>(dims[1]) : dw.in_dim;
+        int64_t nel = dims.empty() ? 0 : 1;
+        for (int64_t d : dims) nel *= d;
+        dw.numel = static_cast<size_t>(std::max<int64_t>(0, nel));
+
+        auto build_raw_for_decode = [&]() -> io::RawTensorData {
+            io::RawTensorData rt;
+            rt.name  = name;
+            rt.dims  = dims;
+            rt.dtype = dtype;
+            if (data && nbytes > 0) rt.bytes.assign(data, data + nbytes);
+            if (mlx_enabled) {
+                rt.mlx_affine.enabled     = true;
+                rt.mlx_affine.bits        = mlx_bits;
+                rt.mlx_affine.group_size  = mlx_gs;
+                rt.mlx_affine.scale_dtype = mlx_scale_dtype;
+                if (mlx_scales && mlx_scales_bytes > 0) rt.mlx_affine.scales.assign(mlx_scales, mlx_scales + mlx_scales_bytes);
+                if (mlx_biases && mlx_biases_bytes > 0) rt.mlx_affine.biases.assign(mlx_biases, mlx_biases + mlx_biases_bytes);
+            }
+            if (fp8_enabled) {
+                rt.fp8_quant.enabled    = true;
+                rt.fp8_quant.is_e5m2    = fp8_is_e5m2;
+                rt.fp8_quant.scale_rows = fp8_scale_rows;
+                rt.fp8_quant.scale_cols = fp8_scale_cols;
+                rt.fp8_quant.blk_r      = fp8_blk_r;
+                rt.fp8_quant.blk_c      = fp8_blk_c;
+                if (fp8_scales_f16 && fp8_scales_count > 0) {
+                    rt.fp8_quant.scale_f16.assign(fp8_scales_f16, fp8_scales_f16 + fp8_scales_count);
+                }
+            }
+            return rt;
+        };
+
+        if (dims.size() == 2 && (dw.in_dim & 31) == 0 && mlx_enabled &&
+            (mlx_bits == 4 || mlx_bits == 8) &&
+            (mlx_gs == 32 || mlx_gs == 64 || mlx_gs == 128) &&
+            (dw.in_dim % mlx_gs) == 0) {
+            st_quant::StQuantHostPayload payload;
+            const st_quant::StScaleDType sdt =
+                (mlx_scale_dtype == DType::BF16) ? st_quant::StScaleDType::BF16
+              : (mlx_scale_dtype == DType::F32)  ? st_quant::StScaleDType::F32
+                                                 : st_quant::StScaleDType::F16;
+            if (!st_quant::repack_mlx_affine_buffers_to_st_quant(
+                    name, data, nbytes, mlx_scales, mlx_scales_bytes, mlx_biases, mlx_biases_bytes,
+                    sdt, mlx_bits, mlx_gs, dw.out_dim, dw.in_dim, payload)) {
+                return false;
+            }
+            dw.type = cuda_detail::GgmlTensorType::F32; // sentinel; dispatched via dw.has_st_quant()
+            if (!rocm_upload_st_quant_weight_buf(dw, payload, vram_reserve_bytes)) return false;
+        } else if (dims.size() == 2 && (dw.in_dim & 31) == 0 && fp8_enabled) {
+            st_quant::StQuantHostPayload payload;
+            if (!st_quant::pack_fp8_buffers_to_st_quant(
+                    name, data, nbytes, fp8_is_e5m2, dw.out_dim, dw.in_dim,
+                    reinterpret_cast<const uint8_t*>(fp8_scales_f16),
+                    fp8_scales_count * sizeof(uint16_t),
+                    st_quant::StScaleDType::F16,
+                    fp8_scale_rows, fp8_scale_cols, fp8_blk_r, fp8_blk_c, payload)) {
+                return false;
+            }
+            dw.type = cuda_detail::GgmlTensorType::F32;
+            if (!rocm_upload_st_quant_weight_buf(dw, payload, vram_reserve_bytes)) return false;
+        } else if (dtype == DType::Q8_0 && !mlx_enabled && !fp8_enabled &&
+                   dims.size() >= 2 && (dw.in_dim & 31) == 0) {
+            dw.type = cuda_detail::GgmlTensorType::Q8_0;
+            const size_t n_blocks = dw.numel / 32;
+            cuda_detail::repack_q8_0_to_soa(data, n_blocks, soa_qs, soa_d);
+            if (!rocm_upload_q8_0_weight_buf(dw, soa_qs, soa_d, vram_reserve_bytes)) return false;
+        } else if (!mlx_enabled && !fp8_enabled && dims.size() >= 2 &&
+                   ((dtype == DType::Q4_0 && (dw.in_dim & 31) == 0) ||
+                    (dtype == DType::Q5_0 && (dw.in_dim & 31) == 0) ||
+                    (dtype == DType::Q4_K && (dw.in_dim & 255) == 0) ||
+                    (dtype == DType::Q6_K && (dw.in_dim & 255) == 0))) {
+            dw.type = (dtype == DType::Q4_0) ? cuda_detail::GgmlTensorType::Q4_0
+                    : (dtype == DType::Q5_0) ? cuda_detail::GgmlTensorType::Q5_0
+                    : (dtype == DType::Q4_K) ? cuda_detail::GgmlTensorType::Q4_K
+                                             : cuda_detail::GgmlTensorType::Q6_K;
+            dw.raw_bytes = nbytes;
+            if (!rocm_upload_weight_buf(&dw.d_raw, &dw.h_raw, data, nbytes, dw.is_host_mapped, vram_reserve_bytes)) {
+                return false;
+            }
+        } else if (dtype == DType::F16 && !fp8_enabled && dims.size() >= 2) {
+            dw.type = cuda_detail::GgmlTensorType::F16;
+            if (!rocm_upload_weight_buf(&dw.d_f16, &dw.h_f16, data, nbytes, dw.is_host_mapped, vram_reserve_bytes)) {
+                return false;
+            }
+        } else if (dtype == DType::BF16 && !fp8_enabled && dims.size() >= 2) {
+            const uint16_t* src_bf16 = reinterpret_cast<const uint16_t*>(data);
+            std::vector<__half> tmp_f16(dw.numel);
+            for (size_t i = 0; i < dw.numel; ++i) {
+                uint32_t bits = static_cast<uint32_t>(src_bf16[i]) << 16;
+                float fv = 0.0f;
+                std::memcpy(&fv, &bits, sizeof(float));
+                tmp_f16[i] = __float2half(fv);
+            }
+            dw.type = cuda_detail::GgmlTensorType::F16;
+            if (!rocm_upload_weight_buf(&dw.d_f16, &dw.h_f16, tmp_f16.data(), tmp_f16.size() * sizeof(__half), dw.is_host_mapped, vram_reserve_bytes)) {
+                return false;
+            }
+        } else if ((dtype_is_quantized(dtype) || mlx_enabled || fp8_enabled) && dims.size() >= 2) {
+            std::vector<float> tmp_f32;
+            io::RawTensorData rt = build_raw_for_decode();
+            if (!io::decode_tensor_f32(rt, tmp_f32)) return false;
+            std::vector<__half> tmp_f16(tmp_f32.size());
+            for (size_t i = 0; i < tmp_f32.size(); ++i) tmp_f16[i] = __float2half(tmp_f32[i]);
+            dw.type = cuda_detail::GgmlTensorType::F16;
+            if (!rocm_upload_weight_buf(&dw.d_f16, &dw.h_f16, tmp_f16.data(), tmp_f16.size() * sizeof(__half), dw.is_host_mapped, vram_reserve_bytes)) {
+                return false;
+            }
+        } else {
+            std::vector<float> tmp_f32;
+            io::RawTensorData rt = build_raw_for_decode();
+            if (!io::decode_tensor_f32(rt, tmp_f32)) return false;
+            dw.type = cuda_detail::GgmlTensorType::F32;
+            if (!rocm_upload_weight_buf(&dw.d_f32, &dw.h_f32, tmp_f32.data(), tmp_f32.size() * sizeof(float), dw.is_host_mapped, vram_reserve_bytes)) {
+                return false;
+            }
+        }
+
+        const DType w_dt = dw.has_st_quant()
+                               ? ((dw.st_q.format == st_quant::StQuantFormat::AffineQ4) ? DType::Q4_0 : DType::Q8_0)
+                               : cuda_detail::ggml_tensor_type_to_dtype(dw.type);
+        const size_t stored_bytes = dw.has_st_quant() ? dw.st_q.total_bytes()
+                                  : (dw.type == cuda_detail::GgmlTensorType::F16) ? (dw.numel * sizeof(__half))
+                                  : (dw.type == cuda_detail::GgmlTensorType::F32) ? (dw.numel * sizeof(float))
+                                  : nbytes;
+        if (dw.is_host_mapped) {
+            ++spilled_tensors;
+            spilled_bytes += stored_bytes;
+        }
+        out_weight_shapes[name] = TensorShape{dims, w_dt, stored_bytes};
+        total_weight_bytes_    += stored_bytes;
+        weights_[name]          = std::move(dw);
+        return true;
+    }
+
+    bool load_parsed_views_impl(const ModelConfig&                     cfg,
+                                const VocabData&                       vocab,
+                                const llmoo_c_tensor_view_t*           tensors,
+                                size_t                                 n_tensors,
+                                const std::unordered_set<std::string>& allow_set,
+                                ModelConfig&                           out_cfg,
+                                VocabData&                             out_vocab,
+                                TensorShapeMap&                        out_weight_shapes) {
+        release_model();
+        cfg_       = cfg;
+        out_cfg    = cfg_;
+        out_vocab  = vocab;
+        out_weight_shapes.clear();
+
+        size_t est_weight_bytes = 0;
+        for (size_t i = 0; i < n_tensors; ++i) {
+            if (!tensors[i].name) continue;
+            if (!allow_set.empty() && allow_set.find(tensors[i].name) == allow_set.end()) continue;
+            est_weight_bytes += tensors[i].byte_size;
+        }
+        const size_t vram_reserve_bytes = estimate_rocm_vram_reserve_bytes(cfg_, cfg_.get_int("n_ctx", 0), est_weight_bytes);
+
+        std::vector<int8_t>   soa_qs;
+        std::vector<uint16_t> soa_d;
+        max_layer_weight_elems_ = 0;
+        size_t spilled_tensors = 0, spilled_bytes = 0;
+
+        for (size_t i = 0; i < n_tensors; ++i) {
+            const auto& tv = tensors[i];
+            if (!tv.name) continue;
+            const std::string tname(tv.name);
+            if (!allow_set.empty() && allow_set.find(tname) == allow_set.end()) continue;
+            const int nd = std::clamp(static_cast<int>(tv.n_dims), 0, 4);
+            std::vector<int64_t> dims(tv.dims, tv.dims + nd);
+            if (!upload_one_tensor_view(
+                    tname, dims, static_cast<DType>(tv.dtype), tv.data, tv.byte_size,
+                    tv.mlx_affine_enabled != 0, tv.mlx_bits, tv.mlx_group_size,
+                    static_cast<DType>(tv.mlx_scale_dtype),
+                    tv.mlx_scales_data, tv.mlx_scales_bytes,
+                    tv.mlx_biases_data, tv.mlx_biases_bytes,
+                    tv.fp8_quant_enabled != 0, tv.fp8_is_e5m2 != 0,
+                    tv.fp8_scale_rows, tv.fp8_scale_cols, tv.fp8_blk_r, tv.fp8_blk_c,
+                    tv.fp8_scales_f16_data, tv.fp8_scales_f16_count,
+                    vram_reserve_bytes, soa_qs, soa_d, spilled_tensors, spilled_bytes, out_weight_shapes)) {
+                return false;
+            }
+        }
+        if (out_weight_shapes.find("output.weight") == out_weight_shapes.end() &&
+            out_weight_shapes.find("token_embd.weight") != out_weight_shapes.end()) {
+            out_weight_shapes["output.weight"] = out_weight_shapes["token_embd.weight"];
+        }
+        if (spilled_tensors > 0) {
+            std::fprintf(stderr,
+                         "[llmoo/rocm] Host-mapped weight spill: %zu tensors (%.2f GiB) in zero-copy pinned RAM, %.2f GiB in VRAM\n",
+                         spilled_tensors,
+                         spilled_bytes / (1024.0 * 1024.0 * 1024.0),
+                         (total_weight_bytes_ - spilled_bytes) / (1024.0 * 1024.0 * 1024.0));
+        }
+        return true;
+    }
+
     bool load_parsed_model_impl(const io::ParsedModel&                 parsed,
                                 const std::unordered_set<std::string>* keep_weights,
                                 int                                    max_ctx,
@@ -575,82 +838,23 @@ public:
 
         for (const auto& raw_t : parsed.tensors) {
             if (keep_weights && keep_weights->find(raw_t.name) == keep_weights->end()) continue;
-            const size_t nbytes = raw_t.bytes.size();
-            DeviceWeight dw;
-            dw.name    = raw_t.name;
-            dw.dims    = raw_t.dims;
-            dw.in_dim  = raw_t.dims.empty() ? 0 : static_cast<int>(raw_t.dims[0]);
-            dw.out_dim = (raw_t.dims.size() >= 2) ? static_cast<int>(raw_t.dims[1]) : dw.in_dim;
-            int64_t nel = raw_t.dims.empty() ? 0 : 1;
-            for (int64_t d : raw_t.dims) nel *= d;
-            dw.numel = static_cast<size_t>(std::max<int64_t>(0, nel));
-
-            if (raw_t.dtype == DType::Q8_0 && !raw_t.mlx_affine.enabled &&
-                raw_t.dims.size() >= 2 && (dw.in_dim & 31) == 0) {
-                dw.type = cuda_detail::GgmlTensorType::Q8_0;
-                const size_t n_blocks = dw.numel / 32;
-                cuda_detail::repack_q8_0_to_soa(raw_t.bytes.data(), n_blocks, soa_qs, soa_d);
-                if (!rocm_upload_q8_0_weight_buf(dw, soa_qs, soa_d, vram_reserve_bytes)) return false;
-            } else if (!raw_t.mlx_affine.enabled && raw_t.dims.size() >= 2 &&
-                       ((raw_t.dtype == DType::Q4_0 && (dw.in_dim & 31) == 0) ||
-                        (raw_t.dtype == DType::Q5_0 && (dw.in_dim & 31) == 0) ||
-                        (raw_t.dtype == DType::Q4_K && (dw.in_dim & 255) == 0) ||
-                        (raw_t.dtype == DType::Q6_K && (dw.in_dim & 255) == 0))) {
-                dw.type = (raw_t.dtype == DType::Q4_0) ? cuda_detail::GgmlTensorType::Q4_0
-                        : (raw_t.dtype == DType::Q5_0) ? cuda_detail::GgmlTensorType::Q5_0
-                        : (raw_t.dtype == DType::Q4_K) ? cuda_detail::GgmlTensorType::Q4_K
-                                                       : cuda_detail::GgmlTensorType::Q6_K;
-                dw.raw_bytes = nbytes;
-                if (!rocm_upload_weight_buf(&dw.d_raw, &dw.h_raw, raw_t.bytes.data(), nbytes, dw.is_host_mapped, vram_reserve_bytes)) {
-                    return false;
-                }
-            } else if (raw_t.dtype == DType::F16 && raw_t.dims.size() >= 2) {
-                dw.type = cuda_detail::GgmlTensorType::F16;
-                if (!rocm_upload_weight_buf(&dw.d_f16, &dw.h_f16, raw_t.bytes.data(), nbytes, dw.is_host_mapped, vram_reserve_bytes)) {
-                    return false;
-                }
-            } else if (raw_t.dtype == DType::BF16 && raw_t.dims.size() >= 2) {
-                const uint16_t* src_bf16 = reinterpret_cast<const uint16_t*>(raw_t.bytes.data());
-                std::vector<__half> tmp_f16(dw.numel);
-                for (size_t i = 0; i < dw.numel; ++i) {
-                    uint32_t bits = static_cast<uint32_t>(src_bf16[i]) << 16;
-                    float fv = 0.0f;
-                    std::memcpy(&fv, &bits, sizeof(float));
-                    tmp_f16[i] = __float2half(fv);
-                }
-                dw.type = cuda_detail::GgmlTensorType::F16;
-                if (!rocm_upload_weight_buf(&dw.d_f16, &dw.h_f16, tmp_f16.data(), tmp_f16.size() * sizeof(__half), dw.is_host_mapped, vram_reserve_bytes)) {
-                    return false;
-                }
-            } else if ((dtype_is_quantized(raw_t.dtype) || raw_t.mlx_affine.enabled) && raw_t.dims.size() >= 2) {
-                std::vector<float> tmp_f32;
-                if (!io::decode_tensor_f32(raw_t, tmp_f32)) return false;
-                std::vector<__half> tmp_f16(tmp_f32.size());
-                for (size_t i = 0; i < tmp_f32.size(); ++i) tmp_f16[i] = __float2half(tmp_f32[i]);
-                dw.type = cuda_detail::GgmlTensorType::F16;
-                if (!rocm_upload_weight_buf(&dw.d_f16, &dw.h_f16, tmp_f16.data(), tmp_f16.size() * sizeof(__half), dw.is_host_mapped, vram_reserve_bytes)) {
-                    return false;
-                }
-            } else {
-                std::vector<float> tmp_f32;
-                if (!io::decode_tensor_f32(raw_t, tmp_f32)) return false;
-                dw.type = cuda_detail::GgmlTensorType::F32;
-                if (!rocm_upload_weight_buf(&dw.d_f32, &dw.h_f32, tmp_f32.data(), tmp_f32.size() * sizeof(float), dw.is_host_mapped, vram_reserve_bytes)) {
-                    return false;
-                }
+            if (!upload_one_tensor_view(
+                    raw_t.name, raw_t.dims, raw_t.dtype,
+                    raw_t.bytes.empty() ? nullptr : raw_t.bytes.data(), raw_t.bytes.size(),
+                    raw_t.mlx_affine.enabled, raw_t.mlx_affine.bits, raw_t.mlx_affine.group_size,
+                    raw_t.mlx_affine.scale_dtype,
+                    raw_t.mlx_affine.scales.empty() ? nullptr : raw_t.mlx_affine.scales.data(),
+                    raw_t.mlx_affine.scales.size(),
+                    raw_t.mlx_affine.biases.empty() ? nullptr : raw_t.mlx_affine.biases.data(),
+                    raw_t.mlx_affine.biases.size(),
+                    raw_t.fp8_quant.enabled, raw_t.fp8_quant.is_e5m2,
+                    raw_t.fp8_quant.scale_rows, raw_t.fp8_quant.scale_cols,
+                    raw_t.fp8_quant.blk_r, raw_t.fp8_quant.blk_c,
+                    raw_t.fp8_quant.scale_f16.empty() ? nullptr : raw_t.fp8_quant.scale_f16.data(),
+                    raw_t.fp8_quant.scale_f16.size(),
+                    vram_reserve_bytes, soa_qs, soa_d, spilled_tensors, spilled_bytes, out_weight_shapes)) {
+                return false;
             }
-
-            const DType w_dt = cuda_detail::ggml_tensor_type_to_dtype(dw.type);
-            const size_t stored_bytes = (dw.type == cuda_detail::GgmlTensorType::F16) ? (dw.numel * sizeof(__half))
-                                      : (dw.type == cuda_detail::GgmlTensorType::F32) ? (dw.numel * sizeof(float))
-                                      : nbytes;
-            if (dw.is_host_mapped) {
-                ++spilled_tensors;
-                spilled_bytes += stored_bytes;
-            }
-            out_weight_shapes[raw_t.name] = TensorShape{raw_t.dims, w_dt, stored_bytes};
-            total_weight_bytes_          += stored_bytes;
-            weights_[raw_t.name]          = std::move(dw);
         }
         if (out_weight_shapes.find("output.weight") == out_weight_shapes.end() &&
             out_weight_shapes.find("token_embd.weight") != out_weight_shapes.end()) {
@@ -672,6 +876,56 @@ public:
                    VocabData&      out_vocab,
                    TensorShapeMap& out_weight_shapes) override {
         release_model();
+
+        // Direct zero-inflation streaming load for Safetensors files / sharded directories (<512 MB peak host RAM!)
+        if (gguf_path && io::detect_model_format_from_path(gguf_path) == io::ModelFileFormat::Safetensors) {
+            TensorShapeMap streamed_all_shapes;
+            out_weight_shapes.clear();
+            std::vector<int8_t>   soa_qs;
+            std::vector<uint16_t> soa_d;
+            max_layer_weight_elems_ = 0;
+            size_t vram_reserve_bytes = 0;
+            size_t spilled_tensors = 0, spilled_bytes = 0;
+            std::string err;
+            auto on_tensor = [&](io::RawTensorData&& raw_t) -> bool {
+                if (vram_reserve_bytes == 0) {
+                    vram_reserve_bytes = estimate_rocm_vram_reserve_bytes(cfg_, max_ctx, 0);
+                }
+                return upload_one_tensor_view(
+                    raw_t.name, raw_t.dims, raw_t.dtype,
+                    raw_t.bytes.empty() ? nullptr : raw_t.bytes.data(), raw_t.bytes.size(),
+                    raw_t.mlx_affine.enabled, raw_t.mlx_affine.bits, raw_t.mlx_affine.group_size,
+                    raw_t.mlx_affine.scale_dtype,
+                    raw_t.mlx_affine.scales.empty() ? nullptr : raw_t.mlx_affine.scales.data(),
+                    raw_t.mlx_affine.scales.size(),
+                    raw_t.mlx_affine.biases.empty() ? nullptr : raw_t.mlx_affine.biases.data(),
+                    raw_t.mlx_affine.biases.size(),
+                    raw_t.fp8_quant.enabled, raw_t.fp8_quant.is_e5m2,
+                    raw_t.fp8_quant.scale_rows, raw_t.fp8_quant.scale_cols,
+                    raw_t.fp8_quant.blk_r, raw_t.fp8_quant.blk_c,
+                    raw_t.fp8_quant.scale_f16.empty() ? nullptr : raw_t.fp8_quant.scale_f16.data(),
+                    raw_t.fp8_quant.scale_f16.size(),
+                    vram_reserve_bytes, soa_qs, soa_d, spilled_tensors, spilled_bytes, out_weight_shapes);
+            };
+            if (!io::load_model_file_streaming(gguf_path, max_ctx, cfg_, out_vocab, streamed_all_shapes, on_tensor, &err)) {
+                release_model();
+                return false;
+            }
+            if (max_ctx > 0) cfg_.set("n_ctx", max_ctx);
+            out_cfg = cfg_;
+            if (out_weight_shapes.find("output.weight") == out_weight_shapes.end() &&
+                out_weight_shapes.find("token_embd.weight") != out_weight_shapes.end()) {
+                out_weight_shapes["output.weight"] = out_weight_shapes["token_embd.weight"];
+            }
+            if (spilled_tensors > 0) {
+                std::fprintf(stderr,
+                             "[llmoo/rocm] Host-mapped weight spill: %zu tensors (%.2f GiB) in zero-copy pinned RAM, %.2f GiB in VRAM\n",
+                             spilled_tensors,
+                             spilled_bytes / (1024.0 * 1024.0 * 1024.0),
+                             (total_weight_bytes_ - spilled_bytes) / (1024.0 * 1024.0 * 1024.0));
+            }
+            return true;
+        }
 
         cuda_detail::GgufFile gf;
         if (!cuda_detail::parse_gguf_header(gguf_path, gf)) {
@@ -1343,17 +1597,50 @@ public:
         const int total_ops = static_cast<int>(compiled.ir.ops.size());
         if (op_begin < 0 || op_end > total_ops || op_begin >= op_end) return false;
 
-        int L = static_cast<int>(tokens.size());
-        if (L <= 0) {
-            for (const auto& kv : in_slots) {
-                auto dit = compiled.slot_feature_dims.find(kv.first);
-                if (dit != compiled.slot_feature_dims.end() && dit->second > 0 && !kv.second.empty()) {
-                    L = static_cast<int>(kv.second.size() / static_cast<size_t>(dit->second));
-                    break;
-                }
+        int max_rows = static_cast<int>(tokens.size());
+        std::unordered_map<std::string, int> slot_rows;
+        if (!tokens.empty()) {
+            slot_rows["tokens"] = static_cast<int>(tokens.size());
+        }
+        for (const auto& kv : in_slots) {
+            if (kv.second.empty()) continue;
+            int feat = 0;
+            auto dit = compiled.slot_feature_dims.find(kv.first);
+            if (dit != compiled.slot_feature_dims.end() && dit->second > 0) {
+                feat = dit->second;
+            }
+            int rows = 0;
+            if (feat > 0) {
+                rows = static_cast<int>(kv.second.size() / static_cast<size_t>(feat));
+            } else if (max_rows > 0) {
+                rows = max_rows;
+            } else {
+                rows = 1;
+            }
+            if (rows > 0) {
+                slot_rows[kv.first] = rows;
+                if (rows > max_rows) max_rows = rows;
             }
         }
+        const int L = max_rows;
         if (L <= 0) return false;
+
+        int batch_B = 1;
+        if (tokens.empty()) {
+            auto cit = slot_rows.find("cond_t");
+            if (cit != slot_rows.end() && cit->second >= 2) {
+                const int cand_B = cit->second;
+                bool all_div = true;
+                for (const auto& kv : slot_rows) {
+                    if (kv.second <= 0 || (kv.second % cand_B) != 0) {
+                        all_div = false;
+                        break;
+                    }
+                }
+                if (all_div) batch_B = cand_B;
+            }
+        }
+        const bool track_hetero_rows = tokens.empty() && !in_slots.empty();
 
         std::vector<std::string> wanted_outs;
         if (!out_slots.empty()) {
@@ -1438,7 +1725,7 @@ public:
         }
 
         const int min_ring = min_ring_cache_len(*run_ir);
-        const bool need_ring_chunk = (L > 1 && min_ring > 0 && (n_past + L) > min_ring);
+        const bool need_ring_chunk = (!track_hetero_rows && L > 1 && min_ring > 0 && (n_past + L) > min_ring);
         const int max_chunk = need_ring_chunk ? std::max(1, min_ring / 2) : L;
         if (!ensure_slot_buffers(*run_ir, std::min(L, max_chunk))) return false;
 
@@ -1459,12 +1746,23 @@ public:
             for (const auto& kv : in_slots) {
                 if (kv.second.empty()) continue;
                 auto bit = slot_bufs_.find(kv.first);
-                if (bit == slot_bufs_.end()) return false;
+                if (bit == slot_bufs_.end()) {
+                    bool used_by_op = false;
+                    for (const auto& nd : run_ir->ir.ops) {
+                        if (nd.in0 == kv.first || nd.in1 == kv.first || nd.in2 == kv.first) {
+                            used_by_op = true;
+                            break;
+                        }
+                    }
+                    if (!used_by_op) continue;
+                    return false;
+                }
                 LLMOO_HIP_CHECK(hipMemcpyAsync(bit->second, kv.second.data(),
                                                kv.second.size() * sizeof(float),
                                                hipMemcpyHostToDevice, stream_));
             }
-            if (!run_prefill_plan(*run_ir, L, n_past, /*run_argmax=*/false, /*keep_all_logits=*/true)) {
+            if (!run_prefill_plan(*run_ir, L, n_past, /*run_argmax=*/false, /*keep_all_logits=*/true,
+                                  track_hetero_rows ? &slot_rows : nullptr, batch_B)) {
                 if (ev_s) (void)hipEventDestroy(ev_s);
                 if (ev_e) (void)hipEventDestroy(ev_e);
                 return false;
@@ -1476,7 +1774,13 @@ public:
                 if (auto dit = run_ir->slot_feature_dims.find(sname); dit != run_ir->slot_feature_dims.end()) dim = dit->second;
                 if (dim <= 0 && sname == "logits") dim = cfg_.get_any_or<int>({"n_vocab", "n_cls"}, 0);
                 if (dim <= 0) continue;
-                const size_t n_elems = static_cast<size_t>(L) * static_cast<size_t>(dim);
+                int out_r = L;
+                if (track_hetero_rows) {
+                    if (auto rit = slot_rows.find(sname); rit != slot_rows.end() && rit->second > 0) {
+                        out_r = rit->second;
+                    }
+                }
+                const size_t n_elems = static_cast<size_t>(out_r) * static_cast<size_t>(dim);
                 auto& dst = out_slots[sname];
                 dst.resize(n_elems);
                 LLMOO_HIP_CHECK(hipMemcpyAsync(dst.data(), bit->second, n_elems * sizeof(float), hipMemcpyDeviceToHost, stream_));
@@ -2081,10 +2385,16 @@ private:
             te.weight_name   = primary_wname;
             te.planned_dtype = st.weight_dtype;
             if (primary_w) {
-                te.executed_dtype = cuda_detail::ggml_tensor_type_to_dtype(primary_w->type);
-                te.bytes_read     = (primary_w->raw_bytes > 0)
-                                        ? primary_w->raw_bytes
-                                        : dtype_nbytes(te.executed_dtype, primary_w->numel);
+                if (primary_w->has_st_quant()) {
+                    te.executed_dtype = (primary_w->st_q.format == st_quant::StQuantFormat::AffineQ4)
+                                            ? DType::Q4_0 : DType::Q8_0;
+                    te.bytes_read     = primary_w->st_q.total_bytes();
+                } else {
+                    te.executed_dtype = cuda_detail::ggml_tensor_type_to_dtype(primary_w->type);
+                    te.bytes_read     = (primary_w->raw_bytes > 0)
+                                            ? primary_w->raw_bytes
+                                            : dtype_nbytes(te.executed_dtype, primary_w->numel);
+                }
                 te.used_fast_path = (te.planned_dtype == DType::UNKNOWN || te.executed_dtype == te.planned_dtype);
             } else {
                 te.executed_dtype = DType::F32;
@@ -2338,13 +2648,165 @@ private:
         return true;
     }
 
+    rocm_st_quant::RocmStHwInfo st_quant_hw_info() const noexcept {
+        auto hw = rocm_st_quant::RocmStHwInfo::from_device_prop(prop_);
+        hw.cu_count    = cu_count_;
+        hw.has_wmma_i8 = use_wmma_i8_;
+        return hw;
+    }
+
+    bool st_quant_use_mmq(const DeviceWeight* w, int curL) const noexcept {
+        if (!w || !w->has_st_quant() || curL <= 1 || (w->in_dim & 31) != 0) return false;
+        if (!st_quant::st_quant_is_affine(w->st_q.format)) return false;
+        if (w->is_host_mapped && curL > 128) return false;
+        return (curL <= 64 || !use_wmma_i8_);
+    }
+
+    static bool st_quant_fp8_scales_match(const st_quant::StQuantDesc& a,
+                                          const st_quant::StQuantDesc& b) noexcept {
+        return a.scale_rows == b.scale_rows && a.scale_cols == b.scale_cols &&
+               a.blk_r == b.blk_r && a.blk_c == b.blk_c;
+    }
+
+    void ensure_prefill_q8_act(const std::string& slot, const float* x_ptr, int L, int in_dim, bool need_s) {
+        if (prefill_q8_slot_ == slot && prefill_q8_L_ == L && (!need_s || prefill_q8_has_s_)) return;
+        const int total_blocks = L * (in_dim >> 5);
+        hipLaunchKernelGGL(rocm_kernels::quantize_f32_to_q8_1_kernel,
+                           dim3((total_blocks + 3) / 4), dim3(128), 0, stream_,
+                           x_ptr, d_act_qs_, d_act_d_, total_blocks, need_s ? d_act_s_ : nullptr);
+        prefill_q8_slot_  = slot;
+        prefill_q8_L_     = L;
+        prefill_q8_has_s_ = need_s;
+    }
+
+    bool launch_rope_3d(const OpNode& node, const OpShapeInfo& sh,
+                        const float* x_ptr, float* y_ptr, int rows, int batch_B) {
+        const int hd = (sh.head_dim > 0) ? sh.head_dim : std::max(1, cfg_.get_int("head_dim", 64));
+        const int nh = (sh.n_head > 0) ? sh.n_head : std::max(1, sh.in0_dim / hd);
+        const int rope_dims = static_cast<int>(std::lround(static_cast<float>(hd) * node.attr.rope_rotary));
+        if (rope_dims < 6) {
+            if (y_ptr != x_ptr) {
+                LLMOO_HIP_CHECK(hipMemcpyAsync(
+                    y_ptr, x_ptr,
+                    static_cast<size_t>(rows) * static_cast<size_t>(nh * hd) * sizeof(float),
+                    hipMemcpyDeviceToDevice, stream_));
+            }
+            return true;
+        }
+        const int B = std::max(1, batch_B);
+        const int L_per_b = (B > 1 && (rows % B) == 0) ? (rows / B) : rows;
+        int d_t = 0, d_h = 0, d_w = 0;
+        if (node.attr.rope_dim_t > 0 || node.attr.rope_dim_h > 0 || node.attr.rope_dim_w > 0) {
+            d_t = std::max(0, node.attr.rope_dim_t) & ~1;
+            d_h = std::max(0, node.attr.rope_dim_h) & ~1;
+            d_w = std::max(0, node.attr.rope_dim_w) & ~1;
+            if (d_t + d_h + d_w > rope_dims) {
+                d_h = 2 * (rope_dims / 6);
+                d_w = 2 * (rope_dims / 6);
+                d_t = (rope_dims - d_h - d_w) & ~1;
+            }
+        } else {
+            d_h = 2 * (rope_dims / 6);
+            d_w = 2 * (rope_dims / 6);
+            d_t = (rope_dims - d_h - d_w) & ~1;
+        }
+        int T = (node.attr.in_t > 0) ? node.attr.in_t : std::max(1, cfg_.get_int("grid_t", 1));
+        if (T > L_per_b) T = 1;
+        const int hw_len = std::max(1, L_per_b / std::max(1, T));
+        int H = (node.attr.in_h > 0) ? node.attr.in_h : cfg_.get_int("grid_h", 0);
+        int W = (node.attr.in_w > 0) ? node.attr.in_w : cfg_.get_int("grid_w", 0);
+        if (H <= 0 && W <= 0) {
+            H = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(hw_len)))));
+            W = std::max(1, hw_len / H);
+        } else if (H <= 0) {
+            H = std::max(1, hw_len / std::max(1, W));
+        } else if (W <= 0) {
+            W = std::max(1, hw_len / std::max(1, H));
+        }
+        const int ht = d_t / 2, hh = d_h / 2, hw_d = d_w / 2;
+        const int total_half = ht + hh + hw_d;
+        const int thw  = std::max(1, T * H * W);
+        const int hw_g = std::max(1, H * W);
+        const float rbase = (sh.rope_base > 0.0f) ? sh.rope_base : cfg_.get_float("rope_base", 10000.0f);
+        const float st_sc = (node.attr.rope_scale_t > 0.0f) ? node.attr.rope_scale_t : 1.0f;
+        const float sh_sc = (node.attr.rope_scale_h > 0.0f) ? node.attr.rope_scale_h : 1.0f;
+        const float sw_sc = (node.attr.rope_scale_w > 0.0f) ? node.attr.rope_scale_w : 1.0f;
+        const DeviceWeight* fw = (!node.weight.empty()) ? find_weight(node.weight) : nullptr;
+        const float* fw_ptr = (fw && fw->d_f32) ? fw->d_f32 : nullptr;
+
+        auto fbits = [](float v) -> uint32_t { uint32_t u = 0; std::memcpy(&u, &v, 4); return u; };
+        const Rope3dCacheKey key{L_per_b, T, H, W, d_t, d_h, d_w,
+                                 fbits(rbase), fbits(st_sc), fbits(sh_sc), fbits(sw_sc), fw_ptr};
+        auto it = rope3d_cache_.find(key);
+        if (it == rope3d_cache_.end()) {
+            if (rope3d_cache_.size() >= 16u) {
+                for (auto& kv : rope3d_cache_) kv.second.free_dev();
+                rope3d_cache_.clear();
+            }
+            std::vector<float> h_freqs;
+            if (fw && fw->d_f32 && fw->numel > 0) {
+                h_freqs.resize(fw->numel);
+                (void)hipMemcpy(h_freqs.data(), fw->d_f32, fw->numel * sizeof(float), hipMemcpyDeviceToHost);
+            }
+            auto make_inv = [&](int d_a, std::vector<double>& out_f) {
+                const int ha = d_a / 2;
+                out_f.resize(static_cast<size_t>(ha));
+                for (int j = 0; j < ha; ++j) {
+                    double f = std::pow(static_cast<double>(rbase), -2.0 * j / d_a);
+                    if (static_cast<size_t>(j) < h_freqs.size() && h_freqs[static_cast<size_t>(j)] != 0.0f) {
+                        f /= static_cast<double>(h_freqs[static_cast<size_t>(j)]);
+                    }
+                    out_f[static_cast<size_t>(j)] = f;
+                }
+            };
+            std::vector<double> ft, fh, fw_v;
+            make_inv(d_t, ft); make_inv(d_h, fh); make_inv(d_w, fw_v);
+            const size_t tab_elems = static_cast<size_t>(L_per_b) * static_cast<size_t>(total_half);
+            std::vector<float> h_cos(tab_elems), h_sin(tab_elems);
+            for (int i = 0; i < L_per_b; ++i) {
+                const int pf = i % thw;
+                const double pt = static_cast<double>(pf / hw_g) * static_cast<double>(st_sc);
+                const int rem = pf % hw_g;
+                const double ph = static_cast<double>(rem / W) * static_cast<double>(sh_sc);
+                const double pw = static_cast<double>(rem % W) * static_cast<double>(sw_sc);
+                float* ct = h_cos.data() + static_cast<size_t>(i) * static_cast<size_t>(total_half);
+                float* st = h_sin.data() + static_cast<size_t>(i) * static_cast<size_t>(total_half);
+                for (int j = 0; j < ht; ++j)   { ct[j]           = static_cast<float>(std::cos(pt * ft[j]));   st[j]           = static_cast<float>(std::sin(pt * ft[j])); }
+                for (int j = 0; j < hh; ++j)   { ct[ht + j]      = static_cast<float>(std::cos(ph * fh[j]));   st[ht + j]      = static_cast<float>(std::sin(ph * fh[j])); }
+                for (int j = 0; j < hw_d; ++j) { ct[ht + hh + j] = static_cast<float>(std::cos(pw * fw_v[j])); st[ht + hh + j] = static_cast<float>(std::sin(pw * fw_v[j])); }
+            }
+            Rope3dCacheEntry entry;
+            if (!rocm_alloc_or_mapped(&entry.d_cos, &entry.h_cos, tab_elems * sizeof(float)) ||
+                !rocm_alloc_or_mapped(&entry.d_sin, &entry.h_sin, tab_elems * sizeof(float))) {
+                entry.free_dev();
+                return false;
+            }
+            LLMOO_HIP_CHECK(hipMemcpy(entry.d_cos, h_cos.data(), tab_elems * sizeof(float), hipMemcpyHostToDevice));
+            LLMOO_HIP_CHECK(hipMemcpy(entry.d_sin, h_sin.data(), tab_elems * sizeof(float), hipMemcpyHostToDevice));
+            it = rope3d_cache_.emplace(key, entry).first;
+        }
+        const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(nh) * static_cast<size_t>(hd >> 1);
+        hipLaunchKernelGGL(rocm_kernels::rope_3d_table_f32_kernel,
+                           dim3((total + 255u) / 256u), dim3(256), 0, stream_,
+                           x_ptr, y_ptr, it->second.d_cos, it->second.d_sin,
+                           rows, L_per_b, nh, hd, d_t, d_h, d_w, node.attr.rope_interleaved);
+        return true;
+    }
+
     bool preallocate_decode_scratch(const CompiledIR& compiled) {
         size_t max_sk_elems = 0;
+        const auto hw = st_quant_hw_info();
         for (const auto& op : compiled.ir.ops) {
             if (op.op != OpType::LINEAR) continue;
             const DeviceWeight* w = find_weight(op.weight);
             if (!w) continue;
-            const int sk = gemv_splitk_factor(w->out_dim, w->in_dim, w->type);
+            int sk = 1;
+            if (w->has_st_quant()) {
+                const int blk = st_quant::st_quant_is_fp8(w->st_q.format) ? 16 : 32;
+                sk = rocm_st_quant::choose_st_splitk(hw, w->out_dim, w->in_dim, blk);
+            } else {
+                sk = gemv_splitk_factor(w->out_dim, w->in_dim, w->type);
+            }
             if (sk >= 2) {
                 max_sk_elems = std::max(max_sk_elems, static_cast<size_t>(sk) * static_cast<size_t>(w->out_dim));
             }
@@ -2371,6 +2833,12 @@ private:
                                     int                 r0,
                                     int                 rc,
                                     hipStream_t         st) {
+        if (w->has_st_quant()) {
+            rocm_st_quant::launch_st_quant_dequant_rows_to_f16(
+                rocm_st_quant::RocmStQuantWeight::from_desc(w->st_q, w->d_raw, w->d_scales),
+                dst_f16, r0, rc, st);
+            return;
+        }
         if (w->type == cuda_detail::GgmlTensorType::Q8_0) {
             const size_t tot = static_cast<size_t>(rc) * static_cast<size_t>(w->in_dim);
             const size_t n8  = (tot + 7u) / 8u;
@@ -2774,6 +3242,18 @@ private:
             const float* b_ptr = (!node.bias.empty() && find_weight(node.bias)) ? find_weight(node.bias)->d_f32 : nullptr;
             const std::string& out_slot = out_slot_override ? *out_slot_override : node.out;
             float* out_ptr = slot_bufs_.at(out_slot);
+            if (w->has_st_quant()) {
+                const auto sw = rocm_st_quant::RocmStQuantWeight::from_desc(w->st_q, w->d_raw, w->d_scales);
+                if (st_quant::st_quant_is_affine(w->st_q.format)) {
+                    ensure_q8_act(node.in0, w->in_dim, /*need_sum=*/true);
+                }
+                rocm_st_quant::launch_st_quant_gemv(
+                    sw, b_ptr, residual,
+                    cur_qs, cur_d, d_act_s_, slot_bufs_.at(node.in0),
+                    out_ptr, st_quant_hw_info(), d_gemv_splitk_buf_, d_gemv_splitk_elems_, stream_);
+                if (q8_ready_slot == out_slot) { q8_ready_slot.clear(); q8_has_sum = false; }
+                return true;
+            }
             const int warps = gemv_warps_per_block(w->out_dim);
             const int grid  = (w->out_dim + warps - 1) / warps;
 
@@ -2971,6 +3451,7 @@ private:
                                  (sq_rope.head_dim == sk_rope.head_dim) &&
                                  (nq_rope.weight == nk_rope.weight) &&
                                  (nq_rope.attr.rope_interleaved == nk_rope.attr.rope_interleaved) &&
+                                 !nq_rope.attr.rope_3d && !nk_rope.attr.rope_3d &&
                                  (std::fabs(nq_rope.attr.rope_rotary - nk_rope.attr.rope_rotary) < 1e-4f);
 
                     const float* w_qn = nullptr;
@@ -3091,6 +3572,19 @@ private:
                     const DeviceWeight* w = find_weight(nl.weight);
                     if (w && w->out_dim >= 1024) {
                         const float* b_ptr = (!nl.bias.empty() && find_weight(nl.bias)) ? find_weight(nl.bias)->d_f32 : nullptr;
+                        if (w->has_st_quant()) {
+                            if (st_quant::st_quant_is_affine(w->st_q.format)) {
+                                ensure_q8_act(nl.in0, w->in_dim, /*need_sum=*/true);
+                            }
+                            rocm_st_quant::launch_st_quant_lmhead_argmax(
+                                rocm_st_quant::RocmStQuantWeight::from_desc(w->st_q, w->d_raw, w->d_scales),
+                                b_ptr, cur_qs, cur_d, d_act_s_, slot_bufs_.at(nl.in0),
+                                w_scale_ptr, scale_factor, softcap,
+                                d_arg_vals_, d_arg_idxs_, 256,
+                                d_dec_out_tok_, nullptr, st_quant_hw_info(), stream_);
+                            argmax_already_done = true;
+                            break;
+                        }
                         const int grid_blocks = std::min(256, std::max(128, cu_count_ * 2));
                         const int qk = quant_type_supported_decode(w->type, w->in_dim) ? ggml_type_to_quant_kind(w->type) : -1;
                         if (qk >= 0) {
@@ -3160,6 +3654,30 @@ private:
                 const DeviceWeight* wk = find_weight(nk.weight);
                 const DeviceWeight* wv = find_weight(nv.weight);
                 if (wq && wk && wv &&
+                    wq->has_st_quant() && wk->has_st_quant() && wv->has_st_quant() &&
+                    wq->in_dim == wk->in_dim && wq->in_dim == wv->in_dim &&
+                    wq->st_q.format == wk->st_q.format && wq->st_q.format == wv->st_q.format &&
+                    wq->st_q.group_size == wk->st_q.group_size && wq->st_q.group_size == wv->st_q.group_size) {
+                    const float* bq = (!nq.bias.empty() && find_weight(nq.bias)) ? find_weight(nq.bias)->d_f32 : nullptr;
+                    const float* bk = (!nk.bias.empty() && find_weight(nk.bias)) ? find_weight(nk.bias)->d_f32 : nullptr;
+                    const float* bv = (!nv.bias.empty() && find_weight(nv.bias)) ? find_weight(nv.bias)->d_f32 : nullptr;
+                    if (st_quant::st_quant_is_affine(wq->st_q.format)) {
+                        ensure_q8_act(nq.in0, wq->in_dim, /*need_sum=*/true);
+                    }
+                    rocm_st_quant::launch_st_quant_fused_qkv(
+                        rocm_st_quant::RocmStQuantWeight::from_desc(wq->st_q, wq->d_raw, wq->d_scales), bq,
+                        rocm_st_quant::RocmStQuantWeight::from_desc(wk->st_q, wk->d_raw, wk->d_scales), bk,
+                        rocm_st_quant::RocmStQuantWeight::from_desc(wv->st_q, wv->d_raw, wv->d_scales), bv,
+                        cur_qs, cur_d, d_act_s_, slot_bufs_.at(nq.in0),
+                        slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out), stream_);
+                    if (q8_ready_slot == nq.out || q8_ready_slot == nk.out || q8_ready_slot == nv.out) {
+                        q8_ready_slot.clear();
+                        q8_has_sum = false;
+                    }
+                    continue;
+                }
+                if (wq && wk && wv &&
+                    !wq->has_st_quant() && !wk->has_st_quant() && !wv->has_st_quant() &&
                     wq->in_dim == wk->in_dim && wq->in_dim == wv->in_dim &&
                     quant_type_supported_decode(wq->type, wq->in_dim) &&
                     quant_type_supported_decode(wk->type, wk->in_dim) &&
@@ -3248,7 +3766,26 @@ private:
                 const auto& ns = ops[static_cast<size_t>(step.op_begin + 2)];
                 const DeviceWeight* wg = find_weight(ng.weight);
                 const DeviceWeight* wu = find_weight(nu.weight);
-                if (wg && wu && wg->in_dim == wu->in_dim && wg->out_dim == wu->out_dim &&
+                if (wg && wu && wg->has_st_quant() && wu->has_st_quant() &&
+                    wg->in_dim == wu->in_dim && wg->out_dim == wu->out_dim &&
+                    wg->st_q.format == wu->st_q.format &&
+                    wg->st_q.group_size == wu->st_q.group_size &&
+                    (!st_quant::st_quant_is_fp8(wg->st_q.format) || st_quant_fp8_scales_match(wg->st_q, wu->st_q))) {
+                    const float* bg = (!ng.bias.empty() && find_weight(ng.bias)) ? find_weight(ng.bias)->d_f32 : nullptr;
+                    const float* bu = (!nu.bias.empty() && find_weight(nu.bias)) ? find_weight(nu.bias)->d_f32 : nullptr;
+                    if (st_quant::st_quant_is_affine(wg->st_q.format)) {
+                        ensure_q8_act(ng.in0, wg->in_dim, /*need_sum=*/true);
+                    }
+                    rocm_st_quant::launch_st_quant_fused_gate_up(
+                        rocm_st_quant::RocmStQuantWeight::from_desc(wg->st_q, wg->d_raw, wg->d_scales), bg,
+                        rocm_st_quant::RocmStQuantWeight::from_desc(wu->st_q, wu->d_raw, wu->d_scales), bu,
+                        is_geglu, cur_qs, cur_d, d_act_s_, slot_bufs_.at(ng.in0),
+                        slot_bufs_.at(ns.out), stream_);
+                    if (q8_ready_slot == ns.out) { q8_ready_slot.clear(); q8_has_sum = false; }
+                    continue;
+                }
+                if (wg && wu && !wg->has_st_quant() && !wu->has_st_quant() &&
+                    wg->in_dim == wu->in_dim && wg->out_dim == wu->out_dim &&
                     quant_type_supported_decode(wg->type, wg->in_dim) &&
                     quant_type_supported_decode(wu->type, wu->in_dim)) {
                     const float* bg = (!ng.bias.empty() && find_weight(ng.bias)) ? find_weight(ng.bias)->d_f32 : nullptr;
@@ -3360,9 +3897,10 @@ private:
                 const auto& nr = ops[static_cast<size_t>(step.op_begin)];
                 const auto& nn = ops[static_cast<size_t>(step.op_begin + 1)];
                 const auto& sn = compiled.op_shapes[static_cast<size_t>(step.op_begin + 1)];
-                const DeviceWeight* wn = find_weight(nn.weight);
-                if (!wn) return false;
-                const int D = wn->in_dim;
+                const DeviceWeight* wn = nn.weight.empty() ? nullptr : find_weight(nn.weight);
+                const float* wn_ptr = (wn && wn->d_f32) ? wn->d_f32 : nullptr;
+                const int D = wn ? wn->in_dim : sn.in0_dim;
+                if (D <= 0) return false;
                 const float eps = (sn.eps > 0.0f) ? sn.eps : cfg_.get_float("rms_eps", 1e-6f);
                 float* p_out = slot_bufs_.at(nr.out);
                 float* p_in0 = slot_bufs_.at(nr.in0);
@@ -3371,36 +3909,36 @@ private:
                 if (p_out != p_in0) {
                     hipLaunchKernelGGL(rocm_kernels::ew_add_f32_kernel, dim3((D + 255) / 256), dim3(256), 0, stream_,
                                        p_in0, p_in1, p_out, D);
-                    if ((D & 31) == 0) {
+                    if (wn_ptr && (D & 31) == 0) {
                         cur_qs = d_act_qs_;
                         cur_d  = d_act_d_;
                         hipLaunchKernelGGL(rocm_kernels::rmsnorm_quant_q8_1_decode_kernel,
                                            dim3(1), dim3(256), 0, stream_,
-                                           p_out, nullptr, wn->d_f32,
+                                           p_out, nullptr, wn_ptr,
                                            slot_bufs_.at(nn.out), cur_qs, cur_d, D, eps, d_act_s_, nn.attr.add_one_weight);
                         q8_ready_slot = nn.out;
                         q8_has_sum    = true;
                     } else {
                         hipLaunchKernelGGL(rocm_kernels::rmsnorm_f32_kernel,
                                            dim3(1), dim3(256), 0, stream_,
-                                           p_out, wn->d_f32, slot_bufs_.at(nn.out), 1, D, eps, nn.attr.add_one_weight);
+                                           p_out, wn_ptr, slot_bufs_.at(nn.out), 1, D, eps, wn_ptr ? nn.attr.add_one_weight : false);
                         q8_ready_slot.clear();
                         q8_has_sum = false;
                     }
-                } else if ((D & 31) == 0) {
+                } else if (wn_ptr && (D & 31) == 0) {
                     cur_qs = d_act_qs_;
                     cur_d  = d_act_d_;
                     hipLaunchKernelGGL(rocm_kernels::rmsnorm_quant_q8_1_decode_kernel,
                                        dim3(1), dim3(256), 0, stream_,
-                                       p_in0, p_in1, wn->d_f32,
+                                       p_in0, p_in1, wn_ptr,
                                        slot_bufs_.at(nn.out), cur_qs, cur_d, D, eps, d_act_s_, nn.attr.add_one_weight);
                     q8_ready_slot = nn.out;
                     q8_has_sum    = true;
                 } else {
                     hipLaunchKernelGGL(rocm_kernels::fused_residual_rmsnorm_f32_kernel,
                                        dim3(1), dim3(256), 0, stream_,
-                                       p_in0, p_in1, wn->d_f32,
-                                       slot_bufs_.at(nn.out), 1, D, eps, nn.attr.add_one_weight);
+                                       p_in0, p_in1, wn_ptr,
+                                       slot_bufs_.at(nn.out), 1, D, eps, wn_ptr ? nn.attr.add_one_weight : false);
                     q8_ready_slot.clear();
                     q8_has_sum = false;
                 }
@@ -3440,7 +3978,14 @@ private:
                         if (!w) return false;
                         const int D = w->in_dim;
                         dim3 grid((D + 255) / 256, 1);
-                        if (w->type == cuda_detail::GgmlTensorType::Q8_0) {
+                        if (w->has_st_quant()) {
+                            hipLaunchKernelGGL(rocm_kernels::embedding_st_quant_kernel, grid, dim3(256), 0, stream_,
+                                               static_cast<int>(w->st_q.format), w->d_raw,
+                                               reinterpret_cast<const __half2*>(w->d_scales), w->d_scales,
+                                               d_dec_tok_, slot_bufs_.at(node.out), 1, D,
+                                               w->st_q.group_size, w->st_q.scale_rows, w->st_q.scale_cols,
+                                               w->st_q.blk_r, w->st_q.blk_c);
+                        } else if (w->type == cuda_detail::GgmlTensorType::Q8_0) {
                             hipLaunchKernelGGL(rocm_kernels::embedding_q8_0_soa_kernel, grid, dim3(256), 0, stream_,
                                                w->d_qs, w->d_scales, d_dec_tok_, slot_bufs_.at(node.out), 1, D);
                         } else if (w->type == cuda_detail::GgmlTensorType::Q4_0) {
@@ -3468,7 +4013,8 @@ private:
                     }
                     case OpType::RMS_NORM: {
                         const float eps = (sh.eps > 0.0f) ? sh.eps : cfg_.get_float("rms_eps", 1e-6f);
-                        if (node.weight.empty()) {
+                        const DeviceWeight* w = node.weight.empty() ? nullptr : find_weight(node.weight);
+                        if (!w) {
                             const int slot_dim = sh.in0_dim;
                             const int D = (sh.head_dim > 0) ? sh.head_dim : slot_dim;
                             const int rows = (D > 0 && slot_dim > D && (slot_dim % D) == 0) ? (slot_dim / D) : 1;
@@ -3478,8 +4024,6 @@ private:
                             q8_has_sum = false;
                             break;
                         }
-                        const DeviceWeight* w = find_weight(node.weight);
-                        if (!w) return false;
                         const int D = w->in_dim;
                         const int slot_dim = (sh.in0_dim > 0) ? sh.in0_dim : D;
                         if (D > 0 && slot_dim > D && (slot_dim % D) == 0) {
@@ -3505,14 +4049,15 @@ private:
                         break;
                     }
                     case OpType::LAYER_NORM: {
-                        const DeviceWeight* w = find_weight(node.weight);
-                        if (!w) return false;
+                        const DeviceWeight* w = node.weight.empty() ? nullptr : find_weight(node.weight);
+                        const float* w_ptr = (w && w->d_f32) ? w->d_f32 : nullptr;
                         const float* b_ptr = (!node.bias.empty() && find_weight(node.bias)) ? find_weight(node.bias)->d_f32 : nullptr;
-                        const int D = w->in_dim;
+                        const int D = w ? w->in_dim : sh.in0_dim;
+                        if (D <= 0) return false;
                         const int slot_dim = (sh.in0_dim > 0) ? sh.in0_dim : D;
                         const int rows = (D > 0 && slot_dim > D && (slot_dim % D) == 0) ? (slot_dim / D) : 1;
                         hipLaunchKernelGGL(rocm_kernels::layernorm_f32_kernel, dim3(rows), dim3(256), 0, stream_,
-                                           slot_bufs_.at(node.in0), w->d_f32, b_ptr, slot_bufs_.at(node.out), rows, D, sh.eps);
+                                           slot_bufs_.at(node.in0), w_ptr, b_ptr, slot_bufs_.at(node.out), rows, D, sh.eps);
                         q8_ready_slot.clear();
                         q8_has_sum = false;
                         break;
@@ -3522,12 +4067,16 @@ private:
                         break;
                     }
                     case OpType::ROPE_NEOX: {
-                        const float* rf_ptr = (!node.weight.empty() && find_weight(node.weight)) ? find_weight(node.weight)->d_f32 : nullptr;
-                        const int rope_dim = static_cast<int>(std::lround(static_cast<float>(sh.head_dim) * node.attr.rope_rotary));
-                        const int total = sh.n_head * (sh.head_dim >> 1);
-                        hipLaunchKernelGGL(rocm_kernels::rope_neox_kernel, dim3((total + 127) / 128), dim3(128), 0, stream_,
-                                           slot_bufs_.at(node.in0), slot_bufs_.at(node.out),
-                                           1, sh.n_head, sh.head_dim, 0, d_dec_pos_, sh.rope_base, rf_ptr, rope_dim, node.attr.rope_interleaved);
+                        if (node.attr.rope_3d) {
+                            if (!launch_rope_3d(node, sh, slot_bufs_.at(node.in0), slot_bufs_.at(node.out), 1, 1)) return false;
+                        } else {
+                            const float* rf_ptr = (!node.weight.empty() && find_weight(node.weight)) ? find_weight(node.weight)->d_f32 : nullptr;
+                            const int rope_dim = static_cast<int>(std::lround(static_cast<float>(sh.head_dim) * node.attr.rope_rotary));
+                            const int total = sh.n_head * (sh.head_dim >> 1);
+                            hipLaunchKernelGGL(rocm_kernels::rope_neox_kernel, dim3((total + 127) / 128), dim3(128), 0, stream_,
+                                               slot_bufs_.at(node.in0), slot_bufs_.at(node.out),
+                                               1, sh.n_head, sh.head_dim, 0, d_dec_pos_, sh.rope_base, rf_ptr, rope_dim, node.attr.rope_interleaved);
+                        }
                         if (q8_ready_slot == node.out) { q8_ready_slot.clear(); q8_has_sum = false; }
                         break;
                     }
@@ -3568,7 +4117,8 @@ private:
                                 ops[static_cast<size_t>(nstep.op_begin)].op == OpType::LINEAR &&
                                 ops[static_cast<size_t>(nstep.op_begin)].in0 == node.out) {
                                 const DeviceWeight* nw = find_weight(ops[static_cast<size_t>(nstep.op_begin)].weight);
-                                if (nw && quant_type_supported_decode(nw->type, nw->in_dim)) {
+                                if (nw && ((nw->has_st_quant() && st_quant::st_quant_is_affine(nw->st_q.format)) ||
+                                           quant_type_supported_decode(nw->type, nw->in_dim))) {
                                     fuse_q8_out = true;
                                 }
                             }
@@ -3708,15 +4258,43 @@ private:
                     }
                     case OpType::EW_MUL: {
                         const int n = sh.out_dim;
+                        const float* b_ptr = !node.in1.empty()
+                            ? slot_bufs_.at(node.in1)
+                            : ((!node.weight.empty() && find_weight(node.weight)) ? find_weight(node.weight)->d_f32 : nullptr);
+                        if (!b_ptr) return false;
                         hipLaunchKernelGGL(rocm_kernels::ew_mul_f32_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
-                                           slot_bufs_.at(node.in0), slot_bufs_.at(node.in1), slot_bufs_.at(node.out), n);
+                                           slot_bufs_.at(node.in0), b_ptr, slot_bufs_.at(node.out), n);
                         if (q8_ready_slot == node.out) { q8_ready_slot.clear(); q8_has_sum = false; }
                         break;
                     }
                     case OpType::EW_ADD: {
                         const int n = sh.out_dim;
+                        const float* b_ptr = !node.in1.empty()
+                            ? slot_bufs_.at(node.in1)
+                            : ((!node.weight.empty() && find_weight(node.weight)) ? find_weight(node.weight)->d_f32 : nullptr);
+                        if (!b_ptr) return false;
                         hipLaunchKernelGGL(rocm_kernels::ew_add_f32_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
-                                           slot_bufs_.at(node.in0), slot_bufs_.at(node.in1), slot_bufs_.at(node.out), n);
+                                           slot_bufs_.at(node.in0), b_ptr, slot_bufs_.at(node.out), n);
+                        if (q8_ready_slot == node.out) { q8_ready_slot.clear(); q8_has_sum = false; }
+                        break;
+                    }
+                    case OpType::ADD_SCALAR: {
+                        const int n = sh.out_dim;
+                        hipLaunchKernelGGL(rocm_kernels::add_scalar_f32_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
+                                           slot_bufs_.at(node.in0), node.attr.scalar, slot_bufs_.at(node.out), n);
+                        if (q8_ready_slot == node.out) { q8_ready_slot.clear(); q8_has_sum = false; }
+                        break;
+                    }
+                    case OpType::CONCAT: {
+                        const int d0 = (sh.in0_dim > 0) ? sh.in0_dim : compiled.slot_feature_dims.at(node.in0);
+                        const int d1 = !node.in1.empty() ? ((sh.in1_dim > 0) ? sh.in1_dim : compiled.slot_feature_dims.at(node.in1)) : 0;
+                        const int d2 = !node.in2.empty() ? compiled.slot_feature_dims.at(node.in2) : 0;
+                        const float* p0 = slot_bufs_.at(node.in0);
+                        const float* p1 = !node.in1.empty() ? slot_bufs_.at(node.in1) : nullptr;
+                        const float* p2 = !node.in2.empty() ? slot_bufs_.at(node.in2) : nullptr;
+                        const int total = d0 + d1 + d2;
+                        hipLaunchKernelGGL(rocm_kernels::concat_last_dim_f32_kernel, dim3((total + 255) / 256), dim3(256), 0, stream_,
+                                           p0, d0, p1, d1, p2, d2, slot_bufs_.at(node.out), 1);
                         if (q8_ready_slot == node.out) { q8_ready_slot.clear(); q8_has_sum = false; }
                         break;
                     }
@@ -3827,18 +4405,29 @@ private:
         return !use_wmma_i8_ || (L >= 64);
     }
 
-    bool run_prefill_plan(const CompiledIR& compiled,
-                          int               L,
-                          int               n_past,
-                          bool              run_argmax,
-                          bool              keep_all_logits) {
+    bool run_prefill_plan(const CompiledIR&                     compiled,
+                          int                                   L,
+                          int                                   n_past,
+                          bool                                  run_argmax,
+                          bool                                  keep_all_logits,
+                          std::unordered_map<std::string, int>* slot_rows_ptr = nullptr,
+                          int                                   batch_B       = 1) {
         const auto& ops      = compiled.ir.ops;
         const auto& plan     = compiled.exec_plan;
-        const int   slice_op = keep_all_logits ? -1 : compiled.prefill_last_token_slice_op;
+        const int   slice_op = (keep_all_logits || slot_rows_ptr != nullptr) ? -1 : compiled.prefill_last_token_slice_op;
         int         cur_L      = L;
         int         cur_n_past = n_past;
+        auto get_rows = [&](const std::string& slot) -> int {
+            if (!slot_rows_ptr || slot.empty()) return cur_L;
+            auto it = slot_rows_ptr->find(slot);
+            return (it != slot_rows_ptr->end() && it->second > 0) ? it->second : cur_L;
+        };
+        auto set_rows = [&](const std::string& slot, int r) {
+            if (slot_rows_ptr && !slot.empty() && r > 0) (*slot_rows_ptr)[slot] = r;
+        };
         prefill_q8_slot_.clear();
-        prefill_q8_L_ = 0;
+        prefill_q8_L_     = 0;
+        prefill_q8_has_s_ = false;
         prefill_f16_slot_.clear();
         prefill_f16_L_ = 0;
         for (int s = 0; s < 2; ++s) ring_backups_[s].cache_name.clear();
@@ -3850,8 +4439,8 @@ private:
         const int cfg_hd   = cfg_.get_int("head_dim", 0);
         const int head_dim = (cfg_hd > 0) ? cfg_hd : (cfg_.get_int("n_embd", 0) / std::max(1, cfg_.get_int("n_head", 1)));
 
-        auto next_step_uses_fp16_wmma = [&](size_t next_si, const std::string& slot_name) -> bool {
-            if (cur_L <= 1 || next_si >= plan.size()) return false;
+        auto next_step_uses_fp16_wmma = [&](size_t next_si, const std::string& slot_name, int curL_chk) -> bool {
+            if (slot_rows_ptr || curL_chk <= 1 || next_si >= plan.size()) return false;
             const auto& ns = plan[next_si];
             if (ns.kind != FusedStepKind::FusedQKV &&
                 ns.kind != FusedStepKind::FusedGateUpSwiGLU &&
@@ -3864,6 +4453,9 @@ private:
             if (op0.op != OpType::LINEAR || op0.in0 != slot_name) return false;
             const DeviceWeight* w = find_weight(op0.weight);
             if (!w) return false;
+            if (w->has_st_quant()) {
+                return !st_quant_use_mmq(w, curL_chk);
+            }
             if (w->type == cuda_detail::GgmlTensorType::Q4_0 ||
                 w->type == cuda_detail::GgmlTensorType::Q5_0 ||
                 w->type == cuda_detail::GgmlTensorType::Q4_K ||
@@ -3872,7 +4464,7 @@ private:
                 return true;
             }
             if (w->type == cuda_detail::GgmlTensorType::Q8_0) {
-                return should_use_fp16_wmma_for_q8_prefill(cur_L);
+                return should_use_fp16_wmma_for_q8_prefill(curL_chk);
             }
             return false;
         };
@@ -3891,7 +4483,8 @@ private:
                 cur_n_past = n_past + cur_L - 1;
                 cur_L = 1;
                 prefill_q8_slot_.clear();
-                prefill_q8_L_ = 0;
+                prefill_q8_L_     = 0;
+                prefill_q8_has_s_ = false;
                 prefill_f16_slot_.clear();
                 prefill_f16_L_ = 0;
             }
@@ -3899,7 +4492,7 @@ private:
             // ----------------------------------------------------------------
             // Prefill Fusion A: Sandwich-Norm (PostRMSNorm + ResidualAdd + PreRMSNorm + direct FP16)
             // ----------------------------------------------------------------
-            if (cur_L > 1 && si + 1 < plan.size() &&
+            if (!slot_rows_ptr && cur_L > 1 && si + 1 < plan.size() &&
                 step.kind == FusedStepKind::SingleOp &&
                 ops[static_cast<size_t>(step.op_begin)].op == OpType::RMS_NORM &&
                 plan[si + 1].kind == FusedStepKind::FusedResidualNorm &&
@@ -3922,7 +4515,7 @@ private:
                         const int D = wp->in_dim;
                         const float eps_p = (sp.eps > 0.0f) ? sp.eps : cfg_.get_float("rms_eps", 1e-6f);
                         const float eps_n = (sn.eps > 0.0f) ? sn.eps : cfg_.get_float("rms_eps", 1e-6f);
-                        const bool emit_f16 = next_step_uses_fp16_wmma(si + 2, nn.out);
+                        const bool emit_f16 = next_step_uses_fp16_wmma(si + 2, nn.out, cur_L);
                         __half* out_f16 = nullptr;
                         float*  out_rs  = nullptr;
                         if (emit_f16) {
@@ -3937,6 +4530,7 @@ private:
                                            slot_bufs_.at(nn.out), out_f16, out_rs, cur_L, D,
                                            eps_p, np.attr.add_one_weight, eps_n, nn.attr.add_one_weight);
                         prefill_q8_slot_.clear();
+                        prefill_q8_has_s_ = false;
                         if (emit_f16) {
                             prefill_f16_slot_       = nn.out;
                             prefill_f16_L_          = cur_L;
@@ -3953,7 +4547,7 @@ private:
             // ----------------------------------------------------------------
             // Prefill Fusion B: Q/K Per-Head Norm (optional) + Q-RoPE + K-RoPE-Cache + V-Cache
             // ----------------------------------------------------------------
-            if (cur_L > 1) {
+            if (!slot_rows_ptr && cur_L > 1) {
                 bool has_qk_norm = false;
                 size_t rope_si = si;
                 if (si + 4 < plan.size() &&
@@ -3985,6 +4579,7 @@ private:
                                  (sq_rope.head_dim == sk_rope.head_dim) &&
                                  (nq_rope.weight == nk_rope.weight) &&
                                  (nq_rope.attr.rope_interleaved == nk_rope.attr.rope_interleaved) &&
+                                 !nq_rope.attr.rope_3d && !nk_rope.attr.rope_3d &&
                                  (std::fabs(nq_rope.attr.rope_rotary - nk_rope.attr.rope_rotary) < 1e-4f);
 
                     const float* w_qn = nullptr;
@@ -4081,121 +4676,161 @@ private:
                 const auto& nr = ops[static_cast<size_t>(step.op_begin)];
                 const auto& nn = ops[static_cast<size_t>(step.op_begin + 1)];
                 const auto& sn = compiled.op_shapes[static_cast<size_t>(step.op_begin + 1)];
-                const DeviceWeight* wn = find_weight(nn.weight);
-                if (!wn) return false;
+                const DeviceWeight* wn = nn.weight.empty() ? nullptr : find_weight(nn.weight);
+                const int r0 = get_rows(nr.in0);
+                const int r1 = nr.in1.empty() ? 1 : get_rows(nr.in1);
+                if (wn && !nr.in1.empty() && r0 == r1) {
+                const int op_L = r0;
                 const float eps = (sn.eps > 0.0f) ? sn.eps : cfg_.get_float("rms_eps", 1e-6f);
                 float* p_out = slot_bufs_.at(nr.out);
                 float* p_in0 = slot_bufs_.at(nr.in0);
                 float* p_in1 = slot_bufs_.at(nr.in1);
                 if (p_out != p_in0 && p_out == p_in1) std::swap(p_in0, p_in1);
-                const bool emit_f16 = next_step_uses_fp16_wmma(si + 1, nn.out);
+                const bool emit_f16 = next_step_uses_fp16_wmma(si + 1, nn.out, op_L);
                 if (p_out != p_in0) {
-                    const int tot = cur_L * wn->in_dim;
+                    const int tot = op_L * wn->in_dim;
                     hipLaunchKernelGGL(rocm_kernels::ew_add_f32_kernel, dim3((tot + 255) / 256), dim3(256), 0, stream_,
                                        p_in0, p_in1, p_out, tot);
                     if (emit_f16) {
-                        if (!ensure_act_f16_buf(static_cast<size_t>(cur_L) * static_cast<size_t>(wn->in_dim), cur_L)) return false;
+                        if (!ensure_act_f16_buf(static_cast<size_t>(op_L) * static_cast<size_t>(wn->in_dim), op_L)) return false;
                         cur_row_scale_idx_ = 0;
                         hipLaunchKernelGGL(rocm_kernels::fused_residual_rmsnorm_to_f16_prefill_kernel,
-                                           dim3(cur_L), dim3(256), 0, stream_,
+                                           dim3(op_L), dim3(256), 0, stream_,
                                            p_out, nullptr, wn->d_f32, slot_bufs_.at(nn.out), d_act_f16_, d_row_scales_[0],
-                                           cur_L, wn->in_dim, eps, nn.attr.add_one_weight);
+                                           op_L, wn->in_dim, eps, nn.attr.add_one_weight);
                         prefill_f16_slot_       = nn.out;
-                        prefill_f16_L_          = cur_L;
+                        prefill_f16_L_          = op_L;
                         prefill_f16_has_scales_ = true;
                     } else {
-                        hipLaunchKernelGGL(rocm_kernels::rmsnorm_f32_kernel, dim3(cur_L), dim3(256), 0, stream_,
-                                           p_out, wn->d_f32, slot_bufs_.at(nn.out), cur_L, wn->in_dim, eps, nn.attr.add_one_weight);
+                        hipLaunchKernelGGL(rocm_kernels::rmsnorm_f32_kernel, dim3(op_L), dim3(256), 0, stream_,
+                                           p_out, wn->d_f32, slot_bufs_.at(nn.out), op_L, wn->in_dim, eps, nn.attr.add_one_weight);
                         if (prefill_f16_slot_ == nn.out) prefill_f16_slot_.clear();
                     }
                     prefill_q8_slot_.clear();
+                    prefill_q8_has_s_ = false;
                 } else if (emit_f16) {
-                    if (!ensure_act_f16_buf(static_cast<size_t>(cur_L) * static_cast<size_t>(wn->in_dim), cur_L)) return false;
+                    if (!ensure_act_f16_buf(static_cast<size_t>(op_L) * static_cast<size_t>(wn->in_dim), op_L)) return false;
                     cur_row_scale_idx_ = 0;
                     hipLaunchKernelGGL(rocm_kernels::fused_residual_rmsnorm_to_f16_prefill_kernel,
-                                       dim3(cur_L), dim3(256), 0, stream_,
+                                       dim3(op_L), dim3(256), 0, stream_,
                                        p_in0, p_in1, wn->d_f32, slot_bufs_.at(nn.out), d_act_f16_, d_row_scales_[0],
-                                       cur_L, wn->in_dim, eps, nn.attr.add_one_weight);
+                                       op_L, wn->in_dim, eps, nn.attr.add_one_weight);
                     prefill_f16_slot_       = nn.out;
-                    prefill_f16_L_          = cur_L;
+                    prefill_f16_L_          = op_L;
                     prefill_f16_has_scales_ = true;
                     prefill_q8_slot_.clear();
+                    prefill_q8_has_s_ = false;
                 } else if (!nn.attr.add_one_weight && (wn->in_dim & 31) == 0) {
                     hipLaunchKernelGGL(rocm_kernels::fused_residual_rmsnorm_quant_q8_1_kernel,
-                                       dim3(cur_L), dim3(256), 0, stream_,
+                                       dim3(op_L), dim3(256), 0, stream_,
                                        p_in0, p_in1, wn->d_f32,
-                                       slot_bufs_.at(nn.out), d_act_qs_, d_act_d_, cur_L, wn->in_dim, eps, nullptr, false);
-                    prefill_q8_slot_ = nn.out;
-                    prefill_q8_L_    = cur_L;
+                                       slot_bufs_.at(nn.out), d_act_qs_, d_act_d_, op_L, wn->in_dim, eps, nullptr, false);
+                    prefill_q8_slot_  = nn.out;
+                    prefill_q8_L_     = op_L;
+                    prefill_q8_has_s_ = false;
                     if (prefill_f16_slot_ == nr.in0 || prefill_f16_slot_ == nn.out) prefill_f16_slot_.clear();
                 } else {
                     hipLaunchKernelGGL(rocm_kernels::fused_residual_rmsnorm_f32_kernel,
-                                       dim3(cur_L), dim3(256), 0, stream_,
+                                       dim3(op_L), dim3(256), 0, stream_,
                                        p_in0, p_in1, wn->d_f32,
-                                       slot_bufs_.at(nn.out), cur_L, wn->in_dim, eps, nn.attr.add_one_weight);
-                    if (prefill_q8_slot_ == nr.in0 || prefill_q8_slot_ == nn.out) prefill_q8_slot_.clear();
+                                       slot_bufs_.at(nn.out), op_L, wn->in_dim, eps, nn.attr.add_one_weight);
+                    if (prefill_q8_slot_ == nr.in0 || prefill_q8_slot_ == nn.out) { prefill_q8_slot_.clear(); prefill_q8_has_s_ = false; }
                     if (prefill_f16_slot_ == nr.in0 || prefill_f16_slot_ == nn.out) prefill_f16_slot_.clear();
                 }
+                set_rows(nr.out, op_L);
+                set_rows(nn.out, op_L);
                 continue;
+                }
             }
 
             // ----------------------------------------------------------------
-            // Prefill Fusion C: FusedLinearResidual (uses beta=1.0f directly in GEMM!)
+            // Prefill Fusion C: FusedLinearResidual (uses beta=1.0f directly in GEMM or MMQ!)
             // ----------------------------------------------------------------
-            if (step.kind == FusedStepKind::FusedLinearResidual && cur_L > 1) {
+            if (step.kind == FusedStepKind::FusedLinearResidual) {
                 const auto& nl = ops[static_cast<size_t>(step.op_begin)];
                 const auto& na = ops[static_cast<size_t>(step.op_begin + 1)];
                 const std::string& res_slot = (na.in0 == nl.out) ? na.in1 : na.in0;
+                const int op_L = get_rows(nl.in0);
+                const bool same_rows = !res_slot.empty() && (get_rows(res_slot) == op_L);
                 const DeviceWeight* w = find_weight(nl.weight);
+                if (op_L > 1 && same_rows && w) {
                 float* p_res = slot_bufs_.at(res_slot);
                 float* p_out = slot_bufs_.at(na.out);
                 const float* b_ptr = (!nl.bias.empty() && find_weight(nl.bias)) ? find_weight(nl.bias)->d_f32 : nullptr;
-                if (w && p_res == p_out &&
-                    (w->type == cuda_detail::GgmlTensorType::Q4_0 ||
+                if (st_quant_use_mmq(w, op_L) && na.out != nl.in0) {
+                    ensure_prefill_q8_act(nl.in0, slot_bufs_.at(nl.in0), op_L, w->in_dim, /*need_s=*/true);
+                    rocm_st_quant::launch_st_quant_mmq_prefill<float>(
+                        rocm_st_quant::RocmStQuantWeight::from_desc(w->st_q, w->d_raw, w->d_scales),
+                        b_ptr, p_res, d_act_qs_, d_act_d_, d_act_s_, p_out, op_L, st_quant_hw_info(), stream_);
+                    set_rows(na.out, op_L);
+                    if (prefill_q8_slot_ == na.out) { prefill_q8_slot_.clear(); prefill_q8_has_s_ = false; }
+                    if (prefill_f16_slot_ == na.out) prefill_f16_slot_.clear();
+                    continue;
+                }
+                if (p_res == p_out &&
+                    ((w->has_st_quant() && !st_quant_use_mmq(w, op_L)) ||
+                     w->type == cuda_detail::GgmlTensorType::Q4_0 ||
                      w->type == cuda_detail::GgmlTensorType::Q5_0 ||
                      w->type == cuda_detail::GgmlTensorType::Q4_K ||
                      w->type == cuda_detail::GgmlTensorType::Q6_K ||
                      w->type == cuda_detail::GgmlTensorType::F16  ||
-                     (w->type == cuda_detail::GgmlTensorType::Q8_0 && should_use_fp16_wmma_for_q8_prefill(cur_L)))) {
-                    if (!run_prefill_linear_fp16_wmma(w, b_ptr, nl.in0, slot_bufs_.at(nl.in0), p_out, cur_L, /*beta=*/1.0f)) {
+                     (w->type == cuda_detail::GgmlTensorType::Q8_0 && should_use_fp16_wmma_for_q8_prefill(op_L)))) {
+                    if (!run_prefill_linear_fp16_wmma(w, b_ptr, nl.in0, slot_bufs_.at(nl.in0), p_out, op_L, /*beta=*/1.0f)) {
                         return false;
                     }
-                    if (prefill_q8_slot_ == na.out) prefill_q8_slot_.clear();
+                    set_rows(na.out, op_L);
+                    if (prefill_q8_slot_ == na.out) { prefill_q8_slot_.clear(); prefill_q8_has_s_ = false; }
                     if (prefill_f16_slot_ == na.out) prefill_f16_slot_.clear();
                     continue;
+                }
                 }
             }
 
             // ----------------------------------------------------------------
-            // Prefill Fusion D: FusedQKV (INT8 WMMA for Q8_0, or packed FP16 WMMA!)
+            // Prefill Fusion D: FusedQKV (st_quant MMQ, INT8 WMMA for Q8_0, or packed FP16 WMMA!)
             // ----------------------------------------------------------------
-            if (step.kind == FusedStepKind::FusedQKV && cur_L > 1) {
+            if (step.kind == FusedStepKind::FusedQKV) {
                 const auto& nq = ops[static_cast<size_t>(step.op_begin)];
                 const auto& nk = ops[static_cast<size_t>(step.op_begin + 1)];
                 const auto& nv = ops[static_cast<size_t>(step.op_begin + 2)];
+                const int op_L = get_rows(nq.in0);
                 const DeviceWeight* wq = find_weight(nq.weight);
                 const DeviceWeight* wk = find_weight(nk.weight);
                 const DeviceWeight* wv = find_weight(nv.weight);
-                if (wq && wk && wv &&
+                if (op_L > 1 && st_quant_use_mmq(wq, op_L) && st_quant_use_mmq(wk, op_L) && st_quant_use_mmq(wv, op_L)) {
+                    const float* bq = (!nq.bias.empty() && find_weight(nq.bias)) ? find_weight(nq.bias)->d_f32 : nullptr;
+                    const float* bk = (!nk.bias.empty() && find_weight(nk.bias)) ? find_weight(nk.bias)->d_f32 : nullptr;
+                    const float* bv = (!nv.bias.empty() && find_weight(nv.bias)) ? find_weight(nv.bias)->d_f32 : nullptr;
+                    ensure_prefill_q8_act(nq.in0, slot_bufs_.at(nq.in0), op_L, wq->in_dim, /*need_s=*/true);
+                    const auto hw = st_quant_hw_info();
+                    rocm_st_quant::launch_st_quant_mmq_prefill<float>(
+                        rocm_st_quant::RocmStQuantWeight::from_desc(wq->st_q, wq->d_raw, wq->d_scales),
+                        bq, nullptr, d_act_qs_, d_act_d_, d_act_s_, slot_bufs_.at(nq.out), op_L, hw, stream_);
+                    rocm_st_quant::launch_st_quant_mmq_prefill<float>(
+                        rocm_st_quant::RocmStQuantWeight::from_desc(wk->st_q, wk->d_raw, wk->d_scales),
+                        bk, nullptr, d_act_qs_, d_act_d_, d_act_s_, slot_bufs_.at(nk.out), op_L, hw, stream_);
+                    rocm_st_quant::launch_st_quant_mmq_prefill<float>(
+                        rocm_st_quant::RocmStQuantWeight::from_desc(wv->st_q, wv->d_raw, wv->d_scales),
+                        bv, nullptr, d_act_qs_, d_act_d_, d_act_s_, slot_bufs_.at(nv.out), op_L, hw, stream_);
+                    set_rows(nq.out, op_L); set_rows(nk.out, op_L); set_rows(nv.out, op_L);
+                    if (prefill_q8_slot_ == nq.out || prefill_q8_slot_ == nk.out || prefill_q8_slot_ == nv.out) { prefill_q8_slot_.clear(); prefill_q8_has_s_ = false; }
+                    if (prefill_f16_slot_ == nq.out || prefill_f16_slot_ == nk.out || prefill_f16_slot_ == nv.out) prefill_f16_slot_.clear();
+                    continue;
+                }
+                if (op_L > 1 && wq && wk && wv &&
+                    !wq->has_st_quant() && !wk->has_st_quant() && !wv->has_st_quant() &&
                     wq->type == cuda_detail::GgmlTensorType::Q8_0 &&
                     wk->type == cuda_detail::GgmlTensorType::Q8_0 &&
                     wv->type == cuda_detail::GgmlTensorType::Q8_0 &&
-                    !should_use_fp16_wmma_for_q8_prefill(cur_L) &&
+                    !should_use_fp16_wmma_for_q8_prefill(op_L) &&
                     (wq->in_dim & 31) == 0 &&
                     (wq->out_dim & 63) == 0 && (wk->out_dim & 63) == 0 && (wv->out_dim & 63) == 0) {
-                    if (prefill_q8_slot_ != nq.in0 || prefill_q8_L_ != cur_L) {
-                        const int total_blocks = cur_L * (wq->in_dim >> 5);
-                        hipLaunchKernelGGL(rocm_kernels::quantize_f32_to_q8_1_kernel,
-                                           dim3((total_blocks + 3) / 4), dim3(128), 0, stream_,
-                                           slot_bufs_.at(nq.in0), d_act_qs_, d_act_d_, total_blocks, nullptr);
-                        prefill_q8_slot_ = nq.in0;
-                        prefill_q8_L_    = cur_L;
-                    }
+                    ensure_prefill_q8_act(nq.in0, slot_bufs_.at(nq.in0), op_L, wq->in_dim, /*need_s=*/false);
                     const float* bq = (!nq.bias.empty() && find_weight(nq.bias)) ? find_weight(nq.bias)->d_f32 : nullptr;
                     const float* bk = (!nk.bias.empty() && find_weight(nk.bias)) ? find_weight(nk.bias)->d_f32 : nullptr;
                     const float* bv = (!nv.bias.empty() && find_weight(nv.bias)) ? find_weight(nv.bias)->d_f32 : nullptr;
                     const int tot_qkv = wq->out_dim + wk->out_dim + wv->out_dim;
-                    dim3 grid(tot_qkv >> 6, (cur_L + 63) / 64);
+                    dim3 grid(tot_qkv >> 6, (op_L + 63) / 64);
                     if (use_wmma_i8_) {
                         hipLaunchKernelGGL(rocm_kernels::fused_qkv_gemm_q8_0_q8_1_wmma_64x64_kernel,
                                            grid, dim3(128), 0, stream_,
@@ -4204,7 +4839,7 @@ private:
                                            wv->d_qs, wv->d_scales, bv, wv->out_dim,
                                            d_act_qs_, d_act_d_,
                                            slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
-                                           cur_L, wq->in_dim);
+                                           op_L, wq->in_dim);
                     } else {
                         hipLaunchKernelGGL(rocm_kernels::fused_qkv_gemm_q8_0_q8_1_64x64_kernel,
                                            grid, dim3(256), 0, stream_,
@@ -4213,29 +4848,31 @@ private:
                                            wv->d_qs, wv->d_scales, bv, wv->out_dim,
                                            d_act_qs_, d_act_d_,
                                            slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
-                                           cur_L, wq->in_dim);
+                                           op_L, wq->in_dim);
                     }
-                    if (prefill_q8_slot_ == nq.out || prefill_q8_slot_ == nk.out || prefill_q8_slot_ == nv.out) prefill_q8_slot_.clear();
+                    set_rows(nq.out, op_L); set_rows(nk.out, op_L); set_rows(nv.out, op_L);
+                    if (prefill_q8_slot_ == nq.out || prefill_q8_slot_ == nk.out || prefill_q8_slot_ == nv.out) { prefill_q8_slot_.clear(); prefill_q8_has_s_ = false; }
                     if (prefill_f16_slot_ == nq.out || prefill_f16_slot_ == nk.out || prefill_f16_slot_ == nv.out) prefill_f16_slot_.clear();
                     continue;
                 }
-                // Packed single-GEMM FP16 WMMA for quantized Q+K+V when all 3 fit inside 1 FP16 tile!
-                auto is_dq_quant = [](const DeviceWeight* w) {
-                    return w && (w->type == cuda_detail::GgmlTensorType::Q8_0 ||
+                // Packed single-GEMM FP16 WMMA for quantized Q+K+V (including st_quant FP8 & large-M Affine!)
+                auto is_dq_quant = [&](const DeviceWeight* w) {
+                    return w && ((w->has_st_quant() && !st_quant_use_mmq(w, op_L)) ||
+                                 w->type == cuda_detail::GgmlTensorType::Q8_0 ||
                                  w->type == cuda_detail::GgmlTensorType::Q4_0 ||
                                  w->type == cuda_detail::GgmlTensorType::Q5_0 ||
                                  w->type == cuda_detail::GgmlTensorType::Q4_K ||
                                  w->type == cuda_detail::GgmlTensorType::Q6_K);
                 };
-                if (is_dq_quant(wq) && is_dq_quant(wk) && is_dq_quant(wv) &&
+                if (op_L > 1 && is_dq_quant(wq) && is_dq_quant(wk) && is_dq_quant(wv) &&
                     wq->in_dim == wk->in_dim && wq->in_dim == wv->in_dim) {
                     const int tot_rows = wq->out_dim + wk->out_dim + wv->out_dim;
                     const size_t tot_w_elems = static_cast<size_t>(tot_rows) * static_cast<size_t>(wq->in_dim);
-                    const size_t tile_lim    = prefill_f16_tile_elems(cur_L, wq->in_dim, tot_rows);
+                    const size_t tile_lim    = prefill_f16_tile_elems(op_L, wq->in_dim, tot_rows);
                     if (tot_w_elems <= tile_lim) {
-                        if (!ensure_prefill_f16_act(nq.in0, slot_bufs_.at(nq.in0), cur_L, wq->in_dim)) return false;
+                        if (!ensure_prefill_f16_act(nq.in0, slot_bufs_.at(nq.in0), op_L, wq->in_dim)) return false;
                         if (!ensure_w_f16_tile_buf(tot_w_elems, 1)) return false;
-                        if (!ensure_tmp_f16_buf(static_cast<size_t>(cur_L) * static_cast<size_t>(tot_rows))) return false;
+                        if (!ensure_tmp_f16_buf(static_cast<size_t>(op_L) * static_cast<size_t>(tot_rows))) return false;
                         __half* w_q = d_w_f16_[0];
                         __half* w_k = w_q + static_cast<size_t>(wq->out_dim) * static_cast<size_t>(wq->in_dim);
                         __half* w_v = w_k + static_cast<size_t>(wk->out_dim) * static_cast<size_t>(wk->in_dim);
@@ -4244,7 +4881,7 @@ private:
                         launch_dequant_rows_to_f16(wv, w_v, 0, wv->out_dim, stream_);
                         const float alpha = 1.0f, beta = 0.0f;
                         (void)hipblasGemmEx(hipblas_, HIPBLAS_OP_T, HIPBLAS_OP_N,
-                                            tot_rows, cur_L, wq->in_dim,
+                                            tot_rows, op_L, wq->in_dim,
                                             &alpha,
                                             d_w_f16_[0], HIP_R_16F, wq->in_dim,
                                             d_act_f16_, HIP_R_16F, wq->in_dim,
@@ -4255,33 +4892,33 @@ private:
                         const float* bq = (!nq.bias.empty() && find_weight(nq.bias)) ? find_weight(nq.bias)->d_f32 : nullptr;
                         const float* bk = (!nk.bias.empty() && find_weight(nk.bias)) ? find_weight(nk.bias)->d_f32 : nullptr;
                         const float* bv = (!nv.bias.empty() && find_weight(nv.bias)) ? find_weight(nv.bias)->d_f32 : nullptr;
-                        const size_t tot_out = static_cast<size_t>(cur_L) * static_cast<size_t>(tot_rows);
+                        const size_t tot_out = static_cast<size_t>(op_L) * static_cast<size_t>(tot_rows);
                         const size_t n_thr   = (((wq->out_dim | wk->out_dim | wv->out_dim) & 1) == 0) ? (tot_out >> 1) : tot_out;
                         const float* qkv_rs = prefill_f16_has_scales_ ? d_row_scales_[cur_row_scale_idx_] : nullptr;
                         hipLaunchKernelGGL(rocm_kernels::split_qkv_f16_bias_f32_kernel,
                                            dim3((n_thr + 255u) / 256u), dim3(256), 0, stream_,
                                            d_tmp_f16_, bq, bk, bv, qkv_rs,
                                            slot_bufs_.at(nq.out), slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
-                                           cur_L, wq->out_dim, wk->out_dim, wv->out_dim);
-                        if (prefill_q8_slot_ == nq.out || prefill_q8_slot_ == nk.out || prefill_q8_slot_ == nv.out) prefill_q8_slot_.clear();
+                                           op_L, wq->out_dim, wk->out_dim, wv->out_dim);
+                        set_rows(nq.out, op_L); set_rows(nk.out, op_L); set_rows(nv.out, op_L);
+                        if (prefill_q8_slot_ == nq.out || prefill_q8_slot_ == nk.out || prefill_q8_slot_ == nv.out) { prefill_q8_slot_.clear(); prefill_q8_has_s_ = false; }
                         if (prefill_f16_slot_ == nq.out || prefill_f16_slot_ == nk.out || prefill_f16_slot_ == nv.out) prefill_f16_slot_.clear();
                         continue;
                     }
-                    // When Q+K+V exceeds 1 tile (14B/27B/32B), run Q normally + pack K+V into 1 single GEMM!
                     const int kv_rows = wk->out_dim + wv->out_dim;
                     const size_t kv_w_elems = static_cast<size_t>(kv_rows) * static_cast<size_t>(wk->in_dim);
                     if (kv_w_elems <= tile_lim) {
                         const float* bq = (!nq.bias.empty() && find_weight(nq.bias)) ? find_weight(nq.bias)->d_f32 : nullptr;
-                        if (!run_prefill_linear_fp16_wmma(wq, bq, nq.in0, slot_bufs_.at(nq.in0), slot_bufs_.at(nq.out), cur_L, 0.0f)) return false;
+                        if (!run_prefill_linear_fp16_wmma(wq, bq, nq.in0, slot_bufs_.at(nq.in0), slot_bufs_.at(nq.out), op_L, 0.0f)) return false;
                         if (!ensure_w_f16_tile_buf(kv_w_elems, 1)) return false;
-                        if (!ensure_tmp_f16_buf(static_cast<size_t>(cur_L) * static_cast<size_t>(kv_rows))) return false;
+                        if (!ensure_tmp_f16_buf(static_cast<size_t>(op_L) * static_cast<size_t>(kv_rows))) return false;
                         __half* w_k = d_w_f16_[0];
                         __half* w_v = w_k + static_cast<size_t>(wk->out_dim) * static_cast<size_t>(wk->in_dim);
                         launch_dequant_rows_to_f16(wk, w_k, 0, wk->out_dim, stream_);
                         launch_dequant_rows_to_f16(wv, w_v, 0, wv->out_dim, stream_);
                         const float alpha = 1.0f, beta = 0.0f;
                         (void)hipblasGemmEx(hipblas_, HIPBLAS_OP_T, HIPBLAS_OP_N,
-                                            kv_rows, cur_L, wk->in_dim,
+                                            kv_rows, op_L, wk->in_dim,
                                             &alpha,
                                             d_w_f16_[0], HIP_R_16F, wk->in_dim,
                                             d_act_f16_, HIP_R_16F, wk->in_dim,
@@ -4291,15 +4928,16 @@ private:
                         (void)hipEventRecord(ev_gemm_done_[0], stream_);
                         const float* bk = (!nk.bias.empty() && find_weight(nk.bias)) ? find_weight(nk.bias)->d_f32 : nullptr;
                         const float* bv = (!nv.bias.empty() && find_weight(nv.bias)) ? find_weight(nv.bias)->d_f32 : nullptr;
-                        const size_t kv_out = static_cast<size_t>(cur_L) * static_cast<size_t>(kv_rows);
+                        const size_t kv_out = static_cast<size_t>(op_L) * static_cast<size_t>(kv_rows);
                         const size_t n_thr  = (((wk->out_dim | wv->out_dim) & 1) == 0) ? (kv_out >> 1) : kv_out;
                         const float* kv_rs  = prefill_f16_has_scales_ ? d_row_scales_[cur_row_scale_idx_] : nullptr;
                         hipLaunchKernelGGL(rocm_kernels::split_qkv_f16_bias_f32_kernel,
                                            dim3((n_thr + 255u) / 256u), dim3(256), 0, stream_,
                                            d_tmp_f16_, nullptr, bk, bv, kv_rs,
                                            nullptr, slot_bufs_.at(nk.out), slot_bufs_.at(nv.out),
-                                           cur_L, 0, wk->out_dim, wv->out_dim);
-                        if (prefill_q8_slot_ == nq.out || prefill_q8_slot_ == nk.out || prefill_q8_slot_ == nv.out) prefill_q8_slot_.clear();
+                                           op_L, 0, wk->out_dim, wv->out_dim);
+                        set_rows(nq.out, op_L); set_rows(nk.out, op_L); set_rows(nv.out, op_L);
+                        if (prefill_q8_slot_ == nq.out || prefill_q8_slot_ == nk.out || prefill_q8_slot_ == nv.out) { prefill_q8_slot_.clear(); prefill_q8_has_s_ = false; }
                         if (prefill_f16_slot_ == nq.out || prefill_f16_slot_ == nk.out || prefill_f16_slot_ == nv.out) prefill_f16_slot_.clear();
                         continue;
                     }
@@ -4307,44 +4945,70 @@ private:
             }
 
             // ----------------------------------------------------------------
-            // Prefill Fusion E: FusedGateUp (SwiGLU / GeGLU) -> packed FP16 WMMA when <= tile,
+            // Prefill Fusion E: FusedGateUp (SwiGLU / GeGLU) -> st_quant MMQ, packed FP16 WMMA,
             // or 2-stream FP16 WMMA + fused activation directly to d_act_f16_!
             // ----------------------------------------------------------------
-            if ((step.kind == FusedStepKind::FusedGateUpSwiGLU || step.kind == FusedStepKind::FusedGateUpGeGLU) && cur_L > 1) {
+            if (step.kind == FusedStepKind::FusedGateUpSwiGLU || step.kind == FusedStepKind::FusedGateUpGeGLU) {
                 const bool is_geglu = (step.kind == FusedStepKind::FusedGateUpGeGLU);
                 const int g_idx = (step.gate_op_idx >= 0) ? step.gate_op_idx : step.op_begin;
                 const int u_idx = (step.up_op_idx   >= 0) ? step.up_op_idx   : (step.op_begin + 1);
                 const auto& ng = ops[static_cast<size_t>(g_idx)];
                 const auto& nu = ops[static_cast<size_t>(u_idx)];
                 const auto& ns = ops[static_cast<size_t>(step.op_begin + 2)];
+                const int op_L = get_rows(ng.in0);
                 const DeviceWeight* wg = find_weight(ng.weight);
                 const DeviceWeight* wu = find_weight(nu.weight);
-                auto is_dq_quant = [](const DeviceWeight* w) {
-                    return w && (w->type == cuda_detail::GgmlTensorType::Q8_0 ||
+                if (op_L > 1 && st_quant_use_mmq(wg, op_L) && st_quant_use_mmq(wu, op_L) && wg->out_dim == wu->out_dim) {
+                    const float* bg = (!ng.bias.empty() && find_weight(ng.bias)) ? find_weight(ng.bias)->d_f32 : nullptr;
+                    const float* bu = (!nu.bias.empty() && find_weight(nu.bias)) ? find_weight(nu.bias)->d_f32 : nullptr;
+                    ensure_prefill_q8_act(ng.in0, slot_bufs_.at(ng.in0), op_L, wg->in_dim, /*need_s=*/true);
+                    const auto hw = st_quant_hw_info();
+                    rocm_st_quant::launch_st_quant_mmq_prefill<float>(
+                        rocm_st_quant::RocmStQuantWeight::from_desc(wg->st_q, wg->d_raw, wg->d_scales),
+                        bg, nullptr, d_act_qs_, d_act_d_, d_act_s_, slot_bufs_.at(ng.out), op_L, hw, stream_);
+                    rocm_st_quant::launch_st_quant_mmq_prefill<float>(
+                        rocm_st_quant::RocmStQuantWeight::from_desc(wu->st_q, wu->d_raw, wu->d_scales),
+                        bu, nullptr, d_act_qs_, d_act_d_, d_act_s_, slot_bufs_.at(nu.out), op_L, hw, stream_);
+                    const int n = op_L * wg->out_dim;
+                    if (is_geglu) {
+                        hipLaunchKernelGGL(rocm_kernels::geglu_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
+                                           slot_bufs_.at(ns.in0), slot_bufs_.at(ns.in1), slot_bufs_.at(ns.out), n);
+                    } else {
+                        hipLaunchKernelGGL(rocm_kernels::swiglu_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
+                                           slot_bufs_.at(ns.in0), slot_bufs_.at(ns.in1), slot_bufs_.at(ns.out), n);
+                    }
+                    set_rows(ns.out, op_L);
+                    if (prefill_q8_slot_ == ns.out) { prefill_q8_slot_.clear(); prefill_q8_has_s_ = false; }
+                    if (prefill_f16_slot_ == ns.out) prefill_f16_slot_.clear();
+                    continue;
+                }
+                auto is_dq_quant = [&](const DeviceWeight* w) {
+                    return w && ((w->has_st_quant() && !st_quant_use_mmq(w, op_L)) ||
+                                 w->type == cuda_detail::GgmlTensorType::Q8_0 ||
                                  w->type == cuda_detail::GgmlTensorType::Q4_0 ||
                                  w->type == cuda_detail::GgmlTensorType::Q5_0 ||
                                  w->type == cuda_detail::GgmlTensorType::Q4_K ||
                                  w->type == cuda_detail::GgmlTensorType::Q6_K);
                 };
-                const bool use_fp16_gu = is_dq_quant(wg) && is_dq_quant(wu) &&
+                const bool use_fp16_gu = (op_L > 1) && is_dq_quant(wg) && is_dq_quant(wu) &&
                                          wg->in_dim == wu->in_dim && wg->out_dim == wu->out_dim &&
                                          !(wg->type == cuda_detail::GgmlTensorType::Q8_0 &&
                                            wu->type == cuda_detail::GgmlTensorType::Q8_0 &&
-                                           !should_use_fp16_wmma_for_q8_prefill(cur_L));
+                                           !should_use_fp16_wmma_for_q8_prefill(op_L));
                 if (use_fp16_gu) {
                     const size_t tot_w_elems = 2u * static_cast<size_t>(wg->out_dim) * static_cast<size_t>(wg->in_dim);
-                    const bool emit_f16_down = next_step_uses_fp16_wmma(si + 1, ns.out);
-                    if (tot_w_elems <= prefill_f16_tile_elems(cur_L, wg->in_dim, wg->out_dim * 2)) {
-                        if (!ensure_prefill_f16_act(ng.in0, slot_bufs_.at(ng.in0), cur_L, wg->in_dim)) return false;
+                    const bool emit_f16_down = next_step_uses_fp16_wmma(si + 1, ns.out, op_L);
+                    if (tot_w_elems <= prefill_f16_tile_elems(op_L, wg->in_dim, wg->out_dim * 2)) {
+                        if (!ensure_prefill_f16_act(ng.in0, slot_bufs_.at(ng.in0), op_L, wg->in_dim)) return false;
                         if (!ensure_w_f16_tile_buf(tot_w_elems, 1)) return false;
-                        const size_t gu_elems = static_cast<size_t>(cur_L) * static_cast<size_t>(wg->out_dim * 2);
+                        const size_t gu_elems = static_cast<size_t>(op_L) * static_cast<size_t>(wg->out_dim * 2);
                         if (!ensure_tmp_f16_buf(gu_elems)) return false;
                         launch_dequant_rows_to_f16(wg, d_w_f16_[0], 0, wg->out_dim, stream_);
                         launch_dequant_rows_to_f16(wu, d_w_f16_[0] + static_cast<size_t>(wg->out_dim) * static_cast<size_t>(wg->in_dim),
                                                    0, wu->out_dim, stream_);
                         const float alpha = 1.0f, beta = 0.0f;
                         (void)hipblasGemmEx(hipblas_, HIPBLAS_OP_T, HIPBLAS_OP_N,
-                                            wg->out_dim * 2, cur_L, wg->in_dim,
+                                            wg->out_dim * 2, op_L, wg->in_dim,
                                             &alpha,
                                             d_w_f16_[0], HIP_R_16F, wg->in_dim,
                                             d_act_f16_, HIP_R_16F, wg->in_dim,
@@ -4357,7 +5021,7 @@ private:
                         __half* out_f16 = nullptr;
                         float*  out_rs  = nullptr;
                         if (emit_f16_down) {
-                            if (!ensure_act_f16_buf(static_cast<size_t>(cur_L) * static_cast<size_t>(wg->out_dim), cur_L)) return false;
+                            if (!ensure_act_f16_buf(static_cast<size_t>(op_L) * static_cast<size_t>(wg->out_dim), op_L)) return false;
                             out_f16 = d_act_f16_;
                             out_rs  = d_row_scales_[nxt_rs_idx];
                         }
@@ -4366,32 +5030,32 @@ private:
                         float* out_f32_ptr = emit_f16_down ? nullptr : slot_bufs_.at(ns.out);
                         if (is_geglu) {
                             hipLaunchKernelGGL(rocm_kernels::fused_packed_gate_up_f16_act_to_f16_kernel<true>,
-                                               dim3(cur_L), dim3(256), 0, stream_,
-                                               d_tmp_f16_, bg, bu, in_rs, out_f16, out_rs, out_f32_ptr, cur_L, wg->out_dim);
+                                               dim3(op_L), dim3(256), 0, stream_,
+                                               d_tmp_f16_, bg, bu, in_rs, out_f16, out_rs, out_f32_ptr, op_L, wg->out_dim);
                         } else {
                             hipLaunchKernelGGL(rocm_kernels::fused_packed_gate_up_f16_act_to_f16_kernel<false>,
-                                               dim3(cur_L), dim3(256), 0, stream_,
-                                               d_tmp_f16_, bg, bu, in_rs, out_f16, out_rs, out_f32_ptr, cur_L, wg->out_dim);
+                                               dim3(op_L), dim3(256), 0, stream_,
+                                               d_tmp_f16_, bg, bu, in_rs, out_f16, out_rs, out_f32_ptr, op_L, wg->out_dim);
                         }
+                        set_rows(ns.out, op_L);
                         prefill_q8_slot_.clear();
+                        prefill_q8_has_s_ = false;
                         if (emit_f16_down) {
                             cur_row_scale_idx_      = nxt_rs_idx;
                             prefill_f16_slot_       = ns.out;
-                            prefill_f16_L_          = cur_L;
+                            prefill_f16_L_          = op_L;
                             prefill_f16_has_scales_ = true;
                         } else {
                             prefill_f16_slot_.clear();
                         }
                         continue;
                     }
-                    // Large FFN (e.g. 14B/27B/32B): keep BOTH gate & up in compact FP16 inside d_tmp_f16_
-                    // (ZERO F32 cast_f16_chunk_to_f32 round-trip!), then fuse SwiGLU/GeGLU -> dynamic scaled d_act_f16_!
-                    const size_t n_act = static_cast<size_t>(cur_L) * static_cast<size_t>(wg->out_dim);
+                    const size_t n_act = static_cast<size_t>(op_L) * static_cast<size_t>(wg->out_dim);
                     if (!ensure_tmp_f16_buf(2u * n_act)) return false;
                     __half* d_gate_f16 = d_tmp_f16_;
                     __half* d_up_f16   = d_tmp_f16_ + n_act;
-                    if (!run_prefill_linear_to_f16_direct(wg, ng.in0, slot_bufs_.at(ng.in0), d_gate_f16, cur_L) ||
-                        !run_prefill_linear_to_f16_direct(wu, nu.in0, slot_bufs_.at(nu.in0), d_up_f16, cur_L)) {
+                    if (!run_prefill_linear_to_f16_direct(wg, ng.in0, slot_bufs_.at(ng.in0), d_gate_f16, op_L) ||
+                        !run_prefill_linear_to_f16_direct(wu, nu.in0, slot_bufs_.at(nu.in0), d_up_f16, op_L)) {
                         return false;
                     }
                     const float* bg = (!ng.bias.empty() && find_weight(ng.bias)) ? find_weight(ng.bias)->d_f32 : nullptr;
@@ -4401,25 +5065,27 @@ private:
                     __half* out_f16 = nullptr;
                     float*  out_rs  = nullptr;
                     if (emit_f16_down) {
-                        if (!ensure_act_f16_buf(n_act, cur_L)) return false;
+                        if (!ensure_act_f16_buf(n_act, op_L)) return false;
                         out_f16 = d_act_f16_;
                         out_rs  = d_row_scales_[nxt_rs_idx];
                     }
                     float* out_f32_ptr = emit_f16_down ? nullptr : slot_bufs_.at(ns.out);
                     if (is_geglu) {
                         hipLaunchKernelGGL(rocm_kernels::fused_split_gate_up_f16_act_to_f16_kernel<true>,
-                                           dim3(cur_L), dim3(256), 0, stream_,
-                                           d_gate_f16, d_up_f16, bg, bu, in_rs, out_f16, out_rs, out_f32_ptr, cur_L, wg->out_dim);
+                                           dim3(op_L), dim3(256), 0, stream_,
+                                           d_gate_f16, d_up_f16, bg, bu, in_rs, out_f16, out_rs, out_f32_ptr, op_L, wg->out_dim);
                     } else {
                         hipLaunchKernelGGL(rocm_kernels::fused_split_gate_up_f16_act_to_f16_kernel<false>,
-                                           dim3(cur_L), dim3(256), 0, stream_,
-                                           d_gate_f16, d_up_f16, bg, bu, in_rs, out_f16, out_rs, out_f32_ptr, cur_L, wg->out_dim);
+                                           dim3(op_L), dim3(256), 0, stream_,
+                                           d_gate_f16, d_up_f16, bg, bu, in_rs, out_f16, out_rs, out_f32_ptr, op_L, wg->out_dim);
                     }
+                    set_rows(ns.out, op_L);
                     prefill_q8_slot_.clear();
+                    prefill_q8_has_s_ = false;
                     if (emit_f16_down) {
                         cur_row_scale_idx_      = nxt_rs_idx;
                         prefill_f16_slot_       = ns.out;
-                        prefill_f16_L_          = cur_L;
+                        prefill_f16_L_          = op_L;
                         prefill_f16_has_scales_ = true;
                     } else {
                         prefill_f16_slot_.clear();
@@ -4430,6 +5096,7 @@ private:
 
             if (step.kind == FusedStepKind::FusedRopeCache) {
                 const auto& nr = ops[static_cast<size_t>(step.op_begin)];
+                if (!nr.attr.rope_3d) {
                 const auto& nc = ops[static_cast<size_t>(step.op_begin + 1)];
                 const auto& sr = compiled.op_shapes[static_cast<size_t>(step.op_begin)];
                 const auto& dc = caches_.at(nc.weight);
@@ -4450,33 +5117,36 @@ private:
                                    slot_bufs_.at(nr.in0), layer_ptr, cur_L, cur_nh, cur_hd, cur_n_past, nullptr, rbase, rf_ptr, rope_dim, ring_len, nr.attr.rope_interleaved);
                 slot_cache_map_[nc.out] = {nc.weight, layer};
                 continue;
+                }
             }
 
             for (int oi = step.op_begin; oi < step.op_end; ++oi) {
                 const auto& node = ops[static_cast<size_t>(oi)];
+                const int op_L   = (node.op == OpType::EMBEDDING) ? cur_L : get_rows(node.in0);
                 bool allow_q8_only = false;
                 bool emit_f16_next = false;
-                if ((node.op == OpType::SWIGLU || node.op == OpType::GEGLU) &&
+                if (!slot_rows_ptr && (node.op == OpType::SWIGLU || node.op == OpType::GEGLU) &&
                     oi + 1 < static_cast<int>(ops.size())) {
                     const auto& next = ops[static_cast<size_t>(oi + 1)];
                     if (next.op == OpType::LINEAR && next.in0 == node.out) {
                         const DeviceWeight* nw = find_weight(next.weight);
-                        if (nw && nw->type == cuda_detail::GgmlTensorType::Q8_0 && !should_use_fp16_wmma_for_q8_prefill(cur_L)) {
+                        if (nw && !nw->has_st_quant() && nw->type == cuda_detail::GgmlTensorType::Q8_0 && !should_use_fp16_wmma_for_q8_prefill(op_L)) {
                             allow_q8_only = true;
-                        } else if (nw && cur_L > 1 &&
-                                   (nw->type == cuda_detail::GgmlTensorType::Q4_0 ||
+                        } else if (nw && op_L > 1 &&
+                                   ((nw->has_st_quant() && !st_quant_use_mmq(nw, op_L)) ||
+                                    nw->type == cuda_detail::GgmlTensorType::Q4_0 ||
                                     nw->type == cuda_detail::GgmlTensorType::Q5_0 ||
                                     nw->type == cuda_detail::GgmlTensorType::Q4_K ||
                                     nw->type == cuda_detail::GgmlTensorType::Q6_K ||
                                     nw->type == cuda_detail::GgmlTensorType::F16  ||
-                                    (nw->type == cuda_detail::GgmlTensorType::Q8_0 && should_use_fp16_wmma_for_q8_prefill(cur_L)))) {
+                                    (nw->type == cuda_detail::GgmlTensorType::Q8_0 && should_use_fp16_wmma_for_q8_prefill(op_L)))) {
                             emit_f16_next = true;
                         }
                     }
-                } else if ((node.op == OpType::RMS_NORM || node.op == OpType::GQA_ATTENTION) && cur_L > 1) {
-                    emit_f16_next = next_step_uses_fp16_wmma(si + 1, node.out);
+                } else if (!slot_rows_ptr && (node.op == OpType::RMS_NORM || node.op == OpType::GQA_ATTENTION) && op_L > 1) {
+                    emit_f16_next = next_step_uses_fp16_wmma(si + 1, node.out, op_L);
                 }
-                if (!run_single_op_prefill(node, compiled.op_shapes[static_cast<size_t>(oi)], cur_L, cur_n_past, allow_q8_only, emit_f16_next)) {
+                if (!run_single_op_prefill(node, compiled.op_shapes[static_cast<size_t>(oi)], op_L, cur_n_past, allow_q8_only, emit_f16_next, slot_rows_ptr, batch_B)) {
                     return false;
                 }
             }
@@ -4508,19 +5178,40 @@ private:
         return true;
     }
 
-    bool run_single_op_prefill(const OpNode&      node,
-                               const OpShapeInfo& sh,
-                               int                L,
-                               int                n_past,
-                               bool               allow_q8_only_act = false,
-                               bool               emit_f16_act      = false) {
+    bool run_single_op_prefill(const OpNode&                         node,
+                               const OpShapeInfo&                    sh,
+                               int                                   L,
+                               int                                   n_past,
+                               bool                                  allow_q8_only_act = false,
+                               bool                                  emit_f16_act      = false,
+                               std::unordered_map<std::string, int>* slot_rows_ptr     = nullptr,
+                               int                                   batch_B           = 1) {
+        auto get_r = [&](const std::string& slot) -> int {
+            if (!slot_rows_ptr || slot.empty()) return L;
+            auto it = slot_rows_ptr->find(slot);
+            return (it != slot_rows_ptr->end() && it->second > 0) ? it->second : L;
+        };
+        auto set_r = [&](const std::string& slot, int r) {
+            if (slot_rows_ptr && !slot.empty() && r > 0) (*slot_rows_ptr)[slot] = r;
+        };
+        auto invalidate_act = [&](const std::string& slot) {
+            if (prefill_q8_slot_ == slot) { prefill_q8_slot_.clear(); prefill_q8_has_s_ = false; }
+            if (prefill_f16_slot_ == slot) prefill_f16_slot_.clear();
+        };
         switch (node.op) {
             case OpType::EMBEDDING: {
                 const DeviceWeight* w = find_weight(node.weight);
                 if (!w) return false;
                 const int D = w->in_dim;
                 dim3 grid((D + 255) / 256, L);
-                if (w->type == cuda_detail::GgmlTensorType::Q8_0) {
+                if (w->has_st_quant()) {
+                    hipLaunchKernelGGL(rocm_kernels::embedding_st_quant_kernel, grid, dim3(256), 0, stream_,
+                                       static_cast<int>(w->st_q.format), w->d_raw,
+                                       reinterpret_cast<const __half2*>(w->d_scales), w->d_scales,
+                                       d_prefill_toks_, slot_bufs_.at(node.out), L, D,
+                                       w->st_q.group_size, w->st_q.scale_rows, w->st_q.scale_cols,
+                                       w->st_q.blk_r, w->st_q.blk_c);
+                } else if (w->type == cuda_detail::GgmlTensorType::Q8_0) {
                     hipLaunchKernelGGL(rocm_kernels::embedding_q8_0_soa_kernel, grid, dim3(256), 0, stream_,
                                        w->d_qs, w->d_scales, d_prefill_toks_, slot_bufs_.at(node.out), L, D);
                 } else if (w->type == cuda_detail::GgmlTensorType::Q4_0) {
@@ -4542,32 +5233,30 @@ private:
                     hipLaunchKernelGGL(rocm_kernels::embedding_f32_kernel, grid, dim3(256), 0, stream_,
                                        w->d_f32, d_prefill_toks_, slot_bufs_.at(node.out), L, D);
                 }
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                invalidate_act(node.out);
+                set_r(node.out, L);
                 return true;
             }
             case OpType::RMS_NORM: {
                 const float eps = (sh.eps > 0.0f) ? sh.eps : cfg_.get_float("rms_eps", 1e-6f);
-                if (node.weight.empty()) {
+                const DeviceWeight* w = node.weight.empty() ? nullptr : find_weight(node.weight);
+                if (!w) {
                     const int slot_dim = sh.in0_dim;
                     const int D = (sh.head_dim > 0) ? sh.head_dim : slot_dim;
                     const int total_rows = L * ((D > 0 && slot_dim > D && (slot_dim % D) == 0) ? (slot_dim / D) : 1);
                     hipLaunchKernelGGL(rocm_kernels::rmsnorm_f32_kernel, dim3(total_rows), dim3(256), 0, stream_,
                                        slot_bufs_.at(node.in0), nullptr, slot_bufs_.at(node.out), total_rows, D, eps, false);
-                    if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                    if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                    invalidate_act(node.out);
+                    set_r(node.out, L);
                     return true;
                 }
-                const DeviceWeight* w = find_weight(node.weight);
-                if (!w) return false;
                 const int D = w->in_dim;
                 const int slot_dim = (sh.in0_dim > 0) ? sh.in0_dim : D;
                 if (D > 0 && slot_dim > D && (slot_dim % D) == 0) {
                     const int total_rows = L * (slot_dim / D);
                     hipLaunchKernelGGL(rocm_kernels::rmsnorm_f32_kernel, dim3(total_rows), dim3(256), 0, stream_,
                                        slot_bufs_.at(node.in0), w->d_f32, slot_bufs_.at(node.out), total_rows, D, eps, node.attr.add_one_weight);
-                    if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                    if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                    invalidate_act(node.out);
                 } else if (emit_f16_act && L > 1) {
                     if (!ensure_act_f16_buf(static_cast<size_t>(L) * static_cast<size_t>(D), L)) return false;
                     cur_row_scale_idx_ = 0;
@@ -4577,33 +5266,35 @@ private:
                     prefill_f16_slot_       = node.out;
                     prefill_f16_L_          = L;
                     prefill_f16_has_scales_ = true;
-                    if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
+                    if (prefill_q8_slot_ == node.out) { prefill_q8_slot_.clear(); prefill_q8_has_s_ = false; }
                 } else if (!node.attr.add_one_weight && (D & 31) == 0) {
                     hipLaunchKernelGGL(rocm_kernels::fused_residual_rmsnorm_quant_q8_1_kernel, dim3(L), dim3(256), 0, stream_,
                                        slot_bufs_.at(node.in0), nullptr, w->d_f32,
                                        slot_bufs_.at(node.out), d_act_qs_, d_act_d_, L, D, eps, nullptr, false);
-                    prefill_q8_slot_ = node.out;
-                    prefill_q8_L_    = L;
+                    prefill_q8_slot_  = node.out;
+                    prefill_q8_L_     = L;
+                    prefill_q8_has_s_ = false;
                     if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
                 } else {
                     hipLaunchKernelGGL(rocm_kernels::rmsnorm_f32_kernel, dim3(L), dim3(256), 0, stream_,
                                        slot_bufs_.at(node.in0), w->d_f32, slot_bufs_.at(node.out), L, D, eps, node.attr.add_one_weight);
-                    if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                    if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                    invalidate_act(node.out);
                 }
+                set_r(node.out, L);
                 return true;
             }
             case OpType::LAYER_NORM: {
-                const DeviceWeight* w = find_weight(node.weight);
-                if (!w) return false;
+                const DeviceWeight* w = node.weight.empty() ? nullptr : find_weight(node.weight);
+                const float* w_ptr = (w && w->d_f32) ? w->d_f32 : nullptr;
                 const float* b_ptr = (!node.bias.empty() && find_weight(node.bias)) ? find_weight(node.bias)->d_f32 : nullptr;
-                const int D = w->in_dim;
+                const int D = w ? w->in_dim : sh.in0_dim;
+                if (D <= 0) return false;
                 const int slot_dim = (sh.in0_dim > 0) ? sh.in0_dim : D;
                 const int total_rows = (D > 0 && slot_dim > D && (slot_dim % D) == 0) ? (L * (slot_dim / D)) : L;
                 hipLaunchKernelGGL(rocm_kernels::layernorm_f32_kernel, dim3(total_rows), dim3(256), 0, stream_,
-                                   slot_bufs_.at(node.in0), w->d_f32, b_ptr, slot_bufs_.at(node.out), total_rows, D, sh.eps);
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                                   slot_bufs_.at(node.in0), w_ptr, b_ptr, slot_bufs_.at(node.out), total_rows, D, sh.eps);
+                invalidate_act(node.out);
+                set_r(node.out, L);
                 return true;
             }
             case OpType::LINEAR: {
@@ -4613,16 +5304,31 @@ private:
                 float* x_ptr = slot_bufs_.at(node.in0);
                 float* y_ptr = slot_bufs_.at(node.out);
 
+                if (w->has_st_quant()) {
+                    const auto sw = rocm_st_quant::RocmStQuantWeight::from_desc(w->st_q, w->d_raw, w->d_scales);
+                    if (L == 1) {
+                        if (st_quant::st_quant_is_affine(w->st_q.format)) {
+                            ensure_prefill_q8_act(node.in0, x_ptr, 1, w->in_dim, /*need_s=*/true);
+                        }
+                        rocm_st_quant::launch_st_quant_gemv(
+                            sw, b_ptr, nullptr, d_act_qs_, d_act_d_, d_act_s_, x_ptr,
+                            y_ptr, st_quant_hw_info(), d_gemv_splitk_buf_, d_gemv_splitk_elems_, stream_);
+                    } else if (st_quant_use_mmq(w, L)) {
+                        ensure_prefill_q8_act(node.in0, x_ptr, L, w->in_dim, /*need_s=*/true);
+                        rocm_st_quant::launch_st_quant_mmq_prefill<float>(
+                            sw, b_ptr, nullptr, d_act_qs_, d_act_d_, d_act_s_,
+                            y_ptr, L, st_quant_hw_info(), stream_);
+                    } else {
+                        if (!run_prefill_linear_fp16_wmma(w, b_ptr, node.in0, x_ptr, y_ptr, L, 0.0f)) return false;
+                    }
+                    invalidate_act(node.out);
+                    set_r(node.out, L);
+                    return true;
+                }
+
                 if (w->type == cuda_detail::GgmlTensorType::Q8_0 && (w->in_dim & 31) == 0) {
                     if (L == 1) {
-                        if (prefill_q8_slot_ != node.in0 || prefill_q8_L_ != 1) {
-                            const int total_blocks = w->in_dim >> 5;
-                            hipLaunchKernelGGL(rocm_kernels::quantize_f32_to_q8_1_kernel,
-                                               dim3((total_blocks + 3) / 4), dim3(128), 0, stream_,
-                                               x_ptr, d_act_qs_, d_act_d_, total_blocks, nullptr);
-                            prefill_q8_slot_ = node.in0;
-                            prefill_q8_L_    = 1;
-                        }
+                        ensure_prefill_q8_act(node.in0, x_ptr, 1, w->in_dim, /*need_s=*/false);
                         if (w->out_dim >= cu_count_ * 16) {
                             const int grid4 = (w->out_dim + 15) / 16;
                             hipLaunchKernelGGL(rocm_kernels::gemv_q8_0_q8_1_blk32_4row_kernel,
@@ -4638,14 +5344,7 @@ private:
                     } else if (should_use_fp16_wmma_for_q8_prefill(L)) {
                         if (!run_prefill_linear_fp16_wmma(w, b_ptr, node.in0, x_ptr, y_ptr, L, 0.0f)) return false;
                     } else {
-                        if (prefill_q8_slot_ != node.in0 || prefill_q8_L_ != L) {
-                            const int total_blocks = L * (w->in_dim >> 5);
-                            hipLaunchKernelGGL(rocm_kernels::quantize_f32_to_q8_1_kernel,
-                                               dim3((total_blocks + 3) / 4), dim3(128), 0, stream_,
-                                               x_ptr, d_act_qs_, d_act_d_, total_blocks, nullptr);
-                            prefill_q8_slot_ = node.in0;
-                            prefill_q8_L_    = L;
-                        }
+                        ensure_prefill_q8_act(node.in0, x_ptr, L, w->in_dim, /*need_s=*/false);
                         if (use_wmma_i8_) {
                             if (w->out_dim >= 1024 && L >= 64) {
                                 dim3 grid((w->out_dim + 127) / 128, (L + 63) / 64);
@@ -4670,8 +5369,8 @@ private:
                                                w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, L, w->out_dim, w->in_dim);
                         }
                     }
-                    if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                    if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                    invalidate_act(node.out);
+                    set_r(node.out, L);
                     return true;
                 }
 
@@ -4681,10 +5380,7 @@ private:
                     w->type == cuda_detail::GgmlTensorType::Q4_K ||
                     w->type == cuda_detail::GgmlTensorType::Q6_K) {
                     if (L == 1) {
-                        const int total_blocks = w->in_dim >> 5;
-                        hipLaunchKernelGGL(rocm_kernels::quantize_f32_to_q8_1_kernel,
-                                           dim3((total_blocks + 3) / 4), dim3(128), 0, stream_,
-                                           x_ptr, d_act_qs_, d_act_d_, total_blocks, d_act_s_);
+                        ensure_prefill_q8_act(node.in0, x_ptr, 1, w->in_dim, /*need_s=*/true);
                         const int warps   = gemv_warps_per_block(w->out_dim);
                         const int grid_mv = (w->out_dim + warps - 1) / warps;
                         if (w->type == cuda_detail::GgmlTensorType::Q4_0) {
@@ -4707,13 +5403,13 @@ private:
                             hipLaunchKernelGGL(rocm_kernels::gemv_q6_k_q8_1_kernel, dim3(grid_mv), dim3(warps * 32), 0, stream_,
                                                w->d_raw, b_ptr, nullptr, d_act_qs_, d_act_d_, y_ptr, w->out_dim, w->in_dim);
                         }
-                        if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                        if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                        invalidate_act(node.out);
+                        set_r(node.out, L);
                         return true;
                     }
                     if (!run_prefill_linear_fp16_wmma(w, b_ptr, node.in0, x_ptr, y_ptr, L, 0.0f)) return false;
-                    if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                    if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                    invalidate_act(node.out);
+                    set_r(node.out, L);
                     return true;
                 }
 
@@ -4727,8 +5423,8 @@ private:
                     } else {
                         if (!run_prefill_linear_fp16_wmma(w, b_ptr, node.in0, x_ptr, y_ptr, L, 0.0f)) return false;
                     }
-                    if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                    if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                    invalidate_act(node.out);
+                    set_r(node.out, L);
                     return true;
                 }
 
@@ -4765,19 +5461,23 @@ private:
                                            y_ptr, b_ptr, L, w->out_dim);
                     }
                 }
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                invalidate_act(node.out);
+                set_r(node.out, L);
                 return true;
             }
             case OpType::ROPE_NEOX: {
-                const float* rf_ptr = (!node.weight.empty() && find_weight(node.weight)) ? find_weight(node.weight)->d_f32 : nullptr;
-                const int rope_dim = static_cast<int>(std::lround(static_cast<float>(sh.head_dim) * node.attr.rope_rotary));
-                const int total = L * sh.n_head * (sh.head_dim >> 1);
-                hipLaunchKernelGGL(rocm_kernels::rope_neox_kernel, dim3((total + 255) / 256), dim3(256), 0, stream_,
-                                   slot_bufs_.at(node.in0), slot_bufs_.at(node.out),
-                                   L, sh.n_head, sh.head_dim, n_past, nullptr, sh.rope_base, rf_ptr, rope_dim, node.attr.rope_interleaved);
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                if (node.attr.rope_3d) {
+                    if (!launch_rope_3d(node, sh, slot_bufs_.at(node.in0), slot_bufs_.at(node.out), L, batch_B)) return false;
+                } else {
+                    const float* rf_ptr = (!node.weight.empty() && find_weight(node.weight)) ? find_weight(node.weight)->d_f32 : nullptr;
+                    const int rope_dim = static_cast<int>(std::lround(static_cast<float>(sh.head_dim) * node.attr.rope_rotary));
+                    const int total = L * sh.n_head * (sh.head_dim >> 1);
+                    hipLaunchKernelGGL(rocm_kernels::rope_neox_kernel, dim3((total + 255) / 256), dim3(256), 0, stream_,
+                                       slot_bufs_.at(node.in0), slot_bufs_.at(node.out),
+                                       L, sh.n_head, sh.head_dim, n_past, nullptr, sh.rope_base, rf_ptr, rope_dim, node.attr.rope_interleaved);
+                }
+                invalidate_act(node.out);
+                set_r(node.out, L);
                 return true;
             }
             case OpType::CACHE_APPEND: {
@@ -4827,8 +5527,8 @@ private:
                     prof_cnt_["pf_gqa_attn"] += 1;
                     (void)hipEventDestroy(ps); (void)hipEventDestroy(pe);
                 }
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                invalidate_act(node.out);
+                set_r(node.out, L);
                 return true;
             }
             case OpType::SWIGLU: {
@@ -4838,8 +5538,9 @@ private:
                     hipLaunchKernelGGL(rocm_kernels::fused_swiglu_quant_q8_1_kernel,
                                        dim3((total_blocks + 3) / 4), dim3(128), 0, stream_,
                                        slot_bufs_.at(node.in0), slot_bufs_.at(node.in1), d_act_qs_, d_act_d_, total_blocks);
-                    prefill_q8_slot_ = node.out;
-                    prefill_q8_L_    = L;
+                    prefill_q8_slot_  = node.out;
+                    prefill_q8_L_     = L;
+                    prefill_q8_has_s_ = false;
                     if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
                 } else if (emit_f16_act && L > 1) {
                     const size_t n = static_cast<size_t>(L) * static_cast<size_t>(d);
@@ -4852,14 +5553,14 @@ private:
                     prefill_f16_slot_       = node.out;
                     prefill_f16_L_          = L;
                     prefill_f16_has_scales_ = true;
-                    if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
+                    if (prefill_q8_slot_ == node.out) { prefill_q8_slot_.clear(); prefill_q8_has_s_ = false; }
                 } else {
                     const int n = L * d;
                     hipLaunchKernelGGL(rocm_kernels::swiglu_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
                                        slot_bufs_.at(node.in0), slot_bufs_.at(node.in1), slot_bufs_.at(node.out), n);
-                    if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                    if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                    invalidate_act(node.out);
                 }
+                set_r(node.out, L);
                 return true;
             }
             case OpType::GEGLU: {
@@ -4869,8 +5570,9 @@ private:
                     hipLaunchKernelGGL(rocm_kernels::fused_geglu_quant_q8_1_kernel,
                                        dim3((total_blocks + 3) / 4), dim3(128), 0, stream_,
                                        slot_bufs_.at(node.in0), slot_bufs_.at(node.in1), d_act_qs_, d_act_d_, total_blocks);
-                    prefill_q8_slot_ = node.out;
-                    prefill_q8_L_    = L;
+                    prefill_q8_slot_  = node.out;
+                    prefill_q8_L_     = L;
+                    prefill_q8_has_s_ = false;
                     if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
                 } else if (emit_f16_act && L > 1) {
                     const size_t n = static_cast<size_t>(L) * static_cast<size_t>(d);
@@ -4883,34 +5585,44 @@ private:
                     prefill_f16_slot_       = node.out;
                     prefill_f16_L_          = L;
                     prefill_f16_has_scales_ = true;
-                    if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
+                    if (prefill_q8_slot_ == node.out) { prefill_q8_slot_.clear(); prefill_q8_has_s_ = false; }
                 } else {
                     const int n = L * d;
                     hipLaunchKernelGGL(rocm_kernels::geglu_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
                                        slot_bufs_.at(node.in0), slot_bufs_.at(node.in1), slot_bufs_.at(node.out), n);
-                    if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                    if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                    invalidate_act(node.out);
                 }
+                set_r(node.out, L);
                 return true;
             }
             case OpType::RESIDUAL_ADD: {
-                const int d = (sh.out_dim > 0) ? sh.out_dim : cfg_.get_int("n_embd", 0);
-                const int n = L * d;
+                const int d     = (sh.out_dim > 0) ? sh.out_dim : cfg_.get_int("n_embd", 0);
+                const int r0    = get_r(node.in0);
+                const int r1    = get_r(node.in1);
+                const int out_r = std::max(r0, r1);
                 float* p_out = slot_bufs_.at(node.out);
                 float* p_in0 = slot_bufs_.at(node.in0);
                 float* p_in1 = slot_bufs_.at(node.in1);
-                if (p_out == p_in0) {
-                    hipLaunchKernelGGL(rocm_kernels::residual_add_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
-                                       p_in0, p_in1, n);
-                } else if (p_out == p_in1) {
-                    hipLaunchKernelGGL(rocm_kernels::residual_add_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
-                                       p_in1, p_in0, n);
+                if (r0 != r1) {
+                    const size_t n = static_cast<size_t>(out_r) * static_cast<size_t>(d);
+                    hipLaunchKernelGGL(rocm_kernels::ew_binary_broadcast_f32_kernel,
+                                       dim3((n + 255u) / 256u), dim3(256), 0, stream_,
+                                       p_in0, r0, p_in1, r1, p_out, out_r, d, batch_B, 0);
                 } else {
-                    hipLaunchKernelGGL(rocm_kernels::ew_add_f32_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
-                                       p_in0, p_in1, p_out, n);
+                    const int n = out_r * d;
+                    if (p_out == p_in0) {
+                        hipLaunchKernelGGL(rocm_kernels::residual_add_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
+                                           p_in0, p_in1, n);
+                    } else if (p_out == p_in1) {
+                        hipLaunchKernelGGL(rocm_kernels::residual_add_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
+                                           p_in1, p_in0, n);
+                    } else {
+                        hipLaunchKernelGGL(rocm_kernels::ew_add_f32_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
+                                           p_in0, p_in1, p_out, n);
+                    }
                 }
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                invalidate_act(node.out);
+                set_r(node.out, out_r);
                 return true;
             }
             case OpType::SLICE_QKV: {
@@ -4920,25 +5632,107 @@ private:
                 const int total = L * d;
                 hipLaunchKernelGGL(rocm_kernels::slice_qkv_f32_kernel, dim3((total + 255) / 256), dim3(256), 0, stream_,
                                    slot_bufs_.at(node.in0), slot_bufs_.at(node.out), slot_bufs_.at(k_slot), slot_bufs_.at(v_slot), L, d);
-                if (prefill_q8_slot_ == node.out || prefill_q8_slot_ == k_slot || prefill_q8_slot_ == v_slot) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out || prefill_f16_slot_ == k_slot || prefill_f16_slot_ == v_slot) prefill_f16_slot_.clear();
+                invalidate_act(node.out);
+                invalidate_act(k_slot);
+                invalidate_act(v_slot);
+                set_r(node.out, L);
+                set_r(k_slot, L);
+                set_r(v_slot, L);
                 return true;
             }
             case OpType::BIDIR_ATTENTION: {
-                const int nh = std::max(1, sh.n_head);
-                if (L > 1 && sh.head_dim > 0 && sh.head_dim <= 256) {
-                    const size_t smem_bytes = static_cast<size_t>(2 * 16 * sh.head_dim) * sizeof(float);
-                    hipLaunchKernelGGL(rocm_kernels::bidir_attention_f32_tiled_kernel,
-                                       dim3((L + 7) / 8, nh), dim3(256), smem_bytes, stream_,
-                                       slot_bufs_.at(node.in0), slot_bufs_.at(node.in1), slot_bufs_.at(node.in2),
-                                       slot_bufs_.at(node.out), L, nh, sh.head_dim, sh.scale);
-                } else {
-                    hipLaunchKernelGGL(rocm_kernels::bidir_attention_f32_kernel, dim3(L, nh), dim3(32), 0, stream_,
-                                       slot_bufs_.at(node.in0), slot_bufs_.at(node.in1), slot_bufs_.at(node.in2),
-                                       slot_bufs_.at(node.out), L, nh, sh.head_dim, sh.scale);
+                const int nh     = std::max(1, sh.n_head);
+                const int cur_hd = std::max(1, sh.head_dim);
+                const int B      = (batch_B > 1 && (L % batch_B) == 0) ? batch_B : 1;
+                const int L_per  = std::max(1, L / B);
+                if (L_per >= 16 && (cur_hd & 7) == 0) {
+                    const int L_pad  = pad_up(L_per, 8);
+                    const int bq_max = std::min(L_per, 256);
+                    const int b_nh   = B * nh;
+                    const size_t kv_elems = static_cast<size_t>(b_nh) * static_cast<size_t>(L_pad) * static_cast<size_t>(cur_hd);
+                    const size_t q_elems  = static_cast<size_t>(b_nh) * static_cast<size_t>(bq_max) * static_cast<size_t>(cur_hd);
+                    const size_t p_elems  = static_cast<size_t>(b_nh) * static_cast<size_t>(bq_max) * static_cast<size_t>(L_pad);
+                    const size_t need_f16 = 2u * kv_elems + q_elems + p_elems;
+                    const size_t o_elems  = q_elems;
+                    const size_t need_f32 = p_elems + o_elems;
+                    if (!ensure_tmp_f16_buf(need_f16) || !ensure_tmp_f32_buf(need_f32)) return false;
+
+                    __half* d_k_f16 = d_tmp_f16_;
+                    __half* d_v_f16 = d_k_f16 + kv_elems;
+                    __half* d_q_f16 = d_v_f16 + kv_elems;
+                    __half* d_p_f16 = d_q_f16 + q_elems;
+                    float*  d_s_f32 = d_tmp_f32_;
+                    float*  d_o_grp = d_s_f32 + p_elems;
+
+                    const size_t kv_h2 = static_cast<size_t>(b_nh) * static_cast<size_t>(L_pad) * static_cast<size_t>(cur_hd >> 1);
+                    hipLaunchKernelGGL(rocm_kernels::pack_batched_heads_f32_to_f16_kernel,
+                                       dim3((kv_h2 + 255u) / 256u), dim3(256), 0, stream_,
+                                       slot_bufs_.at(node.in1), d_k_f16, B, L_per, L_pad, nh, cur_hd);
+                    hipLaunchKernelGGL(rocm_kernels::pack_batched_heads_f32_to_f16_kernel,
+                                       dim3((kv_h2 + 255u) / 256u), dim3(256), 0, stream_,
+                                       slot_bufs_.at(node.in2), d_v_f16, B, L_per, L_pad, nh, cur_hd);
+
+                    const float* q_all  = slot_bufs_.at(node.in0);
+                    float*       o_all  = slot_bufs_.at(node.out);
+                    const float  zero_f = 0.0f, one_f = 1.0f;
+                    for (int q_base = 0; q_base < L_per; q_base += bq_max) {
+                        const int bq = std::min(bq_max, L_per - q_base);
+                        const size_t q_h2 = static_cast<size_t>(b_nh) * static_cast<size_t>(bq) * static_cast<size_t>(cur_hd >> 1);
+                        hipLaunchKernelGGL(rocm_kernels::pack_batched_gqa_q_slice_f32_to_f16_kernel,
+                                           dim3((q_h2 + 255u) / 256u), dim3(256), 0, stream_,
+                                           q_all, d_q_f16, B, L_per, q_base, bq, nh, nh, cur_hd);
+                        (void)hipblasGemmStridedBatchedEx(
+                            hipblas_, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                            L_pad, bq, cur_hd,
+                            &sh.scale,
+                            d_k_f16, HIP_R_16F, cur_hd, static_cast<long long>(L_pad) * cur_hd,
+                            d_q_f16, HIP_R_16F, cur_hd, static_cast<long long>(bq) * cur_hd,
+                            &zero_f,
+                            d_s_f32, HIP_R_32F, L_pad, static_cast<long long>(bq) * L_pad,
+                            b_nh, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+
+                        const int total_rows = b_nh * bq;
+                        hipLaunchKernelGGL(rocm_kernels::attn_bidir_softmax_f32_to_f16_kernel,
+                                           dim3((total_rows + 3) / 4), dim3(128), 0, stream_,
+                                           d_s_f32, d_p_f16, total_rows, L_per, L_pad);
+
+                        (void)hipblasGemmStridedBatchedEx(
+                            hipblas_, HIPBLAS_OP_N, HIPBLAS_OP_N,
+                            cur_hd, bq, L_pad,
+                            &one_f,
+                            d_v_f16, HIP_R_16F, cur_hd, static_cast<long long>(L_pad) * cur_hd,
+                            d_p_f16, HIP_R_16F, L_pad, static_cast<long long>(bq) * L_pad,
+                            &zero_f,
+                            d_o_grp, HIP_R_32F, cur_hd, static_cast<long long>(bq) * cur_hd,
+                            b_nh, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+
+                        const size_t tot_o = static_cast<size_t>(b_nh) * static_cast<size_t>(bq) * static_cast<size_t>(cur_hd);
+                        hipLaunchKernelGGL(rocm_kernels::unpack_batched_gqa_o_slice_kernel,
+                                           dim3((tot_o + 255u) / 256u), dim3(256), 0, stream_,
+                                           d_o_grp, o_all, B, L_per, q_base, bq, nh, nh, cur_hd);
+                    }
+                    invalidate_act(node.out);
+                    set_r(node.out, L);
+                    return true;
                 }
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                const size_t b_stride = static_cast<size_t>(L_per) * static_cast<size_t>(nh * cur_hd);
+                for (int b = 0; b < B; ++b) {
+                    const float* qb = slot_bufs_.at(node.in0) + static_cast<size_t>(b) * b_stride;
+                    const float* kb = slot_bufs_.at(node.in1) + static_cast<size_t>(b) * b_stride;
+                    const float* vb = slot_bufs_.at(node.in2) + static_cast<size_t>(b) * b_stride;
+                    float*       ob = slot_bufs_.at(node.out) + static_cast<size_t>(b) * b_stride;
+                    if (L_per > 1 && cur_hd > 0 && cur_hd <= 256) {
+                        const size_t smem_bytes = static_cast<size_t>(2 * 16 * cur_hd) * sizeof(float);
+                        hipLaunchKernelGGL(rocm_kernels::bidir_attention_f32_tiled_kernel,
+                                           dim3((L_per + 7) / 8, nh), dim3(256), smem_bytes, stream_,
+                                           qb, kb, vb, ob, L_per, nh, cur_hd, sh.scale);
+                    } else {
+                        hipLaunchKernelGGL(rocm_kernels::bidir_attention_f32_kernel, dim3(L_per, nh), dim3(32), 0, stream_,
+                                           qb, kb, vb, ob, L_per, nh, cur_hd, sh.scale);
+                    }
+                }
+                invalidate_act(node.out);
+                set_r(node.out, L);
                 return true;
             }
             case OpType::SPATIAL_MERGE: {
@@ -4947,8 +5741,8 @@ private:
                 const int total = n_out * 4 * d;
                 hipLaunchKernelGGL(rocm_kernels::spatial_merge_2x2_f32_kernel, dim3((total + 255) / 256), dim3(256), 0, stream_,
                                    slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n_out, d);
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                invalidate_act(node.out);
+                set_r(node.out, n_out);
                 return true;
             }
             case OpType::LOGIT_SOFTCAP: {
@@ -4956,24 +5750,89 @@ private:
                 const float cap = (sh.softcap > 0.0f) ? sh.softcap : 30.0f;
                 hipLaunchKernelGGL(rocm_kernels::logit_softcap_f32_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
                                    slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n, cap);
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                invalidate_act(node.out);
+                set_r(node.out, L);
                 return true;
             }
-            case OpType::EW_MUL: {
-                const int n = L * sh.out_dim;
-                hipLaunchKernelGGL(rocm_kernels::ew_mul_f32_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
-                                   slot_bufs_.at(node.in0), slot_bufs_.at(node.in1), slot_bufs_.at(node.out), n);
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
-                return true;
-            }
+            case OpType::EW_MUL:
             case OpType::EW_ADD: {
+                const int mode     = (node.op == OpType::EW_ADD) ? 0 : 2;
+                const float* a_ptr = slot_bufs_.at(node.in0);
+                const int a_rows   = get_r(node.in0);
+                const float* b_ptr = nullptr;
+                int b_rows         = a_rows;
+                if (!node.in1.empty()) {
+                    b_ptr  = slot_bufs_.at(node.in1);
+                    b_rows = get_r(node.in1);
+                } else if (!node.weight.empty()) {
+                    const DeviceWeight* bw = find_weight(node.weight);
+                    if (!bw || !bw->d_f32) return false;
+                    b_ptr  = bw->d_f32;
+                    b_rows = 1;
+                } else {
+                    return false;
+                }
+                const int cols     = sh.out_dim;
+                const int out_rows = std::max(a_rows, b_rows);
+                const size_t n     = static_cast<size_t>(out_rows) * static_cast<size_t>(cols);
+                if (a_rows == b_rows) {
+                    if (mode == 0) {
+                        hipLaunchKernelGGL(rocm_kernels::ew_add_f32_kernel, dim3((n + 255u) / 256u), dim3(256), 0, stream_,
+                                           a_ptr, b_ptr, slot_bufs_.at(node.out), static_cast<int>(n));
+                    } else {
+                        hipLaunchKernelGGL(rocm_kernels::ew_mul_f32_kernel, dim3((n + 255u) / 256u), dim3(256), 0, stream_,
+                                           a_ptr, b_ptr, slot_bufs_.at(node.out), static_cast<int>(n));
+                    }
+                } else {
+                    hipLaunchKernelGGL(rocm_kernels::ew_binary_broadcast_f32_kernel, dim3((n + 255u) / 256u), dim3(256), 0, stream_,
+                                       a_ptr, a_rows, b_ptr, b_rows, slot_bufs_.at(node.out),
+                                       out_rows, cols, batch_B, mode);
+                }
+                invalidate_act(node.out);
+                set_r(node.out, out_rows);
+                return true;
+            }
+            case OpType::ADD_SCALAR: {
                 const int n = L * sh.out_dim;
-                hipLaunchKernelGGL(rocm_kernels::ew_add_f32_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
-                                   slot_bufs_.at(node.in0), slot_bufs_.at(node.in1), slot_bufs_.at(node.out), n);
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                hipLaunchKernelGGL(rocm_kernels::add_scalar_f32_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
+                                   slot_bufs_.at(node.in0), node.attr.scalar, slot_bufs_.at(node.out), n);
+                invalidate_act(node.out);
+                set_r(node.out, L);
+                return true;
+            }
+            case OpType::CONCAT: {
+                const bool axis0 = (node.attr.axis == 0 || node.attr.axis == -2);
+                const int d0 = (sh.in0_dim > 0) ? sh.in0_dim : slot_dims_cache_.at(node.in0);
+                const int d1 = !node.in1.empty() ? ((sh.in1_dim > 0) ? sh.in1_dim : slot_dims_cache_.at(node.in1)) : 0;
+                const int d2 = !node.in2.empty() ? slot_dims_cache_.at(node.in2) : 0;
+                if (axis0) {
+                    const int r0 = get_r(node.in0);
+                    const int r1 = !node.in1.empty() ? get_r(node.in1) : 0;
+                    const int r2 = !node.in2.empty() ? get_r(node.in2) : 0;
+                    float* dst = slot_bufs_.at(node.out);
+                    size_t off = 0;
+                    auto copy_in = [&](const std::string& s, int r) -> bool {
+                        if (s.empty() || r <= 0) return true;
+                        const size_t cnt = static_cast<size_t>(r) * static_cast<size_t>(d0);
+                        LLMOO_HIP_CHECK(hipMemcpyAsync(dst + off, slot_bufs_.at(s), cnt * sizeof(float),
+                                                       hipMemcpyDeviceToDevice, stream_));
+                        off += cnt;
+                        return true;
+                    };
+                    if (!copy_in(node.in0, r0) || !copy_in(node.in1, r1) || !copy_in(node.in2, r2)) return false;
+                    invalidate_act(node.out);
+                    set_r(node.out, r0 + r1 + r2);
+                    return true;
+                }
+                const int rows = get_r(node.in0);
+                const float* p0 = slot_bufs_.at(node.in0);
+                const float* p1 = !node.in1.empty() ? slot_bufs_.at(node.in1) : nullptr;
+                const float* p2 = !node.in2.empty() ? slot_bufs_.at(node.in2) : nullptr;
+                const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(d0 + d1 + d2);
+                hipLaunchKernelGGL(rocm_kernels::concat_last_dim_f32_kernel, dim3((total + 255u) / 256u), dim3(256), 0, stream_,
+                                   p0, d0, p1, d1, p2, d2, slot_bufs_.at(node.out), rows);
+                invalidate_act(node.out);
+                set_r(node.out, rows);
                 return true;
             }
             case OpType::SCALE: {
@@ -4981,16 +5840,16 @@ private:
                 const float* ws = (!node.weight.empty() && find_weight(node.weight)) ? find_weight(node.weight)->d_f32 : nullptr;
                 hipLaunchKernelGGL(rocm_kernels::scale_f32_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
                                    slot_bufs_.at(node.in0), ws, sh.scale, slot_bufs_.at(node.out), n);
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                invalidate_act(node.out);
+                set_r(node.out, L);
                 return true;
             }
             case OpType::SLICE: {
                 const int n = L * sh.out_dim;
                 hipLaunchKernelGGL(rocm_kernels::slice_feat_f32_kernel, dim3((n + 255) / 256), dim3(256), 0, stream_,
                                    slot_bufs_.at(node.in0), slot_bufs_.at(node.out), L, sh.in0_dim, node.attr.slice_offset, sh.out_dim);
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                invalidate_act(node.out);
+                set_r(node.out, L);
                 return true;
             }
             case OpType::CONV1D: {
@@ -5004,42 +5863,126 @@ private:
                 hipLaunchKernelGGL(rocm_kernels::conv1d_f32_kernel, dim3((sh.out_dim + 255) / 256, l_out), dim3(256), 0, stream_,
                                    slot_bufs_.at(node.in0), w.d_f32, b, slot_bufs_.at(node.out),
                                    L, sh.in0_dim, K, sh.out_dim, st, pad, dil, std::max(1, node.attr.groups), l_out);
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                invalidate_act(node.out);
+                set_r(node.out, l_out);
                 return true;
             }
             case OpType::CROSS_ATTENTION: {
-                const int nh  = std::max(1, sh.n_head);
-                const int hd  = std::max(1, sh.head_dim);
-                const int nkv = (sh.n_head_kv > 0) ? sh.n_head_kv : std::max(1, sh.in1_dim / hd);
-                hipLaunchKernelGGL(rocm_kernels::cross_attention_f32_kernel, dim3(L, nh), dim3(32), 0, stream_,
-                                   slot_bufs_.at(node.in0), slot_bufs_.at(node.in1), slot_bufs_.at(node.in2),
-                                   slot_bufs_.at(node.out), L, L, nh, nkv, hd, sh.scale);
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                const int nh      = std::max(1, sh.n_head);
+                const int hd      = std::max(1, sh.head_dim);
+                const int nkv     = (sh.n_head_kv > 0) ? sh.n_head_kv : std::max(1, sh.in1_dim / hd);
+                const int rows_q  = get_r(node.in0);
+                const int rows_kv = get_r(node.in1);
+                const int B       = (batch_B > 1 && (rows_q % batch_B) == 0 && (rows_kv % batch_B) == 0) ? batch_B : 1;
+                const int L_q     = std::max(1, rows_q / B);
+                const int L_kv    = std::max(1, rows_kv / B);
+                if (L_q >= 8 && L_kv >= 8 && (hd & 7) == 0 && nkv > 0 && (nh % nkv) == 0) {
+                    const int gqa_ratio = nh / nkv;
+                    const int L_kv_pad  = pad_up(L_kv, 8);
+                    const int bq_max    = std::min(L_q, 256);
+                    const int b_nkv     = B * nkv;
+                    const size_t kv_elems = static_cast<size_t>(b_nkv) * static_cast<size_t>(L_kv_pad) * static_cast<size_t>(hd);
+                    const size_t q_elems  = static_cast<size_t>(B * nh) * static_cast<size_t>(bq_max) * static_cast<size_t>(hd);
+                    const size_t p_elems  = static_cast<size_t>(B * nh) * static_cast<size_t>(bq_max) * static_cast<size_t>(L_kv_pad);
+                    const size_t need_f16 = 2u * kv_elems + q_elems + p_elems;
+                    const size_t o_elems  = q_elems;
+                    const size_t need_f32 = p_elems + o_elems;
+                    if (!ensure_tmp_f16_buf(need_f16) || !ensure_tmp_f32_buf(need_f32)) return false;
+
+                    __half* d_k_f16 = d_tmp_f16_;
+                    __half* d_v_f16 = d_k_f16 + kv_elems;
+                    __half* d_q_f16 = d_v_f16 + kv_elems;
+                    __half* d_p_f16 = d_q_f16 + q_elems;
+                    float*  d_s_f32 = d_tmp_f32_;
+                    float*  d_o_grp = d_s_f32 + p_elems;
+
+                    const size_t kv_h2 = static_cast<size_t>(b_nkv) * static_cast<size_t>(L_kv_pad) * static_cast<size_t>(hd >> 1);
+                    hipLaunchKernelGGL(rocm_kernels::pack_batched_heads_f32_to_f16_kernel,
+                                       dim3((kv_h2 + 255u) / 256u), dim3(256), 0, stream_,
+                                       slot_bufs_.at(node.in1), d_k_f16, B, L_kv, L_kv_pad, nkv, hd);
+                    hipLaunchKernelGGL(rocm_kernels::pack_batched_heads_f32_to_f16_kernel,
+                                       dim3((kv_h2 + 255u) / 256u), dim3(256), 0, stream_,
+                                       slot_bufs_.at(node.in2), d_v_f16, B, L_kv, L_kv_pad, nkv, hd);
+
+                    const float* q_all  = slot_bufs_.at(node.in0);
+                    float*       o_all  = slot_bufs_.at(node.out);
+                    const float  zero_f = 0.0f, one_f = 1.0f;
+                    for (int q_base = 0; q_base < L_q; q_base += bq_max) {
+                        const int bq = std::min(bq_max, L_q - q_base);
+                        const int M  = bq * gqa_ratio;
+                        const size_t q_h2 = static_cast<size_t>(B * nh) * static_cast<size_t>(bq) * static_cast<size_t>(hd >> 1);
+                        hipLaunchKernelGGL(rocm_kernels::pack_batched_gqa_q_slice_f32_to_f16_kernel,
+                                           dim3((q_h2 + 255u) / 256u), dim3(256), 0, stream_,
+                                           q_all, d_q_f16, B, L_q, q_base, bq, nh, nkv, hd);
+                        (void)hipblasGemmStridedBatchedEx(
+                            hipblas_, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                            L_kv_pad, M, hd,
+                            &sh.scale,
+                            d_k_f16, HIP_R_16F, hd, static_cast<long long>(L_kv_pad) * hd,
+                            d_q_f16, HIP_R_16F, hd, static_cast<long long>(M) * hd,
+                            &zero_f,
+                            d_s_f32, HIP_R_32F, L_kv_pad, static_cast<long long>(M) * L_kv_pad,
+                            b_nkv, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+
+                        const int total_rows = b_nkv * M;
+                        hipLaunchKernelGGL(rocm_kernels::attn_bidir_softmax_f32_to_f16_kernel,
+                                           dim3((total_rows + 3) / 4), dim3(128), 0, stream_,
+                                           d_s_f32, d_p_f16, total_rows, L_kv, L_kv_pad);
+
+                        (void)hipblasGemmStridedBatchedEx(
+                            hipblas_, HIPBLAS_OP_N, HIPBLAS_OP_N,
+                            hd, M, L_kv_pad,
+                            &one_f,
+                            d_v_f16, HIP_R_16F, hd, static_cast<long long>(L_kv_pad) * hd,
+                            d_p_f16, HIP_R_16F, L_kv_pad, static_cast<long long>(M) * L_kv_pad,
+                            &zero_f,
+                            d_o_grp, HIP_R_32F, hd, static_cast<long long>(M) * hd,
+                            b_nkv, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+
+                        const size_t tot_o = static_cast<size_t>(B * nh) * static_cast<size_t>(bq) * static_cast<size_t>(hd);
+                        hipLaunchKernelGGL(rocm_kernels::unpack_batched_gqa_o_slice_kernel,
+                                           dim3((tot_o + 255u) / 256u), dim3(256), 0, stream_,
+                                           d_o_grp, o_all, B, L_q, q_base, bq, nh, nkv, hd);
+                    }
+                    invalidate_act(node.out);
+                    set_r(node.out, rows_q);
+                    return true;
+                }
+                const size_t q_b_stride  = static_cast<size_t>(L_q)  * static_cast<size_t>(nh * hd);
+                const size_t kv_b_stride = static_cast<size_t>(L_kv) * static_cast<size_t>(nkv * hd);
+                for (int b = 0; b < B; ++b) {
+                    hipLaunchKernelGGL(rocm_kernels::cross_attention_f32_kernel, dim3(L_q, nh), dim3(32), 0, stream_,
+                                       slot_bufs_.at(node.in0) + static_cast<size_t>(b) * q_b_stride,
+                                       slot_bufs_.at(node.in1) + static_cast<size_t>(b) * kv_b_stride,
+                                       slot_bufs_.at(node.in2) + static_cast<size_t>(b) * kv_b_stride,
+                                       slot_bufs_.at(node.out) + static_cast<size_t>(b) * q_b_stride,
+                                       L_q, L_kv, nh, nkv, hd, sh.scale);
+                }
+                invalidate_act(node.out);
+                set_r(node.out, rows_q);
                 return true;
             }
             case OpType::MEAN_POOL: {
                 hipLaunchKernelGGL(rocm_kernels::mean_pool_f32_kernel, dim3((sh.out_dim + 255) / 256), dim3(256), 0, stream_,
                                    slot_bufs_.at(node.in0), slot_bufs_.at(node.out), L, sh.out_dim);
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                invalidate_act(node.out);
+                set_r(node.out, 1);
                 return true;
             }
             case OpType::L2_NORM: {
                 const float eps = (node.attr.eps > 0.0f) ? node.attr.eps : 1e-6f;
                 hipLaunchKernelGGL(rocm_kernels::l2_norm_f32_kernel, dim3(L), dim3(256), 0, stream_,
                                    slot_bufs_.at(node.in0), slot_bufs_.at(node.out), L, sh.out_dim, eps);
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                invalidate_act(node.out);
+                set_r(node.out, L);
                 return true;
             }
             case OpType::TRANSPOSE: {
                 const int tot = L * sh.out_dim;
                 hipLaunchKernelGGL(rocm_kernels::transpose_2d_f32_kernel, dim3((tot + 255) / 256), dim3(256), 0, stream_,
                                    slot_bufs_.at(node.in0), slot_bufs_.at(node.out), L, sh.out_dim);
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                invalidate_act(node.out);
+                set_r(node.out, L);
                 return true;
             }
             case OpType::RELU:
@@ -5062,8 +6005,8 @@ private:
                 } else {
                     hipLaunchKernelGGL(rocm_kernels::gelu_kernel, dim3(blk), dim3(256), 0, stream_, slot_bufs_.at(node.in0), slot_bufs_.at(node.out), n);
                 }
-                if (prefill_q8_slot_ == node.out) prefill_q8_slot_.clear();
-                if (prefill_f16_slot_ == node.out) prefill_f16_slot_.clear();
+                invalidate_act(node.out);
+                set_r(node.out, L);
                 return true;
             }
             default:
@@ -5081,6 +6024,8 @@ private:
     void release_model() {
         destroy_decode_graph();
         release_caches();
+        for (auto& kv : rope3d_cache_) kv.second.free_dev();
+        rope3d_cache_.clear();
         for (auto& kv : weights_) kv.second.free_dev();
         weights_.clear();
         for (auto& kv : adam_m_) if (kv.second) (void)hipFree(kv.second);
@@ -5238,10 +6183,49 @@ private:
 
     std::string prefill_q8_slot_;
     int         prefill_q8_L_           = 0;
+    bool        prefill_q8_has_s_       = false;
     std::string prefill_f16_slot_;
     int         prefill_f16_L_          = 0;
     int32_t*    d_history_              = nullptr;
     int         d_history_cap_          = 0;
+
+    struct Rope3dCacheKey {
+        int L_per_b, T, H, W, d_t, d_h, d_w;
+        uint32_t rbase_bits, st_bits, sh_bits, sw_bits;
+        const float* freqs_ptr;
+        bool operator==(const Rope3dCacheKey& o) const noexcept {
+            return L_per_b == o.L_per_b && T == o.T && H == o.H && W == o.W &&
+                   d_t == o.d_t && d_h == o.d_h && d_w == o.d_w &&
+                   rbase_bits == o.rbase_bits && st_bits == o.st_bits &&
+                   sh_bits == o.sh_bits && sw_bits == o.sw_bits &&
+                   freqs_ptr == o.freqs_ptr;
+        }
+    };
+    struct Rope3dCacheKeyHash {
+        size_t operator()(const Rope3dCacheKey& k) const noexcept {
+            size_t h = std::hash<int>{}(k.L_per_b);
+            auto mix = [&](size_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); };
+            mix(std::hash<int>{}(k.T)); mix(std::hash<int>{}(k.H)); mix(std::hash<int>{}(k.W));
+            mix(std::hash<int>{}(k.d_t)); mix(std::hash<int>{}(k.d_h)); mix(std::hash<int>{}(k.d_w));
+            mix(std::hash<uint32_t>{}(k.rbase_bits)); mix(std::hash<uint32_t>{}(k.st_bits));
+            mix(std::hash<uint32_t>{}(k.sh_bits)); mix(std::hash<uint32_t>{}(k.sw_bits));
+            mix(std::hash<const void*>{}(k.freqs_ptr));
+            return h;
+        }
+    };
+    struct Rope3dCacheEntry {
+        float* d_cos = nullptr;
+        void*  h_cos = nullptr;
+        float* d_sin = nullptr;
+        void*  h_sin = nullptr;
+        void free_dev() {
+            if (h_cos)      { (void)hipHostFree(h_cos); h_cos = nullptr; d_cos = nullptr; }
+            else if (d_cos) { (void)hipFree(d_cos);     d_cos = nullptr; }
+            if (h_sin)      { (void)hipHostFree(h_sin); h_sin = nullptr; d_sin = nullptr; }
+            else if (d_sin) { (void)hipFree(d_sin);     d_sin = nullptr; }
+        }
+    };
+    std::unordered_map<Rope3dCacheKey, Rope3dCacheEntry, Rope3dCacheKeyHash> rope3d_cache_;
 
     hipGraph_t     decode_graph_argmax_      = nullptr;
     hipGraphExec_t decode_graph_exec_argmax_ = nullptr;
@@ -5249,6 +6233,20 @@ private:
     hipGraphExec_t decode_graph_exec_logits_ = nullptr;
     size_t         captured_ir_ops_          = 0;
 };
+
+bool rocm_backend_load_parsed_views(Backend&                               backend,
+                                    const ModelConfig&                     cfg,
+                                    const VocabData&                       vocab,
+                                    const llmoo_c_tensor_view_t*           tensors,
+                                    size_t                                 n_tensors,
+                                    const std::unordered_set<std::string>& allow_set,
+                                    ModelConfig&                           out_cfg,
+                                    VocabData&                             out_vocab,
+                                    TensorShapeMap&                        out_shapes) {
+    auto* rb = dynamic_cast<RocmBackend*>(&backend);
+    if (!rb) return false;
+    return rb->load_parsed_views_impl(cfg, vocab, tensors, n_tensors, allow_set, out_cfg, out_vocab, out_shapes);
+}
 
 std::unique_ptr<Backend> create_backend() {
     return std::make_unique<RocmBackend>();

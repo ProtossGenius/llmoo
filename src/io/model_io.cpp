@@ -571,6 +571,9 @@ void populate_weight_shapes(ParsedModel& m) {
         if (t.mlx_affine.enabled) {
             total_b += t.mlx_affine.scales.size() + t.mlx_affine.biases.size();
         }
+        if (t.fp8_quant.enabled) {
+            total_b += t.fp8_quant.scale_f16.size() * sizeof(uint16_t);
+        }
         m.weight_shapes[t.name] = TensorShape{t.dims, t.dtype, total_b};
     }
 }
@@ -2542,72 +2545,77 @@ bool load_safetensors_reader(DataReader&                 r,
                 }
             }
         } else if (item.kind == PairedWorkItem::Kind::Fp8Dequant) {
+            // Zero-inflation FP8 storage: keep raw 1-byte FP8 payload in td.bytes + compact FP16 scales in td.fp8_quant
+            // (zero host RAM FP16 inflation; decode_tensor_f32 handles CPU/MLX/WGPU fallback cleanly).
             const auto& we = entries[item.w_idx];
-            td.dims             = we.dims;
-            td.dtype            = DType::F16;
-            const int64_t nel   = dims_numel(we.dims);
-            total_storage_bytes = (nel > 0) ? (static_cast<size_t>(nel) * 2u) : 0u;
+            td.dims               = we.dims;
+            td.dtype              = DType::F16;
+            const int64_t nel     = dims_numel(we.dims);
+            const int64_t out_f   = (we.st_shape.size() >= 2) ? we.st_shape[0] : 1;
+            const int64_t in_f    = (we.st_shape.size() >= 2) ? (nel / std::max<int64_t>(1, out_f)) : nel;
+
+            int64_t sb_out = 1, sb_in = 1;
+            int64_t blk_r  = std::max<int64_t>(1, out_f);
+            int64_t blk_c  = std::max<int64_t>(1, in_f);
+            int64_t s_nel  = 1;
+
+            if (item.z_idx >= 0) {
+                const auto& se = entries[static_cast<size_t>(item.z_idx)];
+                s_nel = std::max<int64_t>(1, dims_numel(se.dims));
+                if (se.st_shape.size() >= 2) {
+                    sb_out = std::max<int64_t>(1, se.st_shape[0]);
+                    sb_in  = std::max<int64_t>(1, se.st_shape[1]);
+                } else if (se.st_shape.size() == 1 && se.st_shape[0] > 1) {
+                    if (se.st_shape[0] == out_f) { sb_out = out_f; sb_in = 1; }
+                    else                         { sb_out = 1;     sb_in = se.st_shape[0]; }
+                }
+                blk_r = (out_f + sb_out - 1) / sb_out;
+                blk_c = (in_f  + sb_in  - 1) / sb_in;
+                if (quant_cfg.is_object() && quant_cfg.contains("weight_block_size") &&
+                    quant_cfg["weight_block_size"].is_array() && quant_cfg["weight_block_size"].size() == 2) {
+                    const int64_t cfg_br = quant_cfg["weight_block_size"][0].get<int64_t>();
+                    const int64_t cfg_bc = quant_cfg["weight_block_size"][1].get<int64_t>();
+                    if (cfg_br > 0 && (out_f + cfg_br - 1) / cfg_br == sb_out) blk_r = cfg_br;
+                    if (cfg_bc > 0 && (in_f  + cfg_bc - 1) / cfg_bc == sb_in)  blk_c = cfg_bc;
+                }
+            }
+
+            td.fp8_quant.enabled    = true;
+            td.fp8_quant.is_e5m2    = we.is_fp8_e5m2;
+            td.fp8_quant.scale_rows = static_cast<int>(sb_out);
+            td.fp8_quant.scale_cols = static_cast<int>(sb_in);
+            td.fp8_quant.blk_r      = static_cast<int>(std::max<int64_t>(1, blk_r));
+            td.fp8_quant.blk_c      = static_cast<int>(std::max<int64_t>(1, blk_c));
 
             if (!metadata_only && nel > 0) {
-                std::vector<uint8_t> fp8_raw;
-                if (!read_slice(we, fp8_raw)) return false;
-
-                std::vector<float> scale_vals;
-                int64_t sb_out = 1, sb_in = 1;
-                int64_t blk_r = 1, blk_c = 1;
-                const int64_t out_f = (we.st_shape.size() >= 2) ? we.st_shape[0] : 1;
-                const int64_t in_f  = (we.st_shape.size() >= 2) ? (nel / std::max<int64_t>(1, out_f)) : nel;
+                if (!read_slice(we, td.bytes)) return false;
 
                 if (item.z_idx >= 0) {
                     const auto& se = entries[static_cast<size_t>(item.z_idx)];
                     std::vector<uint8_t> sc_raw;
                     if (!read_slice(se, sc_raw)) return false;
-                    const int64_t s_nel = std::max<int64_t>(1, dims_numel(se.dims));
-                    scale_vals.resize(static_cast<size_t>(s_nel), 1.0f);
+                    td.fp8_quant.scale_f16.resize(static_cast<size_t>(s_nel));
                     for (int64_t k = 0; k < s_nel; ++k) {
                         if (se.dtype == DType::F16) {
-                            scale_vals[static_cast<size_t>(k)] = fp16_bits_to_f32(read_u16_le(sc_raw.data() + static_cast<size_t>(k) * 2u));
+                            td.fp8_quant.scale_f16[static_cast<size_t>(k)] =
+                                read_u16_le(sc_raw.data() + static_cast<size_t>(k) * 2u);
                         } else if (se.dtype == DType::BF16) {
-                            scale_vals[static_cast<size_t>(k)] = bf16_bits_to_f32(read_u16_le(sc_raw.data() + static_cast<size_t>(k) * 2u));
+                            td.fp8_quant.scale_f16[static_cast<size_t>(k)] =
+                                f32_to_fp16_bits(bf16_bits_to_f32(read_u16_le(sc_raw.data() + static_cast<size_t>(k) * 2u)));
                         } else {
-                            std::memcpy(&scale_vals[static_cast<size_t>(k)], sc_raw.data() + static_cast<size_t>(k) * 4u, 4u);
+                            float sv = 1.0f;
+                            std::memcpy(&sv, sc_raw.data() + static_cast<size_t>(k) * 4u, 4u);
+                            td.fp8_quant.scale_f16[static_cast<size_t>(k)] = f32_to_fp16_bits(sv);
                         }
                     }
-                    if (se.st_shape.size() >= 2) {
-                        sb_out = std::max<int64_t>(1, se.st_shape[0]);
-                        sb_in  = std::max<int64_t>(1, se.st_shape[1]);
-                    } else if (se.st_shape.size() == 1 && se.st_shape[0] > 1) {
-                        if (se.st_shape[0] == out_f) { sb_out = out_f; sb_in = 1; }
-                        else                         { sb_out = 1;     sb_in = se.st_shape[0]; }
-                    }
-                    blk_r = (out_f + sb_out - 1) / sb_out;
-                    blk_c = (in_f  + sb_in  - 1) / sb_in;
-                    if (quant_cfg.is_object() && quant_cfg.contains("weight_block_size") &&
-                        quant_cfg["weight_block_size"].is_array() && quant_cfg["weight_block_size"].size() == 2) {
-                        const int64_t cfg_br = quant_cfg["weight_block_size"][0].get<int64_t>();
-                        const int64_t cfg_bc = quant_cfg["weight_block_size"][1].get<int64_t>();
-                        if (cfg_br > 0 && (out_f + cfg_br - 1) / cfg_br == sb_out) blk_r = cfg_br;
-                        if (cfg_bc > 0 && (in_f  + cfg_bc - 1) / cfg_bc == sb_in)  blk_c = cfg_bc;
-                    }
+                } else {
+                    td.fp8_quant.scale_f16.assign(1u, f32_to_fp16_bits(1.0f));
                 }
-
-                td.bytes.resize(total_storage_bytes);
-                auto* dst_f16 = reinterpret_cast<uint16_t*>(td.bytes.data());
-                const bool use_e5m2 = we.is_fp8_e5m2;
-                for (int64_t r_i = 0; r_i < out_f; ++r_i) {
-                    const int64_t sr = (sb_out <= 1) ? 0 : std::min(sb_out - 1, r_i / std::max<int64_t>(1, blk_r));
-                    for (int64_t c_i = 0; c_i < in_f; ++c_i) {
-                        const size_t idx = static_cast<size_t>(r_i * in_f + c_i);
-                        const float v    = use_e5m2 ? fp8_e5m2_to_f32(fp8_raw[idx]) : fp8_e4m3_to_f32(fp8_raw[idx]);
-                        float sc = 1.0f;
-                        if (!scale_vals.empty()) {
-                            const int64_t sc_i = (sb_in <= 1) ? 0 : std::min(sb_in - 1, c_i / std::max<int64_t>(1, blk_c));
-                            const size_t  spos = static_cast<size_t>(sr * sb_in + sc_i);
-                            sc = scale_vals[std::min(spos, scale_vals.size() - 1u)];
-                        }
-                        dst_f16[idx] = f32_to_fp16_bits(v * sc);
-                    }
-                }
+                total_storage_bytes = static_cast<size_t>(nel) + td.fp8_quant.scale_f16.size() * sizeof(uint16_t);
+            } else {
+                total_storage_bytes = (nel > 0)
+                                          ? (static_cast<size_t>(nel) + static_cast<size_t>(s_nel) * sizeof(uint16_t))
+                                          : 0u;
             }
         } else if (item.kind == PairedWorkItem::Kind::ConcatQkv) {
             const auto& qe = entries[static_cast<size_t>(item.q_idx)];
@@ -4486,6 +4494,38 @@ bool decode_tensor_f32(const RawTensorData& t, std::vector<float>& out, std::str
                         dst_row[k0 + static_cast<size_t>(j + 1)] = static_cast<float>(bv >> 4) * sc + bi;
                     }
                 }
+            }
+        }
+        return true;
+    }
+
+    if (t.fp8_quant.enabled) {
+        if (t.bytes.size() < n) {
+            set_err(err, "FP8 tensor '" + t.name + "' payload too small");
+            return false;
+        }
+        const size_t out_f = (t.dims.size() >= 2) ? static_cast<size_t>(t.dims.back()) : 1u;
+        const size_t in_f  = (out_f > 0u) ? (n / out_f) : n;
+        const int    sr    = std::max(1, t.fp8_quant.scale_rows);
+        const int    sc    = std::max(1, t.fp8_quant.scale_cols);
+        const int    br    = std::max(1, t.fp8_quant.blk_r);
+        const int    bc    = std::max(1, t.fp8_quant.blk_c);
+        const bool   e5m2  = t.fp8_quant.is_e5m2;
+        const auto&  sf16  = t.fp8_quant.scale_f16;
+
+        out.resize(n);
+        for (size_t r_i = 0; r_i < out_f; ++r_i) {
+            const int s_r = (sr <= 1) ? 0 : std::min(sr - 1, static_cast<int>(r_i) / br);
+            for (size_t c_i = 0; c_i < in_f; ++c_i) {
+                const size_t idx = r_i * in_f + c_i;
+                const float  v   = e5m2 ? fp8_e5m2_to_f32(t.bytes[idx]) : fp8_e4m3_to_f32(t.bytes[idx]);
+                float sv = 1.0f;
+                if (!sf16.empty()) {
+                    const int    s_c  = (sc <= 1) ? 0 : std::min(sc - 1, static_cast<int>(c_i) / bc);
+                    const size_t spos = static_cast<size_t>(s_r * sc + s_c);
+                    sv = fp16_bits_to_f32(sf16[std::min(spos, sf16.size() - 1u)]);
+                }
+                out[idx] = v * sv;
             }
         }
         return true;

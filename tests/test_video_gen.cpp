@@ -777,6 +777,14 @@ TEST(VideoGenTest, OpenAiVideosGenerationsHttpRoute) {
     const int port = svr.bind_to_any_port("127.0.0.1");
     ASSERT_GT(port, 0);
     std::thread srv_thread([&]() { svr.listen_after_bind(); });
+    struct ServerStopGuard {
+        httplib::Server& svr;
+        std::thread&     th;
+        ~ServerStopGuard() {
+            svr.stop();
+            if (th.joinable()) th.join();
+        }
+    } stop_guard{svr, srv_thread};
 
     httplib::Client cli("127.0.0.1", port);
     cli.set_connection_timeout(5, 0);
@@ -840,9 +848,6 @@ TEST(VideoGenTest, OpenAiVideosGenerationsHttpRoute) {
         EXPECT_EQ(info.width, 64);
         EXPECT_EQ(info.height, 64);
     }
-
-    svr.stop();
-    srv_thread.join();
 }
 #endif
 

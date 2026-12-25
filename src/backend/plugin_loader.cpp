@@ -303,6 +303,16 @@ public:
                 v.mlx_biases_data    = t.mlx_affine.biases.empty() ? nullptr : t.mlx_affine.biases.data();
                 v.mlx_biases_bytes   = t.mlx_affine.biases.size();
             }
+            if (t.fp8_quant.enabled) {
+                v.fp8_quant_enabled    = 1;
+                v.fp8_is_e5m2          = t.fp8_quant.is_e5m2 ? 1 : 0;
+                v.fp8_scale_rows       = t.fp8_quant.scale_rows;
+                v.fp8_scale_cols       = t.fp8_quant.scale_cols;
+                v.fp8_blk_r            = t.fp8_quant.blk_r;
+                v.fp8_blk_c            = t.fp8_quant.blk_c;
+                v.fp8_scales_f16_data  = t.fp8_quant.scale_f16.empty() ? nullptr : t.fp8_quant.scale_f16.data();
+                v.fp8_scales_f16_count = t.fp8_quant.scale_f16.size();
+            }
             views.push_back(v);
         }
 

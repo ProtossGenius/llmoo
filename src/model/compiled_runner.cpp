@@ -27,6 +27,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace llmoo {
 
@@ -225,7 +228,8 @@ bool stream_filtered_model_file(const std::string&                     model_pat
         all_shapes,
         [&](io::RawTensorData&& rt) -> bool {
             if (!filter_set || filter_set->count(rt.name)) {
-                const size_t sb = rt.bytes.size() + rt.mlx_affine.scales.size() + rt.mlx_affine.biases.size();
+                const size_t sb = rt.bytes.size() + rt.mlx_affine.scales.size() + rt.mlx_affine.biases.size() +
+                                  (rt.fp8_quant.enabled ? (rt.fp8_quant.scale_f16.size() * sizeof(uint16_t)) : 0u);
                 out_parsed.weight_shapes[rt.name] = TensorShape{rt.dims, rt.dtype, sb};
                 out_parsed.tensors.push_back(std::move(rt));
             }
@@ -2136,6 +2140,166 @@ bool CompiledModelRunner::init(const std::string&           artifact_path,
         } else {
             parsed.cfg = primary.manifest.model_config;
         }
+    } else if (primary.compile_mode == CompileMode::GpuCpu &&
+               primary.role == ArtifactRole::Master &&
+               primary.topology.is_split_active &&
+               primary.bundled_weights_blob.empty()) {
+        // Low-RAM Per-Slave Streaming Load: inspect metadata only (~0 MB RAM), then stream each
+        // local worker's assigned_weights sequentially and release host buffers immediately after
+        // slot->engine.init(...) so peak host RAM stays minimal (zero full-model RAM duplication!).
+        if (eff_model_path.empty()) {
+            impl_->last_err = "Model path not specified and manifest.model_path_hint is empty";
+            return false;
+        }
+        if (opts.verify_manifest && !verify_model_manifest(primary.manifest, eff_model_path, &impl_->last_err)) {
+            return false;
+        }
+        std::string meta_err;
+        if (!io::inspect_model_metadata_file(eff_model_path, parsed, &meta_err)) {
+            impl_->last_err = "Failed to inspect model metadata '" + eff_model_path + "': " + meta_err;
+            return false;
+        }
+
+        impl_->collected_telemetry.clear();
+        impl_->art               = primary;
+        impl_->cfg               = parsed.cfg;
+        impl_->cfg.merge_from(primary.manifest.model_config, /*overwrite=*/false);
+        if (primary.options.max_ctx > 0) {
+            impl_->cfg.set("n_ctx", primary.options.max_ctx);
+        }
+        impl_->vocab             = parsed.vocab;
+        impl_->tokenizer.init(impl_->vocab);
+        impl_->profiling_enabled = opts.enable_profiling;
+        impl_->use_direct_single = false;
+        impl_->active_stages.clear();
+        for (const auto& s : primary.topology.slaves) {
+            if (s.op_begin < s.op_end) impl_->active_stages.push_back(s);
+        }
+        if (impl_->active_stages.empty()) {
+            impl_->last_err = "GpuCpu Master artifact has 0 non-empty stages";
+            return false;
+        }
+
+        auto find_slave_art = [&](const std::string& sid) -> AotArtifact {
+            for (const auto& sa : slaves) {
+                if (sa.self_slave.slave_id == sid) return sa;
+            }
+            AotArtifact syn = primary;
+            syn.role        = ArtifactRole::Slave;
+            syn.self_slave.slave_id   = sid;
+            syn.self_slave.backend_id = (sid == "cpu-slave") ? "cpu" : primary.platform.primary_backend;
+            std::set<std::string> ws;
+            for (const auto& stg : impl_->active_stages) {
+                if (stg.slave_id == sid) {
+                    ws.insert(stg.assigned_weights.begin(), stg.assigned_weights.end());
+                }
+            }
+            syn.self_slave.assigned_weights.assign(ws.begin(), ws.end());
+            return syn;
+        };
+
+        const bool output_tied_to_embd = (parsed.weight_shapes.find("output.weight") == parsed.weight_shapes.end());
+        // Stream non-CPU (GPU) workers first so their temporary host buffers are released before
+        // CPU workers allocate permanent host weight memory (minimizes peak RSS on RAM-constrained hosts).
+        std::vector<std::string> unique_sids;
+        {
+            std::unordered_set<std::string> seen_sids;
+            for (const auto& stg : impl_->active_stages) {
+                if (seen_sids.insert(stg.slave_id).second) unique_sids.push_back(stg.slave_id);
+            }
+            std::stable_sort(unique_sids.begin(), unique_sids.end(),
+                             [](const std::string& a, const std::string& b) {
+                                 const bool a_cpu = (a == "cpu-slave");
+                                 const bool b_cpu = (b == "cpu-slave");
+                                 return !a_cpu && b_cpu;
+                             });
+        }
+
+        std::unordered_map<std::string, int> sid_to_worker;
+        for (const std::string& sid : unique_sids) {
+            std::vector<SlaveSpec> my_stages;
+            int  first_b    = 0;
+            int  last_e     = 0;
+            bool first_hit  = true;
+            bool needs_zero = false;
+            for (const auto& s2 : impl_->active_stages) {
+                if (s2.slave_id == sid) {
+                    my_stages.push_back(s2);
+                    first_b = first_hit ? s2.op_begin : std::min(first_b, s2.op_begin);
+                    last_e  = first_hit ? s2.op_end   : std::max(last_e, s2.op_end);
+                    first_hit = false;
+                    if (s2.op_begin > 0) needs_zero = true;
+                }
+            }
+
+            AotArtifact sa = find_slave_art(sid);
+            if (!opts.preferred_backend.empty() && sid != "cpu-slave") {
+                sa.self_slave.backend_id = opts.preferred_backend;
+            }
+
+            std::unordered_set<std::string> slave_filter(
+                sa.self_slave.assigned_weights.begin(),
+                sa.self_slave.assigned_weights.end());
+            if (output_tied_to_embd && slave_filter.count("output.weight")) {
+                slave_filter.insert("token_embd.weight");
+            }
+
+            auto slot            = std::make_unique<Impl::LocalWorkerSlot>();
+            slot->slave_id       = sid;
+            slot->first_op_begin = first_b;
+            slot->last_op_end    = last_e;
+
+            {
+                io::ParsedModel filtered;
+                if (!stream_filtered_model_file(eff_model_path,
+                                                primary.options.max_ctx,
+                                                &slave_filter,
+                                                needs_zero,
+                                                filtered,
+                                                &impl_->last_err)) {
+                    impl_->shutdown_workers();
+                    return false;
+                }
+                if (impl_->vocab.tokens.empty() && !filtered.vocab.tokens.empty()) {
+                    impl_->vocab = filtered.vocab;
+                    impl_->tokenizer.init(impl_->vocab);
+                    impl_->cfg.merge_from(filtered.cfg, /*overwrite=*/false);
+                }
+                if (!slot->engine.init(sa, my_stages, filtered, nullptr, &impl_->last_err)) {
+                    impl_->shutdown_workers();
+                    return false;
+                }
+                // Explicitly drop filtered host weight buffers before streaming the next slave!
+                filtered = io::ParsedModel{};
+#if defined(__GLIBC__)
+                ::malloc_trim(0);
+#endif
+            }
+
+            const int widx = static_cast<int>(impl_->local_workers.size());
+            sid_to_worker[sid] = widx;
+            impl_->local_workers.push_back(std::move(slot));
+        }
+
+        for (const auto& stg : impl_->active_stages) {
+            impl_->stage_to_worker.push_back(sid_to_worker.at(stg.slave_id));
+        }
+        for (size_t wi = 0; wi < impl_->local_workers.size(); ++wi) {
+            impl_->start_local_worker_thread(wi);
+        }
+
+        impl_->initialized = true;
+        if (!eff_model_path.empty()) {
+            std::error_code ec;
+            if (std::filesystem::is_directory(eff_model_path, ec)) {
+                (void)(impl_->tokenizer.load_tiktoken(eff_model_path) ||
+                       impl_->tokenizer.load_hf_tokenizer_json(eff_model_path));
+            } else if (impl_->vocab.tokens.empty() && !std::filesystem::path(eff_model_path).parent_path().empty()) {
+                (void)impl_->tokenizer.load_hf_tokenizer_json(
+                    std::filesystem::path(eff_model_path).parent_path().string());
+            }
+        }
+        return true;
     } else {
         if (eff_model_path.empty()) {
             impl_->last_err = "Model path not specified and manifest.model_path_hint is empty";
