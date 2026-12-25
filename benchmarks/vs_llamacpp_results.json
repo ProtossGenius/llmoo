@@ -228,5 +228,83 @@
       "llamacpp": 51.05,
       "theo": 53.28
     }
+  },
+  {
+    "platform": "Colab T4",
+    "backend": "CUDA",
+    "device": "Tesla T4 16GB (sm_75)",
+    "model": "Gemma-3-1B-Q4_K_M",
+    "model_size_gb": 0.77,
+    "llmoo_commit": "7a6aecc",
+    "llamacpp_commit": "5090ef2",
+    "llamacpp_date": "2026-12-24",
+    "llamacpp_flags": "-ngl 99 (pp128:fa0, pp512:fa1, tg64:fa1)",
+    "prefill_128": {
+      "llmoo": 5417.37,
+      "llamacpp": 5004.42,
+      "theo": 35265.26
+    },
+    "prefill_512": {
+      "llmoo": 10342.1,
+      "llamacpp": 7726.85,
+      "theo": 47437.71
+    },
+    "decode_64": {
+      "llmoo": 210.75,
+      "llamacpp": 165.23,
+      "theo": 351.89
+    }
+  },
+  {
+    "platform": "Colab T4",
+    "backend": "CUDA",
+    "device": "Tesla T4 16GB (sm_75)",
+    "model": "Qwen2.5-0.5B-Q8_0",
+    "model_size_gb": 0.64,
+    "llmoo_commit": "7a6aecc",
+    "llamacpp_commit": "5090ef2",
+    "llamacpp_date": "2026-12-24",
+    "llamacpp_flags": "-ngl 99 (pp128:fa1, pp512:fa1, tg64:fa1)",
+    "prefill_128": {
+      "llmoo": 9221.78,
+      "llamacpp": 8880.8,
+      "theo": 53387.95
+    },
+    "prefill_512": {
+      "llmoo": 18256.53,
+      "llamacpp": 13946.05,
+      "theo": 91780.45
+    },
+    "decode_64": {
+      "llmoo": 347.69,
+      "llamacpp": 286.15,
+      "theo": 535.95
+    }
+  },
+  {
+    "platform": "Colab T4",
+    "backend": "CUDA",
+    "device": "Tesla T4 16GB (sm_75)",
+    "model": "Qwen2.5-14B-Q4_K_M",
+    "model_size_gb": 8.99,
+    "llmoo_commit": "7a6aecc",
+    "llamacpp_commit": "5090ef2",
+    "llamacpp_date": "2026-12-24",
+    "llamacpp_flags": "-ngl 99 (pp128:fa1, pp512:fa1, tg64:fa1)",
+    "prefill_128": {
+      "llmoo": 499.56,
+      "llamacpp": 598.2,
+      "theo": 2502.5
+    },
+    "prefill_512": {
+      "llmoo": 608.86,
+      "llamacpp": 653.25,
+      "theo": 2485.99
+    },
+    "decode_64": {
+      "llmoo": 20.69,
+      "llamacpp": 18.16,
+      "theo": 32.94
+    }
   }
 ]
