@@ -11,6 +11,7 @@ import base64
 import copy
 import hashlib
 import json
+import math
 import os
 import platform
 import queue
@@ -174,6 +175,26 @@ def format_srt_time(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
+def compute_target_frames_1p8k(target_dur: float, fps: float = 10.0) -> int:
+    """Compute native LTX-Video 3D Causal VAE frame count of the form 1 + 8k (clamped to [25, 121])."""
+    eff_fps = max(1.0, float(fps or 10.0))
+    req_dur = max(3.3, float(target_dur or 3.3))
+    k = math.ceil((req_dur * eff_fps - 1.0) / 8.0)
+    return min(121, max(25, 1 + 8 * int(k)))
+
+
+DEFAULT_TIMELINE_SETTINGS: Dict[str, Any] = {
+    "lead_in_sec": 0.18,
+    "gap_sec": 0.22,
+    "tail_sec": 0.22,
+    "prevent_overlap": True,
+    "auto_fit_shots": True,
+    "auto_frames_from_audio": True,
+    "auto_ripple_on_regen": True,
+    "custom_layout_active": False,
+}
+
+
 class DragonStudioEngine:
     """Thread-safe controller for Dragon King 18-shot drama state, llmoo inference, and engine hot-reload."""
 
@@ -255,6 +276,11 @@ class DragonStudioEngine:
                     self.state.setdefault("export", {"status": "idle"})
                     self.state.setdefault("job", {"status": "idle", "progress": 0.0})
                     self.state.setdefault("voice_presets", copy.deepcopy(self.preset["voice_presets"]))
+                    ts = self.state.setdefault("timeline_settings", copy.deepcopy(DEFAULT_TIMELINE_SETTINGS))
+                    for k, v in DEFAULT_TIMELINE_SETTINGS.items():
+                        ts.setdefault(k, v)
+                    for dl in self.state.get("dialogues", []):
+                        dl.setdefault("timing_locked", False)
                     return
             except Exception:
                 pass
@@ -308,6 +334,7 @@ class DragonStudioEngine:
                     "wav_rel": f"audio/{dl['id']}.wav",
                     "duration_sec": max(1.1, round(len(dl["text"]) / 6.2, 2)),
                     "actual_duration_sec": None,
+                    "timing_locked": False,
                     "audio_metrics": {},
                     "generation_ms": 0.0,
                     "engine_sha": "",
@@ -324,6 +351,7 @@ class DragonStudioEngine:
             "global_style_prompt": self.preset["global_style_prompt"],
             "negative_prompt": self.preset["negative_prompt"],
             "video_defaults": copy.deepcopy(self.preset["video_defaults"]),
+            "timeline_settings": copy.deepcopy(DEFAULT_TIMELINE_SETTINGS),
             "voice_presets": copy.deepcopy(self.preset["voice_presets"]),
             "characters": characters,
             "segments": segments,
@@ -351,26 +379,123 @@ class DragonStudioEngine:
             if len(ev) > 120:
                 del ev[:-120]
 
-    def _recompute_timeline(self) -> None:
-        """Compute exact cumulative global start/end timestamps for all 18 shots and ~37 dialogue lines."""
-        with self._lock:
-            t = 0.0
-            seg_starts: Dict[int, float] = {}
-            seg_ends: Dict[int, float] = {}
-            for seg in self.state["segments"]:
-                dur = seg.get("actual_duration_sec") or seg.get("duration_sec") or (seg["frames"] / float(seg["fps"]))
-                seg["global_start"] = round(t, 4)
-                seg["global_end"] = round(t + dur, 4)
-                seg_starts[seg["idx"]] = seg["global_start"]
-                seg_ends[seg["idx"]] = seg["global_end"]
-                t += dur
-            self.state["total_duration_sec"] = round(t, 4)
+    def _is_distilled_video_model(self) -> bool:
+        """Detect whether the active video DiT checkpoint is a distilled / v0.9.5 checkpoint."""
+        dit_name = Path(self.models.get("video_dit") or "").name.lower()
+        return ("distilled" in dit_name) or ("0.9.5" in dit_name)
 
+    def _recompute_timeline(self) -> None:
+        """Compute exact cumulative global start/end timestamps for all 18 shots and dialogue lines.
+
+        Supports:
+        - Audio-First zero-overlap sequential auto-layout (`custom_layout_active == False`),
+          computing elastic `effective_duration_sec`, `video_playback_rate`, and `target_frames_1p8k`.
+        - Persistent manual timing (`custom_layout_active == True` or `timing_locked == True`),
+          preserving custom `global_start` across reloads, TTS regens, and ffmpeg exports until Auto-Pack.
+        """
+        with self._lock:
+            ts = self.state.setdefault("timeline_settings", copy.deepcopy(DEFAULT_TIMELINE_SETTINGS))
+            for k, v in DEFAULT_TIMELINE_SETTINGS.items():
+                ts.setdefault(k, v)
+            lead_in = max(0.0, float(ts.get("lead_in_sec", 0.18)))
+            gap_sec = max(0.0, float(ts.get("gap_sec", 0.22)))
+            tail_sec = max(0.0, float(ts.get("tail_sec", 0.22)))
+            auto_fit = bool(ts.get("auto_fit_shots", True))
+            custom_active = bool(ts.get("custom_layout_active", False)) or any(
+                bool(d.get("timing_locked")) for d in self.state["dialogues"]
+            )
+            default_fps = float(self.state.get("video_defaults", {}).get("fps", 10) or 10)
+
+            segs_ordered = sorted(self.state["segments"], key=lambda s: int(s["idx"]))
+            lines_by_seg: Dict[int, List[Dict[str, Any]]] = {}
             for dl in self.state["dialogues"]:
-                s_start = seg_starts.get(dl["seg_idx"], 0.0)
-                dur = dl.get("actual_duration_sec") or dl.get("duration_sec") or 1.6
-                dl["global_start"] = round(s_start + float(dl.get("offset_sec", 0.0)), 4)
-                dl["global_end"] = round(dl["global_start"] + dur, 4)
+                dl.setdefault("timing_locked", False)
+                lines_by_seg.setdefault(int(dl["seg_idx"]), []).append(dl)
+
+            t = 0.0
+            for seg_pos, seg in enumerate(segs_ordered):
+                seg_idx = int(seg["idx"])
+                fps = float(seg.get("fps") or default_fps)
+                raw_vid_dur = float(
+                    seg.get("actual_duration_sec")
+                    or seg.get("duration_sec")
+                    or (seg["frames"] / fps)
+                )
+                seg_lines = lines_by_seg.get(seg_idx, [])
+
+                if not custom_active:
+                    local_cursor = lead_in
+                    max_local_end = 0.0
+                    for dl in seg_lines:
+                        line_dur = float(dl.get("actual_duration_sec") or dl.get("duration_sec") or 1.6)
+                        local_start = local_cursor
+                        local_end = local_start + line_dur
+                        dl["effective_offset_sec"] = round(local_start, 4)
+                        dl["global_start"] = round(t + dl["effective_offset_sec"], 4)
+                        dl["global_end"] = round(dl["global_start"] + line_dur, 4)
+                        max_local_end = max(max_local_end, local_end)
+                        local_cursor = local_end + gap_sec
+                    audio_req_dur = (max_local_end + tail_sec) if seg_lines else raw_vid_dur
+                else:
+                    local_cursor = lead_in
+                    max_local_end = 0.0
+                    for dl in seg_lines:
+                        line_dur = float(dl.get("actual_duration_sec") or dl.get("duration_sec") or 1.6)
+                        if dl.get("global_start") is not None:
+                            gs = max(0.0, float(dl["global_start"]))
+                            local_start = gs - t
+                        else:
+                            local_start = local_cursor
+                            gs = t + local_start
+                        local_end = local_start + line_dur
+                        dl["effective_offset_sec"] = round(local_start, 4)
+                        dl["global_start"] = round(gs, 4)
+                        dl["global_end"] = round(dl["global_start"] + line_dur, 4)
+                        max_local_end = max(max_local_end, local_end)
+                        local_cursor = max(local_cursor, local_end + gap_sec)
+                    audio_req_dur = (max_local_end + tail_sec) if (seg_lines and max_local_end > 0.0) else raw_vid_dur
+
+                if auto_fit:
+                    effective_seg_dur = max(raw_vid_dur, audio_req_dur)
+                    if custom_active and seg_lines and seg_pos + 1 < len(segs_ordered):
+                        next_lines = lines_by_seg.get(int(segs_ordered[seg_pos + 1]["idx"]), [])
+                        if next_lines and next_lines[0].get("global_start") is not None:
+                            next_gs = float(next_lines[0]["global_start"])
+                            min_needed_end = max(t + raw_vid_dur, t + max_local_end)
+                            if min_needed_end <= next_gs < t + effective_seg_dur:
+                                effective_seg_dur = max(raw_vid_dur, next_gs - t)
+                else:
+                    prev_eff = seg.get("effective_duration_sec")
+                    effective_seg_dur = max(raw_vid_dur, float(prev_eff)) if prev_eff else raw_vid_dur
+
+                target_frames = compute_target_frames_1p8k(audio_req_dur, fps)
+                rendered_frames = int((seg.get("video_metrics") or {}).get("frames") or seg["frames"])
+
+                seg["raw_video_duration_sec"] = round(raw_vid_dur, 4)
+                seg["audio_required_duration_sec"] = round(audio_req_dur, 4)
+                seg["effective_duration_sec"] = round(effective_seg_dur, 4)
+                seg["video_playback_rate"] = round(
+                    max(0.25, min(1.0, raw_vid_dur / max(0.1, effective_seg_dur))), 4
+                )
+                seg["target_frames_1p8k"] = target_frames
+                seg["needs_video_refit"] = bool(
+                    seg.get("status") == "ready" and abs(rendered_frames - target_frames) >= 8
+                )
+                seg["global_start"] = round(t, 4)
+                seg["global_end"] = round(t + effective_seg_dur, 4)
+                t += effective_seg_dur
+
+            max_dl_end = max((float(d.get("global_end", 0.0)) for d in self.state["dialogues"]), default=0.0)
+            self.state["total_duration_sec"] = round(max(t, max_dl_end), 4)
+
+            sorted_dls = sorted(
+                self.state["dialogues"],
+                key=lambda d: (float(d.get("global_start", 0.0)), int(d.get("seg_idx", 0))),
+            )
+            overlap_pairs = 0
+            for i in range(len(sorted_dls) - 1):
+                if float(sorted_dls[i].get("global_end", 0.0)) > float(sorted_dls[i + 1].get("global_start", 0.0)) + 1e-4:
+                    overlap_pairs += 1
 
             ready_segs = sum(1 for s in self.state["segments"] if s.get("status") == "ready")
             ready_lines = sum(1 for d in self.state["dialogues"] if d.get("status") == "ready")
@@ -380,6 +505,8 @@ class DragonStudioEngine:
                 "dialogues_ready": ready_lines,
                 "dialogues_total": len(self.state["dialogues"]),
                 "total_duration_sec": self.state["total_duration_sec"],
+                "overlapping_dialogue_pairs": overlap_pairs,
+                "locked_dialogues": sum(1 for d in self.state["dialogues"] if d.get("timing_locked")),
             }
 
     def _reconcile_disk_assets(self) -> None:
@@ -536,6 +663,18 @@ class DragonStudioEngine:
         with self._lock:
             self.capabilities = caps
             self.state["engine"] = caps
+            # Auto-migrate stale distilled defaults from older state.json when running base non-distilled v0.9
+            if self.models.get("video_dit") and not self._is_distilled_video_model():
+                vdef = self.state.get("video_defaults", {})
+                if vdef.get("distilled") is True and int(vdef.get("steps", 20)) <= 8 and float(vdef.get("cfg", 3.0)) <= 1.05:
+                    vdef["steps"] = 20
+                    vdef["cfg"] = 3.0
+                    vdef["scheduler"] = "euler"
+                    vdef["teacache"] = 0.05
+                    vdef["distilled"] = False
+                    for seg in self.state.get("segments", []):
+                        if int(seg.get("steps", 20)) == 8:
+                            seg["steps"] = 20
         return caps
 
     def reload_engine(
@@ -900,6 +1039,11 @@ class DragonStudioEngine:
             rc = proc.wait()
             return rc, "\n".join(lines)
         finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
             with self._proc_lock:
                 if self._active_proc is proc:
                     self._active_proc = None
@@ -928,6 +1072,7 @@ class DragonStudioEngine:
         if not self.models["video_dit"]:
             raise RuntimeError(f"未在 {self.models_dir} 找到 LTX-Video-2B 模型权重。")
 
+        is_distilled = self._is_distilled_video_model()
         with self._lock:
             seg = self._get_segment_locked(seg_idx)
             seg["status"] = "generating"
@@ -937,10 +1082,21 @@ class DragonStudioEngine:
             height = int(seg.get("height") or vdef["height"])
             frames = int(seg.get("frames") or 33)
             fps = int(seg.get("fps") or vdef["fps"])
-            steps = int(seg.get("steps") or vdef["steps"])
+            seg_steps = int(seg.get("steps") or vdef.get("steps") or (8 if is_distilled else 20))
             seed = int(seg.get("seed") or (7900 + seg_idx))
-            cfg = float(vdef.get("cfg", 1.0))
-            teacache = float(vdef.get("teacache", 0.15))
+            if is_distilled:
+                steps = seg_steps
+                cfg = 1.0
+                scheduler = "ltx_distilled"
+                teacache = float(vdef.get("teacache", 0.15))
+            else:
+                steps = max(20, seg_steps)
+                raw_cfg = float(vdef.get("cfg", 3.0))
+                cfg = raw_cfg if raw_cfg >= 1.5 else 3.0
+                raw_sched = str(vdef.get("scheduler") or "euler")
+                scheduler = "euler" if "distilled" in raw_sched.lower() else raw_sched
+                raw_tc = float(vdef.get("teacache", 0.05))
+                teacache = 0.05 if (vdef.get("distilled") is True and raw_tc >= 0.14) else raw_tc
             b_strength = float(seg.get("boundary_strength") or vdef.get("boundary_strength", 0.92))
             prompt = self._build_full_prompt(seg)
             neg_prompt = self.state.get("negative_prompt", "")
@@ -974,11 +1130,12 @@ class DragonStudioEngine:
             str(fps),
             "--steps",
             str(steps),
-            "--distilled",
-            "--scheduler",
-            "ltx_distilled",
-            "--cfg",
-            str(cfg),
+        ]
+        if is_distilled:
+            cmd += ["--distilled", "--scheduler", "ltx_distilled", "--cfg", "1.0"]
+        else:
+            cmd += ["--scheduler", scheduler, "--cfg", str(cfg)]
+        cmd += [
             "--teacache",
             str(teacache),
             "--seed",
@@ -1308,8 +1465,11 @@ class DragonStudioEngine:
 
     def _generate_one_dialogue(self, line_id: str) -> None:
         with self._lock:
+            self._recompute_timeline()
             dl = self._get_dialogue_locked(line_id)
             ch = self._get_character_locked(dl["character_id"])
+            old_dur = float(dl.get("actual_duration_sec") or dl.get("duration_sec") or 1.6)
+            old_start = float(dl.get("global_start") or 0.0)
             dl["status"] = "generating"
             dl["error"] = ""
             text = dl["text"]
@@ -1345,13 +1505,33 @@ class DragonStudioEngine:
 
         with self._lock:
             dl = self._get_dialogue_locked(line_id)
+            new_dur = float(am.get("duration_sec") or old_dur)
+            delta_d = new_dur - old_dur
             dl["status"] = "ready"
-            dl["actual_duration_sec"] = am.get("duration_sec")
+            dl["actual_duration_sec"] = new_dur
             dl["audio_metrics"] = am
             dl["generation_ms"] = round(elapsed_ms, 1)
             dl["engine_sha"] = self.capabilities.get("sha256", "")
             dl["updated_at"] = now_iso()
             dl["error"] = ""
+
+            ts = self.state.get("timeline_settings") or {}
+            auto_ripple = bool(ts.get("auto_ripple_on_regen", True))
+            custom_active = bool(ts.get("custom_layout_active", False)) or any(
+                bool(d.get("timing_locked")) for d in self.state["dialogues"]
+            )
+            if auto_ripple and custom_active and abs(delta_d) > 1e-4:
+                # Ripple-shift all subsequent dialogues by Δd so regenerated line never collides!
+                ordered = self._ordered_dialogues_locked()
+                try:
+                    pos = next(i for i, item in enumerate(ordered) if item["id"] == line_id)
+                except StopIteration:
+                    pos = len(ordered)
+                for later in ordered[pos + 1 :]:
+                    later_gs = max(0.0, float(later.get("global_start", 0.0)) + delta_d)
+                    later_dur = float(later.get("actual_duration_sec") or later.get("duration_sec") or 1.6)
+                    later["global_start"] = round(later_gs, 4)
+                    later["global_end"] = round(later_gs + later_dur, 4)
             self._recompute_timeline()
 
         self._append_event(
@@ -1361,28 +1541,101 @@ class DragonStudioEngine:
         self._save_state()
 
     # ------------------------------------------------------------------
-    # High-Level Job Executors
+    # High-Level Job Executors (Audio-First 2-Stage Pipeline!)
     # ------------------------------------------------------------------
+    def _refit_segment_frames_from_audio_locked(self, seg_indices: Optional[List[int]] = None) -> List[Dict[str, Any]]:
+        """Update seg['frames'] to native LTX-Video 1+8k frame count derived from actual audio durations."""
+        self._recompute_timeline()
+        default_fps = float(self.state.get("video_defaults", {}).get("fps", 10) or 10)
+        idx_set = set(int(i) for i in seg_indices) if seg_indices is not None else None
+        updated: List[Dict[str, Any]] = []
+        for seg in self.state["segments"]:
+            if idx_set is not None and int(seg["idx"]) not in idx_set:
+                continue
+            fps = float(seg.get("fps") or default_fps)
+            req_dur = float(seg.get("audio_required_duration_sec") or seg.get("effective_duration_sec") or 3.3)
+            target_f = compute_target_frames_1p8k(req_dur, fps)
+            seg["frames"] = target_f
+            seg["duration_sec"] = round(target_f / fps, 4)
+            seg["target_frames_1p8k"] = target_f
+            updated.append({"seg_idx": seg["idx"], "frames": target_f, "audio_req_sec": round(req_dur, 3)})
+        self._recompute_timeline()
+        return updated
+
     def _run_generate_all(self, job: Dict[str, Any]) -> None:
         force = bool(job.get("force", False))
+        force_videos = bool(job.get("force_videos", False)) or force
+        force_audio = bool(job.get("force_audio", False)) or force
         video_only = bool(job.get("video_only", False))
         audio_only = bool(job.get("audio_only", False))
+        ts = self.state.get("timeline_settings") or {}
+        auto_frames = bool(
+            job.get(
+                "refit_frames_from_audio",
+                job.get("auto_frames_from_audio", ts.get("auto_frames_from_audio", True)),
+            )
+        )
 
         n_segs = len(self.state["segments"])
         n_lines = len(self.state["dialogues"])
-        total_units = (0 if audio_only else n_segs) + (0 if video_only else n_lines)
+        total_units = (0 if video_only else n_lines) + (0 if audio_only else n_segs)
         done_units = 0
 
+        # Stage 1 (Audio-First!): ALWAYS synthesize/ensure all dialogue WAVs FIRST (unless video_only=True)
+        if not video_only:
+            for dl in list(self.state["dialogues"]):
+                if self._cancel_event.is_set() or self._reload_interrupt_event.is_set():
+                    return
+                line_id = dl["id"]
+                with self._lock:
+                    cur_dl = self._get_dialogue_locked(line_id)
+                    already = (cur_dl.get("status") == "ready") and (self.studio_root / cur_dl["wav_rel"]).is_file()
+                if already and not force_audio:
+                    done_units += 1
+                    self._set_job_progress(
+                        "running",
+                        done_units / max(1, total_units),
+                        f"[Stage 1 配音先行] 跳过已就绪配音 {line_id}",
+                    )
+                    continue
+                self._set_job_progress(
+                    "running",
+                    done_units / max(1, total_units),
+                    f"[Stage 1 配音先行] 合成角色配音 {line_id} [{dl['character_id']}]",
+                    {"active_line": line_id, "stage": "audio"},
+                )
+                self._generate_one_dialogue(line_id)
+                done_units += 1
+                self._set_job_progress(
+                    "running",
+                    done_units / max(1, total_units),
+                    f"[Stage 1 配音先行] 配音 {line_id} 完成",
+                )
+
+        # Stage 1.5: Compute Audio-First auto-layout & native 1+8k frame counts BEFORE generating videos!
         if not audio_only:
+            with self._lock:
+                self._recompute_timeline()
+                if auto_frames:
+                    self._refit_segment_frames_from_audio_locked()
+            self._save_state()
+            if auto_frames:
+                self._append_event("timeline", "配音先行布局完成：已依据实测 WAV 时长自动更新 18 镜原生 1+8k 帧数。")
+
+            # Stage 2: Sequential continuous video generation
             for idx in range(1, n_segs + 1):
                 if self._cancel_event.is_set() or self._reload_interrupt_event.is_set():
                     return
                 with self._lock:
                     seg = self._get_segment_locked(idx)
                     already = (seg.get("status") == "ready") and (self.studio_root / seg["video_rel"]).is_file()
-                if already and not force:
+                if already and not force_videos:
                     done_units += 1
-                    self._set_job_progress("running", done_units / max(1, total_units), f"跳过已就绪镜头 seg_{idx:02d}")
+                    self._set_job_progress(
+                        "running",
+                        done_units / max(1, total_units),
+                        f"[Stage 2 以音定画] 跳过已就绪镜头 seg_{idx:02d}",
+                    )
                     continue
 
                 prev_tail_lat = (self.segments_dir / f"seg_{idx - 1:02d}.tail.lat") if idx > 1 else None
@@ -1396,32 +1649,16 @@ class DragonStudioEngine:
                     progress_span=1.0 / max(1, total_units),
                 )
                 done_units += 1
-                self._set_job_progress("running", done_units / max(1, total_units), f"镜头 seg_{idx:02d} 完成")
-
-        if not video_only:
-            for dl in list(self.state["dialogues"]):
-                if self._cancel_event.is_set() or self._reload_interrupt_event.is_set():
-                    return
-                line_id = dl["id"]
-                with self._lock:
-                    cur_dl = self._get_dialogue_locked(line_id)
-                    already = (cur_dl.get("status") == "ready") and (self.studio_root / cur_dl["wav_rel"]).is_file()
-                if already and not force:
-                    done_units += 1
-                    continue
                 self._set_job_progress(
                     "running",
                     done_units / max(1, total_units),
-                    f"合成角色配音 {line_id} [{dl['character_id']}]",
-                    {"active_line": line_id},
+                    f"[Stage 2 以音定画] 镜头 seg_{idx:02d} 完成",
                 )
-                self._generate_one_dialogue(line_id)
-                done_units += 1
-                self._set_job_progress("running", done_units / max(1, total_units), f"配音 {line_id} 完成")
 
     def _run_regen_segment(self, job: Dict[str, Any]) -> None:
         seg_idx = int(job["seg_idx"])
         mode = job.get("mode", "keep_ends")
+        refit_frames = bool(job.get("refit_frames_from_audio", False))
         n_segs = len(self.state["segments"])
 
         if mode == "cascade_from_here":
@@ -1438,7 +1675,10 @@ class DragonStudioEngine:
                     s["frame_boundary_from_prev"] = {}
                     s["video_metrics"] = {}
                     s["error"] = ""
-                self._recompute_timeline()
+                if refit_frames:
+                    self._refit_segment_frames_from_audio_locked(list(range(seg_idx, n_segs + 1)))
+                else:
+                    self._recompute_timeline()
             self._append_event("video", f"级联重拍: 已清除 seg_{seg_idx+1:02d}..seg_{n_segs:02d}，从 seg_{seg_idx:02d} 起顺序链式重生成。")
             self._save_state()
 
@@ -1457,6 +1697,10 @@ class DragonStudioEngine:
                     progress_span=1.0 / float(total),
                 )
         else:
+            if refit_frames:
+                with self._lock:
+                    self._refit_segment_frames_from_audio_locked([seg_idx])
+                self._save_state()
             # keep_ends: bidirectional boundary latent lock!
             prev_tail_lat = (self.segments_dir / f"seg_{seg_idx - 1:02d}.tail.lat") if seg_idx > 1 else None
             next_head_lat = (self.segments_dir / f"seg_{seg_idx + 1:02d}.head.lat") if seg_idx < n_segs else None
@@ -1506,10 +1750,21 @@ class DragonStudioEngine:
                 return d
         raise KeyError(f"Unknown dialogue id: {line_id}")
 
+    def _ordered_dialogues_locked(self) -> List[Dict[str, Any]]:
+        """Return dialogues sorted chronologically by (global_start, original_index)."""
+        return [
+            dl
+            for _, dl in sorted(
+                enumerate(self.state["dialogues"]),
+                key=lambda pair: (float(pair[1].get("global_start", 0.0)), pair[0]),
+            )
+        ]
+
     def request_segment_regenerate(self, seg_idx: int, body: Dict[str, Any]) -> Dict[str, Any]:
         mode = body.get("mode", "keep_ends")
         if mode not in ("keep_ends", "cascade_from_here"):
             raise ValueError("mode must be 'keep_ends' or 'cascade_from_here'")
+        refit_frames = bool(body.get("refit_frames_from_audio", False))
         with self._lock:
             seg = self._get_segment_locked(seg_idx)
             if "prompt" in body and str(body["prompt"]).strip():
@@ -1519,11 +1774,293 @@ class DragonStudioEngine:
             if "steps" in body and body["steps"] is not None:
                 seg["steps"] = max(1, min(50, int(body["steps"])))
             if "frames" in body and body["frames"] is not None:
-                seg["frames"] = max(9, min(97, int(body["frames"])))
+                seg["frames"] = max(9, min(121, int(body["frames"])))
+                fps = float(seg.get("fps") or self.state["video_defaults"].get("fps", 10) or 10)
+                seg["duration_sec"] = round(seg["frames"] / fps, 4)
             if "boundary_strength" in body and body["boundary_strength"] is not None:
                 seg["boundary_strength"] = max(0.0, min(1.0, float(body["boundary_strength"])))
+            if refit_frames:
+                self._refit_segment_frames_from_audio_locked([seg_idx])
         self._save_state()
-        return self.enqueue_job({"type": "regen_segment", "seg_idx": seg_idx, "mode": mode})
+        return self.enqueue_job(
+            {
+                "type": "regen_segment",
+                "seg_idx": seg_idx,
+                "mode": mode,
+                "refit_frames_from_audio": refit_frames,
+            }
+        )
+
+    def update_timeline_settings(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            ts = self.state.setdefault("timeline_settings", copy.deepcopy(DEFAULT_TIMELINE_SETTINGS))
+            for key in ("prevent_overlap", "auto_fit_shots", "auto_frames_from_audio", "auto_ripple_on_regen"):
+                if key in body and body[key] is not None:
+                    ts[key] = bool(body[key])
+            for key in ("lead_in_sec", "gap_sec", "tail_sec"):
+                if key in body and body[key] is not None:
+                    ts[key] = max(0.0, float(body[key]))
+            self._recompute_timeline()
+        self._save_state()
+        proj = self.get_project_view()
+        return {
+            "ok": True,
+            "timeline_settings": proj["timeline_settings"],
+            "summary": proj["summary"],
+            "total_duration_sec": proj["total_duration_sec"],
+            "project": proj,
+        }
+
+    def set_dialogue_timing(self, line_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Adjust a dialogue clip's timing in `single`, `ripple_shot`, or `ripple_all` mode."""
+        mode = str(body.get("mode") or "single")
+        if mode not in ("single", "ripple_shot", "ripple_all"):
+            raise ValueError("mode must be 'single', 'ripple_shot', or 'ripple_all'")
+        prevent_overlap = bool(body.get("prevent_overlap", True))
+        auto_fit_shots = bool(body.get("auto_fit_shots", True))
+
+        with self._lock:
+            self._recompute_timeline()
+            dl = self._get_dialogue_locked(line_id)
+            seg = self._get_segment_locked(int(dl["seg_idx"]))
+            old_start = float(dl.get("global_start", 0.0))
+            line_dur = float(dl.get("actual_duration_sec") or dl.get("duration_sec") or 1.6)
+            seg_start = float(seg.get("global_start", 0.0))
+
+            if body.get("delta_sec") is not None:
+                req_delta = float(body["delta_sec"])
+                req_start = old_start + req_delta
+            elif body.get("global_start") is not None:
+                req_start = float(body["global_start"])
+                req_delta = req_start - old_start
+            elif body.get("offset_sec") is not None:
+                req_start = seg_start + float(body["offset_sec"])
+                req_delta = req_start - old_start
+            else:
+                raise ValueError("Must provide 'global_start', 'offset_sec', or 'delta_sec'")
+
+            ordered = self._ordered_dialogues_locked()
+            pos = next(i for i, item in enumerate(ordered) if item["id"] == line_id)
+            prev_dl = ordered[pos - 1] if pos > 0 else None
+            next_dl = ordered[pos + 1] if pos + 1 < len(ordered) else None
+
+            shifted_ids: List[str] = []
+            if mode == "single":
+                min_start = 0.0
+                max_start: Optional[float] = None
+                if prevent_overlap:
+                    if prev_dl is not None:
+                        min_start = max(0.0, float(prev_dl.get("global_end", 0.0)) + 0.02)
+                    if next_dl is not None:
+                        max_start = float(next_dl.get("global_start", 0.0)) - line_dur - 0.02
+                        if max_start < min_start:
+                            # Already tight/overlapping before edit; allow staying in place or moving within legal room
+                            max_start = max(min_start, old_start)
+                new_start = max(min_start, req_start)
+                if max_start is not None:
+                    new_start = min(new_start, max_start)
+                eff_delta = new_start - old_start
+                dl["global_start"] = round(new_start, 4)
+                dl["global_end"] = round(new_start + line_dur, 4)
+                dl["timing_locked"] = True
+                shifted_ids.append(dl["id"])
+
+            elif mode == "ripple_shot":
+                target_seg_idx = int(dl["seg_idx"])
+                # Target + all later lines in the SAME shot
+                block = [item for item in ordered[pos:] if int(item["seg_idx"]) == target_seg_idx]
+                block_ids = {item["id"] for item in block}
+                next_after_block = next((item for item in ordered[pos + 1 :] if item["id"] not in block_ids), None)
+
+                min_delta = -old_start
+                max_delta: Optional[float] = None
+                if prevent_overlap:
+                    if prev_dl is not None:
+                        min_delta = max(min_delta, (float(prev_dl.get("global_end", 0.0)) + 0.02) - old_start)
+                    if next_after_block is not None:
+                        last_end = max(float(item.get("global_end", 0.0)) for item in block)
+                        max_delta = (float(next_after_block.get("global_start", 0.0)) - 0.02) - last_end
+                        if max_delta < min_delta:
+                            max_delta = max(min_delta, 0.0)
+                eff_delta = max(min_delta, req_delta)
+                if max_delta is not None:
+                    eff_delta = min(eff_delta, max_delta)
+                for item in block:
+                    item_dur = float(item.get("actual_duration_sec") or item.get("duration_sec") or 1.6)
+                    ns = max(0.0, float(item.get("global_start", 0.0)) + eff_delta)
+                    item["global_start"] = round(ns, 4)
+                    item["global_end"] = round(ns + item_dur, 4)
+                    item["timing_locked"] = True
+                    shifted_ids.append(item["id"])
+
+            else:  # ripple_all
+                block = ordered[pos:]
+                min_delta = -old_start
+                if prevent_overlap and prev_dl is not None:
+                    min_delta = max(min_delta, (float(prev_dl.get("global_end", 0.0)) + 0.02) - old_start)
+                eff_delta = max(min_delta, req_delta)
+                for item in block:
+                    item_dur = float(item.get("actual_duration_sec") or item.get("duration_sec") or 1.6)
+                    ns = max(0.0, float(item.get("global_start", 0.0)) + eff_delta)
+                    item["global_start"] = round(ns, 4)
+                    item["global_end"] = round(ns + item_dur, 4)
+                    item["timing_locked"] = True
+                    shifted_ids.append(item["id"])
+
+            ts = self.state.setdefault("timeline_settings", copy.deepcopy(DEFAULT_TIMELINE_SETTINGS))
+            ts["prevent_overlap"] = prevent_overlap
+            ts["auto_fit_shots"] = auto_fit_shots
+            ts["custom_layout_active"] = True
+            self._recompute_timeline()
+            dl_snapshot = copy.deepcopy(self._get_dialogue_locked(line_id))
+
+        self._append_event(
+            "timeline",
+            f"调整台词时序 {line_id} ({mode}, Δ={eff_delta:+.3f}s, 影响 {len(shifted_ids)} 句, 防重叠={prevent_overlap})",
+        )
+        self._save_state()
+        proj = self.get_project_view()
+        return {
+            "ok": True,
+            "line_id": line_id,
+            "mode": mode,
+            "effective_delta_sec": round(eff_delta, 4),
+            "clamped": abs(eff_delta - req_delta) > 1e-4,
+            "shifted_count": len(shifted_ids),
+            "shifted_ids": shifted_ids,
+            "dialogue": dl_snapshot,
+            "segments": proj["segments"],
+            "dialogues": proj["dialogues"],
+            "summary": proj["summary"],
+            "total_duration_sec": proj["total_duration_sec"],
+            "project": proj,
+        }
+
+    def ripple_shift_timeline(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Bulk-shift all dialogues at/after `from_line_id` or `from_time_sec` by `delta_sec` (+/-)."""
+        if body.get("delta_sec") is None:
+            raise ValueError("delta_sec is required")
+        req_delta = float(body["delta_sec"])
+        from_line_id = body.get("from_line_id")
+        from_time_sec = body.get("from_time_sec")
+        auto_fit_shots = bool(body.get("auto_fit_shots", True))
+
+        with self._lock:
+            self._recompute_timeline()
+            ts = self.state.setdefault("timeline_settings", copy.deepcopy(DEFAULT_TIMELINE_SETTINGS))
+            prevent_overlap = bool(body.get("prevent_overlap", ts.get("prevent_overlap", True)))
+            ordered = self._ordered_dialogues_locked()
+
+            if from_line_id:
+                self._get_dialogue_locked(str(from_line_id))  # raises KeyError if unknown
+                start_pos = next(i for i, item in enumerate(ordered) if item["id"] == str(from_line_id))
+            elif from_time_sec is not None:
+                anchor_t = float(from_time_sec)
+                start_pos = next(
+                    (i for i, item in enumerate(ordered) if float(item.get("global_start", 0.0)) >= anchor_t - 1e-4),
+                    len(ordered),
+                )
+            else:
+                start_pos = 0
+
+            block = ordered[start_pos:]
+            if not block:
+                proj = self.get_project_view()
+                return {
+                    "ok": True,
+                    "effective_delta_sec": 0.0,
+                    "clamped": False,
+                    "shifted_count": 0,
+                    "shifted_ids": [],
+                    "segments": proj["segments"],
+                    "dialogues": proj["dialogues"],
+                    "summary": proj["summary"],
+                    "total_duration_sec": proj["total_duration_sec"],
+                    "project": proj,
+                }
+
+            first_start = float(block[0].get("global_start", 0.0))
+            min_delta = -first_start
+            if prevent_overlap and start_pos > 0:
+                prev_end = float(ordered[start_pos - 1].get("global_end", 0.0))
+                min_delta = max(min_delta, (prev_end + 0.02) - first_start)
+            eff_delta = max(min_delta, req_delta)
+
+            shifted_ids: List[str] = []
+            for item in block:
+                item_dur = float(item.get("actual_duration_sec") or item.get("duration_sec") or 1.6)
+                ns = max(0.0, float(item.get("global_start", 0.0)) + eff_delta)
+                item["global_start"] = round(ns, 4)
+                item["global_end"] = round(ns + item_dur, 4)
+                item["timing_locked"] = True
+                shifted_ids.append(item["id"])
+
+            ts["auto_fit_shots"] = auto_fit_shots
+            ts["prevent_overlap"] = prevent_overlap
+            ts["custom_layout_active"] = True
+            self._recompute_timeline()
+
+        self._append_event(
+            "timeline",
+            f"批量涟漪整体偏移: Δ={eff_delta:+.3f}s (共 {len(shifted_ids)} 句台词)",
+        )
+        self._save_state()
+        proj = self.get_project_view()
+        return {
+            "ok": True,
+            "effective_delta_sec": round(eff_delta, 4),
+            "clamped": abs(eff_delta - req_delta) > 1e-4,
+            "shifted_count": len(shifted_ids),
+            "shifted_ids": shifted_ids,
+            "segments": proj["segments"],
+            "dialogues": proj["dialogues"],
+            "summary": proj["summary"],
+            "total_duration_sec": proj["total_duration_sec"],
+            "project": proj,
+        }
+
+    def auto_pack_timeline(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Clear all timing_locked flags, pack all dialogues Audio-First with 0 overlap, and optionally sync seg['frames']."""
+        lead_in_sec = max(0.0, float(body.get("lead_in_sec", 0.18)))
+        gap_sec = max(0.0, float(body.get("gap_sec", 0.22)))
+        tail_sec = max(0.0, float(body.get("tail_sec", 0.22)))
+        sync_video_frames = bool(body.get("sync_video_frames", True))
+
+        with self._lock:
+            ts = self.state.setdefault("timeline_settings", copy.deepcopy(DEFAULT_TIMELINE_SETTINGS))
+            ts["lead_in_sec"] = lead_in_sec
+            ts["gap_sec"] = gap_sec
+            ts["tail_sec"] = tail_sec
+            ts["prevent_overlap"] = True
+            ts["auto_fit_shots"] = True
+            ts["custom_layout_active"] = False
+            for dl in self.state["dialogues"]:
+                dl["timing_locked"] = False
+            self._recompute_timeline()
+            # Sync each dialogue's offset_sec to packed effective_offset_sec
+            for dl in self.state["dialogues"]:
+                dl["offset_sec"] = dl["effective_offset_sec"]
+            if sync_video_frames:
+                self._refit_segment_frames_from_audio_locked()
+            else:
+                self._recompute_timeline()
+
+        self._append_event(
+            "timeline",
+            f"一键按配音顺排完成 (lead={lead_in_sec}s, gap={gap_sec}s, tail={tail_sec}s, sync_frames={sync_video_frames}, 0 重叠)",
+        )
+        self._save_state()
+        proj = self.get_project_view()
+        return {
+            "ok": True,
+            "overlapping_dialogue_pairs": proj["summary"].get("overlapping_dialogue_pairs", 0),
+            "total_duration_sec": proj["total_duration_sec"],
+            "segments": proj["segments"],
+            "dialogues": proj["dialogues"],
+            "summary": proj["summary"],
+            "timeline_settings": proj["timeline_settings"],
+            "project": proj,
+        }
 
     def request_dialogue_regenerate(self, line_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
@@ -1710,44 +2247,132 @@ class DragonStudioEngine:
 
         with self._lock:
             self._recompute_timeline()
-            ready_segs = [s for s in self.state["segments"] if s.get("status") == "ready" and (self.studio_root / s["video_rel"]).is_file()]
+            segs_ordered = sorted(self.state["segments"], key=lambda s: int(s["idx"]))
+            ready_segs = [
+                copy.deepcopy(s)
+                for s in segs_ordered
+                if s.get("status") == "ready" and (self.studio_root / s["video_rel"]).is_file()
+            ]
             if not ready_segs:
                 raise RuntimeError("暂无已生成的视频镜头，请先运行全剧生成。")
-            ready_lines = [d for d in self.state["dialogues"] if d.get("status") == "ready" and (self.studio_root / d["wav_rel"]).is_file()]
+            all_segs_ready = len(ready_segs) == len(segs_ordered)
+            ready_lines = [
+                copy.deepcopy(d)
+                for d in self.state["dialogues"]
+                if d.get("status") == "ready" and (self.studio_root / d["wav_rel"]).is_file()
+            ]
             char_map = {c["id"]: c["name"].split("·")[0] for c in self.state["characters"]}
             all_lines = copy.deepcopy(self.state["dialogues"])
-            total_dur = float(self.state.get("total_duration_sec", 60.0))
+            overlap_pairs = int(self.state.get("summary", {}).get("overlapping_dialogue_pairs", 0))
 
-        self._set_job_progress("running", 0.15, f"正在准备 {len(ready_segs)} 段视频与 {len(ready_lines)} 句角色对白合成...")
+        # Compute exact per-segment export timeline offsets (identical to global_start when all 18 shots are ready)
+        export_seg_starts: Dict[int, float] = {}
+        export_t = 0.0
+        for s in ready_segs:
+            export_seg_starts[int(s["idx"])] = export_t
+            eff_d = float(s.get("effective_duration_sec") or s.get("actual_duration_sec") or s.get("duration_sec") or 3.3)
+            export_t += eff_d
+        export_total_dur = export_t
 
-        # 1) Write SRT subtitles file
+        export_lines: List[Tuple[Dict[str, Any], float]] = []
+        for dl in ready_lines:
+            s_idx = int(dl["seg_idx"])
+            if s_idx not in export_seg_starts:
+                continue
+            if all_segs_ready:
+                dl_start = max(0.0, float(dl.get("global_start", 0.0)))
+            else:
+                dl_start = max(
+                    0.0,
+                    export_seg_starts[s_idx]
+                    + float(dl.get("effective_offset_sec", dl.get("offset_sec", 0.0))),
+                )
+            export_lines.append((dl, dl_start))
+        export_lines.sort(key=lambda pair: pair[1])
+
+        max_export_audio_end = max(
+            (
+                st + float(dl.get("actual_duration_sec") or dl.get("duration_sec") or 1.6)
+                for dl, st in export_lines
+            ),
+            default=0.0,
+        )
+        final_target_dur = max(export_total_dur, max_export_audio_end)
+
+        self._set_job_progress(
+            "running",
+            0.15,
+            f"正在弹性拉伸拼接 {len(ready_segs)} 段视频 ({export_total_dur:.2f}s) 与 {len(export_lines)} 句角色对白...",
+        )
+
+        # 1) Write SRT subtitles file (sorted chronologically)
         srt_path = self.exports_dir / "dragon_king_18shots.srt"
+        srt_lines_sorted = sorted(all_lines, key=lambda d: float(d.get("global_start", 0.0)))
         srt_blocks: List[str] = []
-        for idx, dl in enumerate(all_lines, 1):
+        for idx, dl in enumerate(srt_lines_sorted, 1):
             t0 = float(dl.get("global_start", 0.0))
-            t1 = max(t0 + 0.6, float(dl.get("global_end", t0 + 1.5)))
+            t1 = max(t0 + 0.4, float(dl.get("global_end", t0 + 1.5)))
             speaker = char_map.get(dl["character_id"], dl["character_id"])
             srt_blocks.append(f"{idx}\n{format_srt_time(t0)} --> {format_srt_time(t1)}\n{speaker}：{dl['text']}\n")
         srt_path.write_text("\n".join(srt_blocks), encoding="utf-8")
 
-        # 2) Stitch video clips via ffmpeg concat filter (guarantees exact frame-rate/resolution uniform timeline)
+        # 2) Smoothly time-stretch each ready shot to its exact effective_duration_sec (setpts + fps=24) & concat
         video_only_mp4 = self.exports_dir / "dragon_king_video_only.tmp.mp4"
-        concat_list = self.exports_dir / "concat_list.txt"
-        concat_list.write_text(
-            "".join(f"file '{(self.studio_root / s['video_rel']).resolve()}'\n" for s in ready_segs),
-            encoding="utf-8",
-        )
-        cmd_v = [
-            "ffmpeg",
-            "-y",
-            "-v",
-            "error",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            str(concat_list),
+        cmd_v: List[str] = ["ffmpeg", "-y", "-v", "error"]
+        v_filters: List[str] = []
+        v_labels: List[str] = []
+
+        # Determine uniform output dimensions across all ready shots so concat never fails on mixed resolutions
+        dims = [
+            (int((s.get("video_metrics") or {}).get("width") or 0), int((s.get("video_metrics") or {}).get("height") or 0))
+            for s in ready_segs
+        ]
+        non_zero_dims = [d for d in dims if d[0] > 0 and d[1] > 0]
+        need_scale = len(set(non_zero_dims)) > 1
+        target_w, target_h = non_zero_dims[0] if non_zero_dims else (512, 320)
+
+        for i, s in enumerate(ready_segs):
+            vp = (self.studio_root / s["video_rel"]).resolve()
+            cmd_v += ["-i", str(vp)]
+            fps_s = float(s.get("fps") or 10.0)
+            raw_vid_dur = max(
+                0.05,
+                float(s.get("raw_video_duration_sec") or s.get("actual_duration_sec") or s.get("duration_sec") or (s["frames"] / fps_s)),
+            )
+            effective_dur = max(raw_vid_dur, float(s.get("effective_duration_sec") or raw_vid_dur))
+            # If this is the final shot and an un-fitted manual audio line extends past video end, hold last frame cleanly
+            if i == len(ready_segs) - 1 and final_target_dur > export_total_dur + 0.02:
+                effective_dur += final_target_dur - export_total_dur
+            stretch = max(0.25, effective_dur / raw_vid_dur)
+            pad_extra = max(0.25, effective_dur - raw_vid_dur * stretch + 0.25)
+            chain = [
+                f"setpts={stretch:.6f}*PTS",
+                "fps=24",
+                f"tpad=stop_mode=clone:stop_duration={pad_extra:.4f}",
+                f"trim=duration={effective_dur:.6f}",
+                "setpts=PTS-STARTPTS",
+            ]
+            if need_scale:
+                chain.append(
+                    f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+                    f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2"
+                )
+            chain.append("setsar=1")
+            lbl = f"[v{i}]"
+            v_filters.append(f"[{i}:v]{','.join(chain)}{lbl}")
+            v_labels.append(lbl)
+
+        if len(ready_segs) == 1:
+            v_map = v_labels[0]
+        else:
+            v_filters.append(f"{''.join(v_labels)}concat=n={len(ready_segs)}:v=1:a=0[vout]")
+            v_map = "[vout]"
+
+        cmd_v += [
+            "-filter_complex",
+            ";".join(v_filters),
+            "-map",
+            v_map,
             "-c:v",
             "libx264",
             "-preset",
@@ -1759,32 +2384,34 @@ class DragonStudioEngine:
             "-an",
             str(video_only_mp4),
         ]
-        rc, err = self._run_subprocess(cmd_v, timeout_sec=300)
+        rc, err = self._run_subprocess(cmd_v, timeout_sec=600)
         if rc != 0 or not video_only_mp4.is_file():
-            raise RuntimeError(f"ffmpeg 视频拼接失败: {err[-300:]}")
+            raise RuntimeError(f"ffmpeg 弹性视频拼接失败: {err[-300:]}")
 
-        self._set_job_progress("running", 0.60, "正在按精确时间轴混音全部角色对白...")
+        self._set_job_progress("running", 0.60, "正在按精确时间轴全音量混音全部角色对白...")
 
-        # 3) Mix all loose dialogue WAV tracks at exact global timestamps (adelay + amix) + mux into final MP4
+        # 3) Mix all loose dialogue WAV tracks at exact global timestamps (adelay + amix normalize=0 + alimiter)
         final_mp4 = self.exports_dir / "dragon_king_18shots.mp4"
         tmp_final_mp4 = self.exports_dir / "dragon_king_18shots.tmp.mp4"
 
-        if ready_lines:
+        if export_lines:
             cmd_mix: List[str] = ["ffmpeg", "-y", "-v", "error", "-i", str(video_only_mp4)]
-            # Silent base bed so timeline length matches full video even if no voice at start/end
-            cmd_mix += ["-f", "lavfi", "-t", f"{total_dur + 0.5:.3f}", "-i", "anullsrc=r=24000:cl=stereo"]
+            # Silent base bed matching exact final_target_dur so timeline length is exact
+            cmd_mix += ["-f", "lavfi", "-t", f"{final_target_dur + 0.25:.4f}", "-i", "anullsrc=r=24000:cl=stereo"]
             filter_parts: List[str] = []
             mix_labels: List[str] = ["[1:a]"]
-            for i, dl in enumerate(ready_lines):
+            for i, (dl, dl_start) in enumerate(export_lines):
                 in_idx = i + 2
                 cmd_mix += ["-i", str((self.studio_root / dl["wav_rel"]).resolve())]
-                delay_ms = max(0, int(round(float(dl.get("global_start", 0.0)) * 1000.0)))
+                delay_ms = max(0, int(round(dl_start * 1000.0)))
                 lbl = f"[a{i}]"
-                filter_parts.append(f"[{in_idx}:a]aresample=24000,aformat=channel_layouts=stereo,adelay={delay_ms}|{delay_ms}{lbl}")
+                filter_parts.append(
+                    f"[{in_idx}:a]aresample=24000,pan=stereo|c0=c0|c1=c0,adelay={delay_ms}|{delay_ms}{lbl}"
+                )
                 mix_labels.append(lbl)
             n_mix = len(mix_labels)
             filter_parts.append(
-                f"{''.join(mix_labels)}amix=inputs={n_mix}:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
+                f"{''.join(mix_labels)}amix=inputs={n_mix}:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95:level=0[aout]"
             )
             cmd_mix += [
                 "-filter_complex",
@@ -1836,13 +2463,16 @@ class DragonStudioEngine:
                 "mp4_rel": "exports/dragon_king_18shots.mp4",
                 "srt_rel": "exports/dragon_king_18shots.srt",
                 "size_bytes": final_mp4.stat().st_size,
-                "duration_sec": vm.get("duration_sec", total_dur),
+                "duration_sec": vm.get("duration_sec", round(final_target_dur, 4)),
+                "expected_duration_sec": round(final_target_dur, 4),
                 "segments_included": len(ready_segs),
-                "dialogues_included": len(ready_lines),
+                "dialogues_included": len(export_lines),
+                "overlapping_dialogue_pairs": overlap_pairs,
                 "updated_at": now_iso(),
             }
         self._append_event(
             "export",
-            f"成片导出成功: dragon_king_18shots.mp4 ({final_mp4.stat().st_size / (1024*1024):.2f} MiB, {len(ready_segs)} 镜 + {len(ready_lines)} 句配音)",
+            f"成片导出成功: dragon_king_18shots.mp4 ({final_mp4.stat().st_size / (1024*1024):.2f} MiB, "
+            f"{vm.get('duration_sec', final_target_dur):.2f}s, {len(ready_segs)} 镜 + {len(export_lines)} 句配音, 重叠={overlap_pairs})",
         )
         self._save_state()

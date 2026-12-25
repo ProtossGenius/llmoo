@@ -9,11 +9,11 @@
     "width": 512,
     "height": 320,
     "fps": 10,
-    "steps": 8,
-    "distilled": true,
-    "scheduler": "ltx_distilled",
-    "cfg": 1.0,
-    "teacache": 0.15,
+    "steps": 20,
+    "distilled": false,
+    "scheduler": "euler",
+    "cfg": 3.0,
+    "teacache": 0.05,
     "boundary_strength": 0.92
   },
   "voice_presets": [
@@ -200,7 +200,7 @@
       ],
       "frames": 33,
       "fps": 10,
-      "steps": 8,
+      "steps": 20,
       "seed": 7901,
       "prompt": "Wide dramatic dawn shot atop misty Qingyun Mountain stone terrace above golden sea of clouds, 70-year-old Taoist grandmaster with long white eyebrows and flowing silver beard in weathered indigo Taoist robes laughs heartily and playfully kicks 26-year-old Chinese young man Lin Xuan in faded ash-grey linen tunic and dark cloth trousers down the stone cloud steps while tossing a red brocade marriage scroll into his hand, dynamic tracking camera following Lin Xuan descending into swirling warm golden mist"
     },
@@ -215,7 +215,7 @@
       ],
       "frames": 33,
       "fps": 10,
-      "steps": 8,
+      "steps": 20,
       "seed": 7902,
       "prompt": "Seamless transition from swirling warm golden light into a grand chandelier-lit Jiangcheng Su family marble banquet hall, 26-year-old Chinese young man Lin Xuan in faded ash-grey linen tunic and dark cloth trousers walks calmly across polished marble holding the red brocade marriage scroll, stark visual contrast against wealthy guests, 24-year-old graceful Chinese young woman Su Qingxue in an elegant pure-white tailored silk midi dress turns with surprised eyes"
     },
@@ -231,7 +231,7 @@
       ],
       "frames": 41,
       "fps": 10,
-      "steps": 8,
+      "steps": 20,
       "seed": 7903,
       "prompt": "Medium dramatic shot inside the chandelier-lit Su family marble banquet hall, 50-year-old haughty Chinese wealthy woman Wang Meifeng with updo hair, emerald jade necklace, diamond earrings and purple silk qipao with fur shawl snatches the red brocade marriage scroll from ash-grey linen-clad Lin Xuan, sneers with bitter contempt and aggressively flings the scroll onto the marble floor while white-dressed Su Qingxue watches anxiously"
     },
@@ -247,7 +247,7 @@
       ],
       "frames": 33,
       "fps": 10,
-      "steps": 8,
+      "steps": 20,
       "seed": 7904,
       "prompt": "Urgent cinematic push inside the Su family marble banquet hall, 75-year-old dignified silver-haired patriarch Su Zhennan in a dark burgundy embroidered silk Tang suit suddenly clutches his chest in acute agony, pale with sweat, collapsing onto a grand leather sofa as graceful white-dressed Su Qingxue rushes desperately to catch him while banquet guests gasp in alarm"
     },
@@ -263,7 +263,7 @@
       ],
       "frames": 41,
       "fps": 10,
-      "steps": 8,
+      "steps": 20,
       "seed": 7905,
       "prompt": "Medium tracking shot in the chandelier-lit Su family hall, 32-year-old arrogant Chinese male doctor Zhao Mingcheng with slicked-back hair, gold-rimmed spectacles, crisp white medical coat over navy suit and red tie strides proudly through the parted crowd holding a gleaming silver syringe case, adjusting his glasses and raising a shining syringe with a smug boastful smile"
     },
@@ -279,7 +279,7 @@
       ],
       "frames": 41,
       "fps": 10,
-      "steps": 8,
+      "steps": 20,
       "seed": 7906,
       "prompt": "Tense dramatic two-shot beside the sofa in the Su family marble hall, 26-year-old ash-grey linen-clad Lin Xuan steps forward with piercing solemn eyes and firmly blocks white-coated doctor Zhao Mingcheng's raised syringe wrist, while purple-qipao Wang Meifeng furiously points at Lin Xuan's face shouting in outrage as Zhao Mingcheng smirks disdainfully"
     },
@@ -294,7 +294,7 @@
       ],
       "frames": 33,
       "fps": 10,
-      "steps": 8,
+      "steps": 20,
       "seed": 7907,
       "prompt": "Dramatic close-medium shot beside the marble hall sofa, arrogant white-coated doctor Zhao Mingcheng shoves Lin Xuan aside and injects the gleaming syringe into burgundy-Tang-suit patriarch Su Zhennan's arm, moments later the silver-haired elder's eyes snap open unnaturally wide as he gasps and sits upright under tense golden chandelier light"
     },
@@ -311,7 +311,7 @@
       ],
       "frames": 41,
       "fps": 10,
-      "steps": 8,
+      "steps": 20,
       "seed": 7908,
       "prompt": "Wide reaction shot in the grand Su family marble banquet hall, wealthy Su family relatives burst into relieved applause and mocking laughter pointing scornfully at Lin Xuan, purple-qipao Wang Meifeng beams proudly beside smug white-coated doctor Zhao Mingcheng, while ash-grey linen-clad Lin Xuan stands utterly composed with hands behind his back"
     },
@@ -325,7 +325,7 @@
       ],
       "frames": 33,
       "fps": 10,
-      "steps": 8,
+      "steps": 20,
       "seed": 7909,
       "prompt": "Intense cinematic close-medium shot of 26-year-old Lin Xuan in faded ash-grey linen tunic under dramatic chiaroscuro chandelier rim lighting, calmly shrugging his shoulders with cold amusement, raising his right hand and deliberately counting down folding three fingers one by one in an ominous slow rhythm"
     },
@@ -341,7 +341,7 @@
       ],
       "frames": 41,
       "fps": 10,
-      "steps": 8,
+      "steps": 20,
       "seed": 7910,
       "prompt": "High-drama chaotic shot in the Su family marble hall, silver-haired patriarch Su Zhennan in burgundy Tang suit violently convulses, spits dark black blood onto the polished marble floor and collapses unconscious, arrogant white-coated doctor Zhao Mingcheng drops his syringe and scrambles backward onto the floor trembling in sheer terror while white-dressed Su Qingxue cries out desperately"
     },
@@ -357,7 +357,7 @@
       ],
       "frames": 41,
       "fps": 10,
-      "steps": 8,
+      "steps": 20,
       "seed": 7911,
       "prompt": "Emotional low-angle dramatic shot inside the grand Su family marble hall, 24-year-old graceful Su Qingxue in her pure-white silk midi dress drops onto both knees before ash-grey linen-clad Lin Xuan with tears streaming down her face, panicked Su family relatives kneel behind her begging desperately while Lin Xuan gazes down calmly"
     },
@@ -372,7 +372,7 @@
       ],
       "frames": 41,
       "fps": 10,
-      "steps": 8,
+      "steps": 20,
       "seed": 7912,
       "prompt": "Heroic intense close-medium shot in the Su family hall, ash-grey linen-clad Lin Xuan's expression turns razor-sharp and solemn as he unrolls a cloth needle pouch and swiftly flicks nine gleaming golden acupuncture needles with precision into burgundy-Tang-suit patriarch Su Zhennan's chest meridians, subtle warm golden qi shimmer radiating as Su Zhennan regains healthy color and breathes steadily"
     },
@@ -387,7 +387,7 @@
       ],
       "frames": 41,
       "fps": 10,
-      "steps": 8,
+      "steps": 20,
       "seed": 7913,
       "prompt": "Sharp dramatic medium shot in the opulent Su family marble hall, 50-year-old purple-qipao Wang Meifeng with emerald jade necklace instantly flips ungrateful and arrogant again, tears a five-million-yuan bank cheque and aggressively slaps and flings it against ash-grey linen-clad Lin Xuan's chest with a sneering dismissive glare"
     },
@@ -402,7 +402,7 @@
       ],
       "frames": 33,
       "fps": 10,
-      "steps": 8,
+      "steps": 20,
       "seed": 7914,
       "prompt": "Explosive cinematic entrance inside the Su family marble hall, massive carved mahogany double doors blast wide open backlit by golden spotlights, commanding 27-year-old heiress Yan Qingcheng with sculpted wavy dark hair and dramatic floor-length haute-couture crimson evening gown storms in and delivers a ferocious high-heel flying kick sending purple-qipao Wang Meifeng sprawling across the polished marble floor"
     },
@@ -417,7 +417,7 @@
       ],
       "frames": 41,
       "fps": 10,
-      "steps": 8,
+      "steps": 20,
       "seed": 7915,
       "prompt": "Grand symmetrical wide shot down the marble aisle of the Su family hall, eight disciplined muscular bodyguards in tailored black suits and dark sunglasses march in precision formation, drop onto one knee in unison, and snap open eight gleaming brushed-titanium briefcases overflowing with crisp bundles of cash, glowing gold bullion bars, and an ancient crimson blood-ginseng root in black velvet"
     },
@@ -433,7 +433,7 @@
       ],
       "frames": 41,
       "fps": 10,
-      "steps": 8,
+      "steps": 20,
       "seed": 7916,
       "prompt": "Majestic cinematic medium-wide shot under warm golden chandelier beams, 27-year-old heiress Yan Qingcheng in her flowing floor-length crimson evening gown sweeps past the stunned Su family and drops gracefully onto both knees directly before ash-grey linen-clad Lin Xuan with head bowed in utmost reverence, eight black-suited bodyguards bowing in unison behind her"
     },
@@ -450,7 +450,7 @@
       ],
       "frames": 33,
       "fps": 10,
-      "steps": 8,
+      "steps": 20,
       "seed": 7917,
       "prompt": "Dynamic sweeping reaction shot across the chandelier-lit Su family marble hall, purple-qipao Wang Meifeng sits stunned on the floor pale with shock, white-dressed Su Qingxue covers her mouth with wide awestruck eyes, silver-haired patriarch Su Zhennan rises in deep reverence, and all wealthy guests stare in breathless disbelief"
     },
@@ -465,7 +465,7 @@
       ],
       "frames": 41,
       "fps": 10,
-      "steps": 8,
+      "steps": 20,
       "seed": 7918,
       "prompt": "Iconic epic slow push-in close-up of 26-year-old Dragon King Lin Xuan standing tall in his faded ash-grey linen tunic with hands clasped behind his back, dramatic golden halo rim light crowning his sharp jawline while crimson-gowned Yan Qingcheng and kneeling guards softly blur in warm bokeh behind him, the corner of Lin Xuan's mouth slowly curling upward into the legendary confident crooked Dragon King smirk, triumphant cinematic freeze"
     }

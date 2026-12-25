@@ -239,14 +239,92 @@
     display: flex; align-items: center; justify-content: center;
   }
   .nle-audio-pill {
-    position: absolute; top: 2px; bottom: 2px; border-radius: 5px; cursor: pointer;
+    position: absolute; top: 2px; bottom: 2px; border-radius: 5px; cursor: grab;
     padding: 0 6px; font-size: 10.5px; font-weight: 600; color: #090d16;
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    display: flex; align-items: center; gap: 4px; opacity: 0.9;
+    display: flex; align-items: center; gap: 4px; opacity: 0.92;
     border: 1px solid rgba(255,255,255,0.28);
+    touch-action: none; user-select: none; -webkit-user-select: none;
+    will-change: transform;
   }
-  .nle-audio-pill.pending { opacity: 0.45; border-style: dashed; }
+  .nle-audio-pill.pending { opacity: 0.48; border-style: dashed; }
   .nle-audio-pill:hover { opacity: 1; z-index: 6; }
+  .nle-audio-pill.selected {
+    opacity: 1; z-index: 9;
+    box-shadow: 0 0 0 2px #ffffff, 0 0 12px rgba(245,158,11,0.55);
+  }
+  .nle-audio-pill.dragging {
+    cursor: grabbing; opacity: 1; z-index: 25;
+    box-shadow: 0 0 0 2px #fff, 0 8px 20px rgba(0,0,0,0.65);
+  }
+  .nle-audio-pill.ripple-ghost {
+    z-index: 20; opacity: 0.96;
+    outline: 2px dashed #38bdf8; outline-offset: 1px;
+  }
+  .nle-snap-line {
+    position: absolute; top: 0; bottom: 0; width: 2px; background: #38bdf8;
+    z-index: 22; pointer-events: none; display: none;
+    box-shadow: 0 0 10px rgba(56,189,248,0.95);
+  }
+  .nle-drag-hud {
+    position: fixed; z-index: 100; display: none; pointer-events: none;
+    background: rgba(8, 13, 28, 0.95); border: 1px solid var(--accent);
+    color: #fff; padding: 5px 10px; border-radius: 8px;
+    font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.6); white-space: nowrap;
+  }
+  .nle-toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; margin-bottom: 10px; padding: 9px 10px;
+    background: #0a1020; border: 1px solid var(--border); border-radius: 10px;
+  }
+  .nle-toolbar-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .mode-pill {
+    border: 1px solid var(--border); background: var(--card2); color: var(--muted);
+    padding: 5px 10px; border-radius: 8px; cursor: pointer; font-size: 12px; font-weight: 700;
+    transition: all 0.14s; white-space: nowrap;
+  }
+  .mode-pill:hover { color: var(--text); border-color: var(--border-hi); }
+  .mode-pill.active {
+    background: linear-gradient(135deg, rgba(245,158,11,0.22), rgba(79,140,255,0.22));
+    border-color: var(--accent); color: #fff;
+  }
+  .toggle-pill {
+    border: 1px solid var(--border); background: #0f172a; color: var(--muted);
+    padding: 5px 10px; border-radius: 8px; cursor: pointer; font-size: 12px; font-weight: 600;
+    white-space: nowrap;
+  }
+  .toggle-pill.on { background: rgba(34,197,94,0.14); border-color: rgba(34,197,94,0.5); color: #86efac; }
+  .toggle-pill.off { background: rgba(244,63,94,0.14); border-color: rgba(244,63,94,0.45); color: #fda4af; }
+
+  .nle-inspector {
+    margin-top: 12px; padding: 12px; border-radius: 10px;
+    background: #0a1020; border: 1px solid var(--border-hi);
+  }
+  .insp-head {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; margin-bottom: 10px;
+  }
+  .insp-grid {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 10px;
+  }
+  .insp-field label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 3px; font-weight: 700; }
+  .insp-field input { padding: 6px 8px; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  .insp-field input[readonly] { opacity: 0.72; background: #070b15; }
+  .batch-ripple-bar {
+    margin-top: 10px; padding: 10px 12px; border-radius: 9px;
+    background: rgba(79,140,255,0.08); border: 1px solid rgba(79,140,255,0.32);
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  }
+  .audio-fit-box {
+    margin-top: 8px; padding: 8px 10px; border-radius: 8px;
+    background: rgba(245,158,11,0.09); border: 1px solid rgba(245,158,11,0.35);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 12px;
+  }
+  @media (max-width: 768px) {
+    .insp-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
   .nle-playhead {
     position: absolute; top: 0; bottom: 0; width: 2px; background: #f43f5e;
     z-index: 15; pointer-events: none; box-shadow: 0 0 8px rgba(244,63,94,0.8);
@@ -429,8 +507,11 @@
           <span>🎬 导演控制台</span>
           <a href="/STORYBOARD.md" target="_blank" style="font-size:11.5px">📖 完整剧本</a>
         </div>
-        <div class="btn-row" style="margin-bottom:10px">
-          <button class="btn btn-primary" style="flex:1" onclick="startGenerateAll({})">🚀 一键生成 18 镜 + 全部配音</button>
+        <div class="btn-row" style="margin-bottom:8px">
+          <button class="btn btn-primary" style="flex:1" onclick="startGenerateAll({auto_frames_from_audio:true})">🚀 一键配音先行生成全剧 (18镜 + 37音)</button>
+        </div>
+        <div class="btn-row" style="margin-bottom:8px">
+          <button class="btn btn-ok btn-sm" style="flex:1" onclick="regenAllVideos()">🔄 重拍全部18镜视频 (按配音1+8k·保留WAV)</button>
         </div>
         <div class="btn-row" style="margin-bottom:12px">
           <button class="btn btn-sm" style="flex:1" onclick="startGenerateAll({video_only:true})">🎞️ 仅补齐视频</button>
@@ -443,6 +524,7 @@
           <div id="curShotTitle" style="font-weight:700;margin-bottom:4px">-</div>
           <div id="curShotDesc" style="font-size:12.5px;color:#cbd5e1;margin-bottom:8px">-</div>
           <div id="curShotMetrics" class="btn-row"></div>
+          <div id="curShotAudioFit" class="audio-fit-box" style="display:none"></div>
         </div>
 
         <div style="border-top:1px solid var(--border);padding-top:10px">
@@ -454,23 +536,108 @@
 
     <div class="card" style="margin-top:14px">
       <div class="card-title">
-        <span>🎚️ 多轨 NLE 虚拟时间轴（散装视频分片 + 散装角色 WAV 无缝零延迟直播）</span>
+        <span>🎚️ 交互式多轨 NLE 虚拟时间轴（配音先行·拖拽调时·涟漪整体偏移·零延迟直播）</span>
         <div class="btn-row">
+          <span class="pill ok" id="nleOverlapPill">0 重叠 ✅</span>
           <span style="font-size:11.5px;color:var(--muted)">缩放:</span>
           <button class="btn btn-sm" onclick="setTimelineZoom(1)">1x</button>
           <button class="btn btn-sm" onclick="setTimelineZoom(1.8)">1.8x</button>
           <button class="btn btn-sm" onclick="setTimelineZoom(3)">3x</button>
         </div>
       </div>
+
+      <!-- Interactive NLE Edit Mode & Audio-First Toolbar -->
+      <div class="nle-toolbar">
+        <div class="nle-toolbar-group">
+          <button class="mode-pill active" id="btnModeSingle" onclick="setNleEditMode('single')">🎯 单条独立调整</button>
+          <button class="mode-pill" id="btnModeRippleAll" onclick="setNleEditMode('ripple_all')">🌊 涟漪整体偏移(后续全部)</button>
+          <button class="mode-pill" id="btnModeRippleShot" onclick="setNleEditMode('ripple_shot')">🌊 镜内后续偏移</button>
+        </div>
+        <div class="nle-toolbar-group">
+          <button class="toggle-pill on" id="btnToggleOverlap" onclick="togglePreventOverlap()">🧲 防重叠保护: 开</button>
+          <button class="toggle-pill on" id="btnToggleAutoFit" onclick="toggleAutoFitShots()">📐 镜头自动适配配音时长: 开</button>
+          <button class="btn btn-primary btn-sm" onclick="autoPackTimeline()">✨ 一键按配音顺排 (0重叠)</button>
+        </div>
+      </div>
+
       <div class="nle-wrap" id="nleWrap">
         <div class="nle-inner" id="nleInner">
           <div class="nle-playhead" id="nlePlayhead" style="left:0px"></div>
+          <div class="nle-snap-line" id="nleSnapLine"></div>
           <div class="nle-ruler" id="nleRuler"></div>
-          <div class="nle-track-label">🎞️ V1 · 18 镜连续视频轨 <span style="font-weight:400">(🔗 表示相邻边界隐变量已锚定)</span></div>
+          <div class="nle-track-label">🎞️ V1 · 18 镜连续视频轨 <span style="font-weight:400">(🔗 边界隐变量已锚定 · 显示弹性有效时长 &amp; 播放倍率)</span></div>
           <div class="nle-track" id="nleVideoTrack"></div>
-          <div class="nle-track-label">🎙️ A1 / A2 · 8 角色多轨对白 WAV（按角色色彩标记，拖动任意位置 &lt;30ms 瞬时定位）</div>
+          <div class="nle-track-label">🎙️ A1 / A2 · 8 角色多轨对白 WAV <span style="font-weight:400">(左右拖拽音频条实时调时，支持磁吸 ±0.12s，按住 Shift 关闭磁吸)</span></div>
           <div class="nle-audio-track" id="nleAudioTrack1"></div>
           <div class="nle-audio-track" id="nleAudioTrack2"></div>
+        </div>
+      </div>
+
+      <!-- Selected Audio Clip Precision Timing Inspector & Batch Ripple Shift Bar -->
+      <div class="nle-inspector" id="audioTimingInspector">
+        <div class="insp-head">
+          <div class="btn-row">
+            <span style="font-weight:800;color:#dbeafe" id="inspTitle">🎚️ 选中配音精调面板</span>
+            <span class="pill" id="inspSpeakerPill">-</span>
+            <span class="pill" id="inspShotPill">S01</span>
+            <span class="pill" id="inspLockPill">✨ 自动顺排</span>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-sm" onclick="auditionSelectedDialogue()">▶ 试听本句</button>
+            <button class="btn btn-sm" onclick="jumpSelectedDialogueToVoices()">🎙️ 去配音工坊编辑</button>
+          </div>
+        </div>
+        <div id="inspTextPreview" style="font-size:12.5px;color:#cbd5e1;margin-bottom:10px">-</div>
+
+        <div class="insp-grid">
+          <div class="insp-field">
+            <label for="inspGlobalStart">全局开始 (s)</label>
+            <input type="number" id="inspGlobalStart" step="0.01" min="0" value="0.18" oninput="onInspectorGlobalInput()">
+          </div>
+          <div class="insp-field">
+            <label for="inspOffsetSec">镜内偏移 (s)</label>
+            <input type="number" id="inspOffsetSec" step="0.01" value="0.18" oninput="onInspectorOffsetInput()">
+          </div>
+          <div class="insp-field">
+            <label for="inspDuration">实测时长 (s · 只读)</label>
+            <input type="number" id="inspDuration" step="0.01" readonly value="0.00">
+          </div>
+          <div class="insp-field">
+            <label for="inspGlobalEnd">全局结束 (s · 只读)</label>
+            <input type="number" id="inspGlobalEnd" step="0.01" readonly value="0.00">
+          </div>
+        </div>
+
+        <div class="btn-row" style="margin-bottom:10px">
+          <button class="btn btn-primary btn-sm" onclick="commitInspectorTiming('single')">🎯 应用单条</button>
+          <button class="btn btn-blue btn-sm" onclick="commitInspectorTiming('ripple_all')">🌊 应用并整体偏移后续</button>
+          <button class="btn btn-sm" onclick="commitInspectorTiming('ripple_shot')">🌊 仅偏移本镜后续</button>
+          <span style="width:1px;height:18px;background:var(--border);margin:0 2px"></span>
+          <button class="btn btn-sm" onclick="nudgeSelectedDialogue(-0.5)">-0.5s</button>
+          <button class="btn btn-sm" onclick="nudgeSelectedDialogue(-0.1)">-0.1s</button>
+          <button class="btn btn-sm" onclick="nudgeSelectedDialogue(-0.05)">-0.05s</button>
+          <button class="btn btn-sm" onclick="nudgeSelectedDialogue(0.05)">+0.05s</button>
+          <button class="btn btn-sm" onclick="nudgeSelectedDialogue(0.1)">+0.1s</button>
+          <button class="btn btn-sm" onclick="nudgeSelectedDialogue(0.5)">+0.5s</button>
+          <button class="btn btn-sm" onclick="snapSelectedToPlayhead()">📍 对齐播放头</button>
+          <button class="btn btn-ok btn-sm" onclick="snapSelectedAfterPrev()">⏮ 紧接上一句 (+0.22s)</button>
+        </div>
+
+        <div id="inspShotAudioFit" class="audio-fit-box"></div>
+
+        <!-- Batch Ripple Shift Bar -->
+        <div class="batch-ripple-bar">
+          <span style="font-size:12px;font-weight:700;color:#93c5fd">🌊 从当前台词 / 播放头起，后续整体偏移 Δt(秒):</span>
+          <select id="batchRippleAnchor" style="width:auto;min-width:140px;padding:5px 8px;font-size:12px">
+            <option value="line">从当前选中台词起</option>
+            <option value="playhead">从当前播放头位置起</option>
+          </select>
+          <input type="number" id="batchRippleDelta" step="0.05" value="0.50" style="width:92px;padding:5px 8px;font-size:12.5px">
+          <button class="btn btn-sm" onclick="document.getElementById('batchRippleDelta').value='-1.00'">-1.0s</button>
+          <button class="btn btn-sm" onclick="document.getElementById('batchRippleDelta').value='-0.50'">-0.5s</button>
+          <button class="btn btn-sm" onclick="document.getElementById('batchRippleDelta').value='0.50'">+0.5s</button>
+          <button class="btn btn-sm" onclick="document.getElementById('batchRippleDelta').value='1.00'">+1.0s</button>
+          <button class="btn btn-primary btn-sm" onclick="executeBatchRippleShift()">🌊 执行整体偏移</button>
         </div>
       </div>
     </div>
@@ -502,7 +669,7 @@
             </label>
             <label class="field">
               <span>采样步数 (Steps)</span>
-              <input type="number" id="edSteps" value="8" min="1" max="40">
+              <input type="number" id="edSteps" value="20" min="1" max="50">
             </label>
             <label class="field">
               <span>边界锁定强度</span>
@@ -524,10 +691,13 @@
             </div>
           </div>
 
-          <div class="btn-row" style="margin-bottom:12px">
-            <button class="btn btn-primary" style="flex:1" onclick="submitSegmentRegen()">✨ 按选定模式重绘此镜</button>
+          <div class="btn-row" style="margin-bottom:10px">
+            <button class="btn btn-primary" style="flex:1" onclick="submitSegmentRegen(false)">✨ 按选定模式重绘此镜</button>
+            <button class="btn btn-ok" onclick="submitSegmentRegen(true)">🎬 按配音时长重拍本镜</button>
             <button class="btn" onclick="jumpAndPlaySelectedShot()">▶ 剧场播放此镜</button>
           </div>
+
+          <div id="edAudioFitBox" class="audio-fit-box" style="margin-bottom:10px"></div>
 
           <div class="card" style="background:#0a1020;margin-bottom:0">
             <div class="card-title" style="margin-bottom:6px"><span>📐 本镜数学连贯性指标</span></div>
@@ -723,6 +893,7 @@
 </nav>
 
 <div class="toast" id="toast"></div>
+<div class="nle-drag-hud" id="nleDragHud"></div>
 
 <script>
 // =========================================================================
@@ -734,7 +905,15 @@ let swarmStatus = null;
 let selectedSegIdx = 1;
 let selectedRegenMode = "keep_ends";
 let selectedCharFilter = "all";
+let selectedDialogueId = null;
 let timelineZoom = 1;
+
+const timelineUi = {
+  editMode: "single",       // "single" | "ripple_all" | "ripple_shot"
+  preventOverlap: true,
+  autoFitShots: true,
+  drag: null,
+};
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -744,6 +923,12 @@ function fmtTime(sec) {
   const m = Math.floor(s / 60);
   const rem = s - m * 60;
   return `${String(m).padStart(2,"0")}:${rem.toFixed(1).padStart(4,"0")}`;
+}
+function fmtTime2(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const m = Math.floor(s / 60);
+  const rem = s - m * 60;
+  return `${String(m).padStart(2,"0")}:${rem.toFixed(2).padStart(5,"0")}`;
 }
 function showToast(msg) {
   const el = document.getElementById("toast");
@@ -790,7 +975,15 @@ class VirtualTimelinePlayer {
 
     this.decks.forEach((v, idx) => {
       v.addEventListener("ended", () => {
-        if (this.playing && idx === this.activeIdx) this._advanceToNextSegment();
+        if (!this.playing || idx !== this.activeIdx || !project || !project.segments) return;
+        const endedSegIdx = this.deckSegIdx[idx];
+        const arrIdx = project.segments.findIndex(s => s.idx === endedSegIdx);
+        if (arrIdx < 0) return;
+        const seg = project.segments[arrIdx];
+        if (this.globalTime >= seg.global_end - 0.04) {
+          this._advanceToNextSegment(arrIdx);
+        }
+        // Otherwise hold last frame cleanly while _loop() advances globalTime until seg.global_end!
       });
     });
 
@@ -902,6 +1095,13 @@ class VirtualTimelinePlayer {
     this.triggeredLines.clear();
   }
 
+  isOverlapPrevented() {
+    if (project && project.timeline_settings && project.timeline_settings.prevent_overlap !== undefined) {
+      return !!project.timeline_settings.prevent_overlap;
+    }
+    return !!timelineUi.preventOverlap;
+  }
+
   _startDialogueLine(dl, offsetSec) {
     if (!this.audioCtx || dl.status !== "ready") return;
     const key = `${dl.id}@${dl.updated_at || "0"}`;
@@ -911,10 +1111,27 @@ class VirtualTimelinePlayer {
       return;
     }
     if (offsetSec >= buf.duration - 0.02) return;
+    // When prevent_overlap is ON, enforce hard single-voice mutex so two lines can NEVER overlap even on rapid scrubbing!
+    if (this.isOverlapPrevented()) {
+      for (const [id, entry] of this.activeSources.entries()) {
+        if (id !== dl.id) {
+          try { entry.src.stop(); } catch (_) {}
+          this.activeSources.delete(id);
+        }
+      }
+    }
+    if (this.activeSources.has(dl.id)) {
+      try { this.activeSources.get(dl.id).src.stop(); } catch (_) {}
+      this.activeSources.delete(dl.id);
+    }
     const src = this.audioCtx.createBufferSource();
     src.buffer = buf;
     src.connect(this.masterGain);
-    src.onended = () => this.activeSources.delete(dl.id);
+    src.onended = () => {
+      if (this.activeSources.get(dl.id)?.src === src) {
+        this.activeSources.delete(dl.id);
+      }
+    };
     src.start(this.audioCtx.currentTime, Math.max(0, offsetSec));
     this.activeSources.set(dl.id, { src });
     this.triggeredLines.add(dl.id);
@@ -923,12 +1140,14 @@ class VirtualTimelinePlayer {
   _scheduleAudioAt(t, isSeek) {
     if (!project || !project.dialogues) return;
     this._prefetchAudioAround(t);
+    const mutex = this.isOverlapPrevented();
     for (const dl of project.dialogues) {
       if (dl.status !== "ready") continue;
       if (t >= dl.global_start && t < dl.global_end) {
         if (isSeek || !this.triggeredLines.has(dl.id)) {
           this._startDialogueLine(dl, t - dl.global_start);
         }
+        if (mutex) break;
       }
     }
   }
@@ -956,9 +1175,21 @@ class VirtualTimelinePlayer {
     if (seg.status === "ready") {
       slate.classList.remove("show");
       this._loadDeck(this.activeIdx, seg);
+      const rate = Math.max(0.25, Math.min(1.0, Number(seg.video_playback_rate) || 1.0));
       const applyTime = () => {
-        try { activeDeck.currentTime = Math.min(localOffset, Math.max(0, (activeDeck.duration || localOffset) - 0.02)); } catch (_) {}
-        if (this.playing) activeDeck.play().catch(() => {});
+        activeDeck.playbackRate = rate;
+        const rawDur = (Number.isFinite(activeDeck.duration) && activeDeck.duration > 0)
+          ? activeDeck.duration
+          : (seg.raw_video_duration_sec || seg.actual_duration_sec || seg.duration_sec || 0);
+        const localVideoTime = localOffset * rate;
+        const clampedVideoTime = Math.min(localVideoTime, Math.max(0, (rawDur || localVideoTime) - 0.02));
+        try { activeDeck.currentTime = clampedVideoTime; } catch (_) {}
+        const holdingTail = rawDur > 0 && localVideoTime >= rawDur - 0.02;
+        if (this.playing && !holdingTail) {
+          activeDeck.play().catch(() => {});
+        } else {
+          activeDeck.pause();
+        }
       };
       if (activeDeck.readyState >= 1) applyTime();
       else activeDeck.addEventListener("loadedmetadata", applyTime, { once: true });
@@ -986,10 +1217,14 @@ class VirtualTimelinePlayer {
     this.seek(this.globalTime + delta, true);
   }
 
-  _advanceToNextSegment() {
-    const hit = this.findSegmentAt(this.globalTime);
-    if (!hit) return;
-    const nextIdx = hit.arrayIdx + 1;
+  _advanceToNextSegment(currentArrayIdx = null) {
+    let curIdx = currentArrayIdx;
+    if (curIdx === null || curIdx === undefined) {
+      const hit = this.findSegmentAt(this.globalTime);
+      if (!hit) return;
+      curIdx = hit.arrayIdx;
+    }
+    const nextIdx = curIdx + 1;
     if (nextIdx >= project.segments.length) {
       this.pause();
       this.seek(0, false);
@@ -1030,17 +1265,28 @@ class VirtualTimelinePlayer {
 
     const hit = this.findSegmentAt(this.globalTime);
     if (hit) {
-      const { seg } = hit;
+      const { seg, arrayIdx } = hit;
       const deck = this.decks[this.activeIdx];
-      if (seg.status === "ready" && !deck.paused && deck.readyState >= 2) {
-        this.globalTime = seg.global_start + deck.currentTime;
-        if (deck.currentTime >= (seg.actual_duration_sec || seg.duration_sec) - 0.03) {
-          this._advanceToNextSegment();
+      const rate = Math.max(0.25, Math.min(1.0, Number(seg.video_playback_rate) || 1.0));
+      if (seg.status === "ready" && !deck.paused && !deck.ended && deck.readyState >= 2) {
+        if (Math.abs(deck.playbackRate - rate) > 0.001) {
+          deck.playbackRate = rate;
+        }
+        this.globalTime = Math.min(seg.global_end, seg.global_start + (deck.currentTime / rate));
+        const rawDur = (Number.isFinite(deck.duration) && deck.duration > 0)
+          ? deck.duration
+          : (seg.raw_video_duration_sec || seg.actual_duration_sec || seg.duration_sec || 0);
+        if (this.globalTime >= seg.global_end - 0.03) {
+          this._advanceToNextSegment(arrayIdx);
+        } else if (rawDur > 0 && deck.currentTime >= rawDur - 0.02) {
+          // Hold last frame cleanly while final dialogue syllable finishes before seg.global_end
+          deck.pause();
         }
       } else {
+        // Pending shot or holding last frame after deck.ended/paused until seg.global_end
         this.globalTime += dt;
         if (this.globalTime >= seg.global_end) {
-          this._advanceToNextSegment();
+          this._advanceToNextSegment(arrayIdx);
         }
       }
       if (this.globalTime >= this.totalDuration()) {
@@ -1093,11 +1339,30 @@ class VirtualTimelinePlayer {
 const player = new VirtualTimelinePlayer();
 
 // =========================================================================
-// Rendering Functions
+// Rendering Functions & Interactive NLE Audio Timeline Controller
 // =========================================================================
 function setTimelineZoom(z) {
   timelineZoom = z;
   renderNleTimeline();
+}
+
+function getOrderedDialogues() {
+  if (!project || !project.dialogues) return [];
+  return project.dialogues
+    .map((dl, idx) => ({ dl, idx }))
+    .sort((a, b) => (Number(a.dl.global_start) - Number(b.dl.global_start)) || (a.idx - b.idx))
+    .map(x => x.dl);
+}
+
+function renderAudioFitHtml(seg) {
+  if (!seg) return "";
+  const audioReq = Number(seg.audio_required_duration_sec ?? seg.effective_duration_sec ?? seg.duration_sec ?? 3.3);
+  const targetF = Number(seg.target_frames_1p8k || seg.frames || 33);
+  const curF = Number((seg.video_metrics && seg.video_metrics.frames) || seg.frames || 33);
+  const rate = Number(seg.video_playback_rate || 1.0);
+  const rateTxt = rate < 0.995 ? ` · 播放倍率 ${rate.toFixed(2)}x` : " · 1.00x 原速";
+  return `<span>📐 本镜配音所需 <b>${audioReq.toFixed(2)}s</b> · 推荐原生帧 <b>${targetF}f</b> (1+8k) · 当前 <b>${curF}f</b>${rateTxt}</span>
+    <button class="btn btn-ok btn-sm" onclick="refitSingleShotVideo(${seg.idx})">🎬 按配音时长重拍本镜</button>`;
 }
 
 function renderCurrentShotInfo(seg) {
@@ -1106,31 +1371,135 @@ function renderCurrentShotInfo(seg) {
   document.getElementById("curShotDesc").textContent = seg.scene_zh;
   const vm = seg.video_metrics || {};
   const cm = seg.continuity_from_prev || {};
+  const effDur = Number(seg.effective_duration_sec ?? seg.actual_duration_sec ?? seg.duration_sec ?? 3.3);
+  const rawDur = Number(seg.raw_video_duration_sec ?? seg.actual_duration_sec ?? seg.duration_sec ?? 3.3);
+  const rate = Number(seg.video_playback_rate ?? 1.0);
   const pills = [
     `<span class="pill ${seg.status==='ready'?'ok':seg.status==='generating'?'info':''}">${seg.status}</span>`,
-    `<span class="pill">${seg.frames}f @ ${seg.fps}fps (${(seg.actual_duration_sec||seg.duration_sec).toFixed(2)}s)</span>`,
+    `<span class="pill">${seg.frames}f @ ${seg.fps}fps · 有效 ${effDur.toFixed(2)}s${rate < 0.995 ? ` (原 ${rawDur.toFixed(2)}s @ ${rate.toFixed(2)}x)` : ""}</span>`,
   ];
   if (cm.available) pills.push(`<span class="pill ok">🔗 边界 L2=${cm.l2_distance} · cos=${cm.cosine_similarity}</span>`);
   if (vm.pixel_std_avg) pills.push(`<span class="pill">σ=${vm.pixel_std_avg} · Δ=${vm.temporal_motion_l1}</span>`);
   document.getElementById("curShotMetrics").innerHTML = pills.join("");
 
+  const fitBox = document.getElementById("curShotAudioFit");
+  fitBox.style.display = "flex";
+  fitBox.innerHTML = renderAudioFitHtml(seg);
+
   const charMap = Object.fromEntries(project.characters.map(c => [c.id, c]));
   const lines = project.dialogues.filter(d => d.seg_idx === seg.idx);
   document.getElementById("curShotDialogues").innerHTML = lines.map(d => {
     const ch = charMap[d.character_id] || { name: d.character_id, color: "#f59e0b" };
-    return `<div style="padding:7px 9px;border-radius:8px;background:#0a1020;border:1px solid var(--border);cursor:pointer"
-      onclick="selectedCharFilter='${d.character_id}';renderVoicesTab();openTab('voices')">
+    const effOff = Number(d.effective_offset_sec ?? d.offset_sec ?? 0);
+    return `<div style="padding:7px 9px;border-radius:8px;background:#0a1020;border:1px solid ${d.id===selectedDialogueId?'var(--accent)':'var(--border)'};cursor:pointer"
+      onclick="selectDialogue('${d.id}', true)">
       <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:2px">
-        <span style="color:${ch.color};font-weight:700">${esc(ch.name)}</span>
-        <span style="color:var(--muted)">+${d.offset_sec}s · ${d.status==='ready'?'✅ WAV':'⏳ 待合成'}</span>
+        <span style="color:${ch.color};font-weight:700">${esc(ch.name)}${d.timing_locked?' 🔒':''}</span>
+        <span style="color:var(--muted)">+${effOff.toFixed(2)}s (${fmtTime2(d.global_start)}) · ${d.status==='ready'?'✅ WAV':'⏳ 待合成'}</span>
       </div>
       <div style="font-size:12.5px">${esc(d.text)}</div>
     </div>`;
   }).join("") || `<div style="color:var(--muted);font-size:12px">本镜无对白</div>`;
 }
 
+function syncToolbarFromProject() {
+  if (project && project.timeline_settings) {
+    if (project.timeline_settings.prevent_overlap !== undefined) {
+      timelineUi.preventOverlap = !!project.timeline_settings.prevent_overlap;
+    }
+    if (project.timeline_settings.auto_fit_shots !== undefined) {
+      timelineUi.autoFitShots = !!project.timeline_settings.auto_fit_shots;
+    }
+  }
+  document.getElementById("btnModeSingle").classList.toggle("active", timelineUi.editMode === "single");
+  document.getElementById("btnModeRippleAll").classList.toggle("active", timelineUi.editMode === "ripple_all");
+  document.getElementById("btnModeRippleShot").classList.toggle("active", timelineUi.editMode === "ripple_shot");
+
+  const ovBtn = document.getElementById("btnToggleOverlap");
+  ovBtn.className = `toggle-pill ${timelineUi.preventOverlap ? "on" : "off"}`;
+  ovBtn.textContent = `🧲 防重叠保护: ${timelineUi.preventOverlap ? "开" : "关"}`;
+
+  const afBtn = document.getElementById("btnToggleAutoFit");
+  afBtn.className = `toggle-pill ${timelineUi.autoFitShots ? "on" : "off"}`;
+  afBtn.textContent = `📐 镜头自动适配配音时长: ${timelineUi.autoFitShots ? "开" : "关"}`;
+
+  const ovCount = (project && project.summary && project.summary.overlapping_dialogue_pairs) || 0;
+  const ovPill = document.getElementById("nleOverlapPill");
+  if (ovCount === 0) {
+    ovPill.className = "pill ok";
+    ovPill.textContent = "0 重叠 ✅";
+  } else {
+    ovPill.className = "pill warn";
+    ovPill.textContent = `⚠️ ${ovCount} 处双轨重叠`;
+  }
+}
+
+function setNleEditMode(mode) {
+  timelineUi.editMode = mode;
+  syncToolbarFromProject();
+  const label = mode === "single" ? "单条独立调整" : mode === "ripple_all" ? "涟漪整体偏移(后续全部)" : "镜内后续偏移";
+  showToast(`🎚️ 拖拽模式切换为: ${label}`);
+}
+
+async function togglePreventOverlap() {
+  timelineUi.preventOverlap = !timelineUi.preventOverlap;
+  syncToolbarFromProject();
+  try {
+    const resp = await apiPost("/api/timeline/settings", { prevent_overlap: timelineUi.preventOverlap });
+    if (resp.project) applyProjectUpdate(resp.project);
+    showToast(timelineUi.preventOverlap ? "🧲 防重叠保护已开启（拖拽与播放均单轨互斥）" : "🎛️ 防重叠保护已关闭（允许 A1/A2 双轨自由叠音混播）");
+  } catch (e) { showToast(`❌ ${e.message}`); }
+}
+
+async function toggleAutoFitShots() {
+  timelineUi.autoFitShots = !timelineUi.autoFitShots;
+  syncToolbarFromProject();
+  try {
+    const resp = await apiPost("/api/timeline/settings", { auto_fit_shots: timelineUi.autoFitShots });
+    if (resp.project) applyProjectUpdate(resp.project);
+    showToast(timelineUi.autoFitShots ? "📐 镜头自动适配配音时长已开启" : "📐 镜头时长已锁定（拖动音频不再拉伸镜头）");
+  } catch (e) { showToast(`❌ ${e.message}`); }
+}
+
+function applyProjectUpdate(newProj) {
+  project = newProj;
+  lastProjectUpdated = project.updated_at || "";
+  if (!selectedDialogueId && project.dialogues && project.dialogues.length) {
+    selectedDialogueId = project.dialogues[0].id;
+  }
+  syncToolbarFromProject();
+  renderNleTimeline();
+  renderAudioInspector();
+  renderStoryboardTab();
+  renderVoicesTab();
+  renderExportTab();
+  const hit = player.findSegmentAt(player.globalTime);
+  if (hit) {
+    player._lastUiSegIdx = -1;
+    player._syncUI(hit.seg);
+  }
+}
+
+function selectDialogue(lineId, seekToLine = false) {
+  if (!project || !project.dialogues) return;
+  const dl = project.dialogues.find(d => d.id === lineId);
+  if (!dl) return;
+  selectedDialogueId = dl.id;
+  selectedSegIdx = dl.seg_idx;
+  renderNleTimeline();
+  renderAudioInspector();
+  renderStoryboardTab();
+  if (seekToLine) {
+    player.seek(dl.global_start, true);
+  }
+}
+
 function renderNleTimeline() {
   if (!project) return;
+  syncToolbarFromProject();
+  if (!selectedDialogueId && project.dialogues && project.dialogues.length) {
+    selectedDialogueId = project.dialogues[0].id;
+  }
   const tot = Math.max(1, project.total_duration_sec || 68.2);
   const inner = document.getElementById("nleInner");
   inner.style.minWidth = `${Math.round(1080 * timelineZoom)}px`;
@@ -1150,30 +1519,35 @@ function renderNleTimeline() {
     player.seek(frac * tot, true);
   };
 
-  // Video track clips
+  // Video track clips (display effective_duration_sec & playback rate)
   const vTrack = document.getElementById("nleVideoTrack");
   vTrack.innerHTML = project.segments.map((s, idx) => {
     const left = (s.global_start / tot) * 100;
     const width = ((s.global_end - s.global_start) / tot) * 100;
+    const effDur = Number(s.effective_duration_sec ?? (s.global_end - s.global_start));
+    const rate = Number(s.video_playback_rate ?? 1.0);
+    const rateTag = rate < 0.995 ? ` · ${rate.toFixed(2)}x` : "";
     const thumb = s.status === "ready" ? `<img class="nle-clip-bg" src="${mediaUrl(s.head_thumb_rel, s.updated_at)}" alt="">` : "";
     const link = (idx > 0 && s.continuity_from_prev && s.continuity_from_prev.available)
       ? `<span class="nle-clip-link" title="边界隐变量 L2=${s.continuity_from_prev.l2_distance}">🔗</span>` : "";
     const icon = s.status === "ready" ? "✅" : s.status === "generating" ? "⚙️" : "⏳";
     return `<div class="nle-clip ${s.status} ${s.idx===selectedSegIdx?'selected':''}"
       style="left:${left.toFixed(3)}%;width:calc(${width.toFixed(3)}% - 2px)"
+      title="S${String(s.idx).padStart(2,'0')} ${esc(s.title)} · 有效 ${effDur.toFixed(2)}s (推荐 ${s.target_frames_1p8k||s.frames}f, 倍率 ${rate.toFixed(2)}x)"
       onclick="selectShot(${s.idx});player.seek(${s.global_start}, true)">
       ${link}${thumb}
-      <div class="nle-clip-top"><span>S${String(s.idx).padStart(2,"0")}</span><span>${icon}</span></div>
+      <div class="nle-clip-top"><span>S${String(s.idx).padStart(2,"0")} · ${effDur.toFixed(1)}s${rateTag}</span><span>${icon}</span></div>
       <div class="nle-clip-title">${esc(s.title)}</div>
     </div>`;
   }).join("");
 
-  // Two-lane Dialogue Audio Tracks (auto-avoids visual overlap)
+  // Two-lane Dialogue Audio Tracks (cleanly non-overlapping on A1; intentional overlaps spill to A2)
   const charMap = Object.fromEntries(project.characters.map(c => [c.id, c]));
+  const ordered = getOrderedDialogues();
   const lanes = [[], []];
-  const laneEnds = [0, 0];
-  for (const dl of project.dialogues) {
-    const laneIdx = dl.global_start >= laneEnds[0] - 0.05 ? 0 : 1;
+  const laneEnds = [-1, -1];
+  for (const dl of ordered) {
+    const laneIdx = dl.global_start >= laneEnds[0] - 0.001 ? 0 : 1;
     laneEnds[laneIdx] = Math.max(laneEnds[laneIdx], dl.global_end);
     lanes[laneIdx].push(dl);
   }
@@ -1182,15 +1556,423 @@ function renderNleTimeline() {
     el.innerHTML = items.map(dl => {
       const ch = charMap[dl.character_id] || { name: dl.character_id, color: "#60a5fa" };
       const left = (dl.global_start / tot) * 100;
-      const width = Math.max(1.2, ((dl.global_end - dl.global_start) / tot) * 100);
-      return `<div class="nle-audio-pill ${dl.status==='ready'?'':'pending'}"
-        style="left:${left.toFixed(3)}%;width:${width.toFixed(3)}%;background:${ch.color}"
-        title="${esc(ch.name)}: ${esc(dl.text)} (${fmtTime(dl.global_start)})"
-        onclick="player.seek(${dl.global_start}, true)">
-        <span>${esc(ch.name.split('·')[0])}: ${esc(dl.text)}</span>
+      const width = Math.max(0.45, ((dl.global_end - dl.global_start) / tot) * 100);
+      const effOff = Number(dl.effective_offset_sec ?? dl.offset_sec ?? 0);
+      const lockIcon = dl.timing_locked ? "🔒" : "";
+      return `<div class="nle-audio-pill ${dl.status==='ready'?'':'pending'} ${dl.id===selectedDialogueId?'selected':''}"
+        data-line-id="${esc(dl.id)}"
+        data-seg-idx="${dl.seg_idx}"
+        style="left:${left.toFixed(4)}%;width:calc(${width.toFixed(4)}% - 1px);background:${ch.color}"
+        title="${esc(ch.name)}: ${esc(dl.text)} (S${String(dl.seg_idx).padStart(2,'0')} +${effOff.toFixed(2)}s · ${fmtTime2(dl.global_start)}–${fmtTime2(dl.global_end)})">
+        <span>${lockIcon}${esc(ch.name.split('·')[0])} (+${effOff.toFixed(1)}s): ${esc(dl.text)}</span>
       </div>`;
     }).join("");
   });
+
+  bindNleAudioPillDragging();
+  renderAudioInspector();
+}
+
+function bindNleAudioPillDragging() {
+  const pills = document.querySelectorAll(".nle-audio-pill");
+  pills.forEach(pill => {
+    pill.addEventListener("pointerdown", onAudioPillPointerDown);
+  });
+}
+
+function onAudioPillPointerDown(e) {
+  if (e.pointerType === "mouse" && e.button !== 0) return;
+  if (!project || !project.dialogues) return;
+  const pill = e.currentTarget;
+  const lineId = pill.dataset.lineId;
+  const ordered = getOrderedDialogues();
+  const pos = ordered.findIndex(d => d.id === lineId);
+  if (pos < 0) return;
+  const dl = ordered[pos];
+  const seg = project.segments.find(s => s.idx === dl.seg_idx);
+  const dur = Math.max(0.05, Number(dl.global_end) - Number(dl.global_start));
+  const inner = document.getElementById("nleInner");
+  const tot = Math.max(0.1, player.totalDuration());
+  const trackW = Math.max(100, inner.clientWidth);
+
+  // Build magnetic snap targets: playhead, shot boundaries, and prev_line.global_end + 0.20s
+  const snapTargets = [{ t: player.globalTime, label: "播放头" }];
+  for (const s of project.segments) {
+    snapTargets.push({ t: Number(s.global_start), label: `S${String(s.idx).padStart(2,"0")} 起点` });
+    snapTargets.push({ t: Number(s.global_end), label: `S${String(s.idx).padStart(2,"0")} 终点` });
+  }
+  for (let i = 0; i < pos; i++) {
+    const prev = ordered[i];
+    snapTargets.push({ t: Number(prev.global_end) + 0.20, label: `紧接上句+0.20s` });
+  }
+
+  // Identify sibling pills affected visually during ripple drag
+  const mode = timelineUi.editMode;
+  const affectedIds = new Set([lineId]);
+  if (mode === "ripple_all") {
+    for (let i = pos; i < ordered.length; i++) affectedIds.add(ordered[i].id);
+  } else if (mode === "ripple_shot") {
+    for (let i = pos; i < ordered.length; i++) {
+      if (ordered[i].seg_idx === dl.seg_idx) affectedIds.add(ordered[i].id);
+    }
+  }
+  const affectedEls = Array.from(document.querySelectorAll(".nle-audio-pill")).filter(el => affectedIds.has(el.dataset.lineId));
+
+  // Precompute overlap clamp bounds (matching backend clamping 1:1!)
+  const prevDl = pos > 0 ? ordered[pos - 1] : null;
+  const nextDl = pos + 1 < ordered.length ? ordered[pos + 1] : null;
+  let minStart = 0.0;
+  let maxStart = Infinity;
+  if (timelineUi.preventOverlap) {
+    if (prevDl) minStart = Math.max(0.0, Number(prevDl.global_end) + 0.02);
+    if (mode === "single" && nextDl) {
+      maxStart = Number(nextDl.global_start) - dur - 0.02;
+      if (maxStart < minStart) maxStart = Math.max(minStart, Number(dl.global_start));
+    } else if (mode === "ripple_shot") {
+      const nextAfterShot = ordered.slice(pos + 1).find(item => !affectedIds.has(item.id));
+      if (nextAfterShot) {
+        let blockMaxEnd = Number(dl.global_end);
+        for (let i = pos; i < ordered.length; i++) {
+          if (affectedIds.has(ordered[i].id)) blockMaxEnd = Math.max(blockMaxEnd, Number(ordered[i].global_end));
+        }
+        const maxDelta = (Number(nextAfterShot.global_start) - 0.02) - blockMaxEnd;
+        maxStart = Math.max(minStart, Number(dl.global_start) + Math.max(0, maxDelta));
+      }
+    }
+  }
+
+  try { pill.setPointerCapture(e.pointerId); } catch (_) {}
+  timelineUi.drag = {
+    pointerId: e.pointerId,
+    pill,
+    lineId,
+    dl,
+    seg,
+    mode,
+    startClientX: e.clientX,
+    startTime: Number(dl.global_start),
+    dur,
+    tot,
+    trackW,
+    snapTargets,
+    affectedEls,
+    minStart,
+    maxStart,
+    moved: false,
+    candStart: Number(dl.global_start),
+    effDelta: 0,
+  };
+
+  pill.addEventListener("pointermove", onAudioPillPointerMove);
+  pill.addEventListener("pointerup", onAudioPillPointerUp);
+  pill.addEventListener("pointercancel", onAudioPillPointerUp);
+}
+
+function onAudioPillPointerMove(e) {
+  const st = timelineUi.drag;
+  if (!st || e.pointerId !== st.pointerId) return;
+  const rawDxPx = e.clientX - st.startClientX;
+  if (!st.moved && Math.abs(rawDxPx) <= 4) return;
+
+  if (!st.moved) {
+    st.moved = true;
+    st.pill.classList.add("dragging");
+    st.affectedEls.forEach(el => {
+      if (el !== st.pill) el.classList.add("ripple-ghost");
+    });
+  }
+
+  const rawDeltaSec = (rawDxPx / st.trackW) * st.tot;
+  let candStart = Math.max(0, st.startTime + rawDeltaSec);
+
+  // Magnetic snapping (±0.12s), disabled while holding Shift
+  const snapLine = document.getElementById("nleSnapLine");
+  let snappedLabel = "";
+  if (!e.shiftKey) {
+    let bestDiff = 0.121;
+    let bestTarget = null;
+    for (const trg of st.snapTargets) {
+      const diff = Math.abs(candStart - trg.t);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestTarget = trg;
+      }
+    }
+    if (bestTarget) {
+      candStart = Math.max(0, bestTarget.t);
+      snappedLabel = bestTarget.label;
+      snapLine.style.display = "block";
+      snapLine.style.left = `${(candStart / st.tot) * st.trackW}px`;
+    } else {
+      snapLine.style.display = "none";
+    }
+  } else {
+    snapLine.style.display = "none";
+  }
+
+  candStart = Math.max(st.minStart, Math.min(st.maxStart, candStart));
+  const effDelta = candStart - st.startTime;
+  const effDxPx = (effDelta / st.tot) * st.trackW;
+  st.candStart = candStart;
+  st.effDelta = effDelta;
+
+  const tr = `translate3d(${effDxPx.toFixed(1)}px, 0, 0)`;
+  st.affectedEls.forEach(el => { el.style.transform = tr; });
+
+  // Live floating HUD tooltip
+  const hud = document.getElementById("nleDragHud");
+  const rect = st.pill.getBoundingClientRect();
+  const segStart = st.seg ? Number(st.seg.global_start) : 0;
+  const localOff = candStart - segStart;
+  const modeTag = st.mode === "ripple_all" ? ` · 🌊+${st.affectedEls.length - 1}句` : st.mode === "ripple_shot" ? ` · 🌊镜内+${st.affectedEls.length - 1}句` : "";
+  const snapTag = snappedLabel ? ` · 🧲${snappedLabel}` : "";
+  hud.textContent = `${fmtTime2(candStart)} | Δ ${effDelta >= 0 ? "+" : ""}${effDelta.toFixed(2)}s | S${String(st.dl.seg_idx).padStart(2,"0")} ${localOff >= 0 ? "+" : ""}${localOff.toFixed(2)}s${modeTag}${snapTag}`;
+  hud.style.display = "block";
+  hud.style.left = `${Math.max(8, Math.min(window.innerWidth - 300, rect.left))}px`;
+  hud.style.top = `${Math.max(8, rect.top - 36)}px`;
+}
+
+async function onAudioPillPointerUp(e) {
+  const st = timelineUi.drag;
+  if (!st || e.pointerId !== st.pointerId) return;
+  timelineUi.drag = null;
+
+  st.pill.removeEventListener("pointermove", onAudioPillPointerMove);
+  st.pill.removeEventListener("pointerup", onAudioPillPointerUp);
+  st.pill.removeEventListener("pointercancel", onAudioPillPointerUp);
+  try { st.pill.releasePointerCapture(e.pointerId); } catch (_) {}
+
+  st.pill.classList.remove("dragging");
+  st.affectedEls.forEach(el => {
+    el.classList.remove("ripple-ghost");
+    el.style.transform = "";
+  });
+  document.getElementById("nleSnapLine").style.display = "none";
+  document.getElementById("nleDragHud").style.display = "none";
+
+  if (!st.moved) {
+    // <= 4px click-select!
+    selectDialogue(st.lineId, true);
+    return;
+  }
+
+  selectedDialogueId = st.lineId;
+  selectedSegIdx = st.dl.seg_idx;
+  if (Math.abs(st.effDelta) < 0.005) {
+    renderNleTimeline();
+    return;
+  }
+
+  try {
+    const resp = await apiPost(`/api/dialogues/${st.lineId}/timing`, {
+      global_start: Number(st.candStart.toFixed(4)),
+      mode: st.mode,
+      prevent_overlap: timelineUi.preventOverlap,
+      auto_fit_shots: timelineUi.autoFitShots,
+    });
+    if (resp.project) applyProjectUpdate(resp.project);
+    const dStr = `${resp.effective_delta_sec >= 0 ? "+" : ""}${Number(resp.effective_delta_sec).toFixed(2)}s`;
+    showToast(`🎚️ ${st.lineId} 已调整 (${st.mode}, Δ ${dStr}, 影响 ${resp.shifted_count} 句${resp.clamped ? " · 已磁吸防撞" : ""})`);
+  } catch (err) {
+    showToast(`❌ 时序调整失败: ${err.message}`);
+    renderNleTimeline();
+  }
+}
+
+function renderAudioInspector() {
+  if (!project || !project.dialogues || !project.dialogues.length) return;
+  const dl = project.dialogues.find(d => d.id === selectedDialogueId) || project.dialogues[0];
+  selectedDialogueId = dl.id;
+  const seg = project.segments.find(s => s.idx === dl.seg_idx);
+  const ch = project.characters.find(c => c.id === dl.character_id) || { name: dl.character_id, color: "#60a5fa" };
+  const dur = Number(dl.actual_duration_sec ?? dl.duration_sec ?? 1.6);
+  const effOff = Number(dl.effective_offset_sec ?? dl.offset_sec ?? 0);
+
+  document.getElementById("inspTitle").textContent = `🎚️ 选中配音: ${dl.id}`;
+  const spPill = document.getElementById("inspSpeakerPill");
+  spPill.textContent = ch.name;
+  spPill.style.borderColor = ch.color;
+  spPill.style.color = ch.color;
+  document.getElementById("inspShotPill").textContent = `S${String(dl.seg_idx).padStart(2,"0")} · ${seg ? seg.title : ""}`;
+  const lkPill = document.getElementById("inspLockPill");
+  lkPill.className = `pill ${dl.timing_locked ? "warn" : "ok"}`;
+  lkPill.textContent = dl.timing_locked ? "🔒 已手动锁定" : "✨ 自动顺排";
+  document.getElementById("inspTextPreview").textContent = `「${dl.text}」`;
+
+  const gIn = document.getElementById("inspGlobalStart");
+  const oIn = document.getElementById("inspOffsetSec");
+  if (document.activeElement !== gIn) gIn.value = Number(dl.global_start).toFixed(2);
+  if (document.activeElement !== oIn) oIn.value = effOff.toFixed(2);
+  document.getElementById("inspDuration").value = dur.toFixed(2);
+  document.getElementById("inspGlobalEnd").value = Number(dl.global_end).toFixed(2);
+
+  document.getElementById("inspShotAudioFit").innerHTML = renderAudioFitHtml(seg);
+}
+
+function onInspectorGlobalInput() {
+  if (!project || !selectedDialogueId) return;
+  const dl = project.dialogues.find(d => d.id === selectedDialogueId);
+  if (!dl) return;
+  const seg = project.segments.find(s => s.idx === dl.seg_idx);
+  const gs = parseFloat(document.getElementById("inspGlobalStart").value);
+  if (!Number.isFinite(gs)) return;
+  const dur = Number(dl.actual_duration_sec ?? dl.duration_sec ?? 1.6);
+  const segStart = seg ? Number(seg.global_start) : 0;
+  document.getElementById("inspOffsetSec").value = (gs - segStart).toFixed(2);
+  document.getElementById("inspGlobalEnd").value = (gs + dur).toFixed(2);
+}
+
+function onInspectorOffsetInput() {
+  if (!project || !selectedDialogueId) return;
+  const dl = project.dialogues.find(d => d.id === selectedDialogueId);
+  if (!dl) return;
+  const seg = project.segments.find(s => s.idx === dl.seg_idx);
+  const off = parseFloat(document.getElementById("inspOffsetSec").value);
+  if (!Number.isFinite(off)) return;
+  const dur = Number(dl.actual_duration_sec ?? dl.duration_sec ?? 1.6);
+  const segStart = seg ? Number(seg.global_start) : 0;
+  const gs = Math.max(0, segStart + off);
+  document.getElementById("inspGlobalStart").value = gs.toFixed(2);
+  document.getElementById("inspGlobalEnd").value = (gs + dur).toFixed(2);
+}
+
+async function commitInspectorTiming(mode) {
+  if (!selectedDialogueId) return;
+  const gs = parseFloat(document.getElementById("inspGlobalStart").value);
+  if (!Number.isFinite(gs)) return;
+  try {
+    const resp = await apiPost(`/api/dialogues/${selectedDialogueId}/timing`, {
+      global_start: Math.max(0, gs),
+      mode,
+      prevent_overlap: timelineUi.preventOverlap,
+      auto_fit_shots: timelineUi.autoFitShots,
+    });
+    if (resp.project) applyProjectUpdate(resp.project);
+    showToast(`✅ ${selectedDialogueId} 已应用 (${mode}, Δ ${resp.effective_delta_sec >= 0 ? "+" : ""}${Number(resp.effective_delta_sec).toFixed(2)}s)`);
+  } catch (e) { showToast(`❌ ${e.message}`); }
+}
+
+async function nudgeSelectedDialogue(deltaSec, lineIdOverride = null) {
+  const lid = lineIdOverride || selectedDialogueId;
+  if (!lid) return;
+  selectedDialogueId = lid;
+  try {
+    const resp = await apiPost(`/api/dialogues/${lid}/timing`, {
+      delta_sec: deltaSec,
+      mode: timelineUi.editMode,
+      prevent_overlap: timelineUi.preventOverlap,
+      auto_fit_shots: timelineUi.autoFitShots,
+    });
+    if (resp.project) applyProjectUpdate(resp.project);
+    showToast(`⏱️ ${lid} 微调 ${resp.effective_delta_sec >= 0 ? "+" : ""}${Number(resp.effective_delta_sec).toFixed(2)}s (${timelineUi.editMode})`);
+  } catch (e) { showToast(`❌ ${e.message}`); }
+}
+
+async function snapSelectedToPlayhead() {
+  if (!selectedDialogueId) return;
+  try {
+    const resp = await apiPost(`/api/dialogues/${selectedDialogueId}/timing`, {
+      global_start: Number(player.globalTime.toFixed(4)),
+      mode: timelineUi.editMode,
+      prevent_overlap: timelineUi.preventOverlap,
+      auto_fit_shots: timelineUi.autoFitShots,
+    });
+    if (resp.project) applyProjectUpdate(resp.project);
+    showToast(`📍 ${selectedDialogueId} 已对齐播放头 ${fmtTime2(player.globalTime)}`);
+  } catch (e) { showToast(`❌ ${e.message}`); }
+}
+
+async function snapSelectedAfterPrev() {
+  if (!selectedDialogueId || !project) return;
+  const ordered = getOrderedDialogues();
+  const pos = ordered.findIndex(d => d.id === selectedDialogueId);
+  if (pos < 0) return;
+  const targetStart = pos > 0 ? (Number(ordered[pos - 1].global_end) + 0.22) : 0.18;
+  try {
+    const resp = await apiPost(`/api/dialogues/${selectedDialogueId}/timing`, {
+      global_start: Number(targetStart.toFixed(4)),
+      mode: timelineUi.editMode,
+      prevent_overlap: timelineUi.preventOverlap,
+      auto_fit_shots: timelineUi.autoFitShots,
+    });
+    if (resp.project) applyProjectUpdate(resp.project);
+    showToast(`⏮ ${selectedDialogueId} 已紧接上一句 (+0.22s)`);
+  } catch (e) { showToast(`❌ ${e.message}`); }
+}
+
+async function executeBatchRippleShift() {
+  const delta = parseFloat(document.getElementById("batchRippleDelta").value);
+  if (!Number.isFinite(delta) || Math.abs(delta) < 1e-4) {
+    showToast("请输入非零偏移量 Δt(秒)");
+    return;
+  }
+  const anchor = document.getElementById("batchRippleAnchor").value;
+  const payload = {
+    delta_sec: delta,
+    auto_fit_shots: timelineUi.autoFitShots,
+    prevent_overlap: timelineUi.preventOverlap,
+  };
+  if (anchor === "line" && selectedDialogueId) {
+    payload.from_line_id = selectedDialogueId;
+  } else {
+    payload.from_time_sec = Number(player.globalTime.toFixed(4));
+  }
+  try {
+    const resp = await apiPost("/api/timeline/ripple_shift", payload);
+    if (resp.project) applyProjectUpdate(resp.project);
+    showToast(`🌊 已批量整体偏移 ${resp.shifted_count} 句台词 (Δ ${resp.effective_delta_sec >= 0 ? "+" : ""}${Number(resp.effective_delta_sec).toFixed(2)}s)`);
+  } catch (e) { showToast(`❌ 整体偏移失败: ${e.message}`); }
+}
+
+async function autoPackTimeline() {
+  try {
+    const resp = await apiPost("/api/timeline/auto_pack", {
+      lead_in_sec: 0.18,
+      gap_sec: 0.22,
+      tail_sec: 0.22,
+      sync_video_frames: true,
+    });
+    if (resp.project) applyProjectUpdate(resp.project);
+    showToast(`✨ 一键按配音顺排完成！0 重叠，总时长 ${Number(resp.total_duration_sec).toFixed(1)}s，已同步 1+8k 推荐帧数`);
+  } catch (e) { showToast(`❌ 顺排失败: ${e.message}`); }
+}
+
+function auditionSelectedDialogue() {
+  if (!project || !selectedDialogueId) return;
+  const dl = project.dialogues.find(d => d.id === selectedDialogueId);
+  if (!dl || dl.status !== "ready") {
+    showToast("该句配音尚未生成");
+    return;
+  }
+  playSingleWav(mediaUrl(dl.wav_rel, dl.updated_at));
+}
+
+function jumpSelectedDialogueToVoices() {
+  if (!project || !selectedDialogueId) return;
+  const dl = project.dialogues.find(d => d.id === selectedDialogueId);
+  if (!dl) return;
+  selectedCharFilter = dl.character_id;
+  renderVoicesTab();
+  openTab("voices");
+}
+
+async function refitSingleShotVideo(segIdx) {
+  try {
+    await apiPost(`/api/segment/${segIdx}/regenerate`, {
+      mode: "keep_ends",
+      refit_frames_from_audio: true,
+    });
+    showToast(`🎬 已启动 S${String(segIdx).padStart(2,"0")} 按配音时长 (1+8k 原生帧) 重拍！`);
+    pollLive();
+  } catch (e) { showToast(`❌ ${e.message}`); }
+}
+
+async function regenAllVideos() {
+  try {
+    await apiPost("/api/segments/regen_all_videos", { refit_frames_from_audio: true });
+    showToast("🔄 已启动全部 18 镜按配音时长重拍任务（保留现有 WAV 配音）！");
+    pollLive();
+  } catch (e) { showToast(`❌ ${e.message}`); }
 }
 
 function selectShot(idx) {
@@ -1225,9 +2007,10 @@ function renderStoryboardTab() {
   const sEl = document.getElementById("edSeed");
   if (document.activeElement !== sEl) sEl.value = seg.seed;
   const stEl = document.getElementById("edSteps");
-  if (document.activeElement !== stEl) stEl.value = seg.steps || 8;
+  if (document.activeElement !== stEl) stEl.value = seg.steps || (project.video_defaults && project.video_defaults.steps) || 20;
   const bEl = document.getElementById("edBoundary");
   if (document.activeElement !== bEl) bEl.value = seg.boundary_strength || project.video_defaults.boundary_strength || 0.92;
+  document.getElementById("edAudioFitBox").innerHTML = renderAudioFitHtml(seg);
 
   const vm = seg.video_metrics || {};
   const cm = seg.continuity_from_prev || {};
@@ -1298,6 +2081,7 @@ function renderVoicesTab() {
   document.getElementById("dialogueList").innerHTML = filtered.map(dl => {
     const ch = charMap[dl.character_id] || { name: dl.character_id, color: "#60a5fa" };
     const am = dl.audio_metrics || {};
+    const effOff = Number(dl.effective_offset_sec ?? dl.offset_sec ?? 0);
     const statusPill = dl.status === "ready"
       ? `<span class="pill ok">✅ ${(am.duration_sec||dl.duration_sec).toFixed(2)}s · ${am.rms_dbfs ?? '--'} dBFS</span>`
       : `<span class="pill">${dl.status}</span>`;
@@ -1305,11 +2089,14 @@ function renderVoicesTab() {
       <div class="dl-head">
         <div class="btn-row">
           <span class="pill" style="border-color:${ch.color};color:${ch.color}">${esc(ch.name)}</span>
-          <span class="pill">S${String(dl.seg_idx).padStart(2,"0")} +${dl.offset_sec}s (${fmtTime(dl.global_start)})</span>
+          <span class="pill">S${String(dl.seg_idx).padStart(2,"0")} +${effOff.toFixed(2)}s (${fmtTime2(dl.global_start)}–${fmtTime2(dl.global_end)})${dl.timing_locked ? ' 🔒' : ''}</span>
           <span class="pill">${esc(dl.emotion || "")}</span>
           ${statusPill}
         </div>
         <div class="btn-row">
+          <button class="btn btn-sm" onclick="nudgeSelectedDialogue(-0.1, '${dl.id}')">-0.1s</button>
+          <button class="btn btn-sm" onclick="nudgeSelectedDialogue(0.1, '${dl.id}')">+0.1s</button>
+          <button class="btn btn-sm" onclick="openTab('player');selectDialogue('${dl.id}', true)">🎚️ 定位</button>
           ${dl.status==='ready' ? `<button class="btn btn-sm" onclick="playSingleWav('${mediaUrl(dl.wav_rel, dl.updated_at)}')">▶ 试听</button>` : ""}
           <button class="btn btn-primary btn-sm" onclick="regenDialogue('${dl.id}')">🔁 重配此句</button>
         </div>
@@ -1354,7 +2141,7 @@ function renderExportTab() {
       <td>${esc(s.title)}</td>
       <td><span class="pill ${s.status==='ready'?'ok':s.status==='failed'?'err':''}">${s.status}</span></td>
       <td>${vm.width ? `${vm.width}×${vm.height} / ${vm.frames}f` : `${s.frames}f`}</td>
-      <td>${(s.actual_duration_sec || s.duration_sec).toFixed(2)}s</td>
+      <td>${(s.effective_duration_sec || s.actual_duration_sec || s.duration_sec).toFixed(2)}s${(s.video_playback_rate && s.video_playback_rate < 0.995) ? ` (${s.video_playback_rate.toFixed(2)}x)` : ""}</td>
       <td>${vm.pixel_mean !== undefined ? `${vm.pixel_mean} / σ=${vm.pixel_std_avg}` : "-"}</td>
       <td>${vm.temporal_motion_l1 !== undefined ? vm.temporal_motion_l1 : "-"}</td>
       <td>${cm.available ? cm.l2_distance : (s.idx===1 ? "起镜" : "-")}</td>
@@ -1496,7 +2283,7 @@ async function cancelJob() {
   } catch (e) { showToast(`❌ ${e.message}`); }
 }
 
-async function submitSegmentRegen() {
+async function submitSegmentRegen(refitFramesFromAudio = false) {
   try {
     await apiPost(`/api/segment/${selectedSegIdx}/regenerate`, {
       prompt: document.getElementById("edPrompt").value,
@@ -1504,8 +2291,9 @@ async function submitSegmentRegen() {
       steps: parseInt(document.getElementById("edSteps").value, 10),
       boundary_strength: parseFloat(document.getElementById("edBoundary").value),
       mode: selectedRegenMode,
+      refit_frames_from_audio: !!refitFramesFromAudio,
     });
-    showToast(`✨ 已提交 Seg ${String(selectedSegIdx).padStart(2,"0")} 重绘 (${selectedRegenMode === "keep_ends" ? "保持首尾帧连续" : "删掉后续重头生成"})`);
+    showToast(`✨ 已提交 Seg ${String(selectedSegIdx).padStart(2,"0")} 重绘 (${selectedRegenMode === "keep_ends" ? "保持首尾帧连续" : "删掉后续重头生成"}${refitFramesFromAudio ? " · 按配音1+8k帧" : ""})`);
     pollLive();
   } catch (e) { showToast(`❌ 重绘失败: ${e.message}`); }
 }
@@ -1617,15 +2405,23 @@ async function refreshProject() {
   try {
     const r = await fetch(`/api/project?t=${Date.now()}`);
     if (!r.ok) return;
+    if (timelineUi.drag) return; // Never disrupt active pointer drag with background poll
     project = await r.json();
     lastProjectUpdated = project.updated_at || "";
+    if (!selectedDialogueId && project.dialogues && project.dialogues.length) {
+      selectedDialogueId = project.dialogues[0].id;
+    }
+    syncToolbarFromProject();
     renderNleTimeline();
     renderStoryboardTab();
     renderVoicesTab();
     renderExportTab();
     if (!player.playing) {
       const hit = player.findSegmentAt(player.globalTime);
-      if (hit) player._syncUI(hit.seg);
+      if (hit) {
+        player._lastUiSegIdx = -1;
+        player._syncUI(hit.seg);
+      }
     }
   } catch (e) { console.error(e); }
 }

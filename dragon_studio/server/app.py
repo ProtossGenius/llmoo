@@ -356,11 +356,34 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/generate_all":
                 body = self._read_json_body()
-                job = {
+                job: Dict[str, Any] = {
                     "type": "generate_all",
                     "force": bool(body.get("force", False)),
+                    "force_videos": bool(body.get("force_videos", False)),
+                    "force_audio": bool(body.get("force_audio", False)),
                     "video_only": bool(body.get("video_only", False)),
                     "audio_only": bool(body.get("audio_only", False)),
+                }
+                if "auto_frames_from_audio" in body:
+                    job["auto_frames_from_audio"] = bool(body["auto_frames_from_audio"])
+                if "refit_frames_from_audio" in body:
+                    job["refit_frames_from_audio"] = bool(body["refit_frames_from_audio"])
+                res = self.engine.enqueue_job(job)
+                self._send_json(res, status=202)
+                return
+
+            if path == "/api/segments/regen_all_videos":
+                body = self._read_json_body()
+                refit = bool(body.get("refit_frames_from_audio", body.get("auto_frames_from_audio", True)))
+                job = {
+                    "type": "generate_all",
+                    "force": False,
+                    "force_videos": True,
+                    "force_audio": False,
+                    "video_only": True,
+                    "audio_only": False,
+                    "auto_frames_from_audio": refit,
+                    "refit_frames_from_audio": refit,
                 }
                 res = self.engine.enqueue_job(job)
                 self._send_json(res, status=202)
@@ -368,6 +391,32 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/jobs/cancel":
                 res = self.engine.cancel_active_job()
+                self._send_json(res)
+                return
+
+            m_dl_time = re.fullmatch(r"/api/dialogues?/([a-zA-Z0-9_-]+)/timing", path)
+            if m_dl_time:
+                line_id = m_dl_time.group(1)
+                body = self._read_json_body()
+                res = self.engine.set_dialogue_timing(line_id, body)
+                self._send_json(res)
+                return
+
+            if path == "/api/timeline/ripple_shift":
+                body = self._read_json_body()
+                res = self.engine.ripple_shift_timeline(body)
+                self._send_json(res)
+                return
+
+            if path == "/api/timeline/auto_pack":
+                body = self._read_json_body()
+                res = self.engine.auto_pack_timeline(body)
+                self._send_json(res)
+                return
+
+            if path == "/api/timeline/settings":
+                body = self._read_json_body()
+                res = self.engine.update_timeline_settings(body)
                 self._send_json(res)
                 return
 
