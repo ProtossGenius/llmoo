@@ -11,6 +11,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <string_view>
 
 namespace llmoo {
 
@@ -47,60 +48,286 @@ inline float bf16_to_f32_scalar(uint16_t h) noexcept {
     return out;
 }
 
+inline void get_scale_min_k4_umt5(int j, const uint8_t* q, uint8_t& d, uint8_t& m) noexcept {
+    if (j < 4) {
+        d = q[j] & 63u;
+        m = q[j + 4] & 63u;
+    } else {
+        d = static_cast<uint8_t>((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
+        m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
+
+inline size_t quant_row_nbytes(DType dt, int64_t row_elems) noexcept {
+    if (row_elems <= 0) return 0;
+    const size_t n = static_cast<size_t>(row_elems);
+    switch (dt) {
+        case DType::F32:  return n * 4u;
+        case DType::F16:
+        case DType::BF16: return n * 2u;
+        case DType::Q8_0: return (n % 32u == 0)  ? (n / 32u)  * 34u  : 0u;
+        case DType::Q4_0: return (n % 32u == 0)  ? (n / 32u)  * 18u  : 0u;
+        case DType::Q4_1: return (n % 32u == 0)  ? (n / 32u)  * 20u  : 0u;
+        case DType::Q5_0: return (n % 32u == 0)  ? (n / 32u)  * 22u  : 0u;
+        case DType::Q4_K: return (n % 256u == 0) ? (n / 256u) * 144u : 0u;
+        case DType::Q5_K: return (n % 256u == 0) ? (n / 256u) * 176u : 0u;
+        case DType::Q6_K: return (n % 256u == 0) ? (n / 256u) * 210u : 0u;
+        default:          return 0u;
+    }
+}
+
+bool decode_quant_row_f32(DType dt, const uint8_t* src, int64_t row_elems, float* dst) noexcept {
+    if (!src || !dst || row_elems <= 0) return false;
+    const size_t n = static_cast<size_t>(row_elems);
+    switch (dt) {
+        case DType::F32:
+            std::memcpy(dst, src, n * 4u);
+            return true;
+        case DType::F16: {
+            const auto* p = reinterpret_cast<const uint16_t*>(src);
+            for (size_t i = 0; i < n; ++i) dst[i] = f16_to_f32_scalar(p[i]);
+            return true;
+        }
+        case DType::BF16: {
+            const auto* p = reinterpret_cast<const uint16_t*>(src);
+            for (size_t i = 0; i < n; ++i) dst[i] = bf16_to_f32_scalar(p[i]);
+            return true;
+        }
+        case DType::Q8_0: {
+            if ((n % 32u) != 0) return false;
+            const size_t nb = n / 32u;
+            for (size_t b = 0; b < nb; ++b) {
+                uint16_t dh = 0;
+                std::memcpy(&dh, src + b * 34u, 2);
+                const float d = f16_to_f32_scalar(dh);
+                const auto* qs = reinterpret_cast<const int8_t*>(src + b * 34u + 2u);
+                float* out = dst + b * 32u;
+                for (int k = 0; k < 32; ++k) out[k] = d * static_cast<float>(qs[k]);
+            }
+            return true;
+        }
+        case DType::Q4_0: {
+            if ((n % 32u) != 0) return false;
+            const size_t nb = n / 32u;
+            for (size_t b = 0; b < nb; ++b) {
+                uint16_t dh = 0;
+                std::memcpy(&dh, src + b * 18u, 2);
+                const float d = f16_to_f32_scalar(dh);
+                const uint8_t* qs = src + b * 18u + 2u;
+                float* out = dst + b * 32u;
+                for (int k = 0; k < 16; ++k) {
+                    out[k]      = d * static_cast<float>(static_cast<int>(qs[k] & 0x0Fu) - 8);
+                    out[k + 16] = d * static_cast<float>(static_cast<int>(qs[k] >> 4) - 8);
+                }
+            }
+            return true;
+        }
+        case DType::Q4_1: {
+            if ((n % 32u) != 0) return false;
+            const size_t nb = n / 32u;
+            for (size_t b = 0; b < nb; ++b) {
+                uint16_t dh = 0, mh = 0;
+                std::memcpy(&dh, src + b * 20u, 2);
+                std::memcpy(&mh, src + b * 20u + 2u, 2);
+                const float d = f16_to_f32_scalar(dh);
+                const float m = f16_to_f32_scalar(mh);
+                const uint8_t* qs = src + b * 20u + 4u;
+                float* out = dst + b * 32u;
+                for (int k = 0; k < 16; ++k) {
+                    out[k]      = d * static_cast<float>(qs[k] & 0x0Fu) + m;
+                    out[k + 16] = d * static_cast<float>(qs[k] >> 4) + m;
+                }
+            }
+            return true;
+        }
+        case DType::Q5_0: {
+            if ((n % 32u) != 0) return false;
+            const size_t nb = n / 32u;
+            for (size_t b = 0; b < nb; ++b) {
+                uint16_t dh = 0;
+                uint32_t qh = 0;
+                std::memcpy(&dh, src + b * 22u, 2);
+                std::memcpy(&qh, src + b * 22u + 2u, 4);
+                const float d = f16_to_f32_scalar(dh);
+                const uint8_t* qs = src + b * 22u + 6u;
+                float* out = dst + b * 32u;
+                for (int k = 0; k < 16; ++k) {
+                    const int xh0 = static_cast<int>((qh >> k) & 1u) << 4;
+                    const int xh1 = static_cast<int>((qh >> (k + 16)) & 1u) << 4;
+                    out[k]      = d * static_cast<float>((static_cast<int>(qs[k] & 0x0Fu) | xh0) - 16);
+                    out[k + 16] = d * static_cast<float>((static_cast<int>(qs[k] >> 4) | xh1) - 16);
+                }
+            }
+            return true;
+        }
+        case DType::Q4_K: {
+            if ((n % 256u) != 0) return false;
+            const size_t nb = n / 256u;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* bp     = src + b * 144u;
+                uint16_t dh = 0, dmh = 0;
+                std::memcpy(&dh, bp, 2);
+                std::memcpy(&dmh, bp + 2, 2);
+                const float    d      = f16_to_f32_scalar(dh);
+                const float    dmin   = f16_to_f32_scalar(dmh);
+                const uint8_t* scales = bp + 4;
+                const uint8_t* qs     = bp + 16;
+                float*         out    = dst + b * 256u;
+                for (int g = 0; g < 4; ++g) {
+                    uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
+                    get_scale_min_k4_umt5(2 * g + 0, scales, sc0, m0);
+                    get_scale_min_k4_umt5(2 * g + 1, scales, sc1, m1);
+                    const float d0 = d * sc0, min0 = dmin * m0;
+                    const float d1 = d * sc1, min1 = dmin * m1;
+                    for (int l = 0; l < 32; ++l) {
+                        const uint8_t q = qs[g * 32 + l];
+                        out[(2 * g + 0) * 32 + l] = d0 * static_cast<float>(q & 0x0Fu) - min0;
+                        out[(2 * g + 1) * 32 + l] = d1 * static_cast<float>(q >> 4) - min1;
+                    }
+                }
+            }
+            return true;
+        }
+        case DType::Q5_K: {
+            if ((n % 256u) != 0) return false;
+            const size_t nb = n / 256u;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* bp     = src + b * 176u;
+                uint16_t dh = 0, dmh = 0;
+                std::memcpy(&dh, bp, 2);
+                std::memcpy(&dmh, bp + 2, 2);
+                const float    d      = f16_to_f32_scalar(dh);
+                const float    dmin   = f16_to_f32_scalar(dmh);
+                const uint8_t* scales = bp + 4;
+                const uint8_t* qh     = bp + 16;
+                const uint8_t* qs     = bp + 48;
+                float*         out    = dst + b * 256u;
+                for (int g = 0; g < 4; ++g) {
+                    uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
+                    get_scale_min_k4_umt5(2 * g + 0, scales, sc0, m0);
+                    get_scale_min_k4_umt5(2 * g + 1, scales, sc1, m1);
+                    const float d0 = d * sc0, min0 = dmin * m0;
+                    const float d1 = d * sc1, min1 = dmin * m1;
+                    const uint8_t u1 = static_cast<uint8_t>(1u << (2 * g));
+                    const uint8_t u2 = static_cast<uint8_t>(1u << (2 * g + 1));
+                    for (int l = 0; l < 32; ++l) {
+                        const uint8_t  q  = qs[g * 32 + l];
+                        const uint32_t q0 = static_cast<uint32_t>(q & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u);
+                        const uint32_t q1 = static_cast<uint32_t>(q >> 4) + ((qh[l] & u2) ? 16u : 0u);
+                        out[(2 * g + 0) * 32 + l] = d0 * static_cast<float>(q0) - min0;
+                        out[(2 * g + 1) * 32 + l] = d1 * static_cast<float>(q1) - min1;
+                    }
+                }
+            }
+            return true;
+        }
+        case DType::Q6_K: {
+            if ((n % 256u) != 0) return false;
+            const size_t nb = n / 256u;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 210u;
+                const uint8_t* ql = bp;
+                const uint8_t* qh = bp + 128;
+                const int8_t*  sc = reinterpret_cast<const int8_t*>(bp + 192);
+                uint16_t dh = 0;
+                std::memcpy(&dh, bp + 208, 2);
+                const float d = f16_to_f32_scalar(dh);
+                float* out = dst + b * 256u;
+                for (int blk = 0; blk < 2; ++blk) {
+                    const uint8_t* ql_p = ql + blk * 64;
+                    const uint8_t* qh_p = qh + blk * 32;
+                    const int8_t*  sc_p = sc + blk * 8;
+                    float*         on   = out + blk * 128;
+                    for (int l = 0; l < 32; ++l) {
+                        const int     is   = l >> 4;
+                        const uint8_t qlo0 = ql_p[l];
+                        const uint8_t qlo1 = ql_p[l + 32];
+                        const uint8_t qhi  = qh_p[l];
+                        const int q1 = static_cast<int>((qlo0 & 0x0Fu) | (((qhi >> 0) & 3u) << 4)) - 32;
+                        const int q2 = static_cast<int>((qlo1 & 0x0Fu) | (((qhi >> 2) & 3u) << 4)) - 32;
+                        const int q3 = static_cast<int>((qlo0 >> 4) | (((qhi >> 4) & 3u) << 4)) - 32;
+                        const int q4 = static_cast<int>((qlo1 >> 4) | (((qhi >> 6) & 3u) << 4)) - 32;
+                        on[l +  0] = d * static_cast<float>(sc_p[is + 0]) * static_cast<float>(q1);
+                        on[l + 32] = d * static_cast<float>(sc_p[is + 2]) * static_cast<float>(q2);
+                        on[l + 64] = d * static_cast<float>(sc_p[is + 4]) * static_cast<float>(q3);
+                        on[l + 96] = d * static_cast<float>(sc_p[is + 6]) * static_cast<float>(q4);
+                    }
+                }
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+// Compact raw quantized tensor packing inside Umt5TextEncoder::f32_weights_ under key "__raw__:<name>"
+// (zero host RAM F32 inflation and automatic RAII cleanup on unload/destroy without header changes).
+constexpr uint32_t kUmt5RawMagic = 0x554D5435u; // "UMT5"
+
+struct PackedRawHeader {
+    uint32_t magic;
+    uint32_t dtype_u32;
+    uint64_t nbytes;
+};
+
+void pack_raw_tensor_slot(const io::RawTensorData& td, std::vector<float>& slot) {
+    const size_t total_bytes = sizeof(PackedRawHeader) + td.bytes.size();
+    const size_t n_floats    = (total_bytes + 3u) / 4u;
+    slot.resize(n_floats, 0.0f);
+    PackedRawHeader hdr{kUmt5RawMagic, static_cast<uint32_t>(td.dtype), static_cast<uint64_t>(td.bytes.size())};
+    auto* dst = reinterpret_cast<uint8_t*>(slot.data());
+    std::memcpy(dst, &hdr, sizeof(hdr));
+    if (!td.bytes.empty()) {
+        std::memcpy(dst + sizeof(hdr), td.bytes.data(), td.bytes.size());
+    }
+}
+
+bool unpack_raw_tensor_slot(const std::vector<float>& slot,
+                            DType&                    out_dtype,
+                            const uint8_t*&           out_data,
+                            size_t&                   out_nbytes) noexcept {
+    if (slot.size() * sizeof(float) < sizeof(PackedRawHeader)) return false;
+    const auto* src = reinterpret_cast<const uint8_t*>(slot.data());
+    PackedRawHeader hdr{};
+    std::memcpy(&hdr, src, sizeof(hdr));
+    if (hdr.magic != kUmt5RawMagic) return false;
+    if (sizeof(PackedRawHeader) + static_cast<size_t>(hdr.nbytes) > slot.size() * sizeof(float)) return false;
+    out_dtype  = static_cast<DType>(hdr.dtype_u32);
+    out_data   = src + sizeof(PackedRawHeader);
+    out_nbytes = static_cast<size_t>(hdr.nbytes);
+    return true;
+}
+
+inline int t5_relative_position_bucket(int rel_pos, int num_buckets, int max_distance = 128) noexcept {
+    const int half = std::max(1, num_buckets / 2);
+    int ret = (rel_pos > 0) ? half : 0;
+    const int n = std::abs(rel_pos);
+    const int max_exact = std::max(1, half / 2);
+    if (n < max_exact) {
+        ret += n;
+    } else {
+        const float ratio = static_cast<float>(n) / static_cast<float>(max_exact);
+        const float denom = std::log(static_cast<float>(std::max(max_distance, max_exact + 1)) /
+                                     static_cast<float>(max_exact));
+        const int val = max_exact + static_cast<int>(
+            (std::log(ratio) / std::max(denom, 1e-6f)) * static_cast<float>(half - max_exact));
+        ret += std::min(half - 1, val);
+    }
+    return std::clamp(ret, 0, std::max(0, num_buckets - 1));
+}
+
 bool decode_raw_tensor_f32(const io::RawTensorData& td, std::vector<float>& out) {
     int64_t nel = 1;
     for (int64_t d : td.dims) nel *= std::max<int64_t>(1, d);
     if (nel <= 0) { out.clear(); return false; }
     out.resize(static_cast<size_t>(nel));
-
-    if (td.dtype == DType::F32 && td.bytes.size() >= static_cast<size_t>(nel) * 4u) {
-        std::memcpy(out.data(), td.bytes.data(), static_cast<size_t>(nel) * 4u);
+    if (quant_row_nbytes(td.dtype, nel) > 0 &&
+        td.bytes.size() >= quant_row_nbytes(td.dtype, nel) &&
+        decode_quant_row_f32(td.dtype, td.bytes.data(), nel, out.data())) {
         return true;
     }
-    if (td.dtype == DType::F16 && td.bytes.size() >= static_cast<size_t>(nel) * 2u) {
-        const auto* p = reinterpret_cast<const uint16_t*>(td.bytes.data());
-        for (int64_t i = 0; i < nel; ++i) out[static_cast<size_t>(i)] = f16_to_f32_scalar(p[i]);
-        return true;
-    }
-    if (td.dtype == DType::BF16 && td.bytes.size() >= static_cast<size_t>(nel) * 2u) {
-        const auto* p = reinterpret_cast<const uint16_t*>(td.bytes.data());
-        for (int64_t i = 0; i < nel; ++i) out[static_cast<size_t>(i)] = bf16_to_f32_scalar(p[i]);
-        return true;
-    }
-    if (td.dtype == DType::Q8_0) {
-        const size_t nblk = static_cast<size_t>(nel) / 32u;
-        if (td.bytes.size() < nblk * 34u) return false;
-        const uint8_t* p = td.bytes.data();
-        for (size_t b = 0; b < nblk; ++b) {
-            uint16_t dh = 0;
-            std::memcpy(&dh, p + b * 34u, 2);
-            const float d = f16_to_f32_scalar(dh);
-            const auto* qs = reinterpret_cast<const int8_t*>(p + b * 34u + 2u);
-            for (int k = 0; k < 32; ++k) {
-                out[b * 32u + static_cast<size_t>(k)] = d * static_cast<float>(qs[k]);
-            }
-        }
-        return true;
-    }
-    if (td.dtype == DType::Q4_0) {
-        const size_t nblk = static_cast<size_t>(nel) / 32u;
-        if (td.bytes.size() < nblk * 18u) return false;
-        const uint8_t* p = td.bytes.data();
-        for (size_t b = 0; b < nblk; ++b) {
-            uint16_t dh = 0;
-            std::memcpy(&dh, p + b * 18u, 2);
-            const float d = f16_to_f32_scalar(dh);
-            const uint8_t* qs = p + b * 18u + 2u;
-            for (int k = 0; k < 16; ++k) {
-                const int lo = static_cast<int>(qs[k] & 0x0Fu) - 8;
-                const int hi = static_cast<int>(qs[k] >> 4) - 8;
-                out[b * 32u + static_cast<size_t>(k)]      = d * static_cast<float>(lo);
-                out[b * 32u + static_cast<size_t>(k + 16)] = d * static_cast<float>(hi);
-            }
-        }
-        return true;
-    }
-    return false;
+    return io::decode_tensor_f32(td, out, nullptr);
 }
 
 inline uint64_t fnv1a_64(const std::string& s, uint64_t init = 1469598103934665603ULL) noexcept {
@@ -157,22 +384,29 @@ void TeaCacheController::reset(float threshold, int total_steps, bool use_wan21_
 
 float TeaCacheController::rescale_distance(float rel_l1) const noexcept {
     if (rel_l1 <= 0.0f) return 0.0f;
-    // Calibrated 4th-order ret_steps polynomials from TeaCache4Wan2.1 (valid inside calibrated domain [0, 0.12])
-    if (use_wan21_poly_ && rel_l1 <= 0.12f) {
+    // Calibrated strictly non-decreasing Wan2.1 e_proj rescaling curve (unified across 1.3B & 14B):
+    // - [0, 0.004): smooth linear ramp so small step deltas accumulate cleanly without zero-clamping
+    // - [0.004, 0.082]: calibrated 4th-order TeaCache4Wan2.1 e_proj polynomial (monotonically rising to 0.2543)
+    // - (0.082, inf): continuous slope-matched linear continuation (avoids negative polynomial roll-off)
+    if (use_wan21_poly_) {
         const double x = static_cast<double>(rel_l1);
-        double p = 0.0;
-        if (is_14b_) {
-            // Wan2.1-T2V-14B (480p ret_steps) calibrated rescaling polynomial
-            p = (((-3.03318725e+03 * x + 4.90537029e+02) * x - 2.65530556e+01) * x + 5.87365115e-01) * x - 3.15583525e-03;
-        } else {
-            // Wan2.1-T2V-1.3B (ret_steps on modulated e_proj) calibrated rescaling polynomial
-            p = (((-5.21862437e+04 * x + 9.23041404e+03) * x - 5.28275948e+02) * x + 1.36987616e+01) * x - 4.99875664e-02;
+        constexpr double kDomMax = 0.082;
+        constexpr double kValMax = 0.2543;
+        constexpr double kSlope  = 3.1;
+        if (x < 0.004) {
+            return static_cast<float>(x * 1.25);
         }
-        if (std::isfinite(p) && p <= 10.0) {
-            return static_cast<float>(std::max(0.0, p));
+        if (x <= kDomMax) {
+            const double p =
+                (((-5.21862437e+04 * x + 9.23041404e+03) * x - 5.28275948e+02) * x + 1.36987616e+01) * x -
+                4.99875664e-02;
+            if (std::isfinite(p) && p > 0.0) {
+                return static_cast<float>(p);
+            }
         }
+        return static_cast<float>(kValMax + kSlope * (x - kDomMax));
     }
-    // Outside Wan2.1 polynomial domain (or LTX-Video / untrained synthetic weights): monotonic relative L1
+    // LTX-Video / general DiT / synthetic weights: monotonic relative L1 directly
     return rel_l1;
 }
 
@@ -342,10 +576,24 @@ bool Umt5TextEncoder::load(const std::string& model_path, std::string* out_err) 
     vocab_       = std::move(parsed.vocab);
     loaded_path_ = model_path;
     for (const auto& td : parsed.tensors) {
-        std::vector<float> f32;
-        if (decode_raw_tensor_f32(td, f32)) {
-            shapes_[td.name]      = td.dims;
-            f32_weights_[td.name] = std::move(f32);
+        const bool is_rel_bias =
+            (td.name.find("rel_b") != std::string::npos ||
+             td.name.find("relative_attention_bias") != std::string::npos);
+        const bool can_row_stream =
+            (!is_rel_bias && td.dims.size() == 2 && td.dtype != DType::F32 &&
+             td.dims[0] > 0 && td.dims[1] > 0 &&
+             (td.dims[0] * td.dims[1]) >= 16384 &&
+             quant_row_nbytes(td.dtype, td.dims[0]) > 0 &&
+             td.bytes.size() >= quant_row_nbytes(td.dtype, td.dims[0]) * static_cast<size_t>(td.dims[1]));
+        if (can_row_stream) {
+            shapes_[td.name] = td.dims;
+            pack_raw_tensor_slot(td, f32_weights_["__raw__:" + td.name]);
+        } else {
+            std::vector<float> f32;
+            if (decode_raw_tensor_f32(td, f32)) {
+                shapes_[td.name]      = td.dims;
+                f32_weights_[td.name] = std::move(f32);
+            }
         }
     }
     if (f32_weights_.empty()) {
@@ -353,14 +601,22 @@ bool Umt5TextEncoder::load(const std::string& model_path, std::string* out_err) 
         return false;
     }
 
-    // Infer UMT5 dimensions from embedding & block 0 weights
+    // Infer UMT5 dimensions from embedding & block weights and require a valid embedding table
+    bool has_tok_emb = false;
     for (const char* k : {"token_embd.weight", "shared.weight", "encoder.embed_tokens.weight"}) {
         auto it = shapes_.find(k);
-        if (it != shapes_.end() && it->second.size() == 2) {
+        if (it != shapes_.end() && it->second.size() == 2 &&
+            (f32_weights_.count(k) > 0 || f32_weights_.count(std::string("__raw__:") + k) > 0)) {
             d_model_    = static_cast<int>(it->second[0]);
             vocab_size_ = static_cast<int>(it->second[1]);
+            has_tok_emb = (d_model_ > 0 && vocab_size_ > 0);
             break;
         }
+    }
+    if (!has_tok_emb) {
+        unload();
+        if (out_err) *out_err = "UMT5 file missing decodable token embedding table: " + model_path;
+        return false;
     }
     n_layers_ = 0;
     for (const auto& [k, _] : shapes_) {
@@ -373,7 +629,10 @@ bool Umt5TextEncoder::load(const std::string& model_path, std::string* out_err) 
         if (l >= 0) n_layers_ = std::max(n_layers_, l + 1);
     }
     d_kv_    = parsed.cfg.get_int("head_dim", 64);
-    n_heads_ = std::max(1, d_model_ / std::max(1, d_kv_));
+    n_heads_ = parsed.cfg.get_int("n_head", std::max(1, d_model_ / std::max(1, d_kv_)));
+    if (n_heads_ <= 0 || (d_model_ % n_heads_) != 0) {
+        n_heads_ = std::max(1, d_model_ / std::max(1, d_kv_));
+    }
     loaded_  = true;
     return true;
 }
@@ -390,19 +649,20 @@ void Umt5TextEncoder::unload() {
 std::vector<int32_t> Umt5TextEncoder::tokenize_prompt(const std::string& prompt, int seq_len) const {
     std::vector<int32_t> ids;
     ids.reserve(static_cast<size_t>(seq_len));
-    // Whitespace + UTF-8 piece tokenizer backed by UMT5 vocab when available
+    // SentencePiece greedy longest-piece subword tokenizer backed by UMT5 vocab (zero string copies)
     if (!vocab_.tokens.empty()) {
-        std::unordered_map<std::string, int32_t> tok_map;
+        std::unordered_map<std::string_view, int32_t> tok_map;
         tok_map.reserve(vocab_.tokens.size());
         for (size_t i = 0; i < vocab_.tokens.size(); ++i) {
-            tok_map.emplace(vocab_.tokens[i], static_cast<int32_t>(i));
+            tok_map.emplace(std::string_view(vocab_.tokens[i]), static_cast<int32_t>(i));
         }
+        const int32_t unk_id = (vocab_.tokens.size() > 2 && vocab_.tokens[2] == "<unk>") ? 2 : 0;
         size_t pos = 0;
         while (pos < prompt.size() && static_cast<int>(ids.size()) < seq_len - 1) {
-            while (pos < prompt.size() && prompt[pos] == ' ') ++pos;
+            while (pos < prompt.size() && (prompt[pos] == ' ' || prompt[pos] == '\t' || prompt[pos] == '\n')) ++pos;
             if (pos >= prompt.size()) break;
-            size_t end = prompt.find(' ', pos);
-            if (end == std::string::npos) end = prompt.size();
+            size_t end = pos;
+            while (end < prompt.size() && prompt[end] != ' ' && prompt[end] != '\t' && prompt[end] != '\n') ++end;
             const std::string word = prompt.substr(pos, end - pos);
             const std::string spm  = "\xe2\x96\x81" + word;
             if (auto it = tok_map.find(spm); it != tok_map.end()) {
@@ -410,8 +670,37 @@ std::vector<int32_t> Umt5TextEncoder::tokenize_prompt(const std::string& prompt,
             } else if (auto it2 = tok_map.find(word); it2 != tok_map.end()) {
                 ids.push_back(it2->second);
             } else {
-                const int mod = std::max(1, static_cast<int>(vocab_.tokens.size()));
-                ids.push_back(static_cast<int32_t>(fnv1a_64(word) % static_cast<uint64_t>(mod)));
+                // Greedy longest-piece split over UTF-8 boundaries
+                size_t cur = 0;
+                while (cur < spm.size() && static_cast<int>(ids.size()) < seq_len - 1) {
+                    size_t best_len = 0;
+                    int32_t best_id = -1;
+                    const size_t max_try = std::min(spm.size() - cur, static_cast<size_t>(48));
+                    for (size_t len = max_try; len >= 1; --len) {
+                        if (cur + len < spm.size() && (static_cast<unsigned char>(spm[cur + len]) & 0xC0u) == 0x80u) {
+                            continue; // avoid splitting mid-UTF-8 codepoint
+                        }
+                        auto mit = tok_map.find(std::string_view(spm.data() + cur, len));
+                        if (mit != tok_map.end()) {
+                            best_len = len;
+                            best_id  = mit->second;
+                            break;
+                        }
+                    }
+                    if (best_id >= 0) {
+                        ids.push_back(best_id);
+                        cur += best_len;
+                    } else {
+                        // Advance by one UTF-8 character
+                        size_t step = 1;
+                        while (cur + step < spm.size() &&
+                               (static_cast<unsigned char>(spm[cur + step]) & 0xC0u) == 0x80u) {
+                            ++step;
+                        }
+                        ids.push_back(unk_id);
+                        cur += step;
+                    }
+                }
             }
             pos = end;
         }
@@ -491,15 +780,23 @@ std::vector<float> Umt5TextEncoder::encode(const std::string& prompt,
         return emb;
     }
 
-    // Lookup token embeddings from loaded UMT5 weights
-    const std::vector<float>* tok_emb = nullptr;
+    // Locate token embedding table (either F32 or compact zero-inflation quantized raw slot)
+    std::string emb_key;
+    const std::vector<float>* tok_emb_f32 = nullptr;
+    const std::vector<float>* tok_emb_raw = nullptr;
     for (const char* k : {"token_embd.weight", "shared.weight", "encoder.embed_tokens.weight"}) {
         if (auto it = f32_weights_.find(k); it != f32_weights_.end()) {
-            tok_emb = &it->second;
+            emb_key     = k;
+            tok_emb_f32 = &it->second;
+            break;
+        }
+        if (auto it = f32_weights_.find(std::string("__raw__:") + k); it != f32_weights_.end()) {
+            emb_key     = k;
+            tok_emb_raw = &it->second;
             break;
         }
     }
-    if (!tok_emb || vocab_size_ <= 0) {
+    if ((!tok_emb_f32 && !tok_emb_raw) || vocab_size_ <= 0) {
         if (out_used_synthetic) *out_used_synthetic = true;
         auto emb = encode_deterministic_fallback(prompt, seq_len, target_dim);
         cache_[ckey] = emb;
@@ -509,12 +806,46 @@ std::vector<float> Umt5TextEncoder::encode(const std::string& prompt,
     const int L = std::max(1, seq_len);
     const int D = d_model_;
     const auto ids = tokenize_prompt(prompt, L);
-    std::vector<float> x(static_cast<size_t>(L) * static_cast<size_t>(D), 0.0f);
+    const int32_t eos_id = (vocab_.eos_id >= 0) ? vocab_.eos_id : 1;
+    // Active non-PAD prefix [0 .. L_act - 1] (T5 encoder masks PAD keys & Wan2.1/LTX zero-pads after final norm)
+    int L_act = L;
     for (int t = 0; t < L; ++t) {
-        const int tid = std::clamp(ids[static_cast<size_t>(t)], 0, vocab_size_ - 1);
-        std::memcpy(x.data() + static_cast<size_t>(t) * static_cast<size_t>(D),
-                    tok_emb->data() + static_cast<size_t>(tid) * static_cast<size_t>(D),
-                    static_cast<size_t>(D) * sizeof(float));
+        if (ids[static_cast<size_t>(t)] == eos_id) {
+            L_act = t + 1;
+            break;
+        }
+    }
+    L_act = std::clamp(L_act, 1, L);
+
+    std::vector<float> x(static_cast<size_t>(L_act) * static_cast<size_t>(D), 0.0f);
+    if (tok_emb_raw) {
+        DType raw_dt = DType::UNKNOWN;
+        const uint8_t* raw_ptr = nullptr;
+        size_t raw_bytes = 0;
+        const size_t row_stride = quant_row_nbytes(DType::F32, D); // overwritten below
+        (void)row_stride;
+        if (!unpack_raw_tensor_slot(*tok_emb_raw, raw_dt, raw_ptr, raw_bytes)) {
+            if (out_used_synthetic) *out_used_synthetic = true;
+            auto emb = encode_deterministic_fallback(prompt, seq_len, target_dim);
+            cache_[ckey] = emb;
+            return emb;
+        }
+        const size_t rbytes = quant_row_nbytes(raw_dt, D);
+        for (int t = 0; t < L_act; ++t) {
+            const int tid = std::clamp(ids[static_cast<size_t>(t)], 0, vocab_size_ - 1);
+            const size_t off = static_cast<size_t>(tid) * rbytes;
+            if (rbytes > 0 && off + rbytes <= raw_bytes) {
+                decode_quant_row_f32(raw_dt, raw_ptr + off, D,
+                                     x.data() + static_cast<size_t>(t) * static_cast<size_t>(D));
+            }
+        }
+    } else {
+        for (int t = 0; t < L_act; ++t) {
+            const int tid = std::clamp(ids[static_cast<size_t>(t)], 0, vocab_size_ - 1);
+            std::memcpy(x.data() + static_cast<size_t>(t) * static_cast<size_t>(D),
+                        tok_emb_f32->data() + static_cast<size_t>(tid) * static_cast<size_t>(D),
+                        static_cast<size_t>(D) * sizeof(float));
+        }
     }
 
     auto rms_norm_t5 = [&](const std::vector<float>& in, const std::string& wname, std::vector<float>& out) {
@@ -522,7 +853,7 @@ std::vector<float> Umt5TextEncoder::encode(const std::string& prompt,
         auto wit = f32_weights_.find(wname);
         const float* wp = (wit != f32_weights_.end() && static_cast<int>(wit->second.size()) >= D)
                               ? wit->second.data() : nullptr;
-        for (int t = 0; t < L; ++t) {
+        for (int t = 0; t < L_act; ++t) {
             const float* xr = in.data() + static_cast<size_t>(t) * D;
             float* yr       = out.data() + static_cast<size_t>(t) * D;
             double ss = 0.0;
@@ -533,17 +864,58 @@ std::vector<float> Umt5TextEncoder::encode(const std::string& prompt,
     };
 
     auto lin_t5 = [&](const std::vector<float>& in, int in_d, const std::string& wname, std::vector<float>& out) -> bool {
-        auto wit = f32_weights_.find(wname);
         auto sit = shapes_.find(wname);
-        if (wit == f32_weights_.end() || sit == shapes_.end() || sit->second.size() < 2) return false;
+        if (sit == shapes_.end() || sit->second.size() < 2) return false;
         const int out_d = static_cast<int>(sit->second[1]);
-        out.assign(static_cast<size_t>(L) * static_cast<size_t>(out_d), 0.0f);
-        const float* W = wit->second.data();
+        const float* W_f32 = nullptr;
+        DType raw_dt = DType::UNKNOWN;
+        const uint8_t* raw_ptr = nullptr;
+        size_t raw_bytes = 0;
+        size_t row_bytes = 0;
+
+        if (auto rit = f32_weights_.find("__raw__:" + wname); rit != f32_weights_.end()) {
+            if (!unpack_raw_tensor_slot(rit->second, raw_dt, raw_ptr, raw_bytes)) return false;
+            row_bytes = quant_row_nbytes(raw_dt, in_d);
+            if (row_bytes == 0 || row_bytes * static_cast<size_t>(out_d) > raw_bytes) return false;
+        } else if (auto wit = f32_weights_.find(wname); wit != f32_weights_.end()) {
+            if (wit->second.size() < static_cast<size_t>(out_d) * static_cast<size_t>(in_d)) return false;
+            W_f32 = wit->second.data();
+        } else {
+            return false;
+        }
+
+        out.assign(static_cast<size_t>(L_act) * static_cast<size_t>(out_d), 0.0f);
         auto& pool = CpuThreadPool::instance();
         auto run_o = [&](int64_t ob, int64_t oe) {
+            std::vector<float> row_scratch;
+            if (!W_f32) row_scratch.resize(static_cast<size_t>(in_d));
             for (int o = static_cast<int>(ob); o < static_cast<int>(oe); ++o) {
-                const float* wrow = W + static_cast<size_t>(o) * static_cast<size_t>(in_d);
-                for (int t = 0; t < L; ++t) {
+                const float* wrow = W_f32
+                                        ? (W_f32 + static_cast<size_t>(o) * static_cast<size_t>(in_d))
+                                        : row_scratch.data();
+                if (!W_f32) {
+                    decode_quant_row_f32(raw_dt, raw_ptr + static_cast<size_t>(o) * row_bytes, in_d, row_scratch.data());
+                }
+                int t = 0;
+                for (; t + 3 < L_act; t += 4) {
+                    const float* x0 = in.data() + static_cast<size_t>(t + 0) * static_cast<size_t>(in_d);
+                    const float* x1 = in.data() + static_cast<size_t>(t + 1) * static_cast<size_t>(in_d);
+                    const float* x2 = in.data() + static_cast<size_t>(t + 2) * static_cast<size_t>(in_d);
+                    const float* x3 = in.data() + static_cast<size_t>(t + 3) * static_cast<size_t>(in_d);
+                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                    for (int k = 0; k < in_d; ++k) {
+                        const float wk = wrow[k];
+                        a0 += x0[k] * wk;
+                        a1 += x1[k] * wk;
+                        a2 += x2[k] * wk;
+                        a3 += x3[k] * wk;
+                    }
+                    out[static_cast<size_t>(t + 0) * static_cast<size_t>(out_d) + static_cast<size_t>(o)] = a0;
+                    out[static_cast<size_t>(t + 1) * static_cast<size_t>(out_d) + static_cast<size_t>(o)] = a1;
+                    out[static_cast<size_t>(t + 2) * static_cast<size_t>(out_d) + static_cast<size_t>(o)] = a2;
+                    out[static_cast<size_t>(t + 3) * static_cast<size_t>(out_d) + static_cast<size_t>(o)] = a3;
+                }
+                for (; t < L_act; ++t) {
                     const float* xrow = in.data() + static_cast<size_t>(t) * static_cast<size_t>(in_d);
                     float acc = 0.0f;
                     for (int k = 0; k < in_d; ++k) acc += xrow[k] * wrow[k];
@@ -552,47 +924,85 @@ std::vector<float> Umt5TextEncoder::encode(const std::string& prompt,
             }
         };
         if (pool.num_threads() > 1 && out_d >= 32) {
-            pool.parallel_for(0, out_d, std::max<int64_t>(8, out_d / (pool.num_threads() * 2)), run_o);
+            pool.parallel_for(0, out_d, std::max<int64_t>(8, out_d / (pool.num_threads() * 4)), run_o);
         } else {
             run_o(0, out_d);
         }
         return true;
     };
 
-    // Run available UMT5 encoder blocks (supporting both GGUF `enc.blk.{l}.` and HF `encoder.block.{l}.` naming)
+    // Run available UMT5 encoder blocks (supporting GGUF `enc.blk.{l}.` and HF `encoder.block.{l}.` naming)
     std::vector<float> h, q, k, v, attn_out, proj, gate, up, ffn_out;
+    const std::vector<float>* shared_rel_b = nullptr;
+    int shared_rel_buckets = 32;
+    for (const char* rk : {"enc.blk.0.attn_rel_b.weight",
+                           "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight"}) {
+        auto it = f32_weights_.find(rk);
+        auto sit = shapes_.find(rk);
+        if (it != f32_weights_.end() && sit != shapes_.end() && sit->second.size() == 2) {
+            shared_rel_b       = &it->second;
+            shared_rel_buckets = static_cast<int>(sit->second[1]);
+            break;
+        }
+    }
+
     for (int l = 0; l < n_layers_; ++l) {
         const std::string g_pfx = "enc.blk." + std::to_string(l) + ".";
         const std::string h_pfx = "encoder.block." + std::to_string(l) + ".";
-        const bool is_gguf_layout = (f32_weights_.count(g_pfx + "attn_q.weight") > 0);
+        const bool is_gguf_layout = (shapes_.count(g_pfx + "attn_q.weight") > 0);
 
         const std::string w_an = is_gguf_layout ? (g_pfx + "attn_norm.weight") : (h_pfx + "layer.0.layer_norm.weight");
         const std::string w_q  = is_gguf_layout ? (g_pfx + "attn_q.weight")    : (h_pfx + "layer.0.SelfAttention.q.weight");
         const std::string w_k  = is_gguf_layout ? (g_pfx + "attn_k.weight")    : (h_pfx + "layer.0.SelfAttention.k.weight");
         const std::string w_v  = is_gguf_layout ? (g_pfx + "attn_v.weight")    : (h_pfx + "layer.0.SelfAttention.v.weight");
-        const std::string w_o  = is_gguf_layout ? (g_pfx + "attn_output.weight") : (h_pfx + "layer.0.SelfAttention.o.weight");
+        const std::string w_o  = is_gguf_layout
+                                     ? (shapes_.count(g_pfx + "attn_o.weight") > 0 ? (g_pfx + "attn_o.weight")
+                                                                                   : (g_pfx + "attn_output.weight"))
+                                     : (h_pfx + "layer.0.SelfAttention.o.weight");
+
+        // Per-layer relative position bias (UMT5) or shared block-0 relative bias (T5v1.1)
+        const std::vector<float>* rel_b = shared_rel_b;
+        int rel_buckets = shared_rel_buckets;
+        const std::string w_rb = is_gguf_layout
+                                     ? (g_pfx + "attn_rel_b.weight")
+                                     : (h_pfx + "layer.0.SelfAttention.relative_attention_bias.weight");
+        if (auto rbit = f32_weights_.find(w_rb); rbit != f32_weights_.end()) {
+            rel_b = &rbit->second;
+            if (auto rbs = shapes_.find(w_rb); rbs != shapes_.end() && rbs->second.size() == 2) {
+                rel_buckets = static_cast<int>(rbs->second[1]);
+            }
+        }
+        const bool has_rel_b = (rel_b != nullptr && rel_buckets > 0 &&
+                                static_cast<int>(rel_b->size()) >= rel_buckets * n_heads_);
 
         rms_norm_t5(x, w_an, h);
         if (lin_t5(h, D, w_q, q) && lin_t5(h, D, w_k, k) && lin_t5(h, D, w_v, v)) {
             const int hd = std::max(1, D / n_heads_);
-            attn_out.assign(static_cast<size_t>(L) * D, 0.0f);
-            std::vector<float> sc(static_cast<size_t>(L));
-            for (int qi = 0; qi < L; ++qi) {
+            attn_out.assign(static_cast<size_t>(L_act) * D, 0.0f);
+            std::vector<float> sc(static_cast<size_t>(L_act));
+            for (int qi = 0; qi < L_act; ++qi) {
                 for (int hd_i = 0; hd_i < n_heads_; ++hd_i) {
                     const float* qr = q.data() + static_cast<size_t>(qi) * D + hd_i * hd;
                     float mx = -1e30f;
-                    for (int ki = 0; ki < L; ++ki) {
+                    for (int ki = 0; ki < L_act; ++ki) {
                         const float* kr = k.data() + static_cast<size_t>(ki) * D + hd_i * hd;
                         float dot = 0.0f;
                         for (int d = 0; d < hd; ++d) dot += qr[d] * kr[d];
+                        if (has_rel_b) {
+                            const int bkt = t5_relative_position_bucket(ki - qi, rel_buckets, 128);
+                            dot += (*rel_b)[static_cast<size_t>(bkt) * static_cast<size_t>(n_heads_) + static_cast<size_t>(hd_i)];
+                        }
                         sc[static_cast<size_t>(ki)] = dot; // T5 attention is unscaled (1.0)
                         if (dot > mx) mx = dot;
                     }
                     float sm = 0.0f;
-                    for (int ki = 0; ki < L; ++ki) { sc[static_cast<size_t>(ki)] = std::exp(sc[static_cast<size_t>(ki)] - mx); sm += sc[static_cast<size_t>(ki)]; }
+                    for (int ki = 0; ki < L_act; ++ki) {
+                        sc[static_cast<size_t>(ki)] = std::exp(sc[static_cast<size_t>(ki)] - mx);
+                        sm += sc[static_cast<size_t>(ki)];
+                    }
                     const float inv = (sm > 0.0f) ? (1.0f / sm) : 0.0f;
                     float* orow = attn_out.data() + static_cast<size_t>(qi) * D + hd_i * hd;
-                    for (int ki = 0; ki < L; ++ki) {
+                    for (int ki = 0; ki < L_act; ++ki) {
                         const float p = sc[static_cast<size_t>(ki)] * inv;
                         const float* vr = v.data() + static_cast<size_t>(ki) * D + hd_i * hd;
                         for (int d = 0; d < hd; ++d) orow[d] += p * vr[d];
@@ -610,7 +1020,7 @@ std::vector<float> Umt5TextEncoder::encode(const std::string& prompt,
         const std::string w_d  = is_gguf_layout ? (g_pfx + "ffn_down.weight") : (h_pfx + "layer.1.DenseReluDense.wo.weight");
         rms_norm_t5(x, w_fn, h);
         if (lin_t5(h, D, w_g, gate) && lin_t5(h, D, w_u, up)) {
-            const int ff_d = static_cast<int>(gate.size()) / L;
+            const int ff_d = static_cast<int>(gate.size()) / L_act;
             for (size_t i = 0; i < gate.size(); ++i) gate[i] = gelu_tanh_f(gate[i]) * up[i];
             if (lin_t5(gate, ff_d, w_d, ffn_out)) {
                 for (size_t i = 0; i < x.size(); ++i) x[i] += ffn_out[i];
@@ -625,10 +1035,10 @@ std::vector<float> Umt5TextEncoder::encode(const std::string& prompt,
                                  : "encoder.final_layer_norm.weight";
     rms_norm_t5(x, fn_w, normed);
 
-    // Resize/project cleanly if caller's synthetic DiT expects target_dim != d_model_
+    // Emit [L, target_dim] with PAD positions [L_act .. L - 1] zero-filled
     std::vector<float> result(static_cast<size_t>(L) * static_cast<size_t>(target_dim), 0.0f);
     const int copy_d = std::min(D, target_dim);
-    for (int t = 0; t < L; ++t) {
+    for (int t = 0; t < L_act; ++t) {
         std::memcpy(result.data() + static_cast<size_t>(t) * static_cast<size_t>(target_dim),
                     normed.data() + static_cast<size_t>(t) * static_cast<size_t>(D),
                     static_cast<size_t>(copy_d) * sizeof(float));
@@ -652,6 +1062,10 @@ bool Causal3DVaeDecoder::load(const std::string& vae_path, std::string* out_err)
     }
     loaded_path_ = vae_path;
     for (const auto& td : parsed.tensors) {
+        // Decoder-only: skip encoder.* tensors (~50% of video VAE safetensors) to halve peak RAM & load time
+        if (td.name.rfind("encoder.", 0) == 0 || td.name.rfind("vae.encoder.", 0) == 0) {
+            continue;
+        }
         std::vector<float> f32;
         if (decode_raw_tensor_f32(td, f32)) {
             shapes_[td.name]  = td.dims;
@@ -985,6 +1399,10 @@ bool LtxCausal3DVaeDecoder::load(const std::string& vae_path, std::string* out_e
     }
     loaded_path_ = vae_path;
     for (const auto& td : parsed.tensors) {
+        // Decoder-only: skip encoder.* tensors (~50% of video VAE safetensors) to halve peak RAM & load time
+        if (td.name.rfind("encoder.", 0) == 0 || td.name.rfind("vae.encoder.", 0) == 0) {
+            continue;
+        }
         std::vector<float> f32;
         if (decode_raw_tensor_f32(td, f32)) {
             shapes_[td.name]  = td.dims;
