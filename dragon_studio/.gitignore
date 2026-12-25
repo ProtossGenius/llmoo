@@ -1,0 +1,19 @@
+# Generated media, latents, voice profiles, exports, and live runtime state
+runtime/
+segments/
+audio/
+voices/
+exports/
+engine/
+*.mp4
+*.wav
+*.lat
+*.png
+*.jpg
+*.jpeg
+*.srt
+*.log
+*.pid
+__pycache__/
+*.pyc
+.DS_Store
