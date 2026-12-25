@@ -365,12 +365,63 @@ public:
         return false;
     }
 
+    // Estimate dynamic CUDA VRAM headroom required after weight upload:
+    //   KV cache (K+V in FP16 across layers, respecting sliding window if configured)
+    //   + 384 MiB base reserve for activations, cuBLAS workspace, CUDA context, and scratch.
+    // Replaces the legacy hardcoded 2560 MiB reserve so models that physically fit in VRAM
+    // (e.g. 4.8 GB Gemma-4-E2B-Q8_0 on 6 GB GTX 1060) stay 100% resident in device VRAM.
+    static size_t estimate_cuda_vram_reserve_bytes(const ModelConfig& cfg, int max_ctx) {
+        constexpr size_t kBaseReserve = 384ull * 1024ull * 1024ull; // 384 MiB safe floor
+        const int n_layer = cfg.get_int("n_layer", 0);
+        const int eff_ctx = (max_ctx > 0) ? max_ctx : cfg.get_int("n_ctx", 512);
+        if (n_layer <= 0 || eff_ctx <= 0) {
+            return kBaseReserve;
+        }
+
+        const int n_head    = std::max(1, cfg.get_int("n_head", 1));
+        const int n_head_kv = std::max(1, cfg.get_int("n_head_kv", n_head));
+        int head_dim        = cfg.get_int("head_dim", 0);
+        if (head_dim <= 0) {
+            const int n_embd = cfg.get_int("n_embd", 0);
+            head_dim = (n_embd > 0) ? std::max(1, n_embd / n_head) : 64;
+        }
+        const int swa_head_dim = cfg.get_int("attention.key_length_swa", 0);
+        const int kv_head_dim  = std::max(head_dim, swa_head_dim);
+
+        const int swa_window = std::max(
+            cfg.get_int("swa_window", 0),
+            std::max(cfg.get_int("sliding_window", 0),
+                     cfg.get_int("attention.sliding_window", 0)));
+
+        size_t kv_ctx_layers = 0;
+        if (swa_window > 0 && eff_ctx > swa_window) {
+            const int pattern = std::max(cfg.get_int("sliding_window_pattern", 0),
+                                         cfg.get_int("attention.sliding_window_pattern", 0));
+            if (pattern > 1) {
+                const int n_global = std::max(1, (n_layer + pattern - 1) / pattern);
+                const int n_swa    = std::max(0, n_layer - n_global);
+                kv_ctx_layers = static_cast<size_t>(n_global) * static_cast<size_t>(eff_ctx) +
+                                static_cast<size_t>(n_swa)    * static_cast<size_t>(swa_window);
+            } else {
+                kv_ctx_layers = static_cast<size_t>(n_layer) * static_cast<size_t>(swa_window);
+            }
+        } else {
+            kv_ctx_layers = static_cast<size_t>(n_layer) * static_cast<size_t>(eff_ctx);
+        }
+
+        // 2 tensors (K + V) * 2 bytes (FP16) * sum_layers(ctx_l) * n_head_kv * kv_head_dim
+        const size_t kv_bytes = 4ull * kv_ctx_layers *
+                                static_cast<size_t>(n_head_kv) *
+                                static_cast<size_t>(kv_head_dim);
+        return kBaseReserve + kv_bytes;
+    }
+
     template <typename T>
     static bool cuda_upload_weight_buf(T**         out_ptr,
                                        const void* src_data,
                                        size_t      nbytes,
                                        bool&       out_host_mapped,
-                                       size_t      reserve_bytes = 2560ull * 1024ull * 1024ull) {
+                                       size_t      reserve_bytes = 384ull * 1024ull * 1024ull) {
         size_t free_b = 0, total_b = 0;
         if (!out_host_mapped &&
             cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
@@ -394,6 +445,40 @@ public:
         }
         *out_ptr        = reinterpret_cast<T*>(dptr);
         out_host_mapped = true;
+        return true;
+    }
+
+    static bool cuda_upload_q8_0_weight_buf(DeviceWeight&                dw,
+                                            const std::vector<int8_t>&   soa_qs,
+                                            const std::vector<uint16_t>& soa_d,
+                                            size_t                       reserve_bytes) {
+        const size_t qs_bytes = soa_qs.size() * sizeof(int8_t);
+        const size_t sc_bytes = soa_d.size() * sizeof(uint16_t);
+        const size_t q8_tot   = qs_bytes + sc_bytes;
+        size_t free_b = 0, total_b = 0;
+        const bool force_host = !(cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                                  free_b > q8_tot + reserve_bytes);
+        dw.is_host_mapped = force_host;
+        if (!cuda_upload_weight_buf(&dw.d_qs, soa_qs.data(), qs_bytes, dw.is_host_mapped, reserve_bytes + sc_bytes)) {
+            return false;
+        }
+        const bool qs_was_host = dw.is_host_mapped;
+        const size_t sc_reserve = qs_was_host
+            ? reserve_bytes
+            : (reserve_bytes > (4ull << 20) ? reserve_bytes - (4ull << 20) : 0);
+        if (!cuda_upload_weight_buf(&dw.d_scales, soa_d.data(), sc_bytes, dw.is_host_mapped, sc_reserve)) {
+            dw.free_dev();
+            return false;
+        }
+        if (!qs_was_host && dw.is_host_mapped) {
+            // Keep d_qs and d_scales residency consistent for DeviceWeight::free_dev()
+            cudaFree(dw.d_qs);
+            dw.d_qs = nullptr;
+            if (!cuda_upload_weight_buf(&dw.d_qs, soa_qs.data(), qs_bytes, dw.is_host_mapped, reserve_bytes)) {
+                dw.free_dev();
+                return false;
+            }
+        }
         return true;
     }
 
@@ -475,6 +560,7 @@ public:
         std::vector<int8_t>   soa_qs;
         std::vector<uint16_t> soa_d;
         max_layer_weight_elems_ = 0;
+        const size_t vram_reserve_bytes = estimate_cuda_vram_reserve_bytes(cfg_, max_ctx);
 
         for (const auto& raw_t : parsed.tensors) {
             if (keep_weights && keep_weights->find(raw_t.name) == keep_weights->end()) {
@@ -494,13 +580,7 @@ public:
                 dw.type = cuda_detail::GgmlTensorType::Q8_0;
                 const size_t n_blocks = dw.numel / 32;
                 cuda_detail::repack_q8_0_to_soa(raw_t.bytes.data(), n_blocks, soa_qs, soa_d);
-                size_t free_b = 0, total_b = 0;
-                const size_t q8_tot = soa_qs.size() * sizeof(int8_t) + soa_d.size() * sizeof(uint16_t);
-                const bool force_host = !(cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-                                          free_b > q8_tot + 2560ull * 1024ull * 1024ull);
-                dw.is_host_mapped = force_host;
-                if (!cuda_upload_weight_buf(&dw.d_qs, soa_qs.data(), soa_qs.size() * sizeof(int8_t), dw.is_host_mapped) ||
-                    !cuda_upload_weight_buf(&dw.d_scales, soa_d.data(), soa_d.size() * sizeof(uint16_t), dw.is_host_mapped)) {
+                if (!cuda_upload_q8_0_weight_buf(dw, soa_qs, soa_d, vram_reserve_bytes)) {
                     return false;
                 }
             } else if (!raw_t.mlx_affine.enabled && raw_t.dims.size() >= 2 &&
@@ -511,10 +591,10 @@ public:
                         : (raw_t.dtype == DType::Q4_K) ? cuda_detail::GgmlTensorType::Q4_K
                                                        : cuda_detail::GgmlTensorType::Q6_K;
                 dw.raw_bytes = nbytes;
-                if (!cuda_upload_weight_buf(&dw.d_raw, raw_t.bytes.data(), nbytes, dw.is_host_mapped)) return false;
+                if (!cuda_upload_weight_buf(&dw.d_raw, raw_t.bytes.data(), nbytes, dw.is_host_mapped, vram_reserve_bytes)) return false;
             } else if (raw_t.dtype == DType::F16 && raw_t.dims.size() >= 2) {
                 dw.type = cuda_detail::GgmlTensorType::F16;
-                if (!cuda_upload_weight_buf(&dw.d_f16, raw_t.bytes.data(), nbytes, dw.is_host_mapped)) return false;
+                if (!cuda_upload_weight_buf(&dw.d_f16, raw_t.bytes.data(), nbytes, dw.is_host_mapped, vram_reserve_bytes)) return false;
             } else if (raw_t.dtype == DType::BF16 && raw_t.dims.size() >= 2) {
                 const uint16_t* src_bf16 = reinterpret_cast<const uint16_t*>(raw_t.bytes.data());
                 std::vector<half> tmp_f16(dw.numel);
@@ -525,7 +605,7 @@ public:
                     tmp_f16[i] = __float2half(fv);
                 }
                 dw.type = cuda_detail::GgmlTensorType::F16;
-                if (!cuda_upload_weight_buf(&dw.d_f16, tmp_f16.data(), dw.numel * sizeof(half), dw.is_host_mapped)) return false;
+                if (!cuda_upload_weight_buf(&dw.d_f16, tmp_f16.data(), dw.numel * sizeof(half), dw.is_host_mapped, vram_reserve_bytes)) return false;
             } else if ((dtype_is_quantized(raw_t.dtype) || raw_t.mlx_affine.enabled) && raw_t.dims.size() >= 2) {
                 // Q4_1 / Q5_0 / Q5_1 / Q2_K / Q3_K / Q5_K / IQ4_NL / IQ4_XS / MLX affine -> FP16 TensorCore path
                 std::vector<float> tmp_f32;
@@ -533,12 +613,12 @@ public:
                 std::vector<half> tmp_f16(tmp_f32.size());
                 for (size_t i = 0; i < tmp_f32.size(); ++i) tmp_f16[i] = __float2half(tmp_f32[i]);
                 dw.type = cuda_detail::GgmlTensorType::F16;
-                if (!cuda_upload_weight_buf(&dw.d_f16, tmp_f16.data(), tmp_f16.size() * sizeof(half), dw.is_host_mapped)) return false;
+                if (!cuda_upload_weight_buf(&dw.d_f16, tmp_f16.data(), tmp_f16.size() * sizeof(half), dw.is_host_mapped, vram_reserve_bytes)) return false;
             } else {
                 std::vector<float> tmp_f32;
                 if (!io::decode_tensor_f32(raw_t, tmp_f32)) return false;
                 dw.type = cuda_detail::GgmlTensorType::F32;
-                if (!cuda_upload_weight_buf(&dw.d_f32, tmp_f32.data(), tmp_f32.size() * sizeof(float), dw.is_host_mapped)) return false;
+                if (!cuda_upload_weight_buf(&dw.d_f32, tmp_f32.data(), tmp_f32.size() * sizeof(float), dw.is_host_mapped, vram_reserve_bytes)) return false;
             }
 
             const DType w_dt = cuda_detail::ggml_tensor_type_to_dtype(dw.type);
@@ -568,7 +648,8 @@ public:
             return false;
         }
 
-        cuda_detail::populate_model_config(gf, cfg_, pad_up(std::max(32, max_ctx), 32));
+        const int ctx_padded = pad_up(std::max(32, max_ctx), 32);
+        cuda_detail::populate_model_config(gf, cfg_, ctx_padded);
 
         out_vocab        = VocabData{};
         out_vocab.bos_id = cfg_.get_int("bos_id", -1);
@@ -644,6 +725,7 @@ public:
         std::vector<uint16_t> soa_d;
 
         max_layer_weight_elems_ = 0;
+        const size_t vram_reserve_bytes = estimate_cuda_vram_reserve_bytes(cfg_, ctx_padded);
 
         for (const auto& ti : gf.tensors) {
             const size_t nbytes = ti.nbytes();
@@ -671,13 +753,7 @@ public:
             if (ti.type == cuda_detail::GgmlTensorType::Q8_0) {
                 const size_t n_blocks = dw.numel / 32;
                 cuda_detail::repack_q8_0_to_soa(raw.data(), n_blocks, soa_qs, soa_d);
-                size_t free_b = 0, total_b = 0;
-                const size_t q8_tot = soa_qs.size() * sizeof(int8_t) + soa_d.size() * sizeof(uint16_t);
-                const bool force_host = !(cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-                                          free_b > q8_tot + 2560ull * 1024ull * 1024ull);
-                dw.is_host_mapped = force_host;
-                if (!cuda_upload_weight_buf(&dw.d_qs, soa_qs.data(), soa_qs.size() * sizeof(int8_t), dw.is_host_mapped) ||
-                    !cuda_upload_weight_buf(&dw.d_scales, soa_d.data(), soa_d.size() * sizeof(uint16_t), dw.is_host_mapped)) {
+                if (!cuda_upload_q8_0_weight_buf(dw, soa_qs, soa_d, vram_reserve_bytes)) {
                     std::fclose(fp);
                     return false;
                 }
@@ -687,7 +763,7 @@ public:
                         ((ti.type == cuda_detail::GgmlTensorType::Q4_K || ti.type == cuda_detail::GgmlTensorType::Q6_K) &&
                          (dw.in_dim & 255) == 0))) {
                 dw.raw_bytes = nbytes;
-                if (!cuda_upload_weight_buf(&dw.d_raw, raw.data(), nbytes, dw.is_host_mapped)) {
+                if (!cuda_upload_weight_buf(&dw.d_raw, raw.data(), nbytes, dw.is_host_mapped, vram_reserve_bytes)) {
                     std::fclose(fp);
                     return false;
                 }
@@ -719,18 +795,18 @@ public:
                         std::memcpy(&tmp_f32[i], &bits, sizeof(float));
                     }
                     dw.type = cuda_detail::GgmlTensorType::F32;
-                    if (!cuda_upload_weight_buf(&dw.d_f32, tmp_f32.data(), dw.numel * sizeof(float), dw.is_host_mapped)) {
+                    if (!cuda_upload_weight_buf(&dw.d_f32, tmp_f32.data(), dw.numel * sizeof(float), dw.is_host_mapped, vram_reserve_bytes)) {
                         std::fclose(fp);
                         return false;
                     }
                 } else {
-                    if (!cuda_upload_weight_buf(&dw.d_f16, raw.data(), nbytes, dw.is_host_mapped)) {
+                    if (!cuda_upload_weight_buf(&dw.d_f16, raw.data(), nbytes, dw.is_host_mapped, vram_reserve_bytes)) {
                         std::fclose(fp);
                         return false;
                     }
                 }
             } else if (ti.type == cuda_detail::GgmlTensorType::F32) {
-                if (!cuda_upload_weight_buf(&dw.d_f32, raw.data(), nbytes, dw.is_host_mapped)) {
+                if (!cuda_upload_weight_buf(&dw.d_f32, raw.data(), nbytes, dw.is_host_mapped, vram_reserve_bytes)) {
                     std::fclose(fp);
                     return false;
                 }
@@ -744,7 +820,7 @@ public:
                         std::memcpy(&tmp_f32[i], &bits, sizeof(float));
                     }
                     dw.type = cuda_detail::GgmlTensorType::F32;
-                    if (!cuda_upload_weight_buf(&dw.d_f32, tmp_f32.data(), dw.numel * sizeof(float), dw.is_host_mapped)) {
+                    if (!cuda_upload_weight_buf(&dw.d_f32, tmp_f32.data(), dw.numel * sizeof(float), dw.is_host_mapped, vram_reserve_bytes)) {
                         std::fclose(fp);
                         return false;
                     }
@@ -758,7 +834,7 @@ public:
                         tmp_f16[i] = __float2half(fv);
                     }
                     dw.type = cuda_detail::GgmlTensorType::F16;
-                    if (!cuda_upload_weight_buf(&dw.d_f16, tmp_f16.data(), dw.numel * sizeof(half), dw.is_host_mapped)) {
+                    if (!cuda_upload_weight_buf(&dw.d_f16, tmp_f16.data(), dw.numel * sizeof(half), dw.is_host_mapped, vram_reserve_bytes)) {
                         std::fclose(fp);
                         return false;
                     }
@@ -786,7 +862,7 @@ public:
                 }
                 if (ti.dims.size() <= 1) {
                     dw.type = cuda_detail::GgmlTensorType::F32;
-                    if (!cuda_upload_weight_buf(&dw.d_f32, tmp_f32.data(), tmp_f32.size() * sizeof(float), dw.is_host_mapped)) {
+                    if (!cuda_upload_weight_buf(&dw.d_f32, tmp_f32.data(), tmp_f32.size() * sizeof(float), dw.is_host_mapped, vram_reserve_bytes)) {
                         std::fclose(fp);
                         return false;
                     }
@@ -794,7 +870,7 @@ public:
                     std::vector<half> tmp_f16(tmp_f32.size());
                     for (size_t i = 0; i < tmp_f32.size(); ++i) tmp_f16[i] = __float2half(tmp_f32[i]);
                     dw.type = cuda_detail::GgmlTensorType::F16;
-                    if (!cuda_upload_weight_buf(&dw.d_f16, tmp_f16.data(), tmp_f16.size() * sizeof(half), dw.is_host_mapped)) {
+                    if (!cuda_upload_weight_buf(&dw.d_f16, tmp_f16.data(), tmp_f16.size() * sizeof(half), dw.is_host_mapped, vram_reserve_bytes)) {
                         std::fclose(fp);
                         return false;
                     }
@@ -833,10 +909,11 @@ public:
             if (dw.is_host_mapped) host_w_bytes += wb;
             else                   vram_w_bytes += wb;
         }
-        std::fprintf(stderr, "[llmoo/cuda] Loaded %zu tensors (vram=%.1f MiB, host_mapped=%.1f MiB)\n",
+        std::fprintf(stderr, "[llmoo/cuda] Loaded %zu tensors (vram=%.1f MiB, host_mapped=%.1f MiB, reserve=%.1f MiB)\n",
                      weights_.size(),
                      vram_w_bytes / (1024.0 * 1024.0),
-                     host_w_bytes / (1024.0 * 1024.0));
+                     host_w_bytes / (1024.0 * 1024.0),
+                     vram_reserve_bytes / (1024.0 * 1024.0));
 
         out_cfg = cfg_;
         return true;
