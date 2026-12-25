@@ -51,6 +51,7 @@ class BenchRow:
     kv_bytes: int = 0
     weight_bytes: int = 0
     notes: str = ""
+    bottleneck_diagnostics: List[Dict[str, Any]] = field(default_factory=list)
     raw_info: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -343,6 +344,8 @@ def benchmark_one(
 
     prefill_eff = (100.0 * actual_prefill_tps / theo_prefill) if theo_prefill > 0.0 else 0.0
     decode_eff = (100.0 * actual_decode_tps / theo_dec_sust) if theo_dec_sust > 0.0 else 0.0
+    raw_diags = info.get("bottleneck_diagnostics", [])
+    bottleneck_diags = raw_diags if isinstance(raw_diags, list) else []
 
     return BenchRow(
         model=Path(row_model).name,
@@ -367,6 +370,7 @@ def benchmark_one(
         kv_bytes=kv_bytes,
         weight_bytes=weight_bytes,
         notes=", ".join(notes_parts),
+        bottleneck_diagnostics=bottleneck_diags,
         raw_info=info,
     )
 
@@ -417,6 +421,46 @@ def format_table(rows: List[BenchRow], style: str = "markdown") -> str:
     lines.append("| " + " | ".join("-" * widths[c] for c in range(len(headers))) + " |")
     for row in body:
         lines.append("| " + " | ".join(row[c].ljust(widths[c]) for c in range(len(headers))) + " |")
+    return "\n".join(lines)
+
+
+def format_gap_diagnostics(rows: List[BenchRow]) -> str:
+    lines: List[str] = ["\n### Unresolvable Roofline Gap Diagnostics (from `llmoo info --json`)\n"]
+    for r in rows:
+        lines.append(
+            f"**{r.model}** (`{r.backend} / {r.mode}`, `-Opt={r.opt_level}`) — "
+            f"Prefill Eff: {r.prefill_eff_pct:.1f}% | Decode Eff: {r.decode_eff_pct:.1f}%"
+        )
+        diags = sorted(
+            r.bottleneck_diagnostics,
+            key=lambda d: (
+                -float(d.get("estimated_loss_us", 0.0) or 0.0),
+                bool(d.get("tunable_by_schedule", False)),
+                str(d.get("category", "")),
+            ),
+        )
+        if not diags:
+            lines.append("  - (no `bottleneck_diagnostics` reported in artifact)")
+            lines.append("")
+            continue
+        for d in diags:
+            tunable = bool(d.get("tunable_by_schedule", False))
+            tag = "[SCHEDULE-TUNABLE]" if tunable else "[CODE/HW - NOT TUNABLE BY SCHEDULE]"
+            cat = str(d.get("category", "UNKNOWN"))
+            phase = str(d.get("phase", "both"))
+            ops = int(d.get("affected_ops", 0) or 0)
+            loss_us = float(d.get("estimated_loss_us", 0.0) or 0.0)
+            share = float(d.get("gap_share_pct", 0.0) or 0.0)
+            summary = str(d.get("summary", "")).strip()
+            hint = str(d.get("code_optimization_hint", "")).strip()
+            lines.append(
+                f"  - {tag} `{cat}` (phase={phase}, ops={ops}, est_loss={loss_us:.1f} us, gap_share={share:.1f}%)"
+            )
+            if summary:
+                lines.append(f"    - Why: {summary}")
+            if hint:
+                lines.append(f"    - Fix: {hint}")
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -510,6 +554,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     for r in rows:
         if r.notes:
             print(f"\n[{r.model} | {r.mode} | -Opt={r.opt_level}] {r.notes}")
+
+    print(format_gap_diagnostics(rows))
 
     if args.json_out:
         Path(args.json_out).write_text(

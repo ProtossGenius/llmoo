@@ -707,5 +707,238 @@ TEST(AotDpAndHeterogeneousTest, EndToEndLogitEquivalenceSingleGpuVsThreadedGpuCp
     std::filesystem::remove_all(dir, ec);
 }
 
+TEST(AotDpAndHeterogeneousTest, RooflineGapDiagnosticsDetectionSerializationAndFormatting) {
+    const auto dir = make_temp_test_dir("gap_diag");
+    const std::string arch = "test_gap_diag_gemma_like";
+
+    // Build a 2-layer Transformer IR with sandwich RMS_NORM, skinny attn_k/v (out_dim=128),
+    // large vocab (n_vocab=65536), and final LOGIT_SOFTCAP after LMHead.
+    GraphBuilder gb(arch);
+    auto k_cache = gb.cached_var("k_cache", 0, DType::F16);
+    auto v_cache = gb.cached_var("v_cache", 0, DType::F16);
+
+    Slot x = gb.tokens >> embedding("token_embd.weight");
+    gb.for_each_layer(2, [&](int l) {
+        const std::string pfx = "blk." + std::to_string(l) + ".";
+        Slot h = x >> rmsnorm(pfx + "attn_norm.weight");
+        Slot q = h >> linear(pfx + "attn_q.weight") >> rope_neox();
+        Slot k = h >> linear(pfx + "attn_k.weight") >> rope_neox() >> cache_append(k_cache);
+        Slot v = h >> linear(pfx + "attn_v.weight") >> cache_append(v_cache);
+        Slot a = q >> gqa_attention(k, v) >> linear(pfx + "attn_output.weight") >> rmsnorm(pfx + "post_attn_norm.weight");
+        x      = a >> ew_add(x);
+
+        Slot f    = x >> rmsnorm(pfx + "ffn_norm.weight");
+        Slot gate = f >> linear(pfx + "ffn_gate.weight");
+        Slot up   = f >> linear(pfx + "ffn_up.weight");
+        Slot down = up >> geglu(gate) >> linear(pfx + "ffn_down.weight") >> rmsnorm(pfx + "post_ffn_norm.weight");
+        x         = down >> ew_add(x);
+    });
+    x >> rmsnorm("output_norm.weight") >> linear("output.weight") >> logit_softcap(30.0f) >> gb.logits;
+    const ModelIR ir = gb.build();
+
+    constexpr int kEmbd  = 1024;
+    constexpr int kKvDim = 128;   // Skinny out_dim=128 on 68-SM GPU (128 < 4 * 68 = 272)
+    constexpr int kFF    = 4096;
+    constexpr int kVocab = 65536; // Large vocab triggering 3 * n_vocab * 4B LOGIT_SOFTCAP traffic
+
+    ModelConfig cfg;
+    cfg.set("arch", arch)
+        .set("n_layer", 2)
+        .set("n_embd", kEmbd)
+        .set("n_head", 8)
+        .set("n_head_kv", 1)
+        .set("head_dim", 128)
+        .set("n_ff", kFF)
+        .set("n_vocab", kVocab)
+        .set("n_ctx", 512)
+        .set("rms_eps", 1e-6f)
+        .set("rope_base", 10000.0f);
+
+    TensorShapeMap shapes;
+    shapes["token_embd.weight"]  = TensorShape{{kEmbd, kVocab}, DType::Q5_0};
+    shapes["output_norm.weight"] = TensorShape{{kEmbd},         DType::F32};
+    shapes["output.weight"]      = TensorShape{{kEmbd, kVocab}, DType::Q5_0};
+    for (int l = 0; l < 2; ++l) {
+        const std::string pfx = "blk." + std::to_string(l) + ".";
+        shapes[pfx + "attn_norm.weight"]      = TensorShape{{kEmbd},         DType::F32};
+        shapes[pfx + "post_attn_norm.weight"] = TensorShape{{kEmbd},         DType::F32};
+        shapes[pfx + "attn_q.weight"]         = TensorShape{{kEmbd, kEmbd},  DType::Q5_0}; // Not in fast_quant_mask!
+        shapes[pfx + "attn_k.weight"]         = TensorShape{{kEmbd, kKvDim}, DType::Q5_0}; // Skinny + Q5_0!
+        shapes[pfx + "attn_v.weight"]         = TensorShape{{kEmbd, kKvDim}, DType::Q4_K}; // Mixed quant in QKV!
+        shapes[pfx + "attn_output.weight"]    = TensorShape{{kEmbd, kEmbd},  DType::Q4_K};
+        shapes[pfx + "ffn_norm.weight"]       = TensorShape{{kEmbd},         DType::F32};
+        shapes[pfx + "post_ffn_norm.weight"]  = TensorShape{{kEmbd},         DType::F32};
+        shapes[pfx + "ffn_gate.weight"]       = TensorShape{{kEmbd, kFF},    DType::Q5_0}; // Mixed quant in Gate+Up!
+        shapes[pfx + "ffn_up.weight"]         = TensorShape{{kEmbd, kFF},    DType::Q4_K};
+        shapes[pfx + "ffn_down.weight"]       = TensorShape{{kFF, kEmbd},    DType::Q4_K};
+    }
+
+    ProbedHardwareProfile hw;
+    hw.primary.backend_id                = "cuda";
+    hw.primary.device_name               = "Synthetic-Turing-68SM";
+    hw.primary.is_unified_memory         = false;
+    hw.primary.free_vram_bytes           = 16ULL << 30;
+    hw.primary.total_vram_bytes          = 16ULL << 30;
+    hw.primary.total_ram_bytes           = 32ULL << 30;
+    hw.primary.measured_read_bw_gbps     = 280.0;
+    hw.primary.measured_gemm_tflops      = 8.1; // << 0.5 * 65.0 TFLOPS -> COMPUTE_PRECISION_CEILING_GAP
+    hw.primary.kernel_launch_overhead_us = 4.0;
+    hw.primary.hw_spec                   = {"Synthetic-Turing-68SM", 320.0, 280.0, 65.0, 68, 16ULL << 30};
+
+    auto& caps = hw.primary.target_caps;
+    caps.target_name              = "CUDA(Synthetic-Turing,sm_75)";
+    caps.compute_major            = 7;
+    caps.compute_minor            = 5;
+    caps.has_int8_dp4a            = true;
+    caps.has_fp16_tensor_core     = true;
+    caps.supports_cuda_graph      = false; // Forces unbatched launch floor
+    caps.fuse_qkv                 = true;
+    caps.fuse_gate_up_swiglu      = true;
+    caps.fuse_gate_up_geglu       = true;
+    caps.fuse_residual_norm       = true;
+    caps.fuse_rope_cache          = true;
+    caps.allow_mixed_quant_fusion = false;
+    // Deliberately omit Q5_0 from fast_quant_mask!
+    caps.fast_quant_mask = dtype_bit(DType::Q8_0) | dtype_bit(DType::Q4_0) |
+                           dtype_bit(DType::Q4_K) | dtype_bit(DType::Q6_K) |
+                           dtype_bit(DType::F16)  | dtype_bit(DType::F32);
+    hw.cpu = hw.primary;
+    hw.cpu.backend_id = "cpu";
+
+    AotCompileOptions opts;
+    opts.mode        = CompileMode::SingleGpu;
+    opts.prefill_len = 128;
+    opts.decode_ctx  = 64;
+    opts.max_ctx     = 512;
+
+    AotCompileResult res;
+    std::string err;
+    ASSERT_TRUE(compile_aot_graph(ir, cfg, shapes, hw, opts, res, nullptr, nullptr, &err)) << err;
+
+    const auto& diags = res.primary_artifact.bottleneck_diagnostics;
+    ASSERT_FALSE(diags.empty());
+
+    // Verify sorted descending by estimated_loss_us
+    for (size_t i = 1; i < diags.size(); ++i) {
+        EXPECT_GE(diags[i - 1].estimated_loss_us + 1e-6, diags[i].estimated_loss_us);
+    }
+
+    auto find_diag = [&](const std::string& cat) -> const BottleneckDiagnostic* {
+        for (const auto& d : diags) {
+            if (d.category == cat) return &d;
+        }
+        return nullptr;
+    };
+
+    // 1. MISSING_NATIVE_QUANT_KERNEL (Q5_0 inflating ~2.91x to F16)
+    const auto* d_quant = find_diag("MISSING_NATIVE_QUANT_KERNEL");
+    ASSERT_NE(d_quant, nullptr);
+    EXPECT_FALSE(d_quant->tunable_by_schedule);
+    EXPECT_GT(d_quant->affected_ops, 0);
+    EXPECT_GT(d_quant->estimated_loss_us, 0.0);
+    EXPECT_GT(d_quant->gap_share_pct, 0.0);
+    EXPECT_NE(d_quant->summary.find("Q5_0"), std::string::npos);
+    EXPECT_NE(d_quant->summary.find("2.91x"), std::string::npos);
+
+    // 2. LOW_SM_OCCUPANCY_SKINNY_GEMV (attn_k / attn_v out_dim=128 on 68-SM GPU)
+    const auto* d_skinny = find_diag("LOW_SM_OCCUPANCY_SKINNY_GEMV");
+    ASSERT_NE(d_skinny, nullptr);
+    EXPECT_FALSE(d_skinny->tunable_by_schedule);
+    EXPECT_EQ(d_skinny->phase, "decode");
+    EXPECT_GE(d_skinny->affected_ops, 4); // 2 layers * (attn_k + attn_v)
+    EXPECT_GT(d_skinny->estimated_loss_us, 0.0);
+
+    // 3. NON_MATMUL_LOGITS_NORM_ATTN (65536-vocab LOGIT_SOFTCAP + sandwich RMS_NORM + Attention)
+    const auto* d_nonmm = find_diag("NON_MATMUL_LOGITS_NORM_ATTN");
+    ASSERT_NE(d_nonmm, nullptr);
+    EXPECT_FALSE(d_nonmm->tunable_by_schedule);
+    EXPECT_EQ(d_nonmm->phase, "decode");
+    EXPECT_GT(d_nonmm->affected_ops, 0);
+    EXPECT_GT(d_nonmm->estimated_loss_us, 0.0);
+    EXPECT_NE(d_nonmm->summary.find("LOGIT_SOFTCAP"), std::string::npos);
+    EXPECT_NE(d_nonmm->summary.find("65536"), std::string::npos);
+
+    // 4. Additional roofline categories also detected cleanly
+    EXPECT_NE(find_diag("PREFILL_DEQUANT_DRAM_AMPLIFICATION"), nullptr);
+    EXPECT_NE(find_diag("COMPUTE_PRECISION_CEILING_GAP"), nullptr);
+    EXPECT_NE(find_diag("UNFUSED_MULTI_PROJECTION"), nullptr);
+    EXPECT_NE(find_diag("KERNEL_LAUNCH_SYNC_FLOOR"), nullptr);
+    EXPECT_NE(find_diag("HARDWARE_ROOFLINE_RIDGE_BOUND"), nullptr);
+
+    // 5. Verify compile_log immediately renders the bottleneck diagnostics table
+    EXPECT_NE(res.compile_log.find("[Roofline Gap & Unresolvable-by-Schedule Bottlenecks]"), std::string::npos);
+    EXPECT_NE(res.compile_log.find("[CODE/HW - NOT TUNABLE BY SCHEDULE]"), std::string::npos);
+    EXPECT_NE(res.compile_log.find("MISSING_NATIVE_QUANT_KERNEL"), std::string::npos);
+    EXPECT_NE(res.compile_log.find("LOW_SM_OCCUPANCY_SKINNY_GEMV"), std::string::npos);
+    EXPECT_NE(res.compile_log.find("NON_MATMUL_LOGITS_NORM_ATTN"), std::string::npos);
+
+    // 6. Populate empirical measured fields and verify LLMOOC01 save/load round-trip
+    res.primary_artifact.measured_prefill_tps     = 14500.0;
+    res.primary_artifact.measured_decode_tps      = 120.5;
+    res.primary_artifact.measured_prefill_eff_pct = 42.3;
+    res.primary_artifact.measured_decode_eff_pct  = 31.8;
+
+    const std::string art_path = (dir / "gap_diag.llmooc").string();
+    ASSERT_TRUE(save_aot_artifact(res.primary_artifact, art_path, &err)) << err;
+
+    AotArtifact loaded;
+    ASSERT_TRUE(load_aot_artifact(art_path, loaded, &err)) << err;
+    ASSERT_EQ(loaded.bottleneck_diagnostics.size(), diags.size());
+    for (size_t i = 0; i < diags.size(); ++i) {
+        EXPECT_EQ(loaded.bottleneck_diagnostics[i].category, diags[i].category);
+        EXPECT_EQ(loaded.bottleneck_diagnostics[i].phase, diags[i].phase);
+        EXPECT_EQ(loaded.bottleneck_diagnostics[i].tunable_by_schedule, diags[i].tunable_by_schedule);
+        EXPECT_EQ(loaded.bottleneck_diagnostics[i].affected_ops, diags[i].affected_ops);
+        EXPECT_NEAR(loaded.bottleneck_diagnostics[i].estimated_loss_us, diags[i].estimated_loss_us, 1e-6);
+        EXPECT_NEAR(loaded.bottleneck_diagnostics[i].gap_share_pct, diags[i].gap_share_pct, 1e-6);
+        EXPECT_EQ(loaded.bottleneck_diagnostics[i].summary, diags[i].summary);
+        EXPECT_EQ(loaded.bottleneck_diagnostics[i].code_optimization_hint, diags[i].code_optimization_hint);
+    }
+    EXPECT_NEAR(loaded.measured_prefill_tps, 14500.0, 1e-6);
+    EXPECT_NEAR(loaded.measured_decode_tps, 120.5, 1e-6);
+    EXPECT_NEAR(loaded.measured_prefill_eff_pct, 42.3, 1e-6);
+    EXPECT_NEAR(loaded.measured_decode_eff_pct, 31.8, 1e-6);
+
+    // 7. Verify format_aot_artifact_info human & JSON output
+    const std::string human_info = format_aot_artifact_info(loaded, /*as_json=*/false);
+    EXPECT_NE(human_info.find("[Roofline Gap & Unresolvable-by-Schedule Bottlenecks]"), std::string::npos);
+    EXPECT_NE(human_info.find("MISSING_NATIVE_QUANT_KERNEL"), std::string::npos);
+    EXPECT_NE(human_info.find("LOW_SM_OCCUPANCY_SKINNY_GEMV"), std::string::npos);
+    EXPECT_NE(human_info.find("NON_MATMUL_LOGITS_NORM_ATTN"), std::string::npos);
+    EXPECT_NE(human_info.find("120.50 tok/s"), std::string::npos);
+
+    const std::string json_info = format_aot_artifact_info(loaded, /*as_json=*/true);
+    const auto parsed = nlohmann::json::parse(json_info);
+    ASSERT_TRUE(parsed.contains("bottleneck_diagnostics") && parsed.at("bottleneck_diagnostics").is_array());
+    ASSERT_EQ(parsed.at("bottleneck_diagnostics").size(), diags.size());
+    EXPECT_NEAR(parsed.at("measured_decode_tps").get<double>(), 120.5, 1e-6);
+    EXPECT_NEAR(parsed.at("measured_decode_eff_pct").get<double>(), 31.8, 1e-6);
+
+    // 8. Verify backward-compatible JSON deserialization when new fields are absent
+    nlohmann::json legacy_j = aot_artifact_to_json(loaded);
+    legacy_j.erase("bottleneck_diagnostics");
+    legacy_j.erase("measured_prefill_tps");
+    legacy_j.erase("measured_decode_tps");
+    legacy_j.erase("measured_prefill_eff_pct");
+    legacy_j.erase("measured_decode_eff_pct");
+    AotArtifact legacy_art;
+    ASSERT_TRUE(aot_artifact_from_json(legacy_j, legacy_art, &err)) << err;
+    EXPECT_TRUE(legacy_art.bottleneck_diagnostics.empty());
+    EXPECT_DOUBLE_EQ(legacy_art.measured_decode_tps, 0.0);
+
+    // 9. Closed-loop verification: adding Q5_0 to fast_quant_mask eliminates MISSING_NATIVE_QUANT_KERNEL!
+    hw.primary.target_caps.fast_quant_mask |= dtype_bit(DType::Q5_0);
+    AotCompileResult res_fixed;
+    ASSERT_TRUE(compile_aot_graph(ir, cfg, shapes, hw, opts, res_fixed, nullptr, nullptr, &err)) << err;
+    bool still_missing_quant = false;
+    for (const auto& d : res_fixed.primary_artifact.bottleneck_diagnostics) {
+        if (d.category == "MISSING_NATIVE_QUANT_KERNEL") still_missing_quant = true;
+    }
+    EXPECT_FALSE(still_missing_quant);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 } // namespace llmoo

@@ -41,18 +41,30 @@ ModelTrafficStats compute_physical_wall(const CompiledIR&     compiled,
     const int experts_per_tok = std::max(1, cfg.get_int("num_experts_per_tok", 1));
     const double moe_ratio    = std::min(1.0, static_cast<double>(experts_per_tok) / static_cast<double>(num_experts));
 
-    // 2. 沿 IR 算子流精确累加单 token 活跃读取权重字节数与矩阵乘 FLOPs
+    // 2. 沿 IR 算子流精确累加单 token 活跃读取权重字节数、Prefill 激活读写流量与矩阵乘 FLOPs
     //    注意：嵌入查找（EMBEDDING）单 token 只读 1 行，几乎不消耗主带宽；
     //    稀疏 MoE（SPARSE_MOE）的路由专家按 top_k / num_experts 折算，共享专家与路由门控按 100% 计入。
+    const int L = std::max(1, prefill_len);
+    const int slice_op = compiled.prefill_last_token_slice_op;
+    constexpr double kActMinBytes = 2.0; // Minimum physical FP16/BF16 activation element size (bytes)
+
+    double prefill_act_rw_bytes_per_tok = 0.0;
+    double prefill_linear_flops_per_tok = 0.0;
+    double prefill_attn_flops_per_tok   = 0.0;
+    bool   saw_explicit_attn_op         = false;
+
     std::unordered_set<std::string> visited_prefixes;
     for (size_t i = 0; i < compiled.ir.ops.size(); ++i) {
         const auto& node = compiled.ir.ops[i];
         const auto& sh   = (i < compiled.op_shapes.size()) ? compiled.op_shapes[i] : OpShapeInfo{};
+        const double prefill_tok_scale =
+            (slice_op >= 0 && static_cast<int>(i) >= slice_op) ? (1.0 / static_cast<double>(L)) : 1.0;
 
         if (node.op == OpType::EMBEDDING) {
             if (const auto* w = find_shape(weight_shapes, node.weight)) {
                 const int64_t row_elems = std::max<int64_t>(1, w->in_features());
                 st.active_weight_bytes_per_tok += dtype_nbytes(w->dtype, static_cast<size_t>(row_elems));
+                prefill_act_rw_bytes_per_tok   += static_cast<double>(row_elems) * kActMinBytes * prefill_tok_scale;
             }
             continue;
         }
@@ -62,7 +74,10 @@ ModelTrafficStats compute_physical_wall(const CompiledIR&     compiled,
                 st.active_weight_bytes_per_tok += w->byte_size();
                 const double in_d  = static_cast<double>(w->in_features());
                 const double out_d = static_cast<double>(w->out_features());
-                st.flops_per_tok += 2.0 * in_d * out_d;
+                const double op_fl = 2.0 * in_d * out_d;
+                st.flops_per_tok             += op_fl;
+                prefill_linear_flops_per_tok += op_fl * prefill_tok_scale;
+                prefill_act_rw_bytes_per_tok += (in_d + out_d) * kActMinBytes * prefill_tok_scale;
             }
             if (!node.bias.empty()) {
                 if (const auto* b = find_shape(weight_shapes, node.bias)) {
@@ -108,33 +123,52 @@ ModelTrafficStats compute_physical_wall(const CompiledIR&     compiled,
                 const size_t active_b   = static_cast<size_t>(std::llround(static_cast<double>(wshape.byte_size()) * scale_frac));
                 st.active_weight_bytes_per_tok += active_b;
                 if (wshape.dims.size() >= 2) {
-                    st.flops_per_tok += 2.0 * static_cast<double>(wshape.numel()) * scale_frac;
+                    const double op_fl = 2.0 * static_cast<double>(wshape.numel()) * scale_frac;
+                    st.flops_per_tok             += op_fl;
+                    prefill_linear_flops_per_tok += op_fl * prefill_tok_scale;
                 }
             }
+            const double act_elems = static_cast<double>(std::max(0, sh.in0_dim) + std::max(0, sh.out_dim));
+            prefill_act_rw_bytes_per_tok += act_elems * kActMinBytes * prefill_tok_scale;
             continue;
         }
 
-        // 注意力 FLOPs 估算（2 * 2 * n_head * head_dim * ctx）
+        // 注意力 FLOPs 估算（Decode: 4 * n_head * head_dim * ctx; Prefill 因果平均: 2 * n_head * head_dim * eff_L）
         if (node.op == OpType::GQA_ATTENTION || node.op == OpType::CASCADE_GQA_ATTENTION ||
-            node.op == OpType::BIDIR_ATTENTION) {
+            node.op == OpType::BIDIR_ATTENTION || node.op == OpType::CROSS_ATTENTION) {
+            saw_explicit_attn_op = true;
             const double nh  = static_cast<double>(std::max(1, sh.n_head));
             const double hd  = static_cast<double>(std::max(1, sh.head_dim));
             const double ctx = static_cast<double>(std::max(1, decode_ctx));
             st.flops_per_tok += 4.0 * nh * hd * ctx;
+
+            const int eff_L = (sh.ring_len > 0) ? std::min(L, sh.ring_len) : L;
+            const double causal_factor = (node.op == OpType::BIDIR_ATTENTION) ? 4.0 : 2.0;
+            prefill_attn_flops_per_tok   += causal_factor * nh * hd * static_cast<double>(eff_L) * prefill_tok_scale;
+            prefill_act_rw_bytes_per_tok += 2.0 * nh * hd * kActMinBytes * prefill_tok_scale;
         }
     }
 
-    // 3. 统计持久缓存流量（Decode 单步读取 KV + 读写 SSM/Conv 状态）
+    // 3. 统计持久缓存流量（Decode 单步读取 KV + 读写 SSM/Conv 状态；Prefill 统计分块 FlashAttention KV 读写）
     const int eff_ctx = std::max(1, decode_ctx);
+    double prefill_kv_bytes_per_tok = 0.0;
+    constexpr double kFlashTileBr = 64.0;
     for (const auto& c : compiled.caches) {
         const size_t elem_b = dtype_nbytes(c.dtype, static_cast<size_t>(c.feature_dim));
         if (c.mode == CacheMode::Append) {
             const size_t read_len = static_cast<size_t>(std::min(eff_ctx, c.length));
             // 读 [0..read_len) + 写 1 个新位置
             st.kv_read_bytes_per_tok += static_cast<size_t>(c.n_layers) * (read_len + 1) * elem_b;
+            const double eff_L = static_cast<double>(c.length > 0 ? std::min(L, c.length) : L);
+            const double kv_step_b = static_cast<double>(c.n_layers) * static_cast<double>(elem_b);
+            // 1x KV write per token + FlashAttention tiled causal K/V reads (~0.5 * L / Br)
+            prefill_kv_bytes_per_tok += kv_step_b * (1.0 + 0.5 * eff_L / kFlashTileBr);
         } else if (c.mode == CacheMode::Ring) {
             const size_t read_len = static_cast<size_t>(std::min(eff_ctx, c.length));
             st.kv_read_bytes_per_tok += static_cast<size_t>(c.n_layers) * (read_len + 1) * elem_b;
+            const double eff_L = static_cast<double>(c.length > 0 ? std::min(L, c.length) : L);
+            const double kv_step_b = static_cast<double>(c.n_layers) * static_cast<double>(elem_b);
+            prefill_kv_bytes_per_tok += kv_step_b * (1.0 + 0.5 * eff_L / kFlashTileBr);
         } else if (c.mode == CacheMode::Set) {
             // 递推状态每步全量读一次 + 写一次（例如 GDN SSM state: 2x）
             st.state_rw_bytes_per_tok += static_cast<size_t>(c.n_layers) * static_cast<size_t>(c.length) * elem_b * 2;
@@ -156,8 +190,7 @@ ModelTrafficStats compute_physical_wall(const CompiledIR&     compiled,
         }
     }
 
-    // 4. Prefill Roofline 吞吐极限（同时受算力屋顶与权重摊薄带宽屋顶约束）
-    const int L = std::max(1, prefill_len);
+    // 4. Prefill Roofline 吞吐极限（同时受算力屋顶与权重摊薄+激活读写+KV分块带宽屋顶约束）
     const double sust_bps   = (hw.sustained_bw_gbps > 0.0 ? hw.sustained_bw_gbps : hw.peak_bw_gbps) * 1e9;
     const double peak_flops = hw.peak_compute_tflops * 1e12;
 
@@ -166,18 +199,22 @@ ModelTrafficStats compute_physical_wall(const CompiledIR&     compiled,
     const double prefill_bytes_per_tok =
         static_cast<double>(st.active_weight_bytes_per_tok) / static_cast<double>(L) +
         static_cast<double>(st.state_rw_bytes_per_tok) / static_cast<double>(L) +
-        static_cast<double>(st.kv_read_bytes_per_tok) * 0.5;
+        prefill_act_rw_bytes_per_tok +
+        prefill_kv_bytes_per_tok;
     if (sust_bps > 0.0 && prefill_bytes_per_tok > 0.0) {
         bw_limit_tps = sust_bps / prefill_bytes_per_tok;
     }
-    if (peak_flops > 0.0 && st.flops_per_tok > 0.0) {
-        // Prefill 加上因果注意力二次项 O(L^2) 平均每 token FLOPs
-        const double n_layer = static_cast<double>(std::max(1, cfg.get_int("n_layer", 1)));
-        const double n_head  = static_cast<double>(std::max(1, cfg.get_int("n_head", 1)));
-        const double hd      = static_cast<double>(std::max(1, cfg.get_int("head_dim",
-                                   cfg.get_int("n_embd", 64) / std::max(1, cfg.get_int("n_head", 1)))));
-        const double prefill_attn_flops_per_tok = 2.0 * n_layer * n_head * hd * static_cast<double>(L);
-        compute_limit_tps = peak_flops / (st.flops_per_tok + prefill_attn_flops_per_tok);
+    if (peak_flops > 0.0 && (prefill_linear_flops_per_tok > 0.0 || st.flops_per_tok > 0.0)) {
+        if (!saw_explicit_attn_op) {
+            const double n_layer = static_cast<double>(std::max(1, cfg.get_int("n_layer", 1)));
+            const double n_head  = static_cast<double>(std::max(1, cfg.get_int("n_head", 1)));
+            const double hd      = static_cast<double>(std::max(1, cfg.get_int("head_dim",
+                                       cfg.get_int("n_embd", 64) / std::max(1, cfg.get_int("n_head", 1)))));
+            prefill_attn_flops_per_tok = 2.0 * n_layer * n_head * hd * static_cast<double>(L);
+        }
+        const double base_prefill_flops =
+            (prefill_linear_flops_per_tok > 0.0) ? prefill_linear_flops_per_tok : st.flops_per_tok;
+        compute_limit_tps = peak_flops / (base_prefill_flops + prefill_attn_flops_per_tok);
     }
 
     if (bw_limit_tps > 0.0 && compute_limit_tps > 0.0) {

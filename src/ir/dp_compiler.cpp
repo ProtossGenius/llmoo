@@ -1113,6 +1113,792 @@ std::vector<std::string> compute_live_slots_at_cut(const std::vector<OpNode>& op
     return std::vector<std::string>(live_crossing.begin(), live_crossing.end());
 }
 
+// ============================================================================
+// First-Class Roofline Gap & Unresolvable-by-Schedule Bottleneck Diagnostics
+// ============================================================================
+std::vector<BottleneckDiagnostic> analyze_roofline_bottlenecks(
+    const CompiledPhasePlan&           prefill_plan,
+    const CompiledPhasePlan&           decode_plan,
+    const ModelConfig&                 eff_cfg,
+    const TensorShapeMap&              weight_shapes,
+    const ProbedHardwareProfile&       hw,
+    const AotCompileOptions&           opts,
+    const PlatformCapabilitiesSummary& plat,
+    const ModelTrafficStats&           wall) {
+    std::vector<BottleneckDiagnostic> diags;
+
+    const auto& tc         = hw.primary.target_caps;
+    const auto& hw_spec    = hw.primary.hw_spec;
+    const bool  is_cpu     = (hw.primary.backend_id == "cpu");
+    const bool  is_gpu     = (hw.primary.backend_id == "cuda" || hw.primary.backend_id == "rocm" ||
+                              hw.primary.backend_id == "wgpu" || hw.primary.backend_id == "mlx");
+    const double sust_bw   = std::max(1e-3, plat.sustained_bw_gbps > 0.0
+                                                ? plat.sustained_bw_gbps
+                                                : (hw.primary.measured_read_bw_gbps > 0.0
+                                                       ? hw.primary.measured_read_bw_gbps
+                                                       : 1.0));
+    const double bw_b_us   = sust_bw * 1e3; // 1 GB/s = 1000 B/us
+    const double peak_tf   = plat.peak_compute_tflops;
+    const double launch_us = std::max(0.1, hw.primary.kernel_launch_overhead_us);
+    const int    prefill_L = std::max(2, prefill_plan.nominal_tokens);
+
+    auto fast_quant_ok = [&](DType dt) -> bool {
+        if (!dtype_is_quantized(dt)) return true;
+        if (const auto* qp = hw.primary.find_quant_profile(dt)) {
+            if (!qp->supported_native) return false;
+        }
+        if (tc.fast_quant_mask == 0u) return true;
+        return tc.has_fast_quant(dt);
+    };
+
+    const auto& dec_ops    = decode_plan.compiled.ir.ops;
+    const auto& dec_shapes = decode_plan.compiled.op_shapes;
+    const auto& dec_plan   = decode_plan.compiled.exec_plan;
+    const auto  dec_layers = infer_logical_op_layers(dec_ops);
+
+    const auto& pre_ops    = prefill_plan.compiled.ir.ops;
+    const auto& pre_shapes = prefill_plan.compiled.op_shapes;
+    const auto& pre_plan   = prefill_plan.compiled.exec_plan;
+    const auto  pre_layers = infer_logical_op_layers(pre_ops);
+    const int   slice_op   = prefill_plan.compiled.prefill_last_token_slice_op;
+
+    // ------------------------------------------------------------------------
+    // 1. MISSING_NATIVE_QUANT_KERNEL (tunable_by_schedule = false)
+    // ------------------------------------------------------------------------
+    {
+        struct MissingDtStats {
+            int    ops            = 0;
+            size_t native_bytes   = 0;
+            size_t inflated_bytes = 0;
+            size_t embed_vram_add = 0;
+        };
+        std::map<DType, MissingDtStats> missing_by_dt;
+        int    total_missing_ops = 0;
+        size_t total_extra_bytes = 0;
+
+        for (size_t i = 0; i < dec_ops.size(); ++i) {
+            const auto& op = dec_ops[i];
+            if (op.op != OpType::LINEAR && op.op != OpType::EMBEDDING) continue;
+            const auto* w = lookup_shape(weight_shapes, op.weight);
+            if (!w || !dtype_is_quantized(w->dtype) || fast_quant_ok(w->dtype)) continue;
+
+            auto& st = missing_by_dt[w->dtype];
+            st.ops += 1;
+            total_missing_ops += 1;
+
+            if (op.op == OpType::LINEAR) {
+                const size_t nat_b = w->byte_size();
+                const size_t inf_b = std::max<size_t>(nat_b, static_cast<size_t>(std::max<int64_t>(0, w->numel())) * size_t{2});
+                st.native_bytes   += nat_b;
+                st.inflated_bytes += inf_b;
+                total_extra_bytes += (inf_b - nat_b);
+            } else {
+                const size_t row_elems = static_cast<size_t>(std::max<int64_t>(1, w->in_features()));
+                const size_t nat_row   = dtype_nbytes(w->dtype, row_elems);
+                const size_t inf_row   = std::max<size_t>(nat_row, row_elems * size_t{2});
+                st.native_bytes   += nat_row;
+                st.inflated_bytes += inf_row;
+                total_extra_bytes += (inf_row - nat_row);
+                const size_t full_nat = w->byte_size();
+                const size_t full_inf = std::max<size_t>(full_nat, static_cast<size_t>(std::max<int64_t>(0, w->numel())) * size_t{2});
+                st.embed_vram_add += (full_inf - full_nat);
+            }
+        }
+
+        if (total_missing_ops > 0) {
+            BottleneckDiagnostic d;
+            d.category            = "MISSING_NATIVE_QUANT_KERNEL";
+            d.phase               = "both";
+            d.tunable_by_schedule = false;
+            d.affected_ops        = total_missing_ops;
+            d.estimated_loss_us   = static_cast<double>(total_extra_bytes) / bw_b_us;
+
+            std::ostringstream sum;
+            sum << std::fixed << std::setprecision(2);
+            sum << total_missing_ops << " op(s) use quantized dtype(s) absent from target fast_quant_mask: ";
+            bool first = true;
+            for (const auto& [dt, st] : missing_by_dt) {
+                if (!first) sum << "; ";
+                first = false;
+                const double ratio = (st.native_bytes > 0)
+                                         ? (static_cast<double>(st.inflated_bytes) / static_cast<double>(st.native_bytes))
+                                         : (16.0 / std::max(1.0, 8.0 * static_cast<double>(dtype_block_bytes(dt)) /
+                                                                     static_cast<double>(dtype_block_elems(dt))));
+                sum << dtype_name(dt) << " (" << st.ops << " ops, " << ratio << "x F16 inflation, +"
+                    << fmt_mem(st.inflated_bytes - st.native_bytes) << "/tok";
+                if (st.embed_vram_add > 0) {
+                    sum << ", +" << fmt_mem(st.embed_vram_add) << " embed VRAM bloat";
+                }
+                sum << ")";
+            }
+            sum << " -> +" << fmt_mem(total_extra_bytes) << "/tok extra DRAM reads (" << d.estimated_loss_us
+                << " us/tok @ " << sust_bw << " GB/s).";
+            d.summary = sum.str();
+            d.code_optimization_hint =
+                "Implement native zero-inflation quantized GEMV/MMQ + embedding kernels for missing dtype(s) "
+                "(e.g., native Q5_0 __dp4a GEMV + dequant-to-F16 tile kernel) and add their bit(s) to "
+                "TargetCapabilities::fast_quant_mask.";
+            diags.push_back(std::move(d));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. UNFUSED_MULTI_PROJECTION (tunable_by_schedule = false when code/hw blocked)
+    // ------------------------------------------------------------------------
+    {
+        struct UnfusedScan {
+            int    affected_ops       = 0;
+            int    unfused_qkv_groups = 0;
+            int    unfused_gu_groups  = 0;
+            int    extra_launches     = 0;
+            size_t extra_dram_bytes   = 0;
+            bool   blocked_by_mixed   = false;
+            bool   blocked_by_quant   = false;
+            bool   blocked_by_caps    = false;
+            bool   blocked_by_order   = false;
+            bool   blocked_by_dp_cost = false;
+            bool   disabled_by_ov     = false;
+        };
+
+        auto scan_unfused_phase = [&](const CompiledPhasePlan& p,
+                                      const std::vector<int>&  layers,
+                                      bool                     is_prefill) -> UnfusedScan {
+            UnfusedScan res;
+            const auto& pops    = p.compiled.ir.ops;
+            const auto& pshapes = p.compiled.op_shapes;
+            const auto& pplan   = p.compiled.exec_plan;
+            const int   S       = static_cast<int>(pplan.size());
+            const int   pslice  = p.compiled.prefill_last_token_slice_op;
+            const auto& ov      = opts.overrides;
+            const auto  ov_qkv  = is_prefill ? ov.prefill_fuse_qkv : ov.decode_fuse_qkv;
+            const auto  ov_gu   = is_prefill ? ov.prefill_fuse_gate_up : ov.decode_fuse_gate_up;
+
+            auto op_dt = [&](int oi) -> DType {
+                if (const auto* w = lookup_shape(weight_shapes, pops[static_cast<size_t>(oi)].weight)) {
+                    return w->dtype;
+                }
+                return DType::UNKNOWN;
+            };
+
+            std::unordered_set<int> consumed_single_steps;
+
+            // (a) Unfused Gate + Up + SwiGLU / GeGLU
+            for (int si = 0; si + 2 < S; ++si) {
+                if (pplan[static_cast<size_t>(si)].kind != FusedStepKind::SingleOp ||
+                    pplan[static_cast<size_t>(si + 1)].kind != FusedStepKind::SingleOp ||
+                    pplan[static_cast<size_t>(si + 2)].kind != FusedStepKind::SingleOp) {
+                    continue;
+                }
+                const int i0 = pplan[static_cast<size_t>(si)].op_begin;
+                const int i1 = pplan[static_cast<size_t>(si + 1)].op_begin;
+                const int i2 = pplan[static_cast<size_t>(si + 2)].op_begin;
+                const auto& a = pops[static_cast<size_t>(i0)];
+                const auto& b = pops[static_cast<size_t>(i1)];
+                const auto& s = pops[static_cast<size_t>(i2)];
+                const bool is_swi = (s.op == OpType::SWIGLU);
+                const bool is_geg = (s.op == OpType::GEGLU);
+                if (!is_swi && !is_geg) continue;
+                if (a.op != OpType::LINEAR || b.op != OpType::LINEAR) continue;
+                if (a.layer_idx != b.layer_idx || b.layer_idx != s.layer_idx) continue;
+                if (a.in0.empty() || a.in0 != b.in0) continue;
+                const bool wired = (s.in0 == a.out && s.in1 == b.out) || (s.in0 == b.out && s.in1 == a.out);
+                if (!wired) continue;
+
+                consumed_single_steps.insert(si);
+                consumed_single_steps.insert(si + 1);
+                consumed_single_steps.insert(si + 2);
+
+                const int M_eff = (is_prefill && (pslice < 0 || i0 < pslice)) ? prefill_L : 1;
+                const size_t in_d  = static_cast<size_t>(std::max(1, pshapes[static_cast<size_t>(i0)].in0_dim));
+                const size_t out_d = static_cast<size_t>(std::max(1, pshapes[static_cast<size_t>(i0)].out_dim));
+
+                res.unfused_gu_groups += 1;
+                res.affected_ops      += 3;
+                res.extra_launches    += 2;
+                // Extra read of shared input + write/read of both intermediate gate & up tensors
+                res.extra_dram_bytes  += static_cast<size_t>(M_eff) * (in_d + 4ULL * out_d) * sizeof(float);
+
+                const DType da = op_dt(i0);
+                const DType db = op_dt(i1);
+                if (da != db && !tc.allow_mixed_quant_fusion && !is_cpu) {
+                    res.blocked_by_mixed = true;
+                } else if (dtype_is_quantized(da) && !fast_quant_ok(da)) {
+                    res.blocked_by_quant = true;
+                } else if (dtype_is_quantized(db) && !fast_quant_ok(db)) {
+                    res.blocked_by_quant = true;
+                } else if ((!is_cpu) && ((is_swi && !tc.fuse_gate_up_swiglu) || (is_geg && !tc.fuse_gate_up_geglu))) {
+                    res.blocked_by_caps = true;
+                } else if ((ov_gu.has_value() && !*ov_gu) || (is_cpu && is_prefill && !ov_gu.has_value())) {
+                    res.disabled_by_ov = true;
+                } else {
+                    res.blocked_by_dp_cost = true;
+                }
+            }
+
+            // (b) Remaining unfused same-input LINEAR groups within same logical layer (e.g. QKV or K+V)
+            struct LinearGrp {
+                std::vector<int>   step_indices;
+                std::vector<int>   op_indices;
+                std::vector<DType> dtypes;
+                int                in_dim = 0;
+            };
+            std::map<std::pair<int, std::string>, LinearGrp> by_layer_in0;
+            for (int si = 0; si < S; ++si) {
+                if (consumed_single_steps.count(si)) continue;
+                if (pplan[static_cast<size_t>(si)].kind != FusedStepKind::SingleOp) continue;
+                const int oi = pplan[static_cast<size_t>(si)].op_begin;
+                const auto& op = pops[static_cast<size_t>(oi)];
+                if (op.op != OpType::LINEAR || op.in0.empty() || op.out == op.in0) continue;
+                const int lyr = layers[static_cast<size_t>(oi)];
+                auto& g = by_layer_in0[{lyr, op.in0}];
+                g.step_indices.push_back(si);
+                g.op_indices.push_back(oi);
+                g.dtypes.push_back(op_dt(oi));
+                g.in_dim = std::max(g.in_dim, pshapes[static_cast<size_t>(oi)].in0_dim);
+            }
+
+            for (const auto& [key, g] : by_layer_in0) {
+                if (g.op_indices.size() < 2) continue;
+                const int cnt = static_cast<int>(g.op_indices.size());
+                const int i0  = g.op_indices.front();
+                const int M_eff = (is_prefill && (pslice < 0 || i0 < pslice)) ? prefill_L : 1;
+
+                res.unfused_qkv_groups += 1;
+                res.affected_ops       += cnt;
+                res.extra_launches     += (cnt - 1);
+                res.extra_dram_bytes   += static_cast<size_t>(cnt - 1) * static_cast<size_t>(M_eff) *
+                                          static_cast<size_t>(std::max(1, g.in_dim)) * sizeof(float);
+
+                bool mixed = false;
+                bool non_fast = false;
+                for (DType dt : g.dtypes) {
+                    if (dt != g.dtypes.front()) mixed = true;
+                    if (dtype_is_quantized(dt) && !fast_quant_ok(dt)) non_fast = true;
+                }
+                bool adjacent = true;
+                for (size_t k = 1; k < g.op_indices.size(); ++k) {
+                    if (g.op_indices[k] != g.op_indices[k - 1] + 1) { adjacent = false; break; }
+                }
+
+                if (mixed && !tc.allow_mixed_quant_fusion && !is_cpu) {
+                    res.blocked_by_mixed = true;
+                } else if (non_fast) {
+                    res.blocked_by_quant = true;
+                } else if (!is_cpu && !tc.fuse_qkv && !tc.fuse_parallel_linear) {
+                    res.blocked_by_caps = true;
+                } else if (!adjacent) {
+                    res.blocked_by_order = true;
+                } else if ((ov_qkv.has_value() && !*ov_qkv) || (is_cpu && is_prefill && !ov_qkv.has_value())) {
+                    res.disabled_by_ov = true;
+                } else {
+                    res.blocked_by_dp_cost = true;
+                }
+            }
+            return res;
+        };
+
+        const UnfusedScan dec_uf = scan_unfused_phase(decode_plan, dec_layers, /*is_prefill=*/false);
+        const UnfusedScan pre_uf = scan_unfused_phase(prefill_plan, pre_layers, /*is_prefill=*/true);
+
+        if (dec_uf.affected_ops > 0 || pre_uf.affected_ops > 0) {
+            const bool has_dec = dec_uf.affected_ops > 0;
+            const bool has_pre = pre_uf.affected_ops > 0;
+            const auto& primary_uf = has_dec ? dec_uf : pre_uf;
+            const bool any_hw_or_code_block =
+                dec_uf.blocked_by_mixed || dec_uf.blocked_by_quant || dec_uf.blocked_by_caps || dec_uf.blocked_by_order ||
+                pre_uf.blocked_by_mixed || pre_uf.blocked_by_quant || pre_uf.blocked_by_caps || pre_uf.blocked_by_order;
+            const bool any_ov_disable = dec_uf.disabled_by_ov || pre_uf.disabled_by_ov;
+            const bool any_dp_cost    = dec_uf.blocked_by_dp_cost || pre_uf.blocked_by_dp_cost;
+
+            BottleneckDiagnostic d;
+            d.category            = "UNFUSED_MULTI_PROJECTION";
+            d.phase               = (has_dec && has_pre) ? "both" : (has_dec ? "decode" : "prefill");
+            d.tunable_by_schedule = (!any_hw_or_code_block && any_ov_disable);
+            d.affected_ops        = std::max(dec_uf.affected_ops, pre_uf.affected_ops);
+            d.estimated_loss_us   = static_cast<double>(primary_uf.extra_launches) * launch_us +
+                                    static_cast<double>(primary_uf.extra_dram_bytes) / bw_b_us;
+
+            std::vector<std::string> reasons;
+            if (dec_uf.blocked_by_mixed || pre_uf.blocked_by_mixed) reasons.push_back("mixed-quant dtypes with allow_mixed_quant_fusion=false");
+            if (dec_uf.blocked_by_quant || pre_uf.blocked_by_quant) reasons.push_back("non-native quantized dtype missing fused kernel");
+            if (dec_uf.blocked_by_caps  || pre_uf.blocked_by_caps)  reasons.push_back("missing backend fused multi-projection kernel");
+            if (dec_uf.blocked_by_order || pre_uf.blocked_by_order) reasons.push_back("non-adjacent interleaved IR ops (e.g. QK-norm/RoPE)");
+            if (any_dp_cost)                                        reasons.push_back("DP cost model / feedback preferred unfused steps");
+            if (any_ov_disable)                                     reasons.push_back("disabled by ScheduleOverrides / default phase heuristic");
+
+            std::ostringstream sum;
+            sum << std::fixed << std::setprecision(2);
+            sum << primary_uf.unfused_qkv_groups << " QKV/parallel group(s) & "
+                << primary_uf.unfused_gu_groups << " Gate+Up+Act group(s) left unfused ("
+                << primary_uf.extra_launches << " extra launches, +"
+                << fmt_mem(primary_uf.extra_dram_bytes) << " activation/intermediate DRAM traffic";
+            if (!reasons.empty()) {
+                sum << "; causes: ";
+                for (size_t ri = 0; ri < reasons.size(); ++ri) {
+                    if (ri > 0) sum << ", ";
+                    sum << reasons[ri];
+                }
+            }
+            sum << ").";
+            d.summary = sum.str();
+            d.code_optimization_hint =
+                d.tunable_by_schedule
+                    ? "Enable decode_fuse_qkv / decode_fuse_gate_up (and prefill counterparts) in ScheduleOverrides."
+                    : "Add fused quantized Gate+Up+SwiGLU/GeGLU and mixed-quant FusedQKV kernels in backend "
+                      "(keeping gate/up intermediates in registers and setting allow_mixed_quant_fusion=true where supported).";
+            diags.push_back(std::move(d));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. PREFILL_DEQUANT_DRAM_AMPLIFICATION (tunable_by_schedule = false, prefill)
+    // ------------------------------------------------------------------------
+    {
+        const auto* f16_qp = hw.primary.find_quant_profile(DType::F16);
+        int    dequant_ops        = 0;
+        size_t roundtrip_bytes    = 0;
+        std::set<std::string> affected_dts;
+
+        for (size_t i = 0; i < pre_ops.size(); ++i) {
+            if (slice_op >= 0 && static_cast<int>(i) >= slice_op) continue; // Runs at M=1, not L>1 Prefill
+            const auto& op = pre_ops[i];
+            if (op.op != OpType::LINEAR) continue;
+            const auto* w = lookup_shape(weight_shapes, op.weight);
+            if (!w || !dtype_is_quantized(w->dtype)) continue;
+
+            const DType dt = w->dtype;
+            bool lacks_fused_mmq = false;
+            if (!fast_quant_ok(dt)) {
+                lacks_fused_mmq = true;
+            } else if (hw.primary.backend_id == "cuda" || hw.primary.backend_id == "rocm" ||
+                       hw.primary.backend_id == "wgpu") {
+                // CUDA/ROCm/WGPU lack native fused k-quant / 4-bit / 5-bit MMQ and dequantize tiles to FP16/FP32 scratch.
+                // On Turing sm_7x, Q8_0 Prefill routed to FP16 TensorCore also performs tile dequant round-trip.
+                if (dt != DType::Q8_0) {
+                    lacks_fused_mmq = true;
+                } else if (hw.primary.backend_id == "cuda" && tc.compute_major == 7) {
+                    lacks_fused_mmq = true;
+                }
+            }
+            if (!lacks_fused_mmq && f16_qp && f16_qp->gemm_tflops > 1e-6) {
+                if (const auto* qp = hw.primary.find_quant_profile(dt)) {
+                    if (qp->gemm_tflops > 1e-6 && qp->gemm_tflops < 0.70 * f16_qp->gemm_tflops) {
+                        lacks_fused_mmq = true;
+                    }
+                }
+            }
+
+            if (lacks_fused_mmq) {
+                const size_t w_elems = static_cast<size_t>(std::max<int64_t>(0, w->numel()));
+                // 2 * sizeof(half) * weight_numel = write dequantized FP16 weight tile + read back in GEMM
+                roundtrip_bytes += 2ULL * sizeof(uint16_t) * w_elems;
+                dequant_ops     += 1;
+                affected_dts.insert(dtype_name(dt));
+            }
+        }
+
+        if (dequant_ops > 0 && roundtrip_bytes > 0) {
+            BottleneckDiagnostic d;
+            d.category            = "PREFILL_DEQUANT_DRAM_AMPLIFICATION";
+            d.phase               = "prefill";
+            d.tunable_by_schedule = false;
+            d.affected_ops        = dequant_ops;
+            d.estimated_loss_us   = static_cast<double>(roundtrip_bytes) / bw_b_us;
+
+            std::ostringstream sum;
+            sum << std::fixed << std::setprecision(2);
+            sum << dequant_ops << " quantized Prefill (L=" << prefill_L << ") LINEAR op(s) [";
+            bool first = true;
+            for (const auto& dtn : affected_dts) {
+                if (!first) sum << ",";
+                first = false;
+                sum << dtn;
+            }
+            sum << "] lack native fused quantized GEMM (MMQ) and dequantize weights into temporary FP16/FP32 buffers: "
+                << "2*sizeof(half)*weight_numel = " << fmt_mem(roundtrip_bytes)
+                << " extra DRAM round-trip per prefill (" << fmt_mem(roundtrip_bytes / static_cast<size_t>(prefill_L))
+                << "/tok, " << d.estimated_loss_us << " us/prefill if scratch spills L2).";
+            d.summary = sum.str();
+            d.code_optimization_hint =
+                "Implement fused on-the-fly dequant-in-SRAM MMQ (TensorCore/DP4A/NAX) OR dynamically clamp FP16 "
+                "dequant tile scratch to <=60% of GPU L2 cache size so dequantized tiles remain L2-resident.";
+            diags.push_back(std::move(d));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. COMPUTE_PRECISION_CEILING_GAP (tunable_by_schedule = false, prefill)
+    // ------------------------------------------------------------------------
+    if ((tc.has_fp16_tensor_core || tc.has_int8_dp4a) && peak_tf > 1e-3) {
+        double total_pre_gemm_flops = 0.0;
+        double weighted_inv_tflops  = 0.0;
+        double covered_flops        = 0.0;
+        int    pre_linear_ops       = 0;
+
+        for (size_t i = 0; i < pre_ops.size(); ++i) {
+            if (slice_op >= 0 && static_cast<int>(i) >= slice_op) continue;
+            const auto& op = pre_ops[i];
+            if (op.op != OpType::LINEAR) continue;
+            const auto* w = lookup_shape(weight_shapes, op.weight);
+            const double in_d  = w ? static_cast<double>(std::max<int64_t>(1, w->in_features()))
+                                   : static_cast<double>(std::max(1, pre_shapes[i].in0_dim));
+            const double out_d = w ? static_cast<double>(std::max<int64_t>(1, w->out_features()))
+                                   : static_cast<double>(std::max(1, pre_shapes[i].out_dim));
+            const double op_fl = 2.0 * static_cast<double>(prefill_L) * in_d * out_d;
+            total_pre_gemm_flops += op_fl;
+            pre_linear_ops       += 1;
+
+            const DType dt = w ? w->dtype : DType::F32;
+            if (const auto* qp = hw.primary.find_quant_profile(dt); qp && qp->gemm_tflops > 1e-6) {
+                weighted_inv_tflops += op_fl / qp->gemm_tflops;
+                covered_flops       += op_fl;
+            }
+        }
+
+        double probed_gemm_tf = hw.primary.measured_gemm_tflops;
+        if (covered_flops > 0.0 && weighted_inv_tflops > 1e-9) {
+            const double model_weighted_tf = covered_flops / weighted_inv_tflops;
+            probed_gemm_tf = (probed_gemm_tf > 0.0) ? std::min(probed_gemm_tf, model_weighted_tf) : model_weighted_tf;
+        }
+
+        if (probed_gemm_tf > 1e-6 && probed_gemm_tf < 0.5 * peak_tf && pre_linear_ops > 0) {
+            const double t_peak_us   = total_pre_gemm_flops / (peak_tf * 1e6);
+            const double t_probed_us = total_pre_gemm_flops / (probed_gemm_tf * 1e6);
+            const double util_pct    = 100.0 * probed_gemm_tf / peak_tf;
+
+            BottleneckDiagnostic d;
+            d.category            = "COMPUTE_PRECISION_CEILING_GAP";
+            d.phase               = "prefill";
+            d.tunable_by_schedule = false;
+            d.affected_ops        = pre_linear_ops;
+            d.estimated_loss_us   = std::max(0.0, t_probed_us - t_peak_us);
+
+            std::ostringstream sum;
+            sum << std::fixed << std::setprecision(2);
+            sum << "Probed GEMM achieves " << probed_gemm_tf << " TFLOPS vs " << peak_tf
+                << " TFLOPS hardware ceiling (" << util_pct << "% utilization; <50% threshold) despite "
+                << (tc.has_fp16_tensor_core ? "FP16 TensorCore/NAX/MXU" : "INT8 DP4A")
+                << " support (" << t_probed_us << " us vs " << t_peak_us << " us ideal compute at L="
+                << prefill_L << ").";
+            d.summary = sum.str();
+            d.code_optimization_hint =
+                "Route Prefill (L>1) LINEAR ops through FP16/BF16 TensorCore (cublasGemmEx with "
+                "CUBLAS_GEMM_DEFAULT_TENSOR_OP) or native INT8 MMA/NAX kernels instead of FP32 SIMT SGEMM.";
+            diags.push_back(std::move(d));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. LOW_SM_OCCUPANCY_SKINNY_GEMV (tunable_by_schedule = false, decode)
+    // ------------------------------------------------------------------------
+    if (hw_spec.compute_units > 0) {
+        const int cu = hw_spec.compute_units;
+        int    skinny_ops      = 0;
+        int    min_out_dim     = std::numeric_limits<int>::max();
+        double skinny_loss_us  = 0.0;
+        std::string sample_weight;
+
+        for (size_t si = 0; si < dec_plan.size(); ++si) {
+            const auto& st = dec_plan[si];
+            int    eff_out_dim   = 0;
+            size_t step_w_bytes  = 0;
+            int    lin_ops_count = 0;
+            std::string first_w;
+
+            for (int oi = st.op_begin; oi < st.op_end && oi < static_cast<int>(dec_ops.size()); ++oi) {
+                const auto& op = dec_ops[static_cast<size_t>(oi)];
+                if (op.op != OpType::LINEAR) continue;
+                const auto* w = lookup_shape(weight_shapes, op.weight);
+                const int od  = w ? static_cast<int>(w->out_features())
+                                  : dec_shapes[static_cast<size_t>(oi)].out_dim;
+                const size_t wb = w ? w->byte_size()
+                                    : (static_cast<size_t>(std::max(1, dec_shapes[static_cast<size_t>(oi)].in0_dim)) *
+                                       static_cast<size_t>(std::max(1, od)) * sizeof(float));
+                eff_out_dim   += std::max(0, od);
+                step_w_bytes  += wb;
+                lin_ops_count += 1;
+                if (first_w.empty()) first_w = op.weight;
+            }
+            if (lin_ops_count == 0 || eff_out_dim <= 0) continue;
+
+            // Skinny GEMV: out_dim < 4 * compute_units (severe under-occupancy < 4 warps/SM),
+            // or discrete GPU >= 32 SMs with out_dim < 8 * compute_units (e.g., out_dim=256 on 40-SM T4 = 6.4 warps/SM).
+            const bool severe_skinny = (eff_out_dim < 4 * cu);
+            const bool gpu_skinny    = (!hw.primary.is_unified_memory && cu >= 32 && eff_out_dim < 8 * cu);
+            if (!severe_skinny && !gpu_skinny) continue;
+
+            skinny_ops += lin_ops_count;
+            if (eff_out_dim < min_out_dim) {
+                min_out_dim   = eff_out_dim;
+                sample_weight = first_w;
+            }
+            const double warps_per_sm = static_cast<double>(eff_out_dim) / static_cast<double>(cu);
+            const double eff          = std::clamp(warps_per_sm / 8.0, 0.20, 0.85);
+            const double t_ideal_us   = static_cast<double>(step_w_bytes) / bw_b_us;
+            const double loss_us      = std::min(4.0 * t_ideal_us, t_ideal_us * (1.0 / eff - 1.0));
+            skinny_loss_us           += loss_us;
+        }
+
+        if (skinny_ops > 0) {
+            BottleneckDiagnostic d;
+            d.category            = "LOW_SM_OCCUPANCY_SKINNY_GEMV";
+            d.phase               = "decode";
+            d.tunable_by_schedule = false;
+            d.affected_ops        = skinny_ops;
+            d.estimated_loss_us   = skinny_loss_us;
+
+            const double min_wps = static_cast<double>(min_out_dim) / static_cast<double>(cu);
+            std::ostringstream sum;
+            sum << std::fixed << std::setprecision(2);
+            sum << skinny_ops << " decode LINEAR op(s) have skinny out_dim (min out_dim=" << min_out_dim;
+            if (!sample_weight.empty()) sum << ", e.g. '" << sample_weight << "'";
+            sum << ") on " << cu << " compute units (" << min_wps
+                << " rows/SM < latency-hiding threshold), causing wave tail & low SM occupancy (+"
+                << skinny_loss_us << " us/tok).";
+            d.summary = sum.str();
+            d.code_optimization_hint =
+                "Use SM-count-aware warps_per_block (1-2 warps/block for small out_dim), split-K GEMV reduction "
+                "across SMs, or fuse Q+K+V projections to widen total output rows per kernel launch.";
+            diags.push_back(std::move(d));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. NON_MATMUL_LOGITS_NORM_ATTN (tunable_by_schedule = false, decode)
+    // ------------------------------------------------------------------------
+    {
+        int n_vocab = eff_cfg.get_int("n_vocab", 0);
+        bool has_logit_softcap = false;
+        int  total_norms       = 0;
+        int  standalone_norms  = 0;
+        int  attn_ops          = 0;
+        int  rope_cache_steps  = 0;
+        size_t norm_dram_bytes = 0;
+        size_t attn_act_bytes  = 0;
+
+        for (size_t i = 0; i < dec_ops.size(); ++i) {
+            const auto& op = dec_ops[i];
+            if (op.op == OpType::LOGIT_SOFTCAP) {
+                has_logit_softcap = true;
+                n_vocab = std::max(n_vocab, dec_shapes[i].out_dim);
+            } else if (op.op == OpType::LINEAR && (op.out == "logits" || op.weight == "output.weight")) {
+                n_vocab = std::max(n_vocab, dec_shapes[i].out_dim);
+            } else if (op.op == OpType::RMS_NORM || op.op == OpType::LAYER_NORM) {
+                total_norms += 1;
+            } else if (op.op == OpType::GQA_ATTENTION || op.op == OpType::CASCADE_GQA_ATTENTION ||
+                       op.op == OpType::BIDIR_ATTENTION || op.op == OpType::QSA_ATTENTION) {
+                attn_ops += 1;
+                const size_t nh = static_cast<size_t>(std::max(1, dec_shapes[i].n_head));
+                const size_t hd = static_cast<size_t>(std::max(1, dec_shapes[i].head_dim));
+                attn_act_bytes += 2ULL * nh * hd * sizeof(float);
+            }
+        }
+
+        bool lmhead_argmax_fused = false;
+        if (!decode_plan.step_meta.empty()) {
+            const auto& last_m = decode_plan.step_meta.back();
+            lmhead_argmax_fused = (last_m.kernel_variant == "fused_lmhead_argmax") && !has_logit_softcap;
+        }
+
+        for (size_t si = 0; si < dec_plan.size(); ++si) {
+            const auto& st = dec_plan[si];
+            if (st.kind == FusedStepKind::SingleOp && st.op_begin < static_cast<int>(dec_ops.size())) {
+                const auto& op = dec_ops[static_cast<size_t>(st.op_begin)];
+                if (op.op == OpType::RMS_NORM || op.op == OpType::LAYER_NORM) {
+                    standalone_norms += 1;
+                    const size_t dim = static_cast<size_t>(std::max(1, dec_shapes[static_cast<size_t>(st.op_begin)].out_dim));
+                    // Read activation + read norm weight + write normalized activation (FP32)
+                    norm_dram_bytes += 3ULL * dim * sizeof(float);
+                } else if (op.op == OpType::ROPE_NEOX || op.op == OpType::CACHE_APPEND || op.op == OpType::CACHE_RING) {
+                    rope_cache_steps += 1;
+                    const size_t dim = static_cast<size_t>(std::max(1, dec_shapes[static_cast<size_t>(st.op_begin)].out_dim));
+                    attn_act_bytes += 2ULL * dim * sizeof(float);
+                }
+            } else if (st.kind == FusedStepKind::FusedRopeCache) {
+                rope_cache_steps += 1;
+            }
+        }
+
+        size_t logit_extra_bytes    = 0;
+        int    logit_extra_launches = 0;
+        if (n_vocab >= 65536 || has_logit_softcap) {
+            const size_t v = static_cast<size_t>(std::max(0, n_vocab));
+            if (has_logit_softcap) {
+                // Unfused LMHead -> LOGIT_SOFTCAP -> argmax: 3 * n_vocab * 4B extra global DRAM traffic
+                logit_extra_bytes    = 3ULL * v * sizeof(float);
+                logit_extra_launches = 2;
+            } else if (!lmhead_argmax_fused) {
+                // Unfused LMHead -> argmax: write + read logits
+                logit_extra_bytes    = 2ULL * v * sizeof(float);
+                logit_extra_launches = 1;
+            }
+        }
+
+        const int affected_non_matmul = (logit_extra_bytes > 0 ? (has_logit_softcap ? 2 : 1) : 0) +
+                                        standalone_norms + attn_ops + rope_cache_steps;
+        if (affected_non_matmul > 0) {
+            const double logit_loss_us = static_cast<double>(logit_extra_bytes) / bw_b_us +
+                                         static_cast<double>(logit_extra_launches) * launch_us;
+            const double norm_loss_us  = static_cast<double>(norm_dram_bytes) / bw_b_us +
+                                         static_cast<double>(standalone_norms) * launch_us;
+            const double attn_loss_us  = static_cast<double>(attn_act_bytes) / bw_b_us +
+                                         static_cast<double>(attn_ops + rope_cache_steps) * launch_us;
+            const int n_layer = std::max(1, eff_cfg.get_int("n_layer", 1));
+
+            BottleneckDiagnostic d;
+            d.category            = "NON_MATMUL_LOGITS_NORM_ATTN";
+            d.phase               = "decode";
+            d.tunable_by_schedule = false;
+            d.affected_ops        = affected_non_matmul;
+            d.estimated_loss_us   = logit_loss_us + norm_loss_us + attn_loss_us;
+
+            std::ostringstream sum;
+            sum << std::fixed << std::setprecision(2);
+            if (logit_extra_bytes > 0) {
+                sum << "Large-vocab logits (n_vocab=" << n_vocab
+                    << (has_logit_softcap ? ", unfused LOGIT_SOFTCAP+argmax: 3*n_vocab*4B=" : ", unfused argmax: 2*n_vocab*4B=")
+                    << fmt_mem(logit_extra_bytes) << "/tok, +" << logit_loss_us << " us); ";
+            }
+            sum << total_norms << " RMS/LayerNorm op(s) (" << standalone_norms << " standalone, "
+                << (static_cast<double>(total_norms) / static_cast<double>(n_layer)) << "/layer, +"
+                << norm_loss_us << " us); "
+                << attn_ops << " Attention + " << rope_cache_steps << " RoPE/KV steps (KV read="
+                << fmt_mem(wall.kv_read_bytes_per_tok) << "/tok @ ctx=" << std::max(1, opts.decode_ctx)
+                << ", non-matmul overhead=+" << attn_loss_us << " us).";
+            d.summary = sum.str();
+            d.code_optimization_hint =
+                "Fuse LMHead + optional LOGIT_SOFTCAP + stage-1 argmax in registers (eliminates 3*n_vocab*4B "
+                "global DRAM logits traffic), fuse sandwich RMS_NORM into residual/linear epilogues, and use "
+                "fused RoPE+KV-cache + paged Flash-Decoding.";
+            diags.push_back(std::move(d));
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 7. KERNEL_LAUNCH_SYNC_FLOOR (tunable_by_schedule = false, decode)
+    // ------------------------------------------------------------------------
+    if (!dec_plan.empty()) {
+        const int    steps          = static_cast<int>(dec_plan.size());
+        const double raw_launch_us  = static_cast<double>(steps) * launch_us;
+        const bool   has_graph_mode = tc.supports_cuda_graph || (hw.primary.backend_id == "mlx");
+        const double floor_us       = has_graph_mode
+                                          ? std::min(raw_launch_us, std::max(12.0, 0.15 * raw_launch_us))
+                                          : raw_launch_us;
+
+        BottleneckDiagnostic d;
+        d.category            = "KERNEL_LAUNCH_SYNC_FLOOR";
+        d.phase               = "decode";
+        d.tunable_by_schedule = false;
+        d.affected_ops        = steps;
+        d.estimated_loss_us   = floor_us;
+
+        std::ostringstream sum;
+        sum << std::fixed << std::setprecision(2);
+        if (!has_graph_mode) {
+            sum << "CUDA Graph / single-encoder batching unavailable: " << steps << " decode steps x "
+                << launch_us << " us/launch = " << floor_us << " us/tok residual launch+sync floor.";
+        } else {
+            sum << "Residual graph-replay & host-device sync floor across " << steps
+                << " decode steps: ~" << floor_us << " us/tok with graph/single-encoder batching "
+                << "(unbatched launch floor would be " << raw_launch_us << " us/tok at "
+                << launch_us << " us/launch).";
+        }
+        d.summary = sum.str();
+        d.code_optimization_hint =
+            has_graph_mode
+                ? "Maintain full steady-state CUDA Graph / single Metal encoder capture with zero mid-step host "
+                  "syncs and batch multi-step greedy decode."
+                : (is_gpu
+                       ? "Implement CUDA Graph / command-buffer capture for steady-state decode and fuse remaining "
+                         "single-op steps to reduce total kernel launches."
+                       : "Fuse adjacent elementwise/norm/projection steps and keep steady-state decode on persistent "
+                         "worker threads to minimize thread-barrier overhead.");
+        diags.push_back(std::move(d));
+    }
+
+    // ------------------------------------------------------------------------
+    // 8. HARDWARE_ROOFLINE_RIDGE_BOUND (tunable_by_schedule = false, prefill)
+    // ------------------------------------------------------------------------
+    if (peak_tf > 1e-3 && sust_bw > 1e-3) {
+        const double ridge_ai = (peak_tf * 1e3) / sust_bw; // FLOPs/Byte = (TFLOP/s * 1e3) / (GB/s)
+        const double n_layer  = static_cast<double>(std::max(1, eff_cfg.get_int("n_layer", 1)));
+        const double n_head   = static_cast<double>(std::max(1, eff_cfg.get_int("n_head", 1)));
+        const double hd       = static_cast<double>(std::max(
+            1, eff_cfg.get_int("head_dim", eff_cfg.get_int("n_embd", 64) / std::max(1, eff_cfg.get_int("n_head", 1)))));
+        const double prefill_attn_fl_per_tok = 2.0 * n_layer * n_head * hd * static_cast<double>(prefill_L);
+        const double prefill_fl_total = (wall.flops_per_tok + prefill_attn_fl_per_tok) * static_cast<double>(prefill_L);
+
+        // Estimate physical prefill bytes = weights + state + per-token FP16 activation/KV traffic
+        size_t prefill_act_b_per_tok = 0;
+        for (size_t i = 0; i < pre_ops.size(); ++i) {
+            if (slice_op >= 0 && static_cast<int>(i) >= slice_op) continue;
+            if (pre_ops[i].op == OpType::LINEAR) {
+                prefill_act_b_per_tok += static_cast<size_t>(std::max(0, pre_shapes[i].in0_dim) +
+                                                             std::max(0, pre_shapes[i].out_dim)) * 2ULL;
+            }
+        }
+        const double prefill_bytes_total =
+            static_cast<double>(wall.active_weight_bytes_per_tok + wall.state_rw_bytes_per_tok) +
+            static_cast<double>(prefill_L) * static_cast<double>(prefill_act_b_per_tok);
+        const double prefill_ai = (prefill_bytes_total > 1.0) ? (prefill_fl_total / prefill_bytes_total) : 0.0;
+        const double l_ridge    = (wall.arithmetic_intensity_decode > 1e-6)
+                                      ? (ridge_ai / wall.arithmetic_intensity_decode)
+                                      : 0.0;
+        const bool bw_bound     = (prefill_ai < ridge_ai);
+
+        BottleneckDiagnostic d;
+        d.category            = "HARDWARE_ROOFLINE_RIDGE_BOUND";
+        d.phase               = "prefill";
+        d.tunable_by_schedule = false;
+        d.affected_ops        = static_cast<int>(pre_ops.size());
+        d.estimated_loss_us   = 0.0; // Physical roofline ceiling itself (0 us below wall)
+
+        std::ostringstream sum;
+        sum << std::fixed << std::setprecision(1);
+        sum << "Hardware ridge point = " << ridge_ai << " FLOPs/Byte (" << peak_tf << " TFLOPS / "
+            << sust_bw << " GB/s); Prefill (L=" << prefill_L << ") arithmetic intensity = "
+            << prefill_ai << " FLOPs/Byte -> ";
+        if (bw_bound) {
+            const double max_cmp_pct = (ridge_ai > 1e-6) ? (100.0 * prefill_ai / ridge_ai) : 0.0;
+            sum << "BELOW ridge (MEMORY-BANDWIDTH-BOUND; compute utilization physically capped at <="
+                << max_cmp_pct << "% of peak until L >= ~" << l_ridge << " tokens).";
+        } else {
+            sum << "AT/ABOVE ridge (COMPUTE-BOUND; throughput physically capped by " << peak_tf
+                << " TFLOPS compute ceiling, ridge reached around L ~" << l_ridge << " tokens).";
+        }
+        d.summary = sum.str();
+        d.code_optimization_hint =
+            bw_bound
+                ? "Physical DRAM bandwidth ceiling at current prefill_len: increase batch/prompt length past L_ridge "
+                  "(~continuous batching / ragged prefill) or use tighter weight quantization to raise arithmetic intensity."
+                : "Physical compute ceiling reached: only higher-throughput hardware precision (FP16/BF16/INT8/FP8 "
+                  "TensorCore/NAX) or reduced FLOPs (speculative/sparse/MoE) can raise throughput further.";
+        diags.push_back(std::move(d));
+    }
+
+    // Normalize gap_share_pct across diagnosed below-wall losses and sort descending by estimated_loss_us
+    double total_loss_us = 0.0;
+    for (const auto& d : diags) {
+        if (d.estimated_loss_us > 0.0) total_loss_us += d.estimated_loss_us;
+    }
+    for (auto& d : diags) {
+        d.gap_share_pct = (total_loss_us > 1e-9 && d.estimated_loss_us > 0.0)
+                              ? (100.0 * d.estimated_loss_us / total_loss_us)
+                              : 0.0;
+    }
+    std::sort(diags.begin(), diags.end(), [](const BottleneckDiagnostic& a, const BottleneckDiagnostic& b) {
+        if (std::fabs(a.estimated_loss_us - b.estimated_loss_us) > 1e-6) {
+            return a.estimated_loss_us > b.estimated_loss_us;
+        }
+        if (a.tunable_by_schedule != b.tunable_by_schedule) {
+            return !a.tunable_by_schedule;
+        }
+        return a.category < b.category;
+    });
+
+    return diags;
+}
+
 } // namespace
 
 // ============================================================================
@@ -1979,24 +2765,29 @@ bool compile_aot_graph(const ModelIR&               raw_ir,
     primary.artifact_id     = manifest.arch_name + "-" + compile_mode_name(opts.mode) + "-" +
                               primary.compute_plan_hash().substr(0, 12);
 
+    // 5b. Roofline Gap & Unresolvable-by-Schedule Bottleneck Diagnostics (static + hardware-probed)
+    primary.bottleneck_diagnostics = analyze_roofline_bottlenecks(
+        primary.prefill_plan, primary.decode_plan, eff_cfg, weight_shapes, hw, opts, plat, wall);
+
     // Emit slave artifacts for GpuCpu (always [gpu-slave, cpu-slave]) and MultiMachine ([slave-0..K-1])
     if (opts.mode == CompileMode::GpuCpu) {
         for (const char* sid : {"gpu-slave", "cpu-slave"}) {
             AotArtifact sa;
-            sa.format_version  = kAotArtifactVersion;
-            sa.role            = ArtifactRole::Slave;
-            sa.compile_mode    = opts.mode;
-            sa.opt_mode        = opts.opt_mode;
-            sa.created_at_unix = now_ts;
-            sa.manifest        = manifest;
-            sa.options         = opts;
-            sa.schedule        = opts.overrides;
-            sa.platform        = plat;
-            sa.theoretical     = theo;
-            sa.prefill_plan    = (std::string(sid) == "cpu-slave") ? cpu_prefill_plan : primary.prefill_plan;
-            sa.decode_plan     = (std::string(sid) == "cpu-slave") ? cpu_decode_plan  : primary.decode_plan;
-            sa.shared_weights  = shared_classes;
-            sa.topology        = primary.topology;
+            sa.format_version         = kAotArtifactVersion;
+            sa.role                   = ArtifactRole::Slave;
+            sa.compile_mode           = opts.mode;
+            sa.opt_mode               = opts.opt_mode;
+            sa.created_at_unix        = now_ts;
+            sa.manifest               = manifest;
+            sa.options                = opts;
+            sa.schedule               = opts.overrides;
+            sa.platform               = plat;
+            sa.theoretical            = theo;
+            sa.prefill_plan           = (std::string(sid) == "cpu-slave") ? cpu_prefill_plan : primary.prefill_plan;
+            sa.decode_plan            = (std::string(sid) == "cpu-slave") ? cpu_decode_plan  : primary.decode_plan;
+            sa.shared_weights         = shared_classes;
+            sa.topology               = primary.topology;
+            sa.bottleneck_diagnostics = primary.bottleneck_diagnostics;
 
             // Aggregate union of all stages assigned to `sid` (supports both 2-stage prefix & 3-stage window!)
             std::vector<std::pair<int, int>> my_ivs;
@@ -2048,9 +2839,10 @@ bool compile_aot_graph(const ModelIR&               raw_ir,
             sa.theoretical     = theo;
             sa.prefill_plan    = primary.prefill_plan;
             sa.decode_plan     = primary.decode_plan;
-            sa.shared_weights  = shared_classes;
-            sa.topology        = primary.topology;
-            sa.self_slave      = stg;
+            sa.shared_weights         = shared_classes;
+            sa.topology               = primary.topology;
+            sa.bottleneck_diagnostics = primary.bottleneck_diagnostics;
+            sa.self_slave             = stg;
             sa.artifact_id     = primary.artifact_id + "-" + stg.slave_id;
             out_result.slave_artifacts.push_back(std::move(sa));
         }
