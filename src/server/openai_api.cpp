@@ -2,6 +2,7 @@
 #include "llmoo/server/chat_template.hpp"
 #include "llmoo/media/audio_dsp.hpp"
 #include "llmoo/media/image_io.hpp"
+#include "llmoo/media/outetts_pipeline.hpp"
 #include "llmoo/media/video_io.hpp"
 #include "llmoo/model/video_pipeline.hpp"
 #include "admin_dashboard_html.hpp"
@@ -2301,8 +2302,105 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         res.set_content(os.str(), "application/json");
     });
 
-    // POST /v1/audio/speech (TTS -> PCM16 WAV)
-    svr.Post("/v1/audio/speech", [resolve](const httplib::Request& req, httplib::Response& res) {
+    // Thread-safe cached OuteTTS-0.3 + WavTokenizer-75 pipeline for low-latency /v1/audio/speech
+    struct CachedNeuralTts {
+        std::mutex                   mu;
+        std::string                  llm_path;
+        std::string                  vocoder_path;
+        std::string                  backend;
+        media::OuteTtsPipeline       pipe;
+    };
+    auto tts_cache = std::make_shared<CachedNeuralTts>();
+
+    // GET /v1/audio/speaker_profile (list built-in 8 Chinese drama voice presets)
+    svr.Get("/v1/audio/speaker_profile", [](const httplib::Request&, httplib::Response& res) {
+        std::ostringstream os;
+        os << "{\"presets\":[";
+        const auto names = media::SpeakerProfile::builtin_preset_names();
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (i > 0) os << ",";
+            media::SpeakerProfile sp;
+            if (media::SpeakerProfile::get_builtin_preset(names[i], sp)) {
+                os << sp.to_json();
+            }
+        }
+        os << "]}";
+        res.set_content(os.str(), "application/json");
+    });
+
+    // POST /v1/audio/speaker_profile (extract from WAV / prompt-driven voice gacha / resolve preset)
+    svr.Post("/v1/audio/speaker_profile", [](const httplib::Request& req, httplib::Response& res) {
+        std::string action       = "gacha";
+        std::string voice_prompt;
+        std::string preset_name;
+        std::string profile_name = "custom_voice";
+        std::string wav_bytes;
+        uint64_t    seed         = 42;
+        float       temperature  = 0.7f;
+
+        if (req.is_multipart_form_data()) {
+            if (req.form.has_file("file")) {
+                wav_bytes = req.form.get_file("file").content;
+                action    = "extract";
+            }
+            if (req.form.has_field("action")) action = req.form.get_field("action");
+            if (req.form.has_field("name"))   profile_name = req.form.get_field("name");
+            if (req.form.has_field("voice_prompt")) voice_prompt = req.form.get_field("voice_prompt");
+            if (req.form.has_field("seed")) seed = static_cast<uint64_t>(std::strtoull(req.form.get_field("seed").c_str(), nullptr, 10));
+            if (req.form.has_field("temperature")) temperature = std::strtof(req.form.get_field("temperature").c_str(), nullptr);
+        } else {
+            JsonValue body;
+            try {
+                body = JsonValue::parse(req.body);
+            } catch (const std::exception& ex) {
+                res.status = 400;
+                res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+                return;
+            }
+            if (!body.is_object()) {
+                res.status = 400;
+                res.set_content(make_error_json("JSON body must be an object"), "application/json");
+                return;
+            }
+            if (body["action"].is_string()) action = body["action"].as_string();
+            if (body["name"].is_string()) profile_name = body["name"].as_string();
+            if (body["preset"].is_string()) { preset_name = body["preset"].as_string(); if (!body.contains("action")) action = "preset"; }
+            if (body["voice_prompt"].is_string()) voice_prompt = body["voice_prompt"].as_string();
+            else if (body["prompt"].is_string())  voice_prompt = body["prompt"].as_string();
+            if (body["wav_b64"].is_string()) {
+                (void)media::base64_decode(body["wav_b64"].as_string(), wav_bytes);
+                if (!body.contains("action")) action = "extract";
+            } else if (body["ref_wav_path"].is_string()) {
+                std::ifstream ifs(body["ref_wav_path"].as_string(), std::ios::binary);
+                if (ifs) wav_bytes.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                if (!body.contains("action")) action = "extract";
+            }
+            seed        = static_cast<uint64_t>(std::max<int64_t>(0, body["seed"].as_int(42)));
+            temperature = static_cast<float>(body["temperature"].as_double(body["temp"].as_double(0.7)));
+        }
+
+        media::SpeakerProfile sp;
+        std::string err;
+        if (action == "extract") {
+            if (wav_bytes.empty() || !media::OuteTtsPipeline::extract_speaker_profile_from_wav(wav_bytes, sp, profile_name, &err)) {
+                res.status = 400;
+                res.set_content(make_error_json(err.empty() ? "Valid WAV audio required for speaker extraction" : err), "application/json");
+                return;
+            }
+        } else if (action == "preset") {
+            if (!media::SpeakerProfile::get_builtin_preset(preset_name.empty() ? profile_name : preset_name, sp)) {
+                res.status = 404;
+                res.set_content(make_error_json("Unknown speaker preset"), "application/json");
+                return;
+            }
+        } else {
+            sp = media::OuteTtsPipeline::sample_speaker_profile_from_prompt(voice_prompt, seed, temperature);
+        }
+        res.set_content(sp.to_json(), "application/json");
+    });
+
+    // POST /v1/audio/speech (Neural OuteTTS-0.3 + WavTokenizer-75 TTS -> 24 kHz PCM16 WAV, with legacy fallback)
+    svr.Post("/v1/audio/speech", [resolve, tts_cache](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -2311,17 +2409,119 @@ void register_openai_routes_impl(httplib::Server&                      svr,
             res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
             return;
         }
-        if (!body.is_object() || !body["input"].is_string() || body["input"].as_string().empty()) {
+        const std::string text = body.is_object()
+                                     ? (body["input"].is_string() ? body["input"].as_string()
+                                        : (body["text"].is_string() ? body["text"].as_string() : ""))
+                                     : "";
+        if (text.empty()) {
             res.status = 400;
             res.set_content(make_error_json("Field 'input' must be a non-empty string"), "application/json");
             return;
         }
 
-        const std::string text  = body["input"].as_string();
-        const std::string voice = body["voice"].is_string() ? body["voice"].as_string() : "alloy";
-        const float       speed = static_cast<float>(body["speed"].as_double(1.0));
-        const std::string req_model = body["model"].is_string() ? body["model"].as_string() : "";
+        const std::string voice       = body["voice"].is_string() ? body["voice"].as_string() : "linxuan";
+        const float       speed       = static_cast<float>(body["speed"].as_double(1.0));
+        const float       temperature = static_cast<float>(body["temperature"].as_double(body["temp"].as_double(0.35)));
+        const int         top_k       = std::max(1, static_cast<int>(body["top_k"].as_int(40)));
+        const float       top_p       = static_cast<float>(body["top_p"].as_double(0.90));
+        const float       rep_pen     = static_cast<float>(body["repetition_penalty"].as_double(1.10));
+        const uint64_t    seed        = static_cast<uint64_t>(std::max<int64_t>(0, body["seed"].as_int(42)));
+        const std::string req_model   = body["model"].is_string() ? body["model"].as_string() : "";
+        const std::string backend_req = body["backend"].is_string() ? body["backend"].as_string() : "";
 
+        // Check whether neural OuteTTS LLM + WavTokenizer GGUF paths were provided (request or env)
+        std::string tts_llm_path = body["tts_model"].is_string() ? body["tts_model"].as_string() : "";
+        if (tts_llm_path.empty() && !req_model.empty() && std::filesystem::exists(req_model)) {
+            tts_llm_path = req_model;
+        }
+        if (tts_llm_path.empty()) {
+            if (const char* env_m = std::getenv("LLMOO_TTS_MODEL")) tts_llm_path = env_m;
+        }
+        std::string voc_path = body["vocoder"].is_string() ? body["vocoder"].as_string() : "";
+        if (voc_path.empty()) {
+            if (const char* env_v = std::getenv("LLMOO_TTS_VOCODER")) voc_path = env_v;
+        }
+
+        if (!tts_llm_path.empty() && !voc_path.empty() &&
+            std::filesystem::exists(tts_llm_path) && std::filesystem::exists(voc_path)) {
+            // Resolve SpeakerProfile from speaker_profile_path / ref_wav_b64 / voice_prompt / voice preset
+            media::SpeakerProfile prof;
+            std::string sp_err;
+            if (body["speaker_profile_path"].is_string() && !body["speaker_profile_path"].as_string().empty()) {
+                if (!media::SpeakerProfile::load_file(body["speaker_profile_path"].as_string(), prof, &sp_err)) {
+                    res.status = 400;
+                    res.set_content(make_error_json(sp_err), "application/json");
+                    return;
+                }
+            } else if (body["speaker_profile_json"].is_string() && !body["speaker_profile_json"].as_string().empty()) {
+                if (!media::SpeakerProfile::from_json(body["speaker_profile_json"].as_string(), prof, &sp_err)) {
+                    res.status = 400;
+                    res.set_content(make_error_json(sp_err), "application/json");
+                    return;
+                }
+            } else if (body["ref_wav_b64"].is_string() && !body["ref_wav_b64"].as_string().empty()) {
+                std::string wav_in;
+                if (!media::base64_decode(body["ref_wav_b64"].as_string(), wav_in) ||
+                    !media::OuteTtsPipeline::extract_speaker_profile_from_wav(wav_in, prof, voice, &sp_err)) {
+                    res.status = 400;
+                    res.set_content(make_error_json(sp_err.empty() ? "Invalid ref_wav_b64" : sp_err), "application/json");
+                    return;
+                }
+            } else if (body["voice_prompt"].is_string() && !body["voice_prompt"].as_string().empty()) {
+                prof = media::OuteTtsPipeline::sample_speaker_profile_from_prompt(body["voice_prompt"].as_string(), seed, temperature);
+            } else {
+                if (!media::SpeakerProfile::get_builtin_preset(voice, prof)) {
+                    prof = media::OuteTtsPipeline::sample_speaker_profile_from_prompt(voice, seed, temperature);
+                }
+            }
+
+            std::lock_guard<std::mutex> lk(tts_cache->mu);
+            std::string err;
+            if (!tts_cache->pipe.is_llm_loaded() || tts_cache->llm_path != tts_llm_path || tts_cache->backend != backend_req) {
+                if (!tts_cache->pipe.init_llm(tts_llm_path, 4096, backend_req, &err)) {
+                    res.status = 500;
+                    res.set_content(make_error_json("OuteTTS LLM load failed: " + err, "server_error"), "application/json");
+                    return;
+                }
+                tts_cache->llm_path = tts_llm_path;
+                tts_cache->backend  = backend_req;
+            }
+            if (!tts_cache->pipe.is_vocoder_loaded() || tts_cache->vocoder_path != voc_path) {
+                if (!tts_cache->pipe.init_vocoder(voc_path, &err)) {
+                    res.status = 500;
+                    res.set_content(make_error_json("WavTokenizer vocoder load failed: " + err, "server_error"), "application/json");
+                    return;
+                }
+                tts_cache->vocoder_path = voc_path;
+            }
+
+            media::TtsSynthesisRequest treq;
+            treq.text               = text;
+            treq.speaker            = prof;
+            treq.use_speaker_profile = !body["no_speaker"].as_bool(false);
+            treq.temperature        = temperature;
+            treq.top_k              = top_k;
+            treq.top_p              = top_p;
+            treq.repetition_penalty = rep_pen;
+            treq.seed               = seed;
+            treq.speed              = speed;
+
+            media::TtsSynthesisResult tres;
+            if (!tts_cache->pipe.synthesize(treq, tres, &err)) {
+                res.status = 500;
+                res.set_content(make_error_json("Neural TTS synthesis failed: " + err, "server_error"), "application/json");
+                return;
+            }
+            res.set_header("Content-Disposition", "attachment; filename=\"speech.wav\"");
+            res.set_header("X-LLMOO-TTS-Backend", tres.stats.backend_name);
+            res.set_header("X-LLMOO-TTS-Profile", prof.profile_id);
+            res.set_header("X-LLMOO-TTS-Duration", std::to_string(tres.stats.audio_duration_sec));
+            res.set_header("X-LLMOO-TTS-RTF", std::to_string(tres.stats.rtf));
+            res.set_content(tres.wav_bytes, "audio/wav");
+            return;
+        }
+
+        // Legacy lightweight fallback when OuteTTS/WavTokenizer GGUFs are not configured
         std::vector<float> mel_frames;
         int n_frames = 0;
         if (auto target = resolve(req_model)) {
@@ -2552,42 +2752,65 @@ void register_openai_routes_impl(httplib::Server&                      svr,
 
         VideoPipeline pipeline(vspec);
         std::string err;
-        ModelConfig vcfg;
-        if (has_loaded_video_cfg &&
-            ((use_ltx && VideoArchSpec::is_ltx_arch_name(loaded_video_cfg.arch)) ||
-             (!use_ltx && !VideoArchSpec::is_ltx_arch_name(loaded_video_cfg.arch)))) {
-            vcfg = loaded_video_cfg;
+        const std::string dit_path = body["dit_path"].is_string()
+                                         ? body["dit_path"].as_string()
+                                         : (body["model_path"].is_string() ? body["model_path"].as_string() : "");
+        const std::string t5_path  = body["t5_path"].is_string() ? body["t5_path"].as_string() : "";
+        const std::string vae_path = body["vae_path"].is_string() ? body["vae_path"].as_string() : "";
+        const std::string pref_be  = body["backend"].is_string() ? body["backend"].as_string() : "";
+
+        if (!dit_path.empty() && std::filesystem::exists(dit_path)) {
+            if (!pipeline.init_dit(dit_path, pref_be, &err)) {
+                res.status = 500;
+                res.set_content(make_error_json("Real Video DiT init failed: " + err, "server_error"), "application/json");
+                return;
+            }
+            if (!t5_path.empty() && std::filesystem::exists(t5_path)) {
+                (void)pipeline.init_t5(t5_path, &err);
+            }
+            if (!vae_path.empty() && std::filesystem::exists(vae_path)) {
+                (void)pipeline.init_vae(vae_path, &err);
+            }
         } else {
-            vcfg.arch = vspec.oom_arch;
-            vcfg.set("n_embd", 64);
-            vcfg.set("n_layer", 2);
-            vcfg.set("n_head", 4);
-            vcfg.set("head_dim", 16);
-            vcfg.set("n_ff", 128);
-            vcfg.set("patch_in_dim", use_ltx ? 128 : 64);
-            vcfg.set("patch_out_dim", use_ltx ? 128 : 64);
-            vcfg.set("time_dim", 64);
-            vcfg.set("text_dim", 64);
-            vcfg.set("rope_base", 10000.0);
-        }
-        if (!pipeline.init_dit_synthetic(vcfg, seed, "", &err)) {
-            res.status = 500;
-            res.set_content(make_error_json("Video pipeline init failed: " + err, "server_error"), "application/json");
-            return;
+            ModelConfig vcfg;
+            if (has_loaded_video_cfg &&
+                ((use_ltx && VideoArchSpec::is_ltx_arch_name(loaded_video_cfg.arch)) ||
+                 (!use_ltx && !VideoArchSpec::is_ltx_arch_name(loaded_video_cfg.arch)))) {
+                vcfg = loaded_video_cfg;
+            } else {
+                vcfg.arch = vspec.oom_arch;
+                vcfg.set("n_embd", 64);
+                vcfg.set("n_layer", 2);
+                vcfg.set("n_head", 4);
+                vcfg.set("head_dim", 16);
+                vcfg.set("n_ff", 128);
+                vcfg.set("patch_in_dim", use_ltx ? 128 : 64);
+                vcfg.set("patch_out_dim", use_ltx ? 128 : 64);
+                vcfg.set("time_dim", 64);
+                vcfg.set("text_dim", 64);
+                vcfg.set("rope_base", 10000.0);
+            }
+            if (!pipeline.init_dit_synthetic(vcfg, seed, pref_be, &err)) {
+                res.status = 500;
+                res.set_content(make_error_json("Video pipeline init failed: " + err, "server_error"), "application/json");
+                return;
+            }
         }
 
         VideoGenerationRequest vreq;
-        vreq.prompt             = prompt;
-        vreq.negative_prompt    = neg_prompt;
-        vreq.frames             = frames;
-        vreq.width              = width;
-        vreq.height             = height;
-        vreq.steps              = steps;
-        vreq.fps                = fps;
-        vreq.cfg_scale          = cfg_scale;
-        vreq.flow_shift         = flow_shift;
-        vreq.teacache_threshold = teacache;
-        vreq.distilled          = distilled;
+        vreq.prompt                    = prompt;
+        vreq.negative_prompt           = neg_prompt;
+        vreq.frames                    = frames;
+        vreq.width                     = width;
+        vreq.height                    = height;
+        vreq.steps                     = steps;
+        vreq.fps                       = fps;
+        vreq.cfg_scale                 = cfg_scale;
+        vreq.flow_shift                = flow_shift;
+        vreq.teacache_threshold        = teacache;
+        vreq.distilled                 = distilled;
+        vreq.boundary_lock_strength    = static_cast<float>(body["boundary_strength"].as_double(0.92));
+        vreq.boundary_feather_strength = static_cast<float>(body["boundary_feather"].as_double(0.25));
         if (req_sched == "euler" || req_sched == "Euler") {
             vreq.scheduler = FlowSchedulerKind::Euler;
         } else if (distilled || (use_ltx && steps == 8 && req_sched.empty())) {
@@ -2596,13 +2819,40 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         } else {
             vreq.scheduler = FlowSchedulerKind::UniPC;
         }
-        vreq.seed               = seed;
+        vreq.seed = seed;
+
+        // Optional boundary-latent continuity conditioning via file path or raw float32 base64
+        auto decode_lat_b64 = [](const std::string& b64, std::vector<float>& dst) -> bool {
+            std::string raw;
+            if (!media::base64_decode(b64, raw) || raw.size() < 4 || (raw.size() % sizeof(float)) != 0) return false;
+            dst.resize(raw.size() / sizeof(float));
+            std::memcpy(dst.data(), raw.data(), raw.size());
+            return true;
+        };
+        if (body["init_first_latent_path"].is_string() && !body["init_first_latent_path"].as_string().empty()) {
+            (void)VideoPipeline::load_latent_slice_file(body["init_first_latent_path"].as_string(), vreq.init_first_latent);
+        } else if (body["init_first_latent_b64"].is_string() && !body["init_first_latent_b64"].as_string().empty()) {
+            (void)decode_lat_b64(body["init_first_latent_b64"].as_string(), vreq.init_first_latent);
+        }
+        if (body["init_last_latent_path"].is_string() && !body["init_last_latent_path"].as_string().empty()) {
+            (void)VideoPipeline::load_latent_slice_file(body["init_last_latent_path"].as_string(), vreq.init_last_latent);
+        } else if (body["init_last_latent_b64"].is_string() && !body["init_last_latent_b64"].as_string().empty()) {
+            (void)decode_lat_b64(body["init_last_latent_b64"].as_string(), vreq.init_last_latent);
+        }
 
         VideoGenerationResult vres;
         if (!pipeline.generate(vreq, vres, &err)) {
             res.status = 500;
             res.set_content(make_error_json("Video generation failed: " + err, "server_error"), "application/json");
             return;
+        }
+        if (body["save_head_latent"].is_string() && !body["save_head_latent"].as_string().empty()) {
+            (void)VideoPipeline::save_latent_slice_file(body["save_head_latent"].as_string(), vres.first_latent_slice,
+                                                        vres.latent_h, vres.latent_w, vres.latent_c);
+        }
+        if (body["save_tail_latent"].is_string() && !body["save_tail_latent"].as_string().empty()) {
+            (void)VideoPipeline::save_latent_slice_file(body["save_tail_latent"].as_string(), vres.last_latent_slice,
+                                                        vres.latent_h, vres.latent_w, vres.latent_c);
         }
 
         // Encode to requested format (default: avi for multi-frame zero-dep portability, png for frames==1)
@@ -2637,6 +2887,7 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         }
 
         const std::string fmt_name = std::string(media::video_format_ext(vfmt)).substr(1);
+        const bool return_latents = body["return_latents"].as_bool(false);
         std::ostringstream os;
         os << "{\"created\":" << unix_timestamp_now()
            << ",\"data\":[{\"b64_json\":" << json_quote(media::base64_encode(payload_bytes))
@@ -2646,10 +2897,21 @@ void register_openai_routes_impl(httplib::Server&                      svr,
            << ",\"height\":" << vres.height
            << ",\"frames\":" << vres.num_frames
            << ",\"fps\":" << vres.fps
-           << ",\"revised_prompt\":" << json_quote(prompt)
-           << "}],\"metrics\":{"
+           << ",\"revised_prompt\":" << json_quote(prompt);
+        if (return_latents && !vres.first_latent_slice.empty() && !vres.last_latent_slice.empty()) {
+            const std::string first_raw(reinterpret_cast<const char*>(vres.first_latent_slice.data()),
+                                        vres.first_latent_slice.size() * sizeof(float));
+            const std::string last_raw(reinterpret_cast<const char*>(vres.last_latent_slice.data()),
+                                       vres.last_latent_slice.size() * sizeof(float));
+            os << ",\"first_latent_b64\":" << json_quote(media::base64_encode(first_raw))
+               << ",\"last_latent_b64\":" << json_quote(media::base64_encode(last_raw))
+               << ",\"latent_shape\":[" << vres.latent_h << "," << vres.latent_w << "," << vres.latent_c << "]";
+        }
+        os << "}],\"metrics\":{"
            << "\"arch\":" << json_quote(vres.stats.arch_name)
            << ",\"distilled\":" << (vres.stats.used_distilled_sched ? "true" : "false")
+           << ",\"used_first_latent_lock\":" << (vres.stats.used_first_latent_lock ? "true" : "false")
+           << ",\"used_last_latent_lock\":" << (vres.stats.used_last_latent_lock ? "true" : "false")
            << ",\"teacache_skipped_steps\":" << vres.stats.teacache_skipped_steps
            << ",\"total_steps\":" << vres.stats.total_steps
            << ",\"executed_steps\":" << vres.stats.executed_steps

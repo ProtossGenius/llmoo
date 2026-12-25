@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <string_view>
@@ -2071,10 +2073,55 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     const auto t_t5_1 = std::chrono::steady_clock::now();
 
     // 2. Initialize deterministic Gaussian noise latents [T_lat, H_lat, W_lat, C_lat]
+    const size_t slice_elems = static_cast<size_t>(h_lat) * static_cast<size_t>(w_lat) * static_cast<size_t>(c_lat);
+    const float lock_strength    = std::clamp(req.boundary_lock_strength, 0.0f, 1.0f);
+    const float feather_strength = std::clamp(req.boundary_feather_strength, 0.0f, 1.0f);
+    const bool  use_first        = !req.init_first_latent.empty() && lock_strength > 0.0f;
+    const bool  use_last         = !req.init_last_latent.empty() && lock_strength > 0.0f && t_lat >= 2;
+    const bool  use_last_as_only = !req.init_last_latent.empty() && !use_first && lock_strength > 0.0f && t_lat == 1;
+
+    if (!req.init_first_latent.empty() && req.init_first_latent.size() != slice_elems) {
+        if (out_err) {
+            *out_err = "init_first_latent size mismatch: expected " + std::to_string(slice_elems) +
+                       " (" + std::to_string(h_lat) + "x" + std::to_string(w_lat) + "x" +
+                       std::to_string(c_lat) + "), got " + std::to_string(req.init_first_latent.size());
+        }
+        return false;
+    }
+    if (!req.init_last_latent.empty() && req.init_last_latent.size() != slice_elems) {
+        if (out_err) {
+            *out_err = "init_last_latent size mismatch: expected " + std::to_string(slice_elems) +
+                       " (" + std::to_string(h_lat) + "x" + std::to_string(w_lat) + "x" +
+                       std::to_string(c_lat) + "), got " + std::to_string(req.init_last_latent.size());
+        }
+        return false;
+    }
+
     std::mt19937_64 rng(req.seed);
     std::normal_distribution<float> ndist(0.0f, 1.0f);
-    std::vector<float> latents(static_cast<size_t>(t_lat) * h_lat * w_lat * c_lat);
+    std::vector<float> latents(static_cast<size_t>(t_lat) * slice_elems);
     for (float& v : latents) v = ndist(rng);
+
+    // Preserve fixed Gaussian noise realizations for exact Rectified-Flow conditional marginals:
+    //   x_t(sigma) = (1 - sigma) * z_0 + sigma * eps
+    std::vector<float> eps_first, eps_first_adj, eps_last, eps_last_adj;
+    if (use_first || use_last_as_only) {
+        eps_first.assign(latents.begin(), latents.begin() + static_cast<std::ptrdiff_t>(slice_elems));
+        if (use_first && t_lat >= 2) {
+            eps_first_adj.assign(latents.begin() + static_cast<std::ptrdiff_t>(slice_elems),
+                                 latents.begin() + static_cast<std::ptrdiff_t>(2u * slice_elems));
+        }
+    }
+    if (use_last) {
+        const size_t last_off = static_cast<size_t>(t_lat - 1) * slice_elems;
+        eps_last.assign(latents.begin() + static_cast<std::ptrdiff_t>(last_off),
+                        latents.begin() + static_cast<std::ptrdiff_t>(last_off + slice_elems));
+        if (t_lat >= 3) {
+            const size_t prev_off = static_cast<size_t>(t_lat - 2) * slice_elems;
+            eps_last_adj.assign(latents.begin() + static_cast<std::ptrdiff_t>(prev_off),
+                                latents.begin() + static_cast<std::ptrdiff_t>(prev_off + slice_elems));
+        }
+    }
 
     // 3. Configure Shifted Flow-Matching / LTX-Distilled Scheduler & TeaCache Controller
     const bool use_distilled = (req.scheduler == FlowSchedulerKind::LtxDistilled) ||
@@ -2088,6 +2135,66 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     }
     FlowMatchingScheduler scheduler;
     scheduler.configure(steps, eff_shift, eff_sched);
+
+    auto apply_boundary_marginal = [&](float sigma_val, bool is_final_step) {
+        const float sig = std::clamp(sigma_val, 0.0f, 1.0f);
+        const float one_m_sig = 1.0f - sig;
+        if (is_final_step) {
+            // Pin exact clean boundary latent z_0 at sigma = 0 before 3D Causal VAE decode
+            if (use_first) {
+                std::memcpy(latents.data(), req.init_first_latent.data(), slice_elems * sizeof(float));
+            } else if (use_last_as_only) {
+                std::memcpy(latents.data(), req.init_last_latent.data(), slice_elems * sizeof(float));
+            }
+            if (use_last) {
+                std::memcpy(latents.data() + static_cast<size_t>(t_lat - 1) * slice_elems,
+                            req.init_last_latent.data(), slice_elems * sizeof(float));
+            }
+            return;
+        }
+        const float w_f = feather_strength * sig;
+        if (use_first) {
+            float* dst0 = latents.data();
+            for (size_t i = 0; i < slice_elems; ++i) {
+                const float target = one_m_sig * req.init_first_latent[i] + sig * eps_first[i];
+                dst0[i] = (1.0f - lock_strength) * dst0[i] + lock_strength * target;
+            }
+            // Smooth temporal feather onto t = 1 (avoid overwriting t = T_lat - 1 when t_lat == 2 && use_last)
+            if (t_lat >= 2 && w_f > 1e-6f && !(use_last && t_lat == 2)) {
+                float* dst1 = latents.data() + slice_elems;
+                for (size_t i = 0; i < slice_elems; ++i) {
+                    const float target = one_m_sig * req.init_first_latent[i] + sig * eps_first_adj[i];
+                    dst1[i] = (1.0f - w_f) * dst1[i] + w_f * target;
+                }
+            }
+        } else if (use_last_as_only) {
+            float* dst0 = latents.data();
+            for (size_t i = 0; i < slice_elems; ++i) {
+                const float target = one_m_sig * req.init_last_latent[i] + sig * eps_first[i];
+                dst0[i] = (1.0f - lock_strength) * dst0[i] + lock_strength * target;
+            }
+        }
+        if (use_last) {
+            float* dst_last = latents.data() + static_cast<size_t>(t_lat - 1) * slice_elems;
+            for (size_t i = 0; i < slice_elems; ++i) {
+                const float target = one_m_sig * req.init_last_latent[i] + sig * eps_last[i];
+                dst_last[i] = (1.0f - lock_strength) * dst_last[i] + lock_strength * target;
+            }
+            // Smooth temporal feather onto t = T_lat - 2 (distinct from t = 0 since t_lat >= 3)
+            if (t_lat >= 3 && w_f > 1e-6f) {
+                float* dst_prev = latents.data() + static_cast<size_t>(t_lat - 2) * slice_elems;
+                for (size_t i = 0; i < slice_elems; ++i) {
+                    const float target = one_m_sig * req.init_last_latent[i] + sig * eps_last_adj[i];
+                    dst_prev[i] = (1.0f - w_f) * dst_prev[i] + w_f * target;
+                }
+            }
+        }
+    };
+
+    // Condition initial latent at sigma_0 before step 0
+    if (use_first || use_last || use_last_as_only) {
+        apply_boundary_marginal(scheduler.sigma_at(0), /*is_final_step=*/false);
+    }
 
     TeaCacheController teacache;
     const bool is_14b = (dit_cfg_.get_int("n_embd", 1536) >= 4096);
@@ -2234,6 +2341,9 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
         std::vector<float> v_lat = unpatchify_3d(v_pred_patches, t_lat, h_lat, w_lat, c_lat,
                                                  spec_.patch_t, spec_.patch_h, spec_.patch_w);
         scheduler.step(s, v_lat, latents);
+        if (use_first || use_last || use_last_as_only) {
+            apply_boundary_marginal(scheduler.sigma_at(s + 1), /*is_final_step=*/(s == steps - 1));
+        }
 
         const auto ts1 = std::chrono::steady_clock::now();
         if (req.on_progress) {
@@ -2241,6 +2351,15 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
         }
     }
     const auto t_dit_1 = std::chrono::steady_clock::now();
+
+    // Export boundary latent slices (t=0 head & t=T_lat-1 tail) for downstream shot chaining
+    out_result.latent_t = t_lat;
+    out_result.latent_h = h_lat;
+    out_result.latent_w = w_lat;
+    out_result.latent_c = c_lat;
+    out_result.first_latent_slice.assign(latents.begin(), latents.begin() + static_cast<std::ptrdiff_t>(slice_elems));
+    out_result.last_latent_slice.assign(latents.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(t_lat - 1) * slice_elems),
+                                        latents.end());
 
     // 5. 3D Causal Video VAE Decoding (Wan2.1 4x8x8 or LTX-Video 8x32x32 Depth-to-Space with temporal chunking)
     const auto t_vae_0 = std::chrono::steady_clock::now();
@@ -2281,7 +2400,353 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     st.used_distilled_sched   = use_distilled;
     st.used_synthetic_t5      = synth_t5;
     st.used_synthetic_vae     = synth_vae;
+    st.used_first_latent_lock = use_first;
+    st.used_last_latent_lock  = use_last || use_last_as_only;
     return true;
+}
+
+// ============================================================================
+// Boundary-Latent Continuity Helpers (RGB -> Latent Approx, PNG/PPM Load, .lat I/O)
+// ============================================================================
+
+std::vector<float> VideoPipeline::encode_rgb_frame_to_latent_approx(const std::vector<uint8_t>& rgb,
+                                                                    int src_w, int src_h,
+                                                                    int h_lat, int w_lat, int c_lat) {
+    const int hl = std::max(1, h_lat);
+    const int wl = std::max(1, w_lat);
+    const int cl = std::max(1, c_lat);
+    std::vector<float> out(static_cast<size_t>(hl) * static_cast<size_t>(wl) * static_cast<size_t>(cl), 0.0f);
+    if (src_w <= 0 || src_h <= 0 || rgb.size() < static_cast<size_t>(src_w) * static_cast<size_t>(src_h) * 3u) {
+        return out;
+    }
+
+    auto sample_rgb = [&](int y, int x, int ch) -> float {
+        const int cy = std::clamp(y, 0, src_h - 1);
+        const int cx = std::clamp(x, 0, src_w - 1);
+        const float u = static_cast<float>(rgb[(static_cast<size_t>(cy) * static_cast<size_t>(src_w) + static_cast<size_t>(cx)) * 3u + static_cast<size_t>(ch)]) / 255.0f;
+        return u * 2.0f - 1.0f; // [-1, 1]
+    };
+
+    const float scale_y = static_cast<float>(src_h) / static_cast<float>(hl);
+    const float scale_x = static_cast<float>(src_w) / static_cast<float>(wl);
+
+    for (int lh = 0; lh < hl; ++lh) {
+        const int y0 = std::clamp(static_cast<int>(std::floor(lh * scale_y)), 0, src_h - 1);
+        const int y1 = std::clamp(static_cast<int>(std::ceil((lh + 1) * scale_y)), y0 + 1, src_h);
+        const int ym = (y0 + y1) / 2;
+        for (int lw = 0; lw < wl; ++lw) {
+            const int x0 = std::clamp(static_cast<int>(std::floor(lw * scale_x)), 0, src_w - 1);
+            const int x1 = std::clamp(static_cast<int>(std::ceil((lw + 1) * scale_x)), x0 + 1, src_w);
+            const int xm = (x0 + x1) / 2;
+
+            // Compute patch mean RGB, 2x2 sub-quadrant RGB means, luminance/chroma, and spatial gradients
+            float q_rgb[4][3] = {};
+            int   q_cnt[4]    = {};
+            for (int y = y0; y < y1; ++y) {
+                const int qy = (y >= ym && y1 - y0 > 1) ? 1 : 0;
+                for (int x = x0; x < x1; ++x) {
+                    const int qx = (x >= xm && x1 - x0 > 1) ? 1 : 0;
+                    const int q  = qy * 2 + qx;
+                    for (int ch = 0; ch < 3; ++ch) q_rgb[q][ch] += sample_rgb(y, x, ch);
+                    ++q_cnt[q];
+                }
+            }
+            float mean_rgb[3] = {};
+            int total_cnt = 0;
+            for (int q = 0; q < 4; ++q) {
+                total_cnt += q_cnt[q];
+                for (int ch = 0; ch < 3; ++ch) {
+                    mean_rgb[ch] += q_rgb[q][ch];
+                    q_rgb[q][ch] = (q_cnt[q] > 0) ? (q_rgb[q][ch] / static_cast<float>(q_cnt[q])) : 0.0f;
+                }
+            }
+            if (total_cnt > 0) {
+                for (int ch = 0; ch < 3; ++ch) mean_rgb[ch] /= static_cast<float>(total_cnt);
+            }
+            const float r = mean_rgb[0], g = mean_rgb[1], b = mean_rgb[2];
+            const float luma = 0.299f * r + 0.587f * g + 0.114f * b;
+            const float cb   = -0.168736f * r - 0.331264f * g + 0.5f * b;
+            const float cr   = 0.5f * r - 0.418688f * g - 0.081312f * b;
+
+            // 18-dim structured spatial descriptor (mean RGB, YCbCr, 2x2 quadrant RGBs)
+            float feat[18];
+            feat[0] = r;    feat[1] = g;    feat[2] = b;
+            feat[3] = luma; feat[4] = cb;   feat[5] = cr;
+            for (int q = 0; q < 4; ++q) {
+                feat[6 + q * 3 + 0] = q_rgb[q][0] - r;
+                feat[6 + q * 3 + 1] = q_rgb[q][1] - g;
+                feat[6 + q * 3 + 2] = q_rgb[q][2] - b;
+            }
+
+            float* dst = out.data() + (static_cast<size_t>(lh) * static_cast<size_t>(wl) + static_cast<size_t>(lw)) * static_cast<size_t>(cl);
+            for (int c = 0; c < cl; ++c) {
+                if (c < 3) {
+                    dst[c] = mean_rgb[c];
+                } else if (c < 18) {
+                    dst[c] = feat[c];
+                } else {
+                    // Deterministic orthogonal trigonometric projection into higher latent channels (e.g. 128ch LTX)
+                    float acc = 0.0f;
+                    const float angle_base = 0.3713f * static_cast<float>(c + 1);
+                    for (int k = 0; k < 18; ++k) {
+                        const float w = std::sin(angle_base * static_cast<float>(k + 1) + 0.193f * static_cast<float>(c));
+                        acc += feat[k] * w;
+                    }
+                    dst[c] = acc * (1.0f / std::sqrt(9.0f));
+                }
+            }
+        }
+    }
+    return out;
+}
+
+bool VideoPipeline::load_rgb_image_file(const std::string&    path,
+                                        std::vector<uint8_t>& out_rgb,
+                                        int&                  out_w,
+                                        int&                  out_h,
+                                        std::string*          out_err) {
+    out_rgb.clear();
+    out_w = 0;
+    out_h = 0;
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        if (out_err) *out_err = "Cannot open image file: " + path;
+        return false;
+    }
+    std::string bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    if (bytes.size() < 12) {
+        if (out_err) *out_err = "Image file too small: " + path;
+        return false;
+    }
+    const auto* p = reinterpret_cast<const uint8_t*>(bytes.data());
+
+    // 1. Binary PPM (P6)
+    if (bytes[0] == 'P' && bytes[1] == '6') {
+        size_t pos = 2;
+        auto next_tok = [&]() -> std::string {
+            while (pos < bytes.size()) {
+                if (bytes[pos] == '#') {
+                    while (pos < bytes.size() && bytes[pos] != '\n') ++pos;
+                } else if (bytes[pos] == ' ' || bytes[pos] == '\t' || bytes[pos] == '\r' || bytes[pos] == '\n') {
+                    ++pos;
+                } else {
+                    break;
+                }
+            }
+            size_t s = pos;
+            while (pos < bytes.size() && bytes[pos] > ' ') ++pos;
+            return bytes.substr(s, pos - s);
+        };
+        const int w = std::atoi(next_tok().c_str());
+        const int h = std::atoi(next_tok().c_str());
+        const int mv = std::atoi(next_tok().c_str());
+        if (pos < bytes.size()) ++pos; // single whitespace after maxval
+        const size_t need = static_cast<size_t>(std::max(0, w)) * static_cast<size_t>(std::max(0, h)) * 3u;
+        if (w > 0 && h > 0 && mv == 255 && pos + need <= bytes.size()) {
+            out_w = w;
+            out_h = h;
+            out_rgb.assign(p + pos, p + pos + need);
+            return true;
+        }
+    }
+
+    // 2. PNG: parse IHDR dimensions and decode zero-dep stored-block PNGs directly
+    static constexpr uint8_t kPngSig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    auto rd_be32 = [](const uint8_t* q) -> uint32_t {
+        return (static_cast<uint32_t>(q[0]) << 24) | (static_cast<uint32_t>(q[1]) << 16) |
+               (static_cast<uint32_t>(q[2]) << 8)  | static_cast<uint32_t>(q[3]);
+    };
+    if (bytes.size() >= 33 && std::memcmp(p, kPngSig, 8) == 0 && std::memcmp(p + 12, "IHDR", 4) == 0) {
+        const int w     = static_cast<int>(rd_be32(p + 16));
+        const int h     = static_cast<int>(rd_be32(p + 20));
+        const int bpp   = p[24];
+        const int ctype = p[25];
+        if (w > 0 && h > 0 && bpp == 8 && (ctype == 2 || ctype == 6)) {
+            const int ch = (ctype == 6) ? 4 : 3;
+            std::string zdata;
+            size_t off = 8;
+            while (off + 12 <= bytes.size()) {
+                const uint32_t clen = rd_be32(p + off);
+                if (off + 12 + clen > bytes.size()) break;
+                if (std::memcmp(p + off + 4, "IDAT", 4) == 0) {
+                    zdata.append(bytes.data() + off + 8, clen);
+                } else if (std::memcmp(p + off + 4, "IEND", 4) == 0) {
+                    break;
+                }
+                off += 12 + clen;
+            }
+            // Attempt zero-dep zlib stored-block unpack (used by llmoo::media::encode_rgb_png)
+            if (zdata.size() >= 7) {
+                const auto* zp = reinterpret_cast<const uint8_t*>(zdata.data());
+                size_t zpos = 2; // skip CMF, FLG
+                std::vector<uint8_t> raw;
+                raw.reserve(static_cast<size_t>(h) * (1u + static_cast<size_t>(w) * static_cast<size_t>(ch)));
+                bool stored_ok = true;
+                while (zpos < zdata.size() - 4) {
+                    const uint8_t hdr = zp[zpos++];
+                    const uint8_t btype = (hdr >> 1) & 0x03u;
+                    if (btype != 0u || zpos + 4 > zdata.size()) {
+                        stored_ok = false;
+                        break;
+                    }
+                    const uint16_t len  = static_cast<uint16_t>(zp[zpos] | (static_cast<uint16_t>(zp[zpos + 1]) << 8));
+                    const uint16_t nlen = static_cast<uint16_t>(zp[zpos + 2] | (static_cast<uint16_t>(zp[zpos + 3]) << 8));
+                    zpos += 4;
+                    if (static_cast<uint16_t>(len ^ 0xFFFFu) != nlen || zpos + len > zdata.size()) {
+                        stored_ok = false;
+                        break;
+                    }
+                    raw.insert(raw.end(), zp + zpos, zp + zpos + len);
+                    zpos += len;
+                    if (hdr & 1u) break; // BFINAL
+                }
+                const size_t stride = 1u + static_cast<size_t>(w) * static_cast<size_t>(ch);
+                if (stored_ok && raw.size() == static_cast<size_t>(h) * stride) {
+                    out_w = w;
+                    out_h = h;
+                    out_rgb.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u);
+                    bool filter_ok = true;
+                    for (int y = 0; y < h; ++y) {
+                        const uint8_t ftype = raw[static_cast<size_t>(y) * stride];
+                        if (ftype != 0u) { filter_ok = false; break; }
+                        const uint8_t* src_row = raw.data() + static_cast<size_t>(y) * stride + 1u;
+                        uint8_t* dst_row = out_rgb.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 3u;
+                        for (int x = 0; x < w; ++x) {
+                            dst_row[x * 3 + 0] = src_row[x * ch + 0];
+                            dst_row[x * 3 + 1] = src_row[x * ch + 1];
+                            dst_row[x * 3 + 2] = src_row[x * ch + 2];
+                        }
+                    }
+                    if (filter_ok) return true;
+                }
+            }
+            // Fallback for deflated PNGs: pipe raw RGB24 via ffmpeg if installed
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+            std::string escaped;
+            escaped.reserve(path.size() + 8);
+            for (char c : path) {
+                if (c == '\'') escaped += "'\\''";
+                else escaped.push_back(c);
+            }
+            const std::string cmd = "ffmpeg -v error -i '" + escaped + "' -f rawvideo -pix_fmt rgb24 - 2>/dev/null";
+            FILE* pipe = ::popen(cmd.c_str(), "r");
+            if (pipe) {
+                const size_t need = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
+                out_rgb.resize(need);
+                size_t got = 0;
+                while (got < need) {
+                    const size_t n = std::fread(out_rgb.data() + got, 1, need - got, pipe);
+                    if (n == 0) break;
+                    got += n;
+                }
+                const int rc = ::pclose(pipe);
+                if (rc == 0 && got == need) {
+                    out_w = w;
+                    out_h = h;
+                    return true;
+                }
+                out_rgb.clear();
+            }
+#endif
+        }
+    }
+
+    if (out_err) *out_err = "Unsupported or unreadable RGB image format: " + path;
+    return false;
+}
+
+bool VideoPipeline::save_latent_slice_file(const std::string&        path,
+                                           const std::vector<float>& slice,
+                                           int h_lat, int w_lat, int c_lat,
+                                           std::string* out_err) {
+    if (slice.empty()) {
+        if (out_err) *out_err = "Cannot save empty latent slice";
+        return false;
+    }
+    std::ofstream ofs(path, std::ios::binary);
+    if (!ofs) {
+        if (out_err) *out_err = "Cannot open latent slice file for writing: " + path;
+        return false;
+    }
+    const char magic[4] = {'L', 'L', 'A', 'T'};
+    const uint32_t hdr[4] = {
+        1u,
+        static_cast<uint32_t>(std::max(0, h_lat)),
+        static_cast<uint32_t>(std::max(0, w_lat)),
+        static_cast<uint32_t>(std::max(0, c_lat)),
+    };
+    ofs.write(magic, 4);
+    ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    ofs.write(reinterpret_cast<const char*>(slice.data()),
+              static_cast<std::streamsize>(slice.size() * sizeof(float)));
+    if (!ofs.good()) {
+        if (out_err) *out_err = "Write failed for latent slice file: " + path;
+        return false;
+    }
+    return true;
+}
+
+bool VideoPipeline::load_latent_slice_file(const std::string&  path,
+                                           std::vector<float>& out_slice,
+                                           int* out_h,
+                                           int* out_w,
+                                           int* out_c,
+                                           std::string* out_err) {
+    out_slice.clear();
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        if (out_err) *out_err = "Cannot open latent slice file: " + path;
+        return false;
+    }
+    const std::streamsize sz = ifs.tellg();
+    if (sz < 4) {
+        if (out_err) *out_err = "Latent slice file is empty: " + path;
+        return false;
+    }
+    ifs.seekg(0, std::ios::beg);
+    char magic[4] = {};
+    ifs.read(magic, 4);
+    if (std::memcmp(magic, "LLAT", 4) == 0 && sz >= 20) {
+        uint32_t hdr[4] = {};
+        ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+        if (hdr[0] != 1u) {
+            if (out_err) *out_err = "Unsupported LLAT version in: " + path;
+            return false;
+        }
+        const size_t payload_bytes = static_cast<size_t>(sz - 20);
+        if ((payload_bytes % sizeof(float)) != 0u) {
+            if (out_err) *out_err = "Corrupt LLAT payload size in: " + path;
+            return false;
+        }
+        out_slice.resize(payload_bytes / sizeof(float));
+        ifs.read(reinterpret_cast<char*>(out_slice.data()), static_cast<std::streamsize>(payload_bytes));
+        if (out_h) *out_h = static_cast<int>(hdr[1]);
+        if (out_w) *out_w = static_cast<int>(hdr[2]);
+        if (out_c) *out_c = static_cast<int>(hdr[3]);
+        return ifs.good() && !out_slice.empty();
+    }
+    // Raw float32 fallback
+    if ((static_cast<size_t>(sz) % sizeof(float)) != 0u) {
+        if (out_err) *out_err = "Invalid raw float32 latent file size: " + path;
+        return false;
+    }
+    ifs.seekg(0, std::ios::beg);
+    out_slice.resize(static_cast<size_t>(sz) / sizeof(float));
+    ifs.read(reinterpret_cast<char*>(out_slice.data()), sz);
+    if (out_h) *out_h = 0;
+    if (out_w) *out_w = 0;
+    if (out_c) *out_c = 0;
+    return ifs.good() && !out_slice.empty();
+}
+
+double VideoPipeline::latent_l2_distance(const std::vector<float>& a, const std::vector<float>& b) noexcept {
+    if (a.size() != b.size() || a.empty()) return std::numeric_limits<double>::infinity();
+    double sum_sq = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+        sum_sq += d * d;
+    }
+    return std::sqrt(sum_sq);
 }
 
 } // namespace llmoo

@@ -4,6 +4,7 @@
 #include "llmoo/ir/aot_artifact.hpp"
 #include "llmoo/ir/dp_compiler.hpp"
 #include "llmoo/ir/hw_prober.hpp"
+#include "llmoo/media/outetts_pipeline.hpp"
 #include "llmoo/media/video_io.hpp"
 #include "llmoo/model/compiled_runner.hpp"
 #include "llmoo/model/video_pipeline.hpp"
@@ -441,7 +442,8 @@ void print_help(const char* prog) {
         "  load <model> [--oom FILE] [--pin] [--ctx N]                Preload a model into running llmoo_server\n"
         "  unload <model_id | --all-idle>                             Unload a model (or all idle models) from llmoo_server\n"
         "  train <script.oom> [options]                               Run fn train(...) from a .oom script\n"
-        "  video -m <dit> [-p <prompt>] [options] [-o out.mp4]        Text-to-Video & single-frame Text-to-Image (Wan2.1 / LTX-Video + TeaCache)\n"
+        "  video -m <dit> [-p <prompt>] [options] [-o out.mp4]        Text-to-Video & single-frame Text-to-Image (Wan2.1 / LTX-Video + TeaCache + Continuity)\n"
+        "  tts -m <outetts.gguf> --vocoder <wavtok.gguf> --text \"...\" Neural Multi-Character TTS (OuteTTS-0.3 + WavTokenizer-75 + Speaker Profiles)\n"
         "  bench [bench_llmoo options...]                             Run Roofline Prefill/Decode benchmark (delegates to bench_llmoo)\n"
         "  inspect <script.oom | model_path>                          Inspect .oom @arch/@use/IR or header-only model metadata\n"
         "  version                                                    Print version and active compute backend\n"
@@ -2113,6 +2115,14 @@ int cmd_video(int argc, char* argv[], int start_idx) {
     std::string neg_prompt;
     std::string out_path          = "out.mp4";
     std::string preferred_backend = "";
+    std::string save_head_lat_path;
+    std::string save_tail_lat_path;
+    std::string init_first_lat_path;
+    std::string init_last_lat_path;
+    std::string init_first_frame_path;
+    std::string init_last_frame_path;
+    float       boundary_strength = 0.92f;
+    float       boundary_feather  = 0.25f;
     int         frames            = 17;
     int         width             = 480;
     int         height            = 832;
@@ -2157,7 +2167,15 @@ int cmd_video(int argc, char* argv[], int start_idx) {
             "  --scheduler <name>       unipc | euler | ltx_distilled (default: unipc)\n"
             "  --teacache <float>       TeaCache adaptive skip threshold (default: 0.15; 0 disables)\n"
             "  --seed <N>               Random seed (default: 42)\n"
-            "  --backend <name>         Compute backend (mlx|cpu|auto)\n"
+            "  --backend <name>         Compute backend (rocm|mlx|cuda|cpu|auto)\n"
+            "  --save-head-latent <p>   Save t=0 boundary latent slice (.lat) for shot continuity\n"
+            "  --save-tail-latent <p>   Save t=T-1 boundary latent slice (.lat) for shot chaining\n"
+            "  --init-first-latent <p>  Pin t=0 latent from previous shot's tail .lat file\n"
+            "  --init-last-latent <p>   Pin t=T-1 latent from next shot's head .lat file (keep_ends)\n"
+            "  --init-first-frame <png> Fallback RGB PNG/PPM projector for t=0 boundary anchor\n"
+            "  --init-last-frame <png>  Fallback RGB PNG/PPM projector for t=T-1 boundary anchor\n"
+            "  --boundary-strength <f>  Rectified-flow boundary lock strength [0..1] (default: 0.92)\n"
+            "  --boundary-feather <f>   Smooth temporal feather onto t=1 / t=T-2 [0..1] (default: 0.25)\n"
             "  --synthetic              Run lightweight synthetic Video DiT without model file\n"
             "  -o, --output <path>      Output file (.mp4|.avi|.gif|.y4m|.png, default: out.mp4)\n"
             "  -v, --verbose            Print per-step timing progress\n");
@@ -2235,6 +2253,22 @@ int cmd_video(int argc, char* argv[], int start_idx) {
             seed = static_cast<uint64_t>(std::strtoull(need("--seed").c_str(), nullptr, 10));
         } else if (arg == "--backend") {
             preferred_backend = need("--backend");
+        } else if (arg == "--save-head-latent") {
+            save_head_lat_path = need("--save-head-latent");
+        } else if (arg == "--save-tail-latent") {
+            save_tail_lat_path = need("--save-tail-latent");
+        } else if (arg == "--init-first-latent") {
+            init_first_lat_path = need("--init-first-latent");
+        } else if (arg == "--init-last-latent") {
+            init_last_lat_path = need("--init-last-latent");
+        } else if (arg == "--init-first-frame") {
+            init_first_frame_path = need("--init-first-frame");
+        } else if (arg == "--init-last-frame") {
+            init_last_frame_path = need("--init-last-frame");
+        } else if (arg == "--boundary-strength") {
+            boundary_strength = static_cast<float>(std::atof(need("--boundary-strength").c_str()));
+        } else if (arg == "--boundary-feather") {
+            boundary_feather = static_cast<float>(std::atof(need("--boundary-feather").c_str()));
         } else if (arg == "--synthetic") {
             synthetic = true;
         } else if (arg == "-o" || arg == "--output") {
@@ -2329,19 +2363,64 @@ int cmd_video(int argc, char* argv[], int start_idx) {
     }
 
     llmoo::VideoGenerationRequest req;
-    req.prompt             = prompt;
-    req.negative_prompt    = neg_prompt;
-    req.frames             = frames;
-    req.width              = width;
-    req.height             = height;
-    req.steps              = steps;
-    req.fps                = fps;
-    req.cfg_scale          = cfg_scale;
-    req.flow_shift         = flow_shift;
-    req.teacache_threshold = teacache;
-    req.scheduler          = sched;
-    req.distilled          = distilled;
-    req.seed               = seed;
+    req.prompt                    = prompt;
+    req.negative_prompt           = neg_prompt;
+    req.frames                    = frames;
+    req.width                     = width;
+    req.height                    = height;
+    req.steps                     = steps;
+    req.fps                       = fps;
+    req.cfg_scale                 = cfg_scale;
+    req.flow_shift                = flow_shift;
+    req.teacache_threshold        = teacache;
+    req.scheduler                 = sched;
+    req.distilled                 = distilled;
+    req.seed                      = seed;
+    req.boundary_lock_strength    = boundary_strength;
+    req.boundary_feather_strength = boundary_feather;
+
+    // Resolve exact aligned latent grid dimensions for PNG fallback projection
+    const auto& aspec = pipeline.arch_spec();
+    const int align_h = std::max(1, aspec.vae_stride_h * aspec.patch_h);
+    const int align_w = std::max(1, aspec.vae_stride_w * aspec.patch_w);
+    const int out_w_a = std::max(align_w, ((width + align_w / 2) / align_w) * align_w);
+    const int out_h_a = std::max(align_h, ((height + align_h / 2) / align_h) * align_h);
+    const int h_lat_a = out_h_a / aspec.vae_stride_h;
+    const int w_lat_a = out_w_a / aspec.vae_stride_w;
+    const int patch_d = pipeline.dit_config().get_int("patch_in_dim",
+                                                      aspec.latent_channels * aspec.patch_t * aspec.patch_h * aspec.patch_w);
+    const int c_lat_a = std::max(1, patch_d / std::max(1, aspec.patch_t * aspec.patch_h * aspec.patch_w));
+
+    if (!init_first_lat_path.empty()) {
+        if (!llmoo::VideoPipeline::load_latent_slice_file(init_first_lat_path, req.init_first_latent, nullptr, nullptr, nullptr, &err)) {
+            std::fprintf(stderr, "[llmoo video] Failed to load --init-first-latent '%s': %s\n", init_first_lat_path.c_str(), err.c_str());
+            return 1;
+        }
+    } else if (!init_first_frame_path.empty()) {
+        std::vector<uint8_t> rgb;
+        int iw = 0, ih = 0;
+        if (!llmoo::VideoPipeline::load_rgb_image_file(init_first_frame_path, rgb, iw, ih, &err)) {
+            std::fprintf(stderr, "[llmoo video] Failed to load --init-first-frame '%s': %s\n", init_first_frame_path.c_str(), err.c_str());
+            return 1;
+        }
+        req.init_first_latent = llmoo::VideoPipeline::encode_rgb_frame_to_latent_approx(rgb, iw, ih, h_lat_a, w_lat_a, c_lat_a);
+    }
+
+    if (!init_last_lat_path.empty()) {
+        if (!llmoo::VideoPipeline::load_latent_slice_file(init_last_lat_path, req.init_last_latent, nullptr, nullptr, nullptr, &err)) {
+            std::fprintf(stderr, "[llmoo video] Failed to load --init-last-latent '%s': %s\n", init_last_lat_path.c_str(), err.c_str());
+            return 1;
+        }
+    } else if (!init_last_frame_path.empty()) {
+        std::vector<uint8_t> rgb;
+        int iw = 0, ih = 0;
+        if (!llmoo::VideoPipeline::load_rgb_image_file(init_last_frame_path, rgb, iw, ih, &err)) {
+            std::fprintf(stderr, "[llmoo video] Failed to load --init-last-frame '%s': %s\n", init_last_frame_path.c_str(), err.c_str());
+            return 1;
+        }
+        req.init_last_latent = llmoo::VideoPipeline::encode_rgb_frame_to_latent_approx(rgb, iw, ih, h_lat_a, w_lat_a, c_lat_a);
+    }
+
     if (verbose) {
         req.on_progress = [](int step, int total, bool skipped, double ms) {
             std::fprintf(stderr, "  [step %2d/%2d] %s %.2f ms\n",
@@ -2355,6 +2434,21 @@ int cmd_video(int argc, char* argv[], int start_idx) {
         return 1;
     }
 
+    if (!save_head_lat_path.empty()) {
+        if (!llmoo::VideoPipeline::save_latent_slice_file(save_head_lat_path, res.first_latent_slice,
+                                                          res.latent_h, res.latent_w, res.latent_c, &err)) {
+            std::fprintf(stderr, "[llmoo video] Failed to save --save-head-latent '%s': %s\n", save_head_lat_path.c_str(), err.c_str());
+            return 1;
+        }
+    }
+    if (!save_tail_lat_path.empty()) {
+        if (!llmoo::VideoPipeline::save_latent_slice_file(save_tail_lat_path, res.last_latent_slice,
+                                                          res.latent_h, res.latent_w, res.latent_c, &err)) {
+            std::fprintf(stderr, "[llmoo video] Failed to save --save-tail-latent '%s': %s\n", save_tail_lat_path.c_str(), err.c_str());
+            return 1;
+        }
+    }
+
     std::string actual_path;
     std::string save_status;
     if (!llmoo::media::save_video_file(out_path, res.frames_rgb, res.width, res.height, res.fps,
@@ -2364,16 +2458,244 @@ int cmd_video(int argc, char* argv[], int start_idx) {
     }
 
     std::printf(
-        "[llmoo video] arch=%s backend=%s size=%dx%d frames=%d fps=%d cfg_b2=%d distilled=%d\n"
+        "[llmoo video] arch=%s backend=%s size=%dx%d frames=%d fps=%d cfg_b2=%d distilled=%d lock_first=%d lock_last=%d\n"
         "TEACACHE_SKIPPED_STEPS=%d/%d VID_STEPS_PER_SEC=%.2f VID_FPS=%.2f "
         "T5_MS=%.1f DIT_MS=%.1f VAE_MS=%.1f TOTAL_MS=%.1f OUTPUT=%s (%s)\n",
         res.stats.arch_name.c_str(), res.stats.backend_name.c_str(),
         res.width, res.height, res.num_frames, res.fps,
         res.stats.used_cfg_batch2 ? 1 : 0, res.stats.used_distilled_sched ? 1 : 0,
+        res.stats.used_first_latent_lock ? 1 : 0, res.stats.used_last_latent_lock ? 1 : 0,
         res.stats.teacache_skipped_steps, res.stats.total_steps,
         res.stats.vid_steps_per_sec, res.stats.vid_fps,
         res.stats.t5_encode_ms, res.stats.dit_denoise_ms, res.stats.vae_decode_ms, res.stats.total_ms,
         actual_path.c_str(), save_status.c_str());
+    return 0;
+}
+
+int cmd_tts(int argc, char* argv[], int start_idx) {
+    std::string model_path;
+    std::string vocoder_path;
+    std::string text;
+    std::string out_path             = "out.wav";
+    std::string voice_preset         = "linxuan";
+    std::string speaker_profile_path;
+    std::string save_profile_path;
+    std::string ref_wav_path;
+    std::string voice_prompt;
+    std::string preferred_backend;
+    float       temp                 = 0.35f;
+    int         top_k                = 40;
+    float       top_p                = 0.90f;
+    float       repeat_penalty       = 1.10f;
+    uint64_t    seed                 = 42;
+    float       speed                = 1.0f;
+    int         max_tokens           = 1500;
+    int         max_ctx              = 4096;
+    bool        no_speaker           = false;
+    bool        list_presets         = false;
+    bool        verbose              = false;
+
+    auto print_tts_help = []() {
+        std::printf(
+            "USAGE:\n"
+            "  llmoo tts --model <outetts.gguf> --vocoder <wavtokenizer.gguf> --text \"...\" --out <out.wav> [options]\n"
+            "\n"
+            "OPTIONS:\n"
+            "  -m, --model <path>              OuteTTS-0.3-500M GGUF LLM checkpoint\n"
+            "  --vocoder <path>                WavTokenizer-Large-75-F16.gguf neural vocoder\n"
+            "  --text, -p, --prompt <text>     Text to synthesize (Chinese / English)\n"
+            "  --out, -o, --output <path>      Output 24 kHz PCM16 WAV file (default: out.wav)\n"
+            "  --temp, --temperature <float>   Sampling temperature (default: 0.35)\n"
+            "  --top-k <N>                     Top-K sampling (default: 40)\n"
+            "  --top-p <float>                 Nucleus top-p sampling (default: 0.90)\n"
+            "  --repeat-penalty <float>        Repetition penalty (default: 1.10)\n"
+            "  --seed <N>                      Deterministic seed for synthesis & voice gacha (default: 42)\n"
+            "  --speed <float>                 Speaking speed multiplier (default: 1.0)\n"
+            "  --max-tokens <N>                Max audio code tokens (default: 1500 = 20s)\n"
+            "  --backend <name>                Compute backend (rocm|mlx|cuda|cpu|auto)\n"
+            "  --voice <preset>                Built-in Chinese drama voice preset (linxuan|shifu|wangmeifeng|\n"
+            "                                  suqingxue|suzhennan|zhaomingcheng|yanqingcheng|crowd)\n"
+            "  --speaker-profile <json>        Load persistent SpeakerProfile JSON for locked character voice\n"
+            "  --ref-wav <wav>                 Extract SpeakerProfile from uploaded WAV audio (voice cloning)\n"
+            "  --voice-prompt <desc>           Prompt-driven voice gacha sampling (uses --seed and --temp)\n"
+            "  --save-speaker-profile <json>   Save active/extracted/gacha SpeakerProfile JSON for reuse\n"
+            "  --no-speaker                    Disable speaker conditioning (zero-shot LLM voice)\n"
+            "  --list-presets                  List all built-in character voice presets and exit\n"
+            "  -v, --verbose                   Print detailed TTS stats\n");
+    };
+
+    for (int i = start_idx; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto need = [&](const char* flag) -> std::string {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "[llmoo tts] Missing argument after %s\n", flag);
+                return {};
+            }
+            return argv[++i];
+        };
+        if (arg == "-h" || arg == "--help") {
+            print_tts_help();
+            return 0;
+        } else if (arg == "--list-presets") {
+            list_presets = true;
+        } else if (arg == "-m" || arg == "--model") {
+            model_path = need(arg.c_str());
+        } else if (arg == "--vocoder") {
+            vocoder_path = need("--vocoder");
+        } else if (arg == "--text" || arg == "-p" || arg == "--prompt") {
+            text = need(arg.c_str());
+        } else if (arg == "--out" || arg == "-o" || arg == "--output") {
+            out_path = need(arg.c_str());
+        } else if (arg == "--temp" || arg == "--temperature") {
+            temp = static_cast<float>(std::atof(need(arg.c_str()).c_str()));
+        } else if (arg == "--top-k") {
+            top_k = std::max(1, std::atoi(need("--top-k").c_str()));
+        } else if (arg == "--top-p") {
+            top_p = static_cast<float>(std::atof(need("--top-p").c_str()));
+        } else if (arg == "--repeat-penalty" || arg == "--repetition-penalty") {
+            repeat_penalty = static_cast<float>(std::atof(need(arg.c_str()).c_str()));
+        } else if (arg == "--seed") {
+            seed = static_cast<uint64_t>(std::strtoull(need("--seed").c_str(), nullptr, 10));
+        } else if (arg == "--speed") {
+            speed = static_cast<float>(std::atof(need("--speed").c_str()));
+        } else if (arg == "--max-tokens" || arg == "-n") {
+            max_tokens = std::max(32, std::atoi(need(arg.c_str()).c_str()));
+        } else if (arg == "--ctx" || arg == "-c") {
+            max_ctx = std::max(1024, std::atoi(need(arg.c_str()).c_str()));
+        } else if (arg == "--backend") {
+            preferred_backend = need("--backend");
+        } else if (arg == "--voice") {
+            voice_preset = need("--voice");
+        } else if (arg == "--speaker-profile") {
+            speaker_profile_path = need("--speaker-profile");
+        } else if (arg == "--ref-wav") {
+            ref_wav_path = need("--ref-wav");
+        } else if (arg == "--voice-prompt") {
+            voice_prompt = need("--voice-prompt");
+        } else if (arg == "--save-speaker-profile") {
+            save_profile_path = need("--save-speaker-profile");
+        } else if (arg == "--no-speaker") {
+            no_speaker = true;
+        } else if (arg == "-v" || arg == "--verbose") {
+            verbose = true;
+        } else if (!arg.empty() && arg[0] != '-' && text.empty()) {
+            text = arg;
+        }
+    }
+
+    if (list_presets) {
+        for (const auto& name : llmoo::media::SpeakerProfile::builtin_preset_names()) {
+            llmoo::media::SpeakerProfile sp;
+            if (llmoo::media::SpeakerProfile::get_builtin_preset(name, sp)) {
+                std::printf("  %-14s [%s] f0=%.0fHz pitch=%+.1fst rate=%.2fx  %s (%s)\n",
+                            sp.profile_id.c_str(), sp.gender.c_str(), sp.f0_mean_hz,
+                            sp.pitch_semitones, sp.speaking_rate, sp.name.c_str(), sp.description.c_str());
+            }
+        }
+        return 0;
+    }
+
+    // Resolve SpeakerProfile priority: --speaker-profile > --ref-wav > --voice-prompt > --voice preset
+    std::string err;
+    llmoo::media::SpeakerProfile profile;
+    if (!no_speaker) {
+        if (!speaker_profile_path.empty()) {
+            if (!llmoo::media::SpeakerProfile::load_file(speaker_profile_path, profile, &err)) {
+                std::fprintf(stderr, "[llmoo tts] Failed to load --speaker-profile '%s': %s\n",
+                             speaker_profile_path.c_str(), err.c_str());
+                return 1;
+            }
+        } else if (!ref_wav_path.empty()) {
+            if (!llmoo::media::OuteTtsPipeline::extract_speaker_profile_from_wav_file(ref_wav_path, profile, voice_preset, &err)) {
+                std::fprintf(stderr, "[llmoo tts] Failed to extract profile from --ref-wav '%s': %s\n",
+                             ref_wav_path.c_str(), err.c_str());
+                return 1;
+            }
+        } else if (!voice_prompt.empty()) {
+            profile = llmoo::media::OuteTtsPipeline::sample_speaker_profile_from_prompt(voice_prompt, seed, temp);
+        } else {
+            if (!llmoo::media::SpeakerProfile::get_builtin_preset(voice_preset, profile)) {
+                profile = llmoo::media::OuteTtsPipeline::sample_speaker_profile_from_prompt(voice_preset, seed, temp);
+            }
+        }
+    }
+
+    if (!save_profile_path.empty()) {
+        if (!profile.save_file(save_profile_path, &err)) {
+            std::fprintf(stderr, "[llmoo tts] Failed to save --save-speaker-profile '%s': %s\n",
+                         save_profile_path.c_str(), err.c_str());
+            return 1;
+        }
+        if (verbose || text.empty()) {
+            std::printf("[llmoo tts] Saved SpeakerProfile id=%s gender=%s f0=%.1fHz pitch=%+.2fst -> %s\n",
+                        profile.profile_id.c_str(), profile.gender.c_str(), profile.f0_mean_hz,
+                        profile.pitch_semitones, save_profile_path.c_str());
+        }
+        if (text.empty()) return 0; // profile-only extraction / gacha mode
+    }
+
+    if (text.empty()) {
+        std::fprintf(stderr, "[llmoo tts] Provide --text \"...\" (or --save-speaker-profile for profile-only mode)\n");
+        print_tts_help();
+        return 1;
+    }
+    if (model_path.empty() || vocoder_path.empty()) {
+        std::fprintf(stderr, "[llmoo tts] Both --model <outetts.gguf> and --vocoder <wavtokenizer.gguf> are required\n");
+        print_tts_help();
+        return 1;
+    }
+
+    apply_backend_env(preferred_backend);
+    llmoo::media::OuteTtsPipeline tts;
+    if (!tts.init_llm(model_path, max_ctx, preferred_backend, &err)) {
+        std::fprintf(stderr, "[llmoo tts] Failed to initialize OuteTTS LLM: %s\n", err.c_str());
+        return 1;
+    }
+    if (!tts.init_vocoder(vocoder_path, &err)) {
+        std::fprintf(stderr, "[llmoo tts] Failed to initialize WavTokenizer vocoder: %s\n", err.c_str());
+        return 1;
+    }
+
+    llmoo::media::TtsSynthesisRequest req;
+    req.text                = text;
+    req.speaker             = profile;
+    req.use_speaker_profile = !no_speaker;
+    req.temperature         = temp;
+    req.top_k               = top_k;
+    req.top_p               = top_p;
+    req.repetition_penalty  = repeat_penalty;
+    req.seed                = seed;
+    req.max_audio_tokens    = max_tokens;
+    req.speed               = speed;
+
+    llmoo::media::TtsSynthesisResult res;
+    if (!tts.synthesize(req, res, &err)) {
+        std::fprintf(stderr, "[llmoo tts] Synthesis failed: %s\n", err.c_str());
+        return 1;
+    }
+
+    {
+        std::ofstream ofs(out_path, std::ios::binary);
+        if (!ofs) {
+            std::fprintf(stderr, "[llmoo tts] Failed to open output WAV for writing: %s\n", out_path.c_str());
+            return 1;
+        }
+        ofs.write(res.wav_bytes.data(), static_cast<std::streamsize>(res.wav_bytes.size()));
+    }
+
+    const double dec_tps = (res.stats.llm_decode_ms > 0.0)
+                               ? (static_cast<double>(res.stats.generated_tokens) * 1000.0 / res.stats.llm_decode_ms)
+                               : 0.0;
+    std::printf(
+        "[llmoo tts] backend=%s profile=%s sr=%d codes=%d dur=%.2fs rms=%.4f peak=%.4f\n"
+        "TTS_LLM_PREFILL_MS=%.1f TTS_LLM_DECODE_MS=%.1f TTS_DECODE_TPS=%.1f "
+        "TTS_VOCODER_MS=%.1f TTS_TOTAL_MS=%.1f TTS_RTF=%.3f OUTPUT=%s\n",
+        res.stats.backend_name.c_str(),
+        no_speaker ? "none" : profile.profile_id.c_str(),
+        res.sample_rate, res.stats.audio_codes_count, res.stats.audio_duration_sec,
+        res.stats.rms, res.stats.peak,
+        res.stats.llm_prefill_ms, res.stats.llm_decode_ms, dec_tps,
+        res.stats.vocoder_ms, res.stats.total_ms, res.stats.rtf, out_path.c_str());
     return 0;
 }
 
@@ -2432,6 +2754,9 @@ int main(int argc, char* argv[]) {
     }
     if (std::strcmp(cmd, "video") == 0) {
         return cmd_video(argc, argv, 2);
+    }
+    if (std::strcmp(cmd, "tts") == 0) {
+        return cmd_tts(argc, argv, 2);
     }
     if (std::strcmp(cmd, "inspect") == 0) {
         return cmd_inspect(argc, argv, 2);

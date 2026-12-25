@@ -319,6 +319,13 @@ struct VideoGenerationRequest {
     int               text_seq_len           = 32;
     uint64_t          seed                   = 42;
     bool              unload_t5_after_encode = true;
+
+    // Mathematical First/Last-Frame Boundary-Latent Continuity (Rectified-Flow Conditional Marginal Replacement)
+    std::vector<float> init_first_latent;                 // [H_lat * W_lat * C_lat], pins t_lat = 0
+    std::vector<float> init_last_latent;                  // [H_lat * W_lat * C_lat], pins t_lat = T_lat - 1
+    float              boundary_lock_strength    = 0.92f; // [0, 1] strength at t=0 / t=T_lat-1 (exact z0 pin at final step when > 0)
+    float              boundary_feather_strength = 0.25f; // [0, 1] smooth temporal feather onto t=1 / t=T_lat-2
+
     std::function<void(int step, int total_steps, bool skipped, double step_ms)> on_progress;
 };
 
@@ -338,6 +345,8 @@ struct VideoGenStats {
     bool        used_distilled_sched   = false;
     bool        used_synthetic_t5      = false;
     bool        used_synthetic_vae     = false;
+    bool        used_first_latent_lock = false;
+    bool        used_last_latent_lock  = false;
 };
 
 struct VideoGenerationResult {
@@ -346,6 +355,12 @@ struct VideoGenerationResult {
     int                               height     = 0;
     int                               fps        = 16;
     int                               num_frames = 0;
+    int                               latent_t   = 0;
+    int                               latent_h   = 0;
+    int                               latent_w   = 0;
+    int                               latent_c   = 0;
+    std::vector<float>                first_latent_slice; // [H_lat * W_lat * C_lat] at t_lat = 0
+    std::vector<float>                last_latent_slice;  // [H_lat * W_lat * C_lat] at t_lat = T_lat - 1
     VideoGenStats                     stats;
 };
 
@@ -386,6 +401,33 @@ public:
     static std::vector<float> unpatchify_3d(const std::vector<float>& patches,
                                             int t_lat, int h_lat, int w_lat, int c_lat,
                                             int pt, int ph, int pw);
+
+    // Lightweight RGB image -> latent spatial patch fallback projector (for --init-first-frame / --init-last-frame PNG)
+    static std::vector<float> encode_rgb_frame_to_latent_approx(const std::vector<uint8_t>& rgb,
+                                                                int src_w, int src_h,
+                                                                int h_lat, int w_lat, int c_lat);
+
+    // Decode RGB image file (zero-dep stored PNG / PPM P6, with ffmpeg fallback for compressed PNG/JPEG)
+    static bool load_rgb_image_file(const std::string&    path,
+                                    std::vector<uint8_t>& out_rgb,
+                                    int&                  out_w,
+                                    int&                  out_h,
+                                    std::string*          out_err = nullptr);
+
+    // Binary .lat boundary latent slice persistence (magic "LLAT" v1 header + raw float32 fallback on load)
+    static bool save_latent_slice_file(const std::string&        path,
+                                       const std::vector<float>& slice,
+                                       int h_lat, int w_lat, int c_lat,
+                                       std::string* out_err = nullptr);
+    static bool load_latent_slice_file(const std::string&  path,
+                                       std::vector<float>& out_slice,
+                                       int* out_h = nullptr,
+                                       int* out_w = nullptr,
+                                       int* out_c = nullptr,
+                                       std::string* out_err = nullptr);
+
+    // Euclidean (L2) distance between two latent slices (returns +inf on size mismatch)
+    static double latent_l2_distance(const std::vector<float>& a, const std::vector<float>& b) noexcept;
 
 private:
     struct IrSplitInfo {
