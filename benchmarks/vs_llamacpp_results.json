@@ -306,5 +306,135 @@
       "llamacpp": 18.16,
       "theo": 32.94
     }
+  },
+  {
+    "platform": "Colab A100",
+    "backend": "CUDA",
+    "device": "NVIDIA A100-SXM4-40GB (sm_80)",
+    "model": "Gemma-3-1B-Q4_K_M",
+    "model_size_gb": 0.77,
+    "llmoo_commit": "5666c90",
+    "llamacpp_commit": "5090ef2",
+    "llamacpp_date": "2026-12-25",
+    "llamacpp_flags": "-ngl 99 (pp128:fa1, pp512:fa1, tg64:fa0)",
+    "prefill_128": {
+      "llmoo": 19705.37,
+      "llamacpp": 10165.97,
+      "theo": 171354.87
+    },
+    "prefill_512": {
+      "llmoo": 47691.74,
+      "llamacpp": 29637.74,
+      "theo": 227163.96
+    },
+    "decode_64": {
+      "llmoo": 540.93,
+      "llamacpp": 357.81,
+      "theo": 1709.85
+    }
+  },
+  {
+    "platform": "Colab A100",
+    "backend": "CUDA",
+    "device": "NVIDIA A100-SXM4-40GB (sm_80)",
+    "model": "Qwen2.5-0.5B-Q8_0",
+    "model_size_gb": 0.64,
+    "llmoo_commit": "5666c90",
+    "llamacpp_commit": "5090ef2",
+    "llamacpp_date": "2026-12-25",
+    "llamacpp_flags": "-ngl 99 (pp128:fa1, pp512:fa1, tg64:fa1)",
+    "prefill_128": {
+      "llmoo": 38901.96,
+      "llamacpp": 13369.57,
+      "theo": 259413.55
+    },
+    "prefill_512": {
+      "llmoo": 90784.63,
+      "llamacpp": 51704.26,
+      "theo": 439507.16
+    },
+    "decode_64": {
+      "llmoo": 881.62,
+      "llamacpp": 645.91,
+      "theo": 2604.2
+    }
+  },
+  {
+    "platform": "Colab A100",
+    "backend": "CUDA",
+    "device": "NVIDIA A100-SXM4-40GB (sm_80)",
+    "model": "Qwen2.5-14B-Q4_K_M",
+    "model_size_gb": 8.99,
+    "llmoo_commit": "5666c90",
+    "llamacpp_commit": "5090ef2",
+    "llamacpp_date": "2026-12-25",
+    "llamacpp_flags": "-ngl 99 (pp128:fa1, pp512:fa1, tg64:fa1)",
+    "prefill_128": {
+      "llmoo": 3559.66,
+      "llamacpp": 2136.62,
+      "theo": 11983.68
+    },
+    "prefill_512": {
+      "llmoo": 5464.61,
+      "llamacpp": 4179.55,
+      "theo": 11904.59
+    },
+    "decode_64": {
+      "llmoo": 108.93,
+      "llamacpp": 82.0,
+      "theo": 160.05
+    }
+  },
+  {
+    "platform": "Colab A100",
+    "backend": "CUDA",
+    "device": "NVIDIA A100-SXM4-40GB (sm_80)",
+    "model": "Qwen2.5-32B-Q4_K_M",
+    "model_size_gb": 19.85,
+    "llmoo_commit": "5666c90",
+    "llamacpp_commit": "5090ef2",
+    "llamacpp_date": "2026-12-25",
+    "llamacpp_flags": "-ngl 99 (pp128:fa1, pp512:fa1, tg64:fa1)",
+    "prefill_128": {
+      "llmoo": 1718.8,
+      "llamacpp": 1090.09,
+      "theo": 5061.89
+    },
+    "prefill_512": {
+      "llmoo": 2401.51,
+      "llamacpp": 2007.13,
+      "theo": 5042.79
+    },
+    "decode_64": {
+      "llmoo": 54.48,
+      "llamacpp": 40.65,
+      "theo": 70.49
+    }
+  },
+  {
+    "platform": "Colab A100",
+    "backend": "CUDA",
+    "device": "NVIDIA A100-SXM4-40GB (sm_80)",
+    "model": "Qwen2.5-32B-Q8_0",
+    "model_size_gb": 34.82,
+    "llmoo_commit": "5666c90",
+    "llamacpp_commit": "5090ef2",
+    "llamacpp_date": "2026-12-25",
+    "llamacpp_flags": "-ngl 99 (pp128:fa1, pp512:fa1, tg64:fa1)",
+    "prefill_128": {
+      "llmoo": 1415.29,
+      "llamacpp": 1056.33,
+      "theo": 4820.32
+    },
+    "prefill_512": {
+      "llmoo": 2342.79,
+      "llamacpp": 2164.04,
+      "theo": 5042.79
+    },
+    "decode_64": {
+      "llmoo": 37.3,
+      "llamacpp": 31.89,
+      "theo": 40.26
+    }
   }
 ]
