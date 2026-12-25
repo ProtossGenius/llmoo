@@ -7554,7 +7554,11 @@ public:
             const int thw = std::max(1, T * H * W);
             const int hw_g = std::max(1, H * W);
 
-            const Rope3dCacheKey r3k{L_per_b, T, H, W, d_t, d_h, d_w, rbase, freqs};
+            const float st_sc = (node.attr.rope_scale_t > 0.0f) ? node.attr.rope_scale_t : 1.0f;
+            const float sh_sc = (node.attr.rope_scale_h > 0.0f) ? node.attr.rope_scale_h : 1.0f;
+            const float sw_sc = (node.attr.rope_scale_w > 0.0f) ? node.attr.rope_scale_w : 1.0f;
+
+            const Rope3dCacheKey r3k{L_per_b, T, H, W, d_t, d_h, d_w, rbase, st_sc, sh_sc, sw_sc, freqs};
             auto rit3 = rope3d_cache_.find(r3k);
             if (rit3 == rope3d_cache_.end()) {
                 if (rope3d_cache_.size() >= 16u) rope3d_cache_.clear();
@@ -7576,10 +7580,10 @@ public:
                 make_inv(d_t, ft); make_inv(d_h, fh); make_inv(d_w, fw);
                 for (int i = 0; i < L_per_b; ++i) {
                     const int pf  = i % thw;
-                    const double pt = static_cast<double>(pf / hw_g);
+                    const double pt = static_cast<double>(pf / hw_g) * static_cast<double>(st_sc);
                     const int rem   = pf % hw_g;
-                    const double ph = static_cast<double>(rem / W);
-                    const double pw = static_cast<double>(rem % W);
+                    const double ph = static_cast<double>(rem / W) * static_cast<double>(sh_sc);
+                    const double pw = static_cast<double>(rem % W) * static_cast<double>(sw_sc);
                     float* ct = entry.cos_tab.data() + static_cast<size_t>(i) * static_cast<size_t>(total_half);
                     float* st = entry.sin_tab.data() + static_cast<size_t>(i) * static_cast<size_t>(total_half);
                     for (int j = 0; j < ht; ++j)   { ct[j]            = static_cast<float>(std::cos(pt * ft[j])); st[j]            = static_cast<float>(std::sin(pt * ft[j])); }
@@ -9818,11 +9822,13 @@ private:
         int             L = 0, T = 0, H = 0, W = 0;
         int             d_t = 0, d_h = 0, d_w = 0;
         float           rbase = 10000.0f;
+        float           scale_t = 1.0f, scale_h = 1.0f, scale_w = 1.0f;
         const Tensor2D* freqs = nullptr;
         bool operator==(const Rope3dCacheKey& o) const noexcept {
             return L == o.L && T == o.T && H == o.H && W == o.W &&
                    d_t == o.d_t && d_h == o.d_h && d_w == o.d_w &&
-                   rbase == o.rbase && freqs == o.freqs;
+                   rbase == o.rbase && scale_t == o.scale_t && scale_h == o.scale_h && scale_w == o.scale_w &&
+                   freqs == o.freqs;
         }
     };
     struct Rope3dCacheKeyHash {
@@ -9832,6 +9838,7 @@ private:
             mix(static_cast<size_t>(k.T)); mix(static_cast<size_t>(k.H)); mix(static_cast<size_t>(k.W));
             mix(static_cast<size_t>(k.d_t)); mix(static_cast<size_t>(k.d_h)); mix(static_cast<size_t>(k.d_w));
             mix(std::hash<float>{}(k.rbase));
+            mix(std::hash<float>{}(k.scale_t)); mix(std::hash<float>{}(k.scale_h)); mix(std::hash<float>{}(k.scale_w));
             mix(std::hash<const void*>{}(k.freqs));
             return h;
         }

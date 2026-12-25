@@ -535,6 +535,9 @@ inline nlohmann::json to_json_op_attr(const OpAttr& a) {
         {"rope_dim_t", a.rope_dim_t},
         {"rope_dim_h", a.rope_dim_h},
         {"rope_dim_w", a.rope_dim_w},
+        {"rope_scale_t", finite_or_zero_f(a.rope_scale_t)},
+        {"rope_scale_h", finite_or_zero_f(a.rope_scale_h)},
+        {"rope_scale_w", finite_or_zero_f(a.rope_scale_w)},
         {"top_k", a.top_k},
         {"norm_topk", a.norm_topk},
         {"routed_scale", finite_or_zero_f(a.routed_scale)},
@@ -592,6 +595,9 @@ inline OpAttr from_json_op_attr(const nlohmann::json& j) {
     a.rope_dim_t        = j.value("rope_dim_t", 0);
     a.rope_dim_h        = j.value("rope_dim_h", 0);
     a.rope_dim_w        = j.value("rope_dim_w", 0);
+    a.rope_scale_t      = j.value("rope_scale_t", 1.0f);
+    a.rope_scale_h      = j.value("rope_scale_h", 1.0f);
+    a.rope_scale_w      = j.value("rope_scale_w", 1.0f);
     a.top_k             = j.value("top_k", 2);
     a.norm_topk         = j.value("norm_topk", true);
     a.routed_scale      = j.value("routed_scale", 1.0f);
@@ -1139,6 +1145,9 @@ inline uint64_t hash_compiled_ir(const CompiledIR& c) noexcept {
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.rope_dim_t));
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.rope_dim_h));
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.rope_dim_w));
+        fnv1a_mix_f32(h, op.attr.rope_scale_t);
+        fnv1a_mix_f32(h, op.attr.rope_scale_h);
+        fnv1a_mix_f32(h, op.attr.rope_scale_w);
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.top_k));
         fnv1a_mix_u64(h, static_cast<uint64_t>(op.attr.norm_topk ? 1 : 0));
         fnv1a_mix_f32(h, op.attr.routed_scale);

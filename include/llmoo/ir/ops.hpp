@@ -289,6 +289,9 @@ struct OpAttr {
     int   rope_dim_t     = 0;      // 3D RoPE temporal rotary dims (0 => auto Wan2.1 partition)
     int   rope_dim_h     = 0;      // 3D RoPE height rotary dims   (0 => auto Wan2.1 partition)
     int   rope_dim_w     = 0;      // 3D RoPE width rotary dims    (0 => auto Wan2.1 partition)
+    float rope_scale_t   = 1.0f;   // 3D RoPE temporal fractional coord scale (1.0=integer; LTX=stride_t/fps)
+    float rope_scale_h   = 1.0f;   // 3D RoPE height fractional coord scale   (1.0=integer; LTX fractional)
+    float rope_scale_w   = 1.0f;   // 3D RoPE width fractional coord scale    (1.0=integer; LTX fractional)
     int   top_k             = 2;     // TOPK: number of selected experts K
     bool  norm_topk         = true;  // TOPK: normalize selected weights to sum to 1
     float routed_scale      = 1.0f;  // TOPK: scaling multiplier on selected weights

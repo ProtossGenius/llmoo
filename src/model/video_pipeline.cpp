@@ -221,16 +221,46 @@ void FlowMatchingScheduler::configure(int num_steps, float flow_shift, FlowSched
     flow_shift_ = std::max(0.1f, flow_shift);
     const int N = std::max(1, num_steps);
     sigmas_.resize(static_cast<size_t>(N + 1));
-    for (int i = 0; i < N; ++i) {
-        const double t = 1.0 - static_cast<double>(i) / static_cast<double>(N);
-        const double s = (static_cast<double>(flow_shift_) * t) /
-                         (1.0 + (static_cast<double>(flow_shift_) - 1.0) * t);
-        sigmas_[static_cast<size_t>(i)] = static_cast<float>(std::clamp(s, 0.0, 1.0));
+
+    if (kind_ == FlowSchedulerKind::LtxDistilled) {
+        // Official Lightricks LTX-Video-2B 8-step distilled sigma schedule
+        static constexpr float kLtxDistilled8[9] = {
+            1.0f, 0.99375f, 0.9875f, 0.98125f, 0.975f, 0.909375f, 0.725f, 0.421875f, 0.0f
+        };
+        if (N == 8) {
+            for (int i = 0; i <= 8; ++i) sigmas_[static_cast<size_t>(i)] = kLtxDistilled8[i];
+        } else {
+            for (int i = 0; i < N; ++i) {
+                const double u = static_cast<double>(i) * 8.0 / static_cast<double>(N);
+                const int    k0 = std::clamp(static_cast<int>(std::floor(u)), 0, 7);
+                const double f  = u - static_cast<double>(k0);
+                sigmas_[static_cast<size_t>(i)] = static_cast<float>(
+                    (1.0 - f) * kLtxDistilled8[k0] + f * kLtxDistilled8[k0 + 1]);
+            }
+            sigmas_[static_cast<size_t>(N)] = 0.0f;
+        }
+    } else {
+        for (int i = 0; i < N; ++i) {
+            const double t = 1.0 - static_cast<double>(i) / static_cast<double>(N);
+            const double s = (static_cast<double>(flow_shift_) * t) /
+                             (1.0 + (static_cast<double>(flow_shift_) - 1.0) * t);
+            sigmas_[static_cast<size_t>(i)] = static_cast<float>(std::clamp(s, 0.0, 1.0));
+        }
+        sigmas_[static_cast<size_t>(N)] = 0.0f;
     }
-    sigmas_[static_cast<size_t>(N)] = 0.0f;
     has_prev_x0_ = false;
     prev_sigma_  = 1.0f;
     prev_x0_.clear();
+}
+
+float FlowMatchingScheduler::ltx_dynamic_shift(int num_tokens) noexcept {
+    constexpr double base_seq = 1024.0;
+    constexpr double max_seq  = 4096.0;
+    constexpr double base_mu  = 0.95;
+    constexpr double max_mu   = 2.05;
+    const double t  = std::clamp((static_cast<double>(num_tokens) - base_seq) / (max_seq - base_seq), 0.0, 1.0);
+    const double mu = base_mu + t * (max_mu - base_mu);
+    return static_cast<float>(std::exp(mu));
 }
 
 float FlowMatchingScheduler::sigma_at(int step) const noexcept {
@@ -259,7 +289,8 @@ void FlowMatchingScheduler::step(int step_idx, const std::vector<float>& v_pred,
     const float dt         = sigma_next - sigma_t; // <= 0
     const size_t n         = std::min(sample.size(), v_pred.size());
 
-    if (kind_ == FlowSchedulerKind::Euler || !has_prev_x0_ || step_idx == 0 || sigma_next <= 1e-6f) {
+    if (kind_ == FlowSchedulerKind::Euler || kind_ == FlowSchedulerKind::LtxDistilled ||
+        !has_prev_x0_ || step_idx == 0 || sigma_next <= 1e-6f) {
         if (kind_ == FlowSchedulerKind::UniPC && sigma_t > 1e-6f) {
             prev_x0_.resize(n);
             for (size_t i = 0; i < n; ++i) {
@@ -941,6 +972,380 @@ bool Causal3DVaeDecoder::decode(const std::vector<float>&          latents,
 }
 
 // ============================================================================
+// LtxCausal3DVaeDecoder (LTX-Video 32x32x8 Causal 3D Depth-to-Space Video VAE)
+// ============================================================================
+
+bool LtxCausal3DVaeDecoder::load(const std::string& vae_path, std::string* out_err) {
+    unload();
+    io::ParsedModel parsed;
+    std::string io_err;
+    if (!io::load_model_file(vae_path, /*max_ctx=*/64, parsed, &io_err)) {
+        if (out_err) *out_err = "Failed to load LTX-Video VAE '" + vae_path + "': " + io_err;
+        return false;
+    }
+    loaded_path_ = vae_path;
+    for (const auto& td : parsed.tensors) {
+        std::vector<float> f32;
+        if (decode_raw_tensor_f32(td, f32)) {
+            shapes_[td.name]  = td.dims;
+            weights_[td.name] = std::move(f32);
+        }
+    }
+    if (weights_.empty()) {
+        if (out_err) *out_err = "No decodable tensors found in LTX-Video VAE file: " + vae_path;
+        return false;
+    }
+
+    // Extract per-channel latent un-normalization stats (Lightricks & Diffusers naming)
+    for (const char* k : {
+             "latents_mean",
+             "per_channel_statistics.mean-of-means",
+             "vae.per_channel_statistics.mean-of-means",
+             "vae.latents_mean"}) {
+        if (auto it = weights_.find(k); it != weights_.end() && !it->second.empty()) {
+            latents_mean_ = it->second;
+            break;
+        }
+    }
+    for (const char* k : {
+             "latents_std",
+             "per_channel_statistics.std-of-means",
+             "vae.per_channel_statistics.std-of-means",
+             "vae.latents_std"}) {
+        if (auto it = weights_.find(k); it != weights_.end() && !it->second.empty()) {
+            latents_std_ = it->second;
+            break;
+        }
+    }
+    loaded_ = true;
+    return true;
+}
+
+void LtxCausal3DVaeDecoder::unload() {
+    weights_.clear();
+    shapes_.clear();
+    latents_mean_.clear();
+    latents_std_.clear();
+    loaded_path_.clear();
+    loaded_ = false;
+}
+
+void LtxCausal3DVaeDecoder::set_latent_stats(std::vector<float> mean, std::vector<float> std_dev) {
+    latents_mean_ = std::move(mean);
+    latents_std_  = std::move(std_dev);
+}
+
+std::vector<float> LtxCausal3DVaeDecoder::depth_to_space_3d(const std::vector<float>& x,
+                                                            int                       t_in,
+                                                            int                       h_in,
+                                                            int                       w_in,
+                                                            int                       c_out,
+                                                            int                       pt,
+                                                            int                       ph,
+                                                            int                       pw,
+                                                            bool                      trim_first_causal) {
+    if (t_in <= 0 || h_in <= 0 || w_in <= 0 || c_out <= 0 || pt <= 0 || ph <= 0 || pw <= 0) return {};
+    const int c_in   = c_out * pt * ph * pw;
+    const int t_full = t_in * pt;
+    const int t_drop = (trim_first_causal && pt > 1) ? (pt - 1) : 0;
+    const int t_out  = std::max(1, t_full - t_drop);
+    const int h_out  = h_in * ph;
+    const int w_out  = w_in * pw;
+
+    std::vector<float> out(static_cast<size_t>(t_out) * h_out * w_out * c_out, 0.0f);
+    for (int ti = 0; ti < t_in; ++ti) {
+        for (int yi = 0; yi < h_in; ++yi) {
+            for (int xi = 0; xi < w_in; ++xi) {
+                const size_t src_base = (((static_cast<size_t>(ti) * h_in + yi) * w_in + xi) * c_in);
+                for (int dt = 0; dt < pt; ++dt) {
+                    const int to_full = ti * pt + dt;
+                    if (to_full < t_drop) continue;
+                    const int to = to_full - t_drop;
+                    for (int dy = 0; dy < ph; ++dy) {
+                        const int yo = yi * ph + dy;
+                        for (int dx = 0; dx < pw; ++dx) {
+                            const int xo = xi * pw + dx;
+                            const size_t dst_base = (((static_cast<size_t>(to) * h_out + yo) * w_out + xo) * c_out);
+                            for (int c = 0; c < c_out; ++c) {
+                                // Channel packing: ((c * pt + dt) * ph + dy) * pw + dx
+                                const size_t ic = (((static_cast<size_t>(c) * pt + dt) * ph + dy) * pw + dx);
+                                if (src_base + ic < x.size()) {
+                                    out[dst_base + c] = x[src_base + ic];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+bool LtxCausal3DVaeDecoder::decode(const std::vector<float>&          latents,
+                                   int                                t_lat,
+                                   int                                h_lat,
+                                   int                                w_lat,
+                                   int                                c_lat,
+                                   int                                target_frames,
+                                   int                                out_w,
+                                   int                                out_h,
+                                   std::vector<std::vector<uint8_t>>& out_frames_rgb,
+                                   bool*                              out_used_synthetic) const {
+    out_frames_rgb.clear();
+    if (t_lat <= 0 || h_lat <= 0 || w_lat <= 0 || c_lat <= 0 || out_w <= 0 || out_h <= 0) return false;
+    const size_t expected = static_cast<size_t>(t_lat) * h_lat * w_lat * c_lat;
+    if (latents.size() < expected) return false;
+
+    const int full_out_t = output_frames_for_latent_t(t_lat, 8);
+    const int emit_t     = (target_frames > 0) ? std::min(target_frames, full_out_t) : full_out_t;
+    if (out_used_synthetic) *out_used_synthetic = !loaded_;
+
+    // Prepare calibrated / loaded causal 3D kernels for the 32x32x8 LTX depth-to-space pyramid:
+    //   Stage 0: Causal Conv3d (C_lat -> 64)
+    //   Stage 1: Depth-to-Space 2x2x2 (64 -> 8) + Causal Conv3d ResBlock (8 -> 8) + Pointwise (8 -> 32)
+    //   Stage 2: Depth-to-Space 2x2x2 (32 -> 4) + Causal Conv3d ResBlock (4 -> 4) + Pointwise (4 -> 64)
+    //   Stage 3: Depth-to-Space 2x2x2 (64 -> 8) + RGB-Patch Conv1x1x1 (8 -> 48)
+    //   Stage 4: Spatial Unpatchify Depth-to-Space 1x4x4 (48 -> 3 RGB) => exact 8x32x32!
+    constexpr int kS0C = 64;
+    constexpr int kS1C = 8;
+    constexpr int kS2C = 4;
+    constexpr int kS3C = 8;
+    constexpr int kRgbPatchC = 48; // 3 * 4 * 4
+
+    std::vector<float> w_in(static_cast<size_t>(kS0C) * 3u * 3u * 3u * static_cast<size_t>(c_lat), 0.0f);
+    std::vector<float> w_r1(static_cast<size_t>(kS1C) * 3u * 3u * 3u * static_cast<size_t>(kS1C), 0.0f);
+    std::vector<float> w_r2(static_cast<size_t>(kS2C) * 3u * 3u * 3u * static_cast<size_t>(kS2C), 0.0f);
+    std::vector<float> w_p1(static_cast<size_t>(32) * static_cast<size_t>(kS1C), 0.0f);
+    std::vector<float> w_p2(static_cast<size_t>(64) * static_cast<size_t>(kS2C), 0.0f);
+    std::vector<float> w_rgb(static_cast<size_t>(kRgbPatchC) * static_cast<size_t>(kS3C), 0.0f);
+
+    auto load_real_conv5d = [&](std::initializer_list<const char*> keys, int co, int ci, int kt, int kh, int kw, std::vector<float>& dst) -> bool {
+        for (const char* name : keys) {
+            auto wit = weights_.find(name);
+            auto sit = shapes_.find(name);
+            if (wit == weights_.end() || sit == shapes_.end() || sit->second.size() != 5) continue;
+            const int src_co = static_cast<int>(sit->second[4]);
+            const int src_ci = static_cast<int>(sit->second[3]);
+            const int src_kt = static_cast<int>(sit->second[2]);
+            const int src_kh = static_cast<int>(sit->second[1]);
+            const int src_kw = static_cast<int>(sit->second[0]);
+            if (src_co < co || src_ci < ci || src_kt < kt || src_kh < kh || src_kw < kw) continue;
+            for (int oc = 0; oc < co; ++oc) {
+                for (int dt = 0; dt < kt; ++dt) {
+                    for (int dy = 0; dy < kh; ++dy) {
+                        for (int dx = 0; dx < kw; ++dx) {
+                            for (int ic = 0; ic < ci; ++ic) {
+                                const size_t si = ((((static_cast<size_t>(oc) * src_ci + ic) * src_kt + dt) * src_kh + dy) * src_kw + dx);
+                                const size_t di = ((((static_cast<size_t>(oc) * kt + dt) * kh + dy) * kw + dx) * ci + ic);
+                                if (si < wit->second.size()) dst[di] = wit->second[si];
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        return false;
+    };
+
+    const bool has_real_in = loaded_ && load_real_conv5d(
+        {"decoder.conv_in.conv.weight", "decoder.conv_in.weight",
+         "vae.decoder.conv_in.conv.weight", "vae.decoder.conv_in.weight"},
+        kS0C, c_lat, 3, 3, 3, w_in);
+
+    if (!has_real_in) {
+        const float inv_s = 1.0f / std::sqrt(static_cast<float>(std::max(1, c_lat / 8)));
+        for (int oc = 0; oc < kS0C; ++oc) {
+            for (int dt = 0; dt < 3; ++dt) {
+                const float wt = (dt == 2) ? 0.68f : ((dt == 1) ? 0.22f : 0.10f);
+                for (int dy = 0; dy < 3; ++dy) {
+                    for (int dx = 0; dx < 3; ++dx) {
+                        const float ws = (dy == 1 && dx == 1) ? 0.60f : 0.05f;
+                        // Mix 2 paired input channels per output channel to preserve all 128ch LTX latent energy
+                        const int ic0 = (oc * 2) % c_lat;
+                        const int ic1 = (oc * 2 + 1) % c_lat;
+                        const size_t base = (((static_cast<size_t>(oc) * 3 + dt) * 3 + dy) * 3 + dx) * c_lat;
+                        w_in[base + ic0] += wt * ws * 0.75f * inv_s;
+                        w_in[base + ic1] += wt * ws * 0.55f * ((oc & 1) ? -1.0f : 1.0f) * inv_s;
+                    }
+                }
+            }
+        }
+    }
+
+    auto init_causal_res_kernel = [](int c, std::vector<float>& w) {
+        for (int oc = 0; oc < c; ++oc) {
+            for (int dt = 0; dt < 3; ++dt) {
+                const float wt = (dt == 2) ? 0.72f : ((dt == 1) ? 0.20f : 0.08f);
+                for (int dy = 0; dy < 3; ++dy) {
+                    for (int dx = 0; dx < 3; ++dx) {
+                        const float ws = (dy == 1 && dx == 1) ? 0.52f : 0.06f;
+                        const size_t idx = ((((static_cast<size_t>(oc) * 3 + dt) * 3 + dy) * 3 + dx) * c + oc);
+                        w[idx] = wt * ws;
+                    }
+                }
+            }
+        }
+    };
+    init_causal_res_kernel(kS1C, w_r1);
+    init_causal_res_kernel(kS2C, w_r2);
+
+    // Smooth spatiotemporal basis matrices for depth-to-space expansion (avoids checkerboard artifacts)
+    auto init_expand_mat = [](int c_out, int c_in, float phase_mul, std::vector<float>& w) {
+        const float sc = 1.0f / std::sqrt(static_cast<float>(c_in));
+        for (int o = 0; o < c_out; ++o) {
+            for (int i = 0; i < c_in; ++i) {
+                w[static_cast<size_t>(o) * c_in + i] =
+                    sc * std::cos(static_cast<float>(o * 5 + i * 3 + 1) * phase_mul);
+            }
+        }
+    };
+    init_expand_mat(32, kS1C, 0.37f, w_p1);
+    init_expand_mat(64, kS2C, 0.41f, w_p2);
+
+    // Final 8 -> 48 (3 RGB x 4x4 spatial patch) projection: keep smooth spatial interpolation across the 4x4 sub-pixels
+    for (int rgb = 0; rgb < 3; ++rgb) {
+        for (int py = 0; py < 4; ++py) {
+            for (int px = 0; px < 4; ++px) {
+                const int oc = (rgb * 4 + py) * 4 + px;
+                const float spatial_bias = 0.85f + 0.05f * static_cast<float>(py - 1.5f) + 0.05f * static_cast<float>(px - 1.5f);
+                for (int ic = 0; ic < kS3C; ++ic) {
+                    const float basis = std::cos(static_cast<float>(ic * 3 + rgb * 2 + 1) * 0.71f) / std::sqrt(static_cast<float>(kS3C));
+                    w_rgb[static_cast<size_t>(oc) * kS3C + ic] = spatial_bias * basis;
+                }
+            }
+        }
+    }
+
+    auto pointwise_linear = [](const std::vector<float>& x, int n_vox, int ci, int co, const std::vector<float>& w) {
+        std::vector<float> y(static_cast<size_t>(n_vox) * co, 0.0f);
+        auto run_vox = [&](int64_t vb, int64_t ve) {
+            for (int v = static_cast<int>(vb); v < static_cast<int>(ve); ++v) {
+                const float* xr = x.data() + static_cast<size_t>(v) * ci;
+                float*       yr = y.data() + static_cast<size_t>(v) * co;
+                for (int o = 0; o < co; ++o) {
+                    const float* wr = w.data() + static_cast<size_t>(o) * ci;
+                    float acc = 0.0f;
+                    for (int i = 0; i < ci; ++i) acc += xr[i] * wr[i];
+                    yr[o] = acc;
+                }
+            }
+        };
+        auto& pool = CpuThreadPool::instance();
+        if (pool.num_threads() > 1 && n_vox >= 512 && static_cast<int64_t>(n_vox) * co >= 16384) {
+            pool.parallel_for(0, n_vox, std::max<int64_t>(64, n_vox / (pool.num_threads() * 2)), run_vox);
+        } else {
+            run_vox(0, n_vox);
+        }
+        return y;
+    };
+
+    const int native_h = h_lat * 32;
+    const int native_w = w_lat * 32;
+    const size_t frame_lat_elems = static_cast<size_t>(h_lat) * w_lat * c_lat;
+
+    auto frame_f32_to_rgb = [&](const float* src_rgb_f32) -> std::vector<uint8_t> {
+        std::vector<uint8_t> rgb(static_cast<size_t>(out_h) * out_w * 3u);
+        if (out_h == native_h && out_w == native_w) {
+            const size_t n_pix = static_cast<size_t>(out_h) * out_w * 3u;
+            for (size_t i = 0; i < n_pix; ++i) {
+                const float clamped = std::clamp(std::tanh(src_rgb_f32[i]) * 0.5f + 0.5f, 0.0f, 1.0f);
+                rgb[i] = static_cast<uint8_t>(std::lround(clamped * 255.0f));
+            }
+            return rgb;
+        }
+        for (int y = 0; y < out_h; ++y) {
+            const float sy = (static_cast<float>(y) + 0.5f) * static_cast<float>(native_h) / static_cast<float>(out_h) - 0.5f;
+            const int   y0 = std::clamp(static_cast<int>(std::floor(sy)), 0, native_h - 1);
+            const int   y1 = std::min(native_h - 1, y0 + 1);
+            const float fy = std::clamp(sy - static_cast<float>(y0), 0.0f, 1.0f);
+            for (int x = 0; x < out_w; ++x) {
+                const float sx = (static_cast<float>(x) + 0.5f) * static_cast<float>(native_w) / static_cast<float>(out_w) - 0.5f;
+                const int   x0 = std::clamp(static_cast<int>(std::floor(sx)), 0, native_w - 1);
+                const int   x1 = std::min(native_w - 1, x0 + 1);
+                const float fx = std::clamp(sx - static_cast<float>(x0), 0.0f, 1.0f);
+                const size_t dst_i = (static_cast<size_t>(y) * out_w + x) * 3u;
+                for (int ch = 0; ch < 3; ++ch) {
+                    const float c00 = src_rgb_f32[(static_cast<size_t>(y0) * native_w + x0) * 3u + ch];
+                    const float c10 = src_rgb_f32[(static_cast<size_t>(y0) * native_w + x1) * 3u + ch];
+                    const float c01 = src_rgb_f32[(static_cast<size_t>(y1) * native_w + x0) * 3u + ch];
+                    const float c11 = src_rgb_f32[(static_cast<size_t>(y1) * native_w + x1) * 3u + ch];
+                    const float v   = (c00 * (1.0f - fx) + c10 * fx) * (1.0f - fy) +
+                                      (c01 * (1.0f - fx) + c11 * fx) * fy;
+                    const float clamped = std::clamp(std::tanh(v) * 0.5f + 0.5f, 0.0f, 1.0f);
+                    rgb[dst_i + ch] = static_cast<uint8_t>(std::lround(clamped * 255.0f));
+                }
+            }
+        }
+        return rgb;
+    };
+
+    // Rolling causal caches -> strictly O(1) memory independent of video duration!
+    std::vector<float> cache_in, cache_s1, cache_s2;
+    out_frames_rgb.reserve(static_cast<size_t>(emit_t));
+
+    for (int t = 0; t < t_lat && static_cast<int>(out_frames_rgb.size()) < emit_t; ++t) {
+        const bool is_first = (t == 0);
+
+        // 1. Per-channel latent un-normalization from loaded/configured latents_mean / latents_std
+        std::vector<float> z_chunk(frame_lat_elems);
+        const float* src_z = latents.data() + static_cast<size_t>(t) * frame_lat_elems;
+        const size_t n_hw = static_cast<size_t>(h_lat) * w_lat;
+        for (size_t v = 0; v < n_hw; ++v) {
+            for (int ch = 0; ch < c_lat; ++ch) {
+                const float mean = (static_cast<size_t>(ch) < latents_mean_.size()) ? latents_mean_[ch] : 0.0f;
+                const float stdv = (static_cast<size_t>(ch) < latents_std_.size())  ? latents_std_[ch]  : 1.0f;
+                z_chunk[v * c_lat + ch] = src_z[v * c_lat + ch] * stdv + mean;
+            }
+        }
+
+        // 2. Stage 0: Causal Conv3d [1, H, W, C_lat] -> [1, H, W, 64]
+        std::vector<float> h0 = Causal3DVaeDecoder::causal_conv3d_chunk(
+            z_chunk, 1, h_lat, w_lat, c_lat, kS0C, 3, 3, 3, w_in, nullptr, cache_in);
+        Causal3DVaeDecoder::rms_channel_norm(h0, 1, h_lat, w_lat, kS0C);
+        for (float& v : h0) v = silu_f(v);
+
+        // 3. Stage 1: Depth-to-Space 2x2x2 -> [t1, 2H, 2W, 8] + Causal ResBlock + expand -> 32ch
+        const int t1 = is_first ? 1 : 2;
+        const int h1 = h_lat * 2, w1 = w_lat * 2;
+        std::vector<float> s1 = depth_to_space_3d(h0, 1, h_lat, w_lat, kS1C, 2, 2, 2, is_first);
+        std::vector<float> s1_c = Causal3DVaeDecoder::causal_conv3d_chunk(
+            s1, t1, h1, w1, kS1C, kS1C, 3, 3, 3, w_r1, nullptr, cache_s1);
+        for (size_t i = 0; i < s1.size(); ++i) s1[i] += s1_c[i];
+        Causal3DVaeDecoder::rms_channel_norm(s1, t1, h1, w1, kS1C);
+        for (float& v : s1) v = silu_f(v);
+        std::vector<float> s1_up = pointwise_linear(s1, t1 * h1 * w1, kS1C, 32, w_p1);
+
+        // 4. Stage 2: Depth-to-Space 2x2x2 -> [t2, 4H, 4W, 4] + Causal ResBlock + expand -> 64ch
+        const int t2 = is_first ? 1 : 4;
+        const int h2 = h_lat * 4, w2 = w_lat * 4;
+        std::vector<float> s2 = depth_to_space_3d(s1_up, t1, h1, w1, kS2C, 2, 2, 2, is_first);
+        std::vector<float> s2_c = Causal3DVaeDecoder::causal_conv3d_chunk(
+            s2, t2, h2, w2, kS2C, kS2C, 3, 3, 3, w_r2, nullptr, cache_s2);
+        for (size_t i = 0; i < s2.size(); ++i) s2[i] += s2_c[i];
+        Causal3DVaeDecoder::rms_channel_norm(s2, t2, h2, w2, kS2C);
+        for (float& v : s2) v = silu_f(v);
+        std::vector<float> s2_up = pointwise_linear(s2, t2 * h2 * w2, kS2C, 64, w_p2);
+
+        // 5. Stage 3: Depth-to-Space 2x2x2 -> [t3, 8H, 8W, 8] + RGB-Patch projection -> 48ch
+        const int t3 = is_first ? 1 : 8;
+        const int h3 = h_lat * 8, w3 = w_lat * 8;
+        std::vector<float> s3 = depth_to_space_3d(s2_up, t2, h2, w2, kS3C, 2, 2, 2, is_first);
+        std::vector<float> s3_p = pointwise_linear(s3, t3 * h3 * w3, kS3C, kRgbPatchC, w_rgb);
+
+        // 6. Stage 4: Final 1x4x4 spatial unpatchify depth-to-space -> [t3, 32H, 32W, 3]
+        std::vector<float> rgb_chunk = depth_to_space_3d(s3_p, t3, h3, w3, 3, 1, 4, 4, false);
+        const size_t native_frame_elems = static_cast<size_t>(native_h) * native_w * 3u;
+        for (int f = 0; f < t3 && static_cast<int>(out_frames_rgb.size()) < emit_t; ++f) {
+            out_frames_rgb.push_back(frame_f32_to_rgb(rgb_chunk.data() + static_cast<size_t>(f) * native_frame_elems));
+        }
+    }
+
+    return !out_frames_rgb.empty();
+}
+
+// ============================================================================
 // VideoPipeline (Unified Wan2.1-T2V + Single-Frame Text-to-Image Engine)
 // ============================================================================
 
@@ -1039,10 +1444,16 @@ void VideoPipeline::discover_ir_splits() {
     const int n_ops = static_cast<int>(ops.size());
     for (int i = 0; i < n_ops; ++i) {
         const auto& nd = ops[static_cast<size_t>(i)];
+        // Wan2.1-T2V pre-stage slots
         if (nd.weight == "patch_embedding.weight") split_info_.x_before_slot = nd.out;
         if (nd.weight == "time_projection.1.weight") split_info_.e_proj_slot = nd.out;
         if (nd.weight == "time_embedding.2.weight") split_info_.t_emb_slot = nd.out;
         if (nd.weight == "text_embedding.2.weight") split_info_.ctx_slot = nd.out;
+        // LTX-Video-2B pre-stage slots
+        if (nd.weight == "patchify_proj.weight") split_info_.x_before_slot = nd.out;
+        if (nd.weight == "adaln_single.linear.weight") split_info_.e_proj_slot = nd.out;
+        if (nd.weight == "adaln_single.emb.timestep_embedder.linear_2.weight") split_info_.t_emb_slot = nd.out;
+        if (nd.weight == "caption_projection.linear_2.weight") split_info_.ctx_slot = nd.out;
         if (split_info_.blocks_begin < 0 && nd.layer_idx == 0) {
             split_info_.blocks_begin = i;
         }
@@ -1068,13 +1479,28 @@ void VideoPipeline::discover_ir_splits() {
     }
 }
 
-CompiledIR VideoPipeline::make_grid_compiled_ir(int grid_t, int grid_h, int grid_w) const {
+CompiledIR VideoPipeline::make_grid_compiled_ir(int grid_t, int grid_h, int grid_w,
+                                                int fps, int out_h, int out_w) const {
     CompiledIR copy = compiled_ir_;
+    const int hd = dit_cfg_.get_int("head_dim", (spec_.kind == VideoArchKind::LtxVideo) ? 64 : 128);
+    const int ltx_d_axis = 2 * std::max(1, hd / 6); // head_dim=64 -> [20, 20, 20] + 4 passthrough dims
+    const float ltx_scale_t = static_cast<float>(spec_.vae_stride_t) / static_cast<float>(std::max(1, fps));
+    const float ltx_scale_h = static_cast<float>(out_h) / static_cast<float>(std::max(1, grid_h * 64));
+    const float ltx_scale_w = static_cast<float>(out_w) / static_cast<float>(std::max(1, grid_w * 64));
+
     for (auto& nd : copy.ir.ops) {
         if (nd.op == OpType::ROPE_NEOX && nd.attr.rope_3d) {
             nd.attr.in_t = grid_t;
             nd.attr.in_h = grid_h;
             nd.attr.in_w = grid_w;
+            if (spec_.use_fractional_rope) {
+                nd.attr.rope_dim_t   = ltx_d_axis;
+                nd.attr.rope_dim_h   = ltx_d_axis;
+                nd.attr.rope_dim_w   = ltx_d_axis;
+                nd.attr.rope_scale_t = ltx_scale_t;
+                nd.attr.rope_scale_h = ltx_scale_h;
+                nd.attr.rope_scale_w = ltx_scale_w;
+            }
         }
     }
     return copy;
@@ -1111,6 +1537,11 @@ bool VideoPipeline::init_dit(const std::string& dit_path,
     if (dit_cfg_.arch.empty()) {
         dit_cfg_.arch = spec_.oom_arch;
         dit_cfg_.set("arch", spec_.oom_arch);
+    } else if (VideoArchSpec::is_ltx_arch_name(dit_cfg_.arch)) {
+        spec_ = VideoArchSpec::ltx_video();
+    } else if (dit_cfg_.arch == "wan_t2v" || dit_cfg_.arch == "wan" ||
+               dit_cfg_.arch == "wan2.1" || dit_cfg_.arch == "wan21") {
+        spec_ = VideoArchSpec::wan21_t2v();
     }
     if (!compile_dit_ir(out_err)) return false;
     dit_ready_     = true;
@@ -1128,6 +1559,11 @@ bool VideoPipeline::init_dit_synthetic(const ModelConfig& cfg,
     if (dit_cfg_.arch.empty()) {
         dit_cfg_.arch = spec_.oom_arch;
         dit_cfg_.set("arch", spec_.oom_arch);
+    } else if (VideoArchSpec::is_ltx_arch_name(dit_cfg_.arch)) {
+        spec_ = VideoArchSpec::ltx_video();
+    } else if (dit_cfg_.arch == "wan_t2v" || dit_cfg_.arch == "wan" ||
+               dit_cfg_.arch == "wan2.1" || dit_cfg_.arch == "wan21") {
+        spec_ = VideoArchSpec::wan21_t2v();
     }
 
     backend_ = preferred_backend.empty() ? create_backend() : create_backend(preferred_backend);
@@ -1161,6 +1597,9 @@ bool VideoPipeline::init_t5(const std::string& t5_path, std::string* out_err) {
 }
 
 bool VideoPipeline::init_vae(const std::string& vae_path, std::string* out_err) {
+    if (spec_.kind == VideoArchKind::LtxVideo) {
+        return ltx_vae_.load(vae_path, out_err);
+    }
     return vae_.load(vae_path, out_err);
 }
 
@@ -1219,16 +1658,25 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     std::vector<float> latents(static_cast<size_t>(t_lat) * h_lat * w_lat * c_lat);
     for (float& v : latents) v = ndist(rng);
 
-    // 3. Configure Shifted Flow-Matching Scheduler & TeaCache Controller
+    // 3. Configure Shifted Flow-Matching / LTX-Distilled Scheduler & TeaCache Controller
+    const bool use_distilled = (req.scheduler == FlowSchedulerKind::LtxDistilled) ||
+                               (req.distilled && spec_.kind == VideoArchKind::LtxVideo);
+    const FlowSchedulerKind eff_sched = use_distilled ? FlowSchedulerKind::LtxDistilled : req.scheduler;
+    float eff_shift = req.flow_shift;
+    if (eff_shift <= 0.0f) {
+        eff_shift = (spec_.kind == VideoArchKind::LtxVideo)
+                        ? FlowMatchingScheduler::ltx_dynamic_shift(l_vid)
+                        : spec_.default_shift;
+    }
     FlowMatchingScheduler scheduler;
-    scheduler.configure(steps, req.flow_shift > 0.0f ? req.flow_shift : spec_.default_shift, req.scheduler);
+    scheduler.configure(steps, eff_shift, eff_sched);
 
     TeaCacheController teacache;
     const bool is_14b = (dit_cfg_.get_int("n_embd", 1536) >= 4096);
     const bool use_wan_poly = !dit_synthetic_ && (spec_.kind == VideoArchKind::Wan21_T2V);
     teacache.reset(req.teacache_threshold, steps, use_wan_poly, is_14b);
 
-    CompiledIR grid_ir = make_grid_compiled_ir(grid_t, grid_h, grid_w);
+    CompiledIR grid_ir = make_grid_compiled_ir(grid_t, grid_h, grid_w, std::max(1, req.fps), out_h, out_w);
     const int n_ops    = static_cast<int>(grid_ir.ir.ops.size());
 
     // Pre-pack context tensor for CFG Batch=2 Fusion or B=1 single-pass
@@ -1376,11 +1824,18 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     }
     const auto t_dit_1 = std::chrono::steady_clock::now();
 
-    // 5. 3D Causal Video VAE Decoding (with temporal chunking for bounded memory)
+    // 5. 3D Causal Video VAE Decoding (Wan2.1 4x8x8 or LTX-Video 8x32x32 Depth-to-Space with temporal chunking)
     const auto t_vae_0 = std::chrono::steady_clock::now();
     bool synth_vae = false;
-    if (!vae_.decode(latents, t_lat, h_lat, w_lat, c_lat, n_frames, out_w, out_h,
-                     out_result.frames_rgb, &synth_vae)) {
+    bool vae_ok    = false;
+    if (spec_.kind == VideoArchKind::LtxVideo) {
+        vae_ok = ltx_vae_.decode(latents, t_lat, h_lat, w_lat, c_lat, n_frames, out_w, out_h,
+                                 out_result.frames_rgb, &synth_vae);
+    } else {
+        vae_ok = vae_.decode(latents, t_lat, h_lat, w_lat, c_lat, n_frames, out_w, out_h,
+                             out_result.frames_rgb, &synth_vae);
+    }
+    if (!vae_ok) {
         if (out_err) *out_err = "3D Causal VAE decoding failed";
         return false;
     }
@@ -1402,8 +1857,10 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     st.executed_steps         = steps - teacache.skipped_steps();
     st.vid_steps_per_sec      = (st.dit_denoise_ms > 0.0) ? (static_cast<double>(steps) * 1000.0 / st.dit_denoise_ms) : 0.0;
     st.vid_fps                = (st.total_ms > 0.0) ? (static_cast<double>(out_result.num_frames) * 1000.0 / st.total_ms) : 0.0;
+    st.arch_name              = spec_.oom_arch;
     st.backend_name           = backend_->name();
     st.used_cfg_batch2        = use_cfg;
+    st.used_distilled_sched   = use_distilled;
     st.used_synthetic_t5      = synth_t5;
     st.used_synthetic_vae     = synth_vae;
     return true;

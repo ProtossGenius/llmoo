@@ -2482,7 +2482,7 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         res.set_content(os.str(), "application/json");
     });
 
-    // POST /v1/videos/generations (Unified Wan2.1 Text-to-Video & Single-Frame Text-to-Image)
+    // POST /v1/videos/generations (Unified Wan2.1 & LTX-Video-2B Text-to-Video + Single-Frame Text-to-Image)
     svr.Post("/v1/videos/generations", [resolve](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
@@ -2498,17 +2498,40 @@ void register_openai_routes_impl(httplib::Server&                      svr,
             return;
         }
 
-        const std::string prompt = body["prompt"].as_string();
+        const std::string prompt     = body["prompt"].as_string();
         const std::string neg_prompt = body["negative_prompt"].is_string() ? body["negative_prompt"].as_string() : "";
-        const std::string req_model = body["model"].is_string() ? body["model"].as_string() : "";
-        const std::string req_fmt   = body["format"].is_string() ? body["format"].as_string() : "";
+        const std::string req_model  = body["model"].is_string() ? body["model"].as_string() : "";
+        const std::string req_arch   = body["arch"].is_string() ? body["arch"].as_string() : "";
+        const std::string req_fmt    = body["format"].is_string() ? body["format"].as_string() : "";
+        const std::string req_sched  = body["scheduler"].is_string() ? body["scheduler"].as_string() : "";
+        const bool        distilled  = body["distilled"].as_bool(req_sched == "ltx_distilled" || req_sched == "distilled");
         auto target = resolve(req_model);
 
-        const int frames = std::clamp(static_cast<int>(body["frames"].as_int(5)), 1, 129);
+        bool use_ltx = (!req_arch.empty() && VideoArchSpec::is_ltx_arch_name(req_arch)) ||
+                       (req_arch.empty() && VideoArchSpec::is_ltx_arch_name(req_model));
+        ModelConfig loaded_video_cfg;
+        bool has_loaded_video_cfg = false;
+        if (target) {
+            target.touch();
+            std::lock_guard<std::mutex> lk(*target.mu);
+            const std::string& a = target.model->config().arch;
+            if (VideoArchSpec::is_ltx_arch_name(a)) {
+                if (req_arch.empty()) use_ltx = true;
+                loaded_video_cfg     = target.model->config();
+                has_loaded_video_cfg = true;
+            } else if (a == "wan_t2v" || a == "wan" || a == "wan2.1" || a == "wan21") {
+                loaded_video_cfg     = target.model->config();
+                has_loaded_video_cfg = true;
+            }
+        }
+
+        const VideoArchSpec vspec = use_ltx ? VideoArchSpec::ltx_video() : VideoArchSpec::wan21_t2v();
+        const int frames = std::clamp(static_cast<int>(body["frames"].as_int(use_ltx ? 9 : 5)), 1, 129);
         const int steps  = std::clamp(static_cast<int>(body["steps"].as_int(8)), 1, 100);
-        const int fps    = std::clamp(static_cast<int>(body["fps"].as_int(8)), 1, 60);
-        const float cfg_scale  = static_cast<float>(body["cfg_scale"].as_double(body["cfg"].as_double(5.0)));
-        const float flow_shift = static_cast<float>(body["shift"].as_double(5.0));
+        const int fps    = std::clamp(static_cast<int>(body["fps"].as_int(use_ltx ? 24 : 8)), 1, 60);
+        const float default_cfg = use_ltx ? (distilled ? 1.0f : 3.0f) : 5.0f;
+        const float cfg_scale  = static_cast<float>(body["cfg_scale"].as_double(body["cfg"].as_double(default_cfg)));
+        const float flow_shift = static_cast<float>(body["shift"].as_double(0.0));
         const float teacache   = static_cast<float>(body["teacache"].as_double(0.15));
         const uint64_t seed    = static_cast<uint64_t>(std::max<int64_t>(0, body["seed"].as_int(42)));
 
@@ -2527,28 +2550,25 @@ void register_openai_routes_impl(httplib::Server&                      svr,
             }
         }
 
-        VideoPipeline pipeline(VideoArchSpec::wan21_t2v());
+        VideoPipeline pipeline(vspec);
         std::string err;
         ModelConfig vcfg;
-        vcfg.arch = "wan_t2v";
-        vcfg.set("n_embd", 64);
-        vcfg.set("n_layer", 2);
-        vcfg.set("n_head", 4);
-        vcfg.set("head_dim", 16);
-        vcfg.set("n_ff", 128);
-        vcfg.set("patch_in_dim", 64);
-        vcfg.set("patch_out_dim", 64);
-        vcfg.set("time_dim", 64);
-        vcfg.set("text_dim", 64);
-        vcfg.set("rope_base", 10000.0);
-
-        if (target) {
-            target.touch();
-            std::lock_guard<std::mutex> lk(*target.mu);
-            const std::string& a = target.model->config().arch;
-            if (a == "wan_t2v" || a == "wan" || a == "wan2.1" || a == "wan21") {
-                vcfg = target.model->config();
-            }
+        if (has_loaded_video_cfg &&
+            ((use_ltx && VideoArchSpec::is_ltx_arch_name(loaded_video_cfg.arch)) ||
+             (!use_ltx && !VideoArchSpec::is_ltx_arch_name(loaded_video_cfg.arch)))) {
+            vcfg = loaded_video_cfg;
+        } else {
+            vcfg.arch = vspec.oom_arch;
+            vcfg.set("n_embd", 64);
+            vcfg.set("n_layer", 2);
+            vcfg.set("n_head", 4);
+            vcfg.set("head_dim", 16);
+            vcfg.set("n_ff", 128);
+            vcfg.set("patch_in_dim", use_ltx ? 128 : 64);
+            vcfg.set("patch_out_dim", use_ltx ? 128 : 64);
+            vcfg.set("time_dim", 64);
+            vcfg.set("text_dim", 64);
+            vcfg.set("rope_base", 10000.0);
         }
         if (!pipeline.init_dit_synthetic(vcfg, seed, "", &err)) {
             res.status = 500;
@@ -2567,6 +2587,15 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         vreq.cfg_scale          = cfg_scale;
         vreq.flow_shift         = flow_shift;
         vreq.teacache_threshold = teacache;
+        vreq.distilled          = distilled;
+        if (req_sched == "euler" || req_sched == "Euler") {
+            vreq.scheduler = FlowSchedulerKind::Euler;
+        } else if (distilled || (use_ltx && steps == 8 && req_sched.empty())) {
+            vreq.scheduler = FlowSchedulerKind::LtxDistilled;
+            vreq.distilled = true;
+        } else {
+            vreq.scheduler = FlowSchedulerKind::UniPC;
+        }
         vreq.seed               = seed;
 
         VideoGenerationResult vres;
@@ -2619,7 +2648,9 @@ void register_openai_routes_impl(httplib::Server&                      svr,
            << ",\"fps\":" << vres.fps
            << ",\"revised_prompt\":" << json_quote(prompt)
            << "}],\"metrics\":{"
-           << "\"teacache_skipped_steps\":" << vres.stats.teacache_skipped_steps
+           << "\"arch\":" << json_quote(vres.stats.arch_name)
+           << ",\"distilled\":" << (vres.stats.used_distilled_sched ? "true" : "false")
+           << ",\"teacache_skipped_steps\":" << vres.stats.teacache_skipped_steps
            << ",\"total_steps\":" << vres.stats.total_steps
            << ",\"executed_steps\":" << vres.stats.executed_steps
            << ",\"vid_steps_per_sec\":" << vres.stats.vid_steps_per_sec

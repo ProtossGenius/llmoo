@@ -21,40 +21,58 @@ enum class VideoArchKind : uint8_t {
 };
 
 enum class FlowSchedulerKind : uint8_t {
-    UniPC = 0, // 2nd-order multistep Flow-Matching UniPC-BH2 predictor-corrector
-    Euler = 1, // 1st-order Rectified Flow Euler ODE solver
+    UniPC        = 0, // 2nd-order multistep Flow-Matching UniPC-BH2 predictor-corrector
+    Euler        = 1, // 1st-order Rectified Flow Euler ODE solver
+    LtxDistilled = 2, // Official Lightricks LTX-Video-2B 8-step distilled sigma schedule
 };
 
 struct VideoArchSpec {
-    VideoArchKind kind             = VideoArchKind::Wan21_T2V;
-    std::string   oom_arch         = "wan_t2v";
-    int           latent_channels  = 16;
-    int           patch_t          = 1;
-    int           patch_h          = 2;
-    int           patch_w          = 2;
-    int           vae_stride_t     = 4;
-    int           vae_stride_h     = 8;
-    int           vae_stride_w     = 8;
-    int           time_dim         = 256;
-    int           text_dim         = 4096;
-    float         default_shift    = 5.0f;
+    VideoArchKind kind                = VideoArchKind::Wan21_T2V;
+    std::string   oom_arch            = "wan_t2v";
+    int           latent_channels     = 16;
+    int           patch_t             = 1;
+    int           patch_h             = 2;
+    int           patch_w             = 2;
+    int           vae_stride_t        = 4;
+    int           vae_stride_h        = 8;
+    int           vae_stride_w        = 8;
+    int           time_dim            = 256;
+    int           text_dim            = 4096;
+    float         default_shift       = 5.0f;
+    float         default_cfg         = 5.0f;
+    int           default_fps         = 16;
+    bool          use_fractional_rope = false;
 
     static VideoArchSpec wan21_t2v() { return VideoArchSpec{}; }
     static VideoArchSpec ltx_video() {
         VideoArchSpec s;
-        s.kind            = VideoArchKind::LtxVideo;
-        s.oom_arch        = "ltx_video";
-        s.latent_channels = 128;
-        s.patch_t         = 1;
-        s.patch_h         = 1;
-        s.patch_w         = 1;
-        s.vae_stride_t    = 8;
-        s.vae_stride_h    = 32;
-        s.vae_stride_w    = 32;
-        s.time_dim        = 256;
-        s.text_dim        = 4096;
-        s.default_shift   = 2.05f;
+        s.kind                = VideoArchKind::LtxVideo;
+        s.oom_arch            = "ltx_video";
+        s.latent_channels     = 128;
+        s.patch_t             = 1;
+        s.patch_h             = 1;
+        s.patch_w             = 1;
+        s.vae_stride_t        = 8;
+        s.vae_stride_h        = 32;
+        s.vae_stride_w        = 32;
+        s.time_dim            = 256;
+        s.text_dim            = 4096;
+        s.default_shift       = 2.05f;
+        s.default_cfg         = 3.0f;
+        s.default_fps         = 24;
+        s.use_fractional_rope = true;
         return s;
+    }
+
+    static bool is_ltx_arch_name(const std::string& name) noexcept {
+        return name == "ltx_video" || name == "ltxv" || name == "ltx" ||
+               name == "ltx-video" || name == "ltx-video-2b" || name == "ltx2b" ||
+               name.find("ltx") != std::string::npos || name.find("LTX") != std::string::npos;
+    }
+
+    static VideoArchSpec from_arch_name(const std::string& name) {
+        if (is_ltx_arch_name(name)) return ltx_video();
+        return wan21_t2v();
     }
 };
 
@@ -111,8 +129,11 @@ public:
     float timestep_at(int step) const noexcept { return sigma_at(step) * 1000.0f; }
     const std::vector<float>& sigmas() const noexcept { return sigmas_; }
 
-    // Wan2.1 sinusoidal timestep embedding [cos(t * f), sin(t * f)] of length `dim`
+    // Wan2.1 / LTX-Video sinusoidal timestep embedding [cos(t * f), sin(t * f)] of length `dim`
     static std::vector<float> sinusoidal_embedding(float timestep, int dim);
+
+    // LTX-Video token-count-dependent flow shift: exp(lerp(0.95, 2.05, clamp((L-1024)/3072, 0, 1)))
+    static float ltx_dynamic_shift(int num_tokens) noexcept;
 
     // Advance noisy latent `sample` from step `step` -> `step + 1` using predicted velocity `v_pred`.
     void step(int step_idx, const std::vector<float>& v_pred, std::vector<float>& sample);
@@ -223,6 +244,63 @@ private:
 };
 
 // ============================================================================
+// LTX-Video 32x32x8 Causal 3D Video VAE Decoder (Depth-to-Space + Chunked RAM)
+// ============================================================================
+class LtxCausal3DVaeDecoder {
+public:
+    bool load(const std::string& vae_path, std::string* out_err = nullptr);
+    void unload();
+    bool is_loaded() const noexcept { return loaded_; }
+    bool has_latent_stats() const noexcept { return !latents_mean_.empty() && !latents_std_.empty(); }
+
+    // Set explicit per-channel latent un-normalization stats (128ch mean & std)
+    void set_latent_stats(std::vector<float> mean, std::vector<float> std_dev);
+
+    // Exact LTX-Video 8x temporal compression: T_out = 1 + 8 * (T_lat - 1)
+    static int output_frames_for_latent_t(int t_lat, int stride_t = 8) noexcept {
+        return (t_lat <= 1) ? 1 : (1 + stride_t * (t_lat - 1));
+    }
+    static int latent_t_for_output_frames(int n_frames, int stride_t = 8) noexcept {
+        return (n_frames <= 1) ? 1 : (1 + (n_frames - 1 + stride_t - 1) / stride_t);
+    }
+
+    // 3D Spatiotemporal Depth-to-Space (Pixel-Shuffle) upsampling primitive:
+    // Input:  [t_in, h_in, w_in, c_out * pt * ph * pw]
+    // Output: [(trim_first_causal ? t_in*pt - (pt-1) : t_in*pt), h_in * ph, w_in * pw, c_out]
+    static std::vector<float> depth_to_space_3d(const std::vector<float>& x,
+                                                int                       t_in,
+                                                int                       h_in,
+                                                int                       w_in,
+                                                int                       c_out,
+                                                int                       pt,
+                                                int                       ph,
+                                                int                       pw,
+                                                bool                      trim_first_causal = false);
+
+    // Decode latent tensor `z` of shape [T_lat, H_lat, W_lat, C_lat=128] -> [T_out] RGB uint8 frames
+    // via 3x (2x2x2) causal spatiotemporal depth-to-space + 1x4x4 spatial unpatchify (32x32x8 total).
+    // Processes 1 latent frame chunk at a time with rolling causal caches for bounded peak RAM.
+    bool decode(const std::vector<float>&          latents,
+                int                                t_lat,
+                int                                h_lat,
+                int                                w_lat,
+                int                                c_lat,
+                int                                target_frames,
+                int                                out_w,
+                int                                out_h,
+                std::vector<std::vector<uint8_t>>& out_frames_rgb,
+                bool*                              out_used_synthetic = nullptr) const;
+
+private:
+    bool                                                  loaded_ = false;
+    std::string                                           loaded_path_;
+    std::vector<float>                                    latents_mean_;
+    std::vector<float>                                    latents_std_;
+    std::unordered_map<std::string, std::vector<float>>   weights_;
+    std::unordered_map<std::string, std::vector<int64_t>> shapes_;
+};
+
+// ============================================================================
 // High-Level Unified Text-to-Video (+ Single-Frame Text-to-Image) Pipeline
 // ============================================================================
 struct VideoGenerationRequest {
@@ -234,9 +312,10 @@ struct VideoGenerationRequest {
     int               steps                  = 20;
     int               fps                    = 16;
     float             cfg_scale              = 5.0f;
-    float             flow_shift             = 5.0f;
+    float             flow_shift             = 0.0f; // <=0 => arch default (Wan2.1=5.0, LTX=dynamic shift)
     float             teacache_threshold     = 0.15f;
     FlowSchedulerKind scheduler              = FlowSchedulerKind::UniPC;
+    bool              distilled              = false; // true => LTX-Video 8-step distilled schedule
     int               text_seq_len           = 32;
     uint64_t          seed                   = 42;
     bool              unload_t5_after_encode = true;
@@ -253,8 +332,10 @@ struct VideoGenStats {
     int         teacache_skipped_steps = 0;
     double      vid_steps_per_sec      = 0.0;
     double      vid_fps                = 0.0;
+    std::string arch_name;
     std::string backend_name;
     bool        used_cfg_batch2        = false;
+    bool        used_distilled_sched   = false;
     bool        used_synthetic_t5      = false;
     bool        used_synthetic_vae     = false;
 };
@@ -320,7 +401,7 @@ private:
 
     bool compile_dit_ir(std::string* out_err);
     void discover_ir_splits();
-    CompiledIR make_grid_compiled_ir(int grid_t, int grid_h, int grid_w) const;
+    CompiledIR make_grid_compiled_ir(int grid_t, int grid_h, int grid_w, int fps, int out_h, int out_w) const;
 
     VideoArchSpec            spec_;
     std::unique_ptr<Backend> backend_;
@@ -331,7 +412,8 @@ private:
     IrSplitInfo              split_info_;
     Umt5TextEncoder          t5_;
     Causal3DVaeDecoder       vae_;
-    bool                     dit_ready_    = false;
+    LtxCausal3DVaeDecoder    ltx_vae_;
+    bool                     dit_ready_     = false;
     bool                     dit_synthetic_ = false;
 };
 
