@@ -2535,7 +2535,7 @@ kernel void llmoo_fd_qkv_32(
 //    Register-paired sincos (0 tg_q/tg_k, -1 barrier), hoisted write_pos, fast::exp2,
 //    16-lane 2-tokens/SG half4 for HD=64, 128-bit uint4 K/V loads for HD=256!
 // ============================================================================
-template <uint HD>
+template <uint HD, bool USE_16LANE = false>
 [[kernel]] void fd_qk_rope_kv_gqa_tmpl(
     const device half*     q_raw    [[buffer(0)]],
     const device half*     k_raw    [[buffer(1)]],
@@ -2553,7 +2553,7 @@ template <uint HD>
 {
     constexpr uint HALF_HD = HD / 2u;
     constexpr uint N_SG_H  = HALF_HD / 32u; // 1 for HD=64, 2 for HD=128, 4 for HD=256
-    constexpr uint N_OUT   = (HD == 64u) ? 16u : 8u;
+    constexpr uint N_OUT   = (HD == 64u && USE_16LANE) ? 16u : 8u;
 
     threadgroup float tg_q_rot[HD];
     threadgroup float tg_k_rot[HD];
@@ -2641,9 +2641,9 @@ template <uint HD>
     const uint kv_len = (p.is_ring != 0u) ? metal::min(p.pos + 1u, p.ring_len) : (p.pos + 1u);
     const bool no_wrap = (p.is_ring == 0u || p.pos < p.ring_len);
     const uint loop_end = no_wrap ? p.pos : kv_len;
+    const uint self_tok = no_wrap ? p.pos : write_pos;
     const device half* k_base = kv_cache + size_t(kv_h) * p.kv_cap * HD;
     const device half* v_base = kv_cache + size_t(p.n_kv + kv_h) * p.kv_cap * HD;
-    uint eff_n_out = N_OUT;
 
     if (HD == 256u) {
         const threadgroup float4* qr4 = (const threadgroup float4*)tg_q_rot;
@@ -2664,7 +2664,7 @@ template <uint HD>
             o0 = metal::fma(float4(w), v0, o0 * alpha);
             o1 = metal::fma(float4(w), v1, o1 * alpha);
         }
-        if (sg == 0u) {
+        if (sg == (self_tok & 7u)) {
             float4 k0 = ((const threadgroup float4*)tg_k_rot)[lane * 2u];
             float4 k1 = ((const threadgroup float4*)tg_k_rot)[lane * 2u + 1u];
             float4 v0 = ((const threadgroup float4*)tg_v)[lane * 2u];
@@ -2695,7 +2695,7 @@ template <uint HD>
             l_sg = l_sg * alpha + w; m_sg = m_new;
             o0 = metal::fma(float4(w), v0, o0 * alpha);
         }
-        if (sg == 0u) {
+        if (sg == (self_tok & 7u)) {
             float4 k0 = ((const threadgroup float4*)tg_k_rot)[lane];
             float4 v0 = ((const threadgroup float4*)tg_v)[lane];
             float dot   = simd_sum(metal::dot(q0, k0));
@@ -2707,9 +2707,8 @@ template <uint HD>
         }
         ((threadgroup float4*)(tg_o + sg * 128u))[lane] = o0;
         if (lane == 0u) { tg_m[sg] = m_sg; tg_l[sg] = l_sg; }
-    } else {
-        // HD == 64 (8 SGs = 256th): 16 sub-groups of 16 lanes (half4 loads, max DRAM latency hiding!)
-        eff_n_out = 16u;
+    } else if (USE_16LANE) {
+        // HD == 64 long-KV (8 SGs = 256th): 16 sub-groups of 16 lanes (half4 loads, max DRAM latency hiding!)
         uint sub16 = sg * 2u + (lane >> 4);
         uint l16   = lane & 15u;
         float4 q0  = ((const threadgroup float4*)tg_q_rot)[l16];
@@ -2728,7 +2727,7 @@ template <uint HD>
             l_s = l_s * alpha + w; m_s = m_new;
             o0 = metal::fma(float4(w), v0, o0 * alpha);
         }
-        if (sub16 == 0u) {
+        if (sub16 == (self_tok & 15u)) {
             float4 k0 = ((const threadgroup float4*)tg_k_rot)[l16];
             float4 v0 = ((const threadgroup float4*)tg_v)[l16];
             float d = metal::dot(q0, k0);
@@ -2742,17 +2741,46 @@ template <uint HD>
         }
         ((threadgroup float4*)(tg_o + sub16 * 64u))[l16] = o0;
         if (l16 == 0u) { tg_m[sub16] = m_s; tg_l[sub16] = l_s; }
+    } else {
+        // HD == 64 short-KV (8 SGs = 256th): 32-lane single simd_sum + 2 KB tg_o + unrolled 8-iter epilogue!
+        float2 q0 = ((const threadgroup float2*)tg_q_rot)[lane];
+        float2 o0 = float2(0.0f);
+        float m_sg = -INFINITY, l_sg = 0.0f;
+        for (uint t = sg; t < loop_end; t += 8u) {
+            if (!no_wrap && t == write_pos) continue;
+            float2 k0 = float2(((const device half2*)(k_base + size_t(t) * 64u))[lane]);
+            float2 v0 = float2(((const device half2*)(v_base + size_t(t) * 64u))[lane]);
+            float dot   = simd_sum(metal::dot(q0, k0));
+            float m_new = metal::max(m_sg, dot);
+            float alpha = (m_sg == -INFINITY) ? 0.0f : metal::fast::exp2(m_sg - m_new);
+            float w     = metal::fast::exp2(dot - m_new);
+            l_sg = l_sg * alpha + w; m_sg = m_new;
+            o0 = metal::fma(float2(w), v0, o0 * alpha);
+        }
+        if (sg == (self_tok & 7u)) {
+            float2 k0 = ((const threadgroup float2*)tg_k_rot)[lane];
+            float2 v0 = ((const threadgroup float2*)tg_v)[lane];
+            float dot   = simd_sum(metal::dot(q0, k0));
+            float m_new = metal::max(m_sg, dot);
+            float alpha = (m_sg == -INFINITY) ? 0.0f : metal::fast::exp2(m_sg - m_new);
+            float w     = metal::fast::exp2(dot - m_new);
+            l_sg = l_sg * alpha + w; m_sg = m_new;
+            o0 = metal::fma(float2(w), v0, o0 * alpha);
+        }
+        ((threadgroup float2*)(tg_o + sg * 64u))[lane] = o0;
+        if (lane == 0u) { tg_m[sg] = m_sg; tg_l[sg] = l_sg; }
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (lid < HD) {
-        const uint n_act = metal::min(eff_n_out, kv_len);
         float m_glob = -INFINITY;
-        for (uint s = 0u; s < n_act; ++s) m_glob = metal::max(m_glob, tg_m[s]);
+        #pragma clang loop unroll(full)
+        for (uint s = 0u; s < N_OUT; ++s) m_glob = metal::max(m_glob, tg_m[s]);
         float l_glob = 0.0f;
         float acc    = 0.0f;
-        for (uint s = 0u; s < n_act; ++s) {
+        #pragma clang loop unroll(full)
+        for (uint s = 0u; s < N_OUT; ++s) {
             if (tg_l[s] > 0.0f) {
                 float sc = metal::fast::exp2(tg_m[s] - m_glob);
                 l_glob += tg_l[s] * sc;
@@ -2763,9 +2791,10 @@ template <uint HD>
     }
 }
 
-template [[host_name("llmoo_fd_qk_rope_kv_gqa_hd64")]]  [[kernel]] decltype(fd_qk_rope_kv_gqa_tmpl<64u>)  fd_qk_rope_kv_gqa_tmpl<64u>;
-template [[host_name("llmoo_fd_qk_rope_kv_gqa_hd128")]] [[kernel]] decltype(fd_qk_rope_kv_gqa_tmpl<128u>) fd_qk_rope_kv_gqa_tmpl<128u>;
-template [[host_name("llmoo_fd_qk_rope_kv_gqa_hd256")]] [[kernel]] decltype(fd_qk_rope_kv_gqa_tmpl<256u>) fd_qk_rope_kv_gqa_tmpl<256u>;
+template [[host_name("llmoo_fd_qk_rope_kv_gqa_hd64_s")]] [[kernel]] decltype(fd_qk_rope_kv_gqa_tmpl<64u, false>) fd_qk_rope_kv_gqa_tmpl<64u, false>;
+template [[host_name("llmoo_fd_qk_rope_kv_gqa_hd64_l")]] [[kernel]] decltype(fd_qk_rope_kv_gqa_tmpl<64u, true>)  fd_qk_rope_kv_gqa_tmpl<64u, true>;
+template [[host_name("llmoo_fd_qk_rope_kv_gqa_hd128")]]  [[kernel]] decltype(fd_qk_rope_kv_gqa_tmpl<128u, false>) fd_qk_rope_kv_gqa_tmpl<128u, false>;
+template [[host_name("llmoo_fd_qk_rope_kv_gqa_hd256")]]  [[kernel]] decltype(fd_qk_rope_kv_gqa_tmpl<256u, false>) fd_qk_rope_kv_gqa_tmpl<256u, false>;
 
 // ============================================================================
 // 9b. Hardware-Core-Saturating Race-Free Split-KV Flash-GQA for Long-Context Decode (HD=256)
@@ -7038,7 +7067,7 @@ struct LlmooDirectMetalPipelines {
         static std::once_flag once;
         std::call_once(once, [&]() {
             auto& d = mx::metal::device(s.device);
-            p.lib = d.get_library("llmoo_fast_decode_v30", []() {
+            p.lib = d.get_library("llmoo_fast_decode_v32", []() {
                 std::string src;
                 src.reserve(240000);
                 src += "#include <metal_stdlib>\n#include <metal_simdgroup>\n";
@@ -7049,10 +7078,10 @@ struct LlmooDirectMetalPipelines {
                 return src;
             });
             p.embed_scale_norm       = d.get_kernel("llmoo_fd_embed_scale_norm", p.lib);
-            p.qk_rope_kv_gqa_64_s    = p.get_spec(s, "llmoo_fd_qk_rope_kv_gqa_hd64", 21u, 0u, 0u);
-            p.qk_rope_kv_gqa_64_l    = p.get_spec(s, "llmoo_fd_qk_rope_kv_gqa_hd64", 21u, 0u, 1u);
-            p.qk_rope_kv_gqa_128     = p.get_spec(s, "llmoo_fd_qk_rope_kv_gqa_hd128", 22u, 0u, 0u);
-            p.qk_rope_kv_gqa_256     = p.get_spec(s, "llmoo_fd_qk_rope_kv_gqa_hd256", 23u, 0u, 0u);
+            p.qk_rope_kv_gqa_64_s    = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd64_s", p.lib);
+            p.qk_rope_kv_gqa_64_l    = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd64_l", p.lib);
+            p.qk_rope_kv_gqa_128     = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd128", p.lib);
+            p.qk_rope_kv_gqa_256     = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd256", p.lib);
             p.qk_rope_kv_gqa_256_sp1 = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd256_sp1", p.lib);
             p.qk_rope_kv_gqa_256_sp2 = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd256_sp2", p.lib);
             p.postnorm_res_prenorm   = d.get_kernel("llmoo_fd_postnorm_res_prenorm", p.lib);
@@ -7574,7 +7603,9 @@ public:
                     renc->setBytes(&ap, sizeof(ap), 3);
                     renc->dispatchThreadgroups(MTL::Size(op.n_head, 1, 1), MTL::Size(256, 1, 1));
                 } else {
-                    renc->setComputePipelineState(op.pso);
+                    MTL::ComputePipelineState* gqa_pso =
+                        (op.head_dim == 64u && kv_len >= 64u) ? pipes.qk_rope_kv_gqa_64_l : op.pso;
+                    renc->setComputePipelineState(gqa_pso);
                     set_buf(bufs[static_cast<size_t>(op.in0)], 0);
                     set_buf(bufs[static_cast<size_t>(op.in1)], 1);
                     set_buf(bufs[static_cast<size_t>(op.out1)], 2);
@@ -8064,7 +8095,9 @@ public:
                         enc.set_bytes(ap, 3);
                         enc.dispatch_threadgroups(MTL::Size(op.n_head, 1, 1), MTL::Size(256, 1, 1));
                     } else {
-                        enc.set_compute_pipeline_state(op.pso);
+                        MTL::ComputePipelineState* gqa_pso =
+                            (op.head_dim == 64u && kv_len >= 64u) ? pipes.qk_rope_kv_gqa_64_l : op.pso;
+                        enc.set_compute_pipeline_state(gqa_pso);
                         enc.set_input_array(bufs[static_cast<size_t>(op.in0)], 0);
                         enc.set_input_array(bufs[static_cast<size_t>(op.in1)], 1);
                         enc.set_input_array(bufs[static_cast<size_t>(op.out1)], 2);
@@ -11146,7 +11179,7 @@ public:
 
         // 标准 LLM（如 Qwen2 / Gemma-3）：
         // 1. Multi-step single-encoder GPU batching when !stop_on_eos && !on_token (eliminates per-token CB/Event/Fence gaps!)
-        // 2. Hardware-and-weight-parameterized chunk size keeps every CB <= ~30ms (watchdog-safe for 0.5B..70B+!)
+        // 2. Kick off chunk 0 with 1 step so the GPU starts immediately (~0.1 ms), then encode kChunk batches in the shadow of GPU execution!
         ensure_paired_kv_capacity(n_past + n_steps + 2);
 #if LLMOO_MLX_DIRECT_METAL
         if (!stop_on_eos && !on_token && n_steps > 1 && fd_state_ && sched_.decode_use_fast_decode && !profiling_enabled_) {
@@ -11154,17 +11187,19 @@ public:
             const double est_step_ms = std::max(0.5, static_cast<double>(fd_state_->total_weight_bytes) / (bw_gbps * 1e6));
             const int    kChunk      = std::clamp(static_cast<int>(16.0 / est_step_ms), 1, 8);
             if (kChunk > 1) {
-                int done = 0;
-                int c0   = std::min(kChunk, n_steps);
-                mx::array cur_chunk = run_fast_decode_batch(mx::array(&first_token, {1}, mx::int32), n_past, c0);
+                int done    = 0;
+                int cur_len = 1;
+                mx::array cur_chunk = run_fast_decode_batch(mx::array(&first_token, {1}, mx::int32), n_past, cur_len);
                 mx::async_eval(cur_chunk);
                 while (done < n_steps) {
-                    const int cur_len   = std::min(kChunk, n_steps - done);
                     const int next_done = done + cur_len;
+                    int nxt_len = 0;
                     std::optional<mx::array> nxt_chunk;
                     if (next_done < n_steps) {
-                        const int nxt_len   = std::min(kChunk, n_steps - next_done);
-                        mx::array last_tok  = mx::slice(cur_chunk, {cur_len - 1}, {cur_len});
+                        nxt_len = std::min({kChunk, cur_len * 2, n_steps - next_done});
+                        mx::array last_tok = (cur_len == 1)
+                                                 ? cur_chunk
+                                                 : mx::slice(cur_chunk, {cur_len - 1}, {cur_len});
                         nxt_chunk = run_fast_decode_batch(last_tok, n_past + next_done, nxt_len);
                         mx::async_eval(*nxt_chunk);
                     }
@@ -11172,7 +11207,10 @@ public:
                     const int32_t* ptr = cur_chunk.data<int32_t>();
                     for (int k = 0; k < cur_len; ++k) emit(ptr[k]);
                     done = next_done;
-                    if (nxt_chunk.has_value()) cur_chunk = std::move(*nxt_chunk);
+                    if (nxt_chunk.has_value()) {
+                        cur_chunk = std::move(*nxt_chunk);
+                        cur_len   = nxt_len;
+                    }
                 }
                 return true;
             }
