@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -18,6 +19,7 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -357,6 +359,64 @@ TEST(ServerPoolAndCliTest, UnifiedCliOomWithHashCommentsPositionalAndPipedStdin)
         EXPECT_EQ(rc, 0) << "Output: " << pipe_out;
         EXPECT_EQ(pipe_out, pos_out);
     }
+
+    // 3b. Positional prompt with an open non-TTY pipe on stdin (0 bytes written, simulating ssh without -n)
+    //     MUST NOT block waiting for EOF on stdin!
+#ifndef _WIN32
+    {
+        int in_pipe[2]  = {-1, -1};
+        int out_pipe[2] = {-1, -1};
+        ASSERT_EQ(::pipe(in_pipe), 0);
+        ASSERT_EQ(::pipe(out_pipe), 0);
+        pid_t pid = ::fork();
+        ASSERT_GE(pid, 0);
+        if (pid == 0) {
+            ::dup2(in_pipe[0], STDIN_FILENO);
+            ::dup2(out_pipe[1], STDOUT_FILENO);
+            int devnull = ::open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                ::dup2(devnull, STDERR_FILENO);
+                ::close(devnull);
+            }
+            ::close(in_pipe[0]);
+            ::close(in_pipe[1]);
+            ::close(out_pipe[0]);
+            ::close(out_pipe[1]);
+            ::setenv("LLMOO_NO_SERVER_PROXY", "1", 1);
+            ::execl(cli_bin.c_str(), cli_bin.c_str(),
+                    "--local", "--raw", "-n", "10",
+                    script_path.string().c_str(), "Once upon a time",
+                    static_cast<char*>(nullptr));
+            ::_exit(127);
+        }
+        // Keep in_pipe[1] intentionally OPEN (simulating non-TTY ssh stdin that never sends EOF)
+        ::close(in_pipe[0]);
+        ::close(out_pipe[1]);
+        int status = 0;
+        bool exited = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (std::chrono::steady_clock::now() < deadline) {
+            pid_t w = ::waitpid(pid, &status, WNOHANG);
+            if (w == pid) { exited = true; break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (!exited) {
+            ::kill(pid, SIGKILL);
+            ::waitpid(pid, &status, 0);
+        }
+        ::close(in_pipe[1]);
+        std::string non_tty_out;
+        char buf[512];
+        ssize_t nread = 0;
+        while ((nread = ::read(out_pipe[0], buf, sizeof(buf))) > 0) {
+            non_tty_out.append(buf, static_cast<size_t>(nread));
+        }
+        ::close(out_pipe[0]);
+        EXPECT_TRUE(exited) << "CLI hung waiting on open non-TTY stdin despite positional prompt!";
+        EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "Output: " << non_tty_out;
+        EXPECT_EQ(non_tty_out, pos_out);
+    }
+#endif
 
 #ifdef LLMOO_BENCH_BIN_PATH
     // 4. Verify `bench_llmoo --help` mentions Roofline & points users to `llmoo` CLI

@@ -31,6 +31,8 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -338,10 +340,26 @@ std::string format_mmss(int sec) {
     return std::string(buf);
 }
 
-bool is_stdin_piped() {
+bool is_stdin_piped(bool has_explicit_prompt = false) {
 #ifndef _WIN32
-    return ::isatty(STDIN_FILENO) == 0;
+    if (::isatty(STDIN_FILENO) != 0) return false;
+    if (!has_explicit_prompt) return true;
+    // When a prompt was already supplied via positional args / --prompt / --file,
+    // never block waiting on an open non-TTY stdin (e.g. ssh without -n or a parent
+    // holding a pipe write-end open). Only read stdin if it is a non-empty regular
+    // file redirection (`< file`) or a pipe with unread bytes already buffered.
+    struct stat st {};
+    if (::fstat(STDIN_FILENO, &st) != 0) return false;
+    if (S_ISREG(st.st_mode)) {
+        return st.st_size > 0;
+    }
+    if (S_ISFIFO(st.st_mode)) {
+        int avail = 0;
+        return (::ioctl(STDIN_FILENO, FIONREAD, &avail) == 0 && avail > 0);
+    }
+    return false;
 #else
+    (void)has_explicit_prompt;
     return false;
 #endif
 }
@@ -1820,7 +1838,7 @@ int cmd_run(int argc, char* argv[], int start_idx) {
         }
         std::string extra_input;
         if (!prompt_file.empty()) extra_input = read_file_text(expand_tilde(prompt_file));
-        if (is_stdin_piped()) {
+        if (is_stdin_piped(!instruction.empty() || !extra_input.empty())) {
             std::string piped = read_all_stdin();
             if (!piped.empty()) {
                 if (!extra_input.empty()) extra_input += "\n\n";
@@ -1996,7 +2014,7 @@ int cmd_run(int argc, char* argv[], int start_idx) {
             std::fprintf(stderr, "[llmoo] Warning: prompt file '%s' is empty or unreadable\n", prompt_file.c_str());
         }
     }
-    if (is_stdin_piped()) {
+    if (is_stdin_piped(!instruction.empty() || !extra_input.empty())) {
         std::string piped = read_all_stdin();
         if (!piped.empty()) {
             if (!extra_input.empty()) extra_input += "\n\n";

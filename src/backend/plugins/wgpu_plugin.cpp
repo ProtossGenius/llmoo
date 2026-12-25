@@ -52,8 +52,8 @@ struct WgpuPluginTraits {
             const auto& tv = tensors[i];
             if (!tv.name) continue;
             if (!allow_set.empty() && allow_set.find(tv.name) == allow_set.end()) continue;
-            // Fall back to standard ParsedModel path when MLX affine scales/biases are attached
-            if (tv.mlx_affine_enabled != 0) return false;
+            // Fall back to standard ParsedModel path when MLX affine or FP8 sidecars are attached
+            if (tv.mlx_affine_enabled != 0 || tv.fp8_quant_enabled != 0) return false;
             llmoo::WgpuRawTensorDesc d;
             d.name   = tv.name;
             const int nd = std::clamp(static_cast<int>(tv.n_dims), 0, 4);

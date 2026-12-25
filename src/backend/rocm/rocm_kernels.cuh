@@ -5985,4 +5985,296 @@ __global__ void gemv_splitk_reduce_kernel(const float* __restrict__ part_out,
     y[row] = acc;
 }
 
+// ============================================================================
+// Video DiT & Quantized Safetensors Kernels (ADD_SCALAR, CONCAT, Broadcast EW,
+// 3D Axial/Fractional RoPE, Batched FP16 TC Attention Pack/Softmax/Unpack, ST Embedding)
+// ============================================================================
+__global__ void add_scalar_f32_kernel(const float* __restrict__ x,
+                                      float scalar,
+                                      float* __restrict__ out,
+                                      int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = x[i] + scalar;
+}
+
+__global__ void concat_last_dim_f32_kernel(const float* __restrict__ in0, int d0,
+                                           const float* __restrict__ in1, int d1,
+                                           const float* __restrict__ in2, int d2,
+                                           float* __restrict__ out,
+                                           int rows) {
+    const int    out_d = d0 + d1 + d2;
+    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(out_d);
+    const size_t idx   = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int r = static_cast<int>(idx / static_cast<size_t>(out_d));
+    const int c = static_cast<int>(idx % static_cast<size_t>(out_d));
+    if (c < d0) {
+        out[idx] = in0[static_cast<size_t>(r) * static_cast<size_t>(d0) + c];
+    } else if (c < d0 + d1) {
+        out[idx] = in1[static_cast<size_t>(r) * static_cast<size_t>(d1) + (c - d0)];
+    } else {
+        out[idx] = in2[static_cast<size_t>(r) * static_cast<size_t>(d2) + (c - d0 - d1)];
+    }
+}
+
+__global__ void ew_binary_broadcast_f32_kernel(const float* __restrict__ a, int a_rows,
+                                               const float* __restrict__ b, int b_rows,
+                                               float* __restrict__ out,
+                                               int out_rows, int cols, int batch_B, int mode) {
+    const size_t total = static_cast<size_t>(out_rows) * static_cast<size_t>(cols);
+    const size_t idx   = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int r = static_cast<int>(idx / static_cast<size_t>(cols));
+    const int c = static_cast<int>(idx % static_cast<size_t>(cols));
+    const bool b_per_batch = (batch_B > 1 && b_rows == batch_B && a_rows > batch_B && (a_rows % batch_B) == 0);
+    const bool a_per_batch = (batch_B > 1 && a_rows == batch_B && b_rows > batch_B && (b_rows % batch_B) == 0);
+    const int  per_b_len   = b_per_batch ? (a_rows / batch_B) : (a_per_batch ? (b_rows / batch_B) : 1);
+    const int  ar          = (a_rows == 1) ? 0 : (a_per_batch ? (r / per_b_len) : r);
+    const int  br          = (b_rows == 1) ? 0 : (b_per_batch ? (r / per_b_len) : r);
+    const float av         = a[static_cast<size_t>(ar) * static_cast<size_t>(cols) + c];
+    const float bv         = b[static_cast<size_t>(br) * static_cast<size_t>(cols) + c];
+    out[idx] = (mode == 0) ? (av + bv) : (av * bv);
+}
+
+__global__ void rope_3d_table_f32_kernel(const float* __restrict__ x_in,
+                                         float* __restrict__ y_out,
+                                         const float* __restrict__ cos_tab,
+                                         const float* __restrict__ sin_tab,
+                                         int rows,
+                                         int L_per_b,
+                                         int n_head,
+                                         int head_dim,
+                                         int d_t,
+                                         int d_h,
+                                         int d_w,
+                                         bool interleaved) {
+    const int    hd_half = head_dim >> 1;
+    const size_t total   = static_cast<size_t>(rows) * static_cast<size_t>(n_head) * static_cast<size_t>(hd_half);
+    const size_t idx     = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int j    = static_cast<int>(idx % static_cast<size_t>(hd_half));
+    const size_t r = idx / static_cast<size_t>(hd_half);
+    const int h    = static_cast<int>(r % static_cast<size_t>(n_head));
+    const int t    = static_cast<int>(r / static_cast<size_t>(n_head));
+
+    const size_t base = (static_cast<size_t>(t) * static_cast<size_t>(n_head) + static_cast<size_t>(h)) *
+                        static_cast<size_t>(head_dim);
+    const float* xr = x_in + base;
+    float*       yr = y_out + base;
+
+    const int ht         = d_t >> 1;
+    const int hh         = d_h >> 1;
+    const int hw_d       = d_w >> 1;
+    const int total_half = ht + hh + hw_d;
+
+    if (j >= total_half) {
+        const int i0 = j << 1;
+        yr[i0]     = xr[i0];
+        yr[i0 + 1] = xr[i0 + 1];
+        return;
+    }
+
+    int off = 0, half_a = ht, jj = j;
+    if (j < ht) {
+        off = 0; half_a = ht; jj = j;
+    } else if (j < ht + hh) {
+        off = d_t; half_a = hh; jj = j - ht;
+    } else {
+        off = d_t + d_h; half_a = hw_d; jj = j - ht - hh;
+    }
+
+    const int   li = t % L_per_b;
+    const float c0 = cos_tab[static_cast<size_t>(li) * static_cast<size_t>(total_half) + j];
+    const float s0 = sin_tab[static_cast<size_t>(li) * static_cast<size_t>(total_half) + j];
+
+    const int i0 = interleaved ? (off + 2 * jj) : (off + jj);
+    const int i1 = interleaved ? (off + 2 * jj + 1) : (off + jj + half_a);
+    const float x0 = xr[i0];
+    const float x1 = xr[i1];
+    yr[i0] = fmaf(x0, c0, -x1 * s0);
+    yr[i1] = fmaf(x0, s0,  x1 * c0);
+}
+
+__global__ void pack_batched_heads_f32_to_f16_kernel(const float* __restrict__ src,
+                                                     __half* __restrict__ dst,
+                                                     int B,
+                                                     int L_src,
+                                                     int L_pad,
+                                                     int n_head,
+                                                     int head_dim) {
+    const int    hd2   = head_dim >> 1;
+    const size_t total = static_cast<size_t>(B) * static_cast<size_t>(n_head) *
+                         static_cast<size_t>(L_pad) * static_cast<size_t>(hd2);
+    const size_t idx   = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int    p  = static_cast<int>(idx % static_cast<size_t>(hd2));
+    const size_t r  = idx / static_cast<size_t>(hd2);
+    const int    t  = static_cast<int>(r % static_cast<size_t>(L_pad));
+    const int    bh = static_cast<int>(r / static_cast<size_t>(L_pad));
+    const int    b  = bh / n_head;
+    const int    h  = bh % n_head;
+    __half2 out_val = __floats2half2_rn(0.0f, 0.0f);
+    if (t < L_src) {
+        const size_t s_idx = ((static_cast<size_t>(b) * static_cast<size_t>(L_src) + static_cast<size_t>(t)) *
+                              static_cast<size_t>(n_head) + static_cast<size_t>(h)) *
+                             static_cast<size_t>(hd2) + p;
+        const float2 v2 = reinterpret_cast<const float2*>(src)[s_idx];
+        out_val = __floats2half2_rn(v2.x, v2.y);
+    }
+    reinterpret_cast<__half2*>(dst)[idx] = out_val;
+}
+
+__global__ void pack_batched_gqa_q_slice_f32_to_f16_kernel(const float* __restrict__ q_in,
+                                                           __half* __restrict__ q_out,
+                                                           int B,
+                                                           int L_q_total,
+                                                           int q_base,
+                                                           int bq,
+                                                           int n_head,
+                                                           int n_head_kv,
+                                                           int head_dim) {
+    const int    gqa_ratio = n_head / n_head_kv;
+    const int    M         = bq * gqa_ratio;
+    const int    hd2       = head_dim >> 1;
+    const size_t total     = static_cast<size_t>(B) * static_cast<size_t>(bq) *
+                             static_cast<size_t>(n_head) * static_cast<size_t>(hd2);
+    const size_t idx       = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int    p   = static_cast<int>(idx % static_cast<size_t>(hd2));
+    const size_t r   = idx / static_cast<size_t>(hd2);
+    const int    h   = static_cast<int>(r % static_cast<size_t>(n_head));
+    const size_t rem = r / static_cast<size_t>(n_head);
+    const int    ql  = static_cast<int>(rem % static_cast<size_t>(bq));
+    const int    b   = static_cast<int>(rem / static_cast<size_t>(bq));
+    const int    kvh = h / gqa_ratio;
+    const int    g   = h % gqa_ratio;
+    const size_t s_idx = ((static_cast<size_t>(b) * static_cast<size_t>(L_q_total) + static_cast<size_t>(q_base + ql)) *
+                          static_cast<size_t>(n_head) + static_cast<size_t>(h)) *
+                         static_cast<size_t>(hd2) + p;
+    const size_t d_idx = ((static_cast<size_t>(b * n_head_kv + kvh) * static_cast<size_t>(M) +
+                           static_cast<size_t>(ql * gqa_ratio + g)) * static_cast<size_t>(hd2)) + p;
+    const float2 q2 = reinterpret_cast<const float2*>(q_in)[s_idx];
+    reinterpret_cast<__half2*>(q_out)[d_idx] = __floats2half2_rn(q2.x, q2.y);
+}
+
+__global__ void attn_bidir_softmax_f32_to_f16_kernel(const float* __restrict__ scores,
+                                                     __half* __restrict__ probs_f16,
+                                                     int total_rows,
+                                                     int kv_len,
+                                                     int kv_pad) {
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * 4 + wid;
+    if (row >= total_rows) return;
+
+    const float* s = scores + static_cast<size_t>(row) * static_cast<size_t>(kv_pad);
+    __half*      p = probs_f16 + static_cast<size_t>(row) * static_cast<size_t>(kv_pad);
+
+    float vmax = -FLT_MAX;
+    for (int j = lane; j < kv_len; j += 32) {
+        vmax = fmaxf(vmax, s[j]);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        vmax = fmaxf(vmax, __shfl_xor(vmax, off, 32));
+    }
+
+    float vsum = 0.0f;
+    for (int j = lane; j < kv_len; j += 32) {
+        vsum += __expf(s[j] - vmax);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        vsum += __shfl_xor(vsum, off, 32);
+    }
+    const float  inv = (vsum > 0.0f) ? (1.0f / vsum) : 0.0f;
+    const __half hz  = __float2half(0.0f);
+    for (int j = lane; j < kv_pad; j += 32) {
+        p[j] = (j < kv_len) ? __float2half(__expf(s[j] - vmax) * inv) : hz;
+    }
+}
+
+__global__ void unpack_batched_gqa_o_slice_kernel(const float* __restrict__ o_in,
+                                                  float* __restrict__ o_out,
+                                                  int B,
+                                                  int L_q_total,
+                                                  int q_base,
+                                                  int bq,
+                                                  int n_head,
+                                                  int n_head_kv,
+                                                  int head_dim) {
+    const int    gqa_ratio = n_head / n_head_kv;
+    const int    M         = bq * gqa_ratio;
+    const size_t total     = static_cast<size_t>(B) * static_cast<size_t>(bq) *
+                             static_cast<size_t>(n_head) * static_cast<size_t>(head_dim);
+    const size_t idx       = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int    d   = static_cast<int>(idx % static_cast<size_t>(head_dim));
+    const size_t r   = idx / static_cast<size_t>(head_dim);
+    const int    h   = static_cast<int>(r % static_cast<size_t>(n_head));
+    const size_t rem = r / static_cast<size_t>(n_head);
+    const int    ql  = static_cast<int>(rem % static_cast<size_t>(bq));
+    const int    b   = static_cast<int>(rem / static_cast<size_t>(bq));
+    const int    kvh = h / gqa_ratio;
+    const int    g   = h % gqa_ratio;
+    const size_t s_idx = ((static_cast<size_t>(b * n_head_kv + kvh) * static_cast<size_t>(M) +
+                           static_cast<size_t>(ql * gqa_ratio + g)) * static_cast<size_t>(head_dim)) + d;
+    const size_t d_idx = ((static_cast<size_t>(b) * static_cast<size_t>(L_q_total) + static_cast<size_t>(q_base + ql)) *
+                          static_cast<size_t>(n_head) + static_cast<size_t>(h)) *
+                         static_cast<size_t>(head_dim) + d;
+    o_out[d_idx] = o_in[s_idx];
+}
+
+__global__ void embedding_st_quant_kernel(int fmt,
+                                          const uint8_t* __restrict__ w_u8,
+                                          const __half2* __restrict__ w_sb,
+                                          const __half* __restrict__ w_sc,
+                                          const int32_t* __restrict__ tokens,
+                                          float* __restrict__ out,
+                                          int L,
+                                          int D,
+                                          int group_size,
+                                          int scale_rows,
+                                          int scale_cols,
+                                          int blk_r,
+                                          int blk_c) {
+    const int t = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= L || c >= D) return;
+    const int32_t tok = tokens[t];
+    float val = 0.0f;
+    if (tok >= 0) {
+        if (fmt == 1) { // AffineQ4
+            const int n_blocks = D >> 5;
+            const int b        = c >> 5;
+            const int j        = c & 31;
+            const uint8_t bv   = w_u8[(static_cast<size_t>(tok) * static_cast<size_t>(n_blocks) + b) * 16u + (j & 15)];
+            const int q_u      = (j < 16) ? (bv & 0x0F) : (bv >> 4);
+            const int n_groups = D / group_size;
+            const float2 sb    = __half22float2(w_sb[static_cast<size_t>(tok) * static_cast<size_t>(n_groups) + (c / group_size)]);
+            val = fmaf(static_cast<float>(q_u - 8), sb.x, sb.y);
+        } else if (fmt == 2) { // AffineQ8
+            const int8_t sq    = reinterpret_cast<const int8_t*>(w_u8)[static_cast<size_t>(tok) * static_cast<size_t>(D) + c];
+            const int n_groups = D / group_size;
+            const float2 sb    = __half22float2(w_sb[static_cast<size_t>(tok) * static_cast<size_t>(n_groups) + (c / group_size)]);
+            val = fmaf(static_cast<float>(sq), sb.x, sb.y);
+        } else { // FP8 E4M3 (3) / E5M2 (4)
+            const uint8_t fb = w_u8[static_cast<size_t>(tok) * static_cast<size_t>(D) + c];
+            float fv = 0.0f;
+            if (fmt == 4) {
+                const uint16_t hbits = static_cast<uint16_t>(fb) << 8;
+                fv = __half2float(*reinterpret_cast<const __half*>(&hbits));
+            } else {
+                const uint16_t hbits = static_cast<uint16_t>(((fb & 0x80u) << 8) | ((fb & 0x7Fu) << 7));
+                fv = __half2float(*reinterpret_cast<const __half*>(&hbits)) * 256.0f;
+            }
+            const int sr = (scale_rows <= 1) ? 0 : min(scale_rows - 1, tok / max(1, blk_r));
+            const int sc = (scale_cols <= 1) ? 0 : min(scale_cols - 1, c / max(1, blk_c));
+            val = fv * __half2float(w_sc[static_cast<size_t>(sr) * static_cast<size_t>(scale_cols) + sc]);
+        }
+    }
+    out[static_cast<size_t>(t) * static_cast<size_t>(D) + c] = val;
+}
+
 } // namespace llmoo::rocm_kernels

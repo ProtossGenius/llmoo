@@ -10951,14 +10951,16 @@ public:
         }
 
         mx::array arr = [&]() -> mx::array {
-            if (raw_t.dtype == DType::F32) {
-                return mx::array(reinterpret_cast<const float*>(raw_t.bytes.data()), mlx_shape, mx::float32);
-            }
-            if (raw_t.dtype == DType::F16) {
-                return mx::array(reinterpret_cast<const mx::float16_t*>(raw_t.bytes.data()), mlx_shape, mx::float16);
-            }
-            if (raw_t.dtype == DType::BF16) {
-                return mx::array(reinterpret_cast<const mx::bfloat16_t*>(raw_t.bytes.data()), mlx_shape, mx::bfloat16);
+            if (!raw_t.fp8_quant.enabled) {
+                if (raw_t.dtype == DType::F32) {
+                    return mx::array(reinterpret_cast<const float*>(raw_t.bytes.data()), mlx_shape, mx::float32);
+                }
+                if (raw_t.dtype == DType::F16) {
+                    return mx::array(reinterpret_cast<const mx::float16_t*>(raw_t.bytes.data()), mlx_shape, mx::float16);
+                }
+                if (raw_t.dtype == DType::BF16) {
+                    return mx::array(reinterpret_cast<const mx::bfloat16_t*>(raw_t.bytes.data()), mlx_shape, mx::bfloat16);
+                }
             }
             std::vector<float> f32;
             std::string dec_err;
@@ -10968,7 +10970,7 @@ public:
                 return mx::zeros(mlx_shape, mx::float32);
             }
             mx::array a(f32.data(), mlx_shape, mx::float32);
-            if (dtype_is_quantized(raw_t.dtype) && nd >= 2) {
+            if ((dtype_is_quantized(raw_t.dtype) || raw_t.fp8_quant.enabled) && nd >= 2) {
                 a = mx::astype(a, mx::float16);
             }
             return a;

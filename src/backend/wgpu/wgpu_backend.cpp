@@ -2074,7 +2074,7 @@ struct WgpuBackend::Impl {
         }
 
         // Path C: Other 2D native dtypes (F32, F16, BF16, Q4_K, Q5_K)
-        const bool keep_native_2d = (td.dims.size() == 2) && (raw_ptr != nullptr) &&
+        const bool keep_native_2d = (td.dims.size() == 2) && (raw_ptr != nullptr) && !td.fp8_quant.enabled &&
                                     (td.dtype == DType::F32 || td.dtype == DType::F16 ||
                                      td.dtype == DType::BF16 ||
                                      (td.dtype == DType::Q4_K && (K % 256u) == 0u) ||

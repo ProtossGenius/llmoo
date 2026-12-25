@@ -1,16 +1,26 @@
 // FILE_PATH: /home/fakename/workspace/llmoo/tests/test_regressions.cpp
 #include "llmoo/llmoo.hpp"
+#include "llmoo/backend/safetensors_quant_pack.hpp"
+#include "llmoo/core/json.hpp"
 #include "llmoo/io/model_io.hpp"
+#include "llmoo/ir/aot_artifact.hpp"
 #include "llmoo/ir/dp_compiler.hpp"
+#include "llmoo/model/compiled_runner.hpp"
+#include "llmoo/model/model.hpp"
 #include "llmoo/server/chat_template.hpp"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
 #include <unordered_set>
 #include <vector>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -958,4 +968,655 @@ TEST(IrRegressionTest, GpuCpuDiscrete6Gb7B32kLeavesL512WorkspaceHeadroom) {
     EXPECT_FALSE(res_short.primary_artifact.topology.is_split_active);
     EXPECT_EQ(res_short.primary_artifact.topology.gpu_layers, 28);
     EXPECT_EQ(res_short.primary_artifact.topology.cpu_layers, 0);
+}
+
+namespace {
+
+struct StRawEntry {
+    std::string          name;
+    std::string          dtype;
+    std::vector<int64_t> shape;
+    std::vector<uint8_t> bytes;
+};
+
+std::vector<uint8_t> build_safetensors_blob(const nlohmann::json&          meta,
+                                            const std::vector<StRawEntry>& entries) {
+    nlohmann::json hdr = nlohmann::json::object();
+    if (meta.is_object() && !meta.empty()) {
+        hdr["__metadata__"] = meta;
+    }
+    size_t off = 0;
+    for (const auto& e : entries) {
+        hdr[e.name] = {{"dtype", e.dtype}, {"shape", e.shape}, {"data_offsets", {off, off + e.bytes.size()}}};
+        off += e.bytes.size();
+    }
+    const std::string hs = hdr.dump();
+    std::vector<uint8_t> out(8u + hs.size() + off, 0u);
+    const uint64_t hl = hs.size();
+    std::memcpy(out.data(), &hl, 8u);
+    std::memcpy(out.data() + 8u, hs.data(), hs.size());
+    size_t pos = 8u + hs.size();
+    for (const auto& e : entries) {
+        if (!e.bytes.empty()) std::memcpy(out.data() + pos, e.bytes.data(), e.bytes.size());
+        pos += e.bytes.size();
+    }
+    return out;
+}
+
+template <typename T>
+std::vector<uint8_t> vec_to_raw_bytes(const std::vector<T>& v) {
+    std::vector<uint8_t> b(v.size() * sizeof(T));
+    if (!b.empty()) std::memcpy(b.data(), v.data(), b.size());
+    return b;
+}
+
+std::filesystem::path make_regression_temp_dir(const std::string& tag) {
+    unsigned long pid = 0;
+#if !defined(_WIN32)
+    pid = static_cast<unsigned long>(::getpid());
+#endif
+    const auto p = std::filesystem::temp_directory_path() /
+                   ("llmoo_reg_" + tag + "_" + std::to_string(pid));
+    std::error_code ec;
+    std::filesystem::remove_all(p, ec);
+    std::filesystem::create_directories(p, ec);
+    return p;
+}
+
+void write_binary_file(const std::filesystem::path& path, const std::vector<uint8_t>& data) {
+    std::ofstream ofs(path, std::ios::binary);
+    ASSERT_TRUE(ofs.is_open()) << "Failed to open " << path.string();
+    ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    ASSERT_TRUE(ofs.good());
+}
+
+void write_text_file(const std::filesystem::path& path, const std::string& text) {
+    std::ofstream ofs(path);
+    ASSERT_TRUE(ofs.is_open()) << "Failed to open " << path.string();
+    ofs << text;
+    ASSERT_TRUE(ofs.good());
+}
+
+} // namespace
+
+// Regression: Zero-Inflation Quantized Safetensors E2E load + decode_tensor_f32 + st_quant repack/dequant
+// + live multi-backend (CPU vs CUDA/ROCm/MLX/WGPU) Prefill & Decode parity for GPTQ-4, AWQ-4, MLX-Affine-4/8,
+// FP8 E4M3 (2D block scale), and FP8 E5M2 (per-row scale).
+TEST(QuantizedSafetensorsE2eTest, ZeroInflationGptqAwqMlxAffineFp8LoadDecodeAndBackendParity) {
+    using namespace llmoo;
+    using namespace llmoo::io;
+    using namespace llmoo::st_quant;
+
+    enum class QMode { Gptq4, Awq4, MlxAffine4, MlxAffine8, Fp8E4M3Block, Fp8E5M2Row };
+    const std::vector<std::pair<QMode, const char*>> modes = {
+        {QMode::Gptq4,        "gptq4"},
+        {QMode::Awq4,         "awq4"},
+        {QMode::MlxAffine4,   "mlx_affine4"},
+        {QMode::MlxAffine8,   "mlx_affine8"},
+        {QMode::Fp8E4M3Block, "fp8_e4m3_block"},
+        {QMode::Fp8E5M2Row,   "fp8_e5m2_row"},
+    };
+
+    const auto root_dir = make_regression_temp_dir("st_quant_e2e");
+
+    // Detect all available backends in this build/machine (CPU always; CUDA/ROCm/MLX/WGPU when present)
+    std::vector<std::string> gpu_backends;
+    for (const char* bname : {"cuda", "rocm", "mlx", "wgpu"}) {
+        if (auto b = create_backend(bname)) {
+            gpu_backends.push_back(bname);
+        }
+    }
+
+    constexpr int D      = 64;
+    constexpr int NH     = 2;
+    constexpr int NKV    = 2;
+    constexpr int HD     = 32;
+    constexpr int FF     = 128;
+    constexpr int VOCAB  = 64;
+    constexpr int MAXCTX = 96;
+
+    for (size_t mi = 0; mi < modes.size(); ++mi) {
+        const QMode       mode  = modes[mi].first;
+        const std::string label = modes[mi].second;
+        std::mt19937 rng(4200u + static_cast<uint32_t>(mi) * 97u);
+
+        std::vector<StRawEntry> entries;
+        nlohmann::json st_meta = nlohmann::json::object();
+        nlohmann::json quant_cfg = nlohmann::json::object();
+
+        if (mode == QMode::Gptq4) {
+            quant_cfg = {{"quant_method", "gptq"}, {"bits", 4}, {"group_size", 64}};
+            st_meta["quantization"] = quant_cfg.dump();
+        } else if (mode == QMode::Awq4) {
+            quant_cfg = {{"quant_method", "awq"}, {"bits", 4}, {"group_size", 64}, {"version", "gemm"}};
+            st_meta["quantization"] = quant_cfg.dump();
+        } else if (mode == QMode::MlxAffine4) {
+            quant_cfg = {{"bits", 4}, {"group_size", 64}};
+            st_meta["quantization"] = quant_cfg.dump();
+        } else if (mode == QMode::MlxAffine8) {
+            quant_cfg = {{"bits", 8}, {"group_size", 64}};
+            st_meta["quantization"] = quant_cfg.dump();
+        } else if (mode == QMode::Fp8E4M3Block) {
+            quant_cfg = {{"quant_method", "fp8"}, {"weight_block_size", {32, 64}}};
+            st_meta["quantization"] = quant_cfg.dump();
+        } else if (mode == QMode::Fp8E5M2Row) {
+            quant_cfg = {{"quant_method", "fp8"}};
+            st_meta["quantization"] = quant_cfg.dump();
+        }
+
+        // Track reference float values per llmoo canonical tensor name for exact decode & repack checks
+        std::unordered_map<std::string, std::vector<float>> ref_weights;
+
+        auto add_f32_1d = [&](const std::string& hf_name, int n, float val) {
+            std::vector<float> v(static_cast<size_t>(n), val);
+            entries.push_back({hf_name, "F32", {n}, vec_to_raw_bytes(v)});
+        };
+
+        auto add_f16_2d = [&](const std::string& hf_name, int out_f, int in_f) {
+            std::normal_distribution<float> nd(0.0f, 0.08f);
+            std::vector<uint16_t> v(static_cast<size_t>(out_f) * static_cast<size_t>(in_f));
+            for (auto& h : v) h = st_quant::detail::f32_to_fp16_bits(nd(rng));
+            entries.push_back({hf_name, "F16", {out_f, in_f}, vec_to_raw_bytes(v)});
+        };
+
+        auto add_quant_linear = [&](const std::string& hf_prefix,
+                                    const std::string& llmoo_name,
+                                    int out_f, int in_f) {
+            const int gs = 64;
+            const int n_groups = in_f / gs;
+            std::vector<float> ref(static_cast<size_t>(out_f) * static_cast<size_t>(in_f), 0.0f);
+
+            if (mode == QMode::Gptq4) {
+                const int pf = 8;
+                std::vector<uint32_t> qweight(static_cast<size_t>((in_f / pf) * out_f), 0u);
+                std::vector<uint32_t> qzeros(static_cast<size_t>(n_groups * (out_f / pf)), 0u);
+                std::vector<uint16_t> scales(static_cast<size_t>(n_groups * out_f), 0u);
+                std::vector<uint32_t> raw_z(static_cast<size_t>(n_groups * out_f), 0u);
+                for (int g = 0; g < n_groups; ++g) {
+                    for (int o = 0; o < out_f; ++o) {
+                        const uint16_t sh = st_quant::detail::f32_to_fp16_bits(0.010f + 0.002f * static_cast<float>((g + o) % 5));
+                        scales[static_cast<size_t>(g * out_f + o)] = sh;
+                        const uint32_t rz = static_cast<uint32_t>(rng() % 14u); // v1 stores z-1
+                        raw_z[static_cast<size_t>(g * out_f + o)] = rz;
+                        qzeros[static_cast<size_t>(g * (out_f / pf) + o / pf)] |= (rz << static_cast<uint32_t>((o % pf) * 4));
+                    }
+                }
+                for (int k = 0; k < in_f; ++k) {
+                    for (int o = 0; o < out_f; ++o) {
+                        const uint32_t qv = static_cast<uint32_t>(rng() & 15u);
+                        qweight[static_cast<size_t>((k / pf) * out_f + o)] |= (qv << static_cast<uint32_t>((k % pf) * 4));
+                        const int g = k / gs;
+                        const float sc = st_quant::detail::fp16_bits_to_f32(scales[static_cast<size_t>(g * out_f + o)]);
+                        const float zv = static_cast<float>(raw_z[static_cast<size_t>(g * out_f + o)] + 1u);
+                        ref[static_cast<size_t>(o * in_f + k)] = sc * (static_cast<float>(qv) - zv);
+                    }
+                }
+                entries.push_back({hf_prefix + ".qweight", "I32", {in_f / pf, out_f},     vec_to_raw_bytes(qweight)});
+                entries.push_back({hf_prefix + ".qzeros",  "I32", {n_groups, out_f / pf}, vec_to_raw_bytes(qzeros)});
+                entries.push_back({hf_prefix + ".scales",  "F16", {n_groups, out_f},      vec_to_raw_bytes(scales)});
+            } else if (mode == QMode::Awq4) {
+                static constexpr int kAwqOrder[8] = {0, 2, 4, 6, 1, 3, 5, 7};
+                std::vector<uint32_t> qweight(static_cast<size_t>(in_f * (out_f / 8)), 0u);
+                std::vector<uint32_t> qzeros(static_cast<size_t>(n_groups * (out_f / 8)), 0u);
+                std::vector<uint16_t> scales(static_cast<size_t>(n_groups * out_f), 0u);
+                std::vector<uint32_t> z_tbl(static_cast<size_t>(n_groups * out_f), 0u);
+                for (int g = 0; g < n_groups; ++g) {
+                    for (int o = 0; o < out_f; ++o) {
+                        scales[static_cast<size_t>(g * out_f + o)] =
+                            st_quant::detail::f32_to_fp16_bits(0.008f + 0.002f * static_cast<float>(o % 4));
+                        z_tbl[static_cast<size_t>(g * out_f + o)] = static_cast<uint32_t>(rng() & 15u);
+                    }
+                    for (int ow = 0; ow < out_f / 8; ++ow) {
+                        uint32_t packed = 0u;
+                        for (int j = 0; j < 8; ++j) {
+                            const int o = ow * 8 + kAwqOrder[j];
+                            packed |= (z_tbl[static_cast<size_t>(g * out_f + o)] << static_cast<uint32_t>(j * 4));
+                        }
+                        qzeros[static_cast<size_t>(g * (out_f / 8) + ow)] = packed;
+                    }
+                }
+                for (int k = 0; k < in_f; ++k) {
+                    const int g = k / gs;
+                    for (int ow = 0; ow < out_f / 8; ++ow) {
+                        uint32_t packed = 0u;
+                        for (int j = 0; j < 8; ++j) {
+                            const int o = ow * 8 + kAwqOrder[j];
+                            const uint32_t qv = static_cast<uint32_t>(rng() & 15u);
+                            packed |= (qv << static_cast<uint32_t>(j * 4));
+                            const float sc = st_quant::detail::fp16_bits_to_f32(scales[static_cast<size_t>(g * out_f + o)]);
+                            const float zv = static_cast<float>(z_tbl[static_cast<size_t>(g * out_f + o)]);
+                            ref[static_cast<size_t>(o * in_f + k)] = sc * (static_cast<float>(qv) - zv);
+                        }
+                        qweight[static_cast<size_t>(k * (out_f / 8) + ow)] = packed;
+                    }
+                }
+                entries.push_back({hf_prefix + ".qweight", "I32", {in_f, out_f / 8},     vec_to_raw_bytes(qweight)});
+                entries.push_back({hf_prefix + ".qzeros",  "I32", {n_groups, out_f / 8}, vec_to_raw_bytes(qzeros)});
+                entries.push_back({hf_prefix + ".scales",  "F16", {n_groups, out_f},     vec_to_raw_bytes(scales)});
+            } else if (mode == QMode::MlxAffine4 || mode == QMode::MlxAffine8) {
+                const int bits = (mode == QMode::MlxAffine4) ? 4 : 8;
+                const int pf   = 32 / bits;
+                const uint32_t qmask = (bits == 4) ? 0x0Fu : 0xFFu;
+                std::vector<uint32_t> weight(static_cast<size_t>(out_f * (in_f / pf)), 0u);
+                std::vector<uint16_t> scales(static_cast<size_t>(out_f * n_groups), 0u);
+                std::vector<uint16_t> biases(static_cast<size_t>(out_f * n_groups), 0u);
+                for (int o = 0; o < out_f; ++o) {
+                    for (int g = 0; g < n_groups; ++g) {
+                        const float sc_raw = (bits == 4) ? (0.010f + 0.002f * static_cast<float>((o + g) % 5))
+                                                         : (0.0008f + 0.0002f * static_cast<float>((o + g) % 5));
+                        const float bi_raw = (bits == 4) ? (-7.5f * sc_raw) : (-127.5f * sc_raw);
+                        scales[static_cast<size_t>(o * n_groups + g)] = st_quant::detail::f32_to_fp16_bits(sc_raw);
+                        biases[static_cast<size_t>(o * n_groups + g)] = st_quant::detail::f32_to_fp16_bits(bi_raw);
+                    }
+                    for (int k = 0; k < in_f; ++k) {
+                        const uint32_t qv = static_cast<uint32_t>(rng() & qmask);
+                        weight[static_cast<size_t>(o * (in_f / pf) + k / pf)] |= (qv << static_cast<uint32_t>((k % pf) * bits));
+                        const int g = k / gs;
+                        const float sc = st_quant::detail::fp16_bits_to_f32(scales[static_cast<size_t>(o * n_groups + g)]);
+                        const float bi = st_quant::detail::fp16_bits_to_f32(biases[static_cast<size_t>(o * n_groups + g)]);
+                        ref[static_cast<size_t>(o * in_f + k)] = sc * static_cast<float>(qv) + bi;
+                    }
+                }
+                entries.push_back({hf_prefix + ".weight", "U32", {out_f, in_f / pf}, vec_to_raw_bytes(weight)});
+                entries.push_back({hf_prefix + ".scales", "F16", {out_f, n_groups},  vec_to_raw_bytes(scales)});
+                entries.push_back({hf_prefix + ".biases", "F16", {out_f, n_groups},  vec_to_raw_bytes(biases)});
+            } else if (mode == QMode::Fp8E4M3Block) {
+                const int blk_r = 32, blk_c = 64;
+                const int sr = (out_f + blk_r - 1) / blk_r;
+                const int sc = (in_f  + blk_c - 1) / blk_c;
+                std::vector<uint8_t> w_fp8(static_cast<size_t>(out_f) * static_cast<size_t>(in_f));
+                std::vector<float>   scales_f32(static_cast<size_t>(sr * sc));
+                for (int i = 0; i < sr * sc; ++i) {
+                    scales_f32[static_cast<size_t>(i)] =
+                        st_quant::detail::fp16_bits_to_f32(st_quant::detail::f32_to_fp16_bits(0.05f + 0.02f * static_cast<float>(i % 5)));
+                }
+                std::normal_distribution<float> nd(0.0f, 1.2f);
+                for (int r = 0; r < out_f; ++r) {
+                    for (int c = 0; c < in_f; ++c) {
+                        const uint8_t b = st_quant::detail::f32_to_fp8_e4m3(nd(rng));
+                        w_fp8[static_cast<size_t>(r * in_f + c)] = b;
+                        const float sval = scales_f32[static_cast<size_t>((r / blk_r) * sc + (c / blk_c))];
+                        ref[static_cast<size_t>(r * in_f + c)] = st_quant::detail::fp8_e4m3_to_f32(b) * sval;
+                    }
+                }
+                entries.push_back({hf_prefix + ".weight",           "F8_E4M3", {out_f, in_f}, w_fp8});
+                entries.push_back({hf_prefix + ".weight_scale_inv", "F32",     {sr, sc},      vec_to_raw_bytes(scales_f32)});
+            } else if (mode == QMode::Fp8E5M2Row) {
+                std::vector<uint8_t> w_fp8(static_cast<size_t>(out_f) * static_cast<size_t>(in_f));
+                std::vector<float>   scales_f32(static_cast<size_t>(out_f));
+                for (int r = 0; r < out_f; ++r) {
+                    scales_f32[static_cast<size_t>(r)] =
+                        st_quant::detail::fp16_bits_to_f32(st_quant::detail::f32_to_fp16_bits(0.04f + 0.01f * static_cast<float>(r % 6)));
+                }
+                std::normal_distribution<float> nd(0.0f, 1.0f);
+                for (int r = 0; r < out_f; ++r) {
+                    for (int c = 0; c < in_f; ++c) {
+                        const uint8_t b = st_quant::detail::f32_to_fp8_e5m2(nd(rng));
+                        w_fp8[static_cast<size_t>(r * in_f + c)] = b;
+                        ref[static_cast<size_t>(r * in_f + c)] = st_quant::detail::fp8_e5m2_to_f32(b) * scales_f32[static_cast<size_t>(r)];
+                    }
+                }
+                entries.push_back({hf_prefix + ".weight",           "F8_E5M2", {out_f, in_f}, w_fp8});
+                entries.push_back({hf_prefix + ".weight_scale_inv", "F32",     {out_f, 1},    vec_to_raw_bytes(scales_f32)});
+            }
+            ref_weights[llmoo_name] = std::move(ref);
+        };
+
+        // Construct a complete 1-layer Llama-family model in this quantized Safetensors format
+        add_f16_2d("model.embed_tokens.weight", VOCAB, D);
+        add_f32_1d("model.layers.0.input_layernorm.weight", D, 1.0f);
+        add_quant_linear("model.layers.0.self_attn.q_proj", "blk.0.attn_q.weight",      D,  D);
+        add_quant_linear("model.layers.0.self_attn.k_proj", "blk.0.attn_k.weight",      D,  D);
+        add_quant_linear("model.layers.0.self_attn.v_proj", "blk.0.attn_v.weight",      D,  D);
+        add_quant_linear("model.layers.0.self_attn.o_proj", "blk.0.attn_output.weight", D,  D);
+        add_f32_1d("model.layers.0.post_attention_layernorm.weight", D, 1.0f);
+        add_quant_linear("model.layers.0.mlp.gate_proj",    "blk.0.ffn_gate.weight",    FF, D);
+        add_quant_linear("model.layers.0.mlp.up_proj",      "blk.0.ffn_up.weight",      FF, D);
+        add_quant_linear("model.layers.0.mlp.down_proj",    "blk.0.ffn_down.weight",    D,  FF);
+        add_f32_1d("model.norm.weight", D, 1.0f);
+        add_quant_linear("lm_head",                         "output.weight",            VOCAB, D);
+
+        const auto st_dir = root_dir / label;
+        std::filesystem::create_directories(st_dir);
+        const auto st_path = st_dir / "model.safetensors";
+        write_binary_file(st_path, build_safetensors_blob(st_meta, entries));
+
+        nlohmann::json cfg_json = {
+            {"model_type", "llama"},
+            {"architectures", {"LlamaForCausalLM"}},
+            {"hidden_size", D},
+            {"intermediate_size", FF},
+            {"num_hidden_layers", 1},
+            {"num_attention_heads", NH},
+            {"num_key_value_heads", NKV},
+            {"head_dim", HD},
+            {"vocab_size", VOCAB},
+            {"max_position_embeddings", MAXCTX},
+            {"rms_norm_eps", 1e-5},
+            {"rope_theta", 10000.0},
+            {"bos_token_id", 1},
+            {"eos_token_id", 2},
+            {"tie_word_embeddings", false},
+            {"quantization_config", quant_cfg},
+        };
+        write_text_file(st_dir / "config.json", cfg_json.dump(2));
+
+        // 1. Load via io::load_model_file and verify ZERO host RAM FP16 inflation + exact decode & st_quant repack parity
+        ParsedModel pm;
+        std::string err;
+        ASSERT_TRUE(load_model_file(st_path.string(), MAXCTX, pm, &err)) << label << ": " << err;
+        ASSERT_EQ(pm.format, ModelFileFormat::Safetensors);
+
+        size_t checked_quant = 0;
+        for (const auto& t : pm.tensors) {
+            auto rit = ref_weights.find(t.name);
+            if (rit == ref_weights.end()) continue;
+            ++checked_quant;
+
+            const size_t nel = static_cast<size_t>(t.dims[0]) * static_cast<size_t>(t.dims[1]);
+            const auto&  ws  = pm.weight_shapes.at(t.name);
+
+            if (mode == QMode::Fp8E4M3Block || mode == QMode::Fp8E5M2Row) {
+                EXPECT_TRUE(t.fp8_quant.enabled) << label << " " << t.name;
+                EXPECT_EQ(t.fp8_quant.is_e5m2, mode == QMode::Fp8E5M2Row) << label << " " << t.name;
+                // Zero-inflation check: raw 1 byte/element payload + compact FP16 scales (NOT 2 bytes/elem!)
+                EXPECT_EQ(t.bytes.size(), nel) << label << " " << t.name;
+                EXPECT_EQ(ws.storage_bytes, nel + t.fp8_quant.scale_f16.size() * sizeof(uint16_t))
+                    << label << " " << t.name;
+                EXPECT_LT(ws.storage_bytes, nel * 2u) << "FP8 inflated to FP16 on host for " << label;
+
+                // Verify st_quant pack + dequant parity
+                StQuantHostPayload sq;
+                ASSERT_TRUE(pack_fp8_buffers_to_st_quant(
+                    t.name, t.bytes.data(), t.bytes.size(), t.fp8_quant.is_e5m2,
+                    static_cast<int>(t.dims[1]), static_cast<int>(t.dims[0]),
+                    reinterpret_cast<const uint8_t*>(t.fp8_quant.scale_f16.data()),
+                    t.fp8_quant.scale_f16.size() * sizeof(uint16_t),
+                    StScaleDType::F16,
+                    t.fp8_quant.scale_rows, t.fp8_quant.scale_cols,
+                    t.fp8_quant.blk_r, t.fp8_quant.blk_c, sq, &err))
+                    << label << ": " << err;
+                std::vector<float> sq_f32;
+                ASSERT_TRUE(dequant_st_quant_to_f32(sq, sq_f32, &err)) << err;
+                ASSERT_EQ(sq_f32.size(), rit->second.size());
+                float max_sq_err = 0.0f;
+                for (size_t i = 0; i < sq_f32.size(); ++i) {
+                    max_sq_err = std::max(max_sq_err, std::fabs(sq_f32[i] - rit->second[i]));
+                }
+                EXPECT_LE(max_sq_err, 1e-3f) << "st_quant FP8 dequant mismatch for " << label << " " << t.name;
+            } else {
+                const int expected_bits = (mode == QMode::MlxAffine8) ? 8 : 4;
+                EXPECT_TRUE(t.mlx_affine.enabled) << label << " " << t.name;
+                EXPECT_EQ(t.mlx_affine.bits, expected_bits) << label << " " << t.name;
+                EXPECT_EQ(t.mlx_affine.group_size, 64) << label << " " << t.name;
+                EXPECT_EQ(t.bytes.size(), (expected_bits == 4) ? (nel / 2u) : nel) << label << " " << t.name;
+
+                StQuantHostPayload sq;
+                ASSERT_TRUE(repack_mlx_affine_to_st_quant(t, sq, &err)) << label << ": " << err;
+                std::vector<float> sq_f32;
+                ASSERT_TRUE(dequant_st_quant_to_f32(sq, sq_f32, &err)) << err;
+                ASSERT_EQ(sq_f32.size(), rit->second.size());
+                float max_sq_err = 0.0f;
+                for (size_t i = 0; i < sq_f32.size(); ++i) {
+                    max_sq_err = std::max(max_sq_err, std::fabs(sq_f32[i] - rit->second[i]));
+                }
+                EXPECT_LE(max_sq_err, 5e-3f) << "st_quant affine dequant mismatch for " << label << " " << t.name;
+            }
+
+            // decode_tensor_f32 parity (CPU/MLX/WGPU fallback)
+            std::vector<float> dec;
+            ASSERT_TRUE(decode_tensor_f32(t, dec, &err)) << label << " " << t.name << ": " << err;
+            ASSERT_EQ(dec.size(), rit->second.size());
+            float max_dec_err = 0.0f;
+            for (size_t i = 0; i < dec.size(); ++i) {
+                max_dec_err = std::max(max_dec_err, std::fabs(dec[i] - rit->second[i]));
+            }
+            EXPECT_LE(max_dec_err, 5e-3f) << "decode_tensor_f32 mismatch for " << label << " " << t.name;
+        }
+        EXPECT_EQ(checked_quant, ref_weights.size()) << label;
+
+        // 2. End-to-end live backend parity: CPU reference vs every available GPU backend (CUDA / ROCm / MLX / WGPU)
+        // Tests BOTH short prefill (L=8 -> MMQ path on GPU), long prefill (L=72 -> FP16 TC dequant GEMM path),
+        // AND decode (L=1 -> GEMV + FusedQKV + FusedGateUpSwiGLU + FusedLmHeadArgmax)!
+        if (!gpu_backends.empty()) {
+            Model cpu_model(create_cpu_backend());
+            ASSERT_TRUE(cpu_model.init(st_path.string().c_str(), MAXCTX))
+                << label << " CPU init failed: " << cpu_model.last_error();
+
+            std::vector<int32_t> short_prompt = {1, 5, 11, 17, 23, 29, 35, 41};
+            std::vector<int32_t> long_prompt(72);
+            for (int i = 0; i < 72; ++i) long_prompt[static_cast<size_t>(i)] = (i * 7 + 3) % VOCAB;
+            const std::vector<int32_t> dec_tok = {13};
+
+            std::vector<float> ref_short_pre, ref_short_dec, ref_long_pre, ref_long_dec;
+            ASSERT_TRUE(cpu_model.forward_tokens(short_prompt, 0, ref_short_pre));
+            ASSERT_TRUE(cpu_model.forward_tokens(dec_tok, static_cast<int>(short_prompt.size()), ref_short_dec));
+            cpu_model.reset_caches();
+            ASSERT_TRUE(cpu_model.forward_tokens(long_prompt, 0, ref_long_pre));
+            ASSERT_TRUE(cpu_model.forward_tokens(dec_tok, static_cast<int>(long_prompt.size()), ref_long_dec));
+
+            auto check_vec = [&](const std::vector<float>& ref_v,
+                                 const std::vector<float>& got_v,
+                                 const std::string& tag,
+                                 float tol) {
+                ASSERT_EQ(got_v.size(), ref_v.size()) << tag;
+                float  max_d = 0.0f;
+                double dot = 0.0, n_ref = 0.0, n_got = 0.0;
+                for (size_t i = 0; i < ref_v.size(); ++i) {
+                    ASSERT_TRUE(std::isfinite(got_v[i])) << tag << " non-finite at " << i;
+                    max_d  = std::max(max_d, std::fabs(got_v[i] - ref_v[i]));
+                    dot   += static_cast<double>(ref_v[i]) * static_cast<double>(got_v[i]);
+                    n_ref += static_cast<double>(ref_v[i]) * static_cast<double>(ref_v[i]);
+                    n_got += static_cast<double>(got_v[i]) * static_cast<double>(got_v[i]);
+                }
+                const double cos_sim = (n_ref > 1e-12 && n_got > 1e-12)
+                                           ? (dot / std::sqrt(n_ref * n_got))
+                                           : 1.0;
+                EXPECT_LE(max_d, tol) << tag << " max_abs_diff=" << max_d << " cos_sim=" << cos_sim;
+                EXPECT_GE(cos_sim, 0.999) << tag << " max_abs_diff=" << max_d << " cos_sim=" << cos_sim;
+            };
+
+            for (const std::string& bname : gpu_backends) {
+                // (a) Direct file load path (exercises streaming Safetensors load_gguf on CUDA/ROCm!)
+                Model gpu_model(create_backend(bname));
+                ASSERT_TRUE(gpu_model.init(st_path.string().c_str(), MAXCTX))
+                    << label << " " << bname << " file init failed: " << gpu_model.last_error();
+
+                std::vector<float> g_sp, g_sd, g_lp, g_ld;
+                ASSERT_TRUE(gpu_model.forward_tokens(short_prompt, 0, g_sp)) << label << " " << bname;
+                ASSERT_TRUE(gpu_model.forward_tokens(dec_tok, static_cast<int>(short_prompt.size()), g_sd))
+                    << label << " " << bname;
+                gpu_model.reset_caches();
+                ASSERT_TRUE(gpu_model.forward_tokens(long_prompt, 0, g_lp)) << label << " " << bname;
+                ASSERT_TRUE(gpu_model.forward_tokens(dec_tok, static_cast<int>(long_prompt.size()), g_ld))
+                    << label << " " << bname;
+
+                // GPU quantized activations (Q8_1 / FP16 TC) vs CPU FP32 reference
+                const float tol = 0.08f;
+                check_vec(ref_short_pre, g_sp, label + "/" + bname + "/file/short_pre", tol);
+                check_vec(ref_short_dec, g_sd, label + "/" + bname + "/file/short_dec", tol);
+                check_vec(ref_long_pre,  g_lp, label + "/" + bname + "/file/long_pre",  tol);
+                check_vec(ref_long_dec,  g_ld, label + "/" + bname + "/file/long_dec",  tol);
+
+                // (b) ParsedModel load path (exercises zero-copy plugin_abi load_parsed_views on CUDA/ROCm!)
+                auto b = create_backend(bname);
+                ASSERT_NE(b, nullptr);
+                ModelConfig bcfg;
+                VocabData   bvoc;
+                TensorShapeMap bws;
+                ASSERT_TRUE(b->load_parsed_model(pm, bcfg, bvoc, bws)) << label << " " << bname << " load_parsed_model";
+                ModelIR ir;
+                ASSERT_TRUE(ArchRegistry::instance().build("llama", bcfg, bws, ir));
+                CompiledIR comp;
+                ASSERT_TRUE(compile_ir(ir, bcfg, bws, b->capabilities(), comp, &err)) << err;
+                ASSERT_TRUE(b->init_caches(comp));
+                std::vector<float> v_sp, v_sd;
+                ASSERT_TRUE(b->execute(comp, short_prompt, 0, v_sp)) << label << " " << bname << " views_pre";
+                ASSERT_TRUE(b->execute(comp, dec_tok, static_cast<int>(short_prompt.size()), v_sd))
+                    << label << " " << bname << " views_dec";
+                std::vector<float> v_sp_last(v_sp.end() - VOCAB, v_sp.end());
+                check_vec(ref_short_pre, v_sp_last, label + "/" + bname + "/views/short_pre", tol);
+                check_vec(ref_short_dec, v_sd,      label + "/" + bname + "/views/short_dec", tol);
+            }
+        }
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(root_dir, ec);
+}
+
+// Regression: CompiledModelRunner GpuCpu Master split low-RAM streaming load (inspect_model_metadata_file +
+// sequential stream_filtered_model_file per local worker) produces exact parity on BOTH GGUF and FP8 Safetensors
+// without loading 100% of weights simultaneously into host RAM.
+TEST(CompiledRunnerRegressionTest, LowRamGpuCpuPerSlaveStreamingLoadMatchesUnsplit) {
+    using namespace llmoo;
+    using namespace llmoo::io;
+
+    const auto dir = make_regression_temp_dir("gpucpu_stream");
+
+    constexpr int NL     = 4;
+    constexpr int D      = 64;
+    constexpr int NH     = 2;
+    constexpr int NKV    = 2;
+    constexpr int HD     = 32;
+    constexpr int FF     = 128;
+    constexpr int VOCAB  = 64;
+    constexpr int MAXCTX = 64;
+
+    // 1. Build a 4-layer Llama model stored as FP8 E4M3 Safetensors (tests both GpuCpu streaming & fp8_quant filtering!)
+    std::mt19937 rng(9001u);
+    std::vector<StRawEntry> entries;
+    nlohmann::json quant_cfg = {{"quant_method", "fp8"}, {"weight_block_size", {32, 64}}};
+    nlohmann::json st_meta   = {{"quantization", quant_cfg.dump()}};
+
+    auto add_f32_1d = [&](const std::string& hf_name, int n, float val) {
+        std::vector<float> v(static_cast<size_t>(n), val);
+        entries.push_back({hf_name, "F32", {n}, vec_to_raw_bytes(v)});
+    };
+    auto add_f16_2d = [&](const std::string& hf_name, int out_f, int in_f) {
+        std::normal_distribution<float> nd(0.0f, 0.06f);
+        std::vector<uint16_t> v(static_cast<size_t>(out_f) * static_cast<size_t>(in_f));
+        for (auto& h : v) h = st_quant::detail::f32_to_fp16_bits(nd(rng));
+        entries.push_back({hf_name, "F16", {out_f, in_f}, vec_to_raw_bytes(v)});
+    };
+    auto add_fp8_2d = [&](const std::string& hf_prefix, int out_f, int in_f) {
+        const int sr = (out_f + 31) / 32;
+        const int sc = (in_f  + 63) / 64;
+        std::vector<uint8_t> w_fp8(static_cast<size_t>(out_f) * static_cast<size_t>(in_f));
+        std::vector<float>   scales(static_cast<size_t>(sr * sc), 0.05f);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        for (auto& b : w_fp8) b = st_quant::detail::f32_to_fp8_e4m3(nd(rng));
+        entries.push_back({hf_prefix + ".weight",           "F8_E4M3", {out_f, in_f}, w_fp8});
+        entries.push_back({hf_prefix + ".weight_scale_inv", "F32",     {sr, sc},      vec_to_raw_bytes(scales)});
+    };
+
+    add_f16_2d("model.embed_tokens.weight", VOCAB, D);
+    for (int l = 0; l < NL; ++l) {
+        const std::string p = "model.layers." + std::to_string(l) + ".";
+        add_f32_1d(p + "input_layernorm.weight", D, 1.0f);
+        add_fp8_2d(p + "self_attn.q_proj", D, D);
+        add_fp8_2d(p + "self_attn.k_proj", D, D);
+        add_fp8_2d(p + "self_attn.v_proj", D, D);
+        add_fp8_2d(p + "self_attn.o_proj", D, D);
+        add_f32_1d(p + "post_attention_layernorm.weight", D, 1.0f);
+        add_fp8_2d(p + "mlp.gate_proj", FF, D);
+        add_fp8_2d(p + "mlp.up_proj",   FF, D);
+        add_fp8_2d(p + "mlp.down_proj", D,  FF);
+    }
+    add_f32_1d("model.norm.weight", D, 1.0f);
+    add_fp8_2d("lm_head", VOCAB, D);
+
+    const auto st_dir  = dir / "fp8_4l";
+    std::filesystem::create_directories(st_dir);
+    const auto st_path = st_dir / "model.safetensors";
+    write_binary_file(st_path, build_safetensors_blob(st_meta, entries));
+    nlohmann::json cfg_json = {
+        {"model_type", "llama"},
+        {"architectures", {"LlamaForCausalLM"}},
+        {"hidden_size", D},
+        {"intermediate_size", FF},
+        {"num_hidden_layers", NL},
+        {"num_attention_heads", NH},
+        {"num_key_value_heads", NKV},
+        {"head_dim", HD},
+        {"vocab_size", VOCAB},
+        {"max_position_embeddings", MAXCTX},
+        {"rms_norm_eps", 1e-5},
+        {"rope_theta", 10000.0},
+        {"bos_token_id", 1},
+        {"eos_token_id", 2},
+        {"tie_word_embeddings", false},
+        {"quantization_config", quant_cfg},
+    };
+    write_text_file(st_dir / "config.json", cfg_json.dump(2));
+
+    // Reference unsplit CPU model
+    Model ref_model(create_cpu_backend());
+    ASSERT_TRUE(ref_model.init(st_path.string().c_str(), MAXCTX)) << ref_model.last_error();
+
+    const std::vector<int32_t> prompt = {1, 4, 9, 15, 22};
+    const std::vector<int32_t> decs   = {7, 13, 27};
+    std::vector<float> ref_pre;
+    ASSERT_TRUE(ref_model.forward_tokens(prompt, 0, ref_pre));
+    std::vector<std::vector<float>> ref_dec(decs.size());
+    for (size_t s = 0; s < decs.size(); ++s) {
+        ASSERT_TRUE(ref_model.forward_tokens({decs[s]}, static_cast<int>(prompt.size() + s), ref_dec[s]));
+    }
+
+    // Compile GpuCpu split artifact (2 layers on slave-0, 2 layers on slave-1, external weights!)
+    AotCompileOptions opts;
+    opts.mode                             = CompileMode::GpuCpu;
+    opts.force_split                      = true;
+    opts.overrides.forced_gpu_layer_count = 2;
+    opts.max_ctx                          = MAXCTX;
+    opts.prefill_len                      = 16;
+    opts.decode_ctx                       = 16;
+    opts.preferred_backend                = "cpu";
+    opts.output_path                      = (dir / "fp8_split").string();
+
+    AotCompileResult res;
+    std::string err;
+    auto cpu_probe = create_cpu_backend();
+    ASSERT_TRUE(compile_aot_model(st_path.string(), opts, res, "", nullptr, cpu_probe.get(), &err)) << err;
+    ASSERT_TRUE(res.primary_artifact.topology.is_split_active);
+    ASSERT_TRUE(res.primary_artifact.bundled_weights_blob.empty());
+    ASSERT_EQ(res.written_paths.size(), 3u);
+
+    // Initialize CompiledModelRunner via low-RAM per-slave streaming path!
+    CompiledRunnerOptions run_opts;
+    run_opts.preferred_backend = "cpu";
+    CompiledModelRunner runner;
+    ASSERT_TRUE(runner.init(res.written_paths[0], "", run_opts)) << runner.last_error();
+
+    const auto stats = runner.slave_runtime_stats();
+    ASSERT_EQ(stats.size(), 2u);
+    EXPECT_GT(stats[0].loaded_weight_count, 0u);
+    EXPECT_GT(stats[1].loaded_weight_count, 0u);
+    EXPECT_LT(stats[0].loaded_weight_count, 39u);
+    EXPECT_LT(stats[1].loaded_weight_count, 39u);
+    EXPECT_EQ(stats[0].loaded_weight_count + stats[1].loaded_weight_count, 39u);
+
+    std::vector<float> got_pre;
+    ASSERT_TRUE(runner.forward_tokens(prompt, 0, got_pre)) << runner.last_error();
+    ASSERT_EQ(got_pre.size(), ref_pre.size());
+    float max_pre_diff = 0.0f;
+    for (size_t i = 0; i < ref_pre.size(); ++i) {
+        max_pre_diff = std::max(max_pre_diff, std::fabs(got_pre[i] - ref_pre[i]));
+    }
+    EXPECT_LT(max_pre_diff, 1e-4f);
+
+    for (size_t s = 0; s < decs.size(); ++s) {
+        std::vector<float> got_dec;
+        ASSERT_TRUE(runner.forward_tokens({decs[s]}, static_cast<int>(prompt.size() + s), got_dec))
+            << runner.last_error();
+        ASSERT_EQ(got_dec.size(), ref_dec[s].size());
+        float max_d = 0.0f;
+        for (size_t i = 0; i < ref_dec[s].size(); ++i) {
+            max_d = std::max(max_d, std::fabs(got_dec[i] - ref_dec[s][i]));
+        }
+        EXPECT_LT(max_d, 1e-4f) << "Decode mismatch at step " << s;
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
 }

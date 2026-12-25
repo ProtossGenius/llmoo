@@ -7379,7 +7379,7 @@ public:
     const QuantWeight* find_qweight(const std::string& wname) const {
         auto it = qweights_.find(wname);
         if (it != qweights_.end()) return &it->second;
-        if (wname == "output.weight") {
+        if (wname == "output.weight" && weights_.find("output.weight") == weights_.end()) {
             auto e = qweights_.find("token_embd.weight");
             if (e != qweights_.end()) return &e->second;
         }
