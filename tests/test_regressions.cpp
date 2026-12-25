@@ -1,9 +1,14 @@
 // FILE_PATH: /home/fakename/workspace/llmoo/tests/test_regressions.cpp
 #include "llmoo/llmoo.hpp"
+#include "llmoo/io/model_io.hpp"
 #include "llmoo/server/chat_template.hpp"
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <random>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -646,6 +651,201 @@ TEST(BackendRegressionTest, UnifiedBackendsExecuteTransformerAndVisionOps) {
         ASSERT_EQ(out.size(), 8u);
         for (float val : out) {
             ASSERT_TRUE(std::isfinite(val));
+        }
+    }
+}
+
+// 13. 回归：Gemma-4 跨层共享 KV（layers 0..2 写 SWA+Global KV，layers 3..5 仅读共享 KV + PLE）
+// 必须在 layer 3 之前触发 prefill_last_token_slice_op，且在 L < sliding_window 与 L > sliding_window
+// 两种场景下，跨 CPU / MLX / WebGPU 后端与 prefill_last_token_only=false 的预填充末 token logits 及
+// 下一步自回归 decode logits 误差均 < 1e-4！
+TEST(IrRegressionTest, Gemma4SharedKvPrefillLastTokenSliceParity) {
+    auto build_gemma4_shared_kv_model = [](int sliding_window, uint32_t seed) -> llmoo::io::ParsedModel {
+        constexpr int D       = 32;
+        constexpr int FF      = 64;
+        constexpr int NL      = 6;
+        constexpr int NH      = 2;
+        constexpr int NKV     = 1;
+        constexpr int HD_SWA  = 16;  // < 512 => SWA layer in arch/gemma4.oom
+        constexpr int HD_GLO  = 512; // >= 512 => Global layer in arch/gemma4.oom
+        constexpr int VOCAB   = 64;
+        constexpr int PLE_DIM = 8;
+
+        llmoo::io::ParsedModel pm;
+        pm.format   = llmoo::io::ModelFileFormat::Safetensors;
+        pm.cfg.arch = "gemma4";
+        pm.cfg.set("arch", "gemma4");
+        pm.cfg.set("n_embd", D);
+        pm.cfg.set("n_ff", FF);
+        pm.cfg.set("n_layer", NL);
+        pm.cfg.set("n_head", NH);
+        pm.cfg.set("n_head_kv", NKV);
+        pm.cfg.set("head_dim", HD_SWA);
+        pm.cfg.set("n_vocab", VOCAB);
+        pm.cfg.set("n_ctx", 64);
+        pm.cfg.set("sliding_window", sliding_window);
+        pm.cfg.set("swa_rope_base", 10000.0);
+        pm.cfg.set("global_rope_base", 1000000.0);
+        pm.cfg.set("final_logit_softcapping", 30.0);
+        pm.cfg.set("rms_eps", 1e-6);
+
+        std::mt19937 rng(seed);
+        std::normal_distribution<float> nd(0.0f, 0.04f);
+
+        auto add_tensor = [&](const std::string& name, std::vector<int64_t> dims, float const_val, bool use_rand) {
+            int64_t nel = 1;
+            for (int64_t d : dims) nel *= d;
+            llmoo::io::RawTensorData td;
+            td.name  = name;
+            td.dims  = dims;
+            td.dtype = llmoo::DType::F32;
+            td.bytes.resize(static_cast<size_t>(nel) * 4u);
+            auto* fp = reinterpret_cast<float*>(td.bytes.data());
+            for (int64_t i = 0; i < nel; ++i) {
+                fp[i] = use_rand ? nd(rng) : const_val;
+            }
+            pm.weight_shapes[name] = llmoo::TensorShape{dims, llmoo::DType::F32, td.bytes.size()};
+            pm.tensors.push_back(std::move(td));
+        };
+
+        add_tensor("token_embd.weight",           {D, VOCAB},            0.0f, true);
+        add_tensor("output_norm.weight",          {D},                   1.0f, false);
+        add_tensor("per_layer_token_embd.weight", {NL * PLE_DIM, VOCAB}, 0.0f, true);
+        add_tensor("per_layer_model_proj.weight", {D, NL * PLE_DIM},     0.0f, true);
+        add_tensor("per_layer_proj_norm.weight",  {PLE_DIM},             1.0f, false);
+
+        for (int l = 0; l < NL; ++l) {
+            const bool is_glo    = (l == 2 || l == 5);
+            const bool shares_kv = (l >= 3); // layers 0..2 write KV; layers 3..5 reuse shared SWA/Global KV!
+            const int  hd        = is_glo ? HD_GLO : HD_SWA;
+            const int  q_dim     = NH * hd;
+            const int  kv_dim    = NKV * hd;
+            const std::string p  = "blk." + std::to_string(l) + ".";
+
+            add_tensor(p + "attn_norm.weight",           {D},          1.0f, false);
+            add_tensor(p + "attn_q.weight",              {D, q_dim},   0.0f, true);
+            add_tensor(p + "attn_q_norm.weight",         {hd},         1.0f, false);
+            if (!shares_kv) {
+                add_tensor(p + "attn_k.weight",          {D, kv_dim},  0.0f, true);
+                add_tensor(p + "attn_v.weight",          {D, kv_dim},  0.0f, true);
+                add_tensor(p + "attn_k_norm.weight",     {hd},         1.0f, false);
+            }
+            add_tensor(p + "attn_output.weight",         {q_dim, D},   0.0f, true);
+            add_tensor(p + "post_attention_norm.weight", {D},          1.0f, false);
+            add_tensor(p + "ffn_norm.weight",            {D},          1.0f, false);
+            add_tensor(p + "ffn_gate.weight",            {D, FF},      0.0f, true);
+            add_tensor(p + "ffn_up.weight",              {D, FF},      0.0f, true);
+            add_tensor(p + "ffn_down.weight",            {FF, D},      0.0f, true);
+            add_tensor(p + "post_ffw_norm.weight",       {D},          1.0f, false);
+            add_tensor(p + "inp_gate.weight",            {D, PLE_DIM}, 0.0f, true);
+            add_tensor(p + "proj.weight",                {PLE_DIM, D}, 0.0f, true);
+            add_tensor(p + "post_norm.weight",           {D},          1.0f, false);
+            add_tensor(p + "layer_output_scale.weight",  {1},          0.9f, false);
+        }
+        return pm;
+    };
+
+    struct CaseSpec {
+        const char* label;
+        int         sliding_window;
+        int         prompt_len;
+    };
+    const CaseSpec cases[] = {
+        {"L12_lt_SW16", 16, 12},
+        {"L20_gt_SW8",   8, 20},
+    };
+
+    std::vector<std::string> backend_names = {"cpu"};
+    if (auto mlx = llmoo::create_backend("mlx"))   backend_names.push_back("mlx");
+    if (auto wgpu = llmoo::create_backend("wgpu")) backend_names.push_back("wgpu");
+
+    for (const auto& cs : cases) {
+        auto pm = build_gemma4_shared_kv_model(cs.sliding_window, 7700u + static_cast<uint32_t>(cs.prompt_len));
+
+        llmoo::ModelIR ir_base;
+        ASSERT_TRUE(llmoo::ArchRegistry::instance().build("gemma4", pm.cfg, pm.weight_shapes, ir_base)) << cs.label;
+
+        llmoo::ModelIR ir_noslice = ir_base;
+        ir_noslice.compute_schedule.enabled                 = true;
+        ir_noslice.compute_schedule.prefill_last_token_only = false;
+
+        std::string err;
+        llmoo::CompiledIR comp_sliced, comp_full;
+        ASSERT_TRUE(llmoo::compile_ir(ir_base, pm.cfg, pm.weight_shapes, make_full_caps(), comp_sliced, &err))
+            << cs.label << ": " << err;
+        ASSERT_TRUE(llmoo::compile_ir(ir_noslice, pm.cfg, pm.weight_shapes, make_full_caps(), comp_full, &err))
+            << cs.label << ": " << err;
+
+        // 1. Verify slice_op is placed strictly BEFORE layer 3 (the first shared-KV layer!)
+        int first_l3_op = -1;
+        std::unordered_set<std::string> cache_out_slots;
+        for (size_t i = 0; i < comp_sliced.ir.ops.size(); ++i) {
+            const auto& op = comp_sliced.ir.ops[i];
+            if (first_l3_op < 0 && op.layer_idx == 3) first_l3_op = static_cast<int>(i);
+            if (op.op == llmoo::OpType::CACHE_APPEND || op.op == llmoo::OpType::CACHE_RING ||
+                op.op == llmoo::OpType::CACHE_SET) {
+                cache_out_slots.insert(op.out);
+            }
+        }
+        ASSERT_GT(first_l3_op, 0) << cs.label;
+        EXPECT_GT(comp_sliced.prefill_last_token_slice_op, 0) << cs.label;
+        EXPECT_LT(comp_sliced.prefill_last_token_slice_op, first_l3_op)
+            << cs.label << ": expected slice_op before layer 3 (" << first_l3_op
+            << "), got " << comp_sliced.prefill_last_token_slice_op;
+        EXPECT_EQ(comp_full.prefill_last_token_slice_op, -1) << cs.label;
+        for (const auto& s : comp_sliced.slice_live_slots) {
+            EXPECT_EQ(cache_out_slots.count(s), 0u)
+                << cs.label << ": cache view slot '" << s << "' must never be sliced!";
+        }
+
+        // Build deterministic prompt + next decode token
+        std::vector<int32_t> prompt(static_cast<size_t>(cs.prompt_len));
+        for (int i = 0; i < cs.prompt_len; ++i) prompt[static_cast<size_t>(i)] = (i * 7 + 3) % 64;
+        const std::vector<int32_t> next_tok = {19};
+
+        // 2. Verify < 1e-4 parity on prefill last-token logits AND next decode step across CPU, MLX, and WebGPU!
+        for (const std::string& bname : backend_names) {
+            auto run_one = [&](const llmoo::ModelIR& ir_in,
+                               std::vector<float>& out_pre_last,
+                               std::vector<float>& out_dec) {
+                auto b = llmoo::create_backend(bname);
+                ASSERT_NE(b, nullptr) << bname;
+                llmoo::ModelConfig bcfg;
+                llmoo::VocabData bvoc;
+                llmoo::TensorShapeMap bws;
+                ASSERT_TRUE(b->load_parsed_model(pm, bcfg, bvoc, bws)) << bname;
+                llmoo::CompiledIR bc;
+                std::string cerr;
+                ASSERT_TRUE(llmoo::compile_ir(ir_in, bcfg, bws, b->capabilities(), bc, &cerr))
+                    << bname << ": " << cerr;
+                ASSERT_TRUE(b->init_caches(bc)) << bname;
+
+                std::vector<float> pre_logits;
+                ASSERT_TRUE(b->execute(bc, prompt, /*n_past=*/0, pre_logits))
+                    << bname << " " << cs.label;
+                ASSERT_GE(pre_logits.size(), 64u);
+                out_pre_last.assign(pre_logits.end() - 64, pre_logits.end());
+
+                ASSERT_TRUE(b->execute(bc, next_tok, /*n_past=*/cs.prompt_len, out_dec))
+                    << bname << " " << cs.label;
+                ASSERT_EQ(out_dec.size(), 64u);
+            };
+
+            std::vector<float> pre_s, dec_s, pre_f, dec_f;
+            run_one(ir_base, pre_s, dec_s);
+            run_one(ir_noslice, pre_f, dec_f);
+
+            float max_pre_err = 0.0f, max_dec_err = 0.0f;
+            for (size_t i = 0; i < 64u; ++i) {
+                ASSERT_TRUE(std::isfinite(pre_s[i])) << bname << " " << cs.label;
+                ASSERT_TRUE(std::isfinite(dec_s[i])) << bname << " " << cs.label;
+                max_pre_err = std::max(max_pre_err, std::fabs(pre_s[i] - pre_f[i]));
+                max_dec_err = std::max(max_dec_err, std::fabs(dec_s[i] - dec_f[i]));
+            }
+            EXPECT_LT(max_pre_err, 1e-4f)
+                << "Prefill last-token parity failed on backend=" << bname << " case=" << cs.label;
+            EXPECT_LT(max_dec_err, 1e-4f)
+                << "Next-step decode parity failed on backend=" << bname << " case=" << cs.label;
         }
     }
 }

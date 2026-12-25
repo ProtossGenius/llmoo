@@ -1328,3 +1328,178 @@ TEST(VideoGenTest, LtxVideo2BEndToEndTeaCacheDistilledAndMediaFormats) {
         EXPECT_EQ(img_info.height, 64);
     }
 }
+
+// ============================================================================
+// 13. Diffusers PixArt-XL-2 Out-of-the-Box Support (pos_embed.proj + Parameterless AdaLN LN)
+// ============================================================================
+TEST(VideoGenTest, DiffusersPixArtOutOfTheBoxLoadAndRun) {
+    // Build a synthetic Diffusers PixArt-XL-2-layout .safetensors (pos_embed.proj, transformer_blocks,
+    // proj_out, and NO norm1/norm2/norm_out weights due to elementwise_affine=False AdaLN LayerNorm).
+    constexpr int D = 64, FF = 256, IN_C = 4, P = 2, PATCH_OUT = 32;
+    const std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, size_t>> specs = {
+        {"pos_embed.proj.weight",                       "F32", {D, IN_C, P, P}, static_cast<size_t>(D * IN_C * P * P) * 4u},
+        {"pos_embed.proj.bias",                         "F32", {D},             static_cast<size_t>(D) * 4u},
+        {"transformer_blocks.0.attn1.to_q.weight",      "F32", {D, D},          static_cast<size_t>(D * D) * 4u},
+        {"transformer_blocks.0.attn1.to_q.bias",        "F32", {D},             static_cast<size_t>(D) * 4u},
+        {"transformer_blocks.0.attn1.to_k.weight",      "F32", {D, D},          static_cast<size_t>(D * D) * 4u},
+        {"transformer_blocks.0.attn1.to_k.bias",        "F32", {D},             static_cast<size_t>(D) * 4u},
+        {"transformer_blocks.0.attn1.to_v.weight",      "F32", {D, D},          static_cast<size_t>(D * D) * 4u},
+        {"transformer_blocks.0.attn1.to_v.bias",        "F32", {D},             static_cast<size_t>(D) * 4u},
+        {"transformer_blocks.0.attn1.to_out.0.weight",  "F32", {D, D},          static_cast<size_t>(D * D) * 4u},
+        {"transformer_blocks.0.attn1.to_out.0.bias",    "F32", {D},             static_cast<size_t>(D) * 4u},
+        {"transformer_blocks.0.ff.net.0.proj.weight",   "F32", {FF, D},         static_cast<size_t>(FF * D) * 4u},
+        {"transformer_blocks.0.ff.net.0.proj.bias",     "F32", {FF},            static_cast<size_t>(FF) * 4u},
+        {"transformer_blocks.0.ff.net.2.weight",        "F32", {D, FF},         static_cast<size_t>(D * FF) * 4u},
+        {"transformer_blocks.0.ff.net.2.bias",          "F32", {D},             static_cast<size_t>(D) * 4u},
+        {"transformer_blocks.1.attn1.to_q.weight",      "F32", {D, D},          static_cast<size_t>(D * D) * 4u},
+        {"transformer_blocks.1.attn1.to_q.bias",        "F32", {D},             static_cast<size_t>(D) * 4u},
+        {"transformer_blocks.1.attn1.to_k.weight",      "F32", {D, D},          static_cast<size_t>(D * D) * 4u},
+        {"transformer_blocks.1.attn1.to_k.bias",        "F32", {D},             static_cast<size_t>(D) * 4u},
+        {"transformer_blocks.1.attn1.to_v.weight",      "F32", {D, D},          static_cast<size_t>(D * D) * 4u},
+        {"transformer_blocks.1.attn1.to_v.bias",        "F32", {D},             static_cast<size_t>(D) * 4u},
+        {"transformer_blocks.1.attn1.to_out.0.weight",  "F32", {D, D},          static_cast<size_t>(D * D) * 4u},
+        {"transformer_blocks.1.attn1.to_out.0.bias",    "F32", {D},             static_cast<size_t>(D) * 4u},
+        {"transformer_blocks.1.ff.net.0.proj.weight",   "F32", {FF, D},         static_cast<size_t>(FF * D) * 4u},
+        {"transformer_blocks.1.ff.net.0.proj.bias",     "F32", {FF},            static_cast<size_t>(FF) * 4u},
+        {"transformer_blocks.1.ff.net.2.weight",        "F32", {D, FF},         static_cast<size_t>(D * FF) * 4u},
+        {"transformer_blocks.1.ff.net.2.bias",          "F32", {D},             static_cast<size_t>(D) * 4u},
+        {"proj_out.weight",                             "F32", {PATCH_OUT, D},  static_cast<size_t>(PATCH_OUT * D) * 4u},
+        {"proj_out.bias",                               "F32", {PATCH_OUT},     static_cast<size_t>(PATCH_OUT) * 4u},
+    };
+    auto st_bytes = build_synthetic_safetensors_bytes(specs);
+    uint64_t hlen = 0;
+    std::memcpy(&hlen, st_bytes.data(), 8u);
+    std::mt19937 rng(202612);
+    std::normal_distribution<float> dist(0.0f, 0.05f);
+    float* fdata = reinterpret_cast<float*>(st_bytes.data() + 8u + hlen);
+    const size_t nfloats = (st_bytes.size() - 8u - static_cast<size_t>(hlen)) / 4u;
+    for (size_t i = 0; i < nfloats; ++i) fdata[i] = dist(rng);
+
+    // 1. Header-only metadata inspection (must register synthesized ln1/ln2/final_ln shapes with empty bytes)
+    {
+        llmoo::io::ParsedModel meta;
+        std::string err;
+        ASSERT_TRUE(llmoo::io::inspect_model_metadata_memory(st_bytes.data(), st_bytes.size(), meta, &err,
+                                                             "PixArt-XL-2-synthetic.safetensors")) << err;
+        EXPECT_EQ(meta.cfg.arch, "image_gen");
+        EXPECT_EQ(meta.cfg.get_int("n_embd"), D);
+        EXPECT_EQ(meta.cfg.get_int("n_layer"), 2);
+        EXPECT_EQ(meta.cfg.get_int("n_ff"), FF);
+        EXPECT_EQ(meta.cfg.get_int("input_dim"), IN_C * P * P);
+        EXPECT_EQ(meta.cfg.get_int("patch_dim"), PATCH_OUT);
+        EXPECT_EQ(meta.weight_shapes.size(), meta.tensors.size());
+        for (const char* w : {"dit.blk.0.ln1.weight", "dit.blk.0.ln2.weight",
+                              "dit.blk.1.ln1.weight", "dit.blk.1.ln2.weight", "final_ln.weight"}) {
+            ASSERT_TRUE(meta.weight_shapes.count(w) > 0) << "Missing synthesized shape: " << w;
+            EXPECT_EQ(meta.weight_shapes[w].dims, (std::vector<int64_t>{D}));
+            EXPECT_EQ(meta.weight_shapes[w].dtype, llmoo::DType::F32);
+        }
+        for (const auto& t : meta.tensors) {
+            EXPECT_TRUE(t.bytes.empty()) << "metadata_only must keep bytes empty for: " << t.name;
+        }
+    }
+
+    // 2. Full load + arch/image_gen.oom compile + execution parity across CPU & MLX
+    llmoo::io::ParsedModel parsed;
+    std::string err;
+    ASSERT_TRUE(llmoo::io::load_model_memory(st_bytes.data(), st_bytes.size(), 512, parsed, &err,
+                                             nullptr, 0, "PixArt-XL-2-synthetic.safetensors")) << err;
+    // Verify synthesized unit-1.0f weights
+    int synth_found = 0;
+    for (const auto& td : parsed.tensors) {
+        if (td.name == "dit.blk.0.ln1.weight" || td.name == "dit.blk.1.ln2.weight" || td.name == "final_ln.weight") {
+            ++synth_found;
+            ASSERT_EQ(td.bytes.size(), static_cast<size_t>(D) * 4u);
+            const auto* fp = reinterpret_cast<const float*>(td.bytes.data());
+            for (int c = 0; c < D; ++c) EXPECT_FLOAT_EQ(fp[c], 1.0f);
+        }
+    }
+    EXPECT_EQ(synth_found, 3);
+
+    // Also verify streaming load emits the synthesized LayerNorm weights
+    {
+        llmoo::ModelConfig    st_cfg;
+        llmoo::VocabData      st_voc;
+        llmoo::TensorShapeMap st_ws;
+        int streamed_ln = 0;
+        auto pread_mem = [&](size_t off, uint8_t* dst, size_t n) -> bool {
+            if (off + n > st_bytes.size()) return false;
+            std::memcpy(dst, st_bytes.data() + off, n);
+            return true;
+        };
+        ASSERT_TRUE(llmoo::io::load_model_pread_streaming(
+            pread_mem, st_bytes.size(), 512, st_cfg, st_voc, st_ws,
+            [&](llmoo::io::RawTensorData&& td) -> bool {
+                if (td.name == "dit.blk.0.ln1.weight" || td.name == "dit.blk.0.ln2.weight" ||
+                    td.name == "dit.blk.1.ln1.weight" || td.name == "dit.blk.1.ln2.weight" ||
+                    td.name == "final_ln.weight") {
+                    ++streamed_ln;
+                }
+                return true;
+            },
+            &err, nullptr, 0, "PixArt-XL-2-synthetic.safetensors")) << err;
+        EXPECT_EQ(streamed_ln, 5);
+    }
+
+    llmoo::ModelIR ir;
+    ASSERT_TRUE(llmoo::ArchRegistry::instance().build("image_gen", parsed.cfg, parsed.weight_shapes, ir));
+    llmoo::CompiledIR compiled;
+    ASSERT_TRUE(llmoo::compile_ir(ir, parsed.cfg, parsed.weight_shapes, compiled, &err)) << err;
+
+    const int L = 16;
+    std::vector<float> patch_in(static_cast<size_t>(L * IN_C * P * P));
+    for (float& v : patch_in) v = dist(rng) * 4.0f;
+
+    std::vector<float> cpu_out;
+    {
+        auto b = llmoo::create_cpu_backend();
+        llmoo::ModelConfig bcfg;
+        llmoo::VocabData bvoc;
+        llmoo::TensorShapeMap bws;
+        ASSERT_TRUE(b->load_parsed_model(parsed, bcfg, bvoc, bws));
+        ASSERT_TRUE(b->forward_batch(compiled, patch_in, L, cpu_out));
+        ASSERT_EQ(cpu_out.size(), static_cast<size_t>(L * PATCH_OUT));
+        for (float v : cpu_out) {
+            ASSERT_TRUE(std::isfinite(v));
+            EXPECT_GT(v, 0.0f);
+            EXPECT_LT(v, 1.0f);
+        }
+    }
+    if (auto mlx = llmoo::create_backend("mlx")) {
+        llmoo::ModelConfig bcfg;
+        llmoo::VocabData bvoc;
+        llmoo::TensorShapeMap bws;
+        ASSERT_TRUE(mlx->load_parsed_model(parsed, bcfg, bvoc, bws));
+        std::vector<float> mlx_out;
+        ASSERT_TRUE(mlx->forward_batch(compiled, patch_in, L, mlx_out));
+        ASSERT_EQ(mlx_out.size(), cpu_out.size());
+        float max_err = 0.0f;
+        for (size_t i = 0; i < cpu_out.size(); ++i) {
+            max_err = std::max(max_err, std::fabs(mlx_out[i] - cpu_out[i]));
+        }
+        EXPECT_LT(max_err, 5e-3f);
+    }
+
+    // 3. If real PixArt-XL-2-512x512-dit.safetensors exists on disk, verify fast header-only inspection
+    const std::filesystem::path real_pixart = "/Users/suremoon/workspace/llmoo/models/PixArt-XL-2-512x512-dit.safetensors";
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(real_pixart, ec)) {
+        llmoo::io::ParsedModel rmeta;
+        std::string rerr;
+        ASSERT_TRUE(llmoo::io::inspect_model_metadata_file(real_pixart.string(), rmeta, &rerr)) << rerr;
+        EXPECT_EQ(rmeta.cfg.arch, "image_gen");
+        EXPECT_EQ(rmeta.cfg.get_int("n_embd"), 1152);
+        EXPECT_EQ(rmeta.cfg.get_int("n_layer"), 28);
+        EXPECT_EQ(rmeta.cfg.get_int("n_ff"), 4608);
+        EXPECT_EQ(rmeta.cfg.get_int("input_dim"), 16);
+        EXPECT_EQ(rmeta.cfg.get_int("patch_dim"), 32);
+        EXPECT_TRUE(rmeta.weight_shapes.count("patch_embed.weight") > 0);
+        EXPECT_TRUE(rmeta.weight_shapes.count("dit.blk.0.ln1.weight") > 0);
+        EXPECT_TRUE(rmeta.weight_shapes.count("dit.blk.27.ln2.weight") > 0);
+        EXPECT_TRUE(rmeta.weight_shapes.count("final_ln.weight") > 0);
+        llmoo::ModelIR rir;
+        ASSERT_TRUE(llmoo::ArchRegistry::instance().build("image_gen", rmeta.cfg, rmeta.weight_shapes, rir));
+        llmoo::CompiledIR rcomp;
+        ASSERT_TRUE(llmoo::compile_ir(rir, rmeta.cfg, rmeta.weight_shapes, rcomp, &rerr)) << rerr;
+    }
+}

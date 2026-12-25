@@ -4442,7 +4442,9 @@ struct WgpuBackend::Impl {
                         sit->second = last;
                     }
                 }
-                ctx.n_past += std::max(0, ctx.n_tokens - 1);
+                ctx.n_past   += std::max(0, ctx.n_tokens - 1);
+                ctx.batch     = 1;
+                ctx.n_tokens  = 1;
             }
         };
 

@@ -11692,17 +11692,29 @@ public:
 
         std::vector<std::optional<mx::array>> slots(num_slots_);
         slots[static_cast<size_t>(tokens_slot_id_)] = ids_2d;
-        int cur_L = L;
+        int       cur_L           = L;
+        bool      cur_is_decode   = is_decode;
+        mx::array cur_pos_offsets = pos_offsets_1d;
 
         for (size_t sidx = 0; sidx < plan_.size(); ++sidx) {
             if (last_idx_gpu && cur_L > 1 && static_cast<int>(sidx) == plan_slice_step_idx_) {
                 for (int sid : slice_live_slot_ids_) {
                     auto& opt = slots[static_cast<size_t>(sid)];
-                    if (opt.has_value() && opt->ndim() == 3 && opt->shape(1) == cur_L) {
+                    if (!opt.has_value()) continue;
+                    if (opt->ndim() == 3 && opt->shape(1) == cur_L) {
                         opt = mx::take_along_axis(*opt, *last_idx_gpu, 1); // [B, 1, D]
+                    } else if (opt->ndim() == 4 && opt->shape(2) == cur_L) {
+                        mx::array li4 = mx::reshape(*last_idx_gpu, {B, 1, 1, 1});
+                        opt = mx::take_along_axis(*opt, li4, 2); // [B, H, 1, D]
                     }
                 }
-                cur_L = 1;
+                cur_pos_offsets = mx::add(pos_offsets_1d, mx::reshape(*last_idx_gpu, {B}));
+                cur_L           = 1;
+                cur_is_decode   = true;
+                const int32_t pre_dims_sliced[4] = {B, 1, p_len, n_splits};
+                pre_dims_gpu = mx::array(pre_dims_sliced, {4}, mx::int32);
+                const int32_t suf_dims_sliced[6] = {1, s_cur, s_max, s_cap, n_splits, B};
+                suf_dims_gpu = mx::array(suf_dims_sliced, {6}, mx::int32);
             }
 
             const CompiledStep& st = plan_[sidx];
@@ -11799,8 +11811,8 @@ public:
                 mx::array q4 = mx::transpose(mx::reshape(q_in, {B, cur_L, fr.n_head, fr.head_dim}), {0, 2, 1, 3});
                 mx::array k4 = mx::transpose(mx::reshape(k_in, {B, cur_L, fr.n_head_kv, fr.head_dim}), {0, 2, 1, 3});
                 mx::array v4 = mx::transpose(mx::reshape(v_in, {B, cur_L, fr.n_head_kv, fr.head_dim}), {0, 2, 1, 3});
-                q4 = mx::fast::rope(q4, fr.rope_dim, fr.interleaved, fr.rope_base, 1.0f, pos_offsets_1d);
-                k4 = mx::fast::rope(k4, fr.rope_dim, fr.interleaved, fr.rope_base, 1.0f, pos_offsets_1d);
+                q4 = mx::fast::rope(q4, fr.rope_dim, fr.interleaved, fr.rope_base, 1.0f, cur_pos_offsets);
+                k4 = mx::fast::rope(k4, fr.rope_dim, fr.interleaved, fr.rope_base, 1.0f, cur_pos_offsets);
                 if (k4.dtype() != kv_dtype) k4 = mx::astype(k4, kv_dtype);
                 if (v4.dtype() != kv_dtype) v4 = mx::astype(v4, kv_dtype);
                 const size_t l = static_cast<size_t>(fr.layer_idx);
@@ -11852,7 +11864,7 @@ public:
                     const int n_h = in.shape(2) / hdim;
                     mx::array x4  = mx::transpose(mx::reshape(in, {B, cur_L, n_h, hdim}), {0, 2, 1, 3});
                     slots[static_cast<size_t>(st.out)] =
-                        mx::fast::rope(x4, hdim, false, cached_rope_base_, 1.0f, pos_offsets_1d);
+                        mx::fast::rope(x4, hdim, false, cached_rope_base_, 1.0f, cur_pos_offsets);
                     break;
                 }
                 case OpType::CACHE_APPEND: {
@@ -11905,7 +11917,7 @@ public:
                         {32, n_head, B * cur_L},
                         {32, 1, 1},
                         {{"T", kv_dtype}, {"HQ", n_head}, {"HKV", n_kv},
-                         {"HDIM", hdim}, {"IS_DECODE", is_decode}},
+                         {"HDIM", hdim}, {"IS_DECODE", cur_is_decode}},
                         std::nullopt, false, {})[0];
                     break;
                 }
@@ -20321,7 +20333,7 @@ private:
         };
 
         for (size_t sidx = start_sidx; sidx < end_sidx; ++sidx) {
-            if (can_slice_tail && static_cast<int>(sidx) == plan_slice_step_idx_) {
+            if (can_slice_tail && n_tokens > 1 && static_cast<int>(sidx) == plan_slice_step_idx_) {
                 for (int sid : slice_live_slot_ids_) {
                     auto& opt = slots[static_cast<size_t>(sid)];
                     if (!opt.has_value()) continue;
@@ -20332,7 +20344,9 @@ private:
                                         {opt->shape(0), opt->shape(1), n_tokens, opt->shape(3)});
                     }
                 }
+                n_past  += (n_tokens - 1);
                 n_tokens = 1;
+                pos_arr_gpu.reset();
             }
 
             const auto prof_t0 = do_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -20662,6 +20676,8 @@ private:
                             k_use = mx::slice(k4, {0, 0, 0, 0}, {1, n_kv, total_end, hd});
                             v_use = mx::slice(v4, {0, 0, 0, 0}, {1, n_kv, total_end, hd});
                         }
+                        if (k_use.dtype() != q4.dtype()) k_use = mx::astype(k_use, q4.dtype());
+                        if (v_use.dtype() != q4.dtype()) v_use = mx::astype(v_use, q4.dtype());
                         mx::array attn = mx::fast::scaled_dot_product_attention(q4, k_use, v_use, sc, -1, "");
                         slots[static_cast<size_t>(st.out)] =
                             mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {1, 1, out_d});
@@ -20669,6 +20685,8 @@ private:
                                (total_end_all - n_tokens) == 0 && n_tokens <= rlen && k4.shape(2) >= n_tokens) {
                         mx::array k_use = mx::slice(k4, {0, 0, 0, 0}, {1, n_kv, n_tokens, hd});
                         mx::array v_use = mx::slice(v4, {0, 0, 0, 0}, {1, n_kv, n_tokens, hd});
+                        if (k_use.dtype() != q4.dtype()) k_use = mx::astype(k_use, q4.dtype());
+                        if (v_use.dtype() != q4.dtype()) v_use = mx::astype(v_use, q4.dtype());
                         mx::array attn  = mx::fast::scaled_dot_product_attention(q4, k_use, v_use, sc, -1, "causal");
                         slots[static_cast<size_t>(st.out)] =
                             mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {1, n_tokens, out_d});
@@ -20722,8 +20740,10 @@ private:
                         slots[static_cast<size_t>(st.out)] =
                             mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {1, n_tokens, out_d});
                     } else {
+                        mx::array k_use = (k4.dtype() == q4.dtype()) ? k4 : mx::astype(k4, q4.dtype());
+                        mx::array v_use = (v4.dtype() == q4.dtype()) ? v4 : mx::astype(v4, q4.dtype());
                         mx::array attn = mx::fast::scaled_dot_product_attention(
-                            q4, k4, v4, sc, -1, n_tokens > 1 ? "causal" : "");
+                            q4, k_use, v_use, sc, -1, n_tokens > 1 ? "causal" : "");
                         slots[static_cast<size_t>(st.out)] =
                             mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {1, n_tokens, out_d});
                     }

@@ -1740,11 +1740,13 @@ std::string normalize_hf_wan_name(const std::string& raw, bool& out_flatten_nd, 
 
 std::string normalize_hf_dit_name(const std::string& raw, bool& out_flatten_4d) {
     out_flatten_4d = false;
-    if (raw == "patch_embed.proj.weight" || raw == "x_embedder.proj.weight") {
+    if (raw == "patch_embed.proj.weight" || raw == "x_embedder.proj.weight" ||
+        raw == "pos_embed.proj.weight") {
         out_flatten_4d = true;
         return "patch_embed.weight";
     }
-    if (raw == "patch_embed.proj.bias" || raw == "x_embedder.proj.bias") {
+    if (raw == "patch_embed.proj.bias" || raw == "x_embedder.proj.bias" ||
+        raw == "pos_embed.proj.bias") {
         return "patch_embed.bias";
     }
     if (raw == "norm_out.weight" || raw == "final_layer.norm_final.weight") return "final_ln.weight";
@@ -1991,7 +1993,8 @@ bool load_safetensors_reader(DataReader&                 r,
     bool is_hf_dit = false;
     if (!has_llmoo_meta && !is_hf_whisper && !is_hf_wan && !is_hf_ltx &&
         (raw_name_to_idx.count("patch_embed.proj.weight") > 0 ||
-         raw_name_to_idx.count("x_embedder.proj.weight") > 0)) {
+         raw_name_to_idx.count("x_embedder.proj.weight") > 0 ||
+         raw_name_to_idx.count("pos_embed.proj.weight") > 0)) {
         for (const auto& e : entries) {
             if (e.raw_name.compare(0, 9, "blocks.0.") == 0 ||
                 e.raw_name.compare(0, 21, "transformer_blocks.0.") == 0) {
@@ -2826,6 +2829,40 @@ bool load_safetensors_reader(DataReader&                 r,
             if (input_dim > 0) out.cfg.set("input_dim", input_dim);
             if (patch_dim > 0) out.cfg.set("patch_dim", patch_dim);
             else if (input_dim > 0) out.cfg.set("patch_dim", input_dim);
+
+            // Synthesize unit-1.0f F32[n_embd] LayerNorm weights for Diffusers DiT / PixArt checkpoints
+            // that use parameterless AdaLN LayerNorm (elementwise_affine=False: no norm1/norm2/norm_out).
+            if (n_embd > 0 && n_layer > 0) {
+                const size_t ln_bytes = static_cast<size_t>(n_embd) * sizeof(float);
+                auto ensure_unit_ln = [&](const std::string& wname) -> bool {
+                    if (out.weight_shapes.count(wname) > 0) return true;
+                    out.weight_shapes[wname] = TensorShape{{n_embd}, DType::F32, ln_bytes};
+                    RawTensorData td;
+                    td.name  = wname;
+                    td.dims  = {n_embd};
+                    td.dtype = DType::F32;
+                    if (!metadata_only) {
+                        td.bytes.resize(ln_bytes);
+                        auto* fp = reinterpret_cast<float*>(td.bytes.data());
+                        for (int c = 0; c < n_embd; ++c) fp[c] = 1.0f;
+                    }
+                    if (stream_cb && *stream_cb) {
+                        if (!(*stream_cb)(std::move(td))) {
+                            set_err(err, "Streaming consumer rejected synthesized DiT LayerNorm weight: " + wname);
+                            return false;
+                        }
+                    } else {
+                        out.tensors.push_back(std::move(td));
+                    }
+                    return true;
+                };
+                for (int l = 0; l < n_layer; ++l) {
+                    const std::string pfx = "dit.blk." + std::to_string(l) + ".";
+                    if (!ensure_unit_ln(pfx + "ln1.weight")) return false;
+                    if (!ensure_unit_ln(pfx + "ln2.weight")) return false;
+                }
+                if (!ensure_unit_ln("final_ln.weight")) return false;
+            }
         } else {
             // Standalone HF LLM .safetensors without config.json: infer core dims from tensor shapes
             if (out.cfg.get_int("n_embd", 0) <= 0 || out.cfg.get_int("n_vocab", 0) <= 0) {
