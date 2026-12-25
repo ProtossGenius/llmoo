@@ -7521,6 +7521,97 @@ public:
         if (node.attr.rope_3d && rope_dims >= 6) {
             const int B = std::max(1, c.num_batches);
             const int L_per_b = (B > 1 && (rows % B) == 0) ? (rows / B) : rows;
+            if (node.attr.rope_dim_t < 0 && cols >= 6 && (cols & 1) == 0) {
+                // Exact Lightricks LTX-Video inner-dim centered 3D RoPE:
+                //   n_freqs = inner_dim // 6, pad_pairs = (inner_dim % 6) // 2 prepended with (cos=1, sin=0),
+                //   indices[k] = theta^(k / (n_freqs - 1)) * (pi / 2),
+                //   s[a] = 2 * (coord[a] * scale[a]) - 1, pair = pad_pairs + 3*k + a.
+                int T = (node.attr.in_t > 0) ? node.attr.in_t : std::max(1, cfg_.get_int("grid_t", 1));
+                if (T > L_per_b) T = 1;
+                const int hw_len = std::max(1, L_per_b / std::max(1, T));
+                int H = (node.attr.in_h > 0) ? node.attr.in_h : cfg_.get_int("grid_h", 0);
+                int W = (node.attr.in_w > 0) ? node.attr.in_w : cfg_.get_int("grid_w", 0);
+                if (H <= 0 && W <= 0) {
+                    H = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(hw_len)))));
+                    W = std::max(1, hw_len / H);
+                } else if (H <= 0) {
+                    H = std::max(1, hw_len / std::max(1, W));
+                } else if (W <= 0) {
+                    W = std::max(1, hw_len / std::max(1, H));
+                }
+                const int total_pairs = cols / 2;
+                const int n_freqs     = cols / 6;
+                const int pad_pairs   = total_pairs - 3 * n_freqs;
+                const int thw         = std::max(1, T * H * W);
+                const int hw_g        = std::max(1, H * W);
+                const float st_sc     = (node.attr.rope_scale_t > 0.0f) ? node.attr.rope_scale_t : 1.0f;
+                const float sh_sc     = (node.attr.rope_scale_h > 0.0f) ? node.attr.rope_scale_h : 1.0f;
+                const float sw_sc     = (node.attr.rope_scale_w > 0.0f) ? node.attr.rope_scale_w : 1.0f;
+
+                const Rope3dCacheKey r3k{L_per_b, T, H, W, -cols, -1, -1, rbase, st_sc, sh_sc, sw_sc, freqs};
+                auto rit3 = rope3d_cache_.find(r3k);
+                if (rit3 == rope3d_cache_.end()) {
+                    if (rope3d_cache_.size() >= 16u) rope3d_cache_.clear();
+                    RopeCacheEntry entry;
+                    entry.cos_tab.assign(static_cast<size_t>(L_per_b) * static_cast<size_t>(total_pairs), 1.0f);
+                    entry.sin_tab.assign(static_cast<size_t>(L_per_b) * static_cast<size_t>(total_pairs), 0.0f);
+                    std::vector<double> indices(static_cast<size_t>(n_freqs));
+                    constexpr double kHalfPi = 1.57079632679489661923;
+                    for (int k = 0; k < n_freqs; ++k) {
+                        const double frac = (n_freqs > 1) ? (static_cast<double>(k) / static_cast<double>(n_freqs - 1)) : 0.0;
+                        indices[static_cast<size_t>(k)] = std::pow(static_cast<double>(rbase), frac) * kHalfPi;
+                    }
+                    for (int i = 0; i < L_per_b; ++i) {
+                        const int pf  = i % thw;
+                        const int it  = pf / hw_g;
+                        const int rem = pf % hw_g;
+                        const int ih  = rem / W;
+                        const int iw  = rem % W;
+                        const double s_coord[3] = {
+                            2.0 * (static_cast<double>(it) * static_cast<double>(st_sc)) - 1.0,
+                            2.0 * (static_cast<double>(ih) * static_cast<double>(sh_sc)) - 1.0,
+                            2.0 * (static_cast<double>(iw) * static_cast<double>(sw_sc)) - 1.0,
+                        };
+                        float* ct = entry.cos_tab.data() + static_cast<size_t>(i) * static_cast<size_t>(total_pairs);
+                        float* st = entry.sin_tab.data() + static_cast<size_t>(i) * static_cast<size_t>(total_pairs);
+                        for (int k = 0; k < n_freqs; ++k) {
+                            const double freq = indices[static_cast<size_t>(k)];
+                            for (int a = 0; a < 3; ++a) {
+                                const int p = pad_pairs + 3 * k + a;
+                                const double ang = freq * s_coord[a];
+                                ct[p] = static_cast<float>(std::cos(ang));
+                                st[p] = static_cast<float>(std::sin(ang));
+                            }
+                        }
+                    }
+                    rit3 = rope3d_cache_.emplace(r3k, std::move(entry)).first;
+                }
+                const float* cs_tab = rit3->second.cos_tab.data();
+                const float* sn_tab = rit3->second.sin_tab.data();
+                auto run_rows_inner = [&](int64_t rb, int64_t re) {
+                    for (int t = static_cast<int>(rb); t < static_cast<int>(re); ++t) {
+                        const int li = t % L_per_b;
+                        const float* ct = cs_tab + static_cast<size_t>(li) * static_cast<size_t>(total_pairs);
+                        const float* st = sn_tab + static_cast<size_t>(li) * static_cast<size_t>(total_pairs);
+                        const float* xr = x_base + static_cast<size_t>(t) * static_cast<size_t>(cols);
+                        float*       yr = y_base + static_cast<size_t>(t) * static_cast<size_t>(cols);
+                        for (int p = 0; p < total_pairs; ++p) {
+                            const float c0 = ct[p], s0 = st[p];
+                            const float x0 = xr[2 * p], x1 = xr[2 * p + 1];
+                            yr[2 * p]     = x0 * c0 - x1 * s0;
+                            yr[2 * p + 1] = x0 * s0 + x1 * c0;
+                        }
+                    }
+                };
+                auto& pool = CpuThreadPool::instance();
+                if (pool.num_threads() > 1 && rows >= 32) {
+                    const int64_t grain = std::max<int64_t>(8, rows / std::max(1, pool.num_threads() * 2));
+                    pool.parallel_for(0, rows, grain, run_rows_inner);
+                } else {
+                    run_rows_inner(0, rows);
+                }
+                return;
+            }
             int d_t = 0, d_h = 0, d_w = 0;
             if (node.attr.rope_dim_t > 0 || node.attr.rope_dim_h > 0 || node.attr.rope_dim_w > 0) {
                 d_t = std::max(0, node.attr.rope_dim_t) & ~1;

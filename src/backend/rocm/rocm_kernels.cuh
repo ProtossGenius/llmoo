@@ -6096,6 +6096,32 @@ __global__ void rope_3d_table_f32_kernel(const float* __restrict__ x_in,
     yr[i1] = fmaf(x0, s0,  x1 * c0);
 }
 
+__global__ void rope_3d_inner_interleaved_f32_kernel(const float* __restrict__ x_in,
+                                                     float* __restrict__ y_out,
+                                                     const float* __restrict__ cos_tab,
+                                                     const float* __restrict__ sin_tab,
+                                                     int rows,
+                                                     int L_per_b,
+                                                     int inner_dim) {
+    const int    total_pairs = inner_dim >> 1;
+    const size_t total       = static_cast<size_t>(rows) * static_cast<size_t>(total_pairs);
+    const size_t idx         = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int p = static_cast<int>(idx % static_cast<size_t>(total_pairs));
+    const int t = static_cast<int>(idx / static_cast<size_t>(total_pairs));
+    const int li = t % L_per_b;
+
+    const float c0 = cos_tab[static_cast<size_t>(li) * static_cast<size_t>(total_pairs) + p];
+    const float s0 = sin_tab[static_cast<size_t>(li) * static_cast<size_t>(total_pairs) + p];
+
+    const size_t base = static_cast<size_t>(t) * static_cast<size_t>(inner_dim) + static_cast<size_t>(p << 1);
+    const float x0 = x_in[base];
+    const float x1 = x_in[base + 1];
+    y_out[base]     = fmaf(x0, c0, -x1 * s0);
+    y_out[base + 1] = fmaf(x0, s0,  x1 * c0);
+}
+
 __global__ void pack_batched_heads_f32_to_f16_kernel(const float* __restrict__ src,
                                                      __half* __restrict__ dst,
                                                      int B,

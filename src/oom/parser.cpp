@@ -388,13 +388,16 @@ private:
             return;
         }
 
-        const bool known_key = (cd.key == "llm_end_flag");
+        const bool known_key = (cd.key == "llm_end_flag" ||
+                                cd.key == "encoder_plugin" ||
+                                cd.key == "decoder_plugin");
         if (!known_key) {
             error(cd.key_span,
-                  "Unknown @config key '" + cd.key + "' (supported keys: 'llm_end_flag')",
+                  "Unknown @config key '" + cd.key +
+                      "' (supported keys: 'llm_end_flag', 'encoder_plugin', 'decoder_plugin')",
                   "E011",
                   "unrecognized @config key",
-                  "replace '" + cd.key + "' with 'llm_end_flag', e.g. @config(llm_end_flag, \"<end_of_turn>\", \"<eos>\")");
+                  "replace '" + cd.key + "' with 'llm_end_flag', 'encoder_plugin', or 'decoder_plugin'");
         }
 
         if (!match(TokenKind::Comma)) {
@@ -468,10 +471,16 @@ private:
         }
 
         if (known_key) {
-            for (const auto& s : cd.str_values) {
-                if (std::find(mod.llm_end_flags.begin(), mod.llm_end_flags.end(), s) == mod.llm_end_flags.end()) {
-                    mod.llm_end_flags.push_back(s);
+            if (cd.key == "llm_end_flag") {
+                for (const auto& s : cd.str_values) {
+                    if (std::find(mod.llm_end_flags.begin(), mod.llm_end_flags.end(), s) == mod.llm_end_flags.end()) {
+                        mod.llm_end_flags.push_back(s);
+                    }
                 }
+            } else if (cd.key == "encoder_plugin" && !cd.str_values.empty()) {
+                mod.encoder_plugin = cd.str_values.back();
+            } else if (cd.key == "decoder_plugin" && !cd.str_values.empty()) {
+                mod.decoder_plugin = cd.str_values.back();
             }
         }
         mod.config_directives.push_back(std::move(cd));

@@ -1019,6 +1019,18 @@ private:
 
     void check_config_directives() {
         for (const auto& cd : mod_.config_directives) {
+            if (cd.key == "encoder_plugin" || cd.key == "decoder_plugin") {
+                std::string sig = "@config(" + cd.key;
+                for (const auto& v : cd.str_values) {
+                    sig += ", \"" + escape_hover_str(v) + "\"";
+                }
+                sig += ")";
+                std::string md = "```oom\n" + sig + "\n```\n"
+                                 "**Codec Plugin Binding** (`@config(" + cd.key + ", \"...\")`)\n\n"
+                                 "Binds a default static or dynamic (`.so`/`.dylib`) encoder/decoder codec plugin ID or path to this model architecture.";
+                res_.hovers.push_back({cd.span, std::move(md)});
+                continue;
+            }
             if (cd.key != "llm_end_flag") continue;
             std::string sig = "@config(llm_end_flag";
             for (const auto& v : cd.str_values) {

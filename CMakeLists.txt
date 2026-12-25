@@ -152,6 +152,7 @@ add_library(llmoo STATIC
     src/opt/hot_optimizer.cpp
     src/opt/mcp_opt_server.cpp
     src/media/audio_dsp.cpp
+    src/media/codec_registry.cpp
     src/media/image_io.cpp
     src/media/outetts_pipeline.cpp
     src/media/video_io.cpp
@@ -166,6 +167,7 @@ set_source_files_properties(src/opt/stress_workload.cpp PROPERTIES
 )
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC AND NOT EMSCRIPTEN)
     set_source_files_properties(
+        src/media/codec_registry.cpp
         src/media/outetts_pipeline.cpp
         src/model/video_pipeline.cpp
         src/model/compiled_runner.cpp
@@ -312,6 +314,20 @@ if(LLMOO_BUILD_TESTS)
             LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
             LLMOO_BINARY_DIR="${CMAKE_BINARY_DIR}"
         )
+
+        add_library(llmoo_codec_custom_test SHARED tests/codec_plugin_custom_test.cpp)
+        target_include_directories(llmoo_codec_custom_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        target_compile_features(llmoo_codec_custom_test PRIVATE cxx_std_20)
+        set_target_properties(llmoo_codec_custom_test PROPERTIES
+            CXX_VISIBILITY_PRESET hidden
+            VISIBILITY_INLINES_HIDDEN ON
+        )
+
+        llmoo_add_gtest(test_codec_plugins tests/test_codec_plugins.cpp llmoo::llmoo)
+        target_compile_definitions(test_codec_plugins PRIVATE
+            LLMOO_CODEC_CUSTOM_TEST_PATH="$<TARGET_FILE:llmoo_codec_custom_test>"
+        )
+        add_dependencies(test_codec_plugins llmoo_codec_custom_test)
         llmoo_add_gtest(test_cpu_thread_pool tests/test_cpu_thread_pool.cpp llmoo::llmoo)
         llmoo_add_gtest(test_aot_dp_and_heterogeneous tests/test_aot_dp_and_heterogeneous.cpp llmoo::llmoo)
         target_compile_definitions(test_aot_dp_and_heterogeneous PRIVATE

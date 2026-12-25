@@ -767,6 +767,8 @@ inline nlohmann::json to_json_compiled_ir(const CompiledIR& c) {
         {"serving_schedule", to_json_serving_schedule(c.ir.serving_schedule)},
         {"compute_schedule", to_json_compute_schedule(c.ir.compute_schedule)},
         {"llm_end_flags", c.ir.llm_end_flags},
+        {"encoder_plugin", c.ir.encoder_plugin},
+        {"decoder_plugin", c.ir.decoder_plugin},
     };
 
     nlohmann::json caches_arr = nlohmann::json::array();
@@ -873,7 +875,9 @@ inline CompiledIR from_json_compiled_ir(const nlohmann::json& j) {
         if (irj.find("moe_schedules") != irj.end())    c.ir.moe_schedules    = from_json_moe_schedules(irj["moe_schedules"]);
         if (irj.find("serving_schedule") != irj.end()) c.ir.serving_schedule = from_json_serving_schedule(irj["serving_schedule"]);
         if (irj.find("compute_schedule") != irj.end()) c.ir.compute_schedule = from_json_compute_schedule(irj["compute_schedule"]);
-        c.ir.llm_end_flags = irj.value("llm_end_flags", std::vector<std::string>{});
+        c.ir.llm_end_flags  = irj.value("llm_end_flags", std::vector<std::string>{});
+        c.ir.encoder_plugin = irj.value("encoder_plugin", std::string{});
+        c.ir.decoder_plugin = irj.value("decoder_plugin", std::string{});
     }
 
     if (j.find("caches") != j.end() && j["caches"].is_array()) {

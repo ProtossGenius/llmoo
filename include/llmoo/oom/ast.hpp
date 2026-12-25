@@ -305,6 +305,8 @@ struct OomModule {
     SourceSpan                   arch_attr_span;
     std::vector<ConfigDirective> config_directives;
     std::vector<std::string>     llm_end_flags;
+    std::string                  encoder_plugin;
+    std::string                  decoder_plugin;
     bool                         has_use_directive   = false;
     bool                         use_from_forward    = false;
     bool                         use_inside_arch     = false;

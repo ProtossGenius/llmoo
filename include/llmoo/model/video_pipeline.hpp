@@ -81,7 +81,7 @@ struct VideoArchSpec {
 // ============================================================================
 class TeaCacheController {
 public:
-    void reset(float threshold, int total_steps, bool use_wan21_poly = true, bool is_14b = false);
+    void reset(float threshold, int total_steps, bool use_wan21_poly = true, bool is_14b = false, bool use_ltx_cal = false);
 
     bool enabled() const noexcept { return threshold_ > 0.0f; }
     float threshold() const noexcept { return threshold_; }
@@ -97,7 +97,7 @@ public:
     void record_executed(const std::vector<float>& modulated_inp,
                          std::vector<float>        residual);
 
-    void record_skipped() noexcept { ++skipped_steps_; }
+    void record_skipped() noexcept { ++skipped_steps_; ++consecutive_skips_; }
 
     const std::vector<float>& cached_residual() const noexcept { return cached_residual_; }
 
@@ -107,11 +107,13 @@ private:
     float              threshold_          = 0.15f;
     int                total_steps_        = 20;
     bool               use_wan21_poly_     = true;
+    bool               use_ltx_cal_        = false;
     bool               is_14b_             = false;
     float              accumulated_dist_   = 0.0f;
     float              last_rescaled_dist_ = 0.0f;
     int                skipped_steps_      = 0;
     int                executed_steps_     = 0;
+    int                consecutive_skips_  = 0;
     bool               has_prev_           = false;
     std::vector<float> prev_modulated_;
     std::vector<float> cached_residual_;
@@ -123,6 +125,11 @@ private:
 class FlowMatchingScheduler {
 public:
     void configure(int num_steps, float flow_shift = 5.0f, FlowSchedulerKind kind = FlowSchedulerKind::UniPC);
+    void configure_ltx_stretched(int               num_steps,
+                                 int               num_tokens,
+                                 float             override_shift = 0.0f,
+                                 float             terminal       = 0.1f,
+                                 FlowSchedulerKind kind           = FlowSchedulerKind::Euler);
 
     int   num_steps() const noexcept { return static_cast<int>(sigmas_.size()) - 1; }
     float sigma_at(int step) const noexcept;
@@ -248,9 +255,16 @@ private:
 // ============================================================================
 class LtxCausal3DVaeDecoder {
 public:
+    LtxCausal3DVaeDecoder() = default;
+    ~LtxCausal3DVaeDecoder();
+
+    LtxCausal3DVaeDecoder(const LtxCausal3DVaeDecoder&)            = delete;
+    LtxCausal3DVaeDecoder& operator=(const LtxCausal3DVaeDecoder&) = delete;
+
     bool load(const std::string& vae_path, std::string* out_err = nullptr);
     void unload();
     bool is_loaded() const noexcept { return loaded_; }
+    bool has_full_weights() const noexcept { return has_full_ltx_weights_; }
     bool has_latent_stats() const noexcept { return !latents_mean_.empty() && !latents_std_.empty(); }
 
     // Set explicit per-channel latent un-normalization stats (128ch mean & std)
@@ -291,11 +305,47 @@ public:
                 std::vector<std::vector<uint8_t>>& out_frames_rgb,
                 bool*                              out_used_synthetic = nullptr) const;
 
+    // Decode full 99-tensor LTX-Video VAE directly to float32 RGB in [-1, 1] layout [T, H, W, 3]
+    bool decode_f32(const std::vector<float>& latents,
+                    int                       t_lat,
+                    int                       h_lat,
+                    int                       w_lat,
+                    int                       c_lat,
+                    std::vector<float>&       out_rgb_f32,
+                    int&                      out_t,
+                    int&                      out_h,
+                    int&                      out_w) const;
+
 private:
-    bool                                                  loaded_ = false;
+    struct PackedConv3d {
+        int                c_out     = 0;
+        int                c_in      = 0;
+        int                kt        = 3;
+        int                kh        = 3;
+        int                kw        = 3;
+        uint64_t           cache_key = 0;
+        std::vector<float> w_taps; // 3x3x3: [27, c_out, c_in]; 1x1x1: [c_out, c_in]
+        std::vector<float> bias;   // [c_out]
+    };
+
+    bool decode_full_ltx_f32(const std::vector<float>& latents,
+                             int                       t_lat,
+                             int                       h_lat,
+                             int                       w_lat,
+                             int                       c_lat,
+                             std::vector<float>&       out_rgb_f32,
+                             int&                      out_t,
+                             int&                      out_h,
+                             int&                      out_w) const;
+
+    bool                                                  loaded_               = false;
+    bool                                                  has_full_ltx_weights_ = false;
+    uint64_t                                              gpu_owner_id_         = 0;
     std::string                                           loaded_path_;
     std::vector<float>                                    latents_mean_;
     std::vector<float>                                    latents_std_;
+    std::unordered_map<std::string, PackedConv3d>         packed_convs_;
+    std::unordered_map<std::string, std::vector<float>>   norm_weights_;
     std::unordered_map<std::string, std::vector<float>>   weights_;
     std::unordered_map<std::string, std::vector<int64_t>> shapes_;
 };
@@ -383,6 +433,12 @@ public:
     bool init_t5(const std::string& t5_path, std::string* out_err = nullptr);
     bool init_vae(const std::string& vae_path, std::string* out_err = nullptr);
 
+    // Optional explicit codec plugin overrides (plugin_id or path to .so/.dylib)
+    void set_encoder_plugin(const std::string& plugin_id_or_path) { encoder_plugin_override_ = plugin_id_or_path; }
+    void set_decoder_plugin(const std::string& plugin_id_or_path) { decoder_plugin_override_ = plugin_id_or_path; }
+    const std::string& resolved_encoder_plugin_id() const noexcept { return resolved_encoder_plugin_id_; }
+    const std::string& resolved_decoder_plugin_id() const noexcept { return resolved_decoder_plugin_id_; }
+
     // Run full Text-to-Video (or single-frame Text-to-Image when req.frames == 1) generation
     bool generate(const VideoGenerationRequest& req,
                   VideoGenerationResult&        out_result,
@@ -455,6 +511,12 @@ private:
     Umt5TextEncoder          t5_;
     Causal3DVaeDecoder       vae_;
     LtxCausal3DVaeDecoder    ltx_vae_;
+    std::string              t5_path_;
+    std::string              vae_path_;
+    std::string              encoder_plugin_override_;
+    std::string              decoder_plugin_override_;
+    std::string              resolved_encoder_plugin_id_;
+    std::string              resolved_decoder_plugin_id_;
     bool                     dit_ready_     = false;
     bool                     dit_synthetic_ = false;
 };

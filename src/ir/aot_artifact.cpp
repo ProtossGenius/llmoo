@@ -826,6 +826,8 @@ nlohmann::json serialize_compiled_ir_json(const CompiledIR& c) {
         {"input_feature_dim",            c.ir.input_feature_dim},
         {"output_feature_dim",           c.ir.output_feature_dim},
         {"llm_end_flags",                c.ir.llm_end_flags},
+        {"encoder_plugin",               c.ir.encoder_plugin},
+        {"decoder_plugin",               c.ir.decoder_plugin},
         {"cached_vars",                  std::move(cv_j)},
         {"ops",                          std::move(ops_j)},
         {"op_shapes",                    std::move(shapes_j)},
@@ -860,6 +862,8 @@ bool deserialize_compiled_ir_json(const nlohmann::json& j, CompiledIR& out, std:
     if (j.contains("llm_end_flags") && j.at("llm_end_flags").is_array()) {
         c.ir.llm_end_flags = j.at("llm_end_flags").get<std::vector<std::string>>();
     }
+    c.ir.encoder_plugin = j.value("encoder_plugin", std::string());
+    c.ir.decoder_plugin = j.value("decoder_plugin", std::string());
     if (j.contains("cached_vars") && j.at("cached_vars").is_array()) {
         for (const auto& cv : j.at("cached_vars")) {
             CachedVarDecl d;

@@ -13119,6 +13119,79 @@ public:
         const int  B     = was2d ? 1 : in.shape(0);
         const int  L     = in.shape(in.ndim() - 2);
         const int  C     = in.shape(-1);
+        if (node.attr.rope_dim_t < 0 && C >= 6 && (C & 1) == 0) {
+            // Exact Lightricks LTX-Video inner-dim centered 3D RoPE
+            int T = (node.attr.in_t > 0) ? node.attr.in_t : std::max(1, cfg_.get_int("grid_t", 1));
+            if (T > L) T = 1;
+            const int hw_len = std::max(1, L / std::max(1, T));
+            int H = (node.attr.in_h > 0) ? node.attr.in_h : cfg_.get_int("grid_h", 0);
+            int W = (node.attr.in_w > 0) ? node.attr.in_w : cfg_.get_int("grid_w", 0);
+            if (H <= 0 && W <= 0) {
+                H = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(hw_len)))));
+                W = std::max(1, hw_len / H);
+            } else if (H <= 0) {
+                H = std::max(1, hw_len / std::max(1, W));
+            } else if (W <= 0) {
+                W = std::max(1, hw_len / std::max(1, H));
+            }
+            const int total_pairs = C / 2;
+            const int n_freqs     = C / 6;
+            const int pad_pairs   = total_pairs - 3 * n_freqs;
+            const float st_sc     = (node.attr.rope_scale_t > 0.0f) ? node.attr.rope_scale_t : 1.0f;
+            const float sh_sc     = (node.attr.rope_scale_h > 0.0f) ? node.attr.rope_scale_h : 1.0f;
+            const float sw_sc     = (node.attr.rope_scale_w > 0.0f) ? node.attr.rope_scale_w : 1.0f;
+            const Rope3dCacheKey key{L, T, H, W, -C, -1, -1, rbase, st_sc, sh_sc, sw_sc, static_cast<int>(in.dtype().val()), freqs};
+            auto it = rope3d_cache_.find(key);
+            if (it == rope3d_cache_.end()) {
+                if (rope3d_cache_.size() >= 16u) rope3d_cache_.clear();
+                const int thw = std::max(1, T * H * W);
+                const int hw  = std::max(1, H * W);
+                std::vector<double> indices(static_cast<size_t>(n_freqs));
+                constexpr double kHalfPi = 1.57079632679489661923;
+                for (int k = 0; k < n_freqs; ++k) {
+                    const double frac = (n_freqs > 1) ? (static_cast<double>(k) / static_cast<double>(n_freqs - 1)) : 0.0;
+                    indices[static_cast<size_t>(k)] = std::pow(static_cast<double>(rbase), frac) * kHalfPi;
+                }
+                std::vector<float> h_cos(static_cast<size_t>(L) * static_cast<size_t>(total_pairs), 1.0f);
+                std::vector<float> h_sin(static_cast<size_t>(L) * static_cast<size_t>(total_pairs), 0.0f);
+                for (int i = 0; i < L; ++i) {
+                    const int pf  = i % thw;
+                    const int it_ = pf / hw;
+                    const int rem = pf % hw;
+                    const int ih  = rem / W;
+                    const int iw  = rem % W;
+                    const double s_coord[3] = {
+                        2.0 * (static_cast<double>(it_) * static_cast<double>(st_sc)) - 1.0,
+                        2.0 * (static_cast<double>(ih)  * static_cast<double>(sh_sc)) - 1.0,
+                        2.0 * (static_cast<double>(iw)  * static_cast<double>(sw_sc)) - 1.0,
+                    };
+                    float* ct = h_cos.data() + static_cast<size_t>(i) * static_cast<size_t>(total_pairs);
+                    float* st = h_sin.data() + static_cast<size_t>(i) * static_cast<size_t>(total_pairs);
+                    for (int k = 0; k < n_freqs; ++k) {
+                        const double freq = indices[static_cast<size_t>(k)];
+                        for (int a = 0; a < 3; ++a) {
+                            const int p = pad_pairs + 3 * k + a;
+                            const double ang = freq * s_coord[a];
+                            ct[p] = static_cast<float>(std::cos(ang));
+                            st[p] = static_cast<float>(std::sin(ang));
+                        }
+                    }
+                }
+                mx::array c_arr = mx::astype(mx::array(h_cos.data(), {1, L, total_pairs}, mx::float32), in.dtype());
+                mx::array s_arr = mx::astype(mx::array(h_sin.data(), {1, L, total_pairs}, mx::float32), in.dtype());
+                mx::array e_arr = mx::zeros({0}, in.dtype());
+                mx::eval({c_arr, s_arr});
+                it = rope3d_cache_.emplace(key, Rope3dCacheEntry{c_arr, s_arr, e_arr, e_arr, e_arr, e_arr}).first;
+            }
+            const auto& tab = it->second;
+            mx::array x4 = mx::reshape(in, {B, L, total_pairs, 2});
+            mx::array a  = mx::squeeze(mx::slice(x4, {0, 0, 0, 0}, {B, L, total_pairs, 1}), -1);
+            mx::array b  = mx::squeeze(mx::slice(x4, {0, 0, 0, 1}, {B, L, total_pairs, 2}), -1);
+            mx::array o0 = mx::subtract(mx::multiply(a, tab.ct), mx::multiply(b, tab.st));
+            mx::array o1 = mx::add(mx::multiply(a, tab.st), mx::multiply(b, tab.ct));
+            mx::array out = mx::reshape(mx::stack({o0, o1}, -1), {B, L, C});
+            return was2d ? mx::reshape(out, {L, C}) : out;
+        }
         const int  rope_dims = std::max(6, static_cast<int>(std::lround(static_cast<float>(hd) * node.attr.rope_rotary)));
         int T = 1, H = 1, W = 1, d_t = 0, d_h = 0, d_w = 0;
         resolve_rope_3d_dims(L, rope_dims, node.attr, T, H, W, d_t, d_h, d_w);
