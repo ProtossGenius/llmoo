@@ -153,6 +153,7 @@ add_library(llmoo STATIC
     src/opt/mcp_opt_server.cpp
     src/media/audio_dsp.cpp
     src/media/image_io.cpp
+    src/media/outetts_pipeline.cpp
     src/media/video_io.cpp
     src/server/chat_template.cpp
     src/data/mnist_dataset.cpp
@@ -163,6 +164,11 @@ add_library(llmoo STATIC
 set_source_files_properties(src/opt/stress_workload.cpp PROPERTIES
     COMPILE_DEFINITIONS "LLMOO_SOURCE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
 )
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC AND NOT EMSCRIPTEN)
+    set_source_files_properties(src/media/outetts_pipeline.cpp PROPERTIES
+        COMPILE_OPTIONS "-O3;-march=native"
+    )
+endif()
 add_library(llmoo::llmoo ALIAS llmoo)
 
 target_include_directories(llmoo
@@ -346,6 +352,12 @@ if(LLMOO_BUILD_TESTS)
         )
     endif()
     llmoo_add_gtest(test_edit_agent  tests/test_edit_agent.cpp  llmoo_edit)
+    if(TARGET llmoo_http)
+        llmoo_add_gtest(test_outetts_and_continuity tests/test_outetts_and_continuity.cpp llmoo_http)
+        target_compile_definitions(test_outetts_and_continuity PRIVATE LLMOO_HAS_HTTP_SERVER=1)
+    else()
+        llmoo_add_gtest(test_outetts_and_continuity tests/test_outetts_and_continuity.cpp llmoo::llmoo)
+    endif()
 endif()
 
 include(cmake/server_and_cli.cmake)
