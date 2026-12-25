@@ -1,0 +1,232 @@
+[
+  {
+    "platform": "Mac M5 Max",
+    "backend": "MLX",
+    "device": "Apple M5 Max GPU (40C, Metal 4)",
+    "model": "Gemma-3-1B-Q4_K_M",
+    "model_size_gb": 0.77,
+    "llmoo_commit": "b03355e",
+    "llamacpp_commit": "5090ef2",
+    "llamacpp_date": "2026-12-24",
+    "llamacpp_flags": "-ngl 99 (pp128:fa1, pp512:fa0, tg64:fa0)",
+    "prefill_128": {
+      "llmoo": 20271.85,
+      "llamacpp": 8613.37,
+      "theo": 69314.42
+    },
+    "prefill_512": {
+      "llmoo": 30188.85,
+      "llamacpp": 17896.13,
+      "theo": 93234.49
+    },
+    "decode_64": {
+      "llmoo": 510.96,
+      "llamacpp": 314.75,
+      "theo": 691.65
+    }
+  },
+  {
+    "platform": "Mac M5 Max",
+    "backend": "MLX",
+    "device": "Apple M5 Max GPU (40C, Metal 4)",
+    "model": "Qwen2.5-0.5B-Q8_0",
+    "model_size_gb": 0.64,
+    "llmoo_commit": "b03355e",
+    "llamacpp_commit": "5090ef2",
+    "llamacpp_date": "2026-12-24",
+    "llamacpp_flags": "-ngl 99 (pp128:fa1, pp512:fa1, tg64:fa1)",
+    "prefill_128": {
+      "llmoo": 36985.76,
+      "llamacpp": 13329.06,
+      "theo": 104934.87
+    },
+    "prefill_512": {
+      "llmoo": 63748.77,
+      "llamacpp": 32662.28,
+      "theo": 180386.11
+    },
+    "decode_64": {
+      "llmoo": 778.02,
+      "llamacpp": 492.95,
+      "theo": 1053.42
+    }
+  },
+  {
+    "platform": "Mac M5 Max",
+    "backend": "CPU",
+    "device": "Apple M5 Max CPU (18C, -t 14)",
+    "model": "Gemma-3-1B-Q4_K_M",
+    "model_size_gb": 0.77,
+    "llmoo_commit": "87214c1",
+    "llamacpp_commit": "5090ef2",
+    "llamacpp_date": "2026-12-24",
+    "llamacpp_flags": "-ngl 0 -t 14 (pp128:fa1, pp512:fa1, tg64:fa0)",
+    "prefill_128": {
+      "llmoo": 985.77,
+      "llamacpp": 623.54,
+      "theo": 1414.83
+    },
+    "prefill_512": {
+      "llmoo": 1013.76,
+      "llamacpp": 935.26,
+      "theo": 1398.52
+    },
+    "decode_64": {
+      "llmoo": 232.6,
+      "llamacpp": 204.95,
+      "theo": 224.89
+    }
+  },
+  {
+    "platform": "Mac M5 Max",
+    "backend": "CPU",
+    "device": "Apple M5 Max CPU (18C, -t 14)",
+    "model": "Qwen2.5-0.5B-Q8_0",
+    "model_size_gb": 0.64,
+    "llmoo_commit": "87214c1",
+    "llamacpp_commit": "5090ef2",
+    "llamacpp_date": "2026-12-24",
+    "llamacpp_flags": "-ngl 0 -t 14 (pp128:fa1, pp512:fa1, tg64:fa1)",
+    "prefill_128": {
+      "llmoo": 2002.56,
+      "llamacpp": 3497.26,
+      "theo": 2760.52
+    },
+    "prefill_512": {
+      "llmoo": 1915.55,
+      "llamacpp": 3428.99,
+      "theo": 2705.79
+    },
+    "decode_64": {
+      "llmoo": 388.95,
+      "llamacpp": 375.41,
+      "theo": 342.51
+    }
+  },
+  {
+    "platform": "tswork",
+    "backend": "CUDA",
+    "device": "GTX 1060 6GB (sm_61)",
+    "model": "Gemma-3-1B-Q4_K_M",
+    "model_size_gb": 0.77,
+    "llmoo_commit": "4c4c0e0",
+    "llamacpp_commit": "5090ef2",
+    "llamacpp_date": "2026-12-24",
+    "llamacpp_flags": "-ngl 99 (pp128:fa0, pp512:fa0, tg64:fa1)",
+    "prefill_128": {
+      "llmoo": 3482.03,
+      "llamacpp": 2761.93,
+      "theo": 13076.79
+    },
+    "prefill_512": {
+      "llmoo": 3661.57,
+      "llamacpp": 2943.36,
+      "theo": 12926.03
+    },
+    "decode_64": {
+      "llmoo": 120.37,
+      "llamacpp": 100.48,
+      "theo": 211.3
+    }
+  },
+  {
+    "platform": "tswork",
+    "backend": "CUDA",
+    "device": "GTX 1060 6GB (sm_61)",
+    "model": "Qwen2.5-0.5B-Q8_0",
+    "model_size_gb": 0.64,
+    "llmoo_commit": "4c4c0e0",
+    "llamacpp_commit": "5090ef2",
+    "llamacpp_date": "2026-12-24",
+    "llamacpp_flags": "-ngl 99 (pp128:fa1, pp512:fa1, tg64:fa1)",
+    "prefill_128": {
+      "llmoo": 6311.25,
+      "llamacpp": 5122.99,
+      "theo": 25514.61
+    },
+    "prefill_512": {
+      "llmoo": 6345.98,
+      "llamacpp": 5711.95,
+      "theo": 25008.73
+    },
+    "decode_64": {
+      "llmoo": 242.3,
+      "llamacpp": 167.89,
+      "theo": 321.83
+    }
+  },
+  {
+    "platform": "tswork",
+    "backend": "CUDA",
+    "device": "GTX 1060 6GB (sm_61)",
+    "model": "Gemma-4-E2B-Q8_0",
+    "model_size_gb": 4.8,
+    "llmoo_commit": "87214c1",
+    "llamacpp_commit": "5090ef2",
+    "llamacpp_date": "2026-12-24",
+    "llamacpp_flags": "-ngl 99 (pp128:fa0, tg64:fa1)",
+    "prefill_128": {
+      "llmoo": 1155.91,
+      "llamacpp": 2424.52,
+      "theo": 4806.26
+    },
+    "prefill_512": null,
+    "decode_64": {
+      "llmoo": 52.84,
+      "llamacpp": 45.49,
+      "theo": 66.63
+    }
+  },
+  {
+    "platform": "tswork",
+    "backend": "CPU",
+    "device": "Intel i5-8400 (6C AVX2)",
+    "model": "Gemma-3-1B-Q4_K_M",
+    "model_size_gb": 0.77,
+    "llmoo_commit": "4c4c0e0",
+    "llamacpp_commit": "5090ef2",
+    "llamacpp_date": "2026-12-24",
+    "llamacpp_flags": "CUDA_VISIBLE_DEVICES='' -ngl 0 (pp128:t6/fa1, pp512:t5/fa0, tg64:t5/fa1)",
+    "prefill_128": {
+      "llmoo": 307.77,
+      "llamacpp": 164.85,
+      "theo": 353.71
+    },
+    "prefill_512": {
+      "llmoo": 324.55,
+      "llamacpp": 146.73,
+      "theo": 349.63
+    },
+    "decode_64": {
+      "llmoo": 23.1,
+      "llamacpp": 23.69,
+      "theo": 34.98
+    }
+  },
+  {
+    "platform": "tswork",
+    "backend": "CPU",
+    "device": "Intel i5-8400 (6C AVX2)",
+    "model": "Qwen2.5-0.5B-Q8_0",
+    "model_size_gb": 0.64,
+    "llmoo_commit": "4c4c0e0",
+    "llamacpp_commit": "5090ef2",
+    "llamacpp_date": "2026-12-24",
+    "llamacpp_flags": "CUDA_VISIBLE_DEVICES='' -ngl 0 (pp128:t6/fa1, pp512:t5/fa1, tg64:t5/fa1)",
+    "prefill_128": {
+      "llmoo": 590.35,
+      "llamacpp": 349.91,
+      "theo": 690.13
+    },
+    "prefill_512": {
+      "llmoo": 574.27,
+      "llamacpp": 314.01,
+      "theo": 676.45
+    },
+    "decode_64": {
+      "llmoo": 47.52,
+      "llamacpp": 51.05,
+      "theo": 53.28
+    }
+  }
+]
