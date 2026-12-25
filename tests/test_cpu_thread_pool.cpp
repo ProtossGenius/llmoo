@@ -736,3 +736,137 @@ TEST(CpuThreadPoolTest, MultiCoreSpeedupOnQuantizedGemvAndGemm) {
     pool.set_num_threads(orig_threads);
     backend->set_runtime_schedule_json("{\"num_threads\":" + std::to_string(orig_threads) + "}");
 }
+
+TEST(CpuThreadPoolTest, Q8IntegerSimdAccuracyParityVsFp32Reference) {
+    // 1. Hardware-parameterized L1d cache size query must return sane cache size.
+    const size_t l1d = llmoo::cpu_pool_detail::query_l1d_cache_bytes();
+    EXPECT_GE(l1d, 16384u);
+    EXPECT_LE(l1d, 1048576u);
+
+    // 2. Verify all 5 native Q8_1 integer-SIMD formats across Decode (M=1) and Prefill (M=5, M=35)
+    //    with non-multiple N=131 against exact FP64-accumulated dequantized reference (< 1e-3).
+    const std::vector<llmoo::DType> q8_dtypes = {
+        llmoo::DType::Q8_0,
+        llmoo::DType::Q4_0,
+        llmoo::DType::Q5_0,
+        llmoo::DType::Q4_K,
+        llmoo::DType::Q6_K,
+    };
+    const int K = 512;
+    const int N = 131; // non-multiple of NR=4 to verify tail rows
+
+    for (llmoo::DType dt : q8_dtypes) {
+        std::mt19937 rng(4242 + static_cast<unsigned>(dt));
+        auto raw_w = make_raw_tensor("w_lin", K, N, dt, rng);
+        auto bias_v = make_rand(static_cast<size_t>(N), rng, 0.05f);
+        llmoo::io::RawTensorData raw_b;
+        raw_b.name  = "b_lin";
+        raw_b.dims  = {N};
+        raw_b.dtype = llmoo::DType::F32;
+        raw_b.bytes = enc_f32(bias_v);
+
+        std::vector<float> w_f32;
+        ASSERT_TRUE(llmoo::io::decode_tensor_f32(raw_w, w_f32));
+        ASSERT_EQ(w_f32.size(), static_cast<size_t>(N) * static_cast<size_t>(K));
+
+        llmoo::io::ParsedModel pm;
+        pm.cfg.arch = "q8_parity";
+        pm.cfg.set("input_dim", K);
+        pm.tensors.push_back(raw_w);
+        pm.tensors.push_back(raw_b);
+
+        auto backend = llmoo::create_cpu_backend();
+        llmoo::ModelConfig cfg;
+        llmoo::VocabData vocab;
+        llmoo::TensorShapeMap shapes;
+        ASSERT_TRUE(backend->load_parsed_model(pm, cfg, vocab, shapes));
+
+        llmoo::ModelIR g;
+        g.arch_name = "q8_parity";
+        g.input_feature_dim = K;
+        g.ops.push_back(make_op(llmoo::OpType::LINEAR, "inputs", "", "", "logits", "w_lin", "b_lin"));
+        llmoo::CompiledIR compiled;
+        ASSERT_TRUE(llmoo::compile_ir(g, cfg, shapes, backend->capabilities(), compiled));
+
+        for (int M : {1, 5, 35}) {
+            auto inp = make_rand(static_cast<size_t>(M) * static_cast<size_t>(K), rng, 0.08f);
+            std::vector<float> out;
+            ASSERT_TRUE(backend->forward_batch(compiled, inp, M, out));
+            ASSERT_EQ(out.size(), static_cast<size_t>(M) * static_cast<size_t>(N));
+
+            float max_abs = 0.0f;
+            for (int m = 0; m < M; ++m) {
+                const float* xr = inp.data() + static_cast<size_t>(m) * static_cast<size_t>(K);
+                for (int o = 0; o < N; ++o) {
+                    const float* wr = w_f32.data() + static_cast<size_t>(o) * static_cast<size_t>(K);
+                    double ref = static_cast<double>(bias_v[static_cast<size_t>(o)]);
+                    for (int k = 0; k < K; ++k) ref += static_cast<double>(wr[k]) * static_cast<double>(xr[k]);
+                    const float diff = std::fabs(out[static_cast<size_t>(m) * static_cast<size_t>(N) + static_cast<size_t>(o)] -
+                                                 static_cast<float>(ref));
+                    max_abs = std::max(max_abs, diff);
+                }
+            }
+            EXPECT_LT(max_abs, 1e-3f)
+                << "Q8_1 integer-SIMD vs FP32 ref mismatch for dtype=" << static_cast<int>(dt)
+                << " M=" << M << " max_abs=" << max_abs;
+        }
+    }
+
+    // 3. Mixed-dtype FusedQKV (Q5_0 + Q4_K + Q6_K) & FusedGateUpGeGLU (Q5_0 + Q4_K) vs FP32 reference
+    {
+        std::mt19937 rng(8888);
+        const int D = 512, FF = 259;
+        auto rw_q = make_raw_tensor("w_q", D, D, llmoo::DType::Q5_0, rng);
+        auto rw_k = make_raw_tensor("w_k", D, D, llmoo::DType::Q4_K, rng);
+        auto rw_v = make_raw_tensor("w_v", D, D, llmoo::DType::Q6_K, rng);
+        auto rw_g = make_raw_tensor("w_g", D, FF, llmoo::DType::Q5_0, rng);
+        auto rw_u = make_raw_tensor("w_u", D, FF, llmoo::DType::Q4_K, rng);
+
+        std::vector<float> wg_f32, wu_f32;
+        ASSERT_TRUE(llmoo::io::decode_tensor_f32(rw_g, wg_f32));
+        ASSERT_TRUE(llmoo::io::decode_tensor_f32(rw_u, wu_f32));
+
+        llmoo::io::ParsedModel pm;
+        pm.cfg.arch = "q8_mixed_fused";
+        pm.cfg.set("input_dim", D);
+        pm.tensors = {rw_q, rw_k, rw_v, rw_g, rw_u};
+
+        auto backend = llmoo::create_cpu_backend();
+        llmoo::ModelConfig cfg;
+        llmoo::VocabData vocab;
+        llmoo::TensorShapeMap shapes;
+        ASSERT_TRUE(backend->load_parsed_model(pm, cfg, vocab, shapes));
+
+        llmoo::ModelIR g;
+        g.arch_name = "q8_mixed_fused";
+        g.input_feature_dim = D;
+        g.ops.push_back(make_op(llmoo::OpType::LINEAR, "inputs", "", "", "g_out", "w_g"));
+        g.ops.push_back(make_op(llmoo::OpType::LINEAR, "inputs", "", "", "u_out", "w_u"));
+        g.ops.push_back(make_op(llmoo::OpType::GEGLU, "g_out", "u_out", "", "logits"));
+
+        llmoo::CompiledIR compiled;
+        ASSERT_TRUE(llmoo::compile_ir(g, cfg, shapes, backend->capabilities(), compiled));
+
+        for (int M : {1, 13}) {
+            auto inp = make_rand(static_cast<size_t>(M) * static_cast<size_t>(D), rng, 0.15f);
+            std::vector<float> out;
+            ASSERT_TRUE(backend->forward_batch(compiled, inp, M, out));
+            float max_abs = 0.0f;
+            for (int m = 0; m < M; ++m) {
+                const float* xr = inp.data() + static_cast<size_t>(m) * static_cast<size_t>(D);
+                for (int o = 0; o < FF; ++o) {
+                    double gv = 0.0, uv = 0.0;
+                    for (int k = 0; k < D; ++k) {
+                        gv += static_cast<double>(wg_f32[static_cast<size_t>(o) * D + k]) * xr[k];
+                        uv += static_cast<double>(wu_f32[static_cast<size_t>(o) * D + k]) * xr[k];
+                    }
+                    const float gf = static_cast<float>(gv);
+                    const float gelu = 0.5f * gf * (1.0f + std::tanh(0.7978845608f * (gf + 0.044715f * gf * gf * gf)));
+                    const float ref  = gelu * static_cast<float>(uv);
+                    max_abs = std::max(max_abs, std::fabs(out[static_cast<size_t>(m) * FF + o] - ref));
+                }
+            }
+            EXPECT_LT(max_abs, 1e-3f) << "Mixed FusedGateUpGeGLU M=" << M << " max_abs=" << max_abs;
+        }
+    }
+}
