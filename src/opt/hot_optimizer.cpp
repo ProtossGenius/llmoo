@@ -8,7 +8,9 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <unordered_set>
 
@@ -171,6 +173,279 @@ std::vector<CandidateMutation> generate_candidate_mutations(const ScheduleOverri
     }
 
     return cands;
+}
+
+void enrich_artifact_with_empirical_diagnostics(AotArtifact&          art,
+                                                const HotRoundRecord& best_round,
+                                                double                best_prefill_tps,
+                                                double                best_decode_tps) {
+    const double theo_pre = art.theoretical.theo_prefill_tps;
+    const double theo_dec = art.theoretical.theo_decode_sustained_tps;
+
+    art.measured_prefill_tps     = best_prefill_tps;
+    art.measured_decode_tps      = best_decode_tps;
+    art.measured_prefill_eff_pct = (theo_pre > 1e-6 && best_prefill_tps > 0.0)
+                                       ? (100.0 * best_prefill_tps / theo_pre)
+                                       : 0.0;
+    art.measured_decode_eff_pct  = (theo_dec > 1e-6 && best_decode_tps > 0.0)
+                                       ? (100.0 * best_decode_tps / theo_dec)
+                                       : 0.0;
+
+    const double sust_bw_gbps = std::max(1e-3, art.platform.sustained_bw_gbps > 0.0
+                                                   ? art.platform.sustained_bw_gbps
+                                                   : (art.platform.peak_bw_gbps > 0.0 ? art.platform.peak_bw_gbps : 1.0));
+    const double peak_tflops  = art.platform.peak_compute_tflops;
+
+    auto find_meta = [&](const CompiledPhasePlan& plan, const RunnerStepTelemetry& rt) -> const PlannedStepMeta* {
+        if (rt.step_idx >= 0 && static_cast<size_t>(rt.step_idx) < plan.step_meta.size()) {
+            const auto& m = plan.step_meta[static_cast<size_t>(rt.step_idx)];
+            if ((rt.op_begin == 0 && rt.op_end == 0) ||
+                (m.op_begin == rt.op_begin && m.op_end == rt.op_end) ||
+                (!rt.weight_name.empty() && m.primary_weight == rt.weight_name)) {
+                return &m;
+            }
+        }
+        for (const auto& m : plan.step_meta) {
+            if (rt.op_end > rt.op_begin && m.op_begin == rt.op_begin && m.op_end == rt.op_end) return &m;
+            if (!rt.weight_name.empty() && m.primary_weight == rt.weight_name) return &m;
+        }
+        return nullptr;
+    };
+
+    // Average per-step empirical telemetry across repeated requests/decode tokens
+    struct StepAvg {
+        std::string phase;
+        int         step_idx       = 0;
+        std::string step_kind;
+        std::string weight_name;
+        DType       planned_dtype  = DType::UNKNOWN;
+        DType       executed_dtype = DType::UNKNOWN;
+        bool        used_fast_path = true;
+        double      sum_actual_us  = 0.0;
+        double      sum_ideal_us   = 0.0;
+        int         samples        = 0;
+    };
+    std::map<std::pair<std::string, int>, StepAvg> step_avgs;
+
+    for (const auto& rt : best_round.stress_metrics.runner_telemetry) {
+        if (rt.latency_us <= 0.0) continue;
+        const std::string phase = rt.phase.empty() ? std::string("decode") : rt.phase;
+        const CompiledPhasePlan& plan = (phase == "prefill") ? art.prefill_plan : art.decode_plan;
+        const PlannedStepMeta* meta   = find_meta(plan, rt);
+
+        const size_t bytes = (rt.bytes_read > 0) ? rt.bytes_read : (meta ? meta->estimated_bytes_read : 0u);
+        const double flops = meta ? meta->estimated_flops : 0.0;
+        const double t_mem = static_cast<double>(bytes) / (sust_bw_gbps * 1e3);
+        const double t_cmp = (peak_tflops > 1e-6) ? (flops / (peak_tflops * 1e6)) : 0.0;
+        const double ideal_us = std::max(t_mem, t_cmp);
+
+        auto& acc = step_avgs[{phase, rt.step_idx}];
+        acc.phase          = phase;
+        acc.step_idx       = rt.step_idx;
+        if (acc.step_kind.empty()) {
+            acc.step_kind = !rt.step_kind.empty() ? rt.step_kind : (meta ? fused_step_kind_str(meta->kind) : "SingleOp");
+        }
+        if (acc.weight_name.empty()) {
+            acc.weight_name = !rt.weight_name.empty() ? rt.weight_name : (meta ? meta->primary_weight : "");
+        }
+        if (acc.planned_dtype == DType::UNKNOWN) {
+            acc.planned_dtype = (meta && meta->expected_weight_dtype != DType::UNKNOWN)
+                                    ? meta->expected_weight_dtype
+                                    : rt.planned_dtype;
+        }
+        if (acc.executed_dtype == DType::UNKNOWN) acc.executed_dtype = rt.executed_dtype;
+        if (!rt.used_fast_path) acc.used_fast_path = false;
+        acc.sum_actual_us += rt.latency_us;
+        acc.sum_ideal_us  += ideal_us;
+        acc.samples       += 1;
+    }
+
+    // Group empirical per-step excess latency (actual_us - ideal_roofline_us) by (phase, step_kind, planned_dt, exec_dt)
+    struct GroupGap {
+        std::string phase;
+        std::string step_kind;
+        DType       planned_dtype  = DType::UNKNOWN;
+        DType       executed_dtype = DType::UNKNOWN;
+        bool        any_slow_path  = false;
+        bool        is_dtype_deg   = false;
+        int         op_count       = 0;
+        double      total_actual   = 0.0;
+        double      total_ideal    = 0.0;
+        double      total_gap_us   = 0.0;
+        double      worst_op_gap   = 0.0;
+        std::string worst_tensor;
+    };
+    std::map<std::string, GroupGap> grouped;
+
+    for (const auto& [key, s] : step_avgs) {
+        if (s.samples <= 0) continue;
+        const double avg_act = s.sum_actual_us / static_cast<double>(s.samples);
+        const double avg_idl = s.sum_ideal_us  / static_cast<double>(s.samples);
+        const double gap_us  = std::max(0.0, avg_act - avg_idl);
+        if (gap_us <= 0.1) continue;
+
+        const bool dtype_deg = dtype_is_quantized(s.planned_dtype) &&
+                               s.executed_dtype != DType::UNKNOWN &&
+                               s.executed_dtype != s.planned_dtype &&
+                               is_float_degradation_dtype(s.executed_dtype);
+
+        const std::string gkey = s.phase + "|" + s.step_kind + "|" +
+                                 dtype_name(s.planned_dtype) + "->" + dtype_name(s.executed_dtype);
+        auto& g = grouped[gkey];
+        g.phase          = s.phase;
+        g.step_kind      = s.step_kind;
+        g.planned_dtype  = s.planned_dtype;
+        g.executed_dtype = s.executed_dtype;
+        g.any_slow_path  = g.any_slow_path || !s.used_fast_path;
+        g.is_dtype_deg   = g.is_dtype_deg  || dtype_deg;
+        g.op_count      += 1;
+        g.total_actual  += avg_act;
+        g.total_ideal   += avg_idl;
+        g.total_gap_us  += gap_us;
+        if (gap_us > g.worst_op_gap) {
+            g.worst_op_gap = gap_us;
+            g.worst_tensor = s.weight_name;
+        }
+    }
+
+    std::vector<GroupGap> ranked;
+    ranked.reserve(grouped.size());
+    for (auto& [k, g] : grouped) ranked.push_back(std::move(g));
+    std::sort(ranked.begin(), ranked.end(), [](const GroupGap& a, const GroupGap& b) {
+        return a.total_gap_us > b.total_gap_us;
+    });
+
+    // Remove stale empirical entries if re-running enrichment
+    art.bottleneck_diagnostics.erase(
+        std::remove_if(art.bottleneck_diagnostics.begin(), art.bottleneck_diagnostics.end(),
+                       [](const BottleneckDiagnostic& d) {
+                           return d.category == "EMPIRICAL_MEASURED_OP_GAP";
+                       }),
+        art.bottleneck_diagnostics.end());
+
+    // Enrich matching static diagnostics OR append top empirical non-schedule-tunable op/dtype bottlenecks
+    int empirical_added = 0;
+    for (const auto& g : ranked) {
+        if (g.is_dtype_deg) {
+            bool updated = false;
+            for (auto& d : art.bottleneck_diagnostics) {
+                if (d.category == "MISSING_NATIVE_QUANT_KERNEL") {
+                    std::ostringstream emp;
+                    emp << std::fixed << std::setprecision(1);
+                    emp << " [EMPIRICAL -Opt=hot: " << g.op_count << " " << g.phase << " ops degraded "
+                        << dtype_name(g.planned_dtype) << "->" << dtype_name(g.executed_dtype)
+                        << ", actual=" << g.total_actual << " us vs ideal=" << g.total_ideal
+                        << " us (gap=+" << g.total_gap_us << " us)]";
+                    d.summary += emp.str();
+                    d.estimated_loss_us = std::max(d.estimated_loss_us, g.total_gap_us);
+                    updated = true;
+                    break;
+                }
+            }
+            if (updated) continue;
+        }
+
+        if (empirical_added >= 3) break;
+        BottleneckDiagnostic d;
+        d.category            = "EMPIRICAL_MEASURED_OP_GAP";
+        d.phase               = g.phase;
+        d.tunable_by_schedule = false; // -Opt=hot already explored ScheduleOverrides knobs
+        d.affected_ops        = g.op_count;
+        d.estimated_loss_us   = g.total_gap_us;
+
+        const double ratio = (g.total_ideal > 1e-3) ? (g.total_actual / g.total_ideal) : 0.0;
+        std::ostringstream sum;
+        sum << std::fixed << std::setprecision(2);
+        sum << "[EMPIRICAL -Opt=hot] " << g.op_count << " " << g.phase << " " << g.step_kind
+            << " step(s) (" << dtype_name(g.planned_dtype);
+        if (g.executed_dtype != DType::UNKNOWN && g.executed_dtype != g.planned_dtype) {
+            sum << "->" << dtype_name(g.executed_dtype);
+        }
+        sum << "): measured=" << g.total_actual << " us vs ideal_roofline=" << g.total_ideal
+            << " us (gap=+" << g.total_gap_us << " us";
+        if (ratio > 0.0) sum << ", " << ratio << "x ideal";
+        if (!g.worst_tensor.empty()) sum << ", top_tensor='" << g.worst_tensor << "'";
+        sum << "); remains after exhausting ScheduleOverrides.";
+        d.summary = sum.str();
+
+        const bool is_matmul_step =
+            (g.step_kind == "LINEAR" || g.step_kind == "FusedQKV" ||
+             g.step_kind == "FusedParallelLinear" || g.step_kind == "FusedGateUpSwiGLU" ||
+             g.step_kind == "FusedGateUpGeGLU" || g.step_kind == "FusedLinearResidual");
+        const std::string eff_dt = dtype_name(g.executed_dtype != DType::UNKNOWN ? g.executed_dtype : g.planned_dtype);
+
+        if (g.is_dtype_deg) {
+            d.code_optimization_hint =
+                "Implement native quantized backend kernel for " + std::string(dtype_name(g.planned_dtype)) +
+                " to eliminate runtime float dequantization fallback.";
+        } else if (g.any_slow_path) {
+            d.code_optimization_hint =
+                "Implement backend fast-path fused kernel for " + g.step_kind + " on " +
+                std::string(dtype_name(g.planned_dtype)) + " (telemetry reported used_fast_path=false).";
+        } else if (!is_matmul_step) {
+            d.code_optimization_hint =
+                "Fuse or vectorize " + g.step_kind + " (" + eff_dt +
+                ") in backend code to eliminate intermediate DRAM round-trips and kernel launch overhead.";
+        } else if (g.phase == "prefill") {
+            d.code_optimization_hint =
+                "Optimize Prefill kernel tiling/TensorCore/MMQ utilization for " + g.step_kind + " (" +
+                eff_dt + ") to close measured-vs-roofline gap.";
+        } else {
+            d.code_optimization_hint =
+                "Optimize Decode memory coalescing, SM occupancy, or kernel fusion for " + g.step_kind + " (" +
+                eff_dt + ") in backend code.";
+        }
+        art.bottleneck_diagnostics.push_back(std::move(d));
+        empirical_added += 1;
+    }
+
+    // Fallback: if runner emitted no per-step telemetry, still capture empirical phase-level roofline gap
+    if (empirical_added == 0 && ranked.empty()) {
+        if (theo_dec > 1e-6 && best_decode_tps > 1e-6 && art.measured_decode_eff_pct < 90.0) {
+            const double ideal_us = 1e6 / theo_dec;
+            const double act_us   = 1e6 / best_decode_tps;
+            const double gap_us   = std::max(0.0, act_us - ideal_us);
+            if (gap_us > 1.0) {
+                BottleneckDiagnostic d;
+                d.category            = "EMPIRICAL_MEASURED_OP_GAP";
+                d.phase               = "decode";
+                d.tunable_by_schedule = false;
+                d.affected_ops        = static_cast<int>(art.decode_plan.compiled.exec_plan.size());
+                d.estimated_loss_us   = gap_us;
+                std::ostringstream sum;
+                sum << std::fixed << std::setprecision(2);
+                sum << "[EMPIRICAL -Opt=hot] Decode measured " << best_decode_tps << " tok/s ("
+                    << act_us << " us/tok, " << art.measured_decode_eff_pct << "% of " << theo_dec
+                    << " tok/s wall; unclosed gap=+" << gap_us << " us/tok after ScheduleOverrides tuning).";
+                d.summary = sum.str();
+                d.code_optimization_hint =
+                    "Enable per-op backend profiling and address top code/hardware bottlenecks above "
+                    "(native quant kernels, fused projections, SM occupancy, and CUDA Graph / single-encoder batching).";
+                art.bottleneck_diagnostics.push_back(std::move(d));
+            }
+        }
+    }
+
+    // Re-normalize gap_share_pct and sort descending by estimated_loss_us
+    double total_loss = 0.0;
+    for (const auto& d : art.bottleneck_diagnostics) {
+        if (d.estimated_loss_us > 0.0) total_loss += d.estimated_loss_us;
+    }
+    for (auto& d : art.bottleneck_diagnostics) {
+        d.gap_share_pct = (total_loss > 1e-9 && d.estimated_loss_us > 0.0)
+                              ? (100.0 * d.estimated_loss_us / total_loss)
+                              : 0.0;
+    }
+    std::sort(art.bottleneck_diagnostics.begin(), art.bottleneck_diagnostics.end(),
+              [](const BottleneckDiagnostic& a, const BottleneckDiagnostic& b) {
+                  if (std::fabs(a.estimated_loss_us - b.estimated_loss_us) > 1e-6) {
+                      return a.estimated_loss_us > b.estimated_loss_us;
+                  }
+                  if (a.tunable_by_schedule != b.tunable_by_schedule) {
+                      return !a.tunable_by_schedule;
+                  }
+                  return a.category < b.category;
+              });
 }
 
 } // namespace
@@ -750,6 +1025,7 @@ bool run_hot_optimization_in_memory(const ModelIR&               raw_ir,
     HotStopReason stop_reason = evaluate_hot_stop_condition(stop_in);
     std::string prev_hash = r0.plan_hash;
     int consecutive_low_gain = 0;
+    size_t best_round_idx = 0;
 
     // ---------------- Rounds 1..max_rounds: Feedback-Guided Refinement ----------------
     size_t cand_cursor = 0;
@@ -819,8 +1095,9 @@ bool run_hot_optimization_in_memory(const ModelIR&               raw_ir,
             rec.reject_reason = "Zero-Regression Guard: candidate regressed Prefill or Decode vs best";
             consecutive_low_gain += 1;
         } else if (pre_gain > 0.0 || dec_gain > 0.0) {
-            rec.accepted = true;
-            best_cr      = std::move(cand_cr);
+            rec.accepted   = true;
+            best_cr        = std::move(cand_cr);
+            best_round_idx = out_result.rounds.size();
             out_result.best_prefill_tps = std::max(out_result.best_prefill_tps, pre_tps);
             out_result.best_decode_tps  = std::max(out_result.best_decode_tps, dec_tps);
             if (std::max(pre_gain, dec_gain) < opts.min_gain_pct) {
@@ -867,14 +1144,34 @@ bool run_hot_optimization_in_memory(const ModelIR&               raw_ir,
     for (auto& sl : best_cr.slave_artifacts) sl.opt_mode = OptMode::Hot;
     out_result.stop_reason = stop_reason;
 
+    // Enrich artifact with empirical measured throughput/efficiency + per-op roofline gaps
+    if (best_round_idx < out_result.rounds.size()) {
+        enrich_artifact_with_empirical_diagnostics(
+            best_cr.primary_artifact,
+            out_result.rounds[best_round_idx],
+            out_result.best_prefill_tps,
+            out_result.best_decode_tps);
+        for (auto& sl : best_cr.slave_artifacts) {
+            sl.bottleneck_diagnostics   = best_cr.primary_artifact.bottleneck_diagnostics;
+            sl.measured_prefill_tps     = best_cr.primary_artifact.measured_prefill_tps;
+            sl.measured_decode_tps      = best_cr.primary_artifact.measured_decode_tps;
+            sl.measured_prefill_eff_pct = best_cr.primary_artifact.measured_prefill_eff_pct;
+            sl.measured_decode_eff_pct  = best_cr.primary_artifact.measured_decode_eff_pct;
+        }
+    }
+
     log_ss << "[HotOpt] Finished after " << out_result.rounds.size()
            << " round(s), stop_reason=" << hot_stop_reason_name(stop_reason)
            << ", best_prefill=" << out_result.best_prefill_tps << " tok/s"
-           << ", best_decode=" << out_result.best_decode_tps << " tok/s\n";
+           << " (" << best_cr.primary_artifact.measured_prefill_eff_pct << "% of wall)"
+           << ", best_decode=" << out_result.best_decode_tps << " tok/s"
+           << " (" << best_cr.primary_artifact.measured_decode_eff_pct << "% of wall)\n"
+           << format_bottleneck_diagnostics_section(best_cr.primary_artifact);
     out_result.report_log = log_ss.str();
 
     best_cr.primary_artifact.opt_metadata["hot_opt"] = out_result.to_json();
-    best_cr.compile_log += "\n" + out_result.report_log;
+    best_cr.compile_log = format_aot_artifact_info(best_cr.primary_artifact, /*as_json=*/false) +
+                          "\n" + out_result.report_log;
     best_cr.primary_artifact.compiler_log = best_cr.compile_log;
 
     if (!opts.compile_opts.output_path.empty()) {

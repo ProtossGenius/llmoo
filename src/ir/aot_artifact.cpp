@@ -1250,6 +1250,33 @@ MasterTopology MasterTopology::from_json(const nlohmann::json& j) {
     return t;
 }
 
+nlohmann::json BottleneckDiagnostic::to_json() const {
+    return {
+        {"category",               category},
+        {"phase",                  phase},
+        {"tunable_by_schedule",    tunable_by_schedule},
+        {"affected_ops",           affected_ops},
+        {"estimated_loss_us",      estimated_loss_us},
+        {"gap_share_pct",          gap_share_pct},
+        {"summary",                summary},
+        {"code_optimization_hint", code_optimization_hint},
+    };
+}
+
+BottleneckDiagnostic BottleneckDiagnostic::from_json(const nlohmann::json& j) {
+    BottleneckDiagnostic d;
+    if (!j.is_object()) return d;
+    d.category               = j.value("category", std::string());
+    d.phase                  = j.value("phase", std::string("both"));
+    d.tunable_by_schedule    = j.value("tunable_by_schedule", false);
+    d.affected_ops           = j.value("affected_ops", 0);
+    d.estimated_loss_us      = j.value("estimated_loss_us", 0.0);
+    d.gap_share_pct          = j.value("gap_share_pct", 0.0);
+    d.summary                = j.value("summary", std::string());
+    d.code_optimization_hint = j.value("code_optimization_hint", std::string());
+    return d;
+}
+
 std::string AotArtifact::compute_plan_hash() const {
     std::ostringstream oss;
     oss << compile_mode_name(compile_mode) << "|" << artifact_role_name(role) << "|"
@@ -1391,27 +1418,35 @@ nlohmann::json aot_artifact_to_json(const AotArtifact& art) {
     nlohmann::json sw_j = nlohmann::json::array();
     for (const auto& sw : art.shared_weights) sw_j.push_back(sw.to_json());
 
+    nlohmann::json bd_j = nlohmann::json::array();
+    for (const auto& d : art.bottleneck_diagnostics) bd_j.push_back(d.to_json());
+
     return {
-        {"format_version",      art.format_version},
-        {"role",                artifact_role_name(art.role)},
-        {"compile_mode",        compile_mode_name(art.compile_mode)},
-        {"opt_mode",            opt_mode_name(art.opt_mode)},
-        {"artifact_id",         art.artifact_id},
-        {"created_at_unix",     art.created_at_unix},
-        {"compiler_log",        art.compiler_log},
-        {"plan_hash",           art.compute_plan_hash()},
-        {"manifest",            art.manifest.to_json()},
-        {"options",             art.options.to_json()},
-        {"schedule",            art.schedule.to_json()},
-        {"platform",            art.platform.to_json()},
-        {"theoretical",         art.theoretical.to_json()},
-        {"prefill_plan",        art.prefill_plan.to_json()},
-        {"decode_plan",         art.decode_plan.to_json()},
-        {"shared_weights",      std::move(sw_j)},
-        {"topology",            art.topology.to_json()},
-        {"self_slave",          art.self_slave.to_json()},
-        {"opt_metadata",        art.opt_metadata.is_object() ? art.opt_metadata : nlohmann::json::object()},
-        {"has_bundled_weights", !art.bundled_weights_blob.empty()},
+        {"format_version",           art.format_version},
+        {"role",                     artifact_role_name(art.role)},
+        {"compile_mode",             compile_mode_name(art.compile_mode)},
+        {"opt_mode",                 opt_mode_name(art.opt_mode)},
+        {"artifact_id",              art.artifact_id},
+        {"created_at_unix",          art.created_at_unix},
+        {"compiler_log",             art.compiler_log},
+        {"plan_hash",                art.compute_plan_hash()},
+        {"manifest",                 art.manifest.to_json()},
+        {"options",                  art.options.to_json()},
+        {"schedule",                 art.schedule.to_json()},
+        {"platform",                 art.platform.to_json()},
+        {"theoretical",              art.theoretical.to_json()},
+        {"prefill_plan",             art.prefill_plan.to_json()},
+        {"decode_plan",              art.decode_plan.to_json()},
+        {"shared_weights",           std::move(sw_j)},
+        {"topology",                 art.topology.to_json()},
+        {"self_slave",               art.self_slave.to_json()},
+        {"opt_metadata",             art.opt_metadata.is_object() ? art.opt_metadata : nlohmann::json::object()},
+        {"bottleneck_diagnostics",   std::move(bd_j)},
+        {"measured_prefill_tps",     art.measured_prefill_tps},
+        {"measured_decode_tps",      art.measured_decode_tps},
+        {"measured_prefill_eff_pct", art.measured_prefill_eff_pct},
+        {"measured_decode_eff_pct",  art.measured_decode_eff_pct},
+        {"has_bundled_weights",      !art.bundled_weights_blob.empty()},
     };
 }
 
@@ -1474,6 +1509,15 @@ bool aot_artifact_from_json(const nlohmann::json& j, AotArtifact& out, std::stri
     if (j.contains("opt_metadata") && j.at("opt_metadata").is_object()) {
         a.opt_metadata = j.at("opt_metadata");
     }
+    if (j.contains("bottleneck_diagnostics") && j.at("bottleneck_diagnostics").is_array()) {
+        for (const auto& item : j.at("bottleneck_diagnostics")) {
+            a.bottleneck_diagnostics.push_back(BottleneckDiagnostic::from_json(item));
+        }
+    }
+    a.measured_prefill_tps     = j.value("measured_prefill_tps", 0.0);
+    a.measured_decode_tps      = j.value("measured_decode_tps", 0.0);
+    a.measured_prefill_eff_pct = j.value("measured_prefill_eff_pct", 0.0);
+    a.measured_decode_eff_pct  = j.value("measured_decode_eff_pct", 0.0);
 
     out = std::move(a);
     return true;
@@ -1585,6 +1629,50 @@ bool load_aot_artifact(const std::string& path, AotArtifact& out, std::string* o
     return true;
 }
 
+std::string format_bottleneck_diagnostics_section(const AotArtifact& art) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2);
+    oss << "\n[Roofline Gap & Unresolvable-by-Schedule Bottlenecks]\n";
+    if (art.measured_prefill_tps > 0.0 || art.measured_decode_tps > 0.0) {
+        oss << "  Measured Perf : Prefill=" << art.measured_prefill_tps << " tok/s ("
+            << art.measured_prefill_eff_pct << "% of wall) | Decode=" << art.measured_decode_tps
+            << " tok/s (" << art.measured_decode_eff_pct << "% of wall)\n";
+    }
+    if (art.bottleneck_diagnostics.empty()) {
+        oss << "  (no roofline gap diagnostics recorded)\n";
+        return oss.str();
+    }
+
+    std::vector<BottleneckDiagnostic> sorted = art.bottleneck_diagnostics;
+    std::sort(sorted.begin(), sorted.end(), [](const BottleneckDiagnostic& a, const BottleneckDiagnostic& b) {
+        if (std::fabs(a.estimated_loss_us - b.estimated_loss_us) > 1e-6) {
+            return a.estimated_loss_us > b.estimated_loss_us;
+        }
+        if (a.tunable_by_schedule != b.tunable_by_schedule) {
+            return !a.tunable_by_schedule;
+        }
+        return a.category < b.category;
+    });
+
+    for (const auto& d : sorted) {
+        const char* tag = d.tunable_by_schedule
+                              ? "[SCHEDULE-TUNABLE]"
+                              : "[CODE/HW - NOT TUNABLE BY SCHEDULE]";
+        oss << "  • " << tag << " " << d.category
+            << " | phase=" << (d.phase.empty() ? "both" : d.phase)
+            << " | ops=" << d.affected_ops
+            << " | est_loss=" << d.estimated_loss_us << " us"
+            << " | gap_share=" << d.gap_share_pct << "%\n";
+        if (!d.summary.empty()) {
+            oss << "      Summary : " << d.summary << "\n";
+        }
+        if (!d.code_optimization_hint.empty()) {
+            oss << "      Hint    : " << d.code_optimization_hint << "\n";
+        }
+    }
+    return oss.str();
+}
+
 std::string format_aot_artifact_info(const AotArtifact& art, bool as_json) {
     auto summarize_plan = [](const CompiledPhasePlan& p) {
         int fused_cnt = 0;
@@ -1618,15 +1706,28 @@ std::string format_aot_artifact_info(const AotArtifact& art, bool as_json) {
         nlohmann::json sw_j = nlohmann::json::array();
         for (const auto& sw : art.shared_weights) sw_j.push_back(sw.to_json());
 
+        std::vector<BottleneckDiagnostic> sorted_diags = art.bottleneck_diagnostics;
+        std::sort(sorted_diags.begin(), sorted_diags.end(), [](const BottleneckDiagnostic& a, const BottleneckDiagnostic& b) {
+            if (std::fabs(a.estimated_loss_us - b.estimated_loss_us) > 1e-6) {
+                return a.estimated_loss_us > b.estimated_loss_us;
+            }
+            if (a.tunable_by_schedule != b.tunable_by_schedule) {
+                return !a.tunable_by_schedule;
+            }
+            return a.category < b.category;
+        });
+        nlohmann::json bd_j = nlohmann::json::array();
+        for (const auto& d : sorted_diags) bd_j.push_back(d.to_json());
+
         nlohmann::json info = {
-            {"format_version",       art.format_version},
-            {"magic",                kAotArtifactMagic},
-            {"role",                 artifact_role_name(art.role)},
-            {"compile_mode",         compile_mode_name(art.compile_mode)},
-            {"opt_mode",             opt_mode_name(art.opt_mode)},
-            {"artifact_id",          art.artifact_id},
-            {"created_at_unix",      art.created_at_unix},
-            {"plan_hash",            art.compute_plan_hash()},
+            {"format_version",           art.format_version},
+            {"magic",                    kAotArtifactMagic},
+            {"role",                     artifact_role_name(art.role)},
+            {"compile_mode",             compile_mode_name(art.compile_mode)},
+            {"opt_mode",                 opt_mode_name(art.opt_mode)},
+            {"artifact_id",              art.artifact_id},
+            {"created_at_unix",          art.created_at_unix},
+            {"plan_hash",                art.compute_plan_hash()},
             {"manifest", {
                 {"model_path_hint",    art.manifest.model_path_hint},
                 {"arch_name",          art.manifest.arch_name},
@@ -1637,17 +1738,22 @@ std::string format_aot_artifact_info(const AotArtifact& art, bool as_json) {
                 {"tensor_count",       art.manifest.tensors.size()},
                 {"vocab_size",         art.manifest.vocab_size},
             }},
-            {"options",              art.options.to_json()},
-            {"schedule",             art.schedule.to_json()},
-            {"platform",             art.platform.to_json()},
-            {"theoretical",          art.theoretical.to_json()},
-            {"prefill_plan_summary", summarize_plan(art.prefill_plan)},
-            {"decode_plan_summary",  summarize_plan(art.decode_plan)},
-            {"shared_weights",       std::move(sw_j)},
-            {"topology",             art.topology.to_json()},
-            {"self_slave",           art.self_slave.to_json()},
-            {"opt_metadata",         art.opt_metadata},
-            {"has_bundled_weights",  !art.bundled_weights_blob.empty()},
+            {"options",                  art.options.to_json()},
+            {"schedule",                 art.schedule.to_json()},
+            {"platform",                 art.platform.to_json()},
+            {"theoretical",              art.theoretical.to_json()},
+            {"prefill_plan_summary",     summarize_plan(art.prefill_plan)},
+            {"decode_plan_summary",      summarize_plan(art.decode_plan)},
+            {"shared_weights",           std::move(sw_j)},
+            {"topology",                 art.topology.to_json()},
+            {"self_slave",               art.self_slave.to_json()},
+            {"opt_metadata",             art.opt_metadata},
+            {"bottleneck_diagnostics",   std::move(bd_j)},
+            {"measured_prefill_tps",     art.measured_prefill_tps},
+            {"measured_decode_tps",      art.measured_decode_tps},
+            {"measured_prefill_eff_pct", art.measured_prefill_eff_pct},
+            {"measured_decode_eff_pct",  art.measured_decode_eff_pct},
+            {"has_bundled_weights",      !art.bundled_weights_blob.empty()},
         };
         return info.dump(2);
     }
@@ -1744,6 +1850,8 @@ std::string format_aot_artifact_info(const AotArtifact& art, bool as_json) {
             << "), layers [" << s.layer_begin << ".." << s.layer_end << "], weights="
             << fmt_bytes_human(s.weight_bytes) << ", KV=" << fmt_bytes_human(s.kv_cache_bytes) << "\n";
     }
+
+    oss << format_bottleneck_diagnostics_section(art);
     return oss.str();
 }
 

@@ -267,6 +267,23 @@ struct MasterTopology {
     static MasterTopology from_json(const nlohmann::json& j);
 };
 
+struct BottleneckDiagnostic {
+    std::string category;               // "MISSING_NATIVE_QUANT_KERNEL", "PREFILL_DEQUANT_DRAM_AMPLIFICATION",
+                                        // "COMPUTE_PRECISION_CEILING_GAP", "UNFUSED_MULTI_PROJECTION",
+                                        // "LOW_SM_OCCUPANCY_SKINNY_GEMV", "NON_MATMUL_LOGITS_NORM_ATTN",
+                                        // "KERNEL_LAUNCH_SYNC_FLOOR", "HARDWARE_ROOFLINE_RIDGE_BOUND"
+    std::string phase;                  // "prefill" | "decode" | "both"
+    bool        tunable_by_schedule = false;
+    int         affected_ops        = 0;
+    double      estimated_loss_us   = 0.0;
+    double      gap_share_pct       = 0.0;
+    std::string summary;
+    std::string code_optimization_hint;
+
+    nlohmann::json             to_json() const;
+    static BottleneckDiagnostic from_json(const nlohmann::json& j);
+};
+
 struct AotArtifact {
     uint32_t                    format_version  = kAotArtifactVersion;
     ArtifactRole                role            = ArtifactRole::Single;
@@ -285,13 +302,19 @@ struct AotArtifact {
     CompiledPhasePlan           prefill_plan;
     CompiledPhasePlan           decode_plan;
 
-    std::vector<SharedWeightClass> shared_weights;
-    MasterTopology                 topology;
-    SlaveSpec                      self_slave;
-    nlohmann::json                 opt_metadata = nlohmann::json::object();
+    std::vector<SharedWeightClass>    shared_weights;
+    MasterTopology                    topology;
+    SlaveSpec                         self_slave;
+    nlohmann::json                    opt_metadata = nlohmann::json::object();
+
+    std::vector<BottleneckDiagnostic> bottleneck_diagnostics;
+    double                            measured_prefill_tps     = 0.0;
+    double                            measured_decode_tps      = 0.0;
+    double                            measured_prefill_eff_pct = 0.0;
+    double                            measured_decode_eff_pct  = 0.0;
 
     // Populated only when options.bundle_weights == true (stored after JSON payload in binary .llmooc)
-    std::vector<uint8_t>           bundled_weights_blob;
+    std::vector<uint8_t>              bundled_weights_blob;
 
     std::string compute_plan_hash() const;
 };
@@ -321,6 +344,9 @@ bool           aot_artifact_from_json(const nlohmann::json& j, AotArtifact& out,
 
 bool save_aot_artifact(const AotArtifact& art, const std::string& path, std::string* out_err = nullptr);
 bool load_aot_artifact(const std::string& path, AotArtifact& out, std::string* out_err = nullptr);
+
+// Formatted Roofline Gap & Unresolvable-by-Schedule Bottlenecks section
+std::string format_bottleneck_diagnostics_section(const AotArtifact& art);
 
 // Formatted report for `llmoo info <artifact.llmooc> [--json]`
 std::string format_aot_artifact_info(const AotArtifact& art, bool as_json = false);
