@@ -829,6 +829,111 @@ bool dequantize_extra_gguf_to_f16(uint32_t raw_type,
     }
 }
 
+std::string normalize_ltx_tensor_name(const std::string& raw, bool& out_flatten_nd, bool& out_flatten_1d) {
+    out_flatten_nd = false;
+    out_flatten_1d = false;
+    std::string s = raw;
+    if (s.compare(0, 22, "model.diffusion_model.") == 0) {
+        s.erase(0, 22);
+    }
+    if (s == "patchify_proj.weight" || s == "proj_in.weight") {
+        out_flatten_nd = true;
+        return "patchify_proj.weight";
+    }
+    if (s == "patchify_proj.bias" || s == "proj_in.bias") {
+        return "patchify_proj.bias";
+    }
+    if (s.compare(0, 11, "time_embed.") == 0) {
+        return "adaln_single." + s.substr(11);
+    }
+    if (s == "scale_shift_table") {
+        out_flatten_1d = true;
+        return "scale_shift_table";
+    }
+    if (s.compare(0, 19, "transformer_blocks.") == 0) {
+        size_t dot = s.find('.', 19);
+        if (dot != std::string::npos) {
+            const std::string pfx  = s.substr(0, dot + 1);
+            const std::string rest = s.substr(dot + 1);
+            if (rest == "scale_shift_table") {
+                out_flatten_1d = true;
+                return pfx + "scale_shift_table";
+            }
+            if (rest == "attn1.norm_q.weight") return pfx + "attn1.q_norm.weight";
+            if (rest == "attn1.norm_k.weight") return pfx + "attn1.k_norm.weight";
+            if (rest == "attn2.norm_q.weight") return pfx + "attn2.q_norm.weight";
+            if (rest == "attn2.norm_k.weight") return pfx + "attn2.k_norm.weight";
+            return s;
+        }
+    }
+    return s;
+}
+
+void infer_ltx_video_config(const TensorShapeMap& weight_shapes, ModelConfig& cfg) {
+    cfg.arch = "ltx_video";
+    cfg.set("arch", "ltx_video");
+    int n_embd    = cfg.get_int("n_embd", 0);
+    int patch_in  = cfg.get_int("patch_in_dim", 0);
+    int patch_out = cfg.get_int("patch_out_dim", 0);
+    int time_dim  = cfg.get_int("time_dim", 0);
+    int text_dim  = cfg.get_int("text_dim", 0);
+    int n_ff      = cfg.get_int("n_ff", 0);
+    int n_layer   = cfg.get_int("n_layer", 0);
+    if (auto it = weight_shapes.find("patchify_proj.weight");
+        it != weight_shapes.end() && it->second.dims.size() == 2) {
+        if (patch_in <= 0) patch_in = static_cast<int>(it->second.dims[0]);
+        if (n_embd <= 0)   n_embd   = static_cast<int>(it->second.dims[1]);
+    }
+    if (auto it = weight_shapes.find("adaln_single.emb.timestep_embedder.linear_1.weight");
+        it != weight_shapes.end() && it->second.dims.size() == 2 && time_dim <= 0) {
+        time_dim = static_cast<int>(it->second.dims[0]);
+    }
+    if (auto it = weight_shapes.find("caption_projection.linear_1.weight");
+        it != weight_shapes.end() && it->second.dims.size() == 2 && text_dim <= 0) {
+        text_dim = static_cast<int>(it->second.dims[0]);
+    }
+    if (auto it = weight_shapes.find("transformer_blocks.0.ff.net.0.proj.weight");
+        it != weight_shapes.end() && it->second.dims.size() == 2 && n_ff <= 0) {
+        n_ff = static_cast<int>(it->second.dims[1]);
+        if (n_embd <= 0) n_embd = static_cast<int>(it->second.dims[0]);
+    }
+    if (auto it = weight_shapes.find("proj_out.weight");
+        it != weight_shapes.end() && it->second.dims.size() == 2 && patch_out <= 0) {
+        patch_out = static_cast<int>(it->second.dims[1]);
+    }
+    if (n_layer <= 0) {
+        int max_l = -1;
+        for (const auto& [k, _] : weight_shapes) {
+            if (k.compare(0, 19, "transformer_blocks.") == 0) {
+                size_t dot = k.find('.', 19);
+                if (dot != std::string::npos) {
+                    max_l = std::max(max_l, std::atoi(k.substr(19, dot - 19).c_str()));
+                }
+            }
+        }
+        if (max_l >= 0) n_layer = max_l + 1;
+    }
+    int head_dim = cfg.get_int("head_dim", 0);
+    if (head_dim <= 0 && n_embd > 0) {
+        // LTX-Video-2B default: 32 heads x 64 head_dim = 2048
+        for (int cand : {64, 128, 32, 16, 8}) {
+            if (n_embd >= cand && (n_embd % cand) == 0) { head_dim = cand; break; }
+        }
+        if (head_dim <= 0) head_dim = n_embd;
+    }
+    const int n_head = (n_embd > 0 && head_dim > 0) ? std::max(1, n_embd / head_dim) : 32;
+    if (n_embd > 0)    cfg.set("n_embd", n_embd);
+    if (n_layer > 0)   cfg.set("n_layer", n_layer);
+    if (head_dim > 0)  cfg.set("head_dim", head_dim);
+    if (n_head > 0)    cfg.set("n_head", n_head);
+    if (n_ff > 0)      cfg.set("n_ff", n_ff);
+    if (patch_in > 0)  cfg.set("patch_in_dim", patch_in);
+    if (patch_out > 0) cfg.set("patch_out_dim", patch_out);
+    if (time_dim > 0)  cfg.set("time_dim", time_dim);
+    if (text_dim > 0)  cfg.set("text_dim", text_dim);
+    if (!cfg.has("rope_base")) cfg.set("rope_base", 10000.0);
+}
+
 bool load_gguf_reader(DataReader&                 r,
                       int                         max_ctx,
                       ParsedModel&                out,
@@ -1004,6 +1109,35 @@ bool load_gguf_reader(DataReader&                 r,
     out.weight_shapes.clear();
     out.weight_shapes.reserve(entries.size());
 
+    bool is_wan_gguf = (out.cfg.arch == "wan" || out.cfg.arch == "wan2.1" ||
+                        out.cfg.arch == "wan21" || out.cfg.arch == "wan_t2v");
+    if (!is_wan_gguf) {
+        bool has_patch = false, has_wan_sa = false;
+        for (const auto& e : entries) {
+            if (e.name == "patch_embedding.weight") has_patch = true;
+            if (e.name == "blocks.0.self_attn.q.weight") has_wan_sa = true;
+        }
+        if (has_patch && has_wan_sa) is_wan_gguf = true;
+    }
+    bool is_ltx_gguf = !is_wan_gguf &&
+                       (out.cfg.arch == "ltxv" || out.cfg.arch == "ltx" ||
+                        out.cfg.arch == "ltx_video" || out.cfg.arch == "ltx-video");
+    if (!is_wan_gguf && !is_ltx_gguf) {
+        bool has_ltx_in = false, has_ltx_blk = false;
+        for (const auto& e : entries) {
+            if (e.name == "patchify_proj.weight" ||
+                e.name == "model.diffusion_model.patchify_proj.weight" ||
+                e.name == "proj_in.weight") {
+                has_ltx_in = true;
+            }
+            if (e.name == "transformer_blocks.0.attn1.to_q.weight" ||
+                e.name == "model.diffusion_model.transformer_blocks.0.attn1.to_q.weight") {
+                has_ltx_blk = true;
+            }
+        }
+        if (has_ltx_in && has_ltx_blk) is_ltx_gguf = true;
+    }
+
     for (const auto& e : entries) {
         const DType raw_dt              = ggml_type_to_dtype(e.raw_type);
         const bool  is_1d_compat_quant  = (e.dims.size() == 1u) &&
@@ -1026,6 +1160,29 @@ bool load_gguf_reader(DataReader&                 r,
         td.name  = e.name;
         td.dims  = e.dims;
         td.dtype = dt;
+        // Wan2.1 & LTX-Video GGUF normalization (zero dequant/inflation: preserves native Q4_0/Q4_K/Q6_K/Q8_0 payloads!)
+        if (is_wan_gguf) {
+            if (td.name == "patch_embedding.weight" && td.dims.size() >= 3u) {
+                int64_t in_d = 1;
+                for (size_t d = 0; d + 1 < td.dims.size(); ++d) in_d *= td.dims[d];
+                td.dims = {in_d, td.dims.back()};
+            } else if ((td.name == "head.modulation" ||
+                        (td.name.size() > 11 && td.name.compare(td.name.size() - 11, 11, ".modulation") == 0)) &&
+                       td.dims.size() >= 2u) {
+                td.dims = {nel};
+            }
+        } else if (is_ltx_gguf) {
+            bool flatten_nd = false;
+            bool flatten_1d = false;
+            td.name = normalize_ltx_tensor_name(e.name, flatten_nd, flatten_1d);
+            if (flatten_nd && td.dims.size() >= 3u) {
+                int64_t in_d = 1;
+                for (size_t d = 0; d + 1 < td.dims.size(); ++d) in_d *= td.dims[d];
+                td.dims = {in_d, td.dims.back()};
+            } else if (flatten_1d && td.dims.size() >= 2u) {
+                td.dims = {nel};
+            }
+        }
         size_t shape_bytes = raw_nbytes;
         if (!metadata_only) {
             if (data_offset + e.offset + raw_nbytes > r.size()) {
@@ -1073,6 +1230,70 @@ bool load_gguf_reader(DataReader&                 r,
             it != out.weight_shapes.end() && it->second.dims.size() >= 2 && it->second.dims[1] > 0) {
             out.cfg.set("n_vocab", static_cast<int>(it->second.dims[1]));
         }
+    }
+    if (is_wan_gguf) {
+        out.cfg.arch = "wan_t2v";
+        out.cfg.set("arch", "wan_t2v");
+        int n_embd = out.cfg.get_int("n_embd", 0);
+        int patch_in = out.cfg.get_int("patch_in_dim", 0);
+        int patch_out = out.cfg.get_int("patch_out_dim", 0);
+        int time_dim = out.cfg.get_int("time_dim", 0);
+        int text_dim = out.cfg.get_int("text_dim", 0);
+        int n_ff = out.cfg.get_int("n_ff", 0);
+        int n_layer = out.cfg.get_int("n_layer", 0);
+        if (auto it = out.weight_shapes.find("patch_embedding.weight");
+            it != out.weight_shapes.end() && it->second.dims.size() == 2) {
+            if (patch_in <= 0) patch_in = static_cast<int>(it->second.dims[0]);
+            if (n_embd <= 0)   n_embd   = static_cast<int>(it->second.dims[1]);
+        }
+        if (auto it = out.weight_shapes.find("time_embedding.0.weight");
+            it != out.weight_shapes.end() && it->second.dims.size() == 2 && time_dim <= 0) {
+            time_dim = static_cast<int>(it->second.dims[0]);
+        }
+        if (auto it = out.weight_shapes.find("text_embedding.0.weight");
+            it != out.weight_shapes.end() && it->second.dims.size() == 2 && text_dim <= 0) {
+            text_dim = static_cast<int>(it->second.dims[0]);
+        }
+        if (auto it = out.weight_shapes.find("blocks.0.ffn.0.weight");
+            it != out.weight_shapes.end() && it->second.dims.size() == 2 && n_ff <= 0) {
+            n_ff = static_cast<int>(it->second.dims[1]);
+        }
+        if (auto it = out.weight_shapes.find("head.head.weight");
+            it != out.weight_shapes.end() && it->second.dims.size() == 2 && patch_out <= 0) {
+            patch_out = static_cast<int>(it->second.dims[1]);
+        }
+        if (n_layer <= 0) {
+            int max_l = -1;
+            for (const auto& [k, _] : out.weight_shapes) {
+                if (k.compare(0, 7, "blocks.") == 0) {
+                    size_t dot = k.find('.', 7);
+                    if (dot != std::string::npos) {
+                        max_l = std::max(max_l, std::atoi(k.substr(7, dot - 7).c_str()));
+                    }
+                }
+            }
+            if (max_l >= 0) n_layer = max_l + 1;
+        }
+        int head_dim = out.cfg.get_int("head_dim", 0);
+        if (head_dim <= 0 && n_embd > 0) {
+            for (int cand : {128, 64, 32, 16, 8}) {
+                if (n_embd >= cand && (n_embd % cand) == 0) { head_dim = cand; break; }
+            }
+            if (head_dim <= 0) head_dim = n_embd;
+        }
+        const int n_head = (n_embd > 0 && head_dim > 0) ? std::max(1, n_embd / head_dim) : 12;
+        if (n_embd > 0)    out.cfg.set("n_embd", n_embd);
+        if (n_layer > 0)   out.cfg.set("n_layer", n_layer);
+        if (head_dim > 0)  out.cfg.set("head_dim", head_dim);
+        if (n_head > 0)    out.cfg.set("n_head", n_head);
+        if (n_ff > 0)      out.cfg.set("n_ff", n_ff);
+        if (patch_in > 0)  out.cfg.set("patch_in_dim", patch_in);
+        if (patch_out > 0) out.cfg.set("patch_out_dim", patch_out);
+        if (time_dim > 0)  out.cfg.set("time_dim", time_dim);
+        if (text_dim > 0)  out.cfg.set("text_dim", text_dim);
+        if (!out.cfg.has("rope_base")) out.cfg.set("rope_base", 10000.0);
+    } else if (is_ltx_gguf) {
+        infer_ltx_video_config(out.weight_shapes, out.cfg);
     }
     return true;
 }
@@ -1453,13 +1674,79 @@ std::string normalize_hf_whisper_name(const std::string& raw) {
     return raw;
 }
 
+std::string normalize_hf_wan_name(const std::string& raw, bool& out_flatten_nd, bool& out_flatten_1d) {
+    out_flatten_nd = false;
+    out_flatten_1d = false;
+    if (raw == "patch_embedding.weight") {
+        out_flatten_nd = true;
+        return raw;
+    }
+    if (raw == "patch_embedding.bias") return raw;
+    if (raw == "condition_embedder.time_embedder.linear_1.weight") return "time_embedding.0.weight";
+    if (raw == "condition_embedder.time_embedder.linear_1.bias")   return "time_embedding.0.bias";
+    if (raw == "condition_embedder.time_embedder.linear_2.weight") return "time_embedding.2.weight";
+    if (raw == "condition_embedder.time_embedder.linear_2.bias")   return "time_embedding.2.bias";
+    if (raw == "condition_embedder.time_proj.weight")              return "time_projection.1.weight";
+    if (raw == "condition_embedder.time_proj.bias")                return "time_projection.1.bias";
+    if (raw == "condition_embedder.text_embedder.linear_1.weight") return "text_embedding.0.weight";
+    if (raw == "condition_embedder.text_embedder.linear_1.bias")   return "text_embedding.0.bias";
+    if (raw == "condition_embedder.text_embedder.linear_2.weight") return "text_embedding.2.weight";
+    if (raw == "condition_embedder.text_embedder.linear_2.bias")   return "text_embedding.2.bias";
+    if (raw == "scale_shift_table" || raw == "head.modulation") {
+        out_flatten_1d = true;
+        return "head.modulation";
+    }
+    if (raw == "proj_out.weight" || raw == "head.head.weight") return "head.head.weight";
+    if (raw == "proj_out.bias"   || raw == "head.head.bias")   return "head.head.bias";
+
+    int layer = -1;
+    std::string rest;
+    if (parse_layer_prefix(raw, "blocks.", layer, rest)) {
+        const std::string pfx = "blocks." + std::to_string(layer) + ".";
+        if (rest == "scale_shift_table" || rest == "modulation") {
+            out_flatten_1d = true;
+            return pfx + "modulation";
+        }
+        if (rest == "attn1.to_q.weight")     return pfx + "self_attn.q.weight";
+        if (rest == "attn1.to_q.bias")       return pfx + "self_attn.q.bias";
+        if (rest == "attn1.to_k.weight")     return pfx + "self_attn.k.weight";
+        if (rest == "attn1.to_k.bias")       return pfx + "self_attn.k.bias";
+        if (rest == "attn1.to_v.weight")     return pfx + "self_attn.v.weight";
+        if (rest == "attn1.to_v.bias")       return pfx + "self_attn.v.bias";
+        if (rest == "attn1.to_out.0.weight") return pfx + "self_attn.o.weight";
+        if (rest == "attn1.to_out.0.bias")   return pfx + "self_attn.o.bias";
+        if (rest == "attn1.norm_q.weight")   return pfx + "self_attn.norm_q.weight";
+        if (rest == "attn1.norm_k.weight")   return pfx + "self_attn.norm_k.weight";
+        if (rest == "norm2.weight")          return pfx + "norm3.weight";
+        if (rest == "norm2.bias")            return pfx + "norm3.bias";
+        if (rest == "attn2.to_q.weight")     return pfx + "cross_attn.q.weight";
+        if (rest == "attn2.to_q.bias")       return pfx + "cross_attn.q.bias";
+        if (rest == "attn2.to_k.weight")     return pfx + "cross_attn.k.weight";
+        if (rest == "attn2.to_k.bias")       return pfx + "cross_attn.k.bias";
+        if (rest == "attn2.to_v.weight")     return pfx + "cross_attn.v.weight";
+        if (rest == "attn2.to_v.bias")       return pfx + "cross_attn.v.bias";
+        if (rest == "attn2.to_out.0.weight") return pfx + "cross_attn.o.weight";
+        if (rest == "attn2.to_out.0.bias")   return pfx + "cross_attn.o.bias";
+        if (rest == "attn2.norm_q.weight")   return pfx + "cross_attn.norm_q.weight";
+        if (rest == "attn2.norm_k.weight")   return pfx + "cross_attn.norm_k.weight";
+        if (rest == "ffn.net.0.proj.weight") return pfx + "ffn.0.weight";
+        if (rest == "ffn.net.0.proj.bias")   return pfx + "ffn.0.bias";
+        if (rest == "ffn.net.2.weight")      return pfx + "ffn.2.weight";
+        if (rest == "ffn.net.2.bias")        return pfx + "ffn.2.bias";
+        return pfx + rest;
+    }
+    return raw;
+}
+
 std::string normalize_hf_dit_name(const std::string& raw, bool& out_flatten_4d) {
     out_flatten_4d = false;
-    if (raw == "patch_embed.proj.weight" || raw == "x_embedder.proj.weight") {
+    if (raw == "patch_embed.proj.weight" || raw == "x_embedder.proj.weight" ||
+        raw == "pos_embed.proj.weight") {
         out_flatten_4d = true;
         return "patch_embed.weight";
     }
-    if (raw == "patch_embed.proj.bias" || raw == "x_embedder.proj.bias") {
+    if (raw == "patch_embed.proj.bias" || raw == "x_embedder.proj.bias" ||
+        raw == "pos_embed.proj.bias") {
         return "patch_embed.bias";
     }
     if (raw == "norm_out.weight" || raw == "final_layer.norm_final.weight") return "final_ln.weight";
@@ -1685,14 +1972,29 @@ bool load_safetensors_reader(DataReader&                 r,
         entries.push_back(std::move(e));
     }
 
-    // Detect standalone HuggingFace Whisper and DiT / Sana / PixArt layouts when no llmoo metadata is present
+    // Detect standalone HuggingFace Whisper, Wan2.1 Video DiT, LTX-Video DiT, and DiT / Sana / PixArt layouts when no llmoo metadata is present
     const bool is_hf_whisper = !has_llmoo_meta &&
                                raw_name_to_idx.count("model.encoder.conv1.weight") > 0 &&
                                raw_name_to_idx.count("model.encoder.layers.0.self_attn.q_proj.weight") > 0;
+    const bool is_hf_wan = !has_llmoo_meta && !is_hf_whisper &&
+                           raw_name_to_idx.count("patch_embedding.weight") > 0 &&
+                           (raw_name_to_idx.count("blocks.0.self_attn.q.weight") > 0 ||
+                            raw_name_to_idx.count("blocks.0.attn1.to_q.weight") > 0);
+    const bool is_hf_ltx = !has_llmoo_meta && !is_hf_whisper && !is_hf_wan &&
+                           ((raw_name_to_idx.count("patchify_proj.weight") > 0 &&
+                             raw_name_to_idx.count("transformer_blocks.0.attn1.to_q.weight") > 0) ||
+                            (raw_name_to_idx.count("model.diffusion_model.patchify_proj.weight") > 0 &&
+                             raw_name_to_idx.count("model.diffusion_model.transformer_blocks.0.attn1.to_q.weight") > 0) ||
+                            (raw_name_to_idx.count("proj_in.weight") > 0 &&
+                             raw_name_to_idx.count("transformer_blocks.0.attn1.to_q.weight") > 0 &&
+                             (raw_name_to_idx.count("caption_projection.linear_1.weight") > 0 ||
+                              raw_name_to_idx.count("time_embed.linear.weight") > 0 ||
+                              raw_name_to_idx.count("adaln_single.linear.weight") > 0)));
     bool is_hf_dit = false;
-    if (!has_llmoo_meta && !is_hf_whisper &&
+    if (!has_llmoo_meta && !is_hf_whisper && !is_hf_wan && !is_hf_ltx &&
         (raw_name_to_idx.count("patch_embed.proj.weight") > 0 ||
-         raw_name_to_idx.count("x_embedder.proj.weight") > 0)) {
+         raw_name_to_idx.count("x_embedder.proj.weight") > 0 ||
+         raw_name_to_idx.count("pos_embed.proj.weight") > 0)) {
         for (const auto& e : entries) {
             if (e.raw_name.compare(0, 9, "blocks.0.") == 0 ||
                 e.raw_name.compare(0, 21, "transformer_blocks.0.") == 0) {
@@ -1704,7 +2006,7 @@ bool load_safetensors_reader(DataReader&                 r,
 
     // Detect MLX affine, GPTQ/AWQ, FP8 scale-inv, & Whisper/DiT QKV concat groups
     struct PairedWorkItem {
-        enum class Kind : uint8_t { Plain, MlxAffine, GptqAwq, Fp8Dequant, ConcatQkv, WhisperConv1d, Flatten4D };
+        enum class Kind : uint8_t { Plain, MlxAffine, GptqAwq, Fp8Dequant, ConcatQkv, WhisperConv1d, Flatten4D, FlattenNDTo2D, FlattenTo1D };
         Kind        kind          = Kind::Plain;
         size_t      w_idx         = 0;
         size_t      s_idx         = 0;
@@ -2012,6 +2314,24 @@ bool load_safetensors_reader(DataReader&                 r,
             if ((item.out_name == "encoder.conv1.weight" || item.out_name == "encoder.conv2.weight") &&
                 e.st_shape.size() == 3) {
                 item.kind = PairedWorkItem::Kind::WhisperConv1d;
+            }
+        } else if (is_hf_wan) {
+            bool flatten_nd = false;
+            bool flatten_1d = false;
+            item.out_name = normalize_hf_wan_name(e.raw_name, flatten_nd, flatten_1d);
+            if (flatten_nd && e.st_shape.size() >= 3u) {
+                item.kind = PairedWorkItem::Kind::FlattenNDTo2D;
+            } else if (flatten_1d && e.st_shape.size() >= 2u) {
+                item.kind = PairedWorkItem::Kind::FlattenTo1D;
+            }
+        } else if (is_hf_ltx) {
+            bool flatten_nd = false;
+            bool flatten_1d = false;
+            item.out_name = normalize_ltx_tensor_name(e.raw_name, flatten_nd, flatten_1d);
+            if (flatten_nd && e.st_shape.size() >= 3u) {
+                item.kind = PairedWorkItem::Kind::FlattenNDTo2D;
+            } else if (flatten_1d && e.st_shape.size() >= 2u) {
+                item.kind = PairedWorkItem::Kind::FlattenTo1D;
             }
         } else if (is_hf_dit) {
             bool flatten4d = false;
@@ -2342,6 +2662,27 @@ bool load_safetensors_reader(DataReader&                 r,
             if (!metadata_only) {
                 if (!read_slice(we, td.bytes)) return false;
             }
+        } else if (item.kind == PairedWorkItem::Kind::FlattenNDTo2D) {
+            const auto& we = entries[item.w_idx];
+            // PyTorch Conv3d/Conv2d [Cout, Cin, kT, kH, kW] -> llmoo 2D [Cin*kT*kH*kW, Cout]
+            const int64_t cout_c = we.st_shape[0];
+            int64_t in_dim = 1;
+            for (size_t d = 1; d < we.st_shape.size(); ++d) in_dim *= we.st_shape[d];
+            td.dims              = {in_dim, cout_c};
+            td.dtype             = we.dtype;
+            total_storage_bytes  = static_cast<size_t>(we.end - we.begin);
+            if (!metadata_only) {
+                if (!read_slice(we, td.bytes)) return false;
+            }
+        } else if (item.kind == PairedWorkItem::Kind::FlattenTo1D) {
+            const auto& we = entries[item.w_idx];
+            const int64_t nel    = dims_numel(we.st_shape);
+            td.dims              = {nel};
+            td.dtype             = we.dtype;
+            total_storage_bytes  = static_cast<size_t>(we.end - we.begin);
+            if (!metadata_only) {
+                if (!read_slice(we, td.bytes)) return false;
+            }
         } else {
             const auto& we = entries[item.w_idx];
             td.dims             = we.dims;
@@ -2397,6 +2738,59 @@ bool load_safetensors_reader(DataReader&                 r,
             if (n_ff > 0)    out.cfg.set("n_ff", n_ff);
             if (n_mels > 0)  out.cfg.set("n_mels", n_mels);
             if (n_vocab > 0) out.cfg.set("n_vocab", n_vocab);
+        } else if (is_hf_wan) {
+            out.cfg.arch = "wan_t2v";
+            out.cfg.set("arch", "wan_t2v");
+            int n_embd = 0, patch_in = 0, patch_out = 0, time_dim = 0, text_dim = 0, n_ff = 0, n_layer = 0;
+            if (auto it = out.weight_shapes.find("patch_embedding.weight");
+                it != out.weight_shapes.end() && it->second.dims.size() == 2) {
+                patch_in = static_cast<int>(it->second.dims[0]);
+                n_embd   = static_cast<int>(it->second.dims[1]);
+            }
+            if (auto it = out.weight_shapes.find("time_embedding.0.weight");
+                it != out.weight_shapes.end() && it->second.dims.size() == 2) {
+                time_dim = static_cast<int>(it->second.dims[0]);
+            }
+            if (auto it = out.weight_shapes.find("text_embedding.0.weight");
+                it != out.weight_shapes.end() && it->second.dims.size() == 2) {
+                text_dim = static_cast<int>(it->second.dims[0]);
+            }
+            if (auto it = out.weight_shapes.find("blocks.0.ffn.0.weight");
+                it != out.weight_shapes.end() && it->second.dims.size() == 2) {
+                n_ff = static_cast<int>(it->second.dims[1]);
+                if (n_embd <= 0) n_embd = static_cast<int>(it->second.dims[0]);
+            }
+            if (auto it = out.weight_shapes.find("head.head.weight");
+                it != out.weight_shapes.end() && it->second.dims.size() == 2) {
+                patch_out = static_cast<int>(it->second.dims[1]);
+            }
+            for (const auto& [k, _] : out.weight_shapes) {
+                int l = -1;
+                std::string rest;
+                if (parse_layer_prefix(k, "blocks.", l, rest)) {
+                    n_layer = std::max(n_layer, l + 1);
+                }
+            }
+            int head_dim = 128;
+            if (n_embd > 0) {
+                head_dim = n_embd;
+                for (int cand : {128, 64, 32, 16, 8}) {
+                    if (n_embd >= cand && (n_embd % cand) == 0) { head_dim = cand; break; }
+                }
+            }
+            const int n_head = (n_embd > 0 && head_dim > 0) ? std::max(1, n_embd / head_dim) : 12;
+            if (n_embd > 0)    out.cfg.set("n_embd", n_embd);
+            if (n_layer > 0)   out.cfg.set("n_layer", n_layer);
+            if (head_dim > 0)  out.cfg.set("head_dim", head_dim);
+            if (n_head > 0)    out.cfg.set("n_head", n_head);
+            if (n_ff > 0)      out.cfg.set("n_ff", n_ff);
+            if (patch_in > 0)  out.cfg.set("patch_in_dim", patch_in);
+            if (patch_out > 0) out.cfg.set("patch_out_dim", patch_out);
+            if (time_dim > 0)  out.cfg.set("time_dim", time_dim);
+            if (text_dim > 0)  out.cfg.set("text_dim", text_dim);
+            out.cfg.set("rope_base", 10000.0);
+        } else if (is_hf_ltx) {
+            infer_ltx_video_config(out.weight_shapes, out.cfg);
         } else if (is_hf_dit) {
             out.cfg.arch = "image_gen";
             out.cfg.set("arch", "image_gen");
@@ -2435,6 +2829,40 @@ bool load_safetensors_reader(DataReader&                 r,
             if (input_dim > 0) out.cfg.set("input_dim", input_dim);
             if (patch_dim > 0) out.cfg.set("patch_dim", patch_dim);
             else if (input_dim > 0) out.cfg.set("patch_dim", input_dim);
+
+            // Synthesize unit-1.0f F32[n_embd] LayerNorm weights for Diffusers DiT / PixArt checkpoints
+            // that use parameterless AdaLN LayerNorm (elementwise_affine=False: no norm1/norm2/norm_out).
+            if (n_embd > 0 && n_layer > 0) {
+                const size_t ln_bytes = static_cast<size_t>(n_embd) * sizeof(float);
+                auto ensure_unit_ln = [&](const std::string& wname) -> bool {
+                    if (out.weight_shapes.count(wname) > 0) return true;
+                    out.weight_shapes[wname] = TensorShape{{n_embd}, DType::F32, ln_bytes};
+                    RawTensorData td;
+                    td.name  = wname;
+                    td.dims  = {n_embd};
+                    td.dtype = DType::F32;
+                    if (!metadata_only) {
+                        td.bytes.resize(ln_bytes);
+                        auto* fp = reinterpret_cast<float*>(td.bytes.data());
+                        for (int c = 0; c < n_embd; ++c) fp[c] = 1.0f;
+                    }
+                    if (stream_cb && *stream_cb) {
+                        if (!(*stream_cb)(std::move(td))) {
+                            set_err(err, "Streaming consumer rejected synthesized DiT LayerNorm weight: " + wname);
+                            return false;
+                        }
+                    } else {
+                        out.tensors.push_back(std::move(td));
+                    }
+                    return true;
+                };
+                for (int l = 0; l < n_layer; ++l) {
+                    const std::string pfx = "dit.blk." + std::to_string(l) + ".";
+                    if (!ensure_unit_ln(pfx + "ln1.weight")) return false;
+                    if (!ensure_unit_ln(pfx + "ln2.weight")) return false;
+                }
+                if (!ensure_unit_ln("final_ln.weight")) return false;
+            }
         } else {
             // Standalone HF LLM .safetensors without config.json: infer core dims from tensor shapes
             if (out.cfg.get_int("n_embd", 0) <= 0 || out.cfg.get_int("n_vocab", 0) <= 0) {

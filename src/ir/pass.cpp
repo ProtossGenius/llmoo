@@ -903,7 +903,7 @@ void pass_build_fused_exec_plan(CompiledIR&               compiled,
         if (caps.fuse_rope_cache && i + 1 < n && !crosses_slice(i, i + 2)) {
             const auto& r = ops[static_cast<size_t>(i)];
             const auto& c = ops[static_cast<size_t>(i + 1)];
-            if (r.op == OpType::ROPE_NEOX &&
+            if (r.op == OpType::ROPE_NEOX && !r.attr.rope_2d && !r.attr.rope_3d &&
                 (c.op == OpType::CACHE_APPEND || c.op == OpType::CACHE_RING) &&
                 r.layer_idx == c.layer_idx && r.out == c.in0 &&
                 !slot_read_after(ops, i + 1, r.out)) {
@@ -1435,7 +1435,15 @@ bool compile_ir(const ModelIR&            ir,
              node.op == OpType::REDUCE_MAX || node.op == OpType::SOFTMAX ||
              node.op == OpType::CONCAT || node.op == OpType::REPEAT) &&
             (node.attr.axis == 0 || node.attr.axis == -2);
-        if (op_traits(node.op).is_cross_token || axis_cross_token) {
+        bool is_op_cross_token = op_traits(node.op).is_cross_token || axis_cross_token;
+        if ((node.op == OpType::GQA_ATTENTION || node.op == OpType::CASCADE_GQA_ATTENTION) &&
+            slot_to_cache.count(node.in1) > 0 && slot_to_cache.count(node.in2) > 0) {
+            // Both K and V are already-written cache views (e.g. Gemma-4 cross-layer KV sharing
+            // or final-layer GQA after KV cache write): each query row is independent, so prefill
+            // can slice Q and live activations down to L=1 before this op.
+            is_op_cross_token = false;
+        }
+        if (is_op_cross_token) {
             last_cross_token_op = static_cast<int>(idx);
         }
 
@@ -1893,6 +1901,17 @@ bool compile_ir(const ModelIR&            ir,
                                   ? ((node.attr.ring_len > 0) ? node.attr.ring_len : spec.length)
                                   : 0;
                 break;
+            }
+        }
+        // Maintain exact slot_to_cache membership: non-cache ops writing to a slot invalidate any
+        // prior cache binding on that slot (preserving RESIDUAL_ADD / HC_INJECT in-place semantics).
+        if (node.op != OpType::CACHE_APPEND && node.op != OpType::CACHE_RING && node.op != OpType::CACHE_SET) {
+            if (node.op != OpType::RESIDUAL_ADD && node.op != OpType::HC_INJECT && !node.out.empty()) {
+                slot_to_cache.erase(node.out);
+            }
+            if (!node.out2.empty()) slot_to_cache.erase(node.out2);
+            for (const auto& eo : node.extra_outs) {
+                if (!eo.empty()) slot_to_cache.erase(eo);
             }
         }
     }

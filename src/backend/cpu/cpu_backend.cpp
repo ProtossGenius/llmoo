@@ -3403,6 +3403,7 @@ public:
 
     struct ExecCtx {
         int                                                  batch                = 1;
+        int                                                  num_batches          = 1; // CFG batching (B >= 1; 1 for LLMs)
         int                                                  n_past               = 0;
         bool                                                 is_training          = false;
         bool                                                 can_slice_last_token = false;
@@ -3770,6 +3771,7 @@ public:
         persistent_slots_.clear();
         phys_arena_.clear();
         rope_cache_.clear();
+        rope3d_cache_.clear();
         adam_step_ = 0;
         out_weight_shapes.clear();
 
@@ -4149,6 +4151,7 @@ public:
         persistent_slots_.clear();
         phys_arena_.clear();
         rope_cache_.clear();
+        rope3d_cache_.clear();
         adam_step_ = 0;
         out_weight_shapes.clear();
 
@@ -4275,6 +4278,7 @@ public:
         persistent_slots_.clear();
         phys_arena_.clear();
         rope_cache_.clear();
+        rope3d_cache_.clear();
         adam_step_ = 0;
         out_weight_shapes.clear();
 
@@ -5646,6 +5650,17 @@ public:
                 ctx.batch = rows;
             }
             ctx.slots[sname] = Tensor2D{cols, rows, vec};
+        }
+        if (tokens.empty()) {
+            auto cit = ctx.slots.find("cond_t");
+            if (cit != ctx.slots.end() && cit->second.rows >= 2) {
+                const int cand_B = cit->second.rows;
+                bool all_div = true;
+                for (const auto& [sn, st] : ctx.slots) {
+                    if (st.rows <= 0 || (st.rows % cand_B) != 0) { all_div = false; break; }
+                }
+                if (all_div) ctx.num_batches = cand_B;
+            }
         }
 
         execute_compiled_plan_range(compiled, ctx, op_begin, op_end);
@@ -7499,8 +7514,127 @@ public:
         const float* x_base = x.cptr();
         Tensor2D& y = prepare_out_slot(c, node.out, cols, rows, false);
         float* y_base = y.mptr();
-        if (y_base != x_base && (rope_dims < hd || node.attr.rope_2d)) {
+        if (y_base != x_base && (rope_dims < hd || node.attr.rope_2d || node.attr.rope_3d)) {
             std::memcpy(y_base, x_base, static_cast<size_t>(rows) * static_cast<size_t>(cols) * sizeof(float));
+        }
+
+        if (node.attr.rope_3d && rope_dims >= 6) {
+            const int B = std::max(1, c.num_batches);
+            const int L_per_b = (B > 1 && (rows % B) == 0) ? (rows / B) : rows;
+            int d_t = 0, d_h = 0, d_w = 0;
+            if (node.attr.rope_dim_t > 0 || node.attr.rope_dim_h > 0 || node.attr.rope_dim_w > 0) {
+                d_t = std::max(0, node.attr.rope_dim_t) & ~1;
+                d_h = std::max(0, node.attr.rope_dim_h) & ~1;
+                d_w = std::max(0, node.attr.rope_dim_w) & ~1;
+                if (d_t + d_h + d_w > rope_dims) {
+                    d_h = 2 * (rope_dims / 6);
+                    d_w = 2 * (rope_dims / 6);
+                    d_t = (rope_dims - d_h - d_w) & ~1;
+                }
+            } else {
+                d_h = 2 * (rope_dims / 6);
+                d_w = 2 * (rope_dims / 6);
+                d_t = (rope_dims - d_h - d_w) & ~1;
+            }
+            int T = (node.attr.in_t > 0) ? node.attr.in_t : std::max(1, cfg_.get_int("grid_t", 1));
+            if (T > L_per_b) T = 1;
+            const int hw_len = std::max(1, L_per_b / std::max(1, T));
+            int H = (node.attr.in_h > 0) ? node.attr.in_h : cfg_.get_int("grid_h", 0);
+            int W = (node.attr.in_w > 0) ? node.attr.in_w : cfg_.get_int("grid_w", 0);
+            if (H <= 0 && W <= 0) {
+                H = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(hw_len)))));
+                W = std::max(1, hw_len / H);
+            } else if (H <= 0) {
+                H = std::max(1, hw_len / std::max(1, W));
+            } else if (W <= 0) {
+                W = std::max(1, hw_len / std::max(1, H));
+            }
+            const int ht = d_t / 2, hh = d_h / 2, hw_d = d_w / 2;
+            const int total_half = ht + hh + hw_d;
+            const int thw = std::max(1, T * H * W);
+            const int hw_g = std::max(1, H * W);
+
+            const float st_sc = (node.attr.rope_scale_t > 0.0f) ? node.attr.rope_scale_t : 1.0f;
+            const float sh_sc = (node.attr.rope_scale_h > 0.0f) ? node.attr.rope_scale_h : 1.0f;
+            const float sw_sc = (node.attr.rope_scale_w > 0.0f) ? node.attr.rope_scale_w : 1.0f;
+
+            const Rope3dCacheKey r3k{L_per_b, T, H, W, d_t, d_h, d_w, rbase, st_sc, sh_sc, sw_sc, freqs};
+            auto rit3 = rope3d_cache_.find(r3k);
+            if (rit3 == rope3d_cache_.end()) {
+                if (rope3d_cache_.size() >= 16u) rope3d_cache_.clear();
+                RopeCacheEntry entry;
+                entry.cos_tab.resize(static_cast<size_t>(L_per_b) * static_cast<size_t>(total_half));
+                entry.sin_tab.resize(static_cast<size_t>(L_per_b) * static_cast<size_t>(total_half));
+                auto make_inv = [&](int d_a, std::vector<double>& out_f) {
+                    const int ha = d_a / 2;
+                    out_f.resize(static_cast<size_t>(ha));
+                    for (int j = 0; j < ha; ++j) {
+                        double f = std::pow(static_cast<double>(rbase), -2.0 * j / d_a);
+                        if (freqs && static_cast<size_t>(j) < freqs->data.size() && freqs->data[static_cast<size_t>(j)] != 0.0f) {
+                            f /= static_cast<double>(freqs->data[static_cast<size_t>(j)]);
+                        }
+                        out_f[static_cast<size_t>(j)] = f;
+                    }
+                };
+                std::vector<double> ft, fh, fw;
+                make_inv(d_t, ft); make_inv(d_h, fh); make_inv(d_w, fw);
+                for (int i = 0; i < L_per_b; ++i) {
+                    const int pf  = i % thw;
+                    const double pt = static_cast<double>(pf / hw_g) * static_cast<double>(st_sc);
+                    const int rem   = pf % hw_g;
+                    const double ph = static_cast<double>(rem / W) * static_cast<double>(sh_sc);
+                    const double pw = static_cast<double>(rem % W) * static_cast<double>(sw_sc);
+                    float* ct = entry.cos_tab.data() + static_cast<size_t>(i) * static_cast<size_t>(total_half);
+                    float* st = entry.sin_tab.data() + static_cast<size_t>(i) * static_cast<size_t>(total_half);
+                    for (int j = 0; j < ht; ++j)   { ct[j]            = static_cast<float>(std::cos(pt * ft[j])); st[j]            = static_cast<float>(std::sin(pt * ft[j])); }
+                    for (int j = 0; j < hh; ++j)   { ct[ht + j]       = static_cast<float>(std::cos(ph * fh[j])); st[ht + j]       = static_cast<float>(std::sin(ph * fh[j])); }
+                    for (int j = 0; j < hw_d; ++j) { ct[ht + hh + j]  = static_cast<float>(std::cos(pw * fw[j])); st[ht + hh + j]  = static_cast<float>(std::sin(pw * fw[j])); }
+                }
+                rit3 = rope3d_cache_.emplace(r3k, std::move(entry)).first;
+            }
+            const float* cs_tab = rit3->second.cos_tab.data();
+            const float* sn_tab = rit3->second.sin_tab.data();
+            const bool inter = node.attr.rope_interleaved;
+
+            auto run_rows = [&](int64_t rb, int64_t re) {
+                for (int t = static_cast<int>(rb); t < static_cast<int>(re); ++t) {
+                    const int li = t % L_per_b;
+                    const float* ct = cs_tab + static_cast<size_t>(li) * static_cast<size_t>(total_half);
+                    const float* st = sn_tab + static_cast<size_t>(li) * static_cast<size_t>(total_half);
+                    for (int h = 0; h < nh; ++h) {
+                        const float* xr = x_base + static_cast<size_t>(t) * cols + static_cast<size_t>(h) * hd;
+                        float*       yr = y_base + static_cast<size_t>(t) * cols + static_cast<size_t>(h) * hd;
+                        auto rot_slice = [&](int off, int half_a, int tab_off) {
+                            if (inter) {
+                                for (int j = 0; j < half_a; ++j) {
+                                    const float c0 = ct[tab_off + j], s0 = st[tab_off + j];
+                                    const float x0 = xr[off + 2 * j], x1 = xr[off + 2 * j + 1];
+                                    yr[off + 2 * j]     = x0 * c0 - x1 * s0;
+                                    yr[off + 2 * j + 1] = x0 * s0 + x1 * c0;
+                                }
+                            } else {
+                                for (int j = 0; j < half_a; ++j) {
+                                    const float c0 = ct[tab_off + j], s0 = st[tab_off + j];
+                                    const float x0 = xr[off + j], x1 = xr[off + j + half_a];
+                                    yr[off + j]          = x0 * c0 - x1 * s0;
+                                    yr[off + j + half_a] = x0 * s0 + x1 * c0;
+                                }
+                            }
+                        };
+                        rot_slice(0, ht, 0);
+                        rot_slice(d_t, hh, ht);
+                        rot_slice(d_t + d_h, hw_d, ht + hh);
+                    }
+                }
+            };
+            auto& pool = CpuThreadPool::instance();
+            if (pool.num_threads() > 1 && rows >= 32) {
+                const int64_t grain = std::max<int64_t>(8, rows / std::max(1, pool.num_threads() * 2));
+                pool.parallel_for(0, rows, grain, run_rows);
+            } else {
+                run_rows(0, rows);
+            }
+            return;
         }
 
         if (node.attr.rope_2d && rope_dims >= 4) {
@@ -8300,33 +8434,63 @@ public:
         const int nh   = (node.attr.n_head > 0) ? node.attr.n_head : std::max(1, cfg_.get_int("n_head", 1));
         const int hd   = (node.attr.head_dim > 0) ? node.attr.head_dim : (q.cols / nh);
         const float sc = (node.attr.scale > 0.0f) ? node.attr.scale : (1.0f / std::sqrt(static_cast<float>(hd)));
-        const int L = q.rows;
+        const int B    = (c.num_batches > 1 && (q.rows % c.num_batches) == 0 && (k.rows % c.num_batches) == 0)
+                             ? c.num_batches : 1;
+        const int Lq   = q.rows / B;
+        const int Lk   = k.rows / B;
 
-        Tensor2D out{nh * hd, L, std::vector<float>(static_cast<size_t>(L) * nh * hd, 0.0f)};
-        std::vector<float> scores(static_cast<size_t>(L));
-        for (int t = 0; t < L; ++t) {
-            for (int h = 0; h < nh; ++h) {
-                const float* qr = q.data.data() + static_cast<size_t>(t) * q.cols + static_cast<size_t>(h) * hd;
+        Tensor2D out{nh * hd, q.rows, std::vector<float>(static_cast<size_t>(q.rows) * nh * hd, 0.0f)};
+        const int64_t total_jobs = static_cast<int64_t>(B) * static_cast<int64_t>(nh) * static_cast<int64_t>(Lq);
+        auto run_jobs = [&](int64_t jb, int64_t je) {
+            std::vector<float> scores(static_cast<size_t>(Lk));
+            for (int64_t job = jb; job < je; ++job) {
+                const int b = static_cast<int>(job / (static_cast<int64_t>(nh) * Lq));
+                const int rem = static_cast<int>(job % (static_cast<int64_t>(nh) * Lq));
+                const int h = rem / Lq;
+                const int t = rem % Lq;
+                const int q_row = b * Lq + t;
+                const int k_base_row = b * Lk;
+                const float* qr = q.cptr() + static_cast<size_t>(q_row) * q.cols + static_cast<size_t>(h) * hd;
                 float max_s = -1e30f;
-                for (int j = 0; j < L; ++j) {
-                    const float* kr = k.data.data() + static_cast<size_t>(j) * k.cols + static_cast<size_t>(h) * hd;
-                    float dot = 0.0f;
-                    for (int d = 0; d < hd; ++d) dot += qr[d] * kr[d];
-                    scores[static_cast<size_t>(j)] = dot * sc;
-                    if (scores[static_cast<size_t>(j)] > max_s) max_s = scores[static_cast<size_t>(j)];
+                for (int j = 0; j < Lk; ++j) {
+                    const float* kr = k.cptr() + static_cast<size_t>(k_base_row + j) * k.cols + static_cast<size_t>(h) * hd;
+                    const float s = cpu_quant_detail::dot_f32(qr, kr, hd) * sc;
+                    scores[static_cast<size_t>(j)] = s;
+                    if (s > max_s) max_s = s;
                 }
                 float sum_e = 0.0f;
-                for (int j = 0; j < L; ++j) {
-                    scores[static_cast<size_t>(j)] = std::exp(scores[static_cast<size_t>(j)] - max_s);
-                    sum_e += scores[static_cast<size_t>(j)];
+                for (int j = 0; j < Lk; ++j) {
+                    const float e = std::exp(scores[static_cast<size_t>(j)] - max_s);
+                    scores[static_cast<size_t>(j)] = e;
+                    sum_e += e;
                 }
-                float* orow = out.data.data() + static_cast<size_t>(t) * out.cols + static_cast<size_t>(h) * hd;
-                for (int j = 0; j < L; ++j) {
-                    float p = scores[static_cast<size_t>(j)] / sum_e;
-                    const float* vr = v.data.data() + static_cast<size_t>(j) * v.cols + static_cast<size_t>(h) * hd;
-                    for (int d = 0; d < hd; ++d) orow[d] += p * vr[d];
+                const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+                float* orow = out.data.data() + static_cast<size_t>(q_row) * out.cols + static_cast<size_t>(h) * hd;
+                for (int j = 0; j < Lk; ++j) {
+                    const float p = scores[static_cast<size_t>(j)] * inv_sum;
+                    const float* vr = v.cptr() + static_cast<size_t>(k_base_row + j) * v.cols + static_cast<size_t>(h) * hd;
+                    int d = 0;
+#if defined(__ARM_NEON)
+                    const float32x4_t vp = vdupq_n_f32(p);
+                    for (; d + 3 < hd; d += 4) {
+                        vst1q_f32(orow + d, vmlaq_f32(vld1q_f32(orow + d), vp, vld1q_f32(vr + d)));
+                    }
+#elif defined(__AVX2__) && defined(__FMA__)
+                    const __m256 vp = _mm256_set1_ps(p);
+                    for (; d + 7 < hd; d += 8) {
+                        _mm256_storeu_ps(orow + d, _mm256_fmadd_ps(vp, _mm256_loadu_ps(vr + d), _mm256_loadu_ps(orow + d)));
+                    }
+#endif
+                    for (; d < hd; ++d) orow[d] += p * vr[d];
                 }
             }
+        };
+        auto& pool = CpuThreadPool::instance();
+        if (pool.num_threads() > 1 && total_jobs * static_cast<int64_t>(Lk) >= 16384) {
+            const int64_t grain = std::max<int64_t>(4, total_jobs / std::max(1, pool.num_threads() * 4));
+            pool.parallel_for(0, total_jobs, grain, run_jobs);
+        } else {
+            run_jobs(0, total_jobs);
         }
         c.slots[node.out] = std::move(out);
     }
@@ -8375,12 +8539,16 @@ public:
         if (!b) return;
         const int out_r = std::max(a.rows, b->rows);
         const int out_c = std::max(a.cols, b->cols);
+        const int B     = std::max(1, c.num_batches);
+        const bool b_per_batch = (B > 1 && b->rows == B && a.rows > B && (a.rows % B) == 0);
+        const bool a_per_batch = (B > 1 && a.rows == B && b->rows > B && (b->rows % B) == 0);
+        const int  per_b_len   = b_per_batch ? (a.rows / B) : (a_per_batch ? (b->rows / B) : 1);
         Tensor2D y{out_c, out_r, std::vector<float>(static_cast<size_t>(out_r) * static_cast<size_t>(out_c), 0.0f)};
         for (int r = 0; r < out_r; ++r) {
-            const int ar = (a.rows == 1) ? 0 : r;
-            const int br = (b->rows == 1) ? 0 : r;
-            const float* arow = a.data.data() + static_cast<size_t>(ar) * static_cast<size_t>(a.cols);
-            const float* brow = b->data.data() + static_cast<size_t>(br) * static_cast<size_t>(b->cols);
+            const int ar = (a.rows == 1) ? 0 : (a_per_batch ? (r / per_b_len) : r);
+            const int br = (b->rows == 1) ? 0 : (b_per_batch ? (r / per_b_len) : r);
+            const float* arow = a.cptr() + static_cast<size_t>(ar) * static_cast<size_t>(a.cols);
+            const float* brow = b->cptr() + static_cast<size_t>(br) * static_cast<size_t>(b->cols);
             float*       yrow = y.data.data() + static_cast<size_t>(r) * static_cast<size_t>(out_c);
             for (int col = 0; col < out_c; ++col) {
                 const float av = arow[(a.cols == 1) ? 0 : col];
@@ -8585,41 +8753,71 @@ public:
     }
 
     void op_CROSS_ATTENTION(const OpNode& node, ExecCtx& c) {
-        const auto& q = c.slots.at(node.in0); // [Lq, nh * hd]
-        const auto& k = c.slots.at(node.in1); // [Lk, nkv * hd]
-        const auto& v = c.slots.at(node.in2); // [Lk, nkv * hd]
+        const auto& q = c.slots.at(node.in0); // [B*Lq, nh * hd]
+        const auto& k = c.slots.at(node.in1); // [B*Lk, nkv * hd]
+        const auto& v = c.slots.at(node.in2); // [B*Lk, nkv * hd]
         const int nh  = (node.attr.n_head > 0) ? node.attr.n_head : std::max(1, cfg_.get_int("n_head", 1));
         const int hd  = (node.attr.head_dim > 0) ? node.attr.head_dim : std::max(1, q.cols / nh);
         const int nkv = (node.attr.n_head_kv > 0) ? node.attr.n_head_kv : std::max(1, k.cols / hd);
         const int gsz = std::max(1, nh / nkv);
         const float sc = (node.attr.scale > 0.0f) ? node.attr.scale : (1.0f / std::sqrt(static_cast<float>(hd)));
-        Tensor2D out{q.cols, q.rows, std::vector<float>(q.data.size(), 0.0f)};
-        std::vector<float> scores(static_cast<size_t>(k.rows));
-        for (int qi = 0; qi < q.rows; ++qi) {
-            for (int h = 0; h < nh; ++h) {
-                const int kh = h / gsz;
-                const float* qh = q.data.data() + static_cast<size_t>(qi) * q.cols + h * hd;
+        const int B  = (c.num_batches > 1 && (q.rows % c.num_batches) == 0 && (k.rows % c.num_batches) == 0)
+                           ? c.num_batches : 1;
+        const int Lq = q.rows / B;
+        const int Lk = k.rows / B;
+        Tensor2D out{q.cols, q.rows, std::vector<float>(static_cast<size_t>(q.rows) * q.cols, 0.0f)};
+        const int64_t total_jobs = static_cast<int64_t>(B) * static_cast<int64_t>(nh) * static_cast<int64_t>(Lq);
+        auto run_jobs = [&](int64_t jb, int64_t je) {
+            std::vector<float> scores(static_cast<size_t>(Lk));
+            for (int64_t job = jb; job < je; ++job) {
+                const int b   = static_cast<int>(job / (static_cast<int64_t>(nh) * Lq));
+                const int rem = static_cast<int>(job % (static_cast<int64_t>(nh) * Lq));
+                const int h   = rem / Lq;
+                const int qi  = rem % Lq;
+                const int kh  = h / gsz;
+                const int q_row      = b * Lq + qi;
+                const int k_base_row = b * Lk;
+                const float* qh = q.cptr() + static_cast<size_t>(q_row) * q.cols + static_cast<size_t>(h) * hd;
                 float m = -1e30f;
-                for (int ki = 0; ki < k.rows; ++ki) {
-                    const float* kptr = k.data.data() + static_cast<size_t>(ki) * k.cols + kh * hd;
-                    float dot = 0.0f;
-                    for (int d = 0; d < hd; ++d) dot += qh[d] * kptr[d];
-                    scores[static_cast<size_t>(ki)] = dot * sc;
-                    if (scores[static_cast<size_t>(ki)] > m) m = scores[static_cast<size_t>(ki)];
+                for (int ki = 0; ki < Lk; ++ki) {
+                    const float* kptr = k.cptr() + static_cast<size_t>(k_base_row + ki) * k.cols + static_cast<size_t>(kh) * hd;
+                    const float s = cpu_quant_detail::dot_f32(qh, kptr, hd) * sc;
+                    scores[static_cast<size_t>(ki)] = s;
+                    if (s > m) m = s;
                 }
                 float sum = 0.0f;
-                for (int ki = 0; ki < k.rows; ++ki) {
-                    scores[static_cast<size_t>(ki)] = std::exp(scores[static_cast<size_t>(ki)] - m);
-                    sum += scores[static_cast<size_t>(ki)];
+                for (int ki = 0; ki < Lk; ++ki) {
+                    const float e = std::exp(scores[static_cast<size_t>(ki)] - m);
+                    scores[static_cast<size_t>(ki)] = e;
+                    sum += e;
                 }
-                float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
-                float* oh = out.data.data() + static_cast<size_t>(qi) * out.cols + h * hd;
-                for (int ki = 0; ki < k.rows; ++ki) {
+                const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+                float* oh = out.data.data() + static_cast<size_t>(q_row) * out.cols + static_cast<size_t>(h) * hd;
+                for (int ki = 0; ki < Lk; ++ki) {
                     const float p = scores[static_cast<size_t>(ki)] * inv;
-                    const float* vptr = v.data.data() + static_cast<size_t>(ki) * v.cols + kh * hd;
-                    for (int d = 0; d < hd; ++d) oh[d] += p * vptr[d];
+                    const float* vptr = v.cptr() + static_cast<size_t>(k_base_row + ki) * v.cols + static_cast<size_t>(kh) * hd;
+                    int d = 0;
+#if defined(__ARM_NEON)
+                    const float32x4_t vp = vdupq_n_f32(p);
+                    for (; d + 3 < hd; d += 4) {
+                        vst1q_f32(oh + d, vmlaq_f32(vld1q_f32(oh + d), vp, vld1q_f32(vptr + d)));
+                    }
+#elif defined(__AVX2__) && defined(__FMA__)
+                    const __m256 vp = _mm256_set1_ps(p);
+                    for (; d + 7 < hd; d += 8) {
+                        _mm256_storeu_ps(oh + d, _mm256_fmadd_ps(vp, _mm256_loadu_ps(vptr + d), _mm256_loadu_ps(oh + d)));
+                    }
+#endif
+                    for (; d < hd; ++d) oh[d] += p * vptr[d];
                 }
             }
+        };
+        auto& pool = CpuThreadPool::instance();
+        if (pool.num_threads() > 1 && total_jobs * static_cast<int64_t>(Lk) >= 16384) {
+            const int64_t grain = std::max<int64_t>(4, total_jobs / std::max(1, pool.num_threads() * 4));
+            pool.parallel_for(0, total_jobs, grain, run_jobs);
+        } else {
+            run_jobs(0, total_jobs);
         }
         c.slots[node.out] = std::move(out);
     }
@@ -9620,7 +9818,33 @@ private:
     std::unordered_map<std::string, Tensor2D>           persistent_slots_;
     std::vector<std::vector<float>>                     phys_arena_;
     cpu_quant_detail::QuantizedActQ8_1                  q8_act_;
-    std::unordered_map<RopeCacheKey, RopeCacheEntry, RopeCacheKeyHash> rope_cache_;
+    struct Rope3dCacheKey {
+        int             L = 0, T = 0, H = 0, W = 0;
+        int             d_t = 0, d_h = 0, d_w = 0;
+        float           rbase = 10000.0f;
+        float           scale_t = 1.0f, scale_h = 1.0f, scale_w = 1.0f;
+        const Tensor2D* freqs = nullptr;
+        bool operator==(const Rope3dCacheKey& o) const noexcept {
+            return L == o.L && T == o.T && H == o.H && W == o.W &&
+                   d_t == o.d_t && d_h == o.d_h && d_w == o.d_w &&
+                   rbase == o.rbase && scale_t == o.scale_t && scale_h == o.scale_h && scale_w == o.scale_w &&
+                   freqs == o.freqs;
+        }
+    };
+    struct Rope3dCacheKeyHash {
+        size_t operator()(const Rope3dCacheKey& k) const noexcept {
+            size_t h = static_cast<size_t>(k.L) * 2654435761u;
+            auto mix = [&](size_t v) { h ^= v + 0x9e3779b9u + (h << 6) + (h >> 2); };
+            mix(static_cast<size_t>(k.T)); mix(static_cast<size_t>(k.H)); mix(static_cast<size_t>(k.W));
+            mix(static_cast<size_t>(k.d_t)); mix(static_cast<size_t>(k.d_h)); mix(static_cast<size_t>(k.d_w));
+            mix(std::hash<float>{}(k.rbase));
+            mix(std::hash<float>{}(k.scale_t)); mix(std::hash<float>{}(k.scale_h)); mix(std::hash<float>{}(k.scale_w));
+            mix(std::hash<const void*>{}(k.freqs));
+            return h;
+        }
+    };
+    std::unordered_map<RopeCacheKey, RopeCacheEntry, RopeCacheKeyHash>       rope_cache_;
+    std::unordered_map<Rope3dCacheKey, RopeCacheEntry, Rope3dCacheKeyHash>   rope3d_cache_;
 };
 
 std::unique_ptr<Backend> create_cpu_backend() {

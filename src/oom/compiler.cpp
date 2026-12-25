@@ -2832,16 +2832,18 @@ private:
             if (!err.empty()) return {};
             Slot out = builder_.temp_var();
             OpNode n{OpType::LAYER_NORM, -1, lhs.s_val, "", "", out.name,
-                     resolve_weight_for_op(wv, false),
+                     resolve_weight_for_op(wv, true),
                      has_b ? resolve_weight_for_op(bv, true) : "", "", {}};
             if (has_eps) n.attr.eps = static_cast<float>(ev.as_double());
             builder_.emit(std::move(n));
             return RtVal::make_slot(out.name);
         }
 
-        if (op == "rope_neox" || op == "rope_2d") {
+        if (op == "rope_neox" || op == "rope_2d" || op == "rope_3d") {
             bool has_f = false, has_nh = false, has_hd = false, has_rb = false, has_rf = false, has_il = false;
-            bool has_r2d = false, has_ih = false, has_iw = false;
+            bool has_r2d = false, has_r3d = false, has_it = false, has_ih = false, has_iw = false;
+            bool has_dt = false, has_dh = false, has_dw = false;
+            bool has_st = false, has_sh = false, has_sw = false;
             RtVal fv  = eval_named(0, "freqs", has_f);
             RtVal nh  = eval_kw("n_head", has_nh);
             RtVal hd  = eval_kw("head_dim", has_hd);
@@ -2849,8 +2851,16 @@ private:
             RtVal rf  = eval_kw("rotary_factor", has_rf);
             RtVal il  = eval_kw("interleaved", has_il);
             RtVal r2d = eval_kw("rope_2d", has_r2d);
+            RtVal r3d = eval_kw("rope_3d", has_r3d);
+            RtVal it  = eval_kw("in_t", has_it);
             RtVal ih  = eval_kw("in_h", has_ih);
             RtVal iw  = eval_kw("in_w", has_iw);
+            RtVal dt  = eval_kw("rope_dim_t", has_dt);
+            RtVal dh  = eval_kw("rope_dim_h", has_dh);
+            RtVal dw  = eval_kw("rope_dim_w", has_dw);
+            RtVal st  = eval_kw("scale_t", has_st);
+            RtVal sh  = eval_kw("scale_h", has_sh);
+            RtVal sw  = eval_kw("scale_w", has_sw);
             if (!err.empty()) return {};
             Slot out = builder_.temp_var();
             OpNode n{OpType::ROPE_NEOX, -1, lhs.s_val, "", "", out.name,
@@ -2861,12 +2871,22 @@ private:
             if (has_rf) n.attr.rope_rotary      = static_cast<float>(rf.as_double());
             if (has_il) n.attr.rope_interleaved = il.b_val;
 #ifdef LLMOO_HAS_EXTENDED_OPS
-            if (op == "rope_2d") n.attr.rope_2d = true;
-            else if (has_r2d)    n.attr.rope_2d = r2d.b_val;
-            if (has_ih)          n.attr.in_h    = static_cast<int>(ih.as_int());
-            if (has_iw)          n.attr.in_w    = static_cast<int>(iw.as_int());
+            if (op == "rope_2d")      n.attr.rope_2d = true;
+            else if (has_r2d)         n.attr.rope_2d = r2d.b_val;
+            if (op == "rope_3d")      n.attr.rope_3d = true;
+            else if (has_r3d)         n.attr.rope_3d = r3d.b_val;
+            if (has_it)               n.attr.in_t         = static_cast<int>(it.as_int());
+            if (has_ih)               n.attr.in_h         = static_cast<int>(ih.as_int());
+            if (has_iw)               n.attr.in_w         = static_cast<int>(iw.as_int());
+            if (has_dt)               n.attr.rope_dim_t   = static_cast<int>(dt.as_int());
+            if (has_dh)               n.attr.rope_dim_h   = static_cast<int>(dh.as_int());
+            if (has_dw)               n.attr.rope_dim_w   = static_cast<int>(dw.as_int());
+            if (has_st)               n.attr.rope_scale_t = static_cast<float>(st.as_double());
+            if (has_sh)               n.attr.rope_scale_h = static_cast<float>(sh.as_double());
+            if (has_sw)               n.attr.rope_scale_w = static_cast<float>(sw.as_double());
 #else
-            (void)r2d; (void)ih; (void)iw;
+            (void)r2d; (void)r3d; (void)it; (void)ih; (void)iw; (void)dt; (void)dh; (void)dw;
+            (void)st; (void)sh; (void)sw;
 #endif
             builder_.emit(std::move(n));
             return RtVal::make_slot(out.name);
@@ -6819,7 +6839,7 @@ private:
             return out;
         }
 
-        if (op == "rope_neox") {
+        if (op == "rope_neox" || op == "rope_2d" || op == "rope_3d") {
             std::string nh_str, hd_str;
             if (const auto* nha = find_call_arg(rhs, -1, "n_head")) {
                 collect_expr_int_scalars(nha->value, arch_p);

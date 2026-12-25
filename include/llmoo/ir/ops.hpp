@@ -284,6 +284,14 @@ struct OpAttr {
     int   scale_factor   = 2;      // SPATIAL_2D upsample factor
     int   spatial_mode   = 0;      // SPATIAL_2D: 0 = avg_pool2d, 1 = max_pool2d, 2 = upsample2d_nearest
     bool  rope_2d        = false;  // ROPE_NEOX: 2D spatial (H, W) rotary embedding mode
+    bool  rope_3d        = false;  // ROPE_NEOX: 3D spatiotemporal axial (T, H, W) rotary embedding mode
+    int   in_t           = 0;      // 3D RoPE temporal grid T (0 => auto/1)
+    int   rope_dim_t     = 0;      // 3D RoPE temporal rotary dims (0 => auto Wan2.1 partition)
+    int   rope_dim_h     = 0;      // 3D RoPE height rotary dims   (0 => auto Wan2.1 partition)
+    int   rope_dim_w     = 0;      // 3D RoPE width rotary dims    (0 => auto Wan2.1 partition)
+    float rope_scale_t   = 1.0f;   // 3D RoPE temporal fractional coord scale (1.0=integer; LTX=stride_t/fps)
+    float rope_scale_h   = 1.0f;   // 3D RoPE height fractional coord scale   (1.0=integer; LTX fractional)
+    float rope_scale_w   = 1.0f;   // 3D RoPE width fractional coord scale    (1.0=integer; LTX fractional)
     int   top_k             = 2;     // TOPK: number of selected experts K
     bool  norm_topk         = true;  // TOPK: normalize selected weights to sum to 1
     float routed_scale      = 1.0f;  // TOPK: scaling multiplier on selected weights

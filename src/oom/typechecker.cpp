@@ -245,6 +245,9 @@ const std::vector<BuiltinOpDoc>& oom_builtin_op_docs() {
         {"rope_2d", "T[B, HW, D] >> rope_2d(freqs?, n_head?, head_dim?, rope_base?, in_h?, in_w?) -> T[B, HW, D]",
          "2D Spatial Rotary Positional Embedding for Vision / Diffusion Transformers.",
          "rope_2d(n_head=${1:a.n_head}, head_dim=${2:a.head_dim})", {"freqs", "n_head", "head_dim", "rope_base", "in_h", "in_w"}},
+        {"rope_3d", "T[B, THW, D] >> rope_3d(freqs?, n_head?, head_dim?, rope_base?, in_t?, in_h?, in_w?, rope_dim_t?, rope_dim_h?, rope_dim_w?, scale_t?, scale_h?, scale_w?, interleaved?) -> T[B, THW, D]",
+         "3D Spatiotemporal Axial / Fractional Rotary Positional Embedding for Video Diffusion Transformers (Wan2.1 / LTX-Video).",
+         "rope_3d(n_head=${1:a.n_head}, head_dim=${2:a.head_dim})", {"freqs", "n_head", "head_dim", "rope_base", "in_t", "in_h", "in_w", "rope_dim_t", "rope_dim_h", "rope_dim_w", "scale_t", "scale_h", "scale_w", "interleaved"}},
         {"scale", "T[..S] >> scale(factor_or_weight) -> T[..S]",
          "Multiply tensor by a scalar constant or learned scalar weight.", "scale(${1:1.0})", {"factor"}},
         {"logit_softcap", "T[..S] >> logit_softcap(cap: float) -> T[..S]",
@@ -5583,7 +5586,7 @@ private:
             return in_ty;
         }
 
-        if (op == "rope_neox" || op == "rope_2d") {
+        if (op == "rope_neox" || op == "rope_2d" || op == "rope_3d") {
             return in_ty;
         }
 

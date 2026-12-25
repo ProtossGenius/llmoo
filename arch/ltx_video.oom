@@ -1,0 +1,142 @@
+#!/usr/bin/env llmoo
+
+@arch("ltx_video", "ltxv", "ltx", "ltx-video")
+
+@use("models/ltx-video/ltx-video-2b-v0.9.gguf")
+fn arch(cfg: Config) -> Arch {
+    // The following code is generated from @use; please do not modify.
+    let n_embd        = cfg.int("n_embd", 2048);
+    let n_layer       = cfg.int("n_layer", 28);
+    let n_head        = cfg.int("n_head", 32);
+    let head_dim      = cfg.int("head_dim", 64);
+    let n_ff          = cfg.int("n_ff", 8192);
+    let patch_in_dim  = cfg.int("patch_in_dim", 128);
+    let patch_out_dim = cfg.int("patch_out_dim", 128);
+    let time_dim      = cfg.int("time_dim", 256);
+    let text_dim      = cfg.int("text_dim", 4096);
+    let rope_base     = cfg.float("rope_base", 10000.0);
+    let grid_t        = cfg.int("grid_t", 1);
+    let grid_h        = cfg.int("grid_h", 0);
+    let grid_w        = cfg.int("grid_w", 0);
+    let rope_dim_t    = cfg.int("rope_dim_t", 0);
+    let rope_dim_h    = cfg.int("rope_dim_h", 0);
+    let rope_dim_w    = cfg.int("rope_dim_w", 0);
+    let rope_scale_t  = cfg.float("rope_scale_t", 1.0);
+    let rope_scale_h  = cfg.float("rope_scale_h", 1.0);
+    let rope_scale_w  = cfg.float("rope_scale_w", 1.0);
+
+    weight patchify_proj("patchify_proj.weight"):                             f32[patch_in_dim, n_embd];
+    weight patchify_proj_b("patchify_proj.bias"):                             f32[n_embd] optional init(zeros);
+
+    weight time_embed_1("adaln_single.emb.timestep_embedder.linear_1.weight"): f32[time_dim, n_embd];
+    weight time_embed_1_b("adaln_single.emb.timestep_embedder.linear_1.bias"): f32[n_embd] optional init(zeros);
+    weight time_embed_2("adaln_single.emb.timestep_embedder.linear_2.weight"): f32[n_embd, n_embd];
+    weight time_embed_2_b("adaln_single.emb.timestep_embedder.linear_2.bias"): f32[n_embd] optional init(zeros);
+    weight adaln_linear("adaln_single.linear.weight"):                        f32[n_embd, 6 * n_embd];
+    weight adaln_linear_b("adaln_single.linear.bias"):                        f32[6 * n_embd] optional init(zeros);
+
+    weight caption_proj_1("caption_projection.linear_1.weight"):              f32[text_dim, n_embd];
+    weight caption_proj_1_b("caption_projection.linear_1.bias"):              f32[n_embd] optional init(zeros);
+    weight caption_proj_2("caption_projection.linear_2.weight"):              f32[n_embd, n_embd];
+    weight caption_proj_2_b("caption_projection.linear_2.bias"):              f32[n_embd] optional init(zeros);
+
+    weight head_scale_shift("scale_shift_table"):                             f32[n_embd + n_embd] init(zeros);
+    weight norm_out("norm_out.weight"):                                       f32[n_embd] optional init(ones);
+    weight proj_out("proj_out.weight"):                                       f32[n_embd, patch_out_dim];
+    weight proj_out_b("proj_out.bias"):                                       f32[patch_out_dim] optional init(zeros);
+
+    layer transformer_blocks[n_layer]("transformer_blocks.{l}.") {
+        weight scale_shift_table("scale_shift_table"):                        f32[6 * n_embd] init(zeros);
+        weight norm1("norm1.weight"):                                         f32[n_embd] optional init(ones);
+
+        weight sa_q("attn1.to_q.weight"):                                     f32[n_embd, n_embd];
+        weight sa_q_b("attn1.to_q.bias"):                                     f32[n_embd] optional init(zeros);
+        weight sa_k("attn1.to_k.weight"):                                     f32[n_embd, n_embd];
+        weight sa_k_b("attn1.to_k.bias"):                                     f32[n_embd] optional init(zeros);
+        weight sa_v("attn1.to_v.weight"):                                     f32[n_embd, n_embd];
+        weight sa_v_b("attn1.to_v.bias"):                                     f32[n_embd] optional init(zeros);
+        weight sa_o("attn1.to_out.0.weight"):                                 f32[n_embd, n_embd];
+        weight sa_o_b("attn1.to_out.0.bias"):                                 f32[n_embd] optional init(zeros);
+        weight sa_q_norm("attn1.q_norm.weight"):                              f32[n_embd] init(ones);
+        weight sa_k_norm("attn1.k_norm.weight"):                              f32[n_embd] init(ones);
+
+        weight ca_q("attn2.to_q.weight"):                                     f32[n_embd, n_embd];
+        weight ca_q_b("attn2.to_q.bias"):                                     f32[n_embd] optional init(zeros);
+        weight ca_k("attn2.to_k.weight"):                                     f32[n_embd, n_embd];
+        weight ca_k_b("attn2.to_k.bias"):                                     f32[n_embd] optional init(zeros);
+        weight ca_v("attn2.to_v.weight"):                                     f32[n_embd, n_embd];
+        weight ca_v_b("attn2.to_v.bias"):                                     f32[n_embd] optional init(zeros);
+        weight ca_o("attn2.to_out.0.weight"):                                 f32[n_embd, n_embd];
+        weight ca_o_b("attn2.to_out.0.bias"):                                 f32[n_embd] optional init(zeros);
+        weight ca_q_norm("attn2.q_norm.weight"):                              f32[n_embd] init(ones);
+        weight ca_k_norm("attn2.k_norm.weight"):                              f32[n_embd] init(ones);
+
+        weight norm2("norm2.weight"):                                         f32[n_embd] optional init(ones);
+        weight ff_0("ff.net.0.proj.weight"):                                  f32[n_embd, n_ff];
+        weight ff_0_b("ff.net.0.proj.bias"):                                  f32[n_ff] optional init(zeros);
+        weight ff_2("ff.net.2.weight"):                                       f32[n_ff, n_embd];
+        weight ff_2_b("ff.net.2.bias"):                                       f32[n_embd] optional init(zeros);
+    }
+}
+
+fn forward(a: Arch,
+           latents: f32[B, L, a.patch_in_dim],
+           cond_t:  f32[B, 1, a.time_dim],
+           context: f32[B, L_txt, a.text_dim]) -> f32[B, L, a.patch_out_dim] {
+    let t_emb  = cond_t  >> linear(a.time_embed_1, a.time_embed_1_b) >> silu()
+                         >> linear(a.time_embed_2, a.time_embed_2_b);
+    let e_proj = t_emb   >> silu() >> linear(a.adaln_linear, a.adaln_linear_b);
+    let ctx    = context >> linear(a.caption_proj_1, a.caption_proj_1_b) >> gelu()
+                         >> linear(a.caption_proj_2, a.caption_proj_2_b);
+
+    let mut x = latents >> linear(a.patchify_proj, a.patchify_proj_b);
+
+    for l in 0..a.n_layer {
+        let b         = a.transformer_blocks[l];
+        let mod_e     = e_proj + b.scale_shift_table;
+        let shift_msa = mod_e >> slice(0, a.n_embd);
+        let scale_msa = mod_e >> slice(a.n_embd, a.n_embd);
+        let gate_msa  = mod_e >> slice(2 * a.n_embd, a.n_embd);
+        let shift_mlp = mod_e >> slice(3 * a.n_embd, a.n_embd);
+        let scale_mlp = mod_e >> slice(4 * a.n_embd, a.n_embd);
+        let gate_mlp  = mod_e >> slice(5 * a.n_embd, a.n_embd);
+
+        // 1. Self-Attention with affine-free RMSNorm, QK-RMSNorm & 3D Fractional Spatiotemporal RoPE
+        let h_sa = (x >> rmsnorm(b.norm1, eps=1e-6)) * (scale_msa + 1.0) + shift_msa;
+        let q_sa = h_sa >> linear(b.sa_q, b.sa_q_b) >> rmsnorm(b.sa_q_norm, eps=1e-6)
+                        >> rope_3d(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base,
+                                   in_t=a.grid_t, in_h=a.grid_h, in_w=a.grid_w,
+                                   rope_dim_t=a.rope_dim_t, rope_dim_h=a.rope_dim_h, rope_dim_w=a.rope_dim_w,
+                                   scale_t=a.rope_scale_t, scale_h=a.rope_scale_h, scale_w=a.rope_scale_w,
+                                   interleaved=true);
+        let k_sa = h_sa >> linear(b.sa_k, b.sa_k_b) >> rmsnorm(b.sa_k_norm, eps=1e-6)
+                        >> rope_3d(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_base,
+                                   in_t=a.grid_t, in_h=a.grid_h, in_w=a.grid_w,
+                                   rope_dim_t=a.rope_dim_t, rope_dim_h=a.rope_dim_h, rope_dim_w=a.rope_dim_w,
+                                   scale_t=a.rope_scale_t, scale_h=a.rope_scale_h, scale_w=a.rope_scale_w,
+                                   interleaved=true);
+        let v_sa = h_sa >> linear(b.sa_v, b.sa_v_b);
+        let y_sa = q_sa >> bidir_attention(k_sa, v_sa, n_head=a.n_head, head_dim=a.head_dim)
+                        >> linear(b.sa_o, b.sa_o_b);
+        x = x + y_sa * gate_msa;
+
+        // 2. Text Cross-Attention to T5-XXL / UMT5-XXL Conditioning (with QK-RMSNorm)
+        let q_ca = x   >> linear(b.ca_q, b.ca_q_b) >> rmsnorm(b.ca_q_norm, eps=1e-6);
+        let k_ca = ctx >> linear(b.ca_k, b.ca_k_b) >> rmsnorm(b.ca_k_norm, eps=1e-6);
+        let v_ca = ctx >> linear(b.ca_v, b.ca_v_b);
+        let y_ca = q_ca >> cross_attention(k_ca, v_ca, n_head=a.n_head, n_head_kv=a.n_head, head_dim=a.head_dim)
+                        >> linear(b.ca_o, b.ca_o_b);
+        x = x + y_ca;
+
+        // 3. Modulated GELU FFN with affine-free RMSNorm
+        let h_ff = (x >> rmsnorm(b.norm2, eps=1e-6)) * (scale_mlp + 1.0) + shift_mlp;
+        let y_ff = h_ff >> linear(b.ff_0, b.ff_0_b) >> gelu() >> linear(b.ff_2, b.ff_2_b);
+        x = x + y_ff * gate_mlp;
+    }
+
+    let head_mod   = (t_emb >> concat(t_emb, axis=-1)) + a.head_scale_shift;
+    let head_shift = head_mod >> slice(0, a.n_embd);
+    let head_scale = head_mod >> slice(a.n_embd, a.n_embd);
+    let x_out      = (x >> layernorm(a.norm_out, eps=1e-6)) * (head_scale + 1.0) + head_shift;
+    return x_out >> linear(a.proj_out, a.proj_out_b);
+}

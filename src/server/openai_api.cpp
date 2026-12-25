@@ -2,6 +2,8 @@
 #include "llmoo/server/chat_template.hpp"
 #include "llmoo/media/audio_dsp.hpp"
 #include "llmoo/media/image_io.hpp"
+#include "llmoo/media/video_io.hpp"
+#include "llmoo/model/video_pipeline.hpp"
 #include "admin_dashboard_html.hpp"
 #include "httplib.h"
 
@@ -2477,6 +2479,187 @@ void register_openai_routes_impl(httplib::Server&                      svr,
                << ",\"revised_prompt\":" << json_quote(prompt) << "}";
         }
         os << "]}";
+        res.set_content(os.str(), "application/json");
+    });
+
+    // POST /v1/videos/generations (Unified Wan2.1 & LTX-Video-2B Text-to-Video + Single-Frame Text-to-Image)
+    svr.Post("/v1/videos/generations", [resolve](const httplib::Request& req, httplib::Response& res) {
+        JsonValue body;
+        try {
+            body = JsonValue::parse(req.body);
+        } catch (const std::exception& ex) {
+            res.status = 400;
+            res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+            return;
+        }
+        if (!body.is_object() || !body["prompt"].is_string() || body["prompt"].as_string().empty()) {
+            res.status = 400;
+            res.set_content(make_error_json("Field 'prompt' must be a non-empty string"), "application/json");
+            return;
+        }
+
+        const std::string prompt     = body["prompt"].as_string();
+        const std::string neg_prompt = body["negative_prompt"].is_string() ? body["negative_prompt"].as_string() : "";
+        const std::string req_model  = body["model"].is_string() ? body["model"].as_string() : "";
+        const std::string req_arch   = body["arch"].is_string() ? body["arch"].as_string() : "";
+        const std::string req_fmt    = body["format"].is_string() ? body["format"].as_string() : "";
+        const std::string req_sched  = body["scheduler"].is_string() ? body["scheduler"].as_string() : "";
+        const bool        distilled  = body["distilled"].as_bool(req_sched == "ltx_distilled" || req_sched == "distilled");
+        auto target = resolve(req_model);
+
+        bool use_ltx = (!req_arch.empty() && VideoArchSpec::is_ltx_arch_name(req_arch)) ||
+                       (req_arch.empty() && VideoArchSpec::is_ltx_arch_name(req_model));
+        ModelConfig loaded_video_cfg;
+        bool has_loaded_video_cfg = false;
+        if (target) {
+            target.touch();
+            std::lock_guard<std::mutex> lk(*target.mu);
+            const std::string& a = target.model->config().arch;
+            if (VideoArchSpec::is_ltx_arch_name(a)) {
+                if (req_arch.empty()) use_ltx = true;
+                loaded_video_cfg     = target.model->config();
+                has_loaded_video_cfg = true;
+            } else if (a == "wan_t2v" || a == "wan" || a == "wan2.1" || a == "wan21") {
+                loaded_video_cfg     = target.model->config();
+                has_loaded_video_cfg = true;
+            }
+        }
+
+        const VideoArchSpec vspec = use_ltx ? VideoArchSpec::ltx_video() : VideoArchSpec::wan21_t2v();
+        const int frames = std::clamp(static_cast<int>(body["frames"].as_int(use_ltx ? 9 : 5)), 1, 129);
+        const int steps  = std::clamp(static_cast<int>(body["steps"].as_int(8)), 1, 100);
+        const int fps    = std::clamp(static_cast<int>(body["fps"].as_int(use_ltx ? 24 : 8)), 1, 60);
+        const float default_cfg = use_ltx ? (distilled ? 1.0f : 3.0f) : 5.0f;
+        const float cfg_scale  = static_cast<float>(body["cfg_scale"].as_double(body["cfg"].as_double(default_cfg)));
+        const float flow_shift = static_cast<float>(body["shift"].as_double(0.0));
+        const float teacache   = static_cast<float>(body["teacache"].as_double(0.15));
+        const uint64_t seed    = static_cast<uint64_t>(std::max<int64_t>(0, body["seed"].as_int(42)));
+
+        int width = 64, height = 64;
+        if (body["size"].is_string()) {
+            const std::string sz = body["size"].as_string();
+            auto xpos = sz.find('x');
+            if (xpos == std::string::npos) xpos = sz.find('*');
+            if (xpos != std::string::npos) {
+                int w = std::atoi(sz.substr(0, xpos).c_str());
+                int h = std::atoi(sz.substr(xpos + 1).c_str());
+                if (w >= 16 && w <= 1280 && h >= 16 && h <= 1280) {
+                    width  = w;
+                    height = h;
+                }
+            }
+        }
+
+        VideoPipeline pipeline(vspec);
+        std::string err;
+        ModelConfig vcfg;
+        if (has_loaded_video_cfg &&
+            ((use_ltx && VideoArchSpec::is_ltx_arch_name(loaded_video_cfg.arch)) ||
+             (!use_ltx && !VideoArchSpec::is_ltx_arch_name(loaded_video_cfg.arch)))) {
+            vcfg = loaded_video_cfg;
+        } else {
+            vcfg.arch = vspec.oom_arch;
+            vcfg.set("n_embd", 64);
+            vcfg.set("n_layer", 2);
+            vcfg.set("n_head", 4);
+            vcfg.set("head_dim", 16);
+            vcfg.set("n_ff", 128);
+            vcfg.set("patch_in_dim", use_ltx ? 128 : 64);
+            vcfg.set("patch_out_dim", use_ltx ? 128 : 64);
+            vcfg.set("time_dim", 64);
+            vcfg.set("text_dim", 64);
+            vcfg.set("rope_base", 10000.0);
+        }
+        if (!pipeline.init_dit_synthetic(vcfg, seed, "", &err)) {
+            res.status = 500;
+            res.set_content(make_error_json("Video pipeline init failed: " + err, "server_error"), "application/json");
+            return;
+        }
+
+        VideoGenerationRequest vreq;
+        vreq.prompt             = prompt;
+        vreq.negative_prompt    = neg_prompt;
+        vreq.frames             = frames;
+        vreq.width              = width;
+        vreq.height             = height;
+        vreq.steps              = steps;
+        vreq.fps                = fps;
+        vreq.cfg_scale          = cfg_scale;
+        vreq.flow_shift         = flow_shift;
+        vreq.teacache_threshold = teacache;
+        vreq.distilled          = distilled;
+        if (req_sched == "euler" || req_sched == "Euler") {
+            vreq.scheduler = FlowSchedulerKind::Euler;
+        } else if (distilled || (use_ltx && steps == 8 && req_sched.empty())) {
+            vreq.scheduler = FlowSchedulerKind::LtxDistilled;
+            vreq.distilled = true;
+        } else {
+            vreq.scheduler = FlowSchedulerKind::UniPC;
+        }
+        vreq.seed               = seed;
+
+        VideoGenerationResult vres;
+        if (!pipeline.generate(vreq, vres, &err)) {
+            res.status = 500;
+            res.set_content(make_error_json("Video generation failed: " + err, "server_error"), "application/json");
+            return;
+        }
+
+        // Encode to requested format (default: avi for multi-frame zero-dep portability, png for frames==1)
+        media::VideoFormat vfmt = (frames == 1 && req_fmt.empty()) ? media::VideoFormat::Png : media::VideoFormat::Avi;
+        if (req_fmt == "gif")      vfmt = media::VideoFormat::Gif;
+        else if (req_fmt == "y4m") vfmt = media::VideoFormat::Y4m;
+        else if (req_fmt == "mp4") vfmt = media::VideoFormat::Mp4;
+        else if (req_fmt == "png") vfmt = media::VideoFormat::Png;
+        else if (req_fmt == "avi") vfmt = media::VideoFormat::Avi;
+
+        std::string payload_bytes;
+        if (vfmt == media::VideoFormat::Png) {
+            payload_bytes = media::encode_rgb_png(vres.frames_rgb[0], vres.width, vres.height);
+        } else if (vfmt == media::VideoFormat::Gif) {
+            payload_bytes = media::encode_animated_gif(vres.frames_rgb, vres.width, vres.height, vres.fps);
+        } else if (vfmt == media::VideoFormat::Y4m) {
+            payload_bytes = media::encode_y4m(vres.frames_rgb, vres.width, vres.height, vres.fps);
+        } else if (vfmt == media::VideoFormat::Mp4) {
+            const std::string tmp_mp4 = (std::filesystem::temp_directory_path() / (next_request_id("llmoo_vid") + ".mp4")).string();
+            std::string ff_err;
+            if (media::write_mp4_via_ffmpeg(tmp_mp4, vres.frames_rgb, vres.width, vres.height, vres.fps, &ff_err)) {
+                std::ifstream ifs(tmp_mp4, std::ios::binary);
+                payload_bytes.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                std::error_code ec;
+                std::filesystem::remove(tmp_mp4, ec);
+            } else {
+                vfmt          = media::VideoFormat::Avi;
+                payload_bytes = media::encode_mjpeg_avi(vres.frames_rgb, vres.width, vres.height, vres.fps);
+            }
+        } else {
+            payload_bytes = media::encode_mjpeg_avi(vres.frames_rgb, vres.width, vres.height, vres.fps);
+        }
+
+        const std::string fmt_name = std::string(media::video_format_ext(vfmt)).substr(1);
+        std::ostringstream os;
+        os << "{\"created\":" << unix_timestamp_now()
+           << ",\"data\":[{\"b64_json\":" << json_quote(media::base64_encode(payload_bytes))
+           << ",\"format\":" << json_quote(fmt_name)
+           << ",\"mime_type\":" << json_quote(media::video_format_mime_type(vfmt))
+           << ",\"width\":" << vres.width
+           << ",\"height\":" << vres.height
+           << ",\"frames\":" << vres.num_frames
+           << ",\"fps\":" << vres.fps
+           << ",\"revised_prompt\":" << json_quote(prompt)
+           << "}],\"metrics\":{"
+           << "\"arch\":" << json_quote(vres.stats.arch_name)
+           << ",\"distilled\":" << (vres.stats.used_distilled_sched ? "true" : "false")
+           << ",\"teacache_skipped_steps\":" << vres.stats.teacache_skipped_steps
+           << ",\"total_steps\":" << vres.stats.total_steps
+           << ",\"executed_steps\":" << vres.stats.executed_steps
+           << ",\"vid_steps_per_sec\":" << vres.stats.vid_steps_per_sec
+           << ",\"vid_fps\":" << vres.stats.vid_fps
+           << ",\"dit_denoise_ms\":" << vres.stats.dit_denoise_ms
+           << ",\"vae_decode_ms\":" << vres.stats.vae_decode_ms
+           << ",\"total_ms\":" << vres.stats.total_ms
+           << ",\"backend\":" << json_quote(vres.stats.backend_name)
+           << "}}";
         res.set_content(os.str(), "application/json");
     });
 
