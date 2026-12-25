@@ -195,6 +195,19 @@ constexpr bool gguf_fmt_is_32(int fmt) noexcept {
 }
 
 constexpr const char* kGgufMetalHeader = R"METAL(
+#ifndef LLMOO_ACT_BF16
+#define LLMOO_ACT_BF16 0
+#endif
+#if LLMOO_ACT_BF16
+typedef bfloat  act_t;
+typedef bfloat2 act2_t;
+typedef bfloat4 act4_t;
+#else
+typedef half    act_t;
+typedef half2   act2_t;
+typedef half4   act4_t;
+#endif
+
 constant int8_t kvalues_iq4nl[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,
        1,   13,  25,  38,  53,  69,  89, 113
@@ -274,7 +287,7 @@ inline float gguf_dot_q5_0_f16(const device uint32_t* w_row,
 
 // 8-lane-per-SB 128-bit coalesced Q4_K dot helper (4 superblocks/SG, uchar4 unpack + FP32 accumulation!)
 inline float gguf_dot_q4_k_8l(const device uint32_t* sb,
-                              const device half4*    x_sb,
+                              const device act4_t*   x_sb,
                               uint sub8) {
     uint4 hdr = *(const device uint4*)sb;
     half2 dm  = as_type<half2>(hdr.x);
@@ -316,8 +329,8 @@ inline float gguf_dot_q4_k_8l(const device uint32_t* sb,
 // Hoisted-X 8-lane-per-SB 128-bit coalesced Q4_K dot helper (reuses X & sums across 2 or 4 weight rows!)
 inline float gguf_dot_q4_k_8l_x(const device uint32_t* sb,
                                 uint sub8,
-                                half4 xl0, half4 xl1, half4 xl2, half4 xl3,
-                                half4 xh0, half4 xh1, half4 xh2, half4 xh3,
+                                act4_t xl0, act4_t xl1, act4_t xl2, act4_t xl3,
+                                act4_t xh0, act4_t xh1, act4_t xh2, act4_t xh3,
                                 float xls, float xhs) {
     uint4 hdr = *(const device uint4*)sb;
     half2 dm  = as_type<half2>(hdr.x);
@@ -879,9 +892,9 @@ kernel void llmoo_fd_embed_scale_norm(
     const device uint32_t*  buf0   [[buffer(1)]],
     const device uint32_t*  buf1   [[buffer(2)]],
     const device uint32_t*  buf2   [[buffer(3)]],
-    const device half*      w_norm [[buffer(4)]],
-    device half*            x_out  [[buffer(5)]],
-    device half*            h_out  [[buffer(6)]],
+    const device act_t*      w_norm [[buffer(4)]],
+    device act_t*            x_out  [[buffer(5)]],
+    device act_t*            h_out  [[buffer(6)]],
     constant FdEmbedParams& p      [[buffer(7)]],
     uint lid                       [[thread_position_in_threadgroup]],
     uint sg                        [[simdgroup_index_in_threadgroup]],
@@ -894,9 +907,9 @@ kernel void llmoo_fd_embed_scale_norm(
     float acc_sq = 0.0f;
 
     if (fmt == 99u) {
-        const device half* src = (const device half*)buf0 + size_t(row) * K;
+        const device act_t* src = (const device act_t*)buf0 + size_t(row) * K;
         for (uint c = lid; c < K; c += 256u) {
-            half xv = half(float(src[c]) * p.scale);
+            act_t xv = act_t(float(src[c]) * p.scale);
             x_out[c] = xv;
             float xf = float(xv);
             acc_sq += xf * xf;
@@ -1070,6 +1083,16 @@ kernel void llmoo_fd_embed_scale_norm(
                 v4 = dl*float(kvalues_iq4nl[(q4>> 4u)&0xFu]); v5 = dl*float(kvalues_iq4nl[(q4>>12u)&0xFu]);
                 v6 = dl*float(kvalues_iq4nl[(q4>>20u)&0xFu]); v7 = dl*float(kvalues_iq4nl[(q4>>28u)&0xFu]);
             }
+#if LLMOO_ACT_BF16
+            act4_t hlo = (p.scale == 1.0f)
+                ? act4_t(act_t(v0), act_t(v1), act_t(v2), act_t(v3))
+                : act4_t(act_t(v0 * p.scale), act_t(v1 * p.scale),
+                         act_t(v2 * p.scale), act_t(v3 * p.scale));
+            act4_t hhi = (p.scale == 1.0f)
+                ? act4_t(act_t(v4), act_t(v5), act_t(v6), act_t(v7))
+                : act4_t(act_t(v4 * p.scale), act_t(v5 * p.scale),
+                         act_t(v6 * p.scale), act_t(v7 * p.scale));
+#else
             half4 hlo = half4(half(half(v0)*half(p.scale)), half(half(v1)*half(p.scale)),
                               half(half(v2)*half(p.scale)), half(half(v3)*half(p.scale)));
             half4 hhi = half4(half(half(v4)*half(p.scale)), half(half(v5)*half(p.scale)),
@@ -1078,8 +1101,9 @@ kernel void llmoo_fd_embed_scale_norm(
                 hlo = half4(half(v0), half(v1), half(v2), half(v3));
                 hhi = half4(half(v4), half(v5), half(v6), half(v7));
             }
-            ((device half4*)x_out)[ol >> 2] = hlo;
-            ((device half4*)x_out)[oh >> 2] = hhi;
+#endif
+            ((device act4_t*)x_out)[ol >> 2] = hlo;
+            ((device act4_t*)x_out)[oh >> 2] = hhi;
             float4 flo = float4(hlo), fhi = float4(hhi);
             acc_sq += metal::dot(flo, flo) + metal::dot(fhi, fhi);
         }
@@ -1092,7 +1116,7 @@ kernel void llmoo_fd_embed_scale_norm(
         float tot = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
         float inv = metal::precise::rsqrt(tot / float(K) + p.eps);
         for (uint c = lid; c < K; c += 256u) {
-            h_out[c] = half(float(x_out[c]) * inv * float(w_norm[c]));
+            h_out[c] = act_t(float(x_out[c]) * inv * float(w_norm[c]));
         }
     }
 }
@@ -1101,14 +1125,14 @@ kernel void llmoo_fd_embed_scale_norm(
 // 2. High-Occupancy Split-K=2 & NR0=2 GEMV for 32-elem GGUF (compile-time kFmt/kAux!)
 // ============================================================================
 kernel void llmoo_fd_gemv_32_sk2(
-    const device half*     x       [[buffer(0)]],
+    const device act_t*     x       [[buffer(0)]],
     const device uint32_t* buf0    [[buffer(1)]],
     const device uint32_t* buf1    [[buffer(2)]],
     const device uint32_t* buf2    [[buffer(3)]],
-    const device half*     bias    [[buffer(4)]],
-    const device half*     x_res   [[buffer(5)]],
-    const device half*     w_post  [[buffer(6)]],
-    device half*           y       [[buffer(7)]],
+    const device act_t*     bias    [[buffer(4)]],
+    const device act_t*     x_res   [[buffer(5)]],
+    const device act_t*     w_post  [[buffer(6)]],
+    device act_t*           y       [[buffer(7)]],
     device float4*         part_sq [[buffer(8)]],
     constant FdGemvParams& p       [[buffer(9)]],
     uint tg_id                     [[threadgroup_position_in_grid]],
@@ -1132,7 +1156,7 @@ kernel void llmoo_fd_gemv_32_sk2(
     uint blk_in = lane >> 2;
     uint sub    = lane & 3u;
 
-    const device half4* xv4 = (const device half4*)x;
+    const device act4_t* xv4 = (const device act4_t*)x;
     float a0 = 0.0f, a1 = 0.0f;
 
     if (valid0) {
@@ -1224,8 +1248,8 @@ kernel void llmoo_fd_gemv_32_sk2(
         float4 sq_p = float4(0.0f);
         float2 tot  = tg_part[sg] + tg_part[sg + 1u];
         if (valid0) {
-            half bv0 = half(has_bias ? (tot.x + float(bias[r0])) : tot.x);
-            half ov0 = (sq_mode == 1u) ? half(float(x_res[r0]) + float(bv0)) : bv0;
+            act_t bv0 = act_t(has_bias ? (tot.x + float(bias[r0])) : tot.x);
+            act_t ov0 = (sq_mode == 1u) ? act_t(float(x_res[r0]) + float(bv0)) : bv0;
             y[r0] = ov0;
             if (sq_mode == 1u) {
                 float f0 = float(ov0);
@@ -1236,8 +1260,8 @@ kernel void llmoo_fd_gemv_32_sk2(
             }
         }
         if (valid1) {
-            half bv1 = half(has_bias ? (tot.y + float(bias[r1])) : tot.y);
-            half ov1 = (sq_mode == 1u) ? half(float(x_res[r1]) + float(bv1)) : bv1;
+            act_t bv1 = act_t(has_bias ? (tot.y + float(bias[r1])) : tot.y);
+            act_t ov1 = (sq_mode == 1u) ? act_t(float(x_res[r1]) + float(bv1)) : bv1;
             y[r1] = ov1;
             if (sq_mode == 1u) {
                 float f1 = float(ov1);
@@ -1260,14 +1284,14 @@ kernel void llmoo_fd_gemv_32_sk2(
 }
 
 kernel void llmoo_fd_gemv_32_nr2(
-    const device half*     x       [[buffer(0)]],
+    const device act_t*     x       [[buffer(0)]],
     const device uint32_t* buf0    [[buffer(1)]],
     const device uint32_t* buf1    [[buffer(2)]],
     const device uint32_t* buf2    [[buffer(3)]],
-    const device half*     bias    [[buffer(4)]],
-    const device half*     x_res   [[buffer(5)]],
-    const device half*     w_post  [[buffer(6)]],
-    device half*           y       [[buffer(7)]],
+    const device act_t*     bias    [[buffer(4)]],
+    const device act_t*     x_res   [[buffer(5)]],
+    const device act_t*     w_post  [[buffer(6)]],
+    device act_t*           y       [[buffer(7)]],
     device float4*         part_sq [[buffer(8)]],
     constant FdGemvParams& p       [[buffer(9)]],
     uint tg_id                     [[threadgroup_position_in_grid]],
@@ -1286,7 +1310,7 @@ kernel void llmoo_fd_gemv_32_nr2(
     uint aligned_blk = n_blk & ~7u;
     uint blk_in      = lane >> 2;
     uint sub         = lane & 3u;
-    const device half4* xv4 = (const device half4*)x;
+    const device act4_t* xv4 = (const device act4_t*)x;
     float a0 = 0.0f, a1 = 0.0f;
 
     if (valid0) {
@@ -1383,8 +1407,8 @@ kernel void llmoo_fd_gemv_32_nr2(
     if (lane == 0u) {
         float4 sq_sg = float4(0.0f);
         if (valid0) {
-            half bv0 = half(has_bias ? (t0 + float(bias[r0])) : t0);
-            half ov0 = (sq_mode == 1u) ? half(float(x_res[r0]) + float(bv0)) : bv0;
+            act_t bv0 = act_t(has_bias ? (t0 + float(bias[r0])) : t0);
+            act_t ov0 = (sq_mode == 1u) ? act_t(float(x_res[r0]) + float(bv0)) : bv0;
             y[r0] = ov0;
             if (sq_mode == 1u) {
                 float f0 = float(ov0);
@@ -1396,8 +1420,8 @@ kernel void llmoo_fd_gemv_32_nr2(
         }
         if (valid1) {
             uint r1_w = out_row + 1u;
-            half bv1 = half(has_bias ? (t1 + float(bias[r1_w])) : t1);
-            half ov1 = (sq_mode == 1u) ? half(float(x_res[r1_w]) + float(bv1)) : bv1;
+            act_t bv1 = act_t(has_bias ? (t1 + float(bias[r1_w])) : t1);
+            act_t ov1 = (sq_mode == 1u) ? act_t(float(x_res[r1_w]) + float(bv1)) : bv1;
             y[r1_w] = ov1;
             if (sq_mode == 1u) {
                 float f1 = float(ov1);
@@ -1421,14 +1445,14 @@ kernel void llmoo_fd_gemv_32_nr2(
 
 // High-occupancy 1-row/SG (2 rows/TG, 64 threads, 0 tg_part barrier, 128-bit Q8_0!) for skinny/small-K Decode GEMV
 kernel void llmoo_fd_gemv_32_nr1(
-    const device half*     x       [[buffer(0)]],
+    const device act_t*     x       [[buffer(0)]],
     const device uint32_t* buf0    [[buffer(1)]],
     const device uint32_t* buf1    [[buffer(2)]],
     const device uint32_t* buf2    [[buffer(3)]],
-    const device half*     bias    [[buffer(4)]],
-    const device half*     x_res   [[buffer(5)]],
-    const device half*     w_post  [[buffer(6)]],
-    device half*           y       [[buffer(7)]],
+    const device act_t*     bias    [[buffer(4)]],
+    const device act_t*     x_res   [[buffer(5)]],
+    const device act_t*     w_post  [[buffer(6)]],
+    device act_t*           y       [[buffer(7)]],
     device float4*         part_sq [[buffer(8)]],
     constant FdGemvParams& p       [[buffer(9)]],
     uint tg_id                     [[threadgroup_position_in_grid]],
@@ -1440,7 +1464,7 @@ kernel void llmoo_fd_gemv_32_nr1(
     uint r0      = tg_id * 2u + sg;
     bool valid0  = (r0 < p.N);
     uint n_blk   = p.K >> 5;
-    const device half4* xv4 = (const device half4*)x;
+    const device act4_t* xv4 = (const device act4_t*)x;
     float a0 = 0.0f;
     if (valid0) {
         if (kFmt == 0u) {
@@ -1474,8 +1498,8 @@ kernel void llmoo_fd_gemv_32_nr1(
     if (lane == 0u) {
         float4 sq_sg = float4(0.0f);
         if (valid0) {
-            half bv0 = half(has_bias ? (t0 + float(bias[r0])) : t0);
-            half ov0 = (sq_mode == 1u) ? half(float(x_res[r0]) + float(bv0)) : bv0;
+            act_t bv0 = act_t(has_bias ? (t0 + float(bias[r0])) : t0);
+            act_t ov0 = (sq_mode == 1u) ? act_t(float(x_res[r0]) + float(bv0)) : bv0;
             y[r0] = ov0;
             if (sq_mode == 1u) {
                 float f0 = float(ov0);
@@ -1501,12 +1525,12 @@ kernel void llmoo_fd_gemv_32_nr1(
 // 3. Large-N 4-Row/SG GEMV for 32-elem GGUF (2 SGs/TG = 8 rows/TG -> 576+ GB/s!)
 // ============================================================================
 kernel void llmoo_fd_gemv_32_nr4(
-    const device half*     x    [[buffer(0)]],
+    const device act_t*     x    [[buffer(0)]],
     const device uint32_t* buf0 [[buffer(1)]],
     const device uint32_t* buf1 [[buffer(2)]],
     const device uint32_t* buf2 [[buffer(3)]],
-    const device half*     bias [[buffer(4)]],
-    device half*           y    [[buffer(5)]],
+    const device act_t*     bias [[buffer(4)]],
+    device act_t*           y    [[buffer(5)]],
     constant FdGemvParams& p    [[buffer(6)]],
     uint tg_id                  [[threadgroup_position_in_grid]],
     uint sg                     [[simdgroup_index_in_threadgroup]],
@@ -1523,7 +1547,7 @@ kernel void llmoo_fd_gemv_32_nr4(
     uint aligned_blk = n_blk & ~7u;
     uint blk_in      = lane >> 2;
     uint sub         = lane & 3u;
-    const device half4* xv4 = (const device half4*)x;
+    const device act4_t* xv4 = (const device act4_t*)x;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
     if (kFmt == 0u) {
@@ -1642,10 +1666,10 @@ kernel void llmoo_fd_gemv_32_nr4(
 
     float t0 = simd_sum(a0), t1 = simd_sum(a1), t2 = simd_sum(a2), t3 = simd_sum(a3);
     if (lane == 0u) {
-        y[r0] = half((kAux != 0u) ? (t0 + float(bias[r0])) : t0);
-        if (out_row + 1u < p.N) y[out_row + 1u] = half((kAux != 0u) ? (t1 + float(bias[out_row + 1u])) : t1);
-        if (out_row + 2u < p.N) y[out_row + 2u] = half((kAux != 0u) ? (t2 + float(bias[out_row + 2u])) : t2);
-        if (out_row + 3u < p.N) y[out_row + 3u] = half((kAux != 0u) ? (t3 + float(bias[out_row + 3u])) : t3);
+        y[r0] = act_t((kAux != 0u) ? (t0 + float(bias[r0])) : t0);
+        if (out_row + 1u < p.N) y[out_row + 1u] = act_t((kAux != 0u) ? (t1 + float(bias[out_row + 1u])) : t1);
+        if (out_row + 2u < p.N) y[out_row + 2u] = act_t((kAux != 0u) ? (t2 + float(bias[out_row + 2u])) : t2);
+        if (out_row + 3u < p.N) y[out_row + 3u] = act_t((kAux != 0u) ? (t3 + float(bias[out_row + 3u])) : t3);
     }
 }
 
@@ -1653,13 +1677,13 @@ kernel void llmoo_fd_gemv_32_nr4(
 // 4. High-Occupancy Split-K=2 & NR0=2 GEMV for 256-elem GGUF (compile-time kFmt!)
 // ============================================================================
 kernel void llmoo_fd_gemv_256_sk2(
-    const device half*     x       [[buffer(0)]],
+    const device act_t*     x       [[buffer(0)]],
     const device uint32_t* buf0    [[buffer(1)]],
     const device uint32_t* buf1    [[buffer(2)]],
-    const device half*     bias    [[buffer(3)]],
-    const device half*     x_res   [[buffer(4)]],
-    const device half*     w_post  [[buffer(5)]],
-    device half*           y       [[buffer(6)]],
+    const device act_t*     bias    [[buffer(3)]],
+    const device act_t*     x_res   [[buffer(4)]],
+    const device act_t*     w_post  [[buffer(5)]],
+    device act_t*           y       [[buffer(6)]],
     device float4*         part_sq [[buffer(7)]],
     constant FdGemvParams& p       [[buffer(8)]],
     uint tg_id                     [[threadgroup_position_in_grid]],
@@ -1690,7 +1714,7 @@ kernel void llmoo_fd_gemv_256_sk2(
         x_lo_v4 = ib * 8u + sub; x_hi_v4 = x_lo_v4 + 4u;
     }
 
-    const device half4* xv4 = (const device half4*)x;
+    const device act4_t* xv4 = (const device act4_t*)x;
     float a0 = 0.0f, a1 = 0.0f;
     if (valid0) {
         uint mid   = n_sb >> 1;
@@ -1707,9 +1731,9 @@ kernel void llmoo_fd_gemv_256_sk2(
             for (uint s0 = b_beg; s0 < b_end; s0 += 4u) {
                 uint sbi = s0 + sb_in;
                 if (sbi < b_end) {
-                    const device half4* xs = xv4 + sbi * 64u;
-                    half4 xl0 = xs[x_lo], xl1 = xs[x_lo + 1u], xl2 = xs[x_lo + 2u], xl3 = xs[x_lo + 3u];
-                    half4 xh0 = xs[x_hi], xh1 = xs[x_hi + 1u], xh2 = xs[x_hi + 2u], xh3 = xs[x_hi + 3u];
+                    const device act4_t* xs = xv4 + sbi * 64u;
+                    act4_t xl0 = xs[x_lo], xl1 = xs[x_lo + 1u], xl2 = xs[x_lo + 2u], xl3 = xs[x_lo + 3u];
+                    act4_t xh0 = xs[x_hi], xh1 = xs[x_hi + 1u], xh2 = xs[x_hi + 2u], xh3 = xs[x_hi + 3u];
                     float4 xls4 = (float4(xl0) + float4(xl1)) + (float4(xl2) + float4(xl3));
                     float4 xhs4 = (float4(xh0) + float4(xh1)) + (float4(xh2) + float4(xh3));
                     float xls = (xls4.x + xls4.y) + (xls4.z + xls4.w);
@@ -1725,7 +1749,7 @@ kernel void llmoo_fd_gemv_256_sk2(
             for (uint s0 = b_beg; s0 < b_end; s0 += 2u) {
                 uint sbi = s0 + sb_in;
                 if (sbi < b_end) {
-                    const device half4* xs = xv4 + sbi * 64u;
+                    const device act4_t* xs = xv4 + sbi * 64u;
                     float4 xl0 = float4(xs[xlo]), xl1 = float4(xs[xlo + 1u]);
                     float4 xh0 = float4(xs[xhi]), xh1 = float4(xs[xhi + 1u]);
                     float xls  = (xl0.x + xl0.y + xl0.z + xl0.w) + (xl1.x + xl1.y + xl1.z + xl1.w);
@@ -1761,8 +1785,8 @@ kernel void llmoo_fd_gemv_256_sk2(
         float4 sq_p = float4(0.0f);
         float2 tot  = tg_part[sg] + tg_part[sg + 1u];
         if (valid0) {
-            half bv0 = half(has_bias ? (tot.x + float(bias[r0])) : tot.x);
-            half ov0 = (sq_mode == 1u) ? half(float(x_res[r0]) + float(bv0)) : bv0;
+            act_t bv0 = act_t(has_bias ? (tot.x + float(bias[r0])) : tot.x);
+            act_t ov0 = (sq_mode == 1u) ? act_t(float(x_res[r0]) + float(bv0)) : bv0;
             y[r0] = ov0;
             if (sq_mode == 1u) {
                 float f0 = float(ov0);
@@ -1773,8 +1797,8 @@ kernel void llmoo_fd_gemv_256_sk2(
             }
         }
         if (valid1) {
-            half bv1 = half(has_bias ? (tot.y + float(bias[r1])) : tot.y);
-            half ov1 = (sq_mode == 1u) ? half(float(x_res[r1]) + float(bv1)) : bv1;
+            act_t bv1 = act_t(has_bias ? (tot.y + float(bias[r1])) : tot.y);
+            act_t ov1 = (sq_mode == 1u) ? act_t(float(x_res[r1]) + float(bv1)) : bv1;
             y[r1] = ov1;
             if (sq_mode == 1u) {
                 float f1 = float(ov1);
@@ -1797,13 +1821,13 @@ kernel void llmoo_fd_gemv_256_sk2(
 }
 
 kernel void llmoo_fd_gemv_256_nr2(
-    const device half*     x       [[buffer(0)]],
+    const device act_t*     x       [[buffer(0)]],
     const device uint32_t* buf0    [[buffer(1)]],
     const device uint32_t* buf1    [[buffer(2)]],
-    const device half*     bias    [[buffer(3)]],
-    const device half*     x_res   [[buffer(4)]],
-    const device half*     w_post  [[buffer(5)]],
-    device half*           y       [[buffer(6)]],
+    const device act_t*     bias    [[buffer(3)]],
+    const device act_t*     x_res   [[buffer(4)]],
+    const device act_t*     w_post  [[buffer(5)]],
+    device act_t*           y       [[buffer(6)]],
     device float4*         part_sq [[buffer(7)]],
     constant FdGemvParams& p       [[buffer(8)]],
     uint tg_id                     [[threadgroup_position_in_grid]],
@@ -1832,7 +1856,7 @@ kernel void llmoo_fd_gemv_256_nr2(
         x_lo_v4 = ib * 8u + sub; x_hi_v4 = x_lo_v4 + 4u;
     }
 
-    const device half4* xv4 = (const device half4*)x;
+    const device act4_t* xv4 = (const device act4_t*)x;
     float a0 = 0.0f, a1 = 0.0f;
     if (valid0) {
         const device uint32_t* w0 = buf0 + size_t(r0) * n_sb * sb_u32;
@@ -1846,9 +1870,9 @@ kernel void llmoo_fd_gemv_256_nr2(
             for (uint s0 = 0u; s0 < n_sb; s0 += 4u) {
                 uint sbi = s0 + sb_in;
                 if (sbi < n_sb) {
-                    const device half4* xs = xv4 + sbi * 64u;
-                    half4 xl0 = xs[x_lo], xl1 = xs[x_lo + 1u], xl2 = xs[x_lo + 2u], xl3 = xs[x_lo + 3u];
-                    half4 xh0 = xs[x_hi], xh1 = xs[x_hi + 1u], xh2 = xs[x_hi + 2u], xh3 = xs[x_hi + 3u];
+                    const device act4_t* xs = xv4 + sbi * 64u;
+                    act4_t xl0 = xs[x_lo], xl1 = xs[x_lo + 1u], xl2 = xs[x_lo + 2u], xl3 = xs[x_lo + 3u];
+                    act4_t xh0 = xs[x_hi], xh1 = xs[x_hi + 1u], xh2 = xs[x_hi + 2u], xh3 = xs[x_hi + 3u];
                     float4 xls4 = (float4(xl0) + float4(xl1)) + (float4(xl2) + float4(xl3));
                     float4 xhs4 = (float4(xh0) + float4(xh1)) + (float4(xh2) + float4(xh3));
                     float xls = (xls4.x + xls4.y) + (xls4.z + xls4.w);
@@ -1864,7 +1888,7 @@ kernel void llmoo_fd_gemv_256_nr2(
             for (uint s0 = 0u; s0 < n_sb; s0 += 2u) {
                 uint sbi = s0 + sb_in;
                 if (sbi < n_sb) {
-                    const device half4* xs = xv4 + sbi * 64u;
+                    const device act4_t* xs = xv4 + sbi * 64u;
                     float4 xl0 = float4(xs[xlo]), xl1 = float4(xs[xlo + 1u]);
                     float4 xh0 = float4(xs[xhi]), xh1 = float4(xs[xhi + 1u]);
                     float xls  = (xl0.x + xl0.y + xl0.z + xl0.w) + (xl1.x + xl1.y + xl1.z + xl1.w);
@@ -1894,8 +1918,8 @@ kernel void llmoo_fd_gemv_256_nr2(
     if (lane == 0u) {
         float4 sq_sg = float4(0.0f);
         if (valid0) {
-            half bv0 = half(has_bias ? (t0 + float(bias[r0])) : t0);
-            half ov0 = (sq_mode == 1u) ? half(float(x_res[r0]) + float(bv0)) : bv0;
+            act_t bv0 = act_t(has_bias ? (t0 + float(bias[r0])) : t0);
+            act_t ov0 = (sq_mode == 1u) ? act_t(float(x_res[r0]) + float(bv0)) : bv0;
             y[r0] = ov0;
             if (sq_mode == 1u) {
                 float f0 = float(ov0);
@@ -1907,8 +1931,8 @@ kernel void llmoo_fd_gemv_256_nr2(
         }
         if (valid1) {
             uint r1_w = out_row + 1u;
-            half bv1 = half(has_bias ? (t1 + float(bias[r1_w])) : t1);
-            half ov1 = (sq_mode == 1u) ? half(float(x_res[r1_w]) + float(bv1)) : bv1;
+            act_t bv1 = act_t(has_bias ? (t1 + float(bias[r1_w])) : t1);
+            act_t ov1 = (sq_mode == 1u) ? act_t(float(x_res[r1_w]) + float(bv1)) : bv1;
             y[r1_w] = ov1;
             if (sq_mode == 1u) {
                 float f1 = float(ov1);
@@ -1932,13 +1956,13 @@ kernel void llmoo_fd_gemv_256_nr2(
 
 // High-occupancy 1-row/SG (4 rows/TG, 128 threads, 0 tg_part barrier, 8-lane 128-bit Q4_K -> 451+ GB/s, 2x smaller n_sq!)
 kernel void llmoo_fd_gemv_256_nr1(
-    const device half*     x       [[buffer(0)]],
+    const device act_t*     x       [[buffer(0)]],
     const device uint32_t* buf0    [[buffer(1)]],
     const device uint32_t* buf1    [[buffer(2)]],
-    const device half*     bias    [[buffer(3)]],
-    const device half*     x_res   [[buffer(4)]],
-    const device half*     w_post  [[buffer(5)]],
-    device half*           y       [[buffer(6)]],
+    const device act_t*     bias    [[buffer(3)]],
+    const device act_t*     x_res   [[buffer(4)]],
+    const device act_t*     w_post  [[buffer(5)]],
+    device act_t*           y       [[buffer(6)]],
     device float4*         part_sq [[buffer(7)]],
     constant FdGemvParams& p       [[buffer(8)]],
     uint tg_id                     [[threadgroup_position_in_grid]],
@@ -1950,7 +1974,7 @@ kernel void llmoo_fd_gemv_256_nr1(
     uint r0     = tg_id * 4u + sg;
     bool valid0 = (r0 < p.N);
     uint n_sb   = p.K >> 8;
-    const device half4* xv4 = (const device half4*)x;
+    const device act4_t* xv4 = (const device act4_t*)x;
     float a0 = 0.0f;
     if (valid0) {
         if (kFmt == 5u) {
@@ -1969,7 +1993,7 @@ kernel void llmoo_fd_gemv_256_nr1(
             for (uint s0 = 0u; s0 < n_sb; s0 += 2u) {
                 uint sbi = s0 + sb_in;
                 if (sbi < n_sb) {
-                    const device half4* xs = xv4 + sbi * 64u;
+                    const device act4_t* xs = xv4 + sbi * 64u;
                     float4 xl0 = float4(xs[xlo]), xl1 = float4(xs[xlo + 1u]);
                     float4 xh0 = float4(xs[xhi]), xh1 = float4(xs[xhi + 1u]);
                     float xls  = (xl0.x + xl0.y + xl0.z + xl0.w) + (xl1.x + xl1.y + xl1.z + xl1.w);
@@ -1984,8 +2008,8 @@ kernel void llmoo_fd_gemv_256_nr1(
     if (lane == 0u) {
         float4 sq_sg = float4(0.0f);
         if (valid0) {
-            half bv0 = half(has_bias ? (t0 + float(bias[r0])) : t0);
-            half ov0 = (sq_mode == 1u) ? half(float(x_res[r0]) + float(bv0)) : bv0;
+            act_t bv0 = act_t(has_bias ? (t0 + float(bias[r0])) : t0);
+            act_t ov0 = (sq_mode == 1u) ? act_t(float(x_res[r0]) + float(bv0)) : bv0;
             y[r0] = ov0;
             if (sq_mode == 1u) {
                 float f0 = float(ov0);
@@ -2011,11 +2035,11 @@ kernel void llmoo_fd_gemv_256_nr1(
 // 5. Large-N 4-Row/SG GEMV for 256-elem GGUF (2 SGs/TG = 8 rows/TG)
 // ============================================================================
 kernel void llmoo_fd_gemv_256_nr4(
-    const device half*     x    [[buffer(0)]],
+    const device act_t*     x    [[buffer(0)]],
     const device uint32_t* buf0 [[buffer(1)]],
     const device uint32_t* buf1 [[buffer(2)]],
-    const device half*     bias [[buffer(3)]],
-    device half*           y    [[buffer(4)]],
+    const device act_t*     bias [[buffer(3)]],
+    device act_t*           y    [[buffer(4)]],
     constant FdGemvParams& p    [[buffer(5)]],
     uint tg_id                  [[threadgroup_position_in_grid]],
     uint sg                     [[simdgroup_index_in_threadgroup]],
@@ -2042,7 +2066,7 @@ kernel void llmoo_fd_gemv_256_nr4(
         x_lo_v4 = ib * 8u + sub; x_hi_v4 = x_lo_v4 + 4u;
     }
 
-    const device half4*    xv4 = (const device half4*)x;
+    const device act4_t*    xv4 = (const device act4_t*)x;
     const device uint32_t* w0  = buf0 + size_t(r0) * n_sb * sb_u32;
     const device uint32_t* w1  = buf0 + size_t(r1) * n_sb * sb_u32;
     const device uint32_t* w2  = buf0 + size_t(r2) * n_sb * sb_u32;
@@ -2060,9 +2084,9 @@ kernel void llmoo_fd_gemv_256_nr4(
         for (uint s0 = 0u; s0 < n_sb; s0 += 4u) {
             uint sbi = s0 + sb_in;
             if (sbi < n_sb) {
-                const device half4* xs = xv4 + sbi * 64u;
-                half4 xl0 = xs[x_lo], xl1 = xs[x_lo + 1u], xl2 = xs[x_lo + 2u], xl3 = xs[x_lo + 3u];
-                half4 xh0 = xs[x_hi], xh1 = xs[x_hi + 1u], xh2 = xs[x_hi + 2u], xh3 = xs[x_hi + 3u];
+                const device act4_t* xs = xv4 + sbi * 64u;
+                act4_t xl0 = xs[x_lo], xl1 = xs[x_lo + 1u], xl2 = xs[x_lo + 2u], xl3 = xs[x_lo + 3u];
+                act4_t xh0 = xs[x_hi], xh1 = xs[x_hi + 1u], xh2 = xs[x_hi + 2u], xh3 = xs[x_hi + 3u];
                 float4 xls4 = (float4(xl0) + float4(xl1)) + (float4(xl2) + float4(xl3));
                 float4 xhs4 = (float4(xh0) + float4(xh1)) + (float4(xh2) + float4(xh3));
                 float xls = (xls4.x + xls4.y) + (xls4.z + xls4.w);
@@ -2080,7 +2104,7 @@ kernel void llmoo_fd_gemv_256_nr4(
         for (uint s0 = 0u; s0 < n_sb; s0 += 2u) {
             uint sbi = s0 + sb_in;
             if (sbi < n_sb) {
-                const device half4* xs = xv4 + sbi * 64u;
+                const device act4_t* xs = xv4 + sbi * 64u;
                 float4 xl0 = float4(xs[xlo]), xl1 = float4(xs[xlo + 1u]);
                 float4 xh0 = float4(xs[xhi]), xh1 = float4(xs[xhi + 1u]);
                 float xls  = (xl0.x + xl0.y + xl0.z + xl0.w) + (xl1.x + xl1.y + xl1.z + xl1.w);
@@ -2112,10 +2136,10 @@ kernel void llmoo_fd_gemv_256_nr4(
     }
     float t0 = simd_sum(a0), t1 = simd_sum(a1), t2 = simd_sum(a2), t3 = simd_sum(a3);
     if (lane == 0u) {
-        y[r0] = half((kAux != 0u) ? (t0 + float(bias[r0])) : t0);
-        if (out_row + 1u < p.N) y[out_row + 1u] = half((kAux != 0u) ? (t1 + float(bias[out_row + 1u])) : t1);
-        if (out_row + 2u < p.N) y[out_row + 2u] = half((kAux != 0u) ? (t2 + float(bias[out_row + 2u])) : t2);
-        if (out_row + 3u < p.N) y[out_row + 3u] = half((kAux != 0u) ? (t3 + float(bias[out_row + 3u])) : t3);
+        y[r0] = act_t((kAux != 0u) ? (t0 + float(bias[r0])) : t0);
+        if (out_row + 1u < p.N) y[out_row + 1u] = act_t((kAux != 0u) ? (t1 + float(bias[out_row + 1u])) : t1);
+        if (out_row + 2u < p.N) y[out_row + 2u] = act_t((kAux != 0u) ? (t2 + float(bias[out_row + 2u])) : t2);
+        if (out_row + 3u < p.N) y[out_row + 3u] = act_t((kAux != 0u) ? (t3 + float(bias[out_row + 3u])) : t3);
     }
 }
 
@@ -2123,10 +2147,10 @@ kernel void llmoo_fd_gemv_256_nr4(
 // 6. Zero-TG-Blocker On-The-Fly Norm Prologue Helper (16B TG mem, 0 bank conflicts!)
 // ============================================================================
 inline float4 fd_load_h4(uint prologue_mode, uint idx,
-                         const device half4* xv4,
-                         const device half4* xr_in4,
-                         const device half4* wpo4,
-                         const device half4* wpr4,
+                         const device act4_t* xv4,
+                         const device act4_t* xr_in4,
+                         const device act4_t* wpo4,
+                         const device act4_t* wpr4,
                          float inv_post, float inv_pre) {
     if (prologue_mode == 0u) {
         return float4(xv4[idx]);
@@ -2143,19 +2167,19 @@ inline float4 fd_load_h4(uint prologue_mode, uint idx,
 //    kAux bit 0 = act_mode (0=SwiGLU, 1=GeGLU), bits 1..2 = prologue_mode (0=none, 1=ResRmsNorm, 2=PostNormResPreNorm)
 // ============================================================================
 kernel void llmoo_fd_gateup_32(
-    const device half*     x         [[buffer(0)]],
+    const device act_t*     x         [[buffer(0)]],
     const device uint32_t* g0        [[buffer(1)]],
     const device uint32_t* g1        [[buffer(2)]],
     const device uint32_t* g2        [[buffer(3)]],
     const device uint32_t* u0        [[buffer(4)]],
     const device uint32_t* u1        [[buffer(5)]],
     const device uint32_t* u2        [[buffer(6)]],
-    const device half*     x_res_in  [[buffer(7)]],
-    const device half*     w_post    [[buffer(8)]],
-    const device half*     w_pre     [[buffer(9)]],
+    const device act_t*     x_res_in  [[buffer(7)]],
+    const device act_t*     w_post    [[buffer(8)]],
+    const device act_t*     w_pre     [[buffer(9)]],
     const device float4*   part_sq   [[buffer(10)]],
-    device half*           x_res_out [[buffer(11)]],
-    device half*           y         [[buffer(12)]],
+    device act_t*           x_res_out [[buffer(11)]],
+    device act_t*           y         [[buffer(12)]],
     constant FdGemvParams& p         [[buffer(13)]],
     uint tg_id                       [[threadgroup_position_in_grid]],
     uint sg                          [[simdgroup_index_in_threadgroup]],
@@ -2168,10 +2192,10 @@ kernel void llmoo_fd_gateup_32(
     float inv_post = 1.0f;
     float inv_pre  = 1.0f;
 
-    const device half4* xv4    = (const device half4*)x;
-    const device half4* xr_in4 = (const device half4*)x_res_in;
-    const device half4* wpo4   = (const device half4*)w_post;
-    const device half4* wpr4   = (const device half4*)w_pre;
+    const device act4_t* xv4    = (const device act4_t*)x;
+    const device act4_t* xr_in4 = (const device act4_t*)x_res_in;
+    const device act4_t* wpo4   = (const device act4_t*)w_post;
+    const device act4_t* wpr4   = (const device act4_t*)w_pre;
 
     if (prologue_mode == 1u) {
         uint lid = sg * 32u + lane;
@@ -2196,10 +2220,10 @@ kernel void llmoo_fd_gateup_32(
         inv_pre  = metal::precise::rsqrt(tot_pre / float(p.K) + p.eps);
         if (tg_id == 0u) {
             uint k4 = p.K >> 2;
-            device half4* xr_o4 = (device half4*)x_res_out;
+            device act4_t* xr_o4 = (device act4_t*)x_res_out;
             for (uint c4 = lid; c4 < k4; c4 += 128u) {
-                half4 post4 = half4(float4(xv4[c4]) * inv_post * float4(wpo4[c4]));
-                xr_o4[c4] = half4(float4(xr_in4[c4]) + float4(post4));
+                act4_t post4 = act4_t(float4(xv4[c4]) * inv_post * float4(wpo4[c4]));
+                xr_o4[c4] = act4_t(float4(xr_in4[c4]) + float4(post4));
             }
         }
     }
@@ -2256,6 +2280,15 @@ kernel void llmoo_fd_gateup_32(
             for (uint b0 = 0u; b0 < aligned_blk; b0 += 8u) {
                 uint blk = b0 + blk_in;
                 uint il  = blk * 8u + sub;
+#if LLMOO_ACT_BF16
+                float4 xl = fd_load_h4(prologue_mode, il,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float4 xh = fd_load_h4(prologue_mode, il + 4u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                ag0 += gguf_dot_q5_0(gw0, xl, xh, xs, blk, sub);
+                au0 += gguf_dot_q5_0(uw0, xl, xh, xs, blk, sub);
+                ag1 += gguf_dot_q5_0(gw1, xl, xh, xs, blk, sub);
+                au1 += gguf_dot_q5_0(uw1, xl, xh, xs, blk, sub);
+#else
                 half4 xl = half4(fd_load_h4(prologue_mode, il,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre));
                 half4 xh = half4(fd_load_h4(prologue_mode, il + 4u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre));
                 half  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
@@ -2263,10 +2296,20 @@ kernel void llmoo_fd_gateup_32(
                 au0 += gguf_dot_q5_0_f16(uw0, xl, xh, xs, blk, sub);
                 ag1 += gguf_dot_q5_0_f16(gw1, xl, xh, xs, blk, sub);
                 au1 += gguf_dot_q5_0_f16(uw1, xl, xh, xs, blk, sub);
+#endif
             }
             if (aligned_blk + blk_in < n_blk) {
                 uint blk = aligned_blk + blk_in;
                 uint il  = blk * 8u + sub;
+#if LLMOO_ACT_BF16
+                float4 xl = fd_load_h4(prologue_mode, il,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float4 xh = fd_load_h4(prologue_mode, il + 4u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+                float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+                ag0 += gguf_dot_q5_0(gw0, xl, xh, xs, blk, sub);
+                au0 += gguf_dot_q5_0(uw0, xl, xh, xs, blk, sub);
+                ag1 += gguf_dot_q5_0(gw1, xl, xh, xs, blk, sub);
+                au1 += gguf_dot_q5_0(uw1, xl, xh, xs, blk, sub);
+#else
                 half4 xl = half4(fd_load_h4(prologue_mode, il,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre));
                 half4 xh = half4(fd_load_h4(prologue_mode, il + 4u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre));
                 half  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
@@ -2274,6 +2317,7 @@ kernel void llmoo_fd_gateup_32(
                 au0 += gguf_dot_q5_0_f16(uw0, xl, xh, xs, blk, sub);
                 ag1 += gguf_dot_q5_0_f16(gw1, xl, xh, xs, blk, sub);
                 au1 += gguf_dot_q5_0_f16(uw1, xl, xh, xs, blk, sub);
+#endif
             }
         } else if (kFmt == 2u) {
             size_t s8 = size_t(p.K >> 3);
@@ -2325,8 +2369,8 @@ kernel void llmoo_fd_gateup_32(
         float gv0 = simd_sum(ag0), uv0 = simd_sum(au0);
         float gv1 = simd_sum(ag1), uv1 = simd_sum(au1);
         if (lane == 0u) {
-            y[r0] = half((act_mode == 1u) ? gguf_geglu(gv0, uv0) : gguf_swiglu(gv0, uv0));
-            if (out_row + 1u < p.N) y[out_row + 1u] = half((act_mode == 1u) ? gguf_geglu(gv1, uv1) : gguf_swiglu(gv1, uv1));
+            y[r0] = act_t((act_mode == 1u) ? gguf_geglu(gv0, uv0) : gguf_swiglu(gv0, uv0));
+            if (out_row + 1u < p.N) y[out_row + 1u] = act_t((act_mode == 1u) ? gguf_geglu(gv1, uv1) : gguf_swiglu(gv1, uv1));
         }
     }
 }
@@ -2335,17 +2379,17 @@ kernel void llmoo_fd_gateup_32(
 // 7. Fused Gate + Up + (SwiGLU | GeGLU) + On-The-Fly Norm Prologue for 256-elem GGUF (N_SG=2, 16B TG mem!)
 // ============================================================================
 kernel void llmoo_fd_gateup_256(
-    const device half*     x         [[buffer(0)]],
+    const device act_t*     x         [[buffer(0)]],
     const device uint32_t* g0        [[buffer(1)]],
     const device uint32_t* g1        [[buffer(2)]],
     const device uint32_t* u0        [[buffer(3)]],
     const device uint32_t* u1        [[buffer(4)]],
-    const device half*     x_res_in  [[buffer(5)]],
-    const device half*     w_post    [[buffer(6)]],
-    const device half*     w_pre     [[buffer(7)]],
+    const device act_t*     x_res_in  [[buffer(5)]],
+    const device act_t*     w_post    [[buffer(6)]],
+    const device act_t*     w_pre     [[buffer(7)]],
     const device float4*   part_sq   [[buffer(8)]],
-    device half*           x_res_out [[buffer(9)]],
-    device half*           y         [[buffer(10)]],
+    device act_t*           x_res_out [[buffer(9)]],
+    device act_t*           y         [[buffer(10)]],
     constant FdGemvParams& p         [[buffer(11)]],
     uint tg_id                       [[threadgroup_position_in_grid]],
     uint sg                          [[simdgroup_index_in_threadgroup]],
@@ -2358,10 +2402,10 @@ kernel void llmoo_fd_gateup_256(
     float inv_post = 1.0f;
     float inv_pre  = 1.0f;
 
-    const device half4* xv4    = (const device half4*)x;
-    const device half4* xr_in4 = (const device half4*)x_res_in;
-    const device half4* wpo4   = (const device half4*)w_post;
-    const device half4* wpr4   = (const device half4*)w_pre;
+    const device act4_t* xv4    = (const device act4_t*)x;
+    const device act4_t* xr_in4 = (const device act4_t*)x_res_in;
+    const device act4_t* wpo4   = (const device act4_t*)w_post;
+    const device act4_t* wpr4   = (const device act4_t*)w_pre;
 
     if (prologue_mode == 1u) {
         uint lid = sg * 32u + lane;
@@ -2386,10 +2430,10 @@ kernel void llmoo_fd_gateup_256(
         inv_pre  = metal::precise::rsqrt(tot_pre / float(p.K) + p.eps);
         if (tg_id == 0u) {
             uint k4 = p.K >> 2;
-            device half4* xr_o4 = (device half4*)x_res_out;
+            device act4_t* xr_o4 = (device act4_t*)x_res_out;
             for (uint c4 = lid; c4 < k4; c4 += 128u) {
-                half4 post4 = half4(float4(xv4[c4]) * inv_post * float4(wpo4[c4]));
-                xr_o4[c4] = half4(float4(xr_in4[c4]) + float4(post4));
+                act4_t post4 = act4_t(float4(xv4[c4]) * inv_post * float4(wpo4[c4]));
+                xr_o4[c4] = act4_t(float4(xr_in4[c4]) + float4(post4));
             }
         }
     }
@@ -2432,14 +2476,14 @@ kernel void llmoo_fd_gateup_256(
                     uint bl = sbi * 64u + x_lo;
                     uint bh = sbi * 64u + x_hi;
                     float4 t;
-                    t = fd_load_h4(prologue_mode, bl + 0u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); float4 xls4 = t; half4 xl0 = half4(t);
-                    t = fd_load_h4(prologue_mode, bl + 1u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); xls4 += t;       half4 xl1 = half4(t);
-                    t = fd_load_h4(prologue_mode, bl + 2u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); xls4 += t;       half4 xl2 = half4(t);
-                    t = fd_load_h4(prologue_mode, bl + 3u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); xls4 += t;       half4 xl3 = half4(t);
-                    t = fd_load_h4(prologue_mode, bh + 0u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); float4 xhs4 = t; half4 xh0 = half4(t);
-                    t = fd_load_h4(prologue_mode, bh + 1u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); xhs4 += t;       half4 xh1 = half4(t);
-                    t = fd_load_h4(prologue_mode, bh + 2u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); xhs4 += t;       half4 xh2 = half4(t);
-                    t = fd_load_h4(prologue_mode, bh + 3u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); xhs4 += t;       half4 xh3 = half4(t);
+                    t = fd_load_h4(prologue_mode, bl + 0u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); float4 xls4 = t; act4_t xl0 = act4_t(t);
+                    t = fd_load_h4(prologue_mode, bl + 1u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); xls4 += t;       act4_t xl1 = act4_t(t);
+                    t = fd_load_h4(prologue_mode, bl + 2u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); xls4 += t;       act4_t xl2 = act4_t(t);
+                    t = fd_load_h4(prologue_mode, bl + 3u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); xls4 += t;       act4_t xl3 = act4_t(t);
+                    t = fd_load_h4(prologue_mode, bh + 0u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); float4 xhs4 = t; act4_t xh0 = act4_t(t);
+                    t = fd_load_h4(prologue_mode, bh + 1u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); xhs4 += t;       act4_t xh1 = act4_t(t);
+                    t = fd_load_h4(prologue_mode, bh + 2u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); xhs4 += t;       act4_t xh2 = act4_t(t);
+                    t = fd_load_h4(prologue_mode, bh + 3u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre); xhs4 += t;       act4_t xh3 = act4_t(t);
                     float xls = (xls4.x + xls4.y) + (xls4.z + xls4.w);
                     float xhs = (xhs4.x + xhs4.y) + (xhs4.z + xhs4.w);
                     ag0 += gguf_dot_q4_k_8l_x(gw0 + sbi * 36u, sub8, xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, xls, xhs);
@@ -2493,9 +2537,9 @@ kernel void llmoo_fd_gateup_256(
         float gv0 = simd_sum(ag0), uv0 = simd_sum(au0);
         float gv1 = simd_sum(ag1), uv1 = simd_sum(au1);
         if (lane == 0u) {
-            y[r0] = half((act_mode == 1u) ? gguf_geglu(gv0, uv0) : gguf_swiglu(gv0, uv0));
+            y[r0] = act_t((act_mode == 1u) ? gguf_geglu(gv0, uv0) : gguf_swiglu(gv0, uv0));
             if (out_row + 1u < p.N) {
-                y[out_row + 1u] = half((act_mode == 1u) ? gguf_geglu(gv1, uv1) : gguf_swiglu(gv1, uv1));
+                y[out_row + 1u] = act_t((act_mode == 1u) ? gguf_geglu(gv1, uv1) : gguf_swiglu(gv1, uv1));
             }
         }
     }
@@ -2506,21 +2550,21 @@ kernel void llmoo_fd_gateup_256(
 //    kAux bit 0 = het_q50_q80, bits 1..2 = prologue_mode (0=none, 1=ResRmsNorm, 2=PostNormResPreNorm)
 // ============================================================================
 kernel void llmoo_fd_qkv_32(
-    const device half*     x         [[buffer(0)]],
+    const device act_t*     x         [[buffer(0)]],
     const device uint32_t* qk0       [[buffer(1)]],
     const device uint32_t* qk1       [[buffer(2)]],
     const device uint32_t* qk2       [[buffer(3)]],
     const device uint32_t* v0        [[buffer(4)]],
     const device uint32_t* v1        [[buffer(5)]],
-    const device half*     bias      [[buffer(6)]],
-    const device half*     x_res_in  [[buffer(7)]],
-    const device half*     w_post    [[buffer(8)]],
-    const device half*     w_pre     [[buffer(9)]],
+    const device act_t*     bias      [[buffer(6)]],
+    const device act_t*     x_res_in  [[buffer(7)]],
+    const device act_t*     w_post    [[buffer(8)]],
+    const device act_t*     w_pre     [[buffer(9)]],
     const device float4*   part_sq   [[buffer(10)]],
-    device half*           x_res_out [[buffer(11)]],
-    device half*           q_out     [[buffer(12)]],
-    device half*           k_out     [[buffer(13)]],
-    device half*           v_out     [[buffer(14)]],
+    device act_t*           x_res_out [[buffer(11)]],
+    device act_t*           q_out     [[buffer(12)]],
+    device act_t*           k_out     [[buffer(13)]],
+    device act_t*           v_out     [[buffer(14)]],
     constant FdGemvParams& p         [[buffer(15)]],
     uint tg_id                       [[threadgroup_position_in_grid]],
     uint sg                          [[simdgroup_index_in_threadgroup]],
@@ -2533,10 +2577,10 @@ kernel void llmoo_fd_qkv_32(
     float inv_post = 1.0f;
     float inv_pre  = 1.0f;
 
-    const device half4* xv4    = (const device half4*)x;
-    const device half4* xr_in4 = (const device half4*)x_res_in;
-    const device half4* wpo4   = (const device half4*)w_post;
-    const device half4* wpr4   = (const device half4*)w_pre;
+    const device act4_t* xv4    = (const device act4_t*)x;
+    const device act4_t* xr_in4 = (const device act4_t*)x_res_in;
+    const device act4_t* wpo4   = (const device act4_t*)w_post;
+    const device act4_t* wpr4   = (const device act4_t*)w_pre;
 
     if (prologue_mode == 1u) {
         uint lid = sg * 32u + lane;
@@ -2561,10 +2605,10 @@ kernel void llmoo_fd_qkv_32(
         inv_pre  = metal::precise::rsqrt(tot_pre / float(p.K) + p.eps);
         if (tg_id == 0u) {
             uint k4 = p.K >> 2;
-            device half4* xr_o4 = (device half4*)x_res_out;
+            device act4_t* xr_o4 = (device act4_t*)x_res_out;
             for (uint c4 = lid; c4 < k4; c4 += 128u) {
-                half4 post4 = half4(float4(xv4[c4]) * inv_post * float4(wpo4[c4]));
-                xr_o4[c4] = half4(float4(xr_in4[c4]) + float4(post4));
+                act4_t post4 = act4_t(float4(xv4[c4]) * inv_post * float4(wpo4[c4]));
+                xr_o4[c4] = act4_t(float4(xr_in4[c4]) + float4(post4));
             }
         }
     }
@@ -2614,20 +2658,36 @@ kernel void llmoo_fd_qkv_32(
         for (uint b0 = 0u; b0 < aligned_blk; b0 += 8u) {
             uint blk = b0 + blk_in;
             uint il  = blk * 8u + sub;
+#if LLMOO_ACT_BF16
+            float4 xl = fd_load_h4(prologue_mode, il,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+            float4 xh = fd_load_h4(prologue_mode, il + 4u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+            float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+            a0 += gguf_dot_q5_0(w0, xl, xh, xs, blk, sub);
+            a1 += gguf_dot_q5_0(w1, xl, xh, xs, blk, sub);
+#else
             half4 xl = half4(fd_load_h4(prologue_mode, il,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre));
             half4 xh = half4(fd_load_h4(prologue_mode, il + 4u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre));
             half  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
             a0 += gguf_dot_q5_0_f16(w0, xl, xh, xs, blk, sub);
             a1 += gguf_dot_q5_0_f16(w1, xl, xh, xs, blk, sub);
+#endif
         }
         if (aligned_blk + blk_in < n_blk) {
             uint blk = aligned_blk + blk_in;
             uint il  = blk * 8u + sub;
+#if LLMOO_ACT_BF16
+            float4 xl = fd_load_h4(prologue_mode, il,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+            float4 xh = fd_load_h4(prologue_mode, il + 4u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre);
+            float  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
+            a0 += gguf_dot_q5_0(w0, xl, xh, xs, blk, sub);
+            a1 += gguf_dot_q5_0(w1, xl, xh, xs, blk, sub);
+#else
             half4 xl = half4(fd_load_h4(prologue_mode, il,      xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre));
             half4 xh = half4(fd_load_h4(prologue_mode, il + 4u, xv4, xr_in4, wpo4, wpr4, inv_post, inv_pre));
             half  xs = (xl.x + xl.y + xl.z + xl.w) + (xh.x + xh.y + xh.z + xh.w);
             a0 += gguf_dot_q5_0_f16(w0, xl, xh, xs, blk, sub);
             a1 += gguf_dot_q5_0_f16(w1, xl, xh, xs, blk, sub);
+#endif
         }
     } else if (kFmt == 2u) {
         uint r0 = out_row, r1 = metal::min(out_row + 1u, n_tot - 1u);
@@ -2686,13 +2746,13 @@ kernel void llmoo_fd_qkv_32(
 
     float t0 = simd_sum(a0), t1 = simd_sum(a1);
     if (lane == 0u) {
-        half ov0 = half((p.has_bias != 0u) ? (t0 + float(bias[out_row])) : t0);
+        act_t ov0 = act_t((p.has_bias != 0u) ? (t0 + float(bias[out_row])) : t0);
         if (out_row < p.n_q)      q_out[out_row] = ov0;
         else if (out_row < n_qk)  k_out[out_row - p.n_q] = ov0;
         else                      v_out[out_row - n_qk]  = ov0;
         uint r1 = out_row + 1u;
         if (r1 < n_tot) {
-            half ov1 = half((p.has_bias != 0u) ? (t1 + float(bias[r1])) : t1);
+            act_t ov1 = act_t((p.has_bias != 0u) ? (t1 + float(bias[r1])) : t1);
             if (r1 < p.n_q)      q_out[r1] = ov1;
             else if (r1 < n_qk)  k_out[r1 - p.n_q] = ov1;
             else                 v_out[r1 - n_qk]  = ov1;
@@ -2705,21 +2765,21 @@ kernel void llmoo_fd_qkv_32(
 //     Identical 16 buffer bindings to llmoo_fd_qkv_32 (4 SGs = 128th, 8 rows/TG)!
 // ============================================================================
 kernel void llmoo_fd_qkv_256(
-    const device half*     x         [[buffer(0)]],
+    const device act_t*     x         [[buffer(0)]],
     const device uint32_t* qk0       [[buffer(1)]],
     const device uint32_t* qk1       [[buffer(2)]],
     const device uint32_t* qk2       [[buffer(3)]],
     const device uint32_t* v0        [[buffer(4)]],
     const device uint32_t* v1        [[buffer(5)]],
-    const device half*     bias      [[buffer(6)]],
-    const device half*     x_res_in  [[buffer(7)]],
-    const device half*     w_post    [[buffer(8)]],
-    const device half*     w_pre     [[buffer(9)]],
+    const device act_t*     bias      [[buffer(6)]],
+    const device act_t*     x_res_in  [[buffer(7)]],
+    const device act_t*     w_post    [[buffer(8)]],
+    const device act_t*     w_pre     [[buffer(9)]],
     const device float4*   part_sq   [[buffer(10)]],
-    device half*           x_res_out [[buffer(11)]],
-    device half*           q_out     [[buffer(12)]],
-    device half*           k_out     [[buffer(13)]],
-    device half*           v_out     [[buffer(14)]],
+    device act_t*           x_res_out [[buffer(11)]],
+    device act_t*           q_out     [[buffer(12)]],
+    device act_t*           k_out     [[buffer(13)]],
+    device act_t*           v_out     [[buffer(14)]],
     constant FdGemvParams& p         [[buffer(15)]],
     uint tg_id                       [[threadgroup_position_in_grid]],
     uint sg                          [[simdgroup_index_in_threadgroup]],
@@ -2732,10 +2792,10 @@ kernel void llmoo_fd_qkv_256(
     float inv_post = 1.0f;
     float inv_pre  = 1.0f;
 
-    const device half4* xv4    = (const device half4*)x;
-    const device half4* xr_in4 = (const device half4*)x_res_in;
-    const device half4* wpo4   = (const device half4*)w_post;
-    const device half4* wpr4   = (const device half4*)w_pre;
+    const device act4_t* xv4    = (const device act4_t*)x;
+    const device act4_t* xr_in4 = (const device act4_t*)x_res_in;
+    const device act4_t* wpo4   = (const device act4_t*)w_post;
+    const device act4_t* wpr4   = (const device act4_t*)w_pre;
 
     if (prologue_mode == 1u) {
         uint lid = sg * 32u + lane;
@@ -2760,10 +2820,10 @@ kernel void llmoo_fd_qkv_256(
         inv_pre  = metal::precise::rsqrt(tot_pre / float(p.K) + p.eps);
         if (tg_id == 0u) {
             uint k4 = p.K >> 2;
-            device half4* xr_o4 = (device half4*)x_res_out;
+            device act4_t* xr_o4 = (device act4_t*)x_res_out;
             for (uint c4 = lid; c4 < k4; c4 += 128u) {
-                half4 post4 = half4(float4(xv4[c4]) * inv_post * float4(wpo4[c4]));
-                xr_o4[c4] = half4(float4(xr_in4[c4]) + float4(post4));
+                act4_t post4 = act4_t(float4(xv4[c4]) * inv_post * float4(wpo4[c4]));
+                xr_o4[c4] = act4_t(float4(xr_in4[c4]) + float4(post4));
             }
         }
     }
@@ -2866,7 +2926,7 @@ kernel void llmoo_fd_qkv_256(
 
     float t0 = simd_sum(a0);
     if (lane == 0u) {
-        half ov0 = half((p.has_bias != 0u) ? (t0 + float(bias[out_row])) : t0);
+        act_t ov0 = act_t((p.has_bias != 0u) ? (t0 + float(bias[out_row])) : t0);
         if (out_row < p.n_q)      q_out[out_row] = ov0;
         else if (out_row < n_qk)  k_out[out_row - p.n_q] = ov0;
         else                      v_out[out_row - n_qk]  = ov0;
@@ -2880,14 +2940,14 @@ kernel void llmoo_fd_qkv_256(
 // ============================================================================
 template <uint HD, bool USE_16LANE = false>
 [[kernel]] void fd_qk_rope_kv_gqa_tmpl(
-    const device half*     q_raw    [[buffer(0)]],
-    const device half*     k_raw    [[buffer(1)]],
-    const device half*     v_raw    [[buffer(2)]],
-    const device half*     q_w      [[buffer(3)]],
-    const device half*     k_w      [[buffer(4)]],
+    const device act_t*     q_raw    [[buffer(0)]],
+    const device act_t*     k_raw    [[buffer(1)]],
+    const device act_t*     v_raw    [[buffer(2)]],
+    const device act_t*     q_w      [[buffer(3)]],
+    const device act_t*     k_w      [[buffer(4)]],
     const device float*    inv_freq [[buffer(5)]],
-    device half*           kv_cache [[buffer(6)]],
-    device half*           attn_out [[buffer(7)]],
+    device act_t*           kv_cache [[buffer(6)]],
+    device act_t*           attn_out [[buffer(7)]],
     constant FdAttnParams& p        [[buffer(8)]],
     uint qh                         [[threadgroup_position_in_grid]],
     uint lid                        [[thread_position_in_threadgroup]],
@@ -2947,10 +3007,10 @@ template <uint HD, bool USE_16LANE = false>
         float inv_q = metal::precise::rsqrt(tot_q / float(HD) + p.eps);
         float inv_k = metal::precise::rsqrt(tot_k / float(HD) + p.eps);
         if (act) {
-            qa = float(half(qa * inv_q * float(q_w[i0])));
-            qb = float(half(qb * inv_q * float(q_w[i1])));
-            ka = float(half(ka * inv_k * float(k_w[i0])));
-            kb = float(half(kb * inv_k * float(k_w[i1])));
+            qa = float(act_t(qa * inv_q * float(q_w[i0])));
+            qb = float(act_t(qb * inv_q * float(q_w[i1])));
+            ka = float(act_t(ka * inv_k * float(k_w[i0])));
+            kb = float(act_t(kb * inv_k * float(k_w[i1])));
         }
     }
 
@@ -2961,9 +3021,9 @@ template <uint HD, bool USE_16LANE = false>
             qr0 = qa * cs - qb * sn; qr1 = qb * cs + qa * sn;
             kr0 = ka * cs - kb * sn; kr1 = kb * cs + ka * sn;
         }
-        half q0_h = half(qr0), q1_h = half(qr1);
-        half k0_h = half(kr0), k1_h = half(kr1);
-        half v0_h = v_raw[kv_h * HD + i0], v1_h = v_raw[kv_h * HD + i1];
+        act_t q0_h = act_t(qr0), q1_h = act_t(qr1);
+        act_t k0_h = act_t(kr0), k1_h = act_t(kr1);
+        act_t v0_h = v_raw[kv_h * HD + i0], v1_h = v_raw[kv_h * HD + i1];
         float q_sc = p.attn_scale * 1.4426950408889634f;
         tg_q_rot[i0] = float(q0_h) * q_sc; tg_q_rot[i1] = float(q1_h) * q_sc;
         tg_k_rot[i0] = float(k0_h);        tg_k_rot[i1] = float(k1_h);
@@ -2985,8 +3045,8 @@ template <uint HD, bool USE_16LANE = false>
     const bool no_wrap = (p.is_ring == 0u || p.pos < p.ring_len);
     const uint loop_end = no_wrap ? p.pos : kv_len;
     const uint self_tok = no_wrap ? p.pos : write_pos;
-    const device half* k_base = kv_cache + size_t(kv_h) * p.kv_cap * HD;
-    const device half* v_base = kv_cache + size_t(p.n_kv + kv_h) * p.kv_cap * HD;
+    const device act_t* k_base = kv_cache + size_t(kv_h) * p.kv_cap * HD;
+    const device act_t* v_base = kv_cache + size_t(p.n_kv + kv_h) * p.kv_cap * HD;
 
     if (HD == 256u) {
         const threadgroup float4* qr4 = (const threadgroup float4*)tg_q_rot;
@@ -2997,8 +3057,8 @@ template <uint HD, bool USE_16LANE = false>
             if (!no_wrap && t == write_pos) continue;
             uint4 k16 = *(const device uint4*)(k_base + size_t(t) * 256u + lane * 8u);
             uint4 v16 = *(const device uint4*)(v_base + size_t(t) * 256u + lane * 8u);
-            float4 k0 = float4(as_type<half4>(k16.xy)), k1 = float4(as_type<half4>(k16.zw));
-            float4 v0 = float4(as_type<half4>(v16.xy)), v1 = float4(as_type<half4>(v16.zw));
+            float4 k0 = float4(as_type<act4_t>(k16.xy)), k1 = float4(as_type<act4_t>(k16.zw));
+            float4 v0 = float4(as_type<act4_t>(v16.xy)), v1 = float4(as_type<act4_t>(v16.zw));
             float dot   = simd_sum(metal::dot(q0, k0) + metal::dot(q1, k1));
             float m_new = metal::max(m_sg, dot);
             float alpha = (m_sg == -INFINITY) ? 0.0f : metal::fast::exp2(m_sg - m_new);
@@ -3029,8 +3089,8 @@ template <uint HD, bool USE_16LANE = false>
         float m_sg = -INFINITY, l_sg = 0.0f;
         for (uint t = sg; t < loop_end; t += 8u) {
             if (!no_wrap && t == write_pos) continue;
-            float4 k0 = float4(*(const device half4*)(k_base + size_t(t) * 128u + lane * 4u));
-            float4 v0 = float4(*(const device half4*)(v_base + size_t(t) * 128u + lane * 4u));
+            float4 k0 = float4(*(const device act4_t*)(k_base + size_t(t) * 128u + lane * 4u));
+            float4 v0 = float4(*(const device act4_t*)(v_base + size_t(t) * 128u + lane * 4u));
             float dot   = simd_sum(metal::dot(q0, k0));
             float m_new = metal::max(m_sg, dot);
             float alpha = (m_sg == -INFINITY) ? 0.0f : metal::fast::exp2(m_sg - m_new);
@@ -3059,8 +3119,8 @@ template <uint HD, bool USE_16LANE = false>
         float m_s  = -INFINITY, l_s = 0.0f;
         for (uint t = sub16; t < loop_end; t += 16u) {
             if (!no_wrap && t == write_pos) continue;
-            float4 k0 = float4(((const device half4*)(k_base + size_t(t) * 64u))[l16]);
-            float4 v0 = float4(((const device half4*)(v_base + size_t(t) * 64u))[l16]);
+            float4 k0 = float4(((const device act4_t*)(k_base + size_t(t) * 64u))[l16]);
+            float4 v0 = float4(((const device act4_t*)(v_base + size_t(t) * 64u))[l16]);
             float d = metal::dot(q0, k0);
             d += simd_shuffle_xor(d, 1u); d += simd_shuffle_xor(d, 2u);
             d += simd_shuffle_xor(d, 4u); d += simd_shuffle_xor(d, 8u);
@@ -3091,8 +3151,8 @@ template <uint HD, bool USE_16LANE = false>
         float m_sg = -INFINITY, l_sg = 0.0f;
         for (uint t = sg; t < loop_end; t += 8u) {
             if (!no_wrap && t == write_pos) continue;
-            float2 k0 = float2(((const device half2*)(k_base + size_t(t) * 64u))[lane]);
-            float2 v0 = float2(((const device half2*)(v_base + size_t(t) * 64u))[lane]);
+            float2 k0 = float2(((const device act2_t*)(k_base + size_t(t) * 64u))[lane]);
+            float2 v0 = float2(((const device act2_t*)(v_base + size_t(t) * 64u))[lane]);
             float dot   = simd_sum(metal::dot(q0, k0));
             float m_new = metal::max(m_sg, dot);
             float alpha = (m_sg == -INFINITY) ? 0.0f : metal::fast::exp2(m_sg - m_new);
@@ -3130,7 +3190,7 @@ template <uint HD, bool USE_16LANE = false>
                 acc    += tg_o[s * HD + lid] * sc;
             }
         }
-        attn_out[qh * HD + lid] = half(acc / l_glob);
+        attn_out[qh * HD + lid] = act_t(acc / l_glob);
     }
 }
 
@@ -3144,13 +3204,13 @@ template [[host_name("llmoo_fd_qk_rope_kv_gqa_hd256")]]  [[kernel]] decltype(fd_
 //     Grid: (n_head, S, 1) x 128 threads (4 SGs/TG). Self-token handled locally in sp==0 -> 0 KV races!
 // ============================================================================
 kernel void llmoo_fd_qk_rope_kv_gqa_hd256_sp1(
-    const device half*     q_raw    [[buffer(0)]],
-    const device half*     k_raw    [[buffer(1)]],
-    const device half*     v_raw    [[buffer(2)]],
-    const device half*     q_w      [[buffer(3)]],
-    const device half*     k_w      [[buffer(4)]],
+    const device act_t*     q_raw    [[buffer(0)]],
+    const device act_t*     k_raw    [[buffer(1)]],
+    const device act_t*     v_raw    [[buffer(2)]],
+    const device act_t*     q_w      [[buffer(3)]],
+    const device act_t*     k_w      [[buffer(4)]],
     const device float*    inv_freq [[buffer(5)]],
-    device half*           kv_cache [[buffer(6)]],
+    device act_t*           kv_cache [[buffer(6)]],
     device float*          part_o   [[buffer(7)]],
     device float2*         part_ml  [[buffer(8)]],
     constant FdAttnParams& p        [[buffer(9)]],
@@ -3200,13 +3260,13 @@ kernel void llmoo_fd_qk_rope_kv_gqa_hd256_sp1(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float tot_q = simd_sum((lane < 4u) ? sg_sum_q[lane] : 0.0f);
         float inv_q = metal::precise::rsqrt(tot_q / float(HD) + p.eps);
-        qa = float(half(qa * inv_q * float(q_w[i0])));
-        qb = float(half(qb * inv_q * float(q_w[i1])));
+        qa = float(act_t(qa * inv_q * float(q_w[i0])));
+        qb = float(act_t(qb * inv_q * float(q_w[i1])));
         if (sp == 0u) {
             float tot_k = simd_sum((lane < 4u) ? sg_sum_k[lane] : 0.0f);
             float inv_k = metal::precise::rsqrt(tot_k / float(HD) + p.eps);
-            ka = float(half(ka * inv_k * float(k_w[i0])));
-            kb = float(half(kb * inv_k * float(k_w[i1])));
+            ka = float(act_t(ka * inv_k * float(k_w[i0])));
+            kb = float(act_t(kb * inv_k * float(k_w[i1])));
         }
     }
 
@@ -3217,11 +3277,11 @@ kernel void llmoo_fd_qk_rope_kv_gqa_hd256_sp1(
         if (sp == 0u) { kr0 = ka * cs - kb * sn; kr1 = kb * cs + ka * sn; }
     }
     float q_sc = p.attn_scale * 1.4426950408889634f;
-    tg_q_rot[i0] = float(half(qr0)) * q_sc;
-    tg_q_rot[i1] = float(half(qr1)) * q_sc;
+    tg_q_rot[i0] = float(act_t(qr0)) * q_sc;
+    tg_q_rot[i1] = float(act_t(qr1)) * q_sc;
     if (sp == 0u) {
-        half k0_h = half(kr0), k1_h = half(kr1);
-        half v0_h = v_raw[kv_h * HD + i0], v1_h = v_raw[kv_h * HD + i1];
+        act_t k0_h = act_t(kr0), k1_h = act_t(kr1);
+        act_t v0_h = v_raw[kv_h * HD + i0], v1_h = v_raw[kv_h * HD + i1];
         tg_k_rot[i0] = float(k0_h); tg_k_rot[i1] = float(k1_h);
         tg_v[i0]     = float(v0_h); tg_v[i1]     = float(v1_h);
         if (qh == kv_h * p.gqa_group) {
@@ -3237,8 +3297,8 @@ kernel void llmoo_fd_qk_rope_kv_gqa_hd256_sp1(
     const uint chunk  = (kv_len + S - 1u) / S;
     const uint t0     = sp * chunk;
     const uint t1     = metal::min(t0 + chunk, kv_len);
-    const device half* k_base = kv_cache + size_t(kv_h) * p.kv_cap * HD;
-    const device half* v_base = kv_cache + size_t(p.n_kv + kv_h) * p.kv_cap * HD;
+    const device act_t* k_base = kv_cache + size_t(kv_h) * p.kv_cap * HD;
+    const device act_t* v_base = kv_cache + size_t(p.n_kv + kv_h) * p.kv_cap * HD;
 
     const threadgroup float4* qr4 = (const threadgroup float4*)tg_q_rot;
     float4 q0 = qr4[lane * 2u], q1 = qr4[lane * 2u + 1u];
@@ -3249,8 +3309,8 @@ kernel void llmoo_fd_qk_rope_kv_gqa_hd256_sp1(
         if (t == write_pos) continue;
         uint4 k16 = *(const device uint4*)(k_base + size_t(t) * HD + lane * 8u);
         uint4 v16 = *(const device uint4*)(v_base + size_t(t) * HD + lane * 8u);
-        float4 k0 = float4(as_type<half4>(k16.xy)), k1 = float4(as_type<half4>(k16.zw));
-        float4 v0 = float4(as_type<half4>(v16.xy)), v1 = float4(as_type<half4>(v16.zw));
+        float4 k0 = float4(as_type<act4_t>(k16.xy)), k1 = float4(as_type<act4_t>(k16.zw));
+        float4 v0 = float4(as_type<act4_t>(v16.xy)), v1 = float4(as_type<act4_t>(v16.zw));
         float dot   = simd_sum(metal::dot(q0, k0) + metal::dot(q1, k1));
         float m_new = metal::max(m_sg, dot);
         float alpha = (m_sg == -INFINITY) ? 0.0f : metal::fast::exp2(m_sg - m_new);
@@ -3293,7 +3353,7 @@ kernel void llmoo_fd_qk_rope_kv_gqa_hd256_sp1(
 kernel void llmoo_fd_qk_rope_kv_gqa_hd256_sp2(
     const device float*    part_o   [[buffer(0)]],
     const device float2*   part_ml  [[buffer(1)]],
-    device half*           attn_out [[buffer(2)]],
+    device act_t*           attn_out [[buffer(2)]],
     constant FdAttnParams& p        [[buffer(3)]],
     uint qh                         [[threadgroup_position_in_grid]],
     uint lid                        [[thread_position_in_threadgroup]])
@@ -3312,19 +3372,19 @@ kernel void llmoo_fd_qk_rope_kv_gqa_hd256_sp2(
             acc    += part_o[(qh * S + s) * HD + lid] * sc;
         }
     }
-    attn_out[qh * HD + lid] = half(acc / l_glob);
+    attn_out[qh * HD + lid] = act_t(acc / l_glob);
 }
 
 // ============================================================================
 // 10. Fused Norms: Sandwich Norm, Residual+RMSNorm, Standalone RMSNorm, Softcap
 // ============================================================================
 kernel void llmoo_fd_postnorm_res_prenorm(
-    const device half*     x      [[buffer(0)]],
-    const device half*     branch [[buffer(1)]],
-    const device half*     w_post [[buffer(2)]],
-    const device half*     w_pre  [[buffer(3)]],
-    device half*           x_out  [[buffer(4)]],
-    device half*           h_out  [[buffer(5)]],
+    const device act_t*     x      [[buffer(0)]],
+    const device act_t*     branch [[buffer(1)]],
+    const device act_t*     w_post [[buffer(2)]],
+    const device act_t*     w_pre  [[buffer(3)]],
+    device act_t*           x_out  [[buffer(4)]],
+    device act_t*           h_out  [[buffer(5)]],
     constant FdNormParams& p      [[buffer(6)]],
     uint lid                      [[thread_position_in_threadgroup]],
     uint sg                       [[simdgroup_index_in_threadgroup]],
@@ -3336,18 +3396,18 @@ kernel void llmoo_fd_postnorm_res_prenorm(
 
     if ((D & 3u) == 0u && D <= 8192u) {
         uint d4 = D >> 2;
-        const device half4* br4  = (const device half4*)branch;
-        const device half4* x4   = (const device half4*)x;
-        const device half4* wpo4 = (const device half4*)w_post;
-        const device half4* wpr4 = (const device half4*)w_pre;
-        device half4*       xo4  = (device half4*)x_out;
-        device half4*       ho4  = (device half4*)h_out;
-        half4 b_reg[8];
-        half4 x_reg[8];
+        const device act4_t* br4  = (const device act4_t*)branch;
+        const device act4_t* x4   = (const device act4_t*)x;
+        const device act4_t* wpo4 = (const device act4_t*)w_post;
+        const device act4_t* wpr4 = (const device act4_t*)w_pre;
+        device act4_t*       xo4  = (device act4_t*)x_out;
+        device act4_t*       ho4  = (device act4_t*)h_out;
+        act4_t b_reg[8];
+        act4_t x_reg[8];
         float acc_post = 0.0f;
         uint k = 0u;
         for (uint c4 = lid; c4 < d4; c4 += 256u) {
-            half4 bv = br4[c4];
+            act4_t bv = br4[c4];
             b_reg[k++] = bv;
             float4 bf = float4(bv);
             acc_post += metal::dot(bf, bf);
@@ -3361,8 +3421,8 @@ kernel void llmoo_fd_postnorm_res_prenorm(
         float acc_pre = 0.0f;
         k = 0u;
         for (uint c4 = lid; c4 < d4; c4 += 256u) {
-            half4 post_v = half4(float4(b_reg[k]) * inv_post * float4(wpo4[c4]));
-            half4 x_new  = half4(float4(x4[c4]) + float4(post_v));
+            act4_t post_v = act4_t(float4(b_reg[k]) * inv_post * float4(wpo4[c4]));
+            act4_t x_new  = act4_t(float4(x4[c4]) + float4(post_v));
             xo4[c4]      = x_new;
             x_reg[k++]   = x_new;
             float4 xf    = float4(x_new);
@@ -3376,7 +3436,7 @@ kernel void llmoo_fd_postnorm_res_prenorm(
 
         k = 0u;
         for (uint c4 = lid; c4 < d4; c4 += 256u) {
-            ho4[c4] = half4(float4(x_reg[k++]) * inv_pre * float4(wpr4[c4]));
+            ho4[c4] = act4_t(float4(x_reg[k++]) * inv_pre * float4(wpr4[c4]));
         }
         return;
     }
@@ -3394,8 +3454,8 @@ kernel void llmoo_fd_postnorm_res_prenorm(
 
     float acc_pre = 0.0f;
     for (uint c = lid; c < D; c += 256u) {
-        float post_v = float(half(float(branch[c]) * inv_post * float(w_post[c])));
-        half x_new   = half(float(x[c]) + post_v);
+        float post_v = float(act_t(float(branch[c]) * inv_post * float(w_post[c])));
+        act_t x_new   = act_t(float(x[c]) + post_v);
         x_out[c]     = x_new;
         float xf     = float(x_new);
         acc_pre     += xf * xf;
@@ -3407,16 +3467,16 @@ kernel void llmoo_fd_postnorm_res_prenorm(
     float inv_pre = metal::precise::rsqrt(tot_pre / float(D) + p.eps);
 
     for (uint c = lid; c < D; c += 256u) {
-        h_out[c] = half(float(x_out[c]) * inv_pre * float(w_pre[c]));
+        h_out[c] = act_t(float(x_out[c]) * inv_pre * float(w_pre[c]));
     }
 }
 
 kernel void llmoo_fd_res_rmsnorm(
-    const device half*     x      [[buffer(0)]],
-    const device half*     branch [[buffer(1)]],
-    const device half*     w_pre  [[buffer(2)]],
-    device half*           x_out  [[buffer(3)]],
-    device half*           h_out  [[buffer(4)]],
+    const device act_t*     x      [[buffer(0)]],
+    const device act_t*     branch [[buffer(1)]],
+    const device act_t*     w_pre  [[buffer(2)]],
+    device act_t*           x_out  [[buffer(3)]],
+    device act_t*           h_out  [[buffer(4)]],
     constant FdNormParams& p      [[buffer(5)]],
     uint lid                      [[thread_position_in_threadgroup]],
     uint sg                       [[simdgroup_index_in_threadgroup]],
@@ -3426,16 +3486,16 @@ kernel void llmoo_fd_res_rmsnorm(
     uint D = p.D;
     if ((D & 3u) == 0u && D <= 8192u) {
         uint d4 = D >> 2;
-        const device half4* x4   = (const device half4*)x;
-        const device half4* br4  = (const device half4*)branch;
-        const device half4* wpr4 = (const device half4*)w_pre;
-        device half4*       xo4  = (device half4*)x_out;
-        device half4*       ho4  = (device half4*)h_out;
-        half4 x_reg[8];
+        const device act4_t* x4   = (const device act4_t*)x;
+        const device act4_t* br4  = (const device act4_t*)branch;
+        const device act4_t* wpr4 = (const device act4_t*)w_pre;
+        device act4_t*       xo4  = (device act4_t*)x_out;
+        device act4_t*       ho4  = (device act4_t*)h_out;
+        act4_t x_reg[8];
         float acc = 0.0f;
         uint k = 0u;
         for (uint c4 = lid; c4 < d4; c4 += 256u) {
-            half4 x_new = half4(float4(x4[c4]) + float4(br4[c4]));
+            act4_t x_new = act4_t(float4(x4[c4]) + float4(br4[c4]));
             xo4[c4]     = x_new;
             x_reg[k++]  = x_new;
             float4 xf   = float4(x_new);
@@ -3448,13 +3508,13 @@ kernel void llmoo_fd_res_rmsnorm(
         float inv = metal::precise::rsqrt(tot / float(D) + p.eps);
         k = 0u;
         for (uint c4 = lid; c4 < d4; c4 += 256u) {
-            ho4[c4] = half4(float4(x_reg[k++]) * inv * float4(wpr4[c4]));
+            ho4[c4] = act4_t(float4(x_reg[k++]) * inv * float4(wpr4[c4]));
         }
         return;
     }
     float acc = 0.0f;
     for (uint c = lid; c < D; c += 256u) {
-        half x_new = half(float(x[c]) + float(branch[c]));
+        act_t x_new = act_t(float(x[c]) + float(branch[c]));
         x_out[c]   = x_new;
         float xf   = float(x_new);
         acc       += xf * xf;
@@ -3465,14 +3525,14 @@ kernel void llmoo_fd_res_rmsnorm(
     float tot = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
     float inv = metal::precise::rsqrt(tot / float(D) + p.eps);
     for (uint c = lid; c < D; c += 256u) {
-        h_out[c] = half(float(x_out[c]) * inv * float(w_pre[c]));
+        h_out[c] = act_t(float(x_out[c]) * inv * float(w_pre[c]));
     }
 }
 
 kernel void llmoo_fd_rmsnorm(
-    const device half*     x     [[buffer(0)]],
-    const device half*     w_pre [[buffer(1)]],
-    device half*           h_out [[buffer(2)]],
+    const device act_t*     x     [[buffer(0)]],
+    const device act_t*     w_pre [[buffer(1)]],
+    device act_t*           h_out [[buffer(2)]],
     constant FdNormParams& p     [[buffer(3)]],
     uint lid                     [[thread_position_in_threadgroup]],
     uint sg                      [[simdgroup_index_in_threadgroup]],
@@ -3491,18 +3551,18 @@ kernel void llmoo_fd_rmsnorm(
     float tot = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
     float inv = metal::precise::rsqrt(tot / float(D) + p.eps);
     for (uint c = lid; c < D; c += 256u) {
-        h_out[c] = half(float(x[c]) * inv * float(w_pre[c]));
+        h_out[c] = act_t(float(x[c]) * inv * float(w_pre[c]));
     }
 }
 
 kernel void llmoo_fd_logit_softcap(
-    device half*           logits [[buffer(0)]],
+    device act_t*           logits [[buffer(0)]],
     constant FdNormParams& p      [[buffer(1)]],
     uint gid                      [[thread_position_in_grid]])
 {
     if (gid < p.D) {
         float v = float(logits[gid]);
-        logits[gid] = half(p.softcap * metal::tanh(v / p.softcap));
+        logits[gid] = act_t(p.softcap * metal::tanh(v / p.softcap));
     }
 }
 
@@ -3510,11 +3570,11 @@ kernel void llmoo_fd_logit_softcap(
 // 11. Tuned LMHead + Partial Argmax (compile-time kFmt/kAux, N_SG=2, NR0=4 -> 576+ GB/s!)
 // ============================================================================
 kernel void llmoo_fd_lmhead_argmax_32(
-    const device half*     x        [[buffer(0)]],
+    const device act_t*     x        [[buffer(0)]],
     const device uint32_t* buf0     [[buffer(1)]],
     const device uint32_t* buf1     [[buffer(2)]],
     const device uint32_t* buf2     [[buffer(3)]],
-    const device half*     bias     [[buffer(4)]],
+    const device act_t*     bias     [[buffer(4)]],
     device float*          part_val [[buffer(5)]],
     device uint*           part_idx [[buffer(6)]],
     constant FdGemvParams& p        [[buffer(7)]],
@@ -3529,7 +3589,7 @@ kernel void llmoo_fd_lmhead_argmax_32(
     uint aligned_blk = n_blk & ~7u;
     uint blk_in      = lane >> 2;
     uint sub         = lane & 3u;
-    const device half4* xv4 = (const device half4*)x;
+    const device act4_t* xv4 = (const device act4_t*)x;
 
     float best_v = -INFINITY;
     uint  best_i = 0xFFFFFFFFu;
@@ -3658,18 +3718,18 @@ kernel void llmoo_fd_lmhead_argmax_32(
         }
         float t0 = simd_sum(a0), t1 = simd_sum(a1), t2 = simd_sum(a2), t3 = simd_sum(a3);
         if (lane == 0u) {
-            float v0 = float(half((kAux != 0u) ? (t0 + float(bias[r0])) : t0));
+            float v0 = float(act_t((kAux != 0u) ? (t0 + float(bias[r0])) : t0));
             if (v0 > best_v || (v0 == best_v && r0 < best_i)) { best_v = v0; best_i = r0; }
             if (out_row + 1u < chunk_end) {
-                float v1 = float(half((kAux != 0u) ? (t1 + float(bias[out_row + 1u])) : t1));
+                float v1 = float(act_t((kAux != 0u) ? (t1 + float(bias[out_row + 1u])) : t1));
                 if (v1 > best_v || (v1 == best_v && (out_row + 1u) < best_i)) { best_v = v1; best_i = out_row + 1u; }
             }
             if (out_row + 2u < chunk_end) {
-                float v2 = float(half((kAux != 0u) ? (t2 + float(bias[out_row + 2u])) : t2));
+                float v2 = float(act_t((kAux != 0u) ? (t2 + float(bias[out_row + 2u])) : t2));
                 if (v2 > best_v || (v2 == best_v && (out_row + 2u) < best_i)) { best_v = v2; best_i = out_row + 2u; }
             }
             if (out_row + 3u < chunk_end) {
-                float v3 = float(half((kAux != 0u) ? (t3 + float(bias[out_row + 3u])) : t3));
+                float v3 = float(act_t((kAux != 0u) ? (t3 + float(bias[out_row + 3u])) : t3));
                 if (v3 > best_v || (v3 == best_v && (out_row + 3u) < best_i)) { best_v = v3; best_i = out_row + 3u; }
             }
         }
@@ -3690,10 +3750,10 @@ kernel void llmoo_fd_lmhead_argmax_32(
 }
 
 kernel void llmoo_fd_lmhead_argmax_256(
-    const device half*     x        [[buffer(0)]],
+    const device act_t*     x        [[buffer(0)]],
     const device uint32_t* buf0     [[buffer(1)]],
     const device uint32_t* buf1     [[buffer(2)]],
-    const device half*     bias     [[buffer(3)]],
+    const device act_t*     bias     [[buffer(3)]],
     device float*          part_val [[buffer(4)]],
     device uint*           part_idx [[buffer(5)]],
     constant FdGemvParams& p        [[buffer(6)]],
@@ -3717,7 +3777,7 @@ kernel void llmoo_fd_lmhead_argmax_256(
         uint ib = lane >> 2, sub = lane & 3u;
         x_lo_v4 = ib * 8u + sub; x_hi_v4 = x_lo_v4 + 4u;
     }
-    const device half4* xv4 = (const device half4*)x;
+    const device act4_t* xv4 = (const device act4_t*)x;
     float best_v = -INFINITY;
     uint  best_i = 0xFFFFFFFFu;
     uint chunk_start = tg_id * p.rows_per_tg + sg * 4u;
@@ -3744,9 +3804,9 @@ kernel void llmoo_fd_lmhead_argmax_256(
             for (uint s0 = 0u; s0 < n_sb; s0 += 4u) {
                 uint sbi = s0 + sb_in;
                 if (sbi < n_sb) {
-                    const device half4* xs = xv4 + sbi * 64u;
-                    half4 xl0 = xs[x_lo], xl1 = xs[x_lo + 1u], xl2 = xs[x_lo + 2u], xl3 = xs[x_lo + 3u];
-                    half4 xh0 = xs[x_hi], xh1 = xs[x_hi + 1u], xh2 = xs[x_hi + 2u], xh3 = xs[x_hi + 3u];
+                    const device act4_t* xs = xv4 + sbi * 64u;
+                    act4_t xl0 = xs[x_lo], xl1 = xs[x_lo + 1u], xl2 = xs[x_lo + 2u], xl3 = xs[x_lo + 3u];
+                    act4_t xh0 = xs[x_hi], xh1 = xs[x_hi + 1u], xh2 = xs[x_hi + 2u], xh3 = xs[x_hi + 3u];
                     float4 xls4 = (float4(xl0) + float4(xl1)) + (float4(xl2) + float4(xl3));
                     float4 xhs4 = (float4(xh0) + float4(xh1)) + (float4(xh2) + float4(xh3));
                     float xls = (xls4.x + xls4.y) + (xls4.z + xls4.w);
@@ -3764,7 +3824,7 @@ kernel void llmoo_fd_lmhead_argmax_256(
             for (uint s0 = 0u; s0 < n_sb; s0 += 2u) {
                 uint sbi = s0 + sb_in;
                 if (sbi < n_sb) {
-                    const device half4* xs = xv4 + sbi * 64u;
+                    const device act4_t* xs = xv4 + sbi * 64u;
                     float4 xl0 = float4(xs[xlo]), xl1 = float4(xs[xlo + 1u]);
                     float4 xh0 = float4(xs[xhi]), xh1 = float4(xs[xhi + 1u]);
                     float xls  = (xl0.x + xl0.y + xl0.z + xl0.w) + (xl1.x + xl1.y + xl1.z + xl1.w);
@@ -3796,18 +3856,18 @@ kernel void llmoo_fd_lmhead_argmax_256(
         }
         float t0 = simd_sum(a0), t1 = simd_sum(a1), t2 = simd_sum(a2), t3 = simd_sum(a3);
         if (lane == 0u) {
-            float v0 = float(half((kAux != 0u) ? (t0 + float(bias[r0])) : t0));
+            float v0 = float(act_t((kAux != 0u) ? (t0 + float(bias[r0])) : t0));
             if (v0 > best_v || (v0 == best_v && r0 < best_i)) { best_v = v0; best_i = r0; }
             if (out_row + 1u < chunk_end) {
-                float v1 = float(half((kAux != 0u) ? (t1 + float(bias[out_row + 1u])) : t1));
+                float v1 = float(act_t((kAux != 0u) ? (t1 + float(bias[out_row + 1u])) : t1));
                 if (v1 > best_v || (v1 == best_v && (out_row + 1u) < best_i)) { best_v = v1; best_i = out_row + 1u; }
             }
             if (out_row + 2u < chunk_end) {
-                float v2 = float(half((kAux != 0u) ? (t2 + float(bias[out_row + 2u])) : t2));
+                float v2 = float(act_t((kAux != 0u) ? (t2 + float(bias[out_row + 2u])) : t2));
                 if (v2 > best_v || (v2 == best_v && (out_row + 2u) < best_i)) { best_v = v2; best_i = out_row + 2u; }
             }
             if (out_row + 3u < chunk_end) {
-                float v3 = float(half((kAux != 0u) ? (t3 + float(bias[out_row + 3u])) : t3));
+                float v3 = float(act_t((kAux != 0u) ? (t3 + float(bias[out_row + 3u])) : t3));
                 if (v3 > best_v || (v3 == best_v && (out_row + 3u) < best_i)) { best_v = v3; best_i = out_row + 3u; }
             }
         }
@@ -3869,7 +3929,7 @@ kernel void llmoo_gguf_dequant_f16_fast(
     const device uint32_t*  buf0 [[buffer(0)]],
     const device uint32_t*  buf1 [[buffer(1)]],
     const device uint32_t*  buf2 [[buffer(2)]],
-    device half*            Y    [[buffer(3)]],
+    device act_t*            Y    [[buffer(3)]],
     constant FdDequantParams& p  [[buffer(4)]],
     uint2 tgid                   [[threadgroup_position_in_grid]],
     uint  sg                     [[simdgroup_index_in_threadgroup]],
@@ -3885,7 +3945,7 @@ kernel void llmoo_gguf_dequant_f16_fast(
     uint t_end  = metal::min(t_beg + tile_g8, n_g8);
     if (t_beg >= t_end) return;
 
-    device half4* y4 = (device half4*)(Y + size_t(local_row) * K);
+    device act4_t* y4 = (device act4_t*)(Y + size_t(local_row) * K);
 
     if (kFmt == 0u) {
         uint n_blk = K >> 5;
@@ -3898,8 +3958,8 @@ kernel void llmoo_gguf_dequant_f16_fast(
             char4 c0 = qs[blk * 8u + sub * 2u];
             char4 c1 = qs[blk * 8u + sub * 2u + 1u];
             uint o4  = blk * 8u + sub * 2u;
-            y4[o4]      = half4(float4(c0) * dv);
-            y4[o4 + 1u] = half4(float4(c1) * dv);
+            y4[o4]      = act4_t(float4(c0) * dv);
+            y4[o4 + 1u] = act4_t(float4(c1) * dv);
         }
     } else if (kFmt == 1u) {
         const device uint32_t* w_row = buf0 + size_t(row) * (K >> 6) * 11u;
@@ -3926,8 +3986,8 @@ kernel void llmoo_gguf_dequant_f16_fast(
                 float(((q4>>20u)&0xFu)|((hb_hi&4u)<<2)),
                 float(((q4>>28u)&0xFu)|((hb_hi&8u)<<1))) * dv + mv;
             uint o4 = blk * 8u + sub;
-            y4[o4]      = half4(vlo);
-            y4[o4 + 4u] = half4(vhi);
+            y4[o4]      = act4_t(vlo);
+            y4[o4 + 4u] = act4_t(vhi);
         }
     } else if (kFmt == 2u) {
         uint n_blk = K >> 5;
@@ -3953,8 +4013,8 @@ kernel void llmoo_gguf_dequant_f16_fast(
                 float(((q4>>20u)&0xFu)|((hb_hi&4u)<<2)),
                 float(((q4>>28u)&0xFu)|((hb_hi&8u)<<1))) * dv + mv;
             uint o4 = blk * 8u + sub;
-            y4[o4]      = half4(vlo);
-            y4[o4 + 4u] = half4(vhi);
+            y4[o4]      = act4_t(vlo);
+            y4[o4 + 4u] = act4_t(vhi);
         }
     } else if (kFmt == 3u || kFmt == 4u) {
         uint n_blk = K >> 5;
@@ -3976,8 +4036,8 @@ kernel void llmoo_gguf_dequant_f16_fast(
             float4 vhi = float4(float((q4>>4u)&0xFu), float((q4>>12u)&0xFu),
                                 float((q4>>20u)&0xFu), float((q4>>28u)&0xFu)) * dv + mv;
             uint o4 = blk * 8u + sub;
-            y4[o4]      = half4(vlo);
-            y4[o4 + 4u] = half4(vhi);
+            y4[o4]      = act4_t(vlo);
+            y4[o4 + 4u] = act4_t(vhi);
         }
     } else if (kFmt == 5u) {
         uint n_sb = K >> 8;
@@ -3998,8 +4058,8 @@ kernel void llmoo_gguf_dequant_f16_fast(
             float4 vhi = float4(float((q4>>4u)&0xFu), float((q4>>12u)&0xFu),
                                 float((q4>>20u)&0xFu), float((q4>>28u)&0xFu)) * d1 - mn1;
             uint o4 = sbi * 64u + (2u * g) * 8u + sub;
-            y4[o4]      = half4(vlo);
-            y4[o4 + 8u] = half4(vhi);
+            y4[o4]      = act4_t(vlo);
+            y4[o4 + 8u] = act4_t(vhi);
         }
     } else if (kFmt == 6u) {
         uint n_sb = K >> 8;
@@ -4028,8 +4088,8 @@ kernel void llmoo_gguf_dequant_f16_fast(
                 float(((q4>>20u)&0xFu)|(((qh4>>(16u+sh1))&1u)<<4)),
                 float(((q4>>28u)&0xFu)|(((qh4>>(24u+sh1))&1u)<<4))) * d1 - mn1;
             uint o4 = sbi * 64u + sh0 * 8u + sub;
-            y4[o4]      = half4(vlo);
-            y4[o4 + 8u] = half4(vhi);
+            y4[o4]      = act4_t(vlo);
+            y4[o4 + 8u] = act4_t(vhi);
         }
     } else if (kFmt == 7u) {
         uint n_sb  = K >> 8;
@@ -4062,8 +4122,8 @@ kernel void llmoo_gguf_dequant_f16_fast(
                 float(((ql4>>20u)&0xFu)|(((qh_hi_b>>16u)&3u)<<4)),
                 float(((ql4>>28u)&0xFu)|(((qh_hi_b>>24u)&3u)<<4))) - 32.0f) * d_hi;
             uint o4 = sbi * 64u + blk * 32u + qpair * 8u + sub;
-            y4[o4]       = half4(vlo);
-            y4[o4 + 16u] = half4(vhi);
+            y4[o4]       = act4_t(vlo);
+            y4[o4 + 16u] = act4_t(vhi);
         }
     } else {
         uint n_sb = K >> 8;
@@ -4089,8 +4149,8 @@ kernel void llmoo_gguf_dequant_f16_fast(
                 float(kvalues_iq4nl[(q4>>20u)&0xFu]),
                 float(kvalues_iq4nl[(q4>>28u)&0xFu])) * dl;
             uint o4 = sbi * 64u + ib * 8u + sub;
-            y4[o4]      = half4(vlo);
-            y4[o4 + 4u] = half4(vhi);
+            y4[o4]      = act4_t(vlo);
+            y4[o4 + 4u] = act4_t(vhi);
         }
     }
 }
@@ -4103,16 +4163,16 @@ kernel void llmoo_gguf_dequant_f16_fast(
 inline void llmoo_nax_mma_16x32x16(
     thread metal::vec<float, 8>& Cn0,
     thread metal::vec<float, 8>& Cn1,
-    const thread metal::vec<half, 8>& A,
-    const thread metal::vec<half, 8>& Bn0,
-    const thread metal::vec<half, 8>& Bn1)
+    const thread metal::vec<act_t, 8>& A,
+    const thread metal::vec<act_t, 8>& Bn0,
+    const thread metal::vec<act_t, 8>& Bn1)
 {
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         16, 32, 16, false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> gemm_op;
-    auto ct_a = gemm_op.template get_left_input_cooperative_tensor<half, half, float>();
-    auto ct_b = gemm_op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto ct_a = gemm_op.template get_left_input_cooperative_tensor<act_t, act_t, float>();
+    auto ct_b = gemm_op.template get_right_input_cooperative_tensor<act_t, act_t, float>();
     auto ct_c = gemm_op.template get_destination_cooperative_tensor<
         metal::remove_addrspace_t<decltype(ct_a)>,
         metal::remove_addrspace_t<decltype(ct_b)>,
@@ -4127,16 +4187,16 @@ inline void llmoo_nax_mma_16x32x16(
 inline void llmoo_nax_mma_16x32x16_nn(
     thread metal::vec<float, 8>& Cn0,
     thread metal::vec<float, 8>& Cn1,
-    const thread metal::vec<half, 8>& A,
-    const thread metal::vec<half, 8>& Bn0,
-    const thread metal::vec<half, 8>& Bn1)
+    const thread metal::vec<act_t, 8>& A,
+    const thread metal::vec<act_t, 8>& Bn0,
+    const thread metal::vec<act_t, 8>& Bn1)
 {
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         16, 32, 16, false, false, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> gemm_op;
-    auto ct_a = gemm_op.template get_left_input_cooperative_tensor<half, half, float>();
-    auto ct_b = gemm_op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto ct_a = gemm_op.template get_left_input_cooperative_tensor<act_t, act_t, float>();
+    auto ct_b = gemm_op.template get_right_input_cooperative_tensor<act_t, act_t, float>();
     auto ct_c = gemm_op.template get_destination_cooperative_tensor<
         metal::remove_addrspace_t<decltype(ct_a)>,
         metal::remove_addrspace_t<decltype(ct_b)>,
@@ -4259,12 +4319,20 @@ inline void llmoo_fetch_k64(
     }
 }
 
+#if LLMOO_ACT_BF16
+inline act4_t llmoo_k64_fma(ushort4 q, float d, float m) { return act4_t(metal::fma(float4(q), d, m)); }
+inline act4_t llmoo_k64_mul(char4 q, float d)            { return act4_t(float4(q) * d); }
+#else
+inline act4_t llmoo_k64_fma(ushort4 q, float d, float m) { return metal::fma(half4(q), half(d), half(m)); }
+inline act4_t llmoo_k64_mul(char4 q, float d)            { return half4(q) * half(d); }
+#endif
+
 inline void llmoo_store_k64(
     uint                   fmt,
     uint                   k0,
     uint                   sub,
     const thread GgufK64Raw& r,
-    threadgroup half4*     dst)
+    threadgroup act4_t*    dst)
 {
     uint blk0 = k0 >> 5;
     if (fmt == 5u) {
@@ -4284,41 +4352,41 @@ inline void llmoo_store_k64(
             sc1 = ((dw >> 8u) & 0xFu) | (((sw >> 14u) & 3u) << 4u);
             mn1 = ((dw >> 12u) & 0xFu) | (((mw >> 14u) & 3u) << 4u);
         }
-        half d0 = half(float(dm.x) * float(sc0)), m0v = -half(float(dm.y) * float(mn0));
-        half d1 = half(float(dm.x) * float(sc1)), m1v = -half(float(dm.y) * float(mn1));
+        float d0 = float(dm.x) * float(sc0), m0v = -(float(dm.y) * float(mn0));
+        float d1 = float(dm.x) * float(sc1), m1v = -(float(dm.y) * float(mn1));
         uint32_t q0 = r.w4, q1 = r.w5;
-        dst[sub * 2u]      = metal::fma(half4(ushort4((q0>>0u)&0xFu, (q0>>8u)&0xFu, (q0>>16u)&0xFu, (q0>>24u)&0xFu)), d0, m0v);
-        dst[sub * 2u + 1u] = metal::fma(half4(ushort4((q1>>0u)&0xFu, (q1>>8u)&0xFu, (q1>>16u)&0xFu, (q1>>24u)&0xFu)), d0, m0v);
-        dst[8u + sub * 2u] = metal::fma(half4(ushort4((q0>>4u)&0xFu, (q0>>12u)&0xFu, (q0>>20u)&0xFu, (q0>>28u)&0xFu)), d1, m1v);
-        dst[9u + sub * 2u] = metal::fma(half4(ushort4((q1>>4u)&0xFu, (q1>>12u)&0xFu, (q1>>20u)&0xFu, (q1>>28u)&0xFu)), d1, m1v);
+        dst[sub * 2u]      = llmoo_k64_fma(ushort4((q0>>0u)&0xFu, (q0>>8u)&0xFu, (q0>>16u)&0xFu, (q0>>24u)&0xFu), d0, m0v);
+        dst[sub * 2u + 1u] = llmoo_k64_fma(ushort4((q1>>0u)&0xFu, (q1>>8u)&0xFu, (q1>>16u)&0xFu, (q1>>24u)&0xFu), d0, m0v);
+        dst[8u + sub * 2u] = llmoo_k64_fma(ushort4((q0>>4u)&0xFu, (q0>>12u)&0xFu, (q0>>20u)&0xFu, (q0>>28u)&0xFu), d1, m1v);
+        dst[9u + sub * 2u] = llmoo_k64_fma(ushort4((q1>>4u)&0xFu, (q1>>12u)&0xFu, (q1>>20u)&0xFu, (q1>>28u)&0xFu), d1, m1v);
     } else if (fmt == 1u) {
         half2 dd  = as_type<half2>(r.w4);
-        half dv0  = dd.x, mv0 = half(-16.0h) * dv0;
-        half dv1  = dd.y, mv1 = half(-16.0h) * dv1;
+        float dv0 = float(dd.x), mv0 = -16.0f * dv0;
+        float dv1 = float(dd.y), mv1 = -16.0f * dv1;
         uint32_t q4a = r.w0, q4b = r.w1, qha = r.w2, qhb = r.w3;
         uint ha_lo = qha >> (sub * 4u);
         uint ha_hi = qha >> (16u + sub * 4u);
         uint hb_lo = qhb >> (sub * 4u);
         uint hb_hi = qhb >> (16u + sub * 4u);
-        dst[sub] = metal::fma(half4(ushort4(
+        dst[sub] = llmoo_k64_fma(ushort4(
             ((q4a>> 0u)&0xFu)|((ha_lo&1u)<<4), ((q4a>> 8u)&0xFu)|((ha_lo&2u)<<3),
-            ((q4a>>16u)&0xFu)|((ha_lo&4u)<<2), ((q4a>>24u)&0xFu)|((ha_lo&8u)<<1))), dv0, mv0);
-        dst[sub + 4u] = metal::fma(half4(ushort4(
+            ((q4a>>16u)&0xFu)|((ha_lo&4u)<<2), ((q4a>>24u)&0xFu)|((ha_lo&8u)<<1)), dv0, mv0);
+        dst[sub + 4u] = llmoo_k64_fma(ushort4(
             ((q4a>> 4u)&0xFu)|((ha_hi&1u)<<4), ((q4a>>12u)&0xFu)|((ha_hi&2u)<<3),
-            ((q4a>>20u)&0xFu)|((ha_hi&4u)<<2), ((q4a>>28u)&0xFu)|((ha_hi&8u)<<1))), dv0, mv0);
-        dst[8u + sub] = metal::fma(half4(ushort4(
+            ((q4a>>20u)&0xFu)|((ha_hi&4u)<<2), ((q4a>>28u)&0xFu)|((ha_hi&8u)<<1)), dv0, mv0);
+        dst[8u + sub] = llmoo_k64_fma(ushort4(
             ((q4b>> 0u)&0xFu)|((hb_lo&1u)<<4), ((q4b>> 8u)&0xFu)|((hb_lo&2u)<<3),
-            ((q4b>>16u)&0xFu)|((hb_lo&4u)<<2), ((q4b>>24u)&0xFu)|((hb_lo&8u)<<1))), dv1, mv1);
-        dst[12u + sub] = metal::fma(half4(ushort4(
+            ((q4b>>16u)&0xFu)|((hb_lo&4u)<<2), ((q4b>>24u)&0xFu)|((hb_lo&8u)<<1)), dv1, mv1);
+        dst[12u + sub] = llmoo_k64_fma(ushort4(
             ((q4b>> 4u)&0xFu)|((hb_hi&1u)<<4), ((q4b>>12u)&0xFu)|((hb_hi&2u)<<3),
-            ((q4b>>20u)&0xFu)|((hb_hi&4u)<<2), ((q4b>>28u)&0xFu)|((hb_hi&8u)<<1))), dv1, mv1);
+            ((q4b>>20u)&0xFu)|((hb_hi&4u)<<2), ((q4b>>28u)&0xFu)|((hb_hi&8u)<<1)), dv1, mv1);
     } else if (fmt == 0u) {
         half2 dd  = as_type<half2>(r.w4);
-        half dv0  = dd.x, dv1 = dd.y;
-        dst[sub * 2u]      = half4(as_type<char4>(r.w0)) * dv0;
-        dst[sub * 2u + 1u] = half4(as_type<char4>(r.w1)) * dv0;
-        dst[8u + sub * 2u] = half4(as_type<char4>(r.w2)) * dv1;
-        dst[9u + sub * 2u] = half4(as_type<char4>(r.w3)) * dv1;
+        float dv0 = float(dd.x), dv1 = float(dd.y);
+        dst[sub * 2u]      = llmoo_k64_mul(as_type<char4>(r.w0), dv0);
+        dst[sub * 2u + 1u] = llmoo_k64_mul(as_type<char4>(r.w1), dv0);
+        dst[8u + sub * 2u] = llmoo_k64_mul(as_type<char4>(r.w2), dv1);
+        dst[9u + sub * 2u] = llmoo_k64_mul(as_type<char4>(r.w3), dv1);
     } else if (fmt == 7u) {
         uint sb_sub0 = blk0 & 7u;
         uint qpart0  = sb_sub0 & 3u;
@@ -4330,23 +4398,23 @@ inline void llmoo_store_k64(
         int8_t sc1   = as_type<char>(uchar((r.w7 >> 8) & 0xFFu));
         float d_sc0  = dv * float(sc0);
         float d_sc1  = dv * float(sc1);
-        half h0 = half(d_sc0), m0v = half(-32.0f * d_sc0);
-        half h1 = half(d_sc1), m1v = half(-32.0f * d_sc1);
+        float m0v    = -32.0f * d_sc0;
+        float m1v    = -32.0f * d_sc1;
         uint32_t ql0a = r.w0, ql1a = r.w1, ql0b = r.w2, ql1b = r.w3;
         uint32_t qh0a = r.w4 >> qh_sh0, qh1a = r.w5 >> qh_sh0;
         uint32_t qh0b = r.w4 >> qh_sh1, qh1b = r.w5 >> qh_sh1;
-        dst[sub * 2u] = metal::fma(half4(ushort4(
+        dst[sub * 2u] = llmoo_k64_fma(ushort4(
             ((ql0a>>( 0u+ql_sh))&0xFu)|(((qh0a>> 0u)&3u)<<4), ((ql0a>>( 8u+ql_sh))&0xFu)|(((qh0a>> 8u)&3u)<<4),
-            ((ql0a>>(16u+ql_sh))&0xFu)|(((qh0a>>16u)&3u)<<4), ((ql0a>>(24u+ql_sh))&0xFu)|(((qh0a>>24u)&3u)<<4))), h0, m0v);
-        dst[sub * 2u + 1u] = metal::fma(half4(ushort4(
+            ((ql0a>>(16u+ql_sh))&0xFu)|(((qh0a>>16u)&3u)<<4), ((ql0a>>(24u+ql_sh))&0xFu)|(((qh0a>>24u)&3u)<<4)), d_sc0, m0v);
+        dst[sub * 2u + 1u] = llmoo_k64_fma(ushort4(
             ((ql1a>>( 0u+ql_sh))&0xFu)|(((qh1a>> 0u)&3u)<<4), ((ql1a>>( 8u+ql_sh))&0xFu)|(((qh1a>> 8u)&3u)<<4),
-            ((ql1a>>(16u+ql_sh))&0xFu)|(((qh1a>>16u)&3u)<<4), ((ql1a>>(24u+ql_sh))&0xFu)|(((qh1a>>24u)&3u)<<4))), h0, m0v);
-        dst[8u + sub * 2u] = metal::fma(half4(ushort4(
+            ((ql1a>>(16u+ql_sh))&0xFu)|(((qh1a>>16u)&3u)<<4), ((ql1a>>(24u+ql_sh))&0xFu)|(((qh1a>>24u)&3u)<<4)), d_sc0, m0v);
+        dst[8u + sub * 2u] = llmoo_k64_fma(ushort4(
             ((ql0b>>( 0u+ql_sh))&0xFu)|(((qh0b>> 0u)&3u)<<4), ((ql0b>>( 8u+ql_sh))&0xFu)|(((qh0b>> 8u)&3u)<<4),
-            ((ql0b>>(16u+ql_sh))&0xFu)|(((qh0b>>16u)&3u)<<4), ((ql0b>>(24u+ql_sh))&0xFu)|(((qh0b>>24u)&3u)<<4))), h1, m1v);
-        dst[9u + sub * 2u] = metal::fma(half4(ushort4(
+            ((ql0b>>(16u+ql_sh))&0xFu)|(((qh0b>>16u)&3u)<<4), ((ql0b>>(24u+ql_sh))&0xFu)|(((qh0b>>24u)&3u)<<4)), d_sc1, m1v);
+        dst[9u + sub * 2u] = llmoo_k64_fma(ushort4(
             ((ql1b>>( 0u+ql_sh))&0xFu)|(((qh1b>> 0u)&3u)<<4), ((ql1b>>( 8u+ql_sh))&0xFu)|(((qh1b>> 8u)&3u)<<4),
-            ((ql1b>>(16u+ql_sh))&0xFu)|(((qh1b>>16u)&3u)<<4), ((ql1b>>(24u+ql_sh))&0xFu)|(((qh1b>>24u)&3u)<<4))), h1, m1v);
+            ((ql1b>>(16u+ql_sh))&0xFu)|(((qh1b>>16u)&3u)<<4), ((ql1b>>(24u+ql_sh))&0xFu)|(((qh1b>>24u)&3u)<<4)), d_sc1, m1v);
     } else if (fmt == 6u) {
         uint g   = (blk0 & 7u) >> 1;
         uint sh0 = 2u * g, sh1 = sh0 + 1u;
@@ -4357,22 +4425,22 @@ inline void llmoo_store_k64(
         float d0 = float(dm.x) * float(sc0), m0v = float(dm.y) * float(mn0);
         float d1 = float(dm.x) * float(sc1), m1v = float(dm.y) * float(mn1);
         uint32_t qh0 = r.w4, qh1 = r.w5, q0 = r.w6, q1 = r.w7;
-        dst[sub * 2u] = half4(float4(
+        dst[sub * 2u] = act4_t(float4(
             float(((q0>> 0u)&0xFu)|(((qh0>>( 0u+sh0))&1u)<<4)),
             float(((q0>> 8u)&0xFu)|(((qh0>>( 8u+sh0))&1u)<<4)),
             float(((q0>>16u)&0xFu)|(((qh0>>(16u+sh0))&1u)<<4)),
             float(((q0>>24u)&0xFu)|(((qh0>>(24u+sh0))&1u)<<4))) * d0 - m0v);
-        dst[sub * 2u + 1u] = half4(float4(
+        dst[sub * 2u + 1u] = act4_t(float4(
             float(((q1>> 0u)&0xFu)|(((qh1>>( 0u+sh0))&1u)<<4)),
             float(((q1>> 8u)&0xFu)|(((qh1>>( 8u+sh0))&1u)<<4)),
             float(((q1>>16u)&0xFu)|(((qh1>>(16u+sh0))&1u)<<4)),
             float(((q1>>24u)&0xFu)|(((qh1>>(24u+sh0))&1u)<<4))) * d0 - m0v);
-        dst[8u + sub * 2u] = half4(float4(
+        dst[8u + sub * 2u] = act4_t(float4(
             float(((q0>> 4u)&0xFu)|(((qh0>>( 0u+sh1))&1u)<<4)),
             float(((q0>>12u)&0xFu)|(((qh0>>( 8u+sh1))&1u)<<4)),
             float(((q0>>20u)&0xFu)|(((qh0>>(16u+sh1))&1u)<<4)),
             float(((q0>>28u)&0xFu)|(((qh0>>(24u+sh1))&1u)<<4))) * d1 - m1v);
-        dst[9u + sub * 2u] = half4(float4(
+        dst[9u + sub * 2u] = act4_t(float4(
             float(((q1>> 4u)&0xFu)|(((qh1>>( 0u+sh1))&1u)<<4)),
             float(((q1>>12u)&0xFu)|(((qh1>>( 8u+sh1))&1u)<<4)),
             float(((q1>>20u)&0xFu)|(((qh1>>(16u+sh1))&1u)<<4)),
@@ -4383,22 +4451,22 @@ inline void llmoo_store_k64(
         float dv1 = float(dm1.x), mv1 = float(dm1.y);
         uint ha_lo = r.w2 >> (sub * 4u), ha_hi = r.w2 >> (16u + sub * 4u);
         uint hb_lo = r.w3 >> (sub * 4u), hb_hi = r.w3 >> (16u + sub * 4u);
-        dst[sub] = half4(float4(
+        dst[sub] = act4_t(float4(
             float(((r.w0>> 0u)&0xFu)|((ha_lo&1u)<<4)),
             float(((r.w0>> 8u)&0xFu)|((ha_lo&2u)<<3)),
             float(((r.w0>>16u)&0xFu)|((ha_lo&4u)<<2)),
             float(((r.w0>>24u)&0xFu)|((ha_lo&8u)<<1))) * dv0 + mv0);
-        dst[sub + 4u] = half4(float4(
+        dst[sub + 4u] = act4_t(float4(
             float(((r.w0>> 4u)&0xFu)|((ha_hi&1u)<<4)),
             float(((r.w0>>12u)&0xFu)|((ha_hi&2u)<<3)),
             float(((r.w0>>20u)&0xFu)|((ha_hi&4u)<<2)),
             float(((r.w0>>28u)&0xFu)|((ha_hi&8u)<<1))) * dv0 + mv0);
-        dst[8u + sub] = half4(float4(
+        dst[8u + sub] = act4_t(float4(
             float(((r.w1>> 0u)&0xFu)|((hb_lo&1u)<<4)),
             float(((r.w1>> 8u)&0xFu)|((hb_lo&2u)<<3)),
             float(((r.w1>>16u)&0xFu)|((hb_lo&4u)<<2)),
             float(((r.w1>>24u)&0xFu)|((hb_lo&8u)<<1))) * dv1 + mv1);
-        dst[12u + sub] = half4(float4(
+        dst[12u + sub] = act4_t(float4(
             float(((r.w1>> 4u)&0xFu)|((hb_hi&1u)<<4)),
             float(((r.w1>>12u)&0xFu)|((hb_hi&2u)<<3)),
             float(((r.w1>>20u)&0xFu)|((hb_hi&4u)<<2)),
@@ -4414,10 +4482,10 @@ inline void llmoo_store_k64(
             dv0 = float(dm0.x); mv0 = float(dm0.y);
             dv1 = float(dm1.x); mv1 = float(dm1.y);
         }
-        dst[sub]       = half4(float4(float((r.w0>> 0u)&0xFu), float((r.w0>> 8u)&0xFu), float((r.w0>>16u)&0xFu), float((r.w0>>24u)&0xFu)) * dv0 + mv0);
-        dst[sub + 4u]  = half4(float4(float((r.w0>> 4u)&0xFu), float((r.w0>>12u)&0xFu), float((r.w0>>20u)&0xFu), float((r.w0>>28u)&0xFu)) * dv0 + mv0);
-        dst[8u + sub]  = half4(float4(float((r.w1>> 0u)&0xFu), float((r.w1>> 8u)&0xFu), float((r.w1>>16u)&0xFu), float((r.w1>>24u)&0xFu)) * dv1 + mv1);
-        dst[12u + sub] = half4(float4(float((r.w1>> 4u)&0xFu), float((r.w1>>12u)&0xFu), float((r.w1>>20u)&0xFu), float((r.w1>>28u)&0xFu)) * dv1 + mv1);
+        dst[sub]       = act4_t(float4(float((r.w0>> 0u)&0xFu), float((r.w0>> 8u)&0xFu), float((r.w0>>16u)&0xFu), float((r.w0>>24u)&0xFu)) * dv0 + mv0);
+        dst[sub + 4u]  = act4_t(float4(float((r.w0>> 4u)&0xFu), float((r.w0>>12u)&0xFu), float((r.w0>>20u)&0xFu), float((r.w0>>28u)&0xFu)) * dv0 + mv0);
+        dst[8u + sub]  = act4_t(float4(float((r.w1>> 0u)&0xFu), float((r.w1>> 8u)&0xFu), float((r.w1>>16u)&0xFu), float((r.w1>>24u)&0xFu)) * dv1 + mv1);
+        dst[12u + sub] = act4_t(float4(float((r.w1>> 4u)&0xFu), float((r.w1>>12u)&0xFu), float((r.w1>>20u)&0xFu), float((r.w1>>28u)&0xFu)) * dv1 + mv1);
     } else {
         uint ib0 = blk0 & 7u;
         float d_val = float(as_type<half>(ushort(r.w0 & 0xFFFFu)));
@@ -4426,16 +4494,16 @@ inline void llmoo_store_k64(
         uint ls1 = ((r.w1 >> (4u * (ib0 + 1u))) & 0xFu) | (((sh >> (2u * (ib0 + 1u))) & 3u) << 4);
         float dl0 = d_val * float(int(ls0) - 32);
         float dl1 = d_val * float(int(ls1) - 32);
-        dst[sub] = half4(float4(
+        dst[sub] = act4_t(float4(
             float(kvalues_iq4nl[(r.w2>> 0u)&0xFu]), float(kvalues_iq4nl[(r.w2>> 8u)&0xFu]),
             float(kvalues_iq4nl[(r.w2>>16u)&0xFu]), float(kvalues_iq4nl[(r.w2>>24u)&0xFu])) * dl0);
-        dst[sub + 4u] = half4(float4(
+        dst[sub + 4u] = act4_t(float4(
             float(kvalues_iq4nl[(r.w2>> 4u)&0xFu]), float(kvalues_iq4nl[(r.w2>>12u)&0xFu]),
             float(kvalues_iq4nl[(r.w2>>20u)&0xFu]), float(kvalues_iq4nl[(r.w2>>28u)&0xFu])) * dl0);
-        dst[8u + sub] = half4(float4(
+        dst[8u + sub] = act4_t(float4(
             float(kvalues_iq4nl[(r.w3>> 0u)&0xFu]), float(kvalues_iq4nl[(r.w3>> 8u)&0xFu]),
             float(kvalues_iq4nl[(r.w3>>16u)&0xFu]), float(kvalues_iq4nl[(r.w3>>24u)&0xFu])) * dl1);
-        dst[12u + sub] = half4(float4(
+        dst[12u + sub] = act4_t(float4(
             float(kvalues_iq4nl[(r.w3>> 4u)&0xFu]), float(kvalues_iq4nl[(r.w3>>12u)&0xFu]),
             float(kvalues_iq4nl[(r.w3>>20u)&0xFu]), float(kvalues_iq4nl[(r.w3>>28u)&0xFu])) * dl1);
     }
@@ -4451,12 +4519,12 @@ inline float llmoo_act_gateup(float g, float u, uint act_mode) {
 #endif
 
 kernel void llmoo_gguf_qmm_64x64(
-    device half*           X    [[buffer(0)]],
+    device act_t*           X    [[buffer(0)]],
     const device uint32_t* buf0 [[buffer(1)]],
     const device uint32_t* buf1 [[buffer(2)]],
     const device uint32_t* buf2 [[buffer(3)]],
-    const device half*     bias [[buffer(4)]],
-    device half*           Y    [[buffer(5)]],
+    const device act_t*     bias [[buffer(4)]],
+    device act_t*           Y    [[buffer(5)]],
     constant FdQmmParams&  p    [[buffer(6)]],
     uint2 tgid                  [[threadgroup_position_in_grid]],
     uint  lid                   [[thread_index_in_threadgroup]],
@@ -4471,7 +4539,7 @@ kernel void llmoo_gguf_qmm_64x64(
     if (m0 >= p.M || n0 >= p.N) return;
 
     constexpr int BK_PAD = 72;
-    threadgroup half Ws[2][64 * BK_PAD] __attribute__((aligned(16)));
+    threadgroup act_t Ws[2][64 * BK_PAD] __attribute__((aligned(16)));
 
     uint qid    = lane >> 2;
     uint fm     = ((qid & 4u) | ((lane >> 1) & 3u));
@@ -4496,9 +4564,9 @@ kernel void llmoo_gguf_qmm_64x64(
         16, 64, 64, false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-    using tA_s = tensor<device half, extents<int, 64, 16>, tensor_inline>;
-    using tA_d = tensor<device half, dextents<int, 2>, tensor_inline>;
-    using tB_t = tensor<threadgroup half, extents<int, 64, 64>, tensor_inline>;
+    using tA_s = tensor<device act_t, extents<int, 64, 16>, tensor_inline>;
+    using tA_d = tensor<device act_t, dextents<int, 2>, tensor_inline>;
+    using tB_t = tensor<threadgroup act_t, extents<int, 64, 64>, tensor_inline>;
     auto ct0 = op.template get_destination_cooperative_tensor<tA_s, tB_t, float>();
     auto ct1 = op.template get_destination_cooperative_tensor<tA_s, tB_t, float>();
     #pragma clang loop unroll(full)
@@ -4507,16 +4575,16 @@ kernel void llmoo_gguf_qmm_64x64(
     GgufK64Raw raw0, raw1;
     llmoo_fetch_k64(kFmt, row_w0, 0u, K, sub, buf0, buf1, buf2, raw0);
     llmoo_fetch_k64(kFmt, row_w1, 0u, K, sub, buf0, buf1, buf2, raw1);
-    llmoo_store_k64(kFmt, 0u, sub, raw0, (threadgroup half4*)(&Ws[0][r_b * BK_PAD]));
-    llmoo_store_k64(kFmt, 0u, sub, raw1, (threadgroup half4*)(&Ws[0][(r_b + 32u) * BK_PAD]));
+    llmoo_store_k64(kFmt, 0u, sub, raw0, (threadgroup act4_t*)(&Ws[0][r_b * BK_PAD]));
+    llmoo_store_k64(kFmt, 0u, sub, raw1, (threadgroup act4_t*)(&Ws[0][(r_b + 32u) * BK_PAD]));
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint m_sg0 = m0 + sg_off;
     uint m_sg1 = m_sg0 + 16u;
     int  rem0  = int(p.M) - int(m_sg0);
     int  rem1  = int(p.M) - int(m_sg1);
-    device half* x_sg0 = X + size_t(rem0 > 0 ? m_sg0 : 0u) * K;
-    device half* x_sg1 = X + size_t(rem1 > 0 ? m_sg1 : 0u) * K;
+    device act_t* x_sg0 = X + size_t(rem0 > 0 ? m_sg0 : 0u) * K;
+    device act_t* x_sg1 = X + size_t(rem1 > 0 ? m_sg1 : 0u) * K;
 
     for (uint k0 = 0u, it = 0u; k0 < K; k0 += 64u, ++it) {
         const bool more = (k0 + 64u < K);
@@ -4543,8 +4611,8 @@ kernel void llmoo_gguf_qmm_64x64(
         }
         if (more) {
             uint nb = (it + 1u) & 1u;
-            llmoo_store_k64(kFmt, k0 + 64u, sub, raw0, (threadgroup half4*)(&Ws[nb][r_b * BK_PAD]));
-            llmoo_store_k64(kFmt, k0 + 64u, sub, raw1, (threadgroup half4*)(&Ws[nb][(r_b + 32u) * BK_PAD]));
+            llmoo_store_k64(kFmt, k0 + 64u, sub, raw0, (threadgroup act4_t*)(&Ws[nb][r_b * BK_PAD]));
+            llmoo_store_k64(kFmt, k0 + 64u, sub, raw1, (threadgroup act4_t*)(&Ws[nb][(r_b + 32u) * BK_PAD]));
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
@@ -4554,20 +4622,20 @@ kernel void llmoo_gguf_qmm_64x64(
     for (uint n = 0u; n < 4u; ++n) {
         uint c_base = n0 + n * 16u + fn;
         if (aligned_n) {
-            float4 bv = has_bias ? float4(*(const device half4*)(bias + c_base)) : float4(0.0f);
-            if (v_r0) *(device half4*)(Y + size_t(r0_m) * p.N + c_base) = half4(float4(ct0[n*8+0], ct0[n*8+1], ct0[n*8+2], ct0[n*8+3]) + bv);
-            if (v_r1) *(device half4*)(Y + size_t(r1_m) * p.N + c_base) = half4(float4(ct0[n*8+4], ct0[n*8+5], ct0[n*8+6], ct0[n*8+7]) + bv);
-            if (v_r2) *(device half4*)(Y + size_t(r2_m) * p.N + c_base) = half4(float4(ct1[n*8+0], ct1[n*8+1], ct1[n*8+2], ct1[n*8+3]) + bv);
-            if (v_r3) *(device half4*)(Y + size_t(r3_m) * p.N + c_base) = half4(float4(ct1[n*8+4], ct1[n*8+5], ct1[n*8+6], ct1[n*8+7]) + bv);
+            float4 bv = has_bias ? float4(*(const device act4_t*)(bias + c_base)) : float4(0.0f);
+            if (v_r0) *(device act4_t*)(Y + size_t(r0_m) * p.N + c_base) = act4_t(float4(ct0[n*8+0], ct0[n*8+1], ct0[n*8+2], ct0[n*8+3]) + bv);
+            if (v_r1) *(device act4_t*)(Y + size_t(r1_m) * p.N + c_base) = act4_t(float4(ct0[n*8+4], ct0[n*8+5], ct0[n*8+6], ct0[n*8+7]) + bv);
+            if (v_r2) *(device act4_t*)(Y + size_t(r2_m) * p.N + c_base) = act4_t(float4(ct1[n*8+0], ct1[n*8+1], ct1[n*8+2], ct1[n*8+3]) + bv);
+            if (v_r3) *(device act4_t*)(Y + size_t(r3_m) * p.N + c_base) = act4_t(float4(ct1[n*8+4], ct1[n*8+5], ct1[n*8+6], ct1[n*8+7]) + bv);
         } else {
             for (uint c = 0u; c < 4u; ++c) {
                 uint gn = c_base + c;
                 if (gn < p.N) {
                     float bv = has_bias ? float(bias[gn]) : 0.0f;
-                    if (v_r0) Y[size_t(r0_m) * p.N + gn] = half(ct0[n*8 + c] + bv);
-                    if (v_r1) Y[size_t(r1_m) * p.N + gn] = half(ct0[n*8 + 4u + c] + bv);
-                    if (v_r2) Y[size_t(r2_m) * p.N + gn] = half(ct1[n*8 + c] + bv);
-                    if (v_r3) Y[size_t(r3_m) * p.N + gn] = half(ct1[n*8 + 4u + c] + bv);
+                    if (v_r0) Y[size_t(r0_m) * p.N + gn] = act_t(ct0[n*8 + c] + bv);
+                    if (v_r1) Y[size_t(r1_m) * p.N + gn] = act_t(ct0[n*8 + 4u + c] + bv);
+                    if (v_r2) Y[size_t(r2_m) * p.N + gn] = act_t(ct1[n*8 + c] + bv);
+                    if (v_r3) Y[size_t(r3_m) * p.N + gn] = act_t(ct1[n*8 + 4u + c] + bv);
                 }
             }
         }
@@ -4580,12 +4648,12 @@ kernel void llmoo_gguf_qmm_64x64(
 
 // High-occupancy double-buffered staged direct-tensor_inline BM=64/128, BN=32, BK=64 NAX QMM (9 KB TG -> 3 TGs/core!)
 kernel void llmoo_gguf_qmm_64x32(
-    device half*           X    [[buffer(0)]],
+    device act_t*           X    [[buffer(0)]],
     const device uint32_t* buf0 [[buffer(1)]],
     const device uint32_t* buf1 [[buffer(2)]],
     const device uint32_t* buf2 [[buffer(3)]],
-    const device half*     bias [[buffer(4)]],
-    device half*           Y    [[buffer(5)]],
+    const device act_t*     bias [[buffer(4)]],
+    device act_t*           Y    [[buffer(5)]],
     constant FdQmmParams&  p    [[buffer(6)]],
     uint2 tgid                  [[threadgroup_position_in_grid]],
     uint  lid                   [[thread_index_in_threadgroup]],
@@ -4600,7 +4668,7 @@ kernel void llmoo_gguf_qmm_64x32(
     if (m0 >= p.M || n0 >= p.N) return;
 
     constexpr int BK_PAD = 72;
-    threadgroup half Ws[2][32 * BK_PAD] __attribute__((aligned(16)));
+    threadgroup act_t Ws[2][32 * BK_PAD] __attribute__((aligned(16)));
 
     uint qid    = lane >> 2;
     uint fm     = ((qid & 4u) | ((lane >> 1) & 3u));
@@ -4624,9 +4692,9 @@ kernel void llmoo_gguf_qmm_64x32(
         16, 32, 64, false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-    using tA_s = tensor<device half, extents<int, 64, 16>, tensor_inline>;
-    using tA_d = tensor<device half, dextents<int, 2>, tensor_inline>;
-    using tB_t = tensor<threadgroup half, extents<int, 64, 32>, tensor_inline>;
+    using tA_s = tensor<device act_t, extents<int, 64, 16>, tensor_inline>;
+    using tA_d = tensor<device act_t, dextents<int, 2>, tensor_inline>;
+    using tB_t = tensor<threadgroup act_t, extents<int, 64, 32>, tensor_inline>;
     auto ct0 = op.template get_destination_cooperative_tensor<tA_s, tB_t, float>();
     auto ct1 = op.template get_destination_cooperative_tensor<tA_s, tB_t, float>();
     #pragma clang loop unroll(full)
@@ -4634,15 +4702,15 @@ kernel void llmoo_gguf_qmm_64x32(
 
     GgufK64Raw raw0;
     llmoo_fetch_k64(kFmt, row_w, 0u, K, sub, buf0, buf1, buf2, raw0);
-    llmoo_store_k64(kFmt, 0u, sub, raw0, (threadgroup half4*)(&Ws[0][n_loc * BK_PAD]));
+    llmoo_store_k64(kFmt, 0u, sub, raw0, (threadgroup act4_t*)(&Ws[0][n_loc * BK_PAD]));
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint m_sg0 = m0 + sg_off;
     uint m_sg1 = m_sg0 + 16u;
     int  rem0  = int(p.M) - int(m_sg0);
     int  rem1  = int(p.M) - int(m_sg1);
-    device half* x_sg0 = X + size_t(rem0 > 0 ? m_sg0 : 0u) * K;
-    device half* x_sg1 = X + size_t(rem1 > 0 ? m_sg1 : 0u) * K;
+    device act_t* x_sg0 = X + size_t(rem0 > 0 ? m_sg0 : 0u) * K;
+    device act_t* x_sg1 = X + size_t(rem1 > 0 ? m_sg1 : 0u) * K;
 
     for (uint k0 = 0u, it = 0u; k0 < K; k0 += 64u, ++it) {
         const bool more = (k0 + 64u < K);
@@ -4665,7 +4733,7 @@ kernel void llmoo_gguf_qmm_64x32(
             }
         }
         if (more) {
-            llmoo_store_k64(kFmt, k0 + 64u, sub, raw0, (threadgroup half4*)(&Ws[(it + 1u) & 1u][n_loc * BK_PAD]));
+            llmoo_store_k64(kFmt, k0 + 64u, sub, raw0, (threadgroup act4_t*)(&Ws[(it + 1u) & 1u][n_loc * BK_PAD]));
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
@@ -4675,20 +4743,20 @@ kernel void llmoo_gguf_qmm_64x32(
     for (uint n = 0u; n < 2u; ++n) {
         uint c_base = n0 + n * 16u + fn;
         if (aligned_n) {
-            float4 bv = has_bias ? float4(*(const device half4*)(bias + c_base)) : float4(0.0f);
-            if (v_r0) *(device half4*)(Y + size_t(r0_m) * p.N + c_base) = half4(float4(ct0[n*8+0], ct0[n*8+1], ct0[n*8+2], ct0[n*8+3]) + bv);
-            if (v_r1) *(device half4*)(Y + size_t(r1_m) * p.N + c_base) = half4(float4(ct0[n*8+4], ct0[n*8+5], ct0[n*8+6], ct0[n*8+7]) + bv);
-            if (v_r2) *(device half4*)(Y + size_t(r2_m) * p.N + c_base) = half4(float4(ct1[n*8+0], ct1[n*8+1], ct1[n*8+2], ct1[n*8+3]) + bv);
-            if (v_r3) *(device half4*)(Y + size_t(r3_m) * p.N + c_base) = half4(float4(ct1[n*8+4], ct1[n*8+5], ct1[n*8+6], ct1[n*8+7]) + bv);
+            float4 bv = has_bias ? float4(*(const device act4_t*)(bias + c_base)) : float4(0.0f);
+            if (v_r0) *(device act4_t*)(Y + size_t(r0_m) * p.N + c_base) = act4_t(float4(ct0[n*8+0], ct0[n*8+1], ct0[n*8+2], ct0[n*8+3]) + bv);
+            if (v_r1) *(device act4_t*)(Y + size_t(r1_m) * p.N + c_base) = act4_t(float4(ct0[n*8+4], ct0[n*8+5], ct0[n*8+6], ct0[n*8+7]) + bv);
+            if (v_r2) *(device act4_t*)(Y + size_t(r2_m) * p.N + c_base) = act4_t(float4(ct1[n*8+0], ct1[n*8+1], ct1[n*8+2], ct1[n*8+3]) + bv);
+            if (v_r3) *(device act4_t*)(Y + size_t(r3_m) * p.N + c_base) = act4_t(float4(ct1[n*8+4], ct1[n*8+5], ct1[n*8+6], ct1[n*8+7]) + bv);
         } else {
             for (uint c = 0u; c < 4u; ++c) {
                 uint gn = c_base + c;
                 if (gn < p.N) {
                     float bv = has_bias ? float(bias[gn]) : 0.0f;
-                    if (v_r0) Y[size_t(r0_m) * p.N + gn] = half(ct0[n*8 + c] + bv);
-                    if (v_r1) Y[size_t(r1_m) * p.N + gn] = half(ct0[n*8 + 4u + c] + bv);
-                    if (v_r2) Y[size_t(r2_m) * p.N + gn] = half(ct1[n*8 + c] + bv);
-                    if (v_r3) Y[size_t(r3_m) * p.N + gn] = half(ct1[n*8 + 4u + c] + bv);
+                    if (v_r0) Y[size_t(r0_m) * p.N + gn] = act_t(ct0[n*8 + c] + bv);
+                    if (v_r1) Y[size_t(r1_m) * p.N + gn] = act_t(ct0[n*8 + 4u + c] + bv);
+                    if (v_r2) Y[size_t(r2_m) * p.N + gn] = act_t(ct1[n*8 + c] + bv);
+                    if (v_r3) Y[size_t(r3_m) * p.N + gn] = act_t(ct1[n*8 + 4u + c] + bv);
                 }
             }
         }
@@ -4703,7 +4771,7 @@ kernel void llmoo_gguf_qmm_64x32(
 // 13b. Split-K Direct-tensor_inline Double-Buffered BM=64, BN=32, BK=64 NAX QMM
 // ============================================================================
 kernel void llmoo_gguf_qmm_64x32_splitk(
-    device half*                X       [[buffer(0)]],
+    device act_t*                X       [[buffer(0)]],
     const device uint32_t*      buf0    [[buffer(1)]],
     const device uint32_t*      buf1    [[buffer(2)]],
     const device uint32_t*      buf2    [[buffer(3)]],
@@ -4723,7 +4791,7 @@ kernel void llmoo_gguf_qmm_64x32_splitk(
     if (m0 >= p.M || n0 >= p.N || k_beg >= k_end) return;
 
     constexpr int BK_PAD = 72;
-    threadgroup half Ws[2][32 * BK_PAD] __attribute__((aligned(16)));
+    threadgroup act_t Ws[2][32 * BK_PAD] __attribute__((aligned(16)));
 
     uint qid    = lane >> 2;
     uint fm     = ((qid & 4u) | ((lane >> 1) & 3u));
@@ -4744,19 +4812,19 @@ kernel void llmoo_gguf_qmm_64x32_splitk(
         16, 32, 64, false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-    using tA_s = tensor<device half, extents<int, 64, 16>, tensor_inline>;
-    using tA_d = tensor<device half, dextents<int, 2>, tensor_inline>;
-    using tB_t = tensor<threadgroup half, extents<int, 64, 32>, tensor_inline>;
+    using tA_s = tensor<device act_t, extents<int, 64, 16>, tensor_inline>;
+    using tA_d = tensor<device act_t, dextents<int, 2>, tensor_inline>;
+    using tB_t = tensor<threadgroup act_t, extents<int, 64, 32>, tensor_inline>;
     auto ct0 = op.template get_destination_cooperative_tensor<tA_s, tB_t, float>();
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < ct0.get_capacity(); ++i) ct0[i] = 0.0f;
 
     GgufK64Raw raw0;
     llmoo_fetch_k64(kFmt, row_w, k_beg, K, sub, buf0, buf1, buf2, raw0);
-    llmoo_store_k64(kFmt, k_beg, sub, raw0, (threadgroup half4*)(&Ws[0][n_loc * BK_PAD]));
+    llmoo_store_k64(kFmt, k_beg, sub, raw0, (threadgroup act4_t*)(&Ws[0][n_loc * BK_PAD]));
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    device half* x_sg = X + size_t(rem0 > 0 ? m_sg : 0u) * K;
+    device act_t* x_sg = X + size_t(rem0 > 0 ? m_sg : 0u) * K;
     for (uint k0 = k_beg, it = 0u; k0 < k_end; k0 += 64u, ++it) {
         const bool more = (k0 + 64u < k_end);
         if (more) llmoo_fetch_k64(kFmt, row_w, k0 + 64u, K, sub, buf0, buf1, buf2, raw0);
@@ -4769,7 +4837,7 @@ kernel void llmoo_gguf_qmm_64x32_splitk(
             op.run(tA0, tB, ct0);
         }
         if (more) {
-            llmoo_store_k64(kFmt, k0 + 64u, sub, raw0, (threadgroup half4*)(&Ws[(it + 1u) & 1u][n_loc * BK_PAD]));
+            llmoo_store_k64(kFmt, k0 + 64u, sub, raw0, (threadgroup act4_t*)(&Ws[(it + 1u) & 1u][n_loc * BK_PAD]));
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
@@ -4800,8 +4868,8 @@ kernel void llmoo_gguf_qmm_64x32_splitk(
 
 kernel void llmoo_splitk_reduce_f16(
     const device float*            partial [[buffer(0)]],
-    const device half*             bias    [[buffer(1)]],
-    device half*                   Y       [[buffer(2)]],
+    const device act_t*             bias    [[buffer(1)]],
+    device act_t*                   Y       [[buffer(2)]],
     constant FdSplitKReduceParams& p       [[buffer(3)]],
     uint gid                               [[thread_position_in_grid]])
 {
@@ -4814,13 +4882,13 @@ kernel void llmoo_splitk_reduce_f16(
     if (p.has_bias != 0u) {
         acc += float(bias[gid % p.N]);
     }
-    Y[gid] = half(acc);
+    Y[gid] = act_t(acc);
 }
 
 kernel void llmoo_splitk_reduce_f16_v4(
     const device float4*           partial [[buffer(0)]],
-    const device half4*            bias    [[buffer(1)]],
-    device half4*                  Y       [[buffer(2)]],
+    const device act4_t*            bias    [[buffer(1)]],
+    device act4_t*                  Y       [[buffer(2)]],
     constant FdSplitKReduceParams& p       [[buffer(3)]],
     uint gid                               [[thread_position_in_grid]])
 {
@@ -4833,7 +4901,7 @@ kernel void llmoo_splitk_reduce_f16_v4(
     if (p.has_bias != 0u) {
         acc += float4(bias[gid % (p.N >> 2)]);
     }
-    Y[gid] = half4(acc);
+    Y[gid] = act4_t(acc);
 }
 
 // ============================================================================
@@ -4842,7 +4910,7 @@ kernel void llmoo_splitk_reduce_f16_v4(
 //      ONLY 5 KB TG mem (4+ TGs/core), ZERO float weight dequant, ZERO register spills!
 // ============================================================================
 kernel void llmoo_fp_quantize_x_q8_32(
-    const device half*     X    [[buffer(0)]],
+    const device act_t*     X    [[buffer(0)]],
     device int8_t*         Xq   [[buffer(1)]],
     device float*          Xs   [[buffer(2)]],
     device float*          Xsum [[buffer(3)]],
@@ -4867,7 +4935,7 @@ kernel void llmoo_fp_quantize_x_q8_32(
         return;
     }
 
-    half4  vh   = *(const device half4*)(X + size_t(m) * p.K + k_off);
+    act4_t  vh   = *(const device act4_t*)(X + size_t(m) * p.K + k_off);
     float4 vf   = float4(vh);
     float  amax = metal::max(metal::max(metal::abs(vf.x), metal::abs(vf.y)),
                              metal::max(metal::abs(vf.z), metal::abs(vf.w)));
@@ -5145,8 +5213,8 @@ kernel void llmoo_gguf_qmm_int8_64x32(
     const device float*     Xsum [[buffer(2)]],
     const device uint32_t*  buf0 [[buffer(3)]],
     const device uint32_t*  buf1 [[buffer(4)]],
-    const device half*      bias [[buffer(5)]],
-    device half*            Y    [[buffer(6)]],
+    const device act_t*      bias [[buffer(5)]],
+    device act_t*            Y    [[buffer(6)]],
     constant FdQmmParams&   p    [[buffer(7)]],
     uint2 tgid                   [[threadgroup_position_in_grid]],
     uint  lid                    [[thread_index_in_threadgroup]],
@@ -5216,16 +5284,16 @@ kernel void llmoo_gguf_qmm_int8_64x32(
     for (uint n = 0u; n < 2u; ++n) {
         uint c_base = n0 + n * 16u + fn;
         if (aligned_n) {
-            float4 bv = has_bias ? float4(*(const device half4*)(bias + c_base)) : float4(0.0f);
-            if (r0_m < p.M) *(device half4*)(Y + size_t(r0_m) * p.N + c_base) = half4(acc0[n] + bv);
-            if (r1_m < p.M) *(device half4*)(Y + size_t(r1_m) * p.N + c_base) = half4(acc1[n] + bv);
+            float4 bv = has_bias ? float4(*(const device act4_t*)(bias + c_base)) : float4(0.0f);
+            if (r0_m < p.M) *(device act4_t*)(Y + size_t(r0_m) * p.N + c_base) = act4_t(acc0[n] + bv);
+            if (r1_m < p.M) *(device act4_t*)(Y + size_t(r1_m) * p.N + c_base) = act4_t(acc1[n] + bv);
         } else {
             for (uint c = 0u; c < 4u; ++c) {
                 uint gn = c_base + c;
                 if (gn < p.N) {
                     float bv = has_bias ? float(bias[gn]) : 0.0f;
-                    if (r0_m < p.M) Y[size_t(r0_m) * p.N + gn] = half(acc0[n][c] + bv);
-                    if (r1_m < p.M) Y[size_t(r1_m) * p.N + gn] = half(acc1[n][c] + bv);
+                    if (r0_m < p.M) Y[size_t(r0_m) * p.N + gn] = act_t(acc0[n][c] + bv);
+                    if (r1_m < p.M) Y[size_t(r1_m) * p.N + gn] = act_t(acc1[n][c] + bv);
                 }
             }
         }
@@ -5345,9 +5413,9 @@ kernel void llmoo_gguf_gateup_qmm_int8(
     const device uint32_t*      g_buf1   [[buffer(4)]],
     const device uint32_t*      u_buf0   [[buffer(5)]],
     const device uint32_t*      u_buf1   [[buffer(6)]],
-    const device half*          gate_b   [[buffer(7)]],
-    const device half*          up_b     [[buffer(8)]],
-    device half*                Y        [[buffer(9)]],
+    const device act_t*          gate_b   [[buffer(7)]],
+    const device act_t*          up_b     [[buffer(8)]],
+    device act_t*                Y        [[buffer(9)]],
     device int8_t*              Xq_out   [[buffer(10)]],
     device float*               Xs_out   [[buffer(11)]],
     device float*               Xsum_out [[buffer(12)]],
@@ -5429,8 +5497,8 @@ kernel void llmoo_gguf_gateup_qmm_int8(
         #pragma clang loop unroll(full)
         for (uint n = 0u; n < 2u; ++n) {
             uint c_base = n0 + n * 16u + fn;
-            float4 gb = has_gb ? float4(*(const device half4*)(gate_b + c_base)) : float4(0.0f);
-            float4 ub = has_ub ? float4(*(const device half4*)(up_b   + c_base)) : float4(0.0f);
+            float4 gb = has_gb ? float4(*(const device act4_t*)(gate_b + c_base)) : float4(0.0f);
+            float4 ub = has_ub ? float4(*(const device act4_t*)(up_b   + c_base)) : float4(0.0f);
             float4 g0 = acc_g0[n] + gb, u0 = acc_u0[n] + ub;
             float4 g1 = acc_g1[n] + gb, u1 = acc_u1[n] + ub;
             float4 v0 = float4(
@@ -5444,8 +5512,8 @@ kernel void llmoo_gguf_gateup_qmm_int8(
                 llmoo_act_gateup(g1.z, u1.z, act_mode),
                 llmoo_act_gateup(g1.w, u1.w, act_mode));
             // Match FP16 intermediate dynamic range & zero out padded rows >= p.M
-            y0[n] = (r0_m < p.M) ? float4(half4(v0)) : float4(0.0f);
-            y1[n] = (r1_m < p.M) ? float4(half4(v1)) : float4(0.0f);
+            y0[n] = (r0_m < p.M) ? float4(act4_t(v0)) : float4(0.0f);
+            y1[n] = (r1_m < p.M) ? float4(act4_t(v1)) : float4(0.0f);
         }
         // Reduce across the 4 lanes {lane, lane^1, lane^8, lane^9} that share identical fm (rows r0_m, r1_m)
         float amax0 = metal::max(
@@ -5506,19 +5574,19 @@ kernel void llmoo_gguf_gateup_qmm_int8(
     for (uint n = 0u; n < 2u; ++n) {
         uint c_base = n0 + n * 16u + fn;
         if (aligned_n) {
-            float4 gb = has_gb ? float4(*(const device half4*)(gate_b + c_base)) : float4(0.0f);
-            float4 ub = has_ub ? float4(*(const device half4*)(up_b   + c_base)) : float4(0.0f);
+            float4 gb = has_gb ? float4(*(const device act4_t*)(gate_b + c_base)) : float4(0.0f);
+            float4 ub = has_ub ? float4(*(const device act4_t*)(up_b   + c_base)) : float4(0.0f);
             if (r0_m < p.M) {
                 float4 g = acc_g0[n] + gb, u = acc_u0[n] + ub;
-                *(device half4*)(Y + size_t(r0_m) * p.N + c_base) = half4(
+                *(device act4_t*)(Y + size_t(r0_m) * p.N + c_base) = act4_t(float4(
                     llmoo_act_gateup(g.x, u.x, act_mode), llmoo_act_gateup(g.y, u.y, act_mode),
-                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode));
+                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode)));
             }
             if (r1_m < p.M) {
                 float4 g = acc_g1[n] + gb, u = acc_u1[n] + ub;
-                *(device half4*)(Y + size_t(r1_m) * p.N + c_base) = half4(
+                *(device act4_t*)(Y + size_t(r1_m) * p.N + c_base) = act4_t(float4(
                     llmoo_act_gateup(g.x, u.x, act_mode), llmoo_act_gateup(g.y, u.y, act_mode),
-                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode));
+                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode)));
             }
         } else {
             for (uint c = 0u; c < 4u; ++c) {
@@ -5526,8 +5594,8 @@ kernel void llmoo_gguf_gateup_qmm_int8(
                 if (gn < p.N) {
                     float gb = has_gb ? float(gate_b[gn]) : 0.0f;
                     float ub = has_ub ? float(up_b[gn])   : 0.0f;
-                    if (r0_m < p.M) Y[size_t(r0_m) * p.N + gn] = half(llmoo_act_gateup(acc_g0[n][c] + gb, acc_u0[n][c] + ub, act_mode));
-                    if (r1_m < p.M) Y[size_t(r1_m) * p.N + gn] = half(llmoo_act_gateup(acc_g1[n][c] + gb, acc_u1[n][c] + ub, act_mode));
+                    if (r0_m < p.M) Y[size_t(r0_m) * p.N + gn] = act_t(llmoo_act_gateup(acc_g0[n][c] + gb, acc_u0[n][c] + ub, act_mode));
+                    if (r1_m < p.M) Y[size_t(r1_m) * p.N + gn] = act_t(llmoo_act_gateup(acc_g1[n][c] + gb, acc_u1[n][c] + ub, act_mode));
                 }
             }
         }
@@ -5550,9 +5618,9 @@ kernel void llmoo_gguf_gateup_qmm_int8_128x32(
     const device uint32_t*      g_buf1   [[buffer(4)]],
     const device uint32_t*      u_buf0   [[buffer(5)]],
     const device uint32_t*      u_buf1   [[buffer(6)]],
-    const device half*          gate_b   [[buffer(7)]],
-    const device half*          up_b     [[buffer(8)]],
-    device half*                Y        [[buffer(9)]],
+    const device act_t*          gate_b   [[buffer(7)]],
+    const device act_t*          up_b     [[buffer(8)]],
+    device act_t*                Y        [[buffer(9)]],
     device int8_t*              Xq_out   [[buffer(10)]],
     device float*               Xs_out   [[buffer(11)]],
     device float*               Xsum_out [[buffer(12)]],
@@ -5645,8 +5713,8 @@ kernel void llmoo_gguf_gateup_qmm_int8_128x32(
         #pragma clang loop unroll(full)
         for (uint n = 0u; n < 2u; ++n) {
             uint c_base = n0 + n * 16u + fn;
-            float4 gb = has_gb ? float4(*(const device half4*)(gate_b + c_base)) : float4(0.0f);
-            float4 ub = has_ub ? float4(*(const device half4*)(up_b   + c_base)) : float4(0.0f);
+            float4 gb = has_gb ? float4(*(const device act4_t*)(gate_b + c_base)) : float4(0.0f);
+            float4 ub = has_ub ? float4(*(const device act4_t*)(up_b   + c_base)) : float4(0.0f);
             float4 g0 = acc_g0[n] + gb, u0 = acc_u0[n] + ub;
             float4 g1 = acc_g1[n] + gb, u1 = acc_u1[n] + ub;
             float4 v0 = float4(
@@ -5655,8 +5723,8 @@ kernel void llmoo_gguf_gateup_qmm_int8_128x32(
             float4 v1 = float4(
                 llmoo_act_gateup(g1.x, u1.x, act_mode), llmoo_act_gateup(g1.y, u1.y, act_mode),
                 llmoo_act_gateup(g1.z, u1.z, act_mode), llmoo_act_gateup(g1.w, u1.w, act_mode));
-            y0[n] = (r0_m < p.M) ? float4(half4(v0)) : float4(0.0f);
-            y1[n] = (r1_m < p.M) ? float4(half4(v1)) : float4(0.0f);
+            y0[n] = (r0_m < p.M) ? float4(act4_t(v0)) : float4(0.0f);
+            y1[n] = (r1_m < p.M) ? float4(act4_t(v1)) : float4(0.0f);
         }
         float amax0 = metal::max(
             metal::max(metal::max(metal::abs(y0[0].x), metal::abs(y0[0].y)),
@@ -5717,19 +5785,19 @@ kernel void llmoo_gguf_gateup_qmm_int8_128x32(
     for (uint n = 0u; n < 2u; ++n) {
         uint c_base = n0 + n * 16u + fn;
         if (aligned_n) {
-            float4 gb = has_gb ? float4(*(const device half4*)(gate_b + c_base)) : float4(0.0f);
-            float4 ub = has_ub ? float4(*(const device half4*)(up_b   + c_base)) : float4(0.0f);
+            float4 gb = has_gb ? float4(*(const device act4_t*)(gate_b + c_base)) : float4(0.0f);
+            float4 ub = has_ub ? float4(*(const device act4_t*)(up_b   + c_base)) : float4(0.0f);
             if (r0_m < p.M) {
                 float4 g = acc_g0[n] + gb, u = acc_u0[n] + ub;
-                *(device half4*)(Y + size_t(r0_m) * p.N + c_base) = half4(
+                *(device act4_t*)(Y + size_t(r0_m) * p.N + c_base) = act4_t(float4(
                     llmoo_act_gateup(g.x, u.x, act_mode), llmoo_act_gateup(g.y, u.y, act_mode),
-                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode));
+                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode)));
             }
             if (r1_m < p.M) {
                 float4 g = acc_g1[n] + gb, u = acc_u1[n] + ub;
-                *(device half4*)(Y + size_t(r1_m) * p.N + c_base) = half4(
+                *(device act4_t*)(Y + size_t(r1_m) * p.N + c_base) = act4_t(float4(
                     llmoo_act_gateup(g.x, u.x, act_mode), llmoo_act_gateup(g.y, u.y, act_mode),
-                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode));
+                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode)));
             }
         } else {
             for (uint c = 0u; c < 4u; ++c) {
@@ -5737,8 +5805,8 @@ kernel void llmoo_gguf_gateup_qmm_int8_128x32(
                 if (gn < p.N) {
                     float gb = has_gb ? float(gate_b[gn]) : 0.0f;
                     float ub = has_ub ? float(up_b[gn])   : 0.0f;
-                    if (r0_m < p.M) Y[size_t(r0_m) * p.N + gn] = half(llmoo_act_gateup(acc_g0[n][c] + gb, acc_u0[n][c] + ub, act_mode));
-                    if (r1_m < p.M) Y[size_t(r1_m) * p.N + gn] = half(llmoo_act_gateup(acc_g1[n][c] + gb, acc_u1[n][c] + ub, act_mode));
+                    if (r0_m < p.M) Y[size_t(r0_m) * p.N + gn] = act_t(llmoo_act_gateup(acc_g0[n][c] + gb, acc_u0[n][c] + ub, act_mode));
+                    if (r1_m < p.M) Y[size_t(r1_m) * p.N + gn] = act_t(llmoo_act_gateup(acc_g1[n][c] + gb, acc_u1[n][c] + ub, act_mode));
                 }
             }
         }
@@ -5760,10 +5828,10 @@ kernel void llmoo_gguf_qkv_qmm_int8(
     const device uint32_t*   qk1  [[buffer(4)]],
     const device uint32_t*   v0   [[buffer(5)]],
     const device uint32_t*   v1   [[buffer(6)]],
-    const device half*       bias [[buffer(7)]],
-    device half*             Y_q  [[buffer(8)]],
-    device half*             Y_k  [[buffer(9)]],
-    device half*             Y_v  [[buffer(10)]],
+    const device act_t*       bias [[buffer(7)]],
+    device act_t*             Y_q  [[buffer(8)]],
+    device act_t*             Y_k  [[buffer(9)]],
+    device act_t*             Y_v  [[buffer(10)]],
     constant FdQkvQmmParams& p    [[buffer(11)]],
     uint2 tgid                    [[threadgroup_position_in_grid]],
     uint  lid                     [[thread_index_in_threadgroup]],
@@ -5859,7 +5927,7 @@ kernel void llmoo_gguf_qkv_qmm_int8(
         }
     }
 
-    device half* dst_buf;
+    device act_t* dst_buf;
     uint         dst_stride;
     uint         dst_col0;
     if (n0 < p.n_q) {
@@ -5882,16 +5950,16 @@ kernel void llmoo_gguf_qkv_qmm_int8(
         uint lc_base = dst_col0 + n * 16u + fn;
         uint gl_base = n0       + n * 16u + fn;
         if (aligned_d) {
-            float4 bv = has_bias ? float4(*(const device half4*)(bias + gl_base)) : float4(0.0f);
-            if (r0_m < p.M) *(device half4*)(dst_buf + size_t(r0_m) * dst_stride + lc_base) = half4(acc0[n] + bv);
-            if (r1_m < p.M) *(device half4*)(dst_buf + size_t(r1_m) * dst_stride + lc_base) = half4(acc1[n] + bv);
+            float4 bv = has_bias ? float4(*(const device act4_t*)(bias + gl_base)) : float4(0.0f);
+            if (r0_m < p.M) *(device act4_t*)(dst_buf + size_t(r0_m) * dst_stride + lc_base) = act4_t(acc0[n] + bv);
+            if (r1_m < p.M) *(device act4_t*)(dst_buf + size_t(r1_m) * dst_stride + lc_base) = act4_t(acc1[n] + bv);
         } else {
             for (uint c = 0u; c < 4u; ++c) {
                 uint lc = lc_base + c;
                 if (lc < dst_stride) {
                     float bv = has_bias ? float(bias[gl_base + c]) : 0.0f;
-                    if (r0_m < p.M) dst_buf[size_t(r0_m) * dst_stride + lc] = half(acc0[n][c] + bv);
-                    if (r1_m < p.M) dst_buf[size_t(r1_m) * dst_stride + lc] = half(acc1[n][c] + bv);
+                    if (r0_m < p.M) dst_buf[size_t(r0_m) * dst_stride + lc] = act_t(acc0[n][c] + bv);
+                    if (r1_m < p.M) dst_buf[size_t(r1_m) * dst_stride + lc] = act_t(acc1[n][c] + bv);
                 }
             }
         }
@@ -5907,16 +5975,16 @@ kernel void llmoo_gguf_qkv_qmm_int8(
 //     3 TGs/core (vs 1 TG/core w/ 18 KB), direct matmul2d(16,32,64), vectorized half4 epilogue!
 // ============================================================================
 kernel void llmoo_gguf_gateup_qmm(
-    device half*                X      [[buffer(0)]],
+    device act_t*                X      [[buffer(0)]],
     const device uint32_t*      g_buf0 [[buffer(1)]],
     const device uint32_t*      g_buf1 [[buffer(2)]],
     const device uint32_t*      g_buf2 [[buffer(3)]],
     const device uint32_t*      u_buf0 [[buffer(4)]],
     const device uint32_t*      u_buf1 [[buffer(5)]],
     const device uint32_t*      u_buf2 [[buffer(6)]],
-    const device half*          gate_b [[buffer(7)]],
-    const device half*          up_b   [[buffer(8)]],
-    device half*                Y      [[buffer(9)]],
+    const device act_t*          gate_b [[buffer(7)]],
+    const device act_t*          up_b   [[buffer(8)]],
+    device act_t*                Y      [[buffer(9)]],
     constant FdGateUpQmmParams& p      [[buffer(10)]],
     uint2 tgid                         [[threadgroup_position_in_grid]],
     uint  lid                          [[thread_index_in_threadgroup]],
@@ -5934,7 +6002,7 @@ kernel void llmoo_gguf_gateup_qmm(
     if (m0 >= p.M || n0 >= p.N) return;
 
     constexpr int BK_PAD = 72;
-    threadgroup half Ws[2][32 * BK_PAD] __attribute__((aligned(16))); // 9 KB -> 3 TGs/core!
+    threadgroup act_t Ws[2][32 * BK_PAD] __attribute__((aligned(16))); // 9 KB -> 3 TGs/core!
 
     uint qid    = lane >> 2;
     uint fm     = ((qid & 4u) | ((lane >> 1) & 3u));
@@ -5958,9 +6026,9 @@ kernel void llmoo_gguf_gateup_qmm(
         16, 32, 64, false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-    using tA_s = tensor<device half, extents<int, 64, 16>, tensor_inline>;
-    using tA_d = tensor<device half, dextents<int, 2>, tensor_inline>;
-    using tB_t = tensor<threadgroup half, extents<int, 64, 32>, tensor_inline>;
+    using tA_s = tensor<device act_t, extents<int, 64, 16>, tensor_inline>;
+    using tA_d = tensor<device act_t, dextents<int, 2>, tensor_inline>;
+    using tB_t = tensor<threadgroup act_t, extents<int, 64, 32>, tensor_inline>;
     auto cg0 = op.template get_destination_cooperative_tensor<tA_s, tB_t, float>();
     auto cu0 = op.template get_destination_cooperative_tensor<tA_s, tB_t, float>();
     auto cg1 = op.template get_destination_cooperative_tensor<tA_s, tB_t, float>();
@@ -5973,7 +6041,7 @@ kernel void llmoo_gguf_gateup_qmm(
 
     GgufK64Raw raw_g, raw_u;
     llmoo_fetch_k64(kFmt, row_w, 0u, K, sub, g_buf0, g_buf1, g_buf2, raw_g);
-    llmoo_store_k64(kFmt, 0u, sub, raw_g, (threadgroup half4*)(&Ws[0][n_loc * BK_PAD]));
+    llmoo_store_k64(kFmt, 0u, sub, raw_g, (threadgroup act4_t*)(&Ws[0][n_loc * BK_PAD]));
     llmoo_fetch_k64(kFmt, row_w, 0u, K, sub, u_buf0, u_buf1, u_buf2, raw_u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -5981,14 +6049,14 @@ kernel void llmoo_gguf_gateup_qmm(
     uint m_sg1 = m_sg0 + 16u;
     int  rem0  = int(p.M) - int(m_sg0);
     int  rem1  = int(p.M) - int(m_sg1);
-    device half* x_sg0 = X + size_t(rem0 > 0 ? m_sg0 : 0u) * K;
-    device half* x_sg1 = X + size_t(rem1 > 0 ? m_sg1 : 0u) * K;
+    device act_t* x_sg0 = X + size_t(rem0 > 0 ? m_sg0 : 0u) * K;
+    device act_t* x_sg1 = X + size_t(rem1 > 0 ? m_sg1 : 0u) * K;
     tB_t tBg(&Ws[0][0], extents<int, 64, 32>(), array<int, 2>{1, BK_PAD});
     tB_t tBu(&Ws[1][0], extents<int, 64, 32>(), array<int, 2>{1, BK_PAD});
 
     for (uint k0 = 0u; k0 < K; k0 += 64u) {
         const bool more = (k0 + 64u < K);
-        llmoo_store_k64(kFmt, k0, sub, raw_u, (threadgroup half4*)(&Ws[1][n_loc * BK_PAD]));
+        llmoo_store_k64(kFmt, k0, sub, raw_u, (threadgroup act4_t*)(&Ws[1][n_loc * BK_PAD]));
         if (more) llmoo_fetch_k64(kFmt, row_w, k0 + 64u, K, sub, g_buf0, g_buf1, g_buf2, raw_g);
         if (rem0 >= 16) {
             tA_s tA0(x_sg0 + k0, extents<int, 64, 16>(), array<int, 2>{1, int(K)});
@@ -6009,7 +6077,7 @@ kernel void llmoo_gguf_gateup_qmm(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (more) {
-            llmoo_store_k64(kFmt, k0 + 64u, sub, raw_g, (threadgroup half4*)(&Ws[0][n_loc * BK_PAD]));
+            llmoo_store_k64(kFmt, k0 + 64u, sub, raw_g, (threadgroup act4_t*)(&Ws[0][n_loc * BK_PAD]));
             llmoo_fetch_k64(kFmt, row_w, k0 + 64u, K, sub, u_buf0, u_buf1, u_buf2, raw_u);
         }
         if (rem0 >= 16) {
@@ -6036,35 +6104,35 @@ kernel void llmoo_gguf_gateup_qmm(
     for (uint n = 0u; n < 2u; ++n) {
         uint c_base = n0 + n * 16u + fn;
         if (aligned_n) {
-            float4 gb = has_gb ? float4(*(const device half4*)(gate_b + c_base)) : float4(0.0f);
-            float4 ub = has_ub ? float4(*(const device half4*)(up_b   + c_base)) : float4(0.0f);
+            float4 gb = has_gb ? float4(*(const device act4_t*)(gate_b + c_base)) : float4(0.0f);
+            float4 ub = has_ub ? float4(*(const device act4_t*)(up_b   + c_base)) : float4(0.0f);
             if (v_r0) {
                 float4 g = float4(cg0[n*8+0], cg0[n*8+1], cg0[n*8+2], cg0[n*8+3]) + gb;
                 float4 u = float4(cu0[n*8+0], cu0[n*8+1], cu0[n*8+2], cu0[n*8+3]) + ub;
-                *(device half4*)(Y + size_t(r0_m) * p.N + c_base) = half4(
+                *(device act4_t*)(Y + size_t(r0_m) * p.N + c_base) = act4_t(float4(
                     llmoo_act_gateup(g.x, u.x, act_mode), llmoo_act_gateup(g.y, u.y, act_mode),
-                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode));
+                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode)));
             }
             if (v_r1) {
                 float4 g = float4(cg0[n*8+4], cg0[n*8+5], cg0[n*8+6], cg0[n*8+7]) + gb;
                 float4 u = float4(cu0[n*8+4], cu0[n*8+5], cu0[n*8+6], cu0[n*8+7]) + ub;
-                *(device half4*)(Y + size_t(r1_m) * p.N + c_base) = half4(
+                *(device act4_t*)(Y + size_t(r1_m) * p.N + c_base) = act4_t(float4(
                     llmoo_act_gateup(g.x, u.x, act_mode), llmoo_act_gateup(g.y, u.y, act_mode),
-                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode));
+                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode)));
             }
             if (v_r2) {
                 float4 g = float4(cg1[n*8+0], cg1[n*8+1], cg1[n*8+2], cg1[n*8+3]) + gb;
                 float4 u = float4(cu1[n*8+0], cu1[n*8+1], cu1[n*8+2], cu1[n*8+3]) + ub;
-                *(device half4*)(Y + size_t(r2_m) * p.N + c_base) = half4(
+                *(device act4_t*)(Y + size_t(r2_m) * p.N + c_base) = act4_t(float4(
                     llmoo_act_gateup(g.x, u.x, act_mode), llmoo_act_gateup(g.y, u.y, act_mode),
-                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode));
+                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode)));
             }
             if (v_r3) {
                 float4 g = float4(cg1[n*8+4], cg1[n*8+5], cg1[n*8+6], cg1[n*8+7]) + gb;
                 float4 u = float4(cu1[n*8+4], cu1[n*8+5], cu1[n*8+6], cu1[n*8+7]) + ub;
-                *(device half4*)(Y + size_t(r3_m) * p.N + c_base) = half4(
+                *(device act4_t*)(Y + size_t(r3_m) * p.N + c_base) = act4_t(float4(
                     llmoo_act_gateup(g.x, u.x, act_mode), llmoo_act_gateup(g.y, u.y, act_mode),
-                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode));
+                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode)));
             }
         } else {
             for (uint c = 0u; c < 4u; ++c) {
@@ -6072,10 +6140,10 @@ kernel void llmoo_gguf_gateup_qmm(
                 if (gn < p.N) {
                     float gb = has_gb ? float(gate_b[gn]) : 0.0f;
                     float ub = has_ub ? float(up_b[gn])   : 0.0f;
-                    if (v_r0) Y[size_t(r0_m) * p.N + gn] = half(llmoo_act_gateup(cg0[n*8 + c] + gb, cu0[n*8 + c] + ub, act_mode));
-                    if (v_r1) Y[size_t(r1_m) * p.N + gn] = half(llmoo_act_gateup(cg0[n*8 + 4u + c] + gb, cu0[n*8 + 4u + c] + ub, act_mode));
-                    if (v_r2) Y[size_t(r2_m) * p.N + gn] = half(llmoo_act_gateup(cg1[n*8 + c] + gb, cu1[n*8 + c] + ub, act_mode));
-                    if (v_r3) Y[size_t(r3_m) * p.N + gn] = half(llmoo_act_gateup(cg1[n*8 + 4u + c] + gb, cu1[n*8 + 4u + c] + ub, act_mode));
+                    if (v_r0) Y[size_t(r0_m) * p.N + gn] = act_t(llmoo_act_gateup(cg0[n*8 + c] + gb, cu0[n*8 + c] + ub, act_mode));
+                    if (v_r1) Y[size_t(r1_m) * p.N + gn] = act_t(llmoo_act_gateup(cg0[n*8 + 4u + c] + gb, cu0[n*8 + 4u + c] + ub, act_mode));
+                    if (v_r2) Y[size_t(r2_m) * p.N + gn] = act_t(llmoo_act_gateup(cg1[n*8 + c] + gb, cu1[n*8 + c] + ub, act_mode));
+                    if (v_r3) Y[size_t(r3_m) * p.N + gn] = act_t(llmoo_act_gateup(cg1[n*8 + 4u + c] + gb, cu1[n*8 + 4u + c] + ub, act_mode));
                 }
             }
         }
@@ -6089,16 +6157,16 @@ kernel void llmoo_gguf_gateup_qmm(
 // 8-SG (256-thread) BM=128, BN=32 Parallel Double-Buffered Direct-tensor_inline FP16 NAX Gate+Up!
 // 18 KB TG mem, 1 barrier per k0=64, 128th Gate + 128th Up dequant in parallel, 0 extra acc regs (32 floats/th)!
 kernel void llmoo_gguf_gateup_qmm_128x32(
-    device half*                X      [[buffer(0)]],
+    device act_t*                X      [[buffer(0)]],
     const device uint32_t*      g_buf0 [[buffer(1)]],
     const device uint32_t*      g_buf1 [[buffer(2)]],
     const device uint32_t*      g_buf2 [[buffer(3)]],
     const device uint32_t*      u_buf0 [[buffer(4)]],
     const device uint32_t*      u_buf1 [[buffer(5)]],
     const device uint32_t*      u_buf2 [[buffer(6)]],
-    const device half*          gate_b [[buffer(7)]],
-    const device half*          up_b   [[buffer(8)]],
-    device half*                Y      [[buffer(9)]],
+    const device act_t*          gate_b [[buffer(7)]],
+    const device act_t*          up_b   [[buffer(8)]],
+    device act_t*                Y      [[buffer(9)]],
     constant FdGateUpQmmParams& p      [[buffer(10)]],
     uint2 tgid                         [[threadgroup_position_in_grid]],
     uint  lid                          [[thread_index_in_threadgroup]],
@@ -6115,7 +6183,7 @@ kernel void llmoo_gguf_gateup_qmm_128x32(
     if (m0 >= p.M || n0 >= p.N) return;
 
     constexpr int BK_PAD = 72;
-    threadgroup half Ws[2][2][32 * BK_PAD] __attribute__((aligned(16))); // 18 KB
+    threadgroup act_t Ws[2][2][32 * BK_PAD] __attribute__((aligned(16))); // 18 KB
 
     uint qid  = lane >> 2;
     uint fm   = ((qid & 4u) | ((lane >> 1) & 3u));
@@ -6141,9 +6209,9 @@ kernel void llmoo_gguf_gateup_qmm_128x32(
         16, 32, 64, false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-    using tA_s = tensor<device half, extents<int, 64, 16>, tensor_inline>;
-    using tA_d = tensor<device half, dextents<int, 2>, tensor_inline>;
-    using tB_t = tensor<threadgroup half, extents<int, 64, 32>, tensor_inline>;
+    using tA_s = tensor<device act_t, extents<int, 64, 16>, tensor_inline>;
+    using tA_d = tensor<device act_t, dextents<int, 2>, tensor_inline>;
+    using tB_t = tensor<threadgroup act_t, extents<int, 64, 32>, tensor_inline>;
     auto cg0 = op.template get_destination_cooperative_tensor<tA_s, tB_t, float>();
     auto cu0 = op.template get_destination_cooperative_tensor<tA_s, tB_t, float>();
     #pragma clang loop unroll(full)
@@ -6151,10 +6219,10 @@ kernel void llmoo_gguf_gateup_qmm_128x32(
 
     GgufK64Raw raw;
     llmoo_fetch_k64(kFmt, row_w, 0u, K, sub, my0, my1, my2, raw);
-    llmoo_store_k64(kFmt, 0u, sub, raw, (threadgroup half4*)(&Ws[0][hid][n_loc * BK_PAD]));
+    llmoo_store_k64(kFmt, 0u, sub, raw, (threadgroup act4_t*)(&Ws[0][hid][n_loc * BK_PAD]));
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    device half* x_sg = X + size_t(rem0 > 0 ? m_sg : 0u) * K;
+    device act_t* x_sg = X + size_t(rem0 > 0 ? m_sg : 0u) * K;
     tB_t tBg0(&Ws[0][0][0], extents<int, 64, 32>(), array<int, 2>{1, BK_PAD});
     tB_t tBu0(&Ws[0][1][0], extents<int, 64, 32>(), array<int, 2>{1, BK_PAD});
     tB_t tBg1(&Ws[1][0][0], extents<int, 64, 32>(), array<int, 2>{1, BK_PAD});
@@ -6163,7 +6231,7 @@ kernel void llmoo_gguf_gateup_qmm_128x32(
     for (uint k0 = 0u; k0 < K; k0 += 128u) {
         if (k0 + 64u < K) {
             llmoo_fetch_k64(kFmt, row_w, k0 + 64u, K, sub, my0, my1, my2, raw);
-            llmoo_store_k64(kFmt, k0 + 64u, sub, raw, (threadgroup half4*)(&Ws[1][hid][n_loc * BK_PAD]));
+            llmoo_store_k64(kFmt, k0 + 64u, sub, raw, (threadgroup act4_t*)(&Ws[1][hid][n_loc * BK_PAD]));
         }
         if (rem0 >= 16) {
             tA_s tA(x_sg + k0, extents<int, 64, 16>(), array<int, 2>{1, int(K)});
@@ -6178,7 +6246,7 @@ kernel void llmoo_gguf_gateup_qmm_128x32(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (k0 + 128u < K) {
                 llmoo_fetch_k64(kFmt, row_w, k0 + 128u, K, sub, my0, my1, my2, raw);
-                llmoo_store_k64(kFmt, k0 + 128u, sub, raw, (threadgroup half4*)(&Ws[0][hid][n_loc * BK_PAD]));
+                llmoo_store_k64(kFmt, k0 + 128u, sub, raw, (threadgroup act4_t*)(&Ws[0][hid][n_loc * BK_PAD]));
             }
             if (rem0 >= 16) {
                 tA_s tA(x_sg + k0 + 64u, extents<int, 64, 16>(), array<int, 2>{1, int(K)});
@@ -6199,21 +6267,21 @@ kernel void llmoo_gguf_gateup_qmm_128x32(
     for (uint n = 0u; n < 2u; ++n) {
         uint c_base = n0 + n * 16u + fn;
         if (aligned_n) {
-            float4 gb = has_gb ? float4(*(const device half4*)(gate_b + c_base)) : float4(0.0f);
-            float4 ub = has_ub ? float4(*(const device half4*)(up_b   + c_base)) : float4(0.0f);
+            float4 gb = has_gb ? float4(*(const device act4_t*)(gate_b + c_base)) : float4(0.0f);
+            float4 ub = has_ub ? float4(*(const device act4_t*)(up_b   + c_base)) : float4(0.0f);
             if (v_r0) {
                 float4 g = float4(cg0[n*8+0], cg0[n*8+1], cg0[n*8+2], cg0[n*8+3]) + gb;
                 float4 u = float4(cu0[n*8+0], cu0[n*8+1], cu0[n*8+2], cu0[n*8+3]) + ub;
-                *(device half4*)(Y + size_t(r0_m) * p.N + c_base) = half4(
+                *(device act4_t*)(Y + size_t(r0_m) * p.N + c_base) = act4_t(float4(
                     llmoo_act_gateup(g.x, u.x, act_mode), llmoo_act_gateup(g.y, u.y, act_mode),
-                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode));
+                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode)));
             }
             if (v_r1) {
                 float4 g = float4(cg0[n*8+4], cg0[n*8+5], cg0[n*8+6], cg0[n*8+7]) + gb;
                 float4 u = float4(cu0[n*8+4], cu0[n*8+5], cu0[n*8+6], cu0[n*8+7]) + ub;
-                *(device half4*)(Y + size_t(r1_m) * p.N + c_base) = half4(
+                *(device act4_t*)(Y + size_t(r1_m) * p.N + c_base) = act4_t(float4(
                     llmoo_act_gateup(g.x, u.x, act_mode), llmoo_act_gateup(g.y, u.y, act_mode),
-                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode));
+                    llmoo_act_gateup(g.z, u.z, act_mode), llmoo_act_gateup(g.w, u.w, act_mode)));
             }
         } else {
             for (uint c = 0u; c < 4u; ++c) {
@@ -6221,8 +6289,8 @@ kernel void llmoo_gguf_gateup_qmm_128x32(
                 if (gn < p.N) {
                     float gb = has_gb ? float(gate_b[gn]) : 0.0f;
                     float ub = has_ub ? float(up_b[gn])   : 0.0f;
-                    if (v_r0) Y[size_t(r0_m) * p.N + gn] = half(llmoo_act_gateup(cg0[n*8 + c] + gb, cu0[n*8 + c] + ub, act_mode));
-                    if (v_r1) Y[size_t(r1_m) * p.N + gn] = half(llmoo_act_gateup(cg0[n*8 + 4u + c] + gb, cu0[n*8 + 4u + c] + ub, act_mode));
+                    if (v_r0) Y[size_t(r0_m) * p.N + gn] = act_t(llmoo_act_gateup(cg0[n*8 + c] + gb, cu0[n*8 + c] + ub, act_mode));
+                    if (v_r1) Y[size_t(r1_m) * p.N + gn] = act_t(llmoo_act_gateup(cg0[n*8 + 4u + c] + gb, cu0[n*8 + 4u + c] + ub, act_mode));
                 }
             }
         }
@@ -6237,16 +6305,16 @@ kernel void llmoo_gguf_gateup_qmm_128x32(
 // 15. Double-Buffered Direct-tensor_inline Fused Prefill QKV NAX QMM (homogeneous OR het_q50_q80!)
 // ============================================================================
 kernel void llmoo_gguf_qkv_qmm(
-    device half*             X      [[buffer(0)]],
+    device act_t*             X      [[buffer(0)]],
     const device uint32_t*   qk0    [[buffer(1)]],
     const device uint32_t*   qk1    [[buffer(2)]],
     const device uint32_t*   qk2    [[buffer(3)]],
     const device uint32_t*   v0     [[buffer(4)]],
     const device uint32_t*   v1     [[buffer(5)]],
-    const device half*       bias   [[buffer(6)]],
-    device half*             Y_q    [[buffer(7)]],
-    device half*             Y_k    [[buffer(8)]],
-    device half*             Y_v    [[buffer(9)]],
+    const device act_t*       bias   [[buffer(6)]],
+    device act_t*             Y_q    [[buffer(7)]],
+    device act_t*             Y_k    [[buffer(8)]],
+    device act_t*             Y_v    [[buffer(9)]],
     constant FdQkvQmmParams& p      [[buffer(10)]],
     uint2 tgid                      [[threadgroup_position_in_grid]],
     uint  lid                       [[thread_index_in_threadgroup]],
@@ -6267,7 +6335,7 @@ kernel void llmoo_gguf_qkv_qmm(
     const bool use_het_v = is_het && (n0 >= n_qk);
 
     constexpr int BK_PAD = 72;
-    threadgroup half Ws[2][32 * BK_PAD] __attribute__((aligned(16)));
+    threadgroup act_t Ws[2][32 * BK_PAD] __attribute__((aligned(16)));
 
     uint qid    = lane >> 2;
     uint fm     = ((qid & 4u) | ((lane >> 1) & 3u));
@@ -6292,9 +6360,9 @@ kernel void llmoo_gguf_qkv_qmm(
         16, 32, 64, false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-    using tA_s = tensor<device half, extents<int, 64, 16>, tensor_inline>;
-    using tA_d = tensor<device half, dextents<int, 2>, tensor_inline>;
-    using tB_t = tensor<threadgroup half, extents<int, 64, 32>, tensor_inline>;
+    using tA_s = tensor<device act_t, extents<int, 64, 16>, tensor_inline>;
+    using tA_d = tensor<device act_t, dextents<int, 2>, tensor_inline>;
+    using tB_t = tensor<threadgroup act_t, extents<int, 64, 32>, tensor_inline>;
     auto ct0 = op.template get_destination_cooperative_tensor<tA_s, tB_t, float>();
     auto ct1 = op.template get_destination_cooperative_tensor<tA_s, tB_t, float>();
     #pragma clang loop unroll(full)
@@ -6304,10 +6372,10 @@ kernel void llmoo_gguf_qkv_qmm(
     GgufK64Raw raw0;
     if (use_het_v) {
         llmoo_fetch_k64(het_v_fmt, row_w, 0u, K, sub, v0, v1, qk2, raw0);
-        llmoo_store_k64(het_v_fmt, 0u, sub, raw0, (threadgroup half4*)(&Ws[0][n_loc * BK_PAD]));
+        llmoo_store_k64(het_v_fmt, 0u, sub, raw0, (threadgroup act4_t*)(&Ws[0][n_loc * BK_PAD]));
     } else {
         llmoo_fetch_k64(kFmt, row_w, 0u, K, sub, qk0, qk1, qk2, raw0);
-        llmoo_store_k64(kFmt, 0u, sub, raw0, (threadgroup half4*)(&Ws[0][n_loc * BK_PAD]));
+        llmoo_store_k64(kFmt, 0u, sub, raw0, (threadgroup act4_t*)(&Ws[0][n_loc * BK_PAD]));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -6315,8 +6383,8 @@ kernel void llmoo_gguf_qkv_qmm(
     uint m_sg1 = m_sg0 + 16u;
     int  rem0  = int(p.M) - int(m_sg0);
     int  rem1  = int(p.M) - int(m_sg1);
-    device half* x_sg0 = X + size_t(rem0 > 0 ? m_sg0 : 0u) * K;
-    device half* x_sg1 = X + size_t(rem1 > 0 ? m_sg1 : 0u) * K;
+    device act_t* x_sg0 = X + size_t(rem0 > 0 ? m_sg0 : 0u) * K;
+    device act_t* x_sg1 = X + size_t(rem1 > 0 ? m_sg1 : 0u) * K;
 
     for (uint k0 = 0u, it = 0u; k0 < K; k0 += 64u, ++it) {
         const bool more = (k0 + 64u < K);
@@ -6343,13 +6411,13 @@ kernel void llmoo_gguf_qkv_qmm(
         }
         if (more) {
             uint nb = (it + 1u) & 1u;
-            if (use_het_v) llmoo_store_k64(het_v_fmt, k0 + 64u, sub, raw0, (threadgroup half4*)(&Ws[nb][n_loc * BK_PAD]));
-            else           llmoo_store_k64(kFmt, k0 + 64u, sub, raw0, (threadgroup half4*)(&Ws[nb][n_loc * BK_PAD]));
+            if (use_het_v) llmoo_store_k64(het_v_fmt, k0 + 64u, sub, raw0, (threadgroup act4_t*)(&Ws[nb][n_loc * BK_PAD]));
+            else           llmoo_store_k64(kFmt, k0 + 64u, sub, raw0, (threadgroup act4_t*)(&Ws[nb][n_loc * BK_PAD]));
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 
-    device half* dst_buf;
+    device act_t* dst_buf;
     uint         dst_stride;
     uint         dst_col0;
     if (n0 < p.n_q) {
@@ -6372,20 +6440,20 @@ kernel void llmoo_gguf_qkv_qmm(
         uint lc_base = dst_col0 + n * 16u + fn;
         uint gl_base = n0       + n * 16u + fn;
         if (aligned_d) {
-            float4 bv = has_bias ? float4(*(const device half4*)(bias + gl_base)) : float4(0.0f);
-            if (v_r0) *(device half4*)(dst_buf + size_t(r0_m) * dst_stride + lc_base) = half4(float4(ct0[n*8+0], ct0[n*8+1], ct0[n*8+2], ct0[n*8+3]) + bv);
-            if (v_r1) *(device half4*)(dst_buf + size_t(r1_m) * dst_stride + lc_base) = half4(float4(ct0[n*8+4], ct0[n*8+5], ct0[n*8+6], ct0[n*8+7]) + bv);
-            if (v_r2) *(device half4*)(dst_buf + size_t(r2_m) * dst_stride + lc_base) = half4(float4(ct1[n*8+0], ct1[n*8+1], ct1[n*8+2], ct1[n*8+3]) + bv);
-            if (v_r3) *(device half4*)(dst_buf + size_t(r3_m) * dst_stride + lc_base) = half4(float4(ct1[n*8+4], ct1[n*8+5], ct1[n*8+6], ct1[n*8+7]) + bv);
+            float4 bv = has_bias ? float4(*(const device act4_t*)(bias + gl_base)) : float4(0.0f);
+            if (v_r0) *(device act4_t*)(dst_buf + size_t(r0_m) * dst_stride + lc_base) = act4_t(float4(ct0[n*8+0], ct0[n*8+1], ct0[n*8+2], ct0[n*8+3]) + bv);
+            if (v_r1) *(device act4_t*)(dst_buf + size_t(r1_m) * dst_stride + lc_base) = act4_t(float4(ct0[n*8+4], ct0[n*8+5], ct0[n*8+6], ct0[n*8+7]) + bv);
+            if (v_r2) *(device act4_t*)(dst_buf + size_t(r2_m) * dst_stride + lc_base) = act4_t(float4(ct1[n*8+0], ct1[n*8+1], ct1[n*8+2], ct1[n*8+3]) + bv);
+            if (v_r3) *(device act4_t*)(dst_buf + size_t(r3_m) * dst_stride + lc_base) = act4_t(float4(ct1[n*8+4], ct1[n*8+5], ct1[n*8+6], ct1[n*8+7]) + bv);
         } else {
             for (uint c = 0u; c < 4u; ++c) {
                 uint lc = lc_base + c;
                 if (lc < dst_stride) {
                     float bv = has_bias ? float(bias[gl_base + c]) : 0.0f;
-                    if (v_r0) dst_buf[size_t(r0_m) * dst_stride + lc] = half(ct0[n*8 + c] + bv);
-                    if (v_r1) dst_buf[size_t(r1_m) * dst_stride + lc] = half(ct0[n*8 + 4u + c] + bv);
-                    if (v_r2) dst_buf[size_t(r2_m) * dst_stride + lc] = half(ct1[n*8 + c] + bv);
-                    if (v_r3) dst_buf[size_t(r3_m) * dst_stride + lc] = half(ct1[n*8 + 4u + c] + bv);
+                    if (v_r0) dst_buf[size_t(r0_m) * dst_stride + lc] = act_t(ct0[n*8 + c] + bv);
+                    if (v_r1) dst_buf[size_t(r1_m) * dst_stride + lc] = act_t(ct0[n*8 + 4u + c] + bv);
+                    if (v_r2) dst_buf[size_t(r2_m) * dst_stride + lc] = act_t(ct1[n*8 + c] + bv);
+                    if (v_r3) dst_buf[size_t(r3_m) * dst_stride + lc] = act_t(ct1[n*8 + 4u + c] + bv);
                 }
             }
         }
@@ -6404,10 +6472,10 @@ kernel void llmoo_gguf_qkv_qmm(
 // ============================================================================
 template <uint HD>
 kernel void fd_prefill_gqa_tmpl(
-    const device half*          Q   [[buffer(0)]],
-    const device half*          K   [[buffer(1)]],
-    const device half*          V   [[buffer(2)]],
-    device half*                Out [[buffer(3)]],
+    const device act_t*          Q   [[buffer(0)]],
+    const device act_t*          K   [[buffer(1)]],
+    const device act_t*          V   [[buffer(2)]],
+    device act_t*                Out [[buffer(3)]],
     constant FdPrefillGqaParams& p  [[buffer(4)]],
     uint2 tgid                      [[threadgroup_position_in_grid]],
     uint  lid                       [[thread_index_in_threadgroup]],
@@ -6428,9 +6496,9 @@ kernel void fd_prefill_gqa_tmpl(
     float inv_cap = has_cap ? (1.0f / p.softcap) : 0.0f;
     float q_mult  = has_cap ? p.attn_scale : (p.attn_scale * 1.4426950408889634f);
 
-    const device half* q_ptr  = Q + size_t(qh) * p.q_h_stride + size_t(qi) * p.q_l_stride;
-    const device half* k_base = K + size_t(kv_h) * p.k_h_stride;
-    const device half* v_base = V + size_t(kv_h) * p.v_h_stride;
+    const device act_t* q_ptr  = Q + size_t(qh) * p.q_h_stride + size_t(qi) * p.q_l_stride;
+    const device act_t* k_base = K + size_t(kv_h) * p.k_h_stride;
+    const device act_t* v_base = V + size_t(kv_h) * p.v_h_stride;
 
     threadgroup float tg_m[4];
     threadgroup float tg_l[4];
@@ -6440,14 +6508,14 @@ kernel void fd_prefill_gqa_tmpl(
     float l_sg = 0.0f;
 
     if (E == 8u) {
-        const device half4* q4p = (const device half4*)(q_ptr + lane * 8u);
+        const device act4_t* q4p = (const device act4_t*)(q_ptr + lane * 8u);
         float4 q0 = float4(q4p[0]) * q_mult;
         float4 q1 = float4(q4p[1]) * q_mult;
         float4 o0 = float4(0.0f), o1 = float4(0.0f);
         for (uint j = k_lo + sg; j <= k_hi; j += 4u) {
             uint ks = use_ring_mod ? (j % p.rlen) : j;
-            const device half4* kr = (const device half4*)(k_base + size_t(ks) * p.k_l_stride + lane * 8u);
-            const device half4* vr = (const device half4*)(v_base + size_t(ks) * p.v_l_stride + lane * 8u);
+            const device act4_t* kr = (const device act4_t*)(k_base + size_t(ks) * p.k_l_stride + lane * 8u);
+            const device act4_t* vr = (const device act4_t*)(v_base + size_t(ks) * p.v_l_stride + lane * 8u);
             float4 k0 = float4(kr[0]), k1 = float4(kr[1]);
             float4 v0 = float4(vr[0]), v1 = float4(vr[1]);
             float dot = simd_sum(metal::dot(q0, k0) + metal::dot(q1, k1));
@@ -6464,12 +6532,12 @@ kernel void fd_prefill_gqa_tmpl(
         to4[lane * 2u]      = o0;
         to4[lane * 2u + 1u] = o1;
     } else if (E == 4u) {
-        float4 q0 = float4(((const device half4*)(q_ptr + lane * 4u))[0]) * q_mult;
+        float4 q0 = float4(((const device act4_t*)(q_ptr + lane * 4u))[0]) * q_mult;
         float4 o0 = float4(0.0f);
         for (uint j = k_lo + sg; j <= k_hi; j += 4u) {
             uint ks = use_ring_mod ? (j % p.rlen) : j;
-            float4 k0 = float4(((const device half4*)(k_base + size_t(ks) * p.k_l_stride + lane * 4u))[0]);
-            float4 v0 = float4(((const device half4*)(v_base + size_t(ks) * p.v_l_stride + lane * 4u))[0]);
+            float4 k0 = float4(((const device act4_t*)(k_base + size_t(ks) * p.k_l_stride + lane * 4u))[0]);
+            float4 v0 = float4(((const device act4_t*)(v_base + size_t(ks) * p.v_l_stride + lane * 4u))[0]);
             float dot = simd_sum(metal::dot(q0, k0));
             if (has_cap) dot = p.softcap * metal::tanh(dot * inv_cap) * 1.4426950408889634f;
             float m_new = metal::max(m_sg, dot);
@@ -6481,12 +6549,12 @@ kernel void fd_prefill_gqa_tmpl(
         }
         ((threadgroup float4*)(tg_o + sg * HD))[lane] = o0;
     } else {
-        float2 q0 = float2(((const device half2*)(q_ptr + lane * 2u))[0]) * q_mult;
+        float2 q0 = float2(((const device act2_t*)(q_ptr + lane * 2u))[0]) * q_mult;
         float2 o0 = float2(0.0f);
         for (uint j = k_lo + sg; j <= k_hi; j += 4u) {
             uint ks = use_ring_mod ? (j % p.rlen) : j;
-            float2 k0 = float2(((const device half2*)(k_base + size_t(ks) * p.k_l_stride + lane * 2u))[0]);
-            float2 v0 = float2(((const device half2*)(v_base + size_t(ks) * p.v_l_stride + lane * 2u))[0]);
+            float2 k0 = float2(((const device act2_t*)(k_base + size_t(ks) * p.k_l_stride + lane * 2u))[0]);
+            float2 v0 = float2(((const device act2_t*)(v_base + size_t(ks) * p.v_l_stride + lane * 2u))[0]);
             float dot = simd_sum(metal::dot(q0, k0));
             if (has_cap) dot = p.softcap * metal::tanh(dot * inv_cap) * 1.4426950408889634f;
             float m_new = metal::max(m_sg, dot);
@@ -6513,11 +6581,11 @@ kernel void fd_prefill_gqa_tmpl(
     float w3 = (tg_l[3] > 0.0f) ? metal::exp2(tg_m[3] - m_glob) : 0.0f;
     float inv_l = 1.0f / (tg_l[0] * w0 + tg_l[1] * w1 + tg_l[2] * w2 + tg_l[3] * w3);
 
-    device half* dst = Out + size_t(qi) * size_t(p.n_head) * HD + size_t(qh) * HD;
+    device act_t* dst = Out + size_t(qi) * size_t(p.n_head) * HD + size_t(qh) * HD;
     for (uint c = lid; c < HD; c += 128u) {
         float acc = tg_o[0u * HD + c] * w0 + tg_o[1u * HD + c] * w1
                   + tg_o[2u * HD + c] * w2 + tg_o[3u * HD + c] * w3;
-        dst[c] = half(acc * inv_l);
+        dst[c] = act_t(acc * inv_l);
     }
 }
 
@@ -6534,10 +6602,10 @@ template [[host_name("llmoo_prefill_gqa_hd256")]] [[kernel]] decltype(fd_prefill
 // ============================================================================
 template <uint HD>
 kernel void fd_prefill_gqa_nax_tmpl(
-    device half*                 Q   [[buffer(0)]],
-    device half*                 K   [[buffer(1)]],
-    device half*                 V   [[buffer(2)]],
-    device half*                 Out [[buffer(3)]],
+    device act_t*                 Q   [[buffer(0)]],
+    device act_t*                 K   [[buffer(1)]],
+    device act_t*                 V   [[buffer(2)]],
+    device act_t*                 Out [[buffer(3)]],
     constant FdPrefillGqaParams& p   [[buffer(4)]],
     uint2 tgid                       [[threadgroup_position_in_grid]],
     uint  sg                         [[simdgroup_index_in_threadgroup]],
@@ -6582,27 +6650,27 @@ kernel void fd_prefill_gqa_nax_tmpl(
     const float inv_cap     = has_cap ? (1.0f / p.softcap) : 0.0f;
     const float scale_log2e = p.attn_scale * 1.4426950408889634f;
 
-    device half* q_ptr  = Q + size_t(qh) * p.q_h_stride + size_t(q_row) * p.q_l_stride + d_off;
-    device half* k_base = K + size_t(kv_h) * p.k_h_stride + d_off;
-    device half* v_base = V + size_t(kv_h) * p.v_h_stride + d_off;
+    device act_t* q_ptr  = Q + size_t(qh) * p.q_h_stride + size_t(q_row) * p.q_l_stride + d_off;
+    device act_t* k_base = K + size_t(kv_h) * p.k_h_stride + d_off;
+    device act_t* v_base = V + size_t(kv_h) * p.v_h_stride + d_off;
 
     constexpr auto desc_qk = mpp::tensor_ops::matmul2d_descriptor(
         16, int(BK), 64, false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
     mpp::tensor_ops::matmul2d<desc_qk, metal::execution_simdgroup> op_qk;
-    using tQ_s = tensor<device half, extents<int, 64, 16>, tensor_inline>;
-    using tQ_d = tensor<device half, dextents<int, 2>, tensor_inline>;
-    using tK_s = tensor<device half, extents<int, 64, int(BK)>, tensor_inline>;
-    using tK_d = tensor<device half, dextents<int, 2>, tensor_inline>;
+    using tQ_s = tensor<device act_t, extents<int, 64, 16>, tensor_inline>;
+    using tQ_d = tensor<device act_t, dextents<int, 2>, tensor_inline>;
+    using tK_s = tensor<device act_t, extents<int, 64, int(BK)>, tensor_inline>;
+    using tK_d = tensor<device act_t, dextents<int, 2>, tensor_inline>;
     auto ct_s = op_qk.template get_destination_cooperative_tensor<tQ_s, tK_s, float>();
 
     constexpr auto desc_pv = mpp::tensor_ops::matmul2d_descriptor(
         16, 64, 16, false, false, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc_pv, metal::execution_simdgroup> op_pv;
-    using tV_s = tensor<device half, extents<int, 64, 16>, tensor_inline>;
-    using tV_d = tensor<device half, dextents<int, 2>, tensor_inline>;
-    auto ct_p = op_pv.template get_left_input_cooperative_tensor<half, half, float>();
+    using tV_s = tensor<device act_t, extents<int, 64, 16>, tensor_inline>;
+    using tV_d = tensor<device act_t, dextents<int, 2>, tensor_inline>;
+    auto ct_p = op_pv.template get_left_input_cooperative_tensor<act_t, act_t, float>();
     auto ct_o = op_pv.template get_destination_cooperative_tensor<
         metal::remove_addrspace_t<decltype(ct_p)>, tV_s, float>();
     #pragma clang loop unroll(full)
@@ -6625,7 +6693,7 @@ kernel void fd_prefill_gqa_nax_tmpl(
     for (uint k0 = k_start, it = 0u; k0 <= k_hi_lim; k0 += BK, ++it) {
         uint ks0     = use_ring_mod ? (k0 % p.rlen) : k0;
         int  valid_k = int(metal::min(BK, k_hi_lim - k0 + 1u));
-        device half* kp = k_base + size_t(ks0) * p.k_l_stride;
+        device act_t* kp = k_base + size_t(ks0) * p.k_l_stride;
 
         if (kStatic || (full_q && valid_k == int(BK))) {
             tQ_s tQ(q_ptr, extents<int, 64, 16>(), array<int, 2>{1, int(p.q_l_stride)});
@@ -6707,12 +6775,12 @@ kernel void fd_prefill_gqa_nax_tmpl(
                 float e0 = (ct_s[b*8u + j]      == -INFINITY || m_new0 == -INFINITY) ? 0.0f : metal::fast::exp2(ct_s[b*8u + j]      - m_new0);
                 float e1 = (ct_s[b*8u + 4u + j] == -INFINITY || m_new1 == -INFINITY) ? 0.0f : metal::fast::exp2(ct_s[b*8u + 4u + j] - m_new1);
                 rs0 += e0; rs1 += e1;
-                ct_p[j]      = half(e0);
-                ct_p[4u + j] = half(e1);
+                ct_p[j]      = act_t(e0);
+                ct_p[4u + j] = act_t(e1);
             }
             uint kv_slot = use_ring_mod ? (kb % p.rlen) : kb;
             int  vk16    = int(metal::min(16u, k_hi_lim - kb + 1u));
-            device half* vp = v_base + size_t(kv_slot) * p.v_l_stride;
+            device act_t* vp = v_base + size_t(kv_slot) * p.v_l_stride;
             if (kStatic || vk16 == 16) {
                 tV_s tV(vp, extents<int, 64, 16>(), array<int, 2>{1, int(p.v_l_stride)});
                 op_pv.run(ct_p, tV, ct_o);
@@ -6734,19 +6802,19 @@ kernel void fd_prefill_gqa_nax_tmpl(
     float il0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
     float il1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
     size_t row_stride = size_t(p.n_head) * HD;
-    device half* dst0 = Out + size_t(r0) * row_stride + size_t(qh) * HD + d_off + fn;
-    device half* dst1 = Out + size_t(r1) * row_stride + size_t(qh) * HD + d_off + fn;
+    device act_t* dst0 = Out + size_t(r0) * row_stride + size_t(qh) * HD + d_off + fn;
+    device act_t* dst1 = Out + size_t(r1) * row_stride + size_t(qh) * HD + d_off + fn;
     #pragma clang loop unroll(full)
     for (uint n = 0u; n < 4u; ++n) {
         if (vr0) {
-            *(device half4*)(dst0 + n * 16u) = half4(
-                half(ct_o[n*8+0] * il0), half(ct_o[n*8+1] * il0),
-                half(ct_o[n*8+2] * il0), half(ct_o[n*8+3] * il0));
+            *(device act4_t*)(dst0 + n * 16u) = act4_t(
+                act_t(ct_o[n*8+0] * il0), act_t(ct_o[n*8+1] * il0),
+                act_t(ct_o[n*8+2] * il0), act_t(ct_o[n*8+3] * il0));
         }
         if (vr1) {
-            *(device half4*)(dst1 + n * 16u) = half4(
-                half(ct_o[n*8+4] * il1), half(ct_o[n*8+5] * il1),
-                half(ct_o[n*8+6] * il1), half(ct_o[n*8+7] * il1));
+            *(device act4_t*)(dst1 + n * 16u) = act4_t(
+                act_t(ct_o[n*8+4] * il1), act_t(ct_o[n*8+5] * il1),
+                act_t(ct_o[n*8+6] * il1), act_t(ct_o[n*8+7] * il1));
         }
     }
 #else
@@ -6766,9 +6834,9 @@ kernel void llmoo_fp_embed_scale_norm_batch(
     const device uint32_t*       buf0   [[buffer(1)]],
     const device uint32_t*       buf1   [[buffer(2)]],
     const device uint32_t*       buf2   [[buffer(3)]],
-    const device half*           w_norm [[buffer(4)]],
-    device half*                 x_out  [[buffer(5)]],
-    device half*                 h_out  [[buffer(6)]],
+    const device act_t*           w_norm [[buffer(4)]],
+    device act_t*                 x_out  [[buffer(5)]],
+    device act_t*                 h_out  [[buffer(6)]],
     constant FdEmbedBatchParams& p      [[buffer(7)]],
     uint tgid                           [[threadgroup_position_in_grid]],
     uint lid                            [[thread_position_in_threadgroup]],
@@ -6779,15 +6847,15 @@ kernel void llmoo_fp_embed_scale_norm_batch(
     uint row = uint(ids[tgid]);
     uint K   = p.K;
     uint fmt = p.fmt;
-    device half* x_row = x_out + size_t(tgid) * K;
-    device half* h_row = h_out + size_t(tgid) * K;
+    device act_t* x_row = x_out + size_t(tgid) * K;
+    device act_t* h_row = h_out + size_t(tgid) * K;
     threadgroup float sg_sums[8];
     float acc_sq = 0.0f;
 
     if (fmt == 99u) {
-        const device half* src = (const device half*)buf0 + size_t(row) * K;
+        const device act_t* src = (const device act_t*)buf0 + size_t(row) * K;
         for (uint c = lid; c < K; c += 256u) {
-            half xv = half(float(src[c]) * p.scale);
+            act_t xv = act_t(float(src[c]) * p.scale);
             x_row[c] = xv;
             float xf = float(xv);
             acc_sq += xf * xf;
@@ -6961,6 +7029,16 @@ kernel void llmoo_fp_embed_scale_norm_batch(
                 v4 = dl*float(kvalues_iq4nl[(q4>> 4u)&0xFu]); v5 = dl*float(kvalues_iq4nl[(q4>>12u)&0xFu]);
                 v6 = dl*float(kvalues_iq4nl[(q4>>20u)&0xFu]); v7 = dl*float(kvalues_iq4nl[(q4>>28u)&0xFu]);
             }
+#if LLMOO_ACT_BF16
+            act4_t hlo = (p.scale == 1.0f)
+                ? act4_t(act_t(v0), act_t(v1), act_t(v2), act_t(v3))
+                : act4_t(act_t(v0 * p.scale), act_t(v1 * p.scale),
+                         act_t(v2 * p.scale), act_t(v3 * p.scale));
+            act4_t hhi = (p.scale == 1.0f)
+                ? act4_t(act_t(v4), act_t(v5), act_t(v6), act_t(v7))
+                : act4_t(act_t(v4 * p.scale), act_t(v5 * p.scale),
+                         act_t(v6 * p.scale), act_t(v7 * p.scale));
+#else
             half4 hlo = (p.scale == 1.0f)
                 ? half4(half(v0), half(v1), half(v2), half(v3))
                 : half4(half(half(v0)*half(p.scale)), half(half(v1)*half(p.scale)),
@@ -6969,8 +7047,9 @@ kernel void llmoo_fp_embed_scale_norm_batch(
                 ? half4(half(v4), half(v5), half(v6), half(v7))
                 : half4(half(half(v4)*half(p.scale)), half(half(v5)*half(p.scale)),
                         half(half(v6)*half(p.scale)), half(half(v7)*half(p.scale)));
-            ((device half4*)x_row)[ol >> 2] = hlo;
-            ((device half4*)x_row)[oh >> 2] = hhi;
+#endif
+            ((device act4_t*)x_row)[ol >> 2] = hlo;
+            ((device act4_t*)x_row)[oh >> 2] = hhi;
             float4 flo = float4(hlo), fhi = float4(hhi);
             acc_sq += metal::dot(flo, flo) + metal::dot(fhi, fhi);
         }
@@ -6983,7 +7062,7 @@ kernel void llmoo_fp_embed_scale_norm_batch(
         float tot = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
         float inv = metal::precise::rsqrt(tot / float(K) + p.eps);
         for (uint c = lid; c < K; c += 256u) {
-            h_row[c] = half(float(x_row[c]) * inv * float(w_norm[c]));
+            h_row[c] = act_t(float(x_row[c]) * inv * float(w_norm[c]));
         }
     }
 }
@@ -6994,14 +7073,14 @@ kernel void llmoo_fp_embed_scale_norm_batch(
 //      4 tokens/TG when HD==64 (1 SG/token, 0 barriers even with QK-Norm!).
 // ============================================================================
 kernel void llmoo_fp_qk_rope_kv_write(
-    const device half*                q_raw    [[buffer(0)]],
-    const device half*                k_raw    [[buffer(1)]],
-    const device half*                v_raw    [[buffer(2)]],
-    const device half*                q_w      [[buffer(3)]],
-    const device half*                k_w      [[buffer(4)]],
+    const device act_t*                q_raw    [[buffer(0)]],
+    const device act_t*                k_raw    [[buffer(1)]],
+    const device act_t*                v_raw    [[buffer(2)]],
+    const device act_t*                q_w      [[buffer(3)]],
+    const device act_t*                k_w      [[buffer(4)]],
     const device float*               inv_freq [[buffer(5)]],
-    device half*                      q_rot    [[buffer(6)]],
-    device half*                      kv_cache [[buffer(7)]],
+    device act_t*                      q_rot    [[buffer(6)]],
+    device act_t*                      kv_cache [[buffer(7)]],
     constant FdPrefillQkRopeKvParams& p        [[buffer(8)]],
     uint2 tgid                                 [[threadgroup_position_in_grid]],
     uint  lid                                  [[thread_index_in_threadgroup]],
@@ -7045,7 +7124,7 @@ kernel void llmoo_fp_qk_rope_kv_write(
     if (h_beg < p.n_head) {
         float wq0 = (p.has_qk_norm != 0u) ? float(q_w[i0]) : 1.0f;
         float wq1 = (p.has_qk_norm != 0u) ? float(q_w[i1]) : 1.0f;
-        const device half* qt_base = q_raw + size_t(t) * p.n_head * HD;
+        const device act_t* qt_base = q_raw + size_t(t) * p.n_head * HD;
         for (uint h = h_beg; h < h_end; ++h) {
             float xa = float(qt_base[h * HD + i0]);
             float xb = float(qt_base[h * HD + i1]);
@@ -7058,22 +7137,22 @@ kernel void llmoo_fp_qk_rope_kv_write(
                     tot = simd_sum((lane < n_sg_tok) ? sg_sums[lane] : 0.0f);
                 }
                 float inv_rms = metal::precise::rsqrt(tot / float(HD) + p.eps);
-                xa = float(half(xa * inv_rms * wq0));
-                xb = float(half(xb * inv_rms * wq1));
+                xa = float(act_t(xa * inv_rms * wq0));
+                xb = float(act_t(xb * inv_rms * wq1));
             }
             float ra = in_rope ? (xa * cs - xb * sn) : xa;
             float rb = in_rope ? (xb * cs + xa * sn) : xb;
-            device half* qd = q_rot + (size_t(h) * p.L + t) * HD;
-            qd[i0] = half(ra);
-            qd[i1] = half(rb);
+            device act_t* qd = q_rot + (size_t(h) * p.L + t) * HD;
+            qd[i0] = act_t(ra);
+            qd[i1] = act_t(rb);
         }
     }
 
     if (tgid.y == 0u) {
         float wk0 = (p.has_qk_norm != 0u) ? float(k_w[i0]) : 1.0f;
         float wk1 = (p.has_qk_norm != 0u) ? float(k_w[i1]) : 1.0f;
-        const device half* kt_base = k_raw + size_t(t) * p.n_kv * HD;
-        const device half* vt_base = v_raw + size_t(t) * p.n_kv * HD;
+        const device act_t* kt_base = k_raw + size_t(t) * p.n_kv * HD;
+        const device act_t* vt_base = v_raw + size_t(t) * p.n_kv * HD;
         for (uint kh = 0u; kh < p.n_kv; ++kh) {
             float xa = float(kt_base[kh * HD + i0]);
             float xb = float(kt_base[kh * HD + i1]);
@@ -7086,15 +7165,15 @@ kernel void llmoo_fp_qk_rope_kv_write(
                     tot = simd_sum((lane < n_sg_tok) ? sg_sums[lane] : 0.0f);
                 }
                 float inv_rms = metal::precise::rsqrt(tot / float(HD) + p.eps);
-                xa = float(half(xa * inv_rms * wk0));
-                xb = float(half(xb * inv_rms * wk1));
+                xa = float(act_t(xa * inv_rms * wk0));
+                xb = float(act_t(xb * inv_rms * wk1));
             }
             float ra = in_rope ? (xa * cs - xb * sn) : xa;
             float rb = in_rope ? (xb * cs + xa * sn) : xb;
-            device half* kd = kv_cache + (size_t(kh) * p.kv_cap + write_pos) * HD;
-            kd[i0] = half(ra);
-            kd[i1] = half(rb);
-            device half* vd = kv_cache + (size_t(p.n_kv + kh) * p.kv_cap + write_pos) * HD;
+            device act_t* kd = kv_cache + (size_t(kh) * p.kv_cap + write_pos) * HD;
+            kd[i0] = act_t(ra);
+            kd[i1] = act_t(rb);
+            device act_t* vd = kv_cache + (size_t(p.n_kv + kh) * p.kv_cap + write_pos) * HD;
             vd[i0] = vt_base[kh * HD + i0];
             vd[i1] = vt_base[kh * HD + i1];
         }
@@ -7102,9 +7181,9 @@ kernel void llmoo_fp_qk_rope_kv_write(
 }
 
 kernel void llmoo_rmsnorm_batch(
-    const device half*          x     [[buffer(0)]],
-    const device half*          w_pre [[buffer(1)]],
-    device half*                h_out [[buffer(2)]],
+    const device act_t*          x     [[buffer(0)]],
+    const device act_t*          w_pre [[buffer(1)]],
+    device act_t*                h_out [[buffer(2)]],
     constant FdBatchNormParams& p     [[buffer(3)]],
     uint tgid                         [[threadgroup_position_in_grid]],
     uint lid                          [[thread_index_in_threadgroup]],
@@ -7117,9 +7196,9 @@ kernel void llmoo_rmsnorm_batch(
     size_t row_off = size_t(tgid) * D;
     if (((D & 3u) == 0u) && (D <= 2048u)) {
         uint D4 = D >> 2;
-        const device half4* x4  = (const device half4*)(x + row_off);
-        const device half4* wn4 = (const device half4*)(w_pre);
-        device half4*       ho4 = (device half4*)(h_out + row_off);
+        const device act4_t* x4  = (const device act4_t*)(x + row_off);
+        const device act4_t* wn4 = (const device act4_t*)(w_pre);
+        device act4_t*       ho4 = (device act4_t*)(h_out + row_off);
         uint c0 = lid, c1 = lid + 128u, c2 = lid + 256u, c3 = lid + 384u;
         float4 x0 = (c0 < D4) ? float4(x4[c0]) : float4(0.0f);
         float4 x1 = (c1 < D4) ? float4(x4[c1]) : float4(0.0f);
@@ -7131,14 +7210,14 @@ kernel void llmoo_rmsnorm_batch(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float tot = simd_sum((lane < 4u) ? sg_sums[lane] : 0.0f);
         float inv = metal::precise::rsqrt(tot / float(D) + p.eps);
-        if (c0 < D4) ho4[c0] = half4(x0 * inv * float4(wn4[c0]));
-        if (c1 < D4) ho4[c1] = half4(x1 * inv * float4(wn4[c1]));
-        if (c2 < D4) ho4[c2] = half4(x2 * inv * float4(wn4[c2]));
-        if (c3 < D4) ho4[c3] = half4(x3 * inv * float4(wn4[c3]));
+        if (c0 < D4) ho4[c0] = act4_t(x0 * inv * float4(wn4[c0]));
+        if (c1 < D4) ho4[c1] = act4_t(x1 * inv * float4(wn4[c1]));
+        if (c2 < D4) ho4[c2] = act4_t(x2 * inv * float4(wn4[c2]));
+        if (c3 < D4) ho4[c3] = act4_t(x3 * inv * float4(wn4[c3]));
         return;
     }
-    const device half* xr = x + row_off;
-    device half*       hor_ = h_out + row_off;
+    const device act_t* xr = x + row_off;
+    device act_t*       hor_ = h_out + row_off;
     float acc = 0.0f;
     for (uint c = lid; c < D; c += 128u) { float xf = float(xr[c]); acc += xf * xf; }
     acc = simd_sum(acc);
@@ -7146,7 +7225,7 @@ kernel void llmoo_rmsnorm_batch(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float tot = simd_sum((lane < 4u) ? sg_sums[lane] : 0.0f);
     float inv = metal::precise::rsqrt(tot / float(D) + p.eps);
-    for (uint c = lid; c < D; c += 128u) { hor_[c] = half(float(xr[c]) * inv * float(w_pre[c])); }
+    for (uint c = lid; c < D; c += 128u) { hor_[c] = act_t(float(xr[c]) * inv * float(w_pre[c])); }
 }
 
 // ============================================================================
@@ -7154,12 +7233,12 @@ kernel void llmoo_rmsnorm_batch(
 //     Explicit scalar registers for D <= 2048 (0 stack spills, 0 DRAM re-reads!)
 // ============================================================================
 kernel void llmoo_postnorm_res_prenorm_batch(
-    const device half*          x      [[buffer(0)]],
-    const device half*          branch [[buffer(1)]],
-    const device half*          w_post [[buffer(2)]],
-    const device half*          w_pre  [[buffer(3)]],
-    device half*                x_out  [[buffer(4)]],
-    device half*                h_out  [[buffer(5)]],
+    const device act_t*          x      [[buffer(0)]],
+    const device act_t*          branch [[buffer(1)]],
+    const device act_t*          w_post [[buffer(2)]],
+    const device act_t*          w_pre  [[buffer(3)]],
+    device act_t*                x_out  [[buffer(4)]],
+    device act_t*                h_out  [[buffer(5)]],
     constant FdBatchNormParams& p      [[buffer(6)]],
     uint  tgid                         [[threadgroup_position_in_grid]],
     uint  lid                          [[thread_index_in_threadgroup]],
@@ -7174,12 +7253,12 @@ kernel void llmoo_postnorm_res_prenorm_batch(
 
     if (((D & 3u) == 0u) && (D <= 2048u)) {
         uint D4 = D >> 2;
-        const device half4* x4  = (const device half4*)(x      + row_off);
-        const device half4* br4 = (const device half4*)(branch + row_off);
-        const device half4* wp4 = (const device half4*)(w_post);
-        const device half4* wn4 = (const device half4*)(w_pre);
-        device half4*       xo4 = (device half4*)(x_out + row_off);
-        device half4*       ho4 = (device half4*)(h_out + row_off);
+        const device act4_t* x4  = (const device act4_t*)(x      + row_off);
+        const device act4_t* br4 = (const device act4_t*)(branch + row_off);
+        const device act4_t* wp4 = (const device act4_t*)(w_post);
+        const device act4_t* wn4 = (const device act4_t*)(w_pre);
+        device act4_t*       xo4 = (device act4_t*)(x_out + row_off);
+        device act4_t*       ho4 = (device act4_t*)(h_out + row_off);
 
         uint c0 = lid, c1 = lid + 128u, c2 = lid + 256u, c3 = lid + 384u;
         float4 b0 = (c0 < D4) ? float4(br4[c0]) : float4(0.0f);
@@ -7194,27 +7273,27 @@ kernel void llmoo_postnorm_res_prenorm_batch(
         float inv_post = metal::precise::rsqrt(tot_post / float(D) + p.eps);
 
         float acc_pre = 0.0f;
-        if (c0 < D4) { half4 xn = half4(float4(x4[c0]) + float4(half4(b0 * inv_post * float4(wp4[c0])))); xo4[c0] = xn; b0 = float4(xn); acc_pre += metal::dot(b0, b0); }
-        if (c1 < D4) { half4 xn = half4(float4(x4[c1]) + float4(half4(b1 * inv_post * float4(wp4[c1])))); xo4[c1] = xn; b1 = float4(xn); acc_pre += metal::dot(b1, b1); }
-        if (c2 < D4) { half4 xn = half4(float4(x4[c2]) + float4(half4(b2 * inv_post * float4(wp4[c2])))); xo4[c2] = xn; b2 = float4(xn); acc_pre += metal::dot(b2, b2); }
-        if (c3 < D4) { half4 xn = half4(float4(x4[c3]) + float4(half4(b3 * inv_post * float4(wp4[c3])))); xo4[c3] = xn; b3 = float4(xn); acc_pre += metal::dot(b3, b3); }
+        if (c0 < D4) { act4_t xn = act4_t(float4(x4[c0]) + float4(act4_t(b0 * inv_post * float4(wp4[c0])))); xo4[c0] = xn; b0 = float4(xn); acc_pre += metal::dot(b0, b0); }
+        if (c1 < D4) { act4_t xn = act4_t(float4(x4[c1]) + float4(act4_t(b1 * inv_post * float4(wp4[c1])))); xo4[c1] = xn; b1 = float4(xn); acc_pre += metal::dot(b1, b1); }
+        if (c2 < D4) { act4_t xn = act4_t(float4(x4[c2]) + float4(act4_t(b2 * inv_post * float4(wp4[c2])))); xo4[c2] = xn; b2 = float4(xn); acc_pre += metal::dot(b2, b2); }
+        if (c3 < D4) { act4_t xn = act4_t(float4(x4[c3]) + float4(act4_t(b3 * inv_post * float4(wp4[c3])))); xo4[c3] = xn; b3 = float4(xn); acc_pre += metal::dot(b3, b3); }
         acc_pre = simd_sum(acc_pre);
         if (lane == 0u) sg_sum_pre[sg] = acc_pre;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float tot_pre = simd_sum((lane < 4u) ? sg_sum_pre[lane] : 0.0f);
         float inv_pre = metal::precise::rsqrt(tot_pre / float(D) + p.eps);
 
-        if (c0 < D4) ho4[c0] = half4(b0 * inv_pre * float4(wn4[c0]));
-        if (c1 < D4) ho4[c1] = half4(b1 * inv_pre * float4(wn4[c1]));
-        if (c2 < D4) ho4[c2] = half4(b2 * inv_pre * float4(wn4[c2]));
-        if (c3 < D4) ho4[c3] = half4(b3 * inv_pre * float4(wn4[c3]));
+        if (c0 < D4) ho4[c0] = act4_t(b0 * inv_pre * float4(wn4[c0]));
+        if (c1 < D4) ho4[c1] = act4_t(b1 * inv_pre * float4(wn4[c1]));
+        if (c2 < D4) ho4[c2] = act4_t(b2 * inv_pre * float4(wn4[c2]));
+        if (c3 < D4) ho4[c3] = act4_t(b3 * inv_pre * float4(wn4[c3]));
         return;
     }
 
-    const device half* xr  = x + row_off;
-    const device half* brr = branch + row_off;
-    device half*       xor_ = x_out + row_off;
-    device half*       hor_ = h_out + row_off;
+    const device act_t* xr  = x + row_off;
+    const device act_t* brr = branch + row_off;
+    device act_t*       xor_ = x_out + row_off;
+    device act_t*       hor_ = h_out + row_off;
 
     float acc_post = 0.0f;
     for (uint c = lid; c < D; c += 128u) {
@@ -7229,8 +7308,8 @@ kernel void llmoo_postnorm_res_prenorm_batch(
 
     float acc_pre = 0.0f;
     for (uint c = lid; c < D; c += 128u) {
-        float post_v = float(half(float(brr[c]) * inv_post * float(w_post[c])));
-        half  xn     = half(float(xr[c]) + post_v);
+        float post_v = float(act_t(float(brr[c]) * inv_post * float(w_post[c])));
+        act_t  xn     = act_t(float(xr[c]) + post_v);
         xor_[c]      = xn;
         float xf     = float(xn);
         acc_pre     += xf * xf;
@@ -7242,16 +7321,16 @@ kernel void llmoo_postnorm_res_prenorm_batch(
     float inv_pre = metal::precise::rsqrt(tot_pre / float(D) + p.eps);
 
     for (uint c = lid; c < D; c += 128u) {
-        hor_[c] = half(float(xor_[c]) * inv_pre * float(w_pre[c]));
+        hor_[c] = act_t(float(xor_[c]) * inv_pre * float(w_pre[c]));
     }
 }
 
 kernel void llmoo_res_rmsnorm_batch(
-    const device half*          x      [[buffer(0)]],
-    const device half*          branch [[buffer(1)]],
-    const device half*          w_pre  [[buffer(2)]],
-    device half*                x_out  [[buffer(3)]],
-    device half*                h_out  [[buffer(4)]],
+    const device act_t*          x      [[buffer(0)]],
+    const device act_t*          branch [[buffer(1)]],
+    const device act_t*          w_pre  [[buffer(2)]],
+    device act_t*                x_out  [[buffer(3)]],
+    device act_t*                h_out  [[buffer(4)]],
     constant FdBatchNormParams& p      [[buffer(5)]],
     uint  tgid                         [[threadgroup_position_in_grid]],
     uint  lid                          [[thread_index_in_threadgroup]],
@@ -7265,40 +7344,40 @@ kernel void llmoo_res_rmsnorm_batch(
 
     if (((D & 3u) == 0u) && (D <= 2048u)) {
         uint D4 = D >> 2;
-        const device half4* x4  = (const device half4*)(x      + row_off);
-        const device half4* br4 = (const device half4*)(branch + row_off);
-        const device half4* wn4 = (const device half4*)(w_pre);
-        device half4*       xo4 = (device half4*)(x_out + row_off);
-        device half4*       ho4 = (device half4*)(h_out + row_off);
+        const device act4_t* x4  = (const device act4_t*)(x      + row_off);
+        const device act4_t* br4 = (const device act4_t*)(branch + row_off);
+        const device act4_t* wn4 = (const device act4_t*)(w_pre);
+        device act4_t*       xo4 = (device act4_t*)(x_out + row_off);
+        device act4_t*       ho4 = (device act4_t*)(h_out + row_off);
 
         uint c0 = lid, c1 = lid + 128u, c2 = lid + 256u, c3 = lid + 384u;
         float4 x0 = float4(0.0f), x1 = float4(0.0f), x2 = float4(0.0f), x3 = float4(0.0f);
         float acc = 0.0f;
-        if (c0 < D4) { half4 xn = half4(float4(x4[c0]) + float4(br4[c0])); xo4[c0] = xn; x0 = float4(xn); acc += metal::dot(x0, x0); }
-        if (c1 < D4) { half4 xn = half4(float4(x4[c1]) + float4(br4[c1])); xo4[c1] = xn; x1 = float4(xn); acc += metal::dot(x1, x1); }
-        if (c2 < D4) { half4 xn = half4(float4(x4[c2]) + float4(br4[c2])); xo4[c2] = xn; x2 = float4(xn); acc += metal::dot(x2, x2); }
-        if (c3 < D4) { half4 xn = half4(float4(x4[c3]) + float4(br4[c3])); xo4[c3] = xn; x3 = float4(xn); acc += metal::dot(x3, x3); }
+        if (c0 < D4) { act4_t xn = act4_t(float4(x4[c0]) + float4(br4[c0])); xo4[c0] = xn; x0 = float4(xn); acc += metal::dot(x0, x0); }
+        if (c1 < D4) { act4_t xn = act4_t(float4(x4[c1]) + float4(br4[c1])); xo4[c1] = xn; x1 = float4(xn); acc += metal::dot(x1, x1); }
+        if (c2 < D4) { act4_t xn = act4_t(float4(x4[c2]) + float4(br4[c2])); xo4[c2] = xn; x2 = float4(xn); acc += metal::dot(x2, x2); }
+        if (c3 < D4) { act4_t xn = act4_t(float4(x4[c3]) + float4(br4[c3])); xo4[c3] = xn; x3 = float4(xn); acc += metal::dot(x3, x3); }
         acc = simd_sum(acc);
         if (lane == 0u) sg_sums[sg] = acc;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float tot = simd_sum((lane < 4u) ? sg_sums[lane] : 0.0f);
         float inv = metal::precise::rsqrt(tot / float(D) + p.eps);
 
-        if (c0 < D4) ho4[c0] = half4(x0 * inv * float4(wn4[c0]));
-        if (c1 < D4) ho4[c1] = half4(x1 * inv * float4(wn4[c1]));
-        if (c2 < D4) ho4[c2] = half4(x2 * inv * float4(wn4[c2]));
-        if (c3 < D4) ho4[c3] = half4(x3 * inv * float4(wn4[c3]));
+        if (c0 < D4) ho4[c0] = act4_t(x0 * inv * float4(wn4[c0]));
+        if (c1 < D4) ho4[c1] = act4_t(x1 * inv * float4(wn4[c1]));
+        if (c2 < D4) ho4[c2] = act4_t(x2 * inv * float4(wn4[c2]));
+        if (c3 < D4) ho4[c3] = act4_t(x3 * inv * float4(wn4[c3]));
         return;
     }
 
-    const device half* xr  = x + row_off;
-    const device half* brr = branch + row_off;
-    device half*       xor_ = x_out + row_off;
-    device half*       hor_ = h_out + row_off;
+    const device act_t* xr  = x + row_off;
+    const device act_t* brr = branch + row_off;
+    device act_t*       xor_ = x_out + row_off;
+    device act_t*       hor_ = h_out + row_off;
 
     float acc = 0.0f;
     for (uint c = lid; c < D; c += 128u) {
-        half  xn = half(float(xr[c]) + float(brr[c]));
+        act_t  xn = act_t(float(xr[c]) + float(brr[c]));
         xor_[c]  = xn;
         float xf = float(xn);
         acc     += xf * xf;
@@ -7310,18 +7389,18 @@ kernel void llmoo_res_rmsnorm_batch(
     float inv = metal::precise::rsqrt(tot / float(D) + p.eps);
 
     for (uint c = lid; c < D; c += 128u) {
-        hor_[c] = half(float(xor_[c]) * inv * float(w_pre[c]));
+        hor_[c] = act_t(float(xor_[c]) * inv * float(w_pre[c]));
     }
 }
 
 // Fused Multi-Row Residual + RMSNorm + Group-32 INT8 Quantize (eliminates standalone quantize_x_q8_32!)
 // Each 8 consecutive lanes own one contiguous 32-element group -> in-register simd_shuffle_xor(1/2/4)!
 kernel void llmoo_res_rmsnorm_q8_batch(
-    const device half*          x      [[buffer(0)]],
-    const device half*          branch [[buffer(1)]],
-    const device half*          w_pre  [[buffer(2)]],
-    device half*                x_out  [[buffer(3)]],
-    device half*                h_out  [[buffer(4)]],
+    const device act_t*          x      [[buffer(0)]],
+    const device act_t*          branch [[buffer(1)]],
+    const device act_t*          w_pre  [[buffer(2)]],
+    device act_t*                x_out  [[buffer(3)]],
+    device act_t*                h_out  [[buffer(4)]],
     device int8_t*              Xq     [[buffer(5)]],
     device float*               Xs     [[buffer(6)]],
     device float*               Xsum   [[buffer(7)]],
@@ -7349,20 +7428,20 @@ kernel void llmoo_res_rmsnorm_q8_batch(
     }
 
     threadgroup float sg_sums[4];
-    const device half4* x4  = (const device half4*)(x      + row_off);
-    const device half4* br4 = (const device half4*)(branch + row_off);
-    const device half4* wn4 = (const device half4*)(w_pre);
-    device half4*       xo4 = (device half4*)(x_out + row_off);
-    device half4*       ho4 = (device half4*)(h_out + row_off);
+    const device act4_t* x4  = (const device act4_t*)(x      + row_off);
+    const device act4_t* br4 = (const device act4_t*)(branch + row_off);
+    const device act4_t* wn4 = (const device act4_t*)(w_pre);
+    device act4_t*       xo4 = (device act4_t*)(x_out + row_off);
+    device act4_t*       ho4 = (device act4_t*)(h_out + row_off);
 
     uint g0 = g_in, g1 = g_in + 16u, g2 = g_in + 32u, g3 = g_in + 48u;
     uint c0 = g0 * 8u + l8, c1 = g1 * 8u + l8, c2 = g2 * 8u + l8, c3 = g3 * 8u + l8;
     float4 x0 = float4(0.0f), x1 = float4(0.0f), x2 = float4(0.0f), x3 = float4(0.0f);
     float acc = 0.0f;
-    if (g0 < K_g) { half4 xn = half4(float4(x4[c0]) + float4(br4[c0])); xo4[c0] = xn; x0 = float4(xn); acc += metal::dot(x0, x0); }
-    if (g1 < K_g) { half4 xn = half4(float4(x4[c1]) + float4(br4[c1])); xo4[c1] = xn; x1 = float4(xn); acc += metal::dot(x1, x1); }
-    if (g2 < K_g) { half4 xn = half4(float4(x4[c2]) + float4(br4[c2])); xo4[c2] = xn; x2 = float4(xn); acc += metal::dot(x2, x2); }
-    if (g3 < K_g) { half4 xn = half4(float4(x4[c3]) + float4(br4[c3])); xo4[c3] = xn; x3 = float4(xn); acc += metal::dot(x3, x3); }
+    if (g0 < K_g) { act4_t xn = act4_t(float4(x4[c0]) + float4(br4[c0])); xo4[c0] = xn; x0 = float4(xn); acc += metal::dot(x0, x0); }
+    if (g1 < K_g) { act4_t xn = act4_t(float4(x4[c1]) + float4(br4[c1])); xo4[c1] = xn; x1 = float4(xn); acc += metal::dot(x1, x1); }
+    if (g2 < K_g) { act4_t xn = act4_t(float4(x4[c2]) + float4(br4[c2])); xo4[c2] = xn; x2 = float4(xn); acc += metal::dot(x2, x2); }
+    if (g3 < K_g) { act4_t xn = act4_t(float4(x4[c3]) + float4(br4[c3])); xo4[c3] = xn; x3 = float4(xn); acc += metal::dot(x3, x3); }
     acc = simd_sum(acc);
     if (lane == 0u) sg_sums[sg] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -7370,7 +7449,7 @@ kernel void llmoo_res_rmsnorm_q8_batch(
     float inv = metal::precise::rsqrt(tot / float(D) + p.eps);
 
     auto emit_grp = [&](uint g, uint c, float4 xv) {
-        half4  hh   = half4(xv * inv * float4(wn4[c]));
+        act4_t  hh   = act4_t(xv * inv * float4(wn4[c]));
         ho4[c]      = hh;
         float4 vf   = float4(hh);
         float  amax = metal::max(metal::max(metal::abs(vf.x), metal::abs(vf.y)),
@@ -7400,6 +7479,7 @@ kernel void llmoo_res_rmsnorm_q8_batch(
 
 struct LlmooDirectMetalPipelines {
     MTL::Library*              lib                 = nullptr;
+    bool                       is_bf16             = false;
     MTL::ComputePipelineState* embed_scale_norm    = nullptr;
     MTL::ComputePipelineState* qk_rope_kv_gqa_64_s = nullptr;
     MTL::ComputePipelineState* qk_rope_kv_gqa_64_l = nullptr;
@@ -7436,7 +7516,7 @@ struct LlmooDirectMetalPipelines {
             if (it != spec_cache_.end()) return it->second;
         }
         auto& d = mx::metal::device(s.device);
-        std::string hname = std::string(base) + "_f" + std::to_string(fmt) + "_a" + std::to_string(aux);
+        std::string hname = std::string(base) + (is_bf16 ? "_bf16_f" : "_f") + std::to_string(fmt) + "_a" + std::to_string(aux);
         mx::metal::MTLFCList fc = {
             {&fmt, MTL::DataType::DataTypeUInt, 0},
             {&aux, MTL::DataType::DataTypeUInt, 1}
@@ -7512,47 +7592,58 @@ struct LlmooDirectMetalPipelines {
         return get_spec(s, "llmoo_gguf_qkv_qmm_int8", 19u, fmt, ((has_bias & 1u) << 1) | (het & 1u));
     }
 
-    static const LlmooDirectMetalPipelines& get(mx::Stream s) {
-        static LlmooDirectMetalPipelines p;
-        static std::once_flag once;
-        std::call_once(once, [&]() {
-            auto& d = mx::metal::device(s.device);
-            p.lib = d.get_library("llmoo_fast_decode_v33", []() {
-                std::string src;
-                src.reserve(240000);
-                src += "#include <metal_stdlib>\n#include <metal_simdgroup>\n";
-                src += "#if __METAL_VERSION__ >= 400\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n#endif\n";
-                src += "using namespace metal;\n";
-                src += kGgufMetalHeader;
-                src += kLlmooDirectMetalKernels;
-                return src;
-            });
-            p.embed_scale_norm       = d.get_kernel("llmoo_fd_embed_scale_norm", p.lib);
-            p.qk_rope_kv_gqa_64_s    = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd64_s", p.lib);
-            p.qk_rope_kv_gqa_64_l    = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd64_l", p.lib);
-            p.qk_rope_kv_gqa_128     = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd128", p.lib);
-            p.qk_rope_kv_gqa_256     = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd256", p.lib);
-            p.qk_rope_kv_gqa_256_sp1 = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd256_sp1", p.lib);
-            p.qk_rope_kv_gqa_256_sp2 = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd256_sp2", p.lib);
-            p.postnorm_res_prenorm   = d.get_kernel("llmoo_fd_postnorm_res_prenorm", p.lib);
-            p.res_rmsnorm            = d.get_kernel("llmoo_fd_res_rmsnorm", p.lib);
-            p.rmsnorm                = d.get_kernel("llmoo_fd_rmsnorm", p.lib);
-            p.logit_softcap          = d.get_kernel("llmoo_fd_logit_softcap", p.lib);
-            p.argmax_final           = d.get_kernel("llmoo_fd_argmax_final", p.lib);
-            p.splitk_reduce_f16      = d.get_kernel("llmoo_splitk_reduce_f16", p.lib);
-            p.splitk_reduce_f16_v4   = d.get_kernel("llmoo_splitk_reduce_f16_v4", p.lib);
-            p.quantize_x_q8_32       = d.get_kernel("llmoo_fp_quantize_x_q8_32", p.lib);
-            p.prefill_gqa_64         = d.get_kernel("llmoo_prefill_gqa_hd64", p.lib);
-            p.prefill_gqa_128        = d.get_kernel("llmoo_prefill_gqa_hd128", p.lib);
-            p.prefill_gqa_256        = d.get_kernel("llmoo_prefill_gqa_hd256", p.lib);
-            p.embed_scale_norm_batch = d.get_kernel("llmoo_fp_embed_scale_norm_batch", p.lib);
-            p.fp_qk_rope_kv_write    = d.get_kernel("llmoo_fp_qk_rope_kv_write", p.lib);
-            p.postnorm_res_batch     = d.get_kernel("llmoo_postnorm_res_prenorm_batch", p.lib);
-            p.res_rmsnorm_batch      = d.get_kernel("llmoo_res_rmsnorm_batch", p.lib);
-            p.res_rmsnorm_q8_batch   = d.get_kernel("llmoo_res_rmsnorm_q8_batch", p.lib);
-            p.rmsnorm_batch          = d.get_kernel("llmoo_rmsnorm_batch", p.lib);
+    static void init_instance(LlmooDirectMetalPipelines& p, mx::Stream s, bool bf16) {
+        auto& d = mx::metal::device(s.device);
+        p.is_bf16 = bf16;
+        const char* lib_name = bf16 ? "llmoo_fast_decode_v33_bf16" : "llmoo_fast_decode_v33";
+        p.lib = d.get_library(lib_name, [bf16]() {
+            std::string src;
+            src.reserve(245000);
+            src += "#include <metal_stdlib>\n#include <metal_simdgroup>\n";
+            src += "#if __METAL_VERSION__ >= 400\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n#endif\n";
+            src += "using namespace metal;\n";
+            src += bf16 ? "#define LLMOO_ACT_BF16 1\n" : "#define LLMOO_ACT_BF16 0\n";
+            src += kGgufMetalHeader;
+            src += kLlmooDirectMetalKernels;
+            return src;
         });
-        return p;
+        p.embed_scale_norm       = d.get_kernel("llmoo_fd_embed_scale_norm", p.lib);
+        p.qk_rope_kv_gqa_64_s    = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd64_s", p.lib);
+        p.qk_rope_kv_gqa_64_l    = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd64_l", p.lib);
+        p.qk_rope_kv_gqa_128     = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd128", p.lib);
+        p.qk_rope_kv_gqa_256     = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd256", p.lib);
+        p.qk_rope_kv_gqa_256_sp1 = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd256_sp1", p.lib);
+        p.qk_rope_kv_gqa_256_sp2 = d.get_kernel("llmoo_fd_qk_rope_kv_gqa_hd256_sp2", p.lib);
+        p.postnorm_res_prenorm   = d.get_kernel("llmoo_fd_postnorm_res_prenorm", p.lib);
+        p.res_rmsnorm            = d.get_kernel("llmoo_fd_res_rmsnorm", p.lib);
+        p.rmsnorm                = d.get_kernel("llmoo_fd_rmsnorm", p.lib);
+        p.logit_softcap          = d.get_kernel("llmoo_fd_logit_softcap", p.lib);
+        p.argmax_final           = d.get_kernel("llmoo_fd_argmax_final", p.lib);
+        p.splitk_reduce_f16      = d.get_kernel("llmoo_splitk_reduce_f16", p.lib);
+        p.splitk_reduce_f16_v4   = d.get_kernel("llmoo_splitk_reduce_f16_v4", p.lib);
+        p.quantize_x_q8_32       = d.get_kernel("llmoo_fp_quantize_x_q8_32", p.lib);
+        p.prefill_gqa_64         = d.get_kernel("llmoo_prefill_gqa_hd64", p.lib);
+        p.prefill_gqa_128        = d.get_kernel("llmoo_prefill_gqa_hd128", p.lib);
+        p.prefill_gqa_256        = d.get_kernel("llmoo_prefill_gqa_hd256", p.lib);
+        p.embed_scale_norm_batch = d.get_kernel("llmoo_fp_embed_scale_norm_batch", p.lib);
+        p.fp_qk_rope_kv_write    = d.get_kernel("llmoo_fp_qk_rope_kv_write", p.lib);
+        p.postnorm_res_batch     = d.get_kernel("llmoo_postnorm_res_prenorm_batch", p.lib);
+        p.res_rmsnorm_batch      = d.get_kernel("llmoo_res_rmsnorm_batch", p.lib);
+        p.res_rmsnorm_q8_batch   = d.get_kernel("llmoo_res_rmsnorm_q8_batch", p.lib);
+        p.rmsnorm_batch          = d.get_kernel("llmoo_rmsnorm_batch", p.lib);
+    }
+
+    static const LlmooDirectMetalPipelines& get(mx::Stream s, bool bf16 = false) {
+        if (bf16) {
+            static LlmooDirectMetalPipelines p_bf16;
+            static std::once_flag once_bf16;
+            std::call_once(once_bf16, [&]() { init_instance(p_bf16, s, true); });
+            return p_bf16;
+        }
+        static LlmooDirectMetalPipelines p_f16;
+        static std::once_flag once_f16;
+        std::call_once(once_f16, [&]() { init_instance(p_f16, s, false); });
+        return p_f16;
     }
 };
 
@@ -7568,7 +7659,7 @@ public:
     void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
         auto& out = outputs[0];
         out.set_data(mx::allocator::malloc(out.nbytes()));
-        const auto& pipes = LlmooDirectMetalPipelines::get(stream());
+        const auto& pipes = LlmooDirectMetalPipelines::get(stream(), out.dtype() == mx::bfloat16);
         auto& enc = mx::metal::get_command_encoder(stream());
         enc.set_compute_pipeline_state(pipes.get_dequant_f16(stream(), params_.fmt));
         enc.set_input_array(inputs[0], 0); // buf0
@@ -7598,7 +7689,7 @@ public:
     void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
         auto& out = outputs[0];
         out.set_data(mx::allocator::malloc(out.nbytes()));
-        const auto& pipes = LlmooDirectMetalPipelines::get(stream());
+        const auto& pipes = LlmooDirectMetalPipelines::get(stream(), inputs[0].dtype() == mx::bfloat16);
         auto& enc = mx::metal::get_command_encoder(stream());
         const bool use_64x32 = (params_.N <= 2048u);
         if (use_64x32) {
@@ -7694,7 +7785,7 @@ public:
     void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
         auto& out = outputs[0];
         out.set_data(mx::allocator::malloc(out.nbytes()));
-        const auto& pipes = LlmooDirectMetalPipelines::get(stream());
+        const auto& pipes = LlmooDirectMetalPipelines::get(stream(), inputs[0].dtype() == mx::bfloat16);
         auto& enc = mx::metal::get_command_encoder(stream());
         // 32-acc register budget: GateUp already holds 32 acc floats/thread (cg0+cu0) at BM=64 -> BM=128 spills!
         const uint32_t use_bm128 = (bm128_override_ == 2u) ? 1u : 0u;
@@ -7736,7 +7827,7 @@ public:
         for (size_t i = 0; i < 3; ++i) {
             outputs[i].set_data(mx::allocator::malloc(outputs[i].nbytes()));
         }
-        const auto& pipes = LlmooDirectMetalPipelines::get(stream());
+        const auto& pipes = LlmooDirectMetalPipelines::get(stream(), inputs[0].dtype() == mx::bfloat16);
         auto& enc = mx::metal::get_command_encoder(stream());
         const uint32_t n_tot = params_.n_q + params_.n_k + params_.n_v;
         const uint32_t use_bm128 = (bm128_override_ != 0u)
@@ -7779,7 +7870,7 @@ public:
     void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
         auto& out = outputs[0];
         out.set_data(mx::allocator::malloc(out.nbytes()));
-        const auto& pipes = LlmooDirectMetalPipelines::get(stream());
+        const auto& pipes = LlmooDirectMetalPipelines::get(stream(), inputs[0].dtype() == mx::bfloat16);
         auto& enc = mx::metal::get_command_encoder(stream());
         // Read actual post-eval strides directly from realized inputs (slice/transpose views!)
         FdPrefillGqaParams p = params_;
@@ -7844,7 +7935,7 @@ public:
     void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
         outputs[0].set_data(mx::allocator::malloc(outputs[0].nbytes()));
         outputs[1].set_data(mx::allocator::malloc(outputs[1].nbytes()));
-        const auto& pipes = LlmooDirectMetalPipelines::get(stream());
+        const auto& pipes = LlmooDirectMetalPipelines::get(stream(), inputs[0].dtype() == mx::bfloat16);
         auto& enc = mx::metal::get_command_encoder(stream());
         if (is_sandwich_) {
             enc.set_compute_pipeline_state(pipes.postnorm_res_batch);
@@ -7965,6 +8056,7 @@ struct FdGraphState {
     int                       fp_slice_op_idx = -1;
     int                       fp_min_ring_len = INT_MAX;
     bool                      fp_can_fast_prefill = false;
+    bool                      use_bf16            = false;
 };
 
 class LlmooFastDecodePrimitive final : public mx::Primitive {
@@ -8266,7 +8358,7 @@ public:
         auto& dev = mx::metal::device(stream().device);
         auto pq   = NS::TransferPtr(dev.mtl_device()->newCommandQueue());
         if (!pq) return;
-        const auto& pipes    = LlmooDirectMetalPipelines::get(stream());
+        const auto& pipes    = LlmooDirectMetalPipelines::get(stream(), state_->use_bf16);
         const uint32_t cores = static_cast<uint32_t>(std::max(1, mx::metal::gpu_core_count()));
 
         auto weight_bytes_of = [](const FdCompiledOp& op) -> double {
@@ -8366,7 +8458,7 @@ public:
         auto& out = outputs[0];
         out.set_data(mx::allocator::malloc(out.nbytes()));
 
-        const auto& pipes    = LlmooDirectMetalPipelines::get(stream());
+        const auto& pipes    = LlmooDirectMetalPipelines::get(stream(), state_->use_bf16);
         const uint32_t cores = static_cast<uint32_t>(std::max(1, mx::metal::gpu_core_count()));
         auto& enc = mx::metal::get_command_encoder(stream());
         const mx::array& tok_ids = inputs[0];
@@ -8856,7 +8948,7 @@ public:
                         const mx::array&             out,
                         uint32_t&                    final_n_tg,
                         std::function<void(size_t, const std::string&)> on_op = nullptr) {
-        const auto& pipes    = LlmooDirectMetalPipelines::get(stream());
+        const auto& pipes    = LlmooDirectMetalPipelines::get(stream(), state_->use_bf16);
         const mx::array& dummy = *state_->dummy_f16;
         auto& bufs           = state_->fp_slot_bufs;
         const uint32_t M     = n_tokens_;
@@ -9581,7 +9673,7 @@ public:
         auto& out = outputs[0];
         out.set_data(mx::allocator::malloc(out.nbytes()));
 
-        const auto& pipes        = LlmooDirectMetalPipelines::get(stream());
+        const auto& pipes        = LlmooDirectMetalPipelines::get(stream(), state_->use_bf16);
         auto& enc                = mx::metal::get_command_encoder(stream());
         const mx::array& tok_ids = inputs[0];
         const mx::array& dummy   = *state_->dummy_f16;
@@ -17935,10 +18027,16 @@ private:
             {tg_x, 1, 1},
             {{"FMT", gw.fmt}, {"K", K}},
             std::nullopt, false, {})[0];
+        if (plan_compute_dtype_ == mx::bfloat16) {
+            flat = mx::astype(flat, mx::bfloat16);
+        }
         return (out_sh.size() == 2) ? flat : mx::reshape(flat, out_sh);
     }
 
-    mx::array dequant_gguf_f16(const NativeGgufWeight& gw, int row_off = 0, int row_cnt = -1) const {
+    mx::array dequant_gguf_f16(const NativeGgufWeight& gw,
+                               int                     row_off = 0,
+                               int                     row_cnt = -1,
+                               mx::Dtype               out_dt  = mx::float16) const {
         const int N = (row_cnt > 0) ? row_cnt : (gw.out_features - row_off);
         const int K = gw.in_features;
 #if LLMOO_MLX_DIRECT_METAL
@@ -17952,16 +18050,17 @@ private:
             k_tiles,
             0u
         };
+        const mx::Dtype dt = (out_dt == mx::bfloat16) ? mx::bfloat16 : mx::float16;
         return mx::array::make_arrays(
             {{N, K}},
-            {mx::float16},
+            {dt},
             std::make_shared<LlmooGgufDequantPrimitive>(mx::default_stream(mx::Device::gpu), dp),
             {gw.buf0, gw.buf1, gw.buf2})[0];
 #else
         const int tx = K / 8;
         const int tg_x = 32;
         const int grid_x = ((tx + tg_x - 1) / tg_x) * tg_x;
-        return kernel_gguf_dequant_f16_(
+        mx::array w = kernel_gguf_dequant_f16_(
             {gw.buf0, gw.buf1, gw.buf2},
             {{N, K}},
             {mx::float16},
@@ -17969,6 +18068,7 @@ private:
             {tg_x, 1, 1},
             {{"FMT", gw.fmt}, {"K", K}, {"ROW_OFF", row_off}},
             std::nullopt, false, {})[0];
+        return (out_dt == mx::bfloat16) ? mx::astype(w, mx::bfloat16) : w;
 #endif
     }
 
@@ -17978,13 +18078,24 @@ private:
         const int K = gw.in_features;
         const int N = gw.out_features;
         const int M = static_cast<int>(x.size() / static_cast<size_t>(K));
-        mx::array x16 = (x.dtype() == mx::float16) ? x : mx::astype(x, mx::float16);
+        const bool use_bf16 = (x.dtype() == mx::bfloat16);
+        const mx::Dtype act_dt = use_bf16 ? mx::bfloat16 : mx::float16;
 
         mx::Shape out_sh = x.shape();
         out_sh.back() = N;
 
         if (M == 1) {
-            const bool has_bias = (bias != nullptr);
+            // Dynamic per-row FP16 overflow guard when fallback M=1 GEMV runs on BF16 activations
+            mx::array x16 = use_bf16 ? mx::array(0.0f) : ((x.dtype() == mx::float16) ? x : mx::astype(x, mx::float16));
+            mx::array row_scale = mx::array(1.0f, mx::float32);
+            if (use_bf16) {
+                mx::array xf32 = mx::astype(x, mx::float32);
+                row_scale = mx::maximum(
+                    mx::multiply(mx::max(mx::abs(xf32), -1, true), mx::array(1.0f / 256.0f, mx::float32)),
+                    mx::array(1.0f, mx::float32));
+                x16 = mx::astype(mx::divide(xf32, row_scale), mx::float16);
+            }
+            const bool has_bias = (!use_bf16 && bias != nullptr);
             mx::array b_arg = has_bias
                                   ? ((bias->dtype() == mx::float16) ? *bias : mx::astype(*bias, mx::float16))
                                   : dummy_f16_;
@@ -18009,17 +18120,23 @@ private:
                       {n_sg * 32, 1, 1},
                       {{"FMT", gw.fmt}, {"K", K}, {"N", N}, {"NR0", nr0}, {"N_SG", n_sg}, {"HAS_BIAS", has_bias}},
                       std::nullopt, false, {})[0];
+            if (use_bf16) {
+                mx::array yf32 = mx::multiply(mx::astype(y, mx::float32), row_scale);
+                if (bias) yf32 = mx::add(yf32, mx::astype(*bias, mx::float32));
+                return mx::astype(yf32, mx::bfloat16);
+            }
             return y;
         }
 
+        mx::array x_act = (x.dtype() == act_dt) ? x : mx::astype(x, act_dt);
         // Prefill / Batch (M > 1): Native Apple M5 Metal 4.0 NAX quantized matmul or dequant+Steel GEMM
 #if LLMOO_MLX_DIRECT_METAL
         if (M > 1 && sched_.prefill_variant != 2 && (K % 64 == 0) && mx::metal::is_nax_available()) {
-            if (!x16.flags().row_contiguous) x16 = mx::copy(x16);
+            if (!x_act.flags().row_contiguous) x_act = mx::copy(x_act);
             const bool has_bias = (bias != nullptr);
             mx::array b_arg = has_bias
-                                  ? ((bias->dtype() == mx::float16) ? *bias : mx::astype(*bias, mx::float16))
-                                  : dummy_f16_;
+                                  ? ((bias->dtype() == act_dt) ? *bias : mx::astype(*bias, act_dt))
+                                  : (use_bf16 ? dummy_bf16_ : dummy_f16_);
             if (!b_arg.flags().row_contiguous) b_arg = mx::copy(b_arg);
             FdQmmParams qp{
                 static_cast<uint32_t>(gw.fmt),
@@ -18031,30 +18148,30 @@ private:
             };
             return mx::array::make_arrays(
                 {out_sh},
-                {mx::float16},
+                {act_dt},
                 std::make_shared<LlmooGgufQmmPrimitive>(
                     mx::default_stream(mx::Device::gpu), qp, sched_.qmm_splitk_override),
-                {x16, gw.buf0, gw.buf1, gw.buf2, b_arg})[0];
+                {x_act, gw.buf0, gw.buf1, gw.buf2, b_arg})[0];
         }
 #endif
         const size_t f16_bytes = static_cast<size_t>(N) * static_cast<size_t>(K) * 2u;
         mx::array y = mx::array(0.0f);
         if (f16_bytes <= (128u << 20)) {
-            mx::array w16 = dequant_gguf_f16(gw);
-            y = mx::matmul(x16, mx::transpose(w16));
+            mx::array w16 = dequant_gguf_f16(gw, 0, -1, act_dt);
+            y = mx::matmul(x_act, mx::transpose(w16));
         } else {
             const int chunk_rows = std::max(1024, static_cast<int>((64u << 20) / (static_cast<size_t>(K) * 2u)));
             std::vector<mx::array> parts;
             for (int r0 = 0; r0 < N; r0 += chunk_rows) {
                 const int rc = std::min(chunk_rows, N - r0);
-                mx::array w16 = dequant_gguf_f16(gw, r0, rc);
-                parts.push_back(mx::matmul(x16, mx::transpose(w16)));
+                mx::array w16 = dequant_gguf_f16(gw, r0, rc, act_dt);
+                parts.push_back(mx::matmul(x_act, mx::transpose(w16)));
             }
             y = mx::concatenate(parts, -1);
         }
         if (bias) {
-            mx::array b16 = (bias->dtype() == mx::float16) ? *bias : mx::astype(*bias, mx::float16);
-            y = mx::add(y, b16);
+            mx::array b_act = (bias->dtype() == act_dt) ? *bias : mx::astype(*bias, act_dt);
+            y = mx::add(y, b_act);
         }
         return y;
     }
@@ -18063,9 +18180,11 @@ private:
         const int K = fg.gate_w->in_features;
         const int N = fg.gate_w->out_features;
         const int M = static_cast<int>(x.size() / static_cast<size_t>(K));
-        mx::array x16 = (x.dtype() == mx::float16) ? x : mx::astype(x, mx::float16);
+        const bool use_bf16 = (x.dtype() == mx::bfloat16);
+        const mx::Dtype act_dt = use_bf16 ? mx::bfloat16 : mx::float16;
+        mx::array x_act = (x.dtype() == act_dt) ? x : mx::astype(x, act_dt);
 
-        if (M == 1 && !fg.gate_b && !fg.up_b) {
+        if (!use_bf16 && M == 1 && !fg.gate_b && !fg.up_b) {
             mx::Shape out_sh = x.shape();
             out_sh.back() = N;
             const int n_sg = 2;
@@ -18073,7 +18192,7 @@ private:
             const int n_tg = (N + rows_per_tg - 1) / rows_per_tg;
             if (gguf_fmt_is_32(fg.gate_w->fmt)) {
                 return kernel_gguf_gateup_32_(
-                    {x16,
+                    {x_act,
                      fg.gate_w->buf0, fg.gate_w->buf1, fg.gate_w->buf2,
                      fg.up_w->buf0,   fg.up_w->buf1,   fg.up_w->buf2},
                     {out_sh},
@@ -18084,7 +18203,7 @@ private:
                     std::nullopt, false, {})[0];
             }
             return kernel_gguf_gateup_256_(
-                {x16,
+                {x_act,
                  fg.gate_w->buf0, fg.gate_w->buf1,
                  fg.up_w->buf0,   fg.up_w->buf1},
                 {out_sh},
@@ -18096,7 +18215,7 @@ private:
         }
 
         // Prefill (M > 1): Fused Gate + Up + GeGLU/SwiGLU Native Apple M5 Metal 4.0 NAX QMM!
-        // Loads X once for both Gate & Up, applies activation directly in registers, writes [M, N] FP16 once!
+        // Loads X once for both Gate & Up, applies activation directly in registers, writes [M, N] once!
 #if LLMOO_MLX_DIRECT_METAL
         if (M > 1 && sched_.prefill_fuse_gate_up && sched_.prefill_variant != 2 &&
             (K % 64 == 0) &&
@@ -18104,15 +18223,15 @@ private:
             mx::metal::is_nax_available()) {
             mx::Shape out_sh = x.shape();
             out_sh.back() = N;
-            if (!x16.flags().row_contiguous) x16 = mx::copy(x16);
+            if (!x_act.flags().row_contiguous) x_act = mx::copy(x_act);
             const bool has_gb = (fg.gate_b != nullptr);
             const bool has_ub = (fg.up_b != nullptr);
             mx::array gb_arg = has_gb
-                                   ? ((fg.gate_b->dtype() == mx::float16) ? *fg.gate_b : mx::astype(*fg.gate_b, mx::float16))
-                                   : dummy_f16_;
+                                   ? ((fg.gate_b->dtype() == act_dt) ? *fg.gate_b : mx::astype(*fg.gate_b, act_dt))
+                                   : (use_bf16 ? dummy_bf16_ : dummy_f16_);
             mx::array ub_arg = has_ub
-                                   ? ((fg.up_b->dtype() == mx::float16) ? *fg.up_b : mx::astype(*fg.up_b, mx::float16))
-                                   : dummy_f16_;
+                                   ? ((fg.up_b->dtype() == act_dt) ? *fg.up_b : mx::astype(*fg.up_b, act_dt))
+                                   : (use_bf16 ? dummy_bf16_ : dummy_f16_);
             if (!gb_arg.flags().row_contiguous) gb_arg = mx::copy(gb_arg);
             if (!ub_arg.flags().row_contiguous) ub_arg = mx::copy(ub_arg);
             FdGateUpQmmParams gup{
@@ -18125,28 +18244,30 @@ private:
             };
             return mx::array::make_arrays(
                 {out_sh},
-                {mx::float16},
+                {act_dt},
                 std::make_shared<LlmooGgufGateUpQmmPrimitive>(
                     mx::default_stream(mx::Device::gpu), gup, sched_.qmm_bm128_override),
-                {x16,
+                {x_act,
                  fg.gate_w->buf0, fg.gate_w->buf1, fg.gate_w->buf2,
                  fg.up_w->buf0,   fg.up_w->buf1,   fg.up_w->buf2,
                  gb_arg, ub_arg})[0];
         }
 #endif
 
-        // Fallback Prefill (non-NAX / non-64-aligned K)
-        mx::array g = apply_gguf_linear(*fg.gate_w, x16, fg.gate_b);
-        mx::array u = apply_gguf_linear(*fg.up_w,   x16, fg.up_b);
+        // Fallback (non-NAX / non-64-aligned K / BF16 M==1)
+        mx::array g = apply_gguf_linear(*fg.gate_w, x_act, fg.gate_b);
+        mx::array u = apply_gguf_linear(*fg.up_w,   x_act, fg.up_b);
         return (fg.act_mode == 1) ? compiled_geglu_({g, u})[0] : compiled_swiglu_({g, u})[0];
     }
 
     std::vector<mx::array> apply_gguf_qkv(const FusedGgufQKV& fq, const mx::array& x) const {
         const int K = fq.merged_w.in_features;
         const int M = static_cast<int>(x.size() / static_cast<size_t>(K));
-        mx::array x16 = (x.dtype() == mx::float16) ? x : mx::astype(x, mx::float16);
+        const bool use_bf16 = (x.dtype() == mx::bfloat16);
+        const mx::Dtype act_dt = use_bf16 ? mx::bfloat16 : mx::float16;
+        mx::array x_act = (x.dtype() == act_dt) ? x : mx::astype(x, act_dt);
 
-        if (M == 1 && (fq.homogeneous || (fq.het_q50_q80 && ((fq.n_q + fq.n_k) % 2 == 0))) && gguf_fmt_is_32(fq.merged_w.fmt)) {
+        if (!use_bf16 && M == 1 && (fq.homogeneous || (fq.het_q50_q80 && ((fq.n_q + fq.n_k) % 2 == 0))) && gguf_fmt_is_32(fq.merged_w.fmt)) {
             const int n_tot = fq.n_q + fq.n_k + fq.n_v;
             const int n_sg  = 2;
             const int rows_per_tg = 2 * n_sg;
@@ -18159,7 +18280,7 @@ private:
             const mx::array& v0 = fq.het_q50_q80 ? fq.v_w->buf0 : fq.merged_w.buf0;
             const mx::array& v1 = fq.het_q50_q80 ? fq.v_w->buf1 : fq.merged_w.buf1;
             return kernel_gguf_qkv_32_(
-                {x16, fq.merged_w.buf0, fq.merged_w.buf1, fq.merged_w.buf2, v0, v1, b_arg},
+                {x_act, fq.merged_w.buf0, fq.merged_w.buf1, fq.merged_w.buf2, v0, v1, b_arg},
                 {q_sh, k_sh, v_sh},
                 {mx::float16, mx::float16, mx::float16},
                 {n_sg * 32, n_tg, 1},
@@ -18170,7 +18291,7 @@ private:
                 std::nullopt, false, {});
         }
 
-        // Prefill (M > 1): Fused Homogeneous & Heterogeneous (Q5_0 Q/K + Q8_0 V) QKV NAX QMM!
+        // Prefill (M > 1): Fused Homogeneous & Heterogeneous QKV NAX QMM!
         // Single launch writing Q, K, V directly with zero mx::split!
 #if LLMOO_MLX_DIRECT_METAL
         if (M > 1 && sched_.prefill_fuse_qkv && sched_.prefill_variant != 2 &&
@@ -18178,9 +18299,11 @@ private:
             (fq.homogeneous || fq.het_q50_q80) &&
             (fq.n_q % 32 == 0) && (fq.n_k % 32 == 0) && (fq.n_v % 32 == 0) &&
             mx::metal::is_nax_available()) {
-            if (!x16.flags().row_contiguous) x16 = mx::copy(x16);
+            if (!x_act.flags().row_contiguous) x_act = mx::copy(x_act);
             const bool has_bias = fq.merged_bias.has_value();
-            mx::array b_arg = has_bias ? *fq.merged_bias : dummy_f16_;
+            mx::array b_arg = has_bias
+                                  ? ((fq.merged_bias->dtype() == act_dt) ? *fq.merged_bias : mx::astype(*fq.merged_bias, act_dt))
+                                  : (use_bf16 ? dummy_bf16_ : dummy_f16_);
             if (!b_arg.flags().row_contiguous) b_arg = mx::copy(b_arg);
             mx::Shape q_sh = x.shape(); q_sh.back() = fq.n_q;
             mx::Shape k_sh = x.shape(); k_sh.back() = fq.n_k;
@@ -18199,22 +18322,22 @@ private:
             };
             return mx::array::make_arrays(
                 {q_sh, k_sh, v_sh},
-                {mx::float16, mx::float16, mx::float16},
+                {act_dt, act_dt, act_dt},
                 std::make_shared<LlmooGgufQkvQmmPrimitive>(
                     mx::default_stream(mx::Device::gpu), qp, sched_.qmm_bm128_override),
-                {x16, fq.merged_w.buf0, fq.merged_w.buf1, fq.merged_w.buf2, v0, v1, b_arg});
+                {x_act, fq.merged_w.buf0, fq.merged_w.buf1, fq.merged_w.buf2, v0, v1, b_arg});
         }
 #endif
 
         if (fq.homogeneous) {
-            mx::array merged = apply_gguf_linear(fq.merged_w, x16, fq.merged_bias ? &(*fq.merged_bias) : nullptr);
+            mx::array merged = apply_gguf_linear(fq.merged_w, x_act, fq.merged_bias ? &(*fq.merged_bias) : nullptr);
             return mx::split(merged, {fq.n_q, fq.n_q + fq.n_k}, -1);
         }
-        mx::array qk = apply_gguf_linear(fq.merged_w, x16, nullptr);
+        mx::array qk = apply_gguf_linear(fq.merged_w, x_act, nullptr);
         auto parts = mx::split(qk, mx::Shape{fq.n_q}, -1);
         mx::array q = fq.q_b ? mx::add(parts[0], *fq.q_b) : std::move(parts[0]);
         mx::array k = fq.k_b ? mx::add(parts[1], *fq.k_b) : std::move(parts[1]);
-        mx::array v = apply_gguf_linear(*fq.v_w, x16, fq.v_b);
+        mx::array v = apply_gguf_linear(*fq.v_w, x_act, fq.v_b);
         return {std::move(q), std::move(k), std::move(v)};
     }
 
@@ -18223,11 +18346,21 @@ private:
                                        const mx::array*        bias = nullptr) const {
         const int K = gw.in_features;
         const int N = gw.out_features;
-        mx::array x16 = (x.dtype() == mx::float16) ? x : mx::astype(x, mx::float16);
         const bool has_bias = (bias != nullptr);
+        mx::array x16 = (x.dtype() == mx::float16) ? x : mx::astype(x, mx::float16);
         mx::array b_arg = has_bias
                               ? ((bias->dtype() == mx::float16) ? *bias : mx::astype(*bias, mx::float16))
                               : dummy_f16_;
+        if (x.dtype() == mx::bfloat16) {
+            mx::array xf32 = mx::astype(x, mx::float32);
+            mx::array sc = mx::maximum(
+                mx::multiply(mx::max(mx::abs(xf32), -1, true), mx::array(1.0f / 256.0f, mx::float32)),
+                mx::array(1.0f, mx::float32));
+            x16 = mx::astype(mx::divide(xf32, sc), mx::float16);
+            if (has_bias) {
+                b_arg = mx::astype(mx::divide(mx::astype(*bias, mx::float32), mx::reshape(sc, {1})), mx::float16);
+            }
+        }
         const int n_sg = 4;
         const int rows_per_tg = (N >= 16384) ? 128 : 16;
         const int n_tg = (N + rows_per_tg - 1) / rows_per_tg;
@@ -18272,7 +18405,7 @@ private:
         mx::array wp_c = (w_post.dtype() == x.dtype()) ? w_post : mx::astype(w_post, x.dtype());
         mx::array wn_c = (w_pre.dtype()  == x.dtype()) ? w_pre  : mx::astype(w_pre,  x.dtype());
 #if LLMOO_MLX_DIRECT_METAL
-        if (x.dtype() == mx::float16 && n_rows > 0 && D > 0) {
+        if ((x.dtype() == mx::float16 || x.dtype() == mx::bfloat16) && n_rows > 0 && D > 0) {
             mx::array x_c = x.flags().row_contiguous ? x : mx::copy(x);
             if (!br_c.flags().row_contiguous) br_c = mx::copy(br_c);
             if (!wp_c.flags().row_contiguous) wp_c = mx::copy(wp_c);
@@ -18282,7 +18415,7 @@ private:
             };
             return mx::array::make_arrays(
                 {x.shape(), x.shape()},
-                {mx::float16, mx::float16},
+                {x.dtype(), x.dtype()},
                 std::make_shared<LlmooBatchNormPrimitive>(mx::default_stream(mx::Device::gpu), np, true),
                 {x_c, br_c, wp_c, wn_c});
         }
@@ -18308,7 +18441,7 @@ private:
         mx::array br_c = (branch.dtype() == x.dtype()) ? branch : mx::astype(branch, x.dtype());
         mx::array wn_c = (w_pre.dtype()  == x.dtype()) ? w_pre  : mx::astype(w_pre,  x.dtype());
 #if LLMOO_MLX_DIRECT_METAL
-        if (x.dtype() == mx::float16 && n_rows > 0 && D > 0) {
+        if ((x.dtype() == mx::float16 || x.dtype() == mx::bfloat16) && n_rows > 0 && D > 0) {
             mx::array x_c = x.flags().row_contiguous ? x : mx::copy(x);
             if (!br_c.flags().row_contiguous) br_c = mx::copy(br_c);
             if (!wn_c.flags().row_contiguous) wn_c = mx::copy(wn_c);
@@ -18317,7 +18450,7 @@ private:
             };
             return mx::array::make_arrays(
                 {x.shape(), x.shape()},
-                {mx::float16, mx::float16},
+                {x.dtype(), x.dtype()},
                 std::make_shared<LlmooBatchNormPrimitive>(mx::default_stream(mx::Device::gpu), np, false),
                 {x_c, br_c, wn_c});
         }
@@ -18684,7 +18817,34 @@ private:
 
         // Determine inference compute dtype without mutating dense_weights_ (preserves F32 for training/export)
         if (!gguf_weights_.empty()) {
-            plan_compute_dtype_ = mx::float16;
+            // Universal FP16-overflow guard: deep residual stacks with large embedding scaling
+            // (embd_scale * sqrt(n_layers) >= 256 -> residual/FFN peaks can exceed FP16 65,504)
+            // promote activations & 2-byte KV caches to native BF16 (same 2B bandwidth, 3.39e38 range).
+            float embd_scale = 1.0f;
+            int max_layer = -1;
+            std::string embed_out;
+            for (const auto& op : compiled.ir.ops) {
+                if (op.layer_idx > max_layer) max_layer = op.layer_idx;
+                if (op.op == OpType::EMBEDDING) {
+                    embed_out = op.out;
+                } else if (op.op == OpType::SCALE && !embed_out.empty() && op.in0 == embed_out) {
+                    embd_scale = std::max(embd_scale, std::fabs(op.attr.scale));
+                }
+            }
+            const int n_layers = std::max(1, max_layer + 1);
+            const bool needs_bf16 = (embd_scale > 1.0f &&
+                                     embd_scale * std::sqrt(static_cast<float>(n_layers)) >= 256.0f);
+            plan_compute_dtype_ = needs_bf16 ? mx::bfloat16 : mx::float16;
+            if (needs_bf16) {
+                for (auto& [_, bank] : cache_banks_) {
+                    if (bank.dtype == mx::float16) {
+                        bank.dtype = mx::bfloat16;
+                        for (auto& lyr : bank.layers) {
+                            if (lyr.dtype() == mx::float16) lyr = mx::astype(lyr, mx::bfloat16);
+                        }
+                    }
+                }
+            }
         } else if (!qweights_.empty()) {
             size_t bf16_q = 0, f16_q = 0;
             for (const auto& [k, qw] : qweights_) {
@@ -21179,7 +21339,8 @@ private:
                           compiled.compute_schedule.flash_attention.has_value() &&
                           !*compiled.compute_schedule.flash_attention);
                     if (allow_direct_gqa && n_tokens > 1 && n_tokens <= 512 &&
-                        q4.dtype() == mx::float16 && k4.dtype() == mx::float16 && v4.dtype() == mx::float16 &&
+                        (q4.dtype() == mx::float16 || q4.dtype() == mx::bfloat16) &&
+                        k4.dtype() == q4.dtype() && v4.dtype() == q4.dtype() &&
                         (hd == 64 || hd == 128 || hd == 256) &&
                         (n_h % n_kv == 0) && out_d == n_h * hd &&
                         (rlen > 0 ? (k4.shape(2) >= std::min(total_end_all, rlen)) : (k4.shape(2) >= total_end_all))) {
@@ -21198,7 +21359,7 @@ private:
                         };
                         slots[static_cast<size_t>(st.out)] = mx::array::make_arrays(
                             {{1, n_tokens, out_d}},
-                            {mx::float16},
+                            {q4.dtype()},
                             std::make_shared<LlmooPrefillGqaPrimitive>(
                                 mx::default_stream(mx::Device::gpu), gp, static_cast<uint32_t>(hd)),
                             {q4, k4, v4})[0];
@@ -22643,7 +22804,8 @@ private:
 #if LLMOO_MLX_DIRECT_METAL
     void build_fast_decode_plan(const CompiledIR& compiled) {
         fd_state_.reset();
-        if (plan_compute_dtype_ != mx::float16 || gguf_weights_.empty() ||
+        if ((plan_compute_dtype_ != mx::float16 && plan_compute_dtype_ != mx::bfloat16) ||
+            gguf_weights_.empty() ||
             !ple_tables_.empty() || mtp_.ready ||
             logits_slot_id_ < 0 || lm_head_step_idx_ < 0) {
             return;
@@ -22651,7 +22813,9 @@ private:
         if (std::getenv("LLMOO_DISABLE_FAST_DECODE") != nullptr) return;
 
         auto state = std::make_shared<FdGraphState>();
-        state->dummy_f16      = &dummy_f16_;
+        const mx::Dtype act_dt = plan_compute_dtype_;
+        state->use_bf16       = (act_dt == mx::bfloat16);
+        state->dummy_f16      = state->use_bf16 ? &dummy_bf16_ : &dummy_f16_;
         state->logits_slot_id = logits_slot_id_;
 
         std::vector<int> slot_dims(num_slots_, 0);
@@ -22675,7 +22839,7 @@ private:
                     fop.w0  = &st.gw->buf0;
                     fop.w1  = (st.gw->buf1.ndim() > 0) ? &st.gw->buf1 : nullptr;
                     fop.w2  = (st.gw->buf2.ndim() > 0) ? &st.gw->buf2 : nullptr;
-                } else if (st.dw && st.dw->dtype() == mx::float16 && st.dw->ndim() == 2) {
+                } else if (st.dw && st.dw->dtype() == act_dt && st.dw->ndim() == 2) {
                     fop.fmt = 99u;
                     fop.K   = static_cast<uint32_t>(st.dw->shape(1));
                     fop.w0  = st.dw;
@@ -22696,7 +22860,7 @@ private:
                 }
                 if (sidx < plan_.size() && plan_[sidx].kind == StepKind::Op &&
                     plan_[sidx].op == OpType::RMS_NORM && plan_[sidx].in0 == fop.out0 &&
-                    plan_[sidx].dw != nullptr && plan_[sidx].dw->dtype() == mx::float16 &&
+                    plan_[sidx].dw != nullptr && plan_[sidx].dw->dtype() == act_dt &&
                     compiled.ir.ops[plan_[sidx].orig_op_idx].attr.head_dim == 0) {
                     const OpShapeInfo& sh = compiled.op_shapes[plan_[sidx].orig_op_idx];
                     fop.w3   = plan_[sidx].dw;
@@ -22711,7 +22875,7 @@ private:
 
             // 2. Standalone RMS_NORM
             if (st.kind == StepKind::Op && st.op == OpType::RMS_NORM &&
-                st.dw != nullptr && st.dw->dtype() == mx::float16 &&
+                st.dw != nullptr && st.dw->dtype() == act_dt &&
                 compiled.ir.ops[st.orig_op_idx].attr.head_dim == 0) {
                 const OpShapeInfo& sh = compiled.op_shapes[st.orig_op_idx];
                 FdCompiledOp fop;
@@ -22770,11 +22934,11 @@ private:
                 const float cap = (gqa_sh.softcap > 0.0f) ? gqa_sh.softcap : gqa_op.attr.softcap;
                 if (cap > 0.0f) return;
                 auto& pb = paired_kv_banks_[fr.paired_bank_idx];
-                if (pb.dtype != mx::float16) return;
+                if (pb.dtype != act_dt) return;
                 if (fr.head_dim != 64 && fr.head_dim != 128 && fr.head_dim != 256) return;
                 const size_t l = static_cast<size_t>(pb.k_bank->spec.per_layer ? fr.layer_idx : 0);
                 if (l >= pb.layers.size()) return;
-                if (fr.has_qk_norm && (fr.q_norm_w->dtype() != mx::float16 || fr.k_norm_w->dtype() != mx::float16)) return;
+                if (fr.has_qk_norm && (fr.q_norm_w->dtype() != act_dt || fr.k_norm_w->dtype() != act_dt)) return;
 
                 FdCompiledOp fop;
                 fop.kind         = FdOpKind::QKNormRopeKVGQA;
@@ -22805,7 +22969,7 @@ private:
             // 5. FusedPostNormResPreNorm
             if (st.kind == StepKind::FusedPostNormResPreNorm) {
                 const auto& fp = fused_postnorm_res_prenorms_[st.fused_idx];
-                if (fp.w_post->dtype() != mx::float16 || fp.w_pre->dtype() != mx::float16) return;
+                if (fp.w_post->dtype() != act_dt || fp.w_pre->dtype() != act_dt) return;
                 FdCompiledOp fop;
                 fop.kind = FdOpKind::PostNormResPreNorm;
                 fop.in0  = fp.x_in_slot;
@@ -22825,7 +22989,7 @@ private:
 
             // 6. FusedResidualRmsNorm
             if (st.kind == StepKind::FusedResidualRmsNorm) {
-                if (!st.dw || st.dw->dtype() != mx::float16) return;
+                if (!st.dw || st.dw->dtype() != act_dt) return;
                 const size_t rms_oi = st.orig_op_idx + 1u;
                 const float eps = (rms_oi < compiled.op_shapes.size() && compiled.op_shapes[rms_oi].eps > 0.0f)
                                       ? compiled.op_shapes[rms_oi].eps
@@ -22872,7 +23036,7 @@ private:
 
             // 8. Native GGUF LINEAR (attn_output, ffn_down, or LMHead)
             if (st.kind == StepKind::Op && st.op == OpType::LINEAR && st.gw != nullptr) {
-                if (st.dbias && st.dbias->dtype() != mx::float16) return;
+                if (st.dbias && st.dbias->dtype() != act_dt) return;
                 const bool is_lm = (static_cast<int>(sidx) == lm_head_step_idx_);
                 FdCompiledOp fop;
                 fop.kind = is_lm ? FdOpKind::LMHeadArgmax : FdOpKind::Linear;
@@ -23169,7 +23333,7 @@ private:
         state->slot_bufs.reserve(slot_dims.size());
         for (size_t sid = 0; sid < slot_dims.size(); ++sid) {
             const int d = std::max(1, slot_dims[sid]);
-            mx::array buf = mx::zeros({d}, mx::float16);
+            mx::array buf = mx::zeros({d}, act_dt);
             allocs.push_back(buf);
             state->slot_bufs.push_back(std::move(buf));
         }
@@ -23204,7 +23368,7 @@ private:
 
         const auto gpu_s = mx::default_stream(mx::Device::gpu);
         state->sync_ev = NS::TransferPtr(mx::metal::device(gpu_s.device).mtl_device()->newEvent());
-        const auto& pipes = LlmooDirectMetalPipelines::get(gpu_s);
+        const auto& pipes = LlmooDirectMetalPipelines::get(gpu_s, state->use_bf16);
         for (auto& op : state->ops) {
             const uint32_t hb = op.bias ? 1u : 0u;
             switch (op.kind) {
@@ -23278,14 +23442,15 @@ private:
         std::vector<mx::array> allocs;
         fd_state_->fp_slot_bufs.clear();
         fd_state_->fp_slot_bufs.reserve(fd_state_->fp_slot_dims.size());
+        const mx::Dtype act_dt = fd_state_->use_bf16 ? mx::bfloat16 : mx::float16;
         for (size_t sid = 0; sid < fd_state_->fp_slot_dims.size(); ++sid) {
             const int d = std::max(1, fd_state_->fp_slot_dims[sid]);
-            mx::array buf = mx::zeros({cap, d}, mx::float16);
+            mx::array buf = mx::zeros({cap, d}, act_dt);
             allocs.push_back(buf);
             fd_state_->fp_slot_bufs.push_back(std::move(buf));
         }
         const int q_dim = std::max(1, fd_state_->fp_max_q_dim);
-        fd_state_->fp_q_rot_buf = mx::zeros({cap * q_dim}, mx::float16);
+        fd_state_->fp_q_rot_buf = mx::zeros({cap * q_dim}, act_dt);
         allocs.push_back(fd_state_->fp_q_rot_buf);
 
         const int sk_n = std::max(1, fd_state_->fp_max_sk_n);
@@ -23321,7 +23486,7 @@ private:
         mx::array ids_i32 = (token_ids.dtype() == mx::int32) ? token_ids : mx::astype(token_ids, mx::int32);
         if (ids_i32.ndim() != 1) ids_i32 = mx::reshape(ids_i32, {n_tokens});
         mx::Shape out_sh = greedy ? mx::Shape{1} : mx::Shape{1, 1, cached_n_vocab_};
-        mx::Dtype out_dt = greedy ? mx::int32 : mx::float16;
+        mx::Dtype out_dt = greedy ? mx::int32 : (fd_state_->use_bf16 ? mx::bfloat16 : mx::float16);
         auto prim = std::make_shared<LlmooFastPrefillPrimitive>(
             mx::default_stream(mx::Device::gpu),
             fd_state_,
@@ -23371,7 +23536,7 @@ private:
         mx::array ids_i32 = (token_ids.dtype() == mx::int32) ? token_ids : mx::astype(token_ids, mx::int32);
         if (ids_i32.ndim() != 1 || ids_i32.shape(0) != 1) ids_i32 = mx::reshape(ids_i32, {1});
         mx::Shape out_sh  = greedy ? mx::Shape{1} : mx::Shape{1, 1, cached_n_vocab_};
-        mx::Dtype out_dt  = greedy ? mx::int32 : mx::float16;
+        mx::Dtype out_dt  = greedy ? mx::int32 : (fd_state_->use_bf16 ? mx::bfloat16 : mx::float16);
         auto prim = std::make_shared<LlmooFastDecodePrimitive>(
             mx::default_stream(mx::Device::gpu),
             fd_state_,
@@ -23573,6 +23738,7 @@ private:
     mx::array                       eps_arr_       = mx::array({1e-6f}, {1}, mx::float32);
     mx::array                       rope_inv_freq_ = mx::array({1.0f}, {1}, mx::float32);
     mx::array                       dummy_f16_     = mx::array({mx::float16_t(0.0f)}, {1}, mx::float16);
+    mx::array                       dummy_bf16_    = mx::array({mx::bfloat16_t(0.0f)}, {1}, mx::bfloat16);
     mx::fast::CustomKernelFunction  kernel_qwen4_rmsnorm_;
     mx::fast::CustomKernelFunction  kernel_hc_inject_rmsnorm_;
     mx::fast::CustomKernelFunction  kernel_small_proj_gate_;
