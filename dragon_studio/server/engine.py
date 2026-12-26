@@ -2793,6 +2793,7 @@ class DragonStudioEngine:
                 raw_tc = float(vdef.get("teacache", 0.05))
                 teacache = 0.05 if (vdef.get("distilled") is True and raw_tc >= 0.14) else raw_tc
             b_strength = float(seg.get("boundary_strength") or vdef.get("boundary_strength", 0.92))
+            seg_ref_strength = seg.get("ref_strength")
             char_anchors, ref_paths, resolved_meta = self._collect_segment_character_conditioning_locked(ep_id, seg, max_refs=4)
             prompt = self._build_full_prompt(seg, char_anchors)
             neg_prompt = self.state.get("negative_prompt", "")
@@ -2881,7 +2882,7 @@ class DragonStudioEngine:
                     used_ref_paths.append(str(rp))
             if caps.get("has_ref_strength") and used_ref_paths:
                 default_rs = 0.22 if has_boundary_pin else 0.30
-                ref_strength = float(seg_snap.get("ref_strength") if seg_snap.get("ref_strength") is not None else default_rs)
+                ref_strength = float(seg_ref_strength if seg_ref_strength is not None else default_rs)
                 cmd += ["--ref-strength", f"{max(0.05, min(1.0, ref_strength)):.2f}"]
 
         used_first_lat = False
