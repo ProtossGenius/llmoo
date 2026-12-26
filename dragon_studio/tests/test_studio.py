@@ -1273,9 +1273,11 @@ class DragonStudioTests(unittest.TestCase):
         mobile_btns = re.findall(r'<button class="m-nav-btn[^>]*>(.*?)</button>', mobile_nav.group(1))
         self.assertEqual(len(mobile_btns), 2, f"Expected exactly 2 mobile nav tabs, got {mobile_btns}")
 
-        # 3) Top Episode Bar + 60/40 Right-of-Preview Context Editor + Character Stage Page + Seamless #t= Playback
+        # 3) Top Episode Bar (Engine Selector replacing Episode Dropdown) + 60/40 Context Editor + Seamless #t= Playback
         for required_marker in (
-            "episodeSelector",
+            "activeEpisodeBadge",
+            "engineSelector",
+            "switchVideoEngine",
             "+ 新建剧集",
             "重命名",
             "btnDeleteEp",
@@ -1386,6 +1388,111 @@ class DragonStudioTests(unittest.TestCase):
                 with urllib.request.urlopen(req_dl, timeout=10) as resp_dl:
                     self.assertEqual(resp_dl.status, 200)
                     self.assertIn("attachment", resp_dl.headers.get("Content-Disposition", ""))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_14_dual_engine_selector_isolation_and_per_engine_actions(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dragon_studio_dual_") as tmp:
+            tmp_path = Path(tmp)
+            models_dir = tmp_path / "models"
+            create_dummy_weights(models_dir)
+            mock_bin = tmp_path / "llmoo_mock"
+            log_file = tmp_path / "invocations.jsonl"
+            create_mock_llmoo_script(mock_bin, "v-dual-mock", log_file=log_file)
+
+            preset_path = tmp_path / "preset_2shots.json"
+            raw_preset = json.loads((STUDIO_DIR / "presets" / "dragon_king_18shots.json").read_text(encoding="utf-8"))
+            raw_preset["segments"] = raw_preset["segments"][:2]
+            raw_preset["dialogues"] = [
+                d for d in raw_preset["dialogues"] if int(d["seg_idx"]) <= 2
+            ][:2]
+            raw_preset.pop("episodes", None)
+            preset_path.write_text(json.dumps(raw_preset, ensure_ascii=False), encoding="utf-8")
+
+            studio_dir = tmp_path / "studio"
+            engine = DragonStudioEngine(
+                studio_root=studio_dir,
+                preset_path=preset_path,
+                llmoo_bin=str(mock_bin),
+                models_dir=str(models_dir),
+                backend="cpu",
+                enable_idle_translator=False,
+            )
+
+            port = free_port()
+            srv = DragonStudioHTTPServer(("127.0.0.1", port), StudioRequestHandler, engine=engine, web_dir=STUDIO_DIR / "web")
+            th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # 1) Default engine is llmoo; generate all for llmoo
+                st, _, p0 = http_json(f"{base}/api/project")
+                self.assertEqual(st, 200)
+                self.assertEqual(p0["active_video_engine"], "llmoo")
+                st_g, _, _ = http_json(f"{base}/api/generate_all", "POST", {"episode_id": "ep_01", "video_engine": "llmoo"})
+                self.assertEqual(st_g, 202)
+                for _ in range(120):
+                    _, _, p = http_json(f"{base}/api/project")
+                    if p["job"]["status"] in ("completed", "failed"):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(p["job"]["status"], "completed", p["job"])
+                self.assertEqual(p["summary"]["segments_ready"], 2)
+                self.assertEqual(p["segments"][0]["video_rel"], "segments/ep_01/seg_01.mp4")
+
+                # Export llmoo MP4
+                st_e1, _, e1 = http_json(f"{base}/api/episodes/ep_01/export", "POST", {"sync": True, "video_engine": "llmoo"})
+                self.assertEqual(st_e1, 200)
+                self.assertEqual(e1["export"]["mp4_rel"], "exports/ep_01.mp4")
+
+                # 2) Switch to PyTorch / ComfyUI engine -> clips & export MUST be empty/pending (100% isolated!)
+                st_sw, _, sw = http_json(f"{base}/api/engine/select", "POST", {"video_engine": "comfyui"})
+                self.assertEqual(st_sw, 200)
+                self.assertEqual(sw["active_video_engine"], "comfyui")
+                pc = sw["project"]
+                self.assertEqual(pc["active_video_engine"], "comfyui")
+                self.assertEqual(pc["summary"]["segments_ready"], 0)
+                self.assertEqual(pc["segments"][0]["status"], "pending")
+                self.assertEqual(pc["segments"][0]["video_rel"], "segments/ep_01/comfyui/seg_01.mp4")
+                self.assertNotEqual(pc["export"]["status"], "ready")
+
+                # 3) Regenerate seg_01 ONLY on comfyui engine -> must populate comfyui dir without touching llmoo
+                st_r, _, _ = http_json(f"{base}/api/segment/1/regenerate", "POST", {"mode": "ref_only", "video_engine": "comfyui"})
+                self.assertEqual(st_r, 202)
+                for _ in range(120):
+                    _, _, pc2 = http_json(f"{base}/api/project")
+                    if pc2["job"]["status"] in ("completed", "failed"):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(pc2["job"]["status"], "completed", pc2["job"])
+                self.assertEqual(pc2["summary"]["segments_ready"], 1)
+                self.assertTrue((studio_dir / "segments/ep_01/comfyui/seg_01.mp4").is_file())
+                self.assertFalse((studio_dir / "segments/ep_01/comfyui/seg_02.mp4").is_file())
+
+                # Export & clean_temp & restore strictly on comfyui
+                st_ec, _, ec = http_json(f"{base}/api/episodes/ep_01/export", "POST", {"sync": True, "video_engine": "comfyui"})
+                self.assertEqual(st_ec, 200)
+                self.assertEqual(ec["export"]["mp4_rel"], "exports/ep_01_comfyui.mp4")
+                self.assertTrue((studio_dir / "exports/ep_01_comfyui.mp4").is_file())
+
+                st_cl, _, cl = http_json(f"{base}/api/episodes/ep_01/clean_temp", "POST", {"video_engine": "comfyui"})
+                self.assertEqual(st_cl, 200)
+                self.assertFalse((studio_dir / "segments/ep_01/comfyui/seg_01.mp4").is_file())
+                # llmoo's loose clips MUST STILL BE UNTOUCHED!
+                self.assertTrue((studio_dir / "segments/ep_01/seg_01.mp4").is_file())
+                self.assertTrue((studio_dir / "segments/ep_01/seg_02.mp4").is_file())
+
+                st_rs, _, rs = http_json(f"{base}/api/episodes/ep_01/restore", "POST", {"video_engine": "comfyui"})
+                self.assertEqual(st_rs, 200)
+                self.assertEqual(rs["restored_count"], 1)
+                self.assertTrue((studio_dir / "segments/ep_01/comfyui/seg_01.mp4").is_file())
+
+                # 4) Switch back to llmoo -> all 2 segments & llmoo export still ready!
+                st_bk, _, bk = http_json(f"{base}/api/engine/select", "POST", {"video_engine": "llmoo"})
+                self.assertEqual(st_bk, 200)
+                self.assertEqual(bk["project"]["summary"]["segments_ready"], 2)
+                self.assertEqual(bk["project"]["export"]["mp4_rel"], "exports/ep_01.mp4")
             finally:
                 srv.shutdown()
                 srv.server_close()

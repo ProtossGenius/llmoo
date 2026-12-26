@@ -486,10 +486,70 @@ DEFAULT_TIMELINE_SETTINGS: Dict[str, Any] = {
     "custom_layout_active": False,
 }
 
+VIDEO_ENGINES: Tuple[str, ...] = ("llmoo", "comfyui")
+VIDEO_ENGINE_META: Dict[str, Dict[str, str]] = {
+    "llmoo": {"id": "llmoo", "name": "llmoo", "label": "⚡ llmoo (C++ 原生)"},
+    "comfyui": {"id": "comfyui", "name": "PyTorch / ComfyUI", "label": "🐍 PyTorch / ComfyUI"},
+}
+ENGINE_SEG_KEYS: Tuple[str, ...] = (
+    "status",
+    "actual_duration_sec",
+    "video_rel",
+    "head_lat_rel",
+    "tail_lat_rel",
+    "head_thumb_rel",
+    "tail_thumb_rel",
+    "thumb_rel",
+    "merged_start_sec",
+    "merged_end_sec",
+    "merged_duration_sec",
+    "merged_export_mp4_rel",
+    "slice_deleted",
+    "last_ref_images",
+    "last_resolved_stages",
+    "last_continuity_applied",
+    "continuity_from_prev",
+    "frame_boundary_from_prev",
+    "video_metrics",
+    "generation_ms",
+    "engine_sha",
+    "last_mode",
+    "updated_at",
+    "error",
+)
+
+
+def auto_detect_comfyui_python(explicit: str = "") -> str:
+    cands = [
+        explicit,
+        os.environ.get("DRAGON_COMFY_PYTHON", ""),
+        "/home/sream/miniconda3/envs/minimax_h3_video/bin/python",
+    ]
+    for c in cands:
+        if c:
+            p = Path(os.path.expanduser(c))
+            if p.is_file() and os.access(p, os.X_OK):
+                return str(p)
+    return ""
+
+
+def auto_detect_comfyui_dir(explicit: str = "") -> str:
+    cands = [
+        explicit,
+        os.environ.get("DRAGON_COMFY_DIR", ""),
+        "~/workspace/minimax-h3-video/ComfyUI",
+    ]
+    for c in cands:
+        if c:
+            p = Path(os.path.expanduser(c))
+            if p.is_dir():
+                return str(p)
+    return ""
+
 
 class DragonStudioEngine:
     """Thread-safe controller for multi-episode Dragon Studio state, multi-stage characters,
-    llmoo inference, workspace temp cleanup + timestamp restoration, and engine hot-reload."""
+    llmoo & ComfyUI dual-engine inference, workspace temp cleanup + timestamp restoration, and engine hot-reload."""
 
     def __init__(
         self,
@@ -500,12 +560,22 @@ class DragonStudioEngine:
         backend: str = "",
         enable_idle_translator: bool = True,
         idle_translator_poll_sec: float = 0.5,
+        comfyui_python: str = "",
+        comfyui_dir: str = "",
+        comfyui_worker_script: str = "",
     ) -> None:
         self.studio_root = studio_root.resolve()
         self.preset_path = preset_path.resolve()
         self.models_dir = Path(os.path.expanduser(models_dir or "~/models/llmoo_bench")).resolve()
         self.backend = backend or auto_detect_backend()
         self.llmoo_bin = auto_detect_llmoo_bin(llmoo_bin, self.studio_root)
+        self.comfyui_python = auto_detect_comfyui_python(comfyui_python)
+        self.comfyui_dir = auto_detect_comfyui_dir(comfyui_dir)
+        self.comfyui_worker_script = str(
+            Path(os.path.expanduser(comfyui_worker_script)).resolve()
+            if comfyui_worker_script
+            else (Path(__file__).resolve().parent / "comfyui_video_worker.py")
+        )
         self.enable_idle_translator = enable_idle_translator
         self.idle_translator_poll_sec = max(0.05, float(idle_translator_poll_sec))
 
@@ -577,10 +647,30 @@ class DragonStudioEngine:
         self._translator_wake.set()
 
     # ------------------------------------------------------------------
-    # Normalization & v1 -> v2 Multi-Episode State Migration
+    # Normalization, Dual-Engine Isolation & v1 -> v2 Migration
     # ------------------------------------------------------------------
-    def _ep_segments_dir(self, ep_id: str) -> Path:
-        d = self.segments_dir / ep_id
+    def _normalize_video_engine(self, eng: Optional[str] = None) -> str:
+        raw = str(eng or self.state.get("active_video_engine") or "llmoo").strip().lower()
+        if raw in ("pytorch", "torch", "comfy", "comfyui"):
+            return "comfyui"
+        if raw in ("llmoo", "native", "rocm", "mlx", "cuda", "cpu"):
+            return "llmoo"
+        if eng is not None and str(eng).strip() != "":
+            raise ValueError(f"Unsupported video_engine: {eng!r} (expected 'llmoo' or 'comfyui')")
+        return "llmoo"
+
+    def _active_video_engine_locked(self) -> str:
+        eng = self._normalize_video_engine(self.state.get("active_video_engine"))
+        self.state["active_video_engine"] = eng
+        return eng
+
+    def _ep_segments_rel_prefix(self, ep_id: str, video_engine: Optional[str] = None) -> str:
+        eng = self._normalize_video_engine(video_engine)
+        return f"segments/{ep_id}" if eng == "llmoo" else f"segments/{ep_id}/{eng}"
+
+    def _ep_segments_dir(self, ep_id: str, video_engine: Optional[str] = None) -> Path:
+        eng = self._normalize_video_engine(video_engine)
+        d = (self.segments_dir / ep_id) if eng == "llmoo" else (self.segments_dir / ep_id / eng)
         d.mkdir(parents=True, exist_ok=True)
         return d
 
@@ -589,11 +679,146 @@ class DragonStudioEngine:
         d.mkdir(parents=True, exist_ok=True)
         return d
 
-    def _ep_export_mp4(self, ep_id: str) -> Path:
-        return self.exports_dir / f"{ep_id}.mp4"
+    def _ep_export_mp4_rel(self, ep_id: str, video_engine: Optional[str] = None) -> str:
+        eng = self._normalize_video_engine(video_engine)
+        return f"exports/{ep_id}.mp4" if eng == "llmoo" else f"exports/{ep_id}_{eng}.mp4"
 
-    def _ep_export_srt(self, ep_id: str) -> Path:
-        return self.exports_dir / f"{ep_id}.srt"
+    def _ep_export_srt_rel(self, ep_id: str, video_engine: Optional[str] = None) -> str:
+        eng = self._normalize_video_engine(video_engine)
+        return f"exports/{ep_id}.srt" if eng == "llmoo" else f"exports/{ep_id}_{eng}.srt"
+
+    def _ep_export_mp4(self, ep_id: str, video_engine: Optional[str] = None) -> Path:
+        return self.studio_root / self._ep_export_mp4_rel(ep_id, video_engine)
+
+    def _ep_export_srt(self, ep_id: str, video_engine: Optional[str] = None) -> Path:
+        return self.studio_root / self._ep_export_srt_rel(ep_id, video_engine)
+
+    def _default_seg_engine_state(self, ep_id: str, seg_id: str, eng: str) -> Dict[str, Any]:
+        pfx = self._ep_segments_rel_prefix(ep_id, eng)
+        return {
+            "status": "pending",
+            "actual_duration_sec": None,
+            "video_rel": f"{pfx}/{seg_id}.mp4",
+            "head_lat_rel": f"{pfx}/{seg_id}.head.lat",
+            "tail_lat_rel": f"{pfx}/{seg_id}.tail.lat",
+            "head_thumb_rel": f"{pfx}/{seg_id}_head.png",
+            "tail_thumb_rel": f"{pfx}/{seg_id}_tail.png",
+            "thumb_rel": f"{pfx}/{seg_id}.thumb.jpg",
+            "merged_start_sec": None,
+            "merged_end_sec": None,
+            "merged_duration_sec": None,
+            "merged_export_mp4_rel": "",
+            "slice_deleted": False,
+            "last_ref_images": [],
+            "last_resolved_stages": [],
+            "last_continuity_applied": {},
+            "continuity_from_prev": {},
+            "frame_boundary_from_prev": {},
+            "video_metrics": {},
+            "generation_ms": 0.0,
+            "engine_sha": "",
+            "last_mode": "sequential",
+            "updated_at": "",
+            "error": "",
+        }
+
+    def _default_ep_export_state(self) -> Dict[str, Any]:
+        return {"status": "idle", "mp4_rel": "", "srt_rel": "", "updated_at": "", "size_bytes": 0, "duration_sec": 0.0}
+
+    def _ensure_segment_engine_states(self, seg: Dict[str, Any], ep_id: str) -> None:
+        seg_id = str(seg["id"])
+        es = seg.setdefault("engine_states", {})
+        for eng in VIDEO_ENGINES:
+            base = self._default_seg_engine_state(ep_id, seg_id, eng)
+            if eng not in es or not isinstance(es[eng], dict):
+                if eng == "llmoo":
+                    # Seed llmoo engine state from legacy top-level segment fields
+                    for k in ENGINE_SEG_KEYS:
+                        if k in seg:
+                            base[k] = copy.deepcopy(seg[k])
+                es[eng] = base
+            else:
+                cur = es[eng]
+                for k, v in base.items():
+                    cur.setdefault(k, copy.deepcopy(v))
+                # Always keep canonical engine-scoped paths
+                for pk in ("video_rel", "head_lat_rel", "tail_lat_rel", "head_thumb_rel", "tail_thumb_rel", "thumb_rel"):
+                    cur[pk] = base[pk]
+
+    def _commit_episode_engine_locked(self, ep: Dict[str, Any], eng: Optional[str] = None) -> None:
+        e = self._normalize_video_engine(eng)
+        ep_id = ep["id"]
+        ep.setdefault("engine_exports", {})[e] = copy.deepcopy(ep.get("export") or self._default_ep_export_state())
+        ep.setdefault("engine_workspace_cleaned", {})[e] = bool(ep.get("workspace_cleaned", False))
+        ep.setdefault("engine_cleaned_at", {})[e] = str(ep.get("cleaned_at", ""))
+        for seg in ep["segments"]:
+            self._ensure_segment_engine_states(seg, ep_id)
+            st = seg["engine_states"][e]
+            for k in ENGINE_SEG_KEYS:
+                if k in seg:
+                    st[k] = copy.deepcopy(seg[k])
+
+    def _project_episode_engine_locked(self, ep: Dict[str, Any], eng: Optional[str] = None) -> None:
+        e = self._normalize_video_engine(eng)
+        ep_id = ep["id"]
+        exp_map = ep.setdefault("engine_exports", {})
+        clean_map = ep.setdefault("engine_workspace_cleaned", {})
+        clean_at_map = ep.setdefault("engine_cleaned_at", {})
+        for k_eng in VIDEO_ENGINES:
+            exp_map.setdefault(k_eng, copy.deepcopy(ep["export"]) if (k_eng == "llmoo" and ep.get("export")) else self._default_ep_export_state())
+            clean_map.setdefault(k_eng, bool(ep.get("workspace_cleaned", False)) if k_eng == "llmoo" else False)
+            clean_at_map.setdefault(k_eng, str(ep.get("cleaned_at", "")) if k_eng == "llmoo" else "")
+        ep["export"] = copy.deepcopy(exp_map[e])
+        ep["workspace_cleaned"] = bool(clean_map[e])
+        ep["cleaned_at"] = str(clean_at_map[e])
+        for seg in ep["segments"]:
+            self._ensure_segment_engine_states(seg, ep_id)
+            st = seg["engine_states"][e]
+            for k in ENGINE_SEG_KEYS:
+                seg[k] = copy.deepcopy(st[k])
+
+    def _update_seg_engine_fields_locked(
+        self,
+        seg: Dict[str, Any],
+        ep_id: str,
+        eng: str,
+        updates: Dict[str, Any],
+    ) -> None:
+        e = self._normalize_video_engine(eng)
+        self._ensure_segment_engine_states(seg, ep_id)
+        st = seg["engine_states"][e]
+        for k, v in updates.items():
+            st[k] = copy.deepcopy(v)
+        if e == self._active_video_engine_locked():
+            for k, v in updates.items():
+                seg[k] = copy.deepcopy(v)
+
+    def _compute_engine_summaries_locked(self, ep: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        ep_id = ep["id"]
+        total = len(ep["segments"])
+        for eng in VIDEO_ENGINES:
+            ready = 0
+            cleaned = 0
+            for seg in ep["segments"]:
+                self._ensure_segment_engine_states(seg, ep_id)
+                st = seg["engine_states"][eng]
+                if st.get("status") == "ready":
+                    ready += 1
+                if st.get("slice_deleted"):
+                    cleaned += 1
+            exp_mp4 = self._ep_export_mp4(ep_id, eng)
+            exp_ready = exp_mp4.is_file() and exp_mp4.stat().st_size > 1024
+            out[eng] = {
+                "engine": eng,
+                "label": VIDEO_ENGINE_META[eng]["label"],
+                "segments_ready": ready,
+                "segments_cleaned": cleaned,
+                "segments_total": total,
+                "export_ready": exp_ready,
+                "workspace_cleaned": cleaned > 0,
+            }
+        return out
 
     def _normalize_ref_image(self, entry: Any, idx: int) -> Dict[str, Any]:
         if isinstance(entry, str):
@@ -740,6 +965,7 @@ class DragonStudioEngine:
         item.setdefault("last_mode", "sequential")
         item.setdefault("updated_at", "")
         item.setdefault("error", "")
+        self._ensure_segment_engine_states(item, ep_id)
         return item
 
     def _normalize_dialogue(self, raw_dl: Dict[str, Any], ep_id: str) -> Dict[str, Any]:
@@ -794,6 +1020,22 @@ class DragonStudioEngine:
         ep.setdefault("summary", {})
         ep.setdefault("workspace_cleaned", False)
         ep.setdefault("cleaned_at", "")
+        ep.setdefault("engine_exports", {})
+        ep.setdefault("engine_workspace_cleaned", {})
+        ep.setdefault("engine_cleaned_at", {})
+        for eng in VIDEO_ENGINES:
+            ep["engine_exports"].setdefault(
+                eng,
+                copy.deepcopy(ep["export"]) if eng == "llmoo" else self._default_ep_export_state(),
+            )
+            ep["engine_workspace_cleaned"].setdefault(
+                eng,
+                bool(ep.get("workspace_cleaned", False)) if eng == "llmoo" else False,
+            )
+            ep["engine_cleaned_at"].setdefault(
+                eng,
+                str(ep.get("cleaned_at", "")) if eng == "llmoo" else "",
+            )
         ep.setdefault("created_at", now_iso())
         ep.setdefault("updated_at", now_iso())
         return ep
@@ -903,8 +1145,14 @@ class DragonStudioEngine:
                     ep_ids = {ep["id"] for ep in loaded["episodes"]}
                     if loaded.get("active_episode_id") not in ep_ids:
                         loaded["active_episode_id"] = loaded["episodes"][0]["id"]
+                    active_eng = str(loaded.get("active_video_engine") or "llmoo").strip().lower()
+                    if active_eng not in VIDEO_ENGINES:
+                        active_eng = "llmoo"
+                    loaded["active_video_engine"] = active_eng
 
                     self.state = loaded
+                    for ep in self.state["episodes"]:
+                        self._project_episode_engine_locked(ep, active_eng)
                     self._sync_active_episode_mirrors_locked()
                     return
             except Exception:
@@ -925,6 +1173,7 @@ class DragonStudioEngine:
             "voice_presets": copy.deepcopy(self.preset["voice_presets"]),
             "characters": characters,
             "active_episode_id": episodes[0]["id"],
+            "active_video_engine": "llmoo",
             "episodes": episodes,
             "gacha_cards": [],
             "engine": {},
@@ -935,6 +1184,7 @@ class DragonStudioEngine:
             "updated_at": now_iso(),
         }
         for ep in self.state["episodes"]:
+            self._project_episode_engine_locked(ep, "llmoo")
             self._recompute_timeline(ep["id"])
         self._sync_active_episode_mirrors_locked()
 
@@ -950,9 +1200,10 @@ class DragonStudioEngine:
             return self.state["episodes"][0]
         raise KeyError("No episodes available")
 
-    def _compute_disk_stats_locked(self, ep_id: str) -> Dict[str, Any]:
+    def _compute_disk_stats_locked(self, ep_id: str, video_engine: Optional[str] = None) -> Dict[str, Any]:
         ep = self._get_episode_locked(ep_id)
-        seg_dir = self.segments_dir / ep_id
+        eng = self._normalize_video_engine(video_engine)
+        seg_dir = (self.segments_dir / ep_id) if eng == "llmoo" else (self.segments_dir / ep_id / eng)
         aud_dir = self.audio_dir / ep_id
         loose_files = 0
         loose_bytes = 0
@@ -973,18 +1224,20 @@ class DragonStudioEngine:
                         audio_bytes += p.stat().st_size
                 except OSError:
                     continue
-        exp_mp4 = self._ep_export_mp4(ep_id)
+        exp_mp4 = self._ep_export_mp4(ep_id, eng)
         export_bytes = exp_mp4.stat().st_size if exp_mp4.is_file() else 0
-        cleaned_slices = sum(1 for s in ep["segments"] if s.get("slice_deleted"))
-        restorable_slices = sum(
-            1
-            for s in ep["segments"]
-            if s.get("slice_deleted")
-            and s.get("merged_start_sec") is not None
-            and s.get("merged_end_sec") is not None
-        )
+        cleaned_slices = 0
+        restorable_slices = 0
+        for s in ep["segments"]:
+            self._ensure_segment_engine_states(s, ep_id)
+            sst = s["engine_states"][eng]
+            if sst.get("slice_deleted"):
+                cleaned_slices += 1
+                if sst.get("merged_start_sec") is not None and sst.get("merged_end_sec") is not None:
+                    restorable_slices += 1
         return {
             "episode_id": ep_id,
+            "video_engine": eng,
             "loose_files": loose_files,
             "loose_bytes": loose_bytes,
             "audio_bytes": audio_bytes,
@@ -1000,15 +1253,38 @@ class DragonStudioEngine:
 
     def _sync_active_episode_mirrors_locked(self) -> None:
         """Keep top-level `segments`, `dialogues`, `export`, `total_duration_sec`, `summary`
-        pointing to the active episode for seamless backward compatibility."""
+        pointing to the active episode & active video engine for seamless backward compatibility."""
         ep = self._get_episode_locked()
+        eng = self._active_video_engine_locked()
         self.state["active_episode_id"] = ep["id"]
+        self.state["active_video_engine"] = eng
+        ep["engine_summaries"] = self._compute_engine_summaries_locked(ep)
+        comfy_ok = bool(self.comfyui_python and self.comfyui_dir and Path(self.comfyui_worker_script).is_file())
+        llmoo_ok = bool(self.capabilities.get("exists") and self.capabilities.get("has_video"))
+        self.state["video_engines"] = [
+            {
+                "id": "llmoo",
+                "name": VIDEO_ENGINE_META["llmoo"]["name"],
+                "label": VIDEO_ENGINE_META["llmoo"]["label"],
+                "available": llmoo_ok,
+                "active": eng == "llmoo",
+                **ep["engine_summaries"]["llmoo"],
+            },
+            {
+                "id": "comfyui",
+                "name": VIDEO_ENGINE_META["comfyui"]["name"],
+                "label": VIDEO_ENGINE_META["comfyui"]["label"],
+                "available": comfy_ok,
+                "active": eng == "comfyui",
+                **ep["engine_summaries"]["comfyui"],
+            },
+        ]
         self.state["segments"] = ep["segments"]
         self.state["dialogues"] = ep["dialogues"]
         self.state["export"] = ep["export"]
         self.state["total_duration_sec"] = ep["total_duration_sec"]
         self.state["summary"] = ep["summary"]
-        self.state["workspace_disk"] = self._compute_disk_stats_locked(ep["id"])
+        self.state["workspace_disk"] = self._compute_disk_stats_locked(ep["id"], eng)
 
     def _save_state(self) -> None:
         with self._lock:
@@ -1149,62 +1425,79 @@ class DragonStudioEngine:
                 "locked_dialogues": sum(1 for d in ep["dialogues"] if d.get("timing_locked")),
             }
             ep["workspace_cleaned"] = cleaned_segs > 0
-            ep["workspace_disk"] = self._compute_disk_stats_locked(ep["id"])
+            cur_eng = self._active_video_engine_locked()
+            self._commit_episode_engine_locked(ep, cur_eng)
+            ep["engine_summaries"] = self._compute_engine_summaries_locked(ep)
+            ep["workspace_disk"] = self._compute_disk_stats_locked(ep["id"], cur_eng)
 
             if ep["id"] == self.state.get("active_episode_id"):
                 self._sync_active_episode_mirrors_locked()
 
     def _reconcile_disk_assets(self) -> None:
-        """Sync persisted media files on disk with state metadata across all episodes."""
+        """Sync persisted media files on disk with state metadata across all episodes & video engines."""
         with self._lock:
+            active_eng = self._active_video_engine_locked()
             for ep in self.state["episodes"]:
                 ep_id = ep["id"]
-                exp_mp4 = self._ep_export_mp4(ep_id)
-                exp_srt = self._ep_export_srt(ep_id)
-                has_export = exp_mp4.is_file() and exp_mp4.stat().st_size > 1024
-                if has_export:
-                    ep["export"] = {
-                        **ep.get("export", {}),
-                        "status": "ready",
-                        "mp4_rel": f"exports/{ep_id}.mp4",
-                        "srt_rel": f"exports/{ep_id}.srt" if exp_srt.is_file() else "",
-                        "size_bytes": exp_mp4.stat().st_size,
-                        "updated_at": ep.get("export", {}).get("updated_at") or now_iso(),
-                    }
+                for eng in VIDEO_ENGINES:
+                    exp_mp4 = self._ep_export_mp4(ep_id, eng)
+                    exp_srt = self._ep_export_srt(ep_id, eng)
+                    exp_mp4_rel = self._ep_export_mp4_rel(ep_id, eng)
+                    exp_srt_rel = self._ep_export_srt_rel(ep_id, eng)
+                    has_export = exp_mp4.is_file() and exp_mp4.stat().st_size > 1024
+                    ep.setdefault("engine_exports", {}).setdefault(eng, self._default_ep_export_state())
+                    if has_export:
+                        ep["engine_exports"][eng] = {
+                            **ep["engine_exports"][eng],
+                            "status": "ready",
+                            "episode_id": ep_id,
+                            "video_engine": eng,
+                            "mp4_rel": exp_mp4_rel,
+                            "srt_rel": exp_srt_rel if exp_srt.is_file() else "",
+                            "size_bytes": exp_mp4.stat().st_size,
+                            "updated_at": ep["engine_exports"][eng].get("updated_at") or now_iso(),
+                        }
 
-                prev_seg: Optional[Dict[str, Any]] = None
-                for seg in ep["segments"]:
-                    vp = self.studio_root / seg["video_rel"]
-                    if vp.is_file() and vp.stat().st_size > 1024:
-                        seg["slice_deleted"] = False
-                        if seg.get("status") != "ready" or not seg.get("video_metrics"):
-                            vm = analyze_video_math(vp)
-                            if vm.get("valid"):
-                                seg["status"] = "ready"
-                                seg["actual_duration_sec"] = vm.get("duration_sec")
-                                seg["video_metrics"] = vm
-                                ht = self.studio_root / seg["head_thumb_rel"]
-                                tt = self.studio_root / seg["tail_thumb_rel"]
-                                if not (ht.is_file() and tt.is_file()):
-                                    extract_boundary_thumbnails(vp, ht, tt)
-                        if prev_seg and prev_seg.get("status") == "ready" and seg.get("status") == "ready":
-                            t_lat = self.studio_root / prev_seg["tail_lat_rel"]
-                            h_lat = self.studio_root / seg["head_lat_rel"]
-                            if t_lat.is_file() and h_lat.is_file() and not seg.get("continuity_from_prev", {}).get("available"):
-                                seg["continuity_from_prev"] = compute_latent_continuity(t_lat, h_lat)
-                    else:
-                        if (
-                            seg.get("slice_deleted")
-                            and has_export
-                            and seg.get("merged_start_sec") is not None
-                            and seg.get("merged_end_sec") is not None
-                        ):
-                            seg["status"] = "ready"
-                            seg["slice_deleted"] = True
-                        elif seg.get("status") == "ready":
-                            seg["status"] = "pending"
-                            seg["actual_duration_sec"] = None
-                    prev_seg = seg
+                    prev_st: Optional[Dict[str, Any]] = None
+                    cleaned_cnt = 0
+                    for seg in ep["segments"]:
+                        self._ensure_segment_engine_states(seg, ep_id)
+                        st = seg["engine_states"][eng]
+                        vp = self.studio_root / st["video_rel"]
+                        if vp.is_file() and vp.stat().st_size > 1024:
+                            st["slice_deleted"] = False
+                            if st.get("status") != "ready" or not st.get("video_metrics"):
+                                vm = analyze_video_math(vp)
+                                if vm.get("valid"):
+                                    st["status"] = "ready"
+                                    st["actual_duration_sec"] = vm.get("duration_sec")
+                                    st["video_metrics"] = vm
+                                    ht = self.studio_root / st["head_thumb_rel"]
+                                    tt = self.studio_root / st["tail_thumb_rel"]
+                                    if not (ht.is_file() and tt.is_file()):
+                                        extract_boundary_thumbnails(vp, ht, tt)
+                            if prev_st and prev_st.get("status") == "ready" and st.get("status") == "ready":
+                                t_lat = self.studio_root / prev_st["tail_lat_rel"]
+                                h_lat = self.studio_root / st["head_lat_rel"]
+                                if t_lat.is_file() and h_lat.is_file() and not st.get("continuity_from_prev", {}).get("available"):
+                                    st["continuity_from_prev"] = compute_latent_continuity(t_lat, h_lat)
+                        else:
+                            if (
+                                st.get("slice_deleted")
+                                and has_export
+                                and st.get("merged_start_sec") is not None
+                                and st.get("merged_end_sec") is not None
+                            ):
+                                st["status"] = "ready"
+                                st["slice_deleted"] = True
+                                cleaned_cnt += 1
+                            elif st.get("status") == "ready":
+                                st["status"] = "pending"
+                                st["actual_duration_sec"] = None
+                        prev_st = st
+                    ep.setdefault("engine_workspace_cleaned", {})[eng] = cleaned_cnt > 0
+
+                self._project_episode_engine_locked(ep, active_eng)
 
                 for dl in ep["dialogues"]:
                     wp = self.studio_root / dl["wav_rel"]
@@ -1325,6 +1618,9 @@ class DragonStudioEngine:
             "has_tts": has_tts,
             "tts_flags": tts_flags,
             "ffmpeg_available": bool(shutil.which("ffmpeg") and shutil.which("ffprobe")),
+            "comfyui_available": bool(self.comfyui_python and self.comfyui_dir and Path(self.comfyui_worker_script).is_file()),
+            "comfyui_python": self.comfyui_python,
+            "comfyui_dir": self.comfyui_dir,
             "probed_at": now_iso(),
         }
         with self._lock:
@@ -1814,11 +2110,12 @@ class DragonStudioEngine:
             self.state["episodes"] = [e for e in self.state["episodes"] if e["id"] != ep_id]
             if self.state["active_episode_id"] == ep_id:
                 self.state["active_episode_id"] = self.state["episodes"][0]["id"]
-            # Clean episode disk directories
+            # Clean episode disk directories across all engines
             shutil.rmtree(self.segments_dir / ep_id, ignore_errors=True)
             shutil.rmtree(self.audio_dir / ep_id, ignore_errors=True)
-            self._ep_export_mp4(ep_id).unlink(missing_ok=True)
-            self._ep_export_srt(ep_id).unlink(missing_ok=True)
+            for eng in VIDEO_ENGINES:
+                self._ep_export_mp4(ep_id, eng).unlink(missing_ok=True)
+                self._ep_export_srt(ep_id, eng).unlink(missing_ok=True)
             self._sync_active_episode_mirrors_locked()
 
         self._append_event("episode", f"已删除剧集 {ep_id} ({ep['title']})")
@@ -1829,10 +2126,30 @@ class DragonStudioEngine:
         with self._lock:
             ep = self._get_episode_locked(ep_id)
             self.state["active_episode_id"] = ep["id"]
+            self._project_episode_engine_locked(ep, self._active_video_engine_locked())
             self._recompute_timeline(ep["id"])
             self._sync_active_episode_mirrors_locked()
         self._save_state()
         return {"ok": True, "active_episode_id": ep_id, "project": self.get_project_view()}
+
+    def select_video_engine(self, video_engine: str) -> Dict[str, Any]:
+        target_eng = self._normalize_video_engine(video_engine)
+        with self._lock:
+            old_eng = self._active_video_engine_locked()
+            for ep in self.state["episodes"]:
+                self._commit_episode_engine_locked(ep, old_eng)
+            self.state["active_video_engine"] = target_eng
+            for ep in self.state["episodes"]:
+                self._project_episode_engine_locked(ep, target_eng)
+                self._recompute_timeline(ep["id"])
+            self._sync_active_episode_mirrors_locked()
+        self._append_event("engine", f"切换视频引擎: {VIDEO_ENGINE_META[target_eng]['label']}")
+        self._save_state()
+        return {
+            "ok": True,
+            "active_video_engine": target_eng,
+            "project": self.get_project_view(),
+        }
 
     def add_segment(self, ep_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
@@ -2571,25 +2888,29 @@ class DragonStudioEngine:
         ep_id: str,
         neighbor_seg: Dict[str, Any],
         which: str,
+        video_engine: Optional[str] = None,
     ) -> Optional[Path]:
-        """Auto-restore neighbor's boundary frame PNG from exports/<ep_id>.mp4 if slice_deleted."""
-        rel = neighbor_seg["tail_thumb_rel"] if which == "tail" else neighbor_seg["head_thumb_rel"]
+        """Auto-restore neighbor's boundary frame PNG from engine-scoped export MP4 if slice_deleted."""
+        eng = self._normalize_video_engine(video_engine)
+        self._ensure_segment_engine_states(neighbor_seg, ep_id)
+        nst = neighbor_seg["engine_states"][eng]
+        rel = nst["tail_thumb_rel"] if which == "tail" else nst["head_thumb_rel"]
         out_png = self.studio_root / rel
         if out_png.is_file() and out_png.stat().st_size > 64:
             return out_png
 
         # First check if loose mp4 still exists
-        loose_mp4 = self.studio_root / neighbor_seg["video_rel"]
+        loose_mp4 = self.studio_root / nst["video_rel"]
         if loose_mp4.is_file() and loose_mp4.stat().st_size > 512:
-            ht = self.studio_root / neighbor_seg["head_thumb_rel"]
-            tt = self.studio_root / neighbor_seg["tail_thumb_rel"]
+            ht = self.studio_root / nst["head_thumb_rel"]
+            tt = self.studio_root / nst["tail_thumb_rel"]
             extract_boundary_thumbnails(loose_mp4, ht, tt)
             return out_png if out_png.is_file() else None
 
-        # Auto-restore boundary frame from exports/<ep_id>.mp4 using saved merged timestamps!
-        exp_mp4 = self._ep_export_mp4(ep_id)
-        m_start = neighbor_seg.get("merged_start_sec")
-        m_end = neighbor_seg.get("merged_end_sec")
+        # Auto-restore boundary frame from engine-scoped merged MP4 using saved merged timestamps!
+        exp_mp4 = self._ep_export_mp4(ep_id, eng)
+        m_start = nst.get("merged_start_sec")
+        m_end = nst.get("merged_end_sec")
         if not (exp_mp4.is_file() and m_start is not None and m_end is not None and shutil.which("ffmpeg")):
             return None
 
@@ -2615,7 +2936,7 @@ class DragonStudioEngine:
         if ff.returncode == 0 and out_png.is_file() and out_png.stat().st_size > 64:
             self._append_event(
                 "restore",
-                f"自动从 exports/{ep_id}.mp4 ({ts:.2f}s) 还原相邻镜头 {neighbor_seg['id']} {'尾' if which == 'tail' else '首'}帧用于连续重绘",
+                f"[{eng}] 自动从 {self._ep_export_mp4_rel(ep_id, eng)} ({ts:.2f}s) 还原相邻镜头 {neighbor_seg['id']} {'尾' if which == 'tail' else '首'}帧用于连续重绘",
             )
             return out_png
         return None
@@ -2836,12 +3157,13 @@ class DragonStudioEngine:
             self._save_state()
 
     # ------------------------------------------------------------------
-    # Video Segment Generation (Scene-Aware Continuity + Multi-Ref Guides)
+    # Video Segment Generation (Dual-Engine: llmoo & ComfyUI + Scene-Aware Continuity)
     # ------------------------------------------------------------------
     def _generate_one_segment(
         self,
         seg_idx: int,
         episode_id: Optional[str] = None,
+        video_engine: Optional[str] = None,
         init_first_lat: Optional[Path] = None,
         init_last_lat: Optional[Path] = None,
         init_first_frame: Optional[Path] = None,
@@ -2851,10 +3173,23 @@ class DragonStudioEngine:
         progress_span: float = 1.0,
     ) -> None:
         caps = self.probe_engine()
-        if not caps["exists"] or not caps["has_video"]:
-            raise RuntimeError(f"llmoo video 引擎不可用 ({caps['llmoo_bin']})，等待引擎编译并热更新。")
-        if not self.models["video_dit"]:
-            raise RuntimeError(f"未在 {self.models_dir} 找到 LTX-Video-2B 模型权重。")
+        eng = self._normalize_video_engine(video_engine)
+        is_mock_llmoo = "mock" in str(caps.get("version") or "").lower() or os.environ.get("DRAGON_COMFY_ALLOW_MOCK") == "1"
+        use_real_comfy = (
+            eng == "comfyui"
+            and bool(self.comfyui_python and self.comfyui_dir and Path(self.comfyui_worker_script).is_file())
+            and not is_mock_llmoo
+        )
+        if eng == "llmoo":
+            if not caps["exists"] or not caps["has_video"]:
+                raise RuntimeError(f"llmoo video 引擎不可用 ({caps['llmoo_bin']})，等待引擎编译并热更新。")
+            if not self.models["video_dit"]:
+                raise RuntimeError(f"未在 {self.models_dir} 找到 LTX-Video-2B 模型权重。")
+        else:
+            if not use_real_comfy and not is_mock_llmoo:
+                raise RuntimeError("PyTorch / ComfyUI 引擎不可用，请确认 DRAGON_COMFY_PYTHON 与 DRAGON_COMFY_DIR。")
+            if use_real_comfy and not (self.models["video_dit"] and self.models["text_encoder"] and self.models["video_vae"]):
+                raise RuntimeError(f"未在 {self.models_dir} 找到完整 LTX-Video-2B / T5 / VAE 权重。")
 
         target_ep = episode_id or self.state["active_episode_id"]
         self._ensure_segment_and_stages_translated(target_ep, seg_idx)
@@ -2865,8 +3200,7 @@ class DragonStudioEngine:
             ep_id = ep["id"]
             self._recompute_timeline(ep_id)
             seg = self._get_segment_locked(seg_idx, ep_id)
-            seg["status"] = "generating"
-            seg["error"] = ""
+            self._update_seg_engine_fields_locked(seg, ep_id, eng, {"status": "generating", "error": ""})
             vdef = self.state["video_defaults"]
             width = int(seg.get("width") or vdef["width"])
             height = int(seg.get("height") or vdef["height"])
@@ -2914,7 +3248,7 @@ class DragonStudioEngine:
             init_last_lat = None
             init_last_frame = None
 
-        seg_dir = self._ep_segments_dir(ep_id)
+        seg_dir = self._ep_segments_dir(ep_id, eng)
         out_mp4 = seg_dir / f"{seg_id}.mp4"
         tmp_mp4 = seg_dir / f"{seg_id}.tmp.mp4"
         head_lat = seg_dir / f"{seg_id}.head.lat"
@@ -2925,84 +3259,124 @@ class DragonStudioEngine:
             if p.exists():
                 p.unlink()
 
-        cmd = [
-            self.llmoo_bin,
-            "video",
-            "-m",
-            self.models["video_dit"],
-            "--arch",
-            "ltx_video",
-            "-p",
-            prompt,
-            "--size",
-            f"{width}x{height}",
-            "--frames",
-            str(gen_frames),
-            "--fps",
-            str(fps),
-            "--steps",
-            str(steps),
-        ]
-        if is_distilled:
-            cmd += ["--distilled", "--scheduler", "ltx_distilled", "--cfg", "1.0"]
-        else:
-            cmd += ["--scheduler", scheduler, "--cfg", str(cfg)]
-        cmd += [
-            "--teacache",
-            str(teacache),
-            "--seed",
-            str(seed),
-            "-v",
-            "-o",
-            str(tmp_mp4),
-        ]
-        if self.backend and self.backend != "auto":
-            cmd += ["--backend", self.backend]
-        if neg_prompt:
-            cmd += ["--negative-prompt", neg_prompt]
-        if self.models["text_encoder"]:
-            cmd += ["--t5", self.models["text_encoder"]]
-        if self.models["video_vae"]:
-            cmd += ["--vae", self.models["video_vae"]]
-        if caps.get("has_max_prompt_tokens"):
-            cmd += ["--max-prompt-tokens", "4096"]
-
-        # Pass character/stage multi-reference image guides (up to 4) with gentle soft ref-strength
         used_ref_paths: List[str] = []
-        if ref_paths and caps.get("has_ref_image"):
-            has_boundary_pin = bool((init_first_lat and init_first_lat.is_file()) or (init_first_frame and init_first_frame.is_file()))
-            max_refs = 2 if has_boundary_pin else 4
-            for rp in ref_paths[:max_refs]:
-                cmd += ["--ref-image", str(rp)]
-                try:
-                    used_ref_paths.append(str(rp.relative_to(self.studio_root)))
-                except ValueError:
-                    used_ref_paths.append(str(rp))
-            if caps.get("has_ref_strength") and used_ref_paths:
-                default_rs = 0.14 if has_boundary_pin else 0.18
-                ref_strength = float(seg_ref_strength if seg_ref_strength is not None else default_rs)
-                cmd += ["--ref-strength", f"{max(0.05, min(1.0, ref_strength)):.2f}"]
-
         used_first_lat = False
         used_last_lat = False
         used_first_frame = False
         used_last_frame = False
-        if caps["has_continuity_latents"]:
-            cmd += ["--save-head-latent", str(tmp_head_lat), "--save-tail-latent", str(tmp_tail_lat)]
-            if init_first_lat and init_first_lat.is_file():
-                cmd += ["--init-first-latent", str(init_first_lat)]
-                used_first_lat = True
-            elif init_first_frame and init_first_frame.is_file() and caps.get("has_init_first_frame"):
-                cmd += ["--init-first-frame", str(init_first_frame)]
+
+        if use_real_comfy:
+            cmd = [
+                self.comfyui_python,
+                self.comfyui_worker_script,
+                "--comfy-dir",
+                self.comfyui_dir,
+                "--dit",
+                self.models["video_dit"],
+                "--t5",
+                self.models["text_encoder"],
+                "--vae",
+                self.models["video_vae"],
+                "--prompt",
+                prompt,
+                "--negative-prompt",
+                neg_prompt,
+                "--width",
+                str(width),
+                "--height",
+                str(height),
+                "--frames",
+                str(gen_frames),
+                "--fps",
+                str(fps),
+                "--steps",
+                str(steps),
+                "--cfg",
+                str(cfg),
+                "--seed",
+                str(seed),
+                "-o",
+                str(tmp_mp4),
+            ]
+            if init_first_frame and init_first_frame.is_file():
+                cmd += ["--init-first-frame", str(init_first_frame), "--boundary-strength", str(b_strength)]
                 used_first_frame = True
-            if init_last_lat and init_last_lat.is_file() and caps.get("has_last_latent"):
-                cmd += ["--init-last-latent", str(init_last_lat)]
-                used_last_lat = True
-            elif init_last_frame and init_last_frame.is_file() and caps.get("has_init_last_frame"):
-                cmd += ["--init-last-frame", str(init_last_frame)]
-                used_last_frame = True
-            if caps.get("has_boundary_strength") and (used_first_lat or used_last_lat or used_first_frame or used_last_frame):
-                cmd += ["--boundary-strength", str(b_strength)]
+        else:
+            cmd = [
+                self.llmoo_bin,
+                "video",
+                "-m",
+                self.models["video_dit"],
+                "--arch",
+                "ltx_video",
+                "-p",
+                prompt,
+                "--size",
+                f"{width}x{height}",
+                "--frames",
+                str(gen_frames),
+                "--fps",
+                str(fps),
+                "--steps",
+                str(steps),
+            ]
+            if is_distilled:
+                cmd += ["--distilled", "--scheduler", "ltx_distilled", "--cfg", "1.0"]
+            else:
+                cmd += ["--scheduler", scheduler, "--cfg", str(cfg)]
+            cmd += [
+                "--teacache",
+                str(teacache),
+                "--seed",
+                str(seed),
+                "-v",
+                "-o",
+                str(tmp_mp4),
+            ]
+            if eng != "llmoo":
+                cmd += ["--engine-tag", eng]
+            if self.backend and self.backend != "auto":
+                cmd += ["--backend", self.backend]
+            if neg_prompt:
+                cmd += ["--negative-prompt", neg_prompt]
+            if self.models["text_encoder"]:
+                cmd += ["--t5", self.models["text_encoder"]]
+            if self.models["video_vae"]:
+                cmd += ["--vae", self.models["video_vae"]]
+            if caps.get("has_max_prompt_tokens"):
+                cmd += ["--max-prompt-tokens", "4096"]
+
+            # Pass character/stage multi-reference image guides (up to 4) with gentle soft ref-strength
+            if ref_paths and caps.get("has_ref_image"):
+                has_boundary_pin = bool((init_first_lat and init_first_lat.is_file()) or (init_first_frame and init_first_frame.is_file()))
+                max_refs = 2 if has_boundary_pin else 4
+                for rp in ref_paths[:max_refs]:
+                    cmd += ["--ref-image", str(rp)]
+                    try:
+                        used_ref_paths.append(str(rp.relative_to(self.studio_root)))
+                    except ValueError:
+                        used_ref_paths.append(str(rp))
+                if caps.get("has_ref_strength") and used_ref_paths:
+                    default_rs = 0.14 if has_boundary_pin else 0.18
+                    ref_strength = float(seg_ref_strength if seg_ref_strength is not None else default_rs)
+                    cmd += ["--ref-strength", f"{max(0.05, min(1.0, ref_strength)):.2f}"]
+
+            if caps["has_continuity_latents"]:
+                cmd += ["--save-head-latent", str(tmp_head_lat), "--save-tail-latent", str(tmp_tail_lat)]
+                if init_first_lat and init_first_lat.is_file():
+                    cmd += ["--init-first-latent", str(init_first_lat)]
+                    used_first_lat = True
+                elif init_first_frame and init_first_frame.is_file() and caps.get("has_init_first_frame"):
+                    cmd += ["--init-first-frame", str(init_first_frame)]
+                    used_first_frame = True
+                if init_last_lat and init_last_lat.is_file() and caps.get("has_last_latent"):
+                    cmd += ["--init-last-latent", str(init_last_lat)]
+                    used_last_lat = True
+                elif init_last_frame and init_last_frame.is_file() and caps.get("has_init_last_frame"):
+                    cmd += ["--init-last-frame", str(init_last_frame)]
+                    used_last_frame = True
+                if caps.get("has_boundary_strength") and (used_first_lat or used_last_lat or used_first_frame or used_last_frame):
+                    cmd += ["--boundary-strength", str(b_strength)]
 
         step_re = re.compile(r"\[step\s+(\d+)\s*/\s*(\d+)\]")
 
@@ -3014,8 +3388,8 @@ class DragonStudioEngine:
                 self._set_job_progress(
                     "running",
                     frac,
-                    f"[{ep_id}] 视频 {seg_id} ({seg_title}) · Step {cur_s}/{tot_s}",
-                    {"active_segment": seg_idx, "active_step": cur_s, "total_steps": tot_s},
+                    f"[{ep_id}/{eng}] 视频 {seg_id} ({seg_title}) · Step {cur_s}/{tot_s}",
+                    {"active_segment": seg_idx, "active_step": cur_s, "total_steps": tot_s, "video_engine": eng},
                 )
 
         t0 = time.time()
@@ -3028,7 +3402,10 @@ class DragonStudioEngine:
                     p.unlink()
             with self._lock:
                 seg = self._get_segment_locked(seg_idx, ep_id)
-                seg["status"] = "ready" if (out_mp4.is_file() or seg.get("slice_deleted")) else "pending"
+                est = seg["engine_states"][eng]
+                self._update_seg_engine_fields_locked(
+                    seg, ep_id, eng, {"status": "ready" if (out_mp4.is_file() or est.get("slice_deleted")) else "pending"}
+                )
             self._save_state()
             return
 
@@ -3039,10 +3416,9 @@ class DragonStudioEngine:
             err_msg = (log_tail.strip().splitlines()[-1] if log_tail.strip() else f"exit code {rc}")[:240]
             with self._lock:
                 seg = self._get_segment_locked(seg_idx, ep_id)
-                seg["status"] = "failed"
-                seg["error"] = err_msg
+                self._update_seg_engine_fields_locked(seg, ep_id, eng, {"status": "failed", "error": err_msg})
             self._save_state()
-            raise RuntimeError(f"llmoo video 失败 ({ep_id}/{seg_id}, rc={rc}): {err_msg}")
+            raise RuntimeError(f"{eng} video 失败 ({ep_id}/{seg_id}, rc={rc}): {err_msg}")
 
         fast_mp4 = seg_dir / f"{seg_id}.h264.tmp.mp4"
         if shutil.which("ffmpeg"):
@@ -3115,42 +3491,52 @@ class DragonStudioEngine:
 
         with self._lock:
             seg = self._get_segment_locked(seg_idx, ep_id)
-            seg["status"] = "ready"
-            seg["slice_deleted"] = False
-            seg["actual_duration_sec"] = vm.get("duration_sec") or seg["duration_sec"]
-            seg["video_metrics"] = vm
-            seg["continuity_from_prev"] = cont_prev
-            seg["frame_boundary_from_prev"] = frame_prev
-            seg["last_ref_images"] = used_ref_paths
-            seg["last_resolved_stages"] = resolved_meta
-            seg["last_continuity_applied"] = {
-                "same_prev_scene": same_prev_scene,
-                "same_next_scene": same_next_scene,
-                "used_first_latent": used_first_lat,
-                "used_last_latent": used_last_lat,
-                "used_first_frame": used_first_frame,
-                "used_last_frame": used_last_frame,
-                "ref_image_count": len(used_ref_paths),
-            }
-            seg["generation_ms"] = round(elapsed_ms, 1)
-            seg["engine_sha"] = caps.get("sha256", "")
-            seg["last_mode"] = mode_label
-            seg["updated_at"] = now_iso()
-            seg["error"] = ""
+            self._update_seg_engine_fields_locked(
+                seg,
+                ep_id,
+                eng,
+                {
+                    "status": "ready",
+                    "slice_deleted": False,
+                    "actual_duration_sec": vm.get("duration_sec") or seg["duration_sec"],
+                    "video_metrics": vm,
+                    "continuity_from_prev": cont_prev,
+                    "frame_boundary_from_prev": frame_prev,
+                    "last_ref_images": used_ref_paths,
+                    "last_resolved_stages": resolved_meta,
+                    "last_continuity_applied": {
+                        "video_engine": eng,
+                        "same_prev_scene": same_prev_scene,
+                        "same_next_scene": same_next_scene,
+                        "used_first_latent": used_first_lat,
+                        "used_last_latent": used_last_lat,
+                        "used_first_frame": used_first_frame,
+                        "used_last_frame": used_last_frame,
+                        "ref_image_count": len(used_ref_paths),
+                    },
+                    "generation_ms": round(elapsed_ms, 1),
+                    "engine_sha": caps.get("sha256", "") if eng == "llmoo" else "comfyui",
+                    "last_mode": mode_label,
+                    "updated_at": now_iso(),
+                    "error": "",
+                },
+            )
             if cont_next is not None or frame_next is not None:
                 nseg = self._find_segment_locked(seg_idx + 1, ep_id)
                 if nseg:
+                    npatch: Dict[str, Any] = {}
                     if cont_next is not None:
-                        nseg["continuity_from_prev"] = cont_next
+                        npatch["continuity_from_prev"] = cont_next
                     if frame_next is not None:
-                        nseg["frame_boundary_from_prev"] = frame_next
+                        npatch["frame_boundary_from_prev"] = frame_next
+                    self._update_seg_engine_fields_locked(nseg, ep_id, eng, npatch)
             self._recompute_timeline(ep_id)
 
         l2_str = f" L2={cont_prev['l2_distance']}" if cont_prev.get("available") else ""
         ref_str = f" refs={len(used_ref_paths)}" if used_ref_paths else ""
         self._append_event(
             "video",
-            f"[{ep_id}] 完成镜头 {seg_id} ({elapsed_ms/1000:.2f}s, std={vm.get('pixel_std_avg')}, motion={vm.get('temporal_motion_l1')}{l2_str}{ref_str})",
+            f"[{ep_id}/{eng}] 完成镜头 {seg_id} ({elapsed_ms/1000:.2f}s, std={vm.get('pixel_std_avg')}, motion={vm.get('temporal_motion_l1')}{l2_str}{ref_str})",
         )
         self._save_state()
 
@@ -3417,6 +3803,7 @@ class DragonStudioEngine:
 
     def _run_generate_all(self, job: Dict[str, Any]) -> None:
         ep_id = job.get("episode_id") or self.state["active_episode_id"]
+        eng = self._normalize_video_engine(job.get("video_engine"))
         force = bool(job.get("force", False))
         force_videos = bool(job.get("force_videos", False)) or force
         force_audio = bool(job.get("force_audio", False)) or force
@@ -3463,7 +3850,7 @@ class DragonStudioEngine:
                 done_units += 1
                 self._set_job_progress("running", done_units / max(1, total_units), f"[Stage 1] 配音 {line_id} 完成")
 
-        # Stage 2: Scene-Aware Video Generation
+        # Stage 2: Scene-Aware Video Generation (scoped strictly to target video_engine!)
         if not audio_only:
             with self._lock:
                 self._recompute_timeline(ep_id)
@@ -3471,30 +3858,33 @@ class DragonStudioEngine:
                     self._refit_segment_frames_from_audio_locked(ep_id=ep_id)
             self._save_state()
             if auto_frames:
-                self._append_event("timeline", f"[{ep_id}] 配音先行布局完成：已依据实测 WAV 时长更新原生 1+8k 帧数。")
+                self._append_event("timeline", f"[{ep_id}/{eng}] 配音先行布局完成：已依据实测 WAV 时长更新原生 1+8k 帧数。")
 
-            seg_dir = self._ep_segments_dir(ep_id)
+            seg_dir = self._ep_segments_dir(ep_id, eng)
             for idx in range(1, n_segs + 1):
                 if self._cancel_event.is_set() or self._reload_interrupt_event.is_set():
                     return
                 with self._lock:
                     seg = self._get_segment_locked(idx, ep_id)
-                    already = (seg.get("status") == "ready") and (self.studio_root / seg["video_rel"]).is_file()
+                    self._ensure_segment_engine_states(seg, ep_id)
+                    est = seg["engine_states"][eng]
+                    already = (est.get("status") == "ready") and (self.studio_root / est["video_rel"]).is_file()
                     prev_seg = self._find_segment_locked(idx - 1, ep_id) if idx > 1 else None
                     same_scene = self._same_scene_group(prev_seg, seg)
                 if already and not force_videos:
                     done_units += 1
-                    self._set_job_progress("running", done_units / max(1, total_units), f"[Stage 2] 跳过已就绪镜头 seg_{idx:02d}")
+                    self._set_job_progress("running", done_units / max(1, total_units), f"[Stage 2/{eng}] 跳过已就绪镜头 seg_{idx:02d}")
                     continue
 
                 prev_tail_lat = (seg_dir / f"seg_{idx - 1:02d}.tail.lat") if (idx > 1 and same_scene) else None
                 prev_tail_png = None
                 if idx > 1 and same_scene and not (prev_tail_lat and prev_tail_lat.is_file()):
-                    prev_tail_png = self._ensure_neighbor_boundary_frame(ep_id, prev_seg, "tail") if prev_seg else None
+                    prev_tail_png = self._ensure_neighbor_boundary_frame(ep_id, prev_seg, "tail", video_engine=eng) if prev_seg else None
 
                 self._generate_one_segment(
                     seg_idx=idx,
                     episode_id=ep_id,
+                    video_engine=eng,
                     init_first_lat=prev_tail_lat if (prev_tail_lat and prev_tail_lat.is_file()) else None,
                     init_first_frame=prev_tail_png,
                     mode_label="sequential_chain" if same_scene else "ref_only",
@@ -3502,10 +3892,11 @@ class DragonStudioEngine:
                     progress_span=1.0 / max(1, total_units),
                 )
                 done_units += 1
-                self._set_job_progress("running", done_units / max(1, total_units), f"[Stage 2] 镜头 seg_{idx:02d} 完成")
+                self._set_job_progress("running", done_units / max(1, total_units), f"[Stage 2/{eng}] 镜头 seg_{idx:02d} 完成")
 
     def _run_regen_segment(self, job: Dict[str, Any]) -> None:
         ep_id = job.get("episode_id") or self.state["active_episode_id"]
+        eng = self._normalize_video_engine(job.get("video_engine"))
         seg_idx = int(job["seg_idx"])
         mode = job.get("mode", "keep_ends")
         refit_frames = bool(job.get("refit_frames_from_audio", False))
@@ -3513,27 +3904,36 @@ class DragonStudioEngine:
         with self._lock:
             ep = self._get_episode_locked(ep_id)
             n_segs = len(ep["segments"])
-        seg_dir = self._ep_segments_dir(ep_id)
+        seg_dir = self._ep_segments_dir(ep_id, eng)
 
         if mode == "cascade_from_here":
             with self._lock:
                 for k in range(seg_idx + 1, n_segs + 1):
                     s = self._get_segment_locked(k, ep_id)
+                    self._ensure_segment_engine_states(s, ep_id)
+                    est = s["engine_states"][eng]
                     for rel_key in ("video_rel", "head_lat_rel", "tail_lat_rel", "head_thumb_rel", "tail_thumb_rel", "thumb_rel"):
-                        if s.get(rel_key):
-                            (self.studio_root / s[rel_key]).unlink(missing_ok=True)
-                    s["status"] = "pending"
-                    s["slice_deleted"] = False
-                    s["actual_duration_sec"] = None
-                    s["continuity_from_prev"] = {}
-                    s["frame_boundary_from_prev"] = {}
-                    s["video_metrics"] = {}
-                    s["error"] = ""
+                        if est.get(rel_key):
+                            (self.studio_root / est[rel_key]).unlink(missing_ok=True)
+                    self._update_seg_engine_fields_locked(
+                        s,
+                        ep_id,
+                        eng,
+                        {
+                            "status": "pending",
+                            "slice_deleted": False,
+                            "actual_duration_sec": None,
+                            "continuity_from_prev": {},
+                            "frame_boundary_from_prev": {},
+                            "video_metrics": {},
+                            "error": "",
+                        },
+                    )
                 if refit_frames:
                     self._refit_segment_frames_from_audio_locked(list(range(seg_idx, n_segs + 1)), ep_id=ep_id)
                 else:
                     self._recompute_timeline(ep_id)
-            self._append_event("video", f"[{ep_id}] 级联重拍: 已清除 seg_{seg_idx+1:02d}..seg_{n_segs:02d}，从 seg_{seg_idx:02d} 起顺序链式重生成。")
+            self._append_event("video", f"[{ep_id}/{eng}] 级联重拍: 已清除 seg_{seg_idx+1:02d}..seg_{n_segs:02d}，从 seg_{seg_idx:02d} 起顺序链式重生成。")
             self._save_state()
 
             total = n_segs - seg_idx + 1
@@ -3547,10 +3947,11 @@ class DragonStudioEngine:
                 prev_tail_lat = (seg_dir / f"seg_{k - 1:02d}.tail.lat") if (k > 1 and same_prev) else None
                 prev_tail_png = None
                 if k > 1 and same_prev and not (prev_tail_lat and prev_tail_lat.is_file()) and prev_s:
-                    prev_tail_png = self._ensure_neighbor_boundary_frame(ep_id, prev_s, "tail")
+                    prev_tail_png = self._ensure_neighbor_boundary_frame(ep_id, prev_s, "tail", video_engine=eng)
                 self._generate_one_segment(
                     seg_idx=k,
                     episode_id=ep_id,
+                    video_engine=eng,
                     init_first_lat=prev_tail_lat if (prev_tail_lat and prev_tail_lat.is_file()) else None,
                     init_first_frame=prev_tail_png,
                     mode_label="cascade_from_here" if same_prev else "ref_only",
@@ -3565,13 +3966,13 @@ class DragonStudioEngine:
             self._generate_one_segment(
                 seg_idx=seg_idx,
                 episode_id=ep_id,
+                video_engine=eng,
                 mode_label="ref_only",
                 progress_base=0.0,
                 progress_span=1.0,
             )
         else:
-            # keep_ends: bidirectional boundary lock ONLY across matching scene_group!
-            # Auto-restore neighbor boundary frames from exports/<ep_id>.mp4 if neighbor is slice_deleted!
+            # keep_ends: bidirectional boundary lock ONLY across matching scene_group & same video_engine!
             with self._lock:
                 if refit_frames:
                     self._refit_segment_frames_from_audio_locked([seg_idx], ep_id=ep_id)
@@ -3587,13 +3988,14 @@ class DragonStudioEngine:
             prev_tail_png = None
             next_head_png = None
             if prev_s and same_prev and not (prev_tail_lat and prev_tail_lat.is_file()):
-                prev_tail_png = self._ensure_neighbor_boundary_frame(ep_id, prev_s, "tail")
+                prev_tail_png = self._ensure_neighbor_boundary_frame(ep_id, prev_s, "tail", video_engine=eng)
             if next_s and same_next and not (next_head_lat and next_head_lat.is_file()):
-                next_head_png = self._ensure_neighbor_boundary_frame(ep_id, next_s, "head")
+                next_head_png = self._ensure_neighbor_boundary_frame(ep_id, next_s, "head", video_engine=eng)
 
             self._generate_one_segment(
                 seg_idx=seg_idx,
                 episode_id=ep_id,
+                video_engine=eng,
                 init_first_lat=prev_tail_lat if (prev_tail_lat and prev_tail_lat.is_file()) else None,
                 init_last_lat=next_head_lat if (next_head_lat and next_head_lat.is_file()) else None,
                 init_first_frame=prev_tail_png,
@@ -3744,6 +4146,7 @@ class DragonStudioEngine:
             raise ValueError("mode must be 'keep_ends', 'ref_only', or 'cascade_from_here'")
         refit_frames = bool(body.get("refit_frames_from_audio", False))
         target_ep = ep_id or body.get("episode_id") or self.state["active_episode_id"]
+        target_eng = self._normalize_video_engine(body.get("video_engine") or body.get("engine"))
         self.update_segment_fields(seg_idx, body, ep_id=target_ep)
         with self._lock:
             if refit_frames:
@@ -3753,6 +4156,7 @@ class DragonStudioEngine:
             {
                 "type": "regen_segment",
                 "episode_id": target_ep,
+                "video_engine": target_eng,
                 "seg_idx": seg_idx,
                 "mode": mode,
                 "refit_frames_from_audio": refit_frames,
@@ -4197,15 +4601,23 @@ class DragonStudioEngine:
         return {"ok": True, "character": copy.deepcopy(self._get_character_locked(cid)), "regen_job": regen_job}
 
     # ------------------------------------------------------------------
-    # Multi-Episode Export + Workspace Temp Cleanup + Timestamp Restoration
+    # Multi-Episode Export + Workspace Temp Cleanup + Timestamp Restoration (Per-Engine)
     # ------------------------------------------------------------------
-    def _export_episode_sync(self, ep_id: str, report_progress: bool = False) -> Dict[str, Any]:
-        """Merge an episode into exports/<ep_id>.mp4 + .srt and persist exact [merged_start_sec, merged_end_sec]."""
+    def _export_episode_sync(
+        self,
+        ep_id: str,
+        report_progress: bool = False,
+        video_engine: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Merge an episode for `video_engine` into engine-scoped MP4 + SRT and persist exact timestamps."""
         if not shutil.which("ffmpeg"):
             raise RuntimeError("ffmpeg 未安装，无法导出合成成片。")
 
-        exp_mp4 = self._ep_export_mp4(ep_id)
-        exp_srt = self._ep_export_srt(ep_id)
+        eng = self._normalize_video_engine(video_engine)
+        exp_mp4 = self._ep_export_mp4(ep_id, eng)
+        exp_srt = self._ep_export_srt(ep_id, eng)
+        exp_mp4_rel = self._ep_export_mp4_rel(ep_id, eng)
+        exp_srt_rel = self._ep_export_srt_rel(ep_id, eng)
         tmp_restore_files: List[Path] = []
 
         with self._lock:
@@ -4214,22 +4626,25 @@ class DragonStudioEngine:
             segs_ordered = sorted(ep["segments"], key=lambda s: int(s["idx"]))
             ready_segs: List[Dict[str, Any]] = []
             for s in segs_ordered:
-                vp = self.studio_root / s["video_rel"]
-                if s.get("status") == "ready" and vp.is_file() and vp.stat().st_size > 512:
-                    ready_segs.append(copy.deepcopy(s))
+                self._ensure_segment_engine_states(s, ep_id)
+                st = s["engine_states"][eng]
+                vp = self.studio_root / st["video_rel"]
+                sc = copy.deepcopy(s)
+                for k in ENGINE_SEG_KEYS:
+                    sc[k] = copy.deepcopy(st[k])
+                if st.get("status") == "ready" and vp.is_file() and vp.stat().st_size > 512:
+                    ready_segs.append(sc)
                 elif (
-                    s.get("slice_deleted")
+                    st.get("slice_deleted")
                     and exp_mp4.is_file()
-                    and s.get("merged_start_sec") is not None
-                    and s.get("merged_end_sec") is not None
+                    and st.get("merged_start_sec") is not None
+                    and st.get("merged_end_sec") is not None
                 ):
-                    # Temporarily slice untouched cleaned clip from previous merged MP4 so re-merge works!
-                    sc = copy.deepcopy(s)
                     sc["_from_prev_export"] = True
                     ready_segs.append(sc)
 
             if not ready_segs:
-                raise RuntimeError(f"剧集 {ep_id} 暂无已生成的视频镜头，请先生成视频。")
+                raise RuntimeError(f"剧集 {ep_id} 在引擎 [{eng}] 下暂无已生成的视频镜头，请先生成视频。")
             all_segs_ready = len(ready_segs) == len(segs_ordered)
             ready_lines = [
                 copy.deepcopy(d)
@@ -4277,7 +4692,7 @@ class DragonStudioEngine:
             self._set_job_progress(
                 "running",
                 0.15,
-                f"[{ep_id}] 正在合并 {len(ready_segs)} 段视频 ({export_total_dur:.2f}s) 与 {len(export_lines)} 句角色对白...",
+                f"[{ep_id}/{eng}] 正在合并 {len(ready_segs)} 段视频 ({export_total_dur:.2f}s) 与 {len(export_lines)} 句角色对白...",
             )
 
         # 1) Write SRT subtitles
@@ -4291,7 +4706,7 @@ class DragonStudioEngine:
         exp_srt.write_text("\n".join(srt_blocks), encoding="utf-8")
 
         # 2) Build exact-timestamp concat filter and record exact merged [start, end] per segment!
-        video_only_mp4 = self.exports_dir / f"{ep_id}_video_only.tmp.mp4"
+        video_only_mp4 = self.exports_dir / f"{ep_id}_{eng}_video_only.tmp.mp4"
         cmd_v: List[str] = ["ffmpeg", "-y", "-v", "error"]
         v_filters: List[str] = []
         v_labels: List[str] = []
@@ -4309,7 +4724,7 @@ class DragonStudioEngine:
             cursor = 0.0
             for i, s in enumerate(ready_segs):
                 if s.get("_from_prev_export"):
-                    tmp_clip = self.exports_dir / f"{ep_id}_{s['id']}.remerge.tmp.mp4"
+                    tmp_clip = self.exports_dir / f"{ep_id}_{eng}_{s['id']}.remerge.tmp.mp4"
                     tmp_restore_files.append(tmp_clip)
                     ms, me = float(s["merged_start_sec"]), float(s["merged_end_sec"])
                     ff_s = subprocess.run(
@@ -4392,9 +4807,9 @@ class DragonStudioEngine:
                 raise RuntimeError(f"ffmpeg 视频合并失败: {err[-300:]}")
 
             if report_progress:
-                self._set_job_progress("running", 0.60, f"[{ep_id}] 正在按精确时间轴混音全部角色对白...")
+                self._set_job_progress("running", 0.60, f"[{ep_id}/{eng}] 正在按精确时间轴混音全部角色对白...")
 
-            tmp_final_mp4 = self.exports_dir / f"{ep_id}.tmp.mp4"
+            tmp_final_mp4 = self.exports_dir / f"{ep_id}_{eng}.tmp.mp4"
             if export_lines:
                 cmd_mix: List[str] = ["ffmpeg", "-y", "-v", "error", "-i", str(video_only_mp4)]
                 cmd_mix += ["-f", "lavfi", "-t", f"{final_target_dur + 0.25:.4f}", "-i", "anullsrc=r=24000:cl=stereo"]
@@ -4455,8 +4870,9 @@ class DragonStudioEngine:
         export_info = {
             "status": "ready",
             "episode_id": ep_id,
-            "mp4_rel": f"exports/{ep_id}.mp4",
-            "srt_rel": f"exports/{ep_id}.srt",
+            "video_engine": eng,
+            "mp4_rel": exp_mp4_rel,
+            "srt_rel": exp_srt_rel,
             "size_bytes": exp_mp4.stat().st_size,
             "duration_sec": vm.get("duration_sec", round(final_target_dur, 4)),
             "expected_duration_sec": round(final_target_dur, 4),
@@ -4468,21 +4884,31 @@ class DragonStudioEngine:
 
         with self._lock:
             ep = self._get_episode_locked(ep_id)
-            ep["export"] = export_info
-            # Persist exact merged_start_sec, merged_end_sec, duration_sec, frames on every included segment!
+            ep.setdefault("engine_exports", {})[eng] = copy.deepcopy(export_info)
+            if eng == self._active_video_engine_locked():
+                ep["export"] = copy.deepcopy(export_info)
+            # Persist exact merged_start_sec, merged_end_sec, duration_sec on every included segment for this engine!
             for s_idx, (m_start, m_end, m_dur) in merged_bounds.items():
                 seg = self._get_segment_locked(s_idx, ep_id)
-                seg["merged_start_sec"] = m_start
-                seg["merged_end_sec"] = m_end
-                seg["merged_duration_sec"] = m_dur
-                seg["duration_sec"] = m_dur
-                seg["frames"] = int(seg.get("frames") or 33)
-                seg["merged_export_mp4_rel"] = f"exports/{ep_id}.mp4"
+                self._update_seg_engine_fields_locked(
+                    seg,
+                    ep_id,
+                    eng,
+                    {
+                        "merged_start_sec": m_start,
+                        "merged_end_sec": m_end,
+                        "merged_duration_sec": m_dur,
+                        "merged_export_mp4_rel": exp_mp4_rel,
+                    },
+                )
+                if eng == self._active_video_engine_locked():
+                    seg["duration_sec"] = m_dur
+                    seg["frames"] = int(seg.get("frames") or 33)
             self._recompute_timeline(ep_id)
 
         self._append_event(
             "export",
-            f"[{ep_id}] 剧集 MP4 合并成功: exports/{ep_id}.mp4 ({exp_mp4.stat().st_size / (1024*1024):.2f} MiB, "
+            f"[{ep_id}/{eng}] 剧集 MP4 合并成功: {exp_mp4_rel} ({exp_mp4.stat().st_size / (1024*1024):.2f} MiB, "
             f"{export_info['duration_sec']:.2f}s, {len(ready_segs)} 镜 + {len(export_lines)} 句配音)",
         )
         self._save_state()
@@ -4490,26 +4916,38 @@ class DragonStudioEngine:
 
     def _run_export_movie(self, job: Dict[str, Any]) -> None:
         ep_id = job.get("episode_id") or self.state["active_episode_id"]
-        self._export_episode_sync(ep_id, report_progress=True)
+        eng = self._normalize_video_engine(job.get("video_engine"))
+        self._export_episode_sync(ep_id, report_progress=True, video_engine=eng)
 
-    def clean_episode_temp(self, ep_id: str, auto_merge: bool = False) -> Dict[str, Any]:
-        """Delete loose temp files in segments/<ep_id>/ while retaining merged MP4 & timestamps."""
+    def clean_episode_temp(
+        self,
+        ep_id: str,
+        auto_merge: bool = False,
+        video_engine: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Delete loose temp files in engine-scoped segments dir while retaining merged MP4 & timestamps."""
+        eng = self._normalize_video_engine(video_engine)
+        exp_mp4_rel = self._ep_export_mp4_rel(ep_id, eng)
         with self._lock:
             ep = self._get_episode_locked(ep_id)
-            exp_mp4 = self._ep_export_mp4(ep_id)
-            has_timestamps = any(
-                s.get("merged_start_sec") is not None and s.get("merged_end_sec") is not None
-                for s in ep["segments"]
-            )
+            exp_mp4 = self._ep_export_mp4(ep_id, eng)
+            has_timestamps = False
+            for s in ep["segments"]:
+                self._ensure_segment_engine_states(s, ep_id)
+                st = s["engine_states"][eng]
+                if st.get("merged_start_sec") is not None and st.get("merged_end_sec") is not None:
+                    has_timestamps = True
+                    break
             needs_merge = not (exp_mp4.is_file() and exp_mp4.stat().st_size > 1024 and has_timestamps)
 
         if needs_merge:
             if auto_merge:
-                self._export_episode_sync(ep_id, report_progress=False)
+                self._export_episode_sync(ep_id, report_progress=False, video_engine=eng)
             else:
-                raise RuntimeError(f"请先合并导出 exports/{ep_id}.mp4 并保存时间戳后再清理临时切片（或传 auto_merge=true）")
+                raise RuntimeError(f"请先合并导出 {exp_mp4_rel} 并保存时间戳后再清理临时切片（或传 auto_merge=true）")
 
-        seg_dir = self.segments_dir / ep_id
+        seg_dir = self._ep_segments_dir(ep_id, eng)
+        rel_pfx = self._ep_segments_rel_prefix(ep_id, eng)
         deleted_files: List[str] = []
         freed_bytes = 0
         if seg_dir.is_dir():
@@ -4530,29 +4968,34 @@ class DragonStudioEngine:
                     sz = p.stat().st_size
                     p.unlink(missing_ok=True)
                     freed_bytes += sz
-                    deleted_files.append(f"segments/{ep_id}/{name}")
+                    deleted_files.append(f"{rel_pfx}/{name}")
 
         cleaned_seg_ids: List[str] = []
         with self._lock:
             ep = self._get_episode_locked(ep_id)
             for seg in ep["segments"]:
-                if seg.get("merged_start_sec") is not None and seg.get("merged_end_sec") is not None:
-                    seg["slice_deleted"] = True
-                    seg["status"] = "ready"
+                self._ensure_segment_engine_states(seg, ep_id)
+                st = seg["engine_states"][eng]
+                if st.get("merged_start_sec") is not None and st.get("merged_end_sec") is not None:
+                    self._update_seg_engine_fields_locked(seg, ep_id, eng, {"slice_deleted": True, "status": "ready"})
                     cleaned_seg_ids.append(seg["id"])
-            ep["workspace_cleaned"] = len(cleaned_seg_ids) > 0
-            ep["cleaned_at"] = now_iso()
+            ep.setdefault("engine_workspace_cleaned", {})[eng] = len(cleaned_seg_ids) > 0
+            ep.setdefault("engine_cleaned_at", {})[eng] = now_iso()
+            if eng == self._active_video_engine_locked():
+                ep["workspace_cleaned"] = len(cleaned_seg_ids) > 0
+                ep["cleaned_at"] = ep["engine_cleaned_at"][eng]
             self._recompute_timeline(ep_id)
-            disk = self._compute_disk_stats_locked(ep_id)
+            disk = self._compute_disk_stats_locked(ep_id, eng)
 
         self._append_event(
             "cleanup",
-            f"[{ep_id}] 已清理工作区临时切片: 删除 {len(deleted_files)} 个文件，释放 {freed_bytes / (1024*1024):.2f} MiB（已保留合并成片与精确时间戳）",
+            f"[{ep_id}/{eng}] 已清理工作区临时切片: 删除 {len(deleted_files)} 个文件，释放 {freed_bytes / (1024*1024):.2f} MiB（已保留合并成片与精确时间戳）",
         )
         self._save_state()
         return {
             "ok": True,
             "episode_id": ep_id,
+            "video_engine": eng,
             "deleted_files": len(deleted_files),
             "deleted_paths": deleted_files,
             "freed_bytes": freed_bytes,
@@ -4566,13 +5009,16 @@ class DragonStudioEngine:
         ep_id: str,
         seg_id: Optional[str] = None,
         seg_idx: Optional[int] = None,
+        video_engine: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Slice deleted segments back out of exports/<ep_id>.mp4 via saved [merged_start_sec, merged_end_sec]."""
+        """Slice deleted segments back out of engine-scoped merged MP4 via saved timestamps."""
         if not shutil.which("ffmpeg"):
             raise RuntimeError("ffmpeg 未安装，无法按时间点还原切片。")
-        exp_mp4 = self._ep_export_mp4(ep_id)
+        eng = self._normalize_video_engine(video_engine)
+        exp_mp4 = self._ep_export_mp4(ep_id, eng)
+        exp_mp4_rel = self._ep_export_mp4_rel(ep_id, eng)
         if not exp_mp4.is_file() or exp_mp4.stat().st_size < 1024:
-            raise RuntimeError(f"合并成片 exports/{ep_id}.mp4 不存在，无法还原切片。")
+            raise RuntimeError(f"合并成片 {exp_mp4_rel} 不存在，无法还原切片。")
 
         with self._lock:
             ep = self._get_episode_locked(ep_id)
@@ -4582,24 +5028,31 @@ class DragonStudioEngine:
                     continue
                 if seg_idx is not None and int(s["idx"]) != int(seg_idx):
                     continue
-                if s.get("merged_start_sec") is None or s.get("merged_end_sec") is None:
+                self._ensure_segment_engine_states(s, ep_id)
+                st = s["engine_states"][eng]
+                if st.get("merged_start_sec") is None or st.get("merged_end_sec") is None:
                     if seg_id is not None or seg_idx is not None:
-                        raise ValueError(f"镜头 {s['id']} 没有保存的合并时间戳，无法还原")
+                        raise ValueError(f"镜头 {s['id']} 在引擎 [{eng}] 下没有保存的合并时间戳，无法还原")
                     continue
-                vp = self.studio_root / s["video_rel"]
-                if seg_id is not None or seg_idx is not None or s.get("slice_deleted") or not vp.is_file():
-                    targets.append(copy.deepcopy(s))
+                vp = self.studio_root / st["video_rel"]
+                if seg_id is not None or seg_idx is not None or st.get("slice_deleted") or not vp.is_file():
+                    sc = copy.deepcopy(s)
+                    for k in ENGINE_SEG_KEYS:
+                        sc[k] = copy.deepcopy(st[k])
+                    targets.append(sc)
 
         if not targets:
             return {
                 "ok": True,
                 "episode_id": ep_id,
+                "video_engine": eng,
                 "restored_count": 0,
                 "restored_segments": [],
                 "project": self.get_project_view(),
             }
 
-        seg_dir = self._ep_segments_dir(ep_id)
+        seg_dir = self._ep_segments_dir(ep_id, eng)
+        rel_pfx = self._ep_segments_rel_prefix(ep_id, eng)
         restored_info: List[Dict[str, Any]] = []
 
         for s in targets:
@@ -4637,7 +5090,7 @@ class DragonStudioEngine:
             rc, err = self._run_subprocess(cmd, timeout_sec=120)
             if rc != 0 or not tmp_mp4.is_file() or tmp_mp4.stat().st_size < 512:
                 tmp_mp4.unlink(missing_ok=True)
-                raise RuntimeError(f"还原切片 {ep_id}/{sid} 失败: {err[-240:]}")
+                raise RuntimeError(f"还原切片 {ep_id}/{eng}/{sid} 失败: {err[-240:]}")
             os.replace(tmp_mp4, out_mp4)
 
             ht = seg_dir / f"{sid}_head.png"
@@ -4649,33 +5102,45 @@ class DragonStudioEngine:
 
             with self._lock:
                 cur_seg = self._get_segment_locked(int(s["idx"]), ep_id)
-                cur_seg["slice_deleted"] = False
-                cur_seg["status"] = "ready"
-                cur_seg["actual_duration_sec"] = vm.get("duration_sec") or round(m_end - m_start, 4)
-                cur_seg["video_metrics"] = vm
-                cur_seg["updated_at"] = now_iso()
+                self._update_seg_engine_fields_locked(
+                    cur_seg,
+                    ep_id,
+                    eng,
+                    {
+                        "slice_deleted": False,
+                        "status": "ready",
+                        "actual_duration_sec": vm.get("duration_sec") or round(m_end - m_start, 4),
+                        "video_metrics": vm,
+                        "updated_at": now_iso(),
+                    },
+                )
 
             restored_info.append(
                 {
                     "seg_id": sid,
                     "seg_idx": int(s["idx"]),
+                    "video_engine": eng,
                     "merged_start_sec": m_start,
                     "merged_end_sec": m_end,
                     "restored_duration_sec": vm.get("duration_sec"),
-                    "video_rel": f"segments/{ep_id}/{sid}.mp4",
+                    "video_rel": f"{rel_pfx}/{sid}.mp4",
                 }
             )
 
         with self._lock:
             ep = self._get_episode_locked(ep_id)
-            ep["workspace_cleaned"] = any(s.get("slice_deleted") for s in ep["segments"])
+            any_cleaned = any(s["engine_states"][eng].get("slice_deleted") for s in ep["segments"])
+            ep.setdefault("engine_workspace_cleaned", {})[eng] = any_cleaned
+            if eng == self._active_video_engine_locked():
+                ep["workspace_cleaned"] = any_cleaned
             self._recompute_timeline(ep_id)
 
-        self._append_event("restore", f"[{ep_id}] 已按时间点从合并成片还原 {len(restored_info)} 个切片。")
+        self._append_event("restore", f"[{ep_id}/{eng}] 已按时间点从合并成片还原 {len(restored_info)} 个切片。")
         self._save_state()
         return {
             "ok": True,
             "episode_id": ep_id,
+            "video_engine": eng,
             "restored_count": len(restored_info),
             "restored_segments": restored_info,
             "project": self.get_project_view(),

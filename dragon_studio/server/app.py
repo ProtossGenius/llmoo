@@ -383,31 +383,39 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             m_ep_dl = re.fullmatch(r"/api/episodes/([a-zA-Z0-9_-]+)/export/download", path)
             if m_ep_dl:
                 ep_id = m_ep_dl.group(1)
-                mp4 = self.engine.exports_dir / f"{ep_id}.mp4"
-                self._serve_file_with_range(mp4, download_name=f"{ep_id}.mp4", cache_control="no-store")
+                qs = parse_qs(parsed.query)
+                eng = (qs.get("engine") or qs.get("video_engine") or [None])[0]
+                mp4 = self.engine._ep_export_mp4(ep_id, eng)
+                self._serve_file_with_range(mp4, download_name=mp4.name, cache_control="no-store")
                 return
 
             m_ep_srt = re.fullmatch(r"/api/episodes/([a-zA-Z0-9_-]+)/export/srt", path)
             if m_ep_srt:
                 ep_id = m_ep_srt.group(1)
-                srt = self.engine.exports_dir / f"{ep_id}.srt"
-                self._serve_file_with_range(srt, download_name=f"{ep_id}.srt", cache_control="no-store")
+                qs = parse_qs(parsed.query)
+                eng = (qs.get("engine") or qs.get("video_engine") or [None])[0]
+                srt = self.engine._ep_export_srt(ep_id, eng)
+                self._serve_file_with_range(srt, download_name=srt.name, cache_control="no-store")
                 return
 
             if path == "/api/export/download":
                 ep_id = self.engine.state.get("active_episode_id") or "ep_01"
-                mp4 = self.engine.exports_dir / f"{ep_id}.mp4"
-                if not mp4.is_file():
+                qs = parse_qs(parsed.query)
+                eng = (qs.get("engine") or qs.get("video_engine") or [None])[0]
+                mp4 = self.engine._ep_export_mp4(ep_id, eng)
+                if not mp4.is_file() and (eng in (None, "", "llmoo")):
                     mp4 = self.engine.exports_dir / "dragon_king_18shots.mp4"
-                self._serve_file_with_range(mp4, download_name=f"{ep_id}.mp4", cache_control="no-store")
+                self._serve_file_with_range(mp4, download_name=mp4.name, cache_control="no-store")
                 return
 
             if path == "/api/export/srt":
                 ep_id = self.engine.state.get("active_episode_id") or "ep_01"
-                srt = self.engine.exports_dir / f"{ep_id}.srt"
-                if not srt.is_file():
+                qs = parse_qs(parsed.query)
+                eng = (qs.get("engine") or qs.get("video_engine") or [None])[0]
+                srt = self.engine._ep_export_srt(ep_id, eng)
+                if not srt.is_file() and (eng in (None, "", "llmoo")):
                     srt = self.engine.exports_dir / "dragon_king_18shots.srt"
-                self._serve_file_with_range(srt, download_name=f"{ep_id}.srt", cache_control="no-store")
+                self._serve_file_with_range(srt, download_name=srt.name, cache_control="no-store")
                 return
 
             self._send_json({"ok": False, "error": f"not_found: {path}"}, status=404)
@@ -506,6 +514,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
             m_ep_sel = re.fullmatch(r"/api/episodes/([a-zA-Z0-9_-]+)/select", path)
             if m_ep_sel:
+                _ = self._read_body()
                 res = self.engine.select_episode(m_ep_sel.group(1))
                 self._send_json(res)
                 return
@@ -514,11 +523,15 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if m_ep_exp:
                 ep_id = m_ep_exp.group(1)
                 body = self._read_json_body()
+                v_eng = body.get("video_engine") or body.get("engine")
                 if body.get("sync"):
-                    info = self.engine._export_episode_sync(ep_id, report_progress=False)
+                    info = self.engine._export_episode_sync(ep_id, report_progress=False, video_engine=v_eng)
                     self._send_json({"ok": True, "export": info, "project": self.engine.get_project_view()})
                 else:
-                    res = self.engine.enqueue_job({"type": "export_movie", "episode_id": ep_id})
+                    job_e: Dict[str, Any] = {"type": "export_movie", "episode_id": ep_id}
+                    if v_eng:
+                        job_e["video_engine"] = str(v_eng)
+                    res = self.engine.enqueue_job(job_e)
                     self._send_json(res, status=202)
                 return
 
@@ -528,6 +541,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 res = self.engine.clean_episode_temp(
                     m_ep_clean.group(1),
                     auto_merge=bool(body.get("auto_merge", False)),
+                    video_engine=body.get("video_engine") or body.get("engine"),
                 )
                 self._send_json(res)
                 return
@@ -539,7 +553,15 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     m_ep_restore.group(1),
                     seg_id=body.get("seg_id"),
                     seg_idx=body.get("seg_idx"),
+                    video_engine=body.get("video_engine") or body.get("engine"),
                 )
+                self._send_json(res)
+                return
+
+            if path == "/api/engine/select":
+                body = self._read_json_body()
+                eng = str(body.get("video_engine") or body.get("engine") or "").strip()
+                res = self.engine.select_video_engine(eng)
                 self._send_json(res)
                 return
 
@@ -625,6 +647,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 }
                 if body.get("episode_id"):
                     job["episode_id"] = str(body["episode_id"])
+                if body.get("video_engine") or body.get("engine"):
+                    job["video_engine"] = str(body.get("video_engine") or body.get("engine"))
                 if "auto_frames_from_audio" in body:
                     job["auto_frames_from_audio"] = bool(body["auto_frames_from_audio"])
                 if "refit_frames_from_audio" in body:
@@ -648,6 +672,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 }
                 if body.get("episode_id"):
                     job["episode_id"] = str(body["episode_id"])
+                if body.get("video_engine") or body.get("engine"):
+                    job["video_engine"] = str(body.get("video_engine") or body.get("engine"))
                 res = self.engine.enqueue_job(job)
                 self._send_json(res, status=202)
                 return
@@ -725,6 +751,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 job = {"type": "export_movie"}
                 if body.get("episode_id"):
                     job["episode_id"] = str(body["episode_id"])
+                if body.get("video_engine") or body.get("engine"):
+                    job["video_engine"] = str(body.get("video_engine") or body.get("engine"))
                 res = self.engine.enqueue_job(job)
                 self._send_json(res, status=202)
                 return

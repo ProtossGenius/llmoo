@@ -663,10 +663,11 @@
   <!-- TAB 1: 🎬 剧场剪辑台 (Episode Bar + 60/40 Preview & Clip Editor + NLE) -->
   <!-- ================================================================ -->
   <section class="tab-panel active" id="tab-studio">
-    <!-- Top Episode Bar -->
+    <!-- Top Episode Bar (Right-side dropdown selects Video Engine; left sidebar selects Episode) -->
     <div class="episode-bar">
       <div class="ep-group">
-        <select id="episodeSelector" class="ep-select" onchange="switchEpisode(this.value)"></select>
+        <span class="pill info" id="activeEpisodeBadge" style="font-weight:700">📺 第 1 集</span>
+        <select id="engineSelector" class="ep-select" onchange="switchVideoEngine(this.value)" title="选择视频推理引擎"></select>
         <button class="btn btn-sm" onclick="promptCreateEpisode()">+ 新建剧集</button>
         <button class="btn btn-sm" onclick="promptRenameEpisode()">✏️ 重命名</button>
         <button class="btn btn-danger btn-sm" id="btnDeleteEp" onclick="deleteCurrentEpisode()">🗑️ 删除剧集</button>
@@ -1671,31 +1672,63 @@ function openCharacterInConfig(cid) {
 }
 
 // =========================================================================
-// Episode Bar Rendering & Multi-Episode Actions
+// Episode Bar & Dual-Engine Selector Rendering + Per-Engine Actions
 // =========================================================================
+function getActiveVideoEngine() {
+  return (project && project.active_video_engine) || "llmoo";
+}
+
+function getActiveVideoEngineLabel() {
+  const eng = getActiveVideoEngine();
+  const list = (project && project.video_engines) || [];
+  const hit = list.find(x => x.id === eng);
+  if (hit && hit.label) return hit.label;
+  return eng === "comfyui" ? "🐍 PyTorch / ComfyUI" : "⚡ llmoo (C++ 原生)";
+}
+
 function renderEpisodeBar() {
   if (!project || !project.episodes) return;
-  const sel = document.getElementById("episodeSelector");
-  sel.innerHTML = project.episodes.map(ep => {
-    const cleanedTag = ep.workspace_cleaned ? " 🧹" : "";
-    const expTag = ep.export && ep.export.status === "ready" ? " ✅MP4" : "";
-    return `<option value="${esc(ep.id)}" ${ep.id === project.active_episode_id ? "selected" : ""}>${esc(ep.title)} (${(ep.segments||[]).length}镜${expTag}${cleanedTag})</option>`;
-  }).join("");
+  const ep = getActiveEpisode();
+  const activeEng = getActiveVideoEngine();
+
+  const epBadge = document.getElementById("activeEpisodeBadge");
+  if (epBadge && ep) {
+    epBadge.textContent = `📺 ${ep.title} (${(ep.segments||[]).length}镜)`;
+  }
+
+  const sel = document.getElementById("engineSelector");
+  if (sel) {
+    const engines = (project.video_engines && project.video_engines.length)
+      ? project.video_engines
+      : [
+          { id: "llmoo", label: "⚡ llmoo (C++ 原生)", segments_ready: 0, segments_total: (ep && ep.segments ? ep.segments.length : 0) },
+          { id: "comfyui", label: "🐍 PyTorch / ComfyUI", segments_ready: 0, segments_total: (ep && ep.segments ? ep.segments.length : 0) },
+        ];
+    const epSummaries = (ep && ep.engine_summaries) || {};
+    sel.innerHTML = engines.map(item => {
+      const es = epSummaries[item.id] || item;
+      const rdy = es.segments_ready ?? 0;
+      const tot = es.segments_total ?? (ep && ep.segments ? ep.segments.length : 0);
+      const expTag = es.export_ready ? " ✅MP4" : "";
+      const cleanTag = es.workspace_cleaned ? " 🧹" : "";
+      return `<option value="${esc(item.id)}" ${item.id === activeEng ? "selected" : ""}>${esc(item.label)} (${rdy}/${tot}镜${expTag}${cleanTag})</option>`;
+    }).join("");
+  }
 
   document.getElementById("btnDeleteEp").disabled = project.episodes.length <= 1;
 
-  const ep = getActiveEpisode();
   const disk = (ep && ep.workspace_disk) || project.workspace_disk || {};
   const exp = (ep && ep.export) || project.export || {};
   const epId = ep ? ep.id : "ep_01";
+  const engQs = `?engine=${encodeURIComponent(activeEng)}`;
 
   const dlMp4 = document.getElementById("btnDownloadEpMp4");
   const dlSrt = document.getElementById("btnDownloadEpSrt");
   if (exp.status === "ready") {
     dlMp4.style.display = "inline-flex";
-    dlMp4.href = `/api/episodes/${encodeURIComponent(epId)}/export/download`;
+    dlMp4.href = `/api/episodes/${encodeURIComponent(epId)}/export/download${engQs}`;
     dlSrt.style.display = exp.srt_rel ? "inline-flex" : "none";
-    dlSrt.href = `/api/episodes/${encodeURIComponent(epId)}/export/srt`;
+    dlSrt.href = `/api/episodes/${encodeURIComponent(epId)}/export/srt${engQs}`;
   } else {
     dlMp4.style.display = "none";
     dlSrt.style.display = "none";
@@ -1705,17 +1738,28 @@ function renderEpisodeBar() {
   document.getElementById("btnRestoreClips").disabled = !disk.can_restore;
 
   const pill = document.getElementById("episodeDiskPill");
+  const engShort = activeEng === "comfyui" ? "ComfyUI" : "llmoo";
   if (disk.cleaned_slices > 0) {
     pill.className = "pill warn";
-    pill.textContent = `🧹 已清理 ${disk.cleaned_slices}/${disk.total_slices} 切片 · 成片 ${fmtBytes(disk.export_bytes)} (直播中)`;
+    pill.textContent = `[${engShort}] 🧹 已清理 ${disk.cleaned_slices}/${disk.total_slices} 切片 · 成片 ${fmtBytes(disk.export_bytes)} (直播中)`;
   } else if (disk.export_ready) {
     pill.className = "pill ok";
-    pill.textContent = `💾 切片 ${fmtBytes(disk.loose_bytes)} (${disk.loose_files}文件) · 成片 ${fmtBytes(disk.export_bytes)}`;
+    pill.textContent = `[${engShort}] 💾 切片 ${fmtBytes(disk.loose_bytes)} (${disk.loose_files}文件) · 成片 ${fmtBytes(disk.export_bytes)}`;
   } else {
     pill.className = "pill info";
-    pill.textContent = `💾 切片 ${fmtBytes(disk.loose_bytes)} · 音频 ${fmtBytes(disk.audio_bytes)} · 未合并`;
+    pill.textContent = `[${engShort}] 💾 切片 ${fmtBytes(disk.loose_bytes)} · 音频 ${fmtBytes(disk.audio_bytes)} · 未合并`;
   }
   renderSidebarEpisodes();
+}
+
+async function switchVideoEngine(engId) {
+  player.pause();
+  try {
+    const resp = await apiPost("/api/engine/select", { video_engine: engId });
+    if (resp.project) applyProjectUpdate(resp.project);
+    player.seek(player.globalTime || 0, false);
+    showToast(`🔄 已切换视频引擎: ${getActiveVideoEngineLabel()}`);
+  } catch (e) { showToast(`❌ 切换引擎失败: ${e.message}`); }
 }
 
 // =========================================================================
@@ -1951,17 +1995,20 @@ async function deleteCurrentEpisode() {
 async function regenCurrentEpisode() {
   const ep = getActiveEpisode();
   if (!ep) return;
-  if (!window.confirm(`确认强制重新生成剧集「${ep.title}」的全部配音与视频切片吗？`)) return;
+  const eng = getActiveVideoEngine();
+  const engLbl = getActiveVideoEngineLabel();
+  if (!window.confirm(`确认使用 [${engLbl}] 强制重新生成剧集「${ep.title}」的全部配音与视频切片吗？`)) return;
   player.pause();
   try {
     await apiPost("/api/generate_all", {
       episode_id: ep.id,
+      video_engine: eng,
       force: true,
       force_videos: true,
       force_audio: true,
       auto_frames_from_audio: true,
     });
-    showToast(`🔄 已启动强制重新生成「${ep.title}」全部配音与视频！`);
+    showToast(`🔄 已启动 [${engLbl}] 强制重新生成「${ep.title}」全部配音与视频！`);
     pollLive();
   } catch (e) { showToast(`❌ 重新生成失败: ${e.message}`); }
 }
@@ -1969,9 +2016,11 @@ async function regenCurrentEpisode() {
 async function mergeCurrentEpisode() {
   const ep = getActiveEpisode();
   if (!ep) return;
+  const eng = getActiveVideoEngine();
+  const engLbl = getActiveVideoEngineLabel();
   try {
-    await apiPost(`/api/episodes/${encodeURIComponent(ep.id)}/export`, {});
-    showToast(`🎬 正在合并 ${ep.title} 为 exports/${ep.id}.mp4 并保存全部切片时间戳...`);
+    await apiPost(`/api/episodes/${encodeURIComponent(ep.id)}/export`, { video_engine: eng });
+    showToast(`🎬 正在合并 [${engLbl}] ${ep.title} 成片 MP4 并保存全部切片时间戳...`);
     pollLive();
   } catch (e) { showToast(`❌ 合并失败: ${e.message}`); }
 }
@@ -1979,27 +2028,31 @@ async function mergeCurrentEpisode() {
 async function cleanEpisodeTemp() {
   const ep = getActiveEpisode();
   if (!ep) return;
+  const eng = getActiveVideoEngine();
+  const engLbl = getActiveVideoEngineLabel();
   const expReady = ep.export && ep.export.status === "ready";
   if (!expReady) {
-    if (!window.confirm("当前剧集尚未合并 MP4。是否先自动合并 MP4 再清理工作区临时切片？")) return;
+    if (!window.confirm(`当前剧集在 [${engLbl}] 下尚未合并 MP4。是否先自动合并 MP4 再清理该引擎的临时切片？`)) return;
   }
   try {
-    const resp = await apiPost(`/api/episodes/${encodeURIComponent(ep.id)}/clean_temp`, { auto_merge: !expReady });
+    const resp = await apiPost(`/api/episodes/${encodeURIComponent(ep.id)}/clean_temp`, { auto_merge: !expReady, video_engine: eng });
     if (resp.project) applyProjectUpdate(resp.project);
     player.seek(player.globalTime, false);
-    showToast(`🧹 清理完成：删除 ${resp.deleted_files} 个临时切片，释放 ${fmtBytes(resp.freed_bytes)}（成片直播无缝可用！）`);
+    showToast(`🧹 [${engLbl}] 清理完成：删除 ${resp.deleted_files} 个临时切片，释放 ${fmtBytes(resp.freed_bytes)}！`);
   } catch (e) { showToast(`❌ 清理失败: ${e.message}`); }
 }
 
 async function restoreEpisodeClips(segId = null) {
   const ep = getActiveEpisode();
   if (!ep) return;
+  const eng = getActiveVideoEngine();
+  const engLbl = getActiveVideoEngineLabel();
   try {
-    const body = segId ? { seg_id: segId } : {};
+    const body = segId ? { seg_id: segId, video_engine: eng } : { video_engine: eng };
     const resp = await apiPost(`/api/episodes/${encodeURIComponent(ep.id)}/restore`, body);
     if (resp.project) applyProjectUpdate(resp.project);
     player.seek(player.globalTime, false);
-    showToast(`♻️ 已按保存的时间戳还原 ${resp.restored_count} 个视频切片！`);
+    showToast(`♻️ [${engLbl}] 已按保存的时间戳还原 ${resp.restored_count} 个视频切片！`);
   } catch (e) { showToast(`❌ 还原失败: ${e.message}`); }
 }
 
@@ -2291,9 +2344,10 @@ async function saveSelectedVideoFields() {
 async function regenSelectedVideo(modeOverride = null) {
   const payload = collectVideoInspectorPayload();
   payload.mode = modeOverride || payload.continuity_mode || "keep_ends";
+  payload.video_engine = getActiveVideoEngine();
   try {
     await apiPost(`/api/segment/${selectedSegIdx}/regenerate`, payload);
-    showToast(`🎬 已提交 Seg ${String(selectedSegIdx).padStart(2,"0")} 生成 (${payload.mode})`);
+    showToast(`🎬 [${getActiveVideoEngineLabel()}] 已提交 Seg ${String(selectedSegIdx).padStart(2,"0")} 生成 (${payload.mode})`);
     pollLive();
   } catch (e) { showToast(`❌ 生成失败: ${e.message}`); }
 }
@@ -3088,25 +3142,40 @@ function auditionSelectedDialogue() {
 }
 
 async function startGenerateAll(opts) {
+  const eng = getActiveVideoEngine();
   try {
-    await apiPost("/api/generate_all", { ...(opts || {}), episode_id: project ? project.active_episode_id : undefined });
-    showToast("🚀 已启动本集生成任务（配音先行 + 场景连贯视频）！");
+    await apiPost("/api/generate_all", {
+      ...(opts || {}),
+      episode_id: project ? project.active_episode_id : undefined,
+      video_engine: eng,
+    });
+    showToast(`🚀 [${getActiveVideoEngineLabel()}] 已启动本集生成任务（配音先行 + 场景连贯视频）！`);
     pollLive();
   } catch (e) { showToast(`❌ 启动失败: ${e.message}`); }
 }
 
 async function regenAllVideos() {
+  const eng = getActiveVideoEngine();
   try {
-    await apiPost("/api/segments/regen_all_videos", { refit_frames_from_audio: true, episode_id: project ? project.active_episode_id : undefined });
-    showToast("🔄 已启动按配音 1+8k 重拍本集全部视频（保留 WAV）");
+    await apiPost("/api/segments/regen_all_videos", {
+      refit_frames_from_audio: true,
+      episode_id: project ? project.active_episode_id : undefined,
+      video_engine: eng,
+    });
+    showToast(`🔄 [${getActiveVideoEngineLabel()}] 已启动按配音 1+8k 重拍本集全部视频（保留 WAV）`);
     pollLive();
   } catch (e) { showToast(`❌ ${e.message}`); }
 }
 
 async function refitSingleShotVideo(segIdx) {
+  const eng = getActiveVideoEngine();
   try {
-    await apiPost(`/api/segment/${segIdx}/regenerate`, { mode: "keep_ends", refit_frames_from_audio: true });
-    showToast(`📐 已启动 S${String(segIdx).padStart(2,"0")} 按配音 1+8k 重拍`);
+    await apiPost(`/api/segment/${segIdx}/regenerate`, {
+      mode: "keep_ends",
+      refit_frames_from_audio: true,
+      video_engine: eng,
+    });
+    showToast(`📐 [${getActiveVideoEngineLabel()}] 已启动 S${String(segIdx).padStart(2,"0")} 按配音 1+8k 重拍`);
     pollLive();
   } catch (e) { showToast(`❌ ${e.message}`); }
 }
