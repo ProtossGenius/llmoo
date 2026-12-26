@@ -4026,6 +4026,24 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     if (use_cfg) {
         ctx_neg = run_encoder_prompt(neg_prompt_eff, nullptr);
     }
+    const bool debug_parity = (std::getenv("LLMOO_DEBUG_VIDEO_PARITY") != nullptr);
+    if (debug_parity) {
+        const int n_tok_dbg = t5_.count_tokens(req.prompt, l_txt);
+        double n0 = 0.0, n1 = 0.0;
+        for (int c = 0; c < text_dim; ++c) {
+            n0 += static_cast<double>(ctx_pos[static_cast<size_t>(c)]) * ctx_pos[static_cast<size_t>(c)];
+            if (l_txt > 1) {
+                const float v1 = ctx_pos[static_cast<size_t>(text_dim + c)];
+                n1 += static_cast<double>(v1) * v1;
+            }
+        }
+        std::fprintf(stderr,
+                     "[PARITY_T5] l_txt=%d n_tok=%d emb0[:5]=[%.5f,%.5f,%.5f,%.5f,%.5f] emb1[:5]=[%.5f,%.5f,%.5f,%.5f,%.5f] norm0=%.4f norm1=%.4f\n",
+                     l_txt, n_tok_dbg,
+                     ctx_pos[0], ctx_pos[1], ctx_pos[2], ctx_pos[3], ctx_pos[4],
+                     ctx_pos[text_dim + 0], ctx_pos[text_dim + 1], ctx_pos[text_dim + 2], ctx_pos[text_dim + 3], ctx_pos[text_dim + 4],
+                     std::sqrt(n0), std::sqrt(n1));
+    }
     // Exact active non-PAD text token counts [0 .. L_act - 1] matching ComfyUI LTXV attention_mask
     // (masks biased caption_projection / attn2.to_k pad keys with -inf in cross-attention softmax).
     std::vector<float> cross_attn_valid_lens;
@@ -4499,7 +4517,19 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
             }
         }
 
+        double x_norm_before = 0.0, v_norm = 0.0, x_norm_after = 0.0;
+        if (debug_parity) {
+            for (float v : latents) x_norm_before += static_cast<double>(v) * v;
+            for (float v : v_lat) v_norm += static_cast<double>(v) * v;
+        }
         scheduler.step(s, v_lat, latents);
+        if (debug_parity) {
+            for (float v : latents) x_norm_after += static_cast<double>(v) * v;
+            std::fprintf(stderr,
+                         "[PARITY_STEP] s=%d sigma=%.6f next=%.6f x_in=%.3f v_out=%.3f x_next=%.3f\n",
+                         s, scheduler.sigma_at(s), scheduler.sigma_at(s + 1),
+                         std::sqrt(x_norm_before), std::sqrt(v_norm), std::sqrt(x_norm_after));
+        }
 
         if (use_per_token_t) {
             // Maintain bit-exact clean slices for denoise_mask == 0 tokens across all steps (even under UniPC)
