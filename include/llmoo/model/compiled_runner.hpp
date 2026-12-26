@@ -135,7 +135,9 @@ private:
 // Parse "host:port" (e.g. "0.0.0.0:19101", "127.0.0.1:19101", ":19101")
 bool parse_host_port(const std::string& host_port, std::string& out_host, int& out_port);
 
-// Blocking TCP slave daemon for `llmoo slave --artifact <slave.llmooc> -m <model> --listen <host:port>`
+// Blocking TCP slave daemon for `llmoo slave --artifact <slave.llmooc> [-m <model>] --listen <host:port>`
+// When model_path is empty or does not exist locally, starts in zero-download awaiting_weights mode and
+// receives only its assigned weight shard streamed from Master over TCP.
 bool run_slave_server(const std::string& slave_artifact_path,
                       const std::string& model_path,
                       const std::string& listen_host,
@@ -166,9 +168,11 @@ public:
                           const std::string& preferred_backend = "",
                           std::string*       out_err           = nullptr);
 
-    void stop();
-    bool is_running() const noexcept;
-    int  bound_port() const noexcept;
+    void              stop();
+    bool              is_running() const noexcept;
+    bool              is_awaiting_weights() const noexcept;
+    int               bound_port() const noexcept;
+    SlaveRuntimeStats runtime_stats() const;
 
 private:
     struct Impl;

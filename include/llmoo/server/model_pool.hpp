@@ -45,6 +45,7 @@ struct ManagedModelEntry {
     size_t                                  weight_bytes   = 0;
     size_t                                  cache_bytes    = 0;
     std::atomic<uint64_t>                   request_count{0};
+    std::atomic<int>                        active_inflight{0};
     std::unordered_map<std::string, SessionLease> leases;
 
 #ifdef LLMOO_HAS_SERVING_SCHEDULE
@@ -118,6 +119,7 @@ struct ModelStatusSnapshot {
     int64_t                  last_used_at      = 0;
     int64_t                  idle_since        = 0;
     uint64_t                 request_count     = 0;
+    int                      active_inflight   = 0;
 };
 
 struct ServerPoolHealth {
@@ -157,8 +159,10 @@ public:
     void start_sweeper();
     void stop_sweeper();
 
-    int  default_ttl_seconds() const;
-    void set_default_ttl_seconds(int ttl_seconds);
+    int         default_ttl_seconds() const;
+    void        set_default_ttl_seconds(int ttl_seconds);
+    std::string default_kv_cache_dir() const;
+    void        apply_kv_cache_dir(const std::string& dir);
 
     // Load (or reuse if already loaded!) a model into the pool.
     // Newly loaded models without active client leases enter Idle Cached (unless pin=true).
@@ -193,6 +197,8 @@ public:
 
     // Lookup active entry for request execution (returns owning shared_ptr safe from concurrent eviction).
     std::shared_ptr<ManagedModelEntry> resolve_model(const std::string& requested_model_id = "");
+    // Strict lookup without falling back to default_model_id_ (returns nullptr if requested_model_id is not loaded).
+    std::shared_ptr<ManagedModelEntry> find_loaded_model(const std::string& requested_model_id) const;
     std::shared_ptr<ManagedModelEntry> resolve_session(const std::string& session_id);
 
     // Notify pool that a model handled a direct HTTP request (refreshes last_used_at & idle countdown).
@@ -234,6 +240,7 @@ private:
     std::string                                                     default_model_id_;
 
     int         default_ttl_seconds_ = kDefaultIdleTtlSeconds;
+    std::string default_kv_cache_dir_; // Empty = OFF by default!
     std::string server_host_         = "127.0.0.1";
     int         server_port_         = 0;
     std::string detected_backend_;

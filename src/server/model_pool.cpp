@@ -50,7 +50,24 @@ std::string compile_time_backend_label() {
 #elif defined(LLMOO_BACKEND_CPU)
     return "CPU";
 #else
-    return "UNKNOWN";
+    std::string pref;
+    if (const char* env_b = std::getenv("LLMOO_BACKEND"); env_b && env_b[0] != '\0') {
+        pref = env_b;
+        for (char& c : pref) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    const auto plugins = list_backend_plugins();
+    if (!pref.empty() && pref != "auto") {
+        for (const auto& p : plugins) {
+            if (p.id == pref && p.available) return p.display_name.empty() ? p.id : p.display_name;
+        }
+    }
+    const BackendPluginInfo* best = nullptr;
+    for (const auto& p : plugins) {
+        if (!p.available) continue;
+        if (!best || p.priority > best->priority) best = &p;
+    }
+    if (best) return best->display_name.empty() ? best->id : best->display_name;
+    return "AUTO";
 #endif
 }
 
@@ -193,6 +210,31 @@ void ServerModelPool::set_default_ttl_seconds(int ttl_seconds) {
     default_ttl_seconds_ = std::max(1, ttl_seconds);
 }
 
+std::string ServerModelPool::default_kv_cache_dir() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return default_kv_cache_dir_;
+}
+
+void ServerModelPool::apply_kv_cache_dir(const std::string& dir) {
+    std::vector<std::shared_ptr<ManagedModelEntry>> entries;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        default_kv_cache_dir_ = dir;
+        entries.reserve(by_id_.size());
+        for (const auto& kv : by_id_) {
+            if (kv.second) entries.push_back(kv.second);
+        }
+    }
+    for (auto& e : entries) {
+        if (!e || !e->model) continue;
+        std::lock_guard<std::mutex> elk(e->exec_mu);
+        e->model->set_kv_cache_dir(dir);
+        if (dir.empty()) {
+            e->model->reset_caches();
+        }
+    }
+}
+
 std::string ServerModelPool::make_canonical_key(const std::string& canon_model, const std::string& canon_oom) {
     return canon_model + "\n" + canon_oom;
 }
@@ -280,7 +322,8 @@ bool ServerModelPool::load_model(const ModelLoadRequest& req,
     ScopedThreadLocalLoad local_guard;
     auto model = std::make_unique<Model>();
     if (req.use_mtp) model->set_mtp_enabled(true, req.n_drafts);
-    if (!req.kv_cache_dir.empty()) model->set_kv_cache_dir(req.kv_cache_dir);
+    const std::string eff_kv_dir = !req.kv_cache_dir.empty() ? req.kv_cache_dir : default_kv_cache_dir();
+    if (!eff_kv_dir.empty()) model->set_kv_cache_dir(eff_kv_dir);
 
     const int max_ctx = (req.max_ctx > 0) ? req.max_ctx : 4096;
     const bool ok = canon_oom.empty()
@@ -458,7 +501,8 @@ SessionAcquireResult ServerModelPool::acquire_session(const SessionAcquireReques
     ScopedThreadLocalLoad local_guard;
     auto model = std::make_unique<Model>();
     if (req.use_mtp) model->set_mtp_enabled(true, req.n_drafts);
-    if (!req.kv_cache_dir.empty()) model->set_kv_cache_dir(req.kv_cache_dir);
+    const std::string eff_kv_dir = !req.kv_cache_dir.empty() ? req.kv_cache_dir : default_kv_cache_dir();
+    if (!eff_kv_dir.empty()) model->set_kv_cache_dir(eff_kv_dir);
 
     const int max_ctx = (req.max_ctx > 0) ? req.max_ctx : 4096;
     const bool ok = canon_oom.empty()
@@ -668,6 +712,25 @@ bool ServerModelPool::set_ttl(const std::string& model_id,
     return true;
 }
 
+std::shared_ptr<ManagedModelEntry> ServerModelPool::find_loaded_model(const std::string& requested_model_id) const {
+    if (requested_model_id.empty()) return nullptr;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (auto it = by_id_.find(requested_model_id); it != by_id_.end()) {
+        return it->second;
+    }
+    const std::string canon = canonicalize_model_path(requested_model_id);
+    for (const auto& kv : by_id_) {
+        if (kv.second && !kv.second->model_path.empty() && kv.second->model_path == canon) {
+            return kv.second;
+        }
+    }
+    const std::string base = derive_base_model_id(requested_model_id);
+    if (auto it = by_id_.find(base); it != by_id_.end()) {
+        return it->second;
+    }
+    return nullptr;
+}
+
 std::shared_ptr<ManagedModelEntry> ServerModelPool::resolve_model(const std::string& requested_model_id) {
     std::lock_guard<std::mutex> lk(mu_);
     if (by_id_.empty()) return nullptr;
@@ -830,9 +893,10 @@ std::vector<ModelStatusSnapshot> ServerModelPool::list_models() const {
         }
         s.ttl_seconds   = e->ttl_seconds;
         s.loaded_at     = e->loaded_at;
-        s.last_used_at  = e->last_used_at;
-        s.idle_since    = e->idle_since;
-        s.request_count = e->request_count.load(std::memory_order_relaxed);
+        s.last_used_at    = e->last_used_at;
+        s.idle_since      = e->idle_since;
+        s.request_count   = e->request_count.load(std::memory_order_relaxed);
+        s.active_inflight = e->active_inflight.load(std::memory_order_relaxed);
 
         if (s.active_leases > 0) {
             s.status            = "active";

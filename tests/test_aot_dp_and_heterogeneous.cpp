@@ -1037,5 +1037,132 @@ TEST(AotDpAndHeterogeneousTest, MultiMachineAsymmetricVramBudgetSplit) {
     EXPECT_GT(s1.layer_end - s1.layer_begin + 1, 45);
 }
 
+TEST(AotDpAndHeterogeneousTest, MultiMachineZeroDownloadTcpWeightStreamingLoopback) {
+#ifndef _WIN32
+    set_disable_server_proxy(true);
+    const auto dir = make_temp_test_dir("mm_zero_download");
+
+    const std::string arch = "test_zero_dl_6l";
+    ArchRegistry::instance().register_arch(arch, [arch](const ModelConfig&) {
+        return build_synthetic_transformer_ir(arch, /*n_layers=*/6, /*shared_begin=*/2, /*shared_end=*/3);
+    });
+
+    const auto pm = create_synthetic_parsed_model(arch, /*n_layers=*/6, /*n_embd=*/32, /*n_head=*/4,
+                                                  /*n_head_kv=*/2, /*n_ff=*/64, /*n_vocab=*/40,
+                                                  /*max_ctx=*/64, /*shared_begin=*/2, /*shared_end=*/3, /*seed=*/7777);
+
+    std::vector<io::ExportTensorF32> export_tensors;
+    for (const auto& rt : pm.tensors) {
+        io::ExportTensorF32 et;
+        et.name = rt.name;
+        et.dims = rt.dims;
+        ASSERT_TRUE(io::decode_tensor_f32(rt, et.data));
+        export_tensors.push_back(std::move(et));
+    }
+    const std::string gguf_path = (dir / "zero_dl_6l.gguf").string();
+    std::string err;
+    ASSERT_TRUE(io::save_model_file(gguf_path, io::ModelFileFormat::GGUF, pm.cfg, pm.vocab, export_tensors, &err)) << err;
+
+    // 1. Reference local model on CPU
+    Model ref_model(create_cpu_backend());
+    ASSERT_TRUE(ref_model.init(gguf_path.c_str(), 64)) << ref_model.last_error();
+
+    const std::vector<int32_t> prompt_tokens = {1, 4, 11, 18, 25, 33};
+    const std::vector<int32_t> decode_steps  = {6, 15, 21, 9};
+
+    std::vector<float> ref_prefill_logits;
+    ASSERT_TRUE(ref_model.forward_tokens(prompt_tokens, 0, ref_prefill_logits));
+    ASSERT_EQ(ref_prefill_logits.size(), 40u);
+
+    std::vector<std::vector<float>> ref_decode_logits(decode_steps.size());
+    for (size_t s = 0; s < decode_steps.size(); ++s) {
+        ASSERT_TRUE(ref_model.forward_tokens({decode_steps[s]},
+                                             static_cast<int>(prompt_tokens.size() + s),
+                                             ref_decode_logits[s]));
+    }
+
+    // 2. Compile MultiMachine master + 2 slave artifacts
+    AotCompileOptions mm_opts;
+    mm_opts.mode              = CompileMode::MultiMachine;
+    mm_opts.max_ctx           = 64;
+    mm_opts.prefill_len       = 16;
+    mm_opts.decode_ctx        = 16;
+    mm_opts.preferred_backend = "cpu";
+    mm_opts.slave_targets     = {"127.0.0.1:0", "127.0.0.1:0"};
+    mm_opts.output_path       = (dir / "zero_dl_mm").string();
+
+    AotCompileResult mm_res;
+    auto cpu_probe_b = create_cpu_backend();
+    ASSERT_TRUE(compile_aot_model(gguf_path, mm_opts, mm_res, "", nullptr, cpu_probe_b.get(), &err)) << err;
+    ASSERT_EQ(mm_res.written_paths.size(), 3u);
+
+    // 3. Start Slave-0 with model_path="" (empty) and Slave-1 with a non-existent path -> BOTH awaiting_weights!
+    BackgroundSlaveServer slave_srv_0;
+    BackgroundSlaveServer slave_srv_1;
+    ASSERT_TRUE(slave_srv_0.start_from_files(mm_res.written_paths[1], "", "127.0.0.1", 0, "cpu", &err)) << err;
+    ASSERT_TRUE(slave_srv_1.start_from_files(mm_res.written_paths[2],
+                                             (dir / "does_not_exist_on_slave.gguf").string(),
+                                             "127.0.0.1", 0, "cpu", &err)) << err;
+    ASSERT_GT(slave_srv_0.bound_port(), 0);
+    ASSERT_GT(slave_srv_1.bound_port(), 0);
+
+    EXPECT_TRUE(slave_srv_0.is_awaiting_weights());
+    EXPECT_TRUE(slave_srv_1.is_awaiting_weights());
+    EXPECT_EQ(slave_srv_0.runtime_stats().loaded_weight_count, 0u);
+    EXPECT_EQ(slave_srv_0.runtime_stats().loaded_weight_bytes, 0u);
+    EXPECT_EQ(slave_srv_1.runtime_stats().loaded_weight_count, 0u);
+    EXPECT_EQ(slave_srv_1.runtime_stats().loaded_weight_bytes, 0u);
+
+    // 4. Master connects -> detects loaded_weight_count == 0 -> streams ONLY each slave's shard over TCP!
+    CompiledRunnerOptions mm_run_opts;
+    mm_run_opts.preferred_backend = "cpu";
+    mm_run_opts.slave_endpoint_overrides = {
+        "127.0.0.1:" + std::to_string(slave_srv_0.bound_port()),
+        "127.0.0.1:" + std::to_string(slave_srv_1.bound_port()),
+    };
+
+    CompiledModelRunner mm_runner;
+    ASSERT_TRUE(mm_runner.init(mm_res.written_paths[0], gguf_path, mm_run_opts)) << mm_runner.last_error();
+
+    EXPECT_FALSE(slave_srv_0.is_awaiting_weights());
+    EXPECT_FALSE(slave_srv_1.is_awaiting_weights());
+
+    const auto sstats = mm_runner.slave_runtime_stats();
+    ASSERT_EQ(sstats.size(), 2u);
+    EXPECT_GT(sstats[0].loaded_weight_count, 0u);
+    EXPECT_GT(sstats[1].loaded_weight_count, 0u);
+    EXPECT_LT(sstats[0].loaded_weight_count, pm.tensors.size());
+    EXPECT_LT(sstats[1].loaded_weight_count, pm.tensors.size());
+    EXPECT_EQ(sstats[0].loaded_weight_count + sstats[1].loaded_weight_count, pm.tensors.size());
+    EXPECT_GT(sstats[0].loaded_weight_bytes, 0u);
+    EXPECT_GT(sstats[1].loaded_weight_bytes, 0u);
+
+    // 5. Verify bit-exact logits & identical greedy tokens under FP32 wire mode!
+    ::setenv("LLMOO_RPC_FP32", "1", 1);
+    std::vector<float> mm_prefill_logits;
+    ASSERT_TRUE(mm_runner.forward_tokens(prompt_tokens, 0, mm_prefill_logits)) << mm_runner.last_error();
+    EXPECT_LT(max_abs_diff(ref_prefill_logits, mm_prefill_logits), 1e-5f);
+    EXPECT_EQ(std::max_element(ref_prefill_logits.begin(), ref_prefill_logits.end()) - ref_prefill_logits.begin(),
+              std::max_element(mm_prefill_logits.begin(), mm_prefill_logits.end()) - mm_prefill_logits.begin());
+
+    for (size_t s = 0; s < decode_steps.size(); ++s) {
+        std::vector<float> lg;
+        ASSERT_TRUE(mm_runner.forward_tokens({decode_steps[s]},
+                                             static_cast<int>(prompt_tokens.size() + s),
+                                             lg)) << mm_runner.last_error();
+        EXPECT_LT(max_abs_diff(ref_decode_logits[s], lg), 1e-5f) << "Zero-download decode mismatch at step " << s;
+        EXPECT_EQ(std::max_element(ref_decode_logits[s].begin(), ref_decode_logits[s].end()) - ref_decode_logits[s].begin(),
+                  std::max_element(lg.begin(), lg.end()) - lg.begin());
+    }
+    ::unsetenv("LLMOO_RPC_FP32");
+
+    slave_srv_0.stop();
+    slave_srv_1.stop();
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+#endif
+}
+
 } // namespace
 } // namespace llmoo

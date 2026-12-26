@@ -67,11 +67,77 @@ private:
     std::chrono::steady_clock::time_point start_tp_;
 };
 
+struct KvCacheStatus {
+    bool        enabled         = false; // OFF by default!
+    bool        default_enabled = false;
+    std::string cache_dir;               // Active dir when enabled, "" when OFF
+    std::string configured_dir;          // Remembered dir (default "/tmp/llmoo_kv_cache")
+};
+
+// Thread-safe runtime KV prefix cache controller (OFF by default).
+// Exposed via GET /api/v1/kv_cache/status and POST /api/v1/kv_cache/toggle.
+class KvCacheController {
+public:
+    KvCacheController() = default;
+    explicit KvCacheController(const std::string& cache_dir, bool enabled = false);
+
+    void          configure(const std::string& cache_dir, bool enabled);
+    void          set_enabled(bool enabled);
+    bool          is_enabled() const noexcept;
+    std::string   cache_dir() const;
+    std::string   configured_dir() const;
+    KvCacheStatus status() const;
+
+private:
+    mutable std::mutex mu_;
+    std::string        dir_ = "/tmp/llmoo_kv_cache";
+    std::atomic<bool>  enabled_{false};
+};
+
+struct PromptLimitsSnapshot {
+    int                                  default_max_prompt_tokens = 4096;
+    std::unordered_map<std::string, int> per_model;
+};
+
+// Thread-safe runtime per-model prompt token limit controller (default 4096).
+// Exposed via GET /api/v1/prompt_limits and POST /api/v1/prompt_limits.
+class PromptLimitController {
+public:
+    static constexpr int kDefaultMaxPromptTokens = 4096;
+
+    explicit PromptLimitController(int default_max_prompt_tokens = kDefaultMaxPromptTokens);
+
+    int                  default_limit() const noexcept;
+    void                 set_default_limit(int max_tokens);
+    void                 set_model_limit(const std::string& model_id, int max_tokens);
+    void                 clear_model_limit(const std::string& model_id);
+    int                  resolve_for_model(const std::string& model_id, int hard_native_cap = 0) const;
+    PromptLimitsSnapshot snapshot() const;
+
+private:
+    static std::string                   normalize_key(const std::string& model_id);
+    mutable std::mutex                   mu_;
+    int                                  default_limit_ = kDefaultMaxPromptTokens;
+    std::unordered_map<std::string, int> per_model_;
+};
+
+struct ServerPortalOptions {
+    std::string            models_dir;               // --models-dir <dir> for /api/v1/catalog & companion auto-pairing
+    std::string            media_temp_dir;           // optional temp dir for /api/v1/media/<name>
+    KvCacheController*     kv_cache      = nullptr;  // optional runtime KV cache controller (OFF by default)
+    PromptLimitController* prompt_limits = nullptr;  // optional per-model prompt length controller (default 4096)
+};
+
+// Classify a model filename/path/arch into: "llm" | "image" | "video" | "tts" | "helper"
+std::string classify_model_category(const std::string& name_or_path, const std::string& arch = "");
+
 struct OpenAiServerContext {
-    Model&                model;
-    std::mutex&           mu;
-    std::string           model_id;
-    RequestTraceRecorder* recorder = nullptr;
+    Model&                 model;
+    std::mutex&            mu;
+    std::string            model_id;
+    RequestTraceRecorder*  recorder      = nullptr;
+    KvCacheController*     kv_cache      = nullptr;
+    PromptLimitController* prompt_limits = nullptr;
 };
 
 struct ParsedResponseToolCall {
@@ -109,10 +175,11 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx);
 // 仅挂载健康检查、模型查询与同头多请求专用路由（供独立 llmoo_shared_prefix_server 使用）
 void register_shared_prefix_routes(httplib::Server& svr, OpenAiServerContext& ctx, bool include_meta_routes = true);
 
-// 挂载多模型零拷贝池 OpenAI 兼容路由 + 管理/会话 API (/api/v1/*) + HTML 控制面板 (GET /, GET /admin)
-// 可选传入 RequestTraceRecorder 以启用 `--record <trace.jsonl>` 与 `/api/v1/record/{status,toggle}`
-void register_server_pool_routes(httplib::Server&      svr,
-                                 ServerModelPool&      pool,
-                                 RequestTraceRecorder* recorder = nullptr);
+// 挂载多模型零拷贝池 OpenAI 兼容路由 + 管理/会话 API (/api/v1/*) + AI 多模态工作台 (GET /, GET /chat) + 管理后台 (GET /admin)
+// 可选传入 RequestTraceRecorder 与 ServerPortalOptions (--models-dir, KV cache controller, media dir)
+void register_server_pool_routes(httplib::Server&           svr,
+                                 ServerModelPool&           pool,
+                                 RequestTraceRecorder*      recorder    = nullptr,
+                                 const ServerPortalOptions* portal_opts = nullptr);
 
 } // namespace llmoo
