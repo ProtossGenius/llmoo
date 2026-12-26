@@ -1858,11 +1858,21 @@ public:
             slot_rows["tokens"] = static_cast<int>(tokens.size());
         }
         int explicit_batch_B = 0;
+        cross_attn_valid_lens_.clear();
+        struct CrossAttnLensGuard {
+            std::vector<int>& ref;
+            ~CrossAttnLensGuard() { ref.clear(); }
+        } cross_attn_guard{cross_attn_valid_lens_};
         for (const auto& kv : in_slots) {
             if (kv.first == "__batch_size") {
                 if (!kv.second.empty()) {
                     explicit_batch_B = std::max(1, static_cast<int>(std::lround(kv.second[0])));
                 }
+                continue;
+            }
+            if (kv.first == "__cross_attn_valid_lens") {
+                cross_attn_valid_lens_.reserve(kv.second.size());
+                for (float fv : kv.second) cross_attn_valid_lens_.push_back(static_cast<int>(std::lround(fv)));
                 continue;
             }
             if (kv.second.empty()) continue;
@@ -1999,7 +2009,7 @@ public:
         }
 
         for (const auto& kv : in_slots) {
-            if (kv.first == "__batch_size" || kv.second.empty()) continue;
+            if (kv.first == "__batch_size" || kv.first == "__cross_attn_valid_lens" || kv.second.empty()) continue;
             auto bit = slot_bufs_.find(kv.first);
             if (bit == slot_bufs_.end()) {
                 bool used_by_op = false;
@@ -8072,7 +8082,14 @@ private:
                 const int B       = (batch_B > 1 && (rows_q % batch_B) == 0 && (rows_kv % batch_B) == 0) ? batch_B : 1;
                 const int L_q     = std::max(1, rows_q / B);
                 const int L_kv    = std::max(1, rows_kv / B);
-                if (policy_.has_fp16_tc && L_q >= 8 && L_kv >= 8 && (hd & 7) == 0 && nkv > 0 && (nh % nkv) == 0) {
+                auto valid_kv_for_b = [&](int b) -> int {
+                    if (b < static_cast<int>(cross_attn_valid_lens_.size()) && cross_attn_valid_lens_[static_cast<size_t>(b)] > 0) {
+                        return std::min(L_kv, cross_attn_valid_lens_[static_cast<size_t>(b)]);
+                    }
+                    return L_kv;
+                };
+                const bool fast_mask_ok = cross_attn_valid_lens_.empty() || B <= 2;
+                if (fast_mask_ok && policy_.has_fp16_tc && L_q >= 8 && L_kv >= 8 && (hd & 7) == 0 && nkv > 0 && (nh % nkv) == 0) {
                     const int gqa_ratio = nh / nkv;
                     const int L_kv_pad  = pad_up(L_kv, 8);
                     const int bq_max    = std::min(L_q, 256);
@@ -8126,8 +8143,11 @@ private:
                             b_nkv, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 
                         const int total_rows = b_nkv * M;
+                        const int kv_len_b0  = valid_kv_for_b(0);
+                        const int kv_len_b1  = (B == 2) ? valid_kv_for_b(1) : kv_len_b0;
+                        const int rows_per_b = (B == 2) ? (nkv * M) : 0;
                         cuda_kernels::attn_bidir_softmax_f32_to_f16_kernel<<<(total_rows + 3) / 4, 128, 0, stream_>>>(
-                            d_s_f32, d_p_f16, total_rows, L_kv, L_kv_pad);
+                            d_s_f32, d_p_f16, total_rows, kv_len_b0, L_kv_pad, rows_per_b, kv_len_b1);
 
                         cublasGemmStridedBatchedEx(
                             cublas_, CUBLAS_OP_N, CUBLAS_OP_N,
@@ -8156,7 +8176,7 @@ private:
                         slot_bufs_.at(node.in1) + static_cast<size_t>(b) * kv_b_stride,
                         slot_bufs_.at(node.in2) + static_cast<size_t>(b) * kv_b_stride,
                         slot_bufs_.at(node.out) + static_cast<size_t>(b) * q_b_stride,
-                        L_q, L_kv, nh, nkv, hd, sh.scale);
+                        L_q, valid_kv_for_b(b), nh, nkv, hd, sh.scale);
                 }
                 invalidate_act(node.out);
                 set_r(node.out, rows_q);
@@ -8684,6 +8704,7 @@ private:
         }
     };
     std::unordered_map<Rope3dCacheKey, Rope3dCacheEntry, Rope3dCacheKeyHash> rope3d_cache_;
+    std::vector<int> cross_attn_valid_lens_;
 
     bool                          profiling_enabled_ = false;
     std::vector<OpTelemetryEntry> step_telemetry_;

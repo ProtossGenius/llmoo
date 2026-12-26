@@ -2258,3 +2258,93 @@ TEST(VideoGenTest, LtxPerTokenCondTAndMultiRefImageGuidesCpuAndMlx) {
     std::filesystem::remove(tmp_ref1, ec);
     std::filesystem::remove(tmp_ref2, ec);
 }
+
+TEST(VideoGenTest, CrossAttentionValidLensMasksPaddedTextKeys) {
+    // Verify __cross_attn_valid_lens completely masks padded text tokens [L_act .. L_kv) in B=2 CFG
+    // cross-attention (matching ComfyUI LTXV attention_mask) on CPU and MLX.
+    llmoo::ModelIR ir;
+    ir.arch_name = "cross_mask_test";
+    llmoo::OpNode ca;
+    ca.op             = llmoo::OpType::CROSS_ATTENTION;
+    ca.in0            = "q";
+    ca.in1            = "k";
+    ca.in2            = "v";
+    ca.out            = "logits";
+    ca.attr.n_head    = 2;
+    ca.attr.n_head_kv = 2;
+    ca.attr.head_dim  = 8;
+    ca.attr.scale     = 1.0f / std::sqrt(8.0f);
+    ir.ops.push_back(ca);
+
+    llmoo::ModelConfig cfg;
+    cfg.arch = "cross_mask_test";
+    cfg.set("n_embd", 16);
+    cfg.set("n_head", 2);
+    cfg.set("head_dim", 8);
+
+    std::vector<std::string> backends = {"cpu"};
+#ifdef LLMOO_ENABLE_MLX
+    backends.push_back("mlx");
+#endif
+    for (const auto& bname : backends) {
+        auto be = llmoo::create_backend(bname);
+        if (!be) continue;
+        llmoo::TensorShapeMap shapes;
+        ASSERT_TRUE(be->init_empty(cfg, {}, 42, shapes));
+        llmoo::CompiledIR cir;
+        std::string err;
+        ASSERT_TRUE(llmoo::compile_ir(ir, cfg, shapes, be->capabilities(), cir, &err)) << err;
+        cir.slot_feature_dims["q"]      = 16;
+        cir.slot_feature_dims["k"]      = 16;
+        cir.slot_feature_dims["v"]      = 16;
+        cir.slot_feature_dims["logits"] = 16;
+
+        // B=2, Lq=8, Lk=16. Valid lens: b0=3, b1=2.
+        // Put HUGE garbage values in padded key/value slots [valid_len .. 16) that would dominate unmasked softmax!
+        constexpr int B = 2, Lq = 8, Lk = 16, D = 16;
+        std::vector<float> q(B * Lq * D, 0.5f);
+        std::vector<float> k_clean(B * Lk * D, 0.0f), v_clean(B * Lk * D, 0.0f);
+        for (int b = 0; b < B; ++b) {
+            const int lim = (b == 0) ? 3 : 2;
+            for (int t = 0; t < lim; ++t) {
+                for (int d = 0; d < D; ++d) {
+                    k_clean[(b * Lk + t) * D + d] = 0.25f * static_cast<float>((t + d + b) % 5 - 2);
+                    v_clean[(b * Lk + t) * D + d] = static_cast<float>(b == 0 ? (t + 1) : -(t + 1));
+                }
+            }
+        }
+        std::vector<float> k_dirty = k_clean, v_dirty = v_clean;
+        for (int b = 0; b < B; ++b) {
+            const int lim = (b == 0) ? 3 : 2;
+            for (int t = lim; t < Lk; ++t) {
+                for (int d = 0; d < D; ++d) {
+                    k_dirty[(b * Lk + t) * D + d] = 50.0f;
+                    v_dirty[(b * Lk + t) * D + d] = 999.0f;
+                }
+            }
+        }
+
+        // With __cross_attn_valid_lens = {3, 2}, dirty padded KV MUST match clean KV bit-for-bit!
+        std::unordered_map<std::string, std::vector<float>> in_clean = {
+            {"q", q}, {"k", k_clean}, {"v", v_clean},
+            {"__batch_size", {2.0f}}, {"__cross_attn_valid_lens", {3.0f, 2.0f}},
+        };
+        std::unordered_map<std::string, std::vector<float>> in_dirty = {
+            {"q", q}, {"k", k_dirty}, {"v", v_dirty},
+            {"__batch_size", {2.0f}}, {"__cross_attn_valid_lens", {3.0f, 2.0f}},
+        };
+        std::unordered_map<std::string, std::vector<float>> out_clean, out_dirty;
+        ASSERT_TRUE(be->execute_subgraph(cir, 0, 1, {}, 0, in_clean, out_clean)) << bname;
+        ASSERT_TRUE(be->execute_subgraph(cir, 0, 1, {}, 0, in_dirty, out_dirty)) << bname;
+        ASSERT_EQ(out_clean["logits"].size(), static_cast<size_t>(B * Lq * D));
+        ASSERT_EQ(out_dirty["logits"].size(), static_cast<size_t>(B * Lq * D));
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < out_clean["logits"].size(); ++i) {
+            max_diff = std::max(max_diff, std::abs(out_clean["logits"][i] - out_dirty["logits"][i]));
+        }
+        EXPECT_LT(max_diff, 1e-4f) << "Padded cross-attention keys leaked into output on " << bname;
+        // Also verify b0 > 0 and b1 < 0 (distinct valid values per batch)
+        EXPECT_GT(out_dirty["logits"][0], 0.5f) << bname;
+        EXPECT_LT(out_dirty["logits"][Lq * D], -0.5f) << bname;
+    }
+}

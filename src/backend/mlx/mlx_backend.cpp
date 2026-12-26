@@ -10408,12 +10408,21 @@ public:
 
         int n_tokens = static_cast<int>(tokens.size());
         int explicit_batch_B = 0;
+        cross_attn_valid_lens_.clear();
+        struct CrossAttnLensGuard {
+            std::vector<int>& ref;
+            ~CrossAttnLensGuard() { ref.clear(); }
+        } cross_attn_guard{cross_attn_valid_lens_};
         if (auto bit = in_slots.find("__batch_size"); bit != in_slots.end() && !bit->second.empty()) {
             explicit_batch_B = std::max(1, static_cast<int>(std::lround(bit->second[0])));
         }
+        if (auto vit = in_slots.find("__cross_attn_valid_lens"); vit != in_slots.end() && !vit->second.empty()) {
+            cross_attn_valid_lens_.reserve(vit->second.size());
+            for (float fv : vit->second) cross_attn_valid_lens_.push_back(static_cast<int>(std::lround(fv)));
+        }
         if (n_tokens <= 0) {
             for (const auto& [sname, vec] : in_slots) {
-                if (sname == "__batch_size") continue;
+                if (sname == "__batch_size" || sname == "__cross_attn_valid_lens") continue;
                 auto dit = compiled.slot_feature_dims.find(sname);
                 if (dit != compiled.slot_feature_dims.end() && dit->second > 0 && !vec.empty()) {
                     n_tokens = static_cast<int>(vec.size() / static_cast<size_t>(dit->second));
@@ -10478,7 +10487,7 @@ public:
                         if (cand_B >= 2) {
                             bool all_div = true;
                             for (const auto& [sn, sv] : in_slots) {
-                                if (sn == "__batch_size") continue;
+                                if (sn == "__batch_size" || sn == "__cross_attn_valid_lens") continue;
                                 int sf = 0;
                                 if (auto sdit = compiled.slot_feature_dims.find(sn); sdit != compiled.slot_feature_dims.end()) {
                                     sf = sdit->second;
@@ -10500,7 +10509,7 @@ public:
                     mx::array(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32);
             }
             for (const auto& [sname, vec] : in_slots) {
-                if (sname == "__batch_size") continue;
+                if (sname == "__batch_size" || sname == "__cross_attn_valid_lens") continue;
                 auto sit = slot_ids_.find(sname);
                 if (sit == slot_ids_.end() || vec.empty()) continue;
                 int feat = 0;
@@ -10565,7 +10574,7 @@ public:
                     if (cand_B >= 2) {
                         bool all_div = true;
                         for (const auto& [sn, sv] : in_slots) {
-                            if (sn == "__batch_size") continue;
+                            if (sn == "__batch_size" || sn == "__cross_attn_valid_lens") continue;
                             int sf = 0;
                             if (auto sdit = compiled.slot_feature_dims.find(sn); sdit != compiled.slot_feature_dims.end()) {
                                 sf = sdit->second;
@@ -10585,7 +10594,7 @@ public:
             ctx.slots.insert_or_assign("tokens", mx::array(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32));
         }
         for (const auto& [sname, vec] : in_slots) {
-            if (sname == "__batch_size" || vec.empty()) continue;
+            if (sname == "__batch_size" || sname == "__cross_attn_valid_lens" || vec.empty()) continue;
             int feat = 0;
             if (auto dit = compiled.slot_feature_dims.find(sname); dit != compiled.slot_feature_dims.end()) {
                 feat = dit->second;
@@ -13809,7 +13818,30 @@ public:
         mx::array v4 = to4(v, nkv);
         if (k4.dtype() != q4.dtype()) k4 = mx::astype(k4, q4.dtype());
         if (v4.dtype() != q4.dtype()) v4 = mx::astype(v4, q4.dtype());
-        mx::array attn = mx::fast::scaled_dot_product_attention(q4, k4, v4, sc, -1, "");
+        mx::array attn = mx::array(0.0f);
+        const int lk = k4.shape(2);
+        bool need_mask = false;
+        for (int bi = 0; bi < B && bi < static_cast<int>(cross_attn_valid_lens_.size()); ++bi) {
+            if (cross_attn_valid_lens_[static_cast<size_t>(bi)] > 0 &&
+                cross_attn_valid_lens_[static_cast<size_t>(bi)] < lk) {
+                need_mask = true;
+                break;
+            }
+        }
+        if (need_mask) {
+            std::vector<uint8_t> mhost(static_cast<size_t>(B) * static_cast<size_t>(lk), 0u);
+            for (int bi = 0; bi < B; ++bi) {
+                const int lim = (bi < static_cast<int>(cross_attn_valid_lens_.size()) &&
+                                 cross_attn_valid_lens_[static_cast<size_t>(bi)] > 0)
+                                    ? std::min(lk, cross_attn_valid_lens_[static_cast<size_t>(bi)])
+                                    : lk;
+                for (int ki = 0; ki < lim; ++ki) mhost[static_cast<size_t>(bi) * static_cast<size_t>(lk) + static_cast<size_t>(ki)] = 1u;
+            }
+            mx::array mask = mx::astype(mx::array(mhost.data(), {B, 1, 1, lk}, mx::uint8), mx::bool_);
+            attn = mx::fast::scaled_dot_product_attention(q4, k4, v4, sc, -1, "", mask);
+        } else {
+            attn = mx::fast::scaled_dot_product_attention(q4, k4, v4, sc, -1, "");
+        }
         mx::Shape out_sh = (q.ndim() == 2) ? mx::Shape{lq, nh * hd} : mx::Shape{B, lq, nh * hd};
         c.slots.insert_or_assign(node.out, mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), out_sh));
     }
@@ -21750,7 +21782,30 @@ private:
                     mx::array v4 = to4(v, nkv);
                     if (k4.dtype() != q4.dtype()) k4 = mx::astype(k4, q4.dtype());
                     if (v4.dtype() != q4.dtype()) v4 = mx::astype(v4, q4.dtype());
-                    mx::array attn = mx::fast::scaled_dot_product_attention(q4, k4, v4, sc, -1, "");
+                    mx::array attn = mx::array(0.0f);
+                    const int lk = k4.shape(2);
+                    bool need_mask = false;
+                    for (int bi = 0; bi < B0 && bi < static_cast<int>(cross_attn_valid_lens_.size()); ++bi) {
+                        if (cross_attn_valid_lens_[static_cast<size_t>(bi)] > 0 &&
+                            cross_attn_valid_lens_[static_cast<size_t>(bi)] < lk) {
+                            need_mask = true;
+                            break;
+                        }
+                    }
+                    if (need_mask) {
+                        std::vector<uint8_t> mhost(static_cast<size_t>(B0) * static_cast<size_t>(lk), 0u);
+                        for (int bi = 0; bi < B0; ++bi) {
+                            const int lim = (bi < static_cast<int>(cross_attn_valid_lens_.size()) &&
+                                             cross_attn_valid_lens_[static_cast<size_t>(bi)] > 0)
+                                                ? std::min(lk, cross_attn_valid_lens_[static_cast<size_t>(bi)])
+                                                : lk;
+                            for (int ki = 0; ki < lim; ++ki) mhost[static_cast<size_t>(bi) * static_cast<size_t>(lk) + static_cast<size_t>(ki)] = 1u;
+                        }
+                        mx::array mask = mx::astype(mx::array(mhost.data(), {B0, 1, 1, lk}, mx::uint8), mx::bool_);
+                        attn = mx::fast::scaled_dot_product_attention(q4, k4, v4, sc, -1, "", mask);
+                    } else {
+                        attn = mx::fast::scaled_dot_product_attention(q4, k4, v4, sc, -1, "");
+                    }
                     slots[static_cast<size_t>(st.out)] = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {B0, lq, nh * hd});
                     break;
                 }
@@ -23749,6 +23804,7 @@ private:
         mx::array ct, st, ch, sh, cw, sw;
     };
     std::unordered_map<Rope3dCacheKey, Rope3dCacheEntry, Rope3dCacheKeyHash> rope3d_cache_;
+    std::vector<int> cross_attn_valid_lens_;
 
     // 扁平化热路径执行计划
     mx::Dtype                                          plan_compute_dtype_  = mx::float32;

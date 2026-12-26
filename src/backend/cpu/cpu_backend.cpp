@@ -3404,6 +3404,7 @@ public:
     struct ExecCtx {
         int                                                  batch                = 1;
         int                                                  num_batches          = 1; // CFG batching (B >= 1; 1 for LLMs)
+        std::vector<int>                                     cross_attn_valid_lens;    // Optional per-batch valid KV len for padded cross-attn
         int                                                  n_past               = 0;
         bool                                                 is_training          = false;
         bool                                                 can_slice_last_token = false;
@@ -5639,6 +5640,12 @@ public:
                 if (!vec.empty()) {
                     explicit_batch_B = std::max(1, static_cast<int>(std::lround(vec[0])));
                 }
+                continue;
+            }
+            if (sname == "__cross_attn_valid_lens") {
+                ctx.cross_attn_valid_lens.clear();
+                ctx.cross_attn_valid_lens.reserve(vec.size());
+                for (float fv : vec) ctx.cross_attn_valid_lens.push_back(static_cast<int>(std::lround(fv)));
                 continue;
             }
             int cols = 0;
@@ -8877,23 +8884,27 @@ public:
                 const int kh  = h / gsz;
                 const int q_row      = b * Lq + qi;
                 const int k_base_row = b * Lk;
+                const int kv_lim     = (b < static_cast<int>(c.cross_attn_valid_lens.size()) &&
+                                        c.cross_attn_valid_lens[static_cast<size_t>(b)] > 0)
+                                           ? std::min(Lk, c.cross_attn_valid_lens[static_cast<size_t>(b)])
+                                           : Lk;
                 const float* qh = q.cptr() + static_cast<size_t>(q_row) * q.cols + static_cast<size_t>(h) * hd;
                 float m = -1e30f;
-                for (int ki = 0; ki < Lk; ++ki) {
+                for (int ki = 0; ki < kv_lim; ++ki) {
                     const float* kptr = k.cptr() + static_cast<size_t>(k_base_row + ki) * k.cols + static_cast<size_t>(kh) * hd;
                     const float s = cpu_quant_detail::dot_f32(qh, kptr, hd) * sc;
                     scores[static_cast<size_t>(ki)] = s;
                     if (s > m) m = s;
                 }
                 float sum = 0.0f;
-                for (int ki = 0; ki < Lk; ++ki) {
+                for (int ki = 0; ki < kv_lim; ++ki) {
                     const float e = std::exp(scores[static_cast<size_t>(ki)] - m);
                     scores[static_cast<size_t>(ki)] = e;
                     sum += e;
                 }
                 const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
                 float* oh = out.data.data() + static_cast<size_t>(q_row) * out.cols + static_cast<size_t>(h) * hd;
-                for (int ki = 0; ki < Lk; ++ki) {
+                for (int ki = 0; ki < kv_lim; ++ki) {
                     const float p = scores[static_cast<size_t>(ki)] * inv;
                     const float* vptr = v.cptr() + static_cast<size_t>(k_base_row + ki) * v.cols + static_cast<size_t>(kh) * hd;
                     int d = 0;

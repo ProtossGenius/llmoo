@@ -4026,6 +4026,20 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     if (use_cfg) {
         ctx_neg = run_encoder_prompt(neg_prompt_eff, nullptr);
     }
+    // Exact active non-PAD text token counts [0 .. L_act - 1] matching ComfyUI LTXV attention_mask
+    // (masks biased caption_projection / attn2.to_k pad keys with -inf in cross-attention softmax).
+    std::vector<float> cross_attn_valid_lens;
+    if (!synth_t5 && !use_external_enc && t5_.is_loaded()) {
+        const int l_act_pos = std::clamp(t5_.count_tokens(req.prompt, l_txt), 1, l_txt);
+        if (use_cfg) {
+            const int l_act_neg = std::clamp(t5_.count_tokens(neg_prompt_eff, l_txt), 1, l_txt);
+            if (l_act_pos < l_txt || l_act_neg < l_txt) {
+                cross_attn_valid_lens = {static_cast<float>(l_act_pos), static_cast<float>(l_act_neg)};
+            }
+        } else if (l_act_pos < l_txt) {
+            cross_attn_valid_lens = {static_cast<float>(l_act_pos)};
+        }
+    }
     if (req.unload_t5_after_encode && t5_.is_loaded()) {
         t5_.unload();
     }
@@ -4387,6 +4401,9 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
                         {split_info_.ctx_slot,      it_cx->second},
                         {"__batch_size",            batch_hint},
                     };
+                    if (!cross_attn_valid_lens.empty()) {
+                        blk_in["__cross_attn_valid_lens"] = cross_attn_valid_lens;
+                    }
                     std::unordered_map<std::string, std::vector<float>> blk_out;
                     if (!backend_->execute_subgraph(grid_ir, split_info_.blocks_begin, split_info_.blocks_end,
                                                     {}, 0, blk_in, blk_out) ||
@@ -4426,6 +4443,9 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
                 {"context",      ctx_packed},
                 {"__batch_size", batch_hint},
             };
+            if (!cross_attn_valid_lens.empty()) {
+                in_slots["__cross_attn_valid_lens"] = cross_attn_valid_lens;
+            }
             std::unordered_map<std::string, std::vector<float>> out_slots;
             if (!backend_->execute_subgraph(grid_ir, 0, n_ops, {}, 0, in_slots, out_slots) ||
                 out_slots["logits"].empty()) {

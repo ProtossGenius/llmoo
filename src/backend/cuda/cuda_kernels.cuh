@@ -3325,23 +3325,27 @@ __global__ void attn_bidir_softmax_f32_to_f16_kernel(const float* __restrict__ s
                                                      half* __restrict__ probs_f16,
                                                      int total_rows,
                                                      int kv_len,
-                                                     int kv_pad) {
+                                                     int kv_pad,
+                                                     int rows_per_batch = 0,
+                                                     int kv_len_b1      = 0) {
     const int wid  = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row  = blockIdx.x * 4 + wid;
     if (row >= total_rows) return;
 
+    const int eff_kv_len = (rows_per_batch > 0 && kv_len_b1 > 0 && row >= rows_per_batch) ? kv_len_b1 : kv_len;
+
     const float* s = scores + static_cast<size_t>(row) * static_cast<size_t>(kv_pad);
     half*        p = probs_f16 + static_cast<size_t>(row) * static_cast<size_t>(kv_pad);
 
     float vmax = -FLT_MAX;
-    for (int j = lane; j < kv_len; j += 32) {
+    for (int j = lane; j < eff_kv_len; j += 32) {
         vmax = fmaxf(vmax, s[j]);
     }
     vmax = warp_allreduce_max(vmax);
 
     float vsum = 0.0f;
-    for (int j = lane; j < kv_len; j += 32) {
+    for (int j = lane; j < eff_kv_len; j += 32) {
         vsum += __expf(s[j] - vmax);
     }
     #pragma unroll
@@ -3351,7 +3355,7 @@ __global__ void attn_bidir_softmax_f32_to_f16_kernel(const float* __restrict__ s
     const float inv = (vsum > 0.0f) ? (1.0f / vsum) : 0.0f;
     const half  hz  = __float2half(0.0f);
     for (int j = lane; j < kv_pad; j += 32) {
-        p[j] = (j < kv_len) ? __float2half(__expf(s[j] - vmax) * inv) : hz;
+        p[j] = (j < eff_kv_len) ? __float2half(__expf(s[j] - vmax) * inv) : hz;
     }
 }
 
