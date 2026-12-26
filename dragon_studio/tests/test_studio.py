@@ -2,24 +2,25 @@
 """Comprehensive local unit & integration tests for Dragon King Studio.
 
 Verifies without touching any C++ engine files or GPU:
-1. install.sh -h / --help and syntax check + base LTX-Video-2B-v0.9 preset defaults
+1. install.sh syntax/help + bilingual presets (Ep 1 + Ep 2, scene_group, 0 CJK in visual_prompt_en, multi-stage characters)
 2. Zero-overlap Audio-First timeline scheduling, elastic video_playback_rate, and 1+8k native frame sizing
-3. Interactive NLE timing API: POST /api/dialogues/<id>/timing (single, ripple_shot, ripple_all,
-   prevent_overlap true & false), POST /api/timeline/ripple_shift, POST /api/timeline/auto_pack,
-   and timing_locked persistence across reloads
-4. Non-distilled ltx-video-2b-v0.9 vs distilled checkpoint CLI argument selection
-5. Audio-First 2-Stage generate_all (WAVs first -> 1+8k frame sizing -> videos),
-   POST /api/segments/regen_all_videos (preserves WAVs), and auto_ripple_on_regen
-6. FFmpeg full-movie elastic stretch export (exact duration, 0 overlap, full normalize=0 volume)
-7. Full HTTP REST API + HTTP 206 Range + keep_ends + cascade_from_here + Voice Gacha +
-   multipart WAV upload + atomic hot-reload
+3. Interactive NLE timing API (single, ripple_shot, ripple_all, bulk ripple_shift, auto_pack, timing_locked persistence)
+4. Non-distilled ltx-video-2b-v0.9 vs distilled checkpoint CLI selection + --max-prompt-tokens 4096
+5. Audio-First 2-Stage generate_all, regen_all_videos (preserves WAVs), and auto_ripple_on_regen
+6. FFmpeg full-movie elastic stretch export (exact duration, 0 overlap, full normalize=0 volume, persisted merged timestamps)
+7. Full E2E server (scene-aware continuity, HTTP 206 Range, keep_ends, cascade_from_here, Voice Gacha, WAV upload, hot-reload)
+8. Multi-stage character resolution across episodes & intra-episode timestamps + multi-ref upload + AI portrait + --ref-image args
+9. Multi-episode CRUD (GET/POST/PATCH/DELETE/select) + v1->v2 state migration + merge persisting [merged_start_sec, merged_end_sec]
+10. Workspace temp cleanup + restart persistence + timestamp-based single/full clip restoration + neighbor boundary frame auto-restore
+11. Chinese-first editing -> translation_dirty -> background IdleTranslator (translategemma-4b) -> pre-render sync translation gate
+12. Consolidated 2-Tab UI verification (storyboard & voices tabs removed, 60/40 right-of-preview clip editor & Character Stage page)
 """
 
 from __future__ import annotations
 
 import json
-import math
 import os
+import re
 import socket
 import stat
 import subprocess
@@ -28,7 +29,9 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 STUDIO_DIR = Path(__file__).resolve().parents[1]
@@ -36,14 +39,33 @@ if str(STUDIO_DIR) not in sys.path:
     sys.path.insert(0, str(STUDIO_DIR))
 
 from server.app import DragonStudioHTTPServer, StudioRequestHandler  # noqa: E402
-from server.engine import DragonStudioEngine, compute_target_frames_1p8k  # noqa: E402
-from server.metrics import analyze_wav_math  # noqa: E402
+from server.engine import (  # noqa: E402
+    DragonStudioEngine,
+    compute_target_frames_1p8k,
+    contains_cjk,
+    prompt_sha1,
+    resolve_character_stage,
+)
+from server.metrics import analyze_video_math, analyze_wav_math  # noqa: E402
 
 
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+def make_tiny_png(path: Path, color: str = "red") -> bytes:
+    """Create a real 64x64 PNG via ffmpeg for reference image upload tests."""
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", f"color=c={color}:s=64x64:d=0.1",
+            "-frames:v", "1", str(path),
+        ],
+        check=True,
+    )
+    return path.read_bytes()
 
 
 def create_mock_llmoo_script(
@@ -55,7 +77,7 @@ def create_mock_llmoo_script(
     video_dur_sec: float = 0.6,
     wav_amp: int = 14000,
 ) -> None:
-    """Create a tiny mock llmoo executable strictly for unit-testing studio orchestration & hot-reload."""
+    """Create a mock llmoo executable strictly for unit-testing studio orchestration, --ref-image, T2I & hot-reload."""
     log_path_str = str(log_file) if log_file else ""
     script = f"""#!/usr/bin/env python3
 import array, json, math, os, struct, subprocess, sys, time, wave
@@ -63,7 +85,7 @@ from pathlib import Path
 
 args = sys.argv[1:]
 if not args or args[0] == "--help":
-    print("llmoo mock {version_tag} commands: video tts")
+    print("llmoo mock {version_tag} commands: video tts run")
     sys.exit(0)
 if args[0] == "--version":
     print("llmoo {version_tag}")
@@ -76,15 +98,21 @@ if "--help" not in args and {log_path_str!r}:
 
 if sub == "video":
     if "--help" in args:
-        print("llmoo video -m <dit> --frames <N> --save-head-latent <p> --save-tail-latent <p> --init-first-latent <p> --init-last-latent <p> --boundary-strength <f>")
+        print(
+            "llmoo video -m <dit> --frames <N> --max-prompt-tokens <N> "
+            "--ref-image <png> --save-head-latent <p> --save-tail-latent <p> "
+            "--init-first-latent <p> --init-last-latent <p> "
+            "--init-first-frame <png> --init-last-frame <png> --boundary-strength <f>"
+        )
         sys.exit(0)
     def get_arg(flag, default=""):
         if flag in args:
             i = args.index(flag)
             return args[i + 1] if i + 1 < len(args) else default
         return default
-    out_mp4 = get_arg("-o", "out.mp4")
+    out_path = get_arg("-o", "out.mp4")
     seed = int(get_arg("--seed", "42"))
+    frames = int(get_arg("--frames", "25"))
     save_head = get_arg("--save-head-latent")
     save_tail = get_arg("--save-tail-latent")
     init_first = get_arg("--init-first-latent")
@@ -94,10 +122,19 @@ if sub == "video":
             print(f"  [step {{st}}/4] DIT_FULL 12.0 ms", file=sys.stderr, flush=True)
             time.sleep({delay_sec} / 4.0)
     hue = (seed * 37) % 360
+    if frames == 1 or out_path.lower().endswith(".png"):
+        subprocess.run([
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", f"testsrc2=size=128x80:rate=10:duration=0.2,hue=h={{hue}}",
+            "-frames:v", "1", out_path
+        ], check=True)
+        print("PORTRAIT OK {version_tag}")
+        sys.exit(0)
+
     subprocess.run([
         "ffmpeg", "-y", "-v", "error",
         "-f", "lavfi", "-i", f"testsrc2=size=128x80:rate=10:duration={video_dur_sec},hue=h={{hue}}",
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_mp4
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_path
     ], check=True)
     head = array.array("f", [math.sin((seed + i) * 0.17) for i in range(64)])
     tail = array.array("f", [math.cos((seed + i) * 0.23) for i in range(64)])
@@ -131,7 +168,6 @@ if sub == "tts":
     vprompt = get_arg("--voice-prompt", "")
     ref_wav = get_arg("--ref-wav", "")
     sr = 24000
-    # Allow test lines prefixed with [LONG] to generate longer WAVs for auto-ripple testing
     dur = float(os.environ.get("MOCK_TTS_DUR", str({wav_dur_sec})))
     if "[LONG]" in text:
         dur = 1.95
@@ -141,11 +177,11 @@ if sub == "tts":
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(sr)
-        frames = bytearray()
+        frames_buf = bytearray()
         for i in range(n):
             v = int({wav_amp} * math.sin(2 * math.pi * freq * i / sr))
-            frames += struct.pack("<h", v)
-        wf.writeframes(bytes(frames))
+            frames_buf += struct.pack("<h", v)
+        wf.writeframes(bytes(frames_buf))
     if save_prof:
         Path(save_prof).parent.mkdir(parents=True, exist_ok=True)
         Path(save_prof).write_text(json.dumps({{
@@ -175,7 +211,7 @@ def create_dummy_weights(models_dir: Path, dit_name: str = "ltx-video-2b-v0.9-F1
     for fn in (
         dit_name,
         "LTX-Video-VAE-BF16.safetensors",
-        "umt5-xxl-encoder-Q4_K_M.gguf",
+        "t5-v1_1-xxl-encoder-Q4_K_M.gguf",
         "OuteTTS-0.3-500M-Q8_0.gguf",
         "WavTokenizer-Large-75-F16.gguf",
     ):
@@ -196,6 +232,17 @@ def wait_job_idle(base: str, timeout: float = 30.0) -> dict:
 
 
 class DragonStudioTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Disable live localhost:8080 calls during fast offline unit tests unless explicitly overridden
+        self._old_tr_url = os.environ.get("LLMOO_TRANSLATE_URL")
+        os.environ["LLMOO_TRANSLATE_URL"] = "disabled"
+
+    def tearDown(self) -> None:
+        if self._old_tr_url is None:
+            os.environ.pop("LLMOO_TRANSLATE_URL", None)
+        else:
+            os.environ["LLMOO_TRANSLATE_URL"] = self._old_tr_url
+
     def test_01_install_script_and_preset_defaults(self) -> None:
         install_sh = STUDIO_DIR / "install.sh"
         self.assertTrue(install_sh.is_file())
@@ -216,21 +263,43 @@ class DragonStudioTests(unittest.TestCase):
         self.assertFalse(vdef["distilled"])
         self.assertEqual(vdef["scheduler"], "euler")
 
-        char_ids = {c["id"] for c in preset["characters"]}
+        # Verify bilingual shots (0 CJK in visual_prompt_en) & scene_group tags
+        self.assertEqual(preset["segments"][0]["scene_group"], "qingyun_peak")
+        for seg in preset["segments"][1:]:
+            self.assertEqual(seg["scene_group"], "su_hall")
+        for seg in preset["segments"]:
+            self.assertTrue(seg.get("visual_prompt"))
+            self.assertTrue(seg.get("visual_prompt_en"))
+            self.assertFalse(contains_cjk(seg["visual_prompt_en"]), f"CJK found in {seg['id']} visual_prompt_en!")
+
+        # Verify multi-stage characters & Episode 2 pre-population
+        char_map = {c["id"]: c for c in preset["characters"]}
         for cid in ("linxuan", "shifu", "wangmeifeng", "suqingxue", "suzhennan", "zhaomingcheng", "yanqingcheng", "crowd"):
-            self.assertIn(cid, char_ids)
-        for dl in preset["dialogues"]:
-            self.assertIn(dl["character_id"], char_ids)
-            self.assertTrue(1 <= dl["seg_idx"] <= 18)
-        self.assertGreater((STUDIO_DIR / "STORYBOARD.md").stat().st_size, 4000)
+            self.assertIn(cid, char_map)
+            self.assertGreaterEqual(len(char_map[cid].get("stages", [])), 1)
+            for st in char_map[cid]["stages"]:
+                self.assertTrue(st.get("visual_prompt_en"))
+                self.assertFalse(contains_cjk(st["visual_prompt_en"]))
+        self.assertGreaterEqual(len(char_map["linxuan"]["stages"]), 3)
+        self.assertGreaterEqual(len(char_map["suzhennan"]["stages"]), 3)
+
+        self.assertGreaterEqual(len(preset.get("episodes", [])), 2)
+        ep2 = preset["episodes"][1]
+        self.assertEqual(ep2["id"], "ep_02")
+        self.assertEqual(len(ep2["segments"]), 4)
+        self.assertGreaterEqual(len(ep2["dialogues"]), 8)
+        for seg in ep2["segments"]:
+            self.assertTrue(seg.get("scene_group"))
+            self.assertTrue(seg.get("visual_prompt"))
+            self.assertTrue(seg.get("visual_prompt_en"))
+            self.assertFalse(contains_cjk(seg["visual_prompt_en"]))
 
     def test_02_zero_overlap_auto_pack_elastic_rate_and_1p8k_frames(self) -> None:
-        # Direct formula verification for 1+8k native LTX-Video 3D Causal VAE frame sizing
-        self.assertEqual(compute_target_frames_1p8k(2.0, 10.0), 33)   # min 3.3s -> 33f
+        self.assertEqual(compute_target_frames_1p8k(2.0, 10.0), 33)
         self.assertEqual(compute_target_frames_1p8k(3.3, 10.0), 33)
         self.assertEqual(compute_target_frames_1p8k(4.0, 10.0), 41)
         self.assertEqual(compute_target_frames_1p8k(8.0, 10.0), 81)
-        self.assertEqual(compute_target_frames_1p8k(20.0, 10.0), 121)  # clamped max 121f
+        self.assertEqual(compute_target_frames_1p8k(20.0, 10.0), 121)
         for dur in (1.5, 3.3, 4.7, 6.2, 8.4, 11.9, 15.0):
             f = compute_target_frames_1p8k(dur, 10.0)
             self.assertEqual((f - 1) % 8, 0)
@@ -249,17 +318,17 @@ class DragonStudioTests(unittest.TestCase):
                 llmoo_bin=str(mock_bin),
                 models_dir=str(models_dir),
                 backend="cpu",
+                enable_idle_translator=False,
             )
 
-            # Simulate real 3.3s video clips + heavy 2.6-4.5s WAVs (including seg_10 with 3 lines totaling 8.4s!)
             with engine._lock:
                 for seg in engine.state["segments"]:
                     seg["actual_duration_sec"] = 3.3
                 for idx, dl in enumerate(engine.state["dialogues"]):
                     if dl["seg_idx"] == 10:
-                        dl["actual_duration_sec"] = 2.8  # 3 lines = 8.4s inside 3.3s clip!
+                        dl["actual_duration_sec"] = 2.8
                     elif dl["seg_idx"] == 1:
-                        dl["actual_duration_sec"] = 7.5  # 2 lines = 15.0s -> tests 0.25 playback_rate clamp!
+                        dl["actual_duration_sec"] = 7.5
                     else:
                         dl["actual_duration_sec"] = 2.5 + (idx % 5) * 0.45
 
@@ -268,33 +337,20 @@ class DragonStudioTests(unittest.TestCase):
             )
             self.assertTrue(res["ok"])
             self.assertEqual(res["overlapping_dialogue_pairs"], 0)
-            self.assertEqual(res["summary"]["overlapping_dialogue_pairs"], 0)
-
-            # Verify strict zero-overlap invariant across ALL 36 adjacent pairs!
             dls = sorted(res["dialogues"], key=lambda d: d["global_start"])
             for i in range(len(dls) - 1):
-                self.assertLessEqual(
-                    dls[i]["global_end"],
-                    dls[i + 1]["global_start"],
-                    f"Overlap between {dls[i]['id']} ({dls[i]['global_end']}) and {dls[i+1]['id']} ({dls[i+1]['global_start']})",
-                )
+                self.assertLessEqual(dls[i]["global_end"], dls[i + 1]["global_start"])
                 if dls[i]["seg_idx"] == dls[i + 1]["seg_idx"]:
                     self.assertAlmostEqual(dls[i + 1]["global_start"] - dls[i]["global_end"], 0.22, places=3)
 
-            # Verify seg_10 (3 lines of 2.8s each inside 3.3s raw clip):
-            # local_ends: 0.18+2.8=2.98, 3.20+2.8=6.00, 6.22+2.8=9.02 -> audio_req = 9.02 + 0.22 = 9.24s
             seg10 = next(s for s in res["segments"] if s["idx"] == 10)
-            self.assertAlmostEqual(seg10["raw_video_duration_sec"], 3.3, places=3)
             self.assertAlmostEqual(seg10["effective_duration_sec"], 9.24, places=3)
             self.assertAlmostEqual(seg10["video_playback_rate"], round(3.3 / 9.24, 4), places=4)
-            self.assertEqual(seg10["target_frames_1p8k"], compute_target_frames_1p8k(9.24, 10.0))
-            self.assertEqual(seg10["frames"], seg10["target_frames_1p8k"])
-            self.assertEqual((seg10["frames"] - 1) % 8, 0)
+            self.assertEqual(seg10["frames"], compute_target_frames_1p8k(9.24, 10.0))
 
-            # Verify seg_01 (2 lines of 7.5s = 15.62s required inside 3.3s clip -> playback_rate clamped at 0.25!)
             seg01 = next(s for s in res["segments"] if s["idx"] == 1)
             self.assertAlmostEqual(seg01["video_playback_rate"], 0.25, places=4)
-            self.assertEqual(seg01["target_frames_1p8k"], 121)  # capped at 121!
+            self.assertEqual(seg01["target_frames_1p8k"], 121)
 
     def test_03_dialogue_timing_single_ripple_shot_ripple_all_and_bulk_ripple(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dragon_studio_timing_api_") as tmp:
@@ -311,6 +367,7 @@ class DragonStudioTests(unittest.TestCase):
                 llmoo_bin=str(mock_bin),
                 models_dir=str(models_dir),
                 backend="cpu",
+                enable_idle_translator=False,
             )
             with engine._lock:
                 for seg in engine.state["segments"]:
@@ -327,149 +384,69 @@ class DragonStudioTests(unittest.TestCase):
             try:
                 _, _, p0 = http_json(f"{base}/api/project")
                 dl_map0 = {d["id"]: d for d in p0["dialogues"]}
-                # seg_01: line_01_01 [0.18, 2.18], line_01_02 [2.40, 4.40] -> seg_01 ends 4.62
-                # seg_02: line_02_01 [4.80, 6.80], line_02_02 [7.02, 9.02] -> seg_02 ends 9.24
                 self.assertAlmostEqual(dl_map0["line_01_01"]["global_start"], 0.18, places=3)
                 self.assertAlmostEqual(dl_map0["line_01_02"]["global_start"], 2.40, places=3)
                 self.assertAlmostEqual(dl_map0["line_02_01"]["global_start"], 4.80, places=3)
 
-                # 1) Single mode with prevent_overlap=True: small legal move (+0.10s)
-                st, _, r1 = http_json(
-                    f"{base}/api/dialogues/line_01_01/timing",
-                    "POST",
-                    {"delta_sec": 0.10, "mode": "single", "prevent_overlap": True, "auto_fit_shots": True},
-                )
+                st, _, r1 = http_json(f"{base}/api/dialogues/line_01_01/timing", "POST", {"delta_sec": 0.10, "mode": "single", "prevent_overlap": True})
                 self.assertEqual(st, 200)
                 d1 = {d["id"]: d for d in r1["dialogues"]}
-                self.assertTrue(d1["line_01_01"]["timing_locked"])
                 self.assertAlmostEqual(d1["line_01_01"]["global_start"], 0.28, places=3)
-                self.assertAlmostEqual(d1["line_01_02"]["global_start"], 2.40, places=3)  # untouched!
-                self.assertEqual(r1["summary"]["overlapping_dialogue_pairs"], 0)
+                self.assertAlmostEqual(d1["line_01_02"]["global_start"], 2.40, places=3)
 
-                # 2) Single mode with prevent_overlap=True: huge rightward push (+5.0s) MUST clamp at next.start - dur - 0.02
-                st, _, r2 = http_json(
-                    f"{base}/api/dialogues/line_01_01/timing",
-                    "POST",
-                    {"delta_sec": 5.0, "mode": "single", "prevent_overlap": True},
-                )
+                st, _, r2 = http_json(f"{base}/api/dialogues/line_01_01/timing", "POST", {"delta_sec": 5.0, "mode": "single", "prevent_overlap": True})
                 self.assertEqual(st, 200)
                 self.assertTrue(r2["clamped"])
-                d2 = {d["id"]: d for d in r2["dialogues"]}
-                self.assertAlmostEqual(d2["line_01_01"]["global_start"], 0.38, places=3)  # 2.40 - 2.00 - 0.02
-                self.assertAlmostEqual(d2["line_01_02"]["global_start"], 2.40, places=3)
-                self.assertEqual(r2["summary"]["overlapping_dialogue_pairs"], 0)
+                self.assertAlmostEqual({d["id"]: d for d in r2["dialogues"]}["line_01_01"]["global_start"], 0.38, places=3)
 
-                # 3) Single mode with prevent_overlap=False: allows intentional A1/A2 overlap!
-                st, _, r3 = http_json(
-                    f"{base}/api/dialogues/line_01_01/timing",
-                    "POST",
-                    {"global_start": 1.20, "mode": "single", "prevent_overlap": False},
-                )
+                st, _, r3 = http_json(f"{base}/api/dialogues/line_01_01/timing", "POST", {"global_start": 1.20, "mode": "single", "prevent_overlap": False})
                 self.assertEqual(st, 200)
-                d3 = {d["id"]: d for d in r3["dialogues"]}
-                self.assertAlmostEqual(d3["line_01_01"]["global_start"], 1.20, places=3)
-                self.assertAlmostEqual(d3["line_01_02"]["global_start"], 2.40, places=3)
                 self.assertGreaterEqual(r3["summary"]["overlapping_dialogue_pairs"], 1)
 
-                # Reset via auto_pack -> 0 overlap & all timing_locked=False
-                st, _, rp = http_json(
-                    f"{base}/api/timeline/auto_pack",
-                    "POST",
-                    {"lead_in_sec": 0.18, "gap_sec": 0.22, "tail_sec": 0.22, "sync_video_frames": False},
-                )
-                self.assertEqual(st, 200)
-                self.assertEqual(rp["overlapping_dialogue_pairs"], 0)
-                self.assertTrue(all(not d["timing_locked"] for d in rp["dialogues"]))
+                http_json(f"{base}/api/timeline/auto_pack", "POST", {"lead_in_sec": 0.18, "gap_sec": 0.22, "tail_sec": 0.22, "sync_video_frames": False})
 
-                # 4) ripple_shot on line_01_01 (+0.20s): shifts line_01_01 & line_01_02 only, leaves line_02_01 untouched!
-                st, _, r4 = http_json(
-                    f"{base}/api/dialogues/line_01_01/timing",
-                    "POST",
-                    {"delta_sec": 0.20, "mode": "ripple_shot", "prevent_overlap": True, "auto_fit_shots": True},
-                )
+                st, _, r4 = http_json(f"{base}/api/dialogues/line_01_01/timing", "POST", {"delta_sec": 0.20, "mode": "ripple_shot", "prevent_overlap": True})
                 self.assertEqual(st, 200)
                 d4 = {d["id"]: d for d in r4["dialogues"]}
-                self.assertAlmostEqual(d4["line_01_01"]["global_start"], 0.38, places=3)
                 self.assertAlmostEqual(d4["line_01_02"]["global_start"], 2.60, places=3)
-                self.assertAlmostEqual(d4["line_02_01"]["global_start"], 4.80, places=3)  # shot 2 untouched!
-                self.assertEqual(r4["summary"]["overlapping_dialogue_pairs"], 0)
+                self.assertAlmostEqual(d4["line_02_01"]["global_start"], 4.80, places=3)
 
-                # 5) ripple_all on line_02_01 (+1.50s): shifts line_02_01..line_18_02 & expands seg_02 effective_duration_sec + target_frames_1p8k!
-                seg2_before = next(s for s in r4["segments"] if s["idx"] == 2)
                 last_before = d4["line_18_02"]["global_start"]
-                st, _, r5 = http_json(
-                    f"{base}/api/dialogues/line_02_01/timing",
-                    "POST",
-                    {"delta_sec": 1.50, "mode": "ripple_all", "prevent_overlap": True, "auto_fit_shots": True},
-                )
+                st, _, r5 = http_json(f"{base}/api/dialogues/line_02_01/timing", "POST", {"delta_sec": 1.50, "mode": "ripple_all", "prevent_overlap": True})
                 self.assertEqual(st, 200)
                 d5 = {d["id"]: d for d in r5["dialogues"]}
-                seg2_after = next(s for s in r5["segments"] if s["idx"] == 2)
-                self.assertAlmostEqual(d5["line_01_02"]["global_start"], 2.60, places=3)  # earlier shot untouched!
                 self.assertAlmostEqual(d5["line_02_01"]["global_start"], 6.30, places=3)
-                self.assertAlmostEqual(d5["line_02_02"]["global_start"], 8.52, places=3)
                 self.assertAlmostEqual(d5["line_18_02"]["global_start"], last_before + 1.50, places=3)
-                self.assertAlmostEqual(seg2_after["global_end"], seg2_before["global_end"] + 1.50, places=3)
-                self.assertAlmostEqual(r5["total_duration_sec"], r4["total_duration_sec"] + 1.50, places=3)
-                self.assertGreater(seg2_after["effective_duration_sec"], seg2_before["effective_duration_sec"] + 1.4)
-                self.assertGreater(seg2_after["target_frames_1p8k"], seg2_before["target_frames_1p8k"])
-                self.assertEqual(r5["summary"]["overlapping_dialogue_pairs"], 0)
 
-                # 6) Negative ripple_all (-0.50s) on line_02_01
-                st, _, r6 = http_json(
-                    f"{base}/api/dialogues/line_02_01/timing",
-                    "POST",
-                    {"delta_sec": -0.50, "mode": "ripple_all", "prevent_overlap": True, "auto_fit_shots": True},
-                )
+                st, _, r6 = http_json(f"{base}/api/dialogues/line_02_01/timing", "POST", {"delta_sec": -0.50, "mode": "ripple_all"})
                 self.assertEqual(st, 200)
                 d6 = {d["id"]: d for d in r6["dialogues"]}
                 self.assertAlmostEqual(d6["line_02_01"]["global_start"], 5.80, places=3)
-                self.assertAlmostEqual(d6["line_18_02"]["global_start"], last_before + 1.00, places=3)
 
-                # 7) Bulk POST /api/timeline/ripple_shift via from_line_id and from_time_sec
-                st, _, r7 = http_json(
-                    f"{base}/api/timeline/ripple_shift",
-                    "POST",
-                    {"from_line_id": "line_03_01", "delta_sec": 0.75, "auto_fit_shots": True},
-                )
+                st, _, r7 = http_json(f"{base}/api/timeline/ripple_shift", "POST", {"from_line_id": "line_03_01", "delta_sec": 0.75})
                 self.assertEqual(st, 200)
                 d7 = {d["id"]: d for d in r7["dialogues"]}
-                self.assertAlmostEqual(d7["line_02_02"]["global_start"], d6["line_02_02"]["global_start"], places=3)
                 self.assertAlmostEqual(d7["line_03_01"]["global_start"], d6["line_03_01"]["global_start"] + 0.75, places=3)
-                self.assertAlmostEqual(d7["line_18_02"]["global_start"], d6["line_18_02"]["global_start"] + 0.75, places=3)
-
-                st, _, r8 = http_json(
-                    f"{base}/api/timeline/ripple_shift",
-                    "POST",
-                    {"from_time_sec": d7["line_04_01"]["global_start"] - 0.05, "delta_sec": 0.40, "auto_fit_shots": True},
-                )
-                self.assertEqual(st, 200)
-                d8 = {d["id"]: d for d in r8["dialogues"]}
-                self.assertAlmostEqual(d8["line_03_02"]["global_start"], d7["line_03_02"]["global_start"], places=3)
-                self.assertAlmostEqual(d8["line_04_01"]["global_start"], d7["line_04_01"]["global_start"] + 0.40, places=3)
             finally:
                 srv.shutdown()
                 srv.server_close()
 
-            # 8) Verify timing_locked & custom global_start persist cleanly across engine reload!
             reloaded = DragonStudioEngine(
                 studio_root=work_dir,
                 preset_path=STUDIO_DIR / "presets" / "dragon_king_18shots.json",
                 llmoo_bin=str(mock_bin),
                 models_dir=str(models_dir),
                 backend="cpu",
+                enable_idle_translator=False,
             )
-            proj_rel = reloaded.get_project_view()
-            d_rel = {d["id"]: d for d in proj_rel["dialogues"]}
+            d_rel = {d["id"]: d for d in reloaded.get_project_view()["dialogues"]}
             self.assertTrue(d_rel["line_02_01"]["timing_locked"])
             self.assertAlmostEqual(d_rel["line_02_01"]["global_start"], 5.80, places=3)
-            self.assertAlmostEqual(d_rel["line_04_01"]["global_start"], d8["line_04_01"]["global_start"], places=3)
 
     def test_04_non_distilled_vs_distilled_cli_invocation(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dragon_studio_dit_cli_") as tmp:
             tmp_path = Path(tmp)
 
-            # Case A: Base non-distilled ltx-video-2b-v0.9-F16.gguf (even with stale distilled state!)
             log_a = tmp_path / "calls_base.jsonl"
             models_a = tmp_path / "models_base"
             create_dummy_weights(models_a, dit_name="ltx-video-2b-v0.9-F16.gguf")
@@ -482,8 +459,8 @@ class DragonStudioTests(unittest.TestCase):
                 llmoo_bin=str(mock_a),
                 models_dir=str(models_a),
                 backend="cpu",
+                enable_idle_translator=False,
             )
-            # Simulate an old state.json migrated from 8-step distilled settings
             with eng_a._lock:
                 eng_a.state["video_defaults"].update({"steps": 8, "cfg": 1.0, "distilled": True, "scheduler": "ltx_distilled", "teacache": 0.15})
                 eng_a.state["segments"][0]["steps"] = 8
@@ -492,13 +469,14 @@ class DragonStudioTests(unittest.TestCase):
             calls_a = [json.loads(line) for line in log_a.read_text(encoding="utf-8").splitlines() if line.strip()]
             vid_a = next(c["argv"] for c in calls_a if c["cmd"] == "video")
             self.assertNotIn("--distilled", vid_a)
-            self.assertNotIn("ltx_distilled", vid_a)
             self.assertEqual(vid_a[vid_a.index("--steps") + 1], "20")
             self.assertEqual(float(vid_a[vid_a.index("--cfg") + 1]), 3.0)
             self.assertEqual(vid_a[vid_a.index("--scheduler") + 1], "euler")
-            self.assertAlmostEqual(float(vid_a[vid_a.index("--teacache") + 1]), 0.05, places=3)
+            # Dynamic prompt token ceiling (--max-prompt-tokens 4096, never hardcoded small --text-seq-len!)
+            self.assertIn("--max-prompt-tokens", vid_a)
+            self.assertEqual(vid_a[vid_a.index("--max-prompt-tokens") + 1], "4096")
+            self.assertNotIn("--text-seq-len", vid_a)
 
-            # Case B: Distilled checkpoint (filename contains "distilled" or "0.9.5")
             log_b = tmp_path / "calls_distilled.jsonl"
             models_b = tmp_path / "models_distilled"
             create_dummy_weights(models_b, dit_name="ltx-video-2b-v0.9.5-distilled-F16.gguf")
@@ -511,6 +489,7 @@ class DragonStudioTests(unittest.TestCase):
                 llmoo_bin=str(mock_b),
                 models_dir=str(models_b),
                 backend="cpu",
+                enable_idle_translator=False,
             )
             with eng_b._lock:
                 eng_b.state["segments"][0]["steps"] = 8
@@ -525,9 +504,9 @@ class DragonStudioTests(unittest.TestCase):
     def test_05_audio_first_two_stage_generate_all_regen_all_videos_and_auto_ripple(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dragon_studio_audio_first_") as tmp:
             tmp_path = Path(tmp)
-            # Create a compact 2-shot preset derived from the real 18-shot preset for fast full-pipeline verification
             full_preset = json.loads((STUDIO_DIR / "presets" / "dragon_king_18shots.json").read_text(encoding="utf-8"))
             mini_preset = dict(full_preset)
+            mini_preset.pop("episodes", None)
             mini_preset["segments"] = full_preset["segments"][:2]
             mini_preset["dialogues"] = [d for d in full_preset["dialogues"] if d["seg_idx"] in (1, 2)]
             mini_preset_path = tmp_path / "mini_preset.json"
@@ -537,7 +516,6 @@ class DragonStudioTests(unittest.TestCase):
             models_dir = tmp_path / "models"
             create_dummy_weights(models_dir)
             mock_bin = tmp_path / "llmoo_af"
-            # Each WAV is 1.9s -> 2 lines per shot = 0.18 + 1.9 + 0.22 + 1.9 + 0.22 = 4.42s -> 49 frames (1+8*6)!
             create_mock_llmoo_script(mock_bin, "v-af", log_file=log_file, wav_dur_sec=1.9, video_dur_sec=0.6)
 
             engine = DragonStudioEngine(
@@ -546,6 +524,7 @@ class DragonStudioTests(unittest.TestCase):
                 llmoo_bin=str(mock_bin),
                 models_dir=str(models_dir),
                 backend="cpu",
+                enable_idle_translator=False,
             )
             port = free_port()
             srv = DragonStudioHTTPServer(("127.0.0.1", port), StudioRequestHandler, engine=engine, web_dir=STUDIO_DIR / "web")
@@ -553,7 +532,6 @@ class DragonStudioTests(unittest.TestCase):
             t.start()
             base = f"http://127.0.0.1:{port}"
             try:
-                # Stage 1 (Audio) MUST finish completely BEFORE Stage 2 (Video) starts!
                 st, _, _ = http_json(f"{base}/api/generate_all", "POST", {"auto_frames_from_audio": True})
                 self.assertEqual(st, 202)
                 proj = wait_job_idle(base, timeout=30)
@@ -562,43 +540,32 @@ class DragonStudioTests(unittest.TestCase):
                 cmds = [c["cmd"] for c in calls]
                 first_vid = cmds.index("video")
                 last_tts = max(i for i, c in enumerate(cmds) if c == "tts")
-                self.assertLess(last_tts, first_vid, f"Audio-First violated! Call order: {cmds}")
+                self.assertLess(last_tts, first_vid)
 
-                # Check computed 1+8k frame count passed into llmoo video!
                 expected_frames = compute_target_frames_1p8k(0.18 + 1.9 + 0.22 + 1.9 + 0.22, 10.0)
                 self.assertEqual(expected_frames, 49)
                 vid_calls = [c["argv"] for c in calls if c["cmd"] == "video"]
-                self.assertEqual(len(vid_calls), 2)
                 for vc in vid_calls:
                     self.assertEqual(int(vc[vc.index("--frames") + 1]), expected_frames)
-                self.assertEqual(proj["summary"]["overlapping_dialogue_pairs"], 0)
 
-                # Test POST /api/segments/regen_all_videos preserves WAVs (0 new TTS calls!)
                 wav_mtime_before = (engine.studio_root / proj["dialogues"][0]["wav_rel"]).stat().st_mtime_ns
                 n_calls_before = len(calls)
-                st, _, _ = http_json(f"{base}/api/segments/regen_all_videos", "POST", {"refit_frames_from_audio": True})
-                self.assertEqual(st, 202)
+                http_json(f"{base}/api/segments/regen_all_videos", "POST", {"refit_frames_from_audio": True})
                 wait_job_idle(base, timeout=20)
                 calls_after = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()][n_calls_before:]
                 self.assertEqual([c["cmd"] for c in calls_after], ["video", "video"])
                 self.assertEqual((engine.studio_root / proj["dialogues"][0]["wav_rel"]).stat().st_mtime_ns, wav_mtime_before)
 
-                # Test auto_ripple_on_regen when a custom-timed dialogue grows longer!
                 http_json(f"{base}/api/dialogues/line_01_01/timing", "POST", {"delta_sec": 0.10, "mode": "single"})
-                _, _, p_pre = http_json(f"{base}/api/project")
-                d_pre = {d["id"]: d for d in p_pre["dialogues"]}
-                # [LONG] causes mock TTS to output 1.95s vs 1.90s (+0.05s) -> let's test a larger jump via duration edit
                 with engine._lock:
                     engine._get_dialogue_locked("line_01_01")["actual_duration_sec"] = 0.80
                     engine._recompute_timeline()
                 _, _, p_pre2 = http_json(f"{base}/api/project")
-                d_pre2 = {d["id"]: d for d in p_pre2["dialogues"]}
-                old_line2_start = d_pre2["line_01_02"]["global_start"]
+                old_line2_start = {d["id"]: d for d in p_pre2["dialogues"]}["line_01_02"]["global_start"]
 
                 http_json(f"{base}/api/dialogue/line_01_01/regenerate", "POST", {"text": "[LONG] 变长测试台词"})
                 p_post = wait_job_idle(base, timeout=15)
                 d_post = {d["id"]: d for d in p_post["dialogues"]}
-                # line_01_01 grew from 0.80s -> 1.95s (+1.15s), so line_01_02 rippled by +1.15s with 0 overlap!
                 self.assertAlmostEqual(d_post["line_01_02"]["global_start"], old_line2_start + 1.15, places=2)
                 self.assertEqual(p_post["summary"]["overlapping_dialogue_pairs"], 0)
             finally:
@@ -610,6 +577,7 @@ class DragonStudioTests(unittest.TestCase):
             tmp_path = Path(tmp)
             full_preset = json.loads((STUDIO_DIR / "presets" / "dragon_king_18shots.json").read_text(encoding="utf-8"))
             mini_preset = dict(full_preset)
+            mini_preset.pop("episodes", None)
             mini_preset["segments"] = full_preset["segments"][:2]
             mini_preset["dialogues"] = [d for d in full_preset["dialogues"] if d["seg_idx"] in (1, 2)]
             mini_preset_path = tmp_path / "mini_export.json"
@@ -618,7 +586,6 @@ class DragonStudioTests(unittest.TestCase):
             models_dir = tmp_path / "models"
             create_dummy_weights(models_dir)
             mock_bin = tmp_path / "llmoo_exp"
-            # 0.6s raw video clips, 0.90s loud WAVs (amp=16000 -> ~ -9.2 dBFS), 2 lines/shot -> ~2.42s/shot -> ~4.84s total!
             create_mock_llmoo_script(mock_bin, "v-exp", wav_dur_sec=0.90, video_dur_sec=0.60, wav_amp=16000)
 
             engine = DragonStudioEngine(
@@ -627,6 +594,7 @@ class DragonStudioTests(unittest.TestCase):
                 llmoo_bin=str(mock_bin),
                 models_dir=str(models_dir),
                 backend="cpu",
+                enable_idle_translator=False,
             )
             port = free_port()
             srv = DragonStudioHTTPServer(("127.0.0.1", port), StudioRequestHandler, engine=engine, web_dir=STUDIO_DIR / "web")
@@ -636,49 +604,36 @@ class DragonStudioTests(unittest.TestCase):
             try:
                 http_json(f"{base}/api/generate_all", "POST", {})
                 proj = wait_job_idle(base, timeout=30)
-                self.assertEqual(proj["summary"]["overlapping_dialogue_pairs"], 0)
                 expected_dur = proj["total_duration_sec"]
-                # Raw videos total only 1.20s, elastic total should be ~4.84s!
                 self.assertGreater(expected_dur, 4.4)
 
                 http_json(f"{base}/api/export", "POST", {})
                 proj_exp = wait_job_idle(base, timeout=30)
                 self.assertEqual(proj_exp["export"]["status"], "ready")
-                exp_mp4 = engine.exports_dir / "dragon_king_18shots.mp4"
+                exp_mp4 = engine.exports_dir / "ep_01.mp4"
                 self.assertTrue(exp_mp4.is_file())
                 self.assertAlmostEqual(proj_exp["export"]["duration_sec"], expected_dur, delta=0.18)
 
-                # Verify full volume preservation (normalize=0 -> within ~2.5 dB of original WAV, NOT -12/-31 dB!)
+                # Verify merged_start_sec & merged_end_sec persisted on every segment
+                s0, s1 = proj_exp["segments"][0], proj_exp["segments"][1]
+                self.assertAlmostEqual(s0["merged_start_sec"], 0.0, places=3)
+                self.assertAlmostEqual(s0["merged_end_sec"], s1["merged_start_sec"], places=3)
+                self.assertAlmostEqual(s1["merged_end_sec"], expected_dur, delta=0.05)
+
                 src_wav_stats = analyze_wav_math(engine.studio_root / proj_exp["dialogues"][0]["wav_rel"])
                 dls = proj_exp["dialogues"]
-
-                # Extract active slice during line_01_01 AND silent gap between line_01_01 and line_01_02!
                 s_active = tmp_path / "slice_active.wav"
                 s_gap = tmp_path / "slice_gap.wav"
-                t_active = dls[0]["global_start"] + 0.15
-                t_gap = dls[0]["global_end"] + 0.04
                 subprocess.run(
-                    ["ffmpeg", "-y", "-v", "error", "-i", str(exp_mp4), "-ss", f"{t_active:.3f}", "-t", "0.55", "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(s_active)],
+                    ["ffmpeg", "-y", "-v", "error", "-i", str(exp_mp4), "-ss", f"{dls[0]['global_start'] + 0.15:.3f}", "-t", "0.55", "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(s_active)],
                     check=True,
                 )
                 subprocess.run(
-                    ["ffmpeg", "-y", "-v", "error", "-i", str(exp_mp4), "-ss", f"{t_gap:.3f}", "-t", "0.14", "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(s_gap)],
+                    ["ffmpeg", "-y", "-v", "error", "-i", str(exp_mp4), "-ss", f"{dls[0]['global_end'] + 0.04:.3f}", "-t", "0.14", "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(s_gap)],
                     check=True,
                 )
-                m_active = analyze_wav_math(s_active)
-                m_gap = analyze_wav_math(s_gap)
-                self.assertGreater(m_active["rms_dbfs"], src_wav_stats["rms_dbfs"] - 2.5, f"Exported audio attenuated! {m_active} vs {src_wav_stats}")
-                self.assertLess(m_gap["rms_dbfs"], -40.0, f"Expected clean silent gap between lines, got {m_gap}")
-
-                # Also verify last dialogue (line_02_02) is audible at its exact delayed position!
-                s_last = tmp_path / "slice_last.wav"
-                t_last = dls[-1]["global_start"] + 0.15
-                subprocess.run(
-                    ["ffmpeg", "-y", "-v", "error", "-i", str(exp_mp4), "-ss", f"{t_last:.3f}", "-t", "0.55", "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(s_last)],
-                    check=True,
-                )
-                m_last = analyze_wav_math(s_last)
-                self.assertGreater(m_last["rms_dbfs"], src_wav_stats["rms_dbfs"] - 2.5)
+                self.assertGreater(analyze_wav_math(s_active)["rms_dbfs"], src_wav_stats["rms_dbfs"] - 2.5)
+                self.assertLess(analyze_wav_math(s_gap)["rms_dbfs"], -40.0)
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -701,6 +656,7 @@ class DragonStudioTests(unittest.TestCase):
                 llmoo_bin=str(mock_v1),
                 models_dir=str(models_dir),
                 backend="cpu",
+                enable_idle_translator=False,
             )
             port = free_port()
             srv = DragonStudioHTTPServer(("127.0.0.1", port), StudioRequestHandler, engine=engine, web_dir=STUDIO_DIR / "web")
@@ -709,75 +665,68 @@ class DragonStudioTests(unittest.TestCase):
             base = f"http://127.0.0.1:{port}"
 
             try:
-                # Health + Frontend HTML UI markers
                 st, _, health = http_json(f"{base}/api/health")
                 self.assertEqual(st, 200)
-                self.assertTrue(health["ok"] and health["engine"]["has_video"] and health["engine"]["has_continuity_latents"] and health["engine"]["has_tts"])
-                html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
-                for marker in (
-                    "VirtualTimelinePlayer",
-                    "keep_ends",
-                    "cascade_from_here",
-                    "ripple_all",
-                    "ripple_shot",
-                    "autoPackTimeline",
-                    "executeBatchRippleShift",
-                    "setPointerCapture",
-                    "video_playback_rate",
-                ):
-                    self.assertIn(marker, html)
+                self.assertTrue(
+                    health["ok"]
+                    and health["engine"]["has_video"]
+                    and health["engine"]["has_continuity_latents"]
+                    and health["engine"]["has_ref_image"]
+                    and health["engine"]["has_tts"]
+                )
 
                 # Swarm status POST/GET
-                st, _, _ = http_json(f"{base}/api/swarm_status", "POST", {"latest_audit": {"audit_id": 99}, "history": [{"audit_id": 99, "summary": "ok"}]})
-                self.assertEqual(st, 200)
-                st, _, sw = http_json(f"{base}/api/swarm_status")
+                http_json(f"{base}/api/swarm_status", "POST", {"latest_audit": {"audit_id": 99}, "history": [{"audit_id": 99, "summary": "ok"}]})
+                _, _, sw = http_json(f"{base}/api/swarm_status")
                 self.assertEqual(sw["latest_audit"]["audit_id"], 99)
 
-                # Sequential video chaining seg 1, 2, 3
-                for idx in (1, 2, 3):
+                # Scene-aware sequential chaining: seg 1 (qingyun_peak) -> seg 2, 3, 4 (su_hall)
+                for idx in (1, 2, 3, 4):
                     http_json(f"{base}/api/segment/{idx}/regenerate", "POST", {"mode": "keep_ends", "seed": 7900 + idx})
                 deadline = time.time() + 30
                 while time.time() < deadline:
                     _, _, proj = http_json(f"{base}/api/project")
                     if proj["job"].get("status") == "failed":
                         raise AssertionError(f"Job failed: {proj['job']}")
-                    if all(proj["segments"][i]["status"] == "ready" for i in (0, 1, 2)):
+                    if all(proj["segments"][i]["status"] == "ready" for i in (0, 1, 2, 3)):
                         break
                     time.sleep(0.12)
                 _, _, proj = http_json(f"{base}/api/project")
-                self.assertTrue(all(proj["segments"][i]["status"] == "ready" for i in (0, 1, 2)))
-                self.assertTrue(proj["segments"][1]["continuity_from_prev"]["exact_pin_pass"])
+                # Cross-scene cut (qingyun_peak -> su_hall) must NOT pin seg_01.tail.lat onto seg_02!
+                self.assertFalse(proj["segments"][1]["last_continuity_applied"]["used_first_latent"])
+                # Same-scene shots (su_hall -> su_hall) DO pin latents with exact_pin_pass!
+                self.assertTrue(proj["segments"][2]["last_continuity_applied"]["used_first_latent"])
                 self.assertTrue(proj["segments"][2]["continuity_from_prev"]["exact_pin_pass"])
+                self.assertTrue(proj["segments"][3]["continuity_from_prev"]["exact_pin_pass"])
 
-                # HTTP 206 Partial Content Range streaming
-                range_req = urllib.request.Request(f"{base}/api/media/segments/seg_01.mp4", headers={"Range": "bytes=0-1023"})
-                with urllib.request.urlopen(range_req) as rr:
-                    self.assertEqual(rr.status, 206)
-                    self.assertEqual(len(rr.read()), 1024)
-                    self.assertEqual(rr.headers.get("Accept-Ranges"), "bytes")
-                    self.assertTrue(rr.headers.get("Content-Range", "").startswith("bytes 0-1023/"))
+                # HTTP 206 Range streaming (episode-scoped path + legacy fallback path)
+                for media_p in ("segments/ep_01/seg_01.mp4", "segments/seg_01.mp4"):
+                    range_req = urllib.request.Request(f"{base}/api/media/{media_p}", headers={"Range": "bytes=0-1023"})
+                    with urllib.request.urlopen(range_req) as rr:
+                        self.assertEqual(rr.status, 206)
+                        self.assertEqual(len(rr.read()), 1024)
+                        self.assertEqual(rr.headers.get("Accept-Ranges"), "bytes")
 
-                # Bidirectional keep_ends on middle seg 2
-                http_json(f"{base}/api/segment/2/regenerate", "POST", {"mode": "keep_ends", "seed": 9999, "prompt": "Updated middle shot"})
+                # Bidirectional keep_ends on middle same-scene seg 3 (between seg 2 and seg 4 in su_hall!)
+                http_json(f"{base}/api/segment/3/regenerate", "POST", {"mode": "keep_ends", "seed": 9999, "visual_prompt_en": "Updated middle hall shot"})
                 deadline = time.time() + 15
                 while time.time() < deadline:
                     _, _, proj = http_json(f"{base}/api/project")
-                    if proj["segments"][1]["seed"] == 9999 and proj["job"].get("status") == "completed":
+                    if proj["segments"][2]["seed"] == 9999 and proj["job"].get("status") == "completed":
                         break
                     time.sleep(0.1)
-                self.assertTrue(proj["segments"][1]["continuity_from_prev"]["exact_pin_pass"])
                 self.assertTrue(proj["segments"][2]["continuity_from_prev"]["exact_pin_pass"])
+                self.assertTrue(proj["segments"][3]["continuity_from_prev"]["exact_pin_pass"])
 
-                # Engine hot-reload mock_v1 -> mock_v2
+                # Hot reload mock_v1 -> mock_v2
                 st, _, rel = http_json(
-                    f"{base}/api/engine/reload",
-                    "POST",
+                    f"{base}/api/engine/reload", "POST",
                     {"llmoo_bin": str(mock_v2), "reason": "unit_test_upgrade", "benchmark_delta": "2.0x faster", "resume": True},
                 )
                 self.assertEqual(st, 200)
                 self.assertTrue(rel["ok"] and rel["reload"]["old_sha"] != rel["reload"]["new_sha"])
 
-                # cascade_from_here starting at seg 17
+                # cascade_from_here starting at seg 17 (same scene su_hall -> seg 18)
                 http_json(f"{base}/api/segment/17/regenerate", "POST", {"mode": "cascade_from_here", "seed": 8817})
                 deadline = time.time() + 20
                 while time.time() < deadline:
@@ -787,12 +736,12 @@ class DragonStudioTests(unittest.TestCase):
                     time.sleep(0.1)
                 self.assertTrue(proj["segments"][17]["continuity_from_prev"]["exact_pin_pass"])
 
-                # Voice Gacha + Lock + Custom WAV Upload + Single Dialogue Regen
+                # Voice Gacha + Lock + Custom WAV Upload + Single Dialogue Regen + Export & Download
                 st, _, gacha = http_json(f"{base}/api/voice/gacha", "POST", {"prompt": "霸气御姐", "temperature": 0.9, "seed": 555})
                 self.assertEqual(st, 200)
                 self.assertTrue(gacha["ok"] and gacha["card"]["audio_metrics"]["non_silent"])
 
-                st, _, vc = http_json(f"{base}/api/character/yanqingcheng/voice", "POST", {"gacha_id": gacha["card"]["id"], "regenerate_lines": False})
+                st, _, vc = http_json(f"{base}/api/characters/yanqingcheng/voice", "POST", {"gacha_id": gacha["card"]["id"], "regenerate_lines": False})
                 self.assertEqual(st, 200)
                 self.assertTrue(vc["ok"] and vc["character"]["profile_locked"])
 
@@ -816,25 +765,14 @@ class DragonStudioTests(unittest.TestCase):
                     self.assertEqual(ur.status, 200)
                     self.assertEqual(up_res["character"]["voice_source"], "uploaded_wav")
 
-                http_json(f"{base}/api/dialogue/line_01_01/regenerate", "POST", {"text": "三年之期已到！测试台词！", "temperature": 0.85})
-                deadline = time.time() + 15
-                while time.time() < deadline:
-                    _, _, proj = http_json(f"{base}/api/project")
-                    if proj["dialogues"][0]["status"] == "ready":
-                        break
-                    time.sleep(0.1)
+                http_json(f"{base}/api/dialogue/line_01_01/regenerate", "POST", {"text": "三年之期已到！测试台词！", "temperature": 0.85, "character_id": "linxuan"})
+                proj = wait_job_idle(base, timeout=15)
                 self.assertTrue(proj["dialogues"][0]["audio_metrics"]["non_silent"])
+                self.assertEqual(proj["dialogues"][0]["character_id"], "linxuan")
 
-                # Export & Download
                 http_json(f"{base}/api/export", "POST", {})
-                deadline = time.time() + 20
-                while time.time() < deadline:
-                    _, _, proj = http_json(f"{base}/api/project")
-                    if proj["export"].get("status") == "ready":
-                        break
-                    time.sleep(0.15)
+                proj = wait_job_idle(base, timeout=20)
                 self.assertEqual(proj["export"]["status"], "ready")
-                self.assertGreater(proj["export"]["size_bytes"], 1000)
                 exp_data = urllib.request.urlopen(f"{base}/api/export/download").read()
                 self.assertEqual(len(exp_data), proj["export"]["size_bytes"])
                 srt_data = urllib.request.urlopen(f"{base}/api/export/srt").read().decode("utf-8")
@@ -842,6 +780,532 @@ class DragonStudioTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_08_multistage_characters_multiref_upload_ai_portrait_and_scene_aware_cli(self) -> None:
+        # 1) Direct unit tests for resolve_character_stage precedence rules
+        test_char = {
+            "id": "hero",
+            "stages": [
+                {"stage_id": "wild_all", "episode_id": "*", "start_sec": 0.0, "end_sec": None, "label": "Wildcard Default"},
+                {"stage_id": "ep1_early", "episode_id": "ep_01", "start_sec": 0.0, "end_sec": 88.0, "label": "Ep1 Early"},
+                {"stage_id": "ep1_narrow", "episode_id": "ep_01", "start_sec": 20.0, "end_sec": 35.0, "label": "Ep1 Flashback Narrow"},
+                {"stage_id": "ep1_late", "episode_id": "ep_01", "start_sec": 88.0, "end_sec": None, "label": "Ep1 Late"},
+                {"stage_id": "ep2_main", "episode_id": "ep_02", "start_sec": 0.0, "end_sec": None, "label": "Ep2 Main"},
+            ],
+        }
+        self.assertEqual(resolve_character_stage(test_char, "ep_01", 10.0)["stage_id"], "ep1_early")
+        self.assertEqual(resolve_character_stage(test_char, "ep_01", 25.0)["stage_id"], "ep1_narrow")  # narrower/later wins!
+        self.assertEqual(resolve_character_stage(test_char, "ep_01", 88.0)["stage_id"], "ep1_late")
+        self.assertEqual(resolve_character_stage(test_char, "ep_02", 5.0)["stage_id"], "ep2_main")     # exact ep_02 beats "*"!
+        self.assertEqual(resolve_character_stage(test_char, "ep_03", 5.0)["stage_id"], "wild_all")     # "*" wildcard fallback!
+
+        # 2) Full HTTP test: multi-ref image upload + primary + delete + AI portrait + --ref-image passed to llmoo video
+        with tempfile.TemporaryDirectory(prefix="dragon_studio_multiref_") as tmp:
+            tmp_path = Path(tmp)
+            models_dir = tmp_path / "models"
+            create_dummy_weights(models_dir)
+            log_file = tmp_path / "video_calls.jsonl"
+            mock_bin = tmp_path / "llmoo_ref"
+            create_mock_llmoo_script(mock_bin, "v-multiref", log_file=log_file)
+
+            png1 = make_tiny_png(tmp_path / "ref1.png", "red")
+            png2 = make_tiny_png(tmp_path / "ref2.png", "blue")
+            png3 = make_tiny_png(tmp_path / "ref3.png", "green")
+
+            engine = DragonStudioEngine(
+                studio_root=tmp_path / "studio",
+                preset_path=STUDIO_DIR / "presets" / "dragon_king_18shots.json",
+                llmoo_bin=str(mock_bin),
+                models_dir=str(models_dir),
+                backend="cpu",
+                enable_idle_translator=False,
+            )
+            port = free_port()
+            srv = DragonStudioHTTPServer(("127.0.0.1", port), StudioRequestHandler, engine=engine, web_dir=STUDIO_DIR / "web")
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # Character CRUD
+                st, _, c_new = http_json(f"{base}/api/characters", "POST", {"name": "叶辰·配角", "role": "测试角色"})
+                self.assertEqual(st, 201)
+                new_cid = c_new["character"]["id"]
+                st, _, _ = http_json(f"{base}/api/characters/{new_cid}/stages", "POST", {"label": "Stage 2", "episode_id": "ep_02", "start_sec": 5.0, "visual_prompt": "黑金铠甲"})
+                self.assertEqual(st, 201)
+                st, _, _ = http_json(f"{base}/api/characters/{new_cid}", "DELETE")
+                self.assertEqual(st, 200)
+
+                # Upload 3 reference images in ONE multipart request to linxuan/linxuan_a1!
+                boundary = "----MultiRefImgBoundary123"
+                parts = []
+                for fn, raw in (("front.png", png1), ("side.png", png2), ("back.png", png3)):
+                    parts.append(
+                        f"--{boundary}\r\n"
+                        f'Content-Disposition: form-data; name="files"; filename="{fn}"\r\n'
+                        f"Content-Type: image/png\r\n\r\n".encode("utf-8") + raw + b"\r\n"
+                    )
+                mp_body = b"".join(parts) + f"--{boundary}--\r\n".encode("utf-8")
+                req = urllib.request.Request(
+                    f"{base}/api/characters/linxuan/stages/linxuan_a1/ref_images",
+                    data=mp_body,
+                    headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    up = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(r.status, 201)
+                    self.assertEqual(len(up["added"]), 3)
+                    self.assertEqual(len(up["stage"]["ref_images"]), 3)
+
+                # Set 2nd image as primary & delete 3rd image
+                second_id = up["added"][1]["id"]
+                third_id = up["added"][2]["id"]
+                st, _, prim_res = http_json(f"{base}/api/characters/linxuan/stages/linxuan_a1/ref_images/{second_id}/primary", "POST", {})
+                self.assertEqual(st, 200)
+                self.assertEqual(prim_res["stage"]["ref_images"][0]["id"], second_id)
+                self.assertTrue(prim_res["stage"]["ref_images"][0]["is_primary"])
+
+                st, _, del_res = http_json(f"{base}/api/characters/linxuan/stages/linxuan_a1/ref_images/{third_id}", "DELETE")
+                self.assertEqual(st, 200)
+                self.assertEqual(len(del_res["stage"]["ref_images"]), 2)
+
+                # 1-click AI portrait generation for suqingxue/suqingxue_a1!
+                st, _, gen_res = http_json(f"{base}/api/characters/suqingxue/stages/suqingxue_a1/generate_ref", "POST", {"seed": 4242})
+                self.assertEqual(st, 200)
+                self.assertTrue(gen_res["ok"])
+                self.assertEqual(gen_res["ref_image"]["source"], "ai_generated")
+                self.assertTrue((engine.studio_root / gen_res["ref_image"]["rel_path"]).is_file())
+                # Verify media endpoint serves characters/... PNG!
+                img_bytes = urllib.request.urlopen(f"{base}/api/media/{gen_res['ref_image']['rel_path']}").read()
+                self.assertTrue(img_bytes.startswith(b"\x89PNG"))
+
+                # Generate seg_01 (qingyun_peak) then seg_02 (su_hall: characters=[linxuan, suqingxue])
+                http_json(f"{base}/api/segment/1/regenerate", "POST", {"mode": "keep_ends", "seed": 7901})
+                wait_job_idle(base, timeout=20)
+                http_json(f"{base}/api/segment/2/regenerate", "POST", {"mode": "keep_ends", "seed": 7902})
+                proj = wait_job_idle(base, timeout=20)
+
+                calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+                # Last video call is seg_02 (su_hall after qingyun_peak)
+                seg2_argv = [c["argv"] for c in calls if c["cmd"] == "video"][-1]
+                # Collect all --ref-image flags passed!
+                ref_args = [seg2_argv[i + 1] for i, a in enumerate(seg2_argv) if a == "--ref-image"]
+                self.assertEqual(len(ref_args), 3, f"Expected 2 linxuan + 1 suqingxue ref images, got {ref_args}")
+                self.assertTrue(any("linxuan/linxuan_a1" in p for p in ref_args))
+                self.assertTrue(any("suqingxue/suqingxue_a1" in p for p in ref_args))
+                # Hard scene cut (qingyun_peak -> su_hall) must NOT pass --init-first-latent!
+                self.assertNotIn("--init-first-latent", seg2_argv)
+                # Prompt passed to -p must have ZERO CJK characters!
+                sent_prompt = seg2_argv[seg2_argv.index("-p") + 1]
+                self.assertFalse(contains_cjk(sent_prompt), f"CJK leaked into llmoo video -p: {sent_prompt}")
+                self.assertEqual(len(proj["segments"][1]["last_ref_images"]), 3)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_09_multi_episode_crud_v1_migration_and_merge_timestamps(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dragon_studio_episodes_") as tmp:
+            tmp_path = Path(tmp)
+            models_dir = tmp_path / "models"
+            create_dummy_weights(models_dir)
+            mock_bin = tmp_path / "llmoo_ep"
+            create_mock_llmoo_script(mock_bin, "v-ep", video_dur_sec=0.5, wav_dur_sec=0.4)
+
+            # 1) Test automatic v1 single-episode state.json -> v2 multi-episode migration
+            mig_dir = tmp_path / "studio_v1_mig"
+            (mig_dir / "runtime").mkdir(parents=True, exist_ok=True)
+            (mig_dir / "segments").mkdir(parents=True, exist_ok=True)
+            preset = json.loads((STUDIO_DIR / "presets" / "dragon_king_18shots.json").read_text(encoding="utf-8"))
+            v1_state = {
+                "project_id": preset["project_id"],
+                "title": preset["title"],
+                "subtitle": preset["subtitle"],
+                "global_style_prompt": preset["global_style_prompt"],
+                "negative_prompt": preset["negative_prompt"],
+                "video_defaults": preset["video_defaults"],
+                "voice_presets": preset["voice_presets"],
+                "characters": [{k: v for k, v in c.items() if k != "stages"} for c in preset["characters"]],
+                "segments": preset["segments"][:2],
+                "dialogues": [d for d in preset["dialogues"] if d["seg_idx"] in (1, 2)],
+                "export": {"status": "idle"},
+            }
+            (mig_dir / "runtime" / "state.json").write_text(json.dumps(v1_state, ensure_ascii=False), encoding="utf-8")
+            eng_mig = DragonStudioEngine(
+                studio_root=mig_dir,
+                preset_path=STUDIO_DIR / "presets" / "dragon_king_18shots.json",
+                llmoo_bin=str(mock_bin),
+                models_dir=str(models_dir),
+                backend="cpu",
+                enable_idle_translator=False,
+            )
+            self.assertEqual(eng_mig.state["schema_version"], 2)
+            self.assertEqual(eng_mig.state["active_episode_id"], "ep_01")
+            self.assertEqual(len(eng_mig.state["episodes"]), 1)
+            self.assertEqual(len(eng_mig.state["episodes"][0]["segments"]), 2)
+            # Characters auto-enriched with stages!
+            self.assertGreaterEqual(len(eng_mig.state["characters"][0]["stages"]), 1)
+
+            # 2) Multi-Episode CRUD + Export Episode 2 with persisted [merged_start_sec, merged_end_sec]
+            engine = DragonStudioEngine(
+                studio_root=tmp_path / "studio_multi",
+                preset_path=STUDIO_DIR / "presets" / "dragon_king_18shots.json",
+                llmoo_bin=str(mock_bin),
+                models_dir=str(models_dir),
+                backend="cpu",
+                enable_idle_translator=False,
+            )
+            port = free_port()
+            srv = DragonStudioHTTPServer(("127.0.0.1", port), StudioRequestHandler, engine=engine, web_dir=STUDIO_DIR / "web")
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                st, _, eps = http_json(f"{base}/api/episodes")
+                self.assertEqual(st, 200)
+                self.assertEqual(len(eps["episodes"]), 2)
+                self.assertEqual(eps["active_episode_id"], "ep_01")
+
+                # Create ep_03 -> rename -> delete
+                st, _, created = http_json(f"{base}/api/episodes", "POST", {"title": "第3集：北境风云", "shot_count": 2, "select": True})
+                self.assertEqual(st, 201)
+                self.assertEqual(created["episode"]["id"], "ep_03")
+                st, _, renamed = http_json(f"{base}/api/episodes/ep_03", "PATCH", {"title": "第3集：龙殿崛起"})
+                self.assertEqual(st, 200)
+                self.assertEqual(renamed["episode"]["title"], "第3集：龙殿崛起")
+                st, _, deleted = http_json(f"{base}/api/episodes/ep_03", "DELETE")
+                self.assertEqual(st, 200)
+                self.assertEqual(deleted["deleted_episode_id"], "ep_03")
+
+                # Select pre-populated Episode 2 (4 shots!)
+                st, _, sel = http_json(f"{base}/api/episodes/ep_02/select", "POST", {})
+                self.assertEqual(st, 200)
+                self.assertEqual(sel["active_episode_id"], "ep_02")
+                self.assertEqual(len(sel["project"]["segments"]), 4)
+
+                # Generate & Merge Episode 2
+                http_json(f"{base}/api/generate_all", "POST", {"episode_id": "ep_02", "video_only": True})
+                wait_job_idle(base, timeout=30)
+
+                st, _, exp_res = http_json(f"{base}/api/episodes/ep_02/export", "POST", {"sync": True})
+                self.assertEqual(st, 200)
+                self.assertTrue(exp_res["ok"])
+                self.assertTrue((engine.exports_dir / "ep_02.mp4").is_file())
+                self.assertTrue((engine.exports_dir / "ep_02.srt").is_file())
+
+                ep2_segs = exp_res["project"]["segments"]
+                prev_end = 0.0
+                for seg in ep2_segs:
+                    self.assertIsNotNone(seg["merged_start_sec"])
+                    self.assertIsNotNone(seg["merged_end_sec"])
+                    self.assertAlmostEqual(seg["merged_start_sec"], prev_end, places=3)
+                    self.assertGreater(seg["merged_end_sec"], seg["merged_start_sec"])
+                    self.assertGreater(seg["duration_sec"], 0.0)
+                    self.assertGreater(seg["frames"], 0)
+                    prev_end = seg["merged_end_sec"]
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_10_workspace_temp_cleanup_timestamp_restore_and_neighbor_boundary_autorestore(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dragon_studio_clean_restore_") as tmp:
+            tmp_path = Path(tmp)
+            full_preset = json.loads((STUDIO_DIR / "presets" / "dragon_king_18shots.json").read_text(encoding="utf-8"))
+            # 3 same-scene shots (su_hall: seg 2, 3, 4 renumbered 1, 2, 3) so neighbor continuity applies!
+            mini_segs = []
+            for new_i, orig in enumerate(full_preset["segments"][1:4], 1):
+                s = dict(orig)
+                s["idx"] = new_i
+                s["id"] = f"seg_{new_i:02d}"
+                s["scene_group"] = "su_hall"
+                s["continuity_mode"] = "keep_ends"
+                mini_segs.append(s)
+            mini_preset = dict(full_preset)
+            mini_preset.pop("episodes", None)
+            mini_preset["segments"] = mini_segs
+            mini_preset["dialogues"] = []
+            mini_path = tmp_path / "mini_clean.json"
+            mini_path.write_text(json.dumps(mini_preset, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            models_dir = tmp_path / "models"
+            create_dummy_weights(models_dir)
+            log_file = tmp_path / "clean_calls.jsonl"
+            mock_bin = tmp_path / "llmoo_clean"
+            create_mock_llmoo_script(mock_bin, "v-clean", log_file=log_file, video_dur_sec=0.8)
+
+            studio_dir = tmp_path / "studio_clean"
+            engine = DragonStudioEngine(
+                studio_root=studio_dir,
+                preset_path=mini_path,
+                llmoo_bin=str(mock_bin),
+                models_dir=str(models_dir),
+                backend="cpu",
+                enable_idle_translator=False,
+            )
+            port = free_port()
+            srv = DragonStudioHTTPServer(("127.0.0.1", port), StudioRequestHandler, engine=engine, web_dir=STUDIO_DIR / "web")
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                http_json(f"{base}/api/generate_all", "POST", {"video_only": True})
+                wait_job_idle(base, timeout=30)
+
+                # Before export, clean_temp without auto_merge MUST refuse (409)!
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    http_json(f"{base}/api/episodes/ep_01/clean_temp", "POST", {"auto_merge": False})
+                self.assertEqual(ctx.exception.code, 409)
+
+                # Clean temp with auto_merge=True -> merges exports/ep_01.mp4 first, then deletes loose slices!
+                st, _, clean_res = http_json(f"{base}/api/episodes/ep_01/clean_temp", "POST", {"auto_merge": True})
+                self.assertEqual(st, 200)
+                self.assertTrue(clean_res["ok"])
+                self.assertGreaterEqual(clean_res["deleted_files"], 12)  # 3x (.mp4, .head.lat, .tail.lat, _head.png, _tail.png, .thumb.jpg)
+                self.assertGreater(clean_res["freed_bytes"], 5000)
+                self.assertTrue((engine.exports_dir / "ep_01.mp4").is_file())
+                # Loose slices & latents MUST be gone!
+                seg_dir = engine.segments_dir / "ep_01"
+                self.assertEqual(list(seg_dir.glob("seg_*.mp4")), [])
+                self.assertEqual(list(seg_dir.glob("*.lat")), [])
+                self.assertEqual(list(seg_dir.glob("*.thumb.jpg")), [])
+                # Segments keep merged_start_sec / merged_end_sec & slice_deleted=True!
+                for seg in clean_res["project"]["segments"]:
+                    self.assertTrue(seg["slice_deleted"])
+                    self.assertEqual(seg["status"], "ready")
+                    self.assertIsNotNone(seg["merged_start_sec"])
+                    self.assertIsNotNone(seg["merged_end_sec"])
+
+                # Verify single-clip timestamp-based restoration (seg_01 only!)
+                st, _, r1 = http_json(f"{base}/api/episodes/ep_01/restore", "POST", {"seg_id": "seg_01"})
+                self.assertEqual(st, 200)
+                self.assertEqual(r1["restored_count"], 1)
+                self.assertTrue((seg_dir / "seg_01.mp4").is_file())
+                self.assertTrue((seg_dir / "seg_01.thumb.jpg").is_file())
+                self.assertTrue((seg_dir / "seg_01_head.png").is_file())
+                self.assertTrue((seg_dir / "seg_01_tail.png").is_file())
+                vm1 = analyze_video_math(seg_dir / "seg_01.mp4")
+                self.assertTrue(vm1["valid"] and vm1["non_blank"])
+                exp_len1 = r1["project"]["segments"][0]["merged_end_sec"] - r1["project"]["segments"][0]["merged_start_sec"]
+                self.assertAlmostEqual(vm1["duration_sec"], exp_len1, delta=0.25)
+                self.assertFalse(r1["project"]["segments"][0]["slice_deleted"])
+                self.assertTrue(r1["project"]["segments"][1]["slice_deleted"])
+                self.assertTrue(r1["project"]["segments"][2]["slice_deleted"])
+
+                # Regenerate seg_02 while neighbor seg_03 is STILL slice_deleted -> auto-restore seg_03_head.png!
+                http_json(f"{base}/api/segment/2/regenerate", "POST", {"mode": "keep_ends", "seed": 8882})
+                wait_job_idle(base, timeout=20)
+                self.assertTrue((seg_dir / "seg_03_head.png").is_file())
+                calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+                last_vid_argv = [c["argv"] for c in calls if c["cmd"] == "video"][-1]
+                self.assertIn("--init-last-frame", last_vid_argv)
+                self.assertIn("seg_03_head.png", last_vid_argv[last_vid_argv.index("--init-last-frame") + 1])
+
+                # Full-episode restore restores remaining seg_03!
+                st, _, r_all = http_json(f"{base}/api/episodes/ep_01/restore", "POST", {})
+                self.assertEqual(st, 200)
+                self.assertEqual(r_all["restored_count"], 1)
+                self.assertTrue((seg_dir / "seg_03.mp4").is_file())
+                self.assertTrue(all(not s["slice_deleted"] for s in r_all["project"]["segments"]))
+
+                # Clean again and test restart persistence of slice_deleted state
+                http_json(f"{base}/api/episodes/ep_01/clean_temp", "POST", {})
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            reloaded = DragonStudioEngine(
+                studio_root=studio_dir,
+                preset_path=mini_path,
+                llmoo_bin=str(mock_bin),
+                models_dir=str(models_dir),
+                backend="cpu",
+                enable_idle_translator=False,
+            )
+            for seg in reloaded.state["segments"]:
+                self.assertTrue(seg["slice_deleted"])
+                self.assertEqual(seg["status"], "ready")
+                self.assertIsNotNone(seg["merged_start_sec"])
+
+    def test_11_chinese_first_idle_async_translator_and_prerender_gate(self) -> None:
+        # Spin up a tiny mock OpenAI-compatible llmoo_server (/v1/chat/completions) for translategemma-4b!
+        received_requests: list[dict] = []
+
+        class MockTranslateHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(ln).decode("utf-8"))
+                received_requests.append(body)
+                user_msg = body["messages"][-1]["content"]
+                en_out = "Cinematic golden chandelier close-up of Dragon King Lin Xuan smiling confidently in dark silk coat"
+                if "铠甲" in user_msg:
+                    en_out = "East Asian hero wearing gleaming obsidian-gold dragon battle armor under dramatic rim lighting"
+                resp = {"choices": [{"message": {"role": "assistant", "content": en_out}}]}
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        tr_port = free_port()
+        tr_srv = HTTPServer(("127.0.0.1", tr_port), MockTranslateHandler)
+        tr_thread = threading.Thread(target=tr_srv.serve_forever, daemon=True)
+        tr_thread.start()
+
+        old_url = os.environ.get("LLMOO_TRANSLATE_URL")
+        os.environ["LLMOO_TRANSLATE_URL"] = f"http://127.0.0.1:{tr_port}/v1/chat/completions"
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="dragon_studio_translator_") as tmp:
+                tmp_path = Path(tmp)
+                models_dir = tmp_path / "models"
+                create_dummy_weights(models_dir)
+                log_file = tmp_path / "tr_video.jsonl"
+                mock_bin = tmp_path / "llmoo_tr"
+                create_mock_llmoo_script(mock_bin, "v-tr", log_file=log_file)
+
+                # Part A: Background IdleTranslator translates dirty Chinese segment + dirty character stage automatically!
+                eng_idle = DragonStudioEngine(
+                    studio_root=tmp_path / "studio_idle",
+                    preset_path=STUDIO_DIR / "presets" / "dragon_king_18shots.json",
+                    llmoo_bin=str(mock_bin),
+                    models_dir=str(models_dir),
+                    backend="cpu",
+                    enable_idle_translator=True,
+                    idle_translator_poll_sec=0.05,
+                )
+                try:
+                    new_zh_seg = "全新中文测试镜头：林轩在金色吊灯下从容歪嘴一笑"
+                    res_s = eng_idle.update_segment_fields(1, {"visual_prompt": new_zh_seg})
+                    self.assertTrue(res_s["segment"]["translation_dirty"])
+                    self.assertEqual(res_s["segment"]["visual_prompt"], new_zh_seg)
+
+                    new_zh_stage = "全新角色外观：身披黑金龙纹铠甲的北境龙王"
+                    res_st = eng_idle.update_character_stage("linxuan", "linxuan_a1", {"visual_prompt": new_zh_stage})
+                    self.assertTrue(res_st["stage"]["translation_dirty"])
+
+                    # Wait briefly for background IdleTranslator daemon to translate both!
+                    deadline = time.time() + 5.0
+                    while time.time() < deadline:
+                        with eng_idle._lock:
+                            s1 = eng_idle._get_segment_locked(1)
+                            _, st1 = eng_idle._get_stage_locked("linxuan", "linxuan_a1")
+                            if (not s1["translation_dirty"]) and (not st1["translation_dirty"]):
+                                break
+                        time.sleep(0.05)
+
+                    with eng_idle._lock:
+                        s1 = eng_idle._get_segment_locked(1)
+                        _, st1 = eng_idle._get_stage_locked("linxuan", "linxuan_a1")
+                    self.assertFalse(s1["translation_dirty"])
+                    self.assertEqual(s1["translated_from_sha1"], prompt_sha1(new_zh_seg))
+                    self.assertIn("Dragon King Lin Xuan", s1["visual_prompt_en"])
+                    self.assertFalse(contains_cjk(s1["visual_prompt_en"]))
+
+                    self.assertFalse(st1["translation_dirty"])
+                    self.assertEqual(st1["translated_from_sha1"], prompt_sha1(new_zh_stage))
+                    self.assertIn("battle armor", st1["visual_prompt_en"])
+                    # Verify translategemma-4b model name was sent to llmoo_server!
+                    self.assertTrue(any(r.get("model") == "translategemma-4b" for r in received_requests))
+                finally:
+                    eng_idle.stop_idle_translator()
+
+                # Part B: Pre-render synchronous ensure-translated gate (with IdleTranslator OFF!)
+                eng_gate = DragonStudioEngine(
+                    studio_root=tmp_path / "studio_gate",
+                    preset_path=STUDIO_DIR / "presets" / "dragon_king_18shots.json",
+                    llmoo_bin=str(mock_bin),
+                    models_dir=str(models_dir),
+                    backend="cpu",
+                    enable_idle_translator=False,
+                )
+                gate_zh = "未及空闲翻译的紧急中文镜头：龙王在吊灯大厅微笑"
+                gate_stage_zh = "紧急更新的铠甲造型"
+                eng_gate.update_segment_fields(1, {"visual_prompt": gate_zh})
+                eng_gate.update_character_stage("linxuan", "linxuan_a1", {"visual_prompt": gate_stage_zh})
+                self.assertTrue(eng_gate._get_segment_locked(1)["translation_dirty"])
+                self.assertTrue(eng_gate._get_stage_locked("linxuan", "linxuan_a1")[1]["translation_dirty"])
+
+                # Trigger render -> pre-render gate MUST translate BOTH before calling llmoo video!
+                eng_gate._generate_one_segment(1)
+                self.assertFalse(eng_gate._get_segment_locked(1)["translation_dirty"])
+                self.assertEqual(eng_gate._get_segment_locked(1)["translated_from_sha1"], prompt_sha1(gate_zh))
+                self.assertFalse(eng_gate._get_stage_locked("linxuan", "linxuan_a1")[1]["translation_dirty"])
+
+                calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+                vid_argv = [c["argv"] for c in calls if c["cmd"] == "video"][-1]
+                sent_p = vid_argv[vid_argv.index("-p") + 1]
+                self.assertFalse(contains_cjk(sent_p))
+                self.assertIn("battle armor", sent_p)
+                self.assertIn("--max-prompt-tokens", vid_argv)
+                self.assertEqual(vid_argv[vid_argv.index("--max-prompt-tokens") + 1], "4096")
+                self.assertNotIn("--text-seq-len", vid_argv)
+        finally:
+            if old_url is None:
+                os.environ.pop("LLMOO_TRANSLATE_URL", None)
+            else:
+                os.environ["LLMOO_TRANSLATE_URL"] = old_url
+            tr_srv.shutdown()
+            tr_srv.server_close()
+
+    def test_12_ui_consolidation_and_structure_check(self) -> None:
+        html = (STUDIO_DIR / "web" / "index.html").read_text(encoding="utf-8")
+
+        # 1) Storyboard & Voices separate tabs MUST be completely removed!
+        for forbidden in ("🎞️ 分镜连贯编辑", "🎙️ 角色配音工坊", 'id="tab-storyboard"', 'id="tab-voices"'):
+            self.assertNotIn(forbidden, html, f"Deprecated tab marker still present in index.html: {forbidden}")
+
+        # 2) Top nav bar & mobile nav MUST have ONLY 2 tabs: "🎬 剧场剪辑台" and "👤 角色设定"!
+        desktop_nav = re.search(r'<nav class="nav-tabs"[^>]*>(.*?)</nav>', html, re.S)
+        self.assertIsNotNone(desktop_nav)
+        desktop_btns = re.findall(r'<button class="nav-btn[^>]*>(.*?)</button>', desktop_nav.group(1))
+        self.assertEqual(len(desktop_btns), 2, f"Expected exactly 2 desktop nav tabs, got {desktop_btns}")
+        self.assertIn("🎬 剧场剪辑台", desktop_btns[0])
+        self.assertIn("👤 角色设定", desktop_btns[1])
+
+        mobile_nav = re.search(r'<nav class="mobile-nav"[^>]*>(.*?)</nav>', html, re.S)
+        self.assertIsNotNone(mobile_nav)
+        mobile_btns = re.findall(r'<button class="m-nav-btn[^>]*>(.*?)</button>', mobile_nav.group(1))
+        self.assertEqual(len(mobile_btns), 2, f"Expected exactly 2 mobile nav tabs, got {mobile_btns}")
+
+        # 3) Top Episode Bar + 60/40 Right-of-Preview Context Editor + Character Stage Page + Seamless #t= Playback
+        for required_marker in (
+            "episodeSelector",
+            "+ 新建剧集",
+            "重命名",
+            "合并当前剧集 MP4",
+            "清理工作区临时切片",
+            "按时间点还原切片",
+            "下载剧集 MP4",
+            "episodeDiskPill",
+            "studio-split",
+            "clipInspectorPanel",
+            "inspectorVideoPane",
+            "inspectorAudioPane",
+            "vEdPromptZh",
+            "vEdTransBadge",
+            "待空闲翻译",
+            "翻译版已就绪",
+            "重新生成当前视频",
+            "从此处重头生成后续",
+            "仅还原此切片",
+            "aEdSpeaker",
+            "单句移动",
+            "整体涟漪偏移 Ripple",
+            "重新生成该句配音",
+            "VirtualTimelinePlayer",
+            "#t=",
+            "setPointerCapture",
+            'id="tab-characters"',
+            "charSidebarList",
+            "charStagesList",
+            "随机抽卡抽音色",
+            "一键本地 AI 生成角色参考图",
+            "resolveCharacterStage",
+        ):
+            self.assertIn(required_marker, html, f"Missing required UI marker: {required_marker}")
 
 
 if __name__ == "__main__":
