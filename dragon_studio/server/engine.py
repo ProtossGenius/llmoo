@@ -515,6 +515,7 @@ class DragonStudioEngine:
         self.voices_dir = self.studio_root / "voices"
         self.characters_dir = self.studio_root / "characters"
         self.exports_dir = self.studio_root / "exports"
+        self.comparisons_dir = self.studio_root / "comparisons"
         self.engine_dir = self.studio_root / "engine"
         for d in (
             self.runtime_dir,
@@ -523,6 +524,7 @@ class DragonStudioEngine:
             self.voices_dir,
             self.characters_dir,
             self.exports_dir,
+            self.comparisons_dir,
             self.engine_dir / "bin",
             self.engine_dir / "history",
         ):
@@ -956,14 +958,21 @@ class DragonStudioEngine:
         loose_bytes = 0
         if seg_dir.is_dir():
             for p in seg_dir.iterdir():
-                if p.is_file():
-                    loose_files += 1
-                    loose_bytes += p.stat().st_size
+                try:
+                    if p.is_file():
+                        st = p.stat()
+                        loose_files += 1
+                        loose_bytes += st.st_size
+                except OSError:
+                    continue
         audio_bytes = 0
         if aud_dir.is_dir():
             for p in aud_dir.iterdir():
-                if p.is_file():
-                    audio_bytes += p.stat().st_size
+                try:
+                    if p.is_file():
+                        audio_bytes += p.stat().st_size
+                except OSError:
+                    continue
         exp_mp4 = self._ep_export_mp4(ep_id)
         export_bytes = exp_mp4.stat().st_size if exp_mp4.is_file() else 0
         cleaned_slices = sum(1 for s in ep["segments"] if s.get("slice_deleted"))
@@ -1504,6 +1513,92 @@ class DragonStudioEngine:
                 ],
                 "active_episode_id": self.state["active_episode_id"],
             }
+
+    def list_resources(self, folder: str = "", kind: str = "", query: str = "") -> Dict[str, Any]:
+        """List all media & workspace resource files for the left-sidebar Resource Browser."""
+        root_order = ("comparisons", "exports", "segments", "audio", "characters", "voices")
+        ext_kind = {
+            ".mp4": "video", ".webm": "video", ".mov": "video", ".mkv": "video", ".avi": "video", ".gif": "video",
+            ".wav": "audio", ".mp3": "audio", ".m4a": "audio", ".ogg": "audio", ".flac": "audio",
+            ".png": "image", ".jpg": "image", ".jpeg": "image", ".webp": "image",
+            ".srt": "subtitle", ".vtt": "subtitle",
+        }
+        want_folder = (folder or "").strip().lower()
+        want_kind = (kind or "").strip().lower()
+        want_q = (query or "").strip().lower()
+
+        folders_summary: List[Dict[str, Any]] = []
+        counts_by_kind: Dict[str, int] = {"video": 0, "audio": 0, "image": 0, "subtitle": 0, "other": 0, "total": 0}
+        items: List[Dict[str, Any]] = []
+
+        for root_name in root_order:
+            rdir = self.studio_root / root_name
+            f_count = 0
+            f_bytes = 0
+            f_videos = 0
+            if rdir.is_dir():
+                for p in rdir.rglob("*"):
+                    if not p.is_file():
+                        continue
+                    if p.name.startswith(".") or p.name.startswith("._"):
+                        continue
+                    try:
+                        st = p.stat()
+                    except OSError:
+                        continue
+                    rel = p.relative_to(self.studio_root).as_posix()
+                    ext = p.suffix.lower()
+                    k = ext_kind.get(ext, "other")
+                    f_count += 1
+                    f_bytes += st.st_size
+                    if k == "video":
+                        f_videos += 1
+                    counts_by_kind[k] = counts_by_kind.get(k, 0) + 1
+                    counts_by_kind["total"] += 1
+
+                    if want_folder and want_folder != "all" and root_name != want_folder:
+                        continue
+                    if want_kind and want_kind != "all" and k != want_kind:
+                        continue
+                    if want_q and want_q not in rel.lower() and want_q not in p.name.lower():
+                        continue
+
+                    subdir = p.parent.relative_to(rdir).as_posix()
+                    if subdir == ".":
+                        subdir = ""
+                    items.append(
+                        {
+                            "rel_path": rel,
+                            "name": p.name,
+                            "folder": root_name,
+                            "subdir": subdir,
+                            "kind": k,
+                            "ext": ext,
+                            "size_bytes": st.st_size,
+                            "mtime": round(st.st_mtime, 3),
+                            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
+                            "url": f"/api/media/{rel}",
+                            "download_url": f"/api/media/{rel}?download=1",
+                        }
+                    )
+            folders_summary.append(
+                {
+                    "id": root_name,
+                    "count": f_count,
+                    "video_count": f_videos,
+                    "size_bytes": f_bytes,
+                }
+            )
+
+        folder_prio = {name: i for i, name in enumerate(root_order)}
+        items.sort(key=lambda it: (0 if it["folder"] in ("comparisons", "exports") and it["kind"] == "video" else 1, -it["mtime"], folder_prio.get(it["folder"], 99), it["rel_path"]))
+        return {
+            "ok": True,
+            "folders": folders_summary,
+            "counts_by_kind": counts_by_kind,
+            "total": len(items),
+            "items": items,
+        }
 
     def get_swarm_status(self) -> Dict[str, Any]:
         if self.swarm_status_file.is_file():

@@ -1304,8 +1304,85 @@ class DragonStudioTests(unittest.TestCase):
             "随机抽卡抽音色",
             "一键本地 AI 生成角色参考图",
             "resolveCharacterStage",
+            "studioLeftSidebar",
+            "sbTabBtnEpisodes",
+            "sbTabBtnFiles",
+            "sidebarEpisodeList",
+            "sidebarFileList",
+            "resourceViewerVideo",
+            "/api/resources",
         ):
             self.assertIn(required_marker, html, f"Missing required UI marker: {required_marker}")
+
+    def test_13_left_sidebar_resource_browser_and_comparisons_range(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dragon_studio_res_") as tmp:
+            tmp_path = Path(tmp)
+            models_dir = tmp_path / "models"
+            create_dummy_weights(models_dir)
+            mock_bin = tmp_path / "llmoo_mock"
+            create_mock_llmoo_script(mock_bin, "v-res")
+
+            studio_dir = tmp_path / "studio"
+            engine = DragonStudioEngine(
+                studio_root=studio_dir,
+                preset_path=STUDIO_DIR / "presets" / "dragon_king_18shots.json",
+                llmoo_bin=str(mock_bin),
+                models_dir=str(models_dir),
+                backend="cpu",
+                enable_idle_translator=False,
+            )
+
+            # Seed a real comparison MP4 in comparisons/ and an image in characters/
+            cmp_mp4 = engine.comparisons_dir / "llmoo_vs_comfyui_demo.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc2=size=128x80:rate=10:duration=0.4",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(cmp_mp4),
+                ],
+                check=True,
+            )
+            make_tiny_png(engine.characters_dir / "sample_ref.png", color="blue")
+
+            port = free_port()
+            srv = DragonStudioHTTPServer(("127.0.0.1", port), StudioRequestHandler, engine=engine, web_dir=STUDIO_DIR / "web")
+            th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                st, _, data = http_json(f"{base}/api/resources")
+                self.assertEqual(st, 200)
+                self.assertTrue(data["ok"])
+                rels = [it["rel_path"] for it in data["items"]]
+                self.assertIn("comparisons/llmoo_vs_comfyui_demo.mp4", rels)
+                self.assertIn("characters/sample_ref.png", rels)
+
+                st_cmp, _, data_cmp = http_json(f"{base}/api/resources?folder=comparisons&kind=video")
+                self.assertEqual(st_cmp, 200)
+                self.assertEqual(len(data_cmp["items"]), 1)
+                self.assertEqual(data_cmp["items"][0]["name"], "llmoo_vs_comfyui_demo.mp4")
+
+                # Verify HTTP 206 Partial Content Range streaming for comparisons/*.mp4
+                req = urllib.request.Request(
+                    f"{base}/api/media/comparisons/llmoo_vs_comfyui_demo.mp4",
+                    headers={"Range": "bytes=0-127"},
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    self.assertEqual(resp.status, 206)
+                    self.assertEqual(len(resp.read()), 128)
+                    self.assertIn("bytes 0-127/", resp.headers.get("Content-Range", ""))
+
+                # Verify ?download=1 sets attachment header
+                req_dl = urllib.request.Request(
+                    f"{base}/api/media/comparisons/llmoo_vs_comfyui_demo.mp4?download=1",
+                    method="HEAD",
+                )
+                with urllib.request.urlopen(req_dl, timeout=10) as resp_dl:
+                    self.assertEqual(resp_dl.status, 200)
+                    self.assertIn("attachment", resp_dl.headers.get("Content-Disposition", ""))
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

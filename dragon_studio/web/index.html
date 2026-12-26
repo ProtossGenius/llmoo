@@ -79,8 +79,99 @@
     border-color: rgba(245,158,11,0.58); color: #fff;
   }
 
+  /* App Shell: Persistent Left Sidebar (Episodes + File/Resource Browser) + Main Workspace */
+  .app-shell {
+    display: grid;
+    grid-template-columns: 288px minmax(0, 1fr);
+    min-height: calc(100vh - 96px);
+    align-items: start;
+  }
+  .left-sidebar {
+    position: sticky; top: 96px; height: calc(100vh - 96px);
+    background: var(--bg2); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; overflow: hidden; z-index: 40;
+  }
+  .sidebar-subtabs {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+    padding: 8px 8px 6px; border-bottom: 1px solid var(--border); background: #0a0f1f;
+  }
+  .sidebar-tab-btn {
+    border: 1px solid transparent; background: transparent; color: var(--muted);
+    padding: 7px 6px; border-radius: 8px; cursor: pointer; font-weight: 700; font-size: 12.5px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px; transition: all 0.14s;
+  }
+  .sidebar-tab-btn:hover { background: var(--card); color: var(--text); }
+  .sidebar-tab-btn.active {
+    background: linear-gradient(135deg, rgba(245,158,11,0.22), rgba(79,140,255,0.22));
+    border-color: rgba(245,158,11,0.55); color: #fff;
+  }
+  .sidebar-pane { display: none; flex: 1; overflow-y: auto; padding: 9px; }
+  .sidebar-pane.active { display: flex; flex-direction: column; gap: 8px; }
+
+  .sb-ep-card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 9px 10px; cursor: pointer; transition: all 0.14s;
+  }
+  .sb-ep-card:hover { border-color: var(--border-hi); background: var(--card2); }
+  .sb-ep-card.active {
+    border-color: var(--accent); background: rgba(245,158,11,0.12);
+    box-shadow: 0 0 0 1px rgba(245,158,11,0.28);
+  }
+  .sb-ep-title { font-weight: 700; font-size: 12.5px; color: var(--text); margin-bottom: 4px; word-break: break-word; }
+  .sb-ep-meta { display: flex; flex-wrap: wrap; gap: 4px; font-size: 10.5px; color: var(--muted); }
+
+  .sb-filter-row { display: flex; flex-wrap: wrap; gap: 4px; }
+  .sb-chip {
+    border: 1px solid var(--border); background: #0a1020; color: var(--muted);
+    padding: 3px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    cursor: pointer; white-space: nowrap; transition: all 0.12s;
+  }
+  .sb-chip:hover { border-color: var(--border-hi); color: var(--text); }
+  .sb-chip.active { background: rgba(79,140,255,0.22); border-color: var(--accent2); color: #fff; }
+  .sb-file-list { display: flex; flex-direction: column; gap: 5px; }
+  .sb-file-item {
+    background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 8px; cursor: pointer; transition: all 0.13s;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .sb-file-item:hover { border-color: var(--accent2); background: var(--card2); }
+  .sb-file-item.active { border-color: var(--accent); background: rgba(245,158,11,0.14); }
+  .sb-file-name {
+    font-size: 12px; font-weight: 700; color: var(--text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .sb-file-sub {
+    display: flex; align-items: center; justify-content: space-between; gap: 5px;
+    font-size: 10.5px; color: var(--muted);
+  }
+  .sb-folder-tag {
+    display: inline-block; padding: 1px 5px; border-radius: 4px; font-size: 10px; font-weight: 700;
+    background: rgba(79,140,255,0.16); color: #93c5fd;
+  }
+  .sb-folder-tag.cmp { background: rgba(245,158,11,0.22); color: #fcd34d; }
+  .sb-folder-tag.exp { background: rgba(34,197,94,0.18); color: #86efac; }
+
+  /* Embedded Resource Viewer Card (plays ANY video/audio/image selected from Left Sidebar -> Files) */
+  .resource-viewer-card {
+    display: none; background: var(--card); border: 1px solid var(--accent2);
+    border-radius: var(--radius); padding: 13px; margin-bottom: 12px;
+    box-shadow: 0 10px 28px rgba(0,0,0,0.45);
+  }
+  .resource-viewer-card.show { display: block; }
+  .resource-media-box {
+    width: 100%; background: #02040a; border-radius: 10px; border: 1px solid var(--border-hi);
+    overflow: hidden; display: flex; align-items: center; justify-content: center;
+    min-height: 220px; max-height: 62vh;
+  }
+  .resource-media-box video { width: 100%; max-height: 60vh; background: #000; display: block; }
+  .resource-media-box img { max-width: 100%; max-height: 60vh; object-fit: contain; display: block; }
+  .resource-media-box audio { width: 92%; margin: 28px auto; }
+
+  .sidebar-toggle-btn { display: none; }
+  .sidebar-backdrop { display: none; }
+
   /* Container */
-  .container { max-width: 1480px; margin: 0 auto; padding: 12px 16px 28px; }
+  .container { max-width: 1480px; width: 100%; margin: 0 auto; padding: 12px 16px 28px; }
   .tab-panel { display: none; }
   .tab-panel.active { display: block; }
 
@@ -416,6 +507,19 @@
   /* Mobile Bottom Nav (2 tabs ONLY) */
   .mobile-nav { display: none; }
 
+  @media (max-width: 1120px) {
+    .app-shell { grid-template-columns: 1fr; }
+    .sidebar-toggle-btn { display: inline-flex; }
+    .left-sidebar {
+      position: fixed; left: 0; top: 54px; bottom: 0; width: 292px; max-width: 86vw; height: auto;
+      transform: translateX(-105%); transition: transform 0.2s ease; z-index: 85;
+      box-shadow: 12px 0 36px rgba(0,0,0,0.7);
+    }
+    .left-sidebar.open { transform: translateX(0); }
+    .sidebar-backdrop.open {
+      display: block; position: fixed; inset: 0; background: rgba(2,4,10,0.62); z-index: 80;
+    }
+  }
   @media (max-width: 960px) {
     .studio-split { grid-template-columns: 1fr; }
     .context-editor { max-height: none; }
@@ -449,6 +553,7 @@
 
 <header class="topbar">
   <div class="brand">
+    <button class="btn btn-sm sidebar-toggle-btn" id="btnToggleSidebar" onclick="toggleLeftSidebar()">☰ 剧集/文件</button>
     <div class="brand-logo">🐉</div>
     <div>
       <h1>《三年之期·歪嘴龙王》Dragon Studio</h1>
@@ -468,7 +573,81 @@
   <button class="nav-btn" data-tab="characters">👤 角色设定</button>
 </nav>
 
+<div class="sidebar-backdrop" id="sidebarBackdrop" onclick="toggleLeftSidebar(false)"></div>
+
+<div class="app-shell">
+  <!-- PERSISTENT LEFT SIDEBAR: 2 SUB-TABS (📺 剧集 & 📁 文件/资源浏览) -->
+  <aside class="left-sidebar" id="studioLeftSidebar">
+    <div class="sidebar-subtabs">
+      <button class="sidebar-tab-btn active" id="sbTabBtnEpisodes" onclick="switchSidebarTab('episodes')">📺 剧集</button>
+      <button class="sidebar-tab-btn" id="sbTabBtnFiles" onclick="switchSidebarTab('files')">📁 文件</button>
+    </div>
+
+    <!-- SUB-TAB 1: 📺 剧集 -->
+    <div class="sidebar-pane active" id="sbPaneEpisodes">
+      <div class="btn-row" style="justify-content:space-between">
+        <span style="font-size:12px;font-weight:700;color:#dbeafe">剧集列表</span>
+        <button class="btn btn-primary btn-sm" onclick="promptCreateEpisode()">+ 新建剧集</button>
+      </div>
+      <div id="sidebarEpisodeList" style="display:flex;flex-direction:column;gap:7px"></div>
+    </div>
+
+    <!-- SUB-TAB 2: 📁 文件 (全工作区资源浏览 + 任意视频直播) -->
+    <div class="sidebar-pane" id="sbPaneFiles">
+      <div class="btn-row" style="gap:5px">
+        <input type="text" id="sbFileSearch" placeholder="搜索视频/音频/图片..." style="flex:1;padding:5px 8px;font-size:12px" oninput="renderResourceList()">
+        <button class="btn btn-sm" onclick="refreshResources(true)" title="刷新文件列表">🔄</button>
+      </div>
+      <div class="sb-filter-row" id="sbFolderFilters">
+        <button class="sb-chip active" data-folder="all" onclick="setResourceFolderFilter('all')">全部</button>
+        <button class="sb-chip" data-folder="comparisons" onclick="setResourceFolderFilter('comparisons')">🆚 对比</button>
+        <button class="sb-chip" data-folder="exports" onclick="setResourceFolderFilter('exports')">🎬 成片</button>
+        <button class="sb-chip" data-folder="segments" onclick="setResourceFolderFilter('segments')">🎞️ 切片</button>
+        <button class="sb-chip" data-folder="audio" onclick="setResourceFolderFilter('audio')">🎙️ 配音</button>
+        <button class="sb-chip" data-folder="characters" onclick="setResourceFolderFilter('characters')">🖼️ 角色</button>
+      </div>
+      <div class="sb-filter-row" id="sbKindFilters">
+        <button class="sb-chip active" data-kind="all" onclick="setResourceKindFilter('all')">全类型</button>
+        <button class="sb-chip" data-kind="video" onclick="setResourceKindFilter('video')">🎬 视频</button>
+        <button class="sb-chip" data-kind="audio" onclick="setResourceKindFilter('audio')">🎙️ 音频</button>
+        <button class="sb-chip" data-kind="image" onclick="setResourceKindFilter('image')">🖼️ 图片</button>
+      </div>
+      <div style="font-size:11px;color:var(--muted);display:flex;justify-content:space-between;align-items:center">
+        <span id="sbFileCountHint">加载资源中...</span>
+        <span>点击即可播放</span>
+      </div>
+      <div class="sb-file-list" id="sidebarFileList"></div>
+    </div>
+  </aside>
+
 <main class="container">
+  <!-- RESOURCE BROWSER INLINE MEDIA VIEWER (opens when clicking any file in Left Sidebar -> 📁 文件) -->
+  <section class="resource-viewer-card" id="resourceViewerCard">
+    <div class="card-title" style="margin-bottom:8px">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0">
+        <span style="font-weight:800;color:#93c5fd">📂 资源浏览播放器</span>
+        <span class="pill info" id="rvFolderBadge">--</span>
+        <span id="rvFileTitle" style="font-size:13px;font-weight:700;word-break:break-all">--</span>
+      </div>
+      <div class="btn-row">
+        <select id="rvSpeedSelect" style="width:auto;padding:4px 7px;font-size:12px" onchange="setResourceVideoRate(this.value)">
+          <option value="0.5">0.5x</option>
+          <option value="1" selected>1.0x</option>
+          <option value="1.5">1.5x</option>
+          <option value="2">2.0x</option>
+        </select>
+        <a class="btn btn-ok btn-sm" id="rvDownloadBtn" href="#" download>⬇️ 下载</a>
+        <button class="btn btn-sm" onclick="closeResourceViewer()">✕ 关闭并返回时间轴</button>
+      </div>
+    </div>
+    <div class="resource-media-box" id="resourceMediaBox">
+      <video id="resourceViewerVideo" controls playsinline preload="metadata" style="display:none"></video>
+      <audio id="resourceViewerAudio" controls preload="metadata" style="display:none"></audio>
+      <img id="resourceViewerImg" alt="" style="display:none">
+      <div id="resourceViewerOther" style="display:none;padding:24px;color:var(--muted);text-align:center"></div>
+    </div>
+    <div id="rvMetaLine" style="margin-top:7px;font-size:11.5px;color:var(--muted)"></div>
+  </section>
   <div class="job-banner" id="jobBanner">
     <div class="job-head">
       <div id="jobText" style="font-weight:700;font-size:13px">任务运行中...</div>
@@ -906,6 +1085,7 @@
     </div>
   </section>
 </main>
+</div>
 
 <!-- Mobile Bottom Navigation (STRICT 2 TABS) -->
 <nav class="mobile-nav" id="mobileNav">
@@ -1534,6 +1714,182 @@ function renderEpisodeBar() {
     pill.className = "pill info";
     pill.textContent = `💾 切片 ${fmtBytes(disk.loose_bytes)} · 音频 ${fmtBytes(disk.audio_bytes)} · 未合并`;
   }
+  renderSidebarEpisodes();
+}
+
+// =========================================================================
+// Left Sidebar: Sub-Tab 1 (📺 剧集) & Sub-Tab 2 (📁 文件 / 资源浏览)
+// =========================================================================
+let sidebarTab = "episodes";
+let resourceItems = [];
+let resourceFolderFilter = "all";
+let resourceKindFilter = "all";
+let activeResourceRel = "";
+
+function toggleLeftSidebar(forceOpen) {
+  const sb = document.getElementById("studioLeftSidebar");
+  const bd = document.getElementById("sidebarBackdrop");
+  const next = typeof forceOpen === "boolean" ? forceOpen : !sb.classList.contains("open");
+  sb.classList.toggle("open", next);
+  bd.classList.toggle("open", next);
+}
+
+function switchSidebarTab(tab) {
+  sidebarTab = tab === "files" ? "files" : "episodes";
+  document.getElementById("sbTabBtnEpisodes").classList.toggle("active", sidebarTab === "episodes");
+  document.getElementById("sbTabBtnFiles").classList.toggle("active", sidebarTab === "files");
+  document.getElementById("sbPaneEpisodes").classList.toggle("active", sidebarTab === "episodes");
+  document.getElementById("sbPaneFiles").classList.toggle("active", sidebarTab === "files");
+  if (sidebarTab === "files") refreshResources(false);
+}
+
+function renderSidebarEpisodes() {
+  const listEl = document.getElementById("sidebarEpisodeList");
+  if (!listEl || !project || !project.episodes) return;
+  listEl.innerHTML = project.episodes.map(ep => {
+    const active = ep.id === project.active_episode_id;
+    const sum = ep.summary || {};
+    const segsReady = sum.segments_ready ?? (ep.segments || []).filter(s => s.status === "ready").length;
+    const segsTotal = sum.segments_total ?? (ep.segments || []).length;
+    const dlsReady = sum.dialogues_ready ?? (ep.dialogues || []).filter(d => d.status === "ready").length;
+    const dlsTotal = sum.dialogues_total ?? (ep.dialogues || []).length;
+    const hasExp = ep.export && ep.export.status === "ready";
+    return `<div class="sb-ep-card ${active ? "active" : ""}" onclick="switchEpisode('${esc(ep.id)}');toggleLeftSidebar(false);">
+      <div class="sb-ep-title">${active ? "▶ " : ""}${esc(ep.title)}</div>
+      <div class="sb-ep-meta">
+        <span>🎞️ ${segsReady}/${segsTotal} 镜</span>
+        <span>🎙️ ${dlsReady}/${dlsTotal} 音</span>
+        <span>⏱️ ${fmtTime(ep.total_duration_sec || 0)}</span>
+        ${hasExp ? '<span style="color:#4ade80;font-weight:700">✅ MP4</span>' : ""}
+        ${ep.workspace_cleaned ? '<span style="color:#fbbf24">🧹 已清理</span>' : ""}
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function setResourceFolderFilter(folder) {
+  resourceFolderFilter = folder;
+  document.querySelectorAll("#sbFolderFilters .sb-chip").forEach(b => {
+    b.classList.toggle("active", b.dataset.folder === folder);
+  });
+  renderResourceList();
+}
+
+function setResourceKindFilter(kind) {
+  resourceKindFilter = kind;
+  document.querySelectorAll("#sbKindFilters .sb-chip").forEach(b => {
+    b.classList.toggle("active", b.dataset.kind === kind);
+  });
+  renderResourceList();
+}
+
+async function refreshResources(notify = false) {
+  try {
+    const r = await fetch(`/api/resources?t=${Date.now()}`);
+    if (!r.ok) return;
+    const data = await r.json();
+    resourceItems = data.items || [];
+    renderResourceList();
+    if (notify) showToast(`🔄 资源列表已刷新 (${resourceItems.length} 个文件)`);
+  } catch (e) { console.error(e); }
+}
+
+function renderResourceList() {
+  const listEl = document.getElementById("sidebarFileList");
+  const hintEl = document.getElementById("sbFileCountHint");
+  if (!listEl) return;
+  const q = (document.getElementById("sbFileSearch")?.value || "").trim().toLowerCase();
+  const filtered = resourceItems.filter(it => {
+    if (resourceFolderFilter !== "all" && it.folder !== resourceFolderFilter) return false;
+    if (resourceKindFilter !== "all" && it.kind !== resourceKindFilter) return false;
+    if (q && !it.rel_path.toLowerCase().includes(q) && !it.name.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  if (hintEl) hintEl.textContent = `共 ${filtered.length} / ${resourceItems.length} 项`;
+  if (!filtered.length) {
+    listEl.innerHTML = `<div style="padding:14px 8px;text-align:center;color:var(--muted);font-size:12px">当前筛选下暂无文件</div>`;
+    return;
+  }
+  const iconFor = k => k === "video" ? "🎬" : k === "audio" ? "🎙️" : k === "image" ? "🖼️" : k === "subtitle" ? "💬" : "📄";
+  const tagCls = f => f === "comparisons" ? "cmp" : f === "exports" ? "exp" : "";
+  listEl.innerHTML = filtered.map(it => {
+    const isAct = it.rel_path === activeResourceRel;
+    return `<div class="sb-file-item ${isAct ? "active" : ""}" onclick="openResourceItem('${esc(it.rel_path)}')">
+      <div class="sb-file-name" title="${esc(it.rel_path)}">${iconFor(it.kind)} ${esc(it.name)}</div>
+      <div class="sb-file-sub">
+        <span><span class="sb-folder-tag ${tagCls(it.folder)}">${esc(it.folder)}${it.subdir ? "/" + esc(it.subdir) : ""}</span></span>
+        <span>${fmtBytes(it.size_bytes)}</span>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function setResourceVideoRate(val) {
+  const v = document.getElementById("resourceViewerVideo");
+  if (v) v.playbackRate = parseFloat(val) || 1.0;
+}
+
+function openResourceItem(relPath) {
+  const item = resourceItems.find(x => x.rel_path === relPath);
+  if (!item) return;
+  activeResourceRel = item.rel_path;
+  renderResourceList();
+  toggleLeftSidebar(false);
+
+  // Pause NLE virtual timeline player so audio never overlaps
+  if (typeof player !== "undefined" && player.playing) player.pause();
+  singleAudio.pause();
+
+  const card = document.getElementById("resourceViewerCard");
+  const vid = document.getElementById("resourceViewerVideo");
+  const aud = document.getElementById("resourceViewerAudio");
+  const img = document.getElementById("resourceViewerImg");
+  const oth = document.getElementById("resourceViewerOther");
+  const spd = document.getElementById("rvSpeedSelect");
+
+  vid.pause(); vid.style.display = "none"; vid.removeAttribute("src");
+  aud.pause(); aud.style.display = "none"; aud.removeAttribute("src");
+  img.style.display = "none"; img.removeAttribute("src");
+  oth.style.display = "none";
+  spd.style.display = item.kind === "video" ? "inline-block" : "none";
+
+  const srcUrl = `${item.url}?v=${encodeURIComponent(item.mtime)}`;
+  document.getElementById("rvFolderBadge").textContent = item.folder + (item.subdir ? `/${item.subdir}` : "");
+  document.getElementById("rvFileTitle").textContent = item.name;
+  document.getElementById("rvDownloadBtn").href = item.download_url;
+  document.getElementById("rvDownloadBtn").setAttribute("download", item.name);
+  document.getElementById("rvMetaLine").textContent = `路径: ${item.rel_path} · 类型: ${item.kind} · 大小: ${fmtBytes(item.size_bytes)} · 更新: ${item.updated_at}`;
+
+  if (item.kind === "video") {
+    vid.src = srcUrl;
+    vid.style.display = "block";
+    vid.playbackRate = parseFloat(spd.value) || 1.0;
+    vid.play().catch(() => {});
+  } else if (item.kind === "audio") {
+    aud.src = srcUrl;
+    aud.style.display = "block";
+    aud.play().catch(() => {});
+  } else if (item.kind === "image") {
+    img.src = srcUrl;
+    img.style.display = "block";
+  } else {
+    oth.style.display = "block";
+    oth.innerHTML = `<div>此文件类型为 <code>${esc(item.ext || item.kind)}</code>，请点击右上角「⬇️ 下载」查看。</div>`;
+  }
+
+  card.classList.add("show");
+  card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+function closeResourceViewer() {
+  const card = document.getElementById("resourceViewerCard");
+  const vid = document.getElementById("resourceViewerVideo");
+  const aud = document.getElementById("resourceViewerAudio");
+  vid.pause(); vid.removeAttribute("src"); vid.load();
+  aud.pause(); aud.removeAttribute("src"); aud.load();
+  card.classList.remove("show");
+  activeResourceRel = "";
+  renderResourceList();
 }
 
 async function switchEpisode(epId) {
@@ -2820,6 +3176,7 @@ async function pollLive() {
 (async function init() {
   await refreshProject();
   await pollLive();
+  refreshResources(false);
   if (project && project.segments && project.segments.length) player.seek(0, false);
   setInterval(pollLive, 3000);
   setInterval(refreshProject, 12000);

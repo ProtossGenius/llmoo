@@ -34,7 +34,7 @@ if str(STUDIO_PARENT) not in sys.path:
 from server.engine import DragonStudioEngine, now_iso, translate_zh_to_en_prompt  # noqa: E402
 
 
-ALLOWED_MEDIA_ROOTS = {"segments", "audio", "voices", "characters", "exports"}
+ALLOWED_MEDIA_ROOTS = {"segments", "audio", "voices", "characters", "exports", "comparisons"}
 
 mimetypes.add_type("video/mp4", ".mp4")
 mimetypes.add_type("audio/wav", ".wav")
@@ -357,13 +357,27 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(self.engine.get_characters_view())
                 return
 
+            if path in ("/api/resources", "/api/files"):
+                qs = parse_qs(parsed.query)
+                folder = (qs.get("folder") or [""])[0]
+                kind = (qs.get("kind") or [""])[0]
+                q = (qs.get("q") or [""])[0]
+                self._send_json(self.engine.list_resources(folder=folder, kind=kind, query=q))
+                return
+
             if path.startswith("/api/media/"):
                 rel = path[len("/api/media/") :]
                 resolved = self._resolve_safe_media_path(rel)
                 if resolved is None:
                     self._send_json({"ok": False, "error": "invalid_media_path"}, status=403)
                     return
-                self._serve_file_with_range(resolved, cache_control="no-cache")
+                qs = parse_qs(parsed.query)
+                dl_flag = (qs.get("download") or ["0"])[0].lower() in ("1", "true", "yes")
+                self._serve_file_with_range(
+                    resolved,
+                    download_name=resolved.name if dl_flag else None,
+                    cache_control="no-cache",
+                )
                 return
 
             m_ep_dl = re.fullmatch(r"/api/episodes/([a-zA-Z0-9_-]+)/export/download", path)
