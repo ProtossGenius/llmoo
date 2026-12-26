@@ -1266,6 +1266,7 @@ class DragonStudioEngine:
         has_init_first_frame = "--init-first-frame" in video_help
         has_init_last_frame = "--init-last-frame" in video_help
         has_ref_image = "--ref-image" in video_help
+        has_ref_strength = "--ref-strength" in video_help
         has_max_prompt_tokens = "--max-prompt-tokens" in video_help
 
         has_tts = (
@@ -1310,6 +1311,7 @@ class DragonStudioEngine:
             "has_init_first_frame": has_init_first_frame,
             "has_init_last_frame": has_init_last_frame,
             "has_ref_image": has_ref_image,
+            "has_ref_strength": has_ref_strength,
             "has_max_prompt_tokens": has_max_prompt_tokens,
             "has_tts": has_tts,
             "tts_flags": tts_flags,
@@ -1325,7 +1327,7 @@ class DragonStudioEngine:
                     vdef["steps"] = 20
                     vdef["cfg"] = 3.0
                     vdef["scheduler"] = "euler"
-                    vdef["teacache"] = 0.05
+                    vdef["teacache"] = 0.0
                     vdef["distilled"] = False
                     for ep in self.state.get("episodes", []):
                         for seg in ep.get("segments", []):
@@ -2105,7 +2107,8 @@ class DragonStudioEngine:
         with self._lock:
             ch, st = self._get_stage_locked(cid, sid)
             portrait_prompt = strip_cjk(
-                f"Cinematic character reference portrait, crisp upper-body studio portrait facing camera, {base_en}, "
+                f"Cinematic film still character portrait inside a warm golden chandelier-lit Chinese mansion hall, "
+                f"sharp medium close-up facing camera, {base_en}, "
                 f"{self.state.get('global_style_prompt', '')}"
             )
             neg_prompt = self.state.get("negative_prompt", "")
@@ -2865,15 +2868,21 @@ class DragonStudioEngine:
         if caps.get("has_max_prompt_tokens"):
             cmd += ["--max-prompt-tokens", "4096"]
 
-        # Pass character/stage multi-reference image guides (up to 4)
+        # Pass character/stage multi-reference image guides (up to 4) with gentle soft ref-strength
         used_ref_paths: List[str] = []
         if ref_paths and caps.get("has_ref_image"):
-            for rp in ref_paths[:4]:
+            has_boundary_pin = bool((init_first_lat and init_first_lat.is_file()) or (init_first_frame and init_first_frame.is_file()))
+            max_refs = 2 if has_boundary_pin else 4
+            for rp in ref_paths[:max_refs]:
                 cmd += ["--ref-image", str(rp)]
                 try:
                     used_ref_paths.append(str(rp.relative_to(self.studio_root)))
                 except ValueError:
                     used_ref_paths.append(str(rp))
+            if caps.get("has_ref_strength") and used_ref_paths:
+                default_rs = 0.22 if has_boundary_pin else 0.30
+                ref_strength = float(seg_snap.get("ref_strength") if seg_snap.get("ref_strength") is not None else default_rs)
+                cmd += ["--ref-strength", f"{max(0.05, min(1.0, ref_strength)):.2f}"]
 
         used_first_lat = False
         used_last_lat = False

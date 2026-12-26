@@ -259,7 +259,7 @@ class DragonStudioTests(unittest.TestCase):
         vdef = preset["video_defaults"]
         self.assertEqual(vdef["steps"], 20)
         self.assertAlmostEqual(vdef["cfg"], 3.0, places=3)
-        self.assertAlmostEqual(vdef["teacache"], 0.05, places=3)
+        self.assertAlmostEqual(vdef["teacache"], 0.0, places=3)
         self.assertFalse(vdef["distilled"])
         self.assertEqual(vdef["scheduler"], "euler")
 

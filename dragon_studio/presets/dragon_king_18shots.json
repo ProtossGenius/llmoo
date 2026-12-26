@@ -13,7 +13,7 @@
     "distilled": false,
     "scheduler": "euler",
     "cfg": 3.0,
-    "teacache": 0.05,
+    "teacache": 0.0,
     "boundary_strength": 0.92
   },
   "voice_presets": [

@@ -4127,8 +4127,10 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
             const size_t fidx = static_cast<size_t>(t_lat + g);
             frame_denoise_mask[fidx] = guide_mask;
             frame_clean_ptr[fidx]    = guide_latents[static_cast<size_t>(g)].data();
-            std::memcpy(latents.data() + fidx * slice_elems,
-                        guide_latents[static_cast<size_t>(g)].data(), slice_elems * sizeof(float));
+            if (guide_mask <= 1e-6f) {
+                std::memcpy(latents.data() + fidx * slice_elems,
+                            guide_latents[static_cast<size_t>(g)].data(), slice_elems * sizeof(float));
+            }
         }
     } else if (n_ref > 0) {
         for (int g = 0; g < n_ref; ++g) {
@@ -4178,6 +4180,26 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
         scheduler.configure_ltx_stretched(steps, l_vid, req.flow_shift, 0.1f, eff_sched);
     } else {
         scheduler.configure(steps, eff_shift, eff_sched);
+    }
+
+    // For partial-strength reference guides (0 < ref_strength < 1 -> guide_mask > 0),
+    // initialize at the true Rectified-Flow marginal matching timestep_i = guide_mask * sigma_0
+    // (ComfyUI LTXVAddGuide parity): x_0 = (1 - guide_mask * sigma_0) * z_guide + (guide_mask * sigma_0) * eps.
+    if (use_per_token_t && n_ref > 0) {
+        const float sig0 = scheduler.sigma_at(0);
+        for (int g = 0; g < n_ref; ++g) {
+            const size_t fidx = static_cast<size_t>(t_lat + g);
+            const float gm = frame_denoise_mask[fidx];
+            if (gm > 1e-6f) {
+                const float alpha_n = std::clamp(gm * sig0, 0.0f, 1.0f);
+                const float alpha_c = 1.0f - alpha_n;
+                float* dst = latents.data() + fidx * slice_elems;
+                const float* zg = guide_latents[static_cast<size_t>(g)].data();
+                for (size_t i = 0; i < slice_elems; ++i) {
+                    dst[i] = alpha_c * zg[i] + alpha_n * dst[i];
+                }
+            }
+        }
     }
 
     auto apply_boundary_marginal = [&](float sigma_val, bool is_final_step) {
