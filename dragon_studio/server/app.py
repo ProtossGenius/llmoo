@@ -2,16 +2,17 @@
 """Dragon King Studio HTTP Server (Zero-External-Dep Python 3 ThreadingHTTPServer).
 
 Serves:
-- Mobile-responsive NLE Virtual-Timeline Studio HTML5 frontend (`web/index.html`)
-- HTTP 206 Partial Content Range streaming for loose video clips & dialogue WAVs
-- Full REST API for 18-shot continuous video generation, keep_ends / cascade_from_here
-  regeneration, multi-character SpeakerProfile voice studio (preset / WAV upload / gacha),
-  one-click ffmpeg movie export, live Swarm/benchmark dashboard, and hot engine reload.
+- Consolidated 2-Tab NLE Studio & Multi-Stage Character Designer HTML5 frontend (`web/index.html`)
+- HTTP 206 Partial Content Range streaming for video slices, merged episode MP4s, dialogue WAVs & ref images
+- Full REST API for Multi-Episode management, Merge + Workspace Temp Cleanup + Timestamp-Based Restoration,
+  Multi-Stage Character & Multi-Ref Image uploads/AI generation, Bilingual T5 prompt translation,
+  Scene-Aware continuity video generation, NLE timing/ripple controls, Voice Gacha, and hot engine reload.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import mimetypes
 import os
@@ -22,34 +23,39 @@ import traceback
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
-# Ensure package imports work whether invoked as `python3 server/app.py` or `python3 -m server.app`
 SCRIPT_DIR = Path(__file__).resolve().parent
 STUDIO_PARENT = SCRIPT_DIR.parent
 if str(STUDIO_PARENT) not in sys.path:
     sys.path.insert(0, str(STUDIO_PARENT))
 
-from server.engine import DragonStudioEngine, now_iso  # noqa: E402
+from server.engine import DragonStudioEngine, now_iso, translate_zh_to_en_prompt  # noqa: E402
 
 
-ALLOWED_MEDIA_ROOTS = {"segments", "audio", "voices", "exports"}
+ALLOWED_MEDIA_ROOTS = {"segments", "audio", "voices", "characters", "exports"}
 
 mimetypes.add_type("video/mp4", ".mp4")
 mimetypes.add_type("audio/wav", ".wav")
 mimetypes.add_type("image/png", ".png")
+mimetypes.add_type("image/jpeg", ".jpg")
+mimetypes.add_type("image/jpeg", ".jpeg")
+mimetypes.add_type("image/webp", ".webp")
 mimetypes.add_type("application/x-subrip", ".srt")
 mimetypes.add_type("application/json", ".json")
 
 
-def parse_multipart_form(content_type: str, body: bytes) -> Tuple[Dict[str, str], Dict[str, Tuple[str, bytes]]]:
-    """Dependency-free multipart/form-data parser compatible with Python 3.8–3.14+."""
+def parse_multipart_form_multi(
+    content_type: str,
+    body: bytes,
+) -> Tuple[Dict[str, str], List[Tuple[str, str, bytes]]]:
+    """Dependency-free multipart/form-data parser preserving MULTIPLE files with identical field names."""
     fields: Dict[str, str] = {}
-    files: Dict[str, Tuple[str, bytes]] = {}
+    files_list: List[Tuple[str, str, bytes]] = []
     m = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', content_type, re.IGNORECASE)
     if not m:
-        return fields, files
+        return fields, files_list
     boundary = (m.group(1) or m.group(2)).encode("latin-1")
     delim = b"--" + boundary
     parts = body.split(delim)
@@ -71,10 +77,18 @@ def parse_multipart_form(content_type: str, body: bytes) -> Tuple[Dict[str, str]
         field_name = name_m.group(1)
         fn_m = re.search(r'filename="([^"]*)"', raw_hdr)
         if fn_m:
-            files[field_name] = (fn_m.group(1), payload)
+            files_list.append((field_name, fn_m.group(1), payload))
         else:
             fields[field_name] = payload.decode("utf-8", errors="replace")
-    return fields, files
+    return fields, files_list
+
+
+def parse_multipart_form(content_type: str, body: bytes) -> Tuple[Dict[str, str], Dict[str, Tuple[str, bytes]]]:
+    fields, files_list = parse_multipart_form_multi(content_type, body)
+    files_map: Dict[str, Tuple[str, bytes]] = {}
+    for field_name, filename, payload in files_list:
+        files_map[field_name] = (filename, payload)
+    return fields, files_map
 
 
 def parse_byte_range(range_header: str, file_size: int) -> Optional[Tuple[int, int]]:
@@ -118,7 +132,6 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        # Concise timestamped access log for non-polling requests
         path = getattr(self, "path", "")
         if path.startswith("/api/live_status") or path.startswith("/api/swarm_status") or path.startswith("/api/health"):
             return
@@ -134,7 +147,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
     def _send_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, HEAD, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Range, Accept")
 
     def _send_json(self, obj: Any, status: int = 200) -> None:
@@ -245,6 +258,18 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             resolved.relative_to(self.engine.studio_root)
         except ValueError:
             return None
+        if resolved.is_file():
+            return resolved
+        # Backward-compat fallback: legacy segments/seg_01.mp4 -> segments/<active_ep_id>/seg_01.mp4
+        if len(parts) == 2 and parts[0] in ("segments", "audio"):
+            active_ep = self.engine.state.get("active_episode_id") or "ep_01"
+            alt = (self.engine.studio_root / parts[0] / active_ep / parts[1]).resolve()
+            try:
+                alt.relative_to(self.engine.studio_root)
+                if alt.is_file():
+                    return alt
+            except ValueError:
+                pass
         return resolved
 
     def do_OPTIONS(self) -> None:
@@ -293,7 +318,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         "host": self.server.bind_host,  # type: ignore[attr-defined]
                         "port": self.server.bind_port,  # type: ignore[attr-defined]
                         "time": now_iso(),
+                        "active_episode_id": st.get("active_episode_id"),
                         "summary": st["summary"],
+                        "workspace_disk": st.get("workspace_disk", {}),
                         "job": st["job"],
                         "engine": {
                             "llmoo_bin": st["engine"].get("llmoo_bin"),
@@ -302,6 +329,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                             "backend": st["engine"].get("backend"),
                             "has_video": st["engine"].get("has_video"),
                             "has_continuity_latents": st["engine"].get("has_continuity_latents"),
+                            "has_ref_image": st["engine"].get("has_ref_image"),
                             "has_tts": st["engine"].get("has_tts"),
                             "models_ready": st["engine"].get("models_ready"),
                         },
@@ -321,6 +349,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(self.engine.get_swarm_status())
                 return
 
+            if path == "/api/episodes":
+                self._send_json(self.engine.list_episodes())
+                return
+
             if path == "/api/characters":
                 self._send_json(self.engine.get_characters_view())
                 return
@@ -334,17 +366,115 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._serve_file_with_range(resolved, cache_control="no-cache")
                 return
 
+            m_ep_dl = re.fullmatch(r"/api/episodes/([a-zA-Z0-9_-]+)/export/download", path)
+            if m_ep_dl:
+                ep_id = m_ep_dl.group(1)
+                mp4 = self.engine.exports_dir / f"{ep_id}.mp4"
+                self._serve_file_with_range(mp4, download_name=f"{ep_id}.mp4", cache_control="no-store")
+                return
+
+            m_ep_srt = re.fullmatch(r"/api/episodes/([a-zA-Z0-9_-]+)/export/srt", path)
+            if m_ep_srt:
+                ep_id = m_ep_srt.group(1)
+                srt = self.engine.exports_dir / f"{ep_id}.srt"
+                self._serve_file_with_range(srt, download_name=f"{ep_id}.srt", cache_control="no-store")
+                return
+
             if path == "/api/export/download":
-                mp4 = self.engine.exports_dir / "dragon_king_18shots.mp4"
-                self._serve_file_with_range(mp4, download_name="dragon_king_18shots.mp4", cache_control="no-store")
+                ep_id = self.engine.state.get("active_episode_id") or "ep_01"
+                mp4 = self.engine.exports_dir / f"{ep_id}.mp4"
+                if not mp4.is_file():
+                    mp4 = self.engine.exports_dir / "dragon_king_18shots.mp4"
+                self._serve_file_with_range(mp4, download_name=f"{ep_id}.mp4", cache_control="no-store")
                 return
 
             if path == "/api/export/srt":
-                srt = self.engine.exports_dir / "dragon_king_18shots.srt"
-                self._serve_file_with_range(srt, download_name="dragon_king_18shots.srt", cache_control="no-store")
+                ep_id = self.engine.state.get("active_episode_id") or "ep_01"
+                srt = self.engine.exports_dir / f"{ep_id}.srt"
+                if not srt.is_file():
+                    srt = self.engine.exports_dir / "dragon_king_18shots.srt"
+                self._serve_file_with_range(srt, download_name=f"{ep_id}.srt", cache_control="no-store")
                 return
 
             self._send_json({"ok": False, "error": f"not_found: {path}"}, status=404)
+        except Exception as exc:
+            traceback.print_exc()
+            self._send_json({"ok": False, "error": str(exc)}, status=500)
+
+    def do_PATCH(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        try:
+            m_ep = re.fullmatch(r"/api/episodes/([a-zA-Z0-9_-]+)", path)
+            if m_ep:
+                res = self.engine.update_episode(m_ep.group(1), self._read_json_body())
+                self._send_json(res)
+                return
+
+            m_ch = re.fullmatch(r"/api/characters/([a-zA-Z0-9_-]+)", path)
+            if m_ch:
+                res = self.engine.update_character(m_ch.group(1), self._read_json_body())
+                self._send_json(res)
+                return
+
+            m_st = re.fullmatch(r"/api/characters/([a-zA-Z0-9_-]+)/stages/([a-zA-Z0-9_-]+)", path)
+            if m_st:
+                res = self.engine.update_character_stage(m_st.group(1), m_st.group(2), self._read_json_body())
+                self._send_json(res)
+                return
+
+            m_seg = re.fullmatch(r"/api/segments?/(\d+)", path)
+            if m_seg:
+                res = self.engine.update_segment_fields(int(m_seg.group(1)), self._read_json_body())
+                self._send_json(res)
+                return
+
+            self._send_json({"ok": False, "error": f"not_found: {path}"}, status=404)
+        except KeyError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=404)
+        except ValueError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=400)
+        except RuntimeError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=409)
+        except Exception as exc:
+            traceback.print_exc()
+            self._send_json({"ok": False, "error": str(exc)}, status=500)
+
+    def do_DELETE(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        try:
+            m_ep = re.fullmatch(r"/api/episodes/([a-zA-Z0-9_-]+)", path)
+            if m_ep:
+                res = self.engine.delete_episode(m_ep.group(1))
+                self._send_json(res)
+                return
+
+            m_ref = re.fullmatch(r"/api/characters/([a-zA-Z0-9_-]+)/stages/([a-zA-Z0-9_-]+)/ref_images/([a-zA-Z0-9_.-]+)", path)
+            if m_ref:
+                res = self.engine.delete_stage_ref_image(m_ref.group(1), m_ref.group(2), m_ref.group(3))
+                self._send_json(res)
+                return
+
+            m_st = re.fullmatch(r"/api/characters/([a-zA-Z0-9_-]+)/stages/([a-zA-Z0-9_-]+)", path)
+            if m_st:
+                res = self.engine.delete_character_stage(m_st.group(1), m_st.group(2))
+                self._send_json(res)
+                return
+
+            m_ch = re.fullmatch(r"/api/characters/([a-zA-Z0-9_-]+)", path)
+            if m_ch:
+                res = self.engine.delete_character(m_ch.group(1))
+                self._send_json(res)
+                return
+
+            self._send_json({"ok": False, "error": f"not_found: {path}"}, status=404)
+        except KeyError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=404)
+        except ValueError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=400)
+        except RuntimeError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=409)
         except Exception as exc:
             traceback.print_exc()
             self._send_json({"ok": False, "error": str(exc)}, status=500)
@@ -354,6 +484,121 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = parse_qs(parsed.query)
         try:
+            # --- Multi-Episode Management ---
+            if path == "/api/episodes":
+                res = self.engine.create_episode(self._read_json_body())
+                self._send_json(res, status=201)
+                return
+
+            m_ep_sel = re.fullmatch(r"/api/episodes/([a-zA-Z0-9_-]+)/select", path)
+            if m_ep_sel:
+                res = self.engine.select_episode(m_ep_sel.group(1))
+                self._send_json(res)
+                return
+
+            m_ep_exp = re.fullmatch(r"/api/episodes/([a-zA-Z0-9_-]+)/export", path)
+            if m_ep_exp:
+                ep_id = m_ep_exp.group(1)
+                body = self._read_json_body()
+                if body.get("sync"):
+                    info = self.engine._export_episode_sync(ep_id, report_progress=False)
+                    self._send_json({"ok": True, "export": info, "project": self.engine.get_project_view()})
+                else:
+                    res = self.engine.enqueue_job({"type": "export_movie", "episode_id": ep_id})
+                    self._send_json(res, status=202)
+                return
+
+            m_ep_clean = re.fullmatch(r"/api/episodes/([a-zA-Z0-9_-]+)/clean_temp", path)
+            if m_ep_clean:
+                body = self._read_json_body()
+                res = self.engine.clean_episode_temp(
+                    m_ep_clean.group(1),
+                    auto_merge=bool(body.get("auto_merge", False)),
+                )
+                self._send_json(res)
+                return
+
+            m_ep_restore = re.fullmatch(r"/api/episodes/([a-zA-Z0-9_-]+)/restore", path)
+            if m_ep_restore:
+                body = self._read_json_body()
+                res = self.engine.restore_episode_clips(
+                    m_ep_restore.group(1),
+                    seg_id=body.get("seg_id"),
+                    seg_idx=body.get("seg_idx"),
+                )
+                self._send_json(res)
+                return
+
+            m_ep_add_seg = re.fullmatch(r"/api/episodes/([a-zA-Z0-9_-]+)/segments", path)
+            if m_ep_add_seg:
+                res = self.engine.add_segment(m_ep_add_seg.group(1), self._read_json_body())
+                self._send_json(res, status=201)
+                return
+
+            m_ep_add_dl = re.fullmatch(r"/api/episodes/([a-zA-Z0-9_-]+)/dialogues", path)
+            if m_ep_add_dl:
+                res = self.engine.add_dialogue(m_ep_add_dl.group(1), self._read_json_body())
+                self._send_json(res, status=201)
+                return
+
+            # --- Characters, Stages & Multi-Ref Images ---
+            if path == "/api/characters":
+                res = self.engine.create_character(self._read_json_body())
+                self._send_json(res, status=201)
+                return
+
+            m_ch_stages = re.fullmatch(r"/api/characters/([a-zA-Z0-9_-]+)/stages", path)
+            if m_ch_stages:
+                res = self.engine.add_character_stage(m_ch_stages.group(1), self._read_json_body())
+                self._send_json(res, status=201)
+                return
+
+            m_ref_up = re.fullmatch(r"/api/characters/([a-zA-Z0-9_-]+)/stages/([a-zA-Z0-9_-]+)/ref_images", path)
+            if m_ref_up:
+                cid, sid = m_ref_up.group(1), m_ref_up.group(2)
+                ctype = self.headers.get("Content-Type", "")
+                uploaded: List[Tuple[str, bytes]] = []
+                if "multipart/form-data" in ctype.lower():
+                    raw = self._read_body()
+                    _, files_list = parse_multipart_form_multi(ctype, raw)
+                    for _, fn, data in files_list:
+                        if data:
+                            uploaded.append((fn or "ref.png", data))
+                else:
+                    body = self._read_json_body()
+                    imgs = body.get("images") or []
+                    if isinstance(imgs, list):
+                        for item in imgs:
+                            if isinstance(item, dict) and item.get("data_b64"):
+                                uploaded.append((str(item.get("filename") or "ref.png"), base64.b64decode(item["data_b64"])))
+                    elif body.get("data_b64"):
+                        uploaded.append((str(body.get("filename") or "ref.png"), base64.b64decode(body["data_b64"])))
+                res = self.engine.add_stage_ref_images(cid, sid, uploaded)
+                self._send_json(res, status=201)
+                return
+
+            m_ref_prim = re.fullmatch(r"/api/characters/([a-zA-Z0-9_-]+)/stages/([a-zA-Z0-9_-]+)/ref_images/([a-zA-Z0-9_.-]+)/primary", path)
+            if m_ref_prim:
+                res = self.engine.set_stage_primary_ref_image(m_ref_prim.group(1), m_ref_prim.group(2), m_ref_prim.group(3))
+                self._send_json(res)
+                return
+
+            m_ref_gen = re.fullmatch(r"/api/characters/([a-zA-Z0-9_-]+)/stages/([a-zA-Z0-9_-]+)/generate_ref", path)
+            if m_ref_gen:
+                res = self.engine.generate_stage_ref_image(m_ref_gen.group(1), m_ref_gen.group(2), self._read_json_body())
+                self._send_json(res)
+                return
+
+            # --- Bilingual Prompt Translation (T5 CJK Guard / TranslateGemma-4B) ---
+            if path == "/api/translate_prompt":
+                body = self._read_json_body()
+                text = str(body.get("text") or body.get("visual_prompt") or "")
+                anchors = body.get("character_anchors") if isinstance(body.get("character_anchors"), list) else None
+                tr = self.engine._translate_prompt_with_engine(text, anchors)
+                self._send_json({"ok": True, **tr})
+                return
+
+            # --- Generation & Timeline APIs ---
             if path == "/api/generate_all":
                 body = self._read_json_body()
                 job: Dict[str, Any] = {
@@ -364,6 +609,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     "video_only": bool(body.get("video_only", False)),
                     "audio_only": bool(body.get("audio_only", False)),
                 }
+                if body.get("episode_id"):
+                    job["episode_id"] = str(body["episode_id"])
                 if "auto_frames_from_audio" in body:
                     job["auto_frames_from_audio"] = bool(body["auto_frames_from_audio"])
                 if "refit_frames_from_audio" in body:
@@ -385,50 +632,47 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     "auto_frames_from_audio": refit,
                     "refit_frames_from_audio": refit,
                 }
+                if body.get("episode_id"):
+                    job["episode_id"] = str(body["episode_id"])
                 res = self.engine.enqueue_job(job)
                 self._send_json(res, status=202)
                 return
 
             if path == "/api/jobs/cancel":
-                res = self.engine.cancel_active_job()
-                self._send_json(res)
+                self._send_json(self.engine.cancel_active_job())
                 return
 
             m_dl_time = re.fullmatch(r"/api/dialogues?/([a-zA-Z0-9_-]+)/timing", path)
             if m_dl_time:
-                line_id = m_dl_time.group(1)
-                body = self._read_json_body()
-                res = self.engine.set_dialogue_timing(line_id, body)
+                res = self.engine.set_dialogue_timing(m_dl_time.group(1), self._read_json_body())
                 self._send_json(res)
                 return
 
             if path == "/api/timeline/ripple_shift":
-                body = self._read_json_body()
-                res = self.engine.ripple_shift_timeline(body)
-                self._send_json(res)
+                self._send_json(self.engine.ripple_shift_timeline(self._read_json_body()))
                 return
 
             if path == "/api/timeline/auto_pack":
-                body = self._read_json_body()
-                res = self.engine.auto_pack_timeline(body)
-                self._send_json(res)
+                self._send_json(self.engine.auto_pack_timeline(self._read_json_body()))
                 return
 
             if path == "/api/timeline/settings":
-                body = self._read_json_body()
-                res = self.engine.update_timeline_settings(body)
-                self._send_json(res)
+                self._send_json(self.engine.update_timeline_settings(self._read_json_body()))
                 return
 
-            m_seg = re.fullmatch(r"/api/segment/(\d+)/regenerate", path)
+            m_seg = re.fullmatch(r"/api/segments?/(\d+)/regenerate", path)
             if m_seg:
-                idx = int(m_seg.group(1))
-                body = self._read_json_body()
-                res = self.engine.request_segment_regenerate(idx, body)
+                res = self.engine.request_segment_regenerate(int(m_seg.group(1)), self._read_json_body())
                 self._send_json(res, status=202)
                 return
 
-            m_char = re.fullmatch(r"/api/character/([a-zA-Z0-9_-]+)/voice", path)
+            m_seg_save = re.fullmatch(r"/api/segments?/(\d+)", path)
+            if m_seg_save:
+                res = self.engine.update_segment_fields(int(m_seg_save.group(1)), self._read_json_body())
+                self._send_json(res)
+                return
+
+            m_char = re.fullmatch(r"/api/characters?/([a-zA-Z0-9_-]+)/voice", path)
             if m_char:
                 cid = m_char.group(1)
                 ctype = self.headers.get("Content-Type", "")
@@ -453,21 +697,21 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/voice/gacha":
-                body = self._read_json_body()
-                res = self.engine.run_voice_gacha(body)
-                self._send_json(res)
+                self._send_json(self.engine.run_voice_gacha(self._read_json_body()))
                 return
 
-            m_dl = re.fullmatch(r"/api/dialogue/([a-zA-Z0-9_-]+)/regenerate", path)
+            m_dl = re.fullmatch(r"/api/dialogues?/([a-zA-Z0-9_-]+)/regenerate", path)
             if m_dl:
-                line_id = m_dl.group(1)
-                body = self._read_json_body()
-                res = self.engine.request_dialogue_regenerate(line_id, body)
+                res = self.engine.request_dialogue_regenerate(m_dl.group(1), self._read_json_body())
                 self._send_json(res, status=202)
                 return
 
             if path == "/api/export":
-                res = self.engine.enqueue_job({"type": "export_movie"})
+                body = self._read_json_body()
+                job = {"type": "export_movie"}
+                if body.get("episode_id"):
+                    job["episode_id"] = str(body["episode_id"])
+                res = self.engine.enqueue_job(job)
                 self._send_json(res, status=202)
                 return
 
@@ -503,7 +747,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Dragon King Studio — llmoo Continuous Video + Multi-Character Audio Drama Server"
+        description="Dragon King Studio — Multi-Episode llmoo Continuous Video + Multi-Character Audio Drama Server"
     )
     parser.add_argument("--host", default="0.0.0.0", help="HTTP bind host (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8788, help="HTTP bind port (default: 8788)")
@@ -511,7 +755,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--web-dir", default="", help="Frontend HTML directory (default: <dir>/web)")
     parser.add_argument("--preset", default="", help="Preset storyboard JSON path")
     parser.add_argument("--llmoo-bin", default="", help="Path to llmoo executable")
-    parser.add_argument("--models-dir", default=os.path.expanduser("~/models/llmoo_bench"), help="Directory with LTX/UMT5/OuteTTS weights")
+    parser.add_argument("--models-dir", default=os.path.expanduser("~/models/llmoo_bench"), help="Directory with LTX/T5/OuteTTS weights")
     parser.add_argument("--backend", default="", help="Preferred llmoo compute backend (rocm|mlx|cuda|cpu|auto)")
     args = parser.parse_args(argv)
 
@@ -535,6 +779,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     def _handle_sig(signum: int, _frame: Any) -> None:
         sys.stderr.write(f"[{now_iso()}] Received signal {signum}, shutting down Dragon King Studio...\n")
+        engine.stop_idle_translator()
         engine._terminate_active_process()
         raise KeyboardInterrupt()
 

@@ -1,7 +1,10 @@
-"""Core state manager, llmoo video/TTS subprocess driver, hot-reload engine, and ffmpeg exporter.
+"""Core multi-episode state manager, multi-stage character & ref-image resolver,
+llmoo video/TTS subprocess driver, workspace temp cleanup & timestamp restoration,
+hot-reload engine, and ffmpeg exporter.
 
 100% llmoo inference backend:
-- Video generation exclusively invokes `llmoo video` (LTX-Video-2B + LTX-VAE + UMT5-XXL on ROCm/MLX/CUDA/CPU)
+- Video generation exclusively invokes `llmoo video` (LTX-Video-2B + LTX-VAE + T5/UMT5-XXL)
+- Character portrait generation invokes `llmoo video --frames 1` (LTX T2I mode)
 - Voice synthesis exclusively invokes `llmoo tts` (OuteTTS-0.3-500M + WavTokenizer-Large-75-F16)
 """
 
@@ -17,11 +20,11 @@ import platform
 import queue
 import re
 import shutil
-import signal
 import subprocess
 import threading
 import time
-from datetime import datetime, timezone
+import urllib.request
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -98,19 +101,19 @@ def auto_detect_llmoo_bin(explicit: str = "", root_dir: Optional[Path] = None) -
 
 
 def auto_detect_models(models_dir: Path) -> Dict[str, str]:
-    """Discover real llmoo video + TTS weights in models_dir."""
+    """Discover real llmoo video + TTS + translator weights in models_dir."""
     found: Dict[str, str] = {
         "video_dit": "",
         "video_vae": "",
         "text_encoder": "",
         "tts_model": "",
         "tts_vocoder": "",
+        "translator_model": "",
     }
     if not models_dir.is_dir():
         return found
 
     files = sorted(models_dir.iterdir(), key=lambda p: p.name.lower())
-    # Exact preferred names first, then glob patterns
     preferred = {
         "video_dit": [
             "ltx-video-2b-v0.9-F16.gguf",
@@ -139,6 +142,11 @@ def auto_detect_models(models_dir: Path) -> Dict[str, str]:
             "WavTokenizer-Large-75-Q8_0.gguf",
             "WavTokenizer-Large-75-F32.gguf",
         ],
+        "translator_model": [
+            "translategemma-4b.gguf",
+            "translategemma-4b-Q4_K_M.gguf",
+            "translategemma-4b-Q8_0.gguf",
+        ],
     }
     for key, names in preferred.items():
         for name in names:
@@ -147,7 +155,6 @@ def auto_detect_models(models_dir: Path) -> Dict[str, str]:
                 found[key] = str(cand)
                 break
 
-    # Fallback pattern matching if filename capitalization or quant differs
     for p in files:
         if not p.is_file() or p.stat().st_size < 1024:
             continue
@@ -156,12 +163,14 @@ def auto_detect_models(models_dir: Path) -> Dict[str, str]:
             found["video_dit"] = str(p)
         elif not found["video_vae"] and "ltx" in low and "vae" in low and low.endswith((".safetensors", ".gguf")):
             found["video_vae"] = str(p)
-        elif not found["text_encoder"] and ("umt5" in low or "t5-xxl" in low or "t5_xxl" in low) and low.endswith((".gguf", ".safetensors")):
+        elif not found["text_encoder"] and ("umt5" in low or "t5-v1" in low or "t5-xxl" in low or "t5_xxl" in low) and low.endswith((".gguf", ".safetensors")):
             found["text_encoder"] = str(p)
         elif not found["tts_model"] and ("outetts" in low or "oute-tts" in low) and low.endswith(".gguf"):
             found["tts_model"] = str(p)
         elif not found["tts_vocoder"] and "wavtokenizer" in low and low.endswith(".gguf"):
             found["tts_vocoder"] = str(p)
+        elif not found["translator_model"] and "translategemma" in low and low.endswith(".gguf"):
+            found["translator_model"] = str(p)
     return found
 
 
@@ -184,6 +193,288 @@ def compute_target_frames_1p8k(target_dur: float, fps: float = 10.0) -> int:
     return min(121, max(25, 1 + 8 * int(k)))
 
 
+# ------------------------------------------------------------------
+# CJK Protection & Bilingual Prompt Translation for T5-v1.1-XXL
+# ------------------------------------------------------------------
+_CJK_RE = re.compile(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]+")
+
+_ZH_TO_EN_PHRASES: List[Tuple[str, str]] = [
+    ("青云山", "misty Qingyun Mountain stone terrace above golden clouds"),
+    ("苏家大厅", "opulent chandelier-lit Jiangcheng Su family marble banquet hall"),
+    ("苏家", "opulent Su family marble mansion hall"),
+    ("龙王殿", "gilded Imperial Dragon Banquet Hall beneath towering crystal chandeliers"),
+    ("皇廷大酒店", "illuminated Jiangcheng Imperial Grand Pavilion exterior"),
+    ("林轩", "26-year-old East Asian young man Lin Xuan"),
+    ("北境龙王", "commanding East Asian Dragon King"),
+    ("龙王", "commanding East Asian Dragon King"),
+    ("白眉道长", "70-year-old East Asian Taoist grandmaster with long white eyebrows and silver beard"),
+    ("师父", "elderly East Asian Taoist master in weathered indigo robes"),
+    ("王美凤", "50-year-old haughty East Asian wealthy woman Wang Meifeng in royal-purple silk qipao"),
+    ("丈母娘", "haughty wealthy matron in purple silk qipao and emerald jade necklace"),
+    ("苏清雪", "24-year-old graceful East Asian young woman Su Qingxue in pure-white silk dress"),
+    ("苏老爷子", "75-year-old East Asian silver-haired patriarch Su Zhennan in burgundy Tang suit"),
+    ("苏振南", "75-year-old East Asian silver-haired patriarch Su Zhennan in burgundy Tang suit"),
+    ("赵明诚", "32-year-old arrogant East Asian male doctor Zhao Mingcheng in white medical coat and gold spectacles"),
+    ("燕倾城", "27-year-old commanding East Asian heiress Yan Qingcheng in floor-length crimson evening gown"),
+    ("黑西装护卫", "eight disciplined East Asian bodyguards in tailored black suits and dark sunglasses"),
+    ("护卫", "disciplined bodyguards in tailored black suits"),
+    ("粗布衣", "faded ash-grey linen tunic and dark cloth trousers"),
+    ("黑金", "tailored obsidian-black long trench coat with subtle dark gold dragon embroidery"),
+    ("红礼服", "dramatic floor-length haute-couture crimson evening gown"),
+    ("白裙", "elegant pure-white tailored silk midi dress"),
+    ("紫旗袍", "royal-purple embroidered silk qipao"),
+    ("唐装", "dark burgundy embroidered silk Tang suit"),
+    ("白大褂", "crisp white medical coat over navy suit"),
+    ("歪嘴一笑", "iconic confident crooked smirk curling upward at the corner of his mouth"),
+    ("冷笑", "cold disdainful sneer"),
+    ("大笑", "hearty lively laughter"),
+    ("跪地", "dropping onto both knees on the polished marble floor"),
+    ("单膝跪地", "dropping onto one knee in disciplined unison"),
+    ("吐黑血", "violently spitting dark black blood and collapsing"),
+    ("昏倒", "collapsing pale onto the grand leather sofa"),
+    ("太乙九针", "flicking nine gleaming golden acupuncture needles with subtle warm golden qi shimmer"),
+    ("金针", "gleaming golden acupuncture needles"),
+    ("婚书", "ornate red brocade marriage scroll"),
+    ("支票", "bank cheque flung aggressively"),
+    ("保险箱", "gleaming brushed-titanium briefcases overflowing with cash, gold bullion bars, and crimson blood-ginseng"),
+    ("踹飞", "ferocious high-heel flying kick sending her sprawling across polished marble"),
+    ("倒数", "calmly raising right hand and counting down finger by finger"),
+    ("特写", "dramatic cinematic close-up push-in"),
+    ("近景", "intense close-medium shot"),
+    ("中景", "dramatic medium shot"),
+    ("全景", "grand sweeping wide establishing shot"),
+    ("广角", "symmetrical wide cinematic angle"),
+    ("仰拍", "epic low-angle upward shot"),
+    ("跟拍", "smooth dynamic tracking camera"),
+    ("逆光", "warm golden rim backlighting"),
+    ("吊灯", "warm golden crystal chandelier lighting"),
+    ("夜景", "dramatic night lighting with warm golden floodlights"),
+    ("晨雾", "swirling golden dawn mountain mist"),
+    ("震惊", "wide awestruck eyes in breathless disbelief"),
+    ("悔恨", "pale humbled expression filled with deep regret"),
+    ("哭求", "tears streaming down face while pleading desperately"),
+    ("红毯", "long ceremonial crimson carpet"),
+    ("豪车", "fleet of sleek black luxury sedans"),
+    ("玉印", "ornate carved heirloom dragon seal box"),
+    ("酒杯", "raised gleaming crystal wine goblet"),
+]
+
+
+def prompt_sha1(text: str) -> str:
+    """Stable SHA-1 digest of a Chinese prompt string for translation_dirty tracking."""
+    return hashlib.sha1((text or "").strip().encode("utf-8")).hexdigest()
+
+
+def contains_cjk(text: str) -> bool:
+    return bool(_CJK_RE.search(text or ""))
+
+
+def strip_cjk(text: str) -> str:
+    cleaned = _CJK_RE.sub(" ", text or "")
+    cleaned = re.sub(r"\s*,\s*,+", ", ", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return cleaned.strip(" ,;:-")
+
+
+def translate_zh_to_en_prompt(
+    zh_text: str,
+    character_anchors: Optional[List[str]] = None,
+    server_url: str = "",
+    timeout_sec: float = 4.0,
+    llmoo_bin: str = "",
+    translator_model: str = "",
+    backend: str = "",
+) -> Dict[str, Any]:
+    """Translate Chinese prompt to vivid Lightricks-style English for T5-v1.1-XXL (0 CJK tokens).
+
+    Resolution order:
+    1. Local `llmoo_server` (`http://127.0.0.1:8080/v1/chat/completions`, model `"translategemma-4b"`).
+    2. Optional local `llmoo run -m .../translategemma-4b.gguf` CLI fallback when model exists.
+    3. Rich deterministic offline bilingual visual phrase translator (0 CJK tokens, ideal for tests/offline).
+    """
+    raw = (zh_text or "").strip()
+    if not raw:
+        fallback_base = ", ".join(a.strip() for a in (character_anchors or []) if a and a.strip())
+        if not fallback_base:
+            fallback_base = "cinematic Chinese modern urban drama scene, East Asian actors, warm golden chandelier lighting, smooth camera motion"
+        return {"text_en": strip_cjk(fallback_base), "source": "anchor_fallback"}
+
+    if not contains_cjk(raw):
+        return {"text_en": raw, "source": "passthrough"}
+
+    user_prompt = (
+        "Translate the following Chinese video prompt into a vivid English cinematic description "
+        f"(output ONLY the English translation):\n{raw}"
+    )
+
+    url = (server_url or os.environ.get("LLMOO_TRANSLATE_URL", "http://127.0.0.1:8080/v1/chat/completions")).strip()
+    if url and url.lower() not in ("off", "none", "disabled"):
+        try:
+            payload = {
+                "model": os.environ.get("LLMOO_TRANSLATE_MODEL", "translategemma-4b"),
+                "temperature": 0.2,
+                "max_tokens": 512,
+                "messages": [{"role": "user", "content": user_prompt}],
+            }
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    content = (
+                        ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                    ).strip()
+                    content = strip_cjk(content.strip('"\' \n'))
+                    if len(content) >= 12 and not contains_cjk(content):
+                        return {"text_en": content, "source": "llmoo_server:translategemma-4b"}
+        except Exception:
+            pass
+
+    # Fallback 1: local `llmoo run -m .../translategemma-4b.gguf` CLI if weights & binary exist
+    if (
+        llmoo_bin
+        and translator_model
+        and Path(llmoo_bin).is_file()
+        and Path(translator_model).is_file()
+        and os.environ.get("LLMOO_TRANSLATE_CLI", "1") != "0"
+    ):
+        try:
+            cli_cmd = [
+                llmoo_bin,
+                "run",
+                "-m",
+                translator_model,
+                "-p",
+                user_prompt,
+                "-n",
+                "256",
+                "--temp",
+                "0.2",
+            ]
+            if backend and backend != "auto":
+                cli_cmd += ["--backend", backend]
+            proc = subprocess.run(cli_cmd, capture_output=True, text=True, timeout=45)
+            if proc.returncode == 0 and proc.stdout.strip():
+                lines = [ln.strip() for ln in proc.stdout.strip().splitlines() if ln.strip() and not ln.startswith("[")]
+                cand = strip_cjk(" ".join(lines).strip('"\' '))
+                if len(cand) >= 12 and not contains_cjk(cand):
+                    return {"text_en": cand, "source": "llmoo_cli:translategemma-4b"}
+        except Exception:
+            pass
+
+    # Fallback 2: Rich deterministic offline bilingual translator (zero CJK tokens!)
+    matched_parts: List[str] = []
+    seen_en: set[str] = set()
+    for zh_k, en_v in _ZH_TO_EN_PHRASES:
+        if zh_k in raw and en_v not in seen_en:
+            matched_parts.append(en_v)
+            seen_en.add(en_v)
+
+    ascii_keep = strip_cjk(raw)
+    pieces: List[str] = ["Cinematic live-action Chinese modern drama shot"]
+    if matched_parts:
+        pieces.extend(matched_parts)
+    if character_anchors:
+        for a in character_anchors:
+            ca = strip_cjk(a)
+            if ca and ca.lower() not in " ".join(pieces).lower():
+                pieces.append(ca)
+    if ascii_keep and len(ascii_keep) >= 3:
+        pieces.append(ascii_keep)
+    if len(pieces) == 1:
+        pieces.append("expressive East Asian actors in dramatic modern urban palace lighting, crisp 35mm cinematography, fluid natural motion")
+    else:
+        pieces.append("35mm anamorphic film cinematography, rich warm golden highlights, natural skin texture, smooth filmic motion")
+
+    final_en = strip_cjk(", ".join(pieces))
+    return {"text_en": final_en, "source": "bilingual_fallback"}
+
+
+# ------------------------------------------------------------------
+# Multi-Stage Character Resolution
+# ------------------------------------------------------------------
+def extract_ref_image_rel(entry: Any) -> str:
+    if isinstance(entry, str):
+        return entry.strip()
+    if isinstance(entry, dict):
+        return str(entry.get("rel_path") or entry.get("path") or "").strip()
+    return ""
+
+
+def resolve_character_stage(
+    char: Dict[str, Any],
+    episode_id: str,
+    timestamp_sec: float,
+) -> Dict[str, Any]:
+    """Resolve the active appearance stage for a character at (episode_id, timestamp_sec).
+
+    Precedence rules:
+    1. Exact `episode_id` match beats wildcard `"*"` (or empty/None).
+    2. Among intervals `[start_sec, end_sec)` matching `timestamp_sec`:
+       - Later `start_sec` wins over earlier `start_sec`.
+       - Narrower finite interval beats open-ended or wider interval at the same `start_sec`.
+    3. Graceful fallback if `timestamp_sec` falls outside all stage windows.
+    """
+    t = max(0.0, float(timestamp_sec or 0.0))
+    ep = str(episode_id or "").strip()
+    stages = list(char.get("stages") or [])
+    if not stages:
+        anchor = str(char.get("visual_anchor") or "").strip()
+        return {
+            "stage_id": f"{char.get('id', 'char')}_default",
+            "label": "默认造型",
+            "episode_id": "*",
+            "start_sec": 0.0,
+            "end_sec": None,
+            "visual_prompt": char.get("role") or char.get("name") or "",
+            "visual_prompt_en": strip_cjk(anchor) or "East Asian drama character, realistic film lighting",
+            "ref_images": [],
+        }
+
+    matched: List[Tuple[Tuple[int, float, int, float, int], Dict[str, Any]]] = []
+    ep_candidates: List[Tuple[int, float, int, Dict[str, Any]]] = []
+
+    for idx, st in enumerate(stages):
+        st_ep = str(st.get("episode_id") if st.get("episode_id") is not None else "*").strip()
+        if st_ep == ep and ep != "":
+            ep_rank = 2
+        elif st_ep in ("*", ""):
+            ep_rank = 1
+        else:
+            continue
+
+        start = float(st.get("start_sec") if st.get("start_sec") not in (None, "") else 0.0)
+        raw_end = st.get("end_sec")
+        has_end = 1 if (raw_end not in (None, "")) else 0
+        end = float(raw_end) if has_end else float("inf")
+
+        ep_candidates.append((ep_rank, start, idx, st))
+
+        if start - 1e-6 <= t and (not has_end or t < end - 1e-6):
+            span = max(0.0, end - start) if has_end else 0.0
+            key = (ep_rank, start, has_end, -span if has_end else 0.0, idx)
+            matched.append((key, st))
+
+    if matched:
+        matched.sort(key=lambda pair: pair[0], reverse=True)
+        return matched[0][1]
+
+    if ep_candidates:
+        # Prefer matching episode with latest start_sec <= t; else earliest stage in matching episode
+        prior = [c for c in ep_candidates if c[1] <= t + 1e-6]
+        if prior:
+            prior.sort(key=lambda c: (c[0], c[1], c[2]), reverse=True)
+            return prior[0][3]
+        ep_candidates.sort(key=lambda c: (c[0], -c[1], c[2]), reverse=True)
+        return ep_candidates[0][3]
+
+    return stages[0]
+
+
 DEFAULT_TIMELINE_SETTINGS: Dict[str, Any] = {
     "lead_in_sec": 0.18,
     "gap_sec": 0.22,
@@ -197,7 +488,8 @@ DEFAULT_TIMELINE_SETTINGS: Dict[str, Any] = {
 
 
 class DragonStudioEngine:
-    """Thread-safe controller for Dragon King 18-shot drama state, llmoo inference, and engine hot-reload."""
+    """Thread-safe controller for multi-episode Dragon Studio state, multi-stage characters,
+    llmoo inference, workspace temp cleanup + timestamp restoration, and engine hot-reload."""
 
     def __init__(
         self,
@@ -206,17 +498,22 @@ class DragonStudioEngine:
         llmoo_bin: str = "",
         models_dir: str = "",
         backend: str = "",
+        enable_idle_translator: bool = True,
+        idle_translator_poll_sec: float = 0.5,
     ) -> None:
         self.studio_root = studio_root.resolve()
         self.preset_path = preset_path.resolve()
         self.models_dir = Path(os.path.expanduser(models_dir or "~/models/llmoo_bench")).resolve()
         self.backend = backend or auto_detect_backend()
         self.llmoo_bin = auto_detect_llmoo_bin(llmoo_bin, self.studio_root)
+        self.enable_idle_translator = enable_idle_translator
+        self.idle_translator_poll_sec = max(0.05, float(idle_translator_poll_sec))
 
         self.runtime_dir = self.studio_root / "runtime"
         self.segments_dir = self.studio_root / "segments"
         self.audio_dir = self.studio_root / "audio"
         self.voices_dir = self.studio_root / "voices"
+        self.characters_dir = self.studio_root / "characters"
         self.exports_dir = self.studio_root / "exports"
         self.engine_dir = self.studio_root / "engine"
         for d in (
@@ -224,6 +521,7 @@ class DragonStudioEngine:
             self.segments_dir,
             self.audio_dir,
             self.voices_dir,
+            self.characters_dir,
             self.exports_dir,
             self.engine_dir / "bin",
             self.engine_dir / "history",
@@ -255,97 +553,366 @@ class DragonStudioEngine:
         self._worker_thread = threading.Thread(target=self._worker_loop, name="dragon-studio-worker", daemon=True)
         self._worker_thread.start()
 
-        # If a previous server run was interrupted mid-job (e.g. during reload/restart), resume cleanly
+        self._translator_stop = threading.Event()
+        self._translator_wake = threading.Event()
+        self._translator_active_item: Optional[str] = None
+        self._translator_thread: Optional[threading.Thread] = None
+        if self.enable_idle_translator:
+            self._translator_thread = threading.Thread(
+                target=self._idle_translator_loop,
+                name="dragon-studio-idle-translator",
+                daemon=True,
+            )
+            self._translator_thread.start()
+
         pending_resume = self.state.get("pending_resume_job")
         if isinstance(pending_resume, dict) and pending_resume.get("auto_resume"):
             self._append_event("engine", f"检测到上次未完成任务 ({pending_resume.get('type')})，自动断点续跑。")
             self.enqueue_job(pending_resume)
 
+    def stop_idle_translator(self) -> None:
+        self._translator_stop.set()
+        self._translator_wake.set()
+
     # ------------------------------------------------------------------
-    # State Persistence & Disk Asset Reconciliation
+    # Normalization & v1 -> v2 Multi-Episode State Migration
     # ------------------------------------------------------------------
+    def _ep_segments_dir(self, ep_id: str) -> Path:
+        d = self.segments_dir / ep_id
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _ep_audio_dir(self, ep_id: str) -> Path:
+        d = self.audio_dir / ep_id
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _ep_export_mp4(self, ep_id: str) -> Path:
+        return self.exports_dir / f"{ep_id}.mp4"
+
+    def _ep_export_srt(self, ep_id: str) -> Path:
+        return self.exports_dir / f"{ep_id}.srt"
+
+    def _normalize_ref_image(self, entry: Any, idx: int) -> Dict[str, Any]:
+        if isinstance(entry, str):
+            rel = entry.strip()
+            return {
+                "id": f"ref_{idx + 1}_{file_sha256_short(self.studio_root / rel) or idx}",
+                "rel_path": rel,
+                "filename": Path(rel).name,
+                "is_primary": idx == 0,
+                "source": "upload",
+                "created_at": now_iso(),
+            }
+        item = copy.deepcopy(entry) if isinstance(entry, dict) else {}
+        rel = str(item.get("rel_path") or item.get("path") or "").strip()
+        item.setdefault("id", f"ref_{idx + 1}")
+        item["rel_path"] = rel
+        item.setdefault("filename", Path(rel).name if rel else f"ref_{idx + 1}.png")
+        item["is_primary"] = bool(item.get("is_primary", idx == 0))
+        item.setdefault("source", "upload")
+        item.setdefault("created_at", now_iso())
+        return item
+
+    def _normalize_stage(self, raw_st: Dict[str, Any], cid: str, idx: int) -> Dict[str, Any]:
+        st = copy.deepcopy(raw_st)
+        sid = str(st.get("stage_id") or f"{cid}_stage_{idx + 1}").strip()
+        st["stage_id"] = sid
+        st["label"] = str(st.get("label") or f"Stage {idx + 1}").strip()
+        ep_id = st.get("episode_id")
+        st["episode_id"] = "*" if ep_id in (None, "") else str(ep_id).strip()
+        st["start_sec"] = max(0.0, float(st.get("start_sec") if st.get("start_sec") not in (None, "") else 0.0))
+        raw_end = st.get("end_sec")
+        st["end_sec"] = None if raw_end in (None, "") else max(st["start_sec"], float(raw_end))
+        st["visual_prompt"] = str(st.get("visual_prompt") or "").strip()
+        vp_en = str(st.get("visual_prompt_en") or "").strip()
+        zh_sha = prompt_sha1(st["visual_prompt"])
+        if vp_en and not contains_cjk(vp_en):
+            st["visual_prompt_en"] = vp_en
+            st.setdefault("translated_from_sha1", zh_sha)
+            st.setdefault("translation_dirty", st["translated_from_sha1"] != zh_sha)
+        else:
+            st["visual_prompt_en"] = vp_en
+            st.setdefault("translated_from_sha1", "")
+            st["translation_dirty"] = bool(st["visual_prompt"])
+        st["translation_status"] = "dirty" if st.get("translation_dirty") else "ready"
+        refs = [self._normalize_ref_image(r, i) for i, r in enumerate(st.get("ref_images") or []) if extract_ref_image_rel(r)]
+        if refs and not any(r.get("is_primary") for r in refs):
+            refs[0]["is_primary"] = True
+        st["ref_images"] = refs
+        return st
+
+    def _normalize_character(self, raw_ch: Dict[str, Any]) -> Dict[str, Any]:
+        ch = copy.deepcopy(raw_ch)
+        cid = str(ch["id"]).strip()
+        ch["id"] = cid
+        ch.setdefault("name", cid)
+        ch.setdefault("role", "角色")
+        ch.setdefault("color", "#f59e0b")
+        ch.setdefault("visual_anchor", "")
+        ch.setdefault("preset_id", "")
+        ch.setdefault("voice_prompt", "")
+        ch.setdefault("temperature", 0.35)
+        ch.setdefault("seed", 1100)
+        ch.setdefault("voice_source", "preset")
+        ch.setdefault("profile_rel", f"voices/{cid}/profile.json")
+        ch.setdefault("ref_wav_rel", "")
+        ch.setdefault("preview_wav_rel", f"voices/{cid}/preview.wav")
+        ch.setdefault("profile_locked", False)
+        ch.setdefault("updated_at", "")
+
+        raw_stages = ch.get("stages")
+        if not raw_stages:
+            raw_stages = [
+                {
+                    "stage_id": f"{cid}_a1",
+                    "label": "Stage A1 · 默认造型",
+                    "episode_id": "*",
+                    "start_sec": 0.0,
+                    "end_sec": None,
+                    "visual_prompt": ch.get("role") or ch.get("name") or "",
+                    "visual_prompt_en": strip_cjk(ch.get("visual_anchor") or ""),
+                    "ref_images": [],
+                }
+            ]
+        ch["stages"] = [self._normalize_stage(s, cid, i) for i, s in enumerate(raw_stages)]
+        if not ch.get("visual_anchor") and ch["stages"]:
+            ch["visual_anchor"] = ch["stages"][0].get("visual_prompt_en", "")
+        return ch
+
+    def _normalize_segment(self, raw_seg: Dict[str, Any], ep_id: str, idx_fallback: int) -> Dict[str, Any]:
+        item = copy.deepcopy(raw_seg)
+        idx = int(item.get("idx") or idx_fallback)
+        seg_id = str(item.get("id") or f"seg_{idx:02d}")
+        fps = int(item.get("fps") or self.preset.get("video_defaults", {}).get("fps", 10) or 10)
+        frames = int(item.get("frames") or 33)
+        est_dur = round(frames / float(max(1, fps)), 4)
+
+        vp_zh = str(item.get("visual_prompt") or item.get("scene_zh") or "").strip()
+        vp_en = str(item.get("visual_prompt_en") or item.get("prompt") or "").strip()
+        zh_sha = prompt_sha1(vp_zh)
+
+        item["idx"] = idx
+        item["id"] = seg_id
+        item["fps"] = fps
+        item["frames"] = frames
+        item.setdefault("steps", int(self.preset.get("video_defaults", {}).get("steps", 20)))
+        item.setdefault("seed", 7900 + idx)
+        item.setdefault("title", f"镜头 {idx:02d}")
+        item["scene_zh"] = vp_zh
+        item["visual_prompt"] = vp_zh
+        item["visual_prompt_en"] = vp_en
+        item["prompt"] = vp_en
+        if vp_en and not contains_cjk(vp_en):
+            item.setdefault("translated_from_sha1", zh_sha)
+            item.setdefault("translation_dirty", item["translated_from_sha1"] != zh_sha)
+        else:
+            item.setdefault("translated_from_sha1", "")
+            item["translation_dirty"] = bool(vp_zh)
+        item["translation_status"] = "dirty" if item.get("translation_dirty") else "ready"
+        item.setdefault("scene_group", "qingyun_peak" if (ep_id == "ep_01" and idx == 1) else ("su_hall" if ep_id == "ep_01" else f"{ep_id}_scene_1"))
+        item.setdefault("continuity_mode", "ref_only" if idx == 1 else "keep_ends")
+        item.setdefault("characters", [])
+        item.setdefault("status", "pending")
+        item.setdefault("duration_sec", est_dur)
+        item.setdefault("actual_duration_sec", None)
+        item["video_rel"] = f"segments/{ep_id}/{seg_id}.mp4"
+        item["head_lat_rel"] = f"segments/{ep_id}/{seg_id}.head.lat"
+        item["tail_lat_rel"] = f"segments/{ep_id}/{seg_id}.tail.lat"
+        item["head_thumb_rel"] = f"segments/{ep_id}/{seg_id}_head.png"
+        item["tail_thumb_rel"] = f"segments/{ep_id}/{seg_id}_tail.png"
+        item["thumb_rel"] = f"segments/{ep_id}/{seg_id}.thumb.jpg"
+        item.setdefault("merged_start_sec", None)
+        item.setdefault("merged_end_sec", None)
+        item.setdefault("merged_duration_sec", None)
+        item.setdefault("merged_export_mp4_rel", "")
+        item.setdefault("slice_deleted", False)
+        item.setdefault("last_ref_images", [])
+        item.setdefault("last_resolved_stages", [])
+        item.setdefault("last_continuity_applied", {})
+        item.setdefault("continuity_from_prev", {})
+        item.setdefault("frame_boundary_from_prev", {})
+        item.setdefault("video_metrics", {})
+        item.setdefault("generation_ms", 0.0)
+        item.setdefault("engine_sha", "")
+        item.setdefault("last_mode", "sequential")
+        item.setdefault("updated_at", "")
+        item.setdefault("error", "")
+        return item
+
+    def _normalize_dialogue(self, raw_dl: Dict[str, Any], ep_id: str) -> Dict[str, Any]:
+        dl = copy.deepcopy(raw_dl)
+        lid = str(dl["id"])
+        dl["id"] = lid
+        dl["seg_idx"] = int(dl.get("seg_idx") or 1)
+        dl.setdefault("seg_id", f"seg_{dl['seg_idx']:02d}")
+        dl.setdefault("offset_sec", 0.2)
+        dl.setdefault("character_id", "linxuan")
+        dl.setdefault("emotion", "")
+        dl.setdefault("temperature", 0.35)
+        dl.setdefault("seed", 2000)
+        dl.setdefault("text", "")
+        dl.setdefault("status", "pending")
+        dl["wav_rel"] = f"audio/{ep_id}/{lid}.wav"
+        dl.setdefault("duration_sec", max(1.1, round(len(dl["text"]) / 6.2, 2)))
+        dl.setdefault("actual_duration_sec", None)
+        dl.setdefault("timing_locked", False)
+        dl.setdefault("audio_metrics", {})
+        dl.setdefault("generation_ms", 0.0)
+        dl.setdefault("engine_sha", "")
+        dl.setdefault("updated_at", "")
+        dl.setdefault("error", "")
+        return dl
+
+    def _normalize_episode(self, raw_ep: Dict[str, Any], fallback_num: int) -> Dict[str, Any]:
+        ep = copy.deepcopy(raw_ep)
+        ep_id = str(ep.get("id") or f"ep_{fallback_num:02d}").strip()
+        ep["id"] = ep_id
+        ep["number"] = int(ep.get("number") or fallback_num)
+        ep["title"] = str(ep.get("title") or f"第{ep['number']}集").strip()
+        ep.setdefault("subtitle", "")
+        ep["segments"] = [
+            self._normalize_segment(s, ep_id, i + 1)
+            for i, s in enumerate(ep.get("segments") or [])
+        ]
+        ep["dialogues"] = [
+            self._normalize_dialogue(d, ep_id)
+            for d in (ep.get("dialogues") or [])
+        ]
+        exp = ep.setdefault(
+            "export",
+            {"status": "idle", "mp4_rel": "", "srt_rel": "", "updated_at": "", "size_bytes": 0, "duration_sec": 0.0},
+        )
+        exp.setdefault("status", "idle")
+        exp.setdefault("mp4_rel", "")
+        exp.setdefault("srt_rel", "")
+        exp.setdefault("updated_at", "")
+        exp.setdefault("size_bytes", 0)
+        ep.setdefault("total_duration_sec", 0.0)
+        ep.setdefault("summary", {})
+        ep.setdefault("workspace_cleaned", False)
+        ep.setdefault("cleaned_at", "")
+        ep.setdefault("created_at", now_iso())
+        ep.setdefault("updated_at", now_iso())
+        return ep
+
+    def _migrate_v1_disk_assets_to_ep01(self) -> None:
+        """Move legacy v1 flat segments/seg_* and audio/line_* files into segments/ep_01 and audio/ep_01."""
+        ep_seg_dir = self._ep_segments_dir("ep_01")
+        for p in list(self.segments_dir.iterdir()):
+            if p.is_file() and p.name.startswith("seg_"):
+                dst = ep_seg_dir / p.name
+                if not dst.exists():
+                    shutil.move(str(p), str(dst))
+        ep_aud_dir = self._ep_audio_dir("ep_01")
+        for p in list(self.audio_dir.iterdir()):
+            if p.is_file() and p.suffix.lower() == ".wav":
+                dst = ep_aud_dir / p.name
+                if not dst.exists():
+                    shutil.move(str(p), str(dst))
+        legacy_mp4 = self.exports_dir / "dragon_king_18shots.mp4"
+        ep1_mp4 = self._ep_export_mp4("ep_01")
+        if legacy_mp4.is_file() and not ep1_mp4.exists():
+            shutil.move(str(legacy_mp4), str(ep1_mp4))
+        legacy_srt = self.exports_dir / "dragon_king_18shots.srt"
+        ep1_srt = self._ep_export_srt("ep_01")
+        if legacy_srt.is_file() and not ep1_srt.exists():
+            shutil.move(str(legacy_srt), str(ep1_srt))
+
+    def _build_preset_episodes(self) -> List[Dict[str, Any]]:
+        preset_eps = self.preset.get("episodes")
+        episodes: List[Dict[str, Any]] = []
+        if isinstance(preset_eps, list) and preset_eps:
+            for i, raw_ep in enumerate(preset_eps):
+                ep_data = copy.deepcopy(raw_ep)
+                if ep_data.pop("use_root_storyboard", False):
+                    ep_data["segments"] = copy.deepcopy(self.preset.get("segments") or [])
+                    ep_data["dialogues"] = copy.deepcopy(self.preset.get("dialogues") or [])
+                episodes.append(self._normalize_episode(ep_data, i + 1))
+        else:
+            episodes.append(
+                self._normalize_episode(
+                    {
+                        "id": "ep_01",
+                        "number": 1,
+                        "title": f"第1集：{self.preset.get('title', '短剧')}",
+                        "subtitle": self.preset.get("subtitle", ""),
+                        "segments": copy.deepcopy(self.preset.get("segments") or []),
+                        "dialogues": copy.deepcopy(self.preset.get("dialogues") or []),
+                    },
+                    1,
+                )
+            )
+        return episodes
+
     def _load_or_init_state(self) -> None:
         if self.state_file.is_file():
             try:
                 loaded = json.loads(self.state_file.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict) and loaded.get("project_id") == self.preset.get("project_id"):
-                    self.state = loaded
-                    # Ensure any new top-level keys exist
-                    self.state.setdefault("engine_reload_history", [])
-                    self.state.setdefault("gacha_cards", [])
-                    self.state.setdefault("events", [])
-                    self.state.setdefault("export", {"status": "idle"})
-                    self.state.setdefault("job", {"status": "idle", "progress": 0.0})
-                    self.state.setdefault("voice_presets", copy.deepcopy(self.preset["voice_presets"]))
-                    ts = self.state.setdefault("timeline_settings", copy.deepcopy(DEFAULT_TIMELINE_SETTINGS))
+                    # Automatic v1 -> v2 schema migration
+                    if not isinstance(loaded.get("episodes"), list) or not loaded.get("episodes"):
+                        self._migrate_v1_disk_assets_to_ep01()
+                        ep1_exp = copy.deepcopy(loaded.get("export") or {"status": "idle"})
+                        if ep1_exp.get("mp4_rel") == "exports/dragon_king_18shots.mp4":
+                            ep1_exp["mp4_rel"] = "exports/ep_01.mp4"
+                        if ep1_exp.get("srt_rel") == "exports/dragon_king_18shots.srt":
+                            ep1_exp["srt_rel"] = "exports/ep_01.srt"
+                        ep1 = self._normalize_episode(
+                            {
+                                "id": "ep_01",
+                                "number": 1,
+                                "title": f"第1集：{loaded.get('title', self.preset.get('title', ''))}",
+                                "subtitle": loaded.get("subtitle", ""),
+                                "segments": loaded.get("segments") or [],
+                                "dialogues": loaded.get("dialogues") or [],
+                                "export": ep1_exp,
+                            },
+                            1,
+                        )
+                        loaded["episodes"] = [ep1]
+                        loaded["active_episode_id"] = "ep_01"
+                        loaded["schema_version"] = 2
+                    else:
+                        loaded["episodes"] = [
+                            self._normalize_episode(ep, i + 1)
+                            for i, ep in enumerate(loaded["episodes"])
+                        ]
+                        loaded["schema_version"] = 2
+
+                    # Normalize characters & enrich preset multi-stages if missing
+                    preset_char_map = {c["id"]: c for c in self.preset.get("characters") or []}
+                    norm_chars: List[Dict[str, Any]] = []
+                    for c in loaded.get("characters") or []:
+                        if not c.get("stages") and c.get("id") in preset_char_map and preset_char_map[c["id"]].get("stages"):
+                            c = copy.deepcopy(c)
+                            c["stages"] = copy.deepcopy(preset_char_map[c["id"]]["stages"])
+                        norm_chars.append(self._normalize_character(c))
+                    loaded["characters"] = norm_chars
+
+                    loaded.setdefault("engine_reload_history", [])
+                    loaded.setdefault("gacha_cards", [])
+                    loaded.setdefault("events", [])
+                    loaded.setdefault("job", {"status": "idle", "progress": 0.0})
+                    loaded.setdefault("voice_presets", copy.deepcopy(self.preset["voice_presets"]))
+                    ts = loaded.setdefault("timeline_settings", copy.deepcopy(DEFAULT_TIMELINE_SETTINGS))
                     for k, v in DEFAULT_TIMELINE_SETTINGS.items():
                         ts.setdefault(k, v)
-                    for dl in self.state.get("dialogues", []):
-                        dl.setdefault("timing_locked", False)
+                    ep_ids = {ep["id"] for ep in loaded["episodes"]}
+                    if loaded.get("active_episode_id") not in ep_ids:
+                        loaded["active_episode_id"] = loaded["episodes"][0]["id"]
+
+                    self.state = loaded
+                    self._sync_active_episode_mirrors_locked()
                     return
             except Exception:
                 pass
 
-        segments = []
-        for s in self.preset["segments"]:
-            item = copy.deepcopy(s)
-            est_dur = round(item["frames"] / float(item["fps"]), 4)
-            item.update(
-                {
-                    "status": "pending",
-                    "duration_sec": est_dur,
-                    "actual_duration_sec": None,
-                    "video_rel": f"segments/{item['id']}.mp4",
-                    "head_lat_rel": f"segments/{item['id']}.head.lat",
-                    "tail_lat_rel": f"segments/{item['id']}.tail.lat",
-                    "head_thumb_rel": f"segments/{item['id']}_head.png",
-                    "tail_thumb_rel": f"segments/{item['id']}_tail.png",
-                    "continuity_from_prev": {},
-                    "frame_boundary_from_prev": {},
-                    "video_metrics": {},
-                    "generation_ms": 0.0,
-                    "engine_sha": "",
-                    "last_mode": "sequential",
-                    "updated_at": "",
-                    "error": "",
-                }
-            )
-            segments.append(item)
-
-        characters = []
-        for c in self.preset["characters"]:
-            ch = copy.deepcopy(c)
-            ch.update(
-                {
-                    "profile_rel": f"voices/{ch['id']}/profile.json",
-                    "ref_wav_rel": "",
-                    "preview_wav_rel": f"voices/{ch['id']}/preview.wav",
-                    "profile_locked": False,
-                    "updated_at": "",
-                }
-            )
-            characters.append(ch)
-
-        dialogues = []
-        for d in self.preset["dialogues"]:
-            dl = copy.deepcopy(d)
-            dl.update(
-                {
-                    "status": "pending",
-                    "wav_rel": f"audio/{dl['id']}.wav",
-                    "duration_sec": max(1.1, round(len(dl["text"]) / 6.2, 2)),
-                    "actual_duration_sec": None,
-                    "timing_locked": False,
-                    "audio_metrics": {},
-                    "generation_ms": 0.0,
-                    "engine_sha": "",
-                    "updated_at": "",
-                    "error": "",
-                }
-            )
-            dialogues.append(dl)
+        characters = [self._normalize_character(c) for c in self.preset["characters"]]
+        episodes = self._build_preset_episodes()
 
         self.state = {
+            "schema_version": 2,
             "project_id": self.preset["project_id"],
             "title": self.preset["title"],
             "subtitle": self.preset["subtitle"],
@@ -355,21 +922,88 @@ class DragonStudioEngine:
             "timeline_settings": copy.deepcopy(DEFAULT_TIMELINE_SETTINGS),
             "voice_presets": copy.deepcopy(self.preset["voice_presets"]),
             "characters": characters,
-            "segments": segments,
-            "dialogues": dialogues,
+            "active_episode_id": episodes[0]["id"],
+            "episodes": episodes,
             "gacha_cards": [],
             "engine": {},
             "engine_reload_history": [],
             "job": {"status": "idle", "type": "", "progress": 0.0, "detail": "待命中"},
             "pending_resume_job": None,
-            "export": {"status": "idle", "mp4_rel": "", "srt_rel": "", "updated_at": "", "size_bytes": 0},
             "events": [],
             "updated_at": now_iso(),
         }
-        self._recompute_timeline()
+        for ep in self.state["episodes"]:
+            self._recompute_timeline(ep["id"])
+        self._sync_active_episode_mirrors_locked()
+
+    def _get_episode_locked(self, ep_id: Optional[str] = None) -> Dict[str, Any]:
+        target = ep_id or self.state.get("active_episode_id")
+        for ep in self.state.get("episodes") or []:
+            if ep["id"] == target:
+                return ep
+        if ep_id is not None:
+            raise KeyError(f"Unknown episode id: {ep_id}")
+        if self.state.get("episodes"):
+            self.state["active_episode_id"] = self.state["episodes"][0]["id"]
+            return self.state["episodes"][0]
+        raise KeyError("No episodes available")
+
+    def _compute_disk_stats_locked(self, ep_id: str) -> Dict[str, Any]:
+        ep = self._get_episode_locked(ep_id)
+        seg_dir = self.segments_dir / ep_id
+        aud_dir = self.audio_dir / ep_id
+        loose_files = 0
+        loose_bytes = 0
+        if seg_dir.is_dir():
+            for p in seg_dir.iterdir():
+                if p.is_file():
+                    loose_files += 1
+                    loose_bytes += p.stat().st_size
+        audio_bytes = 0
+        if aud_dir.is_dir():
+            for p in aud_dir.iterdir():
+                if p.is_file():
+                    audio_bytes += p.stat().st_size
+        exp_mp4 = self._ep_export_mp4(ep_id)
+        export_bytes = exp_mp4.stat().st_size if exp_mp4.is_file() else 0
+        cleaned_slices = sum(1 for s in ep["segments"] if s.get("slice_deleted"))
+        restorable_slices = sum(
+            1
+            for s in ep["segments"]
+            if s.get("slice_deleted")
+            and s.get("merged_start_sec") is not None
+            and s.get("merged_end_sec") is not None
+        )
+        return {
+            "episode_id": ep_id,
+            "loose_files": loose_files,
+            "loose_bytes": loose_bytes,
+            "audio_bytes": audio_bytes,
+            "export_bytes": export_bytes,
+            "total_bytes": loose_bytes + audio_bytes + export_bytes,
+            "cleaned_slices": cleaned_slices,
+            "restorable_slices": restorable_slices,
+            "total_slices": len(ep["segments"]),
+            "export_ready": exp_mp4.is_file() and exp_mp4.stat().st_size > 1024,
+            "can_clean": (exp_mp4.is_file() and exp_mp4.stat().st_size > 1024 and loose_files > 0),
+            "can_restore": (exp_mp4.is_file() and exp_mp4.stat().st_size > 1024 and restorable_slices > 0),
+        }
+
+    def _sync_active_episode_mirrors_locked(self) -> None:
+        """Keep top-level `segments`, `dialogues`, `export`, `total_duration_sec`, `summary`
+        pointing to the active episode for seamless backward compatibility."""
+        ep = self._get_episode_locked()
+        self.state["active_episode_id"] = ep["id"]
+        self.state["segments"] = ep["segments"]
+        self.state["dialogues"] = ep["dialogues"]
+        self.state["export"] = ep["export"]
+        self.state["total_duration_sec"] = ep["total_duration_sec"]
+        self.state["summary"] = ep["summary"]
+        self.state["workspace_disk"] = self._compute_disk_stats_locked(ep["id"])
 
     def _save_state(self) -> None:
         with self._lock:
+            self._sync_active_episode_mirrors_locked()
             self.state["updated_at"] = now_iso()
             atomic_write_json(self.state_file, self.state)
 
@@ -377,24 +1011,17 @@ class DragonStudioEngine:
         with self._lock:
             ev = self.state.setdefault("events", [])
             ev.append({"time": now_iso(), "kind": kind, "message": message})
-            if len(ev) > 120:
-                del ev[:-120]
+            if len(ev) > 160:
+                del ev[:-160]
 
     def _is_distilled_video_model(self) -> bool:
-        """Detect whether the active video DiT checkpoint is a distilled / v0.9.5 checkpoint."""
         dit_name = Path(self.models.get("video_dit") or "").name.lower()
         return ("distilled" in dit_name) or ("0.9.5" in dit_name)
 
-    def _recompute_timeline(self) -> None:
-        """Compute exact cumulative global start/end timestamps for all 18 shots and dialogue lines.
-
-        Supports:
-        - Audio-First zero-overlap sequential auto-layout (`custom_layout_active == False`),
-          computing elastic `effective_duration_sec`, `video_playback_rate`, and `target_frames_1p8k`.
-        - Persistent manual timing (`custom_layout_active == True` or `timing_locked == True`),
-          preserving custom `global_start` across reloads, TTS regens, and ffmpeg exports until Auto-Pack.
-        """
+    def _recompute_timeline(self, ep_id: Optional[str] = None) -> None:
+        """Compute exact cumulative global start/end timestamps for an episode's shots and dialogues."""
         with self._lock:
+            ep = self._get_episode_locked(ep_id)
             ts = self.state.setdefault("timeline_settings", copy.deepcopy(DEFAULT_TIMELINE_SETTINGS))
             for k, v in DEFAULT_TIMELINE_SETTINGS.items():
                 ts.setdefault(k, v)
@@ -403,13 +1030,13 @@ class DragonStudioEngine:
             tail_sec = max(0.0, float(ts.get("tail_sec", 0.22)))
             auto_fit = bool(ts.get("auto_fit_shots", True))
             custom_active = bool(ts.get("custom_layout_active", False)) or any(
-                bool(d.get("timing_locked")) for d in self.state["dialogues"]
+                bool(d.get("timing_locked")) for d in ep["dialogues"]
             )
             default_fps = float(self.state.get("video_defaults", {}).get("fps", 10) or 10)
 
-            segs_ordered = sorted(self.state["segments"], key=lambda s: int(s["idx"]))
+            segs_ordered = sorted(ep["segments"], key=lambda s: int(s["idx"]))
             lines_by_seg: Dict[int, List[Dict[str, Any]]] = {}
-            for dl in self.state["dialogues"]:
+            for dl in ep["dialogues"]:
                 dl.setdefault("timing_locked", False)
                 lines_by_seg.setdefault(int(dl["seg_idx"]), []).append(dl)
 
@@ -480,17 +1107,17 @@ class DragonStudioEngine:
                 )
                 seg["target_frames_1p8k"] = target_frames
                 seg["needs_video_refit"] = bool(
-                    seg.get("status") == "ready" and abs(rendered_frames - target_frames) >= 8
+                    seg.get("status") == "ready" and not seg.get("slice_deleted") and abs(rendered_frames - target_frames) >= 8
                 )
                 seg["global_start"] = round(t, 4)
                 seg["global_end"] = round(t + effective_seg_dur, 4)
                 t += effective_seg_dur
 
-            max_dl_end = max((float(d.get("global_end", 0.0)) for d in self.state["dialogues"]), default=0.0)
-            self.state["total_duration_sec"] = round(max(t, max_dl_end), 4)
+            max_dl_end = max((float(d.get("global_end", 0.0)) for d in ep["dialogues"]), default=0.0)
+            ep["total_duration_sec"] = round(max(t, max_dl_end), 4)
 
             sorted_dls = sorted(
-                self.state["dialogues"],
+                ep["dialogues"],
                 key=lambda d: (float(d.get("global_start", 0.0)), int(d.get("seg_idx", 0))),
             )
             overlap_pairs = 0
@@ -498,81 +1125,104 @@ class DragonStudioEngine:
                 if float(sorted_dls[i].get("global_end", 0.0)) > float(sorted_dls[i + 1].get("global_start", 0.0)) + 1e-4:
                     overlap_pairs += 1
 
-            ready_segs = sum(1 for s in self.state["segments"] if s.get("status") == "ready")
-            ready_lines = sum(1 for d in self.state["dialogues"] if d.get("status") == "ready")
-            self.state["summary"] = {
+            ready_segs = sum(1 for s in ep["segments"] if s.get("status") == "ready")
+            cleaned_segs = sum(1 for s in ep["segments"] if s.get("slice_deleted"))
+            ready_lines = sum(1 for d in ep["dialogues"] if d.get("status") == "ready")
+            ep["summary"] = {
+                "episode_id": ep["id"],
                 "segments_ready": ready_segs,
-                "segments_total": len(self.state["segments"]),
+                "segments_cleaned": cleaned_segs,
+                "segments_total": len(ep["segments"]),
                 "dialogues_ready": ready_lines,
-                "dialogues_total": len(self.state["dialogues"]),
-                "total_duration_sec": self.state["total_duration_sec"],
+                "dialogues_total": len(ep["dialogues"]),
+                "total_duration_sec": ep["total_duration_sec"],
                 "overlapping_dialogue_pairs": overlap_pairs,
-                "locked_dialogues": sum(1 for d in self.state["dialogues"] if d.get("timing_locked")),
+                "locked_dialogues": sum(1 for d in ep["dialogues"] if d.get("timing_locked")),
             }
+            ep["workspace_cleaned"] = cleaned_segs > 0
+            ep["workspace_disk"] = self._compute_disk_stats_locked(ep["id"])
+
+            if ep["id"] == self.state.get("active_episode_id"):
+                self._sync_active_episode_mirrors_locked()
 
     def _reconcile_disk_assets(self) -> None:
-        """Sync persisted media files on disk with state metadata (idempotent on restart)."""
+        """Sync persisted media files on disk with state metadata across all episodes."""
         with self._lock:
-            prev_seg: Optional[Dict[str, Any]] = None
-            for seg in self.state["segments"]:
-                vp = self.studio_root / seg["video_rel"]
-                if vp.is_file() and vp.stat().st_size > 1024:
-                    if seg.get("status") != "ready" or not seg.get("video_metrics"):
-                        vm = analyze_video_math(vp)
-                        if vm.get("valid"):
-                            seg["status"] = "ready"
-                            seg["actual_duration_sec"] = vm.get("duration_sec")
-                            seg["video_metrics"] = vm
-                            ht = self.studio_root / seg["head_thumb_rel"]
-                            tt = self.studio_root / seg["tail_thumb_rel"]
-                            if not (ht.is_file() and tt.is_file()):
-                                extract_boundary_thumbnails(vp, ht, tt)
-                    if prev_seg and prev_seg.get("status") == "ready" and seg.get("status") == "ready":
-                        t_lat = self.studio_root / prev_seg["tail_lat_rel"]
-                        h_lat = self.studio_root / seg["head_lat_rel"]
-                        if t_lat.is_file() and h_lat.is_file() and not seg.get("continuity_from_prev", {}).get("available"):
-                            seg["continuity_from_prev"] = compute_latent_continuity(t_lat, h_lat)
-                else:
-                    if seg.get("status") == "ready":
-                        seg["status"] = "pending"
-                        seg["actual_duration_sec"] = None
-                prev_seg = seg
+            for ep in self.state["episodes"]:
+                ep_id = ep["id"]
+                exp_mp4 = self._ep_export_mp4(ep_id)
+                exp_srt = self._ep_export_srt(ep_id)
+                has_export = exp_mp4.is_file() and exp_mp4.stat().st_size > 1024
+                if has_export:
+                    ep["export"] = {
+                        **ep.get("export", {}),
+                        "status": "ready",
+                        "mp4_rel": f"exports/{ep_id}.mp4",
+                        "srt_rel": f"exports/{ep_id}.srt" if exp_srt.is_file() else "",
+                        "size_bytes": exp_mp4.stat().st_size,
+                        "updated_at": ep.get("export", {}).get("updated_at") or now_iso(),
+                    }
 
-            for dl in self.state["dialogues"]:
-                wp = self.studio_root / dl["wav_rel"]
-                if wp.is_file() and wp.stat().st_size > 128:
-                    if dl.get("status") != "ready" or not dl.get("audio_metrics"):
-                        am = analyze_wav_math(wp)
-                        if am.get("valid"):
-                            dl["status"] = "ready"
-                            dl["actual_duration_sec"] = am.get("duration_sec")
-                            dl["audio_metrics"] = am
-                else:
-                    if dl.get("status") == "ready":
-                        dl["status"] = "pending"
-                        dl["actual_duration_sec"] = None
+                prev_seg: Optional[Dict[str, Any]] = None
+                for seg in ep["segments"]:
+                    vp = self.studio_root / seg["video_rel"]
+                    if vp.is_file() and vp.stat().st_size > 1024:
+                        seg["slice_deleted"] = False
+                        if seg.get("status") != "ready" or not seg.get("video_metrics"):
+                            vm = analyze_video_math(vp)
+                            if vm.get("valid"):
+                                seg["status"] = "ready"
+                                seg["actual_duration_sec"] = vm.get("duration_sec")
+                                seg["video_metrics"] = vm
+                                ht = self.studio_root / seg["head_thumb_rel"]
+                                tt = self.studio_root / seg["tail_thumb_rel"]
+                                if not (ht.is_file() and tt.is_file()):
+                                    extract_boundary_thumbnails(vp, ht, tt)
+                        if prev_seg and prev_seg.get("status") == "ready" and seg.get("status") == "ready":
+                            t_lat = self.studio_root / prev_seg["tail_lat_rel"]
+                            h_lat = self.studio_root / seg["head_lat_rel"]
+                            if t_lat.is_file() and h_lat.is_file() and not seg.get("continuity_from_prev", {}).get("available"):
+                                seg["continuity_from_prev"] = compute_latent_continuity(t_lat, h_lat)
+                    else:
+                        if (
+                            seg.get("slice_deleted")
+                            and has_export
+                            and seg.get("merged_start_sec") is not None
+                            and seg.get("merged_end_sec") is not None
+                        ):
+                            seg["status"] = "ready"
+                            seg["slice_deleted"] = True
+                        elif seg.get("status") == "ready":
+                            seg["status"] = "pending"
+                            seg["actual_duration_sec"] = None
+                    prev_seg = seg
+
+                for dl in ep["dialogues"]:
+                    wp = self.studio_root / dl["wav_rel"]
+                    if wp.is_file() and wp.stat().st_size > 128:
+                        if dl.get("status") != "ready" or not dl.get("audio_metrics"):
+                            am = analyze_wav_math(wp)
+                            if am.get("valid"):
+                                dl["status"] = "ready"
+                                dl["actual_duration_sec"] = am.get("duration_sec")
+                                dl["audio_metrics"] = am
+                    else:
+                        if dl.get("status") == "ready":
+                            dl["status"] = "pending"
+                            dl["actual_duration_sec"] = None
+
+                self._recompute_timeline(ep_id)
 
             for ch in self.state["characters"]:
                 pp = self.studio_root / ch["profile_rel"]
                 ch["profile_locked"] = pp.is_file() and pp.stat().st_size > 10
-
-            exp_mp4 = self.exports_dir / "dragon_king_18shots.mp4"
-            exp_srt = self.exports_dir / "dragon_king_18shots.srt"
-            if exp_mp4.is_file() and exp_mp4.stat().st_size > 1024:
-                self.state["export"] = {
-                    "status": "ready",
-                    "mp4_rel": "exports/dragon_king_18shots.mp4",
-                    "srt_rel": "exports/dragon_king_18shots.srt" if exp_srt.is_file() else "",
-                    "size_bytes": exp_mp4.stat().st_size,
-                    "updated_at": self.state.get("export", {}).get("updated_at") or now_iso(),
-                }
-            self._recompute_timeline()
+            self._sync_active_episode_mirrors_locked()
 
     # ------------------------------------------------------------------
     # Engine Probing & Hot-Reload
     # ------------------------------------------------------------------
     def probe_engine(self) -> Dict[str, Any]:
-        """Probe llmoo binary capabilities (`video`, continuity flags, `tts` flags) and discover models."""
+        """Probe llmoo binary capabilities (`video`, continuity, `--ref-image`, `tts`) and discover models."""
         self.models = auto_detect_models(self.models_dir)
         bin_path = Path(self.llmoo_bin)
         exists = bin_path.is_file() and os.access(bin_path, os.X_OK)
@@ -600,7 +1250,8 @@ class DragonStudioEngine:
                     pass
             try:
                 p = subprocess.run([str(bin_path), "--version"], capture_output=True, text=True, timeout=5)
-                version_line = ((p.stdout or "") + " " + (p.stderr or "")).strip().splitlines()[0] if ((p.stdout or "") + (p.stderr or "")).strip() else ""
+                out_v = ((p.stdout or "") + " " + (p.stderr or "")).strip()
+                version_line = out_v.splitlines()[0] if out_v else ""
             except Exception:
                 pass
 
@@ -614,6 +1265,8 @@ class DragonStudioEngine:
         has_boundary_strength = "--boundary-strength" in video_help
         has_init_first_frame = "--init-first-frame" in video_help
         has_init_last_frame = "--init-last-frame" in video_help
+        has_ref_image = "--ref-image" in video_help
+        has_max_prompt_tokens = "--max-prompt-tokens" in video_help
 
         has_tts = (
             ("tts" in main_help.lower() or "--vocoder" in tts_help or "--text" in tts_help)
@@ -656,6 +1309,8 @@ class DragonStudioEngine:
             "has_boundary_strength": has_boundary_strength,
             "has_init_first_frame": has_init_first_frame,
             "has_init_last_frame": has_init_last_frame,
+            "has_ref_image": has_ref_image,
+            "has_max_prompt_tokens": has_max_prompt_tokens,
             "has_tts": has_tts,
             "tts_flags": tts_flags,
             "ffmpeg_available": bool(shutil.which("ffmpeg") and shutil.which("ffprobe")),
@@ -664,7 +1319,6 @@ class DragonStudioEngine:
         with self._lock:
             self.capabilities = caps
             self.state["engine"] = caps
-            # Auto-migrate stale distilled defaults from older state.json when running base non-distilled v0.9
             if self.models.get("video_dit") and not self._is_distilled_video_model():
                 vdef = self.state.get("video_defaults", {})
                 if vdef.get("distilled") is True and int(vdef.get("steps", 20)) <= 8 and float(vdef.get("cfg", 3.0)) <= 1.05:
@@ -673,9 +1327,10 @@ class DragonStudioEngine:
                     vdef["scheduler"] = "euler"
                     vdef["teacache"] = 0.05
                     vdef["distilled"] = False
-                    for seg in self.state.get("segments", []):
-                        if int(seg.get("steps", 20)) == 8:
-                            seg["steps"] = 20
+                    for ep in self.state.get("episodes", []):
+                        for seg in ep.get("segments", []):
+                            if int(seg.get("steps", 20)) == 8:
+                                seg["steps"] = 20
         return caps
 
     def reload_engine(
@@ -685,7 +1340,6 @@ class DragonStudioEngine:
         benchmark_delta: str = "",
         resume: bool = True,
     ) -> Dict[str, Any]:
-        """Hot-swap llmoo binary, cleanly interrupt active inference, re-probe capabilities, and auto-resume."""
         target_bin = os.path.expanduser(new_llmoo_bin.strip()) if new_llmoo_bin else self.llmoo_bin
         if not target_bin:
             return {"ok": False, "error": "empty_llmoo_bin"}
@@ -696,7 +1350,6 @@ class DragonStudioEngine:
         old_bin = self.llmoo_bin
         old_sha = self.capabilities.get("sha256", "")
 
-        # Save interrupted job spec so we can resume cleanly after binary swap
         interrupted_job: Optional[Dict[str, Any]] = None
         was_running = False
         with self._lock:
@@ -709,7 +1362,6 @@ class DragonStudioEngine:
         if was_running:
             self._reload_interrupt_event.set()
             self._terminate_active_process()
-            # Wait briefly for worker to unwind current subprocess cleanly
             deadline = time.time() + 6.0
             while time.time() < deadline:
                 with self._lock:
@@ -717,7 +1369,6 @@ class DragonStudioEngine:
                         break
                 time.sleep(0.1)
 
-        # Swap binary & re-probe
         self.llmoo_bin = str(p.resolve())
         caps = self.probe_engine()
         new_sha = caps.get("sha256", "")
@@ -733,6 +1384,7 @@ class DragonStudioEngine:
             "interrupted_active_job": was_running,
             "resumed_job_type": interrupted_job.get("type") if (was_running and resume and interrupted_job) else "",
             "has_continuity_latents": caps["has_continuity_latents"],
+            "has_ref_image": caps["has_ref_image"],
             "has_tts": caps["has_tts"],
         }
         with self._lock:
@@ -835,6 +1487,7 @@ class DragonStudioEngine:
     def get_project_view(self) -> Dict[str, Any]:
         with self._lock:
             self._recompute_timeline()
+            self._sync_active_episode_mirrors_locked()
             return copy.deepcopy(self.state)
 
     def get_characters_view(self) -> Dict[str, Any]:
@@ -843,6 +1496,11 @@ class DragonStudioEngine:
                 "characters": copy.deepcopy(self.state["characters"]),
                 "voice_presets": copy.deepcopy(self.state["voice_presets"]),
                 "gacha_cards": copy.deepcopy(self.state.get("gacha_cards", [])),
+                "episodes": [
+                    {"id": ep["id"], "number": ep["number"], "title": ep["title"], "total_duration_sec": ep["total_duration_sec"]}
+                    for ep in self.state["episodes"]
+                ],
+                "active_episode_id": self.state["active_episode_id"],
             }
 
     def get_swarm_status(self) -> Dict[str, Any]:
@@ -887,9 +1545,13 @@ class DragonStudioEngine:
     def get_live_status(self) -> Dict[str, Any]:
         with self._lock:
             self._recompute_timeline()
+            self._sync_active_episode_mirrors_locked()
             return {
                 "updated_at": now_iso(),
+                "active_episode_id": self.state["active_episode_id"],
                 "summary": copy.deepcopy(self.state.get("summary", {})),
+                "workspace_disk": copy.deepcopy(self.state.get("workspace_disk", {})),
+                "translator": self._get_translator_status_locked(),
                 "job": copy.deepcopy(self.state.get("job", {})),
                 "engine": copy.deepcopy(self.state.get("engine", {})),
                 "engine_reload_history": copy.deepcopy(self.state.get("engine_reload_history", [])[-15:]),
@@ -900,6 +1562,657 @@ class DragonStudioEngine:
             }
 
     # ------------------------------------------------------------------
+    # Multi-Episode CRUD
+    # ------------------------------------------------------------------
+    def list_episodes(self) -> Dict[str, Any]:
+        with self._lock:
+            items = []
+            for ep in self.state["episodes"]:
+                self._recompute_timeline(ep["id"])
+                items.append(
+                    {
+                        "id": ep["id"],
+                        "number": ep["number"],
+                        "title": ep["title"],
+                        "subtitle": ep.get("subtitle", ""),
+                        "segments_count": len(ep["segments"]),
+                        "dialogues_count": len(ep["dialogues"]),
+                        "total_duration_sec": ep["total_duration_sec"],
+                        "summary": copy.deepcopy(ep["summary"]),
+                        "export": copy.deepcopy(ep["export"]),
+                        "workspace_cleaned": bool(ep.get("workspace_cleaned")),
+                        "workspace_disk": self._compute_disk_stats_locked(ep["id"]),
+                        "created_at": ep.get("created_at", ""),
+                        "updated_at": ep.get("updated_at", ""),
+                    }
+                )
+            self._sync_active_episode_mirrors_locked()
+            return {
+                "ok": True,
+                "active_episode_id": self.state["active_episode_id"],
+                "episodes": items,
+            }
+
+    def create_episode(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            existing_ids = {ep["id"] for ep in self.state["episodes"]}
+            next_num = max((int(ep.get("number") or 0) for ep in self.state["episodes"]), default=0) + 1
+            raw_id = str(body.get("id") or "").strip()
+            if raw_id:
+                ep_id = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_id)
+                if ep_id in existing_ids:
+                    raise ValueError(f"Episode already exists: {ep_id}")
+            else:
+                cand = next_num
+                while f"ep_{cand:02d}" in existing_ids:
+                    cand += 1
+                ep_id = f"ep_{cand:02d}"
+                next_num = cand
+
+            title = str(body.get("title") or f"第{next_num}集：新剧集").strip()
+            subtitle = str(body.get("subtitle") or "新剧集分镜草稿").strip()
+            raw_segments = body.get("segments")
+            raw_dialogues = body.get("dialogues")
+
+            if raw_segments is None and body.get("copy_from_episode_id"):
+                src = self._get_episode_locked(str(body["copy_from_episode_id"]))
+                raw_segments = []
+                for s in src["segments"]:
+                    ns = copy.deepcopy(s)
+                    ns["status"] = "pending"
+                    ns["actual_duration_sec"] = None
+                    ns["merged_start_sec"] = None
+                    ns["merged_end_sec"] = None
+                    ns["slice_deleted"] = False
+                    ns["video_metrics"] = {}
+                    ns["continuity_from_prev"] = {}
+                    raw_segments.append(ns)
+                raw_dialogues = []
+                for d in src["dialogues"]:
+                    nd = copy.deepcopy(d)
+                    nd["status"] = "pending"
+                    nd["actual_duration_sec"] = None
+                    nd["audio_metrics"] = {}
+                    raw_dialogues.append(nd)
+
+            if not raw_segments:
+                shot_count = max(1, min(30, int(body.get("shot_count") or 2)))
+                default_chars = [c["id"] for c in self.state["characters"][:2]] or ["linxuan"]
+                raw_segments = []
+                raw_dialogues = raw_dialogues or []
+                for i in range(1, shot_count + 1):
+                    raw_segments.append(
+                        {
+                            "idx": i,
+                            "id": f"seg_{i:02d}",
+                            "scene_group": f"{ep_id}_scene_1",
+                            "continuity_mode": "ref_only" if i == 1 else "keep_ends",
+                            "title": f"镜头 {i:02d}",
+                            "visual_prompt": f"第{next_num}集镜头{i}：灯火辉煌的大厅中，林轩沉稳步入。",
+                            "visual_prompt_en": f"Cinematic medium shot in Episode {next_num} Shot {i}, 26-year-old East Asian Dragon King Lin Xuan walks calmly across a grand golden chandelier-lit marble hall, 35mm anamorphic film lighting",
+                            "characters": list(default_chars),
+                            "frames": 33,
+                            "fps": 10,
+                            "steps": int(self.state["video_defaults"].get("steps", 20)),
+                            "seed": 8000 + next_num * 100 + i,
+                        }
+                    )
+                    if not body.get("dialogues"):
+                        raw_dialogues.append(
+                            {
+                                "id": f"line_{i:02d}_01",
+                                "seg_idx": i,
+                                "seg_id": f"seg_{i:02d}",
+                                "offset_sec": 0.2,
+                                "character_id": default_chars[0],
+                                "emotion": "calm",
+                                "temperature": 0.35,
+                                "seed": 3000 + next_num * 100 + i,
+                                "text": f"第{next_num}集镜头{i}开场对白。",
+                            }
+                        )
+
+            ep = self._normalize_episode(
+                {
+                    "id": ep_id,
+                    "number": next_num,
+                    "title": title,
+                    "subtitle": subtitle,
+                    "segments": raw_segments,
+                    "dialogues": raw_dialogues or [],
+                },
+                next_num,
+            )
+            self.state["episodes"].append(ep)
+            self._recompute_timeline(ep_id)
+            if body.get("select", True):
+                self.state["active_episode_id"] = ep_id
+            self._sync_active_episode_mirrors_locked()
+
+        self._append_event("episode", f"新建剧集 {ep_id}：{title} ({len(ep['segments'])} 镜)")
+        self._save_state()
+        return {"ok": True, "episode": copy.deepcopy(ep), "project": self.get_project_view()}
+
+    def update_episode(self, ep_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            ep = self._get_episode_locked(ep_id)
+            if "title" in body and str(body["title"]).strip():
+                ep["title"] = str(body["title"]).strip()
+            if "subtitle" in body and body["subtitle"] is not None:
+                ep["subtitle"] = str(body["subtitle"]).strip()
+            if "number" in body and body["number"] is not None:
+                ep["number"] = max(1, int(body["number"]))
+            ep["updated_at"] = now_iso()
+            self._sync_active_episode_mirrors_locked()
+            ep_snap = copy.deepcopy(ep)
+        self._append_event("episode", f"更新剧集 {ep_id}：{ep_snap['title']}")
+        self._save_state()
+        return {"ok": True, "episode": ep_snap, "project": self.get_project_view()}
+
+    def delete_episode(self, ep_id: str) -> Dict[str, Any]:
+        with self._lock:
+            if len(self.state["episodes"]) <= 1:
+                raise ValueError("至少需要保留 1 集，无法删除最后一集")
+            ep = self._get_episode_locked(ep_id)
+            self.state["episodes"] = [e for e in self.state["episodes"] if e["id"] != ep_id]
+            if self.state["active_episode_id"] == ep_id:
+                self.state["active_episode_id"] = self.state["episodes"][0]["id"]
+            # Clean episode disk directories
+            shutil.rmtree(self.segments_dir / ep_id, ignore_errors=True)
+            shutil.rmtree(self.audio_dir / ep_id, ignore_errors=True)
+            self._ep_export_mp4(ep_id).unlink(missing_ok=True)
+            self._ep_export_srt(ep_id).unlink(missing_ok=True)
+            self._sync_active_episode_mirrors_locked()
+
+        self._append_event("episode", f"已删除剧集 {ep_id} ({ep['title']})")
+        self._save_state()
+        return {"ok": True, "deleted_episode_id": ep_id, "active_episode_id": self.state["active_episode_id"], "project": self.get_project_view()}
+
+    def select_episode(self, ep_id: str) -> Dict[str, Any]:
+        with self._lock:
+            ep = self._get_episode_locked(ep_id)
+            self.state["active_episode_id"] = ep["id"]
+            self._recompute_timeline(ep["id"])
+            self._sync_active_episode_mirrors_locked()
+        self._save_state()
+        return {"ok": True, "active_episode_id": ep_id, "project": self.get_project_view()}
+
+    def add_segment(self, ep_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            ep = self._get_episode_locked(ep_id)
+            next_idx = max((int(s["idx"]) for s in ep["segments"]), default=0) + 1
+            prev_group = ep["segments"][-1].get("scene_group", f"{ep_id}_scene_1") if ep["segments"] else f"{ep_id}_scene_1"
+            raw = {
+                "idx": next_idx,
+                "id": f"seg_{next_idx:02d}",
+                "title": str(body.get("title") or f"新镜头 {next_idx:02d}").strip(),
+                "scene_group": str(body.get("scene_group") or prev_group).strip(),
+                "continuity_mode": str(body.get("continuity_mode") or ("ref_only" if next_idx == 1 else "keep_ends")),
+                "visual_prompt": str(body.get("visual_prompt") or body.get("scene_zh") or "").strip(),
+                "visual_prompt_en": str(body.get("visual_prompt_en") or body.get("prompt") or "").strip(),
+                "characters": list(body.get("characters") or ([self.state["characters"][0]["id"]] if self.state["characters"] else [])),
+                "frames": int(body.get("frames") or 33),
+                "fps": int(body.get("fps") or self.state["video_defaults"].get("fps", 10)),
+                "steps": int(body.get("steps") or self.state["video_defaults"].get("steps", 20)),
+                "seed": int(body.get("seed") or (7900 + next_idx)),
+            }
+            seg = self._normalize_segment(raw, ep_id, next_idx)
+            ep["segments"].append(seg)
+            self._recompute_timeline(ep_id)
+        self._save_state()
+        return {"ok": True, "segment": copy.deepcopy(seg), "project": self.get_project_view()}
+
+    def add_dialogue(self, ep_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            ep = self._get_episode_locked(ep_id)
+            seg_idx = int(body.get("seg_idx") or (ep["segments"][0]["idx"] if ep["segments"] else 1))
+            existing = {d["id"] for d in ep["dialogues"]}
+            seq = sum(1 for d in ep["dialogues"] if int(d["seg_idx"]) == seg_idx) + 1
+            lid = f"line_{seg_idx:02d}_{seq:02d}"
+            while lid in existing:
+                seq += 1
+                lid = f"line_{seg_idx:02d}_{seq:02d}"
+            cid = str(body.get("character_id") or (self.state["characters"][0]["id"] if self.state["characters"] else "linxuan"))
+            dl = self._normalize_dialogue(
+                {
+                    "id": lid,
+                    "seg_idx": seg_idx,
+                    "seg_id": f"seg_{seg_idx:02d}",
+                    "offset_sec": float(body.get("offset_sec") or 0.2),
+                    "character_id": cid,
+                    "emotion": str(body.get("emotion") or "neutral"),
+                    "temperature": float(body.get("temperature") or 0.35),
+                    "seed": int(body.get("seed") or (2000 + len(ep["dialogues"]) + 1)),
+                    "text": str(body.get("text") or "新台词内容。").strip(),
+                },
+                ep_id,
+            )
+            ep["dialogues"].append(dl)
+            self._recompute_timeline(ep_id)
+        self._save_state()
+        return {"ok": True, "dialogue": copy.deepcopy(dl), "project": self.get_project_view()}
+
+    # ------------------------------------------------------------------
+    # Character CRUD, Multi-Stage Config, Multi-Ref Image Upload & AI Portrait
+    # ------------------------------------------------------------------
+    def create_character(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            name = str(body.get("name") or "").strip()
+            if not name:
+                raise ValueError("角色名称不能为空")
+            existing = {c["id"] for c in self.state["characters"]}
+            raw_id = str(body.get("id") or "").strip()
+            if raw_id:
+                cid = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_id).lower()
+            else:
+                slug = re.sub(r"[^a-zA-Z0-9]+", "_", name.lower()).strip("_")
+                cid = slug or f"char_{len(existing) + 1}"
+            base_cid = cid
+            n = 2
+            while cid in existing:
+                cid = f"{base_cid}_{n}"
+                n += 1
+
+            preset_id = str(body.get("preset_id") or (self.state["voice_presets"][0]["id"] if self.state["voice_presets"] else ""))
+            pr = next((p for p in self.state["voice_presets"] if p["id"] == preset_id), None)
+            vp_zh = str(body.get("visual_prompt") or f"{name}，现代都市影视角色").strip()
+            vp_en = str(body.get("visual_prompt_en") or "").strip()
+            if not vp_en:
+                vp_en = translate_zh_to_en_prompt(vp_zh)["text_en"]
+
+            stages = body.get("stages") or [
+                {
+                    "stage_id": f"{cid}_a1",
+                    "label": "Stage A1 · 初始造型",
+                    "episode_id": "*",
+                    "start_sec": 0.0,
+                    "end_sec": None,
+                    "visual_prompt": vp_zh,
+                    "visual_prompt_en": vp_en,
+                    "ref_images": [],
+                }
+            ]
+            ch = self._normalize_character(
+                {
+                    "id": cid,
+                    "name": name,
+                    "role": str(body.get("role") or "新增角色").strip(),
+                    "color": str(body.get("color") or "#38bdf8").strip(),
+                    "visual_anchor": vp_en,
+                    "preset_id": preset_id,
+                    "voice_prompt": str(body.get("voice_prompt") or (pr["voice_prompt"] if pr else "")),
+                    "temperature": float(body.get("temperature") or (pr["default_temp"] if pr else 0.35)),
+                    "seed": int(body.get("seed") or (pr["default_seed"] if pr else 1900)),
+                    "voice_source": f"preset:{preset_id}" if preset_id else "custom_prompt",
+                    "stages": stages,
+                }
+            )
+            self.state["characters"].append(ch)
+        self._append_event("character", f"新增角色: {ch['name']} ({ch['id']})")
+        self._save_state()
+        return {"ok": True, "character": copy.deepcopy(ch), "characters": copy.deepcopy(self.state["characters"])}
+
+    def update_character(self, cid: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            ch = self._get_character_locked(cid)
+            for key in ("name", "role", "color", "visual_anchor"):
+                if key in body and body[key] is not None:
+                    ch[key] = str(body[key]).strip()
+            if "stages" in body and isinstance(body["stages"], list):
+                ch["stages"] = [self._normalize_stage(s, cid, i) for i, s in enumerate(body["stages"])]
+            ch["updated_at"] = now_iso()
+            snap = copy.deepcopy(ch)
+        self._save_state()
+        return {"ok": True, "character": snap}
+
+    def delete_character(self, cid: str) -> Dict[str, Any]:
+        with self._lock:
+            if len(self.state["characters"]) <= 1:
+                raise ValueError("至少需要保留 1 个角色")
+            ch = self._get_character_locked(cid)
+            self.state["characters"] = [c for c in self.state["characters"] if c["id"] != cid]
+            for ep in self.state["episodes"]:
+                for seg in ep["segments"]:
+                    if cid in (seg.get("characters") or []):
+                        seg["characters"] = [c for c in seg["characters"] if c != cid]
+            shutil.rmtree(self.characters_dir / cid, ignore_errors=True)
+            shutil.rmtree(self.voices_dir / cid, ignore_errors=True)
+        self._append_event("character", f"删除角色: {ch['name']} ({cid})")
+        self._save_state()
+        return {"ok": True, "deleted_character_id": cid, "characters": copy.deepcopy(self.state["characters"])}
+
+    def _get_stage_locked(self, cid: str, sid: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        ch = self._get_character_locked(cid)
+        for st in ch.get("stages") or []:
+            if st["stage_id"] == sid:
+                return ch, st
+        raise KeyError(f"Unknown stage id '{sid}' for character '{cid}'")
+
+    def add_character_stage(self, cid: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            ch = self._get_character_locked(cid)
+            stages = ch.setdefault("stages", [])
+            existing_sids = {s["stage_id"] for s in stages}
+            raw_sid = str(body.get("stage_id") or "").strip()
+            if raw_sid:
+                sid = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_sid)
+            else:
+                idx = len(stages) + 1
+                sid = f"{cid}_stage_{idx}"
+                while sid in existing_sids:
+                    idx += 1
+                    sid = f"{cid}_stage_{idx}"
+            if sid in existing_sids:
+                raise ValueError(f"Stage already exists: {sid}")
+
+            vp_zh = str(body.get("visual_prompt") or "").strip()
+            vp_en = str(body.get("visual_prompt_en") or "").strip()
+
+            st = self._normalize_stage(
+                {
+                    "stage_id": sid,
+                    "label": str(body.get("label") or f"Stage {len(stages) + 1}").strip(),
+                    "episode_id": body.get("episode_id") if body.get("episode_id") not in (None, "") else "*",
+                    "start_sec": body.get("start_sec", 0.0),
+                    "end_sec": body.get("end_sec"),
+                    "visual_prompt": vp_zh,
+                    "visual_prompt_en": vp_en,
+                    "ref_images": body.get("ref_images") or [],
+                },
+                cid,
+                len(stages),
+            )
+            stages.append(st)
+            ch["updated_at"] = now_iso()
+            ch_snap = copy.deepcopy(ch)
+            st_snap = copy.deepcopy(st)
+        self._append_event("character", f"角色 [{cid}] 新增外观阶段: {st_snap['label']} ({st_snap['episode_id']} {st_snap['start_sec']}s..{st_snap['end_sec']})")
+        self._save_state()
+        if st_snap.get("translation_dirty"):
+            self._translator_wake.set()
+        return {"ok": True, "stage": st_snap, "character": ch_snap}
+
+    def update_character_stage(self, cid: str, sid: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        needs_wake = False
+        with self._lock:
+            ch, st = self._get_stage_locked(cid, sid)
+            if "label" in body and body["label"] is not None:
+                st["label"] = str(body["label"]).strip()
+            if "episode_id" in body:
+                v = body["episode_id"]
+                st["episode_id"] = "*" if v in (None, "") else str(v).strip()
+            if "start_sec" in body and body["start_sec"] not in (None, ""):
+                st["start_sec"] = max(0.0, float(body["start_sec"]))
+            if "end_sec" in body:
+                v = body["end_sec"]
+                st["end_sec"] = None if v in (None, "") else max(st["start_sec"], float(v))
+
+            zh_changed = False
+            if "visual_prompt" in body and body["visual_prompt"] is not None:
+                new_zh = str(body["visual_prompt"]).strip()
+                if new_zh != st.get("visual_prompt", ""):
+                    zh_changed = True
+                st["visual_prompt"] = new_zh
+
+            explicit_en_provided = False
+            if "visual_prompt_en" in body and body["visual_prompt_en"] is not None:
+                new_en = str(body["visual_prompt_en"]).strip()
+                if new_en != st.get("visual_prompt_en", "") and new_en and not contains_cjk(new_en):
+                    st["visual_prompt_en"] = new_en
+                    st["translated_from_sha1"] = prompt_sha1(st.get("visual_prompt", ""))
+                    st["translation_dirty"] = False
+                    st["translation_status"] = "ready"
+                    explicit_en_provided = True
+
+            if zh_changed and not explicit_en_provided:
+                new_sha = prompt_sha1(st.get("visual_prompt", ""))
+                if new_sha != st.get("translated_from_sha1", "") or not st.get("visual_prompt_en") or contains_cjk(st.get("visual_prompt_en", "")):
+                    st["translation_dirty"] = True
+                    st["translation_status"] = "dirty"
+                    needs_wake = True
+                else:
+                    st["translation_dirty"] = False
+                    st["translation_status"] = "ready"
+
+            if "ref_images" in body and isinstance(body["ref_images"], list):
+                st["ref_images"] = [self._normalize_ref_image(r, i) for i, r in enumerate(body["ref_images"]) if extract_ref_image_rel(r)]
+            ch["updated_at"] = now_iso()
+            ch_snap = copy.deepcopy(ch)
+            st_snap = copy.deepcopy(st)
+        self._save_state()
+        if needs_wake:
+            self._translator_wake.set()
+        return {"ok": True, "stage": st_snap, "character": ch_snap}
+
+    def delete_character_stage(self, cid: str, sid: str) -> Dict[str, Any]:
+        with self._lock:
+            ch, _ = self._get_stage_locked(cid, sid)
+            if len(ch["stages"]) <= 1:
+                raise ValueError("每个角色至少保留 1 个外观阶段")
+            ch["stages"] = [s for s in ch["stages"] if s["stage_id"] != sid]
+            shutil.rmtree(self.characters_dir / cid / sid, ignore_errors=True)
+            ch["updated_at"] = now_iso()
+            ch_snap = copy.deepcopy(ch)
+        self._save_state()
+        return {"ok": True, "deleted_stage_id": sid, "character": ch_snap}
+
+    def add_stage_ref_images(
+        self,
+        cid: str,
+        sid: str,
+        uploaded_files: List[Tuple[str, bytes]],
+    ) -> Dict[str, Any]:
+        """Upload one or multiple reference images for a character stage."""
+        if not uploaded_files:
+            raise ValueError("未收到任何参考图文件")
+        with self._lock:
+            ch, st = self._get_stage_locked(cid, sid)
+            stage_dir = self.characters_dir / cid / sid
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            added: List[Dict[str, Any]] = []
+            for idx, (orig_name, raw_bytes) in enumerate(uploaded_files):
+                if not raw_bytes:
+                    continue
+                ext = Path(orig_name or "ref.png").suffix.lower()
+                if ext not in (".png", ".jpg", ".jpeg", ".webp", ".ppm", ".bmp"):
+                    ext = ".png"
+                ref_id = f"ref_{int(time.time() * 1000)}_{len(st['ref_images']) + idx + 1}"
+                fname = f"{ref_id}{ext}"
+                out_path = stage_dir / fname
+                out_path.write_bytes(raw_bytes)
+                rel = f"characters/{cid}/{sid}/{fname}"
+                is_prim = len(st["ref_images"]) == 0 and len(added) == 0
+                item = {
+                    "id": ref_id,
+                    "rel_path": rel,
+                    "filename": orig_name or fname,
+                    "is_primary": is_prim,
+                    "source": "upload",
+                    "size_bytes": len(raw_bytes),
+                    "created_at": now_iso(),
+                }
+                st["ref_images"].append(item)
+                added.append(item)
+            ch["updated_at"] = now_iso()
+            ch_snap = copy.deepcopy(ch)
+            st_snap = copy.deepcopy(st)
+        self._append_event("character", f"角色 [{cid}] 阶段 [{sid}] 上传 {len(added)} 张参考图")
+        self._save_state()
+        return {"ok": True, "added": added, "stage": st_snap, "character": ch_snap}
+
+    def set_stage_primary_ref_image(self, cid: str, sid: str, ref_id: str) -> Dict[str, Any]:
+        with self._lock:
+            ch, st = self._get_stage_locked(cid, sid)
+            found = None
+            for r in st["ref_images"]:
+                if r["id"] == ref_id:
+                    found = r
+                    r["is_primary"] = True
+                else:
+                    r["is_primary"] = False
+            if found is None:
+                raise KeyError(f"Unknown ref_image id: {ref_id}")
+            # Move primary to index 0 so primary always takes top priority
+            st["ref_images"] = [found] + [r for r in st["ref_images"] if r["id"] != ref_id]
+            ch["updated_at"] = now_iso()
+            ch_snap = copy.deepcopy(ch)
+            st_snap = copy.deepcopy(st)
+        self._save_state()
+        return {"ok": True, "stage": st_snap, "character": ch_snap}
+
+    def delete_stage_ref_image(self, cid: str, sid: str, ref_id: str) -> Dict[str, Any]:
+        with self._lock:
+            ch, st = self._get_stage_locked(cid, sid)
+            target = next((r for r in st["ref_images"] if r["id"] == ref_id), None)
+            if target is None:
+                raise KeyError(f"Unknown ref_image id: {ref_id}")
+            rel = extract_ref_image_rel(target)
+            if rel:
+                (self.studio_root / rel).unlink(missing_ok=True)
+            st["ref_images"] = [r for r in st["ref_images"] if r["id"] != ref_id]
+            if st["ref_images"] and not any(r.get("is_primary") for r in st["ref_images"]):
+                st["ref_images"][0]["is_primary"] = True
+            ch["updated_at"] = now_iso()
+            ch_snap = copy.deepcopy(ch)
+            st_snap = copy.deepcopy(st)
+        self._save_state()
+        return {"ok": True, "deleted_ref_id": ref_id, "stage": st_snap, "character": ch_snap}
+
+    def generate_stage_ref_image(self, cid: str, sid: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        """1-click local AI character portrait generation via `llmoo video --frames 1` (T2I mode)."""
+        caps = self.probe_engine()
+        if not caps["exists"] or not caps["has_video"]:
+            raise RuntimeError(f"llmoo video 引擎不可用 ({caps['llmoo_bin']})")
+        if not self.models["video_dit"]:
+            raise RuntimeError(f"未在 {self.models_dir} 找到 LTX-Video 模型权重")
+
+        with self._lock:
+            ch, st = self._get_stage_locked(cid, sid)
+            zh_src = str(body.get("prompt") or st.get("visual_prompt") or ch.get("name", "")).strip()
+            needs_tr = self._is_item_translation_dirty(st) or (bool(body.get("prompt")) and not body.get("prompt_en"))
+            base_en = str(body.get("prompt_en") or st.get("visual_prompt_en") or "").strip()
+            anchor = ch.get("visual_anchor", "")
+        if needs_tr or not base_en or contains_cjk(base_en):
+            tr_res = self._translate_prompt_with_engine(zh_src, [anchor])
+            base_en = tr_res["text_en"]
+            with self._lock:
+                ch, st = self._get_stage_locked(cid, sid)
+                if zh_src == st.get("visual_prompt", ""):
+                    st["visual_prompt_en"] = base_en
+                    st["translated_from_sha1"] = prompt_sha1(zh_src)
+                    st["translation_dirty"] = False
+                    st["translation_status"] = "ready"
+        with self._lock:
+            ch, st = self._get_stage_locked(cid, sid)
+            portrait_prompt = strip_cjk(
+                f"Cinematic character reference portrait, crisp upper-body studio portrait facing camera, {base_en}, "
+                f"{self.state.get('global_style_prompt', '')}"
+            )
+            neg_prompt = self.state.get("negative_prompt", "")
+            vdef = self.state["video_defaults"]
+            width = int(body.get("width") or vdef.get("width", 512))
+            height = int(body.get("height") or vdef.get("height", 320))
+            is_distilled = self._is_distilled_video_model()
+            steps = int(body.get("steps") or (8 if is_distilled else 20))
+            seed = int(body["seed"]) if body.get("seed") is not None else (int(time.time() * 1000) % 1000000)
+
+        stage_dir = self.characters_dir / cid / sid
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        ref_id = f"ai_ref_{seed}_{int(time.time())}"
+        out_png = stage_dir / f"{ref_id}.png"
+        tmp_out = stage_dir / f"{ref_id}.tmp.png"
+        tmp_out.unlink(missing_ok=True)
+
+        cmd = [
+            self.llmoo_bin,
+            "video",
+            "-m",
+            self.models["video_dit"],
+            "--arch",
+            "ltx_video",
+            "-p",
+            portrait_prompt,
+            "--size",
+            f"{width}x{height}",
+            "--frames",
+            "1",
+            "--steps",
+            str(steps),
+            "--seed",
+            str(seed),
+            "-o",
+            str(tmp_out),
+        ]
+        if is_distilled:
+            cmd += ["--distilled", "--scheduler", "ltx_distilled", "--cfg", "1.0"]
+        else:
+            cmd += ["--scheduler", "euler", "--cfg", str(float(vdef.get("cfg", 3.0)))]
+        if self.backend and self.backend != "auto":
+            cmd += ["--backend", self.backend]
+        if neg_prompt:
+            cmd += ["--negative-prompt", neg_prompt]
+        if self.models["text_encoder"]:
+            cmd += ["--t5", self.models["text_encoder"]]
+        if self.models["video_vae"]:
+            cmd += ["--vae", self.models["video_vae"]]
+        if caps.get("has_max_prompt_tokens"):
+            cmd += ["--max-prompt-tokens", "4096"]
+
+        t0 = time.time()
+        rc, log_tail = self._run_subprocess(cmd, timeout_sec=600)
+        elapsed_ms = (time.time() - t0) * 1000.0
+        if rc != 0 or not tmp_out.is_file() or tmp_out.stat().st_size < 64:
+            tmp_out.unlink(missing_ok=True)
+            err = (log_tail.strip().splitlines()[-1] if log_tail.strip() else f"rc={rc}")[:240]
+            raise RuntimeError(f"本地 AI 肖像生成失败: {err}")
+
+        # Verify PNG magic; if engine wrote MP4 container, extract frame 0 via ffmpeg
+        magic = tmp_out.read_bytes()[:8]
+        if magic.startswith(b"\x89PNG"):
+            os.replace(tmp_out, out_png)
+        elif shutil.which("ffmpeg"):
+            ff = subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", str(tmp_out), "-frames:v", "1", str(out_png)],
+                capture_output=True,
+                timeout=30,
+            )
+            tmp_out.unlink(missing_ok=True)
+            if ff.returncode != 0 or not out_png.is_file():
+                raise RuntimeError("AI 肖像帧提取失败")
+        else:
+            os.replace(tmp_out, out_png)
+
+        with self._lock:
+            ch, st = self._get_stage_locked(cid, sid)
+            rel = f"characters/{cid}/{sid}/{out_png.name}"
+            is_prim = len(st["ref_images"]) == 0 or bool(body.get("set_primary", False))
+            if is_prim:
+                for r in st["ref_images"]:
+                    r["is_primary"] = False
+            item = {
+                "id": ref_id,
+                "rel_path": rel,
+                "filename": out_png.name,
+                "is_primary": is_prim,
+                "source": "ai_generated",
+                "seed": seed,
+                "generation_ms": round(elapsed_ms, 1),
+                "size_bytes": out_png.stat().st_size,
+                "created_at": now_iso(),
+            }
+            if is_prim:
+                st["ref_images"].insert(0, item)
+            else:
+                st["ref_images"].append(item)
+            ch["updated_at"] = now_iso()
+            ch_snap = copy.deepcopy(ch)
+            st_snap = copy.deepcopy(st)
+
+        self._append_event("character", f"AI 生成角色参考图 [{cid}/{sid}] ({elapsed_ms/1000:.2f}s, seed={seed})")
+        self._save_state()
+        return {"ok": True, "ref_image": item, "stage": st_snap, "character": ch_snap}
+
+    # ------------------------------------------------------------------
     # Job Queue Management
     # ------------------------------------------------------------------
     def enqueue_job(self, job: Dict[str, Any]) -> Dict[str, Any]:
@@ -907,6 +2220,7 @@ class DragonStudioEngine:
         job.setdefault("job_id", f"job_{int(time.time() * 1000)}")
         job.setdefault("created_at", now_iso())
         with self._lock:
+            job.setdefault("episode_id", self.state["active_episode_id"])
             self._cancel_event.clear()
             self._job_queue.put(job)
             if self.state.get("job", {}).get("status") != "running":
@@ -914,12 +2228,13 @@ class DragonStudioEngine:
                     "status": "queued",
                     "job_id": job["job_id"],
                     "type": job["type"],
+                    "episode_id": job["episode_id"],
                     "progress": 0.0,
                     "detail": f"任务已入队: {job['type']}",
                     "updated_at": now_iso(),
                 }
         self._save_state()
-        return {"ok": True, "job_id": job["job_id"], "type": job["type"]}
+        return {"ok": True, "job_id": job["job_id"], "type": job["type"], "episode_id": job["episode_id"]}
 
     def _set_job_progress(self, status: str, progress: float, detail: str, extra: Optional[Dict[str, Any]] = None) -> None:
         with self._lock:
@@ -941,6 +2256,7 @@ class DragonStudioEngine:
                     "status": "running",
                     "job_id": job.get("job_id", ""),
                     "type": job.get("type", ""),
+                    "episode_id": job.get("episode_id", self.state["active_episode_id"]),
                     "progress": 0.0,
                     "detail": f"正在执行: {job.get('type', '')}",
                     "started_at": now_iso(),
@@ -991,7 +2307,7 @@ class DragonStudioEngine:
                 self._job_queue.task_done()
 
     # ------------------------------------------------------------------
-    # Low-Level Subprocess Runners (100% llmoo!)
+    # Low-Level Subprocess Runner
     # ------------------------------------------------------------------
     def _run_subprocess(
         self,
@@ -1002,7 +2318,6 @@ class DragonStudioEngine:
         env = os.environ.copy()
         if self.backend and self.backend != "auto":
             env["LLMOO_BACKEND"] = self.backend
-        # Ensure dynamic backend plugins next to llmoo binary are discoverable
         bin_dir = str(Path(self.llmoo_bin).parent)
         ld_key = "DYLD_LIBRARY_PATH" if platform.system() == "Darwin" else "LD_LIBRARY_PATH"
         existing_ld = env.get(ld_key, "")
@@ -1049,16 +2364,386 @@ class DragonStudioEngine:
                 if self._active_proc is proc:
                     self._active_proc = None
 
-    def _build_full_prompt(self, seg: Dict[str, Any]) -> str:
-        base = seg["prompt"].strip()
-        style = self.state.get("global_style_prompt", "").strip()
-        if style and style.lower() not in base.lower():
-            return f"{base}, {style}"
-        return base
+    # ------------------------------------------------------------------
+    # Character Stage Prompt + Multi-Ref Image Collection & Boundary Helpers
+    # ------------------------------------------------------------------
+    def _collect_segment_character_conditioning_locked(
+        self,
+        ep_id: str,
+        seg: Dict[str, Any],
+        max_refs: int = 4,
+    ) -> Tuple[List[str], List[Path], List[Dict[str, Any]]]:
+        """Resolve all participating characters' active stage visual_prompt_en & up to 4 ref_image paths."""
+        ts_sec = float(seg.get("global_start") or 0.0)
+        char_map = {c["id"]: c for c in self.state["characters"]}
+        anchors: List[str] = []
+        resolved_meta: List[Dict[str, Any]] = []
+        primary_paths: List[Path] = []
+        extra_paths: List[Path] = []
+        seen_paths: set[str] = set()
 
+        for cid in seg.get("characters") or []:
+            ch = char_map.get(cid)
+            if not ch:
+                continue
+            st = resolve_character_stage(ch, ep_id, ts_sec)
+            vp_en = str(st.get("visual_prompt_en") or ch.get("visual_anchor") or "").strip()
+            if vp_en and contains_cjk(vp_en):
+                vp_en = translate_zh_to_en_prompt(vp_en)["text_en"]
+            if vp_en:
+                anchors.append(vp_en)
+
+            st_refs = list(st.get("ref_images") or [])
+            # Put primary first
+            st_refs.sort(key=lambda r: (0 if (isinstance(r, dict) and r.get("is_primary")) else 1))
+            char_ref_rels: List[str] = []
+            picked_primary = False
+            for r in st_refs:
+                rel = extract_ref_image_rel(r)
+                if not rel:
+                    continue
+                abs_p = (self.studio_root / rel) if not os.path.isabs(rel) else Path(rel)
+                if not abs_p.is_file():
+                    continue
+                key = str(abs_p.resolve())
+                if key in seen_paths:
+                    continue
+                seen_paths.add(key)
+                char_ref_rels.append(rel)
+                if not picked_primary:
+                    primary_paths.append(abs_p)
+                    picked_primary = True
+                else:
+                    extra_paths.append(abs_p)
+
+            resolved_meta.append(
+                {
+                    "character_id": cid,
+                    "character_name": ch.get("name", cid),
+                    "stage_id": st.get("stage_id", ""),
+                    "stage_label": st.get("label", ""),
+                    "episode_id": st.get("episode_id", "*"),
+                    "ref_images": char_ref_rels,
+                }
+            )
+
+        selected_paths = (primary_paths + extra_paths)[:max_refs]
+        return anchors, selected_paths, resolved_meta
+
+    def _build_full_prompt(
+        self,
+        seg: Dict[str, Any],
+        char_anchors: Optional[List[str]] = None,
+    ) -> str:
+        """Build pure-English T5-v1.1-XXL prompt (guaranteed ZERO CJK characters)."""
+        raw_en = str(seg.get("visual_prompt_en") or seg.get("prompt") or "").strip()
+        raw_zh = str(seg.get("visual_prompt") or seg.get("scene_zh") or "").strip()
+
+        if not raw_en or contains_cjk(raw_en):
+            tr = translate_zh_to_en_prompt(raw_zh or raw_en, char_anchors)
+            base = tr["text_en"]
+        else:
+            base = raw_en
+
+        parts = [base]
+        low_base = base.lower()
+        for anc in (char_anchors or []):
+            clean_anc = strip_cjk(anc)
+            # Add character stage visual anchor if its core signature isn't already present
+            if clean_anc and clean_anc[:36].lower() not in low_base:
+                parts.append(clean_anc)
+        style = strip_cjk(self.state.get("global_style_prompt", "").strip())
+        if style and style.lower() not in low_base:
+            parts.append(style)
+        return strip_cjk(", ".join(p for p in parts if p))
+
+    def _extract_jpeg_thumb(self, video_path: Path, thumb_jpg: Path) -> bool:
+        if not video_path.is_file() or not shutil.which("ffmpeg"):
+            return False
+        thumb_jpg.parent.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(video_path), "-frames:v", "1", "-vf", "scale=256:-1", "-q:v", "4", str(thumb_jpg)],
+            capture_output=True,
+            timeout=15,
+        )
+        return r.returncode == 0 and thumb_jpg.is_file()
+
+    def _ensure_neighbor_boundary_frame(
+        self,
+        ep_id: str,
+        neighbor_seg: Dict[str, Any],
+        which: str,
+    ) -> Optional[Path]:
+        """Auto-restore neighbor's boundary frame PNG from exports/<ep_id>.mp4 if slice_deleted."""
+        rel = neighbor_seg["tail_thumb_rel"] if which == "tail" else neighbor_seg["head_thumb_rel"]
+        out_png = self.studio_root / rel
+        if out_png.is_file() and out_png.stat().st_size > 64:
+            return out_png
+
+        # First check if loose mp4 still exists
+        loose_mp4 = self.studio_root / neighbor_seg["video_rel"]
+        if loose_mp4.is_file() and loose_mp4.stat().st_size > 512:
+            ht = self.studio_root / neighbor_seg["head_thumb_rel"]
+            tt = self.studio_root / neighbor_seg["tail_thumb_rel"]
+            extract_boundary_thumbnails(loose_mp4, ht, tt)
+            return out_png if out_png.is_file() else None
+
+        # Auto-restore boundary frame from exports/<ep_id>.mp4 using saved merged timestamps!
+        exp_mp4 = self._ep_export_mp4(ep_id)
+        m_start = neighbor_seg.get("merged_start_sec")
+        m_end = neighbor_seg.get("merged_end_sec")
+        if not (exp_mp4.is_file() and m_start is not None and m_end is not None and shutil.which("ffmpeg")):
+            return None
+
+        ts = max(float(m_start), float(m_end) - 0.08) if which == "tail" else max(0.0, float(m_start))
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        ff = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-ss",
+                f"{ts:.4f}",
+                "-i",
+                str(exp_mp4),
+                "-frames:v",
+                "1",
+                str(out_png),
+            ],
+            capture_output=True,
+            timeout=20,
+        )
+        if ff.returncode == 0 and out_png.is_file() and out_png.stat().st_size > 64:
+            self._append_event(
+                "restore",
+                f"自动从 exports/{ep_id}.mp4 ({ts:.2f}s) 还原相邻镜头 {neighbor_seg['id']} {'尾' if which == 'tail' else '首'}帧用于连续重绘",
+            )
+            return out_png
+        return None
+
+    def _same_scene_group(self, seg_a: Optional[Dict[str, Any]], seg_b: Optional[Dict[str, Any]]) -> bool:
+        if not seg_a or not seg_b:
+            return False
+        ga = str(seg_a.get("scene_group") or "").strip()
+        gb = str(seg_b.get("scene_group") or "").strip()
+        if not ga and not gb:
+            return True
+        return ga == gb
+
+    # ------------------------------------------------------------------
+    # Background Idle Async Translator + Pre-Render Ensure-Translated Gate
+    # ------------------------------------------------------------------
+    def _is_gpu_busy(self) -> bool:
+        with self._lock:
+            if self._current_job is not None or not self._job_queue.empty():
+                return True
+        with self._proc_lock:
+            if self._active_proc is not None:
+                return True
+        return False
+
+    def _is_item_translation_dirty(self, item: Dict[str, Any]) -> bool:
+        zh = str(item.get("visual_prompt") or "").strip()
+        en = str(item.get("visual_prompt_en") or "").strip()
+        if not zh:
+            return False
+        if item.get("translation_dirty"):
+            return True
+        if not en or contains_cjk(en):
+            return True
+        if item.get("translated_from_sha1") != prompt_sha1(zh):
+            return True
+        return False
+
+    def _get_translator_status_locked(self) -> Dict[str, Any]:
+        dirty_segs = 0
+        dirty_stages = 0
+        for ep in self.state.get("episodes") or []:
+            for s in ep.get("segments") or []:
+                if self._is_item_translation_dirty(s):
+                    dirty_segs += 1
+        for ch in self.state.get("characters") or []:
+            for st in ch.get("stages") or []:
+                if self._is_item_translation_dirty(st):
+                    dirty_stages += 1
+        return {
+            "enabled": self.enable_idle_translator,
+            "dirty_segments": dirty_segs,
+            "dirty_stages": dirty_stages,
+            "dirty_total": dirty_segs + dirty_stages,
+            "active_item": self._translator_active_item or "",
+            "gpu_busy_yielding": self._is_gpu_busy(),
+            "translator_model": self.models.get("translator_model", ""),
+        }
+
+    def _translate_prompt_with_engine(
+        self,
+        zh_text: str,
+        character_anchors: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        return translate_zh_to_en_prompt(
+            zh_text,
+            character_anchors=character_anchors,
+            llmoo_bin=self.llmoo_bin,
+            translator_model=self.models.get("translator_model", ""),
+            backend=self.backend,
+        )
+
+    def _find_next_dirty_item_locked(self) -> Optional[Tuple[str, Tuple[Any, ...], str, str]]:
+        """Find next dirty character stage or video segment to translate when GPU is idle."""
+        active_ep_id = self.state.get("active_episode_id")
+        eps_ordered = sorted(
+            self.state.get("episodes") or [],
+            key=lambda e: (0 if e["id"] == active_ep_id else 1, e["id"]),
+        )
+        for ch in self.state.get("characters") or []:
+            for st in ch.get("stages") or []:
+                if self._is_item_translation_dirty(st):
+                    zh = str(st.get("visual_prompt") or "").strip()
+                    return ("stage", (ch["id"], st["stage_id"]), zh, prompt_sha1(zh))
+        for ep in eps_ordered:
+            for seg in ep.get("segments") or []:
+                if self._is_item_translation_dirty(seg):
+                    zh = str(seg.get("visual_prompt") or "").strip()
+                    return ("segment", (ep["id"], int(seg["idx"])), zh, prompt_sha1(zh))
+        return None
+
+    def _translate_one_dirty_item(self, allow_when_busy: bool = False) -> bool:
+        """Translate a single dirty segment or character stage. Returns True if work was performed."""
+        if not allow_when_busy and self._is_gpu_busy():
+            return False
+
+        with self._lock:
+            found = self._find_next_dirty_item_locked()
+            if not found:
+                return False
+            kind, key, orig_zh, orig_sha = found
+            if kind == "stage":
+                cid, sid = key
+                _, st = self._get_stage_locked(cid, sid)
+                st["translation_status"] = "translating"
+                label = f"stage:{cid}/{sid}"
+            else:
+                ep_id, seg_idx = key
+                seg = self._get_segment_locked(seg_idx, ep_id)
+                seg["translation_status"] = "translating"
+                label = f"segment:{ep_id}/seg_{seg_idx:02d}"
+            self._translator_active_item = label
+
+        try:
+            res = self._translate_prompt_with_engine(orig_zh)
+            en_text = res["text_en"]
+            src_tag = res["source"]
+            with self._lock:
+                if kind == "stage":
+                    try:
+                        _, st = self._get_stage_locked(key[0], key[1])
+                    except KeyError:
+                        return False
+                    if prompt_sha1(st.get("visual_prompt", "")) == orig_sha:
+                        st["visual_prompt_en"] = en_text
+                        st["translated_from_sha1"] = orig_sha
+                        st["translation_dirty"] = False
+                        st["translation_status"] = "ready"
+                    else:
+                        st["translation_dirty"] = True
+                        st["translation_status"] = "dirty"
+                else:
+                    try:
+                        seg = self._get_segment_locked(key[1], key[0])
+                    except KeyError:
+                        return False
+                    if prompt_sha1(seg.get("visual_prompt", "")) == orig_sha:
+                        seg["visual_prompt_en"] = en_text
+                        seg["prompt"] = en_text
+                        seg["translated_from_sha1"] = orig_sha
+                        seg["translation_dirty"] = False
+                        seg["translation_status"] = "ready"
+                    else:
+                        seg["translation_dirty"] = True
+                        seg["translation_status"] = "dirty"
+            self._append_event("translator", f"空闲后台翻译完成 {label} ({src_tag})")
+            self._save_state()
+            return True
+        finally:
+            self._translator_active_item = None
+
+    def _idle_translator_loop(self) -> None:
+        while not self._translator_stop.is_set():
+            if self._is_gpu_busy():
+                self._translator_wake.wait(timeout=self.idle_translator_poll_sec)
+                self._translator_wake.clear()
+                continue
+            try:
+                did_work = self._translate_one_dirty_item(allow_when_busy=False)
+            except Exception:
+                did_work = False
+            if not did_work:
+                self._translator_wake.wait(timeout=self.idle_translator_poll_sec)
+                self._translator_wake.clear()
+
+    def _ensure_segment_and_stages_translated(self, ep_id: str, seg_idx: int) -> None:
+        """Pre-render synchronous gate: translate seg & participating active stages if still dirty."""
+        to_translate_stages: List[Tuple[str, str, str, str]] = []
+        seg_need: Optional[Tuple[str, str]] = None
+
+        with self._lock:
+            self._recompute_timeline(ep_id)
+            seg = self._get_segment_locked(seg_idx, ep_id)
+            ts_sec = float(seg.get("global_start") or 0.0)
+            char_map = {c["id"]: c for c in self.state["characters"]}
+            for cid in seg.get("characters") or []:
+                ch = char_map.get(cid)
+                if not ch:
+                    continue
+                st = resolve_character_stage(ch, ep_id, ts_sec)
+                if self._is_item_translation_dirty(st):
+                    zh = str(st.get("visual_prompt") or "").strip()
+                    to_translate_stages.append((cid, st["stage_id"], zh, prompt_sha1(zh)))
+            if self._is_item_translation_dirty(seg):
+                zh = str(seg.get("visual_prompt") or seg.get("scene_zh") or "").strip()
+                seg_need = (zh, prompt_sha1(zh))
+
+        changed = False
+        for cid, sid, zh, sha in to_translate_stages:
+            res = self._translate_prompt_with_engine(zh)
+            with self._lock:
+                try:
+                    _, st = self._get_stage_locked(cid, sid)
+                    if prompt_sha1(st.get("visual_prompt", "")) == sha:
+                        st["visual_prompt_en"] = res["text_en"]
+                        st["translated_from_sha1"] = sha
+                        st["translation_dirty"] = False
+                        st["translation_status"] = "ready"
+                        changed = True
+                except KeyError:
+                    pass
+
+        if seg_need is not None:
+            zh, sha = seg_need
+            res = self._translate_prompt_with_engine(zh)
+            with self._lock:
+                seg = self._get_segment_locked(seg_idx, ep_id)
+                if prompt_sha1(seg.get("visual_prompt", "")) == sha:
+                    seg["visual_prompt_en"] = res["text_en"]
+                    seg["prompt"] = res["text_en"]
+                    seg["translated_from_sha1"] = sha
+                    seg["translation_dirty"] = False
+                    seg["translation_status"] = "ready"
+                    changed = True
+
+        if changed:
+            self._append_event("translator", f"生成前同步翻译完成 [{ep_id}/seg_{seg_idx:02d}]（含出场角色当前阶段）")
+            self._save_state()
+
+    # ------------------------------------------------------------------
+    # Video Segment Generation (Scene-Aware Continuity + Multi-Ref Guides)
+    # ------------------------------------------------------------------
     def _generate_one_segment(
         self,
         seg_idx: int,
+        episode_id: Optional[str] = None,
         init_first_lat: Optional[Path] = None,
         init_last_lat: Optional[Path] = None,
         init_first_frame: Optional[Path] = None,
@@ -1073,9 +2758,15 @@ class DragonStudioEngine:
         if not self.models["video_dit"]:
             raise RuntimeError(f"未在 {self.models_dir} 找到 LTX-Video-2B 模型权重。")
 
+        target_ep = episode_id or self.state["active_episode_id"]
+        self._ensure_segment_and_stages_translated(target_ep, seg_idx)
+
         is_distilled = self._is_distilled_video_model()
         with self._lock:
-            seg = self._get_segment_locked(seg_idx)
+            ep = self._get_episode_locked(episode_id)
+            ep_id = ep["id"]
+            self._recompute_timeline(ep_id)
+            seg = self._get_segment_locked(seg_idx, ep_id)
             seg["status"] = "generating"
             seg["error"] = ""
             vdef = self.state["video_defaults"]
@@ -1099,17 +2790,35 @@ class DragonStudioEngine:
                 raw_tc = float(vdef.get("teacache", 0.05))
                 teacache = 0.05 if (vdef.get("distilled") is True and raw_tc >= 0.14) else raw_tc
             b_strength = float(seg.get("boundary_strength") or vdef.get("boundary_strength", 0.92))
-            prompt = self._build_full_prompt(seg)
+            char_anchors, ref_paths, resolved_meta = self._collect_segment_character_conditioning_locked(ep_id, seg, max_refs=4)
+            prompt = self._build_full_prompt(seg, char_anchors)
             neg_prompt = self.state.get("negative_prompt", "")
             seg_id = seg["id"]
+            seg_title = seg["title"]
+            prev_seg = self._find_segment_locked(seg_idx - 1, ep_id) if seg_idx > 1 else None
+            next_seg = self._find_segment_locked(seg_idx + 1, ep_id)
+            same_prev_scene = self._same_scene_group(prev_seg, seg)
+            same_next_scene = self._same_scene_group(seg, next_seg)
+            seg_cont = str(seg.get("continuity_mode") or "keep_ends")
+            n_segs_ep = len(ep["segments"])
         self._save_state()
 
-        out_mp4 = self.segments_dir / f"{seg_id}.mp4"
-        tmp_mp4 = self.segments_dir / f"{seg_id}.tmp.mp4"
-        head_lat = self.segments_dir / f"{seg_id}.head.lat"
-        tail_lat = self.segments_dir / f"{seg_id}.tail.lat"
-        tmp_head_lat = self.segments_dir / f"{seg_id}.head.tmp.lat"
-        tmp_tail_lat = self.segments_dir / f"{seg_id}.tail.tmp.lat"
+        # Scene-Aware Continuity Gate:
+        # NEVER paste previous shot's latent/frame across a hard scene cut (different scene_group) or ref_only mode!
+        if mode_label == "ref_only" or seg_cont == "ref_only" or not same_prev_scene:
+            init_first_lat = None
+            init_first_frame = None
+        if mode_label == "ref_only" or not same_next_scene or (next_seg and next_seg.get("continuity_mode") == "ref_only"):
+            init_last_lat = None
+            init_last_frame = None
+
+        seg_dir = self._ep_segments_dir(ep_id)
+        out_mp4 = seg_dir / f"{seg_id}.mp4"
+        tmp_mp4 = seg_dir / f"{seg_id}.tmp.mp4"
+        head_lat = seg_dir / f"{seg_id}.head.lat"
+        tail_lat = seg_dir / f"{seg_id}.tail.lat"
+        tmp_head_lat = seg_dir / f"{seg_id}.head.tmp.lat"
+        tmp_tail_lat = seg_dir / f"{seg_id}.tail.tmp.lat"
         for p in (tmp_mp4, tmp_head_lat, tmp_tail_lat):
             if p.exists():
                 p.unlink()
@@ -1153,18 +2862,38 @@ class DragonStudioEngine:
             cmd += ["--t5", self.models["text_encoder"]]
         if self.models["video_vae"]:
             cmd += ["--vae", self.models["video_vae"]]
+        if caps.get("has_max_prompt_tokens"):
+            cmd += ["--max-prompt-tokens", "4096"]
 
+        # Pass character/stage multi-reference image guides (up to 4)
+        used_ref_paths: List[str] = []
+        if ref_paths and caps.get("has_ref_image"):
+            for rp in ref_paths[:4]:
+                cmd += ["--ref-image", str(rp)]
+                try:
+                    used_ref_paths.append(str(rp.relative_to(self.studio_root)))
+                except ValueError:
+                    used_ref_paths.append(str(rp))
+
+        used_first_lat = False
+        used_last_lat = False
+        used_first_frame = False
+        used_last_frame = False
         if caps["has_continuity_latents"]:
             cmd += ["--save-head-latent", str(tmp_head_lat), "--save-tail-latent", str(tmp_tail_lat)]
             if init_first_lat and init_first_lat.is_file():
                 cmd += ["--init-first-latent", str(init_first_lat)]
+                used_first_lat = True
             elif init_first_frame and init_first_frame.is_file() and caps.get("has_init_first_frame"):
                 cmd += ["--init-first-frame", str(init_first_frame)]
+                used_first_frame = True
             if init_last_lat and init_last_lat.is_file() and caps.get("has_last_latent"):
                 cmd += ["--init-last-latent", str(init_last_lat)]
+                used_last_lat = True
             elif init_last_frame and init_last_frame.is_file() and caps.get("has_init_last_frame"):
                 cmd += ["--init-last-frame", str(init_last_frame)]
-            if caps.get("has_boundary_strength") and (init_first_lat or init_last_lat or init_first_frame or init_last_frame):
+                used_last_frame = True
+            if caps.get("has_boundary_strength") and (used_first_lat or used_last_lat or used_first_frame or used_last_frame):
                 cmd += ["--boundary-strength", str(b_strength)]
 
         step_re = re.compile(r"\[step\s+(\d+)\s*/\s*(\d+)\]")
@@ -1177,7 +2906,7 @@ class DragonStudioEngine:
                 self._set_job_progress(
                     "running",
                     frac,
-                    f"视频 {seg_id} ({seg['title']}) · Step {cur_s}/{tot_s}",
+                    f"[{ep_id}] 视频 {seg_id} ({seg_title}) · Step {cur_s}/{tot_s}",
                     {"active_segment": seg_idx, "active_step": cur_s, "total_steps": tot_s},
                 )
 
@@ -1190,8 +2919,8 @@ class DragonStudioEngine:
                 if p.exists():
                     p.unlink()
             with self._lock:
-                seg = self._get_segment_locked(seg_idx)
-                seg["status"] = "ready" if out_mp4.is_file() else "pending"
+                seg = self._get_segment_locked(seg_idx, ep_id)
+                seg["status"] = "ready" if (out_mp4.is_file() or seg.get("slice_deleted")) else "pending"
             self._save_state()
             return
 
@@ -1201,14 +2930,13 @@ class DragonStudioEngine:
                     p.unlink()
             err_msg = (log_tail.strip().splitlines()[-1] if log_tail.strip() else f"exit code {rc}")[:240]
             with self._lock:
-                seg = self._get_segment_locked(seg_idx)
+                seg = self._get_segment_locked(seg_idx, ep_id)
                 seg["status"] = "failed"
                 seg["error"] = err_msg
             self._save_state()
-            raise RuntimeError(f"llmoo video 失败 ({seg_id}, rc={rc}): {err_msg}")
+            raise RuntimeError(f"llmoo video 失败 ({ep_id}/{seg_id}, rc={rc}): {err_msg}")
 
-        # Re-encode to browser-universal H.264 yuv420p +faststart if needed so <video> Range seek is instant!
-        fast_mp4 = self.segments_dir / f"{seg_id}.h264.tmp.mp4"
+        fast_mp4 = seg_dir / f"{seg_id}.h264.tmp.mp4"
         if shutil.which("ffmpeg"):
             ff = subprocess.run(
                 [
@@ -1248,62 +2976,79 @@ class DragonStudioEngine:
         if tmp_tail_lat.is_file():
             os.replace(tmp_tail_lat, tail_lat)
 
-        # Mathematical verification (zero vision!) + browser timeline thumbnails
         vm = analyze_video_math(out_mp4)
-        ht = self.studio_root / f"segments/{seg_id}_head.png"
-        tt = self.studio_root / f"segments/{seg_id}_tail.png"
+        ht = seg_dir / f"{seg_id}_head.png"
+        tt = seg_dir / f"{seg_id}_tail.png"
+        thumb_jpg = seg_dir / f"{seg_id}.thumb.jpg"
         extract_boundary_thumbnails(out_mp4, ht, tt)
+        self._extract_jpeg_thumb(out_mp4, thumb_jpg)
 
         cont_prev: Dict[str, Any] = {}
         frame_prev: Dict[str, Any] = {}
         if seg_idx > 1:
             prev_id = f"seg_{seg_idx - 1:02d}"
-            prev_tail_lat = self.segments_dir / f"{prev_id}.tail.lat"
-            prev_mp4 = self.segments_dir / f"{prev_id}.mp4"
+            prev_tail_lat = seg_dir / f"{prev_id}.tail.lat"
+            prev_mp4 = seg_dir / f"{prev_id}.mp4"
             if prev_tail_lat.is_file() and head_lat.is_file():
                 cont_prev = compute_latent_continuity(prev_tail_lat, head_lat)
             if prev_mp4.is_file():
                 frame_prev = compute_boundary_frame_l1(prev_mp4, out_mp4)
 
-        # If next segment already exists (e.g. keep_ends), recompute its continuity from this segment's new tail!
         cont_next: Optional[Dict[str, Any]] = None
         frame_next: Optional[Dict[str, Any]] = None
-        if seg_idx < len(self.state["segments"]):
+        if seg_idx < n_segs_ep:
             next_id = f"seg_{seg_idx + 1:02d}"
-            next_head_lat = self.segments_dir / f"{next_id}.head.lat"
-            next_mp4 = self.segments_dir / f"{next_id}.mp4"
+            next_head_lat = seg_dir / f"{next_id}.head.lat"
+            next_mp4 = seg_dir / f"{next_id}.mp4"
             if tail_lat.is_file() and next_head_lat.is_file():
                 cont_next = compute_latent_continuity(tail_lat, next_head_lat)
             if next_mp4.is_file():
                 frame_next = compute_boundary_frame_l1(out_mp4, next_mp4)
 
         with self._lock:
-            seg = self._get_segment_locked(seg_idx)
+            seg = self._get_segment_locked(seg_idx, ep_id)
             seg["status"] = "ready"
+            seg["slice_deleted"] = False
             seg["actual_duration_sec"] = vm.get("duration_sec") or seg["duration_sec"]
             seg["video_metrics"] = vm
             seg["continuity_from_prev"] = cont_prev
             seg["frame_boundary_from_prev"] = frame_prev
+            seg["last_ref_images"] = used_ref_paths
+            seg["last_resolved_stages"] = resolved_meta
+            seg["last_continuity_applied"] = {
+                "same_prev_scene": same_prev_scene,
+                "same_next_scene": same_next_scene,
+                "used_first_latent": used_first_lat,
+                "used_last_latent": used_last_lat,
+                "used_first_frame": used_first_frame,
+                "used_last_frame": used_last_frame,
+                "ref_image_count": len(used_ref_paths),
+            }
             seg["generation_ms"] = round(elapsed_ms, 1)
             seg["engine_sha"] = caps.get("sha256", "")
             seg["last_mode"] = mode_label
             seg["updated_at"] = now_iso()
             seg["error"] = ""
             if cont_next is not None or frame_next is not None:
-                nseg = self._get_segment_locked(seg_idx + 1)
-                if cont_next is not None:
-                    nseg["continuity_from_prev"] = cont_next
-                if frame_next is not None:
-                    nseg["frame_boundary_from_prev"] = frame_next
-            self._recompute_timeline()
+                nseg = self._find_segment_locked(seg_idx + 1, ep_id)
+                if nseg:
+                    if cont_next is not None:
+                        nseg["continuity_from_prev"] = cont_next
+                    if frame_next is not None:
+                        nseg["frame_boundary_from_prev"] = frame_next
+            self._recompute_timeline(ep_id)
 
         l2_str = f" L2={cont_prev['l2_distance']}" if cont_prev.get("available") else ""
+        ref_str = f" refs={len(used_ref_paths)}" if used_ref_paths else ""
         self._append_event(
             "video",
-            f"完成镜头 {seg_id} ({elapsed_ms/1000:.2f}s, std={vm.get('pixel_std_avg')}, motion={vm.get('temporal_motion_l1')}{l2_str})",
+            f"[{ep_id}] 完成镜头 {seg_id} ({elapsed_ms/1000:.2f}s, std={vm.get('pixel_std_avg')}, motion={vm.get('temporal_motion_l1')}{l2_str}{ref_str})",
         )
         self._save_state()
 
+    # ------------------------------------------------------------------
+    # TTS Synthesis (Consistent Character SpeakerProfile Across Episodes)
+    # ------------------------------------------------------------------
     def _run_llmoo_tts_raw(
         self,
         text: str,
@@ -1318,18 +3063,14 @@ class DragonStudioEngine:
     ) -> Tuple[float, Dict[str, Any]]:
         caps = self.probe_engine()
         if not caps["exists"] or not caps["has_tts"]:
-            raise RuntimeError(f"llmoo tts 引擎尚未就绪 ({caps['llmoo_bin']})，等待 @continuity-tts-engine 合入并热更新。")
+            raise RuntimeError(f"llmoo tts 引擎尚未就绪 ({caps['llmoo_bin']})。")
         if not (self.models["tts_model"] and self.models["tts_vocoder"]):
             raise RuntimeError(
                 f"未在 {self.models_dir} 找到 OuteTTS-0.3-500M 或 WavTokenizer-Large-75-F16.gguf 权重。"
             )
 
         out_wav.parent.mkdir(parents=True, exist_ok=True)
-        tmp_wav = out_wav.with_suffix(".tmp.wav")
-        tmp_wav.unlink(missing_ok=True)
-
         tf = caps["tts_flags"]
-        # Auto-retry up to 3 attempts if neural TTS hits an EOS-miss/low-activity stall (active_ratio < 0.35 or excessive length)
         max_expected_dur = max(5.5, len(text) * 0.42 + 1.5)
         best_tmp: Optional[Path] = None
         best_am: Optional[Dict[str, Any]] = None
@@ -1419,7 +3160,6 @@ class DragonStudioEngine:
         return total_elapsed_ms, best_am
 
     def _resolve_llmoo_voice_preset(self, ch: Dict[str, Any]) -> str:
-        """Map character/preset to built-in llmoo tts --voice name when using a built-in preset."""
         vsrc = str(ch.get("voice_source") or "preset")
         if vsrc != "preset" and not vsrc.startswith("preset:"):
             return ""
@@ -1445,7 +3185,6 @@ class DragonStudioEngine:
         if profile_path.is_file() and profile_path.stat().st_size > 10:
             return profile_path
 
-        # Extract & lock persistent SpeakerProfile via llmoo tts once so all lines for this character share exact voice!
         sample_text = f"你好，我是{name.split('·')[0]}。"
         self._run_llmoo_tts_raw(
             text=sample_text,
@@ -1464,13 +3203,14 @@ class DragonStudioEngine:
         self._save_state()
         return profile_path
 
-    def _generate_one_dialogue(self, line_id: str) -> None:
+    def _generate_one_dialogue(self, line_id: str, episode_id: Optional[str] = None) -> None:
         with self._lock:
-            self._recompute_timeline()
-            dl = self._get_dialogue_locked(line_id)
+            ep = self._get_episode_locked(episode_id)
+            ep_id = ep["id"]
+            self._recompute_timeline(ep_id)
+            dl = self._get_dialogue_locked(line_id, ep_id)
             ch = self._get_character_locked(dl["character_id"])
             old_dur = float(dl.get("actual_duration_sec") or dl.get("duration_sec") or 1.6)
-            old_start = float(dl.get("global_start") or 0.0)
             dl["status"] = "generating"
             dl["error"] = ""
             text = dl["text"]
@@ -1484,7 +3224,7 @@ class DragonStudioEngine:
         profile_path = self._ensure_character_profile(cid)
         if self._reload_interrupt_event.is_set() or self._cancel_event.is_set():
             with self._lock:
-                dl = self._get_dialogue_locked(line_id)
+                dl = self._get_dialogue_locked(line_id, ep_id)
                 dl["status"] = "ready" if out_wav.is_file() else "pending"
             self._save_state()
             return
@@ -1499,13 +3239,14 @@ class DragonStudioEngine:
         )
         if am.get("interrupted"):
             with self._lock:
-                dl = self._get_dialogue_locked(line_id)
+                dl = self._get_dialogue_locked(line_id, ep_id)
                 dl["status"] = "ready" if out_wav.is_file() else "pending"
             self._save_state()
             return
 
         with self._lock:
-            dl = self._get_dialogue_locked(line_id)
+            ep = self._get_episode_locked(ep_id)
+            dl = self._get_dialogue_locked(line_id, ep_id)
             new_dur = float(am.get("duration_sec") or old_dur)
             delta_d = new_dur - old_dur
             dl["status"] = "ready"
@@ -1519,11 +3260,10 @@ class DragonStudioEngine:
             ts = self.state.get("timeline_settings") or {}
             auto_ripple = bool(ts.get("auto_ripple_on_regen", True))
             custom_active = bool(ts.get("custom_layout_active", False)) or any(
-                bool(d.get("timing_locked")) for d in self.state["dialogues"]
+                bool(d.get("timing_locked")) for d in ep["dialogues"]
             )
             if auto_ripple and custom_active and abs(delta_d) > 1e-4:
-                # Ripple-shift all subsequent dialogues by Δd so regenerated line never collides!
-                ordered = self._ordered_dialogues_locked()
+                ordered = self._ordered_dialogues_locked(ep_id)
                 try:
                     pos = next(i for i, item in enumerate(ordered) if item["id"] == line_id)
                 except StopIteration:
@@ -1533,24 +3273,28 @@ class DragonStudioEngine:
                     later_dur = float(later.get("actual_duration_sec") or later.get("duration_sec") or 1.6)
                     later["global_start"] = round(later_gs, 4)
                     later["global_end"] = round(later_gs + later_dur, 4)
-            self._recompute_timeline()
+            self._recompute_timeline(ep_id)
 
         self._append_event(
             "audio",
-            f"配音完成 {line_id} [{cid}] ({am.get('duration_sec')}s, RMS={am.get('rms_dbfs')} dBFS, {elapsed_ms/1000:.2f}s)",
+            f"[{ep_id}] 配音完成 {line_id} [{cid}] ({am.get('duration_sec')}s, RMS={am.get('rms_dbfs')} dBFS, {elapsed_ms/1000:.2f}s)",
         )
         self._save_state()
 
     # ------------------------------------------------------------------
-    # High-Level Job Executors (Audio-First 2-Stage Pipeline!)
+    # High-Level Job Executors (Audio-First 2-Stage Pipeline)
     # ------------------------------------------------------------------
-    def _refit_segment_frames_from_audio_locked(self, seg_indices: Optional[List[int]] = None) -> List[Dict[str, Any]]:
-        """Update seg['frames'] to native LTX-Video 1+8k frame count derived from actual audio durations."""
-        self._recompute_timeline()
+    def _refit_segment_frames_from_audio_locked(
+        self,
+        seg_indices: Optional[List[int]] = None,
+        ep_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        ep = self._get_episode_locked(ep_id)
+        self._recompute_timeline(ep["id"])
         default_fps = float(self.state.get("video_defaults", {}).get("fps", 10) or 10)
         idx_set = set(int(i) for i in seg_indices) if seg_indices is not None else None
         updated: List[Dict[str, Any]] = []
-        for seg in self.state["segments"]:
+        for seg in ep["segments"]:
             if idx_set is not None and int(seg["idx"]) not in idx_set:
                 continue
             fps = float(seg.get("fps") or default_fps)
@@ -1560,10 +3304,11 @@ class DragonStudioEngine:
             seg["duration_sec"] = round(target_f / fps, 4)
             seg["target_frames_1p8k"] = target_f
             updated.append({"seg_idx": seg["idx"], "frames": target_f, "audio_req_sec": round(req_dur, 3)})
-        self._recompute_timeline()
+        self._recompute_timeline(ep["id"])
         return updated
 
     def _run_generate_all(self, job: Dict[str, Any]) -> None:
+        ep_id = job.get("episode_id") or self.state["active_episode_id"]
         force = bool(job.get("force", False))
         force_videos = bool(job.get("force_videos", False)) or force
         force_audio = bool(job.get("force_audio", False)) or force
@@ -1577,167 +3322,214 @@ class DragonStudioEngine:
             )
         )
 
-        n_segs = len(self.state["segments"])
-        n_lines = len(self.state["dialogues"])
+        with self._lock:
+            ep = self._get_episode_locked(ep_id)
+            segs_list = list(ep["segments"])
+            lines_list = list(ep["dialogues"])
+
+        n_segs = len(segs_list)
+        n_lines = len(lines_list)
         total_units = (0 if video_only else n_lines) + (0 if audio_only else n_segs)
         done_units = 0
 
-        # Stage 1 (Audio-First!): ALWAYS synthesize/ensure all dialogue WAVs FIRST (unless video_only=True)
+        # Stage 1: Audio-First!
         if not video_only:
-            for dl in list(self.state["dialogues"]):
+            for dl in lines_list:
                 if self._cancel_event.is_set() or self._reload_interrupt_event.is_set():
                     return
                 line_id = dl["id"]
                 with self._lock:
-                    cur_dl = self._get_dialogue_locked(line_id)
+                    cur_dl = self._get_dialogue_locked(line_id, ep_id)
                     already = (cur_dl.get("status") == "ready") and (self.studio_root / cur_dl["wav_rel"]).is_file()
                 if already and not force_audio:
                     done_units += 1
-                    self._set_job_progress(
-                        "running",
-                        done_units / max(1, total_units),
-                        f"[Stage 1 配音先行] 跳过已就绪配音 {line_id}",
-                    )
+                    self._set_job_progress("running", done_units / max(1, total_units), f"[Stage 1] 跳过已就绪配音 {line_id}")
                     continue
                 self._set_job_progress(
                     "running",
                     done_units / max(1, total_units),
-                    f"[Stage 1 配音先行] 合成角色配音 {line_id} [{dl['character_id']}]",
+                    f"[Stage 1 配音先行] 合成 {ep_id}/{line_id} [{dl['character_id']}]",
                     {"active_line": line_id, "stage": "audio"},
                 )
-                self._generate_one_dialogue(line_id)
+                self._generate_one_dialogue(line_id, ep_id)
                 done_units += 1
-                self._set_job_progress(
-                    "running",
-                    done_units / max(1, total_units),
-                    f"[Stage 1 配音先行] 配音 {line_id} 完成",
-                )
+                self._set_job_progress("running", done_units / max(1, total_units), f"[Stage 1] 配音 {line_id} 完成")
 
-        # Stage 1.5: Compute Audio-First auto-layout & native 1+8k frame counts BEFORE generating videos!
+        # Stage 2: Scene-Aware Video Generation
         if not audio_only:
             with self._lock:
-                self._recompute_timeline()
+                self._recompute_timeline(ep_id)
                 if auto_frames:
-                    self._refit_segment_frames_from_audio_locked()
+                    self._refit_segment_frames_from_audio_locked(ep_id=ep_id)
             self._save_state()
             if auto_frames:
-                self._append_event("timeline", "配音先行布局完成：已依据实测 WAV 时长自动更新 18 镜原生 1+8k 帧数。")
+                self._append_event("timeline", f"[{ep_id}] 配音先行布局完成：已依据实测 WAV 时长更新原生 1+8k 帧数。")
 
-            # Stage 2: Sequential continuous video generation
+            seg_dir = self._ep_segments_dir(ep_id)
             for idx in range(1, n_segs + 1):
                 if self._cancel_event.is_set() or self._reload_interrupt_event.is_set():
                     return
                 with self._lock:
-                    seg = self._get_segment_locked(idx)
+                    seg = self._get_segment_locked(idx, ep_id)
                     already = (seg.get("status") == "ready") and (self.studio_root / seg["video_rel"]).is_file()
+                    prev_seg = self._find_segment_locked(idx - 1, ep_id) if idx > 1 else None
+                    same_scene = self._same_scene_group(prev_seg, seg)
                 if already and not force_videos:
                     done_units += 1
-                    self._set_job_progress(
-                        "running",
-                        done_units / max(1, total_units),
-                        f"[Stage 2 以音定画] 跳过已就绪镜头 seg_{idx:02d}",
-                    )
+                    self._set_job_progress("running", done_units / max(1, total_units), f"[Stage 2] 跳过已就绪镜头 seg_{idx:02d}")
                     continue
 
-                prev_tail_lat = (self.segments_dir / f"seg_{idx - 1:02d}.tail.lat") if idx > 1 else None
-                prev_tail_png = (self.segments_dir / f"seg_{idx - 1:02d}_tail.png") if idx > 1 else None
+                prev_tail_lat = (seg_dir / f"seg_{idx - 1:02d}.tail.lat") if (idx > 1 and same_scene) else None
+                prev_tail_png = None
+                if idx > 1 and same_scene and not (prev_tail_lat and prev_tail_lat.is_file()):
+                    prev_tail_png = self._ensure_neighbor_boundary_frame(ep_id, prev_seg, "tail") if prev_seg else None
+
                 self._generate_one_segment(
                     seg_idx=idx,
+                    episode_id=ep_id,
                     init_first_lat=prev_tail_lat if (prev_tail_lat and prev_tail_lat.is_file()) else None,
-                    init_first_frame=prev_tail_png if (prev_tail_png and prev_tail_png.is_file()) else None,
-                    mode_label="sequential_chain",
+                    init_first_frame=prev_tail_png,
+                    mode_label="sequential_chain" if same_scene else "ref_only",
                     progress_base=done_units / max(1, total_units),
                     progress_span=1.0 / max(1, total_units),
                 )
                 done_units += 1
-                self._set_job_progress(
-                    "running",
-                    done_units / max(1, total_units),
-                    f"[Stage 2 以音定画] 镜头 seg_{idx:02d} 完成",
-                )
+                self._set_job_progress("running", done_units / max(1, total_units), f"[Stage 2] 镜头 seg_{idx:02d} 完成")
 
     def _run_regen_segment(self, job: Dict[str, Any]) -> None:
+        ep_id = job.get("episode_id") or self.state["active_episode_id"]
         seg_idx = int(job["seg_idx"])
         mode = job.get("mode", "keep_ends")
         refit_frames = bool(job.get("refit_frames_from_audio", False))
-        n_segs = len(self.state["segments"])
+
+        with self._lock:
+            ep = self._get_episode_locked(ep_id)
+            n_segs = len(ep["segments"])
+        seg_dir = self._ep_segments_dir(ep_id)
 
         if mode == "cascade_from_here":
-            # Delete seg_{idx+1..18} files & reset state, then sequentially chain idx..18!
             with self._lock:
                 for k in range(seg_idx + 1, n_segs + 1):
-                    s = self._get_segment_locked(k)
-                    for rel_key in ("video_rel", "head_lat_rel", "tail_lat_rel", "head_thumb_rel", "tail_thumb_rel"):
-                        p = self.studio_root / s[rel_key]
-                        p.unlink(missing_ok=True)
+                    s = self._get_segment_locked(k, ep_id)
+                    for rel_key in ("video_rel", "head_lat_rel", "tail_lat_rel", "head_thumb_rel", "tail_thumb_rel", "thumb_rel"):
+                        if s.get(rel_key):
+                            (self.studio_root / s[rel_key]).unlink(missing_ok=True)
                     s["status"] = "pending"
+                    s["slice_deleted"] = False
                     s["actual_duration_sec"] = None
                     s["continuity_from_prev"] = {}
                     s["frame_boundary_from_prev"] = {}
                     s["video_metrics"] = {}
                     s["error"] = ""
                 if refit_frames:
-                    self._refit_segment_frames_from_audio_locked(list(range(seg_idx, n_segs + 1)))
+                    self._refit_segment_frames_from_audio_locked(list(range(seg_idx, n_segs + 1)), ep_id=ep_id)
                 else:
-                    self._recompute_timeline()
-            self._append_event("video", f"级联重拍: 已清除 seg_{seg_idx+1:02d}..seg_{n_segs:02d}，从 seg_{seg_idx:02d} 起顺序链式重生成。")
+                    self._recompute_timeline(ep_id)
+            self._append_event("video", f"[{ep_id}] 级联重拍: 已清除 seg_{seg_idx+1:02d}..seg_{n_segs:02d}，从 seg_{seg_idx:02d} 起顺序链式重生成。")
             self._save_state()
 
             total = n_segs - seg_idx + 1
             for offset, k in enumerate(range(seg_idx, n_segs + 1)):
                 if self._cancel_event.is_set() or self._reload_interrupt_event.is_set():
                     return
-                prev_tail_lat = (self.segments_dir / f"seg_{k - 1:02d}.tail.lat") if k > 1 else None
-                prev_tail_png = (self.segments_dir / f"seg_{k - 1:02d}_tail.png") if k > 1 else None
+                with self._lock:
+                    cur_s = self._get_segment_locked(k, ep_id)
+                    prev_s = self._find_segment_locked(k - 1, ep_id) if k > 1 else None
+                    same_prev = self._same_scene_group(prev_s, cur_s)
+                prev_tail_lat = (seg_dir / f"seg_{k - 1:02d}.tail.lat") if (k > 1 and same_prev) else None
+                prev_tail_png = None
+                if k > 1 and same_prev and not (prev_tail_lat and prev_tail_lat.is_file()) and prev_s:
+                    prev_tail_png = self._ensure_neighbor_boundary_frame(ep_id, prev_s, "tail")
                 self._generate_one_segment(
                     seg_idx=k,
+                    episode_id=ep_id,
                     init_first_lat=prev_tail_lat if (prev_tail_lat and prev_tail_lat.is_file()) else None,
-                    init_first_frame=prev_tail_png if (prev_tail_png and prev_tail_png.is_file()) else None,
-                    mode_label="cascade_from_here",
+                    init_first_frame=prev_tail_png,
+                    mode_label="cascade_from_here" if same_prev else "ref_only",
                     progress_base=offset / float(total),
                     progress_span=1.0 / float(total),
                 )
-        else:
+        elif mode == "ref_only":
             if refit_frames:
                 with self._lock:
-                    self._refit_segment_frames_from_audio_locked([seg_idx])
+                    self._refit_segment_frames_from_audio_locked([seg_idx], ep_id=ep_id)
                 self._save_state()
-            # keep_ends: bidirectional boundary latent lock!
-            prev_tail_lat = (self.segments_dir / f"seg_{seg_idx - 1:02d}.tail.lat") if seg_idx > 1 else None
-            next_head_lat = (self.segments_dir / f"seg_{seg_idx + 1:02d}.head.lat") if seg_idx < n_segs else None
-            prev_tail_png = (self.segments_dir / f"seg_{seg_idx - 1:02d}_tail.png") if seg_idx > 1 else None
-            next_head_png = (self.segments_dir / f"seg_{seg_idx + 1:02d}_head.png") if seg_idx < n_segs else None
             self._generate_one_segment(
                 seg_idx=seg_idx,
+                episode_id=ep_id,
+                mode_label="ref_only",
+                progress_base=0.0,
+                progress_span=1.0,
+            )
+        else:
+            # keep_ends: bidirectional boundary lock ONLY across matching scene_group!
+            # Auto-restore neighbor boundary frames from exports/<ep_id>.mp4 if neighbor is slice_deleted!
+            with self._lock:
+                if refit_frames:
+                    self._refit_segment_frames_from_audio_locked([seg_idx], ep_id=ep_id)
+                cur_s = self._get_segment_locked(seg_idx, ep_id)
+                prev_s = self._find_segment_locked(seg_idx - 1, ep_id) if seg_idx > 1 else None
+                next_s = self._find_segment_locked(seg_idx + 1, ep_id) if seg_idx < n_segs else None
+                same_prev = self._same_scene_group(prev_s, cur_s)
+                same_next = self._same_scene_group(cur_s, next_s)
+            self._save_state()
+
+            prev_tail_lat = (seg_dir / f"seg_{seg_idx - 1:02d}.tail.lat") if (prev_s and same_prev) else None
+            next_head_lat = (seg_dir / f"seg_{seg_idx + 1:02d}.head.lat") if (next_s and same_next) else None
+            prev_tail_png = None
+            next_head_png = None
+            if prev_s and same_prev and not (prev_tail_lat and prev_tail_lat.is_file()):
+                prev_tail_png = self._ensure_neighbor_boundary_frame(ep_id, prev_s, "tail")
+            if next_s and same_next and not (next_head_lat and next_head_lat.is_file()):
+                next_head_png = self._ensure_neighbor_boundary_frame(ep_id, next_s, "head")
+
+            self._generate_one_segment(
+                seg_idx=seg_idx,
+                episode_id=ep_id,
                 init_first_lat=prev_tail_lat if (prev_tail_lat and prev_tail_lat.is_file()) else None,
                 init_last_lat=next_head_lat if (next_head_lat and next_head_lat.is_file()) else None,
-                init_first_frame=prev_tail_png if (prev_tail_png and prev_tail_png.is_file()) else None,
-                init_last_frame=next_head_png if (next_head_png and next_head_png.is_file()) else None,
+                init_first_frame=prev_tail_png,
+                init_last_frame=next_head_png,
                 mode_label="keep_ends",
                 progress_base=0.0,
                 progress_span=1.0,
             )
 
     def _run_regen_dialogue(self, job: Dict[str, Any]) -> None:
-        self._generate_one_dialogue(job["line_id"])
+        self._generate_one_dialogue(job["line_id"], job.get("episode_id"))
 
     def _run_regen_character_lines(self, job: Dict[str, Any]) -> None:
         cid = job["character_id"]
-        lines = [d["id"] for d in self.state["dialogues"] if d["character_id"] == cid]
-        for i, lid in enumerate(lines):
+        all_eps = bool(job.get("all_episodes", False))
+        ep_id = job.get("episode_id") or self.state["active_episode_id"]
+        targets: List[Tuple[str, str]] = []
+        with self._lock:
+            eps = self.state["episodes"] if all_eps else [self._get_episode_locked(ep_id)]
+            for ep in eps:
+                for d in ep["dialogues"]:
+                    if d["character_id"] == cid:
+                        targets.append((ep["id"], d["id"]))
+        for i, (eid, lid) in enumerate(targets):
             if self._cancel_event.is_set() or self._reload_interrupt_event.is_set():
                 return
-            self._set_job_progress("running", i / max(1, len(lines)), f"批量更新角色 [{cid}] 台词 {i+1}/{len(lines)} ({lid})")
-            self._generate_one_dialogue(lid)
+            self._set_job_progress("running", i / max(1, len(targets)), f"批量更新角色 [{cid}] 台词 {i+1}/{len(targets)} ({eid}/{lid})")
+            self._generate_one_dialogue(lid, eid)
 
     # ------------------------------------------------------------------
-    # Direct API Mutations (Segment Edit, Character Voice, Gacha, Dialogue)
+    # Lookup Helpers & Direct API Mutations
     # ------------------------------------------------------------------
-    def _get_segment_locked(self, seg_idx: int) -> Dict[str, Any]:
-        for s in self.state["segments"]:
+    def _find_segment_locked(self, seg_idx: int, ep_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        ep = self._get_episode_locked(ep_id)
+        for s in ep["segments"]:
             if int(s["idx"]) == int(seg_idx):
                 return s
-        raise KeyError(f"Unknown segment idx: {seg_idx}")
+        return None
+
+    def _get_segment_locked(self, seg_idx: int, ep_id: Optional[str] = None) -> Dict[str, Any]:
+        s = self._find_segment_locked(seg_idx, ep_id)
+        if s is None:
+            raise KeyError(f"Unknown segment idx: {seg_idx}")
+        return s
 
     def _get_character_locked(self, cid: str) -> Dict[str, Any]:
         for c in self.state["characters"]:
@@ -1745,31 +3537,82 @@ class DragonStudioEngine:
                 return c
         raise KeyError(f"Unknown character id: {cid}")
 
-    def _get_dialogue_locked(self, line_id: str) -> Dict[str, Any]:
-        for d in self.state["dialogues"]:
+    def _get_dialogue_locked(self, line_id: str, ep_id: Optional[str] = None) -> Dict[str, Any]:
+        ep = self._get_episode_locked(ep_id)
+        for d in ep["dialogues"]:
             if d["id"] == line_id:
                 return d
         raise KeyError(f"Unknown dialogue id: {line_id}")
 
-    def _ordered_dialogues_locked(self) -> List[Dict[str, Any]]:
-        """Return dialogues sorted chronologically by (global_start, original_index)."""
+    def _ordered_dialogues_locked(self, ep_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        ep = self._get_episode_locked(ep_id)
         return [
             dl
             for _, dl in sorted(
-                enumerate(self.state["dialogues"]),
+                enumerate(ep["dialogues"]),
                 key=lambda pair: (float(pair[1].get("global_start", 0.0)), pair[0]),
             )
         ]
 
-    def request_segment_regenerate(self, seg_idx: int, body: Dict[str, Any]) -> Dict[str, Any]:
-        mode = body.get("mode", "keep_ends")
-        if mode not in ("keep_ends", "cascade_from_here"):
-            raise ValueError("mode must be 'keep_ends' or 'cascade_from_here'")
-        refit_frames = bool(body.get("refit_frames_from_audio", False))
+    def update_segment_fields(self, seg_idx: int, body: Dict[str, Any], ep_id: Optional[str] = None) -> Dict[str, Any]:
+        """Update video segment fields (Chinese-first 0ms save + translation_dirty tracking)."""
+        needs_wake = False
         with self._lock:
-            seg = self._get_segment_locked(seg_idx)
-            if "prompt" in body and str(body["prompt"]).strip():
-                seg["prompt"] = str(body["prompt"]).strip()
+            ep = self._get_episode_locked(ep_id)
+            seg = self._get_segment_locked(seg_idx, ep["id"])
+            if "title" in body and str(body["title"]).strip():
+                seg["title"] = str(body["title"]).strip()
+            if "scene_group" in body and body["scene_group"] is not None:
+                seg["scene_group"] = str(body["scene_group"]).strip()
+            if "continuity_mode" in body and body["continuity_mode"] in ("keep_ends", "ref_only", "cascade_from_here", "auto"):
+                seg["continuity_mode"] = str(body["continuity_mode"])
+            if "characters" in body and isinstance(body["characters"], list):
+                seg["characters"] = [str(c) for c in body["characters"]]
+
+            zh_changed = False
+            if "visual_prompt" in body and body["visual_prompt"] is not None:
+                vp_zh = str(body["visual_prompt"]).strip()
+                if vp_zh != seg.get("visual_prompt", ""):
+                    zh_changed = True
+                seg["visual_prompt"] = vp_zh
+                seg["scene_zh"] = vp_zh
+            elif "scene_zh" in body and body["scene_zh"] is not None:
+                vp_zh = str(body["scene_zh"]).strip()
+                if vp_zh != seg.get("visual_prompt", ""):
+                    zh_changed = True
+                seg["visual_prompt"] = vp_zh
+                seg["scene_zh"] = vp_zh
+
+            raw_en = None
+            if "visual_prompt_en" in body and body["visual_prompt_en"] is not None:
+                raw_en = str(body["visual_prompt_en"]).strip()
+            elif "prompt" in body and body["prompt"] is not None:
+                raw_en = str(body["prompt"]).strip()
+
+            explicit_en_updated = False
+            if raw_en is not None and raw_en != seg.get("visual_prompt_en", ""):
+                if raw_en and not contains_cjk(raw_en):
+                    seg["visual_prompt_en"] = raw_en
+                    seg["prompt"] = raw_en
+                    seg["translated_from_sha1"] = prompt_sha1(seg.get("visual_prompt", ""))
+                    seg["translation_dirty"] = False
+                    seg["translation_status"] = "ready"
+                    explicit_en_updated = True
+                elif raw_en and contains_cjk(raw_en):
+                    seg["visual_prompt"] = raw_en
+                    seg["scene_zh"] = raw_en
+                    zh_changed = True
+
+            if zh_changed and not explicit_en_updated:
+                new_sha = prompt_sha1(seg.get("visual_prompt", ""))
+                if new_sha != seg.get("translated_from_sha1", "") or not seg.get("visual_prompt_en") or contains_cjk(seg.get("visual_prompt_en", "")):
+                    seg["translation_dirty"] = True
+                    seg["translation_status"] = "dirty"
+                    needs_wake = True
+                else:
+                    seg["translation_dirty"] = False
+                    seg["translation_status"] = "ready"
+
             if "seed" in body and body["seed"] is not None:
                 seg["seed"] = int(body["seed"])
             if "steps" in body and body["steps"] is not None:
@@ -1780,12 +3623,28 @@ class DragonStudioEngine:
                 seg["duration_sec"] = round(seg["frames"] / fps, 4)
             if "boundary_strength" in body and body["boundary_strength"] is not None:
                 seg["boundary_strength"] = max(0.0, min(1.0, float(body["boundary_strength"])))
+            self._recompute_timeline(ep["id"])
+            snap = copy.deepcopy(seg)
+        self._save_state()
+        if needs_wake:
+            self._translator_wake.set()
+        return {"ok": True, "segment": snap, "project": self.get_project_view()}
+
+    def request_segment_regenerate(self, seg_idx: int, body: Dict[str, Any], ep_id: Optional[str] = None) -> Dict[str, Any]:
+        mode = str(body.get("mode") or "keep_ends")
+        if mode not in ("keep_ends", "cascade_from_here", "ref_only"):
+            raise ValueError("mode must be 'keep_ends', 'ref_only', or 'cascade_from_here'")
+        refit_frames = bool(body.get("refit_frames_from_audio", False))
+        target_ep = ep_id or body.get("episode_id") or self.state["active_episode_id"]
+        self.update_segment_fields(seg_idx, body, ep_id=target_ep)
+        with self._lock:
             if refit_frames:
-                self._refit_segment_frames_from_audio_locked([seg_idx])
+                self._refit_segment_frames_from_audio_locked([seg_idx], ep_id=target_ep)
         self._save_state()
         return self.enqueue_job(
             {
                 "type": "regen_segment",
+                "episode_id": target_ep,
                 "seg_idx": seg_idx,
                 "mode": mode,
                 "refit_frames_from_audio": refit_frames,
@@ -1812,8 +3671,7 @@ class DragonStudioEngine:
             "project": proj,
         }
 
-    def set_dialogue_timing(self, line_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
-        """Adjust a dialogue clip's timing in `single`, `ripple_shot`, or `ripple_all` mode."""
+    def set_dialogue_timing(self, line_id: str, body: Dict[str, Any], ep_id: Optional[str] = None) -> Dict[str, Any]:
         mode = str(body.get("mode") or "single")
         if mode not in ("single", "ripple_shot", "ripple_all"):
             raise ValueError("mode must be 'single', 'ripple_shot', or 'ripple_all'")
@@ -1821,9 +3679,11 @@ class DragonStudioEngine:
         auto_fit_shots = bool(body.get("auto_fit_shots", True))
 
         with self._lock:
-            self._recompute_timeline()
-            dl = self._get_dialogue_locked(line_id)
-            seg = self._get_segment_locked(int(dl["seg_idx"]))
+            ep = self._get_episode_locked(ep_id)
+            eid = ep["id"]
+            self._recompute_timeline(eid)
+            dl = self._get_dialogue_locked(line_id, eid)
+            seg = self._get_segment_locked(int(dl["seg_idx"]), eid)
             old_start = float(dl.get("global_start", 0.0))
             line_dur = float(dl.get("actual_duration_sec") or dl.get("duration_sec") or 1.6)
             seg_start = float(seg.get("global_start", 0.0))
@@ -1840,7 +3700,7 @@ class DragonStudioEngine:
             else:
                 raise ValueError("Must provide 'global_start', 'offset_sec', or 'delta_sec'")
 
-            ordered = self._ordered_dialogues_locked()
+            ordered = self._ordered_dialogues_locked(eid)
             pos = next(i for i, item in enumerate(ordered) if item["id"] == line_id)
             prev_dl = ordered[pos - 1] if pos > 0 else None
             next_dl = ordered[pos + 1] if pos + 1 < len(ordered) else None
@@ -1855,7 +3715,6 @@ class DragonStudioEngine:
                     if next_dl is not None:
                         max_start = float(next_dl.get("global_start", 0.0)) - line_dur - 0.02
                         if max_start < min_start:
-                            # Already tight/overlapping before edit; allow staying in place or moving within legal room
                             max_start = max(min_start, old_start)
                 new_start = max(min_start, req_start)
                 if max_start is not None:
@@ -1868,7 +3727,6 @@ class DragonStudioEngine:
 
             elif mode == "ripple_shot":
                 target_seg_idx = int(dl["seg_idx"])
-                # Target + all later lines in the SAME shot
                 block = [item for item in ordered[pos:] if int(item["seg_idx"]) == target_seg_idx]
                 block_ids = {item["id"] for item in block}
                 next_after_block = next((item for item in ordered[pos + 1 :] if item["id"] not in block_ids), None)
@@ -1912,13 +3770,10 @@ class DragonStudioEngine:
             ts["prevent_overlap"] = prevent_overlap
             ts["auto_fit_shots"] = auto_fit_shots
             ts["custom_layout_active"] = True
-            self._recompute_timeline()
-            dl_snapshot = copy.deepcopy(self._get_dialogue_locked(line_id))
+            self._recompute_timeline(eid)
+            dl_snapshot = copy.deepcopy(self._get_dialogue_locked(line_id, eid))
 
-        self._append_event(
-            "timeline",
-            f"调整台词时序 {line_id} ({mode}, Δ={eff_delta:+.3f}s, 影响 {len(shifted_ids)} 句, 防重叠={prevent_overlap})",
-        )
+        self._append_event("timeline", f"调整台词时序 {line_id} ({mode}, Δ={eff_delta:+.3f}s, 影响 {len(shifted_ids)} 句, 防重叠={prevent_overlap})")
         self._save_state()
         proj = self.get_project_view()
         return {
@@ -1937,8 +3792,7 @@ class DragonStudioEngine:
             "project": proj,
         }
 
-    def ripple_shift_timeline(self, body: Dict[str, Any]) -> Dict[str, Any]:
-        """Bulk-shift all dialogues at/after `from_line_id` or `from_time_sec` by `delta_sec` (+/-)."""
+    def ripple_shift_timeline(self, body: Dict[str, Any], ep_id: Optional[str] = None) -> Dict[str, Any]:
         if body.get("delta_sec") is None:
             raise ValueError("delta_sec is required")
         req_delta = float(body["delta_sec"])
@@ -1947,13 +3801,15 @@ class DragonStudioEngine:
         auto_fit_shots = bool(body.get("auto_fit_shots", True))
 
         with self._lock:
-            self._recompute_timeline()
+            ep = self._get_episode_locked(ep_id)
+            eid = ep["id"]
+            self._recompute_timeline(eid)
             ts = self.state.setdefault("timeline_settings", copy.deepcopy(DEFAULT_TIMELINE_SETTINGS))
             prevent_overlap = bool(body.get("prevent_overlap", ts.get("prevent_overlap", True)))
-            ordered = self._ordered_dialogues_locked()
+            ordered = self._ordered_dialogues_locked(eid)
 
             if from_line_id:
-                self._get_dialogue_locked(str(from_line_id))  # raises KeyError if unknown
+                self._get_dialogue_locked(str(from_line_id), eid)
                 start_pos = next(i for i, item in enumerate(ordered) if item["id"] == str(from_line_id))
             elif from_time_sec is not None:
                 anchor_t = float(from_time_sec)
@@ -1999,12 +3855,9 @@ class DragonStudioEngine:
             ts["auto_fit_shots"] = auto_fit_shots
             ts["prevent_overlap"] = prevent_overlap
             ts["custom_layout_active"] = True
-            self._recompute_timeline()
+            self._recompute_timeline(eid)
 
-        self._append_event(
-            "timeline",
-            f"批量涟漪整体偏移: Δ={eff_delta:+.3f}s (共 {len(shifted_ids)} 句台词)",
-        )
+        self._append_event("timeline", f"批量涟漪整体偏移: Δ={eff_delta:+.3f}s (共 {len(shifted_ids)} 句台词)")
         self._save_state()
         proj = self.get_project_view()
         return {
@@ -2020,14 +3873,15 @@ class DragonStudioEngine:
             "project": proj,
         }
 
-    def auto_pack_timeline(self, body: Dict[str, Any]) -> Dict[str, Any]:
-        """Clear all timing_locked flags, pack all dialogues Audio-First with 0 overlap, and optionally sync seg['frames']."""
+    def auto_pack_timeline(self, body: Dict[str, Any], ep_id: Optional[str] = None) -> Dict[str, Any]:
         lead_in_sec = max(0.0, float(body.get("lead_in_sec", 0.18)))
         gap_sec = max(0.0, float(body.get("gap_sec", 0.22)))
         tail_sec = max(0.0, float(body.get("tail_sec", 0.22)))
         sync_video_frames = bool(body.get("sync_video_frames", True))
 
         with self._lock:
+            ep = self._get_episode_locked(ep_id)
+            eid = ep["id"]
             ts = self.state.setdefault("timeline_settings", copy.deepcopy(DEFAULT_TIMELINE_SETTINGS))
             ts["lead_in_sec"] = lead_in_sec
             ts["gap_sec"] = gap_sec
@@ -2035,21 +3889,17 @@ class DragonStudioEngine:
             ts["prevent_overlap"] = True
             ts["auto_fit_shots"] = True
             ts["custom_layout_active"] = False
-            for dl in self.state["dialogues"]:
+            for dl in ep["dialogues"]:
                 dl["timing_locked"] = False
-            self._recompute_timeline()
-            # Sync each dialogue's offset_sec to packed effective_offset_sec
-            for dl in self.state["dialogues"]:
+            self._recompute_timeline(eid)
+            for dl in ep["dialogues"]:
                 dl["offset_sec"] = dl["effective_offset_sec"]
             if sync_video_frames:
-                self._refit_segment_frames_from_audio_locked()
+                self._refit_segment_frames_from_audio_locked(ep_id=eid)
             else:
-                self._recompute_timeline()
+                self._recompute_timeline(eid)
 
-        self._append_event(
-            "timeline",
-            f"一键按配音顺排完成 (lead={lead_in_sec}s, gap={gap_sec}s, tail={tail_sec}s, sync_frames={sync_video_frames}, 0 重叠)",
-        )
+        self._append_event("timeline", f"[{eid}] 一键按配音顺排完成 (0 重叠)")
         self._save_state()
         proj = self.get_project_view()
         return {
@@ -2063,9 +3913,13 @@ class DragonStudioEngine:
             "project": proj,
         }
 
-    def request_dialogue_regenerate(self, line_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    def request_dialogue_regenerate(self, line_id: str, body: Dict[str, Any], ep_id: Optional[str] = None) -> Dict[str, Any]:
+        target_ep = ep_id or body.get("episode_id") or self.state["active_episode_id"]
         with self._lock:
-            dl = self._get_dialogue_locked(line_id)
+            dl = self._get_dialogue_locked(line_id, target_ep)
+            if "character_id" in body and body["character_id"]:
+                self._get_character_locked(str(body["character_id"]))
+                dl["character_id"] = str(body["character_id"])
             if "text" in body and str(body["text"]).strip():
                 dl["text"] = str(body["text"]).strip()
             if "temperature" in body and body["temperature"] is not None:
@@ -2076,12 +3930,11 @@ class DragonStudioEngine:
                 dl["offset_sec"] = max(0.0, float(body["offset_sec"]))
             if "emotion" in body and body["emotion"] is not None:
                 dl["emotion"] = str(body["emotion"]).strip()
-            self._recompute_timeline()
+            self._recompute_timeline(target_ep)
         self._save_state()
-        return self.enqueue_job({"type": "regen_dialogue", "line_id": line_id})
+        return self.enqueue_job({"type": "regen_dialogue", "episode_id": target_ep, "line_id": line_id})
 
     def run_voice_gacha(self, body: Dict[str, Any]) -> Dict[str, Any]:
-        """Draw a candidate voice timbre card from prompt + temperature + random seed via llmoo tts."""
         prompt = str(body.get("prompt") or "深沉磁性冷峻青年男声，低音浑厚").strip()
         temperature = max(0.1, min(1.8, float(body.get("temperature", 0.85))))
         seed = int(body["seed"]) if body.get("seed") is not None else int(time.time() * 1000) % 1000000
@@ -2124,7 +3977,6 @@ class DragonStudioEngine:
         return {"ok": True, "card": card}
 
     def update_character_voice(self, cid: str, body: Dict[str, Any], raw_wav_bytes: Optional[bytes] = None) -> Dict[str, Any]:
-        """Switch preset, apply a gacha timbre card, or extract timbre from uploaded WAV -> lock SpeakerProfile."""
         with self._lock:
             ch = self._get_character_locked(cid)
             char_dir = self.voices_dir / cid
@@ -2135,10 +3987,9 @@ class DragonStudioEngine:
         source_mode = "preset"
         ref_wav_path: Optional[Path] = None
         new_vprompt = ch.get("voice_prompt", "")
-        new_temp = float(body.get("temperature") or ch.get("temperature", 0.68))
+        new_temp = float(body.get("temperature") or ch.get("temperature", 0.35))
         new_seed = int(body.get("seed") or ch.get("seed", 1100))
 
-        # 1) Custom WAV upload (multipart or base64 JSON)
         wav_bytes = raw_wav_bytes
         if wav_bytes is None and body.get("ref_wav_b64"):
             wav_bytes = base64.b64decode(body["ref_wav_b64"])
@@ -2147,7 +3998,6 @@ class DragonStudioEngine:
             source_mode = "uploaded_wav"
             ref_wav_path = char_dir / "ref_custom.wav"
             ref_wav_path.write_bytes(wav_bytes)
-            # If user uploaded mp3/m4a/webm or non-24kHz wav, normalize to clean 24kHz mono PCM16 WAV via ffmpeg
             if shutil.which("ffmpeg"):
                 norm_wav = char_dir / "ref_custom_norm.wav"
                 ff = subprocess.run(
@@ -2159,7 +4009,6 @@ class DragonStudioEngine:
                     os.replace(norm_wav, ref_wav_path)
             if body.get("voice_prompt"):
                 new_vprompt = str(body["voice_prompt"]).strip()
-            # Extract persistent SpeakerProfile via llmoo tts if available
             if self.probe_engine()["has_tts"] and self.models["tts_model"] and self.models["tts_vocoder"]:
                 self._run_llmoo_tts_raw(
                     text=f"我是{ch['name'].split('·')[0]}，音色已提取锁定。",
@@ -2170,8 +4019,6 @@ class DragonStudioEngine:
                     ref_wav=ref_wav_path,
                     voice_prompt=new_vprompt,
                 )
-
-        # 2) Lock a Voice Gacha card
         elif body.get("gacha_id"):
             gid = str(body["gacha_id"])
             card = next((c for c in self.state.get("gacha_cards", []) if c["id"] == gid), None)
@@ -2187,8 +4034,6 @@ class DragonStudioEngine:
             new_vprompt = card["prompt"]
             new_temp = float(body.get("temperature") or card["temperature"])
             new_seed = int(card["seed"])
-
-        # 3) Switch preset or custom voice prompt
         else:
             preset_id = body.get("preset_id")
             vpreset = ""
@@ -2205,7 +4050,6 @@ class DragonStudioEngine:
                 new_vprompt = str(body["voice_prompt"]).strip()
                 source_mode = "custom_prompt"
 
-            # Remove stale profile so next synthesis extracts fresh profile matching new preset/prompt
             profile_path.unlink(missing_ok=True)
             if self.probe_engine()["has_tts"] and self.models["tts_model"] and self.models["tts_vocoder"]:
                 self._run_llmoo_tts_raw(
@@ -2235,43 +4079,68 @@ class DragonStudioEngine:
 
         regen_job = None
         if body.get("regenerate_lines"):
-            regen_job = self.enqueue_job({"type": "regen_character_lines", "character_id": cid})
-
+            regen_job = self.enqueue_job(
+                {
+                    "type": "regen_character_lines",
+                    "character_id": cid,
+                    "all_episodes": bool(body.get("all_episodes", True)),
+                }
+            )
         return {"ok": True, "character": copy.deepcopy(self._get_character_locked(cid)), "regen_job": regen_job}
 
     # ------------------------------------------------------------------
-    # One-Click FFmpeg Full-Movie Stitch & SRT Export
+    # Multi-Episode Export + Workspace Temp Cleanup + Timestamp Restoration
     # ------------------------------------------------------------------
-    def _run_export_movie(self, job: Dict[str, Any]) -> None:
+    def _export_episode_sync(self, ep_id: str, report_progress: bool = False) -> Dict[str, Any]:
+        """Merge an episode into exports/<ep_id>.mp4 + .srt and persist exact [merged_start_sec, merged_end_sec]."""
         if not shutil.which("ffmpeg"):
             raise RuntimeError("ffmpeg 未安装，无法导出合成成片。")
 
+        exp_mp4 = self._ep_export_mp4(ep_id)
+        exp_srt = self._ep_export_srt(ep_id)
+        tmp_restore_files: List[Path] = []
+
         with self._lock:
-            self._recompute_timeline()
-            segs_ordered = sorted(self.state["segments"], key=lambda s: int(s["idx"]))
-            ready_segs = [
-                copy.deepcopy(s)
-                for s in segs_ordered
-                if s.get("status") == "ready" and (self.studio_root / s["video_rel"]).is_file()
-            ]
+            ep = self._get_episode_locked(ep_id)
+            self._recompute_timeline(ep_id)
+            segs_ordered = sorted(ep["segments"], key=lambda s: int(s["idx"]))
+            ready_segs: List[Dict[str, Any]] = []
+            for s in segs_ordered:
+                vp = self.studio_root / s["video_rel"]
+                if s.get("status") == "ready" and vp.is_file() and vp.stat().st_size > 512:
+                    ready_segs.append(copy.deepcopy(s))
+                elif (
+                    s.get("slice_deleted")
+                    and exp_mp4.is_file()
+                    and s.get("merged_start_sec") is not None
+                    and s.get("merged_end_sec") is not None
+                ):
+                    # Temporarily slice untouched cleaned clip from previous merged MP4 so re-merge works!
+                    sc = copy.deepcopy(s)
+                    sc["_from_prev_export"] = True
+                    ready_segs.append(sc)
+
             if not ready_segs:
-                raise RuntimeError("暂无已生成的视频镜头，请先运行全剧生成。")
+                raise RuntimeError(f"剧集 {ep_id} 暂无已生成的视频镜头，请先生成视频。")
             all_segs_ready = len(ready_segs) == len(segs_ordered)
             ready_lines = [
                 copy.deepcopy(d)
-                for d in self.state["dialogues"]
+                for d in ep["dialogues"]
                 if d.get("status") == "ready" and (self.studio_root / d["wav_rel"]).is_file()
             ]
             char_map = {c["id"]: c["name"].split("·")[0] for c in self.state["characters"]}
-            all_lines = copy.deepcopy(self.state["dialogues"])
-            overlap_pairs = int(self.state.get("summary", {}).get("overlapping_dialogue_pairs", 0))
+            all_lines = copy.deepcopy(ep["dialogues"])
+            overlap_pairs = int(ep.get("summary", {}).get("overlapping_dialogue_pairs", 0))
 
-        # Compute exact per-segment export timeline offsets (identical to global_start when all 18 shots are ready)
         export_seg_starts: Dict[int, float] = {}
         export_t = 0.0
         for s in ready_segs:
             export_seg_starts[int(s["idx"])] = export_t
-            eff_d = float(s.get("effective_duration_sec") or s.get("actual_duration_sec") or s.get("duration_sec") or 3.3)
+            eff_d = float(
+                s.get("merged_duration_sec")
+                if s.get("_from_prev_export") and s.get("merged_duration_sec")
+                else (s.get("effective_duration_sec") or s.get("actual_duration_sec") or s.get("duration_sec") or 3.3)
+            )
             export_t += eff_d
         export_total_dur = export_t
 
@@ -2285,29 +4154,25 @@ class DragonStudioEngine:
             else:
                 dl_start = max(
                     0.0,
-                    export_seg_starts[s_idx]
-                    + float(dl.get("effective_offset_sec", dl.get("offset_sec", 0.0))),
+                    export_seg_starts[s_idx] + float(dl.get("effective_offset_sec", dl.get("offset_sec", 0.0))),
                 )
             export_lines.append((dl, dl_start))
         export_lines.sort(key=lambda pair: pair[1])
 
         max_export_audio_end = max(
-            (
-                st + float(dl.get("actual_duration_sec") or dl.get("duration_sec") or 1.6)
-                for dl, st in export_lines
-            ),
+            (st + float(dl.get("actual_duration_sec") or dl.get("duration_sec") or 1.6) for dl, st in export_lines),
             default=0.0,
         )
         final_target_dur = max(export_total_dur, max_export_audio_end)
 
-        self._set_job_progress(
-            "running",
-            0.15,
-            f"正在弹性拉伸拼接 {len(ready_segs)} 段视频 ({export_total_dur:.2f}s) 与 {len(export_lines)} 句角色对白...",
-        )
+        if report_progress:
+            self._set_job_progress(
+                "running",
+                0.15,
+                f"[{ep_id}] 正在合并 {len(ready_segs)} 段视频 ({export_total_dur:.2f}s) 与 {len(export_lines)} 句角色对白...",
+            )
 
-        # 1) Write SRT subtitles file (sorted chronologically)
-        srt_path = self.exports_dir / "dragon_king_18shots.srt"
+        # 1) Write SRT subtitles
         srt_lines_sorted = sorted(all_lines, key=lambda d: float(d.get("global_start", 0.0)))
         srt_blocks: List[str] = []
         for idx, dl in enumerate(srt_lines_sorted, 1):
@@ -2315,15 +4180,15 @@ class DragonStudioEngine:
             t1 = max(t0 + 0.4, float(dl.get("global_end", t0 + 1.5)))
             speaker = char_map.get(dl["character_id"], dl["character_id"])
             srt_blocks.append(f"{idx}\n{format_srt_time(t0)} --> {format_srt_time(t1)}\n{speaker}：{dl['text']}\n")
-        srt_path.write_text("\n".join(srt_blocks), encoding="utf-8")
+        exp_srt.write_text("\n".join(srt_blocks), encoding="utf-8")
 
-        # 2) Smoothly time-stretch each ready shot to its exact effective_duration_sec (setpts + fps=24) & concat
-        video_only_mp4 = self.exports_dir / "dragon_king_video_only.tmp.mp4"
+        # 2) Build exact-timestamp concat filter and record exact merged [start, end] per segment!
+        video_only_mp4 = self.exports_dir / f"{ep_id}_video_only.tmp.mp4"
         cmd_v: List[str] = ["ffmpeg", "-y", "-v", "error"]
         v_filters: List[str] = []
         v_labels: List[str] = []
+        merged_bounds: Dict[int, Tuple[float, float, float]] = {}
 
-        # Determine uniform output dimensions across all ready shots so concat never fails on mixed resolutions
         dims = [
             (int((s.get("video_metrics") or {}).get("width") or 0), int((s.get("video_metrics") or {}).get("height") or 0))
             for s in ready_segs
@@ -2332,148 +4197,378 @@ class DragonStudioEngine:
         need_scale = len(set(non_zero_dims)) > 1
         target_w, target_h = non_zero_dims[0] if non_zero_dims else (512, 320)
 
-        for i, s in enumerate(ready_segs):
-            vp = (self.studio_root / s["video_rel"]).resolve()
-            cmd_v += ["-i", str(vp)]
-            fps_s = float(s.get("fps") or 10.0)
-            raw_vid_dur = max(
-                0.05,
-                float(s.get("raw_video_duration_sec") or s.get("actual_duration_sec") or s.get("duration_sec") or (s["frames"] / fps_s)),
-            )
-            effective_dur = max(raw_vid_dur, float(s.get("effective_duration_sec") or raw_vid_dur))
-            # If this is the final shot and an un-fitted manual audio line extends past video end, hold last frame cleanly
-            if i == len(ready_segs) - 1 and final_target_dur > export_total_dur + 0.02:
-                effective_dur += final_target_dur - export_total_dur
-            stretch = max(0.25, effective_dur / raw_vid_dur)
-            pad_extra = max(0.25, effective_dur - raw_vid_dur * stretch + 0.25)
-            chain = [
-                f"setpts={stretch:.6f}*PTS",
-                "fps=24",
-                f"tpad=stop_mode=clone:stop_duration={pad_extra:.4f}",
-                f"trim=duration={effective_dur:.6f}",
-                "setpts=PTS-STARTPTS",
-            ]
-            if need_scale:
-                chain.append(
-                    f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
-                    f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2"
-                )
-            chain.append("setsar=1")
-            lbl = f"[v{i}]"
-            v_filters.append(f"[{i}:v]{','.join(chain)}{lbl}")
-            v_labels.append(lbl)
+        try:
+            cursor = 0.0
+            for i, s in enumerate(ready_segs):
+                if s.get("_from_prev_export"):
+                    tmp_clip = self.exports_dir / f"{ep_id}_{s['id']}.remerge.tmp.mp4"
+                    tmp_restore_files.append(tmp_clip)
+                    ms, me = float(s["merged_start_sec"]), float(s["merged_end_sec"])
+                    ff_s = subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-v", "error",
+                            "-ss", f"{ms:.4f}", "-to", f"{me:.4f}",
+                            "-i", str(exp_mp4), "-an",
+                            "-c:v", "libx264", "-preset", "fast", "-crf", "19", "-pix_fmt", "yuv420p",
+                            str(tmp_clip),
+                        ],
+                        capture_output=True,
+                        timeout=60,
+                    )
+                    if ff_s.returncode != 0 or not tmp_clip.is_file():
+                        raise RuntimeError(f"重合并时提取已清理切片 {s['id']} 失败")
+                    vp = tmp_clip
+                    raw_vid_dur = max(0.05, me - ms)
+                    effective_dur = raw_vid_dur
+                else:
+                    vp = (self.studio_root / s["video_rel"]).resolve()
+                    fps_s = float(s.get("fps") or 10.0)
+                    raw_vid_dur = max(
+                        0.05,
+                        float(s.get("raw_video_duration_sec") or s.get("actual_duration_sec") or s.get("duration_sec") or (s["frames"] / fps_s)),
+                    )
+                    effective_dur = max(raw_vid_dur, float(s.get("effective_duration_sec") or raw_vid_dur))
 
-        if len(ready_segs) == 1:
-            v_map = v_labels[0]
-        else:
-            v_filters.append(f"{''.join(v_labels)}concat=n={len(ready_segs)}:v=1:a=0[vout]")
-            v_map = "[vout]"
+                if i == len(ready_segs) - 1 and final_target_dur > export_total_dur + 0.02:
+                    effective_dur += final_target_dur - export_total_dur
 
-        cmd_v += [
-            "-filter_complex",
-            ";".join(v_filters),
-            "-map",
-            v_map,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "fast",
-            "-crf",
-            "19",
-            "-pix_fmt",
-            "yuv420p",
-            "-an",
-            str(video_only_mp4),
-        ]
-        rc, err = self._run_subprocess(cmd_v, timeout_sec=600)
-        if rc != 0 or not video_only_mp4.is_file():
-            raise RuntimeError(f"ffmpeg 弹性视频拼接失败: {err[-300:]}")
+                m_start = round(cursor, 4)
+                m_end = round(cursor + effective_dur, 4)
+                merged_bounds[int(s["idx"])] = (m_start, m_end, round(effective_dur, 4))
+                cursor += effective_dur
 
-        self._set_job_progress("running", 0.60, "正在按精确时间轴全音量混音全部角色对白...")
+                cmd_v += ["-i", str(vp)]
+                stretch = max(0.25, effective_dur / raw_vid_dur)
+                pad_extra = max(0.25, effective_dur - raw_vid_dur * stretch + 0.25)
+                chain = [
+                    f"setpts={stretch:.6f}*PTS",
+                    "fps=24",
+                    f"tpad=stop_mode=clone:stop_duration={pad_extra:.4f}",
+                    f"trim=duration={effective_dur:.6f}",
+                    "setpts=PTS-STARTPTS",
+                ]
+                if need_scale:
+                    chain.append(
+                        f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+                        f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2"
+                    )
+                chain.append("setsar=1")
+                lbl = f"[v{i}]"
+                v_filters.append(f"[{i}:v]{','.join(chain)}{lbl}")
+                v_labels.append(lbl)
 
-        # 3) Mix all loose dialogue WAV tracks at exact global timestamps (adelay + amix normalize=0 + alimiter)
-        final_mp4 = self.exports_dir / "dragon_king_18shots.mp4"
-        tmp_final_mp4 = self.exports_dir / "dragon_king_18shots.tmp.mp4"
+            if len(ready_segs) == 1:
+                v_map = v_labels[0]
+            else:
+                v_filters.append(f"{''.join(v_labels)}concat=n={len(ready_segs)}:v=1:a=0[vout]")
+                v_map = "[vout]"
 
-        if export_lines:
-            cmd_mix: List[str] = ["ffmpeg", "-y", "-v", "error", "-i", str(video_only_mp4)]
-            # Silent base bed matching exact final_target_dur so timeline length is exact
-            cmd_mix += ["-f", "lavfi", "-t", f"{final_target_dur + 0.25:.4f}", "-i", "anullsrc=r=24000:cl=stereo"]
-            filter_parts: List[str] = []
-            mix_labels: List[str] = ["[1:a]"]
-            for i, (dl, dl_start) in enumerate(export_lines):
-                in_idx = i + 2
-                cmd_mix += ["-i", str((self.studio_root / dl["wav_rel"]).resolve())]
-                delay_ms = max(0, int(round(dl_start * 1000.0)))
-                lbl = f"[a{i}]"
-                filter_parts.append(
-                    f"[{in_idx}:a]aresample=24000,pan=stereo|c0=c0|c1=c0,adelay={delay_ms}|{delay_ms}{lbl}"
-                )
-                mix_labels.append(lbl)
-            n_mix = len(mix_labels)
-            filter_parts.append(
-                f"{''.join(mix_labels)}amix=inputs={n_mix}:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95:level=0[aout]"
-            )
-            cmd_mix += [
+            cmd_v += [
                 "-filter_complex",
-                ";".join(filter_parts),
+                ";".join(v_filters),
                 "-map",
-                "0:v:0",
-                "-map",
-                "[aout]",
+                v_map,
                 "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-movflags",
-                "+faststart",
-                "-shortest",
-                str(tmp_final_mp4),
+                "libx264",
+                "-preset",
+                "fast",
+                "-crf",
+                "19",
+                "-pix_fmt",
+                "yuv420p",
+                "-an",
+                str(video_only_mp4),
             ]
-            rc, err = self._run_subprocess(cmd_mix, timeout_sec=300)
-            if rc != 0 or not tmp_final_mp4.is_file():
-                raise RuntimeError(f"ffmpeg 音画混流失败: {err[-300:]}")
-        else:
-            # Video-only export if audio hasn't been generated yet
-            cmd_copy = [
+            rc, err = self._run_subprocess(cmd_v, timeout_sec=600)
+            if rc != 0 or not video_only_mp4.is_file():
+                raise RuntimeError(f"ffmpeg 视频合并失败: {err[-300:]}")
+
+            if report_progress:
+                self._set_job_progress("running", 0.60, f"[{ep_id}] 正在按精确时间轴混音全部角色对白...")
+
+            tmp_final_mp4 = self.exports_dir / f"{ep_id}.tmp.mp4"
+            if export_lines:
+                cmd_mix: List[str] = ["ffmpeg", "-y", "-v", "error", "-i", str(video_only_mp4)]
+                cmd_mix += ["-f", "lavfi", "-t", f"{final_target_dur + 0.25:.4f}", "-i", "anullsrc=r=24000:cl=stereo"]
+                filter_parts: List[str] = []
+                mix_labels: List[str] = ["[1:a]"]
+                for i, (dl, dl_start) in enumerate(export_lines):
+                    in_idx = i + 2
+                    cmd_mix += ["-i", str((self.studio_root / dl["wav_rel"]).resolve())]
+                    delay_ms = max(0, int(round(dl_start * 1000.0)))
+                    lbl = f"[a{i}]"
+                    filter_parts.append(
+                        f"[{in_idx}:a]aresample=24000,pan=stereo|c0=c0|c1=c0,adelay={delay_ms}|{delay_ms}{lbl}"
+                    )
+                    mix_labels.append(lbl)
+                n_mix = len(mix_labels)
+                filter_parts.append(
+                    f"{''.join(mix_labels)}amix=inputs={n_mix}:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95:level=0[aout]"
+                )
+                cmd_mix += [
+                    "-filter_complex",
+                    ";".join(filter_parts),
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "[aout]",
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    "-movflags",
+                    "+faststart",
+                    "-shortest",
+                    str(tmp_final_mp4),
+                ]
+                rc, err = self._run_subprocess(cmd_mix, timeout_sec=300)
+                if rc != 0 or not tmp_final_mp4.is_file():
+                    raise RuntimeError(f"ffmpeg 音画混流失败: {err[-300:]}")
+            else:
+                cmd_copy = [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-i", str(video_only_mp4),
+                    "-c:v", "copy", "-movflags", "+faststart",
+                    str(tmp_final_mp4),
+                ]
+                rc, err = self._run_subprocess(cmd_copy, timeout_sec=120)
+                if rc != 0 or not tmp_final_mp4.is_file():
+                    raise RuntimeError(f"ffmpeg 封装失败: {err[-300:]}")
+
+            os.replace(tmp_final_mp4, exp_mp4)
+            video_only_mp4.unlink(missing_ok=True)
+        finally:
+            for tf in tmp_restore_files:
+                tf.unlink(missing_ok=True)
+
+        vm = analyze_video_math(exp_mp4)
+        export_info = {
+            "status": "ready",
+            "episode_id": ep_id,
+            "mp4_rel": f"exports/{ep_id}.mp4",
+            "srt_rel": f"exports/{ep_id}.srt",
+            "size_bytes": exp_mp4.stat().st_size,
+            "duration_sec": vm.get("duration_sec", round(final_target_dur, 4)),
+            "expected_duration_sec": round(final_target_dur, 4),
+            "segments_included": len(ready_segs),
+            "dialogues_included": len(export_lines),
+            "overlapping_dialogue_pairs": overlap_pairs,
+            "updated_at": now_iso(),
+        }
+
+        with self._lock:
+            ep = self._get_episode_locked(ep_id)
+            ep["export"] = export_info
+            # Persist exact merged_start_sec, merged_end_sec, duration_sec, frames on every included segment!
+            for s_idx, (m_start, m_end, m_dur) in merged_bounds.items():
+                seg = self._get_segment_locked(s_idx, ep_id)
+                seg["merged_start_sec"] = m_start
+                seg["merged_end_sec"] = m_end
+                seg["merged_duration_sec"] = m_dur
+                seg["duration_sec"] = m_dur
+                seg["frames"] = int(seg.get("frames") or 33)
+                seg["merged_export_mp4_rel"] = f"exports/{ep_id}.mp4"
+            self._recompute_timeline(ep_id)
+
+        self._append_event(
+            "export",
+            f"[{ep_id}] 剧集 MP4 合并成功: exports/{ep_id}.mp4 ({exp_mp4.stat().st_size / (1024*1024):.2f} MiB, "
+            f"{export_info['duration_sec']:.2f}s, {len(ready_segs)} 镜 + {len(export_lines)} 句配音)",
+        )
+        self._save_state()
+        return export_info
+
+    def _run_export_movie(self, job: Dict[str, Any]) -> None:
+        ep_id = job.get("episode_id") or self.state["active_episode_id"]
+        self._export_episode_sync(ep_id, report_progress=True)
+
+    def clean_episode_temp(self, ep_id: str, auto_merge: bool = False) -> Dict[str, Any]:
+        """Delete loose temp files in segments/<ep_id>/ while retaining merged MP4 & timestamps."""
+        with self._lock:
+            ep = self._get_episode_locked(ep_id)
+            exp_mp4 = self._ep_export_mp4(ep_id)
+            has_timestamps = any(
+                s.get("merged_start_sec") is not None and s.get("merged_end_sec") is not None
+                for s in ep["segments"]
+            )
+            needs_merge = not (exp_mp4.is_file() and exp_mp4.stat().st_size > 1024 and has_timestamps)
+
+        if needs_merge:
+            if auto_merge:
+                self._export_episode_sync(ep_id, report_progress=False)
+            else:
+                raise RuntimeError(f"请先合并导出 exports/{ep_id}.mp4 并保存时间戳后再清理临时切片（或传 auto_merge=true）")
+
+        seg_dir = self.segments_dir / ep_id
+        deleted_files: List[str] = []
+        freed_bytes = 0
+        if seg_dir.is_dir():
+            for p in sorted(seg_dir.iterdir()):
+                if not p.is_file():
+                    continue
+                name = p.name
+                is_temp_slice = (
+                    (name.startswith("seg_") and name.endswith(".mp4"))
+                    or name.endswith(".head.lat")
+                    or name.endswith(".tail.lat")
+                    or ".tmp." in name
+                    or name.endswith(".thumb.jpg")
+                    or name.endswith("_head.png")
+                    or name.endswith("_tail.png")
+                )
+                if is_temp_slice:
+                    sz = p.stat().st_size
+                    p.unlink(missing_ok=True)
+                    freed_bytes += sz
+                    deleted_files.append(f"segments/{ep_id}/{name}")
+
+        cleaned_seg_ids: List[str] = []
+        with self._lock:
+            ep = self._get_episode_locked(ep_id)
+            for seg in ep["segments"]:
+                if seg.get("merged_start_sec") is not None and seg.get("merged_end_sec") is not None:
+                    seg["slice_deleted"] = True
+                    seg["status"] = "ready"
+                    cleaned_seg_ids.append(seg["id"])
+            ep["workspace_cleaned"] = len(cleaned_seg_ids) > 0
+            ep["cleaned_at"] = now_iso()
+            self._recompute_timeline(ep_id)
+            disk = self._compute_disk_stats_locked(ep_id)
+
+        self._append_event(
+            "cleanup",
+            f"[{ep_id}] 已清理工作区临时切片: 删除 {len(deleted_files)} 个文件，释放 {freed_bytes / (1024*1024):.2f} MiB（已保留合并成片与精确时间戳）",
+        )
+        self._save_state()
+        return {
+            "ok": True,
+            "episode_id": ep_id,
+            "deleted_files": len(deleted_files),
+            "deleted_paths": deleted_files,
+            "freed_bytes": freed_bytes,
+            "cleaned_segments": cleaned_seg_ids,
+            "workspace_disk": disk,
+            "project": self.get_project_view(),
+        }
+
+    def restore_episode_clips(
+        self,
+        ep_id: str,
+        seg_id: Optional[str] = None,
+        seg_idx: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Slice deleted segments back out of exports/<ep_id>.mp4 via saved [merged_start_sec, merged_end_sec]."""
+        if not shutil.which("ffmpeg"):
+            raise RuntimeError("ffmpeg 未安装，无法按时间点还原切片。")
+        exp_mp4 = self._ep_export_mp4(ep_id)
+        if not exp_mp4.is_file() or exp_mp4.stat().st_size < 1024:
+            raise RuntimeError(f"合并成片 exports/{ep_id}.mp4 不存在，无法还原切片。")
+
+        with self._lock:
+            ep = self._get_episode_locked(ep_id)
+            targets: List[Dict[str, Any]] = []
+            for s in ep["segments"]:
+                if seg_id is not None and s["id"] != seg_id:
+                    continue
+                if seg_idx is not None and int(s["idx"]) != int(seg_idx):
+                    continue
+                if s.get("merged_start_sec") is None or s.get("merged_end_sec") is None:
+                    if seg_id is not None or seg_idx is not None:
+                        raise ValueError(f"镜头 {s['id']} 没有保存的合并时间戳，无法还原")
+                    continue
+                vp = self.studio_root / s["video_rel"]
+                if seg_id is not None or seg_idx is not None or s.get("slice_deleted") or not vp.is_file():
+                    targets.append(copy.deepcopy(s))
+
+        if not targets:
+            return {
+                "ok": True,
+                "episode_id": ep_id,
+                "restored_count": 0,
+                "restored_segments": [],
+                "project": self.get_project_view(),
+            }
+
+        seg_dir = self._ep_segments_dir(ep_id)
+        restored_info: List[Dict[str, Any]] = []
+
+        for s in targets:
+            sid = s["id"]
+            m_start = max(0.0, float(s["merged_start_sec"]))
+            m_end = max(m_start + 0.1, float(s["merged_end_sec"]))
+            out_mp4 = seg_dir / f"{sid}.mp4"
+            tmp_mp4 = seg_dir / f"{sid}.restore.tmp.mp4"
+            tmp_mp4.unlink(missing_ok=True)
+
+            cmd = [
                 "ffmpeg",
                 "-y",
                 "-v",
                 "error",
+                "-ss",
+                f"{m_start:.4f}",
+                "-to",
+                f"{m_end:.4f}",
                 "-i",
-                str(video_only_mp4),
+                str(exp_mp4),
+                "-an",
                 "-c:v",
-                "copy",
+                "libx264",
+                "-preset",
+                "fast",
+                "-crf",
+                "19",
+                "-pix_fmt",
+                "yuv420p",
                 "-movflags",
                 "+faststart",
-                str(tmp_final_mp4),
+                str(tmp_mp4),
             ]
-            rc, err = self._run_subprocess(cmd_copy, timeout_sec=120)
-            if rc != 0 or not tmp_final_mp4.is_file():
-                raise RuntimeError(f"ffmpeg 封装失败: {err[-300:]}")
+            rc, err = self._run_subprocess(cmd, timeout_sec=120)
+            if rc != 0 or not tmp_mp4.is_file() or tmp_mp4.stat().st_size < 512:
+                tmp_mp4.unlink(missing_ok=True)
+                raise RuntimeError(f"还原切片 {ep_id}/{sid} 失败: {err[-240:]}")
+            os.replace(tmp_mp4, out_mp4)
 
-        os.replace(tmp_final_mp4, final_mp4)
-        video_only_mp4.unlink(missing_ok=True)
-        vm = analyze_video_math(final_mp4)
+            ht = seg_dir / f"{sid}_head.png"
+            tt = seg_dir / f"{sid}_tail.png"
+            thumb_jpg = seg_dir / f"{sid}.thumb.jpg"
+            extract_boundary_thumbnails(out_mp4, ht, tt)
+            self._extract_jpeg_thumb(out_mp4, thumb_jpg)
+            vm = analyze_video_math(out_mp4)
+
+            with self._lock:
+                cur_seg = self._get_segment_locked(int(s["idx"]), ep_id)
+                cur_seg["slice_deleted"] = False
+                cur_seg["status"] = "ready"
+                cur_seg["actual_duration_sec"] = vm.get("duration_sec") or round(m_end - m_start, 4)
+                cur_seg["video_metrics"] = vm
+                cur_seg["updated_at"] = now_iso()
+
+            restored_info.append(
+                {
+                    "seg_id": sid,
+                    "seg_idx": int(s["idx"]),
+                    "merged_start_sec": m_start,
+                    "merged_end_sec": m_end,
+                    "restored_duration_sec": vm.get("duration_sec"),
+                    "video_rel": f"segments/{ep_id}/{sid}.mp4",
+                }
+            )
 
         with self._lock:
-            self.state["export"] = {
-                "status": "ready",
-                "mp4_rel": "exports/dragon_king_18shots.mp4",
-                "srt_rel": "exports/dragon_king_18shots.srt",
-                "size_bytes": final_mp4.stat().st_size,
-                "duration_sec": vm.get("duration_sec", round(final_target_dur, 4)),
-                "expected_duration_sec": round(final_target_dur, 4),
-                "segments_included": len(ready_segs),
-                "dialogues_included": len(export_lines),
-                "overlapping_dialogue_pairs": overlap_pairs,
-                "updated_at": now_iso(),
-            }
-        self._append_event(
-            "export",
-            f"成片导出成功: dragon_king_18shots.mp4 ({final_mp4.stat().st_size / (1024*1024):.2f} MiB, "
-            f"{vm.get('duration_sec', final_target_dur):.2f}s, {len(ready_segs)} 镜 + {len(export_lines)} 句配音, 重叠={overlap_pairs})",
-        )
+            ep = self._get_episode_locked(ep_id)
+            ep["workspace_cleaned"] = any(s.get("slice_deleted") for s in ep["segments"])
+            self._recompute_timeline(ep_id)
+
+        self._append_event("restore", f"[{ep_id}] 已按时间点从合并成片还原 {len(restored_info)} 个切片。")
         self._save_state()
+        return {
+            "ok": True,
+            "episode_id": ep_id,
+            "restored_count": len(restored_info),
+            "restored_segments": restored_info,
+            "project": self.get_project_view(),
+        }
