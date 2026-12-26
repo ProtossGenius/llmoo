@@ -10407,8 +10407,13 @@ public:
         if (op_begin < 0 || op_end > total_ops || op_begin >= op_end) return false;
 
         int n_tokens = static_cast<int>(tokens.size());
+        int explicit_batch_B = 0;
+        if (auto bit = in_slots.find("__batch_size"); bit != in_slots.end() && !bit->second.empty()) {
+            explicit_batch_B = std::max(1, static_cast<int>(std::lround(bit->second[0])));
+        }
         if (n_tokens <= 0) {
             for (const auto& [sname, vec] : in_slots) {
+                if (sname == "__batch_size") continue;
                 auto dit = compiled.slot_feature_dims.find(sname);
                 if (dit != compiled.slot_feature_dims.end() && dit->second > 0 && !vec.empty()) {
                     n_tokens = static_cast<int>(vec.size() / static_cast<size_t>(dit->second));
@@ -10460,7 +10465,9 @@ public:
 
         if (start_sidx >= 0 && end_sidx > start_sidx) {
             int batch_B = 1;
-            if (tokens.empty()) {
+            if (explicit_batch_B > 0) {
+                batch_B = explicit_batch_B;
+            } else if (tokens.empty()) {
                 if (auto cit = in_slots.find("cond_t"); cit != in_slots.end() && !cit->second.empty()) {
                     int cfeat = 0;
                     if (auto dit = compiled.slot_feature_dims.find("cond_t"); dit != compiled.slot_feature_dims.end()) {
@@ -10471,6 +10478,7 @@ public:
                         if (cand_B >= 2) {
                             bool all_div = true;
                             for (const auto& [sn, sv] : in_slots) {
+                                if (sn == "__batch_size") continue;
                                 int sf = 0;
                                 if (auto sdit = compiled.slot_feature_dims.find(sn); sdit != compiled.slot_feature_dims.end()) {
                                     sf = sdit->second;
@@ -10492,6 +10500,7 @@ public:
                     mx::array(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32);
             }
             for (const auto& [sname, vec] : in_slots) {
+                if (sname == "__batch_size") continue;
                 auto sit = slot_ids_.find(sname);
                 if (sit == slot_ids_.end() || vec.empty()) continue;
                 int feat = 0;
@@ -10543,7 +10552,9 @@ public:
         ctx.n_past   = n_past;
         ctx.head_dim = resolve_head_dim();
         int fb_batch_B = 1;
-        if (tokens.empty()) {
+        if (explicit_batch_B > 0) {
+            fb_batch_B = explicit_batch_B;
+        } else if (tokens.empty()) {
             if (auto cit = in_slots.find("cond_t"); cit != in_slots.end() && !cit->second.empty()) {
                 int cfeat = 0;
                 if (auto dit = compiled.slot_feature_dims.find("cond_t"); dit != compiled.slot_feature_dims.end()) {
@@ -10554,6 +10565,7 @@ public:
                     if (cand_B >= 2) {
                         bool all_div = true;
                         for (const auto& [sn, sv] : in_slots) {
+                            if (sn == "__batch_size") continue;
                             int sf = 0;
                             if (auto sdit = compiled.slot_feature_dims.find(sn); sdit != compiled.slot_feature_dims.end()) {
                                 sf = sdit->second;
@@ -10573,7 +10585,7 @@ public:
             ctx.slots.insert_or_assign("tokens", mx::array(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32));
         }
         for (const auto& [sname, vec] : in_slots) {
-            if (vec.empty()) continue;
+            if (sname == "__batch_size" || vec.empty()) continue;
             int feat = 0;
             if (auto dit = compiled.slot_feature_dims.find(sname); dit != compiled.slot_feature_dims.end()) {
                 feat = dit->second;

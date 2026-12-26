@@ -163,6 +163,25 @@ public:
     void unload();
     bool is_loaded() const noexcept { return loaded_; }
 
+    // Load a HuggingFace Unigram tokenizer.json explicitly (also auto-discovered in load() when GGUF has no vocab)
+    bool load_tokenizer_json(const std::string& json_path, std::string* out_err = nullptr);
+
+    size_t             tokenizer_vocab_size() const noexcept { return vocab_.tokens.size(); }
+    int32_t            unk_token_id() const noexcept { return unk_id_; }
+    int32_t            eos_token_id() const noexcept { return eos_id_; }
+    int32_t            pad_token_id() const noexcept { return pad_id_; }
+    int                hard_max_positions() const noexcept { return hard_max_positions_; }
+    const std::string& loaded_tokenizer_path() const noexcept { return tokenizer_path_; }
+
+    // Count active prompt tokens (including trailing </s>) up to max_len for dynamic L_txt sizing
+    int count_tokens(const std::string& prompt, int max_len = 4096) const;
+
+    // Exact SentencePiece Unigram Viterbi DP tokenization (padded with pad_id_ to seq_len, trailing eos_id_)
+    std::vector<int32_t> tokenize(const std::string& prompt,
+                                  int                seq_len,
+                                  int*               out_unk_count  = nullptr,
+                                  int*               out_real_count = nullptr) const;
+
     // Encode prompt -> [seq_len, target_dim] float32 conditioning tensor (cached per prompt).
     // Falls back to deterministic semantic-hash projection when weights are unloaded or dim differs.
     std::vector<float> encode(const std::string& prompt,
@@ -173,6 +192,14 @@ public:
     void clear_cache() { cache_.clear(); }
 
 private:
+    struct UnigramEntry {
+        int32_t id    = -1;
+        double  score = 0.0;
+    };
+
+    void rebuild_tokenizer_index();
+    bool auto_discover_tokenizer(const std::string& model_path);
+
     bool                                               loaded_     = false;
     int                                                d_model_    = 4096;
     int                                                n_layers_   = 0;
@@ -180,8 +207,19 @@ private:
     int                                                d_kv_       = 64;
     int                                                d_ff_       = 10240;
     int                                                vocab_size_ = 0;
+    int                                                hard_max_positions_ = 0; // 0 => relative bias (no fixed cap)
+    int32_t                                            pad_id_     = 0;
+    int32_t                                            eos_id_     = 1;
+    int32_t                                            unk_id_     = 2;
+    bool                                               has_precompiled_normalizer_ = false;
+    bool                                               strip_right_normalizer_     = false;
+    bool                                               has_unigram_scores_         = false;
+    double                                             unk_score_                  = -25.0;
+    size_t                                             max_piece_bytes_            = 0;
     std::string                                        loaded_path_;
+    std::string                                        tokenizer_path_;
     VocabData                                          vocab_;
+    std::unordered_map<std::string, UnigramEntry>      unigram_map_;
     std::unordered_map<std::string, std::vector<float>> f32_weights_;
     std::unordered_map<std::string, std::vector<int64_t>> shapes_;
     std::unordered_map<std::string, std::vector<float>> cache_;
@@ -351,6 +389,79 @@ private:
 };
 
 // ============================================================================
+// LTX-Video 32x32x8 Real 94-Tensor Causal 3D Video VAE Encoder
+// ============================================================================
+class LtxCausal3DVaeEncoder {
+public:
+    LtxCausal3DVaeEncoder() = default;
+    ~LtxCausal3DVaeEncoder();
+
+    LtxCausal3DVaeEncoder(const LtxCausal3DVaeEncoder&)            = delete;
+    LtxCausal3DVaeEncoder& operator=(const LtxCausal3DVaeEncoder&) = delete;
+
+    bool load(const std::string& vae_path, std::string* out_err = nullptr);
+    void unload();
+    bool is_loaded() const noexcept { return loaded_; }
+    bool has_full_weights() const noexcept { return has_full_ltx_weights_; }
+    bool has_latent_stats() const noexcept { return !latents_mean_.empty() && !latents_std_.empty(); }
+
+    void set_latent_stats(std::vector<float> mean, std::vector<float> std_dev);
+
+    // Exact Lightricks spatial 4x4 patchify (inverse of decoder unpatchify):
+    // Input:  [T, H, W, 3] float32 in [-1, 1] (H, W multiples of 4)
+    // Output: [T, H/4, W/4, 48] with channel index (c * 4 + dx) * 4 + dy
+    static std::vector<float> patchify_spatial_4x4(const std::vector<float>& rgb_f32,
+                                                   int T, int H, int W);
+
+    // Encode float32 RGB frames in [-1, 1] layout [T, H, W, 3] -> normalized LTX latents [t_lat, h_lat, w_lat, 128]
+    bool encode_f32(const std::vector<float>& rgb_f32,
+                    int                       T,
+                    int                       H,
+                    int                       W,
+                    std::vector<float>&       out_latents,
+                    int&                      out_t_lat,
+                    int&                      out_h_lat,
+                    int&                      out_w_lat) const;
+
+    // Encode uint8 RGB frames (each src_h * src_w * 3 bytes) -> normalized LTX latents [t_lat, h_lat, w_lat, 128].
+    // Aspect-preserving center-crops & resizes to (target_w, target_h) aligned to 32x32.
+    // Falls back cleanly to analytic spatial patch projection when full 94-tensor weights are unloaded.
+    bool encode_rgb_frames(const std::vector<std::vector<uint8_t>>& frames_rgb,
+                           int                                      src_w,
+                           int                                      src_h,
+                           int                                      target_w,
+                           int                                      target_h,
+                           std::vector<float>&                      out_latents,
+                           int&                                     out_t_lat,
+                           int&                                     out_h_lat,
+                           int&                                     out_w_lat,
+                           bool*                                    out_used_synthetic = nullptr) const;
+
+private:
+    struct PackedEncConv3d {
+        int                c_out     = 0;
+        int                c_in      = 0;
+        int                kt        = 3;
+        int                kh        = 3;
+        int                kw        = 3;
+        bool               is_stride2 = false;
+        uint64_t           cache_key = 0;
+        std::vector<float> w_taps;   // stride-1 3x3x3: [27, c_out, c_in]; 1x1x1: [c_out, c_in]
+        std::vector<float> w_im2col; // stride-2 3x3x3: [c_out, 27 * c_in]
+        std::vector<float> bias;     // [c_out]
+    };
+
+    bool                                                  loaded_               = false;
+    bool                                                  has_full_ltx_weights_ = false;
+    uint64_t                                              gpu_owner_id_         = 0;
+    std::string                                           loaded_path_;
+    std::vector<float>                                    latents_mean_;
+    std::vector<float>                                    latents_std_;
+    std::unordered_map<std::string, PackedEncConv3d>      packed_convs_;
+    std::unordered_map<std::string, std::vector<float>>   norm_weights_;
+};
+
+// ============================================================================
 // High-Level Unified Text-to-Video (+ Single-Frame Text-to-Image) Pipeline
 // ============================================================================
 struct VideoGenerationRequest {
@@ -366,15 +477,21 @@ struct VideoGenerationRequest {
     float             teacache_threshold     = 0.15f;
     FlowSchedulerKind scheduler              = FlowSchedulerKind::UniPC;
     bool              distilled              = false; // true => LTX-Video 8-step distilled schedule
-    int               text_seq_len           = 32;
+    int               text_seq_len           = 0;     // 0 => auto/dynamic model-adaptive sizing; >0 => fixed override
+    int               max_text_seq_len       = 4096;  // configurable prompt truncation ceiling (default 4096)
     uint64_t          seed                   = 42;
     bool              unload_t5_after_encode = true;
 
-    // Mathematical First/Last-Frame Boundary-Latent Continuity (Rectified-Flow Conditional Marginal Replacement)
+    // Mathematical First/Last-Frame Boundary-Latent Continuity (Lightricks Per-Token denoise_mask / Rectified-Flow)
     std::vector<float> init_first_latent;                 // [H_lat * W_lat * C_lat], pins t_lat = 0
     std::vector<float> init_last_latent;                  // [H_lat * W_lat * C_lat], pins t_lat = T_lat - 1
-    float              boundary_lock_strength    = 0.92f; // [0, 1] strength at t=0 / t=T_lat-1 (exact z0 pin at final step when > 0)
-    float              boundary_feather_strength = 0.25f; // [0, 1] smooth temporal feather onto t=1 / t=T_lat-2
+    float              boundary_lock_strength    = 0.92f; // [0, 1] strength at t=0 / t=T_lat-1 (exact z0 pin when > 0)
+    float              boundary_feather_strength = 0.25f; // [0, 1] smooth temporal feather onto t=1 / t=T_lat-2 (Wan2.1)
+
+    // Multi-Reference Image Guide Conditioning (appended clean guide latent frames with denoise_mask = 0)
+    std::vector<std::string>        reference_image_paths;
+    std::vector<std::vector<float>> reference_latents;
+    float                           ref_guide_strength = 1.0f;
 
     std::function<void(int step, int total_steps, bool skipped, double step_ms)> on_progress;
 };
@@ -397,6 +514,9 @@ struct VideoGenStats {
     bool        used_synthetic_vae     = false;
     bool        used_first_latent_lock = false;
     bool        used_last_latent_lock  = false;
+    bool        used_per_token_cond_t  = false;
+    int         num_reference_guides   = 0;
+    int         resolved_text_seq_len  = 0;
 };
 
 struct VideoGenerationResult {
@@ -429,9 +549,24 @@ public:
                             const std::string& preferred_backend = "",
                             std::string*       out_err           = nullptr);
 
-    // Optional real UMT5-XXL text encoder & Wan2.1 3D Causal VAE weights
+    // Optional real UMT5-XXL text encoder & Wan2.1/LTX 3D Causal VAE weights
     bool init_t5(const std::string& t5_path, std::string* out_err = nullptr);
     bool init_vae(const std::string& vae_path, std::string* out_err = nullptr);
+    bool init_vae_encoder(const std::string& vae_path, std::string* out_err = nullptr);
+    const LtxCausal3DVaeEncoder& ltx_vae_encoder() const noexcept { return ltx_vae_enc_; }
+
+    // Encode a single uint8 RGB image -> latent slice [h_lat * w_lat * c_lat]
+    // Uses real 94-tensor LtxCausal3DVaeEncoder when loaded for LTX-Video, else approx fallback.
+    bool encode_image_to_latent(const std::vector<uint8_t>& rgb,
+                                int src_w, int src_h,
+                                int out_w, int out_h,
+                                std::vector<float>& out_latent_slice,
+                                std::string*        out_err = nullptr);
+
+    // Aspect-preserving center-crop & bilinear resize of uint8 RGB image
+    static std::vector<uint8_t> center_crop_resize_rgb(const std::vector<uint8_t>& src_rgb,
+                                                       int src_w, int src_h,
+                                                       int dst_w, int dst_h);
 
     // Optional explicit codec plugin overrides (plugin_id or path to .so/.dylib)
     void set_encoder_plugin(const std::string& plugin_id_or_path) { encoder_plugin_override_ = plugin_id_or_path; }
@@ -511,6 +646,7 @@ private:
     Umt5TextEncoder          t5_;
     Causal3DVaeDecoder       vae_;
     LtxCausal3DVaeDecoder    ltx_vae_;
+    LtxCausal3DVaeEncoder    ltx_vae_enc_;
     std::string              t5_path_;
     std::string              vae_path_;
     std::string              encoder_plugin_override_;

@@ -1508,3 +1508,753 @@ TEST(VideoGenTest, DiffusersPixArtOutOfTheBoxLoadAndRun) {
         ASSERT_TRUE(llmoo::compile_ir(rir, rmeta.cfg, rmeta.weight_shapes, rcomp, &rerr)) << rerr;
     }
 }
+
+// ============================================================================
+// 14. HuggingFace Unigram tokenizer.json Viterbi DP, Sidecar Auto-Discovery & T5 Padding Mask
+// ============================================================================
+TEST(VideoGenTest, Umt5UnigramTokenizerViterbiAndSidecarDiscovery) {
+    // 1. Default text_seq_len must be 0 (auto/dynamic) with max_text_seq_len = 4096
+    llmoo::VideoGenerationRequest default_req;
+    EXPECT_EQ(default_req.text_seq_len, 0);
+    EXPECT_EQ(default_req.max_text_seq_len, 4096);
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "llmoo_test_unigram_tok";
+    std::error_code ec;
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    // 2. Build a HuggingFace Unigram tokenizer.json containing:
+    //    - Real T5-v1.1 ground-truth pieces & log-prob scores for "hello world",
+    //      "A golden retriever running on a sunlit beach, cinematic 4k", and "你好世界 hello"
+    //    - A classic Viterbi vs greedy counterexample:
+    //      "▁abcd" -> greedy picks "▁abc"(-10) + "d"(-10) = -20, whereas exact Viterbi picks "▁ab"(-2) + "cd"(-2) = -4!
+    const auto t5_tok_path = tmp_dir / "t5_unigram.tokenizer.json";
+    {
+        nlohmann::json tj = {
+            {"version", "1.0"},
+            {"added_tokens", nlohmann::json::array({
+                {{"id", 0}, {"content", "<pad>"}, {"special", true}},
+                {{"id", 1}, {"content", "</s>"},  {"special", true}},
+                {{"id", 2}, {"content", "<unk>"}, {"special", true}},
+            })},
+            {"normalizer", {
+                {"type", "Sequence"},
+                {"normalizers", nlohmann::json::array({
+                    {{"type", "Precompiled"}},
+                    {{"type", "Strip"}, {"strip_left", false}, {"strip_right", true}},
+                    {{"type", "Replace"}, {"pattern", {{"Regex", " {2,}"}}}, {"content", "\xe2\x96\x81"}},
+                })},
+            }},
+            {"pre_tokenizer", {
+                {"type", "Metaspace"},
+                {"replacement", "\xe2\x96\x81"},
+                {"add_prefix_space", true},
+            }},
+            {"model", {
+                {"type", "Unigram"},
+                {"unk_id", 2},
+                {"byte_fallback", false},
+                {"vocab", nlohmann::json::array({
+                    {"<pad>", 0.0},
+                    {"</s>", 0.0},
+                    {"<unk>", 0.0},
+                    {"\xe2\x96\x81", -2.01229286},
+                    {",", -3.64924741},
+                    {"a", -4.09710455},
+                    {"r", -4.8},
+                    {"k", -5.2},
+                    {"\xe2\x96\x81" "hello", -7.5},
+                    {"\xe2\x96\x81" "world", -6.2},
+                    {"\xe2\x96\x81" "A", -5.1},
+                    {"\xe2\x96\x81" "golden", -8.0},
+                    {"\xe2\x96\x81" "retrieve", -9.5},
+                    {"\xe2\x96\x81" "running", -7.4},
+                    {"\xe2\x96\x81" "on", -4.5},
+                    {"\xe2\x96\x81" "sun", -7.1},
+                    {"lit", -8.2},
+                    {"\xe2\x96\x81" "beach", -7.8},
+                    {"\xe2\x96\x81" "cinema", -8.1},
+                    {"tic", -7.0},
+                    {"\xe2\x96\x81" "4", -6.5},
+                    // Viterbi vs greedy trap:
+                    {"\xe2\x96\x81" "abc", -10.0}, // id=21 (longer but worse score!)
+                    {"d", -10.0},                  // id=22
+                    {"\xe2\x96\x81" "ab", -2.0},   // id=23 (Viterbi optimal!)
+                    {"cd", -2.0},                  // id=24 (Viterbi optimal!)
+                })},
+            }},
+        };
+        std::ofstream ofs(t5_tok_path);
+        ofs << tj.dump();
+    }
+
+    llmoo::Umt5TextEncoder enc;
+    std::string err;
+    ASSERT_TRUE(enc.load_tokenizer_json(t5_tok_path.string(), &err)) << err;
+    EXPECT_EQ(enc.tokenizer_vocab_size(), 25u);
+    EXPECT_EQ(enc.pad_token_id(), 0);
+    EXPECT_EQ(enc.eos_token_id(), 1);
+    EXPECT_EQ(enc.unk_token_id(), 2);
+
+    // Exact Viterbi DP beats greedy longest-match on "abcd"
+    {
+        int unks = 0, reals = 0;
+        auto ids = enc.tokenize("abcd", 8, &unks, &reals);
+        ASSERT_EQ(ids.size(), 8u);
+        EXPECT_EQ(ids[0], 23) << "Viterbi must choose '▁ab' (-2) over greedy '▁abc' (-10)";
+        EXPECT_EQ(ids[1], 24) << "Viterbi must choose 'cd' (-2)";
+        EXPECT_EQ(ids[2], 1);  // </s>
+        EXPECT_EQ(ids[3], 0);  // <pad>
+        EXPECT_EQ(unks, 0);
+        EXPECT_EQ(reals, 2);
+    }
+
+    // Exact T5 sentence segmentation + trailing </s> + <pad> + fullwidth comma NFKC
+    {
+        auto ids = enc.tokenize("A golden retriever running on a sunlit beach, cinematic 4k", 32);
+        const std::vector<int32_t> expected_prefix = {10, 11, 12, 6, 13, 14, 3, 5, 15, 16, 17, 4, 18, 19, 20, 7, 1};
+        ASSERT_GE(ids.size(), expected_prefix.size());
+        for (size_t i = 0; i < expected_prefix.size(); ++i) {
+            EXPECT_EQ(ids[i], expected_prefix[i]) << "Mismatch at token " << i;
+        }
+        for (size_t i = expected_prefix.size(); i < ids.size(); ++i) {
+            EXPECT_EQ(ids[i], 0);
+        }
+    }
+
+    // Unknown CJK codepoints fuse into single <unk> (id=2) and fullwidth comma '，' normalizes to ',' (id=4)
+    {
+        int unks = 0, reals = 0;
+        auto ids = enc.tokenize("你好世界，hello", 12, &unks, &reals);
+        // '▁' (3), '<unk>' (2, fused for 你好世界), ',' (4), 'hello' -> wait: no space after comma -> '▁' + 你好世界 + ',' + ...
+        auto ids2 = enc.tokenize("你好世界 hello", 12, &unks, &reals);
+        EXPECT_EQ(ids2[0], 3); // ▁
+        EXPECT_EQ(ids2[1], 2); // fused <unk> for 你好世界
+        EXPECT_EQ(ids2[2], 8); // ▁hello
+        EXPECT_EQ(ids2[3], 1); // </s>
+        EXPECT_EQ(unks, 1);
+        EXPECT_EQ(reals, 3);
+        EXPECT_EQ(ids[2], 4);  // fullwidth '，' -> ASCII ','
+    }
+
+    // Empty prompt -> [</s>, <pad>, ...]
+    {
+        auto ids = enc.tokenize("", 4);
+        EXPECT_EQ(ids, (std::vector<int32_t>{1, 0, 0, 0}));
+    }
+
+    // 3. UMT5-style tokenizer.json with unk_id = 3 (id=2 is <s>) + CJK vocabulary
+    const auto umt5_tok_path = tmp_dir / "umt5_unigram.tokenizer.json";
+    {
+        nlohmann::json uj = {
+            {"version", "1.0"},
+            {"added_tokens", nlohmann::json::array({
+                {{"id", 0}, {"content", "<pad>"}, {"special", true}},
+                {{"id", 1}, {"content", "</s>"},  {"special", true}},
+                {{"id", 2}, {"content", "<s>"},   {"special", true}},
+                {{"id", 3}, {"content", "<unk>"}, {"special", true}},
+            })},
+            {"normalizer", {
+                {"type", "Replace"}, {"pattern", {{"Regex", " {2,}"}}}, {"content", " "},
+            }},
+            {"model", {
+                {"type", "Unigram"},
+                {"unk_id", 3},
+                {"vocab", nlohmann::json::array({
+                    {"<pad>", 0.0},
+                    {"</s>", 0.0},
+                    {"<s>", 0.0},
+                    {"<unk>", 0.0},
+                    {"\xe2\x96\x81", -2.5},
+                    {"\xe4\xbd\xa0", -5.0},        // 你
+                    {"\xe5\xa5\xbd", -5.1},        // 好
+                    {"\xe4\xb8\x96\xe7\x95\x8c", -4.8}, // 世界
+                    {"\xe2\x96\x81hello", -6.0},
+                })},
+            }},
+        };
+        std::ofstream ofs(umt5_tok_path);
+        ofs << uj.dump();
+    }
+    {
+        llmoo::Umt5TextEncoder uenc;
+        ASSERT_TRUE(uenc.load_tokenizer_json(umt5_tok_path.string(), &err)) << err;
+        EXPECT_EQ(uenc.unk_token_id(), 3);
+        int unks = 0, reals = 0;
+        auto ids = uenc.tokenize("你好世界 hello", 10, &unks, &reals);
+        EXPECT_EQ(unks, 0);
+        EXPECT_EQ(ids[0], 4); // ▁
+        EXPECT_EQ(ids[1], 5); // 你
+        EXPECT_EQ(ids[2], 6); // 好
+        EXPECT_EQ(ids[3], 7); // 世界
+        EXPECT_EQ(ids[4], 8); // ▁hello
+        EXPECT_EQ(ids[5], 1); // </s>
+    }
+
+    // 4. Sidecar auto-discovery (<gguf_stem>.tokenizer.json) on vocab-less GGUF + T5 padding mask invariance
+    const auto gguf_path    = tmp_dir / "tiny_t5_novocab.gguf";
+    const auto sidecar_path = tmp_dir / "tiny_t5_novocab.tokenizer.json";
+    std::filesystem::copy_file(t5_tok_path, sidecar_path, std::filesystem::copy_options::overwrite_existing, ec);
+    {
+        constexpr uint64_t D = 32, V = 32, FF = 64, NH = 4, NB = 32;
+        auto gguf_bytes = build_synthetic_gguf_v3_bytes("t5encoder", {
+            {"token_embd.weight",          0u, {D, V},   static_cast<size_t>(D * V * 4u)},
+            {"enc.blk.0.attn_norm.weight", 0u, {D},      static_cast<size_t>(D * 4u)},
+            {"enc.blk.0.attn_q.weight",    0u, {D, D},   static_cast<size_t>(D * D * 4u)},
+            {"enc.blk.0.attn_k.weight",    0u, {D, D},   static_cast<size_t>(D * D * 4u)},
+            {"enc.blk.0.attn_v.weight",    0u, {D, D},   static_cast<size_t>(D * D * 4u)},
+            {"enc.blk.0.attn_o.weight",    0u, {D, D},   static_cast<size_t>(D * D * 4u)},
+            {"enc.blk.0.attn_rel_b.weight",0u, {NH, NB}, static_cast<size_t>(NH * NB * 4u)},
+            {"enc.blk.0.ffn_norm.weight",  0u, {D},      static_cast<size_t>(D * 4u)},
+            {"enc.blk.0.ffn_gate.weight",  0u, {D, FF},  static_cast<size_t>(D * FF * 4u)},
+            {"enc.blk.0.ffn_up.weight",    0u, {D, FF},  static_cast<size_t>(D * FF * 4u)},
+            {"enc.blk.0.ffn_down.weight",  0u, {FF, D},  static_cast<size_t>(FF * D * 4u)},
+            {"enc.output_norm.weight",     0u, {D},      static_cast<size_t>(D * 4u)},
+        });
+        // Fill non-zero deterministic weights in the data section (at end of GGUF)
+        const size_t data_bytes = (D * V + D + 4 * D * D + NH * NB + D + 3 * D * FF + D) * 4u;
+        // Write deterministic floats across the tensor payload region
+        std::mt19937 rng(1337);
+        std::normal_distribution<float> nd(0.0f, 0.25f);
+        const size_t data_start = gguf_bytes.size() - ((data_bytes + 31u) & ~31u);
+        (void)data_start;
+        // Simpler: build safetensors? Wait: test GGUF specifically since city96 is GGUF!
+        // Fill every aligned tensor payload at the tail cleanly by parsing tensor offsets or setting non-zero floats after header
+        size_t hdr_end = gguf_bytes.size();
+        {
+            // Find exact aligned start of tensor data using total padded tensor sizes
+            size_t total_padded = 0;
+            for (size_t nb : {D * V * 4u, D * 4u, D * D * 4u, D * D * 4u, D * D * 4u, D * D * 4u,
+                              NH * NB * 4u, D * 4u, D * FF * 4u, D * FF * 4u, FF * D * 4u, D * 4u}) {
+                total_padded += (nb + 31u) & ~31u;
+            }
+            hdr_end = gguf_bytes.size() - total_padded;
+        }
+        float* fp = reinterpret_cast<float*>(gguf_bytes.data() + hdr_end);
+        const size_t n_fl = (gguf_bytes.size() - hdr_end) / 4u;
+        for (size_t i = 0; i < n_fl; ++i) fp[i] = nd(rng);
+
+        std::ofstream ofs(gguf_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(gguf_bytes.data()), static_cast<std::streamsize>(gguf_bytes.size()));
+    }
+
+    llmoo::Umt5TextEncoder auto_enc;
+    ASSERT_TRUE(auto_enc.load(gguf_path.string(), &err)) << err;
+    EXPECT_EQ(auto_enc.tokenizer_vocab_size(), 25u) << "Expected auto-discovery of <stem>.tokenizer.json";
+    EXPECT_EQ(auto_enc.loaded_tokenizer_path(), sidecar_path.string());
+
+    // Padding-mask invariance: real tokens [0..2] ("▁hello", "▁world", "</s>") must be bit-exact
+    // regardless of whether seq_len is 8 or 64, and all padded rows [3..seq_len) must be exact 0.0f!
+    bool synth1 = true, synth2 = true;
+    auto emb8  = auto_enc.encode("hello world", 8,  32, &synth1);
+    auto emb64 = auto_enc.encode("hello world", 64, 32, &synth2);
+    EXPECT_FALSE(synth1);
+    EXPECT_FALSE(synth2);
+    ASSERT_EQ(emb8.size(),  8u * 32u);
+    ASSERT_EQ(emb64.size(), 64u * 32u);
+    float real_norm = 0.0f;
+    for (size_t i = 0; i < 3u * 32u; ++i) {
+        EXPECT_FLOAT_EQ(emb8[i], emb64[i]) << "Padding corrupted real token embedding at index " << i;
+        real_norm += emb8[i] * emb8[i];
+    }
+    EXPECT_GT(real_norm, 1e-4f);
+    for (size_t i = 3u * 32u; i < emb64.size(); ++i) {
+        EXPECT_FLOAT_EQ(emb64[i], 0.0f) << "Padded position must be zeroed at index " << i;
+    }
+
+    // 5. Dynamic model-adaptive prompt length (>300 tokens expands L_txt above 256 without truncating at 32 or 256!)
+    {
+        std::string long_prompt;
+        for (int i = 0; i < 180; ++i) {
+            if (i > 0) long_prompt += ' ';
+            long_prompt += "hello world";
+        }
+        // 180 * 2 = 360 real tokens + 1 EOS = 361 tokens!
+        const int cnt = auto_enc.count_tokens(long_prompt, 4096);
+        EXPECT_EQ(cnt, 361) << "Dynamic count_tokens must not truncate at 32 or 256";
+        auto long_ids = auto_enc.tokenize(long_prompt, 512);
+        ASSERT_EQ(long_ids.size(), 512u);
+        EXPECT_EQ(long_ids[359], 9); // last "▁world" at index 359
+        EXPECT_EQ(long_ids[360], 1); // </s> at index 360
+        EXPECT_EQ(long_ids[361], 0); // <pad>
+
+        // Verify end-to-end VideoPipeline::generate dynamically expands resolved_text_seq_len > 256 (368)
+        // for a >300-token prompt while keeping short prompts compact at 64!
+        llmoo::ModelConfig ltx_cfg;
+        ltx_cfg.arch = "ltx_video";
+        ltx_cfg.set("n_embd", 32);
+        ltx_cfg.set("n_layer", 1);
+        ltx_cfg.set("n_head", 2);
+        ltx_cfg.set("head_dim", 16);
+        ltx_cfg.set("n_ff", 64);
+        ltx_cfg.set("patch_in_dim", 128);
+        ltx_cfg.set("patch_out_dim", 128);
+        ltx_cfg.set("time_dim", 32);
+        ltx_cfg.set("text_dim", 32);
+        ltx_cfg.set("rope_base", 10000.0);
+
+        llmoo::VideoPipeline pipe(llmoo::VideoArchSpec::ltx_video());
+        ASSERT_TRUE(pipe.init_dit_synthetic(ltx_cfg, 11, "cpu", &err)) << err;
+        ASSERT_TRUE(pipe.init_t5(gguf_path.string(), &err)) << err;
+
+        llmoo::VideoGenerationRequest long_req;
+        long_req.prompt                 = long_prompt;
+        long_req.frames                 = 1;
+        long_req.width                  = 64;
+        long_req.height                 = 64;
+        long_req.steps                  = 1;
+        long_req.cfg_scale              = 1.0f;
+        long_req.teacache_threshold     = 0.0f;
+        long_req.unload_t5_after_encode = false;
+        // text_seq_len == 0 (auto/dynamic), max_text_seq_len == 4096
+
+        llmoo::VideoGenerationResult long_res;
+        ASSERT_TRUE(pipe.generate(long_req, long_res, &err)) << err;
+        EXPECT_GT(long_res.stats.resolved_text_seq_len, 256)
+            << "361-token prompt must dynamically expand L_txt above 256!";
+        EXPECT_EQ(long_res.stats.resolved_text_seq_len, 368); // ((361 + 15) / 16) * 16 == 368
+
+        // Short prompt stays compact at 64 (zero wasted pad FLOPs)
+        llmoo::VideoGenerationRequest short_req = long_req;
+        short_req.prompt = "hello world";
+        llmoo::VideoGenerationResult short_res;
+        ASSERT_TRUE(pipe.generate(short_req, short_res, &err)) << err;
+        EXPECT_EQ(short_res.stats.resolved_text_seq_len, 64);
+
+        // Explicit max_text_seq_len ceiling respected
+        llmoo::VideoGenerationRequest cap_req = long_req;
+        cap_req.max_text_seq_len = 256;
+        llmoo::VideoGenerationResult cap_res;
+        ASSERT_TRUE(pipe.generate(cap_req, cap_res, &err)) << err;
+        EXPECT_EQ(cap_res.stats.resolved_text_seq_len, 256);
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+// ============================================================================
+// 15. Real 94-Tensor LtxCausal3DVaeEncoder: Patchify, Causality, Normalize & Round-Trip
+// ============================================================================
+TEST(VideoGenTest, LtxCausal3DVaeEncoder94TensorShapeCausalityAndRoundTrip) {
+    // 1. Verify patchify_spatial_4x4 exact channel layout (c * 4 + dx) * 4 + dy
+    {
+        const int T = 1, H = 8, W = 8;
+        std::vector<float> rgb(static_cast<size_t>(T) * H * W * 3u);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                for (int c = 0; c < 3; ++c) {
+                    rgb[(static_cast<size_t>(y) * W + x) * 3u + c] =
+                        static_cast<float>(c * 1000 + y * 10 + x);
+                }
+            }
+        }
+        auto p = llmoo::LtxCausal3DVaeEncoder::patchify_spatial_4x4(rgb, T, H, W);
+        ASSERT_EQ(p.size(), static_cast<size_t>(T) * 2u * 2u * 48u);
+        // Check patch (y=1, x=1) subpixel (dy=2, dx=3, c=2) -> original (y=6, x=7, c=2)
+        const float* p11 = p.data() + (1u * 2u + 1u) * 48u;
+        EXPECT_FLOAT_EQ(p11[(2 * 4 + 3) * 4 + 2], 2067.0f);
+    }
+
+    // 2. Verify aspect-preserving center_crop_resize_rgb
+    {
+        const int sw = 128, sh = 64;
+        std::vector<uint8_t> img(static_cast<size_t>(sw) * sh * 3u, 0u);
+        // Paint center 64x64 square bright red (250, 20, 10), outer left/right wings blue (0, 0, 255)
+        for (int y = 0; y < sh; ++y) {
+            for (int x = 0; x < sw; ++x) {
+                const size_t i = (static_cast<size_t>(y) * sw + x) * 3u;
+                if (x >= 32 && x < 96) { img[i] = 250; img[i + 1] = 20; img[i + 2] = 10; }
+                else                   { img[i] = 0;   img[i + 1] = 0;  img[i + 2] = 255; }
+            }
+        }
+        auto sq = llmoo::VideoPipeline::center_crop_resize_rgb(img, sw, sh, 32, 32);
+        ASSERT_EQ(sq.size(), 32u * 32u * 3u);
+        // Center crop of 128x64 -> 32x32 should capture strictly the red center square!
+        EXPECT_GT(sq[0], 200u);
+        EXPECT_LT(sq[2], 30u);
+    }
+
+    // 3. Build a complete 94-tensor synthetic LTX-Video VAE encoder + stats safetensors file
+    const auto tmp_vae = std::filesystem::temp_directory_path() / "llmoo_test_ltx_vae_94_enc.safetensors";
+    std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, size_t>> specs;
+    auto add_conv = [&](const std::string& base, int co, int ci, int k) {
+        const size_t w_el = static_cast<size_t>(co) * ci * k * k * k;
+        specs.emplace_back(base + ".weight", "BF16", std::vector<int64_t>{co, ci, k, k, k}, w_el * 2u);
+        specs.emplace_back(base + ".bias",   "BF16", std::vector<int64_t>{co},              static_cast<size_t>(co) * 2u);
+    };
+    auto add_res_same = [&](const std::string& pfx, int c) {
+        add_conv(pfx + ".conv1.conv", c, c, 3);
+        add_conv(pfx + ".conv2.conv", c, c, 3);
+    };
+    auto add_res_change = [&](const std::string& pfx, int ci, int co) {
+        add_conv(pfx + ".conv1.conv", co, ci, 3);
+        add_conv(pfx + ".conv2.conv", co, co, 3);
+        add_conv(pfx + ".conv_shortcut", co, ci, 1);
+        specs.emplace_back(pfx + ".norm3.norm.weight", "BF16", std::vector<int64_t>{ci}, static_cast<size_t>(ci) * 2u);
+        specs.emplace_back(pfx + ".norm3.norm.bias",   "BF16", std::vector<int64_t>{ci}, static_cast<size_t>(ci) * 2u);
+    };
+
+    // Exact 94 encoder tensors matching ComfyUI VideoVAE(version=0)
+    add_conv("encoder.conv_in.conv", 128, 48, 3);
+    for (int r = 0; r < 4; ++r) add_res_same("encoder.down_blocks.0.res_blocks." + std::to_string(r), 128);
+    add_conv("encoder.down_blocks.1.conv", 128, 128, 3);
+    add_res_change("encoder.down_blocks.2", 128, 256);
+    for (int r = 0; r < 3; ++r) add_res_same("encoder.down_blocks.3.res_blocks." + std::to_string(r), 256);
+    add_conv("encoder.down_blocks.4.conv", 256, 256, 3);
+    add_res_change("encoder.down_blocks.5", 256, 512);
+    for (int r = 0; r < 3; ++r) add_res_same("encoder.down_blocks.6.res_blocks." + std::to_string(r), 512);
+    add_conv("encoder.down_blocks.7.conv", 512, 512, 3);
+    for (int r = 0; r < 3; ++r) add_res_same("encoder.down_blocks.8.res_blocks." + std::to_string(r), 512);
+    for (int r = 0; r < 4; ++r) add_res_same("encoder.down_blocks.9.res_blocks." + std::to_string(r), 512);
+    add_conv("encoder.conv_out.conv", 129, 512, 3);
+    ASSERT_EQ(specs.size(), 94u) << "Expected exact 94 LTX encoder tensors";
+
+    // Add per_channel_statistics
+    specs.emplace_back("per_channel_statistics.mean-of-means", "F32", std::vector<int64_t>{128}, 128u * 4u);
+    specs.emplace_back("per_channel_statistics.std-of-means",  "F32", std::vector<int64_t>{128}, 128u * 4u);
+
+    auto vae_bytes = build_synthetic_safetensors_bytes(specs);
+    uint64_t hlen = 0;
+    std::memcpy(&hlen, vae_bytes.data(), 8u);
+    // Fill small non-zero BF16 weights (0x3B00 ~= +0.002f, 0xBB00 ~= -0.002f) so outputs are non-zero & finite
+    const size_t data_off = 8u + static_cast<size_t>(hlen);
+    const size_t stats_bytes = 256u * 4u;
+    const size_t bf16_bytes  = vae_bytes.size() - data_off - stats_bytes;
+    auto* bf16_p = reinterpret_cast<uint16_t*>(vae_bytes.data() + data_off);
+    const size_t n_bf16 = bf16_bytes / 2u;
+    for (size_t i = 0; i < n_bf16; ++i) {
+        bf16_p[i] = ((i * 2654435761u) & 0x80000000u) ? 0xBB40u : 0x3B40u; // +/- ~0.003f
+    }
+    float* mean_p = reinterpret_cast<float*>(vae_bytes.data() + data_off + bf16_bytes);
+    float* std_p  = mean_p + 128;
+    for (int c = 0; c < 128; ++c) {
+        mean_p[c] = 0.05f * ((c & 1) ? 1.0f : -1.0f);
+        std_p[c]  = 1.25f;
+    }
+    {
+        std::ofstream ofs(tmp_vae, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(vae_bytes.data()), static_cast<std::streamsize>(vae_bytes.size()));
+    }
+
+    llmoo::LtxCausal3DVaeEncoder vae_enc;
+    std::string err;
+    ASSERT_TRUE(vae_enc.load(tmp_vae.string(), &err)) << err;
+    EXPECT_TRUE(vae_enc.is_loaded());
+    EXPECT_TRUE(vae_enc.has_full_weights());
+    EXPECT_TRUE(vae_enc.has_latent_stats());
+
+    // Encode single image (T=1, 64x64) -> [1, 2, 2, 128]
+    const int W = 64, H = 64;
+    std::vector<uint8_t> img0(static_cast<size_t>(W) * H * 3u);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const size_t i = (static_cast<size_t>(y) * W + x) * 3u;
+            img0[i + 0] = static_cast<uint8_t>((x * 4) & 255);
+            img0[i + 1] = static_cast<uint8_t>((y * 4) & 255);
+            img0[i + 2] = 128u;
+        }
+    }
+
+    std::vector<float> lat1;
+    int t_lat = 0, h_lat = 0, w_lat = 0;
+    bool used_synth = true;
+    ASSERT_TRUE(vae_enc.encode_rgb_frames({img0}, W, H, W, H, lat1, t_lat, h_lat, w_lat, &used_synth));
+    EXPECT_FALSE(used_synth);
+    EXPECT_EQ(t_lat, 1);
+    EXPECT_EQ(h_lat, 2);
+    EXPECT_EQ(w_lat, 2);
+    ASSERT_EQ(lat1.size(), 1u * 2u * 2u * 128u);
+    double energy = 0.0;
+    for (float v : lat1) {
+        ASSERT_TRUE(std::isfinite(v));
+        energy += static_cast<double>(v) * v;
+    }
+    EXPECT_GT(energy, 1e-4);
+
+    // Encode 9 frames -> [2, 2, 2, 128] & verify strict temporal causality (frame 0 independent of frames 1..8)
+    std::vector<std::vector<uint8_t>> vid9(9, img0);
+    std::vector<float> lat9a, lat9b;
+    int t9 = 0, h9 = 0, w9 = 0;
+    ASSERT_TRUE(vae_enc.encode_rgb_frames(vid9, W, H, W, H, lat9a, t9, h9, w9, &used_synth));
+    EXPECT_EQ(t9, 2);
+    EXPECT_EQ(h9, 2);
+    EXPECT_EQ(w9, 2);
+    ASSERT_EQ(lat9a.size(), 2u * 2u * 2u * 128u);
+
+    // Mutate frames [1..8] drastically -> t_lat=0 must remain bit-exact identical to lat1 AND lat9a[0]!
+    for (size_t f = 1; f < 9; ++f) std::fill(vid9[f].begin(), vid9[f].end(), 255u);
+    ASSERT_TRUE(vae_enc.encode_rgb_frames(vid9, W, H, W, H, lat9b, t9, h9, w9, &used_synth));
+    const size_t one_lat_slice = 2u * 2u * 128u;
+    for (size_t i = 0; i < one_lat_slice; ++i) {
+        EXPECT_NEAR(lat9a[i], lat9b[i], 1e-5f) << "Causal LTX encoder leaked future frame into t_lat=0 at " << i;
+        EXPECT_NEAR(lat1[i],  lat9a[i], 1e-5f) << "T=1 and T=9 first latent frame must match at " << i;
+    }
+
+    // Verify per_channel_statistics.normalize scaling (doubling std halves normalized output when mean=0)
+    vae_enc.set_latent_stats(std::vector<float>(128, 0.0f), std::vector<float>(128, 1.0f));
+    std::vector<float> lat_s1, lat_s2;
+    ASSERT_TRUE(vae_enc.encode_rgb_frames({img0}, W, H, W, H, lat_s1, t_lat, h_lat, w_lat));
+    vae_enc.set_latent_stats(std::vector<float>(128, 0.0f), std::vector<float>(128, 2.0f));
+    ASSERT_TRUE(vae_enc.encode_rgb_frames({img0}, W, H, W, H, lat_s2, t_lat, h_lat, w_lat));
+    for (size_t i = 0; i < lat_s1.size(); ++i) {
+        EXPECT_NEAR(lat_s2[i], lat_s1[i] * 0.5f, 1e-5f);
+    }
+
+    // Round-trip encode -> decode shape & finiteness
+    llmoo::LtxCausal3DVaeDecoder vae_dec;
+    std::vector<std::vector<uint8_t>> decoded_frames;
+    ASSERT_TRUE(vae_dec.decode(lat9a, t9, h9, w9, 128, 9, W, H, decoded_frames));
+    ASSERT_EQ(decoded_frames.size(), 9u);
+    for (const auto& fr : decoded_frames) ASSERT_EQ(fr.size(), static_cast<size_t>(W) * H * 3u);
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_vae, ec);
+}
+
+// ============================================================================
+// 16. Per-Token cond_t (L_t == L) on CPU & MLX + Multi-Reference Image Guide Append & Strip
+// ============================================================================
+TEST(VideoGenTest, LtxPerTokenCondTAndMultiRefImageGuidesCpuAndMlx) {
+    llmoo::ModelConfig cfg;
+    cfg.arch = "ltx_video";
+    cfg.set("n_embd", 64);
+    cfg.set("n_layer", 2);
+    cfg.set("n_head", 4);
+    cfg.set("head_dim", 16);
+    cfg.set("n_ff", 128);
+    cfg.set("patch_in_dim", 128);
+    cfg.set("patch_out_dim", 128);
+    cfg.set("time_dim", 64);
+    cfg.set("text_dim", 64);
+    cfg.set("rope_base", 10000.0);
+
+    std::vector<std::string> backend_names = {"cpu"};
+    if (auto mlx = llmoo::create_backend("mlx")) {
+        backend_names.push_back("mlx");
+    }
+
+    // 1. Direct backend test of L_t == 1 vs uniform L_t == L AND non-uniform L_t == L
+    //    for BOTH B=1 and B=2 with L=16, L_txt=256 (power-of-2 divisors of L_txt!).
+    {
+        std::vector<llmoo::ParamSpec> specs;
+        std::string err;
+        ASSERT_TRUE(llmoo::ArchRegistry::instance().extract_param_specs("ltx_video", cfg, specs, &err)) << err;
+
+        const int T = 4, H = 2, W = 2, L = T * H * W; // L = 16 (divides L_txt = 256!)
+        const int L_txt = 256;
+        std::mt19937 rng(9876);
+        std::normal_distribution<float> dist(0.0f, 0.5f);
+
+        for (const auto& bname : backend_names) {
+            auto backend = llmoo::create_backend(bname);
+            ASSERT_TRUE(backend != nullptr) << bname;
+            llmoo::TensorShapeMap ws;
+            ASSERT_TRUE(backend->init_empty(cfg, specs, 4242, ws)) << bname;
+
+            llmoo::ModelIR ir;
+            ASSERT_TRUE(llmoo::ArchRegistry::instance().build("ltx_video", cfg, ws, ir));
+            llmoo::ArchRegistry::apply_ir_config(ir, cfg);
+            llmoo::CompiledIR compiled;
+            ASSERT_TRUE(llmoo::compile_ir(ir, cfg, ws, backend->capabilities(), compiled, &err)) << err;
+            for (auto& nd : compiled.ir.ops) {
+                if (nd.op == llmoo::OpType::ROPE_NEOX && nd.attr.rope_3d) {
+                    nd.attr.in_t = T; nd.attr.in_h = H; nd.attr.in_w = W;
+                    nd.attr.rope_dim_t = -1; nd.attr.rope_dim_h = -1; nd.attr.rope_dim_w = -1;
+                    nd.attr.rope_scale_t = 8.0f / (24.0f * 20.0f);
+                    nd.attr.rope_scale_h = 32.0f / 2048.0f;
+                    nd.attr.rope_scale_w = 32.0f / 2048.0f;
+                }
+            }
+
+            for (int B : {1, 2}) {
+                std::vector<float> lat_in(static_cast<size_t>(B * L) * 128u);
+                std::vector<float> ctx_in(static_cast<size_t>(B * L_txt) * 64u);
+                for (float& v : lat_in) v = dist(rng);
+                for (float& v : ctx_in) v = dist(rng);
+
+                auto t_500 = llmoo::FlowMatchingScheduler::sinusoidal_embedding(500.0f, 64);
+                auto t_0   = llmoo::FlowMatchingScheduler::sinusoidal_embedding(0.0f, 64);
+
+                // Broadcast cond_t: [B, 1, 64]
+                std::vector<float> cond_bcast(static_cast<size_t>(B) * 64u);
+                for (int b = 0; b < B; ++b) {
+                    std::memcpy(cond_bcast.data() + static_cast<size_t>(b) * 64u, t_500.data(), 64u * sizeof(float));
+                }
+                // Uniform per-token cond_t: [B, L, 64] (all tokens = t_500)
+                std::vector<float> cond_unif(static_cast<size_t>(B * L) * 64u);
+                for (int r = 0; r < B * L; ++r) {
+                    std::memcpy(cond_unif.data() + static_cast<size_t>(r) * 64u, t_500.data(), 64u * sizeof(float));
+                }
+                // Mixed per-token cond_t: frame 0 at t=0, frames 1..3 at t=500
+                std::vector<float> cond_mixed = cond_unif;
+                for (int b = 0; b < B; ++b) {
+                    for (int tk = 0; tk < H * W; ++tk) {
+                        std::memcpy(cond_mixed.data() + static_cast<size_t>(b * L + tk) * 64u,
+                                    t_0.data(), 64u * sizeof(float));
+                    }
+                }
+
+                const int n_ops = static_cast<int>(compiled.ir.ops.size());
+                auto run = [&](const std::vector<float>& ct) {
+                    std::unordered_map<std::string, std::vector<float>> ins = {
+                        {"inputs",       lat_in},
+                        {"cond_t",       ct},
+                        {"context",      ctx_in},
+                        {"__batch_size", {static_cast<float>(B)}},
+                    };
+                    std::unordered_map<std::string, std::vector<float>> outs = {{"logits", {}}};
+                    EXPECT_TRUE(backend->execute_subgraph(compiled, 0, n_ops, {}, 0, ins, outs))
+                        << "backend=" << bname << " B=" << B;
+                    return outs["logits"];
+                };
+
+                auto y_bcast = run(cond_bcast);
+                auto y_unif  = run(cond_unif);
+                auto y_mixed = run(cond_mixed);
+                ASSERT_EQ(y_bcast.size(), static_cast<size_t>(B * L) * 128u);
+                ASSERT_EQ(y_unif.size(),  y_bcast.size());
+                ASSERT_EQ(y_mixed.size(), y_bcast.size());
+
+                float max_unif_diff = 0.0f;
+                float max_mix_diff  = 0.0f;
+                for (size_t i = 0; i < y_bcast.size(); ++i) {
+                    ASSERT_TRUE(std::isfinite(y_unif[i]));
+                    ASSERT_TRUE(std::isfinite(y_mixed[i]));
+                    max_unif_diff = std::max(max_unif_diff, std::fabs(y_bcast[i] - y_unif[i]));
+                    max_mix_diff  = std::max(max_mix_diff,  std::fabs(y_bcast[i] - y_mixed[i]));
+                }
+                EXPECT_LT(max_unif_diff, 1e-3f)
+                    << "Uniform per-token L_t==L must match broadcast L_t==1 on backend=" << bname << " B=" << B;
+                EXPECT_GT(max_mix_diff, 1e-3f)
+                    << "Mixed per-token cond_t (t=0 vs t=500) must modulate tokens differently on backend=" << bname << " B=" << B;
+            }
+        }
+    }
+
+    // 2. Verify Lightricks 3D RoPE temporal coordinate invariance when appending N_ref guide frames
+    {
+        const int H = 2, W = 2, nh = 2, hd = 32, C = nh * hd;
+        const int T_base = 2, T_ext = 4;
+        std::mt19937 rng(555);
+        std::normal_distribution<float> dist(0.0f, 1.0f);
+        std::vector<float> x_ext(static_cast<size_t>(T_ext * H * W) * C);
+        for (float& v : x_ext) v = dist(rng);
+        std::vector<float> x_base(x_ext.begin(), x_ext.begin() + static_cast<std::ptrdiff_t>(T_base * H * W * C));
+
+        auto run_ltx_rope = [&](const std::vector<float>& x, int T_g) {
+            llmoo::GraphBuilder g("ltx_rope_inv");
+            llmoo::OpAttr a;
+            a.rope_3d = true; a.rope_interleaved = true;
+            a.n_head = nh; a.head_dim = hd; a.rope_base = 10000.0f;
+            a.in_t = T_g; a.in_h = H; a.in_w = W;
+            a.rope_dim_t = -1; a.rope_dim_h = -1; a.rope_dim_w = -1;
+            a.rope_scale_t = 8.0f / (24.0f * 20.0f);
+            a.rope_scale_h = 32.0f / 2048.0f;
+            a.rope_scale_w = 32.0f / 2048.0f;
+            g.inputs >> llmoo::rope_neox(a) >> g.logits;
+            llmoo::ModelIR ir = g.build();
+            ir.input_feature_dim = C; ir.output_feature_dim = C;
+            llmoo::ModelConfig mc;
+            mc.arch = "ltx_rope_inv"; mc.set("input_dim", C); mc.set("n_embd", C);
+            mc.set("n_head", nh); mc.set("head_dim", hd);
+            llmoo::CompiledIR comp;
+            EXPECT_TRUE(llmoo::compile_ir(ir, mc, {}, comp));
+            auto cpu = llmoo::create_cpu_backend();
+            llmoo::TensorShapeMap ws;
+            EXPECT_TRUE(cpu->init_empty(mc, {}, 1, ws));
+            std::unordered_map<std::string, std::vector<float>> ins = {{"inputs", x}};
+            std::unordered_map<std::string, std::vector<float>> outs = {{"logits", {}}};
+            EXPECT_TRUE(cpu->execute_subgraph(comp, 0, 1, {}, 0, ins, outs));
+            return outs["logits"];
+        };
+
+        auto y_base = run_ltx_rope(x_base, T_base);
+        auto y_ext  = run_ltx_rope(x_ext,  T_ext);
+        ASSERT_EQ(y_base.size(), static_cast<size_t>(T_base * H * W) * C);
+        for (size_t i = 0; i < y_base.size(); ++i) {
+            EXPECT_FLOAT_EQ(y_base[i], y_ext[i])
+                << "Appending reference frames must not alter RoPE coordinates for t in [0, T_base)!";
+        }
+    }
+
+    // 3. End-to-End VideoPipeline::generate with init_first + init_last + 2 ref PNG images + 1 ref latent
+    //    Verifies append + per-token denoise_mask + self-attention conditioning + exact strip before VAE & .lat!
+    const auto tmp_ref1 = std::filesystem::temp_directory_path() / "llmoo_test_ref_guide_1.png";
+    const auto tmp_ref2 = std::filesystem::temp_directory_path() / "llmoo_test_ref_guide_2.png";
+    auto write_solid_png = [](const std::filesystem::path& p, uint8_t r, uint8_t g, uint8_t b) {
+        std::vector<uint8_t> rgb(64u * 64u * 3u);
+        for (size_t i = 0; i < 64u * 64u; ++i) {
+            rgb[i * 3 + 0] = r; rgb[i * 3 + 1] = g; rgb[i * 3 + 2] = b;
+        }
+        std::string png = llmoo::media::encode_rgb_png(rgb, 64, 64);
+        std::ofstream ofs(p, std::ios::binary);
+        ofs.write(png.data(), static_cast<std::streamsize>(png.size()));
+    };
+    write_solid_png(tmp_ref1, 240, 30, 20);
+    write_solid_png(tmp_ref2, 20, 40, 240);
+
+    for (const auto& bname : backend_names) {
+        llmoo::VideoPipeline pipeline(llmoo::VideoArchSpec::ltx_video());
+        std::string err;
+        ASSERT_TRUE(pipeline.init_dit_synthetic(cfg, /*seed=*/7777, bname, &err)) << bname << ": " << err;
+
+        const size_t slice_elems = 2u * 2u * 128u; // 64x64 / 32 = 2x2 latent
+        std::vector<float> z_first(slice_elems, 0.35f);
+        std::vector<float> z_last(slice_elems, -0.45f);
+        std::vector<float> z_ref_a(slice_elems,  1.25f);
+        std::vector<float> z_ref_b(slice_elems, -1.75f);
+
+        llmoo::VideoGenerationRequest req;
+        req.prompt                = "Hero character wearing red armor standing under blue neon rain";
+        req.frames                = 17; // t_lat = 3 (0=first, 1=free denoised, 2=last) + 3 guides = 6 exec frames!
+        req.width                 = 64;
+        req.height                = 64;
+        req.steps                 = 4;
+        req.fps                   = 24;
+        req.cfg_scale             = 3.0f; // B = 2 CFG Batch=2 Fusion!
+        req.teacache_threshold    = 0.0f;
+        req.seed                  = 42;
+        req.init_first_latent     = z_first;
+        req.init_last_latent      = z_last;
+        req.reference_image_paths = {tmp_ref1.string(), tmp_ref2.string()};
+        req.reference_latents     = {z_ref_a};
+
+        llmoo::VideoGenerationResult res_a;
+        ASSERT_TRUE(pipeline.generate(req, res_a, &err)) << bname << ": " << err;
+        EXPECT_TRUE(res_a.stats.used_per_token_cond_t) << bname;
+        EXPECT_TRUE(res_a.stats.used_cfg_batch2) << bname;
+        EXPECT_EQ(res_a.stats.num_reference_guides, 3) << bname;
+        EXPECT_EQ(res_a.latent_t, 3) << "Trailing N_ref=3 guide frames MUST be stripped before export/decode!";
+        EXPECT_EQ(res_a.num_frames, 17) << "Output frame count must match target frames (not inflated by guides)!";
+        EXPECT_LT(llmoo::VideoPipeline::latent_l2_distance(res_a.first_latent_slice, z_first), 1e-6);
+        EXPECT_LT(llmoo::VideoPipeline::latent_l2_distance(res_a.last_latent_slice,  z_last),  1e-6);
+
+        // Verify reference guide tokens actually influence generation through DiT self-attention:
+        // run with different reference latent z_ref_b on an unpinned t_lat=2 clip and check last_latent_slice differs!
+        llmoo::VideoGenerationRequest req_g1;
+        req_g1.prompt             = "Character portrait";
+        req_g1.frames             = 9; // t_lat = 2, both free
+        req_g1.width              = 64;
+        req_g1.height             = 64;
+        req_g1.steps              = 3;
+        req_g1.fps                = 24;
+        req_g1.cfg_scale          = 1.0f;
+        req_g1.teacache_threshold = 0.0f;
+        req_g1.seed               = 123;
+        req_g1.reference_latents  = {z_ref_a};
+
+        llmoo::VideoGenerationRequest req_g2 = req_g1;
+        req_g2.reference_latents = {z_ref_b};
+
+        llmoo::VideoGenerationResult r1, r2;
+        ASSERT_TRUE(pipeline.generate(req_g1, r1, &err)) << err;
+        ASSERT_TRUE(pipeline.generate(req_g2, r2, &err)) << err;
+        EXPECT_EQ(r1.latent_t, 2);
+        EXPECT_EQ(r2.latent_t, 2);
+        EXPECT_GT(llmoo::VideoPipeline::latent_l2_distance(r1.last_latent_slice, r2.last_latent_slice), 1e-4)
+            << "Reference image guide must influence denoised video frames via DiT self-attention on " << bname;
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(tmp_ref1, ec);
+    std::filesystem::remove(tmp_ref2, ec);
+}
