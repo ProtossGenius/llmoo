@@ -46,12 +46,15 @@ constexpr const char* kStageZeroTensorName = "__llmoo_stage_zero__";
 constexpr char        kTcpMagic[4]         = {'L', 'M', 'S', '1'};
 
 enum class SlaveRpcOp : uint8_t {
-    Ping           = 1,
-    ResetCaches    = 2,
-    TruncateCaches = 3,
-    RunStage       = 4,
-    GetStats       = 5,
-    Shutdown       = 9,
+    Ping              = 1,
+    ResetCaches       = 2,
+    TruncateCaches    = 3,
+    RunStage          = 4,
+    GetStats          = 5,
+    PushWeightsBegin  = 6,
+    PushWeightsTensor = 7,
+    PushWeightsCommit = 8,
+    Shutdown          = 9,
 };
 
 std::string to_lower_runner(std::string s) {
@@ -1092,6 +1095,9 @@ bool tcp_read_all(int fd, void* data, size_t len) {
     return true;
 }
 
+void put_u8(std::vector<uint8_t>& b, uint8_t v) {
+    b.push_back(v);
+}
 void put_u32(std::vector<uint8_t>& b, uint32_t v) {
     const size_t o = b.size();
     b.resize(o + 4);
@@ -1113,7 +1119,20 @@ void put_str(std::vector<uint8_t>& b, const std::string& s) {
     b.resize(o + s.size());
     if (!s.empty()) std::memcpy(b.data() + o, s.data(), s.size());
 }
+void put_bytes(std::vector<uint8_t>& b, const void* data, size_t nbytes) {
+    put_u64(b, static_cast<uint64_t>(nbytes));
+    if (nbytes > 0) {
+        const size_t o = b.size();
+        b.resize(o + nbytes);
+        std::memcpy(b.data() + o, data, nbytes);
+    }
+}
 
+bool get_u8(const uint8_t* p, size_t sz, size_t& off, uint8_t& out) {
+    if (off + 1 > sz) return false;
+    out = p[off++];
+    return true;
+}
 bool get_u32(const uint8_t* p, size_t sz, size_t& off, uint32_t& out) {
     if (off + 4 > sz) return false;
     std::memcpy(&out, p + off, 4);
@@ -1137,6 +1156,266 @@ bool get_str(const uint8_t* p, size_t sz, size_t& off, std::string& out) {
     if (!get_u32(p, sz, off, len) || off + len > sz) return false;
     out.assign(reinterpret_cast<const char*>(p + off), len);
     off += len;
+    return true;
+}
+bool get_bytes(const uint8_t* p, size_t sz, size_t& off, std::vector<uint8_t>& out) {
+    uint64_t len = 0;
+    if (!get_u64(p, sz, off, len) || len > (sz - off)) return false;
+    out.resize(static_cast<size_t>(len));
+    if (len > 0) {
+        std::memcpy(out.data(), p + off, static_cast<size_t>(len));
+        off += static_cast<size_t>(len);
+    }
+    return true;
+}
+
+void serialize_slave_stats(std::vector<uint8_t>& out, const SlaveRuntimeStats& st) {
+    put_str(out, st.slave_id);
+    put_str(out, st.backend_name);
+    put_u64(out, st.loaded_weight_count);
+    put_u64(out, st.loaded_weight_bytes);
+    put_u64(out, st.allocated_kv_bytes);
+    put_i32(out, st.op_begin);
+    put_i32(out, st.op_end);
+}
+
+bool deserialize_slave_stats(const uint8_t* p, size_t sz, size_t& off, SlaveRuntimeStats& st) {
+    uint64_t wc = 0, wb = 0, kb = 0;
+    if (!get_str(p, sz, off, st.slave_id) ||
+        !get_str(p, sz, off, st.backend_name) ||
+        !get_u64(p, sz, off, wc) ||
+        !get_u64(p, sz, off, wb) ||
+        !get_u64(p, sz, off, kb) ||
+        !get_i32(p, sz, off, st.op_begin) ||
+        !get_i32(p, sz, off, st.op_end)) {
+        return false;
+    }
+    st.loaded_weight_count = static_cast<size_t>(wc);
+    st.loaded_weight_bytes = static_cast<size_t>(wb);
+    st.allocated_kv_bytes  = static_cast<size_t>(kb);
+    return true;
+}
+
+// Serialize PushWeightsBegin: ModelFileFormat + full ModelConfig JSON (ints, floats, strings,
+// int_arrays, float_arrays, bpe_pre) + VocabData + add_stage_zero_tensor flag.
+void serialize_push_weights_begin(io::ModelFileFormat   fmt,
+                                  const ModelConfig&    cfg,
+                                  const VocabData&      vocab,
+                                  bool                  add_stage_zero_tensor,
+                                  std::vector<uint8_t>& out) {
+    out.clear();
+    put_u32(out, static_cast<uint32_t>(fmt));
+    put_str(out, cfg.arch);
+    put_str(out, cfg.to_json());
+
+    put_u32(out, static_cast<uint32_t>(vocab.tokens.size()));
+    for (const auto& tk : vocab.tokens) put_str(out, tk);
+
+    put_u32(out, static_cast<uint32_t>(vocab.merges.size()));
+    for (const auto& mg : vocab.merges) put_str(out, mg);
+
+    put_u32(out, static_cast<uint32_t>(vocab.scores.size()));
+    if (!vocab.scores.empty()) {
+        const size_t o = out.size();
+        const size_t nb = vocab.scores.size() * sizeof(float);
+        out.resize(o + nb);
+        std::memcpy(out.data() + o, vocab.scores.data(), nb);
+    }
+
+    put_u32(out, static_cast<uint32_t>(vocab.token_types.size()));
+    if (!vocab.token_types.empty()) {
+        const size_t o = out.size();
+        const size_t nb = vocab.token_types.size() * sizeof(int32_t);
+        out.resize(o + nb);
+        std::memcpy(out.data() + o, vocab.token_types.data(), nb);
+    }
+
+    put_i32(out, vocab.bos_id);
+    put_i32(out, vocab.eos_id);
+    const uint8_t vflags = static_cast<uint8_t>(
+        (vocab.add_bos              ? 1u : 0u) |
+        (vocab.has_add_bos          ? 2u : 0u) |
+        (vocab.add_space_prefix     ? 4u : 0u) |
+        (vocab.has_add_space_prefix ? 8u : 0u));
+    put_u8(out, vflags);
+    put_u8(out, add_stage_zero_tensor ? 1u : 0u);
+}
+
+bool deserialize_push_weights_begin(const uint8_t*       p,
+                                    size_t               sz,
+                                    io::ModelFileFormat& out_fmt,
+                                    ModelConfig&         out_cfg,
+                                    VocabData&           out_vocab,
+                                    bool&                out_add_stage_zero) {
+    size_t off = 0;
+    uint32_t fmt_raw = 0;
+    std::string arch_str;
+    std::string cfg_json;
+    if (!get_u32(p, sz, off, fmt_raw) ||
+        !get_str(p, sz, off, arch_str) ||
+        !get_str(p, sz, off, cfg_json)) {
+        return false;
+    }
+    out_fmt = static_cast<io::ModelFileFormat>(fmt_raw);
+    try {
+        out_cfg = cfg_json.empty() ? ModelConfig{} : ModelConfig::parse_json(cfg_json);
+    } catch (...) {
+        return false;
+    }
+    if (!arch_str.empty() && out_cfg.arch.empty()) {
+        out_cfg.arch = arch_str;
+    }
+
+    out_vocab = VocabData{};
+    uint32_t n_tokens = 0, n_merges = 0, n_scores = 0, n_types = 0;
+    if (!get_u32(p, sz, off, n_tokens)) return false;
+    out_vocab.tokens.resize(n_tokens);
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        if (!get_str(p, sz, off, out_vocab.tokens[i])) return false;
+    }
+
+    if (!get_u32(p, sz, off, n_merges)) return false;
+    out_vocab.merges.resize(n_merges);
+    for (uint32_t i = 0; i < n_merges; ++i) {
+        if (!get_str(p, sz, off, out_vocab.merges[i])) return false;
+    }
+
+    if (!get_u32(p, sz, off, n_scores)) return false;
+    if (static_cast<size_t>(n_scores) > (sz - off) / sizeof(float)) return false;
+    out_vocab.scores.resize(n_scores);
+    if (n_scores > 0) {
+        const size_t nb = static_cast<size_t>(n_scores) * sizeof(float);
+        std::memcpy(out_vocab.scores.data(), p + off, nb);
+        off += nb;
+    }
+
+    if (!get_u32(p, sz, off, n_types)) return false;
+    if (static_cast<size_t>(n_types) > (sz - off) / sizeof(int32_t)) return false;
+    out_vocab.token_types.resize(n_types);
+    if (n_types > 0) {
+        const size_t nb = static_cast<size_t>(n_types) * sizeof(int32_t);
+        std::memcpy(out_vocab.token_types.data(), p + off, nb);
+        off += nb;
+    }
+
+    int32_t bos = 0, eos = 0;
+    uint8_t vflags = 0, add_z = 0;
+    if (!get_i32(p, sz, off, bos) ||
+        !get_i32(p, sz, off, eos) ||
+        !get_u8(p, sz, off, vflags) ||
+        !get_u8(p, sz, off, add_z)) {
+        return false;
+    }
+    out_vocab.bos_id               = bos;
+    out_vocab.eos_id               = eos;
+    out_vocab.add_bos              = (vflags & 1u) != 0u;
+    out_vocab.has_add_bos          = (vflags & 2u) != 0u;
+    out_vocab.add_space_prefix     = (vflags & 4u) != 0u;
+    out_vocab.has_add_space_prefix = (vflags & 8u) != 0u;
+    out_add_stage_zero             = (add_z != 0u);
+    return true;
+}
+
+// Serialize PushWeightsTensor: single io::RawTensorData (name, dims, dtype, bytes, mlx_affine, fp8_quant)
+void serialize_push_weights_tensor(const io::RawTensorData& rt, std::vector<uint8_t>& out) {
+    const size_t est = 64 + rt.name.size() + rt.dims.size() * 8u + rt.bytes.size() +
+                       rt.mlx_affine.scales.size() + rt.mlx_affine.biases.size() +
+                       rt.fp8_quant.scale_f16.size() * sizeof(uint16_t);
+    out.clear();
+    out.reserve(est);
+    put_str(out, rt.name);
+    put_u32(out, static_cast<uint32_t>(rt.dims.size()));
+    for (int64_t d : rt.dims) put_u64(out, static_cast<uint64_t>(d));
+    put_u8(out, static_cast<uint8_t>(rt.dtype));
+    put_bytes(out, rt.bytes.data(), rt.bytes.size());
+
+    put_u8(out, rt.mlx_affine.enabled ? 1u : 0u);
+    if (rt.mlx_affine.enabled) {
+        put_i32(out, rt.mlx_affine.bits);
+        put_i32(out, rt.mlx_affine.group_size);
+        put_u8(out, static_cast<uint8_t>(rt.mlx_affine.scale_dtype));
+        put_bytes(out, rt.mlx_affine.scales.data(), rt.mlx_affine.scales.size());
+        put_bytes(out, rt.mlx_affine.biases.data(), rt.mlx_affine.biases.size());
+    }
+
+    put_u8(out, rt.fp8_quant.enabled ? 1u : 0u);
+    if (rt.fp8_quant.enabled) {
+        put_u8(out, rt.fp8_quant.is_e5m2 ? 1u : 0u);
+        put_i32(out, rt.fp8_quant.scale_rows);
+        put_i32(out, rt.fp8_quant.scale_cols);
+        put_i32(out, rt.fp8_quant.blk_r);
+        put_i32(out, rt.fp8_quant.blk_c);
+        put_u64(out, static_cast<uint64_t>(rt.fp8_quant.scale_f16.size()));
+        if (!rt.fp8_quant.scale_f16.empty()) {
+            const size_t o = out.size();
+            const size_t nb = rt.fp8_quant.scale_f16.size() * sizeof(uint16_t);
+            out.resize(o + nb);
+            std::memcpy(out.data() + o, rt.fp8_quant.scale_f16.data(), nb);
+        }
+    }
+}
+
+bool deserialize_push_weights_tensor(const uint8_t* p, size_t sz, io::RawTensorData& out_rt) {
+    out_rt = io::RawTensorData{};
+    size_t off = 0;
+    uint32_t ndims = 0;
+    uint8_t dtype_raw = 0;
+    if (!get_str(p, sz, off, out_rt.name) || !get_u32(p, sz, off, ndims) || ndims > 16u) return false;
+    out_rt.dims.resize(ndims);
+    for (uint32_t i = 0; i < ndims; ++i) {
+        uint64_t dv = 0;
+        if (!get_u64(p, sz, off, dv)) return false;
+        out_rt.dims[i] = static_cast<int64_t>(dv);
+    }
+    if (!get_u8(p, sz, off, dtype_raw) || !get_bytes(p, sz, off, out_rt.bytes)) return false;
+    out_rt.dtype = static_cast<DType>(dtype_raw);
+
+    uint8_t mlx_en = 0;
+    if (!get_u8(p, sz, off, mlx_en)) return false;
+    out_rt.mlx_affine.enabled = (mlx_en != 0u);
+    if (out_rt.mlx_affine.enabled) {
+        int32_t bits = 8, gs = 64;
+        uint8_t sdt = 0;
+        if (!get_i32(p, sz, off, bits) ||
+            !get_i32(p, sz, off, gs) ||
+            !get_u8(p, sz, off, sdt) ||
+            !get_bytes(p, sz, off, out_rt.mlx_affine.scales) ||
+            !get_bytes(p, sz, off, out_rt.mlx_affine.biases)) {
+            return false;
+        }
+        out_rt.mlx_affine.bits        = bits;
+        out_rt.mlx_affine.group_size  = gs;
+        out_rt.mlx_affine.scale_dtype = static_cast<DType>(sdt);
+    }
+
+    uint8_t fp8_en = 0;
+    if (!get_u8(p, sz, off, fp8_en)) return false;
+    out_rt.fp8_quant.enabled = (fp8_en != 0u);
+    if (out_rt.fp8_quant.enabled) {
+        uint8_t is_e5m2 = 0;
+        int32_t sr = 1, sc = 1, br = 1, bc = 1;
+        uint64_t nscales = 0;
+        if (!get_u8(p, sz, off, is_e5m2) ||
+            !get_i32(p, sz, off, sr) ||
+            !get_i32(p, sz, off, sc) ||
+            !get_i32(p, sz, off, br) ||
+            !get_i32(p, sz, off, bc) ||
+            !get_u64(p, sz, off, nscales) ||
+            nscales > (sz - off) / sizeof(uint16_t)) {
+            return false;
+        }
+        out_rt.fp8_quant.is_e5m2    = (is_e5m2 != 0u);
+        out_rt.fp8_quant.scale_rows = sr;
+        out_rt.fp8_quant.scale_cols = sc;
+        out_rt.fp8_quant.blk_r      = br;
+        out_rt.fp8_quant.blk_c      = bc;
+        out_rt.fp8_quant.scale_f16.resize(static_cast<size_t>(nscales));
+        if (nscales > 0) {
+            const size_t nb = static_cast<size_t>(nscales) * sizeof(uint16_t);
+            std::memcpy(out_rt.fp8_quant.scale_f16.data(), p + off, nb);
+            off += nb;
+        }
+    }
     return true;
 }
 
@@ -1471,7 +1750,10 @@ bool recv_rpc_frame(int fd, SlaveRpcOp& out_op, uint8_t& out_flags, std::vector<
     out_flags = hdr[5];
     uint64_t plen = 0;
     std::memcpy(&plen, hdr + 8, 8);
-    if (plen > (512ULL * 1024ULL * 1024ULL)) return false;
+    const uint64_t max_plen = (out_op == SlaveRpcOp::PushWeightsTensor)
+                                  ? (8ULL * 1024ULL * 1024ULL * 1024ULL)
+                                  : (512ULL * 1024ULL * 1024ULL);
+    if (plen > max_plen) return false;
     out_payload.resize(static_cast<size_t>(plen));
     if (plen > 0 && !tcp_read_all(fd, out_payload.data(), static_cast<size_t>(plen))) return false;
 #ifdef TCP_QUICKACK
@@ -1625,13 +1907,21 @@ bool parse_host_port(const std::string& host_port, std::string& out_host, int& o
 }
 
 struct BackgroundSlaveServer::Impl {
-    SlaveWorkerEngine     engine;
-    SlaveRuntimeStats     stats;
-    std::atomic<bool>     running{false};
-    std::atomic<int>      listen_fd{-1};
-    std::atomic<int>      active_conn_fd{-1};
-    int                   port = 0;
-    std::thread           server_thread;
+    SlaveWorkerEngine      engine;
+    AotArtifact            slave_artifact;
+    std::vector<SlaveSpec> my_stages;
+    std::string            preferred_backend;
+    mutable std::mutex     stats_mu;
+    SlaveRuntimeStats      stats;
+    std::atomic<bool>      awaiting_weights{false};
+    io::ParsedModel        staged_model;
+    bool                   staged_add_zero = false;
+    bool                   staging_active  = false;
+    std::atomic<bool>      running{false};
+    std::atomic<int>       listen_fd{-1};
+    std::atomic<int>       active_conn_fd{-1};
+    int                    port = 0;
+    std::thread            server_thread;
 
     ~Impl() { stop(); }
 
@@ -1652,6 +1942,18 @@ struct BackgroundSlaveServer::Impl {
         if (server_thread.joinable()) {
             server_thread.join();
         }
+    }
+
+    static std::vector<SlaveSpec> collect_my_stages(const AotArtifact& art) {
+        std::vector<SlaveSpec> stages;
+        const std::string& sid = art.self_slave.slave_id;
+        for (const auto& s : art.topology.slaves) {
+            if (s.slave_id == sid && s.op_begin < s.op_end) stages.push_back(s);
+        }
+        if (stages.empty() && art.self_slave.op_begin < art.self_slave.op_end) {
+            stages.push_back(art.self_slave);
+        }
+        return stages;
     }
 
     void serve_loop() {
@@ -1678,25 +1980,128 @@ struct BackgroundSlaveServer::Impl {
                 if (op == SlaveRpcOp::Ping) {
                     (void)send_rpc_frame(conn_fd, SlaveRpcOp::Ping, 1, {});
                 } else if (op == SlaveRpcOp::ResetCaches) {
-                    engine.reset_caches();
+                    if (!awaiting_weights.load(std::memory_order_acquire)) {
+                        engine.reset_caches();
+                    }
                     (void)send_rpc_frame(conn_fd, SlaveRpcOp::ResetCaches, 1, {});
                 } else if (op == SlaveRpcOp::TruncateCaches) {
                     size_t off = 0;
                     int32_t np = 0;
                     (void)get_i32(req.data(), req.size(), off, np);
-                    engine.truncate_caches(np);
+                    if (!awaiting_weights.load(std::memory_order_acquire)) {
+                        engine.truncate_caches(np);
+                    }
                     (void)send_rpc_frame(conn_fd, SlaveRpcOp::TruncateCaches, 1, {});
                 } else if (op == SlaveRpcOp::GetStats) {
+                    SlaveRuntimeStats st_copy;
+                    {
+                        std::lock_guard<std::mutex> lk(stats_mu);
+                        st_copy = stats;
+                    }
                     std::vector<uint8_t> resp;
-                    put_str(resp, stats.slave_id);
-                    put_str(resp, stats.backend_name);
-                    put_u64(resp, stats.loaded_weight_count);
-                    put_u64(resp, stats.loaded_weight_bytes);
-                    put_u64(resp, stats.allocated_kv_bytes);
-                    put_i32(resp, stats.op_begin);
-                    put_i32(resp, stats.op_end);
+                    serialize_slave_stats(resp, st_copy);
                     (void)send_rpc_frame(conn_fd, SlaveRpcOp::GetStats, 1, resp);
+                } else if (op == SlaveRpcOp::PushWeightsBegin) {
+                    staged_model    = io::ParsedModel{};
+                    staged_add_zero = false;
+                    staging_active  = false;
+                    std::vector<uint8_t> resp;
+                    if (!deserialize_push_weights_begin(req.data(), req.size(),
+                                                        staged_model.format,
+                                                        staged_model.cfg,
+                                                        staged_model.vocab,
+                                                        staged_add_zero)) {
+                        resp.push_back(0u);
+                        put_str(resp, "Malformed PushWeightsBegin payload");
+                        (void)send_rpc_frame(conn_fd, SlaveRpcOp::PushWeightsBegin, 0, resp);
+                    } else {
+                        staging_active = true;
+                        resp.push_back(1u);
+                        (void)send_rpc_frame(conn_fd, SlaveRpcOp::PushWeightsBegin, 1, resp);
+                    }
+                } else if (op == SlaveRpcOp::PushWeightsTensor) {
+                    std::vector<uint8_t> resp;
+                    io::RawTensorData rt;
+                    if (!staging_active) {
+                        resp.push_back(0u);
+                        put_str(resp, "PushWeightsTensor received before PushWeightsBegin");
+                        (void)send_rpc_frame(conn_fd, SlaveRpcOp::PushWeightsTensor, 0, resp);
+                    } else if (!deserialize_push_weights_tensor(req.data(), req.size(), rt)) {
+                        resp.push_back(0u);
+                        put_str(resp, "Malformed PushWeightsTensor payload");
+                        (void)send_rpc_frame(conn_fd, SlaveRpcOp::PushWeightsTensor, 0, resp);
+                    } else {
+                        const size_t sb = rt.bytes.size() + rt.mlx_affine.scales.size() + rt.mlx_affine.biases.size() +
+                                          (rt.fp8_quant.enabled ? (rt.fp8_quant.scale_f16.size() * sizeof(uint16_t)) : 0u);
+                        staged_model.weight_shapes[rt.name] = TensorShape{rt.dims, rt.dtype, sb};
+                        staged_model.tensors.push_back(std::move(rt));
+                        if (req.capacity() > (16ULL * 1024ULL * 1024ULL)) {
+                            std::vector<uint8_t>().swap(req);
+                        }
+                        resp.push_back(1u);
+                        (void)send_rpc_frame(conn_fd, SlaveRpcOp::PushWeightsTensor, 1, resp);
+                    }
+                } else if (op == SlaveRpcOp::PushWeightsCommit) {
+                    std::vector<uint8_t> resp;
+                    if (!staging_active) {
+                        resp.push_back(0u);
+                        put_str(resp, "PushWeightsCommit received before PushWeightsBegin");
+                        (void)send_rpc_frame(conn_fd, SlaveRpcOp::PushWeightsCommit, 0, resp);
+                    } else {
+                        const bool needs_zero = staged_add_zero ||
+                                                std::any_of(my_stages.begin(), my_stages.end(),
+                                                            [](const SlaveSpec& s) { return s.op_begin > 0; });
+                        if (needs_zero && !staged_model.weight_shapes.count(kStageZeroTensorName)) {
+                            io::RawTensorData zt;
+                            zt.name  = kStageZeroTensorName;
+                            zt.dims  = {1, 1};
+                            zt.dtype = DType::F32;
+                            zt.bytes.assign(4, 0u);
+                            staged_model.weight_shapes[kStageZeroTensorName] = TensorShape{{1, 1}, DType::F32, 4u};
+                            staged_model.tensors.push_back(std::move(zt));
+                        }
+                        std::unique_ptr<Backend> custom_b;
+                        if (!preferred_backend.empty()) {
+                            custom_b = instantiate_backend_by_id(preferred_backend);
+                        }
+                        std::string init_err;
+                        const bool init_ok = engine.init(slave_artifact, my_stages, staged_model, std::move(custom_b), &init_err);
+                        staged_model   = io::ParsedModel{};
+                        staging_active = false;
+#if defined(__GLIBC__)
+                        ::malloc_trim(0);
+#endif
+                        if (!init_ok) {
+                            resp.push_back(0u);
+                            put_str(resp, init_err.empty() ? "Slave engine init failed on PushWeightsCommit" : init_err);
+                            (void)send_rpc_frame(conn_fd, SlaveRpcOp::PushWeightsCommit, 0, resp);
+                        } else {
+                            SlaveRuntimeStats new_stats = engine.runtime_stats(
+                                slave_artifact.self_slave.op_begin, slave_artifact.self_slave.op_end);
+                            {
+                                std::lock_guard<std::mutex> lk(stats_mu);
+                                stats = new_stats;
+                            }
+                            awaiting_weights.store(false, std::memory_order_release);
+                            std::fprintf(stderr,
+                                         "[llmoo slave] Committed streamed shard weights for '%s' (%zu tensors, %.2f MiB, backend=%s)\n",
+                                         new_stats.slave_id.c_str(),
+                                         new_stats.loaded_weight_count,
+                                         static_cast<double>(new_stats.loaded_weight_bytes) / (1024.0 * 1024.0),
+                                         new_stats.backend_name.c_str());
+                            resp.push_back(1u);
+                            serialize_slave_stats(resp, new_stats);
+                            (void)send_rpc_frame(conn_fd, SlaveRpcOp::PushWeightsCommit, 1, resp);
+                        }
+                    }
                 } else if (op == SlaveRpcOp::RunStage) {
+                    if (awaiting_weights.load(std::memory_order_acquire)) {
+                        std::vector<uint8_t> resp;
+                        resp.push_back(0u);
+                        put_str(resp, "Slave is awaiting weight streaming (PushWeightsBegin/Tensor/Commit required)");
+                        (void)send_rpc_frame(conn_fd, SlaveRpcOp::RunStage, 0, resp);
+                        continue;
+                    }
                     size_t off = 0;
                     const uint8_t* p = req.data();
                     const size_t sz  = req.size();
@@ -1797,38 +2202,8 @@ struct BackgroundSlaveServer::Impl {
         }
 #endif
     }
-    bool start_with_filtered(const AotArtifact&  slave_artifact,
-                             io::ParsedModel&&   filtered_model,
-                             const std::string&  listen_host,
-                             int                 listen_port,
-                             const std::string&  preferred_backend,
-                             std::string*        out_err) {
-        stop();
 
-        std::vector<SlaveSpec> my_stages;
-        const std::string& sid = slave_artifact.self_slave.slave_id;
-        for (const auto& s : slave_artifact.topology.slaves) {
-            if (s.slave_id == sid && s.op_begin < s.op_end) my_stages.push_back(s);
-        }
-        if (my_stages.empty() && slave_artifact.self_slave.op_begin < slave_artifact.self_slave.op_end) {
-            my_stages.push_back(slave_artifact.self_slave);
-        }
-
-        std::unique_ptr<Backend> custom_b;
-        if (!preferred_backend.empty()) {
-            custom_b = instantiate_backend_by_id(preferred_backend);
-        }
-        const bool init_ok = engine.init(slave_artifact, my_stages, filtered_model, std::move(custom_b), out_err);
-        // Release host-side filtered weights immediately after backend upload (prevents host RAM OOM on >24GB models!)
-        filtered_model = io::ParsedModel{};
-#if defined(__GLIBC__)
-        ::malloc_trim(0);
-#endif
-        if (!init_ok) {
-            return false;
-        }
-        stats = engine.runtime_stats(slave_artifact.self_slave.op_begin, slave_artifact.self_slave.op_end);
-
+    bool bind_and_start_socket(const std::string& listen_host, int listen_port, std::string* out_err) {
 #ifndef _WIN32
         const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
         if (lfd < 0) {
@@ -1876,6 +2251,79 @@ struct BackgroundSlaveServer::Impl {
         return false;
 #endif
     }
+
+    bool start_awaiting_weights(const AotArtifact& art,
+                                const std::string& listen_host,
+                                int                listen_port,
+                                const std::string& pref_backend,
+                                std::string*       out_err) {
+        stop();
+        slave_artifact    = art;
+        my_stages         = collect_my_stages(art);
+        preferred_backend = pref_backend;
+        staged_model      = io::ParsedModel{};
+        staged_add_zero   = false;
+        staging_active    = false;
+
+        SlaveRuntimeStats empty_st;
+        empty_st.slave_id            = art.self_slave.slave_id.empty() ? "slave" : art.self_slave.slave_id;
+        empty_st.backend_name        = !pref_backend.empty() ? pref_backend : art.self_slave.backend_id;
+        empty_st.loaded_weight_count = 0;
+        empty_st.loaded_weight_bytes = 0;
+        empty_st.allocated_kv_bytes  = 0;
+        empty_st.op_begin            = art.self_slave.op_begin;
+        empty_st.op_end              = art.self_slave.op_end;
+        {
+            std::lock_guard<std::mutex> lk(stats_mu);
+            stats = empty_st;
+        }
+        awaiting_weights.store(true, std::memory_order_release);
+
+        if (!bind_and_start_socket(listen_host, listen_port, out_err)) {
+            return false;
+        }
+        std::fprintf(stderr,
+                     "[llmoo slave] Zero-download mode: awaiting weight shard from master on %s:%d "
+                     "(slave_id=%s, expected_weights=%zu)\n",
+                     listen_host.c_str(), port, empty_st.slave_id.c_str(),
+                     art.self_slave.assigned_weights.size());
+        return true;
+    }
+
+    bool start_with_filtered(const AotArtifact&  art,
+                             io::ParsedModel&&   filtered_model,
+                             const std::string&  listen_host,
+                             int                 listen_port,
+                             const std::string&  pref_backend,
+                             std::string*        out_err) {
+        stop();
+        slave_artifact    = art;
+        my_stages         = collect_my_stages(art);
+        preferred_backend = pref_backend;
+        staged_model      = io::ParsedModel{};
+        staged_add_zero   = false;
+        staging_active    = false;
+
+        std::unique_ptr<Backend> custom_b;
+        if (!pref_backend.empty()) {
+            custom_b = instantiate_backend_by_id(pref_backend);
+        }
+        const bool init_ok = engine.init(art, my_stages, filtered_model, std::move(custom_b), out_err);
+        // Release host-side filtered weights immediately after backend upload (prevents host RAM OOM on >24GB models!)
+        filtered_model = io::ParsedModel{};
+#if defined(__GLIBC__)
+        ::malloc_trim(0);
+#endif
+        if (!init_ok) {
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(stats_mu);
+            stats = engine.runtime_stats(art.self_slave.op_begin, art.self_slave.op_end);
+        }
+        awaiting_weights.store(false, std::memory_order_release);
+        return bind_and_start_socket(listen_host, listen_port, out_err);
+    }
 };
 
 BackgroundSlaveServer::BackgroundSlaveServer() : impl_(std::make_unique<Impl>()) {}
@@ -1889,15 +2337,7 @@ bool BackgroundSlaveServer::start(const AotArtifact&     slave_artifact,
                                   std::string*           out_err) {
     stop();
 
-    std::vector<SlaveSpec> my_stages;
-    const std::string& sid = slave_artifact.self_slave.slave_id;
-    for (const auto& s : slave_artifact.topology.slaves) {
-        if (s.slave_id == sid && s.op_begin < s.op_end) my_stages.push_back(s);
-    }
-    if (my_stages.empty() && slave_artifact.self_slave.op_begin < slave_artifact.self_slave.op_end) {
-        my_stages.push_back(slave_artifact.self_slave);
-    }
-
+    const auto my_stages = Impl::collect_my_stages(slave_artifact);
     const bool needs_zero = std::any_of(my_stages.begin(), my_stages.end(),
                                         [](const SlaveSpec& s) { return s.op_begin > 0; });
     io::ParsedModel filtered = filter_parsed_model(parsed_model, slave_artifact.self_slave.assigned_weights, needs_zero);
@@ -1913,24 +2353,29 @@ bool BackgroundSlaveServer::start_from_files(const std::string& slave_artifact_p
     AotArtifact art;
     if (!load_aot_artifact(slave_artifact_path, art, out_err)) return false;
 
-    const std::string eff_model = !model_path.empty() ? model_path : art.manifest.model_path_hint;
-    if (eff_model.empty()) {
-        if (out_err) *out_err = "Slave requires model_path or manifest.model_path_hint";
-        return false;
+    std::error_code ec;
+    const bool has_local_model = !model_path.empty() && std::filesystem::exists(model_path, ec);
+    if (!has_local_model) {
+        // Zero-download mode: no local model file required; master streams ONLY this slave's shard over TCP.
+        return impl_->start_awaiting_weights(art, listen_host, listen_port, preferred_backend, out_err);
     }
+
+    const auto my_stages = Impl::collect_my_stages(art);
+    const bool needs_zero = std::any_of(my_stages.begin(), my_stages.end(),
+                                        [](const SlaveSpec& s) { return s.op_begin > 0; });
+
     std::unordered_set<std::string> filter(art.self_slave.assigned_weights.begin(),
                                            art.self_slave.assigned_weights.end());
     // Handle weight-tied models where output.weight is absent and aliases token_embd.weight
     if (filter.count("output.weight") && !filter.count("token_embd.weight")) {
         io::ParsedModel meta;
-        if (io::inspect_model_metadata_file(eff_model, meta, nullptr) &&
+        if (io::inspect_model_metadata_file(model_path, meta, nullptr) &&
             meta.weight_shapes.find("output.weight") == meta.weight_shapes.end()) {
             filter.insert("token_embd.weight");
         }
     }
     io::ParsedModel filtered;
-    if (!stream_filtered_model_file(eff_model, art.options.max_ctx, &filter,
-                                    /*add_stage_zero_tensor=*/art.self_slave.op_begin > 0, filtered, out_err)) {
+    if (!stream_filtered_model_file(model_path, art.options.max_ctx, &filter, needs_zero, filtered, out_err)) {
         return false;
     }
     return impl_->start_with_filtered(art, std::move(filtered), listen_host, listen_port, preferred_backend, out_err);
@@ -1944,8 +2389,18 @@ bool BackgroundSlaveServer::is_running() const noexcept {
     return impl_ && impl_->running.load(std::memory_order_acquire);
 }
 
+bool BackgroundSlaveServer::is_awaiting_weights() const noexcept {
+    return impl_ && impl_->awaiting_weights.load(std::memory_order_acquire);
+}
+
 int BackgroundSlaveServer::bound_port() const noexcept {
     return impl_ ? impl_->port : 0;
+}
+
+SlaveRuntimeStats BackgroundSlaveServer::runtime_stats() const {
+    if (!impl_) return SlaveRuntimeStats{};
+    std::lock_guard<std::mutex> lk(impl_->stats_mu);
+    return impl_->stats;
 }
 
 bool run_slave_server(const std::string& slave_artifact_path,
@@ -2012,6 +2467,7 @@ struct CompiledModelRunner::Impl {
 
     // Mode 3: TCP MultiMachine socket pipeline
     std::vector<std::unique_ptr<TcpWorkerSlot>> tcp_workers;
+    std::string                                 pending_stream_model_path;
 
     ~Impl() { shutdown_workers(); }
 
@@ -2270,6 +2726,9 @@ bool CompiledModelRunner::init_from_artifacts(const AotArtifact&              pr
     impl_->tokenizer.init(impl_->vocab);
     impl_->profiling_enabled = opts.enable_profiling;
 
+    const std::string stream_model_path = std::move(impl_->pending_stream_model_path);
+    impl_->pending_stream_model_path.clear();
+
     // 1. MultiMachine TCP Master Mode
     if (primary_artifact.compile_mode == CompileMode::MultiMachine &&
         primary_artifact.role == ArtifactRole::Master &&
@@ -2318,17 +2777,7 @@ bool CompiledModelRunner::init_from_artifacts(const AotArtifact&              pr
                 if (send_rpc_frame(fd, SlaveRpcOp::GetStats, 0, {}) &&
                     recv_rpc_frame(fd, rop, rf, rbuf)) {
                     size_t off = 0;
-                    uint64_t wc = 0, wb = 0, kb = 0;
-                    (void)get_str(rbuf.data(), rbuf.size(), off, tw->remote_stats.slave_id);
-                    (void)get_str(rbuf.data(), rbuf.size(), off, tw->remote_stats.backend_name);
-                    (void)get_u64(rbuf.data(), rbuf.size(), off, wc);
-                    (void)get_u64(rbuf.data(), rbuf.size(), off, wb);
-                    (void)get_u64(rbuf.data(), rbuf.size(), off, kb);
-                    (void)get_i32(rbuf.data(), rbuf.size(), off, tw->remote_stats.op_begin);
-                    (void)get_i32(rbuf.data(), rbuf.size(), off, tw->remote_stats.op_end);
-                    tw->remote_stats.loaded_weight_count = static_cast<size_t>(wc);
-                    tw->remote_stats.loaded_weight_bytes = static_cast<size_t>(wb);
-                    tw->remote_stats.allocated_kv_bytes  = static_cast<size_t>(kb);
+                    (void)deserialize_slave_stats(rbuf.data(), rbuf.size(), off, tw->remote_stats);
                 }
 
                 const int widx = static_cast<int>(impl_->tcp_workers.size());
@@ -2339,6 +2788,188 @@ bool CompiledModelRunner::init_from_artifacts(const AotArtifact&              pr
                 impl_->stage_to_worker.push_back(it->second);
             }
         }
+
+        // Zero-download weight streaming: if any remote slave reports loaded_weight_count == 0,
+        // stream ONLY that slave's assigned weight shard from Master over TCP in a single bounded-RAM pass!
+        std::vector<size_t> slaves_needing_weights;
+        for (size_t wi = 0; wi < impl_->tcp_workers.size(); ++wi) {
+            if (impl_->tcp_workers[wi]->remote_stats.loaded_weight_count == 0) {
+                slaves_needing_weights.push_back(wi);
+            }
+        }
+
+        if (!slaves_needing_weights.empty()) {
+            const auto t_stream0 = std::chrono::steady_clock::now();
+            std::string eff_stream_path = stream_model_path;
+            if (eff_stream_path.empty() && !primary_artifact.manifest.model_path_hint.empty()) {
+                std::error_code ec;
+                if (std::filesystem::exists(primary_artifact.manifest.model_path_hint, ec)) {
+                    eff_stream_path = primary_artifact.manifest.model_path_hint;
+                }
+            }
+            const bool have_mem_tensors = std::any_of(
+                parsed_model.tensors.begin(), parsed_model.tensors.end(),
+                [](const io::RawTensorData& rt) { return !rt.bytes.empty(); });
+            std::error_code f_ec;
+            const bool have_disk_model = !eff_stream_path.empty() && std::filesystem::exists(eff_stream_path, f_ec);
+            if (!have_mem_tensors && !have_disk_model) {
+                impl_->last_err = "Remote slave '" + impl_->tcp_workers[slaves_needing_weights[0]]->slave_id +
+                                  "' has 0 loaded weights (awaiting_weights), but master has no local model file to stream";
+                impl_->shutdown_workers();
+                return false;
+            }
+
+            const bool output_tied_to_embd = !parsed_model.weight_shapes.empty() &&
+                                             (parsed_model.weight_shapes.find("output.weight") == parsed_model.weight_shapes.end());
+
+            std::vector<std::unordered_set<std::string>> slave_allowed(slaves_needing_weights.size());
+            std::vector<bool>                            slave_needs_zero(slaves_needing_weights.size(), false);
+            std::vector<size_t>                          slave_sent_count(slaves_needing_weights.size(), 0);
+            std::vector<size_t>                          slave_sent_bytes(slaves_needing_weights.size(), 0);
+
+            for (size_t k = 0; k < slaves_needing_weights.size(); ++k) {
+                const auto& tw = impl_->tcp_workers[slaves_needing_weights[k]];
+                auto& allow    = slave_allowed[k];
+                for (const auto& stg : impl_->active_stages) {
+                    if (stg.slave_id == tw->slave_id) {
+                        allow.insert(stg.assigned_weights.begin(), stg.assigned_weights.end());
+                        if (stg.op_begin > 0) slave_needs_zero[k] = true;
+                    }
+                }
+                for (const auto& sa : slave_artifacts) {
+                    if (sa.self_slave.slave_id == tw->slave_id) {
+                        allow.insert(sa.self_slave.assigned_weights.begin(), sa.self_slave.assigned_weights.end());
+                    }
+                }
+                if (output_tied_to_embd && allow.count("output.weight")) {
+                    allow.insert("token_embd.weight");
+                }
+
+                // 1) PushWeightsBegin
+                std::vector<uint8_t> begin_req;
+                serialize_push_weights_begin(parsed_model.format, impl_->cfg, impl_->vocab, slave_needs_zero[k], begin_req);
+                SlaveRpcOp rop{};
+                uint8_t rf = 0;
+                std::vector<uint8_t> rbuf;
+                if (!send_rpc_frame(tw->sock_fd, SlaveRpcOp::PushWeightsBegin, 0, begin_req) ||
+                    !recv_rpc_frame(tw->sock_fd, rop, rf, rbuf) || rbuf.empty() || rbuf[0] != 1u) {
+                    std::string rerr;
+                    if (rbuf.size() > 1) {
+                        size_t o = 1;
+                        (void)get_str(rbuf.data(), rbuf.size(), o, rerr);
+                    }
+                    impl_->last_err = "PushWeightsBegin failed on slave '" + tw->slave_id + "'" +
+                                      (rerr.empty() ? "" : (": " + rerr));
+                    impl_->shutdown_workers();
+                    return false;
+                }
+            }
+
+            // 2) PushWeightsTensor (1 tensor per RPC frame -> strictly bounded host memory!)
+            std::vector<uint8_t> tensor_buf;
+            std::string stream_rpc_err;
+            auto dispatch_tensor = [&](const io::RawTensorData& rt) -> bool {
+                bool any_needed = false;
+                for (size_t k = 0; k < slaves_needing_weights.size(); ++k) {
+                    if (slave_allowed[k].count(rt.name)) {
+                        any_needed = true;
+                        break;
+                    }
+                }
+                if (!any_needed) return true;
+
+                serialize_push_weights_tensor(rt, tensor_buf);
+                const size_t raw_bytes = rt.bytes.size() + rt.mlx_affine.scales.size() + rt.mlx_affine.biases.size() +
+                                         (rt.fp8_quant.enabled ? (rt.fp8_quant.scale_f16.size() * sizeof(uint16_t)) : 0u);
+                for (size_t k = 0; k < slaves_needing_weights.size(); ++k) {
+                    if (!slave_allowed[k].count(rt.name)) continue;
+                    const auto& tw = impl_->tcp_workers[slaves_needing_weights[k]];
+                    SlaveRpcOp rop{};
+                    uint8_t rf = 0;
+                    std::vector<uint8_t> rbuf;
+                    if (!send_rpc_frame(tw->sock_fd, SlaveRpcOp::PushWeightsTensor, 0, tensor_buf) ||
+                        !recv_rpc_frame(tw->sock_fd, rop, rf, rbuf) || rbuf.empty() || rbuf[0] != 1u) {
+                        std::string rerr;
+                        if (rbuf.size() > 1) {
+                            size_t o = 1;
+                            (void)get_str(rbuf.data(), rbuf.size(), o, rerr);
+                        }
+                        stream_rpc_err = "PushWeightsTensor failed for '" + rt.name + "' on slave '" + tw->slave_id + "'" +
+                                         (rerr.empty() ? "" : (": " + rerr));
+                        return false;
+                    }
+                    slave_sent_count[k] += 1;
+                    slave_sent_bytes[k] += raw_bytes;
+                }
+                if (tensor_buf.capacity() > (16ULL * 1024ULL * 1024ULL)) {
+                    std::vector<uint8_t>().swap(tensor_buf);
+                }
+                return true;
+            };
+
+            bool stream_ok = true;
+            if (have_mem_tensors) {
+                for (const auto& rt : parsed_model.tensors) {
+                    if (!dispatch_tensor(rt)) {
+                        stream_ok = false;
+                        break;
+                    }
+                }
+            } else {
+                ModelConfig    s_cfg;
+                VocabData      s_vocab;
+                TensorShapeMap s_shapes;
+                std::string    s_err;
+                stream_ok = io::load_model_file_streaming(
+                    eff_stream_path,
+                    primary_artifact.options.max_ctx,
+                    s_cfg,
+                    s_vocab,
+                    s_shapes,
+                    [&](io::RawTensorData&& rt) -> bool { return dispatch_tensor(rt); },
+                    &s_err);
+                if (!stream_ok && stream_rpc_err.empty()) {
+                    stream_rpc_err = "Failed streaming local weights from '" + eff_stream_path + "': " + s_err;
+                }
+            }
+            if (!stream_ok) {
+                impl_->last_err = stream_rpc_err.empty() ? "Failed streaming shard weights to remote slave" : stream_rpc_err;
+                impl_->shutdown_workers();
+                return false;
+            }
+
+            // 3) PushWeightsCommit
+            for (size_t k = 0; k < slaves_needing_weights.size(); ++k) {
+                auto& tw = impl_->tcp_workers[slaves_needing_weights[k]];
+                SlaveRpcOp rop{};
+                uint8_t rf = 0;
+                std::vector<uint8_t> rbuf;
+                if (!send_rpc_frame(tw->sock_fd, SlaveRpcOp::PushWeightsCommit, 0, {}) ||
+                    !recv_rpc_frame(tw->sock_fd, rop, rf, rbuf) || rbuf.empty() || rbuf[0] != 1u) {
+                    std::string rerr;
+                    if (rbuf.size() > 1) {
+                        size_t o = 1;
+                        (void)get_str(rbuf.data(), rbuf.size(), o, rerr);
+                    }
+                    impl_->last_err = "PushWeightsCommit failed on slave '" + tw->slave_id + "'" +
+                                      (rerr.empty() ? "" : (": " + rerr));
+                    impl_->shutdown_workers();
+                    return false;
+                }
+                size_t off = 1;
+                (void)deserialize_slave_stats(rbuf.data(), rbuf.size(), off, tw->remote_stats);
+                const auto t_now = std::chrono::steady_clock::now();
+                const double elapsed_ms = std::chrono::duration<double, std::milli>(t_now - t_stream0).count();
+                std::fprintf(stderr,
+                             "[Multi-Machine] Streamed %zu shard weights (%.2f MiB) to slave %s:%d in %.1f ms (zero local download)\n",
+                             slave_sent_count[k],
+                             static_cast<double>(slave_sent_bytes[k]) / (1024.0 * 1024.0),
+                             tw->host.c_str(),
+                             tw->port,
+                             elapsed_ms);
+            }
+        }
+
         for (size_t wi = 0; wi < impl_->tcp_workers.size(); ++wi) {
             impl_->start_tcp_worker_thread(wi);
         }
@@ -2712,6 +3343,7 @@ bool CompiledModelRunner::init(const std::string&           artifact_path,
         }
     }
 
+    impl_->pending_stream_model_path = eff_model_path;
     const bool ok = init_from_artifacts(primary, slaves, parsed, opts);
     if (ok && !eff_model_path.empty()) {
         std::error_code ec;

@@ -82,6 +82,8 @@ OPT_ARCH_DIR=""
 OPT_MODELS_DIR=""
 OPT_BACKEND=""
 OPT_SOURCE_DIR=""
+OPT_LOCAL_BUILD=""
+OPT_INSTALL_DIR=""
 OPT_REPO="${DEFAULT_REPO}"
 OPT_VERSION="latest"
 OPT_SHELL_RC=""
@@ -99,6 +101,10 @@ USAGE:
 
 OPTIONS:
   --prefix <dir>                Installation root directory (default: ~/.llmoo)
+  --install-dir <prefix>        Alias for --prefix (default: \$HOME/.local when --local-build is set)
+  --local-build <build_dir>     Install locally built binaries (llmoo, llmoo_server, etc.),
+                                backend plugins (libllmoo_backend_*.so/.dylib), and arch/*.oom
+                                directly from a CMake build directory (zero network downloads)
   --bin-dir <dir>               Executable install directory (default: <prefix>/bin)
   --arch-dir <dir>              Custom .oom architectures directory -> sets LLMOO_ARCH
                                 (default: <prefix>/arch)
@@ -132,6 +138,9 @@ EXAMPLES:
   # Interactive step-by-step installation wizard
   bash scripts/llmoo-installer.sh
 
+  # Install directly from a local CMake build directory (no GitHub download needed!)
+  bash scripts/llmoo-installer.sh --local-build build_rocm --install-dir \$HOME/.local
+
   # Non-interactive install with custom LLMOO_ARCH directory
   bash scripts/llmoo-installer.sh -y --prefix ~/.llmoo --arch-dir ~/my_oom_arch --backend auto
 
@@ -153,6 +162,12 @@ while [ $# -gt 0 ]; do
     --prefix)
       [ $# -ge 2 ] || { err "--prefix requires a path"; exit 1; }
       OPT_PREFIX="$2"; shift 2 ;;
+    --install-dir)
+      [ $# -ge 2 ] || { err "--install-dir requires a path"; exit 1; }
+      OPT_INSTALL_DIR="$2"; shift 2 ;;
+    --local-build)
+      [ $# -ge 2 ] || { err "--local-build requires a build directory path"; exit 1; }
+      OPT_LOCAL_BUILD="$2"; shift 2 ;;
     --bin-dir)
       [ $# -ge 2 ] || { err "--bin-dir requires a path"; exit 1; }
       OPT_BIN_DIR="$2"; shift 2 ;;
@@ -191,6 +206,17 @@ while [ $# -gt 0 ]; do
       exit 1 ;;
   esac
 done
+
+# Support --install-dir as alias for --prefix, and default to $HOME/.local in --local-build mode
+if [ -n "${OPT_INSTALL_DIR}" ] && [ -z "${OPT_PREFIX}" ]; then
+  OPT_PREFIX="${OPT_INSTALL_DIR}"
+fi
+if [ -n "${OPT_LOCAL_BUILD}" ]; then
+  OPT_YES=1
+  if [ -z "${OPT_PREFIX}" ]; then
+    OPT_PREFIX="${HOME}/.local"
+  fi
+fi
 
 expand_path() {
   local p="$1"
@@ -409,6 +435,10 @@ write_env_sh() {
 export LLMOO_HOME="${prefix}"
 export LLMOO_ARCH="${arch_dir}"
 export LLMOO_MODELS="${models_dir}"
+case ":\${LLMOO_PLUGIN_PATH:-}:" in
+  *:"${prefix}/lib":*) ;;
+  *) export LLMOO_PLUGIN_PATH="${prefix}/lib\${LLMOO_PLUGIN_PATH:+:\${LLMOO_PLUGIN_PATH}}" ;;
+esac
 case ":\${PATH}:" in
   *:"${bin_dir}":*) ;;
   *) export PATH="${bin_dir}:\${PATH}" ;;
@@ -443,6 +473,7 @@ clean_managed_install() {
     bench_llmoo
     llmoo_shared_prefix
     llmoo_shared_prefix_server
+    llmoo_edit_client
     verify_qwen
     train_mnist
     mlx.metallib
@@ -456,11 +487,32 @@ clean_managed_install() {
         rm -f "${old_bin}/${b}"
       fi
     done
+    # Remove managed backend plugins colocated in <old_bin>/plugins/
+    if [ -d "${old_bin}/plugins" ]; then
+      for p in "${old_bin}/plugins"/libllmoo_backend_*.so "${old_bin}/plugins"/libllmoo_backend_*.dylib; do
+        [ -e "${p}" ] || [ -L "${p}" ] || continue
+        rm -f "${p}"
+      done
+      rmdir "${old_bin}/plugins" 2>/dev/null || true
+    fi
   fi
 
-  # 2. Remove managed shared libraries dir (<old_prefix>/lib)
+  # 2. Remove ONLY managed llmoo shared libraries inside <old_prefix>/lib (safe for ~/.local/lib!)
   if [ -n "${old_prefix}" ] && [ -d "${old_prefix}/lib" ]; then
-    rm -rf "${old_prefix}/lib"
+    for libf in \
+      "${old_prefix}/lib"/libllmoo_backend_*.so \
+      "${old_prefix}/lib"/libllmoo_backend_*.dylib \
+      "${old_prefix}/lib"/libllmoo*.so \
+      "${old_prefix}/lib"/libllmoo*.dylib \
+      "${old_prefix}/lib"/libmlx*.so \
+      "${old_prefix}/lib"/libmlx*.dylib \
+      "${old_prefix}/lib"/libwgpu_native*.so \
+      "${old_prefix}/lib"/libwgpu_native*.dylib \
+      "${old_prefix}/lib/mlx.metallib"; do
+      [ -e "${libf}" ] || [ -L "${libf}" ] || continue
+      rm -f "${libf}"
+    done
+    rmdir "${old_prefix}/lib" 2>/dev/null || true
   fi
 
   # 3. Remove managed .oom files in old_arch ONLY (never touch any model weight files even if placed nearby!)
@@ -716,6 +768,101 @@ download_and_install_release() {
   install_from_extracted_dir "${root_stage}"
 }
 
+install_from_local_build() {
+  local build_dir
+  build_dir="$(expand_path "${OPT_LOCAL_BUILD}")"
+  if [ ! -d "${build_dir}" ]; then
+    err "--local-build directory does not exist: ${build_dir}"
+    exit 1
+  fi
+  build_dir="$(cd "${build_dir}" && pwd)"
+
+  mkdir -p "${FINAL_PREFIX}" "${FINAL_PREFIX}/lib" "${FINAL_BIN_DIR}" "${FINAL_BIN_DIR}/plugins" "${FINAL_ARCH_DIR}" "${FINAL_MODELS_DIR}"
+
+  local copied_bins=0
+  local b
+  for b in llmoo llmoo_server oom-lsp bench_llmoo llmoo_shared_prefix llmoo_shared_prefix_server llmoo_edit_client verify_qwen train_mnist; do
+    if [ -f "${build_dir}/${b}" ]; then
+      rm -f "${FINAL_BIN_DIR}/${b}"
+      cp -f "${build_dir}/${b}" "${FINAL_BIN_DIR}/${b}"
+      chmod +x "${FINAL_BIN_DIR}/${b}"
+      copied_bins=$((copied_bins + 1))
+    fi
+  done
+
+  if [ "${copied_bins}" -eq 0 ]; then
+    err "No built llmoo executables found in --local-build '${build_dir}' (expected llmoo / llmoo_server)."
+    exit 1
+  fi
+
+  # Copy dynamic backend plugins (libllmoo_backend_*.so / .dylib) into BOTH <prefix>/lib and <bin_dir>/plugins
+  # so binaries find plugins automatically via <exe_dir>/plugins even without sourcing env.sh!
+  local copied_plugins=0
+  local p
+  for p in "${build_dir}"/libllmoo_backend_*.so "${build_dir}"/libllmoo_backend_*.dylib; do
+    [ -f "${p}" ] || continue
+    local base
+    base="$(basename "${p}")"
+    rm -f "${FINAL_PREFIX}/lib/${base}" "${FINAL_BIN_DIR}/plugins/${base}"
+    cp -fL "${p}" "${FINAL_PREFIX}/lib/${base}"
+    cp -fL "${p}" "${FINAL_BIN_DIR}/plugins/${base}"
+    chmod 0755 "${FINAL_PREFIX}/lib/${base}" "${FINAL_BIN_DIR}/plugins/${base}"
+    copied_plugins=$((copied_plugins + 1))
+  done
+
+  # Optional runtime companion libs (libmlx, libwgpu_native, mlx.metallib)
+  for p in "${build_dir}"/libmlx*.so "${build_dir}"/libmlx*.dylib \
+           "${build_dir}"/libwgpu_native*.so "${build_dir}"/libwgpu_native*.dylib; do
+    [ -f "${p}" ] || continue
+    cp -fL "${p}" "${FINAL_PREFIX}/lib/$(basename "${p}")"
+  done
+  for mlib in "${build_dir}/mlx.metallib" "${build_dir}/third_party/mlx/mlx/backend/metal/kernels/mlx.metallib" "${build_dir}/lib/mlx.metallib"; do
+    if [ -f "${mlib}" ]; then
+      rm -f "${FINAL_PREFIX}/lib/mlx.metallib" "${FINAL_BIN_DIR}/mlx.metallib"
+      cp -fL "${mlib}" "${FINAL_PREFIX}/lib/mlx.metallib"
+      cp -fL "${mlib}" "${FINAL_BIN_DIR}/mlx.metallib"
+      break
+    fi
+  done
+
+  # Locate arch/*.oom from build_dir, parent repo dir, script parent dir, or CWD
+  local arch_src=""
+  local script_repo_dir=""
+  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    script_repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  fi
+  local cand_arch
+  for cand_arch in "${build_dir}/arch" "$(dirname "${build_dir}")/arch" "${script_repo_dir}/arch" "./arch"; do
+    if [ -n "${cand_arch}" ] && [ -d "${cand_arch}" ]; then
+      arch_src="${cand_arch}"
+      break
+    fi
+  done
+
+  local copied_arch=0
+  if [ -n "${arch_src}" ]; then
+    local f
+    for f in "${arch_src}"/*.oom; do
+      [ -f "${f}" ] || continue
+      cp -f "${f}" "${FINAL_ARCH_DIR}/$(basename "${f}")"
+      chmod +x "${FINAL_ARCH_DIR}/$(basename "${f}")"
+      copied_arch=$((copied_arch + 1))
+    done
+    if [ -d "${arch_src}/blocks" ]; then
+      mkdir -p "${FINAL_ARCH_DIR}/blocks"
+      for f in "${arch_src}/blocks"/*.oom; do
+        [ -f "${f}" ] || continue
+        cp -f "${f}" "${FINAL_ARCH_DIR}/blocks/$(basename "${f}")"
+      done
+    fi
+  else
+    warn "Could not locate arch/*.oom relative to '${build_dir}'; skipping .oom install."
+  fi
+
+  printf '%s\n' "${FINAL_VERSION}" > "${FINAL_PREFIX}/VERSION"
+  ok "Installed from local build '${build_dir}': ${copied_bins} binary(ies), ${copied_plugins} backend plugin(s), ${copied_arch} .oom arch file(s)"
+}
+
 install_from_source_dir() {
   local src_dir
   src_dir="$(expand_path "${OPT_SOURCE_DIR}")"
@@ -929,7 +1076,9 @@ info "  Bin Dir      : ${FINAL_BIN_DIR}"
 info "  LLMOO_ARCH   : ${FINAL_ARCH_DIR}"
 info "  LLMOO_MODELS : ${FINAL_MODELS_DIR}"
 
-if [ -n "${OPT_SOURCE_DIR}" ]; then
+if [ -n "${OPT_LOCAL_BUILD}" ]; then
+  install_from_local_build
+elif [ -n "${OPT_SOURCE_DIR}" ]; then
   install_from_source_dir
 else
   download_and_install_release

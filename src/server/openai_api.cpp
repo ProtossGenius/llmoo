@@ -1,15 +1,19 @@
 #include "llmoo/server/openai_api.hpp"
 #include "llmoo/server/chat_template.hpp"
+#include "llmoo/server/remote_client.hpp"
+#include "llmoo/ir/aot_artifact.hpp"
 #include "llmoo/media/audio_dsp.hpp"
 #include "llmoo/media/image_io.hpp"
 #include "llmoo/media/outetts_pipeline.hpp"
 #include "llmoo/media/video_io.hpp"
 #include "llmoo/model/video_pipeline.hpp"
 #include "admin_dashboard_html.hpp"
+#include "multimodal_chat_html.hpp"
 #include "httplib.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -18,6 +22,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -152,6 +157,236 @@ bool RequestTraceRecorder::record(const RecordedRequestEvent& ev_in) {
     return true;
 }
 
+// ============================================================================
+// Thread-Safe Runtime KV Prefix Cache Controller (OFF by default!)
+// ============================================================================
+KvCacheController::KvCacheController(const std::string& cache_dir, bool enabled) {
+    configure(cache_dir, enabled);
+}
+
+void KvCacheController::configure(const std::string& cache_dir, bool enabled) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!cache_dir.empty()) {
+        dir_ = cache_dir;
+    } else if (dir_.empty()) {
+        dir_ = "/tmp/llmoo_kv_cache";
+    }
+    enabled_.store(enabled, std::memory_order_release);
+}
+
+void KvCacheController::set_enabled(bool enabled) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (enabled && dir_.empty()) {
+        dir_ = "/tmp/llmoo_kv_cache";
+    }
+    enabled_.store(enabled, std::memory_order_release);
+}
+
+bool KvCacheController::is_enabled() const noexcept {
+    return enabled_.load(std::memory_order_acquire);
+}
+
+std::string KvCacheController::cache_dir() const {
+    if (!enabled_.load(std::memory_order_acquire)) return {};
+    std::lock_guard<std::mutex> lk(mu_);
+    return dir_;
+}
+
+std::string KvCacheController::configured_dir() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return dir_;
+}
+
+KvCacheStatus KvCacheController::status() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    KvCacheStatus st;
+    st.enabled         = enabled_.load(std::memory_order_acquire);
+    st.default_enabled = false;
+    st.configured_dir  = dir_;
+    st.cache_dir       = st.enabled ? dir_ : std::string();
+    return st;
+}
+
+// ============================================================================
+// Thread-Safe Per-Model Configurable Prompt Length Controller (Default 4096)
+// ============================================================================
+PromptLimitController::PromptLimitController(int default_max_prompt_tokens)
+    : default_limit_(std::max(64, default_max_prompt_tokens)) {}
+
+std::string PromptLimitController::normalize_key(const std::string& model_id) {
+    namespace fs = std::filesystem;
+    std::string k = fs::path(model_id).filename().string();
+    if (k.empty()) k = model_id;
+    for (char& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return k;
+}
+
+int PromptLimitController::default_limit() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return default_limit_;
+}
+
+void PromptLimitController::set_default_limit(int max_tokens) {
+    std::lock_guard<std::mutex> lk(mu_);
+    default_limit_ = std::max(64, max_tokens);
+}
+
+void PromptLimitController::set_model_limit(const std::string& model_id, int max_tokens) {
+    if (model_id.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (max_tokens <= 0) {
+        per_model_.erase(model_id);
+        per_model_.erase(normalize_key(model_id));
+        return;
+    }
+    per_model_[model_id] = std::max(64, max_tokens);
+}
+
+void PromptLimitController::clear_model_limit(const std::string& model_id) {
+    if (model_id.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    per_model_.erase(model_id);
+    const std::string nk = normalize_key(model_id);
+    for (auto it = per_model_.begin(); it != per_model_.end(); ) {
+        if (normalize_key(it->first) == nk) it = per_model_.erase(it);
+        else ++it;
+    }
+}
+
+int PromptLimitController::resolve_for_model(const std::string& model_id, int hard_native_cap) const {
+    namespace fs = std::filesystem;
+    int lim = default_limit_;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        lim = default_limit_;
+        if (!model_id.empty()) {
+            if (auto it = per_model_.find(model_id); it != per_model_.end()) {
+                lim = it->second;
+            } else {
+                const std::string nk   = normalize_key(model_id);
+                std::string stem       = fs::path(nk).stem().string();
+                for (const auto& [k, v] : per_model_) {
+                    const std::string kn = normalize_key(k);
+                    const std::string ks = fs::path(kn).stem().string();
+                    if (kn == nk || (!stem.empty() && (ks == stem || kn == stem || ks == nk))) {
+                        lim = v;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (hard_native_cap > 0 && lim > hard_native_cap) {
+        lim = hard_native_cap;
+    }
+    return std::max(64, lim);
+}
+
+PromptLimitsSnapshot PromptLimitController::snapshot() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    PromptLimitsSnapshot snap;
+    snap.default_max_prompt_tokens = default_limit_;
+    snap.per_model                 = per_model_;
+    return snap;
+}
+
+namespace {
+
+std::string to_lower_ascii_str(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string classify_helper_role(const std::string& name_or_path) {
+    namespace fs = std::filesystem;
+    const std::string base = to_lower_ascii_str(fs::path(name_or_path).filename().string());
+    if (base.empty()) return {};
+
+    // Vision projectors
+    if (base.find("mmproj") != std::string::npos) return "mmproj";
+
+    // Vocoders (WavTokenizer, etc.)
+    if (base.find("wavtokenizer") != std::string::npos ||
+        base.find("vocoder") != std::string::npos) {
+        return "vocoder";
+    }
+
+    // Text encoders (T5-v1.1-XXL, UMT5-XXL, CLIP)
+    if (base.find("t5-v1_1") != std::string::npos || base.find("t5_v1_1") != std::string::npos ||
+        base.find("t5-v1.1") != std::string::npos) {
+        return "t5_ltx";
+    }
+    if (base.find("umt5") != std::string::npos) {
+        return "umt5_wan";
+    }
+    if (base.find("t5-xxl") != std::string::npos || base.find("t5_xxl") != std::string::npos ||
+        base.find("t5-encoder") != std::string::npos || base.find("t5_encoder") != std::string::npos ||
+        base.find("text_encoder") != std::string::npos || base.find("text-encoder") != std::string::npos ||
+        base.find("clip_l") != std::string::npos || base.find("clip-l") != std::string::npos ||
+        base.find("clip_g") != std::string::npos || base.find("clip-g") != std::string::npos) {
+        return "t5_encoder";
+    }
+
+    // VAEs (LTX-Video-VAE, Wan2.1 VAE, Flux ae.safetensors, SDXL VAE)
+    const bool is_vae =
+        base == "ae.safetensors" ||
+        base.find("-vae") != std::string::npos || base.find("_vae") != std::string::npos ||
+        base.find("vae-") != std::string::npos || base.find("vae_") != std::string::npos ||
+        base.find("vae.") != std::string::npos || base.find(".vae") != std::string::npos;
+    if (is_vae) {
+        if (base.find("ltx") != std::string::npos) return "vae_ltx";
+        if (base.find("wan") != std::string::npos) return "vae_wan";
+        return "vae_image";
+    }
+
+    return {};
+}
+
+} // namespace
+
+std::string classify_model_category(const std::string& name_or_path, const std::string& arch) {
+    namespace fs = std::filesystem;
+    if (!classify_helper_role(name_or_path).empty()) {
+        return "helper";
+    }
+    const std::string base = to_lower_ascii_str(fs::path(name_or_path).filename().string());
+    const std::string alow = to_lower_ascii_str(arch);
+
+    // Video models
+    if (alow == "ltx_video" || alow == "wan_t2v" || alow == "wan2.1" || alow == "wan" ||
+        base.find("ltx-video") != std::string::npos || base.find("ltx_video") != std::string::npos ||
+        base.find("ltxv") != std::string::npos || base.find("ltx2b") != std::string::npos ||
+        base.find("wan2.1") != std::string::npos || base.find("wan2_1") != std::string::npos ||
+        base.find("wan-t2v") != std::string::npos || base.find("wan_t2v") != std::string::npos ||
+        base.find("wan2.2") != std::string::npos || base.find("hunyuanvideo") != std::string::npos ||
+        base.find("cogvideo") != std::string::npos || base.find("t2v") != std::string::npos ||
+        base.find("i2v") != std::string::npos) {
+        return "video";
+    }
+
+    // Image models (PixArt-XL-2, Flux, SD, DiT)
+    if (alow == "image_gen" || alow == "dit" ||
+        base.find("pixart") != std::string::npos || base.find("flux") != std::string::npos ||
+        base.find("sdxl") != std::string::npos || base.find("sd3") != std::string::npos ||
+        base.find("stable-diffusion") != std::string::npos || base.find("image_gen") != std::string::npos ||
+        base.find("-dit") != std::string::npos || base.find("_dit") != std::string::npos ||
+        base.find("z-image") != std::string::npos || base.find("sana") != std::string::npos) {
+        return "image";
+    }
+
+    // TTS models (OuteTTS, CodecTTS, Kokoro, CosyVoice, etc.)
+    if (alow == "codec_tts" || alow == "voice_conv" ||
+        base.find("outetts") != std::string::npos || base.find("oute-tts") != std::string::npos ||
+        base.find("oute_tts") != std::string::npos || base.find("kokoro") != std::string::npos ||
+        base.find("cosyvoice") != std::string::npos || base.find("f5-tts") != std::string::npos ||
+        base.find("codec_tts") != std::string::npos || base.find("-tts") != std::string::npos ||
+        base.find("_tts") != std::string::npos) {
+        return "tts";
+    }
+
+    return "llm";
+}
+
 namespace {
 
 int64_t unix_timestamp_now() {
@@ -185,7 +420,7 @@ void merge_stop_sequences(std::vector<std::string>& dst, const std::vector<std::
     }
 }
 
-GenerateOptions parse_generate_options(const JsonValue& body, int default_max_tokens = 256) {
+GenerateOptions parse_generate_options(const JsonValue& body, int default_max_tokens = 1024) {
     GenerateOptions opts;
     opts.max_new_tokens = static_cast<int>(body["max_output_tokens"].as_int(
         body["max_tokens"].as_int(
@@ -1201,7 +1436,470 @@ struct ResolvedTarget {
     void touch() const {
         if (pool && pool_ref) pool->touch_model(pool_ref);
     }
+    std::shared_ptr<void> enter_inflight() const {
+        if (!pool_ref) return nullptr;
+        pool_ref->active_inflight.fetch_add(1, std::memory_order_acq_rel);
+        auto ref = pool_ref;
+        return std::shared_ptr<void>(nullptr, [ref](void*) {
+            int prev = ref->active_inflight.fetch_sub(1, std::memory_order_acq_rel);
+            if (prev <= 0) ref->active_inflight.store(0, std::memory_order_release);
+        });
+    }
 };
+
+// Enforce runtime KV cache policy before every inference call (while holding model exec mutex!).
+// When KV cache is OFF, strictly clears kv_cache_dir and calls reset_caches() -> zero disk prefix I/O.
+void enforce_kv_policy(Model& model, const std::shared_ptr<KvCacheController>& kv_ctrl) {
+    if (!kv_ctrl || !kv_ctrl->is_enabled()) {
+        if (!model.kv_cache_dir().empty()) {
+            model.set_kv_cache_dir("");
+        }
+        model.reset_caches();
+    } else {
+        const std::string dir = kv_ctrl->cache_dir();
+        if (model.kv_cache_dir() != dir) {
+            model.set_kv_cache_dir(dir);
+        }
+    }
+}
+
+// Forward-compatible bridge for VideoGenerationRequest::reference_image_paths & max_text_seq_len
+// (added on sibling video-t5-multiref branch; auto-wires cleanly on merge with zero manual changes!)
+template <typename VReq>
+void apply_video_reference_images_compat(VReq& vreq, const std::vector<std::string>& ref_paths) {
+    if constexpr (requires { vreq.reference_image_paths; }) {
+        vreq.reference_image_paths = ref_paths;
+    } else {
+        (void)vreq;
+        (void)ref_paths;
+    }
+}
+
+template <typename VReq>
+void apply_video_prompt_limit_compat(VReq& vreq, int resolved_prompt_limit) {
+    const int lim = std::max(64, resolved_prompt_limit);
+    if constexpr (requires { vreq.max_text_seq_len; }) {
+        // Dynamic model-adaptive prompt length (0 = auto-size up to max_text_seq_len, default 4096)
+        vreq.text_seq_len     = 0;
+        vreq.max_text_seq_len = lim;
+    } else {
+        // TODO: wire max_text_seq_len on merge (handled automatically by if constexpr branch above!)
+        // Pre-merge fallback: expand text_seq_len cleanly for prompt length while keeping synthetic tests fast
+        const size_t approx_tokens = std::max<size_t>(32u, (vreq.prompt.size() + 3u) / 3u + 16u);
+        const int    rounded       = static_cast<int>(((approx_tokens + 15u) / 16u) * 16u);
+        vreq.text_seq_len          = std::clamp(rounded, 32, lim);
+    }
+}
+
+// Safe temporary media store backing GET /api/v1/media/<name> with HTTP Range support
+class PortalMediaStore {
+public:
+    explicit PortalMediaStore(std::string dir = "") : dir_(std::move(dir)) {
+        if (dir_.empty()) {
+            dir_ = (std::filesystem::temp_directory_path() / "llmoo_server_media").string();
+        }
+    }
+
+    const std::string& dir() const noexcept { return dir_; }
+
+    static bool is_safe_filename(const std::string& name) {
+        if (name.empty() || name.size() > 160) return false;
+        if (name.find("..") != std::string::npos) return false;
+        for (char c : name) {
+            const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                            (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    static std::string mime_for_name(const std::string& name) {
+        const std::string low = to_lower_ascii_str(name);
+        auto ew = [&](const char* suf) {
+            const size_t sl = std::strlen(suf);
+            return low.size() >= sl && low.compare(low.size() - sl, sl, suf) == 0;
+        };
+        if (ew(".png")) return "image/png";
+        if (ew(".jpg") || ew(".jpeg")) return "image/jpeg";
+        if (ew(".mp4")) return "video/mp4";
+        if (ew(".avi")) return "video/x-msvideo";
+        if (ew(".gif")) return "image/gif";
+        if (ew(".wav")) return "audio/wav";
+        return "application/octet-stream";
+    }
+
+    std::string save_bytes(const char* prefix, const std::string& ext, const std::string& bytes) {
+        namespace fs = std::filesystem;
+        std::lock_guard<std::mutex> lk(mu_);
+        std::error_code ec;
+        fs::create_directories(dir_, ec);
+        std::string clean_ext = ext;
+        if (!clean_ext.empty() && clean_ext[0] == '.') clean_ext.erase(clean_ext.begin());
+        if (clean_ext.empty()) clean_ext = "bin";
+        const std::string fname = next_request_id(prefix) + "." + clean_ext;
+        const fs::path full     = fs::path(dir_) / fname;
+        std::ofstream ofs(full, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) return {};
+        ofs.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        ofs.close();
+        saved_order_.push_back(fname);
+        while (saved_order_.size() > 200u) {
+            const std::string old = saved_order_.front();
+            saved_order_.erase(saved_order_.begin());
+            fs::remove(fs::path(dir_) / old, ec);
+        }
+        return fname;
+    }
+
+    std::string resolve_reference_image(const std::string& path_or_data_url) {
+        namespace fs = std::filesystem;
+        if (path_or_data_url.empty()) return {};
+        std::error_code ec;
+        if (path_or_data_url.rfind("data:", 0) != 0 && fs::is_regular_file(path_or_data_url, ec)) {
+            return path_or_data_url;
+        }
+        std::string ext = "png";
+        std::string b64 = path_or_data_url;
+        const size_t bpos = path_or_data_url.find("base64,");
+        if (bpos != std::string::npos) {
+            const std::string hdr = to_lower_ascii_str(path_or_data_url.substr(0, bpos));
+            if (hdr.find("jpeg") != std::string::npos || hdr.find("jpg") != std::string::npos) ext = "jpg";
+            else if (hdr.find("webp") != std::string::npos) ext = "webp";
+            b64 = path_or_data_url.substr(bpos + 7);
+        }
+        std::string raw;
+        if (!media::base64_decode(b64, raw) || raw.empty()) return {};
+        const std::string fname = save_bytes("ref", ext, raw);
+        if (fname.empty()) return {};
+        return (fs::path(dir_) / fname).string();
+    }
+
+    bool resolve_safe_path(const std::string& name, std::filesystem::path& out_path) const {
+        namespace fs = std::filesystem;
+        if (!is_safe_filename(name)) return false;
+        std::error_code ec;
+        const fs::path base = fs::weakly_canonical(fs::path(dir_), ec);
+        const fs::path cand = fs::weakly_canonical(fs::path(dir_) / name, ec);
+        if (ec || !fs::is_regular_file(cand, ec)) return false;
+        if (cand.parent_path() != base) return false;
+        out_path = cand;
+        return true;
+    }
+
+private:
+    mutable std::mutex       mu_;
+    std::string              dir_;
+    std::vector<std::string> saved_order_;
+};
+
+struct CachedNeuralTts {
+    std::mutex                              mu;
+    std::string                             model_id;
+    std::string                             llm_path;
+    std::string                             vocoder_path;
+    std::string                             backend;
+    size_t                                  weight_bytes = 0;
+    std::unique_ptr<media::OuteTtsPipeline> pipe;
+
+    media::OuteTtsPipeline& ensure_pipe() {
+        if (!pipe) pipe = std::make_unique<media::OuteTtsPipeline>();
+        return *pipe;
+    }
+    bool is_loaded() const { return pipe && pipe->is_llm_loaded(); }
+    void unload() {
+        pipe.reset();
+        model_id.clear();
+        llm_path.clear();
+        vocoder_path.clear();
+        backend.clear();
+        weight_bytes = 0;
+    }
+};
+
+struct CachedVideoPipe {
+    std::mutex                     mu;
+    std::string                    model_id;
+    std::string                    dit_path;
+    std::string                    t5_path;
+    std::string                    vae_path;
+    std::string                    backend;
+    std::string                    arch_name;
+    size_t                         weight_bytes = 0;
+    std::unique_ptr<VideoPipeline> pipe;
+
+    bool is_loaded() const { return pipe != nullptr; }
+    void unload() {
+        pipe.reset();
+        model_id.clear();
+        dit_path.clear();
+        t5_path.clear();
+        vae_path.clear();
+        backend.clear();
+        arch_name.clear();
+        weight_bytes = 0;
+    }
+};
+
+struct CatalogHelperItem {
+    std::string name;
+    std::string path;
+    std::string role;
+    size_t      size_bytes = 0;
+};
+
+struct CatalogCompanions {
+    std::string t5_path;
+    std::string t5_name;
+    std::string vae_path;
+    std::string vae_name;
+    std::string vocoder_path;
+    std::string vocoder_name;
+};
+
+struct CatalogModelItem {
+    std::string       id;
+    std::string       name;
+    std::string       path;
+    std::string       category;
+    std::string       format;
+    size_t            size_bytes = 0;
+    bool              loaded     = false;
+    std::string       loaded_model_id;
+    CatalogCompanions companions;
+};
+
+struct CatalogSnapshot {
+    std::string                    models_dir;
+    std::vector<CatalogModelItem>  models;
+    std::vector<CatalogHelperItem> helpers;
+    int                            count_llm   = 0;
+    int                            count_image = 0;
+    int                            count_video = 0;
+    int                            count_tts   = 0;
+};
+
+struct PortalRuntimeState {
+    std::string                      models_dir;
+    PortalMediaStore                 media_store;
+    std::shared_ptr<CachedNeuralTts> tts_cache   = std::make_shared<CachedNeuralTts>();
+    std::shared_ptr<CachedVideoPipe> video_cache = std::make_shared<CachedVideoPipe>();
+
+    explicit PortalRuntimeState(std::string mdir = "", std::string media_dir = "")
+        : models_dir(std::move(mdir)), media_store(std::move(media_dir)) {}
+};
+
+CatalogSnapshot scan_models_catalog(const PortalRuntimeState& portal, const ServerModelPool* pool_ptr) {
+    namespace fs = std::filesystem;
+    CatalogSnapshot snap;
+    snap.models_dir = portal.models_dir;
+
+    std::unordered_map<std::string, std::string> loaded_by_canon;
+    std::vector<ModelStatusSnapshot> pool_models;
+    if (pool_ptr) {
+        pool_models = pool_ptr->list_models();
+        for (const auto& pm : pool_models) {
+            if (!pm.model_path.empty()) loaded_by_canon[canonicalize_model_path(pm.model_path)] = pm.model_id;
+        }
+    }
+    std::string cached_vid_canon, cached_vid_id;
+    if (portal.video_cache) {
+        std::lock_guard<std::mutex> lk(portal.video_cache->mu);
+        if (portal.video_cache->is_loaded()) {
+            cached_vid_canon = canonicalize_model_path(portal.video_cache->dit_path);
+            cached_vid_id    = portal.video_cache->model_id;
+        }
+    }
+    std::string cached_tts_canon, cached_tts_id;
+    if (portal.tts_cache) {
+        std::lock_guard<std::mutex> lk(portal.tts_cache->mu);
+        if (portal.tts_cache->is_loaded()) {
+            cached_tts_canon = canonicalize_model_path(portal.tts_cache->llm_path);
+            cached_tts_id    = portal.tts_cache->model_id;
+        }
+    }
+
+    std::set<std::string> seen_canon;
+    auto inspect_file = [&](const fs::path& p) {
+        std::error_code ec;
+        if (!fs::is_regular_file(p, ec)) return;
+        const std::string fname = p.filename().string();
+        if (fname.empty() || fname[0] == '.') return;
+        const std::string ext = to_lower_ascii_str(p.extension().string());
+        if (ext != ".gguf" && ext != ".safetensors" && ext != ".llmooc" && ext != ".llmoo" && ext != ".bin") {
+            return;
+        }
+        const std::string low = to_lower_ascii_str(fname);
+        if (ext == ".llmooc" && low.find("-slave") != std::string::npos) return;
+        if (ext == ".safetensors" && low.find("-of-") != std::string::npos && low.find("-00001-of-") == std::string::npos) {
+            return;
+        }
+        const std::string canon = canonicalize_model_path(p.string());
+        if (!seen_canon.insert(canon).second) return;
+        const size_t fsz = static_cast<size_t>(fs::file_size(p, ec));
+
+        const std::string hrole = classify_helper_role(fname);
+        if (!hrole.empty()) {
+            snap.helpers.push_back(CatalogHelperItem{fname, canon, hrole, fsz});
+            return;
+        }
+
+        CatalogModelItem item;
+        item.id         = fname;
+        item.name       = fname;
+        item.path       = canon;
+        item.category   = classify_model_category(fname);
+        item.format     = ext.empty() ? "" : ext.substr(1);
+        item.size_bytes = fsz;
+
+        if (auto it = loaded_by_canon.find(canon); it != loaded_by_canon.end()) {
+            item.loaded          = true;
+            item.loaded_model_id = it->second;
+        } else if (!cached_vid_canon.empty() && canon == cached_vid_canon) {
+            item.loaded          = true;
+            item.loaded_model_id = cached_vid_id;
+        } else if (!cached_tts_canon.empty() && canon == cached_tts_canon) {
+            item.loaded          = true;
+            item.loaded_model_id = cached_tts_id;
+        }
+        snap.models.push_back(std::move(item));
+    };
+
+    if (!portal.models_dir.empty()) {
+        std::error_code ec;
+        if (fs::is_directory(portal.models_dir, ec)) {
+            for (const auto& ent : fs::directory_iterator(portal.models_dir, ec)) {
+                std::error_code e2;
+                if (ent.is_regular_file(e2)) {
+                    inspect_file(ent.path());
+                } else if (ent.is_directory(e2)) {
+                    const std::string dname = ent.path().filename().string();
+                    if (dname.empty() || dname[0] == '.') continue;
+                    if (fs::is_regular_file(ent.path() / "config.json", e2)) {
+                        size_t dir_bytes = 0;
+                        bool has_st      = false;
+                        for (const auto& sub : fs::directory_iterator(ent.path(), e2)) {
+                            if (sub.is_regular_file(e2) &&
+                                to_lower_ascii_str(sub.path().extension().string()) == ".safetensors") {
+                                has_st = true;
+                                dir_bytes += static_cast<size_t>(fs::file_size(sub.path(), e2));
+                            }
+                        }
+                        if (has_st) {
+                            const std::string canon = canonicalize_model_path(ent.path().string());
+                            if (seen_canon.insert(canon).second) {
+                                const std::string hrole = classify_helper_role(dname);
+                                if (!hrole.empty()) {
+                                    snap.helpers.push_back(CatalogHelperItem{dname, canon, hrole, dir_bytes});
+                                } else {
+                                    CatalogModelItem item;
+                                    item.id         = dname;
+                                    item.name       = dname;
+                                    item.path       = canon;
+                                    item.category   = classify_model_category(dname);
+                                    item.format     = "safetensors";
+                                    item.size_bytes = dir_bytes;
+                                    if (auto it = loaded_by_canon.find(canon); it != loaded_by_canon.end()) {
+                                        item.loaded          = true;
+                                        item.loaded_model_id = it->second;
+                                    }
+                                    snap.models.push_back(std::move(item));
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    for (const auto& sub : fs::directory_iterator(ent.path(), e2)) {
+                        if (sub.is_regular_file(e2)) inspect_file(sub.path());
+                    }
+                }
+            }
+        }
+    }
+
+    for (const auto& pm : pool_models) {
+        const std::string canon = pm.model_path.empty() ? std::string() : canonicalize_model_path(pm.model_path);
+        if (!canon.empty() && seen_canon.count(canon)) continue;
+        CatalogModelItem item;
+        item.id              = pm.model_id;
+        item.name            = pm.model_id;
+        item.path            = canon;
+        item.category        = classify_model_category(pm.model_path.empty() ? pm.model_id : pm.model_path, pm.arch);
+        if (item.category == "helper") item.category = "llm";
+        item.format          = pm.arch;
+        item.size_bytes      = pm.weight_bytes;
+        item.loaded          = true;
+        item.loaded_model_id = pm.model_id;
+        snap.models.push_back(std::move(item));
+    }
+
+    std::sort(snap.helpers.begin(), snap.helpers.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
+    std::sort(snap.models.begin(), snap.models.end(), [](const auto& a, const auto& b) {
+        if (a.category != b.category) return a.category < b.category;
+        if (a.loaded != b.loaded) return a.loaded > b.loaded;
+        return a.name < b.name;
+    });
+
+    auto find_helper = [&](std::initializer_list<const char*> roles) -> const CatalogHelperItem* {
+        for (const char* r : roles) {
+            for (const auto& h : snap.helpers) {
+                if (h.role == r) return &h;
+            }
+        }
+        return nullptr;
+    };
+
+    for (auto& m : snap.models) {
+        if (m.category == "video") {
+            const bool is_ltx = VideoArchSpec::is_ltx_arch_name(m.name);
+            const auto* t5  = is_ltx ? find_helper({"t5_ltx", "t5_encoder", "umt5_wan"})
+                                     : find_helper({"umt5_wan", "t5_encoder", "t5_ltx"});
+            const auto* vae = is_ltx ? find_helper({"vae_ltx"})
+                                     : find_helper({"vae_wan"});
+            if (t5)  { m.companions.t5_path  = t5->path;  m.companions.t5_name  = t5->name; }
+            if (vae) { m.companions.vae_path = vae->path; m.companions.vae_name = vae->name; }
+            snap.count_video += 1;
+        } else if (m.category == "image") {
+            if (const auto* t5 = find_helper({"t5_ltx", "t5_encoder", "umt5_wan"})) {
+                m.companions.t5_path = t5->path;
+                m.companions.t5_name = t5->name;
+            }
+            if (const auto* vae = find_helper({"vae_image"})) {
+                m.companions.vae_path = vae->path;
+                m.companions.vae_name = vae->name;
+            }
+            snap.count_image += 1;
+        } else if (m.category == "tts") {
+            if (const auto* voc = find_helper({"vocoder"})) {
+                m.companions.vocoder_path = voc->path;
+                m.companions.vocoder_name = voc->name;
+            }
+            snap.count_tts += 1;
+        } else {
+            snap.count_llm += 1;
+        }
+    }
+    return snap;
+}
+
+bool find_catalog_item(const CatalogSnapshot& snap, const std::string& req_model, CatalogModelItem& out) {
+    namespace fs = std::filesystem;
+    if (req_model.empty()) return false;
+    const std::string low_req  = to_lower_ascii_str(req_model);
+    const std::string req_stem = to_lower_ascii_str(fs::path(req_model).stem().string());
+    const std::string canon    = canonicalize_model_path(req_model);
+    for (const auto& m : snap.models) {
+        const std::string low_id   = to_lower_ascii_str(m.id);
+        const std::string id_stem  = to_lower_ascii_str(fs::path(m.id).stem().string());
+        if (m.id == req_model || m.name == req_model || m.loaded_model_id == req_model ||
+            (!m.path.empty() && m.path == canon) ||
+            low_id == low_req ||
+            (!req_stem.empty() && (id_stem == low_req || id_stem == req_stem))) {
+            out = m;
+            return true;
+        }
+    }
+    return false;
+}
 
 using TargetResolver = std::function<ResolvedTarget(const std::string&)>;
 using ModelsListFn   = std::function<std::vector<std::string>()>;
@@ -1404,11 +2102,270 @@ void register_shared_prefix_routes_impl(httplib::Server& svr,
     });
 }
 
-void register_openai_routes_impl(httplib::Server&                      svr,
-                                 TargetResolver                        resolve,
-                                 ModelsListFn                          list_models,
-                                 ServerModelPool*                      pool_ptr,
-                                 std::shared_ptr<RequestTraceRecorder> recorder_sp) {
+void register_openai_routes_impl(httplib::Server&                       svr,
+                                 TargetResolver                         resolve,
+                                 ModelsListFn                           list_models,
+                                 ServerModelPool*                       pool_ptr,
+                                 std::shared_ptr<RequestTraceRecorder>  recorder_sp,
+                                 std::shared_ptr<KvCacheController>     kv_ctrl_sp,
+                                 std::shared_ptr<PortalRuntimeState>    portal_sp,
+                                 std::shared_ptr<PromptLimitController> prompt_limits_sp) {
+    if (!kv_ctrl_sp)       kv_ctrl_sp       = std::make_shared<KvCacheController>();
+    if (!portal_sp)        portal_sp        = std::make_shared<PortalRuntimeState>();
+    if (!prompt_limits_sp) prompt_limits_sp = std::make_shared<PromptLimitController>();
+
+    auto format_prompt_limits_json = [prompt_limits_sp, portal_sp, pool_ptr](bool include_ok) -> std::string {
+        const auto snap = prompt_limits_sp->snapshot();
+        const auto cat  = scan_models_catalog(*portal_sp, pool_ptr);
+        std::ostringstream os;
+        os << "{";
+        if (include_ok) os << "\"ok\":true,";
+        os << "\"default_max_prompt_tokens\":" << snap.default_max_prompt_tokens << ",\"per_model\":{";
+        bool first_pm = true;
+        std::vector<std::pair<std::string, int>> sorted_pm(snap.per_model.begin(), snap.per_model.end());
+        std::sort(sorted_pm.begin(), sorted_pm.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& [mid, lim] : sorted_pm) {
+            if (!first_pm) os << ",";
+            first_pm = false;
+            os << json_quote(mid) << ":" << lim;
+        }
+        os << "},\"effective_models\":[";
+        for (size_t i = 0; i < cat.models.size(); ++i) {
+            const auto& m = cat.models[i];
+            if (i > 0) os << ",";
+            const int eff = prompt_limits_sp->resolve_for_model(m.id);
+            os << "{\"model\":" << json_quote(m.id)
+               << ",\"category\":" << json_quote(m.category)
+               << ",\"max_prompt_tokens\":" << eff
+               << ",\"loaded\":" << (m.loaded ? "true" : "false")
+               << "}";
+        }
+        os << "]}";
+        return os.str();
+    };
+
+    // GET /api/v1/prompt_limits
+    svr.Get("/api/v1/prompt_limits", [format_prompt_limits_json](const httplib::Request&, httplib::Response& res) {
+        res.set_content(format_prompt_limits_json(/*include_ok=*/false), "application/json");
+    });
+
+    // POST /api/v1/prompt_limits
+    // Body: {"default_max_prompt_tokens": 4096} and/or {"model": "<id>", "max_prompt_tokens": 8192}
+    svr.Post("/api/v1/prompt_limits", [prompt_limits_sp, format_prompt_limits_json](const httplib::Request& req, httplib::Response& res) {
+        JsonValue body;
+        try {
+            body = JsonValue::parse(req.body);
+        } catch (const std::exception& ex) {
+            res.status = 400;
+            res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+            return;
+        }
+        if (!body.is_object()) {
+            res.status = 400;
+            res.set_content(make_error_json("JSON object required"), "application/json");
+            return;
+        }
+        if (body.contains("default_max_prompt_tokens") && body["default_max_prompt_tokens"].is_number()) {
+            prompt_limits_sp->set_default_limit(static_cast<int>(body["default_max_prompt_tokens"].as_int(4096)));
+        }
+        if (body["model"].is_string() && !body["model"].as_string().empty()) {
+            const std::string mid = body["model"].as_string();
+            if (body["clear"].as_bool(false) || (body.contains("max_prompt_tokens") && body["max_prompt_tokens"].as_int(0) <= 0)) {
+                prompt_limits_sp->clear_model_limit(mid);
+            } else if (body.contains("max_prompt_tokens") && body["max_prompt_tokens"].is_number()) {
+                prompt_limits_sp->set_model_limit(mid, static_cast<int>(body["max_prompt_tokens"].as_int(4096)));
+            }
+        }
+        if (body["per_model"].is_object()) {
+            for (const auto& [mid, val] : body["per_model"].as_object()) {
+                if (val.is_number()) {
+                    prompt_limits_sp->set_model_limit(mid, static_cast<int>(val.as_int(0)));
+                }
+            }
+        }
+        res.set_content(format_prompt_limits_json(/*include_ok=*/true), "application/json");
+    });
+
+    auto format_kv_status_json = [](const KvCacheStatus& st, bool include_ok) -> std::string {
+        std::ostringstream os;
+        os << "{";
+        if (include_ok) os << "\"ok\":true,";
+        os << "\"enabled\":" << (st.enabled ? "true" : "false")
+           << ",\"default_enabled\":" << (st.default_enabled ? "true" : "false")
+           << ",\"cache_dir\":" << json_quote(st.cache_dir)
+           << ",\"configured_dir\":" << json_quote(st.configured_dir)
+           << ",\"label\":" << json_quote(st.enabled ? "KV 缓存: 已开启 (ON)" : "KV 缓存: 默认关闭 (OFF)")
+           << "}";
+        return os.str();
+    };
+
+    // GET /api/v1/kv_cache/status
+    svr.Get("/api/v1/kv_cache/status", [kv_ctrl_sp, format_kv_status_json](const httplib::Request&, httplib::Response& res) {
+        res.set_content(format_kv_status_json(kv_ctrl_sp->status(), /*include_ok=*/false), "application/json");
+    });
+
+    // POST /api/v1/kv_cache/toggle
+    svr.Post("/api/v1/kv_cache/toggle", [kv_ctrl_sp, pool_ptr, format_kv_status_json](const httplib::Request& req, httplib::Response& res) {
+        JsonValue body;
+        if (!req.body.empty()) {
+            try {
+                body = JsonValue::parse(req.body);
+            } catch (const std::exception& ex) {
+                res.status = 400;
+                res.set_content(make_error_json(std::string("Invalid JSON body: ") + ex.what()), "application/json");
+                return;
+            }
+        }
+        bool next_en = !kv_ctrl_sp->is_enabled();
+        std::string next_dir = kv_ctrl_sp->configured_dir();
+        if (body.is_object()) {
+            if (body.contains("enabled") && body["enabled"].is_bool()) {
+                next_en = body["enabled"].as_bool();
+            }
+            if (body["cache_dir"].is_string() && !body["cache_dir"].as_string().empty()) {
+                next_dir = body["cache_dir"].as_string();
+            } else if (body["dir"].is_string() && !body["dir"].as_string().empty()) {
+                next_dir = body["dir"].as_string();
+            }
+        }
+        kv_ctrl_sp->configure(next_dir, next_en);
+        if (pool_ptr) {
+            pool_ptr->apply_kv_cache_dir(kv_ctrl_sp->cache_dir());
+        }
+        res.set_content(format_kv_status_json(kv_ctrl_sp->status(), /*include_ok=*/true), "application/json");
+    });
+
+    // GET /api/v1/catalog
+    svr.Get("/api/v1/catalog", [portal_sp, pool_ptr](const httplib::Request&, httplib::Response& res) {
+        const auto snap = scan_models_catalog(*portal_sp, pool_ptr);
+        std::ostringstream os;
+        os << "{\"models_dir\":" << json_quote(snap.models_dir) << ",\"models\":[";
+        for (size_t i = 0; i < snap.models.size(); ++i) {
+            const auto& m = snap.models[i];
+            if (i > 0) os << ",";
+            os << "{\"id\":" << json_quote(m.id)
+               << ",\"name\":" << json_quote(m.name)
+               << ",\"path\":" << json_quote(m.path)
+               << ",\"category\":" << json_quote(m.category)
+               << ",\"format\":" << json_quote(m.format)
+               << ",\"size_bytes\":" << m.size_bytes
+               << ",\"loaded\":" << (m.loaded ? "true" : "false")
+               << ",\"loaded_model_id\":" << json_quote(m.loaded_model_id)
+               << ",\"companions\":{";
+            bool first_c = true;
+            auto put_c = [&](const char* k, const std::string& v) {
+                if (v.empty()) return;
+                if (!first_c) os << ",";
+                first_c = false;
+                os << json_quote(k) << ":" << json_quote(v);
+            };
+            put_c("t5_path", m.companions.t5_path);
+            put_c("t5_name", m.companions.t5_name);
+            put_c("vae_path", m.companions.vae_path);
+            put_c("vae_name", m.companions.vae_name);
+            put_c("vocoder_path", m.companions.vocoder_path);
+            put_c("vocoder_name", m.companions.vocoder_name);
+            os << "}}";
+        }
+        os << "],\"helpers\":[";
+        for (size_t i = 0; i < snap.helpers.size(); ++i) {
+            const auto& h = snap.helpers[i];
+            if (i > 0) os << ",";
+            os << "{\"name\":" << json_quote(h.name)
+               << ",\"path\":" << json_quote(h.path)
+               << ",\"role\":" << json_quote(h.role)
+               << ",\"size_bytes\":" << h.size_bytes << "}";
+        }
+        os << "],\"counts\":{\"llm\":" << snap.count_llm
+           << ",\"image\":" << snap.count_image
+           << ",\"video\":" << snap.count_video
+           << ",\"tts\":" << snap.count_tts
+           << ",\"helpers\":" << snap.helpers.size()
+           << "}}";
+        res.set_content(os.str(), "application/json");
+    });
+
+    // GET /api/v1/media/<name> — Safe static media serving with HTTP Range (206) support
+    svr.Get(R"(/api/v1/media/([A-Za-z0-9._-]+))", [portal_sp](const httplib::Request& req, httplib::Response& res) {
+        const std::string name = req.matches[1].str();
+        std::filesystem::path fpath;
+        if (!portal_sp->media_store.resolve_safe_path(name, fpath)) {
+            res.status = 404;
+            res.set_content(make_error_json("Media file not found: " + name, "not_found"), "application/json");
+            return;
+        }
+        std::error_code ec;
+        const uint64_t total_size = static_cast<uint64_t>(std::filesystem::file_size(fpath, ec));
+        if (ec) {
+            res.status = 500;
+            res.set_content(make_error_json("Failed reading media file size", "server_error"), "application/json");
+            return;
+        }
+        const std::string mime = PortalMediaStore::mime_for_name(name);
+        res.set_header("Accept-Ranges", "bytes");
+        res.set_header("Cache-Control", "public, max-age=3600");
+        if (req.has_param("download") && req.get_param_value("download") == "1") {
+            res.set_header("Content-Disposition", "attachment; filename=\"" + name + "\"");
+        }
+
+        if (req.has_header("Range") && total_size > 0) {
+            const std::string rh = req.get_header_value("Range");
+            if (rh.rfind("bytes=", 0) == 0) {
+                std::string spec = rh.substr(6);
+                const size_t comma = spec.find(',');
+                if (comma != std::string::npos) spec = spec.substr(0, comma);
+                const size_t dash = spec.find('-');
+                if (dash != std::string::npos) {
+                    const std::string s_start = spec.substr(0, dash);
+                    const std::string s_end   = spec.substr(dash + 1);
+                    uint64_t start = 0;
+                    uint64_t end   = total_size - 1;
+                    bool valid     = true;
+                    try {
+                        if (s_start.empty() && !s_end.empty()) {
+                            const uint64_t suffix = std::stoull(s_end);
+                            start = (suffix >= total_size) ? 0 : (total_size - suffix);
+                        } else {
+                            start = s_start.empty() ? 0 : std::stoull(s_start);
+                            if (!s_end.empty()) end = std::min<uint64_t>(std::stoull(s_end), total_size - 1);
+                        }
+                    } catch (...) {
+                        valid = false;
+                    }
+                    if (!valid || start >= total_size || start > end) {
+                        res.status = 416;
+                        res.set_header("Content-Range", "bytes */" + std::to_string(total_size));
+                        return;
+                    }
+                    const uint64_t len = end - start + 1;
+                    std::ifstream ifs(fpath, std::ios::binary);
+                    if (!ifs.is_open()) {
+                        res.status = 500;
+                        return;
+                    }
+                    ifs.seekg(static_cast<std::streamoff>(start));
+                    std::string chunk(static_cast<size_t>(len), '\0');
+                    ifs.read(chunk.data(), static_cast<std::streamsize>(len));
+                    chunk.resize(static_cast<size_t>(ifs.gcount()));
+                    res.status = 206;
+                    res.set_header("Content-Range",
+                                   "bytes " + std::to_string(start) + "-" +
+                                   std::to_string(start + chunk.size() - 1) + "/" + std::to_string(total_size));
+                    res.set_content(std::move(chunk), mime);
+                    return;
+                }
+            }
+        }
+
+        std::ifstream ifs(fpath, std::ios::binary);
+        if (!ifs.is_open()) {
+            res.status = 500;
+            return;
+        }
+        std::string all((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        res.status = 200;
+        res.set_content(std::move(all), mime);
+    });
     auto format_recorder_status_json = [](const RequestRecorderStatus& st, bool include_ok) -> std::string {
         std::ostringstream os;
         os << "{";
@@ -1536,7 +2493,7 @@ void register_openai_routes_impl(httplib::Server&                      svr,
     });
 
     // POST /v1/responses (OpenAI Responses API, compatible with Codex CLI + Qwen tool calls + MTP)
-    svr.Post("/v1/responses", [resolve, recorder_sp, make_inflight_token](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/responses", [resolve, recorder_sp, kv_ctrl_sp, make_inflight_token](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -1602,9 +2559,11 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         if (!stream) {
             std::string raw_text;
             GenerateStats stats;
+            auto model_inflight = target.enter_inflight();
             std::printf("[llmoo/resp] DECODE(%s) >>>\n", resp_id.c_str());
             {
                 std::lock_guard<std::mutex> lk(*target.mu);
+                enforce_kv_policy(*target.model, kv_ctrl_sp);
                 stats = target.model->generate_stream(
                     String(prompt), opts,
                     [&](const std::string& delta, int32_t) -> bool {
@@ -1637,7 +2596,8 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         res.set_header("Connection", "keep-alive");
         res.set_chunked_content_provider(
             "text/event-stream",
-            [target, prompt, opts, resp_id, created, model_name, custom_tools, is_muse, inflight_guard](size_t, httplib::DataSink& sink) {
+            [target, prompt, opts, resp_id, created, model_name, custom_tools, is_muse, inflight_guard, kv_ctrl_sp](size_t, httplib::DataSink& sink) {
+                auto model_inflight = target.enter_inflight();
                 auto send_event = [&](const char* event_name, const std::string& json_payload) -> bool {
                     if (!sink.is_writable()) return false;
                     std::string frame = std::string("event: ") + event_name + "\ndata: " + json_payload + "\n\n";
@@ -1691,6 +2651,7 @@ void register_openai_routes_impl(httplib::Server&                      svr,
                 std::fflush(stdout);
                 {
                     std::lock_guard<std::mutex> lk(*target.mu);
+                    enforce_kv_policy(*target.model, kv_ctrl_sp);
                     stats = target.model->generate_stream(
                         String(prompt), opts,
                         [&](const std::string& delta, int32_t) -> bool {
@@ -1857,7 +2818,7 @@ void register_openai_routes_impl(httplib::Server&                      svr,
     });
 
     // POST /v1/chat/completions
-    svr.Post("/v1/chat/completions", [resolve, recorder_sp, make_inflight_token](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/chat/completions", [resolve, recorder_sp, kv_ctrl_sp, make_inflight_token](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -1887,7 +2848,7 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         const std::string arch    = target.model->config().arch;
         const std::string prompt  = format_chat_prompt_for_arch(arch, body["messages"], /*add_generation_prompt=*/true);
         const bool        stream  = body["stream"].as_bool(false);
-        GenerateOptions   opts    = parse_generate_options(body, 256);
+        GenerateOptions   opts    = parse_generate_options(body, 1024);
         if (opts.stop_sequences.empty()) {
             opts.stop_sequences = default_chat_stop_sequences(arch);
         }
@@ -1913,8 +2874,10 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         if (!stream) {
             std::string full_text;
             GenerateStats stats;
+            auto model_inflight = target.enter_inflight();
             {
                 std::lock_guard<std::mutex> lk(*target.mu);
+                enforce_kv_policy(*target.model, kv_ctrl_sp);
                 stats = target.model->generate_stream(
                     String(prompt), opts,
                     [&](const std::string& delta, int32_t) -> bool {
@@ -1944,7 +2907,8 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         res.set_header("Connection", "keep-alive");
         res.set_chunked_content_provider(
             "text/event-stream",
-            [target, prompt, opts, req_id, created, model_name, inflight_guard](size_t, httplib::DataSink& sink) {
+            [target, prompt, opts, req_id, created, model_name, inflight_guard, kv_ctrl_sp](size_t, httplib::DataSink& sink) {
+                auto model_inflight = target.enter_inflight();
                 auto send_sse = [&](const std::string& json_payload) -> bool {
                     if (!sink.is_writable()) return false;
                     std::string frame = "data: " + json_payload + "\n\n";
@@ -1968,6 +2932,7 @@ void register_openai_routes_impl(httplib::Server&                      svr,
                 GenerateStats stats;
                 {
                     std::lock_guard<std::mutex> lk(*target.mu);
+                    enforce_kv_policy(*target.model, kv_ctrl_sp);
                     stats = target.model->generate_stream(
                         String(prompt), opts,
                         [&](const std::string& delta, int32_t) -> bool {
@@ -2008,7 +2973,7 @@ void register_openai_routes_impl(httplib::Server&                      svr,
     });
 
     // POST /v1/completions
-    svr.Post("/v1/completions", [resolve, recorder_sp, make_inflight_token](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/completions", [resolve, recorder_sp, kv_ctrl_sp, make_inflight_token](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -2037,7 +3002,7 @@ void register_openai_routes_impl(httplib::Server&                      svr,
 
         const std::string prompt  = body["prompt"].as_string();
         const bool        stream  = body["stream"].as_bool(false);
-        GenerateOptions   opts    = parse_generate_options(body, 128);
+        GenerateOptions   opts    = parse_generate_options(body, 1024);
         merge_stop_sequences(opts.stop_sequences, target.model->llm_end_flags());
         const std::string req_id  = next_request_id("cmpl");
         const int64_t     created = unix_timestamp_now();
@@ -2060,8 +3025,10 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         if (!stream) {
             std::string full_text;
             GenerateStats stats;
+            auto model_inflight = target.enter_inflight();
             {
                 std::lock_guard<std::mutex> lk(*target.mu);
+                enforce_kv_policy(*target.model, kv_ctrl_sp);
                 stats = target.model->generate_stream(
                     String(prompt), opts,
                     [&](const std::string& delta, int32_t) -> bool {
@@ -2090,7 +3057,8 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         res.set_header("Connection", "keep-alive");
         res.set_chunked_content_provider(
             "text/event-stream",
-            [target, prompt, opts, req_id, created, model_name, inflight_guard](size_t, httplib::DataSink& sink) {
+            [target, prompt, opts, req_id, created, model_name, inflight_guard, kv_ctrl_sp](size_t, httplib::DataSink& sink) {
+                auto model_inflight = target.enter_inflight();
                 auto send_sse = [&](const std::string& json_payload) -> bool {
                     if (!sink.is_writable()) return false;
                     std::string frame = "data: " + json_payload + "\n\n";
@@ -2100,6 +3068,7 @@ void register_openai_routes_impl(httplib::Server&                      svr,
                 GenerateStats stats;
                 {
                     std::lock_guard<std::mutex> lk(*target.mu);
+                    enforce_kv_policy(*target.model, kv_ctrl_sp);
                     stats = target.model->generate_stream(
                         String(prompt), opts,
                         [&](const std::string& delta, int32_t) -> bool {
@@ -2302,15 +3271,7 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         res.set_content(os.str(), "application/json");
     });
 
-    // Thread-safe cached OuteTTS-0.3 + WavTokenizer-75 pipeline for low-latency /v1/audio/speech
-    struct CachedNeuralTts {
-        std::mutex                   mu;
-        std::string                  llm_path;
-        std::string                  vocoder_path;
-        std::string                  backend;
-        media::OuteTtsPipeline       pipe;
-    };
-    auto tts_cache = std::make_shared<CachedNeuralTts>();
+    auto tts_cache = portal_sp->tts_cache;
 
     // GET /v1/audio/speaker_profile (list built-in 8 Chinese drama voice presets)
     svr.Get("/v1/audio/speaker_profile", [](const httplib::Request&, httplib::Response& res) {
@@ -2399,8 +3360,8 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         res.set_content(sp.to_json(), "application/json");
     });
 
-    // POST /v1/audio/speech (Neural OuteTTS-0.3 + WavTokenizer-75 TTS -> 24 kHz PCM16 WAV, with legacy fallback)
-    svr.Post("/v1/audio/speech", [resolve, tts_cache](const httplib::Request& req, httplib::Response& res) {
+    // POST /v1/audio/speech (Neural OuteTTS-0.3 + WavTokenizer-75 TTS -> 24 kHz PCM16 WAV, with catalog auto-pairing & media URL)
+    svr.Post("/v1/audio/speech", [resolve, tts_cache, portal_sp, pool_ptr](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -2428,23 +3389,70 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         const uint64_t    seed        = static_cast<uint64_t>(std::max<int64_t>(0, body["seed"].as_int(42)));
         const std::string req_model   = body["model"].is_string() ? body["model"].as_string() : "";
         const std::string backend_req = body["backend"].is_string() ? body["backend"].as_string() : "";
+        const std::string resp_fmt    = body["response_format"].is_string() ? body["response_format"].as_string() : "wav";
 
-        // Check whether neural OuteTTS LLM + WavTokenizer GGUF paths were provided (request or env)
+        // Resolve OuteTTS LLM + WavTokenizer GGUF paths (explicit > catalog auto-pairing > env)
         std::string tts_llm_path = body["tts_model"].is_string() ? body["tts_model"].as_string() : "";
+        std::string voc_path     = body["vocoder"].is_string() ? body["vocoder"].as_string() : "";
         if (tts_llm_path.empty() && !req_model.empty() && std::filesystem::exists(req_model)) {
             tts_llm_path = req_model;
+        }
+        if ((tts_llm_path.empty() || voc_path.empty()) && !portal_sp->models_dir.empty()) {
+            const auto cat = scan_models_catalog(*portal_sp, pool_ptr);
+            CatalogModelItem citem;
+            if (!req_model.empty() && find_catalog_item(cat, req_model, citem) && citem.category == "tts") {
+                if (tts_llm_path.empty()) tts_llm_path = citem.path;
+                if (voc_path.empty())     voc_path     = citem.companions.vocoder_path;
+            } else if (!tts_llm_path.empty() && voc_path.empty()) {
+                for (const auto& h : cat.helpers) {
+                    if (h.role == "vocoder") { voc_path = h.path; break; }
+                }
+            }
         }
         if (tts_llm_path.empty()) {
             if (const char* env_m = std::getenv("LLMOO_TTS_MODEL")) tts_llm_path = env_m;
         }
-        std::string voc_path = body["vocoder"].is_string() ? body["vocoder"].as_string() : "";
         if (voc_path.empty()) {
             if (const char* env_v = std::getenv("LLMOO_TTS_VOCODER")) voc_path = env_v;
         }
 
+        auto finish_wav_response = [&](const std::string& wav_bytes,
+                                       const std::string& used_backend,
+                                       const std::string& profile_id,
+                                       double dur_sec,
+                                       double rtf) {
+            const std::string fname = portal_sp->media_store.save_bytes("aud", "wav", wav_bytes);
+            const std::string url   = fname.empty() ? std::string() : ("/api/v1/media/" + fname);
+            const std::string dl    = url.empty() ? std::string() : (url + "?download=1");
+            if (resp_fmt == "json" || resp_fmt == "url") {
+                std::ostringstream os;
+                os << "{\"url\":" << json_quote(url)
+                   << ",\"download_url\":" << json_quote(dl)
+                   << ",\"media_id\":" << json_quote(fname)
+                   << ",\"mime_type\":\"audio/wav\""
+                   << ",\"size_bytes\":" << wav_bytes.size()
+                   << ",\"voice\":" << json_quote(profile_id.empty() ? voice : profile_id)
+                   << ",\"model\":" << json_quote(req_model.empty() ? "tts" : req_model)
+                   << ",\"backend\":" << json_quote(used_backend)
+                   << ",\"duration_sec\":" << dur_sec
+                   << ",\"rtf\":" << rtf << "}";
+                res.set_content(os.str(), "application/json");
+                return;
+            }
+            res.set_header("Content-Disposition", "attachment; filename=\"speech.wav\"");
+            if (!url.empty()) {
+                res.set_header("X-LLMOO-Media-Url", url);
+                res.set_header("X-LLMOO-Download-Url", dl);
+            }
+            if (!used_backend.empty()) res.set_header("X-LLMOO-TTS-Backend", used_backend);
+            if (!profile_id.empty())   res.set_header("X-LLMOO-TTS-Profile", profile_id);
+            if (dur_sec > 0.0)         res.set_header("X-LLMOO-TTS-Duration", std::to_string(dur_sec));
+            if (rtf > 0.0)             res.set_header("X-LLMOO-TTS-RTF", std::to_string(rtf));
+            res.set_content(wav_bytes, "audio/wav");
+        };
+
         if (!tts_llm_path.empty() && !voc_path.empty() &&
             std::filesystem::exists(tts_llm_path) && std::filesystem::exists(voc_path)) {
-            // Resolve SpeakerProfile from speaker_profile_path / ref_wav_b64 / voice_prompt / voice preset
             media::SpeakerProfile prof;
             std::string sp_err;
             if (body["speaker_profile_path"].is_string() && !body["speaker_profile_path"].as_string().empty()) {
@@ -2476,18 +3484,22 @@ void register_openai_routes_impl(httplib::Server&                      svr,
             }
 
             std::lock_guard<std::mutex> lk(tts_cache->mu);
+            auto& tpipe = tts_cache->ensure_pipe();
             std::string err;
-            if (!tts_cache->pipe.is_llm_loaded() || tts_cache->llm_path != tts_llm_path || tts_cache->backend != backend_req) {
-                if (!tts_cache->pipe.init_llm(tts_llm_path, 4096, backend_req, &err)) {
+            if (!tpipe.is_llm_loaded() || tts_cache->llm_path != tts_llm_path || tts_cache->backend != backend_req) {
+                if (!tpipe.init_llm(tts_llm_path, 4096, backend_req, &err)) {
                     res.status = 500;
                     res.set_content(make_error_json("OuteTTS LLM load failed: " + err, "server_error"), "application/json");
                     return;
                 }
                 tts_cache->llm_path = tts_llm_path;
+                tts_cache->model_id = req_model.empty() ? std::filesystem::path(tts_llm_path).filename().string() : req_model;
                 tts_cache->backend  = backend_req;
+                std::error_code f_ec;
+                tts_cache->weight_bytes = static_cast<size_t>(std::filesystem::file_size(tts_llm_path, f_ec));
             }
-            if (!tts_cache->pipe.is_vocoder_loaded() || tts_cache->vocoder_path != voc_path) {
-                if (!tts_cache->pipe.init_vocoder(voc_path, &err)) {
+            if (!tpipe.is_vocoder_loaded() || tts_cache->vocoder_path != voc_path) {
+                if (!tpipe.init_vocoder(voc_path, &err)) {
                     res.status = 500;
                     res.set_content(make_error_json("WavTokenizer vocoder load failed: " + err, "server_error"), "application/json");
                     return;
@@ -2496,32 +3508,28 @@ void register_openai_routes_impl(httplib::Server&                      svr,
             }
 
             media::TtsSynthesisRequest treq;
-            treq.text               = text;
-            treq.speaker            = prof;
+            treq.text                = text;
+            treq.speaker             = prof;
             treq.use_speaker_profile = !body["no_speaker"].as_bool(false);
-            treq.temperature        = temperature;
-            treq.top_k              = top_k;
-            treq.top_p              = top_p;
-            treq.repetition_penalty = rep_pen;
-            treq.seed               = seed;
-            treq.speed              = speed;
+            treq.temperature         = temperature;
+            treq.top_k               = top_k;
+            treq.top_p               = top_p;
+            treq.repetition_penalty  = rep_pen;
+            treq.seed                = seed;
+            treq.speed               = speed;
 
             media::TtsSynthesisResult tres;
-            if (!tts_cache->pipe.synthesize(treq, tres, &err)) {
+            if (!tpipe.synthesize(treq, tres, &err)) {
                 res.status = 500;
                 res.set_content(make_error_json("Neural TTS synthesis failed: " + err, "server_error"), "application/json");
                 return;
             }
-            res.set_header("Content-Disposition", "attachment; filename=\"speech.wav\"");
-            res.set_header("X-LLMOO-TTS-Backend", tres.stats.backend_name);
-            res.set_header("X-LLMOO-TTS-Profile", prof.profile_id);
-            res.set_header("X-LLMOO-TTS-Duration", std::to_string(tres.stats.audio_duration_sec));
-            res.set_header("X-LLMOO-TTS-RTF", std::to_string(tres.stats.rtf));
-            res.set_content(tres.wav_bytes, "audio/wav");
+            finish_wav_response(tres.wav_bytes, tres.stats.backend_name, prof.profile_id,
+                                tres.stats.audio_duration_sec, tres.stats.rtf);
             return;
         }
 
-        // Legacy lightweight fallback when OuteTTS/WavTokenizer GGUFs are not configured
+        // Lightweight fallback when OuteTTS/WavTokenizer GGUFs are not configured
         std::vector<float> mel_frames;
         int n_frames = 0;
         if (auto target = resolve(req_model)) {
@@ -2539,8 +3547,8 @@ void register_openai_routes_impl(httplib::Server&                      svr,
             }
         }
         std::string wav = media::synthesize_speech_wav(text, mel_frames, n_frames, voice, speed, 16000);
-        res.set_header("Content-Disposition", "attachment; filename=\"speech.wav\"");
-        res.set_content(wav, "audio/wav");
+        const double dur_sec = (wav.size() > 44) ? (static_cast<double>(wav.size() - 44) / (16000.0 * 2.0)) : 0.0;
+        finish_wav_response(wav, "dsp", voice, dur_sec, 0.0);
     });
 
     // POST /v1/audio/voice_conversion (Voice Converter -> PCM16 WAV or JSON audio_b64)
@@ -2585,8 +3593,8 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         }
     });
 
-    // POST /v1/images/generations (Text-to-Image DiT -> PNG b64_json)
-    svr.Post("/v1/images/generations", [resolve](const httplib::Request& req, httplib::Response& res) {
+    // POST /v1/images/generations (Text-to-Image DiT -> PNG b64_json + downloadable /api/v1/media/<id> URL)
+    svr.Post("/v1/images/generations", [resolve, portal_sp](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -2601,7 +3609,7 @@ void register_openai_routes_impl(httplib::Server&                      svr,
             return;
         }
 
-        const std::string prompt = body["prompt"].as_string();
+        const std::string prompt    = body["prompt"].as_string();
         const std::string req_model = body["model"].is_string() ? body["model"].as_string() : "";
         auto target = resolve(req_model);
         const int n_images = std::max(1, std::min(4, static_cast<int>(body["n"].as_int(1))));
@@ -2609,6 +3617,7 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         if (body["size"].is_string()) {
             const std::string sz = body["size"].as_string();
             auto xpos = sz.find('x');
+            if (xpos == std::string::npos) xpos = sz.find('*');
             if (xpos != std::string::npos) {
                 int w = std::atoi(sz.substr(0, xpos).c_str());
                 int h = std::atoi(sz.substr(xpos + 1).c_str());
@@ -2618,15 +3627,20 @@ void register_openai_routes_impl(httplib::Server&                      svr,
                 }
             }
         }
+        if (body["width"].is_number())  width  = std::clamp(static_cast<int>(body["width"].as_int(width)), 16, 1024);
+        if (body["height"].is_number()) height = std::clamp(static_cast<int>(body["height"].as_int(height)), 16, 1024);
 
-        // Deterministic prompt hash seed -> latent patches -> image_gen.oom DiT model -> RGB PNG
+        // Deterministic prompt hash seed (+ optional explicit seed) -> latent patches -> image_gen.oom DiT -> RGB PNG
         uint64_t seed = 1469598103934665603ULL;
         for (unsigned char c : prompt) {
             seed ^= c;
             seed *= 1099511628211ULL;
         }
+        if (body["seed"].is_number() && body["seed"].as_int(0) > 0) {
+            seed ^= static_cast<uint64_t>(body["seed"].as_int(0)) * 0x9e3779b97f4a7c15ULL;
+        }
 
-        const int grid_w = 4, grid_h = 4, patch_sz = 4; // 16 patches x 48 RGB floats = 16x16 native -> bilinear to WxH
+        const int grid_w = 4, grid_h = 4, patch_sz = 4;
         const int n_patches = grid_w * grid_h;
         const int in_dim = 16;
 
@@ -2648,6 +3662,7 @@ void register_openai_routes_impl(httplib::Server&                      svr,
             bool ran_loaded = false;
             if (target) {
                 target.touch();
+                auto inflight = target.enter_inflight();
                 std::lock_guard<std::mutex> lk(*target.mu);
                 if (target.model->config().arch == "image_gen" || target.model->config().arch == "dit") {
                     const int m_in = target.model->config().get_int("input_dim", in_dim);
@@ -2672,18 +3687,36 @@ void register_openai_routes_impl(httplib::Server&                      svr,
                 }
             }
 
+            // Expand patch output cleanly if loaded DiT uses compact latent patch_dim != 48
+            const size_t expected_rgb_elems = static_cast<size_t>(n_patches) * static_cast<size_t>(patch_sz * patch_sz * 3);
+            if (!patch_out.empty() && patch_out.size() < expected_rgb_elems) {
+                std::vector<float> expanded(expected_rgb_elems, 0.5f);
+                for (size_t k = 0; k < expected_rgb_elems; ++k) {
+                    expanded[k] = patch_out[k % patch_out.size()];
+                }
+                patch_out = std::move(expanded);
+            }
+
             auto rgb = media::patches_to_rgb_image(patch_out, grid_w, grid_h, patch_sz, width, height);
             std::string png = media::encode_rgb_png(rgb, width, height);
+            const std::string fname = portal_sp->media_store.save_bytes("img", "png", png);
+            const std::string url   = fname.empty() ? std::string() : ("/api/v1/media/" + fname);
+            const std::string dl    = url.empty() ? std::string() : (url + "?download=1");
             if (img_i > 0) os << ",";
             os << "{\"b64_json\":" << json_quote(media::base64_encode(png))
+               << ",\"url\":" << json_quote(url)
+               << ",\"download_url\":" << json_quote(dl)
+               << ",\"media_id\":" << json_quote(fname)
+               << ",\"width\":" << width
+               << ",\"height\":" << height
                << ",\"revised_prompt\":" << json_quote(prompt) << "}";
         }
         os << "]}";
         res.set_content(os.str(), "application/json");
     });
 
-    // POST /v1/videos/generations (Unified Wan2.1 & LTX-Video-2B Text-to-Video + Single-Frame Text-to-Image)
-    svr.Post("/v1/videos/generations", [resolve](const httplib::Request& req, httplib::Response& res) {
+    // POST /v1/videos/generations (Unified Wan2.1 & LTX-Video-2B + auto-companion pairing + reference_images + playable /api/v1/media/<id> URL)
+    svr.Post("/v1/videos/generations", [resolve, portal_sp, pool_ptr, prompt_limits_sp](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -2705,10 +3738,34 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         const std::string req_fmt    = body["format"].is_string() ? body["format"].as_string() : "";
         const std::string req_sched  = body["scheduler"].is_string() ? body["scheduler"].as_string() : "";
         const bool        distilled  = body["distilled"].as_bool(req_sched == "ltx_distilled" || req_sched == "distilled");
-        auto target = resolve(req_model);
+
+        std::string dit_path = body["dit_path"].is_string()
+                                   ? body["dit_path"].as_string()
+                                   : (body["model_path"].is_string() ? body["model_path"].as_string() : "");
+        std::string t5_path  = body["t5_path"].is_string() ? body["t5_path"].as_string() : "";
+        std::string vae_path = body["vae_path"].is_string() ? body["vae_path"].as_string() : "";
+        const std::string pref_be = body["backend"].is_string() ? body["backend"].as_string() : "";
+
+        // Auto-pair DiT + T5 + VAE from --models-dir catalog when omitted
+        if ((dit_path.empty() || t5_path.empty() || vae_path.empty()) && !portal_sp->models_dir.empty()) {
+            const auto cat = scan_models_catalog(*portal_sp, pool_ptr);
+            CatalogModelItem citem;
+            if (!req_model.empty() && find_catalog_item(cat, req_model, citem) && citem.category == "video") {
+                if (dit_path.empty()) dit_path = citem.path;
+                if (t5_path.empty())  t5_path  = citem.companions.t5_path;
+                if (vae_path.empty()) vae_path = citem.companions.vae_path;
+            }
+        }
+        if (dit_path.empty() && !req_model.empty() && std::filesystem::exists(req_model) &&
+            classify_model_category(req_model) == "video") {
+            dit_path = req_model;
+        }
+
+        auto target = dit_path.empty() ? resolve(req_model) : ResolvedTarget{};
 
         bool use_ltx = (!req_arch.empty() && VideoArchSpec::is_ltx_arch_name(req_arch)) ||
-                       (req_arch.empty() && VideoArchSpec::is_ltx_arch_name(req_model));
+                       (req_arch.empty() && (VideoArchSpec::is_ltx_arch_name(req_model) ||
+                                             VideoArchSpec::is_ltx_arch_name(dit_path)));
         ModelConfig loaded_video_cfg;
         bool has_loaded_video_cfg = false;
         if (target) {
@@ -2749,53 +3806,8 @@ void register_openai_routes_impl(httplib::Server&                      svr,
                 }
             }
         }
-
-        VideoPipeline pipeline(vspec);
-        std::string err;
-        const std::string dit_path = body["dit_path"].is_string()
-                                         ? body["dit_path"].as_string()
-                                         : (body["model_path"].is_string() ? body["model_path"].as_string() : "");
-        const std::string t5_path  = body["t5_path"].is_string() ? body["t5_path"].as_string() : "";
-        const std::string vae_path = body["vae_path"].is_string() ? body["vae_path"].as_string() : "";
-        const std::string pref_be  = body["backend"].is_string() ? body["backend"].as_string() : "";
-
-        if (!dit_path.empty() && std::filesystem::exists(dit_path)) {
-            if (!pipeline.init_dit(dit_path, pref_be, &err)) {
-                res.status = 500;
-                res.set_content(make_error_json("Real Video DiT init failed: " + err, "server_error"), "application/json");
-                return;
-            }
-            if (!t5_path.empty() && std::filesystem::exists(t5_path)) {
-                (void)pipeline.init_t5(t5_path, &err);
-            }
-            if (!vae_path.empty() && std::filesystem::exists(vae_path)) {
-                (void)pipeline.init_vae(vae_path, &err);
-            }
-        } else {
-            ModelConfig vcfg;
-            if (has_loaded_video_cfg &&
-                ((use_ltx && VideoArchSpec::is_ltx_arch_name(loaded_video_cfg.arch)) ||
-                 (!use_ltx && !VideoArchSpec::is_ltx_arch_name(loaded_video_cfg.arch)))) {
-                vcfg = loaded_video_cfg;
-            } else {
-                vcfg.arch = vspec.oom_arch;
-                vcfg.set("n_embd", 64);
-                vcfg.set("n_layer", 2);
-                vcfg.set("n_head", 4);
-                vcfg.set("head_dim", 16);
-                vcfg.set("n_ff", 128);
-                vcfg.set("patch_in_dim", use_ltx ? 128 : 64);
-                vcfg.set("patch_out_dim", use_ltx ? 128 : 64);
-                vcfg.set("time_dim", 64);
-                vcfg.set("text_dim", 64);
-                vcfg.set("rope_base", 10000.0);
-            }
-            if (!pipeline.init_dit_synthetic(vcfg, seed, pref_be, &err)) {
-                res.status = 500;
-                res.set_content(make_error_json("Video pipeline init failed: " + err, "server_error"), "application/json");
-                return;
-            }
-        }
+        if (body["width"].is_number())  width  = std::clamp(static_cast<int>(body["width"].as_int(width)), 16, 1280);
+        if (body["height"].is_number()) height = std::clamp(static_cast<int>(body["height"].as_int(height)), 16, 1280);
 
         VideoGenerationRequest vreq;
         vreq.prompt                    = prompt;
@@ -2821,6 +3833,24 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         }
         vreq.seed = seed;
 
+        // Model-adaptive prompt limit (default 4096, configurable per-model via /api/v1/prompt_limits)
+        const int resolved_prompt_lim = prompt_limits_sp->resolve_for_model(
+            !req_model.empty() ? req_model : (!dit_path.empty() ? dit_path : vspec.oom_arch));
+        apply_video_prompt_limit_compat(vreq, resolved_prompt_lim);
+
+        // Optional reference_images[] (local paths or base64 data URLs)
+        std::vector<std::string> resolved_refs;
+        if (body["reference_images"].is_array()) {
+            for (const auto& ritem : body["reference_images"].as_array()) {
+                if (!ritem.is_string() || ritem.as_string().empty()) continue;
+                const std::string rp = portal_sp->media_store.resolve_reference_image(ritem.as_string());
+                if (!rp.empty()) resolved_refs.push_back(rp);
+            }
+        }
+        if (!resolved_refs.empty()) {
+            apply_video_reference_images_compat(vreq, resolved_refs);
+        }
+
         // Optional boundary-latent continuity conditioning via file path or raw float32 base64
         auto decode_lat_b64 = [](const std::string& b64, std::vector<float>& dst) -> bool {
             std::string raw;
@@ -2841,11 +3871,73 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         }
 
         VideoGenerationResult vres;
-        if (!pipeline.generate(vreq, vres, &err)) {
-            res.status = 500;
-            res.set_content(make_error_json("Video generation failed: " + err, "server_error"), "application/json");
-            return;
+        std::string err;
+        if (!dit_path.empty() && std::filesystem::exists(dit_path)) {
+            auto vc = portal_sp->video_cache;
+            std::lock_guard<std::mutex> lk(vc->mu);
+            const bool need_reload = !vc->is_loaded() || vc->dit_path != dit_path ||
+                                     vc->t5_path != t5_path || vc->vae_path != vae_path ||
+                                     vc->backend != pref_be;
+            if (need_reload) {
+                auto pipe = std::make_unique<VideoPipeline>(vspec);
+                if (!pipe->init_dit(dit_path, pref_be, &err)) {
+                    res.status = 500;
+                    res.set_content(make_error_json("Real Video DiT init failed: " + err, "server_error"), "application/json");
+                    return;
+                }
+                if (!t5_path.empty() && std::filesystem::exists(t5_path)) {
+                    (void)pipe->init_t5(t5_path, &err);
+                }
+                if (!vae_path.empty() && std::filesystem::exists(vae_path)) {
+                    (void)pipe->init_vae(vae_path, &err);
+                }
+                vc->pipe      = std::move(pipe);
+                vc->dit_path  = dit_path;
+                vc->t5_path   = t5_path;
+                vc->vae_path  = vae_path;
+                vc->backend   = pref_be;
+                vc->model_id  = req_model.empty() ? std::filesystem::path(dit_path).filename().string() : req_model;
+                vc->arch_name = vspec.oom_arch;
+                std::error_code f_ec;
+                vc->weight_bytes = static_cast<size_t>(std::filesystem::file_size(dit_path, f_ec));
+            }
+            if (!vc->pipe->generate(vreq, vres, &err)) {
+                res.status = 500;
+                res.set_content(make_error_json("Video generation failed: " + err, "server_error"), "application/json");
+                return;
+            }
+        } else {
+            VideoPipeline pipeline(vspec);
+            ModelConfig vcfg;
+            if (has_loaded_video_cfg &&
+                ((use_ltx && VideoArchSpec::is_ltx_arch_name(loaded_video_cfg.arch)) ||
+                 (!use_ltx && !VideoArchSpec::is_ltx_arch_name(loaded_video_cfg.arch)))) {
+                vcfg = loaded_video_cfg;
+            } else {
+                vcfg.arch = vspec.oom_arch;
+                vcfg.set("n_embd", 64);
+                vcfg.set("n_layer", 2);
+                vcfg.set("n_head", 4);
+                vcfg.set("head_dim", 16);
+                vcfg.set("n_ff", 128);
+                vcfg.set("patch_in_dim", use_ltx ? 128 : 64);
+                vcfg.set("patch_out_dim", use_ltx ? 128 : 64);
+                vcfg.set("time_dim", 64);
+                vcfg.set("text_dim", 64);
+                vcfg.set("rope_base", 10000.0);
+            }
+            if (!pipeline.init_dit_synthetic(vcfg, seed, pref_be, &err)) {
+                res.status = 500;
+                res.set_content(make_error_json("Video pipeline init failed: " + err, "server_error"), "application/json");
+                return;
+            }
+            if (!pipeline.generate(vreq, vres, &err)) {
+                res.status = 500;
+                res.set_content(make_error_json("Video generation failed: " + err, "server_error"), "application/json");
+                return;
+            }
         }
+
         if (body["save_head_latent"].is_string() && !body["save_head_latent"].as_string().empty()) {
             (void)VideoPipeline::save_latent_slice_file(body["save_head_latent"].as_string(), vres.first_latent_slice,
                                                         vres.latent_h, vres.latent_w, vres.latent_c);
@@ -2855,8 +3947,9 @@ void register_openai_routes_impl(httplib::Server&                      svr,
                                                         vres.latent_h, vres.latent_w, vres.latent_c);
         }
 
-        // Encode to requested format (default: avi for multi-frame zero-dep portability, png for frames==1)
-        media::VideoFormat vfmt = (frames == 1 && req_fmt.empty()) ? media::VideoFormat::Png : media::VideoFormat::Avi;
+        // Encode to requested format (default: png for frames==1, mp4 via ffmpeg with AVI fallback for multi-frame)
+        media::VideoFormat vfmt = (frames == 1 && req_fmt.empty()) ? media::VideoFormat::Png
+                                  : (req_fmt.empty() ? media::VideoFormat::Mp4 : media::VideoFormat::Avi);
         if (req_fmt == "gif")      vfmt = media::VideoFormat::Gif;
         else if (req_fmt == "y4m") vfmt = media::VideoFormat::Y4m;
         else if (req_fmt == "mp4") vfmt = media::VideoFormat::Mp4;
@@ -2887,16 +3980,23 @@ void register_openai_routes_impl(httplib::Server&                      svr,
         }
 
         const std::string fmt_name = std::string(media::video_format_ext(vfmt)).substr(1);
-        const bool return_latents = body["return_latents"].as_bool(false);
+        const std::string fname    = portal_sp->media_store.save_bytes("vid", fmt_name, payload_bytes);
+        const std::string url      = fname.empty() ? std::string() : ("/api/v1/media/" + fname);
+        const std::string dl       = url.empty() ? std::string() : (url + "?download=1");
+        const bool return_latents  = body["return_latents"].as_bool(false);
         std::ostringstream os;
         os << "{\"created\":" << unix_timestamp_now()
            << ",\"data\":[{\"b64_json\":" << json_quote(media::base64_encode(payload_bytes))
+           << ",\"url\":" << json_quote(url)
+           << ",\"download_url\":" << json_quote(dl)
+           << ",\"media_id\":" << json_quote(fname)
            << ",\"format\":" << json_quote(fmt_name)
            << ",\"mime_type\":" << json_quote(media::video_format_mime_type(vfmt))
            << ",\"width\":" << vres.width
            << ",\"height\":" << vres.height
            << ",\"frames\":" << vres.num_frames
            << ",\"fps\":" << vres.fps
+           << ",\"reference_images_count\":" << resolved_refs.size()
            << ",\"revised_prompt\":" << json_quote(prompt);
         if (return_latents && !vres.first_latent_slice.empty() && !vres.last_latent_slice.empty()) {
             const std::string first_raw(reinterpret_cast<const char*>(vres.first_latent_slice.data()),
@@ -2948,48 +4048,151 @@ void register_openai_routes(httplib::Server& svr, OpenAiServerContext& ctx) {
     ModelsListFn list_fn = [&ctx]() -> std::vector<std::string> {
         return {ctx.model_id};
     };
-    std::shared_ptr<RequestTraceRecorder> rec_sp;
-    if (ctx.recorder) {
-        rec_sp = std::shared_ptr<RequestTraceRecorder>(ctx.recorder, [](RequestTraceRecorder*) {});
-    } else {
-        rec_sp = std::make_shared<RequestTraceRecorder>();
-    }
-    register_openai_routes_impl(svr, std::move(resolver), std::move(list_fn), nullptr, std::move(rec_sp));
+    std::shared_ptr<RequestTraceRecorder> rec_sp =
+        ctx.recorder ? std::shared_ptr<RequestTraceRecorder>(ctx.recorder, [](RequestTraceRecorder*) {})
+                     : std::make_shared<RequestTraceRecorder>();
+    std::shared_ptr<KvCacheController> kv_sp =
+        ctx.kv_cache ? std::shared_ptr<KvCacheController>(ctx.kv_cache, [](KvCacheController*) {})
+                     : std::make_shared<KvCacheController>();
+    std::shared_ptr<PromptLimitController> pl_sp =
+        ctx.prompt_limits ? std::shared_ptr<PromptLimitController>(ctx.prompt_limits, [](PromptLimitController*) {})
+                          : std::make_shared<PromptLimitController>();
+    auto portal_sp = std::make_shared<PortalRuntimeState>();
+    register_openai_routes_impl(svr, std::move(resolver), std::move(list_fn), nullptr,
+                                std::move(rec_sp), std::move(kv_sp), std::move(portal_sp), std::move(pl_sp));
 }
 
-void register_server_pool_routes(httplib::Server&      svr,
-                                 ServerModelPool&      pool,
-                                 RequestTraceRecorder* recorder) {
-    TargetResolver resolver = [&pool](const std::string& req_model) -> ResolvedTarget {
+void register_server_pool_routes(httplib::Server&           svr,
+                                 ServerModelPool&           pool,
+                                 RequestTraceRecorder*      recorder,
+                                 const ServerPortalOptions* portal_opts) {
+    std::shared_ptr<RequestTraceRecorder> rec_sp =
+        recorder ? std::shared_ptr<RequestTraceRecorder>(recorder, [](RequestTraceRecorder*) {})
+                 : std::make_shared<RequestTraceRecorder>();
+    std::shared_ptr<KvCacheController> kv_sp =
+        (portal_opts && portal_opts->kv_cache)
+            ? std::shared_ptr<KvCacheController>(portal_opts->kv_cache, [](KvCacheController*) {})
+            : std::make_shared<KvCacheController>();
+    std::shared_ptr<PromptLimitController> pl_sp =
+        (portal_opts && portal_opts->prompt_limits)
+            ? std::shared_ptr<PromptLimitController>(portal_opts->prompt_limits, [](PromptLimitController*) {})
+            : std::make_shared<PromptLimitController>();
+    auto portal_sp = std::make_shared<PortalRuntimeState>(
+        portal_opts ? portal_opts->models_dir : std::string(),
+        portal_opts ? portal_opts->media_temp_dir : std::string());
+
+    // Keep pool's default KV cache policy strictly synchronized with KvCacheController (default OFF)
+    pool.apply_kv_cache_dir(kv_sp->cache_dir());
+
+    auto resolve_llmooc_model_path = [](const std::string& p, int& io_max_ctx, std::string* out_err) -> std::string {
+        const std::string low = to_lower_ascii_str(p);
+        const bool is_art = (low.size() >= 7 && low.compare(low.size() - 7, 7, ".llmooc") == 0) ||
+                            is_aot_artifact_file(p);
+        if (!is_art) return p;
+        AotArtifact art;
+        if (!load_aot_artifact(p, art, out_err)) return {};
+        if (art.options.max_ctx > io_max_ctx) io_max_ctx = art.options.max_ctx;
+        std::string bound = art.manifest.model_path_hint;
+        if (!bound.empty() && !std::filesystem::exists(bound)) {
+            auto rel = std::filesystem::path(p).parent_path() / bound;
+            if (std::filesystem::exists(rel)) bound = rel.string();
+        }
+        if (bound.empty() && out_err) {
+            *out_err = "Compiled artifact '" + p + "' has no bound model_path_hint";
+        }
+        return bound;
+    };
+
+    TargetResolver resolver = [&pool, portal_sp, kv_sp, pl_sp, resolve_llmooc_model_path](const std::string& req_model) -> ResolvedTarget {
+        if (!req_model.empty()) {
+            // 1. Instant hit if already loaded in pool
+            if (auto loaded = pool.find_loaded_model(req_model); loaded && loaded->model) {
+                return ResolvedTarget{loaded->model.get(), &loaded->exec_mu, loaded->model_id, loaded, &pool};
+            }
+            // 2. On-demand auto-load from --models-dir catalog (or direct file path) for LLM / Image models
+            std::string auto_path;
+            std::string auto_id = req_model;
+            if (!portal_sp->models_dir.empty()) {
+                const auto cat = scan_models_catalog(*portal_sp, &pool);
+                CatalogModelItem citem;
+                if (find_catalog_item(cat, req_model, citem) &&
+                    (citem.category == "llm" || citem.category == "image") &&
+                    !citem.path.empty()) {
+                    auto_path = citem.path;
+                    auto_id   = citem.id;
+                }
+            }
+            if (auto_path.empty()) {
+                std::error_code ec;
+                if (std::filesystem::exists(req_model, ec)) {
+                    const std::string cat = classify_model_category(req_model);
+                    if (cat == "llm" || cat == "image") {
+                        auto_path = req_model;
+                        auto_id   = std::filesystem::path(req_model).filename().string();
+                    }
+                }
+            }
+            if (!auto_path.empty()) {
+                int target_ctx = std::max(4096, pl_sp->resolve_for_model(auto_id));
+                std::string aerr;
+                std::string eff_path = resolve_llmooc_model_path(auto_path, target_ctx, &aerr);
+                if (!eff_path.empty()) {
+                    ModelLoadRequest lreq;
+                    lreq.model_path   = eff_path;
+                    lreq.model_id     = auto_id;
+                    lreq.max_ctx      = target_ctx;
+                    lreq.kv_cache_dir = kv_sp->cache_dir();
+                    std::string out_id;
+                    bool reused = false;
+                    if (pool.load_model(lreq, out_id, reused, nullptr)) {
+                        if (auto loaded = pool.find_loaded_model(out_id); loaded && loaded->model) {
+                            return ResolvedTarget{loaded->model.get(), &loaded->exec_mu, loaded->model_id, loaded, &pool};
+                        }
+                    }
+                }
+            }
+        }
+        // 3. Fallback to default loaded model in pool (OpenAI compatibility)
         auto entry = pool.resolve_model(req_model);
         if (!entry || !entry->model) return ResolvedTarget{};
         return ResolvedTarget{entry->model.get(), &entry->exec_mu, entry->model_id, entry, &pool};
     };
-    ModelsListFn list_fn = [&pool]() -> std::vector<std::string> {
+
+    ModelsListFn list_fn = [&pool, portal_sp]() -> std::vector<std::string> {
         std::vector<std::string> ids;
-        for (const auto& s : pool.list_models()) ids.push_back(s.model_id);
+        std::unordered_set<std::string> seen;
+        for (const auto& s : pool.list_models()) {
+            if (seen.insert(s.model_id).second) ids.push_back(s.model_id);
+        }
+        if (!portal_sp->models_dir.empty()) {
+            for (const auto& cm : scan_models_catalog(*portal_sp, &pool).models) {
+                if (seen.insert(cm.id).second) ids.push_back(cm.id);
+            }
+        }
         return ids;
     };
-    std::shared_ptr<RequestTraceRecorder> rec_sp;
-    if (recorder) {
-        rec_sp = std::shared_ptr<RequestTraceRecorder>(recorder, [](RequestTraceRecorder*) {});
-    } else {
-        rec_sp = std::make_shared<RequestTraceRecorder>();
-    }
 
-    // 1. Mount all standard OpenAI, Trace Recorder & Shared-Prefix routes backed by the multi-model pool
-    register_openai_routes_impl(svr, std::move(resolver), std::move(list_fn), &pool, std::move(rec_sp));
+    // 1. Mount all standard OpenAI, Trace Recorder, KV Cache, Prompt Limits, Catalog, Media & Shared-Prefix routes
+    register_openai_routes_impl(svr, std::move(resolver), std::move(list_fn), &pool,
+                                rec_sp, kv_sp, portal_sp, pl_sp);
 
-    // 2. Self-Contained HTML Control Dashboard (GET / and GET /admin)
-    auto serve_dashboard = [](const httplib::Request&, httplib::Response& res) {
+    // 2. Self-Contained Zero-CDN Web Portals:
+    //    - GET / & GET /chat -> Unified Multimodal Chat & Generation Workspace
+    //    - GET /admin        -> Loaded-Models & KV-Cache Admin Console
+    auto serve_chat_portal = [](const httplib::Request&, httplib::Response& res) {
+        res.set_content(kMultimodalChatHtml, "text/html; charset=utf-8");
+    };
+    auto serve_admin_dashboard = [](const httplib::Request&, httplib::Response& res) {
         res.set_content(kAdminDashboardHtml, "text/html; charset=utf-8");
     };
-    svr.Get("/", serve_dashboard);
-    svr.Get("/admin", serve_dashboard);
+    svr.Get("/", serve_chat_portal);
+    svr.Get("/chat", serve_chat_portal);
+    svr.Get("/admin", serve_admin_dashboard);
 
     // 3. GET /api/v1/health
-    svr.Get("/api/v1/health", [&pool](const httplib::Request&, httplib::Response& res) {
-        const auto h = pool.health_snapshot();
+    svr.Get("/api/v1/health", [&pool, kv_sp, portal_sp, pl_sp](const httplib::Request&, httplib::Response& res) {
+        const auto h    = pool.health_snapshot();
+        const auto kvst = kv_sp->status();
         std::ostringstream os;
         os << "{\"status\":\"ok\""
            << ",\"pid\":" << h.pid
@@ -3007,24 +4210,34 @@ void register_server_pool_routes(httplib::Server&      svr,
            << ",\"started_at\":" << h.started_at
            << ",\"uptime_sec\":" << h.uptime_sec
            << ",\"serving_schedule_supported\":" << (h.serving_schedule_supported ? "true" : "false")
+           << ",\"kv_cache_enabled\":" << (kvst.enabled ? "true" : "false")
+           << ",\"kv_cache_dir\":" << json_quote(kvst.cache_dir)
+           << ",\"default_max_prompt_tokens\":" << pl_sp->default_limit()
+           << ",\"models_dir\":" << json_quote(portal_sp->models_dir)
            << "}";
         res.set_content(os.str(), "application/json");
     });
 
     // 4. GET /api/v1/models
-    svr.Get("/api/v1/models", [&pool](const httplib::Request&, httplib::Response& res) {
+    svr.Get("/api/v1/models", [&pool, portal_sp, pl_sp](const httplib::Request&, httplib::Response& res) {
         const auto list = pool.list_models();
         std::ostringstream os;
         os << "{\"default_ttl_seconds\":" << pool.default_ttl_seconds() << ",\"models\":[";
+        bool first_entry = true;
         for (size_t i = 0; i < list.size(); ++i) {
             const auto& m = list[i];
-            if (i > 0) os << ",";
+            if (!first_entry) os << ",";
+            first_entry = false;
+            std::string cat = classify_model_category(m.model_path.empty() ? m.model_id : m.model_path, m.arch);
+            if (cat == "helper") cat = "llm";
             os << "{\"model_id\":" << json_quote(m.model_id)
+               << ",\"category\":" << json_quote(cat)
                << ",\"model_path\":" << json_quote(m.model_path)
                << ",\"oom_path\":" << json_quote(m.oom_path)
                << ",\"backend\":" << json_quote(m.backend)
                << ",\"arch\":" << json_quote(m.arch)
                << ",\"n_ctx\":" << m.n_ctx
+               << ",\"max_prompt_tokens\":" << pl_sp->resolve_for_model(m.model_id)
                << ",\"vocab_size\":" << m.vocab_size
                << ",\"weight_bytes\":" << m.weight_bytes
                << ",\"cache_bytes\":" << m.cache_bytes
@@ -3034,6 +4247,7 @@ void register_server_pool_routes(httplib::Server&      svr,
                << ",\"serving_schedule\":" << (m.serving_schedule ? "true" : "false")
                << ",\"status\":" << json_quote(m.status)
                << ",\"active_leases\":" << m.active_leases
+               << ",\"active_inflight\":" << m.active_inflight
                << ",\"client_pids\":[";
             for (size_t k = 0; k < m.client_pids.size(); ++k) {
                 if (k > 0) os << ",";
@@ -3052,12 +4266,65 @@ void register_server_pool_routes(httplib::Server&      svr,
                << ",\"request_count\":" << m.request_count
                << "}";
         }
+        // Also surface any loaded cached Video / TTS media pipelines so /admin displays & unloads them live
+        if (portal_sp->video_cache) {
+            std::lock_guard<std::mutex> lk(portal_sp->video_cache->mu);
+            if (portal_sp->video_cache->is_loaded()) {
+                if (!first_entry) os << ",";
+                first_entry = false;
+                const auto& vc = *portal_sp->video_cache;
+                os << "{\"model_id\":" << json_quote(vc.model_id)
+                   << ",\"kind\":\"media_pipeline\""
+                   << ",\"category\":\"video\""
+                   << ",\"model_path\":" << json_quote(vc.dit_path)
+                   << ",\"oom_path\":\"\""
+                   << ",\"backend\":" << json_quote(vc.pipe->backend_name())
+                   << ",\"arch\":" << json_quote(vc.arch_name)
+                   << ",\"n_ctx\":0"
+                   << ",\"max_prompt_tokens\":" << pl_sp->resolve_for_model(vc.model_id)
+                   << ",\"vocab_size\":0"
+                   << ",\"weight_bytes\":" << vc.weight_bytes
+                   << ",\"cache_bytes\":0"
+                   << ",\"vram_bytes\":" << vc.weight_bytes
+                   << ",\"pinned\":false,\"has_mtp\":false,\"serving_schedule\":false"
+                   << ",\"status\":\"idle_cached\",\"active_leases\":0,\"active_inflight\":0"
+                   << ",\"client_pids\":[],\"client_cmds\":[]"
+                   << ",\"ttl_seconds\":" << pool.default_ttl_seconds()
+                   << ",\"remaining_ttl_sec\":-1,\"loaded_at\":0,\"last_used_at\":0,\"idle_since\":0,\"request_count\":0}";
+            }
+        }
+        if (portal_sp->tts_cache) {
+            std::lock_guard<std::mutex> lk(portal_sp->tts_cache->mu);
+            if (portal_sp->tts_cache->is_loaded()) {
+                if (!first_entry) os << ",";
+                first_entry = false;
+                const auto& tc = *portal_sp->tts_cache;
+                os << "{\"model_id\":" << json_quote(tc.model_id)
+                   << ",\"kind\":\"media_pipeline\""
+                   << ",\"category\":\"tts\""
+                   << ",\"model_path\":" << json_quote(tc.llm_path)
+                   << ",\"oom_path\":\"\""
+                   << ",\"backend\":" << json_quote(tc.backend.empty() ? "auto" : tc.backend)
+                   << ",\"arch\":\"outetts\""
+                   << ",\"n_ctx\":4096"
+                   << ",\"max_prompt_tokens\":" << pl_sp->resolve_for_model(tc.model_id)
+                   << ",\"vocab_size\":0"
+                   << ",\"weight_bytes\":" << tc.weight_bytes
+                   << ",\"cache_bytes\":0"
+                   << ",\"vram_bytes\":" << tc.weight_bytes
+                   << ",\"pinned\":false,\"has_mtp\":false,\"serving_schedule\":false"
+                   << ",\"status\":\"idle_cached\",\"active_leases\":0,\"active_inflight\":0"
+                   << ",\"client_pids\":[],\"client_cmds\":[]"
+                   << ",\"ttl_seconds\":" << pool.default_ttl_seconds()
+                   << ",\"remaining_ttl_sec\":-1,\"loaded_at\":0,\"last_used_at\":0,\"idle_since\":0,\"request_count\":0}";
+            }
+        }
         os << "]}";
         res.set_content(os.str(), "application/json");
     });
 
     // 5. POST /api/v1/models/load
-    svr.Post("/api/v1/models/load", [&pool](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/api/v1/models/load", [&pool, portal_sp, kv_sp, pl_sp, resolve_llmooc_model_path](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -3071,16 +4338,127 @@ void register_server_pool_routes(httplib::Server&      svr,
             res.set_content(make_error_json("Field 'model_path' is required"), "application/json");
             return;
         }
+
+        const std::string raw_path = body["model_path"].as_string();
+        const std::string req_id   = body["model_id"].as_string();
+        const std::string req_cat  = body["category"].is_string() && !body["category"].as_string().empty()
+                                         ? body["category"].as_string()
+                                         : classify_model_category(raw_path);
+
+        // Preload Video DiT + auto-paired T5/VAE into cached VideoPipeline
+        if (req_cat == "video") {
+            const auto cat = scan_models_catalog(*portal_sp, &pool);
+            CatalogModelItem citem;
+            std::string t5_path  = body["t5_path"].as_string();
+            std::string vae_path = body["vae_path"].as_string();
+            if (find_catalog_item(cat, raw_path, citem) || (!req_id.empty() && find_catalog_item(cat, req_id, citem))) {
+                if (t5_path.empty())  t5_path  = citem.companions.t5_path;
+                if (vae_path.empty()) vae_path = citem.companions.vae_path;
+            }
+            const bool use_ltx        = VideoArchSpec::is_ltx_arch_name(raw_path);
+            const VideoArchSpec vspec = use_ltx ? VideoArchSpec::ltx_video() : VideoArchSpec::wan21_t2v();
+            auto vc = portal_sp->video_cache;
+            std::lock_guard<std::mutex> lk(vc->mu);
+            const std::string canon_dit = canonicalize_model_path(raw_path);
+            if (vc->is_loaded() && canonicalize_model_path(vc->dit_path) == canon_dit) {
+                std::ostringstream os;
+                os << "{\"ok\":true,\"model_id\":" << json_quote(vc->model_id)
+                   << ",\"category\":\"video\",\"reused\":true,\"backend\":" << json_quote(vc->pipe->backend_name())
+                   << ",\"arch\":" << json_quote(vc->arch_name) << ",\"weight_bytes\":" << vc->weight_bytes << "}";
+                res.set_content(os.str(), "application/json");
+                return;
+            }
+            auto pipe = std::make_unique<VideoPipeline>(vspec);
+            std::string err;
+            if (!pipe->init_dit(raw_path, "", &err)) {
+                res.status = 500;
+                res.set_content(make_error_json("Failed to load Video DiT: " + err, "server_error"), "application/json");
+                return;
+            }
+            if (!t5_path.empty() && std::filesystem::exists(t5_path)) (void)pipe->init_t5(t5_path, nullptr);
+            if (!vae_path.empty() && std::filesystem::exists(vae_path)) (void)pipe->init_vae(vae_path, nullptr);
+            vc->pipe      = std::move(pipe);
+            vc->dit_path  = raw_path;
+            vc->t5_path   = t5_path;
+            vc->vae_path  = vae_path;
+            vc->backend   = "";
+            vc->model_id  = req_id.empty() ? std::filesystem::path(raw_path).filename().string() : req_id;
+            vc->arch_name = vspec.oom_arch;
+            std::error_code f_ec;
+            vc->weight_bytes = static_cast<size_t>(std::filesystem::file_size(raw_path, f_ec));
+            std::ostringstream os;
+            os << "{\"ok\":true,\"model_id\":" << json_quote(vc->model_id)
+               << ",\"category\":\"video\",\"reused\":false,\"backend\":" << json_quote(vc->pipe->backend_name())
+               << ",\"arch\":" << json_quote(vc->arch_name) << ",\"weight_bytes\":" << vc->weight_bytes << "}";
+            res.set_content(os.str(), "application/json");
+            return;
+        }
+
+        // Preload TTS + auto-paired WavTokenizer into cached OuteTtsPipeline
+        if (req_cat == "tts") {
+            const auto cat = scan_models_catalog(*portal_sp, &pool);
+            CatalogModelItem citem;
+            std::string voc_path = body["vocoder"].as_string();
+            if (find_catalog_item(cat, raw_path, citem) || (!req_id.empty() && find_catalog_item(cat, req_id, citem))) {
+                if (voc_path.empty()) voc_path = citem.companions.vocoder_path;
+            }
+            if (voc_path.empty()) {
+                for (const auto& h : cat.helpers) {
+                    if (h.role == "vocoder") { voc_path = h.path; break; }
+                }
+            }
+            auto tc = portal_sp->tts_cache;
+            std::lock_guard<std::mutex> lk(tc->mu);
+            auto& tpipe = tc->ensure_pipe();
+            std::string err;
+            if (!tpipe.init_llm(raw_path, 4096, "", &err)) {
+                res.status = 500;
+                res.set_content(make_error_json("Failed to load TTS model: " + err, "server_error"), "application/json");
+                return;
+            }
+            if (!voc_path.empty() && std::filesystem::exists(voc_path)) {
+                (void)tpipe.init_vocoder(voc_path, &err);
+            }
+            tc->llm_path     = raw_path;
+            tc->vocoder_path = voc_path;
+            tc->model_id     = req_id.empty() ? std::filesystem::path(raw_path).filename().string() : req_id;
+            std::error_code f_ec;
+            tc->weight_bytes = static_cast<size_t>(std::filesystem::file_size(raw_path, f_ec));
+            std::ostringstream os;
+            os << "{\"ok\":true,\"model_id\":" << json_quote(tc->model_id)
+               << ",\"category\":\"tts\",\"reused\":false,\"arch\":\"outetts\",\"weight_bytes\":" << tc->weight_bytes << "}";
+            res.set_content(os.str(), "application/json");
+            return;
+        }
+
+        // Standard LLM / Image / .llmooc pool load
+        const bool ctx_explicit = body.contains("max_ctx") && body["max_ctx"].is_number();
+        int max_ctx             = static_cast<int>(body["max_ctx"].as_int(4096));
+        const std::string lim_key = req_id.empty() ? std::filesystem::path(raw_path).filename().string() : req_id;
+        if (!ctx_explicit) {
+            max_ctx = std::max(max_ctx, pl_sp->resolve_for_model(lim_key));
+        }
+
+        std::string aerr;
+        std::string resolved_path = resolve_llmooc_model_path(raw_path, max_ctx, &aerr);
+        if (resolved_path.empty()) {
+            res.status = 500;
+            res.set_content(make_error_json(aerr.empty() ? "Failed to resolve artifact" : aerr, "server_error"),
+                            "application/json");
+            return;
+        }
+
         ModelLoadRequest lreq;
-        lreq.model_path  = body["model_path"].as_string();
-        lreq.oom_path    = body["oom_path"].as_string();
-        lreq.model_id    = body["model_id"].as_string();
-        lreq.max_ctx     = static_cast<int>(body["max_ctx"].as_int(4096));
-        lreq.pin         = body["pin"].as_bool(false);
-        lreq.use_mtp     = body["use_mtp"].as_bool(false);
-        lreq.n_drafts    = static_cast<int>(body["n_drafts"].as_int(0));
-        lreq.apply_use   = body["apply_use"].as_bool(false);
-        lreq.ttl_seconds = static_cast<int>(body["ttl_seconds"].as_int(0));
+        lreq.model_path   = resolved_path;
+        lreq.oom_path     = body["oom_path"].as_string();
+        lreq.model_id     = req_id;
+        lreq.max_ctx      = max_ctx;
+        lreq.pin          = body["pin"].as_bool(false);
+        lreq.use_mtp      = body["use_mtp"].as_bool(false);
+        lreq.n_drafts     = static_cast<int>(body["n_drafts"].as_int(0));
+        lreq.kv_cache_dir = kv_sp->cache_dir();
+        lreq.apply_use    = body["apply_use"].as_bool(false);
+        lreq.ttl_seconds  = static_cast<int>(body["ttl_seconds"].as_int(0));
 
         std::string model_id;
         bool reused = false;
@@ -3109,7 +4487,7 @@ void register_server_pool_routes(httplib::Server&      svr,
     });
 
     // 6. POST /api/v1/models/unload
-    svr.Post("/api/v1/models/unload", [&pool](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/api/v1/models/unload", [&pool, portal_sp](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -3125,7 +4503,23 @@ void register_server_pool_routes(httplib::Server&      svr,
         }
         if (body["all_idle"].as_bool(false)) {
             std::vector<std::string> ids;
-            const size_t n = pool.unload_all_idle(&ids);
+            size_t n = pool.unload_all_idle(&ids);
+            if (portal_sp->video_cache) {
+                std::lock_guard<std::mutex> lk(portal_sp->video_cache->mu);
+                if (portal_sp->video_cache->is_loaded()) {
+                    ids.push_back(portal_sp->video_cache->model_id);
+                    portal_sp->video_cache->unload();
+                    ++n;
+                }
+            }
+            if (portal_sp->tts_cache) {
+                std::lock_guard<std::mutex> lk(portal_sp->tts_cache->mu);
+                if (portal_sp->tts_cache->is_loaded()) {
+                    ids.push_back(portal_sp->tts_cache->model_id);
+                    portal_sp->tts_cache->unload();
+                    ++n;
+                }
+            }
             std::ostringstream os;
             os << "{\"ok\":true,\"unloaded_count\":" << n << ",\"unloaded_ids\":[";
             for (size_t i = 0; i < ids.size(); ++i) {
@@ -3142,12 +4536,30 @@ void register_server_pool_routes(httplib::Server&      svr,
             res.set_content(make_error_json("Provide 'model_id' or 'all_idle': true"), "application/json");
             return;
         }
+        // Check cached Video / TTS media pipelines first if not found in LLM pool
         const bool force = body["force"].as_bool(true);
         std::string err;
         if (!pool.unload_model(model_id, force, &err)) {
-            res.status = 404;
-            res.set_content(make_error_json(err), "application/json");
-            return;
+            bool unloaded_media = false;
+            if (portal_sp->video_cache) {
+                std::lock_guard<std::mutex> lk(portal_sp->video_cache->mu);
+                if (portal_sp->video_cache->is_loaded() && portal_sp->video_cache->model_id == model_id) {
+                    portal_sp->video_cache->unload();
+                    unloaded_media = true;
+                }
+            }
+            if (!unloaded_media && portal_sp->tts_cache) {
+                std::lock_guard<std::mutex> lk(portal_sp->tts_cache->mu);
+                if (portal_sp->tts_cache->is_loaded() && portal_sp->tts_cache->model_id == model_id) {
+                    portal_sp->tts_cache->unload();
+                    unloaded_media = true;
+                }
+            }
+            if (!unloaded_media) {
+                res.status = 404;
+                res.set_content(make_error_json(err), "application/json");
+                return;
+            }
         }
         std::ostringstream os;
         os << "{\"ok\":true,\"unloaded_count\":1,\"unloaded_ids\":[" << json_quote(model_id) << "]}";
@@ -3283,7 +4695,7 @@ void register_server_pool_routes(httplib::Server&      svr,
     });
 
     // 11. POST /api/v1/sessions/generate (streaming SSE + non-streaming)
-    svr.Post("/api/v1/sessions/generate", [&pool](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/api/v1/sessions/generate", [&pool, kv_sp](const httplib::Request& req, httplib::Response& res) {
         JsonValue body;
         try {
             body = JsonValue::parse(req.body);
@@ -3304,7 +4716,7 @@ void register_server_pool_routes(httplib::Server&      svr,
 
         GenerateOptions opts;
         opts.max_new_tokens = std::max(1, static_cast<int>(body["max_new_tokens"].as_int(
-            body["max_tokens"].as_int(256))));
+            body["max_tokens"].as_int(1024))));
         opts.temperature = static_cast<float>(body["temperature"].as_double(0.0));
         opts.top_p       = static_cast<float>(body["top_p"].as_double(1.0));
         opts.seed        = static_cast<uint64_t>(std::max<int64_t>(0, body["seed"].as_int(0)));
@@ -3319,8 +4731,14 @@ void register_server_pool_routes(httplib::Server&      svr,
             std::string full_text;
             std::vector<int32_t> tok_ids;
             GenerateStats stats;
+            entry->active_inflight.fetch_add(1, std::memory_order_acq_rel);
+            auto inflight_dec = std::shared_ptr<void>(nullptr, [entry](void*) {
+                int prev = entry->active_inflight.fetch_sub(1, std::memory_order_acq_rel);
+                if (prev <= 0) entry->active_inflight.store(0, std::memory_order_release);
+            });
             {
                 std::lock_guard<std::mutex> lk(entry->exec_mu);
+                enforce_kv_policy(*entry->model, kv_sp);
                 stats = entry->model->generate_stream(
                     String(prompt), opts,
                     [&](const std::string& delta, int32_t tid) -> bool {
@@ -3348,7 +4766,12 @@ void register_server_pool_routes(httplib::Server&      svr,
         res.set_header("Connection", "keep-alive");
         res.set_chunked_content_provider(
             "text/event-stream",
-            [entry, prompt, opts](size_t, httplib::DataSink& sink) {
+            [entry, prompt, opts, kv_sp](size_t, httplib::DataSink& sink) {
+                entry->active_inflight.fetch_add(1, std::memory_order_acq_rel);
+                auto inflight_dec = std::shared_ptr<void>(nullptr, [entry](void*) {
+                    int prev = entry->active_inflight.fetch_sub(1, std::memory_order_acq_rel);
+                    if (prev <= 0) entry->active_inflight.store(0, std::memory_order_release);
+                });
                 auto send_ev = [&](const std::string& payload) -> bool {
                     if (!sink.is_writable()) return false;
                     std::string frame = "data: " + payload + "\n\n";
@@ -3357,6 +4780,7 @@ void register_server_pool_routes(httplib::Server&      svr,
                 GenerateStats stats;
                 {
                     std::lock_guard<std::mutex> lk(entry->exec_mu);
+                    enforce_kv_policy(*entry->model, kv_sp);
                     stats = entry->model->generate_stream(
                         String(prompt), opts,
                         [&](const std::string& delta, int32_t tid) -> bool {

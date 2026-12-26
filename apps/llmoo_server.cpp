@@ -53,15 +53,33 @@ void print_usage(const char* prog) {
         "  -p, --port <port>         Listen port (default: 8080; 0 = ephemeral port)\n"
         "  -c, --ctx <tokens>        Max context length (default: 262144 on macOS / 4096 on Linux)\n"
         "  --model-name <id>         Exposed OpenAI model ID for the first --model\n"
+        "  --models-dir <dir>        Local model catalog directory (.gguf / .safetensors / .llmooc)\n"
+        "                            (default: $LLMOO_MODELS_DIR or $HOME/models/llmoo_bench if exists)\n"
+        "  --max-prompt-tokens <N>   Global default max prompt tokens (default: 4096)\n"
+        "  --model-prompt-len <id=N> Repeatable per-model max prompt token override (e.g. qwen2.5-14b=8192)\n"
         "  --cache-ttl <seconds>     Idle model cache TTL before auto-unload (default: 900 = 15 min)\n"
         "  --pin                     Pin initial preloaded model(s) (exempt from idle TTL unload)\n"
         "  --mtp                     Enable MTP speculative decoding (Qwen4 MLX)\n"
         "  --drafts <K>              MTP draft count (0=auto[1..3], 1..8=fixed)\n"
-        "  --kv-cache-dir <dir>      Prefix KV cache directory (default: /tmp/llmoo_kv_cache)\n"
-        "  --no-kv-cache             Disable disk prefix KV caching\n"
+        "  --enable-kv-cache         Enable disk prefix KV cache (/tmp/llmoo_kv_cache; OFF by default)\n"
+        "  --kv-cache-dir <dir>      Enable disk prefix KV cache at custom directory (default: OFF)\n"
+        "  --no-kv-cache             Disable disk prefix KV caching (default)\n"
         "  --no-registry             Do not write $LLMOO_HOME/server.json (~/.llmoo/server.json)\n"
         "  -h, --help                Show this help message\n",
         prog);
+}
+
+std::string resolve_default_models_dir() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (const char* env_md = std::getenv("LLMOO_MODELS_DIR"); env_md && env_md[0] != '\0') {
+        if (fs::is_directory(env_md, ec)) return fs::weakly_canonical(env_md, ec).string();
+    }
+    if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        const fs::path bench_dir = fs::path(home) / "models" / "llmoo_bench";
+        if (fs::is_directory(bench_dir, ec)) return fs::weakly_canonical(bench_dir, ec).string();
+    }
+    return {};
 }
 
 } // namespace
@@ -83,6 +101,8 @@ int main(int argc, char* argv[]) {
 #endif
     bool        ctx_explicit = false;
     std::string model_name;
+    std::string models_dir;
+    bool        models_dir_explicit = false;
     std::string preferred_backend;
     std::string record_jsonl_path;
     int         cache_ttl   = llmoo::ServerModelPool::kDefaultIdleTtlSeconds; // 900s = 15 min
@@ -91,7 +111,9 @@ int main(int argc, char* argv[]) {
     bool        apply_use   = false;
     bool        no_registry = false;
     int         n_drafts    = 0;
-    std::string kv_cache_dir = "/tmp/llmoo_kv_cache";
+    std::string kv_cache_dir = ""; // OFF by default!
+    int         default_max_prompt_tokens = llmoo::PromptLimitController::kDefaultMaxPromptTokens; // 4096
+    std::vector<std::pair<std::string, int>> model_prompt_overrides;
 
     for (int i = 1; i < argc; ++i) {
         if ((std::strcmp(argv[i], "--model") == 0 || std::strcmp(argv[i], "-m") == 0 ||
@@ -114,6 +136,23 @@ int main(int argc, char* argv[]) {
             ctx_explicit = true;
         } else if (std::strcmp(argv[i], "--model-name") == 0 && i + 1 < argc) {
             model_name = argv[++i];
+        } else if (std::strcmp(argv[i], "--models-dir") == 0 && i + 1 < argc) {
+            models_dir          = argv[++i];
+            models_dir_explicit = true;
+        } else if (std::strcmp(argv[i], "--max-prompt-tokens") == 0 && i + 1 < argc) {
+            default_max_prompt_tokens = std::max(64, std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--model-prompt-len") == 0 && i + 1 < argc) {
+            const std::string spec = argv[++i];
+            const size_t eq = spec.find('=');
+            if (eq != std::string::npos && eq > 0 && eq + 1 < spec.size()) {
+                const std::string mid = spec.substr(0, eq);
+                const int lim         = std::max(64, std::atoi(spec.substr(eq + 1).c_str()));
+                model_prompt_overrides.emplace_back(mid, lim);
+            } else {
+                std::fprintf(stderr, "[llmoo_server] Invalid --model-prompt-len '%s' (expected <model_id>=<N>)\n",
+                             spec.c_str());
+                return 1;
+            }
         } else if (std::strcmp(argv[i], "--cache-ttl") == 0 && i + 1 < argc) {
             cache_ttl = std::max(1, std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--pin") == 0) {
@@ -122,6 +161,8 @@ int main(int argc, char* argv[]) {
             use_mtp = true;
         } else if (std::strcmp(argv[i], "--drafts") == 0 && i + 1 < argc) {
             n_drafts = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--enable-kv-cache") == 0) {
+            if (kv_cache_dir.empty()) kv_cache_dir = "/tmp/llmoo_kv_cache";
         } else if (std::strcmp(argv[i], "--kv-cache-dir") == 0 && i + 1 < argc) {
             kv_cache_dir = argv[++i];
         } else if (std::strcmp(argv[i], "--no-kv-cache") == 0) {
@@ -134,6 +175,10 @@ int main(int argc, char* argv[]) {
         } else if (argv[i][0] != '-') {
             model_paths.emplace_back(argv[i]);
         }
+    }
+
+    if (!models_dir_explicit) {
+        models_dir = resolve_default_models_dir();
     }
 
 #ifndef _WIN32
@@ -151,7 +196,17 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    llmoo::KvCacheController kv_controller;
+    if (!kv_cache_dir.empty()) {
+        kv_controller.configure(kv_cache_dir, /*enabled=*/true);
+    }
+    llmoo::PromptLimitController prompt_limits(default_max_prompt_tokens);
+    for (const auto& [mid, lim] : model_prompt_overrides) {
+        prompt_limits.set_model_limit(mid, lim);
+    }
+
     llmoo::ServerModelPool pool(cache_ttl, /*start_sweeper=*/true);
+    pool.apply_kv_cache_dir(kv_controller.cache_dir());
 
     for (size_t idx = 0; idx < model_paths.size(); ++idx) {
         std::string resolved_model_path = model_paths[idx];
@@ -199,6 +254,14 @@ int main(int argc, char* argv[]) {
             resolved_model_path = bound_model;
         }
 
+        const std::string lim_key = !resolved_model_id.empty()
+                                        ? resolved_model_id
+                                        : std::filesystem::path(resolved_model_path).filename().string();
+        const int min_prompt_ctx = prompt_limits.resolve_for_model(lim_key);
+        if (!ctx_explicit && resolved_max_ctx < min_prompt_ctx) {
+            resolved_max_ctx = min_prompt_ctx;
+        }
+
         llmoo::ModelLoadRequest req;
         req.model_path   = resolved_model_path;
         req.oom_path     = (idx == 0) ? oom_path : std::string();
@@ -228,7 +291,11 @@ int main(int argc, char* argv[]) {
     svr.set_read_timeout(600, 0);
     svr.set_write_timeout(600, 0);
     svr.set_idle_interval(0, 100000);
-    llmoo::register_server_pool_routes(svr, pool, &trace_recorder);
+    llmoo::ServerPortalOptions portal_opts;
+    portal_opts.models_dir    = models_dir;
+    portal_opts.kv_cache      = &kv_controller;
+    portal_opts.prompt_limits = &prompt_limits;
+    llmoo::register_server_pool_routes(svr, pool, &trace_recorder, &portal_opts);
 
     int bound_port = port;
     if (port == 0) {
@@ -273,14 +340,21 @@ int main(int argc, char* argv[]) {
 
     std::printf("[llmoo_server] Backend  : %s\n", health.backend.c_str());
     std::printf("[llmoo_server] Idle TTL : %ds (%dm %02ds)\n", cache_ttl, cache_ttl / 60, cache_ttl % 60);
+    std::printf("[llmoo_server] KV Cache : %s%s\n",
+                kv_controller.is_enabled() ? "ON -> " : "OFF (default)",
+                kv_controller.is_enabled() ? kv_controller.cache_dir().c_str() : "");
+    std::printf("[llmoo_server] PromptLim: %d tokens default (%zu per-model override(s))\n",
+                prompt_limits.default_limit(), model_prompt_overrides.size());
+    std::printf("[llmoo_server] ModelsDir: %s\n", models_dir.empty() ? "(none)" : models_dir.c_str());
     std::printf("[llmoo_server] Loaded   : %d model(s)\n", health.loaded_models);
     if (trace_recorder.is_enabled()) {
         std::printf("[llmoo_server] Recording: ON -> %s\n", trace_recorder.output_path().c_str());
     }
-    std::printf("[llmoo_server] Dashboard: %s/ (and %s/admin)\n", server_url.c_str(), server_url.c_str());
-    std::printf("[llmoo_server] OpenAI   : %s/v1/{models,responses,chat/completions,completions,embeddings,audio/*,images/generations}\n",
+    std::printf("[llmoo_server] Portal   : %s/ (and %s/chat)\n", server_url.c_str(), server_url.c_str());
+    std::printf("[llmoo_server] Admin    : %s/admin\n", server_url.c_str());
+    std::printf("[llmoo_server] OpenAI   : %s/v1/{models,responses,chat/completions,completions,embeddings,audio/*,images/generations,videos/generations}\n",
                 server_url.c_str());
-    std::printf("[llmoo_server] Pool API : %s/api/v1/{health,models,models/load,models/unload,models/pin,models/ttl,sessions/*,arch_presets,record/status,record/toggle}\n",
+    std::printf("[llmoo_server] Pool API : %s/api/v1/{health,catalog,models,models/*,sessions/*,kv_cache/*,prompt_limits,media/*,arch_presets,record/*}\n",
                 server_url.c_str());
     std::fflush(stdout);
 

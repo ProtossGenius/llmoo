@@ -215,15 +215,37 @@ TEST(ServerPoolAndCliTest, HtmlDashboardAndManagementEndpoints) {
     cli.set_connection_timeout(3, 0);
     cli.set_read_timeout(30, 0);
 
-    // 1. GET / and GET /admin return 200 text/html with dashboard controls & zero external CDN links
-    for (const char* route : {"/", "/admin"}) {
+    // 1a. GET / and GET /chat return 200 text/html with Unified Multimodal Chat Portal & zero CDN links
+    for (const char* route : {"/", "/chat"}) {
         auto r = cli.Get(route);
         ASSERT_TRUE(r != nullptr) << route;
         EXPECT_EQ(r->status, 200);
         EXPECT_NE(r->get_header_value("Content-Type").find("text/html"), std::string::npos);
         EXPECT_NE(r->body.find("llmoo_server"), std::string::npos);
+        EXPECT_NE(r->body.find("/admin"), std::string::npos);
+        EXPECT_NE(r->body.find("/api/v1/catalog"), std::string::npos);
+        EXPECT_NE(r->body.find("LLM 对话"), std::string::npos);
+        EXPECT_NE(r->body.find("文生图"), std::string::npos);
+        EXPECT_NE(r->body.find("文生视频"), std::string::npos);
+        EXPECT_NE(r->body.find("语音合成"), std::string::npos);
+        EXPECT_EQ(r->body.find("https://cdn."), std::string::npos);
+        EXPECT_EQ(r->body.find("fonts.googleapis.com"), std::string::npos);
+    }
+
+    // 1b. GET /admin returns 200 text/html with Loaded-Models Admin Console, KV Cache OFF banner, Prompt Limits & zero CDN links
+    {
+        auto r = cli.Get("/admin");
+        ASSERT_TRUE(r != nullptr);
+        EXPECT_EQ(r->status, 200);
+        EXPECT_NE(r->get_header_value("Content-Type").find("text/html"), std::string::npos);
+        EXPECT_NE(r->body.find("llmoo_server"), std::string::npos);
         EXPECT_NE(r->body.find("Unload All Idle"), std::string::npos);
         EXPECT_NE(r->body.find("Quick Test"), std::string::npos);
+        EXPECT_NE(r->body.find("KV 缓存: 默认关闭 (OFF)"), std::string::npos);
+        EXPECT_NE(r->body.find("/api/v1/catalog"), std::string::npos);
+        EXPECT_NE(r->body.find("/api/v1/prompt_limits"), std::string::npos);
+        EXPECT_NE(r->body.find("/chat"), std::string::npos);
+        EXPECT_EQ(r->body.find("value=\"48\""), std::string::npos);
         EXPECT_EQ(r->body.find("https://cdn."), std::string::npos);
         EXPECT_EQ(r->body.find("fonts.googleapis.com"), std::string::npos);
     }
@@ -604,4 +626,273 @@ TEST(ServerPoolAndCliTest, InstallerSandboxLifecycleAndModelPreservation) {
 
     fs::remove_all(sandbox, ec);
 #endif
+}
+
+// -----------------------------------------------------------------------------
+// 5. KV Cache Default OFF + Runtime Toggle + Per-Model Prompt Limits (4096) +
+//    --models-dir Catalog Classification & Companion Auto-Pairing +
+//    /api/v1/media Range Playback + Local Installer --local-build Mode
+// -----------------------------------------------------------------------------
+TEST(ServerPoolAndCliTest, KvCacheDefaultOffPromptLimitsCatalogMediaRangeAndLocalBuildInstaller) {
+    namespace fs = std::filesystem;
+    const fs::path sandbox = fs::temp_directory_path() / ("llmoo_portal_test_" + std::to_string(getpid()));
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+    const fs::path models_dir = sandbox / "models_catalog";
+    const fs::path media_dir  = sandbox / "media_tmp";
+    const fs::path kv_dir     = sandbox / "kv_tmp";
+    fs::create_directories(models_dir);
+    fs::create_directories(media_dir);
+
+    auto touch_file = [&](const fs::path& p, const std::string& content = "DUMMY") {
+        std::ofstream ofs(p, std::ios::binary);
+        ofs << content;
+    };
+
+    // Populate representative model catalog matching real deployment filenames
+    touch_file(models_dir / "google_gemma-3-27b-it-Q4_K_M.gguf", "LLM1");
+    touch_file(models_dir / "translategemma-4b.gguf", "LLM2");
+    touch_file(models_dir / "Qwen2.5-14B-Instruct-Q4_K_M.gguf", "LLM3");
+    touch_file(models_dir / "PixArt-XL-2-512x512-dit.safetensors", "IMG1");
+    touch_file(models_dir / "ltx-video-2b-v0.9-F16.gguf", "VID1");
+    touch_file(models_dir / "wan2.1-t2v-14b-Q4_K_M.gguf", "VID2");
+    touch_file(models_dir / "OuteTTS-0.3-500M-Q8_0.gguf", "TTS1");
+    // Helper weights that MUST be excluded from standalone LLM list and auto-paired!
+    touch_file(models_dir / "t5-v1_1-xxl-encoder-Q4_K_M.gguf", "H1");
+    touch_file(models_dir / "umt5-xxl-encoder-Q4_K_M.gguf", "H2");
+    touch_file(models_dir / "LTX-Video-VAE-BF16.safetensors", "H3");
+    touch_file(models_dir / "WavTokenizer-large-75-F16.gguf", "H4");
+
+    // Verify classification directly
+    EXPECT_EQ(llmoo::classify_model_category("translategemma-4b.gguf"), "llm");
+    EXPECT_EQ(llmoo::classify_model_category("google_gemma-3-27b-it-Q4_K_M.gguf"), "llm");
+    EXPECT_EQ(llmoo::classify_model_category("PixArt-XL-2-512x512-dit.safetensors"), "image");
+    EXPECT_EQ(llmoo::classify_model_category("ltx-video-2b-v0.9-F16.gguf"), "video");
+    EXPECT_EQ(llmoo::classify_model_category("wan2.1-t2v-14b-Q4_K_M.gguf"), "video");
+    EXPECT_EQ(llmoo::classify_model_category("OuteTTS-0.3-500M-Q8_0.gguf"), "tts");
+    EXPECT_EQ(llmoo::classify_model_category("t5-v1_1-xxl-encoder-Q4_K_M.gguf"), "helper");
+    EXPECT_EQ(llmoo::classify_model_category("umt5-xxl-encoder-Q4_K_M.gguf"), "helper");
+    EXPECT_EQ(llmoo::classify_model_category("LTX-Video-VAE-BF16.safetensors"), "helper");
+    EXPECT_EQ(llmoo::classify_model_category("WavTokenizer-large-75-F16.gguf"), "helper");
+
+    // Start in-process server with default KvCacheController (OFF!) + default PromptLimitController (4096!)
+    llmoo::KvCacheController     kv_ctrl;
+    llmoo::PromptLimitController prompt_limits;
+    EXPECT_FALSE(kv_ctrl.is_enabled());
+    EXPECT_TRUE(kv_ctrl.cache_dir().empty());
+    EXPECT_EQ(prompt_limits.default_limit(), 4096);
+
+    llmoo::ServerModelPool pool(/*default_ttl_seconds=*/900, /*start_sweeper=*/false);
+    httplib::Server svr;
+    llmoo::ServerPortalOptions portal_opts;
+    portal_opts.models_dir     = models_dir.string();
+    portal_opts.media_temp_dir = media_dir.string();
+    portal_opts.kv_cache       = &kv_ctrl;
+    portal_opts.prompt_limits  = &prompt_limits;
+    llmoo::register_server_pool_routes(svr, pool, nullptr, &portal_opts);
+
+    const int port = svr.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    pool.set_server_info("127.0.0.1", port);
+    std::thread srv_thread([&]() { svr.listen_after_bind(); });
+
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_connection_timeout(5, 0);
+    cli.set_read_timeout(30, 0);
+
+    // 1. Verify KV Cache defaults to OFF via /api/v1/kv_cache/status & /api/v1/health
+    {
+        auto r = cli.Get("/api/v1/kv_cache/status");
+        ASSERT_TRUE(r != nullptr && r->status == 200);
+        auto j = llmoo::JsonValue::parse(r->body);
+        EXPECT_FALSE(j["enabled"].as_bool(true));
+        EXPECT_FALSE(j["default_enabled"].as_bool(true));
+        EXPECT_TRUE(j["cache_dir"].as_string().empty());
+        EXPECT_NE(j["label"].as_string().find("OFF"), std::string::npos);
+
+        auto hr = cli.Get("/api/v1/health");
+        ASSERT_TRUE(hr != nullptr && hr->status == 200);
+        auto hj = llmoo::JsonValue::parse(hr->body);
+        EXPECT_FALSE(hj["kv_cache_enabled"].as_bool(true));
+        EXPECT_EQ(hj["default_max_prompt_tokens"].as_int(), 4096);
+    }
+
+    // Load tiny real stories260K.bin and verify zero disk KV files written while OFF, then test toggle ON/OFF
+    const std::string model_path = source_path("web/assets/llama2c/stories260K.bin");
+    ASSERT_TRUE(fs::exists(model_path));
+    {
+        std::string payload = "{\"model_path\":" + llmoo::json_quote(model_path) + ",\"max_ctx\":128}";
+        auto lr = cli.Post("/api/v1/models/load", payload, "application/json");
+        ASSERT_TRUE(lr != nullptr && lr->status == 200);
+        auto cr = cli.Post("/v1/completions",
+                           R"({"prompt":"Once upon a time there was a little girl named Lily who lived in a big house","max_tokens":8,"temperature":0})",
+                           "application/json");
+        ASSERT_TRUE(cr != nullptr && cr->status == 200);
+        EXPECT_FALSE(fs::exists(kv_dir));
+
+        // Toggle KV cache ON -> custom kv_dir
+        std::string tog_on = "{\"enabled\":true,\"cache_dir\":" + llmoo::json_quote(kv_dir.string()) + "}";
+        auto tr1 = cli.Post("/api/v1/kv_cache/toggle", tog_on, "application/json");
+        ASSERT_TRUE(tr1 != nullptr && tr1->status == 200);
+        auto tj1 = llmoo::JsonValue::parse(tr1->body);
+        EXPECT_TRUE(tj1["enabled"].as_bool(false));
+        EXPECT_EQ(tj1["cache_dir"].as_string(), kv_dir.string());
+        EXPECT_EQ(pool.default_kv_cache_dir(), kv_dir.string());
+
+        // Toggle KV cache back OFF -> clears pool & model kv_cache_dir
+        auto tr2 = cli.Post("/api/v1/kv_cache/toggle", R"({"enabled":false})", "application/json");
+        ASSERT_TRUE(tr2 != nullptr && tr2->status == 200);
+        auto tj2 = llmoo::JsonValue::parse(tr2->body);
+        EXPECT_FALSE(tj2["enabled"].as_bool(true));
+        EXPECT_TRUE(tj2["cache_dir"].as_string().empty());
+        EXPECT_TRUE(pool.default_kv_cache_dir().empty());
+    }
+
+    // 2. Verify GET/POST /api/v1/prompt_limits (default 4096 + per-model override)
+    {
+        auto r = cli.Get("/api/v1/prompt_limits");
+        ASSERT_TRUE(r != nullptr && r->status == 200);
+        auto j = llmoo::JsonValue::parse(r->body);
+        EXPECT_EQ(j["default_max_prompt_tokens"].as_int(), 4096);
+
+        auto p1 = cli.Post("/api/v1/prompt_limits",
+                           R"({"model":"translategemma-4b.gguf","max_prompt_tokens":8192})",
+                           "application/json");
+        ASSERT_TRUE(p1 != nullptr && p1->status == 200);
+        auto j1 = llmoo::JsonValue::parse(p1->body);
+        EXPECT_TRUE(j1["ok"].as_bool(false));
+        EXPECT_EQ(j1["default_max_prompt_tokens"].as_int(), 4096);
+        EXPECT_EQ(j1["per_model"]["translategemma-4b.gguf"].as_int(), 8192);
+        EXPECT_EQ(prompt_limits.resolve_for_model("translategemma-4b"), 8192);
+        EXPECT_EQ(prompt_limits.resolve_for_model("translategemma-4b", 2048), 2048); // hard native cap clamp
+
+        auto p2 = cli.Post("/api/v1/prompt_limits",
+                           R"({"default_max_prompt_tokens":6144})",
+                           "application/json");
+        ASSERT_TRUE(p2 != nullptr && p2->status == 200);
+        EXPECT_EQ(prompt_limits.default_limit(), 6144);
+        EXPECT_EQ(prompt_limits.resolve_for_model("Qwen2.5-14B-Instruct-Q4_K_M.gguf"), 6144);
+    }
+
+    // 3. Verify GET /api/v1/catalog classification, helper exclusion & companion auto-pairing
+    {
+        auto r = cli.Get("/api/v1/catalog");
+        ASSERT_TRUE(r != nullptr && r->status == 200);
+        auto j = llmoo::JsonValue::parse(r->body);
+        EXPECT_EQ(j["helpers"].as_array().size(), 4u);
+        bool saw_translategemma_llm = false;
+        bool saw_ltx_paired         = false;
+        bool saw_wan_paired         = false;
+        bool saw_tts_paired         = false;
+        bool saw_pixart_img         = false;
+        for (const auto& m : j["models"].as_array()) {
+            const std::string name = m["name"].as_string();
+            const std::string cat  = m["category"].as_string();
+            // Helper files MUST NEVER appear in standalone models[]!
+            EXPECT_EQ(name.find("t5-v1_1"), std::string::npos);
+            EXPECT_EQ(name.find("umt5"), std::string::npos);
+            EXPECT_EQ(name.find("LTX-Video-VAE"), std::string::npos);
+            EXPECT_EQ(name.find("WavTokenizer"), std::string::npos);
+            if (name == "translategemma-4b.gguf" && cat == "llm") saw_translategemma_llm = true;
+            if (name == "PixArt-XL-2-512x512-dit.safetensors" && cat == "image") saw_pixart_img = true;
+            if (name == "ltx-video-2b-v0.9-F16.gguf" && cat == "video") {
+                EXPECT_EQ(m["companions"]["t5_name"].as_string(), "t5-v1_1-xxl-encoder-Q4_K_M.gguf");
+                EXPECT_EQ(m["companions"]["vae_name"].as_string(), "LTX-Video-VAE-BF16.safetensors");
+                saw_ltx_paired = true;
+            }
+            if (name == "wan2.1-t2v-14b-Q4_K_M.gguf" && cat == "video") {
+                EXPECT_EQ(m["companions"]["t5_name"].as_string(), "umt5-xxl-encoder-Q4_K_M.gguf");
+                saw_wan_paired = true;
+            }
+            if (name == "OuteTTS-0.3-500M-Q8_0.gguf" && cat == "tts") {
+                EXPECT_EQ(m["companions"]["vocoder_name"].as_string(), "WavTokenizer-large-75-F16.gguf");
+                saw_tts_paired = true;
+            }
+        }
+        EXPECT_TRUE(saw_translategemma_llm);
+        EXPECT_TRUE(saw_pixart_img);
+        EXPECT_TRUE(saw_ltx_paired);
+        EXPECT_TRUE(saw_wan_paired);
+        EXPECT_TRUE(saw_tts_paired);
+    }
+
+    // 4. Verify /v1/images/generations, /v1/audio/speech (json URL), /v1/videos/generations + /api/v1/media Range (206)
+    {
+        auto ir = cli.Post("/v1/images/generations",
+                           R"({"prompt":"blue mountain","width":32,"height":32,"n":1})",
+                           "application/json");
+        ASSERT_TRUE(ir != nullptr && ir->status == 200);
+        auto ij = llmoo::JsonValue::parse(ir->body);
+        const std::string img_url = ij["data"].as_array()[0]["url"].as_string();
+        ASSERT_FALSE(img_url.empty());
+        auto g_img = cli.Get(img_url.c_str());
+        ASSERT_TRUE(g_img != nullptr && g_img->status == 200);
+        EXPECT_EQ(g_img->get_header_value("Content-Type"), "image/png");
+        EXPECT_EQ(g_img->body.substr(1, 3), "PNG");
+
+        auto sr = cli.Post("/v1/audio/speech",
+                           R"({"input":"Hello llmoo portal","voice":"linxuan","response_format":"json"})",
+                           "application/json");
+        ASSERT_TRUE(sr != nullptr && sr->status == 200);
+        auto sj = llmoo::JsonValue::parse(sr->body);
+        const std::string aud_url = sj["url"].as_string();
+        ASSERT_FALSE(aud_url.empty());
+        httplib::Headers range_hdr = {{"Range", "bytes=0-15"}};
+        auto g_aud_range = cli.Get(aud_url.c_str(), range_hdr);
+        ASSERT_TRUE(g_aud_range != nullptr);
+        EXPECT_EQ(g_aud_range->status, 206);
+        EXPECT_EQ(g_aud_range->body.size(), 16u);
+        EXPECT_EQ(g_aud_range->body.substr(0, 4), "RIFF");
+        EXPECT_NE(g_aud_range->get_header_value("Content-Range").find("bytes 0-15/"), std::string::npos);
+
+        // Path traversal guard
+        auto bad = cli.Get("/api/v1/media/..%2F..%2Fetc%2Fpasswd");
+        ASSERT_TRUE(bad != nullptr);
+        EXPECT_EQ(bad->status, 404);
+    }
+
+    svr.stop();
+    srv_thread.join();
+
+#ifndef _WIN32
+    // 5. Verify scripts/llmoo-installer.sh --local-build <build_dir> --install-dir <prefix>
+    {
+        const std::string installer = source_path("scripts/llmoo-installer.sh");
+        const fs::path fake_build   = sandbox / "fake_build_rocm";
+        const fs::path inst_prefix  = sandbox / "local_install";
+        fs::create_directories(fake_build);
+        touch_file(fake_build / "llmoo", "#!/bin/sh\necho llmoo\n");
+        touch_file(fake_build / "llmoo_server", "#!/bin/sh\necho llmoo_server\n");
+        touch_file(fake_build / "libllmoo_backend_cpu.so", "FAKE_CPU_PLUGIN");
+        touch_file(fake_build / "libllmoo_backend_rocm.so", "FAKE_ROCM_PLUGIN");
+        // Put an unrelated library in <prefix>/lib to verify uninstall NEVER deletes user libs!
+        fs::create_directories(inst_prefix / "lib");
+        const fs::path unrelated_lib = inst_prefix / "lib" / "libunrelated_user.so";
+        touch_file(unrelated_lib, "KEEP_ME");
+
+        const std::string env_p = "HOME=\"" + sandbox.string() + "\" XDG_CONFIG_HOME=\"" +
+                                  (sandbox / ".config").string() + "\" SHELL=/bin/bash ";
+        int rc = -1;
+        std::string out = run_shell_capture(
+            env_p + "bash \"" + installer + "\" --local-build \"" + fake_build.string() +
+            "\" --install-dir \"" + inst_prefix.string() + "\" --shell-rc none", rc);
+        ASSERT_EQ(rc, 0) << out;
+        EXPECT_TRUE(fs::exists(inst_prefix / "bin" / "llmoo"));
+        EXPECT_TRUE(fs::exists(inst_prefix / "bin" / "llmoo_server"));
+        EXPECT_TRUE(fs::exists(inst_prefix / "lib" / "libllmoo_backend_cpu.so"));
+        EXPECT_TRUE(fs::exists(inst_prefix / "lib" / "libllmoo_backend_rocm.so"));
+        EXPECT_TRUE(fs::exists(inst_prefix / "bin" / "plugins" / "libllmoo_backend_rocm.so"));
+        EXPECT_TRUE(fs::exists(inst_prefix / "arch" / "llama2c.oom"));
+
+        // Uninstall must remove llmoo binaries & plugins while preserving unrelated_lib!
+        out = run_shell_capture(
+            env_p + "bash \"" + (inst_prefix / "bin" / "llmoo-installer").string() + "\" --uninstall -y", rc);
+        ASSERT_EQ(rc, 0) << out;
+        EXPECT_FALSE(fs::exists(inst_prefix / "bin" / "llmoo"));
+        EXPECT_FALSE(fs::exists(inst_prefix / "lib" / "libllmoo_backend_rocm.so"));
+        EXPECT_TRUE(fs::exists(unrelated_lib));
+    }
+#endif
+
+    fs::remove_all(sandbox, ec);
 }
