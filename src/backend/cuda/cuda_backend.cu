@@ -1857,7 +1857,14 @@ public:
         if (!tokens.empty()) {
             slot_rows["tokens"] = static_cast<int>(tokens.size());
         }
+        int explicit_batch_B = 0;
         for (const auto& kv : in_slots) {
+            if (kv.first == "__batch_size") {
+                if (!kv.second.empty()) {
+                    explicit_batch_B = std::max(1, static_cast<int>(std::lround(kv.second[0])));
+                }
+                continue;
+            }
             if (kv.second.empty()) continue;
             int feat = 0;
             auto dit = compiled.slot_feature_dims.find(kv.first);
@@ -1880,9 +1887,11 @@ public:
         const int L = max_rows;
         if (L <= 0) return false;
 
-        // Detect CFG / multi-sample batch_B from cond_t (matching cpu_backend.cpp & mlx_backend.cpp)
+        // Detect CFG / multi-sample batch_B from explicit __batch_size hint or cond_t fallback
         int batch_B = 1;
-        if (tokens.empty()) {
+        if (explicit_batch_B > 0) {
+            batch_B = explicit_batch_B;
+        } else if (tokens.empty()) {
             auto cit = slot_rows.find("cond_t");
             if (cit != slot_rows.end() && cit->second >= 2) {
                 const int cand_B = cit->second;
@@ -1990,7 +1999,7 @@ public:
         }
 
         for (const auto& kv : in_slots) {
-            if (kv.second.empty()) continue;
+            if (kv.first == "__batch_size" || kv.second.empty()) continue;
             auto bit = slot_bufs_.find(kv.first);
             if (bit == slot_bufs_.end()) {
                 bool used_by_op = false;

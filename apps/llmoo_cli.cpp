@@ -435,7 +435,7 @@ void print_help(const char* prog) {
         "  compile -m <model> [-o <out.llmooc>] [opts]                AOT compile model (-Opt=cold|hot|ai, single-gpu|gpu-cpu|multi-machine)\n"
         "  info <artifact.llmooc> [--json]                            Display compiled artifact capabilities, Roofline & partition summary\n"
         "  stress -m <model|artifact.llmooc> [opts]                   Run multi-threaded novel or recorded-trace stress test\n"
-        "  slave --artifact <slave.llmooc> -m <model> --listen <H:P>  Start distributed TCP slave daemon for multi-machine inference\n"
+        "  slave --artifact <slave.llmooc> [-m <model>] --listen <H:P>  Start distributed TCP slave daemon (model optional; streams shard from master)\n"
         "  mcp-opt -m <model> [opts] [--http-port <P>]                Start MCP JSON-RPC 2.0 parametric optimizer (stdio / HTTP; zero code edit)\n"
         "  server [llmoo_server options...]                           Start multi-model daemon + OpenAI API + --record + HTML dashboard\n"
         "  status | ps [--server URL] [--json]                        Show running llmoo_server models, VRAM & TTL countdown\n"
@@ -997,7 +997,8 @@ int cmd_slave(int argc, char* argv[], int start_idx) {
             preferred_backend = argv[++i];
         } else if (std::strcmp(a, "-h") == 0 || std::strcmp(a, "--help") == 0) {
             std::printf(
-                "Usage: llmoo slave --artifact <slave.llmooc> -m <model> --listen <host:port> [--backend <name>]\n");
+                "Usage: llmoo slave --artifact <slave.llmooc> [-m <model>] --listen <host:port> [--backend <name>]\n"
+                "  -m, --model is optional: when omitted, slave starts awaiting weights streamed over TCP from master.\n");
             return 0;
         } else if (artifact_path.empty() && a[0] != '-') {
             artifact_path = expand_tilde(a);
@@ -1008,7 +1009,7 @@ int cmd_slave(int argc, char* argv[], int start_idx) {
     }
 
     if (artifact_path.empty()) {
-        std::fprintf(stderr, "Usage: llmoo slave --artifact <slave.llmooc> -m <model> --listen <host:port>\n");
+        std::fprintf(stderr, "Usage: llmoo slave --artifact <slave.llmooc> [-m <model>] --listen <host:port>\n");
         return 1;
     }
 
@@ -1025,7 +1026,7 @@ int cmd_slave(int argc, char* argv[], int start_idx) {
     std::string err;
     std::fprintf(stderr, "[llmoo slave] Starting TCP slave daemon on %s:%d (artifact=%s, model=%s)\n",
                  host.c_str(), port, artifact_path.c_str(),
-                 model_path.empty() ? "<from-artifact-manifest>" : model_path.c_str());
+                 model_path.empty() ? "<awaiting-master-stream>" : model_path.c_str());
     if (!llmoo::run_slave_server(artifact_path, model_path, host, port, preferred_backend, &err)) {
         std::fprintf(stderr, "[llmoo slave] Failed: %s\n", err.c_str());
         return 1;
@@ -2123,6 +2124,8 @@ int cmd_video(int argc, char* argv[], int start_idx) {
     std::string init_last_lat_path;
     std::string init_first_frame_path;
     std::string init_last_frame_path;
+    std::vector<std::string> ref_image_paths;
+    float       ref_guide_strength = 1.0f;
     float       boundary_strength = 0.92f;
     float       boundary_feather  = 0.25f;
     int         frames            = 17;
@@ -2133,6 +2136,8 @@ int cmd_video(int argc, char* argv[], int start_idx) {
     float       cfg_scale         = 5.0f;
     float       flow_shift        = 0.0f; // 0 => architecture default
     float       teacache          = 0.15f;
+    int         text_seq_len      = 0;    // 0 => auto/dynamic model-adaptive sizing
+    int         max_prompt_tokens = 4096;
     uint64_t    seed              = 42;
     bool        synthetic         = false;
     bool        distilled         = false;
@@ -2170,14 +2175,18 @@ int cmd_video(int argc, char* argv[], int start_idx) {
             "  --shift <float>          Flow-matching schedule shift (default: arch/dynamic)\n"
             "  --scheduler <name>       unipc | euler | ltx_distilled (default: unipc)\n"
             "  --teacache <float>       TeaCache adaptive skip threshold (default: 0.15; 0 disables)\n"
+            "  --max-prompt-tokens <N>  Max prompt token ceiling for dynamic sizing (default: 4096)\n"
+            "  --text-seq-len <N>       Fixed text seq len override (default: 0 = auto/dynamic)\n"
             "  --seed <N>               Random seed (default: 42)\n"
             "  --backend <name>         Compute backend (rocm|mlx|cuda|cpu|auto)\n"
             "  --save-head-latent <p>   Save t=0 boundary latent slice (.lat) for shot continuity\n"
             "  --save-tail-latent <p>   Save t=T-1 boundary latent slice (.lat) for shot chaining\n"
             "  --init-first-latent <p>  Pin t=0 latent from previous shot's tail .lat file\n"
             "  --init-last-latent <p>   Pin t=T-1 latent from next shot's head .lat file (keep_ends)\n"
-            "  --init-first-frame <png> Fallback RGB PNG/PPM projector for t=0 boundary anchor\n"
-            "  --init-last-frame <png>  Fallback RGB PNG/PPM projector for t=T-1 boundary anchor\n"
+            "  --init-first-frame <img|png> RGB PNG/JPG/PPM anchor for t=0 (real LTX 3D VAE encoder when --vae set)\n"
+            "  --init-last-frame <img|png>  RGB PNG/JPG/PPM anchor for t=T-1 (real LTX 3D VAE encoder when --vae set)\n"
+            "  --ref-image <path>       Reference image guide (repeatable; appended as clean LTX keyframe token)\n"
+            "  --ref-strength <float>   Reference image guide conditioning strength [0..1] (default: 1.0)\n"
             "  --boundary-strength <f>  Rectified-flow boundary lock strength [0..1] (default: 0.92)\n"
             "  --boundary-feather <f>   Smooth temporal feather onto t=1 / t=T-2 [0..1] (default: 0.25)\n"
             "  --synthetic              Run lightweight synthetic Video DiT without model file\n"
@@ -2257,6 +2266,10 @@ int cmd_video(int argc, char* argv[], int start_idx) {
             }
         } else if (arg == "--teacache") {
             teacache = static_cast<float>(std::atof(need("--teacache").c_str()));
+        } else if (arg == "--max-prompt-tokens") {
+            max_prompt_tokens = std::max(64, std::atoi(need("--max-prompt-tokens").c_str()));
+        } else if (arg == "--text-seq-len") {
+            text_seq_len = std::max(0, std::atoi(need("--text-seq-len").c_str()));
         } else if (arg == "--seed") {
             seed = static_cast<uint64_t>(std::strtoull(need("--seed").c_str(), nullptr, 10));
         } else if (arg == "--backend") {
@@ -2273,6 +2286,11 @@ int cmd_video(int argc, char* argv[], int start_idx) {
             init_first_frame_path = need("--init-first-frame");
         } else if (arg == "--init-last-frame") {
             init_last_frame_path = need("--init-last-frame");
+        } else if (arg == "--ref-image") {
+            std::string rp = expand_tilde(need("--ref-image"));
+            if (!rp.empty()) ref_image_paths.push_back(std::move(rp));
+        } else if (arg == "--ref-strength") {
+            ref_guide_strength = static_cast<float>(std::atof(need("--ref-strength").c_str()));
         } else if (arg == "--boundary-strength") {
             boundary_strength = static_cast<float>(std::atof(need("--boundary-strength").c_str()));
         } else if (arg == "--boundary-feather") {
@@ -2386,21 +2404,20 @@ int cmd_video(int argc, char* argv[], int start_idx) {
     req.teacache_threshold        = teacache;
     req.scheduler                 = sched;
     req.distilled                 = distilled;
+    req.text_seq_len              = text_seq_len;
+    req.max_text_seq_len          = max_prompt_tokens;
     req.seed                      = seed;
     req.boundary_lock_strength    = boundary_strength;
     req.boundary_feather_strength = boundary_feather;
+    req.reference_image_paths     = ref_image_paths;
+    req.ref_guide_strength        = ref_guide_strength;
 
-    // Resolve exact aligned latent grid dimensions for PNG fallback projection
+    // Resolve exact aligned latent grid dimensions for init-frame encoding
     const auto& aspec = pipeline.arch_spec();
     const int align_h = std::max(1, aspec.vae_stride_h * aspec.patch_h);
     const int align_w = std::max(1, aspec.vae_stride_w * aspec.patch_w);
     const int out_w_a = std::max(align_w, ((width + align_w / 2) / align_w) * align_w);
     const int out_h_a = std::max(align_h, ((height + align_h / 2) / align_h) * align_h);
-    const int h_lat_a = out_h_a / aspec.vae_stride_h;
-    const int w_lat_a = out_w_a / aspec.vae_stride_w;
-    const int patch_d = pipeline.dit_config().get_int("patch_in_dim",
-                                                      aspec.latent_channels * aspec.patch_t * aspec.patch_h * aspec.patch_w);
-    const int c_lat_a = std::max(1, patch_d / std::max(1, aspec.patch_t * aspec.patch_h * aspec.patch_w));
 
     if (!init_first_lat_path.empty()) {
         if (!llmoo::VideoPipeline::load_latent_slice_file(init_first_lat_path, req.init_first_latent, nullptr, nullptr, nullptr, &err)) {
@@ -2414,7 +2431,10 @@ int cmd_video(int argc, char* argv[], int start_idx) {
             std::fprintf(stderr, "[llmoo video] Failed to load --init-first-frame '%s': %s\n", init_first_frame_path.c_str(), err.c_str());
             return 1;
         }
-        req.init_first_latent = llmoo::VideoPipeline::encode_rgb_frame_to_latent_approx(rgb, iw, ih, h_lat_a, w_lat_a, c_lat_a);
+        if (!pipeline.encode_image_to_latent(rgb, iw, ih, out_w_a, out_h_a, req.init_first_latent, &err)) {
+            std::fprintf(stderr, "[llmoo video] Failed to encode --init-first-frame '%s': %s\n", init_first_frame_path.c_str(), err.c_str());
+            return 1;
+        }
     }
 
     if (!init_last_lat_path.empty()) {
@@ -2429,7 +2449,10 @@ int cmd_video(int argc, char* argv[], int start_idx) {
             std::fprintf(stderr, "[llmoo video] Failed to load --init-last-frame '%s': %s\n", init_last_frame_path.c_str(), err.c_str());
             return 1;
         }
-        req.init_last_latent = llmoo::VideoPipeline::encode_rgb_frame_to_latent_approx(rgb, iw, ih, h_lat_a, w_lat_a, c_lat_a);
+        if (!pipeline.encode_image_to_latent(rgb, iw, ih, out_w_a, out_h_a, req.init_last_latent, &err)) {
+            std::fprintf(stderr, "[llmoo video] Failed to encode --init-last-frame '%s': %s\n", init_last_frame_path.c_str(), err.c_str());
+            return 1;
+        }
     }
 
     if (verbose) {
@@ -2469,13 +2492,15 @@ int cmd_video(int argc, char* argv[], int start_idx) {
     }
 
     std::printf(
-        "[llmoo video] arch=%s backend=%s size=%dx%d frames=%d fps=%d cfg_b2=%d distilled=%d lock_first=%d lock_last=%d\n"
+        "[llmoo video] arch=%s backend=%s size=%dx%d frames=%d fps=%d cfg_b2=%d distilled=%d lock_first=%d lock_last=%d ref_guides=%d per_tok_t=%d l_txt=%d\n"
         "TEACACHE_SKIPPED_STEPS=%d/%d VID_STEPS_PER_SEC=%.2f VID_FPS=%.2f "
         "T5_MS=%.1f DIT_MS=%.1f VAE_MS=%.1f TOTAL_MS=%.1f OUTPUT=%s (%s)\n",
         res.stats.arch_name.c_str(), res.stats.backend_name.c_str(),
         res.width, res.height, res.num_frames, res.fps,
         res.stats.used_cfg_batch2 ? 1 : 0, res.stats.used_distilled_sched ? 1 : 0,
         res.stats.used_first_latent_lock ? 1 : 0, res.stats.used_last_latent_lock ? 1 : 0,
+        res.stats.num_reference_guides, res.stats.used_per_token_cond_t ? 1 : 0,
+        res.stats.resolved_text_seq_len,
         res.stats.teacache_skipped_steps, res.stats.total_steps,
         res.stats.vid_steps_per_sec, res.stats.vid_fps,
         res.stats.t5_encode_ms, res.stats.dit_denoise_ms, res.stats.vae_decode_ms, res.stats.total_ms,

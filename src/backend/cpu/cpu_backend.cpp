@@ -5633,7 +5633,14 @@ public:
         ctx.tokens               = tokens.empty() ? nullptr : &tokens;
         ctx.compiled             = &compiled;
 
+        int explicit_batch_B = 0;
         for (const auto& [sname, vec] : in_slots) {
+            if (sname == "__batch_size") {
+                if (!vec.empty()) {
+                    explicit_batch_B = std::max(1, static_cast<int>(std::lround(vec[0])));
+                }
+                continue;
+            }
             int cols = 0;
             if (auto it = compiled.slot_feature_dims.find(sname); it != compiled.slot_feature_dims.end() && it->second > 0) {
                 cols = it->second;
@@ -5651,7 +5658,9 @@ public:
             }
             ctx.slots[sname] = Tensor2D{cols, rows, vec};
         }
-        if (tokens.empty()) {
+        if (explicit_batch_B > 0) {
+            ctx.num_batches = explicit_batch_B;
+        } else if (tokens.empty()) {
             auto cit = ctx.slots.find("cond_t");
             if (cit != ctx.slots.end() && cit->second.rows >= 2) {
                 const int cand_B = cit->second.rows;

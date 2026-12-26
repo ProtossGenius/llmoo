@@ -81,7 +81,7 @@ fn arch(cfg: Config) -> Arch {
 
 fn forward(a: Arch,
            latents: f32[B, L, a.patch_in_dim],
-           cond_t:  f32[B, 1, a.time_dim],
+           cond_t:  f32[B, L, a.time_dim],
            context: f32[B, L_txt, a.text_dim]) -> f32[B, L, a.patch_out_dim] {
     let t_emb  = cond_t  >> linear(a.time_embed_1, a.time_embed_1_b) >> silu()
                          >> linear(a.time_embed_2, a.time_embed_2_b);
