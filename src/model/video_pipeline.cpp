@@ -4469,6 +4469,45 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
         }
 
         if (raw_out.empty()) {
+            if (debug_parity && s == 0 && std::string(std::getenv("LLMOO_DEBUG_VIDEO_PARITY")) == "2" && split_info_.valid) {
+                auto vec_norm = [](const std::vector<float>& v, size_t max_n = 0) -> double {
+                    const size_t lim = (max_n > 0 && max_n < v.size()) ? max_n : v.size();
+                    double ss = 0.0;
+                    for (size_t i = 0; i < lim; ++i) ss += static_cast<double>(v[i]) * v[i];
+                    return std::sqrt(ss);
+                };
+                std::unordered_map<std::string, std::vector<float>> dbg_in = {
+                    {"inputs", patches_in}, {"cond_t", cond_t_in}, {"context", ctx_packed}, {"__batch_size", batch_hint},
+                };
+                if (!cross_attn_valid_lens.empty()) dbg_in["__cross_attn_valid_lens"] = cross_attn_valid_lens;
+                std::unordered_map<std::string, std::vector<float>> pre_o;
+                if (backend_->execute_subgraph(grid_ir, 0, split_info_.blocks_begin, {}, 0, dbg_in, pre_o)) {
+                    const size_t n_act = (!cross_attn_valid_lens.empty())
+                        ? static_cast<size_t>(cross_attn_valid_lens[0]) * static_cast<size_t>(dit_cfg_.get_int("n_embd", 2048))
+                        : 0u;
+                    std::fprintf(stderr, "[PARITY_L] patchify_x=%.4f t_emb=%.4f e_proj=%.4f ctx_act=%.4f ctx_all=%.4f\n",
+                                 vec_norm(pre_o[split_info_.x_before_slot]),
+                                 vec_norm(pre_o[split_info_.t_emb_slot]),
+                                 vec_norm(pre_o[split_info_.e_proj_slot]),
+                                 vec_norm(pre_o[split_info_.ctx_slot], n_act),
+                                 vec_norm(pre_o[split_info_.ctx_slot]));
+                }
+                for (int target_l : {0, 1, 13, 27}) {
+                    int end_op = split_info_.blocks_begin;
+                    std::string last_out;
+                    for (int op_i = split_info_.blocks_begin; op_i < split_info_.blocks_end; ++op_i) {
+                        if (grid_ir.ir.ops[static_cast<size_t>(op_i)].layer_idx <= target_l) {
+                            end_op = op_i + 1;
+                            last_out = grid_ir.ir.ops[static_cast<size_t>(op_i)].out;
+                        }
+                    }
+                    std::unordered_map<std::string, std::vector<float>> bo;
+                    if (end_op > split_info_.blocks_begin && backend_->execute_subgraph(grid_ir, 0, end_op, {}, 0, dbg_in, bo)) {
+                        std::fprintf(stderr, "[PARITY_L] blk[%2d] (%s) norm=%.4f\n",
+                                     target_l, last_out.c_str(), vec_norm(bo[last_out]));
+                    }
+                }
+            }
             std::unordered_map<std::string, std::vector<float>> in_slots = {
                 {"inputs",       patches_in},
                 {"cond_t",       cond_t_in},
