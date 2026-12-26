@@ -4112,10 +4112,24 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
 
     // Initialize deterministic Gaussian noise latents [t_exec, H_lat, W_lat, C_lat]
     // Generate video frames [0..t_lat) first so seed determinism for target frames is preserved.
+    // When req.init_noise_latent is provided, inject it verbatim into [0..t_lat) for exact Torch/ComfyUI parity!
     std::mt19937_64 rng(req.seed);
     std::normal_distribution<float> ndist(0.0f, 1.0f);
     std::vector<float> latents(static_cast<size_t>(t_exec) * slice_elems);
     for (float& v : latents) v = ndist(rng);
+    if (!req.init_noise_latent.empty()) {
+        const size_t expected_noise = static_cast<size_t>(t_lat) * slice_elems;
+        if (req.init_noise_latent.size() != expected_noise) {
+            if (out_err) {
+                *out_err = "init_noise_latent size mismatch: expected " + std::to_string(expected_noise) +
+                           " (" + std::to_string(t_lat) + "x" + std::to_string(h_lat) + "x" +
+                           std::to_string(w_lat) + "x" + std::to_string(c_lat) + "), got " +
+                           std::to_string(req.init_noise_latent.size());
+            }
+            return false;
+        }
+        std::memcpy(latents.data(), req.init_noise_latent.data(), expected_noise * sizeof(float));
+    }
 
     // Per-frame denoise_mask (0.0 = conditioned clean token, 1.0 = fully denoised) & clean target slices
     std::vector<float> frame_denoise_mask(static_cast<size_t>(t_exec), 1.0f);
@@ -4518,11 +4532,12 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
         latents.resize(static_cast<size_t>(t_lat) * slice_elems);
     }
 
-    // Export boundary latent slices (t=0 head & t=T_lat-1 tail) for downstream shot chaining
+    // Export boundary latent slices (t=0 head & t=T_lat-1 tail) + full final_latents for parity verification
     out_result.latent_t = t_lat;
     out_result.latent_h = h_lat;
     out_result.latent_w = w_lat;
     out_result.latent_c = c_lat;
+    out_result.final_latents = latents;
     out_result.first_latent_slice.assign(latents.begin(), latents.begin() + static_cast<std::ptrdiff_t>(slice_elems));
     out_result.last_latent_slice.assign(latents.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(t_lat - 1) * slice_elems),
                                         latents.end());

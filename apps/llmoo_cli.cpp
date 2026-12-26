@@ -2120,8 +2120,10 @@ int cmd_video(int argc, char* argv[], int start_idx) {
     std::string preferred_backend = "";
     std::string save_head_lat_path;
     std::string save_tail_lat_path;
+    std::string save_final_lat_path;
     std::string init_first_lat_path;
     std::string init_last_lat_path;
+    std::string init_noise_lat_path;
     std::string init_first_frame_path;
     std::string init_last_frame_path;
     std::vector<std::string> ref_image_paths;
@@ -2181,8 +2183,10 @@ int cmd_video(int argc, char* argv[], int start_idx) {
             "  --backend <name>         Compute backend (rocm|mlx|cuda|cpu|auto)\n"
             "  --save-head-latent <p>   Save t=0 boundary latent slice (.lat) for shot continuity\n"
             "  --save-tail-latent <p>   Save t=T-1 boundary latent slice (.lat) for shot chaining\n"
+            "  --save-final-latent <p>  Save full denoised [T,H,W,C] float32 pre-VAE latent (.f32)\n"
             "  --init-first-latent <p>  Pin t=0 latent from previous shot's tail .lat file\n"
             "  --init-last-latent <p>   Pin t=T-1 latent from next shot's head .lat file (keep_ends)\n"
+            "  --init-noise <p>         Inject exact initial noise z_T [T,H,W,C] float32 (.f32/.lat) for temp=0 parity\n"
             "  --init-first-frame <img|png> RGB PNG/JPG/PPM anchor for t=0 (real LTX 3D VAE encoder when --vae set)\n"
             "  --init-last-frame <img|png>  RGB PNG/JPG/PPM anchor for t=T-1 (real LTX 3D VAE encoder when --vae set)\n"
             "  --ref-image <path>       Reference image guide (repeatable; appended as clean LTX keyframe token)\n"
@@ -2278,10 +2282,14 @@ int cmd_video(int argc, char* argv[], int start_idx) {
             save_head_lat_path = need("--save-head-latent");
         } else if (arg == "--save-tail-latent") {
             save_tail_lat_path = need("--save-tail-latent");
+        } else if (arg == "--save-final-latent") {
+            save_final_lat_path = need("--save-final-latent");
         } else if (arg == "--init-first-latent") {
             init_first_lat_path = need("--init-first-latent");
         } else if (arg == "--init-last-latent") {
             init_last_lat_path = need("--init-last-latent");
+        } else if (arg == "--init-noise" || arg == "--init-noise-latent") {
+            init_noise_lat_path = need(arg.c_str());
         } else if (arg == "--init-first-frame") {
             init_first_frame_path = need("--init-first-frame");
         } else if (arg == "--init-last-frame") {
@@ -2419,6 +2427,13 @@ int cmd_video(int argc, char* argv[], int start_idx) {
     const int out_w_a = std::max(align_w, ((width + align_w / 2) / align_w) * align_w);
     const int out_h_a = std::max(align_h, ((height + align_h / 2) / align_h) * align_h);
 
+    if (!init_noise_lat_path.empty()) {
+        if (!llmoo::VideoPipeline::load_latent_slice_file(init_noise_lat_path, req.init_noise_latent, nullptr, nullptr, nullptr, &err)) {
+            std::fprintf(stderr, "[llmoo video] Failed to load --init-noise '%s': %s\n", init_noise_lat_path.c_str(), err.c_str());
+            return 1;
+        }
+    }
+
     if (!init_first_lat_path.empty()) {
         if (!llmoo::VideoPipeline::load_latent_slice_file(init_first_lat_path, req.init_first_latent, nullptr, nullptr, nullptr, &err)) {
             std::fprintf(stderr, "[llmoo video] Failed to load --init-first-latent '%s': %s\n", init_first_lat_path.c_str(), err.c_str());
@@ -2479,6 +2494,14 @@ int cmd_video(int argc, char* argv[], int start_idx) {
         if (!llmoo::VideoPipeline::save_latent_slice_file(save_tail_lat_path, res.last_latent_slice,
                                                           res.latent_h, res.latent_w, res.latent_c, &err)) {
             std::fprintf(stderr, "[llmoo video] Failed to save --save-tail-latent '%s': %s\n", save_tail_lat_path.c_str(), err.c_str());
+            return 1;
+        }
+    }
+    if (!save_final_lat_path.empty()) {
+        std::ofstream lofs(save_final_lat_path, std::ios::binary);
+        if (!lofs || !lofs.write(reinterpret_cast<const char*>(res.final_latents.data()),
+                                 static_cast<std::streamsize>(res.final_latents.size() * sizeof(float)))) {
+            std::fprintf(stderr, "[llmoo video] Failed to save --save-final-latent '%s'\n", save_final_lat_path.c_str());
             return 1;
         }
     }

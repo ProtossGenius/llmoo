@@ -485,6 +485,7 @@ struct VideoGenerationRequest {
     // Mathematical First/Last-Frame Boundary-Latent Continuity (Lightricks Per-Token denoise_mask / Rectified-Flow)
     std::vector<float> init_first_latent;                 // [H_lat * W_lat * C_lat], pins t_lat = 0
     std::vector<float> init_last_latent;                  // [H_lat * W_lat * C_lat], pins t_lat = T_lat - 1
+    std::vector<float> init_noise_latent;                 // Optional full [T_lat * H_lat * W_lat * C_lat] deterministic z_T
     float              boundary_lock_strength    = 0.92f; // [0, 1] strength at t=0 / t=T_lat-1 (exact z0 pin when > 0)
     float              boundary_feather_strength = 0.25f; // [0, 1] smooth temporal feather onto t=1 / t=T_lat-2 (Wan2.1)
 
@@ -531,6 +532,7 @@ struct VideoGenerationResult {
     int                               latent_c   = 0;
     std::vector<float>                first_latent_slice; // [H_lat * W_lat * C_lat] at t_lat = 0
     std::vector<float>                last_latent_slice;  // [H_lat * W_lat * C_lat] at t_lat = T_lat - 1
+    std::vector<float>                final_latents;      // Full denoised [T_lat * H_lat * W_lat * C_lat] pre-VAE latents
     VideoGenStats                     stats;
 };
 

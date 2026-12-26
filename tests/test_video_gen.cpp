@@ -2348,3 +2348,55 @@ TEST(VideoGenTest, CrossAttentionValidLensMasksPaddedTextKeys) {
         EXPECT_LT(out_dirty["logits"][Lq * D], -0.5f) << bname;
     }
 }
+
+TEST(VideoGenTest, DeterministicInitNoiseLatentAndFinalLatentsExport) {
+    llmoo::ModelConfig cfg;
+    cfg.arch = "wan_t2v";
+    cfg.set("n_embd", 64);
+    cfg.set("n_layer", 2);
+    cfg.set("n_head", 4);
+    cfg.set("head_dim", 16);
+    cfg.set("n_ff", 128);
+    cfg.set("patch_in_dim", 64);
+    cfg.set("patch_out_dim", 64);
+    cfg.set("time_dim", 64);
+    cfg.set("text_dim", 64);
+    cfg.set("rope_base", 10000.0);
+
+    llmoo::VideoPipeline pipeline(llmoo::VideoArchSpec::wan21_t2v());
+    std::string err;
+    ASSERT_TRUE(pipeline.init_dit_synthetic(cfg, /*seed=*/2026, "", &err)) << err;
+
+    // For Wan2.1: frames=5 -> t_lat=2, width=64 -> w_lat=8, height=64 -> h_lat=8, c_lat=16 -> 2048 floats.
+    const size_t n_elems = 2u * 8u * 8u * 16u;
+    std::vector<float> shared_z(n_elems);
+    for (size_t i = 0; i < n_elems; ++i) {
+        shared_z[i] = std::sin(static_cast<float>(i) * 0.137f) * 0.85f;
+    }
+
+    llmoo::VideoGenerationRequest req1;
+    req1.prompt             = "Deterministic Western courtyard at golden hour";
+    req1.frames             = 5;
+    req1.width              = 64;
+    req1.height             = 64;
+    req1.steps              = 4;
+    req1.cfg_scale          = 3.5f;
+    req1.teacache_threshold = 0.0f;
+    req1.seed               = 111;
+    req1.init_noise_latent  = shared_z;
+
+    llmoo::VideoGenerationRequest req2 = req1;
+    req2.seed = 999999; // Different RNG seed MUST be overridden verbatim by init_noise_latent!
+
+    llmoo::VideoGenerationResult res1, res2;
+    ASSERT_TRUE(pipeline.generate(req1, res1, &err)) << err;
+    ASSERT_TRUE(pipeline.generate(req2, res2, &err)) << err;
+    ASSERT_EQ(res1.final_latents.size(), n_elems);
+    ASSERT_EQ(res2.final_latents.size(), n_elems);
+
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < n_elems; ++i) {
+        max_diff = std::max(max_diff, std::abs(res1.final_latents[i] - res2.final_latents[i]));
+    }
+    EXPECT_LT(max_diff, 1e-5f) << "Shared init_noise_latent must yield deterministic identical final_latents";
+}
