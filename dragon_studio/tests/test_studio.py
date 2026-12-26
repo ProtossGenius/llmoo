@@ -1497,6 +1497,168 @@ class DragonStudioTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_15_task_queue_priority_double_jump_badges_and_filters(self) -> None:
+        html = (STUDIO_DIR / "web" / "index.html").read_text(encoding="utf-8")
+        for marker in (
+            "sbTabBtnTasks",
+            "sbPaneTasks",
+            "sidebarTaskList",
+            "sbTaskStatusFilters",
+            "taskContextMenu",
+            "openTaskContextMenu",
+            "jumpTaskQueue",
+            "/api/tasks",
+        ):
+            self.assertIn(marker, html, f"Missing task list UI marker: {marker}")
+
+        with tempfile.TemporaryDirectory(prefix="dragon_studio_tasks_") as tmp:
+            tmp_path = Path(tmp)
+            models_dir = tmp_path / "models"
+            create_dummy_weights(models_dir)
+            log_file = tmp_path / "exec_order.jsonl"
+            mock_bin = tmp_path / "llmoo_mock"
+            create_mock_llmoo_script(mock_bin, "mock-task-v1", delay_sec=0.35, log_file=log_file)
+
+            preset = json.loads((STUDIO_DIR / "presets" / "dragon_king_18shots.json").read_text(encoding="utf-8"))
+            preset["segments"] = preset["segments"][:4]
+            preset["dialogues"] = [d for d in preset["dialogues"] if d["seg_idx"] <= 4]
+            preset["episodes"] = [preset["episodes"][0]]
+            preset_path = tmp_path / "preset_tasks.json"
+            preset_path.write_text(json.dumps(preset, ensure_ascii=False), encoding="utf-8")
+
+            studio_dir = tmp_path / "studio"
+            engine = DragonStudioEngine(
+                studio_root=studio_dir,
+                preset_path=preset_path,
+                llmoo_bin=str(mock_bin),
+                models_dir=str(models_dir),
+                backend="cpu",
+                enable_idle_translator=False,
+            )
+            port = free_port()
+            srv = DragonStudioHTTPServer(("127.0.0.1", port), StudioRequestHandler, engine=engine, web_dir=STUDIO_DIR / "web")
+            th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # 1) Create one completed task (sync image gen) & one failed task (unknown job type) first
+                st_ok, _, sync_img = http_json(
+                    f"{base}/api/characters/linxuan/stages/linxuan_a1/generate_ref",
+                    "POST",
+                    {"seed": 101},
+                )
+                self.assertEqual(st_ok, 200)
+                t_done_id = sync_img["task_id"]
+
+                bad_res = engine.enqueue_job({"type": "intentionally_invalid_job"})
+                t_fail_id = bad_res["job_id"]
+                for _ in range(80):
+                    _, _, tl = http_json(f"{base}/api/tasks")
+                    t_fail = next((x for x in tl["tasks"] if x["id"] == t_fail_id), None)
+                    if t_fail and t_fail["status"] == "failed":
+                        break
+                    time.sleep(0.05)
+
+                # Clear exec log before priority-order run
+                log_file.write_text("", encoding="utf-8")
+
+                # 2) Enqueue T0 (running anchor) + T1..T4 while T0 is running!
+                _, _, r0 = http_json(f"{base}/api/segment/1/regenerate", "POST", {"mode": "ref_only", "seed": 5000, "video_engine": "llmoo"})
+                t0_id = r0["job_id"]
+                # Wait briefly until T0 is running
+                for _ in range(60):
+                    _, _, tl0 = http_json(f"{base}/api/tasks?status=running")
+                    if tl0["tasks"] and tl0["tasks"][0]["id"] == t0_id:
+                        break
+                    time.sleep(0.02)
+
+                _, _, r1 = http_json(f"{base}/api/segment/2/regenerate", "POST", {"mode": "ref_only", "seed": 5001, "video_engine": "llmoo"})
+                _, _, r2 = http_json(f"{base}/api/segment/3/regenerate", "POST", {"mode": "ref_only", "seed": 5002, "video_engine": "comfyui"})
+                _, _, r3 = http_json(
+                    f"{base}/api/characters/suqingxue/stages/suqingxue_a1/generate_ref",
+                    "POST",
+                    {"seed": 5003, "video_engine": "llmoo", "async": True},
+                )
+                _, _, r4 = http_json(
+                    f"{base}/api/characters/yanqingcheng/stages/yanqingcheng_a1/generate_ref",
+                    "POST",
+                    {"seed": 5004, "video_engine": "comfyui", "async": True},
+                )
+                t1_id, t2_id, t3_id, t4_id = r1["job_id"], r2["job_id"], r3["job_id"], r4["job_id"]
+
+                # Verify media badges (视/图) & engine codes (L/P) & initial order (running -> T1..T4 earliest->latest -> finished at bottom)
+                _, _, tl_init = http_json(f"{base}/api/tasks")
+                by_id = {x["id"]: x for x in tl_init["tasks"]}
+                self.assertEqual((by_id[t1_id]["media_label"], by_id[t1_id]["engine_code"]), ("视", "L"))
+                self.assertEqual((by_id[t2_id]["media_label"], by_id[t2_id]["engine_code"]), ("视", "P"))
+                self.assertEqual((by_id[t3_id]["media_label"], by_id[t3_id]["engine_code"]), ("图", "L"))
+                self.assertEqual((by_id[t4_id]["media_label"], by_id[t4_id]["engine_code"]), ("图", "P"))
+
+                ids_init = [x["id"] for x in tl_init["tasks"]]
+                self.assertEqual(ids_init[0], t0_id)  # running first
+                self.assertEqual(ids_init[1:5], [t1_id, t2_id, t3_id, t4_id])  # normal queue earliest -> latest
+                self.assertEqual(set(ids_init[5:]), {t_done_id, t_fail_id})  # finished at bottom
+
+                # 3) Jump T3 once -> enters jump queue ahead of T1, T2, T4
+                st_j1, _, j1 = http_json(f"{base}/api/tasks/{t3_id}/jump", "POST", {"action": "jump"})
+                self.assertEqual(st_j1, 200)
+                self.assertEqual(j1["task"]["jump_count"], 1)
+                self.assertEqual([x["id"] for x in j1["tasks"][1:5]], [t3_id, t1_id, t2_id, t4_id])
+
+                # 4) Jump T4 once -> enters jump queue behind T3
+                st_j2, _, j2 = http_json(f"{base}/api/tasks/{t4_id}/jump", "POST", {"action": "jump"})
+                self.assertEqual(st_j2, 200)
+                self.assertEqual(j2["task"]["jump_count"], 1)
+                self.assertEqual([x["id"] for x in j2["tasks"][1:5]], [t3_id, t4_id, t1_id, t2_id])
+
+                # 5) Jump T4 a SECOND time -> jumps to VERY FRONT of jump queue ahead of T3!
+                st_j3, _, j3 = http_json(f"{base}/api/tasks/{t4_id}/jump", "POST", {"action": "jump"})
+                self.assertEqual(st_j3, 200)
+                self.assertEqual(j3["task"]["jump_count"], 2)
+                self.assertEqual([x["id"] for x in j3["tasks"][1:5]], [t4_id, t3_id, t1_id, t2_id])
+                self.assertTrue(j3["tasks"][1]["is_jump_front"])
+
+                # 6) Verify status filter API
+                _, _, f_run = http_json(f"{base}/api/tasks?status=running")
+                self.assertEqual([x["id"] for x in f_run["tasks"]], [t0_id])
+                _, _, f_q = http_json(f"{base}/api/tasks?status=queued")
+                self.assertEqual([x["id"] for x in f_q["tasks"]], [t4_id, t3_id, t1_id, t2_id])
+                _, _, f_done = http_json(f"{base}/api/tasks?status=completed")
+                self.assertIn(t_done_id, [x["id"] for x in f_done["tasks"]])
+                _, _, f_fail = http_json(f"{base}/api/tasks?status=failed")
+                self.assertIn(t_fail_id, [x["id"] for x in f_fail["tasks"]])
+
+                # 7) Wait for all queued tasks to complete & verify ACTUAL GPU execution order was T0 -> T4 -> T3 -> T1 -> T2!
+                deadline = time.time() + 25.0
+                while time.time() < deadline:
+                    _, _, tl_end = http_json(f"{base}/api/tasks")
+                    if tl_end["counts"]["running"] == 0 and tl_end["counts"]["queued"] == 0:
+                        break
+                    time.sleep(0.08)
+                self.assertEqual(tl_end["counts"]["running"], 0)
+                self.assertEqual(tl_end["counts"]["queued"], 0)
+                self.assertEqual(tl_end["counts"]["completed"], 6)
+                self.assertEqual(tl_end["counts"]["failed"], 1)
+
+                exec_seeds = []
+                for line in log_file.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    rec = json.loads(line)
+                    if rec.get("cmd") == "video":
+                        argv = rec.get("argv") or []
+                        if "--seed" in argv:
+                            exec_seeds.append(int(argv[argv.index("--seed") + 1]))
+                self.assertEqual(exec_seeds, [5000, 5004, 5003, 5001, 5002])
+
+                # 8) Clear finished tasks
+                st_clr, _, clr = http_json(f"{base}/api/tasks/clear_finished", "POST", {})
+                self.assertEqual(st_clr, 200)
+                self.assertEqual(clr["counts"]["all"], 0)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

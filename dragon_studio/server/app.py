@@ -365,6 +365,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(self.engine.list_resources(folder=folder, kind=kind, query=q))
                 return
 
+            if path == "/api/tasks":
+                qs = parse_qs(parsed.query)
+                status_f = (qs.get("status") or [""])[0]
+                mk_f = (qs.get("media_kind") or [""])[0]
+                eng_f = (qs.get("engine") or qs.get("engine_code") or [""])[0]
+                self._send_json(self.engine.list_tasks(status=status_f, media_kind=mk_f, engine_code=eng_f))
+                return
+
             if path.startswith("/api/media/"):
                 rel = path[len("/api/media/") :]
                 resolved = self._resolve_safe_media_path(rel)
@@ -622,7 +630,30 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             m_ref_gen = re.fullmatch(r"/api/characters/([a-zA-Z0-9_-]+)/stages/([a-zA-Z0-9_-]+)/generate_ref", path)
             if m_ref_gen:
                 res = self.engine.generate_stage_ref_image(m_ref_gen.group(1), m_ref_gen.group(2), self._read_json_body())
+                self._send_json(res, status=202 if res.get("queued") else 200)
+                return
+
+            # --- Task List & Right-Click Priority Jump-Queue APIs ---
+            m_task_jump = re.fullmatch(r"/api/tasks/([a-zA-Z0-9_.-]+)/jump", path)
+            if m_task_jump:
+                body = self._read_json_body()
+                res = self.engine.jump_task_queue(
+                    m_task_jump.group(1),
+                    action=str(body.get("action") or "jump"),
+                )
                 self._send_json(res)
+                return
+
+            m_task_cancel = re.fullmatch(r"/api/tasks/([a-zA-Z0-9_.-]+)/cancel", path)
+            if m_task_cancel:
+                _ = self._read_body()
+                res = self.engine.cancel_task(m_task_cancel.group(1))
+                self._send_json(res)
+                return
+
+            if path == "/api/tasks/clear_finished":
+                _ = self._read_body()
+                self._send_json(self.engine.clear_finished_tasks())
                 return
 
             # --- Bilingual Prompt Translation (T5 CJK Guard / TranslateGemma-4B) ---

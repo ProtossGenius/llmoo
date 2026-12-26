@@ -608,8 +608,11 @@ class DragonStudioEngine:
         self._active_proc: Optional[subprocess.Popen] = None
         self._cancel_event = threading.Event()
         self._reload_interrupt_event = threading.Event()
-        self._job_queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+        self._queue_cond = threading.Condition(self._lock)
+        self._queued_jobs: List[Dict[str, Any]] = []
         self._current_job: Optional[Dict[str, Any]] = None
+        self._task_seq: int = 0
+        self._task_id_counter: int = 0
         self._gpu_cache: Tuple[float, Dict[str, Any]] = (0.0, {})
 
         self.preset = json.loads(self.preset_path.read_text(encoding="utf-8"))
@@ -1137,6 +1140,7 @@ class DragonStudioEngine:
                     loaded.setdefault("engine_reload_history", [])
                     loaded.setdefault("gacha_cards", [])
                     loaded.setdefault("events", [])
+                    loaded.setdefault("tasks", [])
                     loaded.setdefault("job", {"status": "idle", "progress": 0.0})
                     loaded.setdefault("voice_presets", copy.deepcopy(self.preset["voice_presets"]))
                     ts = loaded.setdefault("timeline_settings", copy.deepcopy(DEFAULT_TIMELINE_SETTINGS))
@@ -1151,6 +1155,7 @@ class DragonStudioEngine:
                     loaded["active_video_engine"] = active_eng
 
                     self.state = loaded
+                    self._init_tasks_after_load_locked()
                     for ep in self.state["episodes"]:
                         self._project_episode_engine_locked(ep, active_eng)
                     self._sync_active_episode_mirrors_locked()
@@ -1178,11 +1183,13 @@ class DragonStudioEngine:
             "gacha_cards": [],
             "engine": {},
             "engine_reload_history": [],
+            "tasks": [],
             "job": {"status": "idle", "type": "", "progress": 0.0, "detail": "待命中"},
             "pending_resume_job": None,
             "events": [],
             "updated_at": now_iso(),
         }
+        self._init_tasks_after_load_locked()
         for ep in self.state["episodes"]:
             self._project_episode_engine_locked(ep, "llmoo")
             self._recompute_timeline(ep["id"])
@@ -1711,6 +1718,14 @@ class DragonStudioEngine:
         self._save_state()
 
         if was_running and resume and interrupted_job:
+            with self._lock:
+                old_t = self._find_task_locked(str(interrupted_job.get("job_id") or ""))
+                if old_t and old_t.get("status") in ("running", "reloading"):
+                    old_t["status"] = "cancelled"
+                    old_t["detail"] = "引擎热更新中断，已自动续跑"
+                    old_t["finished_seq"] = self._next_task_seq_locked()
+                    old_t["finished_at"] = now_iso()
+                    old_t["updated_at"] = now_iso()
             self.enqueue_job(interrupted_job)
 
         return {"ok": True, "reload": record, "engine": caps}
@@ -1734,11 +1749,21 @@ class DragonStudioEngine:
         self._cancel_event.set()
         with self._lock:
             self.state["pending_resume_job"] = None
-            while not self._job_queue.empty():
-                try:
-                    self._job_queue.get_nowait()
-                except queue.Empty:
-                    break
+            cancelled_queued = list(self._queued_jobs)
+            self._queued_jobs.clear()
+            for qj in cancelled_queued:
+                t = self._find_task_locked(str(qj.get("job_id") or ""))
+                if t and t.get("status") == "queued":
+                    t["status"] = "cancelled"
+                    t["detail"] = "已中止"
+                    t["finished_seq"] = self._next_task_seq_locked()
+                    t["finished_at"] = now_iso()
+                    t["updated_at"] = now_iso()
+            if self._current_job is not None:
+                ct = self._find_task_locked(str(self._current_job.get("job_id") or ""))
+                if ct and ct.get("status") in ("running", "queued"):
+                    ct["detail"] = "正在中止..."
+                    ct["updated_at"] = now_iso()
         self._terminate_active_process()
         self._append_event("job", "用户请求中止当前生成任务。")
         self._save_state()
@@ -1795,7 +1820,11 @@ class DragonStudioEngine:
         with self._lock:
             self._recompute_timeline()
             self._sync_active_episode_mirrors_locked()
-            return copy.deepcopy(self.state)
+            snap = copy.deepcopy(self.state)
+            tasks, counts = self._get_sorted_tasks_locked()
+            snap["tasks"] = tasks
+            snap["task_counts"] = counts
+            return snap
 
     def get_characters_view(self) -> Dict[str, Any]:
         with self._lock:
@@ -1939,13 +1968,17 @@ class DragonStudioEngine:
         with self._lock:
             self._recompute_timeline()
             self._sync_active_episode_mirrors_locked()
+            tasks, task_counts = self._get_sorted_tasks_locked()
             return {
                 "updated_at": now_iso(),
                 "active_episode_id": self.state["active_episode_id"],
+                "active_video_engine": self.state.get("active_video_engine", "llmoo"),
                 "summary": copy.deepcopy(self.state.get("summary", {})),
                 "workspace_disk": copy.deepcopy(self.state.get("workspace_disk", {})),
                 "translator": self._get_translator_status_locked(),
                 "job": copy.deepcopy(self.state.get("job", {})),
+                "tasks": tasks,
+                "task_counts": task_counts,
                 "engine": copy.deepcopy(self.state.get("engine", {})),
                 "engine_reload_history": copy.deepcopy(self.state.get("engine_reload_history", [])[-15:]),
                 "export": copy.deepcopy(self.state.get("export", {})),
@@ -2492,152 +2525,657 @@ class DragonStudioEngine:
         self._save_state()
         return {"ok": True, "deleted_ref_id": ref_id, "stage": st_snap, "character": ch_snap}
 
-    def generate_stage_ref_image(self, cid: str, sid: str, body: Dict[str, Any]) -> Dict[str, Any]:
-        """1-click local AI character portrait generation via `llmoo video --frames 1` (T2I mode)."""
-        caps = self.probe_engine()
-        if not caps["exists"] or not caps["has_video"]:
-            raise RuntimeError(f"llmoo video 引擎不可用 ({caps['llmoo_bin']})")
-        if not self.models["video_dit"]:
-            raise RuntimeError(f"未在 {self.models_dir} 找到 LTX-Video 模型权重")
+    def generate_stage_ref_image(
+        self,
+        cid: str,
+        sid: str,
+        body: Dict[str, Any],
+        _from_worker_task_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """1-click local AI character portrait generation (T2I mode, tracked as [图] task).
 
-        with self._lock:
-            ch, st = self._get_stage_locked(cid, sid)
-            zh_src = str(body.get("prompt") or st.get("visual_prompt") or ch.get("name", "")).strip()
-            needs_tr = self._is_item_translation_dirty(st) or (bool(body.get("prompt")) and not body.get("prompt_en"))
-            base_en = str(body.get("prompt_en") or st.get("visual_prompt_en") or "").strip()
-            anchor = ch.get("visual_anchor", "")
-        if needs_tr or not base_en or contains_cjk(base_en):
-            tr_res = self._translate_prompt_with_engine(zh_src, [anchor])
-            base_en = tr_res["text_en"]
+        When `body.get("async")` is truthy (and not already executing inside the worker),
+        enqueues a `generate_ref_image` job into the priority task queue and returns immediately.
+        Otherwise executes synchronously while still tracking the task in `state["tasks"]`.
+        """
+        if bool(body.get("async")) and _from_worker_task_id is None:
+            job_body = copy.deepcopy(body)
+            job_body.pop("async", None)
+            v_eng = self._normalize_video_engine(body.get("video_engine") or body.get("engine") or "llmoo")
+            res = self.enqueue_job(
+                {
+                    "type": "generate_ref_image",
+                    "character_id": cid,
+                    "stage_id": sid,
+                    "video_engine": v_eng,
+                    "body": job_body,
+                }
+            )
+            res["queued"] = True
+            return res
+
+        eng = self._normalize_video_engine(body.get("video_engine") or body.get("engine") or "llmoo")
+        caps = self.probe_engine()
+        is_mock_llmoo = "mock" in str(caps.get("version") or "").lower() or os.environ.get("DRAGON_COMFY_ALLOW_MOCK") == "1"
+        use_real_comfy = (
+            eng == "comfyui"
+            and bool(self.comfyui_python and self.comfyui_dir and Path(self.comfyui_worker_script).is_file())
+            and not is_mock_llmoo
+        )
+
+        sync_task_id: Optional[str] = None
+        if _from_worker_task_id is None:
+            with self._lock:
+                sync_job = {
+                    "job_id": self._next_job_id_locked(),
+                    "type": "generate_ref_image",
+                    "character_id": cid,
+                    "stage_id": sid,
+                    "video_engine": eng,
+                    "created_at": now_iso(),
+                }
+                task_rec = self._create_task_record_locked(sync_job, initial_status="running")
+                task_rec["started_at"] = now_iso()
+                task_rec["detail"] = f"正在生成角色参考图 [{cid}/{sid}]"
+                sync_task_id = task_rec["id"]
+            self._save_state()
+
+        try:
+            if not use_real_comfy:
+                if not caps["exists"] or not caps["has_video"]:
+                    raise RuntimeError(f"llmoo video 引擎不可用 ({caps['llmoo_bin']})")
+                if not self.models["video_dit"]:
+                    raise RuntimeError(f"未在 {self.models_dir} 找到 LTX-Video 模型权重")
+            else:
+                if not (self.models["video_dit"] and self.models["text_encoder"] and self.models["video_vae"]):
+                    raise RuntimeError(f"未在 {self.models_dir} 找到完整 LTX-Video / T5 / VAE 权重")
+
             with self._lock:
                 ch, st = self._get_stage_locked(cid, sid)
-                if zh_src == st.get("visual_prompt", ""):
-                    st["visual_prompt_en"] = base_en
-                    st["translated_from_sha1"] = prompt_sha1(zh_src)
-                    st["translation_dirty"] = False
-                    st["translation_status"] = "ready"
-        with self._lock:
-            ch, st = self._get_stage_locked(cid, sid)
-            portrait_prompt = strip_cjk(
-                f"Cinematic film still character portrait inside a warm golden chandelier-lit Chinese mansion hall, "
-                f"sharp medium close-up facing camera, {base_en}, "
-                f"{self.state.get('global_style_prompt', '')}"
-            )
-            neg_prompt = self.state.get("negative_prompt", "")
-            vdef = self.state["video_defaults"]
-            width = int(body.get("width") or vdef.get("width", 512))
-            height = int(body.get("height") or vdef.get("height", 320))
-            is_distilled = self._is_distilled_video_model()
-            steps = int(body.get("steps") or (8 if is_distilled else 20))
-            seed = int(body["seed"]) if body.get("seed") is not None else (int(time.time() * 1000) % 1000000)
+                zh_src = str(body.get("prompt") or st.get("visual_prompt") or ch.get("name", "")).strip()
+                needs_tr = self._is_item_translation_dirty(st) or (bool(body.get("prompt")) and not body.get("prompt_en"))
+                base_en = str(body.get("prompt_en") or st.get("visual_prompt_en") or "").strip()
+                anchor = ch.get("visual_anchor", "")
+            if needs_tr or not base_en or contains_cjk(base_en):
+                tr_res = self._translate_prompt_with_engine(zh_src, [anchor])
+                base_en = tr_res["text_en"]
+                with self._lock:
+                    ch, st = self._get_stage_locked(cid, sid)
+                    if zh_src == st.get("visual_prompt", ""):
+                        st["visual_prompt_en"] = base_en
+                        st["translated_from_sha1"] = prompt_sha1(zh_src)
+                        st["translation_dirty"] = False
+                        st["translation_status"] = "ready"
+            with self._lock:
+                ch, st = self._get_stage_locked(cid, sid)
+                portrait_prompt = strip_cjk(
+                    f"Cinematic film still character portrait inside a warm golden chandelier-lit grand mansion hall, "
+                    f"sharp medium close-up facing camera, {base_en}, "
+                    f"{self.state.get('global_style_prompt', '')}"
+                )
+                neg_prompt = self.state.get("negative_prompt", "")
+                vdef = self.state["video_defaults"]
+                width = int(body.get("width") or vdef.get("width", 512))
+                height = int(body.get("height") or vdef.get("height", 320))
+                is_distilled = self._is_distilled_video_model()
+                steps = int(body.get("steps") or (8 if is_distilled else 20))
+                seed = int(body["seed"]) if body.get("seed") is not None else (int(time.time() * 1000) % 1000000)
 
-        stage_dir = self.characters_dir / cid / sid
-        stage_dir.mkdir(parents=True, exist_ok=True)
-        ref_id = f"ai_ref_{seed}_{int(time.time())}"
-        out_png = stage_dir / f"{ref_id}.png"
-        tmp_out = stage_dir / f"{ref_id}.tmp.png"
-        tmp_out.unlink(missing_ok=True)
-
-        cmd = [
-            self.llmoo_bin,
-            "video",
-            "-m",
-            self.models["video_dit"],
-            "--arch",
-            "ltx_video",
-            "-p",
-            portrait_prompt,
-            "--size",
-            f"{width}x{height}",
-            "--frames",
-            "1",
-            "--steps",
-            str(steps),
-            "--seed",
-            str(seed),
-            "-o",
-            str(tmp_out),
-        ]
-        if is_distilled:
-            cmd += ["--distilled", "--scheduler", "ltx_distilled", "--cfg", "1.0"]
-        else:
-            cmd += ["--scheduler", "euler", "--cfg", str(float(vdef.get("cfg", 3.0)))]
-        if self.backend and self.backend != "auto":
-            cmd += ["--backend", self.backend]
-        if neg_prompt:
-            cmd += ["--negative-prompt", neg_prompt]
-        if self.models["text_encoder"]:
-            cmd += ["--t5", self.models["text_encoder"]]
-        if self.models["video_vae"]:
-            cmd += ["--vae", self.models["video_vae"]]
-        if caps.get("has_max_prompt_tokens"):
-            cmd += ["--max-prompt-tokens", "4096"]
-
-        t0 = time.time()
-        rc, log_tail = self._run_subprocess(cmd, timeout_sec=600)
-        elapsed_ms = (time.time() - t0) * 1000.0
-        if rc != 0 or not tmp_out.is_file() or tmp_out.stat().st_size < 64:
+            stage_dir = self.characters_dir / cid / sid
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            ref_id = f"ai_ref_{seed}_{int(time.time())}"
+            out_png = stage_dir / f"{ref_id}.png"
+            tmp_out = stage_dir / f"{ref_id}.tmp.png"
             tmp_out.unlink(missing_ok=True)
-            err = (log_tail.strip().splitlines()[-1] if log_tail.strip() else f"rc={rc}")[:240]
-            raise RuntimeError(f"本地 AI 肖像生成失败: {err}")
 
-        # Verify PNG magic; if engine wrote MP4 container, extract frame 0 via ffmpeg
-        magic = tmp_out.read_bytes()[:8]
-        if magic.startswith(b"\x89PNG"):
-            os.replace(tmp_out, out_png)
-        elif shutil.which("ffmpeg"):
-            ff = subprocess.run(
-                ["ffmpeg", "-y", "-v", "error", "-i", str(tmp_out), "-frames:v", "1", str(out_png)],
-                capture_output=True,
-                timeout=30,
-            )
-            tmp_out.unlink(missing_ok=True)
-            if ff.returncode != 0 or not out_png.is_file():
-                raise RuntimeError("AI 肖像帧提取失败")
-        else:
-            os.replace(tmp_out, out_png)
-
-        with self._lock:
-            ch, st = self._get_stage_locked(cid, sid)
-            rel = f"characters/{cid}/{sid}/{out_png.name}"
-            is_prim = len(st["ref_images"]) == 0 or bool(body.get("set_primary", False))
-            if is_prim:
-                for r in st["ref_images"]:
-                    r["is_primary"] = False
-            item = {
-                "id": ref_id,
-                "rel_path": rel,
-                "filename": out_png.name,
-                "is_primary": is_prim,
-                "source": "ai_generated",
-                "seed": seed,
-                "generation_ms": round(elapsed_ms, 1),
-                "size_bytes": out_png.stat().st_size,
-                "created_at": now_iso(),
-            }
-            if is_prim:
-                st["ref_images"].insert(0, item)
+            if use_real_comfy:
+                tmp_vid = stage_dir / f"{ref_id}.tmp.mp4"
+                tmp_vid.unlink(missing_ok=True)
+                cmd = [
+                    self.comfyui_python,
+                    self.comfyui_worker_script,
+                    "--comfy-dir",
+                    self.comfyui_dir,
+                    "--dit",
+                    self.models["video_dit"],
+                    "--t5",
+                    self.models["text_encoder"],
+                    "--vae",
+                    self.models["video_vae"],
+                    "--prompt",
+                    portrait_prompt,
+                    "--negative-prompt",
+                    neg_prompt,
+                    "--width",
+                    str(width),
+                    "--height",
+                    str(height),
+                    "--frames",
+                    "1",
+                    "--fps",
+                    "10",
+                    "--steps",
+                    str(steps),
+                    "--cfg",
+                    str(float(vdef.get("cfg", 3.0))),
+                    "--seed",
+                    str(seed),
+                    "-o",
+                    str(tmp_vid),
+                ]
+                tmp_out = tmp_vid
             else:
-                st["ref_images"].append(item)
-            ch["updated_at"] = now_iso()
-            ch_snap = copy.deepcopy(ch)
-            st_snap = copy.deepcopy(st)
+                cmd = [
+                    self.llmoo_bin,
+                    "video",
+                    "-m",
+                    self.models["video_dit"],
+                    "--arch",
+                    "ltx_video",
+                    "-p",
+                    portrait_prompt,
+                    "--size",
+                    f"{width}x{height}",
+                    "--frames",
+                    "1",
+                    "--steps",
+                    str(steps),
+                    "--seed",
+                    str(seed),
+                    "-o",
+                    str(tmp_out),
+                ]
+                if is_distilled:
+                    cmd += ["--distilled", "--scheduler", "ltx_distilled", "--cfg", "1.0"]
+                else:
+                    cmd += ["--scheduler", "euler", "--cfg", str(float(vdef.get("cfg", 3.0)))]
+                if self.backend and self.backend != "auto":
+                    cmd += ["--backend", self.backend]
+                if neg_prompt:
+                    cmd += ["--negative-prompt", neg_prompt]
+                if self.models["text_encoder"]:
+                    cmd += ["--t5", self.models["text_encoder"]]
+                if self.models["video_vae"]:
+                    cmd += ["--vae", self.models["video_vae"]]
+                if caps.get("has_max_prompt_tokens"):
+                    cmd += ["--max-prompt-tokens", "4096"]
 
-        self._append_event("character", f"AI 生成角色参考图 [{cid}/{sid}] ({elapsed_ms/1000:.2f}s, seed={seed})")
+            t0 = time.time()
+            rc, log_tail = self._run_subprocess(cmd, timeout_sec=600)
+            elapsed_ms = (time.time() - t0) * 1000.0
+            if rc != 0 or not tmp_out.is_file() or tmp_out.stat().st_size < 64:
+                tmp_out.unlink(missing_ok=True)
+                err = (log_tail.strip().splitlines()[-1] if log_tail.strip() else f"rc={rc}")[:240]
+                raise RuntimeError(f"本地 AI 肖像生成失败: {err}")
+
+            # Verify PNG magic; if engine wrote MP4 container, extract frame 0 via ffmpeg
+            magic = tmp_out.read_bytes()[:8]
+            if magic.startswith(b"\x89PNG"):
+                os.replace(tmp_out, out_png)
+            elif shutil.which("ffmpeg"):
+                ff = subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-i", str(tmp_out), "-frames:v", "1", str(out_png)],
+                    capture_output=True,
+                    timeout=30,
+                )
+                tmp_out.unlink(missing_ok=True)
+                if ff.returncode != 0 or not out_png.is_file():
+                    raise RuntimeError("AI 肖像帧提取失败")
+            else:
+                os.replace(tmp_out, out_png)
+
+            with self._lock:
+                ch, st = self._get_stage_locked(cid, sid)
+                rel = f"characters/{cid}/{sid}/{out_png.name}"
+                is_prim = len(st["ref_images"]) == 0 or bool(body.get("set_primary", False))
+                if is_prim:
+                    for r in st["ref_images"]:
+                        r["is_primary"] = False
+                item = {
+                    "id": ref_id,
+                    "rel_path": rel,
+                    "filename": out_png.name,
+                    "is_primary": is_prim,
+                    "source": "ai_generated",
+                    "video_engine": eng,
+                    "seed": seed,
+                    "generation_ms": round(elapsed_ms, 1),
+                    "size_bytes": out_png.stat().st_size,
+                    "created_at": now_iso(),
+                }
+                if is_prim:
+                    st["ref_images"].insert(0, item)
+                else:
+                    st["ref_images"].append(item)
+                ch["updated_at"] = now_iso()
+                ch_snap = copy.deepcopy(ch)
+                st_snap = copy.deepcopy(st)
+                if sync_task_id:
+                    t = self._find_task_locked(sync_task_id)
+                    if t:
+                        t["status"] = "completed"
+                        t["progress"] = 1.0
+                        t["detail"] = f"肖像已生成 ({elapsed_ms/1000:.2f}s)"
+                        t["finished_seq"] = self._next_task_seq_locked()
+                        t["finished_at"] = now_iso()
+                        t["updated_at"] = now_iso()
+                    self._prune_finished_tasks_locked()
+
+            self._append_event("character", f"AI 生成角色参考图 [{cid}/{sid}/{eng}] ({elapsed_ms/1000:.2f}s, seed={seed})")
+            self._save_state()
+            return {"ok": True, "ref_image": item, "stage": st_snap, "character": ch_snap, "task_id": sync_task_id or _from_worker_task_id}
+        except Exception as exc:
+            if sync_task_id:
+                with self._lock:
+                    t = self._find_task_locked(sync_task_id)
+                    if t:
+                        t["status"] = "failed"
+                        t["error"] = str(exc)[:300]
+                        t["detail"] = f"失败: {exc}"[:300]
+                        t["finished_seq"] = self._next_task_seq_locked()
+                        t["finished_at"] = now_iso()
+                        t["updated_at"] = now_iso()
+                    self._prune_finished_tasks_locked()
+                self._save_state()
+            raise
+
+    # ------------------------------------------------------------------
+    # Priority Task Queue & Jump-Queue Management
+    # ------------------------------------------------------------------
+    def _next_task_seq_locked(self) -> int:
+        self._task_seq += 1
+        return self._task_seq
+
+    def _next_job_id_locked(self) -> str:
+        self._task_id_counter += 1
+        return f"task_{int(time.time() * 1000)}_{self._task_id_counter}"
+
+    def _init_tasks_after_load_locked(self) -> None:
+        tasks = self.state.setdefault("tasks", [])
+        if not isinstance(tasks, list):
+            tasks = []
+            self.state["tasks"] = tasks
+        max_seq = 0
+        for i, t in enumerate(tasks, 1):
+            if not isinstance(t, dict):
+                continue
+            t.setdefault("id", t.get("job_id") or f"task_legacy_{i}")
+            t.setdefault("job_id", t["id"])
+            t.setdefault("media_kind", "video")
+            t.setdefault("media_label", "视" if t["media_kind"] == "video" else ("图" if t["media_kind"] == "image" else "音"))
+            eng = str(t.get("engine") or "llmoo")
+            t["engine"] = eng
+            t.setdefault("engine_code", "P" if eng == "comfyui" else "L")
+            t.setdefault("jump_count", 0)
+            t.setdefault("created_seq", i)
+            t.setdefault("jumped_seq", 0)
+            t.setdefault("jump_top_seq", 0)
+            t.setdefault("finished_seq", i if t.get("status") not in ("running", "queued", "reloading") else 0)
+            max_seq = max(
+                max_seq,
+                int(t.get("created_seq") or 0),
+                int(t.get("jumped_seq") or 0),
+                int(t.get("jump_top_seq") or 0),
+                int(t.get("finished_seq") or 0),
+            )
+        self._task_seq = max_seq
+        # Mark any lingering running/queued tasks from a previous server process as cancelled
+        for t in tasks:
+            if t.get("status") in ("running", "queued", "reloading"):
+                t["status"] = "cancelled"
+                t["detail"] = "服务重启中断"
+                t["finished_seq"] = self._next_task_seq_locked()
+                t["finished_at"] = now_iso()
+                t["updated_at"] = now_iso()
+        self._prune_finished_tasks_locked()
+
+    @staticmethod
+    def _task_queue_priority_key(task: Dict[str, Any]) -> Tuple[int, int, int]:
+        """Priority order among queued tasks (lower tuple runs & displays earlier):
+        1) jump_count >= 2: front of jump queue (most recently double-jumped first)
+        2) jump_count == 1: jump queue (FIFO by jumped_seq)
+        3) jump_count == 0: normal queue (earliest to latest by created_seq)
+        """
+        jc = int(task.get("jump_count") or 0)
+        if jc >= 2:
+            return (0, -int(task.get("jump_top_seq") or 0), int(task.get("created_seq") or 0))
+        if jc == 1:
+            return (1, int(task.get("jumped_seq") or 0), int(task.get("created_seq") or 0))
+        return (2, int(task.get("created_seq") or 0), 0)
+
+    @classmethod
+    def _task_display_sort_key(cls, task: Dict[str, Any]) -> Tuple[int, int, int, int]:
+        """Full display order:
+        0) running ("第一个是处理中的")
+        1) queued: jump queue (x2 front -> x1 FIFO) -> normal queue (earliest -> latest)
+        2) completed / failed / cancelled ("已完成的在最底部", newest finished first)
+        """
+        st = str(task.get("status") or "")
+        if st in ("running", "reloading"):
+            return (0, 0, int(task.get("created_seq") or 0), 0)
+        if st == "queued":
+            p0, p1, p2 = cls._task_queue_priority_key(task)
+            return (1, p0, p1, p2)
+        return (2, -int(task.get("finished_seq") or 0), -int(task.get("created_seq") or 0), 0)
+
+    def _find_task_locked(self, task_id: str) -> Optional[Dict[str, Any]]:
+        if not task_id:
+            return None
+        for t in self.state.get("tasks") or []:
+            if t.get("id") == task_id or t.get("job_id") == task_id:
+                return t
+        return None
+
+    def _prune_finished_tasks_locked(self, max_finished: int = 200) -> None:
+        tasks = self.state.setdefault("tasks", [])
+        active = [t for t in tasks if t.get("status") in ("running", "queued", "reloading")]
+        finished = [t for t in tasks if t.get("status") not in ("running", "queued", "reloading")]
+        if len(finished) > max_finished:
+            finished.sort(key=lambda t: (-int(t.get("finished_seq") or 0), -int(t.get("created_seq") or 0)))
+            finished = finished[:max_finished]
+        self.state["tasks"] = active + finished
+
+    def _infer_task_meta_locked(self, job: Dict[str, Any]) -> Dict[str, Any]:
+        jtype = str(job.get("type") or "")
+        ep_id = str(job.get("episode_id") or self.state.get("active_episode_id") or "ep_01")
+        if jtype == "generate_ref_image":
+            media_kind = "image"
+            media_label = "图"
+            eng = self._normalize_video_engine(job.get("video_engine") or "llmoo")
+            cid = str(job.get("character_id") or "")
+            sid = str(job.get("stage_id") or "")
+            cname = cid
+            try:
+                ch = self._get_character_locked(cid)
+                cname = ch.get("name", cid).split("·")[0].strip()
+            except KeyError:
+                pass
+            title = f"角色参考图 · {cname} ({sid})" if sid else f"角色参考图 · {cname}"
+        elif jtype == "regen_segment":
+            media_kind = "video"
+            media_label = "视"
+            eng = self._normalize_video_engine(job.get("video_engine"))
+            s_idx = int(job.get("seg_idx") or 1)
+            seg_title = f"S{s_idx:02d}"
+            try:
+                seg = self._get_segment_locked(s_idx, ep_id)
+                seg_title = f"S{s_idx:02d} · {seg.get('title', '')}"
+            except KeyError:
+                pass
+            mode_tag = "级联" if job.get("mode") == "cascade_from_here" else "重拍"
+            title = f"[{ep_id}] {mode_tag} {seg_title}"
+        elif jtype == "generate_all":
+            if job.get("audio_only"):
+                media_kind = "audio"
+                media_label = "音"
+                eng = "llmoo"
+                title = f"[{ep_id}] 批量合成全部配音"
+            else:
+                media_kind = "video"
+                media_label = "视"
+                eng = self._normalize_video_engine(job.get("video_engine"))
+                n_segs = 0
+                try:
+                    n_segs = len(self._get_episode_locked(ep_id).get("segments") or [])
+                except KeyError:
+                    pass
+                if job.get("video_only") or job.get("force_videos"):
+                    title = f"[{ep_id}] 重新生成本集视频 ({n_segs}镜)"
+                else:
+                    title = f"[{ep_id}] 一键生成本集 ({n_segs}镜)"
+        elif jtype == "export_movie":
+            media_kind = "video"
+            media_label = "视"
+            eng = self._normalize_video_engine(job.get("video_engine"))
+            title = f"[{ep_id}] 合并导出 MP4"
+        elif jtype == "regen_dialogue":
+            media_kind = "audio"
+            media_label = "音"
+            eng = "llmoo"
+            lid = str(job.get("line_id") or "")
+            title = f"[{ep_id}] 合成配音 {lid}"
+        elif jtype == "regen_character_lines":
+            media_kind = "audio"
+            media_label = "音"
+            eng = "llmoo"
+            cid = str(job.get("character_id") or "")
+            title = f"批量更新角色配音 [{cid}]"
+        else:
+            media_kind = "video"
+            media_label = "视"
+            eng = self._normalize_video_engine(job.get("video_engine"))
+            title = f"[{ep_id}] {jtype}"
+
+        engine_code = "P" if eng == "comfyui" else "L"
+        return {
+            "media_kind": media_kind,
+            "media_label": media_label,
+            "engine": eng,
+            "engine_code": engine_code,
+            "title": str(job.get("title") or title),
+            "episode_id": ep_id,
+        }
+
+    def _create_task_record_locked(self, job: Dict[str, Any], initial_status: str = "queued") -> Dict[str, Any]:
+        meta = self._infer_task_meta_locked(job)
+        seq = self._next_task_seq_locked()
+        ts = now_iso()
+        rec: Dict[str, Any] = {
+            "id": str(job["job_id"]),
+            "job_id": str(job["job_id"]),
+            "type": str(job.get("type") or ""),
+            "media_kind": meta["media_kind"],
+            "media_label": meta["media_label"],
+            "engine": meta["engine"],
+            "engine_code": meta["engine_code"],
+            "status": initial_status,
+            "title": meta["title"],
+            "detail": "等待队列中..." if initial_status == "queued" else "正在执行...",
+            "error": "",
+            "episode_id": meta["episode_id"],
+            "seg_idx": job.get("seg_idx"),
+            "character_id": job.get("character_id") or "",
+            "stage_id": job.get("stage_id") or "",
+            "progress": 0.0,
+            "jump_count": 0,
+            "created_seq": seq,
+            "jumped_seq": 0,
+            "jump_top_seq": 0,
+            "finished_seq": 0,
+            "created_at": job.get("created_at") or ts,
+            "started_at": ts if initial_status == "running" else "",
+            "finished_at": "",
+            "updated_at": ts,
+        }
+        self.state.setdefault("tasks", []).append(rec)
+        return rec
+
+    def _get_sorted_tasks_locked(
+        self,
+        status: str = "",
+        media_kind: str = "",
+        engine_code: str = "",
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+        raw_tasks = [t for t in (self.state.get("tasks") or []) if isinstance(t, dict)]
+        sorted_all = sorted(raw_tasks, key=self._task_display_sort_key)
+
+        counts = {
+            "all": len(sorted_all),
+            "running": 0,
+            "queued": 0,
+            "jumped": 0,
+            "completed": 0,
+            "failed": 0,
+            "failed_only": 0,
+            "cancelled": 0,
+        }
+        queued_order: List[str] = []
+        for t in sorted_all:
+            st = str(t.get("status") or "")
+            if st in ("running", "reloading"):
+                counts["running"] += 1
+            elif st == "queued":
+                counts["queued"] += 1
+                if int(t.get("jump_count") or 0) > 0:
+                    counts["jumped"] += 1
+                queued_order.append(str(t.get("id") or ""))
+            elif st == "completed":
+                counts["completed"] += 1
+            elif st == "failed":
+                counts["failed"] += 1
+                counts["failed_only"] += 1
+            elif st == "cancelled":
+                counts["failed"] += 1
+                counts["cancelled"] += 1
+
+        want_st = (status or "").strip().lower()
+        want_mk = (media_kind or "").strip().lower()
+        want_ec = (engine_code or "").strip().upper()
+        pos_map = {tid: idx + 1 for idx, tid in enumerate(queued_order)}
+        first_queued_id = queued_order[0] if queued_order else ""
+
+        out: List[Dict[str, Any]] = []
+        for t in sorted_all:
+            st = str(t.get("status") or "")
+            if want_st and want_st != "all":
+                if want_st == "running" and st not in ("running", "reloading"):
+                    continue
+                elif want_st == "queued" and st != "queued":
+                    continue
+                elif want_st == "completed" and st != "completed":
+                    continue
+                elif want_st == "failed" and st not in ("failed", "cancelled"):
+                    continue
+                elif want_st not in ("running", "queued", "completed", "failed") and st != want_st:
+                    continue
+            if want_mk and want_mk != "all" and str(t.get("media_kind") or "").lower() != want_mk:
+                continue
+            if want_ec and want_ec != "ALL" and str(t.get("engine_code") or "").upper() != want_ec:
+                continue
+            tc = copy.deepcopy(t)
+            tid = str(tc.get("id") or "")
+            tc["queue_position"] = pos_map.get(tid, 0)
+            tc["is_jump_front"] = bool(st == "queued" and tid == first_queued_id and int(tc.get("jump_count") or 0) > 0)
+            out.append(tc)
+        return out, counts
+
+    def list_tasks(self, status: str = "", media_kind: str = "", engine_code: str = "") -> Dict[str, Any]:
+        with self._lock:
+            tasks, counts = self._get_sorted_tasks_locked(status=status, media_kind=media_kind, engine_code=engine_code)
+            return {"ok": True, "tasks": tasks, "counts": counts}
+
+    def jump_task_queue(self, task_id: str, action: str = "jump") -> Dict[str, Any]:
+        """Right-click jump-queue promotion for a queued task:
+        - 1st jump (jump_count 0 -> 1): enters jump queue (behind existing jump tasks, ahead of normal queue)
+        - 2nd jump (jump_count 1 -> 2): moves to the VERY FRONT of the jump queue!
+        - action='unjump': returns task back to normal earliest-to-latest queue.
+        """
+        act = str(action or "jump").strip().lower()
+        already_top = False
+        with self._lock:
+            task = self._find_task_locked(task_id)
+            if task is None:
+                raise KeyError(f"Unknown task id: {task_id}")
+            if task.get("status") != "queued":
+                raise RuntimeError("仅等待中的任务可插队")
+
+            if act == "unjump":
+                task["jump_count"] = 0
+                task["jumped_seq"] = 0
+                task["jump_top_seq"] = 0
+                task["detail"] = "已退回普通等待队列"
+                task["updated_at"] = now_iso()
+            else:
+                queued_tasks = [t for t in self.state.get("tasks", []) if t.get("status") == "queued"]
+                queued_tasks.sort(key=self._task_queue_priority_key)
+                cur_first_id = queued_tasks[0]["id"] if queued_tasks else ""
+                jc = int(task.get("jump_count") or 0)
+                if jc == 0:
+                    task["jump_count"] = 1
+                    task["jumped_seq"] = self._next_task_seq_locked()
+                    task["detail"] = "已插队（进入插队队列）"
+                    task["updated_at"] = now_iso()
+                elif jc == 1:
+                    task["jump_count"] = 2
+                    task["jump_top_seq"] = self._next_task_seq_locked()
+                    task["detail"] = "已二次插队（插队队列最前）"
+                    task["updated_at"] = now_iso()
+                else:
+                    if task["id"] == cur_first_id:
+                        already_top = True
+                    else:
+                        task["jump_count"] = 2
+                        task["jump_top_seq"] = self._next_task_seq_locked()
+                        task["detail"] = "已置顶到插队队列最前"
+                        task["updated_at"] = now_iso()
+
+            task_snap = copy.deepcopy(task)
+            tasks, counts = self._get_sorted_tasks_locked()
+
+        jc_label = "取消插队" if act == "unjump" else ("已在队首" if already_top else f"插队×{task_snap['jump_count']}")
+        self._append_event("queue", f"任务 {task_snap['title']} {jc_label}")
         self._save_state()
-        return {"ok": True, "ref_image": item, "stage": st_snap, "character": ch_snap}
+        return {
+            "ok": True,
+            "already_top": already_top,
+            "task": task_snap,
+            "tasks": tasks,
+            "counts": counts,
+        }
 
-    # ------------------------------------------------------------------
-    # Job Queue Management
-    # ------------------------------------------------------------------
+    def cancel_task(self, task_id: str) -> Dict[str, Any]:
+        """Cancel a single queued task without disturbing others, or stop the currently running task."""
+        need_terminate = False
+        with self._lock:
+            task = self._find_task_locked(task_id)
+            if task is None:
+                raise KeyError(f"Unknown task id: {task_id}")
+            st = str(task.get("status") or "")
+            if st == "queued":
+                self._queued_jobs = [j for j in self._queued_jobs if j.get("job_id") != task_id]
+                task["status"] = "cancelled"
+                task["detail"] = "已手动取消"
+                task["finished_seq"] = self._next_task_seq_locked()
+                task["finished_at"] = now_iso()
+                task["updated_at"] = now_iso()
+            elif st in ("running", "reloading"):
+                if self._current_job and self._current_job.get("job_id") == task_id:
+                    self._cancel_event.set()
+                    task["detail"] = "正在中止..."
+                    task["updated_at"] = now_iso()
+                    need_terminate = True
+            else:
+                raise RuntimeError("该任务已结束，无法取消")
+            tasks, counts = self._get_sorted_tasks_locked()
+        if need_terminate:
+            self._terminate_active_process()
+        self._save_state()
+        return {"ok": True, "tasks": tasks, "counts": counts}
+
+    def clear_finished_tasks(self) -> Dict[str, Any]:
+        with self._lock:
+            self.state["tasks"] = [
+                t for t in (self.state.get("tasks") or []) if t.get("status") in ("running", "queued", "reloading")
+            ]
+            tasks, counts = self._get_sorted_tasks_locked()
+        self._save_state()
+        return {"ok": True, "tasks": tasks, "counts": counts}
+
     def enqueue_job(self, job: Dict[str, Any]) -> Dict[str, Any]:
         job = copy.deepcopy(job)
-        job.setdefault("job_id", f"job_{int(time.time() * 1000)}")
-        job.setdefault("created_at", now_iso())
         with self._lock:
+            if not job.get("job_id") or self._find_task_locked(str(job["job_id"])) is not None:
+                job["job_id"] = self._next_job_id_locked()
+            job.setdefault("created_at", now_iso())
             job.setdefault("episode_id", self.state["active_episode_id"])
-            self._cancel_event.clear()
-            self._job_queue.put(job)
+            if job.get("type") in ("generate_all", "regen_segment", "export_movie") and not job.get("audio_only"):
+                job["video_engine"] = self._normalize_video_engine(job.get("video_engine"))
+            elif job.get("type") == "generate_ref_image":
+                job["video_engine"] = self._normalize_video_engine(job.get("video_engine") or "llmoo")
+            if self._current_job is None:
+                self._cancel_event.clear()
+            task_rec = self._create_task_record_locked(job, initial_status="queued")
+            self._queued_jobs.append(job)
             if self.state.get("job", {}).get("status") != "running":
                 self.state["job"] = {
                     "status": "queued",
@@ -2645,11 +3183,19 @@ class DragonStudioEngine:
                     "type": job["type"],
                     "episode_id": job["episode_id"],
                     "progress": 0.0,
-                    "detail": f"任务已入队: {job['type']}",
+                    "detail": f"任务已入队: {task_rec['title']}",
                     "updated_at": now_iso(),
                 }
+            task_snap = copy.deepcopy(task_rec)
+            self._queue_cond.notify()
         self._save_state()
-        return {"ok": True, "job_id": job["job_id"], "type": job["type"], "episode_id": job["episode_id"]}
+        return {
+            "ok": True,
+            "job_id": job["job_id"],
+            "type": job["type"],
+            "episode_id": job["episode_id"],
+            "task": task_snap,
+        }
 
     def _set_job_progress(self, status: str, progress: float, detail: str, extra: Optional[Dict[str, Any]] = None) -> None:
         with self._lock:
@@ -2660,22 +3206,59 @@ class DragonStudioEngine:
             j["updated_at"] = now_iso()
             if extra:
                 j.update(extra)
+            cur_jid = str(j.get("job_id") or (self._current_job.get("job_id") if self._current_job else "") or "")
+            if cur_jid:
+                t = self._find_task_locked(cur_jid)
+                if t:
+                    t["status"] = status
+                    t["progress"] = j["progress"]
+                    t["detail"] = detail
+                    t["updated_at"] = j["updated_at"]
+                    if status == "failed":
+                        t["error"] = detail
+                    if status in ("completed", "failed", "cancelled") and not t.get("finished_seq"):
+                        t["finished_seq"] = self._next_task_seq_locked()
+                        t["finished_at"] = j["updated_at"]
         self._save_state()
+
+    def _pop_next_priority_job_locked(self) -> Dict[str, Any]:
+        """Select and remove the highest-priority queued job matching `_task_queue_priority_key`."""
+        best_idx = 0
+        best_key: Optional[Tuple[int, int, int]] = None
+        for i, cand in enumerate(self._queued_jobs):
+            t = self._find_task_locked(str(cand.get("job_id") or ""))
+            key = self._task_queue_priority_key(t) if t else (2, i, 0)
+            if best_key is None or key < best_key:
+                best_key = key
+                best_idx = i
+        return self._queued_jobs.pop(best_idx)
 
     def _worker_loop(self) -> None:
         while True:
-            job = self._job_queue.get()
-            with self._lock:
+            with self._queue_cond:
+                while not self._queued_jobs:
+                    self._queue_cond.wait()
+                job = self._pop_next_priority_job_locked()
+                self._cancel_event.clear()
                 self._current_job = job
+                t = self._find_task_locked(str(job.get("job_id") or ""))
+                title = t.get("title", job.get("type", "")) if t else job.get("type", "")
+                ts_now = now_iso()
+                if t:
+                    t["status"] = "running"
+                    t["progress"] = 0.0
+                    t["detail"] = f"正在执行: {title}"
+                    t["started_at"] = ts_now
+                    t["updated_at"] = ts_now
                 self.state["job"] = {
                     "status": "running",
                     "job_id": job.get("job_id", ""),
                     "type": job.get("type", ""),
                     "episode_id": job.get("episode_id", self.state["active_episode_id"]),
                     "progress": 0.0,
-                    "detail": f"正在执行: {job.get('type', '')}",
-                    "started_at": now_iso(),
-                    "updated_at": now_iso(),
+                    "detail": f"正在执行: {title}",
+                    "started_at": ts_now,
+                    "updated_at": ts_now,
                 }
                 if job.get("type") in ("generate_all", "regen_segment", "regen_character_lines"):
                     self.state["pending_resume_job"] = copy.deepcopy(job)
@@ -2694,6 +3277,16 @@ class DragonStudioEngine:
                     self._run_regen_character_lines(job)
                 elif jtype == "export_movie":
                     self._run_export_movie(job)
+                elif jtype == "generate_ref_image":
+                    body = copy.deepcopy(job.get("body") or {})
+                    if job.get("video_engine"):
+                        body["video_engine"] = job["video_engine"]
+                    self.generate_stage_ref_image(
+                        str(job["character_id"]),
+                        str(job["stage_id"]),
+                        body,
+                        _from_worker_task_id=str(job.get("job_id") or ""),
+                    )
                 else:
                     raise RuntimeError(f"Unknown job type: {jtype}")
 
@@ -2718,8 +3311,12 @@ class DragonStudioEngine:
                     self._current_job = None
                     if not interrupted_for_reload:
                         self.state["pending_resume_job"] = None
+                    self._prune_finished_tasks_locked()
+                    if self._queued_jobs and not interrupted_for_reload:
+                        self.state["job"]["status"] = "queued"
+                        self.state["job"]["detail"] = f"准备执行下一个等待任务 ({len(self._queued_jobs)} 待处理)..."
+                        self.state["job"]["updated_at"] = now_iso()
                 self._save_state()
-                self._job_queue.task_done()
 
     # ------------------------------------------------------------------
     # Low-Level Subprocess Runner
@@ -2955,7 +3552,7 @@ class DragonStudioEngine:
     # ------------------------------------------------------------------
     def _is_gpu_busy(self) -> bool:
         with self._lock:
-            if self._current_job is not None or not self._job_queue.empty():
+            if self._current_job is not None or bool(self._queued_jobs):
                 return True
         with self._proc_lock:
             if self._active_proc is not None:

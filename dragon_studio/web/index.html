@@ -92,13 +92,19 @@
     display: flex; flex-direction: column; overflow: hidden; z-index: 40;
   }
   .sidebar-subtabs {
-    display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
     padding: 8px 8px 6px; border-bottom: 1px solid var(--border); background: #0a0f1f;
   }
   .sidebar-tab-btn {
     border: 1px solid transparent; background: transparent; color: var(--muted);
-    padding: 7px 6px; border-radius: 8px; cursor: pointer; font-weight: 700; font-size: 12.5px;
-    display: inline-flex; align-items: center; justify-content: center; gap: 5px; transition: all 0.14s;
+    padding: 7px 4px; border-radius: 8px; cursor: pointer; font-weight: 700; font-size: 12px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px; transition: all 0.14s;
+    white-space: nowrap;
+  }
+  .sb-tab-badge {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px;
+    font-size: 10px; font-weight: 800; background: var(--accent); color: #0b0f19;
   }
   .sidebar-tab-btn:hover { background: var(--card); color: var(--text); }
   .sidebar-tab-btn.active {
@@ -150,6 +156,96 @@
   }
   .sb-folder-tag.cmp { background: rgba(245,158,11,0.22); color: #fcd34d; }
   .sb-folder-tag.exp { background: rgba(34,197,94,0.18); color: #86efac; }
+
+  /* Left Sidebar Task Queue List & Context Menu */
+  .sb-task-list { display: flex; flex-direction: column; gap: 6px; }
+  .sb-task-section-hdr {
+    font-size: 10.5px; font-weight: 800; color: var(--muted); letter-spacing: 0.3px;
+    padding: 4px 2px 1px; margin-top: 2px; border-bottom: 1px dashed rgba(58,82,143,0.45);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .sb-task-section-hdr.jump { color: #fbbf24; border-color: rgba(245,158,11,0.45); }
+  .sb-task-section-hdr.running { color: #60a5fa; border-color: rgba(79,140,255,0.5); }
+  .sb-task-item {
+    background: var(--card); border: 1px solid var(--border); border-radius: 9px;
+    padding: 7px 8px; cursor: context-menu; transition: all 0.13s;
+    display: flex; flex-direction: column; gap: 4px; position: relative;
+  }
+  .sb-task-item:hover { border-color: var(--border-hi); background: var(--card2); }
+  .sb-task-item.st-running {
+    border-color: rgba(79,140,255,0.72); background: rgba(37,99,235,0.16);
+    box-shadow: 0 0 0 1px rgba(79,140,255,0.28);
+  }
+  .sb-task-item.st-jumped {
+    border-color: rgba(245,158,11,0.68); background: rgba(245,158,11,0.10);
+  }
+  .sb-task-item.st-jumped2 {
+    border-color: #f59e0b; background: rgba(245,158,11,0.18);
+    box-shadow: 0 0 0 1px rgba(245,158,11,0.35);
+  }
+  .sb-task-item.st-completed { opacity: 0.82; border-color: rgba(34,197,94,0.35); }
+  .sb-task-item.st-failed { border-color: rgba(244,63,94,0.45); background: rgba(244,63,94,0.08); }
+  .sb-task-top {
+    display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+  }
+  .tk-badge {
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 1px 5px; border-radius: 5px; font-size: 10.5px; font-weight: 800;
+    line-height: 1.35; flex-shrink: 0;
+  }
+  .tk-kind-video { background: rgba(79,140,255,0.24); border: 1px solid rgba(79,140,255,0.55); color: #93c5fd; }
+  .tk-kind-image { background: rgba(192,132,252,0.24); border: 1px solid rgba(192,132,252,0.55); color: #e9d5ff; }
+  .tk-kind-audio { background: rgba(45,212,191,0.22); border: 1px solid rgba(45,212,191,0.55); color: #99f6e4; }
+  .tk-eng-P { background: rgba(34,197,94,0.22); border: 1px solid rgba(34,197,94,0.55); color: #86efac; }
+  .tk-eng-L { background: rgba(245,158,11,0.24); border: 1px solid rgba(245,158,11,0.6); color: #fcd34d; }
+  .tk-st-running { background: rgba(59,130,246,0.24); color: #93c5fd; }
+  .tk-st-queued { background: rgba(148,163,184,0.18); color: #cbd5e1; }
+  .tk-st-completed { background: rgba(34,197,94,0.2); color: #4ade80; }
+  .tk-st-failed { background: rgba(244,63,94,0.22); color: #fda4af; }
+  .tk-jump-tag {
+    padding: 1px 5px; border-radius: 4px; font-size: 10px; font-weight: 800;
+    background: rgba(245,158,11,0.25); color: #fbbf24; margin-left: auto;
+  }
+  .tk-jump-tag.top { background: linear-gradient(135deg, #f59e0b, #ea580c); color: #090d16; }
+  .sb-task-title {
+    font-size: 11.5px; font-weight: 700; color: var(--text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .sb-task-sub {
+    display: flex; align-items: center; justify-content: space-between; gap: 5px;
+    font-size: 10px; color: var(--muted);
+  }
+  .sb-task-detail {
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 175px;
+  }
+  .sb-task-prog { width: 100%; height: 4px; border-radius: 99px; background: rgba(255,255,255,0.1); overflow: hidden; }
+  .sb-task-prog-fill { height: 100%; background: linear-gradient(90deg, #4f8cff, #f59e0b); transition: width 0.25s; }
+  .sb-task-more-btn {
+    border: none; background: transparent; color: var(--muted); cursor: pointer;
+    padding: 0 4px; font-size: 12px; line-height: 1; border-radius: 4px;
+  }
+  .sb-task-more-btn:hover { background: rgba(255,255,255,0.1); color: #fff; }
+
+  .task-ctx-menu {
+    position: fixed; z-index: 200; display: none; min-width: 208px;
+    background: #0d152a; border: 1px solid var(--border-hi); border-radius: 10px;
+    padding: 5px; box-shadow: 0 14px 36px rgba(0,0,0,0.72);
+  }
+  .task-ctx-menu.show { display: block; }
+  .task-ctx-head {
+    font-size: 11px; font-weight: 700; color: var(--muted);
+    padding: 5px 8px 6px; border-bottom: 1px solid var(--border); margin-bottom: 4px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px;
+  }
+  .task-ctx-btn {
+    width: 100%; text-align: left; border: none; background: transparent; color: var(--text);
+    padding: 7px 9px; border-radius: 7px; cursor: pointer; font-size: 12px; font-weight: 600;
+    display: flex; align-items: center; gap: 7px; transition: background 0.12s;
+  }
+  .task-ctx-btn:hover:not(:disabled) { background: rgba(79,140,255,0.2); }
+  .task-ctx-btn.warn:hover:not(:disabled) { background: rgba(245,158,11,0.22); color: #fcd34d; }
+  .task-ctx-btn.danger:hover:not(:disabled) { background: rgba(244,63,94,0.2); color: #fda4af; }
+  .task-ctx-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 
   /* Embedded Resource Viewer Card (plays ANY video/audio/image selected from Left Sidebar -> Files) */
   .resource-viewer-card {
@@ -553,7 +649,7 @@
 
 <header class="topbar">
   <div class="brand">
-    <button class="btn btn-sm sidebar-toggle-btn" id="btnToggleSidebar" onclick="toggleLeftSidebar()">☰ 剧集/文件</button>
+    <button class="btn btn-sm sidebar-toggle-btn" id="btnToggleSidebar" onclick="toggleLeftSidebar()">☰ 剧集/任务/文件</button>
     <div class="brand-logo">🐉</div>
     <div>
       <h1>《三年之期·歪嘴龙王》Dragon Studio</h1>
@@ -576,10 +672,11 @@
 <div class="sidebar-backdrop" id="sidebarBackdrop" onclick="toggleLeftSidebar(false)"></div>
 
 <div class="app-shell">
-  <!-- PERSISTENT LEFT SIDEBAR: 2 SUB-TABS (📺 剧集 & 📁 文件/资源浏览) -->
+  <!-- PERSISTENT LEFT SIDEBAR: 3 SUB-TABS (📺 剧集, 📋 任务, 📁 文件/资源浏览) -->
   <aside class="left-sidebar" id="studioLeftSidebar">
     <div class="sidebar-subtabs">
       <button class="sidebar-tab-btn active" id="sbTabBtnEpisodes" onclick="switchSidebarTab('episodes')">📺 剧集</button>
+      <button class="sidebar-tab-btn" id="sbTabBtnTasks" onclick="switchSidebarTab('tasks')">📋 任务<span id="sbTaskBadge" class="sb-tab-badge" style="display:none">0</span></button>
       <button class="sidebar-tab-btn" id="sbTabBtnFiles" onclick="switchSidebarTab('files')">📁 文件</button>
     </div>
 
@@ -592,7 +689,29 @@
       <div id="sidebarEpisodeList" style="display:flex;flex-direction:column;gap:7px"></div>
     </div>
 
-    <!-- SUB-TAB 2: 📁 文件 (全工作区资源浏览 + 任意视频直播) -->
+    <!-- SUB-TAB 2: 📋 任务 (视/图 · P/L · 状态筛选 · 右键插队) -->
+    <div class="sidebar-pane" id="sbPaneTasks">
+      <div class="btn-row" style="justify-content:space-between;gap:5px">
+        <span style="font-size:12px;font-weight:700;color:#dbeafe">任务队列</span>
+        <div class="btn-row" style="gap:4px">
+          <button class="btn btn-sm" onclick="refreshTasks(true)" title="刷新任务列表">🔄</button>
+          <button class="btn btn-sm" onclick="clearFinishedTasks()" title="清空已完成/失败任务">🧹 清空</button>
+        </div>
+      </div>
+      <div class="sb-filter-row" id="sbTaskStatusFilters">
+        <button class="sb-chip active" data-status="all" onclick="setTaskStatusFilter('all')">全部 <span id="tkCntAll">0</span></button>
+        <button class="sb-chip" data-status="running" onclick="setTaskStatusFilter('running')">处理中 <span id="tkCntRun">0</span></button>
+        <button class="sb-chip" data-status="queued" onclick="setTaskStatusFilter('queued')">等待中 <span id="tkCntQueue">0</span></button>
+        <button class="sb-chip" data-status="completed" onclick="setTaskStatusFilter('completed')">成功 <span id="tkCntDone">0</span></button>
+        <button class="sb-chip" data-status="failed" onclick="setTaskStatusFilter('failed')">失败 <span id="tkCntFail">0</span></button>
+      </div>
+      <div style="font-size:10.5px;color:var(--muted);line-height:1.35">
+        <span class="tk-badge tk-kind-video">视</span>/<span class="tk-badge tk-kind-image">图</span> · <span class="tk-badge tk-eng-P">P</span> Python / <span class="tk-badge tk-eng-L">L</span> llmoo · 右键等待任务插队（插两次置顶队首）
+      </div>
+      <div class="sb-task-list" id="sidebarTaskList"></div>
+    </div>
+
+    <!-- SUB-TAB 3: 📁 文件 (全工作区资源浏览 + 任意视频直播) -->
     <div class="sidebar-pane" id="sbPaneFiles">
       <div class="btn-row" style="gap:5px">
         <input type="text" id="sbFileSearch" placeholder="搜索视频/音频/图片..." style="flex:1;padding:5px 8px;font-size:12px" oninput="renderResourceList()">
@@ -1097,6 +1216,7 @@
 
 <div class="toast" id="toast"></div>
 <div class="nle-drag-hud" id="nleDragHud"></div>
+<div class="task-ctx-menu" id="taskContextMenu"></div>
 
 <script>
 // =========================================================================
@@ -1763,13 +1883,17 @@ async function switchVideoEngine(engId) {
 }
 
 // =========================================================================
-// Left Sidebar: Sub-Tab 1 (📺 剧集) & Sub-Tab 2 (📁 文件 / 资源浏览)
+// Left Sidebar: Sub-Tab 1 (📺 剧集), Sub-Tab 2 (📋 任务), Sub-Tab 3 (📁 文件)
 // =========================================================================
 let sidebarTab = "episodes";
 let resourceItems = [];
 let resourceFolderFilter = "all";
 let resourceKindFilter = "all";
 let activeResourceRel = "";
+
+let taskItems = [];
+let taskCounts = { all: 0, running: 0, queued: 0, jumped: 0, completed: 0, failed: 0 };
+let taskStatusFilter = "all";
 
 function toggleLeftSidebar(forceOpen) {
   const sb = document.getElementById("studioLeftSidebar");
@@ -1780,13 +1904,246 @@ function toggleLeftSidebar(forceOpen) {
 }
 
 function switchSidebarTab(tab) {
-  sidebarTab = tab === "files" ? "files" : "episodes";
+  sidebarTab = (tab === "files" || tab === "tasks") ? tab : "episodes";
   document.getElementById("sbTabBtnEpisodes").classList.toggle("active", sidebarTab === "episodes");
+  document.getElementById("sbTabBtnTasks").classList.toggle("active", sidebarTab === "tasks");
   document.getElementById("sbTabBtnFiles").classList.toggle("active", sidebarTab === "files");
   document.getElementById("sbPaneEpisodes").classList.toggle("active", sidebarTab === "episodes");
+  document.getElementById("sbPaneTasks").classList.toggle("active", sidebarTab === "tasks");
   document.getElementById("sbPaneFiles").classList.toggle("active", sidebarTab === "files");
   if (sidebarTab === "files") refreshResources(false);
+  if (sidebarTab === "tasks") refreshTasks(false);
 }
+
+function setTaskStatusFilter(st) {
+  taskStatusFilter = st || "all";
+  document.querySelectorAll("#sbTaskStatusFilters .sb-chip").forEach(b => {
+    b.classList.toggle("active", b.dataset.status === taskStatusFilter);
+  });
+  renderTaskList();
+}
+
+function applyTasksData(tasks, counts) {
+  if (Array.isArray(tasks)) taskItems = tasks;
+  if (counts && typeof counts === "object") taskCounts = counts;
+  renderTaskList();
+}
+
+async function refreshTasks(notify = false) {
+  try {
+    const r = await fetch(`/api/tasks?t=${Date.now()}`);
+    if (!r.ok) return;
+    const data = await r.json();
+    applyTasksData(data.tasks || [], data.counts || {});
+    if (notify) showToast(`🔄 任务列表已刷新 (共 ${(data.tasks || []).length} 项)`);
+  } catch (e) { console.error(e); }
+}
+
+function _taskStatusLabel(st) {
+  if (st === "running" || st === "reloading") return { text: "处理中", cls: "tk-st-running" };
+  if (st === "queued") return { text: "等待中", cls: "tk-st-queued" };
+  if (st === "completed") return { text: "成功", cls: "tk-st-completed" };
+  if (st === "cancelled") return { text: "已取消", cls: "tk-st-failed" };
+  return { text: "失败", cls: "tk-st-failed" };
+}
+
+function _shortTime(ts) {
+  if (!ts) return "";
+  const m = String(ts).match(/(\d{2}:\d{2}:\d{2})/);
+  return m ? m[1] : String(ts).slice(-8);
+}
+
+function renderTaskList() {
+  const listEl = document.getElementById("sidebarTaskList");
+  const badge = document.getElementById("sbTaskBadge");
+  const activeCnt = (taskCounts.running || 0) + (taskCounts.queued || 0);
+  if (badge) {
+    badge.style.display = activeCnt > 0 ? "inline-flex" : "none";
+    badge.textContent = String(activeCnt);
+  }
+  const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = String(v || 0); };
+  setTxt("tkCntAll", taskCounts.all);
+  setTxt("tkCntRun", taskCounts.running);
+  setTxt("tkCntQueue", taskCounts.queued);
+  setTxt("tkCntDone", taskCounts.completed);
+  setTxt("tkCntFail", taskCounts.failed);
+
+  if (!listEl) return;
+  const filtered = taskItems.filter(t => {
+    const st = t.status || "";
+    if (taskStatusFilter === "all") return true;
+    if (taskStatusFilter === "running") return st === "running" || st === "reloading";
+    if (taskStatusFilter === "queued") return st === "queued";
+    if (taskStatusFilter === "completed") return st === "completed";
+    if (taskStatusFilter === "failed") return st === "failed" || st === "cancelled";
+    return st === taskStatusFilter;
+  });
+
+  if (!filtered.length) {
+    listEl.innerHTML = `<div style="padding:18px 8px;text-align:center;color:var(--muted);font-size:12px">当前筛选下暂无任务</div>`;
+    return;
+  }
+
+  let lastSection = "";
+  const parts = [];
+  for (const t of filtered) {
+    const st = t.status || "";
+    const jc = Number(t.jump_count || 0);
+    let secKey = "finished";
+    let secLabel = "✅ 已完成 / 已结束";
+    let secCls = "";
+    if (st === "running" || st === "reloading") {
+      secKey = "running";
+      secLabel = "▶ 处理中";
+      secCls = "running";
+    } else if (st === "queued" && jc > 0) {
+      secKey = "jump";
+      secLabel = "⚡ 插队队列";
+      secCls = "jump";
+    } else if (st === "queued") {
+      secKey = "normal";
+      secLabel = "🕒 等待队列（早 → 晚）";
+      secCls = "";
+    }
+    if ((taskStatusFilter === "all" || taskStatusFilter === "queued") && secKey !== lastSection) {
+      parts.push(`<div class="sb-task-section-hdr ${secCls}"><span>${secLabel}</span></div>`);
+      lastSection = secKey;
+    }
+
+    const mk = t.media_kind || "video";
+    const mkLabel = t.media_label || (mk === "image" ? "图" : mk === "audio" ? "音" : "视");
+    const mkCls = mk === "image" ? "tk-kind-image" : mk === "audio" ? "tk-kind-audio" : "tk-kind-video";
+    const ec = (t.engine_code || (t.engine === "comfyui" ? "P" : "L")).toUpperCase();
+    const ecCls = ec === "P" ? "tk-eng-P" : "tk-eng-L";
+    const stInfo = _taskStatusLabel(st);
+    const pct = Math.round(Number(t.progress || 0) * 100);
+
+    let itemCls = "";
+    if (st === "running" || st === "reloading") itemCls = "st-running";
+    else if (st === "queued" && jc >= 2) itemCls = "st-jumped2";
+    else if (st === "queued" && jc === 1) itemCls = "st-jumped";
+    else if (st === "completed") itemCls = "st-completed";
+    else if (st === "failed" || st === "cancelled") itemCls = "st-failed";
+
+    let jumpTag = "";
+    if (st === "queued" && jc >= 2) {
+      jumpTag = `<span class="tk-jump-tag top">${t.is_jump_front ? "🔥 队首 ×2" : "🔥 插队 ×2"}</span>`;
+    } else if (st === "queued" && jc === 1) {
+      jumpTag = `<span class="tk-jump-tag">⚡ 插队</span>`;
+    } else if (st === "running") {
+      jumpTag = `<span style="margin-left:auto;font-size:10.5px;font-weight:800;color:#93c5fd">${pct}%</span>`;
+    }
+
+    const timeText = _shortTime(t.finished_at || t.started_at || t.created_at);
+    const detailText = st === "failed" ? (t.error || t.detail || "失败") : (t.detail || "");
+    const tidEsc = esc(t.id);
+
+    parts.push(`<div class="sb-task-item ${itemCls}" data-task-id="${tidEsc}" oncontextmenu="openTaskContextMenu(event, '${tidEsc}')">
+      <div class="sb-task-top">
+        <span class="tk-badge ${mkCls}" title="${mk === 'image' ? '图片生成' : mk === 'audio' ? '音频合成' : '视频生成'}">${esc(mkLabel)}</span>
+        <span class="tk-badge ${ecCls}" title="${ec === 'P' ? 'Python / PyTorch (ComfyUI)' : 'llmoo C++ 原生'}">${esc(ec)}</span>
+        <span class="tk-badge ${stInfo.cls}">${stInfo.text}</span>
+        ${jumpTag}
+        <button class="sb-task-more-btn" title="操作菜单 / 插队" onclick="event.stopPropagation();openTaskContextMenu(event, '${tidEsc}')">⋮</button>
+      </div>
+      <div class="sb-task-title" title="${esc(t.title || t.type)}">${esc(t.title || t.type)}</div>
+      ${(st === "running" || st === "reloading") ? `<div class="sb-task-prog"><div class="sb-task-prog-fill" style="width:${pct}%"></div></div>` : ""}
+      <div class="sb-task-sub">
+        <span class="sb-task-detail" title="${esc(detailText)}">${esc(detailText)}</span>
+        <span>${esc(timeText)}</span>
+      </div>
+    </div>`);
+  }
+  listEl.innerHTML = parts.join("");
+}
+
+function closeTaskContextMenu() {
+  const m = document.getElementById("taskContextMenu");
+  if (m) m.classList.remove("show");
+}
+
+function openTaskContextMenu(ev, taskId) {
+  ev.preventDefault();
+  ev.stopPropagation();
+  const t = taskItems.find(x => x.id === taskId);
+  if (!t) return;
+  const menu = document.getElementById("taskContextMenu");
+  if (!menu) return;
+
+  const st = t.status || "";
+  const jc = Number(t.jump_count || 0);
+  const tidEsc = esc(t.id);
+  let itemsHtml = `<div class="task-ctx-head">[${esc(t.media_label || "视")}/${esc(t.engine_code || "L")}] ${esc(t.title || t.id)}</div>`;
+
+  if (st === "queued") {
+    if (jc === 0) {
+      itemsHtml += `<button class="task-ctx-btn warn" onclick="jumpTaskQueue('${tidEsc}','jump')">⚡ 插队（进入插队队列）</button>`;
+    } else if (jc === 1) {
+      itemsHtml += `<button class="task-ctx-btn warn" onclick="jumpTaskQueue('${tidEsc}','jump')">🔥 再次插队（置顶到插队队首）</button>`;
+    } else if (t.is_jump_front) {
+      itemsHtml += `<button class="task-ctx-btn" disabled>🔥 已在插队队列最前面 (×2)</button>`;
+    } else {
+      itemsHtml += `<button class="task-ctx-btn warn" onclick="jumpTaskQueue('${tidEsc}','jump')">🔥 置顶到插队队列最前</button>`;
+    }
+    if (jc > 0) {
+      itemsHtml += `<button class="task-ctx-btn" onclick="jumpTaskQueue('${tidEsc}','unjump')">↩️ 取消插队（退回普通队列）</button>`;
+    }
+    itemsHtml += `<button class="task-ctx-btn danger" onclick="cancelSingleTask('${tidEsc}')">🗑️ 取消此等待任务</button>`;
+  } else if (st === "running" || st === "reloading") {
+    itemsHtml += `<button class="task-ctx-btn danger" onclick="cancelSingleTask('${tidEsc}')">⏹ 中止当前任务</button>`;
+  } else {
+    itemsHtml += `<button class="task-ctx-btn" disabled>状态：${_taskStatusLabel(st).text} · ${_shortTime(t.finished_at || t.updated_at)}</button>`;
+    itemsHtml += `<button class="task-ctx-btn" onclick="clearFinishedTasks()">🧹 清空全部已完成记录</button>`;
+  }
+
+  menu.innerHTML = itemsHtml;
+  menu.classList.add("show");
+  const mw = menu.offsetWidth || 220;
+  const mh = menu.offsetHeight || 140;
+  const x = Math.min(ev.clientX, window.innerWidth - mw - 10);
+  const y = Math.min(ev.clientY, window.innerHeight - mh - 10);
+  menu.style.left = `${Math.max(8, x)}px`;
+  menu.style.top = `${Math.max(8, y)}px`;
+}
+
+async function jumpTaskQueue(taskId, action = "jump") {
+  closeTaskContextMenu();
+  try {
+    const resp = await apiPost(`/api/tasks/${encodeURIComponent(taskId)}/jump`, { action });
+    if (resp.tasks) applyTasksData(resp.tasks, resp.counts);
+    if (action === "unjump") {
+      showToast("↩️ 已取消插队，退回普通队列");
+    } else if (resp.already_top) {
+      showToast("🔥 该任务已在插队队列最前面");
+    } else if (resp.task && resp.task.jump_count >= 2) {
+      showToast("🔥 已二次插队，置顶到插队队列最前面！");
+    } else {
+      showToast("⚡ 已插队（再次右键插队可置顶到最前）");
+    }
+  } catch (e) { showToast(`❌ 插队失败: ${e.message}`); }
+}
+
+async function cancelSingleTask(taskId) {
+  closeTaskContextMenu();
+  try {
+    const resp = await apiPost(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, {});
+    if (resp.tasks) applyTasksData(resp.tasks, resp.counts);
+    showToast("⏹ 已取消任务");
+    pollLive();
+  } catch (e) { showToast(`❌ 取消失败: ${e.message}`); }
+}
+
+async function clearFinishedTasks() {
+  closeTaskContextMenu();
+  try {
+    const resp = await apiPost("/api/tasks/clear_finished", {});
+    if (resp.tasks) applyTasksData(resp.tasks, resp.counts);
+    showToast("🧹 已清空已完成/失败任务记录");
+  } catch (e) { showToast(`❌ 清空失败: ${e.message}`); }
+}
+
+document.addEventListener("click", () => closeTaskContextMenu());
+document.addEventListener("keydown", e => { if (e.key === "Escape") closeTaskContextMenu(); });
 
 function renderSidebarEpisodes() {
   const listEl = document.getElementById("sidebarEpisodeList");
@@ -3081,15 +3438,22 @@ async function uploadStageRefImages(cid, sid) {
 }
 
 async function generateStagePortrait(cid, sid) {
-  showToast("✨ 正在调用本地 llmoo 生成角色阶段肖像...");
+  const eng = getActiveVideoEngine();
   try {
-    await apiPost(`/api/characters/${encodeURIComponent(cid)}/stages/${encodeURIComponent(sid)}/generate_ref`, {
+    const resp = await apiPost(`/api/characters/${encodeURIComponent(cid)}/stages/${encodeURIComponent(sid)}/generate_ref`, {
       prompt: document.getElementById(`st_zh_${sid}`).value,
       prompt_en: document.getElementById(`st_en_${sid}`).value,
+      video_engine: eng,
+      async: true,
     });
-    showToast("✨ AI 角色参考图已生成并加入画廊！");
-    await refreshProject();
-    renderCharactersPage();
+    if (resp.queued) {
+      showToast(`🖼️ [${eng === "comfyui" ? "P" : "L"}] 角色参考图任务已加入左侧任务队列！`);
+      pollLive();
+    } else {
+      showToast("✨ AI 角色参考图已生成并加入画廊！");
+      await refreshProject();
+      renderCharactersPage();
+    }
   } catch (e) { showToast(`❌ AI 生成失败: ${e.message}`); }
 }
 
@@ -3215,12 +3579,16 @@ function renderHeaderStatus() {
   } else {
     banner.classList.remove("show");
   }
+  if (Array.isArray(ls.tasks)) {
+    applyTasksData(ls.tasks, ls.task_counts || {});
+  }
 }
 
 function applyProjectUpdate(newProj) {
   project = newProj;
   if (!selectedDialogueId && project.dialogues && project.dialogues.length) selectedDialogueId = project.dialogues[0].id;
   if (!selectedCharId && project.characters && project.characters.length) selectedCharId = project.characters[0].id;
+  if (Array.isArray(project.tasks)) applyTasksData(project.tasks, project.task_counts || {});
   renderEpisodeBar();
   renderNleTimeline();
   renderRightContextEditor();
