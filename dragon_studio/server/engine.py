@@ -2776,6 +2776,9 @@ class DragonStudioEngine:
             width = int(seg.get("width") or vdef["width"])
             height = int(seg.get("height") or vdef["height"])
             frames = int(seg.get("frames") or 33)
+            # Keep LTX-Video DiT sequence length in its sharp native sweet spot (<= 49 frames = 7 latent frames);
+            # export_episode (setpts) and the NLE player seamlessly pace the clip across the exact audio duration.
+            gen_frames = min(frames, 49) if frames > 49 else frames
             fps = int(seg.get("fps") or vdef["fps"])
             seg_steps = int(seg.get("steps") or vdef.get("steps") or (8 if is_distilled else 20))
             seed = int(seg.get("seed") or (7900 + seg_idx))
@@ -2839,7 +2842,7 @@ class DragonStudioEngine:
             "--size",
             f"{width}x{height}",
             "--frames",
-            str(frames),
+            str(gen_frames),
             "--fps",
             str(fps),
             "--steps",
@@ -2881,7 +2884,7 @@ class DragonStudioEngine:
                 except ValueError:
                     used_ref_paths.append(str(rp))
             if caps.get("has_ref_strength") and used_ref_paths:
-                default_rs = 0.22 if has_boundary_pin else 0.30
+                default_rs = 0.14 if has_boundary_pin else 0.18
                 ref_strength = float(seg_ref_strength if seg_ref_strength is not None else default_rs)
                 cmd += ["--ref-strength", f"{max(0.05, min(1.0, ref_strength)):.2f}"]
 

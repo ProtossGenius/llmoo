@@ -3697,9 +3697,13 @@ CompiledIR VideoPipeline::make_grid_compiled_ir(int grid_t, int grid_h, int grid
     (void)out_w;
     CompiledIR copy = compiled_ir_;
     // Exact Lightricks LTX-Video inner-dim centered 3D RoPE scales:
-    //   pixel_coords = [t * vae_stride_t / fps, h * vae_stride_h, w * vae_stride_w]
+    //   pixel_coords = [t * vae_stride_t / rope_fps, h * vae_stride_h, w * vae_stride_w]
     //   max_pos      = [20.0, 2048.0, 2048.0]
-    const float ltx_scale_t = static_cast<float>(spec_.vae_stride_t) / (static_cast<float>(std::max(1, fps)) * 20.0f);
+    // Clamp RoPE temporal fps to >= 24 (matching LTX-Video's 24-25fps training distribution & ComfyUI
+    // LTXVConditioning default frame_rate=25) so low container playback fps (e.g. 10fps) never stretches
+    // inter-latent temporal RoPE spacing 2.4x out-of-distribution and blurs moving subjects.
+    const float rope_fps    = static_cast<float>(std::clamp(fps, 24, 60));
+    const float ltx_scale_t = static_cast<float>(spec_.vae_stride_t) / (rope_fps * 20.0f);
     const float ltx_scale_h = static_cast<float>(spec_.vae_stride_h) / 2048.0f;
     const float ltx_scale_w = static_cast<float>(spec_.vae_stride_w) / 2048.0f;
 
