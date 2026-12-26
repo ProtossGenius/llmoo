@@ -271,6 +271,9 @@ class DragonStudioTests(unittest.TestCase):
             self.assertTrue(seg.get("visual_prompt"))
             self.assertTrue(seg.get("visual_prompt_en"))
             self.assertFalse(contains_cjk(seg["visual_prompt_en"]), f"CJK found in {seg['id']} visual_prompt_en!")
+        for dl in preset["dialogues"]:
+            self.assertTrue(dl.get("text"))
+            self.assertFalse(contains_cjk(dl["text"]), f"CJK found in {dl['id']} English dialogue!")
 
         # Verify multi-stage characters & Episode 2 pre-population
         char_map = {c["id"]: c for c in preset["characters"]}
@@ -1275,6 +1278,9 @@ class DragonStudioTests(unittest.TestCase):
             "episodeSelector",
             "+ 新建剧集",
             "重命名",
+            "btnDeleteEp",
+            "btnRegenEpisode",
+            "regenCurrentEpisode",
             "合并当前剧集 MP4",
             "清理工作区临时切片",
             "按时间点还原切片",

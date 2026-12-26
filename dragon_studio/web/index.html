@@ -670,6 +670,7 @@
         <button class="btn btn-sm" onclick="promptCreateEpisode()">+ 新建剧集</button>
         <button class="btn btn-sm" onclick="promptRenameEpisode()">✏️ 重命名</button>
         <button class="btn btn-danger btn-sm" id="btnDeleteEp" onclick="deleteCurrentEpisode()">🗑️ 删除剧集</button>
+        <button class="btn btn-warn btn-sm" id="btnRegenEpisode" onclick="regenCurrentEpisode()">🔄 重新生成</button>
       </div>
       <div class="ep-group">
         <button class="btn btn-primary btn-sm" onclick="startGenerateAll({auto_frames_from_audio:true})">🚀 一键生成本集</button>
@@ -1945,6 +1946,24 @@ async function deleteCurrentEpisode() {
     player.seek(0, false);
     showToast(`🗑️ 已删除剧集 ${ep.id}`);
   } catch (e) { showToast(`❌ 删除失败: ${e.message}`); }
+}
+
+async function regenCurrentEpisode() {
+  const ep = getActiveEpisode();
+  if (!ep) return;
+  if (!window.confirm(`确认强制重新生成剧集「${ep.title}」的全部配音与视频切片吗？`)) return;
+  player.pause();
+  try {
+    await apiPost("/api/generate_all", {
+      episode_id: ep.id,
+      force: true,
+      force_videos: true,
+      force_audio: true,
+      auto_frames_from_audio: true,
+    });
+    showToast(`🔄 已启动强制重新生成「${ep.title}」全部配音与视频！`);
+    pollLive();
+  } catch (e) { showToast(`❌ 重新生成失败: ${e.message}`); }
 }
 
 async function mergeCurrentEpisode() {

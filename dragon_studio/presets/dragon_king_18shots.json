@@ -1,8 +1,8 @@
 {
   "project_id": "dragon_king_18shots",
-  "title": "三年之期·歪嘴龙王",
-  "subtitle": "多剧集连续微短剧工坊 · llmoo ROCm / MLX / CUDA 原生视听引擎",
-  "global_style_prompt": "cinematic Chinese modern urban wuxia drama film, 35mm anamorphic lens, rich chiaroscuro lighting with warm golden chandelier highlights and deep teal-crimson shadows, crisp East Asian facial detail, natural skin texture, film grain, smooth 24fps filmic motion, consistent color grading",
+  "title": "Return of the Dragon Sovereign (Western Edition)",
+  "subtitle": "Multi-Episode NLE Drama Studio · Western Cast & English Dialogues · llmoo ROCm / MLX / CUDA",
+  "global_style_prompt": "cinematic European and American luxury family drama film, 35mm anamorphic lens, rich chiaroscuro lighting with warm golden chandelier highlights and deep emerald-crimson shadows, crisp photorealistic Western facial detail, natural skin texture, film grain, smooth 24fps filmic motion, consistent color grading",
   "negative_prompt": "blurry, lowres, deformed faces, extra limbs, watermark, subtitle burn-in, cartoon, anime, flicker, overexposed white frame, blank screen, frozen frame, distorted hands",
   "video_defaults": {
     "arch": "ltx_video",
@@ -19,72 +19,72 @@
   "voice_presets": [
     {
       "id": "dragon_hero_calm",
-      "name": "龙王·沉稳低沉男声",
+      "name": "Lucas Vance · Deep Calm Hero",
       "gender": "male",
-      "voice_prompt": "deep calm resonant young Chinese male voice, composed confident hero timbre, crisp articulation, authoritative low-mid warmth",
+      "voice_prompt": "deep calm resonant young American-British male voice, composed confident hero timbre, crisp English articulation, authoritative low-mid warmth",
       "default_temp": 0.32,
       "default_seed": 1101,
       "llmoo_voice": "linxuan"
     },
     {
       "id": "daoist_master_booming",
-      "name": "白眉道长·爽朗洪亮老者",
+      "name": "Master Alaric · Booming Elder",
       "gender": "male",
-      "voice_prompt": "booming hearty elderly Chinese Taoist master male voice, resonant gravelly warmth, playful yet commanding cadence",
+      "voice_prompt": "booming hearty elderly Scottish-European mentor male voice, resonant gravelly warmth, playful yet commanding English cadence",
       "default_temp": 0.38,
       "default_seed": 1202,
       "llmoo_voice": "shifu"
     },
     {
       "id": "snobbish_matron_sharp",
-      "name": "刻薄贵妇·尖锐势利女声",
+      "name": "Lady Victoria · Sharp Matriarch",
       "gender": "female",
-      "voice_prompt": "sharp shrill snobbish middle-aged Chinese wealthy woman voice, sarcastic biting tone, expressive high pitch inflection",
+      "voice_prompt": "sharp shrill snobbish middle-aged British aristocratic woman voice, sarcastic biting tone, expressive high pitch inflection",
       "default_temp": 0.42,
       "default_seed": 1303,
       "llmoo_voice": "wangmeifeng"
     },
     {
       "id": "heroine_gentle_urgent",
-      "name": "清冷女主·温柔焦急女声",
+      "name": "Claire Sterling · Gentle Heiress",
       "gender": "female",
-      "voice_prompt": "clear gentle refined young Chinese woman voice, delicate emotional clarity, sincere anxious warmth",
+      "voice_prompt": "clear gentle refined young Western woman voice, delicate emotional English clarity, sincere anxious warmth",
       "default_temp": 0.35,
       "default_seed": 1404,
       "llmoo_voice": "suqingxue"
     },
     {
       "id": "patriarch_gravitas",
-      "name": "豪门老爷子·浑厚沧桑长者",
+      "name": "Lord Arthur · Dignified Patriarch",
       "gender": "male",
-      "voice_prompt": "dignified gravelly elderly Chinese patriarch male voice, deep weathered gravitas, measured breathy cadence",
+      "voice_prompt": "dignified gravelly elderly European patriarch male voice, deep weathered British gravitas, measured breathy cadence",
       "default_temp": 0.32,
       "default_seed": 1505,
       "llmoo_voice": "suzhennan"
     },
     {
       "id": "arrogant_doctor_smug",
-      "name": "海归西医·傲慢浮夸男声",
+      "name": "Dr. Marcus Thorne · Smug Surgeon",
       "gender": "male",
-      "voice_prompt": "smug pretentious young Chinese male doctor voice, nasal self-important bravado, fast theatrical delivery",
+      "voice_prompt": "smug pretentious young American male cardiologist voice, nasal self-important bravado, fast theatrical English delivery",
       "default_temp": 0.4,
       "default_seed": 1606,
       "llmoo_voice": "zhaomingcheng"
     },
     {
       "id": "heiress_commanding_cold",
-      "name": "红礼服御姐·霸气冷艳女声",
+      "name": "Scarlett Beaumont · Regal Heiress",
       "gender": "female",
-      "voice_prompt": "commanding icy regal Chinese heiress female voice, powerful rich alto resonance, crisp aristocratic authority",
+      "voice_prompt": "commanding icy regal European heiress female voice, powerful rich alto resonance, crisp aristocratic English authority",
       "default_temp": 0.33,
       "default_seed": 1707,
       "llmoo_voice": "yanqingcheng"
     },
     {
       "id": "guards_and_crowd_chorus",
-      "name": "黑衣护卫/豪门众人·浑厚齐声",
+      "name": "Beaumont Guards & Estate Guests",
       "gender": "group",
-      "voice_prompt": "disciplined deep booming Chinese bodyguard and banquet crowd vocal tone, firm projected baritone delivery",
+      "voice_prompt": "disciplined deep booming Western bodyguard and gala crowd vocal tone, firm projected English baritone delivery",
       "default_temp": 0.36,
       "default_seed": 1808,
       "llmoo_voice": "crowd"
@@ -93,252 +93,252 @@
   "characters": [
     {
       "id": "linxuan",
-      "name": "林轩·龙王",
-      "role": "男主 / 北境龙王",
+      "name": "Lucas Vance · Dragon Sovereign",
+      "role": "Lead / Sovereign of the Northern Syndicate",
       "color": "#f59e0b",
-      "visual_anchor": "26-year-old East Asian young man Lin Xuan, sharp jawline, calm piercing dark eyes, short messy black hair, wearing a faded ash-grey linen tunic and dark cloth trousers, iconic crooked Dragon King smirk",
+      "visual_anchor": "26-year-old ruggedly handsome Caucasian man Lucas Vance, sharp chiseled jawline, calm piercing steel-blue eyes, tousled dark chestnut hair, wearing a faded ash-grey linen shirt and dark wool trousers, iconic crooked smirk",
       "preset_id": "dragon_hero_calm",
-      "voice_prompt": "deep calm resonant young Chinese male voice, composed confident hero timbre, crisp articulation, authoritative low-mid warmth",
+      "voice_prompt": "deep calm resonant young American-British male voice, composed confident hero timbre, crisp English articulation, authoritative low-mid warmth",
       "temperature": 0.32,
       "seed": 1101,
       "voice_source": "preset",
       "stages": [
         {
           "stage_id": "linxuan_a1",
-          "label": "Stage A1 · 蛰伏布衣青年",
+          "label": "Stage A1 · Humble Wanderer",
           "episode_id": "ep_01",
           "start_sec": 0.0,
           "end_sec": 88.0,
-          "visual_prompt": "26岁东亚青年林轩，短碎黑发、剑眉冷眸，身穿洗白灰粗布旧衫与黑布长裤，神态沉静内敛，低调不露锋芒。",
-          "visual_prompt_en": "26-year-old East Asian young man Lin Xuan with messy short black hair, sharp jawline, and calm piercing dark eyes, wearing a humble faded ash-grey linen tunic and plain dark cloth trousers, composed understated demeanor, natural skin texture",
+          "visual_prompt": "26-year-old ruggedly handsome Caucasian young man Lucas Vance with tousled dark chestnut hair, sharp jawline, and calm piercing steel-blue eyes, wearing a humble faded ash-grey linen shirt and plain dark trousers, composed understated demeanor, natural skin texture",
+          "visual_prompt_en": "26-year-old ruggedly handsome Caucasian young man Lucas Vance with tousled dark chestnut hair, sharp jawline, and calm piercing steel-blue eyes, wearing a humble faded ash-grey linen shirt and plain dark trousers, composed understated demeanor, natural skin texture",
           "ref_images": []
         },
         {
           "stage_id": "linxuan_a2",
-          "label": "Stage A2 · 龙王真身觉醒·歪嘴一笑",
+          "label": "Stage A2 · Dragon Sovereign Smirk",
           "episode_id": "ep_01",
           "start_sec": 88.0,
           "end_sec": null,
-          "visual_prompt": "26岁东亚青年北境龙王林轩，金色逆光勾勒冷峻下颌，虽着粗布衣却难掩滔天王者威压，负手睥睨全场，嘴角缓缓勾起经典霸气歪嘴一笑。",
-          "visual_prompt_en": "26-year-old East Asian Dragon King Lin Xuan radiating sovereign commanding aura, warm golden halo rim lighting across his sharp jawline, wearing his faded ash-grey linen tunic with hands clasped behind his back, intense dominant gaze, iconic confident crooked Dragon King smirk curling on his lips",
+          "visual_prompt": "26-year-old Caucasian Dragon Sovereign Lucas Vance radiating commanding aristocratic aura, warm golden halo rim lighting across his chiseled jawline, wearing his faded ash-grey linen shirt with hands clasped behind his back, intense dominant blue eyes, iconic confident crooked smirk curling on his lips",
+          "visual_prompt_en": "26-year-old Caucasian Dragon Sovereign Lucas Vance radiating commanding aristocratic aura, warm golden halo rim lighting across his chiseled jawline, wearing his faded ash-grey linen shirt with hands clasped behind his back, intense dominant blue eyes, iconic confident crooked smirk curling on his lips",
           "ref_images": []
         },
         {
           "stage_id": "linxuan_b1",
-          "label": "Stage B1 · 第2集 龙王黑金长风衣",
+          "label": "Stage B1 · Ep2 Obsidian Gold Trench Coat",
           "episode_id": "ep_02",
           "start_sec": 0.0,
           "end_sec": null,
-          "visual_prompt": "第2集归位后的北境龙王林轩，利落黑发，身着剪裁凌厉的黑金暗纹龙袍长风衣与黑立领衬衣，气场全开，唇角带着从容睥睨的歪嘴笑意。",
-          "visual_prompt_en": "26-year-old East Asian Dragon King Lin Xuan in his sovereign regalia, impeccably styled jet-black hair, wearing a tailored obsidian-black long trench coat with subtle dark gold dragon-scale embroidery over a crisp black mandarin-collar shirt, commanding regal presence, iconic confident crooked smirk",
+          "visual_prompt": "26-year-old Caucasian Dragon Sovereign Lucas Vance in sovereign regalia, impeccably styled dark chestnut hair, wearing a tailored obsidian-black long cashmere trench coat with subtle dark gold dragon-crest embroidery over a crisp black turtleneck, commanding regal presence, iconic confident crooked smirk",
+          "visual_prompt_en": "26-year-old Caucasian Dragon Sovereign Lucas Vance in sovereign regalia, impeccably styled dark chestnut hair, wearing a tailored obsidian-black long cashmere trench coat with subtle dark gold dragon-crest embroidery over a crisp black turtleneck, commanding regal presence, iconic confident crooked smirk",
           "ref_images": []
         }
       ]
     },
     {
       "id": "shifu",
-      "name": "白眉道长·师父",
-      "role": "青云山隐世师尊",
+      "name": "Master Alaric · Alpine Mentor",
+      "role": "Reclusive Mountain Grandmaster",
       "color": "#38bdf8",
-      "visual_anchor": "70-year-old East Asian Taoist grandmaster with long white eyebrows and flowing silver beard, wearing weathered indigo Taoist robes, hearty dignified expression",
+      "visual_anchor": "70-year-old distinguished European elder Master Alaric with bushy silver-white eyebrows and flowing white beard, wearing a weathered navy wool cloak, hearty dignified expression",
       "preset_id": "daoist_master_booming",
-      "voice_prompt": "booming hearty elderly Chinese Taoist master male voice, resonant gravelly warmth, playful yet commanding cadence",
+      "voice_prompt": "booming hearty elderly Scottish-European mentor male voice, resonant gravelly warmth, playful yet commanding English cadence",
       "temperature": 0.38,
       "seed": 1202,
       "voice_source": "preset",
       "stages": [
         {
           "stage_id": "shifu_a1",
-          "label": "Stage A1 · 青云山白眉师尊",
+          "label": "Stage A1 · Alpine Stone Peak Mentor",
           "episode_id": "*",
           "start_sec": 0.0,
           "end_sec": null,
-          "visual_prompt": "70岁东亚白眉道长师父，长白眉、飘逸银髯，身着古旧靛蓝麻布道袍，神采矍铄、爽朗大笑。",
-          "visual_prompt_en": "70-year-old East Asian Taoist grandmaster with dramatic long white eyebrows, topknot silver hair, and flowing silver beard, wearing weathered indigo linen Taoist robes with rope belt, hearty playful dignified expression",
+          "visual_prompt": "70-year-old distinguished European sage Master Alaric with dramatic bushy silver eyebrows, swept-back silver hair, and flowing white beard, wearing a weathered indigo-navy wool mountain cloak with leather belt, hearty playful dignified expression",
+          "visual_prompt_en": "70-year-old distinguished European sage Master Alaric with dramatic bushy silver eyebrows, swept-back silver hair, and flowing white beard, wearing a weathered indigo-navy wool mountain cloak with leather belt, hearty playful dignified expression",
           "ref_images": []
         }
       ]
     },
     {
       "id": "wangmeifeng",
-      "name": "王美凤·丈母娘",
-      "role": "苏家势利贵妇",
+      "name": "Lady Victoria Sterling · Matriarch",
+      "role": "Snobbish Estate Matriarch",
       "color": "#c084fc",
-      "visual_anchor": "50-year-old haughty East Asian wealthy woman Wang Meifeng, elaborate updo hairstyle, emerald jade necklace, diamond earrings, gaudy purple silk qipao and fur shawl, disdainful sneer",
+      "visual_anchor": "50-year-old haughty Caucasian aristocratic woman Lady Victoria with an elaborate blonde-streaked updo, glowing emerald necklace, diamond earrings, ostentatious royal-purple velvet evening gown and white fur stole, sharp disdainful sneer",
       "preset_id": "snobbish_matron_sharp",
-      "voice_prompt": "sharp shrill snobbish middle-aged Chinese wealthy woman voice, sarcastic biting tone, expressive high pitch inflection",
+      "voice_prompt": "sharp shrill snobbish middle-aged British aristocratic woman voice, sarcastic biting tone, expressive high pitch inflection",
       "temperature": 0.42,
       "seed": 1303,
       "voice_source": "preset",
       "stages": [
         {
           "stage_id": "wangmeifeng_a1",
-          "label": "Stage A1 · 珠光宝气刻薄贵妇",
+          "label": "Stage A1 · Haughty Aristocratic Matron",
           "episode_id": "*",
           "start_sec": 0.0,
           "end_sec": null,
-          "visual_prompt": "50岁东亚豪门贵妇王美凤，盘发精致，佩戴翡翠项链与钻石耳环，身穿华丽紫色真丝旗袍与皮草披肩，眉眼刻薄势利。",
-          "visual_prompt_en": "50-year-old haughty East Asian wealthy matron Wang Meifeng with an elaborate high updo hairstyle, glowing emerald jade necklace, sparkling diamond earrings, wearing an ostentatious royal-purple embroidered silk qipao and white fur shawl, sharp disdainful sneer",
+          "visual_prompt": "50-year-old haughty Caucasian wealthy matriarch Lady Victoria Sterling with an elaborate high blonde-streaked updo hairstyle, glowing emerald gemstone necklace, sparkling diamond earrings, wearing an ostentatious royal-purple embroidered velvet gown and white fur stole, sharp disdainful sneer",
+          "visual_prompt_en": "50-year-old haughty Caucasian wealthy matriarch Lady Victoria Sterling with an elaborate high blonde-streaked updo hairstyle, glowing emerald gemstone necklace, sparkling diamond earrings, wearing an ostentatious royal-purple embroidered velvet gown and white fur stole, sharp disdainful sneer",
           "ref_images": []
         },
         {
           "stage_id": "wangmeifeng_b1",
-          "label": "Stage B1 · 第2集 惶恐悔恨求饶",
+          "label": "Stage B1 · Ep2 Humbled & Pleading",
           "episode_id": "ep_02",
           "start_sec": 0.0,
           "end_sec": null,
-          "visual_prompt": "第2集失魂落魄的王美凤，紫旗袍略显凌乱，满脸惶恐畏惧与追悔莫及，低头卑微讨好。",
-          "visual_prompt_en": "50-year-old East Asian woman Wang Meifeng looking pale, humbled, and terrified in her royal-purple silk qipao without her fur shawl, trembling with deep regret and anxious pleading eyes",
+          "visual_prompt": "50-year-old Caucasian aristocratic woman Lady Victoria looking pale, humbled, and terrified in her royal-purple evening gown without her fur stole, trembling with deep regret and anxious pleading eyes",
+          "visual_prompt_en": "50-year-old Caucasian aristocratic woman Lady Victoria looking pale, humbled, and terrified in her royal-purple evening gown without her fur stole, trembling with deep regret and anxious pleading eyes",
           "ref_images": []
         }
       ]
     },
     {
       "id": "suqingxue",
-      "name": "苏清雪·女主",
-      "role": "江城苏家千金",
+      "name": "Claire Sterling · Heiress",
+      "role": "Sterling Estate Heiress",
       "color": "#fb7185",
-      "visual_anchor": "24-year-old graceful East Asian young woman Su Qingxue, long silky black hair, delicate features, wearing an elegant pure-white tailored silk midi dress",
+      "visual_anchor": "24-year-old graceful Caucasian young woman Claire Sterling, long silky wavy chestnut hair, delicate fair features, wearing an elegant pure-white tailored silk midi dress and pearl earrings",
       "preset_id": "heroine_gentle_urgent",
-      "voice_prompt": "clear gentle refined young Chinese woman voice, delicate emotional clarity, sincere anxious warmth",
+      "voice_prompt": "clear gentle refined young Western woman voice, delicate emotional English clarity, sincere anxious warmth",
       "temperature": 0.35,
       "seed": 1404,
       "voice_source": "preset",
       "stages": [
         {
           "stage_id": "suqingxue_a1",
-          "label": "Stage A1 · 纯白真丝裙清冷千金",
+          "label": "Stage A1 · White Silk Dress Heiress",
           "episode_id": "*",
           "start_sec": 0.0,
           "end_sec": null,
-          "visual_prompt": "24岁东亚清冷优雅女主苏清雪，乌黑长直发披肩，五官温婉清秀，身着剪裁精致的纯白真丝中长礼服裙。",
-          "visual_prompt_en": "24-year-old graceful East Asian young woman Su Qingxue with long silky straight black hair and delicate porcelain features, wearing an elegant pure-white tailored silk midi dress and subtle pearl earrings, gentle expressive dark eyes",
+          "visual_prompt": "24-year-old graceful Caucasian young woman Claire Sterling with long silky chestnut hair and delicate fair features, wearing an elegant pure-white tailored silk midi dress and subtle pearl earrings, gentle expressive hazel eyes",
+          "visual_prompt_en": "24-year-old graceful Caucasian young woman Claire Sterling with long silky chestnut hair and delicate fair features, wearing an elegant pure-white tailored silk midi dress and subtle pearl earrings, gentle expressive hazel eyes",
           "ref_images": []
         },
         {
           "stage_id": "suqingxue_b1",
-          "label": "Stage B1 · 第2集 香槟白晚礼服",
+          "label": "Stage B1 · Ep2 Champagne Evening Gown",
           "episode_id": "ep_02",
           "start_sec": 0.0,
           "end_sec": null,
-          "visual_prompt": "第2集宴会中的苏清雪，长发微卷挽起半披肩，身着香槟白色曳地真丝晚礼服，眼波流转满含倾慕与敬意。",
-          "visual_prompt_en": "24-year-old graceful East Asian young woman Su Qingxue in a luminous champagne-white floor-length satin evening gown with delicate diamond pendant, softly curled black hair pinned half-up, warm admiring gaze under golden banquet chandeliers",
+          "visual_prompt": "24-year-old graceful Caucasian young woman Claire Sterling in a luminous champagne-white floor-length satin evening gown with delicate diamond pendant, softly curled chestnut hair pinned half-up, warm admiring gaze under golden chandeliers",
+          "visual_prompt_en": "24-year-old graceful Caucasian young woman Claire Sterling in a luminous champagne-white floor-length satin evening gown with delicate diamond pendant, softly curled chestnut hair pinned half-up, warm admiring gaze under golden chandeliers",
           "ref_images": []
         }
       ]
     },
     {
       "id": "suzhennan",
-      "name": "苏振南·苏老爷子",
-      "role": "苏家家主",
+      "name": "Lord Arthur Sterling · Patriarch",
+      "role": "Head of House Sterling",
       "color": "#94a3b8",
-      "visual_anchor": "75-year-old dignified East Asian patriarch Su Zhennan, combed silver hair, wearing a dark burgundy embroidered silk Tang suit",
+      "visual_anchor": "75-year-old dignified Caucasian patriarch Lord Arthur Sterling, neatly combed silver hair, wearing a dark burgundy velvet dinner jacket and crisp silk ascot",
       "preset_id": "patriarch_gravitas",
-      "voice_prompt": "dignified gravelly elderly Chinese patriarch male voice, deep weathered gravitas, measured breathy cadence",
+      "voice_prompt": "dignified gravelly elderly European patriarch male voice, deep weathered British gravitas, measured breathy cadence",
       "temperature": 0.32,
       "seed": 1505,
       "voice_source": "preset",
       "stages": [
         {
           "stage_id": "suzhennan_a1",
-          "label": "Stage A1 · 病危苍白虚弱老家主",
+          "label": "Stage A1 · Critically Ill Patriarch",
           "episode_id": "ep_01",
           "start_sec": 0.0,
           "end_sec": 60.0,
-          "visual_prompt": "75岁银发苏老爷子苏振南，暗红绣纹唐装，面色惨白虚弱，冷汗直流，捂胸痛苦喘息。",
-          "visual_prompt_en": "75-year-old ailing East Asian silver-haired patriarch Su Zhennan, pale gaunt face glistening with cold sweat, wearing a dark burgundy embroidered silk Tang suit, clutching his chest in acute frailty and distress",
+          "visual_prompt": "75-year-old ailing Caucasian silver-haired patriarch Lord Arthur Sterling, pale gaunt face glistening with cold sweat, wearing a dark burgundy velvet dinner jacket, clutching his chest in acute frailty and distress",
+          "visual_prompt_en": "75-year-old ailing Caucasian silver-haired patriarch Lord Arthur Sterling, pale gaunt face glistening with cold sweat, wearing a dark burgundy velvet dinner jacket, clutching his chest in acute frailty and distress",
           "ref_images": []
         },
         {
           "stage_id": "suzhennan_a2",
-          "label": "Stage A2 · 太乙九针痊愈·容光焕发",
+          "label": "Stage A2 · Revived & Vigorous",
           "episode_id": "ep_01",
           "start_sec": 60.0,
           "end_sec": null,
-          "visual_prompt": "被林轩太乙九针救活后的苏老爷子，银发整洁、脸色红润有神，精神矍铄，暗红唐装挺拔威严。",
-          "visual_prompt_en": "75-year-old revived energetic East Asian silver-haired patriarch Su Zhennan with healthy rosy complexion and bright vigorous eyes, standing upright with dignified authority in his dark burgundy embroidered silk Tang suit",
+          "visual_prompt": "75-year-old revived energetic Caucasian silver-haired patriarch Lord Arthur Sterling with healthy rosy complexion and bright vigorous eyes, standing upright with dignified authority in his dark burgundy velvet dinner jacket",
+          "visual_prompt_en": "75-year-old revived energetic Caucasian silver-haired patriarch Lord Arthur Sterling with healthy rosy complexion and bright vigorous eyes, standing upright with dignified authority in his dark burgundy velvet dinner jacket",
           "ref_images": []
         },
         {
           "stage_id": "suzhennan_b1",
-          "label": "Stage B1 · 第2集 精神矍铄庆典盛装",
+          "label": "Stage B1 · Ep2 Gala Formal",
           "episode_id": "ep_02",
           "start_sec": 0.0,
           "end_sec": null,
-          "visual_prompt": "第2集彻底康复的苏老爷子，红光满面神采奕奕，身着暗红金丝龙纹盛装唐装，手捧金盒恭敬行礼。",
-          "visual_prompt_en": "75-year-old fully restored vigorous East Asian patriarch Su Zhennan with combed silver hair and radiant healthy complexion, wearing a formal dark burgundy Tang suit with golden brocade trim, holding an ornate wooden heirloom box with deep reverence",
+          "visual_prompt": "75-year-old fully restored vigorous Caucasian patriarch Lord Arthur Sterling with combed silver hair and radiant healthy complexion, wearing a formal dark burgundy velvet tuxedo with gold lapel trim, holding an ornate wooden heirloom box with deep reverence",
+          "visual_prompt_en": "75-year-old fully restored vigorous Caucasian patriarch Lord Arthur Sterling with combed silver hair and radiant healthy complexion, wearing a formal dark burgundy velvet tuxedo with gold lapel trim, holding an ornate wooden heirloom box with deep reverence",
           "ref_images": []
         }
       ]
     },
     {
       "id": "zhaomingcheng",
-      "name": "赵明诚·海归西医",
-      "role": "傲慢心脏专家",
+      "name": "Dr. Marcus Thorne · Cardiologist",
+      "role": "Arrogant Harley Street Specialist",
       "color": "#2dd4bf",
-      "visual_anchor": "32-year-old arrogant East Asian male doctor Zhao Mingcheng, slicked-back hair, gold-rimmed spectacles, crisp white medical coat over navy suit and red tie",
+      "visual_anchor": "32-year-old arrogant Caucasian male doctor Dr. Marcus Thorne, slicked-back light brown hair, gold-rimmed spectacles, crisp white medical coat over navy suit and crimson silk tie",
       "preset_id": "arrogant_doctor_smug",
-      "voice_prompt": "smug pretentious young Chinese male doctor voice, nasal self-important bravado, fast theatrical delivery",
+      "voice_prompt": "smug pretentious young American male cardiologist voice, nasal self-important bravado, fast theatrical English delivery",
       "temperature": 0.4,
       "seed": 1606,
       "voice_source": "preset",
       "stages": [
         {
           "stage_id": "zhaomingcheng_a1",
-          "label": "Stage A1 · 白大褂金丝眼镜傲慢海归",
+          "label": "Stage A1 · Smug White-Coat Specialist",
           "episode_id": "*",
           "start_sec": 0.0,
           "end_sec": null,
-          "visual_prompt": "32岁东亚海归西医赵明诚，油头背发、金丝边框眼镜，挺括白大褂内搭深蓝西装红领带，神情浮夸傲慢。",
-          "visual_prompt_en": "32-year-old arrogant East Asian male doctor Zhao Mingcheng with slicked-back glossy black hair, gleaming gold-rimmed spectacles, crisp white medical lab coat over a tailored navy suit and crimson silk tie, smug self-important expression",
+          "visual_prompt": "32-year-old arrogant Caucasian male doctor Dr. Marcus Thorne with slicked-back glossy light-brown hair, gleaming gold-rimmed spectacles, crisp white medical lab coat over a tailored navy suit and crimson silk tie, smug self-important expression",
+          "visual_prompt_en": "32-year-old arrogant Caucasian male doctor Dr. Marcus Thorne with slicked-back glossy light-brown hair, gleaming gold-rimmed spectacles, crisp white medical lab coat over a tailored navy suit and crimson silk tie, smug self-important expression",
           "ref_images": []
         }
       ]
     },
     {
       "id": "yanqingcheng",
-      "name": "燕倾城·红礼服女神",
-      "role": "江城第一豪门燕家千金",
+      "name": "Scarlett Beaumont · Crimson Heiress",
+      "role": "Heiress of House Beaumont",
       "color": "#ef4444",
-      "visual_anchor": "27-year-old commanding East Asian heiress Yan Qingcheng, sculpted wavy dark hair, crimson lipstick, wearing a dramatic floor-length haute-couture crimson evening gown with golden brooch",
+      "visual_anchor": "27-year-old commanding Caucasian aristocratic heiress Scarlett Beaumont, sculpted glossy dark auburn waves, crimson lipstick, wearing a dramatic floor-length haute-couture crimson satin evening gown with golden phoenix brooch",
       "preset_id": "heiress_commanding_cold",
-      "voice_prompt": "commanding icy regal Chinese heiress female voice, powerful rich alto resonance, crisp aristocratic authority",
+      "voice_prompt": "commanding icy regal European heiress female voice, powerful rich alto resonance, crisp aristocratic English authority",
       "temperature": 0.33,
       "seed": 1707,
       "voice_source": "preset",
       "stages": [
         {
           "stage_id": "yanqingcheng_a1",
-          "label": "Stage A1 · 绯红高定礼服冷艳御姐",
+          "label": "Stage A1 · Haute-Couture Crimson Gown",
           "episode_id": "*",
           "start_sec": 0.0,
           "end_sec": null,
-          "visual_prompt": "27岁东亚霸气冷艳御姐燕倾城，大波浪乌发、烈焰红唇，身着戏剧感十足的绯红高定曳地晚礼服配金色胸针，气场凌厉冷傲。",
-          "visual_prompt_en": "27-year-old commanding East Asian aristocratic heiress Yan Qingcheng with sculpted glossy dark waves, vivid crimson lipstick, wearing a dramatic floor-length haute-couture crimson satin evening gown adorned with an ornate golden phoenix brooch, regal icy poise",
+          "visual_prompt": "27-year-old commanding Caucasian aristocratic heiress Scarlett Beaumont with sculpted glossy dark auburn waves, vivid crimson lipstick, wearing a dramatic floor-length haute-couture crimson satin evening gown adorned with an ornate golden brooch, regal icy poise",
+          "visual_prompt_en": "27-year-old commanding Caucasian aristocratic heiress Scarlett Beaumont with sculpted glossy dark auburn waves, vivid crimson lipstick, wearing a dramatic floor-length haute-couture crimson satin evening gown adorned with an ornate golden brooch, regal icy poise",
           "ref_images": []
         }
       ]
     },
     {
       "id": "crowd",
-      "name": "燕家护卫/苏家众人",
-      "role": "八名黑西装护卫与苏家宾客",
+      "name": "Beaumont Guards & Gala Guests",
+      "role": "Eight Black-Suited Bodyguards & Aristocratic Guests",
       "color": "#60a5fa",
-      "visual_anchor": "eight disciplined muscular East Asian bodyguards in tailored black suits and dark sunglasses, and affluent Su family relatives in formal banquet attire",
+      "visual_anchor": "eight disciplined muscular Western bodyguards in tailored black suits and dark sunglasses, alongside affluent European and American gala guests in formal tuxedos and evening gowns",
       "preset_id": "guards_and_crowd_chorus",
-      "voice_prompt": "disciplined deep booming Chinese bodyguard and banquet crowd vocal tone, firm projected baritone delivery",
+      "voice_prompt": "disciplined deep booming Western bodyguard and gala crowd vocal tone, firm projected English baritone delivery",
       "temperature": 0.36,
       "seed": 1808,
       "voice_source": "preset",
       "stages": [
         {
           "stage_id": "crowd_a1",
-          "label": "Stage A1 · 黑西装护卫与豪门宾客",
+          "label": "Stage A1 · Black-Suited Guards & Estate Guests",
           "episode_id": "*",
           "start_sec": 0.0,
           "end_sec": null,
-          "visual_prompt": "八名训练有素的东亚黑西装墨镜护卫，以及身着正装礼服的江城豪门宾客与苏家亲眷。",
-          "visual_prompt_en": "eight disciplined muscular East Asian bodyguards in sharp tailored black suits, white dress shirts, and dark sunglasses, alongside affluent Chinese banquet guests in formal dark tuxedos and evening gowns",
+          "visual_prompt": "eight disciplined muscular Western bodyguards in sharp tailored black suits, white dress shirts, and dark sunglasses, alongside affluent European and American banquet guests in formal dark tuxedos and evening gowns",
+          "visual_prompt_en": "eight disciplined muscular Western bodyguards in sharp tailored black suits, white dress shirts, and dark sunglasses, alongside affluent European and American banquet guests in formal dark tuxedos and evening gowns",
           "ref_images": []
         }
       ]
@@ -350,11 +350,11 @@
       "id": "seg_01",
       "scene_group": "qingyun_peak",
       "continuity_mode": "ref_only",
-      "title": "青云山巅·三年之期被师父踹下山",
-      "scene_zh": "青云山巅晨雾缭绕，白眉道长师父爽朗大笑，一脚将穿粗布衣的林轩踹下云阶，顺手甩出红锦婚书。",
-      "visual_prompt": "青云山巅晨雾缭绕，金色云海之上，白眉道长师父爽朗大笑，一脚将穿灰粗布衣的青年林轩踹下青石云阶，顺手甩出一卷红锦婚书，动态跟拍林轩跃入金色晨雾。",
-      "visual_prompt_en": "Wide dramatic dawn shot atop misty Qingyun Mountain stone terrace high above a golden sea of clouds, 70-year-old East Asian Taoist grandmaster with long white eyebrows and flowing silver beard in weathered indigo Taoist robes laughs heartily and playfully kicks 26-year-old East Asian young man Lin Xuan in a faded ash-grey linen tunic and dark cloth trousers down the ancient stone cloud steps while tossing a red brocade marriage scroll into his hand, dynamic tracking camera following Lin Xuan descending into swirling warm golden mountain mist",
-      "prompt": "Wide dramatic dawn shot atop misty Qingyun Mountain stone terrace high above a golden sea of clouds, 70-year-old East Asian Taoist grandmaster with long white eyebrows and flowing silver beard in weathered indigo Taoist robes laughs heartily and playfully kicks 26-year-old East Asian young man Lin Xuan in a faded ash-grey linen tunic and dark cloth trousers down the ancient stone cloud steps while tossing a red brocade marriage scroll into his hand, dynamic tracking camera following Lin Xuan descending into swirling warm golden mountain mist",
+      "title": "Shot 01 · Three Years Up — Kicked Off the Alpine Peak",
+      "scene_zh": "At dawn atop a misty Alpine stone cliff, Master Alaric laughs heartily and kicks Lucas Vance down the stone steps while tossing him the crimson betrothal scroll.",
+      "visual_prompt": "Wide dramatic dawn shot atop a misty European Alpine stone terrace high above a golden sea of clouds, 70-year-old Caucasian sage Master Alaric with long silver eyebrows and flowing white beard in a weathered navy wool cloak laughs heartily and playfully kicks 26-year-old Caucasian young man Lucas Vance in a faded ash-grey linen shirt and dark trousers down the ancient stone steps while tossing a red silk betrothal scroll into his hand, dynamic tracking camera following Lucas descending into swirling warm golden mountain mist",
+      "visual_prompt_en": "Wide dramatic dawn shot atop a misty European Alpine stone terrace high above a golden sea of clouds, 70-year-old Caucasian sage Master Alaric with long silver eyebrows and flowing white beard in a weathered navy wool cloak laughs heartily and playfully kicks 26-year-old Caucasian young man Lucas Vance in a faded ash-grey linen shirt and dark trousers down the ancient stone steps while tossing a red silk betrothal scroll into his hand, dynamic tracking camera following Lucas descending into swirling warm golden mountain mist",
+      "prompt": "Wide dramatic dawn shot atop a misty European Alpine stone terrace high above a golden sea of clouds, 70-year-old Caucasian sage Master Alaric with long silver eyebrows and flowing white beard in a weathered navy wool cloak laughs heartily and playfully kicks 26-year-old Caucasian young man Lucas Vance in a faded ash-grey linen shirt and dark trousers down the ancient stone steps while tossing a red silk betrothal scroll into his hand, dynamic tracking camera following Lucas descending into swirling warm golden mountain mist",
       "characters": [
         "shifu",
         "linxuan"
@@ -369,11 +369,11 @@
       "id": "seg_02",
       "scene_group": "su_hall",
       "continuity_mode": "ref_only",
-      "title": "持婚书拜帖步入江城苏家大厅",
-      "scene_zh": "镜头切换至灯火辉煌的江城苏家大理石豪宅宴会厅，林轩手持红锦婚书从容步入，与白裙女主苏清雪四目相对。",
-      "visual_prompt": "富丽堂皇的江城苏家大理石豪宅大厅，水晶吊灯暖金璀璨，穿灰粗布衣的林轩手持红锦婚书从容走过光亮大理石地面，与穿纯白真丝长裙的清冷女主苏清雪四目相对。",
-      "visual_prompt_en": "Grand cinematic establishing tracking shot inside the opulent chandelier-lit Jiangcheng Su family marble mansion banquet hall, warm golden crystal chandeliers reflecting on polished ivory marble floors, 26-year-old East Asian young man Lin Xuan in a faded ash-grey linen tunic and dark cloth trousers walks calmly forward holding a red brocade marriage scroll in stark contrast to affluent guests, 24-year-old graceful East Asian woman Su Qingxue in a pure-white tailored silk midi dress turns gracefully toward him with surprised dark eyes",
-      "prompt": "Grand cinematic establishing tracking shot inside the opulent chandelier-lit Jiangcheng Su family marble mansion banquet hall, warm golden crystal chandeliers reflecting on polished ivory marble floors, 26-year-old East Asian young man Lin Xuan in a faded ash-grey linen tunic and dark cloth trousers walks calmly forward holding a red brocade marriage scroll in stark contrast to affluent guests, 24-year-old graceful East Asian woman Su Qingxue in a pure-white tailored silk midi dress turns gracefully toward him with surprised dark eyes",
+      "title": "Shot 02 · Entering the Grand Sterling Marble Hall",
+      "scene_zh": "Inside the chandelier-lit Sterling Estate marble banquet hall, Lucas Vance enters calmly holding the red betrothal parchment as Claire Sterling turns toward him.",
+      "visual_prompt": "Grand cinematic establishing tracking shot inside the opulent chandelier-lit Sterling Estate European marble mansion ballroom, warm golden crystal chandeliers reflecting on polished ivory marble floors, 26-year-old Caucasian young man Lucas Vance in a faded ash-grey linen shirt and dark trousers walks calmly forward holding a red velvet betrothal scroll in stark contrast to affluent tuxedoed guests, 24-year-old graceful Caucasian woman Claire Sterling in a pure-white tailored silk midi dress turns gracefully toward him with surprised hazel eyes",
+      "visual_prompt_en": "Grand cinematic establishing tracking shot inside the opulent chandelier-lit Sterling Estate European marble mansion ballroom, warm golden crystal chandeliers reflecting on polished ivory marble floors, 26-year-old Caucasian young man Lucas Vance in a faded ash-grey linen shirt and dark trousers walks calmly forward holding a red velvet betrothal scroll in stark contrast to affluent tuxedoed guests, 24-year-old graceful Caucasian woman Claire Sterling in a pure-white tailored silk midi dress turns gracefully toward him with surprised hazel eyes",
+      "prompt": "Grand cinematic establishing tracking shot inside the opulent chandelier-lit Sterling Estate European marble mansion ballroom, warm golden crystal chandeliers reflecting on polished ivory marble floors, 26-year-old Caucasian young man Lucas Vance in a faded ash-grey linen shirt and dark trousers walks calmly forward holding a red velvet betrothal scroll in stark contrast to affluent tuxedoed guests, 24-year-old graceful Caucasian woman Claire Sterling in a pure-white tailored silk midi dress turns gracefully toward him with surprised hazel eyes",
       "characters": [
         "linxuan",
         "suqingxue"
@@ -388,11 +388,11 @@
       "id": "seg_03",
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
-      "title": "丈母娘王美凤摔帖鄙夷看不起",
-      "scene_zh": "珠光宝气的丈母娘王美凤一把夺过婚书冷笑鄙夷，当众狠狠摔在大理石地上，嫌弃林轩穷酸寒碜。",
-      "visual_prompt": "苏家大理石大厅中景，盘发戴翡翠项链穿紫色旗袍与皮草披肩的王美凤一把夺过林轩手中红锦婚书，满脸鄙夷冷笑，狠狠将其摔在大理石地上，一旁白裙苏清雪焦急蹙眉。",
-      "visual_prompt_en": "Medium dramatic shot inside the chandelier-lit Su family marble banquet hall, 50-year-old haughty East Asian wealthy woman Wang Meifeng with an elaborate updo, emerald jade necklace, diamond earrings, and royal-purple silk qipao with white fur shawl snatches the red brocade marriage scroll from ash-grey linen-clad Lin Xuan, sneers with sharp contempt and aggressively flings the scroll onto the polished marble floor while white-dressed Su Qingxue watches anxiously beside them",
-      "prompt": "Medium dramatic shot inside the chandelier-lit Su family marble banquet hall, 50-year-old haughty East Asian wealthy woman Wang Meifeng with an elaborate updo, emerald jade necklace, diamond earrings, and royal-purple silk qipao with white fur shawl snatches the red brocade marriage scroll from ash-grey linen-clad Lin Xuan, sneers with sharp contempt and aggressively flings the scroll onto the polished marble floor while white-dressed Su Qingxue watches anxiously beside them",
+      "title": "Shot 03 · Lady Victoria Flings the Betrothal Scroll",
+      "scene_zh": "Haughty matriarch Lady Victoria snatches the red marriage contract from Lucas Vance, sneers in contempt, and flings it onto the marble floor.",
+      "visual_prompt": "Medium dramatic shot inside the chandelier-lit Sterling Estate marble ballroom, 50-year-old haughty Caucasian aristocratic woman Lady Victoria with an elaborate blonde-streaked updo, emerald necklace, diamond earrings, and royal-purple velvet evening gown with white fur stole snatches the red velvet betrothal scroll from ash-grey linen-clad Lucas Vance, sneers with sharp contempt and aggressively flings the scroll onto the polished marble floor while white-dressed Claire Sterling watches anxiously beside them",
+      "visual_prompt_en": "Medium dramatic shot inside the chandelier-lit Sterling Estate marble ballroom, 50-year-old haughty Caucasian aristocratic woman Lady Victoria with an elaborate blonde-streaked updo, emerald necklace, diamond earrings, and royal-purple velvet evening gown with white fur stole snatches the red velvet betrothal scroll from ash-grey linen-clad Lucas Vance, sneers with sharp contempt and aggressively flings the scroll onto the polished marble floor while white-dressed Claire Sterling watches anxiously beside them",
+      "prompt": "Medium dramatic shot inside the chandelier-lit Sterling Estate marble ballroom, 50-year-old haughty Caucasian aristocratic woman Lady Victoria with an elaborate blonde-streaked updo, emerald necklace, diamond earrings, and royal-purple velvet evening gown with white fur stole snatches the red velvet betrothal scroll from ash-grey linen-clad Lucas Vance, sneers with sharp contempt and aggressively flings the scroll onto the polished marble floor while white-dressed Claire Sterling watches anxiously beside them",
       "characters": [
         "wangmeifeng",
         "linxuan",
@@ -408,11 +408,11 @@
       "id": "seg_04",
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
-      "title": "苏老爷子突发怪疾昏倒",
-      "scene_zh": "大厅骤起骚动，暗红唐装苏老爷子猛然捂胸脸色惨白，痛苦仰倒在真皮沙发上，苏清雪慌忙扑上搀扶。",
-      "visual_prompt": "苏家大厅急推镜头，75岁银发穿暗红绣纹唐装的苏老爷子突然面色惨白冷汗直流，痛苦捂胸仰倒在真皮沙发上，白裙苏清雪惊慌扑上搀扶，周围宾客骚动惊呼。",
-      "visual_prompt_en": "Urgent cinematic push-in shot inside the Su family marble banquet hall, 75-year-old ailing East Asian silver-haired patriarch Su Zhennan in a dark burgundy embroidered silk Tang suit suddenly clutches his chest in acute agony, face pale and glistening with cold sweat as he collapses backward onto a grand leather sofa while white-dressed Su Qingxue rushes desperately to support him and surrounding banquet guests gasp in alarm",
-      "prompt": "Urgent cinematic push-in shot inside the Su family marble banquet hall, 75-year-old ailing East Asian silver-haired patriarch Su Zhennan in a dark burgundy embroidered silk Tang suit suddenly clutches his chest in acute agony, face pale and glistening with cold sweat as he collapses backward onto a grand leather sofa while white-dressed Su Qingxue rushes desperately to support him and surrounding banquet guests gasp in alarm",
+      "title": "Shot 04 · Lord Arthur Suddenly Collapses",
+      "scene_zh": "Chaos erupts as silver-haired patriarch Lord Arthur clutches his chest in agony and collapses onto the leather sofa.",
+      "visual_prompt": "Urgent cinematic push-in shot inside the Sterling Estate marble ballroom, 75-year-old ailing Caucasian silver-haired patriarch Lord Arthur Sterling in a dark burgundy velvet dinner jacket suddenly clutches his chest in acute agony, face pale and glistening with cold sweat as he collapses backward onto a grand tufted leather sofa while white-dressed Claire Sterling rushes desperately to support him and surrounding Western gala guests gasp in alarm",
+      "visual_prompt_en": "Urgent cinematic push-in shot inside the Sterling Estate marble ballroom, 75-year-old ailing Caucasian silver-haired patriarch Lord Arthur Sterling in a dark burgundy velvet dinner jacket suddenly clutches his chest in acute agony, face pale and glistening with cold sweat as he collapses backward onto a grand tufted leather sofa while white-dressed Claire Sterling rushes desperately to support him and surrounding Western gala guests gasp in alarm",
+      "prompt": "Urgent cinematic push-in shot inside the Sterling Estate marble ballroom, 75-year-old ailing Caucasian silver-haired patriarch Lord Arthur Sterling in a dark burgundy velvet dinner jacket suddenly clutches his chest in acute agony, face pale and glistening with cold sweat as he collapses backward onto a grand tufted leather sofa while white-dressed Claire Sterling rushes desperately to support him and surrounding Western gala guests gasp in alarm",
       "characters": [
         "suzhennan",
         "suqingxue",
@@ -428,11 +428,11 @@
       "id": "seg_05",
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
-      "title": "海归西医赵明诚傲然登场称一针就好",
-      "scene_zh": "白大褂金丝眼镜的海归西医赵明诚提银箱傲然分开人群，举起进口特效针管得意洋洋宣称一针见效。",
-      "visual_prompt": "苏家大厅中景跟拍，油头背发、戴金丝眼镜、白大褂内搭深蓝西装红领带的海归西医赵明诚提银色医药箱傲然分开人群，推眼镜举起反光针管满脸得意炫耀。",
-      "visual_prompt_en": "Medium tracking shot across the chandelier-lit Su family hall, 32-year-old arrogant East Asian male doctor Zhao Mingcheng with slicked-back black hair, gold-rimmed spectacles, and crisp white medical coat over a navy suit and red tie strides proudly through the parted crowd carrying a gleaming silver medical case, adjusting his glasses and raising a shining syringe with a smug boastful grin",
-      "prompt": "Medium tracking shot across the chandelier-lit Su family hall, 32-year-old arrogant East Asian male doctor Zhao Mingcheng with slicked-back black hair, gold-rimmed spectacles, and crisp white medical coat over a navy suit and red tie strides proudly through the parted crowd carrying a gleaming silver medical case, adjusting his glasses and raising a shining syringe with a smug boastful grin",
+      "title": "Shot 05 · Dr. Marcus Thorne Boasts One Shot Will Cure Him",
+      "scene_zh": "Arrogant cardiologist Dr. Marcus Thorne parts the crowd carrying a silver medical case and holds up a gleaming syringe.",
+      "visual_prompt": "Medium tracking shot across the chandelier-lit Sterling Estate ballroom, 32-year-old arrogant Caucasian male cardiologist Dr. Marcus Thorne with slicked-back light-brown hair, gold-rimmed spectacles, and crisp white medical coat over a navy suit and red tie strides proudly through the parted Western crowd carrying a gleaming silver medical case, adjusting his glasses and raising a shining syringe with a smug boastful grin",
+      "visual_prompt_en": "Medium tracking shot across the chandelier-lit Sterling Estate ballroom, 32-year-old arrogant Caucasian male cardiologist Dr. Marcus Thorne with slicked-back light-brown hair, gold-rimmed spectacles, and crisp white medical coat over a navy suit and red tie strides proudly through the parted Western crowd carrying a gleaming silver medical case, adjusting his glasses and raising a shining syringe with a smug boastful grin",
+      "prompt": "Medium tracking shot across the chandelier-lit Sterling Estate ballroom, 32-year-old arrogant Caucasian male cardiologist Dr. Marcus Thorne with slicked-back light-brown hair, gold-rimmed spectacles, and crisp white medical coat over a navy suit and red tie strides proudly through the parted Western crowd carrying a gleaming silver medical case, adjusting his glasses and raising a shining syringe with a smug boastful grin",
       "characters": [
         "zhaomingcheng",
         "wangmeifeng",
@@ -448,11 +448,11 @@
       "id": "seg_06",
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
-      "title": "林轩沉声警告“这一针下去必死”遭斥",
-      "scene_zh": "林轩迈步上前扣住赵明诚手腕，沉声警告老爷子寒毒攻心这一针必死，却遭王美凤指鼻暴怒痛斥。",
-      "visual_prompt": "沙发旁紧张双人中景，灰粗布衣林轩眼神锐利骤步上前稳稳扣住白大褂赵明诚举针的手腕，紫旗袍王美凤在一旁气急败坏指着林轩鼻子破口大骂，赵明诚冷笑嗤之以鼻。",
-      "visual_prompt_en": "Tense dramatic medium two-shot beside the sofa in the Su family marble hall, 26-year-old East Asian Lin Xuan in faded ash-grey linen steps forward with piercing solemn eyes and firmly grips white-coated doctor Zhao Mingcheng's raised syringe wrist to stop him, while purple-qipao Wang Meifeng furiously points at Lin Xuan's face shouting in outrage as Zhao Mingcheng smirks disdainfully",
-      "prompt": "Tense dramatic medium two-shot beside the sofa in the Su family marble hall, 26-year-old East Asian Lin Xuan in faded ash-grey linen steps forward with piercing solemn eyes and firmly grips white-coated doctor Zhao Mingcheng's raised syringe wrist to stop him, while purple-qipao Wang Meifeng furiously points at Lin Xuan's face shouting in outrage as Zhao Mingcheng smirks disdainfully",
+      "title": "Shot 06 · Lucas Warns That Injection Will Kill Him",
+      "scene_zh": "Lucas steps forward and grips Dr. Thorne's wrist warning the shot is fatal, while Lady Victoria screams at him in outrage.",
+      "visual_prompt": "Tense dramatic medium two-shot beside the sofa in the Sterling Estate marble ballroom, 26-year-old Caucasian Lucas Vance in a faded ash-grey linen shirt steps forward with piercing solemn blue eyes and firmly grips white-coated Dr. Marcus Thorne's raised syringe wrist to stop him, while purple-gowned Lady Victoria furiously points at Lucas's face shouting in outrage as Dr. Thorne smirks disdainfully",
+      "visual_prompt_en": "Tense dramatic medium two-shot beside the sofa in the Sterling Estate marble ballroom, 26-year-old Caucasian Lucas Vance in a faded ash-grey linen shirt steps forward with piercing solemn blue eyes and firmly grips white-coated Dr. Marcus Thorne's raised syringe wrist to stop him, while purple-gowned Lady Victoria furiously points at Lucas's face shouting in outrage as Dr. Thorne smirks disdainfully",
+      "prompt": "Tense dramatic medium two-shot beside the sofa in the Sterling Estate marble ballroom, 26-year-old Caucasian Lucas Vance in a faded ash-grey linen shirt steps forward with piercing solemn blue eyes and firmly grips white-coated Dr. Marcus Thorne's raised syringe wrist to stop him, while purple-gowned Lady Victoria furiously points at Lucas's face shouting in outrage as Dr. Thorne smirks disdainfully",
       "characters": [
         "linxuan",
         "zhaomingcheng",
@@ -468,11 +468,11 @@
       "id": "seg_07",
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
-      "title": "西医施针老爷子诡异假醒",
-      "scene_zh": "赵明诚一把甩开林轩将针剂推入老爷子手臂，片刻后苏老爷子诡异地猛然睁大双眼喘息坐起。",
-      "visual_prompt": "沙发旁近中景，白大褂赵明诚甩开林轩将亮银针剂推进暗红唐装苏老爷子手臂，片刻后银发苍白的老爷子诡异地猛然睁大双眼急促喘息坐起，吊灯光影紧绷。",
-      "visual_prompt_en": "Dramatic close-medium shot beside the marble hall sofa, arrogant white-coated East Asian doctor Zhao Mingcheng shoves Lin Xuan aside and injects the gleaming syringe into burgundy-Tang-suit patriarch Su Zhennan's arm, moments later the pale silver-haired elder's eyes snap open unnaturally wide as he gasps sharply and lurches upright under tense golden chandelier lighting",
-      "prompt": "Dramatic close-medium shot beside the marble hall sofa, arrogant white-coated East Asian doctor Zhao Mingcheng shoves Lin Xuan aside and injects the gleaming syringe into burgundy-Tang-suit patriarch Su Zhennan's arm, moments later the pale silver-haired elder's eyes snap open unnaturally wide as he gasps sharply and lurches upright under tense golden chandelier lighting",
+      "title": "Shot 07 · False Awakening After the Injection",
+      "scene_zh": "Dr. Thorne shoves Lucas aside and injects Lord Arthur; moments later the elder's eyes snap wide open in a false revival.",
+      "visual_prompt": "Dramatic close-medium shot beside the marble ballroom sofa, arrogant white-coated Caucasian doctor Dr. Marcus Thorne shoves Lucas Vance aside and injects the gleaming syringe into burgundy-jacketed patriarch Lord Arthur Sterling's arm, moments later the pale silver-haired elder's eyes snap open unnaturally wide as he gasps sharply and lurches upright under tense golden chandelier lighting",
+      "visual_prompt_en": "Dramatic close-medium shot beside the marble ballroom sofa, arrogant white-coated Caucasian doctor Dr. Marcus Thorne shoves Lucas Vance aside and injects the gleaming syringe into burgundy-jacketed patriarch Lord Arthur Sterling's arm, moments later the pale silver-haired elder's eyes snap open unnaturally wide as he gasps sharply and lurches upright under tense golden chandelier lighting",
+      "prompt": "Dramatic close-medium shot beside the marble ballroom sofa, arrogant white-coated Caucasian doctor Dr. Marcus Thorne shoves Lucas Vance aside and injects the gleaming syringe into burgundy-jacketed patriarch Lord Arthur Sterling's arm, moments later the pale silver-haired elder's eyes snap open unnaturally wide as he gasps sharply and lurches upright under tense golden chandelier lighting",
       "characters": [
         "zhaomingcheng",
         "suzhennan"
@@ -487,11 +487,11 @@
       "id": "seg_08",
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
-      "title": "众人大喜群嘲林轩危言耸听",
-      "scene_zh": "苏家众人见老爷子苏醒顿时拍手大喜，齐声讥讽林轩乡巴佬危言耸听，林轩却负手淡立丝毫不慌。",
-      "visual_prompt": "苏家大厅全景群像，豪门亲眷宾客纷纷鼓掌大喜并指着林轩肆意嘲笑，紫旗袍王美凤与白大褂赵明诚得意洋洋，穿灰粗布衣的林轩负手淡立原地神色冷峻毫不动摇。",
-      "visual_prompt_en": "Wide reaction shot across the grand Su family marble banquet hall, wealthy East Asian relatives burst into relieved applause and mocking laughter pointing scornfully at Lin Xuan, purple-qipao Wang Meifeng beams proudly beside smug white-coated doctor Zhao Mingcheng, while ash-grey linen-clad Lin Xuan stands utterly composed with hands behind his back",
-      "prompt": "Wide reaction shot across the grand Su family marble banquet hall, wealthy East Asian relatives burst into relieved applause and mocking laughter pointing scornfully at Lin Xuan, purple-qipao Wang Meifeng beams proudly beside smug white-coated doctor Zhao Mingcheng, while ash-grey linen-clad Lin Xuan stands utterly composed with hands behind his back",
+      "title": "Shot 08 · The Crowd Mocks Lucas as a Fraud",
+      "scene_zh": "Relieved guests applaud Dr. Thorne and laugh scornfully at Lucas, who stands completely unmoved.",
+      "visual_prompt": "Wide reaction shot across the grand Sterling Estate European marble ballroom, wealthy Western relatives in tuxedos and evening gowns burst into relieved applause and mocking laughter pointing scornfully at Lucas Vance, purple-gowned Lady Victoria beams proudly beside smug white-coated Dr. Marcus Thorne, while ash-grey linen-clad Lucas Vance stands utterly composed with hands behind his back",
+      "visual_prompt_en": "Wide reaction shot across the grand Sterling Estate European marble ballroom, wealthy Western relatives in tuxedos and evening gowns burst into relieved applause and mocking laughter pointing scornfully at Lucas Vance, purple-gowned Lady Victoria beams proudly beside smug white-coated Dr. Marcus Thorne, while ash-grey linen-clad Lucas Vance stands utterly composed with hands behind his back",
+      "prompt": "Wide reaction shot across the grand Sterling Estate European marble ballroom, wealthy Western relatives in tuxedos and evening gowns burst into relieved applause and mocking laughter pointing scornfully at Lucas Vance, purple-gowned Lady Victoria beams proudly beside smug white-coated Dr. Marcus Thorne, while ash-grey linen-clad Lucas Vance stands utterly composed with hands behind his back",
       "characters": [
         "crowd",
         "zhaomingcheng",
@@ -508,11 +508,11 @@
       "id": "seg_09",
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
-      "title": "林轩耸肩比划倒数 3、2、1",
-      "scene_zh": "暖金吊灯光晕下镜头推近林轩，他淡然耸肩，抬起右手在众人嘲笑声中一根根屈指冷冷倒数：三、二、一。",
-      "visual_prompt": "暖金明暗轮廓光下镜头缓慢推近灰粗布衣林轩近中景，他轻描淡写耸肩，眼神带着冷冽戏谑，缓缓抬起右手从容一根根屈指倒数三、二、一。",
-      "visual_prompt_en": "Intense cinematic slow push-in close-medium shot of 26-year-old East Asian Lin Xuan in a faded ash-grey linen tunic under dramatic chiaroscuro chandelier rim lighting, calmly shrugging his shoulders with cold amusement, raising his right hand and deliberately folding three fingers down one by one in an ominous unhurried countdown",
-      "prompt": "Intense cinematic slow push-in close-medium shot of 26-year-old East Asian Lin Xuan in a faded ash-grey linen tunic under dramatic chiaroscuro chandelier rim lighting, calmly shrugging his shoulders with cold amusement, raising his right hand and deliberately folding three fingers down one by one in an ominous unhurried countdown",
+      "title": "Shot 09 · Lucas Shrugs and Counts Down 3, 2, 1",
+      "scene_zh": "Under dramatic rim lighting, Lucas shrugs calmly, lifts his right hand, and folds down three fingers: three, two, one.",
+      "visual_prompt": "Intense cinematic slow push-in close-medium shot of 26-year-old Caucasian Lucas Vance in a faded ash-grey linen shirt under dramatic chiaroscuro chandelier rim lighting, calmly shrugging his shoulders with cold amusement, raising his right hand and deliberately folding three fingers down one by one in an ominous unhurried countdown",
+      "visual_prompt_en": "Intense cinematic slow push-in close-medium shot of 26-year-old Caucasian Lucas Vance in a faded ash-grey linen shirt under dramatic chiaroscuro chandelier rim lighting, calmly shrugging his shoulders with cold amusement, raising his right hand and deliberately folding three fingers down one by one in an ominous unhurried countdown",
+      "prompt": "Intense cinematic slow push-in close-medium shot of 26-year-old Caucasian Lucas Vance in a faded ash-grey linen shirt under dramatic chiaroscuro chandelier rim lighting, calmly shrugging his shoulders with cold amusement, raising his right hand and deliberately folding three fingers down one by one in an ominous unhurried countdown",
       "characters": [
         "linxuan"
       ],
@@ -526,11 +526,11 @@
       "id": "seg_10",
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
-      "title": "老爷子猛然吐黑血昏死西医吓瘫",
-      "scene_zh": "“一”字刚落，苏老爷子剧烈抽搐喷出一口黑血彻底昏死，赵明诚针管脱手吓得连滚带爬瘫倒在地。",
-      "visual_prompt": "大厅剧变混乱中景，暗红唐装银发苏老爷子剧烈抽搐猛喷一口黑血倒地昏死，白大褂赵明诚针管脱手魂飞魄散连滚带爬瘫倒在大理石地上，白裙苏清雪哭喊扑跪抢救。",
-      "visual_prompt_en": "High-drama chaotic medium shot inside the Su family marble hall, silver-haired patriarch Su Zhennan in his dark burgundy Tang suit violently convulses, spits dark black blood onto the polished marble floor and collapses unconscious, arrogant white-coated doctor Zhao Mingcheng drops his silver syringe and scrambles backward onto the floor trembling in sheer panic while white-dressed Su Qingxue cries out desperately",
-      "prompt": "High-drama chaotic medium shot inside the Su family marble hall, silver-haired patriarch Su Zhennan in his dark burgundy Tang suit violently convulses, spits dark black blood onto the polished marble floor and collapses unconscious, arrogant white-coated doctor Zhao Mingcheng drops his silver syringe and scrambles backward onto the floor trembling in sheer panic while white-dressed Su Qingxue cries out desperately",
+      "title": "Shot 10 · Lord Arthur Coughs Black Blood — Dr. Thorne Panics",
+      "scene_zh": "On 'one', Lord Arthur convulses and coughs up dark blood, collapsing unconscious as Dr. Thorne drops his syringe in terror.",
+      "visual_prompt": "High-drama chaotic medium shot inside the Sterling Estate marble ballroom, silver-haired Caucasian patriarch Lord Arthur Sterling in his dark burgundy velvet dinner jacket violently convulses, spits dark blood onto the polished marble floor and collapses unconscious, arrogant white-coated Dr. Marcus Thorne drops his silver syringe and scrambles backward onto the floor trembling in sheer panic while white-dressed Claire Sterling cries out desperately",
+      "visual_prompt_en": "High-drama chaotic medium shot inside the Sterling Estate marble ballroom, silver-haired Caucasian patriarch Lord Arthur Sterling in his dark burgundy velvet dinner jacket violently convulses, spits dark blood onto the polished marble floor and collapses unconscious, arrogant white-coated Dr. Marcus Thorne drops his silver syringe and scrambles backward onto the floor trembling in sheer panic while white-dressed Claire Sterling cries out desperately",
+      "prompt": "High-drama chaotic medium shot inside the Sterling Estate marble ballroom, silver-haired Caucasian patriarch Lord Arthur Sterling in his dark burgundy velvet dinner jacket violently convulses, spits dark blood onto the polished marble floor and collapses unconscious, arrogant white-coated Dr. Marcus Thorne drops his silver syringe and scrambles backward onto the floor trembling in sheer panic while white-dressed Claire Sterling cries out desperately",
       "characters": [
         "suzhennan",
         "zhaomingcheng",
@@ -546,11 +546,11 @@
       "id": "seg_11",
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
-      "title": "女主与众人跪地哭求林轩救命",
-      "scene_zh": "白裙苏清雪梨花带雨直直跪在林轩面前哀求，惊慌失措的苏家众人纷纷跪地磕头求林神医救命。",
-      "visual_prompt": "低机位仰拍情绪大片感，纯白真丝裙苏清雪泪眼婆娑双膝跪在灰粗布衣林轩身前哭求，身后惊慌失措的苏家亲眷宾客齐刷刷跪倒一片叩首哀求，林轩垂眸冷峻俯视。",
-      "visual_prompt_en": "Emotional low-angle dramatic shot inside the grand Su family marble hall, 24-year-old graceful East Asian Su Qingxue in her pure-white silk midi dress drops onto both knees directly before ash-grey linen-clad Lin Xuan with glistening tears streaming down her cheeks, panicked Su family relatives kneel behind her pleading desperately while Lin Xuan gazes down with calm authority",
-      "prompt": "Emotional low-angle dramatic shot inside the grand Su family marble hall, 24-year-old graceful East Asian Su Qingxue in her pure-white silk midi dress drops onto both knees directly before ash-grey linen-clad Lin Xuan with glistening tears streaming down her cheeks, panicked Su family relatives kneel behind her pleading desperately while Lin Xuan gazes down with calm authority",
+      "title": "Shot 11 · Claire & the Family Kneel Begging Lucas to Save Him",
+      "scene_zh": "Tearful Claire drops onto both knees before Lucas pleading for help as panicked estate guests kneel behind her.",
+      "visual_prompt": "Emotional low-angle dramatic shot inside the grand Sterling Estate marble ballroom, 24-year-old graceful Caucasian Claire Sterling in her pure-white silk midi dress drops onto both knees directly before ash-grey linen-clad Lucas Vance with glistening tears streaming down her cheeks, panicked Western aristocratic relatives kneel behind her pleading desperately while Lucas Vance gazes down with calm authority",
+      "visual_prompt_en": "Emotional low-angle dramatic shot inside the grand Sterling Estate marble ballroom, 24-year-old graceful Caucasian Claire Sterling in her pure-white silk midi dress drops onto both knees directly before ash-grey linen-clad Lucas Vance with glistening tears streaming down her cheeks, panicked Western aristocratic relatives kneel behind her pleading desperately while Lucas Vance gazes down with calm authority",
+      "prompt": "Emotional low-angle dramatic shot inside the grand Sterling Estate marble ballroom, 24-year-old graceful Caucasian Claire Sterling in her pure-white silk midi dress drops onto both knees directly before ash-grey linen-clad Lucas Vance with glistening tears streaming down her cheeks, panicked Western aristocratic relatives kneel behind her pleading desperately while Lucas Vance gazes down with calm authority",
       "characters": [
         "suqingxue",
         "crowd",
@@ -566,11 +566,11 @@
       "id": "seg_12",
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
-      "title": "林轩神色凛然施展太乙九针救活爷爷",
-      "scene_zh": "林轩目光骤冷神色凛然，摊开布囊指尖连弹，九道金针化作流光精准落入老爷子胸穴，淡金真气涌动救活爷爷。",
-      "visual_prompt": "英雄感近中景，灰粗布衣林轩神色凛然摊开布囊，指尖疾弹九枚耀眼金针精准刺入暗红唐装苏老爷子胸前穴位，淡金色微光流转，银发苏老爷子脸色迅速转红润恢复平稳呼吸苏醒。",
-      "visual_prompt_en": "Heroic intense close-medium shot inside the Su family hall, ash-grey linen-clad East Asian Lin Xuan's expression turns razor-sharp and focused as he unrolls a weathered cloth needle pouch and swiftly flicks nine gleaming golden acupuncture needles with surgical precision into dark-burgundy Tang-suit patriarch Su Zhennan's chest meridians, subtle warm golden qi shimmer radiating as Su Zhennan regains healthy rosy complexion and breathes steadily awake",
-      "prompt": "Heroic intense close-medium shot inside the Su family hall, ash-grey linen-clad East Asian Lin Xuan's expression turns razor-sharp and focused as he unrolls a weathered cloth needle pouch and swiftly flicks nine gleaming golden acupuncture needles with surgical precision into dark-burgundy Tang-suit patriarch Su Zhennan's chest meridians, subtle warm golden qi shimmer radiating as Su Zhennan regains healthy rosy complexion and breathes steadily awake",
+      "title": "Shot 12 · Lucas Performs the Nine Golden Needles Revival",
+      "scene_zh": "With solemn focus, Lucas unrolls his pouch and places nine gleaming golden needles, restoring Lord Arthur's breath and color.",
+      "visual_prompt": "Heroic intense close-medium shot inside the Sterling Estate ballroom, ash-grey linen-clad Caucasian Lucas Vance's expression turns razor-sharp and focused as he unrolls a weathered leather needle pouch and swiftly places nine gleaming golden acupuncture needles with surgical precision onto dark-burgundy velvet-jacketed patriarch Lord Arthur Sterling's chest, subtle warm golden light shimmering as Lord Arthur regains healthy rosy complexion and breathes steadily awake",
+      "visual_prompt_en": "Heroic intense close-medium shot inside the Sterling Estate ballroom, ash-grey linen-clad Caucasian Lucas Vance's expression turns razor-sharp and focused as he unrolls a weathered leather needle pouch and swiftly places nine gleaming golden acupuncture needles with surgical precision onto dark-burgundy velvet-jacketed patriarch Lord Arthur Sterling's chest, subtle warm golden light shimmering as Lord Arthur regains healthy rosy complexion and breathes steadily awake",
+      "prompt": "Heroic intense close-medium shot inside the Sterling Estate ballroom, ash-grey linen-clad Caucasian Lucas Vance's expression turns razor-sharp and focused as he unrolls a weathered leather needle pouch and swiftly places nine gleaming golden acupuncture needles with surgical precision onto dark-burgundy velvet-jacketed patriarch Lord Arthur Sterling's chest, subtle warm golden light shimmering as Lord Arthur regains healthy rosy complexion and breathes steadily awake",
       "characters": [
         "linxuan",
         "suzhennan"
@@ -585,11 +585,11 @@
       "id": "seg_13",
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
-      "title": "丈母娘翻脸砸五百万支票让林轩滚",
-      "scene_zh": "见老爷子转危为安，王美凤立马过河拆桥翻脸，挥笔签下五百万支票狠狠砸在林轩胸口逼他退婚滚蛋。",
-      "visual_prompt": "苏家大厅锐利中景，紫旗袍翡翠项链的王美凤见老爷子脱险立刻翻脸傲慢，撕下一张五百万银行支票狠狠拍砸在灰粗布衣林轩胸口，满脸轻蔑挥手赶人。",
-      "visual_prompt_en": "Sharp dramatic medium shot in the opulent Su family marble hall, 50-year-old purple-qipao East Asian matron Wang Meifeng with emerald jade necklace instantly turns ungrateful and haughty again, rips a five-million-yuan bank cheque and aggressively slaps and flings it against ash-grey linen-clad Lin Xuan's chest with a sneering dismissive glare",
-      "prompt": "Sharp dramatic medium shot in the opulent Su family marble hall, 50-year-old purple-qipao East Asian matron Wang Meifeng with emerald jade necklace instantly turns ungrateful and haughty again, rips a five-million-yuan bank cheque and aggressively slaps and flings it against ash-grey linen-clad Lin Xuan's chest with a sneering dismissive glare",
+      "title": "Shot 13 · Lady Victoria Slaps a Five-Million Check on Lucas",
+      "scene_zh": "Seeing Lord Arthur safe, Lady Victoria turns ungrateful again, flinging a five-million-dollar check at Lucas's chest to drive him out.",
+      "visual_prompt": "Sharp dramatic medium shot in the opulent Sterling Estate marble ballroom, 50-year-old purple-gowned Caucasian matriarch Lady Victoria Sterling with emerald necklace instantly turns ungrateful and haughty again, rips a five-million-dollar bank check and aggressively slaps and flings it against ash-grey linen-clad Lucas Vance's chest with a sneering dismissive glare",
+      "visual_prompt_en": "Sharp dramatic medium shot in the opulent Sterling Estate marble ballroom, 50-year-old purple-gowned Caucasian matriarch Lady Victoria Sterling with emerald necklace instantly turns ungrateful and haughty again, rips a five-million-dollar bank check and aggressively slaps and flings it against ash-grey linen-clad Lucas Vance's chest with a sneering dismissive glare",
+      "prompt": "Sharp dramatic medium shot in the opulent Sterling Estate marble ballroom, 50-year-old purple-gowned Caucasian matriarch Lady Victoria Sterling with emerald necklace instantly turns ungrateful and haughty again, rips a five-million-dollar bank check and aggressively slaps and flings it against ash-grey linen-clad Lucas Vance's chest with a sneering dismissive glare",
       "characters": [
         "wangmeifeng",
         "linxuan"
@@ -604,11 +604,11 @@
       "id": "seg_14",
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
-      "title": "红礼服女神燕倾城破门一脚踹飞丈母娘",
-      "scene_zh": "雕花红木大门轰然炸开！逆光金辉中，一袭绯红高定长礼服的冷艳御姐燕倾城踏浪冲入，高跟凌空一脚将王美凤踹飞数米。",
-      "visual_prompt": "爆发力动作大片镜头，苏家雕花红木双开门轰然撞开，金色逆光中大波浪红唇穿绯红高定曳地礼服的冷艳御姐燕倾城疾步冲入，干脆利落一记高跟飞踢将紫旗袍王美凤踹飞滑倒在大理石地上。",
-      "visual_prompt_en": "Explosive cinematic action entrance inside the Su family marble hall, massive carved mahogany double doors blast wide open backlit by golden beams, commanding 27-year-old East Asian heiress Yan Qingcheng with sculpted dark waves and dramatic floor-length haute-couture crimson evening gown storms in and delivers a ferocious high-heel flying kick sending purple-qipao Wang Meifeng sprawling across the polished marble floor",
-      "prompt": "Explosive cinematic action entrance inside the Su family marble hall, massive carved mahogany double doors blast wide open backlit by golden beams, commanding 27-year-old East Asian heiress Yan Qingcheng with sculpted dark waves and dramatic floor-length haute-couture crimson evening gown storms in and delivers a ferocious high-heel flying kick sending purple-qipao Wang Meifeng sprawling across the polished marble floor",
+      "title": "Shot 14 · Crimson-Gowned Scarlett Storms In & Kicks Lady Victoria Aside",
+      "scene_zh": "The massive double doors blast open as Scarlett Beaumont in a flowing crimson evening gown storms in and kicks Lady Victoria sprawling across the marble.",
+      "visual_prompt": "Explosive cinematic action entrance inside the Sterling Estate marble ballroom, massive carved mahogany double doors blast wide open backlit by golden beams, commanding 27-year-old Caucasian heiress Scarlett Beaumont with sculpted dark auburn waves and dramatic floor-length haute-couture crimson satin evening gown storms in and delivers a ferocious high-heel flying kick sending purple-gowned Lady Victoria sprawling across the polished marble floor",
+      "visual_prompt_en": "Explosive cinematic action entrance inside the Sterling Estate marble ballroom, massive carved mahogany double doors blast wide open backlit by golden beams, commanding 27-year-old Caucasian heiress Scarlett Beaumont with sculpted dark auburn waves and dramatic floor-length haute-couture crimson satin evening gown storms in and delivers a ferocious high-heel flying kick sending purple-gowned Lady Victoria sprawling across the polished marble floor",
+      "prompt": "Explosive cinematic action entrance inside the Sterling Estate marble ballroom, massive carved mahogany double doors blast wide open backlit by golden beams, commanding 27-year-old Caucasian heiress Scarlett Beaumont with sculpted dark auburn waves and dramatic floor-length haute-couture crimson satin evening gown storms in and delivers a ferocious high-heel flying kick sending purple-gowned Lady Victoria sprawling across the polished marble floor",
       "characters": [
         "yanqingcheng",
         "wangmeifeng"
@@ -623,11 +623,11 @@
       "id": "seg_15",
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
-      "title": "八名黑西装护卫半跪齐开钛合金保险箱",
-      "scene_zh": "八名黑西装墨镜护卫列阵疾步入厅，整齐划一单膝跪地，“咔哒”齐开八只钛合金保险箱——成捆现钞、金条、千年血参闪耀全场！",
-      "visual_prompt": "大厅中轴对称宏大广角，八名身着挺括黑西装戴墨镜的东亚精锐护卫列队疾步入场，整齐单膝跪地齐开八只拉丝钛合金密码箱，成捆现金、耀眼金条与黑丝绒盒中千年赤红血参璀璨夺目。",
-      "visual_prompt_en": "Grand symmetrical wide shot down the marble aisle of the Su family banquet hall, eight disciplined muscular East Asian bodyguards in tailored black suits and dark sunglasses march in crisp formation, drop onto one knee in unison, and snap open eight gleaming brushed-titanium briefcases overflowing with crisp bundles of cash, glowing gold bullion bars, and an ancient crimson blood-ginseng root nestled in black velvet",
-      "prompt": "Grand symmetrical wide shot down the marble aisle of the Su family banquet hall, eight disciplined muscular East Asian bodyguards in tailored black suits and dark sunglasses march in crisp formation, drop onto one knee in unison, and snap open eight gleaming brushed-titanium briefcases overflowing with crisp bundles of cash, glowing gold bullion bars, and an ancient crimson blood-ginseng root nestled in black velvet",
+      "title": "Shot 15 · Eight Black-Suited Guards Kneel & Snap Open Titanium Cases",
+      "scene_zh": "Eight Western bodyguards march in formation, drop to one knee, and snap open eight titanium briefcases brimming with cash, gold bullion, and royal ginseng.",
+      "visual_prompt": "Grand symmetrical wide shot down the marble aisle of the Sterling Estate ballroom, eight disciplined muscular Western bodyguards in tailored black suits and dark sunglasses march in crisp formation, drop onto one knee in unison, and snap open eight gleaming brushed-titanium briefcases overflowing with crisp bundles of cash, glowing gold bullion bars, and an ancient crimson royal ginseng root nestled in black velvet",
+      "visual_prompt_en": "Grand symmetrical wide shot down the marble aisle of the Sterling Estate ballroom, eight disciplined muscular Western bodyguards in tailored black suits and dark sunglasses march in crisp formation, drop onto one knee in unison, and snap open eight gleaming brushed-titanium briefcases overflowing with crisp bundles of cash, glowing gold bullion bars, and an ancient crimson royal ginseng root nestled in black velvet",
+      "prompt": "Grand symmetrical wide shot down the marble aisle of the Sterling Estate ballroom, eight disciplined muscular Western bodyguards in tailored black suits and dark sunglasses march in crisp formation, drop onto one knee in unison, and snap open eight gleaming brushed-titanium briefcases overflowing with crisp bundles of cash, glowing gold bullion bars, and an ancient crimson royal ginseng root nestled in black velvet",
       "characters": [
         "crowd",
         "wangmeifeng"
@@ -642,11 +642,11 @@
       "id": "seg_16",
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
-      "title": "燕倾城面向林轩双膝跪地高呼“江城燕家恭请龙王！”",
-      "scene_zh": "绯红礼服御姐燕倾城目不斜视越过呆滞的苏家众人，提裙面向粗布衣林轩双膝跪地，率八大护卫高呼：“江城燕家恭请龙王！”",
-      "visual_prompt": "暖金吊灯光柱下史诗中广角，绯红曳地礼服御姐燕倾城目不斜视越过目瞪口呆的苏家众人，在灰粗布衣林轩面前优雅庄重双膝跪地俯首致敬，身后八名黑西装护卫齐齐低头行大礼。",
-      "visual_prompt_en": "Majestic cinematic medium-wide shot bathed in warm golden chandelier beams inside the Su family hall, 27-year-old East Asian heiress Yan Qingcheng in her flowing floor-length crimson satin evening gown sweeps past the stunned Su family and drops gracefully onto both knees directly before ash-grey linen-clad Lin Xuan with head bowed in utmost reverence, eight black-suited bodyguards bowing in unison behind her",
-      "prompt": "Majestic cinematic medium-wide shot bathed in warm golden chandelier beams inside the Su family hall, 27-year-old East Asian heiress Yan Qingcheng in her flowing floor-length crimson satin evening gown sweeps past the stunned Su family and drops gracefully onto both knees directly before ash-grey linen-clad Lin Xuan with head bowed in utmost reverence, eight black-suited bodyguards bowing in unison behind her",
+      "title": "Shot 16 · Scarlett Kneels: 'House Beaumont Welcomes the Dragon Sovereign!'",
+      "scene_zh": "Scarlett Beaumont sweeps past the stunned Sterling family and drops onto both knees before Lucas in utmost reverence.",
+      "visual_prompt": "Majestic cinematic medium-wide shot bathed in warm golden chandelier beams inside the Sterling Estate ballroom, 27-year-old Caucasian heiress Scarlett Beaumont in her flowing floor-length crimson satin evening gown sweeps past the stunned Sterling family and drops gracefully onto both knees directly before ash-grey linen-clad Lucas Vance with head bowed in utmost reverence, eight Western black-suited bodyguards bowing in unison behind her",
+      "visual_prompt_en": "Majestic cinematic medium-wide shot bathed in warm golden chandelier beams inside the Sterling Estate ballroom, 27-year-old Caucasian heiress Scarlett Beaumont in her flowing floor-length crimson satin evening gown sweeps past the stunned Sterling family and drops gracefully onto both knees directly before ash-grey linen-clad Lucas Vance with head bowed in utmost reverence, eight Western black-suited bodyguards bowing in unison behind her",
+      "prompt": "Majestic cinematic medium-wide shot bathed in warm golden chandelier beams inside the Sterling Estate ballroom, 27-year-old Caucasian heiress Scarlett Beaumont in her flowing floor-length crimson satin evening gown sweeps past the stunned Sterling family and drops gracefully onto both knees directly before ash-grey linen-clad Lucas Vance with head bowed in utmost reverence, eight Western black-suited bodyguards bowing in unison behind her",
       "characters": [
         "yanqingcheng",
         "linxuan",
@@ -662,11 +662,11 @@
       "id": "seg_17",
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
-      "title": "全场震惊失声齐呼“龙王？！”",
-      "scene_zh": "镜头急摇扫过全场：王美凤瘫地失魂落魄，白裙苏清雪掩唇泪光震撼，苏老爷子霍然起身，全场宾客失声惊呼“龙王？！”",
-      "visual_prompt": "动态横摇全景扫过苏家大厅：紫旗袍王美凤瘫坐大理石地上面如土色，纯白裙苏清雪掩唇泪光闪烁满目震撼，痊愈红润的银发苏老爷子霍然起身肃然起敬，满厅豪门宾客呆若木鸡。",
-      "visual_prompt_en": "Dynamic sweeping reaction shot across the chandelier-lit Su family marble hall, purple-qipao Wang Meifeng sits stunned and pale on the floor in utter disbelief, white-dressed Su Qingxue covers her mouth with wide awestruck glistening eyes, revived rosy-faced silver-haired patriarch Su Zhennan rises upright in profound reverence, and all wealthy banquet guests stare breathless in shock",
-      "prompt": "Dynamic sweeping reaction shot across the chandelier-lit Su family marble hall, purple-qipao Wang Meifeng sits stunned and pale on the floor in utter disbelief, white-dressed Su Qingxue covers her mouth with wide awestruck glistening eyes, revived rosy-faced silver-haired patriarch Su Zhennan rises upright in profound reverence, and all wealthy banquet guests stare breathless in shock",
+      "title": "Shot 17 · The Entire Ballroom Gasps: 'The Dragon Sovereign?!'",
+      "scene_zh": "Lady Victoria sits pale and shaken on the floor, Claire covers her mouth in awe, and Lord Arthur rises in profound reverence.",
+      "visual_prompt": "Dynamic sweeping reaction shot across the chandelier-lit Sterling Estate marble ballroom, purple-gowned Caucasian matriarch Lady Victoria sits stunned and pale on the floor in utter disbelief, white-dressed Claire Sterling covers her mouth with wide awestruck glistening eyes, revived rosy-faced silver-haired patriarch Lord Arthur Sterling rises upright in profound reverence, and all wealthy Western gala guests stare breathless in shock",
+      "visual_prompt_en": "Dynamic sweeping reaction shot across the chandelier-lit Sterling Estate marble ballroom, purple-gowned Caucasian matriarch Lady Victoria sits stunned and pale on the floor in utter disbelief, white-dressed Claire Sterling covers her mouth with wide awestruck glistening eyes, revived rosy-faced silver-haired patriarch Lord Arthur Sterling rises upright in profound reverence, and all wealthy Western gala guests stare breathless in shock",
+      "prompt": "Dynamic sweeping reaction shot across the chandelier-lit Sterling Estate marble ballroom, purple-gowned Caucasian matriarch Lady Victoria sits stunned and pale on the floor in utter disbelief, white-dressed Claire Sterling covers her mouth with wide awestruck glistening eyes, revived rosy-faced silver-haired patriarch Lord Arthur Sterling rises upright in profound reverence, and all wealthy Western gala guests stare breathless in shock",
       "characters": [
         "crowd",
         "wangmeifeng",
@@ -683,11 +683,11 @@
       "id": "seg_18",
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
-      "title": "镜头特写林轩负手睥睨经典歪嘴一笑定格！",
-      "scene_zh": "金色轮廓光披肩，镜头缓推至粗布衣林轩特写——负手而立睥睨全场，嘴角缓缓勾起那抹封神级经典歪嘴龙王一笑，史诗定格！",
-      "visual_prompt": "史诗缓慢推近特写，金色轮廓光勾勒26岁东亚龙王林轩冷峻下颌，身着灰粗布衣负手傲立睥睨全场，背景虚化暖金光斑中绯红礼服燕倾城与护卫单膝跪伏，林轩嘴角缓缓上扬勾起封神级经典歪嘴龙王一笑。",
-      "visual_prompt_en": "Iconic epic slow push-in close-up of 26-year-old East Asian Dragon King Lin Xuan standing tall in his faded ash-grey linen tunic with hands clasped behind his back, dramatic golden halo rim light crowning his sharp jawline while crimson-gowned Yan Qingcheng and kneeling black-suited guards blur softly in warm golden bokeh behind him, the corner of Lin Xuan's mouth slowly curling upward into the legendary confident crooked Dragon King smirk, triumphant cinematic hold",
-      "prompt": "Iconic epic slow push-in close-up of 26-year-old East Asian Dragon King Lin Xuan standing tall in his faded ash-grey linen tunic with hands clasped behind his back, dramatic golden halo rim light crowning his sharp jawline while crimson-gowned Yan Qingcheng and kneeling black-suited guards blur softly in warm golden bokeh behind him, the corner of Lin Xuan's mouth slowly curling upward into the legendary confident crooked Dragon King smirk, triumphant cinematic hold",
+      "title": "Shot 18 · Iconic Crooked Dragon Sovereign Smirk",
+      "scene_zh": "Slow push-in close-up on Lucas Vance bathed in golden light as the corner of his mouth curls into the iconic crooked smirk.",
+      "visual_prompt": "Iconic epic slow push-in close-up of 26-year-old Caucasian Dragon Sovereign Lucas Vance standing tall in his faded ash-grey linen shirt with hands clasped behind his back, dramatic golden halo rim light crowning his sharp jawline and piercing steel-blue eyes while crimson-gowned Scarlett Beaumont and kneeling black-suited guards blur softly in warm golden bokeh behind him, the corner of Lucas's mouth slowly curling upward into the legendary confident crooked smirk, triumphant cinematic hold",
+      "visual_prompt_en": "Iconic epic slow push-in close-up of 26-year-old Caucasian Dragon Sovereign Lucas Vance standing tall in his faded ash-grey linen shirt with hands clasped behind his back, dramatic golden halo rim light crowning his sharp jawline and piercing steel-blue eyes while crimson-gowned Scarlett Beaumont and kneeling black-suited guards blur softly in warm golden bokeh behind him, the corner of Lucas's mouth slowly curling upward into the legendary confident crooked smirk, triumphant cinematic hold",
+      "prompt": "Iconic epic slow push-in close-up of 26-year-old Caucasian Dragon Sovereign Lucas Vance standing tall in his faded ash-grey linen shirt with hands clasped behind his back, dramatic golden halo rim light crowning his sharp jawline and piercing steel-blue eyes while crimson-gowned Scarlett Beaumont and kneeling black-suited guards blur softly in warm golden bokeh behind him, the corner of Lucas's mouth slowly curling upward into the legendary confident crooked smirk, triumphant cinematic hold",
       "characters": [
         "linxuan",
         "yanqingcheng"
@@ -708,7 +708,7 @@
       "emotion": "hearty",
       "temperature": 0.38,
       "seed": 2011,
-      "text": "三年之期已到！臭小子，拿着婚书滚下山去！"
+      "text": "Your three years are up! Take this betrothal scroll and get off my mountain, boy!"
     },
     {
       "id": "line_01_02",
@@ -719,7 +719,7 @@
       "emotion": "calm",
       "temperature": 0.32,
       "seed": 2012,
-      "text": "老头子，别忘了替我看好山门。"
+      "text": "Relax, old man. Just keep the sanctuary safe while I am gone."
     },
     {
       "id": "line_02_01",
@@ -730,7 +730,7 @@
       "emotion": "composed",
       "temperature": 0.32,
       "seed": 2021,
-      "text": "青云山林轩，奉师命持婚书前来拜会苏家。"
+      "text": "I am Lucas Vance. By my master's word, I am here to honor the Sterling betrothal."
     },
     {
       "id": "line_02_02",
@@ -741,7 +741,7 @@
       "emotion": "surprised",
       "temperature": 0.35,
       "seed": 2022,
-      "text": "你就是爷爷当年定下婚约的林轩？"
+      "text": "You are Lucas? The fiancé Grandfather chose for me years ago?"
     },
     {
       "id": "line_03_01",
@@ -752,7 +752,7 @@
       "emotion": "scornful",
       "temperature": 0.42,
       "seed": 2031,
-      "text": "哪来的乡巴佬！穿一身破粗布也敢攀附我苏家？"
+      "text": "Where did this ragged nobody crawl out from? Wearing cheap linen into House Sterling!"
     },
     {
       "id": "line_03_02",
@@ -763,7 +763,7 @@
       "emotion": "arrogant",
       "temperature": 0.42,
       "seed": 2032,
-      "text": "这破婚书撕了算了，赶紧给我滚出去！"
+      "text": "Your worthless scroll is trash. Get out of my estate right now!"
     },
     {
       "id": "line_04_01",
@@ -774,7 +774,7 @@
       "emotion": "pained",
       "temperature": 0.32,
       "seed": 2041,
-      "text": "呃，胸口好闷，喘不上气！"
+      "text": "Ugh! My chest... I cannot breathe!"
     },
     {
       "id": "line_04_02",
@@ -785,7 +785,7 @@
       "emotion": "panicked",
       "temperature": 0.35,
       "seed": 2042,
-      "text": "爷爷！您怎么了！快叫医生啊！"
+      "text": "Grandfather! What is happening?! Somebody call a doctor immediately!"
     },
     {
       "id": "line_05_01",
@@ -796,7 +796,7 @@
       "emotion": "smug",
       "temperature": 0.4,
       "seed": 2051,
-      "text": "都让开！我是哈佛海归心脏专家赵明诚！"
+      "text": "Step aside! I am Dr. Marcus Thorne, chief cardiologist from Harvard and Harley Street!"
     },
     {
       "id": "line_05_02",
@@ -807,7 +807,7 @@
       "emotion": "boastful",
       "temperature": 0.4,
       "seed": 2052,
-      "text": "放心，我这支进口特效针打下去，老爷子一针就好！"
+      "text": "Relax, one shot of my imported serum and Lord Arthur will be completely fine!"
     },
     {
       "id": "line_06_01",
@@ -818,7 +818,7 @@
       "emotion": "stern",
       "temperature": 0.32,
       "seed": 2061,
-      "text": "住手！老爷子是寒毒攻心，你这一针下去必死无疑！"
+      "text": "Stop! His heart is gripped by frost-shock. Inject that serum and he dies instantly!"
     },
     {
       "id": "line_06_02",
@@ -829,7 +829,7 @@
       "emotion": "furious",
       "temperature": 0.42,
       "seed": 2062,
-      "text": "闭上你的乌鸦嘴！你一个穷酸小子懂什么医术？"
+      "text": "Shut your filthy mouth! What does a penniless beggar know about medicine?"
     },
     {
       "id": "line_07_01",
@@ -840,7 +840,7 @@
       "emotion": "triumphant",
       "temperature": 0.4,
       "seed": 2071,
-      "text": "看好吧，什么叫现代医学奇迹！"
+      "text": "Watch closely and witness a miracle of modern medicine!"
     },
     {
       "id": "line_07_02",
@@ -851,7 +851,7 @@
       "emotion": "dazed",
       "temperature": 0.32,
       "seed": 2072,
-      "text": "呼，我竟然醒过来了？"
+      "text": "Ah... I am awake?"
     },
     {
       "id": "line_08_01",
@@ -862,7 +862,7 @@
       "emotion": "mocking",
       "temperature": 0.36,
       "seed": 2081,
-      "text": "哈哈！老爷子醒了！赵神医果然名不虚传！"
+      "text": "Bravo! Lord Arthur is awake! Dr. Thorne truly is a genius!"
     },
     {
       "id": "line_08_02",
@@ -873,7 +873,7 @@
       "emotion": "condescending",
       "temperature": 0.4,
       "seed": 2082,
-      "text": "听见没？乡巴佬，还敢在这儿危言耸听？"
+      "text": "Hear that, bumpkin? Still dare to spread your ridiculous doom warnings?"
     },
     {
       "id": "line_09_01",
@@ -884,7 +884,7 @@
       "emotion": "cold_amused",
       "temperature": 0.32,
       "seed": 2091,
-      "text": "那是回光返照。不信？我帮你们倒数。"
+      "text": "That is only his final surge. Don't believe me? Let me count it down for you."
     },
     {
       "id": "line_09_02",
@@ -895,7 +895,7 @@
       "emotion": "ominous",
       "temperature": 0.32,
       "seed": 2092,
-      "text": "三、二、一。"
+      "text": "Three. Two. One."
     },
     {
       "id": "line_10_01",
@@ -906,7 +906,7 @@
       "emotion": "agony",
       "temperature": 0.32,
       "seed": 2101,
-      "text": "噗！不好，心脉剧痛！"
+      "text": "Gah! My heart—it is tearing apart!"
     },
     {
       "id": "line_10_02",
@@ -917,7 +917,7 @@
       "emotion": "terrified",
       "temperature": 0.4,
       "seed": 2102,
-      "text": "不可能！这怎么可能！我治不了！"
+      "text": "Impossible! How could this happen?! I cannot save him!"
     },
     {
       "id": "line_10_03",
@@ -928,7 +928,7 @@
       "emotion": "desperate",
       "temperature": 0.35,
       "seed": 2103,
-      "text": "爷爷没呼吸了！求求谁来救救爷爷！"
+      "text": "Grandfather stopped breathing! Please, someone save him!"
     },
     {
       "id": "line_11_01",
@@ -939,7 +939,7 @@
       "emotion": "pleading",
       "temperature": 0.35,
       "seed": 2111,
-      "text": "林轩！我求求你，刚才是我妈不对，快救救爷爷吧！"
+      "text": "Lucas! I am begging you—forgive my mother and please save my grandfather!"
     },
     {
       "id": "line_11_02",
@@ -950,7 +950,7 @@
       "emotion": "begging",
       "temperature": 0.36,
       "seed": 2112,
-      "text": "林神医！是我们有眼无珠，求您大人有大量出手相救！"
+      "text": "Master Lucas! We were blind fools—please have mercy and save Lord Arthur!"
     },
     {
       "id": "line_12_01",
@@ -961,7 +961,7 @@
       "emotion": "commanding",
       "temperature": 0.32,
       "seed": 2121,
-      "text": "看在清雪的面子上，太乙九针，起！"
+      "text": "For Claire's sake alone—Nine Golden Needles, rise!"
     },
     {
       "id": "line_12_02",
@@ -972,7 +972,7 @@
       "emotion": "relieved",
       "temperature": 0.32,
       "seed": 2122,
-      "text": "咳，好暖的真气！林小友，多谢救命之恩！"
+      "text": "Such warmth rushing back into my chest... Lucas, my boy, thank you for saving my life!"
     },
     {
       "id": "line_13_01",
@@ -983,7 +983,7 @@
       "emotion": "ungrateful",
       "temperature": 0.42,
       "seed": 2131,
-      "text": "行了，你这赤脚医生不过瞎猫碰上死耗子！"
+      "text": "Enough! You merely got lucky with cheap parlor tricks!"
     },
     {
       "id": "line_13_02",
@@ -994,7 +994,7 @@
       "emotion": "arrogant",
       "temperature": 0.42,
       "seed": 2132,
-      "text": "这五百万支票赏你了，拿了钱立马退婚给我滚！"
+      "text": "Take this five-million-dollar check, cancel the engagement, and get out of here!"
     },
     {
       "id": "line_14_01",
@@ -1005,7 +1005,7 @@
       "emotion": "furious_commanding",
       "temperature": 0.33,
       "seed": 2141,
-      "text": "放肆！谁给你的狗胆，敢用五百万羞辱他？！"
+      "text": "How dare you! Who gave you the nerve to insult him with a measly five million?!"
     },
     {
       "id": "line_14_02",
@@ -1016,7 +1016,7 @@
       "emotion": "screaming",
       "temperature": 0.42,
       "seed": 2142,
-      "text": "哎哟！你敢打我？你知道我苏家是谁吗！"
+      "text": "Ouch! You dared to kick me?! Do you have any idea who House Sterling is?!"
     },
     {
       "id": "line_15_01",
@@ -1027,7 +1027,7 @@
       "emotion": "disciplined_loud",
       "temperature": 0.36,
       "seed": 2151,
-      "text": "燕家护卫队到！恭献十亿彩礼、赤金百条、千年血参！"
+      "text": "House Beaumont Guard reporting! Presenting one billion in cash, gold bullion, and the royal blood-ginseng!"
     },
     {
       "id": "line_15_02",
@@ -1038,7 +1038,7 @@
       "emotion": "shocked_trembling",
       "temperature": 0.42,
       "seed": 2152,
-      "text": "天哪！金条、千年血参，这是江城第一豪门燕家？！"
+      "text": "Good heavens! Gold bars and royal ginseng—is this the legendary House Beaumont?!"
     },
     {
       "id": "line_16_01",
@@ -1049,7 +1049,7 @@
       "emotion": "reverent_loud",
       "temperature": 0.33,
       "seed": 2161,
-      "text": "三年之期已满！江城燕家燕倾城，携全体上下——"
+      "text": "The three-year vow is fulfilled! Scarlett Beaumont and all of House Beaumont humbly bow—"
     },
     {
       "id": "line_16_02",
@@ -1060,7 +1060,7 @@
       "emotion": "solemn_commanding",
       "temperature": 0.33,
       "seed": 2162,
-      "text": "恭请龙王归位！"
+      "text": "Welcome home, Dragon Sovereign!"
     },
     {
       "id": "line_17_01",
@@ -1071,7 +1071,7 @@
       "emotion": "shocked_chorus",
       "temperature": 0.36,
       "seed": 2171,
-      "text": "龙王？！他就是传说中的北境龙王？！"
+      "text": "The Dragon Sovereign?! He is the legendary Dragon Sovereign of the North?!"
     },
     {
       "id": "line_17_02",
@@ -1082,7 +1082,7 @@
       "emotion": "awestruck",
       "temperature": 0.35,
       "seed": 2172,
-      "text": "林轩，你竟然真的是龙王！"
+      "text": "Lucas... you really are the Dragon Sovereign!"
     },
     {
       "id": "line_18_01",
@@ -1093,7 +1093,7 @@
       "emotion": "dominant_smirk",
       "temperature": 0.32,
       "seed": 2181,
-      "text": "呵，三年蛰伏已过。这江城的天——"
+      "text": "Heh. Three years in the shadows are over. The skies above this city—"
     },
     {
       "id": "line_18_02",
@@ -1104,33 +1104,33 @@
       "emotion": "iconic_smirk",
       "temperature": 0.32,
       "seed": 2182,
-      "text": "该变了。"
+      "text": "are about to change."
     }
   ],
   "episodes": [
     {
       "id": "ep_01",
       "number": 1,
-      "title": "第1集：三年之期·歪嘴龙王",
-      "subtitle": "青云山拜别 · 苏家寿宴打脸 · 燕家恭请龙王归位",
+      "title": "Episode 1: Return of the Dragon Sovereign",
+      "subtitle": "Alpine Farewell · Sterling Gala Confrontation · House Beaumont Kneels",
       "use_root_storyboard": true
     },
     {
       "id": "ep_02",
       "number": 2,
-      "title": "第2集：龙王盛宴·江城臣服",
-      "subtitle": "百车迎驾 · 豪门齐拜 · 龙王御宴定江城",
+      "title": "Episode 2: The Sovereign's Gala",
+      "subtitle": "Grand Motorcade · Aristocrats Bow · Rule of the Dragon Sovereign",
       "segments": [
         {
           "idx": 1,
           "id": "seg_01",
           "scene_group": "dragon_motorcade",
           "continuity_mode": "ref_only",
-          "title": "江城皇廷酒店外·百车护驾龙王降临",
-          "scene_zh": "夜幕璀璨霓虹下，数十辆黑色迈巴赫车队红毯排开，换上黑金龙纹长风衣的林轩迈步下车，红礼服燕倾城躬身引路，八大黑西装护卫齐声敬礼。",
-          "visual_prompt": "江城皇廷大酒店外夜景宏大航拍转跟拍，璀璨金色聚光灯照耀红毯，数十辆黑色豪车列阵停靠，26岁东亚龙王林轩换上黑金暗纹龙袍长风衣从容下车，绯红礼服御姐燕倾城躬身相迎，八名黑西装护卫列队敬礼。",
-          "visual_prompt_en": "Sweeping cinematic night exterior tracking shot outside the illuminated Jiangcheng Imperial Grand Pavilion, golden floodlights gleaming over a long crimson carpet lined with a fleet of sleek black luxury sedans, 26-year-old East Asian Dragon King Lin Xuan wearing a tailored obsidian-black long trench coat with subtle dark gold dragon-scale embroidery steps calmly out of the lead car while 27-year-old crimson-gowned heiress Yan Qingcheng bows respectfully beside him and eight black-suited bodyguards salute in unison",
-          "prompt": "Sweeping cinematic night exterior tracking shot outside the illuminated Jiangcheng Imperial Grand Pavilion, golden floodlights gleaming over a long crimson carpet lined with a fleet of sleek black luxury sedans, 26-year-old East Asian Dragon King Lin Xuan wearing a tailored obsidian-black long trench coat with subtle dark gold dragon-scale embroidery steps calmly out of the lead car while 27-year-old crimson-gowned heiress Yan Qingcheng bows respectfully beside him and eight black-suited bodyguards salute in unison",
+          "title": "Shot 01 · Grand Motorcade Arrival at the Imperial Hotel",
+          "scene_zh": "Under golden floodlights outside the Imperial Grand Hotel, a fleet of black luxury sedans pulls up as Lucas steps out in an obsidian gold-embroidered trench coat.",
+          "visual_prompt": "Sweeping cinematic night exterior tracking shot outside the illuminated Imperial Grand Hotel, golden floodlights gleaming over a long crimson carpet lined with a fleet of sleek black luxury sedans, 26-year-old Caucasian Dragon Sovereign Lucas Vance wearing a tailored obsidian-black long cashmere trench coat with subtle dark gold dragon-crest embroidery steps calmly out of the lead car while 27-year-old crimson-gowned heiress Scarlett Beaumont bows respectfully beside him and eight Western black-suited bodyguards salute in unison",
+          "visual_prompt_en": "Sweeping cinematic night exterior tracking shot outside the illuminated Imperial Grand Hotel, golden floodlights gleaming over a long crimson carpet lined with a fleet of sleek black luxury sedans, 26-year-old Caucasian Dragon Sovereign Lucas Vance wearing a tailored obsidian-black long cashmere trench coat with subtle dark gold dragon-crest embroidery steps calmly out of the lead car while 27-year-old crimson-gowned heiress Scarlett Beaumont bows respectfully beside him and eight Western black-suited bodyguards salute in unison",
+          "prompt": "Sweeping cinematic night exterior tracking shot outside the illuminated Imperial Grand Hotel, golden floodlights gleaming over a long crimson carpet lined with a fleet of sleek black luxury sedans, 26-year-old Caucasian Dragon Sovereign Lucas Vance wearing a tailored obsidian-black long cashmere trench coat with subtle dark gold dragon-crest embroidery steps calmly out of the lead car while 27-year-old crimson-gowned heiress Scarlett Beaumont bows respectfully beside him and eight Western black-suited bodyguards salute in unison",
           "characters": [
             "linxuan",
             "yanqingcheng",
@@ -1146,11 +1146,11 @@
           "id": "seg_02",
           "scene_group": "imperial_banquet",
           "continuity_mode": "ref_only",
-          "title": "金碧辉煌龙王殿·苏家诚惶诚恐入场",
-          "scene_zh": "镜头切换至宏伟的江城龙王宴会主殿，红光满面精神矍铄的苏老爷子携香槟白裙苏清雪肃然步入，曾嚣张跋扈的王美凤缩在后方满脸惶恐悔恨。",
-          "visual_prompt": "宏伟金碧辉煌的龙王宴会主殿中景，巨型金色水晶吊灯璀璨耀眼，痊愈康复精神矍铄的银发苏老爷子穿暗红金丝唐装步入殿内，身旁香槟白长礼服苏清雪温婉含情，身后紫旗袍王美凤脸色苍白惶恐畏缩。",
-          "visual_prompt_en": "Grand cinematic interior establishing shot inside the gilded Imperial Dragon Banquet Hall beneath towering crystal chandeliers, 75-year-old fully restored vigorous East Asian silver-haired patriarch Su Zhennan in a formal dark burgundy gold-trimmed Tang suit walks forward solemnly beside 24-year-old graceful Su Qingxue in a luminous champagne-white floor-length satin evening gown, while 50-year-old purple-qipao Wang Meifeng trails anxiously behind looking pale and deeply humbled",
-          "prompt": "Grand cinematic interior establishing shot inside the gilded Imperial Dragon Banquet Hall beneath towering crystal chandeliers, 75-year-old fully restored vigorous East Asian silver-haired patriarch Su Zhennan in a formal dark burgundy gold-trimmed Tang suit walks forward solemnly beside 24-year-old graceful Su Qingxue in a luminous champagne-white floor-length satin evening gown, while 50-year-old purple-qipao Wang Meifeng trails anxiously behind looking pale and deeply humbled",
+          "title": "Shot 02 · House Sterling Enters the Gilded Sovereign Hall",
+          "scene_zh": "Inside the gilded Sovereign Banquet Hall, revitalized Lord Arthur walks in with champagne-gowned Claire while humbled Lady Victoria trails nervously behind.",
+          "visual_prompt": "Grand cinematic interior establishing shot inside the gilded Sovereign Banquet Hall beneath towering crystal chandeliers, 75-year-old fully restored vigorous Caucasian silver-haired patriarch Lord Arthur Sterling in a formal dark burgundy gold-trimmed tuxedo walks forward solemnly beside 24-year-old graceful Claire Sterling in a luminous champagne-white floor-length satin evening gown, while 50-year-old purple-gowned Lady Victoria trails anxiously behind looking pale and deeply humbled",
+          "visual_prompt_en": "Grand cinematic interior establishing shot inside the gilded Sovereign Banquet Hall beneath towering crystal chandeliers, 75-year-old fully restored vigorous Caucasian silver-haired patriarch Lord Arthur Sterling in a formal dark burgundy gold-trimmed tuxedo walks forward solemnly beside 24-year-old graceful Claire Sterling in a luminous champagne-white floor-length satin evening gown, while 50-year-old purple-gowned Lady Victoria trails anxiously behind looking pale and deeply humbled",
+          "prompt": "Grand cinematic interior establishing shot inside the gilded Sovereign Banquet Hall beneath towering crystal chandeliers, 75-year-old fully restored vigorous Caucasian silver-haired patriarch Lord Arthur Sterling in a formal dark burgundy gold-trimmed tuxedo walks forward solemnly beside 24-year-old graceful Claire Sterling in a luminous champagne-white floor-length satin evening gown, while 50-year-old purple-gowned Lady Victoria trails anxiously behind looking pale and deeply humbled",
           "characters": [
             "suzhennan",
             "suqingxue",
@@ -1166,11 +1166,11 @@
           "id": "seg_03",
           "scene_group": "imperial_banquet",
           "continuity_mode": "keep_ends",
-          "title": "苏老爷子敬呈传家玉印·王美凤跪地谢罪",
-          "scene_zh": "大殿中央，苏老爷子双手高举苏家传家玉印恳请林轩重续婚约，王美凤噗通跪地连连叩首认错，林轩居高临下轻抬手示意苏清雪上前。",
-          "visual_prompt": "龙王宴会主殿中央戏剧中景，精神矍铄的苏老爷子双手奉上雕花金漆木盒内的传家玉印恭敬躬身，王美凤跪伏在红毯上满脸悔恨哭泣求饶，黑金长风衣林轩立于玉阶之上神色沉稳，微笑抬手迎向香槟白礼服苏清雪。",
-          "visual_prompt_en": "Dramatic medium shot at the center of the gilded Imperial Banquet Hall, revived energetic silver-haired patriarch Su Zhennan bows deeply presenting an ornate carved heirloom box with both hands toward obsidian-trench-coat Dragon King Lin Xuan standing atop the marble dais, humbled purple-qipao Wang Meifeng kneels weeping in regret on the red carpet as Lin Xuan extends a calm reassuring hand toward champagne-gowned Su Qingxue",
-          "prompt": "Dramatic medium shot at the center of the gilded Imperial Banquet Hall, revived energetic silver-haired patriarch Su Zhennan bows deeply presenting an ornate carved heirloom box with both hands toward obsidian-trench-coat Dragon King Lin Xuan standing atop the marble dais, humbled purple-qipao Wang Meifeng kneels weeping in regret on the red carpet as Lin Xuan extends a calm reassuring hand toward champagne-gowned Su Qingxue",
+          "title": "Shot 03 · Lord Arthur Offers the Heirloom Seal & Lady Victoria Kneels",
+          "scene_zh": "Lord Arthur presents the Sterling family seal with both hands while Lady Victoria kneels weeping on the crimson carpet; Lucas calmly extends his hand to Claire.",
+          "visual_prompt": "Dramatic medium shot at the center of the gilded Sovereign Banquet Hall, revived energetic silver-haired Caucasian patriarch Lord Arthur Sterling bows deeply presenting an ornate carved heirloom seal box with both hands toward obsidian-trench-coat Dragon Sovereign Lucas Vance standing atop the marble dais, humbled purple-gowned Lady Victoria kneels weeping in regret on the red carpet as Lucas extends a calm reassuring hand toward champagne-gowned Claire Sterling",
+          "visual_prompt_en": "Dramatic medium shot at the center of the gilded Sovereign Banquet Hall, revived energetic silver-haired Caucasian patriarch Lord Arthur Sterling bows deeply presenting an ornate carved heirloom seal box with both hands toward obsidian-trench-coat Dragon Sovereign Lucas Vance standing atop the marble dais, humbled purple-gowned Lady Victoria kneels weeping in regret on the red carpet as Lucas extends a calm reassuring hand toward champagne-gowned Claire Sterling",
+          "prompt": "Dramatic medium shot at the center of the gilded Sovereign Banquet Hall, revived energetic silver-haired Caucasian patriarch Lord Arthur Sterling bows deeply presenting an ornate carved heirloom seal box with both hands toward obsidian-trench-coat Dragon Sovereign Lucas Vance standing atop the marble dais, humbled purple-gowned Lady Victoria kneels weeping in regret on the red carpet as Lucas extends a calm reassuring hand toward champagne-gowned Claire Sterling",
           "characters": [
             "linxuan",
             "suzhennan",
@@ -1187,11 +1187,11 @@
           "id": "seg_04",
           "scene_group": "imperial_banquet",
           "continuity_mode": "keep_ends",
-          "title": "江城豪门齐拜·龙王举杯歪嘴一笑统御全城",
-          "scene_zh": "满殿江城权贵齐声单膝跪拜，黑金长风衣林轩立于高台举起水晶红酒杯，左燕倾城右苏清雪相伴，镜头缓缓推近林轩嘴角那抹君临天下的歪嘴龙王一笑！",
-          "visual_prompt": "宏大仰拍转缓慢推近特写，金色灯光辉映龙王大殿，黑金龙纹长风衣林轩手举水晶酒杯傲立高台，红礼服燕倾城与香槟白礼服苏清雪分立两侧，台下江城豪门与黑衣护卫齐刷刷单膝跪拜，镜头定格在林轩冷峻霸气的经典歪嘴一笑。",
-          "visual_prompt_en": "Epic majestic low-angle shot pushing slowly into a dramatic close-up atop the golden banquet dais, 26-year-old East Asian Dragon King Lin Xuan in his tailored obsidian-black gold-embroidered long trench coat raises a gleaming crystal goblet flanked by crimson-gowned Yan Qingcheng and champagne-gowned Su Qingxue while rows of Jiangcheng elites and black-suited guards kneel in unison below, warm golden rim light framing Lin Xuan's legendary sovereign crooked smirk",
-          "prompt": "Epic majestic low-angle shot pushing slowly into a dramatic close-up atop the golden banquet dais, 26-year-old East Asian Dragon King Lin Xuan in his tailored obsidian-black gold-embroidered long trench coat raises a gleaming crystal goblet flanked by crimson-gowned Yan Qingcheng and champagne-gowned Su Qingxue while rows of Jiangcheng elites and black-suited guards kneel in unison below, warm golden rim light framing Lin Xuan's legendary sovereign crooked smirk",
+          "title": "Shot 04 · All Elites Bow as Lucas Raises His Glass",
+          "scene_zh": "The city's elites kneel in unison as Lucas raises a crystal goblet flanked by Scarlett and Claire, flashing his legendary crooked smirk.",
+          "visual_prompt": "Epic majestic low-angle shot pushing slowly into a dramatic close-up atop the golden banquet dais, 26-year-old Caucasian Dragon Sovereign Lucas Vance in his tailored obsidian-black gold-embroidered long trench coat raises a gleaming crystal goblet flanked by crimson-gowned Scarlett Beaumont and champagne-gowned Claire Sterling while rows of Western aristocratic elites and black-suited guards kneel in unison below, warm golden rim light framing Lucas Vance's legendary sovereign crooked smirk",
+          "visual_prompt_en": "Epic majestic low-angle shot pushing slowly into a dramatic close-up atop the golden banquet dais, 26-year-old Caucasian Dragon Sovereign Lucas Vance in his tailored obsidian-black gold-embroidered long trench coat raises a gleaming crystal goblet flanked by crimson-gowned Scarlett Beaumont and champagne-gowned Claire Sterling while rows of Western aristocratic elites and black-suited guards kneel in unison below, warm golden rim light framing Lucas Vance's legendary sovereign crooked smirk",
+          "prompt": "Epic majestic low-angle shot pushing slowly into a dramatic close-up atop the golden banquet dais, 26-year-old Caucasian Dragon Sovereign Lucas Vance in his tailored obsidian-black gold-embroidered long trench coat raises a gleaming crystal goblet flanked by crimson-gowned Scarlett Beaumont and champagne-gowned Claire Sterling while rows of Western aristocratic elites and black-suited guards kneel in unison below, warm golden rim light framing Lucas Vance's legendary sovereign crooked smirk",
           "characters": [
             "linxuan",
             "yanqingcheng",
@@ -1214,7 +1214,7 @@
           "emotion": "reverent_commanding",
           "temperature": 0.33,
           "seed": 3011,
-          "text": "龙王驾到！江城百大豪门已在殿内恭候多时！"
+          "text": "The Dragon Sovereign has arrived! Every noble house in the city awaits inside!"
         },
         {
           "id": "line_01_02",
@@ -1225,7 +1225,7 @@
           "emotion": "calm_sovereign",
           "temperature": 0.32,
           "seed": 3012,
-          "text": "既已归位，便让江城见识一下北境的规矩。"
+          "text": "Now that I have returned, let the city remember the rules of the North."
         },
         {
           "id": "line_02_01",
@@ -1236,7 +1236,7 @@
           "emotion": "vigorous_awe",
           "temperature": 0.32,
           "seed": 3021,
-          "text": "托林龙王的福，老夫身骨从未如此硬朗！今日务必诚心致谢！"
+          "text": "Thanks to the Dragon Sovereign, I have never felt stronger! Today we owe him our deepest gratitude."
         },
         {
           "id": "line_02_02",
@@ -1247,7 +1247,7 @@
           "emotion": "gentle_admiring",
           "temperature": 0.35,
           "seed": 3022,
-          "text": "爷爷，林轩如今贵为龙王，他还会原谅我们苏家吗？"
+          "text": "Grandfather, now that Lucas is the Sovereign, will he ever forgive House Sterling?"
         },
         {
           "id": "line_03_01",
@@ -1258,7 +1258,7 @@
           "emotion": "sobbing_regret",
           "temperature": 0.42,
           "seed": 3031,
-          "text": "龙王饶命！是我王美凤有眼无珠狗眼看人低，求您别迁怒清雪！"
+          "text": "Mercy, Your Grace! I was arrogant and blind—please do not hold my folly against Claire!"
         },
         {
           "id": "line_03_02",
@@ -1269,7 +1269,7 @@
           "emotion": "composed_warm",
           "temperature": 0.32,
           "seed": 3032,
-          "text": "苏老爷子请起。清雪的婚约，我林轩依然算数。"
+          "text": "Please rise, Lord Arthur. My promise to Claire still stands."
         },
         {
           "id": "line_04_01",
@@ -1280,7 +1280,7 @@
           "emotion": "thunderous_chorus",
           "temperature": 0.36,
           "seed": 3041,
-          "text": "江城众豪门，恭迎北境龙王执掌风云！"
+          "text": "All noble houses salute the Dragon Sovereign—long may you reign!"
         },
         {
           "id": "line_04_02",
@@ -1291,7 +1291,7 @@
           "emotion": "iconic_smirk",
           "temperature": 0.32,
           "seed": 3042,
-          "text": "呵，今日之后，江城唯我龙殿独尊！"
+          "text": "Heh. From tonight on, this entire city answers to the Dragon Throne!"
         }
       ]
     }
