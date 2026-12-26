@@ -1277,6 +1277,7 @@ bool init_model_from_oom_internal(const std::string& path_norm,
         {"backend_kind",   g_backend_kind},
         {"backend_name",   g_model->backend_name()},
         {"param_count",    g_meta.param_count},
+        {"n_ctx",          g_model->config().get_int("n_ctx", 4096)},
         {"input_mode",     g_meta.input_mode},
         {"modality",       detect_modality(g_meta.arch, g_meta.input_mode)},
         {"in_dim",         g_meta.in_dim},
@@ -2091,7 +2092,7 @@ const char* llmoo_load_model_from_vfs(const char* model_path,
         }
     }
 
-    const int ctx = (max_ctx > 0) ? max_ctx : 1024;
+    const int ctx = (max_ctx > 0) ? max_ctx : 4096;
     llmoo::oom::ScopedVirtualOomOverlay overlay(&g_vfs_text);
 
 #ifdef LLMOO_HAS_PREAD_INIT
@@ -2171,6 +2172,7 @@ const char* llmoo_load_model_from_vfs(const char* model_path,
         {"backend_name",           g_model->backend_name()},
         {"vocab_size",             g_model->vocab_size()},
         {"param_count",            g_meta.param_count},
+        {"n_ctx",                  g_model->config().get_int("n_ctx", ctx)},
         {"input_mode",             g_meta.input_mode},
         {"modality",               detect_modality(g_meta.arch, g_meta.input_mode)},
         {"in_dim",                 g_meta.in_dim},
@@ -2795,8 +2797,10 @@ const char* llmoo_compute_text(const char* prompt, int max_tokens, float tempera
     }
 
     const std::string p_str = prompt ? std::string(prompt) : std::string();
+    const int model_ctx_cap = std::max(64, g_model->config().get_int("n_ctx", 4096));
+    const int def_gen_toks  = std::min(1024, model_ctx_cap);
     llmoo::GenerateOptions opts;
-    opts.max_new_tokens = std::max(1, std::min(max_tokens > 0 ? max_tokens : 64, 1024));
+    opts.max_new_tokens = std::max(1, std::min(max_tokens > 0 ? max_tokens : def_gen_toks, model_ctx_cap));
     opts.temperature    = std::max(0.0f, temperature);
     opts.top_p          = 0.9f;
     opts.seed           = 42;
@@ -2896,8 +2900,9 @@ const char* llmoo_compute_tokens(const int32_t* tokens, int n_tokens, int max_to
         return ret_json({{"ok", false}, {"error", format_backend_error(active_backend_label() + " forward_tokens failed")}});
     }
 
-    const int n_gen = std::max(1, std::min(max_tokens > 0 ? max_tokens : 16, 1024));
-    const int n_ctx = g_model->config().get_int("n_ctx", 1024);
+    const int n_ctx = std::max(64, g_model->config().get_int("n_ctx", 4096));
+    const int def_n_gen = std::min(512, n_ctx);
+    const int n_gen = std::max(1, std::min(max_tokens > 0 ? max_tokens : def_n_gen, n_ctx));
     const std::vector<std::string> stop_seqs = g_model->llm_end_flags();
     std::mt19937_64 rng(42);
 
