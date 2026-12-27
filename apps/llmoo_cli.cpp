@@ -2127,6 +2127,13 @@ int cmd_video(int argc, char* argv[], int start_idx) {
     std::string init_first_frame_path;
     std::string init_last_frame_path;
     std::vector<std::string> ref_image_paths;
+    std::vector<std::string> chunk_prompts;
+    std::string chunk_prompts_json_path;
+    int         rolling_init_latents   = 0;
+    int         rolling_prefix_latents = 4;
+    int         rolling_extend_latents = 4;
+    float       prefix_noise_aug       = 0.05f;
+    int         tail_latent_frames     = 1;
     float       ref_guide_strength = 1.0f;
     float       boundary_strength = 0.92f;
     float       boundary_feather  = 0.25f;
@@ -2193,6 +2200,13 @@ int cmd_video(int argc, char* argv[], int start_idx) {
             "  --ref-strength <float>   Reference image guide conditioning strength [0..1] (default: 1.0)\n"
             "  --boundary-strength <f>  Rectified-flow boundary lock strength [0..1] (default: 0.92)\n"
             "  --boundary-feather <f>   Smooth temporal feather onto t=1 / t=T-2 [0..1] (default: 0.25)\n"
+            "  --chunk-prompt <text>    Per-hop beat prompt for rolling extension (repeatable)\n"
+            "  --chunk-prompts-json <p> JSON array file of per-hop beat prompts\n"
+            "  --init-latents <N>       Enable rolling latent-prefix extension with N initial latent frames (e.g. 5)\n"
+            "  --prefix-latents <N>     Previous latent frames reused as clean prefix per hop (default: 4)\n"
+            "  --extend-latents <N>     New latent frames generated per rolling hop (default: 4; 3=+1s @ 24fps)\n"
+            "  --prefix-noise-aug <f>   Per-token denoise_mask on multi-frame prefix latents [0..0.45] (default: 0.05)\n"
+            "  --tail-latent-frames <N> Number of trailing latent frames saved to --save-tail-latent (default: 1)\n"
             "  --synthetic              Run lightweight synthetic Video DiT without model file\n"
             "  -o, --output <path>      Output file (.mp4|.avi|.gif|.y4m|.png, default: out.mp4)\n"
             "  -v, --verbose            Print per-step timing progress\n");
@@ -2303,6 +2317,21 @@ int cmd_video(int argc, char* argv[], int start_idx) {
             boundary_strength = static_cast<float>(std::atof(need("--boundary-strength").c_str()));
         } else if (arg == "--boundary-feather") {
             boundary_feather = static_cast<float>(std::atof(need("--boundary-feather").c_str()));
+        } else if (arg == "--chunk-prompt") {
+            std::string cp = need("--chunk-prompt");
+            if (!cp.empty()) chunk_prompts.push_back(std::move(cp));
+        } else if (arg == "--chunk-prompts-json") {
+            chunk_prompts_json_path = expand_tilde(need("--chunk-prompts-json"));
+        } else if (arg == "--init-latents") {
+            rolling_init_latents = std::max(0, std::atoi(need("--init-latents").c_str()));
+        } else if (arg == "--prefix-latents") {
+            rolling_prefix_latents = std::max(1, std::atoi(need("--prefix-latents").c_str()));
+        } else if (arg == "--extend-latents") {
+            rolling_extend_latents = std::max(1, std::atoi(need("--extend-latents").c_str()));
+        } else if (arg == "--prefix-noise-aug") {
+            prefix_noise_aug = static_cast<float>(std::atof(need("--prefix-noise-aug").c_str()));
+        } else if (arg == "--tail-latent-frames") {
+            tail_latent_frames = std::max(1, std::atoi(need("--tail-latent-frames").c_str()));
         } else if (arg == "--synthetic") {
             synthetic = true;
         } else if (arg == "-o" || arg == "--output") {
@@ -2419,6 +2448,31 @@ int cmd_video(int argc, char* argv[], int start_idx) {
     req.boundary_feather_strength = boundary_feather;
     req.reference_image_paths     = ref_image_paths;
     req.ref_guide_strength        = ref_guide_strength;
+    req.rolling_init_latents      = rolling_init_latents;
+    req.rolling_prefix_latents    = rolling_prefix_latents;
+    req.rolling_extend_latents    = rolling_extend_latents;
+    req.prefix_noise_aug          = prefix_noise_aug;
+    req.tail_latent_frames        = tail_latent_frames;
+    if (!chunk_prompts_json_path.empty()) {
+        std::ifstream jfs(chunk_prompts_json_path);
+        if (jfs) {
+            try {
+                nlohmann::json jarr;
+                jfs >> jarr;
+                if (jarr.is_array()) {
+                    for (const auto& el : jarr) {
+                        if (el.is_string() && !el.get<std::string>().empty()) {
+                            chunk_prompts.push_back(el.get<std::string>());
+                        }
+                    }
+                }
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "[llmoo video] Warning: failed to parse --chunk-prompts-json '%s': %s\n",
+                             chunk_prompts_json_path.c_str(), ex.what());
+            }
+        }
+    }
+    req.chunk_prompts = chunk_prompts;
 
     // Resolve exact aligned latent grid dimensions for init-frame encoding
     const auto& aspec = pipeline.arch_spec();

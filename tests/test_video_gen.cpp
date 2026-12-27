@@ -2400,3 +2400,63 @@ TEST(VideoGenTest, DeterministicInitNoiseLatentAndFinalLatentsExport) {
     }
     EXPECT_LT(max_diff, 1e-5f) << "Shared init_noise_latent must yield deterministic identical final_latents";
 }
+
+TEST(VideoGenTest, LtxRollingLatentPrefixExtensionAndMultiFrameTail) {
+    llmoo::ModelConfig cfg;
+    cfg.arch = "ltx_video";
+    cfg.set("n_embd", 64);
+    cfg.set("n_layer", 2);
+    cfg.set("n_head", 4);
+    cfg.set("head_dim", 16);
+    cfg.set("n_ff", 128);
+    cfg.set("patch_in_dim", 128);
+    cfg.set("patch_out_dim", 128);
+    cfg.set("time_dim", 64);
+    cfg.set("text_dim", 64);
+    cfg.set("rope_base", 10000.0);
+
+    llmoo::VideoPipeline pipeline(llmoo::VideoArchSpec::ltx_video());
+    std::string err;
+    ASSERT_TRUE(pipeline.init_dit_synthetic(cfg, /*seed=*/2027, "", &err)) << err;
+
+    // 1) Shot 1: 49 frames => t_lat = 7 latent frames; rolling init=3, prefix=2, extend=2 => 3 hops (3 + 2 + 2 = 7)
+    llmoo::VideoGenerationRequest req1;
+    req1.prompt                 = "Beat 0 establishing shot";
+    req1.chunk_prompts          = {"Beat 0 establishing shot", "Beat 1 actor steps forward", "Beat 2 close-up reaction"};
+    req1.frames                 = 49;
+    req1.width                  = 64;
+    req1.height                 = 64;
+    req1.steps                  = 3;
+    req1.fps                    = 24;
+    req1.cfg_scale              = 3.5f;
+    req1.teacache_threshold     = 0.0f;
+    req1.seed                   = 7001;
+    req1.rolling_init_latents   = 3;
+    req1.rolling_prefix_latents = 2;
+    req1.rolling_extend_latents = 2;
+    req1.prefix_noise_aug       = 0.05f;
+    req1.tail_latent_frames     = 2;
+
+    llmoo::VideoGenerationResult res1;
+    ASSERT_TRUE(pipeline.generate(req1, res1, &err)) << err;
+    EXPECT_EQ(res1.latent_t, 7);
+    EXPECT_EQ(res1.num_frames, 49);
+    EXPECT_EQ(res1.fps, 24);
+    EXPECT_EQ(res1.stats.total_steps, 9); // 3 hops * 3 steps
+    const size_t slice_elems = static_cast<size_t>(res1.latent_h) * static_cast<size_t>(res1.latent_w) * static_cast<size_t>(res1.latent_c);
+    ASSERT_EQ(res1.last_latent_slice.size(), 2u * slice_elems);
+
+    // 2) Shot 2: continue directly from Shot 1's 2-frame tail latent prefix!
+    llmoo::VideoGenerationRequest req2 = req1;
+    req2.seed              = 7002;
+    req2.frames            = 33; // t_lat = 5 => hop0(ext 2 + new 2), hop1(pref 2 + new 2), hop2(pref 2 + new 1)
+    req2.init_first_latent = res1.last_latent_slice;
+    llmoo::VideoGenerationResult res2;
+    ASSERT_TRUE(pipeline.generate(req2, res2, &err)) << err;
+    EXPECT_EQ(res2.latent_t, 5);
+    EXPECT_EQ(res2.num_frames, 33);
+    EXPECT_EQ(res2.stats.total_steps, 9);
+    for (float v : res2.final_latents) {
+        ASSERT_TRUE(std::isfinite(v));
+    }
+}

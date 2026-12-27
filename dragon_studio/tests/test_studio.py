@@ -257,11 +257,18 @@ class DragonStudioTests(unittest.TestCase):
         self.assertGreaterEqual(len(preset["dialogues"]), 36)
 
         vdef = preset["video_defaults"]
-        self.assertEqual(vdef["steps"], 20)
-        self.assertAlmostEqual(vdef["cfg"], 3.0, places=3)
+        self.assertEqual(vdef["width"], 768)
+        self.assertEqual(vdef["height"], 512)
+        self.assertEqual(vdef["fps"], 24)
+        self.assertEqual(vdef["steps"], 30)
+        self.assertAlmostEqual(vdef["cfg"], 3.5, places=3)
         self.assertAlmostEqual(vdef["teacache"], 0.0, places=3)
         self.assertFalse(vdef["distilled"])
         self.assertEqual(vdef["scheduler"], "euler")
+        self.assertTrue(vdef.get("rolling_enabled"))
+        self.assertEqual(vdef.get("rolling_init_latents"), 5)
+        self.assertEqual(vdef.get("rolling_prefix_latents"), 4)
+        self.assertEqual(vdef.get("rolling_extend_latents"), 4)
 
         # Verify bilingual shots (0 CJK in visual_prompt_en) & scene_group tags
         self.assertEqual(preset["segments"][0]["scene_group"], "qingyun_peak")
@@ -349,11 +356,11 @@ class DragonStudioTests(unittest.TestCase):
             seg10 = next(s for s in res["segments"] if s["idx"] == 10)
             self.assertAlmostEqual(seg10["effective_duration_sec"], 9.24, places=3)
             self.assertAlmostEqual(seg10["video_playback_rate"], round(3.3 / 9.24, 4), places=4)
-            self.assertEqual(seg10["frames"], compute_target_frames_1p8k(9.24, 10.0))
+            self.assertEqual(seg10["frames"], compute_target_frames_1p8k(9.24, float(seg10["fps"])))
 
             seg01 = next(s for s in res["segments"] if s["idx"] == 1)
             self.assertAlmostEqual(seg01["video_playback_rate"], 0.25, places=4)
-            self.assertEqual(seg01["target_frames_1p8k"], 121)
+            self.assertEqual(seg01["target_frames_1p8k"], 169 if float(seg01["fps"]) >= 20.0 else 121)
 
     def test_03_dialogue_timing_single_ripple_shot_ripple_all_and_bulk_ripple(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dragon_studio_timing_api_") as tmp:

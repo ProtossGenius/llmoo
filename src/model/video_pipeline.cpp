@@ -3972,10 +3972,16 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
         effective_max = std::min(effective_max, t5_.hard_max_positions());
     }
     int l_txt = req.text_seq_len;
+    const std::vector<std::string> beat_prompts_eff =
+        !req.chunk_prompts.empty() ? req.chunk_prompts : std::vector<std::string>{req.prompt};
     if (l_txt <= 0) {
-        const int pos_tok = t5_.count_tokens(req.prompt, effective_max);
-        const int neg_tok = use_cfg ? t5_.count_tokens(neg_prompt_eff, effective_max) : 0;
-        const int max_tok = std::max(pos_tok, neg_tok);
+        int max_tok = t5_.count_tokens(req.prompt, effective_max);
+        for (const auto& bp : beat_prompts_eff) {
+            max_tok = std::max(max_tok, t5_.count_tokens(bp, effective_max));
+        }
+        if (use_cfg) {
+            max_tok = std::max(max_tok, t5_.count_tokens(neg_prompt_eff, effective_max));
+        }
         l_txt = std::clamp(((max_tok + 15) / 16) * 16, 64, effective_max);
     } else {
         l_txt = std::clamp(l_txt, 4, effective_max);
@@ -4021,14 +4027,48 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
         return t5_.encode(p_txt, l_txt, text_dim, out_synth);
     };
 
-    std::vector<float> ctx_pos = run_encoder_prompt(req.prompt, &synth_t5);
+    std::vector<float> ctx_pos;
     std::vector<float> ctx_neg;
+    std::vector<std::vector<float>> hop_ctx_pos;
+    std::vector<std::vector<float>> hop_valid_lens;
+    const int l_act_neg = (!use_external_enc && t5_.is_loaded() && use_cfg)
+                              ? std::clamp(t5_.count_tokens(neg_prompt_eff, l_txt), 1, l_txt)
+                              : l_txt;
     if (use_cfg) {
         ctx_neg = run_encoder_prompt(neg_prompt_eff, nullptr);
     }
+    {
+        std::unordered_map<std::string, size_t> enc_idx;
+        for (const auto& bp : beat_prompts_eff) {
+            auto it = enc_idx.find(bp);
+            if (it != enc_idx.end()) {
+                hop_ctx_pos.push_back(hop_ctx_pos[it->second]);
+                hop_valid_lens.push_back(hop_valid_lens[it->second]);
+                continue;
+            }
+            bool bp_synth = false;
+            std::vector<float> emb = run_encoder_prompt(bp, &bp_synth);
+            if (hop_ctx_pos.empty()) synth_t5 = bp_synth;
+            std::vector<float> vlens;
+            if (!bp_synth && !use_external_enc && t5_.is_loaded()) {
+                const int l_act_pos = std::clamp(t5_.count_tokens(bp, l_txt), 1, l_txt);
+                if (use_cfg) {
+                    if (l_act_pos < l_txt || l_act_neg < l_txt) {
+                        vlens = {static_cast<float>(l_act_pos), static_cast<float>(l_act_neg)};
+                    }
+                } else if (l_act_pos < l_txt) {
+                    vlens = {static_cast<float>(l_act_pos)};
+                }
+            }
+            enc_idx[bp] = hop_ctx_pos.size();
+            hop_ctx_pos.push_back(std::move(emb));
+            hop_valid_lens.push_back(std::move(vlens));
+        }
+    }
+    ctx_pos = hop_ctx_pos.front();
     const bool debug_parity = (std::getenv("LLMOO_DEBUG_VIDEO_PARITY") != nullptr);
     if (debug_parity) {
-        const int n_tok_dbg = t5_.count_tokens(req.prompt, l_txt);
+        const int n_tok_dbg = t5_.count_tokens(beat_prompts_eff.front(), l_txt);
         double n0 = 0.0, n1 = 0.0;
         for (int c = 0; c < text_dim; ++c) {
             n0 += static_cast<double>(ctx_pos[static_cast<size_t>(c)]) * ctx_pos[static_cast<size_t>(c)];
@@ -4044,20 +4084,7 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
                      ctx_pos[text_dim + 0], ctx_pos[text_dim + 1], ctx_pos[text_dim + 2], ctx_pos[text_dim + 3], ctx_pos[text_dim + 4],
                      std::sqrt(n0), std::sqrt(n1));
     }
-    // Exact active non-PAD text token counts [0 .. L_act - 1] matching ComfyUI LTXV attention_mask
-    // (masks biased caption_projection / attn2.to_k pad keys with -inf in cross-attention softmax).
-    std::vector<float> cross_attn_valid_lens;
-    if (!synth_t5 && !use_external_enc && t5_.is_loaded()) {
-        const int l_act_pos = std::clamp(t5_.count_tokens(req.prompt, l_txt), 1, l_txt);
-        if (use_cfg) {
-            const int l_act_neg = std::clamp(t5_.count_tokens(neg_prompt_eff, l_txt), 1, l_txt);
-            if (l_act_pos < l_txt || l_act_neg < l_txt) {
-                cross_attn_valid_lens = {static_cast<float>(l_act_pos), static_cast<float>(l_act_neg)};
-            }
-        } else if (l_act_pos < l_txt) {
-            cross_attn_valid_lens = {static_cast<float>(l_act_pos)};
-        }
-    }
+    std::vector<float> cross_attn_valid_lens = hop_valid_lens.front();
     if (req.unload_t5_after_encode && t5_.is_loaded()) {
         t5_.unload();
     }
@@ -4072,9 +4099,13 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     const bool  use_last         = !req.init_last_latent.empty() && lock_strength > 0.0f && t_lat >= 2;
     const bool  use_last_as_only = !req.init_last_latent.empty() && !use_first && lock_strength > 0.0f && t_lat == 1;
 
-    if (!req.init_first_latent.empty() && req.init_first_latent.size() != slice_elems) {
+    const int ext_prefix_frames =
+        (!req.init_first_latent.empty() && slice_elems > 0 && (req.init_first_latent.size() % slice_elems) == 0)
+            ? static_cast<int>(req.init_first_latent.size() / slice_elems)
+            : 0;
+    if (!req.init_first_latent.empty() && ext_prefix_frames <= 0) {
         if (out_err) {
-            *out_err = "init_first_latent size mismatch: expected " + std::to_string(slice_elems) +
+            *out_err = "init_first_latent size mismatch: expected multiple of " + std::to_string(slice_elems) +
                        " (" + std::to_string(h_lat) + "x" + std::to_string(w_lat) + "x" +
                        std::to_string(c_lat) + "), got " + std::to_string(req.init_first_latent.size());
         }
@@ -4121,19 +4152,244 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     }
 
     const int n_ref             = static_cast<int>(guide_latents.size());
+    const float prefix_aug      = std::clamp(req.prefix_noise_aug, 0.0f, 0.45f);
+    const bool use_rolling      = (spec_.kind == VideoArchKind::LtxVideo) &&
+                                  (req.rolling_init_latents > 0) &&
+                                  (t_lat > req.rolling_init_latents || ext_prefix_frames >= 2);
+    const bool use_distilled    = (req.scheduler == FlowSchedulerKind::LtxDistilled) ||
+                                  (req.distilled && spec_.kind == VideoArchKind::LtxVideo);
+    const FlowSchedulerKind eff_sched = use_distilled ? FlowSchedulerKind::LtxDistilled : req.scheduler;
     const int t_exec            = t_lat + n_ref;
     const int grid_t_exec       = std::max(1, t_exec / spec_.patch_t);
     const int l_vid_exec        = grid_t_exec * grid_h * grid_w;
     const int tokens_per_frame  = grid_h * grid_w;
     const bool use_per_token_t  = (spec_.kind == VideoArchKind::LtxVideo) &&
-                                  (use_first || use_last || use_last_as_only || n_ref > 0);
+                                  (use_first || use_last || use_last_as_only || n_ref > 0 || use_rolling);
 
-    // Initialize deterministic Gaussian noise latents [t_exec, H_lat, W_lat, C_lat]
-    // Generate video frames [0..t_lat) first so seed determinism for target frames is preserved.
-    // When req.init_noise_latent is provided, inject it verbatim into [0..t_lat) for exact Torch/ComfyUI parity!
+    std::vector<float> latents;
+    int total_steps_reported = steps;
+    int teacache_skipped_total = 0;
+    const auto t_dit_0 = std::chrono::steady_clock::now();
+
+    if (use_rolling) {
+        // =========================================================================
+        // Native Rolling Latent-Prefix Sliding-Window Continuation (LTX-Video 24fps)
+        // Reuses last P VAE latent frames (prefix_noise_aug) to extend +E new frames per hop!
+        // =========================================================================
+        const int init_lat = std::max(2, req.rolling_init_latents);
+        const int pref_lat = std::max(1, req.rolling_prefix_latents);
+        const int ext_lat  = std::max(1, req.rolling_extend_latents);
+
+        struct HopSpec { int kind; int p_k; int e_k; }; // kind: 0=init, 1=ext_prefix, 2=extend
+        std::vector<HopSpec> hop_plan;
+        int sim_t = 0;
+        if (use_first && ext_prefix_frames >= 2) {
+            const int p0 = std::min(ext_prefix_frames, pref_lat);
+            const int e0 = std::min(ext_lat, t_lat);
+            hop_plan.push_back({1, p0, e0});
+            sim_t += e0;
+        } else {
+            const int t0 = std::min(init_lat, t_lat);
+            hop_plan.push_back({0, 0, t0});
+            sim_t += t0;
+        }
+        while (sim_t < t_lat) {
+            const int pk = std::min(pref_lat, sim_t);
+            const int ek = std::min(ext_lat, t_lat - sim_t);
+            hop_plan.push_back({2, pk, ek});
+            sim_t += ek;
+        }
+
+        const int total_hops = static_cast<int>(hop_plan.size());
+        total_steps_reported = total_hops * steps;
+        const std::vector<float> batch_hint = {use_cfg ? 2.0f : 1.0f};
+        const std::vector<float> t_sin_zero = FlowMatchingScheduler::sinusoidal_embedding(0.0f, time_dim);
+        const int patch_out_dim = dit_cfg_.get_int("patch_out_dim", patch_in_dim);
+        std::unordered_map<int, CompiledIR> ir_cache;
+
+        std::vector<float> accum_latents;
+        accum_latents.reserve(static_cast<size_t>(t_lat) * slice_elems);
+
+        for (int h = 0; h < total_hops; ++h) {
+            const auto& hp = hop_plan[static_cast<size_t>(h)];
+            const int t_win = hp.p_k + hp.e_k;
+            const int t_win_exec = t_win + n_ref;
+            const int l_vid_win = t_win * grid_h * grid_w;
+            const int l_vid_win_exec = t_win_exec * grid_h * grid_w;
+
+            auto it_ir = ir_cache.find(t_win_exec);
+            if (it_ir == ir_cache.end()) {
+                it_ir = ir_cache.emplace(
+                    t_win_exec,
+                    make_grid_compiled_ir(t_win_exec, grid_h, grid_w, std::max(1, req.fps), out_h, out_w)).first;
+            }
+            const CompiledIR& win_ir = it_ir->second;
+            const int win_n_ops = static_cast<int>(win_ir.ir.ops.size());
+
+            FlowMatchingScheduler win_sched;
+            if (!use_distilled) {
+                win_sched.configure_ltx_stretched(steps, l_vid_win, req.flow_shift, 0.1f, eff_sched);
+            } else {
+                const float eff_sh = (req.flow_shift > 0.0f) ? req.flow_shift : FlowMatchingScheduler::ltx_dynamic_shift(l_vid_win);
+                win_sched.configure(steps, eff_sh, eff_sched);
+            }
+
+            std::mt19937_64 hrng(req.seed + static_cast<uint64_t>(h) * 10007ULL);
+            std::normal_distribution<float> hdist(0.0f, 1.0f);
+            std::vector<float> win_lat(static_cast<size_t>(t_win_exec) * slice_elems);
+            for (float& v : win_lat) v = hdist(hrng);
+
+            std::vector<float> win_mask(static_cast<size_t>(t_win_exec), 1.0f);
+            std::vector<const float*> win_clean(static_cast<size_t>(t_win_exec), nullptr);
+
+            const float sig0 = win_sched.sigma_at(0);
+            auto set_clean_frame = [&](int ft, const float* src_ptr, float m_val) {
+                win_mask[static_cast<size_t>(ft)]  = m_val;
+                win_clean[static_cast<size_t>(ft)] = src_ptr;
+                float* dst = win_lat.data() + static_cast<size_t>(ft) * slice_elems;
+                if (m_val <= 1e-6f) {
+                    std::memcpy(dst, src_ptr, slice_elems * sizeof(float));
+                } else {
+                    const float a_n = std::clamp(m_val * sig0, 0.0f, 1.0f);
+                    const float a_c = 1.0f - a_n;
+                    for (size_t i = 0; i < slice_elems; ++i) dst[i] = a_c * src_ptr[i] + a_n * dst[i];
+                }
+            };
+
+            if (hp.kind == 1) {
+                const size_t src_base = static_cast<size_t>(ext_prefix_frames - hp.p_k) * slice_elems;
+                for (int pf = 0; pf < hp.p_k; ++pf) {
+                    set_clean_frame(pf, req.init_first_latent.data() + src_base + static_cast<size_t>(pf) * slice_elems, prefix_aug);
+                }
+            } else if (hp.kind == 2) {
+                const int cur_t = static_cast<int>(accum_latents.size() / slice_elems);
+                const size_t src_base = static_cast<size_t>(cur_t - hp.p_k) * slice_elems;
+                for (int pf = 0; pf < hp.p_k; ++pf) {
+                    set_clean_frame(pf, accum_latents.data() + src_base + static_cast<size_t>(pf) * slice_elems, prefix_aug);
+                }
+            } else if (hp.kind == 0 && use_first && ext_prefix_frames == 1) {
+                set_clean_frame(0, req.init_first_latent.data(), 0.0f);
+            }
+
+            const float guide_mask = (ref_strength >= 0.9999f) ? 0.0f : (1.0f - ref_strength);
+            for (int g = 0; g < n_ref; ++g) {
+                set_clean_frame(t_win + g, guide_latents[static_cast<size_t>(g)].data(), guide_mask);
+            }
+
+            const size_t bp_idx = std::min(static_cast<size_t>(h), hop_ctx_pos.size() - 1u);
+            const auto& h_pos = hop_ctx_pos[bp_idx];
+            const auto& h_vlens = hop_valid_lens[bp_idx];
+            std::vector<float> h_ctx_packed;
+            if (use_cfg) {
+                h_ctx_packed.reserve(h_pos.size() + ctx_neg.size());
+                h_ctx_packed.insert(h_ctx_packed.end(), h_pos.begin(), h_pos.end());
+                h_ctx_packed.insert(h_ctx_packed.end(), ctx_neg.begin(), ctx_neg.end());
+            } else {
+                h_ctx_packed = h_pos;
+            }
+
+            const size_t one_batch_elems = static_cast<size_t>(l_vid_win_exec) * static_cast<size_t>(patch_out_dim);
+            std::vector<float> v_pred_patches, patches_in, cond_t_in;
+
+            for (int s = 0; s < steps; ++s) {
+                const auto ts0 = std::chrono::steady_clock::now();
+                const float timestep = win_sched.timestep_at(s);
+                std::vector<float> t_sin = FlowMatchingScheduler::sinusoidal_embedding(timestep, time_dim);
+                std::vector<float> p1 = patchify_3d(win_lat, t_win_exec, h_lat, w_lat, c_lat,
+                                                    spec_.patch_t, spec_.patch_h, spec_.patch_w);
+                std::vector<float> cond_one(static_cast<size_t>(l_vid_win_exec) * static_cast<size_t>(time_dim));
+                for (int ft = 0; ft < t_win_exec; ++ft) {
+                    const float m = win_mask[static_cast<size_t>(ft)];
+                    const std::vector<float>* src_t = &t_sin;
+                    std::vector<float> t_partial;
+                    if (m <= 1e-6f) {
+                        src_t = &t_sin_zero;
+                    } else if (m < 0.9999f) {
+                        t_partial = FlowMatchingScheduler::sinusoidal_embedding(m * timestep, time_dim);
+                        src_t = &t_partial;
+                    }
+                    const size_t frame_tok_off = static_cast<size_t>(ft) * static_cast<size_t>(tokens_per_frame);
+                    for (int tk = 0; tk < tokens_per_frame; ++tk) {
+                        std::memcpy(cond_one.data() + (frame_tok_off + static_cast<size_t>(tk)) * static_cast<size_t>(time_dim),
+                                    src_t->data(), static_cast<size_t>(time_dim) * sizeof(float));
+                    }
+                }
+                if (use_cfg) {
+                    patches_in.resize(p1.size() * 2u);
+                    std::memcpy(patches_in.data(), p1.data(), p1.size() * sizeof(float));
+                    std::memcpy(patches_in.data() + p1.size(), p1.data(), p1.size() * sizeof(float));
+                    cond_t_in.resize(cond_one.size() * 2u);
+                    std::memcpy(cond_t_in.data(), cond_one.data(), cond_one.size() * sizeof(float));
+                    std::memcpy(cond_t_in.data() + cond_one.size(), cond_one.data(), cond_one.size() * sizeof(float));
+                } else {
+                    patches_in = std::move(p1);
+                    cond_t_in  = std::move(cond_one);
+                }
+
+                std::unordered_map<std::string, std::vector<float>> in_slots = {
+                    {"inputs", patches_in}, {"cond_t", cond_t_in}, {"context", h_ctx_packed}, {"__batch_size", batch_hint},
+                };
+                if (!h_vlens.empty()) in_slots["__cross_attn_valid_lens"] = h_vlens;
+                std::unordered_map<std::string, std::vector<float>> out_slots;
+                if (!backend_->execute_subgraph(win_ir, 0, win_n_ops, {}, 0, in_slots, out_slots) ||
+                    out_slots["logits"].empty()) {
+                    if (out_err) *out_err = "DiT rolling forward failed at hop " + std::to_string(h) + " step " + std::to_string(s);
+                    return false;
+                }
+                std::vector<float> raw_out = std::move(out_slots["logits"]);
+                if (use_cfg && raw_out.size() >= one_batch_elems * 2u) {
+                    v_pred_patches.resize(one_batch_elems);
+                    const float* v_cond   = raw_out.data();
+                    const float* v_uncond = raw_out.data() + one_batch_elems;
+                    for (size_t i = 0; i < one_batch_elems; ++i) {
+                        v_pred_patches[i] = v_uncond[i] + req.cfg_scale * (v_cond[i] - v_uncond[i]);
+                    }
+                } else {
+                    v_pred_patches = std::move(raw_out);
+                }
+
+                std::vector<float> v_lat = unpatchify_3d(v_pred_patches, t_win_exec, h_lat, w_lat, c_lat,
+                                                         spec_.patch_t, spec_.patch_h, spec_.patch_w);
+                for (int ft = 0; ft < t_win_exec; ++ft) {
+                    const float m = win_mask[static_cast<size_t>(ft)];
+                    if (m <= 1e-6f) {
+                        std::memset(v_lat.data() + static_cast<size_t>(ft) * slice_elems, 0, slice_elems * sizeof(float));
+                    } else if (m < 0.9999f) {
+                        float* vp = v_lat.data() + static_cast<size_t>(ft) * slice_elems;
+                        for (size_t i = 0; i < slice_elems; ++i) vp[i] *= m;
+                    }
+                }
+                win_sched.step(s, v_lat, win_lat);
+                for (int ft = 0; ft < t_win_exec; ++ft) {
+                    if (win_mask[static_cast<size_t>(ft)] <= 1e-6f && win_clean[static_cast<size_t>(ft)]) {
+                        std::memcpy(win_lat.data() + static_cast<size_t>(ft) * slice_elems,
+                                    win_clean[static_cast<size_t>(ft)], slice_elems * sizeof(float));
+                    }
+                }
+
+                const auto ts1 = std::chrono::steady_clock::now();
+                if (req.on_progress) {
+                    req.on_progress(h * steps + s, total_steps_reported, false,
+                                    std::chrono::duration<double, std::milli>(ts1 - ts0).count());
+                }
+            }
+
+            // Append ONLY the newly generated e_k latent frames (skipping the p_k prefix frames)
+            const size_t start_off = static_cast<size_t>(hp.p_k) * slice_elems;
+            const size_t count_el  = static_cast<size_t>(hp.e_k) * slice_elems;
+            accum_latents.insert(accum_latents.end(),
+                                 win_lat.begin() + static_cast<std::ptrdiff_t>(start_off),
+                                 win_lat.begin() + static_cast<std::ptrdiff_t>(start_off + count_el));
+        }
+
+        latents = std::move(accum_latents);
+    } else {
+    // =========================================================================
+    // Standard Single-Pass Generation (100% bit-exact backward compatible)
+    // =========================================================================
     std::mt19937_64 rng(req.seed);
     std::normal_distribution<float> ndist(0.0f, 1.0f);
-    std::vector<float> latents(static_cast<size_t>(t_exec) * slice_elems);
+    latents.resize(static_cast<size_t>(t_exec) * slice_elems);
     for (float& v : latents) v = ndist(rng);
     if (!req.init_noise_latent.empty()) {
         const size_t expected_noise = static_cast<size_t>(t_lat) * slice_elems;
@@ -4154,12 +4410,18 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     std::vector<const float*> frame_clean_ptr(static_cast<size_t>(t_exec), nullptr);
 
     if (use_per_token_t) {
-        // Lightricks per-token conditioning: keep conditioned slices fixed at clean z_cond
-        // across ALL denoising steps with timestep_i = 0.0 (eliminates step-N memcpy jump cut!)
         if (use_first) {
-            frame_denoise_mask[0] = 0.0f;
-            frame_clean_ptr[0]    = req.init_first_latent.data();
-            std::memcpy(latents.data(), req.init_first_latent.data(), slice_elems * sizeof(float));
+            const int p_pin = std::min(ext_prefix_frames, std::max(1, t_lat - 1));
+            const float pm = (p_pin >= 2) ? prefix_aug : 0.0f;
+            const size_t src_base = static_cast<size_t>(ext_prefix_frames - p_pin) * slice_elems;
+            for (int pf = 0; pf < p_pin; ++pf) {
+                frame_denoise_mask[static_cast<size_t>(pf)] = pm;
+                frame_clean_ptr[static_cast<size_t>(pf)]    = req.init_first_latent.data() + src_base + static_cast<size_t>(pf) * slice_elems;
+                if (pm <= 1e-6f) {
+                    std::memcpy(latents.data() + static_cast<size_t>(pf) * slice_elems,
+                                frame_clean_ptr[static_cast<size_t>(pf)], slice_elems * sizeof(float));
+                }
+            }
         } else if (use_last_as_only) {
             frame_denoise_mask[0] = 0.0f;
             frame_clean_ptr[0]    = req.init_last_latent.data();
@@ -4216,9 +4478,6 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     }
 
     // 3. Configure Shifted Flow-Matching / LTX-Distilled Scheduler & TeaCache Controller
-    const bool use_distilled = (req.scheduler == FlowSchedulerKind::LtxDistilled) ||
-                               (req.distilled && spec_.kind == VideoArchKind::LtxVideo);
-    const FlowSchedulerKind eff_sched = use_distilled ? FlowSchedulerKind::LtxDistilled : req.scheduler;
     float eff_shift = req.flow_shift;
     if (eff_shift <= 0.0f) {
         eff_shift = (spec_.kind == VideoArchKind::LtxVideo)
@@ -4232,21 +4491,18 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
         scheduler.configure(steps, eff_shift, eff_sched);
     }
 
-    // For partial-strength reference guides (0 < ref_strength < 1 -> guide_mask > 0),
-    // initialize at the true Rectified-Flow marginal matching timestep_i = guide_mask * sigma_0
-    // (ComfyUI LTXVAddGuide parity): x_0 = (1 - guide_mask * sigma_0) * z_guide + (guide_mask * sigma_0) * eps.
-    if (use_per_token_t && n_ref > 0) {
+    // Initialize any partial-mask frames (0 < m < 1, including multi-frame prefix or soft ref guides)
+    if (use_per_token_t) {
         const float sig0 = scheduler.sigma_at(0);
-        for (int g = 0; g < n_ref; ++g) {
-            const size_t fidx = static_cast<size_t>(t_lat + g);
-            const float gm = frame_denoise_mask[fidx];
-            if (gm > 1e-6f) {
-                const float alpha_n = std::clamp(gm * sig0, 0.0f, 1.0f);
+        for (int ft = 0; ft < t_exec; ++ft) {
+            const float fm = frame_denoise_mask[static_cast<size_t>(ft)];
+            if (fm > 1e-6f && fm < 0.9999f && frame_clean_ptr[static_cast<size_t>(ft)]) {
+                const float alpha_n = std::clamp(fm * sig0, 0.0f, 1.0f);
                 const float alpha_c = 1.0f - alpha_n;
-                float* dst = latents.data() + fidx * slice_elems;
-                const float* zg = guide_latents[static_cast<size_t>(g)].data();
+                float* dst = latents.data() + static_cast<size_t>(ft) * slice_elems;
+                const float* zc = frame_clean_ptr[static_cast<size_t>(ft)];
                 for (size_t i = 0; i < slice_elems; ++i) {
-                    dst[i] = alpha_c * zg[i] + alpha_n * dst[i];
+                    dst[i] = alpha_c * zc[i] + alpha_n * dst[i];
                 }
             }
         }
@@ -4336,7 +4592,6 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
         use_per_token_t ? FlowMatchingScheduler::sinusoidal_embedding(0.0f, time_dim) : std::vector<float>{};
 
     // 4. Denoising Loop (Flow-Matching UniPC/Euler + CFG Batch=2 Fusion + Per-Token cond_t + TeaCache)
-    const auto t_dit_0 = std::chrono::steady_clock::now();
     std::vector<float> v_pred_patches;
     std::vector<float> patches_in;
     std::vector<float> cond_t_in;
@@ -4594,22 +4849,25 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
             req.on_progress(s, steps, skipped, std::chrono::duration<double, std::milli>(ts1 - ts0).count());
         }
     }
-    const auto t_dit_1 = std::chrono::steady_clock::now();
-
+    teacache_skipped_total = teacache.skipped_steps();
     // Strip trailing N_ref reference-image guide frames BEFORE exporting .head.lat/.tail.lat & BEFORE VAE decode!
     if (n_ref > 0) {
         latents.resize(static_cast<size_t>(t_lat) * slice_elems);
     }
+    } // end if (use_rolling) / else
+    const auto t_dit_1 = std::chrono::steady_clock::now();
 
-    // Export boundary latent slices (t=0 head & t=T_lat-1 tail) + full final_latents for parity verification
+    // Export boundary latent slices (t=0 head & trailing tail_k slices) + full final_latents for parity verification
     out_result.latent_t = t_lat;
     out_result.latent_h = h_lat;
     out_result.latent_w = w_lat;
     out_result.latent_c = c_lat;
     out_result.final_latents = latents;
     out_result.first_latent_slice.assign(latents.begin(), latents.begin() + static_cast<std::ptrdiff_t>(slice_elems));
-    out_result.last_latent_slice.assign(latents.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(t_lat - 1) * slice_elems),
-                                        latents.end());
+    const int tail_k = std::clamp(req.tail_latent_frames, 1, t_lat);
+    out_result.last_latent_slice.assign(
+        latents.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(t_lat - tail_k) * slice_elems),
+        latents.end());
 
     // 5. 3D Causal Video VAE Decoding (Static built-in default or Arch-bound Dynamic Codec Plugin)
     const auto t_vae_0 = std::chrono::steady_clock::now();
@@ -4687,10 +4945,10 @@ bool VideoPipeline::generate(const VideoGenerationRequest& req,
     st.dit_denoise_ms         = std::chrono::duration<double, std::milli>(t_dit_1 - t_dit_0).count();
     st.vae_decode_ms          = std::chrono::duration<double, std::milli>(t_vae_1 - t_vae_0).count();
     st.total_ms               = std::chrono::duration<double, std::milli>(t_total_1 - t_total_0).count();
-    st.total_steps            = steps;
-    st.teacache_skipped_steps = teacache.skipped_steps();
-    st.executed_steps         = steps - teacache.skipped_steps();
-    st.vid_steps_per_sec      = (st.dit_denoise_ms > 0.0) ? (static_cast<double>(steps) * 1000.0 / st.dit_denoise_ms) : 0.0;
+    st.total_steps            = total_steps_reported;
+    st.teacache_skipped_steps = teacache_skipped_total;
+    st.executed_steps         = total_steps_reported - teacache_skipped_total;
+    st.vid_steps_per_sec      = (st.dit_denoise_ms > 0.0) ? (static_cast<double>(total_steps_reported) * 1000.0 / st.dit_denoise_ms) : 0.0;
     st.vid_fps                = (st.total_ms > 0.0) ? (static_cast<double>(out_result.num_frames) * 1000.0 / st.total_ms) : 0.0;
     st.arch_name              = spec_.oom_arch;
     st.backend_name           = backend_->name();

@@ -483,11 +483,19 @@ struct VideoGenerationRequest {
     bool              unload_t5_after_encode = true;
 
     // Mathematical First/Last-Frame Boundary-Latent Continuity (Lightricks Per-Token denoise_mask / Rectified-Flow)
-    std::vector<float> init_first_latent;                 // [H_lat * W_lat * C_lat], pins t_lat = 0
+    std::vector<float> init_first_latent;                 // [P * H_lat * W_lat * C_lat] (P>=1), pins t_lat = 0..P-1
     std::vector<float> init_last_latent;                  // [H_lat * W_lat * C_lat], pins t_lat = T_lat - 1
     std::vector<float> init_noise_latent;                 // Optional full [T_lat * H_lat * W_lat * C_lat] deterministic z_T
     float              boundary_lock_strength    = 0.92f; // [0, 1] strength at t=0 / t=T_lat-1 (exact z0 pin when > 0)
     float              boundary_feather_strength = 0.25f; // [0, 1] smooth temporal feather onto t=1 / t=T_lat-2 (Wan2.1)
+
+    // Rolling Latent-Prefix Sliding-Window Extension (24fps multi-second continuity with per-beat prompts)
+    std::vector<std::string> chunk_prompts;               // Optional per-hop beat prompts (falls back to prompt)
+    int                      rolling_init_latents   = 0;  // >0 enables multi-hop rolling (e.g. 5 => 33f @ 24fps)
+    int                      rolling_prefix_latents = 4;  // Previous latent frames reused as clean prefix (~1.33s @ 24fps)
+    int                      rolling_extend_latents = 4;  // New latent frames generated per hop (+1.33s @ 24fps)
+    float                    prefix_noise_aug       = 0.05f; // Per-token denoise_mask on multi-frame prefix [0..0.45]
+    int                      tail_latent_frames     = 1;  // Trailing latent slices exported to last_latent_slice
 
     // Multi-Reference Image Guide Conditioning (appended clean guide latent frames with denoise_mask = 0)
     std::vector<std::string>        reference_image_paths;

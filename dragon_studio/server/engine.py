@@ -186,11 +186,12 @@ def format_srt_time(seconds: float) -> str:
 
 
 def compute_target_frames_1p8k(target_dur: float, fps: float = 10.0) -> int:
-    """Compute native LTX-Video 3D Causal VAE frame count of the form 1 + 8k (clamped to [25, 121])."""
+    """Compute native LTX-Video 3D Causal VAE frame count of the form 1 + 8k."""
     eff_fps = max(1.0, float(fps or 10.0))
-    req_dur = max(3.3, float(target_dur or 3.3))
+    req_dur = max(3.3 if eff_fps < 18.0 else 1.375, float(target_dur or 3.3))
     k = math.ceil((req_dur * eff_fps - 1.0) / 8.0)
-    return min(121, max(25, 1 + 8 * int(k)))
+    max_f = 169 if eff_fps >= 20.0 else 121
+    return min(max_f, max(25, 1 + 8 * int(k)))
 
 
 # ------------------------------------------------------------------
@@ -944,6 +945,7 @@ class DragonStudioEngine:
         item.setdefault("scene_group", "qingyun_peak" if (ep_id == "ep_01" and idx == 1) else ("su_hall" if ep_id == "ep_01" else f"{ep_id}_scene_1"))
         item.setdefault("continuity_mode", "ref_only" if idx == 1 else "keep_ends")
         item.setdefault("characters", [])
+        item.setdefault("chunk_prompts", [])
         item.setdefault("status", "pending")
         item.setdefault("duration_sec", est_dur)
         item.setdefault("actual_duration_sec", None)
@@ -1578,6 +1580,7 @@ class DragonStudioEngine:
         has_ref_image = "--ref-image" in video_help
         has_ref_strength = "--ref-strength" in video_help
         has_max_prompt_tokens = "--max-prompt-tokens" in video_help
+        has_rolling_latents = "--init-latents" in video_help and "--extend-latents" in video_help
 
         has_tts = (
             ("tts" in main_help.lower() or "--vocoder" in tts_help or "--text" in tts_help)
@@ -1623,6 +1626,7 @@ class DragonStudioEngine:
             "has_ref_image": has_ref_image,
             "has_ref_strength": has_ref_strength,
             "has_max_prompt_tokens": has_max_prompt_tokens,
+            "has_rolling_latents": has_rolling_latents,
             "has_tts": has_tts,
             "tts_flags": tts_flags,
             "ffmpeg_available": bool(shutil.which("ffmpeg") and shutil.which("ffprobe")),
@@ -3979,11 +3983,18 @@ class DragonStudioEngine:
             width = int(seg.get("width") or vdef["width"])
             height = int(seg.get("height") or vdef["height"])
             frames = int(seg.get("frames") or 33)
-            # Keep LTX-Video DiT sequence length in its sharp native sweet spot (<= 49 frames = 7 latent frames);
-            # export_episode (setpts) and the NLE player seamlessly pace the clip across the exact audio duration.
-            gen_frames = min(frames, 49) if frames > 49 else frames
             fps = int(seg.get("fps") or vdef["fps"])
-            seg_steps = int(seg.get("steps") or vdef.get("steps") or (8 if is_distilled else 20))
+            rolling_enabled = bool(seg.get("rolling_enabled", vdef.get("rolling_enabled", fps >= 20)))
+            roll_init = int(seg.get("rolling_init_latents") or vdef.get("rolling_init_latents") or 5)
+            roll_pref = int(seg.get("rolling_prefix_latents") or vdef.get("rolling_prefix_latents") or 4)
+            roll_ext = int(seg.get("rolling_extend_latents") or vdef.get("rolling_extend_latents") or 4)
+            pref_aug = float(seg.get("prefix_noise_aug") if seg.get("prefix_noise_aug") is not None else vdef.get("prefix_noise_aug", 0.05))
+            tail_k = int(seg.get("tail_latent_frames") or vdef.get("tail_latent_frames") or (roll_pref if rolling_enabled else 1))
+            if rolling_enabled and (use_real_comfy or caps.get("has_rolling_latents")):
+                gen_frames = min(max(25, frames), 169)
+            else:
+                gen_frames = min(frames, 49) if frames > 49 else frames
+            seg_steps = int(seg.get("steps") or vdef.get("steps") or (8 if is_distilled else 30))
             seed = int(seg.get("seed") or (7900 + seg_idx))
             if is_distilled:
                 steps = seg_steps
@@ -3992,16 +4003,28 @@ class DragonStudioEngine:
                 teacache = float(vdef.get("teacache", 0.15))
             else:
                 steps = max(20, seg_steps)
-                raw_cfg = float(vdef.get("cfg", 3.0))
-                cfg = raw_cfg if raw_cfg >= 1.5 else 3.0
+                raw_cfg = float(vdef.get("cfg", 3.5))
+                cfg = raw_cfg if raw_cfg >= 1.5 else 3.5
                 raw_sched = str(vdef.get("scheduler") or "euler")
                 scheduler = "euler" if "distilled" in raw_sched.lower() else raw_sched
-                raw_tc = float(vdef.get("teacache", 0.05))
-                teacache = 0.05 if (vdef.get("distilled") is True and raw_tc >= 0.14) else raw_tc
+                raw_tc = float(vdef.get("teacache", 0.0))
+                teacache = 0.0 if (vdef.get("distilled") is True and raw_tc >= 0.14) else raw_tc
             b_strength = float(seg.get("boundary_strength") or vdef.get("boundary_strength", 0.92))
             seg_ref_strength = seg.get("ref_strength")
             char_anchors, ref_paths, resolved_meta = self._collect_segment_character_conditioning_locked(ep_id, seg, max_refs=4)
             prompt = self._build_full_prompt(seg, char_anchors)
+            raw_chunks = seg.get("chunk_prompts") or []
+            chunk_prompts_resolved: List[str] = []
+            style_sfx = strip_cjk(self.state.get("global_style_prompt", "").strip())
+            for ch_item in raw_chunks:
+                txt = str(ch_item.get("prompt") if isinstance(ch_item, dict) else ch_item).strip()
+                if not txt:
+                    continue
+                if contains_cjk(txt):
+                    txt = translate_zh_to_en_prompt(txt, char_anchors)["text_en"]
+                full_ch = strip_cjk(f"{txt}, {style_sfx}" if (style_sfx and style_sfx.lower() not in txt.lower()) else txt)
+                if full_ch:
+                    chunk_prompts_resolved.append(full_ch)
             neg_prompt = self.state.get("negative_prompt", "")
             seg_id = seg["id"]
             seg_title = seg["title"]
@@ -4039,6 +4062,11 @@ class DragonStudioEngine:
         used_first_frame = False
         used_last_frame = False
 
+        chunks_json_path: Optional[Path] = None
+        if chunk_prompts_resolved:
+            chunks_json_path = seg_dir / f"{seg_id}.chunks.json"
+            chunks_json_path.write_text(json.dumps(chunk_prompts_resolved, ensure_ascii=False, indent=2), encoding="utf-8")
+
         if use_real_comfy:
             cmd = [
                 self.comfyui_python,
@@ -4069,10 +4097,30 @@ class DragonStudioEngine:
                 str(cfg),
                 "--seed",
                 str(seed),
+                "--save-tail-latent",
+                str(tmp_tail_lat),
+                "--tail-latent-frames",
+                str(tail_k),
                 "-o",
                 str(tmp_mp4),
             ]
-            if init_first_frame and init_first_frame.is_file():
+            if rolling_enabled:
+                cmd += [
+                    "--init-latents",
+                    str(roll_init),
+                    "--prefix-latents",
+                    str(roll_pref),
+                    "--extend-latents",
+                    str(roll_ext),
+                    "--prefix-noise-aug",
+                    f"{pref_aug:.3f}",
+                ]
+            if chunks_json_path and chunks_json_path.is_file():
+                cmd += ["--chunk-prompts-json", str(chunks_json_path)]
+            if init_first_lat and init_first_lat.is_file():
+                cmd += ["--init-prefix-latent", str(init_first_lat)]
+                used_first_lat = True
+            elif init_first_frame and init_first_frame.is_file():
                 cmd += ["--init-first-frame", str(init_first_frame), "--boundary-strength", str(b_strength)]
                 used_first_frame = True
         else:
@@ -4119,6 +4167,21 @@ class DragonStudioEngine:
                 cmd += ["--vae", self.models["video_vae"]]
             if caps.get("has_max_prompt_tokens"):
                 cmd += ["--max-prompt-tokens", "4096"]
+            if rolling_enabled and caps.get("has_rolling_latents"):
+                cmd += [
+                    "--init-latents",
+                    str(roll_init),
+                    "--prefix-latents",
+                    str(roll_pref),
+                    "--extend-latents",
+                    str(roll_ext),
+                    "--prefix-noise-aug",
+                    f"{pref_aug:.3f}",
+                    "--tail-latent-frames",
+                    str(tail_k),
+                ]
+                if chunks_json_path and chunks_json_path.is_file():
+                    cmd += ["--chunk-prompts-json", str(chunks_json_path)]
 
             # Pass character/stage multi-reference image guides (up to 4) with gentle soft ref-strength
             if ref_paths and caps.get("has_ref_image"):

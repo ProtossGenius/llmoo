@@ -6,15 +6,21 @@
   "negative_prompt": "blurry, lowres, deformed faces, extra limbs, watermark, subtitle burn-in, cartoon, anime, flicker, overexposed white frame, blank screen, frozen frame, distorted hands",
   "video_defaults": {
     "arch": "ltx_video",
-    "width": 512,
-    "height": 320,
-    "fps": 10,
-    "steps": 20,
+    "width": 768,
+    "height": 512,
+    "fps": 24,
+    "steps": 30,
     "distilled": false,
     "scheduler": "euler",
-    "cfg": 3.0,
+    "cfg": 3.5,
     "teacache": 0.0,
-    "boundary_strength": 0.92
+    "boundary_strength": 0.92,
+    "rolling_enabled": true,
+    "rolling_init_latents": 5,
+    "rolling_prefix_latents": 4,
+    "rolling_extend_latents": 4,
+    "prefix_noise_aug": 0.05,
+    "tail_latent_frames": 4
   },
   "voice_presets": [
     {
@@ -351,18 +357,35 @@
       "scene_group": "qingyun_peak",
       "continuity_mode": "ref_only",
       "title": "Shot 01 · Three Years Up — Kicked Off the Alpine Peak",
-      "scene_zh": "At dawn atop a misty Alpine stone cliff, Master Alaric laughs heartily and kicks Lucas Vance down the stone steps while tossing him the crimson betrothal scroll.",
-      "visual_prompt": "Wide dramatic dawn shot atop a misty European Alpine stone terrace high above a golden sea of clouds, 70-year-old Caucasian sage Master Alaric with long silver eyebrows and flowing white beard in a weathered navy wool cloak laughs heartily and playfully kicks 26-year-old Caucasian young man Lucas Vance in a faded ash-grey linen shirt and dark trousers down the ancient stone steps while tossing a red silk betrothal scroll into his hand, dynamic tracking camera following Lucas descending into swirling warm golden mountain mist",
-      "visual_prompt_en": "Wide dramatic dawn shot atop a misty European Alpine stone terrace high above a golden sea of clouds, 70-year-old Caucasian sage Master Alaric with long silver eyebrows and flowing white beard in a weathered navy wool cloak laughs heartily and playfully kicks 26-year-old Caucasian young man Lucas Vance in a faded ash-grey linen shirt and dark trousers down the ancient stone steps while tossing a red silk betrothal scroll into his hand, dynamic tracking camera following Lucas descending into swirling warm golden mountain mist",
-      "prompt": "Wide dramatic dawn shot atop a misty European Alpine stone terrace high above a golden sea of clouds, 70-year-old Caucasian sage Master Alaric with long silver eyebrows and flowing white beard in a weathered navy wool cloak laughs heartily and playfully kicks 26-year-old Caucasian young man Lucas Vance in a faded ash-grey linen shirt and dark trousers down the ancient stone steps while tossing a red silk betrothal scroll into his hand, dynamic tracking camera following Lucas descending into swirling warm golden mountain mist",
+      "scene_zh": "Wide cinematic dawn shot atop a misty European Alpine stone terrace above golden clouds, 70-year-old Caucasian sage Master Alaric with flowing white beard in a weathered navy cloak stands facing 26-year-old ruggedly handsome Caucasian man Lucas Vance in a faded ash-grey linen shirt, warm sunrise rim light, crisp faces, steady camera.",
+      "visual_prompt": "Wide cinematic dawn shot atop a misty European Alpine stone terrace above golden clouds, 70-year-old Caucasian sage Master Alaric with flowing white beard in a weathered navy cloak stands facing 26-year-old ruggedly handsome Caucasian man Lucas Vance in a faded ash-grey linen shirt, warm sunrise rim light, crisp faces, steady camera.",
+      "visual_prompt_en": "Wide cinematic dawn shot atop a misty European Alpine stone terrace above golden clouds, 70-year-old Caucasian sage Master Alaric with flowing white beard in a weathered navy cloak stands facing 26-year-old ruggedly handsome Caucasian man Lucas Vance in a faded ash-grey linen shirt, warm sunrise rim light, crisp faces, steady camera.",
+      "prompt": "Wide cinematic dawn shot atop a misty European Alpine stone terrace above golden clouds, 70-year-old Caucasian sage Master Alaric with flowing white beard in a weathered navy cloak stands facing 26-year-old ruggedly handsome Caucasian man Lucas Vance in a faded ash-grey linen shirt, warm sunrise rim light, crisp faces, steady camera.",
       "characters": [
         "shifu",
         "linxuan"
       ],
-      "frames": 33,
-      "fps": 10,
-      "steps": 20,
-      "seed": 7901
+      "frames": 97,
+      "fps": 24,
+      "steps": 30,
+      "seed": 7901,
+      "chunk_prompts": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 1.38,
+          "prompt": "Wide cinematic dawn shot atop a misty European Alpine stone terrace above golden clouds, 70-year-old Caucasian sage Master Alaric with flowing white beard in a weathered navy cloak stands facing 26-year-old ruggedly handsome Caucasian man Lucas Vance in a faded ash-grey linen shirt, warm sunrise rim light, crisp faces, steady camera."
+        },
+        {
+          "start_sec": 1.38,
+          "end_sec": 2.71,
+          "prompt": "Medium cinematic shot on the misty Alpine stone terrace at golden dawn, Master Alaric laughs heartily and thrusts a red silk betrothal scroll into Lucas Vance's hands, golden clouds drifting gently behind them, crisp facial detail, natural 24fps film motion."
+        },
+        {
+          "start_sec": 2.71,
+          "end_sec": 4.04,
+          "prompt": "Close-medium shot on the sunlit Alpine stone terrace, Lucas Vance catches the red betrothal scroll cleanly, turns his head with a calm confident half-smile and steel-blue eyes glistening in morning sunlight as he steps toward the mountain path, Master Alaric waving warmly behind him."
+        }
+      ]
     },
     {
       "idx": 2,
@@ -370,18 +393,35 @@
       "scene_group": "su_hall",
       "continuity_mode": "ref_only",
       "title": "Shot 02 · Entering the Grand Sterling Marble Hall",
-      "scene_zh": "Inside the chandelier-lit Sterling Estate marble banquet hall, Lucas Vance enters calmly holding the red betrothal parchment as Claire Sterling turns toward him.",
-      "visual_prompt": "Grand cinematic establishing tracking shot inside the opulent chandelier-lit Sterling Estate European marble mansion ballroom, warm golden crystal chandeliers reflecting on polished ivory marble floors, 26-year-old Caucasian young man Lucas Vance in a faded ash-grey linen shirt and dark trousers walks calmly forward holding a red velvet betrothal scroll in stark contrast to affluent tuxedoed guests, 24-year-old graceful Caucasian woman Claire Sterling in a pure-white tailored silk midi dress turns gracefully toward him with surprised hazel eyes",
-      "visual_prompt_en": "Grand cinematic establishing tracking shot inside the opulent chandelier-lit Sterling Estate European marble mansion ballroom, warm golden crystal chandeliers reflecting on polished ivory marble floors, 26-year-old Caucasian young man Lucas Vance in a faded ash-grey linen shirt and dark trousers walks calmly forward holding a red velvet betrothal scroll in stark contrast to affluent tuxedoed guests, 24-year-old graceful Caucasian woman Claire Sterling in a pure-white tailored silk midi dress turns gracefully toward him with surprised hazel eyes",
-      "prompt": "Grand cinematic establishing tracking shot inside the opulent chandelier-lit Sterling Estate European marble mansion ballroom, warm golden crystal chandeliers reflecting on polished ivory marble floors, 26-year-old Caucasian young man Lucas Vance in a faded ash-grey linen shirt and dark trousers walks calmly forward holding a red velvet betrothal scroll in stark contrast to affluent tuxedoed guests, 24-year-old graceful Caucasian woman Claire Sterling in a pure-white tailored silk midi dress turns gracefully toward him with surprised hazel eyes",
+      "scene_zh": "Grand cinematic establishing shot inside the opulent chandelier-lit Sterling Estate European marble ballroom, warm golden crystal chandeliers gleaming on polished white marble floors, 26-year-old Caucasian man Lucas Vance in a faded ash-grey linen shirt steps calmly through the tall double doors holding a red betrothal scroll.",
+      "visual_prompt": "Grand cinematic establishing shot inside the opulent chandelier-lit Sterling Estate European marble ballroom, warm golden crystal chandeliers gleaming on polished white marble floors, 26-year-old Caucasian man Lucas Vance in a faded ash-grey linen shirt steps calmly through the tall double doors holding a red betrothal scroll.",
+      "visual_prompt_en": "Grand cinematic establishing shot inside the opulent chandelier-lit Sterling Estate European marble ballroom, warm golden crystal chandeliers gleaming on polished white marble floors, 26-year-old Caucasian man Lucas Vance in a faded ash-grey linen shirt steps calmly through the tall double doors holding a red betrothal scroll.",
+      "prompt": "Grand cinematic establishing shot inside the opulent chandelier-lit Sterling Estate European marble ballroom, warm golden crystal chandeliers gleaming on polished white marble floors, 26-year-old Caucasian man Lucas Vance in a faded ash-grey linen shirt steps calmly through the tall double doors holding a red betrothal scroll.",
       "characters": [
         "linxuan",
         "suqingxue"
       ],
-      "frames": 33,
-      "fps": 10,
-      "steps": 20,
-      "seed": 7902
+      "frames": 97,
+      "fps": 24,
+      "steps": 30,
+      "seed": 7902,
+      "chunk_prompts": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 1.38,
+          "prompt": "Grand cinematic establishing shot inside the opulent chandelier-lit Sterling Estate European marble ballroom, warm golden crystal chandeliers gleaming on polished white marble floors, 26-year-old Caucasian man Lucas Vance in a faded ash-grey linen shirt steps calmly through the tall double doors holding a red betrothal scroll."
+        },
+        {
+          "start_sec": 1.38,
+          "end_sec": 2.71,
+          "prompt": "Smooth medium tracking shot inside the golden Sterling Estate marble ballroom, Lucas Vance walks steadily forward with composed posture, wealthy European guests in dark tuxedos turning their heads to stare in surprise, sharp photorealistic faces, warm chiaroscuro lighting."
+        },
+        {
+          "start_sec": 2.71,
+          "end_sec": 4.04,
+          "prompt": "Medium close-up inside the chandelier-lit Sterling Estate marble ballroom, 24-year-old graceful Caucasian heiress Claire Sterling with soft chestnut waves in an elegant pure-white silk midi dress looks at Lucas Vance with bright curious eyes and a gentle puzzled expression."
+        }
+      ]
     },
     {
       "idx": 3,
@@ -389,19 +429,36 @@
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
       "title": "Shot 03 · Lady Victoria Flings the Betrothal Scroll",
-      "scene_zh": "Haughty matriarch Lady Victoria snatches the red marriage contract from Lucas Vance, sneers in contempt, and flings it onto the marble floor.",
-      "visual_prompt": "Medium dramatic shot inside the chandelier-lit Sterling Estate marble ballroom, 50-year-old haughty Caucasian aristocratic woman Lady Victoria with an elaborate blonde-streaked updo, emerald necklace, diamond earrings, and royal-purple velvet evening gown with white fur stole snatches the red velvet betrothal scroll from ash-grey linen-clad Lucas Vance, sneers with sharp contempt and aggressively flings the scroll onto the polished marble floor while white-dressed Claire Sterling watches anxiously beside them",
-      "visual_prompt_en": "Medium dramatic shot inside the chandelier-lit Sterling Estate marble ballroom, 50-year-old haughty Caucasian aristocratic woman Lady Victoria with an elaborate blonde-streaked updo, emerald necklace, diamond earrings, and royal-purple velvet evening gown with white fur stole snatches the red velvet betrothal scroll from ash-grey linen-clad Lucas Vance, sneers with sharp contempt and aggressively flings the scroll onto the polished marble floor while white-dressed Claire Sterling watches anxiously beside them",
-      "prompt": "Medium dramatic shot inside the chandelier-lit Sterling Estate marble ballroom, 50-year-old haughty Caucasian aristocratic woman Lady Victoria with an elaborate blonde-streaked updo, emerald necklace, diamond earrings, and royal-purple velvet evening gown with white fur stole snatches the red velvet betrothal scroll from ash-grey linen-clad Lucas Vance, sneers with sharp contempt and aggressively flings the scroll onto the polished marble floor while white-dressed Claire Sterling watches anxiously beside them",
+      "scene_zh": "Medium dramatic shot inside the warm chandelier-lit Sterling Estate marble ballroom, 50-year-old haughty Caucasian aristocratic woman Lady Victoria Sterling in a royal-purple silk evening gown and emerald necklace glares down her nose at Lucas Vance with cold aristocratic disdain, Claire Sterling standing anxiously beside her in a white silk dress.",
+      "visual_prompt": "Medium dramatic shot inside the warm chandelier-lit Sterling Estate marble ballroom, 50-year-old haughty Caucasian aristocratic woman Lady Victoria Sterling in a royal-purple silk evening gown and emerald necklace glares down her nose at Lucas Vance with cold aristocratic disdain, Claire Sterling standing anxiously beside her in a white silk dress.",
+      "visual_prompt_en": "Medium dramatic shot inside the warm chandelier-lit Sterling Estate marble ballroom, 50-year-old haughty Caucasian aristocratic woman Lady Victoria Sterling in a royal-purple silk evening gown and emerald necklace glares down her nose at Lucas Vance with cold aristocratic disdain, Claire Sterling standing anxiously beside her in a white silk dress.",
+      "prompt": "Medium dramatic shot inside the warm chandelier-lit Sterling Estate marble ballroom, 50-year-old haughty Caucasian aristocratic woman Lady Victoria Sterling in a royal-purple silk evening gown and emerald necklace glares down her nose at Lucas Vance with cold aristocratic disdain, Claire Sterling standing anxiously beside her in a white silk dress.",
       "characters": [
         "wangmeifeng",
         "linxuan",
         "suqingxue"
       ],
-      "frames": 41,
-      "fps": 10,
-      "steps": 20,
-      "seed": 7903
+      "frames": 97,
+      "fps": 24,
+      "steps": 30,
+      "seed": 7903,
+      "chunk_prompts": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 1.38,
+          "prompt": "Medium dramatic shot inside the warm chandelier-lit Sterling Estate marble ballroom, 50-year-old haughty Caucasian aristocratic woman Lady Victoria Sterling in a royal-purple silk evening gown and emerald necklace glares down her nose at Lucas Vance with cold aristocratic disdain, Claire Sterling standing anxiously beside her in a white silk dress."
+        },
+        {
+          "start_sec": 1.38,
+          "end_sec": 2.71,
+          "prompt": "Medium dramatic shot in the Sterling Estate marble ballroom, Lady Victoria Sterling sneers sharply and snatches the red betrothal scroll, raising her hand to fling it across the polished marble table with arrogant contempt, crisp Western facial expressions, warm golden lighting."
+        },
+        {
+          "start_sec": 2.71,
+          "end_sec": 4.04,
+          "prompt": "Close-medium reaction shot inside the golden Sterling Estate ballroom, the red betrothal scroll lands on the marble surface as Lady Victoria points imperiously toward the door, while Claire Sterling bites her lip anxiously and Lucas Vance stands completely unruffled with calm steel-blue eyes."
+        }
+      ]
     },
     {
       "idx": 4,
@@ -409,19 +466,36 @@
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
       "title": "Shot 04 · Lord Arthur Suddenly Collapses",
-      "scene_zh": "Chaos erupts as silver-haired patriarch Lord Arthur clutches his chest in agony and collapses onto the leather sofa.",
-      "visual_prompt": "Urgent cinematic push-in shot inside the Sterling Estate marble ballroom, 75-year-old ailing Caucasian silver-haired patriarch Lord Arthur Sterling in a dark burgundy velvet dinner jacket suddenly clutches his chest in acute agony, face pale and glistening with cold sweat as he collapses backward onto a grand tufted leather sofa while white-dressed Claire Sterling rushes desperately to support him and surrounding Western gala guests gasp in alarm",
-      "visual_prompt_en": "Urgent cinematic push-in shot inside the Sterling Estate marble ballroom, 75-year-old ailing Caucasian silver-haired patriarch Lord Arthur Sterling in a dark burgundy velvet dinner jacket suddenly clutches his chest in acute agony, face pale and glistening with cold sweat as he collapses backward onto a grand tufted leather sofa while white-dressed Claire Sterling rushes desperately to support him and surrounding Western gala guests gasp in alarm",
-      "prompt": "Urgent cinematic push-in shot inside the Sterling Estate marble ballroom, 75-year-old ailing Caucasian silver-haired patriarch Lord Arthur Sterling in a dark burgundy velvet dinner jacket suddenly clutches his chest in acute agony, face pale and glistening with cold sweat as he collapses backward onto a grand tufted leather sofa while white-dressed Claire Sterling rushes desperately to support him and surrounding Western gala guests gasp in alarm",
+      "scene_zh": "Dramatic medium shot inside the chandelier-lit Sterling Estate marble ballroom, 75-year-old silver-haired Caucasian patriarch Lord Arthur Sterling in a dark burgundy velvet dinner jacket stands beside a tufted leather sofa, suddenly grimacing and clutching his chest with a pale face.",
+      "visual_prompt": "Dramatic medium shot inside the chandelier-lit Sterling Estate marble ballroom, 75-year-old silver-haired Caucasian patriarch Lord Arthur Sterling in a dark burgundy velvet dinner jacket stands beside a tufted leather sofa, suddenly grimacing and clutching his chest with a pale face.",
+      "visual_prompt_en": "Dramatic medium shot inside the chandelier-lit Sterling Estate marble ballroom, 75-year-old silver-haired Caucasian patriarch Lord Arthur Sterling in a dark burgundy velvet dinner jacket stands beside a tufted leather sofa, suddenly grimacing and clutching his chest with a pale face.",
+      "prompt": "Dramatic medium shot inside the chandelier-lit Sterling Estate marble ballroom, 75-year-old silver-haired Caucasian patriarch Lord Arthur Sterling in a dark burgundy velvet dinner jacket stands beside a tufted leather sofa, suddenly grimacing and clutching his chest with a pale face.",
       "characters": [
         "suzhennan",
         "suqingxue",
         "crowd"
       ],
-      "frames": 33,
-      "fps": 10,
-      "steps": 20,
-      "seed": 7904
+      "frames": 97,
+      "fps": 24,
+      "steps": 30,
+      "seed": 7904,
+      "chunk_prompts": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 1.38,
+          "prompt": "Dramatic medium shot inside the chandelier-lit Sterling Estate marble ballroom, 75-year-old silver-haired Caucasian patriarch Lord Arthur Sterling in a dark burgundy velvet dinner jacket stands beside a tufted leather sofa, suddenly grimacing and clutching his chest with a pale face."
+        },
+        {
+          "start_sec": 1.38,
+          "end_sec": 2.71,
+          "prompt": "Urgent medium push-in inside the Sterling Estate ballroom, Lord Arthur Sterling staggers weakly and sinks back onto the grand leather sofa gasping for air, his hand gripping his burgundy lapel, warm chandelier light highlighting his pale brow."
+        },
+        {
+          "start_sec": 2.71,
+          "end_sec": 4.04,
+          "prompt": "Close-medium urgent shot beside the leather sofa in the Sterling Estate ballroom, Claire Sterling in her white silk dress rushes to her grandfather's side holding his shoulder in panic while wealthy guests gather behind them in alarm."
+        }
+      ]
     },
     {
       "idx": 5,
@@ -429,19 +503,36 @@
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
       "title": "Shot 05 · Dr. Marcus Thorne Boasts One Shot Will Cure Him",
-      "scene_zh": "Arrogant cardiologist Dr. Marcus Thorne parts the crowd carrying a silver medical case and holds up a gleaming syringe.",
-      "visual_prompt": "Medium tracking shot across the chandelier-lit Sterling Estate ballroom, 32-year-old arrogant Caucasian male cardiologist Dr. Marcus Thorne with slicked-back light-brown hair, gold-rimmed spectacles, and crisp white medical coat over a navy suit and red tie strides proudly through the parted Western crowd carrying a gleaming silver medical case, adjusting his glasses and raising a shining syringe with a smug boastful grin",
-      "visual_prompt_en": "Medium tracking shot across the chandelier-lit Sterling Estate ballroom, 32-year-old arrogant Caucasian male cardiologist Dr. Marcus Thorne with slicked-back light-brown hair, gold-rimmed spectacles, and crisp white medical coat over a navy suit and red tie strides proudly through the parted Western crowd carrying a gleaming silver medical case, adjusting his glasses and raising a shining syringe with a smug boastful grin",
-      "prompt": "Medium tracking shot across the chandelier-lit Sterling Estate ballroom, 32-year-old arrogant Caucasian male cardiologist Dr. Marcus Thorne with slicked-back light-brown hair, gold-rimmed spectacles, and crisp white medical coat over a navy suit and red tie strides proudly through the parted Western crowd carrying a gleaming silver medical case, adjusting his glasses and raising a shining syringe with a smug boastful grin",
+      "scene_zh": "Medium tracking shot across the chandelier-lit Sterling Estate marble ballroom, 32-year-old arrogant Caucasian male cardiologist Dr. Marcus Thorne with slicked-back blond hair, gold-rimmed glasses, and a crisp white medical coat over a navy suit strides confidently toward the sofa.",
+      "visual_prompt": "Medium tracking shot across the chandelier-lit Sterling Estate marble ballroom, 32-year-old arrogant Caucasian male cardiologist Dr. Marcus Thorne with slicked-back blond hair, gold-rimmed glasses, and a crisp white medical coat over a navy suit strides confidently toward the sofa.",
+      "visual_prompt_en": "Medium tracking shot across the chandelier-lit Sterling Estate marble ballroom, 32-year-old arrogant Caucasian male cardiologist Dr. Marcus Thorne with slicked-back blond hair, gold-rimmed glasses, and a crisp white medical coat over a navy suit strides confidently toward the sofa.",
+      "prompt": "Medium tracking shot across the chandelier-lit Sterling Estate marble ballroom, 32-year-old arrogant Caucasian male cardiologist Dr. Marcus Thorne with slicked-back blond hair, gold-rimmed glasses, and a crisp white medical coat over a navy suit strides confidently toward the sofa.",
       "characters": [
         "zhaomingcheng",
         "wangmeifeng",
         "crowd"
       ],
-      "frames": 41,
-      "fps": 10,
-      "steps": 20,
-      "seed": 7905
+      "frames": 97,
+      "fps": 24,
+      "steps": 30,
+      "seed": 7905,
+      "chunk_prompts": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 1.38,
+          "prompt": "Medium tracking shot across the chandelier-lit Sterling Estate marble ballroom, 32-year-old arrogant Caucasian male cardiologist Dr. Marcus Thorne with slicked-back blond hair, gold-rimmed glasses, and a crisp white medical coat over a navy suit strides confidently toward the sofa."
+        },
+        {
+          "start_sec": 1.38,
+          "end_sec": 2.71,
+          "prompt": "Medium close-up beside the ballroom sofa, Dr. Marcus Thorne adjusts his gold-rimmed glasses with a smug theatrical smirk and opens a sleek silver medical case, lifting a gleaming glass syringe into the golden chandelier light."
+        },
+        {
+          "start_sec": 2.71,
+          "end_sec": 4.04,
+          "prompt": "Medium two-shot in the Sterling Estate ballroom, Dr. Marcus Thorne holds up the gleaming syringe boastfully while Lady Victoria Sterling in her purple evening gown smiles eagerly and gestures for him to treat Lord Arthur."
+        }
+      ]
     },
     {
       "idx": 6,
@@ -449,19 +540,36 @@
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
       "title": "Shot 06 · Lucas Warns That Injection Will Kill Him",
-      "scene_zh": "Lucas steps forward and grips Dr. Thorne's wrist warning the shot is fatal, while Lady Victoria screams at him in outrage.",
-      "visual_prompt": "Tense dramatic medium two-shot beside the sofa in the Sterling Estate marble ballroom, 26-year-old Caucasian Lucas Vance in a faded ash-grey linen shirt steps forward with piercing solemn blue eyes and firmly grips white-coated Dr. Marcus Thorne's raised syringe wrist to stop him, while purple-gowned Lady Victoria furiously points at Lucas's face shouting in outrage as Dr. Thorne smirks disdainfully",
-      "visual_prompt_en": "Tense dramatic medium two-shot beside the sofa in the Sterling Estate marble ballroom, 26-year-old Caucasian Lucas Vance in a faded ash-grey linen shirt steps forward with piercing solemn blue eyes and firmly grips white-coated Dr. Marcus Thorne's raised syringe wrist to stop him, while purple-gowned Lady Victoria furiously points at Lucas's face shouting in outrage as Dr. Thorne smirks disdainfully",
-      "prompt": "Tense dramatic medium two-shot beside the sofa in the Sterling Estate marble ballroom, 26-year-old Caucasian Lucas Vance in a faded ash-grey linen shirt steps forward with piercing solemn blue eyes and firmly grips white-coated Dr. Marcus Thorne's raised syringe wrist to stop him, while purple-gowned Lady Victoria furiously points at Lucas's face shouting in outrage as Dr. Thorne smirks disdainfully",
+      "scene_zh": "Tense dramatic medium two-shot beside the leather sofa in the Sterling Estate marble ballroom, 26-year-old Caucasian man Lucas Vance in a faded ash-grey linen shirt steps forward calmly and raises one hand to halt Dr. Marcus Thorne, sharp piercing steel-blue eyes.",
+      "visual_prompt": "Tense dramatic medium two-shot beside the leather sofa in the Sterling Estate marble ballroom, 26-year-old Caucasian man Lucas Vance in a faded ash-grey linen shirt steps forward calmly and raises one hand to halt Dr. Marcus Thorne, sharp piercing steel-blue eyes.",
+      "visual_prompt_en": "Tense dramatic medium two-shot beside the leather sofa in the Sterling Estate marble ballroom, 26-year-old Caucasian man Lucas Vance in a faded ash-grey linen shirt steps forward calmly and raises one hand to halt Dr. Marcus Thorne, sharp piercing steel-blue eyes.",
+      "prompt": "Tense dramatic medium two-shot beside the leather sofa in the Sterling Estate marble ballroom, 26-year-old Caucasian man Lucas Vance in a faded ash-grey linen shirt steps forward calmly and raises one hand to halt Dr. Marcus Thorne, sharp piercing steel-blue eyes.",
       "characters": [
         "linxuan",
         "zhaomingcheng",
         "wangmeifeng"
       ],
-      "frames": 41,
-      "fps": 10,
-      "steps": 20,
-      "seed": 7906
+      "frames": 97,
+      "fps": 24,
+      "steps": 30,
+      "seed": 7906,
+      "chunk_prompts": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 1.38,
+          "prompt": "Tense dramatic medium two-shot beside the leather sofa in the Sterling Estate marble ballroom, 26-year-old Caucasian man Lucas Vance in a faded ash-grey linen shirt steps forward calmly and raises one hand to halt Dr. Marcus Thorne, sharp piercing steel-blue eyes."
+        },
+        {
+          "start_sec": 1.38,
+          "end_sec": 2.71,
+          "prompt": "Close-medium shot of Lucas Vance speaking firmly with composed urgency under warm chandelier light, gesturing toward the pale patriarch on the sofa while Dr. Marcus Thorne freezes with his syringe raised in annoyed disbelief."
+        },
+        {
+          "start_sec": 2.71,
+          "end_sec": 4.04,
+          "prompt": "Dramatic medium shot in the Sterling Estate ballroom, Lady Victoria Sterling in her royal-purple gown steps between them glaring furiously at Lucas Vance, while Dr. Marcus Thorne scoffs condescendingly behind his gold spectacles."
+        }
+      ]
     },
     {
       "idx": 7,
@@ -469,18 +577,35 @@
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
       "title": "Shot 07 · False Awakening After the Injection",
-      "scene_zh": "Dr. Thorne shoves Lucas aside and injects Lord Arthur; moments later the elder's eyes snap wide open in a false revival.",
-      "visual_prompt": "Dramatic close-medium shot beside the marble ballroom sofa, arrogant white-coated Caucasian doctor Dr. Marcus Thorne shoves Lucas Vance aside and injects the gleaming syringe into burgundy-jacketed patriarch Lord Arthur Sterling's arm, moments later the pale silver-haired elder's eyes snap open unnaturally wide as he gasps sharply and lurches upright under tense golden chandelier lighting",
-      "visual_prompt_en": "Dramatic close-medium shot beside the marble ballroom sofa, arrogant white-coated Caucasian doctor Dr. Marcus Thorne shoves Lucas Vance aside and injects the gleaming syringe into burgundy-jacketed patriarch Lord Arthur Sterling's arm, moments later the pale silver-haired elder's eyes snap open unnaturally wide as he gasps sharply and lurches upright under tense golden chandelier lighting",
-      "prompt": "Dramatic close-medium shot beside the marble ballroom sofa, arrogant white-coated Caucasian doctor Dr. Marcus Thorne shoves Lucas Vance aside and injects the gleaming syringe into burgundy-jacketed patriarch Lord Arthur Sterling's arm, moments later the pale silver-haired elder's eyes snap open unnaturally wide as he gasps sharply and lurches upright under tense golden chandelier lighting",
+      "scene_zh": "Close-medium dramatic shot beside the marble ballroom sofa, arrogant white-coated Caucasian doctor Dr. Marcus Thorne brushes past Lucas with a smug grin and leans calmly toward Lord Arthur Sterling holding the gleaming glass syringe.",
+      "visual_prompt": "Close-medium dramatic shot beside the marble ballroom sofa, arrogant white-coated Caucasian doctor Dr. Marcus Thorne brushes past Lucas with a smug grin and leans calmly toward Lord Arthur Sterling holding the gleaming glass syringe.",
+      "visual_prompt_en": "Close-medium dramatic shot beside the marble ballroom sofa, arrogant white-coated Caucasian doctor Dr. Marcus Thorne brushes past Lucas with a smug grin and leans calmly toward Lord Arthur Sterling holding the gleaming glass syringe.",
+      "prompt": "Close-medium dramatic shot beside the marble ballroom sofa, arrogant white-coated Caucasian doctor Dr. Marcus Thorne brushes past Lucas with a smug grin and leans calmly toward Lord Arthur Sterling holding the gleaming glass syringe.",
       "characters": [
         "zhaomingcheng",
         "suzhennan"
       ],
-      "frames": 33,
-      "fps": 10,
-      "steps": 20,
-      "seed": 7907
+      "frames": 97,
+      "fps": 24,
+      "steps": 30,
+      "seed": 7907,
+      "chunk_prompts": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 1.38,
+          "prompt": "Close-medium dramatic shot beside the marble ballroom sofa, arrogant white-coated Caucasian doctor Dr. Marcus Thorne brushes past Lucas with a smug grin and leans calmly toward Lord Arthur Sterling holding the gleaming glass syringe."
+        },
+        {
+          "start_sec": 1.38,
+          "end_sec": 2.71,
+          "prompt": "Tight medium shot in the golden Sterling Estate ballroom, Dr. Marcus Thorne administers the injection carefully into Lord Arthur Sterling's forearm and steps back with triumphant self-satisfaction, adjusting his white coat."
+        },
+        {
+          "start_sec": 2.71,
+          "end_sec": 4.04,
+          "prompt": "Close-up on the leather sofa inside the Sterling Estate ballroom, 75-year-old silver-haired Lord Arthur Sterling slowly opens his eyes and blinks in bewildered relief as a faint flush returns to his cheeks."
+        }
+      ]
     },
     {
       "idx": 8,
@@ -488,20 +613,37 @@
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
       "title": "Shot 08 · The Crowd Mocks Lucas as a Fraud",
-      "scene_zh": "Relieved guests applaud Dr. Thorne and laugh scornfully at Lucas, who stands completely unmoved.",
-      "visual_prompt": "Wide reaction shot across the grand Sterling Estate European marble ballroom, wealthy Western relatives in tuxedos and evening gowns burst into relieved applause and mocking laughter pointing scornfully at Lucas Vance, purple-gowned Lady Victoria beams proudly beside smug white-coated Dr. Marcus Thorne, while ash-grey linen-clad Lucas Vance stands utterly composed with hands behind his back",
-      "visual_prompt_en": "Wide reaction shot across the grand Sterling Estate European marble ballroom, wealthy Western relatives in tuxedos and evening gowns burst into relieved applause and mocking laughter pointing scornfully at Lucas Vance, purple-gowned Lady Victoria beams proudly beside smug white-coated Dr. Marcus Thorne, while ash-grey linen-clad Lucas Vance stands utterly composed with hands behind his back",
-      "prompt": "Wide reaction shot across the grand Sterling Estate European marble ballroom, wealthy Western relatives in tuxedos and evening gowns burst into relieved applause and mocking laughter pointing scornfully at Lucas Vance, purple-gowned Lady Victoria beams proudly beside smug white-coated Dr. Marcus Thorne, while ash-grey linen-clad Lucas Vance stands utterly composed with hands behind his back",
+      "scene_zh": "Wide reaction shot across the grand chandelier-lit Sterling Estate marble ballroom, wealthy Western relatives in dark tuxedos and evening gowns break into warm applause and relieved smiles around the sofa.",
+      "visual_prompt": "Wide reaction shot across the grand chandelier-lit Sterling Estate marble ballroom, wealthy Western relatives in dark tuxedos and evening gowns break into warm applause and relieved smiles around the sofa.",
+      "visual_prompt_en": "Wide reaction shot across the grand chandelier-lit Sterling Estate marble ballroom, wealthy Western relatives in dark tuxedos and evening gowns break into warm applause and relieved smiles around the sofa.",
+      "prompt": "Wide reaction shot across the grand chandelier-lit Sterling Estate marble ballroom, wealthy Western relatives in dark tuxedos and evening gowns break into warm applause and relieved smiles around the sofa.",
       "characters": [
         "crowd",
         "zhaomingcheng",
         "wangmeifeng",
         "linxuan"
       ],
-      "frames": 41,
-      "fps": 10,
-      "steps": 20,
-      "seed": 7908
+      "frames": 97,
+      "fps": 24,
+      "steps": 30,
+      "seed": 7908,
+      "chunk_prompts": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 1.38,
+          "prompt": "Wide reaction shot across the grand chandelier-lit Sterling Estate marble ballroom, wealthy Western relatives in dark tuxedos and evening gowns break into warm applause and relieved smiles around the sofa."
+        },
+        {
+          "start_sec": 1.38,
+          "end_sec": 2.71,
+          "prompt": "Medium shot in the Sterling Estate ballroom, Dr. Marcus Thorne in his white medical coat raises his chin proudly accepting the applause while Lady Victoria Sterling in her purple gown laughs mockingly toward Lucas Vance."
+        },
+        {
+          "start_sec": 2.71,
+          "end_sec": 4.04,
+          "prompt": "Medium reaction shot inside the golden ballroom, smug guests point and laugh dismissively at Lucas Vance, who stands completely motionless in his ash-grey linen shirt with calm unbothered eyes."
+        }
+      ]
     },
     {
       "idx": 9,
@@ -509,17 +651,34 @@
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
       "title": "Shot 09 · Lucas Shrugs and Counts Down 3, 2, 1",
-      "scene_zh": "Under dramatic rim lighting, Lucas shrugs calmly, lifts his right hand, and folds down three fingers: three, two, one.",
-      "visual_prompt": "Intense cinematic slow push-in close-medium shot of 26-year-old Caucasian Lucas Vance in a faded ash-grey linen shirt under dramatic chiaroscuro chandelier rim lighting, calmly shrugging his shoulders with cold amusement, raising his right hand and deliberately folding three fingers down one by one in an ominous unhurried countdown",
-      "visual_prompt_en": "Intense cinematic slow push-in close-medium shot of 26-year-old Caucasian Lucas Vance in a faded ash-grey linen shirt under dramatic chiaroscuro chandelier rim lighting, calmly shrugging his shoulders with cold amusement, raising his right hand and deliberately folding three fingers down one by one in an ominous unhurried countdown",
-      "prompt": "Intense cinematic slow push-in close-medium shot of 26-year-old Caucasian Lucas Vance in a faded ash-grey linen shirt under dramatic chiaroscuro chandelier rim lighting, calmly shrugging his shoulders with cold amusement, raising his right hand and deliberately folding three fingers down one by one in an ominous unhurried countdown",
+      "scene_zh": "Slow cinematic push-in medium close-up of 26-year-old Caucasian man Lucas Vance in a faded ash-grey linen shirt under dramatic warm golden chandelier light, calmly shrugging his shoulders with an understated knowing gaze.",
+      "visual_prompt": "Slow cinematic push-in medium close-up of 26-year-old Caucasian man Lucas Vance in a faded ash-grey linen shirt under dramatic warm golden chandelier light, calmly shrugging his shoulders with an understated knowing gaze.",
+      "visual_prompt_en": "Slow cinematic push-in medium close-up of 26-year-old Caucasian man Lucas Vance in a faded ash-grey linen shirt under dramatic warm golden chandelier light, calmly shrugging his shoulders with an understated knowing gaze.",
+      "prompt": "Slow cinematic push-in medium close-up of 26-year-old Caucasian man Lucas Vance in a faded ash-grey linen shirt under dramatic warm golden chandelier light, calmly shrugging his shoulders with an understated knowing gaze.",
       "characters": [
         "linxuan"
       ],
-      "frames": 33,
-      "fps": 10,
-      "steps": 20,
-      "seed": 7909
+      "frames": 97,
+      "fps": 24,
+      "steps": 30,
+      "seed": 7909,
+      "chunk_prompts": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 1.38,
+          "prompt": "Slow cinematic push-in medium close-up of 26-year-old Caucasian man Lucas Vance in a faded ash-grey linen shirt under dramatic warm golden chandelier light, calmly shrugging his shoulders with an understated knowing gaze."
+        },
+        {
+          "start_sec": 1.38,
+          "end_sec": 2.71,
+          "prompt": "Intense close-up of Lucas Vance in the golden Sterling Estate ballroom, he slowly raises his right hand holding up three fingers, then lowers one finger to two, sharp steel-blue eyes locked steadily on the camera."
+        },
+        {
+          "start_sec": 2.71,
+          "end_sec": 4.04,
+          "prompt": "Tight cinematic close-up of Lucas Vance lowering his final finger to one with cool effortless authority, subtle golden rim light tracing his chiseled jawline and calm lips."
+        }
+      ]
     },
     {
       "idx": 10,
@@ -527,19 +686,36 @@
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
       "title": "Shot 10 · Lord Arthur Coughs Black Blood — Dr. Thorne Panics",
-      "scene_zh": "On 'one', Lord Arthur convulses and coughs up dark blood, collapsing unconscious as Dr. Thorne drops his syringe in terror.",
-      "visual_prompt": "High-drama chaotic medium shot inside the Sterling Estate marble ballroom, silver-haired Caucasian patriarch Lord Arthur Sterling in his dark burgundy velvet dinner jacket violently convulses, spits dark blood onto the polished marble floor and collapses unconscious, arrogant white-coated Dr. Marcus Thorne drops his silver syringe and scrambles backward onto the floor trembling in sheer panic while white-dressed Claire Sterling cries out desperately",
-      "visual_prompt_en": "High-drama chaotic medium shot inside the Sterling Estate marble ballroom, silver-haired Caucasian patriarch Lord Arthur Sterling in his dark burgundy velvet dinner jacket violently convulses, spits dark blood onto the polished marble floor and collapses unconscious, arrogant white-coated Dr. Marcus Thorne drops his silver syringe and scrambles backward onto the floor trembling in sheer panic while white-dressed Claire Sterling cries out desperately",
-      "prompt": "High-drama chaotic medium shot inside the Sterling Estate marble ballroom, silver-haired Caucasian patriarch Lord Arthur Sterling in his dark burgundy velvet dinner jacket violently convulses, spits dark blood onto the polished marble floor and collapses unconscious, arrogant white-coated Dr. Marcus Thorne drops his silver syringe and scrambles backward onto the floor trembling in sheer panic while white-dressed Claire Sterling cries out desperately",
+      "scene_zh": "High-drama medium shot beside the leather sofa in the Sterling Estate marble ballroom, silver-haired patriarch Lord Arthur Sterling suddenly arches forward clutching his chest in violent pain, face turning pale.",
+      "visual_prompt": "High-drama medium shot beside the leather sofa in the Sterling Estate marble ballroom, silver-haired patriarch Lord Arthur Sterling suddenly arches forward clutching his chest in violent pain, face turning pale.",
+      "visual_prompt_en": "High-drama medium shot beside the leather sofa in the Sterling Estate marble ballroom, silver-haired patriarch Lord Arthur Sterling suddenly arches forward clutching his chest in violent pain, face turning pale.",
+      "prompt": "High-drama medium shot beside the leather sofa in the Sterling Estate marble ballroom, silver-haired patriarch Lord Arthur Sterling suddenly arches forward clutching his chest in violent pain, face turning pale.",
       "characters": [
         "suzhennan",
         "zhaomingcheng",
         "suqingxue"
       ],
-      "frames": 41,
-      "fps": 10,
-      "steps": 20,
-      "seed": 7910
+      "frames": 97,
+      "fps": 24,
+      "steps": 30,
+      "seed": 7910,
+      "chunk_prompts": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 1.38,
+          "prompt": "High-drama medium shot beside the leather sofa in the Sterling Estate marble ballroom, silver-haired patriarch Lord Arthur Sterling suddenly arches forward clutching his chest in violent pain, face turning pale."
+        },
+        {
+          "start_sec": 1.38,
+          "end_sec": 2.71,
+          "prompt": "Dramatic close-medium shot in the Sterling Estate ballroom, Lord Arthur Sterling slumps unconscious back onto the leather sofa while Dr. Marcus Thorne's face drains of color, his gold spectacles slipping as he backs away in panic."
+        },
+        {
+          "start_sec": 2.71,
+          "end_sec": 4.04,
+          "prompt": "Urgent medium shot inside the golden ballroom, Claire Sterling in her white silk dress cries out clutching her grandfather's hand as shocked aristocratic guests recoil in chaos behind her."
+        }
+      ]
     },
     {
       "idx": 11,
@@ -547,19 +723,36 @@
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
       "title": "Shot 11 · Claire & the Family Kneel Begging Lucas to Save Him",
-      "scene_zh": "Tearful Claire drops onto both knees before Lucas pleading for help as panicked estate guests kneel behind her.",
-      "visual_prompt": "Emotional low-angle dramatic shot inside the grand Sterling Estate marble ballroom, 24-year-old graceful Caucasian Claire Sterling in her pure-white silk midi dress drops onto both knees directly before ash-grey linen-clad Lucas Vance with glistening tears streaming down her cheeks, panicked Western aristocratic relatives kneel behind her pleading desperately while Lucas Vance gazes down with calm authority",
-      "visual_prompt_en": "Emotional low-angle dramatic shot inside the grand Sterling Estate marble ballroom, 24-year-old graceful Caucasian Claire Sterling in her pure-white silk midi dress drops onto both knees directly before ash-grey linen-clad Lucas Vance with glistening tears streaming down her cheeks, panicked Western aristocratic relatives kneel behind her pleading desperately while Lucas Vance gazes down with calm authority",
-      "prompt": "Emotional low-angle dramatic shot inside the grand Sterling Estate marble ballroom, 24-year-old graceful Caucasian Claire Sterling in her pure-white silk midi dress drops onto both knees directly before ash-grey linen-clad Lucas Vance with glistening tears streaming down her cheeks, panicked Western aristocratic relatives kneel behind her pleading desperately while Lucas Vance gazes down with calm authority",
+      "scene_zh": "Emotional low-angle dramatic shot inside the chandelier-lit Sterling Estate marble ballroom, 24-year-old Caucasian heiress Claire Sterling in her white silk dress drops gracefully onto her knees on the marble floor looking up at Lucas Vance with tearful eyes.",
+      "visual_prompt": "Emotional low-angle dramatic shot inside the chandelier-lit Sterling Estate marble ballroom, 24-year-old Caucasian heiress Claire Sterling in her white silk dress drops gracefully onto her knees on the marble floor looking up at Lucas Vance with tearful eyes.",
+      "visual_prompt_en": "Emotional low-angle dramatic shot inside the chandelier-lit Sterling Estate marble ballroom, 24-year-old Caucasian heiress Claire Sterling in her white silk dress drops gracefully onto her knees on the marble floor looking up at Lucas Vance with tearful eyes.",
+      "prompt": "Emotional low-angle dramatic shot inside the chandelier-lit Sterling Estate marble ballroom, 24-year-old Caucasian heiress Claire Sterling in her white silk dress drops gracefully onto her knees on the marble floor looking up at Lucas Vance with tearful eyes.",
       "characters": [
         "suqingxue",
         "crowd",
         "linxuan"
       ],
-      "frames": 41,
-      "fps": 10,
-      "steps": 20,
-      "seed": 7911
+      "frames": 97,
+      "fps": 24,
+      "steps": 30,
+      "seed": 7911,
+      "chunk_prompts": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 1.38,
+          "prompt": "Emotional low-angle dramatic shot inside the chandelier-lit Sterling Estate marble ballroom, 24-year-old Caucasian heiress Claire Sterling in her white silk dress drops gracefully onto her knees on the marble floor looking up at Lucas Vance with tearful eyes."
+        },
+        {
+          "start_sec": 1.38,
+          "end_sec": 2.71,
+          "prompt": "Dramatic medium wide shot in the Sterling Estate ballroom, Claire Sterling clasps her hands pleadingly while stunned Sterling family elders kneel behind her on the polished marble floor begging for help."
+        },
+        {
+          "start_sec": 2.71,
+          "end_sec": 4.04,
+          "prompt": "Close-medium low-angle shot of 26-year-old Caucasian Lucas Vance in his faded ash-grey linen shirt looking down at Claire Sterling with softening resolve, his expression turning deeply serious as he steps forward."
+        }
+      ]
     },
     {
       "idx": 12,
@@ -567,18 +760,35 @@
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
       "title": "Shot 12 · Lucas Performs the Nine Golden Needles Revival",
-      "scene_zh": "With solemn focus, Lucas unrolls his pouch and places nine gleaming golden needles, restoring Lord Arthur's breath and color.",
-      "visual_prompt": "Heroic intense close-medium shot inside the Sterling Estate ballroom, ash-grey linen-clad Caucasian Lucas Vance's expression turns razor-sharp and focused as he unrolls a weathered leather needle pouch and swiftly places nine gleaming golden acupuncture needles with surgical precision onto dark-burgundy velvet-jacketed patriarch Lord Arthur Sterling's chest, subtle warm golden light shimmering as Lord Arthur regains healthy rosy complexion and breathes steadily awake",
-      "visual_prompt_en": "Heroic intense close-medium shot inside the Sterling Estate ballroom, ash-grey linen-clad Caucasian Lucas Vance's expression turns razor-sharp and focused as he unrolls a weathered leather needle pouch and swiftly places nine gleaming golden acupuncture needles with surgical precision onto dark-burgundy velvet-jacketed patriarch Lord Arthur Sterling's chest, subtle warm golden light shimmering as Lord Arthur regains healthy rosy complexion and breathes steadily awake",
-      "prompt": "Heroic intense close-medium shot inside the Sterling Estate ballroom, ash-grey linen-clad Caucasian Lucas Vance's expression turns razor-sharp and focused as he unrolls a weathered leather needle pouch and swiftly places nine gleaming golden acupuncture needles with surgical precision onto dark-burgundy velvet-jacketed patriarch Lord Arthur Sterling's chest, subtle warm golden light shimmering as Lord Arthur regains healthy rosy complexion and breathes steadily awake",
+      "scene_zh": "Heroic close-medium shot beside the leather sofa in the Sterling Estate ballroom, Lucas Vance opens a slim leather case with intense focused eyes, lifting gleaming golden acupuncture needles catching warm chandelier reflections.",
+      "visual_prompt": "Heroic close-medium shot beside the leather sofa in the Sterling Estate ballroom, Lucas Vance opens a slim leather case with intense focused eyes, lifting gleaming golden acupuncture needles catching warm chandelier reflections.",
+      "visual_prompt_en": "Heroic close-medium shot beside the leather sofa in the Sterling Estate ballroom, Lucas Vance opens a slim leather case with intense focused eyes, lifting gleaming golden acupuncture needles catching warm chandelier reflections.",
+      "prompt": "Heroic close-medium shot beside the leather sofa in the Sterling Estate ballroom, Lucas Vance opens a slim leather case with intense focused eyes, lifting gleaming golden acupuncture needles catching warm chandelier reflections.",
       "characters": [
         "linxuan",
         "suzhennan"
       ],
-      "frames": 41,
-      "fps": 10,
-      "steps": 20,
-      "seed": 7912
+      "frames": 97,
+      "fps": 24,
+      "steps": 30,
+      "seed": 7912,
+      "chunk_prompts": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 1.38,
+          "prompt": "Heroic close-medium shot beside the leather sofa in the Sterling Estate ballroom, Lucas Vance opens a slim leather case with intense focused eyes, lifting gleaming golden acupuncture needles catching warm chandelier reflections."
+        },
+        {
+          "start_sec": 1.38,
+          "end_sec": 2.71,
+          "prompt": "Precise cinematic close-medium shot in the golden ballroom, Lucas Vance places the gleaming golden acupuncture needles with swift masterful poise onto Lord Arthur Sterling's collarbone and wrist, warm golden light softly gleaming."
+        },
+        {
+          "start_sec": 2.71,
+          "end_sec": 4.04,
+          "prompt": "Warm triumphant close-medium shot beside the sofa, Lord Arthur Sterling draws a deep steady breath, opens his clear bright eyes with healthy color returning to his face, and grasps Lucas Vance's hand in deep gratitude."
+        }
+      ]
     },
     {
       "idx": 13,
@@ -586,18 +796,35 @@
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
       "title": "Shot 13 · Lady Victoria Slaps a Five-Million Check on Lucas",
-      "scene_zh": "Seeing Lord Arthur safe, Lady Victoria turns ungrateful again, flinging a five-million-dollar check at Lucas's chest to drive him out.",
-      "visual_prompt": "Sharp dramatic medium shot in the opulent Sterling Estate marble ballroom, 50-year-old purple-gowned Caucasian matriarch Lady Victoria Sterling with emerald necklace instantly turns ungrateful and haughty again, rips a five-million-dollar bank check and aggressively slaps and flings it against ash-grey linen-clad Lucas Vance's chest with a sneering dismissive glare",
-      "visual_prompt_en": "Sharp dramatic medium shot in the opulent Sterling Estate marble ballroom, 50-year-old purple-gowned Caucasian matriarch Lady Victoria Sterling with emerald necklace instantly turns ungrateful and haughty again, rips a five-million-dollar bank check and aggressively slaps and flings it against ash-grey linen-clad Lucas Vance's chest with a sneering dismissive glare",
-      "prompt": "Sharp dramatic medium shot in the opulent Sterling Estate marble ballroom, 50-year-old purple-gowned Caucasian matriarch Lady Victoria Sterling with emerald necklace instantly turns ungrateful and haughty again, rips a five-million-dollar bank check and aggressively slaps and flings it against ash-grey linen-clad Lucas Vance's chest with a sneering dismissive glare",
+      "scene_zh": "Sharp dramatic medium shot in the opulent Sterling Estate marble ballroom, 50-year-old Caucasian matriarch Lady Victoria Sterling in her royal-purple evening gown marches forward with a cold ungrateful sneer, pulling a crisp checkbook from her clutch.",
+      "visual_prompt": "Sharp dramatic medium shot in the opulent Sterling Estate marble ballroom, 50-year-old Caucasian matriarch Lady Victoria Sterling in her royal-purple evening gown marches forward with a cold ungrateful sneer, pulling a crisp checkbook from her clutch.",
+      "visual_prompt_en": "Sharp dramatic medium shot in the opulent Sterling Estate marble ballroom, 50-year-old Caucasian matriarch Lady Victoria Sterling in her royal-purple evening gown marches forward with a cold ungrateful sneer, pulling a crisp checkbook from her clutch.",
+      "prompt": "Sharp dramatic medium shot in the opulent Sterling Estate marble ballroom, 50-year-old Caucasian matriarch Lady Victoria Sterling in her royal-purple evening gown marches forward with a cold ungrateful sneer, pulling a crisp checkbook from her clutch.",
       "characters": [
         "wangmeifeng",
         "linxuan"
       ],
-      "frames": 41,
-      "fps": 10,
-      "steps": 20,
-      "seed": 7913
+      "frames": 97,
+      "fps": 24,
+      "steps": 30,
+      "seed": 7913,
+      "chunk_prompts": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 1.38,
+          "prompt": "Sharp dramatic medium shot in the opulent Sterling Estate marble ballroom, 50-year-old Caucasian matriarch Lady Victoria Sterling in her royal-purple evening gown marches forward with a cold ungrateful sneer, pulling a crisp checkbook from her clutch."
+        },
+        {
+          "start_sec": 1.38,
+          "end_sec": 2.71,
+          "prompt": "Medium dramatic shot inside the golden ballroom, Lady Victoria Sterling tears out a five-million-dollar check and slaps it arrogantly against Lucas Vance's chest, her emerald necklace glinting under the chandelier."
+        },
+        {
+          "start_sec": 2.71,
+          "end_sec": 4.04,
+          "prompt": "Close-medium reaction shot inside the Sterling Estate ballroom, the check flutters down toward the marble floor as Lucas Vance stands tall with icy amused composure, not even glancing at the money."
+        }
+      ]
     },
     {
       "idx": 14,
@@ -605,18 +832,35 @@
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
       "title": "Shot 14 · Crimson-Gowned Scarlett Storms In & Kicks Lady Victoria Aside",
-      "scene_zh": "The massive double doors blast open as Scarlett Beaumont in a flowing crimson evening gown storms in and kicks Lady Victoria sprawling across the marble.",
-      "visual_prompt": "Explosive cinematic action entrance inside the Sterling Estate marble ballroom, massive carved mahogany double doors blast wide open backlit by golden beams, commanding 27-year-old Caucasian heiress Scarlett Beaumont with sculpted dark auburn waves and dramatic floor-length haute-couture crimson satin evening gown storms in and delivers a ferocious high-heel flying kick sending purple-gowned Lady Victoria sprawling across the polished marble floor",
-      "visual_prompt_en": "Explosive cinematic action entrance inside the Sterling Estate marble ballroom, massive carved mahogany double doors blast wide open backlit by golden beams, commanding 27-year-old Caucasian heiress Scarlett Beaumont with sculpted dark auburn waves and dramatic floor-length haute-couture crimson satin evening gown storms in and delivers a ferocious high-heel flying kick sending purple-gowned Lady Victoria sprawling across the polished marble floor",
-      "prompt": "Explosive cinematic action entrance inside the Sterling Estate marble ballroom, massive carved mahogany double doors blast wide open backlit by golden beams, commanding 27-year-old Caucasian heiress Scarlett Beaumont with sculpted dark auburn waves and dramatic floor-length haute-couture crimson satin evening gown storms in and delivers a ferocious high-heel flying kick sending purple-gowned Lady Victoria sprawling across the polished marble floor",
+      "scene_zh": "Dramatic cinematic entrance inside the chandelier-lit Sterling Estate marble ballroom, massive carved mahogany double doors swing wide open revealing 27-year-old commanding Caucasian heiress Scarlett Beaumont in a floor-length crimson satin evening gown and sleek black hair striding boldly inside.",
+      "visual_prompt": "Dramatic cinematic entrance inside the chandelier-lit Sterling Estate marble ballroom, massive carved mahogany double doors swing wide open revealing 27-year-old commanding Caucasian heiress Scarlett Beaumont in a floor-length crimson satin evening gown and sleek black hair striding boldly inside.",
+      "visual_prompt_en": "Dramatic cinematic entrance inside the chandelier-lit Sterling Estate marble ballroom, massive carved mahogany double doors swing wide open revealing 27-year-old commanding Caucasian heiress Scarlett Beaumont in a floor-length crimson satin evening gown and sleek black hair striding boldly inside.",
+      "prompt": "Dramatic cinematic entrance inside the chandelier-lit Sterling Estate marble ballroom, massive carved mahogany double doors swing wide open revealing 27-year-old commanding Caucasian heiress Scarlett Beaumont in a floor-length crimson satin evening gown and sleek black hair striding boldly inside.",
       "characters": [
         "yanqingcheng",
         "wangmeifeng"
       ],
-      "frames": 33,
-      "fps": 10,
-      "steps": 20,
-      "seed": 7914
+      "frames": 97,
+      "fps": 24,
+      "steps": 30,
+      "seed": 7914,
+      "chunk_prompts": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 1.38,
+          "prompt": "Dramatic cinematic entrance inside the chandelier-lit Sterling Estate marble ballroom, massive carved mahogany double doors swing wide open revealing 27-year-old commanding Caucasian heiress Scarlett Beaumont in a floor-length crimson satin evening gown and sleek black hair striding boldly inside."
+        },
+        {
+          "start_sec": 1.38,
+          "end_sec": 2.71,
+          "prompt": "Dynamic medium action shot in the Sterling Estate ballroom, Scarlett Beaumont in her crimson evening gown sweeps forward with blazing emerald-green eyes and delivers a crisp decisive kick that sends Lady Victoria Sterling stumbling back across the polished marble."
+        },
+        {
+          "start_sec": 2.71,
+          "end_sec": 4.04,
+          "prompt": "Dramatic medium shot in the golden ballroom, Lady Victoria Sterling lands sprawled on the marble floor clutching her purple gown in shock while Scarlett Beaumont stands imperiously beside Lucas Vance in her flowing crimson dress."
+        }
+      ]
     },
     {
       "idx": 15,
@@ -624,18 +868,35 @@
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
       "title": "Shot 15 · Eight Black-Suited Guards Kneel & Snap Open Titanium Cases",
-      "scene_zh": "Eight Western bodyguards march in formation, drop to one knee, and snap open eight titanium briefcases brimming with cash, gold bullion, and royal ginseng.",
-      "visual_prompt": "Grand symmetrical wide shot down the marble aisle of the Sterling Estate ballroom, eight disciplined muscular Western bodyguards in tailored black suits and dark sunglasses march in crisp formation, drop onto one knee in unison, and snap open eight gleaming brushed-titanium briefcases overflowing with crisp bundles of cash, glowing gold bullion bars, and an ancient crimson royal ginseng root nestled in black velvet",
-      "visual_prompt_en": "Grand symmetrical wide shot down the marble aisle of the Sterling Estate ballroom, eight disciplined muscular Western bodyguards in tailored black suits and dark sunglasses march in crisp formation, drop onto one knee in unison, and snap open eight gleaming brushed-titanium briefcases overflowing with crisp bundles of cash, glowing gold bullion bars, and an ancient crimson royal ginseng root nestled in black velvet",
-      "prompt": "Grand symmetrical wide shot down the marble aisle of the Sterling Estate ballroom, eight disciplined muscular Western bodyguards in tailored black suits and dark sunglasses march in crisp formation, drop onto one knee in unison, and snap open eight gleaming brushed-titanium briefcases overflowing with crisp bundles of cash, glowing gold bullion bars, and an ancient crimson royal ginseng root nestled in black velvet",
+      "scene_zh": "Grand symmetrical wide shot down the marble aisle of the chandelier-lit Sterling Estate ballroom, eight disciplined Western bodyguards in tailored black suits and sunglasses march inside in two crisp lines carrying brushed-titanium briefcases.",
+      "visual_prompt": "Grand symmetrical wide shot down the marble aisle of the chandelier-lit Sterling Estate ballroom, eight disciplined Western bodyguards in tailored black suits and sunglasses march inside in two crisp lines carrying brushed-titanium briefcases.",
+      "visual_prompt_en": "Grand symmetrical wide shot down the marble aisle of the chandelier-lit Sterling Estate ballroom, eight disciplined Western bodyguards in tailored black suits and sunglasses march inside in two crisp lines carrying brushed-titanium briefcases.",
+      "prompt": "Grand symmetrical wide shot down the marble aisle of the chandelier-lit Sterling Estate ballroom, eight disciplined Western bodyguards in tailored black suits and sunglasses march inside in two crisp lines carrying brushed-titanium briefcases.",
       "characters": [
         "crowd",
         "wangmeifeng"
       ],
-      "frames": 41,
-      "fps": 10,
-      "steps": 20,
-      "seed": 7915
+      "frames": 97,
+      "fps": 24,
+      "steps": 30,
+      "seed": 7915,
+      "chunk_prompts": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 1.38,
+          "prompt": "Grand symmetrical wide shot down the marble aisle of the chandelier-lit Sterling Estate ballroom, eight disciplined Western bodyguards in tailored black suits and sunglasses march inside in two crisp lines carrying brushed-titanium briefcases."
+        },
+        {
+          "start_sec": 1.38,
+          "end_sec": 2.71,
+          "prompt": "Dramatic wide-medium shot inside the golden Sterling Estate ballroom, all eight black-suited bodyguards drop onto one knee in disciplined unison on the polished marble floor and set the titanium briefcases before them."
+        },
+        {
+          "start_sec": 2.71,
+          "end_sec": 4.04,
+          "prompt": "Close-medium cinematic pan across the open brushed-titanium briefcases on the marble floor, revealing neat stacks of crisp banknotes, gleaming solid gold bullion bars, and a velvet box holding a rare crimson root under warm golden chandelier light."
+        }
+      ]
     },
     {
       "idx": 16,
@@ -643,19 +904,36 @@
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
       "title": "Shot 16 · Scarlett Kneels: 'House Beaumont Welcomes the Dragon Sovereign!'",
-      "scene_zh": "Scarlett Beaumont sweeps past the stunned Sterling family and drops onto both knees before Lucas in utmost reverence.",
-      "visual_prompt": "Majestic cinematic medium-wide shot bathed in warm golden chandelier beams inside the Sterling Estate ballroom, 27-year-old Caucasian heiress Scarlett Beaumont in her flowing floor-length crimson satin evening gown sweeps past the stunned Sterling family and drops gracefully onto both knees directly before ash-grey linen-clad Lucas Vance with head bowed in utmost reverence, eight Western black-suited bodyguards bowing in unison behind her",
-      "visual_prompt_en": "Majestic cinematic medium-wide shot bathed in warm golden chandelier beams inside the Sterling Estate ballroom, 27-year-old Caucasian heiress Scarlett Beaumont in her flowing floor-length crimson satin evening gown sweeps past the stunned Sterling family and drops gracefully onto both knees directly before ash-grey linen-clad Lucas Vance with head bowed in utmost reverence, eight Western black-suited bodyguards bowing in unison behind her",
-      "prompt": "Majestic cinematic medium-wide shot bathed in warm golden chandelier beams inside the Sterling Estate ballroom, 27-year-old Caucasian heiress Scarlett Beaumont in her flowing floor-length crimson satin evening gown sweeps past the stunned Sterling family and drops gracefully onto both knees directly before ash-grey linen-clad Lucas Vance with head bowed in utmost reverence, eight Western black-suited bodyguards bowing in unison behind her",
+      "scene_zh": "Majestic cinematic medium-wide shot bathed in warm golden chandelier beams inside the Sterling Estate ballroom, 27-year-old Caucasian heiress Scarlett Beaumont in her dramatic crimson evening gown steps directly before Lucas Vance and bows gracefully onto one knee.",
+      "visual_prompt": "Majestic cinematic medium-wide shot bathed in warm golden chandelier beams inside the Sterling Estate ballroom, 27-year-old Caucasian heiress Scarlett Beaumont in her dramatic crimson evening gown steps directly before Lucas Vance and bows gracefully onto one knee.",
+      "visual_prompt_en": "Majestic cinematic medium-wide shot bathed in warm golden chandelier beams inside the Sterling Estate ballroom, 27-year-old Caucasian heiress Scarlett Beaumont in her dramatic crimson evening gown steps directly before Lucas Vance and bows gracefully onto one knee.",
+      "prompt": "Majestic cinematic medium-wide shot bathed in warm golden chandelier beams inside the Sterling Estate ballroom, 27-year-old Caucasian heiress Scarlett Beaumont in her dramatic crimson evening gown steps directly before Lucas Vance and bows gracefully onto one knee.",
       "characters": [
         "yanqingcheng",
         "linxuan",
         "crowd"
       ],
-      "frames": 41,
-      "fps": 10,
-      "steps": 20,
-      "seed": 7916
+      "frames": 97,
+      "fps": 24,
+      "steps": 30,
+      "seed": 7916,
+      "chunk_prompts": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 1.38,
+          "prompt": "Majestic cinematic medium-wide shot bathed in warm golden chandelier beams inside the Sterling Estate ballroom, 27-year-old Caucasian heiress Scarlett Beaumont in her dramatic crimson evening gown steps directly before Lucas Vance and bows gracefully onto one knee."
+        },
+        {
+          "start_sec": 1.38,
+          "end_sec": 2.71,
+          "prompt": "Epic medium shot in the Sterling Estate ballroom, kneeling Scarlett Beaumont looks up with deep solemn reverence toward Lucas Vance as the eight black-suited guards behind her bow their heads in absolute loyalty."
+        },
+        {
+          "start_sec": 2.71,
+          "end_sec": 4.04,
+          "prompt": "Low-angle majestic shot inside the golden ballroom, Lucas Vance stands motionless in his humble ash-grey linen shirt bathed in warm chandelier backlight while Scarlett Beaumont and her entire elite guard kneel before him."
+        }
+      ]
     },
     {
       "idx": 17,
@@ -663,20 +941,37 @@
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
       "title": "Shot 17 · The Entire Ballroom Gasps: 'The Dragon Sovereign?!'",
-      "scene_zh": "Lady Victoria sits pale and shaken on the floor, Claire covers her mouth in awe, and Lord Arthur rises in profound reverence.",
-      "visual_prompt": "Dynamic sweeping reaction shot across the chandelier-lit Sterling Estate marble ballroom, purple-gowned Caucasian matriarch Lady Victoria sits stunned and pale on the floor in utter disbelief, white-dressed Claire Sterling covers her mouth with wide awestruck glistening eyes, revived rosy-faced silver-haired patriarch Lord Arthur Sterling rises upright in profound reverence, and all wealthy Western gala guests stare breathless in shock",
-      "visual_prompt_en": "Dynamic sweeping reaction shot across the chandelier-lit Sterling Estate marble ballroom, purple-gowned Caucasian matriarch Lady Victoria sits stunned and pale on the floor in utter disbelief, white-dressed Claire Sterling covers her mouth with wide awestruck glistening eyes, revived rosy-faced silver-haired patriarch Lord Arthur Sterling rises upright in profound reverence, and all wealthy Western gala guests stare breathless in shock",
-      "prompt": "Dynamic sweeping reaction shot across the chandelier-lit Sterling Estate marble ballroom, purple-gowned Caucasian matriarch Lady Victoria sits stunned and pale on the floor in utter disbelief, white-dressed Claire Sterling covers her mouth with wide awestruck glistening eyes, revived rosy-faced silver-haired patriarch Lord Arthur Sterling rises upright in profound reverence, and all wealthy Western gala guests stare breathless in shock",
+      "scene_zh": "Dramatic medium reaction shot inside the chandelier-lit Sterling Estate ballroom, Lady Victoria Sterling in her purple evening gown freezes on the marble floor with wide terrified eyes and her jaw dropped in utter disbelief.",
+      "visual_prompt": "Dramatic medium reaction shot inside the chandelier-lit Sterling Estate ballroom, Lady Victoria Sterling in her purple evening gown freezes on the marble floor with wide terrified eyes and her jaw dropped in utter disbelief.",
+      "visual_prompt_en": "Dramatic medium reaction shot inside the chandelier-lit Sterling Estate ballroom, Lady Victoria Sterling in her purple evening gown freezes on the marble floor with wide terrified eyes and her jaw dropped in utter disbelief.",
+      "prompt": "Dramatic medium reaction shot inside the chandelier-lit Sterling Estate ballroom, Lady Victoria Sterling in her purple evening gown freezes on the marble floor with wide terrified eyes and her jaw dropped in utter disbelief.",
       "characters": [
         "crowd",
         "wangmeifeng",
         "suqingxue",
         "suzhennan"
       ],
-      "frames": 33,
-      "fps": 10,
-      "steps": 20,
-      "seed": 7917
+      "frames": 97,
+      "fps": 24,
+      "steps": 30,
+      "seed": 7917,
+      "chunk_prompts": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 1.38,
+          "prompt": "Dramatic medium reaction shot inside the chandelier-lit Sterling Estate ballroom, Lady Victoria Sterling in her purple evening gown freezes on the marble floor with wide terrified eyes and her jaw dropped in utter disbelief."
+        },
+        {
+          "start_sec": 1.38,
+          "end_sec": 2.71,
+          "prompt": "Smooth medium panning shot across the shocked ballroom crowd, Dr. Marcus Thorne drops his medical case in terror while wealthy Western guests gasp and whisper in stunned awe."
+        },
+        {
+          "start_sec": 2.71,
+          "end_sec": 4.04,
+          "prompt": "Close-medium emotional shot in the golden ballroom, Claire Sterling in her white silk dress covers her mouth in breathless realization beside silver-haired Lord Arthur Sterling, whose eyes shine with profound awe."
+        }
+      ]
     },
     {
       "idx": 18,
@@ -684,18 +979,35 @@
       "scene_group": "su_hall",
       "continuity_mode": "keep_ends",
       "title": "Shot 18 · Iconic Crooked Dragon Sovereign Smirk",
-      "scene_zh": "Slow push-in close-up on Lucas Vance bathed in golden light as the corner of his mouth curls into the iconic crooked smirk.",
-      "visual_prompt": "Iconic epic slow push-in close-up of 26-year-old Caucasian Dragon Sovereign Lucas Vance standing tall in his faded ash-grey linen shirt with hands clasped behind his back, dramatic golden halo rim light crowning his sharp jawline and piercing steel-blue eyes while crimson-gowned Scarlett Beaumont and kneeling black-suited guards blur softly in warm golden bokeh behind him, the corner of Lucas's mouth slowly curling upward into the legendary confident crooked smirk, triumphant cinematic hold",
-      "visual_prompt_en": "Iconic epic slow push-in close-up of 26-year-old Caucasian Dragon Sovereign Lucas Vance standing tall in his faded ash-grey linen shirt with hands clasped behind his back, dramatic golden halo rim light crowning his sharp jawline and piercing steel-blue eyes while crimson-gowned Scarlett Beaumont and kneeling black-suited guards blur softly in warm golden bokeh behind him, the corner of Lucas's mouth slowly curling upward into the legendary confident crooked smirk, triumphant cinematic hold",
-      "prompt": "Iconic epic slow push-in close-up of 26-year-old Caucasian Dragon Sovereign Lucas Vance standing tall in his faded ash-grey linen shirt with hands clasped behind his back, dramatic golden halo rim light crowning his sharp jawline and piercing steel-blue eyes while crimson-gowned Scarlett Beaumont and kneeling black-suited guards blur softly in warm golden bokeh behind him, the corner of Lucas's mouth slowly curling upward into the legendary confident crooked smirk, triumphant cinematic hold",
+      "scene_zh": "Epic slow push-in medium close-up of 26-year-old Caucasian Dragon Sovereign Lucas Vance standing tall in his faded ash-grey linen shirt with hands clasped behind his back, warm golden chandelier halo illuminating his shoulders, Scarlett Beaumont kneeling softly out of focus in foreground.",
+      "visual_prompt": "Epic slow push-in medium close-up of 26-year-old Caucasian Dragon Sovereign Lucas Vance standing tall in his faded ash-grey linen shirt with hands clasped behind his back, warm golden chandelier halo illuminating his shoulders, Scarlett Beaumont kneeling softly out of focus in foreground.",
+      "visual_prompt_en": "Epic slow push-in medium close-up of 26-year-old Caucasian Dragon Sovereign Lucas Vance standing tall in his faded ash-grey linen shirt with hands clasped behind his back, warm golden chandelier halo illuminating his shoulders, Scarlett Beaumont kneeling softly out of focus in foreground.",
+      "prompt": "Epic slow push-in medium close-up of 26-year-old Caucasian Dragon Sovereign Lucas Vance standing tall in his faded ash-grey linen shirt with hands clasped behind his back, warm golden chandelier halo illuminating his shoulders, Scarlett Beaumont kneeling softly out of focus in foreground.",
       "characters": [
         "linxuan",
         "yanqingcheng"
       ],
-      "frames": 41,
-      "fps": 10,
-      "steps": 20,
-      "seed": 7918
+      "frames": 97,
+      "fps": 24,
+      "steps": 30,
+      "seed": 7918,
+      "chunk_prompts": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 1.38,
+          "prompt": "Epic slow push-in medium close-up of 26-year-old Caucasian Dragon Sovereign Lucas Vance standing tall in his faded ash-grey linen shirt with hands clasped behind his back, warm golden chandelier halo illuminating his shoulders, Scarlett Beaumont kneeling softly out of focus in foreground."
+        },
+        {
+          "start_sec": 1.38,
+          "end_sec": 2.71,
+          "prompt": "Iconic dramatic close-up of Lucas Vance in warm golden chiaroscuro lighting, camera gliding slowly toward his chiseled Western face as his calm piercing steel-blue eyes lock directly onto the lens."
+        },
+        {
+          "start_sec": 2.71,
+          "end_sec": 4.04,
+          "prompt": "Iconic cinematic extreme close-up of Lucas Vance as his signature confident crooked smirk slowly curls upward at the corner of his mouth, golden chandelier bokeh glowing behind him, razor-sharp photorealistic skin and eyes."
+        }
+      ]
     }
   ],
   "dialogues": [
@@ -1127,19 +1439,36 @@
           "scene_group": "dragon_motorcade",
           "continuity_mode": "ref_only",
           "title": "Shot 01 · Grand Motorcade Arrival at the Imperial Hotel",
-          "scene_zh": "Under golden floodlights outside the Imperial Grand Hotel, a fleet of black luxury sedans pulls up as Lucas steps out in an obsidian gold-embroidered trench coat.",
-          "visual_prompt": "Sweeping cinematic night exterior tracking shot outside the illuminated Imperial Grand Hotel, golden floodlights gleaming over a long crimson carpet lined with a fleet of sleek black luxury sedans, 26-year-old Caucasian Dragon Sovereign Lucas Vance wearing a tailored obsidian-black long cashmere trench coat with subtle dark gold dragon-crest embroidery steps calmly out of the lead car while 27-year-old crimson-gowned heiress Scarlett Beaumont bows respectfully beside him and eight Western black-suited bodyguards salute in unison",
-          "visual_prompt_en": "Sweeping cinematic night exterior tracking shot outside the illuminated Imperial Grand Hotel, golden floodlights gleaming over a long crimson carpet lined with a fleet of sleek black luxury sedans, 26-year-old Caucasian Dragon Sovereign Lucas Vance wearing a tailored obsidian-black long cashmere trench coat with subtle dark gold dragon-crest embroidery steps calmly out of the lead car while 27-year-old crimson-gowned heiress Scarlett Beaumont bows respectfully beside him and eight Western black-suited bodyguards salute in unison",
-          "prompt": "Sweeping cinematic night exterior tracking shot outside the illuminated Imperial Grand Hotel, golden floodlights gleaming over a long crimson carpet lined with a fleet of sleek black luxury sedans, 26-year-old Caucasian Dragon Sovereign Lucas Vance wearing a tailored obsidian-black long cashmere trench coat with subtle dark gold dragon-crest embroidery steps calmly out of the lead car while 27-year-old crimson-gowned heiress Scarlett Beaumont bows respectfully beside him and eight Western black-suited bodyguards salute in unison",
+          "scene_zh": "Sweeping cinematic night exterior shot outside the illuminated Imperial Grand Hotel, warm golden floodlights gleaming over rain-slicked granite as a sleek black luxury motorcade glides to a stop along a crimson red carpet.",
+          "visual_prompt": "Sweeping cinematic night exterior shot outside the illuminated Imperial Grand Hotel, warm golden floodlights gleaming over rain-slicked granite as a sleek black luxury motorcade glides to a stop along a crimson red carpet.",
+          "visual_prompt_en": "Sweeping cinematic night exterior shot outside the illuminated Imperial Grand Hotel, warm golden floodlights gleaming over rain-slicked granite as a sleek black luxury motorcade glides to a stop along a crimson red carpet.",
+          "prompt": "Sweeping cinematic night exterior shot outside the illuminated Imperial Grand Hotel, warm golden floodlights gleaming over rain-slicked granite as a sleek black luxury motorcade glides to a stop along a crimson red carpet.",
           "characters": [
             "linxuan",
             "yanqingcheng",
             "crowd"
           ],
-          "frames": 41,
-          "fps": 10,
-          "steps": 20,
-          "seed": 8201
+          "frames": 97,
+          "fps": 24,
+          "steps": 30,
+          "seed": 8201,
+          "chunk_prompts": [
+            {
+              "start_sec": 0.0,
+              "end_sec": 1.38,
+              "prompt": "Sweeping cinematic night exterior shot outside the illuminated Imperial Grand Hotel, warm golden floodlights gleaming over rain-slicked granite as a sleek black luxury motorcade glides to a stop along a crimson red carpet."
+            },
+            {
+              "start_sec": 1.38,
+              "end_sec": 2.71,
+              "prompt": "Medium cinematic tracking shot on the illuminated red carpet at night, 26-year-old Caucasian Dragon Sovereign Lucas Vance steps out of the lead black sedan wearing a tailored obsidian-black cashmere trench coat with subtle dark gold dragon-crest embroidery."
+            },
+            {
+              "start_sec": 2.71,
+              "end_sec": 4.04,
+              "prompt": "Medium hero shot outside the golden hotel entrance at night, Scarlett Beaumont in a flowing crimson evening gown bows respectfully beside Lucas Vance as black-suited bodyguards line the red carpet in crisp formation."
+            }
+          ]
         },
         {
           "idx": 2,
@@ -1147,19 +1476,36 @@
           "scene_group": "imperial_banquet",
           "continuity_mode": "ref_only",
           "title": "Shot 02 · House Sterling Enters the Gilded Sovereign Hall",
-          "scene_zh": "Inside the gilded Sovereign Banquet Hall, revitalized Lord Arthur walks in with champagne-gowned Claire while humbled Lady Victoria trails nervously behind.",
-          "visual_prompt": "Grand cinematic interior establishing shot inside the gilded Sovereign Banquet Hall beneath towering crystal chandeliers, 75-year-old fully restored vigorous Caucasian silver-haired patriarch Lord Arthur Sterling in a formal dark burgundy gold-trimmed tuxedo walks forward solemnly beside 24-year-old graceful Claire Sterling in a luminous champagne-white floor-length satin evening gown, while 50-year-old purple-gowned Lady Victoria trails anxiously behind looking pale and deeply humbled",
-          "visual_prompt_en": "Grand cinematic interior establishing shot inside the gilded Sovereign Banquet Hall beneath towering crystal chandeliers, 75-year-old fully restored vigorous Caucasian silver-haired patriarch Lord Arthur Sterling in a formal dark burgundy gold-trimmed tuxedo walks forward solemnly beside 24-year-old graceful Claire Sterling in a luminous champagne-white floor-length satin evening gown, while 50-year-old purple-gowned Lady Victoria trails anxiously behind looking pale and deeply humbled",
-          "prompt": "Grand cinematic interior establishing shot inside the gilded Sovereign Banquet Hall beneath towering crystal chandeliers, 75-year-old fully restored vigorous Caucasian silver-haired patriarch Lord Arthur Sterling in a formal dark burgundy gold-trimmed tuxedo walks forward solemnly beside 24-year-old graceful Claire Sterling in a luminous champagne-white floor-length satin evening gown, while 50-year-old purple-gowned Lady Victoria trails anxiously behind looking pale and deeply humbled",
+          "scene_zh": "Grand cinematic interior establishing shot inside the gilded Sovereign Banquet Hall beneath towering crystal chandeliers, warm golden light reflecting off marble columns and gala tables.",
+          "visual_prompt": "Grand cinematic interior establishing shot inside the gilded Sovereign Banquet Hall beneath towering crystal chandeliers, warm golden light reflecting off marble columns and gala tables.",
+          "visual_prompt_en": "Grand cinematic interior establishing shot inside the gilded Sovereign Banquet Hall beneath towering crystal chandeliers, warm golden light reflecting off marble columns and gala tables.",
+          "prompt": "Grand cinematic interior establishing shot inside the gilded Sovereign Banquet Hall beneath towering crystal chandeliers, warm golden light reflecting off marble columns and gala tables.",
           "characters": [
             "suzhennan",
             "suqingxue",
             "wangmeifeng"
           ],
-          "frames": 41,
-          "fps": 10,
-          "steps": 20,
-          "seed": 8202
+          "frames": 97,
+          "fps": 24,
+          "steps": 30,
+          "seed": 8202,
+          "chunk_prompts": [
+            {
+              "start_sec": 0.0,
+              "end_sec": 1.38,
+              "prompt": "Grand cinematic interior establishing shot inside the gilded Sovereign Banquet Hall beneath towering crystal chandeliers, warm golden light reflecting off marble columns and gala tables."
+            },
+            {
+              "start_sec": 1.38,
+              "end_sec": 2.71,
+              "prompt": "Medium tracking shot inside the gilded Sovereign Banquet Hall, revitalized 75-year-old silver-haired Lord Arthur Sterling in a burgundy velvet jacket walks briskly alongside Claire Sterling in a radiant white silk evening gown."
+            },
+            {
+              "start_sec": 2.71,
+              "end_sec": 4.04,
+              "prompt": "Close-medium shot in the golden banquet hall, Lady Victoria Sterling in her royal-purple evening gown trails behind them looking pale and humbled, glancing nervously toward the elevated golden dais."
+            }
+          ]
         },
         {
           "idx": 3,
@@ -1167,20 +1513,37 @@
           "scene_group": "imperial_banquet",
           "continuity_mode": "keep_ends",
           "title": "Shot 03 · Lord Arthur Offers the Heirloom Seal & Lady Victoria Kneels",
-          "scene_zh": "Lord Arthur presents the Sterling family seal with both hands while Lady Victoria kneels weeping on the crimson carpet; Lucas calmly extends his hand to Claire.",
-          "visual_prompt": "Dramatic medium shot at the center of the gilded Sovereign Banquet Hall, revived energetic silver-haired Caucasian patriarch Lord Arthur Sterling bows deeply presenting an ornate carved heirloom seal box with both hands toward obsidian-trench-coat Dragon Sovereign Lucas Vance standing atop the marble dais, humbled purple-gowned Lady Victoria kneels weeping in regret on the red carpet as Lucas extends a calm reassuring hand toward champagne-gowned Claire Sterling",
-          "visual_prompt_en": "Dramatic medium shot at the center of the gilded Sovereign Banquet Hall, revived energetic silver-haired Caucasian patriarch Lord Arthur Sterling bows deeply presenting an ornate carved heirloom seal box with both hands toward obsidian-trench-coat Dragon Sovereign Lucas Vance standing atop the marble dais, humbled purple-gowned Lady Victoria kneels weeping in regret on the red carpet as Lucas extends a calm reassuring hand toward champagne-gowned Claire Sterling",
-          "prompt": "Dramatic medium shot at the center of the gilded Sovereign Banquet Hall, revived energetic silver-haired Caucasian patriarch Lord Arthur Sterling bows deeply presenting an ornate carved heirloom seal box with both hands toward obsidian-trench-coat Dragon Sovereign Lucas Vance standing atop the marble dais, humbled purple-gowned Lady Victoria kneels weeping in regret on the red carpet as Lucas extends a calm reassuring hand toward champagne-gowned Claire Sterling",
+          "scene_zh": "Dramatic medium shot at the center of the gilded Sovereign Banquet Hall, silver-haired patriarch Lord Arthur Sterling bows respectfully and lifts an ornate mahogany heirloom box with both hands toward Lucas Vance in his obsidian-gold trench coat.",
+          "visual_prompt": "Dramatic medium shot at the center of the gilded Sovereign Banquet Hall, silver-haired patriarch Lord Arthur Sterling bows respectfully and lifts an ornate mahogany heirloom box with both hands toward Lucas Vance in his obsidian-gold trench coat.",
+          "visual_prompt_en": "Dramatic medium shot at the center of the gilded Sovereign Banquet Hall, silver-haired patriarch Lord Arthur Sterling bows respectfully and lifts an ornate mahogany heirloom box with both hands toward Lucas Vance in his obsidian-gold trench coat.",
+          "prompt": "Dramatic medium shot at the center of the gilded Sovereign Banquet Hall, silver-haired patriarch Lord Arthur Sterling bows respectfully and lifts an ornate mahogany heirloom box with both hands toward Lucas Vance in his obsidian-gold trench coat.",
           "characters": [
             "linxuan",
             "suzhennan",
             "suqingxue",
             "wangmeifeng"
           ],
-          "frames": 41,
-          "fps": 10,
-          "steps": 20,
-          "seed": 8203
+          "frames": 97,
+          "fps": 24,
+          "steps": 30,
+          "seed": 8203,
+          "chunk_prompts": [
+            {
+              "start_sec": 0.0,
+              "end_sec": 1.38,
+              "prompt": "Dramatic medium shot at the center of the gilded Sovereign Banquet Hall, silver-haired patriarch Lord Arthur Sterling bows respectfully and lifts an ornate mahogany heirloom box with both hands toward Lucas Vance in his obsidian-gold trench coat."
+            },
+            {
+              "start_sec": 1.38,
+              "end_sec": 2.71,
+              "prompt": "Medium dramatic shot inside the golden Sovereign Banquet Hall, humbled Lady Victoria Sterling in her purple evening gown kneels contritely on the polished marble floor beside Claire Sterling, pleading softly for forgiveness."
+            },
+            {
+              "start_sec": 2.71,
+              "end_sec": 4.04,
+              "prompt": "Close-medium warm shot in the Sovereign Banquet Hall, Lucas Vance reaches down calmly to steady Lord Arthur Sterling by the elbow with a magnanimous composed nod, golden chandelier light illuminating their faces."
+            }
+          ]
         },
         {
           "idx": 4,
@@ -1188,20 +1551,37 @@
           "scene_group": "imperial_banquet",
           "continuity_mode": "keep_ends",
           "title": "Shot 04 · All Elites Bow as Lucas Raises His Glass",
-          "scene_zh": "The city's elites kneel in unison as Lucas raises a crystal goblet flanked by Scarlett and Claire, flashing his legendary crooked smirk.",
-          "visual_prompt": "Epic majestic low-angle shot pushing slowly into a dramatic close-up atop the golden banquet dais, 26-year-old Caucasian Dragon Sovereign Lucas Vance in his tailored obsidian-black gold-embroidered long trench coat raises a gleaming crystal goblet flanked by crimson-gowned Scarlett Beaumont and champagne-gowned Claire Sterling while rows of Western aristocratic elites and black-suited guards kneel in unison below, warm golden rim light framing Lucas Vance's legendary sovereign crooked smirk",
-          "visual_prompt_en": "Epic majestic low-angle shot pushing slowly into a dramatic close-up atop the golden banquet dais, 26-year-old Caucasian Dragon Sovereign Lucas Vance in his tailored obsidian-black gold-embroidered long trench coat raises a gleaming crystal goblet flanked by crimson-gowned Scarlett Beaumont and champagne-gowned Claire Sterling while rows of Western aristocratic elites and black-suited guards kneel in unison below, warm golden rim light framing Lucas Vance's legendary sovereign crooked smirk",
-          "prompt": "Epic majestic low-angle shot pushing slowly into a dramatic close-up atop the golden banquet dais, 26-year-old Caucasian Dragon Sovereign Lucas Vance in his tailored obsidian-black gold-embroidered long trench coat raises a gleaming crystal goblet flanked by crimson-gowned Scarlett Beaumont and champagne-gowned Claire Sterling while rows of Western aristocratic elites and black-suited guards kneel in unison below, warm golden rim light framing Lucas Vance's legendary sovereign crooked smirk",
+          "scene_zh": "Grand low-angle cinematic shot atop the golden banquet dais inside the Sovereign Banquet Hall, dozens of aristocratic European guests in tuxedos and evening gowns raise champagne glasses and bow in unison toward Lucas Vance.",
+          "visual_prompt": "Grand low-angle cinematic shot atop the golden banquet dais inside the Sovereign Banquet Hall, dozens of aristocratic European guests in tuxedos and evening gowns raise champagne glasses and bow in unison toward Lucas Vance.",
+          "visual_prompt_en": "Grand low-angle cinematic shot atop the golden banquet dais inside the Sovereign Banquet Hall, dozens of aristocratic European guests in tuxedos and evening gowns raise champagne glasses and bow in unison toward Lucas Vance.",
+          "prompt": "Grand low-angle cinematic shot atop the golden banquet dais inside the Sovereign Banquet Hall, dozens of aristocratic European guests in tuxedos and evening gowns raise champagne glasses and bow in unison toward Lucas Vance.",
           "characters": [
             "linxuan",
             "yanqingcheng",
             "suqingxue",
             "crowd"
           ],
-          "frames": 41,
-          "fps": 10,
-          "steps": 20,
-          "seed": 8204
+          "frames": 97,
+          "fps": 24,
+          "steps": 30,
+          "seed": 8204,
+          "chunk_prompts": [
+            {
+              "start_sec": 0.0,
+              "end_sec": 1.38,
+              "prompt": "Grand low-angle cinematic shot atop the golden banquet dais inside the Sovereign Banquet Hall, dozens of aristocratic European guests in tuxedos and evening gowns raise champagne glasses and bow in unison toward Lucas Vance."
+            },
+            {
+              "start_sec": 1.38,
+              "end_sec": 2.71,
+              "prompt": "Majestic medium shot on the illuminated golden dais, Lucas Vance in his obsidian-black cashmere trench coat lifts a crystal champagne glass calmly, flanked by crimson-gowned Scarlett Beaumont and white-gowned Claire Sterling."
+            },
+            {
+              "start_sec": 2.71,
+              "end_sec": 4.04,
+              "prompt": "Iconic slow push-in close-up of Dragon Sovereign Lucas Vance holding the glowing champagne glass under warm golden spotlights, his piercing steel-blue eyes gleaming as his signature crooked smirk curls confidently upward."
+            }
+          ]
         }
       ],
       "dialogues": [
