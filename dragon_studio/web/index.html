@@ -3564,9 +3564,25 @@ function renderHeaderStatus() {
 
   const sum = ls.summary || (project && project.summary) || {};
   document.getElementById("pillAssets").textContent = `${sum.segments_ready||0}/${sum.segments_total||0} 镜 · ${sum.dialogues_ready||0}/${sum.dialogues_total||0} 音`;
-  document.getElementById("pillGpu").textContent = gpu.gpu_name
-    ? `${gpu.gpu_name}${gpu.gpu_busy_pct ? ` · ${gpu.gpu_busy_pct}%` : ""}${gpu.temp_c ? ` · ${gpu.temp_c}°C` : ""}`
-    : `Host: ${gpu.host || "--"}`;
+  const pillGpu = document.getElementById("pillGpu");
+  if (gpu.gpu_name) {
+    const parts = [gpu.gpu_name];
+    if (gpu.gpu_busy_pct !== null && gpu.gpu_busy_pct !== undefined && gpu.gpu_busy_pct !== "") parts.push(`${gpu.gpu_busy_pct}%`);
+    if (gpu.vram_used_pct !== null && gpu.vram_used_pct !== undefined) parts.push(`VRAM ${Math.round(gpu.vram_used_pct)}%`);
+    if (gpu.temp_junction_c != null || gpu.temp_memory_c != null) {
+      parts.push(`结${Math.round(gpu.temp_junction_c ?? gpu.temp_c ?? 0)}°C/显${Math.round(gpu.temp_memory_c ?? 0)}°C`);
+    } else if (gpu.temp_c) {
+      parts.push(`${gpu.temp_c}°C`);
+    }
+    if (gpu.power_w != null) parts.push(`${Math.round(gpu.power_w)}W${gpu.power_cap_w ? "/" + Math.round(gpu.power_cap_w) + "W" : ""}`);
+    if (gpu.ram_avail_gb != null) parts.push(`余内存${gpu.ram_avail_gb}G`);
+    pillGpu.textContent = parts.join(" · ");
+    const hot = (gpu.temp_junction_c >= 86) || (gpu.temp_memory_c >= 90);
+    pillGpu.className = hot ? "pill warn" : "pill";
+  } else {
+    pillGpu.textContent = `Host: ${gpu.host || "--"}`;
+    pillGpu.className = "pill";
+  }
 
   const job = ls.job || {};
   const banner = document.getElementById("jobBanner");

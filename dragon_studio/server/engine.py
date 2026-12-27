@@ -613,6 +613,7 @@ class DragonStudioEngine:
         self._current_job: Optional[Dict[str, Any]] = None
         self._task_seq: int = 0
         self._task_id_counter: int = 0
+        self._last_gpu_job_end_ts: float = 0.0
         self._gpu_cache: Tuple[float, Dict[str, Any]] = (0.0, {})
 
         self.preset = json.loads(self.preset_path.read_text(encoding="utf-8"))
@@ -1770,13 +1771,89 @@ class DragonStudioEngine:
         return {"ok": True}
 
     # ------------------------------------------------------------------
-    # GPU / Live Telemetry
+    # GPU / RAM Live Telemetry & Thermal / Memory Cooldown Guard
     # ------------------------------------------------------------------
-    def get_gpu_telemetry(self) -> Dict[str, Any]:
+    @staticmethod
+    def _read_system_ram_gb() -> Tuple[Optional[float], Optional[float]]:
+        """Read (available_gb, total_gb) on Linux from /proc/meminfo."""
+        meminfo = Path("/proc/meminfo")
+        if not meminfo.is_file():
+            return None, None
+        total_kb = None
+        avail_kb = None
+        try:
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemTotal:"):
+                    total_kb = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    avail_kb = int(line.split()[1])
+                if total_kb is not None and avail_kb is not None:
+                    break
+        except Exception:
+            return None, None
+        avail_gb = round(avail_kb / (1024.0 * 1024.0), 2) if avail_kb is not None else None
+        total_gb = round(total_kb / (1024.0 * 1024.0), 2) if total_kb is not None else None
+        return avail_gb, total_gb
+
+    @staticmethod
+    def _read_amdgpu_hwmon_fast() -> Dict[str, Any]:
+        """Fast <1ms Linux sysfs telemetry for AMD GPUs (edge/junction/mem temp, power, vram%)."""
+        out: Dict[str, Any] = {}
+        drm_root = Path("/sys/class/drm")
+        if not drm_root.is_dir():
+            return out
+        try:
+            for card_dir in sorted(drm_root.glob("card[0-9]*")):
+                dev_dir = card_dir / "device"
+                hw_root = dev_dir / "hwmon"
+                if not hw_root.is_dir():
+                    continue
+                for hw in sorted(hw_root.glob("hwmon*")):
+                    name_p = hw / "name"
+                    if not name_p.is_file() or name_p.read_text(encoding="utf-8", errors="ignore").strip() != "amdgpu":
+                        continue
+                    def _rf(p: Path) -> Optional[float]:
+                        try:
+                            return float(p.read_text(encoding="utf-8").strip())
+                        except Exception:
+                            return None
+                    t_edge = _rf(hw / "temp1_input")
+                    t_junc = _rf(hw / "temp2_input")
+                    t_mem = _rf(hw / "temp3_input")
+                    p_avg = _rf(hw / "power1_average")
+                    p_cap = _rf(hw / "power1_cap")
+                    if t_edge is not None:
+                        out["temp_c"] = round(t_edge / 1000.0, 1)
+                        out["temp_edge_c"] = round(t_edge / 1000.0, 1)
+                    if t_junc is not None:
+                        out["temp_junction_c"] = round(t_junc / 1000.0, 1)
+                    if t_mem is not None:
+                        out["temp_memory_c"] = round(t_mem / 1000.0, 1)
+                    if p_avg is not None:
+                        out["power_w"] = round(p_avg / 1e6, 1)
+                    if p_cap is not None:
+                        out["power_cap_w"] = round(p_cap / 1e6, 1)
+                    busy = _rf(dev_dir / "gpu_busy_percent")
+                    if busy is not None:
+                        out["gpu_busy_pct"] = int(round(busy))
+                    v_used = _rf(dev_dir / "mem_info_vram_used")
+                    v_tot = _rf(dev_dir / "mem_info_vram_total")
+                    if v_used is not None and v_tot and v_tot > 0:
+                        out["vram_used_pct"] = round(100.0 * v_used / v_tot, 1)
+                        out["vram_used_gb"] = round(v_used / (1024.0 ** 3), 2)
+                        out["vram_total_gb"] = round(v_tot / (1024.0 ** 3), 2)
+                    out["gpu_name"] = "AMD RX 7900 XTX"
+                    return out
+        except Exception:
+            pass
+        return out
+
+    def get_gpu_telemetry(self, force_fresh: bool = False) -> Dict[str, Any]:
         now = time.time()
         ts, cached = self._gpu_cache
-        if now - ts < 2.5 and cached:
+        if not force_fresh and now - ts < 2.0 and cached:
             return cached
+        avail_gb, total_gb = self._read_system_ram_gb()
         info: Dict[str, Any] = {
             "host": platform.node(),
             "platform": platform.platform(),
@@ -1784,12 +1861,24 @@ class DragonStudioEngine:
             "gpu_name": "",
             "gpu_busy_pct": None,
             "vram_used_pct": None,
+            "vram_used_gb": None,
+            "vram_total_gb": None,
             "temp_c": None,
+            "temp_edge_c": None,
+            "temp_junction_c": None,
+            "temp_memory_c": None,
+            "power_w": None,
+            "power_cap_w": None,
+            "ram_avail_gb": avail_gb,
+            "ram_total_gb": total_gb,
         }
-        if shutil.which("rocm-smi"):
+        hw = self._read_amdgpu_hwmon_fast()
+        if hw:
+            info.update(hw)
+        elif shutil.which("rocm-smi"):
             try:
                 p = subprocess.run(
-                    ["rocm-smi", "--showuse", "--showmemuse", "--showtemp", "--showproductname", "--json"],
+                    ["rocm-smi", "--showuse", "--showmemuse", "--showtemp", "--showpower", "--showproductname", "--json"],
                     capture_output=True,
                     text=True,
                     timeout=3,
@@ -1800,18 +1889,103 @@ class DragonStudioEngine:
                     info["gpu_name"] = card.get("Card Series") or card.get("Card model") or "AMD RX 7900 XTX"
                     for k, v in card.items():
                         kl = k.lower()
+                        try:
+                            fv = float(v)
+                        except Exception:
+                            fv = None
                         if "gpu use" in kl:
-                            info["gpu_busy_pct"] = v
+                            info["gpu_busy_pct"] = fv if fv is not None else v
                         elif "memory allocated" in kl or "vram" in kl:
-                            info["vram_used_pct"] = v
-                        elif "temperature (sensor edge)" in kl or "edge" in kl:
-                            info["temp_c"] = v
+                            info["vram_used_pct"] = fv if fv is not None else v
+                        elif "temperature (sensor edge)" in kl:
+                            info["temp_c"] = fv if fv is not None else v
+                            info["temp_edge_c"] = fv if fv is not None else v
+                        elif "temperature (sensor junction)" in kl:
+                            info["temp_junction_c"] = fv if fv is not None else v
+                        elif "temperature (sensor memory)" in kl:
+                            info["temp_memory_c"] = fv if fv is not None else v
+                        elif "average graphics package power" in kl:
+                            info["power_w"] = fv if fv is not None else v
             except Exception:
                 pass
         elif platform.system() == "Darwin":
             info["gpu_name"] = "Apple Silicon Unified GPU (MLX)"
         self._gpu_cache = (now, info)
         return info
+
+    def _thermal_and_memory_guard(self, label: str = "", is_mock: bool = False) -> None:
+        """Protect GPU & system stability between heavy video/image tasks:
+        1) Enforce brief inter-job cooldown (default 5s on real GPU) so VRMs/KFD flush cleanly.
+        2) Check real-time GPU edge/junction/memory temperature, VRAM%, and available system RAM;
+           if over safety thresholds, pause automatically until cooled down / memory freed.
+        """
+        if is_mock:
+            return
+        cooldown_sec = float(os.environ.get("DRAGON_GPU_COOLDOWN_SEC", "5.0" if self.backend in ("rocm", "cuda") else "0.0"))
+        if cooldown_sec > 0 and self._last_gpu_job_end_ts > 0:
+            rem = cooldown_sec - (time.time() - self._last_gpu_job_end_ts)
+            if rem > 0.2:
+                end_t = time.time() + rem
+                while time.time() < end_t:
+                    if self._cancel_event.is_set() or self._reload_interrupt_event.is_set():
+                        return
+                    time.sleep(min(0.5, max(0.05, end_t - time.time())))
+
+        max_edge = float(os.environ.get("DRAGON_MAX_EDGE_TEMP", "78.0"))
+        max_junc = float(os.environ.get("DRAGON_MAX_JUNCTION_TEMP", "88.0"))
+        max_mem = float(os.environ.get("DRAGON_MAX_MEM_TEMP", "92.0"))
+        resume_edge = float(os.environ.get("DRAGON_RESUME_EDGE_TEMP", "72.0"))
+        resume_junc = float(os.environ.get("DRAGON_RESUME_JUNCTION_TEMP", "78.0"))
+        resume_mem = float(os.environ.get("DRAGON_RESUME_MEM_TEMP", "84.0"))
+        min_ram_gb = float(os.environ.get("DRAGON_MIN_RAM_GB", "4.0"))
+        max_vram_pct = float(os.environ.get("DRAGON_MAX_VRAM_PCT", "85.0"))
+        max_wait_sec = float(os.environ.get("DRAGON_THERMAL_MAX_WAIT_SEC", "180.0"))
+
+        def _check(tel: Dict[str, Any], resuming: bool) -> List[str]:
+            reasons: List[str] = []
+            te = tel.get("temp_edge_c")
+            tj = tel.get("temp_junction_c")
+            tm = tel.get("temp_memory_c")
+            vp = tel.get("vram_used_pct")
+            ra = tel.get("ram_avail_gb")
+            if isinstance(te, (int, float)) and te >= (resume_edge if resuming else max_edge):
+                reasons.append(f"核心{te:.0f}°C")
+            if isinstance(tj, (int, float)) and tj >= (resume_junc if resuming else max_junc):
+                reasons.append(f"结温{tj:.0f}°C")
+            if isinstance(tm, (int, float)) and tm >= (resume_mem if resuming else max_mem):
+                reasons.append(f"显存{tm:.0f}°C")
+            if isinstance(vp, (int, float)) and vp >= (max_vram_pct - 5.0 if resuming else max_vram_pct):
+                reasons.append(f"VRAM {vp:.0f}%")
+            if isinstance(ra, (int, float)) and ra < min_ram_gb:
+                reasons.append(f"可用内存{ra:.1f}GB")
+            return reasons
+
+        tel = self.get_gpu_telemetry(force_fresh=True)
+        hot_reasons = _check(tel, resuming=False)
+        if not hot_reasons:
+            return
+
+        wait_start = time.time()
+        self._append_event(
+            "thermal",
+            f"🌡️ 触发温度/显存保护暂停 ({label}): {', '.join(hot_reasons)}，等待降温/释放后继续...",
+        )
+        while time.time() - wait_start < max_wait_sec:
+            if self._cancel_event.is_set() or self._reload_interrupt_event.is_set():
+                return
+            waited = int(time.time() - wait_start)
+            self._set_job_progress(
+                "running",
+                float(self.state.get("job", {}).get("progress") or 0.0),
+                f"🌡️ 温度/显存保护暂停中 ({', '.join(hot_reasons)} · 已冷却 {waited}s)",
+            )
+            time.sleep(3.0)
+            tel = self.get_gpu_telemetry(force_fresh=True)
+            hot_reasons = _check(tel, resuming=True)
+            if not hot_reasons:
+                self._append_event("thermal", f"❄️ 温度/显存恢复安全范围 ({label}, 冷却 {int(time.time() - wait_start)}s)，继续生成。")
+                return
+        self._append_event("thermal", f"⚠️ 冷却等待达到上限 ({int(max_wait_sec)}s)，继续执行 {label}。")
 
     # ------------------------------------------------------------------
     # Public Read Views & Swarm Live Status
@@ -3789,6 +3963,9 @@ class DragonStudioEngine:
                 raise RuntimeError(f"未在 {self.models_dir} 找到完整 LTX-Video-2B / T5 / VAE 权重。")
 
         target_ep = episode_id or self.state["active_episode_id"]
+        self._thermal_and_memory_guard(label=f"{target_ep}/{eng}/seg_{seg_idx:02d}", is_mock=is_mock_llmoo)
+        if self._cancel_event.is_set() or self._reload_interrupt_event.is_set():
+            return
         self._ensure_segment_and_stages_translated(target_ep, seg_idx)
 
         is_distilled = self._is_distilled_video_model()
@@ -3992,6 +4169,8 @@ class DragonStudioEngine:
         t0 = time.time()
         rc, log_tail = self._run_subprocess(cmd, on_line=_on_line, timeout_sec=1800)
         elapsed_ms = (time.time() - t0) * 1000.0
+        if not is_mock_llmoo:
+            self._last_gpu_job_end_ts = time.time()
 
         if self._reload_interrupt_event.is_set() or self._cancel_event.is_set():
             for p in (tmp_mp4, tmp_head_lat, tmp_tail_lat):
