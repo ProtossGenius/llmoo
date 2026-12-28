@@ -112,6 +112,15 @@ struct HwProbeOptions {
 };
 
 std::string default_hw_cache_dir();
+
+// 生成形状为 [K, N] 的合成权重（原生 GGUF 块格式，无 NaN/非规格化数），供探测与内核调优使用
+io::RawTensorData make_synthetic_weight_matrix(const std::string& name, int K, int N, DType dt);
+
+// 按后端 id（"cpu"|"mlx"|"cuda"|"wgpu"|...，可带设备后缀）创建一个独立的 scratch 后端实例
+std::unique_ptr<Backend> create_scratch_backend(const std::string& backend_id);
+
+// 规范化后端名称：如 "WGPU(Apple M5 Max,Metal)" -> "wgpu"
+std::string normalize_backend_name(const std::string& raw);
 int         detect_recommended_cpu_threads();
 size_t      detect_system_total_ram_bytes();
 size_t      detect_system_free_ram_bytes();

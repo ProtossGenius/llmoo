@@ -613,7 +613,105 @@ public:
                                         dtype_bit(DType::Q5_0) | dtype_bit(DType::Q4_K) |
                                         dtype_bit(DType::Q6_K) |
                                         dtype_bit(DType::F16)  | dtype_bit(DType::F32);
+        caps.kernel_catalog           = cuda_kernel_catalog();
         return caps;
+    }
+
+    // ========================================================================
+    // 底层算子目录（Kernel Catalog）：由编译期 Pass 7 依据本机实测择优（未选择时沿用 CudaArchPolicy 默认启发式）
+    //   Decode GEMV (M=1)：cuda.gemv.w{1,2,4}（单 row 内核 + 每 block 1/2/4 warp）、
+    //                      cuda.gemv.splitk{2,4,8}（K 维切分 + reduce）、cuda.gemv.mwrow{2,4}（每 row 多 warp）
+    //   Prefill (M>=2)：cuda.gemm.mmq（零反量化 __dp4a / INT8-TC MMQ）、cuda.gemm.no_mmq（禁用 MMQ，走 TC/cuBLAS/DP4A GEMM）
+    //                  cuda.q8gemm.{skinny,tile64,tc64x32,tc64x64}（Q8_0 专用 GEMM 分块策略）
+    // ========================================================================
+    std::vector<KernelVariantDesc> cuda_kernel_catalog() const {
+        const uint32_t lin = kernel_op_class_bit(KernelOpClass::Linear);
+        const uint32_t q32 = dtype_bit(DType::Q8_0) | dtype_bit(DType::Q4_0) | dtype_bit(DType::Q5_0);
+        const uint32_t qk  = dtype_bit(DType::Q4_K) | dtype_bit(DType::Q6_K);
+        const uint32_t q8  = dtype_bit(DType::Q8_0);
+        std::vector<KernelVariantDesc> cat;
+        auto add2 = [&](const char* id, int m_min, int m_max) {
+            cat.push_back(KernelVariantDesc{id, lin, q32, m_min, m_max, 32});
+            cat.push_back(KernelVariantDesc{id, lin, qk, m_min, m_max, 256});
+        };
+        for (const char* id : {"cuda.gemv.w1", "cuda.gemv.w2", "cuda.gemv.w4", "cuda.gemv.splitk2",
+                               "cuda.gemv.splitk4", "cuda.gemv.splitk8", "cuda.gemv.mwrow2", "cuda.gemv.mwrow4"}) {
+            add2(id, 1, 1);
+        }
+#if LLMOO_HAS_CUDA_MMQ_DP4A
+        if (policy_.has_dp4a) {
+            add2("cuda.gemm.mmq", 2, INT_MAX);
+            add2("cuda.gemm.no_mmq", 2, INT_MAX);
+        }
+#endif
+        if (policy_.has_dp4a) {
+            cat.push_back(KernelVariantDesc{"cuda.q8gemm.skinny", lin, q8, 2, INT_MAX, 32});
+            cat.push_back(KernelVariantDesc{"cuda.q8gemm.tile64", lin, q8, 2, INT_MAX, 32});
+        }
+        if (policy_.has_int8_tc) {
+            cat.push_back(KernelVariantDesc{"cuda.q8gemm.tc64x32", lin, q8, 2, INT_MAX, 32});
+            cat.push_back(KernelVariantDesc{"cuda.q8gemm.tc64x64", lin, q8, 2, INT_MAX, 32});
+        }
+        return cat;
+    }
+
+    // ===== 编译期选择结果的运行时索引（按 op 与按权重；存放副本，避免悬垂引用） =====
+    static uint64_t kernel_choice_hash(const CompiledIR& c) noexcept {
+        uint64_t h   = 1469598103934665603ULL;
+        auto     mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+        mix(static_cast<uint64_t>(c.ir.ops.size()));
+        for (const auto& st : c.exec_plan) {
+            if (st.kernel_choices.empty()) continue;
+            mix(static_cast<uint64_t>(st.op_begin));
+            for (const auto& kc : st.kernel_choices) {
+                mix(static_cast<uint64_t>(static_cast<uint32_t>(kc.m_max)));
+                for (char ch : kc.id) mix(static_cast<unsigned char>(ch));
+            }
+        }
+        return h;
+    }
+
+    void refresh_kernel_choices(const CompiledIR& c) {
+        const uint64_t h = kernel_choice_hash(c);
+        if (kc_ops_ptr_ == c.ir.ops.data() && h == kc_hash_ && kc_by_op_.size() == c.ir.ops.size()) return;
+        kc_ops_ptr_ = c.ir.ops.data();
+        kc_hash_    = h;
+        kc_store_.clear();
+        kc_by_op_.assign(c.ir.ops.size(), -1);
+        kc_by_weight_.clear();
+        for (const auto& st : c.exec_plan) {
+            if (st.kernel_choices.empty()) continue;
+            const int slot = static_cast<int>(kc_store_.size());
+            kc_store_.push_back(st.kernel_choices);
+            for (int i = std::max(0, st.op_begin); i < st.op_end && i < static_cast<int>(c.ir.ops.size()); ++i) {
+                kc_by_op_[static_cast<size_t>(i)] = slot;
+                const auto& op = c.ir.ops[static_cast<size_t>(i)];
+                if (op.op == OpType::LINEAR) {
+                    if (const DeviceWeight* w = find_weight(op.weight)) kc_by_weight_[w] = slot;
+                }
+            }
+        }
+    }
+
+    const std::string* kernel_for_node(const OpNode& node, int M) const noexcept {
+        if (kc_store_.empty() || !kc_ops_ptr_) return nullptr;
+        const OpNode* b = kc_ops_ptr_;
+        if (&node < b || &node >= b + kc_by_op_.size()) return nullptr;
+        const int slot = kc_by_op_[static_cast<size_t>(&node - b)];
+        return (slot >= 0) ? select_kernel_choice(kc_store_[static_cast<size_t>(slot)], M) : nullptr;
+    }
+
+    const std::string* kernel_for_weight(const DeviceWeight* w, int M) const noexcept {
+        if (kc_store_.empty() || !w) return nullptr;
+        auto it = kc_by_weight_.find(w);
+        return (it != kc_by_weight_.end()) ? select_kernel_choice(kc_store_[static_cast<size_t>(it->second)], M) : nullptr;
+    }
+
+    static bool kernel_is(const std::string* id, const char* name) noexcept {
+        return id && *id == name;
+    }
+    static bool kernel_is_q8gemm(const std::string* id) noexcept {
+        return id && id->rfind("cuda.q8gemm.", 0) == 0;
     }
 
     template <typename T>
@@ -2328,6 +2426,7 @@ public:
                        std::vector<float>&       out_logits) override {
         if (batch_size <= 0) return false;
         if (!ensure_slot_buffers(compiled, batch_size)) return false;
+        refresh_kernel_choices(compiled);
 
         float* d_in = slot_bufs_.at("inputs");
         LLMOO_CUDA_CHECK(cudaMemcpyAsync(d_in, inputs.data(), inputs.size() * sizeof(float), cudaMemcpyHostToDevice, stream_));
@@ -3459,7 +3558,8 @@ private:
     bool ensure_decode_graph(const CompiledIR& compiled, bool with_argmax) {
         cudaGraphExec_t& exec_ref = with_argmax ? decode_graph_exec_argmax_ : decode_graph_exec_logits_;
         cudaGraph_t&     graph_ref = with_argmax ? decode_graph_argmax_     : decode_graph_logits_;
-        if (exec_ref && captured_ir_ops_ == compiled.ir.ops.size()) return true;
+        refresh_kernel_choices(compiled);
+        if (exec_ref && captured_ir_ops_ == compiled.ir.ops.size() && captured_kc_hash_ == kc_hash_) return true;
 
         if (exec_ref)  { cudaGraphExecDestroy(exec_ref); exec_ref  = nullptr; }
         if (graph_ref) { cudaGraphDestroy(graph_ref);    graph_ref = nullptr; }
@@ -3472,7 +3572,8 @@ private:
             return false;
         }
         LLMOO_CUDA_CHECK(cudaGraphInstantiate(&exec_ref, graph_ref, nullptr, nullptr, 0));
-        captured_ir_ops_ = compiled.ir.ops.size();
+        captured_ir_ops_  = compiled.ir.ops.size();
+        captured_kc_hash_ = kc_hash_;
         return true;
     }
 
@@ -3700,6 +3801,7 @@ private:
     // Decode 执行流（L == 1，按 CompiledIR::exec_plan 执行融合算子，可被 CUDA Graph 捕获）
     // ------------------------------------------------------------------------
     bool emit_decode_plan(const CompiledIR& compiled, bool with_argmax) {
+        refresh_kernel_choices(compiled);
         const auto& ops = compiled.ir.ops;
         std::string q8_ready_slot; // 当前 d_act_qs_/d_act_d_ 中缓存的已量化槽位名
 
@@ -3751,15 +3853,28 @@ private:
                 if (q8_ready_slot == out_slot) q8_ready_slot.clear();
                 return true;
             }
-            const int warps = policy_.gemv_warps_per_block(w->out_dim);
+            // 编译期选择（Pass 7）：覆盖 warps/block、每 row warp 数与 Split-K 因子；未选择时沿用 CudaArchPolicy
+            const std::string* kv = kernel_for_node(node, 1);
+            int  kv_warps = 0, kv_nw_row = 0, kv_sk = 0;
+            if (kv) {
+                if (*kv == "cuda.gemv.w1")           { kv_warps = 1; kv_nw_row = 1; kv_sk = 1; }
+                else if (*kv == "cuda.gemv.w2")      { kv_warps = 2; kv_nw_row = 1; kv_sk = 1; }
+                else if (*kv == "cuda.gemv.w4")      { kv_warps = 4; kv_nw_row = 1; kv_sk = 1; }
+                else if (*kv == "cuda.gemv.splitk2") { kv_nw_row = 1; kv_sk = 2; }
+                else if (*kv == "cuda.gemv.splitk4") { kv_nw_row = 1; kv_sk = 4; }
+                else if (*kv == "cuda.gemv.splitk8") { kv_nw_row = 1; kv_sk = 8; }
+                else if (*kv == "cuda.gemv.mwrow2")  { kv_nw_row = 2; kv_sk = 1; }
+                else if (*kv == "cuda.gemv.mwrow4")  { kv_nw_row = 4; kv_sk = 1; }
+            }
+            const int warps = (kv_warps > 0) ? kv_warps : policy_.gemv_warps_per_block(w->out_dim);
             const int grid  = (w->out_dim + warps - 1) / warps;
 
             const int qkind = ggml_to_quant_kind(w->type);
             if (qkind >= 0 && (w->in_dim & 31) == 0) {
                 ensure_q8_act(node.in0, w->in_dim);
                 const bool is_kq = (qkind == cuda_kernels::QK_Q4_K || qkind == cuda_kernels::QK_Q6_K);
-                const int nw_row = policy_.gemv_warps_per_row(w->out_dim, w->in_dim, is_kq);
-                const int sk = (nw_row >= 2) ? 1 : policy_.gemv_split_k(w->out_dim, w->in_dim, is_kq);
+                const int nw_row = (kv_nw_row > 0) ? kv_nw_row : policy_.gemv_warps_per_row(w->out_dim, w->in_dim, is_kq);
+                const int sk = (nw_row >= 2) ? 1 : ((kv_sk > 0) ? kv_sk : policy_.gemv_split_k(w->out_dim, w->in_dim, is_kq));
                 if (nw_row >= 2) {
                     if (qkind == cuda_kernels::QK_Q8_0) {
                         cuda_kernels::gemv_quant_mw_row_kernel<cuda_kernels::QK_Q8_0><<<w->out_dim, nw_row * 32, 0, stream_>>>(
@@ -3810,7 +3925,7 @@ private:
                 } else if (qkind == cuda_kernels::QK_Q4_K) {
                     cuda_kernels::gemv_q4_k_q8_1_kernel<<<grid, warps * 32, 0, stream_>>>(
                         w->d_raw, b_ptr, residual, d_act_qs_, d_act_d_, d_act_s_, out_ptr, w->out_dim, w->in_dim);
-                } else if (w->in_dim >= 2048) {
+                } else if (w->in_dim >= 2048 && kv_warps == 0) {
                     cuda_kernels::gemv_q6_k_q8_1_mw4_kernel<<<w->out_dim, 128, 0, stream_>>>(
                         w->d_raw, b_ptr, residual, d_act_qs_, d_act_d_, out_ptr, w->out_dim, w->in_dim);
                 } else {
@@ -4986,6 +5101,10 @@ private:
 
     bool can_use_wxa16_weight(const DeviceWeight* w, int L) const {
         if (!w) return false;
+        if (const std::string* kv = kernel_for_weight(w, L);
+            kernel_is_q8gemm(kv) || kernel_is(kv, "cuda.gemm.mmq")) {
+            return false;
+        }
         if (w->is_host_mapped && L > 128) return false;
         if (prefill_tight_vram_ && policy_.has_int8_tc && L >= 16 && w->out_dim > 0) {
             if ((w->type == cuda_detail::GgmlTensorType::Q4_K || w->type == cuda_detail::GgmlTensorType::Q6_K) && (w->in_dim & 255) == 0) return true;
@@ -5069,6 +5188,9 @@ private:
     //   - sm_61 & low-M fallback: scalar __dp4a MMQ (cuda_mmq_dp4a.cuh)
     bool can_use_tc_mmq_weight(const DeviceWeight* w, int L, size_t group_fp16_bytes = 0) const {
         if (!w) return false;
+        if (const std::string* kv = kernel_for_weight(w, L); kernel_is_q8gemm(kv) || kernel_is(kv, "cuda.gemm.no_mmq")) {
+            return false;
+        }
         // Host-mapped (PCIe zero-copy spilled) weights at L > 128 should dequant ONCE over PCIe into HBM2e FP16
         // rather than re-reading weights over PCIe across ceil(L/128) MMQ M-tiles!
         if (w->is_host_mapped && L > 128) return false;
@@ -5077,6 +5199,8 @@ private:
 
     bool can_use_mmq_weight(const DeviceWeight* w, int L, size_t group_fp16_bytes = 0) const {
         if (w && w->has_st_quant()) return st_quant_use_mmq(w, L);
+        const std::string* kv = kernel_for_weight(w, L);
+        if (kernel_is_q8gemm(kv) || kernel_is(kv, "cuda.gemm.no_mmq")) return false;
         if (can_use_tc_mmq_weight(w, L, group_fp16_bytes)) return true;
 #if LLMOO_HAS_CUDA_MMQ_DP4A
         if (!w || L <= 1 || (w->in_dim & 31) != 0) return false;
@@ -5086,6 +5210,7 @@ private:
         }
         const int qk = ggml_to_quant_kind(w->type);
         if (qk < 0) return false;
+        if (kernel_is(kv, "cuda.gemm.mmq")) return true; // 编译期实测选择：强制零反量化 MMQ
         return policy_.should_use_mmq_prefill(L, w->out_dim, w->in_dim, ggml_bits_per_weight(w->type));
 #else
         (void)w; (void)L; (void)group_fp16_bytes;
@@ -5680,6 +5805,7 @@ private:
                           std::vector<double>*                  out_step_us     = nullptr,
                           std::unordered_map<std::string, int>* slot_rows_ptr   = nullptr,
                           int                                   batch_B         = 1) {
+        refresh_kernel_choices(compiled);
         const auto& ops        = compiled.ir.ops;
         const int   slice_op   = (keep_all_logits || slot_rows_ptr != nullptr) ? -1 : compiled.prefill_last_token_slice_op;
         int         cur_L      = L;
@@ -5783,7 +5909,7 @@ private:
                     w->type == cuda_detail::GgmlTensorType::Q4_K ||
                     w->type == cuda_detail::GgmlTensorType::Q6_K ||
                     w->type == cuda_detail::GgmlTensorType::F16 ||
-                    (w->type == cuda_detail::GgmlTensorType::Q8_0 &&
+                    (w->type == cuda_detail::GgmlTensorType::Q8_0 && !kernel_is_q8gemm(kernel_for_weight(w, curL)) &&
                      (policy_.use_fp16_tc_for_q8(curL, eff_out, w->in_dim) || can_use_wxa16_weight(w, curL))));
         };
 
@@ -7485,7 +7611,8 @@ private:
                         set_r(node.out, L);
                         return true;
                     }
-                    if (L > 1 && policy_.use_fp16_tc_for_q8(L, w->out_dim, w->in_dim)) {
+                    const std::string* q8_kv = (L > 1) ? kernel_for_weight(w, L) : nullptr;
+                    if (L > 1 && !kernel_is_q8gemm(q8_kv) && policy_.use_fp16_tc_for_q8(L, w->out_dim, w->in_dim)) {
                         if (!run_fp16_tc_linear(w, b_ptr, node.in0, x_ptr, y_ptr, L, /*accumulate_beta1=*/false, next_pf)) return false;
                         invalidate_act(node.out);
                         set_r(node.out, L);
@@ -7499,7 +7626,13 @@ private:
                         prefill_q8_L_     = L;
                         prefill_q8_has_s_ = true;
                     }
-                    const Q8GemmStrategy strat = policy_.select_q8_gemm(L, w->out_dim, w->in_dim);
+                    Q8GemmStrategy strat = policy_.select_q8_gemm(L, w->out_dim, w->in_dim);
+                    if (L > 1 && q8_kv) {
+                        if (*q8_kv == "cuda.q8gemm.skinny" && policy_.has_dp4a)       strat = Q8GemmStrategy::Dp4aSkinny32x16K64;
+                        else if (*q8_kv == "cuda.q8gemm.tile64" && policy_.has_dp4a)  strat = Q8GemmStrategy::Dp4aTile64x64;
+                        else if (*q8_kv == "cuda.q8gemm.tc64x32" && policy_.has_int8_tc) strat = Q8GemmStrategy::TensorCore64x32;
+                        else if (*q8_kv == "cuda.q8gemm.tc64x64" && policy_.has_int8_tc) strat = Q8GemmStrategy::TensorCore64x64;
+                    }
                     if (strat == Q8GemmStrategy::WarpGemv128B) {
                         const int warps = policy_.gemv_warps_per_block(w->out_dim);
                         const int grid_mv = (w->out_dim + warps - 1) / warps;
@@ -8648,6 +8781,14 @@ private:
     cudaGraph_t     decode_graph_logits_      = nullptr;
     cudaGraphExec_t decode_graph_exec_logits_ = nullptr;
     size_t          captured_ir_ops_          = 0;
+    uint64_t        captured_kc_hash_         = 0;
+
+    // 编译期 Pass 7 kernel_choices 运行时索引
+    const OpNode*                                      kc_ops_ptr_ = nullptr;
+    uint64_t                                           kc_hash_    = 0;
+    std::vector<std::vector<KernelChoice>>             kc_store_;
+    std::vector<int>                                   kc_by_op_;
+    std::unordered_map<const DeviceWeight*, int>       kc_by_weight_;
 
     // 同前缀多请求（Hydragen Cascade Batch）私有后缀 KV 与 Packed 元数据缓冲
     half*    d_sp_k_cache_   = nullptr;

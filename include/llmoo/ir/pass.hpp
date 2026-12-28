@@ -2,6 +2,7 @@
 
 #include "llmoo/core/types.hpp"
 #include "llmoo/ir/graph.hpp"
+#include "llmoo/ir/kernel_catalog.hpp"
 #include <cstddef>
 #include <string>
 #include <unordered_map>
@@ -35,6 +36,10 @@ struct TargetCapabilities {
     bool        allow_mixed_quant_fusion = false; // 若为 false，仅当参与融合的权重具有相同量化格式时才合并
     uint32_t    fast_quant_mask          = 0u;    // 后端具备专用高速核函数（如 DP4A/TensorCore/MMQ）的量化格式位掩码
     DType       preferred_kv_dtype       = DType::F16;
+
+    // 后端声明的底层算子目录（同一逻辑运算的多种实现）；编译期由实测调优缓存为每个 step 选择最优实现。
+    // 为空表示后端不支持编译期选择（完全沿用后端默认启发式）。
+    std::vector<KernelVariantDesc> kernel_catalog;
 
     constexpr bool supports_op(OpType op) const noexcept {
         return (supported_ops_mask & op_bit(op)) != 0;
@@ -78,6 +83,12 @@ struct FusedExecStep {
     DType         weight_dtype = DType::UNKNOWN; // 编译期解析出的权重存储/量化格式（混合格式记为 UNKNOWN）
     int           gate_op_idx  = -1;             // FusedGateUp* 顺序无关时的 gate LINEAR 索引
     int           up_op_idx    = -1;             // FusedGateUp* 顺序无关时的 up LINEAR 索引
+    // 编译期依据实测数据选出的底层算子（按 token 行数 M 分桶）；为空时后端使用默认启发式
+    std::vector<KernelChoice> kernel_choices;
+
+    const std::string* kernel_for(int M) const noexcept {
+        return kernel_choices.empty() ? nullptr : select_kernel_choice(kernel_choices, M);
+    }
 };
 
 // IR 编译/形状推导 Pass 为每个 cached_var 计算出的完整缓存规格

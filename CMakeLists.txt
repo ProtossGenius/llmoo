@@ -144,6 +144,7 @@ add_library(llmoo STATIC
     src/ir/hw_prober.cpp
     src/ir/aot_artifact.cpp
     src/ir/dp_compiler.cpp
+    src/ir/kernel_tuner.cpp
     src/model/tokenizer.cpp
     src/model/model.cpp
     src/model/compiled_runner.cpp
@@ -283,6 +284,7 @@ if(LLMOO_BUILD_TESTS)
     endfunction()
 
     llmoo_add_gtest(test_ir_pass     tests/test_ir_pass.cpp     llmoo::llmoo)
+    llmoo_add_gtest(test_kernel_select tests/test_kernel_select.cpp llmoo::llmoo)
     llmoo_add_gtest(test_optimize_moe_and_paged tests/test_optimize_moe_and_paged.cpp llmoo::llmoo)
     target_compile_definitions(test_optimize_moe_and_paged PRIVATE LLMOO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     llmoo_add_gtest(test_ir_custom_blocks tests/test_ir_custom_blocks.cpp llmoo::llmoo)

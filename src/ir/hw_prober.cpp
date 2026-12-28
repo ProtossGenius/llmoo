@@ -2,6 +2,7 @@
 
 #include "llmoo/io/model_io.hpp"
 #include "llmoo/ir/graph.hpp"
+#include "llmoo/ir/kernel_tuner.hpp"
 
 #include <algorithm>
 #include <array>
@@ -129,16 +130,6 @@ bool query_backend_unified_memory(const B& backend) {
     }
 #endif
     return false;
-}
-
-template <typename B>
-void maybe_set_backend_schedule(B& backend, const std::string& json_str) {
-    if constexpr (requires { backend.set_runtime_schedule_json(json_str); }) {
-        backend.set_runtime_schedule_json(json_str);
-    } else {
-        (void)backend;
-        (void)json_str;
-    }
 }
 
 std::unique_ptr<Backend> create_scratch_backend_for_id(const std::string& backend_id) {
@@ -370,12 +361,11 @@ void probe_single_device(Backend&             scratch_backend,
     };
 
     const bool is_gpu_like = (out_dev.backend_id != "cpu");
-    const std::vector<std::string> gemv_variants = is_gpu_like
-                                                       ? std::vector<std::string>{"default", "simd_nr2", "simd_nr4"}
-                                                       : std::vector<std::string>{"default", "simd_vec"};
-    const std::vector<std::string> gemm_variants = is_gpu_like
-                                                       ? std::vector<std::string>{"default", "tiled_bm64", "tiled_bm128"}
-                                                       : std::vector<std::string>{"default", "tiled_m64"};
+    // 注意：真实的底层算子变体由后端在 TargetCapabilities::kernel_catalog 中声明，并由 kernel_tuner 在模型真实形状上
+    // 通过生产执行路径逐一计时。此处只测量后端默认启发式的整体带宽/算力（旧版本在这里下发的
+    // "simd_nr2/tiled_bm64" 等虚构变体名没有任何后端识别，实际是对同一内核重复计时取噪声最优）。
+    const std::vector<std::string> gemv_variants = {"default"};
+    const std::vector<std::string> gemm_variants = {"default"};
 
     const int warmup = std::max(1, opts.warmup_iters);
     const int iters  = std::max(2, opts.bench_iters);
@@ -434,8 +424,6 @@ void probe_single_device(Backend&             scratch_backend,
         double best_v_bw = 0.0;
         double best_v_us = 1e12;
         for (const auto& var : gemv_variants) {
-            maybe_set_backend_schedule(scratch_backend,
-                                       nlohmann::json({{"phase", "decode"}, {"kernel_variant", var}}).dump());
             for (int w = 0; w < warmup; ++w) {
                 (void)scratch_backend.forward_batch(cir, x_m1, 1, y_out);
             }
@@ -479,8 +467,6 @@ void probe_single_device(Backend&             scratch_backend,
         double best_m_us     = 1e12;
         const double gemm_flops = 2.0 * static_cast<double>(kGemmM) * static_cast<double>(kProbeK) * static_cast<double>(kProbeN);
         for (const auto& var : gemm_variants) {
-            maybe_set_backend_schedule(scratch_backend,
-                                       nlohmann::json({{"phase", "prefill"}, {"kernel_variant", var}}).dump());
             for (int w = 0; w < warmup; ++w) {
                 (void)scratch_backend.forward_batch(cir, x_m128, kGemmM, y_out);
             }
@@ -516,8 +502,6 @@ void probe_single_device(Backend&             scratch_backend,
 
         out_dev.quant_profiles.push_back(std::move(qp));
     }
-
-    maybe_set_backend_schedule(scratch_backend, "");
 
     if (max_gemv_bw > out_dev.measured_read_bw_gbps) {
         out_dev.measured_read_bw_gbps = max_gemv_bw;
@@ -775,6 +759,18 @@ LinkMetrics measure_tcp_loopback_link(const std::string& src_dev, const std::str
 
 } // namespace
 
+io::RawTensorData make_synthetic_weight_matrix(const std::string& name, int K, int N, DType dt) {
+    return make_synthetic_quant_matrix(name, K, N, dt);
+}
+
+std::unique_ptr<Backend> create_scratch_backend(const std::string& backend_id) {
+    return create_scratch_backend_for_id(backend_id);
+}
+
+std::string normalize_backend_name(const std::string& raw) {
+    return normalize_backend_id(raw);
+}
+
 // ============================================================================
 // JSON Serialization for Probed Profiles
 // ============================================================================
@@ -932,6 +928,7 @@ nlohmann::json ProbedDeviceProfile::to_json() const {
             {"allow_mixed_quant_fusion", target_caps.allow_mixed_quant_fusion},
             {"fast_quant_mask",          target_caps.fast_quant_mask},
             {"preferred_kv_dtype",       dtype_name(target_caps.preferred_kv_dtype)},
+            {"kernel_catalog",           kernel_catalog_to_json(target_caps.kernel_catalog)},
         }},
         {"quant_profiles", std::move(qarr)},
     };
@@ -977,6 +974,7 @@ ProbedDeviceProfile ProbedDeviceProfile::from_json(const nlohmann::json& j) {
         d.target_caps.fuse_residual_norm       = tc.value("fuse_residual_norm", false);
         d.target_caps.fuse_rope_cache          = tc.value("fuse_rope_cache", false);
         d.target_caps.fuse_linear_residual     = tc.value("fuse_linear_residual", false);
+        if (tc.contains("kernel_catalog")) d.target_caps.kernel_catalog = kernel_catalog_from_json(tc.at("kernel_catalog"));
         d.target_caps.fuse_elem_chain          = tc.value("fuse_elem_chain", true);
         d.target_caps.fuse_moe_router_topk     = tc.value("fuse_moe_router_topk", true);
         d.target_caps.allow_mixed_quant_fusion = tc.value("allow_mixed_quant_fusion", false);
@@ -1181,14 +1179,15 @@ bool probe_hardware_profile(Backend*               primary_backend,
         (p_caps.allow_mixed_quant_fusion ? (1u << 10) : 0u);
 
     std::ostringstream fp_raw;
-    fp_raw << "v6|" << host << "|" << os_arch << "|" << primary_id << "|"
+    fp_raw << "v7|" << host << "|" << os_arch << "|" << primary_id << "|"
            << prim_hw.device_name << "|" << prim_hw.vram_bytes << "|"
            << sys_ram << "|" << cpu_cores << "|t=" << eff_threads
            << "|cpu=" << (opts.probe_cpu_companion ? 1 : 0)
            << "|tcp=" << (opts.probe_tcp_loopback ? 1 : 0)
            << "|qm=" << p_caps.fast_quant_mask
            << "|cf=" << caps_flags
-           << "|ops=" << p_caps.supported_ops_mask.lo << ":" << p_caps.supported_ops_mask.hi;
+           << "|ops=" << p_caps.supported_ops_mask.lo << ":" << p_caps.supported_ops_mask.hi
+           << "|kc=" << p_caps.kernel_catalog.size();
     const std::string fingerprint = primary_id + "_" + fnv1a_128_hex(fp_raw.str()).substr(0, 16);
 
     const std::string cache_dir = opts.cache_dir.empty() ? default_hw_cache_dir() : opts.cache_dir;

@@ -2,6 +2,9 @@
 #include "llmoo/model/model.hpp"
 #include "llmoo/io/model_io.hpp"
 #include "llmoo/ir/registry.hpp"
+#if !defined(__EMSCRIPTEN__)
+#include "llmoo/ir/kernel_tuner.hpp"
+#endif
 #if !defined(__EMSCRIPTEN__) && defined(LLMOO_HAS_SERVER_POOL)
 #include "llmoo/server/remote_client.hpp"
 #endif
@@ -25,6 +28,17 @@
 namespace llmoo {
 
 namespace {
+
+// Pass 7（编译期底层算子选择）：依据本机实测调优缓存为执行计划写入 kernel_choices；
+// 后端未声明 kernel_catalog、LLMOO_AUTOTUNE=0 或缓存缺失且不可调优时为 no-op（沿用后端默认启发式）。
+void apply_model_kernel_selection(Backend& backend, CompiledIR& compiled) {
+#if !defined(__EMSCRIPTEN__)
+    (void)apply_kernel_selection(backend, compiled);
+#else
+    (void)backend;
+    (void)compiled;
+#endif
+}
 
 std::atomic<bool> g_in_server_process{false};
 std::atomic<bool> g_disable_server_proxy{false};
@@ -673,6 +687,7 @@ bool Model::init(const char* gguf_path, int max_ctx, const ModelIR& custom_ir) {
         return false;
     }
 
+    apply_model_kernel_selection(*backend_, compiled_);
     if (!backend_->init_caches(compiled_)) {
         last_error_ = std::string("Backend '") + backend_->name() + "' failed to initialize caches";
         return false;
@@ -753,6 +768,7 @@ bool Model::init_from_oom(const char* model_path, const char* oom_path, int max_
         std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
+    apply_model_kernel_selection(*backend_, compiled_);
     if (!backend_->init_caches(compiled_)) {
         last_error_ = std::string("Backend '") + backend_->name() + "' failed to initialize caches";
         return false;
@@ -852,6 +868,7 @@ bool Model::init_from_memory(const uint8_t*     data,
         std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
+    apply_model_kernel_selection(*backend_, compiled_);
     if (!backend_->init_caches(compiled_)) {
         last_error_ = std::string("Backend '") + backend_->name() + "' failed to initialize caches";
         return false;
@@ -931,6 +948,7 @@ bool Model::init_from_pread(const io::PreadFn& pread,
         std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
         return false;
     }
+    apply_model_kernel_selection(*backend_, compiled_);
     if (!backend_->init_caches(compiled_)) {
         last_error_ = std::string("Backend '") + backend_->name() + "' failed to initialize caches";
         return false;
@@ -1027,6 +1045,7 @@ bool Model::init(ModelConfig&       cfg,
             std::fprintf(stderr, "[llmoo] %s\n", last_error_.c_str());
             return false;
         }
+        apply_model_kernel_selection(*backend_, compiled_);
         if (!backend_->init_caches(compiled_)) {
             last_error_ = std::string("Backend '") + backend_->name() + "' failed to initialize caches";
             return false;
@@ -1080,6 +1099,7 @@ bool Model::init(ModelConfig&       cfg,
         return false;
     }
 
+    apply_model_kernel_selection(*backend_, compiled_);
     if (!backend_->init_caches(compiled_)) {
         last_error_ = std::string("Backend '") + backend_->name() + "' failed to initialize caches";
         return false;

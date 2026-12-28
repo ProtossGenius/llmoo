@@ -2,6 +2,8 @@
 
 #include "llmoo/core/roofline.hpp"
 #include "llmoo/io/model_io.hpp"
+#include "llmoo/ir/hw_prober.hpp"
+#include "llmoo/ir/kernel_tuner.hpp"
 #include "llmoo/ir/registry.hpp"
 #include "llmoo/oom/compiler.hpp"
 
@@ -698,28 +700,11 @@ CompiledPhasePlan solve_phase_hyperedge_dp(bool                       is_prefill
             return {"fused_lmhead_argmax"};
         }
 
-        std::vector<std::string> vars;
-        if (const auto* qp = dev.find_quant_profile(dt)) {
-            const std::string& best_v = is_prefill ? qp->best_gemm_variant : qp->best_gemv_variant;
-            if (!best_v.empty()) vars.push_back(best_v);
-            const auto& vmap = is_prefill ? qp->variant_gemm_tflops : qp->variant_gemv_bw_gbps;
-            for (const auto& kv : vmap) {
-                if (std::find(vars.begin(), vars.end(), kv.first) == vars.end()) {
-                    vars.push_back(kv.first);
-                }
-            }
-        }
-        if (vars.empty()) {
-            if (is_prefill) {
-                vars.push_back(backend_is_cpu ? "tiled_gemm_m64" : "nax_qmm_bm128");
-            } else {
-                vars.push_back(backend_is_cpu ? "simd_gemv_vec" : "simd_gemv_nr4");
-            }
-        }
-        if (std::find(vars.begin(), vars.end(), "default") == vars.end()) {
-            vars.push_back("default");
-        }
-        return vars;
+        // 真实的底层算子选择由后端 kernel_catalog + 本机实测调优缓存在 DP 之后完成
+        // （select_kernels_from_cache -> FusedExecStep::kernel_choices）。此处不再枚举
+        // 任何后端都不识别的虚构变体名（旧版 "simd_nr2"/"nax_qmm_bm128" 等只是噪声）。
+        (void)dt;
+        return std::vector<std::string>{"default"};
     };
 
     // Score a candidate hyper-edge [begin, end) with variant
@@ -929,7 +914,7 @@ CompiledPhasePlan solve_phase_hyperedge_dp(bool                       is_prefill
         if (can_fuse_rope_cache && i + 1 < N && !crosses_slice(i, i + 2)) {
             const auto& r = ops[static_cast<size_t>(i)];
             const auto& c = ops[static_cast<size_t>(i + 1)];
-            if (r.op == OpType::ROPE_NEOX &&
+            if (r.op == OpType::ROPE_NEOX && !r.attr.rope_2d && !r.attr.rope_3d &&
                 (c.op == OpType::CACHE_APPEND || c.op == OpType::CACHE_RING) &&
                 logical_layers[static_cast<size_t>(i)] == logical_layers[static_cast<size_t>(i + 1)] &&
                 r.out == c.in0 && !is_slot_read_after(ops, i + 1, r.out)) {
@@ -2156,6 +2141,23 @@ void derive_artifact_output_paths(const std::string&        base_or_out_path,
 // ============================================================================
 // Two-Level Model+Hardware-Aware Constrained DAG DP Compiler
 // ============================================================================
+namespace {
+
+// 依据设备实测调优缓存为阶段计划写入 kernel_choices，并同步 step_meta.kernel_variant（便于 `llmoo info` 诊断）
+void annotate_phase_plan_kernels(CompiledPhasePlan& plan, const ProbedDeviceProfile& dev) {
+    if (dev.target_caps.kernel_catalog.empty()) return;
+    const int n = apply_kernel_selection_from_cache(plan.compiled, dev.backend_id, dev.target_caps, dev.hw_spec);
+    if (n <= 0) return;
+    const int M = std::max(1, plan.nominal_tokens);
+    for (size_t si = 0; si < plan.compiled.exec_plan.size() && si < plan.step_meta.size(); ++si) {
+        if (const std::string* id = plan.compiled.exec_plan[si].kernel_for(M)) {
+            plan.step_meta[si].kernel_variant = *id;
+        }
+    }
+}
+
+} // namespace
+
 bool compile_aot_graph(const ModelIR&               raw_ir,
                        const ModelConfig&           cfg,
                        const TensorShapeMap&        weight_shapes,
@@ -2189,6 +2191,10 @@ bool compile_aot_graph(const ModelIR&               raw_ir,
     CompiledPhasePlan decode_plan = solve_phase_hyperedge_dp(
         /*is_prefill=*/false, base_compiled, weight_shapes, logical_layers, hw.primary, opts, feedback);
 
+    // 1b. Pass 7: per-platform kernel selection from measured autotune cache (no-op when absent)
+    annotate_phase_plan_kernels(prefill_plan, hw.primary);
+    annotate_phase_plan_kernels(decode_plan, hw.primary);
+
     // 2. Shared-Weight Equivalence Classes & Exact Per-Layer Memory Accounting
     auto shared_classes = analyze_shared_weight_classes(base_compiled.ir, weight_shapes);
     out_result.layer_memory = compute_layer_memory_accounting(decode_plan.compiled, eff_cfg, weight_shapes, opts);
@@ -2214,6 +2220,8 @@ bool compile_aot_graph(const ModelIR&               raw_ir,
         /*is_prefill=*/false, base_compiled, weight_shapes, logical_layers, cpu_dev, opts, nullptr);
     CompiledPhasePlan cpu_prefill_plan = solve_phase_hyperedge_dp(
         /*is_prefill=*/true, base_compiled, weight_shapes, logical_layers, cpu_dev, opts, nullptr);
+    annotate_phase_plan_kernels(cpu_decode_plan, cpu_dev);
+    annotate_phase_plan_kernels(cpu_prefill_plan, cpu_dev);
 
     // In GpuCpu mode, ensure primary accelerator is modeled strictly faster than CPU fallback
     // even when unit-tested on a CPU-only machine with synthetic VRAM budgets!
@@ -3070,6 +3078,28 @@ bool compile_aot_model(const std::string&       model_path,
         if (!probe_hardware_profile(active_backend, hw, popts, out_err)) return false;
     } else {
         if (!probe_hardware_profile(hw, popts, opts.preferred_backend, out_err)) return false;
+    }
+
+    // 4b. Autotune per-platform kernel variants on the model's real (dtype, K, N) shapes (one-time, cached
+    //     under ~/.llmoo/kernel_cache; LLMOO_AUTOTUNE=0|cache|force). The DP below reads the cache.
+    {
+        const KernelAutotuneMode kmode = kernel_autotune_mode_from_env();
+        if ((kmode == KernelAutotuneMode::Auto || kmode == KernelAutotuneMode::Force) &&
+            !hw.primary.target_caps.kernel_catalog.empty()) {
+            ModelConfig tune_cfg = meta.cfg;
+            if (opts.max_ctx > 0) tune_cfg.set("n_ctx", opts.max_ctx);
+            ArchRegistry::apply_ir_config(raw_ir, tune_cfg);
+            CompiledIR tune_base;
+            if (compile_ir(raw_ir, tune_cfg, meta.weight_shapes, hw.primary.target_caps, tune_base)) {
+                std::unique_ptr<Backend> owned;
+                Backend* tb = active_backend;
+                if (!tb || normalize_backend_name(tb->name() ? tb->name() : "") != hw.primary.backend_id) {
+                    owned = create_scratch_backend(hw.primary.backend_id);
+                    tb    = owned.get();
+                }
+                if (tb) (void)apply_kernel_selection(*tb, tune_base, kmode);
+            }
+        }
     }
 
     // 5. Run Two-Level Constrained DAG DP Compiler

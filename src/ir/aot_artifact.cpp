@@ -1,6 +1,7 @@
 #include "llmoo/ir/aot_artifact.hpp"
 
 #include "llmoo/io/model_io.hpp"
+#include "llmoo/ir/kernel_tuner.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -735,14 +736,16 @@ nlohmann::json serialize_compiled_ir_json(const CompiledIR& c) {
 
     nlohmann::json plan_j = nlohmann::json::array();
     for (const auto& st : c.exec_plan) {
-        plan_j.push_back({
+        nlohmann::json sj = {
             {"kind",         fused_step_kind_str(st.kind)},
             {"op_begin",     st.op_begin},
             {"op_end",       st.op_end},
             {"weight_dtype", dtype_name(st.weight_dtype)},
             {"gate_op_idx",  st.gate_op_idx},
             {"up_op_idx",    st.up_op_idx},
-        });
+        };
+        if (!st.kernel_choices.empty()) sj["kernel_choices"] = kernel_choices_to_json(st.kernel_choices);
+        plan_j.push_back(std::move(sj));
     }
 
     nlohmann::json moe_j = nlohmann::json::array();
@@ -999,6 +1002,7 @@ bool deserialize_compiled_ir_json(const nlohmann::json& j, CompiledIR& out, std:
             }
             st.gate_op_idx = pj.value("gate_op_idx", -1);
             st.up_op_idx   = pj.value("up_op_idx", -1);
+            if (pj.contains("kernel_choices")) st.kernel_choices = kernel_choices_from_json(pj.at("kernel_choices"));
             c.exec_plan.push_back(st);
         }
     }

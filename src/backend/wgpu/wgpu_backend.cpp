@@ -820,6 +820,8 @@ struct WgpuBackend::Impl {
     ModelConfig                                      cfg;
     size_t                                           max_weight_shard_bytes = 64ULL * 1024ULL * 1024ULL;
     int                                              stream_burst_override  = 0;
+    // 当前执行的计划 step（携带编译期 Pass 7 选出的 kernel_choices）；为空时使用默认启发式
+    const FusedExecStep*                             active_step            = nullptr;
     std::unordered_map<std::string, GpuWeight>       weights;
     std::vector<std::string>                         weight_order;
     std::unordered_map<std::string, GpuCacheBank>    caches;
@@ -1139,6 +1141,27 @@ struct WgpuBackend::Impl {
         return (M <= 12u) && (div_ceil_u32(M, 32u) * div_ceil_u32(N, 64u) < 40u);
     }
 
+    // 底层算子目录（wgpu.gemv / wgpu.tile32x64 / wgpu.tile64x64）的编译期选择结果
+    enum class WgpuLinTier : uint8_t { Auto, Gemv, Tile32, Tile64 };
+
+    WgpuLinTier active_linear_tier(uint32_t M) const noexcept {
+        const std::string* id = active_step ? active_step->kernel_for(static_cast<int>(M)) : nullptr;
+        if (!id) return WgpuLinTier::Auto;
+        if (*id == "wgpu.gemv") return WgpuLinTier::Gemv;
+        if (*id == "wgpu.tile32x64") return WgpuLinTier::Tile32;
+        if (*id == "wgpu.tile64x64") return WgpuLinTier::Tile64;
+        return WgpuLinTier::Auto;
+    }
+
+    static bool tier_use_gemv(WgpuLinTier t, uint32_t M, uint32_t N) noexcept {
+        return (t == WgpuLinTier::Auto) ? prefer_gemv_short_prefill(M, N) : (t == WgpuLinTier::Gemv);
+    }
+
+    static bool tier_want_tile64(WgpuLinTier t, uint32_t M, uint32_t N) noexcept {
+        if (t == WgpuLinTier::Auto) return M >= 64u && (div_ceil_u32(M, 64u) * div_ceil_u32(N, 64u) >= 64u);
+        return t == WgpuLinTier::Tile64;
+    }
+
     static BufferBinding bind_full(BufferHandle b) noexcept {
         return BufferBinding{b, 0, 0};
     }
@@ -1155,12 +1178,13 @@ struct WgpuBackend::Impl {
 
     void dispatch_matmul_f32_b(BufferHandle x, BufferHandle w, BufferBinding bias, BufferBinding y,
                                uint32_t M, uint32_t N, uint32_t K, bool has_bias, bool transpose_b,
-                               BufferBinding residual = {}, bool has_residual = false) {
+                               BufferBinding residual = {}, bool has_residual = false,
+                               WgpuLinTier tier = WgpuLinTier::Auto) {
         BufferBinding bbuf = (has_bias && bias.buf.valid()) ? bias : bind_full(hal.dummy_buffer());
         BufferBinding rbuf = (has_residual && residual.buf.valid()) ? residual : bind_full(hal.dummy_buffer());
         const uint32_t hb  = (has_bias && bias.buf.valid()) ? 1u : 0u;
         const uint32_t hr  = (has_residual && residual.buf.valid()) ? 1u : 0u;
-        if (prefer_gemv_short_prefill(M, N) && transpose_b && (K & 3u) == 0u) {
+        if (tier_use_gemv(tier, M, N) && transpose_b && (K & 3u) == 0u) {
             const uint32_t n_wg = div_ceil_u32(N, 8u);
             const uint32_t gx   = std::min<uint32_t>(n_wg, 32768u);
             const uint32_t gy   = div_ceil_u32(n_wg, gx);
@@ -1168,13 +1192,12 @@ struct WgpuBackend::Impl {
             hal.dispatch(pipe("gemv_f32_vec4", wgpu_shaders::kGemvF32Vec4),
                          std::vector<BufferBinding>{bind_full(x), bind_full(w), bbuf, rbuf, y},
                          &p, sizeof(p), gx, gy, M);
-        } else if (M >= 64u && transpose_b && (K & 15u) == 0u &&
-                   (div_ceil_u32(M, 64u) * div_ceil_u32(N, 64u) >= 64u)) {
+        } else if (tier_want_tile64(tier, M, N) && transpose_b && (K & 15u) == 0u) {
             LinearExtParams p{M, N, K, hb, hr, 0u, 1u, 0u};
             hal.dispatch(pipe("gemm_f32_tiled64x64", wgpu_shaders::kGemmF32Tiled64x64),
                          std::vector<BufferBinding>{bind_full(x), bind_full(w), bbuf, rbuf, y},
                          &p, sizeof(p), div_ceil_u32(N, 64u), div_ceil_u32(M, 64u), 1u);
-        } else if (M >= 4u) {
+        } else if ((tier == WgpuLinTier::Auto) ? (M >= 4u) : (tier != WgpuLinTier::Gemv)) {
             LinearExtParams p{M, N, K, hb, hr, 0u, transpose_b ? 1u : 0u, 0u};
             hal.dispatch(pipe("gemm_f32_tiled32x64", wgpu_shaders::kGemmF32Tiled32x64),
                          std::vector<BufferBinding>{bind_full(x), bind_full(w), bbuf, rbuf, y},
@@ -1243,7 +1266,9 @@ struct WgpuBackend::Impl {
         BufferBinding rbuf = (has_residual && residual.buf.valid()) ? residual : bind_full(hal.dummy_buffer());
         const uint32_t hb  = (has_bias && bias.buf.valid()) ? 1u : 0u;
         const uint32_t hr  = (has_residual && residual.buf.valid()) ? 1u : 0u;
-        const bool use_gemv = prefer_gemv_short_prefill(M, N);
+        const WgpuLinTier tier     = active_linear_tier(M);
+        const bool        use_gemv = tier_use_gemv(tier, M, N);
+        const bool        want64   = tier_want_tile64(tier, M, N);
 
         // 1. MLX Affine 4-bit / 8-bit native kernels (including repacked Q4_1 / Q5_1)
         if (w.is_mlx_affine) {
@@ -1252,8 +1277,7 @@ struct WgpuBackend::Impl {
             std::vector<BufferBinding> bs{bind_full(x), bind_full(w_buf), bind_full(w_scales),
                                           bind_full(w_biases), bbuf, rbuf, y};
             if (w.mlx_bits == 8) {
-                if (M >= 64u && (K & 15u) == 0u &&
-                    (div_ceil_u32(M, 64u) * div_ceil_u32(N, 64u) >= 64u)) {
+                if (want64 && (K & 15u) == 0u) {
                     LinearExtParams p{M, N, K, hb, hr, 0u, extra0, extra1};
                     hal.dispatch(pipe("gemm_mlx8_tiled64x64", wgpu_shaders::kGemmMlx8Tiled64x64),
                                  bs, &p, sizeof(p), div_ceil_u32(N, 64u), div_ceil_u32(M, 64u), 1u);
@@ -1272,8 +1296,7 @@ struct WgpuBackend::Impl {
                 return;
             }
             if (w.mlx_bits == 4) {
-                if (M >= 64u && (K & 31u) == 0u &&
-                    (div_ceil_u32(M, 64u) * div_ceil_u32(N, 64u) >= 64u)) {
+                if (want64 && (K & 31u) == 0u) {
                     LinearExtParams p{M, N, K, hb, hr, 0u, extra0, extra1};
                     hal.dispatch(pipe("gemm_mlx4_tiled64x64", wgpu_shaders::kGemmMlx4Tiled64x64),
                                  bs, &p, sizeof(p), div_ceil_u32(N, 64u), div_ceil_u32(M, 64u), 1u);
@@ -1295,15 +1318,14 @@ struct WgpuBackend::Impl {
 
         // 2. F32
         if (w.dtype == DType::F32) {
-            dispatch_matmul_f32_b(x, w_buf, bias, y, M, N, K, has_bias, true, residual, has_residual);
+            dispatch_matmul_f32_b(x, w_buf, bias, y, M, N, K, has_bias, true, residual, has_residual, tier);
             return;
         }
 
         // 3. F16 / BF16
         if (w.dtype == DType::F16 && (K & 7u) == 0u) {
             std::vector<BufferBinding> bs{bind_full(x), bind_full(w_buf), bbuf, rbuf, y};
-            if (M >= 64u && (K & 15u) == 0u &&
-                (div_ceil_u32(M, 64u) * div_ceil_u32(N, 64u) >= 64u)) {
+            if (want64 && (K & 15u) == 0u) {
                 LinearExtParams p{M, N, K, hb, hr, 0u, 0u, 0u};
                 hal.dispatch(pipe("gemm_f16_tiled64x64", wgpu_shaders::kGemmF16Tiled64x64),
                              bs, &p, sizeof(p), div_ceil_u32(N, 64u), div_ceil_u32(M, 64u), 1u);
@@ -1341,7 +1363,7 @@ struct WgpuBackend::Impl {
         // 4. Split Q8_0 / Q4_0 / Q5_0 / Q6_K + Packed Q4_K / Q5_K (all 128-bit vec4<u32> aligned!)
         if (w.dtype == DType::Q8_0 && w.is_split_quant && (K & 31u) == 0u) {
             std::vector<BufferBinding> bs{bind_full(x), bind_full(w_buf), bind_full(w_scales), bbuf, rbuf, y};
-            if (M >= 64u && (div_ceil_u32(M, 64u) * div_ceil_u32(N, 64u) >= 64u)) {
+            if (want64) {
                 LinearExtParams p{M, N, K, hb, hr, 0u, w.row_scale_u32, 0u};
                 hal.dispatch(pipe("gemm_q8_0_tiled64x64", wgpu_shaders::kGemmQ8_0Tiled64x64),
                              bs, &p, sizeof(p), div_ceil_u32(N, 64u), div_ceil_u32(M, 64u), 1u);
@@ -4078,7 +4100,10 @@ struct WgpuBackend::Impl {
         const uint32_t N        = static_cast<uint32_t>(wg->rows);
         const uint32_t K        = static_cast<uint32_t>(wg->cols);
         const uint32_t act_mode = (step.kind == FusedStepKind::FusedGateUpSwiGLU) ? 0u : 1u;
-        const bool     use_gemv = prefer_gemv_short_prefill(M, N);
+        // 编译期选择：wgpu.gemv -> 融合 GEMV；wgpu.tile32x64 -> 32x32 融合 GEMM；wgpu.tile64x64 -> 64x32 融合 GEMM（若该格式支持）
+        const WgpuLinTier gu_tier  = active_linear_tier(M);
+        const bool        use_gemv = tier_use_gemv(gu_tier, M, N);
+        const bool        gu_64x32 = (gu_tier == WgpuLinTier::Auto) ? (M >= 32u) : (gu_tier == WgpuLinTier::Tile64);
 
         auto dispatch_gu = [&](PipelineHandle ph_gemv, PipelineHandle ph_gemm,
                                const std::vector<BufferHandle>& bufs,
@@ -4104,7 +4129,7 @@ struct WgpuBackend::Impl {
             const uint32_t extra0 = static_cast<uint32_t>(wg->mlx_group_size);
             const uint32_t extra1 = (wg->row_scale_u32 << 1u) | (wg->mlx_scale_is_bf16 ? 1u : 0u);
             if (wg->mlx_bits == 8 && (K & 15u) == 0u) {
-                if (M >= 32u) {
+                if (gu_64x32) {
                     GateUpParams p{M, N, K, act_mode, 0u, extra0, extra1, 0u};
                     hal.dispatch(pipe("fused_gu_gemm64x32_mlx8", wgpu_shaders::kFusedGateUpGemm64x32Mlx8),
                                  {x.buf, wg->buf, wg->scales_buf, wg->biases_buf,
@@ -4121,7 +4146,7 @@ struct WgpuBackend::Impl {
                 return true;
             }
             if (wg->mlx_bits == 4 && (K & 31u) == 0u) {
-                if (M >= 32u) {
+                if (gu_64x32) {
                     GateUpParams p{M, N, K, act_mode, 0u, extra0, extra1, 0u};
                     hal.dispatch(pipe("fused_gu_gemm64x32_mlx4", wgpu_shaders::kFusedGateUpGemm64x32Mlx4),
                                  {x.buf, wg->buf, wg->scales_buf, wg->biases_buf,
@@ -4161,7 +4186,7 @@ struct WgpuBackend::Impl {
             return true;
         }
         if (wg->dtype == DType::Q8_0 && wg->is_split_quant && (K & 31u) == 0u) {
-            if (M >= 32u) {
+            if (gu_64x32) {
                 GateUpParams p{M, N, K, act_mode, 0u, wg->row_scale_u32, 0u, 0u};
                 hal.dispatch(pipe("fused_gu_gemm64x32_q8_0", wgpu_shaders::kFusedGateUpGemm64x32Q8_0),
                              {x.buf, wg->buf, wg->scales_buf, wu->buf, wu->scales_buf, y.buf},
@@ -4363,7 +4388,8 @@ struct WgpuBackend::Impl {
         GpuTensor yv = alloc_tensor(static_cast<int>(fq->Nv), static_cast<int>(M));
 
         // Direct 3-output decode / short-prefill GEMV (1 dispatch, 0 split pass!) for Q8_0 / Q5_0 / MLX8 / MLX4
-        if (prefer_gemv_short_prefill(M, Ntot)) {
+        // （编译期选择 wgpu.gemv / wgpu.tile* 时以选择为准；否则使用默认启发式）
+        if (tier_use_gemv(active_linear_tier(M), M, Ntot)) {
             BufferHandle bbuf = fq->has_bias ? fq->bias_buf : hal.dummy_buffer();
             const uint32_t n_wg = div_ceil_u32(Ntot, 8u);
             const uint32_t gx   = std::min<uint32_t>(n_wg, 32768u);
@@ -4456,9 +4482,14 @@ struct WgpuBackend::Impl {
             }
             return;
         }
+        struct ActiveStepGuard {
+            const FusedExecStep*& ref;
+            ~ActiveStepGuard() { ref = nullptr; }
+        } active_guard{active_step};
         for (const auto& step : compiled.exec_plan) {
             maybe_slice(step.op_begin);
-            ctx.op_idx = static_cast<size_t>(step.op_begin);
+            ctx.op_idx  = static_cast<size_t>(step.op_begin);
+            active_step = step.kernel_choices.empty() ? nullptr : &step;
             if (step.kind == FusedStepKind::FusedElemChain) {
                 exec_fused_elem_chain(compiled, step, ctx);
                 continue;
@@ -5890,6 +5921,26 @@ TargetCapabilities WgpuBackend::capabilities() const {
     caps.fuse_elem_chain      = true;
     caps.fuse_moe_router_topk = true;
     caps.preferred_kv_dtype   = DType::F16;
+    {
+        // 底层算子目录：同一 dtype 的 GEMV / 32x64 分块 GEMM / 64x64 分块 GEMM 三档实现，由编译期实测择优
+        const uint32_t lin   = kernel_op_class_bit(KernelOpClass::Linear) | kernel_op_class_bit(KernelOpClass::GateUp) |
+                               kernel_op_class_bit(KernelOpClass::QKV);
+        const uint32_t f32   = dtype_bit(DType::F32);
+        const uint32_t f16   = dtype_bit(DType::F16) | dtype_bit(DType::BF16);
+        const uint32_t q32   = dtype_bit(DType::Q8_0) | dtype_bit(DType::Q4_0) | dtype_bit(DType::Q5_0) |
+                               dtype_bit(DType::IQ4_NL);
+        const uint32_t qk    = dtype_bit(DType::Q4_K) | dtype_bit(DType::Q5_K) | dtype_bit(DType::Q6_K) |
+                               dtype_bit(DType::Q2_K) | dtype_bit(DType::Q3_K) | dtype_bit(DType::IQ4_XS);
+        auto& cat = caps.kernel_catalog;
+        for (const char* id : {"wgpu.gemv", "wgpu.tile32x64"}) {
+            cat.push_back(KernelVariantDesc{id, lin, f32, 1, INT_MAX, 4});
+            cat.push_back(KernelVariantDesc{id, lin, f16, 1, INT_MAX, 8});
+            cat.push_back(KernelVariantDesc{id, lin, q32, 1, INT_MAX, 32});
+            cat.push_back(KernelVariantDesc{id, lin, qk, 1, INT_MAX, 256});
+        }
+        cat.push_back(KernelVariantDesc{"wgpu.tile64x64", lin, f32 | dtype_bit(DType::F16), 2, INT_MAX, 16});
+        cat.push_back(KernelVariantDesc{"wgpu.tile64x64", lin, dtype_bit(DType::Q8_0), 2, INT_MAX, 32});
+    }
     caps.fast_quant_mask    = dtype_bit(DType::F32)    | dtype_bit(DType::F16)  | dtype_bit(DType::BF16) |
                               dtype_bit(DType::Q8_0)   | dtype_bit(DType::Q4_0) | dtype_bit(DType::Q4_1) |
                               dtype_bit(DType::Q5_0)   | dtype_bit(DType::Q5_1) |

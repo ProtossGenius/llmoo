@@ -300,6 +300,18 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
 
 ---
 
+## 5b. Platform Kernel Catalog & Compile-Time Kernel Selection (Pass 7)
+
+Backends must **not** add new hardcoded `if (M <= ...)` / device-name kernel ladders. Instead, expose alternative implementations as *kernel variants* and let the compiler pick per step from on-device measurements (design & review: [`docs/kernel_selection_review_and_design.md`](docs/kernel_selection_review_and_design.md)).
+
+1. **Declare** variants in `capabilities().kernel_catalog` (`include/llmoo/ir/kernel_catalog.hpp`): `KernelVariantDesc{id, op_class_mask (Linear|GateUp|QKV), dtype_mask, m_min, m_max, k_align}`. Ids are global strings such as `cpu.q8dot`, `wgpu.tile64x64`, `cuda.gemv.splitk4`.
+2. **Dispatch**: read `step.kernel_for(M)` for the current `FusedExecStep`. If it returns your id and the shape is valid, use that kernel. Otherwise (`nullptr`/unknown id) keep the existing default heuristic, which stays as the zero-regression fallback.
+3. **Tuning is automatic.** `Model::init*` runs `apply_kernel_selection` after `compile_ir`, and `llmoo compile` runs it before the DP. It measures every `(op_class, dtype, K, N)` in the model at `M ∈ {1,16,128,512}`: the default heuristic vs. each variant, through the production `Backend::execute` path on a scratch backend instance. Results are cached in `~/.llmoo/kernel_cache/<backend>-<device-hash>.json`. A variant is chosen only if it beats the default by ≥5%.
+4. **Controls**: `LLMOO_AUTOTUNE=0|off` (disable, identical to the pre-catalog behaviour), `cache` (read-only), `force` (re-measure), `LLMOO_AUTOTUNE_VERBOSE=1` (print timings and per-step choices), `LLMOO_KERNEL_CACHE_DIR=<dir>`.
+5. Bump `kTuneEpoch` in `src/ir/kernel_tuner.cpp` when a variant's implementation changes meaning, so stale caches are invalidated.
+
+---
+
 ## 6. Apple Silicon MLX & Metal Microkernel Engineering Rules
 
 When writing or optimizing Metal kernels inside `src/backend/mlx/mlx_backend.cpp`:

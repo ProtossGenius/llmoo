@@ -195,6 +195,55 @@ inline HardwareSpec from_json_hw_spec(const nlohmann::json& j) {
 // ============================================================================
 // TargetCapabilities <-> JSON
 // ============================================================================
+// 底层算子目录与编译期选择结果（header-only：插件不链接 libllmoo）
+inline nlohmann::json to_json_kernel_catalog(const std::vector<KernelVariantDesc>& catalog) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& d : catalog) {
+        arr.push_back(nlohmann::json{
+            {"id", d.id},
+            {"op_class_mask", d.op_class_mask},
+            {"dtype_mask", d.dtype_mask},
+            {"m_min", d.m_min},
+            {"m_max", d.m_max},
+            {"k_align", d.k_align},
+        });
+    }
+    return arr;
+}
+
+inline std::vector<KernelVariantDesc> from_json_kernel_catalog(const nlohmann::json& j) {
+    std::vector<KernelVariantDesc> out;
+    if (!j.is_array()) return out;
+    for (const auto& e : j) {
+        if (!e.is_object()) continue;
+        KernelVariantDesc d;
+        d.id            = e.value("id", std::string());
+        d.op_class_mask = e.value("op_class_mask", kernel_op_class_bit(KernelOpClass::Linear));
+        d.dtype_mask    = e.value("dtype_mask", uint32_t{0});
+        d.m_min         = e.value("m_min", 1);
+        d.m_max         = e.value("m_max", INT_MAX);
+        d.k_align       = e.value("k_align", 1);
+        if (!d.id.empty()) out.push_back(std::move(d));
+    }
+    return out;
+}
+
+inline nlohmann::json to_json_kernel_choices(const std::vector<KernelChoice>& choices) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& c : choices) arr.push_back(nlohmann::json{{"m_max", c.m_max}, {"id", c.id}});
+    return arr;
+}
+
+inline std::vector<KernelChoice> from_json_kernel_choices(const nlohmann::json& j) {
+    std::vector<KernelChoice> out;
+    if (!j.is_array()) return out;
+    for (const auto& e : j) {
+        if (!e.is_object()) continue;
+        out.push_back(KernelChoice{e.value("m_max", INT_MAX), e.value("id", std::string())});
+    }
+    return out;
+}
+
 inline nlohmann::json to_json_target_caps(const TargetCapabilities& c) {
     return nlohmann::json{
         {"target_name", c.target_name},
@@ -217,6 +266,7 @@ inline nlohmann::json to_json_target_caps(const TargetCapabilities& c) {
         {"allow_mixed_quant_fusion", c.allow_mixed_quant_fusion},
         {"fast_quant_mask", c.fast_quant_mask},
         {"preferred_kv_dtype", static_cast<int>(c.preferred_kv_dtype)},
+        {"kernel_catalog", to_json_kernel_catalog(c.kernel_catalog)},
     };
 }
 
@@ -243,6 +293,7 @@ inline TargetCapabilities from_json_target_caps(const nlohmann::json& j) {
     c.allow_mixed_quant_fusion = j.value("allow_mixed_quant_fusion", false);
     c.fast_quant_mask          = j.value("fast_quant_mask", uint32_t{0});
     c.preferred_kv_dtype       = static_cast<DType>(j.value("preferred_kv_dtype", static_cast<int>(DType::F16)));
+    if (j.find("kernel_catalog") != j.end()) c.kernel_catalog = from_json_kernel_catalog(j["kernel_catalog"]);
     return c;
 }
 
@@ -817,14 +868,16 @@ inline nlohmann::json to_json_compiled_ir(const CompiledIR& c) {
 
     nlohmann::json plan_arr = nlohmann::json::array();
     for (const auto& st : c.exec_plan) {
-        plan_arr.push_back(nlohmann::json{
+        nlohmann::json sj{
             {"kind", static_cast<int>(st.kind)},
             {"op_begin", st.op_begin},
             {"op_end", st.op_end},
             {"weight_dtype", static_cast<int>(st.weight_dtype)},
             {"gate_op_idx", st.gate_op_idx},
             {"up_op_idx", st.up_op_idx},
-        });
+        };
+        if (!st.kernel_choices.empty()) sj["kernel_choices"] = to_json_kernel_choices(st.kernel_choices);
+        plan_arr.push_back(std::move(sj));
     }
     j["exec_plan"]           = std::move(plan_arr);
     j["moe_schedules"]       = to_json_moe_schedules(c.moe_schedules);
@@ -943,6 +996,7 @@ inline CompiledIR from_json_compiled_ir(const nlohmann::json& j) {
             st.weight_dtype = static_cast<DType>(stj.value("weight_dtype", static_cast<int>(DType::UNKNOWN)));
             st.gate_op_idx  = stj.value("gate_op_idx", -1);
             st.up_op_idx    = stj.value("up_op_idx", -1);
+            if (stj.find("kernel_choices") != stj.end()) st.kernel_choices = from_json_kernel_choices(stj["kernel_choices"]);
             c.exec_plan.push_back(st);
         }
     }
@@ -1184,6 +1238,10 @@ inline uint64_t hash_compiled_ir(const CompiledIR& c) noexcept {
         fnv1a_mix_u64(h, static_cast<uint64_t>(st.weight_dtype));
         fnv1a_mix_u64(h, static_cast<uint64_t>(st.gate_op_idx));
         fnv1a_mix_u64(h, static_cast<uint64_t>(st.up_op_idx));
+        for (const auto& kc : st.kernel_choices) {
+            fnv1a_mix_u64(h, static_cast<uint64_t>(static_cast<uint32_t>(kc.m_max)));
+            fnv1a_mix_str(h, kc.id);
+        }
     }
     for (const auto& rc : c.caches) {
         fnv1a_mix_str(h, rc.name);

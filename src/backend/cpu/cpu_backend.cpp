@@ -3338,6 +3338,59 @@ inline void gemm_f32_panel16_avx2(const float* x_base,
 
 } // namespace cpu_quant_detail
 
+// ============================================================================
+// 底层算子目录（Kernel Catalog）：CPU 后端可供编译期选择的 Linear / GateUp / QKV 实现
+//   cpu.q8dot  : 激活一次量化为 Q8_1 后整数 SIMD 点积（M=1 NR=4 GEMV / M>1 L1d 分块 4x4 panel）
+//   cpu.f32fma : AVX2+FMA 压缩权重即时解包 FP32 MR=6xNR=16 panel（仅 x86 AVX2 构建，M>=2）
+//   cpu.rowdot : 逐行反量化到 L1 + FP32 点积（激活保持 FP32，精度最高）
+// 未选择（Auto）时沿用原默认启发式（prefer_avx2_fma_prefill: M>=12 走 FMA，否则 Q8_1）。
+// ============================================================================
+enum class CpuLinKernel : uint8_t { Auto, Q8Dot, F32Fma, RowDot };
+
+inline CpuLinKernel parse_cpu_kernel(const std::string* id) noexcept {
+    if (!id || id->empty()) return CpuLinKernel::Auto;
+    if (*id == "cpu.q8dot") return CpuLinKernel::Q8Dot;
+    if (*id == "cpu.rowdot") return CpuLinKernel::RowDot;
+#if defined(__AVX2__) && defined(__FMA__)
+    if (*id == "cpu.f32fma") return CpuLinKernel::F32Fma;
+#endif
+    return CpuLinKernel::Auto;
+}
+
+// 对支持 Q8_1 点积的权重：是否走 AVX2 FP32 FMA panel 路径
+inline bool cpu_linear_use_fma(CpuLinKernel kk, int M) noexcept {
+#if defined(__AVX2__) && defined(__FMA__)
+    switch (kk) {
+        case CpuLinKernel::F32Fma: return M > 1;
+        case CpuLinKernel::Q8Dot:
+        case CpuLinKernel::RowDot: return false;
+        case CpuLinKernel::Auto:   break;
+    }
+    return cpu_quant_detail::prefer_avx2_fma_prefill(M);
+#else
+    (void)kk;
+    (void)M;
+    return false;
+#endif
+}
+
+inline std::vector<KernelVariantDesc> cpu_kernel_catalog() {
+    const uint32_t q32  = dtype_bit(DType::Q8_0) | dtype_bit(DType::Q4_0) | dtype_bit(DType::Q5_0);
+    const uint32_t qk   = dtype_bit(DType::Q4_K) | dtype_bit(DType::Q6_K);
+    const uint32_t lin  = kernel_op_class_bit(KernelOpClass::Linear);
+    const uint32_t all3 = lin | kernel_op_class_bit(KernelOpClass::GateUp) | kernel_op_class_bit(KernelOpClass::QKV);
+    std::vector<KernelVariantDesc> cat;
+    cat.push_back(KernelVariantDesc{"cpu.q8dot", all3, q32, 1, INT_MAX, 32});
+    cat.push_back(KernelVariantDesc{"cpu.q8dot", all3, qk, 1, INT_MAX, 256});
+#if defined(__AVX2__) && defined(__FMA__)
+    cat.push_back(KernelVariantDesc{"cpu.f32fma", all3, q32, 2, INT_MAX, 32});
+    cat.push_back(KernelVariantDesc{"cpu.f32fma", all3, qk, 2, INT_MAX, 256});
+#endif
+    cat.push_back(KernelVariantDesc{"cpu.rowdot", lin, q32, 1, INT_MAX, 32});
+    cat.push_back(KernelVariantDesc{"cpu.rowdot", lin, qk, 1, INT_MAX, 256});
+    return cat;
+}
+
 // 纯 CPU 参考后端（零第三方依赖，支持压缩量化直算 GEMV、空模型初始化、前向推理与完整反向传播 AdamW/SGD 训练）
 class CpuBackend final : public Backend {
 public:
@@ -3411,6 +3464,7 @@ public:
         const std::vector<int32_t>*                          tokens               = nullptr;
         const CompiledIR*                                    compiled             = nullptr;
         size_t                                               op_idx               = 0;
+        const FusedExecStep*                                 cur_step             = nullptr; // 当前执行的计划 step（携带 kernel_choices）
         std::unordered_map<std::string, Tensor2D>            slots;
         // L3-resident liveness-colored physical activation arena (owned by CpuBackend)
         std::vector<std::vector<float>>*                     phys_arena           = nullptr;
@@ -3636,6 +3690,7 @@ public:
         caps.fuse_elem_chain          = true;
         caps.fuse_moe_router_topk     = true;
         caps.preferred_kv_dtype       = DType::F32;
+        caps.kernel_catalog           = cpu_kernel_catalog();
         caps.fast_quant_mask          = dtype_bit(DType::F32)    | dtype_bit(DType::F16)  | dtype_bit(DType::BF16) |
                                         dtype_bit(DType::Q8_0)   | dtype_bit(DType::Q4_0) | dtype_bit(DType::Q4_1) |
                                         dtype_bit(DType::Q5_0)   | dtype_bit(DType::Q5_1) |
@@ -4612,7 +4667,8 @@ public:
                                           int                                       out_stride,
                                           int                                       col_offset,
                                           int                                       o_begin,
-                                          int                                       o_end) noexcept {
+                                          int                                       o_end,
+                                          bool                                      use_fma = false) noexcept {
         const int K = qw->cols;
         const DType dt = qw->dtype;
         const size_t rb = qw->row_bytes;
@@ -4640,7 +4696,7 @@ public:
         }
 
 #if defined(__AVX2__) && defined(__FMA__)
-        if (x_f32 && cpu_quant_detail::prefer_avx2_fma_prefill(M)) {
+        if (x_f32 && use_fma) {
             const size_t l1d   = cpu_pool_detail::query_l1d_cache_bytes();
             const int    m_blk = (M <= 144) ? M : std::clamp(static_cast<int>((l1d * 4u) / (256u * 4u)) & ~5, 48, 192);
             alignas(64) float b_pack[256 * 16];
@@ -4692,6 +4748,7 @@ public:
 #else
         (void)x_f32;
         (void)x_stride;
+        (void)use_fma;
 #endif
 
         // Prefill (M > 1) native Q8_1 integer-SIMD path (ARM64 NEON dotprod, x86 VNNI, or small M < 12)
@@ -4737,19 +4794,15 @@ public:
                                          int                 col_offset,
                                          int                 o_begin,
                                          int                 o_end,
-                                         const cpu_quant_detail::QuantizedActQ8_1* xq = nullptr) noexcept {
+                                         const cpu_quant_detail::QuantizedActQ8_1* xq = nullptr,
+                                         CpuLinKernel        kk = CpuLinKernel::Auto) noexcept {
         if (qw && !qw->mlx_affine.enabled && cpu_quant_detail::dtype_supports_q8_1_dot(qw->dtype, qw->cols)) {
-#if defined(__AVX2__) && defined(__FMA__)
-            if (xq || cpu_quant_detail::prefer_avx2_fma_prefill(x.rows)) {
-                compute_linear_q8_1_range(x.cptr(), x.cols, x.rows, xq, qw, bias, y_data, out_stride, col_offset, o_begin, o_end);
+            const bool use_fma = cpu_linear_use_fma(kk, x.rows);
+            if (xq || use_fma) {
+                compute_linear_q8_1_range(x.cptr(), x.cols, x.rows, xq, qw, bias, y_data, out_stride, col_offset,
+                                          o_begin, o_end, use_fma);
                 return;
             }
-#else
-            if (xq) {
-                compute_linear_q8_1_range(x.cptr(), x.cols, x.rows, xq, qw, bias, y_data, out_stride, col_offset, o_begin, o_end);
-                return;
-            }
-#endif
         }
         const int M = x.rows;
         const int K = qw ? qw->cols : fw->cols;
@@ -4842,11 +4895,8 @@ public:
             if (p[i].use_q8) any_q8 = true;
         }
 
-#if defined(__AVX2__) && defined(__FMA__)
-        const bool need_q8 = any_q8 && !cpu_quant_detail::prefer_avx2_fma_prefill(M);
-#else
-        const bool need_q8 = any_q8;
-#endif
+        const CpuLinKernel kk      = parse_cpu_kernel(step.kernel_for(M));
+        const bool         need_q8 = any_q8 && !cpu_linear_use_fma(kk, M);
         const cpu_quant_detail::QuantizedActQ8_1* xq =
             need_q8 ? &ensure_q8_activation(c, n0.in0, x, p[0].K) : nullptr;
 
@@ -4874,21 +4924,21 @@ public:
             const int e0 = static_cast<int>(re);
             if (b0 < N0) {
                 compute_linear_row_range(x_snap, p[0].qw, p[0].fw, p[0].b, py0->mptr(), p[0].N, 0,
-                                         b0, std::min(e0, N0), p[0].use_q8 ? xq : nullptr);
+                                         b0, std::min(e0, N0), p[0].use_q8 ? xq : nullptr, kk);
             }
             if (e0 > N0 && b0 < N01) {
                 compute_linear_row_range(x_snap, p[1].qw, p[1].fw, p[1].b, py1->mptr(), p[1].N, 0,
-                                         std::max(0, b0 - N0), std::min(e0, N01) - N0, p[1].use_q8 ? xq : nullptr);
+                                         std::max(0, b0 - N0), std::min(e0, N01) - N0, p[1].use_q8 ? xq : nullptr, kk);
             }
             if (e0 > N01) {
                 compute_linear_row_range(x_snap, p[2].qw, p[2].fw, p[2].b, py2->mptr(), p[2].N, 0,
-                                         std::max(0, b0 - N01), e0 - N01, p[2].use_q8 ? xq : nullptr);
+                                         std::max(0, b0 - N01), e0 - N01, p[2].use_q8 ? xq : nullptr, kk);
             }
         };
 
         auto& pool = CpuThreadPool::instance();
         if (pool.num_threads() > 1 && work >= 32768 && N_tot >= 16) {
-            const int64_t align = (M >= 12) ? 16 : 4;
+            const int64_t align = (kk == CpuLinKernel::Auto) ? ((M >= 12) ? 16 : 4) : (cpu_linear_use_fma(kk, M) ? 16 : 4);
             const int64_t cap_g = 64;
             const int64_t raw_g = N_tot / std::max(1, pool.num_threads() * 4);
             const int64_t grain = std::max<int64_t>(align, std::min<int64_t>(cap_g, (raw_g + align - 1) & ~(align - 1)));
@@ -4940,13 +4990,9 @@ public:
 
         const bool g_q8 = g_qw && !g_qw->mlx_affine.enabled && cpu_quant_detail::dtype_supports_q8_1_dot(g_qw->dtype, K);
         const bool u_q8 = u_qw && !u_qw->mlx_affine.enabled && cpu_quant_detail::dtype_supports_q8_1_dot(u_qw->dtype, K);
-#if defined(__AVX2__) && defined(__FMA__)
-        const bool use_fma_prefill = g_q8 && u_q8 && cpu_quant_detail::prefer_avx2_fma_prefill(M);
-        const bool need_q8         = (g_q8 || u_q8) && !use_fma_prefill;
-#else
-        const bool use_fma_prefill = false;
-        const bool need_q8         = (g_q8 || u_q8);
-#endif
+        const CpuLinKernel kk              = parse_cpu_kernel(step.kernel_for(M));
+        const bool         use_fma_prefill = g_q8 && u_q8 && cpu_linear_use_fma(kk, M);
+        const bool         need_q8         = (g_q8 || u_q8) && !use_fma_prefill;
         const cpu_quant_detail::QuantizedActQ8_1* xq =
             need_q8 ? &ensure_q8_activation(c, g_node.in0, x, K) : nullptr;
 
@@ -5325,6 +5371,7 @@ public:
             const auto t0 = profiling_enabled_ ? std::chrono::steady_clock::now()
                                                : std::chrono::steady_clock::time_point{};
             bool used_fused = false;
+            ctx.cur_step    = &step;
 
             if (can_fuse && step.kind == FusedStepKind::FusedElemChain) {
                 ctx.op_idx = static_cast<size_t>(sb);
@@ -5357,6 +5404,7 @@ public:
                     if (nd.op != OpType::LINEAR) ctx.q8_valid = false;
                 }
             }
+            ctx.cur_step = nullptr;
 
             if (profiling_enabled_) {
                 const auto t1 = std::chrono::steady_clock::now();
@@ -8747,13 +8795,10 @@ public:
         const int K = qw ? qw->cols : fw->cols;
         const bool supports_q8 = qw && !qw->mlx_affine.enabled &&
                                  cpu_quant_detail::dtype_supports_q8_1_dot(qw->dtype, K);
-#if defined(__AVX2__) && defined(__FMA__)
-        const bool use_fma_prefill = supports_q8 && cpu_quant_detail::prefer_avx2_fma_prefill(M);
-        const bool need_q8         = supports_q8 && !use_fma_prefill;
-#else
-        const bool use_fma_prefill = false;
-        const bool need_q8         = supports_q8;
-#endif
+        // 编译期选择（Pass 7 kernel_choices）：cpu.q8dot / cpu.f32fma / cpu.rowdot；未选择时沿用默认启发式
+        const CpuLinKernel kk              = parse_cpu_kernel(c.cur_step ? c.cur_step->kernel_for(M) : nullptr);
+        const bool         use_fma_prefill = supports_q8 && cpu_linear_use_fma(kk, M);
+        const bool         need_q8         = supports_q8 && !use_fma_prefill && kk != CpuLinKernel::RowDot;
         const cpu_quant_detail::QuantizedActQ8_1* xq =
             need_q8 ? &ensure_q8_activation(c, node.in0, x, K) : nullptr;
 
@@ -8775,7 +8820,7 @@ public:
             const int64_t grain = std::max<int64_t>(align, std::min<int64_t>(cap_g, (raw_g + align - 1) & ~(align - 1)));
             auto run_lin = [&](int64_t ob, int64_t oe) {
                 compute_linear_row_range(x_snap, qw, fw, b, y_ptr, N, 0,
-                                         static_cast<int>(ob), static_cast<int>(oe), xq);
+                                         static_cast<int>(ob), static_cast<int>(oe), xq, kk);
             };
             if (M == 1) {
                 pool.parallel_for_capped(0, N, grain, pool.decode_thread_cap(), run_lin);
@@ -8783,7 +8828,7 @@ public:
                 pool.parallel_for(0, N, grain, run_lin);
             }
         } else {
-            compute_linear_row_range(x_snap, qw, fw, b, y_ptr, N, 0, 0, N, xq);
+            compute_linear_row_range(x_snap, qw, fw, b, y_ptr, N, 0, 0, N, xq, kk);
         }
         if (alias_in) {
             c.slots[node.out] = std::move(tmp_y);
