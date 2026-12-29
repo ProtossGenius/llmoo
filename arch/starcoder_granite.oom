@@ -1,0 +1,216 @@
+#!/usr/bin/env llmoo
+
+@arch("starcoder2", "granite", "granite_hybrid", "nemotron", "falcon", "stablelm", "orion")
+@config(llm_end_flag, "<|end_of_text|>", "<|endoftext|>", "<|im_end|>", "</s>")
+
+fn arch(cfg: Config) -> Arch {
+    let arch_name             = cfg.str("arch", "granite");
+    let is_granite            = (arch_name == "granite") || (arch_name == "granite_hybrid");
+    let is_starcoder2         = (arch_name == "starcoder2");
+    let is_nemotron           = (arch_name == "nemotron");
+    let is_falcon             = (arch_name == "falcon");
+    let use_layernorm         = cfg.bool("use_layernorm", !is_granite);
+    let has_default_gate      = !is_starcoder2 && !is_nemotron && !is_falcon;
+    let n_embd                = cfg.int("n_embd", 3072);
+    let n_layer               = cfg.int("n_layer", 32);
+    let n_head                = cfg.int("n_head", 24);
+    let n_head_kv             = cfg.int("n_head_kv", 8);
+    let head_dim              = cfg.int("head_dim", n_embd / max(1, n_head));
+    let q_dim                 = n_head * head_dim;
+    let kv_dim                = n_head_kv * head_dim;
+    let n_ff                  = cfg.int("n_ff", 8192);
+    let n_vocab               = cfg.int("n_vocab", 49152);
+    let sliding_window        = cfg.int("sliding_window", 0);
+    let rms_eps               = cfg.float("rms_eps", 1e-5);
+    let norm_eps              = cfg.float("attention.layer_norm_epsilon", cfg.float("layer_norm_eps", rms_eps));
+    let rope_base             = cfg.float("rope_base", 10000.0);
+    let rotary_dim            = cfg.int("rope.dimension_count", head_dim);
+    let partial_rotary_factor = cfg.float(
+        "partial_rotary_factor",
+        (rotary_dim > 0 && rotary_dim < head_dim) ? (float(rotary_dim) / float(max(1, head_dim))) : 1.0
+    );
+    let rope_interleaved      = cfg.bool("rope_interleaved", is_granite);
+
+    // Granite / StarCoder2 / MuP scaling multipliers
+    let embedding_scale       = cfg.float("embedding_scale", cfg.float("embedding_multiplier", 1.0));
+    let residual_scale        = cfg.float("residual_scale", cfg.float("residual_multiplier", 1.0));
+    let attention_scale       = cfg.float("attention_scale", cfg.float("attention.scale", cfg.float("attention_multiplier", 0.0)));
+    let raw_logit_scale       = cfg.float("logit_scale", cfg.float("logits_scaling", 1.0));
+    let has_logits_div        = cfg.has("logits_scaling") || (is_granite && raw_logit_scale > 1.0);
+    let eff_logit_scale       = (raw_logit_scale != 0.0 && has_logits_div)
+        ? (1.0 / raw_logit_scale)
+        : raw_logit_scale;
+
+    weight token_embd("token_embd.weight"):     f32[n_embd, n_vocab];
+    weight output_norm("output_norm.weight"):   f32[n_embd];
+    weight output_norm_b("output_norm.bias"):   f32[_(use_layernorm ? n_embd : 0)] optional;
+    weight output("output.weight"):             f32[n_embd, n_vocab]               fallback(token_embd);
+    weight output_b("output.bias"):             f32[_]                             optional;
+    weight rope_freqs("rope_freqs.weight"):     f32[_]                             optional;
+
+    cache k_cache:     Append<f16>[0, kv_dim];
+    cache v_cache:     Append<f16>[0, kv_dim];
+    cache k_swa_cache: Ring<f16>[max(1, sliding_window), kv_dim];
+    cache v_swa_cache: Ring<f16>[max(1, sliding_window), kv_dim];
+
+    layer blk[n_layer]("blk.{l}.") {
+        weight attn_norm("attn_norm.weight"):       f32[n_embd];
+        weight attn_norm_b("attn_norm.bias"):       f32[_(use_layernorm ? n_embd : 0)]             optional;
+        weight attn_norm_2("attn_norm_2.weight"):   f32[_]                                         optional;
+        weight attn_norm_2_b("attn_norm_2.bias"):   f32[_]                                         optional;
+        weight attn_qkv("attn_qkv.weight"):         f32[n_embd, _]                                 optional;
+        weight attn_qkv_b("attn_qkv.bias"):         f32[_]                                         optional;
+        weight attn_q("attn_q.weight"):             f32[n_embd, q_dim]                             optional;
+        weight attn_q_b("attn_q.bias"):             f32[_(is_starcoder2 ? q_dim : 0)]              optional;
+        weight attn_k("attn_k.weight"):             f32[n_embd, kv_dim]                            optional;
+        weight attn_k_b("attn_k.bias"):             f32[_(is_starcoder2 ? kv_dim : 0)]             optional;
+        weight attn_v("attn_v.weight"):             f32[n_embd, kv_dim]                            optional;
+        weight attn_v_b("attn_v.bias"):             f32[_(is_starcoder2 ? kv_dim : 0)]             optional;
+        weight attn_q_norm("attn_q_norm.weight"):   f32[_]                                         optional;
+        weight attn_k_norm("attn_k_norm.weight"):   f32[_]                                         optional;
+        weight attn_output("attn_output.weight"):   f32[q_dim, n_embd];
+        weight attn_output_b("attn_output.bias"):   f32[_(is_starcoder2 ? n_embd : 0)]             optional;
+        weight ffn_norm("ffn_norm.weight"):         f32[_(is_falcon ? 0 : n_embd)]                 optional;
+        weight ffn_norm_b("ffn_norm.bias"):         f32[_((use_layernorm && !is_falcon) ? n_embd : 0)] optional;
+        weight ffn_gate("ffn_gate.weight"):         f32[n_embd, _(has_default_gate ? n_ff : 0)]    optional;
+        weight ffn_gate_b("ffn_gate.bias"):         f32[_]                                         optional;
+        weight ffn_up("ffn_up.weight"):             f32[n_embd, _(n_ff)];
+        weight ffn_up_b("ffn_up.bias"):             f32[_(is_starcoder2 ? n_ff : 0)]               optional;
+        weight ffn_down("ffn_down.weight"):         f32[n_ff, n_embd];
+        weight ffn_down_b("ffn_down.bias"):         f32[_(is_starcoder2 ? n_embd : 0)]             optional;
+    }
+}
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
+    let mut x = tokens >> embedding(a.token_embd);
+    if a.embedding_scale != 1.0 && a.embedding_scale != 0.0 {
+        x = x >> scale(a.embedding_scale);
+    }
+
+    let use_freqs  = exists(a.rope_freqs);
+    let use_swa    = a.sliding_window > 0;
+    let attn_scale = (a.attention_scale > 0.0) ? a.attention_scale : (1.0 / sqrt(max(1, a.head_dim)));
+    let scale_res  = a.residual_scale != 1.0 && a.residual_scale != 0.0;
+
+    for l in 0..a.n_layer {
+        let b      = a.blk[l];
+        let use_ln = a.use_layernorm || exists(b.attn_norm_b);
+
+        let h_norm1 = use_ln
+            ? (exists(b.attn_norm_b)
+                ? (x >> layernorm(b.attn_norm, b.attn_norm_b, eps=a.norm_eps))
+                : (x >> layernorm(b.attn_norm, eps=a.norm_eps)))
+            : (x >> rmsnorm(b.attn_norm, eps=a.rms_eps));
+
+        // Falcon-40B/180B uses attn_norm_2 for self-attention and attn_norm for parallel FFN
+        let h_attn = exists(b.attn_norm_2)
+            ? (exists(b.attn_norm_2_b)
+                ? (x >> layernorm(b.attn_norm_2, b.attn_norm_2_b, eps=a.norm_eps))
+                : (x >> layernorm(b.attn_norm_2, eps=a.norm_eps)))
+            : h_norm1;
+
+        let mut q_raw: f32[B, L, a.q_dim]  = uninit();
+        let mut k_raw: f32[B, L, a.kv_dim] = uninit();
+        let mut v_raw: f32[B, L, a.kv_dim] = uninit();
+
+        if exists(b.attn_qkv) {
+            let qkv = exists(b.attn_qkv_b)
+                ? (h_attn >> linear(b.attn_qkv, b.attn_qkv_b))
+                : (h_attn >> linear(b.attn_qkv));
+            q_raw = qkv >> slice(0, a.q_dim);
+            k_raw = qkv >> slice(a.q_dim, a.kv_dim);
+            v_raw = qkv >> slice(a.q_dim + a.kv_dim, a.kv_dim);
+        } else {
+            q_raw = exists(b.attn_q_b) ? (h_attn >> linear(b.attn_q, b.attn_q_b)) : (h_attn >> linear(b.attn_q));
+            k_raw = exists(b.attn_k_b) ? (h_attn >> linear(b.attn_k, b.attn_k_b)) : (h_attn >> linear(b.attn_k));
+            v_raw = exists(b.attn_v_b) ? (h_attn >> linear(b.attn_v, b.attn_v_b)) : (h_attn >> linear(b.attn_v));
+        }
+
+        let q_n = exists(b.attn_q_norm)
+            ? ((dim(b.attn_q_norm, 0, a.head_dim) == a.head_dim)
+                ? (q_raw >> rmsnorm(b.attn_q_norm, eps=a.norm_eps, head_dim=a.head_dim))
+                : (use_ln ? (q_raw >> layernorm(b.attn_q_norm, eps=a.norm_eps)) : (q_raw >> rmsnorm(b.attn_q_norm, eps=a.rms_eps))))
+            : q_raw;
+        let k_n = exists(b.attn_k_norm)
+            ? ((dim(b.attn_k_norm, 0, a.head_dim) == a.head_dim)
+                ? (k_raw >> rmsnorm(b.attn_k_norm, eps=a.norm_eps, head_dim=a.head_dim))
+                : (use_ln ? (k_raw >> layernorm(b.attn_k_norm, eps=a.norm_eps)) : (k_raw >> rmsnorm(b.attn_k_norm, eps=a.rms_eps))))
+            : k_raw;
+
+        let q = use_freqs
+            ? (q_n >> rope_neox(a.rope_freqs, n_head=a.n_head, head_dim=a.head_dim,
+                                rope_base=a.rope_base, rotary_factor=a.partial_rotary_factor,
+                                interleaved=a.rope_interleaved))
+            : (q_n >> rope_neox(n_head=a.n_head, head_dim=a.head_dim,
+                                rope_base=a.rope_base, rotary_factor=a.partial_rotary_factor,
+                                interleaved=a.rope_interleaved));
+        let k_r = use_freqs
+            ? (k_n >> rope_neox(a.rope_freqs, n_head=a.n_head_kv, head_dim=a.head_dim,
+                                rope_base=a.rope_base, rotary_factor=a.partial_rotary_factor,
+                                interleaved=a.rope_interleaved))
+            : (k_n >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim,
+                                rope_base=a.rope_base, rotary_factor=a.partial_rotary_factor,
+                                interleaved=a.rope_interleaved));
+
+        let k = use_swa
+            ? (k_r >> cache_ring(a.k_swa_cache, a.sliding_window))
+            : (k_r >> cache_append(a.k_cache));
+        let v = use_swa
+            ? (v_raw >> cache_ring(a.v_swa_cache, a.sliding_window))
+            : (v_raw >> cache_append(a.v_cache));
+
+        let ring_l   = use_swa ? a.sliding_window : 0;
+        let attn_ctx = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv,
+                                          head_dim=a.head_dim, scale=attn_scale, ring_len=ring_l);
+        let attn_raw = exists(b.attn_output_b)
+            ? (attn_ctx >> linear(b.attn_output, b.attn_output_b))
+            : (attn_ctx >> linear(b.attn_output));
+        let attn_o   = scale_res ? (attn_raw >> scale(a.residual_scale)) : attn_raw;
+
+        let has_ffn_norm = exists(b.ffn_norm);
+        let x_mid        = has_ffn_norm ? (attn_o >> add(x)) : x;
+        let fh           = has_ffn_norm
+            ? ((use_ln || exists(b.ffn_norm_b))
+                ? (exists(b.ffn_norm_b)
+                    ? (x_mid >> layernorm(b.ffn_norm, b.ffn_norm_b, eps=a.norm_eps))
+                    : (x_mid >> layernorm(b.ffn_norm, eps=a.norm_eps)))
+                : (x_mid >> rmsnorm(b.ffn_norm, eps=a.rms_eps)))
+            : h_norm1;
+
+        let mut ffn_act: f32[B, L, a.n_ff] = uninit();
+        if exists(b.ffn_gate) {
+            let gate   = exists(b.ffn_gate_b) ? (fh >> linear(b.ffn_gate, b.ffn_gate_b)) : (fh >> linear(b.ffn_gate));
+            let up_raw = exists(b.ffn_up_b)   ? (fh >> linear(b.ffn_up, b.ffn_up_b))     : (fh >> linear(b.ffn_up));
+            let up     = up_raw >> slice(0, a.n_ff);
+            ffn_act    = up >> swiglu(gate);
+        } else {
+            let up_raw = exists(b.ffn_up_b) ? (fh >> linear(b.ffn_up, b.ffn_up_b)) : (fh >> linear(b.ffn_up));
+            let up     = up_raw >> slice(0, a.n_ff);
+            ffn_act    = a.is_nemotron ? (up >> relu() >> sqr()) : (up >> gelu());
+        }
+
+        let ffn_raw = exists(b.ffn_down_b)
+            ? (ffn_act >> linear(b.ffn_down, b.ffn_down_b))
+            : (ffn_act >> linear(b.ffn_down));
+        let ffn_o   = scale_res ? (ffn_raw >> scale(a.residual_scale)) : ffn_raw;
+
+        x = has_ffn_norm
+            ? (ffn_o >> add(x_mid))
+            : (attn_o >> add(ffn_o) >> add(x));
+    }
+
+    let use_out_ln = a.use_layernorm || exists(a.output_norm_b);
+    let h_out      = use_out_ln
+        ? (exists(a.output_norm_b)
+            ? (x >> layernorm(a.output_norm, a.output_norm_b, eps=a.norm_eps))
+            : (x >> layernorm(a.output_norm, eps=a.norm_eps)))
+        : (x >> rmsnorm(a.output_norm, eps=a.rms_eps));
+
+    let logits = exists(a.output_b)
+        ? (h_out >> linear(a.output, a.output_b))
+        : (h_out >> linear(a.output));
+
+    return (a.eff_logit_scale != 1.0 && a.eff_logit_scale != 0.0)
+        ? (logits >> scale(a.eff_logit_scale))
+        : logits;
+}
