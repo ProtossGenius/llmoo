@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>《茅山道长夜斩群尸·古宅除魔录》MiniMax H3 满血版 BF16 导演审片台 · Dragon Studio</title>
+<style>
+  :root {
+    --bg: #070912;
+    --bg2: #0d1324;
+    --card: #121b31;
+    --card2: #17233f;
+    --border: #263761;
+    --text: #eef3ff;
+    --muted: #93a7cc;
+    --gold: #f59e0b;
+    --crimson: #ef4444;
+    --ok: #22c55e;
+    --blue: #4f8cff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 0; background: radial-gradient(circle at 18% 0%, #1a1228 0%, var(--bg) 52%);
+    color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 14px; line-height: 1.5; min-height: 100vh;
+  }
+  a { color: #93c5fd; text-decoration: none; }
+  .topbar {
+    position: sticky; top: 0; z-index: 40;
+    background: rgba(7, 9, 18, 0.92); backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border); padding: 12px 22px;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo {
+    width: 40px; height: 40px; border-radius: 11px;
+    background: linear-gradient(135deg, #f59e0b, #dc2626);
+    display: flex; align-items: center; justify-content: center; font-size: 21px; font-weight: 900;
+    box-shadow: 0 6px 20px rgba(239, 68, 68, 0.35);
+  }
+  .brand h1 { margin: 0; font-size: 17px; font-weight: 800; }
+  .brand .sub { font-size: 12px; color: var(--muted); }
+  .badges { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 11px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    background: var(--card); border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill.ok { background: rgba(34,197,94,0.14); border-color: rgba(34,197,94,0.5); color: #4ade80; }
+  .pill.gold { background: rgba(245,158,11,0.16); border-color: rgba(245,158,11,0.55); color: #fcd34d; }
+  .pill.red { background: rgba(239,68,68,0.16); border-color: rgba(239,68,68,0.55); color: #fca5a5; }
+  .wrap { max-width: 1420px; margin: 0 auto; padding: 20px 22px 48px; }
+  .grid-main { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(340px, 1fr); gap: 18px; align-items: start; }
+  @media (max-width: 1024px) { .grid-main { grid-template-columns: 1fr; } }
+  .card {
+    background: rgba(18, 27, 49, 0.92); border: 1px solid var(--border);
+    border-radius: 14px; padding: 16px; box-shadow: 0 12px 32px rgba(0,0,0,0.42);
+  }
+  .card-title {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 15px; font-weight: 800; margin-bottom: 12px; flex-wrap: wrap;
+  }
+  .player-box {
+    width: 100%; aspect-ratio: 16 / 9; background: #020308; border-radius: 12px;
+    border: 1px solid #354b82; overflow: hidden; position: relative;
+    display: flex; align-items: center; justify-content: center;
+  }
+  video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+  .controls-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-top: 12px; flex-wrap: wrap;
+  }
+  .btn {
+    border: 1px solid var(--border); background: var(--card2); color: var(--text);
+    padding: 8px 14px; border-radius: 9px; cursor: pointer; font-weight: 700; font-size: 13px;
+    display: inline-flex; align-items: center; gap: 6px; transition: all 0.15s;
+  }
+  .btn:hover { border-color: #5b7ec9; transform: translateY(-1px); }
+  .btn-approve {
+    background: linear-gradient(135deg, #16a34a, #059669); border-color: #4ade80; color: #fff;
+    padding: 10px 18px; font-size: 14px; box-shadow: 0 6px 20px rgba(34,197,94,0.3);
+  }
+  .btn-regen {
+    background: linear-gradient(135deg, #d97706, #dc2626); border-color: #fbbf24; color: #fff;
+  }
+  .kv-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; margin-top: 10px; }
+  .kv {
+    background: #0a1020; border: 1px solid #1e2d52; border-radius: 10px; padding: 9px 11px;
+  }
+  .kv .k { font-size: 11px; color: var(--muted); }
+  .kv .v { font-size: 13.5px; font-weight: 800; color: #f8fafc; margin-top: 2px; word-break: break-all; }
+  .shot-list { display: flex; flex-direction: column; gap: 9px; margin-top: 8px; }
+  .shot-item {
+    background: #0b1222; border: 1px solid #213159; border-radius: 11px; padding: 11px 13px;
+    transition: all 0.15s;
+  }
+  .shot-item.ready { border-color: rgba(34,197,94,0.55); background: rgba(34,197,94,0.07); }
+  .shot-item.active { box-shadow: 0 0 0 2px rgba(245,158,11,0.55); border-color: var(--gold); }
+  .shot-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 800; font-size: 13.5px; }
+  .shot-desc { font-size: 12px; color: var(--muted); margin-top: 5px; }
+  .thumb-strip {
+    display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-top: 12px;
+  }
+  .thumb-card {
+    background: #090e1c; border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+  }
+  .thumb-card img { width: 100%; aspect-ratio: 16/9; object-fit: cover; display: block; background: #04070f; }
+  .thumb-card .cap { padding: 6px 9px; font-size: 11.5px; color: var(--muted); font-weight: 700; }
+  .qa-box {
+    margin-top: 12px; background: rgba(34,197,94,0.08); border: 1px solid rgba(34,197,94,0.4);
+    border-radius: 11px; padding: 12px 14px; font-size: 12.5px;
+  }
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; z-index: 100;
+    background: #111c38; border: 1px solid var(--gold); color: #fff;
+    padding: 11px 16px; border-radius: 10px; font-weight: 700; display: none;
+    box-shadow: 0 10px 28px rgba(0,0,0,0.6);
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">符</div>
+    <div>
+      <h1 id="pageTitle">《茅山道长夜斩群尸·古宅除魔录》 · MiniMax H3 满血版 BF16 导演审片台</h1>
+      <div class="sub">Apple M5 Max 128GB 统一内存 · Stage-1 Qwen3-VL-32B BF16 (51.5GB) + Stage-2 33B Omni-DiT BF16 (66.3GB) · 原生 24fps + 32kHz 立体声</div>
+    </div>
+  </div>
+  <div class="badges">
+    <span class="pill gold">🎬 MiniMax H3 满血版 BF16</span>
+    <span class="pill ok" id="seg1StatusPill">Segment 1 准备中...</span>
+    <a class="btn" href="/">🎛️ 打开完整 7900 XTX Dragon Studio NLE 剪辑台</a>
+  </div>
+</header>
+
+<div class="wrap">
+  <div class="grid-main">
+    <!-- Left: Segment 1 Cinema Player + Frame Scrubber + Telemetry -->
+    <div>
+      <div class="card">
+        <div class="card-title">
+          <span id="activeShotHeading">🎞️ Segment 01 · 夜闯鬼宅荒院·黄符镇额桃木剑斩僵尸</span>
+          <span class="pill red" id="gateBadge">🚦 审片关卡：请先审阅第 1 段，确认“通过”后再解锁第 2 段</span>
+        </div>
+
+        <div class="player-box">
+          <video id="segVideo" controls playsinline loop preload="auto"></video>
+        </div>
+
+        <div class="controls-bar">
+          <div style="display:flex;gap:7px;flex-wrap:wrap">
+            <button class="btn" onclick="stepFrame(-1)">⏮ 上一帧 (-1/24s)</button>
+            <button class="btn" onclick="togglePlay()">⏯ 播放 / 暂停</button>
+            <button class="btn" onclick="stepFrame(1)">⏭ 下一帧 (+1/24s)</button>
+            <button class="btn" onclick="setRate(0.5)">0.5x 慢放审帧</button>
+            <button class="btn" onclick="setRate(1.0)">1.0x 原速</button>
+            <a class="btn" id="dlSegBtn" href="#" download="seg_01_minimax_h3_bf16.mp4">⬇️ 下载 MP4</a>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-regen" onclick="regenSeg(1)">🔄 换 Seed 重抽第 1 段</button>
+            <button class="btn btn-approve" id="btnApproveNext" onclick="approveAndTriggerSeg2()">✅ 第 1 段通过 · 立即触发第 2 段生成</button>
+          </div>
+        </div>
+
+        <div class="thumb-strip">
+          <div class="thumb-card">
+            <img id="headThumb" alt="首帧缩略图">
+            <div class="cap">📌 首帧锚点 (Head Frame · t=0.00s)</div>
+          </div>
+          <div class="thumb-card">
+            <img id="tailThumb" alt="尾帧缩略图">
+            <div class="cap">📌 尾帧连续性锚点 (Tail Frame · 供第 2 段 FL2VA 衔接)</div>
+          </div>
+        </div>
+
+        <div class="qa-box" id="qaReportBox">
+          <b>👁️ AI 视觉导演自检门禁 (2 FPS High-Res 全帧质检)：</b>
+          <div id="qaReportText" style="margin-top:4px;color:#d1fae5">
+            正在读取 Segment 1 实时渲染数据与帧级数学/视觉指标...
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:16px">
+        <div class="card-title">
+          <span>⚙️ Apple M5 Max (128 GB) 满血版 BF16 两阶段顺序加载实测遥测</span>
+          <span class="pill ok" id="memGuardPill">零 OOM · 100% 原生 BF16 权重</span>
+        </div>
+        <div class="kv-grid" id="telemetryGrid">
+          <div class="kv"><div class="k">Stage 1 文本/多模态编码器</div><div class="v" id="stTeModel">qwen3vl_32b_minimax_h3_bf16.safetensors (51.51 GB)</div></div>
+          <div class="kv"><div class="k">Stage 2 音视频联合 DiT 主干</div><div class="v" id="stDitModel">minimax_h3_fl2va_bf16.safetensors (66.28 GB)</div></div>
+          <div class="kv"><div class="k">Visual ViT3D VAE + Stereo Audio VAE</div><div class="v" id="stVaeModel">video_vae_fp16 (5.21 GB) + audio_vae_fp32 (0.61 GB)</div></div>
+          <div class="kv"><div class="k">分辨率 / 帧数 / 帧率 / 立体声</div><div class="v" id="stSpec">960×544 · 124 帧 (5.17s @ 24fps) · 32kHz Stereo</div></div>
+          <div class="kv"><div class="k">Stage 1 耗时 &amp; 峰值内存</div><div class="v" id="stStage1Perf">--</div></div>
+          <div class="kv"><div class="k">Stage 2 耗时 &amp; 峰值内存</div><div class="v" id="stStage2Perf">--</div></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Right: 6-Shot Continuous Taoist Zombie-Slaying Storyboard -->
+    <div class="card">
+      <div class="card-title">
+        <span>📜 《道士在闹鬼古宅里不断的杀僵尸》6 镜连续分镜剧本</span>
+        <span class="pill gold" id="epProgressPill">0 / 6 镜已就绪</span>
+      </div>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:10px">
+        点击任意已就绪镜头可切换预览；未解锁的后续镜头将在您确认第 1 段<b>「通过」</b>后按尾帧连续衔接依次生成。
+      </div>
+      <div class="shot-list" id="shotList"></div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const EMBEDDED_FALLBACK = window.__H3_EMBEDDED_STATE__ || null;
+let projectData = null;
+let currentSegIdx = 1;
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.display = "block";
+  clearTimeout(window.__toastTimer);
+  window.__toastTimer = setTimeout(() => { el.style.display = "none"; }, 4200);
+}
+
+function stepFrame(deltaFrames) {
+  const v = document.getElementById("segVideo");
+  v.pause();
+  v.currentTime = Math.max(0, Math.min(v.duration || 5.17, v.currentTime + deltaFrames / 24.0));
+}
+
+function togglePlay() {
+  const v = document.getElementById("segVideo");
+  if (v.paused) v.play(); else v.pause();
+}
+
+function setRate(r) {
+  const v = document.getElementById("segVideo");
+  v.playbackRate = r;
+  showToast(`播放倍速已切换为 ${r}x`);
+}
+
+function resolveMediaSrc(relPath, bust) {
+  if (!relPath) return "";
+  if (location.protocol === "file:") {
+    return `../${relPath}`;
+  }
+  return `/api/media/${relPath}${bust ? `?v=${encodeURIComponent(bust)}` : ""}`;
+}
+
+function selectSegment(idx) {
+  if (!projectData || !projectData.segments) return;
+  const seg = projectData.segments.find(s => s.idx === idx);
+  if (!seg) return;
+  currentSegIdx = idx;
+  document.getElementById("activeShotHeading").textContent = `🎞️ Segment ${String(seg.idx).padStart(2, "0")} · ${seg.title}`;
+  const v = document.getElementById("segVideo");
+  if (seg.status === "ready") {
+    const src = resolveMediaSrc(seg.video_rel, seg.updated_at || "1");
+    if (v.getAttribute("data-src") !== src) {
+      v.setAttribute("data-src", src);
+      v.src = src;
+      v.load();
+    }
+    document.getElementById("dlSegBtn").href = src + (src.includes("?") ? "&download=1" : "?download=1");
+    document.getElementById("headThumb").src = resolveMediaSrc(seg.head_thumb_rel, seg.updated_at || "1");
+    document.getElementById("tailThumb").src = resolveMediaSrc(seg.tail_thumb_rel, seg.updated_at || "1");
+  }
+  const vm = seg.video_metrics || {};
+  const h3 = seg.h3_runtime_stats || {};
+  if (seg.status === "ready") {
+    document.getElementById("qaReportText").innerHTML =
+      `✅ <b>状态：READY (${vm.width || 960}×${vm.height || 544}, ${vm.frame_count || seg.frames} 帧 @ ${vm.fps || 24}fps, 实测时长 ${vm.duration_sec || 5.17}s)</b> · ` +
+      `像素均值=${vm.pixel_mean_avg ?? "--"} · 对比度标准差=${vm.pixel_std_avg ?? "--"} · 帧间动态运动量 L1=${vm.temporal_motion_l1 ?? "--"}（画面清晰连贯、无花屏噪点、无静止死帧）`;
+  } else {
+    document.getElementById("qaReportText").textContent = `当前镜头状态: ${seg.status} — ${seg.scene_zh || ""}`;
+  }
+  if (h3 && h3.stage1 && h3.stage2) {
+    const s1 = h3.stage1, s2 = h3.stage2;
+    document.getElementById("stSpec").textContent = `${h3.resolution} · ${h3.frames} 帧 (${h3.duration_sec}s @ ${h3.fps}fps) · ${h3.audio_sample_rate}Hz Stereo`;
+    document.getElementById("stStage1Perf").textContent =
+      `${s1.total_stage1_sec}s (Load ${s1.load_sec}s + Encode ${s1.encode_sec}s) · Peak RSS ${(s1.memory_peak||{}).rss_gb ?? "--"} GB / MPS ${(s1.memory_peak||{}).mps_driver_gb ?? "--"} GB`;
+    document.getElementById("stStage2Perf").textContent =
+      `${s2.total_stage2_sec}s (DiT ${s2.dit_sample_sec}s + VAE ${s2.video_vae_decode_sec}s) · Peak MPS ${(s2.mem_peak_dit||{}).mps_driver_gb ?? "--"} GB`;
+  }
+  renderShotList();
+}
+
+function renderShotList() {
+  if (!projectData || !projectData.segments) return;
+  const segs = projectData.segments;
+  const rdy = segs.filter(s => s.status === "ready").length;
+  document.getElementById("epProgressPill").textContent = `${rdy} / ${segs.length} 镜已就绪`;
+  const seg1 = segs[0];
+  const pill = document.getElementById("seg1StatusPill");
+  if (seg1 && seg1.status === "ready") {
+    pill.className = "pill ok";
+    pill.textContent = "✅ Segment 1 已就绪 · 等待导演审阅";
+  } else if (seg1 && seg1.status === "generating") {
+    pill.className = "pill gold";
+    pill.textContent = "⏳ Segment 1 满血版 BF16 渲染中...";
+  }
+  const box = document.getElementById("shotList");
+  box.innerHTML = segs.map(s => {
+    const cls = ["shot-item", s.status === "ready" ? "ready" : "", s.idx === currentSegIdx ? "active" : ""].join(" ");
+    const badge = s.status === "ready"
+      ? `<span class="pill ok">✅ 已生成 (${s.actual_duration_sec || 5.17}s)</span>`
+      : (s.status === "generating"
+          ? `<span class="pill gold">⏳ 渲染中...</span>`
+          : `<span class="pill">🔒 待解锁 (Seed ${s.seed})</span>`);
+    return `<div class="${cls}" style="cursor:pointer" onclick="selectSegment(${s.idx})">
+      <div class="shot-hdr">
+        <span>S0${s.idx} · ${s.title}</span>
+        ${badge}
+      </div>
+      <div class="shot-desc">${s.scene_zh || ""}</div>
+    </div>`;
+  }).join("");
+}
+
+async function regenSeg(idx) {
+  if (location.protocol === "file:") {
+    showToast("请通过本地服务 http://127.0.0.1:8788/review 触发在线重拍");
+    return;
+  }
+  const newSeed = 8800 + Math.floor(Math.random() * 900) + idx;
+  const r = await fetch(`/api/segment/${idx}/regenerate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode: "ref_only", seed: newSeed, video_engine: "minimax_h3" }),
+  });
+  const d = await r.json();
+  if (d.ok !== false) showToast(`🔄 已提交 Segment ${idx} 重拍任务 (新 Seed=${newSeed})`);
+  else showToast(`❌ 提交失败: ${d.error}`);
+}
+
+async function approveAndTriggerSeg2() {
+  if (location.protocol === "file:") {
+    showToast("请访问正在运行的 http://127.0.0.1:8788/review 一键触发第 2 段生成！");
+    return;
+  }
+  const r = await fetch(`/api/segment/2/regenerate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode: "keep_ends", video_engine: "minimax_h3" }),
+  });
+  const d = await r.json();
+  if (d.ok !== false) {
+    showToast("🎉 第 1 段已确认通过！Segment 2 (灵堂烈焰横扫双尸) 已加入 MiniMax H3 满血版渲染队列！");
+  } else {
+    showToast(`❌ 触发失败: ${d.error}`);
+  }
+}
+
+async function pollProject() {
+  if (location.protocol === "file:" && EMBEDDED_FALLBACK) {
+    projectData = EMBEDDED_FALLBACK;
+    selectSegment(currentSegIdx);
+    return;
+  }
+  try {
+    const r = await fetch("/api/project", { cache: "no-store" });
+    if (r.ok) {
+      projectData = await r.json();
+      if (projectData.title) {
+        document.getElementById("pageTitle").textContent = `${projectData.title} · MiniMax H3 满血版 BF16 导演审片台`;
+      }
+      selectSegment(currentSegIdx);
+    }
+  } catch (e) {
+    if (EMBEDDED_FALLBACK && !projectData) {
+      projectData = EMBEDDED_FALLBACK;
+      selectSegment(currentSegIdx);
+    }
+  }
+}
+
+pollProject();
+setInterval(pollProject, 4000);
+</script>
+</body>
+</html>

@@ -21,6 +21,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -487,10 +488,11 @@ DEFAULT_TIMELINE_SETTINGS: Dict[str, Any] = {
     "custom_layout_active": False,
 }
 
-VIDEO_ENGINES: Tuple[str, ...] = ("llmoo", "comfyui")
+VIDEO_ENGINES: Tuple[str, ...] = ("llmoo", "comfyui", "minimax_h3")
 VIDEO_ENGINE_META: Dict[str, Dict[str, str]] = {
     "llmoo": {"id": "llmoo", "name": "llmoo", "label": "⚡ llmoo (C++ 原生)"},
     "comfyui": {"id": "comfyui", "name": "PyTorch / ComfyUI", "label": "🐍 PyTorch / ComfyUI"},
+    "minimax_h3": {"id": "minimax_h3", "name": "MiniMax H3 (BF16 满血版)", "label": "🎬 MiniMax H3 (BF16 满血版)"},
 }
 ENGINE_SEG_KEYS: Tuple[str, ...] = (
     "status",
@@ -512,6 +514,7 @@ ENGINE_SEG_KEYS: Tuple[str, ...] = (
     "continuity_from_prev",
     "frame_boundary_from_prev",
     "video_metrics",
+    "h3_runtime_stats",
     "generation_ms",
     "engine_sha",
     "last_mode",
@@ -532,6 +535,80 @@ def auto_detect_comfyui_python(explicit: str = "") -> str:
             if p.is_file() and os.access(p, os.X_OK):
                 return str(p)
     return ""
+
+
+def auto_detect_minimax_h3_python(explicit: str = "") -> str:
+    cands = [
+        explicit,
+        os.environ.get("DRAGON_H3_PYTHON", ""),
+        os.environ.get("DRAGON_COMFY_PYTHON", ""),
+        sys.executable,
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python3",
+        "/home/sream/miniconda3/envs/minimax_h3_video/bin/python",
+    ]
+    for c in cands:
+        if c:
+            p = Path(os.path.expanduser(c))
+            if p.is_file() and os.access(p, os.X_OK):
+                return str(p)
+    return shutil.which("python3") or ""
+
+
+def auto_detect_minimax_h3_models(models_dir: Path) -> Dict[str, str]:
+    """Discover Full-Blooded BF16 MiniMax H3 weights (51.5GB Qwen3-VL-32B + 66.3GB 33B DiT + VAEs + Turbo LoRA)."""
+    found: Dict[str, str] = {
+        "dit": "",
+        "text_encoder": "",
+        "video_vae": "",
+        "audio_vae": "",
+        "turbo_lora": "",
+    }
+    roots = [
+        Path(os.path.expanduser(os.environ.get("DRAGON_H3_MODELS_DIR", ""))) if os.environ.get("DRAGON_H3_MODELS_DIR") else None,
+        models_dir / "minimax-h3",
+        models_dir,
+        Path("/Users/suremoon/workspace/llmoo/models/minimax-h3"),
+        Path.home() / "workspace" / "llmoo" / "models" / "minimax-h3",
+        Path.home() / "workspace" / "minimax-h3-video" / "ComfyUI" / "models",
+    ]
+    spec = {
+        "dit": [
+            "diffusion_models/minimax_h3_fl2va_bf16.safetensors",
+            "minimax_h3_fl2va_bf16.safetensors",
+            "diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors",
+        ],
+        "text_encoder": [
+            "text_encoders/qwen3vl_32b_minimax_h3_bf16.safetensors",
+            "qwen3vl_32b_minimax_h3_bf16.safetensors",
+        ],
+        "video_vae": [
+            "vae/minimax_h3_video_vae_fp16.safetensors",
+            "minimax_h3_video_vae_fp16.safetensors",
+            "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+        ],
+        "audio_vae": [
+            "vae/minimax_h3_audio_vae_fp32.safetensors",
+            "minimax_h3_audio_vae_fp32.safetensors",
+        ],
+        "turbo_lora": [
+            "loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+            "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+            "loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+            "minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+        ],
+    }
+    for key, rels in spec.items():
+        for r in roots:
+            if r is None or not r.is_dir():
+                continue
+            for rel in rels:
+                cand = r / rel
+                if cand.is_file() and cand.stat().st_size > 1024:
+                    found[key] = str(cand.resolve())
+                    break
+            if found[key]:
+                break
+    return found
 
 
 def auto_detect_comfyui_dir(explicit: str = "") -> str:
@@ -564,6 +641,8 @@ class DragonStudioEngine:
         comfyui_python: str = "",
         comfyui_dir: str = "",
         comfyui_worker_script: str = "",
+        minimax_h3_python: str = "",
+        minimax_h3_worker_script: str = "",
     ) -> None:
         self.studio_root = studio_root.resolve()
         self.preset_path = preset_path.resolve()
@@ -577,6 +656,13 @@ class DragonStudioEngine:
             if comfyui_worker_script
             else (Path(__file__).resolve().parent / "comfyui_video_worker.py")
         )
+        self.minimax_h3_python = auto_detect_minimax_h3_python(minimax_h3_python)
+        self.minimax_h3_worker_script = str(
+            Path(os.path.expanduser(minimax_h3_worker_script)).resolve()
+            if minimax_h3_worker_script
+            else (Path(__file__).resolve().parent / "minimax_h3_video_worker.py")
+        )
+        self.minimax_h3_models: Dict[str, str] = auto_detect_minimax_h3_models(self.models_dir)
         self.enable_idle_translator = enable_idle_translator
         self.idle_translator_poll_sec = max(0.05, float(idle_translator_poll_sec))
 
@@ -656,12 +742,14 @@ class DragonStudioEngine:
     # ------------------------------------------------------------------
     def _normalize_video_engine(self, eng: Optional[str] = None) -> str:
         raw = str(eng or self.state.get("active_video_engine") or "llmoo").strip().lower()
+        if raw in ("minimax_h3", "minimax-h3", "minimax", "h3"):
+            return "minimax_h3"
         if raw in ("pytorch", "torch", "comfy", "comfyui"):
             return "comfyui"
         if raw in ("llmoo", "native", "rocm", "mlx", "cuda", "cpu"):
             return "llmoo"
         if eng is not None and str(eng).strip() != "":
-            raise ValueError(f"Unsupported video_engine: {eng!r} (expected 'llmoo' or 'comfyui')")
+            raise ValueError(f"Unsupported video_engine: {eng!r} (expected 'llmoo', 'comfyui', or 'minimax_h3')")
         return "llmoo"
 
     def _active_video_engine_locked(self) -> str:
@@ -720,6 +808,7 @@ class DragonStudioEngine:
             "continuity_from_prev": {},
             "frame_boundary_from_prev": {},
             "video_metrics": {},
+            "h3_runtime_stats": {},
             "generation_ms": 0.0,
             "engine_sha": "",
             "last_mode": "sequential",
@@ -1168,6 +1257,8 @@ class DragonStudioEngine:
 
         characters = [self._normalize_character(c) for c in self.preset["characters"]]
         episodes = self._build_preset_episodes()
+        pref_eng_raw = str(self.preset.get("video_defaults", {}).get("preferred_video_engine") or "llmoo").strip().lower()
+        init_eng = pref_eng_raw if pref_eng_raw in VIDEO_ENGINES else "llmoo"
 
         self.state = {
             "schema_version": 2,
@@ -1181,7 +1272,7 @@ class DragonStudioEngine:
             "voice_presets": copy.deepcopy(self.preset["voice_presets"]),
             "characters": characters,
             "active_episode_id": episodes[0]["id"],
-            "active_video_engine": "llmoo",
+            "active_video_engine": init_eng,
             "episodes": episodes,
             "gacha_cards": [],
             "engine": {},
@@ -1194,7 +1285,7 @@ class DragonStudioEngine:
         }
         self._init_tasks_after_load_locked()
         for ep in self.state["episodes"]:
-            self._project_episode_engine_locked(ep, "llmoo")
+            self._project_episode_engine_locked(ep, init_eng)
             self._recompute_timeline(ep["id"])
         self._sync_active_episode_mirrors_locked()
 
@@ -1271,6 +1362,16 @@ class DragonStudioEngine:
         ep["engine_summaries"] = self._compute_engine_summaries_locked(ep)
         comfy_ok = bool(self.comfyui_python and self.comfyui_dir and Path(self.comfyui_worker_script).is_file())
         llmoo_ok = bool(self.capabilities.get("exists") and self.capabilities.get("has_video"))
+        h3_m = self.minimax_h3_models or {}
+        h3_ok = bool(
+            self.minimax_h3_python
+            and self.comfyui_dir
+            and Path(self.minimax_h3_worker_script).is_file()
+            and h3_m.get("dit")
+            and h3_m.get("text_encoder")
+            and h3_m.get("video_vae")
+            and h3_m.get("audio_vae")
+        )
         self.state["video_engines"] = [
             {
                 "id": "llmoo",
@@ -1287,6 +1388,14 @@ class DragonStudioEngine:
                 "available": comfy_ok,
                 "active": eng == "comfyui",
                 **ep["engine_summaries"]["comfyui"],
+            },
+            {
+                "id": "minimax_h3",
+                "name": VIDEO_ENGINE_META["minimax_h3"]["name"],
+                "label": VIDEO_ENGINE_META["minimax_h3"]["label"],
+                "available": h3_ok,
+                "active": eng == "minimax_h3",
+                **ep["engine_summaries"]["minimax_h3"],
             },
         ]
         self.state["segments"] = ep["segments"]
@@ -1536,6 +1645,7 @@ class DragonStudioEngine:
     def probe_engine(self) -> Dict[str, Any]:
         """Probe llmoo binary capabilities (`video`, continuity, `--ref-image`, `tts`) and discover models."""
         self.models = auto_detect_models(self.models_dir)
+        self.minimax_h3_models = auto_detect_minimax_h3_models(self.models_dir)
         bin_path = Path(self.llmoo_bin)
         exists = bin_path.is_file() and os.access(bin_path, os.X_OK)
         video_help = ""
@@ -1633,6 +1743,17 @@ class DragonStudioEngine:
             "comfyui_available": bool(self.comfyui_python and self.comfyui_dir and Path(self.comfyui_worker_script).is_file()),
             "comfyui_python": self.comfyui_python,
             "comfyui_dir": self.comfyui_dir,
+            "minimax_h3_available": bool(
+                self.minimax_h3_python
+                and self.comfyui_dir
+                and Path(self.minimax_h3_worker_script).is_file()
+                and self.minimax_h3_models.get("dit")
+                and self.minimax_h3_models.get("text_encoder")
+                and self.minimax_h3_models.get("video_vae")
+                and self.minimax_h3_models.get("audio_vae")
+            ),
+            "minimax_h3_python": self.minimax_h3_python,
+            "minimax_h3_models": self.minimax_h3_models,
             "probed_at": now_iso(),
         }
         with self._lock:
@@ -2983,7 +3104,7 @@ class DragonStudioEngine:
             t.setdefault("media_label", "视" if t["media_kind"] == "video" else ("图" if t["media_kind"] == "image" else "音"))
             eng = str(t.get("engine") or "llmoo")
             t["engine"] = eng
-            t.setdefault("engine_code", "P" if eng == "comfyui" else "L")
+            t.setdefault("engine_code", "H" if eng == "minimax_h3" else ("P" if eng == "comfyui" else "L"))
             t.setdefault("jump_count", 0)
             t.setdefault("created_seq", i)
             t.setdefault("jumped_seq", 0)
@@ -3124,7 +3245,7 @@ class DragonStudioEngine:
             eng = self._normalize_video_engine(job.get("video_engine"))
             title = f"[{ep_id}] {jtype}"
 
-        engine_code = "P" if eng == "comfyui" else "L"
+        engine_code = "H" if eng == "minimax_h3" else ("P" if eng == "comfyui" else "L")
         return {
             "media_kind": media_kind,
             "media_label": media_label,
@@ -3955,11 +4076,31 @@ class DragonStudioEngine:
             and bool(self.comfyui_python and self.comfyui_dir and Path(self.comfyui_worker_script).is_file())
             and not is_mock_llmoo
         )
+        h3_m = self.minimax_h3_models or {}
+        use_real_h3 = (
+            eng == "minimax_h3"
+            and bool(
+                self.minimax_h3_python
+                and self.comfyui_dir
+                and Path(self.minimax_h3_worker_script).is_file()
+                and h3_m.get("dit")
+                and h3_m.get("text_encoder")
+                and h3_m.get("video_vae")
+                and h3_m.get("audio_vae")
+            )
+            and not is_mock_llmoo
+        )
         if eng == "llmoo":
             if not caps["exists"] or not caps["has_video"]:
                 raise RuntimeError(f"llmoo video 引擎不可用 ({caps['llmoo_bin']})，等待引擎编译并热更新。")
             if not self.models["video_dit"]:
                 raise RuntimeError(f"未在 {self.models_dir} 找到 LTX-Video-2B 模型权重。")
+        elif eng == "minimax_h3":
+            if not use_real_h3 and not is_mock_llmoo:
+                missing = [k for k in ("dit", "text_encoder", "video_vae", "audio_vae") if not h3_m.get(k)]
+                raise RuntimeError(
+                    f"MiniMax H3 满血版 BF16 引擎尚未就绪 (missing={missing}, comfy_dir={self.comfyui_dir})，请确认权重已下载至 /Users/suremoon/workspace/llmoo/models/minimax-h3/。"
+                )
         else:
             if not use_real_comfy and not is_mock_llmoo:
                 raise RuntimeError("PyTorch / ComfyUI 引擎不可用，请确认 DRAGON_COMFY_PYTHON 与 DRAGON_COMFY_DIR。")
@@ -3990,13 +4131,20 @@ class DragonStudioEngine:
             roll_ext = int(seg.get("rolling_extend_latents") or vdef.get("rolling_extend_latents") or 4)
             pref_aug = float(seg.get("prefix_noise_aug") if seg.get("prefix_noise_aug") is not None else vdef.get("prefix_noise_aug", 0.05))
             tail_k = int(seg.get("tail_latent_frames") or vdef.get("tail_latent_frames") or (roll_pref if rolling_enabled else 1))
-            if rolling_enabled and (use_real_comfy or caps.get("has_rolling_latents")):
+            if use_real_h3:
+                gen_frames = min(max(5, frames), 362)
+            elif rolling_enabled and (use_real_comfy or caps.get("has_rolling_latents")):
                 gen_frames = min(max(25, frames), 169)
             else:
                 gen_frames = min(frames, 49) if frames > 49 else frames
-            seg_steps = int(seg.get("steps") or vdef.get("steps") or (8 if is_distilled else 30))
+            seg_steps = int(seg.get("steps") or vdef.get("steps") or (8 if (is_distilled or use_real_h3) else 30))
             seed = int(seg.get("seed") or (7900 + seg_idx))
-            if is_distilled:
+            if use_real_h3:
+                steps = max(4, seg_steps)
+                cfg = 1.0
+                scheduler = str(vdef.get("scheduler") or "simple")
+                teacache = 0.0
+            elif is_distilled:
                 steps = seg_steps
                 cfg = 1.0
                 scheduler = "ltx_distilled"
@@ -4012,7 +4160,11 @@ class DragonStudioEngine:
             b_strength = float(seg.get("boundary_strength") or vdef.get("boundary_strength", 0.92))
             seg_ref_strength = seg.get("ref_strength")
             char_anchors, ref_paths, resolved_meta = self._collect_segment_character_conditioning_locked(ep_id, seg, max_refs=4)
-            prompt = self._build_full_prompt(seg, char_anchors)
+            raw_vp_en = str(seg.get("visual_prompt_en") or seg.get("prompt") or "").strip()
+            if use_real_h3 and "integrated_multimodal_description:" in raw_vp_en:
+                prompt = raw_vp_en
+            else:
+                prompt = self._build_full_prompt(seg, char_anchors)
             raw_chunks = seg.get("chunk_prompts") or []
             chunk_prompts_resolved: List[str] = []
             style_sfx = strip_cjk(self.state.get("global_style_prompt", "").strip())
@@ -4067,7 +4219,55 @@ class DragonStudioEngine:
             chunks_json_path = seg_dir / f"{seg_id}.chunks.json"
             chunks_json_path.write_text(json.dumps(chunk_prompts_resolved, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        if use_real_comfy:
+        h3_stats_json_path = seg_dir / f"{seg_id}.stats.json"
+        if use_real_h3:
+            cmd = [
+                self.minimax_h3_python,
+                self.minimax_h3_worker_script,
+                "--comfy-dir",
+                self.comfyui_dir,
+                "--dit",
+                h3_m["dit"],
+                "--text-encoder",
+                h3_m["text_encoder"],
+                "--video-vae",
+                h3_m["video_vae"],
+                "--audio-vae",
+                h3_m["audio_vae"],
+                "--prompt",
+                prompt,
+                "--width",
+                str(width),
+                "--height",
+                str(height),
+                "--frames",
+                str(gen_frames),
+                "--fps",
+                str(fps),
+                "--steps",
+                str(steps),
+                "--seed",
+                str(seed),
+                "--save-head-frame",
+                str(seg_dir / f"{seg_id}_head.png"),
+                "--save-tail-frame",
+                str(seg_dir / f"{seg_id}_tail.png"),
+                "--stats-json",
+                str(h3_stats_json_path),
+                "-o",
+                str(tmp_mp4),
+            ]
+            if h3_m.get("turbo_lora") and steps <= 12:
+                cmd += ["--turbo-lora", h3_m["turbo_lora"]]
+            else:
+                cmd += ["--no-turbo-lora"]
+            if init_first_frame and init_first_frame.is_file():
+                cmd += ["--init-first-frame", str(init_first_frame)]
+                used_first_frame = True
+            if init_last_frame and init_last_frame.is_file():
+                cmd += ["--init-last-frame", str(init_last_frame)]
+                used_last_frame = True
+        elif use_real_comfy:
             cmd = [
                 self.comfyui_python,
                 self.comfyui_worker_script,
@@ -4230,7 +4430,7 @@ class DragonStudioEngine:
                 )
 
         t0 = time.time()
-        rc, log_tail = self._run_subprocess(cmd, on_line=_on_line, timeout_sec=1800)
+        rc, log_tail = self._run_subprocess(cmd, on_line=_on_line, timeout_sec=(7200 if use_real_h3 else 1800))
         elapsed_ms = (time.time() - t0) * 1000.0
         if not is_mock_llmoo:
             self._last_gpu_job_end_ts = time.time()
@@ -4260,7 +4460,10 @@ class DragonStudioEngine:
             raise RuntimeError(f"{eng} video 失败 ({ep_id}/{seg_id}, rc={rc}): {err_msg}")
 
         fast_mp4 = seg_dir / f"{seg_id}.h264.tmp.mp4"
-        if shutil.which("ffmpeg"):
+        if use_real_h3:
+            # minimax_h3_video_worker already writes H.264 + 32kHz stereo AAC with +faststart; keep native stereo audio!
+            os.replace(tmp_mp4, out_mp4)
+        elif shutil.which("ffmpeg"):
             ff = subprocess.run(
                 [
                     "ffmpeg",
@@ -4328,6 +4531,13 @@ class DragonStudioEngine:
             if next_mp4.is_file():
                 frame_next = compute_boundary_frame_l1(out_mp4, next_mp4)
 
+        h3_runtime_stats: Dict[str, Any] = {}
+        if use_real_h3 and h3_stats_json_path.is_file():
+            try:
+                h3_runtime_stats = json.loads(h3_stats_json_path.read_text(encoding="utf-8"))
+            except Exception:
+                h3_runtime_stats = {}
+
         with self._lock:
             seg = self._get_segment_locked(seg_idx, ep_id)
             self._update_seg_engine_fields_locked(
@@ -4339,6 +4549,7 @@ class DragonStudioEngine:
                     "slice_deleted": False,
                     "actual_duration_sec": vm.get("duration_sec") or seg["duration_sec"],
                     "video_metrics": vm,
+                    "h3_runtime_stats": h3_runtime_stats,
                     "continuity_from_prev": cont_prev,
                     "frame_boundary_from_prev": frame_prev,
                     "last_ref_images": used_ref_paths,
@@ -4354,7 +4565,7 @@ class DragonStudioEngine:
                         "ref_image_count": len(used_ref_paths),
                     },
                     "generation_ms": round(elapsed_ms, 1),
-                    "engine_sha": caps.get("sha256", "") if eng == "llmoo" else "comfyui",
+                    "engine_sha": caps.get("sha256", "") if eng == "llmoo" else eng,
                     "last_mode": mode_label,
                     "updated_at": now_iso(),
                     "error": "",

@@ -289,6 +289,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._serve_file_with_range(self.web_dir / "index.html", cache_control="no-cache")
                 return
 
+            if path in ("/review", "/review.html", "/h3_review.html"):
+                cand_rev = self.web_dir / "h3_review.html"
+                if not cand_rev.is_file():
+                    cand_rev = STUDIO_PARENT / "web" / "h3_review.html"
+                self._serve_file_with_range(cand_rev, cache_control="no-cache")
+                return
+
             if path == "/STORYBOARD.md":
                 sb = self.engine.studio_root / "STORYBOARD.md"
                 if not sb.is_file():
