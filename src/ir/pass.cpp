@@ -1428,6 +1428,10 @@ bool compile_ir(const ModelIR&            ir,
         sh.eps       = (node.attr.eps > 0.0f) ? node.attr.eps : cfg_rms_eps;
         sh.softcap   = node.attr.softcap;
         sh.scale     = node.attr.scale;
+        if (!node.weight.empty()) {
+            auto wit = weight_shapes.find(node.weight);
+            if (wit != weight_shapes.end()) sh.weight_dtype = wit->second.dtype;
+        }
 
         if (node.in0 == "tokens") uses_tokens = true;
         const bool axis_cross_token =

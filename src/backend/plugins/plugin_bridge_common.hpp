@@ -855,6 +855,7 @@ inline nlohmann::json to_json_compiled_ir(const CompiledIR& c) {
             {"eps", finite_or_zero_f(s.eps)},
             {"softcap", finite_or_zero_f(s.softcap)},
             {"scale", finite_or_zero_f(s.scale)},
+            {"weight_dtype", static_cast<int>(s.weight_dtype)},
         });
     }
     j["op_shapes"]                    = std::move(shapes_arr);
@@ -972,6 +973,7 @@ inline CompiledIR from_json_compiled_ir(const nlohmann::json& j) {
             s.eps            = sj.value("eps", 0.0f);
             s.softcap        = sj.value("softcap", 0.0f);
             s.scale          = sj.value("scale", 0.0f);
+            s.weight_dtype   = static_cast<DType>(sj.value("weight_dtype", static_cast<int>(DType::UNKNOWN)));
             c.op_shapes.push_back(std::move(s));
         }
     }

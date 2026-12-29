@@ -16,12 +16,49 @@
 #include <mutex>
 #include <set>
 #include <sstream>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 namespace llmoo {
 
 namespace {
 
-constexpr const char* kTuneEpoch = "kt1"; // 内核实现语义变化时递增，使旧缓存自然失效
+// 跨进程文件建议锁：防止并发测试/多进程服务同时对同一后端缓存重复调优并产生线程池抢占与写覆盖
+class ScopedCacheFileLock {
+public:
+    explicit ScopedCacheFileLock(const std::string& lock_path) noexcept {
+#if !defined(_WIN32)
+        if (lock_path.empty()) return;
+        std::error_code ec;
+        const std::filesystem::path lp(lock_path);
+        if (lp.has_parent_path()) std::filesystem::create_directories(lp.parent_path(), ec);
+        fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0666);
+        if (fd_ >= 0) (void)::flock(fd_, LOCK_EX);
+#else
+        (void)lock_path;
+#endif
+    }
+    ~ScopedCacheFileLock() noexcept {
+#if !defined(_WIN32)
+        if (fd_ >= 0) {
+            (void)::flock(fd_, LOCK_UN);
+            (void)::close(fd_);
+        }
+#endif
+    }
+    ScopedCacheFileLock(const ScopedCacheFileLock&)            = delete;
+    ScopedCacheFileLock& operator=(const ScopedCacheFileLock&) = delete;
+
+private:
+#if !defined(_WIN32)
+    int fd_ = -1;
+#endif
+};
+
+constexpr const char* kTuneEpoch = "kt2"; // 内核实现语义变化时递增，使旧缓存自然失效
 
 std::string to_lower(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -75,12 +112,40 @@ bool id_applies(const std::vector<KernelVariantDesc>& catalog,
     return false;
 }
 
+bool id_applies_shape(const std::vector<KernelVariantDesc>& catalog,
+                      const std::string&                    id,
+                      const LinearShapeKey&                 s,
+                      int                                   M) {
+    if (s.part_dtypes.empty()) return id_applies(catalog, id, s.op_class, s.dtype, M, s.K);
+    for (DType dt : s.part_dtypes) {
+        if (!id_applies(catalog, id, s.op_class, dt, M, s.K)) return false;
+    }
+    return true;
+}
+
 bool any_id_applies(const std::vector<KernelVariantDesc>& catalog, KernelOpClass oc, DType dt, int K) {
     for (const auto& d : catalog) {
         if ((d.op_class_mask & kernel_op_class_bit(oc)) == 0u) continue;
         if (d.dtype_mask != 0u && (dt == DType::UNKNOWN || (d.dtype_mask & dtype_bit(dt)) == 0u)) continue;
         if (d.k_align > 1 && (K <= 0 || (K % d.k_align) != 0)) continue;
         return true;
+    }
+    return false;
+}
+
+bool any_id_applies_shape(const std::vector<KernelVariantDesc>& catalog, const LinearShapeKey& s) {
+    if (s.part_dtypes.empty()) return any_id_applies(catalog, s.op_class, s.dtype, s.K);
+    for (const auto& d : catalog) {
+        if ((d.op_class_mask & kernel_op_class_bit(s.op_class)) == 0u) continue;
+        if (d.k_align > 1 && (s.K <= 0 || (s.K % d.k_align) != 0)) continue;
+        bool all_dt_ok = true;
+        for (DType dt : s.part_dtypes) {
+            if (!id_applies(catalog, d.id, s.op_class, dt, d.m_min, s.K)) {
+                all_dt_ok = false;
+                break;
+            }
+        }
+        if (all_dt_ok) return true;
     }
     return false;
 }
@@ -176,10 +241,20 @@ std::string KernelTuneCache::path_for(const std::string& backend_id, const std::
     return default_dir() + "/" + bid + "-" + fingerprint + ".json";
 }
 
+std::string LinearShapeKey::dtype_tag() const {
+    if (part_dtypes.empty()) return dtype_name(dtype);
+    std::string t;
+    for (size_t i = 0; i < part_dtypes.size(); ++i) {
+        if (i) t += '+';
+        t += dtype_name(part_dtypes[i]);
+    }
+    return t;
+}
+
 std::string LinearShapeKey::tag() const {
     std::string t = kernel_op_class_name(op_class);
     t += '|';
-    t += dtype_name(dtype);
+    t += dtype_tag();
     t += '|';
     t += std::to_string(K);
     t += '|';
@@ -324,18 +399,23 @@ bool kernel_shape_for_step(const CompiledIR& compiled, const FusedExecStep& step
     const int   n   = static_cast<int>(ops.size());
     if (step.op_begin < 0 || step.op_begin >= n || step.op_end <= step.op_begin || step.op_end > n) return false;
     if (static_cast<size_t>(n) != compiled.op_shapes.size()) return false;
-    if (step.weight_dtype == DType::UNKNOWN) return false;
 
+    auto op_dt = [&](int i) -> DType {
+        const DType d = compiled.op_shapes[static_cast<size_t>(i)].weight_dtype;
+        return (d != DType::UNKNOWN) ? d : step.weight_dtype;
+    };
     auto lin_ok = [&](int i) {
         return i >= 0 && i < n && ops[static_cast<size_t>(i)].op == OpType::LINEAR &&
+               !ops[static_cast<size_t>(i)].weight.empty() &&
                compiled.op_shapes[static_cast<size_t>(i)].in0_dim > 0 &&
                compiled.op_shapes[static_cast<size_t>(i)].out_dim > 0;
     };
-    out       = LinearShapeKey{};
-    out.dtype = step.weight_dtype;
+    out = LinearShapeKey{};
     switch (step.kind) {
         case FusedStepKind::SingleOp: {
-            if (!lin_ok(step.op_begin) || ops[static_cast<size_t>(step.op_begin)].weight.empty()) return false;
+            if (!lin_ok(step.op_begin)) return false;
+            out.dtype = op_dt(step.op_begin);
+            if (out.dtype == DType::UNKNOWN) return false;
             out.op_class = KernelOpClass::Linear;
             out.K        = compiled.op_shapes[static_cast<size_t>(step.op_begin)].in0_dim;
             out.N        = {compiled.op_shapes[static_cast<size_t>(step.op_begin)].out_dim};
@@ -344,6 +424,8 @@ bool kernel_shape_for_step(const CompiledIR& compiled, const FusedExecStep& step
         case FusedStepKind::FusedLinearResidual: {
             for (int i = step.op_begin; i < step.op_end; ++i) {
                 if (!lin_ok(i)) continue;
+                out.dtype = op_dt(i);
+                if (out.dtype == DType::UNKNOWN) return false;
                 out.op_class = KernelOpClass::Linear;
                 out.K        = compiled.op_shapes[static_cast<size_t>(i)].in0_dim;
                 out.N        = {compiled.op_shapes[static_cast<size_t>(i)].out_dim};
@@ -355,20 +437,34 @@ bool kernel_shape_for_step(const CompiledIR& compiled, const FusedExecStep& step
             if (step.op_end - step.op_begin != 3) return false;
             out.op_class = KernelOpClass::QKV;
             out.K        = compiled.op_shapes[static_cast<size_t>(step.op_begin)].in0_dim;
+            bool het     = false;
             for (int i = step.op_begin; i < step.op_end; ++i) {
                 if (!lin_ok(i)) return false;
+                const DType d = op_dt(i);
+                if (d == DType::UNKNOWN) return false;
+                if (i == step.op_begin) out.dtype = d;
+                else if (d != out.dtype) het = true;
+                out.part_dtypes.push_back(d);
                 out.N.push_back(compiled.op_shapes[static_cast<size_t>(i)].out_dim);
             }
+            if (!het) out.part_dtypes.clear();
             return true;
         }
         case FusedStepKind::FusedGateUpSwiGLU:
         case FusedStepKind::FusedGateUpGeGLU: {
             const int g = (step.gate_op_idx >= step.op_begin && step.gate_op_idx < step.op_end) ? step.gate_op_idx
                                                                                                : step.op_begin;
-            if (!lin_ok(g)) return false;
+            const int u = (step.up_op_idx >= step.op_begin && step.up_op_idx < step.op_end) ? step.up_op_idx
+                                                                                             : (step.op_begin + 1);
+            if (!lin_ok(g) || !lin_ok(u)) return false;
+            const DType dg = op_dt(g);
+            const DType du = op_dt(u);
+            if (dg == DType::UNKNOWN || du == DType::UNKNOWN) return false;
             out.op_class = KernelOpClass::GateUp;
-            out.K        = compiled.op_shapes[static_cast<size_t>(g)].in0_dim;
-            out.N        = {compiled.op_shapes[static_cast<size_t>(g)].out_dim};
+            out.dtype    = dg;
+            if (dg != du) out.part_dtypes = {dg, du};
+            out.K = compiled.op_shapes[static_cast<size_t>(g)].in0_dim;
+            out.N = {compiled.op_shapes[static_cast<size_t>(g)].out_dim};
             return true;
         }
         default:
@@ -383,7 +479,7 @@ std::vector<LinearShapeKey> collect_tunable_linear_shapes(const CompiledIR&     
     for (const auto& st : compiled.exec_plan) {
         LinearShapeKey k;
         if (!kernel_shape_for_step(compiled, st, k)) continue;
-        if (!any_id_applies(catalog, k.op_class, k.dtype, k.K)) continue;
+        if (!any_id_applies_shape(catalog, k)) continue;
         if (std::find(out.begin(), out.end(), k) == out.end()) out.push_back(std::move(k));
     }
     return out;
@@ -407,7 +503,6 @@ int select_kernels_from_cache(CompiledIR&                           compiled,
     for (auto& st : compiled.exec_plan) {
         LinearShapeKey shape;
         if (!kernel_shape_for_step(compiled, st, shape)) continue;
-        const KernelOpClass oc = shape.op_class;
 
         std::vector<KernelChoice> raw;
         raw.reserve(pts.size());
@@ -421,9 +516,9 @@ int select_kernels_from_cache(CompiledIR&                           compiled,
                 double best_t = *t_def;
                 for (const auto& id : ids) {
                     // 选中的实现必须覆盖本桶内的所有 M（下界、测量点、上界）
-                    if (!id_applies(catalog, id, oc, shape.dtype, p, shape.K) ||
-                        !id_applies(catalog, id, oc, shape.dtype, lb, shape.K) ||
-                        !id_applies(catalog, id, oc, shape.dtype, std::min(ub, 1 << 20), shape.K)) {
+                    if (!id_applies_shape(catalog, id, shape, p) ||
+                        !id_applies_shape(catalog, id, shape, lb) ||
+                        !id_applies_shape(catalog, id, shape, std::min(ub, 1 << 20))) {
                         continue;
                     }
                     const auto t = cache.get(id, shape, p);
@@ -476,12 +571,21 @@ int autotune_linear_kernels(Backend&                              be,
     // 逐形状加载（峰值显存 = 单形状 R 个副本 <= rep_budget_bytes），避免与已驻留的大模型争抢显存
     for (const auto& s : shapes) {
         if (s.K <= 0 || s.N.empty() || s.dtype == DType::UNKNOWN) continue;
-        const int    K     = s.K;
-        const size_t row_b = std::max<size_t>(1, dtype_nbytes(s.dtype, static_cast<size_t>(K)));
-        int          n_cap = static_cast<int>(std::max<size_t>(64, opts.max_weight_bytes / row_b));
-        n_cap              = (n_cap >= 128) ? (n_cap / 64) * 64 : n_cap;
+        const int K = s.K;
 
-        // 每个 rep 内的权重矩阵（Linear: 1 个；GateUp: gate+up；QKV: q,k,v），N 按单张上限截断（保持排名关系）
+        // 每个 rep 内的权重矩阵（Linear: 1 个；GateUp: gate+up；QKV: q,k,v）及各自分支 dtype
+        std::vector<DType> part_dt;
+        if (s.op_class == KernelOpClass::GateUp) {
+            part_dt = (s.part_dtypes.size() == 2) ? s.part_dtypes : std::vector<DType>{s.dtype, s.dtype};
+        } else {
+            part_dt = (s.part_dtypes.size() == s.N.size()) ? s.part_dtypes : std::vector<DType>(s.N.size(), s.dtype);
+        }
+        size_t max_row_b = 1;
+        for (DType dt : part_dt) max_row_b = std::max(max_row_b, dtype_nbytes(dt, static_cast<size_t>(K)));
+        const size_t per_part_budget = opts.max_weight_bytes / std::max<size_t>(1, part_dt.size());
+        int n_cap = static_cast<int>(std::max<size_t>(64, per_part_budget / max_row_b));
+        n_cap     = (n_cap >= 128) ? (n_cap / 64) * 64 : n_cap;
+
         std::vector<int> part_n;
         if (s.op_class == KernelOpClass::GateUp) {
             part_n = {std::min(s.N[0], n_cap), std::min(s.N[0], n_cap)};
@@ -489,12 +593,19 @@ int autotune_linear_kernels(Backend&                              be,
             for (int n : s.N) part_n.push_back(std::min(n, n_cap));
         }
         size_t rep_bytes = 0;
-        for (int n : part_n) rep_bytes += row_b * static_cast<size_t>(n);
+        for (size_t j = 0; j < part_n.size(); ++j) {
+            rep_bytes += std::max<size_t>(1, dtype_nbytes(part_dt[j], static_cast<size_t>(K))) *
+                         static_cast<size_t>(part_n[j]);
+        }
         const int reps = static_cast<int>(std::clamp<size_t>(opts.rep_budget_bytes / std::max<size_t>(1, rep_bytes), 1,
                                                              static_cast<size_t>(std::max(1, opts.max_reps))));
         auto wname = [](int r, size_t j) {
             return "tune.w" + std::to_string(r) + "_" + std::to_string(j) + ".weight";
         };
+
+        const int tail_dim    = part_n.back();
+        const bool use_lmhead = ((tail_dim % 32) == 0);
+        constexpr int kTuneVocab = 64;
 
         ModelConfig    cfg;
         VocabData      vocab;
@@ -502,16 +613,25 @@ int autotune_linear_kernels(Backend&                              be,
         {
             io::ParsedModel pm;
             pm.format = io::ModelFileFormat::GGUF;
-            pm.cfg.set("arch", "kernel_tune").set("n_ctx", std::max(64, max_m * 2)).set("n_vocab", 16).set("n_embd", K);
+            pm.cfg.set("arch", "kernel_tune")
+                .set("n_ctx", std::max(64, max_m * 2))
+                .set("n_vocab", use_lmhead ? kTuneVocab : tail_dim)
+                .set("n_embd", K);
             auto ert = make_synthetic_weight_matrix("tune.embd.weight", K, 16, DType::F32);
             pm.weight_shapes["tune.embd.weight"] = TensorShape{{K, 16}, DType::F32, ert.bytes.size()};
             pm.tensors.push_back(std::move(ert));
             for (int r = 0; r < reps; ++r) {
                 for (size_t j = 0; j < part_n.size(); ++j) {
-                    auto rt = make_synthetic_weight_matrix(wname(r, j), K, part_n[j], s.dtype);
-                    pm.weight_shapes[wname(r, j)] = TensorShape{{K, part_n[j]}, s.dtype, rt.bytes.size()};
+                    auto rt = make_synthetic_weight_matrix(wname(r, j), K, part_n[j], part_dt[j]);
+                    pm.weight_shapes[wname(r, j)] = TensorShape{{K, part_n[j]}, part_dt[j], rt.bytes.size()};
                     pm.tensors.push_back(std::move(rt));
                 }
+            }
+            if (use_lmhead) {
+                auto lrt = make_synthetic_weight_matrix("tune.lm_head.weight", tail_dim, kTuneVocab, DType::Q8_0);
+                pm.weight_shapes["tune.lm_head.weight"] =
+                    TensorShape{{tail_dim, kTuneVocab}, DType::Q8_0, lrt.bytes.size()};
+                pm.tensors.push_back(std::move(lrt));
             }
             if (!be.load_parsed_model(pm, cfg, vocab, loaded)) {
                 mark_failed(s, "backend failed to load synthetic weights");
@@ -531,26 +651,51 @@ int autotune_linear_kernels(Backend&                              be,
         caps.fuse_elem_chain      = false;
         caps.fuse_moe_router_topk = false;
 
-        // 每个 rep 使用独立输入槽（同一嵌入表），避免跨 rep 的同输入 LINEAR 提升/合并，贴近逐层真实执行
+        // 单次 EMBEDDING + 每 rep 独立 layer_idx（防止跨层合并，且兼容 MLX FastDecode/FastPrefill 单嵌入约束）
+        // + 轻量末端 lm_head（使所有 rep 均走真实隐藏层算子，不将最后一个 rep 误判为 LMHeadArgmax；TPU/XLA 链式求和防 HLO DCE）
+        const bool   chain_outputs = (caps.target_name == "TPU");
         GraphBuilder gb("kernel_tune");
+        Slot         x0 = gb.tokens >> embedding("tune.embd.weight") >> gb.var("tune.x0");
+        Slot         last_out{};
         for (int r = 0; r < reps; ++r) {
-            const bool  last = (r + 1 == reps);
-            const auto  rs   = std::to_string(r);
-            Slot        x    = gb.tokens >> embedding("tune.embd.weight") >> gb.var("tune.x" + rs);
+            gb.current_layer = r;
+            const bool last  = (r + 1 == reps);
+            const auto rs    = std::to_string(r);
+            Slot       rep_y{};
             if (s.op_class == KernelOpClass::GateUp) {
-                Slot g = x >> linear(wname(r, 0)) >> gb.var("tune.g" + rs);
-                Slot u = x >> linear(wname(r, 1)) >> gb.var("tune.u" + rs);
-                u >> swiglu(g) >> (last ? gb.logits : gb.var("tune.y" + rs));
+                Slot g = x0 >> linear(wname(r, 0)) >> gb.var("tune.g" + rs);
+                Slot u = x0 >> linear(wname(r, 1)) >> gb.var("tune.u" + rs);
+                rep_y  = u >> swiglu(g) >> ((!use_lmhead && !chain_outputs && last) ? gb.logits : gb.var("tune.y" + rs));
             } else if (s.op_class == KernelOpClass::QKV) {
                 for (size_t j = 0; j < part_n.size(); ++j) {
                     const bool tail = last && (j + 1 == part_n.size());
-                    x >> linear(wname(r, j)) >> (tail ? gb.logits : gb.var("tune.y" + rs + "_" + std::to_string(j)));
+                    Slot yj = x0 >> linear(wname(r, j)) >>
+                              ((!use_lmhead && !chain_outputs && tail) ? gb.logits
+                                                                       : gb.var("tune.y" + rs + "_" + std::to_string(j)));
+                    if (j + 1 == part_n.size()) rep_y = yj;
                 }
             } else {
-                x >> linear(wname(r, 0)) >> (last ? gb.logits : gb.var("tune.y" + rs));
+                rep_y = x0 >> linear(wname(r, 0)) >>
+                        ((!use_lmhead && !chain_outputs && last) ? gb.logits : gb.var("tune.y" + rs));
+            }
+            if (chain_outputs) {
+                if (r == 0) {
+                    last_out = rep_y;
+                } else {
+                    last_out = last_out >> ew_add(rep_y) >>
+                               ((!use_lmhead && last) ? gb.logits : gb.var("tune.acc" + rs));
+                }
+            } else {
+                last_out = rep_y;
             }
         }
-        gb.ir.output_feature_dim = part_n.back();
+        gb.current_layer = -1;
+        if (use_lmhead) {
+            last_out >> linear("tune.lm_head.weight") >> gb.logits;
+            gb.ir.output_feature_dim = kTuneVocab;
+        } else {
+            gb.ir.output_feature_dim = tail_dim;
+        }
 
         CompiledIR  cir;
         std::string err;
@@ -563,9 +708,11 @@ int autotune_linear_kernels(Backend&                              be,
         std::vector<size_t> tgt_steps;
         for (size_t si = 0; si < cir.exec_plan.size(); ++si) {
             const auto& st = cir.exec_plan[si];
-            const bool  match =
+            const auto& op0 = cir.ir.ops[static_cast<size_t>(st.op_begin)];
+            if (op0.layer_idx < 0) continue; // 排除首尾 EMBEDDING 与 tune.lm_head
+            const bool match =
                 (s.op_class == KernelOpClass::Linear && st.kind == FusedStepKind::SingleOp &&
-                 cir.ir.ops[static_cast<size_t>(st.op_begin)].op == OpType::LINEAR) ||
+                 op0.op == OpType::LINEAR) ||
                 (s.op_class == KernelOpClass::GateUp && st.kind == FusedStepKind::FusedGateUpSwiGLU) ||
                 (s.op_class == KernelOpClass::QKV && st.kind == FusedStepKind::FusedQKV);
             if (match) tgt_steps.push_back(si);
@@ -594,7 +741,7 @@ int autotune_linear_kernels(Backend&                              be,
         for (int p : pts) {
             std::vector<std::string> cands;
             for (const auto& id : ids) {
-                if (id_applies(catalog, id, s.op_class, s.dtype, p, K)) cands.push_back(id);
+                if (id_applies_shape(catalog, id, s, p)) cands.push_back(id);
             }
             bool complete = cache.has(KernelTuneCache::kDefaultId, s, p);
             for (const auto& id : cands) complete = complete && cache.has(id, s, p);
@@ -605,8 +752,8 @@ int autotune_linear_kernels(Backend&                              be,
                 }
                 continue;
             }
-            const double est_ms =
-                (prev_def_us > 0.0) ? (prev_def_us / 1000.0) * (static_cast<double>(p) / prev_m) : 0.0;
+            const double m_scale = static_cast<double>(p) / static_cast<double>(std::max(prev_m, 16));
+            const double est_ms  = (prev_def_us > 0.0) ? (prev_def_us / 1000.0) * std::max(1.0, m_scale) : 0.0;
             if (est_ms > opts.max_call_ms) {
                 cache.put(KernelTuneCache::kDefaultId, s, p, -1.0);
                 for (const auto& id : cands) cache.put(id, s, p, -1.0);
@@ -616,19 +763,25 @@ int autotune_linear_kernels(Backend&                              be,
             std::vector<int32_t> toks(static_cast<size_t>(p));
             for (int t = 0; t < p; ++t) toks[static_cast<size_t>(t)] = t % 16;
 
-            // 候选 0 = 默认启发式（空 id）。逐轮交错计时（A,B,C,A,B,C...），使时钟/温度漂移对所有候选等同；取各自最小值。
+            // 候选 0 = 默认启发式（空 id）。逐轮交错计时（正反交替 + 循环移位），使时钟漂移与缓存状态对所有候选等同；
+            // 同时跟踪最小值 best 与次小值 best2，收敛条件要求两者接近以剔除多进程 OS 线程调度抢占尖峰与单次孤立极值。
             std::vector<std::string> all{std::string()};
             all.insert(all.end(), cands.begin(), cands.end());
-            std::vector<double> best(all.size(), 1e30), total(all.size(), 0.0);
+            std::vector<double> best(all.size(), 1e30), best2(all.size(), 1e30), total(all.size(), 0.0);
             std::vector<bool>   ok(all.size(), true);
             for (size_t ci = 0; ci < all.size(); ++ci) { // 预热（含管线/融合权重懒构建）+ 有效性检查
                 set_variant(all[ci]);
                 if (time_call(toks) < 0.0) ok[ci] = false;
             }
             if (ok[0]) {
+                const size_t C = all.size();
                 for (int it = 0; it < std::max(1, opts.max_iters); ++it) {
                     bool done = (it + 1 >= opts.min_iters);
-                    for (size_t ci = 0; ci < all.size(); ++ci) {
+                    // 正反交替 + 循环移位，消除前序候选（如反量化写满大 L2）造成的固定冷/热缓存偏置
+                    const size_t shift = static_cast<size_t>(it / 2) % C;
+                    const bool   rev   = ((it & 1) != 0);
+                    for (size_t k = 0; k < C; ++k) {
+                        const size_t ci = rev ? ((C - 1 - k + shift) % C) : ((k + shift) % C);
                         if (!ok[ci]) continue;
                         set_variant(all[ci]);
                         const double us = time_call(toks);
@@ -636,29 +789,42 @@ int autotune_linear_kernels(Backend&                              be,
                             ok[ci] = false;
                             continue;
                         }
-                        best[ci] = std::min(best[ci], us);
+                        if (us < best[ci]) {
+                            best2[ci] = best[ci];
+                            best[ci]  = us;
+                        } else if (us < best2[ci]) {
+                            best2[ci] = us;
+                        }
                         total[ci] += us;
-                        if (total[ci] < opts.target_ms * 1000.0 && best[ci] <= opts.max_call_ms * 1000.0) done = false;
+                        if (best[ci] <= opts.max_call_ms * 1000.0 &&
+                            (total[ci] < opts.target_ms * 1000.0 || (it >= 1 && best2[ci] > best[ci] * 1.20))) {
+                            done = false;
+                        }
                     }
                     if (done) break;
                 }
             }
             set_variant(std::string());
+            auto chosen_us = [&](size_t ci) -> double {
+                return (best2[ci] < 1e29) ? best2[ci] : best[ci];
+            };
             for (size_t ci = 0; ci < all.size(); ++ci) {
-                const double per_step = (ok[0] && ok[ci] && best[ci] < 1e29) ? best[ci] / reps : -1.0;
+                const double cu       = chosen_us(ci);
+                const double per_step = (ok[0] && ok[ci] && cu < 1e29) ? cu / reps : -1.0;
                 cache.put(ci == 0 ? std::string(KernelTuneCache::kDefaultId) : all[ci], s, p, per_step);
                 ++written;
             }
             if (opts.verbose) {
                 log << "  " << s.tag() << " (meas x" << reps << ") M=" << p << std::fixed << std::setprecision(1);
                 for (size_t ci = 0; ci < all.size(); ++ci) {
+                    const double cu = chosen_us(ci);
                     log << " " << (ci == 0 ? "default" : all[ci].c_str()) << "="
-                        << ((ok[0] && ok[ci] && best[ci] < 1e29) ? best[ci] / reps : -1.0) << "us";
+                        << ((ok[0] && ok[ci] && cu < 1e29) ? cu / reps : -1.0) << "us";
                 }
                 log << "\n";
             }
-            if (ok[0] && best[0] < 1e29) {
-                prev_def_us = best[0];
+            if (ok[0] && chosen_us(0) < 1e29) {
+                prev_def_us = chosen_us(0);
                 prev_m      = p;
             }
         }
@@ -721,43 +887,58 @@ KernelSelectReport apply_kernel_selection(Backend&                 backend,
     if (!shapes.empty() && (mode == KernelAutotuneMode::Auto || mode == KernelAutotuneMode::Force)) {
         const std::vector<int>         pts = sanitized_m_points(opts);
         const std::vector<std::string> ids = unique_catalog_ids(caps.kernel_catalog);
-        std::vector<LinearShapeKey>    missing;
-        for (const auto& s : shapes) {
-            bool complete = (mode != KernelAutotuneMode::Force);
-            for (int p : pts) {
-                if (!complete) break;
-                complete = cache.has(KernelTuneCache::kDefaultId, s, p);
-                for (const auto& id : ids) {
+        auto collect_missing = [&]() {
+            std::vector<LinearShapeKey> out;
+            for (const auto& s : shapes) {
+                bool complete = (mode != KernelAutotuneMode::Force);
+                for (int p : pts) {
                     if (!complete) break;
-                    if (id_applies(caps.kernel_catalog, id, s.op_class, s.dtype, p, s.K)) complete = cache.has(id, s, p);
-                }
-            }
-            if (!complete) missing.push_back(s);
-        }
-        if (!missing.empty()) {
-            if (mode == KernelAutotuneMode::Force) {
-                for (const auto& s : missing) {
-                    for (int p : pts) {
-                        cache.entries.erase(KernelTuneCache::make_key(KernelTuneCache::kDefaultId, s, p));
-                        for (const auto& id : ids) cache.entries.erase(KernelTuneCache::make_key(id, s, p));
+                    complete = cache.has(KernelTuneCache::kDefaultId, s, p);
+                    for (const auto& id : ids) {
+                        if (!complete) break;
+                        if (id_applies_shape(caps.kernel_catalog, id, s, p)) complete = cache.has(id, s, p);
                     }
                 }
+                if (!complete) out.push_back(s);
             }
-            const auto t0      = std::chrono::steady_clock::now();
-            auto       scratch = create_scratch_backend(bid);
-            if (scratch && normalize_backend_name(scratch->name() ? scratch->name() : "") == bid) {
-                rep.measurements = autotune_linear_kernels(*scratch, missing, caps.kernel_catalog, cache, opts, &rep.log);
-                rep.tuned_shapes = static_cast<int>(missing.size());
-            } else {
-                rep.log += "  [skip] could not create scratch backend '" + bid + "'\n";
+            return out;
+        };
+        std::vector<LinearShapeKey> missing = collect_missing();
+        if (!missing.empty()) {
+            ScopedCacheFileLock file_lk(path + ".lock");
+            // 获锁后重新合并磁盘上可能已由其他并发进程写入的条目，避免重复调优与覆盖丢失
+            KernelTuneCache disk_cache;
+            disk_cache.fingerprint = fp;
+            if (disk_cache.load(path) && disk_cache.fingerprint == fp) {
+                for (const auto& [k, v] : disk_cache.entries) cache.entries[k] = v;
             }
-            scratch.reset();
-            rep.tune_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            if (rep.measurements > 0) (void)cache.save(path);
-            std::fprintf(stderr,
-                         "[llmoo] kernel autotune (%s): measured %d step shapes x %zu variants in %.0f ms -> %s\n",
-                         bid.c_str(), rep.tuned_shapes, ids.size() + 1, rep.tune_ms, path.c_str());
-            if (opts.verbose && !rep.log.empty()) std::fprintf(stderr, "%s", rep.log.c_str());
+            if (mode != KernelAutotuneMode::Force) missing = collect_missing();
+            if (!missing.empty()) {
+                if (mode == KernelAutotuneMode::Force) {
+                    for (const auto& s : missing) {
+                        for (int p : pts) {
+                            cache.entries.erase(KernelTuneCache::make_key(KernelTuneCache::kDefaultId, s, p));
+                            for (const auto& id : ids) cache.entries.erase(KernelTuneCache::make_key(id, s, p));
+                        }
+                    }
+                }
+                const auto t0      = std::chrono::steady_clock::now();
+                auto       scratch = create_scratch_backend(bid);
+                if (scratch && normalize_backend_name(scratch->name() ? scratch->name() : "") == bid) {
+                    rep.measurements =
+                        autotune_linear_kernels(*scratch, missing, caps.kernel_catalog, cache, opts, &rep.log);
+                    rep.tuned_shapes = static_cast<int>(missing.size());
+                } else {
+                    rep.log += "  [skip] could not create scratch backend '" + bid + "'\n";
+                }
+                scratch.reset();
+                rep.tune_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                if (rep.measurements > 0) (void)cache.save(path);
+                std::fprintf(stderr,
+                             "[llmoo] kernel autotune (%s): measured %d step shapes x %zu variants in %.0f ms -> %s\n",
+                             bid.c_str(), rep.tuned_shapes, ids.size() + 1, rep.tune_ms, path.c_str());
+                if (opts.verbose && !rep.log.empty()) std::fprintf(stderr, "%s", rep.log.c_str());
+            }
         }
     }
 
@@ -768,7 +949,9 @@ KernelSelectReport apply_kernel_selection(Backend&                 backend,
         for (size_t si = 0; si < compiled.exec_plan.size(); ++si) {
             const auto& st = compiled.exec_plan[si];
             if (st.kernel_choices.empty()) continue;
-            std::fprintf(stderr, "  step %zu ops[%d,%d) %s:", si, st.op_begin, st.op_end, dtype_name(st.weight_dtype));
+            LinearShapeKey sk;
+            const std::string dt_lbl = kernel_shape_for_step(compiled, st, sk) ? sk.dtype_tag() : std::string(dtype_name(st.weight_dtype));
+            std::fprintf(stderr, "  step %zu ops[%d,%d) %s:", si, st.op_begin, st.op_end, dt_lbl.c_str());
             for (const auto& c : st.kernel_choices) {
                 std::fprintf(stderr, " M<=%s:%s", c.m_max == INT_MAX ? "inf" : std::to_string(c.m_max).c_str(),
                              c.id.empty() ? "default" : c.id.c_str());

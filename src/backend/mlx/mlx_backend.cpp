@@ -7679,8 +7679,8 @@ private:
 
 class LlmooGgufQmmPrimitive final : public mx::Primitive {
 public:
-    LlmooGgufQmmPrimitive(mx::Stream s, FdQmmParams params, uint32_t splitk_override = 0u)
-        : mx::Primitive(s), params_(params), splitk_override_(splitk_override) {}
+    LlmooGgufQmmPrimitive(mx::Stream s, FdQmmParams params, uint32_t splitk_override = 0u, uint32_t tile_override = 0u)
+        : mx::Primitive(s), params_(params), splitk_override_(splitk_override), tile_override_(tile_override) {}
 
     void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
         throw std::runtime_error("LlmooGgufQmmPrimitive is GPU-only");
@@ -7691,7 +7691,7 @@ public:
         out.set_data(mx::allocator::malloc(out.nbytes()));
         const auto& pipes = LlmooDirectMetalPipelines::get(stream(), inputs[0].dtype() == mx::bfloat16);
         auto& enc = mx::metal::get_command_encoder(stream());
-        const bool use_64x32 = (params_.N <= 2048u);
+        const bool use_64x32 = (tile_override_ != 0u) ? (tile_override_ == 1u) : (params_.N <= 2048u);
         if (use_64x32) {
             uint32_t n_splits = 1u;
             if (splitk_override_ > 0u) {
@@ -7771,6 +7771,7 @@ public:
 private:
     FdQmmParams params_;
     uint32_t    splitk_override_ = 0u;
+    uint32_t    tile_override_   = 0u; // 0=auto, 1=64x32, 2=64x64
 };
 
 class LlmooGgufGateUpQmmPrimitive final : public mx::Primitive {
@@ -7787,10 +7788,14 @@ public:
         out.set_data(mx::allocator::malloc(out.nbytes()));
         const auto& pipes = LlmooDirectMetalPipelines::get(stream(), inputs[0].dtype() == mx::bfloat16);
         auto& enc = mx::metal::get_command_encoder(stream());
-        // 32-acc register budget: GateUp already holds 32 acc floats/thread (cg0+cu0) at BM=64 -> BM=128 spills!
-        const uint32_t use_bm128 = (bm128_override_ == 2u) ? 1u : 0u;
-        enc.set_compute_pipeline_state(
-            pipes.get_gateup_qmm(stream(), params_.fmt, params_.act_mode, params_.has_bias, use_bm128));
+        const bool use_8sg_128 = (bm128_override_ == 2u);
+        if (use_8sg_128) {
+            enc.set_compute_pipeline_state(
+                pipes.get_gateup_qmm_128x32(stream(), params_.fmt, params_.act_mode, params_.has_bias));
+        } else {
+            enc.set_compute_pipeline_state(
+                pipes.get_gateup_qmm(stream(), params_.fmt, params_.act_mode, params_.has_bias, 0u));
+        }
         enc.set_input_array(inputs[0], 0); // X
         enc.set_input_array(inputs[1], 1); // g_buf0
         enc.set_input_array(inputs[2], 2); // g_buf1
@@ -7803,8 +7808,8 @@ public:
         enc.set_output_array(out, 9);
         enc.set_bytes(params_, 10);
         const uint32_t gn = (params_.N + 31u) / 32u;
-        const uint32_t gm = use_bm128 ? ((params_.M + 127u) / 128u) : ((params_.M + 63u) / 64u);
-        enc.dispatch_threadgroups(MTL::Size(gn, gm, 1), MTL::Size(128, 1, 1));
+        const uint32_t gm = use_8sg_128 ? ((params_.M + 127u) / 128u) : ((params_.M + 63u) / 64u);
+        enc.dispatch_threadgroups(MTL::Size(gn, gm, 1), MTL::Size(use_8sg_128 ? 256 : 128, 1, 1));
     }
 
     const char* name() const override { return "LlmooGgufGateUpQmm"; }
@@ -8024,6 +8029,11 @@ struct FdCompiledOp {
     float                      scale         = 1.0f;
     float                      eps           = 1e-6f;
     float                      softcap       = 0.0f;
+    std::vector<KernelChoice>  kernel_choices;
+
+    const std::string* kernel_for(int M) const noexcept {
+        return kernel_choices.empty() ? nullptr : select_kernel_choice(kernel_choices, M);
+    }
 };
 
 struct FdGraphState {
@@ -8982,6 +8992,25 @@ public:
         int      last_q_slot = -1;
         uint32_t last_q_buf  = 0u;
         const uint32_t M_pad = ((M + 63u) / 64u) * 64u;
+        auto op_uses_i8 = [&](const FdCompiledOp& cand, uint32_t m_val) -> bool {
+            if (!is_int8_fmt(cand.fmt) || (cand.K % 64u) != 0u ||
+                m_val < 2u || M_pad > static_cast<uint32_t>(state_->fp_cap_tokens) ||
+                cand.K > static_cast<uint32_t>(state_->fp_max_q8_k)) {
+                return false;
+            }
+            if (cand.kind == FdOpKind::QKV32 && (((cand.n_q % 32u) != 0u) || ((cand.n_k % 32u) != 0u))) {
+                return false;
+            }
+            if (const std::string* kv = cand.kernel_for(static_cast<int>(m_val))) {
+                if (kv->find(".int8_") != std::string::npos) return true;
+                if (kv->find(".fp16_") != std::string::npos) return false;
+            }
+            if (m_val < 32u) return false;
+            if (cand.kind == FdOpKind::QKV32)  return enable_i8_qkv;
+            if (cand.kind == FdOpKind::GateUp) return enable_i8_gateup;
+            if (cand.kind == FdOpKind::Linear) return (cand.K > 2048u) ? enable_i8_lin_lg : enable_i8_lin_sm;
+            return false;
+        };
         auto invalidate_q_slot = [&](int sid) {
             if (sid >= 0 && sid == last_q_slot) last_q_slot = -1;
         };
@@ -9094,22 +9123,14 @@ public:
                     } else {
                         // IR lookahead: fuse Q8 activation quantize into ResRmsNorm when next op is INT8 NAX!
                         bool fuse_q8 = false;
-                        if (cur_M >= 32u && op.K <= 2048u && ((op.K & 31u) == 0u) &&
+                        if (cur_M >= 2u && op.K <= 2048u && ((op.K & 31u) == 0u) &&
                             (M_pad <= static_cast<uint32_t>(state_->fp_cap_tokens)) &&
                             (op.K <= static_cast<uint32_t>(state_->fp_max_q8_k)) &&
                             (oi + 1 < state_->fp_ops.size()) &&
                             !(state_->fp_slice_op_idx >= 0 && static_cast<int>(oi + 1) == state_->fp_slice_op_idx)) {
                             const auto& nxt = state_->fp_ops[oi + 1];
-                            if (nxt.in0 == op.out1 && is_int8_fmt(nxt.fmt) && ((nxt.K % 64u) == 0u)) {
-                                if (nxt.kind == FdOpKind::QKV32 && enable_i8_qkv &&
-                                    ((nxt.n_q % 32u) == 0u) && ((nxt.n_k % 32u) == 0u)) {
-                                    fuse_q8 = true;
-                                } else if (nxt.kind == FdOpKind::GateUp && enable_i8_gateup) {
-                                    fuse_q8 = true;
-                                } else if (nxt.kind == FdOpKind::Linear &&
-                                           ((nxt.K > 2048u) ? enable_i8_lin_lg : enable_i8_lin_sm)) {
-                                    fuse_q8 = true;
-                                }
+                            if (nxt.in0 == op.out1 && op_uses_i8(nxt, cur_M)) {
+                                fuse_q8 = true;
                             }
                         }
                         if (fuse_q8) {
@@ -9149,11 +9170,8 @@ public:
                     invalidate_q_slot(op.out2);
                     const uint32_t n_tot = op.n_q + op.n_k + op.n_v;
                     const uint32_t hb = op.bias ? 1u : 0u;
-                    const bool can_i8 = enable_i8_qkv && cur_M >= 32u &&
-                                        is_int8_fmt(op.fmt) && ((op.K % 64u) == 0u) &&
-                                        ((op.n_q % 32u) == 0u) && ((op.n_k % 32u) == 0u) &&
-                                        (M_pad <= static_cast<uint32_t>(state_->fp_cap_tokens)) &&
-                                        (op.K <= static_cast<uint32_t>(state_->fp_max_q8_k));
+                    const std::string* qkv_kv = op.kernel_for(static_cast<int>(cur_M));
+                    const bool can_i8 = op_uses_i8(op, cur_M);
                     if (can_i8) {
                         const uint32_t qbuf = ensure_q8_input(op.in0, cur_M, op.K);
                         FdQkvQmmParams qp{op.fmt, cur_M, op.K, op.n_q, op.n_k, op.n_v, op.het_q50_q80, hb};
@@ -9173,9 +9191,12 @@ public:
                         renc->dispatchThreadgroups(MTL::Size((n_tot + 31u) / 32u, (cur_M + 63u) / 64u, 1), MTL::Size(128, 1, 1));
                         break;
                     }
-                    const uint32_t use_bm128 = (bm128_override_ != 0u)
-                                                   ? (bm128_override_ == 2u ? 1u : 0u)
-                                                   : ((cur_M > 128u && n_tot >= 1024u) ? 1u : 0u);
+                    const uint32_t use_bm128 =
+                        (qkv_kv && *qkv_kv == "mlx.qkv.fp16_128") ? 1u :
+                        (qkv_kv && *qkv_kv == "mlx.qkv.fp16_64")  ? 0u :
+                        ((bm128_override_ != 0u)
+                             ? (bm128_override_ == 2u ? 1u : 0u)
+                             : ((cur_M > 128u && n_tot >= 1024u) ? 1u : 0u));
                     FdQkvQmmParams qp{op.fmt, cur_M, op.K, op.n_q, op.n_k, op.n_v, op.het_q50_q80, hb};
                     renc->setComputePipelineState(pipes.get_qkv_qmm(stream(), op.fmt, op.het_q50_q80, hb, use_bm128));
                     set_slot(op.in0, 0);
@@ -9300,10 +9321,8 @@ public:
                             renc->setBytes(&gp, sizeof(gp), 11);
                         }
                         renc->dispatchThreadgroups(MTL::Size(n_tg, 1, 1), MTL::Size(128, 1, 1));
-                    } else if (enable_i8_gateup && cur_M >= 32u &&
-                               is_int8_fmt(op.fmt) && ((op.K % 64u) == 0u) &&
-                               (M_pad <= static_cast<uint32_t>(state_->fp_cap_tokens)) &&
-                               (op.K <= static_cast<uint32_t>(state_->fp_max_q8_k))) {
+                    } else if (op_uses_i8(op, cur_M)) {
+                        const std::string* gu_kv = op.kernel_for(static_cast<int>(cur_M));
                         const uint32_t in_q = ensure_q8_input(op.in0, cur_M, op.K);
                         // IR-driven check: can we emit Q8 directly to the immediately following INT8 Linear?
                         bool emit_q8 = false;
@@ -9312,9 +9331,7 @@ public:
                             (oi + 1 < state_->fp_ops.size()) &&
                             !(state_->fp_slice_op_idx >= 0 && static_cast<int>(oi + 1) == state_->fp_slice_op_idx)) {
                             const auto& nxt = state_->fp_ops[oi + 1];
-                            const bool nxt_i8_ok = (nxt.K > 2048u) ? enable_i8_lin_lg : enable_i8_lin_sm;
-                            if (nxt.kind == FdOpKind::Linear && nxt.in0 == op.out0 && nxt_i8_ok &&
-                                is_int8_fmt(nxt.fmt) && ((nxt.K % 64u) == 0u)) {
+                            if (nxt.kind == FdOpKind::Linear && nxt.in0 == op.out0 && op_uses_i8(nxt, cur_M)) {
                                 bool used_later = false;
                                 for (size_t oj = oi + 2; oj < state_->fp_ops.size(); ++oj) {
                                     const auto& o2 = state_->fp_ops[oj];
@@ -9328,7 +9345,10 @@ public:
                         const uint32_t out_q = in_q ^ 1u;
                         const uint32_t gn    = (op.N + 31u) / 32u;
                         const uint32_t gm128 = (cur_M + 127u) / 128u;
-                        const bool use_8sg_128 = (bm128_override_ != 1u) && (cur_M >= 96u) && (gn * gm128 >= 3u * cores);
+                        const bool use_8sg_128 =
+                            (gu_kv && *gu_kv == "mlx.gu.int8_128")            ? true :
+                            (!emit_q8 && gu_kv && *gu_kv == "mlx.gu.int8_64") ? false :
+                            ((bm128_override_ != 1u) && (cur_M >= 96u) && (gn * gm128 >= 3u * cores));
                         FdGateUpQmmParams gup{op.fmt, cur_M, op.N, op.K, op.act_mode, 0u};
                         renc->setComputePipelineState(
                             use_8sg_128
@@ -9361,16 +9381,20 @@ public:
                         }
                     } else {
                         invalidate_q_slot(op.out0);
+                        const std::string* gu_kv = op.kernel_for(static_cast<int>(cur_M));
                         const uint32_t gn    = (op.N + 31u) / 32u;
                         const uint32_t gm128 = (cur_M + 127u) / 128u;
                         // 18 KB 8-SG BM=128 runs 1 TG/core: require >= 8 waves/core so wave-tail overhead < 6%!
-                        const bool use_8sg_128 = (bm128_override_ != 1u) && (cur_M >= 192u) && (gn * gm128 >= 8u * cores);
+                        const bool use_8sg_128 =
+                            (gu_kv && *gu_kv == "mlx.gu.fp16_128") ? true :
+                            (gu_kv && *gu_kv == "mlx.gu.fp16_64")  ? false :
+                            ((bm128_override_ != 1u) && (cur_M >= 192u) && (gn * gm128 >= 8u * cores));
                         FdGateUpQmmParams gup{op.fmt, cur_M, op.N, op.K, op.act_mode, 0u};
+                        const uint32_t use_bm128 = (!gu_kv && bm128_override_ == 2u) ? 1u : 0u;
                         if (use_8sg_128) {
                             renc->setComputePipelineState(pipes.get_gateup_qmm_128x32(stream(), op.fmt, op.act_mode, 0u));
                         } else {
                             // 32-acc register budget: 4-SG GateUp already holds 32 acc floats at BM=64 -> BM=128 spills!
-                            const uint32_t use_bm128 = (bm128_override_ == 2u) ? 1u : 0u;
                             renc->setComputePipelineState(pipes.get_gateup_qmm(stream(), op.fmt, op.act_mode, 0u, use_bm128));
                         }
                         set_slot(op.in0, 0);
@@ -9387,7 +9411,7 @@ public:
                         if (use_8sg_128) {
                             renc->dispatchThreadgroups(MTL::Size(gn, gm128, 1), MTL::Size(256, 1, 1));
                         } else {
-                            const uint32_t gm = (bm128_override_ == 2u) ? gm128 : ((cur_M + 63u) / 64u);
+                            const uint32_t gm = (use_bm128 != 0u) ? gm128 : ((cur_M + 63u) / 64u);
                             renc->dispatchThreadgroups(MTL::Size(gn, gm, 1), MTL::Size(128, 1, 1));
                         }
                     }
@@ -9398,11 +9422,18 @@ public:
                     if (cur_M == 1u) {
                         invalidate_q_slot(op.out0);
                         const bool is_32 = (op.fmt <= 4u);
-                        const uint32_t mode = (op.fmt == 5u)
+                        const std::string* lin_kv1 = op.kernel_for(1);
+                        uint32_t mode = (op.fmt == 5u)
                                             ? ((op.N <= cores * 64u || op.K <= 6144u) ? 2u : 0u)
                                             : (op.fmt == 7u) ? 0u
                                             : (op.N > 2048u) ? 3u
                                             : ((is_32 ? (op.K >= 256u) : (op.K >= 512u)) ? 1u : 0u);
+                        if (lin_kv1) {
+                            if (*lin_kv1 == "mlx.gemv.nr1" && (op.fmt == 0u || op.fmt == 1u || op.fmt == 5u || op.fmt == 7u)) mode = 2u;
+                            else if (*lin_kv1 == "mlx.gemv.nr2") mode = 0u;
+                            else if (*lin_kv1 == "mlx.gemv.sk2") mode = 1u;
+                            else if (*lin_kv1 == "mlx.gemv.nr4") mode = 3u;
+                        }
                         FdGemvParams gp{op.fmt, op.K, op.N, hb, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0.0f};
                         if (mode == 1u) {
                             renc->setComputePipelineState(pipes.get_gemv_sk2(stream(), op.fmt, hb, 0u));
@@ -9420,11 +9451,19 @@ public:
                             renc->dispatchThreadgroups(MTL::Size((op.N + 7u) / 8u, 1, 1), MTL::Size(256, 1, 1));
                         } else if (mode == 2u) {
                             renc->setComputePipelineState(pipes.get_gemv_nr1(stream(), op.fmt, hb, 0u));
-                            set_slot(op.in0, 0); set_buf(*op.w0, 1); set_buf(op.w1 ? *op.w1 : dummy, 2);
-                            set_buf(op.bias ? *op.bias : dummy, 3); set_buf(dummy, 4); set_buf(dummy, 5);
-                            set_slot(op.out0, 6); set_buf(dummy, 7);
-                            renc->setBytes(&gp, sizeof(gp), 8);
-                            renc->dispatchThreadgroups(MTL::Size((op.N + 3u) / 4u, 1, 1), MTL::Size(128, 1, 1));
+                            if (is_32) {
+                                set_slot(op.in0, 0); set_buf(*op.w0, 1); set_buf(op.w1 ? *op.w1 : dummy, 2);
+                                set_buf(op.w2 ? *op.w2 : dummy, 3); set_buf(op.bias ? *op.bias : dummy, 4);
+                                set_buf(dummy, 5); set_buf(dummy, 6); set_slot(op.out0, 7); set_buf(dummy, 8);
+                                renc->setBytes(&gp, sizeof(gp), 9);
+                                renc->dispatchThreadgroups(MTL::Size((op.N + 1u) / 2u, 1, 1), MTL::Size(64, 1, 1));
+                            } else {
+                                set_slot(op.in0, 0); set_buf(*op.w0, 1); set_buf(op.w1 ? *op.w1 : dummy, 2);
+                                set_buf(op.bias ? *op.bias : dummy, 3); set_buf(dummy, 4); set_buf(dummy, 5);
+                                set_slot(op.out0, 6); set_buf(dummy, 7);
+                                renc->setBytes(&gp, sizeof(gp), 8);
+                                renc->dispatchThreadgroups(MTL::Size((op.N + 3u) / 4u, 1, 1), MTL::Size(128, 1, 1));
+                            }
                         } else if (mode == 0u) {
                             renc->setComputePipelineState(pipes.get_gemv_nr2(stream(), op.fmt, hb, 0u));
                             if (is_32) {
@@ -9455,10 +9494,8 @@ public:
                         }
                         break;
                     }
-                    const bool can_i8 = ((op.K > 2048u) ? enable_i8_lin_lg : enable_i8_lin_sm) && cur_M >= 32u &&
-                                        is_int8_fmt(op.fmt) && ((op.K % 64u) == 0u) &&
-                                        (M_pad <= static_cast<uint32_t>(state_->fp_cap_tokens)) &&
-                                        (op.K <= static_cast<uint32_t>(state_->fp_max_q8_k));
+                    const std::string* lin_kv = op.kernel_for(static_cast<int>(cur_M));
+                    const bool can_i8 = op_uses_i8(op, cur_M);
                     if (can_i8) {
                         const uint32_t qbuf     = ensure_q8_input(op.in0, cur_M, op.K);
                         const uint32_t gn       = (op.N + 31u) / 32u;
@@ -9466,7 +9503,13 @@ public:
                         const uint32_t base_tgs = gn * gm;
                         const uint32_t k_tiles  = op.K / 64u;
                         uint32_t n_splits = 1u;
-                        if (splitk_override_ > 0u) {
+                        if (lin_kv && *lin_kv == "mlx.qmm.int8_64x32") {
+                            n_splits = 1u;
+                        } else if (lin_kv && *lin_kv == "mlx.qmm.int8_sk2") {
+                            n_splits = 2u;
+                        } else if (lin_kv && *lin_kv == "mlx.qmm.int8_sk4") {
+                            n_splits = 4u;
+                        } else if (splitk_override_ > 0u) {
                             n_splits = splitk_override_;
                         } else if (base_tgs < cores * 2u && k_tiles >= 32u) {
                             n_splits = 4u;
@@ -9523,14 +9566,25 @@ public:
                         break;
                     }
                     invalidate_q_slot(op.out0);
-                    const bool use_64x32 = (op.N <= 2048u);
+                    const bool force_64x64 = (lin_kv && *lin_kv == "mlx.qmm.fp16_64x64");
+                    const bool force_64x32 = (lin_kv && (*lin_kv == "mlx.qmm.fp16_64x32" ||
+                                                         *lin_kv == "mlx.qmm.fp16_128x32" ||
+                                                         *lin_kv == "mlx.qmm.fp16_sk2" ||
+                                                         *lin_kv == "mlx.qmm.fp16_sk4"));
+                    const bool use_64x32 = force_64x64 ? false : (force_64x32 ? true : (op.N <= 2048u));
                     if (use_64x32) {
                         const uint32_t gn_sk    = (op.N + 31u) / 32u;
                         const uint32_t gm_sk    = (cur_M + 63u) / 64u;
                         const uint32_t base_tgs = gn_sk * gm_sk;
                         const uint32_t total_k_tiles = op.K / 64u;
                         uint32_t n_splits = 1u;
-                        if (splitk_override_ > 0u) {
+                        if (lin_kv && (*lin_kv == "mlx.qmm.fp16_64x32" || *lin_kv == "mlx.qmm.fp16_128x32")) {
+                            n_splits = 1u;
+                        } else if (lin_kv && *lin_kv == "mlx.qmm.fp16_sk2") {
+                            n_splits = 2u;
+                        } else if (lin_kv && *lin_kv == "mlx.qmm.fp16_sk4") {
+                            n_splits = 4u;
+                        } else if (splitk_override_ > 0u) {
                             n_splits = splitk_override_;
                         } else if (cur_M >= 32u && (op.K % 64u == 0u)) {
                             if (base_tgs < cores * 2u && total_k_tiles >= 32u) n_splits = 4u;
@@ -9571,9 +9625,12 @@ public:
                             }
                             break;
                         }
-                        const uint32_t use_bm128 = (bm128_override_ != 0u)
-                                                       ? (bm128_override_ == 2u ? 1u : 0u)
-                                                       : ((cur_M > 128u && (((cur_M + 127u) / 128u) * ((op.N + 31u) / 32u) >= cores * 2u)) ? 1u : 0u);
+                        const uint32_t use_bm128 =
+                            (lin_kv && *lin_kv == "mlx.qmm.fp16_128x32") ? 1u :
+                            (lin_kv && *lin_kv == "mlx.qmm.fp16_64x32")  ? 0u :
+                            ((bm128_override_ != 0u)
+                                 ? (bm128_override_ == 2u ? 1u : 0u)
+                                 : ((cur_M > 128u && (((cur_M + 127u) / 128u) * ((op.N + 31u) / 32u) >= cores * 2u)) ? 1u : 0u));
                         FdQmmParams qp{op.fmt, cur_M, op.N, op.K, hb, bm128_override_};
                         renc->setComputePipelineState(pipes.get_qmm_64x32(stream(), op.fmt, hb, use_bm128));
                         set_slot(op.in0, 0);
@@ -9588,7 +9645,7 @@ public:
                         renc->dispatchThreadgroups(MTL::Size(gn, gm, 1), MTL::Size(128, 1, 1));
                     } else {
                         // 32-acc register budget: 64x64 already holds 32 acc floats/thread at BM=64!
-                        const uint32_t use_bm128 = (bm128_override_ == 2u) ? 1u : 0u;
+                        const uint32_t use_bm128 = (!force_64x64 && bm128_override_ == 2u) ? 1u : 0u;
                         FdQmmParams qp{op.fmt, cur_M, op.N, op.K, hb, bm128_override_};
                         renc->setComputePipelineState(pipes.get_qmm_64x64(stream(), op.fmt, hb, use_bm128));
                         set_slot(op.in0, 0);
@@ -10118,8 +10175,9 @@ public:
         const NativeGgufWeight* gw               = nullptr;
         const mx::array*        dw               = nullptr;
         const mx::array*        dbias            = nullptr;
-        CacheBank*              cache            = nullptr;
-        size_t                  fused_idx        = 0;
+        CacheBank*                cache            = nullptr;
+        size_t                    fused_idx        = 0;
+        std::vector<KernelChoice> kernel_choices;
     };
 
     struct MlxPagedBank {
@@ -10463,9 +10521,7 @@ public:
             }
         }
 
-        if (!plan_built_ || plan_built_ops_count_ != compiled.ir.ops.size()) {
-            build_exec_plan(compiled);
-        }
+        ensure_exec_plan(compiled);
         int start_sidx = -1, end_sidx = -1;
         for (size_t si = 0; si < plan_.size(); ++si) {
             if (static_cast<int>(plan_[si].orig_op_idx) == op_begin) start_sidx = static_cast<int>(si);
@@ -10644,6 +10700,77 @@ public:
 
     const char* name() const override { return device_name_.c_str(); }
 
+    static uint64_t kernel_choice_hash(const CompiledIR& c) noexcept {
+        uint64_t h   = 1469598103934665603ULL;
+        auto     mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+        mix(static_cast<uint64_t>(c.ir.ops.size()));
+        for (const auto& st : c.exec_plan) {
+            if (st.kernel_choices.empty()) continue;
+            mix(static_cast<uint64_t>(st.op_begin));
+            for (const auto& kc : st.kernel_choices) {
+                mix(static_cast<uint64_t>(static_cast<uint32_t>(kc.m_max)));
+                for (char ch : kc.id) mix(static_cast<unsigned char>(ch));
+            }
+        }
+        return h;
+    }
+
+    void ensure_exec_plan(const CompiledIR& compiled) {
+        const uint64_t h = kernel_choice_hash(compiled);
+        if (!plan_built_ || plan_built_ops_count_ != compiled.ir.ops.size() || plan_built_kc_hash_ != h) {
+            build_exec_plan(compiled);
+        }
+    }
+
+    static std::vector<KernelVariantDesc> mlx_kernel_catalog() {
+        std::vector<KernelVariantDesc> cat;
+#if LLMOO_MLX_DIRECT_METAL
+        const uint32_t lin    = kernel_op_class_bit(KernelOpClass::Linear);
+        const uint32_t gu     = kernel_op_class_bit(KernelOpClass::GateUp);
+        const uint32_t qkv    = kernel_op_class_bit(KernelOpClass::QKV);
+        const uint32_t q32    = dtype_bit(DType::Q8_0) | dtype_bit(DType::Q4_0) | dtype_bit(DType::Q4_1) |
+                                dtype_bit(DType::Q5_0) | dtype_bit(DType::Q5_1);
+        const uint32_t qk     = dtype_bit(DType::Q4_K) | dtype_bit(DType::Q5_K) | dtype_bit(DType::Q6_K) |
+                                dtype_bit(DType::IQ4_XS);
+        const uint32_t nr1_32 = dtype_bit(DType::Q8_0) | dtype_bit(DType::Q5_0);
+        const uint32_t nr1_k  = dtype_bit(DType::Q4_K) | dtype_bit(DType::Q6_K);
+        const uint32_t q8     = dtype_bit(DType::Q8_0);
+
+        // Decode GEMV (M = 1)
+        cat.push_back(KernelVariantDesc{"mlx.gemv.nr1", lin, nr1_32, 1, 1, 32});
+        cat.push_back(KernelVariantDesc{"mlx.gemv.nr1", lin, nr1_k,  1, 1, 256});
+        for (const char* id : {"mlx.gemv.nr2", "mlx.gemv.nr4", "mlx.gemv.sk2"}) {
+            cat.push_back(KernelVariantDesc{id, lin, q32, 1, 1, 32});
+            cat.push_back(KernelVariantDesc{id, lin, qk,  1, 1, 256});
+        }
+
+        // Prefill NAX QMM (M >= 2, Apple Silicon Metal 4 NAX)
+        if (mx::metal::is_nax_available()) {
+            for (const char* id : {"mlx.qmm.fp16_64x32", "mlx.qmm.fp16_128x32",
+                                   "mlx.qmm.fp16_64x64", "mlx.qmm.fp16_sk2", "mlx.qmm.fp16_sk4"}) {
+                cat.push_back(KernelVariantDesc{id, lin, q32, 2, INT_MAX, 64});
+                cat.push_back(KernelVariantDesc{id, lin, qk,  2, INT_MAX, 256});
+            }
+            for (const char* id : {"mlx.qmm.int8_64x32", "mlx.qmm.int8_sk2", "mlx.qmm.int8_sk4"}) {
+                cat.push_back(KernelVariantDesc{id, lin, q8, 2, INT_MAX, 64});
+            }
+            for (const char* id : {"mlx.gu.fp16_64", "mlx.gu.fp16_128"}) {
+                cat.push_back(KernelVariantDesc{id, gu, q32, 2, INT_MAX, 64});
+                cat.push_back(KernelVariantDesc{id, gu, qk,  2, INT_MAX, 256});
+            }
+            for (const char* id : {"mlx.gu.int8_64", "mlx.gu.int8_128"}) {
+                cat.push_back(KernelVariantDesc{id, gu, q8, 2, INT_MAX, 64});
+            }
+            for (const char* id : {"mlx.qkv.fp16_64", "mlx.qkv.fp16_128"}) {
+                cat.push_back(KernelVariantDesc{id, qkv, q32, 2, INT_MAX, 64});
+                cat.push_back(KernelVariantDesc{id, qkv, qk,  2, INT_MAX, 256});
+            }
+            cat.push_back(KernelVariantDesc{"mlx.qkv.int8_64", qkv, q8, 2, INT_MAX, 64});
+        }
+#endif
+        return cat;
+    }
+
     TargetCapabilities capabilities() const override {
         TargetCapabilities caps;
         caps.target_name              = device_name_;
@@ -10659,12 +10786,13 @@ public:
         caps.fuse_moe_router_topk     = true;
         caps.allow_mixed_quant_fusion = true;
         caps.preferred_kv_dtype       = DType::F16;
+        // Native Metal GGUF kernels cover fmt 0..8 (Q2_K/Q3_K/IQ4_NL expand to F16 on load, so exclude them here)
         caps.fast_quant_mask          = dtype_bit(DType::F32)  | dtype_bit(DType::F16)  | dtype_bit(DType::BF16) |
                                         dtype_bit(DType::Q8_0) | dtype_bit(DType::Q4_0) | dtype_bit(DType::Q4_1) |
                                         dtype_bit(DType::Q5_0) | dtype_bit(DType::Q5_1) |
-                                        dtype_bit(DType::Q2_K) | dtype_bit(DType::Q3_K) | dtype_bit(DType::Q4_K) |
-                                        dtype_bit(DType::Q5_K) | dtype_bit(DType::Q6_K) |
-                                        dtype_bit(DType::IQ4_NL) | dtype_bit(DType::IQ4_XS);
+                                        dtype_bit(DType::Q4_K) | dtype_bit(DType::Q5_K) | dtype_bit(DType::Q6_K) |
+                                        dtype_bit(DType::IQ4_XS);
+        caps.kernel_catalog           = mlx_kernel_catalog();
         return caps;
     }
 
@@ -11433,7 +11561,7 @@ public:
                              std::vector<float>*         out_next_logits = nullptr) override {
         out_accepted   = 0;
         out_next_token = 0;
-        if (!plan_built_) build_exec_plan(compiled);
+        ensure_exec_plan(compiled);
         if (draft_tokens.empty()) {
             if (out_next_logits != nullptr) {
                 if (!execute(compiled, {anchor_token}, n_past, *out_next_logits) || out_next_logits->empty()) {
@@ -11557,7 +11685,7 @@ public:
                         int                         n_past,
                         int32_t&                    out_next_token) override {
         if (tokens.empty()) return false;
-        if (!plan_built_) build_exec_plan(compiled);
+        ensure_exec_plan(compiled);
 
         int prefill_chunk = sched_.prefill_chunk_size;
         const int n_total = static_cast<int>(tokens.size());
@@ -11740,7 +11868,7 @@ public:
             return true;
         };
 
-        if (!plan_built_) build_exec_plan(compiled);
+        ensure_exec_plan(compiled);
 
         // MTP (Multi-Token Prediction) 投机解码主循环：
         // 自回归草案 K_draft 个 token -> 单次目标模型 L=K_draft+1 批量验证 -> O(1) 精确状态回滚 (GDN/PLE/QSA/MTP)
@@ -11878,7 +12006,7 @@ public:
                                      SharedPrefixResult&                      out_result) override {
         out_result = SharedPrefixResult{};
         if (prefix_tokens.empty() || suffixes.empty()) return false;
-        if (!plan_built_) build_exec_plan(base_compiled);
+        ensure_exec_plan(base_compiled);
 
         const int B = static_cast<int>(suffixes.size());
         const int P_orig = static_cast<int>(prefix_tokens.size());
@@ -12362,8 +12490,9 @@ public:
 
             if (st.kind == StepKind::FusedGgufGateUp) {
                 const auto& fg = fused_gguf_gateups_[st.fused_idx];
+                const std::string* kv = st.kernel_choices.empty() ? nullptr : select_kernel_choice(st.kernel_choices, B * cur_L);
                 slots[static_cast<size_t>(fg.out_slot)] =
-                    apply_gguf_gateup(fg, *slots[static_cast<size_t>(fg.in_slot)]);
+                    apply_gguf_gateup(fg, *slots[static_cast<size_t>(fg.in_slot)], kv);
                 continue;
             }
 
@@ -12417,8 +12546,12 @@ public:
                 }
                 case OpType::LINEAR: {
                     const mx::array& x = *slots[static_cast<size_t>(st.in0)];
+                    const int x_rows = (x.ndim() > 0 && x.shape(-1) > 0)
+                        ? static_cast<int>(x.size() / static_cast<size_t>(x.shape(-1)))
+                        : 1;
+                    const std::string* kv = st.kernel_choices.empty() ? nullptr : select_kernel_choice(st.kernel_choices, x_rows);
                     mx::array out = st.gw
-                        ? apply_gguf_linear(*st.gw, x, st.dbias)
+                        ? apply_gguf_linear(*st.gw, x, st.dbias, kv)
                         : (st.qw
                                ? mx::quantized_matmul(x, st.qw->w, st.qw->scales, st.qw->biases,
                                                       true, st.qw->group_size, st.qw->bits, st.qw->mode)
@@ -18193,7 +18326,8 @@ private:
 
     mx::array apply_gguf_linear(const NativeGgufWeight& gw,
                                 const mx::array&        x,
-                                const mx::array*        bias = nullptr) const {
+                                const mx::array*        bias = nullptr,
+                                const std::string*      kv   = nullptr) const {
         const int K = gw.in_features;
         const int N = gw.out_features;
         const int M = static_cast<int>(x.size() / static_cast<size_t>(K));
@@ -18257,19 +18391,29 @@ private:
                                   ? ((bias->dtype() == act_dt) ? *bias : mx::astype(*bias, act_dt))
                                   : (use_bf16 ? dummy_bf16_ : dummy_f16_);
             if (!b_arg.flags().row_contiguous) b_arg = mx::copy(b_arg);
+            uint32_t bm_ov   = sched_.qmm_bm128_override;
+            uint32_t sk_ov   = sched_.qmm_splitk_override;
+            uint32_t tile_ov = 0u;
+            if (kv) {
+                if (*kv == "mlx.qmm.fp16_64x64")       { tile_ov = 2u; bm_ov = 1u; sk_ov = 1u; }
+                else if (*kv == "mlx.qmm.fp16_64x32")  { tile_ov = 1u; bm_ov = 1u; sk_ov = 1u; }
+                else if (*kv == "mlx.qmm.fp16_128x32") { tile_ov = 1u; bm_ov = 2u; sk_ov = 1u; }
+                else if (*kv == "mlx.qmm.fp16_sk2")    { tile_ov = 1u; sk_ov = 2u; }
+                else if (*kv == "mlx.qmm.fp16_sk4")    { tile_ov = 1u; sk_ov = 4u; }
+            }
             FdQmmParams qp{
                 static_cast<uint32_t>(gw.fmt),
                 static_cast<uint32_t>(M),
                 static_cast<uint32_t>(N),
                 static_cast<uint32_t>(K),
                 has_bias ? 1u : 0u,
-                sched_.qmm_bm128_override
+                bm_ov
             };
             return mx::array::make_arrays(
                 {out_sh},
                 {act_dt},
                 std::make_shared<LlmooGgufQmmPrimitive>(
-                    mx::default_stream(mx::Device::gpu), qp, sched_.qmm_splitk_override),
+                    mx::default_stream(mx::Device::gpu), qp, sk_ov, tile_ov),
                 {x_act, gw.buf0, gw.buf1, gw.buf2, b_arg})[0];
         }
 #endif
@@ -18295,7 +18439,9 @@ private:
         return y;
     }
 
-    mx::array apply_gguf_gateup(const FusedGgufGateUp& fg, const mx::array& x) const {
+    mx::array apply_gguf_gateup(const FusedGgufGateUp& fg,
+                                const mx::array&       x,
+                                const std::string*     kv = nullptr) const {
         const int K = fg.gate_w->in_features;
         const int N = fg.gate_w->out_features;
         const int M = static_cast<int>(x.size() / static_cast<size_t>(K));
@@ -18361,11 +18507,16 @@ private:
                 static_cast<uint32_t>(fg.act_mode),
                 (has_gb ? 1u : 0u) | (has_ub ? 2u : 0u)
             };
+            uint32_t bm_ov = sched_.qmm_bm128_override;
+            if (kv) {
+                if (*kv == "mlx.gu.fp16_64")       bm_ov = 1u;
+                else if (*kv == "mlx.gu.fp16_128") bm_ov = 2u;
+            }
             return mx::array::make_arrays(
                 {out_sh},
                 {act_dt},
                 std::make_shared<LlmooGgufGateUpQmmPrimitive>(
-                    mx::default_stream(mx::Device::gpu), gup, sched_.qmm_bm128_override),
+                    mx::default_stream(mx::Device::gpu), gup, bm_ov),
                 {x_act,
                  fg.gate_w->buf0, fg.gate_w->buf1, fg.gate_w->buf2,
                  fg.up_w->buf0,   fg.up_w->buf1,   fg.up_w->buf2,
@@ -18379,7 +18530,9 @@ private:
         return (fg.act_mode == 1) ? compiled_geglu_({g, u})[0] : compiled_swiglu_({g, u})[0];
     }
 
-    std::vector<mx::array> apply_gguf_qkv(const FusedGgufQKV& fq, const mx::array& x) const {
+    std::vector<mx::array> apply_gguf_qkv(const FusedGgufQKV& fq,
+                                          const mx::array&    x,
+                                          const std::string*  kv = nullptr) const {
         const int K = fq.merged_w.in_features;
         const int M = static_cast<int>(x.size() / static_cast<size_t>(K));
         const bool use_bf16 = (x.dtype() == mx::bfloat16);
@@ -18439,11 +18592,16 @@ private:
                 fq.het_q50_q80 ? 1u : 0u,
                 has_bias ? 1u : 0u
             };
+            uint32_t bm_ov = sched_.qmm_bm128_override;
+            if (kv) {
+                if (*kv == "mlx.qkv.fp16_64")       bm_ov = 1u;
+                else if (*kv == "mlx.qkv.fp16_128") bm_ov = 2u;
+            }
             return mx::array::make_arrays(
                 {q_sh, k_sh, v_sh},
                 {act_dt, act_dt, act_dt},
                 std::make_shared<LlmooGgufQkvQmmPrimitive>(
-                    mx::default_stream(mx::Device::gpu), qp, sched_.qmm_bm128_override),
+                    mx::default_stream(mx::Device::gpu), qp, bm_ov),
                 {x_act, fq.merged_w.buf0, fq.merged_w.buf1, fq.merged_w.buf2, v0, v1, b_arg});
         }
 #endif
@@ -18922,6 +19080,7 @@ private:
         clear_plans();
         plan_built_            = true;
         plan_built_ops_count_  = compiled.ir.ops.size();
+        plan_built_kc_hash_    = kernel_choice_hash(compiled);
 
         // Cache scalar config fields once for hot decode paths
         cached_n_vocab_   = cfg_.get_int("n_vocab", 0);
@@ -20208,6 +20367,20 @@ private:
         for (size_t k = 0; k < plan_.size(); ++k) {
             plan_[k].orig_op_end = (k + 1 < plan_.size()) ? plan_[k + 1].orig_op_idx : ops.size();
         }
+        if (!compiled.exec_plan.empty()) {
+            std::vector<const std::vector<KernelChoice>*> kc_by_op(ops.size(), nullptr);
+            for (const auto& es : compiled.exec_plan) {
+                if (es.kernel_choices.empty()) continue;
+                for (int oi = std::max(0, es.op_begin); oi < es.op_end && oi < static_cast<int>(ops.size()); ++oi) {
+                    kc_by_op[static_cast<size_t>(oi)] = &es.kernel_choices;
+                }
+            }
+            for (auto& st : plan_) {
+                if (st.orig_op_idx < kc_by_op.size() && kc_by_op[st.orig_op_idx]) {
+                    st.kernel_choices = *kc_by_op[st.orig_op_idx];
+                }
+            }
+        }
         num_slots_ = slot_ids_.size();
         if (!to_eval.empty()) mx::eval(to_eval);
 #if LLMOO_MLX_DIRECT_METAL
@@ -21209,14 +21382,16 @@ private:
 
             if (st.kind == StepKind::FusedGgufGateUp) {
                 const auto& fg = fused_gguf_gateups_[st.fused_idx];
+                const std::string* kv = st.kernel_choices.empty() ? nullptr : select_kernel_choice(st.kernel_choices, n_tokens);
                 slots[static_cast<size_t>(fg.out_slot)] =
-                    apply_gguf_gateup(fg, *slots[static_cast<size_t>(fg.in_slot)]);
+                    apply_gguf_gateup(fg, *slots[static_cast<size_t>(fg.in_slot)], kv);
                 return;
             }
 
             if (st.kind == StepKind::FusedGgufQKV) {
                 const auto& fq = fused_gguf_qkvs_[st.fused_idx];
-                auto outs = apply_gguf_qkv(fq, *slots[static_cast<size_t>(fq.in_slot)]);
+                const std::string* kv = st.kernel_choices.empty() ? nullptr : select_kernel_choice(st.kernel_choices, n_tokens);
+                auto outs = apply_gguf_qkv(fq, *slots[static_cast<size_t>(fq.in_slot)], kv);
                 slots[static_cast<size_t>(fq.q_slot)] = std::move(outs[0]);
                 slots[static_cast<size_t>(fq.k_slot)] = std::move(outs[1]);
                 slots[static_cast<size_t>(fq.v_slot)] = std::move(outs[2]);
@@ -21386,8 +21561,12 @@ private:
                 }
                 case OpType::LINEAR: {
                     const mx::array& x = *slots[static_cast<size_t>(st.in0)];
+                    const int x_rows = (x.ndim() > 0 && x.shape(-1) > 0)
+                        ? static_cast<int>(x.size() / static_cast<size_t>(x.shape(-1)))
+                        : 1;
+                    const std::string* kv = st.kernel_choices.empty() ? nullptr : select_kernel_choice(st.kernel_choices, x_rows);
                     mx::array out = st.gw
-                        ? apply_gguf_linear(*st.gw, x, st.dbias)
+                        ? apply_gguf_linear(*st.gw, x, st.dbias, kv)
                         : (st.qw
                                ? mx::quantized_matmul(x, st.qw->w, st.qw->scales, st.qw->biases,
                                                       true, st.qw->group_size, st.qw->bits, st.qw->mode)
@@ -22417,7 +22596,7 @@ private:
                            const mx::array&            token_ids,
                            const std::vector<int32_t>* host_tokens,
                            int                         n_past) {
-        if (!plan_built_) build_exec_plan(compiled);
+        ensure_exec_plan(compiled);
 
 #if LLMOO_MLX_DIRECT_METAL
         if (token_ids.shape(0) == 1 && fd_state_ && sched_.decode_use_fast_decode && !profiling_enabled_) {
@@ -22447,7 +22626,7 @@ private:
                                    const mx::array&            token_ids,
                                    const std::vector<int32_t>* host_tokens,
                                    int                         n_past) {
-        if (!plan_built_) build_exec_plan(compiled);
+        ensure_exec_plan(compiled);
 
 #if LLMOO_MLX_DIRECT_METAL
         if (token_ids.shape(0) == 1 && fd_state_ && sched_.decode_use_fast_decode && !profiling_enabled_) {
@@ -23056,7 +23235,8 @@ private:
                 fop.w2          = (fq.merged_w.buf2.ndim() > 0) ? &fq.merged_w.buf2 : nullptr;
                 fop.w3          = fq.het_q50_q80 ? &fq.v_w->buf0 : nullptr;
                 fop.w4          = fq.het_q50_q80 ? &fq.v_w->buf1 : nullptr;
-                fop.bias        = fq.merged_bias ? &(*fq.merged_bias) : nullptr;
+                fop.bias           = fq.merged_bias ? &(*fq.merged_bias) : nullptr;
+                fop.kernel_choices = st.kernel_choices;
                 slot_dims[static_cast<size_t>(fop.out0)] = fq.n_q;
                 slot_dims[static_cast<size_t>(fop.out1)] = fq.n_k;
                 slot_dims[static_cast<size_t>(fop.out2)] = fq.n_v;
@@ -23169,7 +23349,8 @@ private:
                 fop.w2       = (fg.gate_w->buf2.ndim() > 0) ? &fg.gate_w->buf2 : nullptr;
                 fop.w3       = &fg.up_w->buf0;
                 fop.w4       = (fg.up_w->buf1.ndim() > 0) ? &fg.up_w->buf1 : nullptr;
-                fop.w5       = (fg.up_w->buf2.ndim() > 0) ? &fg.up_w->buf2 : nullptr;
+                fop.w5             = (fg.up_w->buf2.ndim() > 0) ? &fg.up_w->buf2 : nullptr;
+                fop.kernel_choices = st.kernel_choices;
                 slot_dims[static_cast<size_t>(fop.out0)] = fg.gate_w->out_features;
                 state->ops.push_back(fop);
                 ++sidx;
@@ -23190,7 +23371,8 @@ private:
                 fop.w0   = &st.gw->buf0;
                 fop.w1   = (st.gw->buf1.ndim() > 0) ? &st.gw->buf1 : nullptr;
                 fop.w2   = (st.gw->buf2.ndim() > 0) ? &st.gw->buf2 : nullptr;
-                fop.bias = st.dbias;
+                fop.bias           = st.dbias;
+                fop.kernel_choices = st.kernel_choices;
                 if (is_lm) {
                     max_lm_n = std::max(max_lm_n, st.gw->out_features);
                 } else {
@@ -23301,7 +23483,14 @@ private:
                 if ((rop.K % 64u) != 0u) state->fp_can_fast_prefill = false;
             } else if (rop.kind == FdOpKind::Linear) {
                 if ((rop.K % 64u) != 0u) state->fp_can_fast_prefill = false;
-                if (rop.N <= 2048u) state->fp_max_sk_n = std::max(state->fp_max_sk_n, static_cast<int>(rop.N));
+                bool wants_sk = (rop.N <= 2048u);
+                for (const auto& kc : rop.kernel_choices) {
+                    if (kc.id == "mlx.qmm.fp16_sk2" || kc.id == "mlx.qmm.fp16_sk4" ||
+                        kc.id == "mlx.qmm.int8_sk2" || kc.id == "mlx.qmm.int8_sk4") {
+                        wants_sk = true;
+                    }
+                }
+                if (wants_sk) state->fp_max_sk_n = std::max(state->fp_max_sk_n, static_cast<int>(rop.N));
             } else if (rop.kind == FdOpKind::QKNormRopeKVGQA) {
                 last_gqa_idx = static_cast<int>(ri);
                 state->fp_max_q_dim = std::max(state->fp_max_q_dim, static_cast<int>(rop.n_head * rop.head_dim));
@@ -23323,7 +23512,17 @@ private:
         //   2 = nr1 (256-elem: 4 rows/TG 128th, 8-lane 128-bit Q4_K for high core occupancy)
         //   3 = nr4 (8 rows/TG 64th, 4 rows/SG: large-N 32-elem)
         const uint32_t gpu_cores = static_cast<uint32_t>(std::max(1, mx::metal::gpu_core_count()));
-        auto decode_gemv_mode = [&](const FdCompiledOp& op) -> uint32_t {
+        // 当 Linear 与下游 ResRmsNorm/PostNormResPreNorm + GateUp/QKV 形成 part_sq 生产者-消费者融合（sq_mode != 0）时，
+        // GEMV 的分块行数决定下游每个 TG 序言归约的 n_sq 长度，孤立单步调优未覆盖该跨步耦合，故保持协同模式。
+        auto decode_gemv_mode = [&](const FdCompiledOp& op, bool has_sq_consumer = false) -> uint32_t {
+            if (!has_sq_consumer) {
+                if (const std::string* kv = op.kernel_for(1)) {
+                    if (*kv == "mlx.gemv.nr1" && (op.fmt == 0u || op.fmt == 1u || op.fmt == 5u || op.fmt == 7u)) return 2u;
+                    if (*kv == "mlx.gemv.nr2") return 0u;
+                    if (*kv == "mlx.gemv.sk2") return 1u;
+                    if (*kv == "mlx.gemv.nr4") return 3u;
+                }
+            }
             if (op.fmt == 5u) {
                 // Q4_K 8-lane 128-bit coalesced:
                 // Use nr1 (4 rows/TG, minimal register pressure -> max wave occupancy) when N is narrow
@@ -23354,7 +23553,8 @@ private:
                 const auto& lin = raw_ops[i];
                 const auto& nrm = raw_ops[i + 1];
                 const auto& nxt = raw_ops[i + 2];
-                const bool lin_ok = (lin.kind == FdOpKind::Linear && lin.N <= 8192u && decode_gemv_mode(lin) != 3u);
+                const bool lin_ok =
+                    (lin.kind == FdOpKind::Linear && lin.N <= 8192u && decode_gemv_mode(lin, true) != 3u);
                 const bool nxt_ok = ((nxt.kind == FdOpKind::GateUp || nxt.kind == FdOpKind::QKV32) &&
                                      nxt.K == lin.N && nxt.K <= 8192u && (nxt.K % 4u == 0u));
 
@@ -23374,7 +23574,7 @@ private:
                     flin.x_res_in = x_in_b;
                     flin.w_post   = nrm.w0;
                     flin.sq_mode  = 2u;
-                    flin.use_sk2  = decode_gemv_mode(flin);
+                    flin.use_sk2  = decode_gemv_mode(flin, true);
                     const uint32_t nsq = gemv_nsq(flin.fmt, lin.N, flin.use_sk2);
                     max_part_sq = std::max(max_part_sq, nsq);
 
@@ -23407,7 +23607,7 @@ private:
                     FdCompiledOp fnxt = nxt;
                     const int x_in_b  = map_in(x_in_slot);
                     const int x_out_b = get_distinct_out(nrm.out0, x_in_b, static_cast<int>(nrm.K));
-                    flin.use_sk2 = decode_gemv_mode(flin);
+                    flin.use_sk2 = decode_gemv_mode(flin, true);
                     const uint32_t nsq = gemv_nsq(flin.fmt, lin.N, flin.use_sk2);
                     max_part_sq = std::max(max_part_sq, nsq);
 
@@ -23529,7 +23729,7 @@ private:
                                  : ((op.head_dim == 128u) ? pipes.qk_rope_kv_gqa_128 : pipes.qk_rope_kv_gqa_64_s);
                     break;
                 case FdOpKind::Linear: {
-                    const uint32_t mode = decode_gemv_mode(op);
+                    const uint32_t mode = decode_gemv_mode(op, op.sq_mode != 0u);
                     op.use_sk2 = mode;
                     if (mode == 1u) {
                         op.pso = pipes.get_gemv_sk2(gpu_s, op.fmt, hb, op.sq_mode);
@@ -23758,6 +23958,7 @@ private:
     bool                                               is_quantized_llm_ = false;
     bool                                               plan_built_           = false;
     size_t                                             plan_built_ops_count_ = 0;
+    uint64_t                                           plan_built_kc_hash_   = 0;
     std::unordered_map<std::string, QuantWeight>       qweights_;
     std::unordered_map<std::string, NativeGgufWeight>  gguf_weights_;
     std::unordered_map<std::string, mx::array>         dense_weights_;

@@ -106,19 +106,20 @@ struct ResolvedCacheSpec {
 
 // IR v2：每条 Op 实例在编译期解析并校验后的精确静态形状与运行参数（后端零猜测）
 struct OpShapeInfo {
-    int              in0_dim    = 0;
-    int              in1_dim    = 0;
-    int              in2_dim    = 0;
-    int              out_dim    = 0;
+    int              in0_dim      = 0;
+    int              in1_dim      = 0;
+    int              in2_dim      = 0;
+    int              out_dim      = 0;
     std::vector<int> extra_out_dims;
-    int              n_head     = 0;
-    int              n_head_kv  = 0;
-    int              head_dim   = 0;
-    int              ring_len   = 0;
-    float            rope_base  = 0.0f;
-    float            eps        = 0.0f;
-    float            softcap    = 0.0f;
-    float            scale      = 0.0f;
+    int              n_head       = 0;
+    int              n_head_kv    = 0;
+    int              head_dim     = 0;
+    int              ring_len     = 0;
+    float            rope_base    = 0.0f;
+    float            eps          = 0.0f;
+    float            softcap      = 0.0f;
+    float            scale        = 0.0f;
+    DType            weight_dtype = DType::UNKNOWN;
 };
 
 struct CompiledIR {

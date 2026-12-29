@@ -39,7 +39,7 @@ const char*        kernel_autotune_mode_name(KernelAutotuneMode m) noexcept;
 struct KernelTuneOptions {
     std::vector<int> m_points         = {1, 16, 128, 512}; // 计时的 token 行数测量点（升序，首项必须为 1）
     double           min_gain         = 0.05;              // 候选需比默认启发式快 >= 5% 才被采用（高于测量噪声）
-    size_t           max_weight_bytes = 32ULL << 20;       // 合成权重单张上限（超出时按 N 截断，保持排名关系）
+    size_t           max_weight_bytes = 96ULL << 20;       // 单步合成权重字节上限（按分支均分，超出时按 N 截断以保峰值 <= 96 MiB）
     size_t           rep_budget_bytes = 96ULL << 20;       // 每个形状的重复副本总字节预算（放大内核信号、摊薄调用开销）
     int              max_reps         = 32;                // 单次调用内同形状 LINEAR 的最大重复次数（各用独立权重副本）
     double           max_call_ms      = 150.0;             // 预计单次调用超过该耗时的更大 M 测量点将被跳过
@@ -50,21 +50,24 @@ struct KernelTuneOptions {
 };
 
 // 可调优的 step 形状：Linear 为单个 N；GateUp 为 gate/up 共同的 N；QKV 为 {Nq, Nk, Nv}
+// 异构量化融合（如 Q4_K_M 中 Q/K=Q4_K, V=Q6_K）时 part_dtypes 记录各分支精确格式；同构时为空（均等于 dtype）
 struct LinearShapeKey {
-    KernelOpClass    op_class = KernelOpClass::Linear;
-    DType            dtype    = DType::UNKNOWN;
-    int              K        = 0;
-    std::vector<int> N;
+    KernelOpClass      op_class = KernelOpClass::Linear;
+    DType              dtype    = DType::UNKNOWN;
+    int                K        = 0;
+    std::vector<int>   N;
+    std::vector<DType> part_dtypes;
 
     int total_n() const noexcept {
         int t = 0;
         for (int n : N) t += n;
         return t;
     }
-    std::string tag() const; // "linear|Q8_0|K|N[,N2,N3]"
+    std::string dtype_tag() const;
+    std::string tag() const; // "linear|Q8_0|K|N[,N2,N3]" 或 "qkv|Q4_K+Q4_K+Q6_K|K|Nq,Nk,Nv"
 
     bool operator==(const LinearShapeKey& o) const noexcept {
-        return op_class == o.op_class && dtype == o.dtype && K == o.K && N == o.N;
+        return op_class == o.op_class && dtype == o.dtype && K == o.K && N == o.N && part_dtypes == o.part_dtypes;
     }
 };
 

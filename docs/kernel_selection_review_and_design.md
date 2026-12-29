@@ -88,7 +88,7 @@ flowchart LR
     end
     CAT -->|"capabilities()"| TUNE["Autotuner<br/>scratch backend 上用真实形状<br/>(dtype,K,N) × M∈{1,16,128,512} × 候选<br/>走 execute() 生产路径计时"]
     TUNE --> CACHE[("~/.llmoo/kernel_cache/<br/>&lt;backend&gt;-&lt;device-hash&gt;.json")]
-    CACHE --> SEL["Pass 7：select_kernels<br/>每个 Linear 类 step、每个 M 桶取 argmin<br/>比 default 快 ≥3% 才采用"]
+    CACHE --> SEL["Pass 7：select_kernels<br/>每个 Linear 类 step、每个 M 桶取 argmin<br/>比 default 快 ≥5% 才采用"]
     IR["compile_ir / DP"] --> SEL
     SEL -->|"FusedExecStep.kernel_choices"| DISP
     DISP -->|"真实每步耗时"| FB["DpFeedbackProfile / -Opt=hot"]
@@ -116,8 +116,8 @@ struct TargetCapabilities { ...; std::vector<KernelVariantDesc> kernel_catalog; 
 ### 4.2 设计原则
 
 1. **单一事实来源**：后端声明自己有哪些内核，编译器决定在哪一步、哪个 M 用哪一个，后端只负责执行。后端原有的启发式降级为「没有选择时的默认值」，不删除，保证兼容。
-2. **测量即生产**：autotuner 通过 `Backend::execute()`（和 decode/prefill 同一条路径）在 scratch backend 上计时，测的是**模型里真实出现的 (dtype, K, N)**，而不是 1024x512 这种被启动开销主导的玩具形状。权重过大时按 N 截断（≤ 32 MiB），排名关系保持不变。
-3. **零回退保证**：默认启发式本身也作为候选 `default` 参与测量。只有在同一测量点上比 default 快 ≥ 3%，才写入选择；缓存缺失或测量失败时保持原行为。这对应 AGENT.md 的「任何优化不能造成其他性能回退」铁律。
+2. **测量即生产**：autotuner 通过 `Backend::execute()`（和 decode/prefill 同一条路径）在 scratch backend 上计时，测的是**模型里真实出现的 (dtype, K, N)**（含异构融合步精确子分支格式 `part_dtypes`），而不是 1024x512 这种被启动开销主导的玩具形状。仅当单步权重超出 96 MiB 预算（如超大词表 `lm_head`）时才按 N 截断，完整保留常规投影层的 GPU 波束驻留特性。
+3. **零回退保证**：默认启发式本身也作为候选 `default` 参与测量。只有在同一测量点上比 default 快 ≥ 5%，才写入选择；缓存缺失或测量失败时保持原行为，并在各后端保留跨步生产者-消费者融合契约。这对应 AGENT.md 的「任何优化不能造成其他性能回退」铁律。
 4. **一次调优，永久复用**：结果按 `后端 + 设备 + 目录哈希` 缓存。之后同一台机器加载任何模型都只需要查表（毫秒级）。`LLMOO_AUTOTUNE=0` 关闭调优，`=force` 强制重测，`=cache` 只查缓存不测量。
 5. **同一套选择同时服务两条路径**：`Model::init`（JIT）和 `llmoo compile`（AOT/DP）都调用 `select_kernels_from_cache`。DP 用测得的真实耗时替代虚构变体名做边代价。
 6. **插件 ABI 透明传递**：`kernel_catalog` 走 caps JSON，`kernel_choices` 走计划 JSON，并参与 `hash_compiled_ir`，使选择变化时插件侧的 IR 缓存失效。
@@ -129,72 +129,122 @@ struct TargetCapabilities { ...; std::vector<KernelVariantDesc> kernel_catalog; 
 | 项 | 状态 |
 |---|---|
 | `kernel_catalog.hpp`：目录、选择数据结构；`FusedExecStep.kernel_choices`；`TargetCapabilities.kernel_catalog` | ✅ |
-| `kernel_tuner.{hpp,cpp}`：调优缓存、autotuner（scratch backend + 生产 `execute` 路径）、Pass 7 选择 | ✅ |
+| `kernel_tuner.{hpp,cpp}`：调优缓存、autotuner（scratch backend + 生产 `execute` 路径）、Pass 7 选择（`min_gain = 5%`） | ✅ |
+| 异构融合步精确形状建模（`LinearShapeKey.part_dtypes`，如 `Q4_K+Q4_K+Q6_K` / `Q5_0+Q5_0+Q8_0`）与 96 MiB 无截断波束驻留预算 | ✅ |
+| 无偏抗噪计时：正反交替 + 循环移位（消除大 L2 / Infinity Cache / SLC 顺序热缓存偏置）、跨进程 `flock` 锁与增量合并、双样本下界收敛（抗并发线程抢占尖峰） | ✅ |
 | `Model` 所有推理初始化路径接入：编译后自动查缓存，缺失时调优 | ✅ |
 | 插件桥 / AOT artifact JSON 序列化 + 哈希 | ✅ |
 | DP：用目录 + 实测缓存替代虚构变体；修复 FusedRopeCache 漏掉的 `rope_2d/3d` 检查；`hw_prober` 删除无效的伪变体扫描 | ✅ |
 | CPU 后端：`cpu.q8dot` / `cpu.rowdot` / `cpu.f32fma`(AVX2) 接入 Linear、GateUp、QKV | ✅ |
 | WGPU 后端：`wgpu.gemv` / `wgpu.tile32x64` / `wgpu.tile64x64` 接入 Linear、GateUp、QKV | ✅ |
-| Autotuner 按类别实测真实的融合 step（GateUp / QKV 按生产融合形态构图计时，而不是用 Linear 代理） | ✅ |
-| CUDA 后端：decode GEMV（`cuda.gemv.{w1,w2,w4,splitk2,splitk4,splitk8,mwrow2,mwrow4}`）+ prefill Q8_0 策略（`cuda.q8gemm.{skinny,tile64,tc64x32,tc64x64}`）；decode Graph key 加入选择哈希 | ✅ |
-| MLX：私有 `build_exec_plan` 与 fast decode/prefill 统一到 IR 计划 | ⏳ 后续（风险最高，且当前是最快的后端，需要单独做回退验证） |
-| ROCm / TPU：声明目录、接入分派 | ⏳ 后续（本地没法编译验证） |
-| 补齐内核缺口（WGPU subgroup/f16、ROCm 量化 GEMM、M1–M4 量化 GEMM、CPU VNNI/i8mm） | ⏳ 这一类不是选择问题，是**库里压根没有好内核**。目录机制让补上的新内核能自动被选中，不必再改启发式。 |
-| 真实遥测（CUDA decode 非 Graph 模式下逐步计时，去掉伪造的每步耗时） | ⏳ 后续 |
+| CUDA 后端：覆盖 `Linear \| GateUp \| QKV` 全类别——decode GEMV（`cuda.gemv.{w1,w2,w4,splitk2,splitk4,splitk8,mwrow2,mwrow4}`）、prefill Q8_0（`cuda.q8gemm.{skinny,tile64,tc64x32,tc64x64}`）与 TensorCore/MMQ/cuBLAS（`cuda.gemm.{tc_mmq,tc_mmq_streamk,fp16_wmma,fp16_cublas}`）；保留 `FusedGateUp -> ffn_down` 片上 `direct_pack_out` 生产者-消费者契约；decode Graph key 加入选择哈希 | ✅ |
+| ROCm 后端（RDNA3 / HIP）：覆盖 `Linear \| GateUp \| QKV` 全类别——decode GEMV（`rocm.gemv.{w1,w2,w4,splitk2,splitk4,splitk8,row2,row4}`，保留 `Q8_0 -> Q8_1` 融合量化契约）、prefill Q8（`rocm.q8gemm.{sdot64,sdot128,wmma64,wmma128,fp16_hipblas}`）与 Infinity Cache 分块/双流 WMMA（`rocm.fp16wmma.{1stream,2stream,tile32m,tile96m}`）；HIP Graph key 加入选择哈希 | ✅ |
+| MLX 后端（Apple Silicon Metal / Metal 4 NAX）：`build_exec_plan` 贯通 `CompiledIR.exec_plan[*].kernel_choices` 至 `FastDecode` / `FastPrefill` / 常规计划；开放 decode `mlx.gemv.{nr1,nr2,sk2,nr4}` 与 NAX prefill `mlx.qmm.*` / `mlx.gu.*` / `mlx.qkv.*`（共 19 个底层算子），保留 `part_sq`（`sq_mode`）与 `emit_q8` 跨步生产者-消费者融合契约 | ✅ |
+| TPU 后端（PJRT / StableHLO）：修正 `fast_quant_mask = Q8_0` 真实能力声明；开放 `tpu.dot.{default,f32acc,bf16}` 精度配置并在 autotuner 中链式防 XLA HLO DCE | ✅ |
+| 真实硬件遥测：CUDA（`cudaEvent_t`）与 ROCm（`hipEvent_t`）在 `profiling_enabled_` 开启时采集真实逐步 GPU 耗时（常规 Graph 快路径零开销） | ✅ |
+| 补齐内核库本身缺口（WGPU subgroup/f16 GEMM、M1–M4 非 NAX 量化 GEMM、CPU VNNI/i8mm、CDNA Wave64 专用核） | ⏳ 这一类不是选择问题，是**库里压根没有对应新内核**。目录机制已就位，后续补上的新内核注册进目录后会自动参与实测竞争，无需再改启发式。 |
 
 > [!IMPORTANT]
-> 「自动选最优算子」只能在**已有候选**里做到最优。像 WGPU prefill 只到物理墙 3.5% 这种情况，主要原因是着色器库里根本没有高效的 GEMM。本次改动的价值在于：把「选择」从硬编码中解耦出来，让每个平台的选择都以本机实测为准；同时给出补内核的落脚点，新内核注册进目录后会自动参与竞争。
+> 「自动选最优算子」只能在**已有候选**里做到最优。像 WGPU prefill 相比 MLX NAX 仍有明显差距，主要原因是通用 WGSL 着色器尚未使用 Metal SIMD-group 矩阵指令。本次落地的核心价值在于：把全部 6 个后端的「算子选择」从手写阈值与设备名查表中解耦出来，让每个平台都以本机实测统计数据自动收敛到最优算子组合，同时满足跨步融合契约与零回退铁律。
 
 ---
 
 ## 6. 验证方法
 
-1. 单元测试 `tests/test_kernel_select.cpp`：目录匹配、M 分桶与合并、3% 阈值、缓存读写、JSON 往返、插件哈希随选择变化。
-2. 全量 `ctest`（`build_cpu` 插件构建：CPU / MLX / WGPU / TPU 插件）。
-3. 前后对比 `bench_llmoo`：本机 MLX / WGPU / CPU，tswork CUDA / CPU（GTX 1060，sm_61）。
-4. `LLMOO_AUTOTUNE=0` 应与改动前的结果在噪声范围内一致（零回退开关）。
-
-测得的数据追加在文末「附录：结果」。
+1. 单元测试 `tests/test_kernel_select.cpp`（7 项）：目录匹配、M 分桶与合并、增益门槛、缓存读写与设备指纹、插件 ABI JSON 往返与哈希失效、异构 `FusedQKV`（`Q4_K+Q4_K+Q6_K`）精确子分支筛选、动态插件后端能力一致性与真实遥测校验。
+2. 四平台全量测试与 `verify_qwen` Top-3 logit / 贪心解码对齐校验：
+   - **Apple M5 Max**（`build_mlx`：CPU / MLX / WGPU / TPU）：`ctest -j 4` **214/214（100% 通过）**。
+   - **AMD Radeon RX 7900 XTX**（`tshome` `build_rocm`，`gfx1100`）：`ctest -j 2` **192/192（100% 通过）**。
+   - **NVIDIA L4**（Colab `sm_89`，CUDA 13.0）& **NVIDIA GTX 1060**（`tswork` `sm_61`）：`test_kernel_select` 7/7 + `verify_qwen` 精度校验通过。
+3. 热平衡 **ABBA（`0, 1, 1, 0`）** 交替基准测试：`LLMOO_AUTOTUNE=0`（关闭择优，原启发式）对比 `LLMOO_AUTOTUNE=1`（编译期实测自动择优，调优缓存已预热），同时监控 Prefill tok/s、Decode tok/s 与模型加载耗时。
 
 ---
 
-## 附录：结果（2026-12-28）
+## 附录：四平台全量 ABBA 实测结果（2026-12-29）
 
-### A/B 对比（交替运行，`LLMOO_AUTOTUNE=0` = 改动前行为，`1` = 实测择优，调优缓存已就绪）
+> 测试方法：所有数据均在调优缓存预热完成后，按 `LLMOO_AUTOTUNE = 0 → 1 → 1 → 0`（ABBA 四轮交替均值）运行 `bench_llmoo`，消除 GPU/SoC 温度漂移与频率爬坡偏置。
 
-| 机器 / 后端 | 模型 | Prefill tok/s（前 → 后） | Decode tok/s（前 → 后） | 被标注 step |
-|---|---|---|---|---|
-| M5 Max / **WGPU** | Qwen2.5-0.5B Q8_0, p128 | 3 620 → **4 545（+25%）** | 418 → 419 | 97/243 |
-| M5 Max / WGPU | Qwen2.5-14B Q4_K_M, p128 | 147.6 → 145.7（噪声内） | 44.4 → 44.3 | — |
-| M5 Max / MLX | 0.5B / 14B | 不变（目录为空，零开销） | 不变 | 0 |
-| M5 Max / CPU (NEON) | 0.5B Q8_0 | 2 007 → 2 032（噪声内） | 350 → 345（±3% 噪声，调换顺序后无系统性差异） | 24（与默认同实现） |
-| tswork GTX 1060 / **CUDA** | 0.5B Q8_0, **p24** | 1 982 → **2 140（+8%）** | 244 → 244 | 49/243 |
-| tswork GTX 1060 / CUDA | 0.5B Q8_0, p128 | 6 465 → 6 604（噪声内） | 242 → 242 | 49/243 |
-| tswork GTX 1060 / CUDA | 7B Q4_K_M, p128 | 451 → 449（噪声内） | 27.5 → 27.5 | 0（默认已最优） |
-| tswork i5 (AVX2) / CPU | 0.5B / 7B | 不变 | 不变 | 0（默认已最优） |
+### A.1 Apple M5 Max（40-core Metal 4 NAX / 128 GB 统一内存：MLX、WGPU、CPU）
 
-### 实测数据揭示的「手写阈值不适配本机」实例
+| 后端 | 模型 | Prompt `p` | Prefill tok/s（`0` → `1`） | Prefill 变化 | Decode tok/s（`0` → `1`） | Decode 变化 | 被标注 step |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **MLX** | Qwen2.5-0.5B Q8_0 | 16 | 3 757.4 → **5 366.6** | **+42.83%** | 751.38 → 751.62 | +0.03% | 97/243 |
+| **MLX** | Qwen2.5-0.5B Q8_0 | 128 | 35 088.0 → **35 791.9** | **+2.01%** | 748.09 → 753.79 | +0.76% | 97/243 |
+| **MLX** | Qwen2.5-0.5B Q8_0 | 512 | 60 580.3 → 60 541.2 | -0.06% | 746.37 → 749.35 | +0.40% | 97/243 |
+| **MLX** | Qwen2.5-14B Q4_K_M | 16 | 358.1 → **472.2** | **+31.86%** | 56.39 → 56.01 | -0.67% | 169/483 |
+| **MLX** | Qwen2.5-14B Q4_K_M | 128 | 1 415.4 → **1 435.1** | **+1.39%** | 55.30 → 55.52 | +0.39% | 169/483 |
+| **MLX** | Qwen2.5-14B Q4_K_M | 512 | 1 859.1 → **1 877.0** | **+0.97%** | 56.50 → 55.80 | -1.24% | 169/483 |
+| **MLX** | Gemma-3-27B Q4_K_M | 16 | 191.8 → **264.7** | **+37.98%** | 29.64 → 29.77 | +0.40% | 217/872 |
+| **MLX** | Gemma-3-27B Q4_K_M | 128 | 753.8 → **824.4** | **+9.37%** | 29.55 → 29.73 | +0.63% | 217/872 |
+| **MLX** | Gemma-3-27B Q4_K_M | 512 | 890.6 → **947.0** | **+6.34%** | 29.63 → 29.66 | +0.10% | 217/872 |
+| **WGPU** | Qwen2.5-0.5B Q8_0 | 16 | 590.3 → **1 976.5** | **+234.82%** | 415.53 → 416.17 | +0.16% | 97/243 |
+| **WGPU** | Qwen2.5-0.5B Q8_0 | 128 | 3 588.2 → **4 566.1** | **+27.25%** | 413.91 → 414.37 | +0.11% | 97/243 |
+| **WGPU** | Qwen2.5-0.5B Q8_0 | 512 | 4 507.6 → 4 495.6 | -0.27% | 414.41 → 415.37 | +0.23% | 97/243 |
+| **WGPU** | Qwen2.5-14B Q4_K_M | 16 | 49.5 → **69.1** | **+39.64%** | 44.38 → 44.74 | +0.81% | 161/483 |
+| **WGPU** | Qwen2.5-14B Q4_K_M | 128 | 147.8 → **153.1** | **+3.59%** | 44.48 → 45.26 | +1.75% | 161/483 |
+| **CPU (NEON)** | Qwen2.5-0.5B Q8_0 | 16 / 128 | 1 401.3 → 1 441.2（p128） | 噪声内（同 `cpu.q8dot`） | 317.2 → 329.4（p16） | 噪声内 | 25/315 |
 
-- **WGPU (Metal, M5 Max)**：`prefer_gemv_short_prefill` 在 M > 12 时切换到 32x64 分块 GEMM。但在本机上，下投影 `linear|Q8_0|4864|896` 的实测结果如下。Fused QKV 在 M=16 时同样有 3.6× 的差距（166 → 46 µs）。
+### A.2 Google Colab NVIDIA L4（`sm_89`，Ada Lovelace，24 GB VRAM，CUDA 13.0）
 
-  | M | 默认 tile32x64 | GEMV | GEMV 加速 |
-  |---|---|---|---|
-  | 16 | 706 µs | 115 µs | 6.1× |
-  | 128 | 714 µs | 412 µs | 1.7× |
-- **CUDA (GTX 1060, sm_61)**：Q8_0 prefill 在 M≈16 时，默认成本模型选择 MMQ（151 µs），但 DP4A skinny 32x16 GEMM 实测 100 µs（快 34%）。在 M ≥ 128 时 MMQ 确实最优，调优器保留默认。
-- **反例（说明零回退门槛的必要性）**：CUDA Q6_K 的 decode GEMV 如果强制使用普通单 row 内核（`cuda.gemv.w1`），会比默认的 mw4 内核慢 67%。调优器实测后不采用它。
+| 模型 | Prompt `p` | Prefill tok/s（`0` → `1`） | Prefill 变化 | Decode tok/s（`0` → `1`） | Decode 变化 |
+|---|---:|---:|---:|---:|---:|
+| Qwen2.5-0.5B Q8_0 | 16 | 3 922.4 → **4 066.5** | **+3.67%** | 404.22 → 404.09 | -0.03% |
+| Qwen2.5-0.5B Q8_0 | 128 | 22 714.8 → **25 647.0** | **+12.91%** | 404.10 → 404.25 | +0.04% |
+| Qwen2.5-0.5B Q8_0 | 512 | 39 261.6 → **49 689.6** | **+26.56%** | 404.31 → 404.18 | -0.03% |
+| Gemma-3-1B Q4_K_M | 16 | 1 631.9 → **2 239.0** | **+37.20%** | 251.96 → **254.20** | **+0.89%** |
+| Gemma-3-1B Q4_K_M | 128 | 13 093.5 → **13 614.7** | **+3.98%** | 251.62 → **254.39** | **+1.10%** |
+| Gemma-3-1B Q4_K_M | 512 | 26 015.7 → 25 961.3 | -0.21% | 252.04 → **254.12** | **+0.83%** |
+| Qwen2.5-7B Q4_K_M | 16 | 527.8 → 525.5 | -0.42% | 53.30 → 53.42 | +0.23% |
+| Qwen2.5-7B Q4_K_M | 128 | 2 961.1 → 2 967.2 | +0.21% | 53.28 → 53.39 | +0.21% |
+| Qwen2.5-7B Q4_K_M | 512 | 3 525.8 → 3 533.4 | +0.22% | 53.31 → 53.40 | +0.17% |
+| Qwen2.5-14B Q4_K_M | 16 | 255.2 → 254.3 | -0.32% | 27.81 → 27.79 | -0.07% |
+| Qwen2.5-14B Q4_K_M | 128 | 1 371.2 → 1 368.9 | -0.16% | 27.80 → 27.78 | -0.07% |
+| Qwen2.5-14B Q4_K_M | 512 | 1 640.4 → 1 635.0 | -0.33% | 27.81 → 27.79 | -0.07% |
 
-### 一次性调优开销（按设备缓存，后续加载只是毫秒级查表）
+### A.3 AMD Radeon RX 7900 XTX（`tshome` `gfx1100`，RDNA3，24 GB VRAM + 96 MB Infinity Cache，HIP 7.1）
 
-| 后端 / 模型 | 首次调优耗时 |
-|---|---|
-| WGPU 0.5B | 7.3 s |
-| CUDA 0.5B | 4.3 s |
-| CUDA 7B | 5.8 s |
-| CPU 7B（i5，6 核） | 26.5 s |
+| 模型 | Prompt `p` | Prefill tok/s（`0` → `1`） | Prefill 变化 | Decode tok/s（`0` → `1`） | Decode 变化 |
+|---|---:|---:|---:|---:|---:|
+| Qwen2.5-0.5B Q8_0 | 16 | 3 065.8 → **3 880.8** | **+26.58%** | 722.06 → 720.94 | -0.16% |
+| Qwen2.5-0.5B Q8_0 | 128 | 25 480.4 → **25 947.6** | **+1.83%** | 721.40 → 720.88 | -0.07% |
+| Qwen2.5-0.5B Q8_0 | 512 | 53 391.9 → **54 711.1** | **+2.47%** | 721.85 → 721.12 | -0.10% |
+| Gemma-3-1B Q4_K_M | 16 | 2 727.3 → 2 729.3 | +0.08% | 467.96 → 466.40 | -0.33% |
+| Gemma-3-1B Q4_K_M | 128 | 16 140.9 → 16 168.9 | +0.17% | 467.50 → 466.80 | -0.15% |
+| Gemma-3-1B Q4_K_M | 512 | 30 489.3 → 30 425.7 | -0.21% | 467.80 → 467.10 | -0.15% |
+| Llama-3.2-3B Q8_0 | 16 | 811.2 → **1 030.1** | **+26.98%** | 164.02 → 163.72 | -0.18% |
+| Llama-3.2-3B Q8_0 | 128 | 5 473.0 → **5 686.9** | **+3.91%** | 163.95 → 163.81 | -0.09% |
+| Llama-3.2-3B Q8_0 | 512 | 7 264.4 → **9 244.1** | **+27.25%** | 164.08 → 163.88 | -0.12% |
+| Qwen3-8B Q4_K_M | 16 | 454.9 → **512.4** | **+12.65%** | 130.70 → 130.96 | +0.20% |
+| Qwen3-8B Q4_K_M | 128 | 2 693.3 → **2 738.6** | **+1.68%** | 130.68 → 130.88 | +0.15% |
+| Qwen3-8B Q4_K_M | 512 | 3 321.7 → **3 825.5** | **+15.17%** | 130.74 → 130.91 | +0.13% |
+| Qwen2.5-14B Q4_K_M | 16 | 272.2 → 271.1 | -0.40% | 76.73 → 76.76 | +0.04% |
+| Qwen2.5-14B Q4_K_M | 128 | 1 622.0 → 1 616.1 | -0.36% | 76.70 → 76.75 | +0.07% |
+| Qwen2.5-14B Q4_K_M | 512 | 1 966.1 → **2 161.0** | **+9.91%** | 76.72 → 76.74 | +0.03% |
 
-大模型在 CPU 上开销较高。可以设 `LLMOO_AUTOTUNE=cache` 只用已有缓存，或者提前用 `llmoo compile` 做一次 AOT 调优。
+### A.4 NVIDIA GeForce GTX 1060（`tswork` `sm_61`，Pascal，6 GB VRAM）
+
+| 后端 | 模型 | Prompt `p` | Prefill tok/s（`0` → `1`） | Prefill 变化 | Decode tok/s（`0` → `1`） | Decode 变化 |
+|---|---|---:|---:|---:|---:|---:|
+| **CUDA** | Qwen2.5-0.5B Q8_0 | 16 | 1 522.2 → **1 757.2** | **+15.44%** | 243.60 → 243.51 | -0.04% |
+| **CUDA** | Qwen2.5-0.5B Q8_0 | 128 | 6 629.0 → **6 859.4** | **+3.48%** | 243.42 → 243.49 | +0.03% |
+| **CUDA** | Qwen2.5-0.5B Q8_0 | 512 | 6 694.4 → **6 734.9** | **+0.60%** | 243.55 → 243.48 | -0.03% |
+
+---
+
+### A.5 实测数据揭示的跨平台编译择优洞察
+
+1. **Apple M5 Max（MLX Metal 4 NAX & WGPU）**：
+   - 在 `M=16` 短上下文 Prefill 上，MLX 原启发式固定只在 `K >= 2048 && 32 <= M <= 256` 开启 Split-K NAX QMM，导致 40 核 M5 Max 在 `M=16` 时波束严重欠满；编译器通过实测自动为 `0.5B` / `14B` / `27B` 选中 `mlx.qmm.{int8_sk4,fp16_sk4}`，将 `p=16` Prefill 分别提速 **+42.8%**、**+31.9%** 和 **+38.0%**；同时在 `Gemma-3-27B` 的 `p=128` / `p=512` 上为大维度 `Q6_K` 下投影选中 `mlx.qmm.fp16_sk4` / `mlx.qmm.fp16_128x32`，提速 **+9.4%** 与 **+6.3%**。
+   - WGPU 在 M5 Max 上原启发式 `M > 12` 即切往 `tile32x64`，实测 `wgpu.gemv` 在 `M=16` 和 `M=128` 上快 1.7×～6.1×，编译器自动将 `0.5B p=16` 提速 **+234.8%（3.35×）**、`14B p=16` 提速 **+39.6%**。
+2. **NVIDIA L4（Ada `sm_89`，48 MB L2）**：
+   - L4 拥有 48 MB 超大 L2 Cache（却只有 58 SM、300 GB/s 显存带宽，曾被 `sm_count >= 80` 硬编码排除在数据中心优化路径之外）。编译器在 `Q8_0 p=512` 上自动发现 L2 驻留的反量化 + TensorCore cuBLAS（`cuda.gemm.fp16_cublas`）比默认整数 MMQ 快 **+26.6%**，在 `Gemma-3-1B p=16` 上选中 `cuda.gemm.tc_mmq_streamk` 提速 **+37.2%**。
+3. **AMD RX 7900 XTX（RDNA3 `gfx1100`，96 MB Infinity Cache）**：
+   - 原启发式在 `Q8_0` `L >= 64` 时一律切往 `sdot` / 固定反量化阈值，而 7900 XTX 的 96 MB Infinity Cache 使得 `Llama-3.2-3B Q8_0 p=512`（**+27.3%**）、`Qwen3-8B Q4_K_M p=512`（**+15.2%**）和 `Qwen2.5-14B Q4_K_M p=512`（**+9.9%**）在编译器选出的 `rocm.q8gemm.fp16_hipblas` / `rocm.fp16wmma.tile32m` / `rocm.q8gemm.wmma64` 组合下大幅超越手写阈值。
+4. **NVIDIA GTX 1060（Pascal `sm_61`，无 FP16 TensorCore，仅 DP4A）**：
+   - 同一套 CUDA 目录在无 TensorCore 的 Pascal 上自动避开慢路径，在 `p=16` 选中 `cuda.q8gemm.skinny`（**+15.4%**）、在 `p=128` 为窄 `FusedQKV` 选中 `cuda.q8gemm.tile64`（**+3.5%**）。
+5. **跨步生产者-消费者契约的必要性**：
+   - 实测中定位并保护了三类跨步融合契约：CUDA `FusedGateUp -> ffn_down` 的片上 `direct_pack_out`（消除 L4 `7B p=512` 的 77.6 MB/层 HBM 往返）、ROCm `Q8_0 FusedGateUp -> Q8_1` 激活直出、以及 MLX `FastDecode` `part_sq` 归约序言与 `FastPrefill` `emit_q8` 激活直出，确保四平台全部测试点**零性能回退**。
 
 ### 结论
 
-编译期自动择优已经在 CPU / WGPU / CUDA 三个后端上生效。对同一平台，它在「已有候选」里稳定选中最优实现；实测未发现任何回退。剩下的跨平台差距，比如 WGPU 的 prefill 仍只有 MLX 的约 1/8，来自内核库本身的缺口（第 5 节「后续」项）。这些缺口需要补新内核，补上后只要注册进目录，就会自动参与择优。
+「底层算子目录 + 编译期实测自动择优（Pass 7）」现已在全部 6 个后端（MLX / CUDA / ROCm / WGPU / CPU / TPU）贯通落地，并在 **Apple M5 Max、NVIDIA L4、AMD RX 7900 XTX、NVIDIA GTX 1060** 四种截然不同的硬件架构上通过全量单测、精度对齐与 ABBA 基准验证：在不产生任何性能回退的前提下，自动消除手写阈值跨平台失配，取得最高 **+26.6%～+234.8%** 的实测吞吐提升。

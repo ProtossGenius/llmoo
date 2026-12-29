@@ -303,13 +303,127 @@ public:
         return hw;
     }
 
+    std::vector<KernelVariantDesc> rocm_kernel_catalog() const {
+        const uint32_t lin = kernel_op_class_bit(KernelOpClass::Linear);
+        const uint32_t gu  = kernel_op_class_bit(KernelOpClass::GateUp);
+        const uint32_t qkv = kernel_op_class_bit(KernelOpClass::QKV);
+        const uint32_t all = lin | gu | qkv;
+        const uint32_t q32 = dtype_bit(DType::Q8_0) | dtype_bit(DType::Q4_0) | dtype_bit(DType::Q5_0);
+        const uint32_t qk  = dtype_bit(DType::Q4_K) | dtype_bit(DType::Q6_K);
+        const uint32_t q8  = dtype_bit(DType::Q8_0);
+        const uint32_t q5  = dtype_bit(DType::Q5_0);
+        const uint32_t q4k = dtype_bit(DType::Q4_K);
+        std::vector<KernelVariantDesc> cat;
+        auto add_q = [&](const char* id, uint32_t cls, int m_min, int m_max, int k_mult = 1) {
+            cat.push_back(KernelVariantDesc{id, cls, q32, m_min, m_max, 32 * k_mult});
+            cat.push_back(KernelVariantDesc{id, cls, qk,  m_min, m_max, 256 * k_mult});
+        };
+        // Decode (M = 1)
+        for (const char* id : {"rocm.gemv.w1", "rocm.gemv.w2", "rocm.gemv.w4"}) {
+            add_q(id, all, 1, 1);
+        }
+        add_q("rocm.gemv.splitk2", all, 1, 1, 2);
+        add_q("rocm.gemv.splitk4", all, 1, 1, 4);
+        add_q("rocm.gemv.splitk8", lin, 1, 1, 8);
+        cat.push_back(KernelVariantDesc{"rocm.gemv.row2", all, q5,  1, 1, 32});
+        cat.push_back(KernelVariantDesc{"rocm.gemv.row2", all, q4k, 1, 1, 256});
+        cat.push_back(KernelVariantDesc{"rocm.gemv.row4", all, q8,  1, 1, 32});
+
+        // Prefill (M >= 2): Q8_0 INT8 / WMMA vs FP16 hipBLAS, plus Infinity-Cache tile & 2-stream overlap variants
+        cat.push_back(KernelVariantDesc{"rocm.q8gemm.sdot64",  all, q8, 2, INT_MAX, 32});
+        cat.push_back(KernelVariantDesc{"rocm.q8gemm.sdot128", all, q8, 2, INT_MAX, 32});
+        if (use_wmma_i8_) {
+            cat.push_back(KernelVariantDesc{"rocm.q8gemm.wmma64",  all, q8, 2, INT_MAX, 32});
+            cat.push_back(KernelVariantDesc{"rocm.q8gemm.wmma128", all, q8, 2, INT_MAX, 32});
+        }
+        cat.push_back(KernelVariantDesc{"rocm.q8gemm.fp16_hipblas", all, q8, 2, INT_MAX, 32});
+        for (const char* id : {"rocm.fp16wmma.1stream", "rocm.fp16wmma.2stream",
+                               "rocm.fp16wmma.tile32m", "rocm.fp16wmma.tile96m"}) {
+            add_q(id, all, 2, INT_MAX);
+        }
+        return cat;
+    }
+
+    static bool kernel_is(const std::string* kv, const char* id) noexcept {
+        return kv && *kv == id;
+    }
+    static bool kernel_is_fp16wmma(const std::string* kv) noexcept {
+        return kv && (kv->rfind("rocm.fp16wmma.", 0) == 0 || *kv == "rocm.q8gemm.fp16_hipblas");
+    }
+    static bool kernel_is_q8_int_gemm(const std::string* kv) noexcept {
+        return kv && kv->rfind("rocm.q8gemm.", 0) == 0 && *kv != "rocm.q8gemm.fp16_hipblas";
+    }
+    static int decode_fused_warps_override(const std::string* kv, bool& out_unfuse) noexcept {
+        out_unfuse = false;
+        if (!kv) return 0;
+        if (*kv == "rocm.gemv.w1") return 1;
+        if (*kv == "rocm.gemv.w2") return 2;
+        if (*kv == "rocm.gemv.w4") return 4;
+        if (*kv == "rocm.gemv.splitk2" || *kv == "rocm.gemv.splitk4" || *kv == "rocm.gemv.splitk8" ||
+            *kv == "rocm.gemv.row2"    || *kv == "rocm.gemv.row4") {
+            out_unfuse = true;
+        }
+        return 0;
+    }
+
+    static uint64_t kernel_choice_hash(const CompiledIR& c) noexcept {
+        uint64_t h   = 1469598103934665603ULL;
+        auto     mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+        mix(static_cast<uint64_t>(c.ir.ops.size()));
+        for (const auto& st : c.exec_plan) {
+            if (st.kernel_choices.empty()) continue;
+            mix(static_cast<uint64_t>(st.op_begin));
+            for (const auto& kc : st.kernel_choices) {
+                mix(static_cast<uint64_t>(static_cast<uint32_t>(kc.m_max)));
+                for (char ch : kc.id) mix(static_cast<unsigned char>(ch));
+            }
+        }
+        return h;
+    }
+
+    void refresh_kernel_choices(const CompiledIR& c) {
+        const uint64_t h = kernel_choice_hash(c);
+        if (kc_ops_ptr_ == c.ir.ops.data() && h == kc_hash_ && kc_by_op_.size() == c.ir.ops.size()) return;
+        kc_ops_ptr_ = c.ir.ops.data();
+        kc_hash_    = h;
+        kc_store_.clear();
+        kc_by_op_.assign(c.ir.ops.size(), -1);
+        kc_by_weight_.clear();
+        for (const auto& st : c.exec_plan) {
+            if (st.kernel_choices.empty()) continue;
+            const int slot = static_cast<int>(kc_store_.size());
+            kc_store_.push_back(st.kernel_choices);
+            for (int i = std::max(0, st.op_begin); i < st.op_end && i < static_cast<int>(c.ir.ops.size()); ++i) {
+                kc_by_op_[static_cast<size_t>(i)] = slot;
+                const auto& op = c.ir.ops[static_cast<size_t>(i)];
+                if (op.op == OpType::LINEAR) {
+                    if (const DeviceWeight* w = find_weight(op.weight)) kc_by_weight_[w] = slot;
+                }
+            }
+        }
+    }
+
+    const std::string* kernel_for_node(const OpNode& node, int M) const noexcept {
+        if (kc_store_.empty() || !kc_ops_ptr_) return nullptr;
+        const OpNode* b = kc_ops_ptr_;
+        if (&node < b || &node >= b + kc_by_op_.size()) return nullptr;
+        const int slot = kc_by_op_[static_cast<size_t>(&node - b)];
+        return (slot >= 0) ? select_kernel_choice(kc_store_[static_cast<size_t>(slot)], M) : nullptr;
+    }
+
+    const std::string* kernel_for_weight(const DeviceWeight* w, int M) const noexcept {
+        if (kc_store_.empty() || !w) return nullptr;
+        auto it = kc_by_weight_.find(w);
+        return (it != kc_by_weight_.end()) ? select_kernel_choice(kc_store_[static_cast<size_t>(it->second)], M) : nullptr;
+    }
+
     TargetCapabilities capabilities() const override {
         TargetCapabilities caps;
         caps.target_name          = name_buf_;
         caps.compute_major        = prop_.major;
         caps.compute_minor        = prop_.minor;
-        caps.has_int8_dp4a        = true;
-        caps.has_fp16_tensor_core = true;
+        caps.has_int8_dp4a        = (prop_.major > 9) || (prop_.major == 9 && prop_.minor >= 6);
+        caps.has_fp16_tensor_core = use_wmma_i8_ || (prop_.major >= 11) || (prop_.major == 9 && prop_.minor >= 8);
         caps.supports_cuda_graph  = true;
         caps.preferred_kv_dtype   = DType::F16;
 
@@ -358,6 +472,7 @@ public:
                                         dtype_bit(DType::Q5_0) | dtype_bit(DType::Q4_K) |
                                         dtype_bit(DType::Q6_K) | dtype_bit(DType::F16)  |
                                         dtype_bit(DType::F32);
+        caps.kernel_catalog           = rocm_kernel_catalog();
         return caps;
     }
 
@@ -1512,6 +1627,7 @@ public:
         if (!ensure_slot_buffers(compiled, std::min(L, max_chunk))) return false;
 
         hipEvent_t ev_s = nullptr, ev_e = nullptr;
+        std::vector<double> step_us;
         if (profiling_enabled_) {
             (void)hipEventCreate(&ev_s);
             (void)hipEventCreate(&ev_e);
@@ -1522,7 +1638,7 @@ public:
         if (L == 1) {
             LLMOO_HIP_CHECK(hipMemcpyAsync(d_dec_tok_, tokens.data(), sizeof(int32_t), hipMemcpyHostToDevice, stream_));
             LLMOO_HIP_CHECK(hipMemcpyAsync(d_dec_pos_, &n_past, sizeof(int), hipMemcpyHostToDevice, stream_));
-            if (!run_decode_graph_or_eager(compiled, /*run_argmax=*/false)) {
+            if (!run_decode_graph_or_eager(compiled, /*run_argmax=*/false, profiling_enabled_ ? &step_us : nullptr)) {
                 if (ev_s) (void)hipEventDestroy(ev_s);
                 if (ev_e) (void)hipEventDestroy(ev_e);
                 return false;
@@ -1534,7 +1650,8 @@ public:
                 return false;
             }
             LLMOO_HIP_CHECK(hipMemcpyAsync(d_prefill_toks_, tokens.data(), static_cast<size_t>(L) * sizeof(int32_t), hipMemcpyHostToDevice, stream_));
-            if (!run_prefill_plan(compiled, L, n_past, /*run_argmax=*/false, /*keep_all_logits=*/false)) {
+            if (!run_prefill_plan(compiled, L, n_past, /*run_argmax=*/false, /*keep_all_logits=*/false,
+                                  nullptr, 1, profiling_enabled_ ? &step_us : nullptr)) {
                 if (ev_s) (void)hipEventDestroy(ev_s);
                 if (ev_e) (void)hipEventDestroy(ev_e);
                 return false;
@@ -1551,7 +1668,8 @@ public:
                 LLMOO_HIP_CHECK(hipMemcpyAsync(d_prefill_toks_, tokens.data() + off,
                                                static_cast<size_t>(cur_chunk) * sizeof(int32_t),
                                                hipMemcpyHostToDevice, stream_));
-                if (!run_prefill_plan(compiled, cur_chunk, n_past + off, /*run_argmax=*/false, /*keep_all_logits=*/false)) {
+                if (!run_prefill_plan(compiled, cur_chunk, n_past + off, /*run_argmax=*/false, /*keep_all_logits=*/false,
+                                      nullptr, 1, profiling_enabled_ ? &step_us : nullptr)) {
                     if (ev_s) (void)hipEventDestroy(ev_s);
                     if (ev_e) (void)hipEventDestroy(ev_e);
                     return false;
@@ -1582,7 +1700,8 @@ public:
             (void)hipEventElapsedTime(&total_ms, ev_s, ev_e);
             (void)hipEventDestroy(ev_s);
             (void)hipEventDestroy(ev_e);
-            record_step_telemetry(compiled, /*op_offset=*/0, L, static_cast<double>(total_ms), nullptr);
+            record_step_telemetry(compiled, /*op_offset=*/0, L, static_cast<double>(total_ms),
+                                  step_us.size() == compiled.exec_plan.size() ? &step_us : nullptr);
         }
         return true;
     }
@@ -1755,6 +1874,7 @@ public:
             (void)hipEventRecord(ev_s, stream_);
         }
 
+        std::vector<double> sub_step_us;
         if (!need_ring_chunk) {
             if (!tokens.empty()) {
                 if (!ensure_prefill_tokens(L)) return false;
@@ -1781,7 +1901,8 @@ public:
                                                hipMemcpyHostToDevice, stream_));
             }
             if (!run_prefill_plan(*run_ir, L, n_past, /*run_argmax=*/false, /*keep_all_logits=*/true,
-                                  track_hetero_rows ? &slot_rows : nullptr, batch_B)) {
+                                  track_hetero_rows ? &slot_rows : nullptr, batch_B,
+                                  profiling_enabled_ ? &sub_step_us : nullptr)) {
                 if (ev_s) (void)hipEventDestroy(ev_s);
                 if (ev_e) (void)hipEventDestroy(ev_e);
                 return false;
@@ -1829,7 +1950,8 @@ public:
                                                    static_cast<size_t>(cur_chunk) * dim * sizeof(float),
                                                    hipMemcpyHostToDevice, stream_));
                 }
-                if (!run_prefill_plan(*run_ir, cur_chunk, n_past + off, /*run_argmax=*/false, /*keep_all_logits=*/true)) {
+                if (!run_prefill_plan(*run_ir, cur_chunk, n_past + off, /*run_argmax=*/false, /*keep_all_logits=*/true,
+                                      nullptr, 1, profiling_enabled_ ? &sub_step_us : nullptr)) {
                     if (ev_s) (void)hipEventDestroy(ev_s);
                     if (ev_e) (void)hipEventDestroy(ev_e);
                     return false;
@@ -1859,7 +1981,8 @@ public:
             (void)hipEventElapsedTime(&total_ms, ev_s, ev_e);
             (void)hipEventDestroy(ev_s);
             (void)hipEventDestroy(ev_e);
-            record_step_telemetry(*run_ir, op_begin, L, static_cast<double>(total_ms), nullptr);
+            record_step_telemetry(*run_ir, op_begin, L, static_cast<double>(total_ms),
+                                  sub_step_us.size() == run_ir->exec_plan.size() ? &sub_step_us : nullptr);
         }
         return true;
     }
@@ -2276,6 +2399,26 @@ private:
         return std::max<size_t>(2ULL * 1024ULL * 1024ULL, std::min(target_elems, cached_prefill_vram_elems_));
     }
 
+    size_t prefill_f16_tile_elems_for(const std::string* kv, int L = 128, int in_dim = 0, int out_dim = 0) {
+        if (!cached_prefill_tile_ready_) refresh_prefill_tile_budget();
+        if (kernel_is(kv, "rocm.fp16wmma.tile32m")) {
+            return std::max<size_t>(2ULL * 1024ULL * 1024ULL,
+                                    std::min<size_t>((32ULL * 1024ULL * 1024ULL) / sizeof(__half), cached_prefill_vram_elems_));
+        }
+        if (kernel_is(kv, "rocm.fp16wmma.tile96m")) {
+            return std::max<size_t>(2ULL * 1024ULL * 1024ULL,
+                                    std::min<size_t>((96ULL * 1024ULL * 1024ULL) / sizeof(__half), cached_prefill_vram_elems_));
+        }
+        return prefill_f16_tile_elems(L, in_dim, out_dim);
+    }
+
+    bool prefill_use_2stream_for(const std::string* kv, int n_chunks) const noexcept {
+        if (n_chunks < 2 || dequant_stream_ == nullptr) return false;
+        if (kernel_is(kv, "rocm.fp16wmma.2stream")) return true;
+        if (kernel_is(kv, "rocm.fp16wmma.1stream")) return false;
+        return enable_two_stream_;
+    }
+
     static int balanced_chunk_rows(int out_dim, int in_dim, size_t max_tile_elems) {
         const int max_r = std::max(1, std::min(out_dim, static_cast<int>(max_tile_elems / static_cast<size_t>(std::max(1, in_dim)))));
         if (max_r >= out_dim) return out_dim;
@@ -2504,6 +2647,12 @@ private:
     }
 
     bool ensure_slot_buffers(const CompiledIR& compiled, int L) {
+        if (!d_dec_tok_)     LLMOO_HIP_CHECK(hipMalloc(&d_dec_tok_, sizeof(int32_t)));
+        if (!d_dec_pos_)     LLMOO_HIP_CHECK(hipMalloc(&d_dec_pos_, sizeof(int)));
+        if (!d_dec_out_tok_) LLMOO_HIP_CHECK(hipMalloc(&d_dec_out_tok_, sizeof(int32_t)));
+        if (!d_arg_vals_)    LLMOO_HIP_CHECK(hipMalloc(&d_arg_vals_, 256 * sizeof(float)));
+        if (!d_arg_idxs_)    LLMOO_HIP_CHECK(hipMalloc(&d_arg_idxs_, 256 * sizeof(int32_t)));
+
         if (slot_alloc_L_ >= L && !slot_bufs_.empty() &&
             slot_alloc_ir_ops_ == compiled.ir.ops.size() &&
             slot_alloc_slots_ == compiled.slot_feature_dims.size() &&
@@ -2604,24 +2753,29 @@ private:
 
         const size_t q8_need = static_cast<size_t>(L) * static_cast<size_t>(pad_up(std::max(32, max_dim), 32));
         const size_t q8_dec  = static_cast<size_t>(pad_up(std::max(32, max_dim), 32));
+        auto free_act = [](auto*& dp, void*& hp) {
+            if (hp)      { (void)hipHostFree(hp); hp = nullptr; dp = nullptr; }
+            else if (dp) { (void)hipFree(dp);     dp = nullptr; }
+        };
         if (q8_need > q8_act_cap_) {
-            auto free_act = [](auto*& dp, void*& hp) {
-                if (hp)      { (void)hipHostFree(hp); hp = nullptr; dp = nullptr; }
-                else if (dp) { (void)hipFree(dp);     dp = nullptr; }
-            };
             free_act(d_act_qs_,  h_act_qs_);
             free_act(d_act_d_,   h_act_d_);
             free_act(d_act_s_,   h_act_s_);
-            free_act(d_act_qs2_, h_act_qs2_);
-            free_act(d_act_d2_,  h_act_d2_);
             if (!rocm_alloc_or_mapped(&d_act_qs_,  &h_act_qs_,  q8_need * sizeof(int8_t)) ||
                 !rocm_alloc_or_mapped(&d_act_d_,   &h_act_d_,   (q8_need / 32) * sizeof(float)) ||
-                !rocm_alloc_or_mapped(&d_act_s_,   &h_act_s_,   (q8_need / 32) * sizeof(float)) ||
-                !rocm_alloc_or_mapped(&d_act_qs2_, &h_act_qs2_, q8_dec * sizeof(int8_t)) ||
-                !rocm_alloc_or_mapped(&d_act_d2_,  &h_act_d2_,  (q8_dec / 32) * sizeof(float))) {
+                !rocm_alloc_or_mapped(&d_act_s_,   &h_act_s_,   (q8_need / 32) * sizeof(float))) {
                 return false;
             }
             q8_act_cap_ = q8_need;
+        }
+        if (q8_dec > q8_dec_cap_) {
+            free_act(d_act_qs2_, h_act_qs2_);
+            free_act(d_act_d2_,  h_act_d2_);
+            if (!rocm_alloc_or_mapped(&d_act_qs2_, &h_act_qs2_, q8_dec * sizeof(int8_t)) ||
+                !rocm_alloc_or_mapped(&d_act_d2_,  &h_act_d2_,  (q8_dec / 32) * sizeof(float))) {
+                return false;
+            }
+            q8_dec_cap_ = q8_dec;
         }
         slot_alloc_L_          = L;
         slot_alloc_ir_ops_     = compiled.ir.ops.size();
@@ -2640,9 +2794,10 @@ private:
 
     bool ensure_decode_graph(const CompiledIR& compiled, bool with_argmax) {
         if (std::getenv("LLMOO_ROCM_NO_GRAPH") != nullptr) return false;
+        refresh_kernel_choices(compiled);
         hipGraphExec_t& exec_ref  = with_argmax ? decode_graph_exec_argmax_ : decode_graph_exec_logits_;
         hipGraph_t&     graph_ref = with_argmax ? decode_graph_argmax_      : decode_graph_logits_;
-        if (exec_ref && captured_ir_ops_ == compiled.ir.ops.size()) return true;
+        if (exec_ref && captured_ir_ops_ == compiled.ir.ops.size() && captured_kc_hash_ == kc_hash_) return true;
 
         if (exec_ref)  { (void)hipGraphExecDestroy(exec_ref); exec_ref  = nullptr; }
         if (graph_ref) { (void)hipGraphDestroy(graph_ref);    graph_ref = nullptr; }
@@ -2663,7 +2818,8 @@ private:
             exec_ref  = nullptr;
             return false;
         }
-        captured_ir_ops_ = compiled.ir.ops.size();
+        captured_ir_ops_  = compiled.ir.ops.size();
+        captured_kc_hash_ = kc_hash_;
         return true;
     }
 
@@ -2895,6 +3051,7 @@ private:
     }
 
     bool preallocate_decode_scratch(const CompiledIR& compiled) {
+        refresh_kernel_choices(compiled);
         size_t max_sk_elems = 0;
         const auto hw = st_quant_hw_info();
         for (const auto& op : compiled.ir.ops) {
@@ -2905,6 +3062,10 @@ private:
             if (w->has_st_quant()) {
                 const int blk = st_quant::st_quant_is_fp8(w->st_q.format) ? 16 : 32;
                 sk = rocm_st_quant::choose_st_splitk(hw, w->out_dim, w->in_dim, blk);
+            } else if (const std::string* kv = kernel_for_node(op, 1)) {
+                if (*kv == "rocm.gemv.splitk2")      sk = 2;
+                else if (*kv == "rocm.gemv.splitk4") sk = 4;
+                else if (*kv == "rocm.gemv.splitk8") sk = 8;
             } else {
                 sk = gemv_splitk_factor(w->out_dim, w->in_dim, w->type);
             }
@@ -2918,14 +3079,15 @@ private:
         return true;
     }
 
-    bool run_decode_graph_or_eager(const CompiledIR& compiled, bool run_argmax) {
-        if (ensure_decode_graph(compiled, run_argmax)) {
+    bool run_decode_graph_or_eager(const CompiledIR& compiled, bool run_argmax,
+                                   std::vector<double>* out_step_us = nullptr) {
+        if (!out_step_us && ensure_decode_graph(compiled, run_argmax)) {
             hipGraphExec_t exec = run_argmax ? decode_graph_exec_argmax_ : decode_graph_exec_logits_;
             LLMOO_HIP_CHECK(hipGraphLaunch(exec, stream_));
             return true;
         }
         if (!preallocate_decode_scratch(compiled)) return false;
-        return emit_decode_plan(compiled, run_argmax);
+        return emit_decode_plan(compiled, run_argmax, out_step_us);
     }
 
     // Helper: dequantize a row slice [r0, r0+rc) of weight w into dst_f16 on the chosen stream.
@@ -3026,12 +3188,13 @@ private:
             return true;
         }
 
-        const size_t max_tile_elems = prefill_f16_tile_elems(L, w->in_dim, w->out_dim);
+        const std::string* kv = kernel_for_weight(w, L);
+        const size_t max_tile_elems = prefill_f16_tile_elems_for(kv, L, w->in_dim, w->out_dim);
         const int chunk_rows = balanced_chunk_rows(w->out_dim, w->in_dim, max_tile_elems);
         const int n_chunks = (w->out_dim + chunk_rows - 1) / chunk_rows;
         const size_t w_elems_per_slot = static_cast<size_t>(chunk_rows) * static_cast<size_t>(w->in_dim);
         const size_t c_elems_per_chunk = static_cast<size_t>(chunk_rows) * static_cast<size_t>(L);
-        const bool use_2stream = enable_two_stream_ && (n_chunks >= 2) && (dequant_stream_ != nullptr);
+        const bool use_2stream = prefill_use_2stream_for(kv, n_chunks);
 
         if (!ensure_w_f16_tile_buf(w_elems_per_slot, use_2stream ? 2 : 1)) return false;
         if (!ensure_tmp_f16_buf(c_elems_per_chunk)) return false;
@@ -3149,11 +3312,12 @@ private:
                                 HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
             return true;
         }
-        const size_t max_tile_elems = prefill_f16_tile_elems(L, w->in_dim, w->out_dim);
+        const std::string* kv = kernel_for_weight(w, L);
+        const size_t max_tile_elems = prefill_f16_tile_elems_for(kv, L, w->in_dim, w->out_dim);
         const int chunk_rows = balanced_chunk_rows(w->out_dim, w->in_dim, max_tile_elems);
         const int n_chunks   = (w->out_dim + chunk_rows - 1) / chunk_rows;
         const size_t w_elems = static_cast<size_t>(chunk_rows) * static_cast<size_t>(w->in_dim);
-        const bool use_2stream = enable_two_stream_ && (n_chunks >= 2) && (dequant_stream_ != nullptr);
+        const bool use_2stream = prefill_use_2stream_for(kv, n_chunks);
         if (!ensure_w_f16_tile_buf(w_elems, use_2stream ? 2 : 1)) return false;
 
         if (!use_2stream) {
@@ -3316,7 +3480,9 @@ private:
                            L, sh.n_head, sh.n_head_kv, sh.head_dim, n_past, sh.scale, sh.ring_len);
     }
 
-    bool emit_decode_plan(const CompiledIR& compiled, bool with_argmax) {
+    bool emit_decode_plan(const CompiledIR& compiled, bool with_argmax,
+                          std::vector<double>* out_step_us = nullptr) {
+        refresh_kernel_choices(compiled);
         const auto& ops  = compiled.ir.ops;
         const auto& plan = compiled.exec_plan;
         std::string q8_ready_slot;
@@ -3355,12 +3521,24 @@ private:
                 if (q8_ready_slot == out_slot) { q8_ready_slot.clear(); q8_has_sum = false; }
                 return true;
             }
-            const int warps = gemv_warps_per_block(w->out_dim);
+            const std::string* kv = kernel_for_node(node, 1);
+            int kv_warps = 0, kv_rows = 0, kv_sk = 0;
+            if (kv) {
+                if (*kv == "rocm.gemv.w1")           { kv_warps = 1; kv_rows = 1; kv_sk = 1; }
+                else if (*kv == "rocm.gemv.w2")      { kv_warps = 2; kv_rows = 1; kv_sk = 1; }
+                else if (*kv == "rocm.gemv.w4")      { kv_warps = 4; kv_rows = 1; kv_sk = 1; }
+                else if (*kv == "rocm.gemv.row2")    { kv_rows = 2; kv_sk = 1; }
+                else if (*kv == "rocm.gemv.row4")    { kv_rows = 4; kv_sk = 1; }
+                else if (*kv == "rocm.gemv.splitk2") { kv_sk = 2; }
+                else if (*kv == "rocm.gemv.splitk4") { kv_sk = 4; }
+                else if (*kv == "rocm.gemv.splitk8") { kv_sk = 8; }
+            }
+            const int warps = (kv_warps > 0) ? kv_warps : gemv_warps_per_block(w->out_dim);
             const int grid  = (w->out_dim + warps - 1) / warps;
 
-            // CU-aware Split-K for skinny projections (out_dim < 2*CUs, in_dim >= 2048)
+            // CU-aware Split-K for skinny projections (out_dim < 2*CUs, in_dim >= 2048), or Pass 7 override
             const int sk = quant_type_supported_decode(w->type, w->in_dim)
-                               ? gemv_splitk_factor(w->out_dim, w->in_dim, w->type)
+                               ? ((kv_sk > 0) ? kv_sk : gemv_splitk_factor(w->out_dim, w->in_dim, w->type))
                                : 1;
             if (sk >= 2 && d_gemv_splitk_buf_ &&
                 static_cast<size_t>(sk) * static_cast<size_t>(w->out_dim) <= d_gemv_splitk_elems_) {
@@ -3402,7 +3580,8 @@ private:
 
             if (w->type == cuda_detail::GgmlTensorType::Q8_0) {
                 ensure_q8_act(node.in0, w->in_dim, /*need_sum=*/false);
-                if (w->out_dim >= cu_count_ * 16) {
+                const bool use_row4 = (kv_rows == 4) || (kv_rows == 0 && w->out_dim >= cu_count_ * 16);
+                if (use_row4) {
                     const int grid4 = (w->out_dim + 15) / 16;
                     if (residual) {
                         hipLaunchKernelGGL(rocm_kernels::gemv_q8_0_q8_1_blk32_4row_res_kernel,
@@ -3429,7 +3608,8 @@ private:
                                    w->d_raw, b_ptr, residual, cur_qs, cur_d, d_act_s_, out_ptr, w->out_dim, w->in_dim);
             } else if (w->type == cuda_detail::GgmlTensorType::Q5_0) {
                 ensure_q8_act(node.in0, w->in_dim, /*need_sum=*/false);
-                if (w->out_dim >= cu_count_ * 8) {
+                const bool use_row2 = (kv_rows == 2) || (kv_rows == 0 && w->out_dim >= cu_count_ * 8);
+                if (use_row2) {
                     const int grid2 = (w->out_dim + warps * 2 - 1) / (warps * 2);
                     hipLaunchKernelGGL(rocm_kernels::gemv_q5_0_q8_1_2row_kernel,
                                        dim3(grid2), dim3(warps * 32), 0, stream_,
@@ -3441,7 +3621,8 @@ private:
                 }
             } else if (w->type == cuda_detail::GgmlTensorType::Q4_K) {
                 ensure_q8_act(node.in0, w->in_dim, /*need_sum=*/true);
-                if (w->out_dim >= cu_count_ * 8) {
+                const bool use_row2 = (kv_rows == 2) || (kv_rows == 0 && w->out_dim >= cu_count_ * 8);
+                if (use_row2) {
                     const int grid2 = (w->out_dim + warps * 2 - 1) / (warps * 2);
                     hipLaunchKernelGGL(rocm_kernels::gemv_q4_k_q8_1_kernel,
                                        dim3(grid2), dim3(warps * 32), 0, stream_,
@@ -3472,7 +3653,40 @@ private:
         const int cfg_hd   = cfg_.get_int("head_dim", 0);
         const int head_dim = (cfg_hd > 0) ? cfg_hd : (cfg_.get_int("n_embd", 0) / std::max(1, cfg_.get_int("n_head", 1)));
 
+        const bool do_step_ev = (out_step_us != nullptr && !plan.empty());
+        struct DecodeEventPoolGuard {
+            std::vector<hipEvent_t> evs;
+            ~DecodeEventPoolGuard() {
+                for (auto e : evs) if (e) (void)hipEventDestroy(e);
+            }
+        } ev_pool;
+        std::vector<std::pair<size_t, size_t>> step_spans;
+        if (do_step_ev) {
+            ev_pool.evs.resize(plan.size() + 1u, nullptr);
+            for (auto& e : ev_pool.evs) (void)hipEventCreate(&e);
+            step_spans.reserve(plan.size());
+            (void)hipEventRecord(ev_pool.evs[0], stream_);
+        }
+        struct DecodeStepEventGuard {
+            bool active;
+            size_t s_begin;
+            size_t& s_cur;
+            hipStream_t stream;
+            std::vector<hipEvent_t>& evs;
+            std::vector<std::pair<size_t, size_t>>& spans;
+            ~DecodeStepEventGuard() {
+                if (active) {
+                    const size_t idx = spans.size();
+                    if (idx + 1u < evs.size()) {
+                        (void)hipEventRecord(evs[idx + 1u], stream);
+                        spans.emplace_back(s_begin, s_cur);
+                    }
+                }
+            }
+        };
+
         for (size_t si = 0; si < plan.size(); ++si) {
+            DecodeStepEventGuard step_guard{do_step_ev, si, si, stream_, ev_pool.evs, step_spans};
             const auto& step = plan[si];
 
             // ----------------------------------------------------------------
@@ -3777,7 +3991,9 @@ private:
                     }
                     continue;
                 }
-                if (wq && wk && wv &&
+                bool unfuse_qkv = false;
+                const int qkv_w_ovr = decode_fused_warps_override(kernel_for_node(nq, 1), unfuse_qkv);
+                if (!unfuse_qkv && wq && wk && wv &&
                     !wq->has_st_quant() && !wk->has_st_quant() && !wv->has_st_quant() &&
                     wq->in_dim == wk->in_dim && wq->in_dim == wv->in_dim &&
                     quant_type_supported_decode(wq->type, wq->in_dim) &&
@@ -3789,7 +4005,7 @@ private:
                     const bool need_sum = quant_needs_x_sum(wq->type) || quant_needs_x_sum(wk->type) || quant_needs_x_sum(wv->type);
                     ensure_q8_act(nq.in0, wq->in_dim, need_sum);
                     const int total_rows = wq->out_dim + wk->out_dim + wv->out_dim;
-                    const int warps      = gemv_warps_per_block(total_rows);
+                    const int warps      = (qkv_w_ovr > 0) ? qkv_w_ovr : gemv_warps_per_block(total_rows);
                     const int grid       = (total_rows + warps - 1) / warps;
 
                     if (wq->type == wk->type && wk->type == wv->type) {
@@ -3885,14 +4101,14 @@ private:
                     if (q8_ready_slot == ns.out) { q8_ready_slot.clear(); q8_has_sum = false; }
                     continue;
                 }
+                bool unfuse_gu = false;
+                const int gu_w_ovr = decode_fused_warps_override(kernel_for_node(ng, 1), unfuse_gu);
                 if (wg && wu && !wg->has_st_quant() && !wu->has_st_quant() &&
                     wg->in_dim == wu->in_dim && wg->out_dim == wu->out_dim &&
                     quant_type_supported_decode(wg->type, wg->in_dim) &&
                     quant_type_supported_decode(wu->type, wu->in_dim)) {
                     const float* bg = (!ng.bias.empty() && find_weight(ng.bias)) ? find_weight(ng.bias)->d_f32 : nullptr;
                     const float* bu = (!nu.bias.empty() && find_weight(nu.bias)) ? find_weight(nu.bias)->d_f32 : nullptr;
-                    const bool need_sum = quant_needs_x_sum(wg->type) || quant_needs_x_sum(wu->type);
-                    ensure_q8_act(ng.in0, wg->in_dim, need_sum);
 
                     if (wg->type == cuda_detail::GgmlTensorType::Q8_0 &&
                         wu->type == cuda_detail::GgmlTensorType::Q8_0) {
@@ -3911,6 +4127,7 @@ private:
                             }
                         }
                         if (next_consumes_q8_no_sum && (wg->out_dim & 31) == 0 && wg->out_dim >= 2048) {
+                            ensure_q8_act(ng.in0, wg->in_dim, /*need_sum=*/false);
                             const int n_out_blks = wg->out_dim >> 5;
                             int8_t* dst_qs = (cur_qs == d_act_qs_) ? d_act_qs2_ : d_act_qs_;
                             float*  dst_d  = (cur_d  == d_act_d_)  ? d_act_d2_  : d_act_d_;
@@ -3923,8 +4140,11 @@ private:
                             cur_d  = dst_d;
                             q8_ready_slot = ns.out;
                             q8_has_sum    = false;
-                        } else {
-                            const int warps = gemv_warps_per_block(wg->out_dim);
+                            continue;
+                        }
+                        if (!unfuse_gu) {
+                            ensure_q8_act(ng.in0, wg->in_dim, /*need_sum=*/false);
+                            const int warps = (gu_w_ovr > 0) ? gu_w_ovr : gemv_warps_per_block(wg->out_dim);
                             const int grid  = (wg->out_dim + warps - 1) / warps;
                             if (is_geglu) {
                                 hipLaunchKernelGGL(rocm_kernels::fused_gate_up_geglu_q8_0_q8_1_blk32_kernel,
@@ -3938,48 +4158,50 @@ private:
                                                    cur_qs, cur_d, slot_bufs_.at(ns.out), wg->out_dim, wg->in_dim);
                             }
                             if (q8_ready_slot == ns.out) { q8_ready_slot.clear(); q8_has_sum = false; }
+                            continue;
                         }
-                        continue;
-                    }
-
-                    const int warps = gemv_warps_per_block(wg->out_dim);
-                    const int grid  = (wg->out_dim + warps - 1) / warps;
-                    if (wg->type == wu->type) {
-                        auto launch_homog = [&](auto tag_qtype) {
-                            constexpr int QT = decltype(tag_qtype)::value;
+                    } else if (!unfuse_gu) {
+                        const bool need_sum = quant_needs_x_sum(wg->type) || quant_needs_x_sum(wu->type);
+                        ensure_q8_act(ng.in0, wg->in_dim, need_sum);
+                        const int warps = (gu_w_ovr > 0) ? gu_w_ovr : gemv_warps_per_block(wg->out_dim);
+                        const int grid  = (wg->out_dim + warps - 1) / warps;
+                        if (wg->type == wu->type) {
+                            auto launch_homog = [&](auto tag_qtype) {
+                                constexpr int QT = decltype(tag_qtype)::value;
+                                if (is_geglu) {
+                                    hipLaunchKernelGGL((rocm_kernels::fused_gate_up_quant_q8_1_kernel<QT, true>),
+                                                       dim3(grid), dim3(warps * 32), 0, stream_,
+                                                       wg->d_raw, bg, wu->d_raw, bu,
+                                                       cur_qs, cur_d, d_act_s_, slot_bufs_.at(ns.out), wg->out_dim, wg->in_dim);
+                                } else {
+                                    hipLaunchKernelGGL((rocm_kernels::fused_gate_up_quant_q8_1_kernel<QT, false>),
+                                                       dim3(grid), dim3(warps * 32), 0, stream_,
+                                                       wg->d_raw, bg, wu->d_raw, bu,
+                                                       cur_qs, cur_d, d_act_s_, slot_bufs_.at(ns.out), wg->out_dim, wg->in_dim);
+                                }
+                            };
+                            if (wg->type == cuda_detail::GgmlTensorType::Q4_0)      launch_homog(std::integral_constant<int, rocm_kernels::QK_Q4_0>{});
+                            else if (wg->type == cuda_detail::GgmlTensorType::Q5_0) launch_homog(std::integral_constant<int, rocm_kernels::QK_Q5_0>{});
+                            else if (wg->type == cuda_detail::GgmlTensorType::Q4_K) launch_homog(std::integral_constant<int, rocm_kernels::QK_Q4_K>{});
+                            else                                                    launch_homog(std::integral_constant<int, rocm_kernels::QK_Q6_K>{});
+                        } else {
                             if (is_geglu) {
-                                hipLaunchKernelGGL((rocm_kernels::fused_gate_up_quant_q8_1_kernel<QT, true>),
+                                hipLaunchKernelGGL(rocm_kernels::fused_gate_up_mixed_quant_q8_1_kernel<true>,
                                                    dim3(grid), dim3(warps * 32), 0, stream_,
-                                                   wg->d_raw, bg, wu->d_raw, bu,
+                                                   ggml_type_to_quant_kind(wg->type), wg->d_qs, wg->d_scales, wg->d_raw, bg,
+                                                   ggml_type_to_quant_kind(wu->type), wu->d_qs, wu->d_scales, wu->d_raw, bu,
                                                    cur_qs, cur_d, d_act_s_, slot_bufs_.at(ns.out), wg->out_dim, wg->in_dim);
                             } else {
-                                hipLaunchKernelGGL((rocm_kernels::fused_gate_up_quant_q8_1_kernel<QT, false>),
+                                hipLaunchKernelGGL(rocm_kernels::fused_gate_up_mixed_quant_q8_1_kernel<false>,
                                                    dim3(grid), dim3(warps * 32), 0, stream_,
-                                                   wg->d_raw, bg, wu->d_raw, bu,
+                                                   ggml_type_to_quant_kind(wg->type), wg->d_qs, wg->d_scales, wg->d_raw, bg,
+                                                   ggml_type_to_quant_kind(wu->type), wu->d_qs, wu->d_scales, wu->d_raw, bu,
                                                    cur_qs, cur_d, d_act_s_, slot_bufs_.at(ns.out), wg->out_dim, wg->in_dim);
                             }
-                        };
-                        if (wg->type == cuda_detail::GgmlTensorType::Q4_0)      launch_homog(std::integral_constant<int, rocm_kernels::QK_Q4_0>{});
-                        else if (wg->type == cuda_detail::GgmlTensorType::Q5_0) launch_homog(std::integral_constant<int, rocm_kernels::QK_Q5_0>{});
-                        else if (wg->type == cuda_detail::GgmlTensorType::Q4_K) launch_homog(std::integral_constant<int, rocm_kernels::QK_Q4_K>{});
-                        else                                                    launch_homog(std::integral_constant<int, rocm_kernels::QK_Q6_K>{});
-                    } else {
-                        if (is_geglu) {
-                            hipLaunchKernelGGL(rocm_kernels::fused_gate_up_mixed_quant_q8_1_kernel<true>,
-                                               dim3(grid), dim3(warps * 32), 0, stream_,
-                                               ggml_type_to_quant_kind(wg->type), wg->d_qs, wg->d_scales, wg->d_raw, bg,
-                                               ggml_type_to_quant_kind(wu->type), wu->d_qs, wu->d_scales, wu->d_raw, bu,
-                                               cur_qs, cur_d, d_act_s_, slot_bufs_.at(ns.out), wg->out_dim, wg->in_dim);
-                        } else {
-                            hipLaunchKernelGGL(rocm_kernels::fused_gate_up_mixed_quant_q8_1_kernel<false>,
-                                               dim3(grid), dim3(warps * 32), 0, stream_,
-                                               ggml_type_to_quant_kind(wg->type), wg->d_qs, wg->d_scales, wg->d_raw, bg,
-                                               ggml_type_to_quant_kind(wu->type), wu->d_qs, wu->d_scales, wu->d_raw, bu,
-                                               cur_qs, cur_d, d_act_s_, slot_bufs_.at(ns.out), wg->out_dim, wg->in_dim);
                         }
+                        if (q8_ready_slot == ns.out) { q8_ready_slot.clear(); q8_has_sum = false; }
+                        continue;
                     }
-                    if (q8_ready_slot == ns.out) { q8_ready_slot.clear(); q8_has_sum = false; }
-                    continue;
                 }
                 if (!launch_gemv(ng) || !launch_gemv(nu)) return false;
                 const int n = compiled.slot_feature_dims.at(ns.out);
@@ -4495,6 +4717,21 @@ private:
             hipLaunchKernelGGL(rocm_kernels::argmax_stage2_kernel, dim3(1), dim3(256), 0, stream_,
                                d_arg_vals_, d_arg_idxs_, 256, d_dec_out_tok_);
         }
+        if (do_step_ev) {
+            LLMOO_HIP_CHECK(hipStreamSynchronize(stream_));
+            if (out_step_us->size() < plan.size()) out_step_us->assign(plan.size(), 0.0);
+            for (size_t k = 0; k < step_spans.size(); ++k) {
+                float ms = 0.0f;
+                (void)hipEventElapsedTime(&ms, ev_pool.evs[k], ev_pool.evs[k + 1u]);
+                const size_t s0  = step_spans[k].first;
+                const size_t s1  = step_spans[k].second;
+                const size_t cnt = (s1 >= s0) ? (s1 - s0 + 1u) : 1u;
+                const double each_us = (static_cast<double>(ms) * 1000.0) / static_cast<double>(cnt);
+                for (size_t s = s0; s <= s1 && s < plan.size(); ++s) {
+                    (*out_step_us)[s] += each_us;
+                }
+            }
+        }
         return true;
     }
 
@@ -4506,13 +4743,22 @@ private:
         return !use_wmma_i8_ || (L >= 64);
     }
 
+    bool use_fp16_wmma_for_q8_weight(const DeviceWeight* w, int L) const {
+        const std::string* kv = kernel_for_weight(w, L);
+        if (kernel_is_fp16wmma(kv))    return true;
+        if (kernel_is_q8_int_gemm(kv)) return false;
+        return should_use_fp16_wmma_for_q8_prefill(L);
+    }
+
     bool run_prefill_plan(const CompiledIR&                     compiled,
                           int                                   L,
                           int                                   n_past,
                           bool                                  run_argmax,
                           bool                                  keep_all_logits,
                           std::unordered_map<std::string, int>* slot_rows_ptr = nullptr,
-                          int                                   batch_B       = 1) {
+                          int                                   batch_B       = 1,
+                          std::vector<double>*                  out_step_us   = nullptr) {
+        refresh_kernel_choices(compiled);
         const auto& ops      = compiled.ir.ops;
         const auto& plan     = compiled.exec_plan;
         const int   slice_op = (keep_all_logits || slot_rows_ptr != nullptr) ? -1 : compiled.prefill_last_token_slice_op;
@@ -4565,12 +4811,45 @@ private:
                 return true;
             }
             if (w->type == cuda_detail::GgmlTensorType::Q8_0) {
-                return should_use_fp16_wmma_for_q8_prefill(curL_chk);
+                return use_fp16_wmma_for_q8_weight(w, curL_chk);
             }
             return false;
         };
 
+        const bool do_step_ev = (out_step_us != nullptr && !plan.empty());
+        struct PrefillEventPoolGuard {
+            std::vector<hipEvent_t> evs;
+            ~PrefillEventPoolGuard() {
+                for (auto e : evs) if (e) (void)hipEventDestroy(e);
+            }
+        } ev_pool;
+        std::vector<std::pair<size_t, size_t>> step_spans;
+        if (do_step_ev) {
+            ev_pool.evs.resize(plan.size() + 1u, nullptr);
+            for (auto& e : ev_pool.evs) (void)hipEventCreate(&e);
+            step_spans.reserve(plan.size());
+            (void)hipEventRecord(ev_pool.evs[0], stream_);
+        }
+        struct PrefillStepEventGuard {
+            bool active;
+            size_t s_begin;
+            size_t& s_cur;
+            hipStream_t stream;
+            std::vector<hipEvent_t>& evs;
+            std::vector<std::pair<size_t, size_t>>& spans;
+            ~PrefillStepEventGuard() {
+                if (active) {
+                    const size_t idx = spans.size();
+                    if (idx + 1u < evs.size()) {
+                        (void)hipEventRecord(evs[idx + 1u], stream);
+                        spans.emplace_back(s_begin, s_cur);
+                    }
+                }
+            }
+        };
+
         for (size_t si = 0; si < plan.size(); ++si) {
+            PrefillStepEventGuard step_guard{do_step_ev, si, si, stream_, ev_pool.evs, step_spans};
             const auto& step = plan[si];
 
             if (slice_op >= 0 && step.op_begin == slice_op && cur_L > 1) {
@@ -4875,7 +5154,7 @@ private:
                      w->type == cuda_detail::GgmlTensorType::Q4_K ||
                      w->type == cuda_detail::GgmlTensorType::Q6_K ||
                      w->type == cuda_detail::GgmlTensorType::F16  ||
-                     (w->type == cuda_detail::GgmlTensorType::Q8_0 && should_use_fp16_wmma_for_q8_prefill(op_L)))) {
+                     (w->type == cuda_detail::GgmlTensorType::Q8_0 && use_fp16_wmma_for_q8_weight(w, op_L)))) {
                     if (!run_prefill_linear_fp16_wmma(w, b_ptr, nl.in0, slot_bufs_.at(nl.in0), p_out, op_L, /*beta=*/1.0f)) {
                         return false;
                     }
@@ -4918,12 +5197,15 @@ private:
                     if (prefill_f16_slot_ == nq.out || prefill_f16_slot_ == nk.out || prefill_f16_slot_ == nv.out) prefill_f16_slot_.clear();
                     continue;
                 }
+                const std::string* qkv_kv = wq ? kernel_for_weight(wq, op_L) : nullptr;
+                const bool qkv_want_128 = kernel_is(qkv_kv, "rocm.q8gemm.wmma128") || kernel_is(qkv_kv, "rocm.q8gemm.sdot128");
                 if (op_L > 1 && wq && wk && wv &&
+                    !qkv_want_128 &&
                     !wq->has_st_quant() && !wk->has_st_quant() && !wv->has_st_quant() &&
                     wq->type == cuda_detail::GgmlTensorType::Q8_0 &&
                     wk->type == cuda_detail::GgmlTensorType::Q8_0 &&
                     wv->type == cuda_detail::GgmlTensorType::Q8_0 &&
-                    !should_use_fp16_wmma_for_q8_prefill(op_L) &&
+                    !use_fp16_wmma_for_q8_weight(wq, op_L) &&
                     (wq->in_dim & 31) == 0 &&
                     (wq->out_dim & 63) == 0 && (wk->out_dim & 63) == 0 && (wv->out_dim & 63) == 0) {
                     ensure_prefill_q8_act(nq.in0, slot_bufs_.at(nq.in0), op_L, wq->in_dim, /*need_s=*/false);
@@ -4932,7 +5214,8 @@ private:
                     const float* bv = (!nv.bias.empty() && find_weight(nv.bias)) ? find_weight(nv.bias)->d_f32 : nullptr;
                     const int tot_qkv = wq->out_dim + wk->out_dim + wv->out_dim;
                     dim3 grid(tot_qkv >> 6, (op_L + 63) / 64);
-                    if (use_wmma_i8_) {
+                    const bool qkv_use_wmma = use_wmma_i8_ && !kernel_is(qkv_kv, "rocm.q8gemm.sdot64");
+                    if (qkv_use_wmma) {
                         hipLaunchKernelGGL(rocm_kernels::fused_qkv_gemm_q8_0_q8_1_wmma_64x64_kernel,
                                            grid, dim3(128), 0, stream_,
                                            wq->d_qs, wq->d_scales, bq, wq->out_dim,
@@ -4959,7 +5242,7 @@ private:
                 // Packed single-GEMM FP16 WMMA for quantized Q+K+V (including st_quant FP8 & large-M Affine!)
                 auto is_dq_quant = [&](const DeviceWeight* w) {
                     return w && ((w->has_st_quant() && !st_quant_use_mmq(w, op_L)) ||
-                                 w->type == cuda_detail::GgmlTensorType::Q8_0 ||
+                                 (w->type == cuda_detail::GgmlTensorType::Q8_0 && !kernel_is_q8_int_gemm(kernel_for_weight(w, op_L))) ||
                                  w->type == cuda_detail::GgmlTensorType::Q4_0 ||
                                  w->type == cuda_detail::GgmlTensorType::Q5_0 ||
                                  w->type == cuda_detail::GgmlTensorType::Q4_K ||
@@ -4969,7 +5252,7 @@ private:
                     wq->in_dim == wk->in_dim && wq->in_dim == wv->in_dim) {
                     const int tot_rows = wq->out_dim + wk->out_dim + wv->out_dim;
                     const size_t tot_w_elems = static_cast<size_t>(tot_rows) * static_cast<size_t>(wq->in_dim);
-                    const size_t tile_lim    = prefill_f16_tile_elems(op_L, wq->in_dim, tot_rows);
+                    const size_t tile_lim    = prefill_f16_tile_elems_for(qkv_kv, op_L, wq->in_dim, tot_rows);
                     if (tot_w_elems <= tile_lim) {
                         if (!ensure_prefill_f16_act(nq.in0, slot_bufs_.at(nq.in0), op_L, wq->in_dim)) return false;
                         if (!ensure_w_f16_tile_buf(tot_w_elems, 1)) return false;
@@ -5095,11 +5378,12 @@ private:
                                          wg->in_dim == wu->in_dim && wg->out_dim == wu->out_dim &&
                                          !(wg->type == cuda_detail::GgmlTensorType::Q8_0 &&
                                            wu->type == cuda_detail::GgmlTensorType::Q8_0 &&
-                                           !should_use_fp16_wmma_for_q8_prefill(op_L));
+                                           !(use_fp16_wmma_for_q8_weight(wg, op_L) && use_fp16_wmma_for_q8_weight(wu, op_L)));
                 if (use_fp16_gu) {
                     const size_t tot_w_elems = 2u * static_cast<size_t>(wg->out_dim) * static_cast<size_t>(wg->in_dim);
                     const bool emit_f16_down = next_step_uses_fp16_wmma(si + 1, ns.out, op_L);
-                    if (tot_w_elems <= prefill_f16_tile_elems(op_L, wg->in_dim, wg->out_dim * 2)) {
+                    const std::string* gu_kv = kernel_for_weight(wg, op_L);
+                    if (tot_w_elems <= prefill_f16_tile_elems_for(gu_kv, op_L, wg->in_dim, wg->out_dim * 2)) {
                         if (!ensure_prefill_f16_act(ng.in0, slot_bufs_.at(ng.in0), op_L, wg->in_dim)) return false;
                         if (!ensure_w_f16_tile_buf(tot_w_elems, 1)) return false;
                         const size_t gu_elems = static_cast<size_t>(op_L) * static_cast<size_t>(wg->out_dim * 2);
@@ -5231,7 +5515,7 @@ private:
                     const auto& next = ops[static_cast<size_t>(oi + 1)];
                     if (next.op == OpType::LINEAR && next.in0 == node.out) {
                         const DeviceWeight* nw = find_weight(next.weight);
-                        if (nw && !nw->has_st_quant() && nw->type == cuda_detail::GgmlTensorType::Q8_0 && !should_use_fp16_wmma_for_q8_prefill(op_L)) {
+                        if (nw && !nw->has_st_quant() && nw->type == cuda_detail::GgmlTensorType::Q8_0 && !use_fp16_wmma_for_q8_weight(nw, op_L)) {
                             allow_q8_only = true;
                         } else if (nw && op_L > 1 &&
                                    ((nw->has_st_quant() && !st_quant_use_mmq(nw, op_L)) ||
@@ -5240,7 +5524,7 @@ private:
                                     nw->type == cuda_detail::GgmlTensorType::Q4_K ||
                                     nw->type == cuda_detail::GgmlTensorType::Q6_K ||
                                     nw->type == cuda_detail::GgmlTensorType::F16  ||
-                                    (nw->type == cuda_detail::GgmlTensorType::Q8_0 && should_use_fp16_wmma_for_q8_prefill(op_L)))) {
+                                    (nw->type == cuda_detail::GgmlTensorType::Q8_0 && use_fp16_wmma_for_q8_weight(nw, op_L)))) {
                             emit_f16_next = true;
                         }
                     }
@@ -5263,6 +5547,21 @@ private:
                                slot_bufs_.at("logits") + last_row * static_cast<size_t>(n_vocab), n_vocab, d_arg_vals_, d_arg_idxs_);
             hipLaunchKernelGGL(rocm_kernels::argmax_stage2_kernel, dim3(1), dim3(256), 0, stream_,
                                d_arg_vals_, d_arg_idxs_, 256, d_dec_out_tok_);
+        }
+        if (do_step_ev) {
+            LLMOO_HIP_CHECK(hipStreamSynchronize(stream_));
+            if (out_step_us->size() < plan.size()) out_step_us->assign(plan.size(), 0.0);
+            for (size_t k = 0; k < step_spans.size(); ++k) {
+                float ms = 0.0f;
+                (void)hipEventElapsedTime(&ms, ev_pool.evs[k], ev_pool.evs[k + 1u]);
+                const size_t s0  = step_spans[k].first;
+                const size_t s1  = step_spans[k].second;
+                const size_t cnt = (s1 >= s0) ? (s1 - s0 + 1u) : 1u;
+                const double each_us = (static_cast<double>(ms) * 1000.0) / static_cast<double>(cnt);
+                for (size_t s = s0; s <= s1 && s < plan.size(); ++s) {
+                    (*out_step_us)[s] += each_us;
+                }
+            }
         }
         if (rocm_profile_enabled_ && L > 1) {
             (void)hipStreamSynchronize(stream_);
@@ -5428,6 +5727,9 @@ private:
                 }
 
                 if (w->type == cuda_detail::GgmlTensorType::Q8_0 && (w->in_dim & 31) == 0) {
+                    const std::string* q8_kv = (L > 1) ? kernel_for_weight(w, L) : nullptr;
+                    const bool force_fp16    = kernel_is_fp16wmma(q8_kv);
+                    const bool force_q8gemm  = kernel_is_q8_int_gemm(q8_kv);
                     if (L == 1) {
                         ensure_prefill_q8_act(node.in0, x_ptr, 1, w->in_dim, /*need_s=*/false);
                         if (w->out_dim >= cu_count_ * 16) {
@@ -5442,23 +5744,25 @@ private:
                                                dim3(grid_mv), dim3(warps * 32), 0, stream_,
                                                w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, w->out_dim, w->in_dim);
                         }
-                    } else if (should_use_fp16_wmma_for_q8_prefill(L)) {
+                    } else if (force_fp16 || (!force_q8gemm && should_use_fp16_wmma_for_q8_prefill(L))) {
                         if (!run_prefill_linear_fp16_wmma(w, b_ptr, node.in0, x_ptr, y_ptr, L, 0.0f)) return false;
                     } else {
                         ensure_prefill_q8_act(node.in0, x_ptr, L, w->in_dim, /*need_s=*/false);
-                        if (use_wmma_i8_) {
-                            if (w->out_dim >= 1024 && L >= 64) {
-                                dim3 grid((w->out_dim + 127) / 128, (L + 63) / 64);
-                                hipLaunchKernelGGL(rocm_kernels::gemm_q8_0_q8_1_wmma_128x64_kernel,
-                                                   grid, dim3(256), 0, stream_,
-                                                   w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, L, w->out_dim, w->in_dim);
-                            } else {
-                                dim3 grid((w->out_dim + 63) / 64, (L + 63) / 64);
-                                hipLaunchKernelGGL(rocm_kernels::gemm_q8_0_q8_1_wmma_64x64_kernel,
-                                                   grid, dim3(128), 0, stream_,
-                                                   w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, L, w->out_dim, w->in_dim);
-                            }
-                        } else if (w->out_dim >= 1024 && L >= 64) {
+                        const bool want_wmma128 = use_wmma_i8_ && (q8_kv && *q8_kv == "rocm.q8gemm.wmma128");
+                        const bool want_wmma64  = use_wmma_i8_ && (q8_kv && *q8_kv == "rocm.q8gemm.wmma64");
+                        const bool want_sdot128 = (q8_kv && *q8_kv == "rocm.q8gemm.sdot128");
+                        const bool want_sdot64  = (q8_kv && *q8_kv == "rocm.q8gemm.sdot64");
+                        if (want_wmma128 || (!force_q8gemm && use_wmma_i8_ && w->out_dim >= 1024 && L >= 64)) {
+                            dim3 grid((w->out_dim + 127) / 128, (L + 63) / 64);
+                            hipLaunchKernelGGL(rocm_kernels::gemm_q8_0_q8_1_wmma_128x64_kernel,
+                                               grid, dim3(256), 0, stream_,
+                                               w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, L, w->out_dim, w->in_dim);
+                        } else if (want_wmma64 || (!force_q8gemm && use_wmma_i8_)) {
+                            dim3 grid((w->out_dim + 63) / 64, (L + 63) / 64);
+                            hipLaunchKernelGGL(rocm_kernels::gemm_q8_0_q8_1_wmma_64x64_kernel,
+                                               grid, dim3(128), 0, stream_,
+                                               w->d_qs, w->d_scales, b_ptr, d_act_qs_, d_act_d_, y_ptr, L, w->out_dim, w->in_dim);
+                        } else if (want_sdot128 || (!want_sdot64 && w->out_dim >= 1024 && L >= 64)) {
                             dim3 grid((w->out_dim + 127) / 128, (L + 63) / 64);
                             hipLaunchKernelGGL(rocm_kernels::gemm_q8_0_q8_1_sdot4_128x64_kernel,
                                                grid, dim3(256), 0, stream_,
@@ -6171,6 +6475,7 @@ private:
         free_pair(d_act_qs2_, h_act_qs2_);
         free_pair(d_act_d2_,  h_act_d2_);
         q8_act_cap_ = 0;
+        q8_dec_cap_ = 0;
         free_pair(d_act_f16_, h_act_f16_);
         d_act_f16_elems_ = 0;
         for (int s = 0; s < 2; ++s) {
@@ -6265,6 +6570,7 @@ private:
     float*      d_act_d2_               = nullptr;
     void*       h_act_d2_               = nullptr;
     size_t      q8_act_cap_             = 0;
+    size_t      q8_dec_cap_             = 0;
 
     __half*     d_act_f16_              = nullptr;
     void*       h_act_f16_              = nullptr;
@@ -6343,6 +6649,13 @@ private:
     hipGraph_t     decode_graph_logits_      = nullptr;
     hipGraphExec_t decode_graph_exec_logits_ = nullptr;
     size_t         captured_ir_ops_          = 0;
+    uint64_t       captured_kc_hash_         = 0;
+
+    const OpNode*                                kc_ops_ptr_ = nullptr;
+    uint64_t                                     kc_hash_    = 0;
+    std::vector<std::vector<KernelChoice>>       kc_store_;
+    std::vector<int>                             kc_by_op_;
+    std::unordered_map<const DeviceWeight*, int> kc_by_weight_;
 };
 
 bool rocm_backend_load_parsed_views(Backend&                               backend,

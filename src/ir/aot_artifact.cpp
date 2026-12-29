@@ -716,6 +716,7 @@ nlohmann::json serialize_compiled_ir_json(const CompiledIR& c) {
         if (sh.eps != 0.0f)            sj["eps"]            = sh.eps;
         if (sh.softcap != 0.0f)        sj["softcap"]        = sh.softcap;
         if (sh.scale != 0.0f)          sj["scale"]          = sh.scale;
+        if (sh.weight_dtype != DType::UNKNOWN) sj["weight_dtype"] = dtype_name(sh.weight_dtype);
         shapes_j.push_back(std::move(sj));
     }
 
@@ -924,6 +925,9 @@ bool deserialize_compiled_ir_json(const nlohmann::json& j, CompiledIR& out, std:
             sh.eps       = sj.value("eps", 0.0f);
             sh.softcap   = sj.value("softcap", 0.0f);
             sh.scale     = sj.value("scale", 0.0f);
+            if (sj.contains("weight_dtype") && sj.at("weight_dtype").is_string()) {
+                (void)parse_dtype_str(sj.at("weight_dtype").get<std::string>(), sh.weight_dtype);
+            }
             c.op_shapes.push_back(std::move(sh));
         }
     }

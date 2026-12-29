@@ -3757,7 +3757,7 @@ public:
 #endif
 
     // ---- Fused Execution Plan Lowering (FusedQKV, FusedGateUpSwiGLU, FusedResidualNorm, FusedElemChain, ...) ----
-    void emit_fused_parallel_linears(int op_begin, int op_end) {
+    void emit_fused_parallel_linears(int op_begin, int op_end, const std::string* kv = nullptr) {
         const auto& ops = compiled.ir.ops;
         const auto& sl  = slots.at(ops[static_cast<size_t>(op_begin)].in0);
         const SsaVal& x = sl.ssa;
@@ -3786,7 +3786,11 @@ public:
             for (size_t k = 1; k < w_trans.size(); ++k) {
                 if (w_trans[k] != w_trans[0]) uniform_trans = false;
             }
-            if (concat_parallel_weights && uniform_trans) {
+            const bool use_concat =
+                (kv && *kv == "tpu.parallel_linear.concat") ? true :
+                (kv && *kv == "tpu.parallel_linear.split")  ? false :
+                                                              concat_parallel_weights;
+            if (use_concat && uniform_trans) {
                 // Optional legacy concat path (LLMOO_TPU_CONCAT_WEIGHTS=1)
                 const bool wt = w_trans[0];
                 SsaVal w_cat = mb.concatenate(ws, wt ? 1 : 0);
@@ -3847,15 +3851,16 @@ public:
             return;
         }
 
+        const std::string* step_kv = step.kernel_for(static_cast<int>(std::max<int64_t>(1, seq_len)));
         switch (step.kind) {
             case FusedStepKind::FusedQKV:
             case FusedStepKind::FusedParallelLinear:
-                emit_fused_parallel_linears(step.op_begin, step.op_end);
+                emit_fused_parallel_linears(step.op_begin, step.op_end, step_kv);
                 return;
             case FusedStepKind::FusedGateUpSwiGLU:
             case FusedStepKind::FusedGateUpGeGLU: {
                 // Fuse the two LINEARs into 1 combined TPU MXU GEMM, then SwiGLU/GeGLU
-                emit_fused_parallel_linears(step.op_begin, step.op_begin + 2);
+                emit_fused_parallel_linears(step.op_begin, step.op_begin + 2, step_kv);
                 EmitCtx ec{static_cast<size_t>(step.op_begin + 2)};
                 dispatch_op(*this, ops[static_cast<size_t>(step.op_begin + 2)], ec);
                 return;
@@ -4635,6 +4640,11 @@ uint64_t hash_compiled_ir(const CompiledIR& compiled) {
         hash_mix(h, static_cast<uint64_t>(st.kind));
         hash_mix(h, static_cast<uint64_t>(st.op_begin));
         hash_mix(h, static_cast<uint64_t>(st.op_end));
+        hash_mix(h, st.kernel_choices.size());
+        for (const auto& kc : st.kernel_choices) {
+            hash_mix(h, static_cast<uint64_t>(static_cast<uint32_t>(kc.m_max)));
+            hash_str(h, kc.id);
+        }
     }
     for (const auto& c : compiled.caches) {
         hash_str(h, c.name);
@@ -5201,6 +5211,15 @@ TargetCapabilities TpuBackend::capabilities() const {
     caps.fuse_elem_chain          = true;
     caps.allow_mixed_quant_fusion = true;
     caps.preferred_kv_dtype       = use_bf16_kv_ ? DType::BF16 : DType::F32;
+    // TPU 原生保持 Q8_0 设备端 INT8 反量化 MXU，其余量化格式在宿主端展开为 BF16
+    caps.fast_quant_mask          = dtype_bit(DType::F32) | dtype_bit(DType::BF16) |
+                                    dtype_bit(DType::F16) | dtype_bit(DType::Q8_0);
+    const uint32_t par_cls        = kernel_op_class_bit(KernelOpClass::GateUp) |
+                                    kernel_op_class_bit(KernelOpClass::QKV);
+    caps.kernel_catalog           = {
+        KernelVariantDesc{"tpu.parallel_linear.split",  par_cls, 0u, 1, INT_MAX, 1},
+        KernelVariantDesc{"tpu.parallel_linear.concat", par_cls, 0u, 1, INT_MAX, 1},
+    };
     return caps;
 }
 

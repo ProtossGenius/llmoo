@@ -1,6 +1,7 @@
 // 底层算子目录 + 编译期自动择优（Pass 7）单元测试
 #include "llmoo/backend/backend.hpp"
 #include "llmoo/ir/graph.hpp"
+#include "llmoo/ir/hw_prober.hpp"
 #include "llmoo/ir/kernel_tuner.hpp"
 #include "llmoo/ir/pass.hpp"
 
@@ -220,4 +221,140 @@ TEST(KernelSelectTest, CpuBackendDeclaresCatalogAndAutotunesThroughExecute) {
     }
     EXPECT_TRUE(cache.get("cpu.rowdot", shapes[0], 1).has_value()) << log;
     EXPECT_FALSE(cache.has("cpu.rowdot", shapes[1], 1)); // rowdot 仅声明 Linear 类别
+}
+
+TEST(KernelSelectTest, HeterogeneousQkvStepResolvesExactPartDtypesAndSelectsCompatibleKernels) {
+    constexpr int K = 256;
+    TensorShapeMap shapes;
+    shapes["emb.weight"] = TensorShape{{K, 16}, DType::F32, 0};
+    shapes["q.weight"]   = TensorShape{{K, 256}, DType::Q4_K, 0};
+    shapes["k.weight"]   = TensorShape{{K, 64}, DType::Q4_K, 0};
+    shapes["v.weight"]   = TensorShape{{K, 64}, DType::Q6_K, 0};
+    shapes["lm.weight"]  = TensorShape{{64, 16}, DType::Q8_0, 0};
+
+    GraphBuilder g("het_qkv_test");
+    Slot x = g.tokens >> embedding("emb.weight") >> g.var("x");
+    g.current_layer = 0;
+    Slot q = x >> linear("q.weight") >> g.var("q");
+    Slot k = x >> linear("k.weight") >> g.var("k");
+    Slot v = x >> linear("v.weight") >> g.var("v");
+    (void)q; (void)k;
+    g.current_layer = -1;
+    v >> linear("lm.weight") >> g.logits;
+    g.ir.output_feature_dim = 16;
+
+    ModelConfig cfg;
+    cfg.set("n_ctx", 64).set("n_vocab", 16).set("n_embd", K);
+    TargetCapabilities caps;
+    caps.fuse_qkv                 = true;
+    caps.allow_mixed_quant_fusion = true;
+
+    const uint32_t qkv_cls = kernel_op_class_bit(KernelOpClass::QKV);
+    caps.kernel_catalog = {
+        KernelVariantDesc{"t.qkv_both", qkv_cls, dtype_bit(DType::Q4_K) | dtype_bit(DType::Q6_K), 2, INT_MAX, 256},
+        KernelVariantDesc{"t.qkv_q4k_only", qkv_cls, dtype_bit(DType::Q4_K), 2, INT_MAX, 256},
+    };
+
+    CompiledIR  c;
+    std::string err;
+    ASSERT_TRUE(compile_ir(g.build(), cfg, shapes, caps, c, &err)) << err;
+
+    const FusedExecStep* qkv_step = nullptr;
+    LinearShapeKey       qkv_key;
+    for (const auto& st : c.exec_plan) {
+        if (st.kind == FusedStepKind::FusedQKV) {
+            qkv_step = &st;
+            ASSERT_TRUE(kernel_shape_for_step(c, st, qkv_key));
+        }
+    }
+    ASSERT_NE(qkv_step, nullptr);
+    EXPECT_EQ(qkv_step->weight_dtype, DType::UNKNOWN); // 异构融合 step 顶层记为 UNKNOWN
+    ASSERT_EQ(qkv_key.part_dtypes.size(), 3u);
+    EXPECT_EQ(qkv_key.tag(), "qkv|Q4_K+Q4_K+Q6_K|256|256,64,64");
+
+    const auto tunable = collect_tunable_linear_shapes(c, caps.kernel_catalog);
+    ASSERT_EQ(tunable.size(), 1u);
+    EXPECT_EQ(tunable[0], qkv_key);
+
+    KernelTuneCache cache;
+    for (int m : {1, 16, 128, 512}) {
+        cache.put(KernelTuneCache::kDefaultId, qkv_key, m, 100.0);
+        cache.put("t.qkv_both", qkv_key, m, 70.0);
+        cache.put("t.qkv_q4k_only", qkv_key, m, 40.0); // 不覆盖 Q6_K 分支，必须被拒绝
+    }
+    EXPECT_EQ(select_kernels_from_cache(c, caps.kernel_catalog, cache), 1);
+    for (const auto& st : c.exec_plan) {
+        if (st.kind == FusedStepKind::FusedQKV) {
+            ASSERT_NE(st.kernel_for(128), nullptr);
+            EXPECT_EQ(*st.kernel_for(128), "t.qkv_both");
+        }
+    }
+}
+
+TEST(KernelSelectTest, DynamicPluginBackendsExposeConsistentCapsAndRealTelemetry) {
+    if (auto tpu = create_scratch_backend("tpu");
+        tpu && normalize_backend_name(tpu->name() ? tpu->name() : "") == "tpu") {
+        const auto caps = tpu->capabilities();
+        EXPECT_NE(caps.fast_quant_mask, 0u);
+        EXPECT_TRUE(caps.has_fast_quant(DType::BF16));
+        EXPECT_TRUE(caps.has_fast_quant(DType::Q8_0));
+        EXPECT_FALSE(caps.has_fast_quant(DType::Q4_K));
+        EXPECT_GE(caps.kernel_catalog.size(), 2u);
+    }
+    if (auto mlx = create_scratch_backend("mlx");
+        mlx && normalize_backend_name(mlx->name() ? mlx->name() : "") == "mlx") {
+        const auto caps = mlx->capabilities();
+        EXPECT_TRUE(caps.has_fast_quant(DType::Q4_K));
+        EXPECT_TRUE(caps.has_fast_quant(DType::Q8_0));
+        EXPECT_FALSE(caps.has_fast_quant(DType::Q2_K));
+        EXPECT_FALSE(caps.has_fast_quant(DType::Q3_K));
+        EXPECT_FALSE(caps.has_fast_quant(DType::IQ4_NL));
+        EXPECT_FALSE(caps.kernel_catalog.empty());
+    }
+    for (const char* gpu_id : {"cuda", "rocm"}) {
+        if (auto gpu = create_scratch_backend(gpu_id);
+            gpu && normalize_backend_name(gpu->name() ? gpu->name() : "") == gpu_id) {
+            const auto caps = gpu->capabilities();
+            EXPECT_FALSE(caps.kernel_catalog.empty());
+            bool has_gu = false, has_qkv = false;
+            for (const auto& d : caps.kernel_catalog) {
+                if (d.op_class_mask & kernel_op_class_bit(KernelOpClass::GateUp)) has_gu = true;
+                if (d.op_class_mask & kernel_op_class_bit(KernelOpClass::QKV))    has_qkv = true;
+            }
+            EXPECT_TRUE(has_gu);
+            EXPECT_TRUE(has_qkv);
+
+            // 验证 L=1 Decode 在开启 profiling_enabled 时记录真实逐 step 硬件耗时
+            io::ParsedModel pm;
+            pm.format = io::ModelFileFormat::GGUF;
+            pm.cfg.set("arch", "gpu_telem").set("n_ctx", 32).set("n_vocab", 64).set("n_embd", 256);
+            auto emb = make_synthetic_weight_matrix("emb.weight", 256, 16, DType::F32);
+            auto lin = make_synthetic_weight_matrix("lin.weight", 256, 64, DType::Q8_0);
+            pm.weight_shapes["emb.weight"] = TensorShape{{256, 16}, DType::F32, emb.bytes.size()};
+            pm.weight_shapes["lin.weight"] = TensorShape{{256, 64}, DType::Q8_0, lin.bytes.size()};
+            pm.tensors.push_back(std::move(emb));
+            pm.tensors.push_back(std::move(lin));
+
+            ModelConfig    cfg;
+            VocabData      vocab;
+            TensorShapeMap loaded;
+            if (gpu->load_parsed_model(pm, cfg, vocab, loaded)) {
+                GraphBuilder gb("gpu_telem");
+                gb.tokens >> embedding("emb.weight") >> linear("lin.weight") >> gb.logits;
+                gb.ir.output_feature_dim = 64;
+                CompiledIR  cir;
+                std::string err;
+                ASSERT_TRUE(compile_ir(gb.build(), cfg, loaded, caps, cir, &err)) << err;
+                ASSERT_TRUE(gpu->init_caches(cir));
+                gpu->set_profiling_enabled(true);
+                std::vector<float> logits;
+                ASSERT_TRUE(gpu->execute(cir, {1}, 0, logits));
+                const auto telem = gpu->take_step_telemetry();
+                EXPECT_EQ(telem.size(), cir.exec_plan.size());
+                for (const auto& te : telem) {
+                    EXPECT_GE(te.latency_us, 0.0);
+                }
+            }
+        }
+    }
 }
