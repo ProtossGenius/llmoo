@@ -1,0 +1,148 @@
+#!/usr/bin/env llmoo
+
+@arch("llama4_moe", "llama4_text", "llama4_maverick", "llama4_scout")
+@config(llm_end_flag, "<|eot|>", "<|eot_id|>", "<|end_of_text|>", "</s>")
+
+fn arch(cfg: Config) -> Arch {
+    let n_embd           = cfg.int("n_embd", 5120);
+    let n_layer          = cfg.int("n_layer", 48);
+    let n_head           = cfg.int("n_head", 40);
+    let n_head_kv        = cfg.int("n_head_kv", 8);
+    let head_dim         = cfg.int("head_dim", 128);
+    let q_dim            = n_head * head_dim;
+    let kv_dim           = n_head_kv * head_dim;
+    let n_ff             = cfg.int("n_ff", 16384);
+    let n_experts        = cfg.int("n_experts", 16);
+    let n_experts_used   = cfg.int("n_experts_used", 1);
+    let n_ff_exp         = cfg.int("n_ff_exp", 8192);
+    let n_ff_shexp       = cfg.int("n_ff_shexp", n_ff_exp);
+    let moe_layer_step   = cfg.int("interleave_moe_layer_step", 1);
+    let no_rope_interval = cfg.int("no_rope_layer_interval", 4);
+    let use_qk_norm      = cfg.bool("use_qk_norm", false);
+    let rope_interleaved = cfg.bool("rope_interleaved", true);
+    let rope_freq_base   = cfg.float("rope_base", 500000.0);
+    let rms_norm_eps     = cfg.float("rms_eps", 1e-05);
+    let routed_scale     = cfg.float("routed_scaling_factor", 1.0);
+    let norm_topk_prob   = cfg.bool("norm_topk_prob", false);
+    let scoring_func     = cfg.str("scoring_func", "sigmoid");
+    let n_vocab          = cfg.int("n_vocab", 202048);
+
+    weight token_embd("token_embd.weight"):   f32[n_embd, n_vocab];
+    weight output_norm("output_norm.weight"): f32[n_embd];
+    weight output("output.weight"):           f32[n_embd, n_vocab] fallback(token_embd);
+    weight rope_freqs("rope_freqs.weight"):   f32[_]               optional;
+
+    cache k_cache: Append<f16>[0, kv_dim];
+    cache v_cache: Append<f16>[0, kv_dim];
+
+    layer blk[n_layer]("blk.{l}.") {
+        weight attn_norm("attn_norm.weight"):           f32[n_embd];
+        weight attn_q("attn_q.weight"):                 f32[n_embd, q_dim];
+        weight attn_k("attn_k.weight"):                 f32[n_embd, kv_dim];
+        weight attn_v("attn_v.weight"):                 f32[n_embd, kv_dim];
+        weight attn_q_norm("attn_q_norm.weight"):       f32[head_dim]                    optional;
+        weight attn_k_norm("attn_k_norm.weight"):       f32[head_dim]                    optional;
+        weight attn_output("attn_output.weight"):       f32[q_dim, n_embd];
+        weight ffn_norm("ffn_norm.weight"):             f32[n_embd];
+        weight ffn_gate("ffn_gate.weight"):             f32[n_embd, n_ff]                optional;
+        weight ffn_up("ffn_up.weight"):                 f32[n_embd, n_ff]                optional;
+        weight ffn_down("ffn_down.weight"):             f32[n_ff, n_embd]                optional;
+        weight ffn_gate_inp("ffn_gate_inp.weight"):     f32[n_embd, n_experts]           optional;
+        weight ffn_gate_exps("ffn_gate_exps.weight"):   f32[n_experts, n_embd, n_ff_exp] optional;
+        weight ffn_up_exps("ffn_up_exps.weight"):       f32[n_experts, n_embd, n_ff_exp] optional;
+        weight ffn_down_exps("ffn_down_exps.weight"):   f32[n_experts, n_ff_exp, n_embd] optional;
+        weight ffn_gate_shexp("ffn_gate_shexp.weight"): f32[n_embd, n_ff_shexp]          optional;
+        weight ffn_up_shexp("ffn_up_shexp.weight"):     f32[n_embd, n_ff_shexp]          optional;
+        weight ffn_down_shexp("ffn_down_shexp.weight"): f32[n_ff_shexp, n_embd]          optional;
+    }
+}
+
+fn moe_ffn(a: Arch, b: Layer<blk>, x: f32[.., a.n_embd]) -> f32[.., a.n_embd] {
+    let fh = x >> rmsnorm(b.ffn_norm, eps=a.rms_norm_eps);
+    let raw_logits = fh >> linear(b.ffn_gate_inp);
+    let scores = (a.scoring_func == "softmax")
+        ? (raw_logits >> softmax(-1))
+        : (raw_logits >> sigmoid());
+    let (probs, idx) = scores >> topk(k=a.n_experts_used, normalize=a.norm_topk_prob, scale=a.routed_scale);
+    let routed = fh >> dispatch_experts(idx, probs, b.ffn_gate_exps, b.ffn_up_exps, b.ffn_down_exps, act="swiglu");
+
+    if exists(b.ffn_gate_shexp) && exists(b.ffn_up_shexp) && exists(b.ffn_down_shexp) {
+        let sh_gate = fh >> linear(b.ffn_gate_shexp);
+        let sh_up   = fh >> linear(b.ffn_up_shexp);
+        let sh_out  = sh_up >> swiglu(sh_gate) >> linear(b.ffn_down_shexp);
+        return routed >> add(sh_out) >> add(x);
+    }
+    return routed >> add(x);
+}
+
+@optimize(moe_ffn)
+fn tune_moe(s: MoeSchedule, a: Arch) {
+    s.strategy("dropless_grouped_gemm");
+    s.tile_align(block_m=64);
+    s.fuse_router_topk(true);
+    s.fuse_gate_up_act(true);
+    s.combine_epilogue("weighted_reduce");
+}
+
+fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
+    let mut x     = tokens >> embedding(a.token_embd);
+    let use_freqs = exists(a.rope_freqs);
+
+    for l in 0..a.n_layer {
+        let b        = a.blk[l];
+        let use_rope = (a.no_rope_interval <= 0) || ((l + 1) % a.no_rope_interval != 0);
+
+        let h     = x >> rmsnorm(b.attn_norm, eps=a.rms_norm_eps);
+        let q_raw = h >> linear(b.attn_q);
+        let k_raw = h >> linear(b.attn_k);
+        let v_raw = h >> linear(b.attn_v);
+
+        // iRoPE: interleave RoPE local/chunked layers with NoPE global layers
+        let q_ro = use_rope
+            ? (use_freqs
+                ? (q_raw >> rope_neox(a.rope_freqs, n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_freq_base, interleaved=a.rope_interleaved))
+                : (q_raw >> rope_neox(n_head=a.n_head, head_dim=a.head_dim, rope_base=a.rope_freq_base, interleaved=a.rope_interleaved)))
+            : q_raw;
+        let k_ro = use_rope
+            ? (use_freqs
+                ? (k_raw >> rope_neox(a.rope_freqs, n_head=a.n_head_kv, head_dim=a.head_dim, rope_base=a.rope_freq_base, interleaved=a.rope_interleaved))
+                : (k_raw >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, rope_base=a.rope_freq_base, interleaved=a.rope_interleaved)))
+            : k_raw;
+
+        // Optional QK-RMSNorm (learned weight or Llama 4 Scout parameterless L2/RMS norm)
+        let q = exists(b.attn_q_norm)
+            ? (q_ro >> rmsnorm(b.attn_q_norm, eps=a.rms_norm_eps, head_dim=a.head_dim))
+            : ((use_rope && a.use_qk_norm) ? (q_ro >> rmsnorm(eps=a.rms_norm_eps, head_dim=a.head_dim)) : q_ro);
+        let k_n = exists(b.attn_k_norm)
+            ? (k_ro >> rmsnorm(b.attn_k_norm, eps=a.rms_norm_eps, head_dim=a.head_dim))
+            : ((use_rope && a.use_qk_norm) ? (k_ro >> rmsnorm(eps=a.rms_norm_eps, head_dim=a.head_dim)) : k_ro);
+
+        let k = k_n >> cache_append(a.k_cache);
+        let v = v_raw >> cache_append(a.v_cache);
+
+        x = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv, head_dim=a.head_dim)
+              >> linear(b.attn_output)
+              >> add(x);
+
+        let is_moe = (a.moe_layer_step <= 1 || ((l + 1) % a.moe_layer_step == 0)) && exists(b.ffn_gate_inp);
+        if is_moe {
+            x = x >> moe_ffn(a, b);
+        } else {
+            let fh   = x >> rmsnorm(b.ffn_norm, eps=a.rms_norm_eps);
+            let gate = fh >> linear(b.ffn_gate);
+            let up   = fh >> linear(b.ffn_up);
+            x = up >> swiglu(gate) >> linear(b.ffn_down) >> add(x);
+        }
+    }
+
+    return x >> rmsnorm(a.output_norm, eps=a.rms_norm_eps) >> linear(a.output);
+}
+
+@optimize(forward)
+fn tune_local(s: ComputeSchedule, a: Arch) {
+    s.kv_precision("f16");
+    s.prefill_last_token_only(true);
+    s.fuse_projections(true);
+    s.fuse_epilogues(true);
+    s.flash_attention(true, block_k=64);
+}
