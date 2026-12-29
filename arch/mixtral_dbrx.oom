@@ -105,15 +105,15 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
         let mut q_raw: f32[B, L, a.q_dim]  = uninit();
         let mut k_raw: f32[B, L, a.kv_dim] = uninit();
         let mut v_raw: f32[B, L, a.kv_dim] = uninit();
-        if exists(b.attn_q) {
-            q_raw = h >> linear(b.attn_q, b.attn_q_b);
-            k_raw = h >> linear(b.attn_k, b.attn_k_b);
-            v_raw = h >> linear(b.attn_v, b.attn_v_b);
-        } else {
+        if exists(b.attn_qkv) {
             let qkv = h >> linear(b.attn_qkv);
             q_raw = qkv >> slice(0, a.q_dim);
             k_raw = qkv >> slice(a.q_dim, a.kv_dim);
             v_raw = qkv >> slice(a.q_dim + a.kv_dim, a.kv_dim);
+        } else {
+            q_raw = h >> linear(b.attn_q, b.attn_q_b);
+            k_raw = h >> linear(b.attn_k, b.attn_k_b);
+            v_raw = h >> linear(b.attn_v, b.attn_v_b);
         }
 
         // Support both per-head QK-RMSNorm (Hunyuan-MoE) and full-projection QK-RMSNorm (OLMoE)

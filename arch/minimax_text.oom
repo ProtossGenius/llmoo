@@ -119,7 +119,7 @@ fn arch(cfg: Config) -> Arch {
 }
 
 fn moe_ffn(a: Arch, b: Layer<blk>, fh: f32[.., a.n_embd]) -> f32[.., a.n_embd] {
-    if exists(b.ffn_gate_inp) && exists(b.ffn_gate_exps) {
+    if !exists(b.mlp) || (exists(b.ffn_gate_inp) && exists(b.ffn_gate_exps)) {
         let raw_logits = fh >> linear(b.ffn_gate_inp);
         let base_scores = (a.scoring_func == "sigmoid")
             ? (raw_logits >> sigmoid())
@@ -340,9 +340,9 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
             x = gated >> linear(b.attn_output) >> add(x);
         }
 
-        let fh = exists(b.ffn_norm)
-            ? (x >> rmsnorm(b.ffn_norm, eps=a.rms_norm_eps, add_one=a.norm_add_one))
-            : (x >> rmsnorm(b.post_attention_norm, eps=a.rms_norm_eps, add_one=a.norm_add_one));
+        let fh = (exists(b.post_attention_norm) && !exists(b.ffn_norm))
+            ? (x >> rmsnorm(b.post_attention_norm, eps=a.rms_norm_eps, add_one=a.norm_add_one))
+            : (x >> rmsnorm(b.ffn_norm, eps=a.rms_norm_eps, add_one=a.norm_add_one));
         x = fh >> moe_ffn(a, b) >> add(x);
     }
 

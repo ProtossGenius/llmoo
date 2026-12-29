@@ -59,7 +59,7 @@ fn arch(cfg: Config) -> Arch {
         weight attn_kv_a_norm("attn_kv_a_norm.weight"):           f32[_]                           optional;
         weight attn_k_b_mla("attn_k_b.weight"):                   f32[_, mla_q_dim]                optional;
         weight attn_v_b_mla("attn_v_b.weight"):                   f32[_, mla_q_dim]                optional;
-        weight attn_output("attn_output.weight"):                 f32[_, n_embd];
+        weight attn_output("attn_output.weight"):                 f32[_(q_dim), n_embd];
         weight attn_output_b("attn_output.bias"):                 f32[_]                           optional;
         weight ffn_norm("ffn_norm.weight"):                       f32[n_embd]                      optional;
         weight post_attention_norm("post_attention_norm.weight"): f32[_]                           optional;
@@ -136,15 +136,15 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
             let mut q_raw: f32[B, L, a.q_dim]  = uninit();
             let mut k_raw: f32[B, L, a.kv_dim] = uninit();
             let mut v_raw: f32[B, L, a.kv_dim] = uninit();
-            if exists(b.attn_q) {
-                q_raw = h >> linear(b.attn_q, b.attn_q_b);
-                k_raw = h >> linear(b.attn_k, b.attn_k_b);
-                v_raw = h >> linear(b.attn_v, b.attn_v_b);
-            } else {
+            if exists(b.attn_qkv) {
                 let qkv = h >> linear(b.attn_qkv);
                 q_raw = qkv >> slice(0, a.q_dim);
                 k_raw = qkv >> slice(a.q_dim, a.kv_dim);
                 v_raw = qkv >> slice(a.q_dim + a.kv_dim, a.kv_dim);
+            } else {
+                q_raw = h >> linear(b.attn_q, b.attn_q_b);
+                k_raw = h >> linear(b.attn_k, b.attn_k_b);
+                v_raw = h >> linear(b.attn_v, b.attn_v_b);
             }
 
             let q_n = exists(b.attn_q_norm) ? (q_raw >> rmsnorm(b.attn_q_norm, eps=a.rms_norm_eps, head_dim=a.head_dim)) : q_raw;
@@ -165,13 +165,13 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
                   >> add(x);
         }
 
-        let fh = exists(b.ffn_norm)
-            ? (x >> rmsnorm(b.ffn_norm, eps=a.rms_norm_eps))
-            : (x >> rmsnorm(b.post_attention_norm, eps=a.rms_norm_eps));
+        let fh = (exists(b.post_attention_norm) && !exists(b.ffn_norm))
+            ? (x >> rmsnorm(b.post_attention_norm, eps=a.rms_norm_eps))
+            : (x >> rmsnorm(b.ffn_norm, eps=a.rms_norm_eps));
 
-        let is_moe = (l >= a.n_layer_dense_lead) &&
-                     (a.moe_layer_step <= 1 || ((l + 1) % a.moe_layer_step == 0)) &&
-                     exists(b.ffn_gate_inp);
+        let want_moe = (l >= a.n_layer_dense_lead) &&
+                       (a.moe_layer_step <= 1 || ((l + 1) % a.moe_layer_step == 0));
+        let is_moe = exists(b.ffn_gate_inp) ? want_moe : (!exists(b.ffn_gate) && want_moe);
         if is_moe {
             x = fh >> moe_ffn(a, b) >> add(x);
         } else {

@@ -117,7 +117,9 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
               >> linear(b.attn_output)
               >> add(x);
 
-        let is_dense = (l < a.n_layer_dense_lead && exists(b.ffn_gate)) || !exists(b.ffn_gate_inp);
+        let is_dense = exists(b.ffn_gate_inp)
+            ? (l < a.n_layer_dense_lead && exists(b.ffn_gate))
+            : (exists(b.ffn_gate) || (l < a.n_layer_dense_lead));
         if is_dense {
             let fh   = x >> rmsnorm(b.ffn_norm, eps=a.rms_norm_eps);
             let gate = fh >> linear(b.ffn_gate);

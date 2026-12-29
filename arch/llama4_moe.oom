@@ -124,7 +124,8 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
               >> linear(b.attn_output)
               >> add(x);
 
-        let is_moe = (a.moe_layer_step <= 1 || ((l + 1) % a.moe_layer_step == 0)) && exists(b.ffn_gate_inp);
+        let want_moe = (a.moe_layer_step <= 1 || ((l + 1) % a.moe_layer_step == 0));
+        let is_moe = exists(b.ffn_gate_inp) ? want_moe : (!exists(b.ffn_gate) && want_moe);
         if is_moe {
             x = x >> moe_ffn(a, b);
         } else {

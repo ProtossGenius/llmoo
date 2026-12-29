@@ -29,8 +29,8 @@ fn arch(cfg: Config) -> Arch {
     weight output_norm("output_norm.weight"): f32[n_embd];
     weight output("output.weight"):           f32[n_embd, n_vocab] fallback(token_embd);
 
-    cache k_swa_cache:    Ring<f16>[sliding_window, kv_dim];
-    cache v_swa_cache:    Ring<f16>[sliding_window, kv_dim];
+    cache k_swa_cache:    Ring<f16>[max(1, sliding_window), kv_dim];
+    cache v_swa_cache:    Ring<f16>[max(1, sliding_window), kv_dim];
     cache k_global_cache: Append<f16>[0, kv_dim];
     cache v_global_cache: Append<f16>[0, kv_dim];
 
@@ -89,23 +89,24 @@ fn forward(a: Arch, tokens: i32[B, L]) -> f32[B, L, a.n_vocab] {
         let q_n = exists(b.attn_q_norm) ? (q_raw >> rmsnorm(b.attn_q_norm, eps=a.rms_norm_eps, head_dim=a.head_dim)) : q_raw;
         let k_n = exists(b.attn_k_norm) ? (k_raw >> rmsnorm(b.attn_k_norm, eps=a.rms_norm_eps, head_dim=a.head_dim)) : k_raw;
 
+        let swa_win = max(1, a.sliding_window);
         let q = q_n >> rope_neox(n_head=a.n_head, head_dim=a.head_dim, rope_base=r_base);
         let k = is_global
             ? (k_n >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, rope_base=r_base) >> cache_append(a.k_global_cache))
-            : (k_n >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, rope_base=r_base) >> cache_ring(a.k_swa_cache, a.sliding_window));
+            : (k_n >> rope_neox(n_head=a.n_head_kv, head_dim=a.head_dim, rope_base=r_base) >> cache_ring(a.k_swa_cache, swa_win));
         let v = is_global
             ? (v_raw >> cache_append(a.v_global_cache))
-            : (v_raw >> cache_ring(a.v_swa_cache, a.sliding_window));
+            : (v_raw >> cache_ring(a.v_swa_cache, swa_win));
 
-        let ring_l = is_global ? 0 : a.sliding_window;
+        let ring_l = is_global ? 0 : swa_win;
         x = q >> gqa_attention(k, v, n_head=a.n_head, n_head_kv=a.n_head_kv,
                                head_dim=a.head_dim, ring_len=ring_l)
               >> linear(b.attn_output, b.attn_output_b)
               >> add(x);
 
-        let fh = exists(b.ffn_norm)
-            ? (x >> rmsnorm(b.ffn_norm, eps=a.rms_norm_eps))
-            : (x >> rmsnorm(b.post_attention_norm, eps=a.rms_norm_eps));
+        let fh = (exists(b.post_attention_norm) && !exists(b.ffn_norm))
+            ? (x >> rmsnorm(b.post_attention_norm, eps=a.rms_norm_eps))
+            : (x >> rmsnorm(b.ffn_norm, eps=a.rms_norm_eps));
         x = fh >> moe_ffn(a, b) >> add(x);
     }
 
