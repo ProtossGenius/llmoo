@@ -342,6 +342,14 @@ std::string classify_helper_role(const std::string& name_or_path) {
     return {};
 }
 
+bool is_asr_model_arch(const std::string& arch_low) {
+    return arch_low == "whisper" || arch_low == "whisper_asr" ||
+           arch_low == "sensevoice" || arch_low == "sensevoice_small" ||
+           arch_low == "paraformer" || arch_low == "conformer_asr" || arch_low == "funasr" ||
+           arch_low == "moonshine" || arch_low == "parakeet" ||
+           arch_low == "wav2vec2" || arch_low == "hubert" || arch_low == "zipformer";
+}
+
 } // namespace
 
 std::string classify_model_category(const std::string& name_or_path, const std::string& arch) {
@@ -352,33 +360,85 @@ std::string classify_model_category(const std::string& name_or_path, const std::
     const std::string base = to_lower_ascii_str(fs::path(name_or_path).filename().string());
     const std::string alow = to_lower_ascii_str(arch);
 
-    // Video models
-    if (alow == "ltx_video" || alow == "wan_t2v" || alow == "wan2.1" || alow == "wan" ||
+    // Speech-to-Text / ASR models (SenseVoice, Paraformer, Moonshine, Parakeet, Wav2Vec2, Whisper)
+    // Classify alongside Whisper as pool-managed "llm" models before TTS substring checks (e.g. "sensevoice").
+    if (is_asr_model_arch(alow) ||
+        base.find("whisper") != std::string::npos ||
+        base.find("sensevoice") != std::string::npos || base.find("sense-voice") != std::string::npos ||
+        base.find("paraformer") != std::string::npos || base.find("conformer-asr") != std::string::npos ||
+        base.find("conformer_asr") != std::string::npos || base.find("funasr") != std::string::npos ||
+        base.find("moonshine") != std::string::npos || base.find("parakeet") != std::string::npos ||
+        base.find("wav2vec2") != std::string::npos || base.find("hubert") != std::string::npos ||
+        base.find("zipformer") != std::string::npos) {
+        return "llm";
+    }
+
+    // Video models (LTX-Video, LTX-2.5, Wan2.1/2.2, MiniMax H3 / Hailuo H3, HunyuanVideo, CogVideoX, Mochi)
+    if (alow == "ltx_video" || alow == "ltxv" || alow == "ltx" || alow == "ltx-video" ||
+        alow == "ltx2_5" || alow == "ltx_2_5" || alow == "ltx2" || alow == "ltx_2" ||
+        alow == "ltx-2.5" || alow == "ltx-2" ||
+        alow == "wan_t2v" || alow == "wan2.1" || alow == "wan21" || alow == "wan" ||
+        alow == "minimax_h3" || alow == "hailuo_h3" || alow == "minimax_video" || alow == "h3_video" ||
+        alow == "minimax-h3" || alow == "hailuo-h3" ||
+        alow == "hunyuan_video" || alow == "hunyuan_t2v" ||
+        alow == "cogvideox" || alow == "cogvideox_5b" || alow == "mochi" || alow == "mochi_1" ||
         base.find("ltx-video") != std::string::npos || base.find("ltx_video") != std::string::npos ||
-        base.find("ltxv") != std::string::npos || base.find("ltx2b") != std::string::npos ||
+        base.find("ltxv") != std::string::npos || base.find("ltx2") != std::string::npos ||
+        base.find("ltx-2") != std::string::npos || base.find("ltx_2") != std::string::npos ||
         base.find("wan2.1") != std::string::npos || base.find("wan2_1") != std::string::npos ||
         base.find("wan-t2v") != std::string::npos || base.find("wan_t2v") != std::string::npos ||
-        base.find("wan2.2") != std::string::npos || base.find("hunyuanvideo") != std::string::npos ||
-        base.find("cogvideo") != std::string::npos || base.find("t2v") != std::string::npos ||
-        base.find("i2v") != std::string::npos) {
+        base.find("wan2.2") != std::string::npos ||
+        base.find("minimax-h3") != std::string::npos || base.find("minimax_h3") != std::string::npos ||
+        base.find("hailuo-h3") != std::string::npos || base.find("hailuo_h3") != std::string::npos ||
+        base.find("hailuo") != std::string::npos ||
+        base.find("hunyuanvideo") != std::string::npos || base.find("hunyuan-video") != std::string::npos ||
+        base.find("hunyuan_video") != std::string::npos ||
+        base.find("cogvideo") != std::string::npos ||
+        base.find("mochi-1") != std::string::npos || base.find("mochi_1") != std::string::npos ||
+        base.find("mochi") != std::string::npos ||
+        base.find("t2v") != std::string::npos || base.find("i2v") != std::string::npos) {
         return "video";
     }
 
-    // Image models (PixArt-XL-2, Flux, SD, DiT)
+    // Image models (Flux, Chroma, SD3 / SD3.5 / MMDiT, Lumina2 / Next-DiT / Z-Image, Sana, PixArt, SDXL)
     if (alow == "image_gen" || alow == "dit" ||
+        alow == "flux" || alow == "flux1" || alow == "flux_dev" || alow == "flux_schnell" || alow == "chroma" ||
+        alow == "sd3" || alow == "sd3_5" || alow == "mmdit" ||
+        alow == "lumina2" || alow == "lumina_image" || alow == "next_dit" || alow == "z_image" ||
+        alow == "sana" || alow == "pixart" || alow == "pixart_sigma" ||
         base.find("pixart") != std::string::npos || base.find("flux") != std::string::npos ||
+        base.find("chroma") != std::string::npos ||
         base.find("sdxl") != std::string::npos || base.find("sd3") != std::string::npos ||
+        base.find("mmdit") != std::string::npos ||
         base.find("stable-diffusion") != std::string::npos || base.find("image_gen") != std::string::npos ||
         base.find("-dit") != std::string::npos || base.find("_dit") != std::string::npos ||
-        base.find("z-image") != std::string::npos || base.find("sana") != std::string::npos) {
+        base.find("next-dit") != std::string::npos || base.find("next_dit") != std::string::npos ||
+        base.find("lumina") != std::string::npos ||
+        base.find("z-image") != std::string::npos || base.find("z_image") != std::string::npos ||
+        base.find("sana") != std::string::npos) {
         return "image";
     }
 
-    // TTS models (OuteTTS, CodecTTS, Kokoro, CosyVoice, etc.)
-    if (alow == "codec_tts" || alow == "voice_conv" ||
+    // TTS models (OuteTTS, CodecTTS, CosyVoice/2, Spark-TTS, Llasa, Orpheus-TTS, Fish-Speech, F5-TTS, E2-TTS, Dia-TTS, Kokoro)
+    if (alow == "outetts" || alow == "llama_tts" || alow == "codec_tts" || alow == "voice_conv" ||
+        alow == "cosyvoice" || alow == "cosyvoice2" || alow == "spark_tts" ||
+        alow == "llasa" || alow == "orpheus_tts" || alow == "fish_speech" || alow == "indextts" ||
+        alow == "f5_tts" || alow == "e2_tts" || alow == "dia_tts" || alow == "kokoro" || alow == "zipvoice" ||
         base.find("outetts") != std::string::npos || base.find("oute-tts") != std::string::npos ||
         base.find("oute_tts") != std::string::npos || base.find("kokoro") != std::string::npos ||
-        base.find("cosyvoice") != std::string::npos || base.find("f5-tts") != std::string::npos ||
+        base.find("cosyvoice") != std::string::npos ||
+        base.find("spark-tts") != std::string::npos || base.find("spark_tts") != std::string::npos ||
+        base.find("sparktts") != std::string::npos ||
+        base.find("llasa") != std::string::npos || base.find("orpheus") != std::string::npos ||
+        base.find("fish-speech") != std::string::npos || base.find("fish_speech") != std::string::npos ||
+        base.find("indextts") != std::string::npos || base.find("index-tts") != std::string::npos ||
+        base.find("f5-tts") != std::string::npos || base.find("f5_tts") != std::string::npos ||
+        base.find("f5tts") != std::string::npos ||
+        base.find("e2-tts") != std::string::npos || base.find("e2_tts") != std::string::npos ||
+        base.find("e2tts") != std::string::npos ||
+        base.find("dia-tts") != std::string::npos || base.find("dia_tts") != std::string::npos ||
+        base.find("dia-1.6b") != std::string::npos ||
+        base.find("zipvoice") != std::string::npos ||
         base.find("codec_tts") != std::string::npos || base.find("-tts") != std::string::npos ||
         base.find("_tts") != std::string::npos) {
         return "tts";
@@ -3240,7 +3300,7 @@ void register_openai_routes_impl(httplib::Server&                       svr,
         if (auto target = resolve(req_model)) {
             target.touch();
             std::lock_guard<std::mutex> lk(*target.mu);
-            if (target.model->config().arch == "whisper" || target.model->config().arch == "whisper_asr") {
+            if (is_asr_model_arch(to_lower_ascii_str(target.model->config().arch))) {
                 std::vector<float> logits;
                 if (target.model->forward_batch(mel, n_frames, logits) && !logits.empty()) {
                     const int vocab = std::max(1, target.model->config().get_int("n_vocab", 1));
