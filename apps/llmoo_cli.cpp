@@ -2126,6 +2126,8 @@ int cmd_video(int argc, char* argv[], int start_idx) {
     std::string init_noise_lat_path;
     std::string init_first_frame_path;
     std::string init_last_frame_path;
+    std::string export_cond_path;
+    std::string import_cond_path;
     std::vector<std::string> ref_image_paths;
     std::vector<std::string> chunk_prompts;
     std::string chunk_prompts_json_path;
@@ -2150,6 +2152,7 @@ int cmd_video(int argc, char* argv[], int start_idx) {
     uint64_t    seed              = 42;
     bool        synthetic         = false;
     bool        distilled         = false;
+    bool        encode_only       = false;
     bool        verbose           = false;
     bool        has_size          = false;
     bool        has_frames        = false;
@@ -2165,10 +2168,10 @@ int cmd_video(int argc, char* argv[], int start_idx) {
             "  llmoo video -m <dit_model> [--t5 <umt5>] [--vae <vae>] -p \"<prompt>\" [options] [-o out.mp4]\n"
             "\n"
             "OPTIONS:\n"
-            "  -m, --model <path>       Video DiT model: Wan2.1 or LTX-Video-2B (GGUF or Safetensors)\n"
-            "  --arch <name>            auto | wan_t2v | ltx_video (default: auto-detect from model)\n"
-            "  --t5 <path>              Optional UMT5-XXL / T5-XXL text encoder (GGUF / Safetensors)\n"
-            "  --vae <path>             Optional 3D Causal Video VAE (Wan2.1 4x8x8 or LTX-Video 8x32x32)\n"
+            "  -m, --model <path>       Video DiT model: Wan2.1, LTX-Video, LTX-2.5, MiniMax H3, HunyuanVideo, CogVideoX\n"
+            "  --arch <name>            auto | wan_t2v | ltx_video | ltx2_5 | minimax_h3 | hunyuan_video | cogvideox\n"
+            "  --t5 <path>              Optional UMT5/T5 encoder or LLM/VLM conditioner (Qwen3-VL-32B / Gemma-12B)\n"
+            "  --vae <path>             Optional 3D Causal Video VAE (4x8x8 or LTX 8x32x32)\n"
             "  --encoder-plugin <id|so> Optional encoder codec plugin ID or dynamic .so/.dylib path\n"
             "  --decoder-plugin <id|so> Optional decoder codec plugin ID or dynamic .so/.dylib path\n"
             "  -p, --prompt <text>      Positive text prompt\n"
@@ -2207,6 +2210,9 @@ int cmd_video(int argc, char* argv[], int start_idx) {
             "  --extend-latents <N>     New latent frames generated per rolling hop (default: 4; 3=+1s @ 24fps)\n"
             "  --prefix-noise-aug <f>   Per-token denoise_mask on multi-frame prefix latents [0..0.45] (default: 0.05)\n"
             "  --tail-latent-frames <N> Number of trailing latent frames saved to --save-tail-latent (default: 1)\n"
+            "  --export-cond <path>     Save pre-computed text/VLM + keyframe conditioning bundle (.lmc, LMC1 format)\n"
+            "  --cond-emb <path>        Load pre-computed conditioning bundle (.lmc) for zero-encoder remote DiT run\n"
+            "  --encode-only            Run local text/VLM + keyframe encoder only and exit (for --export-cond)\n"
             "  --synthetic              Run lightweight synthetic Video DiT without model file\n"
             "  -o, --output <path>      Output file (.mp4|.avi|.gif|.y4m|.png, default: out.mp4)\n"
             "  -v, --verbose            Print per-step timing progress\n");
@@ -2332,6 +2338,12 @@ int cmd_video(int argc, char* argv[], int start_idx) {
             prefix_noise_aug = static_cast<float>(std::atof(need("--prefix-noise-aug").c_str()));
         } else if (arg == "--tail-latent-frames") {
             tail_latent_frames = std::max(1, std::atoi(need("--tail-latent-frames").c_str()));
+        } else if (arg == "--export-cond") {
+            export_cond_path = expand_tilde(need("--export-cond"));
+        } else if (arg == "--cond-emb" || arg == "--import-cond") {
+            import_cond_path = expand_tilde(need(arg.c_str()));
+        } else if (arg == "--encode-only") {
+            encode_only = true;
         } else if (arg == "--synthetic") {
             synthetic = true;
         } else if (arg == "-o" || arg == "--output") {
@@ -2343,8 +2355,8 @@ int cmd_video(int argc, char* argv[], int start_idx) {
         }
     }
 
-    if (dit_path.empty() && !synthetic) {
-        std::fprintf(stderr, "[llmoo video] Provide -m <video_dit_model> or --synthetic\n");
+    if (dit_path.empty() && !synthetic && !encode_only) {
+        std::fprintf(stderr, "[llmoo video] Provide -m <video_dit_model>, --encode-only, or --synthetic\n");
         print_video_help();
         return 1;
     }
@@ -2356,41 +2368,32 @@ int cmd_video(int argc, char* argv[], int start_idx) {
     llmoo::VideoArchSpec spec = llmoo::VideoArchSpec::wan21_t2v();
     if (arch_opt != "auto" && !arch_opt.empty()) {
         spec = llmoo::VideoArchSpec::from_arch_name(arch_opt);
-    } else if (!dit_path.empty() && llmoo::VideoArchSpec::is_ltx_arch_name(dit_path)) {
-        spec = llmoo::VideoArchSpec::ltx_video();
+    } else if (!dit_path.empty()) {
+        spec = llmoo::VideoArchSpec::from_arch_name(dit_path);
     }
 
     apply_backend_env(preferred_backend);
     llmoo::VideoPipeline pipeline(spec);
     std::string err;
 
-    if (synthetic || dit_path.empty()) {
+    if (encode_only && dit_path.empty() && !synthetic) {
+        // Local encoder-only mode (e.g., Apple M5 Max running 51.5 GB Qwen3-VL-32B for remote G4 33B DiT):
+        // skip loading/allocating DiT backbone weights completely.
+    } else if (synthetic || dit_path.empty()) {
         llmoo::ModelConfig cfg;
-        if (spec.kind == llmoo::VideoArchKind::LtxVideo) {
-            cfg.arch = "ltx_video";
-            cfg.set("n_embd", 64);
-            cfg.set("n_layer", 2);
-            cfg.set("n_head", 4);
-            cfg.set("head_dim", 16);
-            cfg.set("n_ff", 128);
-            cfg.set("patch_in_dim", 128);
-            cfg.set("patch_out_dim", 128);
-            cfg.set("time_dim", 64);
-            cfg.set("text_dim", 64);
-            cfg.set("rope_base", 10000.0);
-        } else {
-            cfg.arch = "wan_t2v";
-            cfg.set("n_embd", 64);
-            cfg.set("n_layer", 2);
-            cfg.set("n_head", 4);
-            cfg.set("head_dim", 16);
-            cfg.set("n_ff", 128);
-            cfg.set("patch_in_dim", 64);
-            cfg.set("patch_out_dim", 64);
-            cfg.set("time_dim", 64);
-            cfg.set("text_dim", 64);
-            cfg.set("rope_base", 10000.0);
-        }
+        cfg.arch = spec.oom_arch;
+        const int synth_patch_dim =
+            spec.latent_channels * std::max(1, spec.patch_t * spec.patch_h * spec.patch_w);
+        cfg.set("n_embd", 64);
+        cfg.set("n_layer", 2);
+        cfg.set("n_head", 4);
+        cfg.set("head_dim", 16);
+        cfg.set("n_ff", 128);
+        cfg.set("patch_in_dim", synth_patch_dim);
+        cfg.set("patch_out_dim", synth_patch_dim);
+        cfg.set("time_dim", 64);
+        cfg.set("text_dim", 64);
+        cfg.set("rope_base", 10000.0);
         if (!pipeline.init_dit_synthetic(cfg, seed, preferred_backend, &err)) {
             std::fprintf(stderr, "[llmoo video] Synthetic DiT init failed: %s\n", err.c_str());
             return 1;
@@ -2403,7 +2406,8 @@ int cmd_video(int argc, char* argv[], int start_idx) {
     }
 
     // Apply architecture-native defaults for flags the user didn't explicitly set
-    const bool is_ltx = (pipeline.arch_spec().kind == llmoo::VideoArchKind::LtxVideo);
+    const auto a_kind = pipeline.arch_spec().kind;
+    const bool is_ltx = pipeline.arch_spec().is_ltx_family();
     if (is_ltx) {
         if (!has_size)   { width = 768; height = 512; }
         if (!has_frames) { frames = 25; }
@@ -2414,8 +2418,16 @@ int cmd_video(int argc, char* argv[], int start_idx) {
             sched     = llmoo::FlowSchedulerKind::LtxDistilled;
             distilled = true;
         }
-    } else if (distilled && !has_steps) {
-        steps = 8;
+    } else {
+        if (!has_fps && (a_kind == llmoo::VideoArchKind::MiniMaxH3 || a_kind == llmoo::VideoArchKind::HunyuanVideo)) {
+            fps = 24;
+        }
+        if (!has_cfg && a_kind != llmoo::VideoArchKind::Wan21_T2V) {
+            cfg_scale = pipeline.arch_spec().default_cfg;
+        }
+        if (distilled && !has_steps) {
+            steps = 8;
+        }
     }
 
     if (!encoder_plugin.empty()) pipeline.set_encoder_plugin(encoder_plugin);
@@ -2453,6 +2465,9 @@ int cmd_video(int argc, char* argv[], int start_idx) {
     req.rolling_extend_latents    = rolling_extend_latents;
     req.prefix_noise_aug          = prefix_noise_aug;
     req.tail_latent_frames        = tail_latent_frames;
+    req.export_cond_path          = export_cond_path;
+    req.import_cond_path          = import_cond_path;
+    req.encode_only               = encode_only;
     if (!chunk_prompts_json_path.empty()) {
         std::ifstream jfs(chunk_prompts_json_path);
         if (jfs) {
@@ -2535,6 +2550,19 @@ int cmd_video(int argc, char* argv[], int start_idx) {
     if (!pipeline.generate(req, res, &err)) {
         std::fprintf(stderr, "[llmoo video] Generation failed: %s\n", err.c_str());
         return 1;
+    }
+
+    if (res.stats.encode_only) {
+        std::printf(
+            "[llmoo video] ENCODE_ONLY arch=%s l_txt=%d llm_cond=%d lock_first=%d lock_last=%d T5_MS=%.1f EXPORT_COND=%s\n",
+            res.stats.arch_name.c_str(),
+            res.stats.resolved_text_seq_len,
+            res.stats.used_llm_conditioner ? 1 : 0,
+            res.stats.used_first_latent_lock ? 1 : 0,
+            res.stats.used_last_latent_lock ? 1 : 0,
+            res.stats.t5_encode_ms,
+            export_cond_path.empty() ? "(memory)" : export_cond_path.c_str());
+        return 0;
     }
 
     if (!save_head_lat_path.empty()) {
