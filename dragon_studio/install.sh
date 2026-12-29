@@ -9,6 +9,7 @@ PORT="8788"
 HOST="0.0.0.0"
 LLMOO_BIN=""
 MODELS_DIR="${HOME}/models/llmoo_bench"
+PRESET_PATH=""
 BACKEND=""
 RELOAD_ENGINE=""
 RELOAD_REASON="install.sh --reload-engine"
@@ -33,9 +34,9 @@ OPTIONS:
       --llmoo-bin <PATH>         Path to `llmoo` inference binary.
                                  (default: auto-detect <INSTALL_DIR>/engine/bin/llmoo,
                                   ~/workspace/llmoo/build_rocm/llmoo, build_mlx/llmoo, or PATH)
-      --models-dir <DIR>         Directory containing LTX-Video-2B, LTX-VAE, UMT5-XXL,
-                                 OuteTTS-0.3-500M, and WavTokenizer-Large-75-F16 weights.
+      --models-dir <DIR>         Directory containing LTX-Video-2B / MiniMax-H3 / OuteTTS weights.
                                  (default: ~/models/llmoo_bench)
+      --preset <JSON_PATH>       Optional storyboard preset JSON (e.g. dragon_studio/presets/taoist_haunted_mansion.json).
       --backend <NAME>           Preferred llmoo backend: rocm | mlx | cuda | cpu | auto.
                                  (default: auto-detect from host GPU)
       --reload-engine <NEW_BIN>  Atomically stage & swap a new `llmoo` binary (+ sibling
@@ -98,6 +99,11 @@ while [[ $# -gt 0 ]]; do
       MODELS_DIR="$2"
       shift 2
       ;;
+    --preset)
+      [[ $# -ge 2 ]] || { echo "[error] Missing value for $1" >&2; exit 2; }
+      PRESET_PATH="$2"
+      shift 2
+      ;;
     --backend)
       [[ $# -ge 2 ]] || { echo "[error] Missing value for $1" >&2; exit 2; }
       BACKEND="$2"
@@ -141,6 +147,7 @@ done
 # Expand leading tilde if passed unexpanded
 INSTALL_DIR="${INSTALL_DIR/#\~/$HOME}"
 MODELS_DIR="${MODELS_DIR/#\~/$HOME}"
+[[ -n "${PRESET_PATH}" ]] && PRESET_PATH="${PRESET_PATH/#\~/$HOME}"
 [[ -n "${LLMOO_BIN}" ]] && LLMOO_BIN="${LLMOO_BIN/#\~/$HOME}"
 [[ -n "${RELOAD_ENGINE}" ]] && RELOAD_ENGINE="${RELOAD_ENGINE/#\~/$HOME}"
 
@@ -307,6 +314,9 @@ build_server_args() {
   fi
   if [[ -n "${BACKEND}" ]]; then
     SERVER_ARGS+=(--backend "${BACKEND}")
+  fi
+  if [[ -n "${PRESET_PATH}" ]]; then
+    SERVER_ARGS+=(--preset "${PRESET_PATH}")
   fi
 }
 

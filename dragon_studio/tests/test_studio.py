@@ -1666,6 +1666,71 @@ class DragonStudioTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_16_taoist_haunted_mansion_minimax_h3_engine_and_review_page(self) -> None:
+        taoist_preset = STUDIO_DIR / "presets" / "taoist_haunted_mansion.json"
+        self.assertTrue(taoist_preset.is_file())
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            models_dir = tmp_path / "models"
+            create_dummy_weights(models_dir)
+            mock_bin = tmp_path / "llmoo_mock"
+            create_mock_llmoo_script(mock_bin, "mock-h3-v1", delay_sec=0.05)
+            studio_dir = tmp_path / "studio_h3"
+
+            engine = DragonStudioEngine(
+                studio_root=studio_dir,
+                preset_path=taoist_preset,
+                llmoo_bin=str(mock_bin),
+                models_dir=str(models_dir),
+                backend="mlx",
+                enable_idle_translator=False,
+            )
+            srv = DragonStudioHTTPServer(("127.0.0.1", 0), StudioRequestHandler, engine=engine, web_dir=STUDIO_DIR / "web")
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                st_p, _, proj = http_json(f"{base}/api/project")
+                self.assertEqual(st_p, 200)
+                self.assertEqual(proj["project_id"], "taoist_haunted_mansion")
+                self.assertEqual(proj["active_video_engine"], "minimax_h3")
+                self.assertEqual(len(proj["segments"]), 6)
+                self.assertIn("minimax_h3", [e["id"] for e in proj["video_engines"]])
+                self.assertEqual(proj["segments"][0]["video_rel"], "segments/ep_01/minimax_h3/seg_01.mp4")
+
+                # Verify /review page serves cleanly
+                with urllib.request.urlopen(f"{base}/review", timeout=5) as r_rev:
+                    self.assertEqual(r_rev.status, 200)
+                    html_rev = r_rev.read().decode("utf-8")
+                    self.assertIn("茅山道长夜斩群尸", html_rev)
+                    self.assertIn("MiniMax H3 满血版 BF16", html_rev)
+
+                # Regenerate Segment 1 ONLY on minimax_h3 engine and verify [H] badge & isolated path
+                st_r1, _, r1 = http_json(
+                    f"{base}/api/segment/1/regenerate",
+                    "POST",
+                    {"mode": "ref_only", "seed": 8801, "video_engine": "minimax_h3"},
+                )
+                self.assertEqual(st_r1, 202)
+                _, _, tl = http_json(f"{base}/api/tasks")
+                by_id = {x["id"]: x for x in tl["tasks"]}
+                self.assertEqual(by_id[r1["job_id"]]["engine_code"], "H")
+
+                deadline = time.time() + 15.0
+                while time.time() < deadline:
+                    _, _, p_now = http_json(f"{base}/api/project")
+                    if p_now["segments"][0]["status"] == "ready":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(p_now["segments"][0]["status"], "ready")
+                self.assertEqual(p_now["segments"][1]["status"], "pending")
+                self.assertTrue((studio_dir / "segments/ep_01/minimax_h3/seg_01.mp4").is_file())
+                self.assertFalse((studio_dir / "segments/ep_01/minimax_h3/seg_02.mp4").is_file())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

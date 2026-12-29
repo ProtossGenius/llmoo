@@ -1,0 +1,290 @@
+{
+  "project_id": "taoist_haunted_mansion",
+  "title": "《茅山道长夜斩群尸·古宅除魔录》",
+  "subtitle": "道士在闹鬼古宅里不断的杀僵尸 · MiniMax H3 满血版 BF16 (51.5GB Qwen3-VL-32B + 66.3GB 33B Omni-DiT) · 原生立体声视听工坊",
+  "global_style_prompt": "Live-action, cinematic Hong Kong supernatural martial-arts horror film aesthetic, 35mm anamorphic lens, atmospheric moonlit ancient Chinese Qing-dynasty haunted mansion with flickering crimson lanterns, swirling ground fog, sharp photorealistic East Asian facial detail, crisp Taoist robe and peach-wood sword textures, powerful fluid 24fps martial-arts combat choreography, no text overlays, no subtitles, no watermarks",
+  "negative_prompt": "blurry, lowres, garbled noise, static frozen frame, deformed limbs, distorted face, extra fingers, cartoon, 3D CGI, anime, watermark, subtitle burn-in, text overlay",
+  "video_defaults": {
+    "arch": "minimax_h3",
+    "preferred_video_engine": "minimax_h3",
+    "width": 960,
+    "height": 544,
+    "fps": 24,
+    "frames": 124,
+    "steps": 8,
+    "distilled": true,
+    "scheduler": "simple",
+    "sampler": "res_multistep",
+    "cfg": 1.0,
+    "teacache": 0.0,
+    "boundary_strength": 0.9,
+    "rolling_enabled": false,
+    "rolling_init_latents": 0,
+    "rolling_prefix_latents": 4,
+    "rolling_extend_latents": 4,
+    "prefix_noise_aug": 0.05,
+    "tail_latent_frames": 4
+  },
+  "voice_presets": [
+    {
+      "id": "taoist_master_righteous",
+      "name": "玄清道长 · 正气凛然茅山掌门",
+      "gender": "male",
+      "voice_prompt": "resonant commanding 35-year-old Chinese Taoist martial-arts master male voice, crisp righteous incantation delivery, deep steady chest power",
+      "default_temp": 0.32,
+      "default_seed": 8801,
+      "llmoo_voice": "xuanqing"
+    },
+    {
+      "id": "jiangshi_horde_roar",
+      "name": "古宅群尸 · 阴森嘶吼清朝僵尸",
+      "gender": "group",
+      "voice_prompt": "guttural eerie low monster growl and raspy supernatural breath echoing inside an ancient wooden hall",
+      "default_temp": 0.38,
+      "default_seed": 8802,
+      "llmoo_voice": "jiangshi"
+    }
+  ],
+  "characters": [
+    {
+      "id": "xuanqing",
+      "name": "玄清道长 · 茅山斩尸天师",
+      "role": "主角 / 持桃木剑与朱砂黄符夜闯鬼宅的茅山道士",
+      "color": "#f59e0b",
+      "visual_anchor": "35-year-old sharp-featured Chinese Maoshan Taoist priest in a golden-yellow Yin-Yang Bagua Taoist robe with black trim and traditional black Taoist crown, wielding a carved reddish-brown peach-wood sword and glowing cinnabar-inscribed yellow paper talismans",
+      "preset_id": "taoist_master_righteous",
+      "voice_prompt": "resonant commanding 35-year-old Chinese Taoist martial-arts master male voice, crisp righteous incantation delivery",
+      "temperature": 0.32,
+      "seed": 8801,
+      "voice_source": "preset",
+      "stages": [
+        {
+          "stage_id": "xuanqing_combat",
+          "label": "Stage A1 · 八卦黄道袍·执桃木剑与灵符",
+          "episode_id": "*",
+          "start_sec": 0.0,
+          "end_sec": null,
+          "visual_prompt": "35岁剑眉星目的茅山道士玄清道长，头戴黑色道冠，身穿明黄色太极八卦道袍，左手夹着朱砂灵符黄纸，右手紧握雕花赤红桃木剑，身法矫健凌厉",
+          "visual_prompt_en": "35-year-old sharp-featured Chinese Maoshan Taoist priest wearing a black Taoist hair crown and golden-yellow Yin-Yang Bagua embroidered Taoist robe, holding glowing red-cinnabar yellow paper talismans in his left hand and a carved reddish-brown peach-wood sword in his right hand, fierce heroic martial-arts stance",
+          "ref_images": []
+        }
+      ]
+    },
+    {
+      "id": "jiangshi",
+      "name": "清朝僵尸群 · 闹鬼古宅凶尸",
+      "role": "反派 / 盘踞荒废古宅院落、灵堂与棺房的清朝跳尸与将军尸王",
+      "color": "#ef4444",
+      "visual_anchor": "terrifying Qing-dynasty Chinese jiangshi hopping zombies in dark tattered embroidered official robes,官帽 cap with red tassel, pale bluish-grey corpse skin, dark sunken eyes, bared fangs, and rigid outstretched blackened claws",
+      "preset_id": "jiangshi_horde_roar",
+      "voice_prompt": "guttural eerie low monster growl and raspy supernatural breath",
+      "temperature": 0.38,
+      "seed": 8802,
+      "voice_source": "preset",
+      "stages": [
+        {
+          "stage_id": "jiangshi_courtyard",
+          "label": "Stage A1 · 清朝官服跳尸",
+          "episode_id": "*",
+          "start_sec": 0.0,
+          "end_sec": 20.0,
+          "visual_prompt": "身穿破旧暗青色清朝补子官服与红缨官帽的凶猛僵尸，脸色惨白泛青，獠牙外露，双手僵直伸出乌黑利爪猛扑",
+          "visual_prompt_en": "terrifying Qing-dynasty Chinese jiangshi hopping zombie wearing tattered dark-indigo embroidered official robes and dark Mandarin cap, pale bluish-grey corpse face with bared fangs, lunging forward with rigid outstretched clawed hands",
+          "ref_images": []
+        },
+        {
+          "stage_id": "jiangshi_king",
+          "label": "Stage A2 · 重甲千年尸王",
+          "episode_id": "*",
+          "start_sec": 20.0,
+          "end_sec": null,
+          "visual_prompt": "身高八尺披着锈迹斑斑古铜将军铁甲的千年尸王，双目透出幽绿凶光，利爪带起黑色尸气",
+          "visual_prompt_en": "towering ancient Chinese armored General Zombie King wearing weathered bronze-iron lamellar armor over tattered dark robes, glowing eerie green eyes, massive clawed hands wreathed in dark mist",
+          "ref_images": []
+        }
+      ]
+    }
+  ],
+  "episodes": [
+    {
+      "id": "ep_01",
+      "number": 1,
+      "title": "第1集：夜闯鬼宅·桃木剑连斩群尸",
+      "subtitle": "荒院迎门斩跳尸 → 灵堂烈焰扫双尸 → 回廊飞身贯铜钱剑 → 偏殿墨斗锁喉连斩 → 棺房破棺斗尸王 → 天雷万符诛尸王",
+      "segments": [
+        {
+          "idx": 1,
+          "id": "seg_01",
+          "scene_group": "haunted_mansion",
+          "continuity_mode": "ref_only",
+          "title": "镜头 01 · 夜闯鬼宅荒院·黄符镇额桃木剑斩僵尸",
+          "scene_zh": "午夜阴风呼啸的荒废古宅庭院，残破红灯笼在雕花木檐下摇晃，满地枯叶与纸钱随白雾翻卷。身穿明黄色八卦道袍、头戴黑道冠的茅山道士手持朱砂黄符与赤红桃木剑踏入庭院；右侧幽暗回廊猛然跃出一具清朝官服僵尸张牙舞爪扑来，道士疾步上前一掌将燃烧金光的黄符拍在僵尸额头，随即挥起桃木剑带起凌厉火星横斩僵尸胸膛，将冒着青烟的僵尸劈退数步。",
+          "visual_prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic Hong Kong supernatural martial-arts horror film aesthetic, 35mm anamorphic lens, medium-wide dynamic tracking shot inside the eerie moonlit courtyard of an abandoned ancient Chinese haunted mansion at midnight. Tattered red paper lanterns sway beneath decaying carved wooden eaves, casting flickering crimson glow and cold blue moonlight across swirling ground mist, dead leaves, and floating white spirit-money paper. On the left, a sharp-featured 35-year-old Chinese Maoshan Taoist priest wearing a golden-yellow Yin-Yang Bagua Taoist robe and black Taoist crown advances in a fierce martial-arts stance, holding a glowing cinnabar-inscribed yellow paper talisman in his left hand and a carved reddish-brown peach-wood sword in his right hand. From the shadowy doorway on the right, a terrifying Qing-dynasty jiangshi hopping zombie in tattered dark official robes and Mandarin cap lunges aggressively toward him with rigid outstretched claws and pale fanged face. In one fluid powerful motion, the Taoist priest slaps the blazing yellow paper talisman squarely onto the zombie's forehead in a burst of golden sparks and slashes his peach-wood sword fiercely across the zombie's chest, sending bursts of fiery embers flying as the smoking zombie staggers violently backward across the wet stone courtyard. Crisp photorealistic faces, natural fabric physics, smooth 24fps action choreography, no text, no subtitles, no watermarks.\noverall_soundscape: Howling midnight wind rattling old wooden shutters in the haunted courtyard, heavy ominous footsteps and a guttural zombie snarl, the sharp whoosh of the Taoist priest's robe and peach-wood sword slicing through the air, and a loud fiery crackle and thunderous spark burst as the yellow talisman ignites and the sword strikes.\nnon_diegetic_music: Tense dark traditional Chinese supernatural action score with urgent taiko drums, sharp erhu strings, and dramatic brass accents peaking on the sword slash.",
+          "visual_prompt_en": "integrated_multimodal_description: [Shot 1] Live-action, cinematic Hong Kong supernatural martial-arts horror film aesthetic, 35mm anamorphic lens, medium-wide dynamic tracking shot inside the eerie moonlit courtyard of an abandoned ancient Chinese haunted mansion at midnight. Tattered red paper lanterns sway beneath decaying carved wooden eaves, casting flickering crimson glow and cold blue moonlight across swirling ground mist, dead leaves, and floating white spirit-money paper. On the left, a sharp-featured 35-year-old Chinese Maoshan Taoist priest wearing a golden-yellow Yin-Yang Bagua Taoist robe and black Taoist crown advances in a fierce martial-arts stance, holding a glowing cinnabar-inscribed yellow paper talisman in his left hand and a carved reddish-brown peach-wood sword in his right hand. From the shadowy doorway on the right, a terrifying Qing-dynasty jiangshi hopping zombie in tattered dark official robes and Mandarin cap lunges aggressively toward him with rigid outstretched claws and pale fanged face. In one fluid powerful motion, the Taoist priest slaps the blazing yellow paper talisman squarely onto the zombie's forehead in a burst of golden sparks and slashes his peach-wood sword fiercely across the zombie's chest, sending bursts of fiery embers flying as the smoking zombie staggers violently backward across the wet stone courtyard. Crisp photorealistic faces, natural fabric physics, smooth 24fps action choreography, no text, no subtitles, no watermarks.\noverall_soundscape: Howling midnight wind rattling old wooden shutters in the haunted courtyard, heavy ominous footsteps and a guttural zombie snarl, the sharp whoosh of the Taoist priest's robe and peach-wood sword slicing through the air, and a loud fiery crackle and thunderous spark burst as the yellow talisman ignites and the sword strikes.\nnon_diegetic_music: Tense dark traditional Chinese supernatural action score with urgent taiko drums, sharp erhu strings, and dramatic brass accents peaking on the sword slash.",
+          "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic Hong Kong supernatural martial-arts horror film aesthetic, 35mm anamorphic lens, medium-wide dynamic tracking shot inside the eerie moonlit courtyard of an abandoned ancient Chinese haunted mansion at midnight. Tattered red paper lanterns sway beneath decaying carved wooden eaves, casting flickering crimson glow and cold blue moonlight across swirling ground mist, dead leaves, and floating white spirit-money paper. On the left, a sharp-featured 35-year-old Chinese Maoshan Taoist priest wearing a golden-yellow Yin-Yang Bagua Taoist robe and black Taoist crown advances in a fierce martial-arts stance, holding a glowing cinnabar-inscribed yellow paper talisman in his left hand and a carved reddish-brown peach-wood sword in his right hand. From the shadowy doorway on the right, a terrifying Qing-dynasty jiangshi hopping zombie in tattered dark official robes and Mandarin cap lunges aggressively toward him with rigid outstretched claws and pale fanged face. In one fluid powerful motion, the Taoist priest slaps the blazing yellow paper talisman squarely onto the zombie's forehead in a burst of golden sparks and slashes his peach-wood sword fiercely across the zombie's chest, sending bursts of fiery embers flying as the smoking zombie staggers violently backward across the wet stone courtyard. Crisp photorealistic faces, natural fabric physics, smooth 24fps action choreography, no text, no subtitles, no watermarks.\noverall_soundscape: Howling midnight wind rattling old wooden shutters in the haunted courtyard, heavy ominous footsteps and a guttural zombie snarl, the sharp whoosh of the Taoist priest's robe and peach-wood sword slicing through the air, and a loud fiery crackle and thunderous spark burst as the yellow talisman ignites and the sword strikes.\nnon_diegetic_music: Tense dark traditional Chinese supernatural action score with urgent taiko drums, sharp erhu strings, and dramatic brass accents peaking on the sword slash.",
+          "characters": [
+            "xuanqing",
+            "jiangshi"
+          ],
+          "width": 960,
+          "height": 544,
+          "frames": 124,
+          "fps": 24,
+          "steps": 8,
+          "seed": 8801
+        },
+        {
+          "idx": 2,
+          "id": "seg_02",
+          "scene_group": "haunted_mansion",
+          "continuity_mode": "keep_ends",
+          "title": "镜头 02 · 破门入灵堂·烈焰灵符横扫夹击双尸",
+          "scene_zh": "道士撞开蛛网密布的古宅祖祠灵堂木门，白烛摇曳、残破白幡飘荡，左右两侧同时扑出两具清朝僵尸夹击；道士凌空甩出三张燃烧的朱砂黄符引燃桃木剑身，旋身一记烈焰回旋斩将两具僵尸同时劈飞撞碎木桌。",
+          "visual_prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic Hong Kong supernatural martial-arts horror film, 35mm anamorphic lens, dynamic medium-wide arc shot inside the cobweb-draped ancestral spirit hall of the ancient haunted Chinese mansion. Tattered white funeral banners and rows of flickering white wax candles illuminate dusty ancestral tablets and swirling incense smoke. The 35-year-old Maoshan Taoist priest in his golden-yellow Bagua robe bursts forward into the center of the hall as two Qing-dynasty hopping zombies in dark tattered robes lunge simultaneously from left and right with outstretched claws. With lightning reflexes, the Taoist priest flicks three blazing yellow paper talismans along the blade of his peach-wood sword, igniting the sword in bright golden-orange flame, and executes a sweeping 360-degree martial-arts spin slash across both zombies, blasting them backward through a wooden offering table in a shower of glowing sparks and splinters. No text, no subtitles, no watermarks.\noverall_soundscape: Creaking wooden doors, fluttering funeral cloth, twin guttural zombie screeches, roaring golden flame igniting along the sword blade, and a heavy wooden crash as the zombies smash into the table.\nnon_diegetic_music: Fast-paced Chinese martial-arts percussion with pounding war drums and intense suona/erhu battle motif.",
+          "visual_prompt_en": "integrated_multimodal_description: [Shot 1] Live-action, cinematic Hong Kong supernatural martial-arts horror film, 35mm anamorphic lens, dynamic medium-wide arc shot inside the cobweb-draped ancestral spirit hall of the ancient haunted Chinese mansion. Tattered white funeral banners and rows of flickering white wax candles illuminate dusty ancestral tablets and swirling incense smoke. The 35-year-old Maoshan Taoist priest in his golden-yellow Bagua robe bursts forward into the center of the hall as two Qing-dynasty hopping zombies in dark tattered robes lunge simultaneously from left and right with outstretched claws. With lightning reflexes, the Taoist priest flicks three blazing yellow paper talismans along the blade of his peach-wood sword, igniting the sword in bright golden-orange flame, and executes a sweeping 360-degree martial-arts spin slash across both zombies, blasting them backward through a wooden offering table in a shower of glowing sparks and splinters. No text, no subtitles, no watermarks.\noverall_soundscape: Creaking wooden doors, fluttering funeral cloth, twin guttural zombie screeches, roaring golden flame igniting along the sword blade, and a heavy wooden crash as the zombies smash into the table.\nnon_diegetic_music: Fast-paced Chinese martial-arts percussion with pounding war drums and intense suona/erhu battle motif.",
+          "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic Hong Kong supernatural martial-arts horror film, 35mm anamorphic lens, dynamic medium-wide arc shot inside the cobweb-draped ancestral spirit hall of the ancient haunted Chinese mansion. Tattered white funeral banners and rows of flickering white wax candles illuminate dusty ancestral tablets and swirling incense smoke. The 35-year-old Maoshan Taoist priest in his golden-yellow Bagua robe bursts forward into the center of the hall as two Qing-dynasty hopping zombies in dark tattered robes lunge simultaneously from left and right with outstretched claws. With lightning reflexes, the Taoist priest flicks three blazing yellow paper talismans along the blade of his peach-wood sword, igniting the sword in bright golden-orange flame, and executes a sweeping 360-degree martial-arts spin slash across both zombies, blasting them backward through a wooden offering table in a shower of glowing sparks and splinters. No text, no subtitles, no watermarks.\noverall_soundscape: Creaking wooden doors, fluttering funeral cloth, twin guttural zombie screeches, roaring golden flame igniting along the sword blade, and a heavy wooden crash as the zombies smash into the table.\nnon_diegetic_music: Fast-paced Chinese martial-arts percussion with pounding war drums and intense suona/erhu battle motif.",
+          "characters": [
+            "xuanqing",
+            "jiangshi"
+          ],
+          "width": 960,
+          "height": 544,
+          "frames": 124,
+          "fps": 24,
+          "steps": 8,
+          "seed": 8802
+        },
+        {
+          "idx": 3,
+          "id": "seg_03",
+          "scene_group": "haunted_mansion",
+          "continuity_mode": "keep_ends",
+          "title": "镜头 03 · 阴森回廊疾追·飞踏木柱铜钱剑贯胸",
+          "scene_zh": "幽深红灯笼长廊内僵尸群蜂拥逼近，道士脚踏雕花木柱凌空翻越僵尸利爪，反手祭出古铜钱剑直射领头凶尸胸口，金光炸裂将其钉在廊柱上化为黑烟。",
+          "visual_prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic Hong Kong supernatural martial-arts horror film, tracking low-angle shot down a long narrow wooden corridor of the haunted Chinese mansion lit by swaying red lanterns and cold blue moonlight beams. Three ferocious Qing-dynasty hopping zombies surge down the corridor clawing toward the camera. The 35-year-old Maoshan Taoist priest in his golden-yellow Bagua robe sprints forward, kicks off a carved wooden pillar into an athletic mid-air flip over the front zombie's claws, and drives a glowing braided copper-coin Taoist sword straight through the lead zombie's chest, pinning it against the wooden pillar in a brilliant burst of golden talismanic sparks. No text, no subtitles, no watermarks.\noverall_soundscape: Rapid footsteps on wooden floorboards, metallic jingling of braided copper coins, snarling zombies, acrobatic cloth whoosh, and a resonant metallic impact with crackling golden energy.\nnon_diegetic_music: Driving orchestral and traditional Chinese percussion action score.",
+          "visual_prompt_en": "integrated_multimodal_description: [Shot 1] Live-action, cinematic Hong Kong supernatural martial-arts horror film, tracking low-angle shot down a long narrow wooden corridor of the haunted Chinese mansion lit by swaying red lanterns and cold blue moonlight beams. Three ferocious Qing-dynasty hopping zombies surge down the corridor clawing toward the camera. The 35-year-old Maoshan Taoist priest in his golden-yellow Bagua robe sprints forward, kicks off a carved wooden pillar into an athletic mid-air flip over the front zombie's claws, and drives a glowing braided copper-coin Taoist sword straight through the lead zombie's chest, pinning it against the wooden pillar in a brilliant burst of golden talismanic sparks. No text, no subtitles, no watermarks.\noverall_soundscape: Rapid footsteps on wooden floorboards, metallic jingling of braided copper coins, snarling zombies, acrobatic cloth whoosh, and a resonant metallic impact with crackling golden energy.\nnon_diegetic_music: Driving orchestral and traditional Chinese percussion action score.",
+          "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic Hong Kong supernatural martial-arts horror film, tracking low-angle shot down a long narrow wooden corridor of the haunted Chinese mansion lit by swaying red lanterns and cold blue moonlight beams. Three ferocious Qing-dynasty hopping zombies surge down the corridor clawing toward the camera. The 35-year-old Maoshan Taoist priest in his golden-yellow Bagua robe sprints forward, kicks off a carved wooden pillar into an athletic mid-air flip over the front zombie's claws, and drives a glowing braided copper-coin Taoist sword straight through the lead zombie's chest, pinning it against the wooden pillar in a brilliant burst of golden talismanic sparks. No text, no subtitles, no watermarks.\noverall_soundscape: Rapid footsteps on wooden floorboards, metallic jingling of braided copper coins, snarling zombies, acrobatic cloth whoosh, and a resonant metallic impact with crackling golden energy.\nnon_diegetic_music: Driving orchestral and traditional Chinese percussion action score.",
+          "characters": [
+            "xuanqing",
+            "jiangshi"
+          ],
+          "width": 960,
+          "height": 544,
+          "frames": 124,
+          "fps": 24,
+          "steps": 8,
+          "seed": 8803
+        },
+        {
+          "idx": 4,
+          "id": "seg_04",
+          "scene_group": "haunted_mansion",
+          "continuity_mode": "keep_ends",
+          "title": "镜头 04 · 偏殿墨斗朱砂阵·红线爆燃连斩群尸",
+          "scene_zh": "古宅偏殿内雾气弥漫，道士拉紧浸满朱砂鸡血的墨斗红线横拦殿中，扑来的三具僵尸撞上红线瞬间炸起赤红火光，道士欺身而上桃木剑连环劈砍将群尸逐一斩倒。",
+          "visual_prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic Hong Kong supernatural martial-arts horror film, wide dynamic combat shot inside the misty side hall of the haunted Chinese mansion. The 35-year-old Maoshan Taoist priest in his golden-yellow Bagua robe snaps taut a glowing crimson cinnabar carpenter's ink-line across the dark wooden pillars. As two lunging Qing-dynasty hopping zombies crash chest-first into the glowing red thread, a bright crimson shockwave of sparks erupts across them, staggering them backward; the Taoist priest immediately charges forward with blazing yellow talismans and delivers rapid consecutive peach-wood sword slashes that knock both smoking zombies to the stone floor. No text, no subtitles, no watermarks.\noverall_soundscape: Sharp twang of the taut cinnabar cord snapping, sizzling crimson spark explosions on zombie robes, fierce martial-arts sword slashes, and heavy bodies collapsing onto stone.\nnon_diegetic_music: High-intensity Chinese supernatural martial-arts battle score.",
+          "visual_prompt_en": "integrated_multimodal_description: [Shot 1] Live-action, cinematic Hong Kong supernatural martial-arts horror film, wide dynamic combat shot inside the misty side hall of the haunted Chinese mansion. The 35-year-old Maoshan Taoist priest in his golden-yellow Bagua robe snaps taut a glowing crimson cinnabar carpenter's ink-line across the dark wooden pillars. As two lunging Qing-dynasty hopping zombies crash chest-first into the glowing red thread, a bright crimson shockwave of sparks erupts across them, staggering them backward; the Taoist priest immediately charges forward with blazing yellow talismans and delivers rapid consecutive peach-wood sword slashes that knock both smoking zombies to the stone floor. No text, no subtitles, no watermarks.\noverall_soundscape: Sharp twang of the taut cinnabar cord snapping, sizzling crimson spark explosions on zombie robes, fierce martial-arts sword slashes, and heavy bodies collapsing onto stone.\nnon_diegetic_music: High-intensity Chinese supernatural martial-arts battle score.",
+          "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic Hong Kong supernatural martial-arts horror film, wide dynamic combat shot inside the misty side hall of the haunted Chinese mansion. The 35-year-old Maoshan Taoist priest in his golden-yellow Bagua robe snaps taut a glowing crimson cinnabar carpenter's ink-line across the dark wooden pillars. As two lunging Qing-dynasty hopping zombies crash chest-first into the glowing red thread, a bright crimson shockwave of sparks erupts across them, staggering them backward; the Taoist priest immediately charges forward with blazing yellow talismans and delivers rapid consecutive peach-wood sword slashes that knock both smoking zombies to the stone floor. No text, no subtitles, no watermarks.\noverall_soundscape: Sharp twang of the taut cinnabar cord snapping, sizzling crimson spark explosions on zombie robes, fierce martial-arts sword slashes, and heavy bodies collapsing onto stone.\nnon_diegetic_music: High-intensity Chinese supernatural martial-arts battle score.",
+          "characters": [
+            "xuanqing",
+            "jiangshi"
+          ],
+          "width": 960,
+          "height": 544,
+          "frames": 124,
+          "fps": 24,
+          "steps": 8,
+          "seed": 8804
+        },
+        {
+          "idx": 5,
+          "id": "seg_05",
+          "scene_group": "haunted_mansion",
+          "continuity_mode": "keep_ends",
+          "title": "镜头 05 · 阴森棺房决战·黑棺炸裂硬撼铁甲尸王",
+          "scene_zh": "古宅最深处停放巨型黑漆棺木的阴森棺房，棺盖轰然炸裂飞出，披着古铜将军铁甲的千年尸王破棺而出挥爪劈下，道士横起桃木剑与八卦铜镜正面格挡，金光与黑气剧烈碰撞火花四溅。",
+          "visual_prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic Hong Kong supernatural martial-arts horror film, dramatic medium-wide push-in inside the cavernous inner coffin chamber of the haunted mansion filled with eerie blue moonlight and swirling mist. A massive black-lacquered wooden coffin violently explodes open in splinters as a towering armored Chinese General Zombie King in weathered bronze lamellar armor leaps out with glowing green eyes and slashes downward with blackened claws. The 35-year-old Maoshan Taoist priest in his golden-yellow Bagua robe raises his glowing bronze Bagua mirror and flaming peach-wood sword in a powerful two-handed block, unleashing a dazzling shockwave of golden sparks against dark mist. No text, no subtitles, no watermarks.\noverall_soundscape: Thunderous wooden coffin lid shattering, deep monstrous roar of the Zombie King, and a ringing metallic clash with crackling golden energy shockwaves.\nnon_diegetic_music: Epic dark orchestral and traditional Chinese boss-battle climax music.",
+          "visual_prompt_en": "integrated_multimodal_description: [Shot 1] Live-action, cinematic Hong Kong supernatural martial-arts horror film, dramatic medium-wide push-in inside the cavernous inner coffin chamber of the haunted mansion filled with eerie blue moonlight and swirling mist. A massive black-lacquered wooden coffin violently explodes open in splinters as a towering armored Chinese General Zombie King in weathered bronze lamellar armor leaps out with glowing green eyes and slashes downward with blackened claws. The 35-year-old Maoshan Taoist priest in his golden-yellow Bagua robe raises his glowing bronze Bagua mirror and flaming peach-wood sword in a powerful two-handed block, unleashing a dazzling shockwave of golden sparks against dark mist. No text, no subtitles, no watermarks.\noverall_soundscape: Thunderous wooden coffin lid shattering, deep monstrous roar of the Zombie King, and a ringing metallic clash with crackling golden energy shockwaves.\nnon_diegetic_music: Epic dark orchestral and traditional Chinese boss-battle climax music.",
+          "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic Hong Kong supernatural martial-arts horror film, dramatic medium-wide push-in inside the cavernous inner coffin chamber of the haunted mansion filled with eerie blue moonlight and swirling mist. A massive black-lacquered wooden coffin violently explodes open in splinters as a towering armored Chinese General Zombie King in weathered bronze lamellar armor leaps out with glowing green eyes and slashes downward with blackened claws. The 35-year-old Maoshan Taoist priest in his golden-yellow Bagua robe raises his glowing bronze Bagua mirror and flaming peach-wood sword in a powerful two-handed block, unleashing a dazzling shockwave of golden sparks against dark mist. No text, no subtitles, no watermarks.\noverall_soundscape: Thunderous wooden coffin lid shattering, deep monstrous roar of the Zombie King, and a ringing metallic clash with crackling golden energy shockwaves.\nnon_diegetic_music: Epic dark orchestral and traditional Chinese boss-battle climax music.",
+          "characters": [
+            "xuanqing",
+            "jiangshi"
+          ],
+          "width": 960,
+          "height": 544,
+          "frames": 124,
+          "fps": 24,
+          "steps": 8,
+          "seed": 8805
+        },
+        {
+          "idx": 6,
+          "id": "seg_06",
+          "scene_group": "haunted_mansion",
+          "continuity_mode": "keep_ends",
+          "title": "镜头 06 · 天雷敕令终章·万符齐飞灰飞烟灭",
+          "scene_zh": "道士咬破指尖在桃木剑抹过血印，掐诀结印祭出漫天旋转的金色黄符锁住铁甲尸王，一道耀眼金雷随桃木剑直劈而下将千年尸王彻底轰成漫天金红火星，晨曦微光穿透古宅破顶照亮道士收剑独立的身影。",
+          "visual_prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic Hong Kong supernatural martial-arts horror film, epic hero shot inside the ruined haunted mansion coffin chamber. Swirling rings of glowing yellow paper talismans orbit around the 35-year-old Maoshan Taoist priest in his golden-yellow Bagua robe as he forms a sharp Taoist sword-finger hand seal and thrusts his blazing peach-wood sword straight through the armored General Zombie King's chest. A blinding pillar of golden lightning and fiery embers erupts through the broken roof rafters, disintegrating the Zombie King into drifting golden ash as warm dawn light breaks into the ancient hall while the Taoist priest stands victorious with his robe billowing gently. No text, no subtitles, no watermarks.\noverall_soundscape: Fluttering vortex of paper talismans, thunderclap of golden lightning, roaring flame dissipation, settling quietly into calm morning wind through ancient wooden beams.\nnon_diegetic_music: Triumphant grand Chinese orchestral crescendo resolving into a noble guqin and bamboo flute finale.",
+          "visual_prompt_en": "integrated_multimodal_description: [Shot 1] Live-action, cinematic Hong Kong supernatural martial-arts horror film, epic hero shot inside the ruined haunted mansion coffin chamber. Swirling rings of glowing yellow paper talismans orbit around the 35-year-old Maoshan Taoist priest in his golden-yellow Bagua robe as he forms a sharp Taoist sword-finger hand seal and thrusts his blazing peach-wood sword straight through the armored General Zombie King's chest. A blinding pillar of golden lightning and fiery embers erupts through the broken roof rafters, disintegrating the Zombie King into drifting golden ash as warm dawn light breaks into the ancient hall while the Taoist priest stands victorious with his robe billowing gently. No text, no subtitles, no watermarks.\noverall_soundscape: Fluttering vortex of paper talismans, thunderclap of golden lightning, roaring flame dissipation, settling quietly into calm morning wind through ancient wooden beams.\nnon_diegetic_music: Triumphant grand Chinese orchestral crescendo resolving into a noble guqin and bamboo flute finale.",
+          "prompt": "integrated_multimodal_description: [Shot 1] Live-action, cinematic Hong Kong supernatural martial-arts horror film, epic hero shot inside the ruined haunted mansion coffin chamber. Swirling rings of glowing yellow paper talismans orbit around the 35-year-old Maoshan Taoist priest in his golden-yellow Bagua robe as he forms a sharp Taoist sword-finger hand seal and thrusts his blazing peach-wood sword straight through the armored General Zombie King's chest. A blinding pillar of golden lightning and fiery embers erupts through the broken roof rafters, disintegrating the Zombie King into drifting golden ash as warm dawn light breaks into the ancient hall while the Taoist priest stands victorious with his robe billowing gently. No text, no subtitles, no watermarks.\noverall_soundscape: Fluttering vortex of paper talismans, thunderclap of golden lightning, roaring flame dissipation, settling quietly into calm morning wind through ancient wooden beams.\nnon_diegetic_music: Triumphant grand Chinese orchestral crescendo resolving into a noble guqin and bamboo flute finale.",
+          "characters": [
+            "xuanqing",
+            "jiangshi"
+          ],
+          "width": 960,
+          "height": 544,
+          "frames": 124,
+          "fps": 24,
+          "steps": 8,
+          "seed": 8806
+        }
+      ],
+      "dialogues": [
+        {
+          "id": "line_01_01",
+          "seg_idx": 1,
+          "seg_id": "seg_01",
+          "offset_sec": 0.4,
+          "character_id": "xuanqing",
+          "emotion": "righteous_command",
+          "temperature": 0.32,
+          "seed": 8901,
+          "text": "天地无极，乾坤借法！孽障休得猖狂——斩！"
+        },
+        {
+          "id": "line_02_01",
+          "seg_idx": 2,
+          "seg_id": "seg_02",
+          "offset_sec": 0.4,
+          "character_id": "xuanqing",
+          "emotion": "fierce_battle",
+          "temperature": 0.32,
+          "seed": 8902,
+          "text": "太上老君急急如律令！烈焰神符，破！"
+        },
+        {
+          "id": "line_05_01",
+          "seg_idx": 5,
+          "seg_id": "seg_05",
+          "offset_sec": 0.5,
+          "character_id": "xuanqing",
+          "emotion": "climactic_resolve",
+          "temperature": 0.32,
+          "seed": 8905,
+          "text": "千年尸王也敢现世害人？今日贫道便替天行道！"
+        },
+        {
+          "id": "line_06_01",
+          "seg_idx": 6,
+          "seg_id": "seg_06",
+          "offset_sec": 0.4,
+          "character_id": "xuanqing",
+          "emotion": "thunder_decree",
+          "temperature": 0.32,
+          "seed": 8906,
+          "text": "五雷猛将，火车将军，万符齐发——诛邪！"
+        }
+      ]
+    }
+  ]
+}

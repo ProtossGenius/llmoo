@@ -198,6 +198,7 @@
   .tk-kind-audio { background: rgba(45,212,191,0.22); border: 1px solid rgba(45,212,191,0.55); color: #99f6e4; }
   .tk-eng-P { background: rgba(34,197,94,0.22); border: 1px solid rgba(34,197,94,0.55); color: #86efac; }
   .tk-eng-L { background: rgba(245,158,11,0.24); border: 1px solid rgba(245,158,11,0.6); color: #fcd34d; }
+  .tk-eng-H { background: rgba(239,68,68,0.24); border: 1px solid rgba(239,68,68,0.62); color: #fca5a5; }
   .tk-st-running { background: rgba(59,130,246,0.24); color: #93c5fd; }
   .tk-st-queued { background: rgba(148,163,184,0.18); color: #cbd5e1; }
   .tk-st-completed { background: rgba(34,197,94,0.2); color: #4ade80; }
@@ -706,7 +707,7 @@
         <button class="sb-chip" data-status="failed" onclick="setTaskStatusFilter('failed')">失败 <span id="tkCntFail">0</span></button>
       </div>
       <div style="font-size:10.5px;color:var(--muted);line-height:1.35">
-        <span class="tk-badge tk-kind-video">视</span>/<span class="tk-badge tk-kind-image">图</span> · <span class="tk-badge tk-eng-P">P</span> Python / <span class="tk-badge tk-eng-L">L</span> llmoo · 右键等待任务插队（插两次置顶队首）
+        <span class="tk-badge tk-kind-video">视</span>/<span class="tk-badge tk-kind-image">图</span> · <span class="tk-badge tk-eng-H">H</span> MiniMax H3 / <span class="tk-badge tk-eng-P">P</span> PyTorch / <span class="tk-badge tk-eng-L">L</span> llmoo · 右键等待任务插队
       </div>
       <div class="sb-task-list" id="sidebarTaskList"></div>
     </div>
@@ -794,6 +795,7 @@
       </div>
       <div class="ep-group">
         <button class="btn btn-primary btn-sm" onclick="startGenerateAll({auto_frames_from_audio:true})">🚀 一键生成本集</button>
+        <a class="btn btn-sm" href="/review" target="_blank" style="background:rgba(239,68,68,0.2);border-color:rgba(239,68,68,0.55);color:#fecaca;font-weight:700">🎬 分段1 导演审片台</a>
         <button class="btn btn-blue btn-sm" onclick="mergeCurrentEpisode()">🎬 合并当前剧集 MP4</button>
         <button class="btn btn-warn btn-sm" id="btnCleanTemp" onclick="cleanEpisodeTemp()">🧹 清理工作区临时切片</button>
         <button class="btn btn-ok btn-sm" id="btnRestoreClips" onclick="restoreEpisodeClips()">♻️ 按时间点还原切片</button>
@@ -1418,6 +1420,7 @@ class VirtualTimelinePlayer {
   setVolume(v) {
     this.volume = Math.max(0, Math.min(1, parseFloat(v)));
     if (this.masterGain) this.masterGain.gain.value = this.volume;
+    this.decks.forEach(d => { d.volume = this.volume; });
   }
 
   toggleSubtitles() {
@@ -1623,7 +1626,11 @@ class VirtualTimelinePlayer {
         const clampedVideoTime = Math.min(targetVideoTime, Math.max(0, (maxEnd || targetVideoTime) - 0.02));
         try { activeDeck.currentTime = clampedVideoTime; } catch (_) {}
         const holdingTail = maxEnd > 0 && targetVideoTime >= maxEnd - 0.02;
-        if (this.playing && !holdingTail) activeDeck.play().catch(() => {});
+        const hasSeparateTts = !!(project && project.dialogues && project.dialogues.some(d => d.seg_idx === seg.idx && d.status === "ready"));
+        const useNativeVideoAudio = (getActiveVideoEngine() === "minimax_h3") && !hasSeparateTts;
+        activeDeck.muted = !useNativeVideoAudio || (this.volume <= 0.001);
+        activeDeck.volume = this.volume;
+        if (this.playing && !holdingTail) activeDeck.play().catch(() => { activeDeck.muted = true; activeDeck.play().catch(() => {}); });
         else activeDeck.pause();
       };
       if (activeDeck.readyState >= 1) applyTime();
@@ -1803,6 +1810,7 @@ function getActiveVideoEngineLabel() {
   const list = (project && project.video_engines) || [];
   const hit = list.find(x => x.id === eng);
   if (hit && hit.label) return hit.label;
+  if (eng === "minimax_h3") return "🎬 MiniMax H3 (BF16 满血版)";
   return eng === "comfyui" ? "🐍 PyTorch / ComfyUI" : "⚡ llmoo (C++ 原生)";
 }
 
@@ -1823,6 +1831,7 @@ function renderEpisodeBar() {
       : [
           { id: "llmoo", label: "⚡ llmoo (C++ 原生)", segments_ready: 0, segments_total: (ep && ep.segments ? ep.segments.length : 0) },
           { id: "comfyui", label: "🐍 PyTorch / ComfyUI", segments_ready: 0, segments_total: (ep && ep.segments ? ep.segments.length : 0) },
+          { id: "minimax_h3", label: "🎬 MiniMax H3 (BF16 满血版)", segments_ready: 0, segments_total: (ep && ep.segments ? ep.segments.length : 0) },
         ];
     const epSummaries = (ep && ep.engine_summaries) || {};
     sel.innerHTML = engines.map(item => {
@@ -1858,7 +1867,7 @@ function renderEpisodeBar() {
   document.getElementById("btnRestoreClips").disabled = !disk.can_restore;
 
   const pill = document.getElementById("episodeDiskPill");
-  const engShort = activeEng === "comfyui" ? "ComfyUI" : "llmoo";
+  const engShort = activeEng === "minimax_h3" ? "MiniMax-H3" : (activeEng === "comfyui" ? "ComfyUI" : "llmoo");
   if (disk.cleaned_slices > 0) {
     pill.className = "pill warn";
     pill.textContent = `[${engShort}] 🧹 已清理 ${disk.cleaned_slices}/${disk.total_slices} 切片 · 成片 ${fmtBytes(disk.export_bytes)} (直播中)`;
@@ -2013,8 +2022,8 @@ function renderTaskList() {
     const mk = t.media_kind || "video";
     const mkLabel = t.media_label || (mk === "image" ? "图" : mk === "audio" ? "音" : "视");
     const mkCls = mk === "image" ? "tk-kind-image" : mk === "audio" ? "tk-kind-audio" : "tk-kind-video";
-    const ec = (t.engine_code || (t.engine === "comfyui" ? "P" : "L")).toUpperCase();
-    const ecCls = ec === "P" ? "tk-eng-P" : "tk-eng-L";
+    const ec = (t.engine_code || (t.engine === "minimax_h3" ? "H" : (t.engine === "comfyui" ? "P" : "L"))).toUpperCase();
+    const ecCls = ec === "H" ? "tk-eng-H" : (ec === "P" ? "tk-eng-P" : "tk-eng-L");
     const stInfo = _taskStatusLabel(st);
     const pct = Math.round(Number(t.progress || 0) * 100);
 
@@ -2041,7 +2050,7 @@ function renderTaskList() {
     parts.push(`<div class="sb-task-item ${itemCls}" data-task-id="${tidEsc}" oncontextmenu="openTaskContextMenu(event, '${tidEsc}')">
       <div class="sb-task-top">
         <span class="tk-badge ${mkCls}" title="${mk === 'image' ? '图片生成' : mk === 'audio' ? '音频合成' : '视频生成'}">${esc(mkLabel)}</span>
-        <span class="tk-badge ${ecCls}" title="${ec === 'P' ? 'Python / PyTorch (ComfyUI)' : 'llmoo C++ 原生'}">${esc(ec)}</span>
+        <span class="tk-badge ${ecCls}" title="${ec === 'H' ? 'MiniMax H3 BF16 满血版' : (ec === 'P' ? 'Python / PyTorch (ComfyUI)' : 'llmoo C++ 原生')}">${esc(ec)}</span>
         <span class="tk-badge ${stInfo.cls}">${stInfo.text}</span>
         ${jumpTag}
         <button class="sb-task-more-btn" title="操作菜单 / 插队" onclick="event.stopPropagation();openTaskContextMenu(event, '${tidEsc}')">⋮</button>
